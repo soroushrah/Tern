@@ -60,3 +60,8 @@ auto-save; ⌥-click a tab × closes the others; native File/Claude menus; `tern
 5. The `.pkg`/`.dmg` are unsigned (no Apple Developer ID): right-click → Open or clear quarantine on other Macs. The `.pkg` install itself and the "Install 'tern' Command…" menu item have not been exercised end to end.
 6. Checkpoints only exist in git projects; two non-worktree sessions in one folder can mix changes in one checkpoint.
 7. Debugger, database tools and remote dev are intentionally absent (weight).
+
+## Continuing on another machine (Android / iOS testing)
+- The full Claude session is NOT in git (the repo is public and the transcript contains org-internal text). A sanitised copy sits in `.claude-session/` on the original Mac (git-ignored): copy it over (AirDrop/scp), then `./scripts/restore-session.sh <file>.jsonl` from the cloned project folder and `claude --resume <id>`.
+- Or start a fresh session there and say: "read HANDOFF.md, PARITY.md and TESTING.md and continue with the Android/iOS build tests". Those files hold everything needed.
+- On the new Mac: `npm i`, install Rust + Xcode/Android SDK; Tern's Run panel shows what is missing and how to install it.

@@ -27,3 +27,4 @@ dist-ssr
 e2e/out
 tsconfig.node.tsbuildinfo
 installer
+.claude-session/
