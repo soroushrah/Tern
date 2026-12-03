@@ -1,0 +1,63 @@
+# Claude Code / Claude app parity — investigation
+
+Method: read `claude --help` (v2.1.335) and captured real sessions with `--output-format stream-json --verbose
+--include-partial-messages --forward-subagent-text` (thinking, tools, a sub-agent) plus a stream-json-input session with
+`--permission-prompt-tool stdio`. Everything under "Claude emits" below was seen in those captures, not assumed.
+
+## Claude emits (and Tern does not use yet)
+| Event | Seen as | Gives you |
+|---|---|---|
+| Thinking | `stream_event` thinking_delta, `assistant` content `thinking`, `system:thinking_tokens` | live reasoning text + token estimate |
+| Tool calls | `assistant` content `tool_use` (+ `input_json_delta` while streaming) and `user` `tool_result` with `tool_use_result` | command + full input, output, error flag, structured results |
+| Sub-agents | `tool_use` name **Agent**/**Task**, `system:task_started/task_progress/task_updated/task_notification`, nested messages with `parent_tool_use_id` + `agent_id` | what each sub-agent does, its tokens / tool count / duration, final summary |
+| Usage | `result.usage`, `modelUsage`, per-message `usage`, `ttft_ms`, `duration_api_ms`, `num_turns`, `subagent_stats` | input/output/cache/thinking tokens, per-model split, context size |
+| Rate limits | `rate_limit_event` (five_hour, seven_day utilization + reset) | the plan-usage meter |
+| Session facts | `system:init`: model, permissionMode, tools(69), mcp_servers(+status), agents, skills, plugins, slash_commands, output_style | model badge, MCP health, agent/skill lists |
+| Permission prompts | `control_request` `can_use_tool` (tool, input, `permission_suggestions`) when run with `--input-format stream-json --permission-prompt-tool stdio`; answer with `control_response` allow/deny | real Allow / Always / Deny dialogs (corrects my earlier "impossible in -p") |
+| Control | `control_request` interrupt, set model / permission mode, get usage; caps `interrupt_*`, `ask_user_question_*` | real interrupt, switch model/mode mid-session, AskUserQuestion answers |
+| Other | `system:permission_denied`, `commands_changed`, `status`, hook events (`--include-hook-events`), `prompt_suggestion` (`--prompt-suggestions`), compact boundaries | denied-tool notices, live command list, hook log, suggested next prompt |
+
+## Gap list (Claude app / CLI vs Tern today)
+Legend: ✅ have · 🟡 partial · ❌ missing
+
+**Conversation rendering**
+- ✅ Streaming text, markdown (headings, lists, bold, code), clickable file links, copy-on-select, checkpoints/restore (≈ /rewind)
+- ❌ Thinking blocks (live, collapsible, token count)
+- 🟡 Tool calls: one-line summary only → ❌ full input (Bash command), output/result, errors, durations, grouping; ❌ Grep/Glob/Read/WebFetch/WebSearch/MCP-specific cards
+- 🟡 Edit diff (old→new only) → ❌ Write/MultiEdit/NotebookEdit diffs with line numbers, "open in diff"
+- ❌ Sub-agents: nested card, live progress, tokens/tools/time, result. **Today sub-agent tool calls leak into the main chat as if the main agent ran them.**
+- ❌ Todo/task list panel · ❌ background task (Bash run_in_background, Monitor) status · ❌ hook output
+- ❌ Tables, syntax-highlighted code blocks with Copy button, images, mermaid
+- ❌ Copy message, edit & resend a previous message, retry, fork conversation (`--fork-session`)
+
+**Control**
+- ❌ Permission prompts (Allow once / Always / Deny, session rules) — needs the stdio control protocol
+- ❌ Plan mode: show the plan and Approve / keep planning · ❌ AskUserQuestion (options UI)
+- 🟡 Interrupt: Ctrl+C/Stop kills the process → ❌ graceful interrupt that keeps the session warm
+- ❌ Queue the next message while Claude works · ❌ per-session model, effort, fast mode, thinking toggle
+- 🟡 Permission mode chip (3 of 6 modes; missing auto, manual, dontAsk) · ❌ allowed/disallowed tool rules, `--add-dir`, system-prompt append, output style, max budget
+
+**Awareness**
+- 🟡 Cost per session → ❌ tokens (in/out/cache/thinking), context-window meter, per-turn stats, TTFT/duration
+- ❌ Plan-usage meter (5-hour / weekly utilization, reset time) · ❌ model name badge
+- ❌ MCP servers list with connect status / reconnect (e.g. two of your servers are failing) · ❌ agents, skills, plugins browsers
+- 🟡 Slash commands: list works; ❌ built-ins that need Claude's UI (/compact, /model, /context, /mcp, /memory, /agents, /init, /cost, /review as screens) · ❌ prompt suggestions · ❌ memory (CLAUDE.md) editor / `#` quick note
+- ❌ Compaction notices + autocompact setting
+
+**Input**
+- 🟡 `@file` only via ⌘⌥K → ❌ `@` autocomplete (files, symbols, agents, MCP resources) · ❌ image paste/drag · ❌ multi-line attachments
+
+**Sessions**
+- ✅ Parallel sessions, panes, worktrees, resume · ❌ rename session (`-n`), search sessions, session list with status in a sidebar
+
+## Architecture change this needs
+Today: one short-lived `claude -p` process per message. That is why permission prompts, graceful interrupt, queueing, model
+switching and live usage are impossible. Needed: **one long-lived `claude` process per session** using
+`--input-format stream-json --output-format stream-json --include-partial-messages --forward-subagent-text
+--permission-prompt-tool stdio`; user messages and control messages go to its stdin, and the parser grows an event model
+(thinking, tool with result, sub-agent tree, usage, permission request). `--resume <id>` still restores a conversation.
+
+## Proposed phases
+1. **Event model + rendering**: thinking, tool cards with input/output, sub-agent tree (fixes the leak), usage/context/rate-limit meters, tables + code blocks. (No process change; biggest visible win.)
+2. **Persistent process + control protocol**: permission dialogs, graceful interrupt, message queue, model/effort/mode switching, plan approval, AskUserQuestion.
+3. **Awareness and input**: MCP/agents/skills/plugins panels, built-in slash commands as screens, `@` autocomplete, image paste, memory editor, rename/search sessions, fork/edit/retry.
