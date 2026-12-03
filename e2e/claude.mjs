@@ -170,6 +170,23 @@ await box.click(); await say("/model", 500); await pg.keyboard.press("Escape"); 
 check("Esc closes the model picker", (await pg.locator('[role=dialog][aria-label="Choose a model"]').count()) === 0);
 await say("/effort", 500); await pg.keyboard.press("ArrowDown"); await pg.keyboard.press("Enter"); await pg.waitForTimeout(300);
 check("/effort works by keyboard too", (await pg.locator('[role=dialog][aria-label="Choose effort"]').count()) === 0);
+// /config by keyboard + the growing message box
+await box.click(); await box.fill(""); await say("/config", 600);
+const hBefore = await pg.locator('.pane.focus .screen').boundingBox();
+for (let k = 0; k < 4; k++) await pg.keyboard.press("ArrowDown");
+check("/config: ↑/↓ move through the settings (focus is inside the screen)", (await pg.evaluate(() => !!document.activeElement?.closest(".screen") && document.activeElement?.tagName !== "DIV")) === true);
+check("/config rows keep their height (not squashed)", (await pg.locator('.pane.focus .screen .crow3').first().boundingBox()).height >= 30 && hBefore.height > 200);
+await pg.keyboard.press("Escape"); await pg.waitForTimeout(200);
+await box.click(); await box.fill("");
+const h0 = (await box.boundingBox()).height;
+await box.fill(Array.from({ length: 6 }, (_, i) => "line " + i).join("\n")); await pg.waitForTimeout(150);
+const h1 = (await box.boundingBox()).height;
+await box.fill(Array.from({ length: 80 }, (_, i) => "line " + i).join("\n")); await pg.waitForTimeout(150);
+const h2 = (await box.boundingBox()).height;
+check("the message box grows with the text (" + Math.round(h0) + "→" + Math.round(h1) + "px)", h1 > h0 + 40);
+check("…up to a maximum, then scrolls (" + Math.round(h2) + "px)", h2 <= 305 && h2 >= h1);
+await box.fill(""); await pg.waitForTimeout(150);
+check("…and shrinks back when emptied", (await box.boundingBox()).height <= h0 + 2);
 // the last gaps
 await say("/btw", 400);
 await dlg.locator('input[aria-label="Side question"]').fill("what is 2+2"); await dlg.locator('input[aria-label="Side question"]').press("Enter"); await pg.waitForTimeout(500);

@@ -54,6 +54,8 @@ const stream = await pg.locator(".stream").innerText();
 check("claude reply streamed", stream.includes("demo reply") && stream.includes("Read"));
 check("session done", await pg.locator(".stab .sdot").count() === 1);
 await pg.screenshot({ path: "e2e/out/4-claude.png" });
+// the changes bar can be hidden
+if (await pg.locator(".changes").count()) { await pg.click('.changes [aria-label="Hide changes bar"]'); await pg.waitForTimeout(150); check("the files-changed bar can be hidden", (await pg.locator(".changes").count()) === 0); }
 // review
 await pg.keyboard.press("Meta+Alt+d"); await pg.waitForTimeout(800);
 check("review shows diff view", await pg.locator(".cm-mergeView").count() === 1);

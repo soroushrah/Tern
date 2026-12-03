@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useStore, Project, Session, Split, paneIds, cwdOf } from "../lib/store";
 import { AgentDiff } from "./AgentDiff";
 import { Icon } from "./ui";
@@ -137,6 +137,8 @@ function SessionPane({ p, s, index, multi, focused }: { p: Project; s?: Session;
   useEffect(() => { histIdx.current = -1; histDraft.current = ""; }, [s?.id]);
   const [find, setFind] = useState<string | null>(null);
   const [agentId, setAgentId] = useState<string | null>(null);
+  const [hideChanged, setHideChanged] = useState(0);
+  const taRef = useRef<HTMLTextAreaElement>(null);
   const [expandAll, setExpandAll] = useState(false);
   const [focusMode, setFocusMode] = useState(false);
   const [listening, setListening] = useState(false); const rec = useRef<{ stop: () => void } | null>(null);
@@ -166,6 +168,11 @@ function SessionPane({ p, s, index, multi, focused }: { p: Project; s?: Session;
   }, [s?.status, s?.turns, s?.id]);
   const agents = s ? collectAgents(s.msgs) : [];
   const agentOpen = agents.find((x) => x.id === agentId);
+  useLayoutEffect(() => { // the box grows with what you type (like the CLI), up to a sensible height, then scrolls
+    const ta = taRef.current; if (!ta) return; ta.style.height = "auto";
+    const max = Math.max(120, Math.min(300, Math.round(window.innerHeight * 0.4)));
+    ta.style.height = Math.min(ta.scrollHeight + 2, max) + "px"; ta.style.overflowY = ta.scrollHeight + 2 > max ? "auto" : "hidden";
+  }, [text, s?.id, screen, picker]);
   const streamRef = useRef<HTMLDivElement>(null);
   const jump = (d: -1 | 1) => { const el = streamRef.current; if (!el) return; const us = Array.from(el.querySelectorAll<HTMLElement>(".user")); const top = el.scrollTop; const tgt = d < 0 ? [...us].reverse().find((u) => u.offsetTop < top - 4) : us.find((u) => u.offsetTop > top + 4); if (tgt) el.scrollTo({ top: tgt.offsetTop - 6, behavior: "smooth" }); else el.scrollTo({ top: d < 0 ? 0 : el.scrollHeight, behavior: "smooth" }); };
   const [imgs, setImgs] = useState<string[]>([]);
@@ -338,11 +345,11 @@ function SessionPane({ p, s, index, multi, focused }: { p: Project; s?: Session;
         {!hist && fitems.length > 0 && <div className="slashmenu filemenu" role="listbox" aria-label="Files">
           <div className="smlist">{fitems.map((f, i) => <button key={f} role="option" aria-selected={i === sel} className={"smi" + (i === sel ? " on" : "")} onMouseMove={() => setSel(i)} onMouseDown={(e) => e.preventDefault()} onClick={() => pickFile(f)}><span className="sicon">@</span><span className="stext"><span className="sname">{f.split("/").pop()}</span><span className="sdesc">{f}</span></span></button>)}</div>
         </div>}
-        {changed > 0 && (!multi || focused) && <div className="changes"><Icon n="diff" c="var(--clay)" /><span>{changed} file{changed > 1 ? "s" : ""} changed</span><button className="primary" onClick={() => setCenter("review")}>Review</button></div>}
+        {changed > 0 && changed !== hideChanged && (!multi || focused) && <div className="changes"><Icon n="diff" c="var(--clay)" /><span>{changed} file{changed > 1 ? "s" : ""} changed</span><button className="primary" onClick={() => setCenter("review")}>Review</button><span className="spacer" /><button className="iconbtn" aria-label="Hide changes bar" title="Hide (it comes back if more files change)" onClick={() => setHideChanged(changed)}>✕</button></div>}
         {statusLine && <div className="statusline" aria-label="Status line">{statusLine}</div>}
         <div className="composer">
           {imgs.length > 0 && <div className="imgs">{imgs.map((u, i) => <span key={i} className="imgchip"><img src={u} alt="pasted" /><button aria-label="Remove image" onClick={() => setImgs(imgs.filter((_, j) => j !== i))}>✕</button></span>)}</div>}
-          <textarea aria-label="Ask Claude" placeholder={settings.vimInput && vim === "normal" ? "-- NORMAL --  (i to type)" : "Ask Claude…"} value={text} onChange={(e) => setText(e.target.value)} onPaste={onPaste}
+          <textarea ref={taRef} aria-label="Ask Claude" placeholder={settings.vimInput && vim === "normal" ? "-- NORMAL --  (i to type)" : "Ask Claude…"} value={text} onChange={(e) => setText(e.target.value)} onPaste={onPaste}
             onKeyDown={(e) => {
               if (settings.vimInput && vimKey(e)) return;
               if (fitems.length) {

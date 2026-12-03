@@ -84,7 +84,7 @@ kbd{font:500 12px var(--sans);padding:2px 6px;border-radius:6px;background:var(-
 .changes{display:flex;align-items:center;gap:10px;padding:10px 12px;border-radius:12px;background:var(--island2);border:1px solid var(--bd2)}
 .changes span{flex:1;font-weight:500}
 .composer{padding:10px;border-radius:14px;background:var(--island2);border:1px solid var(--bd2);display:flex;flex-direction:column;gap:8px}
-.composer textarea{height:52px;resize:none;background:transparent;border:0;outline:0;color:var(--tx);font:14px/1.5 var(--sans);padding:2px 4px;user-select:text}
+.composer textarea{height:52px;min-height:40px;resize:none;background:transparent;border:0;outline:0;color:var(--tx);font:14px/1.5 var(--sans);padding:2px 4px;user-select:text}
 .composer:focus-within{border-color:rgba(224,138,99,.5)}
 .crow{display:flex;align-items:center;gap:6px}.chip{height:28px;padding:0 10px;border-radius:8px;border:0;background:var(--chip);color:var(--mu);font:500 13px var(--sans);display:flex;gap:6px;align-items:center}
 .send{width:30px;height:30px;border-radius:10px;border:0;background:var(--clay);display:flex;align-items:center;justify-content:center}
@@ -430,3 +430,6 @@ mark.fm{background:var(--amber-soft);color:inherit;border-radius:3px}
 .dur.live{color:var(--clay);font-variant-numeric:tabular-nums}
 .sidea{border-left:3px solid var(--clay);padding-left:10px;margin:6px 0}.sideq{color:var(--mu);margin-bottom:4px}.skillrow .sv{font-family:var(--sans);text-align:left;color:var(--mu)}
 .screen:focus{outline:none}.mrow2:focus-visible,.seg:focus-visible,.achip:focus-visible{outline:2px solid var(--clay);outline-offset:1px}
+
+.screen .sbody>*{flex:none}.screen .sbody{overscroll-behavior:contain}
+.composer textarea{max-height:300px}

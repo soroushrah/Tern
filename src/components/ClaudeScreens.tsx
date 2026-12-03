@@ -157,11 +157,12 @@ export function ClaudeScreen({ screen, p, s, onClose, onOpenAgent }: { screen: S
       const t = e.target as HTMLElement;
       if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); onClose(); return; }
       if (e.key !== "ArrowDown" && e.key !== "ArrowUp") return;
-      if (root_.contains(t) && (t.tagName === "INPUT" || t.tagName === "SELECT")) return;
-      if (!root_.contains(t) && t.tagName !== "TEXTAREA" && t.tagName !== "BODY") return;
-      const items = Array.from(root_.querySelectorAll<HTMLElement>("[role=option], .seg, .mrow2")).filter((x) => !(x as HTMLButtonElement).disabled); if (!items.length) return;
+      const inside = root_.contains(t);
+      if (inside && (t.tagName === "SELECT" || t.tagName === "TEXTAREA" || (t as HTMLInputElement).type === "number")) return; // those use ↑/↓ themselves
+      if (!inside && t.tagName !== "TEXTAREA" && t.tagName !== "BODY") return;
+      const items = Array.from(root_.querySelectorAll<HTMLElement>("[role=option], .seg, .mrow2, input:not([type=hidden]), select, textarea, .sbody button, .sbody a[href]")).filter((x) => !(x as HTMLButtonElement).disabled && x.offsetParent !== null); if (!items.length) return;
       e.preventDefault(); e.stopPropagation(); let i = items.indexOf(document.activeElement as HTMLElement); if (i < 0) i = items.findIndex((x) => x.getAttribute("aria-selected") === "true");
-      items[e.key === "ArrowDown" ? (i + 1) % items.length : (i <= 0 ? items.length - 1 : i - 1)].focus();
+      const nx = items[e.key === "ArrowDown" ? (i + 1) % items.length : (i <= 0 ? items.length - 1 : i - 1)]; nx.focus(); nx.scrollIntoView({ block: "nearest" });
     };
     document.addEventListener("keydown", onKey, true); return () => document.removeEventListener("keydown", onKey, true);
     // eslint-disable-next-line react-hooks/exhaustive-deps
