@@ -5,6 +5,9 @@ import { Icon } from "./ui";
 import { ResumePicker } from "./ResumePicker";
 import { copyText, selectedText } from "../lib/clipboard";
 import { api, Slash, Hist } from "../lib/api";
+import { Rich } from "./Markdown";
+import { ToolCard, PermCard, AskCard, PlanCard, TurnFooter, TodoPanel, ContextRing, Thinking, fmtCost, pct, untilReset } from "./chat";
+import { ClaudeScreen, SCREEN_CMDS, Screen } from "./ClaudeScreens";
 import { msgsFromTranscript, type Msg } from "../lib/claude";
 
 const SRC_HINT: Record<string, string> = { skill: "Skill", user: "Your command", project: "Project command" };
@@ -12,79 +15,28 @@ const BUILTIN: Slash[] = [
   { name: "resume", desc: "Resume a past conversation in this project", source: "built-in" },
   { name: "clear", desc: "Start a fresh session", source: "built-in" },
   { name: "new", desc: "Start a fresh session", source: "built-in" },
+  { name: "compact", desc: "Summarize the conversation to free context", source: "built-in" },
+  { name: "model", desc: "Choose model and effort", source: "built-in" },
+  { name: "mcp", desc: "MCP servers and their state", source: "built-in" },
+  { name: "agents", desc: "Available sub-agents", source: "built-in" },
+  { name: "skills", desc: "Available skills", source: "built-in" },
+  { name: "plugins", desc: "Installed plugins", source: "built-in" },
+  { name: "usage", desc: "Plan usage and resets", source: "built-in" },
+  { name: "context", desc: "Context window fill", source: "built-in" },
+  { name: "cost", desc: "Tokens and cost of this session", source: "built-in" },
+  { name: "status", desc: "Model, folder, session", source: "built-in" },
+  { name: "memory", desc: "Edit CLAUDE.md", source: "built-in" },
+  { name: "help", desc: "What you can do here", source: "built-in" },
 ];
 // Interactive Claude Code commands that need the real terminal UI; they cannot run through `claude -p`.
-const TERMINAL_ONLY = new Set(["compact", "model", "config", "cost", "init", "login", "logout", "mcp", "memory", "permissions", "status", "vim", "agents", "hooks", "ide", "doctor", "help", "bug", "context", "usage", "theme", "terminal-setup"]);
+const TERMINAL_ONLY = new Set(["config", "init", "login", "logout", "permissions", "vim", "hooks", "ide", "doctor", "bug", "theme", "terminal-setup"]);
 
-const EXT = "php|ts|tsx|js|jsx|mjs|py|rs|json|md|css|scss|html|vue|yml|yaml|toml|sql|sh|lock|blade|txt|env|xml|go|java|rb|c|h|cpp|swift|kt";
-const FILE_BODY = `(?:\\.{0,2}/)?(?:[\\w@.+-]+/)*[\\w@.+-]+\\.(?:${EXT})(?::\\d+(?::\\d+)?)?`;
-const FILE_ONLY = new RegExp(`^${FILE_BODY}$`);
-/** Open a path Claude mentioned ("app/Foo.php", "src/a.ts:42", absolute paths) in Tern's editor. */
-function openMention(raw: string) {
-  const st = useStore.getState(); const proj = st.projects.find((x) => x.id === st.activeId); if (!proj) return;
-  const m = /^(.*?)(?::(\d+)(?::(\d+))?)?$/.exec(raw)!;
-  let path = m[1].replace(/^\.\//, "");
-  if (!path.startsWith("/")) path = `${cwdOf(proj, proj.sessions.find((x) => x.id === proj.activeSession))}/${path}`; // relative to where Claude ran
-  st.openFile(path, m[2] ? { line: Number(m[2]), col: m[3] ? Number(m[3]) : undefined } : undefined);
-}
-function FileLink({ path, code }: { path: string; code?: boolean }) {
-  const inner = code ? <code>{path}</code> : path;
-  return <a href="#" className="lnk file" title="Open in Tern" onClick={(e) => { e.preventDefault(); openMention(path); }}>{inner}</a>;
-}
-const TOKEN = new RegExp(`(\\*\\*[^*\\n]+\\*\\*|\`[^\`]+\`|\\[[^\\]]+\\]\\(https?:\\/\\/[^)\\s]+\\)|https?:\\/\\/[^\\s<>"'\`]+|${FILE_BODY})`);
-
-function Link({ href, children }: { href: string; children: React.ReactNode }) {
-  return <a href={href} className="lnk" onClick={(e) => { e.preventDefault(); api.openUrl(href); }}>{children}</a>;
-}
-function inline(para: string) {
-  return para.split(TOKEN).map((s, k) => {
-    if (s.startsWith("`") && s.endsWith("`") && s.length > 2) {
-      const inner = s.slice(1, -1);
-      return FILE_ONLY.test(inner) && (inner.includes("/") || /\.[a-z]+$/i.test(inner)) ? <FileLink key={k} path={inner} code /> : <code key={k}>{inner}</code>;
-    }
-    if (/^\*\*[^*]+\*\*$/.test(s)) return <strong key={k}>{s.slice(2, -2)}</strong>;
-    const md = /^\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)$/.exec(s);
-    if (md) return <Link key={k} href={md[2]}>{md[1]}</Link>;
-    if (/^https?:\/\//.test(s)) { const m = /[.,;:!?)\]]+$/.exec(s); const url = m ? s.slice(0, -m[0].length) : s; return <span key={k}><Link href={url}>{url}</Link>{m ? m[0] : ""}</span>; }
-    if (s && FILE_ONLY.test(s)) return <FileLink key={k} path={s} />;
-    return s;
-  });
-}
-
-function Para({ text }: { text: string }) {
-  const lines = text.split("\n");
-  const h = /^(#{1,4})\s+(.*)$/.exec(lines[0]);
-  if (h && lines.length === 1) return <p className="h">{inline(h[2])}</p>;
-  if (lines.every((l) => /^\s*[-*]\s+/.test(l))) return <ul>{lines.map((l, i) => <li key={i}>{inline(l.replace(/^\s*[-*]\s+/, ""))}</li>)}</ul>;
-  if (lines.every((l) => /^\s*\d+[.)]\s+/.test(l))) return <ol>{lines.map((l, i) => <li key={i}>{inline(l.replace(/^\s*\d+[.)]\s+/, ""))}</li>)}</ol>;
-  return <p>{lines.map((l, i) => <span key={i}>{i > 0 && <br />}{inline(l)}</span>)}</p>;
-}
-function Rich({ text, streaming }: { text: string; streaming?: boolean }) {
-  const blocks = text.split(/```/);
-  return (
-    <div className={"ai" + (streaming ? " streaming" : "")}>
-      {blocks.map((b, i) =>
-        i % 2 ? <pre key={i}>{b.replace(/^\w*\n/, "")}</pre> : b.split(/\n{2,}/).map((para, j) => <Para key={`${i}-${j}`} text={para} />))}
-    </div>
-  );
-}
-function Tool({ m }: { m: Extract<Msg, { kind: "tool" }> }) {
-  return (
-    <div className="tool">
-      <div className="trow2">
-        {m.state === "run" ? <span className="spin" aria-label="running" /> : m.state === "err" ? <Icon n="x" s={13} c="var(--red)" /> : <Icon n="check" s={13} c="var(--green)" />}
-        <b>{m.name}</b>{["Read", "Write", "Edit", "MultiEdit", "NotebookEdit"].includes(m.name) && m.summary ? <a href="#" className="tgt file" title="Open in Tern" onClick={(e) => { e.preventDefault(); openMention(m.summary); }}>{m.summary}</a> : <span className="tgt">{m.summary}</span>}
-      </div>
-      {m.diff && <div className="mini"><div className="del">− {m.diff.del}</div><div className="add">+ {m.diff.add}</div></div>}
-    </div>
-  );
-}
 function PaneHeader({ s, index, multi, onReview }: { s?: Session; index: number; multi: boolean; onReview: () => void }) {
   const { closeSession } = useStore();
   return (
     <div className="phead">
       {multi && <span className="grip" role="button" aria-label={`Drag pane ${index + 1}`} title="Drag onto another pane to swap">⠿</span>}
-      <span className={s?.status === "working" ? "pulse" : "sdot"} style={{ background: STATUS[s?.status ?? "idle"] }} />
+      <span className={s?.status === "working" || s?.status === "waiting" ? "pulse" : "sdot"} style={{ background: STATUS[s?.status ?? "idle"] }} />
       <span className="ptitle">{s?.title ?? "No session"}</span>
       {s?.wt && <span className={"wtchip" + (s.wt.merged ? " merged" : "")} title={`Worktree on branch ${s.wt.branch}, cut from ${s.wt.base}`}>⎇ {s.wt.branch}</span>}
       <span className="spacer" />
@@ -127,18 +79,25 @@ function Checkpoint({ m, onFiles, onRestore }: { m: Extract<Msg, { kind: "checkp
     </div>
   );
 }
-const STATUS: Record<string, string> = { working: "var(--clay)", done: "var(--green)", error: "var(--red)", idle: "var(--fa)" };
+const STATUS: Record<string, string> = { working: "var(--clay)", waiting: "var(--amber, #e6b450)", done: "var(--green)", error: "var(--red)", idle: "var(--fa)" };
 
 function SessionPane({ p, s, index, multi, focused }: { p: Project; s?: Session; index: number; multi: boolean; focused: boolean }) {
-  const { newSession, setSession, send: sendTo, stop: stopSession, setCenter, setSessionMode, resumeSession, flash, settings, drafts, setDraft, restoreCheckpoint, wtMerge, wtDiscard } = useStore();
-  const send = (t: string) => sendTo(t, s?.id);
+  const { newSession, setSession, send: sendTo, stop: stopSession, setCenter, setSessionMode, resumeSession, flash, settings, drafts, setDraft, restoreCheckpoint, wtMerge, wtDiscard, answerCard, unqueue, dismissSuggestion, forkSession } = useStore();
+  const rate = useStore((x) => x.rate);
+  const send = (t: string) => { const im = imgs; setImgs([]); return sendTo(t, s?.id, im.length ? { images: im } : undefined); };
   const stop = () => stopSession(s?.id);
   const [diff, setDiff] = useState<null | { title: string; a: string; b?: string; files: { path: string; code: string }[] }>(null);
   const draftKey = (s?.id ?? "new") + "@" + p.id;
   const text = drafts[draftKey] ?? "";
   const setText = (v: string) => setDraft(draftKey, v);
   const end = useRef<HTMLDivElement>(null);
-  const lastLen = (() => { const m = s?.msgs[s.msgs.length - 1]; return m?.kind === "text" ? m.text.length : 0; })();
+  const [screen, setScreen] = useState<Screen | null>(null);
+  const [find, setFind] = useState<string | null>(null);
+  const streamRef = useRef<HTMLDivElement>(null);
+  const jump = (d: -1 | 1) => { const el = streamRef.current; if (!el) return; const us = Array.from(el.querySelectorAll<HTMLElement>(".user")); const top = el.scrollTop; const tgt = d < 0 ? [...us].reverse().find((u) => u.offsetTop < top - 4) : us.find((u) => u.offsetTop > top + 4); if (tgt) el.scrollTo({ top: tgt.offsetTop - 6, behavior: "smooth" }); else el.scrollTo({ top: d < 0 ? 0 : el.scrollHeight, behavior: "smooth" }); };
+  const [imgs, setImgs] = useState<string[]>([]);
+  const [files, setFiles] = useState<string[]>([]);
+  const lastLen = (() => { const m = s?.msgs[s.msgs.length - 1]; return m?.kind === "text" || m?.kind === "thinking" ? m.text.length : 0; })();
   useEffect(() => { end.current?.scrollIntoView({ block: "end" }); }, [s?.msgs.length, s?.status, lastLen]);
   const changed = Object.keys(p.git).length;
   const MODES = ["acceptEdits", "plan", "bypassPermissions"];
@@ -158,7 +117,16 @@ function SessionPane({ p, s, index, multi, focused }: { p: Project; s?: Session;
   const q = /^\/(\S*)$/.exec(text)?.[1]?.toLowerCase();
   const all = [...BUILTIN, ...cmds.filter((c) => !BUILTIN.some((b) => b.name === c.name))];
   const items = q === undefined || dismissed ? [] : [...all.filter((c) => c.name.toLowerCase().startsWith(q)), ...all.filter((c) => !c.name.toLowerCase().startsWith(q) && c.name.toLowerCase().includes(q))].slice(0, 12);
-  useEffect(() => { setSel(0); setDismissed(false); }, [q]);
+  const at = /(?:^|\s)@([^\s@]*)$/.exec(text)?.[1];
+  useEffect(() => { if (at !== undefined && !files.length) api.searchFiles(cwdOf(p, s)).then((f) => setFiles(f.map((x) => x.startsWith(cwdOf(p, s) + "/") ? x.slice(cwdOf(p, s).length + 1) : x))).catch(() => {}); /* eslint-disable-next-line */ }, [at !== undefined]);
+  const fitems = at === undefined || dismissed ? [] : files.filter((f) => f.toLowerCase().includes(at.toLowerCase())).sort((a, b) => (a.toLowerCase().indexOf(at.toLowerCase()) - b.toLowerCase().indexOf(at.toLowerCase())) || a.length - b.length).slice(0, 8);
+  const pickFile = (f: string) => setText(text.replace(/@([^\s@]*)$/, "@" + f + " "));
+  useEffect(() => { setSel(0); setDismissed(false); }, [q, at]);
+  const onPaste = (e: React.ClipboardEvent) => {
+    const fs = Array.from(e.clipboardData.files).filter((f) => f.type.startsWith("image/")); if (!fs.length) return;
+    e.preventDefault();
+    fs.forEach((f) => { const r = new FileReader(); r.onload = () => setImgs((x) => [...x, String(r.result)]); r.readAsDataURL(f); });
+  };
   useEffect(() => { document.querySelector(".slashmenu .smi.on")?.scrollIntoView({ block: "nearest" }); }, [sel]);
   const openResume = () => { setText(""); api.claudeHistory(cwdOf(p, s)).then((h) => setHist(h)).catch(() => setHist([])); };
   const loadHist = async (h: Hist) => {
@@ -170,29 +138,52 @@ function SessionPane({ p, s, index, multi, focused }: { p: Project; s?: Session;
   const run = (name: string, rest = "") => {
     if (name === "resume") return openResume();
     if (name === "clear" || name === "new") { setText(""); newSession(); return; }
+    if (SCREEN_CMDS[name] && !cmds.some((c) => c.name === name && c.source !== "built-in")) { setText(""); if (!s) newSession(); setScreen(SCREEN_CMDS[name]); return; }
     if (TERMINAL_ONLY.has(name) && !cmds.some((c) => c.name === name)) { flash(`/${name} is an interactive Claude Code command — run it in the terminal`); return; }
     send(`/${name}${rest ? " " + rest : ""}`); setText("");
   };
   const submit = () => {
-    const t = text.trim(); if (!t) return;
-    if (t.startsWith("/")) { const [w, ...r] = t.slice(1).split(/\s+/); return run(w, r.join(" ")); }
+    const t = text.trim(); if (!t && !imgs.length) return;
+    if (t.startsWith("/") && !imgs.length) { const [w, ...r] = t.slice(1).split(/\s+/); return run(w, r.join(" ")); }
     send(text); setText("");
   };
-  const pick = (c: Slash) => { if (["resume", "clear", "new"].includes(c.name)) run(c.name); else setText(`/${c.name} `); };
+  const pick = (c: Slash) => { if (["resume", "clear", "new", "compact"].includes(c.name) || SCREEN_CMDS[c.name]) run(c.name); else setText(`/${c.name} `); };
+  const lastBefore = (i: number, kind: "text" | "user") => { for (let k = i - 1; k >= 0; k--) { const m = s!.msgs[k]; if (m.kind === kind) return m.text; } return ""; };
+  const renderMsg = (m: Msg, i: number) => {
+    if (!s) return null;
+    const live = s.status === "working" || s.status === "waiting";
+    if (find) { const hay = JSON.stringify(m.kind === "tool" ? { n: m.name, s: m.summary, r: m.result, k: m.kids } : m).toLowerCase(); if (!hay.includes(find.toLowerCase()) || m.kind === "turn" || m.kind === "checkpoint") return null; }
+    switch (m.kind) {
+      case "user": return <div key={i} className="user"><button className="uedit" aria-label="Edit and resend" title="Put this message back in the box to change it" onClick={() => { setText(m.text); setFind(null); }}>Edit</button>{m.images?.map((u, k) => <img key={k} className="uimg" src={u} alt="attached" />)}{m.text}</div>;
+      case "text": return <Rich key={i} text={m.text} streaming={m.streaming} />;
+      case "thinking": return settings.showThinking || !m.streaming ? <Thinking key={i} m={m} live={live && settings.showThinking} /> : null;
+      case "tool": return <ToolCard key={m.id || i} m={m} live={live} showThinking={settings.showThinking} />;
+      case "perm": return <PermCard key={m.id} m={m} onAnswer={(d) => answerCard(s.id, m.id, { decision: d })} />;
+      case "ask": return <AskCard key={m.id} m={m} onAnswer={(answers) => answerCard(s.id, m.id, { answers })} />;
+      case "plan": return <PlanCard key={m.id} m={m} onAnswer={(d, note) => answerCard(s.id, m.id, { decision: d, note })} />;
+      case "turn": return <TurnFooter key={i} m={m} onCopy={() => copyText(lastBefore(i, "text")).then(() => flash("Copied"))} onRetry={() => send(lastBefore(i, "user"))} onFork={() => forkSession(s.id)} />;
+      case "notice": return <div key={i} className="notice">{m.text}</div>;
+      case "checkpoint": return <Checkpoint key={i} m={m} onFiles={() => setDiff({ title: "This turn", a: m.before, b: m.after, files: m.files })} onRestore={() => restoreCheckpoint(s.id, i)} />;
+      case "error": return <div key={i} className="err">{m.text}</div>;
+    }
+  };
   return (
     <div className={"pane" + (focused ? " focus" : "") + (multi ? " multi" : "")} data-pane={index} onMouseDownCapture={() => { if (s && !focused) setSession(s.id); }}
-      onKeyDownCapture={(e) => { if (e.ctrlKey && !e.metaKey && !e.altKey && e.key.toLowerCase() === "c" && s?.status === "working") { e.preventDefault(); e.stopPropagation(); stop(); } }}>
+      onKeyDownCapture={(e) => { if (e.ctrlKey && !e.metaKey && !e.altKey && e.key.toLowerCase() === "c" && (s?.status === "working" || s?.status === "waiting")) { e.preventDefault(); e.stopPropagation(); stop(); } }}>
       {multi || s?.wt ? <PaneHeader s={s} index={index} multi={multi} onReview={() => s?.wt && setDiff({ title: `${s.wt.branch} → ${s.wt.base}`, a: s.wt.baseSha, files: [] })} /> : null}
+      {screen && s && <ClaudeScreen screen={screen} p={p} s={s} onClose={() => setScreen(null)} />}
       {hist && <ResumePicker hist={hist} onPick={loadHist} onClose={() => setHist(null)} />}
       {diff && s && <AgentDiff cwd={cwdOf(p, s)} {...diff} onClose={() => setDiff(null)} wt={s.wt ? { base: s.wt.base, branch: s.wt.branch, merged: !!s.wt.merged, merge: () => wtMerge(s.id), discard: () => { setDiff(null); wtDiscard(s.id); } } : undefined} />}
-      <div className="stream" onMouseUp={(e) => {
+      {find !== null && <div className="fbar"><input autoFocus aria-label="Search this conversation" placeholder="Search this conversation…" value={find} onChange={(e) => setFind(e.target.value)} onKeyDown={(e) => { if (e.key === "Escape") setFind(null); }} /><button className="chip" aria-label="Close search" onClick={() => setFind(null)}>✕</button></div>}
+      <div className="jump" aria-label="Jump between messages"><button aria-label="Previous message" onClick={() => jump(-1)}>↑</button><button aria-label="Next message" onClick={() => jump(1)}>↓</button></div>
+      <div ref={streamRef} className="stream" onMouseUp={(e) => {
         if (!settings.copyOnSelect) return;
         const el = e.currentTarget;
         setTimeout(() => { const t = selectedText(el); if (t) copyText(t).then((ok) => ok && flash("Copied")); }, 0);
       }}>
         {!s && <div className="empty"><div><div className="big">Claude</div><div>Start a session. Each session is its own Claude Code process in <b>{p.name}</b>.</div><button className="primary" onClick={() => newSession()}>New session</button></div></div>}
-        {s?.msgs.map((m, i) => m.kind === "user" ? <div key={i} className="user">{m.text}</div> : m.kind === "text" ? <Rich key={i} text={m.text} streaming={m.streaming} /> : m.kind === "tool" ? <Tool key={i} m={m} /> : m.kind === "checkpoint" ? <Checkpoint key={i} m={m} onFiles={() => setDiff({ title: "This turn", a: m.before, b: m.after, files: m.files })} onRestore={() => s && restoreCheckpoint(s.id, i)} /> : <div key={i} className="err">{m.text}</div>)}
-        {s?.status === "working" && <div className="thinking"><span className="spin" /> Working…</div>}
+        {s?.msgs.map((m, i) => renderMsg(m, i))}
+        {s && (s.status === "working" || s.status === "waiting") && <div className="thinking"><span className="spin" /> {s.status === "waiting" ? "Waiting for you…" : s.compacting ? "Compacting the conversation…" : s.thinkingTokens ? `Thinking · ${s.thinkingTokens} tokens` : "Working…"}</div>}
         <div ref={end} />
       </div>
       <div className="dock">
@@ -205,10 +196,24 @@ function SessionPane({ p, s, index, multi, focused }: { p: Project; s?: Session;
           </div>
           <div className="smfoot"><span><kbd>↑↓</kbd> navigate</span><span><kbd>⏎</kbd> select</span><span><kbd>esc</kbd> close</span><span className="spacer" /><span>{items.length} command{items.length > 1 ? "s" : ""}</span></div>
         </div>}
+        {s && s.todos && s.todos.length > 0 && <TodoPanel todos={s.todos} />}
+        {s?.queue && s.queue.length > 0 && <div className="queue" aria-label="Queued messages">{s.queue.map((q, i) => <span key={i} className="qchip" title="Sent when Claude finishes">{q.slice(0, 40)}<button aria-label="Remove queued message" onClick={() => unqueue(s.id, i)}>✕</button></span>)}</div>}
+        {s?.suggestion && s.status !== "working" && !text && <div className="suggest"><button className="chip" onClick={() => { setText(s.suggestion!); dismissSuggestion(s.id); }}>{s.suggestion}</button><button className="chip" aria-label="Dismiss suggestion" onClick={() => dismissSuggestion(s.id)}>✕</button></div>}
+        {!hist && fitems.length > 0 && <div className="slashmenu filemenu" role="listbox" aria-label="Files">
+          <div className="smlist">{fitems.map((f, i) => <button key={f} role="option" aria-selected={i === sel} className={"smi" + (i === sel ? " on" : "")} onMouseMove={() => setSel(i)} onMouseDown={(e) => e.preventDefault()} onClick={() => pickFile(f)}><span className="sicon">@</span><span className="stext"><span className="sname">{f.split("/").pop()}</span><span className="sdesc">{f}</span></span></button>)}</div>
+        </div>}
         {changed > 0 && (!multi || focused) && <div className="changes"><Icon n="diff" c="var(--clay)" /><span>{changed} file{changed > 1 ? "s" : ""} changed</span><button className="primary" onClick={() => setCenter("review")}>Review</button></div>}
         <div className="composer">
-          <textarea aria-label="Ask Claude" placeholder="Ask Claude…" value={text} onChange={(e) => setText(e.target.value)}
+          {imgs.length > 0 && <div className="imgs">{imgs.map((u, i) => <span key={i} className="imgchip"><img src={u} alt="pasted" /><button aria-label="Remove image" onClick={() => setImgs(imgs.filter((_, j) => j !== i))}>✕</button></span>)}</div>}
+          <textarea aria-label="Ask Claude" placeholder="Ask Claude…" value={text} onChange={(e) => setText(e.target.value)} onPaste={onPaste}
             onKeyDown={(e) => {
+              if (fitems.length) {
+                if (e.key === "ArrowDown") { e.preventDefault(); setSel((sel + 1) % fitems.length); return; }
+                if (e.key === "ArrowUp") { e.preventDefault(); setSel((sel - 1 + fitems.length) % fitems.length); return; }
+                if (e.key === "Escape") { e.preventDefault(); setDismissed(true); return; }
+                if (e.key === "Tab" || (e.key === "Enter" && !e.shiftKey)) { e.preventDefault(); pickFile(fitems[sel]); return; }
+              }
+              if (e.key === "Escape" && (s?.status === "working" || s?.status === "waiting")) { e.preventDefault(); stop(); return; }
               if (items.length) {
                 if (e.key === "ArrowDown") { e.preventDefault(); setSel((sel + 1) % items.length); return; }
                 if (e.key === "ArrowUp") { e.preventDefault(); setSel((sel - 1 + items.length) % items.length); return; }
@@ -219,10 +224,14 @@ function SessionPane({ p, s, index, multi, focused }: { p: Project; s?: Session;
             }} />
           <div className="crow">
             <FolderChip p={p} s={s} />
+            {s && s.msgs.length > 0 && <button className="chip" aria-label="Search conversation" title="Search this conversation" onClick={() => setFind(find === null ? "" : null)}><Icon n="search" s={13} /></button>}
             <button className={"chip" + (s?.mode === "bypassPermissions" ? " mode-warn" : "")} onClick={toggleMode} title="Cycle permission mode: Auto-edit → Plan → Full access" aria-label={`Permission mode: ${modeLabel}`}><Icon n="pencil" s={13} />{modeLabel}</button>
             <span className="spacer" />
-            {s?.cost != null && <span className="cost" title="Cost of this session so far (reported by Claude Code)">${s.cost < 0.01 ? "<0.01" : s.cost.toFixed(2)}{s.lastMs ? ` · ${(s.lastMs / 1000).toFixed(0)}s last` : ""}</span>}
-            {s?.status === "working"
+            {s && <button className="chip" aria-label="Model and effort" title="Model and effort" onClick={() => setScreen("model")}>{(s.model ?? "model").replace(/^claude-/, "").replace(/-\d.*$/, "")}{s.effort ? ` · ${s.effort}` : ""}</button>}
+            <ContextRing used={s?.ctx} window={s?.window} onClick={() => setScreen("context")} />
+            {rate?.five && <button className="chip meter" aria-label="Plan usage" title={`5-hour window, resets in ${untilReset(rate.five.resets)}`} onClick={() => setScreen("usage")}>{pct(rate.five.used)}%</button>}
+            {s && s.cost > 0 && <button className="cost" aria-label="Session cost" title="Cost of this session so far (reported by Claude Code)" onClick={() => setScreen("cost")}>{fmtCost(s.cost)}</button>}
+            {s?.status === "working" || s?.status === "waiting"
               ? <button className="send stopb" aria-label="Stop" onClick={() => stop()}><Icon n="stop" s={14} c="#1a0f0a" /></button>
               : <button className="send" aria-label="Send" onClick={submit}><Icon n="up" c="#1a0f0a" /></button>}
           </div>
@@ -241,7 +250,7 @@ const SPLITS: { id: Split; label: string; icon: React.ReactElement }[] = [
 ];
 
 export function ClaudePanel({ p }: { p: Project }) {
-  const { newSession, newWorktreeSession, setSession, closeSession, setSplit, swapPanes, layout, setLayout } = useStore();
+  const { newSession, newWorktreeSession, setSession, closeSession, setSplit, swapPanes, layout, setLayout, renameSession } = useStore();
   const canMax = layout.claudeDock === "side" && p.tabs.length > 0;
   const ids = paneIds(p);
   const shown = new Set(ids);
@@ -268,9 +277,9 @@ export function ClaudePanel({ p }: { p: Project }) {
       <div className="stabs" role="tablist">
         {p.sessions.map((x) => (
           <button key={x.id} role="tab" aria-selected={x.id === p.activeSession} className={"stab" + (x.id === p.activeSession ? " active" : "") + (shown.has(x.id) ? " shown" : "")} onClick={() => setSession(x.id)} title={x.wt ? `Worktree ${x.wt.branch}` : x.title}>
-            <span className={x.status === "working" ? "pulse" : "sdot"} style={{ background: STATUS[x.status] }} />
+            <span className={x.status === "working" || x.status === "waiting" ? "pulse" : "sdot"} style={{ background: STATUS[x.status] }} />
             {x.wt && <span className="wtmark" aria-label="Worktree session">⎇</span>}
-            <span className="stitle">{x.title}</span>{x.unread && <span className="count">•</span>}
+            <span className="stitle" onDoubleClick={(e) => { e.stopPropagation(); const t = prompt("Rename session", x.title); if (t) renameSession(x.id, t); }}>{x.title}</span>{x.unread && <span className="count">•</span>}
             <span role="button" aria-label={`Close ${x.title}`} className="x" onClick={(e) => { e.stopPropagation(); closeSession(x.id); }}><Icon n="x" s={12} /></span>
           </button>
         ))}

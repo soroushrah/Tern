@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { useStore, docs, viewRef, buildState } from "../lib/store";
-import { useLsp, statusKey, resetStatus } from "../lib/lsp";
+import { useLsp, statusKey, resetStatus, resetGroup } from "../lib/lsp";
 import { api } from "../lib/api";
 import { label } from "../lib/keymap";
 import { Icon } from "./ui";
@@ -14,7 +14,7 @@ const SERVERS = [
 const MODES: [string, string][] = [["acceptEdits", "Auto-edit: Claude edits files freely"], ["plan", "Plan: Claude only proposes, never edits"], ["bypassPermissions", "Full access: no permission checks (use with care)"]];
 
 export function Settings() {
-  const { settings, setSettings, setOverlay, keymap, keymapSource, activeId, projects, flash } = useStore();
+  const { settings, setSettings, setProjectEnv, setOverlay, keymap, keymapSource, activeId, projects, flash } = useStore();
   const p = projects.find((x) => x.id === activeId);
   const lsp = useLsp();
   const [busy, setBusy] = useState<string>();
@@ -26,6 +26,10 @@ export function Settings() {
     try {
       await api.lspInstall(lang);
       resetStatus(p.root, group);
+      for (const root of resetGroup(group)) { // other projects that were waiting for this shared server
+        const q = useStore.getState().projects.find((x) => x.root === root);
+        if (q && q.id !== p.id) for (const t of q.tabs) { const old = docs.get(t.path); if (old) docs.set(t.path, await buildState(q.root, t.path, old.doc.toString(), old.selection.main.head)); }
+      }
       for (const t of p.tabs) { const old = docs.get(t.path); if (old) docs.set(t.path, await buildState(p.root, t.path, old.doc.toString(), old.selection.main.head)); }
       const a = p.active ? docs.get(p.active) : undefined; if (a) viewRef.view?.setState(a);
       flash("Installed");
@@ -46,14 +50,28 @@ export function Settings() {
           <h3>Editor</h3>
           <div className="srow"><span>Build memory <small className="hint">Gradle and Xcode without the IDE. Auto = low-RAM on Macs under 12 GB (single-use JVM, capped heap, 2 workers)</small></span><div className="seg">{([["auto", "Auto"], ["low", "Low RAM"], ["fast", "Fast"]] as const).map(([v, l]) => <button key={v} aria-label={`Build memory ${l}`} className={settings.buildMode === v ? "on" : ""} onClick={() => setSettings({ buildMode: v })}>{l}</button>)}</div></div>
           <div className="srow"><span>Parallel builds <small className="hint">Android and iOS at the same time. Auto = only on Macs with 16 GB or more; otherwise they queue</small></span><div className="seg">{([["auto", "Auto"], ["on", "On"], ["off", "Off"]] as const).map(([v, l]) => <button key={v} aria-label={`Parallel builds ${l}`} className={settings.parallelBuilds === v ? "on" : ""} onClick={() => setSettings({ parallelBuilds: v })}>{l}</button>)}</div></div>
-          <div className="srow"><span>JDK path <small className="hint">Empty = auto-detect (JAVA_HOME, Homebrew, Android Studio's bundled JDK)</small></span><input className="sfield" aria-label="JDK path" placeholder="auto-detected" value={settings.javaHome} onChange={(e) => setSettings({ javaHome: e.target.value })} /></div>
-          <div className="srow"><span>Android SDK path <small className="hint">Empty = auto-detect (ANDROID_HOME, local.properties, ~/Library/Android/sdk)</small></span><input className="sfield" aria-label="Android SDK path" placeholder="auto-detected" value={settings.androidHome} onChange={(e) => setSettings({ androidHome: e.target.value })} /></div>
+          <div className="srow"><span>JDK path <small className="hint">All projects. Empty = auto-detect (JAVA_HOME, Homebrew, Android Studio's bundled JDK)</small></span><input className="sfield" aria-label="JDK path" placeholder="auto-detected" value={settings.javaHome} onChange={(e) => setSettings({ javaHome: e.target.value })} /></div>
+          <div className="srow"><span>Android SDK path <small className="hint">All projects. Empty = auto-detect (ANDROID_HOME, android/local.properties, ~/Library/Android/sdk)</small></span><input className="sfield" aria-label="Android SDK path" placeholder="auto-detected" value={settings.androidHome} onChange={(e) => setSettings({ androidHome: e.target.value })} /></div>
+          {p && <>
+            <div className="srow"><span>JDK path · {p.name} <small className="hint">Only this project (e.g. it needs JDK 17 while others use 21). Empty = use the setting above</small></span><input className="sfield" aria-label="JDK path for this project" placeholder={settings.javaHome || "same as all projects"} value={p.javaHome ?? ""} onChange={(e) => setProjectEnv(p.id, { javaHome: e.target.value })} /></div>
+            <div className="srow"><span>Android SDK path · {p.name} <small className="hint">Only this project. Empty = use the setting above</small></span><input className="sfield" aria-label="Android SDK path for this project" placeholder={settings.androidHome || "same as all projects"} value={p.androidHome ?? ""} onChange={(e) => setProjectEnv(p.id, { androidHome: e.target.value })} /></div>
+          </>}
           <label className="srow"><span>Reformat on save <em>(Pint, Prettier, ruff/black, rustfmt when found in the project)</em></span><input type="checkbox" checked={settings.formatOnSave} onChange={(e) => setSettings({ formatOnSave: e.target.checked })} /></label>
           <h3>Claude</h3>
           <div className="srow"><span>Default permission mode for new sessions</span>
             <select aria-label="Default Claude mode" value={settings.claudeMode} onChange={(e) => { if (e.target.value === "bypassPermissions" && !confirm("Full access lets Claude run any command and edit any file without asking. Continue?")) return; setSettings({ claudeMode: e.target.value }); }}>
               {MODES.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
             </select></div>
+          <div className="srow"><span>Model <small className="hint">for new sessions</small></span>
+            <select aria-label="Default Claude model" value={settings.model} onChange={(e) => setSettings({ model: e.target.value })}>
+              {[["", "Claude Code default"], ["opus", "Opus"], ["sonnet", "Sonnet"], ["haiku", "Haiku"]].map(([v, l]) => <option key={v} value={v}>{l}</option>)}</select></div>
+          <div className="srow"><span>Effort <small className="hint">how hard Claude thinks</small></span>
+            <select aria-label="Default Claude effort" value={settings.effort} onChange={(e) => setSettings({ effort: e.target.value })}>
+              {[["", "Default"], ["low", "Low"], ["medium", "Medium"], ["high", "High"], ["xhigh", "Extra high"], ["max", "Max"]].map(([v, l]) => <option key={v} value={v}>{l}</option>)}</select></div>
+          <div className="srow"><span>Keep Claude warm <small className="hint">minutes an idle session keeps its process (RAM); it resumes instantly after</small></span>
+            <input type="number" min={1} max={60} aria-label="Keep warm minutes" value={settings.keepWarmMin} onChange={(e) => setSettings({ keepWarmMin: Math.max(1, Math.min(60, Number(e.target.value) || 4)) })} style={{ width: 60 }} /></div>
+          <label className="srow"><span>Show thinking live <small className="hint">expand Claude's reasoning while it streams</small></span><input type="checkbox" aria-label="Show thinking" checked={settings.showThinking} onChange={(e) => setSettings({ showThinking: e.target.checked })} /></label>
+          <label className="srow"><span>Suggest next prompts <small className="hint">a one-click follow-up after each reply (costs a few tokens)</small></span><input type="checkbox" aria-label="Suggest prompts" checked={settings.suggestPrompts} onChange={(e) => setSettings({ suggestPrompts: e.target.checked })} /></label>
           <h3>Language servers {p && <em>· {p.name}</em>}</h3>
           {SERVERS.map((s) => {
             const st = p ? lsp[statusKey(p.root, s.group)] : undefined;

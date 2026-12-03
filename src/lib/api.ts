@@ -18,7 +18,7 @@ export interface Toolchain { mem_gb: number; java_home: string; android_home: st
 export interface Mem { total_gb: number; used_pct: number }
 export interface Slash { name: string; desc: string; source: string }
 export interface Hist { id: string; title: string; mtime: number; turns: number; branch: string }
-export type ClaudeEvent = { id: string; line?: string; done?: boolean; code?: number; stderr?: string };
+export type ClaudeEvent = { id: string; line?: string; done?: boolean; exited?: boolean; code?: number; stderr?: string };
 
 const b64 = (t: string) => { const u = new TextEncoder().encode(t); let r = ""; u.forEach((c) => (r += String.fromCharCode(c))); return btoa(r); };
 export const inTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
@@ -64,24 +64,89 @@ function demoDir(path: string): Entry[] {
   }
   return [...seen.values()].sort((a, b) => Number(b.is_dir) - Number(a.is_dir) || a.name.localeCompare(b.name));
 }
-function demoClaude(id: string, prompt: string) {
-  const emit = (o: object) => mockListeners.forEach((l) => l({ id, line: JSON.stringify(o) }));
-  const ev = (event: object) => emit({ type: "stream_event", event });
-  const stream = (at: number, parts: string[]) => {
-    setTimeout(() => ev({ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } }), at);
-    parts.forEach((t, i) => setTimeout(() => ev({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: t } }), at + 80 * (i + 1)));
-  };
-  const first = `I'll look at that: "${prompt}".`;
-  setTimeout(() => emit({ type: "system", subtype: "init", session_id: "demo-" + id }), 100);
-  stream(300, [first.slice(0, 8), first.slice(8, 16), first.slice(16)]);
-  setTimeout(() => emit({ type: "assistant", message: { content: [{ type: "text", text: first }] } }), 650);
-  setTimeout(() => emit({ type: "assistant", message: { content: [{ type: "tool_use", id: "t1", name: "Read", input: { file_path: `${DEMO_ROOT}/app/Services/CheckoutService.php` } }] } }), 800);
-  setTimeout(() => emit({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: "t1", content: "ok" }] } }), 1000);
-  const last = "Done. This is a demo reply from the in-browser mock.";
-  stream(1050, [last.slice(0, 12), last.slice(12, 30), last.slice(30)]);
-  setTimeout(() => emit({ type: "assistant", message: { content: [{ type: "text", text: last }] } }), 1400);
-  setTimeout(() => { emit({ type: "result", subtype: "success", is_error: false }); mockListeners.forEach((l) => l({ id, done: true, code: 0 })); }, 1600);
+// ---- demo Claude (browser only): a scripted live session that speaks the same stream-json as the real CLI, including
+// permission / question / plan requests and sub-agents, so the whole chat UI is testable without Claude.
+const demoLive = new Set<string>(); const demoTimers = new Map<string, ReturnType<typeof setTimeout>[]>();
+const demoAwait = new Map<string, (r: Record<string, any>) => void>(); const demoCost = new Map<string, number>();
+const demoEmit = (id: string, o: object) => mockListeners.forEach((l) => l({ id, line: JSON.stringify(o) }));
+const demoEv = (id: string, event: object, parent?: string) => demoEmit(id, { type: "stream_event", event, parent_tool_use_id: parent ?? null });
+function demoStart(id: string): Promise<void> { demoLive.add(id); return Promise.resolve(); }
+function demoStop(id: string) { (demoTimers.get(id) ?? []).forEach(clearTimeout); demoTimers.delete(id); if (demoLive.delete(id)) setTimeout(() => mockListeners.forEach((l) => l({ id, exited: true, code: 0 })), 10); }
+function demoWrite(id: string, line: string): Promise<void> {
+  if (!demoLive.has(id)) return Promise.reject("not-running");
+  const j = JSON.parse(line);
+  if (j.type === "user") { const c = j.message.content; demoTurn(id, typeof c === "string" ? c : c.filter((b: any) => b.type === "text").map((b: any) => b.text).join(" ")); }
+  else if (j.type === "control_response") { const k = demoAwait.get(j.response.request_id); if (k) { demoAwait.delete(j.response.request_id); k(j.response.response); } }
+  else if (j.type === "control_request") {
+    const r = j.request;
+    if (r.subtype === "interrupt") {
+      (demoTimers.get(id) ?? []).forEach(clearTimeout); demoTimers.set(id, []);
+      demoEmit(id, { type: "control_response", response: { subtype: "success", request_id: j.request_id, response: { still_queued: [] } } });
+      demoEmit(id, { type: "result", subtype: "error_during_execution", is_error: true, terminal_reason: "aborted_streaming", total_cost_usd: demoCost.get(id) ?? 0, duration_ms: 100, num_turns: 1, usage: {} });
+    } else demoEmit(id, { type: "control_response", response: { subtype: "success", request_id: j.request_id, response: r.subtype === "set_model" ? { model: "claude-" + r.model + "-5-5" } : { mode: r.mode } } });
+  }
+  return Promise.resolve();
 }
+function demoTurn(id: string, prompt: string) {
+  const timers: ReturnType<typeof setTimeout>[] = demoTimers.get(id) ?? []; demoTimers.set(id, timers);
+  const at = (ms: number, f: () => void) => timers.push(setTimeout(f, ms));
+  const emit = (o: object) => demoEmit(id, o);
+  const stream = (ms: number, parts: string[], block = "text", parent?: string) => {
+    at(ms, () => demoEv(id, { type: "content_block_start", index: 0, content_block: { type: block } }, parent));
+    parts.forEach((t, i) => at(ms + 80 * (i + 1), () => demoEv(id, { type: "content_block_delta", index: 0, delta: block === "text" ? { type: "text_delta", text: t } : { type: "thinking_delta", thinking: t } }, parent)));
+  };
+  const finish = (ms: number, cost = 0.0123) => at(ms, () => {
+    const total = (demoCost.get(id) ?? 0) + cost; demoCost.set(id, total);
+    emit({ type: "result", subtype: "success", is_error: false, total_cost_usd: total, duration_ms: ms, num_turns: 2,
+      usage: { input_tokens: 6, output_tokens: 412, cache_read_input_tokens: 18200, cache_creation_input_tokens: 940, output_tokens_details: { thinking_tokens: 96 } }, modelUsage: { "claude-sonnet-5-5": { contextWindow: 1000000 } } });
+  });
+  const ask = (reqId: string, tool: string, input: object, then: (r: Record<string, any>) => void) => { demoAwait.set(reqId, then); emit({ type: "control_request", request_id: reqId, request: { subtype: "can_use_tool", tool_name: tool, input, tool_use_id: "tu-" + reqId, permission_suggestions: [{ type: "setMode", mode: "acceptEdits", destination: "session" }] } }); };
+  const p = prompt.toLowerCase();
+  at(60, () => emit({ type: "system", subtype: "init", session_id: "demo-" + id, model: "claude-sonnet-5-5", claude_code_version: "2.1.335", permissionMode: "acceptEdits", tools: new Array(69).fill("t"),
+    mcp_servers: [{ name: "browser-use", status: "connected" }, { name: "drawio", status: "connected" }, { name: "pycharm", status: "failed" }], agents: ["Explore", "general-purpose", "Plan"], skills: ["pdf", "docx"], plugins: [{ name: "figma" }], slash_commands: ["review", "pdf"] }));
+  at(70, () => emit({ type: "rate_limit_event", rate_limit_info: { status: "allowed", unifiedWindows: { five_hour: { utilization: 0.18, resetsAt: Math.floor(Date.now() / 1000) + 7200 }, seven_day: { utilization: 0.3, resetsAt: Math.floor(Date.now() / 1000) + 86400 * 3 } } } }));
+  stream(120, ["Let me look at ", "how this works."], "thinking");
+  at(300, () => { emit({ type: "assistant", message: { content: [{ type: "thinking", thinking: "", signature: "x" }], usage: { input_tokens: 5, cache_read_input_tokens: 18000, cache_creation_input_tokens: 200 } } }); demoEv(id, { type: "content_block_stop", index: 0 }); });
+  if (p.includes("perm")) {
+    emit_after(at, emit, 400, { type: "assistant", message: { content: [{ type: "tool_use", id: "tw1", name: "Write", input: { file_path: DEMO_ROOT + "/notes.txt", content: "hello\n" } }] } });
+    at(500, () => ask("req-perm-" + Date.now(), "Write", { file_path: DEMO_ROOT + "/notes.txt", content: "hello\n" }, (r) => {
+      const ok = r.behavior === "allow";
+      emit({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: "tw1", is_error: !ok, content: ok ? "File created successfully" : "Permission denied by user" }] } });
+      emit({ type: "assistant", message: { content: [{ type: "text", text: ok ? "Created notes.txt." : "Okay, I did not write the file." }] } }); finish(60);
+    }));
+  } else if (p.includes("ask me")) {
+    at(400, () => ask("req-ask-" + Date.now(), "AskUserQuestion", { questions: [{ question: "Tabs or spaces?", header: "Indent", multiSelect: false, options: [{ label: "Tabs", description: "Use tab characters" }, { label: "Spaces", description: "Use spaces" }] }] }, (r) => {
+      const ans = Object.values(r.updatedInput?.answers ?? {}).join(", ");
+      emit({ type: "assistant", message: { content: [{ type: "text", text: "You chose " + ans + "." }] } }); finish(60);
+    }));
+  } else if (p.includes("plan it")) {
+    at(400, () => ask("req-plan-" + Date.now(), "ExitPlanMode", { plan: "# Plan\n\n1. Add `subtract` to `calc.py`\n2. Add a test\n\n```python\ndef subtract(a, b):\n    return a - b\n```" }, (r) => {
+      emit({ type: "assistant", message: { content: [{ type: "text", text: r.behavior === "allow" ? "Plan approved, starting." : "Revising: " + (r.message ?? "") }] } }); finish(60);
+    }));
+  } else if (p.includes("table")) {
+    const md = "Here is a comparison:\n\n| Tool | Speed | Notes |\n|---|:-:|--:|\n| Tern | fast | light |\n| Other | slow | heavy |\n\n```ts\nconst x = 1;\n```";
+    stream(320, [md.slice(0, 20), md.slice(20, 60), md.slice(60)]); at(700, () => emit({ type: "assistant", message: { content: [{ type: "text", text: md }] } })); finish(900);
+  } else if (p.includes("agent")) {
+    const tid = "ag1";
+    at(400, () => emit({ type: "assistant", message: { content: [{ type: "tool_use", id: tid, name: "Agent", input: { description: "Count files in folder", subagent_type: "general-purpose", prompt: "count" } }] } }));
+    at(450, () => emit({ type: "system", subtype: "task_started", task_id: "a1", tool_use_id: tid, description: "Count files in folder", subagent_type: "general-purpose", is_backgrounded: false }));
+    at(700, () => { emit({ type: "assistant", parent_tool_use_id: tid, message: { content: [{ type: "tool_use", id: "tb1", name: "Bash", input: { command: "ls | wc -l", description: "Count files" } }] } }); emit({ type: "system", subtype: "task_progress", task_id: "a1", tool_use_id: tid, usage: { total_tokens: 12100, tool_uses: 1, duration_ms: 900 }, last_tool_name: "Bash" }); });
+    at(950, () => { emit({ type: "user", parent_tool_use_id: tid, message: { content: [{ type: "tool_result", tool_use_id: "tb1", content: "2", is_error: false }] } }); emit({ type: "assistant", parent_tool_use_id: tid, message: { content: [{ type: "text", text: "There are 2 files." }] } }); });
+    at(1150, () => { emit({ type: "system", subtype: "task_notification", task_id: "a1", tool_use_id: tid, status: "completed", summary: "There are 2 files." }); emit({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: tid, content: "There are 2 files." }] } }); });
+    stream(1250, ["The ", "agent ", "found 2 files."]); at(1550, () => emit({ type: "assistant", message: { content: [{ type: "text", text: "The agent found 2 files." }] } })); finish(1700);
+  } else {
+    const first = `I'll look at that: "${prompt}".`;
+    stream(320, [first.slice(0, 8), first.slice(8, 16), first.slice(16)]);
+    at(650, () => emit({ type: "assistant", message: { content: [{ type: "text", text: first }] } }));
+    at(800, () => emit({ type: "assistant", message: { content: [{ type: "tool_use", id: "t1", name: "Read", input: { file_path: `${DEMO_ROOT}/app/Services/CheckoutService.php` } }] } }));
+    at(1000, () => emit({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: "t1", content: "<?php\nclass CheckoutService {}\n" }] } }));
+    const last = "Done. This is a demo reply from the in-browser mock.";
+    stream(1050, [last.slice(0, 12), last.slice(12, 30), last.slice(30)]);
+    at(1400, () => emit({ type: "assistant", message: { content: [{ type: "text", text: last }] } }));
+    finish(1600);
+  }
+}
+function emit_after(at: (ms: number, f: () => void) => void, emit: (o: object) => void, ms: number, o: object) { at(ms, () => emit(o)); }
 
 export interface Wt { path: string; branch: string; base: string; base_sha: string }
 export interface Change { path: string; code: string }
@@ -104,11 +169,10 @@ export const api = {
   gitAdd: (root: string, path: string): Promise<void> => (inTauri ? invoke("git_add", { root, path }) : Promise.resolve()),
   gitCommit: (root: string, message: string): Promise<string> => (inTauri ? invoke("git_commit", { root, message }) : Promise.resolve("demo")),
   searchFiles: (root: string, includeIgnored = false): Promise<string[]> => (inTauri ? invoke("search_files", { root, includeIgnored }) : Promise.resolve(Object.keys(demoFiles))),
-  claudeSend: (a: { id: string; cwd: string; prompt: string; resume?: string; mode?: string }): Promise<void> => {
-    if (inTauri) return invoke("claude_send", a);
-    demoClaude(a.id, a.prompt);
-    return Promise.resolve();
-  },
+  claudeStart: (a: { id: string; cwd: string; resume?: string; mode?: string; model?: string; effort?: string; fork?: boolean; suggest?: boolean }): Promise<void> =>
+    inTauri ? invoke("claude_start", { ...a, resume: a.resume ?? null, model: a.model ?? null, effort: a.effort ?? null, fork: a.fork ?? null, suggest: a.suggest ?? null, addDirs: null }) : demoStart(a.id),
+  claudeWrite: (id: string, line: string): Promise<void> => (inTauri ? invoke("claude_write", { id, line }) : demoWrite(id, line)),
+  homeDir: (): Promise<string> => (inTauri ? invoke("home_dir") : Promise.resolve("/Users/demo")),
   claudeSlash: (root: string): Promise<Slash[]> => (inTauri ? invoke("claude_slash", { root }) : Promise.resolve([
     { name: "review", desc: "Review the current changes", source: "project" }, { name: "pdf", desc: "Read and edit PDFs", source: "skill" }])),
   claudeHistory: (root: string): Promise<Hist[]> => (inTauri ? invoke("claude_history", { root }) : Promise.resolve([
@@ -120,7 +184,7 @@ export const api = {
     JSON.stringify({ type: "assistant", message: { content: [{ type: "text", text: "Done: the drawer now shows the item count." }] } })])),
   // WKWebView blocks window.open; links must go through the opener plugin.
   openUrl: (url: string): Promise<void> => (inTauri ? openUrl(url) : (window.open(url, "_blank"), Promise.resolve())),
-  claudeStop: (id: string): Promise<void> => (inTauri ? invoke("claude_stop", { id }) : Promise.resolve()),
+  claudeStop: (id: string): Promise<void> => (inTauri ? invoke("claude_stop", { id }) : (demoStop(id), Promise.resolve())),
   wtCreate: (root: string, name: string): Promise<Wt> => (inTauri ? invoke("wt_create", { root, name }) : Promise.resolve({ path: root + "/.tern-wt/" + name.replace(/\W+/g, "-"), branch: "tern/" + name.replace(/\W+/g, "-"), base: "main", base_sha: "base0" })),
   wtRemove: (root: string, path: string, branch: string): Promise<void> => (inTauri ? invoke("wt_remove", { root, path, branch }) : Promise.resolve()),
   wtMerge: (root: string, path: string, branch: string, message: string): Promise<string> => (inTauri ? invoke("wt_merge", { root, path, branch, message }) : Promise.resolve("merged")),

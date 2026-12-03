@@ -555,6 +555,9 @@ pub fn slash_commands_impl(root: &str, home: &str) -> Vec<Slash> {
     out
 }
 #[tauri::command]
+pub fn home_dir() -> String { home() }
+
+#[tauri::command]
 pub fn claude_slash(root: String) -> Vec<Slash> { slash_commands_impl(&root, &home()) }
 
 /// Claude Code stores a project's transcripts in ~/.claude/projects/<cwd with every non-alphanumeric char as '-'>/.

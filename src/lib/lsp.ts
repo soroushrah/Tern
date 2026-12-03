@@ -125,3 +125,13 @@ export async function stopServers(root: string) {
 }
 export function hasServers(root: string) { return [...clients.keys()].some((k) => k.startsWith(root + "::")); }
 export function resetStatus(root: string, group: string) { clients.delete(statusKey(root, group)); }
+/** The server was installed (it is shared, in ~/.tern): let every project that was stuck on "not installed" / "error" try again. */
+export function resetGroup(group: string): string[] {
+  const roots: string[] = [];
+  for (const k of [...clients.keys()]) {
+    if (!k.endsWith("::" + group)) continue;
+    const st = useLsp.getState()[k];
+    if (st && (st.state === "missing" || st.state === "error")) { clients.delete(k); roots.push(k.slice(0, -(group.length + 2))); useLsp.setState((x) => { const { [k]: _gone, ...rest } = x as Record<string, unknown>; return rest as typeof x; }, true); }
+  }
+  return roots;
+}

@@ -239,9 +239,82 @@ fn claude_send<R: tauri::Runtime>(
     Ok(())
 }
 
+/// One long-lived `claude` process per session, talked to over stdin (stream-json). Keeps permission prompts, interrupts,
+/// queued messages and model switches possible. Tern stops idle ones; `--resume` brings the conversation back.
+#[derive(Default)]
+pub struct LiveClaude(Mutex<HashMap<String, (u32, std::process::ChildStdin)>>);
+
+pub fn live_args(mode: &str, resume: Option<&str>, model: Option<&str>, effort: Option<&str>, fork: bool, suggest: bool, add_dirs: &[String]) -> Vec<String> {
+    let mut a: Vec<String> = ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--forward-subagent-text", "--permission-prompt-tool", "stdio", "--permission-mode"].iter().map(|s| s.to_string()).collect();
+    a.push(mode.to_string());
+    if let Some(r) = resume.filter(|r| !r.is_empty()) {
+        a.extend(["--resume".into(), r.into()]);
+        if fork { a.push("--fork-session".into()); }
+    }
+    if let Some(m) = model.filter(|m| !m.is_empty()) { a.extend(["--model".into(), m.into()]); }
+    if let Some(e) = effort.filter(|e| !e.is_empty()) { a.extend(["--effort".into(), e.into()]); }
+    if suggest { a.extend(["--prompt-suggestions".into(), "true".into()]); }
+    for d in add_dirs { a.extend(["--add-dir".into(), d.clone()]); }
+    a
+}
+
 #[tauri::command]
-fn claude_stop(state: State<Sessions>, id: String) {
+#[allow(clippy::too_many_arguments)]
+fn claude_start<R: tauri::Runtime>(
+    app: AppHandle<R>, live: State<LiveClaude>, id: String, cwd: String, resume: Option<String>, mode: Option<String>,
+    model: Option<String>, effort: Option<String>, fork: Option<bool>, suggest: Option<bool>, add_dirs: Option<Vec<String>>,
+) -> Result<(), String> {
+    if live.0.lock().unwrap().contains_key(&id) { return Ok(()); }
+    let args = live_args(&mode.unwrap_or_else(|| "acceptEdits".into()), resume.as_deref(), model.as_deref(), effort.as_deref(), fork.unwrap_or(false), suggest.unwrap_or(false), &add_dirs.unwrap_or_default());
+    let path = format!("{}:/opt/homebrew/bin:/usr/local/bin", std::env::var("PATH").unwrap_or_default());
+    let mut child = Command::new(claude_bin()).args(&args).current_dir(&cwd).env("PATH", path)
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())
+        .spawn().map_err(|e| format!("Could not start claude: {e}"))?;
+    let pid = child.id();
+    let stdin = child.stdin.take().ok_or("no stdin")?;
+    live.0.lock().unwrap().insert(id.clone(), (pid, stdin));
+    let stdout = child.stdout.take().unwrap();
+    let stderr = child.stderr.take().unwrap();
+    let (a2, id2) = (app.clone(), id.clone());
+    std::thread::spawn(move || {
+        let mut err = String::new();
+        for l in BufReader::new(stderr).lines().flatten() { err.push_str(&l); err.push('\n'); }
+        if !err.trim().is_empty() { let _ = a2.emit("claude", serde_json::json!({"id": id2, "stderr": err})); }
+    });
+    let live2 = app.state::<LiveClaude>().inner() as *const LiveClaude as usize;
+    std::thread::spawn(move || {
+        for l in BufReader::new(stdout).lines().flatten() { let _ = app.emit("claude", serde_json::json!({"id": id, "line": l})); }
+        let code = child.wait().ok().and_then(|s| s.code()).unwrap_or(-1);
+        // SAFETY: LiveClaude is managed state that lives as long as the app.
+        let live: &LiveClaude = unsafe { &*(live2 as *const LiveClaude) };
+        let mut m = live.0.lock().unwrap();
+        if m.get(&id).map(|(p, _)| *p) == Some(pid) { m.remove(&id); }
+        drop(m);
+        let _ = app.emit("claude", serde_json::json!({"id": id, "exited": true, "code": code}));
+    });
+    Ok(())
+}
+
+#[tauri::command]
+fn claude_write(live: State<LiveClaude>, id: String, line: String) -> Result<(), String> {
+    use std::io::Write;
+    let mut m = live.0.lock().unwrap();
+    let (_, stdin) = m.get_mut(&id).ok_or("not-running")?;
+    stdin.write_all(line.as_bytes()).and_then(|_| stdin.write_all(b"\n")).and_then(|_| stdin.flush()).map_err(|e| format!("not-running: {e}"))
+}
+
+#[tauri::command]
+fn claude_alive(live: State<LiveClaude>, id: String) -> bool {
+    live.0.lock().unwrap().contains_key(&id)
+}
+
+#[tauri::command]
+fn claude_stop(state: State<Sessions>, live: State<LiveClaude>, id: String) {
     if let Some(pid) = state.0.lock().unwrap().remove(&id) {
+        let _ = Command::new("kill").arg(pid.to_string()).status();
+    }
+    if let Some((pid, stdin)) = live.0.lock().unwrap().remove(&id) {
+        drop(stdin);
         let _ = Command::new("kill").arg(pid.to_string()).status();
     }
 }
@@ -355,15 +428,16 @@ pub fn run() {
             let _ = app.emit("menu", ev.id().0.clone());
         })
         .manage(PendingOpen::default())
+        .manage(LiveClaude::default())
         .manage(Sessions::default())
         .manage(extras::Lsp::default())
         .manage(extras::Terms::default())
         .invoke_handler(tauri::generate_handler![
             list_dir, read_file, write_file, git_status, git_branch, git_show_head, git_restore, git_add, git_commit, search_files,
-            claude_send, claude_stop, take_pending_opens, install_cli, app_bundle, selftest_config, selftest_report,
+            claude_send, claude_stop, claude_start, claude_write, claude_alive, take_pending_opens, install_cli, app_bundle, selftest_config, selftest_report,
             extras::lsp_start, extras::lsp_send, extras::lsp_stop, extras::lsp_available, extras::lsp_install, extras::lsp_init_options,
             extras::term_open, extras::term_write, extras::term_resize, extras::term_close,
-            extras::search_text, extras::index_symbols, extras::format_file, extras::formatter_name, extras::jetbrains_keymap, extras::claude_slash, extras::claude_history, extras::claude_transcript, run::project_info, run::toolchain, run::task_environment, run::sys_memory, run::notify, agents::wt_create, agents::wt_remove, agents::wt_merge, agents::checkpoint_create, agents::checkpoint_files, agents::checkpoint_restore, agents::git_show_rev
+            extras::search_text, extras::index_symbols, extras::format_file, extras::formatter_name, extras::jetbrains_keymap, extras::claude_slash, extras::home_dir, extras::claude_history, extras::claude_transcript, run::project_info, run::toolchain, run::task_environment, run::sys_memory, run::notify, agents::wt_create, agents::wt_remove, agents::wt_merge, agents::checkpoint_create, agents::checkpoint_files, agents::checkpoint_restore, agents::git_show_rev
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
@@ -527,6 +601,34 @@ mod tests {
         assert!(all.contains("S1"), "stdout line missing: {all}");
         assert!(all.contains("--resume RESUME-ID") && all.contains("--permission-mode plan") && all.contains("hello there"), "args wrong: {all}");
         assert!(all.contains("\"id\":\"sid1\""));
+    }
+
+    #[test]
+    fn live_session_takes_many_messages_on_stdin_and_reports_exit() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let d = tmp("claude-live");
+        let script = d.join("fake-claude-live");
+        fs::write(&script, "#!/bin/sh\necho \"ARGS $*\" 1>&2\nwhile IFS= read -r l; do echo \"GOT:$l\"; done\n").unwrap();
+        Command::new("chmod").arg("+x").arg(&script).status().unwrap();
+        unsafe { std::env::set_var("TERN_CLAUDE_BIN", &script) };
+        let app = tauri::test::mock_app();
+        app.manage(Sessions::default());
+        app.manage(LiveClaude::default());
+        let got = collect(&app, "claude");
+        claude_start(app.handle().clone(), app.state::<LiveClaude>(), "s1".into(), d.to_string_lossy().to_string(), Some("RID".into()), Some("manual".into()), Some("haiku".into()), Some("high".into()), Some(true), None, None).unwrap();
+        assert!(claude_alive(app.state::<LiveClaude>(), "s1".into()));
+        claude_start(app.handle().clone(), app.state::<LiveClaude>(), "s1".into(), d.to_string_lossy().to_string(), None, None, None, None, None, None, None).unwrap(); // idempotent
+        claude_write(app.state::<LiveClaude>(), "s1".into(), "first".into()).unwrap();
+        claude_write(app.state::<LiveClaude>(), "s1".into(), "second".into()).unwrap();
+        assert!(wait_for(&got, |s| s.contains("GOT:second"), 10), "{:?}", got.lock().unwrap());
+        assert!(got.lock().unwrap().join("\n").contains("GOT:first"));
+        claude_stop(app.state::<Sessions>(), app.state::<LiveClaude>(), "s1".into());
+        assert!(wait_for(&got, |s| s.contains("\"exited\":true"), 10), "no exit event");
+        assert!(wait_for(&got, |s| s.contains("ARGS"), 10), "no stderr");
+        let all = got.lock().unwrap().join("\n");
+        for want in ["--input-format stream-json", "--permission-prompt-tool stdio", "--permission-mode manual", "--resume RID", "--fork-session", "--model haiku", "--effort high", "--include-partial-messages"] { assert!(all.contains(want), "missing {want}: {all}"); }
+
+        assert!(claude_write(app.state::<LiveClaude>(), "s1".into(), "x".into()).is_err(), "writing after stop must fail so the UI restarts it");
     }
 
     /// Installs missing formatters on first use, then formats a deliberately ugly file in each language.

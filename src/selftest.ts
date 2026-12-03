@@ -55,5 +55,19 @@ export async function maybeSelfTest() {
     const text = s.msgs.filter((m) => m.kind === "text").map((m) => (m as { text: string }).text).join(" ");
     return ok && s.status === "done" && /pong/i.test(text) ? `ok reply="${text.slice(0, 40)}" cliId=${s.cliId?.slice(0, 8)}` : `status=${s.status} msgs=${JSON.stringify(s.msgs).slice(0, 300)}`;
   });
+  await t("real Claude asks permission through the control protocol, then continues on the same process", async () => {
+    const sid = proj().sessions[proj().sessions.length - 1].id; const cli = proj().sessions.find((x) => x.id === sid)!.cliId;
+    const t0 = proj().sessions.find((x) => x.id === sid)!.turns;
+    await st().send("Use the Write tool to create the file /tmp/tern-selftest-perm.txt containing the text hi. Then reply with exactly: tern-perm-ok");
+    const asked = await until(() => { const s = proj().sessions.find((x) => x.id === sid)!; return s.status === "waiting" || ((s.status === "done" || s.status === "error") && s.turns > t0); }, 90000);
+    let s = proj().sessions.find((x) => x.id === sid)!;
+    const card = s.msgs.find((m) => m.kind === "perm" && m.state === "pending") as { id: string } | undefined;
+    if (!asked || !card) return `no permission card; status=${s.status} msgs=${JSON.stringify(s.msgs).slice(0, 300)}`;
+    await st().answerCard(sid, card.id, { decision: "allow" });
+    const fin = await until(() => { const x = proj().sessions.find((y) => y.id === sid)!; return (x.status === "done" || x.status === "error") && x.turns > t0; }, 90000);
+    s = proj().sessions.find((x) => x.id === sid)!;
+    const text = s.msgs.filter((m) => m.kind === "text").map((m) => (m as { text: string }).text).join(" ");
+    return fin && s.status === "done" && /tern-perm-ok/.test(text) && s.cliId === cli ? `ok session kept (${s.cliId?.slice(0, 8)}), turns=${s.turns}, cost=$${s.cost.toFixed(3)}` : `status=${s.status} cliId=${s.cliId} vs ${cli} text=${text.slice(0, 120)}`;
+  });
   await invoke("selftest_report", { report: JSON.stringify(out, null, 2) });
 }

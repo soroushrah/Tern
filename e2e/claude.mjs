@@ -1,0 +1,100 @@
+// The Claude chat: thinking, tool cards, sub-agents, permission/question/plan cards, queue, meters, panels, @ files.
+import { chromium } from "playwright-core";
+const b = await chromium.launch({ executablePath: "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", headless: true });
+const pg = await (await b.newContext({ viewport: { width: 1440, height: 900 } })).newPage();
+const errs = []; pg.on("pageerror", (e) => errs.push("PAGEERR " + e.message)); pg.on("console", (m) => m.type() === "error" && !m.text().includes("404") && errs.push("CONSOLE " + m.text()));
+const ok = [], bad = []; const check = (n, c) => (c ? ok : bad).push(n);
+await pg.goto("http://localhost:1420/"); await pg.waitForTimeout(400);
+await pg.click('[aria-label="Open folder"]'); await pg.waitForTimeout(500);
+await pg.keyboard.press("Meta+Backquote"); await pg.waitForTimeout(300);
+const box = pg.locator('textarea[aria-label="Ask Claude"]').first();
+const say = async (t, wait) => { await box.click(); await box.fill(t); await box.press("Enter"); await pg.waitForTimeout(wait); };
+const stream = pg.locator(".pane.focus .stream");
+
+// plain turn: thinking, a tool call, answer, summary
+await say("hello there", 3000);
+check("thinking is shown as a collapsed 'Thought for' line", (await stream.locator(".think .thead").first().innerText()).startsWith("Thought"));
+check("the Read tool call is a card with its file", (await stream.locator(".tc", { hasText: "Read" }).count()) === 1 && (await stream.innerText()).includes("CheckoutService.php"));
+await stream.locator(".tc .trow2").first().click();
+check("expanding a tool card shows its result", (await stream.locator(".tdetail").innerText()).includes("class CheckoutService"));
+const foot = await stream.locator(".turn").last().innerText();
+check("turn footer shows time, cost, tokens in/out, cache", /1\.6s/.test(foot) && /\$0\.01/.test(foot) && /in/.test(foot) && /412 out/.test(foot) && /cached/.test(foot));
+check("context ring appears with the window size", (await pg.locator('.pane.focus [aria-label^="Context"]').count()) === 1);
+check("plan usage meter shows the 5-hour window (18%)", (await pg.locator('.pane.focus [aria-label="Plan usage"]').innerText()).includes("18%"));
+check("session cost chip appears", (await pg.locator('.pane.focus [aria-label="Session cost"]').count()) === 1);
+check("model chip shows the model", (await pg.locator('.pane.focus [aria-label="Model and effort"]').innerText()).includes("sonnet"));
+
+// permission card
+await say("perm please", 900);
+check("a permission card asks before Write", (await stream.locator('[aria-label="Permission: Write"]').count()) === 1);
+check("status is waiting while it is open (Stop stays)", (await pg.locator('.pane.focus [aria-label="Stop"]').count()) === 1);
+await stream.locator('[aria-label="Permission: Write"] button', { hasText: "Allow" }).first().click(); await pg.waitForTimeout(500);
+check("allowing continues the turn", (await stream.innerText()).includes("Created notes.txt."));
+await say("perm again", 900);
+await stream.locator('[aria-label="Permission: Write"]').last().locator("button", { hasText: "Deny" }).click(); await pg.waitForTimeout(500);
+check("denying tells Claude no", (await stream.innerText()).includes("I did not write the file"));
+
+// question card
+await say("ask me something", 800);
+check("a question card with options", (await stream.locator('[aria-label="Claude has a question"] .qopt').count()) === 2);
+await stream.locator(".qopt", { hasText: "Spaces" }).click(); await stream.locator('.card.ask button.primary').click(); await pg.waitForTimeout(500);
+check("the answer reaches Claude", (await stream.innerText()).includes("You chose Spaces."));
+
+// plan card
+await say("plan it", 800);
+check("plan card renders the plan with a code block", (await stream.locator('[aria-label="Plan"] .codeblk').count()) === 1);
+await stream.locator('[aria-label="Plan"] button', { hasText: "Keep planning" }).click();
+await stream.locator('[aria-label="Plan"] textarea').fill("add docs too"); await stream.locator('[aria-label="Plan"] button', { hasText: "Send feedback" }).click(); await pg.waitForTimeout(500);
+check("plan feedback is sent back", (await stream.innerText()).includes("Revising: add docs too"));
+
+// sub-agent
+await say("agent please", 2600);
+const ag = stream.locator(".tc.agent");
+check("sub-agent card shows its task, type, tokens and tools", (await ag.count()) === 1 && /Count files in folder/.test(await ag.innerText()) && /12\.1k tokens/.test(await ag.innerText()) && /general-purpose/.test(await ag.innerText()));
+check("the agent's own tool call is nested inside it", (await ag.locator(".kids .tc", { hasText: "Bash" }).count()) === 1);
+
+// queue: typed while working goes out after
+await say("first", 300); await say("second queued", 200);
+check("a message typed while Claude works is shown as queued", (await pg.locator('.pane.focus .qchip').count()) === 1);
+await pg.waitForTimeout(5200);
+check("…and is sent when the turn ends", (await stream.locator(".user", { hasText: "second queued" }).count()) === 1 && (await pg.locator(".pane.focus .qchip").count()) === 0);
+
+// native slash screens
+await say("/mcp", 300);
+check("/mcp shows servers with their state", (await pg.locator('.pane.focus [role=dialog] .srow').count()) === 3 && (await pg.locator(".pane.focus .sv.bad").innerText()) === "failed");
+await pg.click('.pane.focus [role=dialog] [aria-label="Close"]');
+await say("/usage", 300);
+check("/usage shows the 5-hour and weekly windows", (await pg.locator(".pane.focus .sbar").count()) === 2);
+await pg.click('.pane.focus [role=dialog] [aria-label="Close"]');
+await say("/model", 300);
+await pg.locator(".pane.focus .seg", { hasText: "Opus" }).click(); await pg.locator(".pane.focus .seg", { hasText: "High" }).click();
+check("/model switches model and effort", (await pg.locator('.pane.focus [aria-label="Model and effort"]').innerText()).includes("high"));
+await pg.click('.pane.focus [role=dialog] [aria-label="Close"]');
+await say("/memory", 300);
+check("/memory opens an editor for CLAUDE.md", (await pg.locator('.pane.focus textarea[aria-label="CLAUDE.md"]').count()) === 1);
+await pg.click('.pane.focus [role=dialog] [aria-label="Close"]');
+
+// @ files
+await box.click(); await box.fill("look at @Checkout"); await pg.waitForTimeout(400);
+check("@ suggests project files", (await pg.locator('.pane.focus [aria-label="Files"] [role=option]').count()) >= 1);
+await box.press("Enter");
+check("Enter inserts the file path", (await box.inputValue()).includes("@app/Services/CheckoutService.php"));
+await box.fill("");
+
+// markdown table + code copy
+await say("table please", 3000);
+check("markdown tables are rendered as tables", (await stream.locator(".mdtable tbody tr").count()) === 2 && (await stream.locator(".mdtable th").count()) === 3);
+check("code blocks have a language label and a Copy button", (await stream.locator(".codeblk .cbh", { hasText: "ts" }).count()) === 1 && (await stream.locator('.codeblk [aria-label="Copy code"]').count()) >= 1);
+// enhancements beyond the CLI
+check("code is syntax coloured", (await stream.locator(".codeblk .hl-tk, .codeblk .hl-tn").count()) >= 1);
+await pg.click('.pane.focus [aria-label="Search conversation"]'); await pg.keyboard.type("comparison"); await pg.waitForTimeout(200);
+check("searching the conversation keeps only matching messages", (await stream.locator(".user").count()) === 0 && (await stream.locator(".ai").count()) === 1);
+await pg.keyboard.press("Escape"); await pg.waitForTimeout(150);
+check("search closes and everything is back", (await stream.locator(".user").count()) >= 5);
+await stream.locator(".user", { hasText: "hello there" }).hover(); await stream.locator(".user", { hasText: "hello there" }).locator(".uedit").click();
+check("Edit puts an earlier message back in the box", (await box.inputValue()) === "hello there");
+await box.fill("");
+await pg.click('.pane.focus [aria-label="Previous message"]'); await pg.waitForTimeout(400);
+check("turn navigation scrolls up", (await stream.evaluate((e) => e.scrollTop)) >= 0);
+console.log("PASS", ok.length, ok.join(" | ")); console.log("FAIL", bad.length, bad.join(" | ")); console.log("ERRORS", errs.join("\n"));
+await b.close();

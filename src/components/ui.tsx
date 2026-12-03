@@ -9,6 +9,7 @@ const PATHS: Record<string, string> = {
   plus: "M12 5v14M5 12h14", check: "m5 12 5 5 9-10", x: "M6 6l12 12M18 6 6 18", up: "M12 19V5M6 11l6-6 6 6",
   diff: "M6 15.5V8a2 2 0 0 1 2-2h5M18 8.5V16a2 2 0 0 1-2 2h-5M6 15.5a2.5 2.5 0 1 0 0 5 2.5 2.5 0 0 0 0-5zM18 3.5a2.5 2.5 0 1 0 0 5 2.5 2.5 0 0 0 0-5z",
   spark: "M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8zM18 15l.8 2.2L21 18l-2.2.8L18 21l-.8-2.2L15 18l2.2-.8z", stop: "M7 7h10v10H7z", play: "M7 4.5v15l12-7.5z", dockside: "M4 5h16v14H4zM14 5v14", expand: "M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5", shrink: "M9 4v5H4M15 4v5h5M9 20v-5H4M15 20v-5h5", dockbottom: "M4 5h16v14H4zM4 13h16", moon: "M20 14.5A8 8 0 0 1 9.5 4 8 8 0 1 0 20 14.5z", pencil: "M4 20h4L19 9l-4-4L4 16z",
+  lock: "M7 11V8a5 5 0 0 1 10 0v3M5 11h14v9H5z", help: "M9.5 9a2.5 2.5 0 1 1 3.5 2.3c-.7.4-1 .9-1 1.7M12 17h.01M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18z", list: "M8 6h12M8 12h12M8 18h12M4 6h.01M4 12h.01M4 18h.01", gear: "M12 9a3 3 0 1 0 0 6 3 3 0 0 0 0-6zM12 3v3M12 18v3M3 12h3M18 12h3M5.6 5.6l2.1 2.1M16.3 16.3l2.1 2.1M18.4 5.6l-2.1 2.1M7.7 16.3l-2.1 2.1",
   term: "M3 7a3 3 0 0 1 3-3h12a3 3 0 0 1 3 3v10a3 3 0 0 1-3 3H6a3 3 0 0 1-3-3zM7 10l3 2.5L7 15M12 15h5",
 };
 export function Icon({ n, s = 16, c }: { n: string; s?: number; c?: string }) {

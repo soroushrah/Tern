@@ -15,7 +15,8 @@ A light desktop IDE (Tauri + React + CodeMirror) with your JetBrains keymap and 
 - Your JetBrains keymap is read from PhpStorm at start-up (active keymap + its parents, from the IDE's own files).
   Double Shift opens Search Everywhere: Files, Classes, Symbols, Actions, Text, Recent.
 - Reformat (`ReformatCode`) runs Pint, Prettier, ruff/black or rustfmt found in the project. Optional "reformat on save".
-- Claude Code: each session is its own `claude -p` process; sessions keep running in the background. Modes: Auto-edit, Plan, Full access.
+- Claude Code: each session is one long-lived `claude` process (stream-json + control protocol), so follow-ups are instant and an idle one is stopped after a few minutes (RAM) and resumed on the next message. Modes: Auto-edit, Plan, Full access.
+- The chat goes beyond the CLI: live thinking, expandable tool cards (input, output, diff), nested sub-agent cards with tokens, permission / question / plan-approval cards, message queue, Esc/⌃C interrupt, model/effort switching, context ring, plan-usage meter, per-turn tokens+cost, tables and syntax-coloured code with Copy, `@file` completion, image paste, `/mcp /agents /skills /plugins /usage /context /cost /status /memory /model` as screens, search inside a conversation, Edit-and-resend, turn jump, Retry, Fork, checkpoints with Restore.
 - Review Claude's changes in a side-by-side diff with per-hunk revert, stage and commit.
 - Integrated terminal (real PTY), resizable panels, dark/light theme, tabs restored after restart.
 

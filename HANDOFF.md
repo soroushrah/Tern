@@ -39,6 +39,9 @@ highlight → "Ask Claude" (⌘⌥K); Run panel (⌃R) with scripts + Capacitor 
 "Ask Claude to fix" for failed tasks; LSP (PHP, TS/JS, Python, Rust); formatters; Vue highlighting/Prettier/⌘N;
 auto-save; ⌥-click a tab × closes the others; native File/Claude menus; `tern .` command; .pkg/.dmg installers.
 
+## Claude engine (new)
+`src/lib/claude.ts` parses stream-json into events, `src/lib/session.ts` is the pure reducer, `store.ts` owns one live process per session (`claude_start/claude_write/claude_stop` in lib.rs; idle reaper; interrupt with 3 s kill fallback guarded by `turnGen`). The browser demo backend (`demoStart/demoWrite` in api.ts) speaks the same protocol, including permission/question/plan requests and sub-agents. Tests: `npx vitest run`, `node e2e/ui.mjs && node e2e/features.mjs && node e2e/claude.mjs`, native self-test (10 checks, incl. a real permission round-trip). PARITY.md lists what was investigated.
+
 ## Decisions worth knowing
 - Builds are headless (`gradlew`, `xcodebuild`), never Android Studio/Xcode UIs. Under 12 GB RAM: low-RAM Gradle flags and heavy builds queue one at a time; parallel from 16 GB. Both overridable in Settings.
 - Tool detection is per Mac (JDK, Android SDK, Xcode, CocoaPods) — nothing is hard-coded to the dev machine.

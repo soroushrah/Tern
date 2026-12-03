@@ -4,14 +4,18 @@ import { EditorView } from "@codemirror/view";
 import { api, Entry, ProjectInfo, Toolchain, Mem } from "./api";
 import { baseExtensions, kindOf, languageFor } from "./editor";
 import { buildKeymap, parseJetBrainsKeymap, resolveChain, USER_KEYMAP_XML, Action } from "./keymap";
-import { Msg, parseLine } from "./claude";
+import { Msg, parse } from "./claude";
+import { ConvoFields, Status, blankConvo, reduce, resolveCard } from "./session";
 import { RunTask, parallelFor } from "./tasks";
 import { make as makeTerm, note as termNote, hooks as termHooks, tail as termTail } from "./terms";
 import { lspExtensionFor, setDisplayHook, stopServers, hasServers } from "./lsp";
 
 export interface Tab { path: string; dirty: boolean }
-export type Status = "idle" | "working" | "done" | "error";
-export interface Session { id: string; title: string; cliId?: string; status: Status; msgs: Msg[]; unread: boolean; mode: string; cost?: number; lastMs?: number; wt?: Worktree; cwd?: string }
+export type { Status };
+export interface Session extends ConvoFields {
+  id: string; title: string; unread: boolean; mode: string; wt?: Worktree; cwd?: string;
+  modelPref?: string; effort?: string; queue?: string[]; fork?: boolean; restart?: boolean;
+}
 export interface Worktree { path: string; branch: string; base: string; baseSha: string; merged?: boolean }
 /** Claude pane layouts: one, two side by side, two stacked, three (two on top, one below), four (2×2). */
 export type Split = "1" | "2c" | "2r" | "3" | "4";
@@ -33,16 +37,17 @@ export interface Project {
   id: string; name: string; root: string; color: string;
   tabs: Tab[]; active?: string; expanded: Record<string, boolean>; dirs: Record<string, Entry[]>;
   git: Record<string, string>; touched: string[]; branch?: string;
-  selDir?: string; webBuild?: string; sessions: Session[]; activeSession?: string; terms: TermTab[]; activeTerm?: string;
+  selDir?: string; webBuild?: string; javaHome?: string; androidHome?: string; sessions: Session[]; activeSession?: string; terms: TermTab[]; activeTerm?: string;
   restore?: Restore; asleep?: boolean; lastActive: number; split: Split; panes: string[];
 }
 export type Overlay = null | "search" | "switcher" | "commit" | "settings" | "run";
 export type Center = "editor" | "review";
-export interface Settings { theme: "dark" | "light"; fontSize: number; formatOnSave: boolean; claudeMode: string; copyOnSelect: boolean; autoSave: boolean; buildMode: "auto" | "low" | "fast"; parallelBuilds: "auto" | "on" | "off"; javaHome: string; androidHome: string }
+export interface Settings { theme: "dark" | "light"; fontSize: number; formatOnSave: boolean; claudeMode: string; copyOnSelect: boolean; autoSave: boolean; buildMode: "auto" | "low" | "fast"; parallelBuilds: "auto" | "on" | "off"; javaHome: string; androidHome: string; model: string; effort: string; keepWarmMin: number; suggestPrompts: boolean; showThinking: boolean }
 export interface Layout { tree: number; claude: number; term: number; claudeDock: "side" | "bottom"; claudeH: number; claudeOpen: boolean; claudeMax: boolean }
 
 interface S {
   projects: Project[]; activeId?: string; overlay: Overlay; searchTab: string; searchQ: string; searchScope: string; center: Center;
+  rate?: { five?: { used: number; resets: number }; week?: { used: number; resets: number } };
   runs: Record<string, RunRec>; runInfo: Record<string, { info: ProjectInfo; tc: Toolchain }>; mem?: Mem;
   runTask: (t: RunTask, opts?: { after?: string }) => string; stopRun: (id: string) => void; rerunRun: (id: string) => void;
   refreshRun: () => Promise<void>; setWebBuild: (script: string) => void; runExit: (id: string, code: number | null) => void;
@@ -55,14 +60,17 @@ interface S {
   autoSave: (path: string) => void; flushSaves: () => Promise<void>;
   save: () => Promise<void>; reformat: () => Promise<void>; refreshGit: (id?: string) => Promise<void>; reloadClean: (id: string) => Promise<void>;
   navBack: (d: -1 | 1) => void;
-  newSession: () => string; setSession: (id: string) => void; send: (text: string, sid?: string) => Promise<void>; stop: (sid?: string) => void;
+  newSession: () => string; setSession: (id: string) => void; send: (text: string, sid?: string, opts?: { images?: string[] }) => Promise<void>; stop: (sid?: string) => void;
+  setModel: (sid: string, alias: string) => void; setEffort: (sid: string, effort: string) => void;
+  answerCard: (sid: string, id: string, a: { decision?: "allow" | "allowAlways" | "deny"; note?: string; answers?: Record<string, string> }) => Promise<void>;
+  unqueue: (sid: string, i: number) => void; renameSession: (sid: string, title: string) => void; dismissSuggestion: (sid: string) => void; forkSession: (sid: string) => void;
   setSessionCwd: (sid: string, cwd?: string) => void; setSplit: (s: Split) => void; swapPanes: (i: number, j: number) => void; showInPane: (index: number, sid: string) => void;
   newWorktreeSession: (name?: string) => Promise<string>; wtMerge: (sid: string) => Promise<void>; wtDiscard: (sid: string) => Promise<void>;
   restoreCheckpoint: (sid: string, idx: number) => Promise<void>; askFix: (runId: string) => Promise<void>;
   setSessionMode: (mode: string, sid?: string) => void; closeSession: (id: string) => void; resumeSession: (cliId: string, title: string, msgs: Msg[], cwd?: string) => void;
   openTerm: () => void; closeTerm: (id: string) => void; setTerm: (id: string) => void;
   setOverlay: (o: Overlay, tab?: string, q?: string, scope?: string) => void; selectDir: (path?: string) => void; setCenter: (c: Center) => void; flash: (t: string) => void;
-  setSettings: (s: Partial<Settings>) => void; setLayout: (l: Partial<Layout>) => void; loadKeymap: () => Promise<void>;
+  setSettings: (s: Partial<Settings>) => void; setProjectEnv: (id: string, e: { javaHome?: string; androidHome?: string }) => void; setLayout: (l: Partial<Layout>) => void; loadKeymap: () => Promise<void>;
 }
 
 const COLORS = ["#7aa2ff", "#5fd3a8", "#f2b66d", "#b794f6", "#f08aa0", "#5fd3d0"];
@@ -103,7 +111,7 @@ function load(): { projects: Project[]; activeId?: string } {
   return { projects: [] };
 }
 const initial = load();
-const settings0: Settings = { theme: "dark", fontSize: 13, formatOnSave: false, claudeMode: "acceptEdits", copyOnSelect: true, autoSave: true, buildMode: "auto", parallelBuilds: "auto", javaHome: "", androidHome: "", ...readJSON<Partial<Settings>>(SKEY, {}) };
+const settings0: Settings = { theme: "dark", fontSize: 13, formatOnSave: false, claudeMode: "acceptEdits", copyOnSelect: true, autoSave: true, buildMode: "auto", parallelBuilds: "auto", javaHome: "", androidHome: "", model: "", effort: "", keepWarmMin: 4, suggestPrompts: false, showThinking: true, ...readJSON<Partial<Settings>>(SKEY, {}) };
 const layout0: Layout = { tree: 264, claude: 392, term: 240, claudeDock: "side", claudeH: 300, claudeOpen: false, claudeMax: false, ...readJSON<Partial<Layout>>(LKEY, {}) };
 export function applyTheme(s: Settings) {
   document.documentElement.dataset.theme = s.theme;
@@ -112,30 +120,57 @@ export function applyTheme(s: Settings) {
 applyTheme(settings0);
 
 const pendingBefore = new Map<string, string>();
-// ---- streaming: text deltas are coalesced (~every 40 ms) so a fast stream does not re-render the whole app per token
-const deltas = new Map<string, string>(); let deltaTimer: ReturnType<typeof setTimeout> | undefined;
+
+// ---- Claude process manager: one long-lived `claude` per session (stdin = stream-json), stopped when idle, resumed on demand
+const live = new Set<string>();           // sessions whose process is running
+const touchedAt = new Map<string, number>(); // last activity, for the idle reaper
+const intentionalStop = new Set<string>();
+const projOf = (sid: string) => useStore.getState().projects.find((p) => p.sessions.some((x) => x.id === sid));
+const sessOf = (sid: string) => projOf(sid)?.sessions.find((x) => x.id === sid);
 function mapSession(sid: string, f: (x: Session) => Partial<Session>) {
   useStore.setState((s) => ({ projects: s.projects.map((p) => (p.sessions.some((x) => x.id === sid) ? { ...p, sessions: p.sessions.map((x) => (x.id === sid ? { ...x, ...f(x) } : x)) } : p)) }));
 }
-function appendText(msgs: Msg[], text: string): Msg[] {
-  const last = msgs[msgs.length - 1];
-  if (last?.kind === "text" && last.streaming) return [...msgs.slice(0, -1), { ...last, text: last.text + text }];
-  return [...msgs, { kind: "text", text, streaming: true }];
-}
+// text/thinking deltas are coalesced (~every 40 ms) so a fast stream does not re-render the app per token
+const pend = new Map<string, { text: string; thinking: string }>(); let flushTimer: ReturnType<typeof setTimeout> | undefined;
 function flushDeltas(sid?: string) {
-  for (const [id, t] of [...deltas]) { if (sid && id !== sid) continue; deltas.delete(id); mapSession(id, (x) => ({ msgs: appendText(x.msgs, t) })); }
-}
-function queueDelta(sid: string, t: string) { deltas.set(sid, (deltas.get(sid) ?? "") + t); if (!deltaTimer) deltaTimer = setTimeout(() => { deltaTimer = undefined; flushDeltas(); }, 40); }
-/** The complete assistant message replaces the streamed text it was built from (no duplicate bubble). */
-function mergeFinal(msgs: Msg[], add: Msg[]): Msg[] {
-  const out = [...msgs];
-  for (const m of add) {
-    if (m.kind === "text") { const i = out.findIndex((x) => x.kind === "text" && x.streaming); if (i >= 0) { out[i] = { kind: "text", text: m.text }; continue; } }
-    out.push(m);
+  for (const [id, d] of [...pend]) {
+    if (sid && id !== sid) continue; pend.delete(id);
+    if (d.thinking) mapSession(id, (x) => reduce(x, { t: "delta", block: "thinking", text: d.thinking }));
+    if (d.text) mapSession(id, (x) => reduce(x, { t: "delta", block: "text", text: d.text }));
   }
-  return out;
 }
-const settled = (msgs: Msg[]): Msg[] => msgs.filter((m) => !(m.kind === "text" && m.streaming && !m.text)).map((m) => (m.kind === "text" && m.streaming ? { kind: "text", text: m.text } : m));
+function queueDelta(sid: string, block: "text" | "thinking", text: string) {
+  const d = pend.get(sid) ?? { text: "", thinking: "" }; d[block] += text; pend.set(sid, d);
+  if (!flushTimer) flushTimer = setTimeout(() => { flushTimer = undefined; flushDeltas(); }, 40);
+}
+const rid = () => Math.random().toString(36).slice(2) + Date.now().toString(36);
+const control = (request: Record<string, unknown>) => ({ type: "control_request", request_id: rid(), request });
+const toBlocks = (text: string, images?: string[]) => images?.length
+  ? [...images.map((u) => { const m = /^data:([^;]+);base64,(.*)$/.exec(u); return { type: "image", source: { type: "base64", media_type: m?.[1] ?? "image/png", data: m?.[2] ?? "" } }; }), { type: "text", text }]
+  : text;
+
+async function ensureLive(sid: string) {
+  if (live.has(sid)) return;
+  const st = useStore.getState(); const p = projOf(sid); const s = sessOf(sid); if (!p || !s) throw new Error("session not found");
+  await api.claudeStart({ id: sid, cwd: cwdOf(p, s), resume: s.cliId, mode: s.mode, model: s.modelPref, effort: s.effort, fork: s.fork, suggest: st.settings.suggestPrompts });
+  live.add(sid); mapSession(sid, () => ({ fork: false, lastTotal: 0, restart: false }));
+}
+async function writeLine(sid: string, obj: unknown) {
+  touchedAt.set(sid, Date.now());
+  await ensureLive(sid);
+  try { await api.claudeWrite(sid, JSON.stringify(obj)); }
+  catch { live.delete(sid); await ensureLive(sid); await api.claudeWrite(sid, JSON.stringify(obj)); } // the process was gone: start it again (--resume) and retry once
+}
+
+/** What is kept across restarts: enough to read the conversation, without megabytes of tool output or pasted images. */
+function slimMsgs(msgs: Msg[]): Msg[] {
+  return msgs.map((m): Msg => {
+    if (m.kind === "tool") return { ...m, input: undefined, t0: undefined, open: undefined, result: m.result?.slice(0, 1500), kids: m.kids && slimMsgs(m.kids).slice(-30) };
+    if (m.kind === "user") return { ...m, images: undefined };
+    if (m.kind === "text" || m.kind === "thinking") return { ...m, open: undefined, streaming: undefined, ...(m.kind === "thinking" ? { text: m.text.slice(0, 4000), t0: undefined } : {}) } as Msg;
+    return m;
+  });
+}
 function setRun(id: string, f: Partial<RunRec>) {
   useStore.setState((st) => (st.runs[id] ? { runs: { ...st.runs, [id]: { ...st.runs[id], ...f } } } : {}));
 }
@@ -164,7 +199,7 @@ async function startRun(id: string) {
   const st = useStore.getState(); const r = st.runs[id]; const proj = st.projects.find((p) => p.id === r.projectId);
   if (!proj) return;
   try {
-    const env = await api.taskEnvironment(proj.root, st.settings.javaHome, st.settings.androidHome);
+    const env = await api.taskEnvironment(proj.root, proj.javaHome || st.settings.javaHome, proj.androidHome || st.settings.androidHome);
     await api.termOpen(id, proj.root, 110, 28, r.cmd, env);
   } catch (e) { termNote(id, String(e)); useStore.getState().runExit(id, 1); }
 }
@@ -218,6 +253,7 @@ export const useStore = create<S>((set, get) => {
     setOverlay: (overlay, tab = "all", q = "", scope = "") => set({ overlay, searchTab: tab, searchQ: q, searchScope: scope }),
     selectDir: (path) => { const p = cur(); if (p) patch(p.id, () => ({ selDir: path })); },
     setCenter: (center) => set({ center }),
+    setProjectEnv: (id, e) => { patch(id, () => e); void get().refreshRun(); },
     setSettings: (s) => { const settings = { ...get().settings, ...s }; applyTheme(settings); set({ settings }); localStorage.setItem(SKEY, JSON.stringify(settings)); },
     setLayout: (l) => { const layout = { ...get().layout, ...l }; set({ layout }); localStorage.setItem(LKEY, JSON.stringify(layout)); },
     loadKeymap: async () => {
@@ -388,7 +424,7 @@ export const useStore = create<S>((set, get) => {
 
     newSession: () => {
       const p = cur(); if (!p) return "";
-      const s: Session = { id: uid(), title: `Session ${p.sessions.length + 1}`, status: "idle", msgs: [], unread: false, mode: get().settings.claudeMode };
+      const s: Session = { ...blankConvo(), id: uid(), title: `Session ${p.sessions.length + 1}`, unread: false, mode: get().settings.claudeMode, modelPref: get().settings.model || undefined, effort: get().settings.effort || undefined };
       patch(p.id, (q) => {
         const vis = paneIds(q), n = SPLIT_N[q.split];
         const at = Math.max(0, vis.indexOf(q.activeSession ?? ""));
@@ -422,7 +458,7 @@ export const useStore = create<S>((set, get) => {
       let ids = paneIds(p).slice(0, n);
       for (const x of p.sessions) if (ids.length < n && !ids.includes(x.id)) ids.push(x.id);
       const made: Session[] = [];
-      while (ids.length < n) { const x: Session = { id: uid(), title: `Session ${p.sessions.length + made.length + 1}`, status: "idle", msgs: [], unread: false, mode: get().settings.claudeMode }; made.push(x); ids.push(x.id); }
+      while (ids.length < n) { const x: Session = { ...blankConvo(), id: uid(), title: `Session ${p.sessions.length + made.length + 1}`, unread: false, mode: get().settings.claudeMode, modelPref: get().settings.model || undefined, effort: get().settings.effort || undefined }; made.push(x); ids.push(x.id); }
       patch(p.id, (q) => ({ split, panes: ids, sessions: [...q.sessions, ...made], activeSession: ids.includes(q.activeSession ?? "") ? q.activeSession : ids[0] }));
       const st = get(); if (n > 1) set({ showClaude: true });
       if (n > 1 && st.layout.claudeDock === "side" && p.tabs.length > 0 && !st.layout.claudeMax) st.setLayout({ claudeMax: true }); // room for the panes
@@ -437,7 +473,7 @@ export const useStore = create<S>((set, get) => {
     },
     closeSession: (sid) => {
       const p = cur(); if (!p) return;
-      if (p.sessions.find((x) => x.id === sid)?.status === "working") api.claudeStop(sid);
+      if (live.has(sid)) { intentionalStop.add(sid); api.claudeStop(sid); live.delete(sid); }
       const sessions = p.sessions.filter((x) => x.id !== sid);
       patch(p.id, (q) => {
         const n = SPLIT_N[q.split]; const ids = paneIds(q).filter((id) => id !== sid);
@@ -490,25 +526,80 @@ export const useStore = create<S>((set, get) => {
       const p = cur(); if (!p) return;
       const open = p.sessions.find((x) => x.cliId === cliId);
       if (open) { get().setSession(open.id); return; }
-      const s: Session = { id: uid(), title: title.slice(0, 32), cliId, status: "idle", msgs, unread: false, mode: get().settings.claudeMode, cwd: cwd && cleanPath(cwd) !== p.root ? cleanPath(cwd) : undefined };
+      const s: Session = { ...blankConvo(), msgs, id: uid(), title: title.slice(0, 32), cliId, unread: false, mode: get().settings.claudeMode, cwd: cwd && cleanPath(cwd) !== p.root ? cleanPath(cwd) : undefined };
       patch(p.id, (q) => ({ sessions: [...q.sessions, s] }));
       get().setSession(s.id); set({ showClaude: true });
     },
-    setSessionMode: (mode, sid) => { const p = cur(); const id = sid ?? p?.activeSession; if (p && id) patchSession(p.id, id, () => ({ mode })); },
-    send: async (text, sidArg) => {
-      const p = cur(); if (!p || !text.trim()) return;
-      if (get().settings.autoSave) await get().flushSaves(); // Claude must see what is on screen
+    setSessionMode: (mode, sid) => {
+      const p = cur(); const id = sid ?? p?.activeSession; if (!p || !id) return;
+      patchSession(p.id, id, () => ({ mode }));
+      if (live.has(id)) void writeLine(id, control({ subtype: "set_permission_mode", mode })).catch(() => {});
+    },
+    setModel: (sid, alias) => {
+      const p = cur(); if (!p) return;
+      patchSession(p.id, sid, () => ({ modelPref: alias || undefined }));
+      if (live.has(sid) && alias) void writeLine(sid, control({ subtype: "set_model", model: alias })).catch(() => {});
+    },
+    setEffort: (sid, effort) => {
+      const p = cur(); const s = p?.sessions.find((x) => x.id === sid); if (!p || !s) return;
+      patchSession(p.id, sid, () => ({ effort: effort || undefined, restart: live.has(sid) }));
+      if (live.has(sid) && s.status !== "working" && s.status !== "waiting") { intentionalStop.add(sid); api.claudeStop(sid); live.delete(sid); patchSession(p.id, sid, () => ({ restart: false })); }
+      else if (live.has(sid)) get().flash("Effort applies from the next message");
+    },
+    send: async (text, sidArg, opts) => {
+      const p = cur(); if (!p || (!text.trim() && !opts?.images?.length)) return;
       const sid = sidArg ?? p.activeSession ?? get().newSession();
       const s = get().projects.find((x) => x.id === p.id)!.sessions.find((x) => x.id === sid)!;
-      if (s.status === "working") return;
+      if (s.status === "working" || s.status === "waiting") { patchSession(p.id, sid, (x) => ({ queue: [...(x.queue ?? []), text] })); return; } // typed ahead: goes out when Claude is done
+      turnGen.set(sid, (turnGen.get(sid) ?? 0) + 1); // a newer turn invalidates any pending interrupt fallback
+      if (get().settings.autoSave) await get().flushSaves(); // Claude must see what is on screen
       const cwd = cwdOf(p, s);
-      patchSession(p.id, sid, (x) => ({ status: "working", msgs: [...x.msgs, { kind: "user", text }], title: x.msgs.length === 0 && !x.wt ? text.slice(0, 32) : x.title }));
+      patchSession(p.id, sid, (x) => ({ status: "working", suggestion: undefined, msgs: [...x.msgs, { kind: "user", text, images: opts?.images }], title: x.msgs.length === 0 && !x.wt ? text.slice(0, 32) : x.title }));
       const before = await api.checkpointCreate(cwd, "before: " + text.slice(0, 50)).catch(() => null); // so this turn can be diffed and rolled back
       if (before) pendingBefore.set(sid, before);
-      try { await api.claudeSend({ id: sid, cwd, prompt: text, resume: s.cliId, mode: s.mode }); }
+      try { await writeLine(sid, { type: "user", message: { role: "user", content: toBlocks(text, opts?.images) } }); }
       catch (e) { patchSession(p.id, sid, (x) => ({ status: "error", msgs: [...x.msgs, { kind: "error", text: String(e) }] })); }
     },
-    stop: (sid) => { const p = cur(); const id = sid ?? p?.activeSession; if (p && id) { api.claudeStop(id); patchSession(p.id, id, () => ({ status: "idle" })); } },
+    /** Interrupt like Esc in the CLI: Claude stops, the session stays warm. If it does not answer, the process is ended. */
+    stop: (sid) => {
+      const p = cur(); const id = sid ?? p?.activeSession; if (!p || !id) return;
+      if (!live.has(id)) { patchSession(p.id, id, () => ({ status: "idle" })); return; }
+      void api.claudeWrite(id, JSON.stringify(control({ subtype: "interrupt" }))).catch(() => {});
+      const gen = turnGen.get(id) ?? 0;
+      setTimeout(() => {
+        const s = sessOf(id);
+        if (s && (turnGen.get(id) ?? 0) === gen && (s.status === "working" || s.status === "waiting")) { intentionalStop.add(id); api.claudeStop(id); live.delete(id); mapSession(id, (x) => ({ ...reduce(x, { t: "result", error: false, interrupted: true, text: "", cost: x.lastTotal ?? 0, ms: 0, turns: 0, usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, thinking: 0 }, windows: {}, denials: [] }), lastTotal: 0 })); }
+      }, 3000);
+    },
+    /** Answer a permission request / question / plan that Claude is waiting on. */
+    answerCard: async (sid, id, a) => {
+      const s = sessOf(sid); const card = s?.msgs.find((m): m is Extract<Msg, { kind: "perm" | "ask" | "plan" }> => (m.kind === "perm" || m.kind === "ask" || m.kind === "plan") && m.id === id); if (!s || !card) return;
+      let response: Record<string, unknown>; let apply: (m: Msg) => Msg;
+      if (card.kind === "ask") {
+        response = { behavior: "allow", updatedInput: { ...card.input, answers: a.answers ?? {} } };
+        apply = (m) => (m.kind === "ask" ? { ...m, state: "answered", answers: a.answers ?? {} } : m);
+      } else if (card.kind === "plan") {
+        const ok = a.decision !== "deny";
+        response = ok ? { behavior: "allow", updatedInput: { plan: card.plan }, ...(a.decision === "allowAlways" ? { updatedPermissions: [{ type: "setMode", mode: "acceptEdits", destination: "session" }] } : {}) } : { behavior: "deny", message: a.note || "Keep planning." };
+        apply = (m) => (m.kind === "plan" ? { ...m, state: ok ? "approved" : "rejected", feedback: a.note } : m);
+        if (ok) { const p = projOf(sid); if (p) patchSession(p.id, sid, () => ({ mode: a.decision === "allowAlways" ? "acceptEdits" : "manual" })); }
+      } else {
+        const ok = a.decision !== "deny";
+        response = ok ? { behavior: "allow", updatedInput: card.input, ...(a.decision === "allowAlways" && card.suggestions?.length ? { updatedPermissions: card.suggestions } : {}) } : { behavior: "deny", message: a.note || "The user denied this action in Tern." };
+        apply = (m) => (m.kind === "perm" ? { ...m, state: ok ? "allowed" : "denied", note: a.decision === "allowAlways" ? "always" : a.note } : m);
+      }
+      try { await writeLine(sid, { type: "control_response", response: { subtype: "success", request_id: id, response } }); } catch (e) { get().flash(String(e).slice(0, 120)); return; }
+      mapSession(sid, (x) => { const msgs = resolveCard(x.msgs, id, apply); return { msgs, status: msgs.some((m) => (m.kind === "perm" || m.kind === "ask" || m.kind === "plan") && m.state === "pending") ? "waiting" : "working" }; });
+    },
+    unqueue: (sid, i) => { const p = cur(); if (p) patchSession(p.id, sid, (x) => ({ queue: (x.queue ?? []).filter((_, j) => j !== i) })); },
+    renameSession: (sid, title) => { const p = cur(); if (p && title.trim()) patchSession(p.id, sid, () => ({ title: title.trim().slice(0, 40) })); },
+    dismissSuggestion: (sid) => { const p = cur(); if (p) patchSession(p.id, sid, () => ({ suggestion: undefined })); },
+    /** Branch the conversation: a new session that continues from this one's history without changing it (claude --fork-session). */
+    forkSession: (sid) => {
+      const p = cur(); const s = p?.sessions.find((x) => x.id === sid); if (!p || !s?.cliId) { get().flash("Nothing to fork yet"); return; }
+      const f: Session = { ...blankConvo(), msgs: s.msgs.filter((m) => m.kind !== "checkpoint").slice(-200), id: uid(), title: ("↳ " + s.title).slice(0, 32), cliId: s.cliId, fork: true, unread: false, mode: s.mode, modelPref: s.modelPref, effort: s.effort, cwd: s.cwd, wt: s.wt, usage: { ...s.usage }, ctx: s.ctx, window: s.window, info: s.info };
+      patch(p.id, (q) => ({ sessions: [...q.sessions, f] })); get().setSession(f.id); set({ showClaude: true });
+    },
 
     // ---- Run panel: scripts, Capacitor, Gradle / Xcode builds. Heavy builds queue (one at a time) unless parallel builds are allowed.
     runTask: (t, opts) => {
@@ -531,7 +622,7 @@ export const useStore = create<S>((set, get) => {
     rerunRun: (id) => { const r = get().runs[id]; if (r) get().runTask({ id: "rerun", group: "Scripts", title: r.title, cmd: r.cmd, heavy: r.heavy, needs: [] }); },
     refreshRun: async () => {
       const p = cur(); if (!p) return; const s = get().settings;
-      const [info, tc] = await Promise.all([api.projectInfo(p.root), api.toolchain(p.root, s.javaHome, s.androidHome)]);
+      const [info, tc] = await Promise.all([api.projectInfo(p.root), api.toolchain(p.root, p.javaHome || s.javaHome, p.androidHome || s.androidHome)]);
       set((st) => ({ runInfo: { ...st.runInfo, [p.root]: { info, tc } } }));
     },
     setWebBuild: (script) => { const p = cur(); if (p) patch(p.id, () => ({ webBuild: script })); },
@@ -570,51 +661,64 @@ setDisplayHook(async (path) => {
 });
 
 // Route Claude process events (any project, even sleeping ones) into session state.
+const turnGen = new Map<string, number>();
 let wired = false;
 export async function wireClaude() {
   if (wired) return; wired = true;
   await api.onClaude((e) => {
-    const st = useStore.getState();
-    const proj = st.projects.find((p) => p.sessions.some((s) => s.id === e.id));
-    if (!proj) return;
-    const upd = (f: (x: Session) => Partial<Session>) =>
-      useStore.setState((s) => ({ projects: s.projects.map((p) => (p.id !== proj.id ? p : { ...p, sessions: p.sessions.map((x) => (x.id === e.id ? { ...x, ...f(x) } : x)) })) }));
-    if (e.line && e.line.includes('"stream_event"')) { // partial output: show it as it arrives
-      const pr = parseLine(e.line, proj.root).partial;
-      if (pr?.start) { flushDeltas(e.id); mapSession(e.id, (x) => ({ msgs: x.msgs[x.msgs.length - 1]?.kind === "text" && (x.msgs[x.msgs.length - 1] as { streaming?: boolean }).streaming ? x.msgs : [...x.msgs, { kind: "text", text: "", streaming: true }] })); }
-      else if (pr?.text) queueDelta(e.id, pr.text);
+    const proj = projOf(e.id); if (!proj) return;
+    touchedAt.set(e.id, Date.now());
+    if (e.exited) {
+      flushDeltas(e.id); live.delete(e.id);
+      const planned = intentionalStop.delete(e.id);
+      mapSession(e.id, (x) => ({ lastTotal: 0, ...(x.status === "working" || x.status === "waiting") && !planned ? { status: "error" as const, msgs: [...x.msgs, { kind: "error" as const, text: "Claude stopped unexpectedly. Send another message to resume the conversation." }] } : {} }));
       return;
     }
-    flushDeltas(e.id);
-    if (e.stderr) upd((x) => ({ msgs: [...x.msgs, { kind: "error", text: e.stderr!.trim().slice(0, 400) }], status: "error" }));
-    if (e.line) {
-      const sess = proj.sessions.find((x) => x.id === e.id); const wt = !!sess?.wt;
-      const r = parseLine(e.line, cwdOf(proj, sess));
-      upd((x) => {
-        const msgs = x.msgs.map((m) => (m.kind === "tool" && r.toolDone.some((d) => d.id === m.id) ? { ...m, state: (r.toolDone.find((d) => d.id === m.id)!.err ? "err" : "done") as "err" | "done" } : m));
-        return { cliId: r.cliId ?? x.cliId, msgs: r.finished ? settled(mergeFinal(msgs, r.msgs)) : mergeFinal(msgs, r.msgs), ...(r.usage ? { cost: (x.cost ?? 0) + r.usage.cost, lastMs: r.usage.ms } : {}), status: r.finished ? (r.finished.error ? "error" : "done") : x.status };
-      });
-      if (r.touched.length && !wt) { // a worktree session edits its own copy; the main checkout is untouched until you merge
-        useStore.setState((s) => ({ projects: s.projects.map((p) => (p.id === proj.id ? { ...p, touched: [...new Set([...p.touched, ...r.touched])] } : p)) }));
-        useStore.getState().reloadClean(proj.id);
-        useStore.getState().refreshGit(proj.id);
+    if (e.stderr) { const t = e.stderr.trim(); if (t) mapSession(e.id, (x) => ({ msgs: [...x.msgs, { kind: "error", text: t.slice(0, 400) }] })); return; }
+    if (!e.line) return;
+    const sess = proj.sessions.find((x) => x.id === e.id);
+    for (const ev of parse(e.line, cwdOf(proj, sess))) {
+      if (ev.t === "delta") { queueDelta(e.id, ev.block, ev.text); continue; }
+      flushDeltas(e.id);
+      if (ev.t === "rate") { useStore.setState((s) => ({ rate: { five: ev.five ?? s.rate?.five, week: ev.week ?? s.rate?.week } })); continue; }
+      mapSession(e.id, (x) => reduce(x, ev));
+      if (ev.t === "blocks" && ev.touched.length && !sess?.wt) { // a worktree session edits its own copy; the main checkout is untouched until you merge
+        useStore.setState((s) => ({ projects: s.projects.map((p) => (p.id === proj.id ? { ...p, touched: [...new Set([...p.touched, ...ev.touched])] } : p)) }));
+        useStore.getState().reloadClean(proj.id); useStore.getState().refreshGit(proj.id);
       }
-    }
-    if (e.done) {
-      upd((x) => ({ msgs: settled(x.msgs), status: x.status === "working" ? "done" : x.status, unread: useStore.getState().activeId !== proj.id || proj.activeSession !== e.id }));
-      const sess = proj.sessions.find((x) => x.id === e.id);
-      const before = pendingBefore.get(e.id); pendingBefore.delete(e.id);
-      if (before) void (async () => {
-        const cwd = cwdOf(proj, sess);
-        const after = await api.checkpointCreate(cwd, "after").catch(() => null); if (!after) return;
-        const files = await api.checkpointFiles(cwd, before, after).catch(() => []);
-        if (files.length) upd((x) => ({ msgs: [...x.msgs, { kind: "checkpoint", before, after, files }] }));
-      })();
-      if (!sess?.wt) { useStore.getState().reloadClean(proj.id); useStore.getState().refreshGit(proj.id); }
-      if (!document.hasFocus()) void api.notify("Claude finished", proj.name);
+      if (ev.t === "perm" && typeof document !== "undefined" && !document.hasFocus()) void api.notify("Claude needs your answer", `${proj.name}: ${ev.tool === "AskUserQuestion" ? "a question" : ev.tool === "ExitPlanMode" ? "a plan to approve" : "permission for " + ev.tool}`);
+      if (ev.t === "result") onTurnEnd(e.id, ev.error);
     }
   });
 }
+
+/** A turn finished: checkpoint, unread dot, refresh files, notify, and send the next queued message. */
+function onTurnEnd(sid: string, failed: boolean) {
+  const proj = projOf(sid); const sess = sessOf(sid); if (!proj || !sess) return;
+  const st = useStore.getState();
+  mapSession(sid, () => ({ unread: st.activeId !== proj.id || proj.activeSession !== sid }));
+  const before = pendingBefore.get(sid); pendingBefore.delete(sid);
+  if (before) void (async () => {
+    const cwd = cwdOf(proj, sess);
+    const after = await api.checkpointCreate(cwd, "after").catch(() => null); if (!after) return;
+    const files = await api.checkpointFiles(cwd, before, after).catch(() => []);
+    if (files.length) mapSession(sid, (x) => ({ msgs: [...x.msgs, { kind: "checkpoint", before, after, files }] }));
+  })();
+  if (!sess.wt) { st.reloadClean(proj.id); st.refreshGit(proj.id); }
+  if (typeof document !== "undefined" && !document.hasFocus()) void api.notify(failed ? "Claude hit an error" : "Claude finished", proj.name);
+  if (sess.restart) { intentionalStop.add(sid); api.claudeStop(sid); live.delete(sid); mapSession(sid, () => ({ restart: false })); }
+  const next = sess.queue?.[0];
+  if (next !== undefined) { mapSession(sid, (x) => ({ queue: (x.queue ?? []).slice(1) })); setTimeout(() => void useStore.getState().send(next, sid), 50); }
+}
+
+// Idle Claude processes are ended after a few minutes (each is a Node process); the conversation is resumed on the next message.
+setInterval(() => {
+  const s = useStore.getState(); const warm = Math.max(1, s.settings.keepWarmMin) * 60_000;
+  for (const sid of [...live]) {
+    const x = sessOf(sid); if (!x || x.status === "working" || x.status === "waiting") continue;
+    if (Date.now() - (touchedAt.get(sid) ?? 0) > warm) { intentionalStop.add(sid); api.claudeStop(sid); live.delete(sid); }
+  }
+}, 30_000);
 
 // Projects nobody touched for a while give back their language servers (editor states and Claude sessions stay).
 setInterval(() => {
@@ -628,9 +732,9 @@ setInterval(() => {
 
 useStore.subscribe((s) => {
   const slim = s.projects.map((p) => ({
-    id: p.id, name: p.name, root: p.root, color: p.color, activeSession: p.activeSession, split: p.split, panes: p.panes,
+    id: p.id, name: p.name, root: p.root, color: p.color, activeSession: p.activeSession, split: p.split, panes: p.panes, javaHome: p.javaHome, androidHome: p.androidHome,
     restoreTabs: p.restore ?? { tabs: p.tabs.map((t) => t.path), active: p.active, expanded: Object.keys(p.expanded).filter((k) => p.expanded[k] && k !== p.root) },
-    sessions: p.sessions.map((x) => ({ ...x, msgs: x.msgs.slice(-200) })),
+    sessions: p.sessions.map((x) => ({ ...x, queue: undefined, restart: undefined, suggestion: undefined, thinkingTokens: undefined, compacting: undefined, msgs: slimMsgs(x.msgs.slice(-200)) })),
   }));
   try { localStorage.setItem(KEY, JSON.stringify({ projects: slim, activeId: s.activeId })); } catch { /* quota */ }
 });

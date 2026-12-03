@@ -385,7 +385,7 @@ await pg.waitForTimeout(1500);
 await cbox.click(); await cbox.fill("stream please"); await cbox.press("Enter"); await pg.waitForTimeout(480);
 const partial = await pg.locator(".pane.focus .ai.streaming").last().innerText().catch(() => "");
 check("the reply shows up while it is still being written (cursor, partial text)", partial.length > 0 && partial.length < `I'll look at that: "stream please".`.length);
-await pg.waitForTimeout(1700);
+await pg.waitForTimeout(2800);
 check("when done there is one finished bubble, not a duplicate", (await pg.locator(".pane.focus .ai.streaming").count()) === 0 && (await pg.locator(".pane.focus .ai", { hasText: "Done. This is a demo reply" }).count()) >= 1 && (await pg.locator(".pane.focus .ai", { hasText: `I'll look at that: "stream please"` }).count()) === 1);
 console.log("PASS", ok.length, ok.join(" | ")); console.log("FAIL", bad.length, bad.join(" | ")); console.log("ERRORS", errs.join("\n"));
 await b.close();
