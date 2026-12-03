@@ -147,6 +147,21 @@ await pg.keyboard.press("Escape"); await pg.waitForTimeout(200);
 check("Esc closes the popup", (await pg.locator(".popup").count()) === 0);
 await say("html please", 2600);
 check("an html block runs in a sandboxed preview", (await stream.locator('[aria-label="Preview"] iframe[sandbox]').count()) === 1);
+// parallel sub-agents and Ctrl+C stopping everything
+await say("parallel agents hang", 1400);
+check("two sub-agents run at the same time (two running cards, two chips)", (await stream.locator(".tc.agent.run").count()) === 2 && (await pg.locator('.pane.focus .agentstrip .achip .adot.running').count()) === 2);
+await box.press("Control+c"); await pg.waitForTimeout(600);
+check("Ctrl+C stops the main turn and both sub-agents", (await pg.locator('.pane.focus [aria-label="Stop"]').count()) === 0 && (await pg.locator('.pane.focus .agentstrip .achip .adot.running').count()) === 0 && (await stream.locator(".tc.agent.stopped").count()) === 2);
+await say("parallel agents", 2800);
+check("parallel agents each finish and the main session reports", (await stream.locator(".tc.agent.done", { hasText: "Scan the backend" }).count()) === 1 && (await stream.locator(".tc.agent.done", { hasText: "Scan the frontend" }).count()) === 1 && (await stream.innerText()).includes("Both scans finished."));
+// keyboard in screens vs history
+await box.click(); await box.fill(""); await say("/model", 600);
+await pg.keyboard.press("ArrowDown"); await pg.keyboard.press("ArrowDown");
+check("in /model the arrows move through the options (not the history)", (await pg.locator('.pane.focus [aria-label="Models"] [role=option]:focus').count()) === 1 && (await box.inputValue()) === "");
+await pg.keyboard.press("Enter"); await pg.waitForTimeout(300);
+check("Enter picks the focused model", (await pg.locator('.pane.focus [aria-label="Models"] [role=option][aria-selected=true]').count()) === 1);
+await pg.keyboard.press("Escape"); await pg.waitForTimeout(200);
+check("Esc closes the screen", (await pg.locator(".pane.focus .screen").count()) === 0);
 // the last gaps
 await say("/btw", 400);
 await dlg.locator('input[aria-label="Side question"]').fill("what is 2+2"); await dlg.locator('input[aria-label="Side question"]').press("Enter"); await pg.waitForTimeout(500);
@@ -210,5 +225,14 @@ check("Edit puts an earlier message back in the box", (await box.inputValue()) =
 await box.fill("");
 await pg.click('.pane.focus [aria-label="Previous message"]'); await pg.waitForTimeout(400);
 check("turn navigation scrolls up", (await stream.evaluate((e) => e.scrollTop)) >= 0);
+// history is per session
+await pg.click('[aria-label="New session"]'); await pg.waitForTimeout(300);
+const box2 = pg.locator('.pane.focus textarea[aria-label="Ask Claude"]').first();
+await box2.click(); await box2.press("ArrowUp");
+check("a new session has its own (empty) history", (await box2.inputValue()) === "");
+await box2.fill("only in session two"); await box2.press("Enter"); await pg.waitForTimeout(2500);
+await box2.click(); await box2.press("ArrowUp");
+check("↑ recalls this session's own last message", (await box2.inputValue()) === "only in session two");
+await box2.fill("");
 console.log("PASS", ok.length, ok.join(" | ")); console.log("FAIL", bad.length, bad.join(" | ")); console.log("ERRORS", errs.join("\n"));
 await b.close();

@@ -2,7 +2,7 @@
 // Pure functions: nothing here touches the machine, so the same logic is unit-tested for any package manager / OS setup.
 import type { ProjectInfo, Toolchain } from "./api";
 
-export type Group = "Capacitor" | "Android" | "iOS" | "Scripts";
+export type Group = "Spring Boot" | "Java" | "Capacitor" | "Android" | "iOS" | "Scripts";
 export interface RunTask {
   id: string; group: Group; title: string; cmd: string;
   /** Gradle / Xcode builds: queued one at a time unless parallel builds are allowed (RAM). */
@@ -39,6 +39,30 @@ export function buildTasks(info: ProjectInfo, cfg: RunCfg): RunTask[] {
   const webCmd = web ? runOf(pm, web) : undefined;
   const cap = info.capacitor;
   const gf = gradleFlags(cfg.lowRam);
+  const jv = info.java;
+  if (jv) {
+    const g = jv.spring_boot ? "Spring Boot" : "Java";
+    const need = ["JDK", ...(jv.build === "maven" && !jv.wrapper ? ["Maven"] : [])];
+    if (jv.build === "maven") {
+      const mvn = jv.wrapper ? "./mvnw" : "mvn"; const mo = cfg.lowRam ? 'MAVEN_OPTS="-Xmx1g" ' : "";
+      const t = (id: string, title: string, goals: string, heavy = true) => out.push({ id: "mvn:" + id, group: g, title, cmd: `${mo}${mvn} ${goals}`, heavy, needs: need });
+      if (jv.spring_boot) {
+        t("run", "Run the app (spring-boot:run)", "spring-boot:run");
+        for (const p of jv.profiles) t("run:" + p, `Run with profile “${p}”`, `spring-boot:run -Dspring-boot.run.profiles=${p}`);
+        t("run:debug", "Run with the debugger on port 5005", `spring-boot:run -Dspring-boot.run.jvmArguments="-agentlib:jdwp=transport=dt_socket,server=y,suspend=n,address=*:5005"`);
+      }
+      t("test", "Run tests", "test"); t("package", "Package (skip tests)", "package -DskipTests"); t("verify", "Verify (build + tests)", "verify"); t("clean", "Clean", "clean", false);
+    } else {
+      const gw = jv.wrapper ? "./gradlew" : "gradle"; const f = gf ? " " + gf : "";
+      const t = (id: string, title: string, goals: string, heavy = true) => out.push({ id: "gradle:" + id, group: g, title, cmd: `${gw} ${goals}${f}`, heavy, needs: ["JDK"] });
+      if (jv.spring_boot) {
+        t("run", "Run the app (bootRun)", "bootRun");
+        for (const p of jv.profiles) t("run:" + p, `Run with profile “${p}”`, `bootRun --args='--spring.profiles.active=${p}'`);
+        t("run:debug", "Run with the debugger on port 5005", "bootRun --debug-jvm");
+      }
+      t("test", "Run tests", "test"); t("build", "Build (with tests)", "build"); t("bootjar", jv.spring_boot ? "Build the runnable jar (bootJar)" : "Assemble jar", jv.spring_boot ? "bootJar" : "jar"); t("clean", "Clean", "clean", false);
+    }
+  }
   if (cap) {
     const podNeeds = cap.ios === "workspace" ? ["CocoaPods"] : [];
     const sync = (p?: string) => `${ex} cap sync${p ? " " + p : ""}`;

@@ -18,8 +18,56 @@ pub struct Capacitor {
     pub ios: String,
 }
 
+/// A Maven or Gradle project, and whether it is Spring Boot. Found by reading a few files — no JVM, no indexing.
+#[derive(Serialize, Debug, Clone, Default)]
+pub struct JavaInfo {
+    /// "maven" or "gradle"
+    pub build: String,
+    pub wrapper: bool,
+    pub spring_boot: bool,
+    pub kotlin: bool,
+    pub profiles: Vec<String>,
+    pub main_class: String,
+    pub java_version: String,
+}
+
+pub fn java_info_impl(r: &Path) -> Option<JavaInfo> {
+    let pom = std::fs::read_to_string(r.join("pom.xml")).ok();
+    let gradle = ["build.gradle.kts", "build.gradle"].iter().find_map(|f| std::fs::read_to_string(r.join(f)).ok());
+    let (build, text) = match (&pom, &gradle) { (Some(p), _) => ("maven", p.clone()), (None, Some(g)) => ("gradle", g.clone()), _ => return None };
+    let mut j = JavaInfo { build: build.into(), ..Default::default() };
+    j.wrapper = if build == "maven" { r.join("mvnw").is_file() } else { r.join("gradlew").is_file() };
+    j.spring_boot = text.contains("spring-boot") || text.contains("org.springframework.boot");
+    j.kotlin = text.contains("kotlin");
+    let ver = regex::Regex::new(r#"(?:<java\.version>\s*|<maven\.compiler\.(?:release|source)>\s*|JavaVersion\.VERSION_|languageVersion(?:\.set)?\(?\s*JavaLanguageVersion\.of\(|sourceCompatibility\s*=\s*['"]?)(\d+)"#).unwrap();
+    j.java_version = ver.captures(&text).map(|c| c[1].to_string()).unwrap_or_default();
+    if let Ok(rd) = std::fs::read_dir(r.join("src/main/resources")) {
+        for e in rd.flatten() {
+            let n = e.file_name().to_string_lossy().to_string();
+            if let Some(p) = n.strip_prefix("application-") { if let Some(name) = p.strip_suffix(".properties").or_else(|| p.strip_suffix(".yml")).or_else(|| p.strip_suffix(".yaml")) { if !j.profiles.contains(&name.to_string()) { j.profiles.push(name.to_string()); } } }
+        }
+    }
+    j.profiles.sort();
+    if j.spring_boot {
+        let mut stack = vec![r.join("src/main")]; let mut seen = 0;
+        'o: while let Some(d) = stack.pop() {
+            let Ok(rd) = std::fs::read_dir(&d) else { continue };
+            for e in rd.flatten() {
+                let p = e.path();
+                if p.is_dir() { stack.push(p); }
+                else if matches!(p.extension().and_then(|x| x.to_str()), Some("java") | Some("kt")) {
+                    seen += 1; if seen > 800 { break 'o; }
+                    if std::fs::read_to_string(&p).map(|t| t.contains("@SpringBootApplication")).unwrap_or(false) { j.main_class = p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default(); break 'o; }
+                }
+            }
+        }
+    }
+    Some(j)
+}
+
 #[derive(Serialize, Debug, Clone, Default)]
 pub struct ProjectInfo {
+    pub java: Option<JavaInfo>,
     pub pm: String,
     pub scripts: Vec<Script>,
     pub capacitor: Option<Capacitor>,
@@ -46,6 +94,7 @@ pub fn project_info_impl(root: &str) -> ProjectInfo {
             for n in ["pnpm", "yarn", "bun", "npm"] { if pm.starts_with(n) { info.pm = n.into(); } }
         }
     }
+    info.java = java_info_impl(r);
     if r.join("pnpm-lock.yaml").is_file() { info.pm = "pnpm".into(); }
     else if r.join("yarn.lock").is_file() { info.pm = "yarn".into(); }
     else if r.join("bun.lockb").is_file() || r.join("bun.lock").is_file() { info.pm = "bun".into(); }
@@ -147,6 +196,7 @@ pub fn toolchain_impl(root: &str, java_override: &str, android_override: &str) -
     let xcode = detect_xcode(out("xcode-select", &["-p"]), &apps);
     let adb = sdk.as_ref().map(|s| s.join("platform-tools/adb")).filter(|p| p.is_file()).or_else(|| which("adb"));
     let pod = which("pod");
+    let mvn = which("mvn");
     let s = |p: &Option<PathBuf>| p.as_ref().map(|x| x.to_string_lossy().to_string()).unwrap_or_default();
     let tool = |name: &str, p: &Option<PathBuf>, fix: &str| Tool { name: name.into(), ok: p.is_some(), path: s(p), fix: if p.is_some() { String::new() } else { fix.into() } };
     Toolchain {
@@ -157,6 +207,7 @@ pub fn toolchain_impl(root: &str, java_override: &str, android_override: &str) -
             tool("Android SDK", &sdk, "Install the command-line tools: brew install --cask android-commandlinetools, then sdkmanager \"platform-tools\" \"platforms;android-34\" \"build-tools;34.0.0\" (or set the path in Settings)"),
             tool("adb", &adb, "Comes with the Android SDK platform-tools"),
             tool("Xcode", &xcode, "Install Xcode from the App Store (iOS builds need the full app, not only the Command Line Tools)"),
+            tool("Maven", &mvn, "Only needed when the project has no ./mvnw: brew install maven"),
             tool("CocoaPods", &pod, "Only needed if the iOS app uses Pods: brew install cocoapods"),
         ],
     }
@@ -212,6 +263,28 @@ pub async fn sys_memory() -> Mem {
     let total = mem_gb() * 1_073_741_824.0;
     let used = out("vm_stat", &[]).map(|t| parse_vm_stat(&t, total)).unwrap_or(0);
     Mem { total_gb: total / 1_073_741_824.0, used_pct: used }
+}
+
+#[cfg(test)]
+mod java_tests {
+    use super::*;
+    #[test]
+    fn spring_boot_maven_project_is_recognised() {
+        let d = std::env::temp_dir().join(format!("tern-java-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("src/main/java/com/acme")).unwrap(); std::fs::create_dir_all(d.join("src/main/resources")).unwrap();
+        std::fs::write(d.join("pom.xml"), "<project><properties><java.version>21</java.version></properties><dependencies><dependency><artifactId>spring-boot-starter-web</artifactId></dependency></dependencies></project>").unwrap();
+        std::fs::write(d.join("mvnw"), "#!/bin/sh").unwrap();
+        std::fs::write(d.join("src/main/resources/application-dev.yml"), "a: 1").unwrap(); std::fs::write(d.join("src/main/resources/application-prod.properties"), "a=1").unwrap();
+        std::fs::write(d.join("src/main/java/com/acme/ShopApplication.java"), "@SpringBootApplication\npublic class ShopApplication {}").unwrap();
+        let j = java_info_impl(&d).unwrap();
+        assert_eq!((j.build.as_str(), j.wrapper, j.spring_boot, j.java_version.as_str()), ("maven", true, true, "21"));
+        assert_eq!(j.profiles, vec!["dev", "prod"]); assert_eq!(j.main_class, "ShopApplication");
+        let g = std::env::temp_dir().join(format!("tern-gradle-{}", std::process::id())); std::fs::create_dir_all(&g).unwrap();
+        std::fs::write(g.join("build.gradle.kts"), "plugins { id(\"org.springframework.boot\") version \"3.3.0\"\n kotlin(\"jvm\") }").unwrap();
+        let k = java_info_impl(&g).unwrap(); assert!(k.spring_boot && k.kotlin && k.build == "gradle" && !k.wrapper);
+        assert!(java_info_impl(&std::env::temp_dir().join("tern-nothing-here")).is_none());
+    }
 }
 
 #[cfg(test)]

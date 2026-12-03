@@ -248,6 +248,8 @@ pub struct LiveClaude(Mutex<HashMap<String, (u32, std::process::ChildStdin)>>);
 pub fn live_args(mode: &str, resume: Option<&str>, model: Option<&str>, effort: Option<&str>, fork: bool, suggest: bool, add_dirs: &[String], chrome: bool) -> Vec<String> {
     let mut a: Vec<String> = ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--forward-subagent-text", "--permission-prompt-tool", "stdio", "--permission-mode"].iter().map(|s| s.to_string()).collect();
     a.push(mode.to_string());
+    if mode == "bypassPermissions" { a.truncate(a.len() - 2); a.push("--dangerously-skip-permissions".into()); } // "Full access" is the real flag, not just a mode
+    else { a.push("--allow-dangerously-skip-permissions".into()); } // lets Shift+Tab / the chip switch to it live
     if let Some(r) = resume.filter(|r| !r.is_empty()) {
         a.extend(["--resume".into(), r.into()]);
         if fork { a.push("--fork-session".into()); }

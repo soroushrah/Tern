@@ -3,7 +3,7 @@
 
 export interface Usage { input: number; output: number; cacheRead: number; cacheWrite: number; thinking: number }
 export const ZERO_USAGE: Usage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, thinking: 0 };
-export interface AgentInfo { description: string; type: string; status: "running" | "done" | "failed" | "stopped"; tokens: number; tools: number; ms: number; last?: string; background?: boolean }
+export interface AgentInfo { taskId?: string; description: string; type: string; status: "running" | "done" | "failed" | "stopped"; tokens: number; tools: number; ms: number; last?: string; background?: boolean }
 export interface Question { question: string; header: string; options: { label: string; description?: string }[]; multiSelect: boolean }
 export interface Todo { content: string; status: "pending" | "in_progress" | "completed"; activeForm?: string }
 export interface McpServer { name: string; status: string }
@@ -153,7 +153,7 @@ function parseSystem(j: any): Ev[] {
       slash: (j.slash_commands ?? []).map(String), outputStyle: j.output_style } }];
     case "status": return [{ t: "status", status: j.status ?? null }];
     case "thinking_tokens": return [{ t: "thinkingTokens", n: Number(j.estimated_tokens) || 0 }];
-    case "task_started": return [{ t: "agent", toolUseId: String(j.tool_use_id), patch: { description: String(j.description ?? ""), type: String(j.subagent_type ?? "agent"), background: !!j.is_backgrounded, status: "running" } }];
+    case "task_started": return [{ t: "agent", toolUseId: String(j.tool_use_id), patch: { taskId: j.task_id ? String(j.task_id) : undefined, description: String(j.description ?? ""), type: String(j.subagent_type ?? "agent"), background: !!j.is_backgrounded, status: "running" } }];
     case "task_progress": return [{ t: "agent", toolUseId: String(j.tool_use_id), patch: { tokens: Number(j.usage?.total_tokens) || 0, tools: Number(j.usage?.tool_uses) || 0, ms: Number(j.usage?.duration_ms) || 0, last: j.last_tool_name ? String(j.last_tool_name) : undefined } }];
     case "task_notification": return [{ t: "agent", toolUseId: String(j.tool_use_id), patch: { status: j.status === "completed" ? "done" : j.status === "stopped" ? "stopped" : "failed" } }];
     case "compact_boundary": return [{ t: "compact", before: Number(j.compact_metadata?.pre_tokens) || undefined }];

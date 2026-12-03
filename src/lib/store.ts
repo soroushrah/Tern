@@ -572,6 +572,10 @@ export const useStore = create<S>((set, get) => {
       const p = cur(); const id = sid ?? p?.activeSession; if (!p || !id) return;
       if (!live.has(id)) { patchSession(p.id, id, () => ({ status: "idle" })); return; }
       void api.claudeWrite(id, JSON.stringify(control({ subtype: "interrupt" }))).catch(() => {});
+      // Ctrl+C ends everything: the main turn, every running sub-agent and every background command
+      const walk = (l: Msg[], out: string[]) => { for (const m of l) if (m.kind === "tool") { if (m.agent?.status === "running" && m.agent.taskId) out.push(m.agent.taskId); if (m.kids) walk(m.kids, out); } return out; };
+      const cur0 = sessOf(id); const ids = [...walk(cur0?.msgs ?? [], []), ...(cur0?.tasks ?? []).map((t) => t.id)];
+      for (const tid of new Set(ids)) void api.claudeWrite(id, JSON.stringify(control({ subtype: "stop_task", task_id: tid }))).catch(() => {});
       const gen = turnGen.get(id) ?? 0;
       setTimeout(() => {
         const s = sessOf(id);

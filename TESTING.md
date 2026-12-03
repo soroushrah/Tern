@@ -55,3 +55,11 @@ Install `Tern-0.1.0.pkg`, open a project (`tern /path/to/project` or the Open fo
 - [ ] Quit and reopen: sessions and drafts are back; the next message resumes the conversation.
 - [ ] Leave a session idle > 4 min (Settings → Keep Claude warm): the process stops (RAM) and revives on the next message.
 - [ ] Kill the claude process from Activity Monitor mid-turn: the chat says it stopped and the next message resumes.
+
+## Java / Spring Boot (light support)
+Open a folder with `pom.xml` or `build.gradle(.kts)` (a Spring Boot starter works).
+1. Open a `.java` file: syntax colouring, `JVA` badge; `.kt`, `.properties`, `.gradle`, `pom.xml` also coloured.
+2. Symbols (⌘O / ⌘⇧O / ⌘F12): classes and methods appear; `@GetMapping` etc. routes are listed as endpoints.
+3. Run panel: group **Spring Boot** (or **Java**): Run, Run with profile “dev/prod” (from `application-*.properties/yml`), Debug on :5005, Test, Package, Clean. Uses `./mvnw` / `./gradlew` when present, else `mvn` / `gradle`.
+4. Missing JDK or Maven shows the fix hint in the toolchain list. Low-RAM mode caps Maven/Gradle heap.
+5. No Java language server is started (stays light). Everything else is the same as other projects.

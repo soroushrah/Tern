@@ -133,7 +133,8 @@ function SessionPane({ p, s, index, multi, focused }: { p: Project; s?: Session;
   const end = useRef<HTMLDivElement>(null);
   const [screen, setScreen] = useState<Screen | null>(null);
   const histIdx = useRef(-1); const histDraft = useRef("");
-  const sentHistory = (): string[] => { const out: string[] = []; for (const x of p.sessions) for (const m of x.msgs) if (m.kind === "user" && m.text.trim() && out[out.length - 1] !== m.text) out.push(m.text); return out; };
+  const sentHistory = (): string[] => { const out: string[] = []; for (const m of s?.msgs ?? []) if (m.kind === "user" && m.text.trim() && out[out.length - 1] !== m.text) out.push(m.text); return out; }; // each session keeps its own history
+  useEffect(() => { histIdx.current = -1; histDraft.current = ""; }, [s?.id]);
   const [find, setFind] = useState<string | null>(null);
   const [agentId, setAgentId] = useState<string | null>(null);
   const [expandAll, setExpandAll] = useState(false);
@@ -173,12 +174,12 @@ function SessionPane({ p, s, index, multi, focused }: { p: Project; s?: Session;
   useEffect(() => { end.current?.scrollIntoView({ block: "end" }); }, [s?.msgs.length, s?.status, lastLen]);
   const changed = Object.keys(p.git).length;
   const MODES = ["acceptEdits", "plan", "bypassPermissions"];
-  const MODE_LABEL: Record<string, string> = { acceptEdits: "Auto-edit", plan: "Plan", bypassPermissions: "Full access" };
+  const MODE_LABEL: Record<string, string> = { acceptEdits: "Auto-edit", plan: "Plan", bypassPermissions: "Skip permissions" };
   const modeLabel = MODE_LABEL[s?.mode ?? "acceptEdits"];
   const toggleMode = () => {
     if (!s) return;
     const next = MODES[(MODES.indexOf(s.mode) + 1) % MODES.length];
-    if (next === "bypassPermissions" && !confirm("Full access lets Claude run any command and edit any file without asking. Continue?")) return;
+    if (next === "bypassPermissions" && !confirm("Skip permissions starts Claude with --dangerously-skip-permissions: it runs any command and edits any file without asking. Continue?")) return;
     setSessionMode(next, s.id);
   };
   const [cmds, setCmds] = useState<Slash[]>([]);
@@ -354,7 +355,7 @@ function SessionPane({ p, s, index, multi, focused }: { p: Project; s?: Session;
               if (e.ctrlKey && e.key.toLowerCase() === "x") { e.preventDefault(); chordX.current = Date.now(); return; }
               if (e.ctrlKey && e.key.toLowerCase() === "s" && Date.now() - chordX.current < 1500) { e.preventDefault(); chordX.current = 0; const t = text.trim(); if (t && s) { setText(""); void sendNow(s.id, t); } return; }
               if (e.ctrlKey && e.key.toLowerCase() === "o") { e.preventDefault(); setExpandAll(!expandAll); return; }
-              if (!items.length && !fitems.length && !e.shiftKey && !e.altKey && !e.metaKey && (e.key === "ArrowUp" || e.key === "ArrowDown")) {
+              if (!screen && !agentId && !taskOpen && !items.length && !fitems.length && !e.shiftKey && !e.altKey && !e.metaKey && (e.key === "ArrowUp" || e.key === "ArrowDown")) {
                 const ta = e.currentTarget; const h = sentHistory();
                 const atTop = ta.selectionStart === 0 && ta.selectionEnd === 0, atEnd = !ta.value.slice(ta.selectionEnd).includes("\n");
                 if (e.key === "ArrowUp" && h.length && (atTop || (histIdx.current >= 0 && !ta.value.slice(0, ta.selectionStart).includes("\n")))) { e.preventDefault(); if (histIdx.current < 0) histDraft.current = text; histIdx.current = Math.min(h.length - 1, histIdx.current + 1); setText(h[h.length - 1 - histIdx.current]); requestAnimationFrame(() => ta.setSelectionRange(0, 0)); return; }
@@ -373,7 +374,7 @@ function SessionPane({ p, s, index, multi, focused }: { p: Project; s?: Session;
             <button className={"chip" + (listening ? " on" : "")} aria-label="Voice input" aria-pressed={listening} title="Dictate your message" onClick={toggleVoice}>🎙</button>
             {s && s.msgs.length > 0 && <button className={"chip" + (expandAll ? " on" : "")} aria-label="Expand all" aria-pressed={expandAll} title="Show every thought and tool call (Ctrl+O)" onClick={() => setExpandAll(!expandAll)}>⇱</button>}
             {s && s.msgs.length > 0 && <button className="chip" aria-label="Search conversation" title="Search this conversation" onClick={() => setFind(find === null ? "" : null)}><Icon n="search" s={13} /></button>}
-            <button className={"chip" + (s?.mode === "bypassPermissions" ? " mode-warn" : "")} onClick={toggleMode} title="Cycle permission mode: Auto-edit → Plan → Full access" aria-label={`Permission mode: ${modeLabel}`}><Icon n="pencil" s={13} />{modeLabel}</button>
+            <button className={"chip" + (s?.mode === "bypassPermissions" ? " mode-warn" : "")} onClick={toggleMode} title="Cycle permission mode: Auto-edit → Plan → Skip permissions" aria-label={`Permission mode: ${modeLabel}`}><Icon n="pencil" s={13} />{modeLabel}</button>
             <span className="spacer" />
             {s && <button className="chip" aria-label="Model and effort" title="Model and effort" onClick={() => setScreen("model")}>{(s.modelPref || s.model || "model").replace(/^claude-/, "").replace(/-\d.*$/, "")}{s.effort ? ` · ${s.effort}` : ""}</button>}
             <ContextRing used={s?.ctx} window={s?.window} onClick={() => setScreen("context")} />

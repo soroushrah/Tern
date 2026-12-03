@@ -149,7 +149,15 @@ export function ClaudeScreen({ screen, p, s, onClose, onOpenAgent }: { screen: S
     }
   };
   return (
-    <div className="screen" role="dialog" aria-label={title[screen]}>
+    <div className="screen" role="dialog" aria-label={title[screen]} tabIndex={-1} ref={(el) => { if (el && !el.contains(document.activeElement)) el.focus(); }}
+      onKeyDown={(e) => { // keyboard: ↑/↓ move through the options, Enter picks, Esc closes — the message box never sees these keys
+        const t = e.target as HTMLElement; if (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.tagName === "SELECT") { if (e.key === "Escape") { e.stopPropagation(); onClose(); } return; }
+        if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); onClose(); return; }
+        if (e.key !== "ArrowDown" && e.key !== "ArrowUp") return;
+        const items = Array.from(e.currentTarget.querySelectorAll<HTMLElement>("[role=option], .seg, .mrow2")).filter((x) => !(x as HTMLButtonElement).disabled); if (!items.length) return;
+        e.preventDefault(); const i = items.indexOf(document.activeElement as HTMLElement);
+        items[e.key === "ArrowDown" ? (i + 1) % items.length : (i <= 0 ? items.length - 1 : i - 1)].focus();
+      }}>
       <div className="shead"><b>{title[screen]}</b><span className="spacer" /><button className="iconbtn" aria-label="Close" onClick={onClose}>✕</button></div>
       <div className="sbody">{body()}</div>
     </div>

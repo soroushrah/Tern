@@ -4,7 +4,7 @@ import { buildTasks, pickWebBuild, lowRamFor, missingTools, RunTask } from "../l
 import { fuzzyFilter } from "../lib/fuzzy";
 import { Icon } from "./ui";
 
-const GROUP_ICON: Record<string, string> = { Capacitor: "branch", Android: "play", iOS: "play", Scripts: "term" };
+const GROUP_ICON: Record<string, string> = { "Spring Boot": "play", Java: "play", Capacitor: "branch", Android: "play", iOS: "play", Scripts: "term" };
 
 export function RunPicker({ p }: { p: Project }) {
   const { setOverlay, runTask, runInfo, refreshRun, settings, setWebBuild, flash } = useStore();

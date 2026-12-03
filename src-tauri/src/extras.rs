@@ -311,6 +311,8 @@ pub fn symbols_in(path: &str, text: &str) -> Vec<Symbol> {
         "ts" | "tsx" | "js" | "jsx" | "mjs" | "vue" => &[(r"^\s*(?:export\s+)?(?:default\s+)?(?:abstract\s+)?(class|interface|enum|type)\s+(\w+)", ""), (r"^\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?(function)\s*\*?\s*(\w+)", ""), (r"^\s*(?:export\s+)?(const)\s+(\w+)\s*(?::[^=]+)?=\s*(?:async\s*)?\(", "")],
         "py" => &[(r"^\s*(class)\s+(\w+)", ""), (r"^\s*(?:async\s+)?(def)\s+(\w+)", "")],
         "rs" => &[(r"^\s*(?:pub(?:\([^)]*\))?\s+)?(struct|enum|trait|mod|type)\s+(\w+)", ""), (r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:unsafe\s+)?(fn)\s+(\w+)", "")],
+        "java" => &[(r"^\s*(?:public\s+|protected\s+|private\s+|abstract\s+|final\s+|static\s+|sealed\s+|non-sealed\s+)*(class|interface|enum|record)\s+(\w+)", ""), (r"^\s*(?:@\w+(?:\([^)]*\))?\s+)*(?:public|protected|private)\s+(?:static\s+|final\s+|abstract\s+|synchronized\s+|default\s+)*[\w<>\[\],.?]+\s+()(\w+)\s*\(", "")],
+        "kt" => &[(r"^\s*(?:public\s+|private\s+|internal\s+|protected\s+|abstract\s+|open\s+|data\s+|sealed\s+|enum\s+|annotation\s+|inline\s+|value\s+)*(class|interface|object)\s+(\w+)", ""), (r"^\s*(?:public\s+|private\s+|internal\s+|protected\s+|override\s+|open\s+|suspend\s+|inline\s+)*(fun)\s+(?:<[^>]+>\s*)?(?:[\w.]+\.)?(\w+)", "")],
         _ => return vec![],
     };
     let res: Vec<Regex> = pats.iter().map(|(p, _)| Regex::new(p).unwrap()).collect();
@@ -323,13 +325,33 @@ pub fn symbols_in(path: &str, text: &str) -> Vec<Symbol> {
         for re in &res {
             if let Some(c) = re.captures(line) {
                 let kind = match &c[1] {
-                    "function" | "def" | "fn" | "const" => "function",
+                    "function" | "def" | "fn" | "const" | "fun" | "" => "function",
                     k => k,
                 };
                 out.push(Symbol { name: c[2].to_string(), kind: kind.to_string(), path: path.to_string(), line: i + 1 });
                 break;
             }
         }
+    }
+    if ext == "java" || ext == "kt" { out.extend(spring_endpoints(path, text)); }
+    out
+}
+
+/// Spring MVC endpoints (`@GetMapping("/orders")` …) as searchable symbols named like "GET /api/orders", so ⌘N finds a route.
+pub fn spring_endpoints(path: &str, text: &str) -> Vec<Symbol> {
+    use regex::Regex;
+    let ann = Regex::new(r#"@(Get|Post|Put|Delete|Patch|Request)Mapping\s*(?:\(\s*(?:(?:value|path)\s*=\s*)?\{?\s*"([^"]*)")?"#).unwrap();
+    let class_re = Regex::new(r"^\s*(?:public\s+|abstract\s+|final\s+|open\s+)*(?:class|interface)\s").unwrap();
+    let lines: Vec<&str> = text.lines().collect();
+    let mut prefix = String::new(); let mut out = Vec::new();
+    for (i, l) in lines.iter().enumerate() {
+        let Some(c) = ann.captures(l) else { continue };
+        let sub = c.get(2).map(|m| m.as_str()).unwrap_or("");
+        let is_class_level = lines[i + 1..(i + 4).min(lines.len())].iter().find(|n| !n.trim_start().starts_with('@') && !n.trim().is_empty()).map(|n| class_re.is_match(n)).unwrap_or(false);
+        if is_class_level { prefix = sub.to_string(); continue; }
+        let verb = if &c[1] == "Request" { "ANY".to_string() } else { c[1].to_uppercase() };
+        let route = format!("{}{}", prefix.trim_end_matches('/'), if sub.is_empty() || sub.starts_with('/') { sub.to_string() } else { format!("/{sub}") });
+        out.push(Symbol { name: format!("{verb} {}", if route.is_empty() { "/" } else { &route }), kind: "endpoint".into(), path: path.to_string(), line: i + 1 });
     }
     out
 }
@@ -683,6 +705,16 @@ pub fn claude_transcript(root: String, id: String) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn java_classes_methods_and_spring_routes_are_indexed() {
+        let t = "package a;\n@RestController\n@RequestMapping(\"/api/orders\")\npublic class OrderController {\n  @GetMapping\n  public List<Order> all() { return null; }\n  @PostMapping(\"/{id}/pay\")\n  public Order pay(@PathVariable Long id) { return null; }\n}\n";
+        let s = super::symbols_in("/p/OrderController.java", t);
+        let names: Vec<String> = s.iter().map(|x| format!("{}:{}", x.kind, x.name)).collect();
+        assert!(names.contains(&"class:OrderController".into()), "{names:?}");
+        assert!(names.contains(&"function:all".into()) && names.contains(&"function:pay".into()), "{names:?}");
+        assert!(names.contains(&"endpoint:GET /api/orders".into()) && names.contains(&"endpoint:POST /api/orders/{id}/pay".into()), "{names:?}");
+    }
 
     #[test]
     fn rewind_keeps_only_the_prompts_before_the_chosen_one() {

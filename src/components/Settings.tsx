@@ -11,7 +11,7 @@ const SERVERS = [
   { group: "py", lang: "py", name: "Python · Pyright" },
   { group: "rs", lang: "rs", name: "Rust · rust-analyzer" },
 ];
-const MODES: [string, string][] = [["acceptEdits", "Auto-edit: Claude edits files freely"], ["plan", "Plan: Claude only proposes, never edits"], ["bypassPermissions", "Full access: no permission checks (use with care)"]];
+const MODES: [string, string][] = [["acceptEdits", "Auto-edit: Claude edits files freely"], ["plan", "Plan: Claude only proposes, never edits"], ["bypassPermissions", "Skip permissions (--dangerously-skip-permissions): no permission checks (use with care)"]];
 
 export function Settings() {
   const { settings, setSettings, setProjectEnv, setOverlay, keymap, keymapSource, activeId, projects, flash } = useStore();
@@ -68,7 +68,7 @@ export function Settings() {
             <div className="seg">{[["sans", "Sans"], ["serif", "Serif"], ["mono", "Mono"]].map(([v, l]) => <button key={v} aria-label={`Chat font ${l}`} className={settings.chatFont === v ? "on" : ""} onClick={() => setSettings({ chatFont: v as "sans" })}>{l}</button>)}</div></div>
           <h3>Claude</h3>
           <div className="srow"><span>Default permission mode for new sessions</span>
-            <select aria-label="Default Claude mode" value={settings.claudeMode} onChange={(e) => { if (e.target.value === "bypassPermissions" && !confirm("Full access lets Claude run any command and edit any file without asking. Continue?")) return; setSettings({ claudeMode: e.target.value }); }}>
+            <select aria-label="Default Claude mode" value={settings.claudeMode} onChange={(e) => { if (e.target.value === "bypassPermissions" && !confirm("Skip permissions starts Claude with --dangerously-skip-permissions: it runs any command and edits any file without asking. Continue?")) return; setSettings({ claudeMode: e.target.value }); }}>
               {MODES.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
             </select></div>
           <div className="srow"><span>Model <small className="hint">for new sessions</small></span>

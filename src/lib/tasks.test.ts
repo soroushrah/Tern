@@ -79,3 +79,29 @@ describe("machine-dependent behavior", () => {
     expect(missingTools(find(t, "ios:build"), tc(["Xcode"]))[0].fix).toBe("install Xcode");
   });
 });
+
+describe("java / spring boot tasks", () => {
+  const jv = (o = {}) => ({ build: "maven" as const, wrapper: true, spring_boot: true, kotlin: false, profiles: ["dev", "prod"], main_class: "", java_version: "21", ...o });
+  const base = { pm: "npm", scripts: [], capacitor: null, vue: false };
+  it("maven wrapper: run, per-profile run, tests", () => {
+    const ts = buildTasks({ ...base, java: jv() } as ProjectInfo, { lowRam: false });
+    expect(find(ts, "mvn:run").cmd).toBe("./mvnw spring-boot:run");
+    expect(find(ts, "mvn:run:dev").cmd).toContain("-Dspring-boot.run.profiles=dev");
+    expect(find(ts, "mvn:test").group).toBe("Spring Boot");
+    expect(find(ts, "mvn:run").needs).toEqual(["JDK"]);
+  });
+  it("maven without wrapper needs Maven; low RAM caps heap", () => {
+    const ts = buildTasks({ ...base, java: jv({ wrapper: false }) } as ProjectInfo, { lowRam: true });
+    expect(find(ts, "mvn:run").needs).toContain("Maven");
+    expect(find(ts, "mvn:run").cmd).toContain("MAVEN_OPTS");
+  });
+  it("gradle plain java has no run tasks", () => {
+    const ts = buildTasks({ ...base, java: jv({ build: "gradle", spring_boot: false }) } as ProjectInfo, { lowRam: false });
+    expect(find(ts, "gradle:test").group).toBe("Java");
+    expect(ts.find((t) => t.id === "gradle:run")).toBeUndefined();
+  });
+  it("gradle spring boot run with profile", () => {
+    const ts = buildTasks({ ...base, java: jv({ build: "gradle" }) } as ProjectInfo, { lowRam: false });
+    expect(find(ts, "gradle:run:prod").cmd).toContain("--spring.profiles.active=prod");
+  });
+});

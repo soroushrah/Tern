@@ -17,8 +17,13 @@ import { vue } from "@codemirror/lang-vue";
 import { css } from "@codemirror/lang-css";
 import { yaml } from "@codemirror/lang-yaml";
 import { sql } from "@codemirror/lang-sql";
+import { java } from "@codemirror/lang-java";
+import { xml } from "@codemirror/lang-xml";
+import { StreamLanguage } from "@codemirror/language";
+import { kotlin } from "@codemirror/legacy-modes/mode/clike";
+import { properties } from "@codemirror/legacy-modes/mode/properties";
 
-export type Kind = "php" | "blade" | "ts" | "tsx" | "js" | "py" | "rs" | "json" | "md" | "env" | "yml" | "sql" | "toml" | "css" | "html" | "sh" | "lock" | "xml" | "vue" | "file";
+export type Kind = "php" | "blade" | "ts" | "tsx" | "js" | "py" | "rs" | "json" | "md" | "env" | "yml" | "sql" | "toml" | "css" | "html" | "sh" | "lock" | "xml" | "vue" | "java" | "kt" | "props" | "file";
 
 export function kindOf(path: string): Kind {
   const n = path.slice(path.lastIndexOf("/") + 1).toLowerCase();
@@ -26,7 +31,7 @@ export function kindOf(path: string): Kind {
   if (n === ".env" || n.startsWith(".env.")) return "env";
   if (n.endsWith(".lock") || n === "package-lock.json") return "lock";
   const ext = n.includes(".") ? n.slice(n.lastIndexOf(".") + 1) : "";
-  const map: Record<string, Kind> = { php: "php", ts: "ts", tsx: "tsx", js: "js", jsx: "js", mjs: "js", py: "py", rs: "rs", json: "json", md: "md", yml: "yml", yaml: "yml", sql: "sql", toml: "toml", css: "css", html: "html", sh: "sh", zsh: "sh", xml: "xml", vue: "vue" };
+  const map: Record<string, Kind> = { php: "php", ts: "ts", tsx: "tsx", js: "js", jsx: "js", mjs: "js", py: "py", rs: "rs", json: "json", md: "md", yml: "yml", yaml: "yml", sql: "sql", toml: "toml", css: "css", html: "html", sh: "sh", zsh: "sh", xml: "xml", vue: "vue", java: "java", kt: "kt", kts: "kt", gradle: "kt", properties: "props" };
   return map[ext] ?? "file";
 }
 
@@ -34,7 +39,7 @@ export const BADGES: Record<Kind, [string, string]> = {
   php: ["PHP", "#8d97e0"], blade: ["BLD", "#f08aa0"], ts: ["TS", "#6fa8ff"], tsx: ["TSX", "#5fd3d0"], js: ["JS", "#f2c76d"],
   py: ["PY", "#f2c76d"], rs: ["RS", "#e08a63"], json: ["{ }", "#f2b66d"], md: ["MD", "#98a0b0"], env: ["ENV", "#8fd19e"],
   yml: ["YML", "#b794f6"], sql: ["SQL", "#5fd3d0"], toml: ["TML", "#e08a63"], css: ["CSS", "#b794f6"], html: ["HTM", "#f08aa0"],
-  sh: ["SH", "#8fd19e"], lock: ["LCK", "#7f8796"], xml: ["XML", "#f2b66d"], vue: ["VUE", "#5fcf9a"], file: ["TXT", "#7f8796"],
+  sh: ["SH", "#8fd19e"], lock: ["LCK", "#7f8796"], xml: ["XML", "#f2b66d"], java: ["JVA", "#e08a63"], kt: ["KT", "#b794f6"], props: ["PRP", "#8fd19e"], vue: ["VUE", "#5fcf9a"], file: ["TXT", "#7f8796"],
 };
 
 export function languageFor(kind: Kind): Extension[] {
@@ -42,6 +47,10 @@ export function languageFor(kind: Kind): Extension[] {
     case "php": return [php()];
     case "blade": case "html": case "xml": return [html()];
     case "vue": return [vue()];
+    case "java": return [java()];
+    case "kt": return [StreamLanguage.define(kotlin)];
+    case "props": return [StreamLanguage.define(properties)];
+    case "xml": return [xml()];
     case "ts": return [javascript({ typescript: true })];
     case "tsx": return [javascript({ typescript: true, jsx: true })];
     case "js": return [javascript({ jsx: true })];

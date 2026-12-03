@@ -12,7 +12,8 @@ export type LspEvent = { id: string; msg?: string; closed?: boolean };
 export type TermEvent = { id: string; data?: string; exit?: boolean; code?: number | null };
 export interface Script { name: string; cmd: string }
 export interface Capacitor { app_id: string; app_name: string; web_dir: string; android: boolean; gradlew: boolean; ios: "" | "workspace" | "project" }
-export interface ProjectInfo { pm: string; scripts: Script[]; capacitor: Capacitor | null; vue: boolean }
+export interface JavaInfo { build: "maven" | "gradle"; wrapper: boolean; spring_boot: boolean; kotlin: boolean; profiles: string[]; main_class: string; java_version: string }
+export interface ProjectInfo { pm: string; scripts: Script[]; capacitor: Capacitor | null; vue: boolean; java?: JavaInfo | null }
 export interface Tool { name: string; ok: boolean; path: string; fix: string }
 export interface Toolchain { mem_gb: number; java_home: string; android_home: string; developer_dir: string; tools: Tool[] }
 export interface Mem { total_gb: number; used_pct: number }
@@ -99,6 +100,7 @@ function demoWrite(id: string, line: string): Promise<void> {
         get_workspace_diff: { diff: { stats: { filesCount: 2, linesAdded: 3, linesRemoved: 2 }, perFileStats: [{ path: "a.js", added: 2, removed: 1, status: "modified" }, { path: "app/Services/CheckoutService.php", added: 1, removed: 1, status: "modified" }] } },
         ultrareview_launch: { status: "blocked", message: "Ultrareview bills as usage. Ask an admin to turn on usage credits.", actionUrl: "https://claude.ai/admin-settings/usage" },
         get_skills_dialog: { skills: [{ name: "pdf", display_name: "pdf", description: "Read and make PDFs" }, { name: "docx", display_name: "docx", description: "Word documents" }] },
+        stop_task: demoStopTask(id, String(r.task_id)),
         background_tasks: { backgrounded: demoBg(id, String(r.tool_use_id)) }, get_task_output: { output: "line 1\nline 2\n" },
       };
       demoEmit(id, { type: "control_response", response: { subtype: "success", request_id: j.request_id, response: R[r.subtype] ?? {} } });
@@ -115,6 +117,11 @@ function demoBg(id: string, toolUseId: string): boolean {
   t(80, () => demoEmit(id, { type: "user", message: { content: [{ type: "tool_result", tool_use_id: "tbash", content: "Command running in background with ID: bg1" }] } }));
   t(200, () => { demoEmit(id, { type: "assistant", message: { content: [{ type: "text", text: "It is running in the background." }] } }); demoEmit(id, { type: "result", subtype: "success", is_error: false, total_cost_usd: demoCost.get(id) ?? 0, duration_ms: 300, num_turns: 1, usage: {} }); });
   return true;
+}
+function demoStopTask(id: string, task: string) {
+  const u = task.startsWith("pt1") ? "pa1" + task.slice(3) : task.startsWith("pt2") ? "pa2" + task.slice(3) : ({ a1: "ag1" } as Record<string, string>)[task];
+  if (u) demoEmit(id, { type: "system", subtype: "task_notification", task_id: task, tool_use_id: u, status: "stopped" });
+  return {};
 }
 function demoTurn(id: string, prompt: string) {
   const timers: ReturnType<typeof setTimeout>[] = demoTimers.get(id) ?? []; demoTimers.set(id, timers);
@@ -152,6 +159,17 @@ function demoTurn(id: string, prompt: string) {
     at(400, () => ask("req-plan-" + Date.now(), "ExitPlanMode", { plan: "# Plan\n\n1. Add `subtract` to `calc.py`\n2. Add a test\n\n```python\ndef subtract(a, b):\n    return a - b\n```" }, (r) => {
       emit({ type: "assistant", message: { content: [{ type: "text", text: r.behavior === "allow" ? "Plan approved, starting." : "Revising: " + (r.message ?? "") }] } }); finish(60);
     }));
+  } else if (p.includes("parallel")) {
+    const k = String(Date.now() % 100000);
+    // two sub-agents started in the same message, running at the same time
+    at(400, () => emit({ type: "assistant", message: { content: [{ type: "tool_use", id: "pa1" + k, name: "Agent", input: { description: "Scan the backend", subagent_type: "Explore", prompt: "scan" } }, { type: "tool_use", id: "pa2" + k, name: "Agent", input: { description: "Scan the frontend", subagent_type: "Explore", prompt: "scan" } }] } }));
+    at(450, () => { emit({ type: "system", subtype: "task_started", task_id: "pt1" + k, tool_use_id: "pa1" + k, description: "Scan the backend", subagent_type: "Explore" }); emit({ type: "system", subtype: "task_started", task_id: "pt2" + k, tool_use_id: "pa2" + k, description: "Scan the frontend", subagent_type: "Explore" }); });
+    at(700, () => { emit({ type: "assistant", parent_tool_use_id: "pa1" + k, message: { content: [{ type: "tool_use", id: "pb1" + k, name: "Grep", input: { pattern: "Order", path: "app" } }] } }); emit({ type: "assistant", parent_tool_use_id: "pa2" + k, message: { content: [{ type: "tool_use", id: "pb2" + k, name: "Glob", input: { pattern: "src/**/*.ts" } }] } }); });
+    at(900, () => { emit({ type: "system", subtype: "task_progress", task_id: "pt1" + k, tool_use_id: "pa1" + k, usage: { total_tokens: 4000, tool_uses: 1, duration_ms: 400 }, last_tool_name: "Grep" }); emit({ type: "system", subtype: "task_progress", task_id: "pt2" + k, tool_use_id: "pa2" + k, usage: { total_tokens: 3000, tool_uses: 1, duration_ms: 400 }, last_tool_name: "Glob" }); });
+    if (!p.includes("hang")) {
+      at(1500, () => { for (const [t, u] of [["pt1" + k, "pa1" + k], ["pt2" + k, "pa2" + k]]) { emit({ type: "system", subtype: "task_notification", task_id: t, tool_use_id: u, status: "completed", summary: "done" }); emit({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: u, content: "done " + t }] } }); } });
+      at(1700, () => { emit({ type: "assistant", message: { content: [{ type: "text", text: "Both scans finished." }] } }); finish(60); });
+    }
   } else if (p.includes("sleep")) {
     const parts = ['{"command":"sleep 4 ', '&& echo hi","descri', 'ption":"Sleep then echo"}'];
     at(400, () => demoEv(id, { type: "content_block_start", index: 0, content_block: { type: "tool_use", id: "tbash", name: "Bash" } }));
