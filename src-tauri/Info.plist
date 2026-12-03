@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <!-- lets Finder, the Dock icon and `open -a Tern <path>` hand folders and source files to Tern -->
+  <key>CFBundleDocumentTypes</key>
+  <array>
+    <dict><key>CFBundleTypeName</key><string>Folder</string><key>CFBundleTypeRole</key><string>Editor</string>
+      <key>LSItemContentTypes</key><array><string>public.folder</string></array></dict>
+    <dict><key>CFBundleTypeName</key><string>Source file</string><key>CFBundleTypeRole</key><string>Editor</string>
+      <key>LSItemContentTypes</key><array><string>public.source-code</string><string>public.plain-text</string><string>public.json</string><string>public.xml</string></array></dict>
+  </array>
+</dict></plist>

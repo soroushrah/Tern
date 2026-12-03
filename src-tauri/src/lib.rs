@@ -10,7 +10,7 @@ use std::{
 pub mod extras;
 pub mod run;
 pub mod agents;
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 
 const MAX_FILE_BYTES: u64 = 5 * 1024 * 1024;
 
@@ -247,6 +247,58 @@ fn claude_stop(state: State<Sessions>, id: String) {
 }
 
 /// Self-test hooks: `TERN_SELFTEST=<project dir>` makes the UI run its own end-to-end checks and write a JSON report.
+/// Folders/files handed to Tern before the window was listening (cold start via `tern .`, Finder, the Dock icon).
+#[derive(Default)]
+struct PendingOpen(std::sync::Mutex<Vec<serde_json::Value>>);
+
+/// `{root, file?}` for a path: a folder is its own project; a file belongs to the nearest folder with `.git`, else its own folder.
+pub fn resolve_open(path: &Path) -> Option<serde_json::Value> {
+    if path.is_dir() {
+        return Some(serde_json::json!({ "root": path.to_string_lossy() }));
+    }
+    if !path.is_file() {
+        return None;
+    }
+    let dir = path.parent()?;
+    let root = dir.ancestors().find(|d| d.join(".git").exists()).unwrap_or(dir);
+    Some(serde_json::json!({ "root": root.to_string_lossy(), "file": path.to_string_lossy() }))
+}
+
+#[tauri::command]
+fn take_pending_opens(state: State<PendingOpen>) -> Vec<serde_json::Value> {
+    std::mem::take(&mut *state.0.lock().unwrap())
+}
+
+const CLI_SCRIPT: &str = include_str!("../../scripts/tern");
+
+/// Install the `tern` shell command (what the .pkg installer does automatically). Asks for an admin password if /usr/local/bin is not writable.
+#[tauri::command]
+fn install_cli() -> Result<String, String> {
+    let dest = "/usr/local/bin/tern";
+    let direct = fs::create_dir_all("/usr/local/bin").and_then(|_| fs::write(dest, CLI_SCRIPT)).and_then(|_| {
+        #[cfg(unix)]
+        { use std::os::unix::fs::PermissionsExt; fs::set_permissions(dest, fs::Permissions::from_mode(0o755)) }
+        #[cfg(not(unix))]
+        { Ok(()) }
+    });
+    if direct.is_ok() {
+        return Ok(dest.into());
+    }
+    let tmp = std::env::temp_dir().join("tern-cli-install");
+    fs::write(&tmp, CLI_SCRIPT).map_err(|e| e.to_string())?;
+    let sh = format!("mkdir -p /usr/local/bin && cp '{0}' {1} && chmod 755 {1}", tmp.display(), dest);
+    let out = Command::new("osascript").args(["-e", &format!("do shell script \"{sh}\" with administrator privileges")]).output().map_err(|e| e.to_string())?;
+    let _ = fs::remove_file(&tmp);
+    if out.status.success() { Ok(dest.into()) } else { Err("Installing the tern command was cancelled or failed".into()) }
+}
+
+/// Path of the running .app bundle (used by the self-test to open a folder through LaunchServices, like `tern .` does).
+#[tauri::command]
+fn app_bundle() -> Option<String> {
+    let exe = std::env::current_exe().ok()?;
+    exe.ancestors().find(|a| a.extension().map(|e| e == "app").unwrap_or(false)).map(|p| p.to_string_lossy().to_string())
+}
+
 #[tauri::command]
 fn selftest_config() -> Option<String> {
     std::env::var("TERN_SELFTEST").ok()
@@ -271,7 +323,7 @@ pub fn run() {
             // No accelerators on Tern's own items: the JetBrains keymap decides shortcuts, the menu only makes things discoverable.
             let item = |id: &str, title: &str| MenuItemBuilder::with_id(id, title).build(app);
             let app_menu = SubmenuBuilder::new(app, "Tern")
-                .about(None).separator().item(&item("settings", "Settings…")?).separator()
+                .about(None).separator().item(&item("settings", "Settings…")?).item(&item("install_cli", "Install 'tern' Command…")?).separator()
                 .services().separator().hide().hide_others().show_all().separator().quit().build()?;
             let file = SubmenuBuilder::new(app, "File")
                 .item(&item("open_project", "Open Project…")?)
@@ -300,18 +352,81 @@ pub fn run() {
         .on_menu_event(|app, ev| {
             let _ = app.emit("menu", ev.id().0.clone());
         })
+        .manage(PendingOpen::default())
         .manage(Sessions::default())
         .manage(extras::Lsp::default())
         .manage(extras::Terms::default())
         .invoke_handler(tauri::generate_handler![
             list_dir, read_file, write_file, git_status, git_branch, git_show_head, git_restore, git_add, git_commit, search_files,
-            claude_send, claude_stop, selftest_config, selftest_report,
+            claude_send, claude_stop, take_pending_opens, install_cli, app_bundle, selftest_config, selftest_report,
             extras::lsp_start, extras::lsp_send, extras::lsp_stop, extras::lsp_available, extras::lsp_install, extras::lsp_init_options,
             extras::term_open, extras::term_write, extras::term_resize, extras::term_close,
             extras::search_text, extras::index_symbols, extras::format_file, extras::formatter_name, extras::jetbrains_keymap, extras::claude_slash, extras::claude_history, extras::claude_transcript, run::project_info, run::toolchain, run::task_environment, run::sys_memory, run::notify, agents::wt_create, agents::wt_remove, agents::wt_merge, agents::checkpoint_create, agents::checkpoint_files, agents::checkpoint_restore, agents::git_show_rev
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application")
+        .run(|app, event| {
+            // `tern .`, `open -a Tern <folder>`, Finder "Open With", dropping a folder on the Dock icon
+            #[cfg(target_os = "macos")]
+            if let tauri::RunEvent::Opened { urls } = event {
+                for u in urls {
+                    if let Ok(log) = std::env::var("TERN_OPEN_LOG") { let _ = fs::OpenOptions::new().create(true).append(true).open(log).and_then(|mut f| { use std::io::Write; writeln!(f, "opened {u}") }); }
+                    if let Some(v) = u.to_file_path().ok().and_then(|p| resolve_open(&p)) {
+                        app.state::<PendingOpen>().0.lock().unwrap().push(v.clone());
+                        let _ = app.emit("open-path", v);
+                    }
+                }
+                if let Some(w) = app.get_webview_window("main") {
+                    let _ = w.show();
+                    let _ = w.set_focus();
+                }
+            }
+            #[cfg(not(target_os = "macos"))]
+            let _ = (app, event);
+        });
+}
+
+#[cfg(test)]
+mod open_tests {
+    use super::*;
+    #[test]
+    fn resolves_folders_and_files_to_projects() {
+        let d = std::env::temp_dir().join(format!("tern-open-{}", std::process::id()));
+        fs::create_dir_all(d.join("repo/.git")).unwrap();
+        fs::create_dir_all(d.join("repo/src")).unwrap();
+        fs::write(d.join("repo/src/a.php"), "x").unwrap();
+        fs::create_dir_all(d.join("loose")).unwrap();
+        fs::write(d.join("loose/b.txt"), "x").unwrap();
+        let dir = resolve_open(&d.join("repo")).unwrap();
+        assert_eq!(dir["root"], d.join("repo").to_string_lossy().as_ref());
+        assert!(dir.get("file").is_none());
+        let f = resolve_open(&d.join("repo/src/a.php")).unwrap();
+        assert_eq!(f["root"], d.join("repo").to_string_lossy().as_ref(), "a file opens its git project");
+        assert_eq!(f["file"], d.join("repo/src/a.php").to_string_lossy().as_ref());
+        assert_eq!(resolve_open(&d.join("loose/b.txt")).unwrap()["root"], d.join("loose").to_string_lossy().as_ref());
+        assert!(resolve_open(&d.join("nope")).is_none());
+        let _ = fs::remove_dir_all(d);
+    }
+    #[test]
+    fn cli_script_passes_absolute_paths_to_open() {
+        let d = std::env::temp_dir().join(format!("tern-cli-{}", std::process::id()));
+        fs::create_dir_all(d.join("bin")).unwrap();
+        fs::create_dir_all(d.join("proj")).unwrap();
+        fs::write(d.join("proj/f.txt"), "x").unwrap();
+        fs::write(d.join("bin/open"), "#!/bin/sh\necho \"$@\" >> \"$LOG\"\n").unwrap();
+        fs::write(d.join("tern"), CLI_SCRIPT).unwrap();
+        let _ = Command::new("chmod").args(["755", &d.join("bin/open").to_string_lossy(), &d.join("tern").to_string_lossy()]).status();
+        let log = d.join("log");
+        let run = |cwd: &Path, args: &[&str]| Command::new("sh").arg(d.join("tern")).args(args).current_dir(cwd).env("PATH", format!("{}:/usr/bin:/bin", d.join("bin").display())).env("LOG", &log).status().unwrap();
+        assert!(run(&d.join("proj"), &[]).success());
+        assert!(run(&d, &["proj/f.txt"]).success());
+        assert!(!run(&d, &["missing"]).success());
+        let seen = fs::read_to_string(&log).unwrap();
+        let real = fs::canonicalize(&d).unwrap();
+        assert!(seen.contains(&format!("-a Tern {}/proj\n", real.display())), "{seen}");
+        assert!(seen.contains(&format!("-a Tern {}/proj/f.txt\n", real.display())), "{seen}");
+        let _ = fs::remove_dir_all(d);
+    }
 }
 
 #[cfg(test)]

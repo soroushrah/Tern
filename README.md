@@ -33,6 +33,10 @@ A light desktop IDE (Tauri + React + CodeMirror) with your JetBrains keymap and 
 - **Ask Claude:** highlight text in the editor, terminal or chat and click Ask Claude. A failed Run task has "Ask Claude to fix", which sends the command and its output.
 - ⌥-click a tab's × to close the other tabs. File menu: Open Project…, Switch Project…, Close Project.
 
+## Install
+`./scripts/make-installer.sh` builds `installer/Tern-<version>.pkg` (installs the app to /Applications **and** the `tern` command to /usr/local/bin) and `installer/Tern-<version>.dmg` (drag to Applications; then Tern menu → "Install 'tern' Command…").
+`tern .` opens the current folder, `tern path/to/file.php` opens the file in its git project. Finder "Open With" and dropping a folder on the Dock icon work too. The installers are unsigned: on another Mac, right-click → Open the first time (or `xattr -dr com.apple.quarantine` the file).
+
 ## Test
 - `npm test` – frontend unit tests (keymap, fuzzy search, Claude stream parser, theme, real LSP server integration)
 - `npm run test:rust` – backend tests (files, git, search, formatters, keymap chain, PTY terminal, `claude_send`, real language servers)

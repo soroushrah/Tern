@@ -1,0 +1,16 @@
+#!/bin/sh
+# tern — open a folder or file in Tern, like `code .` or `phpstorm .`
+#   tern            open the current folder
+#   tern <path>...  open each folder or file
+if [ "$1" = "-h" ] || [ "$1" = "--help" ]; then
+  echo "Usage: tern [folder-or-file ...]   (no argument: the current folder)"; exit 0
+fi
+[ $# -eq 0 ] && set -- .
+status=0
+for a in "$@"; do
+  if [ -d "$a" ]; then p=$(cd "$a" && pwd -P)
+  elif [ -e "$a" ]; then p="$(cd "$(dirname "$a")" && pwd -P)/$(basename "$a")"
+  else echo "tern: no such file or folder: $a" >&2; status=1; continue; fi
+  open -a Tern "$p" || status=1
+done
+exit $status

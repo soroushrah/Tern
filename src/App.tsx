@@ -23,6 +23,13 @@ export default function App() {
   const s = useStore();
   const p = s.projects.find((x) => x.id === s.activeId);
 
+  useEffect(() => { // `tern .`, Finder "Open With", Dock drops: open the project (and file) and bring it to the front
+    let off = () => {};
+    const open = async (o: { root: string; file?: string }) => { const st = useStore.getState(); await st.addProject(o.root); if (o.file) await useStore.getState().openFile(o.file); };
+    api.takePendingOpens().then(async (all) => { for (const o of all) await open(o); });
+    api.onOpenPath((o) => { void api.takePendingOpens(); void open(o); }).then((u) => { off = u; });
+    return () => off();
+  }, []);
   useEffect(() => { // native macOS menu bar → the same actions as the shortcuts
     let off = () => {};
     api.onMenu(async (id) => {
@@ -32,6 +39,7 @@ export default function App() {
         case "switch_project": runAction("Tern.SwitchProject"); break;
         case "close_project": if (st.activeId) st.closeProject(st.activeId); break;
         case "settings": runAction("ShowSettings"); break;
+        case "install_cli": api.installCli().then((p) => st.flash(`Installed: type  tern .  in any folder (${p})`)).catch((e) => st.flash(String(e))); break;
         case "save_all": runAction("SaveAll"); break;
         case "find_in_files": runAction("FindInPath"); break;
         case "new_session": runAction("Tern.NewSession"); break;

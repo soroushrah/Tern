@@ -361,5 +361,11 @@ await pg.keyboard.press("Control+r"); await pg.waitForTimeout(400); await pg.key
 check("a failed task offers Ask Claude to fix", (await pg.locator('[aria-label="Ask Claude to fix"]').count()) === 1);
 await pg.locator('[aria-label="Ask Claude to fix"]').click(); await pg.waitForTimeout(500);
 check("…and sends the command and its output to a new session", (await pg.locator(".user", { hasText: "failed with exit code 1" }).count()) >= 1);
+// ---- `tern <folder>` / Finder open: the app receives a folder (and file) and opens it as a project
+const nProj = await pg.locator(".ptab, .projtab, [role=tab][aria-label]").count().catch(() => 0);
+await pg.evaluate(() => window.__ternOpen({ root: "/demo/other-app" })); await pg.waitForTimeout(500);
+check("an opened folder becomes the active project", (await pg.locator(".titlebar, .tbar, header, body").first().innerText()).includes("other-app"));
+await pg.evaluate(() => window.__ternOpen({ root: "/demo/shop-api" })); await pg.waitForTimeout(400);
+check("opening an already-open folder just switches to it", (await pg.locator("body").innerText()).includes("shop-api"));
 console.log("PASS", ok.length, ok.join(" | ")); console.log("FAIL", bad.length, bad.join(" | ")); console.log("ERRORS", errs.join("\n"));
 await b.close();

@@ -119,6 +119,14 @@ export const api = {
   checkpointFiles: (cwd: string, a: string, b?: string): Promise<Change[]> => (inTauri ? invoke("checkpoint_files", { cwd, a, b: b ?? null }) : Promise.resolve([{ path: DEMO_ROOT + "/app/Services/CheckoutService.php", code: "M" }, { path: DEMO_ROOT + "/app/New.php", code: "A" }])),
   checkpointRestore: (cwd: string, sha: string): Promise<string> => (inTauri ? invoke("checkpoint_restore", { cwd, sha }) : Promise.resolve("safety" + ++demoCp)),
   gitShowRev: (cwd: string, rev: string, path: string): Promise<string> => (inTauri ? invoke("git_show_rev", { cwd, rev, path }) : Promise.resolve(path.endsWith("CheckoutService.php") ? demoHead : "")),
+  takePendingOpens: (): Promise<{ root: string; file?: string }[]> => (inTauri ? invoke("take_pending_opens") : Promise.resolve([])),
+  onOpenPath: async (fn: (e: { root: string; file?: string }) => void): Promise<() => void> => {
+    if (inTauri) return listen<{ root: string; file?: string }>("open-path", (e) => fn(e.payload));
+    (window as unknown as { __ternOpen: typeof fn }).__ternOpen = fn; // demo/e2e: simulate `tern <folder>`
+    return () => {};
+  },
+  installCli: (): Promise<string> => (inTauri ? invoke("install_cli") : Promise.resolve("/usr/local/bin/tern")),
+  appBundle: (): Promise<string | null> => (inTauri ? invoke("app_bundle") : Promise.resolve(null)),
   onMenu: async (fn: (id: string) => void): Promise<() => void> => (inTauri ? listen<string>("menu", (e) => fn(e.payload)) : () => {}),
   onClaude: async (fn: (e: ClaudeEvent) => void): Promise<() => void> => {
     if (inTauri) return listen<ClaudeEvent>("claude", (e) => fn(e.payload));
