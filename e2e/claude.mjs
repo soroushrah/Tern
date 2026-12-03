@@ -22,7 +22,7 @@ check("turn footer shows time, cost, tokens in/out, cache", /1\.6s/.test(foot) &
 check("context ring appears with the window size", (await pg.locator('.pane.focus [aria-label^="Context"]').count()) === 1);
 check("plan usage meter shows the 5-hour window (18%)", (await pg.locator('.pane.focus [aria-label="Plan usage"]').innerText()).includes("18%"));
 check("session cost chip appears", (await pg.locator('.pane.focus [aria-label="Session cost"]').count()) === 1);
-check("model chip shows the model", (await pg.locator('.pane.focus [aria-label="Model and effort"]').innerText()).includes("sonnet"));
+check("model chip shows the model", (await pg.locator('.pane.focus [aria-label="Model"]').innerText()).includes("sonnet"));
 
 // permission card
 await say("perm please", 900);
@@ -72,10 +72,10 @@ await pg.click('.pane.focus [role=dialog] [aria-label="Close"]');
 await say("/usage", 300);
 check("/usage shows the 5-hour and weekly windows from Claude Code", (await pg.locator(".pane.focus .sbar").count()) === 2);
 await pg.click('.pane.focus [role=dialog] [aria-label="Close"]');
-await say("/model", 300);
-await pg.locator('.pane.focus [aria-label="Models"] [role=option]', { hasText: "Opus (1M context)" }).click(); await pg.locator('.pane.focus [aria-label="Effort"] [role=option]', { hasText: /^High/ }).click();
-check("/model lists real models with descriptions, switches model and effort", (await pg.locator('.pane.focus [aria-label="Models"] [role=option]').count()) >= 4 && (await pg.locator('.pane.focus [aria-label="Model and effort"]').innerText()).includes("opus") && (await pg.locator('.pane.focus [aria-label="Model and effort"]').innerText()).includes("high"));
-await pg.click('.pane.focus [role=dialog] [aria-label="Close"]');
+await say("/model", 400);
+await pg.locator('[role=dialog][aria-label="Choose a model"] [role=option]', { hasText: "Opus (1M context)" }).click(); await pg.waitForTimeout(200);
+await say("/effort", 400); await pg.locator('[role=dialog][aria-label="Choose effort"] [role=option]', { hasText: /^High/ }).click(); await pg.waitForTimeout(200);
+check("/model and /effort are separate pickers; each switches its own setting", (await pg.locator('.pane.focus [aria-label="Model"]').innerText()).includes("opus") && (await pg.locator('.pane.focus [aria-label="Effort"]').innerText()).includes("high") && (await pg.locator('[role=dialog][aria-label="Choose a model"]').count()) === 0);
 await say("/memory", 300);
 check("/memory opens an editor for CLAUDE.md", (await pg.locator('.pane.focus textarea[aria-label="CLAUDE.md"]').count()) === 1);
 await pg.click('.pane.focus [role=dialog] [aria-label="Close"]');
@@ -154,14 +154,22 @@ await box.press("Control+c"); await pg.waitForTimeout(600);
 check("Ctrl+C stops the main turn and both sub-agents", (await pg.locator('.pane.focus [aria-label="Stop"]').count()) === 0 && (await pg.locator('.pane.focus .agentstrip .achip .adot.running').count()) === 0 && (await stream.locator(".tc.agent.stopped").count()) === 2);
 await say("parallel agents", 2800);
 check("parallel agents each finish and the main session reports", (await stream.locator(".tc.agent.done", { hasText: "Scan the backend" }).count()) === 1 && (await stream.locator(".tc.agent.done", { hasText: "Scan the frontend" }).count()) === 1 && (await stream.innerText()).includes("Both scans finished."));
-// keyboard in screens vs history
+// keyboard in the /model picker (like /resume)
 await box.click(); await box.fill(""); await say("/model", 600);
-await pg.keyboard.press("ArrowDown"); await pg.keyboard.press("ArrowDown");
-check("in /model the arrows move through the options (not the history)", (await pg.locator('.pane.focus [aria-label="Models"] [role=option]:focus').count()) === 1 && (await box.inputValue()) === "");
+check("/model opens a filter list like /resume, on the current model", (await pg.locator('[role=dialog][aria-label="Choose a model"] [role=option][aria-selected=true]').count()) === 1 && (await pg.locator('[role=dialog][aria-label="Choose a model"] input').count()) === 1);
+const first = await pg.locator('[role=dialog][aria-label="Choose a model"] [role=option][aria-selected=true]').innerText();
+await pg.keyboard.press("ArrowDown");
+check("↓ moves the highlight (not the history)", (await pg.locator('[role=dialog][aria-label="Choose a model"] [role=option][aria-selected=true]').innerText()) !== first && (await box.inputValue()) === "");
+await pg.keyboard.press("ArrowUp"); await pg.keyboard.press("ArrowUp");
+check("↑ moves back up", (await pg.locator('[role=dialog][aria-label="Choose a model"] [role=option][aria-selected=true]').count()) === 1);
+await pg.keyboard.type("haiku"); await pg.waitForTimeout(150);
+check("typing filters the models", (await pg.locator('[role=dialog][aria-label="Choose a model"] [role=option]').count()) >= 1 && (await pg.locator('[role=dialog][aria-label="Choose a model"] [role=option]').first().innerText()).toLowerCase().includes("haiku"));
 await pg.keyboard.press("Enter"); await pg.waitForTimeout(300);
-check("Enter picks the focused model", (await pg.locator('.pane.focus [aria-label="Models"] [role=option][aria-selected=true]').count()) === 1);
-await pg.keyboard.press("Escape"); await pg.waitForTimeout(200);
-check("Esc closes the screen", (await pg.locator(".pane.focus .screen").count()) === 0);
+check("Enter picks the highlighted model and closes", (await pg.locator('[role=dialog][aria-label="Choose a model"]').count()) === 0 && (await pg.locator('.pane.focus [aria-label="Model"]').innerText()).toLowerCase().includes("haiku"));
+await box.click(); await say("/model", 500); await pg.keyboard.press("Escape"); await pg.waitForTimeout(200);
+check("Esc closes the model picker", (await pg.locator('[role=dialog][aria-label="Choose a model"]').count()) === 0);
+await say("/effort", 500); await pg.keyboard.press("ArrowDown"); await pg.keyboard.press("Enter"); await pg.waitForTimeout(300);
+check("/effort works by keyboard too", (await pg.locator('[role=dialog][aria-label="Choose effort"]').count()) === 0);
 // the last gaps
 await say("/btw", 400);
 await dlg.locator('input[aria-label="Side question"]').fill("what is 2+2"); await dlg.locator('input[aria-label="Side question"]').press("Enter"); await pg.waitForTimeout(500);

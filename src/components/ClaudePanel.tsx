@@ -9,7 +9,7 @@ import { Rich } from "./Markdown";
 import { fmtK, SidCtx, Elapsed } from "./chat";
 import { TaskView } from "./ClaudeScreens";
 import { OpenAgent, ExpandAll, AgentView, collectAgents, ToolCard, PermCard, AskCard, PlanCard, TurnFooter, TodoPanel, ContextRing, Thinking, fmtCost, pct, untilReset } from "./chat";
-import { ClaudeScreen, SCREEN_CMDS, Screen } from "./ClaudeScreens";
+import { ClaudeScreen, SCREEN_CMDS, Screen, ModelChoice, EffortChoice } from "./ClaudeScreens";
 import { msgsFromTranscript, type Msg } from "../lib/claude";
 
 const SRC_HINT: Record<string, string> = { skill: "Skill", user: "Your command", project: "Project command" };
@@ -18,7 +18,7 @@ const BUILTIN: Slash[] = [
   { name: "clear", desc: "Start a fresh session", source: "built-in" },
   { name: "new", desc: "Start a fresh session", source: "built-in" },
   { name: "compact", desc: "Summarize the conversation to free context", source: "built-in" },
-  { name: "model", desc: "Choose model and effort", source: "built-in" },
+  { name: "model", desc: "Choose the model", source: "built-in" },
   { name: "mcp", desc: "MCP servers and their state", source: "built-in" },
   { name: "agents", desc: "Available sub-agents", source: "built-in" },
   { name: "skills", desc: "Available skills", source: "built-in" },
@@ -131,7 +131,7 @@ function SessionPane({ p, s, index, multi, focused }: { p: Project; s?: Session;
   const text = drafts[draftKey] ?? "";
   const setText = (v: string) => setDraft(draftKey, v);
   const end = useRef<HTMLDivElement>(null);
-  const [screen, setScreen] = useState<Screen | null>(null);
+  const [screen, setScreen] = useState<Screen | null>(null); const [picker, setPicker] = useState<"model" | "effort" | null>(null);
   const histIdx = useRef(-1); const histDraft = useRef("");
   const sentHistory = (): string[] => { const out: string[] = []; for (const m of s?.msgs ?? []) if (m.kind === "user" && m.text.trim() && out[out.length - 1] !== m.text) out.push(m.text); return out; }; // each session keeps its own history
   useEffect(() => { histIdx.current = -1; histDraft.current = ""; }, [s?.id]);
@@ -150,7 +150,7 @@ function SessionPane({ p, s, index, multi, focused }: { p: Project; s?: Session;
     const base = useStore.getState().drafts[draftKey] ?? ""; let committed = "";
     r.onresult = (e: any) => { let interim = ""; for (let i = e.resultIndex; i < e.results.length; i++) { const t = e.results[i][0].transcript; if (e.results[i].isFinal) committed += t; else interim += t; } setText(base + (base && !/\s$/.test(base) ? " " : "") + committed + interim); };
     r.onend = () => { setListening(false); rec.current = null; };
-    r.onerror = (e: any) => { flash("Voice input: " + (e.error === "not-allowed" ? "allow the microphone and speech recognition in System Settings → Privacy" : e.error)); setListening(false); };
+    r.onerror = (e: any) => { const bad = ["aborted", "not-allowed", "service-not-allowed", "audio-capture", "language-not-supported"].includes(e.error); document.querySelector<HTMLTextAreaElement>(".pane.focus textarea[aria-label='Ask Claude']")?.focus(); flash(e.error === "no-speech" ? "Voice input: didn't hear anything" : bad ? "This window's speech engine isn't available — press Fn twice (or Edit → Start Dictation) to dictate with macOS in the box" : "Voice input: " + e.error); setListening(false); };
     try { r.start(); rec.current = r; setListening(true); } catch { flash("Voice input could not start"); }
   };
   const chordX = useRef(0); const [taskOpen, setTaskOpen] = useState<string | null>(null);
@@ -223,7 +223,8 @@ function SessionPane({ p, s, index, multi, focused }: { p: Project; s?: Session;
     if (name === "reload-plugins") { setText(""); if (s) restartSession(s.id); return; }
     if (name === "bug") { setText(""); api.openUrl("https://github.com/anthropics/claude-code/issues/new"); return; }
     if (name === "rename") { setText(""); const t = rest || prompt("Rename session", s?.title ?? ""); if (t && s) renameSession(s.id, t); return; }
-    if (name === "effort") { setText(""); if (s) { if (["low", "medium", "high", "xhigh", "max"].includes(rest)) setEffort(s.id, rest); else setScreen("model"); } return; }
+    if (name === "effort") { setText(""); if (s) { if (["low", "medium", "high", "xhigh", "max"].includes(rest)) setEffort(s.id, rest); else setPicker("effort"); } return; }
+    if (name === "model") { setText(""); if (!s) newSession(); setPicker("model"); return; }
     if (name === "copy" || name === "export") {
       setText(""); if (!s) return;
       const md = s.msgs.map((m) => m.kind === "user" ? `## You\n\n${m.text}\n` : m.kind === "text" ? `${m.text}\n` : m.kind === "tool" ? `> ${m.name} ${m.summary}\n` : "").filter(Boolean).join("\n");
@@ -244,7 +245,7 @@ function SessionPane({ p, s, index, multi, focused }: { p: Project; s?: Session;
     if (t.startsWith("/") && !imgs.length) { const [w, ...r] = t.slice(1).split(/\s+/); return run(w, r.join(" ")); }
     send(text); setText("");
   };
-  const pick = (c: Slash) => { if (["resume", "clear", "new", "compact", "vim", "color", "focus", "reload-plugins", "bug", "rename", "effort", "copy", "export", "diff", "expand"].includes(c.name) || SCREEN_CMDS[c.name]) run(c.name); else setText(`/${c.name} `); };
+  const pick = (c: Slash) => { if (["resume", "clear", "new", "compact", "vim", "color", "focus", "reload-plugins", "bug", "rename", "effort", "copy", "export", "diff", "expand", "model"].includes(c.name) || SCREEN_CMDS[c.name]) run(c.name); else setText(`/${c.name} `); };
   /** A small vim for the message box: Esc → normal; h j k l w b 0 $ x dd i a A I o. Returns true when it handled the key. */
   const vimKey = (e: React.KeyboardEvent<HTMLTextAreaElement>): boolean => {
     const ta = e.currentTarget;
@@ -304,6 +305,7 @@ function SessionPane({ p, s, index, multi, focused }: { p: Project; s?: Session;
       {agentOpen && s && <AgentView m={agentOpen} all={agents} onOpen={setAgentId} onClose={() => setAgentId(null)} live={s.status === "working"} />}
       {taskOpen && s && <TaskView sid={s.id} task={s.tasks?.find((t) => t.id === taskOpen)} id={taskOpen} onClose={() => setTaskOpen(null)} />}
       {screen && s && <ClaudeScreen screen={screen} p={p} s={s} onClose={() => setScreen(null)} onOpenAgent={setAgentId} />}
+      {picker && s && (picker === "model" ? <ModelChoice s={s} onClose={() => setPicker(null)} /> : <EffortChoice s={s} onClose={() => setPicker(null)} />)}
       {hist && <ResumePicker hist={hist} onPick={loadHist} onClose={() => setHist(null)} />}
       {diff && s && <AgentDiff cwd={cwdOf(p, s)} {...diff} onClose={() => setDiff(null)} wt={s.wt ? { base: s.wt.base, branch: s.wt.branch, merged: !!s.wt.merged, merge: () => wtMerge(s.id), discard: () => { setDiff(null); wtDiscard(s.id); } } : undefined} />}
       {find !== null && <div className="fbar"><input autoFocus aria-label="Search this conversation" placeholder="Search this conversation…" value={find} onChange={(e) => setFind(e.target.value)} onKeyDown={(e) => { if (e.key === "Escape") setFind(null); }} /><button className="chip" aria-label="Close search" onClick={() => setFind(null)}>✕</button></div>}
@@ -376,7 +378,8 @@ function SessionPane({ p, s, index, multi, focused }: { p: Project; s?: Session;
             {s && s.msgs.length > 0 && <button className="chip" aria-label="Search conversation" title="Search this conversation" onClick={() => setFind(find === null ? "" : null)}><Icon n="search" s={13} /></button>}
             <button className={"chip" + (s?.mode === "bypassPermissions" ? " mode-warn" : "")} onClick={toggleMode} title="Cycle permission mode: Auto-edit → Plan → Skip permissions" aria-label={`Permission mode: ${modeLabel}`}><Icon n="pencil" s={13} />{modeLabel}</button>
             <span className="spacer" />
-            {s && <button className="chip" aria-label="Model and effort" title="Model and effort" onClick={() => setScreen("model")}>{(s.modelPref || s.model || "model").replace(/^claude-/, "").replace(/-\d.*$/, "")}{s.effort ? ` · ${s.effort}` : ""}</button>}
+            {s && <button className="chip" aria-label="Model" title="Choose the model (/model)" onClick={() => setPicker("model")}>{(s.modelPref || s.model || "model").replace(/^claude-/, "").replace(/-\d.*$/, "")}</button>}
+            {s && <button className="chip" aria-label="Effort" title="Choose how hard it thinks (/effort)" onClick={() => setPicker("effort")}>{s.effort || "effort"}</button>}
             <ContextRing used={s?.ctx} window={s?.window} onClick={() => setScreen("context")} />
             {rate?.five && <button className="chip meter" aria-label="Plan usage" title={`5-hour window, resets in ${untilReset(rate.five.resets)}`} onClick={() => setScreen("usage")}>{pct(rate.five.used)}%</button>}
             {s && s.cost > 0 && <button className="cost" aria-label="Session cost" title="Cost of this session so far (reported by Claude Code)" onClick={() => setScreen("cost")}>{fmtCost(s.cost)}</button>}

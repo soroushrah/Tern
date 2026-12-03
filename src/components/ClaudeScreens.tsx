@@ -1,4 +1,5 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import { ChoicePicker } from "./ChoicePicker";
 import { useStore, Session, Project, cwdOf, ctl } from "../lib/store";
 import type { BgTask } from "../lib/claude";
 import { api } from "../lib/api";
@@ -6,7 +7,7 @@ import { fmtK, fmtCost, untilReset } from "./chat";
 import { ConfigScreen, PermissionsScreen, HooksScreen, DoctorScreen, AccountScreen, StyleScreen, ThemeScreen, AddDirScreen, AgentsScreen, RewindScreen, SideScreen, WorkspaceScreen, UltraScreen, RemoteScreen, ChromeScreen, SkillsScreen } from "./ClaudeAdmin";
 
 export type Screen = "mcp" | "agents" | "skills" | "plugins" | "usage" | "context" | "cost" | "status" | "memory" | "help" | "model" | "config" | "permissions" | "hooks" | "doctor" | "account" | "style" | "theme" | "adddir" | "rewind" | "ide" | "side" | "workspace" | "ultra" | "remote" | "chrome";
-export const SCREEN_CMDS: Record<string, Screen> = { mcp: "mcp", agents: "agents", skills: "skills", plugins: "plugins", usage: "usage", context: "context", cost: "cost", status: "status", memory: "memory", help: "help", model: "model", config: "config", settings: "config", permissions: "permissions", hooks: "hooks", doctor: "doctor", login: "account", logout: "account", "output-style": "style", theme: "theme", "add-dir": "adddir", rewind: "rewind", ide: "ide", btw: "side", side: "side", changes: "workspace", ultrareview: "ultra", "remote-control": "remote", rc: "remote", chrome: "chrome" };
+export const SCREEN_CMDS: Record<string, Screen> = { mcp: "mcp", agents: "agents", skills: "skills", plugins: "plugins", usage: "usage", context: "context", cost: "cost", status: "status", memory: "memory", help: "help", config: "config", settings: "config", permissions: "permissions", hooks: "hooks", doctor: "doctor", login: "account", logout: "account", "output-style": "style", theme: "theme", "add-dir": "adddir", rewind: "rewind", ide: "ide", btw: "side", side: "side", changes: "workspace", ultrareview: "ultra", "remote-control": "remote", rc: "remote", chrome: "chrome" };
 
 const Row = ({ k, v, tone }: { k: string; v: React.ReactNode; tone?: string }) => <div className="srow"><span className="sk">{k}</span><span className={"sv " + (tone ?? "")}>{v}</span></div>;
 const Bar = ({ f, label, sub }: { f: number; label: string; sub?: string }) => (
@@ -44,7 +45,7 @@ function ModelPicker({ s }: { s: Session }) {
 }
 
 /** Loads something from the live Claude process (its own control channel), so these screens show what the CLI knows, not a copy. */
-function useCtl<T = any>(sid: string, subtype: string, extra: Record<string, unknown> = {}, deps: unknown[] = []) {
+export function useCtl<T = any>(sid: string, subtype: string, extra: Record<string, unknown> = {}, deps: unknown[] = []) {
   const [data, setData] = useState<T | null>(null); const [err, setErr] = useState(""); const [n, setN] = useState(0);
   useEffect(() => { let dead = false; setErr(""); ctl(sid, subtype, extra, 20000).then((r) => { if (!dead) setData(r as T); }).catch((e) => { if (!dead) setErr(String(e.message ?? e)); }); return () => { dead = true; }; /* eslint-disable-next-line */ }, [sid, subtype, n, ...deps]);
   return { data, err, reload: () => setN((x) => x + 1) };
@@ -148,16 +149,25 @@ export function ClaudeScreen({ screen, p, s, onClose, onOpenAgent }: { screen: S
       case "help": return <>{["/resume — open an earlier conversation", "/clear — start a fresh session", "/compact — summarize to free context", "/model — model & effort", "/mcp /agents /skills /plugins — what is available", "/usage /context /cost /status — meters", "/memory — edit CLAUDE.md", "@file — attach a file by name", "Paste an image to attach it", "Esc / ⌃C — interrupt"].map((t) => <div className="small hl" key={t}>{t}</div>)}</>;
     }
   };
+  const root = useRef<HTMLDivElement>(null);
+  useEffect(() => { // keyboard works wherever focus is (even if the message box kept it): ↑/↓ move, Enter picks, Esc closes
+    const el = root.current; if (el && !el.contains(document.activeElement)) el.focus();
+    const onKey = (e: KeyboardEvent) => {
+      const root_ = root.current; if (!root_ || e.metaKey || e.ctrlKey || e.altKey) return;
+      const t = e.target as HTMLElement;
+      if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); onClose(); return; }
+      if (e.key !== "ArrowDown" && e.key !== "ArrowUp") return;
+      if (root_.contains(t) && (t.tagName === "INPUT" || t.tagName === "SELECT")) return;
+      if (!root_.contains(t) && t.tagName !== "TEXTAREA" && t.tagName !== "BODY") return;
+      const items = Array.from(root_.querySelectorAll<HTMLElement>("[role=option], .seg, .mrow2")).filter((x) => !(x as HTMLButtonElement).disabled); if (!items.length) return;
+      e.preventDefault(); e.stopPropagation(); let i = items.indexOf(document.activeElement as HTMLElement); if (i < 0) i = items.findIndex((x) => x.getAttribute("aria-selected") === "true");
+      items[e.key === "ArrowDown" ? (i + 1) % items.length : (i <= 0 ? items.length - 1 : i - 1)].focus();
+    };
+    document.addEventListener("keydown", onKey, true); return () => document.removeEventListener("keydown", onKey, true);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [screen]);
   return (
-    <div className="screen" role="dialog" aria-label={title[screen]} tabIndex={-1} ref={(el) => { if (el && !el.contains(document.activeElement)) el.focus(); }}
-      onKeyDown={(e) => { // keyboard: ↑/↓ move through the options, Enter picks, Esc closes — the message box never sees these keys
-        const t = e.target as HTMLElement; if (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.tagName === "SELECT") { if (e.key === "Escape") { e.stopPropagation(); onClose(); } return; }
-        if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); onClose(); return; }
-        if (e.key !== "ArrowDown" && e.key !== "ArrowUp") return;
-        const items = Array.from(e.currentTarget.querySelectorAll<HTMLElement>("[role=option], .seg, .mrow2")).filter((x) => !(x as HTMLButtonElement).disabled); if (!items.length) return;
-        e.preventDefault(); const i = items.indexOf(document.activeElement as HTMLElement);
-        items[e.key === "ArrowDown" ? (i + 1) % items.length : (i <= 0 ? items.length - 1 : i - 1)].focus();
-      }}>
+    <div className="screen" ref={root} role="dialog" aria-label={title[screen]} tabIndex={-1}>
       <div className="shead"><b>{title[screen]}</b><span className="spacer" /><button className="iconbtn" aria-label="Close" onClick={onClose}>✕</button></div>
       <div className="sbody">{body()}</div>
     </div>
@@ -180,4 +190,27 @@ export function TaskView({ sid, task, id, onClose }: { sid: string; task?: BgTas
       <div className="sbody"><pre className="rsrc" style={{ maxHeight: "none", whiteSpace: "pre-wrap" }}>{out || (done ? "(no output)" : "Waiting for output…")}</pre></div>
     </div>
   );
+}
+
+/** /model — only models, like /resume: filter, ↑/↓, Enter. */
+export function ModelChoice({ s, onClose }: { s: Session; onClose: () => void }) {
+  const { setModel, settings } = useStore();
+  const { data, err } = useCtl<{ models: { value: string; resolvedModel: string; displayName: string; description: string }[] }>(s.id, "list_models");
+  const cur = s.modelPref ?? (settings.model || "");
+  const items = (data ? data.models.map((m) => ({ id: m.value === "default" ? "" : m.value, name: m.displayName, desc: m.description })) : MODELS.map((m) => ({ id: m.id, name: m.name, desc: m.desc }))).map((m) => ({ ...m, on: m.id === cur, badge: m.id || "default" }));
+  return <ChoicePicker title="Choose a model" placeholder="Choose a model… (or type any model id)" items={items} onClose={onClose}
+    note={`Current: ${s.model ?? "not started yet"}${s.window ? ` · ${fmtK(s.window)} context` : ""}. ${data ? "List from your Claude Code." : err ? "Built-in list (" + err + ")." : "Loading the list from Claude Code…"}`}
+    custom={(q) => (/^[\w.\-\[\]:/]+$/.test(q) ? { id: q, name: `Use “${q}”`, desc: "Any model id or alias Claude Code accepts", badge: "custom" } : null)}
+    onPick={(c) => { setModel(s.id, c.id); onClose(); }} />;
+}
+/** /effort — only effort levels. */
+export function EffortChoice({ s, onClose }: { s: Session; onClose: () => void }) {
+  const { setEffort, settings } = useStore();
+  const { data } = useCtl<{ models: { value: string; supportsEffort: boolean; supportedEffortLevels?: string[] }[] }>(s.id, "list_models");
+  const cur = s.effort ?? (settings.effort || ""); const cm = s.modelPref ?? (settings.model || "");
+  const m = data?.models.find((x) => (x.value === "default" ? "" : x.value) === cm) ?? data?.models[0];
+  const ok = m ? (m.supportsEffort ? m.supportedEffortLevels ?? [] : []) : ["low", "medium", "high", "xhigh", "max"];
+  const items = EFFORTS.filter(([v]) => v === "" || ok.includes(v)).map(([v, l, d]) => ({ id: v, name: l, desc: d, on: v === cur }));
+  return <ChoicePicker title="Choose effort" placeholder="Choose how hard it thinks…" items={items} onClose={onClose}
+    note={ok.length ? "How hard Claude thinks before answering." : "This model has no effort levels."} onPick={(c) => { setEffort(s.id, c.id); onClose(); }} />;
 }

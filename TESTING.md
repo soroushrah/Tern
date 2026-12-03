@@ -63,3 +63,6 @@ Open a folder with `pom.xml` or `build.gradle(.kts)` (a Spring Boot starter work
 3. Run panel: group **Spring Boot** (or **Java**): Run, Run with profile “dev/prod” (from `application-*.properties/yml`), Debug on :5005, Test, Package, Clean. Uses `./mvnw` / `./gradlew` when present, else `mvn` / `gradle`.
 4. Missing JDK or Maven shows the fix hint in the toolchain list. Low-RAM mode caps Maven/Gradle heap.
 5. No Java language server is started (stays light). Everything else is the same as other projects.
+
+## /model and /effort pickers
+`/model` opens a list like `/resume` (cursor on the current model). ↑/↓ move, typing filters (or type any model id → “Use …”), Enter picks and closes, Esc closes. `/effort` is its own list. The two chips under the box (model, effort) open the same pickers. Works even when the message box has focus.

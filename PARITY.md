@@ -73,7 +73,7 @@ Legend: ✅ done · ➕ done and better than the CLI · ⏳ not yet
 | Sub-agents | ➕ cards + own view per agent (live steps, status, tokens, tabs to switch), strip above the box |
 | Permission prompts, AskUserQuestion, plan approval | ✅ cards (➕ "allow for this session", feedback on plan) |
 | Esc / Ctrl+C interrupt, message queue | ✅ |
-| `/model`, `/effort` | ➕ picker with real model ids, 1M variants, opusplan, custom id; `/model x` direct |
+| `/model`, `/effort` | ➕ two separate /resume-style pickers (filter, ↑/↓, Enter, Esc) with real model ids, 1M variants, opusplan, custom id; `/model x` direct |
 | `/mcp /agents /skills /plugins /usage /context /cost /status /memory /help` | ➕ as screens with meters |
 | `/compact /clear /resume /rename /copy /export /diff /init …` | ✅ built-ins; every command the CLI reports in `init` is listed and sent through |
 | `/config /doctor /hooks /permissions /vim /theme` (terminal UI) | ⏳ shown as "run in terminal" |
