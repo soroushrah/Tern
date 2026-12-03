@@ -42,7 +42,7 @@ export interface Project {
 }
 export type Overlay = null | "search" | "switcher" | "commit" | "settings" | "run";
 export type Center = "editor" | "review";
-export interface Settings { theme: "dark" | "light"; fontSize: number; formatOnSave: boolean; claudeMode: string; copyOnSelect: boolean; autoSave: boolean; buildMode: "auto" | "low" | "fast"; parallelBuilds: "auto" | "on" | "off"; javaHome: string; androidHome: string; model: string; effort: string; keepWarmMin: number; suggestPrompts: boolean; showThinking: boolean; chatSize: number; vimInput: boolean; uiZoom: number; chatFont: "sans" | "serif" | "mono" }
+export interface Settings { theme: "dark" | "light"; fontSize: number; formatOnSave: boolean; claudeMode: string; copyOnSelect: boolean; autoSave: boolean; buildMode: "auto" | "low" | "fast"; parallelBuilds: "auto" | "on" | "off"; javaHome: string; androidHome: string; model: string; effort: string; keepWarmMin: number; suggestPrompts: boolean; showThinking: boolean; chatSize: number; vimInput: boolean; chrome: boolean; uiZoom: number; chatFont: "sans" | "serif" | "mono" }
 export interface Layout { tree: number; claude: number; term: number; claudeDock: "side" | "bottom"; claudeH: number; claudeOpen: boolean; claudeMax: boolean; treeOpen?: boolean }
 
 interface S {
@@ -115,7 +115,7 @@ function load(): { projects: Project[]; activeId?: string } {
   return { projects: [] };
 }
 const initial = load();
-const settings0: Settings = { theme: "dark", fontSize: 14, formatOnSave: false, claudeMode: "acceptEdits", copyOnSelect: true, autoSave: true, buildMode: "auto", parallelBuilds: "auto", javaHome: "", androidHome: "", model: "", effort: "", keepWarmMin: 4, suggestPrompts: false, showThinking: true, chatSize: 14, vimInput: false, uiZoom: 1.1, chatFont: "sans", ...readJSON<Partial<Settings>>(SKEY, {}) };
+const settings0: Settings = { theme: "dark", fontSize: 14, formatOnSave: false, claudeMode: "acceptEdits", copyOnSelect: true, autoSave: true, buildMode: "auto", parallelBuilds: "auto", javaHome: "", androidHome: "", model: "", effort: "", keepWarmMin: 4, suggestPrompts: false, showThinking: true, chatSize: 14, vimInput: false, chrome: false, uiZoom: 1.1, chatFont: "sans", ...readJSON<Partial<Settings>>(SKEY, {}) };
 const layout0: Layout = { tree: 264, claude: 460, term: 240, claudeDock: "side", claudeH: 300, claudeOpen: false, claudeMax: false, ...readJSON<Partial<Layout>>(LKEY, {}) };
 export function applyTheme(s: Settings) {
   if ((window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__) import("@tauri-apps/api/webview").then((m) => m.getCurrentWebview().setZoom(s.uiZoom || 1)).catch(() => {});
@@ -159,7 +159,7 @@ const toBlocks = (text: string, images?: string[]) => images?.length
 async function ensureLive(sid: string) {
   if (live.has(sid)) return;
   const st = useStore.getState(); const p = projOf(sid); const s = sessOf(sid); if (!p || !s) throw new Error("session not found");
-  await api.claudeStart({ id: sid, cwd: cwdOf(p, s), resume: s.cliId, mode: s.mode, model: s.modelPref, effort: s.effort, fork: s.fork, suggest: st.settings.suggestPrompts, addDirs: s.addDirs });
+  await api.claudeStart({ id: sid, cwd: cwdOf(p, s), resume: s.cliId, mode: s.mode, model: s.modelPref, effort: s.effort, fork: s.fork, suggest: st.settings.suggestPrompts, addDirs: s.addDirs, chrome: st.settings.chrome });
   live.add(sid); mapSession(sid, () => ({ fork: false, lastTotal: 0, restart: false }));
 }
 async function writeLine(sid: string, obj: unknown) {

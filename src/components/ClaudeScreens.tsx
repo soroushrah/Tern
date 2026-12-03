@@ -3,10 +3,10 @@ import { useStore, Session, Project, cwdOf, ctl } from "../lib/store";
 import type { BgTask } from "../lib/claude";
 import { api } from "../lib/api";
 import { fmtK, fmtCost, untilReset } from "./chat";
-import { ConfigScreen, PermissionsScreen, HooksScreen, DoctorScreen, AccountScreen, StyleScreen, ThemeScreen, AddDirScreen, AgentsScreen, RewindScreen } from "./ClaudeAdmin";
+import { ConfigScreen, PermissionsScreen, HooksScreen, DoctorScreen, AccountScreen, StyleScreen, ThemeScreen, AddDirScreen, AgentsScreen, RewindScreen, SideScreen, WorkspaceScreen, UltraScreen, RemoteScreen, ChromeScreen, SkillsScreen } from "./ClaudeAdmin";
 
-export type Screen = "mcp" | "agents" | "skills" | "plugins" | "usage" | "context" | "cost" | "status" | "memory" | "help" | "model" | "config" | "permissions" | "hooks" | "doctor" | "account" | "style" | "theme" | "adddir" | "rewind" | "ide";
-export const SCREEN_CMDS: Record<string, Screen> = { mcp: "mcp", agents: "agents", skills: "skills", plugins: "plugins", usage: "usage", context: "context", cost: "cost", status: "status", memory: "memory", help: "help", model: "model", config: "config", settings: "config", permissions: "permissions", hooks: "hooks", doctor: "doctor", login: "account", logout: "account", "output-style": "style", theme: "theme", "add-dir": "adddir", rewind: "rewind", ide: "ide" };
+export type Screen = "mcp" | "agents" | "skills" | "plugins" | "usage" | "context" | "cost" | "status" | "memory" | "help" | "model" | "config" | "permissions" | "hooks" | "doctor" | "account" | "style" | "theme" | "adddir" | "rewind" | "ide" | "side" | "workspace" | "ultra" | "remote" | "chrome";
+export const SCREEN_CMDS: Record<string, Screen> = { mcp: "mcp", agents: "agents", skills: "skills", plugins: "plugins", usage: "usage", context: "context", cost: "cost", status: "status", memory: "memory", help: "help", model: "model", config: "config", settings: "config", permissions: "permissions", hooks: "hooks", doctor: "doctor", login: "account", logout: "account", "output-style": "style", theme: "theme", "add-dir": "adddir", rewind: "rewind", ide: "ide", btw: "side", side: "side", changes: "workspace", ultrareview: "ultra", "remote-control": "remote", rc: "remote", chrome: "chrome" };
 
 const Row = ({ k, v, tone }: { k: string; v: React.ReactNode; tone?: string }) => <div className="srow"><span className="sk">{k}</span><span className={"sv " + (tone ?? "")}>{v}</span></div>;
 const Bar = ({ f, label, sub }: { f: number; label: string; sub?: string }) => (
@@ -113,7 +113,7 @@ function Memory({ p, s }: { p: Project; s: Session }) {
 
 export function ClaudeScreen({ screen, p, s, onClose, onOpenAgent }: { screen: Screen; p: Project; s: Session; onClose: () => void; onOpenAgent?: (id: string) => void }) {
   const i = s.info;
-  const title: Record<Screen, string> = { mcp: "MCP servers", agents: "Agents", skills: "Skills", plugins: "Plugins", usage: "Usage", context: "Context", cost: "Cost", status: "Status", memory: "Memory", help: "Commands", model: "Model & effort", config: "Claude settings", permissions: "Permissions", hooks: "Hooks", doctor: "Health check", account: "Account", style: "Output style", theme: "Appearance", adddir: "Extra folders", rewind: "Rewind", ide: "IDE" };
+  const title: Record<Screen, string> = { mcp: "MCP servers", agents: "Agents", skills: "Skills", plugins: "Plugins", usage: "Usage", context: "Context", cost: "Cost", status: "Status", memory: "Memory", help: "Commands", model: "Model & effort", config: "Claude settings", permissions: "Permissions", hooks: "Hooks", doctor: "Health check", account: "Account", style: "Output style", theme: "Appearance", adddir: "Extra folders", rewind: "Rewind", ide: "IDE", side: "Side question", workspace: "Changes", ultra: "Ultrareview", remote: "Remote Control", chrome: "Claude in Chrome" };
   const none = (what: string) => <div className="small">{i ? `No ${what} reported by Claude Code.` : "Send a message first. Claude Code reports these when the session starts."}</div>;
   const body = () => {
     switch (screen) {
@@ -128,8 +128,13 @@ export function ClaudeScreen({ screen, p, s, onClose, onOpenAgent }: { screen: S
       case "theme": return <ThemeScreen />;
       case "adddir": return <AddDirScreen s={s} />;
       case "rewind": return <RewindScreen s={s} onClose={onClose} />;
+      case "side": return <SideScreen s={s} />;
+      case "workspace": return <WorkspaceScreen s={s} onClose={onClose} />;
+      case "ultra": return <UltraScreen s={s} />;
+      case "remote": return <RemoteScreen s={s} />;
+      case "chrome": return <ChromeScreen s={s} />;
       case "ide": return <div className="small">Tern <i>is</i> your IDE: Claude already sees the files you have open, your selection (⌘⌥K) and git changes, and edits appear in the editor with a diff. Nothing to connect.</div>;
-      case "skills": return i?.skills.length ? i.skills.map((a) => <Row key={a} k={a} v={`/${a}`} />) : none("skills");
+      case "skills": return <SkillsScreen s={s} />;
       case "plugins": return i?.plugins.length ? i.plugins.map((a) => <Row key={a} k={a} v="enabled" />) : none("plugins");
       case "usage": return <LiveUsage s={s} />;
       case "context": return <LiveContext s={s} />;

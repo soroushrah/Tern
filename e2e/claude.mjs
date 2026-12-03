@@ -147,6 +147,28 @@ await pg.keyboard.press("Escape"); await pg.waitForTimeout(200);
 check("Esc closes the popup", (await pg.locator(".popup").count()) === 0);
 await say("html please", 2600);
 check("an html block runs in a sandboxed preview", (await stream.locator('[aria-label="Preview"] iframe[sandbox]').count()) === 1);
+// the last gaps
+await say("/btw", 400);
+await dlg.locator('input[aria-label="Side question"]').fill("what is 2+2"); await dlg.locator('input[aria-label="Side question"]').press("Enter"); await pg.waitForTimeout(500);
+check("/btw answers a side question without touching the conversation", (await dlg.innerText()).includes("The side answer to: what is 2+2"));
+await closeScr();
+await say("/changes", 500);
+check("/changes lists the files changed with +/− counts and opens the full review", (await dlg.innerText()).includes("CheckoutService.php") && (await dlg.locator("button", { hasText: "Open full review" }).count()) === 1);
+await closeScr();
+await say("/ultrareview", 300);
+await dlg.locator("button", { hasText: "Launch ultrareview" }).click(); await pg.waitForTimeout(500);
+check("/ultrareview shows exactly what the CLI answers (and only runs on click)", (await dlg.innerText()).includes("blocked"));
+await closeScr();
+await say("/remote-control", 300);
+check("/remote-control is off until you turn it on", (await dlg.locator("button", { hasText: "Turn on for this session" }).count()) === 1);
+await closeScr();
+await say("/chrome", 400);
+check("/chrome has the on/off switch", (await dlg.locator('input[aria-label="Claude in Chrome"]').count()) === 1);
+await closeScr();
+await say("/skills", 500);
+check("/skills lists real skills with descriptions", (await dlg.locator(".skillrow").count()) === 2);
+await closeScr();
+check("a voice input button is in the composer", (await pg.locator('.pane.focus [aria-label="Voice input"]').count()) === 1);
 // the CLI's transparency: the command is visible while it is typed and while it runs, with a timer; Ctrl+B backgrounds it
 await box.click(); await box.fill("sleep please"); await box.press("Enter"); await pg.waitForTimeout(1500);
 const live = stream.locator(".tc.run, .tc").last();

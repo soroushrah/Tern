@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useState } from "react";
-import { useStore, Session, Project, cwdOf } from "../lib/store";
+import { useStore, Session, Project, cwdOf, ctl } from "../lib/store";
 import { api } from "../lib/api";
 import { collectAgents, fmtK } from "./chat";
+import { Rich } from "./Markdown";
 
 type Scope = "user" | "project" | "local";
 type Json = Record<string, any>;
@@ -178,5 +179,79 @@ export function RewindScreen({ s, onClose }: { s: Session; onClose: () => void }
     {[...users].reverse().map(([m, i]) => <div key={i} className="rwrow"><span className="rwt">{m.text.slice(0, 90)}</span>
       <button className="chip" aria-label={`Rewind conversation to before “${m.text.slice(0, 20)}”`} onClick={() => { void rewindSession(s.id, i, false); onClose(); }}>Rewind conversation</button>
       {files(i) && <button className="chip" aria-label="Rewind conversation and files" onClick={() => { void rewindSession(s.id, i, true); onClose(); }}>+ files</button>}</div>)}
+  </>;
+}
+
+/** /btw — ask a quick question about the conversation without adding to it (Claude Code's side_question). */
+export function SideScreen({ s }: { s: Session }) {
+  const [q, setQ] = useState(""); const [log, setLog] = useState<{ q: string; a: string }[]>([]); const [busy, setBusy] = useState(false);
+  const ask = async () => { const t = q.trim(); if (!t || busy) return; setQ(""); setBusy(true); try { const r = await ctl(s.id, "side_question", { question: t }, 90000); setLog((l) => [...l, { q: t, a: String(r.response ?? "(no answer)") }]); } catch (e) { setLog((l) => [...l, { q: t, a: "Error: " + (e as Error).message }]); } setBusy(false); };
+  return <>
+    <div className="small">A quick question about this conversation. It does not become part of it and does not interrupt Claude.</div>
+    {log.map((x, i) => <div key={i} className="sidea"><div className="sideq">{x.q}</div><Rich text={x.a} /></div>)}
+    {busy && <div className="small"><span className="spin" /> Thinking…</div>}
+    <div className="crow2"><input autoFocus aria-label="Side question" placeholder="Ask on the side…" value={q} onChange={(e) => setQ(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter") void ask(); }} /><button className="chip" disabled={!q.trim() || busy} onClick={() => void ask()}>Ask</button></div>
+  </>;
+}
+
+/** What Claude changed in the workspace, as the CLI counts it, with a jump to Tern's full review. */
+export function WorkspaceScreen({ s, onClose }: { s: Session; onClose: () => void }) {
+  const [d, setD] = useState<{ stats: { filesCount: number; linesAdded: number; linesRemoved: number }; perFileStats: { path: string; added: number; removed: number; status: string; isUntracked?: boolean }[] } | null>(null); const [err, setErr] = useState("");
+  const { setCenter, openFile } = useStore(); const p = useStore((x) => x.projects.find((y) => y.sessions.some((z) => z.id === s.id)));
+  useEffect(() => { ctl(s.id, "get_workspace_diff", {}, 30000).then((r) => setD(r.diff)).catch((e) => setErr(String(e.message ?? e))); }, [s.id]);
+  if (!d) return err ? <div className="rerr">{err}</div> : <div className="small">Asking Claude Code…</div>;
+  return <>
+    <div className="small"><b>{d.stats.filesCount}</b> file{d.stats.filesCount === 1 ? "" : "s"} · <span style={{ color: "var(--green)" }}>+{d.stats.linesAdded}</span> <span style={{ color: "var(--red)" }}>−{d.stats.linesRemoved}</span></div>
+    {d.perFileStats.map((f) => <button key={f.path} className="mrow2" onClick={() => p && openFile(cwdOf(p, s) + "/" + f.path)}><span className="mname">{f.path.split("/").pop()}</span><span className="mdesc">{f.path} · {f.status}{f.isUntracked ? " · new" : ""}</span><span className="mchk"><span style={{ color: "var(--green)" }}>+{f.added}</span> <span style={{ color: "var(--red)" }}>−{f.removed}</span></span></button>)}
+    {d.perFileStats.length === 0 && <div className="small">No changes.</div>}
+    <div className="cacts"><button className="primary" onClick={() => { setCenter("review"); onClose(); }}>Open full review</button></div>
+  </>;
+}
+
+/** Cloud code review of the branch (billed as usage on some plans): shows exactly what the CLI answers. */
+export function UltraScreen({ s }: { s: Session }) {
+  const [r, setR] = useState<{ status?: string; message?: string; actionUrl?: string; url?: string } | null>(null); const [busy, setBusy] = useState(false); const [err, setErr] = useState("");
+  const go = async () => { setBusy(true); setErr(""); try { setR(await ctl(s.id, "ultrareview_launch", {}, 120000)); } catch (e) { setErr(String((e as Error).message)); } setBusy(false); };
+  return <>
+    <div className="small">Ultrareview sends the current branch to a multi-agent review in the cloud and returns the findings. It can bill as plan usage, so it only starts when you press the button.</div>
+    <div className="cacts"><button className="primary" disabled={busy} onClick={go}>{busy ? "Starting…" : "Launch ultrareview"}</button></div>
+    {err && <div className="rerr">{err}</div>}
+    {r && <div className="card"><div className="chead"><b>{r.status ?? "Result"}</b></div><div className="cbody">{r.message}</div>{(r.actionUrl || r.url) && <div className="cacts"><button className="chip" onClick={() => api.openUrl((r.actionUrl || r.url)!)}>Open {(r.actionUrl || r.url)!.replace(/^https?:\/\//, "").slice(0, 40)}</button></div>}</div>}
+  </>;
+}
+
+/** Remote Control: lets your claude.ai app / phone drive this session. Off until you switch it on here. */
+export function RemoteScreen({ s }: { s: Session }) {
+  const [on, setOn] = useState(false); const [err, setErr] = useState(""); const [busy, setBusy] = useState(false);
+  const set = async (v: boolean) => { setBusy(true); setErr(""); try { await ctl(s.id, "remote_control", { enabled: v }, 30000); setOn(v); } catch (e) { setErr(String((e as Error).message)); } setBusy(false); };
+  return <>
+    <div className="small">Remote Control lets the Claude app on your phone or the web continue this session. It needs a claude.ai subscription. While it is on, anyone signed in as you can send this session instructions.</div>
+    <div className="cacts">{on ? <button className="chip deny" disabled={busy} onClick={() => set(false)}>Turn off</button> : <button className="primary" disabled={busy} onClick={() => set(true)}>Turn on for this session</button>}</div>
+    <div className="small">{on ? "On — open the Claude app and pick this session." : "Off"}</div>
+    {err && <div className="rerr">{err}</div>}
+  </>;
+}
+
+/** Claude in Chrome: browser control for Claude. It must be on when the session starts. */
+export function ChromeScreen({ s }: { s: Session }) {
+  const { settings, setSettings, restartSession } = useStore();
+  const [br, setBr] = useState<string>("");
+  useEffect(() => { ctl(s.id, "get_chrome_browsers", {}, 15000).then((r) => setBr(JSON.stringify(r.browsers ?? r, null, 2))).catch((e) => setBr(String((e as Error).message))); }, [s.id, settings.chrome]);
+  return <>
+    <div className="small">Lets Claude see and drive your Chrome (needs the “Claude in Chrome” extension). Takes effect when the session restarts.</div>
+    <label className="crow3"><span>Use Claude in Chrome<small>starts Claude with <code>--chrome</code></small></span><input type="checkbox" aria-label="Claude in Chrome" checked={settings.chrome} onChange={(e) => { setSettings({ chrome: e.target.checked }); restartSession(s.id); }} /></label>
+    <pre className="rsrc" aria-label="Chrome status">{br || "Checking…"}</pre>
+  </>;
+}
+
+type SkillRow = { name: string; display_name?: string; description?: string };
+export function SkillsScreen({ s }: { s: Session }) {
+  const [rows, setRows] = useState<SkillRow[] | null>(null); const [err, setErr] = useState(""); const [q, setQ] = useState("");
+  useEffect(() => { ctl(s.id, "get_skills_dialog", {}, 20000).then((r) => setRows(r.skills ?? [])).catch((e) => setErr(String((e as Error).message))); }, [s.id]);
+  if (!rows) return err ? <div className="rerr">{err}</div> : <div className="small">Asking Claude Code…</div>;
+  const f = rows.filter((x) => (x.name + (x.description ?? "")).toLowerCase().includes(q.toLowerCase()));
+  return <>
+    <div className="crow2"><input aria-label="Filter skills" placeholder={`Filter ${rows.length} skills…`} value={q} onChange={(e) => setQ(e.target.value)} /></div>
+    {f.map((x) => <div key={x.name} className="srow skillrow"><span className="sk">/{x.name}</span><span className="sv">{(x.description ?? "").slice(0, 160)}</span></div>)}
   </>;
 }

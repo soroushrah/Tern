@@ -78,5 +78,9 @@ export async function maybeSelfTest() {
     const m = await ctl(sid, "list_models"); const c = await ctl(sid, "get_context_usage"); const u = await ctl(sid, "get_usage");
     return Array.isArray(m.models) && m.models.length > 0 && c.maxTokens > 0 && u.session ? `ok ${m.models.length} models, context ${c.totalTokens}/${c.maxTokens}` : JSON.stringify({ m, c }).slice(0, 200);
   });
+  await t("voice input: the webview exposes a speech engine", async () => {
+    const w = window as unknown as { SpeechRecognition?: unknown; webkitSpeechRecognition?: unknown };
+    return w.SpeechRecognition || w.webkitSpeechRecognition ? "ok speech recognition available" : "NOT available in this WKWebView — the mic button falls back to macOS Dictation (Fn Fn)";
+  });
   await invoke("selftest_report", { report: JSON.stringify(out, null, 2) });
 }

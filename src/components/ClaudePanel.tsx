@@ -50,6 +50,11 @@ const BUILTIN: Slash[] = [
   { name: "reload-plugins", desc: "Restart Claude to reload plugins and settings", source: "built-in" },
   { name: "bug", desc: "Report a problem to Anthropic", source: "built-in" },
   { name: "ide", desc: "About the IDE connection", source: "built-in" },
+  { name: "btw", desc: "Ask a side question without interrupting", source: "built-in" },
+  { name: "changes", desc: "Files Claude changed, with line counts", source: "built-in" },
+  { name: "ultrareview", desc: "Cloud multi-agent review of this branch", source: "built-in" },
+  { name: "remote-control", desc: "Let the Claude app continue this session", source: "built-in" },
+  { name: "chrome", desc: "Claude in Chrome (browser control)", source: "built-in" },
   { name: "expand", desc: "Show every tool call and thought (Ctrl+O)", source: "built-in" },
 ];
 // Interactive Claude Code commands that need the real terminal UI; they cannot run through `claude -p`.
@@ -133,6 +138,20 @@ function SessionPane({ p, s, index, multi, focused }: { p: Project; s?: Session;
   const [agentId, setAgentId] = useState<string | null>(null);
   const [expandAll, setExpandAll] = useState(false);
   const [focusMode, setFocusMode] = useState(false);
+  const [listening, setListening] = useState(false); const rec = useRef<{ stop: () => void } | null>(null);
+  /** Dictate into the box (WebKit speech recognition). Where the webview has none, say how to use macOS Dictation instead. */
+  const toggleVoice = () => {
+    if (listening) { rec.current?.stop(); return; }
+    const SR = (window as unknown as { SpeechRecognition?: new () => any; webkitSpeechRecognition?: new () => any }); const Ctor = SR.SpeechRecognition ?? SR.webkitSpeechRecognition;
+    document.querySelector<HTMLTextAreaElement>(".pane.focus textarea[aria-label='Ask Claude']")?.focus();
+    if (!Ctor) { flash("No speech engine in this window — press Fn twice to use macOS Dictation in the box"); return; }
+    const r = new Ctor(); r.continuous = true; r.interimResults = true; r.lang = navigator.language || "en-US";
+    const base = useStore.getState().drafts[draftKey] ?? ""; let committed = "";
+    r.onresult = (e: any) => { let interim = ""; for (let i = e.resultIndex; i < e.results.length; i++) { const t = e.results[i][0].transcript; if (e.results[i].isFinal) committed += t; else interim += t; } setText(base + (base && !/\s$/.test(base) ? " " : "") + committed + interim); };
+    r.onend = () => { setListening(false); rec.current = null; };
+    r.onerror = (e: any) => { flash("Voice input: " + (e.error === "not-allowed" ? "allow the microphone and speech recognition in System Settings → Privacy" : e.error)); setListening(false); };
+    try { r.start(); rec.current = r; setListening(true); } catch { flash("Voice input could not start"); }
+  };
   const chordX = useRef(0); const [taskOpen, setTaskOpen] = useState<string | null>(null);
   const [vim, setVim] = useState<"insert" | "normal">("insert"); const vimPending = useRef("");
   const [statusLine, setStatusLine] = useState("");
@@ -351,6 +370,7 @@ function SessionPane({ p, s, index, multi, focused }: { p: Project; s?: Session;
             }} />
           <div className="crow">
             <FolderChip p={p} s={s} />
+            <button className={"chip" + (listening ? " on" : "")} aria-label="Voice input" aria-pressed={listening} title="Dictate your message" onClick={toggleVoice}>🎙</button>
             {s && s.msgs.length > 0 && <button className={"chip" + (expandAll ? " on" : "")} aria-label="Expand all" aria-pressed={expandAll} title="Show every thought and tool call (Ctrl+O)" onClick={() => setExpandAll(!expandAll)}>⇱</button>}
             {s && s.msgs.length > 0 && <button className="chip" aria-label="Search conversation" title="Search this conversation" onClick={() => setFind(find === null ? "" : null)}><Icon n="search" s={13} /></button>}
             <button className={"chip" + (s?.mode === "bypassPermissions" ? " mode-warn" : "")} onClick={toggleMode} title="Cycle permission mode: Auto-edit → Plan → Full access" aria-label={`Permission mode: ${modeLabel}`}><Icon n="pencil" s={13} />{modeLabel}</button>

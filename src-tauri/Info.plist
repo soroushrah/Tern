@@ -9,4 +9,6 @@
     <dict><key>CFBundleTypeName</key><string>Source file</string><key>CFBundleTypeRole</key><string>Editor</string>
       <key>LSItemContentTypes</key><array><string>public.source-code</string><string>public.plain-text</string><string>public.json</string><string>public.xml</string></array></dict>
   </array>
+  <key>NSMicrophoneUsageDescription</key><string>Tern uses the microphone only when you press the mic button to dictate a message to Claude.</string>
+  <key>NSSpeechRecognitionUsageDescription</key><string>Tern turns your speech into text for the message box when you use voice input.</string>
 </dict></plist>

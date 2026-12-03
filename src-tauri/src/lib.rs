@@ -245,7 +245,7 @@ fn claude_send<R: tauri::Runtime>(
 #[derive(Default)]
 pub struct LiveClaude(Mutex<HashMap<String, (u32, std::process::ChildStdin)>>);
 
-pub fn live_args(mode: &str, resume: Option<&str>, model: Option<&str>, effort: Option<&str>, fork: bool, suggest: bool, add_dirs: &[String]) -> Vec<String> {
+pub fn live_args(mode: &str, resume: Option<&str>, model: Option<&str>, effort: Option<&str>, fork: bool, suggest: bool, add_dirs: &[String], chrome: bool) -> Vec<String> {
     let mut a: Vec<String> = ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--forward-subagent-text", "--permission-prompt-tool", "stdio", "--permission-mode"].iter().map(|s| s.to_string()).collect();
     a.push(mode.to_string());
     if let Some(r) = resume.filter(|r| !r.is_empty()) {
@@ -256,6 +256,7 @@ pub fn live_args(mode: &str, resume: Option<&str>, model: Option<&str>, effort: 
     if let Some(e) = effort.filter(|e| !e.is_empty()) { a.extend(["--effort".into(), e.into()]); }
     if suggest { a.extend(["--prompt-suggestions".into(), "true".into()]); }
     for d in add_dirs { a.extend(["--add-dir".into(), d.clone()]); }
+    if chrome { a.push("--chrome".into()); }
     a
 }
 
@@ -263,10 +264,10 @@ pub fn live_args(mode: &str, resume: Option<&str>, model: Option<&str>, effort: 
 #[allow(clippy::too_many_arguments)]
 fn claude_start<R: tauri::Runtime>(
     app: AppHandle<R>, live: State<LiveClaude>, id: String, cwd: String, resume: Option<String>, mode: Option<String>,
-    model: Option<String>, effort: Option<String>, fork: Option<bool>, suggest: Option<bool>, add_dirs: Option<Vec<String>>,
+    model: Option<String>, effort: Option<String>, fork: Option<bool>, suggest: Option<bool>, add_dirs: Option<Vec<String>>, chrome: Option<bool>,
 ) -> Result<(), String> {
     if live.0.lock().unwrap().contains_key(&id) { return Ok(()); }
-    let args = live_args(&mode.unwrap_or_else(|| "acceptEdits".into()), resume.as_deref(), model.as_deref(), effort.as_deref(), fork.unwrap_or(false), suggest.unwrap_or(false), &add_dirs.unwrap_or_default());
+    let args = live_args(&mode.unwrap_or_else(|| "acceptEdits".into()), resume.as_deref(), model.as_deref(), effort.as_deref(), fork.unwrap_or(false), suggest.unwrap_or(false), &add_dirs.unwrap_or_default(), chrome.unwrap_or(false));
     let path = format!("{}:/opt/homebrew/bin:/usr/local/bin", std::env::var("PATH").unwrap_or_default());
     let mut child = Command::new(claude_bin()).args(&args).current_dir(&cwd).env("PATH", path)
         .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())
@@ -616,9 +617,9 @@ mod tests {
         app.manage(Sessions::default());
         app.manage(LiveClaude::default());
         let got = collect(&app, "claude");
-        claude_start(app.handle().clone(), app.state::<LiveClaude>(), "s1".into(), d.to_string_lossy().to_string(), Some("RID".into()), Some("manual".into()), Some("haiku".into()), Some("high".into()), Some(true), None, None).unwrap();
+        claude_start(app.handle().clone(), app.state::<LiveClaude>(), "s1".into(), d.to_string_lossy().to_string(), Some("RID".into()), Some("manual".into()), Some("haiku".into()), Some("high".into()), Some(true), None, None, None).unwrap();
         assert!(claude_alive(app.state::<LiveClaude>(), "s1".into()));
-        claude_start(app.handle().clone(), app.state::<LiveClaude>(), "s1".into(), d.to_string_lossy().to_string(), None, None, None, None, None, None, None).unwrap(); // idempotent
+        claude_start(app.handle().clone(), app.state::<LiveClaude>(), "s1".into(), d.to_string_lossy().to_string(), None, None, None, None, None, None, None, None).unwrap(); // idempotent
         claude_write(app.state::<LiveClaude>(), "s1".into(), "first".into()).unwrap();
         claude_write(app.state::<LiveClaude>(), "s1".into(), "second".into()).unwrap();
         assert!(wait_for(&got, |s| s.contains("GOT:second"), 10), "{:?}", got.lock().unwrap());

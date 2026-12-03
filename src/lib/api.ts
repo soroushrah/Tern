@@ -95,6 +95,10 @@ function demoWrite(id: string, line: string): Promise<void> {
         get_usage: { session: { total_cost_usd: demoCost.get(id) ?? 0, total_duration_ms: 12000 }, subscription_type: "team", rate_limits: { five_hour: { utilization: 18, resets_at: new Date(Date.now() + 7200000).toISOString() }, seven_day: { utilization: 30, resets_at: new Date(Date.now() + 86400000 * 3).toISOString() } } },
         get_status: { sections: [{ title: "Session", rows: [{ label: "Version", value: "2.1.335" }, { label: "Session kind", value: "interactive" }] }] },
         mcp_status: { mcpServers: [{ name: "browser-use", status: "connected", tools: [{}, {}] }, { name: "drawio", status: "connected", tools: [{}] }, { name: "pycharm", status: "failed", tools: [] }] },
+        side_question: { response: "(demo) The side answer to: " + String(r.question), synthetic: false },
+        get_workspace_diff: { diff: { stats: { filesCount: 2, linesAdded: 3, linesRemoved: 2 }, perFileStats: [{ path: "a.js", added: 2, removed: 1, status: "modified" }, { path: "app/Services/CheckoutService.php", added: 1, removed: 1, status: "modified" }] } },
+        ultrareview_launch: { status: "blocked", message: "Ultrareview bills as usage. Ask an admin to turn on usage credits.", actionUrl: "https://claude.ai/admin-settings/usage" },
+        get_skills_dialog: { skills: [{ name: "pdf", display_name: "pdf", description: "Read and make PDFs" }, { name: "docx", display_name: "docx", description: "Word documents" }] },
         background_tasks: { backgrounded: demoBg(id, String(r.tool_use_id)) }, get_task_output: { output: "line 1\nline 2\n" },
       };
       demoEmit(id, { type: "control_response", response: { subtype: "success", request_id: j.request_id, response: R[r.subtype] ?? {} } });
@@ -209,8 +213,8 @@ export const api = {
   gitAdd: (root: string, path: string): Promise<void> => (inTauri ? invoke("git_add", { root, path }) : Promise.resolve()),
   gitCommit: (root: string, message: string): Promise<string> => (inTauri ? invoke("git_commit", { root, message }) : Promise.resolve("demo")),
   searchFiles: (root: string, includeIgnored = false): Promise<string[]> => (inTauri ? invoke("search_files", { root, includeIgnored }) : Promise.resolve(Object.keys(demoFiles))),
-  claudeStart: (a: { id: string; cwd: string; resume?: string; mode?: string; model?: string; effort?: string; fork?: boolean; suggest?: boolean; addDirs?: string[] }): Promise<void> =>
-    inTauri ? invoke("claude_start", { ...a, addDirs: a.addDirs?.length ? a.addDirs : null, resume: a.resume ?? null, model: a.model ?? null, effort: a.effort ?? null, fork: a.fork ?? null, suggest: a.suggest ?? null }) : demoStart(a.id),
+  claudeStart: (a: { id: string; cwd: string; resume?: string; mode?: string; model?: string; effort?: string; fork?: boolean; suggest?: boolean; addDirs?: string[]; chrome?: boolean }): Promise<void> =>
+    inTauri ? invoke("claude_start", { ...a, addDirs: a.addDirs?.length ? a.addDirs : null, chrome: a.chrome ?? null, resume: a.resume ?? null, model: a.model ?? null, effort: a.effort ?? null, fork: a.fork ?? null, suggest: a.suggest ?? null }) : demoStart(a.id),
   claudeWrite: (id: string, line: string): Promise<void> => (inTauri ? invoke("claude_write", { id, line }) : demoWrite(id, line)),
   shellExec: (cwd: string, cmd: string): Promise<string> => (inTauri ? invoke("shell_exec", { cwd, cmd }) : Promise.resolve(`$ ${cmd}\n(demo) ran in ${cwd}`)),
   readImage: (path: string): Promise<string> => (inTauri ? invoke("read_image", { path }) : Promise.reject("demo")),

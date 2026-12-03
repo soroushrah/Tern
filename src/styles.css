@@ -428,3 +428,4 @@ mark.fm{background:var(--amber-soft);color:inherit;border-radius:3px}
 .jump{bottom:auto;top:46px}
 .thinking.act{color:var(--mu);font-size:13px;flex-wrap:wrap}.actcmd{font:12.5px var(--mono);background:var(--chip);padding:1px 7px;border-radius:6px;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .dur.live{color:var(--clay);font-variant-numeric:tabular-nums}
+.sidea{border-left:3px solid var(--clay);padding-left:10px;margin:6px 0}.sideq{color:var(--mu);margin-bottom:4px}.skillrow .sv{font-family:var(--sans);text-align:left;color:var(--mu)}

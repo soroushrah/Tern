@@ -97,4 +97,5 @@ The CLI's control channel (probed with the installed 2.1.335) offers: `list_mode
 | Status line from settings.json | ✅ |
 | Files dragged from Finder → `@paths` | ✅ |
 | Agent Mode (⌘⌥A): file tree hidden, chat full width; tree visibility remembered | ➕ |
-| Not done: voice, `/ultrareview` cloud launch, remote control, Chrome integration, `side_question` UI, `get_workspace_diff` panel |
+| Voice input (mic button, WebKit speech; Fn Fn fallback) | ✅ engine present in the real window; mic permission is a manual check |
+| `/btw` side question, `/changes` workspace diff, `/ultrareview`, `/remote-control`, `/chrome` (`--chrome`), live `/skills` | ✅ via the control channel |

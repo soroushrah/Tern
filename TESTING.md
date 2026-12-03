@@ -1,0 +1,57 @@
+# Tern — manual test checklist
+
+Install `Tern-0.1.0.pkg`, open a project (`tern /path/to/project` or the Open folder button). Tick each line. ⌘ = Cmd.
+
+## 0. Look and reading
+- [ ] Text is comfortable to read in the tree, editor and chat. If not: Settings → Reading (Interface size, Code size, Chat text size, Chat font) or `/theme`.
+- [ ] Dark and light both readable (`/theme`).
+
+## 1. Layout (agent-first)
+- [ ] ⌘1 (or the folder icon in the rail) hides the file tree completely; restart Tern — it stays hidden.
+- [ ] ⌘⌥A = Agent Mode: tree hidden, Claude full width. Press again to come back.
+- [ ] ⌘` opens/focuses Claude. Layout buttons: 1, 2 (side by side / stacked), 3, 4 panes; drag a pane's ⠿ handle onto another to swap.
+
+## 2. Talking to Claude (streaming, thinking, tools)
+- [ ] Send "explain this project": text appears as it is written, nothing waits for the end.
+- [ ] Ask something hard with effort High (`/effort high`): a "Thinking" block shows live, then "Thought for Ns".
+- [ ] Ask "run `sleep 10 && echo hi`": the Bash card shows the command as it is typed, a ticking timer, and the line "Running Bash …" — no generic loader.
+- [ ] While it runs press **Ctrl+B**: it moves to the background, a chip appears, click it to see output / Stop.
+- [ ] Click a tool card: input, output, diff. Click a file name: opens in the editor. "Preview" on an .html/.svg/.png file Claude wrote opens a popup.
+- [ ] Ask Claude to "use an agent to count files here": a sub-agent card; click it (or its chip above the box): own view with live steps, status, tokens; tabs switch between agents; ← Main goes back.
+
+## 3. Control while it works
+- [ ] Esc or Ctrl+C interrupts. Typing while it works queues the message (chip with ✕). **Ctrl+X Ctrl+S** interrupts and sends it right now.
+- [ ] A permission card appears for something outside the project (e.g. "write /tmp/x.txt"): Allow / Allow for this session / Deny all work.
+- [ ] "ask me which of two options I prefer using the question tool": question card; the answer reaches Claude.
+- [ ] `/model` → plan mode (Shift+Tab cycles mode): "plan how to add X" → plan card with Approve / Keep planning + feedback.
+
+## 4. Input
+- [ ] ↑ / ↓ in the box walk through earlier prompts. `@Che…` completes file names. Paste an image (⌘V) → thumbnail attaches. Paste a copied text file → inserted as a block. Drag files from Finder into the window → `@paths`.
+- [ ] `!ls` runs a shell command and shows output. Shift+Tab cycles permission mode. Ctrl+O expands every tool call/thought.
+- [ ] Mic button: dictate (allow Microphone + Speech Recognition when macOS asks). If macOS blocks it, use Fn Fn.
+- [ ] `/vim` then Esc, `0`, `x`, `i` … vim keys in the box.
+
+## 5. Commands (each opens a native screen — none say "use the terminal")
+`/model` `/effort` `/context` `/usage` `/cost` `/status` `/mcp` (Reconnect / Disable) `/agents` `/skills` `/plugins` `/memory` (edits CLAUDE.md) `/config` (add an env var; Raw JSON tab) `/permissions` (add `Bash(ls:*)`) `/hooks` (add a hook) `/doctor` `/login` `/logout` `/output-style` `/theme` `/add-dir` `/rewind` `/rename` `/copy` `/export` `/changes` `/btw` (side question) `/ultrareview` (only runs on the button; may be blocked by your plan) `/remote-control` (off until you press) `/chrome` `/color` `/focus` `/reload-plugins` `/bug` `/help` `/compact` `/clear` `/resume`.
+- [ ] `/rewind`: pick an earlier message → the conversation goes back to just before it and the text returns to the box ("+ files" restores files too).
+- [ ] Any custom command / skill you own shows in the `/` list and works.
+
+## 6. Rich output
+- [ ] "draw a flowchart in mermaid" and "ER diagram of orders, customers, products": rendered diagrams, **Open larger** (zoom), Copy SVG.
+- [ ] "show a small html page in an html code block": live preview, Open larger. A markdown table renders as a table; code has colours + Copy.
+
+## 7. Safety net and parallel work
+- [ ] After a turn that changed files: Checkpoint row → click to see the diff → Restore → Undo restore.
+- [ ] ⎇ button: a session in its own git worktree; Review & merge.
+- [ ] Highlight code in the editor → "Ask Claude" button; ⌘⌥K sends `@file#lines`.
+- [ ] Run panel (⌃R): a failing task offers "Ask Claude to fix".
+
+## 8. Projects, editor, PhpStorm keymap
+- [ ] ⌘N class, ⌘⇧N file, ⌃⇧F find in files, double ⇧ search everywhere, ⌘B go to declaration, ⌘D duplicate (your real keymap).
+- [ ] Two projects open: each has its own Claude sessions and language server status; Settings → per-project JDK / Android SDK.
+- [ ] File menu → Open Project…; `tern <folder>` from a terminal.
+
+## 9. Resilience
+- [ ] Quit and reopen: sessions and drafts are back; the next message resumes the conversation.
+- [ ] Leave a session idle > 4 min (Settings → Keep Claude warm): the process stops (RAM) and revives on the next message.
+- [ ] Kill the claude process from Activity Monitor mid-turn: the chat says it stopped and the next message resumes.
