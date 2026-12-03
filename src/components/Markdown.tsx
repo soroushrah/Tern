@@ -1,12 +1,18 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useStore, cwdOf } from "../lib/store";
 import { copyText } from "../lib/clipboard";
 import { api } from "../lib/api";
+import { Diagram, Preview, Picture } from "./Rich";
 
 const EXT = "php|ts|tsx|js|jsx|mjs|py|rs|json|md|css|scss|html|vue|yml|yaml|toml|sql|sh|lock|blade|txt|env|xml|go|java|rb|c|h|cpp|swift|kt";
 const FILE_BODY = `(?:\\.{0,2}/)?(?:[\\w@.+-]+/)*[\\w@.+-]+\\.(?:${EXT})(?::\\d+(?::\\d+)?)?`;
 const FILE_ONLY = new RegExp(`^${FILE_BODY}$`);
 /** Open a path Claude mentioned ("app/Foo.php", "src/a.ts:42", absolute paths) in Tern's editor. */
+export function resolveMention(raw: string): string | null {
+  const st = useStore.getState(); const proj = st.projects.find((x) => x.id === st.activeId); if (!proj) return null;
+  const path = (/^(.*?)(?::\d+(?::\d+)?)?$/.exec(raw)![1]).replace(/^\.\//, "");
+  return path.startsWith("/") ? path : `${cwdOf(proj, proj.sessions.find((x) => x.id === proj.activeSession))}/${path}`;
+}
 export function openMention(raw: string) {
   const st = useStore.getState(); const proj = st.projects.find((x) => x.id === st.activeId); if (!proj) return;
   const m = /^(.*?)(?::(\d+)(?::(\d+))?)?$/.exec(raw)!;
@@ -63,8 +69,9 @@ export function highlight(code: string, lang: string): React.ReactNode[] {
   if (last < code.length) out.push(code.slice(last));
   return out;
 }
-export function CodeBlock({ lang, code }: { lang: string; code: string }) {
+export function CodeBlock({ lang, code, live }: { lang: string; code: string; live?: boolean }) {
   const [ok, setOk] = useState(false);
+  if (!live) { if (lang === "mermaid") return <Diagram code={code} />; if (lang === "svg" || (lang === "html" && /<\/(html|body|div|svg|canvas|script)>/i.test(code))) return <Preview code={code} kind={lang === "svg" ? "svg" : "html"} />; }
   const diff = lang === "diff";
   return (
     <div className="codeblk">
@@ -77,6 +84,8 @@ function Para({ text }: { text: string }) {
   const lines = text.split("\n");
   const h = /^(#{1,4})\s+(.*)$/.exec(lines[0]);
   if (h && lines.length === 1) return <p className={"h h" + h[1].length}>{inline(h[2])}</p>;
+  const im = lines.length === 1 ? /^!\[([^\]]*)\]\(([^)\s]+)\)$/.exec(lines[0].trim()) : null;
+  if (im) return <Picture src={im[2].startsWith("/") || /^(https?:|data:)/.test(im[2]) ? im[2] : (resolveMention(im[2]) ?? im[2])} alt={im[1]} />;
   if (lines.length === 1 && /^\s*([-*_])\1{2,}\s*$/.test(lines[0])) return <hr />;
   if (lines.length >= 2 && lines[0].includes("|") && /^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?\s*$/.test(lines[1])) return <Table lines={lines} />;
   if (lines.every((l) => /^\s*>/.test(l))) return <blockquote>{lines.map((l, i) => <div key={i}>{inline(l.replace(/^\s*>\s?/, ""))}</div>)}</blockquote>;
@@ -84,15 +93,30 @@ function Para({ text }: { text: string }) {
   if (lines.every((l) => /^\s*\d+[.)]\s+/.test(l))) return <ol>{lines.map((l, i) => <li key={i}>{inline(l.replace(/^\s*\d+[.)]\s+/, ""))}</li>)}</ol>;
   return <p>{lines.map((l, i) => <span key={i}>{i > 0 && <br />}{inline(l)}</span>)}</p>;
 }
-export function Rich({ text, streaming }: { text: string; streaming?: boolean }) {
+/** Reveals streamed text smoothly: the API delivers it in bursts, this paces it so it reads as typing. Catches up fast when far behind. */
+function useTypewriter(text: string, streaming?: boolean): string {
+  const [n, setN] = useState(streaming ? 0 : text.length);
+  const wasStreaming = useRef(!!streaming); if (streaming) wasStreaming.current = true;
+  const target = useRef(text.length); target.current = text.length;
+  useEffect(() => {
+    if (!wasStreaming.current || n >= text.length) return;
+    let raf = 0;
+    const step = () => { setN((c) => { const back = target.current - c; if (back <= 0) return c; return Math.min(target.current, c + Math.max(1, Math.ceil(back / 7))); }); raf = requestAnimationFrame(step); };
+    raf = requestAnimationFrame(step); return () => cancelAnimationFrame(raf);
+  }, [text.length > n, wasStreaming.current]); // eslint-disable-line react-hooks/exhaustive-deps
+  return wasStreaming.current ? text.slice(0, Math.min(n, text.length)) : text;
+}
+export function Rich({ text: full, streaming }: { text: string; streaming?: boolean }) {
+  const text = useTypewriter(full, streaming);
+  const typing = !!streaming || text.length < full.length;
   const parts = text.split(/```/);
   return (
-    <div className={"ai" + (streaming ? " streaming" : "")}>
+    <div className={"ai" + (typing ? " streaming" : "")}>
       {parts.map((b, i) => {
         if (i % 2 === 0) return b.split(/\n{2,}/).filter((x) => x.trim()).map((para, j) => <Para key={`${i}-${j}`} text={para} />);
         const nl = b.indexOf("\n"); const lang = nl >= 0 ? b.slice(0, nl).trim() : ""; const code = (nl >= 0 ? b.slice(nl + 1) : b).replace(/\n$/, "");
-        const open = streaming && i === parts.length - 1 && parts.length % 2 === 0; // unterminated fence while streaming
-        return <CodeBlock key={i} lang={lang} code={code + (open ? "▍" : "")} />;
+        const open = typing && i === parts.length - 1 && parts.length % 2 === 0; // unterminated fence while streaming
+        return <CodeBlock key={i} lang={lang} live={typing && i === parts.length - 1} code={code + (open ? "▍" : "")} />;
       })}
     </div>
   );

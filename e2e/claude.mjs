@@ -51,7 +51,13 @@ check("plan feedback is sent back", (await stream.innerText()).includes("Revisin
 await say("agent please", 2600);
 const ag = stream.locator(".tc.agent");
 check("sub-agent card shows its task, type, tokens and tools", (await ag.count()) === 1 && /Count files in folder/.test(await ag.innerText()) && /12\.1k tokens/.test(await ag.innerText()) && /general-purpose/.test(await ag.innerText()));
-check("the agent's own tool call is nested inside it", (await ag.locator(".kids .tc", { hasText: "Bash" }).count()) === 1);
+check("the agent strip lists it above the box", (await pg.locator('.pane.focus .agentstrip .achip', { hasText: "Count files in folder" }).count()) === 1);
+await ag.locator(".trow2").click(); await pg.waitForTimeout(300);
+const av = pg.locator('.pane.focus [role=dialog][aria-label^="Sub-agent:"]');
+check("clicking the agent opens its own view with its own steps", (await av.count()) === 1 && (await av.locator(".tc", { hasText: "Bash" }).count()) === 1 && (await av.innerText()).includes("There are 2 files."));
+check("the view shows status, tokens and tool count", /Finished/.test(await av.innerText()) && /12\.1k tokens/.test(await av.innerText()) && /1 tool call/.test(await av.innerText()));
+await av.locator('[aria-label="Back to the main conversation"]').click(); await pg.waitForTimeout(200);
+check("← Main returns to the conversation", (await av.count()) === 0);
 
 // queue: typed while working goes out after
 await say("first", 300); await say("second queued", 200);
@@ -67,8 +73,8 @@ await say("/usage", 300);
 check("/usage shows the 5-hour and weekly windows", (await pg.locator(".pane.focus .sbar").count()) === 2);
 await pg.click('.pane.focus [role=dialog] [aria-label="Close"]');
 await say("/model", 300);
-await pg.locator(".pane.focus .seg", { hasText: "Opus" }).click(); await pg.locator(".pane.focus .seg", { hasText: "High" }).click();
-check("/model switches model and effort", (await pg.locator('.pane.focus [aria-label="Model and effort"]').innerText()).includes("high"));
+await pg.locator('.pane.focus [aria-label="Models"] [role=option]', { hasText: "Opus 5.5" }).click(); await pg.locator('.pane.focus [aria-label="Effort"] [role=option]', { hasText: /^High/ }).click();
+check("/model lists real models with descriptions, switches model and effort", (await pg.locator('.pane.focus [aria-label="Models"] [role=option]').count()) >= 8 && (await pg.locator('.pane.focus [aria-label="Model and effort"]').innerText()).includes("opus") && (await pg.locator('.pane.focus [aria-label="Model and effort"]').innerText()).includes("high"));
 await pg.click('.pane.focus [role=dialog] [aria-label="Close"]');
 await say("/memory", 300);
 check("/memory opens an editor for CLAUDE.md", (await pg.locator('.pane.focus textarea[aria-label="CLAUDE.md"]').count()) === 1);
@@ -85,6 +91,30 @@ await box.fill("");
 await say("table please", 3000);
 check("markdown tables are rendered as tables", (await stream.locator(".mdtable tbody tr").count()) === 2 && (await stream.locator(".mdtable th").count()) === 3);
 check("code blocks have a language label and a Copy button", (await stream.locator(".codeblk .cbh", { hasText: "ts" }).count()) === 1 && (await stream.locator('.codeblk [aria-label="Copy code"]').count()) >= 1);
+// rich output
+await say("diagram please", 2600);
+check("a mermaid block is drawn as a diagram", (await stream.locator('[aria-label="Diagram"] svg').count()) === 1);
+await stream.locator('[aria-label="Diagram"] button', { hasText: "Open larger" }).click(); await pg.waitForTimeout(300);
+check("Open larger shows the diagram in a popup with zoom", (await pg.locator('.popup svg').count()) === 1 && (await pg.locator('.popup [aria-label="Zoom in"]').count()) === 1);
+await pg.keyboard.press("Escape"); await pg.waitForTimeout(200);
+check("Esc closes the popup", (await pg.locator(".popup").count()) === 0);
+await say("html please", 2600);
+check("an html block runs in a sandboxed preview", (await stream.locator('[aria-label="Preview"] iframe[sandbox]').count()) === 1);
+// input like a terminal
+await box.click(); await box.fill(""); await box.press("ArrowUp");
+check("↑ in an empty box recalls the last message you sent", (await box.inputValue()) === "html please");
+await box.press("ArrowUp");
+check("↑ again goes further back", (await box.inputValue()) === "diagram please");
+await box.press("ArrowDown"); await box.press("ArrowDown");
+check("↓ comes back to what you were typing", (await box.inputValue()) === "");
+const modeBefore = await pg.locator('.pane.focus [aria-label^="Permission mode"]').innerText();
+await box.press("Shift+Tab");
+check("Shift+Tab cycles the permission mode", (await pg.locator('.pane.focus [aria-label^="Permission mode"]').innerText()) !== modeBefore);
+await box.fill("!echo hi"); await box.press("Enter"); await pg.waitForTimeout(400);
+check("!command runs a shell command and shows its output as a card", (await stream.locator(".tc", { hasText: "!echo hi" }).count()) === 1);
+await pg.keyboard.press("Control+o"); await pg.waitForTimeout(150);
+check("Ctrl+O expands every tool call and thought", (await pg.locator('.pane.focus [aria-label="Expand all"][aria-pressed=true]').count()) === 1);
+await pg.keyboard.press("Control+o");
 // enhancements beyond the CLI
 check("code is syntax coloured", (await stream.locator(".codeblk .hl-tk, .codeblk .hl-tn").count()) >= 1);
 await pg.click('.pane.focus [aria-label="Search conversation"]'); await pg.keyboard.type("comparison"); await pg.waitForTimeout(200);

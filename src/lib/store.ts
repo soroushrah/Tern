@@ -42,7 +42,7 @@ export interface Project {
 }
 export type Overlay = null | "search" | "switcher" | "commit" | "settings" | "run";
 export type Center = "editor" | "review";
-export interface Settings { theme: "dark" | "light"; fontSize: number; formatOnSave: boolean; claudeMode: string; copyOnSelect: boolean; autoSave: boolean; buildMode: "auto" | "low" | "fast"; parallelBuilds: "auto" | "on" | "off"; javaHome: string; androidHome: string; model: string; effort: string; keepWarmMin: number; suggestPrompts: boolean; showThinking: boolean }
+export interface Settings { theme: "dark" | "light"; fontSize: number; formatOnSave: boolean; claudeMode: string; copyOnSelect: boolean; autoSave: boolean; buildMode: "auto" | "low" | "fast"; parallelBuilds: "auto" | "on" | "off"; javaHome: string; androidHome: string; model: string; effort: string; keepWarmMin: number; suggestPrompts: boolean; showThinking: boolean; chatSize: number; uiZoom: number; chatFont: "sans" | "serif" | "mono" }
 export interface Layout { tree: number; claude: number; term: number; claudeDock: "side" | "bottom"; claudeH: number; claudeOpen: boolean; claudeMax: boolean }
 
 interface S {
@@ -64,6 +64,7 @@ interface S {
   setModel: (sid: string, alias: string) => void; setEffort: (sid: string, effort: string) => void;
   answerCard: (sid: string, id: string, a: { decision?: "allow" | "allowAlways" | "deny"; note?: string; answers?: Record<string, string> }) => Promise<void>;
   unqueue: (sid: string, i: number) => void; renameSession: (sid: string, title: string) => void; dismissSuggestion: (sid: string) => void; forkSession: (sid: string) => void;
+  runShellInChat: (sid: string, cmd: string) => Promise<void>;
   setSessionCwd: (sid: string, cwd?: string) => void; setSplit: (s: Split) => void; swapPanes: (i: number, j: number) => void; showInPane: (index: number, sid: string) => void;
   newWorktreeSession: (name?: string) => Promise<string>; wtMerge: (sid: string) => Promise<void>; wtDiscard: (sid: string) => Promise<void>;
   restoreCheckpoint: (sid: string, idx: number) => Promise<void>; askFix: (runId: string) => Promise<void>;
@@ -111,11 +112,14 @@ function load(): { projects: Project[]; activeId?: string } {
   return { projects: [] };
 }
 const initial = load();
-const settings0: Settings = { theme: "dark", fontSize: 13, formatOnSave: false, claudeMode: "acceptEdits", copyOnSelect: true, autoSave: true, buildMode: "auto", parallelBuilds: "auto", javaHome: "", androidHome: "", model: "", effort: "", keepWarmMin: 4, suggestPrompts: false, showThinking: true, ...readJSON<Partial<Settings>>(SKEY, {}) };
+const settings0: Settings = { theme: "dark", fontSize: 14, formatOnSave: false, claudeMode: "acceptEdits", copyOnSelect: true, autoSave: true, buildMode: "auto", parallelBuilds: "auto", javaHome: "", androidHome: "", model: "", effort: "", keepWarmMin: 4, suggestPrompts: false, showThinking: true, chatSize: 14, uiZoom: 1.1, chatFont: "sans", ...readJSON<Partial<Settings>>(SKEY, {}) };
 const layout0: Layout = { tree: 264, claude: 392, term: 240, claudeDock: "side", claudeH: 300, claudeOpen: false, claudeMax: false, ...readJSON<Partial<Layout>>(LKEY, {}) };
 export function applyTheme(s: Settings) {
+  if ((window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__) import("@tauri-apps/api/webview").then((m) => m.getCurrentWebview().setZoom(s.uiZoom || 1)).catch(() => {});
   document.documentElement.dataset.theme = s.theme;
   document.documentElement.style.setProperty("--code-size", s.fontSize + "px");
+  document.documentElement.style.setProperty("--chat-size", (s.chatSize || 14) + "px");
+  document.documentElement.style.setProperty("--chat-font", s.chatFont === "mono" ? "var(--mono)" : s.chatFont === "serif" ? '"New York", "Iowan Old Style", Georgia, serif' : '-apple-system, "SF Pro Text", "Inter", system-ui, sans-serif');
 }
 applyTheme(settings0);
 
@@ -590,6 +594,14 @@ export const useStore = create<S>((set, get) => {
       }
       try { await writeLine(sid, { type: "control_response", response: { subtype: "success", request_id: id, response } }); } catch (e) { get().flash(String(e).slice(0, 120)); return; }
       mapSession(sid, (x) => { const msgs = resolveCard(x.msgs, id, apply); return { msgs, status: msgs.some((m) => (m.kind === "perm" || m.kind === "ask" || m.kind === "plan") && m.state === "pending") ? "waiting" : "working" }; });
+    },
+    /** `!command` in the chat box: run it in the session's folder and show the output as a tool card (Claude is not involved). */
+    runShellInChat: async (sid, cmd) => {
+      const p = cur(); const s = p?.sessions.find((x) => x.id === sid); if (!p || !s) return;
+      const id = "sh-" + uid(); const card = (st: "run" | "done" | "err", result?: string): Msg => ({ kind: "tool", id, name: "Bash", summary: "!" + cmd, input: { command: cmd }, state: st, result });
+      patchSession(p.id, sid, (x) => ({ msgs: [...x.msgs, { kind: "user", text: "!" + cmd }, card("run")] }));
+      const out = await api.shellExec(cwdOf(p, s), cmd).catch((e) => "Error: " + e);
+      patchSession(p.id, sid, (x) => ({ msgs: x.msgs.map((m) => (m.kind === "tool" && m.id === id ? card("done", out.trim() || "(no output)") : m)) }));
     },
     unqueue: (sid, i) => { const p = cur(); if (p) patchSession(p.id, sid, (x) => ({ queue: (x.queue ?? []).filter((_, j) => j !== i) })); },
     renameSession: (sid, title) => { const p = cur(); if (p && title.trim()) patchSession(p.id, sid, () => ({ title: title.trim().slice(0, 40) })); },

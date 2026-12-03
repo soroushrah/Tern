@@ -13,7 +13,7 @@ describe("theme variables", () => {
   it("every variable used in CSS or the editor theme is defined for dark", () => {
     const src = css + readFileSync(new URL("./editor.ts", import.meta.url), "utf8");
     const used = new Set([...src.matchAll(/var\((--[\w-]+)/g)].map((m) => m[1]));
-    const missing = [...used].filter((u) => !(u in dark) && !["--code-size"].includes(u));
+    const missing = [...used].filter((u) => !(u in dark) && !["--chat-font", "--chat-size", "--code-size"].includes(u));
     expect(missing).toEqual([]);
   });
   it("light theme overrides every color token dark defines", () => {

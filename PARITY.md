@@ -61,3 +61,24 @@ switching and live usage are impossible. Needed: **one long-lived `claude` proce
 1. **Event model + rendering**: thinking, tool cards with input/output, sub-agent tree (fixes the leak), usage/context/rate-limit meters, tables + code blocks. (No process change; biggest visible win.)
 2. **Persistent process + control protocol**: permission dialogs, graceful interrupt, message queue, model/effort/mode switching, plan approval, AskUserQuestion.
 3. **Awareness and input**: MCP/agents/skills/plugins panels, built-in slash commands as screens, `@` autocomplete, image paste, memory editor, rename/search sessions, fork/edit/retry.
+
+
+## Status against the real CLI (checked with `claude` 2.1.x, `init` event + `--help`)
+Legend: ✅ done · ➕ done and better than the CLI · ⏳ not yet
+
+| CLI / app feature | Tern |
+|---|---|
+| Streaming text, thinking | ✅ real stream, ➕ paced typewriter reveal, thinking block with duration |
+| Tool calls with input/output | ➕ expandable cards, diffs, file Preview popup, jump-to-file |
+| Sub-agents | ➕ cards + own view per agent (live steps, status, tokens, tabs to switch), strip above the box |
+| Permission prompts, AskUserQuestion, plan approval | ✅ cards (➕ "allow for this session", feedback on plan) |
+| Esc / Ctrl+C interrupt, message queue | ✅ |
+| `/model`, `/effort` | ➕ picker with real model ids, 1M variants, opusplan, custom id; `/model x` direct |
+| `/mcp /agents /skills /plugins /usage /context /cost /status /memory /help` | ➕ as screens with meters |
+| `/compact /clear /resume /rename /copy /export /diff /init …` | ✅ built-ins; every command the CLI reports in `init` is listed and sent through |
+| `/config /doctor /hooks /permissions /vim /theme` (terminal UI) | ⏳ shown as "run in terminal" |
+| ↑/↓ history, Shift+Tab mode, Ctrl+O expand, `!` shell, `@file`, image paste | ✅ (file paste: text files inline, drop by path ⏳ in Tauri) |
+| Markdown, tables, code | ➕ syntax colour, Copy; Mermaid diagrams, HTML/SVG live preview, images in a popup |
+| Context / cost / plan usage | ➕ always-visible ring, chips, per-turn footer |
+| Checkpoints & rewind | ➕ per-turn file checkpoints with Restore/Undo; ⏳ rewind of the *conversation* |
+| Background agents (`claude agents`, `--bg`), hooks editor, status line, vim mode, output styles, voice | ⏳ |

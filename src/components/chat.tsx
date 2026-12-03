@@ -1,10 +1,16 @@
-import { useState } from "react";
+import { createContext, useContext, useState } from "react";
 import type { Msg, Question, Todo, Usage } from "../lib/claude";
 import { Icon } from "./ui";
-import { Rich, CodeBlock, openMention } from "./Markdown";
+import { Rich, CodeBlock, openMention, resolveMention } from "./Markdown";
+import { FilePreview, canPreview } from "./Rich";
 import { copyText } from "../lib/clipboard";
 
 type Tool = Extract<Msg, { kind: "tool" }>;
+/** Opens a sub-agent in its own view; and "expand all" (the CLI's Ctrl+O transcript mode). */
+export const OpenAgent = createContext<(id: string) => void>(() => {});
+export const ExpandAll = createContext(false);
+/** Every sub-agent in a conversation, nested ones included, in the order they started. */
+export function collectAgents(list: Msg[]): Tool[] { const out: Tool[] = []; for (const m of list) if (m.kind === "tool") { if (m.agent) out.push(m); if (m.kids) out.push(...collectAgents(m.kids)); } return out; }
 const FILE_TOOLS = ["Read", "Write", "Edit", "MultiEdit", "NotebookEdit"];
 export const fmtK = (n: number) => (n >= 1e6 ? (n / 1e6).toFixed(1) + "M" : n >= 1000 ? (n / 1000).toFixed(n >= 1e5 ? 0 : 1) + "k" : String(n));
 export const fmtMs = (ms: number) => (ms < 1000 ? `${Math.round(ms)}ms` : ms < 60000 ? `${(ms / 1000).toFixed(ms < 10000 ? 1 : 0)}s` : `${Math.floor(ms / 60000)}m ${Math.round((ms % 60000) / 1000)}s`);
@@ -12,7 +18,8 @@ export const fmtCost = (c: number) => (c < 0.005 ? "<$0.01" : "$" + c.toFixed(2)
 
 export function Thinking({ m, live }: { m: Extract<Msg, { kind: "thinking" }>; live: boolean }) {
   const [open, setOpen] = useState<boolean | null>(null);
-  const expanded = open ?? (!!m.streaming && live);
+  const all = useContext(ExpandAll);
+  const expanded = open ?? ((!!m.streaming && live) || all);
   return (
     <div className={"think" + (m.streaming ? " live" : "")}>
       <button className="thead" aria-expanded={expanded} onClick={() => setOpen(!expanded)}>
@@ -33,24 +40,47 @@ export function Thread({ list, live, showThinking }: { list: Msg[]; live: boolea
   return <>{list.map((m, i) => m.kind === "text" ? <Rich key={i} text={m.text} streaming={m.streaming} /> : m.kind === "thinking" ? (showThinking || !m.streaming) && <Thinking key={i} m={m} live={live && showThinking} /> : m.kind === "tool" ? <ToolCard key={m.id || i} m={m} live={live} showThinking={showThinking} /> : null)}</>;
 }
 
+export function AgentView({ m, all, onOpen, onClose, live }: { m: Tool; all: Tool[]; onOpen: (id: string) => void; onClose: () => void; live: boolean }) {
+  const a = m.agent!;
+  return (
+    <div className="screen agentview" role="dialog" aria-label={`Sub-agent: ${a.description}`}>
+      <div className="shead"><button className="chip" aria-label="Back to the main conversation" onClick={onClose}>← Main</button>
+        <b className="atitle">{a.description || "Sub-agent"}</b><span className="atype">{a.type}</span><span className="spacer" /><button className="iconbtn" aria-label="Close" onClick={onClose}>✕</button></div>
+      {all.length > 1 && <div className="atabs" role="tablist" aria-label="Sub-agents">{all.map((x) => <button key={x.id} role="tab" aria-selected={x.id === m.id} className={"atab" + (x.id === m.id ? " on" : "")} onClick={() => onOpen(x.id)}><span className={"adot " + (x.agent!.status)} />{x.agent!.description || x.agent!.type}</button>)}</div>}
+      <div className="sbody ai-body">
+        <div className="ameta2"><span className={"astatus " + a.status}>{a.status === "running" ? "Running…" : a.status === "done" ? "Finished" : a.status === "failed" ? "Failed" : "Stopped"}</span><span>{fmtK(a.tokens)} tokens</span><span>{a.tools} tool call{a.tools === 1 ? "" : "s"}</span>{a.ms > 0 && <span>{fmtMs(a.ms)}</span>}</div>
+        {typeof m.input?.prompt === "string" && <details className="aprompt"><summary>Task given to this agent</summary><div className="tbody">{String(m.input.prompt)}</div></details>}
+        {a.status === "running" && a.last && <div className="alast"><span className="spin" /> {a.last}</div>}
+        <Thread list={m.kids ?? []} live={live} showThinking />
+        {m.kids?.length === 0 && a.status === "running" && <div className="small">Waiting for the agent's first step…</div>}
+        {m.result && <div className="aresult"><div className="small">Final result handed back</div><Rich text={m.result} /></div>}
+      </div>
+    </div>
+  );
+}
+
 export function ToolCard({ m, live, showThinking }: { m: Tool; live: boolean; showThinking: boolean }) {
-  const [open, setOpen] = useState(false);
+  const [open0, setOpen] = useState<boolean | null>(null); const [prev, setPrev] = useState(false);
+  const all = useContext(ExpandAll); const openAgent = useContext(OpenAgent);
+  const open = open0 ?? (all && !m.agent);
   const a = m.agent;
   const isFile = FILE_TOOLS.includes(m.name) && m.summary;
   const cmd = m.name === "Bash" ? String(m.input?.command ?? "") : "";
   const dur = m.ms ? fmtMs(m.ms) : "";
   return (
     <div className={"tool tc " + m.state + (a ? " agent" : "")}>
-      <button className="trow2" aria-expanded={open} onClick={() => setOpen(!open)}>
+      <button className="trow2" aria-expanded={open} onClick={() => (a ? openAgent(m.id) : setOpen(!open))}>
         <Dots s={m.state} />
         <b>{a ? "Agent" : m.name}</b>
         {a ? <span className="tgt">{a.description || m.summary}</span> : isFile ? <a href="#" className="tgt file" title="Open in Tern" onClick={(e) => { e.preventDefault(); e.stopPropagation(); openMention(m.summary); }}>{m.summary}</a> : <span className="tgt">{m.summary}</span>}
         {isFile && <span className="grow" />}
         {a && <span className="atype">{a.type}</span>}
         {a && <span className="ameta">{fmtK(a.tokens)} tokens · {a.tools} tool{a.tools === 1 ? "" : "s"}{a.ms ? ` · ${fmtMs(a.ms)}` : ""}</span>}
+        {!a && isFile && m.state === "done" && canPreview(m.summary) && <span role="button" className="tprev" aria-label="Preview file" onClick={(e) => { e.stopPropagation(); setPrev(true); }}>Preview</span>}
         {!a && dur && <span className="dur">{dur}</span>}
-        <span className={"chev" + (open ? " open" : "")}><Icon n="chev" s={12} /></span>
+        {a ? <span className="aopen">Open ↗</span> : <span className={"chev" + (open ? " open" : "")}><Icon n="chev" s={12} /></span>}
       </button>
+      {prev && resolveMention(m.summary) && <FilePreview path={resolveMention(m.summary)!} onClose={() => setPrev(false)} />}
       {a && a.status === "running" && a.last && <div className="alast"><span className="spin" /> {a.last}</div>}
       {m.diff && !open && <div className="mini"><div className="del">− {m.diff.del}</div><div className="add">+ {m.diff.add}</div></div>}
       {open && (
@@ -60,7 +90,7 @@ export function ToolCard({ m, live, showThinking }: { m: Tool; live: boolean; sh
           {m.result && <CodeBlock lang={m.state === "err" ? "error" : "result"} code={m.result.length > 4000 ? m.result.slice(0, 4000) + `\n… ${m.result.length - 4000} more characters` : m.result} />}
         </div>
       )}
-      {m.kids && m.kids.length > 0 && <div className="kids"><Thread list={m.kids} live={live} showThinking={showThinking} /></div>}
+      {m.kids && m.kids.length > 0 && !a && <div className="kids"><Thread list={m.kids} live={live} showThinking={showThinking} /></div>}
     </div>
   );
 }

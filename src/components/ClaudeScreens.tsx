@@ -11,6 +11,32 @@ const Bar = ({ f, label, sub }: { f: number; label: string; sub?: string }) => (
   <div className="sbar"><div className="sbl"><span>{label}</span><span>{Math.round(f * 100)}%{sub ? ` · ${sub}` : ""}</span></div><div className="sbt"><div className={"sbf" + (f > 0.85 ? " hot" : f > 0.6 ? " warm" : "")} style={{ width: Math.min(100, f * 100) + "%" }} /></div></div>
 );
 
+const MODELS: { id: string; name: string; desc: string; ctx: string }[] = [
+  { id: "", name: "Default", desc: "Whatever Claude Code recommends for your plan", ctx: "" },
+  { id: "claude-fable-5-2", name: "Fable 5.2", desc: "Most capable. Best for hard, long-running work", ctx: "" },
+  { id: "claude-opus-5-5", name: "Opus 5.5", desc: "Deep reasoning and large refactors", ctx: "" },
+  { id: "claude-sonnet-5-5", name: "Sonnet 5.5", desc: "Fast and strong everyday coding", ctx: "" },
+  { id: "claude-haiku-5-5", name: "Haiku 5.5", desc: "Quickest and cheapest — small edits and questions", ctx: "" },
+  { id: "opus[1m]", name: "Opus · 1M context", desc: "Opus with the 1M-token window for huge codebases", ctx: "1M" },
+  { id: "sonnet[1m]", name: "Sonnet · 1M context", desc: "Sonnet with the 1M-token window", ctx: "1M" },
+  { id: "opusplan", name: "Opus plans, Sonnet builds", desc: "Opus in plan mode, Sonnet while editing — the best price/quality mix", ctx: "" },
+];
+const EFFORTS: [string, string, string][] = [["", "Default", "Claude Code decides"], ["low", "Low", "Fast, little thinking"], ["medium", "Medium", "Balanced"], ["high", "High", "Think carefully"], ["xhigh", "Extra high", "Hard problems"], ["max", "Max", "No limit on thinking"]];
+function ModelPicker({ s }: { s: Session }) {
+  const { setModel, setEffort, settings } = useStore();
+  const [custom, setCustom] = useState("");
+  const cur = s.modelPref ?? (settings.model || "");
+  const active = (id: string) => (id ? cur === id || (s.model ?? "").includes(id.replace(/\[1m\]/, "")) && cur === id : cur === "");
+  return <>
+    <div className="small">Current: <b>{s.model ?? "not started yet"}</b>{s.window ? ` · ${fmtK(s.window)} context` : ""}. Changes apply to the next message{s.status === "working" ? " (now: " + "switching live" + ")" : ""}.</div>
+    <div className="mlist" role="listbox" aria-label="Models">{MODELS.map((m) => <button key={m.id || "default"} role="option" aria-selected={active(m.id)} className={"mrow2" + (active(m.id) ? " on" : "")} onClick={() => setModel(s.id, m.id)}>
+      <span className="mname">{m.name}{m.ctx && <em>{m.ctx}</em>}</span><span className="mdesc">{m.desc}</span>{active(m.id) && <span className="mchk">✓</span>}</button>)}</div>
+    <div className="crow2"><input aria-label="Custom model id" placeholder="Other model id or alias…" value={custom} onChange={(e) => setCustom(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter" && custom.trim()) { setModel(s.id, custom.trim()); setCustom(""); } }} /><button className="chip" disabled={!custom.trim()} onClick={() => { setModel(s.id, custom.trim()); setCustom(""); }}>Use</button></div>
+    <div className="small" style={{ marginTop: 8 }}>Effort — how hard it thinks</div>
+    <div className="mlist" role="listbox" aria-label="Effort">{EFFORTS.map(([v, l, d]) => { const on = (s.effort ?? (settings.effort || "")) === v; return <button key={v || "d"} role="option" aria-selected={on} className={"mrow2" + (on ? " on" : "")} onClick={() => setEffort(s.id, v)}><span className="mname">{l}</span><span className="mdesc">{d}</span>{on && <span className="mchk">✓</span>}</button>; })}</div>
+  </>;
+}
+
 function Memory({ p, s }: { p: Project; s: Session }) {
   const { flash } = useStore();
   const files = [`${cwdOf(p, s)}/CLAUDE.md`, "~/.claude/CLAUDE.md"];
@@ -36,7 +62,6 @@ function Memory({ p, s }: { p: Project; s: Session }) {
 
 export function ClaudeScreen({ screen, p, s, onClose }: { screen: Screen; p: Project; s: Session; onClose: () => void }) {
   const rate = useStore((x) => x.rate);
-  const { setModel, setEffort, settings } = useStore();
   const i = s.info;
   const title: Record<Screen, string> = { mcp: "MCP servers", agents: "Agents", skills: "Skills", plugins: "Plugins", usage: "Usage", context: "Context", cost: "Cost", status: "Status", memory: "Memory", help: "Commands", model: "Model & effort" };
   const none = (what: string) => <div className="small">{i ? `No ${what} reported by Claude Code.` : "Send a message first. Claude Code reports these when the session starts."}</div>;
@@ -64,12 +89,7 @@ export function ClaudeScreen({ screen, p, s, onClose }: { screen: Screen; p: Pro
         <Row k="Permission mode" v={s.mode} /><Row k="Tools" v={i?.tools ?? "—"} /><Row k="MCP servers" v={i ? `${i.mcp.filter((m) => m.status === "connected").length}/${i.mcp.length} connected` : "—"} />
       </>;
       case "memory": return <Memory p={p} s={s} />;
-      case "model": return <>
-        <div className="small">Model</div>
-        <div className="segs">{[["", "Default"], ["opus", "Opus"], ["sonnet", "Sonnet"], ["haiku", "Haiku"]].map(([v, l]) => <button key={v} className={"seg" + ((s.modelPref ?? settings.model ?? "") === v ? " on" : "")} onClick={() => setModel(s.id, v)}>{l}</button>)}</div>
-        <div className="small">Effort</div>
-        <div className="segs">{[["", "Default"], ["low", "Low"], ["medium", "Medium"], ["high", "High"], ["xhigh", "Extra"], ["max", "Max"]].map(([v, l]) => <button key={v} className={"seg" + ((s.effort ?? settings.effort ?? "") === v ? " on" : "")} onClick={() => setEffort(s.id, v)}>{l}</button>)}</div>
-      </>;
+      case "model": return <ModelPicker s={s} />;
       case "help": return <>{["/resume — open an earlier conversation", "/clear — start a fresh session", "/compact — summarize to free context", "/model — model & effort", "/mcp /agents /skills /plugins — what is available", "/usage /context /cost /status — meters", "/memory — edit CLAUDE.md", "@file — attach a file by name", "Paste an image to attach it", "Esc / ⌃C — interrupt"].map((t) => <div className="small hl" key={t}>{t}</div>)}</>;
     }
   };

@@ -123,6 +123,12 @@ function demoTurn(id: string, prompt: string) {
     at(400, () => ask("req-plan-" + Date.now(), "ExitPlanMode", { plan: "# Plan\n\n1. Add `subtract` to `calc.py`\n2. Add a test\n\n```python\ndef subtract(a, b):\n    return a - b\n```" }, (r) => {
       emit({ type: "assistant", message: { content: [{ type: "text", text: r.behavior === "allow" ? "Plan approved, starting." : "Revising: " + (r.message ?? "") }] } }); finish(60);
     }));
+  } else if (p.includes("diagram")) {
+    const md = "Here is the flow:\n\n```mermaid\nflowchart LR\n  A[Prompt] --> B{Permission?}\n  B -->|allow| C[Run tool]\n  B -->|deny| D[Explain]\n```";
+    stream(320, [md.slice(0, 20), md.slice(20)]); at(700, () => emit({ type: "assistant", message: { content: [{ type: "text", text: md }] } })); finish(900);
+  } else if (p.includes("html")) {
+    const md = "A tiny page:\n\n```html\n<div style=\"font:20px sans-serif;padding:20px\"><b>Hello</b> from Claude</div>\n```";
+    stream(320, [md.slice(0, 20), md.slice(20)]); at(700, () => emit({ type: "assistant", message: { content: [{ type: "text", text: md }] } })); finish(900);
   } else if (p.includes("table")) {
     const md = "Here is a comparison:\n\n| Tool | Speed | Notes |\n|---|:-:|--:|\n| Tern | fast | light |\n| Other | slow | heavy |\n\n```ts\nconst x = 1;\n```";
     stream(320, [md.slice(0, 20), md.slice(20, 60), md.slice(60)]); at(700, () => emit({ type: "assistant", message: { content: [{ type: "text", text: md }] } })); finish(900);
@@ -172,6 +178,8 @@ export const api = {
   claudeStart: (a: { id: string; cwd: string; resume?: string; mode?: string; model?: string; effort?: string; fork?: boolean; suggest?: boolean }): Promise<void> =>
     inTauri ? invoke("claude_start", { ...a, resume: a.resume ?? null, model: a.model ?? null, effort: a.effort ?? null, fork: a.fork ?? null, suggest: a.suggest ?? null, addDirs: null }) : demoStart(a.id),
   claudeWrite: (id: string, line: string): Promise<void> => (inTauri ? invoke("claude_write", { id, line }) : demoWrite(id, line)),
+  shellExec: (cwd: string, cmd: string): Promise<string> => (inTauri ? invoke("shell_exec", { cwd, cmd }) : Promise.resolve(`$ ${cmd}\n(demo) ran in ${cwd}`)),
+  readImage: (path: string): Promise<string> => (inTauri ? invoke("read_image", { path }) : Promise.reject("demo")),
   homeDir: (): Promise<string> => (inTauri ? invoke("home_dir") : Promise.resolve("/Users/demo")),
   claudeSlash: (root: string): Promise<Slash[]> => (inTauri ? invoke("claude_slash", { root }) : Promise.resolve([
     { name: "review", desc: "Review the current changes", source: "project" }, { name: "pdf", desc: "Read and edit PDFs", source: "skill" }])),

@@ -6,7 +6,8 @@ import { ResumePicker } from "./ResumePicker";
 import { copyText, selectedText } from "../lib/clipboard";
 import { api, Slash, Hist } from "../lib/api";
 import { Rich } from "./Markdown";
-import { ToolCard, PermCard, AskCard, PlanCard, TurnFooter, TodoPanel, ContextRing, Thinking, fmtCost, pct, untilReset } from "./chat";
+import { fmtK } from "./chat";
+import { OpenAgent, ExpandAll, AgentView, collectAgents, ToolCard, PermCard, AskCard, PlanCard, TurnFooter, TodoPanel, ContextRing, Thinking, fmtCost, pct, untilReset } from "./chat";
 import { ClaudeScreen, SCREEN_CMDS, Screen } from "./ClaudeScreens";
 import { msgsFromTranscript, type Msg } from "../lib/claude";
 
@@ -27,6 +28,12 @@ const BUILTIN: Slash[] = [
   { name: "status", desc: "Model, folder, session", source: "built-in" },
   { name: "memory", desc: "Edit CLAUDE.md", source: "built-in" },
   { name: "help", desc: "What you can do here", source: "built-in" },
+  { name: "rename", desc: "Rename this session", source: "built-in" },
+  { name: "effort", desc: "Choose how hard Claude thinks", source: "built-in" },
+  { name: "copy", desc: "Copy the whole conversation", source: "built-in" },
+  { name: "export", desc: "Save the conversation as Markdown", source: "built-in" },
+  { name: "diff", desc: "Review the files Claude changed", source: "built-in" },
+  { name: "expand", desc: "Show every tool call and thought (Ctrl+O)", source: "built-in" },
 ];
 // Interactive Claude Code commands that need the real terminal UI; they cannot run through `claude -p`.
 const TERMINAL_ONLY = new Set(["config", "init", "login", "logout", "permissions", "vim", "hooks", "ide", "doctor", "bug", "theme", "terminal-setup"]);
@@ -82,7 +89,7 @@ function Checkpoint({ m, onFiles, onRestore }: { m: Extract<Msg, { kind: "checkp
 const STATUS: Record<string, string> = { working: "var(--clay)", waiting: "var(--amber, #e6b450)", done: "var(--green)", error: "var(--red)", idle: "var(--fa)" };
 
 function SessionPane({ p, s, index, multi, focused }: { p: Project; s?: Session; index: number; multi: boolean; focused: boolean }) {
-  const { newSession, setSession, send: sendTo, stop: stopSession, setCenter, setSessionMode, resumeSession, flash, settings, drafts, setDraft, restoreCheckpoint, wtMerge, wtDiscard, answerCard, unqueue, dismissSuggestion, forkSession } = useStore();
+  const { newSession, setSession, send: sendTo, stop: stopSession, setCenter, setSessionMode, setModel, setEffort, renameSession, resumeSession, flash, settings, drafts, setDraft, restoreCheckpoint, wtMerge, wtDiscard, answerCard, unqueue, dismissSuggestion, forkSession } = useStore();
   const rate = useStore((x) => x.rate);
   const send = (t: string) => { const im = imgs; setImgs([]); return sendTo(t, s?.id, im.length ? { images: im } : undefined); };
   const stop = () => stopSession(s?.id);
@@ -92,7 +99,13 @@ function SessionPane({ p, s, index, multi, focused }: { p: Project; s?: Session;
   const setText = (v: string) => setDraft(draftKey, v);
   const end = useRef<HTMLDivElement>(null);
   const [screen, setScreen] = useState<Screen | null>(null);
+  const histIdx = useRef(-1); const histDraft = useRef("");
+  const sentHistory = (): string[] => { const out: string[] = []; for (const x of p.sessions) for (const m of x.msgs) if (m.kind === "user" && m.text.trim() && out[out.length - 1] !== m.text) out.push(m.text); return out; };
   const [find, setFind] = useState<string | null>(null);
+  const [agentId, setAgentId] = useState<string | null>(null);
+  const [expandAll, setExpandAll] = useState(false);
+  const agents = s ? collectAgents(s.msgs) : [];
+  const agentOpen = agents.find((x) => x.id === agentId);
   const streamRef = useRef<HTMLDivElement>(null);
   const jump = (d: -1 | 1) => { const el = streamRef.current; if (!el) return; const us = Array.from(el.querySelectorAll<HTMLElement>(".user")); const top = el.scrollTop; const tgt = d < 0 ? [...us].reverse().find((u) => u.offsetTop < top - 4) : us.find((u) => u.offsetTop > top + 4); if (tgt) el.scrollTo({ top: tgt.offsetTop - 6, behavior: "smooth" }); else el.scrollTo({ top: d < 0 ? 0 : el.scrollHeight, behavior: "smooth" }); };
   const [imgs, setImgs] = useState<string[]>([]);
@@ -115,7 +128,8 @@ function SessionPane({ p, s, index, multi, focused }: { p: Project; s?: Session;
   const [dismissed, setDismissed] = useState(false);
   useEffect(() => { api.claudeSlash(p.root).then(setCmds).catch(() => setCmds([])); }, [p.root]);
   const q = /^\/(\S*)$/.exec(text)?.[1]?.toLowerCase();
-  const all = [...BUILTIN, ...cmds.filter((c) => !BUILTIN.some((b) => b.name === c.name))];
+  const fromClaude: Slash[] = (s?.info?.slash ?? []).filter((n) => !BUILTIN.some((b) => b.name === n) && !cmds.some((c) => c.name === n)).map((n) => ({ name: n, desc: "Claude Code command", source: "claude" }));
+  const all = [...BUILTIN, ...cmds.filter((c) => !BUILTIN.some((b) => b.name === c.name)), ...fromClaude];
   const items = q === undefined || dismissed ? [] : [...all.filter((c) => c.name.toLowerCase().startsWith(q)), ...all.filter((c) => !c.name.toLowerCase().startsWith(q) && c.name.toLowerCase().includes(q))].slice(0, 12);
   const at = /(?:^|\s)@([^\s@]*)$/.exec(text)?.[1];
   useEffect(() => { if (at !== undefined && !files.length) api.searchFiles(cwdOf(p, s)).then((f) => setFiles(f.map((x) => x.startsWith(cwdOf(p, s) + "/") ? x.slice(cwdOf(p, s).length + 1) : x))).catch(() => {}); /* eslint-disable-next-line */ }, [at !== undefined]);
@@ -123,9 +137,14 @@ function SessionPane({ p, s, index, multi, focused }: { p: Project; s?: Session;
   const pickFile = (f: string) => setText(text.replace(/@([^\s@]*)$/, "@" + f + " "));
   useEffect(() => { setSel(0); setDismissed(false); }, [q, at]);
   const onPaste = (e: React.ClipboardEvent) => {
-    const fs = Array.from(e.clipboardData.files).filter((f) => f.type.startsWith("image/")); if (!fs.length) return;
+    const all = Array.from(e.clipboardData.files); if (!all.length) return;
     e.preventDefault();
-    fs.forEach((f) => { const r = new FileReader(); r.onload = () => setImgs((x) => [...x, String(r.result)]); r.readAsDataURL(f); });
+    all.forEach((f) => {
+      const r = new FileReader();
+      if (f.type.startsWith("image/")) { r.onload = () => setImgs((x) => [...x, String(r.result)]); r.readAsDataURL(f); }
+      else if (f.size <= 400_000) { r.onload = () => { const t = String(r.result); if (t.includes("\u0000")) return flash(`${f.name} is a binary file — drop it from Finder to attach by path`); { const cur = useStore.getState().drafts[draftKey] ?? ""; setText(cur + (cur && !cur.endsWith("\n") ? "\n" : "") + `File ${f.name}:\n\`\`\`\n${t}\n\`\`\`\n`); } }; r.readAsText(f); }
+      else flash(`${f.name} is too large to paste (400 KB max) — mention it with @ instead`);
+    });
   };
   useEffect(() => { document.querySelector(".slashmenu .smi.on")?.scrollIntoView({ block: "nearest" }); }, [sel]);
   const openResume = () => { setText(""); api.claudeHistory(cwdOf(p, s)).then((h) => setHist(h)).catch(() => setHist([])); };
@@ -137,6 +156,17 @@ function SessionPane({ p, s, index, multi, focused }: { p: Project; s?: Session;
   };
   const run = (name: string, rest = "") => {
     if (name === "resume") return openResume();
+    if (name === "model" && rest && s) { setText(""); setModel(s.id, rest.trim()); flash("Model: " + rest.trim()); return; }
+    if (name === "rename") { setText(""); const t = rest || prompt("Rename session", s?.title ?? ""); if (t && s) renameSession(s.id, t); return; }
+    if (name === "effort") { setText(""); if (s) { if (["low", "medium", "high", "xhigh", "max"].includes(rest)) setEffort(s.id, rest); else setScreen("model"); } return; }
+    if (name === "copy" || name === "export") {
+      setText(""); if (!s) return;
+      const md = s.msgs.map((m) => m.kind === "user" ? `## You\n\n${m.text}\n` : m.kind === "text" ? `${m.text}\n` : m.kind === "tool" ? `> ${m.name} ${m.summary}\n` : "").filter(Boolean).join("\n");
+      if (name === "copy") copyText(md).then(() => flash("Conversation copied")); else { const f = `${cwdOf(p, s)}/claude-${s.title.replace(/[^\w]+/g, "-").slice(0, 30)}.md`; api.writeFile(f, md).then(() => { flash("Saved " + f.split("/").pop()); useStore.getState().openFile(f); }).catch((e) => flash(String(e).slice(0, 100))); }
+      return;
+    }
+    if (name === "diff") { setText(""); setCenter("review"); return; }
+    if (name === "expand") { setText(""); setExpandAll(!expandAll); return; }
     if (name === "clear" || name === "new") { setText(""); newSession(); return; }
     if (SCREEN_CMDS[name] && !cmds.some((c) => c.name === name && c.source !== "built-in")) { setText(""); if (!s) newSession(); setScreen(SCREEN_CMDS[name]); return; }
     if (TERMINAL_ONLY.has(name) && !cmds.some((c) => c.name === name)) { flash(`/${name} is an interactive Claude Code command — run it in the terminal`); return; }
@@ -144,10 +174,12 @@ function SessionPane({ p, s, index, multi, focused }: { p: Project; s?: Session;
   };
   const submit = () => {
     const t = text.trim(); if (!t && !imgs.length) return;
+    if (t.startsWith("!") && t.length > 1 && s) { const cmd = t.slice(1).trim(); setText(""); useStore.getState().runShellInChat(s.id, cmd); return; }
+    histIdx.current = -1;
     if (t.startsWith("/") && !imgs.length) { const [w, ...r] = t.slice(1).split(/\s+/); return run(w, r.join(" ")); }
     send(text); setText("");
   };
-  const pick = (c: Slash) => { if (["resume", "clear", "new", "compact"].includes(c.name) || SCREEN_CMDS[c.name]) run(c.name); else setText(`/${c.name} `); };
+  const pick = (c: Slash) => { if (["resume", "clear", "new", "compact", "rename", "effort", "copy", "export", "diff", "expand"].includes(c.name) || SCREEN_CMDS[c.name]) run(c.name); else setText(`/${c.name} `); };
   const lastBefore = (i: number, kind: "text" | "user") => { for (let k = i - 1; k >= 0; k--) { const m = s!.msgs[k]; if (m.kind === kind) return m.text; } return ""; };
   const renderMsg = (m: Msg, i: number) => {
     if (!s) return null;
@@ -168,9 +200,11 @@ function SessionPane({ p, s, index, multi, focused }: { p: Project; s?: Session;
     }
   };
   return (
+    <OpenAgent.Provider value={setAgentId}><ExpandAll.Provider value={expandAll}>
     <div className={"pane" + (focused ? " focus" : "") + (multi ? " multi" : "")} data-pane={index} onMouseDownCapture={() => { if (s && !focused) setSession(s.id); }}
       onKeyDownCapture={(e) => { if (e.ctrlKey && !e.metaKey && !e.altKey && e.key.toLowerCase() === "c" && (s?.status === "working" || s?.status === "waiting")) { e.preventDefault(); e.stopPropagation(); stop(); } }}>
       {multi || s?.wt ? <PaneHeader s={s} index={index} multi={multi} onReview={() => s?.wt && setDiff({ title: `${s.wt.branch} → ${s.wt.base}`, a: s.wt.baseSha, files: [] })} /> : null}
+      {agentOpen && s && <AgentView m={agentOpen} all={agents} onOpen={setAgentId} onClose={() => setAgentId(null)} live={s.status === "working"} />}
       {screen && s && <ClaudeScreen screen={screen} p={p} s={s} onClose={() => setScreen(null)} />}
       {hist && <ResumePicker hist={hist} onPick={loadHist} onClose={() => setHist(null)} />}
       {diff && s && <AgentDiff cwd={cwdOf(p, s)} {...diff} onClose={() => setDiff(null)} wt={s.wt ? { base: s.wt.base, branch: s.wt.branch, merged: !!s.wt.merged, merge: () => wtMerge(s.id), discard: () => { setDiff(null); wtDiscard(s.id); } } : undefined} />}
@@ -196,6 +230,7 @@ function SessionPane({ p, s, index, multi, focused }: { p: Project; s?: Session;
           </div>
           <div className="smfoot"><span><kbd>↑↓</kbd> navigate</span><span><kbd>⏎</kbd> select</span><span><kbd>esc</kbd> close</span><span className="spacer" /><span>{items.length} command{items.length > 1 ? "s" : ""}</span></div>
         </div>}
+        {agents.length > 0 && <div className="agentstrip" role="group" aria-label="Sub-agents">{agents.map((x) => <button key={x.id} className="achip" onClick={() => setAgentId(x.id)} title="Open this sub-agent"><span className={"adot " + x.agent!.status} />{x.agent!.description || x.agent!.type}<small>{fmtK(x.agent!.tokens)}</small></button>)}</div>}
         {s && s.todos && s.todos.length > 0 && <TodoPanel todos={s.todos} />}
         {s?.queue && s.queue.length > 0 && <div className="queue" aria-label="Queued messages">{s.queue.map((q, i) => <span key={i} className="qchip" title="Sent when Claude finishes">{q.slice(0, 40)}<button aria-label="Remove queued message" onClick={() => unqueue(s.id, i)}>✕</button></span>)}</div>}
         {s?.suggestion && s.status !== "working" && !text && <div className="suggest"><button className="chip" onClick={() => { setText(s.suggestion!); dismissSuggestion(s.id); }}>{s.suggestion}</button><button className="chip" aria-label="Dismiss suggestion" onClick={() => dismissSuggestion(s.id)}>✕</button></div>}
@@ -214,6 +249,14 @@ function SessionPane({ p, s, index, multi, focused }: { p: Project; s?: Session;
                 if (e.key === "Tab" || (e.key === "Enter" && !e.shiftKey)) { e.preventDefault(); pickFile(fitems[sel]); return; }
               }
               if (e.key === "Escape" && (s?.status === "working" || s?.status === "waiting")) { e.preventDefault(); stop(); return; }
+              if (e.key === "Tab" && e.shiftKey) { e.preventDefault(); toggleMode(); return; }
+              if (e.ctrlKey && e.key.toLowerCase() === "o") { e.preventDefault(); setExpandAll(!expandAll); return; }
+              if (!items.length && !fitems.length && !e.shiftKey && !e.altKey && !e.metaKey && (e.key === "ArrowUp" || e.key === "ArrowDown")) {
+                const ta = e.currentTarget; const h = sentHistory();
+                const atTop = ta.selectionStart === 0 && ta.selectionEnd === 0, atEnd = !ta.value.slice(ta.selectionEnd).includes("\n");
+                if (e.key === "ArrowUp" && h.length && (atTop || (histIdx.current >= 0 && !ta.value.slice(0, ta.selectionStart).includes("\n")))) { e.preventDefault(); if (histIdx.current < 0) histDraft.current = text; histIdx.current = Math.min(h.length - 1, histIdx.current + 1); setText(h[h.length - 1 - histIdx.current]); requestAnimationFrame(() => ta.setSelectionRange(0, 0)); return; }
+                if (e.key === "ArrowDown" && histIdx.current >= 0 && atEnd) { e.preventDefault(); histIdx.current -= 1; setText(histIdx.current < 0 ? histDraft.current : h[h.length - 1 - histIdx.current]); return; }
+              }
               if (items.length) {
                 if (e.key === "ArrowDown") { e.preventDefault(); setSel((sel + 1) % items.length); return; }
                 if (e.key === "ArrowUp") { e.preventDefault(); setSel((sel - 1 + items.length) % items.length); return; }
@@ -224,10 +267,11 @@ function SessionPane({ p, s, index, multi, focused }: { p: Project; s?: Session;
             }} />
           <div className="crow">
             <FolderChip p={p} s={s} />
+            {s && s.msgs.length > 0 && <button className={"chip" + (expandAll ? " on" : "")} aria-label="Expand all" aria-pressed={expandAll} title="Show every thought and tool call (Ctrl+O)" onClick={() => setExpandAll(!expandAll)}>⇱</button>}
             {s && s.msgs.length > 0 && <button className="chip" aria-label="Search conversation" title="Search this conversation" onClick={() => setFind(find === null ? "" : null)}><Icon n="search" s={13} /></button>}
             <button className={"chip" + (s?.mode === "bypassPermissions" ? " mode-warn" : "")} onClick={toggleMode} title="Cycle permission mode: Auto-edit → Plan → Full access" aria-label={`Permission mode: ${modeLabel}`}><Icon n="pencil" s={13} />{modeLabel}</button>
             <span className="spacer" />
-            {s && <button className="chip" aria-label="Model and effort" title="Model and effort" onClick={() => setScreen("model")}>{(s.model ?? "model").replace(/^claude-/, "").replace(/-\d.*$/, "")}{s.effort ? ` · ${s.effort}` : ""}</button>}
+            {s && <button className="chip" aria-label="Model and effort" title="Model and effort" onClick={() => setScreen("model")}>{(s.modelPref || s.model || "model").replace(/^claude-/, "").replace(/-\d.*$/, "")}{s.effort ? ` · ${s.effort}` : ""}</button>}
             <ContextRing used={s?.ctx} window={s?.window} onClick={() => setScreen("context")} />
             {rate?.five && <button className="chip meter" aria-label="Plan usage" title={`5-hour window, resets in ${untilReset(rate.five.resets)}`} onClick={() => setScreen("usage")}>{pct(rate.five.used)}%</button>}
             {s && s.cost > 0 && <button className="cost" aria-label="Session cost" title="Cost of this session so far (reported by Claude Code)" onClick={() => setScreen("cost")}>{fmtCost(s.cost)}</button>}
@@ -238,6 +282,7 @@ function SessionPane({ p, s, index, multi, focused }: { p: Project; s?: Session;
         </div>
       </div>
     </div>
+    </ExpandAll.Provider></OpenAgent.Provider>
   );
 }
 

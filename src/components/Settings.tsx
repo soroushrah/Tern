@@ -57,6 +57,15 @@ export function Settings() {
             <div className="srow"><span>Android SDK path · {p.name} <small className="hint">Only this project. Empty = use the setting above</small></span><input className="sfield" aria-label="Android SDK path for this project" placeholder={settings.androidHome || "same as all projects"} value={p.androidHome ?? ""} onChange={(e) => setProjectEnv(p.id, { androidHome: e.target.value })} /></div>
           </>}
           <label className="srow"><span>Reformat on save <em>(Pint, Prettier, ruff/black, rustfmt when found in the project)</em></span><input type="checkbox" checked={settings.formatOnSave} onChange={(e) => setSettings({ formatOnSave: e.target.checked })} /></label>
+          <h3>Reading</h3>
+          <div className="srow"><span>Interface size <small className="hint">scales the whole IDE</small></span>
+            <div className="seg">{[[0.95, "Small"], [1.1, "Comfortable"], [1.25, "Large"], [1.4, "Extra large"]].map(([v, l]) => <button key={String(v)} aria-label={`Interface ${l}`} className={Math.abs(settings.uiZoom - (v as number)) < 0.02 ? "on" : ""} onClick={() => setSettings({ uiZoom: v as number })}>{l}</button>)}</div></div>
+          <div className="srow"><span>Code size <small className="hint">editor and terminal</small></span>
+            <input type="number" min={11} max={24} aria-label="Code font size" value={settings.fontSize} onChange={(e) => setSettings({ fontSize: Math.max(11, Math.min(24, Number(e.target.value) || 14)) })} style={{ width: 60 }} /></div>
+          <div className="srow"><span>Chat text size</span>
+            <input type="number" min={12} max={22} aria-label="Chat font size" value={settings.chatSize} onChange={(e) => setSettings({ chatSize: Math.max(12, Math.min(22, Number(e.target.value) || 14)) })} style={{ width: 60 }} /></div>
+          <div className="srow"><span>Chat font</span>
+            <div className="seg">{[["sans", "Sans"], ["serif", "Serif"], ["mono", "Mono"]].map(([v, l]) => <button key={v} aria-label={`Chat font ${l}`} className={settings.chatFont === v ? "on" : ""} onClick={() => setSettings({ chatFont: v as "sans" })}>{l}</button>)}</div></div>
           <h3>Claude</h3>
           <div className="srow"><span>Default permission mode for new sessions</span>
             <select aria-label="Default Claude mode" value={settings.claudeMode} onChange={(e) => { if (e.target.value === "bypassPermissions" && !confirm("Full access lets Claude run any command and edit any file without asking. Continue?")) return; setSettings({ claudeMode: e.target.value }); }}>

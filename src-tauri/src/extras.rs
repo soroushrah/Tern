@@ -554,6 +554,42 @@ pub fn slash_commands_impl(root: &str, home: &str) -> Vec<Slash> {
     out.dedup_by(|a, b| a.name == b.name);
     out
 }
+/// Run one shell command in a folder (the chat's `!` mode). Output is capped; it is killed after 60 s.
+#[tauri::command]
+pub async fn shell_exec(cwd: String, cmd: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        use std::process::{Command, Stdio};
+        let mut c = Command::new("/bin/zsh").args(["-lc", &cmd]).current_dir(&cwd).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| e.to_string())?;
+        let t0 = std::time::Instant::now();
+        loop {
+            if c.try_wait().map_err(|e| e.to_string())?.is_some() { break; }
+            if t0.elapsed().as_secs() > 60 { let _ = c.kill(); break; }
+            std::thread::sleep(std::time::Duration::from_millis(40));
+        }
+        let o = c.wait_with_output().map_err(|e| e.to_string())?;
+        let mut t = String::from_utf8_lossy(&o.stdout).to_string(); t.push_str(&String::from_utf8_lossy(&o.stderr));
+        if t.len() > 60000 { t.truncate(60000); t.push_str("\n… output truncated"); }
+        Ok(t)
+    }).await.map_err(|e| e.to_string())?
+}
+
+/// An image file as a data: URL, for showing it in the chat (8 MB cap).
+#[tauri::command]
+pub fn read_image(path: String) -> Result<String, String> {
+    let b = std::fs::read(&path).map_err(|e| e.to_string())?;
+    if b.len() > 8_000_000 { return Err("image too large".into()); }
+    let ext = path.rsplit('.').next().unwrap_or("").to_lowercase();
+    let mime = match ext.as_str() { "png" => "image/png", "jpg" | "jpeg" => "image/jpeg", "gif" => "image/gif", "webp" => "image/webp", "svg" => "image/svg+xml", _ => "application/octet-stream" };
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut o = String::with_capacity(b.len() * 4 / 3 + 4);
+    for c in b.chunks(3) {
+        let n = (c[0] as u32) << 16 | (*c.get(1).unwrap_or(&0) as u32) << 8 | *c.get(2).unwrap_or(&0) as u32;
+        o.push(T[(n >> 18 & 63) as usize] as char); o.push(T[(n >> 12 & 63) as usize] as char);
+        o.push(if c.len() > 1 { T[(n >> 6 & 63) as usize] as char } else { '=' }); o.push(if c.len() > 2 { T[(n & 63) as usize] as char } else { '=' });
+    }
+    Ok(format!("data:{};base64,{}", mime, o))
+}
+
 #[tauri::command]
 pub fn home_dir() -> String { home() }
 

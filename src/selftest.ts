@@ -63,8 +63,12 @@ export async function maybeSelfTest() {
     let s = proj().sessions.find((x) => x.id === sid)!;
     const card = s.msgs.find((m) => m.kind === "perm" && m.state === "pending") as { id: string } | undefined;
     if (!asked || !card) return `no permission card; status=${s.status} msgs=${JSON.stringify(s.msgs).slice(0, 300)}`;
-    await st().answerCard(sid, card.id, { decision: "allow" });
-    const fin = await until(() => { const x = proj().sessions.find((y) => y.id === sid)!; return (x.status === "done" || x.status === "error") && x.turns > t0; }, 90000);
+    let fin = false; let pending: { id: string } | undefined = card;
+    for (let k = 0; k < 4 && !fin; k++) { // Claude may ask more than once (e.g. a mkdir before the write): allow each
+      if (pending) await st().answerCard(sid, pending.id, { decision: "allow" });
+      fin = await until(() => { const x = proj().sessions.find((y) => y.id === sid)!; return ((x.status === "done" || x.status === "error") && x.turns > t0) || x.msgs.some((m) => m.kind === "perm" && m.state === "pending"); }, 90000);
+      const x = proj().sessions.find((y) => y.id === sid)!; pending = x.msgs.find((m) => m.kind === "perm" && m.state === "pending") as { id: string } | undefined; fin = !pending && (x.status === "done" || x.status === "error");
+    }
     s = proj().sessions.find((x) => x.id === sid)!;
     const text = s.msgs.filter((m) => m.kind === "text").map((m) => (m as { text: string }).text).join(" ");
     return fin && s.status === "done" && /tern-perm-ok/.test(text) && s.cliId === cli ? `ok session kept (${s.cliId?.slice(0, 8)}), turns=${s.turns}, cost=$${s.cost.toFixed(3)}` : `status=${s.status} cliId=${s.cliId} vs ${cli} text=${text.slice(0, 120)}`;
