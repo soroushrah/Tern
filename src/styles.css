@@ -317,3 +317,5 @@ a.file,a.tgt.file{cursor:pointer}a.tgt.file{text-decoration:none}a.tgt.file:hove
 .fmenu .fmt{flex:1;min-width:0;display:flex;flex-direction:column;font-size:13px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .fmenu small{font-weight:400;font-size:11px;color:var(--mu);overflow:hidden;text-overflow:ellipsis}
 .fmenu .fmc{color:var(--green)}
+.ai.streaming>:last-child::after{content:"";display:inline-block;width:7px;height:14px;margin-left:3px;vertical-align:-2px;border-radius:2px;background:var(--clay);animation:caret 1s steps(2,start) infinite}
+@keyframes caret{to{visibility:hidden}}

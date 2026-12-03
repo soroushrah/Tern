@@ -200,7 +200,7 @@ fn claude_send<R: tauri::Runtime>(
     mode: Option<String>,
 ) -> Result<(), String> {
     let mut cmd = Command::new(claude_bin());
-    cmd.args(["-p", &prompt, "--output-format", "stream-json", "--verbose", "--permission-mode"])
+    cmd.args(["-p", &prompt, "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--permission-mode"])
         .arg(mode.unwrap_or_else(|| "acceptEdits".into()));
     if let Some(r) = resume {
         cmd.args(["--resume", &r]);

@@ -54,3 +54,19 @@ describe("usage and cost", () => {
     expect(parseLine('{"type":"result","is_error":false}', "/p").usage).toBeUndefined();
   });
 });
+
+import streamFixture from "./real-claude-stream.fixture.jsonl?raw";
+describe("streaming (claude --include-partial-messages)", () => {
+  it("reads text deltas from a real capture and still ends with the full assistant message", () => {
+    const rs = streamFixture.trim().split("\n").map((l) => parseLine(l, "/p"));
+    const deltas = rs.map((r) => r.partial?.text).filter(Boolean) as string[];
+    expect(rs.some((r) => r.partial?.start)).toBe(true);
+    expect(deltas.length).toBeGreaterThan(1);
+    const final = rs.flatMap((r) => r.msgs).find((m) => m.kind === "text");
+    expect(final && "text" in final && final.text).toBe(deltas.join(""));   // the streamed pieces add up to the final text
+  });
+  it("partial events carry no message of their own", () => {
+    const r = parseLine('{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hi"}}}', "/p");
+    expect(r.partial).toEqual({ text: "hi" }); expect(r.msgs).toEqual([]);
+  });
+});

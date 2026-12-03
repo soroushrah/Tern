@@ -1,12 +1,12 @@
 // Parses `claude -p --output-format stream-json` lines into UI messages.
 export type Msg =
   | { kind: "user"; text: string }
-  | { kind: "text"; text: string }
+  | { kind: "text"; text: string; streaming?: boolean }
   | { kind: "tool"; id: string; name: string; summary: string; diff?: { del: string; add: string }; state: "run" | "done" | "err" }
   | { kind: "error"; text: string }
   | { kind: "checkpoint"; before: string; after: string; files: { path: string; code: string }[]; restored?: boolean; safety?: string };
 
-export interface ParseResult { cliId?: string; msgs: Msg[]; toolDone: { id: string; err: boolean }[]; touched: string[]; finished?: { error: boolean }; usage?: { cost: number; ms: number } }
+export interface ParseResult { cliId?: string; msgs: Msg[]; toolDone: { id: string; err: boolean }[]; touched: string[]; finished?: { error: boolean }; usage?: { cost: number; ms: number }; partial?: { start?: boolean; text?: string } }
 
 const rel = (p: string, root: string) => (p.startsWith(root + "/") ? p.slice(root.length + 1) : p);
 const firstLine = (s: string, n = 90) => (s.split("\n")[0] ?? "").slice(0, n);
@@ -40,6 +40,12 @@ export function parseLine(line: string, root: string): ParseResult {
         out.msgs.push({ kind: "tool", id: b.id, name: b.name, summary: s.summary, diff: s.diff, state: "run" });
       }
     }
+  }
+  if (j.type === "stream_event") { // partial output (claude --include-partial-messages): text as it is written
+    const e = j.event ?? {};
+    if (e.type === "content_block_start" && e.content_block?.type === "text") out.partial = { start: true };
+    else if (e.type === "content_block_delta" && e.delta?.type === "text_delta" && e.delta.text) out.partial = { text: String(e.delta.text) };
+    return out;
   }
   if (j.type === "user") {
     for (const b of j.message?.content ?? []) if (b.type === "tool_result") out.toolDone.push({ id: b.tool_use_id, err: !!b.is_error });

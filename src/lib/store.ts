@@ -112,6 +112,30 @@ export function applyTheme(s: Settings) {
 applyTheme(settings0);
 
 const pendingBefore = new Map<string, string>();
+// ---- streaming: text deltas are coalesced (~every 40 ms) so a fast stream does not re-render the whole app per token
+const deltas = new Map<string, string>(); let deltaTimer: ReturnType<typeof setTimeout> | undefined;
+function mapSession(sid: string, f: (x: Session) => Partial<Session>) {
+  useStore.setState((s) => ({ projects: s.projects.map((p) => (p.sessions.some((x) => x.id === sid) ? { ...p, sessions: p.sessions.map((x) => (x.id === sid ? { ...x, ...f(x) } : x)) } : p)) }));
+}
+function appendText(msgs: Msg[], text: string): Msg[] {
+  const last = msgs[msgs.length - 1];
+  if (last?.kind === "text" && last.streaming) return [...msgs.slice(0, -1), { ...last, text: last.text + text }];
+  return [...msgs, { kind: "text", text, streaming: true }];
+}
+function flushDeltas(sid?: string) {
+  for (const [id, t] of [...deltas]) { if (sid && id !== sid) continue; deltas.delete(id); mapSession(id, (x) => ({ msgs: appendText(x.msgs, t) })); }
+}
+function queueDelta(sid: string, t: string) { deltas.set(sid, (deltas.get(sid) ?? "") + t); if (!deltaTimer) deltaTimer = setTimeout(() => { deltaTimer = undefined; flushDeltas(); }, 40); }
+/** The complete assistant message replaces the streamed text it was built from (no duplicate bubble). */
+function mergeFinal(msgs: Msg[], add: Msg[]): Msg[] {
+  const out = [...msgs];
+  for (const m of add) {
+    if (m.kind === "text") { const i = out.findIndex((x) => x.kind === "text" && x.streaming); if (i >= 0) { out[i] = { kind: "text", text: m.text }; continue; } }
+    out.push(m);
+  }
+  return out;
+}
+const settled = (msgs: Msg[]): Msg[] => msgs.filter((m) => !(m.kind === "text" && m.streaming && !m.text)).map((m) => (m.kind === "text" && m.streaming ? { kind: "text", text: m.text } : m));
 function setRun(id: string, f: Partial<RunRec>) {
   useStore.setState((st) => (st.runs[id] ? { runs: { ...st.runs, [id]: { ...st.runs[id], ...f } } } : {}));
 }
@@ -555,13 +579,20 @@ export async function wireClaude() {
     if (!proj) return;
     const upd = (f: (x: Session) => Partial<Session>) =>
       useStore.setState((s) => ({ projects: s.projects.map((p) => (p.id !== proj.id ? p : { ...p, sessions: p.sessions.map((x) => (x.id === e.id ? { ...x, ...f(x) } : x)) })) }));
+    if (e.line && e.line.includes('"stream_event"')) { // partial output: show it as it arrives
+      const pr = parseLine(e.line, proj.root).partial;
+      if (pr?.start) { flushDeltas(e.id); mapSession(e.id, (x) => ({ msgs: x.msgs[x.msgs.length - 1]?.kind === "text" && (x.msgs[x.msgs.length - 1] as { streaming?: boolean }).streaming ? x.msgs : [...x.msgs, { kind: "text", text: "", streaming: true }] })); }
+      else if (pr?.text) queueDelta(e.id, pr.text);
+      return;
+    }
+    flushDeltas(e.id);
     if (e.stderr) upd((x) => ({ msgs: [...x.msgs, { kind: "error", text: e.stderr!.trim().slice(0, 400) }], status: "error" }));
     if (e.line) {
       const sess = proj.sessions.find((x) => x.id === e.id); const wt = !!sess?.wt;
       const r = parseLine(e.line, cwdOf(proj, sess));
       upd((x) => {
         const msgs = x.msgs.map((m) => (m.kind === "tool" && r.toolDone.some((d) => d.id === m.id) ? { ...m, state: (r.toolDone.find((d) => d.id === m.id)!.err ? "err" : "done") as "err" | "done" } : m));
-        return { cliId: r.cliId ?? x.cliId, msgs: [...msgs, ...r.msgs], ...(r.usage ? { cost: (x.cost ?? 0) + r.usage.cost, lastMs: r.usage.ms } : {}), status: r.finished ? (r.finished.error ? "error" : "done") : x.status };
+        return { cliId: r.cliId ?? x.cliId, msgs: r.finished ? settled(mergeFinal(msgs, r.msgs)) : mergeFinal(msgs, r.msgs), ...(r.usage ? { cost: (x.cost ?? 0) + r.usage.cost, lastMs: r.usage.ms } : {}), status: r.finished ? (r.finished.error ? "error" : "done") : x.status };
       });
       if (r.touched.length && !wt) { // a worktree session edits its own copy; the main checkout is untouched until you merge
         useStore.setState((s) => ({ projects: s.projects.map((p) => (p.id === proj.id ? { ...p, touched: [...new Set([...p.touched, ...r.touched])] } : p)) }));
@@ -570,7 +601,7 @@ export async function wireClaude() {
       }
     }
     if (e.done) {
-      upd((x) => ({ status: x.status === "working" ? "done" : x.status, unread: useStore.getState().activeId !== proj.id || proj.activeSession !== e.id }));
+      upd((x) => ({ msgs: settled(x.msgs), status: x.status === "working" ? "done" : x.status, unread: useStore.getState().activeId !== proj.id || proj.activeSession !== e.id }));
       const sess = proj.sessions.find((x) => x.id === e.id);
       const before = pendingBefore.get(e.id); pendingBefore.delete(e.id);
       if (before) void (async () => {

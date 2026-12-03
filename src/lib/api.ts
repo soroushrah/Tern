@@ -66,12 +66,21 @@ function demoDir(path: string): Entry[] {
 }
 function demoClaude(id: string, prompt: string) {
   const emit = (o: object) => mockListeners.forEach((l) => l({ id, line: JSON.stringify(o) }));
+  const ev = (event: object) => emit({ type: "stream_event", event });
+  const stream = (at: number, parts: string[]) => {
+    setTimeout(() => ev({ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } }), at);
+    parts.forEach((t, i) => setTimeout(() => ev({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: t } }), at + 80 * (i + 1)));
+  };
+  const first = `I'll look at that: "${prompt}".`;
   setTimeout(() => emit({ type: "system", subtype: "init", session_id: "demo-" + id }), 100);
-  setTimeout(() => emit({ type: "assistant", message: { content: [{ type: "text", text: `I'll look at that: "${prompt}".` }] } }), 400);
+  stream(300, [first.slice(0, 8), first.slice(8, 16), first.slice(16)]);
+  setTimeout(() => emit({ type: "assistant", message: { content: [{ type: "text", text: first }] } }), 650);
   setTimeout(() => emit({ type: "assistant", message: { content: [{ type: "tool_use", id: "t1", name: "Read", input: { file_path: `${DEMO_ROOT}/app/Services/CheckoutService.php` } }] } }), 800);
   setTimeout(() => emit({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: "t1", content: "ok" }] } }), 1000);
-  setTimeout(() => emit({ type: "assistant", message: { content: [{ type: "text", text: "Done. This is a demo reply from the in-browser mock." }] } }), 1300);
-  setTimeout(() => { emit({ type: "result", subtype: "success", is_error: false }); mockListeners.forEach((l) => l({ id, done: true, code: 0 })); }, 1500);
+  const last = "Done. This is a demo reply from the in-browser mock.";
+  stream(1050, [last.slice(0, 12), last.slice(12, 30), last.slice(30)]);
+  setTimeout(() => emit({ type: "assistant", message: { content: [{ type: "text", text: last }] } }), 1400);
+  setTimeout(() => { emit({ type: "result", subtype: "success", is_error: false }); mockListeners.forEach((l) => l({ id, done: true, code: 0 })); }, 1600);
 }
 
 export interface Wt { path: string; branch: string; base: string; base_sha: string }

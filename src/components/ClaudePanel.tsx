@@ -59,10 +59,10 @@ function Para({ text }: { text: string }) {
   if (lines.every((l) => /^\s*\d+[.)]\s+/.test(l))) return <ol>{lines.map((l, i) => <li key={i}>{inline(l.replace(/^\s*\d+[.)]\s+/, ""))}</li>)}</ol>;
   return <p>{lines.map((l, i) => <span key={i}>{i > 0 && <br />}{inline(l)}</span>)}</p>;
 }
-function Rich({ text }: { text: string }) {
+function Rich({ text, streaming }: { text: string; streaming?: boolean }) {
   const blocks = text.split(/```/);
   return (
-    <div className="ai">
+    <div className={"ai" + (streaming ? " streaming" : "")}>
       {blocks.map((b, i) =>
         i % 2 ? <pre key={i}>{b.replace(/^\w*\n/, "")}</pre> : b.split(/\n{2,}/).map((para, j) => <Para key={`${i}-${j}`} text={para} />))}
     </div>
@@ -138,7 +138,8 @@ function SessionPane({ p, s, index, multi, focused }: { p: Project; s?: Session;
   const text = drafts[draftKey] ?? "";
   const setText = (v: string) => setDraft(draftKey, v);
   const end = useRef<HTMLDivElement>(null);
-  useEffect(() => { end.current?.scrollIntoView({ block: "end" }); }, [s?.msgs.length, s?.status]);
+  const lastLen = (() => { const m = s?.msgs[s.msgs.length - 1]; return m?.kind === "text" ? m.text.length : 0; })();
+  useEffect(() => { end.current?.scrollIntoView({ block: "end" }); }, [s?.msgs.length, s?.status, lastLen]);
   const changed = Object.keys(p.git).length;
   const MODES = ["acceptEdits", "plan", "bypassPermissions"];
   const MODE_LABEL: Record<string, string> = { acceptEdits: "Auto-edit", plan: "Plan", bypassPermissions: "Full access" };
@@ -190,7 +191,7 @@ function SessionPane({ p, s, index, multi, focused }: { p: Project; s?: Session;
         setTimeout(() => { const t = selectedText(el); if (t) copyText(t).then((ok) => ok && flash("Copied")); }, 0);
       }}>
         {!s && <div className="empty"><div><div className="big">Claude</div><div>Start a session. Each session is its own Claude Code process in <b>{p.name}</b>.</div><button className="primary" onClick={() => newSession()}>New session</button></div></div>}
-        {s?.msgs.map((m, i) => m.kind === "user" ? <div key={i} className="user">{m.text}</div> : m.kind === "text" ? <Rich key={i} text={m.text} /> : m.kind === "tool" ? <Tool key={i} m={m} /> : m.kind === "checkpoint" ? <Checkpoint key={i} m={m} onFiles={() => setDiff({ title: "This turn", a: m.before, b: m.after, files: m.files })} onRestore={() => s && restoreCheckpoint(s.id, i)} /> : <div key={i} className="err">{m.text}</div>)}
+        {s?.msgs.map((m, i) => m.kind === "user" ? <div key={i} className="user">{m.text}</div> : m.kind === "text" ? <Rich key={i} text={m.text} streaming={m.streaming} /> : m.kind === "tool" ? <Tool key={i} m={m} /> : m.kind === "checkpoint" ? <Checkpoint key={i} m={m} onFiles={() => setDiff({ title: "This turn", a: m.before, b: m.after, files: m.files })} onRestore={() => s && restoreCheckpoint(s.id, i)} /> : <div key={i} className="err">{m.text}</div>)}
         {s?.status === "working" && <div className="thinking"><span className="spin" /> Working…</div>}
         <div ref={end} />
       </div>
