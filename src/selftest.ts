@@ -1,0 +1,59 @@
+import { invoke } from "@tauri-apps/api/core";
+import { api, inTauri } from "./lib/api";
+import { useStore, docs, wireClaude } from "./lib/store";
+import { useLsp, statusKey } from "./lib/lsp";
+
+type R = { name: string; ok: boolean; detail?: string };
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+async function until(f: () => boolean | Promise<boolean>, ms: number) { const t = Date.now(); while (Date.now() - t < ms) { if (await f()) return true; await sleep(150); } return false; }
+
+/** Runs inside the real native window (real WKWebView + real Rust backend) when TERN_SELFTEST is set. */
+export async function maybeSelfTest() {
+  if (!inTauri) return;
+  const root = await invoke<string | null>("selftest_config");
+  if (!root) return;
+  const out: R[] = [];
+  const t = async (name: string, f: () => Promise<boolean | string>) => {
+    try { const r = await f(); out.push({ name, ok: r === true || (typeof r === "string" && r.startsWith("ok")), detail: typeof r === "string" ? r : undefined }); }
+    catch (e) { out.push({ name, ok: false, detail: String(e) }); }
+  };
+  const st = () => useStore.getState();
+  const proj = () => st().projects.find((p) => p.root === root)!;
+  await wireClaude();
+
+  await t("open project (real fs + git)", async () => { await st().addProject(root); await sleep(500); const p = proj(); return !!p && (p.dirs[root]?.length ?? 0) > 0 && p.branch ? `ok branch=${p.branch} entries=${p.dirs[root].length}` : `no tree/branch: ${JSON.stringify(p?.branch)}`; });
+  await t("git status sees the modified file", async () => { await st().refreshGit(); return Object.values(proj().git).includes("M") ? "ok " + JSON.stringify(proj().git) : "git=" + JSON.stringify(proj().git); });
+  await t("file search + symbol index + text search", async () => {
+    const f = await api.searchFiles(root); const s = await api.indexSymbols(root); const x = await api.searchText(root, "payment");
+    return f.length >= 2 && s.some((y) => y.name === "CheckoutService") && x.length > 0 ? `ok files=${f.length} symbols=${s.length} hits=${x.length}` : `files=${f.length} sym=${s.length} hits=${x.length}`;
+  });
+  await t("open PHP file builds an editor state", async () => { await st().openFile(`${root}/app/Services/CheckoutService.php`); return docs.has(`${root}/app/Services/CheckoutService.php`) && proj().active?.endsWith("CheckoutService.php") ? "ok" : "not opened"; });
+  await t("real JetBrains keymap loaded (⌘N class, ⌘⇧N file, ⌃⇧F find in files)", async () => { await st().loadKeymap(); const k = st().keymap.find((a) => a.id === "GotoClass")?.keys; const n = st().keymapSource; return n.includes("PhpStorm") && k?.includes("meta+n") && st().keymap.find((a) => a.id === "GotoFile")?.keys.includes("meta+shift+n") && st().keymap.find((a) => a.id === "FindInPath")?.keys.includes("ctrl+shift+f") ? `ok ${n}; GotoClass=${k}` : `source=${n} GotoClass=${k}`; });
+  await t("PHP language server (Intelephense) starts for the file", async () => {
+    const key = statusKey(root, "php");
+    const ok = await until(() => useLsp.getState()[key]?.state === "running", 30000);
+    return ok ? "ok running" : "state=" + JSON.stringify(useLsp.getState()[key]);
+  });
+  await t("terminal runs a real shell in the project", async () => {
+    let seen = ""; const un = await api.onTerm((e) => { if (e.id === "selftest" && e.data) seen += atob(e.data); });
+    await api.termOpen("selftest", root, 80, 24); await sleep(800); await api.termWrite("selftest", "echo native-$((6*7))\n");
+    const ok = await until(() => seen.includes("native-42"), 8000); un(); await api.termClose("selftest");
+    return ok ? "ok" : "output: " + seen.slice(-120);
+  });
+  await t("default formatters resolve (PHP Pint, JS Prettier, Python ruff, Rust rustfmt)", async () => {
+    const got: Record<string, string | null> = {};
+    for (const f of ["app/Services/CheckoutService.php", "a.js", "a.py", "a.rs"]) got[f.split(".").pop()!] = await api.formatterName(root, `${root}/${f}`);
+    const missing = Object.entries(got).filter(([, v]) => !v).map(([k]) => k);
+    if (missing.length) throw new Error("no formatter for " + missing.join(", "));
+    return "ok " + JSON.stringify(got);
+  });
+  await t("real Claude session answers through the real CLI", async () => {
+    const sid = st().newSession();
+    await st().send("Reply with exactly the single word: pong");
+    const ok = await until(() => { const s = proj().sessions.find((x) => x.id === sid); return !!s && (s.status === "done" || s.status === "error"); }, 90000);
+    const s = proj().sessions.find((x) => x.id === sid)!;
+    const text = s.msgs.filter((m) => m.kind === "text").map((m) => (m as { text: string }).text).join(" ");
+    return ok && s.status === "done" && /pong/i.test(text) ? `ok reply="${text.slice(0, 40)}" cliId=${s.cliId?.slice(0, 8)}` : `status=${s.status} msgs=${JSON.stringify(s.msgs).slice(0, 300)}`;
+  });
+  await invoke("selftest_report", { report: JSON.stringify(out, null, 2) });
+}

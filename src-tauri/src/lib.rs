@@ -1,0 +1,515 @@
+use serde::Serialize;
+use std::{
+    collections::HashMap,
+    fs,
+    io::{BufRead, BufReader},
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    sync::Mutex,
+};
+pub mod extras;
+pub mod run;
+pub mod agents;
+use tauri::{AppHandle, Emitter, State};
+
+const MAX_FILE_BYTES: u64 = 5 * 1024 * 1024;
+
+#[derive(Serialize, Debug, PartialEq)]
+pub struct Entry {
+    name: String,
+    path: String,
+    is_dir: bool,
+}
+
+#[derive(Serialize, Debug, PartialEq)]
+pub struct GitEntry {
+    path: String,
+    code: String,
+}
+
+fn is_hidden_entry(name: &str) -> bool {
+    name == ".git" || name == ".DS_Store"
+}
+
+pub fn list_dir_impl(path: &Path) -> Result<Vec<Entry>, String> {
+    let mut out = Vec::new();
+    for e in fs::read_dir(path).map_err(|e| e.to_string())? {
+        let e = e.map_err(|e| e.to_string())?;
+        let name = e.file_name().to_string_lossy().to_string();
+        if is_hidden_entry(&name) {
+            continue;
+        }
+        let is_dir = e.file_type().map(|t| t.is_dir()).unwrap_or(false);
+        out.push(Entry { name, path: e.path().to_string_lossy().to_string(), is_dir });
+    }
+    out.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then(a.name.to_lowercase().cmp(&b.name.to_lowercase())));
+    Ok(out)
+}
+
+#[tauri::command]
+fn list_dir(path: String) -> Result<Vec<Entry>, String> {
+    list_dir_impl(Path::new(&path))
+}
+
+pub fn read_file_impl(path: &Path) -> Result<String, String> {
+    let meta = fs::metadata(path).map_err(|e| e.to_string())?;
+    if meta.len() > MAX_FILE_BYTES {
+        return Err("File is larger than 5 MB".into());
+    }
+    let bytes = fs::read(path).map_err(|e| e.to_string())?;
+    String::from_utf8(bytes).map_err(|_| "Binary or non-UTF-8 file".into())
+}
+
+#[tauri::command]
+fn read_file(path: String) -> Result<String, String> {
+    read_file_impl(Path::new(&path))
+}
+
+#[tauri::command]
+fn write_file(path: String, content: String) -> Result<(), String> {
+    fs::write(path, content).map_err(|e| e.to_string())
+}
+
+/// Parses `git status --porcelain=v1 -z` output.
+pub fn parse_porcelain(root: &Path, raw: &str) -> Vec<GitEntry> {
+    let mut out = Vec::new();
+    let mut parts = raw.split('\0').filter(|s| !s.is_empty());
+    while let Some(p) = parts.next() {
+        if p.len() < 4 {
+            continue;
+        }
+        let (xy, path) = (&p[..2], &p[3..]);
+        let x = xy.chars().next().unwrap_or(' ');
+        let y = xy.chars().nth(1).unwrap_or(' ');
+        if x == 'R' || x == 'C' {
+            parts.next(); // original path of a rename
+        }
+        let code = if xy == "??" {
+            "?"
+        } else if x == 'A' || y == 'A' {
+            "A"
+        } else if x == 'D' || y == 'D' {
+            "D"
+        } else if x == 'R' {
+            "R"
+        } else {
+            "M"
+        };
+        out.push(GitEntry { path: root.join(path).to_string_lossy().to_string(), code: code.into() });
+    }
+    out
+}
+
+fn git(root: &str, args: &[&str]) -> Result<String, String> {
+    let o = Command::new("git").arg("-C").arg(root).args(args).output().map_err(|e| e.to_string())?;
+    if o.status.success() {
+        Ok(String::from_utf8_lossy(&o.stdout).to_string())
+    } else {
+        Err(String::from_utf8_lossy(&o.stderr).to_string())
+    }
+}
+
+#[tauri::command]
+fn git_status(root: String) -> Vec<GitEntry> {
+    match git(&root, &["status", "--porcelain=v1", "-z", "-uall"]) {
+        Ok(raw) => {
+            let top = git(&root, &["rev-parse", "--show-toplevel"]).unwrap_or_default();
+            let base = if top.trim().is_empty() { PathBuf::from(&root) } else { PathBuf::from(top.trim()) };
+            parse_porcelain(&base, &raw)
+        }
+        Err(_) => vec![],
+    }
+}
+
+#[tauri::command]
+fn git_branch(root: String) -> Option<String> {
+    git(&root, &["rev-parse", "--abbrev-ref", "HEAD"]).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
+
+/// Content of a file at HEAD ("" when the file is new).
+#[tauri::command]
+fn git_show_head(root: String, path: String) -> String {
+    let top = git(&root, &["rev-parse", "--show-toplevel"]).unwrap_or_default();
+    let rel = Path::new(&path).strip_prefix(top.trim()).map(|p| p.to_string_lossy().to_string()).unwrap_or(path);
+    git(&root, &["show", &format!("HEAD:{rel}")]).unwrap_or_default()
+}
+
+#[tauri::command]
+fn git_restore(root: String, path: String) -> Result<(), String> {
+    git(&root, &["checkout", "--", &path]).map(|_| ())
+}
+
+#[tauri::command]
+fn git_add(root: String, path: String) -> Result<(), String> {
+    git(&root, &["add", "--", &path]).map(|_| ())
+}
+
+#[tauri::command]
+fn git_commit(root: String, message: String) -> Result<String, String> {
+    git(&root, &["add", "-A"])?;
+    git(&root, &["commit", "-m", &message])
+}
+
+#[tauri::command]
+async fn search_files(root: String, limit: Option<usize>, include_ignored: Option<bool>) -> Vec<String> {
+    let limit = limit.unwrap_or(200_000);
+    let mut out = Vec::new();
+    for e in extras::walk(&root, include_ignored.unwrap_or(false)) {
+        if e.file_type().map(|t| t.is_file()).unwrap_or(false) {
+            out.push(e.path().to_string_lossy().to_string());
+            if out.len() >= limit {
+                break;
+            }
+        }
+    }
+    out
+}
+
+// ---------- Claude sessions: one `claude -p` process per turn, streamed as JSON lines.
+
+#[derive(Default)]
+pub struct Sessions(Mutex<HashMap<String, u32>>);
+
+fn claude_bin() -> String {
+    if let Ok(b) = std::env::var("TERN_CLAUDE_BIN") {
+        return b;
+    }
+    let home = std::env::var("HOME").unwrap_or_default();
+    for c in [format!("{home}/.local/bin/claude"), "/opt/homebrew/bin/claude".into(), "/usr/local/bin/claude".into()] {
+        if Path::new(&c).exists() {
+            return c;
+        }
+    }
+    if let Ok(o) = Command::new("/bin/zsh").args(["-lc", "command -v claude"]).output() {
+        let p = String::from_utf8_lossy(&o.stdout).trim().to_string();
+        if !p.is_empty() {
+            return p;
+        }
+    }
+    "claude".into()
+}
+
+#[tauri::command]
+fn claude_send<R: tauri::Runtime>(
+    app: AppHandle<R>,
+    state: State<Sessions>,
+    id: String,
+    cwd: String,
+    prompt: String,
+    resume: Option<String>,
+    mode: Option<String>,
+) -> Result<(), String> {
+    let mut cmd = Command::new(claude_bin());
+    cmd.args(["-p", &prompt, "--output-format", "stream-json", "--verbose", "--permission-mode"])
+        .arg(mode.unwrap_or_else(|| "acceptEdits".into()));
+    if let Some(r) = resume {
+        cmd.args(["--resume", &r]);
+    }
+    let path = format!("{}:/opt/homebrew/bin:/usr/local/bin", std::env::var("PATH").unwrap_or_default());
+    let mut child = cmd
+        .current_dir(&cwd)
+        .env("PATH", path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("Could not start claude: {e}"))?;
+    state.0.lock().unwrap().insert(id.clone(), child.id());
+    let stdout = child.stdout.take().unwrap();
+    let stderr = child.stderr.take().unwrap();
+    let a2 = app.clone();
+    let id2 = id.clone();
+    std::thread::spawn(move || {
+        let mut err = String::new();
+        for l in BufReader::new(stderr).lines().flatten() {
+            err.push_str(&l);
+            err.push('\n');
+        }
+        if !err.trim().is_empty() {
+            let _ = a2.emit("claude", serde_json::json!({"id": id2, "stderr": err}));
+        }
+    });
+    std::thread::spawn(move || {
+        for l in BufReader::new(stdout).lines().flatten() {
+            let _ = app.emit("claude", serde_json::json!({"id": id, "line": l}));
+        }
+        let code = child.wait().ok().and_then(|s| s.code()).unwrap_or(-1);
+        let _ = app.emit("claude", serde_json::json!({"id": id, "done": true, "code": code}));
+    });
+    Ok(())
+}
+
+#[tauri::command]
+fn claude_stop(state: State<Sessions>, id: String) {
+    if let Some(pid) = state.0.lock().unwrap().remove(&id) {
+        let _ = Command::new("kill").arg(pid.to_string()).status();
+    }
+}
+
+/// Self-test hooks: `TERN_SELFTEST=<project dir>` makes the UI run its own end-to-end checks and write a JSON report.
+#[tauri::command]
+fn selftest_config() -> Option<String> {
+    std::env::var("TERN_SELFTEST").ok()
+}
+
+#[tauri::command]
+fn selftest_report(app: AppHandle, report: String) -> Result<(), String> {
+    if let Ok(out) = std::env::var("TERN_SELFTEST_OUT") {
+        fs::write(out, report).map_err(|e| e.to_string())?;
+    }
+    app.exit(0);
+    Ok(())
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_dialog::init())
+        .setup(|app| {
+            use tauri::menu::{MenuBuilder, MenuItemBuilder, PredefinedMenuItem, SubmenuBuilder};
+            // No accelerators on Tern's own items: the JetBrains keymap decides shortcuts, the menu only makes things discoverable.
+            let item = |id: &str, title: &str| MenuItemBuilder::with_id(id, title).build(app);
+            let app_menu = SubmenuBuilder::new(app, "Tern")
+                .about(None).separator().item(&item("settings", "Settings…")?).separator()
+                .services().separator().hide().hide_others().show_all().separator().quit().build()?;
+            let file = SubmenuBuilder::new(app, "File")
+                .item(&item("open_project", "Open Project…")?)
+                .item(&item("switch_project", "Switch Project…")?)
+                .item(&item("close_project", "Close Project")?)
+                .separator()
+                .item(&item("save_all", "Save All")?)
+                .item(&item("find_in_files", "Find in Files…")?)
+                .build()?;
+            let edit = SubmenuBuilder::new(app, "Edit")
+                .undo().redo().separator().cut().copy().paste().select_all().build()?;
+            let claude = SubmenuBuilder::new(app, "Claude")
+                .item(&item("new_session", "New Session")?)
+                .item(&item("new_worktree_session", "New Session in Worktree")?)
+                .item(&item("toggle_claude", "Show/Hide Claude")?)
+                .separator()
+                .item(&item("run", "Run Tasks…")?)
+                .build()?;
+            let view = SubmenuBuilder::new(app, "View").fullscreen().build()?;
+            let window = SubmenuBuilder::new(app, "Window").minimize().maximize().build()?;
+            let _ = PredefinedMenuItem::separator(app)?;
+            let menu = MenuBuilder::new(app).items(&[&app_menu, &file, &edit, &claude, &view, &window]).build()?;
+            app.set_menu(menu)?;
+            Ok(())
+        })
+        .on_menu_event(|app, ev| {
+            let _ = app.emit("menu", ev.id().0.clone());
+        })
+        .manage(Sessions::default())
+        .manage(extras::Lsp::default())
+        .manage(extras::Terms::default())
+        .invoke_handler(tauri::generate_handler![
+            list_dir, read_file, write_file, git_status, git_branch, git_show_head, git_restore, git_add, git_commit, search_files,
+            claude_send, claude_stop, selftest_config, selftest_report,
+            extras::lsp_start, extras::lsp_send, extras::lsp_stop, extras::lsp_available, extras::lsp_install, extras::lsp_init_options,
+            extras::term_open, extras::term_write, extras::term_resize, extras::term_close,
+            extras::search_text, extras::index_symbols, extras::format_file, extras::formatter_name, extras::jetbrains_keymap, extras::claude_slash, extras::claude_history, extras::claude_transcript, run::project_info, run::toolchain, run::task_environment, run::sys_memory, run::notify, agents::wt_create, agents::wt_remove, agents::wt_merge, agents::checkpoint_create, agents::checkpoint_files, agents::checkpoint_restore, agents::git_show_rev
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running tauri application");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmp(name: &str) -> PathBuf {
+        let p = std::env::temp_dir().join(format!("tern-test-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&p);
+        fs::create_dir_all(&p).unwrap();
+        p
+    }
+
+    #[test]
+    fn list_dir_sorts_dirs_first_and_hides_git() {
+        let d = tmp("list");
+        fs::create_dir(d.join(".git")).unwrap();
+        fs::create_dir(d.join("src")).unwrap();
+        fs::write(d.join("b.txt"), "x").unwrap();
+        fs::write(d.join("A.txt"), "x").unwrap();
+        let names: Vec<_> = list_dir_impl(&d).unwrap().into_iter().map(|e| e.name).collect();
+        assert_eq!(names, vec!["src", "A.txt", "b.txt"]);
+    }
+
+    #[test]
+    fn read_file_rejects_binary_and_reads_text() {
+        let d = tmp("read");
+        fs::write(d.join("a.php"), "<?php echo 1;").unwrap();
+        fs::write(d.join("bin"), [0xff, 0xfe, 0x00, 0x80]).unwrap();
+        assert_eq!(read_file_impl(&d.join("a.php")).unwrap(), "<?php echo 1;");
+        assert!(read_file_impl(&d.join("bin")).is_err());
+    }
+
+    #[test]
+    fn porcelain_parses_codes_and_renames() {
+        let raw = " M app/A.php\0?? new.txt\0A  b.php\0R  new_name.php\0old_name.php\0 D gone.php\0";
+        let got = parse_porcelain(Path::new("/r"), raw);
+        let codes: Vec<_> = got.iter().map(|g| (g.path.as_str(), g.code.as_str())).collect();
+        assert_eq!(
+            codes,
+            vec![("/r/app/A.php", "M"), ("/r/new.txt", "?"), ("/r/b.php", "A"), ("/r/new_name.php", "R"), ("/r/gone.php", "D")]
+        );
+    }
+
+    #[test]
+    fn search_files_respects_gitignore() {
+        let d = tmp("search");
+        Command::new("git").arg("-C").arg(&d).arg("init").output().unwrap();
+        fs::write(d.join(".gitignore"), "vendor/\n").unwrap();
+        fs::create_dir(d.join("vendor")).unwrap();
+        fs::write(d.join("vendor/x.php"), "").unwrap();
+        fs::write(d.join("app.php"), "").unwrap();
+        let files = tauri::async_runtime::block_on(search_files(d.to_string_lossy().to_string(), None, None));
+        assert!(files.iter().any(|f| f.ends_with("app.php")));
+        assert!(!files.iter().any(|f| f.contains("vendor")));
+    }
+
+    // ---- integration tests (mock Tauri runtime + real processes)
+    use std::io::Write;
+    use std::sync::{Arc, Mutex as StdMutex};
+    use tauri::{Listener, Manager};
+
+    fn collect(app: &tauri::App<tauri::test::MockRuntime>, ev: &str) -> Arc<StdMutex<Vec<String>>> {
+        let got = Arc::new(StdMutex::new(Vec::new()));
+        let g = got.clone();
+        app.handle().listen(ev, move |e| g.lock().unwrap().push(e.payload().to_string()));
+        got
+    }
+    fn wait_for(got: &Arc<StdMutex<Vec<String>>>, pred: impl Fn(&str) -> bool, secs: u64) -> bool {
+        for _ in 0..secs * 20 {
+            if got.lock().unwrap().iter().any(|s| pred(s)) {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        false
+    }
+
+    // Both claude tests mutate TERN_CLAUDE_BIN; serialize them so parallel test threads can't clobber each other.
+    static ENV_LOCK: StdMutex<()> = StdMutex::new(());
+
+    #[test]
+    fn claude_send_streams_lines_and_done_from_a_cli_process() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let d = tmp("claude");
+        let script = d.join("fake-claude");
+        fs::write(&script, "#!/bin/sh\necho \"{\\\"type\\\":\\\"system\\\",\\\"session_id\\\":\\\"S1\\\"}\"\necho \"ARGS $*\" 1>&2\necho \"{\\\"type\\\":\\\"result\\\",\\\"is_error\\\":false}\"\n").unwrap();
+        Command::new("chmod").arg("+x").arg(&script).status().unwrap();
+        unsafe { std::env::set_var("TERN_CLAUDE_BIN", &script) };
+        let app = tauri::test::mock_app();
+        app.manage(Sessions::default());
+        let got = collect(&app, "claude");
+        claude_send(app.handle().clone(), app.state::<Sessions>(), "sid1".into(), d.to_string_lossy().to_string(), "hello there".into(), Some("RESUME-ID".into()), Some("plan".into())).unwrap();
+        assert!(wait_for(&got, |s| s.contains("\"done\":true"), 10), "no done event: {:?}", got.lock().unwrap());
+        let all = got.lock().unwrap().join("\n");
+        assert!(all.contains("S1"), "stdout line missing: {all}");
+        assert!(all.contains("--resume RESUME-ID") && all.contains("--permission-mode plan") && all.contains("hello there"), "args wrong: {all}");
+        assert!(all.contains("\"id\":\"sid1\""));
+    }
+
+    /// Installs missing formatters on first use, then formats a deliberately ugly file in each language.
+    #[test]
+    #[ignore]
+    fn real_formatters_format_messy_files() {
+        let d = tmp("fmt");
+        fs::write(d.join("Cargo.toml"), "[package]\nname=\"x\"\nedition=\"2021\"\n").unwrap();
+        let cases = [
+            ("a.php", "<?php\nfunction  a( $x ){return   $x+1;}\n", "function a($x)"),
+            ("a.js", "const   a = {b:1,\n c:2}\nfunction f( ){return  a}\n", "function f() {"),
+            ("a.py", "def f( x ):\n    return   x+1\n", "def f(x):"),
+            ("a.rs", "fn   main( ){let   x=1;println!(\"{}\",x);}\n", "fn main() {"),
+        ];
+        for (name, src, want) in cases {
+            let p = d.join(name);
+            fs::write(&p, src).unwrap();
+            let r = tauri::async_runtime::block_on(extras::format_file(d.to_string_lossy().to_string(), p.to_string_lossy().to_string()));
+            let out = fs::read_to_string(&p).unwrap();
+            assert!(r.is_ok() && out.contains(want), "{name}: {r:?}\n{out}");
+            println!("{name}: {} ok", r.unwrap());
+        }
+    }
+
+    #[test]
+    fn task_command_runs_with_env_and_reports_its_exit_code() {
+        let app = tauri::test::mock_app();
+        app.manage(extras::Terms::default());
+        let got = collect(&app, "term");
+        extras::term_open(app.handle().clone(), app.state::<extras::Terms>(), "task1".into(), "/tmp".into(), 80, 24,
+            Some("echo JH=$JAVA_HOME; exit 3".into()), Some(vec![("JAVA_HOME".into(), "/my/jdk".into())])).unwrap();
+        assert!(wait_for(&got, |s| s.contains("\"exit\":true"), 15), "no exit event: {:?}", got.lock().unwrap());
+        let all = got.lock().unwrap().join("\n");
+        assert!(all.contains("\"code\":3"), "exit code missing: {all}");
+        let out: String = got.lock().unwrap().iter().filter_map(|s| serde_json::from_str::<serde_json::Value>(s).ok()).filter_map(|j| j["data"].as_str().map(String::from))
+            .filter_map(|b| { use base64::Engine; base64::engine::general_purpose::STANDARD.decode(b).ok() }).map(|b| String::from_utf8_lossy(&b).to_string()).collect();
+        assert!(out.contains("JH=/my/jdk"), "env not applied: {out}");
+    }
+
+    #[test]
+    fn claude_send_reports_missing_binary() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let app = tauri::test::mock_app();
+        app.manage(Sessions::default());
+        unsafe { std::env::set_var("TERN_CLAUDE_BIN", "/nonexistent/claude-xyz") };
+        let r = claude_send(app.handle().clone(), app.state::<Sessions>(), "x".into(), "/tmp".into(), "hi".into(), None, None);
+        assert!(r.unwrap_err().contains("Could not start claude"));
+        unsafe { std::env::remove_var("TERN_CLAUDE_BIN") };
+    }
+
+    #[test]
+    fn terminal_runs_a_real_shell_and_echoes_output() {
+        use base64::Engine;
+        let app = tauri::test::mock_app();
+        app.manage(extras::Terms::default());
+        let got = collect(&app, "term");
+        extras::term_open(app.handle().clone(), app.state::<extras::Terms>(), "t1".into(), "/tmp".into(), 80, 24, None, None).unwrap();
+        extras::term_write(app.state::<extras::Terms>(), "t1".into(), "echo tern-pty-$((40+2))\n".into()).unwrap();
+        let ok = wait_for(&got, |s| {
+            serde_json::from_str::<serde_json::Value>(s).ok().and_then(|v| v["data"].as_str().map(|d| base64::engine::general_purpose::STANDARD.decode(d).unwrap_or_default()))
+                .map(|b| String::from_utf8_lossy(&b).contains("tern-pty-42")).unwrap_or(false)
+        }, 10);
+        extras::term_close(app.state::<extras::Terms>(), "t1".into());
+        assert!(ok, "shell output never arrived");
+    }
+
+    /// Sends a real LSP `initialize` through our framing to an installed language server.
+    fn lsp_initialize(lang: &str, root: &Path) -> Option<String> {
+        let (bin, args) = extras::server_for(lang, root.to_str().unwrap()).ok()?;
+        let mut child = Command::new(bin).args(args).current_dir(root).env("PATH", extras::full_path())
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
+        let init = serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"processId":null,"rootUri":format!("file://{}", root.display()),"capabilities":{},"initializationOptions":extras::init_options(lang, root.to_str().unwrap())}}).to_string();
+        child.stdin.as_mut()?.write_all(&extras::frame(&init)).ok()?;
+        let mut r = BufReader::new(child.stdout.take()?);
+        // servers may send notifications (logMessage…) before the response to request id 1
+        let mut resp = None;
+        for _ in 0..20 {
+            let m = extras::read_message(&mut r)?;
+            if serde_json::from_str::<serde_json::Value>(&m).ok()?["id"] == 1 {
+                resp = Some(m);
+                break;
+            }
+        }
+        let _ = child.kill();
+        resp
+    }
+    #[test]
+    fn real_language_servers_answer_initialize() {
+        let d = tmp("lsp");
+        fs::write(d.join("Cargo.toml"), "[package]\nname=\"x\"\nversion=\"0.1.0\"\nedition=\"2021\"\n").unwrap();
+        let mut tested = vec![];
+        for lang in ["ts", "php", "py", "rs"] {
+            if extras::server_for(lang, d.to_str().unwrap()).is_err() {
+                continue;
+            }
+            let r = lsp_initialize(lang, &d).unwrap_or_else(|| panic!("{lang}: no initialize response"));
+            assert!(r.contains("capabilities"), "{lang}: {r}");
+            tested.push(lang);
+        }
+        eprintln!("LSP servers verified: {tested:?}");
+        assert!(!tested.is_empty(), "no language server installed to test");
+    }
+}

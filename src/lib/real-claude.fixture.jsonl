@@ -1,0 +1,3 @@
+{"type": "system", "subtype": "init", "session_id": "b288fb4d-8ff3-4a5d-a3b8-312d0d41a141"}
+{"type": "assistant", "message": {"content": [{"type": "text", "text": "pong"}]}}
+{"type": "result", "subtype": "success", "is_error": false, "result": "pong", "session_id": "b288fb4d-8ff3-4a5d-a3b8-312d0d41a141"}

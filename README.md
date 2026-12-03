@@ -1,0 +1,41 @@
+# Tern
+
+A light desktop IDE (Tauri + React + CodeMirror) with your JetBrains keymap and Claude Code built in.
+
+## Run
+- App: `open src-tauri/target/release/bundle/macos/Tern.app`
+- Dev: `npm install && npm run tauri dev`
+- Build the app: `npm run tauri build -- --bundles app`
+
+## What it does
+- Several projects open at once (title-bar tabs). Idle projects stop their language servers after 10 minutes.
+- Editor with syntax colours for PHP, Blade, TS/TSX/JS, Python, Rust, JSON, Markdown, YAML, SQL, CSS, HTML.
+- Language servers (autocomplete, errors, hover, go to definition/implementation, usages, rename, signature help):
+  Intelephense, TypeScript, Pyright, rust-analyzer. Installed into `~/.tern/servers` (Settings → Language servers → Install).
+- Your JetBrains keymap is read from PhpStorm at start-up (active keymap + its parents, from the IDE's own files).
+  Double Shift opens Search Everywhere: Files, Classes, Symbols, Actions, Text, Recent.
+- Reformat (`ReformatCode`) runs Pint, Prettier, ruff/black or rustfmt found in the project. Optional "reformat on save".
+- Claude Code: each session is its own `claude -p` process; sessions keep running in the background. Modes: Auto-edit, Plan, Full access.
+- Review Claude's changes in a side-by-side diff with per-hunk revert, stage and commit.
+- Integrated terminal (real PTY), resizable panels, dark/light theme, tabs restored after restart.
+
+## Run, build, Vue, Capacitor
+- **▶ / ⌃R** lists every `package.json` script (any package manager), plus Capacitor tasks: sync, build APK/AAB, run, open in Xcode / Android Studio, and build both platforms.
+- Builds are headless (`gradlew`, `xcodebuild`), so Android Studio and Xcode don't need to be open. On Macs under 12 GB they use low-RAM Gradle flags and heavy builds queue one at a time; override in Settings.
+- Missing tools (JDK, Android SDK, Xcode, CocoaPods) are detected per Mac and shown with the fix.
+- Vue: `.vue` highlighting, Prettier formatting, components found with ⌘N. No Vue language server yet.
+- Agent features: ⌘⌥K sends the selection to Claude as `@file#Lx-y`, per-session cost line, notification when Claude finishes in the background.
+
+## Agent workspace
+- **Panes:** 1, 2 (side by side or stacked), 3 (two on top, one below) or 4 Claude sessions at once. Drag a pane by its ⠿ handle onto another to swap them.
+- **Worktree sessions (⎇, ⌘⌥W):** the agent works in its own git worktree (`~/.tern/worktrees`), so parallel sessions never touch each other or your checkout. Review & merge shows the diff and merges the branch back; Discard throws it away. `node_modules`, `vendor` and `.env` are linked in.
+- **Checkpoints:** every turn that changes files leaves a checkpoint row with the exact diff and a Restore button (undoable).
+- **Ask Claude:** highlight text in the editor, terminal or chat and click Ask Claude. A failed Run task has "Ask Claude to fix", which sends the command and its output.
+- ⌥-click a tab's × to close the other tabs. File menu: Open Project…, Switch Project…, Close Project.
+
+## Test
+- `npm test` – frontend unit tests (keymap, fuzzy search, Claude stream parser, theme, real LSP server integration)
+- `npm run test:rust` – backend tests (files, git, search, formatters, keymap chain, PTY terminal, `claude_send`, real language servers)
+- `npm run test:e2e` – browser end-to-end tests against the in-browser demo backend (start `npm run dev` first; needs Google Chrome)
+- Native self-test (real app, real backend, real `claude`):
+  `TERN_SELFTEST=/path/to/a/git/project TERN_SELFTEST_OUT=/tmp/report.json src-tauri/target/release/bundle/macos/Tern.app/Contents/MacOS/tern`
