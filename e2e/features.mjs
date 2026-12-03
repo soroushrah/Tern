@@ -367,5 +367,19 @@ await pg.evaluate(() => window.__ternOpen({ root: "/demo/other-app" })); await p
 check("an opened folder becomes the active project", (await pg.locator(".titlebar, .tbar, header, body").first().innerText()).includes("other-app"));
 await pg.evaluate(() => window.__ternOpen({ root: "/demo/shop-api" })); await pg.waitForTimeout(400);
 check("opening an already-open folder just switches to it", (await pg.locator("body").innerText()).includes("shop-api"));
+// ---- working folder chip + Ctrl+C interrupt
+const fchip = pg.locator('.pane.focus [aria-label^="Working folder"]').first();
+check("the pane shows which folder Claude runs in", (await fchip.count()) === 1 && (await fchip.innerText()).trim().length > 0);
+await fchip.click(); await pg.waitForTimeout(200);
+const fm = pg.locator('[role=menu][aria-label="Working folder"]');
+check("the folder menu offers the project root and Choose another folder…", (await fm.count()) === 1 && (await fm.innerText()).includes("shop-api") && (await fm.innerText()).includes("Choose another folder"));
+await pg.screenshot({ path: "e2e/out/22-folder-menu.png" });
+await pg.keyboard.press("Escape"); await pg.mouse.click(5, 5); await pg.waitForTimeout(150);
+const cbox = pg.locator('.pane.focus textarea[aria-label="Ask Claude"]').first();
+await cbox.click(); await cbox.fill("long task please"); await cbox.press("Enter"); await pg.waitForTimeout(350);
+check("a running turn shows Stop", (await pg.locator('.pane.focus [aria-label="Stop"]').count()) === 1);
+await cbox.press("Control+c"); await pg.waitForTimeout(250);
+check("Ctrl+C interrupts the running Claude turn", (await pg.locator('.pane.focus [aria-label="Stop"]').count()) === 0 && (await pg.locator('.pane.focus [aria-label="Send"]').count()) === 1);
+await pg.waitForTimeout(1500);
 console.log("PASS", ok.length, ok.join(" | ")); console.log("FAIL", bad.length, bad.join(" | ")); console.log("ERRORS", errs.join("\n"));
 await b.close();

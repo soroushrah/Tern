@@ -253,6 +253,8 @@ struct PendingOpen(std::sync::Mutex<Vec<serde_json::Value>>);
 
 /// `{root, file?}` for a path: a folder is its own project; a file belongs to the nearest folder with `.git`, else its own folder.
 pub fn resolve_open(path: &Path) -> Option<serde_json::Value> {
+    let path: PathBuf = path.components().collect(); // drops a trailing slash (Finder / LaunchServices add one to folders)
+    let path = path.as_path();
     if path.is_dir() {
         return Some(serde_json::json!({ "root": path.to_string_lossy() }));
     }

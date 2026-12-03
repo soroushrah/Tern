@@ -558,9 +558,18 @@ pub fn slash_commands_impl(root: &str, home: &str) -> Vec<Slash> {
 pub fn claude_slash(root: String) -> Vec<Slash> { slash_commands_impl(&root, &home()) }
 
 /// Claude Code stores a project's transcripts in ~/.claude/projects/<cwd with every non-alphanumeric char as '-'>/.
+/// The process's cwd is the *physical* path (/tmp is /private/tmp) without a trailing slash, so look there first,
+/// then under the path as written (a folder handed over by Finder / `tern` may carry a trailing slash).
 pub fn project_dir(root: &str, home: &str) -> std::path::PathBuf {
-    let enc: String = root.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
-    std::path::Path::new(home).join(".claude/projects").join(enc)
+    let enc = |p: &str| -> String { p.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect() };
+    let base = std::path::Path::new(home).join(".claude/projects");
+    let trimmed = if root.len() > 1 { root.trim_end_matches('/') } else { root };
+    let real = std::fs::canonicalize(trimmed).map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|_| trimmed.to_string());
+    for c in [real.as_str(), trimmed, root] {
+        let d = base.join(enc(c));
+        if d.is_dir() { return d; }
+    }
+    base.join(enc(&real))
 }
 fn first_prompt(path: &std::path::Path) -> String {
     use std::io::BufRead;
@@ -649,6 +658,23 @@ mod tests {
         assert_eq!(read_message(&mut r).as_deref(), Some(msg));
         assert_eq!(read_message(&mut r).as_deref(), Some("{}"));
         assert_eq!(read_message(&mut r), None);
+    }
+
+    #[test]
+    fn claude_history_is_found_for_trailing_slash_and_symlinked_paths() {
+        let base = std::env::temp_dir().join(format!("tern-hist-{}", std::process::id()));
+        let home = base.join("home"); let real = base.join("real-proj"); let link = base.join("link-proj");
+        std::fs::create_dir_all(&real).unwrap(); std::fs::create_dir_all(&home).unwrap();
+        #[cfg(unix)] std::os::unix::fs::symlink(&real, &link).unwrap();
+        let phys = std::fs::canonicalize(&real).unwrap().to_string_lossy().to_string();
+        let dir = project_dir(&phys, home.to_str().unwrap());
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("abc.jsonl"), "{\"type\":\"user\",\"message\":{\"content\":\"hello there\"}}\n").unwrap();
+        for root in [format!("{phys}/"), link.to_string_lossy().to_string(), format!("{}/", link.display())] {
+            let h = history_impl(&root, home.to_str().unwrap());
+            assert_eq!(h.len(), 1, "history missing for {root}");
+        }
+        let _ = std::fs::remove_dir_all(base);
     }
 
     #[test]

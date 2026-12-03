@@ -11,12 +11,14 @@ import { lspExtensionFor, setDisplayHook, stopServers, hasServers } from "./lsp"
 
 export interface Tab { path: string; dirty: boolean }
 export type Status = "idle" | "working" | "done" | "error";
-export interface Session { id: string; title: string; cliId?: string; status: Status; msgs: Msg[]; unread: boolean; mode: string; cost?: number; lastMs?: number; wt?: Worktree }
+export interface Session { id: string; title: string; cliId?: string; status: Status; msgs: Msg[]; unread: boolean; mode: string; cost?: number; lastMs?: number; wt?: Worktree; cwd?: string }
 export interface Worktree { path: string; branch: string; base: string; baseSha: string; merged?: boolean }
 /** Claude pane layouts: one, two side by side, two stacked, three (two on top, one below), four (2×2). */
 export type Split = "1" | "2c" | "2r" | "3" | "4";
 export const SPLIT_N: Record<Split, number> = { "1": 1, "2c": 2, "2r": 2, "3": 3, "4": 4 };
-export const cwdOf = (p: { root: string }, s?: Session) => s?.wt?.path ?? p.root;
+/** Where a session's Claude process runs: its worktree, else a folder chosen for the session, else the project root. */
+export const cwdOf = (p: { root: string }, s?: Session) => s?.wt?.path ?? s?.cwd ?? p.root;
+export const cleanPath = (r: string) => (r.length > 1 ? r.replace(/\/+$/, "") : r);
 /** The sessions shown right now, in pane order (the focused one first if nothing was arranged yet). */
 export function paneIds(p: Project): string[] {
   const ids = (p.panes ?? []).filter((id) => p.sessions.some((x) => x.id === id));
@@ -54,10 +56,10 @@ interface S {
   save: () => Promise<void>; reformat: () => Promise<void>; refreshGit: (id?: string) => Promise<void>; reloadClean: (id: string) => Promise<void>;
   navBack: (d: -1 | 1) => void;
   newSession: () => string; setSession: (id: string) => void; send: (text: string, sid?: string) => Promise<void>; stop: (sid?: string) => void;
-  setSplit: (s: Split) => void; swapPanes: (i: number, j: number) => void; showInPane: (index: number, sid: string) => void;
+  setSessionCwd: (sid: string, cwd?: string) => void; setSplit: (s: Split) => void; swapPanes: (i: number, j: number) => void; showInPane: (index: number, sid: string) => void;
   newWorktreeSession: (name?: string) => Promise<string>; wtMerge: (sid: string) => Promise<void>; wtDiscard: (sid: string) => Promise<void>;
   restoreCheckpoint: (sid: string, idx: number) => Promise<void>; askFix: (runId: string) => Promise<void>;
-  setSessionMode: (mode: string, sid?: string) => void; closeSession: (id: string) => void; resumeSession: (cliId: string, title: string, msgs: Msg[]) => void;
+  setSessionMode: (mode: string, sid?: string) => void; closeSession: (id: string) => void; resumeSession: (cliId: string, title: string, msgs: Msg[], cwd?: string) => void;
   openTerm: () => void; closeTerm: (id: string) => void; setTerm: (id: string) => void;
   setOverlay: (o: Overlay, tab?: string, q?: string, scope?: string) => void; selectDir: (path?: string) => void; setCenter: (c: Center) => void; flash: (t: string) => void;
   setSettings: (s: Partial<Settings>) => void; setLayout: (l: Partial<Layout>) => void; loadKeymap: () => Promise<void>;
@@ -91,7 +93,7 @@ function load(): { projects: Project[]; activeId?: string } {
     const raw = JSON.parse(localStorage.getItem(KEY) ?? "null");
     if (raw?.projects) {
       const projects: Project[] = raw.projects.map((p: Project & { restoreTabs?: Restore }) => ({
-        ...p, split: p.split ?? "1", panes: p.panes ?? [], dirs: {}, git: {}, touched: [], tabs: [], active: undefined, expanded: {}, terms: [], activeTerm: undefined, lastActive: Date.now(),
+        ...p, root: cleanPath(p.root), split: p.split ?? "1", panes: p.panes ?? [], dirs: {}, git: {}, touched: [], tabs: [], active: undefined, expanded: {}, terms: [], activeTerm: undefined, lastActive: Date.now(),
         restore: p.restoreTabs,
         sessions: (p.sessions ?? []).map((s) => ({ ...s, status: s.status === "working" ? "idle" : s.status, msgs: s.msgs.slice(-200) })),
       }));
@@ -199,7 +201,8 @@ export const useStore = create<S>((set, get) => {
       if (km) set({ keymap: buildKeymap(resolveChain(km.chain.map((c) => c[1]))), keymapSource: km.source });
     },
 
-    addProject: async (root) => {
+    addProject: async (root0) => {
+      const root = cleanPath(root0);
       const ex = get().projects.find((p) => p.root === root);
       if (ex) return get().setActive(ex.id);
       const p = blank(root, get().projects.length);
@@ -381,6 +384,14 @@ export const useStore = create<S>((set, get) => {
       });
       patchSession(p.id, sid, () => ({ unread: false }));
     },
+    setSessionCwd: (sid, cwd) => {
+      const p = cur(); const s = p?.sessions.find((x) => x.id === sid); if (!p || !s || s.wt) return;
+      const next = cwd && cleanPath(cwd) !== p.root ? cleanPath(cwd) : undefined;
+      if (next === s.cwd) return;
+      // Claude keeps a conversation per folder, so a different folder means a fresh conversation (the chat so far stays on screen)
+      patchSession(p.id, sid, (x) => ({ cwd: next, cliId: undefined, msgs: x.cliId ? [...x.msgs, { kind: "text", text: `Working folder is now **${next ?? p.root}** — this starts a new Claude conversation there.` }] : x.msgs }));
+      get().flash(`Claude now works in ${(next ?? p.root).split("/").pop()}`);
+    },
     setSplit: (split) => {
       const p = cur(); if (!p) return;
       const n = SPLIT_N[split];
@@ -451,11 +462,11 @@ export const useStore = create<S>((set, get) => {
       const sid = get().newSession(); if (!sid) return;
       await get().send(`The task \`${r.cmd}\` ("${r.title}") failed with exit code ${r.code ?? "?"}.\n\nLast output:\n\`\`\`\n${log || "(no output captured)"}\n\`\`\`\n\nFind the root cause in this project and fix it. Do not just re-run the task.`, sid);
     },
-    resumeSession: (cliId, title, msgs) => {
+    resumeSession: (cliId, title, msgs, cwd) => {
       const p = cur(); if (!p) return;
       const open = p.sessions.find((x) => x.cliId === cliId);
       if (open) { get().setSession(open.id); return; }
-      const s: Session = { id: uid(), title: title.slice(0, 32), cliId, status: "idle", msgs, unread: false, mode: get().settings.claudeMode };
+      const s: Session = { id: uid(), title: title.slice(0, 32), cliId, status: "idle", msgs, unread: false, mode: get().settings.claudeMode, cwd: cwd && cleanPath(cwd) !== p.root ? cleanPath(cwd) : undefined };
       patch(p.id, (q) => ({ sessions: [...q.sessions, s] }));
       get().setSession(s.id); set({ showClaude: true });
     },
@@ -547,7 +558,7 @@ export async function wireClaude() {
     if (e.stderr) upd((x) => ({ msgs: [...x.msgs, { kind: "error", text: e.stderr!.trim().slice(0, 400) }], status: "error" }));
     if (e.line) {
       const sess = proj.sessions.find((x) => x.id === e.id); const wt = !!sess?.wt;
-      const r = parseLine(e.line, sess?.wt?.path ?? proj.root);
+      const r = parseLine(e.line, cwdOf(proj, sess));
       upd((x) => {
         const msgs = x.msgs.map((m) => (m.kind === "tool" && r.toolDone.some((d) => d.id === m.id) ? { ...m, state: (r.toolDone.find((d) => d.id === m.id)!.err ? "err" : "done") as "err" | "done" } : m));
         return { cliId: r.cliId ?? x.cliId, msgs: [...msgs, ...r.msgs], ...(r.usage ? { cost: (x.cost ?? 0) + r.usage.cost, lastMs: r.usage.ms } : {}), status: r.finished ? (r.finished.error ? "error" : "done") : x.status };

@@ -24,7 +24,7 @@ function openMention(raw: string) {
   const st = useStore.getState(); const proj = st.projects.find((x) => x.id === st.activeId); if (!proj) return;
   const m = /^(.*?)(?::(\d+)(?::(\d+))?)?$/.exec(raw)!;
   let path = m[1].replace(/^\.\//, "");
-  if (!path.startsWith("/")) path = `${proj.root}/${path}`;
+  if (!path.startsWith("/")) path = `${cwdOf(proj, proj.sessions.find((x) => x.id === proj.activeSession))}/${path}`; // relative to where Claude ran
   st.openFile(path, m[2] ? { line: Number(m[2]), col: m[3] ? Number(m[3]) : undefined } : undefined);
 }
 function FileLink({ path, code }: { path: string; code?: boolean }) {
@@ -93,6 +93,30 @@ function PaneHeader({ s, index, multi, onReview }: { s?: Session; index: number;
     </div>
   );
 }
+function FolderChip({ p, s }: { p: Project; s?: Session }) {
+  const { setSessionCwd } = useStore();
+  const [open, setOpen] = useState(false);
+  if (!s) return null;
+  const cwd = cwdOf(p, s);
+  const label = s.wt ? "worktree" : cwd === p.root ? p.root.split("/").pop() : cwd.startsWith(p.root + "/") ? cwd.slice(p.root.length + 1) : cwd;
+  const choose = async () => { setOpen(false); const r = await api.pickFolder(); if (r) setSessionCwd(s.id, r); };
+  return (
+    <span className="fchipwrap">
+      <button className="chip folder" aria-label={`Working folder: ${cwd}`} title={s.wt ? `Runs in the worktree ${cwd}` : `Claude runs in ${cwd}. Click to change.`} disabled={!!s.wt || s.status === "working"} onClick={() => setOpen(!open)}>
+        <Icon n="folder" s={13} />{label}
+      </button>
+      {open && <>
+        <div className="menuscrim" onMouseDown={() => setOpen(false)} />
+        <div className="fmenu" role="menu" aria-label="Working folder">
+          <div className="fmh">Claude runs in</div>
+          <button role="menuitem" className={cwd === p.root ? "on" : ""} onClick={() => { setSessionCwd(s.id, undefined); setOpen(false); }}><Icon n="folder" s={13} /><span className="fmt">{p.root.split("/").pop()}<small>{p.root}</small></span>{cwd === p.root && <span className="fmc">✓</span>}</button>
+          {cwd !== p.root && <button role="menuitem" className="on"><Icon n="folder" s={13} /><span className="fmt">{cwd.split("/").pop()}<small>{cwd}</small></span><span className="fmc">✓</span></button>}
+          <button role="menuitem" onClick={choose}><Icon n="plus" s={13} /><span className="fmt">Choose another folder…<small>starts a new conversation there</small></span></button>
+        </div>
+      </>}
+    </span>
+  );
+}
 function Checkpoint({ m, onFiles, onRestore }: { m: Extract<Msg, { kind: "checkpoint" }>; onFiles: () => void; onRestore: () => void }) {
   return (
     <div className={"cpoint" + (m.restored ? " restored" : "")} role="group" aria-label="Checkpoint">
@@ -135,11 +159,12 @@ function SessionPane({ p, s, index, multi, focused }: { p: Project; s?: Session;
   const items = q === undefined || dismissed ? [] : [...all.filter((c) => c.name.toLowerCase().startsWith(q)), ...all.filter((c) => !c.name.toLowerCase().startsWith(q) && c.name.toLowerCase().includes(q))].slice(0, 12);
   useEffect(() => { setSel(0); setDismissed(false); }, [q]);
   useEffect(() => { document.querySelector(".slashmenu .smi.on")?.scrollIntoView({ block: "nearest" }); }, [sel]);
-  const openResume = () => { setText(""); api.claudeHistory(p.root).then((h) => setHist(h)).catch(() => setHist([])); };
+  const openResume = () => { setText(""); api.claudeHistory(cwdOf(p, s)).then((h) => setHist(h)).catch(() => setHist([])); };
   const loadHist = async (h: Hist) => {
     setHist(null);
-    const lines = await api.claudeTranscript(p.root, h.id);
-    resumeSession(h.id, h.title, msgsFromTranscript(lines, p.root));
+    const folder = cwdOf(p, s);
+    const lines = await api.claudeTranscript(folder, h.id);
+    resumeSession(h.id, h.title, msgsFromTranscript(lines, folder), folder);
   };
   const run = (name: string, rest = "") => {
     if (name === "resume") return openResume();
@@ -154,7 +179,8 @@ function SessionPane({ p, s, index, multi, focused }: { p: Project; s?: Session;
   };
   const pick = (c: Slash) => { if (["resume", "clear", "new"].includes(c.name)) run(c.name); else setText(`/${c.name} `); };
   return (
-    <div className={"pane" + (focused ? " focus" : "") + (multi ? " multi" : "")} data-pane={index} onMouseDownCapture={() => { if (s && !focused) setSession(s.id); }}>
+    <div className={"pane" + (focused ? " focus" : "") + (multi ? " multi" : "")} data-pane={index} onMouseDownCapture={() => { if (s && !focused) setSession(s.id); }}
+      onKeyDownCapture={(e) => { if (e.ctrlKey && !e.metaKey && !e.altKey && e.key.toLowerCase() === "c" && s?.status === "working") { e.preventDefault(); e.stopPropagation(); stop(); } }}>
       {multi || s?.wt ? <PaneHeader s={s} index={index} multi={multi} onReview={() => s?.wt && setDiff({ title: `${s.wt.branch} → ${s.wt.base}`, a: s.wt.baseSha, files: [] })} /> : null}
       {hist && <ResumePicker hist={hist} onPick={loadHist} onClose={() => setHist(null)} />}
       {diff && s && <AgentDiff cwd={cwdOf(p, s)} {...diff} onClose={() => setDiff(null)} wt={s.wt ? { base: s.wt.base, branch: s.wt.branch, merged: !!s.wt.merged, merge: () => wtMerge(s.id), discard: () => { setDiff(null); wtDiscard(s.id); } } : undefined} />}
@@ -191,6 +217,7 @@ function SessionPane({ p, s, index, multi, focused }: { p: Project; s?: Session;
               if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); submit(); }
             }} />
           <div className="crow">
+            <FolderChip p={p} s={s} />
             <button className={"chip" + (s?.mode === "bypassPermissions" ? " mode-warn" : "")} onClick={toggleMode} title="Cycle permission mode: Auto-edit → Plan → Full access" aria-label={`Permission mode: ${modeLabel}`}><Icon n="pencil" s={13} />{modeLabel}</button>
             <span className="spacer" />
             {s?.cost != null && <span className="cost" title="Cost of this session so far (reported by Claude Code)">${s.cost < 0.01 ? "<0.01" : s.cost.toFixed(2)}{s.lastMs ? ` · ${(s.lastMs / 1000).toFixed(0)}s last` : ""}</span>}
