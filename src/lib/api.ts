@@ -83,9 +83,34 @@ function demoWrite(id: string, line: string): Promise<void> {
       (demoTimers.get(id) ?? []).forEach(clearTimeout); demoTimers.set(id, []);
       demoEmit(id, { type: "control_response", response: { subtype: "success", request_id: j.request_id, response: { still_queued: [] } } });
       demoEmit(id, { type: "result", subtype: "error_during_execution", is_error: true, terminal_reason: "aborted_streaming", total_cost_usd: demoCost.get(id) ?? 0, duration_ms: 100, num_turns: 1, usage: {} });
-    } else demoEmit(id, { type: "control_response", response: { subtype: "success", request_id: j.request_id, response: r.subtype === "set_model" ? { model: "claude-" + r.model + "-5-5" } : { mode: r.mode } } });
+    } else {
+      const R: Record<string, unknown> = {
+        set_model: { model: "claude-" + r.model + "-5-5" }, set_permission_mode: { mode: r.mode },
+        list_models: { models: [
+          { value: "default", resolvedModel: "claude-opus-5-5", displayName: "Default (recommended)", description: "Opus 5.5 · Best for everyday, complex tasks", supportsEffort: true, supportedEffortLevels: ["low", "medium", "high", "xhigh", "max"] },
+          { value: "sonnet", resolvedModel: "claude-sonnet-5-5", displayName: "Sonnet", description: "Sonnet 5.5 · Fast and strong everyday coding", supportsEffort: true, supportedEffortLevels: ["low", "medium", "high"] },
+          { value: "haiku", resolvedModel: "claude-haiku-5-5", displayName: "Haiku", description: "Haiku 5.5 · Quickest for simple tasks", supportsEffort: false, supportedEffortLevels: [] },
+          { value: "opus[1m]", resolvedModel: "claude-opus-5-5", displayName: "Opus (1M context)", description: "Opus 5.5 with 1M context", supportsEffort: true, supportedEffortLevels: ["low", "medium", "high", "xhigh", "max"] }] },
+        get_context_usage: { categories: [{ id: "system_prompt", name: "System prompt", tokens: 8600, kind: "used" }, { id: "system_tools", name: "System tools", tokens: 4800, kind: "used" }, { id: "messages", name: "Messages", tokens: 15400, kind: "used" }, { id: "free", name: "Free space", tokens: 971200, kind: "free" }], totalTokens: 28800, maxTokens: 1000000, percentage: 3, model: "claude-sonnet-5-5" },
+        get_usage: { session: { total_cost_usd: demoCost.get(id) ?? 0, total_duration_ms: 12000 }, subscription_type: "team", rate_limits: { five_hour: { utilization: 18, resets_at: new Date(Date.now() + 7200000).toISOString() }, seven_day: { utilization: 30, resets_at: new Date(Date.now() + 86400000 * 3).toISOString() } } },
+        get_status: { sections: [{ title: "Session", rows: [{ label: "Version", value: "2.1.335" }, { label: "Session kind", value: "interactive" }] }] },
+        mcp_status: { mcpServers: [{ name: "browser-use", status: "connected", tools: [{}, {}] }, { name: "drawio", status: "connected", tools: [{}] }, { name: "pycharm", status: "failed", tools: [] }] },
+        background_tasks: { backgrounded: demoBg(id, String(r.tool_use_id)) }, get_task_output: { output: "line 1\nline 2\n" },
+      };
+      demoEmit(id, { type: "control_response", response: { subtype: "success", request_id: j.request_id, response: R[r.subtype] ?? {} } });
+    }
   }
   return Promise.resolve();
+}
+/** The demo's long command: Ctrl+B moves it to the background and the turn finishes. */
+function demoBg(id: string, toolUseId: string): boolean {
+  if (toolUseId !== "tbash") return false;
+  (demoTimers.get(id) ?? []).forEach(clearTimeout); demoTimers.set(id, []);
+  const t = (ms: number, f: () => void) => demoTimers.get(id)!.push(setTimeout(f, ms));
+  demoEmit(id, { type: "system", subtype: "background_tasks_changed", tasks: [{ task_id: "bg1", description: "Sleep then echo", task_type: "local_bash" }] });
+  t(80, () => demoEmit(id, { type: "user", message: { content: [{ type: "tool_result", tool_use_id: "tbash", content: "Command running in background with ID: bg1" }] } }));
+  t(200, () => { demoEmit(id, { type: "assistant", message: { content: [{ type: "text", text: "It is running in the background." }] } }); demoEmit(id, { type: "result", subtype: "success", is_error: false, total_cost_usd: demoCost.get(id) ?? 0, duration_ms: 300, num_turns: 1, usage: {} }); });
+  return true;
 }
 function demoTurn(id: string, prompt: string) {
   const timers: ReturnType<typeof setTimeout>[] = demoTimers.get(id) ?? []; demoTimers.set(id, timers);
@@ -123,6 +148,15 @@ function demoTurn(id: string, prompt: string) {
     at(400, () => ask("req-plan-" + Date.now(), "ExitPlanMode", { plan: "# Plan\n\n1. Add `subtract` to `calc.py`\n2. Add a test\n\n```python\ndef subtract(a, b):\n    return a - b\n```" }, (r) => {
       emit({ type: "assistant", message: { content: [{ type: "text", text: r.behavior === "allow" ? "Plan approved, starting." : "Revising: " + (r.message ?? "") }] } }); finish(60);
     }));
+  } else if (p.includes("sleep")) {
+    const parts = ['{"command":"sleep 4 ', '&& echo hi","descri', 'ption":"Sleep then echo"}'];
+    at(400, () => demoEv(id, { type: "content_block_start", index: 0, content_block: { type: "tool_use", id: "tbash", name: "Bash" } }));
+    parts.forEach((x, i) => at(450 + 120 * i, () => demoEv(id, { type: "content_block_delta", index: 0, delta: { type: "input_json_delta", partial_json: x } })));
+    at(900, () => { demoEv(id, { type: "content_block_stop", index: 0 }); emit({ type: "assistant", message: { content: [{ type: "tool_use", id: "tbash", name: "Bash", input: { command: "sleep 4 && echo hi", description: "Sleep then echo" } }] } }); });
+    at(4900, () => { emit({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: "tbash", content: "hi" }] } }); emit({ type: "assistant", message: { content: [{ type: "text", text: "The command printed hi." }] } }); finish(60); });
+  } else if (p.includes("erd")) {
+    const md = "The checkout schema:\n\n```mermaid\nerDiagram\n  CUSTOMER ||--o{ ORDER : places\n  ORDER ||--|{ LINE_ITEM : contains\n  PRODUCT ||--o{ LINE_ITEM : \"ordered in\"\n  CUSTOMER { int id PK\n string email\n string name }\n  ORDER { int id PK\n int customer_id FK\n date placed_at }\n  PRODUCT { int id PK\n string sku\n decimal price }\n  LINE_ITEM { int order_id FK\n int product_id FK\n int qty }\n```";
+    stream(320, [md.slice(0, 20), md.slice(20)]); at(700, () => emit({ type: "assistant", message: { content: [{ type: "text", text: md }] } })); finish(900);
   } else if (p.includes("diagram")) {
     const md = "Here is the flow:\n\n```mermaid\nflowchart LR\n  A[Prompt] --> B{Permission?}\n  B -->|allow| C[Run tool]\n  B -->|deny| D[Explain]\n```";
     stream(320, [md.slice(0, 20), md.slice(20)]); at(700, () => emit({ type: "assistant", message: { content: [{ type: "text", text: md }] } })); finish(900);
@@ -175,11 +209,12 @@ export const api = {
   gitAdd: (root: string, path: string): Promise<void> => (inTauri ? invoke("git_add", { root, path }) : Promise.resolve()),
   gitCommit: (root: string, message: string): Promise<string> => (inTauri ? invoke("git_commit", { root, message }) : Promise.resolve("demo")),
   searchFiles: (root: string, includeIgnored = false): Promise<string[]> => (inTauri ? invoke("search_files", { root, includeIgnored }) : Promise.resolve(Object.keys(demoFiles))),
-  claudeStart: (a: { id: string; cwd: string; resume?: string; mode?: string; model?: string; effort?: string; fork?: boolean; suggest?: boolean }): Promise<void> =>
-    inTauri ? invoke("claude_start", { ...a, resume: a.resume ?? null, model: a.model ?? null, effort: a.effort ?? null, fork: a.fork ?? null, suggest: a.suggest ?? null, addDirs: null }) : demoStart(a.id),
+  claudeStart: (a: { id: string; cwd: string; resume?: string; mode?: string; model?: string; effort?: string; fork?: boolean; suggest?: boolean; addDirs?: string[] }): Promise<void> =>
+    inTauri ? invoke("claude_start", { ...a, addDirs: a.addDirs?.length ? a.addDirs : null, resume: a.resume ?? null, model: a.model ?? null, effort: a.effort ?? null, fork: a.fork ?? null, suggest: a.suggest ?? null }) : demoStart(a.id),
   claudeWrite: (id: string, line: string): Promise<void> => (inTauri ? invoke("claude_write", { id, line }) : demoWrite(id, line)),
   shellExec: (cwd: string, cmd: string): Promise<string> => (inTauri ? invoke("shell_exec", { cwd, cmd }) : Promise.resolve(`$ ${cmd}\n(demo) ran in ${cwd}`)),
   readImage: (path: string): Promise<string> => (inTauri ? invoke("read_image", { path }) : Promise.reject("demo")),
+  claudeRewind: (root: string, id: string, keep: number): Promise<string> => (inTauri ? invoke("claude_rewind", { root, id, keep }) : Promise.resolve("demo-rewound-" + id)),
   homeDir: (): Promise<string> => (inTauri ? invoke("home_dir") : Promise.resolve("/Users/demo")),
   claudeSlash: (root: string): Promise<Slash[]> => (inTauri ? invoke("claude_slash", { root }) : Promise.resolve([
     { name: "review", desc: "Review the current changes", source: "project" }, { name: "pdf", desc: "Read and edit PDFs", source: "skill" }])),

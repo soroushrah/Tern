@@ -43,6 +43,7 @@ export const DEFAULT_ACTIONS: Action[] = [
   { id: "ActivateProjectToolWindow", title: "Toggle Project Panel", keys: ["meta+1"] },
   { id: "ActivateTerminalToolWindow", title: "Toggle Terminal", keys: ["alt+f12"] },
   { id: "Tern.SendToClaude", title: "Send Selection to Claude", keys: ["meta+alt+k"] },
+  { id: "Tern.AgentMode", title: "Agent Mode: hide the file tree, give Claude the room", keys: ["meta+alt+a"] },
   { id: "Tern.NewWorktreeSession", title: "New Claude Session in a Git Worktree", keys: ["meta+alt+w"] },
   { id: "Tern.Run", title: "Run Tasks (scripts, Capacitor, builds)…", keys: ["ctrl+r"] },
   { id: "Tern.ToggleClaude", title: "Toggle Claude Panel", keys: ["meta+`", "meta+2"] },

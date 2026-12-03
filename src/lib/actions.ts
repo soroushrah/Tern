@@ -124,6 +124,7 @@ export function runAction(id: string): boolean {
       break;
     }
     case "Tern.SendToClaude": { const r = selectionRef(); if (r) askClaude(r); break; }
+    case "Tern.AgentMode": { const enter = st.showTree || !st.showClaude; useStore.setState({ showTree: !enter, showClaude: true }); st.setLayout({ claudeMax: enter }); break; }
     case "Tern.NewWorktreeSession": void st.newWorktreeSession(); useStore.setState({ showClaude: true }); break;
     case "Tern.Run": st.setOverlay("run"); break;
     case "Tern.NewSession": st.newSession(); break;

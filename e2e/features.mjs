@@ -387,5 +387,13 @@ const partial = await pg.locator(".pane.focus .ai.streaming").last().innerText()
 check("the reply shows up while it is still being written (cursor, partial text)", partial.length > 0 && partial.length < `I'll look at that: "stream please".`.length);
 await pg.waitForTimeout(2800);
 check("when done there is one finished bubble, not a duplicate", (await pg.locator(".pane.focus .ai.streaming").count()) === 0 && (await pg.locator(".pane.focus .ai", { hasText: "Done. This is a demo reply" }).count()) >= 1 && (await pg.locator(".pane.focus .ai", { hasText: `I'll look at that: "stream please"` }).count()) === 1);
+// agent-first: the file tree can be hidden completely, and it stays hidden after a restart
+await pg.keyboard.press("Meta+1"); await pg.waitForTimeout(250);
+const treeHidden = await pg.locator(".trow:has-text('app')").count() === 0;
+check("⌘1 hides the file tree completely", treeHidden);
+await pg.reload(); await pg.waitForTimeout(900);
+check("the tree stays hidden after a restart", (await pg.locator(".trow:has-text('Services')").count()) === 0);
+await pg.keyboard.press("Meta+1"); await pg.waitForTimeout(250);
+check("⌘1 brings it back", (await pg.locator(".trow").count()) > 0);
 console.log("PASS", ok.length, ok.join(" | ")); console.log("FAIL", bad.length, bad.join(" | ")); console.log("ERRORS", errs.join("\n"));
 await b.close();

@@ -8,6 +8,7 @@ export interface Question { question: string; header: string; options: { label: 
 export interface Todo { content: string; status: "pending" | "in_progress" | "completed"; activeForm?: string }
 export interface McpServer { name: string; status: string }
 export interface SessionInfo { version?: string; model?: string; permissionMode?: string; tools: number; mcp: McpServer[]; agents: string[]; skills: string[]; plugins: string[]; slash: string[]; outputStyle?: string }
+export interface BgTask { id: string; description: string; kind: string }
 export interface Denial { tool: string; input: Record<string, unknown> }
 
 export type ToolState = "run" | "done" | "err" | "stopped";
@@ -15,7 +16,7 @@ export type Msg =
   | { kind: "user"; text: string; images?: string[] }
   | { kind: "text"; text: string; streaming?: boolean; open?: boolean }
   | { kind: "thinking"; text: string; streaming?: boolean; open?: boolean; ms?: number; t0?: number }
-  | { kind: "tool"; id: string; name: string; summary: string; input?: Record<string, unknown>; diff?: { del: string; add: string }; state: ToolState; result?: string; t0?: number; ms?: number; open?: boolean; agent?: AgentInfo; kids?: Msg[] }
+  | { kind: "tool"; raw?: string; id: string; name: string; summary: string; input?: Record<string, unknown>; diff?: { del: string; add: string }; state: ToolState; result?: string; t0?: number; ms?: number; open?: boolean; agent?: AgentInfo; kids?: Msg[] }
   | { kind: "error"; text: string }
   | { kind: "notice"; text: string }
   | { kind: "perm"; id: string; tool: string; input: Record<string, unknown>; suggestions?: unknown[]; state: "pending" | "allowed" | "denied"; note?: string }
@@ -29,6 +30,8 @@ export type Ev =
   | { t: "start"; block: "text" | "thinking" | "tool"; id?: string; name?: string }
   | { t: "delta"; block: "text" | "thinking"; text: string }
   | { t: "stop" }
+  | { t: "toolInput"; partial: string }
+  | { t: "tasks"; tasks: BgTask[] }
   | { t: "blocks"; blocks: Msg[]; parent?: string; ctx?: number; touched: string[] }
   | { t: "results"; items: { id: string; text: string; err: boolean }[]; parent?: string }
   | { t: "agent"; toolUseId: string; patch: Partial<AgentInfo> }
@@ -94,6 +97,7 @@ export function parse(line: string, root: string): Ev[] {
         if (b.type === "thinking") return [{ t: "start", block: "thinking" }];
         if (b.type === "tool_use") return [{ t: "start", block: "tool", id: b.id, name: b.name }];
       } else if (e.type === "content_block_delta") {
+        if (e.delta?.type === "input_json_delta" && typeof e.delta.partial_json === "string") return [{ t: "toolInput", partial: e.delta.partial_json }];
         if (e.delta?.type === "text_delta" && e.delta.text) return [{ t: "delta", block: "text", text: String(e.delta.text) }];
         if (e.delta?.type === "thinking_delta" && e.delta.thinking) return [{ t: "delta", block: "thinking", text: String(e.delta.thinking) }];
       } else if (e.type === "content_block_stop") return [{ t: "stop" }];
@@ -141,6 +145,7 @@ export function parse(line: string, root: string): Ev[] {
 
 function parseSystem(j: any): Ev[] {
   switch (j.subtype) {
+    case "background_tasks_changed": return [{ t: "tasks", tasks: (j.tasks ?? []).map((t: any) => ({ id: String(t.task_id), description: String(t.description ?? ""), kind: String(t.task_type ?? "task") })) }];
     case "init": return [{ t: "init", sessionId: String(j.session_id ?? ""), model: j.model, info: {
       version: j.claude_code_version, model: j.model, permissionMode: j.permissionMode, tools: Array.isArray(j.tools) ? j.tools.length : 0,
       mcp: (j.mcp_servers ?? []).map((m: any) => ({ name: String(m.name), status: String(m.status) })),

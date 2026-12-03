@@ -14,7 +14,7 @@ export interface Tab { path: string; dirty: boolean }
 export type { Status };
 export interface Session extends ConvoFields {
   id: string; title: string; unread: boolean; mode: string; wt?: Worktree; cwd?: string;
-  modelPref?: string; effort?: string; queue?: string[]; fork?: boolean; restart?: boolean;
+  modelPref?: string; effort?: string; addDirs?: string[]; color?: string; queue?: string[]; fork?: boolean; restart?: boolean;
 }
 export interface Worktree { path: string; branch: string; base: string; baseSha: string; merged?: boolean }
 /** Claude pane layouts: one, two side by side, two stacked, three (two on top, one below), four (2×2). */
@@ -42,8 +42,8 @@ export interface Project {
 }
 export type Overlay = null | "search" | "switcher" | "commit" | "settings" | "run";
 export type Center = "editor" | "review";
-export interface Settings { theme: "dark" | "light"; fontSize: number; formatOnSave: boolean; claudeMode: string; copyOnSelect: boolean; autoSave: boolean; buildMode: "auto" | "low" | "fast"; parallelBuilds: "auto" | "on" | "off"; javaHome: string; androidHome: string; model: string; effort: string; keepWarmMin: number; suggestPrompts: boolean; showThinking: boolean; chatSize: number; uiZoom: number; chatFont: "sans" | "serif" | "mono" }
-export interface Layout { tree: number; claude: number; term: number; claudeDock: "side" | "bottom"; claudeH: number; claudeOpen: boolean; claudeMax: boolean }
+export interface Settings { theme: "dark" | "light"; fontSize: number; formatOnSave: boolean; claudeMode: string; copyOnSelect: boolean; autoSave: boolean; buildMode: "auto" | "low" | "fast"; parallelBuilds: "auto" | "on" | "off"; javaHome: string; androidHome: string; model: string; effort: string; keepWarmMin: number; suggestPrompts: boolean; showThinking: boolean; chatSize: number; vimInput: boolean; uiZoom: number; chatFont: "sans" | "serif" | "mono" }
+export interface Layout { tree: number; claude: number; term: number; claudeDock: "side" | "bottom"; claudeH: number; claudeOpen: boolean; claudeMax: boolean; treeOpen?: boolean }
 
 interface S {
   projects: Project[]; activeId?: string; overlay: Overlay; searchTab: string; searchQ: string; searchScope: string; center: Center;
@@ -64,6 +64,9 @@ interface S {
   setModel: (sid: string, alias: string) => void; setEffort: (sid: string, effort: string) => void;
   answerCard: (sid: string, id: string, a: { decision?: "allow" | "allowAlways" | "deny"; note?: string; answers?: Record<string, string> }) => Promise<void>;
   unqueue: (sid: string, i: number) => void; renameSession: (sid: string, title: string) => void; dismissSuggestion: (sid: string) => void; forkSession: (sid: string) => void;
+  backgroundTool: (sid: string, toolUseId: string) => Promise<void>; sendNow: (sid: string, text: string) => Promise<void>; stopTask: (sid: string, taskId: string) => Promise<void>;
+  restartSession: (sid: string) => void; addDir: (sid: string, dir: string) => void; setColor: (sid: string, c?: string) => void;
+  rewindSession: (sid: string, msgIndex: number, files: boolean) => Promise<void>;
   runShellInChat: (sid: string, cmd: string) => Promise<void>;
   setSessionCwd: (sid: string, cwd?: string) => void; setSplit: (s: Split) => void; swapPanes: (i: number, j: number) => void; showInPane: (index: number, sid: string) => void;
   newWorktreeSession: (name?: string) => Promise<string>; wtMerge: (sid: string) => Promise<void>; wtDiscard: (sid: string) => Promise<void>;
@@ -112,8 +115,8 @@ function load(): { projects: Project[]; activeId?: string } {
   return { projects: [] };
 }
 const initial = load();
-const settings0: Settings = { theme: "dark", fontSize: 14, formatOnSave: false, claudeMode: "acceptEdits", copyOnSelect: true, autoSave: true, buildMode: "auto", parallelBuilds: "auto", javaHome: "", androidHome: "", model: "", effort: "", keepWarmMin: 4, suggestPrompts: false, showThinking: true, chatSize: 14, uiZoom: 1.1, chatFont: "sans", ...readJSON<Partial<Settings>>(SKEY, {}) };
-const layout0: Layout = { tree: 264, claude: 392, term: 240, claudeDock: "side", claudeH: 300, claudeOpen: false, claudeMax: false, ...readJSON<Partial<Layout>>(LKEY, {}) };
+const settings0: Settings = { theme: "dark", fontSize: 14, formatOnSave: false, claudeMode: "acceptEdits", copyOnSelect: true, autoSave: true, buildMode: "auto", parallelBuilds: "auto", javaHome: "", androidHome: "", model: "", effort: "", keepWarmMin: 4, suggestPrompts: false, showThinking: true, chatSize: 14, vimInput: false, uiZoom: 1.1, chatFont: "sans", ...readJSON<Partial<Settings>>(SKEY, {}) };
+const layout0: Layout = { tree: 264, claude: 460, term: 240, claudeDock: "side", claudeH: 300, claudeOpen: false, claudeMax: false, ...readJSON<Partial<Layout>>(LKEY, {}) };
 export function applyTheme(s: Settings) {
   if ((window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__) import("@tauri-apps/api/webview").then((m) => m.getCurrentWebview().setZoom(s.uiZoom || 1)).catch(() => {});
   document.documentElement.dataset.theme = s.theme;
@@ -156,7 +159,7 @@ const toBlocks = (text: string, images?: string[]) => images?.length
 async function ensureLive(sid: string) {
   if (live.has(sid)) return;
   const st = useStore.getState(); const p = projOf(sid); const s = sessOf(sid); if (!p || !s) throw new Error("session not found");
-  await api.claudeStart({ id: sid, cwd: cwdOf(p, s), resume: s.cliId, mode: s.mode, model: s.modelPref, effort: s.effort, fork: s.fork, suggest: st.settings.suggestPrompts });
+  await api.claudeStart({ id: sid, cwd: cwdOf(p, s), resume: s.cliId, mode: s.mode, model: s.modelPref, effort: s.effort, fork: s.fork, suggest: st.settings.suggestPrompts, addDirs: s.addDirs });
   live.add(sid); mapSession(sid, () => ({ fork: false, lastTotal: 0, restart: false }));
 }
 async function writeLine(sid: string, obj: unknown) {
@@ -250,7 +253,7 @@ export const useStore = create<S>((set, get) => {
     projects: initial.projects, activeId: initial.activeId ?? initial.projects[0]?.id, overlay: null, searchTab: "all", searchQ: "", searchScope: "", center: "editor",
     runs: {}, runInfo: {},
     drafts: {}, setDraft: (key, text) => set((st) => ({ drafts: { ...st.drafts, [key]: text } })),
-    showTree: true, showClaude: layout0.claudeOpen, showTerm: false, keymap: buildKeymap(userOverrides), keymapSource: "built-in defaults",
+    showTree: layout0.treeOpen ?? true, showClaude: layout0.claudeOpen, showTerm: false, keymap: buildKeymap(userOverrides), keymapSource: "built-in defaults",
     cursor: { line: 1, col: 1 }, settings: settings0, layout: layout0, nav: { stack: [], idx: -1 },
 
     flash: (t) => { set({ toast: t }); setTimeout(() => get().toast === t && set({ toast: undefined }), 2400); },
@@ -595,6 +598,37 @@ export const useStore = create<S>((set, get) => {
       try { await writeLine(sid, { type: "control_response", response: { subtype: "success", request_id: id, response } }); } catch (e) { get().flash(String(e).slice(0, 120)); return; }
       mapSession(sid, (x) => { const msgs = resolveCard(x.msgs, id, apply); return { msgs, status: msgs.some((m) => (m.kind === "perm" || m.kind === "ask" || m.kind === "plan") && m.state === "pending") ? "waiting" : "working" }; });
     },
+    /** Ctrl+B: move a running tool (a long Bash command) to the background so Claude can carry on. */
+    backgroundTool: async (sid, toolUseId) => {
+      try { const r = await ctl(sid, "background_tasks", { tool_use_id: toolUseId }); get().flash(r.backgrounded ? "Running in the background" : "That command is not running any more"); }
+      catch (e) { get().flash(String(e).slice(0, 100)); }
+    },
+    stopTask: async (sid, taskId) => { try { await ctl(sid, "stop_task", { task_id: taskId }); } catch (e) { get().flash(String(e).slice(0, 100)); } },
+    /** Ctrl+X Ctrl+S: interrupt what Claude is doing and send this message right now instead of queueing it. */
+    sendNow: async (sid, text) => {
+      const s = sessOf(sid); if (!s) return;
+      if (s.status === "working" || s.status === "waiting") {
+        get().stop(sid);
+        for (let i = 0; i < 50; i++) { await new Promise((r) => setTimeout(r, 100)); const x = sessOf(sid); if (x && x.status !== "working" && x.status !== "waiting") break; }
+      }
+      await get().send(text, sid);
+    },
+    /** Stop the process so the next message starts a fresh one that resumes the same conversation (reloads plugins, settings, directories). */
+    restartSession: (sid) => { const p = projOf(sid); if (!p) return; if (live.has(sid)) { intentionalStop.add(sid); api.claudeStop(sid); live.delete(sid); } patchSession(p.id, sid, () => ({ restart: false })); get().flash("Claude will reload on your next message"); },
+    addDir: (sid, dir) => { const p = projOf(sid); if (!p) return; patchSession(p.id, sid, (x) => ({ addDirs: [...new Set([...(x.addDirs ?? []), dir])] })); get().restartSession(sid); },
+    setColor: (sid, c) => { const p = projOf(sid); if (p) patchSession(p.id, sid, () => ({ color: c })); },
+    /** Rewind the conversation to just before a message of yours (and optionally put the files back as they were then). */
+    rewindSession: async (sid, msgIndex, files) => {
+      const p = projOf(sid); const s = sessOf(sid); if (!p || !s) return;
+      const target = s.msgs[msgIndex]; if (!target || target.kind !== "user") return;
+      const keep = s.msgs.slice(0, msgIndex).filter((m) => m.kind === "user" && !m.text.startsWith("!")).length;
+      if (files) { const cps = s.msgs.map((m, i) => [m, i] as const).filter(([m, i]) => i > msgIndex && m.kind === "checkpoint" && !m.restored).reverse(); for (const [, i] of cps) await get().restoreCheckpoint(sid, i); }
+      let cli = s.cliId;
+      if (s.cliId) { try { cli = await api.claudeRewind(cwdOf(p, s), s.cliId, keep); } catch (e) { get().flash("Could not rewind: " + String(e).slice(0, 80)); return; } }
+      if (live.has(sid)) { intentionalStop.add(sid); api.claudeStop(sid); live.delete(sid); }
+      patchSession(p.id, sid, (x) => ({ cliId: cli, msgs: x.msgs.slice(0, msgIndex), status: "idle", queue: [], todos: undefined, lastTotal: 0, fork: false }));
+      get().setDraft(sid + "@" + p.id, target.text); get().flash(files ? "Rewound conversation and files" : "Rewound conversation");
+    },
     /** `!command` in the chat box: run it in the session's folder and show the output as a tool card (Claude is not involved). */
     runShellInChat: async (sid, cmd) => {
       const p = cur(); const s = p?.sessions.find((x) => x.id === sid); if (!p || !s) return;
@@ -674,6 +708,17 @@ setDisplayHook(async (path) => {
 
 // Route Claude process events (any project, even sleeping ones) into session state.
 const turnGen = new Map<string, number>();
+const ctlWait = new Map<string, { ok: (r: any) => void; no: (e: Error) => void }>();
+/** Ask the running Claude process something over its control channel (models, context, usage, hooks, MCP, background tasks …). Starts it if needed. */
+export async function ctl(sid: string, subtype: string, extra: Record<string, unknown> = {}, timeoutMs = 15000): Promise<any> {
+  await ensureLive(sid);
+  const id = rid();
+  return new Promise((ok, no) => {
+    const t = setTimeout(() => { ctlWait.delete(id); no(new Error(subtype + " timed out")); }, timeoutMs);
+    ctlWait.set(id, { ok: (r) => { clearTimeout(t); ok(r); }, no: (e) => { clearTimeout(t); no(e); } });
+    api.claudeWrite(sid, JSON.stringify({ type: "control_request", request_id: id, request: { subtype, ...extra } })).catch((e) => { clearTimeout(t); ctlWait.delete(id); no(new Error(String(e))); });
+  });
+}
 let wired = false;
 export async function wireClaude() {
   if (wired) return; wired = true;
@@ -688,6 +733,7 @@ export async function wireClaude() {
     }
     if (e.stderr) { const t = e.stderr.trim(); if (t) mapSession(e.id, (x) => ({ msgs: [...x.msgs, { kind: "error", text: t.slice(0, 400) }] })); return; }
     if (!e.line) return;
+    if (e.line.includes('"control_response"')) { try { const j = JSON.parse(e.line); const w = ctlWait.get(j.response?.request_id); if (w) { ctlWait.delete(j.response.request_id); if (j.response.subtype === "success") w.ok(j.response.response ?? {}); else w.no(new Error(String(j.response.error ?? "failed"))); return; } } catch { /* fall through */ } }
     const sess = proj.sessions.find((x) => x.id === e.id);
     for (const ev of parse(e.line, cwdOf(proj, sess))) {
       if (ev.t === "delta") { queueDelta(e.id, ev.block, ev.text); continue; }
@@ -755,3 +801,6 @@ useStore.subscribe((s) => {
 useStore.subscribe((st, prev) => { if (st.showClaude !== prev.showClaude && st.layout.claudeOpen !== st.showClaude) st.setLayout({ claudeOpen: st.showClaude }); });
 
 if (typeof window !== "undefined") window.addEventListener("blur", () => { const st = useStore.getState(); if (st.settings.autoSave) void st.flushSaves(); });
+
+// The file tree is for people; remember when it was hidden so an agent-first layout survives restarts.
+useStore.subscribe((s, prev) => { if (s.showTree !== prev.showTree) { try { localStorage.setItem(LKEY, JSON.stringify({ ...readJSON<Partial<Layout>>(LKEY, {}), treeOpen: s.showTree })); } catch { /* ignore */ } } });

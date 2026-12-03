@@ -82,3 +82,19 @@ Legend: ✅ done · ➕ done and better than the CLI · ⏳ not yet
 | Context / cost / plan usage | ➕ always-visible ring, chips, per-turn footer |
 | Checkpoints & rewind | ➕ per-turn file checkpoints with Restore/Undo; ⏳ rewind of the *conversation* |
 | Background agents (`claude agents`, `--bg`), hooks editor, status line, vim mode, output styles, voice | ⏳ |
+
+
+## Round 3 (everything the CLI does that Tern lacked)
+The CLI's control channel (probed with the installed 2.1.335) offers: `list_models`, `get_context_usage`, `get_usage`, `get_status`, `mcp_status/toggle/reconnect`, `get_hooks_listing`, `list_permission_rules`, `background_tasks`, `stop_task`, `get_task_output`, `rewind_files`, `side_question`, `set_max_thinking_tokens`, `export_conversation` … Tern now uses these for its screens (`ctl()` in store.ts), so they show what the CLI knows.
+
+| Feature | Tern |
+|---|---|
+| Every terminal-only command (`/config /permissions /hooks /doctor /login /logout /output-style /theme /vim /add-dir /rewind /color /focus /reload-plugins /bug /ide`) | ✅ native screens |
+| Rewind the *conversation* (Esc Esc) | ✅ forks the transcript before your message, optional file restore |
+| Tool input shown as it is typed, running command with timer, no generic loader | ✅ |
+| Ctrl+B background a running command; background task chips with live output and Stop | ✅ |
+| Ctrl+X Ctrl+S send now (interrupt + send) | ✅ |
+| Status line from settings.json | ✅ |
+| Files dragged from Finder → `@paths` | ✅ |
+| Agent Mode (⌘⌥A): file tree hidden, chat full width; tree visibility remembered | ➕ |
+| Not done: voice, `/ultrareview` cloud launch, remote control, Chrome integration, `side_question` UI, `get_workspace_diff` panel |

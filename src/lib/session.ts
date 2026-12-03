@@ -1,11 +1,11 @@
-import { Msg, Ev, Usage, ZERO_USAGE, SessionInfo, Todo, AgentInfo, isAgentTool } from "./claude";
+import { BgTask, Msg, Ev, Usage, ZERO_USAGE, SessionInfo, Todo, AgentInfo, isAgentTool } from "./claude";
 
 export type Status = "idle" | "working" | "waiting" | "done" | "error";
 /** The part of a session that Claude's event stream drives. */
 export interface ConvoFields {
   msgs: Msg[]; status: Status; cliId?: string; model?: string; info?: SessionInfo;
   ctx?: number; window?: number; usage: Usage; cost: number; lastTotal?: number;
-  todos?: Todo[]; suggestion?: string; thinkingTokens?: number; compacting?: boolean; turns: number;
+  todos?: Todo[]; tasks?: BgTask[]; suggestion?: string; thinkingTokens?: number; compacting?: boolean; turns: number;
 }
 export const blankConvo = (): ConvoFields => ({ msgs: [], status: "idle", usage: { ...ZERO_USAGE }, cost: 0, turns: 0 });
 
@@ -91,6 +91,17 @@ export function reduce(s: ConvoFields, ev: Ev, now = Date.now()): Partial<ConvoF
     case "agent": {
       const m = mapTool(s.msgs, ev.toolUseId, (t) => ({ ...t, agent: { description: "", type: "agent", status: "running", tokens: 0, tools: 0, ms: 0, ...(t.agent ?? {}), ...clean(ev.patch) } as AgentInfo }));
       return m ? { msgs: m } : {};
+    }
+    case "tasks": return { tasks: ev.tasks };
+    case "toolInput": {
+      const i = lastIdx(s.msgs, (m) => m.kind === "tool" && m.state === "run" && !!m.open);
+      if (i < 0) return {};
+      const msgs = [...s.msgs]; const t = msgs[i] as Tool; const raw = (t.raw ?? "") + ev.partial;
+      const grab = (k: string) => { const m = new RegExp(`"${k}"\\s*:\\s*"((?:[^"\\\\]|\\\\.)*)`).exec(raw); if (!m) return undefined; try { return JSON.parse(`"${m[1]}"`) as string; } catch { return m[1].replace(/\\n/g, "\n").replace(/\\"/g, '"'); } };
+      const input: Record<string, unknown> = { ...(t.input ?? {}) };
+      for (const k of ["command", "file_path", "path", "pattern", "url", "description", "prompt", "content", "old_string", "new_string"]) { const v = grab(k); if (v !== undefined) input[k] = v; }
+      const summary = t.name === "Bash" ? String(input.description ?? input.command ?? t.summary) : String(input.file_path ?? input.path ?? input.pattern ?? input.url ?? input.description ?? t.summary);
+      msgs[i] = { ...t, raw, input, summary: summary.split("\n")[0].slice(0, 120) }; return { msgs };
     }
     case "thinkingTokens": return { thinkingTokens: ev.n };
     case "status": return { compacting: ev.status === "compacting" };

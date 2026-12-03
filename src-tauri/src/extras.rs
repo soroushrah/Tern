@@ -590,6 +590,30 @@ pub fn read_image(path: String) -> Result<String, String> {
     Ok(format!("data:{};base64,{}", mime, o))
 }
 
+/// Rewind a conversation: copy its transcript up to (not including) the `keep`-th user prompt into a new session, so Claude resumes from there.
+pub fn rewind_impl(root: &str, home: &str, id: &str, keep: usize) -> Result<String, String> {
+    if !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') { return Err("bad id".into()); }
+    let dir = project_dir(root, home);
+    let t = std::fs::read_to_string(dir.join(format!("{id}.jsonl"))).map_err(|e| e.to_string())?;
+    let n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(1) ^ ((std::process::id() as u128) << 64);
+    let new = format!("{:08x}-{:04x}-4{:03x}-a{:03x}-{:012x}", (n >> 8) as u32, (n >> 40) as u16, (n >> 56) as u16 & 0xfff, (n >> 72) as u16 & 0xfff, (n >> 24) as u64 & 0xffffffffffff);
+    let mut prompts = 0usize; let mut out = String::new();
+    for l in t.lines() {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(l) {
+            if v["type"] == "user" && v["isSidechain"] != true && v["isMeta"] != true {
+                let c = &v["message"]["content"];
+                let is_prompt = c.is_string() || c.as_array().map(|a| a.iter().any(|b| b["type"] == "text" || b["type"] == "image")).unwrap_or(false);
+                if is_prompt { if prompts == keep { break; } prompts += 1; }
+            }
+        }
+        out.push_str(&l.replace(id, &new)); out.push('\n');
+    }
+    std::fs::write(dir.join(format!("{new}.jsonl")), out).map_err(|e| e.to_string())?;
+    Ok(new)
+}
+#[tauri::command]
+pub fn claude_rewind(root: String, id: String, keep: usize) -> Result<String, String> { rewind_impl(&root, &home(), &id, keep) }
+
 #[tauri::command]
 pub fn home_dir() -> String { home() }
 
@@ -659,6 +683,23 @@ pub fn claude_transcript(root: String, id: String) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn rewind_keeps_only_the_prompts_before_the_chosen_one() {
+        let d = std::env::temp_dir().join(format!("tern-rewind-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let (home, root) = (d.join("home"), d.join("proj"));
+        std::fs::create_dir_all(&root).unwrap();
+        let pd = super::project_dir(root.to_str().unwrap(), home.to_str().unwrap());
+        std::fs::create_dir_all(&pd).unwrap();
+        let l = |t: &str, c: &str| format!("{{\"type\":\"{t}\",\"sessionId\":\"abc\",\"message\":{{\"content\":{c}}}}}\n");
+        let all = [l("user", "\"one\""), l("assistant", "[{\"type\":\"text\",\"text\":\"a1\"}]"), l("user", "[{\"type\":\"tool_result\",\"content\":\"x\"}]"), l("user", "\"two\""), l("assistant", "[{\"type\":\"text\",\"text\":\"a2\"}]")].concat();
+        std::fs::write(pd.join("abc.jsonl"), all).unwrap();
+        let new = super::rewind_impl(root.to_str().unwrap(), home.to_str().unwrap(), "abc", 1).unwrap();
+        let t = std::fs::read_to_string(pd.join(format!("{new}.jsonl"))).unwrap();
+        assert!(t.contains("one") && t.contains("a1") && !t.contains("two") && !t.contains("a2"), "{t}");
+        assert!(!t.contains("\"abc\"") && t.contains(&new));
+    }
 
     #[test]
     fn slash_commands_and_history_are_discovered() {

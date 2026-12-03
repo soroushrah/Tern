@@ -6,7 +6,8 @@ import { ResumePicker } from "./ResumePicker";
 import { copyText, selectedText } from "../lib/clipboard";
 import { api, Slash, Hist } from "../lib/api";
 import { Rich } from "./Markdown";
-import { fmtK } from "./chat";
+import { fmtK, SidCtx, Elapsed } from "./chat";
+import { TaskView } from "./ClaudeScreens";
 import { OpenAgent, ExpandAll, AgentView, collectAgents, ToolCard, PermCard, AskCard, PlanCard, TurnFooter, TodoPanel, ContextRing, Thinking, fmtCost, pct, untilReset } from "./chat";
 import { ClaudeScreen, SCREEN_CMDS, Screen } from "./ClaudeScreens";
 import { msgsFromTranscript, type Msg } from "../lib/claude";
@@ -33,11 +34,38 @@ const BUILTIN: Slash[] = [
   { name: "copy", desc: "Copy the whole conversation", source: "built-in" },
   { name: "export", desc: "Save the conversation as Markdown", source: "built-in" },
   { name: "diff", desc: "Review the files Claude changed", source: "built-in" },
+  { name: "config", desc: "Claude settings (model, style, env…)", source: "built-in" },
+  { name: "permissions", desc: "Allow / ask / deny rules", source: "built-in" },
+  { name: "hooks", desc: "Commands that run around tool calls", source: "built-in" },
+  { name: "doctor", desc: "Check install, sign-in, settings, MCP", source: "built-in" },
+  { name: "login", desc: "Sign in to Anthropic", source: "built-in" },
+  { name: "logout", desc: "Sign out", source: "built-in" },
+  { name: "output-style", desc: "How Claude writes", source: "built-in" },
+  { name: "theme", desc: "Dark / light, fonts, size, vim keys", source: "built-in" },
+  { name: "add-dir", desc: "Give Claude another folder", source: "built-in" },
+  { name: "rewind", desc: "Go back to an earlier message", source: "built-in" },
+  { name: "vim", desc: "Toggle vim keys in the message box", source: "built-in" },
+  { name: "color", desc: "Colour this session's tab", source: "built-in" },
+  { name: "focus", desc: "Hide tool calls, read just the answers", source: "built-in" },
+  { name: "reload-plugins", desc: "Restart Claude to reload plugins and settings", source: "built-in" },
+  { name: "bug", desc: "Report a problem to Anthropic", source: "built-in" },
+  { name: "ide", desc: "About the IDE connection", source: "built-in" },
   { name: "expand", desc: "Show every tool call and thought (Ctrl+O)", source: "built-in" },
 ];
 // Interactive Claude Code commands that need the real terminal UI; they cannot run through `claude -p`.
-const TERMINAL_ONLY = new Set(["config", "init", "login", "logout", "permissions", "vim", "hooks", "ide", "doctor", "bug", "theme", "terminal-setup"]);
+const TERMINAL_ONLY = new Set<string>([]);
 
+/** What Claude is doing right now, exactly — the running command, the file being written, thinking — never a generic "working". */
+function ActivityLine({ s }: { s: Session }) {
+  const last = [...s.msgs].reverse().find((m) => m.kind !== "turn");
+  const running = (() => { const walk = (l: Msg[]): Extract<Msg, { kind: "tool" }> | undefined => { for (let i = l.length - 1; i >= 0; i--) { const m = l[i]; if (m.kind === "tool") { const k = m.kids && walk(m.kids); if (k) return k; if (m.state === "run" && !m.agent) return m; } } return undefined; }; return walk(s.msgs); })();
+  if (s.status === "waiting") return <div className="thinking act">⏸ Waiting for your answer above</div>;
+  if (s.compacting) return <div className="thinking act"><span className="spin" /> Compacting the conversation…</div>;
+  if (last?.kind === "text" && last.streaming) return null; // the words are appearing — no loader needed
+  if (running) return <div className="thinking act"><span className="spin" /> {running.name === "Bash" ? "Running" : running.name === "Read" ? "Reading" : running.name === "Write" || running.name === "Edit" ? "Writing" : "Using"} <b>{running.name}</b> <code className="actcmd">{running.summary}</code> <Elapsed t0={running.t0} /></div>;
+  if (last?.kind === "thinking" && last.streaming) return null; // its text is on screen
+  return <div className="thinking act"><span className="spin" /> {s.thinkingTokens ? `Thinking · ${s.thinkingTokens} tokens` : "Waiting for the model…"}</div>;
+}
 function PaneHeader({ s, index, multi, onReview }: { s?: Session; index: number; multi: boolean; onReview: () => void }) {
   const { closeSession } = useStore();
   return (
@@ -89,7 +117,7 @@ function Checkpoint({ m, onFiles, onRestore }: { m: Extract<Msg, { kind: "checkp
 const STATUS: Record<string, string> = { working: "var(--clay)", waiting: "var(--amber, #e6b450)", done: "var(--green)", error: "var(--red)", idle: "var(--fa)" };
 
 function SessionPane({ p, s, index, multi, focused }: { p: Project; s?: Session; index: number; multi: boolean; focused: boolean }) {
-  const { newSession, setSession, send: sendTo, stop: stopSession, setCenter, setSessionMode, setModel, setEffort, renameSession, resumeSession, flash, settings, drafts, setDraft, restoreCheckpoint, wtMerge, wtDiscard, answerCard, unqueue, dismissSuggestion, forkSession } = useStore();
+  const { newSession, setSession, send: sendTo, stop: stopSession, setCenter, setSessionMode, setModel, setEffort, restartSession, setColor, backgroundTool, sendNow, renameSession, resumeSession, flash, settings, drafts, setDraft, restoreCheckpoint, wtMerge, wtDiscard, answerCard, unqueue, dismissSuggestion, forkSession } = useStore();
   const rate = useStore((x) => x.rate);
   const send = (t: string) => { const im = imgs; setImgs([]); return sendTo(t, s?.id, im.length ? { images: im } : undefined); };
   const stop = () => stopSession(s?.id);
@@ -104,6 +132,18 @@ function SessionPane({ p, s, index, multi, focused }: { p: Project; s?: Session;
   const [find, setFind] = useState<string | null>(null);
   const [agentId, setAgentId] = useState<string | null>(null);
   const [expandAll, setExpandAll] = useState(false);
+  const [focusMode, setFocusMode] = useState(false);
+  const chordX = useRef(0); const [taskOpen, setTaskOpen] = useState<string | null>(null);
+  const [vim, setVim] = useState<"insert" | "normal">("insert"); const vimPending = useRef("");
+  const [statusLine, setStatusLine] = useState("");
+  useEffect(() => { // the user's own Claude Code status line (settings.json "statusLine"), refreshed after each turn
+    if (!s || s.status === "working") return; let dead = false;
+    (async () => { try { const h = await api.homeDir(); const cfg = JSON.parse(await api.readFile(h + "/.claude/settings.json")); const cmd = cfg.statusLine?.command; if (!cmd) { if (!dead) setStatusLine(""); return; }
+      const j = JSON.stringify({ session_id: s.cliId, model: { id: s.model, display_name: s.model }, workspace: { current_dir: cwdOf(p, s), project_dir: p.root }, cost: { total_cost_usd: s.cost }, version: s.info?.version });
+      const out = await api.shellExec(cwdOf(p, s), `printf '%s' '${j.replace(/'/g, "'\\''")}' | ${cmd}`); if (!dead) setStatusLine(out.split("\n")[0].replace(/\x1b\[[0-9;]*m/g, "").slice(0, 200)); } catch { if (!dead) setStatusLine(""); } })();
+    return () => { dead = true; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [s?.status, s?.turns, s?.id]);
   const agents = s ? collectAgents(s.msgs) : [];
   const agentOpen = agents.find((x) => x.id === agentId);
   const streamRef = useRef<HTMLDivElement>(null);
@@ -157,6 +197,11 @@ function SessionPane({ p, s, index, multi, focused }: { p: Project; s?: Session;
   const run = (name: string, rest = "") => {
     if (name === "resume") return openResume();
     if (name === "model" && rest && s) { setText(""); setModel(s.id, rest.trim()); flash("Model: " + rest.trim()); return; }
+    if (name === "vim") { setText(""); useStore.getState().setSettings({ vimInput: !settings.vimInput }); flash(settings.vimInput ? "Vim keys off" : "Vim keys on — Esc for normal mode"); return; }
+    if (name === "color") { setText(""); if (s) { const C = ["#e08a63", "#7aa2ff", "#8fd19e", "#b794f6", "#f2b66d", "#f08aa0"]; const i = C.indexOf(s.color ?? ""); setColor(s.id, rest || C[(i + 1) % C.length]); } return; }
+    if (name === "focus") { setText(""); setFocusMode(!focusMode); flash(focusMode ? "Showing everything" : "Focus: only answers"); return; }
+    if (name === "reload-plugins") { setText(""); if (s) restartSession(s.id); return; }
+    if (name === "bug") { setText(""); api.openUrl("https://github.com/anthropics/claude-code/issues/new"); return; }
     if (name === "rename") { setText(""); const t = rest || prompt("Rename session", s?.title ?? ""); if (t && s) renameSession(s.id, t); return; }
     if (name === "effort") { setText(""); if (s) { if (["low", "medium", "high", "xhigh", "max"].includes(rest)) setEffort(s.id, rest); else setScreen("model"); } return; }
     if (name === "copy" || name === "export") {
@@ -179,14 +224,46 @@ function SessionPane({ p, s, index, multi, focused }: { p: Project; s?: Session;
     if (t.startsWith("/") && !imgs.length) { const [w, ...r] = t.slice(1).split(/\s+/); return run(w, r.join(" ")); }
     send(text); setText("");
   };
-  const pick = (c: Slash) => { if (["resume", "clear", "new", "compact", "rename", "effort", "copy", "export", "diff", "expand"].includes(c.name) || SCREEN_CMDS[c.name]) run(c.name); else setText(`/${c.name} `); };
+  const pick = (c: Slash) => { if (["resume", "clear", "new", "compact", "vim", "color", "focus", "reload-plugins", "bug", "rename", "effort", "copy", "export", "diff", "expand"].includes(c.name) || SCREEN_CMDS[c.name]) run(c.name); else setText(`/${c.name} `); };
+  /** A small vim for the message box: Esc → normal; h j k l w b 0 $ x dd i a A I o. Returns true when it handled the key. */
+  const vimKey = (e: React.KeyboardEvent<HTMLTextAreaElement>): boolean => {
+    const ta = e.currentTarget;
+    if (vim === "insert") { if (e.key === "Escape" && !items.length && !fitems.length) { e.preventDefault(); setVim("normal"); vimPending.current = ""; return true; } return false; }
+    if (e.metaKey || e.ctrlKey || e.altKey) return false;
+    if (e.key === "Enter") { return false; }
+    e.preventDefault();
+    const v = ta.value; const pos = ta.selectionStart; const set = (n: number) => ta.setSelectionRange(n, n);
+    const ls = v.lastIndexOf("\n", pos - 1) + 1; const le = (() => { const i = v.indexOf("\n", pos); return i < 0 ? v.length : i; })();
+    const k = e.key;
+    if (vimPending.current === "d") { vimPending.current = ""; if (k === "d") { const a = ls, b = Math.min(v.length, le + 1); setText(v.slice(0, a) + v.slice(b)); requestAnimationFrame(() => set(a)); } return true; }
+    switch (k) {
+      case "i": setVim("insert"); break;
+      case "a": setVim("insert"); set(Math.min(v.length, pos + 1)); break;
+      case "A": setVim("insert"); set(le); break;
+      case "I": setVim("insert"); set(ls); break;
+      case "o": { setText(v.slice(0, le) + "\n" + v.slice(le)); setVim("insert"); requestAnimationFrame(() => set(le + 1)); break; }
+      case "h": set(Math.max(ls, pos - 1)); break;
+      case "l": set(Math.min(le, pos + 1)); break;
+      case "j": { const n = le + 1; if (n <= v.length) { const e2 = v.indexOf("\n", n); set(Math.min(n + (pos - ls), e2 < 0 ? v.length : e2)); } break; }
+      case "k": { if (ls > 0) { const ps = v.lastIndexOf("\n", ls - 2) + 1; set(Math.min(ps + (pos - ls), ls - 1)); } break; }
+      case "0": set(ls); break;
+      case "$": set(le); break;
+      case "w": { const m = /\s+\S|$/.exec(v.slice(pos + 1)); set(m ? pos + 1 + m[0].length - (m[0].trim() ? 1 : 0) : v.length); break; }
+      case "b": { const before = v.slice(0, pos).replace(/\s+$/, ""); set(Math.max(0, before.search(/\S+$/))); break; }
+      case "x": setText(v.slice(0, pos) + v.slice(pos + 1)); requestAnimationFrame(() => set(pos)); break;
+      case "d": vimPending.current = "d"; break;
+      case "Escape": break;
+    }
+    return true;
+  };
   const lastBefore = (i: number, kind: "text" | "user") => { for (let k = i - 1; k >= 0; k--) { const m = s!.msgs[k]; if (m.kind === kind) return m.text; } return ""; };
   const renderMsg = (m: Msg, i: number) => {
     if (!s) return null;
     const live = s.status === "working" || s.status === "waiting";
     if (find) { const hay = JSON.stringify(m.kind === "tool" ? { n: m.name, s: m.summary, r: m.result, k: m.kids } : m).toLowerCase(); if (!hay.includes(find.toLowerCase()) || m.kind === "turn" || m.kind === "checkpoint") return null; }
+    if (focusMode && (m.kind === "tool" || m.kind === "thinking" || m.kind === "checkpoint")) return null;
     switch (m.kind) {
-      case "user": return <div key={i} className="user"><button className="uedit" aria-label="Edit and resend" title="Put this message back in the box to change it" onClick={() => { setText(m.text); setFind(null); }}>Edit</button>{m.images?.map((u, k) => <img key={k} className="uimg" src={u} alt="attached" />)}{m.text}</div>;
+      case "user": return <div key={i} className="user"><button className="uedit" aria-label="Edit and resend" title="Put this message back in the box to change it" onClick={() => { setText(m.text); setFind(null); }}>Edit</button><button className="uedit urew" aria-label="Rewind to here" title="Go back to just before this message (conversation, optionally files)" onClick={() => setScreen("rewind")}>Rewind</button>{m.images?.map((u, k) => <img key={k} className="uimg" src={u} alt="attached" />)}{m.text}</div>;
       case "text": return <Rich key={i} text={m.text} streaming={m.streaming} />;
       case "thinking": return settings.showThinking || !m.streaming ? <Thinking key={i} m={m} live={live && settings.showThinking} /> : null;
       case "tool": return <ToolCard key={m.id || i} m={m} live={live} showThinking={settings.showThinking} />;
@@ -200,12 +277,13 @@ function SessionPane({ p, s, index, multi, focused }: { p: Project; s?: Session;
     }
   };
   return (
-    <OpenAgent.Provider value={setAgentId}><ExpandAll.Provider value={expandAll}>
+    <SidCtx.Provider value={s?.id ?? ""}><OpenAgent.Provider value={setAgentId}><ExpandAll.Provider value={expandAll}>
     <div className={"pane" + (focused ? " focus" : "") + (multi ? " multi" : "")} data-pane={index} onMouseDownCapture={() => { if (s && !focused) setSession(s.id); }}
       onKeyDownCapture={(e) => { if (e.ctrlKey && !e.metaKey && !e.altKey && e.key.toLowerCase() === "c" && (s?.status === "working" || s?.status === "waiting")) { e.preventDefault(); e.stopPropagation(); stop(); } }}>
       {multi || s?.wt ? <PaneHeader s={s} index={index} multi={multi} onReview={() => s?.wt && setDiff({ title: `${s.wt.branch} → ${s.wt.base}`, a: s.wt.baseSha, files: [] })} /> : null}
       {agentOpen && s && <AgentView m={agentOpen} all={agents} onOpen={setAgentId} onClose={() => setAgentId(null)} live={s.status === "working"} />}
-      {screen && s && <ClaudeScreen screen={screen} p={p} s={s} onClose={() => setScreen(null)} />}
+      {taskOpen && s && <TaskView sid={s.id} task={s.tasks?.find((t) => t.id === taskOpen)} id={taskOpen} onClose={() => setTaskOpen(null)} />}
+      {screen && s && <ClaudeScreen screen={screen} p={p} s={s} onClose={() => setScreen(null)} onOpenAgent={setAgentId} />}
       {hist && <ResumePicker hist={hist} onPick={loadHist} onClose={() => setHist(null)} />}
       {diff && s && <AgentDiff cwd={cwdOf(p, s)} {...diff} onClose={() => setDiff(null)} wt={s.wt ? { base: s.wt.base, branch: s.wt.branch, merged: !!s.wt.merged, merge: () => wtMerge(s.id), discard: () => { setDiff(null); wtDiscard(s.id); } } : undefined} />}
       {find !== null && <div className="fbar"><input autoFocus aria-label="Search this conversation" placeholder="Search this conversation…" value={find} onChange={(e) => setFind(e.target.value)} onKeyDown={(e) => { if (e.key === "Escape") setFind(null); }} /><button className="chip" aria-label="Close search" onClick={() => setFind(null)}>✕</button></div>}
@@ -217,7 +295,7 @@ function SessionPane({ p, s, index, multi, focused }: { p: Project; s?: Session;
       }}>
         {!s && <div className="empty"><div><div className="big">Claude</div><div>Start a session. Each session is its own Claude Code process in <b>{p.name}</b>.</div><button className="primary" onClick={() => newSession()}>New session</button></div></div>}
         {s?.msgs.map((m, i) => renderMsg(m, i))}
-        {s && (s.status === "working" || s.status === "waiting") && <div className="thinking"><span className="spin" /> {s.status === "waiting" ? "Waiting for you…" : s.compacting ? "Compacting the conversation…" : s.thinkingTokens ? `Thinking · ${s.thinkingTokens} tokens` : "Working…"}</div>}
+        {s && (s.status === "working" || s.status === "waiting") && <ActivityLine s={s} />}
         <div ref={end} />
       </div>
       <div className="dock">
@@ -230,6 +308,7 @@ function SessionPane({ p, s, index, multi, focused }: { p: Project; s?: Session;
           </div>
           <div className="smfoot"><span><kbd>↑↓</kbd> navigate</span><span><kbd>⏎</kbd> select</span><span><kbd>esc</kbd> close</span><span className="spacer" /><span>{items.length} command{items.length > 1 ? "s" : ""}</span></div>
         </div>}
+        {s?.tasks && s.tasks.length > 0 && <div className="agentstrip" role="group" aria-label="Background tasks">{s.tasks.map((t) => <button key={t.id} className="achip" onClick={() => setTaskOpen(t.id)} title="Open this background task"><span className="adot running" />{t.description || t.kind}</button>)}</div>}
         {agents.length > 0 && <div className="agentstrip" role="group" aria-label="Sub-agents">{agents.map((x) => <button key={x.id} className="achip" onClick={() => setAgentId(x.id)} title="Open this sub-agent"><span className={"adot " + x.agent!.status} />{x.agent!.description || x.agent!.type}<small>{fmtK(x.agent!.tokens)}</small></button>)}</div>}
         {s && s.todos && s.todos.length > 0 && <TodoPanel todos={s.todos} />}
         {s?.queue && s.queue.length > 0 && <div className="queue" aria-label="Queued messages">{s.queue.map((q, i) => <span key={i} className="qchip" title="Sent when Claude finishes">{q.slice(0, 40)}<button aria-label="Remove queued message" onClick={() => unqueue(s.id, i)}>✕</button></span>)}</div>}
@@ -238,10 +317,12 @@ function SessionPane({ p, s, index, multi, focused }: { p: Project; s?: Session;
           <div className="smlist">{fitems.map((f, i) => <button key={f} role="option" aria-selected={i === sel} className={"smi" + (i === sel ? " on" : "")} onMouseMove={() => setSel(i)} onMouseDown={(e) => e.preventDefault()} onClick={() => pickFile(f)}><span className="sicon">@</span><span className="stext"><span className="sname">{f.split("/").pop()}</span><span className="sdesc">{f}</span></span></button>)}</div>
         </div>}
         {changed > 0 && (!multi || focused) && <div className="changes"><Icon n="diff" c="var(--clay)" /><span>{changed} file{changed > 1 ? "s" : ""} changed</span><button className="primary" onClick={() => setCenter("review")}>Review</button></div>}
+        {statusLine && <div className="statusline" aria-label="Status line">{statusLine}</div>}
         <div className="composer">
           {imgs.length > 0 && <div className="imgs">{imgs.map((u, i) => <span key={i} className="imgchip"><img src={u} alt="pasted" /><button aria-label="Remove image" onClick={() => setImgs(imgs.filter((_, j) => j !== i))}>✕</button></span>)}</div>}
-          <textarea aria-label="Ask Claude" placeholder="Ask Claude…" value={text} onChange={(e) => setText(e.target.value)} onPaste={onPaste}
+          <textarea aria-label="Ask Claude" placeholder={settings.vimInput && vim === "normal" ? "-- NORMAL --  (i to type)" : "Ask Claude…"} value={text} onChange={(e) => setText(e.target.value)} onPaste={onPaste}
             onKeyDown={(e) => {
+              if (settings.vimInput && vimKey(e)) return;
               if (fitems.length) {
                 if (e.key === "ArrowDown") { e.preventDefault(); setSel((sel + 1) % fitems.length); return; }
                 if (e.key === "ArrowUp") { e.preventDefault(); setSel((sel - 1 + fitems.length) % fitems.length); return; }
@@ -250,6 +331,9 @@ function SessionPane({ p, s, index, multi, focused }: { p: Project; s?: Session;
               }
               if (e.key === "Escape" && (s?.status === "working" || s?.status === "waiting")) { e.preventDefault(); stop(); return; }
               if (e.key === "Tab" && e.shiftKey) { e.preventDefault(); toggleMode(); return; }
+              if (e.ctrlKey && e.key.toLowerCase() === "b" && s) { e.preventDefault(); const walk = (l: Msg[]): Extract<Msg, { kind: "tool" }> | undefined => { for (let i = l.length - 1; i >= 0; i--) { const m = l[i]; if (m.kind === "tool") { const k = m.kids && walk(m.kids); if (k) return k; if (m.state === "run" && m.name === "Bash") return m; } } return undefined; }; const t = walk(s.msgs); if (t) void backgroundTool(s.id, t.id); else flash("No command is running"); return; }
+              if (e.ctrlKey && e.key.toLowerCase() === "x") { e.preventDefault(); chordX.current = Date.now(); return; }
+              if (e.ctrlKey && e.key.toLowerCase() === "s" && Date.now() - chordX.current < 1500) { e.preventDefault(); chordX.current = 0; const t = text.trim(); if (t && s) { setText(""); void sendNow(s.id, t); } return; }
               if (e.ctrlKey && e.key.toLowerCase() === "o") { e.preventDefault(); setExpandAll(!expandAll); return; }
               if (!items.length && !fitems.length && !e.shiftKey && !e.altKey && !e.metaKey && (e.key === "ArrowUp" || e.key === "ArrowDown")) {
                 const ta = e.currentTarget; const h = sentHistory();
@@ -282,7 +366,7 @@ function SessionPane({ p, s, index, multi, focused }: { p: Project; s?: Session;
         </div>
       </div>
     </div>
-    </ExpandAll.Provider></OpenAgent.Provider>
+    </ExpandAll.Provider></OpenAgent.Provider></SidCtx.Provider>
   );
 }
 
@@ -295,6 +379,18 @@ const SPLITS: { id: Split; label: string; icon: React.ReactElement }[] = [
 ];
 
 export function ClaudePanel({ p }: { p: Project }) {
+  useEffect(() => { // files dragged in from Finder become @mentions in the focused session's box
+    let un: (() => void) | undefined;
+    if ((window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__) import("@tauri-apps/api/webview").then((m) => m.getCurrentWebview().onDragDropEvent((ev) => {
+      if (ev.payload.type !== "drop") return;
+      const st = useStore.getState(); const pr = st.projects.find((x) => x.id === st.activeId); const se = pr?.sessions.find((x) => x.id === pr.activeSession); if (!pr || !se) return;
+      const base = cwdOf(pr, se); const key = se.id + "@" + pr.id;
+      const refs = ev.payload.paths.map((f) => "@" + (f.startsWith(base + "/") ? f.slice(base.length + 1) : f)).join(" ");
+      const cur = st.drafts[key] ?? ""; st.setDraft(key, cur + (cur && !cur.endsWith(" ") ? " " : "") + refs + " ");
+      if (!st.showClaude) useStore.setState({ showClaude: true });
+    }).then((f) => { un = f; })).catch(() => {});
+    return () => un?.();
+  }, []);
   const { newSession, newWorktreeSession, setSession, closeSession, setSplit, swapPanes, layout, setLayout, renameSession } = useStore();
   const canMax = layout.claudeDock === "side" && p.tabs.length > 0;
   const ids = paneIds(p);
@@ -321,7 +417,7 @@ export function ClaudePanel({ p }: { p: Project }) {
     <section className="island claude">
       <div className="stabs" role="tablist">
         {p.sessions.map((x) => (
-          <button key={x.id} role="tab" aria-selected={x.id === p.activeSession} className={"stab" + (x.id === p.activeSession ? " active" : "") + (shown.has(x.id) ? " shown" : "")} onClick={() => setSession(x.id)} title={x.wt ? `Worktree ${x.wt.branch}` : x.title}>
+          <button key={x.id} role="tab" aria-selected={x.id === p.activeSession} style={x.color ? { boxShadow: `inset 0 -2px 0 ${x.color}` } : undefined} className={"stab" + (x.id === p.activeSession ? " active" : "") + (shown.has(x.id) ? " shown" : "")} onClick={() => setSession(x.id)} title={x.wt ? `Worktree ${x.wt.branch}` : x.title}>
             <span className={x.status === "working" || x.status === "waiting" ? "pulse" : "sdot"} style={{ background: STATUS[x.status] }} />
             {x.wt && <span className="wtmark" aria-label="Worktree session">⎇</span>}
             <span className="stitle" onDoubleClick={(e) => { e.stopPropagation(); const t = prompt("Rename session", x.title); if (t) renameSession(x.id, t); }}>{x.title}</span>{x.unread && <span className="count">•</span>}

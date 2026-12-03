@@ -101,7 +101,7 @@ function useTypewriter(text: string, streaming?: boolean): string {
   useEffect(() => {
     if (!wasStreaming.current || n >= text.length) return;
     let raf = 0;
-    const step = () => { setN((c) => { const back = target.current - c; if (back <= 0) return c; return Math.min(target.current, c + Math.max(1, Math.ceil(back / 7))); }); raf = requestAnimationFrame(step); };
+    const step = () => { setN((c) => { const back = target.current - c; if (back <= 0) return c; return Math.min(target.current, c + Math.max(1, Math.ceil(back / 4))); }); raf = requestAnimationFrame(step); };
     raf = requestAnimationFrame(step); return () => cancelAnimationFrame(raf);
   }, [text.length > n, wasStreaming.current]); // eslint-disable-line react-hooks/exhaustive-deps
   return wasStreaming.current ? text.slice(0, Math.min(n, text.length)) : text;

@@ -127,3 +127,21 @@ describe("transcript loader for /resume", () => {
     expect((m[2] as any).state).toBe("done"); expect((m[2] as any).result).toBe("ok"); expect((m[0] as any).text).toBe("fix the cart");
   });
 });
+
+describe("live tool input and background tasks", () => {
+  it("builds the command from streamed input_json_delta pieces, before the tool call is complete", async () => {
+    const { reduce, blankConvo } = await import("./session");
+    let st: any = blankConvo();
+    const apply = (line: object) => { for (const ev of parse(JSON.stringify(line), "/p")) st = { ...st, ...reduce(st, ev, 1000) }; };
+    apply({ type: "stream_event", event: { type: "content_block_start", content_block: { type: "tool_use", id: "t1", name: "Bash" } } });
+    for (const x of ['{"command":"npm ', 'run build && echo ', 'done","descr']) apply({ type: "stream_event", event: { type: "content_block_delta", delta: { type: "input_json_delta", partial_json: x } } });
+    const tool = st.msgs.find((m: any) => m.kind === "tool");
+    expect(tool.input.command).toBe("npm run build && echo done");
+    expect(tool.state).toBe("run");
+  });
+  it("tracks background tasks", async () => {
+    const evs = parse(JSON.stringify({ type: "system", subtype: "background_tasks_changed", tasks: [{ task_id: "b1", description: "Sleep", task_type: "local_bash" }] }), "/p");
+    expect(evs[0]).toEqual({ t: "tasks", tasks: [{ id: "b1", description: "Sleep", kind: "local_bash" }] });
+  });
+});
+

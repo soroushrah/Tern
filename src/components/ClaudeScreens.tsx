@@ -1,10 +1,12 @@
 import { useEffect, useState } from "react";
-import { useStore, Session, Project, cwdOf } from "../lib/store";
+import { useStore, Session, Project, cwdOf, ctl } from "../lib/store";
+import type { BgTask } from "../lib/claude";
 import { api } from "../lib/api";
 import { fmtK, fmtCost, untilReset } from "./chat";
+import { ConfigScreen, PermissionsScreen, HooksScreen, DoctorScreen, AccountScreen, StyleScreen, ThemeScreen, AddDirScreen, AgentsScreen, RewindScreen } from "./ClaudeAdmin";
 
-export type Screen = "mcp" | "agents" | "skills" | "plugins" | "usage" | "context" | "cost" | "status" | "memory" | "help" | "model";
-export const SCREEN_CMDS: Record<string, Screen> = { mcp: "mcp", agents: "agents", skills: "skills", plugins: "plugins", usage: "usage", context: "context", cost: "cost", status: "status", memory: "memory", help: "help", model: "model" };
+export type Screen = "mcp" | "agents" | "skills" | "plugins" | "usage" | "context" | "cost" | "status" | "memory" | "help" | "model" | "config" | "permissions" | "hooks" | "doctor" | "account" | "style" | "theme" | "adddir" | "rewind" | "ide";
+export const SCREEN_CMDS: Record<string, Screen> = { mcp: "mcp", agents: "agents", skills: "skills", plugins: "plugins", usage: "usage", context: "context", cost: "cost", status: "status", memory: "memory", help: "help", model: "model", config: "config", settings: "config", permissions: "permissions", hooks: "hooks", doctor: "doctor", login: "account", logout: "account", "output-style": "style", theme: "theme", "add-dir": "adddir", rewind: "rewind", ide: "ide" };
 
 const Row = ({ k, v, tone }: { k: string; v: React.ReactNode; tone?: string }) => <div className="srow"><span className="sk">{k}</span><span className={"sv " + (tone ?? "")}>{v}</span></div>;
 const Bar = ({ f, label, sub }: { f: number; label: string; sub?: string }) => (
@@ -24,17 +26,66 @@ const MODELS: { id: string; name: string; desc: string; ctx: string }[] = [
 const EFFORTS: [string, string, string][] = [["", "Default", "Claude Code decides"], ["low", "Low", "Fast, little thinking"], ["medium", "Medium", "Balanced"], ["high", "High", "Think carefully"], ["xhigh", "Extra high", "Hard problems"], ["max", "Max", "No limit on thinking"]];
 function ModelPicker({ s }: { s: Session }) {
   const { setModel, setEffort, settings } = useStore();
+  const { data, err } = useCtl<{ models: { value: string; resolvedModel: string; displayName: string; description: string; supportsEffort: boolean; supportedEffortLevels?: string[] }[] }>(s.id, "list_models");
   const [custom, setCustom] = useState("");
   const cur = s.modelPref ?? (settings.model || "");
-  const active = (id: string) => (id ? cur === id || (s.model ?? "").includes(id.replace(/\[1m\]/, "")) && cur === id : cur === "");
+  const list = data ? data.models.map((m) => ({ id: m.value === "default" ? "" : m.value, name: m.displayName, desc: m.description, efforts: m.supportsEffort ? m.supportedEffortLevels ?? [] : [], resolved: m.resolvedModel })) : MODELS.map((m) => ({ ...m, efforts: ["low", "medium", "high", "xhigh", "max"], resolved: m.id }));
+  const active = (id: string) => (id === "" ? cur === "" : cur === id);
+  const sel = list.find((m) => active(m.id)) ?? list[0];
+  const efforts = EFFORTS.filter(([v]) => v === "" || (sel?.efforts ?? []).includes(v));
   return <>
-    <div className="small">Current: <b>{s.model ?? "not started yet"}</b>{s.window ? ` · ${fmtK(s.window)} context` : ""}. Changes apply to the next message{s.status === "working" ? " (now: " + "switching live" + ")" : ""}.</div>
-    <div className="mlist" role="listbox" aria-label="Models">{MODELS.map((m) => <button key={m.id || "default"} role="option" aria-selected={active(m.id)} className={"mrow2" + (active(m.id) ? " on" : "")} onClick={() => setModel(s.id, m.id)}>
-      <span className="mname">{m.name}{m.ctx && <em>{m.ctx}</em>}</span><span className="mdesc">{m.desc}</span>{active(m.id) && <span className="mchk">✓</span>}</button>)}</div>
+    <div className="small">Current: <b>{s.model ?? "not started yet"}</b>{s.window ? ` · ${fmtK(s.window)} context` : ""}. {data ? "The list comes from your Claude Code." : err ? "Showing the built-in list (" + err + ")." : "Loading the list from Claude Code…"}</div>
+    <div className="mlist" role="listbox" aria-label="Models">{list.map((m) => <button key={m.id || "default"} role="option" aria-selected={active(m.id)} className={"mrow2" + (active(m.id) ? " on" : "")} onClick={() => setModel(s.id, m.id)}>
+      <span className="mname">{m.name}</span><span className="mdesc">{m.desc}</span>{active(m.id) && <span className="mchk">✓</span>}</button>)}</div>
     <div className="crow2"><input aria-label="Custom model id" placeholder="Other model id or alias…" value={custom} onChange={(e) => setCustom(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter" && custom.trim()) { setModel(s.id, custom.trim()); setCustom(""); } }} /><button className="chip" disabled={!custom.trim()} onClick={() => { setModel(s.id, custom.trim()); setCustom(""); }}>Use</button></div>
-    <div className="small" style={{ marginTop: 8 }}>Effort — how hard it thinks</div>
-    <div className="mlist" role="listbox" aria-label="Effort">{EFFORTS.map(([v, l, d]) => { const on = (s.effort ?? (settings.effort || "")) === v; return <button key={v || "d"} role="option" aria-selected={on} className={"mrow2" + (on ? " on" : "")} onClick={() => setEffort(s.id, v)}><span className="mname">{l}</span><span className="mdesc">{d}</span>{on && <span className="mchk">✓</span>}</button>; })}</div>
+    <div className="small" style={{ marginTop: 8 }}>Effort — how hard it thinks{efforts.length <= 1 && sel ? " (this model has no effort levels)" : ""}</div>
+    <div className="mlist" role="listbox" aria-label="Effort">{efforts.map(([v, l, d]) => { const on = (s.effort ?? (settings.effort || "")) === v; return <button key={v || "d"} role="option" aria-selected={on} className={"mrow2" + (on ? " on" : "")} onClick={() => setEffort(s.id, v)}><span className="mname">{l}</span><span className="mdesc">{d}</span>{on && <span className="mchk">✓</span>}</button>; })}</div>
   </>;
+}
+
+/** Loads something from the live Claude process (its own control channel), so these screens show what the CLI knows, not a copy. */
+function useCtl<T = any>(sid: string, subtype: string, extra: Record<string, unknown> = {}, deps: unknown[] = []) {
+  const [data, setData] = useState<T | null>(null); const [err, setErr] = useState(""); const [n, setN] = useState(0);
+  useEffect(() => { let dead = false; setErr(""); ctl(sid, subtype, extra, 20000).then((r) => { if (!dead) setData(r as T); }).catch((e) => { if (!dead) setErr(String(e.message ?? e)); }); return () => { dead = true; }; /* eslint-disable-next-line */ }, [sid, subtype, n, ...deps]);
+  return { data, err, reload: () => setN((x) => x + 1) };
+}
+const Loading = ({ err }: { err: string }) => err ? <div className="rerr">{err}</div> : <div className="small">Asking Claude Code…</div>;
+
+function LiveMcp({ s }: { s: Session }) {
+  const { data, err, reload } = useCtl<{ mcpServers: { name: string; status: string; tools?: unknown[]; transport?: string; scope?: string; error?: string }[] }>(s.id, "mcp_status");
+  const act = async (sub: string, extra: Record<string, unknown>) => { try { await ctl(s.id, sub, extra, 30000); } catch (e) { useStore.getState().flash(String((e as Error).message).slice(0, 100)); } reload(); };
+  if (!data) return <Loading err={err} />;
+  return <>{data.mcpServers.map((m) => <div key={m.name} className="drow"><span className={"adot " + (m.status === "connected" ? "done" : m.status === "pending" ? "running" : "failed")} /><span className="dn">{m.name}</span>
+    <span className="dd">{m.status}{m.tools ? ` · ${m.tools.length} tool${m.tools.length === 1 ? "" : "s"}` : ""}{m.scope ? ` · ${m.scope}` : ""}{m.error ? ` · ${m.error}` : ""}</span>
+    <button className="chip" onClick={() => act("mcp_reconnect", { serverName: m.name })}>Reconnect</button>
+    <button className="chip" onClick={() => act("mcp_toggle", { serverName: m.name, enabled: m.status === "disabled" })}>{m.status === "disabled" ? "Enable" : "Disable"}</button></div>)}
+    {data.mcpServers.length === 0 && <div className="small">No MCP servers configured. Add one with <code>claude mcp add</code> or in settings.</div>}</>;
+}
+function LiveContext({ s }: { s: Session }) {
+  const { data, err } = useCtl<{ categories: { id: string; name: string; tokens: number; kind: string }[]; totalTokens: number; maxTokens: number; percentage: number; model: string; mcpTools?: { name: string; tokens: number; serverName: string }[] }>(s.id, "get_context_usage");
+  if (!data) return <Loading err={err} />;
+  const used = data.categories.filter((c) => c.kind !== "free" && c.tokens > 0).sort((a, b) => b.tokens - a.tokens);
+  return <>
+    <Bar f={data.totalTokens / data.maxTokens} label={`Context · ${data.model}`} sub={`${fmtK(data.totalTokens)} of ${fmtK(data.maxTokens)}`} />
+    {used.map((c) => <Row key={c.id} k={c.name} v={fmtK(c.tokens) + " tokens"} />)}
+    <div className="small">Use <code>/compact</code> to summarize, or start a new session when this fills up.</div>
+  </>;
+}
+function LiveUsage({ s }: { s: Session }) {
+  const { data, err } = useCtl<{ session: { total_cost_usd: number; total_duration_ms: number }; subscription_type?: string; rate_limits?: Record<string, { utilization: number; resets_at: string } | null> }>(s.id, "get_usage");
+  if (!data) return <Loading err={err} />;
+  const win = (k: string, label: string) => { const r = data.rate_limits?.[k]; return r ? <Bar key={k} f={r.utilization / 100} label={label} sub={`resets in ${untilReset(new Date(r.resets_at).getTime() / 1000)}`} /> : null; };
+  return <>
+    {data.subscription_type && <Row k="Plan" v={data.subscription_type} />}
+    {win("five_hour", "5-hour window")}{win("seven_day", "Weekly window")}{win("seven_day_opus", "Weekly · Opus")}{win("seven_day_sonnet", "Weekly · Sonnet")}
+    {!data.rate_limits && <div className="small">Plan limits are not available for this account.</div>}
+    <Row k="This session" v={fmtCost(data.session.total_cost_usd)} />
+  </>;
+}
+function LiveStatus({ s }: { s: Session }) {
+  const { data, err } = useCtl<{ sections: { title: string; rows: { label: string; value: string }[] }[] }>(s.id, "get_status");
+  if (!data) return <Loading err={err} />;
+  return <>{data.sections.map((sec) => <div key={sec.title}><div className="small"><b>{sec.title}</b></div>{sec.rows.map((r) => <Row key={r.label} k={r.label} v={r.value} />)}</div>)}</>;
 }
 
 function Memory({ p, s }: { p: Project; s: Session }) {
@@ -60,34 +111,33 @@ function Memory({ p, s }: { p: Project; s: Session }) {
   );
 }
 
-export function ClaudeScreen({ screen, p, s, onClose }: { screen: Screen; p: Project; s: Session; onClose: () => void }) {
-  const rate = useStore((x) => x.rate);
+export function ClaudeScreen({ screen, p, s, onClose, onOpenAgent }: { screen: Screen; p: Project; s: Session; onClose: () => void; onOpenAgent?: (id: string) => void }) {
   const i = s.info;
-  const title: Record<Screen, string> = { mcp: "MCP servers", agents: "Agents", skills: "Skills", plugins: "Plugins", usage: "Usage", context: "Context", cost: "Cost", status: "Status", memory: "Memory", help: "Commands", model: "Model & effort" };
+  const title: Record<Screen, string> = { mcp: "MCP servers", agents: "Agents", skills: "Skills", plugins: "Plugins", usage: "Usage", context: "Context", cost: "Cost", status: "Status", memory: "Memory", help: "Commands", model: "Model & effort", config: "Claude settings", permissions: "Permissions", hooks: "Hooks", doctor: "Health check", account: "Account", style: "Output style", theme: "Appearance", adddir: "Extra folders", rewind: "Rewind", ide: "IDE" };
   const none = (what: string) => <div className="small">{i ? `No ${what} reported by Claude Code.` : "Send a message first. Claude Code reports these when the session starts."}</div>;
   const body = () => {
     switch (screen) {
-      case "mcp": return i?.mcp.length ? i.mcp.map((m) => <Row key={m.name} k={m.name} v={m.status} tone={m.status === "connected" ? "ok" : m.status === "failed" ? "bad" : ""} />) : none("MCP servers");
-      case "agents": return i?.agents.length ? i.agents.map((a) => <Row key={a} k={a} v="available" />) : none("agents");
+      case "mcp": return <LiveMcp s={s} />;
+      case "agents": return <AgentsScreen s={s} onOpen={(id) => { onClose(); onOpenAgent?.(id); }} />;
+      case "config": return <ConfigScreen p={p} />;
+      case "permissions": return <PermissionsScreen p={p} />;
+      case "hooks": return <HooksScreen p={p} />;
+      case "doctor": return <DoctorScreen p={p} s={s} />;
+      case "account": return <AccountScreen p={p} s={s} />;
+      case "style": return <StyleScreen p={p} />;
+      case "theme": return <ThemeScreen />;
+      case "adddir": return <AddDirScreen s={s} />;
+      case "rewind": return <RewindScreen s={s} onClose={onClose} />;
+      case "ide": return <div className="small">Tern <i>is</i> your IDE: Claude already sees the files you have open, your selection (⌘⌥K) and git changes, and edits appear in the editor with a diff. Nothing to connect.</div>;
       case "skills": return i?.skills.length ? i.skills.map((a) => <Row key={a} k={a} v={`/${a}`} />) : none("skills");
       case "plugins": return i?.plugins.length ? i.plugins.map((a) => <Row key={a} k={a} v="enabled" />) : none("plugins");
-      case "usage": return <>
-        {rate?.five ? <Bar f={rate.five.used > 1 ? rate.five.used / 100 : rate.five.used} label="5-hour window" sub={`resets in ${untilReset(rate.five.resets)}`} /> : <div className="small">No plan usage reported yet — it appears after the first reply.</div>}
-        {rate?.week && <Bar f={rate.week.used > 1 ? rate.week.used / 100 : rate.week.used} label="Weekly window" sub={`resets in ${untilReset(rate.week.resets)}`} />}
-      </>;
-      case "context": return <>
-        {s.ctx && s.window ? <Bar f={s.ctx / s.window} label="Context window" sub={`${fmtK(s.ctx)} of ${fmtK(s.window)}`} /> : <div className="small">Nothing measured yet.</div>}
-        <Row k="Cached reads (session)" v={fmtK(s.usage.cacheRead)} /><Row k="Cache writes" v={fmtK(s.usage.cacheWrite)} />
-        <div className="small">Use <code>/compact</code> to summarize the conversation when it gets full.</div>
-      </>;
+      case "usage": return <LiveUsage s={s} />;
+      case "context": return <LiveContext s={s} />;
       case "cost": return <>
         <Row k="Session cost" v={fmtCost(s.cost)} /><Row k="Turns" v={s.turns} /><Row k="Input (fresh)" v={fmtK(s.usage.input)} /><Row k="Output" v={fmtK(s.usage.output)} />
         <Row k="Thinking" v={fmtK(s.usage.thinking)} /><Row k="Cache read / write" v={`${fmtK(s.usage.cacheRead)} / ${fmtK(s.usage.cacheWrite)}`} />
       </>;
-      case "status": return <>
-        <Row k="Model" v={s.model ?? "—"} /><Row k="Claude Code" v={i?.version ?? "—"} /><Row k="Folder" v={cwdOf(p, s)} /><Row k="Session" v={s.cliId ?? "not started"} />
-        <Row k="Permission mode" v={s.mode} /><Row k="Tools" v={i?.tools ?? "—"} /><Row k="MCP servers" v={i ? `${i.mcp.filter((m) => m.status === "connected").length}/${i.mcp.length} connected` : "—"} />
-      </>;
+      case "status": return <LiveStatus s={s} />;
       case "memory": return <Memory p={p} s={s} />;
       case "model": return <ModelPicker s={s} />;
       case "help": return <>{["/resume — open an earlier conversation", "/clear — start a fresh session", "/compact — summarize to free context", "/model — model & effort", "/mcp /agents /skills /plugins — what is available", "/usage /context /cost /status — meters", "/memory — edit CLAUDE.md", "@file — attach a file by name", "Paste an image to attach it", "Esc / ⌃C — interrupt"].map((t) => <div className="small hl" key={t}>{t}</div>)}</>;
@@ -97,6 +147,24 @@ export function ClaudeScreen({ screen, p, s, onClose }: { screen: Screen; p: Pro
     <div className="screen" role="dialog" aria-label={title[screen]}>
       <div className="shead"><b>{title[screen]}</b><span className="spacer" /><button className="iconbtn" aria-label="Close" onClick={onClose}>✕</button></div>
       <div className="sbody">{body()}</div>
+    </div>
+  );
+}
+
+/** A background command: its output so far (polled), with Stop. */
+export function TaskView({ sid, task, id, onClose }: { sid: string; task?: BgTask; id: string; onClose: () => void }) {
+  const [out, setOut] = useState(""); const [done, setDone] = useState(false); const { stopTask } = useStore();
+  useEffect(() => {
+    let dead = false;
+    const poll = async () => { try { const r = await ctl(sid, "get_task_output", { task_id: id }, 8000); if (!dead) setOut(String(r.output ?? "")); } catch { /* keep last */ } };
+    void poll(); const t = setInterval(poll, 2000); return () => { dead = true; clearInterval(t); };
+  }, [sid, id]);
+  useEffect(() => { if (!task) setDone(true); }, [task]);
+  return (
+    <div className="screen" role="dialog" aria-label="Background task">
+      <div className="shead"><b>{task?.description || "Background task"}</b><span className={"astatus " + (done ? "done" : "running")} style={{ marginLeft: 10 }}>{done ? "Finished" : "Running…"}</span><span className="spacer" />
+        {!done && <button className="chip deny" onClick={() => void stopTask(sid, id)}>Stop</button>}<button className="iconbtn" aria-label="Close" onClick={onClose}>✕</button></div>
+      <div className="sbody"><pre className="rsrc" style={{ maxHeight: "none", whiteSpace: "pre-wrap" }}>{out || (done ? "(no output)" : "Waiting for output…")}</pre></div>
     </div>
   );
 }

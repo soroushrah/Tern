@@ -73,5 +73,10 @@ export async function maybeSelfTest() {
     const text = s.msgs.filter((m) => m.kind === "text").map((m) => (m as { text: string }).text).join(" ");
     return fin && s.status === "done" && /tern-perm-ok/.test(text) && s.cliId === cli ? `ok session kept (${s.cliId?.slice(0, 8)}), turns=${s.turns}, cost=$${s.cost.toFixed(3)}` : `status=${s.status} cliId=${s.cliId} vs ${cli} text=${text.slice(0, 120)}`;
   });
+  await t("Claude control channel answers (models, context, MCP) from the real CLI", async () => {
+    const sid = proj().sessions[proj().sessions.length - 1].id; const { ctl } = await import("./lib/store");
+    const m = await ctl(sid, "list_models"); const c = await ctl(sid, "get_context_usage"); const u = await ctl(sid, "get_usage");
+    return Array.isArray(m.models) && m.models.length > 0 && c.maxTokens > 0 && u.session ? `ok ${m.models.length} models, context ${c.totalTokens}/${c.maxTokens}` : JSON.stringify({ m, c }).slice(0, 200);
+  });
   await invoke("selftest_report", { report: JSON.stringify(out, null, 2) });
 }

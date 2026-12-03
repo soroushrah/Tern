@@ -1,4 +1,5 @@
-import { createContext, useContext, useState } from "react";
+import { createContext, useContext, useEffect, useState } from "react";
+import { useStore } from "../lib/store";
 import type { Msg, Question, Todo, Usage } from "../lib/claude";
 import { Icon } from "./ui";
 import { Rich, CodeBlock, openMention, resolveMention } from "./Markdown";
@@ -9,6 +10,9 @@ type Tool = Extract<Msg, { kind: "tool" }>;
 /** Opens a sub-agent in its own view; and "expand all" (the CLI's Ctrl+O transcript mode). */
 export const OpenAgent = createContext<(id: string) => void>(() => {});
 export const ExpandAll = createContext(false);
+export const SidCtx = createContext("");
+/** Seconds since a tool started, ticking — so a long command is visibly alive, not hidden behind a spinner. */
+export function Elapsed({ t0 }: { t0?: number }) { const [, tick] = useState(0); useEffect(() => { const i = setInterval(() => tick((n) => n + 1), 1000); return () => clearInterval(i); }, []); return t0 ? <span className="dur live">{fmtMs(Date.now() - t0)}</span> : null; }
 /** Every sub-agent in a conversation, nested ones included, in the order they started. */
 export function collectAgents(list: Msg[]): Tool[] { const out: Tool[] = []; for (const m of list) if (m.kind === "tool") { if (m.agent) out.push(m); if (m.kids) out.push(...collectAgents(m.kids)); } return out; }
 const FILE_TOOLS = ["Read", "Write", "Edit", "MultiEdit", "NotebookEdit"];
@@ -62,7 +66,9 @@ export function AgentView({ m, all, onOpen, onClose, live }: { m: Tool; all: Too
 export function ToolCard({ m, live, showThinking }: { m: Tool; live: boolean; showThinking: boolean }) {
   const [open0, setOpen] = useState<boolean | null>(null); const [prev, setPrev] = useState(false);
   const all = useContext(ExpandAll); const openAgent = useContext(OpenAgent);
-  const open = open0 ?? (all && !m.agent);
+  const sid = useContext(SidCtx); const bg = useStore((x) => x.backgroundTool);
+  const running = m.state === "run";
+  const open = open0 ?? ((all || running) && !m.agent);
   const a = m.agent;
   const isFile = FILE_TOOLS.includes(m.name) && m.summary;
   const cmd = m.name === "Bash" ? String(m.input?.command ?? "") : "";
@@ -77,7 +83,9 @@ export function ToolCard({ m, live, showThinking }: { m: Tool; live: boolean; sh
         {a && <span className="atype">{a.type}</span>}
         {a && <span className="ameta">{fmtK(a.tokens)} tokens · {a.tools} tool{a.tools === 1 ? "" : "s"}{a.ms ? ` · ${fmtMs(a.ms)}` : ""}</span>}
         {!a && isFile && m.state === "done" && canPreview(m.summary) && <span role="button" className="tprev" aria-label="Preview file" onClick={(e) => { e.stopPropagation(); setPrev(true); }}>Preview</span>}
-        {!a && dur && <span className="dur">{dur}</span>}
+        {!a && running && <Elapsed t0={m.t0} />}
+        {!a && running && m.name === "Bash" && m.id && !m.id.startsWith("sh-") && <span role="button" className="tprev" aria-label="Run in background" title="Keep it running and let Claude continue (Ctrl+B)" onClick={(e) => { e.stopPropagation(); void bg(sid, m.id); }}>Background</span>}
+        {!a && !running && dur && <span className="dur">{dur}</span>}
         {a ? <span className="aopen">Open ↗</span> : <span className={"chev" + (open ? " open" : "")}><Icon n="chev" s={12} /></span>}
       </button>
       {prev && resolveMention(m.summary) && <FilePreview path={resolveMention(m.summary)!} onClose={() => setPrev(false)} />}
