@@ -25,3 +25,14 @@ export function Badge({ path, w = 22 }: { path: string; w?: number }) {
 }
 export function Kbd({ k }: { k: string }) { return <kbd>{label(k)}</kbd>; }
 export const base = (p: string) => p.slice(p.lastIndexOf("/") + 1);
+
+/** The Claude Code mascot, drawn as pixel blocks (body, two eyes, arm stubs, four legs) in Claude's clay colour. */
+export function ClaudeMark({ s = 18, dim }: { s?: number; dim?: boolean }) {
+  const c = dim ? "currentColor" : "#d97757";
+  return (
+    <svg aria-hidden="true" width={s} height={s * 0.8} viewBox="0 0 20 16" style={{ flex: "none" }} shapeRendering="crispEdges">
+      <path fill={c} d="M3 1h14v9H3zM1 4h2v3H1zM17 4h2v3h-2zM4 10h2v4H4zM8 10h2v4H8zM10 10h2v4h-2zM14 10h2v4h-2z" />
+      <path fill="#1a1410" d="M6 4h2v2H6zM12 4h2v2h-2z" />
+    </svg>
+  );
+}

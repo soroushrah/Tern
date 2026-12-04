@@ -618,7 +618,9 @@ export const useStore = create<S>((set, get) => {
       await get().send(text, sid);
     },
     /** Stop the process so the next message starts a fresh one that resumes the same conversation (reloads plugins, settings, directories). */
-    restartSession: (sid) => { const p = projOf(sid); if (!p) return; if (live.has(sid)) { intentionalStop.add(sid); api.claudeStop(sid); live.delete(sid); } patchSession(p.id, sid, () => ({ restart: false })); get().flash("Claude will reload on your next message"); },
+    restartSession: (sid) => { const p = projOf(sid); if (!p) return; if (live.has(sid)) { intentionalStop.add(sid); api.claudeStop(sid); live.delete(sid); } patchSession(p.id, sid, () => ({ restart: false, status: "idle" }));
+      // start it again right away with the same conversation (--resume), so tools, MCP servers, plugins and settings are fresh
+      setTimeout(() => { ensureLive(sid).then(() => get().flash("Claude restarted — same conversation, tools and settings reloaded")).catch((e) => get().flash("Restart failed: " + String(e).slice(0, 80))); }, 400); },
     addDir: (sid, dir) => { const p = projOf(sid); if (!p) return; patchSession(p.id, sid, (x) => ({ addDirs: [...new Set([...(x.addDirs ?? []), dir])] })); get().restartSession(sid); },
     setColor: (sid, c) => { const p = projOf(sid); if (p) patchSession(p.id, sid, () => ({ color: c })); },
     /** Rewind the conversation to just before a message of yours (and optionally put the files back as they were then). */

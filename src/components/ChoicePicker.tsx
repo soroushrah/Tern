@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Icon } from "./ui";
+import { ClaudeMark } from "./ui";
 
 export interface Choice { id: string; name: string; desc?: string; badge?: string; on?: boolean }
 
@@ -35,7 +35,7 @@ export function ChoicePicker({ title, placeholder, items, note, onPick, onClose,
   return (
     <div className="scrim" onMouseDown={onClose}>
       <div className="modal" role="dialog" aria-label={title} onMouseDown={(e) => e.stopPropagation()} style={{ width: 640 }}>
-        <div className="mhead"><Icon n="chat" s={18} c="var(--clay)" />
+        <div className="mhead"><ClaudeMark s={20} />
           <input ref={input} value={q} onChange={(e) => setQ(e.target.value)} placeholder={placeholder} aria-label={"Filter " + title} /><kbd>esc</kbd></div>
         {note && <div className="small" style={{ padding: "0 16px 6px" }}>{note}</div>}
         <div className="mlist rlist" role="listbox" aria-label={title} ref={list}>

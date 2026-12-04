@@ -91,6 +91,8 @@ export function selectionRef(): string | null {
 export function runAction(id: string): boolean {
   const st = useStore.getState();
   const p = st.projects.find((x) => x.id === st.activeId);
+  // ⌘F while you are in the Claude chat (or no file is open) searches the conversation instead of a file
+  if (id === "Find" && (document.activeElement?.closest(".pane") || (st.showClaude && (!viewRef.view || st.center !== "editor")))) { window.dispatchEvent(new Event("tern:chat-find")); return true; }
   const e = EDITOR[id];
   if (e) {
     if (viewRef.view && st.center === "editor") {

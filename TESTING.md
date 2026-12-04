@@ -81,3 +81,8 @@ Ask Claude to "ask me 3 questions with options before you start". One question a
 
 ## ✨ Improve prompt
 Type a rough prompt (typos fine), click **✨ Improve** (or ⌘⇧I). Claude rewrites it into a clear engineering prompt (goal, context from this session, constraints, done-when) and puts it in the box without sending. Edit if you like, press Enter. **↶ Original** brings your text back. Uses the session's own context (Claude Code's side question), so it does not add anything to the conversation.
+
+## Search the conversation, margin selection, restart
+- **⌘F** while in the chat (or with no file open): search box over the conversation. Every match is highlighted (thoughts and tool results included; cards open while searching), count shows “3 / 17”, Enter / ⇧Enter or ↑↓ move, **Only matches** hides other messages, Esc closes. In the editor ⌘F still searches the file.
+- Start a drag in the empty margin left of a message: the selection starts at that line, not at the top of the chat.
+- **↻** next to the mic (or `/restart`): restarts Claude for this session with the same conversation (`--resume`), reloading tools, MCP servers, plugins and settings. Asks first if Claude is working.

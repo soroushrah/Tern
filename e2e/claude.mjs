@@ -227,6 +227,26 @@ check("↶ Original puts the user's text back", (await box.inputValue()) === "fi
 await box.press("Meta+Shift+i"); await pg.waitForTimeout(800);
 check("⌘⇧I improves too", (await box.inputValue()).startsWith("Fix the failing checkout test"));
 await box.fill("");
+// ⌘F searches the whole conversation with highlighted matches
+await box.click(); await box.press("Meta+f"); await pg.waitForTimeout(200);
+const fin = pg.locator('.pane.focus [aria-label="Search this conversation"]');
+check("⌘F in the chat opens conversation search with the cursor in it", await fin.evaluate((e) => e === document.activeElement));
+await fin.fill("CheckoutService"); await pg.waitForTimeout(500);
+const cnt = await pg.locator('.pane.focus .fcount').innerText();
+check("matches are counted across the whole session (" + cnt + ")", /^\d+ \/ \d+$/.test(cnt) && +cnt.split(" / ")[1] >= 2);
+check("matches are highlighted in place (all messages still shown)", await pg.evaluate(() => (CSS.highlights?.get("chatfind")?.size ?? 0) >= 2 && !!CSS.highlights.get("chatfind-cur")));
+const c1 = await pg.locator('.pane.focus .fcount').innerText(); await fin.press("Enter"); await pg.waitForTimeout(150);
+check("Enter jumps to the next match", (await pg.locator('.pane.focus .fcount').innerText()) !== c1);
+await fin.press("Escape"); await pg.waitForTimeout(150);
+check("Esc closes search and clears the highlights", (await fin.count()) === 0 && await pg.evaluate(() => !CSS.highlights?.get("chatfind")));
+// dragging from the empty margin selects from that line, not the whole chat
+{ const last = stream.locator(".ai").last(); await last.scrollIntoViewIfNeeded(); await pg.waitForTimeout(200); const st = await stream.boundingBox(); const lb = await last.boundingBox();
+  await pg.mouse.move(st.x + 4, lb.y + 8); await pg.mouse.down(); await pg.mouse.move(st.x + 300, lb.y + 12, { steps: 5 }); await pg.mouse.up();
+  const sel = await pg.evaluate(() => window.getSelection().toString()); const all = await stream.innerText();
+  check("drag from the left margin selects only nearby text (" + sel.length + " chars)", sel.length > 0 && sel.length < all.length / 3); await pg.evaluate(() => window.getSelection().removeAllRanges()); }
+// restart this session's Claude
+await pg.locator('.pane.focus [aria-label="Restart Claude"]').click(); await pg.waitForTimeout(900);
+check("↻ restarts Claude for the session and keeps the conversation", (await pg.locator(".toast").allInnerTexts()).some((t) => t.includes("Claude restarted")) && (await stream.locator(".user").count()) > 3);
 // the last gaps
 await say("/btw", 400);
 await dlg.locator('input[aria-label="Side question"]').fill("what is 2+2"); await dlg.locator('input[aria-label="Side question"]').press("Enter"); await pg.waitForTimeout(500);
@@ -283,8 +303,9 @@ check("Ctrl+O expands every tool call and thought", (await pg.locator('.pane.foc
 await pg.keyboard.press("Control+o");
 // enhancements beyond the CLI
 check("code is syntax coloured", (await stream.locator(".codeblk .hl-tk, .codeblk .hl-tn").count()) >= 1);
-await pg.click('.pane.focus [aria-label="Search conversation"]'); await pg.keyboard.type("Here is the flow"); await pg.waitForTimeout(200);
-check("searching the conversation keeps only matching messages", (await stream.locator(".user").count()) === 0 && (await stream.locator(".ai").count()) === 1);
+await pg.click('.pane.focus [aria-label="Search conversation"]'); await pg.keyboard.type("Here is the flow"); await pg.waitForTimeout(300);
+await pg.locator('.pane.focus .fbar .chip', { hasText: "Only matches" }).click(); await pg.waitForTimeout(200);
+check("“Only matches” keeps only the matching messages", (await stream.locator(".user").count()) === 0 && (await stream.locator(".ai").count()) === 1);
 await pg.keyboard.press("Escape"); await pg.waitForTimeout(150);
 check("search closes and everything is back", (await stream.locator(".user").count()) >= 5);
 await stream.locator(".user", { hasText: "hello there" }).hover(); await stream.locator(".user", { hasText: "hello there" }).locator('[aria-label="Edit and resend"]').click();

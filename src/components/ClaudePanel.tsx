@@ -2,7 +2,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useStore, Project, Session, Split, paneIds, cwdOf, ctl } from "../lib/store";
 const IMPROVE_PROMPT = "Rewrite the draft message below into a clear, correct prompt for you (Claude Code) to act on in this project. Fix grammar and spelling. Make it precise, the way a senior engineer would ask: the goal, the relevant files or context you already know from this session (only if clearly relevant), constraints, and what done looks like. Keep the user's intent, language and every specific (names, paths, numbers, commands). Do not invent requirements and do not answer or do the task. Keep it about as short as the task needs. Reply with ONLY the rewritten prompt text: no preamble, no quotes, no code fences.\n\nDraft:\n";
 import { AgentDiff } from "./AgentDiff";
-import { Icon } from "./ui";
+import { Icon, ClaudeMark } from "./ui";
 import { ResumePicker } from "./ResumePicker";
 import { copyText, selectedText } from "../lib/clipboard";
 import { api, Slash, Hist } from "../lib/api";
@@ -49,6 +49,7 @@ const BUILTIN: Slash[] = [
   { name: "color", desc: "Colour this session's tab", source: "built-in" },
   { name: "focus", desc: "Hide tool calls, read just the answers", source: "built-in" },
   { name: "reload-plugins", desc: "Restart Claude to reload plugins and settings", source: "built-in" },
+  { name: "restart", desc: "Restart Claude for this session (same conversation; reloads tools, MCP, settings)", source: "built-in" },
   { name: "bug", desc: "Report a problem to Anthropic", source: "built-in" },
   { name: "ide", desc: "About the IDE connection", source: "built-in" },
   { name: "btw", desc: "Ask a side question without interrupting", source: "built-in" },
@@ -136,7 +137,8 @@ function SessionPane({ p, s, index, multi, focused }: { p: Project; s?: Session;
   const histIdx = useRef(-1); const histDraft = useRef("");
   const sentHistory = (): string[] => { const out: string[] = []; for (const m of s?.msgs ?? []) if (m.kind === "user" && m.text.trim() && out[out.length - 1] !== m.text) out.push(m.text); return out; }; // each session keeps its own history
   useEffect(() => { histIdx.current = -1; histDraft.current = ""; }, [s?.id]);
-  const [find, setFind] = useState<string | null>(null);
+  const [find, setFind] = useState<string | null>(null); const [findOnly, setFindOnly] = useState(false);
+  const [hits, setHits] = useState<{ n: number; cur: number }>({ n: 0, cur: 0 }); const hitRanges = useRef<Range[]>([]); const findInput = useRef<HTMLInputElement>(null);
   const [agentId, setAgentId] = useState<string | null>(null);
   const [hideChanged, setHideChanged] = useState(0);
   const [showDone, setShowDone] = useState(false);
@@ -176,6 +178,45 @@ function SessionPane({ p, s, index, multi, focused }: { p: Project; s?: Session;
     ta.style.height = Math.min(ta.scrollHeight + 2, max) + "px"; ta.style.overflowY = ta.scrollHeight + 2 > max ? "auto" : "hidden";
   }, [text, s?.id, screen, picker]);
   const streamRef = useRef<HTMLDivElement>(null);
+  // ⌘F in the chat: search everything in this session (cards are expanded while searching) and highlight every match like a file search
+  useEffect(() => { const h = () => { if (!focused && multi) return; setFind((f) => f ?? ""); requestAnimationFrame(() => { findInput.current?.focus(); findInput.current?.select(); }); }; window.addEventListener("tern:chat-find", h); return () => window.removeEventListener("tern:chat-find", h); }, [focused, multi]);
+  const paintHits = (cur: number) => {
+    const H = (globalThis as unknown as { Highlight?: new (...r: Range[]) => unknown }).Highlight; const reg = (CSS as unknown as { highlights?: Map<string, unknown> }).highlights;
+    if (!H || !reg) return; const rs = hitRanges.current;
+    reg.set("chatfind", new H(...rs)); if (rs[cur]) reg.set("chatfind-cur", new H(rs[cur])); else reg.delete("chatfind-cur");
+  };
+  const showHit = (i: number) => { const r = hitRanges.current[i]; const el = streamRef.current; if (!r || !el) return; const b = r.getBoundingClientRect(), c = el.getBoundingClientRect(); if (b.top < c.top + 30 || b.bottom > c.bottom - 30) el.scrollTo({ top: el.scrollTop + b.top - c.top - c.height / 3, behavior: "smooth" }); };
+  const stepHit = (d: number) => setHits((h) => { if (!h.n) return h; const cur = (h.cur + d + h.n) % h.n; paintHits(cur); showHit(cur); return { ...h, cur }; });
+  useEffect(() => {
+    const reg = (CSS as unknown as { highlights?: Map<string, unknown> }).highlights;
+    const clear = () => { reg?.delete("chatfind"); reg?.delete("chatfind-cur"); hitRanges.current = []; };
+    if (!find || !streamRef.current) { clear(); setHits({ n: 0, cur: 0 }); return clear; }
+    const t = setTimeout(() => {
+      const root = streamRef.current; if (!root) return; const q = find.toLowerCase(); const rs: Range[] = [];
+      const w = document.createTreeWalker(root, NodeFilter.SHOW_TEXT); let n: Node | null;
+      while ((n = w.nextNode()) && rs.length < 2000) { const txt = (n.nodeValue ?? "").toLowerCase(); let i = txt.indexOf(q); while (i >= 0) { const r = document.createRange(); r.setStart(n, i); r.setEnd(n, i + q.length); rs.push(r); i = txt.indexOf(q, i + q.length); } }
+      hitRanges.current = rs; const cur = Math.max(0, rs.length - 1); // start at the most recent match, like reading the latest
+      setHits({ n: rs.length, cur }); paintHits(cur); showHit(cur);
+    }, 120);
+    return () => clearTimeout(t);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [find, findOnly, s?.msgs.length, s?.id]);
+  /** Dragging from the empty margin beside the messages selects from the nearest line (instead of the whole chat). */
+  const marginDrag = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (e.button !== 0 || e.detail > 1) return; const el = e.currentTarget; const t = e.target as HTMLElement;
+    if (t !== el && !t.matches(".ai, .user, .turnwrap, .msg, .think, .tc, .card")) return;
+    const cs = getComputedStyle(el); const r = el.getBoundingClientRect();
+    const lo = r.left + parseFloat(cs.paddingLeft) + 2, hi = r.right - parseFloat(cs.paddingRight) - 14;
+    const at = (x: number, y: number) => { const d = document as unknown as { caretRangeFromPoint?: (x: number, y: number) => Range | null }; return d.caretRangeFromPoint?.(Math.min(hi, Math.max(lo, x)), y) ?? null; };
+    const a = at(e.clientX, e.clientY); if (!a || !el.contains(a.startContainer)) return;
+    // only take over when the press was beside the text; a press on text itself keeps the normal behaviour
+    const tr = a.getBoundingClientRect(); if (t !== el && e.clientX >= lo && e.clientX <= hi && Math.abs(tr.left - e.clientX) < 6) return;
+    e.preventDefault(); const sel = window.getSelection(); if (!sel) return; sel.removeAllRanges(); sel.collapse(a.startContainer, a.startOffset);
+    const move = (m: MouseEvent) => { const b = at(m.clientX, m.clientY); if (b && el.contains(b.startContainer)) sel.setBaseAndExtent(a.startContainer, a.startOffset, b.startContainer, b.startOffset); };
+    const up = () => { window.removeEventListener("mousemove", move); window.removeEventListener("mouseup", up, true); };
+    window.addEventListener("mousemove", move); window.addEventListener("mouseup", up, true);
+  };
+
   const jump = (d: -1 | 1) => { const el = streamRef.current; if (!el) return; const us = Array.from(el.querySelectorAll<HTMLElement>(".user")); const top = el.scrollTop; const tgt = d < 0 ? [...us].reverse().find((u) => u.offsetTop < top - 4) : us.find((u) => u.offsetTop > top + 4); if (tgt) el.scrollTo({ top: tgt.offsetTop - 6, behavior: "smooth" }); else el.scrollTo({ top: d < 0 ? 0 : el.scrollHeight, behavior: "smooth" }); };
   const [imgs, setImgs] = useState<string[]>([]);
   const ghost = !!(s?.suggestion && s.status !== "working" && !text && !screen && !picker && !imgs.length);
@@ -230,7 +271,7 @@ function SessionPane({ p, s, index, multi, focused }: { p: Project; s?: Session;
     if (name === "vim") { setText(""); useStore.getState().setSettings({ vimInput: !settings.vimInput }); flash(settings.vimInput ? "Vim keys off" : "Vim keys on — Esc for normal mode"); return; }
     if (name === "color") { setText(""); if (s) { const C = ["#e08a63", "#7aa2ff", "#8fd19e", "#b794f6", "#f2b66d", "#f08aa0"]; const i = C.indexOf(s.color ?? ""); setColor(s.id, rest || C[(i + 1) % C.length]); } return; }
     if (name === "focus") { setText(""); setFocusMode(!focusMode); flash(focusMode ? "Showing everything" : "Focus: only answers"); return; }
-    if (name === "reload-plugins") { setText(""); if (s) restartSession(s.id); return; }
+    if (name === "reload-plugins" || name === "restart") { setText(""); if (s) doRestart(); return; }
     if (name === "bug") { setText(""); api.openUrl("https://github.com/anthropics/claude-code/issues/new"); return; }
     if (name === "rename") { setText(""); const t = rest || prompt("Rename session", s?.title ?? ""); if (t && s) renameSession(s.id, t); return; }
     if (name === "effort") { setText(""); if (s) { if (["low", "medium", "high", "xhigh", "max"].includes(rest)) setEffort(s.id, rest); else setPicker("effort"); } return; }
@@ -248,6 +289,7 @@ function SessionPane({ p, s, index, multi, focused }: { p: Project; s?: Session;
     if (TERMINAL_ONLY.has(name) && !cmds.some((c) => c.name === name)) { flash(`/${name} is an interactive Claude Code command — run it in the terminal`); return; }
     send(`/${name}${rest ? " " + rest : ""}`); setText("");
   };
+  const doRestart = () => { if (!s) return; if (s.status === "working" && !confirm("Claude is still working. Restart anyway? The current turn stops.")) return; restartSession(s.id); };
   const [improving, setImproving] = useState(false); const [undoText, setUndoText] = useState<string | null>(null);
   /** ✨ Improve: Claude rewrites the draft into a clear, correct engineering prompt (using what it knows about this session), puts it back in the box; you review and press Enter. */
   const improve = async () => {
@@ -270,7 +312,7 @@ function SessionPane({ p, s, index, multi, focused }: { p: Project; s?: Session;
     if (t.startsWith("/") && !imgs.length) { const [w, ...r] = t.slice(1).split(/\s+/); return run(w, r.join(" ")); }
     send(text); setText("");
   };
-  const pick = (c: Slash) => { if (["resume", "clear", "new", "compact", "vim", "color", "focus", "reload-plugins", "bug", "rename", "effort", "copy", "export", "diff", "expand", "model"].includes(c.name) || SCREEN_CMDS[c.name]) run(c.name); else setText(`/${c.name} `); };
+  const pick = (c: Slash) => { if (["resume", "clear", "new", "compact", "vim", "color", "focus", "reload-plugins", "bug", "restart", "rename", "effort", "copy", "export", "diff", "expand", "model"].includes(c.name) || SCREEN_CMDS[c.name]) run(c.name); else setText(`/${c.name} `); };
   /** A small vim for the message box: Esc → normal; h j k l w b 0 $ x dd i a A I o. Returns true when it handled the key. */
   const vimKey = (e: React.KeyboardEvent<HTMLTextAreaElement>): boolean => {
     const ta = e.currentTarget;
@@ -306,7 +348,7 @@ function SessionPane({ p, s, index, multi, focused }: { p: Project; s?: Session;
   const renderMsg = (m: Msg, i: number) => {
     if (!s) return null;
     const live = s.status === "working" || s.status === "waiting";
-    if (find) { const hay = JSON.stringify(m.kind === "tool" ? { n: m.name, s: m.summary, r: m.result, k: m.kids } : m).toLowerCase(); if (!hay.includes(find.toLowerCase()) || m.kind === "turn" || m.kind === "checkpoint") return null; }
+    if (find && findOnly) { const hay = JSON.stringify(m.kind === "tool" ? { n: m.name, s: m.summary, r: m.result, k: m.kids } : m).toLowerCase(); if (!hay.includes(find.toLowerCase()) || m.kind === "turn" || m.kind === "checkpoint") return null; }
     if (focusMode && (m.kind === "tool" || m.kind === "thinking" || m.kind === "checkpoint")) return null;
     switch (m.kind) {
       case "user": return <div key={i} className="user"><button className="uedit" aria-label="Edit and resend" title="Put this message back in the box to change it" onClick={() => { setText(m.text); setFind(null); }}>Edit</button><button className="uedit urew" aria-label="Rewind to here" title="Go back to just before this message (conversation, optionally files)" onClick={() => setScreen("rewind")}>Rewind</button>{m.images?.map((u, k) => <img key={k} className="uimg" src={u} alt="attached" />)}{m.text}</div>;
@@ -323,7 +365,7 @@ function SessionPane({ p, s, index, multi, focused }: { p: Project; s?: Session;
     }
   };
   return (
-    <SidCtx.Provider value={s?.id ?? ""}><OpenAgent.Provider value={setAgentId}><ExpandAll.Provider value={expandAll}>
+    <SidCtx.Provider value={s?.id ?? ""}><OpenAgent.Provider value={setAgentId}><ExpandAll.Provider value={expandAll || !!find}>
     <div className={"pane" + (focused ? " focus" : "") + (multi ? " multi" : "")} data-pane={index} onMouseDownCapture={() => { if (s && !focused) setSession(s.id); }}
       onKeyDownCapture={(e) => { if (e.ctrlKey && !e.metaKey && !e.altKey && e.key.toLowerCase() === "c" && (s?.status === "working" || s?.status === "waiting")) { e.preventDefault(); e.stopPropagation(); stop(); } }}>
       {multi || s?.wt ? <PaneHeader s={s} index={index} multi={multi} onReview={() => s?.wt && setDiff({ title: `${s.wt.branch} → ${s.wt.base}`, a: s.wt.baseSha, files: [] })} /> : null}
@@ -333,14 +375,22 @@ function SessionPane({ p, s, index, multi, focused }: { p: Project; s?: Session;
       {picker && s && (picker === "model" ? <ModelChoice s={s} onClose={() => setPicker(null)} /> : <EffortChoice s={s} onClose={() => setPicker(null)} />)}
       {hist && <ResumePicker hist={hist} onPick={loadHist} onClose={() => setHist(null)} />}
       {diff && s && <AgentDiff cwd={cwdOf(p, s)} {...diff} onClose={() => setDiff(null)} wt={s.wt ? { base: s.wt.base, branch: s.wt.branch, merged: !!s.wt.merged, merge: () => wtMerge(s.id), discard: () => { setDiff(null); wtDiscard(s.id); } } : undefined} />}
-      {find !== null && <div className="fbar"><input autoFocus aria-label="Search this conversation" placeholder="Search this conversation…" value={find} onChange={(e) => setFind(e.target.value)} onKeyDown={(e) => { if (e.key === "Escape") setFind(null); }} /><button className="chip" aria-label="Close search" onClick={() => setFind(null)}>✕</button></div>}
+      {find !== null && <div className="fbar" role="search" onKeyDown={(e) => { if (e.key === "Escape") { e.preventDefault(); setFind(null); taRef.current?.focus(); } }}>
+        <Icon n="search" s={13} c="var(--fa)" />
+        <input ref={findInput} autoFocus aria-label="Search this conversation" placeholder="Search the whole conversation (thoughts, tool calls, results)…" value={find} onChange={(e) => setFind(e.target.value)}
+          onKeyDown={(e) => { if (e.key === "Escape") { e.preventDefault(); setFind(null); } else if (e.key === "Enter") { e.preventDefault(); stepHit(e.shiftKey ? -1 : 1); } }} />
+        <span className="fcount" aria-label="Matches">{find ? (hits.n ? `${hits.cur + 1} / ${hits.n}` : "No results") : ""}</span>
+        <button className="iconbtn" aria-label="Previous match" title="Previous (⇧⏎)" disabled={!hits.n} onClick={() => stepHit(-1)}>↑</button>
+        <button className="iconbtn" aria-label="Next match" title="Next (⏎)" disabled={!hits.n} onClick={() => stepHit(1)}>↓</button>
+        <button className={"chip" + (findOnly ? " on" : "")} aria-pressed={findOnly} title="Show only the messages that match" onClick={() => setFindOnly(!findOnly)}>Only matches</button>
+        <button className="iconbtn" aria-label="Close search" onClick={() => setFind(null)}>✕</button></div>}
       <div className="jump" aria-label="Jump between messages"><button aria-label="Previous message" onClick={() => jump(-1)}>↑</button><button aria-label="Next message" onClick={() => jump(1)}>↓</button></div>
-      <div ref={streamRef} className="stream" onMouseUp={(e) => {
+      <div ref={streamRef} className="stream" onMouseDown={marginDrag} onMouseUp={(e) => {
         if (!settings.copyOnSelect) return;
         const el = e.currentTarget;
         setTimeout(() => { const t = selectedText(el); if (t) copyText(t).then((ok) => ok && flash("Copied")); }, 0);
       }}>
-        {!s && <div className="empty"><div><div className="big">Claude</div><div>Start a session. Each session is its own Claude Code process in <b>{p.name}</b>.</div><button className="primary" onClick={() => newSession()}>New session</button></div></div>}
+        {!s && <div className="empty"><div><div className="emark"><ClaudeMark s={44} /></div><div className="big">Claude</div><div>Start a session. Each session is its own Claude Code process in <b>{p.name}</b>.</div><button className="primary" onClick={() => newSession()}>New session</button></div></div>}
         {s?.msgs.map((m, i) => renderMsg(m, i))}
         {s && (s.status === "working" || s.status === "waiting") && <ActivityLine s={s} />}
         <div ref={end} />
@@ -403,6 +453,7 @@ function SessionPane({ p, s, index, multi, focused }: { p: Project; s?: Session;
           <div className="crow">
             <FolderChip p={p} s={s} />
             <button className={"chip" + (listening ? " on" : "")} aria-label="Voice input" aria-pressed={listening} title="Dictate your message" onClick={toggleVoice}>🎙</button>
+            {s && <button className="chip" aria-label="Restart Claude" title="Restart Claude for this session: same conversation, fresh process (reloads tools, MCP servers, plugins, settings) — /restart" onClick={doRestart}>↻</button>}
             <button className={"chip" + (improving ? " on" : "")} aria-label="Improve prompt" disabled={!text.trim() || improving} title="Improve: fix grammar and turn the draft into a clear engineering prompt (⌘⇧I). Review it, then press Enter." onClick={improve}>{improving ? "Improving…" : "✨ Improve"}</button>
             {undoText !== null && !improving && <button className="chip" aria-label="Undo improve" title="Put your original text back" onClick={() => { setText(undoText); setUndoText(null); }}>↶ Original</button>}
             {s && s.msgs.length > 0 && <button className={"chip" + (expandAll ? " on" : "")} aria-label="Expand all" aria-pressed={expandAll} title="Show every thought and tool call (Ctrl+O)" onClick={() => setExpandAll(!expandAll)}>⇱</button>}

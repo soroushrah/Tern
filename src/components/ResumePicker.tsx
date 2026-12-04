@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { Hist } from "../lib/api";
-import { Icon } from "./ui";
+import { Icon, ClaudeMark } from "./ui";
 
 const DAY = 86400;
 function group(t: number): string {
@@ -46,7 +46,7 @@ export function ResumePicker({ hist, onPick, onClose }: { hist: Hist[]; onPick: 
   return (
     <div className="scrim" onMouseDown={onClose}>
       <div className="modal" role="dialog" aria-label="Resume a session" onMouseDown={(e) => e.stopPropagation()} style={{ width: 640 }}>
-        <div className="mhead"><Icon n="chat" s={18} c="var(--clay)" />
+        <div className="mhead"><ClaudeMark s={20} />
           <input ref={input} value={q} onChange={(e) => setQ(e.target.value)} placeholder="Resume a conversation…" aria-label="Filter sessions" /><kbd>esc</kbd></div>
         <div className="mlist rlist" role="listbox" ref={list}>
           {shown.length === 0 && <div className="mempty">{hist.length ? "No matching sessions" : "No earlier sessions for this project yet"}</div>}

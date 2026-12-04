@@ -11,7 +11,7 @@ import { AskPopover } from "./components/AskPopover";
 import { ClaudePanel } from "./components/ClaudePanel";
 import { Review } from "./components/Review";
 import { SearchEverywhere, Switcher, CommitDialog } from "./components/Overlays";
-import { Icon } from "./components/ui";
+import { Icon, ClaudeMark } from "./components/ui";
 import { TerminalPanel } from "./components/TerminalPanel";
 import { Resizer } from "./components/Resizer";
 import { RunPicker } from "./components/RunPicker";
@@ -93,7 +93,7 @@ export default function App() {
           <nav className="rail" aria-label="Tool windows">
             <button className={s.showTree ? "active" : ""} aria-label="Project" onClick={() => runAction("ActivateProjectToolWindow")}><Icon n="folder" s={18} /></button>
             <button className={s.center === "review" ? "active" : ""} aria-label="Review changes" onClick={() => runAction("Tern.ReviewChanges")}><Icon n="diff" s={18} /></button>
-            <button className={s.showClaude ? "active" : ""} aria-label="Claude" onClick={() => setClaude(!s.showClaude)}><Icon n="chat" s={18} /></button>
+            <button className={s.showClaude ? "active" : ""} aria-label="Claude" onClick={() => setClaude(!s.showClaude)}><ClaudeMark s={20} dim={!s.showClaude} /></button>
             <button className={s.showTerm ? "active" : ""} aria-label="Terminal" onClick={() => runAction("ActivateTerminalToolWindow")}><Icon n="term" s={18} /></button>
           </nav>
           {s.showTree && s.center !== "review" && <><div style={{ width: s.layout.tree, flex: "none", display: "flex", minWidth: 0 }}><FileTree p={p} /></div><Resizer dir="x" onStart={() => s.layout.tree} onDrag={(v, d) => s.setLayout({ tree: Math.max(160, Math.min(520, v + d)) })} /></>}
