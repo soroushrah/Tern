@@ -261,7 +261,11 @@ pub fn live_args(mode: &str, resume: Option<&str>, model: Option<&str>, effort: 
     for d in add_dirs { a.extend(["--add-dir".into(), d.clone()]); }
     if chrome { a.push("--chrome".into()); }
     // Artifacts are off in -p mode, so each session gets Tern's publish_artifact tool (see publish.rs); publishing starts private, so it is allowed without a prompt
-    if let Some(cfg) = publish::mcp_config() { a.extend(["--mcp-config".into(), cfg, "--allowedTools".into(), publish::TOOL.into()]); }
+    if let Some(cfg) = publish::mcp_config() {
+        a.extend(["--mcp-config".into(), cfg, "--allowedTools".into(), publish::TOOL.into()]);
+        // a hidden hint (not shown in the chat) so Claude uses it without asking
+        a.extend(["--append-system-prompt".into(), publish::HINT.into()]);
+    }
     a
 }
 

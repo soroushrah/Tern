@@ -1,5 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useStore, Project, Session, Split, paneIds, cwdOf, ctl, warmSession } from "../lib/store";
+import { recommendedOption, endsWithQuestion, SUGGEST_PROMPT } from "../lib/suggest";
 const IMPROVE_PROMPT = "Rewrite the draft message below into a clear, correct prompt for you (Claude Code) to act on in this project. Fix grammar and spelling. Make it precise, the way a senior engineer would ask: the goal, the relevant files or context you already know from this session (only if clearly relevant), constraints, and what done looks like. Keep the user's intent, language and every specific (names, paths, numbers, commands). Do not invent requirements and do not answer or do the task. Keep it about as short as the task needs. Reply with ONLY the rewritten prompt text: no preamble, no quotes, no code fences.\n\nDraft:\n";
 import { AgentDiff } from "./AgentDiff";
 import { Icon, ClaudeMark } from "./ui";
@@ -202,21 +203,32 @@ function SessionPane({ p, s, index, multi, focused }: { p: Project; s?: Session;
     return () => clearTimeout(t);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [find, findOnly, s?.msgs.length, s?.id]);
-  /** Dragging from the empty margin beside the messages selects from the nearest line (instead of the whole chat). */
+  /** Dragging from any empty spot (the margins beside the messages, gaps between them, the pane edge) selects from the
+   *  nearest line instead of the whole chat. A press on actual text keeps the normal behaviour. */
   const marginDrag = (e: React.MouseEvent<HTMLDivElement>) => {
-    if (e.button !== 0 || e.detail > 1) return; const el = e.currentTarget; const t = e.target as HTMLElement;
-    if (t !== el && !t.matches(".ai, .user, .turnwrap, .msg, .think, .tc, .card")) return;
-    const cs = getComputedStyle(el); const r = el.getBoundingClientRect();
+    if (e.button !== 0 || e.detail > 1 || e.shiftKey) return; const el = streamRef.current; if (!el) return; const t = e.target as HTMLElement;
+    if (t.closest("button, a, input, textarea, select, summary, label, [role=button], [role=tab], [role=option], .trow2, .composer, .fbar, .screen, .agentview, .cm-editor, iframe, svg, img")) return;
+    const r = el.getBoundingClientRect(); if (e.clientY < r.top || e.clientY > r.bottom || e.clientX > r.right - 12) return; // not over the chat, or on its scrollbar
+    const cs = getComputedStyle(el);
     const lo = r.left + parseFloat(cs.paddingLeft) + 2, hi = r.right - parseFloat(cs.paddingRight) - 14;
-    const at = (x: number, y: number) => { const d = document as unknown as { caretRangeFromPoint?: (x: number, y: number) => Range | null }; return d.caretRangeFromPoint?.(Math.min(hi, Math.max(lo, x)), y) ?? null; };
+    const d = document as unknown as { caretRangeFromPoint?: (x: number, y: number) => Range | null; caretPositionFromPoint?: (x: number, y: number) => { offsetNode: Node; offset: number } | null };
+    const at = (x: number, y: number): Range | null => { const cx = Math.min(hi, Math.max(lo, x));
+      if (d.caretRangeFromPoint) return d.caretRangeFromPoint(cx, y);
+      const p = d.caretPositionFromPoint?.(cx, y); if (!p) return null; const rg = document.createRange(); rg.setStart(p.offsetNode, p.offset); return rg; };
+    // over real text? then let the browser do it
+    const here = d.caretRangeFromPoint?.(e.clientX, e.clientY);
+    if (here && here.startContainer.nodeType === Node.TEXT_NODE && el.contains(here.startContainer)) {
+      const n = here.startContainer as Text; const o = here.startOffset; const g = document.createRange();
+      g.setStart(n, Math.max(0, Math.min(o, n.length - 1))); g.setEnd(n, Math.min(n.length, Math.max(o, 1)));
+      const b = g.getBoundingClientRect(); if (e.clientX >= b.left - 6 && e.clientX <= b.right + 6 && e.clientY >= b.top - 2 && e.clientY <= b.bottom + 2) return;
+    }
     const a = at(e.clientX, e.clientY); if (!a || !el.contains(a.startContainer)) return;
-    // only take over when the press was beside the text; a press on text itself keeps the normal behaviour
-    const tr = a.getBoundingClientRect(); if (t !== el && e.clientX >= lo && e.clientX <= hi && Math.abs(tr.left - e.clientX) < 6) return;
     e.preventDefault(); const sel = window.getSelection(); if (!sel) return; sel.removeAllRanges(); sel.collapse(a.startContainer, a.startOffset);
     const move = (m: MouseEvent) => { const b = at(m.clientX, m.clientY); if (b && el.contains(b.startContainer)) sel.setBaseAndExtent(a.startContainer, a.startOffset, b.startContainer, b.startOffset); };
     const up = () => { window.removeEventListener("mousemove", move); window.removeEventListener("mouseup", up, true); };
     window.addEventListener("mousemove", move); window.addEventListener("mouseup", up, true);
   };
+
 
   const jump = (d: -1 | 1) => { const el = streamRef.current; if (!el) return; const us = Array.from(el.querySelectorAll<HTMLElement>(".user")); const top = el.scrollTop; const tgt = d < 0 ? [...us].reverse().find((u) => u.offsetTop < top - 4) : us.find((u) => u.offsetTop > top + 4); if (tgt) el.scrollTo({ top: tgt.offsetTop - 6, behavior: "smooth" }); else el.scrollTo({ top: d < 0 ? 0 : el.scrollHeight, behavior: "smooth" }); };
   const [imgs, setImgs] = useState<string[]>([]);
@@ -303,6 +315,23 @@ function SessionPane({ p, s, index, multi, focused }: { p: Project; s?: Session;
     send(`/${name}${rest ? " " + rest : ""}`); setText("");
   };
   const doRestart = () => { if (!s) return; if (s.status === "working" && !confirm("Claude is still working. Restart anyway? The current turn stops.")) return; restartSession(s.id); };
+  // When Claude finishes by asking you something, offer the likely answer as grey text in the box (→ to use it), like the CLI.
+  // The option Claude marks as recommended needs no model call; otherwise Claude is asked briefly on the side.
+  useEffect(() => {
+    if (!s || s.status !== "done" || !settings.suggestPrompts) return; const sid = s.id, turn = s.turns;
+    const t = setTimeout(async () => {
+      const cur = useStore.getState().projects.flatMap((x) => x.sessions).find((x) => x.id === sid);
+      if (!cur || cur.suggestion || cur.turns !== turn || cur.status !== "done") return;
+      const last = [...cur.msgs].reverse().find((m) => m.kind === "text") as { text: string } | undefined;
+      if (!last || !endsWithQuestion(last.text)) return;
+      let sug = recommendedOption(last.text);
+      if (!sug) { try { const r = await ctl(sid, "side_question", { question: SUGGEST_PROMPT }, 45000); sug = String(r?.response ?? "").trim().replace(/^["“']|["”']$/g, "").split("\n")[0].slice(0, 160); } catch { return; } }
+      const now = useStore.getState().projects.flatMap((x) => x.sessions).find((x) => x.id === sid);
+      if (sug && now && now.turns === turn && !now.suggestion && now.status === "done") useStore.getState().setSuggestion(sid, sug);
+    }, 1500);
+    return () => clearTimeout(t);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [s?.status, s?.turns, s?.id, settings.suggestPrompts]);
   const [improving, setImproving] = useState(false); const [undoText, setUndoText] = useState<string | null>(null);
   /** ✨ Improve: Claude rewrites the draft into a clear, correct engineering prompt (using what it knows about this session), puts it back in the box; you review and press Enter. */
   const improve = async () => {
@@ -379,7 +408,7 @@ function SessionPane({ p, s, index, multi, focused }: { p: Project; s?: Session;
   };
   return (
     <SidCtx.Provider value={s?.id ?? ""}><OpenAgent.Provider value={setAgentId}><ExpandAll.Provider value={expandAll || !!find}>
-    <div className={"pane" + (focused ? " focus" : "") + (multi ? " multi" : "")} data-pane={index} onMouseDownCapture={() => { if (s && !focused) setSession(s.id); }}
+    <div className={"pane" + (focused ? " focus" : "") + (multi ? " multi" : "")} data-pane={index} onMouseDown={marginDrag} onMouseDownCapture={() => { if (s && !focused) setSession(s.id); }}
       onKeyDownCapture={(e) => { if (e.ctrlKey && !e.metaKey && !e.altKey && e.key.toLowerCase() === "c" && (s?.status === "working" || s?.status === "waiting")) { e.preventDefault(); e.stopPropagation(); stop(); } }}>
       {multi || s?.wt ? <PaneHeader s={s} index={index} multi={multi} onReview={() => s?.wt && setDiff({ title: `${s.wt.branch} → ${s.wt.base}`, a: s.wt.baseSha, files: [] })} /> : null}
       {agentOpen && s && <AgentView m={agentOpen} all={agents} onOpen={setAgentId} onClose={() => setAgentId(null)} live={s.status === "working"} />}
@@ -398,7 +427,7 @@ function SessionPane({ p, s, index, multi, focused }: { p: Project; s?: Session;
         <button className={"chip" + (findOnly ? " on" : "")} aria-pressed={findOnly} title="Show only the messages that match" onClick={() => setFindOnly(!findOnly)}>Only matches</button>
         <button className="iconbtn" aria-label="Close search" onClick={() => setFind(null)}>✕</button></div>}
       <div className="jump" aria-label="Jump between messages"><button aria-label="Previous message" onClick={() => jump(-1)}>↑</button><button aria-label="Next message" onClick={() => jump(1)}>↓</button></div>
-      <div ref={streamRef} className="stream" onScroll={onStreamScroll} onMouseDown={marginDrag} onMouseUp={(e) => {
+      <div ref={streamRef} className="stream" onScroll={onStreamScroll} onMouseUp={(e) => {
         if (!settings.copyOnSelect) return;
         const el = e.currentTarget;
         setTimeout(() => { const t = selectedText(el); if (t) copyText(t).then((ok) => ok && flash("Copied")); }, 0);

@@ -262,6 +262,12 @@ await pg.locator('.pane.focus [aria-label="Jump to latest"]').click(); await pg.
 check("↓ Latest goes back to the end and following resumes", await atEnd() && (await pg.locator('.pane.focus [aria-label="Jump to latest"]').count()) === 0);
 await pg.waitForTimeout(2500);
 check("…and stays at the end as the reply finishes", await atEnd());
+// Tern's own suggestion after Claude asks something
+await box.click(); await box.fill(""); await say("decide the commission columns", 3500);
+check("after Claude asks a question, the likely answer appears as grey text in the box", (await pg.locator('.pane.focus .sugghost').count()) === 1 && (await pg.locator('.pane.focus .sugghost').innerText()).trim().replace(/→$/, "").trim() === "No");
+await box.press("ArrowRight"); await pg.waitForTimeout(150);
+check("→ makes it the real prompt", (await box.inputValue()) === "No");
+await box.fill("");
 // the last gaps
 await say("/btw", 400);
 await dlg.locator('input[aria-label="Side question"]').fill("what is 2+2"); await dlg.locator('input[aria-label="Side question"]').press("Enter"); await pg.waitForTimeout(500);

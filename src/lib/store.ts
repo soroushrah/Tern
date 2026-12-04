@@ -63,7 +63,7 @@ interface S {
   newSession: () => string; setSession: (id: string) => void; send: (text: string, sid?: string, opts?: { images?: string[] }) => Promise<void>; stop: (sid?: string) => void;
   setModel: (sid: string, alias: string) => void; setEffort: (sid: string, effort: string) => void;
   answerCard: (sid: string, id: string, a: { decision?: "allow" | "allowAlways" | "deny"; note?: string; answers?: Record<string, string> }) => Promise<void>;
-  unqueue: (sid: string, i: number) => void; renameSession: (sid: string, title: string) => void; dismissSuggestion: (sid: string) => void; forkSession: (sid: string) => void;
+  unqueue: (sid: string, i: number) => void; renameSession: (sid: string, title: string) => void; dismissSuggestion: (sid: string) => void; setSuggestion: (sid: string, text: string) => void; forkSession: (sid: string) => void;
   backgroundTool: (sid: string, toolUseId: string) => Promise<void>; sendNow: (sid: string, text: string) => Promise<void>; stopTask: (sid: string, taskId: string) => Promise<void>;
   restartSession: (sid: string) => void; continueInTerminal: (sid: string) => void; addDir: (sid: string, dir: string) => void; setColor: (sid: string, c?: string) => void;
   rewindSession: (sid: string, msgIndex: number, files: boolean) => Promise<void>;
@@ -662,6 +662,7 @@ export const useStore = create<S>((set, get) => {
     },
     unqueue: (sid, i) => { const p = cur(); if (p) patchSession(p.id, sid, (x) => ({ queue: (x.queue ?? []).filter((_, j) => j !== i) })); },
     renameSession: (sid, title) => { const p = cur(); if (p && title.trim()) patchSession(p.id, sid, () => ({ title: title.trim().slice(0, 40) })); },
+    setSuggestion: (sid, text) => { const p = projOf(sid); if (p) patchSession(p.id, sid, () => ({ suggestion: text })); },
     dismissSuggestion: (sid) => { const p = cur(); if (p) patchSession(p.id, sid, () => ({ suggestion: undefined })); },
     /** Branch the conversation: a new session that continues from this one's history without changing it (claude --fork-session). */
     forkSession: (sid) => {

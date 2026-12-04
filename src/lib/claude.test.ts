@@ -145,3 +145,16 @@ describe("live tool input and background tasks", () => {
   });
 });
 
+
+import { recommendedOption, endsWithQuestion } from "./suggest";
+describe("Tern's own prompt suggestions", () => {
+  it("picks the option marked recommended", () => {
+    expect(recommendedOption("Which cache?\n- Redis (recommended): fast\n- None: simpler\n")).toBe("Redis");
+    expect(recommendedOption("Pick one?\n1. Keep columns — recommended, no change\n2. Per stage")).toBe("Keep columns");
+    expect(recommendedOption("Does it need two values?\n- No: keep single columns\n- Yes: store per stage")).toBeNull();
+  });
+  it("knows when the reply asks the user something", () => {
+    expect(endsWithQuestion("Does commission need an applied and an approved value?\n- No: keep\n- Yes: add two columns")).toBe(true);
+    expect(endsWithQuestion("Done. All tests pass.")).toBe(false);
+  });
+});

@@ -82,5 +82,20 @@ export async function maybeSelfTest() {
     const w = window as unknown as { SpeechRecognition?: unknown; webkitSpeechRecognition?: unknown };
     return w.SpeechRecognition || w.webkitSpeechRecognition ? "ok speech recognition available" : "NOT available in this WKWebView — the mic button falls back to macOS Dictation (Fn Fn)";
   });
+  await t("chat: a drag started in the empty margin selects from that line, not the whole chat (WKWebView)", async () => {
+    useStore.setState({ showClaude: true }); await sleep(600);
+    const pane = document.querySelector<HTMLElement>(".pane.focus") ?? document.querySelector<HTMLElement>(".pane"); const stream = pane?.querySelector<HTMLElement>(".stream");
+    const ai = stream ? Array.from(stream.querySelectorAll<HTMLElement>(".ai")).pop() : undefined;
+    if (!pane || !stream || !ai) return "no chat with a reply on screen";
+    ai.scrollIntoView({ block: "center" }); await sleep(200);
+    const sr = stream.getBoundingClientRect(), ar = ai.getBoundingClientRect(); const y = ar.top + Math.min(10, ar.height / 2);
+    const fire = (type: string, x: number, yy: number, tgt: EventTarget) => tgt.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true, clientX: x, clientY: yy, button: 0, buttons: type === "mouseup" ? 0 : 1, detail: 1 }));
+    window.getSelection()?.removeAllRanges();
+    fire("mousedown", sr.left + 3, y, document.elementFromPoint(sr.left + 3, y) ?? stream);
+    fire("mousemove", sr.left + 260, y + 2, window); fire("mouseup", sr.left + 260, y + 2, window);
+    const sel = window.getSelection()?.toString() ?? ""; const all = stream.innerText.length;
+    window.getSelection()?.removeAllRanges();
+    return sel.length > 0 && sel.length < all / 2 ? `ok selected ${sel.length} of ${all} chars: "${sel.slice(0, 30)}"` : `selected ${sel.length} of ${all}`;
+  });
   await invoke("selftest_report", { report: JSON.stringify(out, null, 2) });
 }

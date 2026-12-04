@@ -15,6 +15,8 @@ use std::time::{Duration, Instant};
 
 pub const FLAG: &str = "--mcp-artifacts";
 pub const TOOL: &str = "mcp__tern__publish_artifact";
+/// Added to every chat session's system prompt.
+pub const HINT: &str = "You are running inside Tern. Claude Code's built-in Artifact tool is not available in this session; to create or update a claude.ai artifact (a shareable page), build the page as a local HTML file (or a folder with index.html) and call mcp__tern__publish_artifact with its path (and the existing link as url when updating). Do it yourself when the user asks for an artifact or a page to share; do not ask them to publish it manually.";
 
 /// The `--mcp-config` JSON that adds this server to a chat session.
 pub fn mcp_config() -> Option<String> {

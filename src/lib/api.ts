@@ -96,7 +96,7 @@ function demoWrite(id: string, line: string): Promise<void> {
         get_usage: { session: { total_cost_usd: demoCost.get(id) ?? 0, total_duration_ms: 12000 }, subscription_type: "team", rate_limits: { five_hour: { utilization: 18, resets_at: new Date(Date.now() + 7200000).toISOString() }, seven_day: { utilization: 30, resets_at: new Date(Date.now() + 86400000 * 3).toISOString() } } },
         get_status: { sections: [{ title: "Session", rows: [{ label: "Version", value: "2.1.335" }, { label: "Session kind", value: "interactive" }] }] },
         mcp_status: { mcpServers: [{ name: "browser-use", status: "connected", tools: [{}, {}] }, { name: "drawio", status: "connected", tools: [{}] }, { name: "pycharm", status: "failed", tools: [] }] },
-        side_question: { response: String(r.question).includes("Draft:\n") ? "Fix the failing checkout test in `app/Services/CheckoutService.php`: " + String(r.question).split("Draft:\n")[1].trim() + ". Keep the public API unchanged; done when `php artisan test` passes." : "(demo) The side answer to: " + String(r.question), synthetic: false },
+        side_question: { response: String(r.question).startsWith("Predict the user") ? "No" : String(r.question).includes("Draft:\n") ? "Fix the failing checkout test in `app/Services/CheckoutService.php`: " + String(r.question).split("Draft:\n")[1].trim() + ". Keep the public API unchanged; done when `php artisan test` passes." : "(demo) The side answer to: " + String(r.question), synthetic: false },
         get_workspace_diff: { diff: { stats: { filesCount: 2, linesAdded: 3, linesRemoved: 2 }, perFileStats: [{ path: "a.js", added: 2, removed: 1, status: "modified" }, { path: "app/Services/CheckoutService.php", added: 1, removed: 1, status: "modified" }] } },
         ultrareview_launch: { status: "blocked", message: "Ultrareview bills as usage. Ask an admin to turn on usage credits.", actionUrl: "https://claude.ai/admin-settings/usage" },
         get_skills_dialog: { skills: [{ name: "pdf", display_name: "pdf", description: "Read and make PDFs" }, { name: "docx", display_name: "docx", description: "Word documents" }] },
@@ -135,7 +135,7 @@ function demoTurn(id: string, prompt: string) {
     const total = (demoCost.get(id) ?? 0) + cost; demoCost.set(id, total);
     emit({ type: "result", subtype: "success", is_error: false, total_cost_usd: total, duration_ms: ms, num_turns: 2,
       usage: { input_tokens: 6, output_tokens: 412, cache_read_input_tokens: 18200, cache_creation_input_tokens: 940, output_tokens_details: { thinking_tokens: 96 } }, modelUsage: { "claude-sonnet-5-5": { contextWindow: 1000000 } } });
-    at(120, () => emit({ type: "prompt_suggestion", suggestion: "Now add tests for the new code" }));
+    if (!p.includes("decide")) at(120, () => emit({ type: "prompt_suggestion", suggestion: "Now add tests for the new code" }));
   });
   const ask = (reqId: string, tool: string, input: object, then: (r: Record<string, any>) => void) => { demoAwait.set(reqId, then); emit({ type: "control_request", request_id: reqId, request: { subtype: "can_use_tool", tool_name: tool, input, tool_use_id: "tu-" + reqId, permission_suggestions: [{ type: "setMode", mode: "acceptEdits", destination: "session" }] } }); };
   const p = prompt.toLowerCase();
@@ -195,6 +195,9 @@ function demoTurn(id: string, prompt: string) {
   } else if (p.includes("html")) {
     const md = "A tiny page:\n\n```html\n<div style=\"font:20px sans-serif;padding:20px\"><b>Hello</b> from Claude</div>\n```";
     stream(320, [md.slice(0, 20), md.slice(20)]); at(700, () => emit({ type: "assistant", message: { content: [{ type: "text", text: md }] } })); finish(900);
+  } else if (p.includes("decide")) {
+    const md = "I checked the pricing columns.\n\nDoes commission need an applied and an approved value, like the rate?\n- No: keep JF_COMMISSION_PCT and JF_COMMISSION_MIN as single columns (D13 unchanged).\n- Yes: store them per stage with the price, which adds two columns to JFACILITY_PRICE.";
+    stream(300, [md.slice(0, 40), md.slice(40)]); at(600, () => emit({ type: "assistant", message: { content: [{ type: "text", text: md }] } })); finish(700);
   } else if (p.includes("long reply")) {
     const md = Array.from({ length: 60 }, (_, i) => `Paragraph ${i + 1}: the reply keeps streaming so the chat grows while you read.`).join("\n\n");
     const parts = Array.from({ length: 30 }, (_, i) => md.slice(Math.floor(md.length * i / 30), Math.floor(md.length * (i + 1) / 30)));
