@@ -99,3 +99,5 @@ The CLI's control channel (probed with the installed 2.1.335) offers: `list_mode
 | Agent Mode (⌘⌥A): file tree hidden, chat full width; tree visibility remembered | ➕ |
 | Voice input (mic button, WebKit speech; Fn Fn fallback) | ✅ engine present in the real window; mic permission is a manual check |
 | `/btw` side question, `/changes` workspace diff, `/ultrareview`, `/remote-control`, `/chrome` (`--chrome`), live `/skills` | ✅ via the control channel |
+
+| Artifacts (publish / update claude.ai artifact links) | ➕ `publish_artifact` tool in every chat session: Claude calls it itself; Tern runs a short interactive Claude Code helper in the background (Artifacts are off in `-p`, per the official docs). VS Code's panel has no equivalent; it sends you to the terminal. |

@@ -10,6 +10,7 @@ use std::{
 pub mod extras;
 pub mod run;
 pub mod agents;
+pub mod publish;
 use tauri::{AppHandle, Emitter, Manager, State};
 
 const MAX_FILE_BYTES: u64 = 5 * 1024 * 1024;
@@ -171,7 +172,7 @@ async fn search_files(root: String, limit: Option<usize>, include_ignored: Optio
 #[derive(Default)]
 pub struct Sessions(Mutex<HashMap<String, u32>>);
 
-fn claude_bin() -> String {
+pub(crate) fn claude_bin() -> String {
     if let Ok(b) = std::env::var("TERN_CLAUDE_BIN") {
         return b;
     }
@@ -259,6 +260,8 @@ pub fn live_args(mode: &str, resume: Option<&str>, model: Option<&str>, effort: 
     if suggest { a.extend(["--prompt-suggestions".into(), "true".into()]); }
     for d in add_dirs { a.extend(["--add-dir".into(), d.clone()]); }
     if chrome { a.push("--chrome".into()); }
+    // Artifacts are off in -p mode, so each session gets Tern's publish_artifact tool (see publish.rs); publishing starts private, so it is allowed without a prompt
+    if let Some(cfg) = publish::mcp_config() { a.extend(["--mcp-config".into(), cfg, "--allowedTools".into(), publish::TOOL.into()]); }
     a
 }
 
@@ -394,6 +397,7 @@ fn selftest_report(app: AppHandle, report: String) -> Result<(), String> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    if std::env::args().any(|a| a == publish::FLAG) { publish::mcp_main(); return; } // the publish_artifact MCP server for chat sessions
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
