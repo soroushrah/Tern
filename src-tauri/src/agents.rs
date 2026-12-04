@@ -25,8 +25,11 @@ fn git(cwd: &str, args: &[&str]) -> Result<String, String> {
 fn top(cwd: &str) -> Result<String, String> {
     git(cwd, &["rev-parse", "--show-toplevel"]).map(|s| s.trim().to_string())
 }
+/// A unique number for temporary names: the clock plus a counter (two calls in the same clock tick must still differ).
 fn nanos() -> u128 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0)
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    t.wrapping_mul(1000) + (N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 1000) as u128
 }
 fn home() -> PathBuf {
     PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/tmp".into()))
