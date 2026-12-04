@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { useStore, Project, Session, Split, paneIds, cwdOf, ctl } from "../lib/store";
+import { useStore, Project, Session, Split, paneIds, cwdOf, ctl, warmSession } from "../lib/store";
 const IMPROVE_PROMPT = "Rewrite the draft message below into a clear, correct prompt for you (Claude Code) to act on in this project. Fix grammar and spelling. Make it precise, the way a senior engineer would ask: the goal, the relevant files or context you already know from this session (only if clearly relevant), constraints, and what done looks like. Keep the user's intent, language and every specific (names, paths, numbers, commands). Do not invent requirements and do not answer or do the task. Keep it about as short as the task needs. Reply with ONLY the rewritten prompt text: no preamble, no quotes, no code fences.\n\nDraft:\n";
 import { AgentDiff } from "./AgentDiff";
 import { Icon, ClaudeMark } from "./ui";
@@ -420,7 +420,7 @@ function SessionPane({ p, s, index, multi, focused }: { p: Project; s?: Session;
         <div className="composer">
           {imgs.length > 0 && <div className="imgs">{imgs.map((u, i) => <span key={i} className="imgchip"><img src={u} alt="pasted" /><button aria-label="Remove image" onClick={() => setImgs(imgs.filter((_, j) => j !== i))}>✕</button></span>)}</div>}
           <div className="tawrap">{ghost && <div className="sugghost" aria-label="Suggested prompt" title="→ or Tab to use it, or just type something else">{s!.suggestion}<kbd>→</kbd></div>}
-          <textarea ref={taRef} aria-label="Ask Claude" placeholder={ghost ? "" : settings.vimInput && vim === "normal" ? "-- NORMAL --  (i to type)" : "Ask Claude…"} value={text} onChange={(e) => { if (s?.suggestion) dismissSuggestion(s.id); setText(e.target.value); }} onPaste={onPaste}
+          <textarea ref={taRef} onFocus={() => { if (s && s.status !== "working") warmSession(s.id); }} aria-label="Ask Claude" placeholder={ghost ? "" : settings.vimInput && vim === "normal" ? "-- NORMAL --  (i to type)" : "Ask Claude…"} value={text} onChange={(e) => { if (s?.suggestion) dismissSuggestion(s.id); setText(e.target.value); }} onPaste={onPaste}
             onKeyDown={(e) => {
               if (settings.vimInput && vimKey(e)) return;
               if (e.metaKey && e.shiftKey && (e.key === "i" || e.key === "I")) { e.preventDefault(); improve(); return; }

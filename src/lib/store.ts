@@ -156,8 +156,15 @@ const toBlocks = (text: string, images?: string[]) => images?.length
   ? [...images.map((u) => { const m = /^data:([^;]+);base64,(.*)$/.exec(u); return { type: "image", source: { type: "base64", media_type: m?.[1] ?? "image/png", data: m?.[2] ?? "" } }; }), { type: "text", text }]
   : text;
 
+const starting = new Map<string, Promise<void>>(); // one start per session, even when warm-up and a send race
 async function ensureLive(sid: string) {
   if (live.has(sid)) return;
+  const pend = starting.get(sid); if (pend) return pend;
+  const run = startLive(sid).finally(() => starting.delete(sid)); starting.set(sid, run); return run;
+}
+/** Start Claude ahead of the first message (when you click into the box), so MCP servers and claude.ai connectors such as Claude Docs are connected by the time you send. */
+export function warmSession(sid: string) { if (live.has(sid) || starting.has(sid)) return; touchedAt.set(sid, Date.now()); ensureLive(sid).catch(() => {}); }
+async function startLive(sid: string) {
   const st = useStore.getState(); const p = projOf(sid); const s = sessOf(sid); if (!p || !s) throw new Error("session not found");
   await api.claudeStart({ id: sid, cwd: cwdOf(p, s), resume: s.cliId, mode: s.mode, model: s.modelPref, effort: s.effort, fork: s.fork, suggest: st.settings.suggestPrompts, addDirs: s.addDirs, chrome: st.settings.chrome });
   live.add(sid); mapSession(sid, () => ({ fork: false, lastTotal: 0, restart: false }));
