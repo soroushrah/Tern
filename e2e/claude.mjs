@@ -234,6 +234,8 @@ check("↓ comes back to what you were typing", (await box.inputValue()) === "")
 const modeBefore = await pg.locator('.pane.focus [aria-label^="Permission mode"]').innerText();
 await box.press("Shift+Tab");
 check("Shift+Tab cycles the permission mode", (await pg.locator('.pane.focus [aria-label^="Permission mode"]').innerText()) !== modeBefore);
+for (let k = 0; k < 3 && !(await pg.locator('.pane.focus [aria-label^="Permission mode"]').innerText()).includes("Auto (Claude"); k++) await box.press("Shift+Tab");
+check("the cycle includes Auto (Claude decides)", (await pg.locator('.pane.focus [aria-label^="Permission mode"]').innerText()).includes("Auto (Claude decides)"));
 await box.fill("!echo hi"); await box.press("Enter"); await pg.waitForTimeout(400);
 check("!command runs a shell command and shows its output as a card", (await stream.locator(".tc", { hasText: "!echo hi" }).count()) === 1);
 await pg.keyboard.press("Control+o"); await pg.waitForTimeout(150);

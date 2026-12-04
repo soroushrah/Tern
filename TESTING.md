@@ -66,3 +66,6 @@ Open a folder with `pom.xml` or `build.gradle(.kts)` (a Spring Boot starter work
 
 ## /model and /effort pickers
 `/model` opens a list like `/resume` (cursor on the current model). ↑/↓ move, typing filters (or type any model id → “Use …”), Enter picks and closes, Esc closes. `/effort` is its own list. The two chips under the box (model, effort) open the same pickers. Works even when the message box has focus.
+
+## Permission modes
+Mode chip / Shift+Tab cycles: Ask every time → Auto-edit → **Auto (Claude decides)** → Plan → Skip permissions. Auto lets Claude run what it judges safe and only asks for risky things. Same list in Settings → Default Claude mode and /config.

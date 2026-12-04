@@ -180,12 +180,12 @@ function SessionPane({ p, s, index, multi, focused }: { p: Project; s?: Session;
   const lastLen = (() => { const m = s?.msgs[s.msgs.length - 1]; return m?.kind === "text" || m?.kind === "thinking" ? m.text.length : 0; })();
   useEffect(() => { end.current?.scrollIntoView({ block: "end" }); }, [s?.msgs.length, s?.status, lastLen]);
   const changed = Object.keys(p.git).length;
-  const MODES = ["acceptEdits", "plan", "bypassPermissions"];
-  const MODE_LABEL: Record<string, string> = { acceptEdits: "Auto-edit", plan: "Plan", bypassPermissions: "Skip permissions" };
+  const MODES = ["manual", "acceptEdits", "auto", "plan", "bypassPermissions"];
+  const MODE_LABEL: Record<string, string> = { manual: "Ask every time", default: "Ask every time", acceptEdits: "Auto-edit", auto: "Auto (Claude decides)", plan: "Plan", bypassPermissions: "Skip permissions" };
   const modeLabel = MODE_LABEL[s?.mode ?? "acceptEdits"];
   const toggleMode = () => {
     if (!s) return;
-    const next = MODES[(MODES.indexOf(s.mode) + 1) % MODES.length];
+    const next = MODES[(MODES.indexOf(s.mode === "default" ? "manual" : s.mode) + 1) % MODES.length];
     if (next === "bypassPermissions" && !confirm("Skip permissions starts Claude with --dangerously-skip-permissions: it runs any command and edits any file without asking. Continue?")) return;
     setSessionMode(next, s.id);
   };
@@ -383,7 +383,7 @@ function SessionPane({ p, s, index, multi, focused }: { p: Project; s?: Session;
             <button className={"chip" + (listening ? " on" : "")} aria-label="Voice input" aria-pressed={listening} title="Dictate your message" onClick={toggleVoice}>🎙</button>
             {s && s.msgs.length > 0 && <button className={"chip" + (expandAll ? " on" : "")} aria-label="Expand all" aria-pressed={expandAll} title="Show every thought and tool call (Ctrl+O)" onClick={() => setExpandAll(!expandAll)}>⇱</button>}
             {s && s.msgs.length > 0 && <button className="chip" aria-label="Search conversation" title="Search this conversation" onClick={() => setFind(find === null ? "" : null)}><Icon n="search" s={13} /></button>}
-            <button className={"chip" + (s?.mode === "bypassPermissions" ? " mode-warn" : "")} onClick={toggleMode} title="Cycle permission mode: Auto-edit → Plan → Skip permissions" aria-label={`Permission mode: ${modeLabel}`}><Icon n="pencil" s={13} />{modeLabel}</button>
+            <button className={"chip" + (s?.mode === "bypassPermissions" ? " mode-warn" : "")} onClick={toggleMode} title="Cycle permission mode: Ask every time → Auto-edit → Auto (Claude decides) → Plan → Skip permissions" aria-label={`Permission mode: ${modeLabel}`}><Icon n="pencil" s={13} />{modeLabel}</button>
             <span className="spacer" />
             {s && <button className="chip" aria-label="Model" title="Choose the model (/model)" onClick={() => setPicker("model")}>{(s.modelPref || s.model || "model").replace(/^claude-/, "").replace(/-\d.*$/, "")}</button>}
             {s && <button className="chip" aria-label="Effort" title="Choose how hard it thinks (/effort)" onClick={() => setPicker("effort")}>{s.effort || "effort"}</button>}

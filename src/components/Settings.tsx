@@ -11,7 +11,7 @@ const SERVERS = [
   { group: "py", lang: "py", name: "Python · Pyright" },
   { group: "rs", lang: "rs", name: "Rust · rust-analyzer" },
 ];
-const MODES: [string, string][] = [["acceptEdits", "Auto-edit: Claude edits files freely"], ["plan", "Plan: Claude only proposes, never edits"], ["bypassPermissions", "Skip permissions (--dangerously-skip-permissions): no permission checks (use with care)"]];
+const MODES: [string, string][] = [["manual", "Ask every time: every edit and command needs your OK"], ["acceptEdits", "Auto-edit: Claude edits files freely"], ["auto", "Auto: Claude decides what is safe to run itself and only asks for risky things"], ["plan", "Plan: Claude only proposes, never edits"], ["bypassPermissions", "Skip permissions (--dangerously-skip-permissions): no permission checks (use with care)"]];
 
 export function Settings() {
   const { settings, setSettings, setProjectEnv, setOverlay, keymap, keymapSource, activeId, projects, flash } = useStore();
