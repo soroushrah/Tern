@@ -278,7 +278,7 @@ fn claude_start<R: tauri::Runtime>(
     if live.0.lock().unwrap().contains_key(&id) { return Ok(()); }
     let args = live_args(&mode.unwrap_or_else(|| "acceptEdits".into()), resume.as_deref(), model.as_deref(), effort.as_deref(), fork.unwrap_or(false), suggest.unwrap_or(false), &add_dirs.unwrap_or_default(), chrome.unwrap_or(false));
     let path = format!("{}:/opt/homebrew/bin:/usr/local/bin", std::env::var("PATH").unwrap_or_default());
-    let mut child = Command::new(claude_bin()).args(&args).current_dir(&cwd).env("PATH", path)
+    let mut child = Command::new(claude_bin()).args(&args).current_dir(&cwd).env("PATH", path).env("TERN_SESSION_MODEL", model.clone().unwrap_or_default())
         .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())
         .spawn().map_err(|e| format!("Could not start claude: {e}"))?;
     let pid = child.id();

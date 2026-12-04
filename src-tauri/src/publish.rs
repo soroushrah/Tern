@@ -84,29 +84,45 @@ pub fn mcp_main() {
 /// The instruction given to the helper session.
 pub fn helper_prompt(path: &str, title: Option<&str>, url: Option<&str>, url_file: &Path) -> String {
     let what = match url {
-        Some(u) => format!("Publish a new version of the existing artifact {u} from {path}, to the same link; keep its title and who it is shared with."),
+        Some(u) => format!("Publish {path} as a new version of the existing artifact {u}, to the same link; keep its title and who it is shared with."),
         None => format!("Publish {path} as a new private artifact titled '{}'.", title.unwrap_or("Untitled page")),
     };
-    format!("{what} Do not ask questions and do not change the page. When it is published, write only the artifact URL to {} and stop.", url_file.display())
+    format!("{what} Use the Artifacts tools directly (when updating, look at the live version first, as the publish tool requires); do not read or change the local file and do not ask questions. Then stop. Only if publishing is impossible, write ERROR: and the reason to {}.", url_file.display())
 }
 
 /// Publish with a short interactive Claude Code session in a hidden terminal; returns the artifact URL.
 pub fn publish(cwd: &Path, path: &str, title: Option<&str>, url: Option<&str>) -> Result<String, String> {
+    match publish_once(cwd, path, title, url) {
+        Ok(u) => Ok(u),
+        // a reason Claude gave is final; a helper that stopped or hung gets one more try
+        Err(e) if e.starts_with("Claude stopped") || e.starts_with("timed out") => publish_once(cwd, path, title, url).map_err(|e2| format!("{e2} (after a retry)")),
+        Err(e) => Err(e),
+    }
+}
+fn publish_once(cwd: &Path, path: &str, title: Option<&str>, url: Option<&str>) -> Result<String, String> {
     let src = Path::new(path);
     if !src.exists() { return Err(format!("{path} does not exist")); }
-    let work = std::env::temp_dir().join(format!("tern-publish-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&work);
+    // A small folder of its own (remembered as trusted after the first run): no project CLAUDE.md, skills or hooks to load.
+    let home = std::env::var("HOME").unwrap_or_default();
+    let base = PathBuf::from(home).join(".tern").join("publisher");
+    let work = base.join(format!("run-{}-{}", std::process::id(), Instant::now().elapsed().as_nanos() ^ (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0))));
     std::fs::create_dir_all(&work).map_err(|e| e.to_string())?;
     let url_file = work.join("url.txt");
     let parent = if src.is_dir() { src.to_path_buf() } else { src.parent().map(Path::to_path_buf).unwrap_or_default() };
+    let _ = cwd; // the chat's folder is not needed: the helper only uploads
 
     let mut cmd = CommandBuilder::new(crate::claude_bin());
     // the prompt goes first: --allowedTools and --add-dir take several values and would swallow it
     cmd.arg(helper_prompt(path, title, url, &url_file));
-    for a in ["--model", "sonnet", "--permission-mode", "dontAsk", "--allowedTools", "Read,Glob,LS,Write,Artifact,mcp__claude-artifacts"] { cmd.arg(a); }
-    cmd.arg("--add-dir"); cmd.arg(work.as_os_str());
+    // a known session id, so the link can be read from Claude Code's own session log the moment the upload returns
+    let sid = new_uuid(); cmd.arg("--session-id"); cmd.arg(&sid);
+    let log = PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".claude").join("projects").join(project_key(&base)).join(format!("{sid}.jsonl"));
+    // same model as the chat session that asked (Tern passes it down); none set = the account default, like the session
+    if let Ok(m) = std::env::var("TERN_SESSION_MODEL") { if !m.trim().is_empty() { cmd.arg("--model"); cmd.arg(m.trim()); } }
+    for a in ["--allowedTools", "Read,Glob,Grep,LS,Write,ToolSearch,Artifact,mcp__claude-artifacts",
+              "--strict-mcp-config", "--mcp-config", "{\"mcpServers\":{}}", "--settings", "{\"disableAllHooks\":true}"] { cmd.arg(a); }
     if !parent.as_os_str().is_empty() { cmd.arg("--add-dir"); cmd.arg(parent.as_os_str()); }
-    cmd.cwd(cwd);
+    cmd.cwd(&base);
     let path_env = format!("{}:/opt/homebrew/bin:/usr/local/bin", std::env::var("PATH").unwrap_or_default());
     cmd.env("PATH", path_env);
     cmd.env("TERM", "xterm-256color");
@@ -130,26 +146,37 @@ pub fn publish(cwd: &Path, path: &str, title: Option<&str>, url: Option<&str>) -
                 let keep = s.len().saturating_sub(200_000); if keep > 0 { s.drain(..keep); seen = seen.saturating_sub(keep); }
                 // Claude Code asks whether to trust a folder it has not seen (the project, and each extra folder):
                 // "...one you trust?  ❯ No, exit  /  Yes, I trust this folder | Yes, add it". Answer yes each time.
-                if is_trust_question(&s[seen.min(s.len())..]) {
+                let fresh = s[seen.min(s.len())..].to_vec();
+                if is_trust_question(&fresh) {
                     seen = s.len(); drop(s);
                     std::thread::sleep(Duration::from_millis(500));
                     if let Ok(mut w) = writer.lock() { let _ = w.write_all(b"\x1b[B"); let _ = w.flush(); std::thread::sleep(Duration::from_millis(250)); let _ = w.write_all(b"\r"); let _ = w.flush(); }
+                } else if let Some(yes) = permission_question(&fresh) {
+                    // Publishing to an artifact that is already public asks first. The user asked for this publish in the chat,
+                    // so the Artifacts publish is allowed; anything else the helper might try is refused.
+                    seen = s.len(); drop(s);
+                    std::thread::sleep(Duration::from_millis(400));
+                    if let Ok(mut w) = writer.lock() { let _ = w.write_all(if yes { b"\r" } else { b"\x1b" }); let _ = w.flush(); }
                 }
             }
         });
     }
-    let t0 = Instant::now(); let limit = Duration::from_secs(300);
+    let t0 = Instant::now(); let limit = Duration::from_secs(180);
     let result = loop {
+        if let Some(r) = std::fs::read_to_string(&log).ok().and_then(|t| published_link(&t)) { break r; }
         if let Ok(u) = std::fs::read_to_string(&url_file) {
             let u = u.trim().to_string();
             if u.starts_with("https://") { std::thread::sleep(Duration::from_millis(300)); break Ok(u); }
+            if let Some(e) = u.strip_prefix("ERROR:") { break Err(e.trim().to_string()); }
         }
         if let Ok(Some(_)) = child.try_wait() { break Err(format!("Claude stopped without publishing. Last screen: {}", tail(&screen.lock().unwrap()))); }
-        if t0.elapsed() > limit { break Err(format!("timed out after 5 minutes. Last screen: {}", tail(&screen.lock().unwrap()))); }
+        if t0.elapsed() > limit { break Err(format!("timed out after 3 minutes. Last screen: {}", tail(&screen.lock().unwrap()))); }
         std::thread::sleep(Duration::from_millis(500));
     };
     let _ = child.kill();
+    let _ = std::fs::write(base.join("last-run.log"), format!("{} {:?}\n{}", path, result, strip(&screen.lock().unwrap())));
     let _ = std::fs::remove_dir_all(&work);
+    let _ = std::fs::remove_file(&log); // the helper's conversation is not one of yours: keep /resume clean
     result
 }
 
@@ -167,6 +194,45 @@ fn strip(b: &[u8]) -> String {
 }
 /// Variables a parent Claude Code session sets for its children.
 fn is_parent_session_var(k: &str) -> bool { k == "CLAUDECODE" || k == "AI_AGENT" || k.starts_with("CLAUDE_CODE_") || matches!(k, "CLAUDE_PROJECT_DIR" | "CLAUDE_PID" | "CLAUDE_EFFORT") }
+/// The result of the Artifacts upload in the helper's session log: Ok(link) when published, Err(reason) when the tool failed.
+pub fn published_link(jsonl: &str) -> Option<Result<String, String>> {
+    for line in jsonl.lines() {
+        let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
+        let Some(items) = v.pointer("/message/content").and_then(|c| c.as_array()) else { continue };
+        for it in items {
+            if it.get("type").and_then(|t| t.as_str()) != Some("tool_result") { continue; }
+            let text = it.get("content").map(|c| c.to_string()).unwrap_or_default();
+            if it.get("is_error").and_then(|e| e.as_bool()) == Some(true) { continue; } // Claude can recover from a failed call; it says so via ERROR: if not
+            if let Some(i) = text.find("https://claude.ai/artifact/") {
+                let url: String = text[i..].chars().take_while(|c| c.is_ascii_alphanumeric() || "/:._-?=&".contains(*c)).collect();
+                return Some(Ok(url.trim_end_matches(['.', '\\']).to_string()));
+            }
+        }
+    }
+    None
+}
+/// Claude Code's folder name for a project's session logs.
+fn project_key(p: &Path) -> String { p.to_string_lossy().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect() }
+fn new_uuid() -> String {
+    let mut b = [0u8; 16];
+    if let Ok(mut f) = std::fs::File::open("/dev/urandom") { let _ = f.read_exact(&mut b); }
+    else { let n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(1); b = n.to_le_bytes(); }
+    b[6] = (b[6] & 0x0f) | 0x40; b[8] = (b[8] & 0x3f) | 0x80;
+    let h: String = b.iter().map(|x| format!("{x:02x}")).collect();
+    format!("{}-{}-{}-{}-{}", &h[0..8], &h[8..12], &h[12..16], &h[16..20], &h[20..])
+}
+/// A permission question on the helper's screen: Some(true) to allow (an Artifacts publish), Some(false) to refuse.
+fn permission_question(b: &[u8]) -> Option<bool> {
+    let f = flat(b);
+    let q = f.rfind("doyouwant")?;
+    if !(f[q..].contains("1.yes") || f[q..].contains("❯yes") || f[q..].contains("yes,and")) { return None; }
+    // judge only the tool named in the question box (the text just above the question), not the rest of the screen
+    let start = f[..q].char_indices().rev().nth(220).map(|(i, _)| i).unwrap_or(0);
+    let ctx = &f[start..q];
+    let tool = ctx.rfind("bash(").or(ctx.rfind("write(")).or(ctx.rfind("edit(")).map(|i| i as i64).unwrap_or(-1);
+    let art = ctx.rfind("claude-artifacts").or(ctx.rfind("artifact(")).or(ctx.rfind("publish_files")).map(|i| i as i64).unwrap_or(-1);
+    Some(art >= 0 && art > tool)
+}
 /// A trust question with its "No, exit" / "Yes …" choice, fully drawn.
 fn is_trust_question(b: &[u8]) -> bool { let f = flat(b); f.contains("youtrust") && f.contains("no,exit") && (f.contains("yes,itrust") || f.contains("yes,add")) }
 fn flat(b: &[u8]) -> String { strip(b).chars().filter(|c| !c.is_whitespace()).collect::<String>().to_lowercase() }
@@ -193,6 +259,24 @@ mod tests {
     fn parent_session_vars_are_dropped_but_login_and_path_kept() {
         assert!(is_parent_session_var("CLAUDE_CODE_ENTRYPOINT") && is_parent_session_var("CLAUDECODE") && is_parent_session_var("CLAUDE_CODE_SESSION_ID"));
         assert!(!is_parent_session_var("PATH") && !is_parent_session_var("HOME") && !is_parent_session_var("CLAUDE_CONFIG_DIR"));
+    }
+    #[test]
+    fn publish_permission_is_allowed_and_others_refused() {
+        assert_eq!(permission_question(b"claude-artifacts - publish_files(...) Do you want to proceed? \xe2\x9d\xaf 1. Yes  2. No"), Some(true));
+        assert_eq!(permission_question(b"Bash(rm -rf x) Do you want to proceed? 1. Yes 2. No"), Some(false));
+        assert_eq!(permission_question(b"Publishing..."), None);
+        // the prompt mentions artifacts, but the question is about Bash: refuse
+        assert_eq!(permission_question(b"Publish the artifact ... Bash(curl x) Do you want to proceed? 1. Yes 2. No"), Some(false));
+    }
+    #[test]
+    fn link_is_read_from_the_session_log() {
+        let ok = r#"{"type":"user","message":{"content":[{"type":"tool_result","content":"Published v3 ⧉ https://claude.ai/artifact/4m2oM4wAbSKPkqPPaU5y97."}]}}"#;
+        assert_eq!(published_link(ok), Some(Ok("https://claude.ai/artifact/4m2oM4wAbSKPkqPPaU5y97".into())));
+        let bad = r#"{"type":"user","message":{"content":[{"type":"tool_result","is_error":true,"content":"Artifact publish denied"}]}}"#;
+        assert_eq!(published_link(bad), None);
+        assert_eq!(published_link(r#"{"type":"assistant","message":{"content":[{"type":"text","text":"https://claude.ai/artifact/X"}]}}"#), None);
+        assert_eq!(project_key(Path::new("/Users/m4/.tern/publisher")), "-Users-m4--tern-publisher");
+        assert_eq!(new_uuid().len(), 36);
     }
     #[test]
     fn mcp_config_points_at_this_binary() {
