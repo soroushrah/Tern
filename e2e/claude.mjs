@@ -217,6 +217,7 @@ check("the chat never scrolls sideways", await stream.evaluate((e) => e.scrollWi
 await say("table", 300); await pg.waitForTimeout(1500);
 const sc = await pg.evaluate(() => { const out = []; document.querySelectorAll(".pane.focus .tc .codeblk pre").forEach((e) => out.push(getComputedStyle(e).overflowX + "/" + getComputedStyle(e).overflowY)); return out; });
 check("tool-card code blocks can scroll sideways and up/down (" + (sc[0] ?? "none") + ")", sc.length === 0 || sc.every((v) => v === "auto/auto"));
+check("the message box fills the composer width and never scrolls sideways", await pg.evaluate(() => { const t = document.querySelector(".pane.focus textarea[aria-label='Ask Claude']"); const c = t.closest(".composer"); return t.getBoundingClientRect().width > c.getBoundingClientRect().width - 40 && getComputedStyle(t).overflowX === "hidden"; }));
 // the last gaps
 await say("/btw", 400);
 await dlg.locator('input[aria-label="Side question"]').fill("what is 2+2"); await dlg.locator('input[aria-label="Side question"]').press("Enter"); await pg.waitForTimeout(500);
