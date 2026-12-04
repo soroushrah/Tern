@@ -80,7 +80,7 @@ export function Settings() {
           <div className="srow"><span>Keep Claude warm <small className="hint">minutes an idle session keeps its process (RAM); it resumes instantly after</small></span>
             <input type="number" min={1} max={60} aria-label="Keep warm minutes" value={settings.keepWarmMin} onChange={(e) => setSettings({ keepWarmMin: Math.max(1, Math.min(60, Number(e.target.value) || 4)) })} style={{ width: 60 }} /></div>
           <label className="srow"><span>Show thinking live <small className="hint">expand Claude's reasoning while it streams</small></span><input type="checkbox" aria-label="Show thinking" checked={settings.showThinking} onChange={(e) => setSettings({ showThinking: e.target.checked })} /></label>
-          <label className="srow"><span>Suggest next prompts <small className="hint">a one-click follow-up after each reply (costs a few tokens)</small></span><input type="checkbox" aria-label="Suggest prompts" checked={settings.suggestPrompts} onChange={(e) => setSettings({ suggestPrompts: e.target.checked })} /></label>
+          <label className="srow"><span>Suggest next prompts <small className="hint">grey text in the box after each reply; → or Tab uses it (one small extra model call per reply)</small></span><input type="checkbox" aria-label="Suggest prompts" checked={settings.suggestPrompts} onChange={(e) => setSettings({ suggestPrompts: e.target.checked })} /></label>
           <h3>Language servers {p && <em>· {p.name}</em>}</h3>
           {SERVERS.map((s) => {
             const st = p ? lsp[statusKey(p.root, s.group)] : undefined;

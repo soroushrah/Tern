@@ -115,7 +115,7 @@ function load(): { projects: Project[]; activeId?: string } {
   return { projects: [] };
 }
 const initial = load();
-const settings0: Settings = { theme: "dark", fontSize: 14, formatOnSave: false, claudeMode: "acceptEdits", copyOnSelect: true, autoSave: true, buildMode: "auto", parallelBuilds: "auto", javaHome: "", androidHome: "", model: "", effort: "", keepWarmMin: 4, suggestPrompts: false, showThinking: true, chatSize: 14, vimInput: false, chrome: false, uiZoom: 1.1, chatFont: "sans", ...readJSON<Partial<Settings>>(SKEY, {}) };
+const settings0: Settings = { theme: "dark", fontSize: 14, formatOnSave: false, claudeMode: "acceptEdits", copyOnSelect: true, autoSave: true, buildMode: "auto", parallelBuilds: "auto", javaHome: "", androidHome: "", model: "", effort: "", keepWarmMin: 4, suggestPrompts: true, showThinking: true, chatSize: 14, vimInput: false, chrome: false, uiZoom: 1.1, chatFont: "sans", ...readJSON<Partial<Settings>>(SKEY, {}) };
 const layout0: Layout = { tree: 264, claude: 460, term: 240, claudeDock: "side", claudeH: 300, claudeOpen: false, claudeMax: false, ...readJSON<Partial<Layout>>(LKEY, {}) };
 export function applyTheme(s: Settings) {
   if ((window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__) import("@tauri-apps/api/webview").then((m) => m.getCurrentWebview().setZoom(s.uiZoom || 1)).catch(() => {});

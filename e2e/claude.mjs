@@ -51,7 +51,9 @@ check("plan feedback is sent back", (await stream.innerText()).includes("Revisin
 await say("agent please", 2600);
 const ag = stream.locator(".tc.agent");
 check("sub-agent card shows its task, type, tokens and tools", (await ag.count()) === 1 && /Count files in folder/.test(await ag.innerText()) && /12\.1k tokens/.test(await ag.innerText()) && /general-purpose/.test(await ag.innerText()));
-check("the agent strip lists it above the box", (await pg.locator('.pane.focus .agentstrip .achip', { hasText: "Count files in folder" }).count()) === 1);
+check("a finished sub-agent leaves the strip (only running ones are listed)", (await pg.locator('.pane.focus .agentstrip .achip', { hasText: "Count files in folder" }).count()) === 0 && (await pg.locator('.pane.focus [aria-label="Finished sub-agents"]').count()) === 1);
+await pg.locator('.pane.focus [aria-label="Finished sub-agents"]').click();
+check("…and can be shown again with one click", (await pg.locator('.pane.focus .agentstrip .achip', { hasText: "Count files in folder" }).count()) === 1);
 await ag.locator(".trow2").click(); await pg.waitForTimeout(300);
 const av = pg.locator('.pane.focus [role=dialog][aria-label^="Sub-agent:"]');
 check("clicking the agent opens its own view with its own steps", (await av.count()) === 1 && (await av.locator(".tc", { hasText: "Bash" }).count()) === 1 && (await av.innerText()).includes("There are 2 files."));
@@ -187,6 +189,16 @@ check("the message box grows with the text (" + Math.round(h0) + "→" + Math.ro
 check("…up to a maximum, then scrolls (" + Math.round(h2) + "px)", h2 <= 305 && h2 >= h1);
 await box.fill(""); await pg.waitForTimeout(150);
 check("…and shrinks back when emptied", (await box.boundingBox()).height <= h0 + 2);
+// prompt suggestion: grey ghost text in the box, → accepts it, typing replaces it
+await box.click(); await say("good morning", 2800);
+check("a suggestion appears as grey text inside the message box", (await pg.locator('.pane.focus .ghost').count()) === 1 && (await box.inputValue()) === "");
+await box.press("ArrowRight"); await pg.waitForTimeout(200);
+check("→ puts the suggestion into the box as real text", (await box.inputValue()) === "Now add tests for the new code" && (await pg.locator('.pane.focus .ghost').count()) === 0);
+await box.fill(""); await say("hello again", 2800);
+await pg.keyboard.type("x"); await pg.waitForTimeout(150);
+check("typing something else replaces the suggestion", (await box.inputValue()) === "x" && (await pg.locator('.pane.focus .ghost').count()) === 0);
+await box.fill("");
+check("the chat never scrolls sideways", await stream.evaluate((e) => e.scrollWidth <= e.clientWidth + 1));
 // the last gaps
 await say("/btw", 400);
 await dlg.locator('input[aria-label="Side question"]').fill("what is 2+2"); await dlg.locator('input[aria-label="Side question"]').press("Enter"); await pg.waitForTimeout(500);

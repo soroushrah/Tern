@@ -138,6 +138,7 @@ function SessionPane({ p, s, index, multi, focused }: { p: Project; s?: Session;
   const [find, setFind] = useState<string | null>(null);
   const [agentId, setAgentId] = useState<string | null>(null);
   const [hideChanged, setHideChanged] = useState(0);
+  const [showDone, setShowDone] = useState(false);
   const taRef = useRef<HTMLTextAreaElement>(null);
   const [expandAll, setExpandAll] = useState(false);
   const [focusMode, setFocusMode] = useState(false);
@@ -176,6 +177,7 @@ function SessionPane({ p, s, index, multi, focused }: { p: Project; s?: Session;
   const streamRef = useRef<HTMLDivElement>(null);
   const jump = (d: -1 | 1) => { const el = streamRef.current; if (!el) return; const us = Array.from(el.querySelectorAll<HTMLElement>(".user")); const top = el.scrollTop; const tgt = d < 0 ? [...us].reverse().find((u) => u.offsetTop < top - 4) : us.find((u) => u.offsetTop > top + 4); if (tgt) el.scrollTo({ top: tgt.offsetTop - 6, behavior: "smooth" }); else el.scrollTo({ top: d < 0 ? 0 : el.scrollHeight, behavior: "smooth" }); };
   const [imgs, setImgs] = useState<string[]>([]);
+  const ghost = !!(s?.suggestion && s.status !== "working" && !text && !screen && !picker && !imgs.length);
   const [files, setFiles] = useState<string[]>([]);
   const lastLen = (() => { const m = s?.msgs[s.msgs.length - 1]; return m?.kind === "text" || m?.kind === "thinking" ? m.text.length : 0; })();
   useEffect(() => { end.current?.scrollIntoView({ block: "end" }); }, [s?.msgs.length, s?.status, lastLen]);
@@ -338,10 +340,10 @@ function SessionPane({ p, s, index, multi, focused }: { p: Project; s?: Session;
           <div className="smfoot"><span><kbd>↑↓</kbd> navigate</span><span><kbd>⏎</kbd> select</span><span><kbd>esc</kbd> close</span><span className="spacer" /><span>{items.length} command{items.length > 1 ? "s" : ""}</span></div>
         </div>}
         {s?.tasks && s.tasks.length > 0 && <div className="agentstrip" role="group" aria-label="Background tasks">{s.tasks.map((t) => <button key={t.id} className="achip" onClick={() => setTaskOpen(t.id)} title="Open this background task"><span className="adot running" />{t.description || t.kind}</button>)}</div>}
-        {agents.length > 0 && <div className="agentstrip" role="group" aria-label="Sub-agents">{agents.map((x) => <button key={x.id} className="achip" onClick={() => setAgentId(x.id)} title="Open this sub-agent"><span className={"adot " + x.agent!.status} />{x.agent!.description || x.agent!.type}<small>{fmtK(x.agent!.tokens)}</small></button>)}</div>}
+        {agents.length > 0 && <div className="agentstrip" role="group" aria-label="Sub-agents">{agents.filter((x) => x.agent!.status === "running" || showDone).map((x) => <button key={x.id} className="achip" onClick={() => setAgentId(x.id)} title="Open this sub-agent"><span className={"adot " + x.agent!.status} />{x.agent!.description || x.agent!.type}<small>{fmtK(x.agent!.tokens)}</small></button>)}
+          {agents.some((x) => x.agent!.status !== "running") && <button className="achip dim" aria-label="Finished sub-agents" aria-pressed={showDone} onClick={() => setShowDone(!showDone)} title="Finished sub-agents stay in the conversation; show them here too">{showDone ? "Hide" : "Show"} {agents.filter((x) => x.agent!.status !== "running").length} finished</button>}</div>}
         {s && s.todos && s.todos.length > 0 && <TodoPanel todos={s.todos} />}
         {s?.queue && s.queue.length > 0 && <div className="queue" aria-label="Queued messages">{s.queue.map((q, i) => <span key={i} className="qchip" title="Sent when Claude finishes">{q.slice(0, 40)}<button aria-label="Remove queued message" onClick={() => unqueue(s.id, i)}>✕</button></span>)}</div>}
-        {s?.suggestion && s.status !== "working" && !text && <div className="suggest"><button className="chip" onClick={() => { setText(s.suggestion!); dismissSuggestion(s.id); }}>{s.suggestion}</button><button className="chip" aria-label="Dismiss suggestion" onClick={() => dismissSuggestion(s.id)}>✕</button></div>}
         {!hist && fitems.length > 0 && <div className="slashmenu filemenu" role="listbox" aria-label="Files">
           <div className="smlist">{fitems.map((f, i) => <button key={f} role="option" aria-selected={i === sel} className={"smi" + (i === sel ? " on" : "")} onMouseMove={() => setSel(i)} onMouseDown={(e) => e.preventDefault()} onClick={() => pickFile(f)}><span className="sicon">@</span><span className="stext"><span className="sname">{f.split("/").pop()}</span><span className="sdesc">{f}</span></span></button>)}</div>
         </div>}
@@ -349,9 +351,12 @@ function SessionPane({ p, s, index, multi, focused }: { p: Project; s?: Session;
         {statusLine && <div className="statusline" aria-label="Status line">{statusLine}</div>}
         <div className="composer">
           {imgs.length > 0 && <div className="imgs">{imgs.map((u, i) => <span key={i} className="imgchip"><img src={u} alt="pasted" /><button aria-label="Remove image" onClick={() => setImgs(imgs.filter((_, j) => j !== i))}>✕</button></span>)}</div>}
-          <textarea ref={taRef} aria-label="Ask Claude" placeholder={settings.vimInput && vim === "normal" ? "-- NORMAL --  (i to type)" : "Ask Claude…"} value={text} onChange={(e) => setText(e.target.value)} onPaste={onPaste}
+          <div className="tawrap">{ghost && <div className="ghost" aria-label="Suggested prompt" title="→ or Tab to use it, or just type something else">{s!.suggestion}<kbd>→</kbd></div>}
+          <textarea ref={taRef} aria-label="Ask Claude" placeholder={ghost ? "" : settings.vimInput && vim === "normal" ? "-- NORMAL --  (i to type)" : "Ask Claude…"} value={text} onChange={(e) => { if (s?.suggestion) dismissSuggestion(s.id); setText(e.target.value); }} onPaste={onPaste}
             onKeyDown={(e) => {
               if (settings.vimInput && vimKey(e)) return;
+              if (ghost && !e.shiftKey && !e.altKey && !e.metaKey && !e.ctrlKey && (e.key === "ArrowRight" || e.key === "Tab")) { // accept the suggestion like the CLI
+                e.preventDefault(); const t = s!.suggestion!; setText(t); dismissSuggestion(s!.id); requestAnimationFrame(() => taRef.current?.setSelectionRange(t.length, t.length)); return; }
               if (fitems.length) {
                 if (e.key === "ArrowDown") { e.preventDefault(); setSel((sel + 1) % fitems.length); return; }
                 if (e.key === "ArrowUp") { e.preventDefault(); setSel((sel - 1 + fitems.length) % fitems.length); return; }
@@ -377,7 +382,7 @@ function SessionPane({ p, s, index, multi, focused }: { p: Project; s?: Session;
                 if (e.key === "Tab" || (e.key === "Enter" && !e.shiftKey && items[sel].name !== q)) { e.preventDefault(); pick(items[sel]); return; }
               }
               if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); submit(); }
-            }} />
+            }}/></div>
           <div className="crow">
             <FolderChip p={p} s={s} />
             <button className={"chip" + (listening ? " on" : "")} aria-label="Voice input" aria-pressed={listening} title="Dictate your message" onClick={toggleVoice}>🎙</button>

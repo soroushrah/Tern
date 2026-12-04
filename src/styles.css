@@ -433,3 +433,9 @@ mark.fm{background:var(--amber-soft);color:inherit;border-radius:3px}
 
 .screen .sbody>*{flex:none}.screen .sbody{overscroll-behavior:contain}
 .composer textarea{max-height:300px}
+.achip.dim{opacity:.7;border-style:dashed}
+/* no stray horizontal scrollbars: strips scroll without a bar, the chat never scrolls sideways (wide code/tables scroll inside their own box) */
+.tabs,.stabs{scrollbar-width:none}.tabs::-webkit-scrollbar,.stabs::-webkit-scrollbar{display:none}
+.stream{overflow-x:hidden}.stream>*{min-width:0;max-width:100%}.pane,.claudepanel,.cpanel{min-width:0}
+.stream .tc,.stream .card,.stream .ai,.stream .user,.stream .tbody{overflow-wrap:anywhere}
+.ai pre,.mdtable,.rich pre{max-width:100%}

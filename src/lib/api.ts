@@ -135,6 +135,7 @@ function demoTurn(id: string, prompt: string) {
     const total = (demoCost.get(id) ?? 0) + cost; demoCost.set(id, total);
     emit({ type: "result", subtype: "success", is_error: false, total_cost_usd: total, duration_ms: ms, num_turns: 2,
       usage: { input_tokens: 6, output_tokens: 412, cache_read_input_tokens: 18200, cache_creation_input_tokens: 940, output_tokens_details: { thinking_tokens: 96 } }, modelUsage: { "claude-sonnet-5-5": { contextWindow: 1000000 } } });
+    at(120, () => emit({ type: "prompt_suggestion", suggestion: "Now add tests for the new code" }));
   });
   const ask = (reqId: string, tool: string, input: object, then: (r: Record<string, any>) => void) => { demoAwait.set(reqId, then); emit({ type: "control_request", request_id: reqId, request: { subtype: "can_use_tool", tool_name: tool, input, tool_use_id: "tu-" + reqId, permission_suggestions: [{ type: "setMode", mode: "acceptEdits", destination: "session" }] } }); };
   const p = prompt.toLowerCase();
