@@ -91,3 +91,4 @@ Type a rough prompt (typos fine), click **✨ Improve** (or ⌘⇧I). Claude rew
 
 ## Artifacts from the chat (publish_artifact)
 Ask in the chat: "make a small HTML page about X and publish it as an artifact" (or "update https://claude.ai/artifact/… with this page"). Claude builds the page and calls **publish_artifact** by itself; the card runs ~15–60 s and the link comes back in the chat (new artifacts are private). Behind it, Tern runs a short interactive Claude Code session in the background (Claude Code keeps Artifacts off in `-p` mode, which the chat uses). Needs a claude.ai login (`/login`).
+- Auto-scroll: while Claude writes, the chat follows only if you are at the bottom. Scroll up to read: it stays put and a **↓ Latest** button appears. Click it (or scroll to the end, or send a message) and following resumes.

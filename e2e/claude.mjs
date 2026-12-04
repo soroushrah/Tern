@@ -250,6 +250,18 @@ check("↻ restarts Claude for the session and keeps the conversation", (await p
 // continue the same conversation in the interactive CLI (terminal panel)
 await pg.locator('.pane.focus [aria-label="Continue in terminal"]').click(); await pg.waitForTimeout(600);
 check("Continue in terminal opens a terminal tab running claude --resume for this session", (await pg.locator("body").innerText()).includes("Claude CLI ·"));
+// auto-scroll follows only while you are at the bottom
+await say("long reply please", 900);
+const atEnd = () => stream.evaluate((e) => e.scrollHeight - e.scrollTop - e.clientHeight < 48);
+check("while a reply streams, the chat follows it at the bottom", await atEnd());
+await stream.hover(); await pg.mouse.wheel(0, -2500); await pg.waitForTimeout(150);
+const topAfter = await stream.evaluate((e) => e.scrollTop); await pg.waitForTimeout(1500);
+check("scrolling up stops the following: the view stays where you put it", Math.abs((await stream.evaluate((e) => e.scrollTop)) - topAfter) < 4 && !(await atEnd()));
+check("a ↓ Latest button appears", (await pg.locator('.pane.focus [aria-label="Jump to latest"]').count()) === 1);
+await pg.locator('.pane.focus [aria-label="Jump to latest"]').click(); await pg.waitForTimeout(800);
+check("↓ Latest goes back to the end and following resumes", await atEnd() && (await pg.locator('.pane.focus [aria-label="Jump to latest"]').count()) === 0);
+await pg.waitForTimeout(2500);
+check("…and stays at the end as the reply finishes", await atEnd());
 // the last gaps
 await say("/btw", 400);
 await dlg.locator('input[aria-label="Side question"]').fill("what is 2+2"); await dlg.locator('input[aria-label="Side question"]').press("Enter"); await pg.waitForTimeout(500);

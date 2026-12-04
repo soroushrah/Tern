@@ -195,6 +195,10 @@ function demoTurn(id: string, prompt: string) {
   } else if (p.includes("html")) {
     const md = "A tiny page:\n\n```html\n<div style=\"font:20px sans-serif;padding:20px\"><b>Hello</b> from Claude</div>\n```";
     stream(320, [md.slice(0, 20), md.slice(20)]); at(700, () => emit({ type: "assistant", message: { content: [{ type: "text", text: md }] } })); finish(900);
+  } else if (p.includes("long reply")) {
+    const md = Array.from({ length: 60 }, (_, i) => `Paragraph ${i + 1}: the reply keeps streaming so the chat grows while you read.`).join("\n\n");
+    const parts = Array.from({ length: 30 }, (_, i) => md.slice(Math.floor(md.length * i / 30), Math.floor(md.length * (i + 1) / 30)));
+    stream(300, parts); at(300 + 30 * 110 + 200, () => emit({ type: "assistant", message: { content: [{ type: "text", text: md }] } })); finish(300 + 30 * 110 + 400);
   } else if (p.includes("table")) {
     const md = "Here is a comparison:\n\n| Tool | Speed | Notes |\n|---|:-:|--:|\n| Tern | fast | light |\n| Other | slow | heavy |\n\n```ts\nconst x = 1;\n```";
     stream(320, [md.slice(0, 20), md.slice(20, 60), md.slice(60)]); at(700, () => emit({ type: "assistant", message: { content: [{ type: "text", text: md }] } })); finish(900);

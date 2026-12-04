@@ -223,7 +223,18 @@ function SessionPane({ p, s, index, multi, focused }: { p: Project; s?: Session;
   const ghost = !!(s?.suggestion && s.status !== "working" && !text && !screen && !picker && !imgs.length);
   const [files, setFiles] = useState<string[]>([]);
   const lastLen = (() => { const m = s?.msgs[s.msgs.length - 1]; return m?.kind === "text" || m?.kind === "thinking" ? m.text.length : 0; })();
-  useEffect(() => { end.current?.scrollIntoView({ block: "end" }); }, [s?.msgs.length, s?.status, lastLen]);
+  // Follow new output only while you are at the bottom. Scrolling up stops it; scrolling back to the end (or sending) turns it on again.
+  const stick = useRef(true); const [away, setAway] = useState(false);
+  const toEnd = () => { const el = streamRef.current; if (el) el.scrollTop = el.scrollHeight; };
+  const onStreamScroll = () => { const el = streamRef.current; if (!el) return; const atEnd = el.scrollHeight - el.scrollTop - el.clientHeight < 48; stick.current = atEnd; setAway(!atEnd); };
+  useEffect(() => { stick.current = true; setAway(false); requestAnimationFrame(toEnd); }, [s?.id]);
+  useEffect(() => { if (stick.current) toEnd(); }, [s?.msgs.length, s?.status, lastLen]);
+  useEffect(() => { // text typed out frame by frame, cards opening, images loading: keep following while stuck to the end
+    const el = streamRef.current; if (!el) return;
+    const mo = new MutationObserver(() => { if (stick.current) toEnd(); });
+    mo.observe(el, { childList: true, subtree: true, characterData: true });
+    return () => mo.disconnect();
+  }, [s?.id]);
   const changed = Object.keys(p.git).length;
   const MODES = ["manual", "acceptEdits", "auto", "plan", "bypassPermissions"];
   const MODE_LABEL: Record<string, string> = { manual: "Ask every time", default: "Ask every time", acceptEdits: "Auto-edit", auto: "Auto (Claude decides)", plan: "Plan", bypassPermissions: "Skip permissions" };
@@ -308,7 +319,7 @@ function SessionPane({ p, s, index, multi, focused }: { p: Project; s?: Session;
     finally { setImproving(false); }
   };
   const submit = () => {
-    const t = text.trim(); if (!t && !imgs.length) return; setUndoText(null);
+    const t = text.trim(); if (!t && !imgs.length) return; setUndoText(null); stick.current = true; setAway(false); requestAnimationFrame(toEnd);
     if (t.startsWith("!") && t.length > 1 && s) { const cmd = t.slice(1).trim(); setText(""); useStore.getState().runShellInChat(s.id, cmd); return; }
     histIdx.current = -1;
     if (t.startsWith("/") && !imgs.length) { const [w, ...r] = t.slice(1).split(/\s+/); return run(w, r.join(" ")); }
@@ -387,7 +398,7 @@ function SessionPane({ p, s, index, multi, focused }: { p: Project; s?: Session;
         <button className={"chip" + (findOnly ? " on" : "")} aria-pressed={findOnly} title="Show only the messages that match" onClick={() => setFindOnly(!findOnly)}>Only matches</button>
         <button className="iconbtn" aria-label="Close search" onClick={() => setFind(null)}>✕</button></div>}
       <div className="jump" aria-label="Jump between messages"><button aria-label="Previous message" onClick={() => jump(-1)}>↑</button><button aria-label="Next message" onClick={() => jump(1)}>↓</button></div>
-      <div ref={streamRef} className="stream" onMouseDown={marginDrag} onMouseUp={(e) => {
+      <div ref={streamRef} className="stream" onScroll={onStreamScroll} onMouseDown={marginDrag} onMouseUp={(e) => {
         if (!settings.copyOnSelect) return;
         const el = e.currentTarget;
         setTimeout(() => { const t = selectedText(el); if (t) copyText(t).then((ok) => ok && flash("Copied")); }, 0);
@@ -396,6 +407,7 @@ function SessionPane({ p, s, index, multi, focused }: { p: Project; s?: Session;
         {s?.msgs.map((m, i) => renderMsg(m, i))}
         {s && (s.status === "working" || s.status === "waiting") && <ActivityLine s={s} />}
         <div ref={end} />
+        {away && s && <button className="tolatest" aria-label="Jump to latest" title="Back to the latest message (follows new output again)" onClick={() => { stick.current = true; setAway(false); toEnd(); }}>↓ Latest</button>}
       </div>
       <div className="dock">
         {!hist && items.length > 0 && <div className="slashmenu" role="listbox" aria-label="Commands">
