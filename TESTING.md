@@ -74,3 +74,4 @@ Mode chip / Shift+Tab cycles: Ask every time → Auto-edit → **Auto (Claude de
 - After a reply, a grey suggestion appears inside the message box (CLI-style). → or Tab turns it into real text; typing anything else replaces it. Settings → Suggest next prompts turns it off (it costs one small extra model call per turn; on by default like the CLI).
 - The sub-agent strip lists only running agents. “Show N finished” reveals the done ones; they always stay clickable in the conversation.
 - The chat and the tab strips never show a sideways scrollbar; wide code and tables scroll inside their own box.
+- Tool cards: expand one with long output (e.g. `cat` a big file): it scrolls sideways and up/down inside the card, with a visible scrollbar.

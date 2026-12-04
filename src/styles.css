@@ -439,3 +439,11 @@ mark.fm{background:var(--amber-soft);color:inherit;border-radius:3px}
 .stream{overflow-x:hidden}.stream>*{min-width:0;max-width:100%}.pane,.claudepanel,.cpanel{min-width:0}
 .stream .tc,.stream .card,.stream .ai,.stream .user,.stream .tbody{overflow-wrap:anywhere}
 .ai pre,.mdtable,.rich pre{max-width:100%}
+/* tool cards: long output scrolls in both directions, with a scrollbar you can see */
+.codeblk pre,.mini.big,.tbody,.rsrc{overflow:auto;white-space:pre;overflow-wrap:normal;word-break:normal;scrollbar-width:thin;scrollbar-color:var(--bd2) transparent}
+.tbody{white-space:pre-wrap}
+.codeblk pre{max-height:340px}.mini.big{max-height:240px}
+.mini.big div{overflow:visible;text-overflow:clip;min-width:max-content}
+.codeblk pre::-webkit-scrollbar,.mini.big::-webkit-scrollbar,.tbody::-webkit-scrollbar{width:10px;height:10px}
+.codeblk pre::-webkit-scrollbar-thumb,.mini.big::-webkit-scrollbar-thumb,.tbody::-webkit-scrollbar-thumb{background:var(--bd2);border-radius:6px;border:2px solid transparent;background-clip:padding-box}
+.stream .tc,.stream .card{overflow-wrap:normal}.stream .tc .trow2 .tgt,.stream .tc .alast{overflow-wrap:anywhere}

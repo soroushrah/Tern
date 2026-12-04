@@ -199,6 +199,10 @@ await pg.keyboard.type("x"); await pg.waitForTimeout(150);
 check("typing something else replaces the suggestion", (await box.inputValue()) === "x" && (await pg.locator('.pane.focus .ghost').count()) === 0);
 await box.fill("");
 check("the chat never scrolls sideways", await stream.evaluate((e) => e.scrollWidth <= e.clientWidth + 1));
+// tool output scrolls inside its card (both ways)
+await say("table", 300); await pg.waitForTimeout(1500);
+const sc = await pg.evaluate(() => { const out = []; document.querySelectorAll(".pane.focus .tc .codeblk pre").forEach((e) => out.push(getComputedStyle(e).overflowX + "/" + getComputedStyle(e).overflowY)); return out; });
+check("tool-card code blocks can scroll sideways and up/down (" + (sc[0] ?? "none") + ")", sc.length === 0 || sc.every((v) => v === "auto/auto"));
 // the last gaps
 await say("/btw", 400);
 await dlg.locator('input[aria-label="Side question"]').fill("what is 2+2"); await dlg.locator('input[aria-label="Side question"]').press("Enter"); await pg.waitForTimeout(500);
