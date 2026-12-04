@@ -36,9 +36,23 @@ check("denying tells Claude no", (await stream.innerText()).includes("I did not 
 
 // question card
 await say("ask me something", 800);
-check("a question card with options", (await stream.locator('[aria-label="Claude has a question"] .qopt').count()) === 2);
+check("a question card with options (+ type something else)", (await stream.locator('[aria-label="Claude has a question"] .qopt[role=radio]').count()) === 2 && (await stream.locator('[aria-label="Claude has a question"] .qother').count()) === 1);
 await stream.locator(".qopt", { hasText: "Spaces" }).click(); await stream.locator('.card.ask button.primary').click(); await pg.waitForTimeout(500);
 check("the answer reaches Claude", (await stream.innerText()).includes("You chose Spaces."));
+// several questions: tabs, keyboard, other text, review
+await say("ask many things", 800);
+const qc = stream.locator('.card.ask.pending');
+check("several questions show as tabs, one at a time, with a Review step", (await qc.locator('[role=tab]').count()) === 4 && (await qc.locator('.askq').innerText()).includes("Which database"));
+check("the card takes the keyboard", await qc.evaluate((e) => e === document.activeElement));
+await pg.keyboard.press("ArrowDown"); await pg.keyboard.press("Enter"); await pg.waitForTimeout(300);
+check("↓ + Enter picks SQLite and moves to the next question", (await qc.locator('.askq').innerText()).includes("Which parts") && (await qc.locator('[role=tab].ok').count()) === 1);
+await pg.keyboard.press("1"); await pg.keyboard.press("3"); await pg.keyboard.press("Enter"); await pg.waitForTimeout(300);
+check("number keys pick several in a multi-choice question", (await qc.locator('.askq').innerText()).includes("How should errors"));
+await qc.locator('.qother').click(); await pg.keyboard.type("Sentry events"); await pg.keyboard.press("Enter"); await pg.waitForTimeout(300);
+check("typing something else answers it and opens the review", (await qc.locator('.askreview').innerText()).includes("Sentry events") && (await qc.locator('.askreview').innerText()).includes("API routes, Database layer"));
+await pg.keyboard.press("Enter"); await pg.waitForTimeout(600);
+check("Enter in the review sends every answer", (await stream.innerText()).includes("Got it: database=SQLite; parts=API routes, Database layer; should=Sentry events"));
+check("the answered card shows a compact summary", (await stream.locator('.card.ask.answered .asumrow').count()) === 3 || (await stream.locator('.card.ask:not(.pending) .asumrow').count()) >= 3);
 
 // plan card
 await say("plan it", 800);

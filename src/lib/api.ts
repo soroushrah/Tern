@@ -151,6 +151,15 @@ function demoTurn(id: string, prompt: string) {
       emit({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: "tw1", is_error: !ok, content: ok ? "File created successfully" : "Permission denied by user" }] } });
       emit({ type: "assistant", message: { content: [{ type: "text", text: ok ? "Created notes.txt." : "Okay, I did not write the file." }] } }); finish(60);
     }));
+  } else if (p.includes("ask many")) {
+    at(400, () => ask("req-ask-" + Date.now(), "AskUserQuestion", { questions: [
+      { question: "Which database should the new service use?", header: "Database", multiSelect: false, options: [{ label: "PostgreSQL", description: "Relational, strong consistency; matches the main app", preview: "DATABASE_URL=postgres://localhost/app" }, { label: "SQLite", description: "Single file, zero setup; fine for small loads", preview: "DATABASE_URL=sqlite:///data/app.db" }, { label: "MongoDB", description: "Document store; flexible schema" }] },
+      { question: "Which parts should get tests?", header: "Tests", multiSelect: true, options: [{ label: "API routes", description: "Request/response contract" }, { label: "Services", description: "Business rules" }, { label: "Database layer", description: "Queries and migrations" }] },
+      { question: "How should errors be reported?", header: "Errors", multiSelect: false, options: [{ label: "JSON problem details", description: "RFC 9457 shape" }, { label: "Plain message", description: "{ error: string }" }] },
+    ] }, (r) => {
+      const ans = Object.entries(r.updatedInput?.answers ?? {}).map(([q, a]) => q.split(" ")[1] + "=" + a).join("; ");
+      emit({ type: "assistant", message: { content: [{ type: "text", text: "Got it: " + ans + "." }] } }); finish(60);
+    }));
   } else if (p.includes("ask me")) {
     at(400, () => ask("req-ask-" + Date.now(), "AskUserQuestion", { questions: [{ question: "Tabs or spaces?", header: "Indent", multiSelect: false, options: [{ label: "Tabs", description: "Use tab characters" }, { label: "Spaces", description: "Use spaces" }] }] }, (r) => {
       const ans = Object.values(r.updatedInput?.answers ?? {}).join(", ");

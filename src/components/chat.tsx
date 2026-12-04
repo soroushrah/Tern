@@ -1,4 +1,4 @@
-import { createContext, useContext, useEffect, useState } from "react";
+import { createContext, useContext, useEffect, useRef, useState } from "react";
 import { useStore } from "../lib/store";
 import type { Msg, Question, Todo, Usage } from "../lib/claude";
 import { Icon } from "./ui";
@@ -127,28 +127,88 @@ export function PermCard({ m, onAnswer }: { m: Extract<Msg, { kind: "perm" }>; o
   );
 }
 
+/** Claude's questions (AskUserQuestion): one question at a time with tabs, big readable option rows, number keys,
+ *  "type something else" as its own option, and a review step before sending — all by keyboard or mouse. */
 export function AskCard({ m, onAnswer }: { m: Extract<Msg, { kind: "ask" }>; onAnswer: (a: Record<string, string>) => void }) {
+  const qs = m.questions; const pending = m.state === "pending";
   const [pick, setPick] = useState<Record<string, string[]>>({});
   const [other, setOther] = useState<Record<string, string>>({});
-  const pending = m.state === "pending";
-  const toggle = (q: Question, label: string) => setPick((p) => { const cur = p[q.question] ?? []; return { ...p, [q.question]: q.multiSelect ? (cur.includes(label) ? cur.filter((x) => x !== label) : [...cur, label]) : [label] }; });
-  const ready = m.questions.every((q) => (pick[q.question]?.length ?? 0) > 0 || other[q.question]?.trim());
-  const submit = () => onAnswer(Object.fromEntries(m.questions.map((q) => [q.question, [...(pick[q.question] ?? []), ...(other[q.question]?.trim() ? [other[q.question].trim()] : [])].join(", ")])));
-  return (
+  const [step, setStep] = useState(0); const [hi, setHi] = useState(0);
+  const root = useRef<HTMLDivElement>(null); const otherRef = useRef<HTMLInputElement>(null);
+  const review = qs.length > 1 && step === qs.length; const q = qs[Math.min(step, qs.length - 1)];
+  const answerOf = (qq: Question) => [...(pick[qq.question] ?? []), ...(other[qq.question]?.trim() ? [other[qq.question].trim()] : [])];
+  const done = (qq: Question) => answerOf(qq).length > 0;
+  const ready = qs.every(done);
+  const submit = () => { if (ready) onAnswer(Object.fromEntries(qs.map((qq) => [qq.question, answerOf(qq).join(", ")]))); };
+  const go = (n: number) => { const t = Math.max(0, Math.min(qs.length > 1 ? qs.length : 0, n)); setStep(t); setHi(0); requestAnimationFrame(() => root.current?.focus()); };
+  const next = () => (step < qs.length - 1 || (qs.length > 1 && step < qs.length) ? go(step + 1) : submit());
+  const choose = (qq: Question, label: string) => {
+    setPick((p) => { const cur = p[qq.question] ?? []; return { ...p, [qq.question]: qq.multiSelect ? (cur.includes(label) ? cur.filter((x) => x !== label) : [...cur, label]) : [label] }; });
+    if (!qq.multiSelect) { setOther((o) => ({ ...o, [qq.question]: "" })); setTimeout(() => (qs.length === 1 ? null : go(step + 1)), 120); }
+  };
+  useEffect(() => { if (pending) root.current?.focus({ preventScroll: false }); }, [pending]);
+  const nOpts = q ? q.options.length + 1 : 0; // + "something else"
+  const onKey = (e: React.KeyboardEvent) => {
+    if (!pending || (e.target as HTMLElement).tagName === "INPUT") return;
+    if (review) { if (e.key === "Enter") { e.preventDefault(); submit(); } else if (e.key === "ArrowLeft" || (e.key === "Tab" && e.shiftKey)) { e.preventDefault(); go(step - 1); } return; }
+    const k = e.key;
+    if (k === "ArrowDown") { e.preventDefault(); setHi((h) => (h + 1) % nOpts); }
+    else if (k === "ArrowUp") { e.preventDefault(); setHi((h) => (h - 1 + nOpts) % nOpts); }
+    else if (k === "ArrowRight" || (k === "Tab" && !e.shiftKey)) { if (qs.length > 1) { e.preventDefault(); go(step + 1); } }
+    else if (k === "ArrowLeft" || (k === "Tab" && e.shiftKey)) { if (qs.length > 1) { e.preventDefault(); go(step - 1); } }
+    else if (/^[1-9]$/.test(k) && +k <= nOpts) { e.preventDefault(); const i = +k - 1; setHi(i); if (i === q.options.length) otherRef.current?.focus(); else choose(q, q.options[i].label); }
+    else if (k === " ") { e.preventDefault(); if (hi === q.options.length) otherRef.current?.focus(); else choose(q, q.options[hi].label); }
+    else if (k === "Enter") {
+      e.preventDefault();
+      if (hi === q.options.length) { otherRef.current?.focus(); return; }
+      if (q.multiSelect) { if (!done(q)) choose(q, q.options[hi].label); else if (qs.length === 1) submit(); else go(step + 1); return; }
+      const label = q.options[hi].label;
+      if (qs.length === 1) { onAnswer({ [q.question]: label }); return; } // one question: Enter answers it right away, like the CLI
+      choose(q, label);
+    }
+  };
+  if (!pending) return (
     <div className={"card ask " + m.state} role="group" aria-label="Claude has a question">
-      {m.questions.map((q) => (
-        <div key={q.question} className="qrow">
-          <div className="chead"><Icon n="help" s={13} />{q.header && <span className="qh">{q.header}</span>}<b>{q.question}</b></div>
-          <div className="qopts">
-            {q.options.map((o) => {
-              const on = pending ? (pick[q.question] ?? []).includes(o.label) : (m.answers?.[q.question] ?? "").split(", ").includes(o.label);
-              return <button key={o.label} disabled={!pending} aria-pressed={on} className={"qopt" + (on ? " on" : "")} onClick={() => toggle(q, o.label)}><span className="ql">{o.label}</span>{o.description && <small>{o.description}</small>}</button>;
-            })}
-            {pending && <input className="qother" placeholder="Other…" aria-label={`Other answer for ${q.header || q.question}`} value={other[q.question] ?? ""} onChange={(e) => setOther({ ...other, [q.question]: e.target.value })} />}
+      <div className="chead"><Icon n="help" s={13} /><b>{qs.length > 1 ? `${qs.length} questions` : "Question"}</b><span className="cnote">{m.state === "pending" ? "" : "Answered"}</span></div>
+      <div className="asum">{qs.map((qq) => <div key={qq.question} className="asumrow"><span className="asq">{qq.header || qq.question}</span><span className="asa">{m.answers?.[qq.question] || "—"}</span></div>)}</div>
+    </div>
+  );
+  const preview = q && !review ? q.options[hi]?.preview : undefined;
+  return (
+    <div className={"card ask pending" + (preview ? " haspv" : "")} role="group" aria-label="Claude has a question" tabIndex={0} ref={root} onKeyDown={onKey}>
+      {qs.length > 1 && <div className="asktabs" role="tablist">
+        {qs.map((qq, i) => <button key={qq.question} role="tab" aria-selected={step === i} className={"asktab" + (step === i ? " on" : "") + (done(qq) ? " ok" : "")} onClick={() => go(i)}>{done(qq) ? "✓ " : ""}{qq.header || `Question ${i + 1}`}</button>)}
+        <button role="tab" aria-selected={review} className={"asktab" + (review ? " on" : "") + (ready ? " ok" : "")} onClick={() => go(qs.length)}>Review</button>
+      </div>}
+      {review ? <div className="askreview">
+        {qs.map((qq, i) => <button key={qq.question} className="asumrow" onClick={() => go(i)} title="Change this answer"><span className="asq">{qq.question}</span><span className={"asa" + (done(qq) ? "" : " miss")}>{done(qq) ? answerOf(qq).join(", ") : "not answered yet"}</span></button>)}
+      </div> : <>
+        <div className="askq">{qs.length > 1 && <span className="askn">{step + 1}/{qs.length}</span>}{q.header && qs.length === 1 && <span className="qh">{q.header}</span>}<span>{q.question}</span></div>
+        <div className="askhint">{q.multiSelect ? "Choose all that apply (Space), then Enter" : "Choose one"} · number keys work too</div>
+        <div className="askbody">
+          <div className="qlist" role={q.multiSelect ? "group" : "radiogroup"} aria-label={q.question}>
+            {q.options.map((o, i) => { const on = (pick[q.question] ?? []).includes(o.label); return (
+              <button key={o.label} role={q.multiSelect ? "checkbox" : "radio"} aria-checked={on} className={"qopt" + (on ? " on" : "") + (hi === i ? " hi" : "")} onMouseEnter={() => setHi(i)} onClick={() => { setHi(i); choose(q, o.label); }}>
+                <span className="qnum">{i + 1}</span><span className={"qmark" + (q.multiSelect ? " box" : "")}>{on ? "✓" : ""}</span>
+                <span className="qtxt"><span className="ql">{o.label}</span>{o.description && <small>{o.description}</small>}</span>
+              </button>); })}
+            <label className={"qopt qotherrow" + (hi === q.options.length ? " hi" : "") + (other[q.question]?.trim() ? " on" : "")} onMouseEnter={() => setHi(q.options.length)}>
+              <span className="qnum">{q.options.length + 1}</span><span className={"qmark" + (q.multiSelect ? " box" : "")}>{other[q.question]?.trim() ? "✓" : ""}</span>
+              <input ref={otherRef} className="qother" placeholder="Type something else…" aria-label={`Other answer for ${q.header || q.question}`} value={other[q.question] ?? ""}
+                onFocus={() => setHi(q.options.length)}
+                onChange={(e) => { const v = e.target.value; setOther((o) => ({ ...o, [q.question]: v })); if (!q.multiSelect && v.trim()) setPick((p) => ({ ...p, [q.question]: [] })); }}
+                onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); if (other[q.question]?.trim()) next(); } else if (e.key === "Escape" || e.key === "ArrowUp") { e.preventDefault(); setHi(Math.max(0, q.options.length - 1)); root.current?.focus(); } }} />
+            </label>
           </div>
+          {preview && <pre className="qpreview" aria-label="Preview">{preview}</pre>}
         </div>
-      ))}
-      {pending ? <div className="cacts"><button className="primary" disabled={!ready} onClick={submit}>Answer</button></div> : <div className="cnote">Answered</div>}
+      </>}
+      <div className="cacts askfoot">
+        {qs.length > 1 && !review && <button className="chip" disabled={step === 0} onClick={() => go(step - 1)}>← Back</button>}
+        {qs.length > 1 && !review ? <button className="primary" onClick={() => go(step + 1)}>{done(q) ? "Next →" : "Skip for now →"}</button>
+          : <button className="primary ask-send" disabled={!ready} onClick={submit}>Send answer{qs.length > 1 ? "s" : ""}</button>}
+        <span className="spacer" /><span className="askkeys"><kbd>↑↓</kbd> move <kbd>Space</kbd> pick <kbd>⏎</kbd> {review || qs.length === 1 ? "send" : "next"}{qs.length > 1 && <> <kbd>←→</kbd> questions</>}</span>
+      </div>
     </div>
   );
 }

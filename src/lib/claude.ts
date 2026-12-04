@@ -4,7 +4,7 @@
 export interface Usage { input: number; output: number; cacheRead: number; cacheWrite: number; thinking: number }
 export const ZERO_USAGE: Usage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, thinking: 0 };
 export interface AgentInfo { taskId?: string; description: string; type: string; status: "running" | "done" | "failed" | "stopped"; tokens: number; tools: number; ms: number; last?: string; background?: boolean }
-export interface Question { question: string; header: string; options: { label: string; description?: string }[]; multiSelect: boolean }
+export interface Question { question: string; header: string; options: { label: string; description?: string; preview?: string }[]; multiSelect: boolean }
 export interface Todo { content: string; status: "pending" | "in_progress" | "completed"; activeForm?: string }
 export interface McpServer { name: string; status: string }
 export interface SessionInfo { version?: string; model?: string; permissionMode?: string; tools: number; mcp: McpServer[]; agents: string[]; skills: string[]; plugins: string[]; slash: string[]; outputStyle?: string }
