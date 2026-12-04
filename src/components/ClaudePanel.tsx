@@ -1,12 +1,13 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useStore, Project, Session, Split, paneIds, cwdOf, ctl, warmSession } from "../lib/store";
 import { recommendedOption, endsWithQuestion, SUGGEST_PROMPT } from "../lib/suggest";
+import { caretNear, onText } from "../lib/caret";
 const IMPROVE_PROMPT = "Rewrite the draft message below into a clear, correct prompt for you (Claude Code) to act on in this project. Fix grammar and spelling. Make it precise, the way a senior engineer would ask: the goal, the relevant files or context you already know from this session (only if clearly relevant), constraints, and what done looks like. Keep the user's intent, language and every specific (names, paths, numbers, commands). Do not invent requirements and do not answer or do the task. Keep it about as short as the task needs. Reply with ONLY the rewritten prompt text: no preamble, no quotes, no code fences.\n\nDraft:\n";
 import { AgentDiff } from "./AgentDiff";
 import { Icon, ClaudeMark } from "./ui";
 import { ResumePicker } from "./ResumePicker";
 import { copyText, selectedText } from "../lib/clipboard";
-import { api, Slash, Hist } from "../lib/api";
+import { api, inTauri, Slash, Hist } from "../lib/api";
 import { Rich } from "./Markdown";
 import { fmtK, SidCtx, Elapsed } from "./chat";
 import { TaskView } from "./ClaudeScreens";
@@ -153,6 +154,8 @@ function SessionPane({ p, s, index, multi, focused }: { p: Project; s?: Session;
     if (listening) { rec.current?.stop(); return; }
     const SR = (window as unknown as { SpeechRecognition?: new () => any; webkitSpeechRecognition?: new () => any }); const Ctor = SR.SpeechRecognition ?? SR.webkitSpeechRecognition;
     document.querySelector<HTMLTextAreaElement>(".pane.focus textarea[aria-label='Ask Claude']")?.focus();
+    // In the app, use macOS Dictation directly: WKWebView's web speech engine is refused in an app window
+    if (inTauri) { setTimeout(() => api.startDictation().then(() => flash("Listening (macOS Dictation): speak, then press Esc or Fn to stop"), (e) => flash("Dictation could not start: " + e + ". Turn it on in System Settings → Keyboard → Dictation")), 50); return; }
     if (!Ctor) { flash("No speech engine in this window — press Fn twice to use macOS Dictation in the box"); return; }
     const r = new Ctor(); r.continuous = true; r.interimResults = true; r.lang = navigator.language || "en-US";
     const base = useStore.getState().drafts[draftKey] ?? ""; let committed = "";
@@ -203,32 +206,24 @@ function SessionPane({ p, s, index, multi, focused }: { p: Project; s?: Session;
     return () => clearTimeout(t);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [find, findOnly, s?.msgs.length, s?.id]);
-  /** Dragging from any empty spot (the margins beside the messages, gaps between them, the pane edge) selects from the
-   *  nearest line instead of the whole chat. A press on actual text keeps the normal behaviour. */
+  /** Dragging from any empty spot (the margins beside the centred messages, gaps between them, beside cards) selects
+   *  from the nearest line of text, like an editor, instead of from the top of the chat (WebKit's answer for empty space).
+   *  A press on actual text keeps the normal behaviour. Dragging above or below the chat scrolls it. */
   const marginDrag = (e: React.MouseEvent<HTMLDivElement>) => {
     if (e.button !== 0 || e.detail > 1 || e.shiftKey) return; const el = streamRef.current; if (!el) return; const t = e.target as HTMLElement;
     if (t.closest("button, a, input, textarea, select, summary, label, [role=button], [role=tab], [role=option], .trow2, .composer, .fbar, .screen, .agentview, .cm-editor, iframe, svg, img")) return;
-    const r = el.getBoundingClientRect(); if (e.clientY < r.top || e.clientY > r.bottom || e.clientX > r.right - 12) return; // not over the chat, or on its scrollbar
-    const cs = getComputedStyle(el);
-    const lo = r.left + parseFloat(cs.paddingLeft) + 2, hi = r.right - parseFloat(cs.paddingRight) - 14;
-    const d = document as unknown as { caretRangeFromPoint?: (x: number, y: number) => Range | null; caretPositionFromPoint?: (x: number, y: number) => { offsetNode: Node; offset: number } | null };
-    const at = (x: number, y: number): Range | null => { const cx = Math.min(hi, Math.max(lo, x));
-      if (d.caretRangeFromPoint) return d.caretRangeFromPoint(cx, y);
-      const p = d.caretPositionFromPoint?.(cx, y); if (!p) return null; const rg = document.createRange(); rg.setStart(p.offsetNode, p.offset); return rg; };
-    // over real text? then let the browser do it
-    const here = d.caretRangeFromPoint?.(e.clientX, e.clientY);
-    if (here && here.startContainer.nodeType === Node.TEXT_NODE && el.contains(here.startContainer)) {
-      const n = here.startContainer as Text; const o = here.startOffset; const g = document.createRange();
-      g.setStart(n, Math.max(0, Math.min(o, n.length - 1))); g.setEnd(n, Math.min(n.length, Math.max(o, 1)));
-      const b = g.getBoundingClientRect(); if (e.clientX >= b.left - 6 && e.clientX <= b.right + 6 && e.clientY >= b.top - 2 && e.clientY <= b.bottom + 2) return;
-    }
-    const a = at(e.clientX, e.clientY); if (!a || !el.contains(a.startContainer)) return;
-    e.preventDefault(); const sel = window.getSelection(); if (!sel) return; sel.removeAllRanges(); sel.collapse(a.startContainer, a.startOffset);
-    const move = (m: MouseEvent) => { const b = at(m.clientX, m.clientY); if (b && el.contains(b.startContainer)) sel.setBaseAndExtent(a.startContainer, a.startOffset, b.startContainer, b.startOffset); };
-    const up = () => { window.removeEventListener("mousemove", move); window.removeEventListener("mouseup", up, true); };
+    const r = el.getBoundingClientRect(); if (e.clientY < r.top || e.clientY > r.bottom || e.clientX < r.left || e.clientX > r.right - 12) return; // not over the chat, or on its scrollbar
+    if (onText(el, e.clientX, e.clientY)) return; // on text: let the browser do it
+    const a = caretNear(el, e.clientX, e.clientY); if (!a) return;
+    e.preventDefault(); const sel = window.getSelection(); if (!sel) return; sel.removeAllRanges(); sel.collapse(a.node, a.offset);
+    let mx = e.clientX, my = e.clientY, raf = 0;
+    const extend = () => { const rr = el.getBoundingClientRect(); const b = caretNear(el, mx, Math.min(rr.bottom - 2, Math.max(rr.top + 2, my))); if (b) sel.setBaseAndExtent(a.node, a.offset, b.node, b.offset); };
+    const tick = () => { const rr = el.getBoundingClientRect(); const over = my < rr.top ? my - rr.top : my > rr.bottom ? my - rr.bottom : 0;
+      if (over) { el.scrollTop += Math.max(-40, Math.min(40, over / 2)); extend(); raf = requestAnimationFrame(tick); } else raf = 0; };
+    const move = (m: MouseEvent) => { mx = m.clientX; my = m.clientY; extend(); if (!raf) raf = requestAnimationFrame(tick); };
+    const up = () => { cancelAnimationFrame(raf); window.removeEventListener("mousemove", move); window.removeEventListener("mouseup", up, true); };
     window.addEventListener("mousemove", move); window.addEventListener("mouseup", up, true);
   };
-
 
   const jump = (d: -1 | 1) => { const el = streamRef.current; if (!el) return; const us = Array.from(el.querySelectorAll<HTMLElement>(".user")); const top = el.scrollTop; const tgt = d < 0 ? [...us].reverse().find((u) => u.offsetTop < top - 4) : us.find((u) => u.offsetTop > top + 4); if (tgt) el.scrollTo({ top: tgt.offsetTop - 6, behavior: "smooth" }); else el.scrollTo({ top: d < 0 ? 0 : el.scrollHeight, behavior: "smooth" }); };
   const [imgs, setImgs] = useState<string[]>([]);

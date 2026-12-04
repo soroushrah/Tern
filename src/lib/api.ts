@@ -254,6 +254,8 @@ export const api = {
   shellExec: (cwd: string, cmd: string): Promise<string> => (inTauri ? invoke("shell_exec", { cwd, cmd }) : Promise.resolve(`$ ${cmd}\n(demo) ran in ${cwd}`)),
   readImage: (path: string): Promise<string> => (inTauri ? invoke("read_image", { path }) : Promise.reject("demo")),
   claudeRewind: (root: string, id: string, keep: number): Promise<string> => (inTauri ? invoke("claude_rewind", { root, id, keep }) : Promise.resolve("demo-rewound-" + id)),
+  /** macOS Dictation into the focused field (the app window has no working web speech engine). */
+  startDictation: (): Promise<void> => (inTauri ? invoke("start_dictation") : Promise.reject("not in the app")),
   homeDir: (): Promise<string> => (inTauri ? invoke("home_dir") : Promise.resolve("/Users/demo")),
   claudeSlash: (root: string): Promise<Slash[]> => (inTauri ? invoke("claude_slash", { root }) : Promise.resolve([
     { name: "review", desc: "Review the current changes", source: "project" }, { name: "pdf", desc: "Read and edit PDFs", source: "skill" }])),

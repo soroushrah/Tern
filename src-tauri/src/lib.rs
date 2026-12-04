@@ -385,6 +385,28 @@ fn app_bundle() -> Option<String> {
     exe.ancestors().find(|a| a.extension().map(|e| e == "app").unwrap_or(false)).map(|p| p.to_string_lossy().to_string())
 }
 
+/// The mic button: starts macOS Dictation in the focused message box, exactly like Edit → Start Dictation (Fn Fn).
+/// The webview's own speech engine refuses to run inside an app window, so this is what makes voice input work.
+#[tauri::command]
+fn start_dictation<R: tauri::Runtime>(app: AppHandle<R>) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        app.run_on_main_thread(|| unsafe {
+            use objc2::runtime::AnyObject;
+            use objc2::{class, msg_send, sel};
+            let ns_app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
+            let none: *mut AnyObject = std::ptr::null_mut();
+            let _: bool = msg_send![ns_app, sendAction: sel!(startDictation:), to: none, from: none];
+        })
+        .map_err(|e| e.to_string())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = app;
+        Err("Dictation is only available on macOS".into())
+    }
+}
+
 #[tauri::command]
 fn selftest_config() -> Option<String> {
     std::env::var("TERN_SELFTEST").ok()
@@ -446,7 +468,7 @@ pub fn run() {
         .manage(extras::Terms::default())
         .invoke_handler(tauri::generate_handler![
             list_dir, read_file, write_file, git_status, git_branch, git_show_head, git_restore, git_add, git_commit, search_files,
-            claude_send, claude_stop, claude_start, claude_write, claude_alive, take_pending_opens, install_cli, app_bundle, selftest_config, selftest_report,
+            claude_send, claude_stop, claude_start, claude_write, claude_alive, take_pending_opens, install_cli, app_bundle, selftest_config, selftest_report, start_dictation,
             extras::lsp_start, extras::lsp_send, extras::lsp_stop, extras::lsp_available, extras::lsp_install, extras::lsp_init_options,
             extras::term_open, extras::term_write, extras::term_resize, extras::term_close,
             extras::search_text, extras::index_symbols, extras::format_file, extras::formatter_name, extras::jetbrains_keymap, extras::claude_slash, extras::home_dir, extras::shell_exec, extras::claude_rewind, extras::read_image, extras::claude_history, extras::claude_transcript, run::project_info, run::toolchain, run::task_environment, run::sys_memory, run::notify, agents::wt_create, agents::wt_remove, agents::wt_merge, agents::checkpoint_create, agents::checkpoint_files, agents::checkpoint_restore, agents::git_show_rev
