@@ -78,3 +78,6 @@ Mode chip / Shift+Tab cycles: Ask every time → Auto-edit → **Auto (Claude de
 
 ## Claude's questions (AskUserQuestion)
 Ask Claude to "ask me 3 questions with options before you start". One question at a time with tabs (✓ when answered) and a Review step. ↑/↓ move, Space picks, number keys pick, Enter = next (or send), ←/→ switch questions, "Type something else…" is its own option. Multi-choice questions show checkboxes. Options with a preview show it beside the list. After sending, the card collapses to a summary.
+
+## ✨ Improve prompt
+Type a rough prompt (typos fine), click **✨ Improve** (or ⌘⇧I). Claude rewrites it into a clear engineering prompt (goal, context from this session, constraints, done-when) and puts it in the box without sending. Edit if you like, press Enter. **↶ Original** brings your text back. Uses the session's own context (Claude Code's side question), so it does not add anything to the conversation.

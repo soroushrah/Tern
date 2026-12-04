@@ -1,5 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { useStore, Project, Session, Split, paneIds, cwdOf } from "../lib/store";
+import { useStore, Project, Session, Split, paneIds, cwdOf, ctl } from "../lib/store";
+const IMPROVE_PROMPT = "Rewrite the draft message below into a clear, correct prompt for you (Claude Code) to act on in this project. Fix grammar and spelling. Make it precise, the way a senior engineer would ask: the goal, the relevant files or context you already know from this session (only if clearly relevant), constraints, and what done looks like. Keep the user's intent, language and every specific (names, paths, numbers, commands). Do not invent requirements and do not answer or do the task. Keep it about as short as the task needs. Reply with ONLY the rewritten prompt text: no preamble, no quotes, no code fences.\n\nDraft:\n";
 import { AgentDiff } from "./AgentDiff";
 import { Icon } from "./ui";
 import { ResumePicker } from "./ResumePicker";
@@ -247,8 +248,23 @@ function SessionPane({ p, s, index, multi, focused }: { p: Project; s?: Session;
     if (TERMINAL_ONLY.has(name) && !cmds.some((c) => c.name === name)) { flash(`/${name} is an interactive Claude Code command — run it in the terminal`); return; }
     send(`/${name}${rest ? " " + rest : ""}`); setText("");
   };
+  const [improving, setImproving] = useState(false); const [undoText, setUndoText] = useState<string | null>(null);
+  /** ✨ Improve: Claude rewrites the draft into a clear, correct engineering prompt (using what it knows about this session), puts it back in the box; you review and press Enter. */
+  const improve = async () => {
+    const t = text.trim(); if (!t || improving) return;
+    const sid = s?.id ?? newSession(); setImproving(true);
+    try {
+      const r = await ctl(sid, "side_question", { question: IMPROVE_PROMPT + t }, 90000);
+      let out = String(r?.response ?? "").trim().replace(/^```[a-z]*\n?|```$/g, "").replace(/^(improved|rewritten) prompt:\s*/i, "").trim();
+      if (/^["“].*["”]$/s.test(out)) out = out.slice(1, -1).trim();
+      if (!out) throw new Error("empty answer");
+      setUndoText(text); setText(out);
+      requestAnimationFrame(() => { const ta = taRef.current; if (ta) { ta.focus(); ta.setSelectionRange(out.length, out.length); } });
+    } catch (e) { flash("Could not improve the prompt: " + String((e as Error).message ?? e).slice(0, 80)); }
+    finally { setImproving(false); }
+  };
   const submit = () => {
-    const t = text.trim(); if (!t && !imgs.length) return;
+    const t = text.trim(); if (!t && !imgs.length) return; setUndoText(null);
     if (t.startsWith("!") && t.length > 1 && s) { const cmd = t.slice(1).trim(); setText(""); useStore.getState().runShellInChat(s.id, cmd); return; }
     histIdx.current = -1;
     if (t.startsWith("/") && !imgs.length) { const [w, ...r] = t.slice(1).split(/\s+/); return run(w, r.join(" ")); }
@@ -355,6 +371,7 @@ function SessionPane({ p, s, index, multi, focused }: { p: Project; s?: Session;
           <textarea ref={taRef} aria-label="Ask Claude" placeholder={ghost ? "" : settings.vimInput && vim === "normal" ? "-- NORMAL --  (i to type)" : "Ask Claude…"} value={text} onChange={(e) => { if (s?.suggestion) dismissSuggestion(s.id); setText(e.target.value); }} onPaste={onPaste}
             onKeyDown={(e) => {
               if (settings.vimInput && vimKey(e)) return;
+              if (e.metaKey && e.shiftKey && (e.key === "i" || e.key === "I")) { e.preventDefault(); improve(); return; }
               if (ghost && !e.shiftKey && !e.altKey && !e.metaKey && !e.ctrlKey && (e.key === "ArrowRight" || e.key === "Tab")) { // accept the suggestion like the CLI
                 e.preventDefault(); const t = s!.suggestion!; setText(t); dismissSuggestion(s!.id); requestAnimationFrame(() => taRef.current?.setSelectionRange(t.length, t.length)); return; }
               if (fitems.length) {
@@ -386,6 +403,8 @@ function SessionPane({ p, s, index, multi, focused }: { p: Project; s?: Session;
           <div className="crow">
             <FolderChip p={p} s={s} />
             <button className={"chip" + (listening ? " on" : "")} aria-label="Voice input" aria-pressed={listening} title="Dictate your message" onClick={toggleVoice}>🎙</button>
+            <button className={"chip" + (improving ? " on" : "")} aria-label="Improve prompt" disabled={!text.trim() || improving} title="Improve: fix grammar and turn the draft into a clear engineering prompt (⌘⇧I). Review it, then press Enter." onClick={improve}>{improving ? "Improving…" : "✨ Improve"}</button>
+            {undoText !== null && !improving && <button className="chip" aria-label="Undo improve" title="Put your original text back" onClick={() => { setText(undoText); setUndoText(null); }}>↶ Original</button>}
             {s && s.msgs.length > 0 && <button className={"chip" + (expandAll ? " on" : "")} aria-label="Expand all" aria-pressed={expandAll} title="Show every thought and tool call (Ctrl+O)" onClick={() => setExpandAll(!expandAll)}>⇱</button>}
             {s && s.msgs.length > 0 && <button className="chip" aria-label="Search conversation" title="Search this conversation" onClick={() => setFind(find === null ? "" : null)}><Icon n="search" s={13} /></button>}
             <button className={"chip" + (s?.mode === "bypassPermissions" ? " mode-warn" : "")} onClick={toggleMode} title="Cycle permission mode: Ask every time → Auto-edit → Auto (Claude decides) → Plan → Skip permissions" aria-label={`Permission mode: ${modeLabel}`}><Icon n="pencil" s={13} />{modeLabel}</button>
