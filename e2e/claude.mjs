@@ -205,12 +205,12 @@ await box.fill(""); await pg.waitForTimeout(150);
 check("…and shrinks back when emptied", (await box.boundingBox()).height <= h0 + 2);
 // prompt suggestion: grey ghost text in the box, → accepts it, typing replaces it
 await box.click(); await say("good morning", 2800);
-check("a suggestion appears as grey text inside the message box", (await pg.locator('.pane.focus .ghost').count()) === 1 && (await box.inputValue()) === "");
+check("a suggestion appears as grey text inside the message box", (await pg.locator('.pane.focus .sugghost').count()) === 1 && (await box.inputValue()) === "");
 await box.press("ArrowRight"); await pg.waitForTimeout(200);
-check("→ puts the suggestion into the box as real text", (await box.inputValue()) === "Now add tests for the new code" && (await pg.locator('.pane.focus .ghost').count()) === 0);
+check("→ puts the suggestion into the box as real text", (await box.inputValue()) === "Now add tests for the new code" && (await pg.locator('.pane.focus .sugghost').count()) === 0);
 await box.fill(""); await say("hello again", 2800);
 await pg.keyboard.type("x"); await pg.waitForTimeout(150);
-check("typing something else replaces the suggestion", (await box.inputValue()) === "x" && (await pg.locator('.pane.focus .ghost').count()) === 0);
+check("typing something else replaces the suggestion", (await box.inputValue()) === "x" && (await pg.locator('.pane.focus .sugghost').count()) === 0);
 await box.fill("");
 check("the chat never scrolls sideways", await stream.evaluate((e) => e.scrollWidth <= e.clientWidth + 1));
 // tool output scrolls inside its card (both ways)

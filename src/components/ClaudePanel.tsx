@@ -351,7 +351,7 @@ function SessionPane({ p, s, index, multi, focused }: { p: Project; s?: Session;
         {statusLine && <div className="statusline" aria-label="Status line">{statusLine}</div>}
         <div className="composer">
           {imgs.length > 0 && <div className="imgs">{imgs.map((u, i) => <span key={i} className="imgchip"><img src={u} alt="pasted" /><button aria-label="Remove image" onClick={() => setImgs(imgs.filter((_, j) => j !== i))}>✕</button></span>)}</div>}
-          <div className="tawrap">{ghost && <div className="ghost" aria-label="Suggested prompt" title="→ or Tab to use it, or just type something else">{s!.suggestion}<kbd>→</kbd></div>}
+          <div className="tawrap">{ghost && <div className="sugghost" aria-label="Suggested prompt" title="→ or Tab to use it, or just type something else">{s!.suggestion}<kbd>→</kbd></div>}
           <textarea ref={taRef} aria-label="Ask Claude" placeholder={ghost ? "" : settings.vimInput && vim === "normal" ? "-- NORMAL --  (i to type)" : "Ask Claude…"} value={text} onChange={(e) => { if (s?.suggestion) dismissSuggestion(s.id); setText(e.target.value); }} onPaste={onPaste}
             onKeyDown={(e) => {
               if (settings.vimInput && vimKey(e)) return;
