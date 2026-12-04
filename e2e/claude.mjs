@@ -203,6 +203,13 @@ check("the message box grows with the text (" + Math.round(h0) + "→" + Math.ro
 check("…up to a maximum, then scrolls (" + Math.round(h2) + "px)", h2 <= 305 && h2 >= h1);
 await box.fill(""); await pg.waitForTimeout(150);
 check("…and shrinks back when emptied", (await box.boundingBox()).height <= h0 + 2);
+// new lines: Shift+Enter and Option+Enter (the CLI's shortcut) both add one; Enter alone sends
+{ const users0 = await stream.locator(".user").count();
+  await box.click(); await box.fill(""); await box.type("one"); await box.press("Shift+Enter"); await box.type("two"); await box.press("Alt+Enter"); await box.type("three"); await pg.waitForTimeout(150);
+  check("Shift+Enter and Option+Enter both start a new line (nothing sent)", (await box.inputValue()) === "one\ntwo\nthree" && (await stream.locator(".user").count()) === users0);
+  await box.press("ArrowUp"); await box.press("End"); await box.press("Alt+Enter"); await box.type("x"); await pg.waitForTimeout(100);
+  check("Option+Enter in the middle splits the line at the cursor", (await box.inputValue()) === "one\ntwo\nx\nthree");
+  await box.fill(""); }
 // prompt suggestion: grey ghost text in the box, → accepts it, typing replaces it
 await box.click(); await say("good morning", 2800);
 check("a suggestion appears as grey text inside the message box", (await pg.locator('.pane.focus .sugghost').count()) === 1 && (await box.inputValue()) === "");

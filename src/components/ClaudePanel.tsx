@@ -460,6 +460,10 @@ function SessionPane({ p, s, index, multi, focused }: { p: Project; s?: Session;
             onKeyDown={(e) => {
               if (settings.vimInput && vimKey(e)) return;
               if (e.metaKey && e.shiftKey && (e.key === "i" || e.key === "I")) { e.preventDefault(); improve(); return; }
+              // Option+Enter adds a new line, like Shift+Enter (the CLI's shortcut, for those used to it)
+              if (e.key === "Enter" && e.altKey && !e.metaKey && !e.ctrlKey && !e.nativeEvent.isComposing) {
+                e.preventDefault(); const ta = e.currentTarget, a = ta.selectionStart, v = ta.value.slice(0, a) + "\n" + ta.value.slice(ta.selectionEnd);
+                setText(v); requestAnimationFrame(() => taRef.current?.setSelectionRange(a + 1, a + 1)); return; }
               if (ghost && !e.shiftKey && !e.altKey && !e.metaKey && !e.ctrlKey && (e.key === "ArrowRight" || e.key === "Tab")) { // accept the suggestion like the CLI
                 e.preventDefault(); const t = s!.suggestion!; setText(t); dismissSuggestion(s!.id); requestAnimationFrame(() => taRef.current?.setSelectionRange(t.length, t.length)); return; }
               if (fitems.length) {
