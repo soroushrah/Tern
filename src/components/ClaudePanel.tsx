@@ -49,6 +49,7 @@ const BUILTIN: Slash[] = [
   { name: "color", desc: "Colour this session's tab", source: "built-in" },
   { name: "focus", desc: "Hide tool calls, read just the answers", source: "built-in" },
   { name: "reload-plugins", desc: "Restart Claude to reload plugins and settings", source: "built-in" },
+  { name: "terminal", desc: "Continue this conversation in the interactive Claude Code CLI (terminal panel) — e.g. for Artifacts", source: "built-in" },
   { name: "restart", desc: "Restart Claude for this session (same conversation; reloads tools, MCP, settings)", source: "built-in" },
   { name: "bug", desc: "Report a problem to Anthropic", source: "built-in" },
   { name: "ide", desc: "About the IDE connection", source: "built-in" },
@@ -271,6 +272,7 @@ function SessionPane({ p, s, index, multi, focused }: { p: Project; s?: Session;
     if (name === "vim") { setText(""); useStore.getState().setSettings({ vimInput: !settings.vimInput }); flash(settings.vimInput ? "Vim keys off" : "Vim keys on — Esc for normal mode"); return; }
     if (name === "color") { setText(""); if (s) { const C = ["#e08a63", "#7aa2ff", "#8fd19e", "#b794f6", "#f2b66d", "#f08aa0"]; const i = C.indexOf(s.color ?? ""); setColor(s.id, rest || C[(i + 1) % C.length]); } return; }
     if (name === "focus") { setText(""); setFocusMode(!focusMode); flash(focusMode ? "Showing everything" : "Focus: only answers"); return; }
+    if (name === "terminal" || name === "cli") { setText(""); if (s) useStore.getState().continueInTerminal(s.id); return; }
     if (name === "reload-plugins" || name === "restart") { setText(""); if (s) doRestart(); return; }
     if (name === "bug") { setText(""); api.openUrl("https://github.com/anthropics/claude-code/issues/new"); return; }
     if (name === "rename") { setText(""); const t = rest || prompt("Rename session", s?.title ?? ""); if (t && s) renameSession(s.id, t); return; }
@@ -312,7 +314,7 @@ function SessionPane({ p, s, index, multi, focused }: { p: Project; s?: Session;
     if (t.startsWith("/") && !imgs.length) { const [w, ...r] = t.slice(1).split(/\s+/); return run(w, r.join(" ")); }
     send(text); setText("");
   };
-  const pick = (c: Slash) => { if (["resume", "clear", "new", "compact", "vim", "color", "focus", "reload-plugins", "bug", "restart", "rename", "effort", "copy", "export", "diff", "expand", "model"].includes(c.name) || SCREEN_CMDS[c.name]) run(c.name); else setText(`/${c.name} `); };
+  const pick = (c: Slash) => { if (["resume", "clear", "new", "compact", "vim", "color", "focus", "reload-plugins", "bug", "restart", "terminal", "rename", "effort", "copy", "export", "diff", "expand", "model"].includes(c.name) || SCREEN_CMDS[c.name]) run(c.name); else setText(`/${c.name} `); };
   /** A small vim for the message box: Esc → normal; h j k l w b 0 $ x dd i a A I o. Returns true when it handled the key. */
   const vimKey = (e: React.KeyboardEvent<HTMLTextAreaElement>): boolean => {
     const ta = e.currentTarget;
@@ -454,6 +456,7 @@ function SessionPane({ p, s, index, multi, focused }: { p: Project; s?: Session;
             <FolderChip p={p} s={s} />
             <button className={"chip" + (listening ? " on" : "")} aria-label="Voice input" aria-pressed={listening} title="Dictate your message" onClick={toggleVoice}>🎙</button>
             {s && <button className="chip" aria-label="Restart Claude" title="Restart Claude for this session: same conversation, fresh process (reloads tools, MCP servers, plugins, settings) — /restart" onClick={doRestart}>↻</button>}
+            {s?.cliId && <button className="chip" aria-label="Continue in terminal" title="Continue this conversation in the interactive Claude Code CLI, in the terminal panel (/terminal). Use it for what only the interactive CLI has, such as Artifacts." onClick={() => useStore.getState().continueInTerminal(s.id)}><Icon n="term" s={13} /></button>}
             <button className={"chip" + (improving ? " on" : "")} aria-label="Improve prompt" disabled={!text.trim() || improving} title="Improve: fix grammar and turn the draft into a clear engineering prompt (⌘⇧I). Review it, then press Enter." onClick={improve}>{improving ? "Improving…" : "✨ Improve"}</button>
             {undoText !== null && !improving && <button className="chip" aria-label="Undo improve" title="Put your original text back" onClick={() => { setText(undoText); setUndoText(null); }}>↶ Original</button>}
             {s && s.msgs.length > 0 && <button className={"chip" + (expandAll ? " on" : "")} aria-label="Expand all" aria-pressed={expandAll} title="Show every thought and tool call (Ctrl+O)" onClick={() => setExpandAll(!expandAll)}>⇱</button>}

@@ -247,6 +247,9 @@ check("Esc closes search and clears the highlights", (await fin.count()) === 0 &
 // restart this session's Claude
 await pg.locator('.pane.focus [aria-label="Restart Claude"]').click(); await pg.waitForTimeout(900);
 check("↻ restarts Claude for the session and keeps the conversation", (await pg.locator(".toast").allInnerTexts()).some((t) => t.includes("Claude restarted")) && (await stream.locator(".user").count()) > 3);
+// continue the same conversation in the interactive CLI (terminal panel)
+await pg.locator('.pane.focus [aria-label="Continue in terminal"]').click(); await pg.waitForTimeout(600);
+check("Continue in terminal opens a terminal tab running claude --resume for this session", (await pg.locator("body").innerText()).includes("Claude CLI ·"));
 // the last gaps
 await say("/btw", 400);
 await dlg.locator('input[aria-label="Side question"]').fill("what is 2+2"); await dlg.locator('input[aria-label="Side question"]').press("Enter"); await pg.waitForTimeout(500);

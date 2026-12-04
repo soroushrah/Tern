@@ -65,7 +65,7 @@ interface S {
   answerCard: (sid: string, id: string, a: { decision?: "allow" | "allowAlways" | "deny"; note?: string; answers?: Record<string, string> }) => Promise<void>;
   unqueue: (sid: string, i: number) => void; renameSession: (sid: string, title: string) => void; dismissSuggestion: (sid: string) => void; forkSession: (sid: string) => void;
   backgroundTool: (sid: string, toolUseId: string) => Promise<void>; sendNow: (sid: string, text: string) => Promise<void>; stopTask: (sid: string, taskId: string) => Promise<void>;
-  restartSession: (sid: string) => void; addDir: (sid: string, dir: string) => void; setColor: (sid: string, c?: string) => void;
+  restartSession: (sid: string) => void; continueInTerminal: (sid: string) => void; addDir: (sid: string, dir: string) => void; setColor: (sid: string, c?: string) => void;
   rewindSession: (sid: string, msgIndex: number, files: boolean) => Promise<void>;
   runShellInChat: (sid: string, cmd: string) => Promise<void>;
   setSessionCwd: (sid: string, cwd?: string) => void; setSplit: (s: Split) => void; swapPanes: (i: number, j: number) => void; showInPane: (index: number, sid: string) => void;
@@ -621,6 +621,16 @@ export const useStore = create<S>((set, get) => {
     restartSession: (sid) => { const p = projOf(sid); if (!p) return; if (live.has(sid)) { intentionalStop.add(sid); api.claudeStop(sid); live.delete(sid); } patchSession(p.id, sid, () => ({ restart: false, status: "idle" }));
       // start it again right away with the same conversation (--resume), so tools, MCP servers, plugins and settings are fresh
       setTimeout(() => { ensureLive(sid).then(() => get().flash("Claude restarted — same conversation, tools and settings reloaded")).catch((e) => get().flash("Restart failed: " + String(e).slice(0, 80))); }, 400); },
+    /** Open this same conversation in the interactive Claude Code CLI, in Tern's terminal panel (for what only the interactive CLI has, e.g. Artifacts). Tern's own process for it stops first so the two don't write to one session. */
+    continueInTerminal: (sid) => {
+      const p = projOf(sid); const s = sessOf(sid); if (!p || !s) return;
+      if (!s.cliId) { get().flash("Send a message first — there is no conversation to continue yet"); return; }
+      if (live.has(sid)) { intentionalStop.add(sid); api.claudeStop(sid); live.delete(sid); }
+      patchSession(p.id, sid, () => ({ status: "idle" }));
+      const dir = cwdOf(p, s).replace(/'/g, "'\\''");
+      get().runTask({ id: "claude-cli", group: "Scripts", title: "Claude CLI · " + (s.title || "session"), cmd: `cd '${dir}' && claude --resume ${s.cliId}`, heavy: false, needs: [] });
+      get().flash("Opened in the terminal below. When you are done there, ↻ Restart here to load what happened.");
+    },
     addDir: (sid, dir) => { const p = projOf(sid); if (!p) return; patchSession(p.id, sid, (x) => ({ addDirs: [...new Set([...(x.addDirs ?? []), dir])] })); get().restartSession(sid); },
     setColor: (sid, c) => { const p = projOf(sid); if (p) patchSession(p.id, sid, () => ({ color: c })); },
     /** Rewind the conversation to just before a message of yours (and optionally put the files back as they were then). */
