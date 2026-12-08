@@ -1078,3 +1078,71 @@ mod live_agents {
         eng.stop();
     }
 }
+
+/// Plan mode through the engine (uses some of your plan): `TERN_LIVE=1 cargo test live_plan_mode -- --ignored --nocapture`
+#[cfg(test)]
+mod live_plan {
+    use super::*;
+    #[test]
+    #[ignore]
+    fn live_plan_mode() {
+        if std::env::var("TERN_LIVE").is_err() { return }
+        let tern = std::env::current_dir().unwrap().join("target/debug/tern").to_string_lossy().to_string();
+        let cwd = std::env::current_dir().unwrap().parent().unwrap().to_string_lossy().to_string();
+        let tmp = std::env::temp_dir().join(format!("tern-plan-{}", nanos())); fs::create_dir_all(&tmp).unwrap();
+        let file = tmp.join("plan-ok.txt");
+        let got: Arc<Mutex<Vec<(f64, Value)>>> = Arc::default(); let g2 = got.clone(); let t0 = Instant::now();
+        let eng = Eng::start(Start { id: format!("plan{}", nanos()), cwd, claude: crate::claude_bin(), exe: tern, home: crate::extras::home(),
+            session: Sess { resume: None, fork: false, new_id: new_uuid(), mode: "plan".into(), model: None, effort: None, add_dirs: vec![], tap: true } },
+            Arc::new(move |v| g2.lock().unwrap().push((t0.elapsed().as_secs_f64(), v))), Arc::new(|_| {}), Arc::new(|_| {})).unwrap();
+        let find = |pred: &dyn Fn(&Value) -> bool, after: usize, secs: u64| -> Option<(usize, Value)> {
+            let t = Instant::now();
+            while t.elapsed() < Duration::from_secs(secs) {
+                if let Some(x) = got.lock().unwrap().iter().enumerate().skip(after).find(|(_, (_, v))| pred(v)).map(|(i, (_, v))| (i, v.clone())) { return Some(x) }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            None
+        };
+        assert!(find(&|v| v["subtype"] == "init", 0, 30).is_some());
+        let msg = format!("Plan how to create the file {} containing the two lines `alpha` and `beta`. Keep the plan to three short lines, then call ExitPlanMode to ask me to approve it.", file.display());
+        eng.write(&json!({"type": "user", "message": {"role": "user", "content": msg}}).to_string()).unwrap();
+        // every other permission (Write outside the project folder) is allowed, like clicking Allow
+        let allow_rest = |from: usize| { let mut seen = std::collections::HashSet::new(); for (_, v) in got.lock().unwrap().iter().skip(from) {
+            if v["type"] == "control_request" && v["request"]["tool_name"] != "ExitPlanMode" && seen.insert(v["request_id"].to_string()) {
+                let _ = eng.write(&json!({"type": "control_response", "response": {"subtype": "success", "request_id": v["request_id"], "response": {"behavior": "allow", "updatedInput": v["request"]["input"]}}}).to_string());
+            } } };
+        // 1) the first plan: rejected with feedback
+        let (i1, p1) = find(&|v| v["type"] == "control_request" && v["request"]["tool_name"] == "ExitPlanMode", 0, 120).expect("a plan card");
+        let plan1 = p1["request"]["input"]["plan"].as_str().unwrap_or("").to_string();
+        eng.write(&json!({"type": "control_response", "response": {"subtype": "success", "request_id": p1["request_id"], "response": {"behavior": "deny", "message": "Make the plan a single line, then ask again."}}}).to_string()).unwrap();
+        // 2) the revised plan: approved
+        let (i2, p2) = find(&|v| v["type"] == "control_request" && v["request"]["tool_name"] == "ExitPlanMode", i1 + 1, 120).expect("a revised plan after the feedback");
+        let plan2 = p2["request"]["input"]["plan"].as_str().unwrap_or("").to_string();
+        eng.write(&json!({"type": "control_response", "response": {"subtype": "success", "request_id": p2["request_id"], "response": {"behavior": "allow", "updatedInput": p2["request"]["input"]}}}).to_string()).unwrap();
+        // 3) the work, then the end of the turn
+        let t = Instant::now();
+        let mut last_result = None;
+        while t.elapsed() < Duration::from_secs(150) {
+            allow_rest(i2 + 1);
+            last_result = find(&|v| v["type"] == "result", i2 + 1, 1);
+            if last_result.is_some() && file.exists() { break }
+        }
+        std::thread::sleep(Duration::from_secs(2));
+        let g = got.lock().unwrap().clone();
+        let modes: Vec<String> = g.iter().filter(|(_, v)| v["what"] == "mode").map(|(t, v)| format!("{t:.1}s {}", v["mode"].as_str().unwrap_or(""))).collect();
+        let plan_cards = g.iter().filter(|(_, v)| v["type"] == "control_request" && v["request"]["tool_name"] == "ExitPlanMode").count();
+        let results = g.iter().filter(|(_, v)| v["type"] == "result").count();
+        let streamed = g.iter().filter(|(_, v)| v["type"] == "stream_event").count();
+        let screens = g.iter().filter(|(_, v)| v["what"] == "terminal").count();
+        eprintln!("\n== plan mode ==\n  plan 1 (rejected): {:?}\n  plan 2 (approved): {:?}\n  plan cards: {plan_cards}\n  mode changes: {modes:?}\n  file created: {} → {:?}\n  results: {results}, live stream events: {streamed}, CLI screen opened: {screens}\n  last answer: {:?}",
+            plan1.chars().take(160).collect::<String>(), plan2.chars().take(160).collect::<String>(), file.exists(), fs::read_to_string(&file).ok(), last_result.map(|(_, v)| v["result"].as_str().unwrap_or("").chars().take(160).collect::<String>()));
+        assert_eq!(plan_cards, 2, "two plan cards: the first one rejected, then the revised one");
+        assert!(file.exists() && fs::read_to_string(&file).unwrap_or_default().contains("beta"), "after approval Claude did the work");
+        assert!(modes.iter().any(|m| !m.ends_with("plan")), "the mode chip followed the CLI out of plan mode");
+        assert!(results >= 1, "the turn ended");
+        assert_eq!(screens, 0, "the chat's plan card handled it: the CLI screen did not open");
+        assert!(!g.iter().any(|(_, v)| v["what"] == "prompt"), "nothing shown as a message you did not type");
+        eng.stop();
+        let _ = fs::remove_dir_all(tmp);
+    }
+}
