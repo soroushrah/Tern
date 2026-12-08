@@ -296,3 +296,20 @@ fn panel_edges_resize_and_panes_swap_by_dragging(cx: &mut TestAppContext) {
     cx.update_window(h, |_, window, cx| window.drag(from, point(to.origin.x + px(200.), to.origin.y + px(200.)), cx)).unwrap(); cx.run_until_parked();
     assert_eq!(cx.read(|cx| ws.read(cx).project().unwrap().panes.clone()), vec!["s2".to_string(), "s".to_string()]);
 }
+
+#[gpui_kit::test]
+fn review_reverts_only_the_selected_change(cx: &mut TestAppContext) {
+    let root = std::env::temp_dir().join(format!("tern-uitest-git-{}", std::process::id())); let _ = std::fs::remove_dir_all(&root); std::fs::create_dir_all(&root).unwrap();
+    let r = root.to_string_lossy().to_string();
+    let git = |a: &[&str]| { std::process::Command::new("git").arg("-C").arg(&r).args(a).output().unwrap(); };
+    std::fs::write(root.join("f.txt"), "one\ntwo\nthree\nfour\nfive\nsix\nseven\n").unwrap();
+    git(&["init", "-q"]); git(&["-c", "user.email=t@t", "-c", "user.name=t", "add", "."]); git(&["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "init"]);
+    std::fs::write(root.join("f.txt"), "ONE\ntwo\nthree\nfour\nfive\nsix\nSEVEN\n").unwrap();
+    let mut st = state(json!([]), json!({})); st["projects"][0]["root"] = json!(r);
+    let (h, ws) = open(cx, st);
+    cx.update(|cx| ws.update(cx, |w, cx| { w.refresh_git(); w.center = crate::ui::shell::Center::Review; cx.notify(); }));
+    frame(cx, h); frame(cx, h);
+    cx.update(|cx| ws.update(cx, |w, cx| { let st = w.review_ui.as_ref().unwrap().state.clone(); st.update(cx, |s, cx| s.set_selected_lines(Some(gpui_component::diff::DiffLineRange::new("f.txt", gpui_component::diff::DiffSide::Modified, 7, 7)), cx)); }));
+    cx.update(|cx| ws.update(cx, |w, cx| w.revert_selection(cx)));
+    assert_eq!(std::fs::read_to_string(root.join("f.txt")).unwrap(), "ONE\ntwo\nthree\nfour\nfive\nsix\nseven\n");
+}

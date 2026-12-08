@@ -44,6 +44,10 @@ pub struct Workspace {
     pub last_shift: u64,
     /// a panel edge being dragged: (which, mouse start, size start)
     pub resizing: Option<(&'static str, f32, f32)>,
+    pub lsp: std::sync::Arc<crate::core::lsp::Hub>,
+    pub lsp_tx: futures::channel::mpsc::UnboundedSender<crate::core::lsp::Event>,
+    pub lsp_status: std::collections::HashMap<String, (String, crate::core::lsp::Status)>,
+    pub lsp_diag: std::collections::HashMap<String, u8>,
 }
 
 impl Workspace {
@@ -55,6 +59,8 @@ impl Workspace {
         if let Some(root) = open { add_project(&mut saved, &root); }
         let (tx, mut rx) = futures::channel::mpsc::unbounded();
         let (term_tx, mut term_rx) = futures::channel::mpsc::unbounded();
+        let (lsp_tx, mut lsp_rx) = futures::channel::mpsc::unbounded();
+        cx.spawn(async move |w, cx| { while let Some(ev) = lsp_rx.next().await { if w.update(cx, |w, cx| w.on_lsp(ev, cx)).is_err() { break } } }).detach();
         // Claude events (every session, every project) into the sessions; batches what arrived together into one frame
         cx.spawn_in(window, async move |w, cx| {
             while let Some((id, ev)) = rx.next().await {
@@ -104,7 +110,7 @@ impl Workspace {
         let mut w = Workspace { saved, show_claude, show_term: false, center: Center::Editor, toast: None, tree: TreeState::default(), editors: Editors::default(),
             engines: std::sync::Arc::new(crate::core::engine::Engines::default()), tx, chat: Default::default(), panes_ui: Default::default(), mode_gen: Default::default(), window_active: true,
             slash_cache: Default::default(), review: None, review_ui: None, review_nonce: 0, confirm_bypass: false, confirm_bypass_for: None, cli_surfaces: Default::default(), focus_later: None,
-            terms: vec![], active_term: None, term_tx, reload_pending: false, overlay: None, retheme: false, last_shift: 0, resizing: None };
+            terms: vec![], active_term: None, term_tx, reload_pending: false, overlay: None, retheme: false, last_shift: 0, resizing: None, lsp: Default::default(), lsp_tx, lsp_status: Default::default(), lsp_diag: Default::default() };
         w.refresh_project();
         w
     }
@@ -135,7 +141,9 @@ impl Workspace {
         self.persist();
     }
     pub fn open_file(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>) {
-        if let Err(e) = self.editors.open(path, window, cx, |w: &mut Workspace, p: &str, cx| { if w.saved.settings.auto_save { w.schedule_save(p.to_string(), cx); } cx.notify(); }) { self.flash(&e, cx); return }
+        let fresh = !self.editors.docs.contains_key(path);
+        if let Err(e) = self.editors.open(path, window, cx, |w: &mut Workspace, p: &str, cx| { if w.saved.settings.auto_save { w.schedule_save(p.to_string(), cx); } w.lsp_changed(p, cx); cx.notify(); }) { self.flash(&e, cx); return }
+        if fresh { if let Some(st) = self.editors.docs.get(path).map(|d| d.state.clone()) { self.attach_lsp(path, &st, cx); } }
         if let Some(p) = self.project_mut() {
             if !p.tabs.iter().any(|t| t.path == path) { p.tabs.push(store::Tab { path: path.to_string(), dirty: false }); }
             p.active = Some(path.to_string());
@@ -144,6 +152,7 @@ impl Workspace {
         if let Some(d) = self.editors.docs.get(path) { let st = d.state.clone(); let fh = gpui_kit::Focusable::focus_handle(st.read(cx), cx); window.focus(&fh, cx); }
         self.persist(); cx.notify();
     }
+    pub fn schedule_save_pub(&mut self, path: String, cx: &mut Context<Self>) { self.schedule_save(path, cx) }
     fn schedule_save(&mut self, path: String, cx: &mut Context<Self>) {
         cx.spawn(async move |w, cx| { cx.background_executor().timer(std::time::Duration::from_millis(900)).await; let _ = w.update(cx, |w, cx| { if w.editors.is_dirty(&path, cx) { let _ = w.editors.save(&path, cx); w.refresh_git(); cx.notify(); } }); }).detach();
     }
@@ -207,12 +216,27 @@ impl Workspace {
             .into_any_element()
     }
 
-    fn status(&self, t: &Theme) -> AnyElement {
+    fn status(&self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let p = self.project();
+        let working = p.map(|p| p.sessions.iter().filter(|s| s.convo.status == crate::core::session::Status::Working).count()).unwrap_or(0);
+        let running = self.terms.iter().filter(|x| x.run == Some(crate::ui::terminal::RunState::Running)).count();
+        let active = p.and_then(|p| p.active.clone());
+        let li = active.as_deref().and_then(crate::core::lsp::lang_info);
+        let ls = p.zip(li.as_ref()).and_then(|(p, li)| self.lsp_status.get(&format!("{}::{}", p.root, li.group)).cloned());
+        let lkey = p.zip(li.as_ref()).map(|(p, li)| format!("{}::{}", p.root, li.lang));
+        let (line, col) = active.as_ref().and_then(|a| self.editors.docs.get(a)).map(|d| { let st = d.state.read(cx); let pos = st.cursor_position(); (pos.line + 1, pos.character + 1) }).unwrap_or((1, 1));
+        let lang = active.as_deref().map(|a| match crate::core::fsx::kind_of(a) { "php" => "PHP", "blade" => "Blade", "ts" | "tsx" => "TypeScript", "js" => "JavaScript", "py" => "Python", "rs" => "Rust", "json" => "JSON", "md" => "Markdown", "yml" => "YAML", "sql" => "SQL", "css" => "CSS", "html" => "HTML", "toml" => "TOML", "sh" => "Shell", "env" => "Env", "xml" => "XML", "vue" => "Vue", "lock" => "Lock", _ => "Text" });
         div().h(px(30.)).flex_none().flex().items_center().gap(px(18.)).px(px(16.)).text_size(px(13.)).font_weight(FontWeight::MEDIUM).text_color(t.mu)
             .when_some(p.and_then(|p| p.branch.clone()), |d, b| d.child(div().flex().items_center().gap(px(6.)).child(icon("branch", 13., t.mu)).child(b)))
             .when_some(p, |d, p| d.child(if p.git.is_empty() { "clean".to_string() } else { format!("{} changed", p.git.len()) }))
+            .when(working > 0, |d| d.child(div().flex().items_center().gap(px(6.)).text_color(t.clay).child(pulse(t.clay)).child(format!("{working} Claude working"))))
+            .when(running > 0, |d| d.child(div().id("st-runs").flex().items_center().gap(px(6.)).text_color(t.clay).child(spin(12., t.clay)).child(format!("{running} running")).on_click(cx.listener(|w, _, _, cx| { w.show_term = true; cx.notify(); }))))
+            .when_some(li.as_ref().map(|l| l.label), |d, label| { let st = ls.as_ref().map(|x| x.1.clone()); let k2 = lkey.clone().unwrap_or_default();
+                let dot = match &st { Some(crate::core::lsp::Status::Running) => t.green, Some(crate::core::lsp::Status::Starting) => t.amber, Some(crate::core::lsp::Status::Missing(_)) | Some(crate::core::lsp::Status::Error(_)) => t.red, _ => t.fa };
+                d.child(div().id("st-lsp").flex().items_center().gap(px(8.)).hover(|s| s.text_color(t.tx)).child(div().size(px(7.)).rounded(px(4.)).bg(dot)).child(format!("{label}{}", match &st { Some(crate::core::lsp::Status::Missing(_)) => " · install", Some(crate::core::lsp::Status::Starting) => " · starting", _ => "" }))
+                    .on_click(cx.listener(move |w, _, window, cx| { if matches!(st, Some(crate::core::lsp::Status::Missing(_))) { w.install_lsp(&k2, cx); } else { w.open_overlay("settings", window, cx); } }))) })
             .child(div().flex_1())
+            .when_some(lang, |d, l| d.child(format!("Ln {line}, Col {col}")).child("UTF-8").child(l))
             .when_some(self.toast.clone(), |d, x| d.child(div().text_color(t.green).child(x)))
             .into_any_element()
     }
@@ -276,7 +300,7 @@ impl Workspace {
         let x = matches!(which, "tree" | "claude"); let p = if x { f32::from(pos.x) } else { f32::from(pos.y) };
         let d = (p - start) / z;
         let l = &mut self.saved.layout;
-        match which { "tree" => l.tree = (size + d).clamp(160., 600.), "claude" => l.claude = (size - d).clamp(300., 1400.), "term" => l.term = (size - d).clamp(100., 900.), _ => l.claude_h = (size - d).clamp(160., 1000.) }
+        match which { "tree" => l.tree = (size + d).clamp(160., 520.), "claude" => l.claude = (size - d).clamp(300., 720.), "term" => l.term = (size - d).clamp(100., 600.), _ => l.claude_h = (size - d).clamp(160., 700.) }
         cx.notify();
     }
     fn pick_folder(&mut self, cx: &mut Context<Self>) {
@@ -309,7 +333,7 @@ impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // restore the open file of the active project (tabs are opened lazily, like today's Tern)
         if let Some(path) = self.project().and_then(|p| p.active.clone()) {
-            if !self.editors.docs.contains_key(&path) { let _ = self.editors.open(&path, window, cx, |w: &mut Workspace, p: &str, cx| { if w.saved.settings.auto_save { w.schedule_save(p.to_string(), cx); } cx.notify(); }); }
+            if !self.editors.docs.contains_key(&path) { if self.editors.open(&path, window, cx, |w: &mut Workspace, p: &str, cx| { if w.saved.settings.auto_save { w.schedule_save(p.to_string(), cx); } w.lsp_changed(p, cx); cx.notify(); }).is_ok() { if let Some(st) = self.editors.docs.get(&path).map(|d| d.state.clone()) { self.attach_lsp(&path, &st, cx); } } }
         }
         if self.reload_pending { self.reload_pending = false; self.editors.reload_clean(window, cx); }
         if self.retheme { self.retheme = false; crate::ui::kit::set_zoom(self.saved.settings.ui_zoom); crate::ui::ctheme::apply(&self.theme(), cx); for u in self.panes_ui.values_mut() { u.ui_ver += 1; } }
@@ -320,22 +344,23 @@ impl Render for Workspace {
             Some(p) => {
                 let p = p.clone();
                 let side = self.saved.layout.claude_dock == "side";
-                let max = self.show_claude && side && self.saved.layout.claude_max && !p.tabs.is_empty() || self.show_claude && side && p.tabs.is_empty() && self.center != Center::Review;
+                let max = self.show_claude && self.center == Center::Editor && side && (p.tabs.is_empty() || self.saved.layout.claude_max);
                 let claude = if self.show_claude { Some(self.claude_panel(&t, window, cx)) } else { None };
                 let center_el = if self.center == Center::Review { self.review_view(&t, window, cx) } else { self.editor_area(&t, &p, cx) };
                 let term = if self.show_term { Some(self.terminal_panel(&t, window, cx)) } else { None };
                 let claude_w = self.saved.layout.claude; let claude_h = self.saved.layout.claude_h; let term_h = self.saved.layout.term;
                 let mut col = div().flex_1().flex().flex_col().min_w_0().min_h_0();
-                if !max { col = col.child(div().flex_1().min_h_0().flex().child(center_el)); }
                 let (claude_side, claude_bottom) = match claude { Some(c) if side => (Some(c), None), Some(c) => (None, Some(c)), None => (None, None) };
+                let (claude_side, claude_center) = if max { (None, claude_side) } else { (claude_side, None) };
+                col = col.child(div().flex_1().min_h_0().flex().child(claude_center.unwrap_or(center_el)));
                 if let Some(c) = claude_bottom { col = col.when(!max, |d| d.child(self.resizer(&t, "claudeH", false, cx))).child(div().h(px(claude_h)).flex_none().flex().child(c)); }
                 if let Some(tm) = term { col = col.child(self.resizer(&t, "term", false, cx)).child(div().h(px(term_h)).flex_none().flex().child(tm)); }
-                let tree_on = self.saved.show_tree && self.center != Center::Review && !max;
+                let tree_on = self.saved.show_tree && self.center != Center::Review;
                 div().flex_1().flex().px(px(8.)).min_h_0()
                     .child(self.rail(&t, cx))
                     .when(tree_on, |d| d.child(self.tree_panel(&t, &p, cx)).child(self.resizer(&t, "tree", true, cx)))
-                    .when(!max || self.show_term, |d| d.child(col))
-                    .when_some(claude_side, |d, c| d.when(!max, |d| d.child(self.resizer(&t, "claude", true, cx))).child(if max { div().flex_1().min_w_0().flex().child(c) } else { div().w(px(claude_w)).flex_none().flex().child(c) }))
+                    .child(col)
+                    .when_some(claude_side, |d, c| d.child(self.resizer(&t, "claude", true, cx)).child(div().w(px(claude_w)).flex_none().flex().child(c)))
                     .into_any_element()
             }
         };
@@ -362,7 +387,7 @@ impl Render for Workspace {
             .on_action(cx.listener(|w, _: &crate::ui::overlays::CloseOverlay, _, cx| { if w.overlay.is_some() { w.overlay = None; cx.notify(); } else { cx.propagate(); } }))
             .child(self.title_bar(&t, cx))
             .child(body)
-            .child(self.status(&t))
+            .child(self.status(&t, cx))
             .children(ov)
     }
 }
