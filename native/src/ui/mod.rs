@@ -9,3 +9,4 @@ pub mod terminal;
 pub mod overlays;
 pub mod lspui;
 pub mod actions;
+pub mod web;

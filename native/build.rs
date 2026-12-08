@@ -42,6 +42,13 @@ fn main() {
     let c = extras[b..].find("// ---------- Claude Code: slash commands").map(|i| b + i).unwrap();
     let body = strip(&extras[b..c], &[]);
     fs::write(out.join("keymap.rs"), format!("use std::{{fs, io::Read, path::{{Path, PathBuf}}}};\nuse serde::Serialize;\nuse crate::backend::extras::home;\n{body}")).unwrap();
+    // Mermaid for diagrams in the chat: gzipped into the app, unpacked only when the first diagram shows
+    if let Ok(m) = fs::read("../node_modules/mermaid/dist/mermaid.min.js") {
+        use std::io::Write;
+        let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best()); e.write_all(&m).unwrap();
+        fs::write(out.join("mermaid.js.gz"), e.finish().unwrap()).unwrap();
+    } else { fs::write(out.join("mermaid.js.gz"), b"").unwrap(); }
+    println!("cargo:rerun-if-changed=../node_modules/mermaid/dist/mermaid.min.js");
     println!("cargo:rerun-if-changed=../src-tauri/src/agents.rs");
     println!("cargo:rerun-if-changed=../src-tauri/src/extras.rs");
     println!("cargo:rerun-if-changed=build.rs");

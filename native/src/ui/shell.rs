@@ -67,6 +67,9 @@ impl Workspace {
         let (tx, mut rx) = futures::channel::mpsc::unbounded();
         let (term_tx, mut term_rx) = futures::channel::mpsc::unbounded();
         let (lsp_tx, mut lsp_rx) = futures::channel::mpsc::unbounded();
+        let (rich_tx, mut rich_rx) = futures::channel::mpsc::unbounded::<()>();
+        crate::ui::chat::rows::RICH_READY.with(|r| *r.borrow_mut() = Some(rich_tx));
+        cx.spawn(async move |w, cx| { while rich_rx.next().await.is_some() { while let Ok(Some(_)) = rich_rx.try_next() {} if w.update(cx, |w, cx| { for u in w.panes_ui.values_mut() { u.ui_ver += 1; } cx.notify(); }).is_err() { break } } }).detach();
         cx.spawn(async move |w, cx| { while let Some(ev) = lsp_rx.next().await { if w.update(cx, |w, cx| w.on_lsp(ev, cx)).is_err() { break } } }).detach();
         // Claude events (every session, every project) into the sessions; batches what arrived together into one frame
         cx.spawn_in(window, async move |w, cx| {
@@ -367,6 +370,7 @@ impl Render for Workspace {
             if !self.editors.docs.contains_key(&path) { if self.editors.open(&path, window, cx, |w: &mut Workspace, p: &str, cx| { if w.saved.settings.auto_save { w.schedule_save(p.to_string(), cx); } w.lsp_changed(p, cx); cx.notify(); }).is_ok() { if let Some(st) = self.editors.docs.get(&path).map(|d| d.state.clone()) { self.attach_lsp(&path, &st, cx); } } }
         }
         if self.reload_pending { self.reload_pending = false; self.editors.reload_clean(window, cx); }
+        crate::ui::chat::rows::DARK.with(|d| d.set(self.saved.settings.theme != "light"));
         if self.retheme { self.retheme = false; crate::ui::kit::set_zoom(self.saved.settings.ui_zoom); crate::ui::ctheme::apply(&self.theme(), cx); for u in self.panes_ui.values_mut() { u.ui_ver += 1; } }
         if let Some(f) = self.focus_later.take() { f.update(cx, |s, cx| s.focus(window, cx)); }
         let t = self.theme();

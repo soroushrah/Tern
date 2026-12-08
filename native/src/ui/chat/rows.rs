@@ -74,10 +74,86 @@ pub fn link_files(md: &str) -> String {
     out.replace("\u{0}`", "")
 }
 thread_local! { pub static MD_OPEN: std::cell::RefCell<Option<WeakEntity<Workspace>>> = Default::default(); }
+enum Seg { Md(String), Rich(&'static str, String) }
+/// Closed ```mermaid / ```html / ```svg blocks come out of the Markdown to be drawn as diagrams and previews.
+fn segments(text: &str) -> Vec<Seg> {
+    let mut out = vec![]; let mut md = String::new(); let mut lines = text.split_inclusive('\n').peekable();
+    while let Some(l) = lines.next() {
+        let tag = l.trim().strip_prefix("```").map(|x| x.trim().to_lowercase());
+        let kind = match tag.as_deref() { Some("mermaid") => Some("mermaid"), Some("html") => Some("html"), Some("svg") => Some("svg"), _ => None };
+        if let Some(k) = kind {
+            let mut code = String::new(); let mut closed = false; let mut taken = vec![];
+            for b in lines.by_ref() { if b.trim() == "```" { closed = true; break } code.push_str(b); taken.push(b); }
+            if closed && (k != "html" || code.contains('<')) { if !md.trim().is_empty() { out.push(Seg::Md(std::mem::take(&mut md))); } md.clear(); out.push(Seg::Rich(k, code)); }
+            else { md.push_str(l); for b in taken { md.push_str(b); } }
+            continue
+        }
+        md.push_str(l);
+    }
+    if !md.is_empty() { out.push(Seg::Md(md)); }
+    out
+}
+#[derive(Clone)]
+enum RichState { Pending, Image(std::sync::Arc<gpui_kit::Image>, String), Err(String) }
+thread_local! {
+    static RICH: std::cell::RefCell<HashMap<u64, RichState>> = Default::default();
+    static RICH_CODE: std::cell::RefCell<std::collections::HashSet<u64>> = Default::default();
+    pub static RICH_READY: std::cell::RefCell<Option<futures::channel::mpsc::UnboundedSender<()>>> = Default::default();
+    pub static DARK: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+fn h64(s: &str) -> u64 { use std::hash::{Hash, Hasher}; let mut h = std::collections::hash_map::DefaultHasher::new(); s.hash(&mut h); h.finish() }
+fn ready() { RICH_READY.with(|r| { if let Some(tx) = r.borrow().as_ref() { let _ = tx.unbounded_send(()); } }); }
+fn rich_state(kind: &'static str, code: &str) -> RichState {
+    let dark = DARK.with(|d| d.get()); let k = h64(&format!("{kind}{dark}{code}"));
+    if let Some(s) = RICH.with(|r| r.borrow().get(&k).cloned()) { return s }
+    RICH.with(|r| r.borrow_mut().insert(k, RichState::Pending));
+    let store = move |s: RichState| { RICH.with(|r| r.borrow_mut().insert(k, s)); ready(); };
+    match kind {
+        "svg" => store(RichState::Image(std::sync::Arc::new(gpui_kit::Image::from_bytes(gpui_kit::ImageFormat::Svg, code.as_bytes().to_vec())), code.to_string())),
+        "mermaid" => crate::ui::web::render_mermaid(code, dark, move |r| store(match r { Ok(svg) if !svg.is_empty() => RichState::Image(std::sync::Arc::new(gpui_kit::Image::from_bytes(gpui_kit::ImageFormat::Svg, svg.clone().into_bytes())), svg), Ok(_) => RichState::Err("empty diagram".into()), Err(e) => RichState::Err(e.lines().next().unwrap_or("").to_string()) })),
+        _ => crate::ui::web::snapshot_html(code, 900., 280., move |r| store(match r { Ok(png) => RichState::Image(std::sync::Arc::new(gpui_kit::Image::from_bytes(gpui_kit::ImageFormat::Png, png)), String::new()), Err(e) => RichState::Err(e) })),
+    }
+    RichState::Pending
+}
+/// A diagram / preview block (Rich.tsx Diagram and Preview): header with Open larger, Copy, Code; the picture.
+fn rich_block(t: &Theme, kind: &'static str, code: &str, id: &str) -> AnyElement {
+    let st = rich_state(kind, code); let k = h64(&format!("{kind}{code}"));
+    let show_code = RICH_CODE.with(|c| c.borrow().contains(&k));
+    let label = match kind { "mermaid" => "diagram", "html" => "html preview", _ => "svg preview" };
+    let page = |body: String| format!("<!doctype html><meta charset=utf-8><body style=\"margin:0;display:grid;place-items:center;min-height:100vh;background:{}\">{body}</body>", if kind == "html" { "#fff" } else if DARK.with(|d| d.get()) { "#14171c" } else { "#fff" });
+    let big_html = match (&st, kind) { (_, "html") => code.to_string(), (RichState::Image(_, svg), _) => page(svg.clone()), _ => String::new() };
+    let copy_text = match (&st, kind) { (RichState::Image(_, svg), "mermaid") => svg.clone(), _ => code.to_string() };
+    let btn = |id2: String, l: &str| div().id(SharedString::from(id2)).px(px(6.)).text_size(px(12.)).text_color(t.fa).hover(|s| s.text_color(t.tx)).child(l.to_string());
+    let title = label.to_string();
+    let head = div().flex().items_center().gap(px(6.)).px(px(10.)).py(px(4.)).border_b_1().border_color(t.bd).text_size(px(12.)).text_color(t.fa).child(label).child(div().flex_1())
+        .when(!big_html.is_empty(), |d| d.child(btn(format!("{id}-big"), "Open larger").on_click(move |_, _, _| crate::ui::web::open_window(&title, &big_html))))
+        .child(btn(format!("{id}-copy"), if kind == "mermaid" { "Copy SVG" } else { "Copy" }).on_click(move |_, _, cx| cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(copy_text.clone()))))
+        .child(btn(format!("{id}-code"), if show_code { "Hide code" } else { "Code" }).on_click(move |_, _, _| { RICH_CODE.with(|c| { let mut c = c.borrow_mut(); if !c.remove(&k) { c.insert(k); } }); ready(); }));
+    let body: AnyElement = match st {
+        RichState::Pending => div().p(px(10.)).text_size(px(12.5)).text_color(t.mu).child(if kind == "mermaid" { "Drawing diagram…" } else { "Drawing preview…" }).into_any_element(),
+        RichState::Image(img, _) => div().p(px(8.)).flex().justify_center().bg(if kind == "html" { gpui_kit::rgb(0xffffff).into() } else { gpui_kit::transparent_black() }).child(gpui_kit::img(gpui_kit::ImageSource::Image(img)).max_w_full().max_h(px(if kind == "html" { 280. } else { 420. }))).into_any_element(),
+        RichState::Err(e) => div().p(px(10.)).text_size(px(12.5)).text_color(t.red).child(format!("Could not draw this {}: {e}", if kind == "mermaid" { "diagram" } else { "preview" })).into_any_element(),
+    };
+    div().w_full().rounded(px(10.)).border_1().border_color(t.bd).bg(t.island2).overflow_hidden().flex().flex_col().child(head).child(body)
+        .when(show_code, |d| d.child(div().px(px(10.)).py(px(8.)).border_t_1().border_color(t.bd).font_family(MONO).text_size(px(12.5)).text_color(t.mu).child(code.to_string())))
+        .into_any_element()
+}
 pub fn markdown(id: ElementId, text: &str, t: &Theme, size: f32) -> AnyElement {
+    let segs = segments(text);
+    if segs.iter().any(|s| matches!(s, Seg::Rich(..))) {
+        let sid = format!("{id}");
+        return div().w_full().flex().flex_col().gap(px(10.)).children(segs.into_iter().enumerate().map(|(i, s)| match s {
+            Seg::Md(m) => markdown_plain(ElementId::Name(SharedString::from(format!("{sid}-{i}"))), &m, t, size),
+            Seg::Rich(k, code) => rich_block(t, k, &code, &format!("{sid}-{i}")),
+        })).into_any_element();
+    }
+    markdown_plain(id, text, t, size)
+}
+fn markdown_plain(id: ElementId, text: &str, t: &Theme, size: f32) -> AnyElement {
     let ws = MD_OPEN.with(|m| m.borrow().clone());
     div().relative().child(probe(format!("{id}"))).w_full().text_size(px(size)).line_height(px(size * 1.6)).text_color(t.ai_tx)
         .child(TextView::markdown(id, link_files(text)).selectable(true)
+            .image_source(|uri: &gpui_kit::SharedUri| { let u = uri.to_string(); if u.starts_with("http") || u.starts_with("data:") { gpui_kit::ImageSource::from(u) } else { match image_file(std::path::Path::new(u.trim_start_matches("file://"))).and_then(|d| image_of(&d)) { Some(i) => gpui_kit::ImageSource::Image(i), None => gpui_kit::ImageSource::from(u) } } })
             .on_link_click(move |url, _, window, cx| {
                 if let Some(f) = url.strip_prefix("tern-file:") { if let Some(w) = ws.as_ref() { let f = f.to_string(); let _ = w.update(cx, |w, cx| w.open_mention(&f, window, cx)); } }
                 else { cx.open_url(url); }
@@ -219,6 +295,8 @@ pub fn tool_card(t: &Theme, m: &Tool, c: &RowCtx, key: &str, cx: &mut App) -> Op
             else { div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().text_color(t.mu).child(m.summary.clone()).into_any_element() })
         .when(is_file && a.is_none(), |d| d.child(div().flex_1()))
         .when_some(a, |d, a| d.child(div().flex_none().text_size(px(12.)).text_color(t.fa).child(a.kind.clone())).child(div().flex_none().text_size(px(12.)).text_color(t.fa).child(format!("{} tokens · {} tool{}{}", fmt_k(a.tokens), a.tools, if a.tools == 1 { "" } else { "s" }, if a.ms > 0 { format!(" · {}", fmt_ms(a.ms)) } else { String::new() }))))
+        .when(a.is_none() && is_file && m.state == ToolState::Done && regex::Regex::new(r"(?i)\.(html?|svg|png|jpe?g|gif|webp|md|markdown)$").unwrap().is_match(&m.summary), |d| { let f = m.summary.clone(); let ws = c.ws.clone();
+            d.child(div().id(eid(&c.sid, c.idx, &format!("pv{key}"))).text_size(px(12.)).text_color(t.blue).hover(|s| s.underline()).child("Preview").on_click(move |_, _, cx| { cx.stop_propagation(); let root = ws.upgrade().and_then(|w| w.read(cx).project().map(|p| p.root.clone())).unwrap_or_default(); let full = if f.starts_with('/') { f.clone() } else { format!("{root}/{f}") }; crate::ui::web::preview_file(&full); })) })
         .when(a.is_none() && running, |d| d.child(elapsed(t, m.t0)))
         .when(a.is_none() && running && m.name == "Bash" && !m.id.is_empty() && !m.id.starts_with("sh-"), |d| { let (sid, id) = (c.sid.clone(), m.id.clone()); d.child(div().id(eid(&c.sid, c.idx, &format!("bg{key}"))).text_size(px(12.)).text_color(t.blue).hover(|s| s.underline()).child("Background").on_click(act(&c.ws, move |w, _, cx| w.background_tool(&sid, &id, cx)))) })
         .when(a.is_none() && !running && !dur.is_empty(), |d| d.child(div().flex_none().text_size(px(12.)).text_color(t.fa).child(dur.clone())))
