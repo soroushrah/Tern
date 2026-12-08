@@ -37,6 +37,7 @@ check("denying tells Claude no", (await stream.innerText()).includes("I did not 
 
 // question card
 await say("ask me something", 800);
+check("the question's raw tool call is not shown under its card (no repeat)", (await stream.locator(".tc", { hasText: "AskUserQuestion" }).count()) === 0);
 check("a question card with options (+ type something else)", (await stream.locator('[aria-label="Claude has a question"] .qopt[role=radio]').count()) === 2 && (await stream.locator('[aria-label="Claude has a question"] .qother').count()) === 1);
 await stream.locator(".qopt", { hasText: "Spaces" }).click(); await stream.locator('.card.ask button.primary').click(); await pg.waitForTimeout(500);
 check("the answer reaches Claude", (await stream.innerText()).includes("You chose Spaces."));

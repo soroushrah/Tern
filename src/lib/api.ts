@@ -93,7 +93,7 @@ function demoWrite(id: string, line: string): Promise<void> {
   const j = JSON.parse(line);
   if (j.type === "user") {
     const c = j.message.content; const t = typeof c === "string" ? c : c.filter((b: any) => b.type === "text").map((b: any) => b.text).join(" ");
-    if (demoCli.has(id) && t.trim().startsWith("/")) { demoEmit(id, { type: "tern", what: "slash", text: t }); return Promise.resolve(); } // like the real engine: the CLI handles it
+    if (demoCli.has(id) && t.trim().startsWith("/")) { demoEmit(id, { type: "tern", what: "slash", text: t }); demoEmit(id, { type: "tern", what: "terminal", why: t.split(" ")[0] + " runs in the CLI" }); return Promise.resolve(); } // like the real engine: the CLI shows it
     if (demoCli.has(id) && t.includes("cli dialog")) { // like an MCP server asking for input: the engine shows the CLI, then the CLI goes on
       demoEmit(id, { type: "tern", what: "busy" }); demoEmit(id, { type: "tern", what: "terminal", why: "An MCP server wants input" });
       setTimeout(() => demoEmit(id, { type: "tern", what: "terminal_done" }), 900);
@@ -161,7 +161,9 @@ function demoTurn(id: string, prompt: string) {
       usage: { input_tokens: 6, output_tokens: 412, cache_read_input_tokens: 18200, cache_creation_input_tokens: 940, output_tokens_details: { thinking_tokens: 96 } }, modelUsage: { "claude-sonnet-5-5": { contextWindow: 1000000 } } });
     if (!p.includes("decide")) at(120, () => emit({ type: "prompt_suggestion", suggestion: "Now add tests for the new code" }));
   });
-  const ask = (reqId: string, tool: string, input: object, then: (r: Record<string, any>) => void) => { demoAwait.set(reqId, then); emit({ type: "control_request", request_id: reqId, request: { subtype: "can_use_tool", tool_name: tool, input, tool_use_id: "tu-" + reqId, permission_suggestions: [{ type: "setMode", mode: "acceptEdits", destination: "session" }] } }); };
+  const ask = (reqId: string, tool: string, input: object, then: (r: Record<string, any>) => void) => { demoAwait.set(reqId, then);
+    if (tool === "AskUserQuestion" || tool === "ExitPlanMode") emit({ type: "assistant", message: { content: [{ type: "tool_use", id: "tu-" + reqId, name: tool, input }] } }); // the tool call itself, like the real CLI
+    emit({ type: "control_request", request_id: reqId, request: { subtype: "can_use_tool", tool_name: tool, input, tool_use_id: "tu-" + reqId, permission_suggestions: [{ type: "setMode", mode: "acceptEdits", destination: "session" }] } }); };
   const p = prompt.toLowerCase();
   at(60, () => emit({ type: "system", subtype: "init", session_id: "demo-" + id, model: "claude-sonnet-5-5", claude_code_version: "2.1.335", permissionMode: "acceptEdits", tools: new Array(69).fill("t"),
     mcp_servers: [{ name: "browser-use", status: "connected" }, { name: "drawio", status: "connected" }, { name: "pycharm", status: "failed" }], agents: ["Explore", "general-purpose", "Plan"], skills: ["pdf", "docx"], plugins: [{ name: "figma" }], slash_commands: ["review", "pdf"] }));

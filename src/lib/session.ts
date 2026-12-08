@@ -136,8 +136,8 @@ export function reduce(s: ConvoFields, ev: Ev, now = Date.now()): Partial<ConvoF
     }
     case "perm": {
       const base = { id: ev.requestId };
-      const m: Msg = ev.tool === "AskUserQuestion" ? { kind: "ask", ...base, input: ev.input, questions: ((ev.input.questions as any[]) ?? []).map((q) => ({ question: String(q.question), header: String(q.header ?? ""), options: (q.options ?? []).map((o: any) => ({ label: String(o.label), description: o.description })), multiSelect: !!q.multiSelect })), state: "pending" }
-        : ev.tool === "ExitPlanMode" ? { kind: "plan", ...base, plan: String(ev.input.plan ?? ""), state: "pending" }
+      const m: Msg = ev.tool === "AskUserQuestion" ? { kind: "ask", ...base, toolUseId: ev.toolUseId, input: ev.input, questions: ((ev.input.questions as any[]) ?? []).map((q) => ({ question: String(q.question), header: String(q.header ?? ""), options: (q.options ?? []).map((o: any) => ({ label: String(o.label), description: o.description })), multiSelect: !!q.multiSelect })), state: "pending" }
+        : ev.tool === "ExitPlanMode" ? { kind: "plan", ...base, toolUseId: ev.toolUseId, plan: String(ev.input.plan ?? ""), state: "pending" }
         : { kind: "perm", ...base, tool: ev.tool, input: ev.input, suggestions: ev.suggestions, state: "pending" };
       return { msgs: [...s.msgs, m], status: "waiting" };
     }

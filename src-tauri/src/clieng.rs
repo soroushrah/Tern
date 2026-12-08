@@ -184,6 +184,7 @@ impl Translator {
     fn moved_on(&mut self, out: &mut Vec<Value>) { if self.screen_open && self.waiting.is_empty() { self.screen_open = false; out.push(json!({"type": "tern", "what": "terminal_done"})); } }
     fn open_turn(&mut self, out: &mut Vec<Value>) {
         if self.turn.is_none() { self.turn = Some(Turn { t0: Some(Instant::now()), ..Default::default() }); out.push(json!({"type": "tern", "what": "busy"})); }
+        self.moved_on(out);
     }
     /// The result line `claude -p` prints at the end of a turn.
     pub fn close_turn(&mut self, interrupted: bool) -> Option<Value> {
@@ -240,6 +241,7 @@ impl Translator {
             }
             "system" if j["subtype"] == "compact_boundary" => {
                 let pre = j["compactMetadata"]["preTokens"].as_u64().or_else(|| j["compact_metadata"]["pre_tokens"].as_u64());
+                self.moved_on(&mut out);
                 out.push(json!({ "type": "system", "subtype": "compact_boundary", "compact_metadata": { "pre_tokens": pre } }));
             }
             "permission-mode" => if let Some(m) = j["permissionMode"].as_str() {
@@ -284,8 +286,10 @@ impl Translator {
             }
             "UserPromptSubmit" => {
                 let p = e["prompt"].as_str().unwrap_or("").trim().to_string();
-                let ours = sent.iter().position(|s| { let s = s.trim(); !s.is_empty() && (p == s || p.ends_with(s)) });
-                match ours { Some(i) => { sent.remove(i); } None => if !p.is_empty() { out.push(json!({"type": "tern", "what": "prompt", "text": p})); } }
+                let ours = sent.iter().position(|s| { let s = s.trim(); !s.is_empty() && (p == s || p.ends_with(s)) })
+                    // a /command we sent can arrive expanded (a skill or custom command): it is ours, not typed in the CLI
+                    .or_else(|| sent.iter().position(|s| s.starts_with('/')));
+                match ours { Some(i) => { sent.remove(i); } None => if !p.is_empty() && !p.starts_with('/') { out.push(json!({"type": "tern", "what": "prompt", "text": p})); } }
                 self.open_turn(&mut out);
             }
             "PreToolUse" => {
@@ -345,7 +349,7 @@ pub struct Eng {
     emit: Emit,
 }
 #[derive(Default)]
-struct Shared { sent: Vec<String>, mode: String, answered: Vec<String> }
+struct Shared { sent: Vec<String>, mode: String, answered: Vec<String>, screen_auto: bool }
 
 pub struct Start { pub id: String, pub cwd: String, pub claude: String, pub exe: String, pub session: Sess, pub home: String }
 
@@ -448,7 +452,14 @@ impl Eng {
         }
         let text = text.trim().to_string();
         if !text.is_empty() { self.shared.lock().unwrap().sent.push(text.clone()); }
-        if text.starts_with('/') { (self.emit)(json!({"type": "tern", "what": "slash", "text": text})); }
+        if text.starts_with('/') {
+            // Tern does not know what each CLI command shows (menus, settings, lists, plugins add their own):
+            // show the real CLI for it; it closes by itself if the command turns into work for Claude
+            let name = text.split_whitespace().next().unwrap_or("").to_string();
+            self.shared.lock().unwrap().screen_auto = true;
+            (self.emit)(json!({"type": "tern", "what": "slash", "text": text}));
+            (self.emit)(json!({"type": "tern", "what": "terminal", "why": format!("{name} runs in the CLI")}));
+        }
         let w = self.writer.clone();
         std::thread::spawn(move || {
             let mut w = w.lock().unwrap();
@@ -506,7 +517,7 @@ fn follow(dir: PathBuf, log: Option<PathBuf>, mode: String, emit: Emit, stop: Ar
     let mut last_sub_scan = Instant::now() - Duration::from_secs(5);
     let send = |v: Vec<Value>| for x in v { emit(x) };
     while !stop.load(Ordering::SeqCst) {
-        for id in std::mem::take(&mut shared.lock().unwrap().answered) { tr.answered(&id); }
+        { let mut sh = shared.lock().unwrap(); for id in std::mem::take(&mut sh.answered) { tr.answered(&id); } if std::mem::take(&mut sh.screen_auto) { tr.screen_open = true; } }
         // status line
         if let Ok(m) = fs::metadata(dir.join("status.json")).and_then(|m| m.modified()) {
             if Some(m) != status_mtime { status_mtime = Some(m); if let Ok(v) = fs::read_to_string(dir.join("status.json")).map(|t| serde_json::from_str::<Value>(&t).unwrap_or(Value::Null)) { if v.is_object() { send(tr.status(v)); } } }
@@ -673,6 +684,17 @@ mod tests {
         let o = t.log_line(&line(json!({"type": "assistant", "message": {"id": "m9", "content": [{"type": "text", "text": "ok"}]}})));
         assert!(o.iter().any(|v| v["what"] == "terminal_done"));
         assert!(!t.log_line(&line(json!({"type": "assistant", "message": {"id": "m10", "content": []}}))).iter().any(|v| v["what"] == "terminal_done"), "only once");
+    }
+
+    #[test]
+    fn a_screen_opened_for_a_command_closes_when_the_command_becomes_work() {
+        let mut t = Translator { screen_open: true, ..Default::default() };
+        let mut sent = vec!["/my-skill".to_string()];
+        let (o, _) = t.hook(&json!({"hook_event_name": "UserPromptSubmit", "prompt": "expanded skill prompt"}), &mut sent);
+        assert!(o.iter().any(|v| v["what"] == "terminal_done"), "a skill or custom command started a turn: back to the chat");
+        assert!(!o.iter().any(|v| v["what"] == "prompt") && sent.is_empty(), "the expanded command is not shown again as a message typed in the CLI");
+        let mut t = Translator { screen_open: true, ..Default::default() };
+        assert!(t.log_line(&line(json!({"type": "system", "subtype": "compact_boundary", "compactMetadata": {"preTokens": 1}}))).iter().any(|v| v["what"] == "terminal_done"), "/compact finished");
     }
 
     #[test]

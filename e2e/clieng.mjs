@@ -31,6 +31,11 @@ check("the CLI screen covers the whole chat, input box included (purely the CLI)
 check("…not Tern's own MCP screen", (await pg.locator('.pane.focus [aria-label="Claude Code MCP"], .pane.focus .screen').count()) === 0);
 check("…and the chat is not left 'working'", (await pg.locator('.pane.focus [aria-label="Stop"]').count()) === 0);
 
+// any command Tern does not handle itself runs in the CLI, which shows whatever it shows
+await drawer.locator('[aria-label="Close CLI screen"]').click(); await pg.waitForTimeout(200);
+await say("/auto-mode-setup", 600);
+check("an interactive CLI command (/auto-mode-setup) shows the real CLI for its options", await drawer.isVisible() && (await drawer.innerText()).includes("/auto-mode-setup runs in the CLI"));
+
 // typing in the real CLI shows in the chat too
 const u1 = await stream.locator(".user").count();
 await drawer.locator(".xterm").click(); await pg.keyboard.type("typed in the cli"); await pg.keyboard.press("Enter"); await pg.waitForTimeout(2600);

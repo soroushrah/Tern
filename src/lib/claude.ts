@@ -20,8 +20,8 @@ export type Msg =
   | { kind: "error"; text: string }
   | { kind: "notice"; text: string }
   | { kind: "perm"; id: string; tool: string; input: Record<string, unknown>; suggestions?: unknown[]; state: "pending" | "allowed" | "denied"; note?: string }
-  | { kind: "ask"; id: string; input: Record<string, unknown>; questions: Question[]; state: "pending" | "answered"; answers?: Record<string, string> }
-  | { kind: "plan"; id: string; plan: string; state: "pending" | "approved" | "rejected"; feedback?: string }
+  | { kind: "ask"; id: string; toolUseId?: string; input: Record<string, unknown>; questions: Question[]; state: "pending" | "answered"; answers?: Record<string, string> }
+  | { kind: "plan"; id: string; toolUseId?: string; plan: string; state: "pending" | "approved" | "rejected"; feedback?: string }
   | { kind: "turn"; ms: number; cost: number; usage: Usage; turns: number; model?: string }
   | { kind: "checkpoint"; before: string; after: string; files: { path: string; code: string }[]; restored?: boolean; safety?: string };
 

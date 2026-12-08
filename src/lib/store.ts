@@ -16,7 +16,7 @@ export interface Session extends ConvoFields {
   id: string; title: string; unread: boolean; mode: string; wt?: Worktree; cwd?: string;
   modelPref?: string; effort?: string; addDirs?: string[]; color?: string; queue?: string[]; fork?: boolean; restart?: boolean;
   /** "cli": the real interactive claude runs hidden behind this chat (see clieng.rs); otherwise `claude -p` (stream). */
-  engine?: "cli"; /** the real CLI screen is showing: "auto" = the engine opened it for a dialog of the CLI's own (closes when the CLI goes on), "manual" = you opened it */ cliTerm?: "auto" | "manual";
+  engine?: "cli"; /** the real CLI screen is showing: "auto" = the engine opened it for a dialog of the CLI's own (closes when the CLI goes on), "manual" = you opened it */ cliTerm?: "auto" | "manual"; /** why the engine opened it */ cliWhy?: string;
 }
 export interface Worktree { path: string; branch: string; base: string; baseSha: string; merged?: boolean }
 /** Claude pane layouts: one, two side by side, two stacked, three (two on top, one below), four (2×2). */
@@ -788,7 +788,7 @@ export async function wireClaude() {
       }
       if (ev.t === "tern" && ev.what === "mode" && ev.mode) mapSession(e.id, () => ({ mode: ev.mode! }));
       if (ev.t === "tern" && ev.what === "terminal_done") mapSession(e.id, (x) => (x.cliTerm === "auto" ? { cliTerm: undefined } : {}));
-      if (ev.t === "tern" && ev.what === "terminal") { mapSession(e.id, (x) => ({ cliTerm: x.cliTerm ?? "auto" })); if (typeof document !== "undefined" && !document.hasFocus()) void api.notify("Claude needs you in the CLI", `${proj.name}: ${ev.text ?? "a dialog is open"}`); }
+      if (ev.t === "tern" && ev.what === "terminal") { mapSession(e.id, (x) => ({ cliTerm: x.cliTerm ?? "auto", cliWhy: ev.text })); if (typeof document !== "undefined" && !document.hasFocus()) void api.notify("Claude needs you in the CLI", `${proj.name}: ${ev.text ?? "a dialog is open"}`); }
       if (ev.t === "perm" && typeof document !== "undefined" && !document.hasFocus()) void api.notify("Claude needs your answer", `${proj.name}: ${ev.tool === "AskUserQuestion" ? "a question" : ev.tool === "ExitPlanMode" ? "a plan to approve" : "permission for " + ev.tool}`);
       if (ev.t === "result") onTurnEnd(e.id, ev.error);
     }

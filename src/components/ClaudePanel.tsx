@@ -7,7 +7,7 @@ import { make as makeTerm, writers as termWriters } from "../lib/terms";
 /** Screens that read Claude's -p control channel: with the CLI engine the CLI's own version opens in the drawer instead. */
 const CLI_OWN_SCREENS = new Set<string>(["mcp", "usage", "context", "status", "side", "workspace", "ultra", "remote", "chrome", "skills", "rewind"]);
 /** The real CLI behind a CLI-engine session: its own dialogs, menus and start screens, with the keyboard. */
-function CliDrawer({ sid, why, onClose }: { sid: string; why: boolean; onClose: () => void }) {
+function CliDrawer({ sid, why, onClose }: { sid: string; why: string | null; onClose: () => void }) {
   const host = useRef<HTMLDivElement>(null);
   useEffect(() => {
     const id = "clie:" + sid; termWriters.set(id, (d) => { void api.clieKeys(sid, d); });
@@ -18,7 +18,7 @@ function CliDrawer({ sid, why, onClose }: { sid: string; why: boolean; onClose: 
     return () => ro.disconnect();
   }, [sid]);
   return <div className="clidrawer" aria-label="CLI screen">
-    <div className="clidhead"><Icon n="term" s={13} /><b>Claude CLI</b><span className="mu">{why ? "it is asking something the chat cannot show — answer here; this closes by itself when it goes on" : "the real CLI behind this chat"}</span><span className="spacer" /><button className="chip" aria-label="Close CLI screen" onClick={onClose}>Back to chat</button></div>
+    <div className="clidhead"><Icon n="term" s={13} /><b>Claude CLI</b><span className="mu">{why !== null ? `${why || "It is asking something the chat cannot show"} — answer here; this closes by itself when Claude goes on` : "the real CLI behind this chat"}</span><span className="spacer" /><button className="chip" aria-label="Close CLI screen" onClick={onClose}>Back to chat</button></div>
     <div className="clidterm" ref={host} />
   </div>;
 }
@@ -325,7 +325,7 @@ function SessionPane({ p, s, index, multi, focused }: { p: Project; s?: Session;
     if (name === "diff") { setText(""); setCenter("review"); return; }
     if (name === "expand") { setText(""); setExpandAll(!expandAll); return; }
     if (name === "clear" || name === "new") { setText(""); newSession(); return; }
-    if (s?.engine === "cli" && CLI_OWN_SCREENS.has(SCREEN_CMDS[name] ?? "")) { setText(""); send(`/${name}${rest ? " " + rest : ""}`); useStore.getState().showCliTerm(s.id, true); return; }
+    if (s?.engine === "cli" && CLI_OWN_SCREENS.has(SCREEN_CMDS[name] ?? "")) { setText(""); send(`/${name}${rest ? " " + rest : ""}`); return; } // the CLI shows its own (the engine opens its screen)
     if (SCREEN_CMDS[name] && !cmds.some((c) => c.name === name && c.source !== "built-in")) { setText(""); if (!s) newSession(); setScreen(SCREEN_CMDS[name]); return; }
     if (TERMINAL_ONLY.has(name) && !cmds.some((c) => c.name === name)) { flash(`/${name} is an interactive Claude Code command — run it in the terminal`); return; }
     send(`/${name}${rest ? " " + rest : ""}`); setText("");
@@ -412,7 +412,9 @@ function SessionPane({ p, s, index, multi, focused }: { p: Project; s?: Session;
       case "user": return <div key={i} className="user"><button className="uedit" aria-label="Edit and resend" title="Put this message back in the box to change it" onClick={() => { setText(m.text); setFind(null); }}>Edit</button><button className="uedit urew" aria-label="Rewind to here" title="Go back to just before this message (conversation, optionally files)" onClick={() => setScreen("rewind")}>Rewind</button>{m.images?.map((u, k) => <img key={k} className="uimg" src={u} alt="attached" />)}{m.text}</div>;
       case "text": return <Rich key={i} text={m.text} streaming={m.streaming} />;
       case "thinking": return settings.showThinking || !m.streaming ? <Thinking key={i} m={m} live={live && settings.showThinking} /> : null;
-      case "tool": return <ToolCard key={m.id || i} m={m} live={live} showThinking={settings.showThinking} />;
+      case "tool": // a question or plan already has its own card: the raw tool call would only repeat it
+        if ((m.name === "AskUserQuestion" || m.name === "ExitPlanMode") && s.msgs.some((x) => (x.kind === "ask" || x.kind === "plan") && x.toolUseId === m.id)) return null;
+        return <ToolCard key={m.id || i} m={m} live={live} showThinking={settings.showThinking} />;
       case "perm": return <PermCard key={m.id} m={m} onAnswer={(d) => answerCard(s.id, m.id, { decision: d })} />;
       case "ask": return <AskCard key={m.id} m={m} onAnswer={(answers) => answerCard(s.id, m.id, { answers })} />;
       case "plan": return <PlanCard key={m.id} m={m} onAnswer={(d, note) => answerCard(s.id, m.id, { decision: d, note })} />;
@@ -426,7 +428,7 @@ function SessionPane({ p, s, index, multi, focused }: { p: Project; s?: Session;
     <SidCtx.Provider value={s?.id ?? ""}><OpenAgent.Provider value={setAgentId}><ExpandAll.Provider value={expandAll || !!find}>
     <div className={"pane" + (focused ? " focus" : "") + (multi ? " multi" : "")} data-pane={index} onMouseDown={marginDrag} onMouseDownCapture={() => { if (s && !focused) setSession(s.id); }}
       onKeyDownCapture={(e) => { if (e.ctrlKey && !e.metaKey && !e.altKey && e.key.toLowerCase() === "c" && (s?.status === "working" || s?.status === "waiting")) { e.preventDefault(); e.stopPropagation(); stop(); } }}>
-      {s?.engine === "cli" && s.cliTerm && <CliDrawer sid={s.id} why={s.cliTerm === "auto"} onClose={() => { useStore.getState().showCliTerm(s.id, false); setTimeout(() => taRef.current?.focus(), 0); }} />}
+      {s?.engine === "cli" && s.cliTerm && <CliDrawer sid={s.id} why={s.cliTerm === "auto" ? s.cliWhy ?? "" : null} onClose={() => { useStore.getState().showCliTerm(s.id, false); setTimeout(() => taRef.current?.focus(), 0); }} />}
       {multi || s?.wt ? <PaneHeader s={s} index={index} multi={multi} onReview={() => s?.wt && setDiff({ title: `${s.wt.branch} → ${s.wt.base}`, a: s.wt.baseSha, files: [] })} /> : null}
       {agentOpen && s && <AgentView m={agentOpen} all={agents} onOpen={setAgentId} onClose={() => setAgentId(null)} live={s.status === "working"} />}
       {taskOpen && s && <TaskView sid={s.id} task={s.tasks?.find((t) => t.id === taskOpen)} id={taskOpen} onClose={() => setTaskOpen(null)} />}
