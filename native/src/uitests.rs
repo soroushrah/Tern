@@ -274,3 +274,25 @@ fn clicking_a_file_name_in_a_reply_opens_it(cx: &mut TestAppContext) {
     let active = cx.read(|cx| ws.read(cx).project().unwrap().active.clone()).unwrap_or_default();
     assert!(active.ends_with("/a.py"), "opened: {active:?}");
 }
+
+#[gpui_kit::test]
+fn panel_edges_resize_and_panes_swap_by_dragging(cx: &mut TestAppContext) {
+    let mut st = state(json!([{"kind":"user","text":"one"}]), json!({}));
+    st["projects"][0]["sessions"].as_array_mut().unwrap().push(json!({"id": "s2", "title": "Second", "mode": "acceptEdits", "msgs": [], "status": "idle", "usage": {"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"thinking":0}, "cost": 0.0, "turns": 0}));
+    st["projects"][0]["split"] = json!("2c"); st["projects"][0]["panes"] = json!(["s", "s2"]);
+    let a = std::env::temp_dir().join("tern-uitest-proj/a.py").to_string_lossy().to_string();
+    st["projects"][0]["tabs"] = json!([{"path": a}]); st["projects"][0]["active"] = json!(a);
+    let (h, ws) = open(cx, st);
+    frame(cx, h); frame(cx, h);
+    let pr = |k: &str| crate::ui::kit::PROBES.with(|p| p.borrow().get(k).copied()).unwrap_or_else(|| panic!("{k} not drawn"));
+    let before = cx.read(|cx| ws.read(cx).saved.layout.claude);
+    let r = pr("rz-claude"); let c = point(r.origin.x + px(4.), r.origin.y + px(100.));
+    cx.update_window(h, |_, window, cx| window.drag(c, point(c.x - px(110.), c.y), cx)).unwrap(); cx.run_until_parked();
+    let after = cx.read(|cx| ws.read(cx).saved.layout.claude);
+    assert!((after - before - 100.).abs() < 2., "the Claude panel grew by the drag (zoom 1.1): {before} → {after}");
+    // drag the first pane's grip onto the second pane
+    let g = pr("grip-s"); let to = pr("grip-s2");
+    let from = point(g.origin.x + g.size.width / 2., g.origin.y + g.size.height / 2.);
+    cx.update_window(h, |_, window, cx| window.drag(from, point(to.origin.x + px(200.), to.origin.y + px(200.)), cx)).unwrap(); cx.run_until_parked();
+    assert_eq!(cx.read(|cx| ws.read(cx).project().unwrap().panes.clone()), vec!["s2".to_string(), "s".to_string()]);
+}

@@ -50,6 +50,15 @@ const MODE_ORDER: [&str; 5] = ["manual", "acceptEdits", "auto", "plan", "bypassP
 pub fn mode_label(m: &str) -> &'static str { match m { "manual" | "default" => "Ask every time", "acceptEdits" => "Auto-edit", "auto" => "Auto (Claude decides)", "plan" => "Plan", "bypassPermissions" => "Skip permissions", _ => "Auto-edit" } }
 fn status_color(t: &Theme, s: Status) -> Hsla { match s { Status::Working => t.clay, Status::Waiting => t.amber, Status::Done => t.green, Status::Error => t.red, Status::Idle => t.fa } }
 
+/// A pane being dragged by its grip (drop it on another pane to swap them).
+#[derive(Clone)]
+pub struct PaneDrag { pub from: usize, pub title: String }
+pub struct DragGhost { title: String, t: Theme }
+impl gpui_kit::Render for DragGhost {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let t = self.t; div().px(px(10.)).py(px(5.)).rounded(px(8.)).bg(t.island2).border_1().border_color(t.clay).text_color(t.tx).text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).shadow_lg().child(self.title.clone())
+    }
+}
 #[derive(Clone)]
 pub enum Row { Msg(usize), Activity, BgAgents }
 
@@ -587,7 +596,10 @@ impl Workspace {
         let dock = self.dock(t, p, &s, multi, focused, window, cx);
         let ov = self.overlays(t, p, &s, window, cx);
         let sid3 = sid.clone(); let sid4 = sid.clone();
-        div().id(SharedString::from(format!("pane-{sid}"))).key_context("Pane").relative().flex_1().min_w_0().min_h_0().flex().flex_col().rounded(px(14.))
+        let pane_ix = index; let tdrop = *t;
+        div().id(SharedString::from(format!("pane-{sid}"))).key_context("Pane")
+            .when(multi, |d| d.drag_over::<PaneDrag>(move |st, dr: &PaneDrag, _, _| if dr.from != pane_ix { st.border_color(tdrop.clay).bg(tdrop.clay.opacity(0.06)) } else { st })
+                .on_drop(cx.listener(move |w, dr: &PaneDrag, _, cx| { if dr.from != pane_ix { w.swap_panes(dr.from, pane_ix, cx); } }))).relative().flex_1().min_w_0().min_h_0().flex().flex_col().rounded(px(14.))
             .when(multi, |d| d.bg(t.island2).border_1().border_color(if focused { t.clay.opacity(0.55) } else { t.bd }).overflow_hidden().when(!focused, |d| d.opacity(0.93)))
             .on_mouse_down(gpui_kit::MouseButton::Left, cx.listener(move |w, _, _, cx| { if w.project().and_then(|p| p.active_session.clone()).as_deref() != Some(sid3.as_str()) { w.set_session(&sid3, cx); } }))
             .on_mouse_up(gpui_kit::MouseButton::Left, cx.listener(|w, _, window, cx| { // copy on select, like the CLI
@@ -607,8 +619,8 @@ impl Workspace {
     fn pane_header(&self, t: &Theme, s: &Session, index: usize, multi: bool, cx: &mut Context<Self>) -> AnyElement {
         let busy = is_busy(s); let (sid, sid2, sid3) = (s.id.clone(), s.id.clone(), s.id.clone()); let n = index;
         div().h(px(34.)).flex_none().flex().items_center().gap(px(8.)).pl(px(10.)).pr(px(8.)).border_b_1().border_color(t.bd)
-            .when(multi, |d| d.child(div().id(SharedString::from(format!("grip-{}", s.id))).text_color(t.fa).text_size(px(15.)).px(px(3.)).rounded(px(5.)).hover(|s| s.bg(t.hover)).child("⠿")
-                .on_click(cx.listener(move |w, _, _, cx| { let next = (n + 1) % w.project().map(|p| pane_ids(p).len()).unwrap_or(1).max(1); w.swap_panes(n, next, cx); }))))
+            .when(multi, |d| { let (title, tt) = (s.title.clone(), *t); d.child(div().id(SharedString::from(format!("grip-{}", s.id))).relative().child(probe(format!("grip-{}", s.id))).cursor_grab().text_color(t.fa).text_size(px(15.)).px(px(3.)).rounded(px(5.)).hover(|s| s.bg(t.hover).text_color(t.tx)).child("⠿")
+                .on_drag(PaneDrag { from: n, title }, move |d, _, _, cx| cx.new(|_| DragGhost { title: d.title.clone(), t: tt }))) })
             .child(if busy { pulse(status_color(t, s.convo.status)).into_any_element() } else { sdot(status_color(t, s.convo.status)).into_any_element() })
             .child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(s.title.clone()))
             .when_some(s.wt.clone(), |d, wt| d.child(div().px(px(8.)).py(px(2.)).rounded(px(999.)).font_family(MONO).text_size(px(12.)).text_color(if wt.merged { t.mu } else { t.green }).border_1().border_color(if wt.merged { t.bd2 } else { t.green.opacity(0.35) }).bg(if wt.merged { gpui_kit::transparent_black() } else { t.green.opacity(0.14) }).child(format!("⎇ {}", wt.branch))))

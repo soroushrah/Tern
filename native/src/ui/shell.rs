@@ -42,6 +42,8 @@ pub struct Workspace {
     pub overlay: Option<crate::ui::overlays::Overlay>,
     pub retheme: bool,
     pub last_shift: u64,
+    /// a panel edge being dragged: (which, mouse start, size start)
+    pub resizing: Option<(&'static str, f32, f32)>,
 }
 
 impl Workspace {
@@ -102,7 +104,7 @@ impl Workspace {
         let mut w = Workspace { saved, show_claude, show_term: false, center: Center::Editor, toast: None, tree: TreeState::default(), editors: Editors::default(),
             engines: std::sync::Arc::new(crate::core::engine::Engines::default()), tx, chat: Default::default(), panes_ui: Default::default(), mode_gen: Default::default(), window_active: true,
             slash_cache: Default::default(), review: None, review_ui: None, review_nonce: 0, confirm_bypass: false, confirm_bypass_for: None, cli_surfaces: Default::default(), focus_later: None,
-            terms: vec![], active_term: None, term_tx, reload_pending: false, overlay: None, retheme: false, last_shift: 0 };
+            terms: vec![], active_term: None, term_tx, reload_pending: false, overlay: None, retheme: false, last_shift: 0, resizing: None };
         w.refresh_project();
         w
     }
@@ -195,7 +197,7 @@ impl Workspace {
     fn rail(&self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let btn = |id: &'static str, on: bool| div().id(id).size(px(36.)).rounded(px(10.)).flex().items_center().justify_center().when(on, |d| d.bg(t.island2));
         let tree_on = self.saved.show_tree; let rev_on = self.center == Center::Review;
-        div().w(px(44.)).flex_none().flex().flex_col().gap(px(4.)).items_center().pt(px(6.))
+        div().w(px(44.)).mr(px(8.)).flex_none().flex().flex_col().gap(px(4.)).items_center().pt(px(6.))
             .child(btn("rail-project", tree_on).child(icon("folder", 18., if tree_on { t.blue } else { t.mu })).on_click(cx.listener(|w, _, _, cx| { w.saved.show_tree = !w.saved.show_tree; w.persist(); cx.notify(); })))
             .child(btn("rail-review", rev_on).child(icon("diff", 18., if rev_on { t.blue } else { t.mu })).on_click(cx.listener(|w, _, _, cx| { w.center = if w.center == Center::Review { Center::Editor } else { Center::Review }; cx.notify(); })))
             .child(btn("rail-claude", self.show_claude).child(claude_mark(20., (!self.show_claude).then_some(t.mu))).on_click(cx.listener(|w, _, _, cx| { w.show_claude = !w.show_claude; cx.notify(); })))
@@ -257,6 +259,26 @@ impl Workspace {
         a.into_any_element()
     }
 
+    /// .resizer: an 8px edge between panels; drag it to resize (sizes are saved like today's layout).
+    fn resizer(&self, t: &Theme, which: &'static str, x: bool, cx: &mut Context<Self>) -> AnyElement {
+        let on = self.resizing.is_some_and(|r| r.0 == which); let col = t.bd2;
+        div().id(SharedString::from(format!("rz-{which}"))).relative().child(probe(format!("rz-{which}"))).flex_none().when(x, |d| d.w(px(8.)).h_full().cursor_col_resize()).when(!x, |d| d.h(px(8.)).w_full().cursor_row_resize())
+            .flex().items_center().justify_center().group(SharedString::from(format!("rz-{which}")))
+            .child(div().rounded(px(2.)).when(x, |d| d.w(px(2.)).h(px(40.))).when(!x, |d| d.h(px(2.)).w(px(40.))).when(on, |d| d.bg(col)).group_hover(SharedString::from(format!("rz-{which}")), move |s| s.bg(col)))
+            .on_mouse_down(gpui_kit::MouseButton::Left, cx.listener(move |w, e: &gpui_kit::MouseDownEvent, _, cx| {
+                let l = &w.saved.layout; let size = match which { "tree" => l.tree, "claude" => l.claude, "term" => l.term, _ => l.claude_h };
+                w.resizing = Some((which, if x { f32::from(e.position.x) } else { f32::from(e.position.y) }, size)); cx.stop_propagation(); cx.notify(); }))
+            .into_any_element()
+    }
+    fn drag_resize(&mut self, pos: gpui_kit::Point<gpui_kit::Pixels>, cx: &mut Context<Self>) {
+        let Some((which, start, size)) = self.resizing else { return };
+        let z = crate::ui::kit::zoom();
+        let x = matches!(which, "tree" | "claude"); let p = if x { f32::from(pos.x) } else { f32::from(pos.y) };
+        let d = (p - start) / z;
+        let l = &mut self.saved.layout;
+        match which { "tree" => l.tree = (size + d).clamp(160., 600.), "claude" => l.claude = (size - d).clamp(300., 1400.), "term" => l.term = (size - d).clamp(100., 900.), _ => l.claude_h = (size - d).clamp(160., 1000.) }
+        cx.notify();
+    }
     fn pick_folder(&mut self, cx: &mut Context<Self>) {
         let rx = cx.prompt_for_paths(gpui_kit::PathPromptOptions { files: false, directories: true, multiple: false, prompt: Some("Open".into()) });
         cx.spawn(async move |w, cx| {
@@ -303,22 +325,24 @@ impl Render for Workspace {
                 let center_el = if self.center == Center::Review { self.review_view(&t, window, cx) } else { self.editor_area(&t, &p, cx) };
                 let term = if self.show_term { Some(self.terminal_panel(&t, window, cx)) } else { None };
                 let claude_w = self.saved.layout.claude; let claude_h = self.saved.layout.claude_h; let term_h = self.saved.layout.term;
-                let mut col = div().flex_1().flex().flex_col().gap(px(8.)).min_w_0().min_h_0();
+                let mut col = div().flex_1().flex().flex_col().min_w_0().min_h_0();
                 if !max { col = col.child(div().flex_1().min_h_0().flex().child(center_el)); }
-                if let (Some(c), false) = (claude.as_ref().map(|_| ()), side) { let _ = c; }
                 let (claude_side, claude_bottom) = match claude { Some(c) if side => (Some(c), None), Some(c) => (None, Some(c)), None => (None, None) };
-                if let Some(c) = claude_bottom { col = col.child(div().h(px(claude_h)).flex_none().flex().child(c)); }
-                if let Some(tm) = term { col = col.child(div().h(px(term_h)).flex_none().flex().child(tm)); }
-                div().flex_1().flex().gap(px(8.)).px(px(8.)).min_h_0()
+                if let Some(c) = claude_bottom { col = col.when(!max, |d| d.child(self.resizer(&t, "claudeH", false, cx))).child(div().h(px(claude_h)).flex_none().flex().child(c)); }
+                if let Some(tm) = term { col = col.child(self.resizer(&t, "term", false, cx)).child(div().h(px(term_h)).flex_none().flex().child(tm)); }
+                let tree_on = self.saved.show_tree && self.center != Center::Review && !max;
+                div().flex_1().flex().px(px(8.)).min_h_0()
                     .child(self.rail(&t, cx))
-                    .when(self.saved.show_tree && self.center != Center::Review && !max, |d| d.child(self.tree_panel(&t, &p, cx)))
+                    .when(tree_on, |d| d.child(self.tree_panel(&t, &p, cx)).child(self.resizer(&t, "tree", true, cx)))
                     .when(!max || self.show_term, |d| d.child(col))
-                    .when_some(claude_side, |d, c| d.child(if max { div().flex_1().min_w_0().flex().child(c) } else { div().w(px(claude_w)).flex_none().flex().child(c) }))
+                    .when_some(claude_side, |d, c| d.when(!max, |d| d.child(self.resizer(&t, "claude", true, cx))).child(if max { div().flex_1().min_w_0().flex().child(c) } else { div().w(px(claude_w)).flex_none().flex().child(c) }))
                     .into_any_element()
             }
         };
         let ov = self.overlay_view(&t, window, cx);
-        div().size_full().relative().flex().flex_col().bg(t.bg).on_action(cx.listener(|w, _: &Save, _, cx| w.save_active(cx))).text_color(t.tx).font_family(SANS).text_size(px(14.))
+        div().size_full().relative().flex().flex_col().bg(t.bg)
+            .on_mouse_move(cx.listener(|w, e: &gpui_kit::MouseMoveEvent, _, cx| { if w.resizing.is_some() { if e.pressed_button == Some(gpui_kit::MouseButton::Left) { w.drag_resize(e.position, cx); } else { w.resizing = None; w.persist(); cx.notify(); } } }))
+            .on_mouse_up(gpui_kit::MouseButton::Left, cx.listener(|w, _, _, cx| { if w.resizing.take().is_some() { w.persist(); cx.notify(); } })).on_action(cx.listener(|w, _: &Save, _, cx| w.save_active(cx))).text_color(t.tx).font_family(SANS).text_size(px(14.))
             .on_drop(cx.listener(|w, p: &gpui_kit::ExternalPaths, _, cx| { let v: Vec<_> = p.paths().to_vec(); w.drop_paths(&v, cx); }))
             .on_action(cx.listener(|w, _: &crate::ui::overlays::ToggleClaude, _, cx| { w.show_claude = !w.show_claude; cx.notify(); }))
             .on_action(cx.listener(|w, _: &crate::ui::overlays::ToggleTerm, _, cx| { w.show_term = !w.show_term; cx.notify(); }))
