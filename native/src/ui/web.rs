@@ -25,7 +25,7 @@ const MERMAID_GZ: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/mermaid.js.g
 fn mtm() -> Option<MainThreadMarker> { MainThreadMarker::new() }
 fn rect(w: f64, h: f64) -> NSRect { NSRect::new(NSPoint::new(0., 0.), NSSize::new(w, h)) }
 fn webview(mtm: MainThreadMarker, w: f64, h: f64) -> Retained<WKWebView> {
-    unsafe { let cfg = WKWebViewConfiguration::new(mtm); WKWebView::initWithFrame_configuration(WKWebView::alloc(mtm), rect(w, h), &cfg) }
+    unsafe { let cfg = WKWebViewConfiguration::new(mtm); cfg.setWebsiteDataStore(&objc2_web_kit::WKWebsiteDataStore::nonPersistentDataStore(mtm)); WKWebView::initWithFrame_configuration(WKWebView::alloc(mtm), rect(w, h), &cfg) }
 }
 
 /// A live page in its own window (HTML / SVG / a diagram larger). Closing the window frees it.

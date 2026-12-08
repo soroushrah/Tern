@@ -1,23 +1,24 @@
 #!/bin/sh
-# Builds the native Tern and packages it: installer/Tern-Native-<version>.pkg → /Applications/Tern Native.app
-# It installs next to today's Tern (its own bundle id), so both can be used while comparing.
+# Builds Tern and packages it: installer/Tern-<version>.pkg → /Applications/Tern.app
+# It replaces the old web-view Tern (same bundle id). Sessions and settings are imported from the old
+# app's WebKit storage on first launch; that storage is left untouched.
 set -e
 cd "$(dirname "$0")/.."
 export PATH="$HOME/.rustup/toolchains/stable-aarch64-apple-darwin/bin:$HOME/.cargo/bin:$PATH"
 VERSION=$(grep '^version' Cargo.toml | head -1 | cut -d'"' -f2)
 [ "$1" = "--no-build" ] || cargo build --release
-APP="target/release/Tern Native.app"
+APP="target/release/Tern.app"
 rm -rf "$APP"; mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-cp target/release/tern-native "$APP/Contents/MacOS/tern-native"
+cp target/release/tern-native "$APP/Contents/MacOS/Tern"
 cp ../src-tauri/icons/icon.icns "$APP/Contents/Resources/Tern.icns"
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
-  <key>CFBundleName</key><string>Tern Native</string>
-  <key>CFBundleDisplayName</key><string>Tern Native</string>
-  <key>CFBundleIdentifier</key><string>dev.tern.native</string>
-  <key>CFBundleExecutable</key><string>tern-native</string>
+  <key>CFBundleName</key><string>Tern</string>
+  <key>CFBundleDisplayName</key><string>Tern</string>
+  <key>CFBundleIdentifier</key><string>dev.tern.ide</string>
+  <key>CFBundleExecutable</key><string>Tern</string>
   <key>CFBundleIconFile</key><string>Tern</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>$VERSION</string>
@@ -33,15 +34,23 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 PLIST
 codesign --force --deep -s - "$APP" >/dev/null 2>&1 || true
 OUT="installer"; STAGE="$OUT/.stage"; rm -rf "$STAGE"; mkdir -p "$STAGE/pkgroot/Applications" "$STAGE/scripts"
-cp -R "$APP" "$STAGE/pkgroot/Applications/Tern Native.app"
+cp -R "$APP" "$STAGE/pkgroot/Applications/Tern.app"
+# The old app is removed first: installing over it would mix its files into the new bundle.
+cat > "$STAGE/scripts/preinstall" <<'PRE'
+#!/bin/sh
+pkill -x tern >/dev/null 2>&1; pkill -x Tern >/dev/null 2>&1; sleep 1
+rm -rf "/Applications/Tern.app" "/Applications/Tern Native.app"
+exit 0
+PRE
+chmod 755 "$STAGE/scripts/preinstall"
 cat > "$STAGE/scripts/postinstall" <<'POST'
 #!/bin/sh
-/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "/Applications/Tern Native.app" >/dev/null 2>&1
+/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "/Applications/Tern.app" >/dev/null 2>&1
 exit 0
 POST
 chmod 755 "$STAGE/scripts/postinstall"
 pkgbuild --analyze --root "$STAGE/pkgroot" "$STAGE/components.plist" >/dev/null
 plutil -replace 0.BundleIsRelocatable -bool NO "$STAGE/components.plist"
-pkgbuild --root "$STAGE/pkgroot" --component-plist "$STAGE/components.plist" --scripts "$STAGE/scripts" --identifier dev.tern.native.pkg --version "$VERSION" --install-location / "$OUT/Tern-Native-$VERSION.pkg" >/dev/null
+pkgbuild --root "$STAGE/pkgroot" --component-plist "$STAGE/components.plist" --scripts "$STAGE/scripts" --identifier dev.tern.ide.pkg --version "$VERSION" --install-location / "$OUT/Tern-$VERSION.pkg" >/dev/null
 rm -rf "$STAGE"
 ls -lh "$OUT"
