@@ -430,6 +430,8 @@ impl Eng {
         use portable_pty::{native_pty_system, CommandBuilder, PtySize};
         let safe: String = s.id.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' }).collect();
         let dir = Path::new(&s.home).join(".tern/cli").join(safe);
+        // one CLI per session, always: end the one started before for this session if it still runs (a restart, a crash)
+        end_previous(&dir);
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("events")).and_then(|_| fs::create_dir_all(dir.join("decisions"))).map_err(|e| e.to_string())?;
         fs::write(dir.join("alive"), std::process::id().to_string()).map_err(|e| e.to_string())?;
@@ -467,6 +469,7 @@ impl Eng {
         cmd.env("PATH", crate::extras::full_path());
         for (k, v) in &tap_env { cmd.env(k, v); }
         let mut child = pair.slave.spawn_command(cmd).map_err(|e| format!("Could not start claude: {e}"))?;
+        if let Some(pid) = child.process_id() { let _ = fs::write(dir.join("pid"), pid.to_string()); }
         drop(pair.slave);
         let killer = child.clone_killer();
         let mut reader = pair.master.try_clone_reader().map_err(|e| e.to_string())?;
@@ -589,6 +592,19 @@ impl Eng {
         let _ = fs::remove_file(self.dir.join("alive"));
         let _ = self.killer.lock().unwrap().kill();
     }
+}
+
+/// End the CLI this session started before, if it still runs (checked to be a claude process, so a reused pid is left alone).
+fn end_previous(dir: &Path) {
+    let Some(pid) = fs::read_to_string(dir.join("pid")).ok().and_then(|p| p.trim().parse::<u32>().ok()) else { return };
+    let cmd = std::process::Command::new("ps").args(["-p", &pid.to_string(), "-o", "command="]).output().ok().map(|o| String::from_utf8_lossy(&o.stdout).to_string()).unwrap_or_default();
+    if !cmd.contains("claude") || !cmd.contains(HOOK_FLAG) && !cmd.contains("--settings") { return }
+    let _ = std::process::Command::new("kill").args(["-TERM", &pid.to_string()]).status();
+    for _ in 0..30 { // up to 3 s for it to end, then for sure
+        std::thread::sleep(Duration::from_millis(100));
+        if !std::process::Command::new("kill").args(["-0", &pid.to_string()]).status().is_ok_and(|s| s.success()) { return }
+    }
+    let _ = std::process::Command::new("kill").args(["-KILL", &pid.to_string()]).status();
 }
 
 /// The follower thread: hook events, the main log, the sub-agent logs and the status line, every 80 ms.
@@ -1337,6 +1353,35 @@ mod live_restart {
         assert_eq!(texts.iter().filter(|t| t.contains("second answer")).count(), 1, "the new answer shows once");
         assert_eq!(g.iter().filter(|(_, v)| v["what"] == "prompt").count(), 0, "no message shown twice");
         assert_eq!(g.iter().filter(|(_, v)| v["what"] == "cli_waiting").count(), 0, "no 'waiting in the CLI' card");
+        b.stop();
+    }
+}
+
+/// One CLI per session, always (free: no message is sent): `TERN_LIVE=1 cargo test live_one_process -- --ignored --nocapture`
+#[cfg(test)]
+mod live_one {
+    use super::*;
+    #[test]
+    #[ignore]
+    fn live_one_process_per_session() {
+        if std::env::var("TERN_LIVE").is_err() { return }
+        let tern = std::env::current_dir().unwrap().join("target/debug/tern").to_string_lossy().to_string();
+        let cwd = std::env::current_dir().unwrap().parent().unwrap().to_string_lossy().to_string();
+        let id = format!("one{}", nanos()); let sid = new_uuid();
+        let mk = |tok: u64, resume: Option<String>| Eng::start(Start { id: id.clone(), cwd: cwd.clone(), claude: crate::claude_bin(), exe: tern.clone(), home: crate::extras::home(), token: tok,
+            session: Sess { resume, fork: false, new_id: sid.clone(), mode: "auto".into(), model: None, effort: None, add_dirs: vec![], tap: false } },
+            Arc::new(|_| {}), Arc::new(|_| {}), Arc::new(|_| {})).unwrap();
+        // Tern's session id is in each CLI's hook path (~/.tern/cli/<id>): count the CLIs of this Tern session
+        let count = || { let o = std::process::Command::new("ps").args(["-axo", "command"]).output().unwrap(); String::from_utf8_lossy(&o.stdout).lines().filter(|l| l.contains("claude") && l.contains("--settings") && l.contains(&format!(".tern/cli/{id}"))).count() };
+        let _a = mk(1, None);
+        std::thread::sleep(Duration::from_secs(6));
+        let before = count();
+        // the race: a second start for the same session while the first still runs
+        let b = mk(2, None); // (a conversation with no message yet cannot be resumed; a fresh start is the same race)
+        std::thread::sleep(Duration::from_secs(6));
+        let after = count();
+        eprintln!("\n== one process ==\n  CLI processes for the session after the first start: {before}\n  after a second start without stopping the first: {after}");
+        assert_eq!(before, 1); assert_eq!(after, 1, "the earlier process was ended: never two CLIs on one session");
         b.stop();
     }
 }
