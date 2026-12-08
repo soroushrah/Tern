@@ -4,7 +4,7 @@ import { EditorView } from "@codemirror/view";
 import { api, Entry, ProjectInfo, Toolchain, Mem } from "./api";
 import { baseExtensions, kindOf, languageFor } from "./editor";
 import { buildKeymap, parseJetBrainsKeymap, resolveChain, USER_KEYMAP_XML, Action } from "./keymap";
-import { Msg, parse } from "./claude";
+import { Msg, Ev, parse } from "./claude";
 import { ConvoFields, Status, blankConvo, reduce, resolveCard } from "./session";
 import { RunTask, parallelFor } from "./tasks";
 import { make as makeTerm, note as termNote, hooks as termHooks, tail as termTail } from "./terms";
@@ -778,21 +778,50 @@ export async function wireClaude() {
     if (e.line.includes('"control_response"')) { try { const j = JSON.parse(e.line); const w = ctlWait.get(j.response?.request_id); if (w) { ctlWait.delete(j.response.request_id); if (j.response.subtype === "success") w.ok(j.response.response ?? {}); else w.no(new Error(String(j.response.error ?? "failed"))); return; } } catch { /* fall through */ } }
     const sess = proj.sessions.find((x) => x.id === e.id);
     for (const ev of parse(e.line, cwdOf(proj, sess))) {
-      if (ev.t === "delta") { queueDelta(e.id, ev.block, ev.text); continue; }
-      flushDeltas(e.id);
-      if (ev.t === "rate") { useStore.setState((s) => ({ rate: { five: ev.five ?? s.rate?.five, week: ev.week ?? s.rate?.week } })); continue; }
-      mapSession(e.id, (x) => reduce(x, ev));
-      if (ev.t === "blocks" && ev.touched.length && !sess?.wt) { // a worktree session edits its own copy; the main checkout is untouched until you merge
-        useStore.setState((s) => ({ projects: s.projects.map((p) => (p.id === proj.id ? { ...p, touched: [...new Set([...p.touched, ...ev.touched])] } : p)) }));
-        useStore.getState().reloadClean(proj.id); useStore.getState().refreshGit(proj.id);
-      }
-      if (ev.t === "tern" && ev.what === "mode" && ev.mode) mapSession(e.id, () => ({ mode: ev.mode! }));
-      if (ev.t === "tern" && ev.what === "terminal_done") mapSession(e.id, (x) => (x.cliTerm === "auto" ? { cliTerm: undefined } : {}));
-      if (ev.t === "tern" && ev.what === "terminal") { mapSession(e.id, (x) => ({ cliTerm: x.cliTerm ?? "auto", cliWhy: ev.text })); if (typeof document !== "undefined" && !document.hasFocus()) void api.notify("Claude needs you in the CLI", `${proj.name}: ${ev.text ?? "a dialog is open"}`); }
-      if (ev.t === "perm" && typeof document !== "undefined" && !document.hasFocus()) void api.notify("Claude needs your answer", `${proj.name}: ${ev.tool === "AskUserQuestion" ? "a question" : ev.tool === "ExitPlanMode" ? "a plan to approve" : "permission for " + ev.tool}`);
-      if (ev.t === "result") onTurnEnd(e.id, ev.error);
+      if (sess?.engine === "cli") cliQueue(e.id, ev); else applyEv(e.id, ev);
     }
   });
+}
+
+/** One event from Claude into the session (and what follows from it: files touched, notifications, end of turn). */
+function applyEv(id: string, ev: Ev) {
+  const proj = projOf(id); if (!proj) return; const sess = sessOf(id); const e = { id };
+    if (ev.t === "delta") { queueDelta(e.id, ev.block, ev.text); return; }
+    flushDeltas(e.id);
+    if (ev.t === "rate") { useStore.setState((s) => ({ rate: { five: ev.five ?? s.rate?.five, week: ev.week ?? s.rate?.week } })); return; }
+    mapSession(e.id, (x) => reduce(x, ev));
+    if (ev.t === "blocks" && ev.touched.length && !sess?.wt) { // a worktree session edits its own copy; the main checkout is untouched until you merge
+      useStore.setState((s) => ({ projects: s.projects.map((p) => (p.id === proj.id ? { ...p, touched: [...new Set([...p.touched, ...ev.touched])] } : p)) }));
+      useStore.getState().reloadClean(proj.id); useStore.getState().refreshGit(proj.id);
+    }
+    if (ev.t === "tern" && ev.what === "mode" && ev.mode) mapSession(e.id, () => ({ mode: ev.mode! }));
+    if (ev.t === "tern" && ev.what === "terminal_done") mapSession(e.id, (x) => (x.cliTerm === "auto" ? { cliTerm: undefined } : {}));
+    if (ev.t === "tern" && ev.what === "terminal") { mapSession(e.id, (x) => ({ cliTerm: x.cliTerm ?? "auto", cliWhy: ev.text })); if (typeof document !== "undefined" && !document.hasFocus()) void api.notify("Claude needs you in the CLI", `${proj.name}: ${ev.text ?? "a dialog is open"}`); }
+    if (ev.t === "perm" && typeof document !== "undefined" && !document.hasFocus()) void api.notify("Claude needs your answer", `${proj.name}: ${ev.tool === "AskUserQuestion" ? "a question" : ev.tool === "ExitPlanMode" ? "a plan to approve" : "permission for " + ev.tool}`);
+    if (ev.t === "result") onTurnEnd(e.id, ev.error);
+}
+
+/** CLI engine: the CLI logs a paragraph once it is complete. Show it the way the Stream engine does (written out, quickly),
+ *  and keep every later event in order behind it. */
+const cliQ = new Map<string, Ev[]>(); const cliBusy = new Set<string>();
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+function cliQueue(id: string, ev: Ev) {
+  const q = cliQ.get(id) ?? []; q.push(ev); cliQ.set(id, q);
+  if (cliBusy.has(id)) return; cliBusy.add(id);
+  void (async () => {
+    try {
+      for (let next = q.shift(); next; next = q.shift()) {
+        const text = next.t === "blocks" && !next.parent && next.blocks.length === 1 && next.blocks[0].kind === "text" ? next.blocks[0].text : "";
+        if (text) {
+          mapSession(id, (x) => reduce(x, { t: "start", block: "text" }));
+          const total = Math.max(120, Math.min(900, text.length * 3)), steps = Math.max(1, Math.round(total / 16)), size = Math.ceil(text.length / steps);
+          for (let i = 0; i < text.length; i += size) { mapSession(id, (x) => reduce(x, { t: "delta", block: "text", text: text.slice(i, i + size) })); await sleep(16); }
+          mapSession(id, (x) => reduce(x, { t: "stop" }));
+        }
+        applyEv(id, next);
+      }
+    } finally { cliBusy.delete(id); if ((cliQ.get(id) ?? []).length) cliQueue(id, cliQ.get(id)!.shift()!); }
+  })();
 }
 
 /** A turn finished: checkpoint, unread dot, refresh files, notify, and send the next queued message. */

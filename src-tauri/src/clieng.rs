@@ -31,6 +31,14 @@ pub type Emit = Arc<dyn Fn(Value) + Send + Sync>;
 pub type EmitTerm = Arc<dyn Fn(&[u8]) + Send + Sync>;
 pub type OnExit = Arc<dyn Fn(i32) + Send + Sync>;
 
+fn strip_ansi(s: &str) -> String {
+    let mut out = String::new(); let mut it = s.chars().peekable();
+    while let Some(c) = it.next() {
+        if c == '\x1b' { if it.peek() == Some(&'[') { it.next(); for d in it.by_ref() { if d.is_ascii_alphabetic() { break } } } continue }
+        out.push(c);
+    }
+    out
+}
 fn nanos() -> u128 { SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0) }
 fn shq(s: &str) -> String { format!("'{}'", s.replace('\'', "'\\''")) }
 /// Write a file so readers never see half of it.
@@ -88,8 +96,19 @@ fn slim_event(v: &mut Value) {
     let Some(o) = v.as_object_mut() else { return };
     let ev = o.get("hook_event_name").and_then(|x| x.as_str()).unwrap_or("").to_string();
     o.remove("tool_response");
-    if ev != "PermissionRequest" { o.remove("tool_input"); }
+    if ev == "PreToolUse" { if let Some(i) = o.get_mut("tool_input") { shorten(i); } }
+    else if ev != "PermissionRequest" { o.remove("tool_input"); }
     if let Some(Value::String(s)) = o.get_mut("last_assistant_message") { if s.len() > 20000 { let mut n = 20000; while !s.is_char_boundary(n) { n -= 1 } s.truncate(n); } }
+}
+
+/// Long strings (a file's whole content in Write) are cut: the card only shows what is starting.
+fn shorten(v: &mut Value) {
+    match v {
+        Value::String(s) if s.len() > 4000 => { let mut n = 4000; while !s.is_char_boundary(n) { n -= 1 } s.truncate(n); s.push('…'); }
+        Value::Array(a) => a.iter_mut().for_each(shorten),
+        Value::Object(o) => o.values_mut().for_each(shorten),
+        _ => {}
+    }
 }
 
 /// `tern --tern-cli-status <dir>`: keep the latest status-line data (cost, context, plan usage) for the engine.
@@ -170,6 +189,7 @@ pub struct Translator {
     rate_sig: String,
     agent_tools: HashMap<String, u32>,          // sub-agent tool_use_id -> tool calls so far
     waiting: HashSet<String>,                   // permission requests the chat is showing right now
+    tools_seen: HashSet<String>,                // tool calls already shown (from the hook or the log)
     screen_open: bool,                          // we asked the chat to show the CLI's own screen
 }
 
@@ -226,6 +246,7 @@ impl Translator {
                     if let Some(md) = m["model"].as_str() { if md != "<synthetic>" { t.model = md.to_string(); } }
                     for b in m["content"].as_array().into_iter().flatten() { if b["type"] == "text" { if let Some(x) = b["text"].as_str() { t.last_text = x.to_string(); } } }
                 }
+                for b in m["content"].as_array().into_iter().flatten() { if b["type"] == "tool_use" { if let Some(id) = b["id"].as_str() { self.tools_seen.insert(id.to_string()); } } }
                 out.push(json!({ "type": "assistant", "message": m }));
             }
             "user" => {
@@ -243,6 +264,17 @@ impl Translator {
                 let pre = j["compactMetadata"]["preTokens"].as_u64().or_else(|| j["compact_metadata"]["pre_tokens"].as_u64());
                 self.moved_on(&mut out);
                 out.push(json!({ "type": "system", "subtype": "compact_boundary", "compact_metadata": { "pre_tokens": pre } }));
+            }
+            // a /command finished (the CLI logs its result, also when a menu is closed): back to the chat, with its result
+            "system" if j["subtype"] == "local_command" => {
+                let c = j["content"].as_str().unwrap_or("");
+                for tag in ["local-command-stdout", "local-command-stderr"] {
+                    if let (Some(a), Some(b)) = (c.find(&format!("<{tag}>")), c.find(&format!("</{tag}>"))) {
+                        let text = strip_ansi(&c[a + tag.len() + 2..b]).trim().to_string();
+                        self.moved_on(&mut out);
+                        if !text.is_empty() && text != "(no content)" { out.push(json!({"type": "tern", "what": "notice", "text": text})); }
+                    }
+                }
             }
             "permission-mode" => if let Some(m) = j["permissionMode"].as_str() {
                 if m != self.mode { self.mode = m.to_string(); out.push(json!({"type": "tern", "what": "mode", "mode": m})); }
@@ -295,7 +327,16 @@ impl Translator {
             "PreToolUse" => {
                 self.open_turn(&mut out);
                 self.moved_on(&mut out);
-                if let (Some(n), Some(id)) = (e["tool_name"].as_str(), e["tool_use_id"].as_str()) { self.pending_tools.push((n.into(), id.into())); if self.pending_tools.len() > 30 { self.pending_tools.remove(0); } }
+                if let (Some(n), Some(id)) = (e["tool_name"].as_str(), e["tool_use_id"].as_str()) {
+                    self.pending_tools.push((n.into(), id.into())); if self.pending_tools.len() > 30 { self.pending_tools.remove(0); }
+                    // the card appears now, with what it runs and a live timer; the log fills it in later (same id)
+                    if e["agent_id"].is_null() && self.tools_seen.insert(id.to_string()) {
+                        let ev = |x: Value| json!({"type": "stream_event", "event": x});
+                        out.push(ev(json!({"type": "content_block_start", "content_block": {"type": "tool_use", "id": id, "name": n}})));
+                        if e["tool_input"].is_object() { out.push(ev(json!({"type": "content_block_delta", "delta": {"type": "input_json_delta", "partial_json": e["tool_input"].to_string()}}))); }
+                        out.push(ev(json!({"type": "content_block_stop"})));
+                    }
+                }
             }
             "PermissionRequest" => {
                 let tool = e["tool_name"].as_str().unwrap_or("").to_string();
@@ -698,6 +739,31 @@ mod tests {
     }
 
     #[test]
+    fn a_tool_card_appears_when_the_tool_starts_and_only_once() {
+        let mut t = Translator::default(); let mut sent = vec![];
+        let (o, _) = t.hook(&json!({"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_use_id": "toolu_b", "tool_input": {"command": "git status"}}), &mut sent);
+        let st: Vec<_> = o.iter().filter(|v| v["type"] == "stream_event").collect();
+        assert_eq!(st[0]["event"]["content_block"]["id"], "toolu_b");
+        assert!(st[1]["event"]["delta"]["partial_json"].as_str().unwrap().contains("git status"));
+        // the log line for the same call later fills in that card (the chat merges by id); no second start
+        t.log_line(&line(json!({"type": "assistant", "message": {"id": "m1", "content": [{"type": "tool_use", "id": "toolu_b", "name": "Bash", "input": {}}]}})));
+        let (o, _) = t.hook(&json!({"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_use_id": "toolu_b"}), &mut sent);
+        assert!(!o.iter().any(|v| v["type"] == "stream_event"));
+        // a sub-agent's tools go in its own card
+        let (o, _) = t.hook(&json!({"hook_event_name": "PreToolUse", "tool_name": "Grep", "tool_use_id": "toolu_s", "agent_id": "a1"}), &mut sent);
+        assert!(!o.iter().any(|v| v["type"] == "stream_event"));
+    }
+
+    #[test]
+    fn a_finished_command_closes_the_cli_screen_and_shows_its_result() {
+        let mut t = Translator { screen_open: true, ..Default::default() };
+        let o = t.log_line(&line(json!({"type": "system", "subtype": "local_command", "content": "<local-command-stdout>Kept model as `Opus 5.5`</local-command-stdout>"})));
+        assert!(o.iter().any(|v| v["what"] == "terminal_done"));
+        assert!(o.iter().any(|v| v["what"] == "notice" && v["text"] == "Kept model as `Opus 5.5`"));
+        assert!(t.log_line(&line(json!({"type": "system", "subtype": "local_command", "content": "<command-name>/model</command-name>"}))).is_empty(), "the start of a command changes nothing");
+    }
+
+    #[test]
     fn sub_agent_lines_go_into_their_agent_card_with_progress() {
         let mut t = Translator::default();
         let o = t.sub_line(&line(json!({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "x", "name": "Grep", "input": {}}]}})), "toolu_agent");
@@ -801,5 +867,31 @@ mod live {
         let t0 = Instant::now(); while exited.lock().unwrap().is_none() && t0.elapsed() < Duration::from_secs(10) { std::thread::sleep(Duration::from_millis(100)); }
         assert!(exited.lock().unwrap().is_some(), "stopping ends the CLI");
         let _ = fs::remove_dir_all(tmp);
+    }
+}
+
+/// A CLI menu through the engine (no model call, free): `TERN_LIVE=1 cargo test live_slash_menu -- --ignored --nocapture`
+#[cfg(test)]
+mod live_slash {
+    use super::*;
+    #[test]
+    #[ignore]
+    fn live_slash_menu() {
+        if std::env::var("TERN_LIVE").is_err() { return }
+        let tern = std::env::current_dir().unwrap().join("target/debug/tern").to_string_lossy().to_string();
+        let cwd = std::env::current_dir().unwrap().parent().unwrap().to_string_lossy().to_string();
+        let got: Arc<Mutex<Vec<Value>>> = Arc::default(); let g2 = got.clone();
+        let eng = Eng::start(Start { id: format!("slash{}", nanos()), cwd, claude: crate::claude_bin(), exe: tern, home: crate::extras::home(),
+            session: Sess { resume: None, fork: false, new_id: new_uuid(), mode: "default".into(), model: None, effort: None, add_dirs: vec![] } },
+            Arc::new(move |v| { eprintln!("  ← {v}"); g2.lock().unwrap().push(v); }), Arc::new(|_| {}), Arc::new(|_| {})).unwrap();
+        let wait = |pred: &dyn Fn(&Value) -> bool, secs: u64| { let t0 = Instant::now(); while t0.elapsed() < Duration::from_secs(secs) { if got.lock().unwrap().iter().any(|v| pred(v)) { return true } std::thread::sleep(Duration::from_millis(100)); } false };
+        assert!(wait(&|v| v["subtype"] == "init", 30));
+        eng.write(&json!({"type": "user", "message": {"role": "user", "content": "/model"}}).to_string()).unwrap();
+        assert!(wait(&|v| v["what"] == "terminal", 5), "the CLI screen opens for the command");
+        std::thread::sleep(Duration::from_secs(3));
+        eng.keys("\x1b").unwrap(); // close the menu, as you would
+        assert!(wait(&|v| v["what"] == "terminal_done", 10), "the CLI logged the command's result: the screen closes");
+        assert!(wait(&|v| v["what"] == "notice", 2), "and the result shows in the chat");
+        eng.stop();
     }
 }

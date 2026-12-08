@@ -17,10 +17,10 @@ function CliDrawer({ sid, why, onClose }: { sid: string; why: string | null; onC
     fit(); i.term.focus(); const ro = new ResizeObserver(fit); ro.observe(h);
     return () => ro.disconnect();
   }, [sid]);
-  return <div className="clidrawer" aria-label="CLI screen">
+  return <div className="cliscrim" onMouseDown={(e) => { if (e.target === e.currentTarget) onClose(); }}><div className="clidrawer" role="dialog" aria-label="CLI screen">
     <div className="clidhead"><Icon n="term" s={13} /><b>Claude CLI</b><span className="mu">{why !== null ? `${why || "It is asking something the chat cannot show"} — answer here; this closes by itself when Claude goes on` : "the real CLI behind this chat"}</span><span className="spacer" /><button className="chip" aria-label="Close CLI screen" onClick={onClose}>Back to chat</button></div>
     <div className="clidterm" ref={host} />
-  </div>;
+  </div></div>;
 }
 export const IMPROVE_PROMPT = "Rewrite the draft message below into a clear, correct prompt for you (Claude Code) to act on in this project. Fix grammar and spelling. Make it precise, the way a senior engineer would ask: the goal, the relevant files or context you already know from this session (only if clearly relevant), constraints, and what done looks like. Keep the user's intent, language and every specific (names, paths, numbers, commands). Do not invent requirements and do not answer or do the task. Keep it about as short as the task needs. Reply with ONLY the rewritten prompt text: no preamble, no quotes, no code fences.\n\nDraft:\n";
 import { AgentDiff } from "./AgentDiff";

@@ -27,7 +27,7 @@ check("the same chat keeps going on the CLI engine (your message, Claude's reply
 await say("/mcp", 600);
 const drawer = pg.locator('.pane.focus [aria-label="CLI screen"].clidrawer');
 check("/mcp hands over to the real CLI and shows its screen", await drawer.isVisible() && (await drawer.locator(".xterm-rows").innerText()).includes("Claude Code (demo CLI engine)"));
-check("the CLI screen covers the whole chat, input box included (purely the CLI)", await pg.evaluate(() => { const d = document.querySelector(".pane.focus .clidrawer").getBoundingClientRect(); const c = document.querySelector(".pane.focus .composer").getBoundingClientRect(); return d.top <= c.top && d.bottom >= c.bottom; }));
+check("the CLI screen opens as a window over the chat (input box covered too)", await pg.evaluate(() => { const d = document.querySelector(".pane.focus .cliscrim").getBoundingClientRect(); const c = document.querySelector(".pane.focus .composer").getBoundingClientRect(); return d.top <= c.top && d.bottom >= c.bottom; }));
 check("…not Tern's own MCP screen", (await pg.locator('.pane.focus [aria-label="Claude Code MCP"], .pane.focus .screen').count()) === 0);
 check("…and the chat is not left 'working'", (await pg.locator('.pane.focus [aria-label="Stop"]').count()) === 0);
 
@@ -35,6 +35,22 @@ check("…and the chat is not left 'working'", (await pg.locator('.pane.focus [a
 await drawer.locator('[aria-label="Close CLI screen"]').click(); await pg.waitForTimeout(200);
 await say("/auto-mode-setup", 600);
 check("an interactive CLI command (/auto-mode-setup) shows the real CLI for its options", await drawer.isVisible() && (await drawer.innerText()).includes("/auto-mode-setup runs in the CLI"));
+
+// a command that logs its result closes the CLI by itself and shows the result in the chat
+await drawer.locator('[aria-label="Close CLI screen"]').click(); await pg.waitForTimeout(200);
+await say("/status", 300);
+check("/status opens the CLI's own screen", await drawer.isVisible());
+await pg.waitForTimeout(900);
+check("…and when the CLI says the command is done, it closes by itself", (await drawer.count()) === 0);
+check("…with the command's result shown in the chat", (await stream.locator(".notice", { hasText: "Status dialog dismissed" }).count()) === 1);
+
+// a paragraph the CLI logged at once is written out, like the Stream engine
+await say("give me a block reply", 150);
+const partial = (await stream.locator(".ai, .rich, .md").last().innerText()).length;
+await pg.waitForTimeout(1600);
+const full = (await stream.locator(".ai, .rich, .md").last().innerText()).length;
+check(`a paragraph that arrives at once is written out progressively (${partial} → ${full} chars)`, partial > 0 && partial < full && full > 500);
+await say("/auto-mode-setup", 400);
 
 // typing in the real CLI shows in the chat too
 const u1 = await stream.locator(".user").count();

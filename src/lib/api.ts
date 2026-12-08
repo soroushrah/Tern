@@ -93,7 +93,17 @@ function demoWrite(id: string, line: string): Promise<void> {
   const j = JSON.parse(line);
   if (j.type === "user") {
     const c = j.message.content; const t = typeof c === "string" ? c : c.filter((b: any) => b.type === "text").map((b: any) => b.text).join(" ");
-    if (demoCli.has(id) && t.trim().startsWith("/")) { demoEmit(id, { type: "tern", what: "slash", text: t }); demoEmit(id, { type: "tern", what: "terminal", why: t.split(" ")[0] + " runs in the CLI" }); return Promise.resolve(); } // like the real engine: the CLI shows it
+    if (demoCli.has(id) && t.trim().startsWith("/")) { // like the real engine: the CLI shows it; /model logs its result when its menu closes
+      demoEmit(id, { type: "tern", what: "slash", text: t }); demoEmit(id, { type: "tern", what: "terminal", why: t.split(" ")[0] + " runs in the CLI" });
+      if (t.startsWith("/status")) setTimeout(() => { demoEmit(id, { type: "tern", what: "terminal_done" }); demoEmit(id, { type: "tern", what: "notice", text: "Status dialog dismissed" }); }, 700);
+      return Promise.resolve();
+    }
+    if (demoCli.has(id) && t.includes("block reply")) { // the CLI logs a whole paragraph at once
+      demoEmit(id, { type: "tern", what: "busy" });
+      demoEmit(id, { type: "assistant", message: { id: "blk" + Date.now(), content: [{ type: "text", text: "Paragraph: " + "the CLI wrote this whole paragraph at once. ".repeat(14) }] } });
+      setTimeout(() => demoEmit(id, { type: "result", subtype: "success", is_error: false, result: "", total_cost_usd: 0.01, duration_ms: 100, num_turns: 1, usage: {} }), 50);
+      return Promise.resolve();
+    }
     if (demoCli.has(id) && t.includes("cli dialog")) { // like an MCP server asking for input: the engine shows the CLI, then the CLI goes on
       demoEmit(id, { type: "tern", what: "busy" }); demoEmit(id, { type: "tern", what: "terminal", why: "An MCP server wants input" });
       setTimeout(() => demoEmit(id, { type: "tern", what: "terminal_done" }), 900);

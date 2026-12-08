@@ -142,7 +142,8 @@ export function parse(line: string, root: string): Ev[] {
       return [{ t: "perm", requestId: String(j.request_id), tool: String(r.tool_name), input: r.input ?? {}, toolUseId: r.tool_use_id, suggestions: r.permission_suggestions }];
     }
     case "prompt_suggestion": return j.suggestion ? [{ t: "suggest", text: String(j.suggestion) }] : [];
-    case "tern": return ["busy", "prompt", "mode", "terminal", "terminal_done", "slash"].includes(j.what) ? [{ t: "tern", what: j.what, text: j.text ?? j.why ?? undefined, mode: j.mode ?? undefined }] : [];
+    case "tern": if (j.what === "notice" && j.text) return [{ t: "notice", text: String(j.text) }]; // a /command's result, from the CLI
+      return ["busy", "prompt", "mode", "terminal", "terminal_done", "slash"].includes(j.what) ? [{ t: "tern", what: j.what, text: j.text ?? j.why ?? undefined, mode: j.mode ?? undefined }] : [];
     default: return [];
   }
 }
