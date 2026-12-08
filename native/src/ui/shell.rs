@@ -8,6 +8,8 @@ use gpui_kit::prelude::*;
 use gpui_kit::{div, rgb, AnyElement, App, Context, FontWeight, Hsla, MouseButton, SharedString, Window};
 use crate::ui::kit::px;
 
+pub static OPEN_RX: std::sync::Mutex<Option<futures::channel::mpsc::UnboundedReceiver<String>>> = std::sync::Mutex::new(None);
+
 pub fn hex(s: &str) -> Hsla { rgb(u32::from_str_radix(s.trim_start_matches('#'), 16).unwrap_or(0x7aa2ff)).into() }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -68,6 +70,10 @@ impl Workspace {
         if let Some(root) = open { add_project(&mut saved, &root); }
         let (tx, mut rx) = futures::channel::mpsc::unbounded();
         let (term_tx, mut term_rx) = futures::channel::mpsc::unbounded();
+        if let Some(mut orx) = OPEN_RX.lock().unwrap().take() {
+            cx.spawn_in(window, async move |w, cx| { while let Some(u) = orx.next().await { let path = u.strip_prefix("file://").map(|p| p.replace("%20", " ")).unwrap_or(u); let path = path.trim_end_matches('/').to_string();
+                if w.update_in(cx, |w, window, cx| w.open_path(&path, window, cx)).is_err() { break } } }).detach();
+        }
         let (lsp_tx, mut lsp_rx) = futures::channel::mpsc::unbounded();
         let (rich_tx, mut rich_rx) = futures::channel::mpsc::unbounded::<()>();
         crate::ui::chat::rows::RICH_READY.with(|r| *r.borrow_mut() = Some(rich_tx));
@@ -127,6 +133,16 @@ impl Workspace {
         w.lsp.off.store(std::env::var("TERN_NO_ENGINE").is_ok(), std::sync::atomic::Ordering::Relaxed);
         w.refresh_project();
         w
+    }
+    /// A folder opens as a project; a file opens in the project that holds it (or its folder as a new project).
+    pub fn open_path(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let p = std::path::Path::new(path);
+        if p.is_dir() { add_project(&mut self.saved, path); self.refresh_project(); self.persist(); cx.notify(); return }
+        if p.is_file() {
+            let owner = self.saved.projects.iter().filter(|x| path.starts_with(&format!("{}/", x.root))).max_by_key(|x| x.root.len()).map(|x| x.id.clone());
+            match owner { Some(id) => { self.saved.active_id = Some(id); self.refresh_project(); } None => { let d = p.parent().map(|d| d.to_string_lossy().to_string()).unwrap_or_default(); add_project(&mut self.saved, &d); self.refresh_project(); } }
+            self.open_file(path, window, cx);
+        }
     }
     /// Save unsaved editor files (Claude must see what is on screen).
     pub fn flush_saves(&mut self, cx: &mut Context<Self>) { self.editors.save_all(cx); self.refresh_git(); }

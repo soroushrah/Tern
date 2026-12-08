@@ -18,7 +18,12 @@ fn main() {
     if std::env::args().any(|a| a == clieng::STATUS_FLAG) { clieng::status_main(); return }
     if std::env::args().any(|a| a == publish::FLAG) { publish::mcp_main(); return }
     let open = std::env::args().nth(1).filter(|a| !a.starts_with('-'));
-    gpui_kit::application().with_assets(assets::Assets).run(move |cx: &mut App| {
+    // folders and files sent by macOS (`tern .`, Finder "Open With", drag onto the Dock icon)
+    let (open_tx, open_rx) = futures::channel::mpsc::unbounded::<String>();
+    *ui::shell::OPEN_RX.lock().unwrap() = Some(open_rx);
+    let app = gpui_kit::application().with_assets(assets::Assets);
+    app.on_open_urls(move |urls| { for u in urls { let _ = open_tx.unbounded_send(u); } });
+    app.run(move |cx: &mut App| {
         gpui_kit::init(cx);
         gpui_component::init(cx);
         ui::chat::bind_keys(cx); ui::overlays::bind_keys(cx); ui::actions::bind(cx, &core::keymap::load().0);
