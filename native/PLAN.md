@@ -34,3 +34,14 @@ Measured proof (Dec 8): same screen natively 162 MB vs 356 MB web (after trimmin
   /permissions /hooks /doctor /account /style /theme (now the CLI's own screens open), pane drag & drop, panel
   resizers, light theme check, plan-feedback / "something else" typing in cards, Finder drag-in, review "Save edits",
   import of the web app's sessions, installer.
+- (Dec 8, later) Everything above the "still to do" line is now done and tested: import of today's sessions and
+  settings, selection across messages + copy-on-select + margin drags (also wide), image paste, Finder drop, question
+  card keyboard + typed answers, plan feedback, vim keys, interface zoom (uiZoom), admin screens, static font weights,
+  chat font, file links, code Copy, jump buttons, panel resizers, pane drag & drop, Review revert/edit, language
+  servers (completion, hover, definition, diagnostics, install, idle sleep) + symbol-index fallback, JetBrains keymap
+  from the user's PhpStorm keymap with every action, back/forward, go to line, rename, usages, parameter info,
+  formatters + format on save, tree reveal/selection/scope, terminal scrollback/selection/copy/paste, Mermaid / HTML /
+  SVG previews (on-demand WebKit) with zoom popup, the full Run picker + RAM-aware queue, settings for builds/JDK/SDK,
+  light theme, chat search highlights, Ask Claude on selections, keyboard pickers for model/effort/resume, macOS
+  open-file events, installer. 72 tests (unit + headless UI + live Pyright).
+  Memory (release): 53 MB with the imported sessions open, idle CPU 0%; ~100 MB during a live CLI turn.

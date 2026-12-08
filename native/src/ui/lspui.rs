@@ -50,12 +50,40 @@ impl DefinitionProvider for Provider {
     }
 }
 
+/// ⌘-click / ⌘-hover without a language server: Tern's own symbol index (gotoDefinitionAt's fallback).
+pub struct IndexProvider { pub root: String }
+thread_local! { static SYMS: std::cell::RefCell<std::collections::HashMap<String, (u64, std::sync::Arc<Vec<(String, String, u32)>>)>> = Default::default(); }
+fn symbols(root: &str) -> std::sync::Arc<Vec<(String, String, u32)>> {
+    let now = crate::core::claude::now_ms();
+    if let Some((t, v)) = SYMS.with(|s| s.borrow().get(root).cloned()) { if now - t < 30_000 { return v } }
+    let v: Vec<(String, String, u32)> = futures::executor::block_on(crate::core::files::search::index_symbols(root.to_string(), Some(false))).iter().filter_map(|x| serde_json::to_value(x).ok()).map(|x| (x["name"].as_str().unwrap_or("").to_string(), x["path"].as_str().unwrap_or("").to_string(), x["line"].as_u64().unwrap_or(1) as u32)).collect();
+    let v = std::sync::Arc::new(v); SYMS.with(|s| s.borrow_mut().insert(root.to_string(), (now, v.clone()))); v
+}
+impl DefinitionProvider for IndexProvider {
+    fn definitions(&self, text: &Rope, offset: usize, _: &mut Window, cx: &mut App) -> Task<anyhow::Result<Vec<LocationLink>>> {
+        let t = text.to_string(); let o = offset.min(t.len());
+        let s = t[..o].rfind(|c: char| !(c.is_alphanumeric() || c == '_')).map(|i| i + 1).unwrap_or(0); let e = t[o..].find(|c: char| !(c.is_alphanumeric() || c == '_')).map(|i| o + i).unwrap_or(t.len());
+        let word = t[s..e].to_string(); let root = self.root.clone();
+        if word.is_empty() { return Task::ready(Ok(vec![])) }
+        cx.background_spawn(async move {
+            let syms = symbols(&root);
+            Ok(syms.iter().filter(|x| x.0 == word).take(20).filter_map(|(_, p, l)| { let uri: lsp_types::Uri = lsp::uri_of(p).parse().ok()?; let r = lsp_types::Range { start: lsp_types::Position { line: l.saturating_sub(1), character: 0 }, end: lsp_types::Position { line: l.saturating_sub(1), character: 0 } }; Some(LocationLink { origin_selection_range: None, target_uri: uri, target_range: r, target_selection_range: r }) }).collect())
+        })
+    }
+}
+
 impl Workspace {
-    /// Attach a newly opened file to its language server (started on first use).
+    /// Attach a newly opened file to its language server (started on first use); without one, ⌘-click uses the symbol index.
     pub fn attach_lsp(&mut self, path: &str, state: &Entity<EditorState>, cx: &mut Context<Self>) {
         let Some(root) = self.project().map(|p| p.root.clone()) else { return };
+        let srv = lsp::lang_info(path).and_then(|_| self.lsp.server(&root, path, &self.lsp_tx));
+        let Some(srv) = srv else {
+            let ws = cx.weak_entity(); let p = Rc::new(IndexProvider { root });
+            state.update(cx, |s, _| { let l = s.lsp_mut(); l.definition_provider = Some(p);
+                l.show_document = Some(Rc::new(move |params: &lsp_types::ShowDocumentParams, window: &mut Window, cx: &mut App| { let path = lsp::path_of(params.uri.as_str()); let line = params.selection.map(|r| r.start.line as usize + 1).unwrap_or(1); ws.update(cx, |w, cx| { w.open_file(&path, window, cx); w.goto_line(&path, line, window, cx); }).is_ok() })); });
+            return
+        };
         let Some(info) = lsp::lang_info(path) else { return };
-        let Some(srv) = self.lsp.server(&root, path, &self.lsp_tx) else { return };
         let text = state.read(cx).value().to_string();
         srv.sync(path, info.lang_id, &text);
         let p = Rc::new(Provider { srv, path: path.to_string(), lang_id: info.lang_id });

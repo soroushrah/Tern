@@ -380,3 +380,15 @@ fn effort_and_model_pickers_work_by_keyboard(cx: &mut TestAppContext) {
     press(cx, h, "escape");
     assert!(cx.read(|cx| ws.read(cx).choice.is_none()), "Esc closes");
 }
+
+#[gpui_kit::test]
+fn go_to_declaration_works_without_a_language_server(cx: &mut TestAppContext) {
+    let dir = std::env::temp_dir().join("tern-uitest-proj"); std::fs::write(dir.join("lib.ts"), "export function computeTotal(a: number) {\n  return a;\n}\n").unwrap();
+    let (h, ws, path) = open_editor_with(cx, "import { computeTotal } from './lib';\ncomputeTotal(1);\n");
+    let _ = path;
+    // the project root of the test state is tern-uitest-proj; the edited file lives in the temp dir, so open it there
+    let user = dir.join("use.ts"); std::fs::write(&user, "computeTotal(1);\n").unwrap(); let user = user.to_string_lossy().to_string();
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { w.open_file(&user, window, cx); let st = w.editors.docs[&user].state.clone(); st.update(cx, |s, cx| s.set_selected_range(3..3, cx)); })).unwrap(); frame(cx, h);
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.run_keymap_action("GotoDeclaration", window, cx))).unwrap(); frame(cx, h);
+    assert_eq!(cx.read(|cx| ws.read(cx).project().unwrap().active.clone()), Some(dir.join("lib.ts").to_string_lossy().to_string()));
+}

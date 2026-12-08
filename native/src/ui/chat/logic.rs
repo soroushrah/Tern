@@ -645,6 +645,11 @@ impl Workspace {
     }
     /// Idle Claude processes are ended after a few minutes; the conversation resumes on the next message.
     pub fn reap_idle(&mut self) {
+        // projects nobody touched for a while give back their language servers (reopened on the next file)
+        let now_s = claude::now_ms() / 1000;
+        if let Some(a) = self.saved.active_id.clone() { if let Some(p) = self.saved.projects.iter_mut().find(|p| p.id == a) { p.last_active = now_s; } }
+        let idle: Vec<String> = self.saved.projects.iter().filter(|p| Some(&p.id) != self.saved.active_id.as_ref() && now_s.saturating_sub(p.last_active) > 10 * 60).map(|p| p.root.clone()).collect();
+        for r in idle { self.lsp.stop_root(Some(&r)); }
         let warm = self.saved.settings.keep_warm_min.max(1) * 60_000; let now = claude::now_ms();
         for h in self.chat.helpers.clone() { if now - self.chat.touched_at.get(&h).copied().unwrap_or(0) > warm { self.chat.helpers.remove(&h); self.engines.stop(&h); } }
         for sid in self.chat.live.clone() {
