@@ -46,7 +46,9 @@ export type Ev =
   | { t: "commands"; names: string[] }
   /** From the CLI engine: Claude started working on its own, a message typed in the CLI itself, the permission mode changed,
    *  the CLI shows a dialog of its own (show its screen), or a slash command was handed to the CLI. */
-  | { t: "tern"; what: "busy" | "prompt" | "mode" | "terminal" | "terminal_done" | "slash" | "drop_open" | "cli_waiting"; text?: string; mode?: string };
+  | { t: "tern"; what: "busy" | "prompt" | "mode" | "terminal" | "terminal_done" | "slash" | "drop_open" | "cli_waiting"; text?: string; mode?: string }
+  /** CLI engine: how full the context is, from the CLI's status line */
+  | { t: "ctx"; used: number; size: number; parts?: { input: number; cacheRead: number; cacheWrite: number; output: number } };
 
 const rel = (p: string, root: string) => (p.startsWith(root + "/") ? p.slice(root.length + 1) : p);
 const firstLine = (s: string, n = 90) => (s.split("\n")[0] ?? "").slice(0, n);
@@ -143,6 +145,7 @@ export function parse(line: string, root: string): Ev[] {
     }
     case "prompt_suggestion": return j.suggestion ? [{ t: "suggest", text: String(j.suggestion) }] : [];
     case "tern": if (j.what === "notice" && j.text) return [{ t: "notice", text: String(j.text) }]; // a /command's result, from the CLI
+      if (j.what === "context") return [{ t: "ctx", used: Number(j.used) || 0, size: Number(j.size) || 0, parts: j.parts }];
       return ["busy", "prompt", "mode", "terminal", "terminal_done", "slash", "drop_open", "cli_waiting"].includes(j.what) ? [{ t: "tern", what: j.what, text: j.text ?? j.why ?? undefined, mode: j.mode ?? undefined }] : [];
     default: return [];
   }

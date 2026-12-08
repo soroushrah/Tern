@@ -188,6 +188,7 @@ pub struct Translator {
     pending_tools: Vec<(String, String)>,      // (tool name, tool_use_id) from PreToolUse, for permission cards
     pub status: Value,
     rate_sig: String,
+    ctx_sig: String,
     agent_tools: HashMap<String, u32>,          // sub-agent tool_use_id -> tool calls so far
     waiting: HashSet<String>,                   // permission requests the chat is showing right now
     tools_seen: HashSet<String>,                // tool calls already shown (from the hook or the log)
@@ -401,6 +402,18 @@ impl Translator {
             if let Some(v) = w("five_hour") { win.insert("five_hour".into(), v); }
             if let Some(v) = w("seven_day") { win.insert("seven_day".into(), v); }
             out.push(json!({ "type": "rate_limit_event", "rate_limit_info": { "unifiedWindows": win } }));
+        }
+        // how full the context is (the chat's context ring and its screen)
+        let cw = &s["context_window"]; let cu = &cw["current_usage"];
+        if let Some(size) = cw["context_window_size"].as_u64() {
+            let n = |k: &str| cu[k].as_u64().unwrap_or(0);
+            let used = n("input_tokens") + n("cache_read_input_tokens") + n("cache_creation_input_tokens") + n("output_tokens");
+            let sig = format!("{used}/{size}");
+            if used > 0 && sig != self.ctx_sig {
+                self.ctx_sig = sig;
+                out.push(json!({ "type": "tern", "what": "context", "used": used, "size": size,
+                    "parts": { "input": n("input_tokens"), "cacheRead": n("cache_read_input_tokens"), "cacheWrite": n("cache_creation_input_tokens"), "output": n("output_tokens") } }));
+            }
         }
         self.status = s;
         out
@@ -784,6 +797,8 @@ mod tests {
         let r = t.status(json!({"rate_limits": {"five_hour": {"used_percentage": 89, "resets_at": 1796712600}}}));
         assert_eq!(r[0]["rate_limit_info"]["unifiedWindows"]["five_hour"]["utilization"], 0.89);
         assert!(t.status(json!({"rate_limits": {"five_hour": {"used_percentage": 89, "resets_at": 1796712600}}})).is_empty(), "only when it changes");
+        let c = t.status(json!({"context_window": {"context_window_size": 1000000, "current_usage": {"input_tokens": 2, "output_tokens": 60, "cache_creation_input_tokens": 183, "cache_read_input_tokens": 45430}}}));
+        assert_eq!((c[0]["what"].as_str(), c[0]["used"].as_u64(), c[0]["size"].as_u64()), (Some("context"), Some(45675), Some(1000000)), "the context ring's numbers");
         let (o, _) = t.hook(&json!({"hook_event_name": "Notification", "notification_type": "permission_prompt", "message": "Claude needs your permission"}), &mut vec![]);
         assert_eq!(o[0]["what"], "cli_waiting");
     }

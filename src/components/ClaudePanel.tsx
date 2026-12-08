@@ -4,7 +4,7 @@ import { recommendedOption, endsWithQuestion, SUGGEST_PROMPT } from "../lib/sugg
 import { caretNear, onText } from "../lib/caret";
 import { make as makeTerm, writers as termWriters } from "../lib/terms";
 /** Screens that read Claude's -p control channel: with the CLI engine the CLI's own version opens in the drawer instead. */
-const CLI_OWN_SCREENS = new Set<string>(["mcp", "context", "status", "side", "workspace", "ultra", "remote", "chrome", "skills", "rewind"]);
+const CLI_OWN_SCREENS = new Set<string>(["mcp", "status", "side", "workspace", "ultra", "remote", "chrome", "skills", "rewind"]);
 /** The real CLI behind a CLI-engine session: its own dialogs, menus and start screens, with the keyboard. */
 function CliDrawer({ sid, why, onClose }: { sid: string; why: string | null; onClose: () => void }) {
   const host = useRef<HTMLDivElement>(null);

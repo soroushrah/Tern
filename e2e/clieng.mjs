@@ -95,6 +95,15 @@ await say("second, typed while working", 300);
 check("while Claude works, the next message goes straight to the CLI (no Tern queue)", (await stream.locator(".user").count()) === n0 + 1 && (await pg.locator('.pane.focus .queued, .pane.focus [aria-label="Queued messages"]').count()) === 0);
 await pg.waitForTimeout(5000);
 
+// the context ring on a CLI session: filled from the CLI's status line; clicking shows Tern's context screen (no error)
+const ring = pg.locator('.pane.focus [aria-label^="Context"]');
+check("the context ring shows on a CLI session (from the CLI's status line)", (await ring.count()) === 1 && /\d+% full/.test(await ring.getAttribute("aria-label")));
+await ring.click(); await pg.waitForTimeout(400);
+const scr = await pg.locator('.pane.focus .screen').innerText().catch(() => "");
+check("clicking it shows how full the context is, in the chat (not 'not available')", scr.includes("Context") && scr.includes("From cache") && !/not available/i.test(scr) && (await pg.locator('.pane.focus .clidrawer').count()) === 0);
+check("…with the CLI's own /context for the full breakdown", scr.includes("Full breakdown"));
+await pg.keyboard.press("Escape"); await pg.waitForTimeout(200);
+
 // /usage on the CLI engine: Tern's own usage screen, answered by the session's hidden Stream helper (no model call)
 await say("/usage", 1200);
 check("/usage shows Tern's usage screen on a CLI session (not the CLI's)", (await pg.locator('.pane.focus .clidrawer').count()) === 0 && /5-hour|Plan/.test(await pg.locator('.pane.focus .screen').innerText().catch(() => "")));

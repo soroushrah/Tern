@@ -62,7 +62,18 @@ function LiveMcp({ s }: { s: Session }) {
     <button className="chip" onClick={() => act("mcp_toggle", { serverName: m.name, enabled: m.status === "disabled" })}>{m.status === "disabled" ? "Enable" : "Disable"}</button></div>)}
     {data.mcpServers.length === 0 && <div className="small">No MCP servers configured. Add one with <code>claude mcp add</code> or in settings.</div>}</>;
 }
-function LiveContext({ s }: { s: Session }) {
+function LiveContext({ s }: { s: Session }) { return s.engine === "cli" ? <CliContext s={s} /> : <StreamContext s={s} />; }
+/** CLI engine: how full the context is (the CLI's status line); the breakdown by category is the CLI's own /context. */
+function CliContext({ s }: { s: Session }) {
+  if (!s.ctx || !s.window) return <div className="small">Claude Code reports this after its first answer in this session.</div>;
+  const p = s.ctxParts;
+  return <>
+    <Bar f={s.ctx / s.window} label={`Context · ${s.model ?? ""}`} sub={`${fmtK(s.ctx)} of ${fmtK(s.window)}`} />
+    {p && <><Row k="From cache" v={fmtK(p.cacheRead) + " tokens"} /><Row k="Written to cache" v={fmtK(p.cacheWrite) + " tokens"} /><Row k="New input" v={fmtK(p.input) + " tokens"} /><Row k="Last answer" v={fmtK(p.output) + " tokens"} /></>}
+    <div className="crow2" style={{ marginTop: 10 }}><button className="chip" onClick={() => { void useStore.getState().send("/context", s.id); }}>Full breakdown (the CLI's /context)</button></div>
+  </>;
+}
+function StreamContext({ s }: { s: Session }) {
   const { data, err } = useCtl<{ categories: { id: string; name: string; tokens: number; kind: string }[]; totalTokens: number; maxTokens: number; percentage: number; model: string; mcpTools?: { name: string; tokens: number; serverName: string }[] }>(s.id, "get_context_usage");
   if (!data) return <Loading err={err} />;
   const used = data.categories.filter((c) => c.kind !== "free" && c.tokens > 0).sort((a, b) => b.tokens - a.tokens);

@@ -77,6 +77,7 @@ function demoStart(id: string, engine?: string): Promise<void> {
     demoCli.add(id);
     setTimeout(() => mockTermListeners.forEach((l) => l({ id: "clie:" + id, data: b64("\x1b[38;5;173m✻ Claude Code (demo CLI engine)\x1b[0m\r\n> ") })), 30);
     setTimeout(() => demoEmit(id, { type: "system", subtype: "init", session_id: "demo-cli-" + id, model: "claude-opus-5-5", permissionMode: "default", engine: "cli" }), 40);
+    setTimeout(() => demoEmit(id, { type: "tern", what: "context", used: 212000, size: 1000000, parts: { input: 4, cacheRead: 205000, cacheWrite: 6800, output: 196 } }), 60); // from the status line
   } else demoCli.delete(id);
   return Promise.resolve();
 }

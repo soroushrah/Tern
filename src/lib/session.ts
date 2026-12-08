@@ -6,6 +6,7 @@ export interface ConvoFields {
   msgs: Msg[]; status: Status; cliId?: string; model?: string; info?: SessionInfo;
   ctx?: number; window?: number; usage: Usage; cost: number; lastTotal?: number;
   todos?: Todo[]; tasks?: BgTask[]; suggestion?: string; thinkingTokens?: number; compacting?: boolean; turns: number;
+  /** CLI engine: what fills the context, from the CLI's status line */ ctxParts?: { input: number; cacheRead: number; cacheWrite: number; output: number };
 }
 export const blankConvo = (): ConvoFields => ({ msgs: [], status: "idle", usage: { ...ZERO_USAGE }, cost: 0, turns: 0 });
 
@@ -49,6 +50,7 @@ function applyBlocks(list: Msg[], blocks: Msg[], now: number): Msg[] {
 export function reduce(s: ConvoFields, ev: Ev, now = Date.now()): Partial<ConvoFields> {
   switch (ev.t) {
     case "init": return { cliId: ev.sessionId || s.cliId, model: ev.model ?? s.model, info: ev.info.tools || !s.info ? ev.info : { ...s.info, model: ev.info.model ?? s.info.model } };
+    case "ctx": return ev.used && ev.size ? { ctx: ev.used, window: ev.size, ctxParts: ev.parts } : {};
     case "tern": // CLI engine
       if (ev.what === "busy") return s.status === "working" || s.status === "waiting" ? {} : { status: "working" };
       if (ev.what === "prompt" && ev.text) { // typed in the CLI itself; one you sent from the chat is already here
