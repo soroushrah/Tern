@@ -48,3 +48,12 @@ pub fn pulse(color: Hsla) -> impl IntoElement {
 }
 /// .sdot
 pub fn sdot(color: Hsla) -> gpui_kit::Div { div().size(px(7.)).rounded(px(4.)).bg(color).flex_none() }
+
+#[cfg(test)]
+thread_local! { pub static PROBES: std::cell::RefCell<std::collections::HashMap<String, gpui_kit::Bounds<gpui_kit::Pixels>>> = Default::default(); }
+/// In UI tests, records where an element was drawn (its parent's bounds) under a name; nothing in the app.
+#[allow(unused_variables)]
+pub fn probe(name: impl Into<String>) -> gpui_kit::AnyElement {
+    #[cfg(test)] { let n = name.into(); return gpui_kit::canvas(move |b, _, _| { PROBES.with(|p| p.borrow_mut().insert(n.clone(), b)); }, |_, _, _, _| {}).absolute().inset_0().into_any_element() }
+    #[cfg(not(test))] { div().into_any_element() }
+}

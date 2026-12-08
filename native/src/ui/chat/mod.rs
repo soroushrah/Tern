@@ -169,6 +169,7 @@ impl Workspace {
         self.chat.drafts.insert(sid.to_string(), text.to_string());
         if let Some(u) = self.panes_ui.get(sid) { let inp = u.input.clone(); let t = text.to_string(); inp.update(cx, |s, cx| { s.set_value(t.clone(), window, cx); let end = s.value().len(); s.set_selected_range(end..end, cx); }); }
     }
+    pub fn slash_items_pub(&self, sid: &str) -> Vec<(String, String, String)> { self.slash_items(sid) }
     fn slash_items(&self, sid: &str) -> Vec<(String, String, String)> {
         let text = self.draft(sid);
         let Some(q) = text.strip_prefix('/').filter(|r| !r.contains(char::is_whitespace)).map(|r| r.to_lowercase()) else { return vec![] };
@@ -455,6 +456,10 @@ impl Workspace {
         div().id(SharedString::from(format!("pane-{sid}"))).key_context("Pane").relative().flex_1().min_w_0().min_h_0().flex().flex_col().rounded(px(14.))
             .when(multi, |d| d.bg(t.island2).border_1().border_color(if focused { t.clay.opacity(0.55) } else { t.bd }).overflow_hidden().when(!focused, |d| d.opacity(0.93)))
             .on_mouse_down(gpui_kit::MouseButton::Left, cx.listener(move |w, _, _, cx| { if w.project().and_then(|p| p.active_session.clone()).as_deref() != Some(sid3.as_str()) { w.set_session(&sid3, cx); } }))
+            .on_mouse_up(gpui_kit::MouseButton::Left, cx.listener(|w, _, window, cx| { // copy on select, like the CLI
+                if !w.saved.settings.copy_on_select { return }
+                cx.defer_in(window, |w, window, cx| { if gpui_base::TextSelection::has_selection(window, cx) { let t = gpui_base::TextSelection::selected_text(window, cx); if !t.trim().is_empty() { cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(t)); w.flash("Copied", cx); } } });
+            }))
             .on_action(cx.listener(move |w, _: &CStop, _, cx| { if w.sess(&sid4).is_some_and(is_busy) { w.stop(&sid4, cx); } else { cx.propagate(); } }))
             .when(multi || s.wt.is_some(), |d| d.child(self.pane_header(t, &s, index, multi, cx)))
             .when_some(self.find_bar(t, &sid, cx), |d, f| d.child(f))

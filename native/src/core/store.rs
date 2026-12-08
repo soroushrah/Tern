@@ -67,8 +67,12 @@ impl Default for Layout { fn default() -> Self { Layout { tree: 264., claude: 39
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Saved { pub projects: Vec<Project>, #[serde(rename = "activeId")] pub active_id: Option<String>, pub settings: Settings, pub layout: Layout, #[serde(rename = "showTree", default = "yes")] pub show_tree: bool }
 
-pub fn state_path() -> std::path::PathBuf { std::path::Path::new(&std::env::var("HOME").unwrap_or_default()).join(".tern/native/state.json") }
-pub fn load() -> Saved { std::fs::read_to_string(state_path()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default() }
+pub fn state_path() -> std::path::PathBuf { if let Ok(p) = std::env::var("TERN_NATIVE_STATE") { return p.into() } std::path::Path::new(&std::env::var("HOME").unwrap_or_default()).join(".tern/native/state.json") }
+/// The saved state; the first time, what today's Tern (web build) had: projects, sessions, settings, layout.
+pub fn load() -> Saved {
+    if let Some(s) = std::fs::read_to_string(state_path()).ok().and_then(|t| serde_json::from_str(&t).ok()) { return s }
+    let s = super::import::from_web().unwrap_or_default(); save(&s); s
+}
 pub fn save(s: &Saved) {
     let p = state_path(); let _ = std::fs::create_dir_all(p.parent().unwrap());
     if let Ok(t) = serde_json::to_string(s) { let tmp = p.with_extension("tmp"); if std::fs::write(&tmp, t).is_ok() { let _ = std::fs::rename(tmp, p); } }

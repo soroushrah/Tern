@@ -32,8 +32,20 @@ pub fn act(ws: &WeakEntity<Workspace>, f: impl Fn(&mut Workspace, &mut Window, &
 }
 fn eid(sid: &str, idx: usize, what: &str) -> ElementId { ElementId::Name(SharedString::from(format!("{sid}:{idx}:{what}"))) }
 
+/// Text shown exactly as typed, through the Markdown view (so it joins the conversation's selection): every
+/// punctuation mark escaped, line breaks kept, leading spaces kept.
+pub fn literal_md(t: &str) -> String {
+    let mut o = String::with_capacity(t.len() * 2);
+    for line in t.split('\n') {
+        let lead = line.len() - line.trim_start_matches(' ').len();
+        for _ in 0..lead { o.push('\u{00a0}'); }
+        for ch in line[lead..].chars() { if ch.is_ascii_punctuation() { o.push('\\'); } o.push(ch); }
+        o.push_str("  \n");
+    }
+    o
+}
 pub fn markdown(id: ElementId, text: &str, t: &Theme, size: f32) -> AnyElement {
-    div().w_full().text_size(px(size)).line_height(px(size * 1.6)).text_color(t.ai_tx)
+    div().relative().child(probe(format!("{id}"))).w_full().text_size(px(size)).line_height(px(size * 1.6)).text_color(t.ai_tx)
         .child(TextView::markdown(id, text.to_string()).selectable(true)).into_any_element()
 }
 fn code_block(id: ElementId, lang: &str, code: &str, t: &Theme) -> AnyElement {
@@ -60,7 +72,7 @@ pub fn msg_row(t: &Theme, m: &Msg, c: &RowCtx, cx: &mut App) -> Option<AnyElemen
                 div().group(group.clone()).relative().max_w(gpui_kit::relative(0.88)).px(px(14.)).py(px(10.)).bg(t.bubble).rounded_tl(px(14.)).rounded_tr(px(14.)).rounded_bl(px(14.)).rounded_br(px(4.))
                     .text_size(px(size)).line_height(px(size * 1.6)).text_color(t.tx)
                     .children(images.iter().map(|_| div().text_color(t.mu).text_size(px(12.)).child("🖼 image")))
-                    .child(gpui_base::SelectableText::new(eid(&c.sid, idx, "u"), text.clone()))
+                    .child(div().relative().child(probe(format!("{}:{}:u", c.sid, idx))).child(TextView::markdown(eid(&c.sid, idx, "u"), literal_md(text)).selectable(true)))
                     .child(div().absolute().top(px(4.)).right(px(6.)).flex().gap(px(4.)).child(small("rew", "Rewind").on_click(rew)).child(small("edit", "Edit").on_click(edit))))
                 .into_any_element()
         }

@@ -7,6 +7,7 @@ pub use backend::{claude_bin, extras};
 mod core;
 mod theme;
 mod ui;
+#[cfg(test)] mod uitests;
 
 use gpui_kit::{point, px, size, App, AppContext, Bounds, TitlebarOptions, WindowBounds, WindowOptions};
 use std::borrow::Cow;
