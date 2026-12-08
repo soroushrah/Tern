@@ -96,20 +96,12 @@ Ask in the chat: "make a small HTML page about X and publish it as an artifact" 
 - Every chat session gets a hidden one-line system note telling Claude to publish artifacts with publish_artifact (not shown in the chat). Sessions started before this update: press ↻ once.
 - publish_artifact speed/reliability: an update to an existing link takes ~8–13 s (checked 3/3). The helper uses the chat session's model, runs in ~/.tern/publisher without your MCP servers/hooks, allows only the Artifacts publish when Claude Code asks permission (public pages), and reports a failure reason within seconds. Its last run is logged at ~/.tern/publisher/last-run.log.
 
-## Claude CLI view (left menu, Claude mark with ›_)
-The real interactive `claude` (not `-p`), one session per pane, with Tern's input bar under it. Automated: `node e2e/cli.mjs` (needs `npm run dev`).
-- Click the ›_ Claude button in the left menu: a pane starts `claude --session-id <id>` in the project. Everything the CLI has works as in a terminal (Artifacts, / commands, dialogs).
-- Type in the bar, Enter sends; ⌥Enter or ⇧Enter for a new line (several lines go to the CLI as one paste). ✨ Improve (⌘⇧I) rewrites the draft first; 🎤 starts macOS Dictation; pasting an image passes it to the CLI (Ctrl+V).
-- With the bar empty, ↑ ↓ Enter Esc Tab ⇧Tab go to the CLI, for its own pickers and permission dialogs; Ctrl+C always does. You can also click into the CLI and type there.
-- Split · new session adds a pane beside the others; Resume… opens an earlier conversation (from the chat, a terminal or this view). ↻ restarts with `--resume`; ✕ closes (the conversation stays).
-- File paths in the output (src/x.ts:12) open in the editor. Open in chat (speech-bubble icon) moves the conversation to the chat view; the chat's Continue in terminal button opens it here.
-- **Rich** (pane header) opens the same session beside the CLI, read live from Claude's session log: your messages, rendered text, tool cards with results and diffs, thinking, and tokens per turn. The % in the header is how full the context is (assumes a 200k window unless the model id ends in [1m]).
-- ⌘F in the view (or the 🔍 in a pane) searches that pane's whole conversation with highlights; Enter / ⇧Enter step, Esc closes.
-
 ## Chat engine: Stream or CLI
 Each chat session has an engine chip next to the permission mode: **Stream** (`claude -p`, as before) or **CLI** (the real interactive `claude` runs hidden behind the same chat). Click it to switch; the conversation continues (`--resume`). Settings → Claude → Engine sets it for new sessions.
 - CLI engine: messages, tool cards, sub-agents, permission cards, Claude's questions and plan approval all show as usual. They come from the session log, Claude Code hooks and its status line (passed with `--settings`; your own settings files are untouched). Images are attached by pasting their file path into the CLI.
 - Replies appear a block at a time (the log is written per block), not word by word.
-- The ›_ chip shows the real CLI screen in a drawer. It opens by itself when the CLI shows a dialog of its own (or sits at a start screen); type there, Esc closes CLI dialogs. Text typed there shows in the chat too.
+- Questions, permission requests and plan approval are answered in the chat's own cards. The real CLI screen (›_ chip) covers the whole chat pane; it opens by itself only for what the chat cannot show (an MCP server asking for input, a start screen such as "trust this folder") and closes by itself when the CLI goes on. Text typed there shows in the chat too. Back to chat closes it.
+- No Tern queue on the CLI engine: a message sent while Claude works goes straight to the CLI, which queues it itself.
+- CLI is the default engine for new sessions; existing sessions keep theirs.
 - /mcp, /usage, /context, /status, /btw, /skills, /rewind and similar open the CLI's own version in the drawer. Model and effort changes restart the CLI with --model / --effort (the CLI's /model would also change your default).
 - Automated: `node e2e/clieng.mjs` (demo), `cargo test clieng` (translation), and against the real CLI: `cd src-tauri && cargo build && TERN_LIVE=1 cargo test live_cli_engine -- --ignored --nocapture` (one short turn: Bash permission, a question, the result).

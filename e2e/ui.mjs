@@ -4,6 +4,7 @@ const pg = await (await b.newContext({ viewport: { width: 1440, height: 900 } })
 const errs = []; pg.on("pageerror", (e) => errs.push("PAGEERR " + e.message)); pg.on("console", (m) => m.type() === "error" && errs.push("CONSOLE " + m.text()));
 const ok = []; const bad = [];
 const check = (n, c) => (c ? ok : bad).push(n);
+await pg.addInitScript(() => { const k = "tern.settings.v1"; const s = JSON.parse(localStorage.getItem(k) || "{}"); if (!s.claudeEngine) localStorage.setItem(k, JSON.stringify({ ...s, claudeEngine: "stream" })); }); // these tests cover the Stream engine
 await pg.goto("http://localhost:1420/"); await pg.waitForTimeout(500);
 check("welcome shown", await pg.locator(".welcome").count() === 1);
 await pg.screenshot({ path: "e2e/out/0-welcome.png" });

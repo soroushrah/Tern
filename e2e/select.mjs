@@ -5,6 +5,7 @@ const b = await webkit.launch({ headless: true });
 const pg = await (await b.newContext({ viewport: { width: 2560, height: 1300 } })).newPage();
 const errs = []; pg.on("pageerror", (e) => errs.push("PAGEERR " + e.message));
 const ok = [], bad = []; const check = (n, c) => (c ? ok : bad).push(n);
+await pg.addInitScript(() => { const k = "tern.settings.v1"; const s = JSON.parse(localStorage.getItem(k) || "{}"); if (!s.claudeEngine) localStorage.setItem(k, JSON.stringify({ ...s, claudeEngine: "stream" })); }); // these tests cover the Stream engine
 await pg.goto("http://localhost:1420/"); await pg.waitForTimeout(400);
 await pg.click('[aria-label="Open folder"]'); await pg.waitForTimeout(500);
 await pg.keyboard.press("Meta+Backquote"); await pg.waitForTimeout(300);

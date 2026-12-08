@@ -22,8 +22,6 @@ export interface Hist { id: string; title: string; mtime: number; turns: number;
 export type ClaudeEvent = { id: string; line?: string; done?: boolean; exited?: boolean; code?: number; stderr?: string };
 
 const b64 = (t: string) => { const u = new TextEncoder().encode(t); let r = ""; u.forEach((c) => (r += String.fromCharCode(c))); return btoa(r); };
-/** demo CLI view: which session each demo terminal runs, and which sessions were sent a message */
-const demoCliSid = new Map<string, string>(), demoTalked = new Set<string>();
 export const inTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 
 // ---- in-memory demo backend, used when the UI runs in a plain browser (tests, screenshots)
@@ -96,6 +94,10 @@ function demoWrite(id: string, line: string): Promise<void> {
   if (j.type === "user") {
     const c = j.message.content; const t = typeof c === "string" ? c : c.filter((b: any) => b.type === "text").map((b: any) => b.text).join(" ");
     if (demoCli.has(id) && t.trim().startsWith("/")) { demoEmit(id, { type: "tern", what: "slash", text: t }); return Promise.resolve(); } // like the real engine: the CLI handles it
+    if (demoCli.has(id) && t.includes("cli dialog")) { // like an MCP server asking for input: the engine shows the CLI, then the CLI goes on
+      demoEmit(id, { type: "tern", what: "busy" }); demoEmit(id, { type: "tern", what: "terminal", why: "An MCP server wants input" });
+      setTimeout(() => demoEmit(id, { type: "tern", what: "terminal_done" }), 900);
+    }
     demoTurn(id, t);
   }
   else if (j.type === "control_response") { const k = demoAwait.get(j.response.request_id); if (k) { demoAwait.delete(j.response.request_id); k(j.response.response); } }
@@ -288,7 +290,7 @@ export const api = {
     { id: "demo-old-1", title: "fix the cart drawer count", mtime: Math.floor(Date.now() / 1000) - 7200, turns: 4, branch: "main" },
     { id: "demo-old-2", title: "add idempotency key to checkout", mtime: Math.floor(Date.now() / 1000) - 90000, turns: 9, branch: "feature/checkout" },
     { id: "demo-old-3", title: "migrate ranker to async", mtime: Math.floor(Date.now() / 1000) - 86400 * 12, turns: 2, branch: "" }])),
-  claudeTranscript: (root: string, id: string): Promise<string[]> => (inTauri ? invoke("claude_transcript", { root, id }) : /^[0-9a-f]{8}-[0-9a-f]{4}-/.test(id) && !demoTalked.has(id) ? Promise.resolve([]) : Promise.resolve([
+  claudeTranscript: (root: string, id: string): Promise<string[]> => (inTauri ? invoke("claude_transcript", { root, id }) : Promise.resolve([
     JSON.stringify({ type: "user", message: { role: "user", content: "fix the cart drawer count" } }),
     JSON.stringify({ type: "assistant", message: { id: "dm1", model: "claude-opus-5-5", usage: { input_tokens: 12, output_tokens: 80, cache_read_input_tokens: 18000, cache_creation_input_tokens: 2000 }, content: [{ type: "tool_use", id: "dt1", name: "Read", input: { file_path: root + "/resources/js/cart.ts" } }] } }),
     JSON.stringify({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: "dt1", content: "export const count = 0;" }] } }),
@@ -347,11 +349,6 @@ export const api = {
   onLsp: async (fn: (e: LspEvent) => void): Promise<() => void> => (inTauri ? listen<LspEvent>("lsp", (e) => fn(e.payload)) : () => {}),
   termOpen: (id: string, cwd: string, cols: number, rows: number, command?: string, env?: [string, string][]): Promise<void> => {
     if (inTauri) return invoke("term_open", { id, cwd, cols, rows, command: command ?? null, env: env ?? null });
-    if (command?.startsWith("claude ")) { // demo: the interactive CLI stays open and echoes what it is sent
-      const sid = command.match(/'([^']+)'/)?.[1]; if (sid) demoCliSid.set(id, sid);
-      setTimeout(() => mockTermListeners.forEach((l) => l({ id, data: b64(`\x1b[38;5;173m✻ Claude Code (demo)\x1b[0m  ${command}\r\nSee src/lib/cli.ts:12 for how it starts.\r\n> `) })), 30);
-      return Promise.resolve();
-    }
     if (command) { // demo: a "task" prints its command, then finishes (exit code 1 when the command contains "fail")
       setTimeout(() => mockTermListeners.forEach((l) => l({ id, data: b64(`$ ${command}\r\nrunning...\r\n`) })), 30);
       setTimeout(() => mockTermListeners.forEach((l) => l({ id, exit: true, code: command.includes("fail") ? 1 : 0 })), /gradlew|xcodebuild|cap run/.test(command) ? 2500 : 400);
@@ -367,8 +364,6 @@ export const api = {
   sysMemory: (): Promise<Mem> => (inTauri ? invoke("sys_memory") : Promise.resolve({ total_gb: 8, used_pct: 55 })),
   termWrite: (id: string, data: string): Promise<void> => {
     if (inTauri) return invoke("term_write", { id, data });
-    ((window as unknown as { __termWrites?: [string, string][] }).__termWrites ??= []).push([id, data]); // for the browser tests
-    if (data === "\r" && demoCliSid.has(id)) demoTalked.add(demoCliSid.get(id)!);
     mockTermListeners.forEach((l) => l({ id, data: b64(data === "\r" ? "\r\n$ " : data) }));
     return Promise.resolve();
   },

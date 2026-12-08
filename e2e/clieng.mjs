@@ -11,11 +11,14 @@ const box = pg.locator('textarea[aria-label="Ask Claude"]').first();
 const stream = pg.locator(".pane.focus .stream");
 const say = async (t, wait) => { await box.click(); await box.fill(t); await box.press("Enter"); await pg.waitForTimeout(wait); };
 
-await say("hello there", 2500);
 const chip = pg.locator('.pane.focus [aria-label="Engine"]');
-check("a session starts on the Stream engine (claude -p)", (await chip.innerText()) === "Stream");
+await say("hello there", 2500);
+check("a new session starts on the CLI engine (the default)", (await chip.innerText()) === "CLI");
 await chip.click(); await pg.waitForTimeout(300);
-check("the chip switches the session to the CLI engine", (await chip.innerText()) === "CLI" && (await pg.locator('.pane.focus [aria-label="CLI screen"]').count()) === 1);
+check("the chip switches it to the Stream engine", (await chip.innerText()) === "Stream" && (await pg.locator('.pane.focus [aria-label="CLI screen"]').count()) === 0);
+await say("on stream", 2600);
+await chip.click(); await pg.waitForTimeout(300);
+check("…and back to CLI", (await chip.innerText()) === "CLI" && (await pg.locator('.pane.focus [aria-label="CLI screen"]').count()) === 1);
 const users0 = await stream.locator(".user").count();
 await say("hello again", 2600);
 check("the same chat keeps going on the CLI engine (your message, Claude's reply)", (await stream.locator(".user").count()) === users0 + 1 && (await stream.innerText()).includes("demo reply"));
@@ -23,7 +26,8 @@ check("the same chat keeps going on the CLI engine (your message, Claude's reply
 // a screen that needs Claude's -p control channel opens the CLI's own version instead
 await say("/mcp", 600);
 const drawer = pg.locator('.pane.focus [aria-label="CLI screen"].clidrawer');
-check("/mcp hands over to the real CLI and shows its screen in the drawer", await drawer.isVisible() && (await drawer.locator(".xterm-rows").innerText()).includes("Claude Code (demo CLI engine)"));
+check("/mcp hands over to the real CLI and shows its screen", await drawer.isVisible() && (await drawer.locator(".xterm-rows").innerText()).includes("Claude Code (demo CLI engine)"));
+check("the CLI screen covers the whole chat, input box included (purely the CLI)", await pg.evaluate(() => { const d = document.querySelector(".pane.focus .clidrawer").getBoundingClientRect(); const c = document.querySelector(".pane.focus .composer").getBoundingClientRect(); return d.top <= c.top && d.bottom >= c.bottom; }));
 check("…not Tern's own MCP screen", (await pg.locator('.pane.focus [aria-label="Claude Code MCP"], .pane.focus .screen').count()) === 0);
 check("…and the chat is not left 'working'", (await pg.locator('.pane.focus [aria-label="Stop"]').count()) === 0);
 
@@ -37,16 +41,29 @@ await pg.locator('.pane.focus [aria-label="CLI screen"]').click(); await pg.wait
 check("the CLI screen chip opens it again, with what it showed before", (await pg.locator('.pane.focus .clidrawer .xterm-rows').innerText()).includes("typed in the cli"));
 await pg.locator('.pane.focus [aria-label="Close CLI screen"]').click();
 
+// a dialog of the CLI's own opens its screen by itself, and it closes again when the CLI goes on
+await say("trigger a cli dialog please", 400);
+check("a dialog the chat cannot show opens the real CLI by itself", await pg.locator('.pane.focus .clidrawer').isVisible());
+await pg.waitForTimeout(1200);
+check("…and it closes by itself when the CLI goes on", (await pg.locator('.pane.focus .clidrawer').count()) === 0);
+await pg.waitForTimeout(2600);
+
+// no Tern queue on the CLI engine: a message typed while Claude works goes straight to the CLI (it queues it itself)
+await say("first long task", 300);
+const n0 = await stream.locator(".user").count();
+await say("second, typed while working", 300);
+check("while Claude works, the next message goes straight to the CLI (no Tern queue)", (await stream.locator(".user").count()) === n0 + 1 && (await pg.locator('.pane.focus .queued, .pane.focus [aria-label="Queued messages"]').count()) === 0);
+await pg.waitForTimeout(5000);
+
 // ✨ Improve works without the -p control channel
 await box.click(); await box.fill("fix teh test pls"); await pg.locator('.pane.focus [aria-label="Improve prompt"]').click(); await pg.waitForTimeout(800);
 check("✨ Improve works on the CLI engine (rewrites the draft, nothing sent)", (await box.inputValue()) !== "fix teh test pls" && (await box.inputValue()).length > 0);
 await box.fill("");
 
-// and back
+// the conversation goes on across engines
 await chip.click(); await pg.waitForTimeout(300);
-check("the chip switches back to Stream", (await chip.innerText()) === "Stream" && (await pg.locator('.pane.focus [aria-label="CLI screen"]').count()) === 0);
 await say("and stream again", 2600);
-check("…and the conversation continues there", (await stream.locator(".user").last().innerText()).includes("and stream again"));
+check("switching engines keeps the conversation going", (await chip.innerText()) === "Stream" && (await stream.locator(".user").last().innerText()).includes("and stream again"));
 
 // default engine for new sessions
 await pg.keyboard.press("Meta+Comma"); await pg.waitForTimeout(300);

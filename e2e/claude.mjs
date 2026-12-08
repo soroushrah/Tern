@@ -4,6 +4,7 @@ const b = await chromium.launch({ executablePath: "/Applications/Google Chrome.a
 const pg = await (await b.newContext({ viewport: { width: 1440, height: 900 } })).newPage();
 const errs = []; pg.on("pageerror", (e) => errs.push("PAGEERR " + e.message)); pg.on("console", (m) => m.type() === "error" && !m.text().includes("404") && errs.push("CONSOLE " + m.text()));
 const ok = [], bad = []; const check = (n, c) => (c ? ok : bad).push(n);
+await pg.addInitScript(() => { const k = "tern.settings.v1"; const s = JSON.parse(localStorage.getItem(k) || "{}"); if (!s.claudeEngine) localStorage.setItem(k, JSON.stringify({ ...s, claudeEngine: "stream" })); }); // these tests cover the Stream engine
 await pg.goto("http://localhost:1420/"); await pg.waitForTimeout(400);
 await pg.click('[aria-label="Open folder"]'); await pg.waitForTimeout(500);
 await pg.keyboard.press("Meta+Backquote"); await pg.waitForTimeout(300);
@@ -254,10 +255,9 @@ check("Esc closes search and clears the highlights", (await fin.count()) === 0 &
 // restart this session's Claude
 await pg.locator('.pane.focus [aria-label="Restart Claude"]').click(); await pg.waitForTimeout(900);
 check("↻ restarts Claude for the session and keeps the conversation", (await pg.locator(".toast").allInnerTexts()).some((t) => t.includes("Claude restarted")) && (await stream.locator(".user").count()) > 3);
-// continue the same conversation in the interactive CLI (the Claude CLI view)
-await pg.locator('.pane.focus [aria-label="Continue in terminal"]').click(); await pg.waitForTimeout(900);
-check("Continue in terminal opens the Claude CLI view running claude --resume for this session", (await pg.locator('[aria-label="Claude CLI"].cliview .xterm-rows').last().innerText()).includes("claude --resume"));
-await pg.locator('nav [aria-label="Claude CLI"]').click(); await pg.waitForTimeout(400); // back to the chat
+// continue the same conversation in the interactive CLI (terminal panel)
+await pg.locator('.pane.focus [aria-label="Continue in terminal"]').click(); await pg.waitForTimeout(600);
+check("Continue in terminal opens a terminal tab running claude --resume for this session", (await pg.locator("body").innerText()).includes("Claude CLI ·"));
 // auto-scroll follows only while you are at the bottom
 await say("long reply please", 900);
 const atEnd = () => stream.evaluate((e) => e.scrollHeight - e.scrollTop - e.clientHeight < 48);

@@ -2,12 +2,12 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useStore, Project, Session, Split, paneIds, cwdOf, ctl, warmSession } from "../lib/store";
 import { recommendedOption, endsWithQuestion, SUGGEST_PROMPT } from "../lib/suggest";
 import { caretNear, onText } from "../lib/caret";
-import { improveDraft } from "../lib/cli";
+import { improveDraft } from "../lib/improve";
 import { make as makeTerm, writers as termWriters } from "../lib/terms";
 /** Screens that read Claude's -p control channel: with the CLI engine the CLI's own version opens in the drawer instead. */
 const CLI_OWN_SCREENS = new Set<string>(["mcp", "usage", "context", "status", "side", "workspace", "ultra", "remote", "chrome", "skills", "rewind"]);
 /** The real CLI behind a CLI-engine session: its own dialogs, menus and start screens, with the keyboard. */
-function CliDrawer({ sid, onClose }: { sid: string; onClose: () => void }) {
+function CliDrawer({ sid, why, onClose }: { sid: string; why: boolean; onClose: () => void }) {
   const host = useRef<HTMLDivElement>(null);
   useEffect(() => {
     const id = "clie:" + sid; termWriters.set(id, (d) => { void api.clieKeys(sid, d); });
@@ -18,7 +18,7 @@ function CliDrawer({ sid, onClose }: { sid: string; onClose: () => void }) {
     return () => ro.disconnect();
   }, [sid]);
   return <div className="clidrawer" aria-label="CLI screen">
-    <div className="clidhead"><Icon n="term" s={13} /><b>The real CLI behind this chat</b><span className="mu">type here for its own dialogs and menus · Esc closes them</span><span className="spacer" /><button className="iconbtn" aria-label="Close CLI screen" onClick={onClose}>✕</button></div>
+    <div className="clidhead"><Icon n="term" s={13} /><b>Claude CLI</b><span className="mu">{why ? "it is asking something the chat cannot show — answer here; this closes by itself when it goes on" : "the real CLI behind this chat"}</span><span className="spacer" /><button className="chip" aria-label="Close CLI screen" onClick={onClose}>Back to chat</button></div>
     <div className="clidterm" ref={host} />
   </div>;
 }
@@ -426,6 +426,7 @@ function SessionPane({ p, s, index, multi, focused }: { p: Project; s?: Session;
     <SidCtx.Provider value={s?.id ?? ""}><OpenAgent.Provider value={setAgentId}><ExpandAll.Provider value={expandAll || !!find}>
     <div className={"pane" + (focused ? " focus" : "") + (multi ? " multi" : "")} data-pane={index} onMouseDown={marginDrag} onMouseDownCapture={() => { if (s && !focused) setSession(s.id); }}
       onKeyDownCapture={(e) => { if (e.ctrlKey && !e.metaKey && !e.altKey && e.key.toLowerCase() === "c" && (s?.status === "working" || s?.status === "waiting")) { e.preventDefault(); e.stopPropagation(); stop(); } }}>
+      {s?.engine === "cli" && s.cliTerm && <CliDrawer sid={s.id} why={s.cliTerm === "auto"} onClose={() => { useStore.getState().showCliTerm(s.id, false); setTimeout(() => taRef.current?.focus(), 0); }} />}
       {multi || s?.wt ? <PaneHeader s={s} index={index} multi={multi} onReview={() => s?.wt && setDiff({ title: `${s.wt.branch} → ${s.wt.base}`, a: s.wt.baseSha, files: [] })} /> : null}
       {agentOpen && s && <AgentView m={agentOpen} all={agents} onOpen={setAgentId} onClose={() => setAgentId(null)} live={s.status === "working"} />}
       {taskOpen && s && <TaskView sid={s.id} task={s.tasks?.find((t) => t.id === taskOpen)} id={taskOpen} onClose={() => setTaskOpen(null)} />}
@@ -474,7 +475,6 @@ function SessionPane({ p, s, index, multi, focused }: { p: Project; s?: Session;
         </div>}
         {changed > 0 && changed !== hideChanged && (!multi || focused) && <div className="changes"><Icon n="diff" c="var(--clay)" /><span>{changed} file{changed > 1 ? "s" : ""} changed</span><span className="spacer" /><button className="primary" onClick={() => setCenter("review")}>Review</button><button className="iconbtn" aria-label="Hide changes bar" title="Hide (it comes back if more files change)" onClick={() => setHideChanged(changed)}>✕</button></div>}
         {statusLine && <div className="statusline" aria-label="Status line">{statusLine}</div>}
-        {s?.engine === "cli" && s.cliTerm && <CliDrawer sid={s.id} onClose={() => { useStore.getState().showCliTerm(s.id, false); taRef.current?.focus(); }} />}
         <div className="composer">
           {imgs.length > 0 && <div className="imgs">{imgs.map((u, i) => <span key={i} className="imgchip"><img src={u} alt="pasted" /><button aria-label="Remove image" onClick={() => setImgs(imgs.filter((_, j) => j !== i))}>✕</button></span>)}</div>}
           <div className="tawrap">{ghost && <div className="sugghost" aria-label="Suggested prompt" title="→ or Tab to use it, or just type something else">{s!.suggestion}<kbd>→</kbd></div>}

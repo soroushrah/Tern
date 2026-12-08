@@ -169,11 +169,19 @@ pub struct Translator {
     pub status: Value,
     rate_sig: String,
     agent_tools: HashMap<String, u32>,          // sub-agent tool_use_id -> tool calls so far
+    waiting: HashSet<String>,                   // permission requests the chat is showing right now
+    screen_open: bool,                          // we asked the chat to show the CLI's own screen
 }
 
 pub enum Out { Stop }
 
 impl Translator {
+    /** The chat answered a permission request. */
+    pub fn answered(&mut self, id: &str) { self.waiting.remove(id); }
+    /** Ask the chat to show the real CLI (a dialog of its own, or a start screen). */
+    pub fn show_screen(&mut self, why: &str) -> Value { self.screen_open = true; json!({"type": "tern", "what": "terminal", "why": why}) }
+    /** The CLI went on (it printed, ran a tool or finished): the screen we opened can close again. */
+    fn moved_on(&mut self, out: &mut Vec<Value>) { if self.screen_open && self.waiting.is_empty() { self.screen_open = false; out.push(json!({"type": "tern", "what": "terminal_done"})); } }
     fn open_turn(&mut self, out: &mut Vec<Value>) {
         if self.turn.is_none() { self.turn = Some(Turn { t0: Some(Instant::now()), ..Default::default() }); out.push(json!({"type": "tern", "what": "busy"})); }
     }
@@ -204,6 +212,7 @@ impl Translator {
         match j["type"].as_str().unwrap_or("") {
             "assistant" => {
                 self.open_turn(&mut out);
+                self.moved_on(&mut out);
                 let m = &j["message"];
                 if let Some(t) = self.turn.as_mut() {
                     let id = m["id"].as_str().unwrap_or("").to_string();
@@ -224,6 +233,7 @@ impl Translator {
                 if text.trim_start().starts_with("[Request interrupted by user") {
                     if let Some(r) = self.close_turn(true) { out.push(r); }
                 } else if c.as_array().is_some_and(|a| a.iter().any(|b| b["type"] == "tool_result")) {
+                    self.moved_on(&mut out);
                     out.push(json!({ "type": "user", "message": j["message"] }));
                 }
                 // your own messages come from the UserPromptSubmit hook (exact text, no summaries or notifications)
@@ -280,21 +290,26 @@ impl Translator {
             }
             "PreToolUse" => {
                 self.open_turn(&mut out);
+                self.moved_on(&mut out);
                 if let (Some(n), Some(id)) = (e["tool_name"].as_str(), e["tool_use_id"].as_str()) { self.pending_tools.push((n.into(), id.into())); if self.pending_tools.len() > 30 { self.pending_tools.remove(0); } }
             }
             "PermissionRequest" => {
                 let tool = e["tool_name"].as_str().unwrap_or("").to_string();
                 let tuid = self.pending_tools.iter().rev().find(|(n, _)| *n == tool).map(|(_, id)| id.clone());
+                if let Some(id) = e["tern_id"].as_str() { self.waiting.insert(id.to_string()); }
                 out.push(json!({ "type": "control_request", "request_id": e["tern_id"], "request": {
                     "subtype": "can_use_tool", "tool_name": tool, "input": e["tool_input"], "tool_use_id": tuid, "permission_suggestions": e["permission_suggestions"] } }));
             }
             "Notification" => {
                 let t = e["notification_type"].as_str().unwrap_or("");
-                if matches!(t, "permission_prompt" | "elicitation_dialog" | "elicitation_url_dialog" | "agent_needs_input") {
-                    out.push(json!({"type": "tern", "what": "terminal", "why": e["message"]}));
+                // "permission_prompt" also fires (after ~6 s) while the chat's own card is asking: then it is not needed
+                let ours = t == "permission_prompt" && !self.waiting.is_empty();
+                if matches!(t, "permission_prompt" | "elicitation_dialog" | "elicitation_url_dialog" | "agent_needs_input") && !ours {
+                    let why = e["message"].as_str().unwrap_or("The CLI is asking something").to_string();
+                    out.push(self.show_screen(&why));
                 }
             }
-            "Stop" => return (out, Some(Out::Stop)),
+            "Stop" => { self.waiting.clear(); self.moved_on(&mut out); return (out, Some(Out::Stop)) }
             _ => {}
         }
         (out, None)
@@ -330,7 +345,7 @@ pub struct Eng {
     emit: Emit,
 }
 #[derive(Default)]
-struct Shared { sent: Vec<String>, mode: String }
+struct Shared { sent: Vec<String>, mode: String, answered: Vec<String> }
 
 pub struct Start { pub id: String, pub cwd: String, pub claude: String, pub exe: String, pub session: Sess, pub home: String }
 
@@ -400,6 +415,7 @@ impl Eng {
                 dec.insert("behavior".into(), json!(behavior));
                 for k in ["updatedInput", "updatedPermissions", "message", "interrupt"] { if !d[k].is_null() { dec.insert(k.into(), d[k].clone()); } }
                 if behavior == "deny" && !dec.contains_key("message") { dec.insert("message".into(), json!("The user said no.")); }
+                self.shared.lock().unwrap().answered.push(id.to_string());
                 write_atomic(&self.dir.join("decisions").join(format!("{id}.json")), Value::Object(dec).to_string().as_bytes()).map_err(|e| e.to_string())
             }
             "control_request" => {
@@ -490,6 +506,7 @@ fn follow(dir: PathBuf, log: Option<PathBuf>, mode: String, emit: Emit, stop: Ar
     let mut last_sub_scan = Instant::now() - Duration::from_secs(5);
     let send = |v: Vec<Value>| for x in v { emit(x) };
     while !stop.load(Ordering::SeqCst) {
+        for id in std::mem::take(&mut shared.lock().unwrap().answered) { tr.answered(&id); }
         // status line
         if let Ok(m) = fs::metadata(dir.join("status.json")).and_then(|m| m.modified()) {
             if Some(m) != status_mtime { status_mtime = Some(m); if let Ok(v) = fs::read_to_string(dir.join("status.json")).map(|t| serde_json::from_str::<Value>(&t).unwrap_or(Value::Null)) { if v.is_object() { send(tr.status(v)); } } }
@@ -561,7 +578,8 @@ fn follow(dir: PathBuf, log: Option<PathBuf>, mode: String, emit: Emit, stop: Ar
             if let Some(r) = tr.close_turn(false) { emit(r); }
         }
         // stuck at a startup screen (trust this folder, log in, …): show the real CLI
-        if !got_start && !watchdog && started.elapsed() > Duration::from_secs(12) { watchdog = true; emit(json!({"type": "tern", "what": "terminal", "why": "The CLI is waiting at its start screen"})); }
+        if !got_start && !watchdog && started.elapsed() > Duration::from_secs(12) { watchdog = true; emit(tr.show_screen("The CLI is waiting at its start screen")); }
+        if got_start && tr.screen_open && tr.waiting.is_empty() && watchdog { watchdog = false; let mut o = vec![]; tr.moved_on(&mut o); send(o); } // it got past the start screen
         std::thread::sleep(Duration::from_millis(80));
     }
     // drain what is left so nothing is lost
@@ -638,6 +656,23 @@ mod tests {
         assert!(t.status(json!({"rate_limits": {"five_hour": {"used_percentage": 89, "resets_at": 1796712600}}})).is_empty(), "only when it changes");
         let (o, _) = t.hook(&json!({"hook_event_name": "Notification", "notification_type": "permission_prompt", "message": "Claude needs your permission"}), &mut vec![]);
         assert_eq!(o[0]["what"], "terminal");
+    }
+
+    #[test]
+    fn the_cli_screen_does_not_open_while_the_chat_is_asking_and_closes_when_the_cli_goes_on() {
+        let mut t = Translator::default(); let mut sent = vec![];
+        t.hook(&json!({"hook_event_name": "PreToolUse", "tool_name": "AskUserQuestion", "tool_use_id": "toolu_q"}), &mut sent);
+        t.hook(&json!({"hook_event_name": "PermissionRequest", "tern_id": "q1", "tool_name": "AskUserQuestion", "tool_input": {}}), &mut sent);
+        let (o, _) = t.hook(&json!({"hook_event_name": "Notification", "notification_type": "permission_prompt", "message": "Claude needs your permission"}), &mut sent);
+        assert!(o.is_empty(), "the chat's question card is answering it: no CLI screen");
+        t.answered("q1");
+        // a dialog the chat does not handle (an MCP server asking for input) does open it…
+        let (o, _) = t.hook(&json!({"hook_event_name": "Notification", "notification_type": "elicitation_dialog", "message": "Server wants input"}), &mut sent);
+        assert_eq!(o[0]["what"], "terminal");
+        // …and it closes once the CLI goes on
+        let o = t.log_line(&line(json!({"type": "assistant", "message": {"id": "m9", "content": [{"type": "text", "text": "ok"}]}})));
+        assert!(o.iter().any(|v| v["what"] == "terminal_done"));
+        assert!(!t.log_line(&line(json!({"type": "assistant", "message": {"id": "m10", "content": []}}))).iter().any(|v| v["what"] == "terminal_done"), "only once");
     }
 
     #[test]
