@@ -48,6 +48,12 @@ pub struct Workspace {
     pub lsp_tx: futures::channel::mpsc::UnboundedSender<crate::core::lsp::Event>,
     pub lsp_status: std::collections::HashMap<String, (String, crate::core::lsp::Status)>,
     pub lsp_diag: std::collections::HashMap<String, u8>,
+    pub keymap: Vec<crate::core::keymap::Action>,
+    pub keymap_source: String,
+    pub sel_stack: std::collections::HashMap<String, Vec<std::ops::Range<usize>>>,
+    pub rename_at: Option<(String, u32, u32)>,
+    pub param_info: Option<String>,
+    pub nav: Vec<(String, usize)>, pub nav_idx: usize,
 }
 
 impl Workspace {
@@ -110,7 +116,8 @@ impl Workspace {
         let mut w = Workspace { saved, show_claude, show_term: false, center: Center::Editor, toast: None, tree: TreeState::default(), editors: Editors::default(),
             engines: std::sync::Arc::new(crate::core::engine::Engines::default()), tx, chat: Default::default(), panes_ui: Default::default(), mode_gen: Default::default(), window_active: true,
             slash_cache: Default::default(), review: None, review_ui: None, review_nonce: 0, confirm_bypass: false, confirm_bypass_for: None, cli_surfaces: Default::default(), focus_later: None,
-            terms: vec![], active_term: None, term_tx, reload_pending: false, overlay: None, retheme: false, last_shift: 0, resizing: None, lsp: Default::default(), lsp_tx, lsp_status: Default::default(), lsp_diag: Default::default() };
+            terms: vec![], active_term: None, term_tx, reload_pending: false, overlay: None, retheme: false, last_shift: 0, resizing: None, lsp: Default::default(), lsp_tx, lsp_status: Default::default(), lsp_diag: Default::default(), keymap: vec![], keymap_source: String::new(), sel_stack: Default::default(), rename_at: None, param_info: None, nav: vec![], nav_idx: 0 };
+        let (km, src) = crate::core::keymap::load(); w.keymap = km; w.keymap_source = src;
         w.lsp.off.store(std::env::var("TERN_NO_ENGINE").is_ok(), std::sync::atomic::Ordering::Relaxed);
         w.refresh_project();
         w
@@ -141,7 +148,22 @@ impl Workspace {
         if open { self.tree.load(path); }
         self.persist();
     }
-    pub fn open_file(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn open_file(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>) { self.open_file_nav(path, window, cx, true) }
+    /// Back / Forward (⌘⌥← →): where you were in which file.
+    pub fn nav_back(&mut self, d: i32, window: &mut Window, cx: &mut Context<Self>) {
+        self.nav_record(cx);
+        let n = self.nav_idx as i32 + d; if n < 0 || n as usize >= self.nav.len() { return }
+        self.nav_idx = n as usize; let (p, off) = self.nav[self.nav_idx].clone();
+        self.open_file_nav(&p, window, cx, false);
+        if let Some(d) = self.editors.docs.get(&p) { let st = d.state.clone(); st.update(cx, |s, cx| { let o = off.min(s.value().len()); s.set_selected_range(o..o, cx); s.focus(window, cx); }); }
+    }
+    fn nav_record(&mut self, cx: &mut Context<Self>) {
+        let Some(cur) = self.project().and_then(|p| p.active.clone()) else { return };
+        let off = self.editors.docs.get(&cur).map(|d| d.state.read(cx).cursor()).unwrap_or(0);
+        if self.nav.get(self.nav_idx).is_some_and(|x| x.0 == cur) { self.nav[self.nav_idx].1 = off; } else { self.nav.truncate(self.nav_idx + 1); self.nav.push((cur, off)); self.nav_idx = self.nav.len() - 1; }
+    }
+    fn open_file_nav(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>, record: bool) {
+        if record { self.nav_record(cx); }
         let fresh = !self.editors.docs.contains_key(path);
         if let Err(e) = self.editors.open(path, window, cx, |w: &mut Workspace, p: &str, cx| { if w.saved.settings.auto_save { w.schedule_save(p.to_string(), cx); } w.lsp_changed(p, cx); cx.notify(); }) { self.flash(&e, cx); return }
         if fresh { if let Some(st) = self.editors.docs.get(path).map(|d| d.state.clone()) { self.attach_lsp(path, &st, cx); } }
@@ -277,7 +299,8 @@ impl Workspace {
         let mut a = island(t).flex_1()
             .child(editor::tabs_bar(t, &p.root, &tabs, p.active.as_deref(), &|x| dirty_set.iter().any(|d| d == x), &p.touched, &on, &close));
         match p.active.as_ref().and_then(|x| self.editors.docs.get(x).map(|d| (x.clone(), d.state.clone()))) {
-            Some((path, st)) => { a = a.child(editor::crumbs(t, &p.root, &path)).child(editor::editor_view(&st, self.saved.settings.font_size)); }
+            Some((path, st)) => { a = a.child(editor::crumbs(t, &p.root, &path)).child(div().relative().flex_1().min_h_0().flex().flex_col().child(editor::editor_view(&st, self.saved.settings.font_size))
+                .when_some(self.param_info.clone(), |d, sig| d.child(div().absolute().top(px(8.)).left(px(60.)).max_w(px(640.)).px(px(12.)).py(px(8.)).rounded(px(10.)).bg(t.modal).border_1().border_color(t.bd2).shadow_lg().font_family(crate::theme::MONO).text_size(px(13.)).text_color(t.tx).child(sig)))); }
             None => { a = a.child(div().flex_1().flex().items_center().justify_center().text_color(t.fa)
                 .child(div().flex().flex_col().items_center().child(div().text_size(px(18.)).font_weight(FontWeight::SEMIBOLD).text_color(t.tx).mb(px(8.)).child("No file open")).child("Press ⇧ ⇧ to search, or pick a file in the tree"))); }
         }
@@ -377,6 +400,9 @@ impl Render for Workspace {
             .on_action(cx.listener(|w, _: &crate::ui::overlays::Settings, window, cx| w.open_overlay("settings", window, cx)))
             .on_action(cx.listener(|w, _: &crate::ui::overlays::Commit, window, cx| w.open_overlay("commit", window, cx)))
             .on_action(cx.listener(|w, _: &crate::ui::overlays::NewSession, _, cx| { w.new_session(cx); }))
+            .on_action(cx.listener(|w, a: &crate::ui::actions::RunAction, window, cx| w.run_keymap_action(&a.id.clone(), window, cx)))
+            .key_context("Workspace")
+            .on_mouse_down(gpui_kit::MouseButton::Left, cx.listener(|w, _, _, cx| { if w.param_info.take().is_some() { cx.notify(); } }))
             .on_action(cx.listener(|w, _: &crate::ui::overlays::ToggleTree, _, cx| { w.saved.show_tree = !w.saved.show_tree; w.persist(); cx.notify(); }))
             .on_action(cx.listener(|w, _: &crate::ui::overlays::GotoClass, window, cx| w.open_overlay("classes", window, cx)))
             .on_action(cx.listener(|w, _: &crate::ui::overlays::GotoFile, window, cx| w.open_overlay("files", window, cx)))

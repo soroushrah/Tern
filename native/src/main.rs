@@ -21,7 +21,7 @@ fn main() {
     gpui_kit::application().with_assets(assets::Assets).run(move |cx: &mut App| {
         gpui_kit::init(cx);
         gpui_component::init(cx);
-        ui::shell::bind_keys(cx); ui::chat::bind_keys(cx); ui::overlays::bind_keys(cx);
+        ui::chat::bind_keys(cx); ui::overlays::bind_keys(cx); ui::actions::bind(cx, &core::keymap::load().0);
         let _ = cx.text_system().add_fonts(assets::FONTS.iter().map(|b| Cow::Borrowed(*b)).collect());
         let bounds = Bounds::centered(None, size(px(1440.), px(900.)), cx);
         let opts = WindowOptions {

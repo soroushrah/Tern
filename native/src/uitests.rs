@@ -21,7 +21,7 @@ pub fn open(cx: &mut TestAppContext, st: serde_json::Value) -> (AnyWindowHandle,
     std::fs::write(&f, st.to_string()).unwrap();
     unsafe { std::env::set_var("TERN_NATIVE_STATE", &f); }
     unsafe { std::env::set_var("TERN_NO_ENGINE", "1"); } // never reach a real Claude from UI tests
-    cx.update(|cx| { gpui_kit::init(cx); gpui_component::init(cx); crate::ui::shell::bind_keys(cx); crate::ui::chat::bind_keys(cx); crate::ui::overlays::bind_keys(cx);
+    cx.update(|cx| { gpui_kit::init(cx); gpui_component::init(cx); crate::ui::shell::bind_keys(cx); crate::ui::chat::bind_keys(cx); crate::ui::overlays::bind_keys(cx); crate::ui::actions::bind(cx, &crate::core::keymap::load().0);
         let _ = cx.text_system().add_fonts(crate::assets::FONTS.iter().map(|b| std::borrow::Cow::Borrowed(*b)).collect()); });
     let mut ws = None;
     let h = cx.open_window(size(px(1440.), px(900.)), |window, cx| { let w = cx.new(|cx| Workspace::new(None, window, cx)); ws = Some(w.clone()); gpui_component::Root::new(w, window, cx) });
@@ -312,4 +312,50 @@ fn review_reverts_only_the_selected_change(cx: &mut TestAppContext) {
     cx.update(|cx| ws.update(cx, |w, cx| { let st = w.review_ui.as_ref().unwrap().state.clone(); st.update(cx, |s, cx| s.set_selected_lines(Some(gpui_component::diff::DiffLineRange::new("f.txt", gpui_component::diff::DiffSide::Modified, 7, 7)), cx)); }));
     cx.update(|cx| ws.update(cx, |w, cx| w.revert_selection(cx)));
     assert_eq!(std::fs::read_to_string(root.join("f.txt")).unwrap(), "ONE\ntwo\nthree\nfour\nfive\nsix\nseven\n");
+}
+
+fn open_editor_with(cx: &mut TestAppContext, text: &str) -> (AnyWindowHandle, Entity<Workspace>, String) {
+    let f = std::env::temp_dir().join(format!("tern-uitest-ed-{:?}.ts", std::thread::current().id())); std::fs::write(&f, text).unwrap();
+    let path = f.to_string_lossy().to_string();
+    let mut st = state(json!([]), json!({})); st["projects"][0]["tabs"] = json!([{"path": path}]); st["projects"][0]["active"] = json!(path);
+    let (h, ws) = open(cx, st); frame(cx, h); frame(cx, h);
+    cx.update_window(h, |_, window, cx| { let s = ws.read(cx).editors.docs[&path].state.clone(); s.update(cx, |x, cx| { x.focus(window, cx); x.set_selected_range(0..0, cx); }); }).unwrap();
+    frame(cx, h);
+    (h, ws, path)
+}
+fn ed(cx: &mut TestAppContext, ws: &Entity<Workspace>, path: &str) -> String { cx.read(|cx| ws.read(cx).editors.docs[path].state.read(cx).value().to_string()) }
+
+#[gpui_kit::test]
+fn jetbrains_editor_shortcuts_edit_the_code(cx: &mut TestAppContext) {
+    let (h, ws, path) = open_editor_with(cx, "let a = 1;\nlet b = 2;\nlet c = 3;\n");
+    let keys = |cx: &mut TestAppContext, id: &str| cx.read(|cx| ws.read(cx).keymap.iter().find(|a| a.id == id).and_then(|a| a.keys.first().cloned()).and_then(|k| crate::core::keymap::to_gpui(&k)).unwrap_or_else(|| panic!("{id} has a key")));
+    let k = keys(cx, "CommentByLineComment"); press(cx, h, &k);
+    assert_eq!(ed(cx, &ws, &path), "// let a = 1;\nlet b = 2;\nlet c = 3;\n", "comment");
+    press(cx, h, &k);
+    assert_eq!(ed(cx, &ws, &path), "let a = 1;\nlet b = 2;\nlet c = 3;\n", "uncomment");
+    let k = keys(cx, "EditorDuplicate"); press(cx, h, &k);
+    assert_eq!(ed(cx, &ws, &path), "let a = 1;\nlet a = 1;\nlet b = 2;\nlet c = 3;\n", "duplicate");
+    let k = keys(cx, "EditorDeleteLine"); press(cx, h, &k);
+    assert_eq!(ed(cx, &ws, &path), "let a = 1;\nlet b = 2;\nlet c = 3;\n", "delete line");
+    let k = keys(cx, "MoveLineDown"); press(cx, h, &k);
+    assert_eq!(ed(cx, &ws, &path), "let a = 1;\nlet c = 3;\nlet b = 2;\n", "move line down (the caret is on line 2 after delete, like JetBrains)");
+    let k = keys(cx, "MoveLineUp"); press(cx, h, &k);
+    assert_eq!(ed(cx, &ws, &path), "let a = 1;\nlet b = 2;\nlet c = 3;\n", "move line up");
+    let k = keys(cx, "EditorJoinLines"); press(cx, h, &k);
+    assert_eq!(ed(cx, &ws, &path), "let a = 1;\nlet b = 2; let c = 3;\n", "join lines");
+    // select "let", then the next two occurrences: three cursors
+    cx.update_window(h, |_, _, cx| { let s = ws.read(cx).editors.docs[&path].state.clone(); s.update(cx, |x, cx| x.set_selected_range(1..1, cx)); }).unwrap();
+    let k = keys(cx, "SelectNextOccurrence"); press(cx, h, &k); press(cx, h, &k); press(cx, h, &k);
+    assert_eq!(cx.read(|cx| ws.read(cx).editors.docs[&path].state.read(cx).selections().len()), 3, "multi-cursor on every `let`");
+}
+
+#[gpui_kit::test]
+fn back_and_forward_return_to_the_previous_file(cx: &mut TestAppContext) {
+    let (h, ws, path) = open_editor_with(cx, "one\n");
+    let other = std::env::temp_dir().join("tern-uitest-proj/a.py").to_string_lossy().to_string();
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.open_file(&other, window, cx))).unwrap(); frame(cx, h);
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.run_keymap_action("Back", window, cx))).unwrap(); frame(cx, h);
+    assert_eq!(cx.read(|cx| ws.read(cx).project().unwrap().active.clone()), Some(path.clone()));
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.run_keymap_action("Forward", window, cx))).unwrap(); frame(cx, h);
+    assert_eq!(cx.read(|cx| ws.read(cx).project().unwrap().active.clone()), Some(other));
 }

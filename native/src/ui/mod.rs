@@ -8,3 +8,4 @@ pub mod review;
 pub mod terminal;
 pub mod overlays;
 pub mod lspui;
+pub mod actions;

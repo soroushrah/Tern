@@ -14,15 +14,13 @@ gpui_kit::actions!(tern, [ToggleClaude, ToggleTerm, SearchEverywhere, Switcher, 
 pub fn bind_keys(cx: &mut gpui_kit::App) {
     use gpui_kit::KeyBinding as K;
     cx.bind_keys([
-        K::new("cmd-shift-a", SearchEverywhere, None), K::new("cmd-o", GotoClass, None), K::new("cmd-shift-o", GotoFile, None), K::new("cmd-alt-o", GotoSymbol, None), K::new("cmd-shift-f", FindInFiles, None),
-        K::new("cmd-e", Switcher, None), K::new("cmd-,", Settings, None), K::new("cmd-k", Commit, None), K::new("cmd-1", ToggleTree, None), K::new("cmd-shift-c", ToggleClaude, None),
-        K::new("alt-f12", ToggleTerm, None), K::new("cmd-shift-n", NewSession, None), K::new("cmd-f", ChatFind, Some("Pane")), K::new("escape", CloseOverlay, Some("Overlay")),
+        K::new("cmd-f", ChatFind, Some("Pane")), K::new("escape", CloseOverlay, Some("Overlay")), K::new("escape", CloseOverlay, Some("Workspace")),
         K::new("up", OvUp, Some("Overlay > Input")), K::new("down", OvDown, Some("Overlay > Input")), K::new("enter", OvEnter, Some("Overlay > Input")), K::new("tab", OvTab, Some("Overlay > Input")), K::new("shift-tab", OvShiftTab, Some("Overlay > Input")),
         K::new("up", OvUp, Some("Overlay")), K::new("down", OvDown, Some("Overlay")), K::new("enter", OvEnter, Some("Overlay")),
     ]);
 }
 
-pub struct Overlay { pub kind: String, pub input: Option<Entity<InputState>>, pub tab: String, pub sel: usize, pub files: Vec<String>, pub syms: Vec<Value>, pub hits: Vec<Value>, pub loading: bool, pub include: bool, pub tasks: Vec<(String, String, String)>, pub focus: gpui_kit::FocusHandle, pub _subs: Vec<Subscription> }
+pub struct Overlay { pub kind: String, pub input: Option<Entity<InputState>>, pub tab: String, pub sel: usize, pub files: Vec<String>, pub syms: Vec<Value>, pub hits: Vec<Value>, pub loading: bool, pub include: bool, pub tasks: Vec<(String, String, String)>, pub focus: gpui_kit::FocusHandle, pub fixed: bool, pub _subs: Vec<Subscription> }
 
 const TABS: [(&str, &str); 7] = [("all", "All"), ("classes", "Classes"), ("files", "Files"), ("symbols", "Symbols"), ("actions", "Actions"), ("text", "Text"), ("recent", "Recent")];
 const CLASS_KINDS: [&str; 7] = ["class", "interface", "trait", "enum", "struct", "type", "mod"];
@@ -55,7 +53,8 @@ impl Workspace {
     pub fn open_overlay(&mut self, kind: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(root) = self.project().map(|p| p.root.clone()).or_else(|| (kind == "settings" || kind == "switcher").then(String::new)) else { return };
         let (kind, tab) = match kind { "classes" | "files" | "symbols" | "text" | "actions" => ("search", kind), k => (k, "all") };
-        let input = if kind == "search" || kind == "commit" { Some(cx.new(|cx| InputState::new(window, cx).placeholder(if kind == "commit" { "Commit message" } else { "Type to search files, classes, symbols, actions…" }))) } else { None };
+        let input = if ["search", "commit", "gotoline", "rename"].contains(&kind) { Some(cx.new(|cx| InputState::new(window, cx).placeholder(match kind { "commit" => "Commit message", "gotoline" => "Line[:column]", "rename" => "New name", _ => "Type to search files, classes, symbols, actions…" }))) } else { None };
+        if kind == "rename" { if let (Some(i), Some((path, line, ch))) = (input.as_ref(), self.rename_at.clone()) { let word = std::fs::read_to_string(&path).ok().and_then(|t| t.lines().nth(line as usize).map(|l| { let c = (ch as usize).min(l.len()); let s = l[..c].rfind(|x: char| !(x.is_alphanumeric() || x == '_' || x == '$')).map(|i| i + 1).unwrap_or(0); let e = l[c..].find(|x: char| !(x.is_alphanumeric() || x == '_')).map(|i| c + i).unwrap_or(l.len()); l[s..e].to_string() })).unwrap_or_default(); i.update(cx, |st, cx| { st.set_value(word, window, cx); }); } }
         let mut subs = vec![];
         if let Some(i) = &input {
             i.update(cx, |s, cx| s.focus(window, cx));
@@ -63,7 +62,7 @@ impl Workspace {
         }
         let focus = cx.focus_handle(); if input.is_none() { window.focus(&focus, cx); }
         let tasks = if kind == "run" { detect_tasks(&root) } else { vec![] };
-        self.overlay = Some(Overlay { kind: kind.to_string(), input, tab: tab.to_string(), sel: if kind == "switcher" { self.saved.projects.iter().position(|p| Some(&p.id) == self.saved.active_id.as_ref()).unwrap_or(0) } else { 0 }, files: vec![], syms: vec![], hits: vec![], loading: kind == "search", include: false, tasks, focus, _subs: subs });
+        self.overlay = Some(Overlay { kind: kind.to_string(), input, tab: tab.to_string(), sel: if kind == "switcher" { self.saved.projects.iter().position(|p| Some(&p.id) == self.saved.active_id.as_ref()).unwrap_or(0) } else { 0 }, files: vec![], syms: vec![], hits: vec![], loading: kind == "search", include: false, tasks, focus, fixed: false, _subs: subs });
         if kind == "search" { self.index_project(cx); }
         cx.notify();
     }
@@ -80,7 +79,7 @@ impl Workspace {
         }).detach();
     }
     fn search_text_later(&mut self, cx: &mut Context<Self>) {
-        let Some(o) = self.overlay.as_ref() else { return }; if o.tab != "text" { return }
+        let Some(o) = self.overlay.as_ref() else { return }; if o.tab != "text" || o.fixed { return }
         let q = o.input.as_ref().map(|i| i.read(cx).value().to_string()).unwrap_or_default(); let inc = o.include;
         let Some(root) = self.project().map(|p| p.root.clone()) else { return };
         cx.spawn(async move |w, cx| {
@@ -98,7 +97,8 @@ impl Workspace {
         let base = |f: &str| f.rsplit('/').next().unwrap_or(f).to_string();
         let file_items = |list: &[String], n: usize| -> Vec<Item> { top(list, &q, |f| rel(f), n).into_iter().map(|f| { let r = rel(&f); let b = base(&f); Item { kind: "file", sub: r[..r.len() - b.len()].trim_end_matches('/').to_string(), title: b, path: Some(f), line: None, action: None, keys: String::new(), sk: String::new() } }).collect() };
         let sym_items = |list: &[Value], n: usize| -> Vec<Item> { top(list, &q, |s| s["name"].as_str().unwrap_or("").to_string(), n).into_iter().map(|s| Item { kind: "sym", title: s["name"].as_str().unwrap_or("").into(), sub: format!("{} · {}:{}", s["kind"].as_str().unwrap_or(""), rel(s["path"].as_str().unwrap_or("")), s["line"]), path: s["path"].as_str().map(String::from), line: s["line"].as_u64().map(|x| x as usize), action: None, keys: String::new(), sk: s["kind"].as_str().unwrap_or("").into() }).collect() };
-        let act_items = |n: usize| -> Vec<Item> { top(&ACTIONS, &q, |a| a.1.to_string(), n).into_iter().map(|a| Item { kind: "action", title: a.1.into(), sub: "Action".into(), path: None, line: None, action: Some(a.0), keys: a.2.into(), sk: String::new() }).collect() };
+        let acts: Vec<(&'static str, &'static str, String)> = self.keymap.iter().map(|a| (a.id, a.title, a.keys.first().map(|k| crate::core::keymap::label(k)).unwrap_or_default())).collect();
+        let act_items = |n: usize| -> Vec<Item> { top(&acts, &q, |a| a.1.to_string(), n).into_iter().map(|a| Item { kind: "action", title: a.1.into(), sub: "Action".into(), path: None, line: None, action: Some(a.0), keys: a.2.clone(), sk: String::new() }).collect() };
         let recent: Vec<String> = p.tabs.iter().rev().map(|t| t.path.clone()).collect();
         let classes: Vec<Value> = o.syms.iter().filter(|s| CLASS_KINDS.contains(&s["kind"].as_str().unwrap_or(""))).cloned().collect();
         let others: Vec<Value> = o.syms.iter().filter(|s| !CLASS_KINDS.contains(&s["kind"].as_str().unwrap_or(""))).cloned().collect();
@@ -112,7 +112,7 @@ impl Workspace {
     fn run_item(&mut self, it: Item, window: &mut Window, cx: &mut Context<Self>) {
         self.overlay = None;
         if let Some(p) = &it.path { self.open_file(p, window, cx); if let Some(l) = it.line { self.goto_line(p, l, window, cx); } }
-        if let Some(a) = it.action { self.run_action(a, window, cx); }
+        if let Some(a) = it.action { self.run_keymap_action(a, window, cx); }
         cx.notify();
     }
     pub fn run_action(&mut self, a: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -135,6 +135,10 @@ impl Workspace {
                 "search" => { let sel = self.overlay.as_ref().map(|o| o.sel).unwrap_or(0); if let Some(it) = self.items(cx).get(sel).cloned() { self.run_item(it, window, cx); } }
                 "switcher" => { let sel = self.overlay.as_ref().map(|o| o.sel).unwrap_or(0); self.switch_to(sel, cx); }
                 "commit" => self.do_commit(cx),
+                "gotoline" => { let v = self.overlay.as_ref().and_then(|o| o.input.as_ref()).map(|i| i.read(cx).value().to_string()).unwrap_or_default(); self.overlay = None;
+                    let mut it = v.split(':'); let line: usize = it.next().and_then(|x| x.trim().parse().ok()).unwrap_or(0); let col: usize = it.next().and_then(|x| x.trim().parse().ok()).unwrap_or(1);
+                    if line > 0 { if let Some(p) = self.project().and_then(|p| p.active.clone()) { if let Some(d) = self.editors.docs.get(&p) { let st = d.state.clone(); st.update(cx, |s, cx| s.set_cursor_position(gpui_component::input::Position { line: (line - 1) as u32, character: (col.max(1) - 1) as u32 }, window, cx)); } } } }
+                "rename" => { let v = self.overlay.as_ref().and_then(|o| o.input.as_ref()).map(|i| i.read(cx).value().trim().to_string()).unwrap_or_default(); self.overlay = None; if !v.is_empty() { self.do_rename(v, window, cx); } }
                 "run" => { let sel = self.overlay.as_ref().map(|o| o.sel).unwrap_or(0); if let Some((title, cmd, _)) = self.overlay.as_ref().and_then(|o| o.tasks.get(sel).cloned()) { self.overlay = None; self.run_in_terminal(&title, &cmd, cx); } }
                 _ => {}
             },
@@ -204,6 +208,9 @@ impl Workspace {
                     .into_any_element()
             }
             "settings" => self.settings_view(t, cx),
+            "gotoline" | "rename" => { let inp = o.input.clone().unwrap(); let title = if kind == "gotoline" { "Go to Line" } else { "Rename" };
+                modal(420.).child(div().h(px(48.)).flex().items_center().px(px(16.)).border_b_1().border_color(t.bd).font_weight(FontWeight::SEMIBOLD).child(title))
+                    .child(div().p(px(16.)).flex().flex_col().gap(px(10.)).child(Input::new(&inp)).child(div().text_size(px(12.5)).text_color(t.fa).child(if kind == "gotoline" { "Enter to go · Esc to close" } else { "Enter renames it everywhere (language server) · Esc to close" }))).into_any_element() }
             _ => return None,
         };
         let _ = window;
@@ -274,7 +281,10 @@ impl Workspace {
                 .child(row("Keep Claude warm", "minutes an idle session keeps its process (RAM); it resumes instantly after", seg!("warm", [(2u64, "2"), (5, "5"), (10, "10"), (30, "30")], st.keep_warm_min, |w: &mut Workspace, v: u64| w.saved.settings.keep_warm_min = v).into_any_element()))
                 .child(row("Show thinking live", "expand Claude's reasoning while it streams", seg!("think", onoff, st.show_thinking, |w: &mut Workspace, v: bool| w.saved.settings.show_thinking = v).into_any_element()))
                 .child(row("Suggest next prompts", "grey text in the box after each reply; → or Tab uses it (one small extra model call per reply)", seg!("sug", onoff, st.suggest_prompts, |w: &mut Workspace, v: bool| w.saved.settings.suggest_prompts = v).into_any_element()))
-                .child(row("Vim keys in the message box", "", seg!("vim", onoff, st.vim_input, |w: &mut Workspace, v: bool| w.saved.settings.vim_input = v).into_any_element())))
+                .child(row("Vim keys in the message box", "", seg!("vim", onoff, st.vim_input, |w: &mut Workspace, v: bool| w.saved.settings.vim_input = v).into_any_element()))
+                .child(div().mt(px(22.)).mb(px(8.)).text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(t.fa).flex().gap(px(6.)).child("KEYMAP").child(div().font_weight(FontWeight::NORMAL).child(format!("· {}", self.keymap_source))))
+                .child(div().flex().flex_wrap().children(self.keymap.iter().map(|a| div().w(gpui_kit::relative(0.5)).pr(px(28.)).h(px(32.)).flex().items_center().justify_between().border_b_1().border_color(t.bd).text_size(px(13.))
+                    .child(div().overflow_hidden().whitespace_nowrap().text_ellipsis().child(a.title)).child(div().flex().gap(px(4.)).children(a.keys.iter().map(|k| kbd(t, crate::core::keymap::label(k)))))))))
             .into_any_element()
     }
 }
