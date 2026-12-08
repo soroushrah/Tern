@@ -353,6 +353,8 @@ impl Translator {
             "Notification" => {
                 let t = e["notification_type"].as_str().unwrap_or("");
                 // "permission_prompt" also fires (after ~6 s) while the chat's own card is asking: then it is not needed
+                // while the chat's own card is asking, the notice is about that card. Otherwise it is a dialog only the CLI can
+                // answer (its "safety check" questions do not go to hooks): show the CLI, or Claude would wait forever
                 let ours = t == "permission_prompt" && !self.waiting.is_empty();
                 if matches!(t, "permission_prompt" | "elicitation_dialog" | "elicitation_url_dialog" | "agent_needs_input") && !ours {
                     let why = e["message"].as_str().unwrap_or("The CLI is asking something").to_string();
@@ -770,6 +772,9 @@ mod tests {
         let (o, _) = t.hook(&json!({"hook_event_name": "Notification", "notification_type": "permission_prompt", "message": "Claude needs your permission"}), &mut sent);
         assert!(o.is_empty(), "the chat's question card is answering it: no CLI screen");
         t.answered("q1");
+        // after that, a question the chat never received (a CLI safety check) does open the CLI
+        let (o, _) = t.hook(&json!({"hook_event_name": "Notification", "notification_type": "permission_prompt", "message": "Claude needs your permission to use Bash"}), &mut sent);
+        assert_eq!(o[0]["what"], "terminal", "a safety-check question only the CLI can take: shown");
         // a dialog the chat does not handle (an MCP server asking for input) does open it…
         let (o, _) = t.hook(&json!({"hook_event_name": "Notification", "notification_type": "elicitation_dialog", "message": "Server wants input"}), &mut sent);
         assert_eq!(o[0]["what"], "terminal");
@@ -1216,6 +1221,69 @@ mod live_plan_agents {
         assert!(results >= 1, "the turn ended");
         assert!(!g.iter().any(|(_, v)| v["what"] == "prompt"), "nothing shown as a message you did not type");
         assert_eq!(g.iter().filter(|(_, v)| v["what"] == "terminal").count(), 0, "the CLI screen never opened");
+        eng.stop();
+    }
+}
+
+/// Diagnosis: in auto mode, does the CLI ask Tern (PermissionRequest) for harmless Bash?
+#[cfg(test)]
+mod live_auto {
+    use super::*;
+    #[test]
+    #[ignore]
+    fn live_auto_mode_asks() {
+        if std::env::var("TERN_LIVE").is_err() { return }
+        let tern = std::env::var("TERN_HOOK_EXE").unwrap_or_else(|_| std::env::current_dir().unwrap().join("target/debug/tern").to_string_lossy().to_string());
+        let cwd = std::env::current_dir().unwrap().parent().unwrap().to_string_lossy().to_string();
+        let got: Arc<Mutex<Vec<Value>>> = Arc::default(); let g2 = got.clone();
+        let eng = Eng::start(Start { id: format!("auto{}", nanos()), cwd, claude: crate::claude_bin(), exe: tern, home: crate::extras::home(),
+            session: Sess { resume: None, fork: false, new_id: new_uuid(), mode: "auto".into(), model: None, effort: None, add_dirs: vec![], tap: true } },
+            Arc::new(move |v| g2.lock().unwrap().push(v)), Arc::new(|_| {}), Arc::new(|_| {})).unwrap();
+        let t = Instant::now(); while t.elapsed() < Duration::from_secs(30) && !got.lock().unwrap().iter().any(|v| v["subtype"] == "init") { std::thread::sleep(Duration::from_millis(100)); }
+        eng.write(&json!({"type": "user", "message": {"role": "user", "content": "Run these with Bash, one call each: `ls src`, `git status --short | head -3`, `wc -l package.json`. Then say done."}}).to_string()).unwrap();
+        let t = Instant::now();
+        while t.elapsed() < Duration::from_secs(120) {
+            std::thread::sleep(Duration::from_millis(300));
+            let reqs: Vec<Value> = got.lock().unwrap().iter().filter(|v| v["type"] == "control_request").cloned().collect();
+            for r in &reqs { let _ = eng.write(&json!({"type": "control_response", "response": {"subtype": "success", "request_id": r["request_id"], "response": {"behavior": "allow", "updatedInput": r["request"]["input"]}}}).to_string()); }
+            if got.lock().unwrap().iter().any(|v| v["type"] == "result") { break }
+        }
+        let g = got.lock().unwrap().clone();
+        let asked: Vec<String> = g.iter().filter(|v| v["type"] == "control_request").map(|v| format!("{} {}", v["request"]["tool_name"], v["request"]["input"]["command"])).collect();
+        let modes: Vec<_> = g.iter().filter(|v| v["what"] == "mode").map(|v| v["mode"].clone()).collect();
+        eprintln!("\n== auto mode through Tern ==\n  permission requests sent to the chat: {asked:#?}\n  mode reports: {modes:?}\n  screens: {}", g.iter().filter(|v| v["what"] == "terminal").count());
+        eng.stop();
+    }
+}
+
+/// A permission answered slowly in the chat (after the CLI's 6 s notice): the CLI screen must not open.
+#[cfg(test)]
+mod live_slow {
+    use super::*;
+    #[test]
+    #[ignore]
+    fn live_slow_permission_answer() {
+        if std::env::var("TERN_LIVE").is_err() { return }
+        let tern = std::env::var("TERN_HOOK_EXE").unwrap_or_else(|_| std::env::current_dir().unwrap().join("target/debug/tern").to_string_lossy().to_string());
+        let cwd = std::env::current_dir().unwrap().parent().unwrap().to_string_lossy().to_string();
+        let got: Arc<Mutex<Vec<(f64, Value)>>> = Arc::default(); let g2 = got.clone(); let t0 = Instant::now();
+        let eng = Eng::start(Start { id: format!("slow{}", nanos()), cwd, claude: crate::claude_bin(), exe: tern, home: crate::extras::home(),
+            session: Sess { resume: None, fork: false, new_id: new_uuid(), mode: "manual".into(), model: None, effort: None, add_dirs: vec![], tap: true } },
+            Arc::new(move |v| g2.lock().unwrap().push((t0.elapsed().as_secs_f64(), v))), Arc::new(|_| {}), Arc::new(|_| {})).unwrap();
+        let t = Instant::now(); while t.elapsed() < Duration::from_secs(30) && !got.lock().unwrap().iter().any(|(_, v)| v["subtype"] == "init") { std::thread::sleep(Duration::from_millis(100)); }
+        eng.write(&json!({"type": "user", "message": {"role": "user", "content": &format!("Run `touch {}` with Bash, then say done.", std::env::temp_dir().join(format!("tern-slow-{}.txt", nanos())).display())}}).to_string()).unwrap();
+        let t = Instant::now(); let mut req = None;
+        while t.elapsed() < Duration::from_secs(60) && req.is_none() { req = got.lock().unwrap().iter().find(|(_, v)| v["type"] == "control_request").map(|(_, v)| v.clone()); std::thread::sleep(Duration::from_millis(100)); }
+        let req = req.expect("a permission card");
+        std::thread::sleep(Duration::from_secs(9)); // you think it over: the CLI's "waiting for permission" notice fires meanwhile
+        eng.write(&json!({"type": "control_response", "response": {"subtype": "success", "request_id": req["request_id"], "response": {"behavior": "allow", "updatedInput": req["request"]["input"]}}}).to_string()).unwrap();
+        let t = Instant::now(); while t.elapsed() < Duration::from_secs(60) && !got.lock().unwrap().iter().any(|(_, v)| v["type"] == "result") { std::thread::sleep(Duration::from_millis(200)); }
+        std::thread::sleep(Duration::from_secs(3));
+        let g = got.lock().unwrap().clone();
+        let screens: Vec<_> = g.iter().filter(|(_, v)| v["what"] == "terminal").map(|(t, v)| format!("{t:.1}s {}", v["why"])).collect();
+        eprintln!("\n== slow answer ==\n  permission cards: {}\n  CLI screen opened: {screens:?}\n  turn ended: {}", g.iter().filter(|(_, v)| v["type"] == "control_request").count(), g.iter().any(|(_, v)| v["type"] == "result"));
+        assert!(screens.is_empty(), "the CLI screen did not open for a question the chat was handling");
+        assert!(g.iter().any(|(_, v)| v["type"] == "result"));
         eng.stop();
     }
 }
