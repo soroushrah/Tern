@@ -100,6 +100,13 @@ await say("/usage", 1200);
 check("/usage shows Tern's usage screen on a CLI session (not the CLI's)", (await pg.locator('.pane.focus .clidrawer').count()) === 0 && /5-hour|Plan/.test(await pg.locator('.pane.focus .screen').innerText().catch(() => "")));
 await pg.keyboard.press("Escape"); await pg.waitForTimeout(200);
 
+// nothing shows twice: your message echoed back by the CLI, or the same answer arriving twice
+const u0 = await stream.locator(".user").count();
+await say("double check this", 2400);
+const pg2 = await stream.innerText();
+check("your message shows once even if the CLI reports it back", (await stream.locator(".user").count()) === u0 + 1);
+check("an answer that arrives twice shows once", pg2.split("Only once, please.").length === 2);
+
 // ✨ Improve works without the -p control channel
 await box.click(); await box.fill("fix teh test pls"); await pg.locator('.pane.focus [aria-label="Improve prompt"]').click(); await pg.waitForTimeout(800);
 check("✨ Improve works on the CLI engine through its helper (rewrites the draft, nothing sent)", (await box.inputValue()).includes("Fix the failing checkout test"));

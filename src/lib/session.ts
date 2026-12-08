@@ -51,7 +51,11 @@ export function reduce(s: ConvoFields, ev: Ev, now = Date.now()): Partial<ConvoF
     case "init": return { cliId: ev.sessionId || s.cliId, model: ev.model ?? s.model, info: ev.info.tools || !s.info ? ev.info : { ...s.info, model: ev.info.model ?? s.info.model } };
     case "tern": // CLI engine
       if (ev.what === "busy") return s.status === "working" || s.status === "waiting" ? {} : { status: "working" };
-      if (ev.what === "prompt" && ev.text) return { msgs: [...s.msgs, { kind: "user", text: ev.text }], status: "working" };
+      if (ev.what === "prompt" && ev.text) { // typed in the CLI itself; one you sent from the chat is already here
+        const recent = s.msgs.slice(-12).filter((m) => m.kind === "user").map((m) => (m as { text: string }).text.trim());
+        if (recent.includes(ev.text.trim())) return s.status === "working" || s.status === "waiting" ? {} : { status: "working" };
+        return { msgs: [...s.msgs, { kind: "user", text: ev.text }], status: "working" };
+      }
       if (ev.what === "slash") return s.status === "working" ? { status: "idle" } : {}; // handed to the CLI; a real turn says "busy"
       if (ev.what === "drop_open") return { msgs: s.msgs.filter((m) => !((m.kind === "text" || m.kind === "thinking") && m.open)) }; // a live stream broke off: the CLI retries it
       return {};

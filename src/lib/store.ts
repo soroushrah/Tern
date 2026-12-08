@@ -815,6 +815,7 @@ export async function wireClaude() {
 /** One event from Claude into the session (and what follows from it: files touched, notifications, end of turn). */
 function applyEv(id: string, ev: Ev) {
   const proj = projOf(id); if (!proj) return; const sess = sessOf(id); const e = { id };
+  if (sess?.engine === "cli" && isDupText(id, ev)) return;
     if (ev.t === "delta") { queueDelta(e.id, ev.block, ev.text); return; }
     flushDeltas(e.id);
     if (ev.t === "rate") { useStore.setState((s) => ({ rate: { five: ev.five ?? s.rate?.five, week: ev.week ?? s.rate?.week } })); return; }
@@ -833,6 +834,13 @@ function applyEv(id: string, ev: Ev) {
 
 /** CLI engine: the CLI logs a paragraph once it is complete. Show it the way the Stream engine does (written out, quickly),
  *  and keep every later event in order behind it. */
+/** CLI engine safety net: a paragraph already shown in this turn (and no open block it would complete) is not added twice. */
+function isDupText(id: string, ev: Ev): boolean {
+  const sess = sessOf(id); if (!sess || ev.t !== "blocks" || ev.parent || ev.blocks.length !== 1 || ev.blocks[0].kind !== "text") return false;
+  const txt = (ev.blocks[0] as { text: string }).text.trim(); const lastUser = sess.msgs.map((m) => m.kind).lastIndexOf("user");
+  if (sess.msgs.some((m) => m.kind === "text" && m.open)) return false;
+  return sess.msgs.slice(lastUser + 1).some((m) => m.kind === "text" && m.text.trim() === txt);
+}
 const cliQ = new Map<string, Ev[]>(); const cliBusy = new Set<string>();
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 function cliQueue(id: string, ev: Ev) {
@@ -841,6 +849,7 @@ function cliQueue(id: string, ev: Ev) {
   void (async () => {
     try {
       for (let next = q.shift(); next; next = q.shift()) {
+        if (isDupText(id, next)) continue; // already shown
         const text = next.t === "blocks" && !next.parent && !next.streamed && next.blocks.length === 1 && next.blocks[0].kind === "text" ? next.blocks[0].text : ""; // streamed live already: nothing to write out
         if (text) {
           mapSession(id, (x) => reduce(x, { t: "start", block: "text" }));

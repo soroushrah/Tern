@@ -410,6 +410,8 @@ impl Translator {
 // ---------------------------------------------------------------- one running session
 
 pub struct Eng {
+    /** tells this engine apart from the next one started for the same session (a restart) */ pub token: u64,
+    killed: Arc<AtomicBool>,
     writer: Arc<Mutex<Box<dyn Write + Send>>>,
     master: Mutex<Box<dyn portable_pty::MasterPty + Send>>,
     killer: Mutex<Box<dyn portable_pty::ChildKiller + Send + Sync>>,
@@ -421,7 +423,7 @@ pub struct Eng {
 #[derive(Default)]
 struct Shared { sent: Vec<String>, mode: String, answered: Vec<String>, screen_auto: bool }
 
-pub struct Start { pub id: String, pub cwd: String, pub claude: String, pub exe: String, pub session: Sess, pub home: String }
+pub struct Start { pub id: String, pub cwd: String, pub claude: String, pub exe: String, pub session: Sess, pub home: String, pub token: u64 }
 
 impl Eng {
     pub fn start(s: Start, emit: Emit, emit_term: EmitTerm, on_exit: OnExit) -> Result<Eng, String> {
@@ -470,15 +472,16 @@ impl Eng {
         let mut reader = pair.master.try_clone_reader().map_err(|e| e.to_string())?;
         let writer: Box<dyn Write + Send> = pair.master.take_writer().map_err(|e| e.to_string())?;
         let stop = Arc::new(AtomicBool::new(false));
+        let killed = Arc::new(AtomicBool::new(false));
         let shared = Arc::new(Mutex::new(Shared { mode: s.session.mode.clone(), ..Default::default() }));
 
         // the CLI's screen goes to the drawer; when it ends, the session ends
         if let Some(t) = &tap_stop { let (t, st) = (t.clone(), stop.clone()); std::thread::spawn(move || { while !st.load(Ordering::SeqCst) { std::thread::sleep(Duration::from_millis(200)); } t.store(true, Ordering::SeqCst); }); }
         if let Some(n) = tap_note { emit(json!({"type": "tern", "what": "notice", "text": n})); }
-        let (stop2, dir2) = (stop.clone(), dir.clone());
+        let (stop2, dir2, killed3) = (stop.clone(), dir.clone(), killed.clone());
         std::thread::spawn(move || {
             let mut buf = [0u8; 16384];
-            while let Ok(n) = reader.read(&mut buf) { if n == 0 { break } emit_term(&buf[..n]); }
+            while let Ok(n) = reader.read(&mut buf) { if n == 0 { break } if !killed3.load(Ordering::SeqCst) { emit_term(&buf[..n]); } }
             let code = child.wait().ok().map(|st| st.exit_code() as i32).unwrap_or(-1);
             std::thread::sleep(Duration::from_millis(300)); // let the last log lines and hooks land
             stop2.store(true, Ordering::SeqCst);
@@ -489,11 +492,14 @@ impl Eng {
         // follow the log, the hook events and the status line
         let log = match &s.session.resume { Some(r) if !r.is_empty() && !s.session.fork => Some(crate::extras::project_dir(&s.cwd, &s.home).join(format!("{r}.jsonl"))), _ => None };
         let (emit2, stop3, dir3, shared2) = (emit.clone(), stop.clone(), dir.clone(), shared.clone());
+        let killed2 = killed.clone();
+        // once stopped on purpose (a restart), this engine reports nothing more: its successor follows the session
+        let emit2: Emit = Arc::new(move |v| if !killed2.load(Ordering::SeqCst) { emit2(v) });
         let mode0 = s.session.mode.clone();
         let rx = if tap_env.is_empty() { None } else { Some(rx) };
         std::thread::spawn(move || follow(dir3, log, mode0, emit2, stop3, shared2, rx));
 
-        Ok(Eng { writer: Arc::new(Mutex::new(writer)), master: Mutex::new(pair.master), killer: Mutex::new(killer), dir, stop, shared, emit })
+        Ok(Eng { token: s.token, killed, writer: Arc::new(Mutex::new(writer)), master: Mutex::new(pair.master), killer: Mutex::new(killer), dir, stop, shared, emit })
     }
 
     fn respond(&self, request_id: &Value, ok: bool, err: &str) {
@@ -578,6 +584,7 @@ impl Eng {
         let _ = self.master.lock().unwrap().resize(portable_pty::PtySize { rows, cols, pixel_width: 0, pixel_height: 0 });
     }
     pub fn stop(&self) {
+        self.killed.store(true, Ordering::SeqCst);
         self.stop.store(true, Ordering::SeqCst);
         let _ = fs::remove_file(self.dir.join("alive"));
         let _ = self.killer.lock().unwrap().kill();
@@ -676,7 +683,7 @@ fn follow(dir: PathBuf, log: Option<PathBuf>, mode: String, emit: Emit, stop: Ar
             if let Some(r) = r { emit(r); }
         }
         // stuck at a startup screen (trust this folder, log in, …): show the real CLI
-        if !got_start && !watchdog && started.elapsed() > Duration::from_secs(12) { watchdog = true; emit(tr.show_screen("The CLI is waiting at its start screen")); }
+        if !got_start && !watchdog && started.elapsed() > Duration::from_secs(45) { watchdog = true; emit(tr.show_screen("The CLI is waiting at its start screen")); }
         if got_start && tr.screen_open && tr.waiting.is_empty() && watchdog { watchdog = false; let mut o = vec![]; tr.moved_on(&mut o); send(o); } // it got past the start screen
         // wait for the next live token (or 80 ms): streamed text reaches the chat at once
         match &tap {
@@ -948,7 +955,7 @@ mod live {
         let emit: Emit = Arc::new(move |v| { eprintln!("  ← {}", { let s = v.to_string(); if s.len() > 160 { format!("{}…", &s[..s.char_indices().nth(160).map(|x| x.0).unwrap_or(s.len())]) } else { s } }); g2.lock().unwrap().push(v); });
         let screen: Arc<Mutex<Vec<u8>>> = Arc::default(); let sc = screen.clone();
         let exited: Arc<Mutex<Option<i32>>> = Arc::default(); let ex = exited.clone();
-        let eng = Eng::start(Start { id: format!("live{}", nanos()), cwd, claude: crate::claude_bin(), exe: tern, home: crate::extras::home(),
+        let eng = Eng::start(Start { id: format!("live{}", nanos()), cwd, claude: crate::claude_bin(), exe: tern, home: crate::extras::home(), token: 0,
             session: Sess { resume: None, fork: false, new_id: new_uuid(), mode: "default".into(), model: None, effort: None, add_dirs: vec![], tap: std::env::var("TERN_TAP").is_ok() } },
             emit, Arc::new(move |b| sc.lock().unwrap().extend_from_slice(b)), Arc::new(move |c| *ex.lock().unwrap() = Some(c))).unwrap();
         let wait = |pred: &dyn Fn(&Value) -> bool, secs: u64| -> Option<Value> {
@@ -1011,7 +1018,7 @@ mod live_slash {
         let tern = std::env::current_dir().unwrap().join("target/debug/tern").to_string_lossy().to_string();
         let cwd = std::env::current_dir().unwrap().parent().unwrap().to_string_lossy().to_string();
         let got: Arc<Mutex<Vec<Value>>> = Arc::default(); let g2 = got.clone();
-        let eng = Eng::start(Start { id: format!("slash{}", nanos()), cwd, claude: crate::claude_bin(), exe: tern, home: crate::extras::home(),
+        let eng = Eng::start(Start { id: format!("slash{}", nanos()), cwd, claude: crate::claude_bin(), exe: tern, home: crate::extras::home(), token: 0,
             session: Sess { resume: None, fork: false, new_id: new_uuid(), mode: "default".into(), model: None, effort: None, add_dirs: vec![], tap: std::env::var("TERN_TAP").is_ok() } },
             Arc::new(move |v| { eprintln!("  ← {v}"); g2.lock().unwrap().push(v); }), Arc::new(|_| {}), Arc::new(|_| {})).unwrap();
         let wait = |pred: &dyn Fn(&Value) -> bool, secs: u64| { let t0 = Instant::now(); while t0.elapsed() < Duration::from_secs(secs) { if got.lock().unwrap().iter().any(|v| pred(v)) { return true } std::thread::sleep(Duration::from_millis(100)); } false };
@@ -1038,7 +1045,7 @@ mod live_agents {
         let tern = std::env::current_dir().unwrap().join("target/debug/tern").to_string_lossy().to_string();
         let cwd = std::env::current_dir().unwrap().parent().unwrap().to_string_lossy().to_string();
         let got: Arc<Mutex<Vec<(f64, Value)>>> = Arc::default(); let g2 = got.clone(); let t0 = Instant::now();
-        let eng = Eng::start(Start { id: format!("agents{}", nanos()), cwd, claude: crate::claude_bin(), exe: tern, home: crate::extras::home(),
+        let eng = Eng::start(Start { id: format!("agents{}", nanos()), cwd, claude: crate::claude_bin(), exe: tern, home: crate::extras::home(), token: 0,
             session: Sess { resume: None, fork: false, new_id: new_uuid(), mode: "auto".into(), model: None, effort: None, add_dirs: vec![], tap: true } },
             Arc::new(move |v| g2.lock().unwrap().push((t0.elapsed().as_secs_f64(), v))), Arc::new(|_| {}), Arc::new(|_| {})).unwrap();
         let has = |pred: &dyn Fn(&Value) -> bool| got.lock().unwrap().iter().any(|(_, v)| pred(v));
@@ -1100,7 +1107,7 @@ mod live_plan {
         let tmp = std::env::temp_dir().join(format!("tern-plan-{}", nanos())); fs::create_dir_all(&tmp).unwrap();
         let file = tmp.join("plan-ok.txt");
         let got: Arc<Mutex<Vec<(f64, Value)>>> = Arc::default(); let g2 = got.clone(); let t0 = Instant::now();
-        let eng = Eng::start(Start { id: format!("plan{}", nanos()), cwd, claude: crate::claude_bin(), exe: tern, home: crate::extras::home(),
+        let eng = Eng::start(Start { id: format!("plan{}", nanos()), cwd, claude: crate::claude_bin(), exe: tern, home: crate::extras::home(), token: 0,
             session: Sess { resume: None, fork: false, new_id: new_uuid(), mode: "plan".into(), model: None, effort: None, add_dirs: vec![], tap: true } },
             Arc::new(move |v| g2.lock().unwrap().push((t0.elapsed().as_secs_f64(), v))), Arc::new(|_| {}), Arc::new(|_| {})).unwrap();
         let find = |pred: &dyn Fn(&Value) -> bool, after: usize, secs: u64| -> Option<(usize, Value)> {
@@ -1175,7 +1182,7 @@ mod live_plan_agents {
         let cwd = std::env::current_dir().unwrap().parent().unwrap().to_string_lossy().to_string();
         let file = Path::new(&cwd).join(format!(".tern-plan-test-{}.txt", nanos()));
         let got: Arc<Mutex<Vec<(f64, Value)>>> = Arc::default(); let g2 = got.clone(); let t0 = Instant::now();
-        let eng = Eng::start(Start { id: format!("planag{}", nanos()), cwd: cwd.clone(), claude: crate::claude_bin(), exe: tern.clone(), home: crate::extras::home(),
+        let eng = Eng::start(Start { id: format!("planag{}", nanos()), cwd: cwd.clone(), claude: crate::claude_bin(), exe: tern.clone(), home: crate::extras::home(), token: 0,
             session: Sess { resume: None, fork: false, new_id: new_uuid(), mode: "plan".into(), model: None, effort: None, add_dirs: vec![], tap: true } },
             Arc::new(move |v| g2.lock().unwrap().push((t0.elapsed().as_secs_f64(), v))), Arc::new(|_| {}), Arc::new(|_| {})).unwrap();
         let find = |pred: &dyn Fn(&Value) -> bool, after: usize, secs: u64| -> Option<(usize, Value)> {
@@ -1237,7 +1244,7 @@ mod live_auto {
         let tern = std::env::var("TERN_HOOK_EXE").unwrap_or_else(|_| std::env::current_dir().unwrap().join("target/debug/tern").to_string_lossy().to_string());
         let cwd = std::env::current_dir().unwrap().parent().unwrap().to_string_lossy().to_string();
         let got: Arc<Mutex<Vec<Value>>> = Arc::default(); let g2 = got.clone();
-        let eng = Eng::start(Start { id: format!("auto{}", nanos()), cwd, claude: crate::claude_bin(), exe: tern, home: crate::extras::home(),
+        let eng = Eng::start(Start { id: format!("auto{}", nanos()), cwd, claude: crate::claude_bin(), exe: tern, home: crate::extras::home(), token: 0,
             session: Sess { resume: None, fork: false, new_id: new_uuid(), mode: "auto".into(), model: None, effort: None, add_dirs: vec![], tap: true } },
             Arc::new(move |v| g2.lock().unwrap().push(v)), Arc::new(|_| {}), Arc::new(|_| {})).unwrap();
         let t = Instant::now(); while t.elapsed() < Duration::from_secs(30) && !got.lock().unwrap().iter().any(|v| v["subtype"] == "init") { std::thread::sleep(Duration::from_millis(100)); }
@@ -1269,7 +1276,7 @@ mod live_slow {
         let tern = std::env::var("TERN_HOOK_EXE").unwrap_or_else(|_| std::env::current_dir().unwrap().join("target/debug/tern").to_string_lossy().to_string());
         let cwd = std::env::current_dir().unwrap().parent().unwrap().to_string_lossy().to_string();
         let got: Arc<Mutex<Vec<(f64, Value)>>> = Arc::default(); let g2 = got.clone(); let t0 = Instant::now();
-        let eng = Eng::start(Start { id: format!("slow{}", nanos()), cwd, claude: crate::claude_bin(), exe: tern, home: crate::extras::home(),
+        let eng = Eng::start(Start { id: format!("slow{}", nanos()), cwd, claude: crate::claude_bin(), exe: tern, home: crate::extras::home(), token: 0,
             session: Sess { resume: None, fork: false, new_id: new_uuid(), mode: "manual".into(), model: None, effort: None, add_dirs: vec![], tap: true } },
             Arc::new(move |v| g2.lock().unwrap().push((t0.elapsed().as_secs_f64(), v))), Arc::new(|_| {}), Arc::new(|_| {})).unwrap();
         let t = Instant::now(); while t.elapsed() < Duration::from_secs(30) && !got.lock().unwrap().iter().any(|(_, v)| v["subtype"] == "init") { std::thread::sleep(Duration::from_millis(100)); }
@@ -1287,5 +1294,49 @@ mod live_slow {
         assert!(screens.is_empty(), "the CLI screen did not open for a question the chat was handling");
         assert!(g.iter().any(|(_, v)| v["type"] == "result"));
         eng.stop();
+    }
+}
+
+/// A restart mid-conversation (as a mode change at the end of a turn does): nothing shows twice.
+#[cfg(test)]
+mod live_restart {
+    use super::*;
+    #[test]
+    #[ignore]
+    fn live_restart_no_duplicates() {
+        if std::env::var("TERN_LIVE").is_err() { return }
+        let tern = std::env::var("TERN_HOOK_EXE").unwrap_or_else(|_| std::env::current_dir().unwrap().join("target/debug/tern").to_string_lossy().to_string());
+        let cwd = std::env::current_dir().unwrap().parent().unwrap().to_string_lossy().to_string();
+        let id = format!("restart{}", nanos());
+        let got: Arc<Mutex<Vec<(u8, Value)>>> = Arc::default(); // (which engine, event) — one channel, like the app
+        let mk = |n: u8, resume: Option<String>, mode: &str| { let g = got.clone();
+            Eng::start(Start { id: id.clone(), cwd: cwd.clone(), claude: crate::claude_bin(), exe: tern.clone(), home: crate::extras::home(), token: n as u64,
+                session: Sess { resume, fork: false, new_id: new_uuid(), mode: mode.into(), model: None, effort: None, add_dirs: vec![], tap: true } },
+                Arc::new(move |v| g.lock().unwrap().push((n, v))), Arc::new(|_| {}), Arc::new(|_| {})).unwrap() };
+        let wait = |pred: &dyn Fn(&Value) -> bool, secs: u64| { let t = Instant::now(); while t.elapsed() < Duration::from_secs(secs) { if got.lock().unwrap().iter().any(|(_, v)| pred(v)) { return true } std::thread::sleep(Duration::from_millis(100)); } false };
+        let a = mk(1, None, "auto");
+        assert!(wait(&|v| v["subtype"] == "init", 30));
+        let sid = got.lock().unwrap().iter().find(|(_, v)| v["subtype"] == "init").unwrap().1["session_id"].as_str().unwrap().to_string();
+        a.write(&json!({"type": "user", "message": {"role": "user", "content": "Reply with exactly: first answer"}}).to_string()).unwrap();
+        assert!(wait(&|v| v["type"] == "result", 60));
+        // the restart: stop and start again at once (the old process is still exiting while the new one starts)
+        a.stop();
+        let b = mk(2, Some(sid), "acceptEdits");
+        let t = Instant::now(); while t.elapsed() < Duration::from_secs(40) && got.lock().unwrap().iter().filter(|(n, v)| *n == 2 && v["subtype"] == "init").count() == 0 { std::thread::sleep(Duration::from_millis(100)); }
+        b.write(&json!({"type": "user", "message": {"role": "user", "content": "Reply with exactly: second answer"}}).to_string()).unwrap();
+        let t = Instant::now(); while t.elapsed() < Duration::from_secs(60) && got.lock().unwrap().iter().filter(|(_, v)| v["type"] == "result").count() < 2 { std::thread::sleep(Duration::from_millis(200)); }
+        std::thread::sleep(Duration::from_secs(4));
+        let g = got.lock().unwrap().clone();
+        let after_stop_from_a = g.iter().skip_while(|(n, _)| *n == 1).filter(|(n, _)| *n == 1).count();
+        let mut ids: Vec<String> = g.iter().filter(|(_, v)| v["type"] == "assistant").filter_map(|(_, v)| v["message"]["id"].as_str().map(String::from)).collect();
+        let total = ids.len(); ids.sort(); ids.dedup();
+        let texts: Vec<String> = g.iter().filter(|(_, v)| v["type"] == "assistant").flat_map(|(_, v)| v["message"]["content"].as_array().cloned().unwrap_or_default()).filter(|b| b["type"] == "text").map(|b| b["text"].as_str().unwrap_or("").to_string()).collect();
+        eprintln!("\n== restart ==\n  events from the old engine after the new one started: {after_stop_from_a}\n  answers (message ids): {total} lines, {} distinct\n  texts: {texts:?}\n  echoed as typed in the CLI: {}\n  'waiting in the CLI' cards: {}\n  results: {}",
+            ids.len(), g.iter().filter(|(_, v)| v["what"] == "prompt").count(), g.iter().filter(|(_, v)| v["what"] == "cli_waiting").count(), g.iter().filter(|(_, v)| v["type"] == "result").count());
+        assert_eq!(after_stop_from_a, 0, "the stopped engine reports nothing more");
+        assert_eq!(texts.iter().filter(|t| t.contains("second answer")).count(), 1, "the new answer shows once");
+        assert_eq!(g.iter().filter(|(_, v)| v["what"] == "prompt").count(), 0, "no message shown twice");
+        assert_eq!(g.iter().filter(|(_, v)| v["what"] == "cli_waiting").count(), 0, "no 'waiting in the CLI' card");
+        b.stop();
     }
 }

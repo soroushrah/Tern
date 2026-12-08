@@ -98,6 +98,12 @@ function demoWrite(id: string, line: string): Promise<void> {
       if (t.startsWith("/status")) setTimeout(() => { demoEmit(id, { type: "tern", what: "terminal_done" }); demoEmit(id, { type: "tern", what: "notice", text: "Status dialog dismissed" }); }, 700);
       return Promise.resolve();
     }
+    if (demoCli.has(id) && t.includes("double check")) { // what a restart race sent before the fix: your message echoed, an answer twice
+      demoEmit(id, { type: "tern", what: "prompt", text: t }); demoEmit(id, { type: "tern", what: "busy" });
+      const a = { type: "assistant", message: { id: "dup1", content: [{ type: "text", text: "Only once, please." }] } };
+      demoEmit(id, a); setTimeout(() => { demoEmit(id, a); demoEmit(id, { type: "result", subtype: "success", is_error: false, result: "", total_cost_usd: 0.01, duration_ms: 100, num_turns: 1, usage: {} }); }, 1400);
+      return Promise.resolve();
+    }
     if (demoCli.has(id) && t.includes("live retry")) { // the proxy: a stream breaks off, the CLI retries, then the log line (marked streamed)
       const ev = (e: object) => demoEmit(id, { type: "stream_event", event: e });
       demoEmit(id, { type: "tern", what: "busy" });
