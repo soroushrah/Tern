@@ -317,6 +317,7 @@ impl Render for Workspace {
         };
         let ov = self.overlay_view(&t, window, cx);
         div().size_full().relative().flex().flex_col().bg(t.bg).on_action(cx.listener(|w, _: &Save, _, cx| w.save_active(cx))).text_color(t.tx).font_family(SANS).text_size(px(14.))
+            .on_drop(cx.listener(|w, p: &gpui_kit::ExternalPaths, _, cx| { let v: Vec<_> = p.paths().to_vec(); w.drop_paths(&v, cx); }))
             .on_action(cx.listener(|w, _: &crate::ui::overlays::ToggleClaude, _, cx| { w.show_claude = !w.show_claude; cx.notify(); }))
             .on_action(cx.listener(|w, _: &crate::ui::overlays::ToggleTerm, _, cx| { w.show_term = !w.show_term; cx.notify(); }))
             .on_action(cx.listener(|w, _: &crate::ui::overlays::SearchEverywhere, window, cx| w.open_overlay("search", window, cx)))

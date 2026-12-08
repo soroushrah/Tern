@@ -64,6 +64,8 @@ pub struct Live {
     pub cli_ready: HashSet<String>,
     pub cli_pending: HashMap<String, Vec<String>>,
     pub dirty: bool,
+    /// UI tests (no Claude): the lines that would have been written
+    pub test_sent: Vec<String>,
 }
 
 fn rid() -> String { format!("{}{}", store::uid(), store::uid()) }
@@ -193,6 +195,7 @@ impl Workspace {
     pub fn warm(&mut self, sid: &str) { if !self.chat.live.contains(sid) { self.touch(sid); let _ = self.ensure_live(sid); } }
     pub fn write_line(&mut self, sid: &str, v: &Value) -> Result<(), String> {
         self.touch(sid);
+        if std::env::var("TERN_NO_ENGINE").is_ok() { self.chat.test_sent.push(v.to_string()); return Ok(()) }
         self.ensure_live(sid)?;
         let line = v.to_string();
         if !self.chat.cli_ready.contains(sid) { self.chat.cli_pending.entry(sid.to_string()).or_default().push(line); return Ok(()) }

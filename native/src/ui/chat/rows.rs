@@ -23,7 +23,7 @@ impl AskUi {
 }
 
 /// What a row needs besides the message.
-pub struct RowCtx { pub sid: String, pub idx: usize, pub ws: WeakEntity<Workspace>, pub live: bool, pub expand: bool, pub open: HashMap<String, bool>, pub show_thinking: bool, pub chat_size: f32, pub ask: Option<AskUi>, pub plan_rev: bool, pub plan_fb: Option<gpui_kit::Entity<gpui_component::input::InputState>>, pub hide_raw_tool: bool }
+pub struct RowCtx { pub sid: String, pub idx: usize, pub ws: WeakEntity<Workspace>, pub live: bool, pub expand: bool, pub open: HashMap<String, bool>, pub show_thinking: bool, pub chat_size: f32, pub ask: Option<AskUi>, pub plan_rev: bool, pub plan_fb: Option<gpui_kit::Entity<gpui_component::input::InputState>>, pub hide_raw_tool: bool, pub ask_inputs: Vec<gpui_kit::Entity<gpui_component::input::InputState>>, pub ask_focus: Option<gpui_kit::FocusHandle> }
 
 /// A click that runs on the workspace.
 pub fn act(ws: &WeakEntity<Workspace>, f: impl Fn(&mut Workspace, &mut Window, &mut Context<Workspace>) + 'static) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
@@ -71,7 +71,7 @@ pub fn msg_row(t: &Theme, m: &Msg, c: &RowCtx, cx: &mut App) -> Option<AnyElemen
             div().w_full().flex().justify_end().child(
                 div().group(group.clone()).relative().max_w(gpui_kit::relative(0.88)).px(px(14.)).py(px(10.)).bg(t.bubble).rounded_tl(px(14.)).rounded_tr(px(14.)).rounded_bl(px(14.)).rounded_br(px(4.))
                     .text_size(px(size)).line_height(px(size * 1.6)).text_color(t.tx)
-                    .children(images.iter().map(|_| div().text_color(t.mu).text_size(px(12.)).child("🖼 image")))
+                    .children(images.iter().filter_map(|u| image_of(u)).map(|im| gpui_kit::img(gpui_kit::ImageSource::Image(im)).max_w(px(180.)).max_h(px(120.)).rounded(px(8.)).mb(px(6.))))
                     .child(div().relative().child(probe(format!("{}:{}:u", c.sid, idx))).child(TextView::markdown(eid(&c.sid, idx, "u"), literal_md(text)).selectable(true)))
                     .child(div().absolute().top(px(4.)).right(px(6.)).flex().gap(px(4.)).child(small("rew", "Rewind").on_click(rew)).child(small("edit", "Edit").on_click(edit))))
                 .into_any_element()
@@ -101,9 +101,9 @@ pub fn msg_row(t: &Theme, m: &Msg, c: &RowCtx, cx: &mut App) -> Option<AnyElemen
                 .child(div().id(eid(&c.sid, c.idx, "pv")).max_h(px(120.)).overflow_y_scroll().font_family(MONO).text_size(px(13.)).bg(t.chip).px(px(6.)).py(px(1.)).rounded(px(5.)).child(pv))
                 .when(tool == "Write" && input["content"].is_string(), |d| d.child(code_block(eid(&c.sid, c.idx, "nf"), "new file", &input["content"].as_str().unwrap_or("").chars().take(1500).collect::<String>(), t)))
                 .when(pending, |d| d.child(div().flex().gap(px(8.)).flex_wrap()
-                    .child(primary(t).id(eid(&c.sid, c.idx, "allow")).child("Allow").on_click(ans("allow")))
-                    .when(!suggestions.is_empty(), |d| d.child(chip(t).id(eid(&c.sid, c.idx, "always")).hover(|s| s.text_color(t.tx)).child("Allow for this session").on_click(ans("allowAlways"))))
-                    .child(chip(t).id(eid(&c.sid, c.idx, "deny")).text_color(t.red).child("Deny").on_click(ans("deny")))))
+                    .child(primary(t).id(eid(&c.sid, c.idx, "allow")).relative().child(probe(format!("{}:{}:allow", c.sid, c.idx))).child("Allow").on_click(ans("allow")))
+                    .when(!suggestions.is_empty(), |d| d.child(chip(t).id(eid(&c.sid, c.idx, "always")).relative().child(probe(format!("{}:{}:always", c.sid, c.idx))).hover(|s| s.text_color(t.tx)).child("Allow for this session").on_click(ans("allowAlways"))))
+                    .child(chip(t).id(eid(&c.sid, c.idx, "deny")).relative().child(probe(format!("{}:{}:deny", c.sid, c.idx))).text_color(t.red).child("Deny").on_click(ans("deny")))))
                 .when(!pending && note.as_deref() == Some("always"), |d| d.child(div().text_size(px(12.)).text_color(t.fa).child("Allowed for the rest of this session")))
                 .into_any_element()
         }
@@ -116,23 +116,23 @@ pub fn msg_row(t: &Theme, m: &Msg, c: &RowCtx, cx: &mut App) -> Option<AnyElemen
                 .child(div().flex().items_center().gap(px(7.)).child(icon("list", 13., t.mu)).child(div().font_weight(FontWeight::SEMIBOLD).child(if pending { "Claude's plan" } else if *state == PlanState::Approved { "Plan approved" } else { "Plan not approved" })))
                 .child(markdown(eid(&c.sid, c.idx, "plan"), plan, t, size))
                 .when(pending && !c.plan_rev, |d| d.child(div().flex().gap(px(8.)).flex_wrap()
-                    .child(primary(t).id(eid(&c.sid, c.idx, "pa")).child("Approve · auto-edit").on_click(ans("allowAlways")))
-                    .child(chip(t).id(eid(&c.sid, c.idx, "pb")).hover(|s| s.text_color(t.tx)).child("Approve · ask each time").on_click(ans("allow")))
-                    .child(chip(t).id(eid(&c.sid, c.idx, "pc")).text_color(t.red).child("Keep planning…").on_click(act(&c.ws, move |w, window, cx| w.plan_feedback(&sid, &id2, true, window, cx))))))
+                    .child(primary(t).id(eid(&c.sid, c.idx, "pa")).relative().child(probe(format!("{}:{}:pa", c.sid, c.idx))).child("Approve · auto-edit").on_click(ans("allowAlways")))
+                    .child(chip(t).id(eid(&c.sid, c.idx, "pb")).relative().child(probe(format!("{}:{}:pb", c.sid, c.idx))).hover(|s| s.text_color(t.tx)).child("Approve · ask each time").on_click(ans("allow")))
+                    .child(chip(t).id(eid(&c.sid, c.idx, "pc")).relative().child(probe(format!("{}:{}:pc", c.sid, c.idx))).text_color(t.red).child("Keep planning…").on_click(act(&c.ws, move |w, window, cx| w.plan_feedback(&sid, &id2, true, window, cx))))))
                 .when_some(c.plan_fb.clone().filter(|_| pending && c.plan_rev), |d, fb| {
                     let (sid, id3, fb2) = (c.sid.clone(), id.clone(), fb.clone()); let (sid4, id4) = (c.sid.clone(), id.clone());
                     d.child(div().flex().flex_col().gap(px(8.))
                         .child(gpui_component::input::Input::new(&fb).h(px(56.)))
                         .child(div().flex().gap(px(8.))
-                            .child(primary(t).id(eid(&c.sid, c.idx, "fbs")).child("Send feedback").on_click(act(&c.ws, move |w, _, cx| { let note = fb2.read(cx).value().to_string(); w.answer_card(&sid, &id3, Some("deny"), Some(note), None, cx); })))
-                            .child(chip(t).id(eid(&c.sid, c.idx, "fbb")).child("Back").on_click(act(&c.ws, move |w, window, cx| w.plan_feedback(&sid4, &id4, false, window, cx))))))
+                            .child(primary(t).id(eid(&c.sid, c.idx, "fbs")).relative().child(probe(format!("{}:{}:fbs", c.sid, c.idx))).child("Send feedback").on_click(act(&c.ws, move |w, _, cx| { let note = fb2.read(cx).value().to_string(); w.answer_card(&sid, &id3, Some("deny"), Some(note), None, cx); })))
+                            .child(chip(t).id(eid(&c.sid, c.idx, "fbb")).relative().child(probe(format!("{}:{}:fbb", c.sid, c.idx))).child("Back").on_click(act(&c.ws, move |w, window, cx| w.plan_feedback(&sid4, &id4, false, window, cx))))))
                 })
                 .when_some(feedback.clone(), |d, f| d.child(div().text_size(px(12.)).text_color(t.fa).child(format!("“{f}”"))))
                 .into_any_element()
         }
         Msg::Turn { ms, cost, usage: u, .. } => {
             let (sid, idx) = (c.sid.clone(), c.idx);
-            let tact = |id: &str, l: &'static str| div().id(eid(&c.sid, idx, id)).text_size(px(12.)).text_color(t.fa).hover(|s| s.text_color(t.tx)).child(l);
+            let tact = |id: &str, l: &'static str| div().id(eid(&c.sid, idx, id)).relative().child(probe(format!("{}:{}:{}", c.sid, idx, id))).text_size(px(12.)).text_color(t.fa).hover(|s| s.text_color(t.tx)).child(l);
             let (s1, s2, s3) = (sid.clone(), sid.clone(), sid.clone());
             div().w_full().flex().flex_wrap().items_center().gap(px(10.)).text_size(px(12.)).text_color(t.fa).pt(px(2.)).pb(px(6.))
                 .child(fmt_ms(*ms)).child(fmt_cost(*cost)).child(format!("{} in", fmt_k(u.input + u.cache_read + u.cache_write))).child(format!("{} out", fmt_k(u.output)))
@@ -151,7 +151,7 @@ pub fn msg_row(t: &Theme, m: &Msg, c: &RowCtx, cx: &mut App) -> Option<AnyElemen
                 .child(div().size(px(7.)).rounded(px(4.)).bg(if *restored { t.amber } else { t.green }))
                 .child(div().id(eid(&c.sid, idx, "cpl")).hover(|s| s.text_color(t.tx)).child(format!("{} · {} file{} changed", if *restored { "Restored" } else { "Checkpoint" }, files.len(), if files.len() == 1 { "" } else { "s" })).on_click(act(&c.ws, move |w, _, cx| w.show_checkpoint(&sid, idx, cx))))
                 .child(div().flex_1())
-                .child(chip(t).id(eid(&c.sid, idx, "cpr")).h(px(24.)).hover(|s| s.text_color(t.tx)).child(if *restored { "Undo restore" } else { "Restore" }).on_click(act(&c.ws, move |w, _, cx| w.restore_checkpoint(&s2, idx, cx))))
+                .child(chip(t).id(eid(&c.sid, idx, "cpr")).relative().child(probe(format!("{}:{}:cpr", c.sid, idx))).h(px(24.)).hover(|s| s.text_color(t.tx)).child(if *restored { "Undo restore" } else { "Restore" }).on_click(act(&c.ws, move |w, _, cx| w.restore_checkpoint(&s2, idx, cx))))
                 .into_any_element()
         }
     })
@@ -237,6 +237,7 @@ fn ask_card(t: &Theme, id: &str, qs: &[Question], state: AskState, answers: Opti
     let ready = qs.iter().all(|q| ui.done(q));
     let set = |f: Box<dyn Fn(&mut AskUi, &[Question]) -> Option<HashMap<String, String>>>| { let (sid, id, qs2) = (c.sid.clone(), id.to_string(), qs.to_vec()); act(&c.ws, move |w, _, cx| w.ask_update(&sid, &id, &qs2, &*f, cx)) };
     let mut el = card(t, true, false).border_color(t.amber);
+    let key_el = { let (ws, sid, id2, qs2) = (c.ws.clone(), c.sid.clone(), id.to_string(), qs.to_vec()); move |e: &gpui_kit::KeyDownEvent, window: &mut Window, cx: &mut App| { let k = e.keystroke.clone(); let _ = ws.update(cx, |w, cx| { if w.ask_key(&sid, &id2, &qs2, &k, window, cx) { cx.stop_propagation(); } }); } };
     if multi {
         el = el.child(div().flex().gap(px(4.)).flex_wrap()
             .children(qs.iter().enumerate().map(|(i, qq)| { let on = ui.step == i; div().id(eid(&c.sid, c.idx, &format!("at{i}"))).px(px(10.)).h(px(26.)).flex().items_center().rounded(px(8.)).text_size(px(12.5)).when(on, |d| d.bg(t.chip).text_color(t.tx)).when(!on, |d| d.text_color(t.mu)).child(format!("{}{}", if ui.done(qq) { "✓ " } else { "" }, if qq.header.is_empty() { format!("Question {}", i + 1) } else { qq.header.clone() })).on_click(set(Box::new(move |u, _| { u.step = i; u.hi = 0; None }))) }))
@@ -263,9 +264,11 @@ fn ask_card(t: &Theme, id: &str, qs: &[Question], state: AskState, answers: Opti
                     .child(div().flex().flex_col().flex_1().min_w_0().child(div().text_color(t.tx).child(o.label.clone())).when_some(o.description.clone(), |d, x| d.child(div().text_size(px(12.)).text_color(t.mu).child(x))))
                     .on_click(set(Box::new(move |u, _| { u.hi = i; let cur = u.pick.entry(qq.clone()).or_default(); if qm { if let Some(p) = cur.iter().position(|x| x == &label) { cur.remove(p); } else { cur.push(label.clone()); } } else { *cur = vec![label.clone()]; u.other.remove(&qq); if n == 1 { return Some(HashMap::from([(qq.clone(), label.clone())])) } u.step += 1; u.hi = 0; } None })))
             }))
-            .child(div().flex().items_center().gap(px(10.)).px(px(10.)).py(px(7.)).rounded(px(9.)).border_1().bg(t.chip).border_color(t.bd).text_color(t.fa)
+            .child({ let on = ui.other.get(&q.question).is_some_and(|s| !s.trim().is_empty()); let hi = ui.hi == q.options.len(); let qm = q.multi_select;
+                div().flex().items_center().gap(px(10.)).px(px(10.)).py(px(4.)).rounded(px(9.)).border_1().bg(if on { t.sel_soft } else { t.chip }).border_color(if on { t.clay } else if hi { t.bd2 } else { t.bd }).text_color(t.fa)
                 .child(div().w(px(18.)).text_size(px(12.)).child(format!("{}", q.options.len() + 1)))
-                .child(div().flex_1().child(ui.other.get(&q.question).cloned().filter(|s| !s.is_empty()).unwrap_or("Type something else… (type it in the message box, then press Enter)".into()))));
+                .child(div().size(px(16.)).flex().items_center().justify_center().rounded(px(if qm { 4. } else { 8. })).border_1().border_color(t.bd2).text_size(px(11.)).text_color(t.clay).child(if on { "✓" } else { "" }))
+                .child(div().flex_1().min_w_0().children(c.ask_inputs.get(step).map(|inp| gpui_component::input::Input::new(inp).appearance(false)))) });
         el = el.child(div().flex().gap(px(10.)).child(list).when_some(preview, |d, p| d.child(div().w(gpui_kit::relative(0.45)).font_family(MONO).text_size(px(12.5)).bg(t.bg).rounded(px(8.)).p(px(10.)).child(p))));
     }
     let (sid, id2, qs2) = (c.sid.clone(), id.to_string(), qs.to_vec());
@@ -273,12 +276,37 @@ fn ask_card(t: &Theme, id: &str, qs: &[Question], state: AskState, answers: Opti
     let done_q = ui.done(q);
     el = el.child(div().flex().items_center().gap(px(8.)).pt(px(4.))
         .when(multi && !review, |d| d.child(chip(t).id(eid(&c.sid, c.idx, "aback")).child("← Back").when(ui.step == 0, |d| d.opacity(0.5)).on_click(set(Box::new(|u, _| { u.step = u.step.saturating_sub(1); None })))))
-        .child(if multi && !review { primary(t).id(eid(&c.sid, c.idx, "anext")).child(if done_q { "Next →" } else { "Skip for now →" }).on_click(set(Box::new(|u, _| { u.step += 1; u.hi = 0; None }))).into_any_element() }
-            else { primary(t).id(eid(&c.sid, c.idx, "asend")).when(!ready, |d| d.opacity(0.5)).child(if multi { "Send answers" } else { "Send answer" }).on_click(send).into_any_element() })
+        .child(if multi && !review { primary(t).id(eid(&c.sid, c.idx, "anext")).relative().child(probe(format!("{}:{}:anext", c.sid, c.idx))).child(if done_q { "Next →" } else { "Skip for now →" }).on_click(set(Box::new(|u, _| { u.step += 1; u.hi = 0; None }))).into_any_element() }
+            else { primary(t).id(eid(&c.sid, c.idx, "asend")).relative().child(probe(format!("{}:{}:asend", c.sid, c.idx))).when(!ready, |d| d.opacity(0.5)).child(if multi { "Send answers" } else { "Send answer" }).on_click(send).into_any_element() })
         .child(div().flex_1())
-        .child(div().flex().gap(px(4.)).items_center().text_size(px(12.)).text_color(t.fa).child(kbd(t, "↑↓")).child("move").child(kbd(t, "Space")).child("pick").child(kbd(t, "⏎")).child(if review || !multi { "send" } else { "next" })));
-    el.into_any_element()
+        .child(div().flex().gap(px(4.)).items_center().text_size(px(12.)).text_color(t.fa).child(kbd(t, "↑↓")).child("move").child(kbd(t, "Space")).child("pick").child(kbd(t, "⏎")).child(if review || !multi { "send" } else { "next" }).when(multi, |d| d.child(kbd(t, "←→")).child("questions"))));
+    match c.ask_focus.clone() { Some(f) => el.id(eid(&c.sid, c.idx, "askcard")).track_focus(&f).on_key_down(key_el).into_any_element(), None => el.into_any_element() }
 }
 
 trait RotExt { fn with_transformation_rot(self) -> Self; }
 impl RotExt for gpui_kit::Div { fn with_transformation_rot(self) -> Self { self } }
+
+/// A pasted image as a data: URL (what Claude receives), and back as a drawable image (thumbnails, bubbles).
+pub fn data_url(fmt: gpui_kit::ImageFormat, bytes: &[u8]) -> String {
+    use base64::Engine;
+    let mime = match fmt { gpui_kit::ImageFormat::Jpeg => "image/jpeg", gpui_kit::ImageFormat::Gif => "image/gif", gpui_kit::ImageFormat::Webp => "image/webp", gpui_kit::ImageFormat::Svg => "image/svg+xml", _ => "image/png" };
+    format!("data:{mime};base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes))
+}
+thread_local! { static IMGS: std::cell::RefCell<HashMap<u64, std::sync::Arc<gpui_kit::Image>>> = Default::default(); }
+pub fn image_of(url: &str) -> Option<std::sync::Arc<gpui_kit::Image>> {
+    use base64::Engine; use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new(); url.hash(&mut h); let k = h.finish();
+    if let Some(i) = IMGS.with(|m| m.borrow().get(&k).cloned()) { return Some(i) }
+    let (mime, b64) = url.strip_prefix("data:")?.split_once(";base64,")?;
+    let fmt = match mime { "image/jpeg" => gpui_kit::ImageFormat::Jpeg, "image/gif" => gpui_kit::ImageFormat::Gif, "image/webp" => gpui_kit::ImageFormat::Webp, "image/svg+xml" => gpui_kit::ImageFormat::Svg, _ => gpui_kit::ImageFormat::Png };
+    let bytes = base64::engine::general_purpose::STANDARD.decode(b64).ok()?;
+    let img = std::sync::Arc::new(gpui_kit::Image::from_bytes(fmt, bytes));
+    IMGS.with(|m| { let mut m = m.borrow_mut(); if m.len() > 64 { m.clear(); } m.insert(k, img.clone()); });
+    Some(img)
+}
+pub fn image_file(path: &std::path::Path) -> Option<String> {
+    let ext = path.extension()?.to_str()?.to_lowercase();
+    let fmt = match ext.as_str() { "png" => gpui_kit::ImageFormat::Png, "jpg" | "jpeg" => gpui_kit::ImageFormat::Jpeg, "gif" => gpui_kit::ImageFormat::Gif, "webp" => gpui_kit::ImageFormat::Webp, _ => return None };
+    let b = std::fs::read(path).ok()?; if b.len() > 8_000_000 { return None }
+    Some(data_url(fmt, &b))
+}

@@ -111,3 +111,115 @@ fn wide_chat_margin_drag_selects_text_not_the_whole_chat(cx: &mut TestAppContext
     let clip = cx.read_from_clipboard().and_then(|c| c.text()).unwrap_or_default();
     assert!(clip.starts_with("Alpha") && clip.contains("Omega answer line") && !clip.contains("first question"), "copied: {clip:?}");
 }
+
+#[gpui_kit::test]
+fn pasting_an_image_attaches_it_and_sends_it(cx: &mut TestAppContext) {
+    let (h, ws) = open(cx, state(json!([]), json!({})));
+    frame(cx, h); focus_box(cx, h, &ws);
+    // a 1x1 PNG
+    let png: Vec<u8> = vec![0x89,0x50,0x4E,0x47,0x0D,0x0A,0x1A,0x0A,0,0,0,0x0D,0x49,0x48,0x44,0x52,0,0,0,1,0,0,0,1,8,6,0,0,0,0x1F,0x15,0xC4,0x89,0,0,0,0x0D,0x49,0x44,0x41,0x54,0x78,0x9C,0x63,0xF8,0xCF,0xC0,0xF0,0x1F,0,5,0,1,0xFF,0x89,0x99,0x3D,0x1D,0,0,0,0,0x49,0x45,0x4E,0x44,0xAE,0x42,0x60,0x82];
+    cx.write_to_clipboard(gpui_kit::ClipboardItem::new_image(&gpui_kit::Image::from_bytes(gpui_kit::ImageFormat::Png, png)));
+    press(cx, h, "cmd-v");
+    assert_eq!(cx.read(|cx| ws.read(cx).panes_ui["s"].imgs.len()), 1, "image attached");
+    assert_eq!(draft(cx, &ws), "", "no text was pasted");
+    input(cx, h, "what is this"); press(cx, h, "enter");
+    let sent = cx.read(|cx| ws.read(cx).sess("s").unwrap().convo.msgs.iter().find_map(|m| if let crate::core::claude::Msg::User { text, images } = m { Some((text.clone(), images.len())) } else { None }));
+    assert_eq!(sent, Some(("what is this".to_string(), 1)));
+    assert_eq!(cx.read(|cx| ws.read(cx).panes_ui["s"].imgs.len()), 0);
+}
+
+#[gpui_kit::test]
+fn files_dropped_from_finder_become_mentions(cx: &mut TestAppContext) {
+    let (h, ws) = open(cx, state(json!([]), json!({})));
+    frame(cx, h);
+    let root = std::env::temp_dir().join("tern-uitest-proj");
+    cx.update(|cx| ws.update(cx, |w, cx| w.drop_paths(&[root.join("a.py"), "/etc/hosts".into()], cx)));
+    frame(cx, h);
+    assert_eq!(draft(cx, &ws), "@a.py @/etc/hosts ");
+}
+
+fn sent(cx: &mut TestAppContext, ws: &Entity<Workspace>) -> Vec<serde_json::Value> { cx.read(|cx| ws.read(cx).chat.test_sent.iter().filter_map(|l| serde_json::from_str(l).ok()).collect()) }
+
+#[gpui_kit::test]
+fn questions_are_answered_with_the_keyboard(cx: &mut TestAppContext) {
+    let q = json!({"questions":[{"question":"Which db?","header":"DB","options":[{"label":"Postgres"},{"label":"MySQL"}],"multiSelect":false},{"question":"Which cache?","header":"Cache","options":[{"label":"Redis"},{"label":"None"}],"multiSelect":false}]});
+    let ask = json!({"kind":"ask","id":"req1","input": q, "questions": q["questions"], "state":"pending"});
+    let (h, ws) = open(cx, state(json!([{"kind":"user","text":"set it up"}, ask]), json!({"status":"waiting"})));
+    frame(cx, h); frame(cx, h);
+    press(cx, h, "2");            // Q1: MySQL, goes to Q2
+    press(cx, h, "down"); press(cx, h, "enter"); // Q2: None, goes to Review
+    press(cx, h, "enter");        // send
+    let r = sent(cx, &ws).into_iter().find(|v| v["type"] == "control_response").expect("an answer went to Claude");
+    assert_eq!(r["response"]["request_id"], "req1");
+    assert_eq!(r["response"]["response"]["updatedInput"]["answers"], json!({"Which db?": "MySQL", "Which cache?": "None"}));
+}
+
+#[gpui_kit::test]
+fn something_else_can_be_typed_in_the_question_card(cx: &mut TestAppContext) {
+    let q = json!({"questions":[{"question":"Which color?","header":"Color","options":[{"label":"Red"},{"label":"Blue"}],"multiSelect":false}]});
+    let ask = json!({"kind":"ask","id":"req2","input": q, "questions": q["questions"], "state":"pending"});
+    let (h, ws) = open(cx, state(json!([{"kind":"user","text":"ask me"}, ask]), json!({"status":"waiting"})));
+    frame(cx, h); frame(cx, h);
+    press(cx, h, "3");            // the "something else" row takes the keyboard
+    input(cx, h, "Green"); press(cx, h, "enter");
+    let r = sent(cx, &ws).into_iter().find(|v| v["type"] == "control_response").expect("an answer went to Claude");
+    assert_eq!(r["response"]["response"]["updatedInput"]["answers"], json!({"Which color?": "Green"}));
+    assert!(cx.read(|cx| matches!(ws.read(cx).sess("s").unwrap().convo.msgs[1], crate::core::claude::Msg::Ask { state: crate::core::claude::AskState::Answered, .. })));
+}
+
+fn click(cx: &mut TestAppContext, h: AnyWindowHandle, name: &str) {
+    frame(cx, h);
+    let b = crate::ui::kit::PROBES.with(|p| p.borrow().get(name).copied()).unwrap_or_else(|| panic!("{name} not drawn; drawn: {:?}", crate::ui::kit::PROBES.with(|p| p.borrow().keys().cloned().collect::<Vec<_>>())));
+    let c = point(b.origin.x + b.size.width / 2., b.origin.y + b.size.height / 2.);
+    cx.update_window(h, |_, window, cx| window.drag(c, c, cx)).unwrap();
+    cx.run_until_parked(); frame(cx, h);
+}
+
+#[gpui_kit::test]
+fn permission_and_plan_cards_answer_claude(cx: &mut TestAppContext) {
+    let perm = json!({"kind":"perm","id":"p1","tool":"Bash","input":{"command":"ls"},"suggestions":[{"type":"addRules"}],"state":"pending"});
+    let (h, ws) = open(cx, state(json!([{"kind":"user","text":"go"}, perm]), json!({"status":"waiting"})));
+    click(cx, h, "s:1:always");
+    let r = sent(cx, &ws).into_iter().find(|v| v["type"] == "control_response").expect("answer sent");
+    assert_eq!(r["response"]["response"]["behavior"], "allow");
+    assert_eq!(r["response"]["response"]["updatedPermissions"], json!([{"type":"addRules"}]));
+    assert!(cx.read(|cx| matches!(&ws.read(cx).sess("s").unwrap().convo.msgs[1], crate::core::claude::Msg::Perm { state: crate::core::claude::PermState::Allowed, note: Some(n), .. } if n == "always")));
+}
+
+#[gpui_kit::test]
+fn a_plan_can_be_sent_back_with_feedback(cx: &mut TestAppContext) {
+    let plan = json!({"kind":"plan","id":"pl1","plan":"1. Do it\n2. Test it","state":"pending"});
+    let (h, ws) = open(cx, state(json!([{"kind":"user","text":"plan it"}, plan]), json!({"status":"waiting", "mode": "plan"})));
+    click(cx, h, "s:1:pc");                       // Keep planning…
+    input(cx, h, "Add a rollback step");
+    click(cx, h, "s:1:fbs");                      // Send feedback
+    let r = sent(cx, &ws).into_iter().find(|v| v["type"] == "control_response").expect("answer sent");
+    assert_eq!(r["response"]["response"], json!({"behavior": "deny", "message": "Add a rollback step"}));
+}
+
+#[gpui_kit::test]
+fn approving_a_plan_with_auto_edit_sets_the_mode(cx: &mut TestAppContext) {
+    let plan = json!({"kind":"plan","id":"pl2","plan":"1. Do it","state":"pending"});
+    let (h, ws) = open(cx, state(json!([{"kind":"user","text":"plan it"}, plan]), json!({"status":"waiting", "mode": "plan"})));
+    click(cx, h, "s:1:pa");
+    let r = sent(cx, &ws).into_iter().find(|v| v["type"] == "control_response").expect("answer sent");
+    assert_eq!(r["response"]["response"]["updatedPermissions"], json!([{"type":"setMode","mode":"acceptEdits","destination":"session"}]));
+    assert_eq!(cx.read(|cx| ws.read(cx).sess("s").unwrap().mode.clone()), "acceptEdits");
+}
+
+#[gpui_kit::test]
+fn chips_and_split_buttons_work(cx: &mut TestAppContext) {
+    let (h, ws) = open(cx, state(json!([{"kind":"user","text":"hi"},{"kind":"text","text":"hello"}]), json!({})));
+    click(cx, h, "mode-s");
+    assert_eq!(cx.read(|cx| ws.read(cx).sess("s").unwrap().mode.clone()), "auto");
+    click(cx, h, "engine-s");
+    assert_eq!(cx.read(|cx| ws.read(cx).sess("s").unwrap().engine.clone()), Some("cli".into()));
+    click(cx, h, "sp-2c");
+    assert_eq!(cx.read(|cx| { let p = ws.read(cx).project().unwrap().clone(); (p.split.clone(), p.sessions.len()) }), ("2c".to_string(), 2));
+    click(cx, h, "sp-4");
+    assert_eq!(cx.read(|cx| crate::ui::chat::logic::pane_ids(ws.read(cx).project().unwrap()).len()), 4);
+    click(cx, h, "sp-1");
+    assert_eq!(cx.read(|cx| crate::ui::chat::logic::pane_ids(ws.read(cx).project().unwrap()).len()), 1);
+    click(cx, h, "new-session");
+    assert_eq!(cx.read(|cx| ws.read(cx).project().unwrap().sessions.len()), 5);
+}
