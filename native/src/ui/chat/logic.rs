@@ -60,6 +60,9 @@ pub struct Live {
     pub rate_week: Option<Window5>,
     pub screens: HashMap<String, vt100::Parser>,
     pub drafts: HashMap<String, String>,
+    /// CLI engine: lines waiting until the CLI has started (its SessionStart hook), so a first message is never typed too early
+    pub cli_ready: HashSet<String>,
+    pub cli_pending: HashMap<String, Vec<String>>,
     pub dirty: bool,
 }
 
@@ -169,6 +172,7 @@ impl Workspace {
 
     // ---------------------------------------------------------------- processes
     pub fn kill(&mut self, sid: &str) {
+        self.chat.cli_ready.remove(sid); self.chat.cli_pending.remove(sid);
         if self.chat.live.remove(sid) { self.chat.intentional_stop.insert(sid.to_string()); self.engines.stop(sid); }
         self.chat.screens.remove(sid);
     }
@@ -178,8 +182,10 @@ impl Workspace {
         let st = &self.saved.settings;
         let o = StartOpts { cwd: cwd_of(p, Some(s)), resume: s.convo.cli_id.clone(), mode: s.mode.clone(), model: s.model_pref.clone(), effort: s.effort.clone(), fork: s.fork,
             suggest: st.suggest_prompts, add_dirs: s.add_dirs.clone(), chrome: st.chrome, engine_cli: s.engine.as_deref() == Some("cli"), tap: st.cli_live != Some(false) };
+        let cli = o.engine_cli;
         self.engines.start(sid, o, self.tx.clone())?;
         self.chat.live.insert(sid.to_string());
+        if cli { self.chat.cli_ready.remove(sid); } else { self.chat.cli_ready.insert(sid.to_string()); }
         if let Some(s) = self.sess_mut(sid) { s.fork = false; s.convo.last_total = 0.0; s.restart = false; }
         Ok(())
     }
@@ -189,6 +195,7 @@ impl Workspace {
         self.touch(sid);
         self.ensure_live(sid)?;
         let line = v.to_string();
+        if !self.chat.cli_ready.contains(sid) { self.chat.cli_pending.entry(sid.to_string()).or_default().push(line); return Ok(()) }
         if self.engines.write(sid, &line).is_err() { self.chat.live.remove(sid); self.ensure_live(sid)?; self.engines.write(sid, &line)?; }
         Ok(())
     }
@@ -331,7 +338,7 @@ impl Workspace {
         self.kill(sid);
         self.flash(if engine == "cli" { "CLI engine: the real interactive claude runs behind this chat" } else { "Stream engine (claude -p)" }, cx);
     }
-    pub fn show_cli_term(&mut self, sid: &str, on: bool, cx: &mut Context<Self>) { if let Some(s) = self.sess_mut(sid) { s.cli_term = on.then(|| "manual".to_string()); } cx.notify(); }
+    pub fn show_cli_term(&mut self, sid: &str, on: bool, cx: &mut Context<Self>) { if std::env::var("TERN_DEBUG").is_ok() { eprintln!("show_cli_term {sid} {on}"); } if let Some(s) = self.sess_mut(sid) { s.cli_term = on.then(|| "manual".to_string()); } cx.notify(); }
     pub fn set_model(&mut self, sid: &str, alias: &str, cx: &mut Context<Self>) {
         if let Some(s) = self.sess_mut(sid) { s.model_pref = Some(alias.to_string()).filter(|a| !a.is_empty()); }
         if self.sess(sid).is_some_and(|s| s.engine.as_deref() == Some("cli")) { if self.chat.live.contains(sid) { self.restart_session(sid, cx); } return }
@@ -478,8 +485,9 @@ impl Workspace {
 
     // ---------------------------------------------------------------- events from Claude
     pub fn on_engine(&mut self, id: String, ev: EngineEv, window: &mut Window, cx: &mut Context<Self>) {
+        if std::env::var("TERN_DEBUG").is_ok() { match &ev { EngineEv::Line(l) => eprintln!("[{id}] line {}", l.chars().take(300).collect::<String>()), EngineEv::Stderr(e) => eprintln!("[{id}] stderr {e}"), EngineEv::Exited(c) => eprintln!("[{id}] exit {c}"), EngineEv::Screen(b) => eprintln!("[{id}] screen {} bytes", b.len()) } }
         let line = match ev {
-            EngineEv::Screen(b) => { let p = self.chat.screens.entry(id.clone()).or_insert_with(|| vt100::Parser::new(40, 120, 2000)); p.process(&b); cx.notify(); return }
+            EngineEv::Screen(b) => { let p = self.chat.screens.entry(id.clone()).or_insert_with(|| vt100::Parser::new(40, 120, 2000)); p.process(&b); if std::env::var("TERN_DEBUG").is_ok() { let _ = std::fs::write("/tmp/tern-native-screen.txt", p.screen().contents()); } cx.notify(); return }
             EngineEv::Line(l) => l,
             EngineEv::Stderr(e) => {
                 if id.ends_with("~helper") { return }
@@ -508,6 +516,10 @@ impl Workspace {
         }
         if id.ends_with("~helper") { return }
         if self.proj_of(&id).is_none() { return }
+        if !self.chat.cli_ready.contains(&id) && line.contains("\"subtype\":\"init\"") { // the CLI is up: send what waited
+            self.chat.cli_ready.insert(id.clone());
+            for l in self.chat.cli_pending.remove(&id).unwrap_or_default() { let _ = self.engines.write(&id, &l); }
+        }
         self.touch(&id);
         let cwd = self.cwd_for(&id); let cli = self.sess(&id).is_some_and(|s| s.engine.as_deref() == Some("cli"));
         for ev in claude::parse(&line, &cwd) { if cli { self.cli_queue(&id, ev, cx); } else { self.apply_ev(&id, ev, window, cx); } }

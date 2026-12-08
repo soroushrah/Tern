@@ -75,6 +75,26 @@ impl Workspace {
                 if let Some(s) = snapshot { cx.background_executor().spawn(async move { store::save(&s) }).await; }
             }
         }).detach();
+        // test hook: TERN_AUTOSEND="first message;;second message" sends each into the active session after the previous turn ended
+        if let Ok(script) = std::env::var("TERN_AUTOSEND") {
+            cx.spawn(async move |w, cx| {
+                cx.background_executor().timer(std::time::Duration::from_secs(3)).await;
+                for msg in script.split(";;") {
+                    if let Some(rest) = msg.strip_prefix('@') { // test steps: @wait:N  @screen  @key:<text>  @back
+                        let _ = w.update(cx, |w, cx| { let Some(sid) = w.project().and_then(|p| p.active_session.clone()) else { return };
+                            let pending = w.sess(&sid).and_then(|s| s.convo.msgs.iter().rev().find_map(|m| match m { crate::core::claude::Msg::Perm { id, state: crate::core::claude::PermState::Pending, .. } => Some(("perm", id.clone(), None)), crate::core::claude::Msg::Plan { id, state: crate::core::claude::PlanState::Pending, .. } => Some(("plan", id.clone(), None)), crate::core::claude::Msg::Ask { id, state: crate::core::claude::AskState::Pending, questions, .. } => Some(("ask", id.clone(), Some(questions.iter().map(|q| (q.question.clone(), q.options.first().map(|o| o.label.clone()).unwrap_or_default())).collect::<std::collections::HashMap<_, _>>()))), _ => None }));
+                            if rest == "answer" { if let Some((k, id, a)) = pending { if k == "ask" { w.answer_card(&sid, &id, None, None, a, cx); } else { w.answer_card(&sid, &id, Some(if k == "plan" { "allowAlways" } else { "allow" }), None, None, cx); } } }
+                            else if rest == "screen" { w.show_cli_term(&sid, true, cx); } else if rest == "back" { w.close_cli(&sid, cx); } else if let Some(k) = rest.strip_prefix("key:") { let _ = w.engines.keys(&sid, &k.replace("\\r", "\r").replace("\\e", "\x1b")); } });
+                        let secs = rest.strip_prefix("wait:").and_then(|n| n.parse().ok()).unwrap_or(3);
+                        cx.background_executor().timer(std::time::Duration::from_secs(secs)).await; continue;
+                    }
+                    let _ = w.update(cx, |w, cx| { let sid = w.project().and_then(|p| p.active_session.clone()); w.send(msg.to_string(), sid, vec![], cx); });
+                    cx.background_executor().timer(std::time::Duration::from_secs(2)).await;
+                    for _ in 0..600 { cx.background_executor().timer(std::time::Duration::from_millis(500)).await; let busy = w.read_with(cx, |w, _| w.project().and_then(|p| p.active_session.clone()).and_then(|s| w.sess(&s).map(|x| x.convo.status == crate::core::session::Status::Working && x.cli_wait.is_none() && x.cli_term.is_none())).unwrap_or(false)).unwrap_or(false); if !busy { break } }
+                    cx.background_executor().timer(std::time::Duration::from_secs(2)).await;
+                }
+            }).detach();
+        }
         cx.observe_window_activation(window, |w: &mut Workspace, window, cx| { w.window_active = window.is_window_active(); if !w.window_active && w.saved.settings.auto_save { w.flush_saves(cx); } }).detach();
         let show_claude = saved.projects.iter().any(|p| !p.sessions.is_empty());
         let mut w = Workspace { saved, show_claude, show_term: false, center: Center::Editor, toast: None, tree: TreeState::default(), editors: Editors::default(),

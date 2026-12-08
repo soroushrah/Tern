@@ -47,7 +47,7 @@ impl Editors {
         for (path, d) in self.docs.iter_mut() {
             if d.state.read(cx).value().as_ref() != d.saved { continue }
             let Ok(disk) = fsx::read_file(std::path::Path::new(path)) else { continue };
-            if disk != d.saved { d.saved = disk.clone(); d.state.update(cx, |s, cx| s.set_value(disk, window, cx)); }
+            if disk != d.saved { d.state.update(cx, |s, cx| s.set_value(disk.clone(), window, cx)); d.saved = d.state.read(cx).value().to_string(); }
         }
     }
     /// Save every unsaved file (before Claude reads the project).

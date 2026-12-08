@@ -122,7 +122,7 @@ pub fn msg_row(t: &Theme, m: &Msg, c: &RowCtx, cx: &mut App) -> Option<AnyElemen
             let (sid, idx) = (c.sid.clone(), c.idx);
             let tact = |id: &str, l: &'static str| div().id(eid(&c.sid, idx, id)).text_size(px(12.)).text_color(t.fa).hover(|s| s.text_color(t.tx)).child(l);
             let (s1, s2, s3) = (sid.clone(), sid.clone(), sid.clone());
-            div().w_full().flex().items_center().gap(px(10.)).text_size(px(12.)).text_color(t.fa).pt(px(2.)).pb(px(6.))
+            div().w_full().flex().flex_wrap().items_center().gap(px(10.)).text_size(px(12.)).text_color(t.fa).pt(px(2.)).pb(px(6.))
                 .child(fmt_ms(*ms)).child(fmt_cost(*cost)).child(format!("{} in", fmt_k(u.input + u.cache_read + u.cache_write))).child(format!("{} out", fmt_k(u.output)))
                 .when(u.thinking > 0, |d| d.child(format!("{} thinking", fmt_k(u.thinking)))).when(u.cache_read > 0, |d| d.child(format!("{} cached", fmt_k(u.cache_read))))
                 .child(div().flex_1())

@@ -76,6 +76,7 @@ pub struct PaneUi {
     pub folder_menu: bool,
     pub status_line: String, pub status_key: (u64, Status),
     pub screen_input: Option<Entity<InputState>>,
+    pub placeholder: &'static str,
     pub screen_data: Option<Result<serde_json::Value, String>>,
     pub _subs: Vec<Subscription>,
 }
@@ -125,7 +126,7 @@ impl Workspace {
         self.panes_ui.insert(sid.to_string(), PaneUi { input, scroller, rows: Rc::new(vec![]), fps: vec![], ui_ver: 0, seen_ver: 0, pending_text: RefCell::new(None), open: HashMap::new(), expand_all: false, focus_mode: false,
             find: None, find_only: false, find_cur: 0, agent: None, task: None, sel: 0, dismissed: false, menu_key: String::new(), hist_idx: -1, hist_draft: String::new(), imgs: vec![], improving: false, undo_text: None,
             hide_changed: 0, show_done: false, screen: None, picker: None, ask: HashMap::new(), plan_fb: HashMap::new(), chord_x: 0, files: None, folder_menu: false, status_line: String::new(), status_key: (u64::MAX, Status::Idle),
-            screen_input: None, screen_data: None, _subs: vec![sub] });
+            screen_input: None, screen_data: None, placeholder: "Ask Claude…", _subs: vec![sub] });
     }
     fn ui(&mut self, sid: &str) -> Option<&mut PaneUi> { self.panes_ui.get_mut(sid) }
     fn bump(&mut self, sid: &str) { if let Some(u) = self.ui(sid) { u.ui_ver += 1; } }
@@ -446,7 +447,7 @@ impl Workspace {
                         div().flex().items_center().gap(px(8.)).text_size(px(13.)).text_color(tt.mu).child(spin(13., tt.clay)).child(format!("{n} agent{} still working in the background · Claude continues when {} back", if n > 1 { "s are" } else { " is" }, if n > 1 { "they report" } else { "it reports" })).into_any_element() }
                 };
                 div().w_full().flex().justify_center().pb(px(12.)).child(div().w_full().max_w(px(920.)).px(px(if multi { 12. } else { 14. })).min_w_0().child(el)).into_any_element()
-            }).with_jump_button_label("↓ Latest").flex_1().min_h_0().pt(px(12.)).into_any_element()
+            }).with_row_style(gpui_kit::StyleRefinement::default().pb(px(0.)).px(px(0.))).with_jump_button_label("↓ Latest").flex_1().min_h_0().pt(px(12.)).into_any_element()
         };
         let dock = self.dock(t, p, &s, multi, focused, window, cx);
         let ov = self.overlays(t, p, &s, window, cx);
@@ -552,6 +553,8 @@ impl Workspace {
         let busy = is_busy(s); let text = self.draft(&sid);
         let ghost = s.convo.suggestion.clone().filter(|_| !busy && text.is_empty() && imgs.is_empty() && u.screen.is_none() && u.picker.is_none());
         let agents = collect_agents(&s.convo.msgs);
+        let ph: &'static str = if ghost.is_some() { "" } else if self.saved.settings.vim_input { "Ask Claude…  (Esc: normal mode)" } else { "Ask Claude…" };
+        if self.panes_ui[&sid].placeholder != ph { if let Some(u) = self.panes_ui.get_mut(&sid) { u.placeholder = ph; } input.update(cx, |st, cx| st.set_placeholder(ph, window, cx)); }
         let changed = p.git.len();
         let mut d = div().flex_none().flex().flex_col().gap(px(10.)).px(px(if multi { 8. } else { 12. })).pb(px(if multi { 8. } else { 12. })).relative().w_full().items_center();
         let wrap = |e: AnyElement| div().w_full().max_w(px(920.)).child(e).into_any_element();
@@ -617,7 +620,7 @@ impl Workspace {
         if !status_line.is_empty() { d = d.child(wrap(div().px(px(10.)).pb(px(2.)).font_family(MONO).text_size(px(12.)).text_color(t.fa).overflow_hidden().whitespace_nowrap().text_ellipsis().child(status_line).into_any_element())); }
         if s.engine.as_deref() == Some("cli") && s.cli_term.is_none() { if let Some(wt) = s.cli_wait.clone() { let s1 = sid.clone();
             d = d.child(wrap(div().flex().items_center().gap(px(10.)).px(px(12.)).py(px(10.)).rounded(px(12.)).border_1().border_color(t.amber).bg(t.amber.opacity(0.1)).text_size(px(13.5))
-                .child(icon("term", 14., t.amber)).child(div().flex_1().child(format!("Claude is waiting for an answer in the CLI. {wt}")))
+                .child(icon("term", 14., t.amber)).child(div().flex_1().min_w_0().child(format!("Claude is waiting for an answer in the CLI. {wt}")))
                 .child(primary(t).id("cliw").child("Answer in CLI").on_click(cx.listener(move |w, _, _, cx| w.show_cli_term(&s1, true, cx)))).into_any_element())); } }
         d.child(wrap(self.composer(t, p, s, multi, ghost, input, input_focused, imgs, improving, undo, expand, cx))).into_any_element()
     }

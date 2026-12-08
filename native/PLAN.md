@@ -24,3 +24,13 @@ Measured proof (Dec 8): same screen natively 162 MB vs 356 MB web (after trimmin
 
 ## Progress log
 - (start) crate builds with gpui-kit.
+- (Dec 8) Claude panel, both engines, tested live against the real CLI 2.1.339:
+  CLI engine reply + Bash/Read/Edit cards + checkpoint + changes bar; trust screen through the native CLI screen
+  (keyboard works); stream engine permission card (allow) + suggestion; question card answered in the chat.
+  Fix vs today: CLI-engine messages wait for the CLI's SessionStart before being typed (a cold first message was lost).
+  Memory (release, live CLI session open): 100 MB phys_footprint (web build: 500 MB – 2 GB).
+- Still to do for full parity: LSP, formatters, full JetBrains keymap, chat file/HTML/Mermaid previews, image paste,
+  selection across messages + copy-on-select, vim keys in the box, Tern's own settings editors for /config
+  /permissions /hooks /doctor /account /style /theme (now the CLI's own screens open), pane drag & drop, panel
+  resizers, light theme check, plan-feedback / "something else" typing in cards, Finder drag-in, review "Save edits",
+  import of the web app's sessions, installer.
