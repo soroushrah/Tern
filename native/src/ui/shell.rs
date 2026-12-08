@@ -61,6 +61,8 @@ pub struct Workspace {
     /// the small Ask Claude button next to a selection: (where, what goes into the box)
     pub ask_pop: Option<(gpui_kit::Point<gpui_kit::Pixels>, String)>,
     pub choice: Option<crate::ui::choice::Choice>,
+    /// a diagram or picture shown larger, with zoom (title, image, zoom)
+    pub popup: Option<(String, std::sync::Arc<gpui_kit::Image>, f32)>,
     pub run_info: std::collections::HashMap<String, (crate::core::files::run::ProjectInfo, crate::core::files::run::Toolchain)>,
 }
 
@@ -132,7 +134,7 @@ impl Workspace {
         let mut w = Workspace { saved, show_claude, show_term: false, center: Center::Editor, toast: None, tree: TreeState::default(), editors: Editors::default(),
             engines: std::sync::Arc::new(crate::core::engine::Engines::default()), tx, chat: Default::default(), panes_ui: Default::default(), mode_gen: Default::default(), window_active: true,
             slash_cache: Default::default(), review: None, review_ui: None, review_nonce: 0, confirm_bypass: false, confirm_bypass_for: None, cli_surfaces: Default::default(), focus_later: None,
-            terms: vec![], active_term: None, term_tx, reload_pending: false, overlay: None, retheme: false, last_shift: 0, resizing: None, lsp: Default::default(), lsp_tx, lsp_status: Default::default(), lsp_diag: Default::default(), keymap: vec![], keymap_source: String::new(), sel_stack: Default::default(), rename_at: None, param_info: None, nav: vec![], nav_idx: 0, tree_focus: cx.focus_handle(), mem_used_pct: 0, mem_polling: false, ask_pop: None, choice: None, run_info: Default::default() };
+            terms: vec![], active_term: None, term_tx, reload_pending: false, overlay: None, retheme: false, last_shift: 0, resizing: None, lsp: Default::default(), lsp_tx, lsp_status: Default::default(), lsp_diag: Default::default(), keymap: vec![], keymap_source: String::new(), sel_stack: Default::default(), rename_at: None, param_info: None, nav: vec![], nav_idx: 0, tree_focus: cx.focus_handle(), mem_used_pct: 0, mem_polling: false, ask_pop: None, choice: None, popup: None, run_info: Default::default() };
         let (km, src) = crate::core::keymap::load(); w.keymap = km; w.keymap_source = src;
         w.lsp.off.store(std::env::var("TERN_NO_ENGINE").is_ok(), std::sync::atomic::Ordering::Relaxed);
         w.refresh_project();
@@ -442,6 +444,16 @@ impl Render for Workspace {
         };
         let ov = self.overlay_view(&t, window, cx);
         let choice = self.choice_view(&t, cx);
+        let popup = self.popup.clone().map(|(title, img, z)| div().absolute().inset_0().bg(t.scrim).flex().items_center().justify_center().key_context("Overlay")
+            .on_mouse_down(gpui_kit::MouseButton::Left, cx.listener(|w, _, _, cx| { w.popup = None; cx.notify(); }))
+            .child(div().on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| cx.stop_propagation()).w(gpui_kit::relative(0.86)).h(gpui_kit::relative(0.86)).bg(t.modal).border_1().border_color(t.bd2).rounded(px(16.)).shadow_lg().flex().flex_col().overflow_hidden()
+                .child(div().h(px(48.)).flex().items_center().gap(px(8.)).px(px(16.)).border_b_1().border_color(t.bd).child(div().font_weight(FontWeight::SEMIBOLD).child(title)).child(div().flex_1())
+                    .child(chip(&t).id("pz-out").child("−").on_click(cx.listener(|w, _, _, cx| { if let Some(p) = w.popup.as_mut() { p.2 = (p.2 - 0.25).max(0.3); } cx.notify(); })))
+                    .child(div().w(px(48.)).flex().justify_center().text_size(px(13.)).text_color(t.mu).child(format!("{}%", (z * 100.).round())))
+                    .child(chip(&t).id("pz-in").child("+").on_click(cx.listener(|w, _, _, cx| { if let Some(p) = w.popup.as_mut() { p.2 += 0.25; } cx.notify(); })))
+                    .child(chip(&t).id("pz-fit").child("Fit").on_click(cx.listener(|w, _, _, cx| { if let Some(p) = w.popup.as_mut() { p.2 = 1.0; } cx.notify(); })))
+                    .child(iconbtn(&t).id("pz-x").hover(|s| s.bg(t.hover)).child(icon("x", 14., t.mu)).on_click(cx.listener(|w, _, _, cx| { w.popup = None; cx.notify(); }))))
+                .child(div().id("pz-body").flex_1().min_h_0().overflow_scroll().p(px(16.)).flex().justify_center().child(gpui_kit::img(gpui_kit::ImageSource::Image(img)).w(gpui_kit::relative(z)).flex_none()))));
         let askpop = self.ask_pop.clone().map(|(p, text)| div().absolute().left(p.x.min(window.viewport_size().width - gpui_kit::px(150.))).top((p.y - gpui_kit::px(44.)).max(gpui_kit::px(8.))).p(px(3.)).rounded(px(10.)).bg(t.modal).border_1().border_color(t.bd2).shadow_lg()
             .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(div().id("askpop").flex().items_center().gap(px(6.)).px(px(10.)).py(px(5.)).rounded(px(7.)).text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(t.tx).hover(|s| s.bg(t.clay).text_color(t.on_clay)).child(icon("spark", 13., t.clay)).child("Ask Claude")
@@ -470,12 +482,13 @@ impl Render for Workspace {
             .on_modifiers_changed(cx.listener(|w, e: &gpui_kit::ModifiersChangedEvent, window, cx| { // ⇧⇧ = Search Everywhere, like JetBrains
                 let m = &e.modifiers; if m.shift && !m.control && !m.alt && !m.platform { let now = crate::core::claude::now_ms(); if now - w.last_shift < 350 { w.last_shift = 0; w.open_overlay("search", window, cx); } else { w.last_shift = now; } } }))
             .on_action(cx.listener(|w, _: &crate::ui::overlays::ChatFind, window, cx| { if let Some(s) = w.project().and_then(|p| p.active_session.clone()) { w.open_find(&s, window, cx); } }))
-            .on_action(cx.listener(|w, _: &crate::ui::overlays::CloseOverlay, _, cx| { if w.overlay.is_some() { w.overlay = None; cx.notify(); } else { cx.propagate(); } }))
+            .on_action(cx.listener(|w, _: &crate::ui::overlays::CloseOverlay, _, cx| { if w.popup.is_some() { w.popup = None; cx.notify(); } else if w.overlay.is_some() { w.overlay = None; cx.notify(); } else if w.ask_pop.take().is_some() || w.param_info.take().is_some() { cx.notify(); } else { cx.propagate(); } }))
             .child(self.title_bar(&t, cx))
             .child(body)
             .child(self.status(&t, cx))
             .children(ov)
             .children(choice)
+            .children(popup)
             .children(askpop)
     }
 }

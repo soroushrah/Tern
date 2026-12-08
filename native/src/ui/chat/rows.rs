@@ -126,7 +126,8 @@ fn rich_block(t: &Theme, kind: &'static str, code: &str, id: &str) -> AnyElement
     let btn = |id2: String, l: &str| div().id(SharedString::from(id2)).px(px(6.)).text_size(px(12.)).text_color(t.fa).hover(|s| s.text_color(t.tx)).child(l.to_string());
     let title = label.to_string();
     let head = div().flex().items_center().gap(px(6.)).px(px(10.)).py(px(4.)).border_b_1().border_color(t.bd).text_size(px(12.)).text_color(t.fa).child(label).child(div().flex_1())
-        .when(!big_html.is_empty(), |d| d.child(btn(format!("{id}-big"), "Open larger").on_click(move |_, _, _| crate::ui::web::open_window(&title, &big_html))))
+        .when(!big_html.is_empty(), |d| { let img = if let RichState::Image(i, _) = &st { Some(i.clone()) } else { None }; d.child(btn(format!("{id}-big"), "Open larger").on_click(move |_, _, cx| {
+            match (kind, img.clone(), MD_OPEN.with(|m| m.borrow().clone())) { ("html", _, _) | (_, None, _) | (_, _, None) => crate::ui::web::open_window(&title, &big_html), (_, Some(i), Some(ws)) => { let t2 = if kind == "mermaid" { "Diagram".to_string() } else { "SVG".to_string() }; let _ = ws.update(cx, |w, cx| { w.popup = Some((t2, i, 1.0)); cx.notify(); }); } } })) })
         .child(btn(format!("{id}-copy"), if kind == "mermaid" { "Copy SVG" } else { "Copy" }).on_click(move |_, _, cx| cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(copy_text.clone()))))
         .child(btn(format!("{id}-code"), if show_code { "Hide code" } else { "Code" }).on_click(move |_, _, _| { RICH_CODE.with(|c| { let mut c = c.borrow_mut(); if !c.remove(&k) { c.insert(k); } }); ready(); }));
     let body: AnyElement = match st {
