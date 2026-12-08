@@ -1087,7 +1087,9 @@ mod live_plan {
     #[ignore]
     fn live_plan_mode() {
         if std::env::var("TERN_LIVE").is_err() { return }
-        let tern = std::env::current_dir().unwrap().join("target/debug/tern").to_string_lossy().to_string();
+        // TERN_HOOK_EXE=/Applications/Tern.app/Contents/MacOS/tern checks the installed app's hook and status-line handling
+        let tern = std::env::var("TERN_HOOK_EXE").unwrap_or_else(|_| std::env::current_dir().unwrap().join("target/debug/tern").to_string_lossy().to_string());
+        eprintln!("hooks handled by: {tern}");
         let cwd = std::env::current_dir().unwrap().parent().unwrap().to_string_lossy().to_string();
         let tmp = std::env::temp_dir().join(format!("tern-plan-{}", nanos())); fs::create_dir_all(&tmp).unwrap();
         let file = tmp.join("plan-ok.txt");
