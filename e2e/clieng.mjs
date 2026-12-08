@@ -81,9 +81,14 @@ await say("second, typed while working", 300);
 check("while Claude works, the next message goes straight to the CLI (no Tern queue)", (await stream.locator(".user").count()) === n0 + 1 && (await pg.locator('.pane.focus .queued, .pane.focus [aria-label="Queued messages"]').count()) === 0);
 await pg.waitForTimeout(5000);
 
+// /usage on the CLI engine: Tern's own usage screen, answered by the session's hidden Stream helper (no model call)
+await say("/usage", 1200);
+check("/usage shows Tern's usage screen on a CLI session (not the CLI's)", (await pg.locator('.pane.focus .clidrawer').count()) === 0 && /5-hour|Plan/.test(await pg.locator('.pane.focus .screen').innerText().catch(() => "")));
+await pg.keyboard.press("Escape"); await pg.waitForTimeout(200);
+
 // ✨ Improve works without the -p control channel
 await box.click(); await box.fill("fix teh test pls"); await pg.locator('.pane.focus [aria-label="Improve prompt"]').click(); await pg.waitForTimeout(800);
-check("✨ Improve works on the CLI engine (rewrites the draft, nothing sent)", (await box.inputValue()) !== "fix teh test pls" && (await box.inputValue()).length > 0);
+check("✨ Improve works on the CLI engine through its helper (rewrites the draft, nothing sent)", (await box.inputValue()).includes("Fix the failing checkout test"));
 await box.fill("");
 
 // the conversation goes on across engines

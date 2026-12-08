@@ -80,7 +80,7 @@ function LiveUsage({ s }: { s: Session }) {
     {data.subscription_type && <Row k="Plan" v={data.subscription_type} />}
     {win("five_hour", "5-hour window")}{win("seven_day", "Weekly window")}{win("seven_day_opus", "Weekly · Opus")}{win("seven_day_sonnet", "Weekly · Sonnet")}
     {!data.rate_limits && <div className="small">Plan limits are not available for this account.</div>}
-    <Row k="This session" v={fmtCost(data.session.total_cost_usd)} />
+    <Row k="This session" v={fmtCost(s.engine === "cli" ? s.cost : data.session.total_cost_usd)} />
   </>;
 }
 function LiveStatus({ s }: { s: Session }) {

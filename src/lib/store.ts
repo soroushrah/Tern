@@ -752,8 +752,20 @@ setDisplayHook(async (path) => {
 const turnGen = new Map<string, number>();
 const ctlWait = new Map<string, { ok: (r: any) => void; no: (e: Error) => void }>();
 /** Ask the running Claude process something over its control channel (models, context, usage, hooks, MCP, background tasks …). Starts it if needed. */
+/** Control requests a CLI-engine session answers through a small hidden Stream helper (`claude -p`, no conversation):
+ *  account usage and the model list (no model call), and ✨ Improve (a short rewrite that needs no conversation). */
+const HELPER_CTL = new Set(["get_usage", "list_models", "side_question"]);
+const helperOf = (sid: string) => sid + "~helper";
+const helpers = new Map<string, Promise<void>>();
+function ensureHelper(sid: string): Promise<void> {
+  const hid = helperOf(sid); const had = helpers.get(hid); if (had) return had;
+  const p = projOf(sid); const s = sessOf(sid); if (!p || !s) return Promise.reject(new Error("session not found"));
+  const run = api.claudeStart({ id: hid, cwd: cwdOf(p, s), mode: "default", model: s.modelPref, suggest: false }).catch((e) => { helpers.delete(hid); throw e; });
+  helpers.set(hid, run); touchedAt.set(hid, Date.now()); return run;
+}
 export async function ctl(sid: string, subtype: string, extra: Record<string, unknown> = {}, timeoutMs = 15000): Promise<any> {
-  await ensureLive(sid);
+  const viaHelper = sessOf(sid)?.engine === "cli" && HELPER_CTL.has(subtype);
+  if (viaHelper) { await ensureHelper(sid); touchedAt.set(helperOf(sid), Date.now()); sid = helperOf(sid); } else await ensureLive(sid);
   const id = rid();
   return new Promise((ok, no) => {
     const t = setTimeout(() => { ctlWait.delete(id); no(new Error(subtype + " timed out")); }, timeoutMs);
@@ -765,6 +777,8 @@ let wired = false;
 export async function wireClaude() {
   if (wired) return; wired = true;
   await api.onClaude((e) => {
+    if (e.line?.includes('"control_response"')) { try { const j = JSON.parse(e.line); const w = ctlWait.get(j.response?.request_id); if (w) { ctlWait.delete(j.response.request_id); if (j.response.subtype === "success") w.ok(j.response.response ?? {}); else w.no(new Error(String(j.response.error ?? "failed"))); return; } } catch { /* not ours */ } }
+    if (e.id.endsWith("~helper")) { if (e.exited) helpers.delete(e.id); return; } // the hidden helper: only its answers matter
     const proj = projOf(e.id); if (!proj) return;
     touchedAt.set(e.id, Date.now());
     if (e.exited) {
@@ -846,6 +860,7 @@ function onTurnEnd(sid: string, failed: boolean) {
 // Idle Claude processes are ended after a few minutes (each is a Node process); the conversation is resumed on the next message.
 setInterval(() => {
   const s = useStore.getState(); const warm = Math.max(1, s.settings.keepWarmMin) * 60_000;
+  for (const hid of [...helpers.keys()]) if (Date.now() - (touchedAt.get(hid) ?? 0) > warm) { helpers.delete(hid); api.claudeStop(hid); }
   for (const sid of [...live]) {
     const x = sessOf(sid); if (!x || x.status === "working" || x.status === "waiting") continue;
     if (Date.now() - (touchedAt.get(sid) ?? 0) > warm) { intentionalStop.add(sid); api.claudeStop(sid); live.delete(sid); }

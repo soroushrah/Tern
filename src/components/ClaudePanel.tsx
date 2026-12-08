@@ -2,10 +2,9 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useStore, Project, Session, Split, paneIds, cwdOf, ctl, warmSession } from "../lib/store";
 import { recommendedOption, endsWithQuestion, SUGGEST_PROMPT } from "../lib/suggest";
 import { caretNear, onText } from "../lib/caret";
-import { improveDraft } from "../lib/improve";
 import { make as makeTerm, writers as termWriters } from "../lib/terms";
 /** Screens that read Claude's -p control channel: with the CLI engine the CLI's own version opens in the drawer instead. */
-const CLI_OWN_SCREENS = new Set<string>(["mcp", "usage", "context", "status", "side", "workspace", "ultra", "remote", "chrome", "skills", "rewind"]);
+const CLI_OWN_SCREENS = new Set<string>(["mcp", "context", "status", "side", "workspace", "ultra", "remote", "chrome", "skills", "rewind"]);
 /** The real CLI behind a CLI-engine session: its own dialogs, menus and start screens, with the keyboard. */
 function CliDrawer({ sid, why, onClose }: { sid: string; why: string | null; onClose: () => void }) {
   const host = useRef<HTMLDivElement>(null);
@@ -334,7 +333,7 @@ function SessionPane({ p, s, index, multi, focused }: { p: Project; s?: Session;
   // When Claude finishes by asking you something, offer the likely answer as grey text in the box (→ to use it), like the CLI.
   // The option Claude marks as recommended needs no model call; otherwise Claude is asked briefly on the side.
   useEffect(() => {
-    if (!s || s.status !== "done" || !settings.suggestPrompts) return; const sid = s.id, turn = s.turns;
+    if (!s || s.status !== "done" || !settings.suggestPrompts || s.engine === "cli") return; const sid = s.id, turn = s.turns;
     const t = setTimeout(async () => {
       const cur = useStore.getState().projects.flatMap((x) => x.sessions).find((x) => x.id === sid);
       if (!cur || cur.suggestion || cur.turns !== turn || cur.status !== "done") return;
@@ -354,7 +353,7 @@ function SessionPane({ p, s, index, multi, focused }: { p: Project; s?: Session;
     const t = text.trim(); if (!t || improving) return;
     const sid = s?.id ?? newSession(); setImproving(true);
     try {
-      const r = s?.engine === "cli" ? { response: await improveDraft(cwdOf(p, s), s.cliId ?? "", IMPROVE_PROMPT + t) } : await ctl(sid, "side_question", { question: IMPROVE_PROMPT + t }, 90000);
+      const r = await ctl(sid, "side_question", { question: IMPROVE_PROMPT + t }, 90000); // a CLI session asks its Stream helper
       let out = String(r?.response ?? "").trim().replace(/^```[a-z]*\n?|```$/g, "").replace(/^(improved|rewritten) prompt:\s*/i, "").trim();
       if (/^["“].*["”]$/s.test(out)) out = out.slice(1, -1).trim();
       if (!out) throw new Error("empty answer");
