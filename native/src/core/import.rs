@@ -72,7 +72,7 @@ pub fn from_web() -> Option<Saved> {
     let mut layout = Layout::default(); let mut show_tree = true; let mut show_claude = true;
     if let Some(Ok(l)) = m.get("tern.layout.v1").map(|t| serde_json::from_str::<Value>(t)) {
         let f = |k: &str, d: f32| l[k].as_f64().map(|x| x as f32).unwrap_or(d);
-        layout = Layout { tree: f("tree", 264.), claude: f("claude", 392.), term: f("term", 240.), claude_dock: l["claudeDock"].as_str().unwrap_or("side").into(), claude_h: f("claudeH", 320.), claude_max: l["claudeMax"].as_bool().unwrap_or(false) };
+        layout = Layout { tree: f("tree", 264.), claude: f("claude", 392.), term: f("term", 240.), claude_dock: l["claudeDock"].as_str().unwrap_or("side").into(), claude_h: f("claudeH", 320.), claude_max: l["claudeMax"].as_bool().unwrap_or(false), claude_open: l["claudeOpen"].as_bool().unwrap_or(false) };
         show_tree = l["treeOpen"].as_bool().unwrap_or(true); show_claude = l["claudeOpen"].as_bool().unwrap_or(true);
     }
     let _ = show_claude;

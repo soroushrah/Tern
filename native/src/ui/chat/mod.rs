@@ -283,10 +283,10 @@ impl Workspace {
         let clear = |w: &mut Workspace, window: &mut Window, cx: &mut Context<Workspace>| w.set_text(sid, "", window, cx);
         let cli = self.sess(sid).is_some_and(|s| s.engine.as_deref() == Some("cli"));
         match name {
-            "resume" => { clear(self, window, cx); self.open_screen(sid, "resume", cx); }
+            "resume" => { clear(self, window, cx); self.open_choice("resume", sid, window, cx); }
             "model" if !rest.is_empty() => { clear(self, window, cx); self.set_model(sid, rest, cx); self.flash(&format!("Model: {rest}"), cx); }
-            "model" => { clear(self, window, cx); if let Some(u) = self.ui(sid) { u.picker = Some("model"); } self.load_screen_models(sid, cx); }
-            "effort" => { clear(self, window, cx); if ["low", "medium", "high", "xhigh", "max"].contains(&rest) { self.set_effort(sid, rest, cx); } else if let Some(u) = self.ui(sid) { u.picker = Some("effort"); } }
+            "model" => { clear(self, window, cx); self.open_choice("model", sid, window, cx); }
+            "effort" => { clear(self, window, cx); if ["low", "medium", "high", "xhigh", "max"].contains(&rest) { self.set_effort(sid, rest, cx); } else { self.open_choice("effort", sid, window, cx); } }
             "vim" => { clear(self, window, cx); self.saved.settings.vim_input = !self.saved.settings.vim_input; let on = self.saved.settings.vim_input; self.flash(if on { "Vim keys on — Esc for normal mode" } else { "Vim keys off" }, cx); }
             "color" => { clear(self, window, cx); const C: [&str; 6] = ["#e08a63", "#7aa2ff", "#8fd19e", "#b794f6", "#f2b66d", "#f08aa0"]; let cur = self.sess(sid).and_then(|s| s.color.clone()).unwrap_or_default(); let i = C.iter().position(|c| *c == cur).map(|i| i + 1).unwrap_or(0) % C.len(); let c = if rest.is_empty() { C[i].to_string() } else { rest.to_string() }; self.set_color(sid, &c); }
             "focus" => { clear(self, window, cx); let on = self.ui(sid).map(|u| { u.focus_mode = !u.focus_mode; u.focus_mode }).unwrap_or(false); self.flash(if on { "Focus: only answers" } else { "Showing everything" }, cx); }
@@ -542,6 +542,7 @@ impl Workspace {
         } }
         // rows of the conversation, and which of them changed since the last frame
         let (find_q, find_only, focus_mode) = { let u = &self.panes_ui[&sid]; (u.find.as_ref().map(|f| f.read(cx).value().to_lowercase()), u.find_only, u.focus_mode) };
+        rows::FIND_Q.with(|f| *f.borrow_mut() = find_q.clone().unwrap_or_default());
         let mut rows: Vec<Row> = vec![]; let mut fps: Vec<u64> = vec![];
         let card_ids: std::collections::HashSet<String> = s.convo.msgs.iter().filter_map(|m| match m { Msg::Ask { tool_use_id: Some(x), .. } | Msg::Plan { tool_use_id: Some(x), .. } => Some(x.clone()), _ => None }).collect();
         for (i, m) in s.convo.msgs.iter().enumerate() {
@@ -824,8 +825,8 @@ impl Workspace {
             .child(chipb("engine").when(cli, |d| d.text_color(t.clay)).child(if cli { "CLI" } else { "Stream" }).on_click(on!(|w, s, _, cx| { let e = if w.sess(s).is_some_and(|x| x.engine.as_deref() == Some("cli")) { "stream" } else { "cli" }; w.set_engine(s, e, cx); })))
             .when(cli, |d| d.child(chipb("cliscreen").when(s.cli_term.is_some(), |d| d.bg(t.sel_soft)).child(icon("term", 13., t.mu)).on_click(on!(|w, s, _, cx| { let on = w.sess(s).is_some_and(|x| x.cli_term.is_none()); w.show_cli_term(s, on, cx); }))))
             .child(div().flex_1())
-            .child(chipb("model").child(model).on_click(on!(|w, s, _, cx| { if let Some(u) = w.ui(s) { u.picker = Some("model"); } w.load_screen_models(s, cx); cx.notify(); })))
-            .child(chipb("effort").child(s.effort.clone().unwrap_or("effort".into())).on_click(on!(|w, s, _, cx| { if let Some(u) = w.ui(s) { u.picker = Some("effort"); } cx.notify(); })))
+            .child(chipb("model").child(model).on_click(on!(|w, s, window, cx| w.open_choice("model", s, window, cx))))
+            .child(chipb("effort").child(s.effort.clone().unwrap_or("effort".into())).on_click(on!(|w, s, window, cx| w.open_choice("effort", s, window, cx))))
             .when_some(s.convo.ctx.zip(s.convo.window).filter(|(u, w)| *u > 0 && *w > 0), |d, (u, w)| d.child(context_ring(t, u, w).id(SharedString::from(format!("ring-{sid}"))).on_click(on!(|w, s, _, cx| w.open_screen(s, "context", cx)))))
             .when_some(rate, |d, r| d.child(chipb("meter").child(format!("{}%", if r.used > 1.0 { r.used.round() } else { (r.used * 100.).round() })).on_click(on!(|w, s, _, cx| w.open_screen(s, "usage", cx)))))
             .when(s.convo.cost > 0.0, |d| d.child(div().id(SharedString::from(format!("cost-{sid}"))).mr(px(8.)).text_size(px(12.5)).text_color(t.fa).child(fmt_cost(s.convo.cost)).on_click(on!(|w, s, _, cx| w.open_screen(s, "cost", cx)))))
@@ -892,7 +893,7 @@ impl Workspace {
                 .when(a.status == AgentStatus::Running && a.last.is_some(), |d| d.child(div().flex().items_center().gap(px(6.)).text_color(t.mu).child(spin(12., t.clay)).child(a.last.clone().unwrap_or_default())))
                 .children(kids)
                 .when(m.kids.is_empty() && a.status == AgentStatus::Running, |d| d.child(div().text_size(px(12.5)).text_color(t.fa).child("Waiting for the agent's first step…")))
-                .when_some(m.result.clone(), |d, r| d.child(div().flex().flex_col().gap(px(4.)).child(div().text_size(px(12.5)).text_color(t.fa).child("Final result handed back")).child(rows::markdown(ElementId::Name(format!("av-res-{}", m.id).into()), &r, t, self.saved.settings.chat_size)))))
+                .when_some(m.result.clone(), |d, r| d.child(div().flex().flex_col().gap(px(4.)).child(div().text_size(px(12.5)).text_color(t.fa).child("Final result handed back")).child(rows::markdown(ElementId::Name(format!("av-res-{}", m.id).into()), &r, t, self.saved.settings.chat_size, cx)))))
             .into_any_element()
     }
 }

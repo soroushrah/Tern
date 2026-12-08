@@ -58,6 +58,9 @@ pub struct Workspace {
     pub nav: Vec<(String, usize)>, pub nav_idx: usize,
     pub tree_focus: gpui_kit::FocusHandle,
     pub mem_used_pct: u32, pub mem_polling: bool,
+    /// the small Ask Claude button next to a selection: (where, what goes into the box)
+    pub ask_pop: Option<(gpui_kit::Point<gpui_kit::Pixels>, String)>,
+    pub choice: Option<crate::ui::choice::Choice>,
     pub run_info: std::collections::HashMap<String, (crate::core::files::run::ProjectInfo, crate::core::files::run::Toolchain)>,
 }
 
@@ -108,6 +111,7 @@ impl Workspace {
             cx.spawn(async move |w, cx| {
                 cx.background_executor().timer(std::time::Duration::from_secs(3)).await;
                 for msg in script.split(";;") {
+                    if msg == "@waitcard" { for _ in 0..360 { cx.background_executor().timer(std::time::Duration::from_millis(500)).await; let has = w.read_with(cx, |w, _| w.project().and_then(|p| p.active_session.clone()).and_then(|s| w.sess(&s).map(|x| x.convo.msgs.iter().any(|m| matches!(m, crate::core::claude::Msg::Perm { state: crate::core::claude::PermState::Pending, .. } | crate::core::claude::Msg::Plan { state: crate::core::claude::PlanState::Pending, .. } | crate::core::claude::Msg::Ask { state: crate::core::claude::AskState::Pending, .. })))).unwrap_or(false)).unwrap_or(false); if has { break } } continue }
                     if let Some(rest) = msg.strip_prefix('@') { // test steps: @wait:N  @screen  @key:<text>  @back
                         let _ = w.update(cx, |w, cx| { let Some(sid) = w.project().and_then(|p| p.active_session.clone()) else { return };
                             let pending = w.sess(&sid).and_then(|s| s.convo.msgs.iter().rev().find_map(|m| match m { crate::core::claude::Msg::Perm { id, state: crate::core::claude::PermState::Pending, .. } => Some(("perm", id.clone(), None)), crate::core::claude::Msg::Plan { id, state: crate::core::claude::PlanState::Pending, .. } => Some(("plan", id.clone(), None)), crate::core::claude::Msg::Ask { id, state: crate::core::claude::AskState::Pending, questions, .. } => Some(("ask", id.clone(), Some(questions.iter().map(|q| (q.question.clone(), q.options.first().map(|o| o.label.clone()).unwrap_or_default())).collect::<std::collections::HashMap<_, _>>()))), _ => None }));
@@ -124,15 +128,24 @@ impl Workspace {
             }).detach();
         }
         cx.observe_window_activation(window, |w: &mut Workspace, window, cx| { w.window_active = window.is_window_active(); if !w.window_active && w.saved.settings.auto_save { w.flush_saves(cx); } }).detach();
-        let show_claude = saved.projects.iter().any(|p| !p.sessions.is_empty());
+        let show_claude = saved.layout.claude_open;
         let mut w = Workspace { saved, show_claude, show_term: false, center: Center::Editor, toast: None, tree: TreeState::default(), editors: Editors::default(),
             engines: std::sync::Arc::new(crate::core::engine::Engines::default()), tx, chat: Default::default(), panes_ui: Default::default(), mode_gen: Default::default(), window_active: true,
             slash_cache: Default::default(), review: None, review_ui: None, review_nonce: 0, confirm_bypass: false, confirm_bypass_for: None, cli_surfaces: Default::default(), focus_later: None,
-            terms: vec![], active_term: None, term_tx, reload_pending: false, overlay: None, retheme: false, last_shift: 0, resizing: None, lsp: Default::default(), lsp_tx, lsp_status: Default::default(), lsp_diag: Default::default(), keymap: vec![], keymap_source: String::new(), sel_stack: Default::default(), rename_at: None, param_info: None, nav: vec![], nav_idx: 0, tree_focus: cx.focus_handle(), mem_used_pct: 0, mem_polling: false, run_info: Default::default() };
+            terms: vec![], active_term: None, term_tx, reload_pending: false, overlay: None, retheme: false, last_shift: 0, resizing: None, lsp: Default::default(), lsp_tx, lsp_status: Default::default(), lsp_diag: Default::default(), keymap: vec![], keymap_source: String::new(), sel_stack: Default::default(), rename_at: None, param_info: None, nav: vec![], nav_idx: 0, tree_focus: cx.focus_handle(), mem_used_pct: 0, mem_polling: false, ask_pop: None, choice: None, run_info: Default::default() };
         let (km, src) = crate::core::keymap::load(); w.keymap = km; w.keymap_source = src;
         w.lsp.off.store(std::env::var("TERN_NO_ENGINE").is_ok(), std::sync::atomic::Ordering::Relaxed);
         w.refresh_project();
         w
+    }
+    /// After a mouse-up: if text is selected in the editor, a terminal or a reply, offer Ask Claude next to it.
+    fn selection_popup(&mut self, pos: gpui_kit::Point<gpui_kit::Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        let mut text: Option<String> = None;
+        if self.center == Center::Editor { if let Some(p) = self.project().and_then(|p| p.active.clone()) { if let Some(d) = self.editors.docs.get(&p) { let st = d.state.read(cx); if !st.selected_range().is_empty() && gpui_kit::Focusable::focus_handle(st, cx).is_focused(window) { text = self.selection_ref(cx); } } } }
+        if text.is_none() { for t in &self.terms { if let Some(sel) = t.surf.sel { if sel.0 != sel.1 { let s = crate::ui::chat::cliterm::selected_text(&t.surf.parser, sel); if !s.trim().is_empty() { text = Some(format!("Regarding this terminal output:\n```\n{}\n```\n", s.trim())); } } } } }
+        if text.is_none() && gpui_base::TextSelection::has_selection(window, cx) { let s = gpui_base::TextSelection::selected_text(window, cx); if !s.trim().is_empty() { text = Some(format!("> {}\n\n", s.trim().replace('\n', "\n> "))); } }
+        let new = text.map(|t| (pos, t));
+        if new.is_some() != self.ask_pop.is_some() || new.is_some() { self.ask_pop = new; cx.notify(); }
     }
     /// A folder opens as a project; a file opens in the project that holds it (or its folder as a new project).
     pub fn open_path(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -215,6 +228,13 @@ impl Workspace {
         let git = crate::core::fsx::git_status(&root).into_iter().collect();
         if let Some(p) = self.project_mut() { p.git = git; }
     }
+    /// ⌥-click on a tab's ×: close all the other tabs.
+    pub fn close_other_tabs(&mut self, keep: &str, cx: &mut Context<Self>) {
+        let others: Vec<String> = self.project().map(|p| p.tabs.iter().map(|t| t.path.clone()).filter(|t| t != keep).collect()).unwrap_or_default();
+        for o in others { self.close_tab(&o, cx); }
+        if let Some(p) = self.project_mut() { p.active = Some(keep.to_string()); }
+        cx.notify();
+    }
     pub fn close_tab(&mut self, path: &str, cx: &mut Context<Self>) {
         if self.editors.is_dirty(path, cx) { let _ = self.editors.save(path, cx); }
         self.editors.close(path);
@@ -270,6 +290,7 @@ impl Workspace {
         let p = self.project();
         let working = p.map(|p| p.sessions.iter().filter(|s| s.convo.status == crate::core::session::Status::Working).count()).unwrap_or(0);
         let running = self.terms.iter().filter(|x| x.run == Some(crate::ui::terminal::RunState::Running)).count();
+        let queued = self.terms.iter().filter(|x| x.run == Some(crate::ui::terminal::RunState::Queued)).count();
         let active = p.and_then(|p| p.active.clone());
         let li = active.as_deref().and_then(crate::core::lsp::lang_info);
         let ls = p.zip(li.as_ref()).and_then(|(p, li)| self.lsp_status.get(&format!("{}::{}", p.root, li.group)).cloned());
@@ -281,7 +302,7 @@ impl Workspace {
             .when_some(p, |d, p| d.child(if p.git.is_empty() { "clean".to_string() } else { format!("{} changed", p.git.len()) }))
             .when(working > 0, |d| d.child(div().flex().items_center().gap(px(6.)).text_color(t.clay).child(pulse(t.clay)).child(format!("{working} Claude working"))))
             .when(self.mem_used_pct > 0, |d| d.child(div().text_color(if self.mem_used_pct > 92 { t.red } else if self.mem_used_pct > 80 { t.amber } else { t.mu }).child(format!("RAM {}%", self.mem_used_pct))))
-            .when(running > 0, |d| d.child(div().id("st-runs").flex().items_center().gap(px(6.)).text_color(t.clay).child(spin(12., t.clay)).child(format!("{running} running")).on_click(cx.listener(|w, _, _, cx| { w.show_term = true; cx.notify(); }))))
+            .when(running > 0 || queued > 0, |d| d.child(div().id("st-runs").flex().items_center().gap(px(6.)).text_color(t.clay).child(spin(12., t.clay)).child(match (running, queued) { (r, 0) => format!("{r} running"), (0, q) => format!("{q} queued"), (r, q) => format!("{r} running · {q} queued") }).on_click(cx.listener(|w, _, _, cx| { w.show_term = true; cx.notify(); }))))
             .when_some(li.as_ref().map(|l| l.label), |d, label| { let st = ls.as_ref().map(|x| x.1.clone()); let k2 = lkey.clone().unwrap_or_default();
                 let dot = match &st { Some(crate::core::lsp::Status::Running) => t.green, Some(crate::core::lsp::Status::Starting) => t.amber, Some(crate::core::lsp::Status::Missing(_)) | Some(crate::core::lsp::Status::Error(_)) => t.red, _ => t.fa };
                 d.child(div().id("st-lsp").flex().items_center().gap(px(8.)).hover(|s| s.text_color(t.tx)).child(div().size(px(7.)).rounded(px(4.)).bg(dot)).child(format!("{label}{}", match &st { Some(crate::core::lsp::Status::Missing(_)) => " · install", Some(crate::core::lsp::Status::Starting) => " · starting", _ => "" }))
@@ -324,7 +345,7 @@ impl Workspace {
         let tabs: Vec<String> = p.tabs.iter().map(|x| x.path.clone()).collect();
         let dirty_set: Vec<String> = tabs.iter().filter(|x| self.editors.is_dirty(x, cx)).cloned().collect();
         let on = |d: gpui_kit::Stateful<gpui_kit::Div>, path: String| d.on_click(cx.listener(move |w, _, window, cx| w.open_file(&path, window, cx)));
-        let close = |d: gpui_kit::Stateful<gpui_kit::Div>, path: String| d.on_click(cx.listener(move |w, _, _, cx| { cx.stop_propagation(); w.close_tab(&path, cx); }));
+        let close = |d: gpui_kit::Stateful<gpui_kit::Div>, path: String| d.on_click(cx.listener(move |w, e: &gpui_kit::ClickEvent, _, cx| { cx.stop_propagation(); if e.modifiers().alt { w.close_other_tabs(&path, cx); } else { w.close_tab(&path, cx); } }));
         let mut a = island(t).flex_1()
             .child(editor::tabs_bar(t, &p.root, &tabs, p.active.as_deref(), &|x| dirty_set.iter().any(|d| d == x), &p.touched, &on, &close));
         match p.active.as_ref().and_then(|x| self.editors.docs.get(x).map(|d| (x.clone(), d.state.clone()))) {
@@ -389,7 +410,8 @@ impl Render for Workspace {
             if !self.editors.docs.contains_key(&path) { if self.editors.open(&path, window, cx, |w: &mut Workspace, p: &str, cx| { if w.saved.settings.auto_save { w.schedule_save(p.to_string(), cx); } w.lsp_changed(p, cx); cx.notify(); }).is_ok() { if let Some(st) = self.editors.docs.get(&path).map(|d| d.state.clone()) { self.attach_lsp(&path, &st, cx); } } }
         }
         if self.reload_pending { self.reload_pending = false; self.editors.reload_clean(window, cx); }
-        crate::ui::chat::rows::DARK.with(|d| d.set(self.saved.settings.theme != "light"));
+        crate::ui::chat::rows::DARK.with(|d| d.set(self.saved.settings.theme != "light")); crate::ui::chat::rows::md_new_frame();
+        if self.saved.layout.claude_open != self.show_claude { self.saved.layout.claude_open = self.show_claude; self.persist(); }
         if self.retheme { self.retheme = false; crate::ui::kit::set_zoom(self.saved.settings.ui_zoom); crate::ui::ctheme::apply(&self.theme(), cx); for u in self.panes_ui.values_mut() { u.ui_ver += 1; } }
         if let Some(f) = self.focus_later.take() { f.update(cx, |s, cx| s.focus(window, cx)); }
         let t = self.theme();
@@ -419,9 +441,16 @@ impl Render for Workspace {
             }
         };
         let ov = self.overlay_view(&t, window, cx);
+        let choice = self.choice_view(&t, cx);
+        let askpop = self.ask_pop.clone().map(|(p, text)| div().absolute().left(p.x.min(window.viewport_size().width - gpui_kit::px(150.))).top((p.y - gpui_kit::px(44.)).max(gpui_kit::px(8.))).p(px(3.)).rounded(px(10.)).bg(t.modal).border_1().border_color(t.bd2).shadow_lg()
+            .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(div().id("askpop").flex().items_center().gap(px(6.)).px(px(10.)).py(px(5.)).rounded(px(7.)).text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(t.tx).hover(|s| s.bg(t.clay).text_color(t.on_clay)).child(icon("spark", 13., t.clay)).child("Ask Claude")
+                .on_click(cx.listener(move |w, _, window, cx| { w.ask_pop = None; w.ask_claude(text.clone(), window, cx); cx.notify(); }))));
         div().size_full().relative().flex().flex_col().bg(t.bg)
             .on_mouse_move(cx.listener(|w, e: &gpui_kit::MouseMoveEvent, _, cx| { if w.resizing.is_some() { if e.pressed_button == Some(gpui_kit::MouseButton::Left) { w.drag_resize(e.position, cx); } else { w.resizing = None; w.persist(); cx.notify(); } } }))
-            .on_mouse_up(gpui_kit::MouseButton::Left, cx.listener(|w, _, _, cx| { if w.resizing.take().is_some() { w.persist(); cx.notify(); } })).on_action(cx.listener(|w, _: &Save, _, cx| w.save_active(cx))).text_color(t.tx).font_family(SANS).text_size(px(14.))
+            .on_mouse_up(gpui_kit::MouseButton::Left, cx.listener(|w, e: &gpui_kit::MouseUpEvent, window, cx| { if w.resizing.take().is_some() { w.persist(); cx.notify(); return } let pos = e.position; cx.defer_in(window, move |w, window, cx| w.selection_popup(pos, window, cx)); }))
+            .on_mouse_down(gpui_kit::MouseButton::Left, cx.listener(|w, _, _, cx| { if w.ask_pop.take().is_some() { cx.notify(); } }))
+            .on_scroll_wheel(cx.listener(|w, _, _, cx| { if w.ask_pop.take().is_some() { cx.notify(); } })).on_action(cx.listener(|w, _: &Save, _, cx| w.save_active(cx))).text_color(t.tx).font_family(SANS).text_size(px(14.))
             .on_drop(cx.listener(|w, p: &gpui_kit::ExternalPaths, _, cx| { let v: Vec<_> = p.paths().to_vec(); w.drop_paths(&v, cx); }))
             .on_action(cx.listener(|w, _: &crate::ui::overlays::ToggleClaude, _, cx| { w.show_claude = !w.show_claude; cx.notify(); }))
             .on_action(cx.listener(|w, _: &crate::ui::overlays::ToggleTerm, _, cx| { w.show_term = !w.show_term; cx.notify(); }))
@@ -446,6 +475,8 @@ impl Render for Workspace {
             .child(body)
             .child(self.status(&t, cx))
             .children(ov)
+            .children(choice)
+            .children(askpop)
     }
 }
 

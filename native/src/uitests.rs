@@ -11,7 +11,7 @@ pub fn state(msgs: serde_json::Value, extra: serde_json::Value) -> serde_json::V
     let mut sess = json!({"id": "s", "title": "Test", "mode": "acceptEdits", "msgs": msgs, "status": "done", "usage": {"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"thinking":0}, "cost": 0.0, "turns": 1});
     if let (Some(o), Some(e)) = (sess.as_object_mut(), extra.as_object()) { for (k, v) in e { o.insert(k.clone(), v.clone()); } }
     json!({"projects": [{"id": "p", "name": "proj", "root": root.to_string_lossy(), "color": "#7aa2ff", "tabs": [], "sessions": [sess], "activeSession": "s", "split": "1", "panes": ["s"]}],
-        "activeId": "p", "settings": {"theme": "dark", "fontSize": 14, "claudeMode": "acceptEdits", "claudeEngine": "stream"}, "layout": {"tree": 264, "claude": 600, "term": 240, "claudeDock": "side", "claudeH": 320}, "showTree": true})
+        "activeId": "p", "settings": {"theme": "dark", "fontSize": 14, "claudeMode": "acceptEdits", "claudeEngine": "stream"}, "layout": {"tree": 264, "claude": 600, "term": 240, "claudeDock": "side", "claudeH": 320, "claudeOpen": true}, "showTree": true})
 }
 
 pub fn open(cx: &mut TestAppContext, st: serde_json::Value) -> (AnyWindowHandle, Entity<Workspace>) {
@@ -21,7 +21,7 @@ pub fn open(cx: &mut TestAppContext, st: serde_json::Value) -> (AnyWindowHandle,
     std::fs::write(&f, st.to_string()).unwrap();
     unsafe { std::env::set_var("TERN_NATIVE_STATE", &f); }
     unsafe { std::env::set_var("TERN_NO_ENGINE", "1"); } // never reach a real Claude from UI tests
-    cx.update(|cx| { gpui_kit::init(cx); gpui_component::init(cx); crate::ui::shell::bind_keys(cx); crate::ui::chat::bind_keys(cx); crate::ui::overlays::bind_keys(cx); crate::ui::actions::bind(cx, &crate::core::keymap::load().0);
+    cx.update(|cx| { gpui_kit::init(cx); gpui_component::init(cx); crate::ui::shell::bind_keys(cx); crate::ui::chat::bind_keys(cx); crate::ui::overlays::bind_keys(cx); crate::ui::choice::bind_keys(cx); crate::ui::actions::bind(cx, &crate::core::keymap::load().0);
         let _ = cx.text_system().add_fonts(crate::assets::FONTS.iter().map(|b| std::borrow::Cow::Borrowed(*b)).collect()); });
     let mut ws = None;
     let h = cx.open_window(size(px(1440.), px(900.)), |window, cx| { let w = cx.new(|cx| Workspace::new(None, window, cx)); ws = Some(w.clone()); gpui_component::Root::new(w, window, cx) });
@@ -72,7 +72,7 @@ fn the_message_box_keys_work_like_today(cx: &mut TestAppContext) {
     input(cx, h, "/mod"); frame(cx, h);
     assert_eq!(cx.update(|cx| ws.update(cx, |w, _| w.slash_items_pub("s").first().map(|x| x.0.clone()))), Some("model".to_string()), "command menu shows /model first");
     press(cx, h, "enter");
-    assert_eq!(cx.read(|cx| ws.read(cx).panes_ui["s"].picker), Some("model"));
+    assert_eq!(cx.read(|cx| ws.read(cx).choice.as_ref().map(|c| c.kind)), Some("model"));
     assert_eq!(draft(cx, &ws), "");
 }
 
@@ -358,4 +358,25 @@ fn back_and_forward_return_to_the_previous_file(cx: &mut TestAppContext) {
     assert_eq!(cx.read(|cx| ws.read(cx).project().unwrap().active.clone()), Some(path.clone()));
     cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.run_keymap_action("Forward", window, cx))).unwrap(); frame(cx, h);
     assert_eq!(cx.read(|cx| ws.read(cx).project().unwrap().active.clone()), Some(other));
+}
+
+#[gpui_kit::test]
+fn effort_and_model_pickers_work_by_keyboard(cx: &mut TestAppContext) {
+    let (h, ws) = open(cx, state(json!([]), json!({})));
+    frame(cx, h); focus_box(cx, h, &ws);
+    input(cx, h, "/effort"); press(cx, h, "enter");
+    assert_eq!(cx.read(|cx| ws.read(cx).choice.as_ref().map(|c| c.kind)), Some("effort"));
+    press(cx, h, "down"); press(cx, h, "down"); press(cx, h, "enter"); // Default → Low → Medium
+    assert_eq!(cx.read(|cx| ws.read(cx).sess("s").unwrap().effort.clone()), Some("medium".into()));
+    assert!(cx.read(|cx| ws.read(cx).choice.is_none()), "the picker closed");
+    // typing filters; an unknown id is offered as is
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.open_choice("model", "s", window, cx))).unwrap(); frame(cx, h);
+    input(cx, h, "sonnet 5"); frame(cx, h); press(cx, h, "enter");
+    assert_eq!(cx.read(|cx| ws.read(cx).sess("s").unwrap().model_pref.clone()), Some("claude-sonnet-5-5".into()));
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.open_choice("model", "s", window, cx))).unwrap(); frame(cx, h);
+    input(cx, h, "my-model-x"); frame(cx, h); press(cx, h, "enter");
+    assert_eq!(cx.read(|cx| ws.read(cx).sess("s").unwrap().model_pref.clone()), Some("my-model-x".into()));
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.open_choice("effort", "s", window, cx))).unwrap(); frame(cx, h);
+    press(cx, h, "escape");
+    assert!(cx.read(|cx| ws.read(cx).choice.is_none()), "Esc closes");
 }

@@ -10,3 +10,4 @@ pub mod overlays;
 pub mod lspui;
 pub mod actions;
 pub mod web;
+pub mod choice;

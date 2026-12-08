@@ -67,8 +67,8 @@ impl Default for Settings {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct Layout { pub tree: f32, pub claude: f32, pub term: f32, #[serde(rename = "claudeDock")] pub claude_dock: String, #[serde(rename = "claudeH")] pub claude_h: f32, #[serde(rename = "claudeMax", default)] pub claude_max: bool }
-impl Default for Layout { fn default() -> Self { Layout { tree: 264., claude: 392., term: 240., claude_dock: "side".into(), claude_h: 320., claude_max: false } } }
+pub struct Layout { pub tree: f32, pub claude: f32, pub term: f32, #[serde(rename = "claudeDock")] pub claude_dock: String, #[serde(rename = "claudeH")] pub claude_h: f32, #[serde(rename = "claudeMax", default)] pub claude_max: bool, #[serde(rename = "claudeOpen", default)] pub claude_open: bool }
+impl Default for Layout { fn default() -> Self { Layout { tree: 264., claude: 392., term: 240., claude_dock: "side".into(), claude_h: 320., claude_max: false, claude_open: false } } }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Saved { pub projects: Vec<Project>, #[serde(rename = "activeId")] pub active_id: Option<String>, pub settings: Settings, pub layout: Layout, #[serde(rename = "showTree", default = "yes")] pub show_tree: bool }

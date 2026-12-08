@@ -138,21 +138,48 @@ fn rich_block(t: &Theme, kind: &'static str, code: &str, id: &str) -> AnyElement
         .when(show_code, |d| d.child(div().px(px(10.)).py(px(8.)).border_t_1().border_color(t.bd).font_family(MONO).text_size(px(12.5)).text_color(t.mu).child(code.to_string())))
         .into_any_element()
 }
-pub fn markdown(id: ElementId, text: &str, t: &Theme, size: f32) -> AnyElement {
+pub fn markdown(id: ElementId, text: &str, t: &Theme, size: f32, cx: &mut App) -> AnyElement {
     let segs = segments(text);
     if segs.iter().any(|s| matches!(s, Seg::Rich(..))) {
         let sid = format!("{id}");
         return div().w_full().flex().flex_col().gap(px(10.)).children(segs.into_iter().enumerate().map(|(i, s)| match s {
-            Seg::Md(m) => markdown_plain(ElementId::Name(SharedString::from(format!("{sid}-{i}"))), &m, t, size),
+            Seg::Md(m) => markdown_plain(ElementId::Name(SharedString::from(format!("{sid}-{i}"))), &m, t, size, cx),
             Seg::Rich(k, code) => rich_block(t, k, &code, &format!("{sid}-{i}")),
         })).into_any_element();
     }
-    markdown_plain(id, text, t, size)
+    markdown_plain(id, text, t, size, cx)
 }
-fn markdown_plain(id: ElementId, text: &str, t: &Theme, size: f32) -> AnyElement {
+thread_local! {
+    /// Each reply's text view, kept while it is on screen (a reply streaming in is extended, not re-parsed).
+    static MD_STATES: std::cell::RefCell<HashMap<String, (gpui_kit::Entity<gpui_component::text::TextViewState>, String, u64, String)>> = Default::default();
+    static MD_FRAME: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// The chat search: matches are painted in place.
+    pub static FIND_Q: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+}
+pub fn md_new_frame() { MD_FRAME.with(|f| f.set(f.get() + 1)); let now = MD_FRAME.with(|f| f.get()); MD_STATES.with(|m| { let mut m = m.borrow_mut(); if m.len() > 300 { m.retain(|_, v| now - v.2 < 120); } }); }
+fn md_state(id: &str, md: &str, q: &str, t: &Theme, cx: &mut App) -> gpui_kit::Entity<gpui_component::text::TextViewState> {
+    let frame = MD_FRAME.with(|f| f.get());
+    let have = MD_STATES.with(|m| m.borrow().get(id).cloned());
+    let (st, changed, old_q) = match have {
+        Some((st, old, _, oq)) => { let ch = old != md; if ch { let m2 = md.to_string(); st.update(cx, |s, cx| s.set_text(&m2, cx)); } (st, ch, oq) }
+        None => { let m2 = md.to_string(); (cx.new(|cx| gpui_component::text::TextViewState::markdown(&m2, cx)), true, String::new()) }
+    };
+    if q != old_q || (changed && !q.is_empty()) {
+        let hl = t.amber.opacity(0.35);
+        st.update(cx, |s, cx| {
+            let hits: Vec<gpui_component::text::RangeHighlight> = if q.is_empty() { vec![] } else { let text = s.rendered_text(); let low = text.as_str().to_lowercase(); low.match_indices(q).map(|(i, m)| gpui_component::text::RangeHighlight::new(i..i + m.len(), hl)).collect() };
+            let _ = s.set_range_highlights(hits, cx);
+        });
+    }
+    MD_STATES.with(|m| m.borrow_mut().insert(id.to_string(), (st.clone(), md.to_string(), frame, q.to_string())));
+    st
+}
+fn markdown_plain(id: ElementId, text: &str, t: &Theme, size: f32, cx: &mut App) -> AnyElement {
     let ws = MD_OPEN.with(|m| m.borrow().clone());
+    let q = FIND_Q.with(|f| f.borrow().clone());
+    let st = md_state(&format!("{id}"), &link_files(text), &q, t, cx);
     div().relative().child(probe(format!("{id}"))).w_full().text_size(px(size)).line_height(px(size * 1.6)).text_color(t.ai_tx)
-        .child(TextView::markdown(id, link_files(text)).selectable(true)
+        .child(TextView::new(&st).selectable(true)
             .image_source(|uri: &gpui_kit::SharedUri| { let u = uri.to_string(); if u.starts_with("http") || u.starts_with("data:") { gpui_kit::ImageSource::from(u) } else { match image_file(std::path::Path::new(u.trim_start_matches("file://"))).and_then(|d| image_of(&d)) { Some(i) => gpui_kit::ImageSource::Image(i), None => gpui_kit::ImageSource::from(u) } } })
             .on_link_click(move |url, _, window, cx| {
                 if let Some(f) = url.strip_prefix("tern-file:") { if let Some(w) = ws.as_ref() { let f = f.to_string(); let _ = w.update(cx, |w, cx| w.open_mention(&f, window, cx)); } }
@@ -165,7 +192,7 @@ fn code_block(id: ElementId, lang: &str, code: &str, t: &Theme) -> AnyElement {
     let label = SharedString::from(lang.to_string());
     div().w_full().rounded(px(8.)).bg(t.bg).border_1().border_color(t.bd).flex().flex_col().overflow_hidden()
         .child(div().px(px(10.)).py(px(3.)).text_size(px(11.5)).text_color(t.fa).border_b_1().border_color(t.bd).child(label))
-        .child(div().id(id).max_h(px(320.)).overflow_y_scroll().px(px(10.)).py(px(6.)).font_family(MONO).text_size(px(12.5)).line_height(px(19.)).text_color(t.mu)
+        .child(div().id(id).max_h(px(320.)).overflow_scroll().px(px(10.)).py(px(6.)).font_family(MONO).text_size(px(12.5)).line_height(px(19.)).text_color(t.mu).whitespace_nowrap()
             .child(gpui_base::SelectableText::new(SharedString::from(format!("{lang}-code")), code.to_string())))
         .into_any_element()
 }
@@ -189,7 +216,7 @@ pub fn msg_row(t: &Theme, m: &Msg, c: &RowCtx, cx: &mut App) -> Option<AnyElemen
                     .child(div().absolute().top(px(4.)).right(px(6.)).flex().gap(px(4.)).child(small("rew", "Rewind").on_click(rew)).child(small("edit", "Edit").on_click(edit))))
                 .into_any_element()
         }
-        Msg::Text { text, .. } => markdown(eid(&c.sid, c.idx, "md"), text, t, size),
+        Msg::Text { text, .. } => markdown(eid(&c.sid, c.idx, "md"), text, t, size, cx),
         Msg::Thinking { text, streaming, ms, .. } => {
             if !c.show_thinking && *streaming { return None }
             let key = format!("think{}", c.idx);
@@ -227,7 +254,7 @@ pub fn msg_row(t: &Theme, m: &Msg, c: &RowCtx, cx: &mut App) -> Option<AnyElemen
             let (sid, id2) = (c.sid.clone(), id.clone());
             card(t, pending, *state == PlanState::Rejected)
                 .child(div().flex().items_center().gap(px(7.)).child(icon("list", 13., t.mu)).child(div().font_weight(FontWeight::SEMIBOLD).child(if pending { "Claude's plan" } else if *state == PlanState::Approved { "Plan approved" } else { "Plan not approved" })))
-                .child(markdown(eid(&c.sid, c.idx, "plan"), plan, t, size))
+                .child(markdown(eid(&c.sid, c.idx, "plan"), plan, t, size, cx))
                 .when(pending && !c.plan_rev, |d| d.child(div().flex().gap(px(8.)).flex_wrap()
                     .child(primary(t).id(eid(&c.sid, c.idx, "pa")).relative().child(probe(format!("{}:{}:pa", c.sid, c.idx))).child("Approve · auto-edit").on_click(ans("allowAlways")))
                     .child(chip(t).id(eid(&c.sid, c.idx, "pb")).relative().child(probe(format!("{}:{}:pb", c.sid, c.idx))).hover(|s| s.text_color(t.tx)).child("Approve · ask each time").on_click(ans("allow")))
@@ -321,7 +348,7 @@ pub fn tool_card(t: &Theme, m: &Tool, c: &RowCtx, key: &str, cx: &mut App) -> Op
 /// A message inside a tool (sub-agent thread).
 pub fn kid_row(t: &Theme, m: &Msg, c: &RowCtx, key: &str, cx: &mut App) -> Option<AnyElement> {
     match m {
-        Msg::Text { text, .. } => Some(markdown(eid(&c.sid, c.idx, &format!("k{key}")), text, t, c.chat_size)),
+        Msg::Text { text, .. } => Some(markdown(eid(&c.sid, c.idx, &format!("k{key}")), text, t, c.chat_size, cx)),
         Msg::Thinking { text, streaming, .. } => { if !c.show_thinking && *streaming { return None } Some(div().text_size(px(13.)).text_color(t.mu).italic().child(if *streaming { "Thinking…".to_string() } else { text.chars().take(200).collect() }).into_any_element()) }
         Msg::Tool(x) => tool_card(t, x, c, key, cx),
         _ => None,

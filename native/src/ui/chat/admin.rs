@@ -199,7 +199,7 @@ impl Workspace {
             }
             "side" => {
                 b.push(small("A quick question about this conversation. It does not become part of it and does not interrupt Claude.".into()));
-                for (i, (q, a)) in self.admin(&sid).log.clone().into_iter().enumerate() { b.push(div().flex().flex_col().gap(px(4.)).p(px(10.)).rounded(px(10.)).bg(t.island2).child(div().font_weight(FontWeight::SEMIBOLD).child(q)).child(markdown(ElementId::Name(format!("side-{sid}-{i}").into()), &a, t, self.saved.settings.chat_size)).into_any_element()); }
+                for (i, (q, a)) in self.admin(&sid).log.clone().into_iter().enumerate() { b.push(div().flex().flex_col().gap(px(4.)).p(px(10.)).rounded(px(10.)).bg(t.island2).child(div().font_weight(FontWeight::SEMIBOLD).child(q)).child(markdown(ElementId::Name(format!("side-{sid}-{i}").into()), &a, t, self.saved.settings.chat_size, cx)).into_any_element()); }
                 if self.admin(&sid).busy { b.push(div().flex().items_center().gap(px(6.)).text_size(px(12.5)).text_color(t.mu).child(spin(12., t.clay)).child("Thinking…").into_any_element()); }
                 let s2 = sid.clone();
                 let ask: Commit = std::rc::Rc::new(move |w, q, cx| { let q = q.trim().to_string(); if q.is_empty() || w.admin(&s2).busy { return } w.clear_input(&s2, "sideq"); w.admin(&s2).busy = true; let rx = w.ctl(&s2, "side_question", json!({ "question": q })); let s3 = s2.clone();
