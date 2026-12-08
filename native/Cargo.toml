@@ -18,6 +18,10 @@ portable-pty = "0.9"
 base64 = "0.23"
 native-tls = "0.2"
 flate2 = "1"
+ignore = "0.4.35"
+gpui-base = { version = "0.13.0", default-features = false }
+vt100 = "0.15"
+objc2 = "0.6"
 gpui-component = { version = "0.13", features = ["tree-sitter-php", "tree-sitter-html", "tree-sitter-java", "tree-sitter-kotlin", "tree-sitter-javascript", "tree-sitter-typescript", "tree-sitter-tsx", "tree-sitter-python", "tree-sitter-rust", "tree-sitter-markdown", "tree-sitter-yaml", "tree-sitter-sql", "tree-sitter-toml", "tree-sitter-css", "tree-sitter-bash"] }
 
 [profile.release]

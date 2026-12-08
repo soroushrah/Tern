@@ -20,7 +20,7 @@ fn main() {
     gpui_kit::application().with_assets(assets::Assets).run(move |cx: &mut App| {
         gpui_kit::init(cx);
         gpui_component::init(cx);
-        ui::shell::bind_keys(cx);
+        ui::shell::bind_keys(cx); ui::chat::bind_keys(cx); ui::overlays::bind_keys(cx);
         let _ = cx.text_system().add_fonts(assets::FONTS.iter().map(|b| Cow::Borrowed(*b)).collect());
         let bounds = Bounds::centered(None, size(px(1440.), px(900.)), cx);
         let opts = WindowOptions {
@@ -30,7 +30,7 @@ fn main() {
             ..Default::default()
         };
         let task = gpui_kit::open_window(opts, cx, move |window, cx| {
-            let ws = cx.new(|cx| ui::shell::Workspace::new(open, cx));
+            let ws = cx.new(|cx| ui::shell::Workspace::new(open, window, cx));
             cx.new(|cx| gpui_component::Root::new(ws, window, cx))
         });
         task.detach();

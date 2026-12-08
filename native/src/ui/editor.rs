@@ -42,6 +42,16 @@ impl Editors {
         fsx::write_file(path, &text)?; d.saved = text; Ok(())
     }
     pub fn close(&mut self, path: &str) { self.docs.remove(path); }
+    /// Files changed on disk (by Claude, git, a checkpoint) reload in the editor unless they have unsaved edits.
+    pub fn reload_clean<V: 'static>(&mut self, window: &mut Window, cx: &mut Context<V>) {
+        for (path, d) in self.docs.iter_mut() {
+            if d.state.read(cx).value().as_ref() != d.saved { continue }
+            let Ok(disk) = fsx::read_file(std::path::Path::new(path)) else { continue };
+            if disk != d.saved { d.saved = disk.clone(); d.state.update(cx, |s, cx| s.set_value(disk, window, cx)); }
+        }
+    }
+    /// Save every unsaved file (before Claude reads the project).
+    pub fn save_all(&mut self, cx: &App) { let paths: Vec<String> = self.docs.keys().cloned().collect(); for p in paths { if self.is_dirty(&p, cx) { let _ = self.save(&p, cx); } } }
 }
 
 pub fn tabs_bar(t: &Theme, root: &str, tabs: &[String], active: Option<&str>, dirty: &dyn Fn(&str) -> bool, claude: &[String], on: &dyn Fn(gpui_kit::Stateful<gpui_kit::Div>, String) -> gpui_kit::Stateful<gpui_kit::Div>, close: &dyn Fn(gpui_kit::Stateful<gpui_kit::Div>, String) -> gpui_kit::Stateful<gpui_kit::Div>) -> AnyElement {

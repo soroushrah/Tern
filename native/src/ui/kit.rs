@@ -35,3 +35,16 @@ pub fn primary(t: &Theme) -> gpui_kit::Div { div().h(px(28.)).px(px(12.)).rounde
 pub fn ghost(t: &Theme) -> gpui_kit::Div { div().h(px(28.)).px(px(12.)).rounded(px(8.)).border_1().border_color(t.bd2).text_color(t.tx).text_size(px(13.)).font_weight(gpui_kit::FontWeight::MEDIUM).flex().items_center().justify_center().flex_none() }
 /// .island: a panel
 pub fn island(t: &Theme) -> gpui_kit::Div { div().bg(t.island).border_1().border_color(t.bd).rounded(px(14.)).flex().flex_col().min_w_0().min_h_0().overflow_hidden() }
+
+/// .spin: the clay ring that turns while Claude works
+pub fn spin(size: f32, color: Hsla) -> impl IntoElement {
+    use gpui_kit::{Animation, AnimationExt, Transformation, percentage};
+    icon("spin", size, color).with_animation("spin", Animation::new(std::time::Duration::from_secs(1)).repeat(), |s, d| s.with_transformation(Transformation::rotate(percentage(d))))
+}
+/// .pulse: a dot that breathes (working / waiting)
+pub fn pulse(color: Hsla) -> impl IntoElement {
+    use gpui_kit::{Animation, AnimationExt};
+    div().size(px(7.)).rounded(px(4.)).bg(color).flex_none().with_animation("pulse", Animation::new(std::time::Duration::from_millis(1600)).repeat(), |s, d| s.opacity(0.35 + 0.65 * (1.0 - (d * 2.0 - 1.0).abs())))
+}
+/// .sdot
+pub fn sdot(color: Hsla) -> gpui_kit::Div { div().size(px(7.)).rounded(px(4.)).bg(color).flex_none() }

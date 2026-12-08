@@ -1,0 +1,272 @@
+//! One chat item drawn like today's chat (chat.tsx + ClaudePanel renderMsg + the chat CSS): your message bubble, Claude's
+//! reply (Markdown), thinking, tool cards (with sub-agents and nested calls), permission / question / plan cards, the
+//! turn footer, notices, errors and checkpoints.
+use crate::core::claude::{AgentStatus, AskState, Msg, PermState, PlanState, Question, Tool, ToolState};
+use crate::theme::{Theme, MONO};
+use crate::ui::kit::*;
+use crate::ui::shell::Workspace;
+use gpui_component::text::TextView;
+use gpui_kit::prelude::*;
+use gpui_kit::{div, px, AnyElement, App, ClickEvent, Context, ElementId, FontWeight, SharedString, WeakEntity, Window};
+use std::collections::HashMap;
+
+pub fn fmt_k(n: u64) -> String { if n >= 1_000_000 { format!("{:.1}M", n as f64 / 1e6) } else if n >= 1000 { if n >= 100_000 { format!("{:.0}k", n as f64 / 1000.) } else { format!("{:.1}k", n as f64 / 1000.) } } else { n.to_string() } }
+pub fn fmt_ms(ms: u64) -> String { if ms < 1000 { format!("{ms}ms") } else if ms < 60000 { if ms < 10000 { format!("{:.1}s", ms as f64 / 1000.) } else { format!("{:.0}s", ms as f64 / 1000.) } } else { format!("{}m {}s", ms / 60000, ((ms % 60000) as f64 / 1000.).round() as u64) } }
+pub fn fmt_cost(c: f64) -> String { if c < 0.005 { "<$0.01".into() } else { format!("${c:.2}") } }
+
+/// The answer state of a question card while you pick (AskCard's useState).
+#[derive(Clone, Default)]
+pub struct AskUi { pub pick: HashMap<String, Vec<String>>, pub other: HashMap<String, String>, pub step: usize, pub hi: usize }
+impl AskUi {
+    pub fn answer_of(&self, q: &Question) -> Vec<String> { let mut v = self.pick.get(&q.question).cloned().unwrap_or_default(); if let Some(o) = self.other.get(&q.question).map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) { v.push(o); } v }
+    pub fn done(&self, q: &Question) -> bool { !self.answer_of(q).is_empty() }
+}
+
+/// What a row needs besides the message.
+pub struct RowCtx { pub sid: String, pub idx: usize, pub ws: WeakEntity<Workspace>, pub live: bool, pub expand: bool, pub open: HashMap<String, bool>, pub show_thinking: bool, pub chat_size: f32, pub ask: Option<AskUi>, pub plan_rev: bool, pub plan_fb: Option<gpui_kit::Entity<gpui_component::input::InputState>>, pub hide_raw_tool: bool }
+
+/// A click that runs on the workspace.
+pub fn act(ws: &WeakEntity<Workspace>, f: impl Fn(&mut Workspace, &mut Window, &mut Context<Workspace>) + 'static) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
+    let ws = ws.clone();
+    move |_, window, cx| { cx.stop_propagation(); let _ = ws.update(cx, |w, cx| f(w, window, cx)); }
+}
+fn eid(sid: &str, idx: usize, what: &str) -> ElementId { ElementId::Name(SharedString::from(format!("{sid}:{idx}:{what}"))) }
+
+pub fn markdown(id: ElementId, text: &str, t: &Theme, size: f32) -> AnyElement {
+    div().w_full().text_size(px(size)).line_height(px(size * 1.6)).text_color(t.ai_tx)
+        .child(TextView::markdown(id, text.to_string()).selectable(true)).into_any_element()
+}
+fn code_block(id: ElementId, lang: &str, code: &str, t: &Theme) -> AnyElement {
+    let label = SharedString::from(lang.to_string());
+    div().w_full().rounded(px(8.)).bg(t.bg).border_1().border_color(t.bd).flex().flex_col().overflow_hidden()
+        .child(div().px(px(10.)).py(px(3.)).text_size(px(11.5)).text_color(t.fa).border_b_1().border_color(t.bd).child(label))
+        .child(div().id(id).max_h(px(320.)).overflow_y_scroll().px(px(10.)).py(px(6.)).font_family(MONO).text_size(px(12.5)).line_height(px(19.)).text_color(t.mu)
+            .child(gpui_base::SelectableText::new(SharedString::from(format!("{lang}-code")), code.to_string())))
+        .into_any_element()
+}
+fn pretty(v: &serde_json::Value) -> String { serde_json::to_string_pretty(v).unwrap_or_default() }
+
+/// One message.
+pub fn msg_row(t: &Theme, m: &Msg, c: &RowCtx, cx: &mut App) -> Option<AnyElement> {
+    let size = c.chat_size;
+    Some(match m {
+        Msg::User { text, images } => {
+            let (sid, idx, t2) = (c.sid.clone(), c.idx, text.clone()); let group = SharedString::from(format!("u{}{}", c.sid, c.idx));
+            let edit = act(&c.ws, move |w, _, cx| { w.set_draft(&sid, t2.clone(), cx); });
+            let sid2 = c.sid.clone();
+            let rew = act(&c.ws, move |w, _, cx| { w.open_screen(&sid2, "rewind", cx); });
+            let small = |id: &str, label: &'static str| div().id(eid(&c.sid, idx, id)).px(px(6.)).py(px(1.)).rounded(px(6.)).bg(t.bg).border_1().border_color(t.bd).text_color(t.mu).text_size(px(12.)).child(label).invisible().group_hover(group.clone(), |s| s.visible());
+            div().w_full().flex().justify_end().child(
+                div().group(group.clone()).relative().max_w(gpui_kit::relative(0.88)).px(px(14.)).py(px(10.)).bg(t.bubble).rounded_tl(px(14.)).rounded_tr(px(14.)).rounded_bl(px(14.)).rounded_br(px(4.))
+                    .text_size(px(size)).line_height(px(size * 1.6)).text_color(t.tx)
+                    .children(images.iter().map(|_| div().text_color(t.mu).text_size(px(12.)).child("🖼 image")))
+                    .child(gpui_base::SelectableText::new(eid(&c.sid, idx, "u"), text.clone()))
+                    .child(div().absolute().top(px(4.)).right(px(6.)).flex().gap(px(4.)).child(small("rew", "Rewind").on_click(rew)).child(small("edit", "Edit").on_click(edit))))
+                .into_any_element()
+        }
+        Msg::Text { text, .. } => markdown(eid(&c.sid, c.idx, "md"), text, t, size),
+        Msg::Thinking { text, streaming, ms, .. } => {
+            if !c.show_thinking && *streaming { return None }
+            let key = format!("think{}", c.idx);
+            let open = c.open.get(&key).copied().unwrap_or((*streaming && c.live && c.show_thinking) || c.expand);
+            let (sid, k2) = (c.sid.clone(), key.clone());
+            let head = div().id(eid(&c.sid, c.idx, "th")).flex().items_center().gap(px(6.)).text_size(px(13.)).text_color(if *streaming { t.clay } else { t.mu }).py(px(2.))
+                .child(if *streaming { spin(13., t.clay).into_any_element() } else { div().child(icon("chev", 12., t.mu)).when(open, |d| d.with_transformation_rot()).into_any_element() })
+                .child(if *streaming { "Thinking…".to_string() } else { format!("Thought{}", ms.map(|m| format!(" for {}", fmt_ms(m))).unwrap_or_default()) })
+                .on_click(act(&c.ws, move |w, _, cx| { w.toggle_open(&sid, &k2, open, cx); }));
+            div().w_full().flex().flex_col().child(head)
+                .when(open && !text.is_empty(), |d| d.child(div().id(eid(&c.sid, c.idx, "tb")).max_h(px(260.)).overflow_y_scroll().border_l_2().border_color(t.bd).pl(px(10.)).py(px(2.)).mb(px(4.)).text_size(px(13.)).line_height(px(19.5)).text_color(t.mu).italic()
+                    .child(gpui_base::SelectableText::new(eid(&c.sid, c.idx, "tt"), text.clone()))))
+                .into_any_element()
+        }
+        Msg::Tool(tool) => { if c.hide_raw_tool { return None } return tool_card(t, tool, c, &format!("{}", c.idx), cx) }
+        Msg::Perm { id, tool, input, suggestions, state, note } => {
+            let pending = *state == PermState::Pending;
+            let pv = if tool == "Bash" { input["command"].as_str().unwrap_or("").to_string() } else { input.get("file_path").or(input.get("path")).or(input.get("url")).or(input.get("pattern")).and_then(|v| v.as_str()).map(String::from).unwrap_or_else(|| pretty(input).chars().take(400).collect()) };
+            let ans = |d: &'static str| { let (sid, id) = (c.sid.clone(), id.clone()); act(&c.ws, move |w, _, cx| w.answer_card(&sid, &id, Some(d), None, None, cx)) };
+            card(t, pending, *state == PermState::Denied)
+                .child(div().flex().items_center().gap(px(7.)).child(icon("lock", 13., t.mu)).child(div().font_weight(FontWeight::SEMIBOLD).child(if pending { "Claude wants to use" } else if *state == PermState::Allowed { "Allowed" } else { "Denied" })).child(code_chip(t, tool)))
+                .child(div().id(eid(&c.sid, c.idx, "pv")).max_h(px(120.)).overflow_y_scroll().font_family(MONO).text_size(px(13.)).bg(t.chip).px(px(6.)).py(px(1.)).rounded(px(5.)).child(pv))
+                .when(tool == "Write" && input["content"].is_string(), |d| d.child(code_block(eid(&c.sid, c.idx, "nf"), "new file", &input["content"].as_str().unwrap_or("").chars().take(1500).collect::<String>(), t)))
+                .when(pending, |d| d.child(div().flex().gap(px(8.)).flex_wrap()
+                    .child(primary(t).id(eid(&c.sid, c.idx, "allow")).child("Allow").on_click(ans("allow")))
+                    .when(!suggestions.is_empty(), |d| d.child(chip(t).id(eid(&c.sid, c.idx, "always")).hover(|s| s.text_color(t.tx)).child("Allow for this session").on_click(ans("allowAlways"))))
+                    .child(chip(t).id(eid(&c.sid, c.idx, "deny")).text_color(t.red).child("Deny").on_click(ans("deny")))))
+                .when(!pending && note.as_deref() == Some("always"), |d| d.child(div().text_size(px(12.)).text_color(t.fa).child("Allowed for the rest of this session")))
+                .into_any_element()
+        }
+        Msg::Ask { id, questions, state, answers, .. } => ask_card(t, id, questions, *state, answers.as_ref(), c),
+        Msg::Plan { id, plan, state, feedback, .. } => {
+            let pending = *state == PlanState::Pending;
+            let ans = |d: &'static str| { let (sid, id) = (c.sid.clone(), id.clone()); act(&c.ws, move |w, _, cx| w.answer_card(&sid, &id, Some(d), None, None, cx)) };
+            let (sid, id2) = (c.sid.clone(), id.clone());
+            card(t, pending, *state == PlanState::Rejected)
+                .child(div().flex().items_center().gap(px(7.)).child(icon("list", 13., t.mu)).child(div().font_weight(FontWeight::SEMIBOLD).child(if pending { "Claude's plan" } else if *state == PlanState::Approved { "Plan approved" } else { "Plan not approved" })))
+                .child(markdown(eid(&c.sid, c.idx, "plan"), plan, t, size))
+                .when(pending && !c.plan_rev, |d| d.child(div().flex().gap(px(8.)).flex_wrap()
+                    .child(primary(t).id(eid(&c.sid, c.idx, "pa")).child("Approve · auto-edit").on_click(ans("allowAlways")))
+                    .child(chip(t).id(eid(&c.sid, c.idx, "pb")).hover(|s| s.text_color(t.tx)).child("Approve · ask each time").on_click(ans("allow")))
+                    .child(chip(t).id(eid(&c.sid, c.idx, "pc")).text_color(t.red).child("Keep planning…").on_click(act(&c.ws, move |w, window, cx| w.plan_feedback(&sid, &id2, true, window, cx))))))
+                .when_some(c.plan_fb.clone().filter(|_| pending && c.plan_rev), |d, fb| {
+                    let (sid, id3, fb2) = (c.sid.clone(), id.clone(), fb.clone()); let (sid4, id4) = (c.sid.clone(), id.clone());
+                    d.child(div().flex().flex_col().gap(px(8.))
+                        .child(gpui_component::input::Input::new(&fb).h(px(56.)))
+                        .child(div().flex().gap(px(8.))
+                            .child(primary(t).id(eid(&c.sid, c.idx, "fbs")).child("Send feedback").on_click(act(&c.ws, move |w, _, cx| { let note = fb2.read(cx).value().to_string(); w.answer_card(&sid, &id3, Some("deny"), Some(note), None, cx); })))
+                            .child(chip(t).id(eid(&c.sid, c.idx, "fbb")).child("Back").on_click(act(&c.ws, move |w, window, cx| w.plan_feedback(&sid4, &id4, false, window, cx))))))
+                })
+                .when_some(feedback.clone(), |d, f| d.child(div().text_size(px(12.)).text_color(t.fa).child(format!("“{f}”"))))
+                .into_any_element()
+        }
+        Msg::Turn { ms, cost, usage: u, .. } => {
+            let (sid, idx) = (c.sid.clone(), c.idx);
+            let tact = |id: &str, l: &'static str| div().id(eid(&c.sid, idx, id)).text_size(px(12.)).text_color(t.fa).hover(|s| s.text_color(t.tx)).child(l);
+            let (s1, s2, s3) = (sid.clone(), sid.clone(), sid.clone());
+            div().w_full().flex().items_center().gap(px(10.)).text_size(px(12.)).text_color(t.fa).pt(px(2.)).pb(px(6.))
+                .child(fmt_ms(*ms)).child(fmt_cost(*cost)).child(format!("{} in", fmt_k(u.input + u.cache_read + u.cache_write))).child(format!("{} out", fmt_k(u.output)))
+                .when(u.thinking > 0, |d| d.child(format!("{} thinking", fmt_k(u.thinking)))).when(u.cache_read > 0, |d| d.child(format!("{} cached", fmt_k(u.cache_read))))
+                .child(div().flex_1())
+                .child(tact("copy", "Copy").on_click(act(&c.ws, move |w, _, cx| w.copy_last_before(&s1, idx, cx))))
+                .child(tact("retry", "Retry").on_click(act(&c.ws, move |w, _, cx| w.retry_before(&s2, idx, cx))))
+                .child(tact("fork", "Fork").on_click(act(&c.ws, move |w, _, cx| w.fork_session(&s3, cx))))
+                .into_any_element()
+        }
+        Msg::Notice { text } => div().w_full().flex().justify_center().text_size(px(12.5)).text_color(t.fa).py(px(2.)).child(text.clone()).into_any_element(),
+        Msg::Error { text } => div().w_full().px(px(10.)).py(px(8.)).rounded(px(10.)).bg(t.del_bg).border_1().border_color(t.red).text_color(t.red).text_size(px(13.)).child(gpui_base::SelectableText::new(eid(&c.sid, c.idx, "err"), text.clone())).into_any_element(),
+        Msg::Checkpoint { files, restored, .. } => {
+            let (sid, idx) = (c.sid.clone(), c.idx); let s2 = sid.clone();
+            div().w_full().flex().items_center().gap(px(10.)).px(px(10.)).py(px(6.)).rounded(px(10.)).border_1().border_color(t.bd).text_size(px(12.5)).text_color(t.mu)
+                .child(div().size(px(7.)).rounded(px(4.)).bg(if *restored { t.amber } else { t.green }))
+                .child(div().id(eid(&c.sid, idx, "cpl")).hover(|s| s.text_color(t.tx)).child(format!("{} · {} file{} changed", if *restored { "Restored" } else { "Checkpoint" }, files.len(), if files.len() == 1 { "" } else { "s" })).on_click(act(&c.ws, move |w, _, cx| w.show_checkpoint(&sid, idx, cx))))
+                .child(div().flex_1())
+                .child(chip(t).id(eid(&c.sid, idx, "cpr")).h(px(24.)).hover(|s| s.text_color(t.tx)).child(if *restored { "Undo restore" } else { "Restore" }).on_click(act(&c.ws, move |w, _, cx| w.restore_checkpoint(&s2, idx, cx))))
+                .into_any_element()
+        }
+    })
+}
+
+fn code_chip(t: &Theme, s: &str) -> impl IntoElement { div().font_family(MONO).text_size(px(13.)).bg(t.chip).px(px(6.)).py(px(1.)).rounded(px(5.)).child(s.to_string()) }
+fn card(t: &Theme, pending: bool, dim: bool) -> gpui_kit::Div {
+    div().w_full().flex().flex_col().gap(px(8.)).px(px(12.)).py(px(10.)).rounded(px(12.)).bg(t.island2).border_1().border_color(if pending { t.amber } else { t.bd }).text_size(px(13.5)).when(dim, |d| d.opacity(0.75))
+}
+
+const FILE_TOOLS: [&str; 5] = ["Read", "Write", "Edit", "MultiEdit", "NotebookEdit"];
+
+pub fn tool_card(t: &Theme, m: &Tool, c: &RowCtx, key: &str, cx: &mut App) -> Option<AnyElement> {
+    let a = m.agent.as_ref(); let running = m.state == ToolState::Run;
+    let okey = format!("tool{}", if m.id.is_empty() { key.to_string() } else { m.id.clone() });
+    let open = c.open.get(&okey).copied().unwrap_or((c.expand || running) && a.is_none());
+    let is_file = FILE_TOOLS.contains(&m.name.as_str()) && !m.summary.is_empty();
+    let dur = m.ms.map(fmt_ms).unwrap_or_default();
+    let dots: AnyElement = match m.state { ToolState::Run => spin(13., t.clay).into_any_element(), ToolState::Err => icon("x", 13., t.red).into_any_element(), ToolState::Stopped => div().text_color(t.fa).text_size(px(11.)).child("■").into_any_element(), ToolState::Done => icon("check", 13., t.green).into_any_element() };
+    let (sid, ok2, tid) = (c.sid.clone(), okey.clone(), m.id.clone());
+    let click = act(&c.ws, move |w, _, cx| { if w.sess(&sid).is_some_and(|s| crate::ui::chat::find_tool(&s.convo.msgs, &tid).is_some_and(|x| x.agent.is_some())) { w.open_agent(&sid, Some(tid.clone()), cx); } else { w.toggle_open(&sid, &ok2, open, cx); } });
+    let sum = m.summary.clone();
+    let head = div().id(eid(&c.sid, c.idx, &format!("tr{key}"))).flex().items_center().gap(px(7.)).w_full().min_w_0().text_color(t.tx).text_size(px(c.chat_size * 0.92))
+        .child(dots)
+        .child(div().font_weight(FontWeight::SEMIBOLD).flex_none().child(if a.is_some() { "Agent".to_string() } else { m.name.clone() }))
+        .child(if let Some(a) = a { div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().text_color(t.mu).child(if a.description.is_empty() { m.summary.clone() } else { a.description.clone() }).into_any_element() }
+            else if is_file { let s2 = sum.clone(); div().id(eid(&c.sid, c.idx, &format!("tf{key}"))).min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().text_color(t.blue).hover(|s| s.underline()).child(sum.clone()).on_click(act(&c.ws, move |w, window, cx| w.open_mention(&s2, window, cx))).into_any_element() }
+            else { div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().text_color(t.mu).child(m.summary.clone()).into_any_element() })
+        .when(is_file && a.is_none(), |d| d.child(div().flex_1()))
+        .when_some(a, |d, a| d.child(div().flex_none().text_size(px(12.)).text_color(t.fa).child(a.kind.clone())).child(div().flex_none().text_size(px(12.)).text_color(t.fa).child(format!("{} tokens · {} tool{}{}", fmt_k(a.tokens), a.tools, if a.tools == 1 { "" } else { "s" }, if a.ms > 0 { format!(" · {}", fmt_ms(a.ms)) } else { String::new() }))))
+        .when(a.is_none() && running, |d| d.child(elapsed(t, m.t0)))
+        .when(a.is_none() && running && m.name == "Bash" && !m.id.is_empty() && !m.id.starts_with("sh-"), |d| { let (sid, id) = (c.sid.clone(), m.id.clone()); d.child(div().id(eid(&c.sid, c.idx, &format!("bg{key}"))).text_size(px(12.)).text_color(t.blue).hover(|s| s.underline()).child("Background").on_click(act(&c.ws, move |w, _, cx| w.background_tool(&sid, &id, cx)))) })
+        .when(a.is_none() && !running && !dur.is_empty(), |d| d.child(div().flex_none().text_size(px(12.)).text_color(t.fa).child(dur.clone())))
+        .child(if a.is_some() { div().flex_none().text_size(px(12.)).text_color(t.blue).child("Open ↗").into_any_element() } else { div().flex_none().child(icon(if open { "chevd" } else { "chev" }, 12., t.fa)).into_any_element() })
+        .on_click(click);
+    let mut el = div().w_full().flex().flex_col().gap(px(6.)).px(px(10.)).py(px(8.)).rounded(px(10.)).bg(t.island2).border_1().border_color(if m.state == ToolState::Err { t.red } else { t.bd }).child(head);
+    if let Some(a) = a { if a.status == AgentStatus::Running { if let Some(l) = &a.last { el = el.child(div().flex().items_center().gap(px(6.)).text_size(px(12.5)).text_color(t.mu).child(spin(11., t.clay)).child(l.clone())); } } }
+    if let (Some(d), false) = (&m.diff, open) { el = el.child(mini_diff(t, &d.del, &d.add, false)); }
+    if open {
+        let cmd = if m.name == "Bash" { m.input.as_ref().and_then(|i| i["command"].as_str()).unwrap_or("").to_string() } else { String::new() };
+        if !cmd.is_empty() { el = el.child(code_block(eid(&c.sid, c.idx, &format!("cmd{key}")), "bash", &format!("$ {cmd}"), t)); }
+        else if let (Some(i), None) = (&m.input, &m.diff) { if i.as_object().is_some_and(|o| !o.is_empty()) { el = el.child(code_block(eid(&c.sid, c.idx, &format!("in{key}")), "input", &pretty(i), t)); } }
+        if let Some(d) = &m.diff { el = el.child(mini_diff(t, &d.del, &d.add, true)); }
+        if let Some(r) = &m.result { let s: String = if r.chars().count() > 4000 { format!("{}\n… {} more characters", r.chars().take(4000).collect::<String>(), r.chars().count() - 4000) } else { r.clone() }; el = el.child(code_block(eid(&c.sid, c.idx, &format!("res{key}")), if m.state == ToolState::Err { "error" } else { "result" }, &s, t)); }
+    }
+    if !m.kids.is_empty() && a.is_none() {
+        let kids: Vec<AnyElement> = m.kids.iter().enumerate().filter_map(|(i, k)| kid_row(t, k, c, &format!("{key}.{i}"), cx)).collect();
+        el = el.child(div().ml(px(6.)).pl(px(10.)).border_l_1().border_color(t.bd).flex().flex_col().gap(px(6.)).children(kids));
+    }
+    Some(el.into_any_element())
+}
+/// A message inside a tool (sub-agent thread).
+pub fn kid_row(t: &Theme, m: &Msg, c: &RowCtx, key: &str, cx: &mut App) -> Option<AnyElement> {
+    match m {
+        Msg::Text { text, .. } => Some(markdown(eid(&c.sid, c.idx, &format!("k{key}")), text, t, c.chat_size)),
+        Msg::Thinking { text, streaming, .. } => { if !c.show_thinking && *streaming { return None } Some(div().text_size(px(13.)).text_color(t.mu).italic().child(if *streaming { "Thinking…".to_string() } else { text.chars().take(200).collect() }).into_any_element()) }
+        Msg::Tool(x) => tool_card(t, x, c, key, cx),
+        _ => None,
+    }
+}
+fn mini_diff(t: &Theme, del: &str, add: &str, big: bool) -> AnyElement {
+    let line = |s: &str, bg, sign: &str| div().px(px(10.)).bg(bg).whitespace_nowrap().overflow_hidden().text_ellipsis().child(format!("{sign} {s}"));
+    div().w_full().rounded(px(8.)).overflow_hidden().font_family(MONO).text_size(px(13.)).line_height(px(20.)).text_color(t.tx).when(big, |d| d.max_h(px(240.)))
+        .children(del.lines().take(if big { 200 } else { 1 }).map(|l| line(l, t.del_bg, "−")))
+        .children(add.lines().take(if big { 200 } else { 1 }).map(|l| line(l, t.add_bg, "+")))
+        .into_any_element()
+}
+/// Seconds since a tool started, ticking.
+pub fn elapsed(t: &Theme, t0: Option<u64>) -> AnyElement {
+    match t0 { Some(t0) => div().flex_none().text_size(px(12.)).text_color(t.clay).child(fmt_ms(crate::core::claude::now_ms().saturating_sub(t0))).into_any_element(), None => div().into_any_element() }
+}
+
+fn ask_card(t: &Theme, id: &str, qs: &[Question], state: AskState, answers: Option<&HashMap<String, String>>, c: &RowCtx) -> AnyElement {
+    let pending = state == AskState::Pending;
+    if !pending || qs.is_empty() {
+        return card(t, false, false)
+            .child(div().flex().items_center().gap(px(7.)).child(icon("help", 13., t.mu)).child(div().font_weight(FontWeight::SEMIBOLD).child(if qs.len() > 1 { format!("{} questions", qs.len()) } else { "Question".into() })).child(div().text_size(px(12.)).text_color(t.fa).child("Answered")))
+            .children(qs.iter().map(|q| div().flex().gap(px(10.)).child(div().text_color(t.mu).child(if q.header.is_empty() { q.question.clone() } else { q.header.clone() })).child(div().text_color(t.tx).font_weight(FontWeight::MEDIUM).child(answers.and_then(|a| a.get(&q.question)).cloned().unwrap_or("—".into())))))
+            .into_any_element();
+    }
+    let ui = c.ask.clone().unwrap_or_default();
+    let multi = qs.len() > 1; let review = multi && ui.step == qs.len(); let q = &qs[ui.step.min(qs.len() - 1)];
+    let ready = qs.iter().all(|q| ui.done(q));
+    let set = |f: Box<dyn Fn(&mut AskUi, &[Question]) -> Option<HashMap<String, String>>>| { let (sid, id, qs2) = (c.sid.clone(), id.to_string(), qs.to_vec()); act(&c.ws, move |w, _, cx| w.ask_update(&sid, &id, &qs2, &*f, cx)) };
+    let mut el = card(t, true, false).border_color(t.amber);
+    if multi {
+        el = el.child(div().flex().gap(px(4.)).flex_wrap()
+            .children(qs.iter().enumerate().map(|(i, qq)| { let on = ui.step == i; div().id(eid(&c.sid, c.idx, &format!("at{i}"))).px(px(10.)).h(px(26.)).flex().items_center().rounded(px(8.)).text_size(px(12.5)).when(on, |d| d.bg(t.chip).text_color(t.tx)).when(!on, |d| d.text_color(t.mu)).child(format!("{}{}", if ui.done(qq) { "✓ " } else { "" }, if qq.header.is_empty() { format!("Question {}", i + 1) } else { qq.header.clone() })).on_click(set(Box::new(move |u, _| { u.step = i; u.hi = 0; None }))) }))
+            .child(div().id(eid(&c.sid, c.idx, "atr")).px(px(10.)).h(px(26.)).flex().items_center().rounded(px(8.)).text_size(px(12.5)).when(review, |d| d.bg(t.chip).text_color(t.tx)).when(!review, |d| d.text_color(t.mu)).child("Review").on_click(set(Box::new(|u, qs| { u.step = qs.len(); None })))));
+    }
+    if review {
+        el = el.children(qs.iter().enumerate().map(|(i, qq)| div().id(eid(&c.sid, c.idx, &format!("ar{i}"))).flex().gap(px(10.)).py(px(4.)).child(div().flex_1().text_color(t.mu).child(qq.question.clone())).child(div().text_color(if ui.done(qq) { t.tx } else { t.red }).child(if ui.done(qq) { ui.answer_of(qq).join(", ") } else { "not answered yet".into() })).on_click(set(Box::new(move |u, _| { u.step = i; None })))));
+    } else {
+        let step = ui.step;
+        el = el.child(div().flex().gap(px(8.)).items_baseline().text_size(px(14.5)).font_weight(FontWeight::SEMIBOLD)
+                .when(multi, |d| d.child(div().text_color(t.fa).text_size(px(12.)).child(format!("{}/{}", step + 1, qs.len()))))
+                .when(!q.header.is_empty() && !multi, |d| d.child(div().px(px(6.)).rounded(px(5.)).bg(t.chip).text_size(px(12.)).text_color(t.mu).child(q.header.clone())))
+                .child(div().flex_1().child(q.question.clone())))
+            .child(div().text_size(px(12.)).text_color(t.fa).child(format!("{} · number keys work too", if q.multi_select { "Choose all that apply (Space), then Enter" } else { "Choose one" })));
+        let picked = ui.pick.get(&q.question).cloned().unwrap_or_default();
+        let preview = q.options.get(ui.hi).and_then(|o| o.preview.clone());
+        let list = div().flex().flex_col().gap(px(6.)).flex_1().min_w_0()
+            .children(q.options.iter().enumerate().map(|(i, o)| {
+                let on = picked.contains(&o.label); let hi = ui.hi == i; let label = o.label.clone(); let qm = q.multi_select; let qq = q.question.clone(); let n = qs.len();
+                div().id(eid(&c.sid, c.idx, &format!("qo{step}.{i}"))).flex().items_center().gap(px(10.)).px(px(10.)).py(px(7.)).rounded(px(9.)).border_1()
+                    .bg(if on { t.sel_soft } else { t.chip }).border_color(if on { t.clay } else if hi { t.bd2 } else { t.bd })
+                    .child(div().w(px(18.)).text_size(px(12.)).text_color(t.fa).child(format!("{}", i + 1)))
+                    .child(div().size(px(16.)).flex().items_center().justify_center().rounded(px(if qm { 4. } else { 8. })).border_1().border_color(t.bd2).text_size(px(11.)).text_color(t.clay).child(if on { "✓" } else { "" }))
+                    .child(div().flex().flex_col().flex_1().min_w_0().child(div().text_color(t.tx).child(o.label.clone())).when_some(o.description.clone(), |d, x| d.child(div().text_size(px(12.)).text_color(t.mu).child(x))))
+                    .on_click(set(Box::new(move |u, _| { u.hi = i; let cur = u.pick.entry(qq.clone()).or_default(); if qm { if let Some(p) = cur.iter().position(|x| x == &label) { cur.remove(p); } else { cur.push(label.clone()); } } else { *cur = vec![label.clone()]; u.other.remove(&qq); if n == 1 { return Some(HashMap::from([(qq.clone(), label.clone())])) } u.step += 1; u.hi = 0; } None })))
+            }))
+            .child(div().flex().items_center().gap(px(10.)).px(px(10.)).py(px(7.)).rounded(px(9.)).border_1().bg(t.chip).border_color(t.bd).text_color(t.fa)
+                .child(div().w(px(18.)).text_size(px(12.)).child(format!("{}", q.options.len() + 1)))
+                .child(div().flex_1().child(ui.other.get(&q.question).cloned().filter(|s| !s.is_empty()).unwrap_or("Type something else… (type it in the message box, then press Enter)".into()))));
+        el = el.child(div().flex().gap(px(10.)).child(list).when_some(preview, |d, p| d.child(div().w(gpui_kit::relative(0.45)).font_family(MONO).text_size(px(12.5)).bg(t.bg).rounded(px(8.)).p(px(10.)).child(p))));
+    }
+    let (sid, id2, qs2) = (c.sid.clone(), id.to_string(), qs.to_vec());
+    let send = act(&c.ws, move |w, _, cx| { let ui = w.ask_ui(&sid, &id2); if qs2.iter().all(|q| ui.done(q)) { let a = qs2.iter().map(|q| (q.question.clone(), ui.answer_of(q).join(", "))).collect(); w.answer_card(&sid, &id2, None, None, Some(a), cx); } });
+    let done_q = ui.done(q);
+    el = el.child(div().flex().items_center().gap(px(8.)).pt(px(4.))
+        .when(multi && !review, |d| d.child(chip(t).id(eid(&c.sid, c.idx, "aback")).child("← Back").when(ui.step == 0, |d| d.opacity(0.5)).on_click(set(Box::new(|u, _| { u.step = u.step.saturating_sub(1); None })))))
+        .child(if multi && !review { primary(t).id(eid(&c.sid, c.idx, "anext")).child(if done_q { "Next →" } else { "Skip for now →" }).on_click(set(Box::new(|u, _| { u.step += 1; u.hi = 0; None }))).into_any_element() }
+            else { primary(t).id(eid(&c.sid, c.idx, "asend")).when(!ready, |d| d.opacity(0.5)).child(if multi { "Send answers" } else { "Send answer" }).on_click(send).into_any_element() })
+        .child(div().flex_1())
+        .child(div().flex().gap(px(4.)).items_center().text_size(px(12.)).text_color(t.fa).child(kbd(t, "↑↓")).child("move").child(kbd(t, "Space")).child("pick").child(kbd(t, "⏎")).child(if review || !multi { "send" } else { "next" })));
+    el.into_any_element()
+}
+
+trait RotExt { fn with_transformation_rot(self) -> Self; }
+impl RotExt for gpui_kit::Div { fn with_transformation_rot(self) -> Self { self } }

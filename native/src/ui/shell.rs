@@ -20,17 +20,74 @@ pub struct Workspace {
     pub toast: Option<SharedString>,
     pub tree: TreeState,
     pub editors: Editors,
+    pub engines: std::sync::Arc<crate::core::engine::Engines>,
+    pub tx: crate::core::engine::Tx,
+    pub chat: crate::ui::chat::logic::Live,
+    pub panes_ui: std::collections::HashMap<String, crate::ui::chat::PaneUi>,
+    pub mode_gen: std::collections::HashMap<String, u64>,
+    pub window_active: bool,
+    pub slash_cache: std::collections::HashMap<String, Vec<crate::core::files::Slash>>,
+    pub review: Option<crate::ui::review::ReviewReq>,
+    pub review_ui: Option<crate::ui::review::ReviewUi>,
+    pub review_nonce: u64,
+    pub confirm_bypass: bool,
+    pub confirm_bypass_for: Option<String>,
+    pub cli_surfaces: std::collections::HashMap<String, crate::ui::chat::cliterm::TermSurface>,
+    pub focus_later: Option<gpui_kit::Entity<gpui_component::input::TextareaState>>,
+    pub terms: Vec<crate::ui::terminal::TermTab>,
+    pub active_term: Option<String>,
+    pub term_tx: futures::channel::mpsc::UnboundedSender<crate::ui::terminal::TermEv>,
+    pub reload_pending: bool,
+    pub overlay: Option<crate::ui::overlays::Overlay>,
+    pub retheme: bool,
+    pub last_shift: u64,
 }
 
 impl Workspace {
-    pub fn new(open: Option<String>, cx: &mut Context<Self>) -> Self {
+    pub fn new(open: Option<String>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        use futures::StreamExt;
         let mut saved = store::load();
         crate::ui::ctheme::apply(&if saved.settings.theme == "light" { Theme::light() } else { Theme::dark() }, cx);
         if let Some(root) = open { add_project(&mut saved, &root); }
-        let mut w = Workspace { saved, show_claude: false, show_term: false, center: Center::Editor, toast: None, tree: TreeState::default(), editors: Editors::default() };
+        let (tx, mut rx) = futures::channel::mpsc::unbounded();
+        let (term_tx, mut term_rx) = futures::channel::mpsc::unbounded();
+        // Claude events (every session, every project) into the sessions; batches what arrived together into one frame
+        cx.spawn_in(window, async move |w, cx| {
+            while let Some((id, ev)) = rx.next().await {
+                let mut batch = vec![(id, ev)];
+                while let Ok(Some(x)) = rx.try_next() { batch.push(x); if batch.len() > 256 { break } }
+                if w.update_in(cx, |w, window, cx| { for (id, ev) in batch { w.on_engine(id, ev, window, cx); } }).is_err() { break }
+            }
+        }).detach();
+        cx.spawn(async move |w, cx| {
+            while let Some(ev) = term_rx.next().await {
+                let mut batch = vec![ev];
+                while let Ok(Some(x)) = term_rx.try_next() { batch.push(x); if batch.len() > 256 { break } }
+                if w.update(cx, |w, cx| { for ev in batch { w.on_term(ev, cx); } }).is_err() { break }
+            }
+        }).detach();
+        // save the state when it changed (once a second at most); end idle Claude processes
+        cx.spawn(async move |w, cx| {
+            let mut n = 0u64;
+            loop {
+                cx.background_executor().timer(std::time::Duration::from_secs(1)).await; n += 1;
+                let Ok(snapshot) = w.update(cx, |w, _| { if n % 30 == 0 { w.reap_idle(); } if w.chat.dirty { w.chat.dirty = false; Some(crate::ui::chat::logic::slim_saved(&w.saved)) } else { None } }) else { break };
+                if let Some(s) = snapshot { cx.background_executor().spawn(async move { store::save(&s) }).await; }
+            }
+        }).detach();
+        cx.observe_window_activation(window, |w: &mut Workspace, window, cx| { w.window_active = window.is_window_active(); if !w.window_active && w.saved.settings.auto_save { w.flush_saves(cx); } }).detach();
+        let show_claude = saved.projects.iter().any(|p| !p.sessions.is_empty());
+        let mut w = Workspace { saved, show_claude, show_term: false, center: Center::Editor, toast: None, tree: TreeState::default(), editors: Editors::default(),
+            engines: std::sync::Arc::new(crate::core::engine::Engines::default()), tx, chat: Default::default(), panes_ui: Default::default(), mode_gen: Default::default(), window_active: true,
+            slash_cache: Default::default(), review: None, review_ui: None, review_nonce: 0, confirm_bypass: false, confirm_bypass_for: None, cli_surfaces: Default::default(), focus_later: None,
+            terms: vec![], active_term: None, term_tx, reload_pending: false, overlay: None, retheme: false, last_shift: 0 };
         w.refresh_project();
         w
     }
+    /// Save unsaved editor files (Claude must see what is on screen).
+    pub fn flush_saves(&mut self, cx: &mut Context<Self>) { self.editors.save_all(cx); self.refresh_git(); }
+    /// Reload open files that changed on disk and have no unsaved edits (done at the next frame, where the window is at hand).
+    pub fn reload_clean(&mut self, cx: &mut Context<Self>) { self.reload_pending = true; cx.notify(); }
     /// Load the open folders of the active project and its git status.
     pub fn refresh_project(&mut self) {
         let Some(p) = self.project().cloned() else { return };
@@ -87,7 +144,7 @@ impl Workspace {
     }
     pub fn theme(&self) -> Theme { if self.saved.settings.theme == "light" { Theme::light() } else { Theme::dark() } }
     pub fn project(&self) -> Option<&Project> { let id = self.saved.active_id.as_ref()?; self.saved.projects.iter().find(|p| &p.id == id) }
-    fn persist(&self) { store::save(&self.saved); }
+    pub fn persist(&mut self) { self.chat.dirty = true; }
 
     fn title_bar(&self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let active = self.saved.active_id.clone();
@@ -106,10 +163,10 @@ impl Workspace {
             .child(div().flex().gap(px(4.)).items_center().children(tabs)
                 .child(iconbtn(t).id("open-folder").hover(|s| s.bg(t.hover)).child(icon("plus", 16., t.mu)).on_click(cx.listener(|w, _, _, cx| w.pick_folder(cx)))))
             .child(div().flex_1().h_full())
-            .child(iconbtn(t).id("run").hover(|s| s.bg(t.hover)).child(icon("play", 15., t.green)))
+            .child(iconbtn(t).id("run").hover(|s| s.bg(t.hover)).child(icon("play", 15., t.green)).on_click(cx.listener(|w, _, window, cx| w.open_overlay("run", window, cx))))
             .child(div().id("search-pill").h(px(32.)).w(px(280.)).rounded(px(10.)).bg(t.island).border_1().border_color(t.bd).text_color(t.mu)
                 .flex().items_center().gap(px(8.)).pl(px(12.)).pr(px(8.)).text_size(px(14.))
-                .child(icon("search", 15., t.mu)).child(div().flex_1().child("Search everywhere")).child(kbd(t, "⇧⇧")))
+                .child(icon("search", 15., t.mu)).child(div().flex_1().child("Search everywhere")).child(kbd(t, "⇧⇧")).on_click(cx.listener(|w, _, window, cx| w.open_overlay("search", window, cx))))
             .into_any_element()
     }
 
@@ -121,6 +178,8 @@ impl Workspace {
             .child(btn("rail-review", rev_on).child(icon("diff", 18., if rev_on { t.blue } else { t.mu })).on_click(cx.listener(|w, _, _, cx| { w.center = if w.center == Center::Review { Center::Editor } else { Center::Review }; cx.notify(); })))
             .child(btn("rail-claude", self.show_claude).child(claude_mark(20., (!self.show_claude).then_some(t.mu))).on_click(cx.listener(|w, _, _, cx| { w.show_claude = !w.show_claude; cx.notify(); })))
             .child(btn("rail-term", self.show_term).child(icon("term", 18., if self.show_term { t.blue } else { t.mu })).on_click(cx.listener(|w, _, _, cx| { w.show_term = !w.show_term; cx.notify(); })))
+            .child(div().flex_1())
+            .child(btn("rail-settings", false).child(icon("gear", 18., t.mu)).on_click(cx.listener(|w, _, window, cx| w.open_overlay("settings", window, cx))))
             .into_any_element()
     }
 
@@ -208,24 +267,56 @@ impl Render for Workspace {
         if let Some(path) = self.project().and_then(|p| p.active.clone()) {
             if !self.editors.docs.contains_key(&path) { let _ = self.editors.open(&path, window, cx, |w: &mut Workspace, p: &str, cx| { if w.saved.settings.auto_save { w.schedule_save(p.to_string(), cx); } cx.notify(); }); }
         }
+        if self.reload_pending { self.reload_pending = false; self.editors.reload_clean(window, cx); }
+        if self.retheme { self.retheme = false; crate::ui::ctheme::apply(&self.theme(), cx); }
+        if let Some(f) = self.focus_later.take() { f.update(cx, |s, cx| s.focus(window, cx)); }
         let t = self.theme();
         let body: AnyElement = match self.project() {
             None => self.welcome(&t, cx),
             Some(p) => {
                 let p = p.clone();
+                let side = self.saved.layout.claude_dock == "side";
+                let max = self.show_claude && side && self.saved.layout.claude_max && !p.tabs.is_empty() || self.show_claude && side && p.tabs.is_empty() && self.center != Center::Review;
+                let claude = if self.show_claude { Some(self.claude_panel(&t, window, cx)) } else { None };
+                let center_el = if self.center == Center::Review { self.review_view(&t, window, cx) } else { self.editor_area(&t, &p, cx) };
+                let term = if self.show_term { Some(self.terminal_panel(&t, window, cx)) } else { None };
+                let claude_w = self.saved.layout.claude; let claude_h = self.saved.layout.claude_h; let term_h = self.saved.layout.term;
+                let mut col = div().flex_1().flex().flex_col().gap(px(8.)).min_w_0().min_h_0();
+                if !max { col = col.child(div().flex_1().min_h_0().flex().child(center_el)); }
+                if let (Some(c), false) = (claude.as_ref().map(|_| ()), side) { let _ = c; }
+                let (claude_side, claude_bottom) = match claude { Some(c) if side => (Some(c), None), Some(c) => (None, Some(c)), None => (None, None) };
+                if let Some(c) = claude_bottom { col = col.child(div().h(px(claude_h)).flex_none().flex().child(c)); }
+                if let Some(tm) = term { col = col.child(div().h(px(term_h)).flex_none().flex().child(tm)); }
                 div().flex_1().flex().gap(px(8.)).px(px(8.)).min_h_0()
                     .child(self.rail(&t, cx))
-                    .when(self.saved.show_tree && self.center != Center::Review, |d| d.child(self.tree_panel(&t, &p, cx)))
-                    .child(div().flex_1().flex().flex_col().gap(px(8.)).min_w_0()
-                        .child(self.editor_area(&t, &p, cx)))
-                    .when(self.show_claude, |d| d.child(island(&t).w(px(self.saved.layout.claude)).flex_none()))
+                    .when(self.saved.show_tree && self.center != Center::Review && !max, |d| d.child(self.tree_panel(&t, &p, cx)))
+                    .when(!max || self.show_term, |d| d.child(col))
+                    .when_some(claude_side, |d, c| d.child(if max { div().flex_1().min_w_0().flex().child(c) } else { div().w(px(claude_w)).flex_none().flex().child(c) }))
                     .into_any_element()
             }
         };
-        div().size_full().flex().flex_col().bg(t.bg).on_action(cx.listener(|w, _: &Save, _, cx| w.save_active(cx))).text_color(t.tx).font_family(SANS).text_size(px(14.))
+        let ov = self.overlay_view(&t, window, cx);
+        div().size_full().relative().flex().flex_col().bg(t.bg).on_action(cx.listener(|w, _: &Save, _, cx| w.save_active(cx))).text_color(t.tx).font_family(SANS).text_size(px(14.))
+            .on_action(cx.listener(|w, _: &crate::ui::overlays::ToggleClaude, _, cx| { w.show_claude = !w.show_claude; cx.notify(); }))
+            .on_action(cx.listener(|w, _: &crate::ui::overlays::ToggleTerm, _, cx| { w.show_term = !w.show_term; cx.notify(); }))
+            .on_action(cx.listener(|w, _: &crate::ui::overlays::SearchEverywhere, window, cx| w.open_overlay("search", window, cx)))
+            .on_action(cx.listener(|w, _: &crate::ui::overlays::Switcher, window, cx| w.open_overlay("switcher", window, cx)))
+            .on_action(cx.listener(|w, _: &crate::ui::overlays::Settings, window, cx| w.open_overlay("settings", window, cx)))
+            .on_action(cx.listener(|w, _: &crate::ui::overlays::Commit, window, cx| w.open_overlay("commit", window, cx)))
+            .on_action(cx.listener(|w, _: &crate::ui::overlays::NewSession, _, cx| { w.new_session(cx); }))
+            .on_action(cx.listener(|w, _: &crate::ui::overlays::ToggleTree, _, cx| { w.saved.show_tree = !w.saved.show_tree; w.persist(); cx.notify(); }))
+            .on_action(cx.listener(|w, _: &crate::ui::overlays::GotoClass, window, cx| w.open_overlay("classes", window, cx)))
+            .on_action(cx.listener(|w, _: &crate::ui::overlays::GotoFile, window, cx| w.open_overlay("files", window, cx)))
+            .on_action(cx.listener(|w, _: &crate::ui::overlays::GotoSymbol, window, cx| w.open_overlay("symbols", window, cx)))
+            .on_action(cx.listener(|w, _: &crate::ui::overlays::FindInFiles, window, cx| w.open_overlay("text", window, cx)))
+            .on_modifiers_changed(cx.listener(|w, e: &gpui_kit::ModifiersChangedEvent, window, cx| { // ⇧⇧ = Search Everywhere, like JetBrains
+                let m = &e.modifiers; if m.shift && !m.control && !m.alt && !m.platform { let now = crate::core::claude::now_ms(); if now - w.last_shift < 350 { w.last_shift = 0; w.open_overlay("search", window, cx); } else { w.last_shift = now; } } }))
+            .on_action(cx.listener(|w, _: &crate::ui::overlays::ChatFind, window, cx| { if let Some(s) = w.project().and_then(|p| p.active_session.clone()) { w.open_find(&s, window, cx); } }))
+            .on_action(cx.listener(|w, _: &crate::ui::overlays::CloseOverlay, _, cx| { if w.overlay.is_some() { w.overlay = None; cx.notify(); } else { cx.propagate(); } }))
             .child(self.title_bar(&t, cx))
             .child(body)
             .child(self.status(&t))
+            .children(ov)
     }
 }
 
