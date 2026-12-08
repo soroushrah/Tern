@@ -73,15 +73,35 @@ const demoLive = new Set<string>(); const demoTimers = new Map<string, ReturnTyp
 const demoAwait = new Map<string, (r: Record<string, any>) => void>(); const demoCost = new Map<string, number>();
 const demoEmit = (id: string, o: object) => mockListeners.forEach((l) => l({ id, line: JSON.stringify(o) }));
 const demoEv = (id: string, event: object, parent?: string) => demoEmit(id, { type: "stream_event", event, parent_tool_use_id: parent ?? null });
-function demoStart(id: string): Promise<void> { demoLive.add(id); return Promise.resolve(); }
+function demoStart(id: string, engine?: string): Promise<void> {
+  demoLive.add(id);
+  if (engine === "cli") { // demo CLI engine: the hidden CLI's screen, and the events the real engine sends
+    demoCli.add(id);
+    setTimeout(() => mockTermListeners.forEach((l) => l({ id: "clie:" + id, data: b64("\x1b[38;5;173m✻ Claude Code (demo CLI engine)\x1b[0m\r\n> ") })), 30);
+    setTimeout(() => demoEmit(id, { type: "system", subtype: "init", session_id: "demo-cli-" + id, model: "claude-opus-5-5", permissionMode: "default", engine: "cli" }), 40);
+  } else demoCli.delete(id);
+  return Promise.resolve();
+}
+const demoCli = new Set<string>(); let demoCliLine = "";
+/** Keys typed into the demo CLI screen: echo them; Enter sends what was typed as if you had typed it in the real CLI. */
+function demoCliKeys(id: string, data: string) {
+  mockTermListeners.forEach((l) => l({ id: "clie:" + id, data: b64(data === "\r" ? "\r\n> " : data) }));
+  if (data === "\r") { const t = demoCliLine.trim(); demoCliLine = ""; if (t) { demoEmit(id, { type: "tern", what: "prompt", text: t }); demoEmit(id, { type: "tern", what: "busy" }); demoTurn(id, t); } }
+  else demoCliLine += data;
+}
 function demoStop(id: string) { (demoTimers.get(id) ?? []).forEach(clearTimeout); demoTimers.delete(id); if (demoLive.delete(id)) setTimeout(() => mockListeners.forEach((l) => l({ id, exited: true, code: 0 })), 10); }
 function demoWrite(id: string, line: string): Promise<void> {
   if (!demoLive.has(id)) return Promise.reject("not-running");
   const j = JSON.parse(line);
-  if (j.type === "user") { const c = j.message.content; demoTurn(id, typeof c === "string" ? c : c.filter((b: any) => b.type === "text").map((b: any) => b.text).join(" ")); }
+  if (j.type === "user") {
+    const c = j.message.content; const t = typeof c === "string" ? c : c.filter((b: any) => b.type === "text").map((b: any) => b.text).join(" ");
+    if (demoCli.has(id) && t.trim().startsWith("/")) { demoEmit(id, { type: "tern", what: "slash", text: t }); return Promise.resolve(); } // like the real engine: the CLI handles it
+    demoTurn(id, t);
+  }
   else if (j.type === "control_response") { const k = demoAwait.get(j.response.request_id); if (k) { demoAwait.delete(j.response.request_id); k(j.response.response); } }
   else if (j.type === "control_request") {
     const r = j.request;
+    if (demoCli.has(id) && r.subtype !== "interrupt" && r.subtype !== "set_permission_mode") { demoEmit(id, { type: "control_response", response: { subtype: "error", request_id: j.request_id, error: `cli-engine: ${r.subtype} is not available with the CLI engine` } }); return Promise.resolve(); }
     if (r.subtype === "interrupt") {
       (demoTimers.get(id) ?? []).forEach(clearTimeout); demoTimers.set(id, []);
       demoEmit(id, { type: "control_response", response: { subtype: "success", request_id: j.request_id, response: { still_queued: [] } } });
@@ -250,8 +270,11 @@ export const api = {
   gitAdd: (root: string, path: string): Promise<void> => (inTauri ? invoke("git_add", { root, path }) : Promise.resolve()),
   gitCommit: (root: string, message: string): Promise<string> => (inTauri ? invoke("git_commit", { root, message }) : Promise.resolve("demo")),
   searchFiles: (root: string, includeIgnored = false): Promise<string[]> => (inTauri ? invoke("search_files", { root, includeIgnored }) : Promise.resolve(Object.keys(demoFiles))),
-  claudeStart: (a: { id: string; cwd: string; resume?: string; mode?: string; model?: string; effort?: string; fork?: boolean; suggest?: boolean; addDirs?: string[]; chrome?: boolean }): Promise<void> =>
-    inTauri ? invoke("claude_start", { ...a, addDirs: a.addDirs?.length ? a.addDirs : null, chrome: a.chrome ?? null, resume: a.resume ?? null, model: a.model ?? null, effort: a.effort ?? null, fork: a.fork ?? null, suggest: a.suggest ?? null }) : demoStart(a.id),
+  claudeStart: (a: { id: string; cwd: string; resume?: string; mode?: string; model?: string; effort?: string; fork?: boolean; suggest?: boolean; addDirs?: string[]; chrome?: boolean; engine?: string }): Promise<void> =>
+    inTauri ? invoke("claude_start", { ...a, addDirs: a.addDirs?.length ? a.addDirs : null, chrome: a.chrome ?? null, resume: a.resume ?? null, model: a.model ?? null, effort: a.effort ?? null, fork: a.fork ?? null, suggest: a.suggest ?? null, engine: a.engine ?? null }) : demoStart(a.id, a.engine),
+  /** CLI engine: keys typed into the real CLI screen (the drawer), and its size. */
+  clieKeys: (id: string, data: string): Promise<void> => (inTauri ? invoke("clieng_keys", { id, data }) : (demoCliKeys(id, data), Promise.resolve())),
+  clieResize: (id: string, cols: number, rows: number): Promise<void> => (inTauri ? invoke("clieng_resize", { id, cols, rows }) : Promise.resolve()),
   claudeWrite: (id: string, line: string): Promise<void> => (inTauri ? invoke("claude_write", { id, line }) : demoWrite(id, line)),
   shellExec: (cwd: string, cmd: string): Promise<string> => (inTauri ? invoke("shell_exec", { cwd, cmd }) : Promise.resolve(`$ ${cmd}\n(demo) ran in ${cwd}`)),
   readImage: (path: string): Promise<string> => (inTauri ? invoke("read_image", { path }) : Promise.reject("demo")),

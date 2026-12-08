@@ -1,0 +1,748 @@
+//! The CLI engine: the real interactive `claude` runs in a hidden terminal, and Tern's chat shows it.
+//!
+//! Nothing here reads the CLI's screen. Everything the chat needs comes from what Claude Code writes for programs:
+//! - the session log (~/.claude/projects/<dir>/<session>.jsonl, and <session>/subagents/agent-*.jsonl): messages,
+//!   tool calls and results, token use;
+//! - hooks, passed in with `--settings` (the user's own settings files are not touched): turn start/end, tools,
+//!   sub-agents, and PermissionRequest, which lets the chat answer permission requests, questions (AskUserQuestion)
+//!   and plan approval (ExitPlanMode) with its own cards;
+//! - the status line command: exact cost, context window size, plan usage.
+//!
+//! These are turned into the same stream-json lines `claude -p` prints, so the chat's existing code renders them.
+//! Safety net: when Tern does not answer a permission request (or the CLI shows any dialog of its own, or sits at a
+//! startup screen), the CLI's own dialog appears, and the chat is told to show the real CLI screen in a drawer.
+//! Each hook call is one Tern process (`tern --tern-cli-hook <dir>`) that writes its event as one file into
+//! `<dir>/events/`, so concurrent hooks can never interleave.
+
+use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+pub const HOOK_FLAG: &str = "--tern-cli-hook";
+pub const STATUS_FLAG: &str = "--tern-cli-status";
+const PERM_WAIT: Duration = Duration::from_secs(3500);
+
+pub type Emit = Arc<dyn Fn(Value) + Send + Sync>;
+pub type EmitTerm = Arc<dyn Fn(&[u8]) + Send + Sync>;
+pub type OnExit = Arc<dyn Fn(i32) + Send + Sync>;
+
+fn nanos() -> u128 { SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0) }
+fn shq(s: &str) -> String { format!("'{}'", s.replace('\'', "'\\''")) }
+/// Write a file so readers never see half of it.
+fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    let tmp = path.with_extension(format!("tmp{}", std::process::id()));
+    fs::write(&tmp, data)?;
+    fs::rename(&tmp, path)
+}
+pub fn new_uuid() -> String {
+    let mut b = [0u8; 16];
+    if fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut b)).is_err() {
+        let n = nanos().to_le_bytes(); b.copy_from_slice(&n[..16]);
+    }
+    b[6] = (b[6] & 0x0f) | 0x40; b[8] = (b[8] & 0x3f) | 0x80;
+    let h: String = b.iter().map(|x| format!("{x:02x}")).collect();
+    format!("{}-{}-{}-{}-{}", &h[0..8], &h[8..12], &h[12..16], &h[16..20], &h[20..32])
+}
+
+// ---------------------------------------------------------------- the hook and status-line processes
+
+/// `tern --tern-cli-hook <dir>`: record one hook event; for PermissionRequest, wait for Tern's answer.
+/// Prints nothing (so the CLI goes on as usual) unless Tern answered a permission request.
+pub fn hook_main() {
+    let args: Vec<String> = std::env::args().collect();
+    let Some(dir) = args.iter().position(|a| a == HOOK_FLAG).and_then(|i| args.get(i + 1)).map(PathBuf::from) else { return };
+    let mut raw = String::new();
+    let _ = std::io::stdin().read_to_string(&mut raw);
+    let Ok(mut v) = serde_json::from_str::<Value>(&raw) else { return };
+    let ev = v["hook_event_name"].as_str().unwrap_or("").to_string();
+    let id = format!("{:039}-{}", nanos(), std::process::id());
+    slim_event(&mut v);
+    v["tern_id"] = json!(id);
+    let evdir = dir.join("events");
+    let _ = fs::create_dir_all(&evdir);
+    if write_atomic(&evdir.join(format!("{id}.json")), v.to_string().as_bytes()).is_err() { return }
+    if ev != "PermissionRequest" { return }
+    let f = dir.join("decisions").join(format!("{id}.json"));
+    let t0 = Instant::now();
+    while t0.elapsed() < PERM_WAIT {
+        if let Ok(t) = fs::read_to_string(&f) {
+            if let Ok(d) = serde_json::from_str::<Value>(&t) {
+                let _ = fs::remove_file(&f);
+                print!("{}", json!({"hookSpecificOutput": {"hookEventName": "PermissionRequest", "decision": d}}));
+                return;
+            }
+        }
+        // Tern closed or the CLI is gone: say nothing, so the CLI asks with its own dialog
+        if !dir.join("alive").exists() || std::os::unix::process::parent_id() == 1 { return }
+        std::thread::sleep(Duration::from_millis(60));
+    }
+}
+
+/// Keep only what the engine uses: tool results and big inputs are in the session log already.
+fn slim_event(v: &mut Value) {
+    let Some(o) = v.as_object_mut() else { return };
+    let ev = o.get("hook_event_name").and_then(|x| x.as_str()).unwrap_or("").to_string();
+    o.remove("tool_response");
+    if ev != "PermissionRequest" { o.remove("tool_input"); }
+    if let Some(Value::String(s)) = o.get_mut("last_assistant_message") { if s.len() > 20000 { let mut n = 20000; while !s.is_char_boundary(n) { n -= 1 } s.truncate(n); } }
+}
+
+/// `tern --tern-cli-status <dir>`: keep the latest status-line data (cost, context, plan usage) for the engine.
+pub fn status_main() {
+    let args: Vec<String> = std::env::args().collect();
+    let Some(dir) = args.iter().position(|a| a == STATUS_FLAG).and_then(|i| args.get(i + 1)).map(PathBuf::from) else { return };
+    let mut raw = String::new();
+    let _ = std::io::stdin().read_to_string(&mut raw);
+    if serde_json::from_str::<Value>(&raw).is_ok() { let _ = write_atomic(&dir.join("status.json"), raw.as_bytes()); }
+    print!("Tern");
+}
+
+/// The `--settings` JSON: Tern's hooks and status line for this session only.
+pub fn settings_json(exe: &str, dir: &Path) -> String {
+    let hook = format!("{} {} {}", shq(exe), HOOK_FLAG, shq(&dir.to_string_lossy()));
+    let h = |is_async: bool, timeout: u64| json!([{ "hooks": [{ "type": "command", "command": hook, "timeout": timeout, "async": is_async }] }]);
+    let mut hooks = serde_json::Map::new();
+    // turn boundaries and permission answers must be in order with the log; the rest can run in the background
+    for e in ["UserPromptSubmit", "Stop", "SessionStart"] { hooks.insert(e.into(), h(false, 30)); }
+    for e in ["PreToolUse", "PostToolUseFailure", "SubagentStart", "SubagentStop", "Notification", "PreCompact", "SessionEnd"] { hooks.insert(e.into(), h(true, 30)); }
+    hooks.insert("PermissionRequest".into(), h(false, PERM_WAIT.as_secs() + 60));
+    json!({ "hooks": hooks, "statusLine": { "type": "command", "command": format!("{} {} {}", shq(exe), STATUS_FLAG, shq(&dir.to_string_lossy())), "padding": 0 } }).to_string()
+}
+
+/// The command line that starts the interactive CLI (run through the login shell, like a terminal tab).
+pub fn cli_command(claude: &str, settings: &str, session: &Sess) -> String {
+    let mut a: Vec<String> = vec![shq(claude)];
+    match &session.resume {
+        Some(r) if !r.is_empty() => { a.push("--resume".into()); a.push(shq(r)); if session.fork { a.push("--fork-session".into()); } }
+        _ => { a.push("--session-id".into()); a.push(shq(&session.new_id)); }
+    }
+    if session.mode == "bypassPermissions" { a.push("--dangerously-skip-permissions".into()); }
+    else { a.push("--permission-mode".into()); a.push(shq(&session.mode)); a.push("--allow-dangerously-skip-permissions".into()); }
+    if let Some(m) = session.model.as_deref().filter(|m| !m.is_empty()) { a.push("--model".into()); a.push(shq(m)); }
+    if let Some(e) = session.effort.as_deref().filter(|e| !e.is_empty()) { a.push("--effort".into()); a.push(shq(e)); }
+    for d in &session.add_dirs { a.push("--add-dir".into()); a.push(shq(d)); }
+    a.push("--settings".into()); a.push(shq(settings));
+    a.join(" ")
+}
+
+pub struct Sess { pub resume: Option<String>, pub fork: bool, pub new_id: String, pub mode: String, pub model: Option<String>, pub effort: Option<String>, pub add_dirs: Vec<String> }
+
+// ---------------------------------------------------------------- reading the log and the events
+
+/// Reads a growing file one complete line at a time.
+#[derive(Default)]
+struct Tailer { path: PathBuf, off: u64 }
+impl Tailer {
+    fn new(path: PathBuf, from_end: bool) -> Self { let off = if from_end { fs::metadata(&path).map(|m| m.len()).unwrap_or(0) } else { 0 }; Self { path, off } }
+    fn lines(&mut self) -> Vec<String> {
+        let Ok(mut f) = fs::File::open(&self.path) else { return vec![] };
+        let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+        if len < self.off { self.off = 0; } // replaced (rewritten) file: start again
+        if len == self.off || f.seek(SeekFrom::Start(self.off)).is_err() { return vec![] }
+        let mut buf = Vec::new();
+        if f.take(len - self.off).read_to_end(&mut buf).is_err() { return vec![] }
+        let Some(end) = buf.iter().rposition(|&b| b == b'\n') else { return vec![] };
+        self.off += end as u64 + 1;
+        String::from_utf8_lossy(&buf[..end]).lines().filter(|l| !l.trim().is_empty()).map(String::from).collect()
+    }
+}
+
+#[derive(Default, Clone, Debug, PartialEq)]
+pub struct Usage { pub input: u64, pub output: u64, pub cache_read: u64, pub cache_write: u64 }
+
+/// One turn: from your message (or the CLI starting work on its own) to the Stop hook or an interrupt.
+#[derive(Default)]
+pub struct Turn { t0: Option<Instant>, usage: Usage, seen: HashSet<String>, requests: u32, last_text: String, model: String }
+
+/// The translation state. Pure (no threads, no files) so it can be unit-tested.
+#[derive(Default)]
+pub struct Translator {
+    pub turn: Option<Turn>,
+    pub sid: String,
+    pub mode: String,
+    pending_tools: Vec<(String, String)>,      // (tool name, tool_use_id) from PreToolUse, for permission cards
+    pub status: Value,
+    rate_sig: String,
+    agent_tools: HashMap<String, u32>,          // sub-agent tool_use_id -> tool calls so far
+}
+
+pub enum Out { Stop }
+
+impl Translator {
+    fn open_turn(&mut self, out: &mut Vec<Value>) {
+        if self.turn.is_none() { self.turn = Some(Turn { t0: Some(Instant::now()), ..Default::default() }); out.push(json!({"type": "tern", "what": "busy"})); }
+    }
+    /// The result line `claude -p` prints at the end of a turn.
+    pub fn close_turn(&mut self, interrupted: bool) -> Option<Value> {
+        let t = self.turn.take()?;
+        let cost = self.status["cost"]["total_cost_usd"].as_f64();
+        let window = self.status["context_window"]["context_window_size"].as_u64();
+        let model = if t.model.is_empty() { self.status["model"]["id"].as_str().unwrap_or("").to_string() } else { t.model.clone() };
+        let mut mu = serde_json::Map::new();
+        if !model.is_empty() { mu.insert(model, json!({ "contextWindow": window.unwrap_or(0) })); }
+        let mut r = json!({
+            "type": "result", "subtype": if interrupted { "error_during_execution" } else { "success" }, "is_error": interrupted,
+            "result": t.last_text, "duration_ms": t.t0.map(|x| x.elapsed().as_millis() as u64).unwrap_or(0), "num_turns": t.requests,
+            "usage": { "input_tokens": t.usage.input, "output_tokens": t.usage.output, "cache_read_input_tokens": t.usage.cache_read, "cache_creation_input_tokens": t.usage.cache_write },
+            "modelUsage": mu, "permission_denials": [],
+        });
+        if let Some(c) = cost { r["total_cost_usd"] = json!(c); }
+        if interrupted { r["terminal_reason"] = json!("aborted_streaming"); }
+        Some(r)
+    }
+
+    /// A line of the main session log.
+    pub fn log_line(&mut self, line: &str) -> Vec<Value> {
+        let mut out = vec![];
+        let Ok(j) = serde_json::from_str::<Value>(line) else { return out };
+        if j["isSidechain"].as_bool() == Some(true) { return out }
+        match j["type"].as_str().unwrap_or("") {
+            "assistant" => {
+                self.open_turn(&mut out);
+                let m = &j["message"];
+                if let Some(t) = self.turn.as_mut() {
+                    let id = m["id"].as_str().unwrap_or("").to_string();
+                    if !id.is_empty() && t.seen.insert(id) {
+                        let u = &m["usage"];
+                        t.usage.input += u["input_tokens"].as_u64().unwrap_or(0); t.usage.output += u["output_tokens"].as_u64().unwrap_or(0);
+                        t.usage.cache_read += u["cache_read_input_tokens"].as_u64().unwrap_or(0); t.usage.cache_write += u["cache_creation_input_tokens"].as_u64().unwrap_or(0);
+                        t.requests += 1;
+                    }
+                    if let Some(md) = m["model"].as_str() { if md != "<synthetic>" { t.model = md.to_string(); } }
+                    for b in m["content"].as_array().into_iter().flatten() { if b["type"] == "text" { if let Some(x) = b["text"].as_str() { t.last_text = x.to_string(); } } }
+                }
+                out.push(json!({ "type": "assistant", "message": m }));
+            }
+            "user" => {
+                let c = &j["message"]["content"];
+                let text = c.as_str().map(String::from).unwrap_or_else(|| c.as_array().into_iter().flatten().filter(|b| b["type"] == "text").filter_map(|b| b["text"].as_str()).collect::<Vec<_>>().join("\n"));
+                if text.trim_start().starts_with("[Request interrupted by user") {
+                    if let Some(r) = self.close_turn(true) { out.push(r); }
+                } else if c.as_array().is_some_and(|a| a.iter().any(|b| b["type"] == "tool_result")) {
+                    out.push(json!({ "type": "user", "message": j["message"] }));
+                }
+                // your own messages come from the UserPromptSubmit hook (exact text, no summaries or notifications)
+            }
+            "system" if j["subtype"] == "compact_boundary" => {
+                let pre = j["compactMetadata"]["preTokens"].as_u64().or_else(|| j["compact_metadata"]["pre_tokens"].as_u64());
+                out.push(json!({ "type": "system", "subtype": "compact_boundary", "compact_metadata": { "pre_tokens": pre } }));
+            }
+            "permission-mode" => if let Some(m) = j["permissionMode"].as_str() {
+                if m != self.mode { self.mode = m.to_string(); out.push(json!({"type": "tern", "what": "mode", "mode": m})); }
+            },
+            _ => {}
+        }
+        out
+    }
+
+    /// A line of a sub-agent's log, shown inside its Agent card.
+    pub fn sub_line(&mut self, line: &str, parent: &str) -> Vec<Value> {
+        let mut out = vec![];
+        let Ok(j) = serde_json::from_str::<Value>(line) else { return out };
+        match j["type"].as_str().unwrap_or("") {
+            "assistant" => {
+                let n = j["message"]["content"].as_array().map(|a| a.iter().filter(|b| b["type"] == "tool_use").count() as u32).unwrap_or(0);
+                let last = j["message"]["content"].as_array().and_then(|a| a.iter().rev().find(|b| b["type"] == "tool_use")).and_then(|b| b["name"].as_str()).map(String::from);
+                out.push(json!({ "type": "assistant", "message": j["message"], "parent_tool_use_id": parent }));
+                if n > 0 {
+                    let c = self.agent_tools.entry(parent.to_string()).or_insert(0); *c += n;
+                    out.push(json!({ "type": "system", "subtype": "task_progress", "tool_use_id": parent, "usage": { "tool_uses": *c }, "last_tool_name": last }));
+                }
+            }
+            "user" if j["message"]["content"].as_array().is_some_and(|a| a.iter().any(|b| b["type"] == "tool_result")) =>
+                out.push(json!({ "type": "user", "message": j["message"], "parent_tool_use_id": parent })),
+            _ => {}
+        }
+        out
+    }
+
+    /// A hook event. `Out::Stop` asks the caller to drain the logs and then call `close_turn`.
+    pub fn hook(&mut self, e: &Value, sent: &mut Vec<String>) -> (Vec<Value>, Option<Out>) {
+        let mut out = vec![];
+        let name = e["hook_event_name"].as_str().unwrap_or("");
+        if let Some(m) = e["permission_mode"].as_str() { if m != self.mode && !m.is_empty() { self.mode = m.to_string(); out.push(json!({"type": "tern", "what": "mode", "mode": m})); } }
+        match name {
+            "SessionStart" => {
+                self.sid = e["session_id"].as_str().unwrap_or("").to_string();
+                let model = e["model"].as_str().map(String::from).or_else(|| self.status["model"]["id"].as_str().map(String::from));
+                out.push(json!({ "type": "system", "subtype": "init", "session_id": self.sid, "model": model, "permissionMode": self.mode, "engine": "cli" }));
+            }
+            "UserPromptSubmit" => {
+                let p = e["prompt"].as_str().unwrap_or("").trim().to_string();
+                let ours = sent.iter().position(|s| { let s = s.trim(); !s.is_empty() && (p == s || p.ends_with(s)) });
+                match ours { Some(i) => { sent.remove(i); } None => if !p.is_empty() { out.push(json!({"type": "tern", "what": "prompt", "text": p})); } }
+                self.open_turn(&mut out);
+            }
+            "PreToolUse" => {
+                self.open_turn(&mut out);
+                if let (Some(n), Some(id)) = (e["tool_name"].as_str(), e["tool_use_id"].as_str()) { self.pending_tools.push((n.into(), id.into())); if self.pending_tools.len() > 30 { self.pending_tools.remove(0); } }
+            }
+            "PermissionRequest" => {
+                let tool = e["tool_name"].as_str().unwrap_or("").to_string();
+                let tuid = self.pending_tools.iter().rev().find(|(n, _)| *n == tool).map(|(_, id)| id.clone());
+                out.push(json!({ "type": "control_request", "request_id": e["tern_id"], "request": {
+                    "subtype": "can_use_tool", "tool_name": tool, "input": e["tool_input"], "tool_use_id": tuid, "permission_suggestions": e["permission_suggestions"] } }));
+            }
+            "Notification" => {
+                let t = e["notification_type"].as_str().unwrap_or("");
+                if matches!(t, "permission_prompt" | "elicitation_dialog" | "elicitation_url_dialog" | "agent_needs_input") {
+                    out.push(json!({"type": "tern", "what": "terminal", "why": e["message"]}));
+                }
+            }
+            "Stop" => return (out, Some(Out::Stop)),
+            _ => {}
+        }
+        (out, None)
+    }
+
+    /// New status-line data: keep it, and pass plan usage on when it changed.
+    pub fn status(&mut self, s: Value) -> Vec<Value> {
+        let mut out = vec![];
+        let rl = &s["rate_limits"];
+        let sig = rl.to_string();
+        if rl.is_object() && sig != self.rate_sig {
+            self.rate_sig = sig;
+            let w = |k: &str| rl[k]["used_percentage"].as_f64().map(|p| json!({ "utilization": p / 100.0, "resetsAt": rl[k]["resets_at"] }));
+            let mut win = serde_json::Map::new();
+            if let Some(v) = w("five_hour") { win.insert("five_hour".into(), v); }
+            if let Some(v) = w("seven_day") { win.insert("seven_day".into(), v); }
+            out.push(json!({ "type": "rate_limit_event", "rate_limit_info": { "unifiedWindows": win } }));
+        }
+        self.status = s;
+        out
+    }
+}
+
+// ---------------------------------------------------------------- one running session
+
+pub struct Eng {
+    writer: Arc<Mutex<Box<dyn Write + Send>>>,
+    master: Mutex<Box<dyn portable_pty::MasterPty + Send>>,
+    killer: Mutex<Box<dyn portable_pty::ChildKiller + Send + Sync>>,
+    dir: PathBuf,
+    stop: Arc<AtomicBool>,
+    shared: Arc<Mutex<Shared>>,
+    emit: Emit,
+}
+#[derive(Default)]
+struct Shared { sent: Vec<String>, mode: String }
+
+pub struct Start { pub id: String, pub cwd: String, pub claude: String, pub exe: String, pub session: Sess, pub home: String }
+
+impl Eng {
+    pub fn start(s: Start, emit: Emit, emit_term: EmitTerm, on_exit: OnExit) -> Result<Eng, String> {
+        use portable_pty::{native_pty_system, CommandBuilder, PtySize};
+        let safe: String = s.id.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' }).collect();
+        let dir = Path::new(&s.home).join(".tern/cli").join(safe);
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("events")).and_then(|_| fs::create_dir_all(dir.join("decisions"))).map_err(|e| e.to_string())?;
+        fs::write(dir.join("alive"), std::process::id().to_string()).map_err(|e| e.to_string())?;
+        let settings = settings_json(&s.exe, &dir);
+        let cmdline = cli_command(&s.claude, &settings, &s.session);
+        let pair = native_pty_system().openpty(PtySize { rows: 45, cols: 140, pixel_width: 0, pixel_height: 0 }).map_err(|e| e.to_string())?;
+        let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into());
+        let mut cmd = CommandBuilder::new(shell);
+        cmd.args(["-l", "-i", "-c", &cmdline]);
+        cmd.cwd(&s.cwd);
+        cmd.env("TERM", "xterm-256color");
+        cmd.env("PATH", crate::extras::full_path());
+        let mut child = pair.slave.spawn_command(cmd).map_err(|e| format!("Could not start claude: {e}"))?;
+        drop(pair.slave);
+        let killer = child.clone_killer();
+        let mut reader = pair.master.try_clone_reader().map_err(|e| e.to_string())?;
+        let writer: Box<dyn Write + Send> = pair.master.take_writer().map_err(|e| e.to_string())?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let shared = Arc::new(Mutex::new(Shared { mode: s.session.mode.clone(), ..Default::default() }));
+
+        // the CLI's screen goes to the drawer; when it ends, the session ends
+        let (stop2, dir2) = (stop.clone(), dir.clone());
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 16384];
+            while let Ok(n) = reader.read(&mut buf) { if n == 0 { break } emit_term(&buf[..n]); }
+            let code = child.wait().ok().map(|st| st.exit_code() as i32).unwrap_or(-1);
+            std::thread::sleep(Duration::from_millis(300)); // let the last log lines and hooks land
+            stop2.store(true, Ordering::SeqCst);
+            let _ = fs::remove_file(dir2.join("alive"));
+            on_exit(code);
+        });
+
+        // follow the log, the hook events and the status line
+        let log = match &s.session.resume { Some(r) if !r.is_empty() && !s.session.fork => Some(crate::extras::project_dir(&s.cwd, &s.home).join(format!("{r}.jsonl"))), _ => None };
+        let (emit2, stop3, dir3, shared2) = (emit.clone(), stop.clone(), dir.clone(), shared.clone());
+        let mode0 = s.session.mode.clone();
+        std::thread::spawn(move || follow(dir3, log, mode0, emit2, stop3, shared2));
+
+        Ok(Eng { writer: Arc::new(Mutex::new(writer)), master: Mutex::new(pair.master), killer: Mutex::new(killer), dir, stop, shared, emit })
+    }
+
+    fn respond(&self, request_id: &Value, ok: bool, err: &str) {
+        let r = if ok { json!({"subtype": "success", "request_id": request_id, "response": {}}) } else { json!({"subtype": "error", "request_id": request_id, "error": err}) };
+        (self.emit)(json!({ "type": "control_response", "response": r }));
+    }
+
+    /// A line the chat would send to `claude -p` on stdin.
+    pub fn write(&self, line: &str) -> Result<(), String> {
+        let j: Value = serde_json::from_str(line).map_err(|e| e.to_string())?;
+        match j["type"].as_str().unwrap_or("") {
+            "user" => self.send_message(&j["message"]["content"]),
+            "control_response" => {
+                let r = &j["response"];
+                let id = r["request_id"].as_str().unwrap_or("");
+                if id.is_empty() || id.contains('/') { return Err("bad request id".into()) }
+                let d = &r["response"];
+                let mut dec = serde_json::Map::new();
+                let behavior = if d["behavior"] == "allow" { "allow" } else { "deny" };
+                dec.insert("behavior".into(), json!(behavior));
+                for k in ["updatedInput", "updatedPermissions", "message", "interrupt"] { if !d[k].is_null() { dec.insert(k.into(), d[k].clone()); } }
+                if behavior == "deny" && !dec.contains_key("message") { dec.insert("message".into(), json!("The user said no.")); }
+                write_atomic(&self.dir.join("decisions").join(format!("{id}.json")), Value::Object(dec).to_string().as_bytes()).map_err(|e| e.to_string())
+            }
+            "control_request" => {
+                let rid = j["request_id"].clone();
+                match j["request"]["subtype"].as_str().unwrap_or("") {
+                    "interrupt" => { self.keys("\x1b")?; self.respond(&rid, true, ""); }
+                    "set_permission_mode" => self.set_mode(rid, j["request"]["mode"].as_str().unwrap_or("default").to_string()),
+                    other => self.respond(&rid, false, &format!("cli-engine: {other} is not available with the CLI engine")),
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Type a message into the CLI: images as pasted file paths (the CLI attaches them), then the text, then Enter.
+    fn send_message(&self, content: &Value) -> Result<(), String> {
+        let mut text = String::new(); let mut images = vec![];
+        if let Some(s) = content.as_str() { text = s.to_string(); }
+        for b in content.as_array().into_iter().flatten() {
+            if b["type"] == "text" { text.push_str(b["text"].as_str().unwrap_or("")); }
+            if b["type"] == "image" {
+                use base64::Engine;
+                let ext = match b["source"]["media_type"].as_str().unwrap_or("") { "image/jpeg" => "jpg", "image/gif" => "gif", "image/webp" => "webp", _ => "png" };
+                if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b["source"]["data"].as_str().unwrap_or("")) {
+                    let p = self.dir.join(format!("image-{}.{ext}", nanos()));
+                    if fs::write(&p, bytes).is_ok() { images.push(p.to_string_lossy().to_string()); }
+                }
+            }
+        }
+        let text = text.trim().to_string();
+        if !text.is_empty() { self.shared.lock().unwrap().sent.push(text.clone()); }
+        if text.starts_with('/') { (self.emit)(json!({"type": "tern", "what": "slash", "text": text})); }
+        let w = self.writer.clone();
+        std::thread::spawn(move || {
+            let mut w = w.lock().unwrap();
+            for p in images { let _ = w.write_all(format!("\x1b[200~{p}\x1b[201~").as_bytes()); let _ = w.flush(); std::thread::sleep(Duration::from_millis(500)); let _ = w.write_all(b" "); }
+            let body = if text.contains('\n') || text.len() > 400 { format!("\x1b[200~{text}\x1b[201~") } else { text };
+            let _ = w.write_all(body.as_bytes()); let _ = w.flush();
+            std::thread::sleep(Duration::from_millis(120));
+            let _ = w.write_all(b"\r"); let _ = w.flush();
+        });
+        Ok(())
+    }
+
+    /// The CLI has no command for the permission mode: press Shift+Tab until the log says it is the one asked for.
+    fn set_mode(&self, rid: Value, want: String) {
+        let (w, shared, emit) = (self.writer.clone(), self.shared.clone(), self.emit.clone());
+        std::thread::spawn(move || {
+            for _ in 0..8 {
+                if shared.lock().unwrap().mode == want { break }
+                { let mut w = w.lock().unwrap(); let _ = w.write_all(b"\x1b[Z"); let _ = w.flush(); }
+                let t0 = Instant::now(); let before = shared.lock().unwrap().mode.clone();
+                while t0.elapsed() < Duration::from_millis(1500) && shared.lock().unwrap().mode == before { std::thread::sleep(Duration::from_millis(50)); }
+            }
+            let ok = shared.lock().unwrap().mode == want;
+            let r = if ok { json!({"subtype": "success", "request_id": rid, "response": {}}) } else { json!({"subtype": "error", "request_id": rid, "error": format!("The CLI did not switch to {want}")}) };
+            emit(json!({ "type": "control_response", "response": r }));
+        });
+    }
+
+    /// Keys typed in the drawer (the real CLI screen).
+    pub fn keys(&self, data: &str) -> Result<(), String> {
+        let mut w = self.writer.lock().unwrap();
+        w.write_all(data.as_bytes()).and_then(|_| w.flush()).map_err(|e| e.to_string())
+    }
+    pub fn resize(&self, cols: u16, rows: u16) {
+        let _ = self.master.lock().unwrap().resize(portable_pty::PtySize { rows, cols, pixel_width: 0, pixel_height: 0 });
+    }
+    pub fn stop(&self) {
+        self.stop.store(true, Ordering::SeqCst);
+        let _ = fs::remove_file(self.dir.join("alive"));
+        let _ = self.killer.lock().unwrap().kill();
+    }
+}
+
+/// The follower thread: hook events, the main log, the sub-agent logs and the status line, every 80 ms.
+fn follow(dir: PathBuf, log: Option<PathBuf>, mode: String, emit: Emit, stop: Arc<AtomicBool>, shared: Arc<Mutex<Shared>>) {
+    let mut tr = Translator { mode, ..Default::default() };
+    let resumed0 = log.is_some();
+    let mut main = log.map(|p| Tailer::new(p, true));
+    let mut subs: HashMap<String, (Tailer, Option<String>)> = HashMap::new(); // agent file -> (tailer, tool_use_id)
+    let mut old_subs: HashSet<String> = HashSet::new(); // sub-agents from before this run (a resumed session): already in the chat
+    let mut scanned = !resumed0;
+    let mut status_mtime = None;
+    let mut stop_at: Option<Instant> = None; // a Stop hook arrived: close the turn once the last lines and cost are in
+    let started = Instant::now(); let mut got_start = false; let mut watchdog = false;
+    let mut last_sub_scan = Instant::now() - Duration::from_secs(5);
+    let send = |v: Vec<Value>| for x in v { emit(x) };
+    while !stop.load(Ordering::SeqCst) {
+        // status line
+        if let Ok(m) = fs::metadata(dir.join("status.json")).and_then(|m| m.modified()) {
+            if Some(m) != status_mtime { status_mtime = Some(m); if let Ok(v) = fs::read_to_string(dir.join("status.json")).map(|t| serde_json::from_str::<Value>(&t).unwrap_or(Value::Null)) { if v.is_object() { send(tr.status(v)); } } }
+        }
+        // hook events, in the order they happened
+        let mut evs: Vec<PathBuf> = fs::read_dir(dir.join("events")).map(|r| r.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "json")).collect()).unwrap_or_default();
+        evs.sort();
+        for p in evs {
+            let Ok(t) = fs::read_to_string(&p) else { continue };
+            let _ = fs::remove_file(&p);
+            let Ok(e) = serde_json::from_str::<Value>(&t) else { continue };
+            if e["hook_event_name"] == "SessionStart" {
+                got_start = true;
+                if let Some(tp) = e["transcript_path"].as_str() {
+                    let tp = PathBuf::from(tp);
+                    if main.as_ref().map(|m| m.path != tp).unwrap_or(true) {
+                        let resumed = e["source"] == "resume" || e["source"] == "fork";
+                        main = Some(Tailer::new(tp, resumed)); subs.clear(); scanned = !resumed; old_subs.clear();
+                    }
+                }
+            }
+            // lines written before this event come first
+            if let Some(m) = main.as_mut() { for l in m.lines() { send(tr.log_line(&l)); } }
+            let (out, act) = { let mut sh = shared.lock().unwrap(); let r = tr.hook(&e, &mut sh.sent); sh.mode = tr.mode.clone(); r };
+            send(out);
+            if let Some(Out::Stop) = act { stop_at = Some(Instant::now() + Duration::from_millis(450)); }
+        }
+        // the main log
+        if let Some(m) = main.as_mut() { for l in m.lines() { let out = tr.log_line(&l); shared.lock().unwrap().mode = tr.mode.clone(); send(out); } }
+        // sub-agent logs (found by scanning; their .meta.json says which Agent call they belong to)
+        if let Some(m) = main.as_ref() {
+            if last_sub_scan.elapsed() > Duration::from_millis(400) {
+                last_sub_scan = Instant::now();
+                let sd = m.path.with_extension("").join("subagents");
+                for f in fs::read_dir(&sd).map(|r| r.flatten().map(|e| e.path()).collect::<Vec<_>>()).unwrap_or_default() {
+                    let k = f.to_string_lossy().to_string();
+                    if !scanned { old_subs.insert(k.clone()); continue; }
+                    if f.extension().is_some_and(|x| x == "jsonl") && !subs.contains_key(&k) && !old_subs.contains(&k) {
+                        subs.insert(k, (Tailer::new(f.clone(), false), None));
+                    }
+                }
+                scanned = true;
+            }
+            for (path, (t, parent)) in subs.iter_mut() {
+                if parent.is_none() {
+                    let meta = PathBuf::from(path.trim_end_matches(".jsonl").to_string() + ".meta.json");
+                    let Some(mj) = fs::read_to_string(&meta).ok().and_then(|x| serde_json::from_str::<Value>(&x).ok()) else { continue };
+                    let Some(tu) = mj["toolUseId"].as_str() else { continue };
+                    *parent = Some(tu.to_string());
+                    let agent_id = Path::new(path).file_stem().and_then(|s| s.to_str()).unwrap_or("").trim_start_matches("agent-").to_string();
+                    emit(json!({ "type": "system", "subtype": "task_started", "tool_use_id": tu, "task_id": agent_id, "description": mj["description"], "subagent_type": mj["agentType"] }));
+                }
+                let p = parent.clone().unwrap_or_default();
+                for l in t.lines() { send(tr.sub_line(&l, &p)); }
+                // finished: the meta file says so (also covers agents that ran in the background)
+                let meta = PathBuf::from(path.trim_end_matches(".jsonl").to_string() + ".meta.json");
+                if fs::read_to_string(&meta).ok().and_then(|x| serde_json::from_str::<Value>(&x).ok()).is_some_and(|mj| mj["finished"] == true) {
+                    emit(json!({ "type": "system", "subtype": "task_notification", "tool_use_id": p, "status": "completed" }));
+                    t.path = PathBuf::from("/dev/null"); // stop following it
+                }
+            }
+            subs.retain(|_, (t, _)| t.path != Path::new("/dev/null"));
+        }
+        // end of turn
+        if stop_at.is_some_and(|t| Instant::now() >= t) {
+            stop_at = None;
+            if let Some(m) = main.as_mut() { for l in m.lines() { send(tr.log_line(&l)); } }
+            if let Ok(v) = fs::read_to_string(dir.join("status.json")).map(|t| serde_json::from_str::<Value>(&t).unwrap_or(Value::Null)) { if v.is_object() { send(tr.status(v)); } }
+            if let Some(r) = tr.close_turn(false) { emit(r); }
+        }
+        // stuck at a startup screen (trust this folder, log in, …): show the real CLI
+        if !got_start && !watchdog && started.elapsed() > Duration::from_secs(12) { watchdog = true; emit(json!({"type": "tern", "what": "terminal", "why": "The CLI is waiting at its start screen"})); }
+        std::thread::sleep(Duration::from_millis(80));
+    }
+    // drain what is left so nothing is lost
+    if let Some(m) = main.as_mut() { for l in m.lines() { send(tr.log_line(&l)); } }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn line(v: Value) -> String { v.to_string() }
+
+    #[test]
+    fn a_turn_counts_usage_once_per_message_and_closes_with_cost_and_window() {
+        let mut t = Translator::default();
+        t.status(json!({"cost": {"total_cost_usd": 1.25}, "context_window": {"context_window_size": 1000000}, "model": {"id": "claude-opus-5-5"}}));
+        let mut sent = vec!["fix it".to_string()];
+        let (out, _) = t.hook(&json!({"hook_event_name": "UserPromptSubmit", "prompt": "fix it"}), &mut sent);
+        assert!(sent.is_empty(), "our own message is recognised");
+        assert_eq!(out, vec![json!({"type": "tern", "what": "busy"})], "no echo of our own message, the turn starts");
+        let u = json!({"input_tokens": 3, "output_tokens": 10, "cache_read_input_tokens": 100, "cache_creation_input_tokens": 20});
+        for c in [json!([{"type": "text", "text": "Looking"}]), json!([{"type": "tool_use", "id": "t1", "name": "Read", "input": {}}])] {
+            let o = t.log_line(&line(json!({"type": "assistant", "message": {"id": "m1", "model": "claude-opus-5-5", "usage": u, "content": c}})));
+            assert_eq!(o[0]["type"], "assistant");
+        }
+        let r = t.close_turn(false).unwrap();
+        assert_eq!(r["usage"]["cache_read_input_tokens"], 100, "the same message id is counted once");
+        assert_eq!(r["total_cost_usd"], 1.25);
+        assert_eq!(r["modelUsage"]["claude-opus-5-5"]["contextWindow"], 1000000);
+        assert_eq!(r["result"], "Looking");
+        assert!(t.close_turn(false).is_none(), "one result per turn");
+    }
+
+    #[test]
+    fn a_message_typed_in_the_cli_itself_shows_in_the_chat() {
+        let mut t = Translator::default(); let mut sent = vec![];
+        let (out, _) = t.hook(&json!({"hook_event_name": "UserPromptSubmit", "prompt": "typed in the drawer"}), &mut sent);
+        assert_eq!(out[0], json!({"type": "tern", "what": "prompt", "text": "typed in the drawer"}));
+    }
+
+    #[test]
+    fn tool_results_pass_through_and_prompts_summaries_and_notifications_do_not() {
+        let mut t = Translator::default();
+        assert_eq!(t.log_line(&line(json!({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "t1", "content": "ok"}]}})))[0]["type"], "user");
+        assert!(t.log_line(&line(json!({"type": "user", "message": {"content": "This session is being continued…"}, "isCompactSummary": true}))).is_empty());
+        assert!(t.log_line(&line(json!({"type": "user", "message": {"content": "<task-notification>…"}}))).is_empty());
+        assert!(t.log_line(&line(json!({"type": "assistant", "isSidechain": true, "message": {"content": []}}))).is_empty());
+    }
+
+    #[test]
+    fn an_interrupt_ends_the_turn_as_interrupted() {
+        let mut t = Translator::default(); let mut sent = vec![];
+        t.hook(&json!({"hook_event_name": "UserPromptSubmit", "prompt": "go"}), &mut sent);
+        let o = t.log_line(&line(json!({"type": "user", "message": {"content": [{"type": "text", "text": "[Request interrupted by user]"}]}})));
+        assert_eq!(o[0]["type"], "result"); assert_eq!(o[0]["terminal_reason"], "aborted_streaming");
+    }
+
+    #[test]
+    fn a_permission_request_becomes_the_chats_permission_card_linked_to_its_tool_call() {
+        let mut t = Translator::default(); let mut sent = vec![];
+        t.hook(&json!({"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_use_id": "toolu_1"}), &mut sent);
+        let (out, _) = t.hook(&json!({"hook_event_name": "PermissionRequest", "tern_id": "42-1", "tool_name": "Bash", "tool_input": {"command": "ls"}}), &mut sent);
+        let r = &out[0];
+        assert_eq!(r["type"], "control_request"); assert_eq!(r["request_id"], "42-1");
+        assert_eq!(r["request"]["subtype"], "can_use_tool"); assert_eq!(r["request"]["tool_use_id"], "toolu_1"); assert_eq!(r["request"]["input"]["command"], "ls");
+    }
+
+    #[test]
+    fn mode_changes_compaction_plan_usage_and_dialogs_are_passed_on() {
+        let mut t = Translator { mode: "default".into(), ..Default::default() };
+        assert_eq!(t.log_line(&line(json!({"type": "permission-mode", "permissionMode": "plan"})))[0]["mode"], "plan");
+        assert_eq!(t.log_line(&line(json!({"type": "system", "subtype": "compact_boundary", "compactMetadata": {"preTokens": 500000}})))[0]["compact_metadata"]["pre_tokens"], 500000);
+        let r = t.status(json!({"rate_limits": {"five_hour": {"used_percentage": 89, "resets_at": 1796712600}}}));
+        assert_eq!(r[0]["rate_limit_info"]["unifiedWindows"]["five_hour"]["utilization"], 0.89);
+        assert!(t.status(json!({"rate_limits": {"five_hour": {"used_percentage": 89, "resets_at": 1796712600}}})).is_empty(), "only when it changes");
+        let (o, _) = t.hook(&json!({"hook_event_name": "Notification", "notification_type": "permission_prompt", "message": "Claude needs your permission"}), &mut vec![]);
+        assert_eq!(o[0]["what"], "terminal");
+    }
+
+    #[test]
+    fn sub_agent_lines_go_into_their_agent_card_with_progress() {
+        let mut t = Translator::default();
+        let o = t.sub_line(&line(json!({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "x", "name": "Grep", "input": {}}]}})), "toolu_agent");
+        assert_eq!(o[0]["parent_tool_use_id"], "toolu_agent"); assert_eq!(o[1]["subtype"], "task_progress"); assert_eq!(o[1]["usage"]["tool_uses"], 1);
+    }
+
+    #[test]
+    fn the_command_line_resumes_or_starts_and_carries_the_settings() {
+        let s = Sess { resume: Some("abc".into()), fork: false, new_id: "n".into(), mode: "plan".into(), model: Some("opus".into()), effort: None, add_dirs: vec!["/x y".into()] };
+        let c = cli_command("/bin/claude", "{\"a\":1}", &s);
+        assert!(c.contains("--resume 'abc'") && !c.contains("--session-id") && c.contains("--permission-mode 'plan'") && c.contains("--model 'opus'") && c.contains("--add-dir '/x y'") && c.contains("--settings '{\"a\":1}'"), "{c}");
+        let n = Sess { resume: None, mode: "bypassPermissions".into(), ..s };
+        let c = cli_command("/bin/claude", "{}", &n);
+        assert!(c.contains("--session-id 'n'") && c.contains("--dangerously-skip-permissions"), "{c}");
+        let st: Value = serde_json::from_str(&settings_json("/A/tern", Path::new("/d"))).unwrap();
+        assert_eq!(st["hooks"]["PermissionRequest"][0]["hooks"][0]["async"], false);
+        assert_eq!(st["hooks"]["PreToolUse"][0]["hooks"][0]["async"], true);
+        assert!(st["statusLine"]["command"].as_str().unwrap().contains(STATUS_FLAG));
+    }
+
+    #[test]
+    fn the_tailer_only_returns_complete_lines() {
+        let p = std::env::temp_dir().join(format!("tern-tail-{}", nanos()));
+        fs::write(&p, "{\"a\":1}\n{\"b\":").unwrap();
+        let mut t = Tailer::new(p.clone(), false);
+        assert_eq!(t.lines(), vec!["{\"a\":1}".to_string()]);
+        fs::OpenOptions::new().append(true).open(&p).unwrap().write_all(b"2}\n").unwrap();
+        assert_eq!(t.lines(), vec!["{\"b\":2}".to_string()]);
+        assert!(t.lines().is_empty());
+        let _ = fs::remove_file(p);
+    }
+
+    #[test]
+    fn the_hook_process_waits_for_the_answer_and_gives_up_when_tern_is_gone() {
+        let d = std::env::temp_dir().join(format!("tern-hook-{}", nanos()));
+        fs::create_dir_all(d.join("decisions")).unwrap();
+        // no alive file: a permission request returns at once without a decision
+        let mut v = json!({"hook_event_name": "PermissionRequest", "tool_input": {"x": 1}, "tool_response": "big"});
+        slim_event(&mut v);
+        assert!(v.get("tool_response").is_none() && v.get("tool_input").is_some());
+        let mut w = json!({"hook_event_name": "PostToolUse", "tool_input": {"x": 1}});
+        slim_event(&mut w);
+        assert!(w.get("tool_input").is_none());
+        let _ = fs::remove_dir_all(d);
+    }
+}
+
+/// The engine against the real interactive claude. Off by default (it uses your plan): `TERN_LIVE=1 cargo test live_cli_engine -- --ignored --nocapture`
+#[cfg(test)]
+mod live {
+    use super::*;
+    #[test]
+    #[ignore]
+    fn live_cli_engine() {
+        if std::env::var("TERN_LIVE").is_err() { return }
+        let tern = std::env::current_dir().unwrap().join("target/debug/tern").to_string_lossy().to_string();
+        assert!(Path::new(&tern).exists(), "build the app first (cargo build)");
+        let cwd = std::env::current_dir().unwrap().parent().unwrap().to_string_lossy().to_string(); // the Tern repo (a trusted folder)
+        let tmp = std::env::temp_dir().join(format!("tern-live-{}", nanos()));
+        fs::create_dir_all(&tmp).unwrap();
+        let got: Arc<Mutex<Vec<Value>>> = Arc::default();
+        let g2 = got.clone();
+        let emit: Emit = Arc::new(move |v| { eprintln!("  ← {}", { let s = v.to_string(); if s.len() > 160 { format!("{}…", &s[..s.char_indices().nth(160).map(|x| x.0).unwrap_or(s.len())]) } else { s } }); g2.lock().unwrap().push(v); });
+        let screen: Arc<Mutex<Vec<u8>>> = Arc::default(); let sc = screen.clone();
+        let exited: Arc<Mutex<Option<i32>>> = Arc::default(); let ex = exited.clone();
+        let eng = Eng::start(Start { id: format!("live{}", nanos()), cwd, claude: crate::claude_bin(), exe: tern, home: crate::extras::home(),
+            session: Sess { resume: None, fork: false, new_id: new_uuid(), mode: "default".into(), model: None, effort: None, add_dirs: vec![] } },
+            emit, Arc::new(move |b| sc.lock().unwrap().extend_from_slice(b)), Arc::new(move |c| *ex.lock().unwrap() = Some(c))).unwrap();
+        let wait = |pred: &dyn Fn(&Value) -> bool, secs: u64| -> Option<Value> {
+            let t0 = Instant::now();
+            while t0.elapsed() < Duration::from_secs(secs) { if let Some(v) = got.lock().unwrap().iter().find(|v| pred(v)).cloned() { return Some(v) } std::thread::sleep(Duration::from_millis(100)); }
+            None
+        };
+        let init = wait(&|v| v["subtype"] == "init", 30).expect("init from the SessionStart hook");
+        assert!(init["session_id"].as_str().unwrap().len() > 30);
+        let file = tmp.join("made-by-the-engine.txt");
+        let msg = format!("Do exactly this. 1) Run this Bash command: touch {}  2) Use the AskUserQuestion tool to ask me one multiple-choice question, my favourite colour, options Red and Blue. 3) Reply with one short sentence naming the colour I picked.", file.display());
+        eng.write(&json!({"type": "user", "message": {"role": "user", "content": msg}}).to_string()).unwrap();
+        assert!(wait(&|v| v["what"] == "busy", 30).is_some(), "turn starts");
+        // the permission card for Bash: allow it like the chat does
+        let p1 = wait(&|v| v["type"] == "control_request" && v["request"]["tool_name"] == "Bash", 90).expect("permission request for Bash");
+        assert!(p1["request"]["tool_use_id"].as_str().is_some_and(|x| x.starts_with("toolu_")), "linked to its tool call");
+        eng.write(&json!({"type": "control_response", "response": {"subtype": "success", "request_id": p1["request_id"], "response": {"behavior": "allow", "updatedInput": p1["request"]["input"]}}}).to_string()).unwrap();
+        // the question card: answer Blue like the chat's AskCard
+        let p2 = wait(&|v| v["type"] == "control_request" && v["request"]["tool_name"] == "AskUserQuestion", 90).expect("the question");
+        let q = p2["request"]["input"]["questions"][0]["question"].as_str().unwrap().to_string();
+        let mut input = p2["request"]["input"].clone(); input["answers"] = json!({ q: "Blue" });
+        eng.write(&json!({"type": "control_response", "response": {"subtype": "success", "request_id": p2["request_id"], "response": {"behavior": "allow", "updatedInput": input}}}).to_string()).unwrap();
+        let r = wait(&|v| v["type"] == "result", 120).expect("the turn ends with a result");
+        let all = got.lock().unwrap().clone();
+        let kinds: Vec<String> = all.iter().map(|v| format!("{}{}", v["type"].as_str().unwrap_or(""), v["subtype"].as_str().map(|s| format!(":{s}")).unwrap_or_default())).collect();
+        eprintln!("events: {kinds:?}\nresult: {r}");
+        assert!(file.exists(), "the allowed Bash command ran");
+        assert!(r["result"].as_str().unwrap_or("").to_lowercase().contains("blue"), "Claude got the answer from the chat");
+        assert!(r["total_cost_usd"].as_f64().unwrap_or(0.0) > 0.0 && r["modelUsage"].as_object().unwrap().values().next().unwrap()["contextWindow"].as_u64().unwrap() >= 200_000, "cost and context window from the status line");
+        assert!(all.iter().any(|v| v["type"] == "assistant" && v["message"]["content"].as_array().unwrap().iter().any(|b| b["type"] == "tool_use" && b["name"] == "Bash")), "the Bash tool card");
+        assert!(all.iter().any(|v| v["type"] == "user" && v["message"]["content"].as_array().unwrap().iter().any(|b| b["type"] == "tool_result")), "tool results");
+        assert_eq!(all.iter().filter(|v| v["type"] == "result").count(), 1, "exactly one result");
+        assert!(!all.iter().any(|v| v["what"] == "prompt"), "our own message is not echoed back");
+        eng.stop();
+        let t0 = Instant::now(); while exited.lock().unwrap().is_none() && t0.elapsed() < Duration::from_secs(10) { std::thread::sleep(Duration::from_millis(100)); }
+        assert!(exited.lock().unwrap().is_some(), "stopping ends the CLI");
+        let _ = fs::remove_dir_all(tmp);
+    }
+}

@@ -11,6 +11,8 @@ await pg.keyboard.press("Meta+Backquote"); await pg.waitForTimeout(300);
 const box = pg.locator('textarea[aria-label="Ask Claude"]').first();
 const say = async (t, w) => { await box.click(); await box.fill(t); await box.press("Enter"); await pg.waitForTimeout(w); };
 await say("hello there", 2000); await say("decide the commission columns", 1500); await say("show a table", 1500); await say("give me a long reply", 4500);
+// the replies must have finished (text still streaming in moves under the mouse)
+await pg.waitForFunction(() => !document.querySelector('.pane.focus [aria-label="Stop"]'), null, { timeout: 30000 }); await pg.waitForTimeout(500);
 const stream = pg.locator(".pane.focus .stream"); const st = await stream.boundingBox();
 const drag = async (x0, y0, x1, y1) => {
   await pg.evaluate(() => window.getSelection().removeAllRanges());

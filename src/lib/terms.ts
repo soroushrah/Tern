@@ -7,6 +7,9 @@ import { copyText } from "./clipboard";
 
 export interface Inst { term: Terminal; fit: FitAddon; el: HTMLDivElement }
 export const insts = new Map<string, Inst>();
+/** Where a terminal's keys go when it is not a PTY of its own (the CLI engine's screen); default: the terminal. */
+export const writers = new Map<string, (d: string) => void>();
+const backlog = new Map<string, string>();
 const dead = new Set<string>();
 const opened = new Set<string>();
 /** Set by the store: copy-on-select setting, a toast, and the exit of a task process. */
@@ -26,6 +29,9 @@ export async function wireTerms() {
     if (dead.has(e.id)) return;
     const i = insts.get(e.id);
     if (i && e.data) i.term.write(Uint8Array.from(atob(e.data), (c) => c.charCodeAt(0)));
+    else if (e.data && e.id.startsWith("clie:")) { // a CLI engine's screen while its drawer is closed: keep the latest output for when it opens
+      const b = (backlog.get(e.id) ?? "") + atob(e.data); backlog.set(e.id, b.length > 2_000_000 ? b.slice(-1_000_000) : b);
+    }
     if (e.exit) {
       i?.term.write(e.code != null && e.code !== 0 ? `\r\n\x1b[31m[exited with code ${e.code}]\x1b[0m\r\n` : "\r\n\x1b[2m[process exited]\x1b[0m\r\n");
       hooks.exit(e.id, e.code ?? null); onExit.get(e.id)?.(e.code ?? null);
@@ -44,7 +50,8 @@ export function make(id: string): Inst {
   term.loadAddon(new WebLinksAddon((_e, uri) => { api.openUrl(uri); }));
   const el = document.createElement("div"); el.style.cssText = "height:100%;width:100%";
   term.open(el);
-  term.onData((d) => { api.termWrite(id, d); });
+  term.onData((d) => { const w = writers.get(id); if (w) w(d); else api.termWrite(id, d); });
+  const bl = backlog.get(id); if (bl) { backlog.delete(id); term.write(Uint8Array.from(bl, (c) => c.charCodeAt(0))); }
   // Copy on select, like the CLI. getSelection() joins soft-wrapped rows and trims trailing blanks, so wrapping adds no line breaks.
   el.addEventListener("mouseup", () => setTimeout(() => {
     if (hooks.copyOnSelect() && term.hasSelection()) copyText(term.getSelection()).then((ok) => ok && hooks.copied());

@@ -2,6 +2,26 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useStore, Project, Session, Split, paneIds, cwdOf, ctl, warmSession } from "../lib/store";
 import { recommendedOption, endsWithQuestion, SUGGEST_PROMPT } from "../lib/suggest";
 import { caretNear, onText } from "../lib/caret";
+import { improveDraft } from "../lib/cli";
+import { make as makeTerm, writers as termWriters } from "../lib/terms";
+/** Screens that read Claude's -p control channel: with the CLI engine the CLI's own version opens in the drawer instead. */
+const CLI_OWN_SCREENS = new Set<string>(["mcp", "usage", "context", "status", "side", "workspace", "ultra", "remote", "chrome", "skills", "rewind"]);
+/** The real CLI behind a CLI-engine session: its own dialogs, menus and start screens, with the keyboard. */
+function CliDrawer({ sid, onClose }: { sid: string; onClose: () => void }) {
+  const host = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const id = "clie:" + sid; termWriters.set(id, (d) => { void api.clieKeys(sid, d); });
+    const i = makeTerm(id); const h = host.current; if (!h) return;
+    h.replaceChildren(i.el);
+    const fit = () => { try { i.fit.fit(); void api.clieResize(sid, i.term.cols, i.term.rows); } catch { /* hidden */ } };
+    fit(); i.term.focus(); const ro = new ResizeObserver(fit); ro.observe(h);
+    return () => ro.disconnect();
+  }, [sid]);
+  return <div className="clidrawer" aria-label="CLI screen">
+    <div className="clidhead"><Icon n="term" s={13} /><b>The real CLI behind this chat</b><span className="mu">type here for its own dialogs and menus · Esc closes them</span><span className="spacer" /><button className="iconbtn" aria-label="Close CLI screen" onClick={onClose}>✕</button></div>
+    <div className="clidterm" ref={host} />
+  </div>;
+}
 export const IMPROVE_PROMPT = "Rewrite the draft message below into a clear, correct prompt for you (Claude Code) to act on in this project. Fix grammar and spelling. Make it precise, the way a senior engineer would ask: the goal, the relevant files or context you already know from this session (only if clearly relevant), constraints, and what done looks like. Keep the user's intent, language and every specific (names, paths, numbers, commands). Do not invent requirements and do not answer or do the task. Keep it about as short as the task needs. Reply with ONLY the rewritten prompt text: no preamble, no quotes, no code fences.\n\nDraft:\n";
 import { AgentDiff } from "./AgentDiff";
 import { Icon, ClaudeMark } from "./ui";
@@ -305,6 +325,7 @@ function SessionPane({ p, s, index, multi, focused }: { p: Project; s?: Session;
     if (name === "diff") { setText(""); setCenter("review"); return; }
     if (name === "expand") { setText(""); setExpandAll(!expandAll); return; }
     if (name === "clear" || name === "new") { setText(""); newSession(); return; }
+    if (s?.engine === "cli" && CLI_OWN_SCREENS.has(SCREEN_CMDS[name] ?? "")) { setText(""); send(`/${name}${rest ? " " + rest : ""}`); useStore.getState().showCliTerm(s.id, true); return; }
     if (SCREEN_CMDS[name] && !cmds.some((c) => c.name === name && c.source !== "built-in")) { setText(""); if (!s) newSession(); setScreen(SCREEN_CMDS[name]); return; }
     if (TERMINAL_ONLY.has(name) && !cmds.some((c) => c.name === name)) { flash(`/${name} is an interactive Claude Code command — run it in the terminal`); return; }
     send(`/${name}${rest ? " " + rest : ""}`); setText("");
@@ -333,7 +354,7 @@ function SessionPane({ p, s, index, multi, focused }: { p: Project; s?: Session;
     const t = text.trim(); if (!t || improving) return;
     const sid = s?.id ?? newSession(); setImproving(true);
     try {
-      const r = await ctl(sid, "side_question", { question: IMPROVE_PROMPT + t }, 90000);
+      const r = s?.engine === "cli" ? { response: await improveDraft(cwdOf(p, s), s.cliId ?? "", IMPROVE_PROMPT + t) } : await ctl(sid, "side_question", { question: IMPROVE_PROMPT + t }, 90000);
       let out = String(r?.response ?? "").trim().replace(/^```[a-z]*\n?|```$/g, "").replace(/^(improved|rewritten) prompt:\s*/i, "").trim();
       if (/^["“].*["”]$/s.test(out)) out = out.slice(1, -1).trim();
       if (!out) throw new Error("empty answer");
@@ -453,6 +474,7 @@ function SessionPane({ p, s, index, multi, focused }: { p: Project; s?: Session;
         </div>}
         {changed > 0 && changed !== hideChanged && (!multi || focused) && <div className="changes"><Icon n="diff" c="var(--clay)" /><span>{changed} file{changed > 1 ? "s" : ""} changed</span><span className="spacer" /><button className="primary" onClick={() => setCenter("review")}>Review</button><button className="iconbtn" aria-label="Hide changes bar" title="Hide (it comes back if more files change)" onClick={() => setHideChanged(changed)}>✕</button></div>}
         {statusLine && <div className="statusline" aria-label="Status line">{statusLine}</div>}
+        {s?.engine === "cli" && s.cliTerm && <CliDrawer sid={s.id} onClose={() => { useStore.getState().showCliTerm(s.id, false); taRef.current?.focus(); }} />}
         <div className="composer">
           {imgs.length > 0 && <div className="imgs">{imgs.map((u, i) => <span key={i} className="imgchip"><img src={u} alt="pasted" /><button aria-label="Remove image" onClick={() => setImgs(imgs.filter((_, j) => j !== i))}>✕</button></span>)}</div>}
           <div className="tawrap">{ghost && <div className="sugghost" aria-label="Suggested prompt" title="→ or Tab to use it, or just type something else">{s!.suggestion}<kbd>→</kbd></div>}
@@ -501,6 +523,8 @@ function SessionPane({ p, s, index, multi, focused }: { p: Project; s?: Session;
             {s && s.msgs.length > 0 && <button className={"chip" + (expandAll ? " on" : "")} aria-label="Expand all" aria-pressed={expandAll} title="Show every thought and tool call (Ctrl+O)" onClick={() => setExpandAll(!expandAll)}>⇱</button>}
             {s && s.msgs.length > 0 && <button className="chip" aria-label="Search conversation" title="Search this conversation" onClick={() => setFind(find === null ? "" : null)}><Icon n="search" s={13} /></button>}
             <button className={"chip" + (s?.mode === "bypassPermissions" ? " mode-warn" : "")} onClick={toggleMode} title="Cycle permission mode: Ask every time → Auto-edit → Auto (Claude decides) → Plan → Skip permissions" aria-label={`Permission mode: ${modeLabel}`}><Icon n="pencil" s={13} />{modeLabel}</button>
+            {s && <button className={"chip" + (s.engine === "cli" ? " on" : "")} aria-label="Engine" title={s.engine === "cli" ? "CLI engine: the real interactive claude runs behind this chat. Click for the stream engine (claude -p)." : "Stream engine (claude -p). Click to run the real interactive claude behind this chat instead (CLI engine)."} onClick={() => useStore.getState().setEngine(s.id, s.engine === "cli" ? "stream" : "cli")}>{s.engine === "cli" ? "CLI" : "Stream"}</button>}
+            {s?.engine === "cli" && <button className={"chip" + (s.cliTerm ? " on" : "")} aria-label="CLI screen" aria-pressed={!!s.cliTerm} title="Show the real CLI screen behind this chat (for its own dialogs and menus)" onClick={() => useStore.getState().showCliTerm(s.id, !s.cliTerm)}><Icon n="term" s={13} /></button>}
             <span className="spacer" />
             {s && <button className="chip" aria-label="Model" title="Choose the model (/model)" onClick={() => setPicker("model")}>{(s.modelPref || s.model || "model").replace(/^claude-/, "").replace(/-\d.*$/, "")}</button>}
             {s && <button className="chip" aria-label="Effort" title="Choose how hard it thinks (/effort)" onClick={() => setPicker("effort")}>{s.effort || "effort"}</button>}

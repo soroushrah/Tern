@@ -43,7 +43,10 @@ export type Ev =
   | { t: "perm"; requestId: string; tool: string; input: Record<string, unknown>; toolUseId?: string; suggestions?: unknown[] }
   | { t: "notice"; text: string }
   | { t: "suggest"; text: string }
-  | { t: "commands"; names: string[] };
+  | { t: "commands"; names: string[] }
+  /** From the CLI engine: Claude started working on its own, a message typed in the CLI itself, the permission mode changed,
+   *  the CLI shows a dialog of its own (show its screen), or a slash command was handed to the CLI. */
+  | { t: "tern"; what: "busy" | "prompt" | "mode" | "terminal" | "slash"; text?: string; mode?: string };
 
 const rel = (p: string, root: string) => (p.startsWith(root + "/") ? p.slice(root.length + 1) : p);
 const firstLine = (s: string, n = 90) => (s.split("\n")[0] ?? "").slice(0, n);
@@ -139,6 +142,7 @@ export function parse(line: string, root: string): Ev[] {
       return [{ t: "perm", requestId: String(j.request_id), tool: String(r.tool_name), input: r.input ?? {}, toolUseId: r.tool_use_id, suggestions: r.permission_suggestions }];
     }
     case "prompt_suggestion": return j.suggestion ? [{ t: "suggest", text: String(j.suggestion) }] : [];
+    case "tern": return ["busy", "prompt", "mode", "terminal", "slash"].includes(j.what) ? [{ t: "tern", what: j.what, text: j.text ?? j.why ?? undefined, mode: j.mode ?? undefined }] : [];
     default: return [];
   }
 }

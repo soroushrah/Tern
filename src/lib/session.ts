@@ -48,7 +48,12 @@ function applyBlocks(list: Msg[], blocks: Msg[], now: number): Msg[] {
 /** Apply one Claude event to a session; returns the fields that changed. `now` is injected so tests are deterministic. */
 export function reduce(s: ConvoFields, ev: Ev, now = Date.now()): Partial<ConvoFields> {
   switch (ev.t) {
-    case "init": return { cliId: ev.sessionId || s.cliId, model: ev.model ?? s.model, info: ev.info };
+    case "init": return { cliId: ev.sessionId || s.cliId, model: ev.model ?? s.model, info: ev.info.tools || !s.info ? ev.info : { ...s.info, model: ev.info.model ?? s.info.model } };
+    case "tern": // CLI engine
+      if (ev.what === "busy") return s.status === "working" || s.status === "waiting" ? {} : { status: "working" };
+      if (ev.what === "prompt" && ev.text) return { msgs: [...s.msgs, { kind: "user", text: ev.text }], status: "working" };
+      if (ev.what === "slash") return s.status === "working" ? { status: "idle" } : {}; // handed to the CLI; a real turn says "busy"
+      return {};
     case "start": {
       const m: Msg = ev.block === "text" ? { kind: "text", text: "", streaming: true, open: true }
         : ev.block === "thinking" ? { kind: "thinking", text: "", streaming: true, open: true, t0: now }

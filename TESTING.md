@@ -105,3 +105,11 @@ The real interactive `claude` (not `-p`), one session per pane, with Tern's inpu
 - File paths in the output (src/x.ts:12) open in the editor. Open in chat (speech-bubble icon) moves the conversation to the chat view; the chat's Continue in terminal button opens it here.
 - **Rich** (pane header) opens the same session beside the CLI, read live from Claude's session log: your messages, rendered text, tool cards with results and diffs, thinking, and tokens per turn. The % in the header is how full the context is (assumes a 200k window unless the model id ends in [1m]).
 - ⌘F in the view (or the 🔍 in a pane) searches that pane's whole conversation with highlights; Enter / ⇧Enter step, Esc closes.
+
+## Chat engine: Stream or CLI
+Each chat session has an engine chip next to the permission mode: **Stream** (`claude -p`, as before) or **CLI** (the real interactive `claude` runs hidden behind the same chat). Click it to switch; the conversation continues (`--resume`). Settings → Claude → Engine sets it for new sessions.
+- CLI engine: messages, tool cards, sub-agents, permission cards, Claude's questions and plan approval all show as usual. They come from the session log, Claude Code hooks and its status line (passed with `--settings`; your own settings files are untouched). Images are attached by pasting their file path into the CLI.
+- Replies appear a block at a time (the log is written per block), not word by word.
+- The ›_ chip shows the real CLI screen in a drawer. It opens by itself when the CLI shows a dialog of its own (or sits at a start screen); type there, Esc closes CLI dialogs. Text typed there shows in the chat too.
+- /mcp, /usage, /context, /status, /btw, /skills, /rewind and similar open the CLI's own version in the drawer. Model and effort changes restart the CLI with --model / --effort (the CLI's /model would also change your default).
+- Automated: `node e2e/clieng.mjs` (demo), `cargo test clieng` (translation), and against the real CLI: `cd src-tauri && cargo build && TERN_LIVE=1 cargo test live_cli_engine -- --ignored --nocapture` (one short turn: Bash permission, a question, the result).

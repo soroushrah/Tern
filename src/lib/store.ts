@@ -15,6 +15,8 @@ export type { Status };
 export interface Session extends ConvoFields {
   id: string; title: string; unread: boolean; mode: string; wt?: Worktree; cwd?: string;
   modelPref?: string; effort?: string; addDirs?: string[]; color?: string; queue?: string[]; fork?: boolean; restart?: boolean;
+  /** "cli": the real interactive claude runs hidden behind this chat (see clieng.rs); otherwise `claude -p` (stream). */
+  engine?: "cli"; /** the CLI engine wants its own screen shown (a dialog of its own, or a start screen) */ cliTerm?: boolean;
 }
 export interface Worktree { path: string; branch: string; base: string; baseSha: string; merged?: boolean }
 /** Claude pane layouts: one, two side by side, two stacked, three (two on top, one below), four (2×2). */
@@ -42,7 +44,7 @@ export interface Project {
 }
 export type Overlay = null | "search" | "switcher" | "commit" | "settings" | "run";
 export type Center = "editor" | "review" | "cli";
-export interface Settings { theme: "dark" | "light"; fontSize: number; formatOnSave: boolean; claudeMode: string; copyOnSelect: boolean; autoSave: boolean; buildMode: "auto" | "low" | "fast"; parallelBuilds: "auto" | "on" | "off"; javaHome: string; androidHome: string; model: string; effort: string; keepWarmMin: number; suggestPrompts: boolean; showThinking: boolean; chatSize: number; vimInput: boolean; chrome: boolean; uiZoom: number; chatFont: "sans" | "serif" | "mono" }
+export interface Settings { claudeEngine?: "stream" | "cli"; theme: "dark" | "light"; fontSize: number; formatOnSave: boolean; claudeMode: string; copyOnSelect: boolean; autoSave: boolean; buildMode: "auto" | "low" | "fast"; parallelBuilds: "auto" | "on" | "off"; javaHome: string; androidHome: string; model: string; effort: string; keepWarmMin: number; suggestPrompts: boolean; showThinking: boolean; chatSize: number; vimInput: boolean; chrome: boolean; uiZoom: number; chatFont: "sans" | "serif" | "mono" }
 export interface Layout { tree: number; claude: number; term: number; claudeDock: "side" | "bottom"; claudeH: number; claudeOpen: boolean; claudeMax: boolean; treeOpen?: boolean }
 
 interface S {
@@ -61,7 +63,7 @@ interface S {
   save: () => Promise<void>; reformat: () => Promise<void>; refreshGit: (id?: string) => Promise<void>; reloadClean: (id: string) => Promise<void>;
   navBack: (d: -1 | 1) => void;
   newSession: () => string; setSession: (id: string) => void; send: (text: string, sid?: string, opts?: { images?: string[] }) => Promise<void>; stop: (sid?: string) => void;
-  setModel: (sid: string, alias: string) => void; setEffort: (sid: string, effort: string) => void;
+  setModel: (sid: string, alias: string) => void; setEngine: (sid: string, engine: "cli" | "stream") => void; showCliTerm: (sid: string, on: boolean) => void; setEffort: (sid: string, effort: string) => void;
   answerCard: (sid: string, id: string, a: { decision?: "allow" | "allowAlways" | "deny"; note?: string; answers?: Record<string, string> }) => Promise<void>;
   unqueue: (sid: string, i: number) => void; renameSession: (sid: string, title: string) => void; dismissSuggestion: (sid: string) => void; setSuggestion: (sid: string, text: string) => void; forkSession: (sid: string) => void;
   backgroundTool: (sid: string, toolUseId: string) => Promise<void>; sendNow: (sid: string, text: string) => Promise<void>; stopTask: (sid: string, taskId: string) => Promise<void>;
@@ -166,7 +168,7 @@ async function ensureLive(sid: string) {
 export function warmSession(sid: string) { if (live.has(sid) || starting.has(sid)) return; touchedAt.set(sid, Date.now()); ensureLive(sid).catch(() => {}); }
 async function startLive(sid: string) {
   const st = useStore.getState(); const p = projOf(sid); const s = sessOf(sid); if (!p || !s) throw new Error("session not found");
-  await api.claudeStart({ id: sid, cwd: cwdOf(p, s), resume: s.cliId, mode: s.mode, model: s.modelPref, effort: s.effort, fork: s.fork, suggest: st.settings.suggestPrompts, addDirs: s.addDirs, chrome: st.settings.chrome });
+  await api.claudeStart({ id: sid, cwd: cwdOf(p, s), resume: s.cliId, mode: s.mode, model: s.modelPref, effort: s.effort, fork: s.fork, suggest: st.settings.suggestPrompts, addDirs: s.addDirs, chrome: st.settings.chrome, engine: s.engine });
   live.add(sid); mapSession(sid, () => ({ fork: false, lastTotal: 0, restart: false }));
 }
 async function writeLine(sid: string, obj: unknown) {
@@ -438,7 +440,7 @@ export const useStore = create<S>((set, get) => {
 
     newSession: () => {
       const p = cur(); if (!p) return "";
-      const s: Session = { ...blankConvo(), id: uid(), title: `Session ${p.sessions.length + 1}`, unread: false, mode: get().settings.claudeMode, modelPref: get().settings.model || undefined, effort: get().settings.effort || undefined };
+      const s: Session = { ...blankConvo(), id: uid(), title: `Session ${p.sessions.length + 1}`, unread: false, mode: get().settings.claudeMode, modelPref: get().settings.model || undefined, effort: get().settings.effort || undefined, engine: get().settings.claudeEngine === "cli" ? "cli" : undefined };
       patch(p.id, (q) => {
         const vis = paneIds(q), n = SPLIT_N[q.split];
         const at = Math.max(0, vis.indexOf(q.activeSession ?? ""));
@@ -540,7 +542,7 @@ export const useStore = create<S>((set, get) => {
       const p = cur(); if (!p) return;
       const open = p.sessions.find((x) => x.cliId === cliId);
       if (open) { get().setSession(open.id); return; }
-      const s: Session = { ...blankConvo(), msgs, id: uid(), title: title.slice(0, 32), cliId, unread: false, mode: get().settings.claudeMode, cwd: cwd && cleanPath(cwd) !== p.root ? cleanPath(cwd) : undefined };
+      const s: Session = { ...blankConvo(), msgs, id: uid(), title: title.slice(0, 32), cliId, unread: false, mode: get().settings.claudeMode, engine: get().settings.claudeEngine === "cli" ? "cli" : undefined, cwd: cwd && cleanPath(cwd) !== p.root ? cleanPath(cwd) : undefined };
       patch(p.id, (q) => ({ sessions: [...q.sessions, s] }));
       get().setSession(s.id); set({ showClaude: true });
     },
@@ -549,9 +551,19 @@ export const useStore = create<S>((set, get) => {
       patchSession(p.id, id, () => ({ mode }));
       if (live.has(id)) void writeLine(id, control({ subtype: "set_permission_mode", mode })).catch(() => {});
     },
+    /** Switch a session between the CLI engine and the stream engine; the same conversation goes on (--resume). */
+    setEngine: (sid, engine) => {
+      const p = projOf(sid); const s = sessOf(sid); if (!p || !s) return;
+      if (s.status === "working" || s.status === "waiting") { get().flash("Wait until Claude has finished, then switch"); return; }
+      patchSession(p.id, sid, () => ({ engine: engine === "cli" ? "cli" : undefined, cliTerm: false }));
+      if (live.has(sid)) { intentionalStop.add(sid); api.claudeStop(sid); live.delete(sid); }
+      get().flash(engine === "cli" ? "CLI engine: the real interactive claude runs behind this chat" : "Stream engine (claude -p)");
+    },
+    showCliTerm: (sid, on) => { const p = projOf(sid); if (p) patchSession(p.id, sid, () => ({ cliTerm: on })); },
     setModel: (sid, alias) => {
       const p = cur(); if (!p) return;
       patchSession(p.id, sid, () => ({ modelPref: alias || undefined }));
+      if (sessOf(sid)?.engine === "cli") { if (live.has(sid)) get().restartSession(sid); return; }
       if (live.has(sid) && alias) void writeLine(sid, control({ subtype: "set_model", model: alias })).catch(() => {});
     },
     setEffort: (sid, effort) => {
@@ -611,6 +623,7 @@ export const useStore = create<S>((set, get) => {
     },
     /** Ctrl+B: move a running tool (a long Bash command) to the background so Claude can carry on. */
     backgroundTool: async (sid, toolUseId) => {
+      if (sessOf(sid)?.engine === "cli") { void api.clieKeys(sid, "\x02"); get().flash("Sent Ctrl+B to the CLI (run in the background)"); return; }
       try { const r = await ctl(sid, "background_tasks", { tool_use_id: toolUseId }); get().flash(r.backgrounded ? "Running in the background" : "That command is not running any more"); }
       catch (e) { get().flash(String(e).slice(0, 100)); }
     },
@@ -768,6 +781,8 @@ export async function wireClaude() {
         useStore.setState((s) => ({ projects: s.projects.map((p) => (p.id === proj.id ? { ...p, touched: [...new Set([...p.touched, ...ev.touched])] } : p)) }));
         useStore.getState().reloadClean(proj.id); useStore.getState().refreshGit(proj.id);
       }
+      if (ev.t === "tern" && ev.what === "mode" && ev.mode) mapSession(e.id, () => ({ mode: ev.mode! }));
+      if (ev.t === "tern" && ev.what === "terminal") { mapSession(e.id, () => ({ cliTerm: true })); if (typeof document !== "undefined" && !document.hasFocus()) void api.notify("Claude needs you in the CLI", `${proj.name}: ${ev.text ?? "a dialog is open"}`); }
       if (ev.t === "perm" && typeof document !== "undefined" && !document.hasFocus()) void api.notify("Claude needs your answer", `${proj.name}: ${ev.tool === "AskUserQuestion" ? "a question" : ev.tool === "ExitPlanMode" ? "a plan to approve" : "permission for " + ev.tool}`);
       if (ev.t === "result") onTurnEnd(e.id, ev.error);
     }
