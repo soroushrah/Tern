@@ -103,10 +103,10 @@ impl Workspace {
             .when(matches!(run, Some(RunState::Ok | RunState::Fail | RunState::Stopped)), |d| d.child(chip(t).id("term-again").child(icon("play", 12., t.mu)).child("Run again").on_click(cx.listener(move |w, _, _, cx| { let x = w.terms.iter().find(|x| x.id == a4).map(|x| (x.title.clone(), x.cmd.clone())); if let Some((title, Some(cmd))) = x { w.run_in_terminal(&title, &cmd, cx); } }))));
         let body: AnyElement = match cur {
             Some(x) => { let (id, focus, bounds) = (x.id.clone(), x.surf.focus.clone(), x.surf.bounds.clone()); let f2 = focus.clone();
-                div().id("termhost").track_focus(&focus).flex_1().min_h_0().px(px(8.)).pt(px(6.)).pb(px(4.)).relative().overflow_hidden()
-                    .on_key_down(cx.listener(move |w, e: &gpui_kit::KeyDownEvent, _, cx| { if let Some(b) = cliterm::key_bytes(&e.keystroke) { if let Some(p) = w.terms.iter_mut().find(|x| x.id == id).and_then(|x| x.pty.as_mut()) { let _ = p.writer.write_all(b.as_bytes()); let _ = p.writer.flush(); } cx.stop_propagation(); } }))
+                cliterm::mouse_and_paste(div().id("termhost"), x.id.clone(), cx).track_focus(&focus).flex_1().min_h_0().px(px(8.)).pt(px(6.)).pb(px(4.)).relative().overflow_hidden()
+                    .on_key_down(cx.listener(move |w, e: &gpui_kit::KeyDownEvent, _, cx| { if let Some(b) = w.term_key(&id, &e.keystroke, cx) { if let Some(p) = w.terms.iter_mut().find(|x| x.id == id).and_then(|x| x.pty.as_mut()) { let _ = p.writer.write_all(b.as_bytes()); let _ = p.writer.flush(); } cx.stop_propagation(); } }))
                     .on_mouse_down(gpui_kit::MouseButton::Left, cx.listener(move |_, _, window, cx| window.focus(&f2, cx)))
-                    .child(cliterm::measure(bounds)).child(cliterm::grid(t, &x.surf.parser, x.pty.is_some())).into_any_element() }
+                    .child(cliterm::measure(bounds)).child(cliterm::grid(t, &x.surf.parser, x.pty.is_some(), x.surf.sel)).into_any_element() }
             None => div().flex_1().into_any_element(),
         };
         island(t).size_full().child(head).child(body).into_any_element()

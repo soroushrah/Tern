@@ -42,8 +42,8 @@ impl Workspace {
             "SearchEverywhere" => self.open_overlay("search", window, cx), "GotoFile" => self.open_overlay("files", window, cx), "GotoClass" => self.open_overlay("classes", window, cx),
             "RecentFiles" => { self.open_overlay("search", window, cx); if let Some(o) = self.overlay.as_mut() { o.tab = "recent".into(); } }
             "GotoAction" => self.open_overlay("actions", window, cx), "GotoSymbol" => self.open_overlay("symbols", window, cx),
-            "FindInPath" => { let sel = self.active_editor().map(|(_, st)| st.read(cx).selected_value().to_string()).filter(|s| !s.is_empty() && s.len() < 80 && !s.contains('\n'));
-                self.open_overlay("text", window, cx); if let (Some(s), Some(i)) = (sel, self.overlay.as_ref().and_then(|o| o.input.clone())) { i.update(cx, |st, cx| st.set_value(s, window, cx)); } }
+            "FindInPath" => { let scope = if self.tree_focus.is_focused(window) { self.project().and_then(|p| p.sel_dir.clone()) } else { None }; let sel = self.active_editor().map(|(_, st)| st.read(cx).selected_value().to_string()).filter(|s| !s.is_empty() && s.len() < 80 && !s.contains('\n'));
+                self.open_overlay("text", window, cx); if let Some(o) = self.overlay.as_mut() { o.scope = scope; } if let (Some(s), Some(i)) = (sel, self.overlay.as_ref().and_then(|o| o.input.clone())) { i.update(cx, |st, cx| st.set_value(s, window, cx)); } }
             "SaveAll" => self.save_active(cx),
             "CloseContent" => { if let Some(a) = p.as_ref().and_then(|p| p.active.clone()) { self.close_tab(&a, cx); } }
             "PreviousTab" | "NextTab" => if let Some(p) = p { if p.tabs.len() > 1 { let i = p.tabs.iter().position(|t| Some(&t.path) == p.active.as_ref()).unwrap_or(0) as isize; let n = p.tabs.len() as isize; let j = ((i + if id == "NextTab" { 1 } else { -1 }) % n + n) % n; let f = p.tabs[j as usize].path.clone(); self.open_file(&f, window, cx); } },
@@ -89,8 +89,9 @@ impl Workspace {
         self.show_claude = true; let _ = window;
     }
     /// Reformat Code (⌘⌥L): the project's formatter (Pint, Prettier, ruff/black, rustfmt), set up the first time.
-    pub fn reformat(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        let Some((path, _)) = self.active_editor() else { return }; let Some(root) = self.project().map(|p| p.root.clone()) else { return };
+    pub fn reformat(&mut self, _window: &mut Window, cx: &mut Context<Self>) { if let Some((path, _)) = self.active_editor() { self.reformat_path(path, cx); } }
+    pub fn reformat_path(&mut self, path: String, cx: &mut Context<Self>) {
+        let Some(root) = self.project().map(|p| p.root.clone()) else { return };
         let _ = self.editors.save(&path, cx);
         if crate::core::files::formatters::formatter_for(std::path::Path::new(&root), std::path::Path::new(&path)).is_none() { self.flash("Setting up the formatter (first time only)…", cx); }
         let (p2, r2) = (path.clone(), root.clone());

@@ -40,7 +40,7 @@ pub struct Project {
     #[serde(default)] pub terms: Vec<TermTab>, #[serde(rename = "activeTerm", default)] pub active_term: Option<String>,
     #[serde(default = "split1")] pub split: String, #[serde(default)] pub panes: Vec<String>,
     #[serde(rename = "lastActive", default)] pub last_active: u64,
-    #[serde(skip)] pub git: HashMap<String, String>, #[serde(skip)] pub branch: Option<String>, #[serde(skip)] pub touched: Vec<String>,
+    #[serde(skip)] pub git: HashMap<String, String>, #[serde(skip)] pub branch: Option<String>, #[serde(skip)] pub touched: Vec<String>, #[serde(skip)] pub sel_dir: Option<String>,
 }
 fn split1() -> String { "1".into() }
 

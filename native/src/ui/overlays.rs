@@ -20,7 +20,7 @@ pub fn bind_keys(cx: &mut gpui_kit::App) {
     ]);
 }
 
-pub struct Overlay { pub kind: String, pub input: Option<Entity<InputState>>, pub tab: String, pub sel: usize, pub files: Vec<String>, pub syms: Vec<Value>, pub hits: Vec<Value>, pub loading: bool, pub include: bool, pub tasks: Vec<(String, String, String)>, pub focus: gpui_kit::FocusHandle, pub fixed: bool, pub _subs: Vec<Subscription> }
+pub struct Overlay { pub kind: String, pub input: Option<Entity<InputState>>, pub tab: String, pub sel: usize, pub files: Vec<String>, pub syms: Vec<Value>, pub hits: Vec<Value>, pub loading: bool, pub include: bool, pub tasks: Vec<(String, String, String)>, pub focus: gpui_kit::FocusHandle, pub fixed: bool, pub scope: Option<String>, pub _subs: Vec<Subscription> }
 
 const TABS: [(&str, &str); 7] = [("all", "All"), ("classes", "Classes"), ("files", "Files"), ("symbols", "Symbols"), ("actions", "Actions"), ("text", "Text"), ("recent", "Recent")];
 const CLASS_KINDS: [&str; 7] = ["class", "interface", "trait", "enum", "struct", "type", "mod"];
@@ -62,7 +62,7 @@ impl Workspace {
         }
         let focus = cx.focus_handle(); if input.is_none() { window.focus(&focus, cx); }
         let tasks = if kind == "run" { detect_tasks(&root) } else { vec![] };
-        self.overlay = Some(Overlay { kind: kind.to_string(), input, tab: tab.to_string(), sel: if kind == "switcher" { self.saved.projects.iter().position(|p| Some(&p.id) == self.saved.active_id.as_ref()).unwrap_or(0) } else { 0 }, files: vec![], syms: vec![], hits: vec![], loading: kind == "search", include: false, tasks, focus, fixed: false, _subs: subs });
+        self.overlay = Some(Overlay { kind: kind.to_string(), input, tab: tab.to_string(), sel: if kind == "switcher" { self.saved.projects.iter().position(|p| Some(&p.id) == self.saved.active_id.as_ref()).unwrap_or(0) } else { 0 }, files: vec![], syms: vec![], hits: vec![], loading: kind == "search", include: false, tasks, focus, fixed: false, scope: None, _subs: subs });
         if kind == "search" { self.index_project(cx); }
         cx.notify();
     }
@@ -80,8 +80,8 @@ impl Workspace {
     }
     fn search_text_later(&mut self, cx: &mut Context<Self>) {
         let Some(o) = self.overlay.as_ref() else { return }; if o.tab != "text" || o.fixed { return }
-        let q = o.input.as_ref().map(|i| i.read(cx).value().to_string()).unwrap_or_default(); let inc = o.include;
-        let Some(root) = self.project().map(|p| p.root.clone()) else { return };
+        let q = o.input.as_ref().map(|i| i.read(cx).value().to_string()).unwrap_or_default(); let inc = o.include || o.scope.is_some();
+        let Some(root) = o.scope.clone().or_else(|| self.project().map(|p| p.root.clone())) else { return };
         cx.spawn(async move |w, cx| {
             cx.background_executor().timer(std::time::Duration::from_millis(200)).await;
             let still = w.read_with(cx, |w, cx| w.overlay.as_ref().and_then(|o| o.input.as_ref()).map(|i| i.read(cx).value().to_string()) == Some(q.clone())).unwrap_or(false);
@@ -239,7 +239,9 @@ impl Workspace {
                 .on_click(cx.listener(move |w, _, window, cx| w.run_item(it2.clone(), window, cx))) }).collect::<Vec<_>>();
         let empty = rows.is_empty();
         div().w(px(760.)).max_h(px(620.)).bg(t.modal).border_1().border_color(t.bd2).rounded(px(16.)).shadow_lg().flex().flex_col().overflow_hidden()
-            .child(div().h(px(52.)).flex().items_center().gap(px(10.)).px(px(16.)).border_b_1().border_color(t.bd).child(icon("search", 18., t.blue)).child(div().flex_1().child(Input::new(&inp).appearance(false))))
+            .child(div().h(px(52.)).flex().items_center().gap(px(10.)).px(px(16.)).border_b_1().border_color(t.bd).child(icon("search", 18., t.blue))
+                .when_some(self.overlay.as_ref().and_then(|o| o.scope.clone()), |d, sc| { let root = self.project().map(|p| p.root.clone()).unwrap_or_default(); d.child(div().id("scopechip").flex().items_center().gap(px(5.)).px(px(8.)).h(px(24.)).rounded(px(7.)).bg(t.chip).text_size(px(12.5)).text_color(t.mu).child(icon("folder", 12., t.mu)).child(sc.strip_prefix(&format!("{root}/")).unwrap_or(&sc).to_string()).child(icon("x", 11., t.mu)).on_click(cx.listener(|w, _, _, cx| { if let Some(o) = w.overlay.as_mut() { o.scope = None; } w.search_text_later(cx); cx.notify(); }))) })
+                .child(div().flex_1().child(Input::new(&inp).appearance(false))))
             .child(div().flex().gap(px(4.)).px(px(10.)).py(px(6.)).border_b_1().border_color(t.bd).children(tabs))
             .child(div().id("sr-list").flex_1().min_h(px(60.)).overflow_y_scroll().p(px(8.)).flex().flex_col().gap(px(2.)).children(rows)
                 .when(empty, |d| d.child(div().p(px(14.)).text_color(t.mu).child(if tab == "text" && q.chars().count() < 2 { "Type at least 2 characters" } else { "No results" }))))

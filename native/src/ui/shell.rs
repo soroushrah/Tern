@@ -54,6 +54,7 @@ pub struct Workspace {
     pub rename_at: Option<(String, u32, u32)>,
     pub param_info: Option<String>,
     pub nav: Vec<(String, usize)>, pub nav_idx: usize,
+    pub tree_focus: gpui_kit::FocusHandle,
 }
 
 impl Workspace {
@@ -116,7 +117,7 @@ impl Workspace {
         let mut w = Workspace { saved, show_claude, show_term: false, center: Center::Editor, toast: None, tree: TreeState::default(), editors: Editors::default(),
             engines: std::sync::Arc::new(crate::core::engine::Engines::default()), tx, chat: Default::default(), panes_ui: Default::default(), mode_gen: Default::default(), window_active: true,
             slash_cache: Default::default(), review: None, review_ui: None, review_nonce: 0, confirm_bypass: false, confirm_bypass_for: None, cli_surfaces: Default::default(), focus_later: None,
-            terms: vec![], active_term: None, term_tx, reload_pending: false, overlay: None, retheme: false, last_shift: 0, resizing: None, lsp: Default::default(), lsp_tx, lsp_status: Default::default(), lsp_diag: Default::default(), keymap: vec![], keymap_source: String::new(), sel_stack: Default::default(), rename_at: None, param_info: None, nav: vec![], nav_idx: 0 };
+            terms: vec![], active_term: None, term_tx, reload_pending: false, overlay: None, retheme: false, last_shift: 0, resizing: None, lsp: Default::default(), lsp_tx, lsp_status: Default::default(), lsp_diag: Default::default(), keymap: vec![], keymap_source: String::new(), sel_stack: Default::default(), rename_at: None, param_info: None, nav: vec![], nav_idx: 0, tree_focus: cx.focus_handle() };
         let (km, src) = crate::core::keymap::load(); w.keymap = km; w.keymap_source = src;
         w.lsp.off.store(std::env::var("TERN_NO_ENGINE").is_ok(), std::sync::atomic::Ordering::Relaxed);
         w.refresh_project();
@@ -177,11 +178,16 @@ impl Workspace {
     }
     pub fn schedule_save_pub(&mut self, path: String, cx: &mut Context<Self>) { self.schedule_save(path, cx) }
     fn schedule_save(&mut self, path: String, cx: &mut Context<Self>) {
-        cx.spawn(async move |w, cx| { cx.background_executor().timer(std::time::Duration::from_millis(900)).await; let _ = w.update(cx, |w, cx| { if w.editors.is_dirty(&path, cx) { let _ = w.editors.save(&path, cx); w.refresh_git(); cx.notify(); } }); }).detach();
+        cx.spawn(async move |w, cx| { cx.background_executor().timer(std::time::Duration::from_millis(900)).await; let _ = w.update(cx, |w, cx| { if w.editors.is_dirty(&path, cx) { let _ = w.editors.save(&path, cx); w.saved_file(&path, false, cx); w.refresh_git(); cx.notify(); } }); }).detach();
     }
     pub fn save_active(&mut self, cx: &mut Context<Self>) {
         let Some(path) = self.project().and_then(|p| p.active.clone()) else { return };
-        match self.editors.save(&path, cx) { Ok(()) => { self.refresh_git(); self.flash("Saved", cx); } Err(e) => self.flash(&e, cx) }
+        match self.editors.save(&path, cx) { Ok(()) => { self.saved_file(&path, true, cx); self.refresh_git(); self.flash("Saved", cx); } Err(e) => self.flash(&e, cx) }
+    }
+    /// After a file is written: tell its language server, and reformat it when "Reformat on save" is on (an explicit ⌘S).
+    pub fn saved_file(&mut self, path: &str, explicit: bool, cx: &mut Context<Self>) {
+        if let (Some(root), Some(info)) = (self.project().map(|p| p.root.clone()), crate::core::lsp::lang_info(path)) { if let Some(s) = self.lsp.servers.lock().unwrap().get(&format!("{root}::{}", info.group)) { s.saved(path); } }
+        if explicit && self.saved.settings.format_on_save { self.reformat_path(path.to_string(), cx); }
     }
     pub fn refresh_git(&mut self) {
         let Some(root) = self.project().map(|p| p.root.clone()) else { return };
@@ -279,15 +285,16 @@ impl Workspace {
         let header = div().h(px(44.)).flex_none().flex().items_center().gap(px(8.)).px(px(14.)).border_b_1().border_color(t.bd).font_weight(FontWeight::SEMIBOLD)
             .child(div().size(px(8.)).rounded(px(4.)).bg(hex(&p.color))).child(p.name.clone()).child(div().flex_1())
             .when_some(p.branch.clone(), |d, b| d.child(div().flex().items_center().gap(px(5.)).text_size(px(13.)).font_weight(FontWeight::MEDIUM).text_color(t.mu).child(icon("branch", 12., t.mu)).child(b)));
-        let active = p.active.clone(); let git = p.git.clone(); let touched = p.touched.clone(); let tt = *t;
+        let active = p.active.clone(); let git = p.git.clone(); let touched = p.touched.clone(); let tt = *t; let seld = p.sel_dir.clone();
         let body = gpui_kit::uniform_list("tree", rows.len(), cx.processor(move |w: &mut Workspace, range: std::ops::Range<usize>, _window, cx| {
             let rows = { let p = w.project().cloned(); p.map(|p| tree::rows(&w.tree, &p.root, &p.expanded)).unwrap_or_default() };
             range.filter_map(|i| rows.get(i).map(|r| {
                 let path = r.path.clone(); let is_dir = r.is_dir;
-                tree::row(&tt, r, active.as_deref() == Some(r.path.as_str()), &git, touched.contains(&r.path))
-                    .on_click(cx.listener(move |w, _, window, cx| { if is_dir { w.toggle_dir(&path); cx.notify(); } else { w.open_file(&path, window, cx); } }))
+                tree::row(&tt, r, active.as_deref() == Some(r.path.as_str()), seld.as_deref() == Some(r.path.as_str()), &git, touched.contains(&r.path))
+                    .on_click(cx.listener(move |w, _, window, cx| { let f = w.tree_focus.clone(); window.focus(&f, cx); if let Some(p) = w.project_mut() { p.sel_dir = is_dir.then(|| path.clone()); } if is_dir { w.toggle_dir(&path); cx.notify(); } else { w.open_file(&path, window, cx); } }))
             })).collect::<Vec<_>>()
-        })).flex_1().py(px(8.));
+        })).track_scroll(&self.tree.scroll).flex_1().py(px(8.));
+        let body = div().id("treebody").track_focus(&self.tree_focus).flex_1().min_h_0().flex().flex_col().child(body);
         island(t).w(px(self.saved.layout.tree)).flex_none().child(header).child(body).into_any_element()
     }
 
@@ -346,7 +353,7 @@ pub fn add_project(s: &mut Saved, root: &str) {
     let id = store::uid();
     let name = std::path::Path::new(&root).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or(root.clone());
     let color = store::COLORS[s.projects.len() % store::COLORS.len()].to_string();
-    s.projects.push(Project { id: id.clone(), name, root, color, tabs: vec![], active: None, expanded: Default::default(), sessions: vec![], active_session: None, terms: vec![], active_term: None, split: "1".into(), panes: vec![], last_active: 0, git: Default::default(), branch: None, touched: vec![] });
+    s.projects.push(Project { id: id.clone(), name, root, color, tabs: vec![], active: None, expanded: Default::default(), sessions: vec![], active_session: None, terms: vec![], active_term: None, split: "1".into(), panes: vec![], last_active: 0, git: Default::default(), branch: None, touched: vec![], sel_dir: None });
     s.active_id = Some(id);
 }
 

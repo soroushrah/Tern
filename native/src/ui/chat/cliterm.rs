@@ -14,9 +14,9 @@ pub const FONT_SIZE: f32 = 13.0;
 pub const LINE_H: f32 = 18.0;
 
 /// One terminal surface: its grid, focus and last measured size.
-pub struct TermSurface { pub parser: vt100::Parser, pub focus: FocusHandle, pub bounds: Rc<Cell<Option<Bounds<Pixels>>>>, pub size: (u16, u16) }
+pub struct TermSurface { pub parser: vt100::Parser, pub focus: FocusHandle, pub bounds: Rc<Cell<Option<Bounds<Pixels>>>>, pub size: (u16, u16), pub sel: Option<((u16, u16), (u16, u16))>, pub selecting: bool }
 impl TermSurface {
-    pub fn new(cx: &mut gpui_kit::App) -> Self { TermSurface { parser: vt100::Parser::new(30, 100, 5000), focus: cx.focus_handle(), bounds: Rc::new(Cell::new(None)), size: (30, 100) } }
+    pub fn new(cx: &mut gpui_kit::App) -> Self { TermSurface { parser: vt100::Parser::new(30, 100, 5000), focus: cx.focus_handle(), bounds: Rc::new(Cell::new(None)), size: (30, 100), sel: None, selecting: false } }
 }
 
 fn ansi(t: &Theme, c: vt100::Color, fg: bool) -> Option<Hsla> {
@@ -32,8 +32,8 @@ fn ansi(t: &Theme, c: vt100::Color, fg: bool) -> Option<Hsla> {
 }
 
 /// The grid as lines of styled text, with the cursor.
-pub fn grid(t: &Theme, p: &vt100::Parser, show_cursor: bool) -> AnyElement {
-    let sc = p.screen(); let (rows, cols) = sc.size(); let (cr, cc) = sc.cursor_position();
+pub fn grid(t: &Theme, p: &vt100::Parser, show_cursor: bool, sel: Option<((u16, u16), (u16, u16))>) -> AnyElement {
+    let sc = p.screen(); let sel = sel.map(|(a, b)| if a <= b { (a, b) } else { (b, a) }); let (rows, cols) = sc.size(); let (cr, cc) = sc.cursor_position();
     let mono = font(MONO); let mut bold = font(MONO); bold.weight = gpui_kit::FontWeight::BOLD;
     let lines = (0..rows).map(|r| {
         let mut text = String::new(); let mut runs: Vec<TextRun> = vec![];
@@ -41,7 +41,8 @@ pub fn grid(t: &Theme, p: &vt100::Parser, show_cursor: bool) -> AnyElement {
             let cell = sc.cell(r, c);
             let (s, mut fg, mut bg, b) = match cell { Some(x) => { if x.is_wide_continuation() { continue } let s = x.contents(); (if s.is_empty() { " ".to_string() } else { s.to_string() }, ansi(t, x.fgcolor(), true).unwrap_or(t.tx), ansi(t, x.bgcolor(), false), x.bold()) } None => (" ".into(), t.tx, None, false) };
             if cell.is_some_and(|x| x.inverse()) { let f2 = bg.unwrap_or(t.island); bg = Some(fg); fg = f2; }
-            if show_cursor && r == cr && c == cc && !sc.hide_cursor() { bg = Some(t.clay); fg = t.on_clay; }
+            if show_cursor && sc.scrollback() == 0 && r == cr && c == cc && !sc.hide_cursor() { bg = Some(t.clay); fg = t.on_clay; }
+            if let Some((a, b)) = sel { if (r, c) >= a && (r, c) <= b { bg = Some(t.sel); } }
             let len = s.len(); text.push_str(&s);
             match runs.last_mut() { Some(l) if l.color == fg && l.background_color == bg && (l.font.weight == gpui_kit::FontWeight::BOLD) == b => l.len += len,
                 _ => runs.push(TextRun { len, font: if b { bold.clone() } else { mono.clone() }, color: fg, background_color: bg, underline: None, strikethrough: None }) }
@@ -75,6 +76,36 @@ pub fn fit(surf: &mut TermSurface, window: &mut Window) -> Option<(u16, u16)> {
     if (rows, cols) != surf.size { surf.size = (rows, cols); surf.parser.set_size(rows, cols); return Some((rows, cols)) }
     None
 }
+/// The cell under a window point (row, col).
+pub fn cell_at(surf: &TermSurface, pos: gpui_kit::Point<Pixels>, window: &mut Window) -> Option<(u16, u16)> {
+    let b = surf.bounds.get()?;
+    let fid = window.text_system().resolve_font(&font(MONO));
+    let cw = window.text_system().advance(fid, px(FONT_SIZE), 'm').map(|s| f32::from(s.width)).unwrap_or(7.8);
+    let lh = LINE_H * crate::ui::kit::zoom();
+    let x = (f32::from(pos.x) - f32::from(b.origin.x)).max(0.); let y = (f32::from(pos.y) - f32::from(b.origin.y)).max(0.);
+    Some(((y / lh) as u16, (x / cw) as u16))
+}
+/// The selected text, line by line.
+pub fn selected_text(p: &vt100::Parser, sel: ((u16, u16), (u16, u16))) -> String {
+    let (a, b) = if sel.0 <= sel.1 { sel } else { (sel.1, sel.0) };
+    p.screen().contents_between(a.0, a.1, b.0, b.1 + 1)
+}
+/// Mouse and keyboard on a terminal surface: wheel scrolls back, drag selects (copied when copy-on-select is on),
+/// ⌘C copies, ⌘V pastes. `parser_of` finds the grid, `write` sends bytes to the process.
+pub fn mouse_and_paste<E: gpui_kit::InteractiveElement + gpui_kit::StatefulInteractiveElement>(el: E, key: String, cx: &mut Context<Workspace>) -> E {
+    let (k1, k2, k3, k4) = (key.clone(), key.clone(), key.clone(), key.clone());
+    el.on_scroll_wheel(cx.listener(move |w, e: &gpui_kit::ScrollWheelEvent, window, cx| {
+            let lines = match e.delta { gpui_kit::ScrollDelta::Lines(p) => p.y * 3., gpui_kit::ScrollDelta::Pixels(p) => f32::from(p.y) / (LINE_H * crate::ui::kit::zoom()) };
+            if let Some(p) = w.term_parser(&k1) { let cur = p.screen().scrollback() as f32; p.set_scrollback((cur + lines).max(0.) as usize); } let _ = window; cx.notify(); }))
+        .on_mouse_down(gpui_kit::MouseButton::Left, cx.listener(move |w, e: &gpui_kit::MouseDownEvent, window, cx| { let at = w.term_surface(&k2).and_then(|s| cell_at(s, e.position, window)); if let (Some(s), Some(c)) = (w.term_surface(&k2), at) { s.sel = Some((c, c)); s.selecting = true; } cx.notify(); }))
+        .on_mouse_move(cx.listener(move |w, e: &gpui_kit::MouseMoveEvent, window, cx| { if e.pressed_button != Some(gpui_kit::MouseButton::Left) { return } let at = w.term_surface(&k3).filter(|s| s.selecting).and_then(|s| cell_at(s, e.position, window)); if let (Some(s), Some(c)) = (w.term_surface(&k3), at) { if let Some(sel) = s.sel.as_mut() { sel.1 = c; } cx.notify(); } }))
+        .on_mouse_up(gpui_kit::MouseButton::Left, cx.listener(move |w, _, _, cx| {
+            let copy = w.saved.settings.copy_on_select;
+            let text = { let Some(s) = w.term_surface(&k4) else { return }; s.selecting = false; match s.sel { Some((a, b)) if a != b => Some((a, b)), _ => { s.sel = None; None } } };
+            if let (Some(sel), true) = (text, copy) { if let Some(p) = w.term_parser(&k4) { let t = selected_text(p, sel); if !t.trim().is_empty() { cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(t)); w.flash("Copied", cx); } } }
+            cx.notify(); }))
+}
+
 pub fn measure(bounds: Rc<Cell<Option<Bounds<Pixels>>>>) -> impl IntoElement {
     gpui_kit::canvas(move |b, _, _| { bounds.set(Some(b)); }, |_, _, _, _| {}).absolute().inset_0()
 }
@@ -94,7 +125,8 @@ impl Workspace {
         let surf = &self.cli_surfaces[&sid];
         let why = if s.cli_term.as_deref() == Some("auto") { Some(s.cli_why.clone().unwrap_or_default()) } else { None };
         let src = self.chat.screens.get(&sid);
-        let body = match src { Some(p) => grid(t, p, true), None => div().text_color(t.fa).child("Starting the CLI…").into_any_element() };
+        let csel = self.cli_surfaces.get(&sid).and_then(|x| x.sel);
+        let body = match src { Some(p) => grid(t, p, true, csel), None => div().text_color(t.fa).child("Starting the CLI…").into_any_element() };
         let (s1, s2, s3) = (sid.clone(), sid.clone(), sid.clone());
         let focus = surf.focus.clone(); let bounds = surf.bounds.clone();
         div().absolute().inset_0().bg(t.island).flex().flex_col()
@@ -104,11 +136,26 @@ impl Workspace {
                 .child(div().text_color(t.fa).overflow_hidden().whitespace_nowrap().text_ellipsis().child(match why { Some(w) => format!("{} — answer here; this closes by itself when Claude goes on", if w.is_empty() { "It is asking something the chat cannot show".to_string() } else { w }), None => "the real CLI behind this chat".into() }))
                 .child(div().flex_1())
                 .child(iconbtn(t).id("cli-x").hover(|s| s.bg(t.hover)).child(icon("x", 14., t.mu)).on_click(cx.listener(move |w, _, _, cx| { w.close_cli(&s2, cx); }))))
-            .child(div().id(SharedString::from(format!("cliterm-{sid}"))).track_focus(&focus).flex_1().min_h_0().px(px(8.)).pt(px(2.)).pb(px(6.)).relative().overflow_hidden()
-                .on_key_down(cx.listener(move |w, e: &gpui_kit::KeyDownEvent, _, cx| { if let Some(b) = key_bytes(&e.keystroke) { let _ = w.engines.keys(&s3, &b); cx.stop_propagation(); } }))
+            .child(mouse_and_paste(div().id(SharedString::from(format!("cliterm-{sid}"))), format!("cli:{sid}"), cx).track_focus(&focus).flex_1().min_h_0().px(px(8.)).pt(px(2.)).pb(px(6.)).relative().overflow_hidden()
+                .on_key_down(cx.listener(move |w, e: &gpui_kit::KeyDownEvent, _, cx| { if let Some(b) = w.term_key(&format!("cli:{s3}"), &e.keystroke, cx) { let _ = w.engines.keys(&s3, &b); cx.stop_propagation(); } }))
                 .on_mouse_down(gpui_kit::MouseButton::Left, cx.listener(move |_, _, window, cx| { window.focus(&focus, cx); }))
                 .child(measure(bounds)).child(body))
             .into_any_element()
+    }
+    pub fn term_surface(&mut self, key: &str) -> Option<&mut TermSurface> {
+        match key.strip_prefix("cli:") { Some(sid) => self.cli_surfaces.get_mut(sid), None => self.terms.iter_mut().find(|t| t.id == key).map(|t| &mut t.surf) }
+    }
+    pub fn term_parser(&mut self, key: &str) -> Option<&mut vt100::Parser> {
+        match key.strip_prefix("cli:") { Some(sid) => self.chat.screens.get_mut(sid), None => self.terms.iter_mut().find(|t| t.id == key).map(|t| &mut t.surf.parser) }
+    }
+    /// Bytes for a key in a terminal; ⌘C copies the selection, ⌘V pastes (bracketed when the program asked).
+    pub fn term_key(&mut self, key: &str, k: &Keystroke, cx: &mut Context<Self>) -> Option<String> {
+        if k.modifiers.platform && k.key == "c" { let sel = self.term_surface(key).and_then(|s| s.sel); if let (Some(sel), Some(p)) = (sel, self.term_parser(key)) { let t = selected_text(p, sel); cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(t)); } return None }
+        if k.modifiers.platform && k.key == "v" { let t = cx.read_from_clipboard().and_then(|c| c.text()).unwrap_or_default(); if t.is_empty() { return None } let br = self.term_parser(key).is_some_and(|p| p.screen().bracketed_paste()); return Some(if br { format!("\x1b[200~{t}\x1b[201~") } else { t }) }
+        let b = key_bytes(k)?;
+        if let Some(s) = self.term_surface(key) { s.sel = None; }
+        if let Some(p) = self.term_parser(key) { p.set_scrollback(0); }
+        Some(b)
     }
     pub fn close_cli(&mut self, sid: &str, cx: &mut Context<Self>) {
         self.cli_surfaces.remove(sid); self.show_cli_term(sid, false, cx);
@@ -117,3 +164,17 @@ impl Workspace {
     }
 }
 #[allow(dead_code)] fn _u(_: SharedString) {}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_selection_copies_the_text_across_lines_and_scrollback_moves_the_view() {
+        let mut p = vt100::Parser::new(4, 20, 100);
+        p.process(b"first line\r\nsecond line\r\nthird\r\nfourth\r\nfifth\r\nsixth");
+        assert_eq!(super::selected_text(&p, ((0, 0), (1, 5))), "third\nfourth");
+        assert_eq!(super::selected_text(&p, ((1, 5), (0, 0))), "third\nfourth", "dragging upwards selects the same");
+        p.set_scrollback(2);
+        let t = super::selected_text(&p, ((0, 0), (0, 10)));
+        assert!(t.starts_with("first line"), "scrolled back: {t:?}");
+    }
+}
