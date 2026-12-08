@@ -97,7 +97,7 @@ fn slim(msgs: &[Msg]) -> Vec<Msg> {
 pub fn slim_saved(s: &store::Saved) -> store::Saved {
     let mut s = s.clone();
     for p in &mut s.projects { for x in &mut p.sessions {
-        x.queue.clear(); x.restart = false; x.convo.suggestion = None; x.convo.thinking_tokens = None; x.convo.compacting = false;
+        x.queue.clear(); x.restart = false; x.convo.suggestion = None; x.convo.thinking_tokens = None; x.convo.compacting = false; x.convo.compact_t0 = None; x.convo.retry = None;
         if matches!(x.convo.status, Status::Working | Status::Waiting) { x.convo.status = Status::Idle; }
         let n = x.convo.msgs.len(); x.convo.msgs = slim(&x.convo.msgs[n.saturating_sub(200)..]);
     } }
@@ -245,6 +245,8 @@ impl Workspace {
             s.convo.status = Status::Working; s.convo.suggestion = None;
             if s.convo.msgs.is_empty() && s.wt.is_none() { s.title = text.chars().take(32).collect(); }
             s.convo.msgs.push(Msg::User { text: text.clone(), images: images.clone() });
+            // /compact: say so at once (Claude Code reports the compaction only once it has begun)
+            if text.trim() == "/compact" || text.trim().starts_with("/compact ") { s.convo.compacting = true; s.convo.compact_t0 = Some(claude::now_ms()); }
         }
         cx.notify();
         let label = format!("before: {}", text.chars().take(50).collect::<String>());

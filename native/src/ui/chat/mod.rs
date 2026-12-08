@@ -907,7 +907,25 @@ fn activity_line(t: &Theme, s: &Session) -> AnyElement {
     let base = || div().flex().items_center().gap(px(8.)).text_size(px(13.)).text_color(t.mu).flex_wrap();
     let last = s.convo.msgs.iter().rev().find(|m| !matches!(m, Msg::Turn { .. }));
     if s.convo.status == Status::Waiting { return base().child("⏸ Waiting for your answer above").into_any_element() }
-    if s.convo.compacting { return base().child(spin(13., t.clay)).child("Compacting the conversation…").into_any_element() }
+    if s.convo.compacting {
+        return base().child(spin(13., t.clay)).child(div().text_color(t.tx).child("Compacting the conversation…"))
+            .child(div().text_color(t.fa).child("Claude is summarizing the conversation so far to free up context · this can take a minute"))
+            .child(rows::elapsed(t, s.convo.compact_t0)).into_any_element()
+    }
+    if let Some((r, t0)) = &s.convo.retry {
+        let why = match (r.status, r.kind.as_deref()) {
+            (Some(529), _) | (_, Some("overloaded" | "overloaded_error")) => "Anthropic's servers are overloaded".to_string(),
+            (Some(429), _) | (_, Some("rate_limit" | "rate_limit_error")) => "rate limited".to_string(),
+            (Some(c), _) if c >= 500 => format!("server error {c}"),
+            (Some(c), _) => format!("error {c}"),
+            (None, Some(k)) => k.replace('_', " "),
+            (None, None) => "connection problem".to_string(),
+        };
+        let tries = match r.max { Some(m) => format!("attempt {} of {m}", r.attempt), None => format!("attempt {}", r.attempt + 1) };
+        return base().child(spin(13., t.amber)).child(div().text_color(t.tx).child("Retrying"))
+            .child(div().text_color(t.fa).child(format!("{why} · {tries}")))
+            .child(rows::elapsed(t, Some(*t0))).into_any_element()
+    }
     if matches!(last, Some(Msg::Text { streaming: true, .. })) { return div().into_any_element() }
     if let Some(r) = running_tool(&s.convo.msgs, false) {
         let verb = match r.name.as_str() { "Bash" => "Running", "Read" => "Reading", "Write" | "Edit" => "Writing", _ => "Using" };

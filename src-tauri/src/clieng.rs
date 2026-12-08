@@ -194,6 +194,8 @@ pub struct Translator {
     tools_seen: HashSet<String>,                // tool calls already shown (from the hook or the log)
     live: HashSet<String>,                      // main-conversation messages that streamed live through the proxy
     screen_open: bool,                          // we asked the chat to show the CLI's own screen
+    retries: u32,                               // failed main-conversation requests in a row (the CLI is retrying)
+    compacting: bool,                           // PreCompact came, compact_boundary not yet
 }
 
 pub enum Out { Stop }
@@ -269,6 +271,7 @@ impl Translator {
                 let pre = j["compactMetadata"]["preTokens"].as_u64().or_else(|| j["compact_metadata"]["pre_tokens"].as_u64());
                 self.moved_on(&mut out);
                 out.push(json!({ "type": "system", "subtype": "compact_boundary", "compact_metadata": { "pre_tokens": pre } }));
+                if std::mem::take(&mut self.compacting) { out.push(json!({ "type": "system", "subtype": "status", "status": null })); }
             }
             // a /command finished (the CLI logs its result, also when a menu is closed): back to the chat, with its result
             "system" if j["subtype"] == "local_command" => {
@@ -363,7 +366,13 @@ impl Translator {
                     out.push(self.show_screen(&why));
                 }
             }
-            "Stop" => { self.waiting.clear(); self.moved_on(&mut out); return (out, Some(Out::Stop)) }
+            // the conversation is being summarized (auto when the context is full, or /compact): it can take a minute
+            "PreCompact" => { self.compacting = true; out.push(json!({ "type": "system", "subtype": "status", "status": "compacting" })); }
+            "Stop" => {
+                self.waiting.clear(); self.moved_on(&mut out); self.retries = 0;
+                if std::mem::take(&mut self.compacting) { out.push(json!({ "type": "system", "subtype": "status", "status": null })); }
+                return (out, Some(Out::Stop))
+            }
             _ => {}
         }
         (out, None)
@@ -374,7 +383,15 @@ impl Translator {
         let mut out = vec![];
         let ev = |x: &Value| json!({"type": "stream_event", "event": x});
         match v["type"].as_str().unwrap_or("") {
-            "message_start" => { self.open_turn(&mut out); if let Some(id) = v["message"]["id"].as_str() { self.live.insert(id.to_string()); } }
+            "message_start" => {
+                self.open_turn(&mut out); if let Some(id) = v["message"]["id"].as_str() { self.live.insert(id.to_string()); }
+                if std::mem::take(&mut self.retries) > 0 { out.push(json!({ "type": "system", "subtype": "api_retry_done" })); }
+            }
+            // Anthropic answered the main conversation with an error the CLI retries (overloaded, rate limit, server error)
+            "tern_api_error" => {
+                self.retries += 1;
+                out.push(json!({ "type": "system", "subtype": "api_retry", "attempt": self.retries, "error_status": v["status"] }));
+            }
             "content_block_start" => {
                 self.open_turn(&mut out);
                 self.moved_on(&mut out);
@@ -787,6 +804,22 @@ mod tests {
         let r = &out[0];
         assert_eq!(r["type"], "control_request"); assert_eq!(r["request_id"], "42-1");
         assert_eq!(r["request"]["subtype"], "can_use_tool"); assert_eq!(r["request"]["tool_use_id"], "toolu_1"); assert_eq!(r["request"]["input"]["command"], "ls");
+    }
+
+    #[test]
+    fn compaction_and_retries_show_while_they_happen() {
+        let mut t = Translator::default(); let mut sent = vec![];
+        let (o, _) = t.hook(&json!({"hook_event_name": "PreCompact", "trigger": "auto"}), &mut sent);
+        assert_eq!(o[0]["status"], "compacting");
+        let o = t.log_line(&line(json!({"type": "system", "subtype": "compact_boundary", "compactMetadata": {"preTokens": 9000}})));
+        assert!(o.iter().any(|v| v["subtype"] == "status" && v["status"].is_null()), "compacting ends at the boundary");
+        let o = t.tap(&json!({"type": "tern_api_error", "status": 529})); assert_eq!((o[0]["subtype"].as_str(), o[0]["attempt"].as_u64(), o[0]["error_status"].as_u64()), (Some("api_retry"), Some(1), Some(529)));
+        let o = t.tap(&json!({"type": "tern_api_error", "status": 529})); assert_eq!(o[0]["attempt"], 2);
+        let o = t.tap(&json!({"type": "message_start", "message": {"id": "m1"}})); assert!(o.iter().any(|v| v["subtype"] == "api_retry_done"));
+        let o = t.tap(&json!({"type": "message_start", "message": {"id": "m2"}})); assert!(!o.iter().any(|v| v["subtype"] == "api_retry_done"));
+        t.hook(&json!({"hook_event_name": "PreCompact"}), &mut sent);
+        let (o, _) = t.hook(&json!({"hook_event_name": "Stop"}), &mut sent);
+        assert!(o.iter().any(|v| v["subtype"] == "status" && v["status"].is_null()), "a failed compaction does not stay on screen");
     }
 
     #[test]

@@ -28,6 +28,10 @@ pub struct Convo {
     #[serde(skip)] pub suggestion: Option<String>,
     #[serde(skip)] pub thinking_tokens: Option<u64>,
     #[serde(skip)] pub compacting: bool,
+    /// when the compaction started (it can take a minute: the chat shows a timer)
+    #[serde(skip)] pub compact_t0: Option<u64>,
+    /// a failed request being retried, and since when
+    #[serde(skip)] pub retry: Option<(crate::core::claude::Retry, u64)>,
     pub turns: u64,
     #[serde(skip)] pub ctx_parts: Option<CtxParts>,
 }
@@ -109,11 +113,12 @@ pub fn reduce(s: &mut Convo, ev: Ev, now: u64) {
                 if recent.iter().any(|r| r == t.trim()) { if !matches!(s.status, Status::Working | Status::Waiting) { s.status = Status::Working; } }
                 else { s.msgs.push(Msg::User { text: t, images: vec![] }); s.status = Status::Working; }
             },
-            "slash" => { if s.status == Status::Working { s.status = Status::Idle; } }
+            "slash" => { if s.status == Status::Working { s.status = Status::Idle; } s.compacting = false; s.compact_t0 = None; }
             "drop_open" => s.msgs.retain(|m| !matches!(m, Msg::Text { open: true, .. } | Msg::Thinking { open: true, .. })),
             _ => {}
         },
         Ev::Start { block, id, name } => {
+            s.retry = None; // the answer is coming: whatever failed before got through
             let m = match block {
                 Block::Text => Msg::Text { text: String::new(), streaming: true, open: true },
                 Block::Thinking => Msg::Thinking { text: String::new(), streaming: true, open: true, ms: None, t0: Some(now) },
@@ -191,8 +196,13 @@ pub fn reduce(s: &mut Convo, ev: Ev, now: u64) {
             }
         }
         Ev::ThinkingTokens { n } => s.thinking_tokens = Some(n),
-        Ev::Status { status } => s.compacting = status.as_deref() == Some("compacting"),
+        Ev::Status { status } => {
+            s.compacting = status.as_deref() == Some("compacting");
+            s.compact_t0 = if s.compacting { Some(s.compact_t0.unwrap_or(now)) } else { None };
+        }
+        Ev::Retry { retry } => s.retry = retry.map(|r| (r, s.retry.as_ref().map(|x| x.1).unwrap_or(now))),
         Ev::Compact { before } => {
+            s.compacting = false; s.compact_t0 = None;
             s.msgs.push(Msg::Notice { text: match before { Some(b) => format!("Conversation compacted (was {}k tokens)", (b as f64 / 1000.0).round() as u64), None => "Conversation compacted".into() } });
             s.ctx = None;
         }
@@ -208,7 +218,7 @@ pub fn reduce(s: &mut Convo, ev: Ev, now: u64) {
             s.usage.input += usage.input; s.usage.output += usage.output; s.usage.cache_read += usage.cache_read; s.usage.cache_write += usage.cache_write; s.usage.thinking += usage.thinking;
             if win.is_some() { s.window = win; }
             if model.is_some() { s.model = model; }
-            s.thinking_tokens = None; s.compacting = false;
+            s.thinking_tokens = None; s.compacting = false; s.compact_t0 = None; s.retry = None;
         }
         Ev::Perm { request_id, tool, input, tool_use_id, suggestions } => {
             let m = if tool == "AskUserQuestion" {
@@ -253,6 +263,27 @@ fn settle(list: &mut Vec<Msg>) {
 mod tests {
     use super::*;
     fn feed(s: &mut Convo, lines: &[&str]) { let mut t = 1000; for l in lines { for e in parse(l, "/p") { t += 10; reduce(s, e, t); } } }
+
+    #[test]
+    fn compaction_and_retries_are_shown_while_they_happen() {
+        let mut s = Convo::default();
+        feed(&mut s, &[r#"{"type":"system","subtype":"status","status":"compacting"}"#]);
+        assert!(s.compacting); let t0 = s.compact_t0.expect("timer starts");
+        feed(&mut s, &[r#"{"type":"system","subtype":"status","status":"compacting"}"#]);
+        assert_eq!(s.compact_t0, Some(t0), "a repeated status keeps the timer");
+        feed(&mut s, &[r#"{"type":"system","subtype":"compact_boundary","compact_metadata":{"pre_tokens":368844}}"#]);
+        assert!(!s.compacting && s.compact_t0.is_none());
+        assert!(matches!(s.msgs.last(), Some(Msg::Notice { text }) if text == "Conversation compacted (was 369k tokens)"));
+        // the stream engine's own retry message, and the CLI engine's (from the tap)
+        feed(&mut s, &[r#"{"type":"system","subtype":"api_retry","attempt":2,"max_retries":10,"retry_delay_ms":4000,"error_status":529,"error":"overloaded"}"#]);
+        let (r, since) = s.retry.clone().unwrap(); assert_eq!((r.attempt, r.max, r.status), (2, Some(10), Some(529)));
+        feed(&mut s, &[r#"{"type":"system","subtype":"api_retry","attempt":3,"error_status":529}"#]);
+        assert_eq!(s.retry.as_ref().map(|x| (x.0.attempt, x.1)), Some((3, since)), "the timer counts from the first failure");
+        feed(&mut s, &[r#"{"type":"stream_event","event":{"type":"content_block_start","content_block":{"type":"text"}}}"#]);
+        assert!(s.retry.is_none(), "the answer arriving ends the retry line");
+        feed(&mut s, &[r#"{"type":"system","subtype":"api_retry","attempt":1,"error_status":500}"#, r#"{"type":"system","subtype":"api_retry_done"}"#]);
+        assert!(s.retry.is_none());
+    }
 
     #[test]
     fn a_streamed_reply_then_its_message_and_the_result() {

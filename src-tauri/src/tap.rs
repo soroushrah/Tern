@@ -192,6 +192,10 @@ fn client(c: TcpStream, acc: &native_tls::TlsAcceptor, con: &native_tls::TlsConn
         let Some(rraw) = u.until(b"\r\n\r\n")? else { return Ok(()) };
         let resp = Head::parse(rraw);
         cl.s.write_all(&resp.raw)?; cl.s.flush()?;
+        // an error the CLI will retry: the chat says so instead of "waiting for the model" (only the code is read)
+        if main_stream { if let Some(code) = resp.first.split_whitespace().nth(1).and_then(|c| c.parse::<u16>().ok()) {
+            if matches!(code, 408 | 409 | 429) || code >= 500 { let _ = out.send(serde_json::json!({"type": "tern_api_error", "status": code})); }
+        } }
         // the CLI gets the bytes exactly as Anthropic sent them (often gzip); Tern reads an unpacked copy on the side
         let enc = resp.get("content-encoding").map(|v| v.trim().to_ascii_lowercase()).unwrap_or_default();
         let sse = main_stream && resp.get("content-type").is_some_and(|v| v.starts_with("text/event-stream")) && matches!(enc.as_str(), "" | "identity" | "gzip");

@@ -108,6 +108,10 @@ pub struct Window5 { pub used: f64, pub resets: u64 }
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct CtxParts { pub input: u64, pub cache_read: u64, pub cache_write: u64, pub output: u64 }
 
+/// A failed request Claude Code is retrying: shown instead of "Waiting for the model".
+#[derive(Clone, Debug, PartialEq)]
+pub struct Retry { pub attempt: u64, pub max: Option<u64>, pub status: Option<u64>, pub delay_ms: Option<u64>, pub kind: Option<String> }
+
 /// What a line means for a session (claude.ts `Ev`).
 #[derive(Clone, Debug, PartialEq)]
 pub enum Ev {
@@ -123,6 +127,8 @@ pub enum Ev {
     ThinkingTokens { n: u64 },
     Status { status: Option<String> },
     Compact { before: Option<u64> },
+    /// Anthropic answered with an error and Claude Code is retrying (None = the retry got through)
+    Retry { retry: Option<Retry> },
     Result { error: bool, interrupted: bool, text: String, cost: f64, ms: u64, turns: u64, usage: Usage, windows: HashMap<String, u64>, denials: Vec<Denial>, model: Option<String> },
     Rate { five: Option<Window5>, week: Option<Window5> },
     Perm { request_id: String, tool: String, input: Value, tool_use_id: Option<String>, suggestions: Vec<Value> },
@@ -305,6 +311,8 @@ fn parse_system(j: &Value) -> Vec<Ev> {
         "task_started" => vec![Ev::Agent { tool_use_id: s(&j["tool_use_id"]), patch: AgentPatch { task_id: j["task_id"].as_str().map(String::from), description: Some(s(&j["description"])), kind: Some(j["subagent_type"].as_str().unwrap_or("agent").into()), background: Some(j["is_backgrounded"] == true), status: Some(AgentStatus::Running), ..Default::default() } }],
         "task_progress" => vec![Ev::Agent { tool_use_id: s(&j["tool_use_id"]), patch: AgentPatch { tokens: Some(u(&j["usage"]["total_tokens"])), tools: Some(u(&j["usage"]["tool_uses"])), ms: Some(u(&j["usage"]["duration_ms"])), last: j["last_tool_name"].as_str().map(String::from), ..Default::default() } }],
         "task_notification" => vec![Ev::Agent { tool_use_id: s(&j["tool_use_id"]), patch: AgentPatch { status: Some(match j["status"].as_str() { Some("completed") => AgentStatus::Done, Some("stopped") => AgentStatus::Stopped, _ => AgentStatus::Failed }), ..Default::default() } }],
+        "api_retry" => vec![Ev::Retry { retry: Some(Retry { attempt: u(&j["attempt"]).max(1), max: j["max_retries"].as_u64(), status: j["error_status"].as_u64(), delay_ms: j["retry_delay_ms"].as_u64(), kind: j["error"].as_str().map(String::from) }) }],
+        "api_retry_done" => vec![Ev::Retry { retry: None }],
         "compact_boundary" => vec![Ev::Compact { before: j["compact_metadata"]["pre_tokens"].as_u64().filter(|x| *x > 0) }],
         "permission_denied" => vec![Ev::Notice { text: format!("Denied: {}", j["tool_name"].as_str().unwrap_or("a tool")) }],
         "commands_changed" => vec![Ev::Commands { names: j["commands"].as_array().into_iter().flatten().map(|c| s(&c["name"])).collect() }],
