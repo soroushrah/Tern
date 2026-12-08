@@ -6,7 +6,8 @@ use crate::ui::shell::{add_project, Workspace};
 use crate::ui::tree::file_badge;
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_kit::prelude::*;
-use gpui_kit::{div, px, AnyElement, Context, Entity, FontWeight, SharedString, Subscription, Window};
+use gpui_kit::{div, AnyElement, Context, Entity, FontWeight, SharedString, Subscription, Window};
+use crate::ui::kit::px;
 use serde_json::Value;
 
 gpui_kit::actions!(tern, [ToggleClaude, ToggleTerm, SearchEverywhere, Switcher, Settings, Commit, NewSession, ChatFind, CloseOverlay, OvUp, OvDown, OvEnter, OvTab, OvShiftTab, FindInFiles, ToggleTree, GotoClass, GotoFile, GotoSymbol]);
@@ -262,6 +263,7 @@ impl Workspace {
                 .child(row("Copy on select", "Claude chat & terminal, like the Claude Code CLI", seg!("cos", onoff, st.copy_on_select, |w: &mut Workspace, v: bool| w.saved.settings.copy_on_select = v).into_any_element()))
                 .child(row("Editor font size", "", seg!("fs", [(12.0f32, "12"), (13., "13"), (14., "14"), (15., "15"), (16., "16"), (18., "18")], st.font_size, |w: &mut Workspace, v: f32| w.saved.settings.font_size = v).into_any_element()))
                 .child(h3("Reading"))
+                .child(row("Interface size", "scales the whole IDE", seg!("zoom", [(0.95f32, "Small"), (1.1, "Comfortable"), (1.25, "Large"), (1.4, "Extra large")], st.ui_zoom, |w: &mut Workspace, v: f32| { w.saved.settings.ui_zoom = v; w.retheme = true; }).into_any_element()))
                 .child(row("Chat text size", "", seg!("cs", [(13.0f32, "13"), (14., "14"), (15., "15"), (16., "16"), (18., "18")], st.chat_size, |w: &mut Workspace, v: f32| { w.saved.settings.chat_size = v; for u in w.panes_ui.values_mut() { u.ui_ver += 1; } }).into_any_element()))
                 .child(h3("Claude"))
                 .child(row("Live streaming", "CLI engine: show Claude's words, thinking and commands as they are written (a local proxy reads the CLI's answer stream; nothing is changed). Restart a session to apply.", seg!("live", onoff, st.cli_live != Some(false), |w: &mut Workspace, v: bool| w.saved.settings.cli_live = Some(v)).into_any_element()))

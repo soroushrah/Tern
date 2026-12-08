@@ -3,7 +3,8 @@
 use crate::theme::{Theme, MONO, SANS};
 use gpui_component::highlighter::HighlightTheme;
 use gpui_component::{Theme as CTheme, ThemeMode};
-use gpui_kit::{px, App, Hsla, Rgba};
+use gpui_kit::{App, Hsla, Rgba};
+use crate::ui::kit::px;
 use std::sync::Arc;
 
 fn hexa(c: Hsla) -> String { let r: Rgba = c.into(); format!("#{:02x}{:02x}{:02x}{:02x}", (r.r * 255.).round() as u8, (r.g * 255.).round() as u8, (r.b * 255.).round() as u8, (r.a * 255.).round() as u8) }

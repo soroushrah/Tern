@@ -16,7 +16,8 @@ use gpui_component::input::{InputEvent, InputState, Textarea, TextareaState};
 use gpui_component::message_scroller::{MessageScroller, MessageScrollerState};
 use gpui_component::Sizable;
 use gpui_kit::prelude::*;
-use gpui_kit::{div, px, AnyElement, App, Context, ElementId, Entity, FontWeight, Hsla, SharedString, Subscription, Window};
+use gpui_kit::{div, AnyElement, App, Context, ElementId, Entity, FontWeight, Hsla, SharedString, Subscription, Window};
+use crate::ui::kit::px;
 use logic::{cwd_of, is_busy, pane_ids};
 use rows::{act, fmt_cost, fmt_k, fmt_ms, AskUi, RowCtx};
 use std::cell::RefCell;
@@ -73,6 +74,7 @@ pub struct PaneUi {
     pub ask_inputs: HashMap<String, (Vec<Entity<InputState>>, gpui_kit::FocusHandle)>,
     pub plan_fb: HashMap<String, Entity<InputState>>,
     pub chord_x: u64,
+    pub vim_normal: bool, pub vim_pending: bool,
     pub files: Option<Vec<String>>,
     pub folder_menu: bool,
     pub status_line: String, pub status_key: (u64, Status),
@@ -126,7 +128,7 @@ impl Workspace {
         });
         self.panes_ui.insert(sid.to_string(), PaneUi { input, scroller, rows: Rc::new(vec![]), fps: vec![], ui_ver: 0, seen_ver: 0, pending_text: RefCell::new(None), open: HashMap::new(), expand_all: false, focus_mode: false,
             find: None, find_only: false, find_cur: 0, agent: None, task: None, sel: 0, dismissed: false, menu_key: String::new(), hist_idx: -1, hist_draft: String::new(), imgs: vec![], improving: false, undo_text: None,
-            hide_changed: 0, show_done: false, screen: None, picker: None, ask: HashMap::new(), ask_inputs: HashMap::new(), plan_fb: HashMap::new(), chord_x: 0, files: None, folder_menu: false, status_line: String::new(), status_key: (u64::MAX, Status::Idle),
+            hide_changed: 0, show_done: false, screen: None, picker: None, ask: HashMap::new(), ask_inputs: HashMap::new(), plan_fb: HashMap::new(), chord_x: 0, vim_normal: false, vim_pending: false, files: None, folder_menu: false, status_line: String::new(), status_key: (u64::MAX, Status::Idle),
             screen_input: None, screen_data: None, placeholder: "Ask Claude…", _subs: vec![sub] });
     }
     fn ui(&mut self, sid: &str) -> Option<&mut PaneUi> { self.panes_ui.get_mut(sid) }
@@ -375,6 +377,7 @@ impl Workspace {
                 match key { "down" => { if let Some(u) = self.ui(sid) { u.sel = (sel + 1) % n; } } "up" => { if let Some(u) = self.ui(sid) { u.sel = (sel + n - 1) % n; } } "esc" => { if let Some(u) = self.ui(sid) { u.dismissed = true; } }
                     _ => { let f = fitems[sel.min(n - 1)].clone(); let t = regex::Regex::new(r"@([^\s@]*)$").unwrap().replace(&self.draft(sid), format!("@{f} ")).to_string(); self.set_text(sid, &t, window, cx); } }
             }
+            "esc" if self.saved.settings.vim_input && self.panes_ui.get(sid).is_some_and(|u| !u.vim_normal) => { if let Some(u) = self.ui(sid) { u.vim_normal = true; u.vim_pending = false; } }
             "esc" if busy => self.stop(sid, cx),
             "shifttab" => self.toggle_mode(sid, cx),
             "up" | "down" if items.is_empty() && self.panes_ui.get(sid).is_some_and(|u| u.screen.is_none() && u.agent.is_none() && u.task.is_none()) => {
@@ -408,6 +411,41 @@ impl Workspace {
         }
         if !handled { cx.propagate(); }
         cx.notify();
+    }
+    /// A small vim for the message box (vimKey): Esc → normal; h j k l w b 0 $ x dd i a A I o. True when it took the key.
+    fn vim_key(&mut self, sid: &str, k: &gpui_kit::Keystroke, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !self.saved.settings.vim_input || !self.panes_ui.get(sid).is_some_and(|u| u.vim_normal) { return false }
+        let m = &k.modifiers; if m.platform || m.control || m.alt { return false }
+        if k.key == "enter" { return false }
+        let inp = self.panes_ui[sid].input.clone();
+        let v = inp.read(cx).value().to_string(); let pos = inp.read(cx).cursor().min(v.len());
+        let ls = v[..pos].rfind('\n').map(|i| i + 1).unwrap_or(0); let le = v[pos..].find('\n').map(|i| pos + i).unwrap_or(v.len());
+        let set = |inp: &Entity<TextareaState>, n: usize, cx: &mut Context<Self>| inp.update(cx, |s, cx| s.set_selected_range(n..n, cx));
+        let ch = k.key_char.clone().unwrap_or_else(|| k.key.clone());
+        let prev = |i: usize| v[..i].chars().next_back().map(|c| i - c.len_utf8()).unwrap_or(0);
+        let next = |i: usize| v[i..].chars().next().map(|c| i + c.len_utf8()).unwrap_or(i);
+        if self.panes_ui[sid].vim_pending { if let Some(u) = self.ui(sid) { u.vim_pending = false; }
+            if ch == "d" { let b = (le + 1).min(v.len()); let nv = format!("{}{}", &v[..ls], &v[b..]); self.set_text(sid, &nv, window, cx); set(&inp, ls.min(nv.len()), cx); } return true }
+        let mut insert = |w: &mut Workspace| { if let Some(u) = w.ui(sid) { u.vim_normal = false; } };
+        match ch.as_str() {
+            "i" => insert(self),
+            "a" => { insert(self); set(&inp, next(pos).min(le), cx); }
+            "A" => { insert(self); set(&inp, le, cx); }
+            "I" => { insert(self); set(&inp, ls, cx); }
+            "o" => { let nv = format!("{}\n{}", &v[..le], &v[le..]); self.set_text(sid, &nv, window, cx); set(&inp, le + 1, cx); insert(self); }
+            "h" => set(&inp, prev(pos).max(ls), cx),
+            "l" => set(&inp, next(pos).min(le), cx),
+            "j" => { if le < v.len() { let n = le + 1; let e2 = v[n..].find('\n').map(|i| n + i).unwrap_or(v.len()); set(&inp, (n + (pos - ls)).min(e2), cx); } }
+            "k" => { if ls > 0 { let ps = v[..ls - 1].rfind('\n').map(|i| i + 1).unwrap_or(0); set(&inp, (ps + (pos - ls)).min(ls - 1), cx); } }
+            "0" => set(&inp, ls, cx),
+            "$" => set(&inp, le, cx),
+            "w" => { let rest = &v[pos..]; let n = rest.char_indices().skip_while(|(_, c)| !c.is_whitespace()).find(|(_, c)| !c.is_whitespace()).map(|(i, _)| pos + i).unwrap_or(v.len()); set(&inp, n, cx); }
+            "b" => { let before = v[..pos].trim_end(); let n = before.rfind(char::is_whitespace).map(|i| i + 1).unwrap_or(0); set(&inp, n, cx); }
+            "x" => { if pos < v.len() { let nv = format!("{}{}", &v[..pos], &v[next(pos)..]); self.set_text(sid, &nv, window, cx); set(&inp, pos.min(nv.len()), cx); } }
+            "d" => { if let Some(u) = self.ui(sid) { u.vim_pending = true; } }
+            _ => {}
+        }
+        cx.notify(); true
     }
     fn pick_command(&mut self, sid: &str, name: &str, window: &mut Window, cx: &mut Context<Self>) {
         const DIRECT: [&str; 18] = ["resume", "clear", "new", "compact", "vim", "color", "focus", "reload-plugins", "bug", "restart", "terminal", "rename", "effort", "copy", "export", "diff", "expand", "model"];
@@ -651,7 +689,7 @@ impl Workspace {
         let busy = is_busy(s); let text = self.draft(&sid);
         let ghost = s.convo.suggestion.clone().filter(|_| !busy && text.is_empty() && imgs.is_empty() && u.screen.is_none() && u.picker.is_none());
         let agents = collect_agents(&s.convo.msgs);
-        let ph: &'static str = if ghost.is_some() { "" } else if self.saved.settings.vim_input { "Ask Claude…  (Esc: normal mode)" } else { "Ask Claude…" };
+        let ph: &'static str = if ghost.is_some() { "" } else if self.saved.settings.vim_input && self.panes_ui[&sid].vim_normal { "-- NORMAL --  (i to type)" } else { "Ask Claude…" };
         if self.panes_ui[&sid].placeholder != ph { if let Some(u) = self.panes_ui.get_mut(&sid) { u.placeholder = ph; } input.update(cx, |st, cx| st.set_placeholder(ph, window, cx)); }
         let changed = p.git.len();
         let mut d = div().flex_none().flex().flex_col().gap(px(10.)).px(px(if multi { 8. } else { 12. })).pb(px(if multi { 8. } else { 12. })).relative().w_full().items_center();
@@ -758,7 +796,8 @@ impl Workspace {
             .child(if busy { div().id(SharedString::from(format!("stop-{sid}"))).relative().child(probe(format!("stop-{sid}"))).size(px(30.)).rounded(px(10.)).bg(t.clay).flex().items_center().justify_center().child(icon("stop", 14., t.on_clay)).on_click(on!(|w, s, _, cx| w.stop(s, cx))).into_any_element() }
                 else { div().id(SharedString::from(format!("send-{sid}"))).relative().child(probe(format!("send-{sid}"))).size(px(30.)).rounded(px(10.)).bg(t.clay).flex().items_center().justify_center().child(icon("up", 16., t.on_clay)).on_click(on!(|w, s, window, cx| w.submit(s, window, cx))).into_any_element() });
         let size = self.saved.settings.chat_size;
-        div().key_context("Composer").flex().flex_col().gap(px(8.)).p(px(10.)).rounded(px(14.)).bg(t.island2).border_1().border_color(if focused { t.clay.opacity(0.5) } else { t.bd2 })
+        let s_v = sid.clone();
+        div().key_context("Composer").capture_key_down(cx.listener(move |w, e: &gpui_kit::KeyDownEvent, window, cx| { if w.vim_key(&s_v, &e.keystroke, window, cx) { cx.stop_propagation(); } })).flex().flex_col().gap(px(8.)).p(px(10.)).rounded(px(14.)).bg(t.island2).border_1().border_color(if focused { t.clay.opacity(0.5) } else { t.bd2 })
             .on_action(act_key!(CEnter, "enter")).on_action(act_key!(CNewline, "newline")).on_action(act_key!(CUp, "up")).on_action(act_key!(CDown, "down")).on_action(act_key!(CTab, "tab"))
             .on_action(act_key!(CShiftTab, "shifttab")).on_action(act_key!(CEsc, "esc")).on_action(act_key!(CRight, "right")).on_action(act_key!(CExpand, "expand")).on_action(act_key!(CBg, "bg"))
             .on_action(act_key!(CImprove, "improve")).on_action(act_key!(CChordX, "chordx")).on_action(act_key!(CChordS, "chords"))

@@ -5,7 +5,8 @@ use crate::ui::kit::*;
 use crate::ui::tree::file_badge;
 use gpui_component::input::{Editor, EditorState, InputEvent};
 use gpui_kit::prelude::*;
-use gpui_kit::{div, px, AnyElement, App, Context, Entity, FontWeight, SharedString, Subscription, Window};
+use gpui_kit::{div, AnyElement, App, Context, Entity, FontWeight, SharedString, Subscription, Window};
+use crate::ui::kit::px;
 use std::collections::HashMap;
 
 /// The editor's language name for a file kind (tree-sitter grammars bundled with gpui-component).

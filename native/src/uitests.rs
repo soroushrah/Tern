@@ -15,7 +15,9 @@ pub fn state(msgs: serde_json::Value, extra: serde_json::Value) -> serde_json::V
 }
 
 pub fn open(cx: &mut TestAppContext, st: serde_json::Value) -> (AnyWindowHandle, Entity<Workspace>) {
-    let f = std::env::temp_dir().join(format!("tern-uitest-{}.json", std::process::id()));
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner()); // the state file is read while the window opens
+    let f = std::env::temp_dir().join(format!("tern-uitest-{}-{:?}.json", std::process::id(), std::thread::current().id()));
     std::fs::write(&f, st.to_string()).unwrap();
     std::env::set_var("TERN_NATIVE_STATE", &f);
     std::env::set_var("TERN_NO_ENGINE", "1"); // never reach a real Claude from UI tests
@@ -222,4 +224,21 @@ fn chips_and_split_buttons_work(cx: &mut TestAppContext) {
     assert_eq!(cx.read(|cx| crate::ui::chat::logic::pane_ids(ws.read(cx).project().unwrap()).len()), 1);
     click(cx, h, "new-session");
     assert_eq!(cx.read(|cx| ws.read(cx).project().unwrap().sessions.len()), 5);
+}
+
+#[gpui_kit::test]
+fn vim_keys_edit_the_message_box(cx: &mut TestAppContext) {
+    let mut st = state(json!([]), json!({})); st["settings"]["vimInput"] = json!(true);
+    let (h, ws) = open(cx, st);
+    frame(cx, h); focus_box(cx, h, &ws);
+    input(cx, h, "hello world");
+    press(cx, h, "escape");            // normal mode
+    press(cx, h, "0"); press(cx, h, "x"); // delete 'h'
+    assert_eq!(draft(cx, &ws), "ello world");
+    press(cx, h, "w"); press(cx, h, "i"); input(cx, h, "big "); // insert before "world"
+    assert_eq!(draft(cx, &ws), "ello big world");
+    press(cx, h, "escape"); press(cx, h, "o"); input(cx, h, "second");
+    assert_eq!(draft(cx, &ws), "ello big world\nsecond");
+    press(cx, h, "escape"); press(cx, h, "k"); press(cx, h, "d"); press(cx, h, "d");
+    assert_eq!(draft(cx, &ws), "second");
 }

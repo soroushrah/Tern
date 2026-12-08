@@ -54,8 +54,9 @@ pub struct Settings {
     #[serde(rename = "showThinking", default = "yes")] pub show_thinking: bool, #[serde(rename = "chatSize", default = "chat14")] pub chat_size: f32,
     #[serde(rename = "chatFont", default = "sans")] pub chat_font: String, #[serde(rename = "vimInput", default)] pub vim_input: bool,
     #[serde(default)] pub chrome: bool,
+    #[serde(rename = "uiZoom", default = "zoom11")] pub ui_zoom: f32,
 }
-fn yes() -> bool { true } fn warm() -> u64 { 5 } fn chat14() -> f32 { 14.0 } fn sans() -> String { "sans".into() }
+fn yes() -> bool { true } fn zoom11() -> f32 { 1.1 } fn warm() -> u64 { 5 } fn chat14() -> f32 { 14.0 } fn sans() -> String { "sans".into() }
 impl Default for Settings {
     fn default() -> Self { serde_json::from_str(r#"{"theme":"dark","fontSize":14,"claudeMode":"acceptEdits"}"#).unwrap() }
 }

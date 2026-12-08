@@ -10,7 +10,8 @@ use crate::ui::kit::*;
 use crate::ui::shell::Workspace;
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_kit::prelude::*;
-use gpui_kit::{div, px, AnyElement, Context, FontWeight, SharedString, Window};
+use gpui_kit::{div, AnyElement, Context, FontWeight, SharedString, Window};
+use crate::ui::kit::px;
 use serde_json::{json, Value};
 
 pub fn screen_for(cmd: &str) -> Option<&'static str> {

@@ -5,7 +5,8 @@ use crate::theme::{Theme, SANS};
 use crate::ui::kit::*;
 use crate::ui::{editor::{self, Editors}, tree::{self, TreeState}};
 use gpui_kit::prelude::*;
-use gpui_kit::{div, px, rgb, AnyElement, App, Context, FontWeight, Hsla, MouseButton, SharedString, Window};
+use gpui_kit::{div, rgb, AnyElement, App, Context, FontWeight, Hsla, MouseButton, SharedString, Window};
+use crate::ui::kit::px;
 
 pub fn hex(s: &str) -> Hsla { rgb(u32::from_str_radix(s.trim_start_matches('#'), 16).unwrap_or(0x7aa2ff)).into() }
 
@@ -47,6 +48,7 @@ impl Workspace {
     pub fn new(open: Option<String>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         use futures::StreamExt;
         let mut saved = store::load();
+        crate::ui::kit::set_zoom(saved.settings.ui_zoom);
         crate::ui::ctheme::apply(&if saved.settings.theme == "light" { Theme::light() } else { Theme::dark() }, cx);
         if let Some(root) = open { add_project(&mut saved, &root); }
         let (tx, mut rx) = futures::channel::mpsc::unbounded();
@@ -288,7 +290,7 @@ impl Render for Workspace {
             if !self.editors.docs.contains_key(&path) { let _ = self.editors.open(&path, window, cx, |w: &mut Workspace, p: &str, cx| { if w.saved.settings.auto_save { w.schedule_save(p.to_string(), cx); } cx.notify(); }); }
         }
         if self.reload_pending { self.reload_pending = false; self.editors.reload_clean(window, cx); }
-        if self.retheme { self.retheme = false; crate::ui::ctheme::apply(&self.theme(), cx); }
+        if self.retheme { self.retheme = false; crate::ui::kit::set_zoom(self.saved.settings.ui_zoom); crate::ui::ctheme::apply(&self.theme(), cx); for u in self.panes_ui.values_mut() { u.ui_ver += 1; } }
         if let Some(f) = self.focus_later.take() { f.update(cx, |s, cx| s.focus(window, cx)); }
         let t = self.theme();
         let body: AnyElement = match self.project() {

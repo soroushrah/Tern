@@ -5,7 +5,8 @@ use crate::ui::chat::cliterm::{self, TermSurface};
 use crate::ui::kit::*;
 use crate::ui::shell::Workspace;
 use gpui_kit::prelude::*;
-use gpui_kit::{div, px, AnyElement, Context, SharedString, Window};
+use gpui_kit::{div, AnyElement, Context, SharedString, Window};
+use crate::ui::kit::px;
 use std::io::{Read, Write};
 
 pub struct Pty { pub writer: Box<dyn Write + Send>, pub master: Box<dyn portable_pty::MasterPty + Send>, pub child: Box<dyn portable_pty::Child + Send + Sync> }

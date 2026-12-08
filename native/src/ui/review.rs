@@ -5,7 +5,8 @@ use crate::ui::kit::*;
 use crate::ui::shell::{Center, Workspace};
 use gpui_component::diff::{Diff, DiffFile, DiffMode, DiffState};
 use gpui_kit::prelude::*;
-use gpui_kit::{div, px, AnyElement, Context, Entity, FontWeight, SharedString, Window};
+use gpui_kit::{div, AnyElement, Context, Entity, FontWeight, SharedString, Window};
+use crate::ui::kit::px;
 
 /// What to compare: `a` (a commit) against `b` (a commit) or, without `b`, the working tree.
 #[derive(Clone, PartialEq)]

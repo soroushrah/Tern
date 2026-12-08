@@ -5,7 +5,8 @@ use crate::theme::{Theme, MONO};
 use crate::ui::kit::*;
 use crate::ui::shell::Workspace;
 use gpui_kit::prelude::*;
-use gpui_kit::{div, font, px, AnyElement, Bounds, Context, FocusHandle, Hsla, Keystroke, Pixels, SharedString, StyledText, TextRun, Window};
+use gpui_kit::{div, font, AnyElement, Bounds, Context, FocusHandle, Hsla, Keystroke, Pixels, SharedString, StyledText, TextRun, Window};
+use crate::ui::kit::px;
 use std::cell::Cell;
 use std::rc::Rc;
 
@@ -70,7 +71,7 @@ pub fn fit(surf: &mut TermSurface, window: &mut Window) -> Option<(u16, u16)> {
     if f32::from(b.size.width) < 50. { return None }
     let fid = window.text_system().resolve_font(&font(MONO));
     let cw = window.text_system().advance(fid, px(FONT_SIZE), 'm').map(|s| f32::from(s.width)).unwrap_or(7.8);
-    let cols = ((f32::from(b.size.width) / cw).floor() as u16).max(20); let rows = ((f32::from(b.size.height) / LINE_H).floor() as u16).max(5);
+    let cols = ((f32::from(b.size.width) / cw).floor() as u16).max(20); let rows = ((f32::from(b.size.height) / (LINE_H * crate::ui::kit::zoom())).floor() as u16).max(5);
     if (rows, cols) != surf.size { surf.size = (rows, cols); surf.parser.set_size(rows, cols); return Some((rows, cols)) }
     None
 }

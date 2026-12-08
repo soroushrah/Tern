@@ -3,7 +3,8 @@ use crate::core::fsx::{self, Entry};
 use crate::theme::Theme;
 use crate::ui::kit::*;
 use gpui_kit::prelude::*;
-use gpui_kit::{div, px, rgb, AnyElement, FontWeight, Hsla, SharedString};
+use gpui_kit::{div, rgb, AnyElement, FontWeight, Hsla, SharedString};
+use crate::ui::kit::px;
 use std::collections::HashMap;
 
 pub fn git_color(t: &Theme, code: &str) -> Hsla { match code { "M" => t.amber, "A" | "?" => t.green, "D" => t.red, "R" => t.blue, _ => t.tree_tx } }

@@ -7,7 +7,8 @@ use crate::ui::kit::*;
 use crate::ui::shell::Workspace;
 use gpui_component::text::TextView;
 use gpui_kit::prelude::*;
-use gpui_kit::{div, px, AnyElement, App, ClickEvent, Context, ElementId, FontWeight, SharedString, WeakEntity, Window};
+use gpui_kit::{div, AnyElement, App, ClickEvent, Context, ElementId, FontWeight, SharedString, WeakEntity, Window};
+use crate::ui::kit::px;
 use std::collections::HashMap;
 
 pub fn fmt_k(n: u64) -> String { if n >= 1_000_000 { format!("{:.1}M", n as f64 / 1e6) } else if n >= 1000 { if n >= 100_000 { format!("{:.0}k", n as f64 / 1000.) } else { format!("{:.1}k", n as f64 / 1000.) } } else { n.to_string() } }

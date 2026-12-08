@@ -1,6 +1,12 @@
 //! Small building blocks drawn exactly like Tern's CSS classes (.iconbtn, .chip, .primary, kbd, .badge, the Claude mark).
 use crate::theme::{Theme, SANS};
-use gpui_kit::{div, px, svg, AnyElement, Hsla, IntoElement, ParentElement, SharedString, Styled};
+use gpui_kit::{div, svg, AnyElement, Hsla, IntoElement, ParentElement, SharedString, Styled};
+
+static ZOOM: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x3f800000); // 1.0
+/// The interface size (Settings → Interface size), like today's web view zoom: every size goes through it.
+pub fn set_zoom(z: f32) { ZOOM.store(z.clamp(0.7, 2.0).to_bits(), std::sync::atomic::Ordering::Relaxed); }
+pub fn zoom() -> f32 { f32::from_bits(ZOOM.load(std::sync::atomic::Ordering::Relaxed)) }
+pub fn px(v: f32) -> gpui_kit::Pixels { gpui_kit::px(v * zoom()) }
 
 /// <Icon n=… s=… c=…>: Tern's 24×24 line icons, stroke 1.6
 pub fn icon(name: &str, size: f32, color: Hsla) -> gpui_kit::Svg {
