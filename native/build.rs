@@ -35,6 +35,13 @@ fn main() {
     let b = extras[a..].find("fn tools_dir").map(|i| a + i).unwrap();
     let body = strip(&extras[a..b], &["pub async fn search_text"]);
     fs::write(out.join("search.rs"), format!("use serde::Serialize;\nuse std::fs;\n{body}")).unwrap();
+    let a = extras.find("// ---------------------------------------------------------------- formatters").unwrap();
+    let b = extras.find("// ---------------------------------------------------------------- JetBrains keymap").unwrap();
+    let body = strip(&extras[a..b], &[]);
+    fs::write(out.join("formatters.rs"), format!("use std::{{fs, path::{{Path, PathBuf}}, process::Command}};\nuse crate::backend::extras::{{home, full_path}};\nfn servers_dir() -> PathBuf {{ PathBuf::from(home()).join(\".tern/servers\") }}\n{body}")).unwrap();
+    let c = extras[b..].find("// ---------- Claude Code: slash commands").map(|i| b + i).unwrap();
+    let body = strip(&extras[b..c], &[]);
+    fs::write(out.join("keymap.rs"), format!("use std::{{fs, io::Read, path::{{Path, PathBuf}}}};\nuse serde::Serialize;\nuse crate::backend::extras::home;\n{body}")).unwrap();
     println!("cargo:rerun-if-changed=../src-tauri/src/agents.rs");
     println!("cargo:rerun-if-changed=../src-tauri/src/extras.rs");
     println!("cargo:rerun-if-changed=build.rs");

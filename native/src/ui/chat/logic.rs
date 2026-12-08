@@ -265,11 +265,11 @@ impl Workspace {
         fn walk(l: &[Msg], out: &mut Vec<String>) { for m in l { if let Msg::Tool(t) = m { if let Some(a) = &t.agent { if a.status == claude::AgentStatus::Running { if let Some(id) = &a.task_id { out.push(id.clone()); } } } walk(&t.kids, out); } } }
         let (ids, cli) = { let s = self.sess(sid); let mut v = vec![]; if let Some(s) = s { walk(&s.convo.msgs, &mut v); v.extend(s.convo.tasks.iter().map(|t| t.id.clone())); } (v, s.is_some_and(|s| s.engine.as_deref() == Some("cli"))) };
         if !cli { for tid in ids.into_iter().collect::<HashSet<_>>() { let _ = self.engines.write(sid, &control(json!({ "subtype": "stop_task", "task_id": tid })).to_string()); } }
-        let gen = *self.chat.turn_gen.get(sid).unwrap_or(&0); let sid = sid.to_string();
+        let generation = *self.chat.turn_gen.get(sid).unwrap_or(&0); let sid = sid.to_string();
         cx.spawn(async move |w, cx| {
             cx.background_executor().timer(std::time::Duration::from_millis(3000)).await;
             let _ = w.update(cx, |w, cx| {
-                let still = w.sess(&sid).is_some_and(is_busy) && *w.chat.turn_gen.get(&sid).unwrap_or(&0) == gen;
+                let still = w.sess(&sid).is_some_and(is_busy) && *w.chat.turn_gen.get(&sid).unwrap_or(&0) == generation;
                 if still {
                     w.kill(&sid);
                     if let Some(s) = w.sess_mut(&sid) { let lt = s.convo.last_total; session::reduce(&mut s.convo, Ev::Result { error: false, interrupted: true, text: String::new(), cost: lt, ms: 0, turns: 0, usage: Usage::default(), windows: HashMap::new(), denials: vec![], model: None }, claude::now_ms()); s.convo.last_total = 0.0; }
@@ -322,11 +322,11 @@ impl Workspace {
         if let Some(s) = self.sess_mut(sid) { s.mode = mode.to_string(); s.pending_mode = None; }
         cx.notify();
         if cli { // the CLI starts again in that mode (same conversation); a quick series of clicks restarts it once
-            let gen = { let g = self.mode_gen.entry(sid.to_string()).or_insert(0); *g += 1; *g }; let sid = sid.to_string();
+            let generation = { let g = self.mode_gen.entry(sid.to_string()).or_insert(0); *g += 1; *g }; let sid = sid.to_string();
             cx.spawn(async move |w, cx| {
                 cx.background_executor().timer(std::time::Duration::from_millis(900)).await;
                 let _ = w.update(cx, |w, cx| {
-                    if w.mode_gen.get(&sid) != Some(&gen) || !w.chat.live.contains(&sid) { return }
+                    if w.mode_gen.get(&sid) != Some(&generation) || !w.chat.live.contains(&sid) { return }
                     if w.sess(&sid).is_some_and(is_busy) { if let Some(s) = w.sess_mut(&sid) { s.restart = true; } } else { w.restart_session(&sid, cx); }
                 });
             }).detach();

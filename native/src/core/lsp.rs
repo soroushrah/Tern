@@ -94,12 +94,13 @@ impl Server {
 }
 
 #[derive(Default)]
-pub struct Hub { pub servers: Mutex<HashMap<String, Arc<Server>>>, pub status: Mutex<HashMap<String, (String, Status)>> }
+pub struct Hub { pub servers: Mutex<HashMap<String, Arc<Server>>>, pub status: Mutex<HashMap<String, (String, Status)>>, pub off: std::sync::atomic::AtomicBool }
 
 impl Hub {
     /// The server for a file (started on first use), or None when the language has none or it is not installed.
     pub fn server(self: &Arc<Self>, root: &str, path: &str, tx: &UnboundedSender<Event>) -> Option<Arc<Server>> {
         let info = lang_info(path)?;
+        if self.off.load(Ordering::Relaxed) { return None } // UI tests: no outside processes
         let key = format!("{root}::{}", info.group);
         if let Some(s) = self.servers.lock().unwrap().get(&key) { return Some(s.clone()) }
         if let Some((_, st)) = self.status.lock().unwrap().get(&key) { if matches!(st, Status::Missing(_) | Status::Error(_)) { return None } }

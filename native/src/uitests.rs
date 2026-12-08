@@ -19,8 +19,8 @@ pub fn open(cx: &mut TestAppContext, st: serde_json::Value) -> (AnyWindowHandle,
     let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner()); // the state file is read while the window opens
     let f = std::env::temp_dir().join(format!("tern-uitest-{}-{:?}.json", std::process::id(), std::thread::current().id()));
     std::fs::write(&f, st.to_string()).unwrap();
-    std::env::set_var("TERN_NATIVE_STATE", &f);
-    std::env::set_var("TERN_NO_ENGINE", "1"); // never reach a real Claude from UI tests
+    unsafe { std::env::set_var("TERN_NATIVE_STATE", &f); }
+    unsafe { std::env::set_var("TERN_NO_ENGINE", "1"); } // never reach a real Claude from UI tests
     cx.update(|cx| { gpui_kit::init(cx); gpui_component::init(cx); crate::ui::shell::bind_keys(cx); crate::ui::chat::bind_keys(cx); crate::ui::overlays::bind_keys(cx);
         let _ = cx.text_system().add_fonts(crate::assets::FONTS.iter().map(|b| std::borrow::Cow::Borrowed(*b)).collect()); });
     let mut ws = None;
