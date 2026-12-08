@@ -550,7 +550,7 @@ fn follow(dir: PathBuf, log: Option<PathBuf>, mode: String, emit: Emit, stop: Ar
     let resumed0 = log.is_some();
     let mut main = log.map(|p| Tailer::new(p, true));
     let mut subs: HashMap<String, (Tailer, Option<String>)> = HashMap::new(); // agent file -> (tailer, tool_use_id)
-    let mut old_subs: HashSet<String> = HashSet::new(); // sub-agents from before this run (a resumed session): already in the chat
+    let mut old_subs: HashSet<String> = HashSet::new(); // sub-agents from before this run (a resumed session), and finished ones: never again
     let mut scanned = !resumed0;
     let mut status_mtime = None;
     let mut stop_at: Option<Instant> = None; // a Stop hook arrived: close the turn once the last lines and cost are in
@@ -602,6 +602,7 @@ fn follow(dir: PathBuf, log: Option<PathBuf>, mode: String, emit: Emit, stop: Ar
                 }
                 scanned = true;
             }
+            let mut done: Vec<String> = vec![];
             for (path, (t, parent)) in subs.iter_mut() {
                 if parent.is_none() {
                     let meta = PathBuf::from(path.trim_end_matches(".jsonl").to_string() + ".meta.json");
@@ -618,9 +619,11 @@ fn follow(dir: PathBuf, log: Option<PathBuf>, mode: String, emit: Emit, stop: Ar
                 if fs::read_to_string(&meta).ok().and_then(|x| serde_json::from_str::<Value>(&x).ok()).is_some_and(|mj| mj["finished"] == true) {
                     emit(json!({ "type": "system", "subtype": "task_notification", "tool_use_id": p, "status": "completed" }));
                     t.path = PathBuf::from("/dev/null"); // stop following it
+                    done.push(path.clone());
                 }
             }
             subs.retain(|_, (t, _)| t.path != Path::new("/dev/null"));
+            old_subs.extend(done); // a finished sub-agent is not found again by the next scan (that made its badge blink)
         }
         // end of turn
         if stop_at.is_some_and(|t| Instant::now() >= t) {
@@ -761,6 +764,28 @@ mod tests {
         assert!(o.iter().any(|v| v["what"] == "terminal_done"));
         assert!(o.iter().any(|v| v["what"] == "notice" && v["text"] == "Kept model as `Opus 5.5`"));
         assert!(t.log_line(&line(json!({"type": "system", "subtype": "local_command", "content": "<command-name>/model</command-name>"}))).is_empty(), "the start of a command changes nothing");
+    }
+
+    #[test]
+    fn a_finished_sub_agent_is_reported_once_and_never_found_again() {
+        let d = std::env::temp_dir().join(format!("tern-subs-{}", nanos()));
+        let log = d.join("sess.jsonl"); let sd = d.join("sess/subagents");
+        fs::create_dir_all(d.join("events")).unwrap(); fs::create_dir_all(&sd).unwrap();
+        fs::write(&log, "").unwrap();
+        fs::write(sd.join("agent-a1.jsonl"), line(json!({"type": "assistant", "message": {"content": [{"type": "text", "text": "done"}]}})) + "\n").unwrap();
+        fs::write(sd.join("agent-a1.meta.json"), json!({"toolUseId": "toolu_agent", "description": "x", "agentType": "general-purpose", "finished": true}).to_string()).unwrap();
+        let got: Arc<Mutex<Vec<Value>>> = Arc::default(); let g2 = got.clone();
+        let stop = Arc::new(AtomicBool::new(false)); let st2 = stop.clone(); let d2 = d.clone();
+        // a fresh session: the follower starts from the log it was given; sub-agents appearing now are new
+        let h = std::thread::spawn(move || follow(d2, None, "default".into(), Arc::new(move |v| g2.lock().unwrap().push(v)), st2, Arc::default()));
+        // point it at the log the way SessionStart does
+        fs::write(d.join("events").join("0001.json"), json!({"hook_event_name": "SessionStart", "session_id": "s", "transcript_path": log, "source": "startup"}).to_string()).unwrap();
+        std::thread::sleep(Duration::from_millis(2500)); // several scans (every 400 ms)
+        stop.store(true, Ordering::SeqCst); h.join().unwrap();
+        let g = got.lock().unwrap();
+        let n = |sub: &str| g.iter().filter(|v| v["subtype"] == sub && v["tool_use_id"] == "toolu_agent").count();
+        assert_eq!((n("task_started"), n("task_notification")), (1, 1), "started once, finished once: {g:?}");
+        let _ = fs::remove_dir_all(d);
     }
 
     #[test]
