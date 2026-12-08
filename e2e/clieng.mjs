@@ -92,7 +92,7 @@ check("…and when the turn ends, the chip shows the new mode", !(await modeChip
 await say("first long task", 300);
 const n0 = await stream.locator(".user").count();
 await say("second, typed while working", 300);
-check("while Claude works, the next message goes straight to the CLI (no Tern queue)", (await stream.locator(".user").count()) === n0 + 1 && (await pg.locator('.pane.focus .queued, .pane.focus [aria-label="Queued messages"]').count()) === 0);
+check("while Claude works, the next message goes straight to the CLI (no Tern queue)", (await stream.locator(".user").last().innerText()).includes("second, typed while working") && (await pg.locator('.pane.focus .queued, .pane.focus [aria-label="Queued messages"]').count()) === 0);
 await pg.waitForTimeout(5000);
 
 // the context ring on a CLI session: filled from the CLI's status line; clicking shows Tern's context screen (no error)
@@ -113,8 +113,16 @@ await pg.keyboard.press("Escape"); await pg.waitForTimeout(200);
 const u0 = await stream.locator(".user").count();
 await say("double check this", 2400);
 const pg2 = await stream.innerText();
-check("your message shows once even if the CLI reports it back", (await stream.locator(".user").count()) === u0 + 1);
+check("your message shows once even if the CLI reports it back", (await stream.locator(".user", { hasText: "double check this" }).count()) === 1);
 check("an answer that arrives twice shows once", pg2.split("Only once, please.").length === 2);
+
+// background agents: still running after the turn ends (the chat said "finished" while the CLI's were working)
+await say("start background reviewers", 1200);
+const bg = pg.locator('.pane.focus [aria-label="Background agents"]');
+check("after the turn, background agents still show as working", await bg.isVisible() && (await bg.innerText()).includes("2 agents are still working"));
+check("…and are not counted as finished", !(await pg.locator('.pane.focus').innerText()).includes("2 finished"));
+await pg.waitForTimeout(2600);
+check("when they really finish, that line goes", (await bg.count()) === 0);
 
 // ✨ Improve works without the -p control channel
 await box.click(); await box.fill("fix teh test pls"); await pg.locator('.pane.focus [aria-label="Improve prompt"]').click(); await pg.waitForTimeout(800);

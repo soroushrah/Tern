@@ -687,7 +687,7 @@ fn follow(dir: PathBuf, log: Option<PathBuf>, mode: String, emit: Emit, stop: Ar
                     let Some(tu) = mj["toolUseId"].as_str() else { continue };
                     *parent = Some(tu.to_string());
                     let agent_id = Path::new(path).file_stem().and_then(|s| s.to_str()).unwrap_or("").trim_start_matches("agent-").to_string();
-                    emit(json!({ "type": "system", "subtype": "task_started", "tool_use_id": tu, "task_id": agent_id, "description": mj["description"], "subagent_type": mj["agentType"] }));
+                    emit(json!({ "type": "system", "subtype": "task_started", "tool_use_id": tu, "task_id": agent_id, "description": mj["description"], "subagent_type": mj["agentType"], "is_backgrounded": mj["requestShape"] == "background" }));
                 }
                 let p = parent.clone().unwrap_or_default();
                 for l in t.lines() { send(tr.sub_line(&l, &p)); }

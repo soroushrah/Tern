@@ -99,6 +99,18 @@ function demoWrite(id: string, line: string): Promise<void> {
       if (t.startsWith("/status")) setTimeout(() => { demoEmit(id, { type: "tern", what: "terminal_done" }); demoEmit(id, { type: "tern", what: "notice", text: "Status dialog dismissed" }); }, 700);
       return Promise.resolve();
     }
+    if (demoCli.has(id) && t.includes("background reviewers")) { // background agents: launched, the turn ends, they finish later
+      demoEmit(id, { type: "tern", what: "busy" });
+      ["r1", "r2"].forEach((k, i) => {
+        demoEmit(id, { type: "assistant", message: { id: "bg" + k, content: [{ type: "tool_use", id: "toolu_" + k, name: "Agent", input: { description: "Reviewer " + (i + 1), subagent_type: "general-purpose", prompt: "review" } }] } });
+        demoEmit(id, { type: "user", message: { content: [{ type: "tool_result", tool_use_id: "toolu_" + k, content: "Async agent launched successfully. agentId: a" + k }] } });
+        demoEmit(id, { type: "system", subtype: "task_started", tool_use_id: "toolu_" + k, task_id: "a" + k, description: "Reviewer " + (i + 1), subagent_type: "general-purpose", is_backgrounded: true });
+      });
+      demoEmit(id, { type: "assistant", message: { id: "bgtxt", content: [{ type: "text", text: "Both reviewers are running; I'll report when they finish." }] } });
+      demoEmit(id, { type: "result", subtype: "success", is_error: false, result: "", total_cost_usd: 0.01, duration_ms: 100, num_turns: 1, usage: {} });
+      setTimeout(() => ["r1", "r2"].forEach((k) => demoEmit(id, { type: "system", subtype: "task_notification", tool_use_id: "toolu_" + k, status: "completed" })), 2500);
+      return Promise.resolve();
+    }
     if (demoCli.has(id) && t.includes("double check")) { // what a restart race sent before the fix: your message echoed, an answer twice
       demoEmit(id, { type: "tern", what: "prompt", text: t }); demoEmit(id, { type: "tern", what: "busy" });
       const a = { type: "assistant", message: { id: "dup1", content: [{ type: "text", text: "Only once, please." }] } };

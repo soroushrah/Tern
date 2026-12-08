@@ -154,7 +154,8 @@ const rw = (await dlg.locator(".rwrow").count());
 check("/rewind lists your earlier messages", rw >= 5);
 const before = await stream.locator(".user").count();
 await dlg.locator(".rwrow").first().locator("button", { hasText: "Rewind conversation" }).first().click(); await pg.waitForTimeout(400);
-check("rewinding removes that message and what followed, and puts it back in the box", (await stream.locator(".user").count()) < before && (await box.inputValue()).length > 0);
+{ const back = (await box.inputValue()).trim(); const users = (await stream.locator(".user").allInnerTexts()).map((t) => t.replace(/^Edit\s*Rewind\s*/, "").trim());
+  check("rewinding removes that message and what followed, and puts it back in the box", back.length > 0 && !users.some((u) => u.endsWith(back))); }
 await box.fill("");
 // rich output
 await say("diagram please", 2600);

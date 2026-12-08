@@ -95,7 +95,9 @@ export function reduce(s: ConvoFields, ev: Ev, now = Date.now()): Partial<ConvoF
     case "results": {
       let msgs = s.msgs;
       for (const r of ev.items) {
-        const m = mapTool(msgs, r.id, (t) => ({ ...t, state: r.err ? "err" : "done", result: r.text.slice(0, RESULT_MAX), ms: t.t0 ? now - t.t0 : t.ms, agent: t.agent && (t.agent.status === "running" ? { ...t.agent, status: r.err ? "failed" : "done" } : t.agent) }));
+        // a background agent's tool result only says it was launched: it keeps running until its own end is reported
+        const launched = /^Async agent launched/i.test(r.text.trim());
+        const m = mapTool(msgs, r.id, (t) => ({ ...t, state: r.err ? "err" : "done", result: r.text.slice(0, RESULT_MAX), ms: t.t0 ? now - t.t0 : t.ms, agent: t.agent && launched && !r.err ? { ...t.agent, background: true } : t.agent && (t.agent.status === "running" ? { ...t.agent, status: r.err ? "failed" : "done" } : t.agent) }));
         if (m) msgs = m;
       }
       return { msgs };
@@ -124,7 +126,7 @@ export function reduce(s: ConvoFields, ev: Ev, now = Date.now()): Partial<ConvoF
       const settle = (list: Msg[]): Msg[] => list.filter((m) => !(m.kind === "text" && m.open && !m.text)).map((m) => {
         if (m.kind === "text") return m.streaming || m.open ? { kind: "text", text: m.text } : m;
         if (m.kind === "thinking") return m.streaming || m.open ? { kind: "thinking", text: m.text, ms: m.ms } : m;
-        if (m.kind === "tool") return { ...m, open: false, state: m.state === "run" ? "stopped" : m.state, kids: m.kids && settle(m.kids), agent: m.agent && m.agent.status === "running" ? { ...m.agent, status: "stopped" } : m.agent };
+        if (m.kind === "tool") return { ...m, open: false, state: m.state === "run" ? "stopped" : m.state, kids: m.kids && settle(m.kids), agent: m.agent && m.agent.status === "running" && !m.agent.background ? { ...m.agent, status: "stopped" } : m.agent }; // background agents go on after the turn
         if (m.kind === "perm" && m.state === "pending") return { ...m, state: "denied", note: "expired" };
         if (m.kind === "ask" && m.state === "pending") return { ...m, state: "answered" };
         if (m.kind === "plan" && m.state === "pending") return { ...m, state: "rejected" };

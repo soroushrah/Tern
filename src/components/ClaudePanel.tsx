@@ -2,7 +2,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useStore, Project, Session, Split, paneIds, cwdOf, ctl, warmSession } from "../lib/store";
 import { recommendedOption, endsWithQuestion, SUGGEST_PROMPT } from "../lib/suggest";
 import { caretNear, onText } from "../lib/caret";
-import { make as makeTerm, writers as termWriters } from "../lib/terms";
+import { make as makeTerm, writers as termWriters, dropScreen as dropCliScreen } from "../lib/terms";
 /** Screens that read Claude's -p control channel: with the CLI engine the CLI's own version opens in the drawer instead. */
 const CLI_OWN_SCREENS = new Set<string>(["mcp", "status", "side", "workspace", "ultra", "remote", "chrome", "skills", "rewind"]);
 /** The real CLI behind a CLI-engine session: its own dialogs, menus and start screens, with the keyboard. */
@@ -14,7 +14,8 @@ function CliDrawer({ sid, why, onClose }: { sid: string; why: string | null; onC
     h.replaceChildren(i.el);
     const fit = () => { try { i.fit.fit(); void api.clieResize(sid, i.term.cols, i.term.rows); } catch { /* hidden */ } };
     fit(); i.term.focus(); const ro = new ResizeObserver(fit); ro.observe(h);
-    return () => ro.disconnect();
+    // closed: give its memory back (screen + history); opened again, the CLI redraws its screen after the resize above
+    return () => { ro.disconnect(); dropCliScreen(id); };
   }, [sid]);
   return <div className="clidrawer" role="dialog" aria-label="CLI screen">
     <div className="clidhead"><button className="chip" aria-label="Back to chat" onClick={onClose}>← Back to chat</button><Icon n="term" s={13} /><b>Claude CLI</b><span className="mu">{why !== null ? `${why || "It is asking something the chat cannot show"} — answer here; this closes by itself when Claude goes on` : "the real CLI behind this chat"}</span><span className="spacer" /><button className="iconbtn" aria-label="Close CLI screen" onClick={onClose}>✕</button></div>
@@ -244,7 +245,7 @@ function SessionPane({ p, s, index, multi, focused }: { p: Project; s?: Session;
     window.addEventListener("mousemove", move); window.addEventListener("mouseup", up, true);
   };
 
-  const jump = (d: -1 | 1) => { const el = streamRef.current; if (!el) return; const us = Array.from(el.querySelectorAll<HTMLElement>(".user")); const top = el.scrollTop; const tgt = d < 0 ? [...us].reverse().find((u) => u.offsetTop < top - 4) : us.find((u) => u.offsetTop > top + 4); if (tgt) el.scrollTo({ top: tgt.offsetTop - 6, behavior: "smooth" }); else el.scrollTo({ top: d < 0 ? 0 : el.scrollHeight, behavior: "smooth" }); };
+  const jump = (d: -1 | 1) => { const el = streamRef.current; if (!el) return; const us = Array.from(el.querySelectorAll<HTMLElement>(".user")); const top = el.scrollTop; const tgt = d < 0 ? [...us].reverse().find((u) => u.offsetTop < top - 4) : us.find((u) => u.offsetTop > top + 4); if (!tgt && d < 0 && from > 0) { showOlder(); return; } if (tgt) el.scrollTo({ top: tgt.offsetTop - 6, behavior: "smooth" }); else el.scrollTo({ top: d < 0 ? 0 : el.scrollHeight, behavior: "smooth" }); };
   const [imgs, setImgs] = useState<string[]>([]);
   const ghost = !!(s?.suggestion && s.status !== "working" && !text && !screen && !picker && !imgs.length);
   const [files, setFiles] = useState<string[]>([]);
@@ -252,6 +253,22 @@ function SessionPane({ p, s, index, multi, focused }: { p: Project; s?: Session;
   // Follow new output only while you are at the bottom. Scrolling up stops it; scrolling back to the end (or sending) turns it on again.
   const stick = useRef(true); const [away, setAway] = useState(false);
   const toEnd = () => { const el = streamRef.current; if (el) el.scrollTop = el.scrollHeight; };
+  // Only the latest messages are drawn (a long chat drawn whole kept ~1 MB per message in WebKit); older ones are added as
+  // you scroll up, keeping your place. Search draws everything while it is open, so it finds every message.
+  const WINDOW = 60;
+  const [shown, setShown] = useState(WINDOW);
+  useEffect(() => { setShown(WINDOW); }, [s?.id]);
+  const total = s?.msgs.length ?? 0;
+  const from = find !== null ? 0 : Math.max(0, total - shown);
+  const keepPos = useRef<number | null>(null); const olderRef = useRef<HTMLButtonElement>(null);
+  const showOlder = () => { const el = streamRef.current; if (el) keepPos.current = el.scrollHeight - el.scrollTop; setShown((n) => n + WINDOW); };
+  useLayoutEffect(() => { const el = streamRef.current; if (el && keepPos.current != null) { el.scrollTop = el.scrollHeight - keepPos.current; keepPos.current = null; } }, [shown]);
+  useEffect(() => { // near the top: add the next older ones
+    const b = olderRef.current, el = streamRef.current; if (!b || !el) return;
+    const io = new IntersectionObserver((es) => { if (es[0].isIntersecting) showOlder(); }, { root: el, rootMargin: "400px 0px 0px 0px" });
+    io.observe(b); return () => io.disconnect();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [from, s?.id]);
   const onStreamScroll = () => { const el = streamRef.current; if (!el) return; const atEnd = el.scrollHeight - el.scrollTop - el.clientHeight < 48; stick.current = atEnd; setAway(!atEnd); };
   useEffect(() => { stick.current = true; setAway(false); requestAnimationFrame(toEnd); }, [s?.id]);
   useEffect(() => { if (stick.current) toEnd(); }, [s?.msgs.length, s?.status, lastLen]);
@@ -452,8 +469,11 @@ function SessionPane({ p, s, index, multi, focused }: { p: Project; s?: Session;
         setTimeout(() => { const t = selectedText(el); if (t) copyText(t).then((ok) => ok && flash("Copied")); }, 0);
       }}>
         {!s && <div className="empty"><div><div className="emark"><ClaudeMark s={44} /></div><div className="big">Claude</div><div>Start a session. Each session is its own Claude Code process in <b>{p.name}</b>.</div><button className="primary" onClick={() => newSession()}>New session</button></div></div>}
-        {s?.msgs.map((m, i) => renderMsg(m, i))}
+        {from > 0 && <button ref={olderRef} className="older" aria-label="Show earlier messages" onClick={showOlder}>Show {Math.min(WINDOW, from)} earlier messages · {from} not shown</button>}
+        {s?.msgs.slice(from).map((m, k) => renderMsg(m, from + k))}
         {s && (s.status === "working" || s.status === "waiting") && <ActivityLine s={s} />}
+        {s && s.status !== "working" && s.status !== "waiting" && (() => { const n = collectAgents(s.msgs).filter((a) => a.agent?.background && a.agent.status === "running").length;
+          return n > 0 ? <div className="thinking act bgwork" role="status" aria-label="Background agents"><span className="spin" />{n} agent{n > 1 ? "s are" : " is"} still working in the background · Claude continues when {n > 1 ? "they report" : "it reports"} back</div> : null; })()}
         <div ref={end} />
         {away && s && <button className="tolatest" aria-label="Jump to latest" title="Back to the latest message (follows new output again)" onClick={() => { stick.current = true; setAway(false); toEnd(); }}>↓ Latest</button>}
       </div>

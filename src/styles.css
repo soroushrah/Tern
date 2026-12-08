@@ -490,3 +490,4 @@ mark.fm{background:var(--amber-soft);color:inherit;border-radius:3px}
 .clidhead{display:flex;align-items:center;gap:8px;padding:6px 10px;font-size:12.5px;color:var(--mu)}.clidhead b{color:var(--tx);font-weight:600}.clidhead .mu{color:var(--fa)}.clidhead .spacer{flex:1}
 .clidterm{flex:1;min-height:0;padding:2px 8px 6px}
 .cliwait{display:flex;align-items:center;gap:10px;margin:0 8px 8px;padding:10px 12px;border:1px solid var(--amber);border-radius:12px;background:color-mix(in srgb,var(--amber) 10%,var(--island));font-size:13.5px}.cliwait .spacer{flex:1}
+.stream .older{align-self:center;margin:4px auto 10px;border:1px dashed var(--bd2);background:transparent;color:var(--mu);border-radius:999px;padding:5px 14px;font-size:12.5px}.stream .older:hover{color:var(--tx);border-color:var(--clay)}

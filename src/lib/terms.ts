@@ -28,8 +28,8 @@ export async function wireTerms() {
     if (dead.has(e.id)) return;
     const i = insts.get(e.id);
     if (i && e.data) i.term.write(Uint8Array.from(atob(e.data), (c) => c.charCodeAt(0)));
-    else if (e.data && e.id.startsWith("clie:")) { // a CLI engine's screen while its drawer is closed: keep the latest output for when it opens
-      const b = (backlog.get(e.id) ?? "") + atob(e.data); backlog.set(e.id, b.length > 2_000_000 ? b.slice(-1_000_000) : b);
+    if (e.data && e.id.startsWith("clie:")) { // a CLI engine's screen: keep its latest output (≤1 MB) to replay when it is shown again
+      const b = (backlog.get(e.id) ?? "") + atob(e.data); backlog.set(e.id, b.length > 1_000_000 ? b.slice(-600_000) : b);
     }
     if (e.exit) {
       i?.term.write(e.code != null && e.code !== 0 ? `\r\n\x1b[31m[exited with code ${e.code}]\x1b[0m\r\n` : "\r\n\x1b[2m[process exited]\x1b[0m\r\n");
@@ -50,7 +50,7 @@ export function make(id: string): Inst {
   const el = document.createElement("div"); el.style.cssText = "height:100%;width:100%";
   term.open(el);
   term.onData((d) => { const w = writers.get(id); if (w) w(d); else api.termWrite(id, d); });
-  const bl = backlog.get(id); if (bl) { backlog.delete(id); term.write(Uint8Array.from(bl, (c) => c.charCodeAt(0))); }
+  const bl = backlog.get(id); if (bl) term.write(Uint8Array.from(bl, (c) => c.charCodeAt(0))); // kept: the screen can be freed and shown again
   // Copy on select, like the CLI. getSelection() joins soft-wrapped rows and trims trailing blanks, so wrapping adds no line breaks.
   el.addEventListener("mouseup", () => setTimeout(() => {
     if (hooks.copyOnSelect() && term.hasSelection()) copyText(term.getSelection()).then((ok) => ok && hooks.copied());
@@ -68,6 +68,8 @@ export function openShell(id: string, cwd: string) {
   return i;
 }
 export function note(id: string, text: string) { make(id).term.write(`\r\n\x1b[2m${text}\x1b[0m\r\n`); }
+/** A screen that is shown again later (the CLI engine's): free its memory but keep receiving output for when it reopens. */
+export const dropScreen = (id: string) => { insts.get(id)?.term.dispose(); insts.delete(id); };
 export const dropTerm = (id: string) => { dead.add(id); opened.delete(id); insts.get(id)?.term.dispose(); insts.delete(id); };
 
 /** The last `n` non-empty lines on a terminal's screen/scrollback (used to hand a failed task's output to Claude). */

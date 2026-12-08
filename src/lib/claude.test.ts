@@ -158,3 +158,18 @@ describe("Tern's own prompt suggestions", () => {
     expect(endsWithQuestion("Done. All tests pass.")).toBe(false);
   });
 });
+
+describe("background agents (CLI engine)", () => {
+  it("stay running after 'launched' and after the turn ends, until their own end", () => {
+    let s: ConvoFields = blankConvo();
+    s = { ...s, ...reduce(s, { t: "blocks", blocks: [{ kind: "tool", id: "A", name: "Agent", summary: "Review", input: {}, state: "run", agent: { description: "Review", type: "general-purpose", status: "running", tokens: 0, tools: 0, ms: 0 } }], touched: [] }) };
+    s = { ...s, ...reduce(s, { t: "results", items: [{ id: "A", text: "Async agent launched successfully. agentId: a1", err: false }] }) };
+    const ag = () => (s.msgs[0] as any).agent;
+    expect(ag().status).toBe("running"); expect(ag().background).toBe(true);
+    s = { ...s, ...reduce(s, { t: "result", error: false, interrupted: false, text: "", cost: 0, ms: 1, turns: 1, usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, thinking: 0 }, windows: {}, denials: [] }) };
+    expect(ag().status).toBe("running");
+    s = { ...s, ...reduce(s, { t: "agent", toolUseId: "A", patch: { status: "done" } }) };
+    expect(ag().status).toBe("done");
+  });
+});
+
