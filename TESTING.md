@@ -103,3 +103,5 @@ The real interactive `claude` (not `-p`), one session per pane, with Tern's inpu
 - With the bar empty, ↑ ↓ Enter Esc Tab ⇧Tab go to the CLI, for its own pickers and permission dialogs; Ctrl+C always does. You can also click into the CLI and type there.
 - Split · new session adds a pane beside the others; Resume… opens an earlier conversation (from the chat, a terminal or this view). ↻ restarts with `--resume`; ✕ closes (the conversation stays).
 - File paths in the output (src/x.ts:12) open in the editor. Open in chat (speech-bubble icon) moves the conversation to the chat view; the chat's Continue in terminal button opens it here.
+- **Rich** (pane header) opens the same session beside the CLI, read live from Claude's session log: your messages, rendered text, tool cards with results and diffs, thinking, and tokens per turn. The % in the header is how full the context is (assumes a 200k window unless the model id ends in [1m]).
+- ⌘F in the view (or the 🔍 in a pane) searches that pane's whole conversation with highlights; Enter / ⇧Enter step, Esc closes.

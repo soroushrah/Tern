@@ -5,7 +5,7 @@ import { create } from "zustand";
 import { api } from "./api";
 import { openCommand, dropTerm, onExit } from "./terms";
 
-export interface CliPane { id: string; sid: string; title: string; cwd: string; gen: number; ended?: boolean }
+export interface CliPane { id: string; sid: string; title: string; cwd: string; gen: number; ended?: boolean; rich?: boolean }
 interface ProjCli { panes: CliPane[]; focus?: string }
 interface CliState {
   byRoot: Record<string, ProjCli>;
@@ -15,6 +15,7 @@ interface CliState {
   focus: (root: string, id: string) => void;
   rename: (root: string, id: string, title: string) => void;
   setEnded: (root: string, id: string, ended: boolean) => void;
+  setRich: (root: string, id: string, rich: boolean) => void;
 }
 
 const KEY = "tern.cli.v1";
@@ -49,6 +50,7 @@ export const useCli = create<CliState>((set, get) => {
     focus: (root, id) => patch(root, (p) => ({ ...p, focus: id })),
     rename: (root, id, title) => patch(root, (p) => ({ ...p, panes: p.panes.map((x) => (x.id === id ? { ...x, title } : x)) })),
     setEnded: (root, id, ended) => patch(root, (p) => ({ ...p, panes: p.panes.map((x) => (x.id === id ? { ...x, ended } : x)) })),
+    setRich: (root, id, rich) => patch(root, (p) => ({ ...p, panes: p.panes.map((x) => (x.id === id ? { ...x, rich } : x)) })),
   };
 });
 

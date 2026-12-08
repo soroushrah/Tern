@@ -497,3 +497,9 @@ mark.fm{background:var(--amber-soft);color:inherit;border-radius:3px}
 .clicompose{display:flex;align-items:flex-end;gap:6px;padding:8px;border-top:1px solid var(--bd)}
 .clicompose textarea{flex:1;resize:none;min-height:34px;max-height:220px;padding:7px 10px;border-radius:10px;border:1px solid var(--bd2);background:var(--island2);color:var(--tx);font:13.5px var(--sans);line-height:1.45}
 .clicompose textarea:focus{outline:none;border-color:var(--clay)}.clicompose .primary{height:34px;min-width:38px}.clicompose .chip{height:34px}
+.clibody{flex:1;min-height:0;display:flex}.clibody .cliterm{flex:1;min-width:0}
+.clirich{width:48%;min-width:280px;flex:none;display:flex;flex-direction:column;border-left:1px solid var(--bd);background:var(--bg)}
+.clirichbody{flex:1;overflow:auto;padding:12px 16px;display:flex;flex-direction:column;gap:10px;max-width:none}.clirichbody .user{align-self:flex-end}.clirichbody .mu{color:var(--fa);font-size:13px}
+.cliturn{align-self:flex-start;font:11.5px var(--mono);color:var(--fa);padding:2px 0 6px;border-bottom:1px dashed var(--bd);width:100%}
+.clictx{display:inline-flex;align-items:center;gap:4px;font:11.5px var(--mono);color:var(--fa)}
+::highlight(clifind){background-color:color-mix(in srgb,#f2c94c 38%,transparent);color:inherit}::highlight(clifind-cur){background-color:#f2a13a;color:#1a0f0a}

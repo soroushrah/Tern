@@ -49,6 +49,24 @@ check("✕ closes a pane", (await view.locator(".clipane").count()) === 1);
 await view.locator('[aria-label="Restart CLI"]').click(); await pg.waitForTimeout(800);
 check("↻ restarts claude with the same conversation (--resume)", (await view.locator(".xterm-rows").innerText()).includes("claude --resume"));
 
+// the rich view beside the CLI, read live from the session log
+await view.locator('[aria-label="Rich view"]').click(); await pg.waitForTimeout(1800);
+const rich = view.locator('[aria-label="Rich view of this session"]');
+check("Rich opens the session beside the CLI: your message, a tool card, rendered text", (await rich.locator(".user").count()) >= 1 && (await rich.locator(".tc").count()) >= 1 && (await rich.locator("strong", { hasText: "item count" }).count()) === 1);
+check("each turn shows its tokens (counted once per API message)", (await rich.locator(".cliturn").first().innerText()).startsWith("40.1k in · 120 out"));
+check("the pane header shows how full the context is", /^\d+%$/.test((await view.locator(".clictx").innerText()).trim()));
+await box.click(); await pg.keyboard.press("Meta+f"); await pg.waitForTimeout(200);
+const find = rich.locator('input[aria-label="Search this conversation"]');
+check("⌘F opens search over the whole conversation", await find.evaluate((e) => e === document.activeElement));
+await find.fill("drawer"); await pg.waitForTimeout(300);
+check("matches are counted and highlighted", /^\d+ \/ [2-9]/.test(await rich.locator(".fcount").innerText()) && await pg.evaluate(() => (CSS.highlights?.get("clifind")?.size ?? 0) >= 2));
+const c1 = await rich.locator(".fcount").innerText(); await find.press("Enter");
+check("Enter goes to the next match", (await rich.locator(".fcount").innerText()) !== c1);
+await find.press("Escape"); await pg.waitForTimeout(100);
+check("Esc closes search and clears the highlights", (await find.count()) === 0 && await pg.evaluate(() => !CSS.highlights?.get("clifind")));
+await view.locator('[aria-label="Rich view"]').click(); await pg.waitForTimeout(150);
+check("Rich toggles off again", (await rich.count()) === 0);
+
 await pg.reload(); await pg.waitForTimeout(800);
 if (await pg.locator('[aria-label="Open folder"]').count()) { await pg.click('[aria-label="Open folder"]'); await pg.waitForTimeout(500); }
 if (!(await view.isVisible())) { await pg.locator('nav [aria-label="Claude CLI"]').click(); await pg.waitForTimeout(700); }

@@ -8,6 +8,7 @@ import { msgsFromTranscript } from "../lib/claude";
 import { IMPROVE_PROMPT } from "./ClaudePanel";
 import { ResumePicker } from "./ResumePicker";
 import { Icon, ClaudeMark } from "./ui";
+import { CliRich, CliContext, useSessionLog } from "./CliRich";
 
 /** The Claude CLI view: the real interactive `claude`, split side by side, each with Tern's input bar under it. */
 export function CliView({ p }: { p: Project }) {
@@ -48,7 +49,8 @@ function linkFiles(term: Terminal, cwd: string) {
 }
 
 function PaneView({ root, pane, focused, multi }: { root: string; pane: CliPane; focused: boolean; multi: boolean }) {
-  const { close, restart, focus, rename } = useCli(); const flash = useStore((s) => s.flash);
+  const { close, restart, focus, rename, setRich } = useCli(); const [findOpen, setFindOpen] = useState(false);
+  const log = useSessionLog(pane.cwd, pane.sid, !!pane.rich); const flash = useStore((s) => s.flash);
   const host = useRef<HTMLDivElement>(null); const ta = useRef<HTMLTextAreaElement>(null);
   const [text, setText] = useState(""); const [undo, setUndo] = useState<string | null>(null); const [busy, setBusy] = useState(false);
   const t = termId(pane);
@@ -64,6 +66,10 @@ function PaneView({ root, pane, focused, multi }: { root: string; pane: CliPane;
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [t]);
   useEffect(() => { if (focused) ta.current?.focus(); }, [focused]);
+  useEffect(() => { // ⌘F (Tern's Find shortcut) in this view searches the focused pane's whole conversation
+    const h = () => { if (!focused) return; if (!pane.rich) setRich(root, pane.id, true); setFindOpen(true); };
+    window.addEventListener("tern:cli-find", h); return () => window.removeEventListener("tern:cli-find", h);
+  }, [focused, pane.rich, pane.id, root, setRich]);
   useEffect(() => { const el = ta.current; if (!el) return; el.style.height = "auto"; el.style.height = Math.min(220, el.scrollHeight) + "px"; }, [text]);
 
   const send = () => {
@@ -92,15 +98,18 @@ function PaneView({ root, pane, focused, multi }: { root: string; pane: CliPane;
   };
 
   return (
-    <div className={"clipane" + (focused && multi ? " focus" : "")} onMouseDownCapture={() => !focused && focus(root, pane.id)}>
+    <div className={"clipane" + (focused && multi ? " focus" : "")} onMouseDownCapture={() => !focused && focus(root, pane.id)}
+>
       <div className="cliphead">
         <span className="clititle" title={pane.sid}>{pane.title || "New session"}</span><span className="mu mono">{pane.sid.slice(0, 8)}</span>
-        {pane.ended && <span className="clided">ended</span>}<span className="spacer" />
+        {pane.ended && <span className="clided">ended</span>}<span className="spacer" /><CliContext log={log} />
+        <button className="iconbtn" aria-label="Search the conversation" title="Search the whole conversation (⌘F)" onClick={() => { if (!pane.rich) setRich(root, pane.id, true); setFindOpen(!findOpen); }}><Icon n="search" s={14} /></button>
+        <button className={"chip" + (pane.rich ? " on" : "")} aria-pressed={!!pane.rich} aria-label="Rich view" title="Show this session richly beside the CLI: rendered text, tool cards and diffs, tokens per turn" onClick={() => { setRich(root, pane.id, !pane.rich); setFindOpen(false); }}>Rich</button>
         <button className="iconbtn" aria-label="Open in chat" title="Continue this conversation in Tern's chat view" onClick={toChat}><Icon n="chat" s={14} /></button>
         <button className="iconbtn" aria-label="Restart CLI" title="Restart claude with the same conversation (--resume)" onClick={() => restart(root, pane.id)}>↻</button>
         <button className="iconbtn" aria-label="Close CLI session" title="Close (the conversation stays; Resume… brings it back)" onClick={() => close(root, pane.id)}>✕</button>
       </div>
-      <div className="cliterm" ref={host} />
+      <div className="clibody"><div className="cliterm" ref={host} />{pane.rich && <CliRich log={log} findOpen={findOpen} onCloseFind={() => setFindOpen(false)} />}</div>
       <div className="clicompose">
         <textarea ref={ta} rows={1} value={text} aria-label="Message the Claude CLI" spellCheck
           placeholder={pane.ended ? "Session ended — ↻ to resume" : "Message Claude…   (empty box: ↑ ↓ Enter Esc ⇧Tab go to the CLI · ⌥/⇧+Enter new line)"}

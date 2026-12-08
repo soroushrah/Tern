@@ -267,7 +267,9 @@ export const api = {
     { id: "demo-old-3", title: "migrate ranker to async", mtime: Math.floor(Date.now() / 1000) - 86400 * 12, turns: 2, branch: "" }])),
   claudeTranscript: (root: string, id: string): Promise<string[]> => (inTauri ? invoke("claude_transcript", { root, id }) : /^[0-9a-f]{8}-[0-9a-f]{4}-/.test(id) && !demoTalked.has(id) ? Promise.resolve([]) : Promise.resolve([
     JSON.stringify({ type: "user", message: { role: "user", content: "fix the cart drawer count" } }),
-    JSON.stringify({ type: "assistant", message: { content: [{ type: "text", text: "Done: the drawer now shows the item count." }] } })])),
+    JSON.stringify({ type: "assistant", message: { id: "dm1", model: "claude-opus-5-5", usage: { input_tokens: 12, output_tokens: 80, cache_read_input_tokens: 18000, cache_creation_input_tokens: 2000 }, content: [{ type: "tool_use", id: "dt1", name: "Read", input: { file_path: root + "/resources/js/cart.ts" } }] } }),
+    JSON.stringify({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: "dt1", content: "export const count = 0;" }] } }),
+    JSON.stringify({ type: "assistant", message: { id: "dm2", model: "claude-opus-5-5", usage: { input_tokens: 4, output_tokens: 40, cache_read_input_tokens: 20000, cache_creation_input_tokens: 100 }, content: [{ type: "text", text: "Done: the drawer now shows the **item count**." }] } })])),
   // WKWebView blocks window.open; links must go through the opener plugin.
   openUrl: (url: string): Promise<void> => (inTauri ? openUrl(url) : (window.open(url, "_blank"), Promise.resolve())),
   claudeStop: (id: string): Promise<void> => (inTauri ? invoke("claude_stop", { id }) : (demoStop(id), Promise.resolve())),
