@@ -69,12 +69,24 @@ await pg.locator('.pane.focus [aria-label="CLI screen"]').click(); await pg.wait
 check("the CLI screen chip opens it again, with what it showed before", (await pg.locator('.pane.focus .clidrawer .xterm-rows').innerText()).includes("typed in the cli"));
 await pg.locator('.pane.focus [aria-label="Close CLI screen"]').click();
 
-// a dialog of the CLI's own opens its screen by itself, and it closes again when the CLI goes on
+// a question only the CLI can take: a card in the chat (no popup); you open the CLI when you want
 await say("trigger a cli dialog please", 400);
-check("a dialog the chat cannot show opens the real CLI by itself", await pg.locator('.pane.focus .clidrawer').isVisible());
-await pg.waitForTimeout(1200);
-check("…and it closes by itself when the CLI goes on", (await pg.locator('.pane.focus .clidrawer').count()) === 0);
-await pg.waitForTimeout(2600);
+const wait = pg.locator('.pane.focus [aria-label="Waiting in the CLI"]');
+check("a question only the CLI can take shows as a card in the chat, not a popup", await wait.isVisible() && (await pg.locator('.pane.focus .clidrawer').count()) === 0 && (await wait.innerText()).includes("safety check"));
+await wait.locator("button", { hasText: "Answer in CLI" }).click(); await pg.waitForTimeout(300);
+check("Answer in CLI opens the real CLI", await pg.locator('.pane.focus .clidrawer').isVisible());
+await pg.locator('.pane.focus [aria-label="Back to chat"]').click(); await pg.waitForTimeout(2600);
+check("…and the card goes when the CLI goes on", (await wait.count()) === 0);
+await pg.waitForTimeout(1500);
+
+// a mode chosen during a turn: the chip says it applies after the turn, then it does
+await say("give me a long reply", 500);
+const modeChip = pg.locator('.pane.focus [aria-label^="Permission mode"]');
+const before = (await modeChip.innerText()).trim();
+await modeChip.click(); await pg.waitForTimeout(1200);
+check("changing the mode during a turn shows both: what the CLI runs now and what comes after the turn", (await modeChip.innerText()).includes(before + " →") && (await modeChip.innerText()).includes("after this turn"));
+await pg.waitForFunction(() => !document.querySelector('.pane.focus [aria-label="Stop"]'), null, { timeout: 20000 }); await pg.waitForTimeout(600);
+check("…and when the turn ends, the chip shows the new mode", !(await modeChip.innerText()).includes("after this turn") && (await modeChip.innerText()).trim() !== before);
 
 // no Tern queue on the CLI engine: a message typed while Claude works goes straight to the CLI (it queues it itself)
 await say("first long task", 300);

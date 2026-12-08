@@ -200,8 +200,9 @@ pub enum Out { Stop }
 impl Translator {
     /** The chat answered a permission request. */
     pub fn answered(&mut self, id: &str) { self.waiting.remove(id); }
-    /** Ask the chat to show the real CLI (a dialog of its own, or a start screen). */
-    pub fn show_screen(&mut self, why: &str) -> Value { self.screen_open = true; json!({"type": "tern", "what": "terminal", "why": why}) }
+    /** Tell the chat that the CLI waits for an answer only it can take (a safety check, a start screen, an MCP form):
+     *  the chat shows a card with "Answer in CLI" (no popup). */
+    pub fn show_screen(&mut self, why: &str) -> Value { self.screen_open = true; json!({"type": "tern", "what": "cli_waiting", "why": why}) }
     /** The CLI went on (it printed, ran a tool or finished): the screen we opened can close again. */
     fn moved_on(&mut self, out: &mut Vec<Value>) { if self.screen_open && self.waiting.is_empty() { self.screen_open = false; out.push(json!({"type": "tern", "what": "terminal_done"})); } }
     fn open_turn(&mut self, out: &mut Vec<Value>) {
@@ -761,7 +762,7 @@ mod tests {
         assert_eq!(r[0]["rate_limit_info"]["unifiedWindows"]["five_hour"]["utilization"], 0.89);
         assert!(t.status(json!({"rate_limits": {"five_hour": {"used_percentage": 89, "resets_at": 1796712600}}})).is_empty(), "only when it changes");
         let (o, _) = t.hook(&json!({"hook_event_name": "Notification", "notification_type": "permission_prompt", "message": "Claude needs your permission"}), &mut vec![]);
-        assert_eq!(o[0]["what"], "terminal");
+        assert_eq!(o[0]["what"], "cli_waiting");
     }
 
     #[test]
@@ -774,10 +775,10 @@ mod tests {
         t.answered("q1");
         // after that, a question the chat never received (a CLI safety check) does open the CLI
         let (o, _) = t.hook(&json!({"hook_event_name": "Notification", "notification_type": "permission_prompt", "message": "Claude needs your permission to use Bash"}), &mut sent);
-        assert_eq!(o[0]["what"], "terminal", "a safety-check question only the CLI can take: shown");
+        assert_eq!(o[0]["what"], "cli_waiting", "a safety-check question only the CLI can take: a card in the chat");
         // a dialog the chat does not handle (an MCP server asking for input) does open it…
         let (o, _) = t.hook(&json!({"hook_event_name": "Notification", "notification_type": "elicitation_dialog", "message": "Server wants input"}), &mut sent);
-        assert_eq!(o[0]["what"], "terminal");
+        assert_eq!(o[0]["what"], "cli_waiting");
         // …and it closes once the CLI goes on
         let o = t.log_line(&line(json!({"type": "assistant", "message": {"id": "m9", "content": [{"type": "text", "text": "ok"}]}})));
         assert!(o.iter().any(|v| v["what"] == "terminal_done"));
@@ -1240,7 +1241,8 @@ mod live_auto {
             session: Sess { resume: None, fork: false, new_id: new_uuid(), mode: "auto".into(), model: None, effort: None, add_dirs: vec![], tap: true } },
             Arc::new(move |v| g2.lock().unwrap().push(v)), Arc::new(|_| {}), Arc::new(|_| {})).unwrap();
         let t = Instant::now(); while t.elapsed() < Duration::from_secs(30) && !got.lock().unwrap().iter().any(|v| v["subtype"] == "init") { std::thread::sleep(Duration::from_millis(100)); }
-        eng.write(&json!({"type": "user", "message": {"role": "user", "content": "Run these with Bash, one call each: `ls src`, `git status --short | head -3`, `wc -l package.json`. Then say done."}}).to_string()).unwrap();
+        let prompt = std::env::var("TERN_AUTO_PROMPT").unwrap_or_else(|_| "Run these with Bash, one call each: `ls src`, `git status --short | head -3`, `wc -l package.json`. Then say done.".into());
+        eng.write(&json!({"type": "user", "message": {"role": "user", "content": prompt}}).to_string()).unwrap();
         let t = Instant::now();
         while t.elapsed() < Duration::from_secs(120) {
             std::thread::sleep(Duration::from_millis(300));

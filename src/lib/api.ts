@@ -118,8 +118,8 @@ function demoWrite(id: string, line: string): Promise<void> {
       return Promise.resolve();
     }
     if (demoCli.has(id) && t.includes("cli dialog")) { // like an MCP server asking for input: the engine shows the CLI, then the CLI goes on
-      demoEmit(id, { type: "tern", what: "busy" }); demoEmit(id, { type: "tern", what: "terminal", why: "An MCP server wants input" });
-      setTimeout(() => demoEmit(id, { type: "tern", what: "terminal_done" }), 900);
+      demoEmit(id, { type: "tern", what: "busy" }); demoEmit(id, { type: "tern", what: "cli_waiting", why: "A safety check: the command removes files" });
+      setTimeout(() => demoEmit(id, { type: "tern", what: "terminal_done" }), 2500);
     }
     demoTurn(id, t);
   }

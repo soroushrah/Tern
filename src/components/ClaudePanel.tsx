@@ -264,10 +264,11 @@ function SessionPane({ p, s, index, multi, focused }: { p: Project; s?: Session;
   const changed = Object.keys(p.git).length;
   const MODES = ["manual", "acceptEdits", "auto", "plan", "bypassPermissions"];
   const MODE_LABEL: Record<string, string> = { manual: "Ask every time", default: "Ask every time", acceptEdits: "Auto-edit", auto: "Auto (Claude decides)", plan: "Plan", bypassPermissions: "Skip permissions" };
-  const modeLabel = MODE_LABEL[s?.mode ?? "acceptEdits"];
+  const modeLabel = MODE_LABEL[s?.mode ?? "acceptEdits"] + (s?.pendingMode ? ` → ${MODE_LABEL[s.pendingMode]} after this turn` : "");
   const toggleMode = () => {
     if (!s) return;
-    const next = MODES[(MODES.indexOf(s.mode === "default" ? "manual" : s.mode) + 1) % MODES.length];
+    const cur = s.pendingMode ?? s.mode;
+    const next = MODES[(MODES.indexOf(cur === "default" ? "manual" : cur) + 1) % MODES.length];
     if (next === "bypassPermissions" && !confirm("Skip permissions starts Claude with --dangerously-skip-permissions: it runs any command and edits any file without asking. Continue?")) return;
     setSessionMode(next, s.id);
   };
@@ -476,6 +477,7 @@ function SessionPane({ p, s, index, multi, focused }: { p: Project; s?: Session;
         </div>}
         {changed > 0 && changed !== hideChanged && (!multi || focused) && <div className="changes"><Icon n="diff" c="var(--clay)" /><span>{changed} file{changed > 1 ? "s" : ""} changed</span><span className="spacer" /><button className="primary" onClick={() => setCenter("review")}>Review</button><button className="iconbtn" aria-label="Hide changes bar" title="Hide (it comes back if more files change)" onClick={() => setHideChanged(changed)}>✕</button></div>}
         {statusLine && <div className="statusline" aria-label="Status line">{statusLine}</div>}
+        {s?.engine === "cli" && s.cliWait && !s.cliTerm && <div className="card cliwait" role="status" aria-label="Waiting in the CLI"><Icon n="term" s={14} /><span><b>Claude is waiting for an answer in the CLI.</b> {s.cliWait}</span><span className="spacer" /><button className="primary" onClick={() => useStore.getState().showCliTerm(s.id, true)}>Answer in CLI</button></div>}
         <div className="composer">
           {imgs.length > 0 && <div className="imgs">{imgs.map((u, i) => <span key={i} className="imgchip"><img src={u} alt="pasted" /><button aria-label="Remove image" onClick={() => setImgs(imgs.filter((_, j) => j !== i))}>✕</button></span>)}</div>}
           <div className="tawrap">{ghost && <div className="sugghost" aria-label="Suggested prompt" title="→ or Tab to use it, or just type something else">{s!.suggestion}<kbd>→</kbd></div>}

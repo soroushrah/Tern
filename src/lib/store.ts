@@ -17,6 +17,8 @@ export interface Session extends ConvoFields {
   modelPref?: string; effort?: string; addDirs?: string[]; color?: string; queue?: string[]; fork?: boolean; restart?: boolean;
   /** "cli": the real interactive claude runs hidden behind this chat (see clieng.rs); otherwise `claude -p` (stream). */
   engine?: "cli"; /** the real CLI screen is showing: "auto" = the engine opened it for a dialog of the CLI's own (closes when the CLI goes on), "manual" = you opened it */ cliTerm?: "auto" | "manual"; /** why the engine opened it */ cliWhy?: string;
+  /** the CLI waits for an answer only it can take (shown as a card with "Answer in CLI") */ cliWait?: string;
+  /** a mode chosen during a turn: the CLI restarts in it when the turn ends (the chip shows both) */ pendingMode?: string;
 }
 export interface Worktree { path: string; branch: string; base: string; baseSha: string; merged?: boolean }
 /** Claude pane layouts: one, two side by side, two stacked, three (two on top, one below), four (2×2). */
@@ -548,8 +550,14 @@ export const useStore = create<S>((set, get) => {
     },
     setSessionMode: (mode, sid) => {
       const p = cur(); const id = sid ?? p?.activeSession; if (!p || !id) return;
-      patchSession(p.id, id, () => ({ mode }));
-      if (sessOf(id)?.engine === "cli") { // the CLI starts again in that mode (same conversation); a quick series of clicks restarts it once
+      const cs = sessOf(id);
+      if (cs?.engine === "cli" && live.has(id) && (cs.status === "working" || cs.status === "waiting")) {
+        // during a turn the CLI keeps its mode until the turn ends (a restart would stop the work); the chip shows both
+        patchSession(p.id, id, (x) => ({ pendingMode: mode === x.mode ? undefined : mode, restart: mode !== x.mode }));
+        return;
+      }
+      patchSession(p.id, id, () => ({ mode, pendingMode: undefined }));
+      if (cs?.engine === "cli") { // the CLI starts again in that mode (same conversation); a quick series of clicks restarts it once
         clearTimeout(modeTimers.get(id));
         modeTimers.set(id, setTimeout(() => { modeTimers.delete(id); const x = sessOf(id); if (!x || !live.has(id)) return;
           if (x.status === "working" || x.status === "waiting") patchSession(p.id, id, () => ({ restart: true })); else get().restartSession(id); }, 900));
@@ -816,7 +824,8 @@ function applyEv(id: string, ev: Ev) {
       useStore.getState().reloadClean(proj.id); useStore.getState().refreshGit(proj.id);
     }
     if (ev.t === "tern" && ev.what === "mode" && ev.mode) mapSession(e.id, () => ({ mode: ev.mode! }));
-    if (ev.t === "tern" && ev.what === "terminal_done") mapSession(e.id, (x) => (x.cliTerm === "auto" ? { cliTerm: undefined } : {}));
+    if (ev.t === "tern" && ev.what === "terminal_done") mapSession(e.id, (x) => ({ cliWait: undefined, ...(x.cliTerm === "auto" ? { cliTerm: undefined } : {}) }));
+    if (ev.t === "tern" && ev.what === "cli_waiting") { mapSession(e.id, () => ({ cliWait: ev.text || "It is asking something only the CLI can take" })); if (typeof document !== "undefined" && !document.hasFocus()) void api.notify("Claude is waiting in the CLI", `${proj.name}: ${ev.text ?? "an answer"}`); }
     if (ev.t === "tern" && ev.what === "terminal") { mapSession(e.id, (x) => ({ cliTerm: x.cliTerm ?? "auto", cliWhy: ev.text })); if (typeof document !== "undefined" && !document.hasFocus()) void api.notify("Claude needs you in the CLI", `${proj.name}: ${ev.text ?? "a dialog is open"}`); }
     if (ev.t === "perm" && typeof document !== "undefined" && !document.hasFocus()) void api.notify("Claude needs your answer", `${proj.name}: ${ev.tool === "AskUserQuestion" ? "a question" : ev.tool === "ExitPlanMode" ? "a plan to approve" : "permission for " + ev.tool}`);
     if (ev.t === "result") onTurnEnd(e.id, ev.error);
@@ -859,7 +868,7 @@ function onTurnEnd(sid: string, failed: boolean) {
   })();
   if (!sess.wt) { st.reloadClean(proj.id); st.refreshGit(proj.id); }
   if (typeof document !== "undefined" && !document.hasFocus()) void api.notify(failed ? "Claude hit an error" : "Claude finished", proj.name);
-  if (sess.restart) { intentionalStop.add(sid); api.claudeStop(sid); live.delete(sid); mapSession(sid, () => ({ restart: false })); }
+  if (sess.restart) { intentionalStop.add(sid); api.claudeStop(sid); live.delete(sid); mapSession(sid, (x) => ({ restart: false, ...(x.pendingMode ? { mode: x.pendingMode, pendingMode: undefined } : {}) })); }
   const next = sess.queue?.[0];
   if (next !== undefined) { mapSession(sid, (x) => ({ queue: (x.queue ?? []).slice(1) })); setTimeout(() => void useStore.getState().send(next, sid), 50); }
 }
