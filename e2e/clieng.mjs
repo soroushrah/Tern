@@ -16,9 +16,11 @@ await say("hello there", 2500);
 check("a new session starts on the CLI engine (the default)", (await chip.innerText()) === "CLI");
 await chip.click(); await pg.waitForTimeout(300);
 check("the chip switches it to the Stream engine", (await chip.innerText()) === "Stream" && (await pg.locator('.pane.focus [aria-label="CLI screen"]').count()) === 0);
+check("a Stream session has Continue in terminal", (await pg.locator('.pane.focus [aria-label="Continue in terminal"]').count()) === 1);
 await say("on stream", 2600);
 await chip.click(); await pg.waitForTimeout(300);
 check("…and back to CLI", (await chip.innerText()) === "CLI" && (await pg.locator('.pane.focus [aria-label="CLI screen"]').count()) === 1);
+check("a CLI session has one terminal chip (its CLI screen), not Continue in terminal", (await pg.locator('.pane.focus [aria-label="Continue in terminal"]').count()) === 0);
 const users0 = await stream.locator(".user").count();
 await say("hello again", 2600);
 check("the same chat keeps going on the CLI engine (your message, Claude's reply)", (await stream.locator(".user").count()) === users0 + 1 && (await stream.innerText()).includes("demo reply"));
@@ -27,7 +29,7 @@ check("the same chat keeps going on the CLI engine (your message, Claude's reply
 await say("/mcp", 600);
 const drawer = pg.locator('.pane.focus [aria-label="CLI screen"].clidrawer');
 check("/mcp hands over to the real CLI and shows its screen", await drawer.isVisible() && (await drawer.locator(".xterm-rows").innerText()).includes("Claude Code (demo CLI engine)"));
-check("the CLI screen opens as a window over the chat (input box covered too)", await pg.evaluate(() => { const d = document.querySelector(".pane.focus .cliscrim").getBoundingClientRect(); const c = document.querySelector(".pane.focus .composer").getBoundingClientRect(); return d.top <= c.top && d.bottom >= c.bottom; }));
+check("the CLI screen fills the chat pane (input box covered too), Back to chat at the top", (await drawer.locator('[aria-label="Back to chat"]').count()) === 1 && await pg.evaluate(() => { const d = document.querySelector(".pane.focus .clidrawer").getBoundingClientRect(); const c = document.querySelector(".pane.focus .composer").getBoundingClientRect(); return d.top <= c.top && d.bottom >= c.bottom; }));
 check("…not Tern's own MCP screen", (await pg.locator('.pane.focus [aria-label="Claude Code MCP"], .pane.focus .screen').count()) === 0);
 check("…and the chat is not left 'working'", (await pg.locator('.pane.focus [aria-label="Stop"]').count()) === 0);
 
