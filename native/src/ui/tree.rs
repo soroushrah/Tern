@@ -1,0 +1,54 @@
+//! The project tree (FileTree.tsx): folders first, file badges, git colours and codes, Claude's edits, expand on click.
+use crate::core::fsx::{self, Entry};
+use crate::theme::Theme;
+use crate::ui::kit::*;
+use gpui_kit::prelude::*;
+use gpui_kit::{div, px, rgb, AnyElement, FontWeight, Hsla, SharedString};
+use std::collections::HashMap;
+
+pub fn git_color(t: &Theme, code: &str) -> Hsla { match code { "M" => t.amber, "A" | "?" => t.green, "D" => t.red, "R" => t.blue, _ => t.tree_tx } }
+
+/// The badge in front of a file name (.badge): its label on a 15%-tinted pill in the kind's colour.
+pub fn file_badge(path: &str, w: f32) -> AnyElement {
+    let (l, c) = fsx::badge(fsx::kind_of(path));
+    let col: Hsla = rgb(c).into();
+    div().w(px(w)).h(px(16.)).flex_none().rounded(px(5.)).bg(col.opacity(0.15)).text_color(col).text_size(px(11.)).font_weight(FontWeight::BOLD)
+        .flex().items_center().justify_center().child(l).into_any_element()
+}
+
+#[derive(Default)]
+pub struct TreeState { pub dirs: HashMap<String, Vec<Entry>> }
+impl TreeState {
+    pub fn load(&mut self, dir: &str) { if let Ok(v) = fsx::list_dir(std::path::Path::new(dir)) { self.dirs.insert(dir.to_string(), v); } }
+}
+
+pub struct RowInfo { pub path: String, pub is_dir: bool, pub name: String, pub depth: usize, pub open: bool }
+
+/// The visible rows, in order.
+pub fn rows(st: &TreeState, root: &str, expanded: &HashMap<String, bool>) -> Vec<RowInfo> {
+    let mut out = vec![];
+    fn walk(st: &TreeState, dir: &str, depth: usize, ex: &HashMap<String, bool>, out: &mut Vec<RowInfo>) {
+        for e in st.dirs.get(dir).into_iter().flatten() {
+            let open = e.is_dir && *ex.get(&e.path).unwrap_or(&false);
+            out.push(RowInfo { path: e.path.clone(), is_dir: e.is_dir, name: e.name.clone(), depth, open });
+            if open { walk(st, &e.path, depth + 1, ex, out); }
+        }
+    }
+    walk(st, root, 0, expanded, &mut out);
+    out
+}
+
+/// One row (.trow): 28px, radius 8, indent 10 + 16 per level.
+pub fn row(t: &Theme, r: &RowInfo, active: bool, git: &HashMap<String, String>, touched: bool) -> gpui_kit::Stateful<gpui_kit::Div> {
+    let g = git.get(&r.path).cloned();
+    let dirty = r.is_dir && !r.open && git.keys().any(|k| k.starts_with(&format!("{}/", r.path)));
+    div().id(SharedString::from(format!("t:{}", r.path))).h(px(28.)).flex().items_center().gap(px(7.)).pr(px(12.)).mx(px(6.)).rounded(px(8.))
+        .pl(px(10. + r.depth as f32 * 16.)).text_color(t.tree_tx).hover(|s| s.bg(t.hover))
+        .when(active, |d| d.bg(t.island2).text_color(t.tx).font_weight(FontWeight::MEDIUM))
+        .child(if r.is_dir { icon(if r.open { "chevd" } else { "chev" }, 13., t.fa).into_any_element() } else { div().w(px(13.)).flex_none().into_any_element() })
+        .child(if r.is_dir { icon("folder", 16., if r.open { rgb(0x7f8cff).into() } else { t.mu }).into_any_element() } else { file_badge(&r.path, 22.) })
+        .child(div().flex_1().overflow_hidden().whitespace_nowrap().text_ellipsis().when_some(g.clone(), |d, g| d.text_color(git_color(t, &g))).child(r.name.clone()))
+        .when(touched, |d| d.child(div().size(px(6.)).rounded(px(3.)).bg(t.clay).flex_none()))
+        .when_some(g, |d, g| d.child(div().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(git_color(t, &g)).child(if g == "?" { "U".to_string() } else { g })))
+        .when(dirty, |d| d.child(div().size(px(6.)).rounded(px(3.)).bg(t.amber).flex_none()))
+}
