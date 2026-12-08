@@ -41,7 +41,7 @@ export interface Project {
   restore?: Restore; asleep?: boolean; lastActive: number; split: Split; panes: string[];
 }
 export type Overlay = null | "search" | "switcher" | "commit" | "settings" | "run";
-export type Center = "editor" | "review";
+export type Center = "editor" | "review" | "cli";
 export interface Settings { theme: "dark" | "light"; fontSize: number; formatOnSave: boolean; claudeMode: string; copyOnSelect: boolean; autoSave: boolean; buildMode: "auto" | "low" | "fast"; parallelBuilds: "auto" | "on" | "off"; javaHome: string; androidHome: string; model: string; effort: string; keepWarmMin: number; suggestPrompts: boolean; showThinking: boolean; chatSize: number; vimInput: boolean; chrome: boolean; uiZoom: number; chatFont: "sans" | "serif" | "mono" }
 export interface Layout { tree: number; claude: number; term: number; claudeDock: "side" | "bottom"; claudeH: number; claudeOpen: boolean; claudeMax: boolean; treeOpen?: boolean }
 
@@ -634,9 +634,9 @@ export const useStore = create<S>((set, get) => {
       if (!s.cliId) { get().flash("Send a message first — there is no conversation to continue yet"); return; }
       if (live.has(sid)) { intentionalStop.add(sid); api.claudeStop(sid); live.delete(sid); }
       patchSession(p.id, sid, () => ({ status: "idle" }));
-      const dir = cwdOf(p, s).replace(/'/g, "'\\''");
-      get().runTask({ id: "claude-cli", group: "Scripts", title: "Claude CLI · " + (s.title || "session"), cmd: `cd '${dir}' && claude --resume ${s.cliId}`, heavy: false, needs: [] });
-      get().flash("Opened in the terminal below. When you are done there, ↻ Restart here to load what happened.");
+      const cwd = cwdOf(p, s), cliId = s.cliId, title = s.title || "session", root = p.root;
+      void import("./cli").then(({ useCli }) => { useCli.getState().add(root, cwd, { sid: cliId, title }); set({ center: "cli" }); });
+      get().flash("Opened in the Claude CLI view. When you are done there, ↻ Restart here to load what happened.");
     },
     addDir: (sid, dir) => { const p = projOf(sid); if (!p) return; patchSession(p.id, sid, (x) => ({ addDirs: [...new Set([...(x.addDirs ?? []), dir])] })); get().restartSession(sid); },
     setColor: (sid, c) => { const p = projOf(sid); if (p) patchSession(p.id, sid, () => ({ color: c })); },

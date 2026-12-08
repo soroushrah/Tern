@@ -12,6 +12,8 @@ const opened = new Set<string>();
 /** Set by the store: copy-on-select setting, a toast, and the exit of a task process. */
 export const hooks = { copyOnSelect: () => true, copied: () => {}, exit: (_id: string, _code: number | null) => {} };
 let wired = false;
+/** Per-terminal exit callbacks (the Claude CLI view uses these to show "session ended"). */
+export const onExit = new Map<string, (code: number | null) => void>();
 
 const css = (n: string) => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
 export const themeOf = () => ({ background: css("--island"), foreground: css("--tx"), cursor: css("--blue"), selectionBackground: css("--sel"),
@@ -26,7 +28,7 @@ export async function wireTerms() {
     if (i && e.data) i.term.write(Uint8Array.from(atob(e.data), (c) => c.charCodeAt(0)));
     if (e.exit) {
       i?.term.write(e.code != null && e.code !== 0 ? `\r\n\x1b[31m[exited with code ${e.code}]\x1b[0m\r\n` : "\r\n\x1b[2m[process exited]\x1b[0m\r\n");
-      hooks.exit(e.id, e.code ?? null);
+      hooks.exit(e.id, e.code ?? null); onExit.get(e.id)?.(e.code ?? null);
     }
   });
 }
@@ -57,6 +59,14 @@ export function openShell(id: string, cwd: string) {
   if (opened.has(id)) return i;
   opened.add(id);
   wireTerms().then(() => api.termOpen(id, cwd, i.term.cols || 80, i.term.rows || 24));
+  return i;
+}
+/** A terminal that runs one command (through the login shell, so PATH matches a normal terminal) instead of a shell. */
+export function openCommand(id: string, cwd: string, command: string) {
+  const i = make(id);
+  if (opened.has(id)) return i;
+  opened.add(id);
+  wireTerms().then(() => api.termOpen(id, cwd, i.term.cols || 100, i.term.rows || 30, command));
   return i;
 }
 export function note(id: string, text: string) { make(id).term.write(`\r\n\x1b[2m${text}\x1b[0m\r\n`); }

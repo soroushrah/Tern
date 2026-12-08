@@ -1,3 +1,4 @@
+import { CliView } from "./components/CliView";
 import { useEffect } from "react";
 import { useStore, wireClaude } from "./lib/store";
 import { wireTerms } from "./lib/terms";
@@ -94,11 +95,12 @@ export default function App() {
             <button className={s.showTree ? "active" : ""} aria-label="Project" onClick={() => runAction("ActivateProjectToolWindow")}><Icon n="folder" s={18} /></button>
             <button className={s.center === "review" ? "active" : ""} aria-label="Review changes" onClick={() => runAction("Tern.ReviewChanges")}><Icon n="diff" s={18} /></button>
             <button className={s.showClaude ? "active" : ""} aria-label="Claude" onClick={() => setClaude(!s.showClaude)}><ClaudeMark s={20} dim={!s.showClaude} /></button>
+            <button className={"clirail" + (s.center === "cli" ? " active" : "")} aria-label="Claude CLI" title="Claude CLI: the real interactive claude, split, with Tern's input bar" onClick={() => s.setCenter(s.center === "cli" ? "editor" : "cli")}><ClaudeMark s={16} dim={s.center !== "cli"} /><i>›_</i></button>
             <button className={s.showTerm ? "active" : ""} aria-label="Terminal" onClick={() => runAction("ActivateTerminalToolWindow")}><Icon n="term" s={18} /></button>
           </nav>
           {s.showTree && s.center !== "review" && <><div style={{ width: s.layout.tree, flex: "none", display: "flex", minWidth: 0 }}><FileTree p={p} /></div><Resizer dir="x" onStart={() => s.layout.tree} onDrag={(v, d) => s.setLayout({ tree: Math.max(160, Math.min(520, v + d)) })} /></>}
           <div className="center">
-            {claudeFull ? <ClaudePanel p={p} /> : s.center === "review" ? <Review p={p} /> : <EditorArea p={p} />}
+            {s.center === "cli" ? <CliView p={p} /> : claudeFull ? <ClaudePanel p={p} /> : s.center === "review" ? <Review p={p} /> : <EditorArea p={p} />}
             {s.showTerm && p.terms.length > 0 && <>
               <Resizer dir="y" onStart={() => s.layout.term} onDrag={(v, d) => s.setLayout({ term: Math.max(100, Math.min(600, v - d)) })} />
               <div style={{ height: s.layout.term, flex: "none", display: "flex", minHeight: 0 }}><TerminalPanel p={p} /></div></>}

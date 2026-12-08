@@ -95,3 +95,11 @@ Ask in the chat: "make a small HTML page about X and publish it as an artifact" 
 - Suggested answer: when Claude ends with a question and options (e.g. "- No: … / - Yes: …"), the likely answer appears as grey text in the box within ~2 s; → or Tab makes it real, typing replaces it. The option Claude marks “recommended” is used directly; otherwise Tern asks Claude briefly on the side.
 - Every chat session gets a hidden one-line system note telling Claude to publish artifacts with publish_artifact (not shown in the chat). Sessions started before this update: press ↻ once.
 - publish_artifact speed/reliability: an update to an existing link takes ~8–13 s (checked 3/3). The helper uses the chat session's model, runs in ~/.tern/publisher without your MCP servers/hooks, allows only the Artifacts publish when Claude Code asks permission (public pages), and reports a failure reason within seconds. Its last run is logged at ~/.tern/publisher/last-run.log.
+
+## Claude CLI view (left menu, Claude mark with ›_)
+The real interactive `claude` (not `-p`), one session per pane, with Tern's input bar under it. Automated: `node e2e/cli.mjs` (needs `npm run dev`).
+- Click the ›_ Claude button in the left menu: a pane starts `claude --session-id <id>` in the project. Everything the CLI has works as in a terminal (Artifacts, / commands, dialogs).
+- Type in the bar, Enter sends; ⌥Enter or ⇧Enter for a new line (several lines go to the CLI as one paste). ✨ Improve (⌘⇧I) rewrites the draft first; 🎤 starts macOS Dictation; pasting an image passes it to the CLI (Ctrl+V).
+- With the bar empty, ↑ ↓ Enter Esc Tab ⇧Tab go to the CLI, for its own pickers and permission dialogs; Ctrl+C always does. You can also click into the CLI and type there.
+- Split · new session adds a pane beside the others; Resume… opens an earlier conversation (from the chat, a terminal or this view). ↻ restarts with `--resume`; ✕ closes (the conversation stays).
+- File paths in the output (src/x.ts:12) open in the editor. Open in chat (speech-bubble icon) moves the conversation to the chat view; the chat's Continue in terminal button opens it here.

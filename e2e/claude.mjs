@@ -254,9 +254,10 @@ check("Esc closes search and clears the highlights", (await fin.count()) === 0 &
 // restart this session's Claude
 await pg.locator('.pane.focus [aria-label="Restart Claude"]').click(); await pg.waitForTimeout(900);
 check("↻ restarts Claude for the session and keeps the conversation", (await pg.locator(".toast").allInnerTexts()).some((t) => t.includes("Claude restarted")) && (await stream.locator(".user").count()) > 3);
-// continue the same conversation in the interactive CLI (terminal panel)
-await pg.locator('.pane.focus [aria-label="Continue in terminal"]').click(); await pg.waitForTimeout(600);
-check("Continue in terminal opens a terminal tab running claude --resume for this session", (await pg.locator("body").innerText()).includes("Claude CLI ·"));
+// continue the same conversation in the interactive CLI (the Claude CLI view)
+await pg.locator('.pane.focus [aria-label="Continue in terminal"]').click(); await pg.waitForTimeout(900);
+check("Continue in terminal opens the Claude CLI view running claude --resume for this session", (await pg.locator('[aria-label="Claude CLI"].cliview .xterm-rows').last().innerText()).includes("claude --resume"));
+await pg.locator('nav [aria-label="Claude CLI"]').click(); await pg.waitForTimeout(400); // back to the chat
 // auto-scroll follows only while you are at the bottom
 await say("long reply please", 900);
 const atEnd = () => stream.evaluate((e) => e.scrollHeight - e.scrollTop - e.clientHeight < 48);
