@@ -1,0 +1,311 @@
+//! Port of src/lib/session.ts: apply Claude events to a session's conversation (the chat's state).
+
+use super::claude::*;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use regex::Regex;
+use std::sync::OnceLock;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Status { #[default] Idle, Working, Waiting, Done, Error }
+
+/// The part of a session that Claude's event stream drives.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Convo {
+    pub msgs: Vec<Msg>,
+    pub status: Status,
+    #[serde(rename = "cliId", skip_serializing_if = "Option::is_none")] pub cli_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")] pub model: Option<String>,
+    #[serde(skip)] pub info: Option<SessionInfo>,
+    #[serde(skip_serializing_if = "Option::is_none")] pub ctx: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")] pub window: Option<u64>,
+    pub usage: Usage,
+    pub cost: f64,
+    #[serde(rename = "lastTotal", skip)] pub last_total: f64,
+    #[serde(skip_serializing_if = "Option::is_none")] pub todos: Option<Vec<Todo>>,
+    #[serde(skip)] pub tasks: Vec<BgTask>,
+    #[serde(skip)] pub suggestion: Option<String>,
+    #[serde(skip)] pub thinking_tokens: Option<u64>,
+    #[serde(skip)] pub compacting: bool,
+    pub turns: u64,
+    #[serde(skip)] pub ctx_parts: Option<CtxParts>,
+}
+
+const RESULT_MAX: usize = 20000;
+
+fn map_tool(list: &mut [Msg], id: &str, f: &mut dyn FnMut(&mut Tool)) -> bool {
+    for m in list.iter_mut() {
+        if let Msg::Tool(t) = m {
+            if t.id == id { f(t); return true }
+            if !t.kids.is_empty() && map_tool(&mut t.kids, id, f) { return true }
+        }
+    }
+    false
+}
+
+fn merge_agent(base: Option<AgentInfo>, over: &Option<AgentInfo>) -> Option<AgentInfo> {
+    // { ...b.agent, ...clean(o.agent) }: what the card already knew wins over the fresh block
+    match (base, over) {
+        (Some(_b), Some(o)) => Some(o.clone()),
+        (b, None) => b,
+        (None, Some(o)) => Some(o.clone()),
+    }
+}
+
+/// Fold one complete assistant message (its blocks) into a message list, replacing the streamed versions of the same blocks.
+fn apply_blocks(list: &mut Vec<Msg>, blocks: Vec<Msg>, now: u64) {
+    for b in blocks {
+        match b {
+            Msg::Text { text, .. } => {
+                if let Some(i) = list.iter().position(|x| matches!(x, Msg::Text { open: true, .. })) { list[i] = Msg::Text { text, streaming: false, open: false }; }
+                else { list.push(Msg::Text { text, streaming: false, open: false }); }
+            }
+            Msg::Thinking { text, .. } => {
+                if let Some(i) = list.iter().position(|x| matches!(x, Msg::Thinking { open: true, .. })) {
+                    if let Msg::Thinking { text: ot, t0, ms, .. } = &list[i] {
+                        let nt = if text.is_empty() { ot.clone() } else { text };
+                        let nms = t0.map(|t| now.saturating_sub(t)).or(*ms);
+                        list[i] = Msg::Thinking { text: nt, streaming: false, open: false, ms: nms, t0: None };
+                    }
+                } else if !text.trim().is_empty() { list.push(Msg::Thinking { text, streaming: false, open: false, ms: None, t0: None }); }
+            }
+            Msg::Tool(bt) => {
+                if let Some(i) = list.iter().position(|x| matches!(x, Msg::Tool(t) if t.id == bt.id)) {
+                    if let Msg::Tool(o) = &mut list[i] {
+                        o.input = bt.input; o.summary = bt.summary; o.diff = bt.diff; o.open = false;
+                        o.t0 = o.t0.or(bt.t0);
+                        o.agent = if bt.agent.is_some() { merge_agent(bt.agent, &o.agent) } else { o.agent.clone() };
+                    }
+                } else { list.push(Msg::Tool(bt)); }
+            }
+            other => list.push(other),
+        }
+    }
+}
+
+fn grab(raw: &str, k: &str) -> Option<String> {
+    let re = Regex::new(&format!(r#""{}"\s*:\s*"((?:[^"\\]|\\.)*)"#, regex::escape(k))).ok()?;
+    let m = re.captures(raw)?.get(1)?.as_str().to_string();
+    serde_json::from_str::<String>(&format!("\"{m}\"")).ok().or_else(|| Some(m.replace("\\n", "\n").replace("\\\"", "\"")))
+}
+
+fn launched_re() -> &'static Regex { static R: OnceLock<Regex> = OnceLock::new(); R.get_or_init(|| Regex::new(r"(?i)^Async agent launched").unwrap()) }
+
+/// Apply one Claude event to a session. `now` is injected so tests are deterministic.
+pub fn reduce(s: &mut Convo, ev: Ev, now: u64) {
+    match ev {
+        Ev::Init { session_id, model, info } => {
+            if !session_id.is_empty() { s.cli_id = Some(session_id); }
+            if model.is_some() { s.model = model.clone(); }
+            s.info = Some(if info.tools > 0 || s.info.is_none() { info } else { let mut i = s.info.take().unwrap(); if info.model.is_some() { i.model = info.model; } i });
+        }
+        Ev::Ctx { used, size, parts } => { if used > 0 && size > 0 { s.ctx = Some(used); s.window = Some(size); s.ctx_parts = parts; } }
+        Ev::Tern { what, text, .. } => match what.as_str() {
+            "busy" => { if !matches!(s.status, Status::Working | Status::Waiting) { s.status = Status::Working; } }
+            "prompt" => if let Some(t) = text {
+                let start = s.msgs.len().saturating_sub(12);
+                let recent: Vec<String> = s.msgs[start..].iter().filter_map(|m| if let Msg::User { text, .. } = m { Some(text.trim().to_string()) } else { None }).collect();
+                if recent.iter().any(|r| r == t.trim()) { if !matches!(s.status, Status::Working | Status::Waiting) { s.status = Status::Working; } }
+                else { s.msgs.push(Msg::User { text: t, images: vec![] }); s.status = Status::Working; }
+            },
+            "slash" => { if s.status == Status::Working { s.status = Status::Idle; } }
+            "drop_open" => s.msgs.retain(|m| !matches!(m, Msg::Text { open: true, .. } | Msg::Thinking { open: true, .. })),
+            _ => {}
+        },
+        Ev::Start { block, id, name } => {
+            let m = match block {
+                Block::Text => Msg::Text { text: String::new(), streaming: true, open: true },
+                Block::Thinking => Msg::Thinking { text: String::new(), streaming: true, open: true, ms: None, t0: Some(now) },
+                Block::Tool => { let n = name.unwrap_or_default(); Msg::Tool(Box::new(Tool { raw: None, id: id.unwrap_or_default(), agent: is_agent_tool(&n).then(|| AgentInfo { task_id: None, description: String::new(), kind: "agent".into(), status: AgentStatus::Running, tokens: 0, tools: 0, ms: 0, last: None, background: false }), name: n, summary: String::new(), input: None, diff: None, state: ToolState::Run, result: None, t0: Some(now), ms: None, open: true, kids: vec![] })) }
+            };
+            s.msgs.push(m);
+            if s.status != Status::Waiting { s.status = Status::Working; }
+        }
+        Ev::Delta { block, text } => {
+            let pos = s.msgs.iter().rposition(|m| match (block, m) { (Block::Text, Msg::Text { streaming: true, .. }) => true, (Block::Thinking, Msg::Thinking { streaming: true, .. }) => true, _ => false });
+            match pos {
+                None => s.msgs.push(if block == Block::Text { Msg::Text { text, streaming: true, open: true } } else { Msg::Thinking { text, streaming: true, open: true, ms: None, t0: Some(now) } }),
+                Some(i) => match &mut s.msgs[i] { Msg::Text { text: t, .. } | Msg::Thinking { text: t, .. } => t.push_str(&text), _ => {} },
+            }
+        }
+        Ev::Stop => {
+            if let Some(i) = s.msgs.iter().rposition(|m| matches!(m, Msg::Text { streaming: true, .. } | Msg::Thinking { streaming: true, .. })) {
+                match &mut s.msgs[i] {
+                    Msg::Thinking { streaming, ms, t0, .. } => { *streaming = false; if let Some(t) = t0 { *ms = Some(now.saturating_sub(*t)); } }
+                    Msg::Text { streaming, .. } => *streaming = false,
+                    _ => {}
+                }
+            }
+        }
+        Ev::Blocks { blocks, parent, ctx, .. } => {
+            if let Some(c) = ctx.filter(|c| *c > 0) { s.ctx = Some(c); }
+            if let Some(p) = parent {
+                map_tool(&mut s.msgs, &p, &mut |t| apply_blocks(&mut t.kids, blocks.clone(), now));
+            } else {
+                let todos = blocks.iter().rev().find_map(|b| if let Msg::Tool(t) = b { (t.name == "TodoWrite").then(|| t.input.as_ref().and_then(|i| i["todos"].as_array().cloned())).flatten() } else { None });
+                apply_blocks(&mut s.msgs, blocks, now);
+                if let Some(td) = todos { s.todos = Some(td.into_iter().filter_map(|v| serde_json::from_value(v).ok()).collect()); }
+            }
+        }
+        Ev::Results { items, .. } => {
+            for (id, text, err) in items {
+                let launched = launched_re().is_match(text.trim());
+                map_tool(&mut s.msgs, &id, &mut |t| {
+                    t.state = if err { ToolState::Err } else { ToolState::Done };
+                    t.result = Some(text.chars().take(RESULT_MAX).collect());
+                    t.ms = t.t0.map(|x| now.saturating_sub(x)).or(t.ms);
+                    if let Some(a) = t.agent.as_mut() {
+                        if launched && !err { a.background = true; }
+                        else if a.status == AgentStatus::Running { a.status = if err { AgentStatus::Failed } else { AgentStatus::Done }; }
+                    }
+                });
+            }
+        }
+        Ev::Agent { tool_use_id, patch } => {
+            map_tool(&mut s.msgs, &tool_use_id, &mut |t| {
+                let a = t.agent.get_or_insert(AgentInfo { task_id: None, description: String::new(), kind: "agent".into(), status: AgentStatus::Running, tokens: 0, tools: 0, ms: 0, last: None, background: false });
+                if let Some(v) = &patch.task_id { a.task_id = Some(v.clone()); }
+                if let Some(v) = &patch.description { a.description = v.clone(); }
+                if let Some(v) = &patch.kind { a.kind = v.clone(); }
+                if let Some(v) = patch.status { a.status = v; }
+                if let Some(v) = patch.tokens { a.tokens = v; }
+                if let Some(v) = patch.tools { a.tools = v; }
+                if let Some(v) = patch.ms { a.ms = v; }
+                if let Some(v) = &patch.last { a.last = Some(v.clone()); }
+                if let Some(v) = patch.background { a.background = v; }
+            });
+        }
+        Ev::Tasks { tasks } => s.tasks = tasks,
+        Ev::ToolInput { partial } => {
+            if let Some(i) = s.msgs.iter().rposition(|m| matches!(m, Msg::Tool(t) if t.state == ToolState::Run && t.open)) {
+                if let Msg::Tool(t) = &mut s.msgs[i] {
+                    let raw = format!("{}{}", t.raw.clone().unwrap_or_default(), partial);
+                    let mut input = t.input.clone().unwrap_or_else(|| Value::Object(Default::default()));
+                    for k in ["command", "file_path", "path", "pattern", "url", "description", "prompt", "content", "old_string", "new_string"] { if let Some(v) = grab(&raw, k) { input[k] = Value::String(v); } }
+                    let pick = |keys: &[&str]| keys.iter().find_map(|k| input[*k].as_str().map(String::from));
+                    let summary = if t.name == "Bash" { pick(&["description", "command"]) } else { pick(&["file_path", "path", "pattern", "url", "description"]) }.unwrap_or_else(|| t.summary.clone());
+                    t.summary = summary.split('\n').next().unwrap_or("").chars().take(120).collect();
+                    t.raw = Some(raw); t.input = Some(input);
+                }
+            }
+        }
+        Ev::ThinkingTokens { n } => s.thinking_tokens = Some(n),
+        Ev::Status { status } => s.compacting = status.as_deref() == Some("compacting"),
+        Ev::Compact { before } => {
+            s.msgs.push(Msg::Notice { text: match before { Some(b) => format!("Conversation compacted (was {}k tokens)", (b as f64 / 1000.0).round() as u64), None => "Conversation compacted".into() } });
+            s.ctx = None;
+        }
+        Ev::Result { error, interrupted, text, cost, ms, turns, usage, windows, model, .. } => {
+            let delta = (cost - s.last_total).max(0.0);
+            let win = match &model { Some(m) => windows.get(m).copied(), None => windows.values().next().copied() };
+            settle(&mut s.msgs);
+            if interrupted { s.msgs.push(Msg::Notice { text: "Interrupted".into() }); }
+            else if error { s.msgs.push(Msg::Error { text: if text.is_empty() { "Claude stopped with an error".into() } else { text } }); }
+            s.msgs.push(Msg::Turn { ms, cost: delta, usage, turns, model: model.clone() });
+            s.status = if error { Status::Error } else if interrupted { Status::Idle } else { Status::Done };
+            s.last_total = cost; s.cost += delta; s.turns += 1;
+            s.usage.input += usage.input; s.usage.output += usage.output; s.usage.cache_read += usage.cache_read; s.usage.cache_write += usage.cache_write; s.usage.thinking += usage.thinking;
+            if win.is_some() { s.window = win; }
+            if model.is_some() { s.model = model; }
+            s.thinking_tokens = None; s.compacting = false;
+        }
+        Ev::Perm { request_id, tool, input, tool_use_id, suggestions } => {
+            let m = if tool == "AskUserQuestion" {
+                let questions = input["questions"].as_array().into_iter().flatten().map(|q| Question {
+                    question: q["question"].as_str().unwrap_or("").into(), header: q["header"].as_str().unwrap_or("").into(),
+                    options: q["options"].as_array().into_iter().flatten().map(|o| QOption { label: o["label"].as_str().unwrap_or("").into(), description: o["description"].as_str().map(String::from), preview: None }).collect(),
+                    multi_select: q["multiSelect"] == true,
+                }).collect();
+                Msg::Ask { id: request_id, tool_use_id, input, questions, state: AskState::Pending, answers: None }
+            } else if tool == "ExitPlanMode" {
+                Msg::Plan { id: request_id, tool_use_id, plan: input["plan"].as_str().unwrap_or("").into(), state: PlanState::Pending, feedback: None }
+            } else { Msg::Perm { id: request_id, tool, input, suggestions, state: PermState::Pending, note: None } };
+            s.msgs.push(m); s.status = Status::Waiting;
+        }
+        Ev::Notice { text } => s.msgs.push(Msg::Notice { text }),
+        Ev::Suggest { text } => s.suggestion = Some(text),
+        Ev::Commands { names } => { if let Some(i) = s.info.as_mut() { i.slash = names; } }
+        Ev::Rate { .. } => {}
+    }
+}
+
+fn settle(list: &mut Vec<Msg>) {
+    list.retain(|m| !matches!(m, Msg::Text { open: true, text, .. } if text.is_empty()));
+    for m in list.iter_mut() {
+        match m {
+            Msg::Text { streaming, open, .. } => { *streaming = false; *open = false; }
+            Msg::Thinking { streaming, open, t0, .. } => { *streaming = false; *open = false; *t0 = None; }
+            Msg::Tool(t) => {
+                t.open = false; if t.state == ToolState::Run { t.state = ToolState::Stopped; }
+                settle(&mut t.kids);
+                if let Some(a) = t.agent.as_mut() { if a.status == AgentStatus::Running && !a.background { a.status = AgentStatus::Stopped; } } // background agents go on after the turn
+            }
+            Msg::Perm { state, note, .. } if *state == PermState::Pending => { *state = PermState::Denied; *note = Some("expired".into()); }
+            Msg::Ask { state, .. } if *state == AskState::Pending => *state = AskState::Answered,
+            Msg::Plan { state, .. } if *state == PlanState::Pending => *state = PlanState::Rejected,
+            _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn feed(s: &mut Convo, lines: &[&str]) { let mut t = 1000; for l in lines { for e in parse(l, "/p") { t += 10; reduce(s, e, t); } } }
+
+    #[test]
+    fn a_streamed_reply_then_its_message_and_the_result() {
+        let mut s = Convo::default();
+        feed(&mut s, &[
+            r#"{"type":"stream_event","event":{"type":"content_block_start","content_block":{"type":"text"}}}"#,
+            r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"Hel"}}}"#,
+            r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"lo"}}}"#,
+            r#"{"type":"assistant","message":{"content":[{"type":"text","text":"Hello"},{"type":"tool_use","id":"t1","name":"Read","input":{"file_path":"/p/a.php"}}]}}"#,
+            r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":"<?php"}]}}"#,
+            r#"{"type":"result","total_cost_usd":0.01,"duration_ms":1600,"num_turns":1,"usage":{"input_tokens":3,"output_tokens":412},"modelUsage":{"claude-opus-5-5":{"contextWindow":1000000}}}"#,
+        ]);
+        assert!(matches!(&s.msgs[0], Msg::Text { text, open: false, .. } if text == "Hello"), "streamed text replaced by the final one");
+        assert!(matches!(&s.msgs[1], Msg::Tool(t) if t.summary == "a.php" && t.state == ToolState::Done && t.result.as_deref() == Some("<?php")));
+        assert!(matches!(&s.msgs[2], Msg::Turn { usage, .. } if usage.output == 412));
+        assert_eq!(s.status, Status::Done); assert_eq!(s.window, Some(1_000_000)); assert!((s.cost - 0.01).abs() < 1e-9);
+    }
+
+    #[test]
+    fn questions_plans_and_permissions_become_cards_and_expire_at_the_end() {
+        let mut s = Convo::default();
+        feed(&mut s, &[r#"{"type":"control_request","request_id":"r1","request":{"subtype":"can_use_tool","tool_name":"AskUserQuestion","input":{"questions":[{"question":"Tabs?","header":"Indent","options":[{"label":"Tabs"},{"label":"Spaces"}]}]}}}"#]);
+        assert!(matches!(&s.msgs[0], Msg::Ask { questions, state: AskState::Pending, .. } if questions[0].options.len() == 2));
+        assert_eq!(s.status, Status::Waiting);
+        feed(&mut s, &[r#"{"type":"result","total_cost_usd":0}"#]);
+        assert!(matches!(&s.msgs[0], Msg::Ask { state: AskState::Answered, .. }));
+    }
+
+    #[test]
+    fn background_agents_keep_running_after_launched_and_after_the_turn() {
+        let mut s = Convo::default();
+        feed(&mut s, &[
+            r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"A","name":"Agent","input":{"description":"Review"}}]}}"#,
+            r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"A","content":"Async agent launched successfully. agentId: a1"}]}}"#,
+            r#"{"type":"result","total_cost_usd":0}"#,
+        ]);
+        assert!(matches!(&s.msgs[0], Msg::Tool(t) if t.agent.as_ref().unwrap().status == AgentStatus::Running && t.agent.as_ref().unwrap().background));
+        feed(&mut s, &[r#"{"type":"system","subtype":"task_notification","tool_use_id":"A","status":"completed"}"#]);
+        assert!(matches!(&s.msgs[0], Msg::Tool(t) if t.agent.as_ref().unwrap().status == AgentStatus::Done));
+    }
+
+    #[test]
+    fn a_message_echoed_by_the_cli_shows_once() {
+        let mut s = Convo { msgs: vec![Msg::User { text: "hi".into(), images: vec![] }], ..Default::default() };
+        feed(&mut s, &[r#"{"type":"tern","what":"prompt","text":"hi"}"#]);
+        assert_eq!(s.msgs.len(), 1); assert_eq!(s.status, Status::Working);
+    }
+
+    #[test]
+    fn tool_input_streams_into_the_card() {
+        let mut s = Convo::default();
+        feed(&mut s, &[r#"{"type":"stream_event","event":{"type":"content_block_start","content_block":{"type":"tool_use","id":"b","name":"Bash"}}}"#,
+            r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"input_json_delta","partial_json":"{\"command\": \"git sta"}}}"#]);
+        assert!(matches!(&s.msgs[0], Msg::Tool(t) if t.summary == "git sta"));
+    }
+}
