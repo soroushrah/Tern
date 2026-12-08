@@ -1,4 +1,9 @@
 mod assets;
+mod backend;
+pub use backend::{claude_bin, extras};
+#[path = "../../src-tauri/src/clieng.rs"] #[allow(dead_code)] mod clieng;
+#[path = "../../src-tauri/src/tap.rs"] #[allow(dead_code)] mod tap;
+#[path = "../../src-tauri/src/publish.rs"] #[allow(dead_code)] mod publish;
 mod core;
 mod theme;
 mod ui;
@@ -7,6 +12,10 @@ use gpui_kit::{point, px, size, App, AppContext, Bounds, TitlebarOptions, Window
 use std::borrow::Cow;
 
 fn main() {
+    // calls from Claude Code itself (hooks, status line, the publish_artifact MCP server): answer and exit, no window
+    if std::env::args().any(|a| a == clieng::HOOK_FLAG) { clieng::hook_main(); return }
+    if std::env::args().any(|a| a == clieng::STATUS_FLAG) { clieng::status_main(); return }
+    if std::env::args().any(|a| a == publish::FLAG) { publish::mcp_main(); return }
     let open = std::env::args().nth(1).filter(|a| !a.starts_with('-'));
     gpui_kit::application().with_assets(assets::Assets).run(move |cx: &mut App| {
         gpui_kit::init(cx);

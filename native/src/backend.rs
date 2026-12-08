@@ -1,0 +1,20 @@
+//! What the reused backend files (src-tauri/src/clieng.rs, tap.rs, publish.rs) expect at the crate root.
+pub mod extras {
+    pub fn home() -> String { std::env::var("HOME").unwrap_or_default() }
+    pub fn full_path() -> String { format!("{}/.cargo/bin:/opt/homebrew/bin:/opt/homebrew/opt/rustup/bin:/usr/local/bin:{}", home(), std::env::var("PATH").unwrap_or_default()) }
+    pub fn project_dir(root: &str, home: &str) -> std::path::PathBuf {
+        let enc = |p: &str| -> String { p.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect() };
+        let base = std::path::Path::new(home).join(".claude/projects");
+        let trimmed = if root.len() > 1 { root.trim_end_matches('/') } else { root };
+        let real = std::fs::canonicalize(trimmed).map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|_| trimmed.to_string());
+        for c in [real.as_str(), trimmed, root] { let d = base.join(enc(c)); if d.is_dir() { return d; } }
+        base.join(enc(&real))
+    }
+}
+pub fn claude_bin() -> String {
+    if let Ok(b) = std::env::var("TERN_CLAUDE_BIN") { return b }
+    let home = std::env::var("HOME").unwrap_or_default();
+    for c in [format!("{home}/.local/bin/claude"), "/opt/homebrew/bin/claude".into(), "/usr/local/bin/claude".into()] { if std::path::Path::new(&c).exists() { return c } }
+    if let Ok(o) = std::process::Command::new("/bin/zsh").args(["-lc", "command -v claude"]).output() { let p = String::from_utf8_lossy(&o.stdout).trim().to_string(); if !p.is_empty() { return p } }
+    "claude".into()
+}
