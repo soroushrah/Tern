@@ -5,6 +5,7 @@ pub mod logic;
 pub mod rows;
 pub mod screens;
 pub mod cliterm;
+pub mod admin;
 
 use crate::core::claude::{AgentStatus, Msg, Tool, ToolState};
 use crate::core::session::Status;
@@ -79,6 +80,7 @@ pub struct PaneUi {
     pub folder_menu: bool,
     pub status_line: String, pub status_key: (u64, Status),
     pub screen_input: Option<Entity<InputState>>,
+    pub admin: admin::AdminUi,
     pub placeholder: &'static str,
     pub screen_data: Option<Result<serde_json::Value, String>>,
     pub _subs: Vec<Subscription>,
@@ -129,13 +131,13 @@ impl Workspace {
         self.panes_ui.insert(sid.to_string(), PaneUi { input, scroller, rows: Rc::new(vec![]), fps: vec![], ui_ver: 0, seen_ver: 0, pending_text: RefCell::new(None), open: HashMap::new(), expand_all: false, focus_mode: false,
             find: None, find_only: false, find_cur: 0, agent: None, task: None, sel: 0, dismissed: false, menu_key: String::new(), hist_idx: -1, hist_draft: String::new(), imgs: vec![], improving: false, undo_text: None,
             hide_changed: 0, show_done: false, screen: None, picker: None, ask: HashMap::new(), ask_inputs: HashMap::new(), plan_fb: HashMap::new(), chord_x: 0, vim_normal: false, vim_pending: false, files: None, folder_menu: false, status_line: String::new(), status_key: (u64::MAX, Status::Idle),
-            screen_input: None, screen_data: None, placeholder: "Ask Claude…", _subs: vec![sub] });
+            screen_input: None, admin: Default::default(), screen_data: None, placeholder: "Ask Claude…", _subs: vec![sub] });
     }
     fn ui(&mut self, sid: &str) -> Option<&mut PaneUi> { self.panes_ui.get_mut(sid) }
     fn bump(&mut self, sid: &str) { if let Some(u) = self.ui(sid) { u.ui_ver += 1; } }
     pub fn toggle_open(&mut self, sid: &str, key: &str, was_open: bool, cx: &mut Context<Self>) { if let Some(u) = self.ui(sid) { u.open.insert(key.to_string(), !was_open); u.ui_ver += 1; } cx.notify(); }
     pub fn open_agent(&mut self, sid: &str, id: Option<String>, cx: &mut Context<Self>) { if let Some(u) = self.ui(sid) { u.agent = id; } cx.notify(); }
-    pub fn open_screen(&mut self, sid: &str, screen: &str, cx: &mut Context<Self>) { if let Some(u) = self.ui(sid) { u.screen = Some(screen.to_string()); u.screen_data = None; u.screen_input = None; } self.load_screen(sid, cx); cx.notify(); }
+    pub fn open_screen(&mut self, sid: &str, screen: &str, cx: &mut Context<Self>) { if let Some(u) = self.ui(sid) { u.screen = Some(screen.to_string()); u.screen_data = None; u.screen_input = None; u.admin = Default::default(); } self.load_screen(sid, cx); cx.notify(); }
     pub fn ask_ui(&self, sid: &str, id: &str) -> AskUi { self.panes_ui.get(sid).and_then(|u| u.ask.get(id).cloned()).unwrap_or_default() }
     pub fn ask_update(&mut self, sid: &str, id: &str, qs: &[crate::core::claude::Question], f: &dyn Fn(&mut AskUi, &[crate::core::claude::Question]) -> Option<HashMap<String, String>>, cx: &mut Context<Self>) {
         let mut a = self.ask_ui(sid, id); let r = f(&mut a, qs);
@@ -478,7 +480,7 @@ impl Workspace {
         let head = div().h(px(44.)).flex_none().flex().items_center().gap(px(4.)).px(px(8.)).border_b_1().border_color(t.bd)
             .child(div().id("stabs").flex().items_center().gap(px(4.)).min_w_0().overflow_x_scroll().children(tabs)
                 .child(iconbtn(t).id("new-session").relative().child(probe("new-session")).hover(|s| s.bg(t.hover)).child(icon("plus", 16., t.mu)).on_click(cx.listener(|w, _, _, cx| { w.new_session(cx); })))
-                .child(iconbtn(t).id("new-wt").hover(|s| s.bg(t.hover)).text_color(t.mu).child("⎇").on_click(cx.listener(|w, _, _, cx| w.new_worktree_session(cx)))))
+                .child(iconbtn(t).id("new-wt").hover(|s| s.bg(t.hover)).text_color(t.green).child("⎇").on_click(cx.listener(|w, _, _, cx| w.new_worktree_session(cx)))))
             .child(div().flex_1())
             .child(div().flex().gap(px(2.)).p(px(3.)).rounded(px(10.)).bg(t.chip).mr(px(6.)).children(splits))
             .when(can_max, |d| d.child(iconbtn(t).id("cmax").hover(|s| s.bg(t.hover)).child(icon(if max { "shrink" } else { "expand" }, 16., t.mu)).on_click(cx.listener(|w, _, _, cx| { w.saved.layout.claude_max = !w.saved.layout.claude_max; w.chat.dirty = true; cx.notify(); }))))
@@ -555,7 +557,8 @@ impl Workspace {
             });
         }
         let u = &self.panes_ui[&sid];
-        let ws = cx.weak_entity(); let tt = *t; let sid2 = sid.clone();
+        rows::MD_OPEN.with(|m| *m.borrow_mut() = Some(cx.weak_entity()));
+        let ws = cx.weak_entity(); let tt = *t; let sid2 = sid.clone(); let cfont = chat_font(&self.saved.settings.chat_font);
         let stream: AnyElement = if s.convo.msgs.is_empty() && !busy {
             div().flex_1().min_h_0().into_any_element()
         } else {
@@ -578,7 +581,7 @@ impl Workspace {
                     Row::BgAgents => { let w = w.read(cx); let n = w.sess(&sid2).map(|s| collect_agents(&s.convo.msgs).iter().filter(|a| a.agent.as_ref().is_some_and(|x| x.background && x.status == AgentStatus::Running)).count()).unwrap_or(0);
                         div().flex().items_center().gap(px(8.)).text_size(px(13.)).text_color(tt.mu).child(spin(13., tt.clay)).child(format!("{n} agent{} still working in the background · Claude continues when {} back", if n > 1 { "s are" } else { " is" }, if n > 1 { "they report" } else { "it reports" })).into_any_element() }
                 };
-                div().w_full().flex().justify_center().pb(px(12.)).child(div().w_full().max_w(px(920.)).px(px(if multi { 12. } else { 14. })).min_w_0().child(el)).into_any_element()
+                div().w_full().flex().justify_center().pb(px(12.)).font_family(cfont).child(div().w_full().max_w(px(920.)).px(px(if multi { 12. } else { 14. })).min_w_0().child(el)).into_any_element()
             }).with_row_style(gpui_kit::StyleRefinement::default().pb(px(0.)).px(px(0.))).with_jump_button_label("↓ Latest").flex_1().min_h_0().pt(px(12.)).into_any_element()
         };
         let dock = self.dock(t, p, &s, multi, focused, window, cx);
@@ -595,6 +598,7 @@ impl Workspace {
             .when(multi || s.wt.is_some(), |d| d.child(self.pane_header(t, &s, index, multi, cx)))
             .when_some(self.find_bar(t, &sid, cx), |d, f| d.child(f))
             .child(stream)
+            .when(!s.convo.msgs.is_empty(), |d| d.child(self.jump_buttons(t, &sid, cx)))
             .child(dock)
             .children(ov)
             .into_any_element()
@@ -613,6 +617,26 @@ impl Workspace {
             .when(multi, |d| d.child(div().id(SharedString::from(format!("pcl-{}", s.id))).size(px(20.)).flex().items_center().justify_center().rounded(px(5.)).hover(|s| s.bg(t.hover)).child(icon("x", 12., t.mu)).on_click(cx.listener(move |w, _, _, cx| w.close_session(&sid2, cx)))))
             .when(false, |d| d.child(sid3))
             .into_any_element()
+    }
+    /// ↑ ↓ at the top right: jump between your messages.
+    fn jump_buttons(&self, t: &Theme, sid: &str, cx: &mut Context<Self>) -> AnyElement {
+        let b = |id: String, l: &'static str| div().id(SharedString::from(id.clone())).relative().child(probe(id)).size(px(24.)).rounded(px(12.)).border_1().border_color(t.bd).bg(t.island2).text_color(t.mu).text_size(px(12.)).flex().items_center().justify_center().hover(|s| s.text_color(t.tx)).child(l);
+        let (s1, s2) = (sid.to_string(), sid.to_string());
+        div().absolute().right(px(10.)).top(px(46.)).flex().flex_col().gap(px(4.))
+            .child(b(format!("jumpup-{sid}"), "↑").on_click(cx.listener(move |w, _, _, cx| w.jump(&s1, -1, cx))))
+            .child(b(format!("jumpdown-{sid}"), "↓").on_click(cx.listener(move |w, _, _, cx| w.jump(&s2, 1, cx))))
+            .into_any_element()
+    }
+    pub fn jump(&mut self, sid: &str, d: i32, cx: &mut Context<Self>) {
+        let Some(u) = self.panes_ui.get(sid) else { return }; let Some(s) = self.sess(sid) else { return };
+        let users: Vec<usize> = u.rows.iter().enumerate().filter(|(_, r)| matches!(r, Row::Msg(i) if matches!(s.convo.msgs.get(*i), Some(Msg::User { .. })))).map(|(k, _)| k).collect();
+        let sc = u.scroller.clone(); let top = sc.read(cx).logical_scroll_top();
+        let cur = top.item_ix; let n = u.rows.len();
+        sc.update(cx, |st, cx| {
+            if d < 0 { match users.iter().rev().find(|&&k| k < cur || (k == cur && top.offset_in_item > gpui_kit::px(4.))) { Some(&k) => { st.scroll_to_item(k, cx); } None => { st.scroll_to_item(0, cx); } } }
+            else { match users.iter().find(|&&k| k > cur) { Some(&k) => { st.scroll_to_item(k, cx); } None => { if n > 0 { st.scroll_to_end(cx); } } } }
+        });
+        cx.notify();
     }
     pub fn review_worktree(&mut self, sid: &str, cx: &mut Context<Self>) {
         let Some(s) = self.sess(sid).cloned() else { return }; let Some(wt) = s.wt.clone() else { return };
@@ -785,7 +809,7 @@ impl Workspace {
             .when(!s.convo.msgs.is_empty(), |d| d.child(chipb("expand").when(expand, |d| d.bg(t.sel_soft).text_color(t.tx)).child("⇱").on_click(on!(|w, s, _, cx| { if let Some(u) = w.ui(s) { u.expand_all = !u.expand_all; u.ui_ver += 1; } cx.notify(); })))
                 .child(chipb("find").child(icon("search", 13., t.mu)).on_click(on!(|w, s, window, cx| { if w.panes_ui.get(s).is_some_and(|u| u.find.is_some()) { if let Some(u) = w.ui(s) { u.find = None; u.ui_ver += 1; } cx.notify(); } else { w.open_find(s, window, cx); } }))))
             .child(chipb("mode").when(s.mode == "bypassPermissions", |d| d.text_color(t.red)).child(icon("pencil", 13., if s.mode == "bypassPermissions" { t.red } else { t.mu })).child(mode).on_click(on!(|w, s, _, cx| w.toggle_mode(s, cx))))
-            .child(chipb("engine").when(cli, |d| d.bg(t.sel_soft).text_color(t.tx)).child(if cli { "CLI" } else { "Stream" }).on_click(on!(|w, s, _, cx| { let e = if w.sess(s).is_some_and(|x| x.engine.as_deref() == Some("cli")) { "stream" } else { "cli" }; w.set_engine(s, e, cx); })))
+            .child(chipb("engine").when(cli, |d| d.text_color(t.clay)).child(if cli { "CLI" } else { "Stream" }).on_click(on!(|w, s, _, cx| { let e = if w.sess(s).is_some_and(|x| x.engine.as_deref() == Some("cli")) { "stream" } else { "cli" }; w.set_engine(s, e, cx); })))
             .when(cli, |d| d.child(chipb("cliscreen").when(s.cli_term.is_some(), |d| d.bg(t.sel_soft)).child(icon("term", 13., t.mu)).on_click(on!(|w, s, _, cx| { let on = w.sess(s).is_some_and(|x| x.cli_term.is_none()); w.show_cli_term(s, on, cx); }))))
             .child(div().flex_1())
             .child(chipb("model").child(model).on_click(on!(|w, s, _, cx| { if let Some(u) = w.ui(s) { u.picker = Some("model"); } w.load_screen_models(s, cx); cx.notify(); })))
@@ -803,9 +827,9 @@ impl Workspace {
             .on_action(act_key!(CImprove, "improve")).on_action(act_key!(CChordX, "chordx")).on_action(act_key!(CChordS, "chords"))
             .when(!imgs.is_empty(), |d| d.child(div().flex().gap(px(6.)).flex_wrap().px(px(8.)).pt(px(6.)).children(imgs.iter().enumerate().map(|(i, u)| { let s1 = sid.clone(); div().relative().h(px(48.)).rounded(px(7.)).bg(t.chip).flex().items_center().when_some(rows::image_of(u), |d, im| d.child(gpui_kit::img(gpui_kit::ImageSource::Image(im)).h(px(48.)).rounded(px(7.))))
                 .child(div().id(SharedString::from(format!("rmimg-{i}"))).absolute().top(px(-5.)).right(px(-5.)).size(px(16.)).rounded(px(8.)).bg(t.bg).flex().items_center().justify_center().text_size(px(11.)).child("✕").on_click(cx.listener(move |w, _, _, cx| { if let Some(u) = w.ui(&s1) { if i < u.imgs.len() { u.imgs.remove(i); } } cx.notify(); }))) }))))
-            .child(div().relative().text_size(px(size)).line_height(px(size * 1.6))
+            .child(div().relative().font_family(chat_font(&self.saved.settings.chat_font)).text_size(px(size)).line_height(px(size * 1.6))
                 .when_some(ghost, |d, g| d.child(div().absolute().top(px(2.)).left(px(4.)).right(px(4.)).pr(px(36.)).text_color(t.tx).opacity(0.5).max_h(px(size * 3.3)).overflow_hidden().child(g).child(div().absolute().right_0().top(px(3.)).child(kbd(t, "→")))))
-                .child({ let (ws, s9) = (cx.weak_entity(), sid.clone()); Textarea::new(&input).appearance(false).aria_label("Ask Claude").on_paste(move |item, _window, cx| {
+                .child({ let (ws, s9) = (cx.weak_entity(), sid.clone()); Textarea::new(&input).appearance(false).aria_label("Ask Claude").text_size(px(size)).on_paste(move |item, _window, cx| {
                     let mut images = vec![]; let mut paths = vec![];
                     for e in item.entries() { match e { gpui_kit::ClipboardEntry::Image(im) => images.push(rows::data_url(im.format, &im.bytes)), gpui_kit::ClipboardEntry::ExternalPaths(p) => paths.extend(p.paths().iter().cloned()), _ => {} } }
                     if images.is_empty() && paths.is_empty() { return false }

@@ -242,3 +242,35 @@ fn vim_keys_edit_the_message_box(cx: &mut TestAppContext) {
     press(cx, h, "escape"); press(cx, h, "k"); press(cx, h, "d"); press(cx, h, "d");
     assert_eq!(draft(cx, &ws), "second");
 }
+
+#[gpui_kit::test]
+fn jump_buttons_move_between_your_messages(cx: &mut TestAppContext) {
+    let mut msgs = vec![];
+    for i in 0..12 { msgs.push(json!({"kind":"user","text": format!("question {i}")})); msgs.push(json!({"kind":"text","text": format!("answer {i}\n\n{}", "long line of text. ".repeat(40))})); }
+    let (h, ws) = open(cx, state(json!(msgs), json!({})));
+    frame(cx, h); frame(cx, h);
+    let top = |cx: &mut TestAppContext| cx.read(|cx| { let u = &ws.read(cx).panes_ui["s"]; u.scroller.read(cx).logical_scroll_top().item_ix });
+    let at_end = top(cx);
+    assert!(at_end >= 15, "starts at the latest: {at_end}");
+    click(cx, h, "jumpup-s"); let a = top(cx);
+    assert!(a % 2 == 0 && a < at_end + 1, "on a message of yours: {a}");
+    click(cx, h, "jumpup-s"); let b = top(cx);
+    assert_eq!(b, a - 2, "one message up");
+    click(cx, h, "jumpdown-s");
+    assert_eq!(top(cx), a, "and back down");
+}
+
+#[gpui_kit::test]
+fn clicking_a_file_name_in_a_reply_opens_it(cx: &mut TestAppContext) {
+    let (h, ws) = open(cx, state(json!([{"kind":"user","text":"where?"},{"kind":"text","text":"It is in `a.py` now."}]), json!({})));
+    frame(cx, h); frame(cx, h);
+    let b = crate::ui::kit::PROBES.with(|p| p.borrow().iter().find(|(n, _)| n.contains("s:1:md")).map(|(_, b)| *b)).unwrap();
+    // "It is in " is about 9 characters: click a little to the right of that
+    for dx in [70.0f32, 80., 90., 100.] {
+        let pt = point(b.origin.x + px(dx), b.origin.y + px(10.));
+        cx.update_window(h, |_, window, cx| window.drag(pt, pt, cx)).unwrap(); cx.run_until_parked();
+        if cx.read(|cx| ws.read(cx).project().unwrap().active.clone()).is_some() { break }
+    }
+    let active = cx.read(|cx| ws.read(cx).project().unwrap().active.clone()).unwrap_or_default();
+    assert!(active.ends_with("/a.py"), "opened: {active:?}");
+}

@@ -63,3 +63,6 @@ pub fn probe(name: impl Into<String>) -> gpui_kit::AnyElement {
     #[cfg(test)] { let n = name.into(); return gpui_kit::canvas(move |b, _, _| { PROBES.with(|p| p.borrow_mut().insert(n.clone(), b)); }, |_, _, _, _| {}).absolute().inset_0().into_any_element() }
     #[cfg(not(test))] { div().into_any_element() }
 }
+
+/// The chat's font (Settings → Chat font), like today's --chat-font: system sans, New York serif, or the code font.
+pub fn chat_font(setting: &str) -> &'static str { match setting { "mono" => crate::theme::MONO, "serif" => "New York", _ => ".SystemUIFont" } }

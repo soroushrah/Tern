@@ -26,7 +26,7 @@ fn main() {
         let bounds = Bounds::centered(None, size(px(1440.), px(900.)), cx);
         let opts = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
-            titlebar: Some(TitlebarOptions { title: Some("Tern".into()), appears_transparent: true, traffic_light_position: Some(point(px(16.), px(16.))) }),
+            titlebar: Some(TitlebarOptions { title: Some("Tern".into()), appears_transparent: true, traffic_light_position: Some(point(px(18.), px(10.))) }),
             window_min_size: Some(size(px(800.), px(500.))),
             ..Default::default()
         };

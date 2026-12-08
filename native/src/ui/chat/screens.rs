@@ -23,12 +23,12 @@ pub fn screen_for(cmd: &str) -> Option<&'static str> {
     })
 }
 /// Screens that read Claude's -p control channel: with the CLI engine the CLI's own version opens instead.
-pub fn cli_own(s: &str) -> bool { ["mcp", "status", "side", "workspace", "ultra", "remote", "chrome", "skills", "rewind"].contains(&s) && s != "rewind" }
+pub fn cli_own(s: &str) -> bool { ["mcp", "status", "side", "workspace", "ultra", "remote", "chrome", "skills", "rewind"].contains(&s) }
 /// Screens that are the CLI's own dialogs in both engines (settings editors): the command goes to Claude.
-fn via_claude(s: &str) -> bool { ["config", "permissions", "hooks", "doctor", "account", "style", "theme", "side", "workspace", "ultra", "remote", "chrome"].contains(&s) }
+fn via_claude(_s: &str) -> bool { false }
 
 fn title(s: &str) -> &'static str {
-    match s { "mcp" => "MCP servers", "agents" => "Agents", "skills" => "Skills", "plugins" => "Plugins", "usage" => "Usage", "context" => "Context", "cost" => "Cost", "status" => "Status", "memory" => "Memory", "help" => "Commands",
+    match s { "config" => "Claude settings", "permissions" => "Permissions", "hooks" => "Hooks", "doctor" => "Health check", "account" => "Account", "style" => "Output style", "theme" => "Appearance", "side" => "Side question", "workspace" => "Changes", "ultra" => "Ultrareview", "remote" => "Remote Control", "chrome" => "Claude in Chrome", "mcp" => "MCP servers", "agents" => "Agents", "skills" => "Skills", "plugins" => "Plugins", "usage" => "Usage", "context" => "Context", "cost" => "Cost", "status" => "Status", "memory" => "Memory", "help" => "Commands",
         "rewind" => "Rewind", "ide" => "IDE", "resume" => "Resume a conversation", "rename" => "Rename session", "folder" => "Working folder", "task" => "Background task", "adddir" => "Extra folders", _ => "Claude" }
 }
 
@@ -44,6 +44,7 @@ impl Workspace {
             return
         }
         let (sub, extra) = match sc.as_str() { "usage" => ("get_usage", json!({})), "context" if !cli => ("get_context_usage", json!({})), "status" => ("get_status", json!({})), "mcp" => ("mcp_status", json!({})),
+            "workspace" => ("get_workspace_diff", json!({})), "chrome" => ("get_chrome_browsers", json!({})), "skills" => ("get_skills_dialog", json!({})),
             "task" => { let id = self.panes_ui.get(sid).and_then(|u| u.task.clone()).unwrap_or_default(); ("get_task_output", json!({ "task_id": id })) }
             "resume" => { let h = crate::core::files::history(&self.cwd_for(sid)); if let Some(u) = self.panes_ui.get_mut(sid) { u.screen_data = Some(Ok(serde_json::to_value(&h).unwrap_or_default())); } return }
             _ => return };
@@ -73,6 +74,7 @@ impl Workspace {
         let loading = |d: &Option<Result<Value, String>>| match d { Some(Err(e)) => Some(div().text_color(t.red).child(e.clone()).into_any_element()), None => Some(small("Asking Claude Code…".into()).into_any_element()), _ => None };
         let none = |what: &str| small(if s.convo.info.is_some() { format!("No {what} reported by Claude Code.") } else { "Send a message first. Claude Code reports these when the session starts.".into() });
         let mut body: Vec<AnyElement> = vec![];
+        if let Some(b) = self.admin_body(t, p, s, sc, window, cx) { body = b; } else {
         match sc {
             "usage" => match &data { Some(Ok(d)) => {
                 if let Some(p) = d["subscription_type"].as_str() { body.push(row("Plan".into(), p.into()).into_any_element()); }
@@ -175,7 +177,7 @@ impl Workspace {
                 if alive { let s2 = sid.clone(); cx.spawn(async move |w, cx| { cx.background_executor().timer(std::time::Duration::from_secs(2)).await; let _ = w.update(cx, |w, cx| { if w.panes_ui.get(&s2).is_some_and(|u| u.screen.as_deref() == Some("task")) { w.load_screen(&s2, cx); } }); }).detach(); }
             }
             _ => body.push(small("Opening…".into()).into_any_element()),
-        }
+        } }
         let s9 = sid.clone();
         div().absolute().top(px(34.)).left(px(8.)).right(px(8.)).bottom(px(8.)).bg(t.island).border_1().border_color(t.bd).rounded(px(12.)).shadow_lg().flex().flex_col().overflow_hidden()
             .child(div().flex().items_center().px(px(12.)).py(px(8.)).border_b_1().border_color(t.bd).child(div().font_weight(FontWeight::BOLD).child(title(sc))).child(div().flex_1())

@@ -45,9 +45,45 @@ pub fn literal_md(t: &str) -> String {
     }
     o
 }
+const EXT: &str = "php|ts|tsx|js|jsx|mjs|py|rs|json|md|css|scss|html|vue|yml|yaml|toml|sql|sh|lock|blade|txt|env|xml|go|java|rb|c|h|cpp|swift|kt";
+fn file_re() -> &'static (regex::Regex, regex::Regex) {
+    static R: std::sync::OnceLock<(regex::Regex, regex::Regex)> = std::sync::OnceLock::new();
+    R.get_or_init(|| {
+        let body = format!(r"(?:\.{{0,2}}/)?(?:[\w@.+-]+/)*[\w@.+-]+\.(?:{EXT})(?::\d+(?::\d+)?)?");
+        (regex::Regex::new(&format!(r"^{body}$")).unwrap(), regex::Regex::new(&format!(r"(https?://[^\s<>\x22'`)]+)|(\[[^\]]*\]\([^)]*\))|(?P<f>{body})")).unwrap())
+    })
+}
+/// File names in a reply become links that open the file in Tern (Markdown.tsx FileLink): `path` and bare paths.
+pub fn link_files(md: &str) -> String {
+    let (only, any) = file_re();
+    let mut out = String::with_capacity(md.len() + 64); let mut fence = false;
+    for line in md.split_inclusive('\n') {
+        if line.trim_start().starts_with("```") { fence = !fence; out.push_str(line); continue }
+        if fence || line.starts_with("    ") { out.push_str(line); continue }
+        for (i, seg) in line.split('`').enumerate() {
+            if i > 0 { out.push('`'); }
+            if i % 2 == 1 { // inside `code`
+                if only.is_match(seg) && !seg.contains("://") { out.pop(); out.push_str(&format!("[{seg}](tern-file:{seg})")); out.push_str("\u{0}"); } else { out.push_str(seg); }
+                continue
+            }
+            let seg = seg.strip_prefix('\u{0}').unwrap_or(seg);
+            out.push_str(&any.replace_all(seg, |c: &regex::Captures| match c.name("f") { Some(f) if !f.as_str().starts_with('.') || f.as_str().starts_with("./") || f.as_str().starts_with("../") || f.as_str().contains('/') => format!("[{}](tern-file:{})", f.as_str(), f.as_str()), _ => c[0].to_string() }));
+        }
+    }
+    // the code span closed by a link: drop its closing backtick marker
+    out.replace("\u{0}`", "")
+}
+thread_local! { pub static MD_OPEN: std::cell::RefCell<Option<WeakEntity<Workspace>>> = Default::default(); }
 pub fn markdown(id: ElementId, text: &str, t: &Theme, size: f32) -> AnyElement {
+    let ws = MD_OPEN.with(|m| m.borrow().clone());
     div().relative().child(probe(format!("{id}"))).w_full().text_size(px(size)).line_height(px(size * 1.6)).text_color(t.ai_tx)
-        .child(TextView::markdown(id, text.to_string()).selectable(true)).into_any_element()
+        .child(TextView::markdown(id, link_files(text)).selectable(true)
+            .on_link_click(move |url, _, window, cx| {
+                if let Some(f) = url.strip_prefix("tern-file:") { if let Some(w) = ws.as_ref() { let f = f.to_string(); let _ = w.update(cx, |w, cx| w.open_mention(&f, window, cx)); } }
+                else { cx.open_url(url); }
+            })
+            .code_block_actions(|cb, _, _| { let code = cb.code().to_string(); div().id("cbcopy").px(px(6.)).text_size(px(12.)).text_color(gpui_kit::rgb(0x98a1b3)).hover(|s| s.text_color(gpui_kit::rgb(0xeceef3))).child("Copy").on_click(move |_, _, cx| cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(code.clone()))) }))
+        .into_any_element()
 }
 fn code_block(id: ElementId, lang: &str, code: &str, t: &Theme) -> AnyElement {
     let label = SharedString::from(lang.to_string());
@@ -310,4 +346,17 @@ pub fn image_file(path: &std::path::Path) -> Option<String> {
     let fmt = match ext.as_str() { "png" => gpui_kit::ImageFormat::Png, "jpg" | "jpeg" => gpui_kit::ImageFormat::Jpeg, "gif" => gpui_kit::ImageFormat::Gif, "webp" => gpui_kit::ImageFormat::Webp, _ => return None };
     let b = std::fs::read(path).ok()?; if b.len() > 8_000_000 { return None }
     Some(data_url(fmt, &b))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn file_names_become_links_and_code_stays_code() {
+        let md = "Saved in `.dev/review/FIX.md` and src/app/main.ts:12.\nSee https://x.com/a.md and `npm run build`.\n```\nkeep src/a.ts\n```\n";
+        let out = super::link_files(md);
+        assert!(out.contains("[.dev/review/FIX.md](tern-file:.dev/review/FIX.md)") && !out.contains("`.dev"), "{out}");
+        assert!(out.contains("[src/app/main.ts:12](tern-file:src/app/main.ts:12)"), "{out}");
+        assert!(out.contains("https://x.com/a.md") && !out.contains("(tern-file:https"), "{out}");
+        assert!(out.contains("`npm run build`") && out.contains("keep src/a.ts\n"), "{out}");
+    }
 }
