@@ -1,0 +1,37 @@
+//! Small building blocks drawn exactly like Tern's CSS classes (.iconbtn, .chip, .primary, kbd, .badge, the Claude mark).
+use crate::theme::{Theme, SANS};
+use gpui_kit::{div, px, svg, AnyElement, Hsla, IntoElement, ParentElement, SharedString, Styled};
+
+/// <Icon n=… s=… c=…>: Tern's 24×24 line icons, stroke 1.6
+pub fn icon(name: &str, size: f32, color: Hsla) -> gpui_kit::Svg {
+    svg().path(SharedString::from(format!("tern/{name}.svg"))).size(px(size)).flex_none().text_color(color)
+}
+
+/// The Claude mascot drawn as pixel blocks (body, eyes, arms, four legs), like ClaudeMark in ui.tsx.
+pub fn claude_mark(s: f32, dim: Option<Hsla>) -> AnyElement {
+    let k = s / 20.0; let c: Hsla = dim.unwrap_or_else(|| gpui_kit::rgb(0xd97757).into());
+    let eye: Hsla = gpui_kit::rgb(0x1a1410).into();
+    let r = |x: f32, y: f32, w: f32, h: f32, col: Hsla| div().absolute().left(px(x * k)).top(px(y * k)).w(px(w * k)).h(px(h * k)).bg(col);
+    div().relative().w(px(s)).h(px(s * 0.8)).flex_none()
+        .child(r(3., 1., 14., 9., c)).child(r(1., 4., 2., 3., c)).child(r(17., 4., 2., 3., c))
+        .child(r(4., 10., 2., 4., c)).child(r(8., 10., 2., 4., c)).child(r(10., 10., 2., 4., c)).child(r(14., 10., 2., 4., c))
+        .child(r(6., 4., 2., 2., eye)).child(r(12., 4., 2., 2., eye))
+        .into_any_element()
+}
+
+pub fn kbd(t: &Theme, text: impl Into<SharedString>) -> gpui_kit::Div {
+    div().px(px(6.)).py(px(2.)).rounded(px(6.)).bg(t.chip).border_1().border_color(t.bd2).text_color(t.mu).text_size(px(12.)).font_weight(gpui_kit::FontWeight::MEDIUM).font_family(SANS).child(text.into())
+}
+
+/// .chip: 28px high, radius 8, chip background, muted text, 13px medium
+pub fn chip(t: &Theme) -> gpui_kit::Div {
+    div().h(px(28.)).px(px(10.)).rounded(px(8.)).bg(t.chip).text_color(t.mu).text_size(px(13.)).font_weight(gpui_kit::FontWeight::MEDIUM).flex().items_center().gap(px(6.)).flex_none()
+}
+/// .iconbtn: 32×32, radius 10, muted
+pub fn iconbtn(t: &Theme) -> gpui_kit::Div { div().size(px(32.)).rounded(px(10.)).text_color(t.mu).flex().items_center().justify_center().flex_none() }
+/// .primary: clay button
+pub fn primary(t: &Theme) -> gpui_kit::Div { div().h(px(28.)).px(px(12.)).rounded(px(8.)).bg(t.clay).text_color(t.on_clay).text_size(px(13.)).font_weight(gpui_kit::FontWeight::SEMIBOLD).flex().items_center().justify_center().flex_none() }
+/// .ghost: outlined button
+pub fn ghost(t: &Theme) -> gpui_kit::Div { div().h(px(28.)).px(px(12.)).rounded(px(8.)).border_1().border_color(t.bd2).text_color(t.tx).text_size(px(13.)).font_weight(gpui_kit::FontWeight::MEDIUM).flex().items_center().justify_center().flex_none() }
+/// .island: a panel
+pub fn island(t: &Theme) -> gpui_kit::Div { div().bg(t.island).border_1().border_color(t.bd).rounded(px(14.)).flex().flex_col().min_w_0().min_h_0().overflow_hidden() }
