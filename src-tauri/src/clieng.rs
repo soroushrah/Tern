@@ -279,9 +279,8 @@ impl Translator {
                     }
                 }
             }
-            "permission-mode" => if let Some(m) = j["permissionMode"].as_str() {
-                if m != self.mode { self.mode = m.to_string(); out.push(json!({"type": "tern", "what": "mode", "mode": m})); }
-            },
+            // note: the log's "permission-mode" line is not the active mode (it says "default" while the CLI runs in auto);
+            // the main conversation's hooks carry the real one
             _ => {}
         }
         out
@@ -322,14 +321,16 @@ impl Translator {
             }
             "UserPromptSubmit" => {
                 let p = e["prompt"].as_str().unwrap_or("").trim().to_string();
+                // the CLI also submits sub-agent hand-backs and task notifications as prompts: those are not yours
+                let internal = p.starts_with('<') || p.starts_with("Another Claude session sent a message") || p.contains("<agent-message") || p.contains("<task-notification>");
                 let ours = sent.iter().position(|s| { let s = s.trim(); !s.is_empty() && (p == s || p.ends_with(s)) })
                     // a /command we sent can arrive expanded (a skill or custom command): it is ours, not typed in the CLI
                     .or_else(|| sent.iter().position(|s| s.starts_with('/')));
-                match ours { Some(i) => { sent.remove(i); } None => if !p.is_empty() && !p.starts_with('/') { out.push(json!({"type": "tern", "what": "prompt", "text": p})); } }
+                match ours { Some(i) if !internal => { sent.remove(i); } Some(_) => {} None => if !p.is_empty() && !p.starts_with('/') && !internal { out.push(json!({"type": "tern", "what": "prompt", "text": p})); } }
                 self.open_turn(&mut out);
             }
             "PreToolUse" => {
-                self.open_turn(&mut out);
+                if e["agent_id"].is_null() { self.open_turn(&mut out); } // a background sub-agent's tool is not the conversation working
                 self.moved_on(&mut out);
                 if let (Some(n), Some(id)) = (e["tool_name"].as_str(), e["tool_use_id"].as_str()) {
                     self.pending_tools.push((n.into(), id.into())); if self.pending_tools.len() > 30 { self.pending_tools.remove(0); }
@@ -606,6 +607,7 @@ fn follow(dir: PathBuf, log: Option<PathBuf>, mode: String, emit: Emit, stop: Ar
             let Ok(t) = fs::read_to_string(&p) else { continue };
             let _ = fs::remove_file(&p);
             let Ok(e) = serde_json::from_str::<Value>(&t) else { continue };
+            if let Ok(f) = std::env::var("TERN_ENGINE_TRACE") { let _ = fs::OpenOptions::new().create(true).append(true).open(f).and_then(|mut f| writeln!(f, "{:.1} hook {} agent={} turn_open={}", started.elapsed().as_secs_f64(), e["hook_event_name"], e["agent_id"], tr.turn.is_some())); }
             if e["hook_event_name"] == "SessionStart" {
                 got_start = true;
                 if let Some(tp) = e["transcript_path"].as_str() {
@@ -666,7 +668,9 @@ fn follow(dir: PathBuf, log: Option<PathBuf>, mode: String, emit: Emit, stop: Ar
             stop_at = None;
             if let Some(m) = main.as_mut() { for l in m.lines() { send(tr.log_line(&l)); } }
             if let Ok(v) = fs::read_to_string(dir.join("status.json")).map(|t| serde_json::from_str::<Value>(&t).unwrap_or(Value::Null)) { if v.is_object() { send(tr.status(v)); } }
-            if let Some(r) = tr.close_turn(false) { emit(r); }
+            let r = tr.close_turn(false);
+            if let Ok(f) = std::env::var("TERN_ENGINE_TRACE") { let _ = fs::OpenOptions::new().create(true).append(true).open(f).and_then(|mut f| writeln!(f, "{:.1} close_turn -> {}", started.elapsed().as_secs_f64(), r.is_some())); }
+            if let Some(r) = r { emit(r); }
         }
         // stuck at a startup screen (trust this folder, log in, …): show the real CLI
         if !got_start && !watchdog && started.elapsed() > Duration::from_secs(12) { watchdog = true; emit(tr.show_screen("The CLI is waiting at its start screen")); }
@@ -749,7 +753,7 @@ mod tests {
     #[test]
     fn mode_changes_compaction_plan_usage_and_dialogs_are_passed_on() {
         let mut t = Translator { mode: "default".into(), ..Default::default() };
-        assert_eq!(t.log_line(&line(json!({"type": "permission-mode", "permissionMode": "plan"})))[0]["mode"], "plan");
+        assert!(t.log_line(&line(json!({"type": "permission-mode", "permissionMode": "default"}))).is_empty(), "the log's mode line is ignored");
         assert_eq!(t.log_line(&line(json!({"type": "system", "subtype": "compact_boundary", "compactMetadata": {"preTokens": 500000}})))[0]["compact_metadata"]["pre_tokens"], 500000);
         let r = t.status(json!({"rate_limits": {"five_hour": {"used_percentage": 89, "resets_at": 1796712600}}}));
         assert_eq!(r[0]["rate_limit_info"]["unifiedWindows"]["five_hour"]["utilization"], 0.89);
@@ -849,6 +853,16 @@ mod tests {
         let o = t.log_line(&line(json!({"type": "assistant", "message": {"id": "msg_1", "content": [{"type": "text", "text": "Hello"}]}})));
         assert_eq!(o.iter().find(|v| v["type"] == "assistant").unwrap()["tern_streamed"], true, "not written out a second time");
         assert_eq!(t.tap(&json!({"type": "tern_stream_aborted"}))[0]["what"], "drop_open");
+    }
+
+    #[test]
+    fn sub_agent_hand_backs_are_not_shown_as_your_messages_and_do_not_reopen_the_turn() {
+        let mut t = Translator::default(); let mut sent = vec!["my question".to_string()];
+        let (o, _) = t.hook(&json!({"hook_event_name": "UserPromptSubmit", "prompt": "Another Claude session sent a message: <agent-message from=\"a1\"> report"}), &mut sent);
+        assert!(!o.iter().any(|v| v["what"] == "prompt") && sent.len() == 1, "not a message of yours, and yours is still expected");
+        let mut t = Translator::default();
+        let (o, _) = t.hook(&json!({"hook_event_name": "PreToolUse", "agent_id": "a1", "tool_name": "Grep", "tool_use_id": "x"}), &mut vec![]);
+        assert!(!o.iter().any(|v| v["what"] == "busy") && t.turn.is_none(), "a background agent's tool does not make the chat 'working'");
     }
 
     #[test]
@@ -1002,6 +1016,65 @@ mod live_slash {
         eng.keys("\x1b").unwrap(); // close the menu, as you would
         assert!(wait(&|v| v["what"] == "terminal_done", 10), "the CLI logged the command's result: the screen closes");
         assert!(wait(&|v| v["what"] == "notice", 2), "and the result shows in the chat");
+        eng.stop();
+    }
+}
+
+/// Sub-agents through the engine, with live streaming (uses some of your plan):
+/// `TERN_LIVE=1 cargo test live_sub_agents -- --ignored --nocapture`
+#[cfg(test)]
+mod live_agents {
+    use super::*;
+    #[test]
+    #[ignore]
+    fn live_sub_agents() {
+        if std::env::var("TERN_LIVE").is_err() { return }
+        let tern = std::env::current_dir().unwrap().join("target/debug/tern").to_string_lossy().to_string();
+        let cwd = std::env::current_dir().unwrap().parent().unwrap().to_string_lossy().to_string();
+        let got: Arc<Mutex<Vec<(f64, Value)>>> = Arc::default(); let g2 = got.clone(); let t0 = Instant::now();
+        let eng = Eng::start(Start { id: format!("agents{}", nanos()), cwd, claude: crate::claude_bin(), exe: tern, home: crate::extras::home(),
+            session: Sess { resume: None, fork: false, new_id: new_uuid(), mode: "auto".into(), model: None, effort: None, add_dirs: vec![], tap: true } },
+            Arc::new(move |v| g2.lock().unwrap().push((t0.elapsed().as_secs_f64(), v))), Arc::new(|_| {}), Arc::new(|_| {})).unwrap();
+        let has = |pred: &dyn Fn(&Value) -> bool| got.lock().unwrap().iter().any(|(_, v)| pred(v));
+        let wait = |pred: &dyn Fn(&Value) -> bool, secs: u64| { let t = Instant::now(); while t.elapsed() < Duration::from_secs(secs) { if has(pred) { return true } std::thread::sleep(Duration::from_millis(100)); } false };
+        assert!(wait(&|v| v["subtype"] == "init", 30));
+        let msg = "Use the Agent tool to start TWO general-purpose sub-agents in parallel, in one message. Agent A: use Grep to count .ts files under src/lib that contain the word zustand, then run `echo agent-a-done` with Bash. Agent B: use Glob to list the .rs files under src-tauri/src, then run `echo agent-b-done` with Bash. Wait for both, then reply with one short sentence per agent.";
+        eng.write(&json!({"type": "user", "message": {"role": "user", "content": msg}}).to_string()).unwrap();
+        // wait until both agents are done and the main conversation has answered after them
+        let t = Instant::now();
+        loop {
+            std::thread::sleep(Duration::from_millis(500));
+            let g = got.lock().unwrap();
+            let done = g.iter().filter(|(_, v)| v["subtype"] == "task_notification").count();
+            let last_result = g.iter().rposition(|(_, v)| v["type"] == "result");
+            let last_done = g.iter().rposition(|(_, v)| v["subtype"] == "task_notification");
+            if done >= 2 && last_result.is_some_and(|r| last_done.is_some_and(|d| r > d)) { break }
+            if t.elapsed() > Duration::from_secs(300) { break }
+        }
+        std::thread::sleep(Duration::from_secs(3));
+        let g = got.lock().unwrap().clone();
+        let count = |sub: &str, id: &str| g.iter().filter(|(_, v)| v["subtype"] == sub && v["tool_use_id"] == id).count();
+        let agents: Vec<String> = g.iter().filter(|(_, v)| v["subtype"] == "task_started").map(|(_, v)| v["tool_use_id"].as_str().unwrap_or("").to_string()).collect();
+        let mut uniq = agents.clone(); uniq.sort(); uniq.dedup();
+        eprintln!("\n== sub-agents ==");
+        for a in &uniq {
+            let lines = g.iter().filter(|(_, v)| v["parent_tool_use_id"] == a.as_str()).count();
+            let progress = g.iter().filter(|(_, v)| v["subtype"] == "task_progress" && v["tool_use_id"] == a.as_str()).map(|(_, v)| v["usage"]["tool_uses"].as_u64().unwrap_or(0)).max().unwrap_or(0);
+            let started_at = g.iter().find(|(_, v)| v["subtype"] == "task_started" && v["tool_use_id"] == a.as_str()).map(|x| x.0).unwrap_or(0.0);
+            let done_at = g.iter().find(|(_, v)| v["subtype"] == "task_notification" && v["tool_use_id"] == a.as_str()).map(|x| x.0);
+            eprintln!("  {a}: started {}x at {started_at:.1}s, finished {}x at {done_at:?}, {lines} steps in its card, {progress} tool calls counted", count("task_started", a), count("task_notification", a));
+        }
+        let modes: Vec<_> = g.iter().filter(|(_, v)| v["what"] == "mode").map(|(_, v)| v["mode"].clone()).collect();
+        let deltas = g.iter().filter(|(_, v)| v["type"] == "stream_event").count();
+        let results: Vec<_> = g.iter().filter(|(_, v)| v["type"] == "result").map(|(t, v)| format!("{t:.1}s {}", v["result"].as_str().unwrap_or("").chars().take(120).collect::<String>())).collect();
+        eprintln!("  mode changes shown: {modes:?}\n  live stream events (main conversation): {deltas}\n  turn results: {results:#?}");
+        assert_eq!(uniq.len(), 2, "two sub-agents");
+        for a in &uniq { assert_eq!((count("task_started", a), count("task_notification", a)), (1, 1), "each agent starts once and finishes once (no blinking)"); }
+        for a in &uniq { assert!(g.iter().any(|(_, v)| v["parent_tool_use_id"] == a.as_str()), "its steps go into its own card"); }
+        assert!(modes.iter().all(|m| m == "auto"), "sub-agents do not change the session's mode");
+        assert!(deltas > 0, "the main conversation streamed live");
+        assert!(!results.is_empty(), "the turn ended");
+        assert!(!g.iter().any(|(_, v)| v["what"] == "prompt"), "sub-agent hand-backs are not shown as messages typed by you");
         eng.stop();
     }
 }
