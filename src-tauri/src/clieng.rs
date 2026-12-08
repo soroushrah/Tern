@@ -141,7 +141,8 @@ pub fn cli_command(claude: &str, settings: &str, session: &Sess) -> String {
         _ => { a.push("--session-id".into()); a.push(shq(&session.new_id)); }
     }
     if session.mode == "bypassPermissions" { a.push("--dangerously-skip-permissions".into()); }
-    else { a.push("--permission-mode".into()); a.push(shq(&session.mode)); a.push("--allow-dangerously-skip-permissions".into()); }
+    else { let m = if session.mode == "default" || session.mode.is_empty() { "manual" } else { &session.mode }; // the CLI's name for "ask every time"
+        a.push("--permission-mode".into()); a.push(shq(m)); a.push("--allow-dangerously-skip-permissions".into()); }
     if let Some(m) = session.model.as_deref().filter(|m| !m.is_empty()) { a.push("--model".into()); a.push(shq(m)); }
     if let Some(e) = session.effort.as_deref().filter(|e| !e.is_empty()) { a.push("--effort".into()); a.push(shq(e)); }
     for d in &session.add_dirs { a.push("--add-dir".into()); a.push(shq(d)); }
@@ -311,7 +312,8 @@ impl Translator {
     pub fn hook(&mut self, e: &Value, sent: &mut Vec<String>) -> (Vec<Value>, Option<Out>) {
         let mut out = vec![];
         let name = e["hook_event_name"].as_str().unwrap_or("");
-        if let Some(m) = e["permission_mode"].as_str() { if m != self.mode && !m.is_empty() { self.mode = m.to_string(); out.push(json!({"type": "tern", "what": "mode", "mode": m})); } }
+        // the session's mode: from the main conversation only (a sub-agent reports its own, e.g. a Plan agent's "plan")
+        if e["agent_id"].is_null() { if let Some(m) = e["permission_mode"].as_str() { if m != self.mode && !m.is_empty() { self.mode = m.to_string(); out.push(json!({"type": "tern", "what": "mode", "mode": m})); } } }
         match name {
             "SessionStart" => {
                 self.sid = e["session_id"].as_str().unwrap_or("").to_string();
@@ -517,7 +519,7 @@ impl Eng {
                 let rid = j["request_id"].clone();
                 match j["request"]["subtype"].as_str().unwrap_or("") {
                     "interrupt" => { self.keys("\x1b")?; self.respond(&rid, true, ""); }
-                    "set_permission_mode" => self.set_mode(rid, j["request"]["mode"].as_str().unwrap_or("default").to_string()),
+                    // the mode is changed by restarting with --permission-mode (Tern does that); pressing Shift+Tab was unreliable
                     other => self.respond(&rid, false, &format!("cli-engine: {other} is not available with the CLI engine")),
                 }
                 Ok(())
@@ -561,22 +563,6 @@ impl Eng {
             let _ = w.write_all(b"\r"); let _ = w.flush();
         });
         Ok(())
-    }
-
-    /// The CLI has no command for the permission mode: press Shift+Tab until the log says it is the one asked for.
-    fn set_mode(&self, rid: Value, want: String) {
-        let (w, shared, emit) = (self.writer.clone(), self.shared.clone(), self.emit.clone());
-        std::thread::spawn(move || {
-            for _ in 0..8 {
-                if shared.lock().unwrap().mode == want { break }
-                { let mut w = w.lock().unwrap(); let _ = w.write_all(b"\x1b[Z"); let _ = w.flush(); }
-                let t0 = Instant::now(); let before = shared.lock().unwrap().mode.clone();
-                while t0.elapsed() < Duration::from_millis(1500) && shared.lock().unwrap().mode == before { std::thread::sleep(Duration::from_millis(50)); }
-            }
-            let ok = shared.lock().unwrap().mode == want;
-            let r = if ok { json!({"subtype": "success", "request_id": rid, "response": {}}) } else { json!({"subtype": "error", "request_id": rid, "error": format!("The CLI did not switch to {want}")}) };
-            emit(json!({ "type": "control_response", "response": r }));
-        });
     }
 
     /// Keys typed in the drawer (the real CLI screen).
@@ -866,6 +852,15 @@ mod tests {
     }
 
     #[test]
+    fn a_sub_agents_mode_does_not_change_the_sessions_mode() {
+        let mut t = Translator { mode: "auto".into(), ..Default::default() };
+        let (o, _) = t.hook(&json!({"hook_event_name": "PreToolUse", "agent_id": "a1", "permission_mode": "plan", "tool_name": "Read", "tool_use_id": "x"}), &mut vec![]);
+        assert!(!o.iter().any(|v| v["what"] == "mode") && t.mode == "auto");
+        let (o, _) = t.hook(&json!({"hook_event_name": "PreToolUse", "permission_mode": "acceptEdits", "tool_name": "Read", "tool_use_id": "y"}), &mut vec![]);
+        assert!(o.iter().any(|v| v["what"] == "mode" && v["mode"] == "acceptEdits"), "the main conversation's own change does show");
+    }
+
+    #[test]
     fn sub_agent_lines_go_into_their_agent_card_with_progress() {
         let mut t = Translator::default();
         let o = t.sub_line(&line(json!({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "x", "name": "Grep", "input": {}}]}})), "toolu_agent");
@@ -880,6 +875,8 @@ mod tests {
         let n = Sess { resume: None, mode: "bypassPermissions".into(), ..s };
         let c = cli_command("/bin/claude", "{}", &n);
         assert!(c.contains("--session-id 'n'") && c.contains("--dangerously-skip-permissions"), "{c}");
+        let d = Sess { mode: "default".into(), resume: None, fork: false, new_id: "n".into(), model: None, effort: None, add_dirs: vec![], tap: false };
+        assert!(cli_command("/bin/claude", "{}", &d).contains("--permission-mode 'manual'"), "default is passed as the CLI's manual");
         let st: Value = serde_json::from_str(&settings_json("/A/tern", Path::new("/d"))).unwrap();
         assert_eq!(st["hooks"]["PermissionRequest"][0]["hooks"][0]["async"], false);
         assert_eq!(st["hooks"]["PreToolUse"][0]["hooks"][0]["async"], true);

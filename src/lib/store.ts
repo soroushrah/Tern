@@ -549,6 +549,12 @@ export const useStore = create<S>((set, get) => {
     setSessionMode: (mode, sid) => {
       const p = cur(); const id = sid ?? p?.activeSession; if (!p || !id) return;
       patchSession(p.id, id, () => ({ mode }));
+      if (sessOf(id)?.engine === "cli") { // the CLI starts again in that mode (same conversation); a quick series of clicks restarts it once
+        clearTimeout(modeTimers.get(id));
+        modeTimers.set(id, setTimeout(() => { modeTimers.delete(id); const x = sessOf(id); if (!x || !live.has(id)) return;
+          if (x.status === "working" || x.status === "waiting") patchSession(p.id, id, () => ({ restart: true })); else get().restartSession(id); }, 900));
+        return;
+      }
       if (live.has(id)) void writeLine(id, control({ subtype: "set_permission_mode", mode })).catch(() => {});
     },
     /** Switch a session between the CLI engine and the stream engine; the same conversation goes on (--resume). */
@@ -757,6 +763,7 @@ const ctlWait = new Map<string, { ok: (r: any) => void; no: (e: Error) => void }
 const HELPER_CTL = new Set(["get_usage", "list_models", "side_question"]);
 const helperOf = (sid: string) => sid + "~helper";
 const helpers = new Map<string, Promise<void>>();
+const modeTimers = new Map<string, ReturnType<typeof setTimeout>>();
 function ensureHelper(sid: string): Promise<void> {
   const hid = helperOf(sid); const had = helpers.get(hid); if (had) return had;
   const p = projOf(sid); const s = sessOf(sid); if (!p || !s) return Promise.reject(new Error("session not found"));
