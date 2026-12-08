@@ -41,6 +41,7 @@ pub struct Project {
     #[serde(default = "split1")] pub split: String, #[serde(default)] pub panes: Vec<String>,
     #[serde(rename = "lastActive", default)] pub last_active: u64,
     #[serde(skip)] pub git: HashMap<String, String>, #[serde(skip)] pub branch: Option<String>, #[serde(skip)] pub touched: Vec<String>, #[serde(skip)] pub sel_dir: Option<String>,
+    #[serde(rename = "javaHome", default, skip_serializing_if = "Option::is_none")] pub java_home: Option<String>, #[serde(rename = "androidHome", default, skip_serializing_if = "Option::is_none")] pub android_home: Option<String>, #[serde(rename = "webBuild", default, skip_serializing_if = "Option::is_none")] pub web_build: Option<String>,
 }
 fn split1() -> String { "1".into() }
 
@@ -55,8 +56,12 @@ pub struct Settings {
     #[serde(rename = "chatFont", default = "sans")] pub chat_font: String, #[serde(rename = "vimInput", default)] pub vim_input: bool,
     #[serde(default)] pub chrome: bool,
     #[serde(rename = "uiZoom", default = "zoom11")] pub ui_zoom: f32,
+    #[serde(rename = "buildMode", default = "auto")] pub build_mode: String,
+    #[serde(rename = "parallelBuilds", default = "auto")] pub parallel_builds: String,
+    #[serde(rename = "javaHome", default)] pub java_home: String,
+    #[serde(rename = "androidHome", default)] pub android_home: String,
 }
-fn yes() -> bool { true } fn zoom11() -> f32 { 1.1 } fn warm() -> u64 { 5 } fn chat14() -> f32 { 14.0 } fn sans() -> String { "sans".into() }
+fn yes() -> bool { true } fn zoom11() -> f32 { 1.1 } fn auto() -> String { "auto".into() } fn warm() -> u64 { 5 } fn chat14() -> f32 { 14.0 } fn sans() -> String { "sans".into() }
 impl Default for Settings {
     fn default() -> Self { serde_json::from_str(r#"{"theme":"dark","fontSize":14,"claudeMode":"acceptEdits"}"#).unwrap() }
 }

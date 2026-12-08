@@ -5,8 +5,9 @@ use crate::ui::kit::*;
 use crate::ui::shell::{add_project, Workspace};
 use crate::ui::tree::file_badge;
 use gpui_component::input::{Input, InputEvent, InputState};
+use gpui_component::Sizable;
 use gpui_kit::prelude::*;
-use gpui_kit::{div, AnyElement, Context, Entity, FontWeight, SharedString, Subscription, Window};
+use gpui_kit::{div, AnyElement, App, Context, Entity, FontWeight, SharedString, Subscription, Window};
 use crate::ui::kit::px;
 use serde_json::Value;
 
@@ -20,7 +21,7 @@ pub fn bind_keys(cx: &mut gpui_kit::App) {
     ]);
 }
 
-pub struct Overlay { pub kind: String, pub input: Option<Entity<InputState>>, pub tab: String, pub sel: usize, pub files: Vec<String>, pub syms: Vec<Value>, pub hits: Vec<Value>, pub loading: bool, pub include: bool, pub tasks: Vec<(String, String, String)>, pub focus: gpui_kit::FocusHandle, pub fixed: bool, pub scope: Option<String>, pub _subs: Vec<Subscription> }
+pub struct Overlay { pub kind: String, pub input: Option<Entity<InputState>>, pub tab: String, pub sel: usize, pub files: Vec<String>, pub syms: Vec<Value>, pub hits: Vec<Value>, pub loading: bool, pub include: bool, pub tasks: Vec<(String, String, String)>, pub focus: gpui_kit::FocusHandle, pub fixed: bool, pub scope: Option<String>, pub inputs: std::collections::HashMap<String, Entity<InputState>>, pub _subs: Vec<Subscription> }
 
 const TABS: [(&str, &str); 7] = [("all", "All"), ("classes", "Classes"), ("files", "Files"), ("symbols", "Symbols"), ("actions", "Actions"), ("text", "Text"), ("recent", "Recent")];
 const CLASS_KINDS: [&str; 7] = ["class", "interface", "trait", "enum", "struct", "type", "mod"];
@@ -53,7 +54,8 @@ impl Workspace {
     pub fn open_overlay(&mut self, kind: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(root) = self.project().map(|p| p.root.clone()).or_else(|| (kind == "settings" || kind == "switcher").then(String::new)) else { return };
         let (kind, tab) = match kind { "classes" | "files" | "symbols" | "text" | "actions" => ("search", kind), k => (k, "all") };
-        let input = if ["search", "commit", "gotoline", "rename"].contains(&kind) { Some(cx.new(|cx| InputState::new(window, cx).placeholder(match kind { "commit" => "Commit message", "gotoline" => "Line[:column]", "rename" => "New name", _ => "Type to search files, classes, symbols, actions…" }))) } else { None };
+        if kind == "run" { self.load_run_info(cx); }
+        let input = if ["search", "commit", "gotoline", "rename", "run"].contains(&kind) { Some(cx.new(|cx| InputState::new(window, cx).placeholder(match kind { "commit" => "Commit message", "gotoline" => "Line[:column]", "rename" => "New name", "run" => "Run a script, sync Capacitor, build an APK…", _ => "Type to search files, classes, symbols, actions…" }))) } else { None };
         if kind == "rename" { if let (Some(i), Some((path, line, ch))) = (input.as_ref(), self.rename_at.clone()) { let word = std::fs::read_to_string(&path).ok().and_then(|t| t.lines().nth(line as usize).map(|l| { let c = (ch as usize).min(l.len()); let s = l[..c].rfind(|x: char| !(x.is_alphanumeric() || x == '_' || x == '$')).map(|i| i + 1).unwrap_or(0); let e = l[c..].find(|x: char| !(x.is_alphanumeric() || x == '_')).map(|i| c + i).unwrap_or(l.len()); l[s..e].to_string() })).unwrap_or_default(); i.update(cx, |st, cx| { st.set_value(word, window, cx); }); } }
         let mut subs = vec![];
         if let Some(i) = &input {
@@ -61,8 +63,8 @@ impl Workspace {
             subs.push(cx.subscribe(i, |w: &mut Workspace, _, ev: &InputEvent, cx| { if let InputEvent::Change = ev { if let Some(o) = w.overlay.as_mut() { o.sel = 0; } w.search_text_later(cx); cx.notify(); } }));
         }
         let focus = cx.focus_handle(); if input.is_none() { window.focus(&focus, cx); }
-        let tasks = if kind == "run" { detect_tasks(&root) } else { vec![] };
-        self.overlay = Some(Overlay { kind: kind.to_string(), input, tab: tab.to_string(), sel: if kind == "switcher" { self.saved.projects.iter().position(|p| Some(&p.id) == self.saved.active_id.as_ref()).unwrap_or(0) } else { 0 }, files: vec![], syms: vec![], hits: vec![], loading: kind == "search", include: false, tasks, focus, fixed: false, scope: None, _subs: subs });
+        let tasks = vec![]; let _ = &root;
+        self.overlay = Some(Overlay { kind: kind.to_string(), input, tab: tab.to_string(), sel: if kind == "switcher" { self.saved.projects.iter().position(|p| Some(&p.id) == self.saved.active_id.as_ref()).unwrap_or(0) } else { 0 }, files: vec![], syms: vec![], hits: vec![], loading: kind == "search", include: false, tasks, focus, fixed: false, scope: None, inputs: Default::default(), _subs: subs });
         if kind == "search" { self.index_project(cx); }
         cx.notify();
     }
@@ -126,7 +128,8 @@ impl Workspace {
     }
     fn ov_key(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(kind) = self.overlay.as_ref().map(|o| o.kind.clone()) else { return };
-        let n = match kind.as_str() { "search" => self.items(cx).len(), "switcher" => self.saved.projects.len() + 1, "run" => self.overlay.as_ref().map(|o| o.tasks.len()).unwrap_or(0), _ => 0 };
+        if kind == "run" { if let Some(o) = self.overlay.as_mut() { let _ = o; } }
+        let n = match kind.as_str() { "search" => self.items(cx).len(), "switcher" => self.saved.projects.len() + 1, "run" => self.run_tasks_shown(cx).len(), _ => 0 };
         match key {
             "up" => { if let Some(o) = self.overlay.as_mut() { o.sel = o.sel.saturating_sub(1); } }
             "down" => { if let Some(o) = self.overlay.as_mut() { o.sel = (o.sel + 1).min(n.saturating_sub(1)); } }
@@ -139,7 +142,7 @@ impl Workspace {
                     let mut it = v.split(':'); let line: usize = it.next().and_then(|x| x.trim().parse().ok()).unwrap_or(0); let col: usize = it.next().and_then(|x| x.trim().parse().ok()).unwrap_or(1);
                     if line > 0 { if let Some(p) = self.project().and_then(|p| p.active.clone()) { if let Some(d) = self.editors.docs.get(&p) { let st = d.state.clone(); st.update(cx, |s, cx| s.set_cursor_position(gpui_component::input::Position { line: (line - 1) as u32, character: (col.max(1) - 1) as u32 }, window, cx)); } } } }
                 "rename" => { let v = self.overlay.as_ref().and_then(|o| o.input.as_ref()).map(|i| i.read(cx).value().trim().to_string()).unwrap_or_default(); self.overlay = None; if !v.is_empty() { self.do_rename(v, window, cx); } }
-                "run" => { let sel = self.overlay.as_ref().map(|o| o.sel).unwrap_or(0); if let Some((title, cmd, _)) = self.overlay.as_ref().and_then(|o| o.tasks.get(sel).cloned()) { self.overlay = None; self.run_in_terminal(&title, &cmd, cx); } }
+                "run" => { let sel = self.overlay.as_ref().map(|o| o.sel).unwrap_or(0); if let Some(t) = self.run_tasks_shown(cx).get(sel).cloned() { self.pick_run(t, cx); } }
                 _ => {}
             },
             _ => cx.propagate(),
@@ -195,19 +198,8 @@ impl Workspace {
                             .child(primary(t).id("cm-go").child("Commit all").on_click(cx.listener(|w, _, _, cx| w.do_commit(cx))))))
                     .into_any_element()
             }
-            "run" => {
-                let sel = o.sel; let tasks = o.tasks.clone();
-                modal(640.).child(div().h(px(52.)).flex().items_center().px(px(16.)).border_b_1().border_color(t.bd).child(icon("play", 16., t.green)).child(div().ml(px(8.)).flex_1().font_weight(FontWeight::SEMIBOLD).child("Run")).child(kbd(t, "esc")))
-                    .child(div().id("run-list").p(px(8.)).overflow_y_scroll().flex().flex_col().gap(px(2.))
-                        .when(tasks.is_empty(), |d| d.child(div().p(px(14.)).text_color(t.mu).child("No scripts found (package.json, composer.json, Makefile, Cargo.toml, Gradle).")))
-                        .children(tasks.into_iter().enumerate().map(|(i, (title, cmd, group))| { let (t2, c2) = (title.clone(), cmd.clone());
-                            div().id(SharedString::from(format!("run-{i}"))).h(px(44.)).flex().items_center().gap(px(10.)).px(px(12.)).rounded(px(10.)).when(i == sel, |d| d.bg(t.sel))
-                                .child(div().w(px(80.)).text_size(px(12.)).text_color(t.fa).child(group)).child(div().font_weight(FontWeight::MEDIUM).child(title)).child(div().flex_1().font_family(MONO).text_size(px(12.5)).text_color(t.mu).overflow_hidden().whitespace_nowrap().text_ellipsis().child(cmd))
-                                .on_mouse_move(cx.listener(move |w, _, _, cx| { if let Some(o) = w.overlay.as_mut() { if o.sel != i { o.sel = i; cx.notify(); } } }))
-                                .on_click(cx.listener(move |w, _, _, cx| { w.overlay = None; w.run_in_terminal(&t2, &c2, cx); })) })))
-                    .into_any_element()
-            }
-            "settings" => self.settings_view(t, cx),
+            "run" => self.run_picker_view(t, cx),
+            "settings" => self.settings_view(t, window, cx),
             "gotoline" | "rename" => { let inp = o.input.clone().unwrap(); let title = if kind == "gotoline" { "Go to Line" } else { "Rename" };
                 modal(420.).child(div().h(px(48.)).flex().items_center().px(px(16.)).border_b_1().border_color(t.bd).font_weight(FontWeight::SEMIBOLD).child(title))
                     .child(div().p(px(16.)).flex().flex_col().gap(px(10.)).child(Input::new(&inp)).child(div().text_size(px(12.5)).text_color(t.fa).child(if kind == "gotoline" { "Enter to go · Esc to close" } else { "Enter renames it everywhere (language server) · Esc to close" }))).into_any_element() }
@@ -253,8 +245,23 @@ impl Workspace {
             .into_any_element()
     }
 
-    fn settings_view(&mut self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
+    /// A text field of the settings window; Enter or leaving it saves.
+    fn setting_input(&mut self, key: &str, ph: &str, init: String, save: fn(&mut Workspace, String), window: &mut Window, cx: &mut Context<Self>) -> Entity<InputState> {
+        if let Some(i) = self.overlay.as_ref().and_then(|o| o.inputs.get(key)) { return i.clone() }
+        let ph = ph.to_string(); let inp = cx.new(|cx| { let mut s = InputState::new(window, cx).placeholder(ph); s.set_value(init, window, cx); s });
+        let sub = cx.subscribe(&inp, move |w: &mut Workspace, st, ev: &InputEvent, cx| { if matches!(ev, InputEvent::PressEnter { .. } | InputEvent::Blur) { let v = st.read(cx).value().trim().to_string(); save(w, v); w.persist(); w.run_info.clear(); cx.notify(); } });
+        if let Some(o) = self.overlay.as_mut() { o.inputs.insert(key.into(), inp.clone()); o._subs.push(sub); }
+        inp
+    }
+    fn settings_view(&mut self, t: &Theme, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let st = self.saved.settings.clone();
+        let jdk = self.setting_input("jdk", "auto-detected", st.java_home.clone(), |w, v| w.saved.settings.java_home = v, window, cx);
+        let sdk = self.setting_input("sdk", "auto-detected", st.android_home.clone(), |w, v| w.saved.settings.android_home = v, window, cx);
+        let proj = self.project().map(|p| (p.name.clone(), p.java_home.clone().unwrap_or_default(), p.android_home.clone().unwrap_or_default()));
+        let pj = proj.clone().map(|(_, j, _)| self.setting_input("pjdk", if st.java_home.is_empty() { "same as all projects" } else { "same as all projects" }, j, |w, v| { if let Some(p) = w.project_mut() { p.java_home = Some(v).filter(|x| !x.is_empty()); } }, window, cx));
+        let ps = proj.clone().map(|(_, _, a)| self.setting_input("psdk", "same as all projects", a, |w, v| { if let Some(p) = w.project_mut() { p.android_home = Some(v).filter(|x| !x.is_empty()); } }, window, cx));
+        let root = self.project().map(|p| p.root.clone()).unwrap_or_default();
+        let servers: Vec<(&str, &str, Option<String>)> = [("php", "PHP · Intelephense"), ("ts", "TypeScript / JavaScript"), ("py", "Python · Pyright"), ("rs", "Rust · rust-analyzer")].iter().map(|(l, n)| (*l, *n, crate::core::lsp::server_for(l, &root).err())).collect();
         macro_rules! seg { ($id:expr, $opts:expr, $cur:expr, $set:expr) => {{
             let cur = $cur; let mut d = div().flex().items_center().p(px(2.)).rounded(px(9.)).bg(t.island2);
             for (v, l) in $opts { let on = cur == v; let v2 = v.clone(); d = d.child(div().id(SharedString::from(format!("{}-{}", $id, l))).h(px(26.)).px(px(12.)).flex().items_center().rounded(px(7.)).text_size(px(13.)).font_weight(FontWeight::MEDIUM).when(on, |d| d.bg(t.island).text_color(t.tx).shadow_sm()).when(!on, |d| d.text_color(t.mu)).child(l)
@@ -271,8 +278,18 @@ impl Workspace {
                 .child(row("Auto-save", "Write changes to disk as you type, when switching away and before sending to Claude", seg!("autosave", onoff, st.auto_save, |w: &mut Workspace, v: bool| w.saved.settings.auto_save = v).into_any_element()))
                 .child(row("Copy on select", "Claude chat & terminal, like the Claude Code CLI", seg!("cos", onoff, st.copy_on_select, |w: &mut Workspace, v: bool| w.saved.settings.copy_on_select = v).into_any_element()))
                 .child(row("Editor font size", "", seg!("fs", [(12.0f32, "12"), (13., "13"), (14., "14"), (15., "15"), (16., "16"), (18., "18")], st.font_size, |w: &mut Workspace, v: f32| w.saved.settings.font_size = v).into_any_element()))
+                .child(h3("Editor"))
+                .child(row("Build memory", "Gradle and Xcode without the IDE. Auto = low-RAM on Macs under 12 GB (single-use JVM, capped heap, 2 workers)", seg!("bmode", [("auto".to_string(), "Auto"), ("low".to_string(), "Low RAM"), ("fast".to_string(), "Fast")], st.build_mode.clone(), |w: &mut Workspace, v: String| w.saved.settings.build_mode = v).into_any_element()))
+                .child(row("Parallel builds", "Android and iOS at the same time. Auto = only on Macs with 16 GB or more; otherwise they queue", seg!("pbuild", [("auto".to_string(), "Auto"), ("on".to_string(), "On"), ("off".to_string(), "Off")], st.parallel_builds.clone(), |w: &mut Workspace, v: String| w.saved.settings.parallel_builds = v).into_any_element()))
+                .child(row("JDK path", "All projects. Empty = auto-detect (JAVA_HOME, Homebrew, Android Studio's bundled JDK)", div().w(px(300.)).child(Input::new(&jdk).small()).into_any_element()))
+                .child(row("Android SDK path", "All projects. Empty = auto-detect (ANDROID_HOME, android/local.properties, ~/Library/Android/sdk)", div().w(px(300.)).child(Input::new(&sdk).small()).into_any_element()))
+                .when_some(proj.clone().zip(pj).zip(ps), |d, (((n, _, _), pj), ps)| d
+                    .child(row(&format!("JDK path · {n}"), "Only this project (e.g. it needs JDK 17 while others use 21). Empty = use the setting above", div().w(px(300.)).child(Input::new(&pj).small()).into_any_element()))
+                    .child(row(&format!("Android SDK path · {n}"), "Only this project. Empty = use the setting above", div().w(px(300.)).child(Input::new(&ps).small()).into_any_element())))
+                .child(row("Reformat on save", "(Pint, Prettier, ruff/black, rustfmt when found in the project)", seg!("fos", onoff, st.format_on_save, |w: &mut Workspace, v: bool| w.saved.settings.format_on_save = v).into_any_element()))
                 .child(h3("Reading"))
                 .child(row("Interface size", "scales the whole IDE", seg!("zoom", [(0.95f32, "Small"), (1.1, "Comfortable"), (1.25, "Large"), (1.4, "Extra large")], st.ui_zoom, |w: &mut Workspace, v: f32| { w.saved.settings.ui_zoom = v; w.retheme = true; }).into_any_element()))
+                .child(row("Code size", "editor and terminal", seg!("codesz", [(12.0f32, "12"), (13., "13"), (14., "14"), (15., "15"), (16., "16"), (18., "18")], st.font_size, |w: &mut Workspace, v: f32| w.saved.settings.font_size = v).into_any_element()))
                 .child(row("Chat text size", "", seg!("cs", [(13.0f32, "13"), (14., "14"), (15., "15"), (16., "16"), (18., "18")], st.chat_size, |w: &mut Workspace, v: f32| { w.saved.settings.chat_size = v; for u in w.panes_ui.values_mut() { u.ui_ver += 1; } }).into_any_element()))
                 .child(h3("Claude"))
                 .child(row("Live streaming", "CLI engine: show Claude's words, thinking and commands as they are written (a local proxy reads the CLI's answer stream; nothing is changed). Restart a session to apply.", seg!("live", onoff, st.cli_live != Some(false), |w: &mut Workspace, v: bool| w.saved.settings.cli_live = Some(v)).into_any_element()))
@@ -284,9 +301,86 @@ impl Workspace {
                 .child(row("Show thinking live", "expand Claude's reasoning while it streams", seg!("think", onoff, st.show_thinking, |w: &mut Workspace, v: bool| w.saved.settings.show_thinking = v).into_any_element()))
                 .child(row("Suggest next prompts", "grey text in the box after each reply; → or Tab uses it (one small extra model call per reply)", seg!("sug", onoff, st.suggest_prompts, |w: &mut Workspace, v: bool| w.saved.settings.suggest_prompts = v).into_any_element()))
                 .child(row("Vim keys in the message box", "", seg!("vim", onoff, st.vim_input, |w: &mut Workspace, v: bool| w.saved.settings.vim_input = v).into_any_element()))
+                .child(div().mt(px(22.)).mb(px(8.)).text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(t.fa).child("LANGUAGE SERVERS"))
+                .children(servers.into_iter().map(|(l, n, miss)| row(n, "", match miss { None => div().flex().items_center().gap(px(8.)).text_size(px(13.)).text_color(t.mu).child(div().size(px(7.)).rounded(px(4.)).bg(t.green)).child("installed").into_any_element(),
+                    Some(_) => primary(t).id(SharedString::from(format!("inst-{l}"))).child("Install").on_click(cx.listener(move |w, _, _, cx| { let k = format!("{}::{l}", w.project().map(|p| p.root.clone()).unwrap_or_default()); w.overlay = None; w.install_lsp(&k, cx); })).into_any_element() })))
                 .child(div().mt(px(22.)).mb(px(8.)).text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(t.fa).flex().gap(px(6.)).child("KEYMAP").child(div().font_weight(FontWeight::NORMAL).child(format!("· {}", self.keymap_source))))
                 .child(div().flex().flex_wrap().children(self.keymap.iter().map(|a| div().w(gpui_kit::relative(0.5)).pr(px(28.)).h(px(32.)).flex().items_center().justify_between().border_b_1().border_color(t.bd).text_size(px(13.))
                     .child(div().overflow_hidden().whitespace_nowrap().text_ellipsis().child(a.title)).child(div().flex().gap(px(4.)).children(a.keys.iter().map(|k| kbd(t, crate::core::keymap::label(k)))))))))
+            .into_any_element()
+    }
+}
+
+impl Workspace {
+    fn load_run_info(&mut self, cx: &mut Context<Self>) {
+        let Some(p) = self.project().cloned() else { return };
+        let jh = p.java_home.clone().filter(|x| !x.is_empty()).unwrap_or(self.saved.settings.java_home.clone()); let ah = p.android_home.clone().filter(|x| !x.is_empty()).unwrap_or(self.saved.settings.android_home.clone());
+        let root = p.root.clone();
+        cx.spawn(async move |w, cx| {
+            let r2 = root.clone();
+            let data = cx.background_executor().spawn(async move { (crate::core::files::run::project_info_impl(&r2), crate::core::files::run::toolchain_impl(&r2, &jh, &ah)) }).await;
+            let _ = w.update(cx, |w, cx| { w.run_info.insert(root, data); cx.notify(); });
+        }).detach();
+    }
+    fn run_tasks(&self) -> Vec<crate::core::tasks::RunTask> {
+        let Some(p) = self.project() else { return vec![] }; let Some((info, tc)) = self.run_info.get(&p.root) else { return vec![] };
+        let low = crate::core::tasks::low_ram_for(&self.saved.settings.build_mode, tc.mem_gb);
+        let mut ts = crate::core::tasks::build_tasks(info, low, p.web_build.clone());
+        // tasks not covered by today's detection (composer, make, cargo) still come last
+        let known: std::collections::HashSet<String> = ts.iter().map(|x| x.cmd.clone()).collect();
+        for (title, cmd, group) in detect_tasks(&p.root) { if group != "Scripts" && !known.contains(&cmd) { ts.push(crate::core::tasks::RunTask { id: format!("x:{cmd}"), group: "Scripts", title: format!("{title} ({group})"), cmd, heavy: false, needs: vec![], steps: vec![] }); } }
+        ts
+    }
+    fn run_tasks_shown(&self, cx: &App) -> Vec<crate::core::tasks::RunTask> {
+        let q = self.overlay.as_ref().and_then(|o| o.input.as_ref()).map(|i| i.read(cx).value().to_string()).unwrap_or_default();
+        let all = self.run_tasks();
+        if q.trim().is_empty() { all } else { top(&all, &q, |t| format!("{} {}", t.title, t.cmd), 60) }
+    }
+    fn pick_run(&mut self, t: crate::core::tasks::RunTask, cx: &mut Context<Self>) {
+        let tc = self.project().and_then(|p| self.run_info.get(&p.root)).map(|x| x.1.clone());
+        let m = crate::core::tasks::missing_tools(&t, tc.as_ref());
+        if !m.is_empty() { self.flash(&format!("Needs {} — see the hint below", m.iter().map(|x| x.0.clone()).collect::<Vec<_>>().join(", ")), cx); return }
+        self.overlay = None; self.run_task(t, None, cx);
+    }
+    fn run_picker_view(&mut self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let Some(p) = self.project().cloned() else { return div().into_any_element() };
+        let o = self.overlay.as_ref().unwrap(); let (sel, inp) = (o.sel, o.input.clone().unwrap());
+        let q = inp.read(cx).value().to_string();
+        let data = self.run_info.get(&p.root).cloned();
+        let shown = self.run_tasks_shown(cx); let all_n = self.run_tasks().len();
+        let tc = data.as_ref().map(|d| d.1.clone());
+        let low = data.as_ref().is_some_and(|d| crate::core::tasks::low_ram_for(&self.saved.settings.build_mode, d.1.mem_gb));
+        let cur = shown.get(sel).cloned(); let miss = cur.as_ref().map(|c| crate::core::tasks::missing_tools(c, tc.as_ref())).unwrap_or_default();
+        let mut rows: Vec<AnyElement> = vec![]; let mut last = "";
+        for (i, task) in shown.iter().enumerate() {
+            if q.trim().is_empty() && task.group != last { rows.push(div().px(px(12.)).pt(px(12.)).pb(px(4.)).text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(t.fa).child(task.group.to_uppercase()).into_any_element()); last = task.group; }
+            let m = crate::core::tasks::missing_tools(task, tc.as_ref()); let t2 = task.clone();
+            let meta = if !task.steps.is_empty() { "web build + sync, then Gradle and Xcode one after the other".to_string() } else if task.cmd.chars().count() > 110 { format!("{}…", task.cmd.chars().take(110).collect::<String>()) } else { task.cmd.clone() };
+            rows.push(div().id(SharedString::from(format!("run-{i}"))).h(px(58.)).flex().items_center().gap(px(12.)).px(px(12.)).rounded(px(10.)).when(i == sel, |d| d.bg(t.sel))
+                .child(div().size(px(32.)).rounded(px(10.)).flex().items_center().justify_center().bg(t.clay.opacity(0.15)).child(icon(match task.group { "Capacitor" => "branch", "Scripts" => "term", _ => "play" }, 13., t.clay)))
+                .child(div().flex_1().min_w_0().flex().flex_col().child(div().font_weight(FontWeight::MEDIUM).overflow_hidden().whitespace_nowrap().text_ellipsis().child(task.title.clone())).child(div().font_family(MONO).text_size(px(12.5)).text_color(t.mu).overflow_hidden().whitespace_nowrap().text_ellipsis().child(meta)))
+                .child(if !m.is_empty() { div().text_size(px(13.)).text_color(t.amber).child(format!("needs {}", m[0].0)).into_any_element() } else if task.heavy { div().text_size(px(13.)).text_color(t.fa).child("heavy").into_any_element() } else { div().into_any_element() })
+                .on_mouse_move(cx.listener(move |w, _, _, cx| { if let Some(o) = w.overlay.as_mut() { if o.sel != i { o.sel = i; cx.notify(); } } }))
+                .on_click(cx.listener(move |w, _, _, cx| w.pick_run(t2.clone(), cx))).into_any_element());
+        }
+        let chips: Vec<AnyElement> = data.as_ref().map(|(info, tc)| tc.tools.iter().filter(|x| x.name != "adb" && (x.name != "CocoaPods" || info.capacitor.as_ref().is_some_and(|c| c.ios == "workspace")) && (info.capacitor.is_some() || x.name.is_empty() || (info.java.is_some() && (x.name == "JDK" || x.name == "Maven")))).map(|x|
+            div().flex().items_center().gap(px(6.)).px(px(8.)).h(px(24.)).rounded(px(999.)).bg(t.chip).text_size(px(12.)).text_color(if x.ok { t.mu } else { t.amber }).child(div().size(px(6.)).rounded(px(3.)).bg(if x.ok { t.green } else { t.amber })).child(x.name.clone()).into_any_element()).collect()).unwrap_or_default();
+        let scripts: Vec<String> = data.as_ref().map(|d| d.0.scripts.iter().map(|s| s.name.clone()).collect()).unwrap_or_default();
+        let web = p.web_build.clone().or_else(|| crate::core::tasks::pick_web_build(&scripts));
+        div().w(px(720.)).max_h(px(640.)).bg(t.modal).border_1().border_color(t.bd2).rounded(px(16.)).shadow_lg().flex().flex_col().overflow_hidden()
+            .child(div().h(px(52.)).flex().items_center().gap(px(10.)).px(px(16.)).border_b_1().border_color(t.bd).child(icon("play", 17., t.green)).child(div().flex_1().child(Input::new(&inp).appearance(false))).child(kbd(t, "esc")))
+            .when_some(data.clone(), |d, (info, tc)| d.child(div().flex().flex_wrap().items_center().gap(px(6.)).px(px(14.)).py(px(8.)).border_b_1().border_color(t.bd).children(chips)
+                .when(info.capacitor.is_some(), |d| d.child(div().px(px(8.)).h(px(24.)).flex().items_center().rounded(px(999.)).bg(t.chip).text_size(px(12.)).text_color(t.mu).child(format!("{} · {} GB", if low { "Low-RAM builds" } else { "Fast builds" }, tc.mem_gb.round()))))
+                .child(div().flex_1()).child(div().px(px(8.)).h(px(24.)).flex().items_center().rounded(px(999.)).bg(t.chip).text_size(px(12.)).text_color(t.mu).child(format!("{}{}", if info.pm.is_empty() { "npm".into() } else { info.pm.clone() }, if info.vue { " · Vue" } else { "" })))))
+            .child(div().id("run-list").flex_1().min_h(px(60.)).overflow_y_scroll().p(px(8.)).flex().flex_col().gap(px(2.))
+                .when(data.is_none(), |d| d.child(div().p(px(14.)).text_color(t.mu).child("Looking at the project…")))
+                .when(data.is_some() && shown.is_empty(), |d| d.child(div().p(px(14.)).text_color(t.mu).child(if all_n > 0 { "No matching tasks" } else { "No package.json scripts or Capacitor project found here" })))
+                .children(rows))
+            .when(!miss.is_empty(), |d| d.child(div().px(px(14.)).py(px(8.)).border_t_1().border_color(t.bd).text_size(px(13.)).text_color(t.amber).children(miss.iter().map(|(n, f)| div().child(format!("{n} not found. {f}"))))))
+            .child(div().flex().items_center().gap(px(16.)).px(px(14.)).py(px(8.)).border_t_1().border_color(t.bd).text_size(px(12.5)).text_color(t.mu)
+                .child(div().flex().gap(px(4.)).child(kbd(t, "↑↓")).child("navigate")).child(div().flex().gap(px(4.)).child(kbd(t, "⏎")).child("run")).child(div().flex_1())
+                .when(data.as_ref().is_some_and(|d| d.0.capacitor.is_some()) && !scripts.is_empty(), |d| d.child("Web build script").children(scripts.iter().map(|sname| { let on = web.as_deref() == Some(sname.as_str()); let n2 = sname.clone();
+                    div().id(SharedString::from(format!("wb-{sname}"))).px(px(8.)).h(px(22.)).flex().items_center().rounded(px(6.)).when(on, |d| d.bg(t.chip).text_color(t.tx)).child(sname.clone()).on_click(cx.listener(move |w, _, _, cx| { if let Some(p) = w.project_mut() { p.web_build = Some(n2.clone()); } w.persist(); cx.notify(); })) }))))
             .into_any_element()
     }
 }

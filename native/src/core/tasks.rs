@@ -1,0 +1,115 @@
+//! Runnable tasks from what was detected (tasks.ts): Spring Boot / Maven / Gradle, Capacitor web build + sync,
+//! Android APK / AAB, iOS simulator builds, package scripts. Pure functions, like today's.
+use crate::core::files::run::{ProjectInfo, Toolchain};
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct RunTask { pub id: String, pub group: &'static str, pub title: String, pub cmd: String, pub heavy: bool, pub needs: Vec<String>, pub steps: Vec<RunTask> }
+fn t(id: &str, group: &'static str, title: &str, cmd: &str, heavy: bool, needs: &[&str]) -> RunTask { RunTask { id: id.into(), group, title: title.into(), cmd: cmd.into(), heavy, needs: needs.iter().map(|s| s.to_string()).collect(), steps: vec![] } }
+
+pub fn exec_of(pm: &str) -> &'static str { match pm { "pnpm" => "pnpm exec", "yarn" => "yarn", "bun" => "bunx", _ => "npx" } }
+pub fn run_of(pm: &str, script: &str) -> String { format!("{pm} run {script}") }
+pub fn pick_web_build(names: &[String]) -> Option<String> {
+    ["build:prod", "build:production", "build"].iter().find(|n| names.iter().any(|x| x == *n)).map(|s| s.to_string()).or_else(|| names.iter().find(|n| n.starts_with("build")).cloned())
+}
+pub fn gradle_flags(low: bool) -> &'static str { if low { "--no-daemon --max-workers=2 -Dorg.gradle.jvmargs=\"-Xmx1536m -XX:MaxMetaspaceSize=512m\" -Pkotlin.compiler.execution.strategy=in-process" } else { "" } }
+pub fn low_ram_for(mode: &str, mem_gb: f64) -> bool { mode == "low" || (mode != "fast" && (if mem_gb == 0. { 16. } else { mem_gb }) < 12.) }
+pub fn parallel_for(mode: &str, mem_gb: f64) -> bool { mode == "on" || (mode == "auto" && mem_gb >= 16.) }
+fn chain(p: &[Option<String>]) -> String { p.iter().flatten().filter(|x| !x.is_empty()).cloned().collect::<Vec<_>>().join(" && ") }
+
+pub fn build_tasks(info: &ProjectInfo, low_ram: bool, web_build: Option<String>) -> Vec<RunTask> {
+    let mut out = vec![];
+    let pm = if info.pm.is_empty() { "npm" } else { info.pm.as_str() }; let ex = exec_of(pm);
+    let names: Vec<String> = info.scripts.iter().map(|s| s.name.clone()).collect();
+    let web = web_build.or_else(|| pick_web_build(&names));
+    let web_cmd = web.as_ref().map(|w| run_of(pm, w));
+    let gf = gradle_flags(low_ram);
+    if let Some(jv) = &info.java {
+        let g: &'static str = if jv.spring_boot { "Spring Boot" } else { "Java" };
+        if jv.build == "maven" {
+            let need: Vec<&str> = if jv.wrapper { vec!["JDK"] } else { vec!["JDK", "Maven"] };
+            let mvn = if jv.wrapper { "./mvnw" } else { "mvn" }; let mo = if low_ram { "MAVEN_OPTS=\"-Xmx1g\" " } else { "" };
+            let mut add = |id: &str, title: &str, goals: &str, heavy: bool| out.push(t(&format!("mvn:{id}"), g, title, &format!("{mo}{mvn} {goals}"), heavy, &need));
+            if jv.spring_boot {
+                add("run", "Run the app (spring-boot:run)", "spring-boot:run", true);
+                for p in &jv.profiles { add(&format!("run:{p}"), &format!("Run with profile “{p}”"), &format!("spring-boot:run -Dspring-boot.run.profiles={p}"), true); }
+                add("run:debug", "Run with the debugger on port 5005", "spring-boot:run -Dspring-boot.run.jvmArguments=\"-agentlib:jdwp=transport=dt_socket,server=y,suspend=n,address=*:5005\"", true);
+            }
+            add("test", "Run tests", "test", true); add("package", "Package (skip tests)", "package -DskipTests", true); add("verify", "Verify (build + tests)", "verify", true); add("clean", "Clean", "clean", false);
+        } else {
+            let gw = if jv.wrapper { "./gradlew" } else { "gradle" }; let f = if gf.is_empty() { String::new() } else { format!(" {gf}") };
+            let mut add = |id: &str, title: &str, goals: &str, heavy: bool| out.push(t(&format!("gradle:{id}"), g, title, &format!("{gw} {goals}{f}"), heavy, &["JDK"]));
+            if jv.spring_boot {
+                add("run", "Run the app (bootRun)", "bootRun", true);
+                for p in &jv.profiles { add(&format!("run:{p}"), &format!("Run with profile “{p}”"), &format!("bootRun --args='--spring.profiles.active={p}'"), true); }
+                add("run:debug", "Run with the debugger on port 5005", "bootRun --debug-jvm", true);
+            }
+            add("test", "Run tests", "test", true); add("build", "Build (with tests)", "build", true);
+            add("bootjar", if jv.spring_boot { "Build the runnable jar (bootJar)" } else { "Assemble jar" }, if jv.spring_boot { "bootJar" } else { "jar" }, true); add("clean", "Clean", "clean", false);
+        }
+    }
+    if let Some(cap) = &info.capacitor {
+        let pod: Vec<&str> = if cap.ios == "workspace" { vec!["CocoaPods"] } else { vec![] };
+        let sync = |p: &str| format!("{ex} cap sync{}", if p.is_empty() { String::new() } else { format!(" {p}") });
+        let prep_all = chain(&[web_cmd.clone(), Some(sync(""))]);
+        out.push(t("cap:sync-all", "Capacitor", &match &web { Some(w) => format!("Build web ({w}) + sync Android & iOS"), None => "Sync Android & iOS".into() }, &prep_all, false, &pod));
+        out.push(t("cap:sync-android", "Capacitor", if web.is_some() { "Build web + sync Android" } else { "Sync Android" }, &chain(&[web_cmd.clone(), Some(sync("android"))]), false, &[]));
+        out.push(t("cap:sync-ios", "Capacitor", if web.is_some() { "Build web + sync iOS" } else { "Sync iOS" }, &chain(&[web_cmd.clone(), Some(sync("ios"))]), false, &pod));
+        if cap.android {
+            let apk = |task: &str, path: &str| format!("(cd android && ./gradlew {task}{}) && echo \"✔ {path}\"", if gf.is_empty() { String::new() } else { format!(" {gf}") });
+            let apk_debug = apk("assembleDebug", "android/app/build/outputs/apk/debug/app-debug.apk");
+            let n = ["JDK", "Android SDK"];
+            out.push(t("android:apk-debug", "Android", "Build debug APK (web + sync + Gradle)", &chain(&[web_cmd.clone(), Some(sync("android")), Some(apk_debug.clone())]), true, &n));
+            out.push(t("android:gradle-debug", "Android", "Gradle only: assemble debug (skip web build)", &apk_debug, true, &n));
+            out.push(t("android:apk-release", "Android", "Build release APK", &chain(&[web_cmd.clone(), Some(sync("android")), Some(apk("assembleRelease", "android/app/build/outputs/apk/release/"))]), true, &n));
+            out.push(t("android:aab-release", "Android", "Build release bundle (AAB)", &chain(&[web_cmd.clone(), Some(sync("android")), Some(apk("bundleRelease", "android/app/build/outputs/bundle/release/"))]), true, &n));
+            out.push(t("android:run", "Android", "Run on device or emulator", &chain(&[web_cmd.clone(), Some(sync("android")), Some(format!("{ex} cap run android"))]), true, &n));
+            out.push(t("android:studio", "Android", "Open in Android Studio (heavy)", &format!("{ex} cap open android"), false, &[]));
+        }
+        if !cap.ios.is_empty() {
+            let target = if cap.ios == "workspace" { "-workspace ios/App/App.xcworkspace" } else { "-project ios/App/App.xcodeproj" };
+            let xb = format!("xcodebuild {target} -scheme App -configuration Debug -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' -derivedDataPath ios/build -quiet{} CODE_SIGNING_ALLOWED=NO build && echo \"✔ ios/build/Build/Products/Debug-iphonesimulator/App.app\"", if low_ram { " -jobs 2" } else { "" });
+            let mut xn = vec!["Xcode"]; xn.extend(pod.iter());
+            out.push(t("ios:build", "iOS", "Build for simulator (web + sync + xcodebuild)", &chain(&[web_cmd.clone(), Some(sync("ios")), Some(xb.clone())]), true, &xn));
+            out.push(t("ios:xcodebuild", "iOS", "xcodebuild only (skip web build)", &xb, true, &["Xcode"]));
+            out.push(t("ios:run", "iOS", "Run on simulator or device", &chain(&[web_cmd.clone(), Some(sync("ios")), Some(format!("{ex} cap run ios"))]), true, &xn));
+            out.push(t("ios:xcode", "iOS", "Open in Xcode", &format!("{ex} cap open ios"), false, &["Xcode"]));
+        }
+        if cap.android && !cap.ios.is_empty() {
+            let a = out.iter().find(|x| x.id == "android:gradle-debug").cloned().unwrap(); let i = out.iter().find(|x| x.id == "ios:xcodebuild").cloned().unwrap();
+            let mut both = t("both:build", "Capacitor", "Build Android debug APK + iOS simulator app", "", true, &["JDK", "Android SDK", "Xcode"]);
+            both.steps = vec![t("both:prep", "Capacitor", "Build web + sync Android & iOS", &prep_all, false, &pod), RunTask { id: "both:android".into(), ..a }, RunTask { id: "both:ios".into(), ..i }];
+            out.insert(3, both);
+        }
+    }
+    for s in &info.scripts { out.push(t(&format!("script:{}", s.name), "Scripts", &s.name, &run_of(pm, &s.name), false, &[])); }
+    out
+}
+/// Tools a task needs that are missing: (name, how to fix)
+pub fn missing_tools(task: &RunTask, tc: Option<&Toolchain>) -> Vec<(String, String)> {
+    let Some(tc) = tc else { return vec![] };
+    let mut all: Vec<String> = task.needs.clone(); for s in &task.steps { for n in &s.needs { if !all.contains(n) { all.push(n.clone()); } } }
+    all.iter().filter_map(|n| tc.tools.iter().find(|x| &x.name == n)).filter(|x| !x.ok).map(|x| (x.name.clone(), x.fix.clone())).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::files::run::*;
+    #[test]
+    fn capacitor_and_spring_boot_tasks_match_todays() {
+        let info = ProjectInfo { pm: "pnpm".into(), scripts: vec![Script { name: "dev".into(), cmd: "vite".into() }, Script { name: "build:prod".into(), cmd: "vite build".into() }],
+            capacitor: Some(Capacitor { android: true, ios: "workspace".into(), ..Default::default() }), java: None, vue: true };
+        let ts = build_tasks(&info, true, None);
+        assert_eq!(ts[0].cmd, "pnpm run build:prod && pnpm exec cap sync");
+        assert_eq!(ts[3].id, "both:build"); assert_eq!(ts[3].steps.len(), 3);
+        let apk = ts.iter().find(|x| x.id == "android:gradle-debug").unwrap();
+        assert!(apk.cmd.contains("--no-daemon --max-workers=2") && apk.heavy);
+        assert!(ts.iter().any(|x| x.id == "script:dev" && x.cmd == "pnpm run dev"));
+        let tc = Toolchain { tools: vec![Tool { name: "Xcode".into(), ok: false, path: String::new(), fix: "Install Xcode".into() }, Tool { name: "JDK".into(), ok: true, ..Default::default() }], ..Default::default() };
+        assert_eq!(missing_tools(ts.iter().find(|x| x.id == "ios:build").unwrap(), Some(&tc)), vec![("Xcode".to_string(), "Install Xcode".to_string())]);
+        let sb = ProjectInfo { java: Some(JavaInfo { build: "maven".into(), wrapper: true, spring_boot: true, profiles: vec!["dev".into()], ..Default::default() }), ..Default::default() };
+        let ts = build_tasks(&sb, false, None);
+        assert_eq!(ts[0].cmd, "./mvnw spring-boot:run"); assert_eq!(ts[1].title, "Run with profile “dev”");
+        assert!(low_ram_for("auto", 8.) && !low_ram_for("auto", 16.) && parallel_for("auto", 16.) && !parallel_for("auto", 8.));
+    }
+}

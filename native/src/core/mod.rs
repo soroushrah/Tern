@@ -7,3 +7,4 @@ pub mod files;
 pub mod import;
 pub mod lsp;
 pub mod keymap;
+pub mod tasks;
