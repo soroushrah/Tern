@@ -28,6 +28,8 @@ zip = "2"
 portable-pty = "0.9.0"
 base64 = "0.23.1"
 regex = "1.13.2"
+native-tls = "0.2"
+flate2 = "1"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"

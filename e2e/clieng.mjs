@@ -50,6 +50,11 @@ const partial = (await stream.locator(".ai, .rich, .md").last().innerText()).len
 await pg.waitForTimeout(1600);
 const full = (await stream.locator(".ai, .rich, .md").last().innerText()).length;
 check(`a paragraph that arrives at once is written out progressively (${partial} → ${full} chars)`, partial > 0 && partial < full && full > 500);
+// live streaming through the proxy: a stream that broke off leaves nothing behind, and the streamed answer shows once
+await say("show a live retry", 1300);
+const page = await stream.innerText();
+check("a live stream that broke off (the CLI retried) leaves no trace", !page.includes("BROKEN-OFF-ATTEMPT"));
+check("a paragraph that streamed live shows once (not written out again)", page.split("Live streamed answer.").length === 2);
 await say("/auto-mode-setup", 400);
 
 // typing in the real CLI shows in the chat too

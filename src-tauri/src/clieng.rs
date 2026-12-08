@@ -149,7 +149,7 @@ pub fn cli_command(claude: &str, settings: &str, session: &Sess) -> String {
     a.join(" ")
 }
 
-pub struct Sess { pub resume: Option<String>, pub fork: bool, pub new_id: String, pub mode: String, pub model: Option<String>, pub effort: Option<String>, pub add_dirs: Vec<String> }
+pub struct Sess { pub resume: Option<String>, pub fork: bool, pub new_id: String, pub mode: String, pub model: Option<String>, pub effort: Option<String>, pub add_dirs: Vec<String>, /** live streaming through the local proxy (tap.rs) */ pub tap: bool }
 
 // ---------------------------------------------------------------- reading the log and the events
 
@@ -190,6 +190,7 @@ pub struct Translator {
     agent_tools: HashMap<String, u32>,          // sub-agent tool_use_id -> tool calls so far
     waiting: HashSet<String>,                   // permission requests the chat is showing right now
     tools_seen: HashSet<String>,                // tool calls already shown (from the hook or the log)
+    live: HashSet<String>,                      // main-conversation messages that streamed live through the proxy
     screen_open: bool,                          // we asked the chat to show the CLI's own screen
 }
 
@@ -247,7 +248,8 @@ impl Translator {
                     for b in m["content"].as_array().into_iter().flatten() { if b["type"] == "text" { if let Some(x) = b["text"].as_str() { t.last_text = x.to_string(); } } }
                 }
                 for b in m["content"].as_array().into_iter().flatten() { if b["type"] == "tool_use" { if let Some(id) = b["id"].as_str() { self.tools_seen.insert(id.to_string()); } } }
-                out.push(json!({ "type": "assistant", "message": m }));
+                let streamed = m["id"].as_str().is_some_and(|id| self.live.contains(id));
+                out.push(json!({ "type": "assistant", "message": m, "tern_streamed": streamed }));
             }
             "user" => {
                 let c = &j["message"]["content"];
@@ -360,6 +362,27 @@ impl Translator {
         (out, None)
     }
 
+    /// An event of the main conversation's answer stream (from the proxy): passed on the way `claude -p` prints it.
+    pub fn tap(&mut self, v: &Value) -> Vec<Value> {
+        let mut out = vec![];
+        let ev = |x: &Value| json!({"type": "stream_event", "event": x});
+        match v["type"].as_str().unwrap_or("") {
+            "message_start" => { self.open_turn(&mut out); if let Some(id) = v["message"]["id"].as_str() { self.live.insert(id.to_string()); } }
+            "content_block_start" => {
+                self.open_turn(&mut out);
+                self.moved_on(&mut out);
+                let b = &v["content_block"];
+                if b["type"] == "tool_use" { if let Some(id) = b["id"].as_str() { if !self.tools_seen.insert(id.to_string()) { return out } } }
+                if matches!(b["type"].as_str(), Some("text" | "thinking" | "tool_use")) { out.push(ev(v)); }
+            }
+            "content_block_delta" => if matches!(v["delta"]["type"].as_str(), Some("text_delta" | "thinking_delta" | "input_json_delta")) { out.push(ev(v)); },
+            "content_block_stop" => out.push(ev(v)),
+            "tern_stream_aborted" => out.push(json!({"type": "tern", "what": "drop_open"})),
+            _ => {}
+        }
+        out
+    }
+
     /// New status-line data: keep it, and pass plan usage on when it changed.
     pub fn status(&mut self, s: Value) -> Vec<Value> {
         let mut out = vec![];
@@ -404,6 +427,29 @@ impl Eng {
         fs::write(dir.join("alive"), std::process::id().to_string()).map_err(|e| e.to_string())?;
         let settings = settings_json(&s.exe, &dir);
         let cmdline = cli_command(&s.claude, &settings, &s.session);
+        // live streaming: the local proxy (falls back to the log alone if it cannot start)
+        let (tx, rx) = std::sync::mpsc::channel::<Value>();
+        let mut tap_env: Vec<(String, String)> = vec![]; let mut tap_stop = None; let mut tap_note = None;
+        if s.session.tap {
+            let has_proxy = ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"].iter().any(|k| std::env::var(k).is_ok_and(|v| !v.is_empty()));
+            if has_proxy { tap_note = Some("Live streaming is off: you already use a network proxy (HTTPS_PROXY)".to_string()); }
+            else {
+                match crate::tap::certs(&s.home).and_then(|c| { let ca = c.ca_pem.clone(); crate::tap::start(c, tx.clone()).map(|t| (t, ca)) }) {
+                    Ok((t, ca)) => {
+                        // keep a CA you already trust for Node (a company certificate) next to Tern's
+                        let ca = match std::env::var("NODE_EXTRA_CA_CERTS").ok().filter(|v| !v.is_empty()).and_then(|p| fs::read_to_string(p).ok()) {
+                            Some(theirs) => { let b = dir.join("ca-bundle.pem"); let _ = fs::write(&b, theirs + "\n" + &fs::read_to_string(&ca).unwrap_or_default()); b }
+                            None => ca,
+                        };
+                        let url = format!("http://127.0.0.1:{}", t.port);
+                        tap_env = vec![("HTTPS_PROXY".into(), url.clone()), ("https_proxy".into(), url), ("NODE_EXTRA_CA_CERTS".into(), ca.to_string_lossy().to_string())];
+                        tap_stop = Some(t.stop);
+                    }
+                    Err(e) => tap_note = Some(format!("Live streaming is off ({e}); the chat shows each step when it is done")),
+                }
+            }
+        }
+        drop(tx);
         let pair = native_pty_system().openpty(PtySize { rows: 45, cols: 140, pixel_width: 0, pixel_height: 0 }).map_err(|e| e.to_string())?;
         let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into());
         let mut cmd = CommandBuilder::new(shell);
@@ -411,6 +457,7 @@ impl Eng {
         cmd.cwd(&s.cwd);
         cmd.env("TERM", "xterm-256color");
         cmd.env("PATH", crate::extras::full_path());
+        for (k, v) in &tap_env { cmd.env(k, v); }
         let mut child = pair.slave.spawn_command(cmd).map_err(|e| format!("Could not start claude: {e}"))?;
         drop(pair.slave);
         let killer = child.clone_killer();
@@ -420,6 +467,8 @@ impl Eng {
         let shared = Arc::new(Mutex::new(Shared { mode: s.session.mode.clone(), ..Default::default() }));
 
         // the CLI's screen goes to the drawer; when it ends, the session ends
+        if let Some(t) = &tap_stop { let (t, st) = (t.clone(), stop.clone()); std::thread::spawn(move || { while !st.load(Ordering::SeqCst) { std::thread::sleep(Duration::from_millis(200)); } t.store(true, Ordering::SeqCst); }); }
+        if let Some(n) = tap_note { emit(json!({"type": "tern", "what": "notice", "text": n})); }
         let (stop2, dir2) = (stop.clone(), dir.clone());
         std::thread::spawn(move || {
             let mut buf = [0u8; 16384];
@@ -435,7 +484,8 @@ impl Eng {
         let log = match &s.session.resume { Some(r) if !r.is_empty() && !s.session.fork => Some(crate::extras::project_dir(&s.cwd, &s.home).join(format!("{r}.jsonl"))), _ => None };
         let (emit2, stop3, dir3, shared2) = (emit.clone(), stop.clone(), dir.clone(), shared.clone());
         let mode0 = s.session.mode.clone();
-        std::thread::spawn(move || follow(dir3, log, mode0, emit2, stop3, shared2));
+        let rx = if tap_env.is_empty() { None } else { Some(rx) };
+        std::thread::spawn(move || follow(dir3, log, mode0, emit2, stop3, shared2, rx));
 
         Ok(Eng { writer: Arc::new(Mutex::new(writer)), master: Mutex::new(pair.master), killer: Mutex::new(killer), dir, stop, shared, emit })
     }
@@ -545,7 +595,7 @@ impl Eng {
 }
 
 /// The follower thread: hook events, the main log, the sub-agent logs and the status line, every 80 ms.
-fn follow(dir: PathBuf, log: Option<PathBuf>, mode: String, emit: Emit, stop: Arc<AtomicBool>, shared: Arc<Mutex<Shared>>) {
+fn follow(dir: PathBuf, log: Option<PathBuf>, mode: String, emit: Emit, stop: Arc<AtomicBool>, shared: Arc<Mutex<Shared>>, tap: Option<std::sync::mpsc::Receiver<Value>>) {
     let mut tr = Translator { mode, ..Default::default() };
     let resumed0 = log.is_some();
     let mut main = log.map(|p| Tailer::new(p, true));
@@ -635,7 +685,16 @@ fn follow(dir: PathBuf, log: Option<PathBuf>, mode: String, emit: Emit, stop: Ar
         // stuck at a startup screen (trust this folder, log in, …): show the real CLI
         if !got_start && !watchdog && started.elapsed() > Duration::from_secs(12) { watchdog = true; emit(tr.show_screen("The CLI is waiting at its start screen")); }
         if got_start && tr.screen_open && tr.waiting.is_empty() && watchdog { watchdog = false; let mut o = vec![]; tr.moved_on(&mut o); send(o); } // it got past the start screen
-        std::thread::sleep(Duration::from_millis(80));
+        // wait for the next live token (or 80 ms): streamed text reaches the chat at once
+        match &tap {
+            Some(rx) => {
+                if let Ok(v) = rx.recv_timeout(Duration::from_millis(80)) {
+                    send(tr.tap(&v));
+                    while let Ok(v) = rx.try_recv() { send(tr.tap(&v)); }
+                }
+            }
+            None => std::thread::sleep(Duration::from_millis(80)),
+        }
     }
     // drain what is left so nothing is lost
     if let Some(m) = main.as_mut() { for l in m.lines() { send(tr.log_line(&l)); } }
@@ -777,7 +836,7 @@ mod tests {
         let got: Arc<Mutex<Vec<Value>>> = Arc::default(); let g2 = got.clone();
         let stop = Arc::new(AtomicBool::new(false)); let st2 = stop.clone(); let d2 = d.clone();
         // a fresh session: the follower starts from the log it was given; sub-agents appearing now are new
-        let h = std::thread::spawn(move || follow(d2, None, "default".into(), Arc::new(move |v| g2.lock().unwrap().push(v)), st2, Arc::default()));
+        let h = std::thread::spawn(move || follow(d2, None, "default".into(), Arc::new(move |v| g2.lock().unwrap().push(v)), st2, Arc::default(), None));
         // point it at the log the way SessionStart does
         fs::write(d.join("events").join("0001.json"), json!({"hook_event_name": "SessionStart", "session_id": "s", "transcript_path": log, "source": "startup"}).to_string()).unwrap();
         std::thread::sleep(Duration::from_millis(2500)); // several scans (every 400 ms)
@@ -789,6 +848,24 @@ mod tests {
     }
 
     #[test]
+    fn the_live_stream_becomes_the_chats_stream_events_and_the_log_line_is_marked() {
+        let mut t = Translator::default();
+        let o = t.tap(&json!({"type": "message_start", "message": {"id": "msg_1"}}));
+        assert_eq!(o[0]["what"], "busy");
+        let o = t.tap(&json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}));
+        assert_eq!(o.last().unwrap()["event"]["type"], "content_block_start");
+        assert_eq!(t.tap(&json!({"type": "content_block_delta", "delta": {"type": "text_delta", "text": "Hel"}}))[0]["event"]["delta"]["text"], "Hel");
+        assert!(t.tap(&json!({"type": "content_block_delta", "delta": {"type": "signature_delta", "signature": "x"}})).is_empty(), "signatures are not shown");
+        let o = t.tap(&json!({"type": "content_block_start", "content_block": {"type": "tool_use", "id": "toolu_x", "name": "Bash"}}));
+        assert_eq!(o.last().unwrap()["event"]["content_block"]["id"], "toolu_x");
+        let (o, _) = t.hook(&json!({"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_use_id": "toolu_x"}), &mut vec![]);
+        assert!(!o.iter().any(|v| v["type"] == "stream_event"), "the PreToolUse hook for the same call does not start a second card");
+        let o = t.log_line(&line(json!({"type": "assistant", "message": {"id": "msg_1", "content": [{"type": "text", "text": "Hello"}]}})));
+        assert_eq!(o.iter().find(|v| v["type"] == "assistant").unwrap()["tern_streamed"], true, "not written out a second time");
+        assert_eq!(t.tap(&json!({"type": "tern_stream_aborted"}))[0]["what"], "drop_open");
+    }
+
+    #[test]
     fn sub_agent_lines_go_into_their_agent_card_with_progress() {
         let mut t = Translator::default();
         let o = t.sub_line(&line(json!({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "x", "name": "Grep", "input": {}}]}})), "toolu_agent");
@@ -797,7 +874,7 @@ mod tests {
 
     #[test]
     fn the_command_line_resumes_or_starts_and_carries_the_settings() {
-        let s = Sess { resume: Some("abc".into()), fork: false, new_id: "n".into(), mode: "plan".into(), model: Some("opus".into()), effort: None, add_dirs: vec!["/x y".into()] };
+        let s = Sess { resume: Some("abc".into()), fork: false, new_id: "n".into(), mode: "plan".into(), model: Some("opus".into()), effort: None, add_dirs: vec!["/x y".into()], tap: false };
         let c = cli_command("/bin/claude", "{\"a\":1}", &s);
         assert!(c.contains("--resume 'abc'") && !c.contains("--session-id") && c.contains("--permission-mode 'plan'") && c.contains("--model 'opus'") && c.contains("--add-dir '/x y'") && c.contains("--settings '{\"a\":1}'"), "{c}");
         let n = Sess { resume: None, mode: "bypassPermissions".into(), ..s };
@@ -855,7 +932,7 @@ mod live {
         let screen: Arc<Mutex<Vec<u8>>> = Arc::default(); let sc = screen.clone();
         let exited: Arc<Mutex<Option<i32>>> = Arc::default(); let ex = exited.clone();
         let eng = Eng::start(Start { id: format!("live{}", nanos()), cwd, claude: crate::claude_bin(), exe: tern, home: crate::extras::home(),
-            session: Sess { resume: None, fork: false, new_id: new_uuid(), mode: "default".into(), model: None, effort: None, add_dirs: vec![] } },
+            session: Sess { resume: None, fork: false, new_id: new_uuid(), mode: "default".into(), model: None, effort: None, add_dirs: vec![], tap: std::env::var("TERN_TAP").is_ok() } },
             emit, Arc::new(move |b| sc.lock().unwrap().extend_from_slice(b)), Arc::new(move |c| *ex.lock().unwrap() = Some(c))).unwrap();
         let wait = |pred: &dyn Fn(&Value) -> bool, secs: u64| -> Option<Value> {
             let t0 = Instant::now();
@@ -888,6 +965,17 @@ mod live {
         assert!(all.iter().any(|v| v["type"] == "user" && v["message"]["content"].as_array().unwrap().iter().any(|b| b["type"] == "tool_result")), "tool results");
         assert_eq!(all.iter().filter(|v| v["type"] == "result").count(), 1, "exactly one result");
         assert!(!all.iter().any(|v| v["what"] == "prompt"), "our own message is not echoed back");
+        if std::env::var("TERN_TAP").is_ok() {
+            let first_delta = all.iter().position(|v| v["type"] == "stream_event" && v["event"]["delta"]["type"] == "text_delta");
+            let first_tool_input = all.iter().position(|v| v["type"] == "stream_event" && v["event"]["delta"]["type"] == "input_json_delta");
+            let result_at = all.iter().position(|v| v["type"] == "result").unwrap();
+            eprintln!("live: {} text deltas, {} tool-input deltas, first text delta at event {:?}, result at {result_at}",
+                all.iter().filter(|v| v["event"]["delta"]["type"] == "text_delta").count(), all.iter().filter(|v| v["event"]["delta"]["type"] == "input_json_delta").count(), first_delta);
+            assert!(first_delta.is_some_and(|i| i < result_at), "text streamed live, before the turn ended");
+            assert!(first_tool_input.is_some(), "the Bash command streamed while it was written");
+            assert!(all.iter().any(|v| v["type"] == "assistant" && v["tern_streamed"] == true), "streamed messages are marked");
+            assert!(!all.iter().any(|v| v["what"] == "notice" && v["text"].as_str().unwrap_or("").contains("Live streaming is off")), "the proxy started");
+        }
         eng.stop();
         let t0 = Instant::now(); while exited.lock().unwrap().is_none() && t0.elapsed() < Duration::from_secs(10) { std::thread::sleep(Duration::from_millis(100)); }
         assert!(exited.lock().unwrap().is_some(), "stopping ends the CLI");
@@ -907,7 +995,7 @@ mod live_slash {
         let cwd = std::env::current_dir().unwrap().parent().unwrap().to_string_lossy().to_string();
         let got: Arc<Mutex<Vec<Value>>> = Arc::default(); let g2 = got.clone();
         let eng = Eng::start(Start { id: format!("slash{}", nanos()), cwd, claude: crate::claude_bin(), exe: tern, home: crate::extras::home(),
-            session: Sess { resume: None, fork: false, new_id: new_uuid(), mode: "default".into(), model: None, effort: None, add_dirs: vec![] } },
+            session: Sess { resume: None, fork: false, new_id: new_uuid(), mode: "default".into(), model: None, effort: None, add_dirs: vec![], tap: std::env::var("TERN_TAP").is_ok() } },
             Arc::new(move |v| { eprintln!("  ← {v}"); g2.lock().unwrap().push(v); }), Arc::new(|_| {}), Arc::new(|_| {})).unwrap();
         let wait = |pred: &dyn Fn(&Value) -> bool, secs: u64| { let t0 = Instant::now(); while t0.elapsed() < Duration::from_secs(secs) { if got.lock().unwrap().iter().any(|v| pred(v)) { return true } std::thread::sleep(Duration::from_millis(100)); } false };
         assert!(wait(&|v| v["subtype"] == "init", 30));

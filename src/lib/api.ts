@@ -98,6 +98,19 @@ function demoWrite(id: string, line: string): Promise<void> {
       if (t.startsWith("/status")) setTimeout(() => { demoEmit(id, { type: "tern", what: "terminal_done" }); demoEmit(id, { type: "tern", what: "notice", text: "Status dialog dismissed" }); }, 700);
       return Promise.resolve();
     }
+    if (demoCli.has(id) && t.includes("live retry")) { // the proxy: a stream breaks off, the CLI retries, then the log line (marked streamed)
+      const ev = (e: object) => demoEmit(id, { type: "stream_event", event: e });
+      demoEmit(id, { type: "tern", what: "busy" });
+      ev({ type: "content_block_start", content_block: { type: "text", text: "" } }); ev({ type: "content_block_delta", delta: { type: "text_delta", text: "BROKEN-OFF-ATTEMPT " } });
+      setTimeout(() => {
+        demoEmit(id, { type: "tern", what: "drop_open" });
+        ev({ type: "content_block_start", content_block: { type: "text", text: "" } });
+        ["Live ", "streamed ", "answer."].forEach((x, i) => setTimeout(() => ev({ type: "content_block_delta", delta: { type: "text_delta", text: x } }), 60 * i));
+        setTimeout(() => { ev({ type: "content_block_stop" }); demoEmit(id, { type: "assistant", message: { id: "live1", content: [{ type: "text", text: "Live streamed answer." }] }, tern_streamed: true });
+          demoEmit(id, { type: "result", subtype: "success", is_error: false, result: "", total_cost_usd: 0.01, duration_ms: 100, num_turns: 1, usage: {} }); }, 300);
+      }, 300);
+      return Promise.resolve();
+    }
     if (demoCli.has(id) && t.includes("block reply")) { // the CLI logs a whole paragraph at once
       demoEmit(id, { type: "tern", what: "busy" });
       demoEmit(id, { type: "assistant", message: { id: "blk" + Date.now(), content: [{ type: "text", text: "Paragraph: " + "the CLI wrote this whole paragraph at once. ".repeat(14) }] } });
@@ -284,8 +297,8 @@ export const api = {
   gitAdd: (root: string, path: string): Promise<void> => (inTauri ? invoke("git_add", { root, path }) : Promise.resolve()),
   gitCommit: (root: string, message: string): Promise<string> => (inTauri ? invoke("git_commit", { root, message }) : Promise.resolve("demo")),
   searchFiles: (root: string, includeIgnored = false): Promise<string[]> => (inTauri ? invoke("search_files", { root, includeIgnored }) : Promise.resolve(Object.keys(demoFiles))),
-  claudeStart: (a: { id: string; cwd: string; resume?: string; mode?: string; model?: string; effort?: string; fork?: boolean; suggest?: boolean; addDirs?: string[]; chrome?: boolean; engine?: string }): Promise<void> =>
-    inTauri ? invoke("claude_start", { ...a, addDirs: a.addDirs?.length ? a.addDirs : null, chrome: a.chrome ?? null, resume: a.resume ?? null, model: a.model ?? null, effort: a.effort ?? null, fork: a.fork ?? null, suggest: a.suggest ?? null, engine: a.engine ?? null }) : demoStart(a.id, a.engine),
+  claudeStart: (a: { id: string; cwd: string; resume?: string; mode?: string; model?: string; effort?: string; fork?: boolean; suggest?: boolean; addDirs?: string[]; chrome?: boolean; engine?: string; tap?: boolean }): Promise<void> =>
+    inTauri ? invoke("claude_start", { ...a, addDirs: a.addDirs?.length ? a.addDirs : null, chrome: a.chrome ?? null, resume: a.resume ?? null, model: a.model ?? null, effort: a.effort ?? null, fork: a.fork ?? null, suggest: a.suggest ?? null, engine: a.engine ?? null, tap: a.tap ?? null }) : demoStart(a.id, a.engine),
   /** CLI engine: keys typed into the real CLI screen (the drawer), and its size. */
   clieKeys: (id: string, data: string): Promise<void> => (inTauri ? invoke("clieng_keys", { id, data }) : (demoCliKeys(id, data), Promise.resolve())),
   clieResize: (id: string, cols: number, rows: number): Promise<void> => (inTauri ? invoke("clieng_resize", { id, cols, rows }) : Promise.resolve()),

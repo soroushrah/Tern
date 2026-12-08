@@ -12,6 +12,7 @@ pub mod run;
 pub mod agents;
 pub mod publish;
 pub mod clieng;
+pub mod tap;
 use tauri::{AppHandle, Emitter, Manager, State};
 
 const MAX_FILE_BYTES: u64 = 5 * 1024 * 1024;
@@ -275,10 +276,10 @@ pub fn live_args(mode: &str, resume: Option<&str>, model: Option<&str>, effort: 
 fn claude_start<R: tauri::Runtime>(
     app: AppHandle<R>, live: State<LiveClaude>, id: String, cwd: String, resume: Option<String>, mode: Option<String>,
     model: Option<String>, effort: Option<String>, fork: Option<bool>, suggest: Option<bool>, add_dirs: Option<Vec<String>>, chrome: Option<bool>,
-    engine: Option<String>, engines: State<CliEngines>,
+    engine: Option<String>, engines: State<CliEngines>, tap: Option<bool>,
 ) -> Result<(), String> {
     if engine.as_deref() == Some("cli") {
-        return start_cli_engine(app, engines, id, cwd, resume, mode, model, effort, fork.unwrap_or(false), add_dirs.unwrap_or_default());
+        return start_cli_engine(app, engines, id, cwd, resume, mode, model, effort, fork.unwrap_or(false), add_dirs.unwrap_or_default(), tap.unwrap_or(true));
     }
     if live.0.lock().unwrap().contains_key(&id) { return Ok(()); }
     let args = live_args(&mode.unwrap_or_else(|| "acceptEdits".into()), resume.as_deref(), model.as_deref(), effort.as_deref(), fork.unwrap_or(false), suggest.unwrap_or(false), &add_dirs.unwrap_or_default(), chrome.unwrap_or(false));
@@ -317,10 +318,10 @@ pub struct CliEngines(Mutex<HashMap<String, Arc<clieng::Eng>>>);
 
 #[allow(clippy::too_many_arguments)]
 fn start_cli_engine<R: tauri::Runtime>(app: AppHandle<R>, engines: State<CliEngines>, id: String, cwd: String, resume: Option<String>, mode: Option<String>,
-    model: Option<String>, effort: Option<String>, fork: bool, add_dirs: Vec<String>) -> Result<(), String> {
+    model: Option<String>, effort: Option<String>, fork: bool, add_dirs: Vec<String>, tap: bool) -> Result<(), String> {
     if engines.0.lock().unwrap().contains_key(&id) { return Ok(()); }
     let exe = std::env::current_exe().map_err(|e| e.to_string())?.to_string_lossy().to_string();
-    let session = clieng::Sess { resume: resume.filter(|r| !r.is_empty()), fork, new_id: clieng::new_uuid(), mode: mode.unwrap_or_else(|| "acceptEdits".into()), model, effort, add_dirs };
+    let session = clieng::Sess { resume: resume.filter(|r| !r.is_empty()), fork, new_id: clieng::new_uuid(), mode: mode.unwrap_or_else(|| "acceptEdits".into()), model, effort, add_dirs, tap };
     let (a1, a2, a3, i1, i2, i3) = (app.clone(), app.clone(), app.clone(), id.clone(), id.clone(), id.clone());
     let emit: clieng::Emit = Arc::new(move |v| { let _ = a1.emit("claude", serde_json::json!({"id": i1, "line": v.to_string()})); });
     let emit_term: clieng::EmitTerm = Arc::new(move |b| { use base64::Engine; let _ = a2.emit("term", serde_json::json!({"id": format!("clie:{i2}"), "data": base64::engine::general_purpose::STANDARD.encode(b)})); });
@@ -692,9 +693,9 @@ mod tests {
         app.manage(LiveClaude::default());
         app.manage(CliEngines::default());
         let got = collect(&app, "claude");
-        claude_start(app.handle().clone(), app.state::<LiveClaude>(), "s1".into(), d.to_string_lossy().to_string(), Some("RID".into()), Some("manual".into()), Some("haiku".into()), Some("high".into()), Some(true), None, None, None, None, app.state::<CliEngines>()).unwrap();
+        claude_start(app.handle().clone(), app.state::<LiveClaude>(), "s1".into(), d.to_string_lossy().to_string(), Some("RID".into()), Some("manual".into()), Some("haiku".into()), Some("high".into()), Some(true), None, None, None, None, app.state::<CliEngines>(), None).unwrap();
         assert!(claude_alive(app.state::<LiveClaude>(), app.state::<CliEngines>(), "s1".into()));
-        claude_start(app.handle().clone(), app.state::<LiveClaude>(), "s1".into(), d.to_string_lossy().to_string(), None, None, None, None, None, None, None, None, None, app.state::<CliEngines>()).unwrap(); // idempotent
+        claude_start(app.handle().clone(), app.state::<LiveClaude>(), "s1".into(), d.to_string_lossy().to_string(), None, None, None, None, None, None, None, None, None, app.state::<CliEngines>(), None).unwrap(); // idempotent
         claude_write(app.state::<LiveClaude>(), app.state::<CliEngines>(), "s1".into(), "first".into()).unwrap();
         claude_write(app.state::<LiveClaude>(), app.state::<CliEngines>(), "s1".into(), "second".into()).unwrap();
         assert!(wait_for(&got, |s| s.contains("GOT:second"), 10), "{:?}", got.lock().unwrap());

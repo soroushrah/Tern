@@ -44,7 +44,7 @@ export interface Project {
 }
 export type Overlay = null | "search" | "switcher" | "commit" | "settings" | "run";
 export type Center = "editor" | "review";
-export interface Settings { claudeEngine?: "stream" | "cli"; theme: "dark" | "light"; fontSize: number; formatOnSave: boolean; claudeMode: string; copyOnSelect: boolean; autoSave: boolean; buildMode: "auto" | "low" | "fast"; parallelBuilds: "auto" | "on" | "off"; javaHome: string; androidHome: string; model: string; effort: string; keepWarmMin: number; suggestPrompts: boolean; showThinking: boolean; chatSize: number; vimInput: boolean; chrome: boolean; uiZoom: number; chatFont: "sans" | "serif" | "mono" }
+export interface Settings { claudeEngine?: "stream" | "cli"; /** CLI engine: read the answer as it streams (local proxy) */ cliLive?: boolean; theme: "dark" | "light"; fontSize: number; formatOnSave: boolean; claudeMode: string; copyOnSelect: boolean; autoSave: boolean; buildMode: "auto" | "low" | "fast"; parallelBuilds: "auto" | "on" | "off"; javaHome: string; androidHome: string; model: string; effort: string; keepWarmMin: number; suggestPrompts: boolean; showThinking: boolean; chatSize: number; vimInput: boolean; chrome: boolean; uiZoom: number; chatFont: "sans" | "serif" | "mono" }
 export interface Layout { tree: number; claude: number; term: number; claudeDock: "side" | "bottom"; claudeH: number; claudeOpen: boolean; claudeMax: boolean; treeOpen?: boolean }
 
 interface S {
@@ -168,7 +168,7 @@ async function ensureLive(sid: string) {
 export function warmSession(sid: string) { if (live.has(sid) || starting.has(sid)) return; touchedAt.set(sid, Date.now()); ensureLive(sid).catch(() => {}); }
 async function startLive(sid: string) {
   const st = useStore.getState(); const p = projOf(sid); const s = sessOf(sid); if (!p || !s) throw new Error("session not found");
-  await api.claudeStart({ id: sid, cwd: cwdOf(p, s), resume: s.cliId, mode: s.mode, model: s.modelPref, effort: s.effort, fork: s.fork, suggest: st.settings.suggestPrompts, addDirs: s.addDirs, chrome: st.settings.chrome, engine: s.engine });
+  await api.claudeStart({ id: sid, cwd: cwdOf(p, s), resume: s.cliId, mode: s.mode, model: s.modelPref, effort: s.effort, fork: s.fork, suggest: st.settings.suggestPrompts, addDirs: s.addDirs, chrome: st.settings.chrome, engine: s.engine, tap: st.settings.cliLive !== false });
   live.add(sid); mapSession(sid, () => ({ fork: false, lastTotal: 0, restart: false }));
 }
 async function writeLine(sid: string, obj: unknown) {
@@ -811,7 +811,7 @@ function cliQueue(id: string, ev: Ev) {
   void (async () => {
     try {
       for (let next = q.shift(); next; next = q.shift()) {
-        const text = next.t === "blocks" && !next.parent && next.blocks.length === 1 && next.blocks[0].kind === "text" ? next.blocks[0].text : "";
+        const text = next.t === "blocks" && !next.parent && !next.streamed && next.blocks.length === 1 && next.blocks[0].kind === "text" ? next.blocks[0].text : ""; // streamed live already: nothing to write out
         if (text) {
           mapSession(id, (x) => reduce(x, { t: "start", block: "text" }));
           const total = Math.max(120, Math.min(900, text.length * 3)), steps = Math.max(1, Math.round(total / 16)), size = Math.ceil(text.length / steps);
