@@ -1155,3 +1155,67 @@ mod live_plan {
         let _ = fs::remove_dir_all(tmp);
     }
 }
+
+/// Sub-agents while planning, then approve + auto-edit (uses some of your plan):
+/// `TERN_LIVE=1 cargo test live_plan_with_agents -- --ignored --nocapture`
+#[cfg(test)]
+mod live_plan_agents {
+    use super::*;
+    #[test]
+    #[ignore]
+    fn live_plan_with_agents() {
+        if std::env::var("TERN_LIVE").is_err() { return }
+        let tern = std::env::var("TERN_HOOK_EXE").unwrap_or_else(|_| std::env::current_dir().unwrap().join("target/debug/tern").to_string_lossy().to_string());
+        let cwd = std::env::current_dir().unwrap().parent().unwrap().to_string_lossy().to_string();
+        let file = Path::new(&cwd).join(format!(".tern-plan-test-{}.txt", nanos()));
+        let got: Arc<Mutex<Vec<(f64, Value)>>> = Arc::default(); let g2 = got.clone(); let t0 = Instant::now();
+        let eng = Eng::start(Start { id: format!("planag{}", nanos()), cwd: cwd.clone(), claude: crate::claude_bin(), exe: tern.clone(), home: crate::extras::home(),
+            session: Sess { resume: None, fork: false, new_id: new_uuid(), mode: "plan".into(), model: None, effort: None, add_dirs: vec![], tap: true } },
+            Arc::new(move |v| g2.lock().unwrap().push((t0.elapsed().as_secs_f64(), v))), Arc::new(|_| {}), Arc::new(|_| {})).unwrap();
+        let find = |pred: &dyn Fn(&Value) -> bool, after: usize, secs: u64| -> Option<(usize, Value)> {
+            let t = Instant::now();
+            while t.elapsed() < Duration::from_secs(secs) {
+                if let Some(x) = got.lock().unwrap().iter().enumerate().skip(after).find(|(_, (_, v))| pred(v)).map(|(i, (_, v))| (i, v.clone())) { return Some(x) }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            None
+        };
+        assert!(find(&|v| v["subtype"] == "init", 0, 30).is_some());
+        let msg = format!("Research first: use the Agent tool to start TWO Explore sub-agents in parallel, in one message. Agent A: find which files in src/lib create zustand stores. Agent B: count the .rs files in src-tauri/src. When both have reported, call ExitPlanMode with a plan of at most three lines to create the file {} containing just the number of .rs files that agent B found.", file.display());
+        eng.write(&json!({"type": "user", "message": {"role": "user", "content": msg}}).to_string()).unwrap();
+        let (ip, plan) = find(&|v| v["type"] == "control_request" && v["request"]["tool_name"] == "ExitPlanMode", 0, 240).expect("a plan card after the research");
+        // Approve · auto-edit
+        eng.write(&json!({"type": "control_response", "response": {"subtype": "success", "request_id": plan["request_id"], "response": {"behavior": "allow", "updatedInput": plan["request"]["input"], "updatedPermissions": [{ "type": "setMode", "mode": "acceptEdits", "destination": "session" }]}}}).to_string()).unwrap();
+        let t = Instant::now();
+        while t.elapsed() < Duration::from_secs(150) { if file.exists() && find(&|v| v["type"] == "result", ip + 1, 1).is_some() { break } }
+        std::thread::sleep(Duration::from_secs(2));
+        let g = got.lock().unwrap().clone();
+        let count = |sub: &str, id: &str| g.iter().filter(|(_, v)| v["subtype"] == sub && v["tool_use_id"] == id).count();
+        let mut agents: Vec<String> = g.iter().filter(|(_, v)| v["subtype"] == "task_started").map(|(_, v)| v["tool_use_id"].as_str().unwrap_or("").to_string()).collect();
+        agents.sort(); agents.dedup();
+        eprintln!("\n== sub-agents in plan mode ==");
+        for a in &agents {
+            let steps = g.iter().filter(|(_, v)| v["parent_tool_use_id"] == a.as_str()).count();
+            let desc = g.iter().find(|(_, v)| v["subtype"] == "task_started" && v["tool_use_id"] == a.as_str()).map(|(_, v)| format!("{} ({})", v["description"].as_str().unwrap_or(""), v["subtype_agent"].as_str().or(v["subagent_type"].as_str()).unwrap_or(""))).unwrap_or_default();
+            eprintln!("  agent {desc}: started {}x, finished {}x, {steps} steps in its card", count("task_started", a), count("task_notification", a));
+        }
+        let modes: Vec<String> = g.iter().filter(|(_, v)| v["what"] == "mode").map(|(t, v)| format!("{t:.1}s {}", v["mode"].as_str().unwrap_or(""))).collect();
+        let modes_before: Vec<_> = g.iter().take(ip).filter(|(_, v)| v["what"] == "mode").map(|(_, v)| v["mode"].as_str().unwrap_or("").to_string()).collect();
+        let asked_after: Vec<String> = g.iter().skip(ip + 1).filter(|(_, v)| v["type"] == "control_request").map(|(_, v)| v["request"]["tool_name"].as_str().unwrap_or("").to_string()).collect();
+        let plan_text = plan["request"]["input"]["plan"].as_str().unwrap_or("").chars().take(200).collect::<String>();
+        let results = g.iter().filter(|(_, v)| v["type"] == "result").count();
+        eprintln!("  plan: {plan_text:?}\n  mode changes: {modes:?}\n  permission requests after approval: {asked_after:?}\n  file: {} → {:?}\n  results: {results}, live stream events: {}, CLI screen opened: {}",
+            file.exists(), fs::read_to_string(&file).ok(), g.iter().filter(|(_, v)| v["type"] == "stream_event").count(), g.iter().filter(|(_, v)| v["what"] == "terminal").count());
+        let _ = fs::remove_file(&file);
+        assert_eq!(agents.len(), 2, "two sub-agents researched");
+        for a in &agents { assert_eq!((count("task_started", a), count("task_notification", a)), (1, 1), "each starts and finishes once"); assert!(g.iter().any(|(_, v)| v["parent_tool_use_id"] == a.as_str()), "steps in its card"); }
+        assert!(modes_before.iter().all(|m| m == "plan"), "while planning, the sub-agents did not change the session's mode: {modes_before:?}");
+        assert_eq!(g.iter().filter(|(_, v)| v["type"] == "control_request" && v["request"]["tool_name"] == "ExitPlanMode").count(), 1, "one plan card");
+        assert!(modes.iter().any(|m| m.ends_with("acceptEdits")), "approve + auto-edit switched to auto-edit");
+        assert!(!asked_after.iter().any(|t| t == "Write" || t == "Edit"), "inside the project, auto-edit wrote without asking");
+        assert!(results >= 1, "the turn ended");
+        assert!(!g.iter().any(|(_, v)| v["what"] == "prompt"), "nothing shown as a message you did not type");
+        assert_eq!(g.iter().filter(|(_, v)| v["what"] == "terminal").count(), 0, "the CLI screen never opened");
+        eng.stop();
+    }
+}
