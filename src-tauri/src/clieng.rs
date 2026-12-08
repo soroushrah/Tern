@@ -1120,7 +1120,11 @@ mod live_plan {
         // 2) the revised plan: approved
         let (i2, p2) = find(&|v| v["type"] == "control_request" && v["request"]["tool_name"] == "ExitPlanMode", i1 + 1, 120).expect("a revised plan after the feedback");
         let plan2 = p2["request"]["input"]["plan"].as_str().unwrap_or("").to_string();
-        eng.write(&json!({"type": "control_response", "response": {"subtype": "success", "request_id": p2["request_id"], "response": {"behavior": "allow", "updatedInput": p2["request"]["input"]}}}).to_string()).unwrap();
+        // TERN_PLAN_AUTOEDIT=1: the chat's "Approve · auto-edit" (what the CLI's "Yes, and auto-accept edits" does)
+        let auto_edit = std::env::var("TERN_PLAN_AUTOEDIT").is_ok();
+        let mut answer = json!({"behavior": "allow", "updatedInput": p2["request"]["input"]});
+        if auto_edit { answer["updatedPermissions"] = json!([{ "type": "setMode", "mode": "acceptEdits", "destination": "session" }]); }
+        eng.write(&json!({"type": "control_response", "response": {"subtype": "success", "request_id": p2["request_id"], "response": answer}}).to_string()).unwrap();
         // 3) the work, then the end of the turn
         let t = Instant::now();
         let mut last_result = None;
@@ -1141,6 +1145,9 @@ mod live_plan {
         assert_eq!(plan_cards, 2, "two plan cards: the first one rejected, then the revised one");
         assert!(file.exists() && fs::read_to_string(&file).unwrap_or_default().contains("beta"), "after approval Claude did the work");
         assert!(modes.iter().any(|m| !m.ends_with("plan")), "the mode chip followed the CLI out of plan mode");
+        let asked_after = g.iter().skip(i2 + 1).filter(|(_, v)| v["type"] == "control_request").map(|(_, v)| v["request"]["tool_name"].as_str().unwrap_or("").to_string()).collect::<Vec<_>>();
+        eprintln!("  permission requests after approval: {asked_after:?}");
+        if auto_edit { assert!(modes.iter().any(|m| m.ends_with("acceptEdits")), "approve + auto-edit switched the CLI to auto-edit"); }
         assert!(results >= 1, "the turn ended");
         assert_eq!(screens, 0, "the chat's plan card handled it: the CLI screen did not open");
         assert!(!g.iter().any(|(_, v)| v["what"] == "prompt"), "nothing shown as a message you did not type");
