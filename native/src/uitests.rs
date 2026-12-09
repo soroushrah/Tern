@@ -475,7 +475,7 @@ fn a_new_version_is_offered_and_waits_for_claude(cx: &mut TestAppContext) {
     use crate::ui::update::St;
     let (h, ws) = open(cx, state(json!([{"kind":"user","text":"hi"}]), json!({})));
     frame(cx, h);
-    let l = crate::core::update::Latest { version: "9.9.9".into(), notes: "- Session tabs can be renamed\n- Faster start".into(), zip: "file:///nonexistent.zip".into(), sha256: "x".into(), pkg: None, date: None };
+    let l = crate::core::update::Latest { version: "9.9.9".into(), notes: "- Session tabs can be renamed\n- Faster start".into(), zip: "file:///nonexistent.zip".into(), sha256: "x".into(), pkg: None, date: None, size: None };
     cx.update(|cx| ws.update(cx, |w, cx| { w.upd.st = St::Available(l.clone()); w.upd.card = true; cx.notify(); }));
     frame(cx, h);
     // Later: the card goes, the status bar keeps a reminder that brings it back
@@ -684,4 +684,18 @@ fn a_screen_whose_data_fails_offers_claude_codes_own(cx: &mut TestAppContext) {
     cx.update(|cx| ws.update(cx, |w, cx| { w.open_screen("s", "usage", cx); if let Some(u) = w.panes_ui.get_mut("s") { u.screen_data = Some(Err("unknown request get_usage".into())); } cx.notify(); }));
     clear_probes(); frame(cx, h);
     assert!(drawn("scr-own"), "Use Claude Code's own /usage");
+}
+
+#[gpui_kit::test]
+fn a_slow_update_shows_its_progress_and_can_be_cancelled(cx: &mut TestAppContext) {
+    use crate::ui::update::St;
+    let (h, ws) = open(cx, state(json!([]), json!({})));
+    let l = crate::core::update::Latest { version: "9.9.9".into(), notes: String::new(), zip: "file:///nonexistent.zip".into(), sha256: "x".into(), pkg: None, date: None, size: Some(17_000_000) };
+    *crate::core::update::PROGRESS.lock().unwrap() = Some(crate::core::update::Progress { got: 6_500_000, total: Some(17_000_000), rate: 12_000.0 });
+    cx.update(|cx| ws.update(cx, |w, cx| { w.upd.st = St::Downloading(l.clone()); w.upd.card = true; cx.notify(); }));
+    crate::ui::kit::PROBES.with(|p| p.borrow_mut().clear()); frame(cx, h);
+    assert!(crate::ui::kit::PROBES.with(|p| p.borrow().contains_key("upd-progress")), "the card shows the progress");
+    click(cx, h, "upd-cancel-dl");
+    assert_eq!(cx.read(|cx| ws.read(cx).upd.st.clone()), St::Available(l), "Cancel goes back to the offer (the next try continues the download)");
+    *crate::core::update::PROGRESS.lock().unwrap() = None;
 }
