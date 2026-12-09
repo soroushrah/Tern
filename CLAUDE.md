@@ -48,7 +48,8 @@ command opens, and `COMMANDS.md` all come from it.
 - Add a command: add an entry to the .toml. For a new Tern screen, also draw it in `native/src/ui/chat/screens.rs`,
   and list the JSON paths it reads in `fields`.
 - `COMMANDS.md` is generated: run `TERN_WRITE_DOCS=1 cargo test commands_md` after editing the .toml.
-- After Claude Code updates, run `native/scripts/check-claude-cli.sh`. It asks Claude Code itself (no model turn) for its
+- After Claude Code updates, use the project skill `check-claude-cli` (`.claude/skills/check-claude-cli/SKILL.md`; say
+  "check Claude" or type `/check-claude-cli`). It runs `native/scripts/check-claude-cli.sh`. It asks Claude Code itself (no model turn) for its
   commands and the data behind Tern's screens, reports new, removed or changed ones, and records the answers in
   `native/tests/claude-cli/` (only the fields screens read, text replaced; never commit personal data there).
   Fix what it reports, then `--update` marks the list as checked against that version.

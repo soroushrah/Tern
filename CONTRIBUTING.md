@@ -19,7 +19,8 @@ cargo run --release        # run it
 ## Claude Code commands
 
 Every `/` command and how Tern shows it is listed in `native/claude-commands.toml`; `COMMANDS.md` is generated from it.
-After Claude Code updates, run `native/scripts/check-claude-cli.sh` and fix what it reports. See `CLAUDE.md` for details.
+After Claude Code updates, run `native/scripts/check-claude-cli.sh` and fix what it reports. With Claude Code, the project
+skill does all of it: say "check Claude" or type `/check-claude-cli` (`.claude/skills/check-claude-cli/SKILL.md`).
 
 ## Making changes
 
