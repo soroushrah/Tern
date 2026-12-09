@@ -121,6 +121,7 @@ impl Render for ChatList {
         #[cfg(test)] LIST_RENDERS.with(|c| c.set(c.get() + 1));
         let Some(sn) = self.snap.clone() else { return div().size_full().into_any_element() };
         let scroller = sn.scroller.clone();
+        { let (rows, sid) = (sn.rows.clone(), sn.sid.clone()); scroller.read(cx).set_ready(move |ix, cx| match rows.get(ix) { Some(Row::Msg(k)) => rows::row_ready(&sid, *k, cx), _ => true }); }
         div().size_full().flex().flex_col().pt(px(12.)).child(div().flex_1().min_h_0().child(chat_scroller(SharedString::from(format!("stream-{}", sn.sid)), &scroller, "↓ Latest", move |i: usize, _window: &mut Window, cx: &mut App| {
             rows::FIND_Q.with(|f| *f.borrow_mut() = sn.find_q.clone());
             let Some(row) = sn.rows.get(i).cloned() else { return div().into_any_element() };

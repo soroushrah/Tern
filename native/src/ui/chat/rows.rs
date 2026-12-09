@@ -157,7 +157,18 @@ thread_local! {
     /// The chat search: matches are painted in place.
     pub static FIND_Q: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
 }
-pub fn md_new_frame() { MD_FRAME.with(|f| f.set(f.get() + 1)); let now = MD_FRAME.with(|f| f.get()); MD_STATES.with(|m| { let mut m = m.borrow_mut(); if m.len() > 300 { m.retain(|_, v| now - v.2 < 120); } }); }
+/// Each message's parsed text is kept while Tern runs (a long one is parsed in the background: thrown away when it
+/// scrolled out of view, it came back empty, then suddenly tall, and the chat jumped to its start). Only when there are
+/// very many are the ones not drawn for the longest let go.
+pub fn md_new_frame() {
+    MD_FRAME.with(|f| f.set(f.get() + 1));
+    MD_STATES.with(|m| { let mut m = m.borrow_mut(); if m.len() > 4000 { let mut ages: Vec<u64> = m.values().map(|v| v.2).collect(); ages.sort_unstable(); let cut = ages[m.len() - 3000]; m.retain(|_, v| v.2 >= cut); } });
+}
+/// Whether a message's text is laid out: a long text is parsed in the background, and until then it has no height.
+/// The chat's list does not place the view by a row that is not ready, so the view stays where it is.
+pub fn row_ready(sid: &str, idx: usize, cx: &App) -> bool {
+    MD_STATES.with(|m| { let m = m.borrow(); ["md", "u"].iter().all(|k| m.get(&format!("{sid}:{idx}:{k}")).is_none_or(|(st, src, _, _)| src.trim().is_empty() || !st.read(cx).rendered_text().as_str().is_empty())) })
+}
 fn md_state(id: &str, md: &str, q: &str, t: &Theme, cx: &mut App) -> gpui_kit::Entity<gpui_component::text::TextViewState> {
     let frame = MD_FRAME.with(|f| f.get());
     let have = MD_STATES.with(|m| m.borrow().get(id).cloned());
@@ -213,7 +224,7 @@ pub fn msg_row(t: &Theme, m: &Msg, c: &RowCtx, cx: &mut App) -> Option<AnyElemen
                 div().group(group.clone()).relative().max_w(gpui_kit::relative(0.88)).px(px(14.)).py(px(10.)).bg(t.bubble).rounded_tl(px(14.)).rounded_tr(px(14.)).rounded_bl(px(14.)).rounded_br(px(4.))
                     .text_size(px(size)).line_height(px(size * 1.6)).text_color(t.tx)
                     .children(images.iter().filter_map(|u| image_of(u)).map(|im| gpui_kit::img(gpui_kit::ImageSource::Image(im)).max_w(px(180.)).max_h(px(120.)).rounded(px(8.)).mb(px(6.))))
-                    .child(div().relative().child(probe(format!("{}:{}:u", c.sid, idx))).child(TextView::markdown(eid(&c.sid, idx, "u"), literal_md(text)).selectable(true)))
+                    .child(div().relative().child(probe(format!("{}:{}:u", c.sid, idx))).child(TextView::new(&md_state(&format!("{}:{}:u", c.sid, idx), &literal_md(text), &FIND_Q.with(|f| f.borrow().clone()), t, cx)).selectable(true)))
                     .child(div().absolute().top(px(4.)).right(px(6.)).flex().gap(px(4.)).child(small("rew", "Rewind").on_click(rew)).child(small("edit", "Edit").on_click(edit))))
                 .into_any_element()
         }
