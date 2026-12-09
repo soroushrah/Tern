@@ -47,15 +47,31 @@ pub fn ghost(t: &Theme) -> gpui_kit::Div { div().h(px(28.)).px(px(12.)).rounded(
 /// .island: a panel
 pub fn island(t: &Theme) -> gpui_kit::Div { div().bg(t.island).border_1().border_color(t.bd).rounded(px(14.)).flex().flex_col().min_w_0().min_h_0().overflow_hidden() }
 
+// Spinners and pulsing dots move from one clock, redrawn by the ticker (shell.rs, Workspace::tick_animations) while one
+// is on screen. The ticker redraws the window and only the conversations of working sessions; every other conversation
+// keeps its cached drawing. (Before, each animation frame rebuilt every visible chat, tables and all: with a long chat
+// on screen that took half the main thread while Claude worked, and scrolling lagged.)
+thread_local! { static ANIMATING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+/// How often the ticker redraws while something animates: 60 a second. Cheap, because each conversation is a cached view
+/// (chat/mod.rs ChatList) and only the window around them and a working session's own conversation redraw.
+pub const ANIM_TICK_MS: u64 = 16;
+/// Was a spinner or a pulse drawn since the last call? (the ticker asks, and redraws only then)
+pub fn take_animating() -> bool { ANIMATING.with(|a| a.replace(false)) }
+/// Where an animation of `period_ms` is now, 0..1.
+fn phase(period_ms: u128) -> f32 {
+    ANIMATING.with(|a| a.set(true));
+    let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+    (ms % period_ms) as f32 / period_ms as f32
+}
 /// .spin: the clay ring that turns while Claude works
 pub fn spin(size: f32, color: Hsla) -> impl IntoElement {
-    use gpui_kit::{Animation, AnimationExt, Transformation, percentage};
-    icon("spin", size, color).with_animation("spin", Animation::new(std::time::Duration::from_secs(1)).repeat(), |s, d| s.with_transformation(Transformation::rotate(percentage(d))))
+    use gpui_kit::{Transformation, percentage};
+    icon("spin", size, color).with_transformation(Transformation::rotate(percentage(phase(1000))))
 }
 /// .pulse: a dot that breathes (working / waiting)
 pub fn pulse(color: Hsla) -> impl IntoElement {
-    use gpui_kit::{Animation, AnimationExt};
-    div().size(px(7.)).rounded(px(4.)).bg(color).flex_none().with_animation("pulse", Animation::new(std::time::Duration::from_millis(1600)).repeat(), |s, d| s.opacity(0.35 + 0.65 * (1.0 - (d * 2.0 - 1.0).abs())))
+    let d = phase(1600);
+    div().size(px(7.)).rounded(px(4.)).bg(color).flex_none().opacity(0.35 + 0.65 * (1.0 - (d * 2.0 - 1.0).abs()))
 }
 /// .sdot
 pub fn sdot(color: Hsla) -> gpui_kit::Div { div().size(px(7.)).rounded(px(4.)).bg(color).flex_none() }
@@ -72,3 +88,19 @@ pub fn probe(name: impl Into<String>) -> gpui_kit::AnyElement {
 
 /// The chat's font (Settings → Chat font), like today's --chat-font: system sans, New York serif, or the code font.
 pub fn chat_font(setting: &str) -> &'static str { match setting { "mono" => crate::theme::MONO, "serif" => "New York", _ => ".SystemUIFont" } }
+
+#[cfg(test)]
+mod anim_tests {
+    /// A spinner on screen asks the slow ticker for redraws; with none on screen nothing redraws by itself.
+    #[test]
+    fn spinners_redraw_through_the_slow_ticker_only_while_drawn() {
+        let _ = super::take_animating();
+        assert!(!super::take_animating(), "nothing drawn, nothing to redraw");
+        let _ = super::spin(12., gpui_kit::black());
+        assert!(super::take_animating(), "a spinner was drawn: the ticker redraws");
+        assert!(!super::take_animating(), "once, until it is drawn again");
+        let _ = super::pulse(gpui_kit::black());
+        assert!(super::take_animating());
+        assert!(super::ANIM_TICK_MS <= 17, "spinners move at 60 frames a second (the heavy chats stay cached)");
+    }
+}

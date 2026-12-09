@@ -57,6 +57,7 @@ pub enum Row { Msg(usize), Activity, BgAgents }
 pub struct PaneUi {
     pub input: Entity<TextareaState>,
     pub scroller: Entity<MessageScrollerState>,
+    pub list: Entity<ChatList>,
     pub rows: Rc<Vec<Row>>,
     pub fps: Vec<u64>,
     pub ui_ver: u64, pub seen_ver: u64,
@@ -101,6 +102,43 @@ pub fn find_tool<'a>(l: &'a [Msg], id: &str) -> Option<&'a Tool> { for m in l { 
 pub fn collect_agents(l: &[Msg]) -> Vec<Tool> { let mut out = vec![]; for m in l { if let Msg::Tool(t) = m { if t.agent.is_some() { out.push((**t).clone()); } out.extend(collect_agents(&t.kids)); } } out }
 fn running_tool(l: &[Msg], only_bash: bool) -> Option<&Tool> { for m in l.iter().rev() { if let Msg::Tool(t) = m { if let Some(k) = running_tool(&t.kids, only_bash) { return Some(k) } if t.state == ToolState::Run && t.agent.is_none() && (!only_bash || t.name == "Bash") { return Some(t) } } } None }
 
+/// What a session's conversation view shows; rebuilt only when one of these changes (`key`).
+pub struct ListSnap {
+    pub key: u64, sid: String, ws: gpui_kit::WeakEntity<Workspace>, scroller: Entity<MessageScrollerState>, rows: Rc<Vec<Row>>, sess: Rc<Session>, t: Theme, cfont: &'static str, multi: bool,
+    expand: bool, open: HashMap<String, bool>, show_thinking: bool, chat_size: f32, ask: HashMap<String, AskUi>,
+    plan_fb: HashMap<String, Entity<gpui_component::input::InputState>>, ask_inputs: HashMap<String, (Vec<Entity<gpui_component::input::InputState>>, gpui_kit::FocusHandle)>, find_q: String,
+}
+#[cfg(test)] thread_local! { pub static LIST_RENDERS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) }; }
+/// A session's conversation, as a cached view (see `pane`).
+#[derive(Default)]
+pub struct ChatList { pub snap: Option<Rc<ListSnap>> }
+impl Render for ChatList {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(test)] LIST_RENDERS.with(|c| c.set(c.get() + 1));
+        let Some(sn) = self.snap.clone() else { return div().size_full().into_any_element() };
+        let scroller = sn.scroller.clone();
+        div().size_full().flex().flex_col().pt(px(12.)).child(MessageScroller::new(SharedString::from(format!("stream-{}", sn.sid)), scroller, move |i: usize, _window: &mut Window, cx: &mut App| {
+            rows::FIND_Q.with(|f| *f.borrow_mut() = sn.find_q.clone());
+            let Some(row) = sn.rows.get(i).cloned() else { return div().into_any_element() };
+            let s = &sn.sess; let tt = sn.t;
+            let el: AnyElement = match row {
+                Row::Msg(k) => {
+                    let Some(m) = s.convo.msgs.get(k) else { return div().into_any_element() };
+                    let card_id = match m { Msg::Ask { id, .. } | Msg::Plan { id, .. } => Some(id.clone()), _ => None };
+                    let ctx = RowCtx { sid: sn.sid.clone(), idx: k, ws: sn.ws.clone(), live: is_busy(s), expand: sn.expand, open: sn.open.clone(), show_thinking: sn.show_thinking, chat_size: sn.chat_size,
+                        ask: card_id.as_ref().and_then(|c| sn.ask.get(c).cloned()), plan_rev: card_id.as_ref().is_some_and(|c| sn.plan_fb.contains_key(c)), plan_fb: card_id.as_ref().and_then(|c| sn.plan_fb.get(c).cloned()), hide_raw_tool: false,
+                        ask_inputs: card_id.as_ref().and_then(|c| sn.ask_inputs.get(c)).map(|x| x.0.clone()).unwrap_or_default(), ask_focus: card_id.as_ref().and_then(|c| sn.ask_inputs.get(c)).map(|x| x.1.clone()) };
+                    rows::msg_row(&tt, m, &ctx, cx).unwrap_or_else(|| div().into_any_element())
+                }
+                Row::Activity => activity_line(&tt, s),
+                Row::BgAgents => { let n = collect_agents(&s.convo.msgs).iter().filter(|a| a.agent.as_ref().is_some_and(|x| x.background && x.status == AgentStatus::Running)).count();
+                    div().flex().items_center().gap(px(8.)).text_size(px(13.)).text_color(tt.mu).child(spin(13., tt.clay)).child(format!("{n} agent{} still working in the background · Claude continues when {} back", if n > 1 { "s are" } else { " is" }, if n > 1 { "they report" } else { "it reports" })).into_any_element() }
+            };
+            div().w_full().flex().justify_center().pb(px(12.)).font_family(sn.cfont).child(div().w_full().max_w(px(920.)).px(px(if sn.multi { 12. } else { 14. })).min_w_0().child(el)).into_any_element()
+        }).with_row_style(gpui_kit::StyleRefinement::default().pb(px(0.)).px(px(0.))).with_jump_button_label("↓ Latest").flex_1().min_h_0()).into_any_element()
+    }
+}
+
 fn fp(m: &Msg) -> u64 {
     use std::hash::{Hash, Hasher}; let mut h = std::collections::hash_map::DefaultHasher::new();
     fn walk(m: &Msg, h: &mut std::collections::hash_map::DefaultHasher) {
@@ -139,12 +177,21 @@ impl Workspace {
             InputEvent::Focus => { if w.sess(&s2).is_some_and(|s| !is_busy(s)) { w.warm(&s2); } }
             _ => {}
         });
-        self.panes_ui.insert(sid.to_string(), PaneUi { input, scroller, rows: Rc::new(vec![]), fps: vec![], ui_ver: 0, seen_ver: 0, pending_text: RefCell::new(None), open: HashMap::new(), expand_all: false, focus_mode: false,
+        self.panes_ui.insert(sid.to_string(), PaneUi { input, scroller, list: cx.new(|_| ChatList::default()), rows: Rc::new(vec![]), fps: vec![], ui_ver: 0, seen_ver: 0, pending_text: RefCell::new(None), open: HashMap::new(), expand_all: false, focus_mode: false,
             find: None, find_only: false, find_cur: 0, agent: None, task: None, sel: 0, dismissed: false, menu_key: String::new(), hist_idx: -1, hist_draft: String::new(), imgs: vec![], improving: false, undo_text: None,
             hide_changed: 0, show_done: false, screen: None, picker: None, ask: HashMap::new(), ask_inputs: HashMap::new(), plan_fb: HashMap::new(), chord_x: 0, vim_normal: false, vim_pending: false, files: None, folder_menu: false, status_line: String::new(), status_key: (u64::MAX, Status::Idle),
             screen_input: None, admin: Default::default(), screen_data: None, placeholder: "Ask Claude…", _subs: vec![sub], comp_w: Rc::new(std::cell::Cell::new(0.)), more_menu: false });
     }
     fn ui(&mut self, sid: &str) -> Option<&mut PaneUi> { self.panes_ui.get_mut(sid) }
+    /// A step of the spinners: the window, and the conversations of working sessions (their activity line and running
+    /// tools spin); the other conversations keep their cached drawing.
+    pub fn tick_animations(&mut self, cx: &mut Context<Self>) {
+        let busy: Vec<String> = self.saved.projects.iter().flat_map(|p| p.sessions.iter()).filter(|s| is_busy(s) || s.convo.msgs.iter().rev().take(30).any(|m| matches!(m, Msg::Tool(t) if t.state == crate::core::claude::ToolState::Run))).map(|s| s.id.clone()).collect();
+        // only conversations on screen: telling a view that is not drawn to redraw makes GPUI redraw the whole window
+        let shown = std::mem::take(&mut self.chat.lists_shown);
+        for sid in busy { if !shown.contains(&sid) { continue } if let Some(u) = self.panes_ui.get(&sid) { u.list.update(cx, |_, cx| cx.notify()); } }
+        cx.notify();
+    }
     fn bump(&mut self, sid: &str) { if let Some(u) = self.ui(sid) { u.ui_ver += 1; } }
     pub fn toggle_open(&mut self, sid: &str, key: &str, was_open: bool, cx: &mut Context<Self>) { if let Some(u) = self.ui(sid) { u.open.insert(key.to_string(), !was_open); u.ui_ver += 1; } cx.notify(); }
     pub fn open_agent(&mut self, sid: &str, id: Option<String>, cx: &mut Context<Self>) { if let Some(u) = self.ui(sid) { u.agent = id; } cx.notify(); }
@@ -583,33 +630,33 @@ impl Workspace {
                 if all && !fps.is_empty() { st.remeasure(cx); }
             });
         }
-        let u = &self.panes_ui[&sid];
         rows::MD_OPEN.with(|m| *m.borrow_mut() = Some(cx.weak_entity()));
-        let ws = cx.weak_entity(); let tt = *t; let sid2 = sid.clone(); let cfont = chat_font(&self.saved.settings.chat_font);
+        let cfont = chat_font(&self.saved.settings.chat_font);
         let stream: AnyElement = if s.convo.msgs.is_empty() && !busy {
             div().flex_1().min_h_0().into_any_element()
         } else {
-            MessageScroller::new(SharedString::from(format!("stream-{sid}")), u.scroller.clone(), move |i: usize, _window: &mut Window, cx: &mut App| {
-                let Some(w) = ws.upgrade() else { return div().into_any_element() };
-                let (row, msg, ctx) = {
-                    let w = w.read(cx); let Some(u) = w.panes_ui.get(&sid2) else { return div().into_any_element() };
-                    let Some(row) = u.rows.get(i).cloned() else { return div().into_any_element() };
-                    let s = w.sess(&sid2);
-                    let msg = match row { Row::Msg(k) => s.and_then(|s| s.convo.msgs.get(k).cloned()), _ => None };
-                    let idx = match row { Row::Msg(k) => k, _ => 0 };
-                    let card_id = match &msg { Some(Msg::Ask { id, .. }) | Some(Msg::Plan { id, .. }) => Some(id.clone()), _ => None };
-                    let ctx = RowCtx { sid: sid2.clone(), idx, ws: ws.clone(), live: s.is_some_and(is_busy), expand: u.expand_all || u.find.is_some(), open: u.open.clone(), show_thinking: w.saved.settings.show_thinking, chat_size: w.saved.settings.chat_size,
-                        ask: card_id.as_ref().and_then(|c| u.ask.get(c).cloned()), plan_rev: card_id.as_ref().is_some_and(|c| u.plan_fb.contains_key(c)), plan_fb: card_id.as_ref().and_then(|c| u.plan_fb.get(c).cloned()), hide_raw_tool: false, ask_inputs: card_id.as_ref().and_then(|c| u.ask_inputs.get(c)).map(|x| x.0.clone()).unwrap_or_default(), ask_focus: card_id.as_ref().and_then(|c| u.ask_inputs.get(c)).map(|x| x.1.clone()) };
-                    (row, msg, ctx)
-                };
-                let el: AnyElement = match row {
-                    Row::Msg(_) => msg.and_then(|m| rows::msg_row(&tt, &m, &ctx, cx)).unwrap_or_else(|| div().into_any_element()),
-                    Row::Activity => { let w = w.read(cx); w.sess(&sid2).map(|s| activity_line(&tt, s)).unwrap_or_else(|| div().into_any_element()) }
-                    Row::BgAgents => { let w = w.read(cx); let n = w.sess(&sid2).map(|s| collect_agents(&s.convo.msgs).iter().filter(|a| a.agent.as_ref().is_some_and(|x| x.background && x.status == AgentStatus::Running)).count()).unwrap_or(0);
-                        div().flex().items_center().gap(px(8.)).text_size(px(13.)).text_color(tt.mu).child(spin(13., tt.clay)).child(format!("{n} agent{} still working in the background · Claude continues when {} back", if n > 1 { "s are" } else { " is" }, if n > 1 { "they report" } else { "it reports" })).into_any_element() }
-                };
-                div().w_full().flex().justify_center().pb(px(12.)).font_family(cfont).child(div().w_full().max_w(px(920.)).px(px(if multi { 12. } else { 14. })).min_w_0().child(el)).into_any_element()
-            }).with_row_style(gpui_kit::StyleRefinement::default().pb(px(0.)).px(px(0.))).with_jump_button_label("↓ Latest").flex_1().min_h_0().pt(px(12.)).into_any_element()
+            // The conversation is its own cached view: GPUI reuses its last drawing until it is told something it shows
+            // changed. Without this, every redraw anywhere in the window (a spinner step, a word from Claude in another
+            // session, a keystroke) rebuilt, measured and painted every visible chat, tables and all.
+            let key = {
+                use std::hash::{Hash, Hasher}; let mut h = std::collections::hash_map::DefaultHasher::new();
+                let u = &self.panes_ui[&sid];
+                u.fps.hash(&mut h); u.ui_ver.hash(&mut h); u.expand_all.hash(&mut h); u.find.is_some().hash(&mut h);
+                self.chat.sess_ver.get(&sid).hash(&mut h); busy.hash(&mut h); multi.hash(&mut h);
+                self.saved.settings.show_thinking.hash(&mut h); self.saved.settings.chat_size.to_bits().hash(&mut h); cfont.hash(&mut h);
+                self.saved.settings.theme.hash(&mut h); find_q.hash(&mut h); format!("{:?}", t.tx).hash(&mut h);
+                h.finish()
+            };
+            let list = self.panes_ui[&sid].list.clone();
+            if list.read(cx).snap.as_ref().map(|x| x.key) != Some(key) {
+                let u = &self.panes_ui[&sid];
+                let snap = ListSnap { key, sid: sid.clone(), ws: cx.weak_entity(), scroller: u.scroller.clone(), rows: u.rows.clone(), sess: Rc::new(s.clone()), t: *t, cfont, multi,
+                    expand: u.expand_all || u.find.is_some(), open: u.open.clone(), show_thinking: self.saved.settings.show_thinking, chat_size: self.saved.settings.chat_size,
+                    ask: u.ask.clone(), plan_fb: u.plan_fb.clone(), ask_inputs: u.ask_inputs.clone(), find_q: find_q.clone().unwrap_or_default() };
+                list.update(cx, |l, cx| { l.snap = Some(Rc::new(snap)); cx.notify(); });
+            }
+            self.chat.lists_shown.insert(sid.clone());
+            list.cached(gpui_kit::StyleRefinement::default().flex_1().min_h_0().w_full()).into_any_element()
         };
         let dock = self.dock(t, p, &s, multi, focused, window, cx);
         let ov = self.overlays(t, p, &s, window, cx);
@@ -829,7 +876,7 @@ impl Workspace {
         let cwd = cwd_of(p, Some(s));
         let folder = if s.wt.is_some() { "worktree".to_string() } else if cwd == p.root { p.root.rsplit('/').next().unwrap_or("").to_string() } else { cwd.strip_prefix(&format!("{}/", p.root)).map(String::from).unwrap_or(cwd.clone()) };
         let chipb = |id: &str| chip(t).id(SharedString::from(format!("{id}-{sid}"))).relative().child(probe(format!("{id}-{sid}"))).hover(|s| s.text_color(t.tx));
-        let model = s.model_pref.clone().or(s.convo.model.clone()).unwrap_or("model".into()); let model = regex::Regex::new(r"-\d.*$").unwrap().replace(model.trim_start_matches("claude-"), "").to_string();
+        let model = s.model_pref.clone().or(s.convo.model.clone()).unwrap_or("model".into()); static MODEL_TAIL: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"-\d.*$").unwrap()); let model = MODEL_TAIL.replace(model.trim_start_matches("claude-"), "").to_string();
         let mode_full = mode.clone();
         let mode = s.pending_mode.as_ref().map(|m| format!("{} → {}", mode_chip(&s.mode), mode_chip(m))).unwrap_or(mode_chip(&s.mode).to_string());
         // one wrapping row: an item that does not fit moves to the next line by itself; send stays at the right end of the last line

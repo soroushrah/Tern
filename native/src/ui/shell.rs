@@ -104,6 +104,8 @@ impl Workspace {
                 let mut batch = vec![(id, ev)];
                 while let Ok(Some(x)) = rx.try_next() { batch.push(x); if batch.len() > 256 { break } }
                 if w.update_in(cx, |w, window, cx| { for (id, ev) in batch { w.on_engine(id, ev, window, cx); } }).is_err() { break }
+                // one batch a frame at most: what arrives meanwhile is drawn together
+                cx.background_executor().timer(std::time::Duration::from_millis(16)).await;
             }
         }).detach();
         cx.spawn(async move |w, cx| {
@@ -111,6 +113,13 @@ impl Workspace {
                 let mut batch = vec![ev];
                 while let Ok(Some(x)) = term_rx.try_next() { batch.push(x); if batch.len() > 256 { break } }
                 if w.update(cx, |w, cx| { for ev in batch { w.on_term(ev, cx); } }).is_err() { break }
+            }
+        }).detach();
+        // spinners and pulses: 60 steps a second while one is on screen (kit::spin); the window and working sessions redraw
+        cx.spawn(async move |w, cx| {
+            loop {
+                cx.background_executor().timer(std::time::Duration::from_millis(crate::ui::kit::ANIM_TICK_MS)).await;
+                if crate::ui::kit::take_animating() { if w.update(cx, |w, cx| w.tick_animations(cx)).is_err() { break } }
             }
         }).detach();
         // save the state when it changed (once a second at most); end idle Claude processes

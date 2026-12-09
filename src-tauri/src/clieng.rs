@@ -39,6 +39,23 @@ fn strip_ansi(s: &str) -> String {
     }
     out
 }
+/// What a StopFailure hook says went wrong, in words (its fields differ between Claude Code versions: read what is there).
+fn failure_text(e: &Value) -> String {
+    let kind = e["error"].as_str().or_else(|| e["error"]["type"].as_str()).unwrap_or("");
+    let detail = e["error_details"].as_str().or_else(|| e["error"]["message"].as_str()).unwrap_or("").trim();
+    let what = match kind {
+        "rate_limit" => "the usage limit was reached",
+        "authentication_failed" => "Claude Code is not signed in",
+        "billing_error" => "of a billing problem",
+        "server_error" | "overloaded" => "Anthropic's servers had a problem",
+        "max_output_tokens" => "the answer reached its length limit",
+        _ => "of an error",
+    };
+    let mut t = format!("Claude stopped because {what}.");
+    if !detail.is_empty() { t.push(' '); t.push_str(&detail.chars().take(300).collect::<String>()); }
+    t
+}
+
 fn nanos() -> u128 { SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0) }
 fn shq(s: &str) -> String { format!("'{}'", s.replace('\'', "'\\''")) }
 /// Write a file so readers never see half of it.
@@ -127,7 +144,7 @@ pub fn settings_json(exe: &str, dir: &Path) -> String {
     let h = |is_async: bool, timeout: u64| json!([{ "hooks": [{ "type": "command", "command": hook, "timeout": timeout, "async": is_async }] }]);
     let mut hooks = serde_json::Map::new();
     // turn boundaries and permission answers must be in order with the log; the rest can run in the background
-    for e in ["UserPromptSubmit", "Stop", "SessionStart"] { hooks.insert(e.into(), h(false, 30)); }
+    for e in ["UserPromptSubmit", "Stop", "StopFailure", "SessionStart"] { hooks.insert(e.into(), h(false, 30)); }
     for e in ["PreToolUse", "PostToolUseFailure", "SubagentStart", "SubagentStop", "Notification", "PreCompact", "SessionEnd"] { hooks.insert(e.into(), h(true, 30)); }
     hooks.insert("PermissionRequest".into(), h(false, PERM_WAIT.as_secs() + 60));
     // "default" is the classic renderer: it writes lines the terminal keeps, so the view scrolls back by itself; the full-screen one
@@ -200,7 +217,9 @@ pub struct Translator {
     compacting: bool,                           // PreCompact came, compact_boundary not yet
 }
 
-pub enum Out { Stop }
+/// What the caller does after a hook: `Stop` drains the logs and closes the turn; `Failed` does the same with the API error
+/// that ended it (the CLI sends StopFailure instead of Stop then, so without it the chat would say "working" on and on).
+pub enum Out { Stop, Failed(String) }
 
 impl Translator {
     /** The chat answered a permission request. */
@@ -213,6 +232,12 @@ impl Translator {
     fn open_turn(&mut self, out: &mut Vec<Value>) {
         if self.turn.is_none() { self.turn = Some(Turn { t0: Some(Instant::now()), ..Default::default() }); out.push(json!({"type": "tern", "what": "busy"})); }
         self.moved_on(out);
+    }
+    /// The turn ended on an API error: the result says so (the chat shows it and stops working).
+    pub fn fail_turn(&mut self, why: &str) -> Option<Value> {
+        let mut r = self.close_turn(false)?;
+        r["subtype"] = json!("error_during_execution"); r["is_error"] = json!(true); r["result"] = json!(why);
+        Some(r)
     }
     /// The result line `claude -p` prints at the end of a turn.
     pub fn close_turn(&mut self, interrupted: bool) -> Option<Value> {
@@ -374,6 +399,11 @@ impl Translator {
                 self.waiting.clear(); self.moved_on(&mut out); self.retries = 0;
                 if std::mem::take(&mut self.compacting) { out.push(json!({ "type": "system", "subtype": "status", "status": null })); }
                 return (out, Some(Out::Stop))
+            }
+            "StopFailure" => {
+                self.waiting.clear(); self.moved_on(&mut out); self.retries = 0;
+                if std::mem::take(&mut self.compacting) { out.push(json!({ "type": "system", "subtype": "status", "status": null })); }
+                return (out, Some(Out::Failed(failure_text(e))))
             }
             _ => {}
         }
@@ -648,7 +678,7 @@ fn follow(dir: PathBuf, log: Option<PathBuf>, mode: String, emit: Emit, stop: Ar
     let mut old_subs: HashSet<String> = HashSet::new(); // sub-agents from before this run (a resumed session), and finished ones: never again
     let mut scanned = !resumed0;
     let mut status_mtime = None;
-    let mut stop_at: Option<Instant> = None; // a Stop hook arrived: close the turn once the last lines and cost are in
+    let mut stop_at: Option<(Instant, Option<String>)> = None; // a Stop hook arrived: close the turn once the last lines and cost are in
     let started = Instant::now(); let mut got_start = false; let mut watchdog = false;
     let mut last_sub_scan = Instant::now() - Duration::from_secs(5);
     let send = |v: Vec<Value>| for x in v { emit(x) };
@@ -680,7 +710,7 @@ fn follow(dir: PathBuf, log: Option<PathBuf>, mode: String, emit: Emit, stop: Ar
             if let Some(m) = main.as_mut() { for l in m.lines() { send(tr.log_line(&l)); } }
             let (out, act) = { let mut sh = shared.lock().unwrap(); let r = tr.hook(&e, &mut sh.sent); sh.mode = tr.mode.clone(); r };
             send(out);
-            if let Some(Out::Stop) = act { stop_at = Some(Instant::now() + Duration::from_millis(450)); }
+            match act { Some(Out::Stop) => stop_at = Some((Instant::now() + Duration::from_millis(450), None)), Some(Out::Failed(w)) => stop_at = Some((Instant::now() + Duration::from_millis(450), Some(w))), None => {} }
         }
         // the main log
         if let Some(m) = main.as_mut() { for l in m.lines() { let out = tr.log_line(&l); shared.lock().unwrap().mode = tr.mode.clone(); send(out); } }
@@ -722,11 +752,11 @@ fn follow(dir: PathBuf, log: Option<PathBuf>, mode: String, emit: Emit, stop: Ar
             old_subs.extend(done); // a finished sub-agent is not found again by the next scan (that made its badge blink)
         }
         // end of turn
-        if stop_at.is_some_and(|t| Instant::now() >= t) {
-            stop_at = None;
+        if stop_at.as_ref().is_some_and(|(t, _)| Instant::now() >= *t) {
+            let failed = stop_at.take().and_then(|(_, w)| w);
             if let Some(m) = main.as_mut() { for l in m.lines() { send(tr.log_line(&l)); } }
             if let Ok(v) = fs::read_to_string(dir.join("status.json")).map(|t| serde_json::from_str::<Value>(&t).unwrap_or(Value::Null)) { if v.is_object() { send(tr.status(v)); } }
-            let r = tr.close_turn(false);
+            let r = match failed { Some(w) => tr.fail_turn(&w), None => tr.close_turn(false) };
             if let Ok(f) = std::env::var("TERN_ENGINE_TRACE") { let _ = fs::OpenOptions::new().create(true).append(true).open(f).and_then(|mut f| writeln!(f, "{:.1} close_turn -> {}", started.elapsed().as_secs_f64(), r.is_some())); }
             if let Some(r) = r { emit(r); }
         }
@@ -796,6 +826,19 @@ mod tests {
         t.hook(&json!({"hook_event_name": "UserPromptSubmit", "prompt": "go"}), &mut sent);
         let o = t.log_line(&line(json!({"type": "user", "message": {"content": [{"type": "text", "text": "[Request interrupted by user]"}]}})));
         assert_eq!(o[0]["type"], "result"); assert_eq!(o[0]["terminal_reason"], "aborted_streaming");
+    }
+
+    #[test]
+    fn a_turn_that_ends_on_an_api_error_stops_working_and_says_why() {
+        let mut t = Translator::default(); let mut sent = vec![];
+        t.hook(&json!({"hook_event_name": "UserPromptSubmit", "prompt": "go"}), &mut sent);
+        let (_, act) = t.hook(&json!({"hook_event_name": "StopFailure", "error": "rate_limit"}), &mut sent);
+        let Some(Out::Failed(why)) = act else { panic!("StopFailure ends the turn") };
+        let r = t.fail_turn(&why).expect("the open turn gets its result");
+        assert_eq!((r["type"].as_str(), r["is_error"].as_bool()), (Some("result"), Some(true)));
+        assert!(r["result"].as_str().unwrap().contains("usage limit"), "{r}");
+        assert!(t.fail_turn(&why).is_none(), "one result per turn");
+        assert!(settings_json("/x/tern", Path::new("/d")).contains("\"StopFailure\""), "the hook is asked for");
     }
 
     #[test]

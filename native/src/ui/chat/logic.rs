@@ -64,6 +64,10 @@ pub struct Live {
     pub cli_ready: HashSet<String>,
     pub cli_pending: HashMap<String, Vec<String>>,
     pub dirty: bool,
+    /// how many times each session was changed: its conversation view redraws when this moves
+    pub sess_ver: HashMap<String, u64>,
+    /// conversations drawn since the last spinner step
+    pub lists_shown: HashSet<String>,
     /// UI tests (no Claude): the lines that would have been written
     pub test_sent: Vec<String>,
     /// right-click menu of a session tab: which session, where
@@ -118,7 +122,7 @@ pub fn slim_saved(s: &store::Saved) -> store::Saved {
 impl Workspace {
     pub fn proj_of(&self, sid: &str) -> Option<&Project> { self.saved.projects.iter().find(|p| p.sessions.iter().any(|x| x.id == sid)) }
     pub fn sess(&self, sid: &str) -> Option<&Session> { self.saved.projects.iter().flat_map(|p| p.sessions.iter()).find(|s| s.id == sid) }
-    pub fn sess_mut(&mut self, sid: &str) -> Option<&mut Session> { self.chat.dirty = true; self.saved.projects.iter_mut().flat_map(|p| p.sessions.iter_mut()).find(|s| s.id == sid) }
+    pub fn sess_mut(&mut self, sid: &str) -> Option<&mut Session> { self.chat.dirty = true; *self.chat.sess_ver.entry(sid.to_string()).or_default() += 1; self.saved.projects.iter_mut().flat_map(|p| p.sessions.iter_mut()).find(|s| s.id == sid) }
     pub fn cwd_for(&self, sid: &str) -> String { self.proj_of(sid).map(|p| cwd_of(p, self.sess(sid))).unwrap_or_default() }
     fn touch(&mut self, sid: &str) { self.chat.touched_at.insert(sid.to_string(), claude::now_ms()); }
 
@@ -539,7 +543,9 @@ impl Workspace {
     pub fn on_engine(&mut self, id: String, ev: EngineEv, window: &mut Window, cx: &mut Context<Self>) {
         if std::env::var("TERN_DEBUG").is_ok() { match &ev { EngineEv::Line(l) => eprintln!("[{id}] line {}", l.chars().take(300).collect::<String>()), EngineEv::Stderr(e) => eprintln!("[{id}] stderr {e}"), EngineEv::Exited(c) => eprintln!("[{id}] exit {c}"), EngineEv::Screen(b) => eprintln!("[{id}] screen {} bytes", b.len()) } }
         let line = match ev {
-            EngineEv::Screen(b) => { let p = self.chat.screens.entry(id.clone()).or_insert_with(|| vt100::Parser::new(40, 120, 2000)); p.process(&b); if std::env::var("TERN_DEBUG").is_ok() { let _ = std::fs::write("/tmp/tern-native-screen.txt", p.screen().contents()); } cx.notify(); return }
+            EngineEv::Screen(b) => { let p = self.chat.screens.entry(id.clone()).or_insert_with(|| vt100::Parser::new(40, 120, 2000)); p.process(&b); if std::env::var("TERN_DEBUG").is_ok() { let _ = std::fs::write("/tmp/tern-native-screen.txt", p.screen().contents()); }
+                // the CLI's screen changes many times a second while it works; redraw only when it is on screen (>_)
+                if self.sess(&id).is_some_and(|s| s.cli_term.is_some()) { cx.notify(); } return }
             EngineEv::Line(l) => l,
             EngineEv::Stderr(e) => {
                 if id.ends_with("~helper") { return }
@@ -600,10 +606,15 @@ impl Workspace {
                     let _ = w.update(cx, |w, cx| { if let Some(s) = w.sess_mut(&id) { session::reduce(&mut s.convo, Ev::Start { block: claude::Block::Text, id: None, name: None }, claude::now_ms()); } cx.notify(); });
                     let chars: Vec<char> = text.chars().collect();
                     let total = (chars.len() * 3).clamp(120, 900); let steps = (total / 16).max(1); let size = chars.len().div_ceil(steps).max(1);
-                    for chunk in chars.chunks(size) {
-                        let piece: String = chunk.iter().collect();
+                    // the effect never holds the chat back: once anything else is waiting (a tool, the end of the turn, a
+                    // question), the rest of the paragraph is written at once, so the chat is never behind the CLI
+                    let mut at = 0;
+                    while at < chars.len() {
+                        let behind = w.read_with(cx, |w, _| w.chat.cli_q.get(&id).is_some_and(|q| !q.is_empty())).unwrap_or(true);
+                        let end = if behind { chars.len() } else { (at + size).min(chars.len()) };
+                        let piece: String = chars[at..end].iter().collect(); at = end;
                         let _ = w.update(cx, |w, cx| { if let Some(s) = w.sess_mut(&id) { session::reduce(&mut s.convo, Ev::Delta { block: claude::Block::Text, text: piece }, claude::now_ms()); } cx.notify(); });
-                        cx.background_executor().timer(std::time::Duration::from_millis(16)).await;
+                        if at < chars.len() { cx.background_executor().timer(std::time::Duration::from_millis(16)).await; }
                     }
                     let _ = w.update(cx, |w, _| { if let Some(s) = w.sess_mut(&id) { session::reduce(&mut s.convo, Ev::Stop, claude::now_ms()); } });
                 }
