@@ -130,7 +130,9 @@ pub fn settings_json(exe: &str, dir: &Path) -> String {
     for e in ["UserPromptSubmit", "Stop", "SessionStart"] { hooks.insert(e.into(), h(false, 30)); }
     for e in ["PreToolUse", "PostToolUseFailure", "SubagentStart", "SubagentStop", "Notification", "PreCompact", "SessionEnd"] { hooks.insert(e.into(), h(true, 30)); }
     hooks.insert("PermissionRequest".into(), h(false, PERM_WAIT.as_secs() + 60));
-    json!({ "hooks": hooks, "statusLine": { "type": "command", "command": format!("{} {} {}", shq(exe), STATUS_FLAG, shq(&dir.to_string_lossy())), "padding": 0 } }).to_string()
+    // "default" is the classic renderer: it writes lines the terminal keeps, so the view scrolls back by itself; the full-screen one
+    // keeps its history inside Claude Code and only scrolls through wheel reports, which lagged in Tern's view
+    json!({ "tui": "default", "hooks": hooks, "statusLine": { "type": "command", "command": format!("{} {} {}", shq(exe), STATUS_FLAG, shq(&dir.to_string_lossy())), "padding": 0 } }).to_string()
 }
 
 /// The command line that starts the interactive CLI (run through the login shell, like a terminal tab).
@@ -972,6 +974,7 @@ mod tests {
         assert_eq!(st["hooks"]["PermissionRequest"][0]["hooks"][0]["async"], false);
         assert_eq!(st["hooks"]["PreToolUse"][0]["hooks"][0]["async"], true);
         assert!(st["statusLine"]["command"].as_str().unwrap().contains(STATUS_FLAG));
+        assert_eq!(st["tui"], "default", "the classic renderer (the settings file calls it default; \"classic\" is refused and the whole file skipped), so the CLI view scrolls with its own scrollback");
     }
 
     #[test]
