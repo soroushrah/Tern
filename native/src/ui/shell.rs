@@ -156,6 +156,7 @@ impl Workspace {
         w.refresh_project();
         w.start_update_checks(cx);
         w.check_claude_health(cx);
+        if let Some(kept) = store::BROKEN_STATE.lock().unwrap().take() { w.flash(&format!("Your saved sessions could not be read. The file was kept: {kept}"), cx); }
         cx.set_global(WsHandle(cx.weak_entity()));
         // ⌘Q / Quit Tern: write the sessions and layout before the process ends
         cx.on_app_quit(|w: &mut Workspace, cx| { if w.saved.settings.auto_save { w.flush_saves(cx); } store::save(&crate::ui::chat::logic::slim_saved(&w.saved)); async {} }).detach();

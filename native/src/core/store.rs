@@ -74,9 +74,24 @@ impl Default for Layout { fn default() -> Self { Layout { tree: 264., claude: 39
 pub struct Saved { pub projects: Vec<Project>, #[serde(rename = "activeId")] pub active_id: Option<String>, pub settings: Settings, pub layout: Layout, #[serde(rename = "showTree", default = "yes")] pub show_tree: bool }
 
 pub fn state_path() -> std::path::PathBuf { if let Ok(p) = std::env::var("TERN_NATIVE_STATE") { return p.into() } std::path::Path::new(&std::env::var("HOME").unwrap_or_default()).join(".tern/native/state.json") }
+/// Tests that point TERN_NATIVE_STATE somewhere hold this, so they do not race (the UI tests' open() too).
+#[cfg(test)] pub static STATE_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// Set when the saved state could not be read: where the unreadable file was kept (Tern says so at start-up).
+pub static BROKEN_STATE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
 /// The saved state; the first time, what today's Tern (web build) had: projects, sessions, settings, layout.
 pub fn load() -> Saved {
-    if let Some(s) = std::fs::read_to_string(state_path()).ok().and_then(|t| serde_json::from_str(&t).ok()) { return s }
+    let path = state_path();
+    if let Ok(t) = std::fs::read_to_string(&path) {
+        match serde_json::from_str(&t) {
+            Ok(s) => return s,
+            // never overwrite a file we cannot read: keep it next to the new one, so nothing is lost
+            Err(_) => {
+                let keep = path.with_file_name(format!("state.unreadable-{}.json", super::claude::now_ms()));
+                if std::fs::rename(&path, &keep).is_ok() { *BROKEN_STATE.lock().unwrap() = Some(keep.to_string_lossy().to_string()); }
+            }
+        }
+    }
     let s = super::import::from_web().unwrap_or_default(); save(&s); s
 }
 pub fn save(s: &Saved) {
@@ -86,3 +101,29 @@ pub fn save(s: &Saved) {
 pub fn uid() -> String { let n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0); format!("{:08x}", (n as u64).wrapping_mul(0x9E3779B97F4A7C15) >> 32) }
 
 impl Default for Saved { fn default() -> Self { Saved { projects: vec![], active_id: None, settings: Settings::default(), layout: Layout::default(), show_tree: true } } }
+
+#[cfg(test)]
+mod state_file_tests {
+    #[test]
+    fn an_unreadable_state_file_is_kept_not_overwritten() {
+        let d = std::env::temp_dir().join(format!("tern-broken-{}", std::process::id())); std::fs::create_dir_all(&d).unwrap();
+        let f = d.join("state.json"); std::fs::write(&f, "{ this is not json").unwrap();
+        let _g = crate::core::store::STATE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe { std::env::set_var("TERN_NATIVE_STATE", &f); }
+        let _ = super::load();
+        unsafe { std::env::remove_var("TERN_NATIVE_STATE"); }
+        let kept: Vec<_> = std::fs::read_dir(&d).unwrap().filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().to_string()).filter(|n| n.starts_with("state.unreadable-")).collect();
+        assert_eq!(kept.len(), 1, "the unreadable file is kept: {kept:?}");
+        assert_eq!(std::fs::read_to_string(d.join(&kept[0])).unwrap(), "{ this is not json");
+        assert!(super::BROKEN_STATE.lock().unwrap().is_some());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A developer aid: `TERN_CHECK_STATE=/path/state.json cargo test check_a_state_file -- --ignored` says why a state file does not load.
+    #[test] #[ignore]
+    fn check_a_state_file() {
+        let p = std::env::var("TERN_CHECK_STATE").expect("TERN_CHECK_STATE");
+        let t = std::fs::read_to_string(&p).unwrap();
+        if let Err(e) = serde_json::from_str::<super::Saved>(&t) { panic!("{p} does not load: {e}") }
+    }
+}

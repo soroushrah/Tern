@@ -1,0 +1,199 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tern: a light Mac IDE with Claude Code built in</title>
+<meta name="description" content="Tern is a free, open-source Mac IDE with your JetBrains keymap and Claude Code built in. Drawn on the GPU, it runs in about 100 MB of memory.">
+<meta property="og:title" content="Tern: a light Mac IDE with Claude Code built in">
+<meta property="og:description" content="JetBrains keys, a real editor and Claude Code's full chat, in about 100 MB of memory. Free and open source.">
+<meta property="og:image" content="https://soroushrah.github.io/Tern/img/tern-dark.png">
+<link rel="icon" type="image/png" href="img/favicon.png">
+<style>
+  :root {
+    --bg: #0c0e12; --island: #14171c; --island2: #1a1e25; --bd: rgba(255,255,255,.08);
+    --tx: #eceef3; --mu: #aab2c2; --fa: #98a1b3; --clay: #e08a63; --on-clay: #1a0f0a; --blue: #7aa2ff; --green: #8fd19e;
+  }
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; }
+  body { margin: 0; background: var(--bg); color: var(--tx); font: 16px/1.6 -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif; -webkit-font-smoothing: antialiased; }
+  a { color: var(--blue); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  code, pre { font: 14px/1.6 "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace; }
+  .wrap { max-width: 1120px; margin: 0 auto; padding: 0 24px; }
+
+  header { position: sticky; top: 0; z-index: 10; background: rgba(12,14,18,.85); backdrop-filter: blur(12px); border-bottom: 1px solid var(--bd); }
+  header .wrap { display: flex; align-items: center; gap: 24px; height: 60px; }
+  .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 18px; color: var(--tx); }
+  .brand img { width: 28px; height: 28px; border-radius: 7px; }
+  nav { margin-left: auto; display: flex; gap: 22px; font-size: 15px; }
+  nav a { color: var(--mu); }
+  nav a:hover { color: var(--tx); text-decoration: none; }
+
+  .hero { padding: 80px 0 48px; text-align: center; }
+  .hero img.logo { width: 88px; height: 88px; border-radius: 20px; }
+  h1 { font-size: clamp(36px, 6vw, 60px); line-height: 1.1; margin: 22px 0 16px; letter-spacing: -.02em; }
+  .lead { font-size: 20px; color: var(--mu); max-width: 680px; margin: 0 auto; }
+  .ctas { display: flex; gap: 12px; justify-content: center; flex-wrap: wrap; margin: 32px 0 14px; }
+  .btn { display: inline-flex; align-items: center; gap: 10px; height: 48px; padding: 0 22px; border-radius: 12px; font-weight: 600; font-size: 16px; }
+  .btn:hover { text-decoration: none; filter: brightness(1.08); }
+  .btn.primary { background: var(--clay); color: var(--on-clay); }
+  .btn.ghost { background: var(--island2); color: var(--tx); border: 1px solid var(--bd); }
+  .meta { color: var(--fa); font-size: 14px; }
+
+  .shot { margin: 40px auto 0; max-width: 1120px; }
+  .shot img { width: 100%; display: block; border-radius: 14px; border: 1px solid var(--bd); box-shadow: 0 30px 80px rgba(0,0,0,.5); }
+  .shot .switch { display: flex; justify-content: center; gap: 6px; margin-bottom: 14px; }
+  .shot .switch button { background: var(--island2); color: var(--mu); border: 1px solid var(--bd); border-radius: 999px; padding: 6px 14px; font: inherit; font-size: 14px; cursor: pointer; }
+  .shot .switch button.on { background: var(--clay); color: var(--on-clay); border-color: var(--clay); }
+
+  section { padding: 72px 0; border-top: 1px solid var(--bd); }
+  h2 { font-size: 32px; margin: 0 0 10px; letter-spacing: -.01em; }
+  .sub { color: var(--mu); margin: 0 0 36px; max-width: 720px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); gap: 16px; }
+  .card { background: var(--island); border: 1px solid var(--bd); border-radius: 14px; padding: 22px; }
+  .card h3 { margin: 0 0 8px; font-size: 18px; }
+  .card p { margin: 0; color: var(--mu); font-size: 15px; }
+
+  ol.steps { list-style: none; padding: 0; margin: 0; display: grid; gap: 14px; counter-reset: s; }
+  ol.steps li { counter-increment: s; background: var(--island); border: 1px solid var(--bd); border-radius: 14px; padding: 18px 20px 18px 64px; position: relative; color: var(--mu); }
+  ol.steps li::before { content: counter(s); position: absolute; left: 20px; top: 16px; width: 30px; height: 30px; border-radius: 50%; background: var(--clay); color: var(--on-clay); font-weight: 700; display: grid; place-items: center; }
+  ol.steps strong { color: var(--tx); }
+  pre { background: var(--island); border: 1px solid var(--bd); border-radius: 12px; padding: 16px 18px; overflow-x: auto; color: var(--tx); margin: 14px 0 0; }
+  code.inline { background: var(--island2); padding: 1px 6px; border-radius: 6px; font-size: 14px; color: var(--tx); }
+
+  .two { display: grid; grid-template-columns: 1fr 1fr; gap: 24px; align-items: start; }
+  @media (max-width: 860px) { .two { grid-template-columns: 1fr; } nav { display: none; } }
+  .links { display: grid; gap: 10px; margin-top: 8px; }
+  .links a { display: block; background: var(--island); border: 1px solid var(--bd); border-radius: 12px; padding: 14px 18px; color: var(--tx); }
+  .links a:hover { border-color: var(--clay); text-decoration: none; }
+  .links a span { display: block; color: var(--mu); font-size: 14px; }
+
+  footer { border-top: 1px solid var(--bd); padding: 32px 0 48px; color: var(--fa); font-size: 14px; }
+  footer .wrap { display: flex; flex-wrap: wrap; gap: 8px 24px; justify-content: space-between; }
+</style>
+</head>
+<body>
+
+<header>
+  <div class="wrap">
+    <a class="brand" href="#"><img src="img/icon.png" alt="">Tern</a>
+    <nav>
+      <a href="#features">Features</a>
+      <a href="#install">Install</a>
+      <a href="#contribute">Contribute</a>
+      <a href="https://github.com/soroushrah/Tern">GitHub</a>
+    </nav>
+  </div>
+</header>
+
+<main>
+  <div class="hero wrap">
+    <img class="logo" src="img/icon.png" alt="Tern icon">
+    <h1>A light Mac IDE with<br>Claude Code built in</h1>
+    <p class="lead">Your JetBrains keymap, a real editor, and Claude Code's full chat in one window. Drawn on the GPU, Tern runs in about 100 MB of memory.</p>
+    <div class="ctas">
+      <a class="btn primary" id="download" href="https://github.com/soroushrah/Tern/releases/latest">Download for Mac</a>
+      <a class="btn ghost" href="https://github.com/soroushrah/Tern">View on GitHub</a>
+    </div>
+    <div class="meta"><span id="version">Latest release</span> · macOS 13 or newer · Apple silicon (M1 and newer) · Free and open source (MIT)</div>
+
+    <div class="shot">
+      <div class="switch"><button class="on" data-img="img/tern-dark.png">Dark</button><button data-img="img/tern-light.png">Light</button></div>
+      <img id="shot" src="img/tern-dark.png" alt="Tern: a Python project in the editor, and Claude in the chat panel after adding validation and tests">
+    </div>
+  </div>
+
+  <section id="features">
+    <div class="wrap">
+      <h2>What's inside</h2>
+      <p class="sub">Tern is built around one idea: you write code and Claude works next to you, in the same window, with the keys your fingers already know.</p>
+      <div class="grid">
+        <div class="card"><h3>Claude Code, all of it</h3><p>Each chat runs the real Claude Code on your Mac. Permission, question and plan cards, sub-agents, thinking, tool calls and diffs show in the chat as they happen.</p></div>
+        <div class="card"><h3>Your JetBrains keys</h3><p>Tern reads your PhpStorm keymap, including the keymaps it builds on. Double Shift searches everywhere, and the editor shortcuts work the way you expect.</p></div>
+        <div class="card"><h3>Light on memory</h3><p>About 100 MB while you work, where a web-view IDE takes 500 MB to 2 GB. It idles at zero CPU.</p></div>
+        <div class="card"><h3>Language servers</h3><p>Completion, errors, hover, go to definition and rename for PHP, TypeScript and JavaScript, Python and Rust. Installed from Settings with one click.</p></div>
+        <div class="card"><h3>Several sessions at once</h3><p>Up to four Claude sessions side by side, each optionally in its own git worktree. Drag tabs to reorder them; right-click to rename.</p></div>
+        <div class="card"><h3>Review what Claude changed</h3><p>A side-by-side diff with per-hunk revert, a checkpoint after every turn you can restore, and commit from the same window.</p></div>
+        <div class="card"><h3>Run and build</h3><p>Every package script, Capacitor tasks, and Android and iOS builds without opening Android Studio or Xcode. Low-RAM build settings on smaller Macs.</p></div>
+        <div class="card"><h3>Updates itself</h3><p>Tern offers new versions in a small card and waits until Claude has finished before it restarts. Your sessions stay.</p></div>
+      </div>
+    </div>
+  </section>
+
+  <section id="install">
+    <div class="wrap two">
+      <div>
+        <h2>Install</h2>
+        <p class="sub">Tern needs a Mac with an Apple chip and macOS 13 or newer.</p>
+        <ol class="steps">
+          <li><strong>Download</strong> <a id="dl-dmg" href="https://github.com/soroushrah/Tern/releases/latest">the disk image</a> and drag Tern to Applications, or run <a id="dl-pkg" href="https://github.com/soroushrah/Tern/releases/latest">the installer</a>, which also adds the <code class="inline">tern</code> command.</li>
+          <li><strong>Open it.</strong> Tern is not notarized yet, so the first time, right-click Tern in Applications and choose Open.</li>
+          <li><strong>Claude Code.</strong> If it isn't installed or you aren't signed in, the chat shows a card that does it for you.</li>
+        </ol>
+      </div>
+      <div>
+        <h2>From the terminal</h2>
+        <p class="sub">The installer adds <code class="inline">tern</code>, like <code class="inline">code .</code> for VS Code:</p>
+        <pre>tern .              # open this folder
+tern src/app.py     # open a file in its project</pre>
+        <p class="sub" style="margin-top:22px">Already using Tern? It updates itself. To check now: Tern menu → Check for Updates…</p>
+      </div>
+    </div>
+  </section>
+
+  <section id="contribute">
+    <div class="wrap two">
+      <div>
+        <h2>Make Tern better</h2>
+        <p class="sub">Tern is free and open source under the MIT license, and it gets better with every person who uses it and says what's missing. You don't need to write code to help.</p>
+        <div class="links">
+          <a href="https://github.com/soroushrah/Tern/issues/new?template=bug_report.yml">Report a bug<span>What you did, what you expected, what happened.</span></a>
+          <a href="https://github.com/soroushrah/Tern/issues/new?template=feature_request.yml">Suggest an improvement<span>Something you miss from your old IDE, or an idea.</span></a>
+          <a href="https://github.com/soroushrah/Tern/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22">Pick a good first issue<span>Small, well-described tasks, such as giving a Claude command its own screen.</span></a>
+        </div>
+      </div>
+      <div>
+        <h2>Build it</h2>
+        <p class="sub">Tern is written in Rust with GPUI. You need Rust, Node.js and a Mac.</p>
+        <pre>git clone https://github.com/soroushrah/Tern
+cd Tern
+npm ci
+cd native
+cargo test
+cargo run --release</pre>
+        <p class="sub" style="margin-top:22px">Then read <a href="https://github.com/soroushrah/Tern/blob/main/CONTRIBUTING.md">CONTRIBUTING.md</a>. Changes come in as pull requests; the tests run on every one.</p>
+      </div>
+    </div>
+  </section>
+</main>
+
+<footer>
+  <div class="wrap">
+    <span>Tern · MIT license · © 2026 Soroush Rahmani</span>
+    <span>Not affiliated with Anthropic or JetBrains. Claude and Claude Code are Anthropic's; JetBrains and PhpStorm are JetBrains'.</span>
+  </div>
+</footer>
+
+<script>
+  // the screenshot switch
+  document.querySelectorAll('.switch button').forEach(b => b.onclick = () => {
+    document.querySelectorAll('.switch button').forEach(x => x.classList.toggle('on', x === b));
+    document.getElementById('shot').src = b.dataset.img;
+  });
+  // point the download links at the newest release's files (the release page stays the fallback)
+  fetch('https://api.github.com/repos/soroushrah/Tern/releases/latest')
+    .then(r => r.ok ? r.json() : Promise.reject())
+    .then(rel => {
+      const find = ext => (rel.assets || []).find(a => a.name.endsWith(ext));
+      const dmg = find('.dmg'), pkg = find('.pkg');
+      if (dmg) { document.getElementById('download').href = dmg.browser_download_url; document.getElementById('dl-dmg').href = dmg.browser_download_url; }
+      else if (pkg) { document.getElementById('download').href = pkg.browser_download_url; }
+      if (pkg) document.getElementById('dl-pkg').href = pkg.browser_download_url;
+      const v = (rel.tag_name || '').replace(/^v/, '');
+      if (v) document.getElementById('version').textContent = 'Version ' + v;
+    })
+    .catch(() => {});
+</script>
+</body>
+</html>
