@@ -584,8 +584,13 @@ fn a_chat_screen_keeps_scrolling_away_from_the_conversation(cx: &mut TestAppCont
 fn settings_fit_a_narrow_window_sideways(cx: &mut TestAppContext) { settings_fit(cx, 900.) }
 #[gpui_kit::test]
 fn settings_fit_the_narrowest_window(cx: &mut TestAppContext) { settings_fit(cx, 800.) }
-fn settings_fit(cx: &mut TestAppContext, width: f32) {
-    let mut st = state(json!([]), json!({})); st["settings"]["uiZoom"] = json!(1.1);
+#[gpui_kit::test]
+fn settings_fit_with_a_long_project_name(cx: &mut TestAppContext) { settings_fit_named(cx, 1000., "orca-blue-orig-facility-sme") }
+#[gpui_kit::test]
+fn settings_fit_with_a_long_project_name_narrow(cx: &mut TestAppContext) { settings_fit_named(cx, 800., "orca-blue-orig-facility-sme") }
+fn settings_fit(cx: &mut TestAppContext, width: f32) { settings_fit_named(cx, width, "proj") }
+fn settings_fit_named(cx: &mut TestAppContext, width: f32, name: &str) {
+    let mut st = state(json!([]), json!({})); st["settings"]["uiZoom"] = json!(1.1); st["projects"][0]["name"] = json!(name);
     let (h, ws) = open_sized(cx, st, width, 720.);
     frame(cx, h);
     cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.open_overlay("settings", window, cx))).unwrap();
