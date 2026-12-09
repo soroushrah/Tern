@@ -11,6 +11,8 @@ pub mod extras {
         base.join(enc(&real))
     }
 }
+/// Tests that point TERN_CLAUDE_BIN at a fake claude take this, so they do not race.
+#[cfg(test)] pub static CLAUDE_BIN_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 pub fn claude_bin() -> String {
     if let Ok(b) = std::env::var("TERN_CLAUDE_BIN") { return b }
     let home = std::env::var("HOME").unwrap_or_default();

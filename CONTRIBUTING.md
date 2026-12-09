@@ -16,6 +16,11 @@ cargo run --release        # run it
 ./scripts/make-installer.sh   # Tern.app and installer/Tern-<version>.pkg
 ```
 
+## Claude Code commands
+
+Every `/` command and how Tern shows it is listed in `native/claude-commands.toml`; `COMMANDS.md` is generated from it.
+After Claude Code updates, run `native/scripts/check-claude-cli.sh` and fix what it reports. See `CLAUDE.md` for details.
+
 ## Making changes
 
 1. Fork the repo, or create a branch if you have access.
