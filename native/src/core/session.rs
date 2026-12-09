@@ -94,7 +94,7 @@ fn grab(raw: &str, k: &str) -> Option<String> {
     serde_json::from_str::<String>(&format!("\"{m}\"")).ok().or_else(|| Some(m.replace("\\n", "\n").replace("\\\"", "\"")))
 }
 
-fn launched_re() -> &'static Regex { static R: OnceLock<Regex> = OnceLock::new(); R.get_or_init(|| Regex::new(r"(?i)^Async agent launched").unwrap()) }
+fn launched_re() -> &'static Regex { static R: OnceLock<Regex> = OnceLock::new(); R.get_or_init(|| Regex::new(r"(?i)^(Async agent launched|Spawned successfully)").unwrap()) }
 
 /// Apply one Claude event to a session. `now` is injected so tests are deterministic.
 pub fn reduce(s: &mut Convo, ev: Ev, now: u64) {
@@ -323,6 +323,18 @@ mod tests {
         assert!(matches!(&s.msgs[0], Msg::Tool(t) if t.agent.as_ref().unwrap().status == AgentStatus::Running && t.agent.as_ref().unwrap().background));
         feed(&mut s, &[r#"{"type":"system","subtype":"task_notification","tool_use_id":"A","status":"completed"}"#]);
         assert!(matches!(&s.msgs[0], Msg::Tool(t) if t.agent.as_ref().unwrap().status == AgentStatus::Done));
+    }
+
+    #[test]
+    fn a_named_agent_keeps_running_after_it_is_spawned() {
+        // Claude Code 2.1.340: an Agent call with a name starts a "teammate"; its result reads differently
+        let mut s = Convo::default();
+        feed(&mut s, &[
+            r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"A","name":"Agent","input":{"description":"OneCoreEngine FM2 release","name":"onecore-fm2","run_in_background":"true"}}]}}"#,
+            r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"A","content":[{"type":"text","text":"Spawned successfully. (internal)\nagent_id: aonecore-fm2-dee0\nname: onecore-fm2\nThe agent is now running and will receive instructions via mailbox."}]}]}}"#,
+            r#"{"type":"result","total_cost_usd":0}"#,
+        ]);
+        assert!(matches!(&s.msgs[0], Msg::Tool(t) if t.agent.as_ref().unwrap().status == AgentStatus::Running && t.agent.as_ref().unwrap().background), "still working after the turn: {:?}", s.msgs[0]);
     }
 
     #[test]
