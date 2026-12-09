@@ -523,6 +523,51 @@ fn the_settings_window_scrolls_to_the_end(cx: &mut TestAppContext) {
     assert!(after.origin.y < before.origin.y - px(100.), "scrolling moves the settings: {before:?} → {after:?}");
 }
 
+fn center_of(name: &str) -> gpui_kit::Point<gpui_kit::Pixels> {
+    let b = crate::ui::kit::PROBES.with(|p| p.borrow().get(name).copied()).unwrap_or_else(|| panic!("{name} not drawn"));
+    point(b.origin.x + b.size.width / 2., b.origin.y + b.size.height / 2.)
+}
+
+#[gpui_kit::test]
+fn session_tabs_reorder_by_dragging(cx: &mut TestAppContext) {
+    let mut st = state(json!([{"kind":"user","text":"hi"}]), json!({}));
+    for (id, title) in [("s2", "Second"), ("s3", "Third")] { let mut b = st["projects"][0]["sessions"][0].clone(); b["id"] = json!(id); b["title"] = json!(title); st["projects"][0]["sessions"].as_array_mut().unwrap().push(b); }
+    let (h, ws) = open(cx, st);
+    frame(cx, h);
+    let order = |cx: &mut TestAppContext| cx.read(|cx| ws.read(cx).project().unwrap().sessions.iter().map(|x| x.id.clone()).collect::<Vec<_>>());
+    // the third tab onto the first: it becomes first
+    let (from, to) = (center_of("stab-s3"), center_of("stab-s"));
+    cx.update_window(h, |_, window, cx| window.drag(from, to, cx)).unwrap(); frame(cx, h);
+    assert_eq!(order(cx), ["s3", "s", "s2"]);
+    // and the (now first) tab back onto the last: it becomes last
+    let (from, to) = (center_of("stab-s3"), center_of("stab-s2"));
+    cx.update_window(h, |_, window, cx| window.drag(from, to, cx)).unwrap(); frame(cx, h);
+    assert_eq!(order(cx), ["s", "s2", "s3"]);
+    // a click is still a click
+    click(cx, h, "stab-s2");
+    assert_eq!(cx.read(|cx| ws.read(cx).project().unwrap().active_session.clone()), Some("s2".into()));
+    assert_eq!(order(cx), ["s", "s2", "s3"], "clicking does not move tabs");
+}
+
+#[gpui_kit::test]
+fn file_tabs_reorder_by_dragging(cx: &mut TestAppContext) {
+    let mut st = state(json!([]), json!({}));
+    let root = st["projects"][0]["root"].as_str().unwrap().to_string();
+    for f in ["a.py", "b.py", "c.py"] { std::fs::write(format!("{root}/{f}"), "x = 1\n").unwrap(); }
+    st["projects"][0]["tabs"] = json!(["a.py", "b.py", "c.py"].iter().map(|f| json!({"path": format!("{root}/{f}")})).collect::<Vec<_>>());
+    st["projects"][0]["active"] = json!(format!("{root}/a.py"));
+    let (h, ws) = open(cx, st);
+    frame(cx, h);
+    let names = |cx: &mut TestAppContext| cx.read(|cx| ws.read(cx).project().unwrap().tabs.iter().map(|t| t.path.rsplit('/').next().unwrap().to_string()).collect::<Vec<_>>());
+    let (from, to) = (center_of(&format!("tab:{root}/c.py")), center_of(&format!("tab:{root}/a.py")));
+    cx.update_window(h, |_, window, cx| window.drag(from, to, cx)).unwrap(); frame(cx, h);
+    assert_eq!(names(cx), ["c.py", "a.py", "b.py"]);
+    // a file tab cannot be dropped onto a session tab (or the other way round)
+    let (from, to) = (center_of(&format!("tab:{root}/b.py")), center_of("stab-s"));
+    cx.update_window(h, |_, window, cx| window.drag(from, to, cx)).unwrap(); frame(cx, h);
+    assert_eq!(names(cx), ["c.py", "a.py", "b.py"]);
+}
+
 fn drawn(name: &str) -> bool { crate::ui::kit::PROBES.with(|p| p.borrow().contains_key(name)) }
 fn clear_probes() { crate::ui::kit::PROBES.with(|p| p.borrow_mut().clear()); }
 

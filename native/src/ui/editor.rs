@@ -60,7 +60,7 @@ pub fn tabs_bar(t: &Theme, root: &str, tabs: &[String], active: Option<&str>, di
     div().h(px(44.)).flex_none().flex().items_center().gap(px(4.)).px(px(8.)).border_b_1().border_color(t.bd).overflow_hidden()
         .children(tabs.iter().map(|p| {
             let is = Some(p.as_str()) == active; let name = p.rsplit('/').next().unwrap_or(p).to_string();
-            let tab = div().id(SharedString::from(format!("tab:{p}"))).h(px(32.)).flex().items_center().gap(px(8.)).pl(px(10.)).pr(px(8.)).rounded(px(9.)).text_color(t.mu).whitespace_nowrap()
+            let tab = div().id(SharedString::from(format!("tab:{p}"))).relative().child(probe(format!("tab:{p}"))).h(px(32.)).flex().items_center().gap(px(8.)).pl(px(10.)).pr(px(8.)).rounded(px(9.)).text_color(t.mu).whitespace_nowrap()
                 .when(is, |d| d.bg(t.island2).text_color(t.tx).font_weight(FontWeight::MEDIUM))
                 .child(file_badge(p, 22.)).child(name)
                 .when(claude.contains(p), |d| d.child(div().size(px(6.)).rounded(px(3.)).bg(t.clay)))
