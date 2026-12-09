@@ -6,6 +6,7 @@ export interface ConvoFields {
   msgs: Msg[]; status: Status; cliId?: string; model?: string; info?: SessionInfo;
   ctx?: number; window?: number; usage: Usage; cost: number; lastTotal?: number;
   todos?: Todo[]; tasks?: BgTask[]; suggestion?: string; thinkingTokens?: number; compacting?: boolean; turns: number;
+  /** CLI engine: what fills the context, from the CLI's status line */ ctxParts?: { input: number; cacheRead: number; cacheWrite: number; output: number };
 }
 export const blankConvo = (): ConvoFields => ({ msgs: [], status: "idle", usage: { ...ZERO_USAGE }, cost: 0, turns: 0 });
 
@@ -48,7 +49,18 @@ function applyBlocks(list: Msg[], blocks: Msg[], now: number): Msg[] {
 /** Apply one Claude event to a session; returns the fields that changed. `now` is injected so tests are deterministic. */
 export function reduce(s: ConvoFields, ev: Ev, now = Date.now()): Partial<ConvoFields> {
   switch (ev.t) {
-    case "init": return { cliId: ev.sessionId || s.cliId, model: ev.model ?? s.model, info: ev.info };
+    case "init": return { cliId: ev.sessionId || s.cliId, model: ev.model ?? s.model, info: ev.info.tools || !s.info ? ev.info : { ...s.info, model: ev.info.model ?? s.info.model } };
+    case "ctx": return ev.used && ev.size ? { ctx: ev.used, window: ev.size, ctxParts: ev.parts } : {};
+    case "tern": // CLI engine
+      if (ev.what === "busy") return s.status === "working" || s.status === "waiting" ? {} : { status: "working" };
+      if (ev.what === "prompt" && ev.text) { // typed in the CLI itself; one you sent from the chat is already here
+        const recent = s.msgs.slice(-12).filter((m) => m.kind === "user").map((m) => (m as { text: string }).text.trim());
+        if (recent.includes(ev.text.trim())) return s.status === "working" || s.status === "waiting" ? {} : { status: "working" };
+        return { msgs: [...s.msgs, { kind: "user", text: ev.text }], status: "working" };
+      }
+      if (ev.what === "slash") return s.status === "working" ? { status: "idle" } : {}; // handed to the CLI; a real turn says "busy"
+      if (ev.what === "drop_open") return { msgs: s.msgs.filter((m) => !((m.kind === "text" || m.kind === "thinking") && m.open)) }; // a live stream broke off: the CLI retries it
+      return {};
     case "start": {
       const m: Msg = ev.block === "text" ? { kind: "text", text: "", streaming: true, open: true }
         : ev.block === "thinking" ? { kind: "thinking", text: "", streaming: true, open: true, t0: now }
@@ -83,7 +95,9 @@ export function reduce(s: ConvoFields, ev: Ev, now = Date.now()): Partial<ConvoF
     case "results": {
       let msgs = s.msgs;
       for (const r of ev.items) {
-        const m = mapTool(msgs, r.id, (t) => ({ ...t, state: r.err ? "err" : "done", result: r.text.slice(0, RESULT_MAX), ms: t.t0 ? now - t.t0 : t.ms, agent: t.agent && (t.agent.status === "running" ? { ...t.agent, status: r.err ? "failed" : "done" } : t.agent) }));
+        // a background agent's tool result only says it was launched: it keeps running until its own end is reported
+        const launched = /^Async agent launched/i.test(r.text.trim());
+        const m = mapTool(msgs, r.id, (t) => ({ ...t, state: r.err ? "err" : "done", result: r.text.slice(0, RESULT_MAX), ms: t.t0 ? now - t.t0 : t.ms, agent: t.agent && launched && !r.err ? { ...t.agent, background: true } : t.agent && (t.agent.status === "running" ? { ...t.agent, status: r.err ? "failed" : "done" } : t.agent) }));
         if (m) msgs = m;
       }
       return { msgs };
@@ -112,7 +126,7 @@ export function reduce(s: ConvoFields, ev: Ev, now = Date.now()): Partial<ConvoF
       const settle = (list: Msg[]): Msg[] => list.filter((m) => !(m.kind === "text" && m.open && !m.text)).map((m) => {
         if (m.kind === "text") return m.streaming || m.open ? { kind: "text", text: m.text } : m;
         if (m.kind === "thinking") return m.streaming || m.open ? { kind: "thinking", text: m.text, ms: m.ms } : m;
-        if (m.kind === "tool") return { ...m, open: false, state: m.state === "run" ? "stopped" : m.state, kids: m.kids && settle(m.kids), agent: m.agent && m.agent.status === "running" ? { ...m.agent, status: "stopped" } : m.agent };
+        if (m.kind === "tool") return { ...m, open: false, state: m.state === "run" ? "stopped" : m.state, kids: m.kids && settle(m.kids), agent: m.agent && m.agent.status === "running" && !m.agent.background ? { ...m.agent, status: "stopped" } : m.agent }; // background agents go on after the turn
         if (m.kind === "perm" && m.state === "pending") return { ...m, state: "denied", note: "expired" };
         if (m.kind === "ask" && m.state === "pending") return { ...m, state: "answered" };
         if (m.kind === "plan" && m.state === "pending") return { ...m, state: "rejected" };
@@ -131,8 +145,8 @@ export function reduce(s: ConvoFields, ev: Ev, now = Date.now()): Partial<ConvoF
     }
     case "perm": {
       const base = { id: ev.requestId };
-      const m: Msg = ev.tool === "AskUserQuestion" ? { kind: "ask", ...base, input: ev.input, questions: ((ev.input.questions as any[]) ?? []).map((q) => ({ question: String(q.question), header: String(q.header ?? ""), options: (q.options ?? []).map((o: any) => ({ label: String(o.label), description: o.description })), multiSelect: !!q.multiSelect })), state: "pending" }
-        : ev.tool === "ExitPlanMode" ? { kind: "plan", ...base, plan: String(ev.input.plan ?? ""), state: "pending" }
+      const m: Msg = ev.tool === "AskUserQuestion" ? { kind: "ask", ...base, toolUseId: ev.toolUseId, input: ev.input, questions: ((ev.input.questions as any[]) ?? []).map((q) => ({ question: String(q.question), header: String(q.header ?? ""), options: (q.options ?? []).map((o: any) => ({ label: String(o.label), description: o.description })), multiSelect: !!q.multiSelect })), state: "pending" }
+        : ev.tool === "ExitPlanMode" ? { kind: "plan", ...base, toolUseId: ev.toolUseId, plan: String(ev.input.plan ?? ""), state: "pending" }
         : { kind: "perm", ...base, tool: ev.tool, input: ev.input, suggestions: ev.suggestions, state: "pending" };
       return { msgs: [...s.msgs, m], status: "waiting" };
     }

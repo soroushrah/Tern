@@ -1,0 +1,693 @@
+//! The Claude sessions of the workspace: a 1:1 port of the session actions in src/lib/store.ts (send, queue, stop,
+//! answer cards, modes, engines, model/effort, restart, fork, rewind, `!` commands, checkpoints, turn end) and of the
+//! event routing (wireClaude / applyEv / cliQueue / onTurnEnd).
+use crate::core::claude::{self, Ev, Msg, Tool, ToolState, Usage, Window5};
+use crate::core::engine::{EngineEv, StartOpts};
+use crate::core::files;
+use crate::core::session::{self, Convo, Status};
+use crate::core::store::{self, Project, Session};
+use crate::ui::shell::Workspace;
+use futures::channel::oneshot;
+use gpui_kit::{Context, Window};
+use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet, VecDeque};
+
+pub const SPLIT_N: [(&str, usize); 5] = [("1", 1), ("2c", 2), ("2r", 2), ("3", 3), ("4", 4)];
+pub fn split_n(s: &str) -> usize { SPLIT_N.iter().find(|x| x.0 == s).map(|x| x.1).unwrap_or(1) }
+pub fn cwd_of(p: &Project, s: Option<&Session>) -> String {
+    s.and_then(|s| s.wt.as_ref().map(|w| w.path.clone()).or_else(|| s.cwd.clone())).unwrap_or_else(|| p.root.clone())
+}
+/// The sessions shown right now, in pane order.
+pub fn pane_ids(p: &Project) -> Vec<String> {
+    let ids: Vec<String> = p.panes.iter().filter(|id| p.sessions.iter().any(|x| &x.id == *id)).cloned().collect();
+    if !ids.is_empty() { return ids.into_iter().take(split_n(&p.split)).collect() }
+    p.active_session.clone().or_else(|| p.sessions.first().map(|s| s.id.clone())).into_iter().collect()
+}
+pub fn is_busy(s: &Session) -> bool { matches!(s.convo.status, Status::Working | Status::Waiting) }
+
+pub const IMPROVE_PROMPT: &str = "Rewrite the draft message below into a clear, correct prompt for you (Claude Code) to act on in this project. Fix grammar and spelling. Make it precise, the way a senior engineer would ask: the goal, the relevant files or context you already know from this session (only if clearly relevant), constraints, and what done looks like. Keep the user's intent, language and every specific (names, paths, numbers, commands). Do not invent requirements and do not answer or do the task. Keep it about as short as the task needs. Reply with ONLY the rewritten prompt text: no preamble, no quotes, no code fences.\n\nDraft:\n";
+pub const SUGGEST_PROMPT: &str = "Predict the user's most likely next message in this conversation, as they would type it. If your last message asked a question with options, answer with the option you would recommend (just its short label, e.g. \"No\" or \"Yes, add it\"). Keep it under 12 words. Reply with only that text, no quotes, no explanation.";
+
+/// suggest.ts recommendedOption: the option Claude marked as recommended, when it ends with a question.
+pub fn recommended_option(text: &str) -> Option<String> {
+    let tail: String = { let c: Vec<char> = text.chars().collect(); c[c.len().saturating_sub(1500)..].iter().collect() };
+    if !tail.contains('?') { return None }
+    let re = regex::Regex::new(r"(?i)^\s*(?:[-*•]|\d+[.)]|\(?[a-z]\))\s+\**([^:—–\n*]{1,60}?)\**\s*(?:\((?:recommended|suggested|default)\)|[:—–-]\s*.*\b(?:recommended|suggested)\b)").unwrap();
+    let strip = regex::Regex::new(r"(?i)\s*\((?:recommended|suggested|default)\)\s*$").unwrap();
+    for line in tail.split('\n') { if let Some(m) = re.captures(line) { return Some(strip.replace(&m[1], "").trim().to_string()) } }
+    None
+}
+pub fn ends_with_question(text: &str) -> bool {
+    let t = text.trim();
+    let last600: String = { let c: Vec<char> = t.chars().collect(); c[c.len().saturating_sub(600)..].iter().collect() };
+    regex::Regex::new(r"\?\s*(\*\*)?\s*$").unwrap().is_match(t)
+        || (regex::Regex::new(r"\?[^?]{0,400}$").unwrap().is_match(&last600) && regex::Regex::new(r"\n\s*(?:[-*•]|\d+[.)])\s+").unwrap().is_match(&last600))
+}
+
+/// Everything about the Claude processes that is not saved: who is live, control requests waiting, the CLI typing queue.
+#[derive(Default)]
+pub struct Live {
+    pub live: HashSet<String>,
+    pub intentional_stop: HashSet<String>,
+    pub touched_at: HashMap<String, u64>,
+    pub pending_before: HashMap<String, String>,
+    pub turn_gen: HashMap<String, u64>,
+    pub ctl_wait: HashMap<String, oneshot::Sender<Result<Value, String>>>,
+    pub helpers: HashSet<String>,
+    pub cli_q: HashMap<String, VecDeque<Ev>>,
+    pub cli_busy: HashSet<String>,
+    pub rate_five: Option<Window5>,
+    pub rate_week: Option<Window5>,
+    pub screens: HashMap<String, vt100::Parser>,
+    pub drafts: HashMap<String, String>,
+    /// CLI engine: lines waiting until the CLI has started (its SessionStart hook), so a first message is never typed too early
+    pub cli_ready: HashSet<String>,
+    pub cli_pending: HashMap<String, Vec<String>>,
+    pub dirty: bool,
+    /// UI tests (no Claude): the lines that would have been written
+    pub test_sent: Vec<String>,
+    /// right-click menu of a session tab: which session, where
+    pub sess_menu: Option<(String, gpui_kit::Point<gpui_kit::Pixels>)>,
+    /// a session tab being renamed in place
+    pub sess_rename: Option<(String, gpui_kit::Entity<gpui_component::input::InputState>)>,
+    pub rename_sub: Option<gpui_kit::Subscription>,
+}
+
+fn rid() -> String { format!("{}{}", store::uid(), store::uid()) }
+fn control(req: Value) -> Value { json!({ "type": "control_request", "request_id": rid(), "request": req }) }
+fn to_blocks(text: &str, images: &[String]) -> Value {
+    if images.is_empty() { return json!(text) }
+    let mut v: Vec<Value> = images.iter().map(|u| {
+        let (mt, data) = u.strip_prefix("data:").and_then(|r| r.split_once(";base64,")).unwrap_or(("image/png", ""));
+        json!({ "type": "image", "source": { "type": "base64", "media_type": mt, "data": data } })
+    }).collect();
+    v.push(json!({ "type": "text", "text": text }));
+    Value::Array(v)
+}
+fn blank(w: &Workspace, title: String) -> Session {
+    let st = &w.saved.settings;
+    Session { id: store::uid(), title, mode: st.claude_mode.clone(), model_pref: Some(st.model.clone()).filter(|m| !m.is_empty()), effort: Some(st.effort.clone()).filter(|e| !e.is_empty()),
+        engine: if st.claude_engine.as_deref() == Some("stream") { None } else { Some("cli".into()) }, convo: Convo::default(), ..Default::default() }
+}
+fn slim(msgs: &[Msg]) -> Vec<Msg> {
+    msgs.iter().map(|m| match m {
+        Msg::Tool(t) => { let mut t = t.clone(); t.input = None; t.t0 = None; t.open = false; t.result = t.result.map(|r| r.chars().take(1500).collect()); let k = slim(&t.kids); t.kids = k[k.len().saturating_sub(30)..].to_vec(); Msg::Tool(t) }
+        Msg::User { text, .. } => Msg::User { text: text.clone(), images: vec![] },
+        Msg::Text { text, .. } => Msg::Text { text: text.clone(), streaming: false, open: false },
+        Msg::Thinking { text, ms, .. } => Msg::Thinking { text: text.chars().take(4000).collect(), streaming: false, open: false, ms: *ms, t0: None },
+        x => x.clone(),
+    }).collect()
+}
+/// What is kept across restarts (store.ts subscribe → localStorage): the last 200 messages, slimmed.
+pub fn slim_saved(s: &store::Saved) -> store::Saved {
+    let mut s = s.clone();
+    for p in &mut s.projects { for x in &mut p.sessions {
+        x.queue.clear(); x.restart = false; x.convo.suggestion = None; x.convo.thinking_tokens = None; x.convo.compacting = false; x.convo.compact_t0 = None; x.convo.retry = None;
+        if matches!(x.convo.status, Status::Working | Status::Waiting) { x.convo.status = Status::Idle; }
+        let n = x.convo.msgs.len(); x.convo.msgs = slim(&x.convo.msgs[n.saturating_sub(200)..]);
+    } }
+    s
+}
+
+impl Workspace {
+    pub fn proj_of(&self, sid: &str) -> Option<&Project> { self.saved.projects.iter().find(|p| p.sessions.iter().any(|x| x.id == sid)) }
+    pub fn sess(&self, sid: &str) -> Option<&Session> { self.saved.projects.iter().flat_map(|p| p.sessions.iter()).find(|s| s.id == sid) }
+    pub fn sess_mut(&mut self, sid: &str) -> Option<&mut Session> { self.chat.dirty = true; self.saved.projects.iter_mut().flat_map(|p| p.sessions.iter_mut()).find(|s| s.id == sid) }
+    pub fn cwd_for(&self, sid: &str) -> String { self.proj_of(sid).map(|p| cwd_of(p, self.sess(sid))).unwrap_or_default() }
+    fn touch(&mut self, sid: &str) { self.chat.touched_at.insert(sid.to_string(), claude::now_ms()); }
+
+    // ---------------------------------------------------------------- sessions and panes
+    pub fn new_session(&mut self, cx: &mut Context<Self>) -> String {
+        let Some(n) = self.project().map(|p| p.sessions.len()) else { return String::new() };
+        let s = blank(self, format!("Session {}", n + 1)); let id = s.id.clone();
+        if let Some(q) = self.project_mut() {
+            let vis = pane_ids(q); let n = split_n(&q.split);
+            let at = vis.iter().position(|x| Some(x) == q.active_session.as_ref()).unwrap_or(0);
+            q.panes = if vis.len() < n { let mut v = vis.clone(); v.push(id.clone()); v } else { vis.iter().enumerate().map(|(i, x)| if i == at { id.clone() } else { x.clone() }).collect() };
+            q.sessions.push(s); q.active_session = Some(id.clone());
+        }
+        self.show_claude = true; self.chat.dirty = true; cx.notify();
+        id
+    }
+    pub fn set_session(&mut self, sid: &str, cx: &mut Context<Self>) {
+        if let Some(q) = self.project_mut() {
+            let vis = pane_ids(q);
+            if !vis.iter().any(|x| x == sid) {
+                let at = vis.iter().position(|x| Some(x) == q.active_session.as_ref()).unwrap_or(0);
+                q.panes = if vis.is_empty() { vec![sid.to_string()] } else { vis.iter().enumerate().map(|(i, x)| if i == at { sid.to_string() } else { x.clone() }).collect() };
+            }
+            q.active_session = Some(sid.to_string());
+        }
+        if let Some(s) = self.sess_mut(sid) { s.unread = false; }
+        cx.notify();
+    }
+    pub fn set_split(&mut self, split: &str, cx: &mut Context<Self>) {
+        let Some(p) = self.project().cloned() else { return };
+        let n = split_n(split);
+        let mut ids: Vec<String> = pane_ids(&p).into_iter().take(n).collect();
+        for x in &p.sessions { if ids.len() < n && !ids.contains(&x.id) { ids.push(x.id.clone()); } }
+        let mut made = vec![];
+        while ids.len() < n { let x = blank(self, format!("Session {}", p.sessions.len() + made.len() + 1)); ids.push(x.id.clone()); made.push(x); }
+        if let Some(q) = self.project_mut() {
+            q.split = split.to_string(); q.sessions.extend(made);
+            if !q.active_session.as_ref().is_some_and(|a| ids.contains(a)) { q.active_session = ids.first().cloned(); }
+            q.panes = ids;
+        }
+        if n > 1 { self.show_claude = true; if self.saved.layout.claude_dock == "side" && !p.tabs.is_empty() && !self.saved.layout.claude_max { self.saved.layout.claude_max = true; } }
+        self.chat.dirty = true; cx.notify();
+    }
+    pub fn swap_panes(&mut self, i: usize, j: usize, cx: &mut Context<Self>) {
+        if let Some(q) = self.project_mut() { let mut ids = pane_ids(q); if i < ids.len() && j < ids.len() && i != j { ids.swap(i, j); q.panes = ids; } }
+        cx.notify();
+    }
+    pub fn close_session(&mut self, sid: &str, cx: &mut Context<Self>) {
+        self.kill(sid);
+        self.panes_ui.remove(sid);
+        if let Some(q) = self.project_mut() {
+            q.sessions.retain(|x| x.id != sid);
+            let n = split_n(&q.split); let mut ids: Vec<String> = pane_ids(q).into_iter().filter(|x| x != sid).collect();
+            for x in &q.sessions { if ids.len() < n && !ids.contains(&x.id) { ids.push(x.id.clone()); } }
+            q.split = if ids.len() >= n { q.split.clone() } else if ids.len() <= 1 { "1".into() } else if ids.len() == 2 { if q.split == "2r" { "2r".into() } else { "2c".into() } } else { "3".into() };
+            if q.active_session.as_deref() == Some(sid) || !q.active_session.as_ref().is_some_and(|a| ids.contains(a)) { q.active_session = ids.first().cloned(); }
+            q.panes = ids;
+        }
+        // the last session closed: the chat goes away (it opens again with a new session)
+        if self.project().is_some_and(|p| p.sessions.is_empty()) { self.show_claude = false; }
+        self.chat.dirty = true; cx.notify();
+    }
+    /// Rename in the tab itself (double-click, or Rename in the tab's menu): Enter or clicking away keeps it, Esc cancels.
+    pub fn start_rename(&mut self, sid: &str, window: &mut Window, cx: &mut Context<Self>) {
+        use gpui_component::input::{InputEvent, InputState}; use gpui_kit::AppContext;
+        let Some(title) = self.sess(sid).map(|s| s.title.clone()) else { return };
+        let inp = cx.new(|cx| { let mut st = InputState::new(window, cx); st.set_value(title, window, cx); st });
+        inp.update(cx, |st, cx| { st.focus(window, cx); st.select_all(window, cx); });
+        let s1 = sid.to_string();
+        self.chat.rename_sub = Some(cx.subscribe(&inp, move |w: &mut Workspace, st, ev: &InputEvent, cx| match ev {
+            InputEvent::PressEnter { .. } | InputEvent::Blur => { let v = st.read(cx).value().to_string(); w.finish_rename(&s1, Some(v), cx); }
+            _ => {}
+        }));
+        self.chat.sess_rename = Some((sid.to_string(), inp)); self.chat.sess_menu = None; cx.notify();
+    }
+    pub fn finish_rename(&mut self, sid: &str, title: Option<String>, cx: &mut Context<Self>) {
+        if self.chat.sess_rename.as_ref().is_none_or(|(s, _)| s != sid) { return }
+        self.chat.sess_rename = None; self.chat.rename_sub = None;
+        if let Some(t) = title { self.rename_session(sid, &t); self.chat.dirty = true; }
+        cx.notify();
+    }
+    pub fn close_other_sessions(&mut self, keep: &str, cx: &mut Context<Self>) {
+        let others: Vec<String> = self.project().map(|p| p.sessions.iter().filter(|x| x.id != keep).map(|x| x.id.clone()).collect()).unwrap_or_default();
+        for o in others { self.close_session(&o, cx); }
+        self.set_session(keep, cx);
+    }
+    pub fn rename_session(&mut self, sid: &str, title: &str) { let t = title.trim(); if !t.is_empty() { if let Some(s) = self.sess_mut(sid) { s.title = t.chars().take(40).collect(); } } }
+    pub fn set_color(&mut self, sid: &str, c: &str) { if let Some(s) = self.sess_mut(sid) { s.color = Some(c.to_string()); } }
+    pub fn unqueue(&mut self, sid: &str, i: usize) { if let Some(s) = self.sess_mut(sid) { if i < s.queue.len() { s.queue.remove(i); } } }
+
+    // ---------------------------------------------------------------- processes
+    pub fn kill(&mut self, sid: &str) {
+        self.chat.cli_ready.remove(sid); self.chat.cli_pending.remove(sid);
+        if self.chat.live.remove(sid) { self.chat.intentional_stop.insert(sid.to_string()); self.engines.stop(sid); }
+        self.chat.screens.remove(sid);
+    }
+    pub fn ensure_live(&mut self, sid: &str) -> Result<(), String> {
+        if self.chat.live.contains(sid) && self.engines.alive(sid) { return Ok(()) }
+        let p = self.proj_of(sid).ok_or("session not found")?; let s = self.sess(sid).ok_or("session not found")?;
+        let st = &self.saved.settings;
+        let o = StartOpts { cwd: cwd_of(p, Some(s)), resume: s.convo.cli_id.clone(), mode: s.mode.clone(), model: s.model_pref.clone(), effort: s.effort.clone(), fork: s.fork,
+            suggest: st.suggest_prompts, add_dirs: s.add_dirs.clone(), chrome: st.chrome, engine_cli: s.engine.as_deref() == Some("cli"), tap: st.cli_live != Some(false) };
+        let cli = o.engine_cli;
+        self.engines.start(sid, o, self.tx.clone())?;
+        self.chat.live.insert(sid.to_string());
+        if cli { self.chat.cli_ready.remove(sid); } else { self.chat.cli_ready.insert(sid.to_string()); }
+        if let Some(s) = self.sess_mut(sid) { s.fork = false; s.convo.last_total = 0.0; s.restart = false; }
+        Ok(())
+    }
+    /// Start Claude ahead of the first message (on focus), so MCP servers are connected by the time you send.
+    pub fn warm(&mut self, sid: &str) { if !self.chat.live.contains(sid) { self.touch(sid); let _ = self.ensure_live(sid); } }
+    pub fn write_line(&mut self, sid: &str, v: &Value) -> Result<(), String> {
+        self.touch(sid);
+        if std::env::var("TERN_NO_ENGINE").is_ok() { self.chat.test_sent.push(v.to_string()); return Ok(()) }
+        self.ensure_live(sid)?;
+        let line = v.to_string();
+        if !self.chat.cli_ready.contains(sid) { self.chat.cli_pending.entry(sid.to_string()).or_default().push(line); return Ok(()) }
+        if self.engines.write(sid, &line).is_err() { self.chat.live.remove(sid); self.ensure_live(sid)?; self.engines.write(sid, &line)?; }
+        Ok(())
+    }
+    /// A control request on the session's channel; CLI sessions ask a hidden Stream helper for usage, models and side questions.
+    pub fn ctl(&mut self, sid: &str, subtype: &str, extra: Value) -> oneshot::Receiver<Result<Value, String>> {
+        let (tx, rx) = oneshot::channel();
+        let via_helper = self.sess(sid).is_some_and(|s| s.engine.as_deref() == Some("cli")) && ["get_usage", "list_models", "side_question"].contains(&subtype);
+        let target = if via_helper { format!("{sid}~helper") } else { sid.to_string() };
+        let started = if via_helper {
+            if !self.engines.alive(&target) {
+                let Some(p) = self.proj_of(sid) else { let _ = tx.send(Err("session not found".into())); return rx };
+                let s = self.sess(sid); let o = StartOpts { cwd: cwd_of(p, s), resume: None, mode: "default".into(), model: s.and_then(|s| s.model_pref.clone()), effort: None, fork: false, suggest: false, add_dirs: vec![], chrome: false, engine_cli: false, tap: false };
+                self.engines.start(&target, o, self.tx.clone()).map(|_| { self.chat.helpers.insert(target.clone()); })
+            } else { Ok(()) }
+        } else { self.ensure_live(sid) };
+        if let Err(e) = started { let _ = tx.send(Err(e)); return rx }
+        self.touch(&target);
+        let id = rid();
+        let mut req = json!({ "subtype": subtype }); if let (Some(o), Some(e)) = (req.as_object_mut(), extra.as_object()) { for (k, v) in e { o.insert(k.clone(), v.clone()); } }
+        match self.engines.write(&target, &json!({ "type": "control_request", "request_id": id, "request": req }).to_string()) {
+            Ok(()) => { self.chat.ctl_wait.insert(id, tx); }
+            Err(e) => { let _ = tx.send(Err(e)); }
+        }
+        rx
+    }
+
+    // ---------------------------------------------------------------- talking to Claude
+    pub fn send(&mut self, text: String, sid: Option<String>, images: Vec<String>, cx: &mut Context<Self>) {
+        if text.trim().is_empty() && images.is_empty() { return }
+        let sid = match sid.or_else(|| self.project().and_then(|p| p.active_session.clone())) { Some(s) => s, None => self.new_session(cx) };
+        let Some(s) = self.sess(&sid) else { return };
+        let busy = is_busy(s); let cli = s.engine.as_deref() == Some("cli");
+        if busy && cli { // the CLI queues it itself (and may take it into the turn that is running)
+            if let Some(s) = self.sess_mut(&sid) { s.convo.msgs.push(Msg::User { text: text.clone(), images: images.clone() }); }
+            let line = json!({ "type": "user", "message": { "role": "user", "content": to_blocks(&text, &images) } });
+            if let Err(e) = self.write_line(&sid, &line) { self.flash(&e.chars().take(120).collect::<String>(), cx); }
+            cx.notify(); return;
+        }
+        if busy { if let Some(s) = self.sess_mut(&sid) { s.queue.push(text); } cx.notify(); return; }
+        *self.chat.turn_gen.entry(sid.clone()).or_insert(0) += 1;
+        if self.saved.settings.auto_save { self.flush_saves(cx); }
+        let cwd = self.cwd_for(&sid);
+        if let Some(s) = self.sess_mut(&sid) {
+            s.convo.status = Status::Working; s.convo.suggestion = None;
+            if s.convo.msgs.is_empty() && s.wt.is_none() { s.title = text.chars().take(32).collect(); }
+            s.convo.msgs.push(Msg::User { text: text.clone(), images: images.clone() });
+            // /compact: say so at once (Claude Code reports the compaction only once it has begun)
+            if text.trim() == "/compact" || text.trim().starts_with("/compact ") { s.convo.compacting = true; s.convo.compact_t0 = Some(claude::now_ms()); }
+        }
+        cx.notify();
+        let label = format!("before: {}", text.chars().take(50).collect::<String>());
+        cx.spawn(async move |w, cx| {
+            let before = cx.background_executor().spawn(async move { files::agents::checkpoint_create(cwd, label) }).await;
+            let _ = w.update(cx, |w, cx| {
+                if let Some(b) = before { w.chat.pending_before.insert(sid.clone(), b); }
+                let line = json!({ "type": "user", "message": { "role": "user", "content": to_blocks(&text, &images) } });
+                if let Err(e) = w.write_line(&sid, &line) { if let Some(s) = w.sess_mut(&sid) { s.convo.status = Status::Error; s.convo.msgs.push(Msg::Error { text: e }); } }
+                cx.notify();
+            });
+        }).detach();
+    }
+    /// Interrupt like Esc in the CLI: Claude stops, the session stays warm. If it does not answer, the process is ended.
+    pub fn stop(&mut self, sid: &str, cx: &mut Context<Self>) {
+        if !self.chat.live.contains(sid) { if let Some(s) = self.sess_mut(sid) { s.convo.status = Status::Idle; } cx.notify(); return }
+        let _ = self.engines.write(sid, &control(json!({ "subtype": "interrupt" })).to_string());
+        fn walk(l: &[Msg], out: &mut Vec<String>) { for m in l { if let Msg::Tool(t) = m { if let Some(a) = &t.agent { if a.status == claude::AgentStatus::Running { if let Some(id) = &a.task_id { out.push(id.clone()); } } } walk(&t.kids, out); } } }
+        let (ids, cli) = { let s = self.sess(sid); let mut v = vec![]; if let Some(s) = s { walk(&s.convo.msgs, &mut v); v.extend(s.convo.tasks.iter().map(|t| t.id.clone())); } (v, s.is_some_and(|s| s.engine.as_deref() == Some("cli"))) };
+        if !cli { for tid in ids.into_iter().collect::<HashSet<_>>() { let _ = self.engines.write(sid, &control(json!({ "subtype": "stop_task", "task_id": tid })).to_string()); } }
+        let generation = *self.chat.turn_gen.get(sid).unwrap_or(&0); let sid = sid.to_string();
+        cx.spawn(async move |w, cx| {
+            cx.background_executor().timer(std::time::Duration::from_millis(3000)).await;
+            let _ = w.update(cx, |w, cx| {
+                let still = w.sess(&sid).is_some_and(is_busy) && *w.chat.turn_gen.get(&sid).unwrap_or(&0) == generation;
+                if still {
+                    w.kill(&sid);
+                    if let Some(s) = w.sess_mut(&sid) { let lt = s.convo.last_total; session::reduce(&mut s.convo, Ev::Result { error: false, interrupted: true, text: String::new(), cost: lt, ms: 0, turns: 0, usage: Usage::default(), windows: HashMap::new(), denials: vec![], model: None }, claude::now_ms()); s.convo.last_total = 0.0; }
+                    cx.notify();
+                }
+            });
+        }).detach();
+    }
+    /// Answer a permission request / question / plan that Claude is waiting on.
+    pub fn answer_card(&mut self, sid: &str, id: &str, decision: Option<&str>, note: Option<String>, answers: Option<HashMap<String, String>>, cx: &mut Context<Self>) {
+        let Some(card) = self.sess(sid).and_then(|s| s.convo.msgs.iter().find(|m| matches!(m, Msg::Perm { id: i, .. } | Msg::Ask { id: i, .. } | Msg::Plan { id: i, .. } if i == id)).cloned()) else { return };
+        let ok = decision != Some("deny");
+        let (response, new_mode) = match &card {
+            Msg::Ask { input, .. } => { let mut inp = input.clone(); if let Some(o) = inp.as_object_mut() { o.insert("answers".into(), json!(answers.clone().unwrap_or_default())); } (json!({ "behavior": "allow", "updatedInput": inp }), None) }
+            Msg::Plan { plan, .. } => if ok {
+                let mut r = json!({ "behavior": "allow", "updatedInput": { "plan": plan } });
+                if decision == Some("allowAlways") { r["updatedPermissions"] = json!([{ "type": "setMode", "mode": "acceptEdits", "destination": "session" }]); }
+                (r, Some(if decision == Some("allowAlways") { "acceptEdits" } else { "manual" }))
+            } else { (json!({ "behavior": "deny", "message": note.clone().filter(|n| !n.is_empty()).unwrap_or("Keep planning.".into()) }), None) },
+            Msg::Perm { input, suggestions, .. } => if ok {
+                let mut r = json!({ "behavior": "allow", "updatedInput": input });
+                if decision == Some("allowAlways") && !suggestions.is_empty() { r["updatedPermissions"] = json!(suggestions); }
+                (r, None)
+            } else { (json!({ "behavior": "deny", "message": note.clone().unwrap_or("The user denied this action in Tern.".into()) }), None) },
+            _ => return,
+        };
+        if let Err(e) = self.write_line(sid, &json!({ "type": "control_response", "response": { "subtype": "success", "request_id": id, "response": response } })) { self.flash(&e.chars().take(120).collect::<String>(), cx); return }
+        let always = decision == Some("allowAlways");
+        if let Some(s) = self.sess_mut(sid) {
+            if let Some(m) = new_mode { s.mode = m.to_string(); }
+            for m in s.convo.msgs.iter_mut() { match m {
+                Msg::Ask { id: i, state, answers: a, .. } if i == id => { *state = claude::AskState::Answered; *a = Some(answers.clone().unwrap_or_default()); }
+                Msg::Plan { id: i, state, feedback, .. } if i == id => { *state = if ok { claude::PlanState::Approved } else { claude::PlanState::Rejected }; *feedback = note.clone(); }
+                Msg::Perm { id: i, state, note: n, .. } if i == id => { *state = if ok { claude::PermState::Allowed } else { claude::PermState::Denied }; *n = if always { Some("always".into()) } else { note.clone() }; }
+                _ => {}
+            } }
+            let pending = s.convo.msgs.iter().any(|m| matches!(m, Msg::Perm { state: claude::PermState::Pending, .. } | Msg::Ask { state: claude::AskState::Pending, .. } | Msg::Plan { state: claude::PlanState::Pending, .. }));
+            s.convo.status = if pending { Status::Waiting } else { Status::Working };
+        }
+        cx.notify();
+    }
+    pub fn set_mode(&mut self, sid: &str, mode: &str, cx: &mut Context<Self>) {
+        let Some(s) = self.sess(sid) else { return };
+        let cli = s.engine.as_deref() == Some("cli"); let live = self.chat.live.contains(sid);
+        if cli && live && is_busy(s) { // the CLI keeps its mode until the turn ends; the chip shows both
+            let cur = s.mode.clone();
+            if let Some(s) = self.sess_mut(sid) { s.pending_mode = (mode != cur).then(|| mode.to_string()); s.restart = mode != cur; }
+            cx.notify(); return;
+        }
+        if let Some(s) = self.sess_mut(sid) { s.mode = mode.to_string(); s.pending_mode = None; }
+        cx.notify();
+        if cli { // the CLI starts again in that mode (same conversation); a quick series of clicks restarts it once
+            let generation = { let g = self.mode_gen.entry(sid.to_string()).or_insert(0); *g += 1; *g }; let sid = sid.to_string();
+            cx.spawn(async move |w, cx| {
+                cx.background_executor().timer(std::time::Duration::from_millis(900)).await;
+                let _ = w.update(cx, |w, cx| {
+                    if w.mode_gen.get(&sid) != Some(&generation) || !w.chat.live.contains(&sid) { return }
+                    if w.sess(&sid).is_some_and(is_busy) { if let Some(s) = w.sess_mut(&sid) { s.restart = true; } } else { w.restart_session(&sid, cx); }
+                });
+            }).detach();
+            return;
+        }
+        if live { let _ = self.write_line(sid, &control(json!({ "subtype": "set_permission_mode", "mode": mode }))); }
+    }
+    pub fn set_engine(&mut self, sid: &str, engine: &str, cx: &mut Context<Self>) {
+        let Some(s) = self.sess(sid) else { return };
+        if is_busy(s) { self.flash("Wait until Claude has finished, then switch", cx); return }
+        if let Some(s) = self.sess_mut(sid) { s.engine = (engine == "cli").then(|| "cli".to_string()); s.cli_term = None; }
+        self.kill(sid);
+        self.flash(if engine == "cli" { "CLI engine: the real interactive claude runs behind this chat" } else { "Stream engine (claude -p)" }, cx);
+    }
+    pub fn show_cli_term(&mut self, sid: &str, on: bool, cx: &mut Context<Self>) { if std::env::var("TERN_DEBUG").is_ok() { eprintln!("show_cli_term {sid} {on}"); } if let Some(s) = self.sess_mut(sid) { s.cli_term = on.then(|| "manual".to_string()); } cx.notify(); }
+    pub fn set_model(&mut self, sid: &str, alias: &str, cx: &mut Context<Self>) {
+        if let Some(s) = self.sess_mut(sid) { s.model_pref = Some(alias.to_string()).filter(|a| !a.is_empty()); }
+        if self.sess(sid).is_some_and(|s| s.engine.as_deref() == Some("cli")) { if self.chat.live.contains(sid) { self.restart_session(sid, cx); } return }
+        if self.chat.live.contains(sid) && !alias.is_empty() { let _ = self.write_line(sid, &control(json!({ "subtype": "set_model", "model": alias }))); }
+    }
+    pub fn set_effort(&mut self, sid: &str, effort: &str, cx: &mut Context<Self>) {
+        let live = self.chat.live.contains(sid); let busy = self.sess(sid).is_some_and(is_busy);
+        if let Some(s) = self.sess_mut(sid) { s.effort = Some(effort.to_string()).filter(|e| !e.is_empty()); s.restart = live; }
+        if live && !busy { self.kill(sid); if let Some(s) = self.sess_mut(sid) { s.restart = false; } }
+        else if live { self.flash("Effort applies from the next message", cx); }
+    }
+    /// Stop the process and start it again with the same conversation (--resume): tools, MCP servers, plugins, settings reload.
+    pub fn restart_session(&mut self, sid: &str, cx: &mut Context<Self>) {
+        self.kill(sid);
+        if let Some(s) = self.sess_mut(sid) { s.restart = false; s.convo.status = Status::Idle; }
+        let sid = sid.to_string();
+        cx.spawn(async move |w, cx| {
+            cx.background_executor().timer(std::time::Duration::from_millis(400)).await;
+            let _ = w.update(cx, |w, cx| match w.ensure_live(&sid) {
+                Ok(()) => w.flash("Claude restarted — same conversation, tools and settings reloaded", cx),
+                Err(e) => w.flash(&format!("Restart failed: {}", e.chars().take(80).collect::<String>()), cx),
+            });
+        }).detach();
+        cx.notify();
+    }
+    pub fn background_tool(&mut self, sid: &str, tool_use_id: &str, cx: &mut Context<Self>) {
+        if self.sess(sid).is_some_and(|s| s.engine.as_deref() == Some("cli")) { let _ = self.engines.keys(sid, "\x02"); self.flash("Sent Ctrl+B to the CLI (run in the background)", cx); return }
+        let rx = self.ctl(sid, "background_tasks", json!({ "tool_use_id": tool_use_id }));
+        cx.spawn(async move |w, cx| { let r = rx.await; let _ = w.update(cx, |w, cx| match r { Ok(Ok(v)) => w.flash(if v["backgrounded"].as_bool() == Some(true) { "Running in the background" } else { "That command is not running any more" }, cx), Ok(Err(e)) => w.flash(&e, cx), _ => {} }); }).detach();
+    }
+    pub fn stop_task(&mut self, sid: &str, task_id: &str, cx: &mut Context<Self>) {
+        let rx = self.ctl(sid, "stop_task", json!({ "task_id": task_id }));
+        cx.spawn(async move |w, cx| { if let Ok(Err(e)) = rx.await { let _ = w.update(cx, |w, cx| w.flash(&e, cx)); } }).detach();
+    }
+    /// Ctrl+X Ctrl+S: interrupt and send this message now instead of queueing it.
+    pub fn send_now(&mut self, sid: &str, text: String, cx: &mut Context<Self>) {
+        if !self.sess(sid).is_some_and(is_busy) { self.send(text, Some(sid.to_string()), vec![], cx); return }
+        self.stop(sid, cx); let sid = sid.to_string();
+        cx.spawn(async move |w, cx| {
+            for _ in 0..50 { cx.background_executor().timer(std::time::Duration::from_millis(100)).await; if w.read_with(cx, |w, _| !w.sess(&sid).is_some_and(is_busy)).unwrap_or(true) { break } }
+            let _ = w.update(cx, |w, cx| w.send(text, Some(sid), vec![], cx));
+        }).detach();
+    }
+    /// `!command`: run it in the session's folder and show the output as a tool card (Claude is not involved).
+    pub fn run_shell_in_chat(&mut self, sid: &str, cmd: String, cx: &mut Context<Self>) {
+        let id = format!("sh-{}", store::uid()); let cwd = self.cwd_for(sid);
+        let card = |st: ToolState, result: Option<String>| Msg::Tool(Box::new(Tool { raw: None, id: id.clone(), name: "Bash".into(), summary: format!("!{cmd}"), input: Some(json!({ "command": cmd })), diff: None, state: st, result, t0: Some(claude::now_ms()), ms: None, open: false, agent: None, kids: vec![] }));
+        if let Some(s) = self.sess_mut(sid) { s.convo.msgs.push(Msg::User { text: format!("!{cmd}"), images: vec![] }); s.convo.msgs.push(card(ToolState::Run, None)); }
+        cx.notify();
+        let (sid, c2) = (sid.to_string(), cmd.clone());
+        cx.spawn(async move |w, cx| {
+            let out = cx.background_executor().spawn(async move { files::shell_exec(&cwd, &c2).unwrap_or_else(|e| format!("Error: {e}")) }).await;
+            let _ = w.update(cx, |w, cx| { if let Some(s) = w.sess_mut(&sid) { for m in s.convo.msgs.iter_mut() { if let Msg::Tool(t) = m { if t.id == id { t.state = ToolState::Done; t.result = Some(if out.trim().is_empty() { "(no output)".into() } else { out.trim().to_string() }); } } } } cx.notify(); });
+        }).detach();
+    }
+    /// Branch the conversation (claude --fork-session): a new session continuing from this one's history.
+    pub fn fork_session(&mut self, sid: &str, cx: &mut Context<Self>) {
+        let Some(s) = self.sess(sid).cloned() else { return };
+        if s.convo.cli_id.is_none() { self.flash("Nothing to fork yet", cx); return }
+        let mut f = blank(self, format!("↳ {}", s.title).chars().take(32).collect());
+        let msgs: Vec<Msg> = s.convo.msgs.iter().filter(|m| !matches!(m, Msg::Checkpoint { .. })).cloned().collect();
+        f.convo.msgs = msgs[msgs.len().saturating_sub(200)..].to_vec(); f.convo.cli_id = s.convo.cli_id.clone(); f.fork = true; f.mode = s.mode.clone(); f.model_pref = s.model_pref.clone();
+        f.effort = s.effort.clone(); f.cwd = s.cwd.clone(); f.wt = s.wt.clone(); f.convo.usage = s.convo.usage; f.convo.ctx = s.convo.ctx; f.convo.window = s.convo.window; f.convo.info = s.convo.info.clone(); f.engine = s.engine.clone();
+        let id = f.id.clone();
+        if let Some(p) = self.saved.projects.iter_mut().find(|p| p.sessions.iter().any(|x| x.id == sid)) { p.sessions.push(f); }
+        self.set_session(&id, cx); self.show_claude = true;
+    }
+    pub fn resume_session(&mut self, cli_id: &str, title: &str, msgs: Vec<Msg>, cwd: &str, cx: &mut Context<Self>) {
+        if let Some(open) = self.project().and_then(|p| p.sessions.iter().find(|x| x.convo.cli_id.as_deref() == Some(cli_id)).map(|x| x.id.clone())) { self.set_session(&open, cx); return }
+        let root = self.project().map(|p| p.root.clone()).unwrap_or_default();
+        let mut s = blank(self, title.chars().take(32).collect()); s.convo.msgs = msgs; s.convo.cli_id = Some(cli_id.to_string());
+        let c = cwd.trim_end_matches('/'); s.cwd = (c != root && !c.is_empty()).then(|| c.to_string());
+        let id = s.id.clone();
+        if let Some(p) = self.project_mut() { p.sessions.push(s); }
+        self.set_session(&id, cx); self.show_claude = true;
+    }
+    /// Go back to just before one of your messages (and optionally put the files back as they were then).
+    pub fn rewind_session(&mut self, sid: &str, idx: usize, with_files: bool, cx: &mut Context<Self>) {
+        let Some(s) = self.sess(sid).cloned() else { return };
+        let Some(Msg::User { text: target, .. }) = s.convo.msgs.get(idx).cloned() else { return };
+        let keep = s.convo.msgs[..idx].iter().filter(|m| matches!(m, Msg::User { text, .. } if !text.starts_with('!'))).count();
+        if with_files {
+            let cps: Vec<usize> = s.convo.msgs.iter().enumerate().filter(|(i, m)| *i > idx && matches!(m, Msg::Checkpoint { restored: false, .. })).map(|(i, _)| i).rev().collect();
+            for i in cps { self.restore_checkpoint(sid, i, cx); }
+        }
+        let mut cli = s.convo.cli_id.clone();
+        if let Some(id) = &s.convo.cli_id { match files::rewind(&self.cwd_for(sid), id, keep) { Ok(n) => cli = Some(n), Err(e) => { self.flash(&format!("Could not rewind: {}", e.chars().take(80).collect::<String>()), cx); return } } }
+        self.kill(sid);
+        if let Some(x) = self.sess_mut(sid) { x.convo.cli_id = cli; x.convo.msgs.truncate(idx); x.convo.status = Status::Idle; x.queue.clear(); x.convo.todos = None; x.convo.last_total = 0.0; x.fork = false; }
+        self.set_draft(sid, target, cx);
+        self.flash(if with_files { "Rewound conversation and files" } else { "Rewound conversation" }, cx);
+    }
+    pub fn restore_checkpoint(&mut self, sid: &str, idx: usize, cx: &mut Context<Self>) {
+        let cwd = self.cwd_for(sid);
+        let Some(Msg::Checkpoint { before, restored, safety, .. }) = self.sess(sid).and_then(|s| s.convo.msgs.get(idx).cloned()) else { return };
+        let r = if restored { files::agents::checkpoint_restore(cwd, safety.unwrap_or_default()) } else { files::agents::checkpoint_restore(cwd, before) };
+        match r {
+            Ok(sf) => {
+                if let Some(s) = self.sess_mut(sid) { if let Some(Msg::Checkpoint { restored: r, safety: s2, .. }) = s.convo.msgs.get_mut(idx) { *r = !restored; *s2 = if restored { None } else { Some(sf) }; } }
+                self.reload_clean(cx); self.refresh_git();
+                self.flash(if restored { "Restore undone" } else { "Files restored to before this turn" }, cx);
+            }
+            Err(e) => self.flash(&e.chars().take(160).collect::<String>(), cx),
+        }
+    }
+    pub fn new_worktree_session(&mut self, cx: &mut Context<Self>) {
+        let Some(p) = self.project().cloned() else { return };
+        match files::agents::wt_create(p.root.clone(), format!("session {}", p.sessions.len() + 1)) {
+            Ok(w) => { let id = self.new_session(cx); if let Some(s) = self.sess_mut(&id) { s.title = w.branch.trim_start_matches("tern/").chars().take(24).collect(); s.wt = Some(store::Worktree { path: w.path, branch: w.branch, base: w.base, base_sha: w.base_sha, merged: false }); } }
+            Err(e) => self.flash(&e.trim_start_matches("fatal: ").chars().take(160).collect::<String>(), cx),
+        }
+    }
+    pub fn wt_merge(&mut self, sid: &str, cx: &mut Context<Self>) {
+        let Some((root, s)) = self.proj_of(sid).map(|p| p.root.clone()).zip(self.sess(sid).cloned()) else { return };
+        let Some(wt) = s.wt.clone() else { return };
+        match files::agents::wt_merge(root, wt.path, wt.branch, format!("Tern: {}", s.title)) {
+            Ok(_) => { if let Some(x) = self.sess_mut(sid) { if let Some(w) = x.wt.as_mut() { w.merged = true; } } self.flash(&format!("Merged into {}", wt.base), cx); self.reload_clean(cx); self.refresh_git(); }
+            Err(e) => self.flash(&e.chars().take(200).collect::<String>(), cx),
+        }
+    }
+    pub fn wt_discard(&mut self, sid: &str, cx: &mut Context<Self>) {
+        let Some((root, wt)) = self.proj_of(sid).map(|p| p.root.clone()).zip(self.sess(sid).and_then(|s| s.wt.clone())) else { return };
+        let _ = files::agents::wt_remove(root, wt.path, wt.branch);
+        self.close_session(sid, cx); self.flash("Worktree discarded", cx);
+    }
+    pub fn set_session_cwd(&mut self, sid: &str, cwd: Option<String>, cx: &mut Context<Self>) {
+        let Some(root) = self.proj_of(sid).map(|p| p.root.clone()) else { return };
+        let Some(s) = self.sess(sid) else { return }; if s.wt.is_some() { return }
+        let next = cwd.map(|c| c.trim_end_matches('/').to_string()).filter(|c| c != &root);
+        if next == s.cwd { return }
+        let label = next.clone().unwrap_or(root.clone());
+        if let Some(s) = self.sess_mut(sid) { if s.convo.cli_id.is_some() { s.convo.msgs.push(Msg::Text { text: format!("Working folder is now **{label}** — this starts a new Claude conversation there."), streaming: false, open: false }); } s.cwd = next; s.convo.cli_id = None; }
+        self.flash(&format!("Claude now works in {}", label.rsplit('/').next().unwrap_or("")), cx);
+    }
+    pub fn add_dir(&mut self, sid: &str, dir: &str, cx: &mut Context<Self>) {
+        if let Some(s) = self.sess_mut(sid) { if !s.add_dirs.iter().any(|d| d == dir) { s.add_dirs.push(dir.to_string()); } }
+        self.restart_session(sid, cx);
+    }
+    pub fn set_draft(&mut self, sid: &str, text: String, cx: &mut Context<Self>) {
+        self.chat.drafts.insert(sid.to_string(), text.clone());
+        if let Some(ui) = self.panes_ui.get(sid) { ui.pending_text.replace(Some(text)); }
+        cx.notify();
+    }
+
+    // ---------------------------------------------------------------- events from Claude
+    pub fn on_engine(&mut self, id: String, ev: EngineEv, window: &mut Window, cx: &mut Context<Self>) {
+        if std::env::var("TERN_DEBUG").is_ok() { match &ev { EngineEv::Line(l) => eprintln!("[{id}] line {}", l.chars().take(300).collect::<String>()), EngineEv::Stderr(e) => eprintln!("[{id}] stderr {e}"), EngineEv::Exited(c) => eprintln!("[{id}] exit {c}"), EngineEv::Screen(b) => eprintln!("[{id}] screen {} bytes", b.len()) } }
+        let line = match ev {
+            EngineEv::Screen(b) => { let p = self.chat.screens.entry(id.clone()).or_insert_with(|| vt100::Parser::new(40, 120, 2000)); p.process(&b); if std::env::var("TERN_DEBUG").is_ok() { let _ = std::fs::write("/tmp/tern-native-screen.txt", p.screen().contents()); } cx.notify(); return }
+            EngineEv::Line(l) => l,
+            EngineEv::Stderr(e) => {
+                if id.ends_with("~helper") { return }
+                let t = e.trim(); if !t.is_empty() { let t: String = t.chars().take(400).collect(); if let Some(s) = self.sess_mut(&id) { s.convo.msgs.push(Msg::Error { text: t }); } }
+                cx.notify(); return
+            }
+            EngineEv::Exited(_) => {
+                if id.ends_with("~helper") { self.chat.helpers.remove(&id); return }
+                self.chat.live.remove(&id);
+                let planned = self.chat.intentional_stop.remove(&id);
+                if let Some(s) = self.sess_mut(&id) {
+                    s.convo.last_total = 0.0;
+                    if is_busy(s) && !planned { s.convo.status = Status::Error; s.convo.msgs.push(Msg::Error { text: "Claude stopped unexpectedly. Send another message to resume the conversation.".into() }); }
+                }
+                cx.notify(); return
+            }
+        };
+        if line.contains("\"control_response\"") {
+            if let Ok(j) = serde_json::from_str::<Value>(&line) {
+                let rid = j["response"]["request_id"].as_str().unwrap_or("").to_string();
+                if let Some(w) = self.chat.ctl_wait.remove(&rid) {
+                    let _ = w.send(if j["response"]["subtype"] == "success" { Ok(j["response"]["response"].clone()) } else { Err(j["response"]["error"].as_str().unwrap_or("failed").to_string()) });
+                    return
+                }
+            }
+        }
+        if id.ends_with("~helper") { return }
+        if self.proj_of(&id).is_none() { return }
+        if !self.chat.cli_ready.contains(&id) && line.contains("\"subtype\":\"init\"") { // the CLI is up: send what waited
+            self.chat.cli_ready.insert(id.clone());
+            for l in self.chat.cli_pending.remove(&id).unwrap_or_default() { let _ = self.engines.write(&id, &l); }
+        }
+        self.touch(&id);
+        let cwd = self.cwd_for(&id); let cli = self.sess(&id).is_some_and(|s| s.engine.as_deref() == Some("cli"));
+        for ev in claude::parse(&line, &cwd) { if cli { self.cli_queue(&id, ev, cx); } else { self.apply_ev(&id, ev, window, cx); } }
+        cx.notify();
+    }
+    fn is_dup_text(&self, id: &str, ev: &Ev) -> bool {
+        let Ev::Blocks { blocks, parent: None, .. } = ev else { return false };
+        let [Msg::Text { text, .. }] = blocks.as_slice() else { return false };
+        let Some(s) = self.sess(id) else { return false };
+        if s.convo.msgs.iter().any(|m| matches!(m, Msg::Text { open: true, .. })) { return false }
+        let last_user = s.convo.msgs.iter().rposition(|m| matches!(m, Msg::User { .. })).map(|i| i + 1).unwrap_or(0);
+        s.convo.msgs[last_user..].iter().any(|m| matches!(m, Msg::Text { text: t, .. } if t.trim() == text.trim()))
+    }
+    /// CLI engine: a paragraph the CLI logged whole is written out quickly (like streaming), keeping later events in order.
+    fn cli_queue(&mut self, id: &str, ev: Ev, cx: &mut Context<Self>) {
+        self.chat.cli_q.entry(id.to_string()).or_default().push_back(ev);
+        if !self.chat.cli_busy.insert(id.to_string()) { return }
+        let id = id.to_string();
+        cx.spawn(async move |w, cx| {
+            loop {
+                let next = w.update(cx, |w, _| w.chat.cli_q.get_mut(&id).and_then(|q| q.pop_front())).ok().flatten();
+                let Some(next) = next else { break };
+                if w.read_with(cx, |w, _| w.is_dup_text(&id, &next)).unwrap_or(false) { continue }
+                let text = match &next { Ev::Blocks { blocks, parent: None, streamed: false, .. } if blocks.len() == 1 => if let Msg::Text { text, .. } = &blocks[0] { text.clone() } else { String::new() }, _ => String::new() };
+                if !text.is_empty() {
+                    let _ = w.update(cx, |w, cx| { if let Some(s) = w.sess_mut(&id) { session::reduce(&mut s.convo, Ev::Start { block: claude::Block::Text, id: None, name: None }, claude::now_ms()); } cx.notify(); });
+                    let chars: Vec<char> = text.chars().collect();
+                    let total = (chars.len() * 3).clamp(120, 900); let steps = (total / 16).max(1); let size = chars.len().div_ceil(steps).max(1);
+                    for chunk in chars.chunks(size) {
+                        let piece: String = chunk.iter().collect();
+                        let _ = w.update(cx, |w, cx| { if let Some(s) = w.sess_mut(&id) { session::reduce(&mut s.convo, Ev::Delta { block: claude::Block::Text, text: piece }, claude::now_ms()); } cx.notify(); });
+                        cx.background_executor().timer(std::time::Duration::from_millis(16)).await;
+                    }
+                    let _ = w.update(cx, |w, _| { if let Some(s) = w.sess_mut(&id) { session::reduce(&mut s.convo, Ev::Stop, claude::now_ms()); } });
+                }
+                let _ = w.update_in(cx, |w, window, cx| { w.apply_ev(&id, next, window, cx); cx.notify(); });
+            }
+            let _ = w.update(cx, |w, _| { w.chat.cli_busy.remove(&id); });
+        }).detach();
+    }
+    /// One event into the session, and what follows from it: files touched, notifications, end of turn.
+    pub fn apply_ev(&mut self, id: &str, ev: Ev, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.sess(id).is_some_and(|s| s.engine.as_deref() == Some("cli")) && self.is_dup_text(id, &ev) { return }
+        if let Ev::Rate { five, week } = &ev { if five.is_some() { self.chat.rate_five = five.clone(); } if week.is_some() { self.chat.rate_week = week.clone(); } return }
+        let name = self.proj_of(id).map(|p| p.name.clone()).unwrap_or_default();
+        let wt = self.sess(id).is_some_and(|s| s.wt.is_some());
+        let focused = cx.windows().iter().any(|_| self.window_active);
+        let mut after: Option<bool> = None;
+        match &ev {
+            Ev::Blocks { touched, .. } if !touched.is_empty() && !wt => {
+                if let Some(p) = self.proj_of(id).map(|p| p.id.clone()) { if let Some(pm) = self.saved.projects.iter_mut().find(|x| x.id == p) { for t in touched { if !pm.touched.contains(t) { pm.touched.push(t.clone()); } } } }
+                self.reload_clean(cx); self.refresh_git();
+            }
+            Ev::Tern { what, mode, text } => match what.as_str() {
+                "mode" => if let Some(m) = mode { let m = m.clone(); if let Some(s) = self.sess_mut(id) { s.mode = m; } },
+                "terminal_done" => if let Some(s) = self.sess_mut(id) { s.cli_wait = None; if s.cli_term.as_deref() == Some("auto") { s.cli_term = None; } },
+                "cli_waiting" => { let t = text.clone().unwrap_or("It is asking something only the CLI can take".into()); if let Some(s) = self.sess_mut(id) { s.cli_wait = Some(t.clone()); } if !focused { files::notify("Claude is waiting in the CLI", &format!("{name}: {t}")); } }
+                "terminal" => { let t = text.clone(); if let Some(s) = self.sess_mut(id) { if s.cli_term.is_none() { s.cli_term = Some("auto".into()); } s.cli_why = t.clone(); } if !focused { files::notify("Claude needs you in the CLI", &format!("{name}: {}", t.unwrap_or("a dialog is open".into()))); } }
+                _ => {}
+            },
+            Ev::Perm { tool, .. } if !focused => files::notify("Claude needs your answer", &format!("{name}: {}", match tool.as_str() { "AskUserQuestion" => "a question".to_string(), "ExitPlanMode" => "a plan to approve".to_string(), t => format!("permission for {t}") })),
+            Ev::Result { error, .. } => after = Some(*error),
+            _ => {}
+        }
+        if let Some(s) = self.sess_mut(id) { session::reduce(&mut s.convo, ev, claude::now_ms()); }
+        if let Some(failed) = after { self.on_turn_end(id, failed, cx); }
+    }
+    /// A turn finished: checkpoint, unread dot, refresh files, notify, send the next queued message, suggestion.
+    fn on_turn_end(&mut self, sid: &str, failed: bool, cx: &mut Context<Self>) {
+        let Some(p) = self.proj_of(sid).cloned() else { return }; let Some(s) = self.sess(sid).cloned() else { return };
+        let visible = self.saved.active_id.as_deref() == Some(p.id.as_str()) && p.active_session.as_deref() == Some(sid);
+        if let Some(x) = self.sess_mut(sid) { x.unread = !visible; }
+        if let Some(before) = self.chat.pending_before.remove(sid) {
+            let cwd = cwd_of(&p, Some(&s)); let sid2 = sid.to_string();
+            cx.spawn(async move |w, cx| {
+                let r = cx.background_executor().spawn(async move {
+                    let after = files::agents::checkpoint_create(cwd.clone(), "after".into())?;
+                    let fl = files::agents::checkpoint_files(cwd, before.clone(), Some(after.clone())).ok()?;
+                    Some((before, after, fl))
+                }).await;
+                if let Some((before, after, fl)) = r { if !fl.is_empty() { let _ = w.update(cx, |w, cx| {
+                    if let Some(x) = w.sess_mut(&sid2) { x.convo.msgs.push(Msg::Checkpoint { before, after, files: fl.into_iter().map(|c| claude::CheckpointFile { path: c.path, code: c.code }).collect(), restored: false, safety: None }); }
+                    cx.notify();
+                }); } }
+            }).detach();
+        }
+        if s.wt.is_none() { self.reload_clean(cx); self.refresh_git(); }
+        if !self.window_active { files::notify(if failed { "Claude hit an error" } else { "Claude finished" }, &p.name); }
+        if s.restart {
+            self.kill(sid);
+            if let Some(x) = self.sess_mut(sid) { x.restart = false; if let Some(m) = x.pending_mode.take() { x.mode = m; } }
+        }
+        if let Some(next) = s.queue.first().cloned() {
+            if let Some(x) = self.sess_mut(sid) { x.queue.remove(0); }
+            let sid = sid.to_string();
+            cx.spawn(async move |w, cx| { cx.background_executor().timer(std::time::Duration::from_millis(50)).await; let _ = w.update(cx, |w, cx| w.send(next, Some(sid), vec![], cx)); }).detach();
+        } else { self.maybe_suggest(sid, cx); }
+    }
+    /// When Claude ends by asking something, offer the likely answer as grey text in the box (→ to use it), like the CLI.
+    fn maybe_suggest(&mut self, sid: &str, cx: &mut Context<Self>) {
+        if !self.saved.settings.suggest_prompts { return }
+        let Some(s) = self.sess(sid) else { return };
+        if s.engine.as_deref() == Some("cli") || s.convo.status != Status::Done { return }
+        let turn = s.convo.turns; let sid = sid.to_string();
+        cx.spawn(async move |w, cx| {
+            cx.background_executor().timer(std::time::Duration::from_millis(1500)).await;
+            let last = w.read_with(cx, |w, _| { let s = w.sess(&sid)?; if s.convo.suggestion.is_some() || s.convo.turns != turn || s.convo.status != Status::Done { return None } s.convo.msgs.iter().rev().find_map(|m| if let Msg::Text { text, .. } = m { Some(text.clone()) } else { None }) }).ok().flatten();
+            let Some(last) = last else { return };
+            if !ends_with_question(&last) { return }
+            let sug = match recommended_option(&last) {
+                Some(x) => x,
+                None => {
+                    let Ok(rx) = w.update(cx, |w, _| w.ctl(&sid, "side_question", json!({ "question": SUGGEST_PROMPT }))) else { return };
+                    let Ok(Ok(r)) = rx.await else { return };
+                    r["response"].as_str().unwrap_or("").trim().trim_matches(|c| c == '"' || c == '“' || c == '”' || c == '\'').lines().next().unwrap_or("").chars().take(160).collect()
+                }
+            };
+            let _ = w.update(cx, |w, cx| { if let Some(s) = w.sess_mut(&sid) { if !sug.is_empty() && s.convo.turns == turn && s.convo.suggestion.is_none() && s.convo.status == Status::Done { s.convo.suggestion = Some(sug); } } cx.notify(); });
+        }).detach();
+    }
+    /// Idle Claude processes are ended after a few minutes; the conversation resumes on the next message.
+    pub fn reap_idle(&mut self) {
+        // projects nobody touched for a while give back their language servers (reopened on the next file)
+        let now_s = claude::now_ms() / 1000;
+        if let Some(a) = self.saved.active_id.clone() { if let Some(p) = self.saved.projects.iter_mut().find(|p| p.id == a) { p.last_active = now_s; } }
+        let idle: Vec<String> = self.saved.projects.iter().filter(|p| Some(&p.id) != self.saved.active_id.as_ref() && now_s.saturating_sub(p.last_active) > 10 * 60).map(|p| p.root.clone()).collect();
+        for r in idle { self.lsp.stop_root(Some(&r)); }
+        let warm = self.saved.settings.keep_warm_min.max(1) * 60_000; let now = claude::now_ms();
+        for h in self.chat.helpers.clone() { if now - self.chat.touched_at.get(&h).copied().unwrap_or(0) > warm { self.chat.helpers.remove(&h); self.engines.stop(&h); } }
+        for sid in self.chat.live.clone() {
+            if self.sess(&sid).is_none_or(is_busy) { continue }
+            if now - self.chat.touched_at.get(&sid).copied().unwrap_or(0) > warm { self.kill(&sid); }
+        }
+    }
+}

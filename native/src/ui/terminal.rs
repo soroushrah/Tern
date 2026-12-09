@@ -1,0 +1,174 @@
+//! The terminal panel (TerminalPanel.tsx): tabs of login shells and run tasks in PTYs (extras.rs term_open logic),
+//! drawn with the native terminal grid. Run tasks show running / finished / failed, Stop, Run again, Ask Claude to fix.
+use crate::theme::Theme;
+use crate::ui::chat::cliterm::{self, TermSurface};
+use crate::ui::kit::*;
+use crate::ui::shell::Workspace;
+use gpui_kit::prelude::*;
+use gpui_kit::{div, AnyElement, Context, SharedString, Window};
+use crate::ui::kit::px;
+use std::io::{Read, Write};
+
+pub struct Pty { pub writer: Box<dyn Write + Send>, pub master: Box<dyn portable_pty::MasterPty + Send>, pub child: Box<dyn portable_pty::Child + Send + Sync> }
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum RunState { Queued, Running, Ok, Fail, Stopped, Skipped }
+
+pub struct TermTab { pub id: String, pub title: String, pub cmd: Option<String>, pub cwd: String, pub surf: TermSurface, pub pty: Option<Pty>, pub run: Option<RunState>, pub heavy: bool, pub after: Option<String>, pub env: Vec<(String, String)> }
+
+pub enum TermEv { Data(String, Vec<u8>), Exit(String, Option<u32>) }
+
+impl Workspace {
+    fn spawn_pty(&mut self, id: &str, cwd: &str, cmd: Option<&str>, rows: u16, cols: u16) -> Result<Pty, String> { self.spawn_pty_env(id, cwd, cmd, rows, cols, &[]) }
+    fn spawn_pty_env(&mut self, id: &str, cwd: &str, cmd: Option<&str>, rows: u16, cols: u16, env: &[(String, String)]) -> Result<Pty, String> {
+        use portable_pty::{native_pty_system, CommandBuilder, PtySize};
+        let pair = native_pty_system().openpty(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 }).map_err(|e| e.to_string())?;
+        let mut c = CommandBuilder::new(std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into()));
+        c.arg("-l"); if let Some(x) = cmd { c.arg("-i"); c.arg("-c"); c.arg(x); }
+        c.cwd(cwd); c.env("TERM", "xterm-256color"); c.env("PATH", crate::backend::extras::full_path());
+        for (k, v) in env { c.env(k, v); }
+        let child = pair.slave.spawn_command(c).map_err(|e| e.to_string())?;
+        let mut reader = pair.master.try_clone_reader().map_err(|e| e.to_string())?;
+        let writer = pair.master.take_writer().map_err(|e| e.to_string())?;
+        let (tx, id2) = (self.term_tx.clone(), id.to_string());
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 8192];
+            while let Ok(n) = reader.read(&mut buf) { if n == 0 { break } if tx.unbounded_send(TermEv::Data(id2.clone(), buf[..n].to_vec())).is_err() { return } }
+            let _ = tx.unbounded_send(TermEv::Exit(id2, None));
+        });
+        Ok(Pty { writer, master: pair.master, child })
+    }
+    pub fn open_term(&mut self, cx: &mut Context<Self>) {
+        let Some(root) = self.project().map(|p| p.root.clone()) else { return };
+        let n = self.terms.iter().filter(|t| t.cmd.is_none()).count() + 1;
+        let id = format!("t{}", crate::core::store::uid());
+        let tab = TermTab { id: id.clone(), title: format!("Terminal {n}"), cmd: None, cwd: root, surf: TermSurface::new(cx), pty: None, run: None, heavy: false, after: None, env: vec![] };
+        self.terms.push(tab); self.active_term = Some(id); self.show_term = true; cx.notify();
+    }
+    /// A command in its own terminal tab (Run tasks, "continue in terminal").
+    pub fn run_in_terminal(&mut self, title: &str, cmd: &str, cx: &mut Context<Self>) {
+        let t = crate::core::tasks::RunTask { id: "cmd".into(), group: "Scripts", title: title.into(), cmd: cmd.into(), heavy: false, needs: vec![], steps: vec![] };
+        self.run_task(t, None, cx);
+    }
+    /// Queue a task (and its steps: the first runs, the rest after it succeeds) and start what may start now.
+    pub fn run_task(&mut self, t: crate::core::tasks::RunTask, after: Option<String>, cx: &mut Context<Self>) -> String {
+        if !t.steps.is_empty() {
+            let mut it = t.steps.into_iter(); let first = it.next().unwrap(); let prep = self.run_task(first, after, cx);
+            let mut last = prep.clone(); for s in it { last = self.run_task(s, Some(prep.clone()), cx); }
+            return last
+        }
+        let Some(p) = self.project().cloned() else { return String::new() };
+        let id = format!("r{}", crate::core::store::uid());
+        let jh = p.java_home.clone().filter(|x| !x.is_empty()).unwrap_or(self.saved.settings.java_home.clone()); let ah = p.android_home.clone().filter(|x| !x.is_empty()).unwrap_or(self.saved.settings.android_home.clone());
+        let env = if t.heavy || !t.needs.is_empty() { let tc = crate::core::files::run::toolchain_impl(&p.root, &jh, &ah); crate::core::files::run::task_env(&tc) } else { vec![] };
+        self.terms.push(TermTab { id: id.clone(), title: t.title.clone(), cmd: Some(t.cmd.clone()), cwd: p.root.clone(), surf: TermSurface::new(cx), pty: None, run: Some(RunState::Queued), heavy: t.heavy, after, env });
+        self.active_term = Some(id.clone()); self.show_term = true;
+        self.schedule(cx); cx.notify();
+        id
+    }
+    /// Start every queued run that may start now: its step before finished well, and a heavy build has the machine to
+    /// itself unless parallel builds are allowed and memory is fine (schedule()).
+    pub fn schedule(&mut self, cx: &mut Context<Self>) {
+        let mem = crate::core::files::run::mem_gb();
+        let parallel = crate::core::tasks::parallel_for(&self.saved.settings.parallel_builds, mem);
+        for i in 0..self.terms.len() {
+            if self.terms[i].run != Some(RunState::Queued) { continue }
+            if let Some(dep) = self.terms[i].after.clone() {
+                let d = self.terms.iter().find(|x| x.id == dep).and_then(|x| x.run);
+                if matches!(d, Some(RunState::Queued) | Some(RunState::Running)) { continue }
+                if d != Some(RunState::Ok) { self.terms[i].run = Some(RunState::Skipped); let title = self.terms.iter().find(|x| x.id == dep).map(|x| x.title.clone()).unwrap_or("the previous step".into()); self.terms[i].surf.parser.process(format!("\x1b[2mSkipped: \"{title}\" did not finish successfully\x1b[0m\r\n").as_bytes()); continue }
+            }
+            if self.terms[i].heavy {
+                let other = self.terms.iter().any(|x| x.heavy && x.run == Some(RunState::Running));
+                if other && (!parallel || self.mem_used_pct > 88) { continue }
+            }
+            let (id, cwd, cmd, env) = (self.terms[i].id.clone(), self.terms[i].cwd.clone(), self.terms[i].cmd.clone(), self.terms[i].env.clone());
+            let (r, c) = self.terms[i].surf.size;
+            match self.spawn_pty_env(&id, &cwd, cmd.as_deref(), r, c, &env) { Ok(pty) => { self.terms[i].pty = Some(pty); self.terms[i].run = Some(RunState::Running); } Err(e) => { self.terms[i].run = Some(RunState::Fail); self.terms[i].surf.parser.process(e.as_bytes()); } }
+        }
+        self.mem_poll(cx);
+    }
+    /// While runs are going, RAM use is read every 4 s (heavy builds wait for it; the status bar shows it).
+    fn mem_poll(&mut self, cx: &mut Context<Self>) {
+        let active = self.terms.iter().any(|x| matches!(x.run, Some(RunState::Running) | Some(RunState::Queued)));
+        if !active || self.mem_polling { if !active { self.mem_used_pct = 0; } return }
+        self.mem_polling = true;
+        cx.spawn(async move |w, cx| loop {
+            let pct = cx.background_executor().spawn(async { let total = crate::core::files::run::mem_gb() * 1_073_741_824.0; std::process::Command::new("vm_stat").output().ok().map(|o| crate::core::files::run::parse_vm_stat(&String::from_utf8_lossy(&o.stdout), total)).unwrap_or(0) }).await;
+            let go = w.update(cx, |w, cx| { w.mem_used_pct = pct; let active = w.terms.iter().any(|x| matches!(x.run, Some(RunState::Running) | Some(RunState::Queued))); if !active { w.mem_polling = false; w.mem_used_pct = 0; } else { w.mem_polling = false; w.schedule(cx); w.mem_polling = true; } cx.notify(); active }).unwrap_or(false);
+            if !go { break }
+            cx.background_executor().timer(std::time::Duration::from_secs(4)).await;
+        }).detach();
+    }
+    pub fn close_term(&mut self, id: &str, cx: &mut Context<Self>) {
+        if let Some(i) = self.terms.iter().position(|t| t.id == id) { if let Some(mut p) = self.terms.remove(i).pty { let _ = p.child.kill(); } }
+        if self.active_term.as_deref() == Some(id) { self.active_term = self.terms.last().map(|t| t.id.clone()); }
+        if self.terms.is_empty() { self.show_term = false; }
+        cx.notify();
+    }
+    pub fn on_term(&mut self, ev: TermEv, cx: &mut Context<Self>) {
+        match ev {
+            TermEv::Data(id, b) => { if let Some(t) = self.terms.iter_mut().find(|t| t.id == id) { t.surf.parser.process(&b); } }
+            TermEv::Exit(id, _) => {
+                if let Some(t) = self.terms.iter_mut().find(|t| t.id == id) {
+                    let code = t.pty.as_mut().and_then(|p| { for _ in 0..40 { if let Ok(Some(s)) = p.child.try_wait() { return Some(s.exit_code()) } std::thread::sleep(std::time::Duration::from_millis(25)); } None });
+                    if t.run == Some(RunState::Running) { t.run = Some(if code == Some(0) { RunState::Ok } else { RunState::Fail }); }
+                    let title = t.title.clone(); let ok = code == Some(0); let is_run = t.cmd.is_some();
+                    if is_run && !self.window_active { crate::core::files::notify(if ok { "Task finished" } else { "Task failed" }, &title); }
+                    t.pty = None;
+                    let msg = format!("\r\n\x1b[2m[{}]\x1b[0m\r\n", match code { Some(0) => "finished".to_string(), Some(c) => format!("exited with code {c}"), None => "ended".into() });
+                    t.surf.parser.process(msg.as_bytes());
+                }
+            }
+        }
+        self.schedule(cx);
+        cx.notify();
+    }
+    pub fn terminal_panel(&mut self, t: &Theme, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        if self.terms.is_empty() { self.open_term(cx); }
+        let active = self.active_term.clone().or(self.terms.first().map(|x| x.id.clone()));
+        // start the active tab's process at the size it has on screen
+        if let Some(a) = active.clone() {
+            let idx = self.terms.iter().position(|x| x.id == a);
+            if let Some(i) = idx {
+                let resized = cliterm::fit(&mut self.terms[i].surf, window);
+                if self.terms[i].pty.is_none() && self.terms[i].cmd.is_none() && self.terms[i].run.is_none() && self.terms[i].surf.bounds.get().is_some() && !self.terms[i].surf.parser.screen().contents().contains("[ended]") {
+                    let (r, c) = self.terms[i].surf.size; let (cwd, cmd, id) = (self.terms[i].cwd.clone(), self.terms[i].cmd.clone(), self.terms[i].id.clone());
+                    match self.spawn_pty(&id, &cwd, cmd.as_deref(), r, c) { Ok(p) => { self.terms[i].pty = Some(p); window.focus(&self.terms[i].surf.focus, cx); } Err(e) => self.flash(&e, cx) }
+                } else if let (Some((r, c)), Some(p)) = (resized, self.terms[i].pty.as_ref()) { let _ = p.master.resize(portable_pty::PtySize { rows: r, cols: c, pixel_width: 0, pixel_height: 0 }); }
+            }
+        }
+        let tabs = self.terms.iter().map(|x| { let on = Some(&x.id) == active.as_ref(); let (id, cl) = (x.id.clone(), x.id.clone());
+            div().id(SharedString::from(format!("tt-{}", x.id))).h(px(30.)).max_w(px(200.)).flex().items_center().gap(px(7.)).px(px(10.)).rounded(px(9.)).text_size(px(13.)).font_weight(gpui_kit::FontWeight::MEDIUM)
+                .when(on, |d| d.bg(t.island2).text_color(t.tx)).when(!on, |d| d.text_color(t.mu).hover(|s| s.bg(t.hover)))
+                .child(match x.run { Some(RunState::Running) => spin(13., t.clay).into_any_element(), Some(RunState::Queued) => div().size(px(8.)).rounded(px(4.)).border_1().border_color(t.amber).into_any_element(), Some(RunState::Skipped) => icon("x", 13., t.fa).into_any_element(), Some(RunState::Ok) => icon("check", 13., t.green).into_any_element(), Some(RunState::Fail) => icon("x", 13., t.red).into_any_element(), Some(RunState::Stopped) => icon("stop", 13., t.fa).into_any_element(), None => icon("term", 13., t.mu).into_any_element() })
+                .child(div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(x.title.clone()))
+                .child(div().id(SharedString::from(format!("ttx-{}", x.id))).rounded(px(4.)).hover(|s| s.bg(t.bd2)).child(icon("x", 12., t.fa)).on_click(cx.listener(move |w, _, _, cx| { cx.stop_propagation(); w.close_term(&cl, cx); })))
+                .on_click(cx.listener(move |w, _, _, cx| { w.active_term = Some(id.clone()); cx.notify(); })) }).collect::<Vec<_>>();
+        let cur = active.as_ref().and_then(|a| self.terms.iter().find(|x| &x.id == a));
+        let run = cur.and_then(|x| x.run);
+        let a2 = active.clone().unwrap_or_default(); let a3 = a2.clone(); let a4 = a2.clone();
+        let head = div().h(px(44.)).flex_none().flex().items_center().gap(px(4.)).px(px(8.)).border_b_1().border_color(t.bd).children(tabs)
+            .child(iconbtn(t).id("new-term").hover(|s| s.bg(t.hover)).child(icon("plus", 16., t.mu)).on_click(cx.listener(|w, _, _, cx| w.open_term(cx))))
+            .child(div().flex_1())
+            .when(matches!(run, Some(RunState::Running) | Some(RunState::Queued)), |d| d.child(chip(t).id("term-stop").child(icon("stop", 12., t.mu)).child("Stop").on_click(cx.listener(move |w, _, _, cx| { if let Some(x) = w.terms.iter_mut().find(|x| x.id == a2) { if let Some(p) = x.pty.as_mut() { let _ = p.child.kill(); } x.run = Some(RunState::Stopped); } cx.notify(); }))))
+            .when(run == Some(RunState::Fail), |d| d.child(chip(t).id("term-fix").child(icon("spark", 12., t.clay)).child("Ask Claude to fix").on_click(cx.listener(move |w, _, _, cx| w.ask_fix(&a3, cx)))))
+            .when(matches!(run, Some(RunState::Ok | RunState::Fail | RunState::Stopped | RunState::Skipped)), |d| d.child(chip(t).id("term-again").child(icon("play", 12., t.mu)).child("Run again").on_click(cx.listener(move |w, _, _, cx| { let x = w.terms.iter().find(|x| x.id == a4).map(|x| (x.title.clone(), x.cmd.clone())); if let Some((title, Some(cmd))) = x { w.run_in_terminal(&title, &cmd, cx); } }))));
+        let body: AnyElement = match cur {
+            Some(x) => { let (id, focus, bounds) = (x.id.clone(), x.surf.focus.clone(), x.surf.bounds.clone()); let f2 = focus.clone();
+                cliterm::mouse_and_paste(div().id("termhost"), x.id.clone(), cx).track_focus(&focus).flex_1().min_h_0().px(px(8.)).pt(px(6.)).pb(px(4.)).relative().overflow_hidden()
+                    .on_key_down(cx.listener(move |w, e: &gpui_kit::KeyDownEvent, _, cx| { if let Some(b) = w.term_key(&id, &e.keystroke, cx) { if let Some(p) = w.terms.iter_mut().find(|x| x.id == id).and_then(|x| x.pty.as_mut()) { let _ = p.writer.write_all(b.as_bytes()); let _ = p.writer.flush(); } cx.stop_propagation(); } }))
+                    .on_mouse_down(gpui_kit::MouseButton::Left, cx.listener(move |_, _, window, cx| window.focus(&f2, cx)))
+                    .child(cliterm::measure(bounds)).child(cliterm::grid(t, &x.surf.parser, x.pty.is_some(), x.surf.sel)).into_any_element() }
+            None => div().flex_1().into_any_element(),
+        };
+        island(t).size_full().child(head).child(body).into_any_element()
+    }
+    /// A failed task: send its command and output to a new Claude session (askFix).
+    pub fn ask_fix(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(x) = self.terms.iter().find(|x| x.id == id) else { return };
+        let log: String = { let c = x.surf.parser.screen().contents(); let l: Vec<&str> = c.lines().collect(); l[l.len().saturating_sub(80)..].join("\n") };
+        let text = format!("The task `{}` (\"{}\") failed.\n\nLast output:\n```\n{}\n```\n\nFind the root cause in this project and fix it. Do not just re-run the task.", x.cmd.clone().unwrap_or_default(), x.title, if log.trim().is_empty() { "(no output captured)".into() } else { log });
+        let sid = self.new_session(cx); self.send(text, Some(sid), vec![], cx);
+    }
+}

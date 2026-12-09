@@ -1,0 +1,98 @@
+# A tag like v0.1.3 → build Tern 0.1.3 on a Mac and publish it. The tag IS the version. (Tests run in ci.yml.)
+# Make the tag on github.com (Releases → Draft a new release → "v0.1.3" → Create new tag → Publish), or with scripts/release.sh.
+# What's new = that release's description; else the tag's message; else the commit messages since the last tag.
+# The built app is attached to this repo's release for the tag; Tern's update check reads latest.json from the latest release.
+name: Release Tern
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag to build (e.g. v0.1.2)"
+        required: true
+
+permissions:
+  contents: write   # create the release and attach the app
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: macos-15
+    timeout-minutes: 90
+    env:
+      TAG: ${{ github.event.inputs.tag || github.ref_name }}
+      RELEASES_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
+          fetch-depth: 0
+
+      - name: Version from the tag
+        run: |
+          V="${TAG#v}"
+          echo "$V" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$' || { echo "::error::tag $TAG is not a version like v1.2.3"; exit 1; }
+          sed -i '' "s/^version = \".*\"/version = \"$V\"/" native/Cargo.toml
+          grep '^version' native/Cargo.toml
+          echo "V=$V" >> "$GITHUB_ENV"
+
+      - name: Release notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git fetch --force --tags origin
+          # 1. what you wrote in the GitHub release form (Tern repo)
+          gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json body -q .body > notes.md 2>/dev/null || true
+          # 2. the tag's own message (release.sh writes the notes there)
+          [ -s notes.md ] || { [ "$(git cat-file -t "$TAG")" = tag ] && git for-each-ref "refs/tags/$TAG" --format='%(contents)' | sed '/^-----BEGIN PGP/,$d' > notes.md; } || true
+          # 3. the commit messages since the previous version
+          if [ ! -s notes.md ]; then
+            PREV=$(git describe --tags --abbrev=0 --match 'v*' "$TAG^" 2>/dev/null || true)
+            git log --no-merges --format='- %s' ${PREV:+$PREV..}"$TAG" -- native src-tauri/src | head -30 > notes.md
+          fi
+          [ -s notes.md ] || echo "Tern $V" > notes.md
+          cat notes.md
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Mermaid (diagrams are built into the app)
+        run: npm ci --ignore-scripts
+
+      - uses: dtolnay/rust-toolchain@stable
+      # the dependencies come compiled from main's cache (ci.yml keeps it warm): only Tern itself is compiled here
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: native
+          shared-key: native-release
+          save-if: false
+
+      # Tests are not repeated here: they run on every pull request and push to main (ci.yml) before anything is tagged.
+
+      - name: Build the app and the installer
+        working-directory: native
+        run: ./scripts/make-installer.sh
+
+      - name: Package (zip for the updater, pkg for first installs, latest.json)
+        working-directory: native
+        run: ./scripts/package-release.sh ../notes.md
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # made on github.com (Draft a new release)? then the release exists already: attach the app to it
+          # v1.2.3-beta: a pre-release, which "latest" (and so the in-app update) skips
+          PRE=""; case "$V" in *-*) PRE="--prerelease" ;; esac
+          if gh release view "$TAG" -R "$RELEASES_REPO" >/dev/null 2>&1; then
+            gh release upload "$TAG" native/dist/* -R "$RELEASES_REPO" --clobber   # made on github.com, or a re-run
+            [ -z "$PRE" ] || gh release edit "$TAG" -R "$RELEASES_REPO" --prerelease
+          else
+            gh release create "$TAG" native/dist/* -R "$RELEASES_REPO" --title "Tern $V" --notes-file notes.md $PRE
+          fi

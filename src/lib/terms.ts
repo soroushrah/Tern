@@ -7,11 +7,15 @@ import { copyText } from "./clipboard";
 
 export interface Inst { term: Terminal; fit: FitAddon; el: HTMLDivElement }
 export const insts = new Map<string, Inst>();
+/** Where a terminal's keys go when it is not a PTY of its own (the CLI engine's screen); default: the terminal. */
+export const writers = new Map<string, (d: string) => void>();
+const backlog = new Map<string, string>();
 const dead = new Set<string>();
 const opened = new Set<string>();
 /** Set by the store: copy-on-select setting, a toast, and the exit of a task process. */
 export const hooks = { copyOnSelect: () => true, copied: () => {}, exit: (_id: string, _code: number | null) => {} };
 let wired = false;
+
 
 const css = (n: string) => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
 export const themeOf = () => ({ background: css("--island"), foreground: css("--tx"), cursor: css("--blue"), selectionBackground: css("--sel"),
@@ -24,6 +28,9 @@ export async function wireTerms() {
     if (dead.has(e.id)) return;
     const i = insts.get(e.id);
     if (i && e.data) i.term.write(Uint8Array.from(atob(e.data), (c) => c.charCodeAt(0)));
+    if (e.data && e.id.startsWith("clie:")) { // a CLI engine's screen: keep its latest output (≤1 MB) to replay when it is shown again
+      const b = (backlog.get(e.id) ?? "") + atob(e.data); backlog.set(e.id, b.length > 1_000_000 ? b.slice(-600_000) : b);
+    }
     if (e.exit) {
       i?.term.write(e.code != null && e.code !== 0 ? `\r\n\x1b[31m[exited with code ${e.code}]\x1b[0m\r\n` : "\r\n\x1b[2m[process exited]\x1b[0m\r\n");
       hooks.exit(e.id, e.code ?? null);
@@ -42,7 +49,8 @@ export function make(id: string): Inst {
   term.loadAddon(new WebLinksAddon((_e, uri) => { api.openUrl(uri); }));
   const el = document.createElement("div"); el.style.cssText = "height:100%;width:100%";
   term.open(el);
-  term.onData((d) => { api.termWrite(id, d); });
+  term.onData((d) => { const w = writers.get(id); if (w) w(d); else api.termWrite(id, d); });
+  const bl = backlog.get(id); if (bl) term.write(Uint8Array.from(bl, (c) => c.charCodeAt(0))); // kept: the screen can be freed and shown again
   // Copy on select, like the CLI. getSelection() joins soft-wrapped rows and trims trailing blanks, so wrapping adds no line breaks.
   el.addEventListener("mouseup", () => setTimeout(() => {
     if (hooks.copyOnSelect() && term.hasSelection()) copyText(term.getSelection()).then((ok) => ok && hooks.copied());
@@ -60,6 +68,8 @@ export function openShell(id: string, cwd: string) {
   return i;
 }
 export function note(id: string, text: string) { make(id).term.write(`\r\n\x1b[2m${text}\x1b[0m\r\n`); }
+/** A screen that is shown again later (the CLI engine's): free its memory but keep receiving output for when it reopens. */
+export const dropScreen = (id: string) => { insts.get(id)?.term.dispose(); insts.delete(id); };
 export const dropTerm = (id: string) => { dead.add(id); opened.delete(id); insts.get(id)?.term.dispose(); insts.delete(id); };
 
 /** The last `n` non-empty lines on a terminal's screen/scrollback (used to hand a failed task's output to Claude). */

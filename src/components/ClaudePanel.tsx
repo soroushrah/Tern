@@ -1,12 +1,33 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useStore, Project, Session, Split, paneIds, cwdOf, ctl, warmSession } from "../lib/store";
 import { recommendedOption, endsWithQuestion, SUGGEST_PROMPT } from "../lib/suggest";
-const IMPROVE_PROMPT = "Rewrite the draft message below into a clear, correct prompt for you (Claude Code) to act on in this project. Fix grammar and spelling. Make it precise, the way a senior engineer would ask: the goal, the relevant files or context you already know from this session (only if clearly relevant), constraints, and what done looks like. Keep the user's intent, language and every specific (names, paths, numbers, commands). Do not invent requirements and do not answer or do the task. Keep it about as short as the task needs. Reply with ONLY the rewritten prompt text: no preamble, no quotes, no code fences.\n\nDraft:\n";
+import { caretNear, onText } from "../lib/caret";
+import { make as makeTerm, writers as termWriters, dropScreen as dropCliScreen } from "../lib/terms";
+/** Screens that read Claude's -p control channel: with the CLI engine the CLI's own version opens in the drawer instead. */
+const CLI_OWN_SCREENS = new Set<string>(["mcp", "status", "side", "workspace", "ultra", "remote", "chrome", "skills", "rewind"]);
+/** The real CLI behind a CLI-engine session: its own dialogs, menus and start screens, with the keyboard. */
+function CliDrawer({ sid, why, onClose }: { sid: string; why: string | null; onClose: () => void }) {
+  const host = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const id = "clie:" + sid; termWriters.set(id, (d) => { void api.clieKeys(sid, d); });
+    const i = makeTerm(id); const h = host.current; if (!h) return;
+    h.replaceChildren(i.el);
+    const fit = () => { try { i.fit.fit(); void api.clieResize(sid, i.term.cols, i.term.rows); } catch { /* hidden */ } };
+    fit(); i.term.focus(); const ro = new ResizeObserver(fit); ro.observe(h);
+    // closed: give its memory back (screen + history); opened again, the CLI redraws its screen after the resize above
+    return () => { ro.disconnect(); dropCliScreen(id); };
+  }, [sid]);
+  return <div className="clidrawer" role="dialog" aria-label="CLI screen">
+    <div className="clidhead"><button className="chip" aria-label="Back to chat" onClick={onClose}>← Back to chat</button><Icon n="term" s={13} /><b>Claude CLI</b><span className="mu">{why !== null ? `${why || "It is asking something the chat cannot show"} — answer here; this closes by itself when Claude goes on` : "the real CLI behind this chat"}</span><span className="spacer" /><button className="iconbtn" aria-label="Close CLI screen" onClick={onClose}>✕</button></div>
+    <div className="clidterm" ref={host} />
+  </div>;
+}
+export const IMPROVE_PROMPT = "Rewrite the draft message below into a clear, correct prompt for you (Claude Code) to act on in this project. Fix grammar and spelling. Make it precise, the way a senior engineer would ask: the goal, the relevant files or context you already know from this session (only if clearly relevant), constraints, and what done looks like. Keep the user's intent, language and every specific (names, paths, numbers, commands). Do not invent requirements and do not answer or do the task. Keep it about as short as the task needs. Reply with ONLY the rewritten prompt text: no preamble, no quotes, no code fences.\n\nDraft:\n";
 import { AgentDiff } from "./AgentDiff";
 import { Icon, ClaudeMark } from "./ui";
 import { ResumePicker } from "./ResumePicker";
 import { copyText, selectedText } from "../lib/clipboard";
-import { api, Slash, Hist } from "../lib/api";
+import { api, inTauri, Slash, Hist } from "../lib/api";
 import { Rich } from "./Markdown";
 import { fmtK, SidCtx, Elapsed } from "./chat";
 import { TaskView } from "./ClaudeScreens";
@@ -153,6 +174,8 @@ function SessionPane({ p, s, index, multi, focused }: { p: Project; s?: Session;
     if (listening) { rec.current?.stop(); return; }
     const SR = (window as unknown as { SpeechRecognition?: new () => any; webkitSpeechRecognition?: new () => any }); const Ctor = SR.SpeechRecognition ?? SR.webkitSpeechRecognition;
     document.querySelector<HTMLTextAreaElement>(".pane.focus textarea[aria-label='Ask Claude']")?.focus();
+    // In the app, use macOS Dictation directly: WKWebView's web speech engine is refused in an app window
+    if (inTauri) { setTimeout(() => api.startDictation().then(() => flash("Listening (macOS Dictation): speak, then press Esc or Fn to stop"), (e) => flash("Dictation could not start: " + e + ". Turn it on in System Settings → Keyboard → Dictation")), 50); return; }
     if (!Ctor) { flash("No speech engine in this window — press Fn twice to use macOS Dictation in the box"); return; }
     const r = new Ctor(); r.continuous = true; r.interimResults = true; r.lang = navigator.language || "en-US";
     const base = useStore.getState().drafts[draftKey] ?? ""; let committed = "";
@@ -203,34 +226,26 @@ function SessionPane({ p, s, index, multi, focused }: { p: Project; s?: Session;
     return () => clearTimeout(t);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [find, findOnly, s?.msgs.length, s?.id]);
-  /** Dragging from any empty spot (the margins beside the messages, gaps between them, the pane edge) selects from the
-   *  nearest line instead of the whole chat. A press on actual text keeps the normal behaviour. */
+  /** Dragging from any empty spot (the margins beside the centred messages, gaps between them, beside cards) selects
+   *  from the nearest line of text, like an editor, instead of from the top of the chat (WebKit's answer for empty space).
+   *  A press on actual text keeps the normal behaviour. Dragging above or below the chat scrolls it. */
   const marginDrag = (e: React.MouseEvent<HTMLDivElement>) => {
     if (e.button !== 0 || e.detail > 1 || e.shiftKey) return; const el = streamRef.current; if (!el) return; const t = e.target as HTMLElement;
     if (t.closest("button, a, input, textarea, select, summary, label, [role=button], [role=tab], [role=option], .trow2, .composer, .fbar, .screen, .agentview, .cm-editor, iframe, svg, img")) return;
-    const r = el.getBoundingClientRect(); if (e.clientY < r.top || e.clientY > r.bottom || e.clientX > r.right - 12) return; // not over the chat, or on its scrollbar
-    const cs = getComputedStyle(el);
-    const lo = r.left + parseFloat(cs.paddingLeft) + 2, hi = r.right - parseFloat(cs.paddingRight) - 14;
-    const d = document as unknown as { caretRangeFromPoint?: (x: number, y: number) => Range | null; caretPositionFromPoint?: (x: number, y: number) => { offsetNode: Node; offset: number } | null };
-    const at = (x: number, y: number): Range | null => { const cx = Math.min(hi, Math.max(lo, x));
-      if (d.caretRangeFromPoint) return d.caretRangeFromPoint(cx, y);
-      const p = d.caretPositionFromPoint?.(cx, y); if (!p) return null; const rg = document.createRange(); rg.setStart(p.offsetNode, p.offset); return rg; };
-    // over real text? then let the browser do it
-    const here = d.caretRangeFromPoint?.(e.clientX, e.clientY);
-    if (here && here.startContainer.nodeType === Node.TEXT_NODE && el.contains(here.startContainer)) {
-      const n = here.startContainer as Text; const o = here.startOffset; const g = document.createRange();
-      g.setStart(n, Math.max(0, Math.min(o, n.length - 1))); g.setEnd(n, Math.min(n.length, Math.max(o, 1)));
-      const b = g.getBoundingClientRect(); if (e.clientX >= b.left - 6 && e.clientX <= b.right + 6 && e.clientY >= b.top - 2 && e.clientY <= b.bottom + 2) return;
-    }
-    const a = at(e.clientX, e.clientY); if (!a || !el.contains(a.startContainer)) return;
-    e.preventDefault(); const sel = window.getSelection(); if (!sel) return; sel.removeAllRanges(); sel.collapse(a.startContainer, a.startOffset);
-    const move = (m: MouseEvent) => { const b = at(m.clientX, m.clientY); if (b && el.contains(b.startContainer)) sel.setBaseAndExtent(a.startContainer, a.startOffset, b.startContainer, b.startOffset); };
-    const up = () => { window.removeEventListener("mousemove", move); window.removeEventListener("mouseup", up, true); };
+    const r = el.getBoundingClientRect(); if (e.clientY < r.top || e.clientY > r.bottom || e.clientX < r.left || e.clientX > r.right - 12) return; // not over the chat, or on its scrollbar
+    if (onText(el, e.clientX, e.clientY)) return; // on text: let the browser do it
+    const a = caretNear(el, e.clientX, e.clientY); if (!a) return;
+    e.preventDefault(); const sel = window.getSelection(); if (!sel) return; sel.removeAllRanges(); sel.collapse(a.node, a.offset);
+    let mx = e.clientX, my = e.clientY, raf = 0;
+    const extend = () => { const rr = el.getBoundingClientRect(); const b = caretNear(el, mx, Math.min(rr.bottom - 2, Math.max(rr.top + 2, my))); if (b) sel.setBaseAndExtent(a.node, a.offset, b.node, b.offset); };
+    const tick = () => { const rr = el.getBoundingClientRect(); const over = my < rr.top ? my - rr.top : my > rr.bottom ? my - rr.bottom : 0;
+      if (over) { el.scrollTop += Math.max(-40, Math.min(40, over / 2)); extend(); raf = requestAnimationFrame(tick); } else raf = 0; };
+    const move = (m: MouseEvent) => { mx = m.clientX; my = m.clientY; extend(); if (!raf) raf = requestAnimationFrame(tick); };
+    const up = () => { cancelAnimationFrame(raf); window.removeEventListener("mousemove", move); window.removeEventListener("mouseup", up, true); };
     window.addEventListener("mousemove", move); window.addEventListener("mouseup", up, true);
   };
 
-
-  const jump = (d: -1 | 1) => { const el = streamRef.current; if (!el) return; const us = Array.from(el.querySelectorAll<HTMLElement>(".user")); const top = el.scrollTop; const tgt = d < 0 ? [...us].reverse().find((u) => u.offsetTop < top - 4) : us.find((u) => u.offsetTop > top + 4); if (tgt) el.scrollTo({ top: tgt.offsetTop - 6, behavior: "smooth" }); else el.scrollTo({ top: d < 0 ? 0 : el.scrollHeight, behavior: "smooth" }); };
+  const jump = (d: -1 | 1) => { const el = streamRef.current; if (!el) return; const us = Array.from(el.querySelectorAll<HTMLElement>(".user")); const top = el.scrollTop; const tgt = d < 0 ? [...us].reverse().find((u) => u.offsetTop < top - 4) : us.find((u) => u.offsetTop > top + 4); if (!tgt && d < 0 && from > 0) { showOlder(); return; } if (tgt) el.scrollTo({ top: tgt.offsetTop - 6, behavior: "smooth" }); else el.scrollTo({ top: d < 0 ? 0 : el.scrollHeight, behavior: "smooth" }); };
   const [imgs, setImgs] = useState<string[]>([]);
   const ghost = !!(s?.suggestion && s.status !== "working" && !text && !screen && !picker && !imgs.length);
   const [files, setFiles] = useState<string[]>([]);
@@ -238,6 +253,22 @@ function SessionPane({ p, s, index, multi, focused }: { p: Project; s?: Session;
   // Follow new output only while you are at the bottom. Scrolling up stops it; scrolling back to the end (or sending) turns it on again.
   const stick = useRef(true); const [away, setAway] = useState(false);
   const toEnd = () => { const el = streamRef.current; if (el) el.scrollTop = el.scrollHeight; };
+  // Only the latest messages are drawn (a long chat drawn whole kept ~1 MB per message in WebKit); older ones are added as
+  // you scroll up, keeping your place. Search draws everything while it is open, so it finds every message.
+  const WINDOW = 60;
+  const [shown, setShown] = useState(WINDOW);
+  useEffect(() => { setShown(WINDOW); }, [s?.id]);
+  const total = s?.msgs.length ?? 0;
+  const from = find !== null ? 0 : Math.max(0, total - shown);
+  const keepPos = useRef<number | null>(null); const olderRef = useRef<HTMLButtonElement>(null);
+  const showOlder = () => { const el = streamRef.current; if (el) keepPos.current = el.scrollHeight - el.scrollTop; setShown((n) => n + WINDOW); };
+  useLayoutEffect(() => { const el = streamRef.current; if (el && keepPos.current != null) { el.scrollTop = el.scrollHeight - keepPos.current; keepPos.current = null; } }, [shown]);
+  useEffect(() => { // near the top: add the next older ones
+    const b = olderRef.current, el = streamRef.current; if (!b || !el) return;
+    const io = new IntersectionObserver((es) => { if (es[0].isIntersecting) showOlder(); }, { root: el, rootMargin: "400px 0px 0px 0px" });
+    io.observe(b); return () => io.disconnect();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [from, s?.id]);
   const onStreamScroll = () => { const el = streamRef.current; if (!el) return; const atEnd = el.scrollHeight - el.scrollTop - el.clientHeight < 48; stick.current = atEnd; setAway(!atEnd); };
   useEffect(() => { stick.current = true; setAway(false); requestAnimationFrame(toEnd); }, [s?.id]);
   useEffect(() => { if (stick.current) toEnd(); }, [s?.msgs.length, s?.status, lastLen]);
@@ -250,10 +281,11 @@ function SessionPane({ p, s, index, multi, focused }: { p: Project; s?: Session;
   const changed = Object.keys(p.git).length;
   const MODES = ["manual", "acceptEdits", "auto", "plan", "bypassPermissions"];
   const MODE_LABEL: Record<string, string> = { manual: "Ask every time", default: "Ask every time", acceptEdits: "Auto-edit", auto: "Auto (Claude decides)", plan: "Plan", bypassPermissions: "Skip permissions" };
-  const modeLabel = MODE_LABEL[s?.mode ?? "acceptEdits"];
+  const modeLabel = MODE_LABEL[s?.mode ?? "acceptEdits"] + (s?.pendingMode ? ` → ${MODE_LABEL[s.pendingMode]} after this turn` : "");
   const toggleMode = () => {
     if (!s) return;
-    const next = MODES[(MODES.indexOf(s.mode === "default" ? "manual" : s.mode) + 1) % MODES.length];
+    const cur = s.pendingMode ?? s.mode;
+    const next = MODES[(MODES.indexOf(cur === "default" ? "manual" : cur) + 1) % MODES.length];
     if (next === "bypassPermissions" && !confirm("Skip permissions starts Claude with --dangerously-skip-permissions: it runs any command and edits any file without asking. Continue?")) return;
     setSessionMode(next, s.id);
   };
@@ -310,6 +342,7 @@ function SessionPane({ p, s, index, multi, focused }: { p: Project; s?: Session;
     if (name === "diff") { setText(""); setCenter("review"); return; }
     if (name === "expand") { setText(""); setExpandAll(!expandAll); return; }
     if (name === "clear" || name === "new") { setText(""); newSession(); return; }
+    if (s?.engine === "cli" && CLI_OWN_SCREENS.has(SCREEN_CMDS[name] ?? "")) { setText(""); send(`/${name}${rest ? " " + rest : ""}`); return; } // the CLI shows its own (the engine opens its screen)
     if (SCREEN_CMDS[name] && !cmds.some((c) => c.name === name && c.source !== "built-in")) { setText(""); if (!s) newSession(); setScreen(SCREEN_CMDS[name]); return; }
     if (TERMINAL_ONLY.has(name) && !cmds.some((c) => c.name === name)) { flash(`/${name} is an interactive Claude Code command — run it in the terminal`); return; }
     send(`/${name}${rest ? " " + rest : ""}`); setText("");
@@ -318,7 +351,7 @@ function SessionPane({ p, s, index, multi, focused }: { p: Project; s?: Session;
   // When Claude finishes by asking you something, offer the likely answer as grey text in the box (→ to use it), like the CLI.
   // The option Claude marks as recommended needs no model call; otherwise Claude is asked briefly on the side.
   useEffect(() => {
-    if (!s || s.status !== "done" || !settings.suggestPrompts) return; const sid = s.id, turn = s.turns;
+    if (!s || s.status !== "done" || !settings.suggestPrompts || s.engine === "cli") return; const sid = s.id, turn = s.turns;
     const t = setTimeout(async () => {
       const cur = useStore.getState().projects.flatMap((x) => x.sessions).find((x) => x.id === sid);
       if (!cur || cur.suggestion || cur.turns !== turn || cur.status !== "done") return;
@@ -338,7 +371,7 @@ function SessionPane({ p, s, index, multi, focused }: { p: Project; s?: Session;
     const t = text.trim(); if (!t || improving) return;
     const sid = s?.id ?? newSession(); setImproving(true);
     try {
-      const r = await ctl(sid, "side_question", { question: IMPROVE_PROMPT + t }, 90000);
+      const r = await ctl(sid, "side_question", { question: IMPROVE_PROMPT + t }, 90000); // a CLI session asks its Stream helper
       let out = String(r?.response ?? "").trim().replace(/^```[a-z]*\n?|```$/g, "").replace(/^(improved|rewritten) prompt:\s*/i, "").trim();
       if (/^["“].*["”]$/s.test(out)) out = out.slice(1, -1).trim();
       if (!out) throw new Error("empty answer");
@@ -396,7 +429,9 @@ function SessionPane({ p, s, index, multi, focused }: { p: Project; s?: Session;
       case "user": return <div key={i} className="user"><button className="uedit" aria-label="Edit and resend" title="Put this message back in the box to change it" onClick={() => { setText(m.text); setFind(null); }}>Edit</button><button className="uedit urew" aria-label="Rewind to here" title="Go back to just before this message (conversation, optionally files)" onClick={() => setScreen("rewind")}>Rewind</button>{m.images?.map((u, k) => <img key={k} className="uimg" src={u} alt="attached" />)}{m.text}</div>;
       case "text": return <Rich key={i} text={m.text} streaming={m.streaming} />;
       case "thinking": return settings.showThinking || !m.streaming ? <Thinking key={i} m={m} live={live && settings.showThinking} /> : null;
-      case "tool": return <ToolCard key={m.id || i} m={m} live={live} showThinking={settings.showThinking} />;
+      case "tool": // a question or plan already has its own card: the raw tool call would only repeat it
+        if ((m.name === "AskUserQuestion" || m.name === "ExitPlanMode") && s.msgs.some((x) => (x.kind === "ask" || x.kind === "plan") && x.toolUseId === m.id)) return null;
+        return <ToolCard key={m.id || i} m={m} live={live} showThinking={settings.showThinking} />;
       case "perm": return <PermCard key={m.id} m={m} onAnswer={(d) => answerCard(s.id, m.id, { decision: d })} />;
       case "ask": return <AskCard key={m.id} m={m} onAnswer={(answers) => answerCard(s.id, m.id, { answers })} />;
       case "plan": return <PlanCard key={m.id} m={m} onAnswer={(d, note) => answerCard(s.id, m.id, { decision: d, note })} />;
@@ -410,6 +445,7 @@ function SessionPane({ p, s, index, multi, focused }: { p: Project; s?: Session;
     <SidCtx.Provider value={s?.id ?? ""}><OpenAgent.Provider value={setAgentId}><ExpandAll.Provider value={expandAll || !!find}>
     <div className={"pane" + (focused ? " focus" : "") + (multi ? " multi" : "")} data-pane={index} onMouseDown={marginDrag} onMouseDownCapture={() => { if (s && !focused) setSession(s.id); }}
       onKeyDownCapture={(e) => { if (e.ctrlKey && !e.metaKey && !e.altKey && e.key.toLowerCase() === "c" && (s?.status === "working" || s?.status === "waiting")) { e.preventDefault(); e.stopPropagation(); stop(); } }}>
+      {s?.engine === "cli" && s.cliTerm && <CliDrawer sid={s.id} why={s.cliTerm === "auto" ? s.cliWhy ?? "" : null} onClose={() => { useStore.getState().showCliTerm(s.id, false); setTimeout(() => taRef.current?.focus(), 0); }} />}
       {multi || s?.wt ? <PaneHeader s={s} index={index} multi={multi} onReview={() => s?.wt && setDiff({ title: `${s.wt.branch} → ${s.wt.base}`, a: s.wt.baseSha, files: [] })} /> : null}
       {agentOpen && s && <AgentView m={agentOpen} all={agents} onOpen={setAgentId} onClose={() => setAgentId(null)} live={s.status === "working"} />}
       {taskOpen && s && <TaskView sid={s.id} task={s.tasks?.find((t) => t.id === taskOpen)} id={taskOpen} onClose={() => setTaskOpen(null)} />}
@@ -433,8 +469,11 @@ function SessionPane({ p, s, index, multi, focused }: { p: Project; s?: Session;
         setTimeout(() => { const t = selectedText(el); if (t) copyText(t).then((ok) => ok && flash("Copied")); }, 0);
       }}>
         {!s && <div className="empty"><div><div className="emark"><ClaudeMark s={44} /></div><div className="big">Claude</div><div>Start a session. Each session is its own Claude Code process in <b>{p.name}</b>.</div><button className="primary" onClick={() => newSession()}>New session</button></div></div>}
-        {s?.msgs.map((m, i) => renderMsg(m, i))}
+        {from > 0 && <button ref={olderRef} className="older" aria-label="Show earlier messages" onClick={showOlder}>Show {Math.min(WINDOW, from)} earlier messages · {from} not shown</button>}
+        {s?.msgs.slice(from).map((m, k) => renderMsg(m, from + k))}
         {s && (s.status === "working" || s.status === "waiting") && <ActivityLine s={s} />}
+        {s && s.status !== "working" && s.status !== "waiting" && (() => { const n = collectAgents(s.msgs).filter((a) => a.agent?.background && a.agent.status === "running").length;
+          return n > 0 ? <div className="thinking act bgwork" role="status" aria-label="Background agents"><span className="spin" />{n} agent{n > 1 ? "s are" : " is"} still working in the background · Claude continues when {n > 1 ? "they report" : "it reports"} back</div> : null; })()}
         <div ref={end} />
         {away && s && <button className="tolatest" aria-label="Jump to latest" title="Back to the latest message (follows new output again)" onClick={() => { stick.current = true; setAway(false); toEnd(); }}>↓ Latest</button>}
       </div>
@@ -458,6 +497,7 @@ function SessionPane({ p, s, index, multi, focused }: { p: Project; s?: Session;
         </div>}
         {changed > 0 && changed !== hideChanged && (!multi || focused) && <div className="changes"><Icon n="diff" c="var(--clay)" /><span>{changed} file{changed > 1 ? "s" : ""} changed</span><span className="spacer" /><button className="primary" onClick={() => setCenter("review")}>Review</button><button className="iconbtn" aria-label="Hide changes bar" title="Hide (it comes back if more files change)" onClick={() => setHideChanged(changed)}>✕</button></div>}
         {statusLine && <div className="statusline" aria-label="Status line">{statusLine}</div>}
+        {s?.engine === "cli" && s.cliWait && !s.cliTerm && <div className="card cliwait" role="status" aria-label="Waiting in the CLI"><Icon n="term" s={14} /><span><b>Claude is waiting for an answer in the CLI.</b> {s.cliWait}</span><span className="spacer" /><button className="primary" onClick={() => useStore.getState().showCliTerm(s.id, true)}>Answer in CLI</button></div>}
         <div className="composer">
           {imgs.length > 0 && <div className="imgs">{imgs.map((u, i) => <span key={i} className="imgchip"><img src={u} alt="pasted" /><button aria-label="Remove image" onClick={() => setImgs(imgs.filter((_, j) => j !== i))}>✕</button></span>)}</div>}
           <div className="tawrap">{ghost && <div className="sugghost" aria-label="Suggested prompt" title="→ or Tab to use it, or just type something else">{s!.suggestion}<kbd>→</kbd></div>}
@@ -465,6 +505,9 @@ function SessionPane({ p, s, index, multi, focused }: { p: Project; s?: Session;
             onKeyDown={(e) => {
               if (settings.vimInput && vimKey(e)) return;
               if (e.metaKey && e.shiftKey && (e.key === "i" || e.key === "I")) { e.preventDefault(); improve(); return; }
+              // Option+Enter adds a new line, like Shift+Enter (the CLI's shortcut, for those used to it)
+              if (e.key === "Enter" && e.altKey && !e.metaKey && !e.ctrlKey && !e.nativeEvent.isComposing) {
+                e.preventDefault(); document.execCommand("insertText", false, "\n"); return; } // like typing it: caret and undo stay right
               if (ghost && !e.shiftKey && !e.altKey && !e.metaKey && !e.ctrlKey && (e.key === "ArrowRight" || e.key === "Tab")) { // accept the suggestion like the CLI
                 e.preventDefault(); const t = s!.suggestion!; setText(t); dismissSuggestion(s!.id); requestAnimationFrame(() => taRef.current?.setSelectionRange(t.length, t.length)); return; }
               if (fitems.length) {
@@ -497,12 +540,14 @@ function SessionPane({ p, s, index, multi, focused }: { p: Project; s?: Session;
             <FolderChip p={p} s={s} />
             <button className={"chip" + (listening ? " on" : "")} aria-label="Voice input" aria-pressed={listening} title="Dictate your message" onClick={toggleVoice}>🎙</button>
             {s && <button className="chip" aria-label="Restart Claude" title="Restart Claude for this session: same conversation, fresh process (reloads tools, MCP servers, plugins, settings) — /restart" onClick={doRestart}>↻</button>}
-            {s?.cliId && <button className="chip" aria-label="Continue in terminal" title="Continue this conversation in the interactive Claude Code CLI, in the terminal panel (/terminal). Use it for what only the interactive CLI has, such as Artifacts." onClick={() => useStore.getState().continueInTerminal(s.id)}><Icon n="term" s={13} /></button>}
+            {s?.cliId && s.engine !== "cli" && <button className="chip" aria-label="Continue in terminal" title="Continue this conversation in the interactive Claude Code CLI, in the terminal panel (/terminal). Use it for what only the interactive CLI has, such as Artifacts." onClick={() => useStore.getState().continueInTerminal(s.id)}><Icon n="term" s={13} /></button>}
             <button className={"chip" + (improving ? " on" : "")} aria-label="Improve prompt" disabled={!text.trim() || improving} title="Improve: fix grammar and turn the draft into a clear engineering prompt (⌘⇧I). Review it, then press Enter." onClick={improve}>{improving ? "Improving…" : "✨ Improve"}</button>
             {undoText !== null && !improving && <button className="chip" aria-label="Undo improve" title="Put your original text back" onClick={() => { setText(undoText); setUndoText(null); }}>↶ Original</button>}
             {s && s.msgs.length > 0 && <button className={"chip" + (expandAll ? " on" : "")} aria-label="Expand all" aria-pressed={expandAll} title="Show every thought and tool call (Ctrl+O)" onClick={() => setExpandAll(!expandAll)}>⇱</button>}
             {s && s.msgs.length > 0 && <button className="chip" aria-label="Search conversation" title="Search this conversation" onClick={() => setFind(find === null ? "" : null)}><Icon n="search" s={13} /></button>}
             <button className={"chip" + (s?.mode === "bypassPermissions" ? " mode-warn" : "")} onClick={toggleMode} title="Cycle permission mode: Ask every time → Auto-edit → Auto (Claude decides) → Plan → Skip permissions" aria-label={`Permission mode: ${modeLabel}`}><Icon n="pencil" s={13} />{modeLabel}</button>
+            {s && <button className={"chip" + (s.engine === "cli" ? " on" : "")} aria-label="Engine" title={s.engine === "cli" ? "CLI engine: the real interactive claude runs behind this chat. Click for the stream engine (claude -p)." : "Stream engine (claude -p). Click to run the real interactive claude behind this chat instead (CLI engine)."} onClick={() => useStore.getState().setEngine(s.id, s.engine === "cli" ? "stream" : "cli")}>{s.engine === "cli" ? "CLI" : "Stream"}</button>}
+            {s?.engine === "cli" && <button className={"chip" + (s.cliTerm ? " on" : "")} aria-label="CLI screen" aria-pressed={!!s.cliTerm} title="Show the real CLI screen behind this chat (for its own dialogs and menus)" onClick={() => useStore.getState().showCliTerm(s.id, !s.cliTerm)}><Icon n="term" s={13} /></button>}
             <span className="spacer" />
             {s && <button className="chip" aria-label="Model" title="Choose the model (/model)" onClick={() => setPicker("model")}>{(s.modelPref || s.model || "model").replace(/^claude-/, "").replace(/-\d.*$/, "")}</button>}
             {s && <button className="chip" aria-label="Effort" title="Choose how hard it thinks (/effort)" onClick={() => setPicker("effort")}>{s.effort || "effort"}</button>}

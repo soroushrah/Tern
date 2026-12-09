@@ -20,8 +20,8 @@ export type Msg =
   | { kind: "error"; text: string }
   | { kind: "notice"; text: string }
   | { kind: "perm"; id: string; tool: string; input: Record<string, unknown>; suggestions?: unknown[]; state: "pending" | "allowed" | "denied"; note?: string }
-  | { kind: "ask"; id: string; input: Record<string, unknown>; questions: Question[]; state: "pending" | "answered"; answers?: Record<string, string> }
-  | { kind: "plan"; id: string; plan: string; state: "pending" | "approved" | "rejected"; feedback?: string }
+  | { kind: "ask"; id: string; toolUseId?: string; input: Record<string, unknown>; questions: Question[]; state: "pending" | "answered"; answers?: Record<string, string> }
+  | { kind: "plan"; id: string; toolUseId?: string; plan: string; state: "pending" | "approved" | "rejected"; feedback?: string }
   | { kind: "turn"; ms: number; cost: number; usage: Usage; turns: number; model?: string }
   | { kind: "checkpoint"; before: string; after: string; files: { path: string; code: string }[]; restored?: boolean; safety?: string };
 
@@ -32,7 +32,7 @@ export type Ev =
   | { t: "stop" }
   | { t: "toolInput"; partial: string }
   | { t: "tasks"; tasks: BgTask[] }
-  | { t: "blocks"; blocks: Msg[]; parent?: string; ctx?: number; touched: string[] }
+  | { t: "blocks"; blocks: Msg[]; parent?: string; ctx?: number; touched: string[]; /** already shown live (CLI engine, through the proxy) */ streamed?: boolean }
   | { t: "results"; items: { id: string; text: string; err: boolean }[]; parent?: string }
   | { t: "agent"; toolUseId: string; patch: Partial<AgentInfo> }
   | { t: "thinkingTokens"; n: number }
@@ -43,7 +43,12 @@ export type Ev =
   | { t: "perm"; requestId: string; tool: string; input: Record<string, unknown>; toolUseId?: string; suggestions?: unknown[] }
   | { t: "notice"; text: string }
   | { t: "suggest"; text: string }
-  | { t: "commands"; names: string[] };
+  | { t: "commands"; names: string[] }
+  /** From the CLI engine: Claude started working on its own, a message typed in the CLI itself, the permission mode changed,
+   *  the CLI shows a dialog of its own (show its screen), or a slash command was handed to the CLI. */
+  | { t: "tern"; what: "busy" | "prompt" | "mode" | "terminal" | "terminal_done" | "slash" | "drop_open" | "cli_waiting"; text?: string; mode?: string }
+  /** CLI engine: how full the context is, from the CLI's status line */
+  | { t: "ctx"; used: number; size: number; parts?: { input: number; cacheRead: number; cacheWrite: number; output: number } };
 
 const rel = (p: string, root: string) => (p.startsWith(root + "/") ? p.slice(root.length + 1) : p);
 const firstLine = (s: string, n = 90) => (s.split("\n")[0] ?? "").slice(0, n);
@@ -115,7 +120,7 @@ export function parse(line: string, root: string): Ev[] {
         }
       }
       const u = j.message?.usage; const ctx = u && !parent ? (Number(u.input_tokens) || 0) + (Number(u.cache_read_input_tokens) || 0) + (Number(u.cache_creation_input_tokens) || 0) : undefined;
-      return blocks.length || ctx ? [{ t: "blocks", blocks, parent, ctx, touched }] : [];
+      return blocks.length || ctx ? [{ t: "blocks", blocks, parent, ctx, touched, streamed: j.tern_streamed === true }] : [];
     }
     case "user": {
       const c = j.message?.content; if (!Array.isArray(c)) return [];
@@ -139,6 +144,9 @@ export function parse(line: string, root: string): Ev[] {
       return [{ t: "perm", requestId: String(j.request_id), tool: String(r.tool_name), input: r.input ?? {}, toolUseId: r.tool_use_id, suggestions: r.permission_suggestions }];
     }
     case "prompt_suggestion": return j.suggestion ? [{ t: "suggest", text: String(j.suggestion) }] : [];
+    case "tern": if (j.what === "notice" && j.text) return [{ t: "notice", text: String(j.text) }]; // a /command's result, from the CLI
+      if (j.what === "context") return [{ t: "ctx", used: Number(j.used) || 0, size: Number(j.size) || 0, parts: j.parts }];
+      return ["busy", "prompt", "mode", "terminal", "terminal_done", "slash", "drop_open", "cli_waiting"].includes(j.what) ? [{ t: "tern", what: j.what, text: j.text ?? j.why ?? undefined, mode: j.mode ?? undefined }] : [];
     default: return [];
   }
 }

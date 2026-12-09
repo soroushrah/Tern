@@ -485,3 +485,9 @@ mark.fm{background:var(--amber-soft);color:inherit;border-radius:3px}
 .fbar .fcount{font-size:12px;color:var(--fa);min-width:62px;text-align:right;font-variant-numeric:tabular-nums}
 .empty .emark{display:flex;justify-content:center;margin-bottom:10px}
 .tolatest{position:sticky;bottom:6px;align-self:center;z-index:5;border:1px solid var(--bd2);background:var(--island2);color:var(--tx);border-radius:999px;padding:4px 12px;font:600 12.5px var(--sans);cursor:pointer;box-shadow:0 6px 18px rgba(0,0,0,.35)}.tolatest:hover{border-color:var(--clay)}
+/* CLI engine: the real CLI's screen behind a chat session, for its own dialogs */
+.pane{position:relative}.clidrawer{position:absolute;inset:0;z-index:40;display:flex;flex-direction:column;background:var(--island)}
+.clidhead{display:flex;align-items:center;gap:8px;padding:6px 10px;font-size:12.5px;color:var(--mu)}.clidhead b{color:var(--tx);font-weight:600}.clidhead .mu{color:var(--fa)}.clidhead .spacer{flex:1}
+.clidterm{flex:1;min-height:0;padding:2px 8px 6px}
+.cliwait{display:flex;align-items:center;gap:10px;margin:0 8px 8px;padding:10px 12px;border:1px solid var(--amber);border-radius:12px;background:color-mix(in srgb,var(--amber) 10%,var(--island));font-size:13.5px}.cliwait .spacer{flex:1}
+.stream .older{align-self:center;margin:4px auto 10px;border:1px dashed var(--bd2);background:transparent;color:var(--mu);border-radius:999px;padding:5px 14px;font-size:12.5px}.stream .older:hover{color:var(--tx);border-color:var(--clay)}

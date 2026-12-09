@@ -1,0 +1,46 @@
+# Tern
+
+A light macOS IDE with a JetBrains keymap and Claude Code built in.
+
+## Layout
+
+- `native/`: the app people install. Rust + GPUI (gpui-kit / gpui-component 0.13), edition 2024.
+  - `src/core/`: no UI (sessions, Claude engines, language servers, keymap, store, updater).
+  - `src/ui/`: the Workspace and its parts; `src/ui/chat/` is the Claude panel.
+  - `src/uitests.rs`: headless UI tests with real mouse and keyboard events; elements are found through `probe()` names.
+- `src-tauri/` and `src/`: the earlier web-view app. `native/` reuses `src-tauri/src/clieng.rs` and `tap.rs` through
+  `#[path]`, and `agents.rs`, `extras.rs`, `run.rs` through `native/build.rs`. A change there affects both apps;
+  check `cargo check` in `src-tauri/` too.
+
+## Build and test
+
+```sh
+npm ci                        # once: Mermaid is built into the app
+cd native
+cargo test                    # must pass before any push or release
+cargo build --release
+./scripts/make-installer.sh   # target/release/Tern.app + installer/Tern-<version>.pkg (also installs the `tern` command) and .dmg
+```
+Toolchain: `export PATH="$HOME/.rustup/toolchains/stable-aarch64-apple-darwin/bin:$PATH"`.
+UI tests set `TERN_NO_ENGINE=1` (no Claude, no language servers) and use a temporary state file. A fixture that does not
+parse fails the test, so the app never falls back to importing real data.
+
+To run the app against test data: `TERN_NATIVE_STATE=/tmp/state.json TERN_NO_ENGINE=1 target/release/tern-native`.
+Never point a test run at `~/.tern/native/state.json`.
+
+## Releases
+
+Pushing never releases anything. `.github/workflows/ci.yml` tests every pull request and push to `main`.
+A `v*` tag releases: `.github/workflows/release-native.yml` takes the version from the tag, builds, and attaches `Tern-<v>.zip`, `Tern-<v>.pkg` and `latest.json` to the release. Installed apps update
+from `releases/latest/download/latest.json`. Details: [RELEASING.md](RELEASING.md).
+
+- Only the maintainer creates `v*` tags (a repository ruleset enforces it). Do not create or push tags unless asked.
+- Commit messages can become the release notes: write them as a change a user would notice.
+- The updater lives in `native/src/core/update.rs` (check, download, verify, swap) and `native/src/ui/update.rs` (card, chip).
+  Keep its checks: checksum, bundle id `dev.tern.ide`, version, `codesign --verify`.
+
+## Conventions
+
+- Match the web-view app's behaviour unless the change is an improvement; no feature may get worse.
+- Stability over features: test with real data before calling something done.
+- The CLI-engine proxy (`tap.rs`) must never store or log the Authorization header.

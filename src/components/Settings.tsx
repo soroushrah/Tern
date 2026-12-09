@@ -67,6 +67,10 @@ export function Settings() {
           <div className="srow"><span>Chat font</span>
             <div className="seg">{[["sans", "Sans"], ["serif", "Serif"], ["mono", "Mono"]].map(([v, l]) => <button key={v} aria-label={`Chat font ${l}`} className={settings.chatFont === v ? "on" : ""} onClick={() => setSettings({ chatFont: v as "sans" })}>{l}</button>)}</div></div>
           <h3>Claude</h3>
+          <div className="srow"><span>Live streaming <small className="hint">CLI engine: show Claude's words, thinking and commands as they are written (a local proxy reads the CLI's answer stream; nothing is changed). Restart a session to apply.</small></span>
+            <input type="checkbox" aria-label="Live streaming" checked={settings.cliLive !== false} onChange={(e) => setSettings({ cliLive: e.target.checked })} /></div>
+          <div className="srow"><span>Engine <small className="hint">for new sessions · switch any session with its Stream / CLI chip</small></span>
+            <div className="seg">{([["cli", "CLI (real interactive claude)"], ["stream", "Stream (claude -p)"]] as const).map(([v, l]) => <button key={v} aria-label={`Engine ${v}`} className={(settings.claudeEngine ?? "cli") === v ? "on" : ""} onClick={() => setSettings({ claudeEngine: v })}>{l}</button>)}</div></div>
           <div className="srow"><span>Default permission mode for new sessions</span>
             <select aria-label="Default Claude mode" value={settings.claudeMode} onChange={(e) => { if (e.target.value === "bypassPermissions" && !confirm("Skip permissions starts Claude with --dangerously-skip-permissions: it runs any command and edits any file without asking. Continue?")) return; setSettings({ claudeMode: e.target.value }); }}>
               {MODES.map(([v, l]) => <option key={v} value={v}>{l}</option>)}

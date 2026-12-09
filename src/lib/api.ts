@@ -71,15 +71,81 @@ const demoLive = new Set<string>(); const demoTimers = new Map<string, ReturnTyp
 const demoAwait = new Map<string, (r: Record<string, any>) => void>(); const demoCost = new Map<string, number>();
 const demoEmit = (id: string, o: object) => mockListeners.forEach((l) => l({ id, line: JSON.stringify(o) }));
 const demoEv = (id: string, event: object, parent?: string) => demoEmit(id, { type: "stream_event", event, parent_tool_use_id: parent ?? null });
-function demoStart(id: string): Promise<void> { demoLive.add(id); return Promise.resolve(); }
+function demoStart(id: string, engine?: string): Promise<void> {
+  demoLive.add(id);
+  if (engine === "cli") { // demo CLI engine: the hidden CLI's screen, and the events the real engine sends
+    demoCli.add(id);
+    setTimeout(() => mockTermListeners.forEach((l) => l({ id: "clie:" + id, data: b64("\x1b[38;5;173m✻ Claude Code (demo CLI engine)\x1b[0m\r\n> ") })), 30);
+    setTimeout(() => demoEmit(id, { type: "system", subtype: "init", session_id: "demo-cli-" + id, model: "claude-opus-5-5", permissionMode: "default", engine: "cli" }), 40);
+    setTimeout(() => demoEmit(id, { type: "tern", what: "context", used: 212000, size: 1000000, parts: { input: 4, cacheRead: 205000, cacheWrite: 6800, output: 196 } }), 60); // from the status line
+  } else demoCli.delete(id);
+  return Promise.resolve();
+}
+const demoCli = new Set<string>(); let demoCliLine = "";
+/** Keys typed into the demo CLI screen: echo them; Enter sends what was typed as if you had typed it in the real CLI. */
+function demoCliKeys(id: string, data: string) {
+  mockTermListeners.forEach((l) => l({ id: "clie:" + id, data: b64(data === "\r" ? "\r\n> " : data) }));
+  if (data === "\r") { const t = demoCliLine.trim(); demoCliLine = ""; if (t) { demoEmit(id, { type: "tern", what: "prompt", text: t }); demoEmit(id, { type: "tern", what: "busy" }); demoTurn(id, t); } }
+  else demoCliLine += data;
+}
 function demoStop(id: string) { (demoTimers.get(id) ?? []).forEach(clearTimeout); demoTimers.delete(id); if (demoLive.delete(id)) setTimeout(() => mockListeners.forEach((l) => l({ id, exited: true, code: 0 })), 10); }
 function demoWrite(id: string, line: string): Promise<void> {
   if (!demoLive.has(id)) return Promise.reject("not-running");
   const j = JSON.parse(line);
-  if (j.type === "user") { const c = j.message.content; demoTurn(id, typeof c === "string" ? c : c.filter((b: any) => b.type === "text").map((b: any) => b.text).join(" ")); }
+  if (j.type === "user") {
+    const c = j.message.content; const t = typeof c === "string" ? c : c.filter((b: any) => b.type === "text").map((b: any) => b.text).join(" ");
+    if (demoCli.has(id) && t.trim().startsWith("/")) { // like the real engine: the CLI shows it; /model logs its result when its menu closes
+      demoEmit(id, { type: "tern", what: "slash", text: t }); demoEmit(id, { type: "tern", what: "terminal", why: t.split(" ")[0] + " runs in the CLI" });
+      if (t.startsWith("/status")) setTimeout(() => { demoEmit(id, { type: "tern", what: "terminal_done" }); demoEmit(id, { type: "tern", what: "notice", text: "Status dialog dismissed" }); }, 700);
+      return Promise.resolve();
+    }
+    if (demoCli.has(id) && t.includes("background reviewers")) { // background agents: launched, the turn ends, they finish later
+      demoEmit(id, { type: "tern", what: "busy" });
+      ["r1", "r2"].forEach((k, i) => {
+        demoEmit(id, { type: "assistant", message: { id: "bg" + k, content: [{ type: "tool_use", id: "toolu_" + k, name: "Agent", input: { description: "Reviewer " + (i + 1), subagent_type: "general-purpose", prompt: "review" } }] } });
+        demoEmit(id, { type: "user", message: { content: [{ type: "tool_result", tool_use_id: "toolu_" + k, content: "Async agent launched successfully. agentId: a" + k }] } });
+        demoEmit(id, { type: "system", subtype: "task_started", tool_use_id: "toolu_" + k, task_id: "a" + k, description: "Reviewer " + (i + 1), subagent_type: "general-purpose", is_backgrounded: true });
+      });
+      demoEmit(id, { type: "assistant", message: { id: "bgtxt", content: [{ type: "text", text: "Both reviewers are running; I'll report when they finish." }] } });
+      demoEmit(id, { type: "result", subtype: "success", is_error: false, result: "", total_cost_usd: 0.01, duration_ms: 100, num_turns: 1, usage: {} });
+      setTimeout(() => ["r1", "r2"].forEach((k) => demoEmit(id, { type: "system", subtype: "task_notification", tool_use_id: "toolu_" + k, status: "completed" })), 2500);
+      return Promise.resolve();
+    }
+    if (demoCli.has(id) && t.includes("double check")) { // what a restart race sent before the fix: your message echoed, an answer twice
+      demoEmit(id, { type: "tern", what: "prompt", text: t }); demoEmit(id, { type: "tern", what: "busy" });
+      const a = { type: "assistant", message: { id: "dup1", content: [{ type: "text", text: "Only once, please." }] } };
+      demoEmit(id, a); setTimeout(() => { demoEmit(id, a); demoEmit(id, { type: "result", subtype: "success", is_error: false, result: "", total_cost_usd: 0.01, duration_ms: 100, num_turns: 1, usage: {} }); }, 1400);
+      return Promise.resolve();
+    }
+    if (demoCli.has(id) && t.includes("live retry")) { // the proxy: a stream breaks off, the CLI retries, then the log line (marked streamed)
+      const ev = (e: object) => demoEmit(id, { type: "stream_event", event: e });
+      demoEmit(id, { type: "tern", what: "busy" });
+      ev({ type: "content_block_start", content_block: { type: "text", text: "" } }); ev({ type: "content_block_delta", delta: { type: "text_delta", text: "BROKEN-OFF-ATTEMPT " } });
+      setTimeout(() => {
+        demoEmit(id, { type: "tern", what: "drop_open" });
+        ev({ type: "content_block_start", content_block: { type: "text", text: "" } });
+        ["Live ", "streamed ", "answer."].forEach((x, i) => setTimeout(() => ev({ type: "content_block_delta", delta: { type: "text_delta", text: x } }), 60 * i));
+        setTimeout(() => { ev({ type: "content_block_stop" }); demoEmit(id, { type: "assistant", message: { id: "live1", content: [{ type: "text", text: "Live streamed answer." }] }, tern_streamed: true });
+          demoEmit(id, { type: "result", subtype: "success", is_error: false, result: "", total_cost_usd: 0.01, duration_ms: 100, num_turns: 1, usage: {} }); }, 300);
+      }, 300);
+      return Promise.resolve();
+    }
+    if (demoCli.has(id) && t.includes("block reply")) { // the CLI logs a whole paragraph at once
+      demoEmit(id, { type: "tern", what: "busy" });
+      demoEmit(id, { type: "assistant", message: { id: "blk" + Date.now(), content: [{ type: "text", text: "Paragraph: " + "the CLI wrote this whole paragraph at once. ".repeat(14) }] } });
+      setTimeout(() => demoEmit(id, { type: "result", subtype: "success", is_error: false, result: "", total_cost_usd: 0.01, duration_ms: 100, num_turns: 1, usage: {} }), 50);
+      return Promise.resolve();
+    }
+    if (demoCli.has(id) && t.includes("cli dialog")) { // like an MCP server asking for input: the engine shows the CLI, then the CLI goes on
+      demoEmit(id, { type: "tern", what: "busy" }); demoEmit(id, { type: "tern", what: "cli_waiting", why: "A safety check: the command removes files" });
+      setTimeout(() => demoEmit(id, { type: "tern", what: "terminal_done" }), 2500);
+    }
+    demoTurn(id, t);
+  }
   else if (j.type === "control_response") { const k = demoAwait.get(j.response.request_id); if (k) { demoAwait.delete(j.response.request_id); k(j.response.response); } }
   else if (j.type === "control_request") {
     const r = j.request;
+    if (demoCli.has(id) && r.subtype !== "interrupt" && r.subtype !== "set_permission_mode") { demoEmit(id, { type: "control_response", response: { subtype: "error", request_id: j.request_id, error: `cli-engine: ${r.subtype} is not available with the CLI engine` } }); return Promise.resolve(); }
     if (r.subtype === "interrupt") {
       (demoTimers.get(id) ?? []).forEach(clearTimeout); demoTimers.set(id, []);
       demoEmit(id, { type: "control_response", response: { subtype: "success", request_id: j.request_id, response: { still_queued: [] } } });
@@ -137,7 +203,9 @@ function demoTurn(id: string, prompt: string) {
       usage: { input_tokens: 6, output_tokens: 412, cache_read_input_tokens: 18200, cache_creation_input_tokens: 940, output_tokens_details: { thinking_tokens: 96 } }, modelUsage: { "claude-sonnet-5-5": { contextWindow: 1000000 } } });
     if (!p.includes("decide")) at(120, () => emit({ type: "prompt_suggestion", suggestion: "Now add tests for the new code" }));
   });
-  const ask = (reqId: string, tool: string, input: object, then: (r: Record<string, any>) => void) => { demoAwait.set(reqId, then); emit({ type: "control_request", request_id: reqId, request: { subtype: "can_use_tool", tool_name: tool, input, tool_use_id: "tu-" + reqId, permission_suggestions: [{ type: "setMode", mode: "acceptEdits", destination: "session" }] } }); };
+  const ask = (reqId: string, tool: string, input: object, then: (r: Record<string, any>) => void) => { demoAwait.set(reqId, then);
+    if (tool === "AskUserQuestion" || tool === "ExitPlanMode") emit({ type: "assistant", message: { content: [{ type: "tool_use", id: "tu-" + reqId, name: tool, input }] } }); // the tool call itself, like the real CLI
+    emit({ type: "control_request", request_id: reqId, request: { subtype: "can_use_tool", tool_name: tool, input, tool_use_id: "tu-" + reqId, permission_suggestions: [{ type: "setMode", mode: "acceptEdits", destination: "session" }] } }); };
   const p = prompt.toLowerCase();
   at(60, () => emit({ type: "system", subtype: "init", session_id: "demo-" + id, model: "claude-sonnet-5-5", claude_code_version: "2.1.335", permissionMode: "acceptEdits", tools: new Array(69).fill("t"),
     mcp_servers: [{ name: "browser-use", status: "connected" }, { name: "drawio", status: "connected" }, { name: "pycharm", status: "failed" }], agents: ["Explore", "general-purpose", "Plan"], skills: ["pdf", "docx"], plugins: [{ name: "figma" }], slash_commands: ["review", "pdf"] }));
@@ -248,12 +316,17 @@ export const api = {
   gitAdd: (root: string, path: string): Promise<void> => (inTauri ? invoke("git_add", { root, path }) : Promise.resolve()),
   gitCommit: (root: string, message: string): Promise<string> => (inTauri ? invoke("git_commit", { root, message }) : Promise.resolve("demo")),
   searchFiles: (root: string, includeIgnored = false): Promise<string[]> => (inTauri ? invoke("search_files", { root, includeIgnored }) : Promise.resolve(Object.keys(demoFiles))),
-  claudeStart: (a: { id: string; cwd: string; resume?: string; mode?: string; model?: string; effort?: string; fork?: boolean; suggest?: boolean; addDirs?: string[]; chrome?: boolean }): Promise<void> =>
-    inTauri ? invoke("claude_start", { ...a, addDirs: a.addDirs?.length ? a.addDirs : null, chrome: a.chrome ?? null, resume: a.resume ?? null, model: a.model ?? null, effort: a.effort ?? null, fork: a.fork ?? null, suggest: a.suggest ?? null }) : demoStart(a.id),
+  claudeStart: (a: { id: string; cwd: string; resume?: string; mode?: string; model?: string; effort?: string; fork?: boolean; suggest?: boolean; addDirs?: string[]; chrome?: boolean; engine?: string; tap?: boolean }): Promise<void> =>
+    inTauri ? invoke("claude_start", { ...a, addDirs: a.addDirs?.length ? a.addDirs : null, chrome: a.chrome ?? null, resume: a.resume ?? null, model: a.model ?? null, effort: a.effort ?? null, fork: a.fork ?? null, suggest: a.suggest ?? null, engine: a.engine ?? null, tap: a.tap ?? null }) : demoStart(a.id, a.engine),
+  /** CLI engine: keys typed into the real CLI screen (the drawer), and its size. */
+  clieKeys: (id: string, data: string): Promise<void> => (inTauri ? invoke("clieng_keys", { id, data }) : (demoCliKeys(id, data), Promise.resolve())),
+  clieResize: (id: string, cols: number, rows: number): Promise<void> => (inTauri ? invoke("clieng_resize", { id, cols, rows }) : Promise.resolve()),
   claudeWrite: (id: string, line: string): Promise<void> => (inTauri ? invoke("claude_write", { id, line }) : demoWrite(id, line)),
   shellExec: (cwd: string, cmd: string): Promise<string> => (inTauri ? invoke("shell_exec", { cwd, cmd }) : Promise.resolve(`$ ${cmd}\n(demo) ran in ${cwd}`)),
   readImage: (path: string): Promise<string> => (inTauri ? invoke("read_image", { path }) : Promise.reject("demo")),
   claudeRewind: (root: string, id: string, keep: number): Promise<string> => (inTauri ? invoke("claude_rewind", { root, id, keep }) : Promise.resolve("demo-rewound-" + id)),
+  /** macOS Dictation into the focused field (the app window has no working web speech engine). */
+  startDictation: (): Promise<void> => (inTauri ? invoke("start_dictation") : Promise.reject("not in the app")),
   homeDir: (): Promise<string> => (inTauri ? invoke("home_dir") : Promise.resolve("/Users/demo")),
   claudeSlash: (root: string): Promise<Slash[]> => (inTauri ? invoke("claude_slash", { root }) : Promise.resolve([
     { name: "review", desc: "Review the current changes", source: "project" }, { name: "pdf", desc: "Read and edit PDFs", source: "skill" }])),
@@ -263,7 +336,9 @@ export const api = {
     { id: "demo-old-3", title: "migrate ranker to async", mtime: Math.floor(Date.now() / 1000) - 86400 * 12, turns: 2, branch: "" }])),
   claudeTranscript: (root: string, id: string): Promise<string[]> => (inTauri ? invoke("claude_transcript", { root, id }) : Promise.resolve([
     JSON.stringify({ type: "user", message: { role: "user", content: "fix the cart drawer count" } }),
-    JSON.stringify({ type: "assistant", message: { content: [{ type: "text", text: "Done: the drawer now shows the item count." }] } })])),
+    JSON.stringify({ type: "assistant", message: { id: "dm1", model: "claude-opus-5-5", usage: { input_tokens: 12, output_tokens: 80, cache_read_input_tokens: 18000, cache_creation_input_tokens: 2000 }, content: [{ type: "tool_use", id: "dt1", name: "Read", input: { file_path: root + "/resources/js/cart.ts" } }] } }),
+    JSON.stringify({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: "dt1", content: "export const count = 0;" }] } }),
+    JSON.stringify({ type: "assistant", message: { id: "dm2", model: "claude-opus-5-5", usage: { input_tokens: 4, output_tokens: 40, cache_read_input_tokens: 20000, cache_creation_input_tokens: 100 }, content: [{ type: "text", text: "Done: the drawer now shows the **item count**." }] } })])),
   // WKWebView blocks window.open; links must go through the opener plugin.
   openUrl: (url: string): Promise<void> => (inTauri ? openUrl(url) : (window.open(url, "_blank"), Promise.resolve())),
   claudeStop: (id: string): Promise<void> => (inTauri ? invoke("claude_stop", { id }) : (demoStop(id), Promise.resolve())),

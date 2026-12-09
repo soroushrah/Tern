@@ -28,3 +28,5 @@ e2e/out
 tsconfig.node.tsbuildinfo
 installer
 .claude-session/
+native/target/
+native/dist/

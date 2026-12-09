@@ -1,0 +1,53 @@
+# Every pull request and every push to main: run the tests.
+# On main it also builds the release app, so the build cache a release tag uses is warm (a tag can only read
+# caches saved on the default branch): a release then compiles only Tern's own code.
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci --ignore-scripts
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: native
+          shared-key: native-test
+      - name: Test
+        working-directory: native
+        run: cargo test
+
+  warm-release-cache:
+    if: github.event_name == 'push'
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci --ignore-scripts
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: native
+          shared-key: native-release
+      - name: Release build (fills the cache release tags use)
+        working-directory: native
+        run: cargo build --release

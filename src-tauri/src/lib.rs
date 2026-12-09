@@ -5,12 +5,14 @@ use std::{
     io::{BufRead, BufReader},
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::Mutex,
+    sync::{Arc, Mutex},
 };
 pub mod extras;
 pub mod run;
 pub mod agents;
 pub mod publish;
+pub mod clieng;
+pub mod tap;
 use tauri::{AppHandle, Emitter, Manager, State};
 
 const MAX_FILE_BYTES: u64 = 5 * 1024 * 1024;
@@ -274,7 +276,11 @@ pub fn live_args(mode: &str, resume: Option<&str>, model: Option<&str>, effort: 
 fn claude_start<R: tauri::Runtime>(
     app: AppHandle<R>, live: State<LiveClaude>, id: String, cwd: String, resume: Option<String>, mode: Option<String>,
     model: Option<String>, effort: Option<String>, fork: Option<bool>, suggest: Option<bool>, add_dirs: Option<Vec<String>>, chrome: Option<bool>,
+    engine: Option<String>, engines: State<CliEngines>, tap: Option<bool>,
 ) -> Result<(), String> {
+    if engine.as_deref() == Some("cli") {
+        return start_cli_engine(app, engines, id, cwd, resume, mode, model, effort, fork.unwrap_or(false), add_dirs.unwrap_or_default(), tap.unwrap_or(true));
+    }
     if live.0.lock().unwrap().contains_key(&id) { return Ok(()); }
     let args = live_args(&mode.unwrap_or_else(|| "acceptEdits".into()), resume.as_deref(), model.as_deref(), effort.as_deref(), fork.unwrap_or(false), suggest.unwrap_or(false), &add_dirs.unwrap_or_default(), chrome.unwrap_or(false));
     let path = format!("{}:/opt/homebrew/bin:/usr/local/bin", std::env::var("PATH").unwrap_or_default());
@@ -306,21 +312,58 @@ fn claude_start<R: tauri::Runtime>(
     Ok(())
 }
 
+/// CLI-engine sessions: the real interactive claude in a hidden terminal (see clieng.rs).
+#[derive(Default)]
+pub struct CliEngines(Mutex<HashMap<String, Arc<clieng::Eng>>>);
+
+#[allow(clippy::too_many_arguments)]
+fn start_cli_engine<R: tauri::Runtime>(app: AppHandle<R>, engines: State<CliEngines>, id: String, cwd: String, resume: Option<String>, mode: Option<String>,
+    model: Option<String>, effort: Option<String>, fork: bool, add_dirs: Vec<String>, tap: bool) -> Result<(), String> {
+    if engines.0.lock().unwrap().contains_key(&id) { return Ok(()); }
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?.to_string_lossy().to_string();
+    let session = clieng::Sess { resume: resume.filter(|r| !r.is_empty()), fork, new_id: clieng::new_uuid(), mode: mode.unwrap_or_else(|| "acceptEdits".into()), model, effort, add_dirs, tap };
+    let (a1, a2, a3, i1, i2, i3) = (app.clone(), app.clone(), app.clone(), id.clone(), id.clone(), id.clone());
+    let emit: clieng::Emit = Arc::new(move |v| { let _ = a1.emit("claude", serde_json::json!({"id": i1, "line": v.to_string()})); });
+    let emit_term: clieng::EmitTerm = Arc::new(move |b| { use base64::Engine; let _ = a2.emit("term", serde_json::json!({"id": format!("clie:{i2}"), "data": base64::engine::general_purpose::STANDARD.encode(b)})); });
+    let token = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0);
+    let on_exit: clieng::OnExit = Arc::new(move |code| {
+        // a restart: the old engine ends after its successor started; it must not remove or end the new one
+        let st = a3.state::<CliEngines>();
+        let (mine, newer_running) = { let mut m = st.0.lock().unwrap(); let mine = m.get(&i3).is_some_and(|e| e.token == token); if mine { m.remove(&i3); } (mine, m.contains_key(&i3)) };
+        if mine || !newer_running { let _ = a3.emit("claude", serde_json::json!({"id": i3, "exited": true, "code": code})); }
+    });
+    let eng = clieng::Eng::start(clieng::Start { id: id.clone(), cwd, claude: claude_bin(), exe, session, home: extras::home(), token }, emit, emit_term, on_exit)?;
+    engines.0.lock().unwrap().insert(id, Arc::new(eng));
+    Ok(())
+}
+
+/// Keys typed into the real CLI screen (the drawer) of a CLI-engine session.
 #[tauri::command]
-fn claude_write(live: State<LiveClaude>, id: String, line: String) -> Result<(), String> {
+fn clieng_keys(engines: State<CliEngines>, id: String, data: String) -> Result<(), String> {
+    let e = engines.0.lock().unwrap().get(&id).cloned().ok_or("not-running")?; e.keys(&data)
+}
+#[tauri::command]
+fn clieng_resize(engines: State<CliEngines>, id: String, cols: u16, rows: u16) {
+    if let Some(e) = engines.0.lock().unwrap().get(&id).cloned() { e.resize(cols, rows); }
+}
+
+#[tauri::command]
+fn claude_write(live: State<LiveClaude>, engines: State<CliEngines>, id: String, line: String) -> Result<(), String> {
     use std::io::Write;
+    if let Some(e) = engines.0.lock().unwrap().get(&id).cloned() { return e.write(&line); }
     let mut m = live.0.lock().unwrap();
     let (_, stdin) = m.get_mut(&id).ok_or("not-running")?;
     stdin.write_all(line.as_bytes()).and_then(|_| stdin.write_all(b"\n")).and_then(|_| stdin.flush()).map_err(|e| format!("not-running: {e}"))
 }
 
 #[tauri::command]
-fn claude_alive(live: State<LiveClaude>, id: String) -> bool {
-    live.0.lock().unwrap().contains_key(&id)
+fn claude_alive(live: State<LiveClaude>, engines: State<CliEngines>, id: String) -> bool {
+    live.0.lock().unwrap().contains_key(&id) || engines.0.lock().unwrap().contains_key(&id)
 }
 
 #[tauri::command]
-fn claude_stop(state: State<Sessions>, live: State<LiveClaude>, id: String) {
+fn claude_stop(state: State<Sessions>, live: State<LiveClaude>, engines: State<CliEngines>, id: String) {
+    if let Some(e) = engines.0.lock().unwrap().remove(&id) { e.stop(); }
     if let Some(pid) = state.0.lock().unwrap().remove(&id) {
         let _ = Command::new("kill").arg(pid.to_string()).status();
     }
@@ -385,6 +428,28 @@ fn app_bundle() -> Option<String> {
     exe.ancestors().find(|a| a.extension().map(|e| e == "app").unwrap_or(false)).map(|p| p.to_string_lossy().to_string())
 }
 
+/// The mic button: starts macOS Dictation in the focused message box, exactly like Edit → Start Dictation (Fn Fn).
+/// The webview's own speech engine refuses to run inside an app window, so this is what makes voice input work.
+#[tauri::command]
+fn start_dictation<R: tauri::Runtime>(app: AppHandle<R>) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        app.run_on_main_thread(|| unsafe {
+            use objc2::runtime::AnyObject;
+            use objc2::{class, msg_send, sel};
+            let ns_app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
+            let none: *mut AnyObject = std::ptr::null_mut();
+            let _: bool = msg_send![ns_app, sendAction: sel!(startDictation:), to: none, from: none];
+        })
+        .map_err(|e| e.to_string())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = app;
+        Err("Dictation is only available on macOS".into())
+    }
+}
+
 #[tauri::command]
 fn selftest_config() -> Option<String> {
     std::env::var("TERN_SELFTEST").ok()
@@ -401,6 +466,8 @@ fn selftest_report(app: AppHandle, report: String) -> Result<(), String> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    if std::env::args().any(|a| a == clieng::HOOK_FLAG) { clieng::hook_main(); return; } // a hook call from a CLI-engine session
+    if std::env::args().any(|a| a == clieng::STATUS_FLAG) { clieng::status_main(); return; } // its status line
     if std::env::args().any(|a| a == publish::FLAG) { publish::mcp_main(); return; } // the publish_artifact MCP server for chat sessions
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
@@ -441,12 +508,13 @@ pub fn run() {
         })
         .manage(PendingOpen::default())
         .manage(LiveClaude::default())
+        .manage(CliEngines::default())
         .manage(Sessions::default())
         .manage(extras::Lsp::default())
         .manage(extras::Terms::default())
         .invoke_handler(tauri::generate_handler![
             list_dir, read_file, write_file, git_status, git_branch, git_show_head, git_restore, git_add, git_commit, search_files,
-            claude_send, claude_stop, claude_start, claude_write, claude_alive, take_pending_opens, install_cli, app_bundle, selftest_config, selftest_report,
+            claude_send, claude_stop, claude_start, claude_write, claude_alive, take_pending_opens, install_cli, app_bundle, selftest_config, selftest_report, start_dictation, clieng_keys, clieng_resize,
             extras::lsp_start, extras::lsp_send, extras::lsp_stop, extras::lsp_available, extras::lsp_install, extras::lsp_init_options,
             extras::term_open, extras::term_write, extras::term_resize, extras::term_close,
             extras::search_text, extras::index_symbols, extras::format_file, extras::formatter_name, extras::jetbrains_keymap, extras::claude_slash, extras::home_dir, extras::shell_exec, extras::claude_rewind, extras::read_image, extras::claude_history, extras::claude_transcript, run::project_info, run::toolchain, run::task_environment, run::sys_memory, run::notify, agents::wt_create, agents::wt_remove, agents::wt_merge, agents::checkpoint_create, agents::checkpoint_files, agents::checkpoint_restore, agents::git_show_rev
@@ -626,21 +694,22 @@ mod tests {
         let app = tauri::test::mock_app();
         app.manage(Sessions::default());
         app.manage(LiveClaude::default());
+        app.manage(CliEngines::default());
         let got = collect(&app, "claude");
-        claude_start(app.handle().clone(), app.state::<LiveClaude>(), "s1".into(), d.to_string_lossy().to_string(), Some("RID".into()), Some("manual".into()), Some("haiku".into()), Some("high".into()), Some(true), None, None, None).unwrap();
-        assert!(claude_alive(app.state::<LiveClaude>(), "s1".into()));
-        claude_start(app.handle().clone(), app.state::<LiveClaude>(), "s1".into(), d.to_string_lossy().to_string(), None, None, None, None, None, None, None, None).unwrap(); // idempotent
-        claude_write(app.state::<LiveClaude>(), "s1".into(), "first".into()).unwrap();
-        claude_write(app.state::<LiveClaude>(), "s1".into(), "second".into()).unwrap();
+        claude_start(app.handle().clone(), app.state::<LiveClaude>(), "s1".into(), d.to_string_lossy().to_string(), Some("RID".into()), Some("manual".into()), Some("haiku".into()), Some("high".into()), Some(true), None, None, None, None, app.state::<CliEngines>(), None).unwrap();
+        assert!(claude_alive(app.state::<LiveClaude>(), app.state::<CliEngines>(), "s1".into()));
+        claude_start(app.handle().clone(), app.state::<LiveClaude>(), "s1".into(), d.to_string_lossy().to_string(), None, None, None, None, None, None, None, None, None, app.state::<CliEngines>(), None).unwrap(); // idempotent
+        claude_write(app.state::<LiveClaude>(), app.state::<CliEngines>(), "s1".into(), "first".into()).unwrap();
+        claude_write(app.state::<LiveClaude>(), app.state::<CliEngines>(), "s1".into(), "second".into()).unwrap();
         assert!(wait_for(&got, |s| s.contains("GOT:second"), 10), "{:?}", got.lock().unwrap());
         assert!(got.lock().unwrap().join("\n").contains("GOT:first"));
-        claude_stop(app.state::<Sessions>(), app.state::<LiveClaude>(), "s1".into());
+        claude_stop(app.state::<Sessions>(), app.state::<LiveClaude>(), app.state::<CliEngines>(), "s1".into());
         assert!(wait_for(&got, |s| s.contains("\"exited\":true"), 10), "no exit event");
         assert!(wait_for(&got, |s| s.contains("ARGS"), 10), "no stderr");
         let all = got.lock().unwrap().join("\n");
         for want in ["--input-format stream-json", "--permission-prompt-tool stdio", "--permission-mode manual", "--resume RID", "--fork-session", "--model haiku", "--effort high", "--include-partial-messages"] { assert!(all.contains(want), "missing {want}: {all}"); }
 
-        assert!(claude_write(app.state::<LiveClaude>(), "s1".into(), "x".into()).is_err(), "writing after stop must fail so the UI restarts it");
+        assert!(claude_write(app.state::<LiveClaude>(), app.state::<CliEngines>(), "s1".into(), "x".into()).is_err(), "writing after stop must fail so the UI restarts it");
     }
 
     /// Installs missing formatters on first use, then formats a deliberately ugly file in each language.

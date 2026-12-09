@@ -1,0 +1,328 @@
+# Native Tern — parity checklist
+
+Every behaviour the current Tern is tested for. The native app must pass each (or do better).
+
+## ui (23)
+- [ ] welcome shown
+- [ ] project tab
+- [ ] Claude is closed by default
+- [ ] ⌘` opens Claude with the cursor in the composer
+- [ ] tree has app dir
+- [ ] editor shows PHP
+- [ ] git M marker
+- [ ] syntax highlighted (spans colored)
+- [ ] dirty dot after typing
+- [ ] saved toast
+- [ ] cmd+/ comments line
+- [ ] double shift opens search
+- [ ] search finds Order.php
+- [ ] opened file is NOT modified by Enter
+- [ ] enter opens file in tab
+- [ ] find action runs Switch Project
+- [ ] cmd+1 hides tree
+- [ ] new session tab
+- [ ] claude reply streamed
+- [ ] session done
+- [ ] the files-changed bar can be hidden
+- [ ] review shows diff view
+- [ ] review lists changed file
+
+## features (122)
+- [ ] ⌘N opens Search on the Classes tab
+- [ ] ⌘N finds the class by name
+- [ ] ⌘N result opens the class file
+- [ ] ⇧⌘N opens Search on the Files tab
+- [ ] ⇧⌘N finds a file
+- [ ] ⌃⇧F opens project text search
+- [ ] vendor option is offered
+- [ ] classes tab finds CheckoutService
+- [ ] symbol jump lands on line 17
+- [ ] text tab finds hits with file:line
+- [ ] opened Order.php
+- [ ] back goes to CheckoutService
+- [ ] forward returns to Order.php
+- [ ] reformat toast + content changed
+- [ ] terminal panel opens
+- [ ] terminal shows output
+- [ ] tree resizes by dragging (${w0}→${w1})
+- [ ] settings dialog opens
+- [ ] settings lists 4 language servers
+- [ ] light theme applied
+- [ ] theme persisted
+- [ ] tabs restored after restart
+- [ ] active tab restored with content
+- [ ] layout persisted
+- [ ] session tab closes with its x (${n0}→${await pg.locator(".island.claude .stab").count()})
+- [ ] claude docks at the bottom (wide, below editor)
+- [ ] claude docks back to the side
+- [ ] /resu suggests /resume
+- [ ] custom commands/skills are suggested
+- [ ] /resume opens the picker with grouped sessions
+- [ ] picker filters as you type
+- [ ] Enter resumes the highlighted session
+- [ ] resumed session shows its history
+- [ ] tree highlights the opened file
+- [ ] tree expands folders to reveal a file opened from search
+- [ ] ⌘F panel is readable (font ${fs.size}px, input ${Math.round(fs.w)}×${Math.round(fs.h)})
+- [ ] ⌘F highlights matches
+- [ ] ⌘-hover underlines the symbol
+- [ ] ⌘-click jumps to the declaration (Order.php opens)
+- [ ] ↓ moves the highlight with focus lost
+- [ ] Enter resumes the 2nd session by keyboard only
+- [ ] selecting chat text copies it (${lines} wrapped lines → ${clip.split("\n").length} line)
+- [ ] chat paragraph for copy test exists
+- [ ] copy on select can be turned off
+- [ ] file mentions in Claude's text become links
+- [ ] clicking a mentioned file opens it in Tern
+- [ ] maximize button is offered when files are open
+- [ ] Claude can take the full editor area (${Math.round(full.width)}px wide)
+- [ ] restore brings the editor back
+- [ ] no files open → Claude is full width (${Math.round(solo.width)}px)
+- [ ] ⌘` while Claude is open but unfocused jumps into the composer
+- [ ] ⌘` hides Claude when it has focus
+- [ ] ⌘` shows it again, and the state persists after reload
+- [ ] Claude stays open after restart
+- [ ] rail icon hides Claude
+- [ ] rail icon shows it again
+- [ ] hiding keeps the sessions and the draft
+- [ ] no extra close-panel button (sessions close with their own x)
+- [ ] typing marks the file modified
+- [ ] auto-save writes it without pressing ⌘S
+- [ ] auto-save is on by default in Settings
+- [ ] with auto-save off the file stays modified until ⌘S
+- [ ] ⌘S still saves manually
+- [ ] ⌘F opens find with the cursor in its box
+- [ ] Esc closes find
+- [ ] ⌘G opens go to line with the cursor in its box
+- [ ] Esc closes go to line
+- [ ] Esc closes go to line even when focus was lost
+- [ ] go to line 10 works
+- [ ] clicked folder is highlighted as the selection
+- [ ] ⌃⇧F from the tree scopes the search to that folder
+- [ ] scoped results come only from that folder (${scoped.length} hits)
+- [ ] clearing the scope searches the whole project
+- [ ] ⌃⇧F from the editor searches the whole project
+- [ ] every Esc is claimed by the page (${esc.length} presses)
+- [ ] Esc still closes find and the search dialog
+- [ ] ⌃R opens the Run panel
+- [ ] tasks are grouped: Capacitor, Android, iOS, Scripts
+- [ ] package.json scripts are listed (build:prod, dev, lint)
+- [ ] scripts from package.json show up as tasks
+- [ ] toolchain chips show what is installed on this Mac
+- [ ] a task whose tool is missing explains the fix instead of failing
+- [ ] running it is refused while Xcode is missing
+- [ ] Enter on a script runs it in its own terminal tab
+- [ ] a finished task shows ✓ and offers Run again
+- [ ] a failing task is marked failed
+- [ ] a second heavy build waits in the queue (RAM)
+- [ ] status bar shows what is running and queued
+- [ ] the queued build starts when the first one finishes
+- [ ] ⌘⌥K puts @file#lines for the selection into the Claude box
+- [ ] several files are open before the ⌥-click test
+- [ ] ⌥-click on a tab's × closes all the other tabs
+- [ ] two panes side by side
+- [ ] side by side = same row, left then right
+- [ ] stacked = one above the other
+- [ ] three panes
+- [ ] three = two on top, one wide pane below
+- [ ] four panes in a 2×2 grid
+- [ ] dragging a pane shows where it will drop
+- [ ] dropping on another pane swaps the two sessions
+- [ ] a finished turn that changed files leaves a checkpoint in the chat
+- [ ] clicking it shows exactly which files changed, with a diff
+- [ ] Restore rolls back and offers Undo restore
+- [ ] Undo restore puts the changes back
+- [ ] a worktree session is marked ⎇ and shows its branch
+- [ ] Review & merge lists the agent's changes with a Merge button
+- [ ] merging marks the worktree as merged
+- [ ] highlighting code shows a floating Ask Claude button
+- [ ] clicking it puts the selection in the Claude box
+- [ ] a failed task offers Ask Claude to fix
+- [ ] …and sends the command and its output to a new session
+- [ ] an opened folder becomes the active project
+- [ ] opening an already-open folder just switches to it
+- [ ] the pane shows which folder Claude runs in
+- [ ] the folder menu offers the project root and Choose another folder…
+- [ ] a running turn shows Stop
+- [ ] Ctrl+C interrupts the running Claude turn
+- [ ] the reply shows up while it is still being written (cursor, partial text)
+- [ ] when done there is one finished bubble, not a duplicate
+- [ ] ⌘1 hides the file tree completely
+- [ ] the tree stays hidden after a restart
+- [ ] ⌘1 brings it back
+
+## claude (125)
+- [ ] thinking is shown as a collapsed 'Thought for' line
+- [ ] the Read tool call is a card with its file
+- [ ] expanding a tool card shows its result
+- [ ] turn footer shows time, cost, tokens in/out, cache
+- [ ] context ring appears with the window size
+- [ ] plan usage meter shows the 5-hour window (18%)
+- [ ] session cost chip appears
+- [ ] model chip shows the model
+- [ ] a permission card asks before Write
+- [ ] status is waiting while it is open (Stop stays)
+- [ ] allowing continues the turn
+- [ ] denying tells Claude no
+- [ ] the question's raw tool call is not shown under its card (no repeat)
+- [ ] a question card with options (+ type something else)
+- [ ] the answer reaches Claude
+- [ ] several questions show as tabs, one at a time, with a Review step
+- [ ] the card takes the keyboard
+- [ ] ↓ + Enter picks SQLite and moves to the next question
+- [ ] number keys pick several in a multi-choice question
+- [ ] typing something else answers it and opens the review
+- [ ] Enter in the review sends every answer
+- [ ] the answered card shows a compact summary
+- [ ] plan card renders the plan with a code block
+- [ ] plan feedback is sent back
+- [ ] sub-agent card shows its task, type, tokens and tools
+- [ ] a finished sub-agent leaves the strip (only running ones are listed)
+- [ ] …and can be shown again with one click
+- [ ] clicking the agent opens its own view with its own steps
+- [ ] the view shows status, tokens and tool count
+- [ ] ← Main returns to the conversation
+- [ ] a message typed while Claude works is shown as queued
+- [ ] …and is sent when the turn ends
+- [ ] /mcp shows servers with their state, Reconnect and Disable
+- [ ] /usage shows the 5-hour and weekly windows from Claude Code
+- [ ] /model and /effort are separate pickers; each switches its own setting
+- [ ] /memory opens an editor for CLAUDE.md
+- [ ] @ suggests project files
+- [ ] Enter inserts the file path
+- [ ] markdown tables are rendered as tables
+- [ ] code blocks have a language label and a Copy button
+- [ ] /config edits Claude's settings.json (env var added)
+- [ ] …and shows it in the list and in the raw JSON
+- [ ] raw JSON tab shows the file
+- [ ] /permissions adds an allow rule
+- [ ] /hooks adds a hook for an event
+- [ ] /doctor checks the install, sign-in, settings and MCP
+- [ ] /output-style lists styles
+- [ ] /login shows the account with Sign in / Sign out
+- [ ] /add-dir lets you add another folder
+- [ ] /theme switches to light
+- [ ] /vim: Esc enters normal mode
+- [ ] /vim: 0 then x deletes the first letter
+- [ ] /rewind lists your earlier messages
+- [ ] rewinding removes that message and what followed, and puts it back in the box
+- [ ] a mermaid block is drawn as a diagram
+- [ ] Open larger shows the diagram in a popup with zoom
+- [ ] Esc closes the popup
+- [ ] an html block runs in a sandboxed preview
+- [ ] two sub-agents run at the same time (two running cards, two chips)
+- [ ] Ctrl+C stops the main turn and both sub-agents
+- [ ] parallel agents each finish and the main session reports
+- [ ] /model opens a filter list like /resume, on the current model
+- [ ] ↓ moves the highlight (not the history)
+- [ ] ↑ moves back up
+- [ ] typing filters the models
+- [ ] Enter picks the highlighted model and closes
+- [ ] Esc closes the model picker
+- [ ] /effort works by keyboard too
+- [ ] /config: ↑/↓ move through the settings (focus is inside the screen)
+- [ ] /config rows keep their height (not squashed)
+- [ ] the message box grows with the text (
+- [ ] …up to a maximum, then scrolls (
+- [ ] …and shrinks back when emptied
+- [ ] Shift+Enter and Option+Enter both start a new line (nothing sent)
+- [ ] Option+Enter in the middle splits the line at the cursor
+- [ ] a suggestion appears as grey text inside the message box
+- [ ] → puts the suggestion into the box as real text
+- [ ] typing something else replaces the suggestion
+- [ ] the chat never scrolls sideways
+- [ ] tool-card code blocks can scroll sideways and up/down (
+- [ ] the message box fills the composer width and never scrolls sideways
+- [ ] ✨ Improve rewrites the draft into a clear prompt in the box (not sent)
+- [ ] ↶ Original puts the user's text back
+- [ ] ⌘⇧I improves too
+- [ ] ⌘F in the chat opens conversation search with the cursor in it
+- [ ] matches are counted across the whole session (
+- [ ] matches are highlighted in place (all messages still shown)
+- [ ] Enter jumps to the next match
+- [ ] Esc closes search and clears the highlights
+- [ ] drag from the left margin selects only nearby text (
+- [ ] ↻ restarts Claude for the session and keeps the conversation
+- [ ] Continue in terminal opens a terminal tab running claude --resume for this session
+- [ ] while a reply streams, the chat follows it at the bottom
+- [ ] scrolling up stops the following: the view stays where you put it
+- [ ] a ↓ Latest button appears
+- [ ] ↓ Latest goes back to the end and following resumes
+- [ ] …and stays at the end as the reply finishes
+- [ ] after Claude asks a question, the likely answer appears as grey text in the box
+- [ ] → makes it the real prompt
+- [ ] /btw answers a side question without touching the conversation
+- [ ] /changes lists the files changed with +/− counts and opens the full review
+- [ ] /ultrareview shows exactly what the CLI answers (and only runs on click)
+- [ ] /remote-control is off until you turn it on
+- [ ] /chrome has the on/off switch
+- [ ] /skills lists real skills with descriptions
+- [ ] a voice input button is in the composer
+- [ ] a running Bash call shows its command and a ticking timer (no generic loader)
+- [ ] the activity line names the running command
+- [ ] Ctrl+B sends it to the background: a task chip appears and the turn ends
+- [ ] opening the task shows its output and Stop
+- [ ] Ctrl+X Ctrl+S interrupts and sends the new message at once (no queue)
+- [ ] ↑ in an empty box recalls the last message you sent
+- [ ] ↑ again goes further back
+- [ ] ↓ comes back to what you were typing
+- [ ] Shift+Tab cycles the permission mode
+- [ ] the cycle includes Auto (Claude decides)
+- [ ] !command runs a shell command and shows its output as a card
+- [ ] Ctrl+O expands every tool call and thought
+- [ ] code is syntax coloured
+- [ ] “Only matches” keeps only the matching messages
+- [ ] search closes and everything is back
+- [ ] Edit puts an earlier message back in the box
+- [ ] turn navigation scrolls up
+- [ ] a new session has its own (empty) history
+- [ ] ↑ recalls this session's own last message
+
+## clieng (39)
+- [ ] a new session starts on the CLI engine (the default)
+- [ ] the chip switches it to the Stream engine
+- [ ] a Stream session has Continue in terminal
+- [ ] …and back to CLI
+- [ ] a CLI session has one terminal chip (its CLI screen), not Continue in terminal
+- [ ] the same chat keeps going on the CLI engine (your message, Claude's reply)
+- [ ] /mcp hands over to the real CLI and shows its screen
+- [ ] the CLI screen fills the chat pane (input box covered too), Back to chat at the top
+- [ ] …not Tern's own MCP screen
+- [ ] …and the chat is not left 'working'
+- [ ] an interactive CLI command (/auto-mode-setup) shows the real CLI for its options
+- [ ] /status opens the CLI's own screen
+- [ ] …and when the CLI says the command is done, it closes by itself
+- [ ] …with the command's result shown in the chat
+- [ ] a paragraph that arrives at once is written out progressively (${partial} → ${full} chars)
+- [ ] a live stream that broke off (the CLI retried) leaves no trace
+- [ ] a paragraph that streamed live shows once (not written out again)
+- [ ] a message typed in the CLI itself appears in the chat, with Claude's reply
+- [ ] ✕ closes the CLI screen
+- [ ] the CLI screen chip opens it again, with what it showed before
+- [ ] a question only the CLI can take shows as a card in the chat, not a popup
+- [ ] Answer in CLI opens the real CLI
+- [ ] …and the card goes when the CLI goes on
+- [ ] changing the mode during a turn shows both: what the CLI runs now and what comes after the turn
+- [ ] …and when the turn ends, the chip shows the new mode
+- [ ] while Claude works, the next message goes straight to the CLI (no Tern queue)
+- [ ] the context ring shows on a CLI session (from the CLI's status line)
+- [ ] clicking it shows how full the context is, in the chat (not 'not available')
+- [ ] …with the CLI's own /context for the full breakdown
+- [ ] /usage shows Tern's usage screen on a CLI session (not the CLI's)
+- [ ] your message shows once even if the CLI reports it back
+- [ ] an answer that arrives twice shows once
+- [ ] after the turn, background agents still show as working
+- [ ] …and are not counted as finished
+- [ ] when they really finish, that line goes
+- [ ] ✨ Improve works on the CLI engine through its helper (rewrites the draft, nothing sent)
+- [ ] switching engines keeps the conversation going
+- [ ] Settings has a default engine for new sessions
+- [ ] no page errors
+
+## select (5)
+- [ ] ${n} drags from empty space select only the lines near the mouse (worst overshoot ${Math.round(worst)}px)
+- [ ] left margin → right margin selects exactly those lines: 
+- [ ] a drag on the text itself selects normally
+- [ ] dragging below the chat scrolls it (
+- [ ] no page errors
+

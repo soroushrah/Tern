@@ -1,0 +1,237 @@
+//! Every keymap action (actions.ts runAction): editor commands (comment, duplicate, delete/move/join lines, extend /
+//! shrink selection, next occurrence, fold, go to line, find/replace, errors), language-server commands (declaration,
+//! implementation, usages, rename, parameter info, completion), and the IDE's own (search, tabs, panels, Claude…).
+use crate::core::keymap;
+use crate::ui::shell::{Center, Workspace};
+use gpui_component::input::{EditorState, RopeExt};
+use gpui_kit::{App, Context, Entity, KeyBinding, Window};
+use serde_json::json;
+
+#[derive(Clone, PartialEq, Debug, gpui_kit::Action)]
+#[action(namespace = tern, no_json)]
+pub struct RunAction { pub id: String }
+
+pub const EDITOR_IDS: [&str; 24] = ["Find", "Replace", "GotoLine", "CommentByLineComment", "EditorDuplicate", "EditorDeleteLine", "EditorSelectWord", "EditorUnSelectWord", "SelectNextOccurrence", "MoveLineUp", "MoveLineDown", "MoveStatementUp", "MoveStatementDown",
+    "GotoDeclaration", "GotoImplementation", "FindUsages", "RenameElement", "ParameterInfo", "CodeCompletion", "GotoNextError", "GotoPreviousError", "EditorJoinLines", "CollapseRegion", "ExpandRegion"];
+
+/// Bind the keymap: editor commands inside the code editor; the rest everywhere (and inside the editor too, so its
+/// own keys never hide one of yours).
+pub fn bind(cx: &mut App, map: &[keymap::Action]) {
+    let mut b = vec![];
+    for a in map { for k in &a.keys { let Some(ks) = keymap::to_gpui(k) else { continue }; let ks: &'static str = Box::leak(ks.into_boxed_str());
+        let editor = EDITOR_IDS.contains(&a.id);
+        b.push(KeyBinding::new(ks, RunAction { id: a.id.to_string() }, Some("Input && mode == editor")));
+        if !editor { b.push(KeyBinding::new(ks, RunAction { id: a.id.to_string() }, None)); }
+    } }
+    cx.bind_keys(b);
+}
+
+fn comment_prefix(path: &str) -> (&'static str, &'static str) {
+    match crate::core::fsx::kind_of(path) { "py" | "sh" | "yml" | "toml" | "env" | "props" => ("# ", ""), "sql" => ("-- ", ""), "html" | "xml" | "blade" | "vue" | "md" => ("<!-- ", " -->"), "css" => ("/* ", " */"), _ => ("// ", "") }
+}
+
+impl Workspace {
+    fn active_editor(&self) -> Option<(String, Entity<EditorState>)> { let p = self.project()?.active.clone()?; Some((p.clone(), self.editors.docs.get(&p)?.state.clone())) }
+
+    pub fn run_keymap_action(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        // ⌘F in the Claude chat (or with no file open) searches the conversation
+        if id == "Find" && self.center != Center::Editor || id == "Find" && self.active_editor().is_none() { if let Some(s) = self.project().and_then(|p| p.active_session.clone()) { self.open_find(&s, window, cx); } return }
+        if EDITOR_IDS.contains(&id) { if self.center == Center::Editor { if let Some((path, st)) = self.active_editor() { self.editor_cmd(id, &path, &st, window, cx); } } return }
+        let p = self.project().cloned();
+        match id {
+            "SearchEverywhere" => self.open_overlay("search", window, cx), "GotoFile" => self.open_overlay("files", window, cx), "GotoClass" => self.open_overlay("classes", window, cx),
+            "RecentFiles" => { self.open_overlay("search", window, cx); if let Some(o) = self.overlay.as_mut() { o.tab = "recent".into(); } }
+            "GotoAction" => self.open_overlay("actions", window, cx), "GotoSymbol" => self.open_overlay("symbols", window, cx),
+            "FindInPath" => { let scope = if self.tree_focus.is_focused(window) { self.project().and_then(|p| p.sel_dir.clone()) } else { None }; let sel = self.active_editor().map(|(_, st)| st.read(cx).selected_value().to_string()).filter(|s| !s.is_empty() && s.len() < 80 && !s.contains('\n'));
+                self.open_overlay("text", window, cx); if let Some(o) = self.overlay.as_mut() { o.scope = scope; } if let (Some(s), Some(i)) = (sel, self.overlay.as_ref().and_then(|o| o.input.clone())) { i.update(cx, |st, cx| st.set_value(s, window, cx)); } }
+            "SaveAll" => self.save_active(cx),
+            "CloseContent" => { if let Some(a) = p.as_ref().and_then(|p| p.active.clone()) { self.close_tab(&a, cx); } }
+            "PreviousTab" | "NextTab" => if let Some(p) = p { if p.tabs.len() > 1 { let i = p.tabs.iter().position(|t| Some(&t.path) == p.active.as_ref()).unwrap_or(0) as isize; let n = p.tabs.len() as isize; let j = ((i + if id == "NextTab" { 1 } else { -1 }) % n + n) % n; let f = p.tabs[j as usize].path.clone(); self.open_file(&f, window, cx); } },
+            "Back" | "Forward" => self.nav_back(if id == "Back" { -1 } else { 1 }, window, cx),
+            "ActivateProjectToolWindow" => { self.saved.show_tree = !self.saved.show_tree; self.persist(); }
+            "ActivateTerminalToolWindow" => { if self.terms.is_empty() { self.open_term(cx); } else { self.show_term = !self.show_term; } }
+            "Tern.ToggleClaude" => {
+                let sid = p.as_ref().and_then(|p| p.active_session.clone());
+                let in_claude = sid.as_ref().and_then(|s| self.panes_ui.get(s)).is_some_and(|u| gpui_kit::Focusable::focus_handle(u.input.read(cx), cx).is_focused(window));
+                if !self.show_claude { self.show_claude = true; if let Some(s) = sid { self.focus_box(&s, window, cx); } }
+                else if !in_claude { if let Some(s) = sid { self.focus_box(&s, window, cx); } }
+                else { self.show_claude = false; if let Some((_, st)) = self.active_editor() { st.update(cx, |s, cx| s.focus(window, cx)); } }
+            }
+            "Tern.SendToClaude" => { if let Some(r) = self.selection_ref(cx) { self.ask_claude(r, window, cx); } }
+            "Tern.AgentMode" => { let enter = self.saved.show_tree || !self.show_claude; self.saved.show_tree = !enter; self.show_claude = true; self.saved.layout.claude_max = enter; self.persist(); }
+            "Tern.NewWorktreeSession" => { self.new_worktree_session(cx); self.show_claude = true; }
+            "Tern.Run" => self.open_overlay("run", window, cx), "Tern.NewSession" => { self.new_session(cx); } "Tern.SwitchProject" => self.open_overlay("switcher", window, cx),
+            "Tern.ReviewChanges" => { self.center = if self.center == Center::Review { Center::Editor } else { Center::Review }; self.review = None; }
+            "ReformatCode" => self.reformat(window, cx),
+            "ShowSettings" => self.open_overlay("settings", window, cx),
+            "Tern.ToggleTheme" => { self.saved.settings.theme = if self.saved.settings.theme == "dark" { "light".into() } else { "dark".into() }; self.retheme = true; self.persist(); }
+            "Tern.OpenFolder" => self.open_overlay("switcher", window, cx),
+            _ => {}
+        }
+        cx.notify();
+    }
+    fn focus_box(&mut self, sid: &str, window: &mut Window, cx: &mut Context<Self>) { if let Some(u) = self.panes_ui.get(sid) { let i = u.input.clone(); i.update(cx, |s, cx| s.focus(window, cx)); } }
+    /// `@file#Lx-y` plus the code itself for short selections (selectionRef).
+    pub fn selection_ref(&self, cx: &App) -> Option<String> {
+        let (path, st) = self.active_editor()?; let root = self.project()?.root.clone();
+        let s = st.read(cx); let r = s.selected_range(); let text = s.text();
+        let rel = path.strip_prefix(&format!("{root}/")).unwrap_or(&path).to_string();
+        if r.is_empty() { return Some(format!("@{rel} ")) }
+        let (l1, l2) = (text.offset_to_position(r.start).line + 1, text.offset_to_position(r.end).line + 1);
+        let code = s.selected_value().to_string();
+        Some(format!("@{rel}#L{l1}{}{}", if l2 > l1 { format!("-{l2}") } else { String::new() }, if l2 - l1 < 60 { format!("\n```\n{code}\n```\n") } else { " ".into() }))
+    }
+    /// Put text into the focused Claude pane's box (askClaude).
+    pub fn ask_claude(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
+        let sid = match self.project().and_then(|p| p.active_session.clone().or(p.sessions.first().map(|s| s.id.clone()))) { Some(s) => s, None => self.new_session(cx) };
+        let cur = self.chat.drafts.get(&sid).cloned().unwrap_or_default();
+        self.set_draft(&sid, format!("{}{text}", if cur.is_empty() { String::new() } else { format!("{}\n", cur.trim_end()) }), cx);
+        self.show_claude = true; let _ = window;
+    }
+    /// Reformat Code (⌘⌥L): the project's formatter (Pint, Prettier, ruff/black, rustfmt), set up the first time.
+    pub fn reformat(&mut self, _window: &mut Window, cx: &mut Context<Self>) { if let Some((path, _)) = self.active_editor() { self.reformat_path(path, cx); } }
+    pub fn reformat_path(&mut self, path: String, cx: &mut Context<Self>) {
+        let Some(root) = self.project().map(|p| p.root.clone()) else { return };
+        let _ = self.editors.save(&path, cx);
+        if crate::core::files::formatters::formatter_for(std::path::Path::new(&root), std::path::Path::new(&path)).is_none() { self.flash("Setting up the formatter (first time only)…", cx); }
+        let (p2, r2) = (path.clone(), root.clone());
+        cx.spawn(async move |w, cx| {
+            let r = cx.background_executor().spawn(async move { futures::executor::block_on(crate::core::files::formatters::format_file(r2, p2)) }).await;
+            let _ = w.update(cx, |w, cx| { match r { Ok(tool) => { w.reload_clean(cx); w.flash(&format!("Formatted with {tool}"), cx); } Err(e) => w.flash(&e.chars().take(140).collect::<String>(), cx) } w.refresh_git(); });
+        }).detach();
+    }
+
+    fn editor_cmd(&mut self, id: &str, path: &str, st: &Entity<EditorState>, window: &mut Window, cx: &mut Context<Self>) {
+        let text = st.read(cx).value().to_string(); let sel = st.read(cx).selected_range();
+        let line_start = |o: usize| text[..o.min(text.len())].rfind('\n').map(|i| i + 1).unwrap_or(0);
+        let line_end = |o: usize| text[o.min(text.len())..].find('\n').map(|i| o + i).unwrap_or(text.len());
+        let (ls, le) = (line_start(sel.start), line_end(if sel.end > sel.start && text[..sel.end].ends_with('\n') { sel.end - 1 } else { sel.end }));
+        let replace = |st: &Entity<EditorState>, range: std::ops::Range<usize>, new: String, after: std::ops::Range<usize>, window: &mut Window, cx: &mut Context<Workspace>| {
+            st.update(cx, |s, cx| { s.set_selected_range(range, cx); s.replace(new, window, cx); s.set_selected_range(after, cx); });
+        };
+        match id {
+            "Find" => window.dispatch_action(Box::new(gpui_component::input::Search), cx),
+            "Replace" => window.dispatch_action(Box::new(gpui_component::input::Replace), cx),
+            "CodeCompletion" => window.dispatch_action(Box::new(gpui_component::input::ShowCompletions), cx),
+            "GotoDeclaration" => { if self.lsp_ready(path) { window.dispatch_action(Box::new(gpui_component::input::GoToDefinition), cx); } else { self.goto_symbol_fallback(&text, sel.start, window, cx); } }
+            "GotoLine" => self.open_overlay("gotoline", window, cx),
+            "CommentByLineComment" => {
+                let (pre, post) = comment_prefix(path); let block = &text[ls..le];
+                let lines: Vec<&str> = block.split('\n').collect();
+                let all = lines.iter().filter(|l| !l.trim().is_empty()).all(|l| l.trim_start().starts_with(pre.trim_end()));
+                let indent = lines.iter().filter(|l| !l.trim().is_empty()).map(|l| l.len() - l.trim_start().len()).min().unwrap_or(0);
+                let out: Vec<String> = lines.iter().map(|l| if l.trim().is_empty() { l.to_string() } else if all {
+                    let i = l.len() - l.trim_start().len(); let rest = l.trim_start().strip_prefix(pre).or_else(|| l.trim_start().strip_prefix(pre.trim_end())).unwrap_or(l.trim_start()); let rest = if post.is_empty() { rest.to_string() } else { rest.strip_suffix(post).or_else(|| rest.strip_suffix(post.trim_start())).unwrap_or(rest).to_string() }; format!("{}{rest}", &l[..i])
+                } else { format!("{}{pre}{}{post}", &l[..indent.min(l.len())], &l[indent.min(l.len())..]) }).collect();
+                let new = out.join("\n"); let delta = new.len() as isize - block.len() as isize;
+                let after = if sel.is_empty() { let c = (sel.start as isize + if all { delta.max(-((sel.start - ls) as isize)) } else { pre.len() as isize }).max(ls as isize) as usize; c..c } else { ls..(le as isize + delta) as usize };
+                replace(st, ls..le, new, after, window, cx);
+            }
+            "EditorDuplicate" => { if sel.is_empty() { let line = text[ls..le].to_string(); let c = sel.start + line.len() + 1; replace(st, le..le, format!("\n{line}"), c..c, window, cx); } else { let s = text[sel.clone()].to_string(); let e = sel.end + s.len(); replace(st, sel.end..sel.end, s, sel.end..e, window, cx); } }
+            "EditorDeleteLine" => { let end = if le < text.len() { le + 1 } else { le }; let start = if end == le && ls > 0 { ls - 1 } else { ls }; let c = start.min(text.len()); replace(st, start..end, String::new(), c..c, window, cx); }
+            "MoveLineUp" | "MoveStatementUp" => { if ls == 0 { return } let ps = line_start(ls - 1); let above = text[ps..ls - 1].to_string(); let cur = text[ls..le].to_string(); let off = sel.start - ls; let nc = ps + off; replace(st, ps..le, format!("{cur}\n{above}"), nc..nc + (sel.end - sel.start), window, cx); }
+            "MoveLineDown" | "MoveStatementDown" => { if le >= text.len() { return } let ne = line_end(le + 1); let below = text[le + 1..ne].to_string(); let cur = text[ls..le].to_string(); let nc = ls + below.len() + 1 + (sel.start - ls); replace(st, ls..ne, format!("{below}\n{cur}"), nc..nc + (sel.end - sel.start), window, cx); }
+            "EditorJoinLines" => { if le >= text.len() { return } let ne = line_end(le + 1); let next = text[le + 1..ne].trim_start().to_string(); let c = le + 1; replace(st, le..ne, format!(" {next}"), c..c, window, cx); }
+            "SelectNextOccurrence" => {
+                let (needle, from) = if sel.is_empty() { let s = text[..sel.start].rfind(|c: char| !(c.is_alphanumeric() || c == '_')).map(|i| i + 1).unwrap_or(0); let e = text[sel.start..].find(|c: char| !(c.is_alphanumeric() || c == '_')).map(|i| sel.start + i).unwrap_or(text.len()); if s == e { return } st.update(cx, |x, cx| x.set_selected_range(s..e, cx)); (text[s..e].to_string(), None) } else { (text[sel.clone()].to_string(), Some(st.read(cx).selections().iter().map(|r| r.0.end).max().unwrap_or(sel.end))) };
+                if let Some(from) = from { let hit = text[from..].find(&needle).map(|i| from + i).or_else(|| text.find(&needle)); if let Some(h) = hit { if !st.read(cx).selections().iter().any(|r| r.0.start == h) { st.update(cx, |x, cx| x.add_selection(h..h + needle.len(), cx)); } } }
+            }
+            "EditorSelectWord" | "EditorUnSelectWord" => {
+                let stack = self.sel_stack.entry(path.to_string()).or_default();
+                if id == "EditorUnSelectWord" { if let Some(prev) = stack.pop() { st.update(cx, |x, cx| x.set_selected_range(prev, cx)); } return }
+                stack.push(sel.clone());
+                let word = || { let s = text[..sel.start].rfind(|c: char| !(c.is_alphanumeric() || c == '_')).map(|i| i + 1).unwrap_or(0); let e = text[sel.end..].find(|c: char| !(c.is_alphanumeric() || c == '_')).map(|i| sel.end + i).unwrap_or(text.len()); s..e };
+                let w = word();
+                let next = if sel.is_empty() || (w.start < sel.start || w.end > sel.end) && w.len() > sel.len() { w } else {
+                    // the enclosing brackets / quotes, then the line, then everything
+                    let pairs = [('(', ')'), ('[', ']'), ('{', '}'), ('"', '"'), ('\'', '\''), ('`', '`')];
+                    let mut best: Option<std::ops::Range<usize>> = None;
+                    for (o, c) in pairs { let b = text.as_bytes(); let mut depth = 0i32; let mut i = sel.start; let mut open = None;
+                        while i > 0 { i -= 1; let ch = b[i] as char; if ch == c && o != c { depth += 1; } else if ch == o { if depth == 0 { open = Some(i); break } depth -= 1; } }
+                        if let Some(op) = open { let mut d = 0i32; let mut j = sel.end; let mut close = None; while j < b.len() { let ch = b[j] as char; if ch == o && o != c { d += 1; } else if ch == c { if d == 0 { close = Some(j); break } d -= 1; } j += 1; }
+                            if let Some(cl) = close { let inner = op + 1..cl; let r = if inner.start == sel.start && inner.end == sel.end { op..cl + 1 } else { inner }; if r.len() > sel.len() && best.as_ref().is_none_or(|b| r.len() < b.len()) { best = Some(r); } } } }
+                    best.unwrap_or_else(|| if sel.start == ls && sel.end == le { 0..text.len() } else { ls..le })
+                };
+                st.update(cx, |x, cx| x.set_selected_range(next, cx));
+            }
+            "CollapseRegion" | "ExpandRegion" => { let line = text[..sel.start].matches('\n').count(); let fold = id == "CollapseRegion";
+                st.update(cx, |x, cx| { let best = x.fold_candidates().iter().filter(|f| f.start_line <= line && f.end_line >= line).max_by_key(|f| f.start_line).map(|f| f.start_line); if let Some(l) = best { x.set_folded(l, fold, cx); } }); }
+            "GotoNextError" | "GotoPreviousError" => {
+                let ranges: Vec<usize> = st.read(cx).diagnostics().map(|d| d.range(0..text.len()).map(|e| e.range.start).collect()).unwrap_or_default();
+                let t = if id == "GotoNextError" { ranges.iter().copied().filter(|&o| o > sel.start).min().or(ranges.iter().copied().min()) } else { ranges.iter().copied().filter(|&o| o < sel.start).max().or(ranges.iter().copied().max()) };
+                match t { Some(o) => st.update(cx, |x, cx| x.set_selected_range(o..o, cx)), None => self.flash("No problems in this file", cx) }
+            }
+            "GotoImplementation" | "FindUsages" | "RenameElement" | "ParameterInfo" => self.lsp_cmd(id, path, st, window, cx),
+            _ => {}
+        }
+        st.update(cx, |s, cx| s.focus(window, cx));
+    }
+    fn lsp_ready(&self, path: &str) -> bool {
+        let Some(root) = self.project().map(|p| p.root.clone()) else { return false };
+        crate::core::lsp::lang_info(path).is_some_and(|i| self.lsp.servers.lock().unwrap().contains_key(&format!("{root}::{}", i.group)))
+    }
+    /// ⌘-click / ⌘B with no language server: Tern's own symbol index (gotoDefinitionAt).
+    fn goto_symbol_fallback(&mut self, text: &str, at: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let s = text[..at.min(text.len())].rfind(|c: char| !(c.is_alphanumeric() || c == '_')).map(|i| i + 1).unwrap_or(0);
+        let e = text[at.min(text.len())..].find(|c: char| !(c.is_alphanumeric() || c == '_')).map(|i| at + i).unwrap_or(text.len());
+        let word = text[s..e].to_string(); if word.is_empty() { return }
+        let Some(root) = self.project().map(|p| p.root.clone()) else { return };
+        let hits: Vec<serde_json::Value> = futures::executor::block_on(crate::core::files::search::index_symbols(root, Some(false))).iter().filter_map(|x| serde_json::to_value(x).ok()).filter(|x| x["name"] == word.as_str()).collect();
+        match hits.len() {
+            0 => self.flash(&format!("No declaration found for “{word}”"), cx),
+            1 => { let p = hits[0]["path"].as_str().unwrap_or("").to_string(); let l = hits[0]["line"].as_u64().unwrap_or(1) as usize; self.open_file(&p, window, cx); self.goto_line(&p, l, window, cx); }
+            _ => { self.open_overlay("symbols", window, cx); if let Some(i) = self.overlay.as_ref().and_then(|o| o.input.clone()) { i.update(cx, |s, cx| s.set_value(word, window, cx)); } }
+        }
+    }
+    fn lsp_cmd(&mut self, id: &str, path: &str, st: &Entity<EditorState>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(root) = self.project().map(|p| p.root.clone()) else { return };
+        let Some(info) = crate::core::lsp::lang_info(path) else { self.flash("No language server for this file (see Settings ⌘,)", cx); return };
+        let Some(srv) = self.lsp.servers.lock().unwrap().get(&format!("{root}::{}", info.group)).cloned() else { self.flash("No language server for this file (see Settings ⌘,)", cx); return };
+        let (text, off) = { let s = st.read(cx); (s.text().clone(), s.cursor()) };
+        srv.sync(path, info.lang_id, &text.to_string());
+        let pos = text.offset_to_position(off); let uri = crate::core::lsp::uri_of(path);
+        let base = json!({"textDocument": {"uri": uri}, "position": {"line": pos.line, "character": pos.character}});
+        if id == "RenameElement" { self.rename_at = Some((path.to_string(), pos.line, pos.character)); self.open_overlay("rename", window, cx); return }
+        let (method, params) = match id { "GotoImplementation" => ("textDocument/implementation", base), "FindUsages" => ("textDocument/references", { let mut b = base; b["context"] = json!({"includeDeclaration": true}); b }), _ => ("textDocument/signatureHelp", base) };
+        let rx = srv.request(method, params); let id = id.to_string();
+        cx.spawn_in(window, async move |w, cx| {
+            let r = rx.await;
+            let _ = w.update_in(cx, |w, window, cx| {
+                let v = match r { Ok(Ok(v)) => v, Ok(Err(e)) => { w.flash(&e, cx); return } Err(_) => return };
+                let locs: Vec<(String, usize, String)> = v.as_array().cloned().unwrap_or_else(|| if v.is_object() { vec![v.clone()] } else { vec![] }).iter().filter_map(|l| { let uri = l["uri"].as_str().or(l["targetUri"].as_str())?; let r = if l["range"].is_object() { &l["range"] } else { &l["targetSelectionRange"] }; let p = crate::core::lsp::path_of(uri); let line = r["start"]["line"].as_u64()? as usize + 1; let t = std::fs::read_to_string(&p).ok().and_then(|t| t.lines().nth(line - 1).map(|s| s.trim().to_string())).unwrap_or_default(); Some((p, line, t)) }).collect();
+                match id.as_str() {
+                    "ParameterInfo" => { let sig = v["signatures"][v["activeSignature"].as_u64().unwrap_or(0) as usize]["label"].as_str().unwrap_or("").to_string(); if sig.is_empty() { w.flash("No parameter info here", cx); } else { w.param_info = Some(sig); cx.notify(); } }
+                    _ if locs.is_empty() => w.flash(if id == "FindUsages" { "No usages found" } else { "No implementation found" }, cx),
+                    _ if locs.len() == 1 && id == "GotoImplementation" => { let (p, l, _) = locs[0].clone(); w.open_file(&p, window, cx); w.goto_line(&p, l, window, cx); }
+                    _ => { w.open_overlay("search", window, cx); if let Some(o) = w.overlay.as_mut() { o.tab = "text".into(); o.hits = locs.into_iter().map(|(p, l, t)| json!({"path": p, "line": l, "col": 1, "text": t})).collect(); o.fixed = true; } }
+                }
+            });
+        }).detach();
+    }
+    /// Rename (⇧F6): ask the language server for the edits and apply them to every file.
+    pub fn do_rename(&mut self, new_name: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((path, line, ch)) = self.rename_at.take() else { return };
+        let Some(root) = self.project().map(|p| p.root.clone()) else { return };
+        let Some(info) = crate::core::lsp::lang_info(&path) else { return };
+        let Some(srv) = self.lsp.servers.lock().unwrap().get(&format!("{root}::{}", info.group)).cloned() else { return };
+        let rx = srv.request("textDocument/rename", json!({"textDocument": {"uri": crate::core::lsp::uri_of(&path)}, "position": {"line": line, "character": ch}, "newName": new_name}));
+        cx.spawn_in(window, async move |w, cx| {
+            let r = rx.await;
+            let _ = w.update_in(cx, |w, _window, cx| {
+                let v = match r { Ok(Ok(v)) => v, Ok(Err(e)) => { w.flash(&e, cx); return } Err(_) => return };
+                let mut files: std::collections::HashMap<String, Vec<lsp_types::TextEdit>> = Default::default();
+                if let Some(ch) = v["changes"].as_object() { for (u, e) in ch { files.insert(crate::core::lsp::path_of(u), serde_json::from_value(e.clone()).unwrap_or_default()); } }
+                for d in v["documentChanges"].as_array().cloned().unwrap_or_default() { if let Some(u) = d["textDocument"]["uri"].as_str() { files.entry(crate::core::lsp::path_of(u)).or_default().extend(serde_json::from_value::<Vec<lsp_types::TextEdit>>(d["edits"].clone()).unwrap_or_default()); } }
+                let mut n = 0;
+                for (f, mut edits) in files {
+                    let Ok(t) = std::fs::read_to_string(&f) else { continue }; let rope = gpui_component::input::Rope::from(t.as_str());
+                    edits.sort_by(|a, b| (b.range.start.line, b.range.start.character).cmp(&(a.range.start.line, a.range.start.character)));
+                    let mut s = t.clone();
+                    for e in edits { let a = rope.position_to_offset(&e.range.start); let b = rope.position_to_offset(&e.range.end); if a <= b && b <= s.len() { s.replace_range(a..b, &e.new_text); n += 1; } }
+                    let _ = crate::core::fsx::write_file(&f, &s);
+                }
+                w.reload_clean(cx); w.refresh_git(); w.flash(&format!("Renamed ({n} place{})", if n == 1 { "" } else { "s" }), cx);
+            });
+        }).detach();
+    }
+}

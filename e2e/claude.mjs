@@ -4,6 +4,7 @@ const b = await chromium.launch({ executablePath: "/Applications/Google Chrome.a
 const pg = await (await b.newContext({ viewport: { width: 1440, height: 900 } })).newPage();
 const errs = []; pg.on("pageerror", (e) => errs.push("PAGEERR " + e.message)); pg.on("console", (m) => m.type() === "error" && !m.text().includes("404") && errs.push("CONSOLE " + m.text()));
 const ok = [], bad = []; const check = (n, c) => (c ? ok : bad).push(n);
+await pg.addInitScript(() => { const k = "tern.settings.v1"; const s = JSON.parse(localStorage.getItem(k) || "{}"); if (!s.claudeEngine) localStorage.setItem(k, JSON.stringify({ ...s, claudeEngine: "stream" })); }); // these tests cover the Stream engine
 await pg.goto("http://localhost:1420/"); await pg.waitForTimeout(400);
 await pg.click('[aria-label="Open folder"]'); await pg.waitForTimeout(500);
 await pg.keyboard.press("Meta+Backquote"); await pg.waitForTimeout(300);
@@ -36,6 +37,7 @@ check("denying tells Claude no", (await stream.innerText()).includes("I did not 
 
 // question card
 await say("ask me something", 800);
+check("the question's raw tool call is not shown under its card (no repeat)", (await stream.locator(".tc", { hasText: "AskUserQuestion" }).count()) === 0);
 check("a question card with options (+ type something else)", (await stream.locator('[aria-label="Claude has a question"] .qopt[role=radio]').count()) === 2 && (await stream.locator('[aria-label="Claude has a question"] .qother').count()) === 1);
 await stream.locator(".qopt", { hasText: "Spaces" }).click(); await stream.locator('.card.ask button.primary').click(); await pg.waitForTimeout(500);
 check("the answer reaches Claude", (await stream.innerText()).includes("You chose Spaces."));
@@ -152,7 +154,8 @@ const rw = (await dlg.locator(".rwrow").count());
 check("/rewind lists your earlier messages", rw >= 5);
 const before = await stream.locator(".user").count();
 await dlg.locator(".rwrow").first().locator("button", { hasText: "Rewind conversation" }).first().click(); await pg.waitForTimeout(400);
-check("rewinding removes that message and what followed, and puts it back in the box", (await stream.locator(".user").count()) < before && (await box.inputValue()).length > 0);
+{ const back = (await box.inputValue()).trim(); const users = (await stream.locator(".user").allInnerTexts()).map((t) => t.replace(/^Edit\s*Rewind\s*/, "").trim());
+  check("rewinding removes that message and what followed, and puts it back in the box", back.length > 0 && !users.some((u) => u.endsWith(back))); }
 await box.fill("");
 // rich output
 await say("diagram please", 2600);
@@ -203,6 +206,13 @@ check("the message box grows with the text (" + Math.round(h0) + "→" + Math.ro
 check("…up to a maximum, then scrolls (" + Math.round(h2) + "px)", h2 <= 305 && h2 >= h1);
 await box.fill(""); await pg.waitForTimeout(150);
 check("…and shrinks back when emptied", (await box.boundingBox()).height <= h0 + 2);
+// new lines: Shift+Enter and Option+Enter (the CLI's shortcut) both add one; Enter alone sends
+{ const users0 = await stream.locator(".user").count();
+  await box.click(); await box.fill(""); await box.type("one"); await box.press("Shift+Enter"); await box.type("two"); await box.press("Alt+Enter"); await box.type("three"); await pg.waitForTimeout(150);
+  check("Shift+Enter and Option+Enter both start a new line (nothing sent)", (await box.inputValue()) === "one\ntwo\nthree" && (await stream.locator(".user").count()) === users0);
+  await box.press("ArrowUp"); await box.press("End"); await box.press("Alt+Enter"); await box.type("x"); await pg.waitForTimeout(100);
+  check("Option+Enter in the middle splits the line at the cursor", (await box.inputValue()) === "one\ntwo\nx\nthree");
+  await box.fill(""); }
 // prompt suggestion: grey ghost text in the box, → accepts it, typing replaces it
 await box.click(); await say("good morning", 2800);
 check("a suggestion appears as grey text inside the message box", (await pg.locator('.pane.focus .sugghost').count()) === 1 && (await box.inputValue()) === "");

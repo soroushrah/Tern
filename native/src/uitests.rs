@@ -1,0 +1,503 @@
+//! Headless UI tests: the real Workspace in a test window, driven with real mouse and keyboard events
+//! (gpui-kit's test harness). Run with: cargo test uitests -- --test-threads=1
+use crate::ui::shell::Workspace;
+use gpui_kit::test::TestWindowExt;
+use gpui_kit::{point, px, size, AnyWindowHandle, AppContext, ElementId, Entity, SharedString, TestAppContext};
+use serde_json::json;
+
+pub fn state(msgs: serde_json::Value, extra: serde_json::Value) -> serde_json::Value {
+    let root = std::env::temp_dir().join("tern-uitest-proj"); let _ = std::fs::create_dir_all(&root);
+    let _ = std::fs::write(root.join("a.py"), "def a():\n    return 1\n");
+    let mut sess = json!({"id": "s", "title": "Test", "mode": "acceptEdits", "msgs": msgs, "status": "done", "usage": {"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"thinking":0}, "cost": 0.0, "turns": 1});
+    if let (Some(o), Some(e)) = (sess.as_object_mut(), extra.as_object()) { for (k, v) in e { o.insert(k.clone(), v.clone()); } }
+    json!({"projects": [{"id": "p", "name": "proj", "root": root.to_string_lossy(), "color": "#7aa2ff", "tabs": [], "sessions": [sess], "activeSession": "s", "split": "1", "panes": ["s"]}],
+        "activeId": "p", "settings": {"theme": "dark", "fontSize": 14, "claudeMode": "acceptEdits", "claudeEngine": "stream"}, "layout": {"tree": 264, "claude": 600, "term": 240, "claudeDock": "side", "claudeH": 320, "claudeOpen": true}, "showTree": true})
+}
+
+pub fn open(cx: &mut TestAppContext, st: serde_json::Value) -> (AnyWindowHandle, Entity<Workspace>) {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner()); // the state file is read while the window opens
+    let f = std::env::temp_dir().join(format!("tern-uitest-{}-{:?}.json", std::process::id(), std::thread::current().id()));
+    // a fixture that does not parse would make the app import the real web data instead: fail loudly
+    if let Err(e) = serde_json::from_value::<crate::core::store::Saved>(st.clone()) { panic!("test state does not parse: {e}") }
+    std::fs::write(&f, st.to_string()).unwrap();
+    unsafe { std::env::set_var("TERN_NATIVE_STATE", &f); }
+    unsafe { std::env::set_var("TERN_NO_ENGINE", "1"); } // never reach a real Claude from UI tests
+    cx.update(|cx| { gpui_kit::init(cx); gpui_component::init(cx); crate::ui::shell::bind_keys(cx); crate::ui::chat::bind_keys(cx); crate::ui::overlays::bind_keys(cx); crate::ui::choice::bind_keys(cx); crate::ui::actions::bind(cx, &crate::core::keymap::load().0);
+        let _ = cx.text_system().add_fonts(crate::assets::FONTS.iter().map(|b| std::borrow::Cow::Borrowed(*b)).collect()); });
+    let mut ws = None;
+    let h = cx.open_window(size(px(1440.), px(900.)), |window, cx| { let w = cx.new(|cx| Workspace::new(None, window, cx)); ws = Some(w.clone()); gpui_component::Root::new(w, window, cx) });
+    cx.run_until_parked();
+    (h.into(), ws.unwrap())
+}
+fn id(s: &str) -> ElementId { ElementId::Name(SharedString::from(s.to_string())) }
+fn frame(cx: &mut TestAppContext, h: AnyWindowHandle) { cx.update_window(h, |_, window, cx| window.render_frame(cx)).unwrap(); cx.run_until_parked(); cx.update_window(h, |_, window, cx| window.render_frame(cx)).unwrap(); }
+fn draft(cx: &mut TestAppContext, ws: &Entity<Workspace>) -> String { cx.read(|cx| ws.read(cx).panes_ui.get("s").map(|u| u.input.read(cx).value().to_string()).unwrap_or_default()) }
+fn focus_box(cx: &mut TestAppContext, h: AnyWindowHandle, ws: &Entity<Workspace>) {
+    cx.update_window(h, |_, window, cx| { window.activate_window(); window.click(id("input-state"), cx); }).unwrap();
+    frame(cx, h);
+    let _ = ws;
+}
+fn input(cx: &mut TestAppContext, h: AnyWindowHandle, t: &str) { cx.update_window(h, |_, window, cx| window.input(t, cx)).unwrap(); cx.run_until_parked(); }
+fn press(cx: &mut TestAppContext, h: AnyWindowHandle, k: &str) { cx.update_window(h, |_, window, cx| window.press(k, cx)).unwrap(); cx.run_until_parked(); frame(cx, h); }
+
+#[gpui_kit::test]
+fn selecting_across_messages_copies_the_text(cx: &mut TestAppContext) {
+    let (h, _ws) = open(cx, state(json!([{"kind":"user","text":"first question"},{"kind":"text","text":"Alpha answer line."},{"kind":"user","text":"second question"},{"kind":"text","text":"Omega answer line."}]), json!({})));
+    frame(cx, h);
+    let pr = |k: &str| crate::ui::kit::PROBES.with(|p| p.borrow().iter().find(|(n, _)| n.contains(k)).map(|(_, b)| *b)).unwrap_or_else(|| panic!("{k} not drawn"));
+    let (a, b) = (pr("s:1:md"), pr("s:3:md"));
+    cx.update_window(h, |_, window, cx| window.drag(point(a.origin.x + px(1.), a.origin.y + px(6.)), point(b.origin.x + b.size.width - px(2.), b.origin.y + b.size.height - px(4.)), cx)).unwrap();
+    cx.run_until_parked();
+    let clip = cx.read_from_clipboard().and_then(|c| c.text()).unwrap_or_default();
+    assert!(clip.contains("Alpha answer line") && clip.contains("second question") && clip.contains("Omega"), "copied: {clip:?}");
+}
+
+#[gpui_kit::test]
+fn the_message_box_keys_work_like_today(cx: &mut TestAppContext) {
+    let (h, ws) = open(cx, state(json!([{"kind":"user","text":"an older prompt"},{"kind":"text","text":"ok"}]), json!({})));
+    frame(cx, h); focus_box(cx, h, &ws);
+    // Option+Enter and Shift+Enter add a new line, Enter does not
+    input(cx, h, "line one"); press(cx, h, "alt-enter"); input(cx, h, "two"); press(cx, h, "shift-enter"); input(cx, h, "three");
+    assert_eq!(draft(cx, &ws), "line one\ntwo\nthree");
+    // ↑ on the first line brings back the earlier prompt; ↓ restores the draft
+    press(cx, h, "cmd-a"); press(cx, h, "backspace");
+    assert_eq!(draft(cx, &ws), "");
+    press(cx, h, "up");
+    assert_eq!(draft(cx, &ws), "an older prompt");
+    press(cx, h, "down");
+    assert_eq!(draft(cx, &ws), "");
+    // ⇧⇥ cycles the permission mode
+    press(cx, h, "shift-tab");
+    assert_eq!(cx.read(|cx| ws.read(cx).sess("s").unwrap().mode.clone()), "auto");
+    // the / menu: typing filters, Enter picks; /model opens the model picker
+    input(cx, h, "/mod"); frame(cx, h);
+    assert_eq!(cx.update(|cx| ws.update(cx, |w, _| w.slash_items_pub("s").first().map(|x| x.0.clone()))), Some("model".to_string()), "command menu shows /model first");
+    press(cx, h, "enter");
+    assert_eq!(cx.read(|cx| ws.read(cx).choice.as_ref().map(|c| c.kind)), Some("model"));
+    assert_eq!(draft(cx, &ws), "");
+}
+
+#[gpui_kit::test]
+fn enter_sends_and_clears_the_box(cx: &mut TestAppContext) {
+    let (h, ws) = open(cx, state(json!([]), json!({})));
+    frame(cx, h); focus_box(cx, h, &ws);
+    input(cx, h, "hello there"); press(cx, h, "enter");
+    let last = cx.read(|cx| ws.read(cx).sess("s").unwrap().convo.msgs.iter().find_map(|m| if let crate::core::claude::Msg::User { text, .. } = m { Some(text.clone()) } else { None }));
+    assert_eq!(last.as_deref(), Some("hello there"));
+    assert_eq!(draft(cx, &ws), "");
+}
+
+#[gpui_kit::test]
+fn dragging_from_the_empty_margin_selects_from_the_nearest_line(cx: &mut TestAppContext) {
+    let (h, _ws) = open(cx, state(json!([{"kind":"user","text":"first question"},{"kind":"text","text":"Alpha answer line."},{"kind":"user","text":"second question"},{"kind":"text","text":"Omega answer line."}]), json!({})));
+    frame(cx, h);
+    let pr = |k: &str| crate::ui::kit::PROBES.with(|p| p.borrow().iter().find(|(n, _)| n.contains(k)).map(|(_, b)| *b)).unwrap_or_else(|| panic!("{k} not drawn"));
+    let (a, b) = (pr("s:1:md"), pr("s:3:md"));
+    // start left of the text (the margin), end right of the last line, past its end
+    cx.update_window(h, |_, window, cx| window.drag(point(a.origin.x - px(8.), a.origin.y + px(6.)), point(b.origin.x + b.size.width + px(6.), b.origin.y + px(6.)), cx)).unwrap();
+    cx.run_until_parked();
+    let clip = cx.read_from_clipboard().and_then(|c| c.text()).unwrap_or_default();
+    assert!(clip.starts_with("Alpha") && clip.contains("Omega answer line"), "copied: {clip:?}");
+}
+
+#[gpui_kit::test]
+fn wide_chat_margin_drag_selects_text_not_the_whole_chat(cx: &mut TestAppContext) {
+    let mut st = state(json!([{"kind":"user","text":"first question"},{"kind":"text","text":"Alpha answer line."},{"kind":"user","text":"second question"},{"kind":"text","text":"Omega answer line."}]), json!({}));
+    st["layout"]["claudeMax"] = json!(true); st["showTree"] = json!(false);
+    let (h, _ws) = open(cx, st);
+    frame(cx, h);
+    let pr = |k: &str| crate::ui::kit::PROBES.with(|p| p.borrow().iter().find(|(n, _)| n.contains(k)).map(|(_, b)| *b)).unwrap_or_else(|| panic!("{k} not drawn"));
+    let (a, b) = (pr("s:1:md"), pr("s:3:md"));
+    assert!(a.origin.x > px(150.), "the chat is centred with wide margins: {:?}", a.origin.x);
+    cx.update_window(h, |_, window, cx| window.drag(point(a.origin.x - px(120.), a.origin.y + px(6.)), point(b.origin.x + b.size.width + px(100.), b.origin.y + px(6.)), cx)).unwrap();
+    cx.run_until_parked();
+    let clip = cx.read_from_clipboard().and_then(|c| c.text()).unwrap_or_default();
+    assert!(clip.starts_with("Alpha") && clip.contains("Omega answer line") && !clip.contains("first question"), "copied: {clip:?}");
+}
+
+#[gpui_kit::test]
+fn pasting_an_image_attaches_it_and_sends_it(cx: &mut TestAppContext) {
+    let (h, ws) = open(cx, state(json!([]), json!({})));
+    frame(cx, h); focus_box(cx, h, &ws);
+    // a 1x1 PNG
+    let png: Vec<u8> = vec![0x89,0x50,0x4E,0x47,0x0D,0x0A,0x1A,0x0A,0,0,0,0x0D,0x49,0x48,0x44,0x52,0,0,0,1,0,0,0,1,8,6,0,0,0,0x1F,0x15,0xC4,0x89,0,0,0,0x0D,0x49,0x44,0x41,0x54,0x78,0x9C,0x63,0xF8,0xCF,0xC0,0xF0,0x1F,0,5,0,1,0xFF,0x89,0x99,0x3D,0x1D,0,0,0,0,0x49,0x45,0x4E,0x44,0xAE,0x42,0x60,0x82];
+    cx.write_to_clipboard(gpui_kit::ClipboardItem::new_image(&gpui_kit::Image::from_bytes(gpui_kit::ImageFormat::Png, png)));
+    press(cx, h, "cmd-v");
+    assert_eq!(cx.read(|cx| ws.read(cx).panes_ui["s"].imgs.len()), 1, "image attached");
+    assert_eq!(draft(cx, &ws), "", "no text was pasted");
+    input(cx, h, "what is this"); press(cx, h, "enter");
+    let sent = cx.read(|cx| ws.read(cx).sess("s").unwrap().convo.msgs.iter().find_map(|m| if let crate::core::claude::Msg::User { text, images } = m { Some((text.clone(), images.len())) } else { None }));
+    assert_eq!(sent, Some(("what is this".to_string(), 1)));
+    assert_eq!(cx.read(|cx| ws.read(cx).panes_ui["s"].imgs.len()), 0);
+}
+
+#[gpui_kit::test]
+fn files_dropped_from_finder_become_mentions(cx: &mut TestAppContext) {
+    let (h, ws) = open(cx, state(json!([]), json!({})));
+    frame(cx, h);
+    let root = std::env::temp_dir().join("tern-uitest-proj");
+    cx.update(|cx| ws.update(cx, |w, cx| w.drop_paths(&[root.join("a.py"), "/etc/hosts".into()], cx)));
+    frame(cx, h);
+    assert_eq!(draft(cx, &ws), "@a.py @/etc/hosts ");
+}
+
+fn sent(cx: &mut TestAppContext, ws: &Entity<Workspace>) -> Vec<serde_json::Value> { cx.read(|cx| ws.read(cx).chat.test_sent.iter().filter_map(|l| serde_json::from_str(l).ok()).collect()) }
+
+#[gpui_kit::test]
+fn questions_are_answered_with_the_keyboard(cx: &mut TestAppContext) {
+    let q = json!({"questions":[{"question":"Which db?","header":"DB","options":[{"label":"Postgres"},{"label":"MySQL"}],"multiSelect":false},{"question":"Which cache?","header":"Cache","options":[{"label":"Redis"},{"label":"None"}],"multiSelect":false}]});
+    let ask = json!({"kind":"ask","id":"req1","input": q, "questions": q["questions"], "state":"pending"});
+    let (h, ws) = open(cx, state(json!([{"kind":"user","text":"set it up"}, ask]), json!({"status":"waiting"})));
+    frame(cx, h); frame(cx, h);
+    press(cx, h, "2");            // Q1: MySQL, goes to Q2
+    press(cx, h, "down"); press(cx, h, "enter"); // Q2: None, goes to Review
+    press(cx, h, "enter");        // send
+    let r = sent(cx, &ws).into_iter().find(|v| v["type"] == "control_response").expect("an answer went to Claude");
+    assert_eq!(r["response"]["request_id"], "req1");
+    assert_eq!(r["response"]["response"]["updatedInput"]["answers"], json!({"Which db?": "MySQL", "Which cache?": "None"}));
+}
+
+#[gpui_kit::test]
+fn something_else_can_be_typed_in_the_question_card(cx: &mut TestAppContext) {
+    let q = json!({"questions":[{"question":"Which color?","header":"Color","options":[{"label":"Red"},{"label":"Blue"}],"multiSelect":false}]});
+    let ask = json!({"kind":"ask","id":"req2","input": q, "questions": q["questions"], "state":"pending"});
+    let (h, ws) = open(cx, state(json!([{"kind":"user","text":"ask me"}, ask]), json!({"status":"waiting"})));
+    frame(cx, h); frame(cx, h);
+    press(cx, h, "3");            // the "something else" row takes the keyboard
+    input(cx, h, "Green"); press(cx, h, "enter");
+    let r = sent(cx, &ws).into_iter().find(|v| v["type"] == "control_response").expect("an answer went to Claude");
+    assert_eq!(r["response"]["response"]["updatedInput"]["answers"], json!({"Which color?": "Green"}));
+    assert!(cx.read(|cx| matches!(ws.read(cx).sess("s").unwrap().convo.msgs[1], crate::core::claude::Msg::Ask { state: crate::core::claude::AskState::Answered, .. })));
+}
+
+fn click(cx: &mut TestAppContext, h: AnyWindowHandle, name: &str) {
+    frame(cx, h);
+    let b = crate::ui::kit::PROBES.with(|p| p.borrow().get(name).copied()).unwrap_or_else(|| panic!("{name} not drawn; drawn: {:?}", crate::ui::kit::PROBES.with(|p| p.borrow().keys().cloned().collect::<Vec<_>>())));
+    let c = point(b.origin.x + b.size.width / 2., b.origin.y + b.size.height / 2.);
+    cx.update_window(h, |_, window, cx| window.drag(c, c, cx)).unwrap();
+    cx.run_until_parked(); frame(cx, h);
+}
+
+#[gpui_kit::test]
+fn permission_and_plan_cards_answer_claude(cx: &mut TestAppContext) {
+    let perm = json!({"kind":"perm","id":"p1","tool":"Bash","input":{"command":"ls"},"suggestions":[{"type":"addRules"}],"state":"pending"});
+    let (h, ws) = open(cx, state(json!([{"kind":"user","text":"go"}, perm]), json!({"status":"waiting"})));
+    click(cx, h, "s:1:always");
+    let r = sent(cx, &ws).into_iter().find(|v| v["type"] == "control_response").expect("answer sent");
+    assert_eq!(r["response"]["response"]["behavior"], "allow");
+    assert_eq!(r["response"]["response"]["updatedPermissions"], json!([{"type":"addRules"}]));
+    assert!(cx.read(|cx| matches!(&ws.read(cx).sess("s").unwrap().convo.msgs[1], crate::core::claude::Msg::Perm { state: crate::core::claude::PermState::Allowed, note: Some(n), .. } if n == "always")));
+}
+
+#[gpui_kit::test]
+fn a_plan_can_be_sent_back_with_feedback(cx: &mut TestAppContext) {
+    let plan = json!({"kind":"plan","id":"pl1","plan":"1. Do it\n2. Test it","state":"pending"});
+    let (h, ws) = open(cx, state(json!([{"kind":"user","text":"plan it"}, plan]), json!({"status":"waiting", "mode": "plan"})));
+    click(cx, h, "s:1:pc");                       // Keep planning…
+    input(cx, h, "Add a rollback step");
+    click(cx, h, "s:1:fbs");                      // Send feedback
+    let r = sent(cx, &ws).into_iter().find(|v| v["type"] == "control_response").expect("answer sent");
+    assert_eq!(r["response"]["response"], json!({"behavior": "deny", "message": "Add a rollback step"}));
+}
+
+#[gpui_kit::test]
+fn approving_a_plan_with_auto_edit_sets_the_mode(cx: &mut TestAppContext) {
+    let plan = json!({"kind":"plan","id":"pl2","plan":"1. Do it","state":"pending"});
+    let (h, ws) = open(cx, state(json!([{"kind":"user","text":"plan it"}, plan]), json!({"status":"waiting", "mode": "plan"})));
+    click(cx, h, "s:1:pa");
+    let r = sent(cx, &ws).into_iter().find(|v| v["type"] == "control_response").expect("answer sent");
+    assert_eq!(r["response"]["response"]["updatedPermissions"], json!([{"type":"setMode","mode":"acceptEdits","destination":"session"}]));
+    assert_eq!(cx.read(|cx| ws.read(cx).sess("s").unwrap().mode.clone()), "acceptEdits");
+}
+
+#[gpui_kit::test]
+fn chips_and_split_buttons_work(cx: &mut TestAppContext) {
+    let (h, ws) = open(cx, state(json!([{"kind":"user","text":"hi"},{"kind":"text","text":"hello"}]), json!({})));
+    click(cx, h, "mode-s");
+    assert_eq!(cx.read(|cx| ws.read(cx).sess("s").unwrap().mode.clone()), "auto");
+    click(cx, h, "engine-s");
+    assert_eq!(cx.read(|cx| ws.read(cx).sess("s").unwrap().engine.clone()), Some("cli".into()));
+    click(cx, h, "sp-2c");
+    assert_eq!(cx.read(|cx| { let p = ws.read(cx).project().unwrap().clone(); (p.split.clone(), p.sessions.len()) }), ("2c".to_string(), 2));
+    click(cx, h, "sp-4");
+    assert_eq!(cx.read(|cx| crate::ui::chat::logic::pane_ids(ws.read(cx).project().unwrap()).len()), 4);
+    click(cx, h, "sp-1");
+    assert_eq!(cx.read(|cx| crate::ui::chat::logic::pane_ids(ws.read(cx).project().unwrap()).len()), 1);
+    click(cx, h, "new-session");
+    assert_eq!(cx.read(|cx| ws.read(cx).project().unwrap().sessions.len()), 5);
+}
+
+#[gpui_kit::test]
+fn vim_keys_edit_the_message_box(cx: &mut TestAppContext) {
+    let mut st = state(json!([]), json!({})); st["settings"]["vimInput"] = json!(true);
+    let (h, ws) = open(cx, st);
+    frame(cx, h); focus_box(cx, h, &ws);
+    input(cx, h, "hello world");
+    press(cx, h, "escape");            // normal mode
+    press(cx, h, "0"); press(cx, h, "x"); // delete 'h'
+    assert_eq!(draft(cx, &ws), "ello world");
+    press(cx, h, "w"); press(cx, h, "i"); input(cx, h, "big "); // insert before "world"
+    assert_eq!(draft(cx, &ws), "ello big world");
+    press(cx, h, "escape"); press(cx, h, "o"); input(cx, h, "second");
+    assert_eq!(draft(cx, &ws), "ello big world\nsecond");
+    press(cx, h, "escape"); press(cx, h, "k"); press(cx, h, "d"); press(cx, h, "d");
+    assert_eq!(draft(cx, &ws), "second");
+}
+
+#[gpui_kit::test]
+fn jump_buttons_move_between_your_messages(cx: &mut TestAppContext) {
+    let mut msgs = vec![];
+    for i in 0..12 { msgs.push(json!({"kind":"user","text": format!("question {i}")})); msgs.push(json!({"kind":"text","text": format!("answer {i}\n\n{}", "long line of text. ".repeat(40))})); }
+    let (h, ws) = open(cx, state(json!(msgs), json!({})));
+    frame(cx, h); frame(cx, h);
+    let top = |cx: &mut TestAppContext| cx.read(|cx| { let u = &ws.read(cx).panes_ui["s"]; u.scroller.read(cx).logical_scroll_top().item_ix });
+    let at_end = top(cx);
+    assert!(at_end >= 15, "starts at the latest: {at_end}");
+    click(cx, h, "jumpup-s"); let a = top(cx);
+    assert!(a % 2 == 0 && a < at_end + 1, "on a message of yours: {a}");
+    click(cx, h, "jumpup-s"); let b = top(cx);
+    assert_eq!(b, a - 2, "one message up");
+    click(cx, h, "jumpdown-s");
+    assert_eq!(top(cx), a, "and back down");
+}
+
+#[gpui_kit::test]
+fn clicking_a_file_name_in_a_reply_opens_it(cx: &mut TestAppContext) {
+    let (h, ws) = open(cx, state(json!([{"kind":"user","text":"where?"},{"kind":"text","text":"It is in `a.py` now."}]), json!({})));
+    frame(cx, h); frame(cx, h);
+    let b = crate::ui::kit::PROBES.with(|p| p.borrow().iter().find(|(n, _)| n.contains("s:1:md")).map(|(_, b)| *b)).unwrap();
+    // "It is in " is about 9 characters: click a little to the right of that
+    for dx in [70.0f32, 80., 90., 100.] {
+        let pt = point(b.origin.x + px(dx), b.origin.y + px(10.));
+        cx.update_window(h, |_, window, cx| window.drag(pt, pt, cx)).unwrap(); cx.run_until_parked();
+        if cx.read(|cx| ws.read(cx).project().unwrap().active.clone()).is_some() { break }
+    }
+    let active = cx.read(|cx| ws.read(cx).project().unwrap().active.clone()).unwrap_or_default();
+    assert!(active.ends_with("/a.py"), "opened: {active:?}");
+}
+
+#[gpui_kit::test]
+fn panel_edges_resize_and_panes_swap_by_dragging(cx: &mut TestAppContext) {
+    let mut st = state(json!([{"kind":"user","text":"one"}]), json!({}));
+    st["projects"][0]["sessions"].as_array_mut().unwrap().push(json!({"id": "s2", "title": "Second", "mode": "acceptEdits", "msgs": [], "status": "idle", "usage": {"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"thinking":0}, "cost": 0.0, "turns": 0}));
+    st["projects"][0]["split"] = json!("2c"); st["projects"][0]["panes"] = json!(["s", "s2"]);
+    let a = std::env::temp_dir().join("tern-uitest-proj/a.py").to_string_lossy().to_string();
+    st["projects"][0]["tabs"] = json!([{"path": a}]); st["projects"][0]["active"] = json!(a);
+    let (h, ws) = open(cx, st);
+    frame(cx, h); frame(cx, h);
+    let pr = |k: &str| crate::ui::kit::PROBES.with(|p| p.borrow().get(k).copied()).unwrap_or_else(|| panic!("{k} not drawn"));
+    let before = cx.read(|cx| ws.read(cx).saved.layout.claude);
+    let r = pr("rz-claude"); let c = point(r.origin.x + px(4.), r.origin.y + px(100.));
+    cx.update_window(h, |_, window, cx| window.drag(c, point(c.x - px(110.), c.y), cx)).unwrap(); cx.run_until_parked();
+    let after = cx.read(|cx| ws.read(cx).saved.layout.claude);
+    assert!((after - before - 100.).abs() < 2., "the Claude panel grew by the drag (zoom 1.1): {before} → {after}");
+    // drag the first pane's grip onto the second pane
+    let g = pr("grip-s"); let to = pr("grip-s2");
+    let from = point(g.origin.x + g.size.width / 2., g.origin.y + g.size.height / 2.);
+    cx.update_window(h, |_, window, cx| window.drag(from, point(to.origin.x + px(200.), to.origin.y + px(200.)), cx)).unwrap(); cx.run_until_parked();
+    assert_eq!(cx.read(|cx| ws.read(cx).project().unwrap().panes.clone()), vec!["s2".to_string(), "s".to_string()]);
+}
+
+#[gpui_kit::test]
+fn review_reverts_only_the_selected_change(cx: &mut TestAppContext) {
+    let root = std::env::temp_dir().join(format!("tern-uitest-git-{}", std::process::id())); let _ = std::fs::remove_dir_all(&root); std::fs::create_dir_all(&root).unwrap();
+    let r = root.to_string_lossy().to_string();
+    let git = |a: &[&str]| { std::process::Command::new("git").arg("-C").arg(&r).args(a).output().unwrap(); };
+    std::fs::write(root.join("f.txt"), "one\ntwo\nthree\nfour\nfive\nsix\nseven\n").unwrap();
+    git(&["init", "-q"]); git(&["-c", "user.email=t@t", "-c", "user.name=t", "add", "."]); git(&["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "init"]);
+    std::fs::write(root.join("f.txt"), "ONE\ntwo\nthree\nfour\nfive\nsix\nSEVEN\n").unwrap();
+    let mut st = state(json!([]), json!({})); st["projects"][0]["root"] = json!(r);
+    let (h, ws) = open(cx, st);
+    cx.update(|cx| ws.update(cx, |w, cx| { w.refresh_git(); w.center = crate::ui::shell::Center::Review; cx.notify(); }));
+    frame(cx, h); frame(cx, h);
+    cx.update(|cx| ws.update(cx, |w, cx| { let st = w.review_ui.as_ref().unwrap().state.clone(); st.update(cx, |s, cx| s.set_selected_lines(Some(gpui_component::diff::DiffLineRange::new("f.txt", gpui_component::diff::DiffSide::Modified, 7, 7)), cx)); }));
+    cx.update(|cx| ws.update(cx, |w, cx| w.revert_selection(cx)));
+    assert_eq!(std::fs::read_to_string(root.join("f.txt")).unwrap(), "ONE\ntwo\nthree\nfour\nfive\nsix\nseven\n");
+}
+
+fn open_editor_with(cx: &mut TestAppContext, text: &str) -> (AnyWindowHandle, Entity<Workspace>, String) {
+    let f = std::env::temp_dir().join(format!("tern-uitest-ed-{:?}.ts", std::thread::current().id())); std::fs::write(&f, text).unwrap();
+    let path = f.to_string_lossy().to_string();
+    let mut st = state(json!([]), json!({})); st["projects"][0]["tabs"] = json!([{"path": path}]); st["projects"][0]["active"] = json!(path);
+    let (h, ws) = open(cx, st); frame(cx, h); frame(cx, h);
+    cx.update_window(h, |_, window, cx| { let s = ws.read(cx).editors.docs[&path].state.clone(); s.update(cx, |x, cx| { x.focus(window, cx); x.set_selected_range(0..0, cx); }); }).unwrap();
+    frame(cx, h);
+    (h, ws, path)
+}
+fn ed(cx: &mut TestAppContext, ws: &Entity<Workspace>, path: &str) -> String { cx.read(|cx| ws.read(cx).editors.docs[path].state.read(cx).value().to_string()) }
+
+#[gpui_kit::test]
+fn jetbrains_editor_shortcuts_edit_the_code(cx: &mut TestAppContext) {
+    let (h, ws, path) = open_editor_with(cx, "let a = 1;\nlet b = 2;\nlet c = 3;\n");
+    let keys = |cx: &mut TestAppContext, id: &str| cx.read(|cx| ws.read(cx).keymap.iter().find(|a| a.id == id).and_then(|a| a.keys.first().cloned()).and_then(|k| crate::core::keymap::to_gpui(&k)).unwrap_or_else(|| panic!("{id} has a key")));
+    let k = keys(cx, "CommentByLineComment"); press(cx, h, &k);
+    assert_eq!(ed(cx, &ws, &path), "// let a = 1;\nlet b = 2;\nlet c = 3;\n", "comment");
+    press(cx, h, &k);
+    assert_eq!(ed(cx, &ws, &path), "let a = 1;\nlet b = 2;\nlet c = 3;\n", "uncomment");
+    let k = keys(cx, "EditorDuplicate"); press(cx, h, &k);
+    assert_eq!(ed(cx, &ws, &path), "let a = 1;\nlet a = 1;\nlet b = 2;\nlet c = 3;\n", "duplicate");
+    let k = keys(cx, "EditorDeleteLine"); press(cx, h, &k);
+    assert_eq!(ed(cx, &ws, &path), "let a = 1;\nlet b = 2;\nlet c = 3;\n", "delete line");
+    let k = keys(cx, "MoveLineDown"); press(cx, h, &k);
+    assert_eq!(ed(cx, &ws, &path), "let a = 1;\nlet c = 3;\nlet b = 2;\n", "move line down (the caret is on line 2 after delete, like JetBrains)");
+    let k = keys(cx, "MoveLineUp"); press(cx, h, &k);
+    assert_eq!(ed(cx, &ws, &path), "let a = 1;\nlet b = 2;\nlet c = 3;\n", "move line up");
+    let k = keys(cx, "EditorJoinLines"); press(cx, h, &k);
+    assert_eq!(ed(cx, &ws, &path), "let a = 1;\nlet b = 2; let c = 3;\n", "join lines");
+    // select "let", then the next two occurrences: three cursors
+    cx.update_window(h, |_, _, cx| { let s = ws.read(cx).editors.docs[&path].state.clone(); s.update(cx, |x, cx| x.set_selected_range(1..1, cx)); }).unwrap();
+    let k = keys(cx, "SelectNextOccurrence"); press(cx, h, &k); press(cx, h, &k); press(cx, h, &k);
+    assert_eq!(cx.read(|cx| ws.read(cx).editors.docs[&path].state.read(cx).selections().len()), 3, "multi-cursor on every `let`");
+}
+
+#[gpui_kit::test]
+fn back_and_forward_return_to_the_previous_file(cx: &mut TestAppContext) {
+    let (h, ws, path) = open_editor_with(cx, "one\n");
+    let other = std::env::temp_dir().join("tern-uitest-proj/a.py").to_string_lossy().to_string();
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.open_file(&other, window, cx))).unwrap(); frame(cx, h);
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.run_keymap_action("Back", window, cx))).unwrap(); frame(cx, h);
+    assert_eq!(cx.read(|cx| ws.read(cx).project().unwrap().active.clone()), Some(path.clone()));
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.run_keymap_action("Forward", window, cx))).unwrap(); frame(cx, h);
+    assert_eq!(cx.read(|cx| ws.read(cx).project().unwrap().active.clone()), Some(other));
+}
+
+#[gpui_kit::test]
+fn effort_and_model_pickers_work_by_keyboard(cx: &mut TestAppContext) {
+    let (h, ws) = open(cx, state(json!([]), json!({})));
+    frame(cx, h); focus_box(cx, h, &ws);
+    input(cx, h, "/effort"); press(cx, h, "enter");
+    assert_eq!(cx.read(|cx| ws.read(cx).choice.as_ref().map(|c| c.kind)), Some("effort"));
+    press(cx, h, "down"); press(cx, h, "down"); press(cx, h, "enter"); // Default → Low → Medium
+    assert_eq!(cx.read(|cx| ws.read(cx).sess("s").unwrap().effort.clone()), Some("medium".into()));
+    assert!(cx.read(|cx| ws.read(cx).choice.is_none()), "the picker closed");
+    // typing filters; an unknown id is offered as is
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.open_choice("model", "s", window, cx))).unwrap(); frame(cx, h);
+    input(cx, h, "sonnet 5"); frame(cx, h); press(cx, h, "enter");
+    assert_eq!(cx.read(|cx| ws.read(cx).sess("s").unwrap().model_pref.clone()), Some("claude-sonnet-5-5".into()));
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.open_choice("model", "s", window, cx))).unwrap(); frame(cx, h);
+    input(cx, h, "my-model-x"); frame(cx, h); press(cx, h, "enter");
+    assert_eq!(cx.read(|cx| ws.read(cx).sess("s").unwrap().model_pref.clone()), Some("my-model-x".into()));
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.open_choice("effort", "s", window, cx))).unwrap(); frame(cx, h);
+    press(cx, h, "escape");
+    assert!(cx.read(|cx| ws.read(cx).choice.is_none()), "Esc closes");
+}
+
+#[gpui_kit::test]
+fn go_to_declaration_works_without_a_language_server(cx: &mut TestAppContext) {
+    let dir = std::env::temp_dir().join("tern-uitest-proj"); std::fs::write(dir.join("lib.ts"), "export function computeTotal(a: number) {\n  return a;\n}\n").unwrap();
+    let (h, ws, path) = open_editor_with(cx, "import { computeTotal } from './lib';\ncomputeTotal(1);\n");
+    let _ = path;
+    // the project root of the test state is tern-uitest-proj; the edited file lives in the temp dir, so open it there
+    let user = dir.join("use.ts"); std::fs::write(&user, "computeTotal(1);\n").unwrap(); let user = user.to_string_lossy().to_string();
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { w.open_file(&user, window, cx); let st = w.editors.docs[&user].state.clone(); st.update(cx, |s, cx| s.set_selected_range(3..3, cx)); })).unwrap(); frame(cx, h);
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.run_keymap_action("GotoDeclaration", window, cx))).unwrap(); frame(cx, h);
+    assert_eq!(cx.read(|cx| ws.read(cx).project().unwrap().active.clone()), Some(dir.join("lib.ts").to_string_lossy().to_string()));
+}
+
+/// A real mouse press and release on a probed element (any button, any click count).
+fn mouse(cx: &mut TestAppContext, h: AnyWindowHandle, name: &str, button: gpui_kit::MouseButton, clicks: usize) {
+    frame(cx, h);
+    let b = crate::ui::kit::PROBES.with(|p| p.borrow().get(name).copied()).unwrap_or_else(|| panic!("{name} not drawn"));
+    let position = point(b.origin.x + b.size.width / 2., b.origin.y + b.size.height / 2.);
+    for n in 1..=clicks {
+        cx.update_window(h, |_, window, cx| {
+            window.dispatch_event(gpui_kit::PlatformInput::MouseDown(gpui_kit::MouseDownEvent { button, position, modifiers: Default::default(), click_count: n, first_mouse: false }), cx);
+            window.dispatch_event(gpui_kit::PlatformInput::MouseUp(gpui_kit::MouseUpEvent { button, position, modifiers: Default::default(), click_count: n }), cx);
+        }).unwrap();
+        cx.run_until_parked();
+    }
+    frame(cx, h);
+}
+
+fn two_sessions() -> serde_json::Value {
+    let mut st = state(json!([{"kind":"user","text":"hi"}]), json!({}));
+    let mut b = st["projects"][0]["sessions"][0].clone(); b["id"] = json!("s2"); b["title"] = json!("Second");
+    st["projects"][0]["sessions"].as_array_mut().unwrap().push(b);
+    st
+}
+
+#[gpui_kit::test]
+fn right_click_a_session_tab_to_rename_it(cx: &mut TestAppContext) {
+    let (h, ws) = open(cx, two_sessions());
+    frame(cx, h);
+    mouse(cx, h, "stab-s2", gpui_kit::MouseButton::Right, 1);
+    assert_eq!(cx.read(|cx| ws.read(cx).chat.sess_menu.as_ref().map(|m| m.0.clone())), Some("s2".into()), "the tab's menu opens");
+    click(cx, h, "sm-rename");
+    assert!(cx.read(|cx| ws.read(cx).chat.sess_menu.is_none()), "the menu closes");
+    // the name is selected: typing replaces it; Enter keeps it
+    input(cx, h, "Payments refactor"); press(cx, h, "enter");
+    assert_eq!(cx.read(|cx| ws.read(cx).sess("s2").unwrap().title.clone()), "Payments refactor");
+    assert!(cx.read(|cx| ws.read(cx).chat.sess_rename.is_none()));
+    // double-click renames too; Esc cancels
+    mouse(cx, h, "stab-s", gpui_kit::MouseButton::Left, 2);
+    assert_eq!(cx.read(|cx| ws.read(cx).chat.sess_rename.as_ref().map(|m| m.0.clone())), Some("s".into()));
+    input(cx, h, "never mind"); press(cx, h, "escape");
+    assert_eq!(cx.read(|cx| ws.read(cx).sess("s").unwrap().title.clone()), "Test");
+    // Close other sessions
+    mouse(cx, h, "stab-s", gpui_kit::MouseButton::Right, 1);
+    click(cx, h, "sm-others");
+    assert_eq!(cx.read(|cx| ws.read(cx).project().unwrap().sessions.iter().map(|x| x.id.clone()).collect::<Vec<_>>()), vec!["s".to_string()]);
+}
+
+#[gpui_kit::test]
+fn closing_the_last_session_hides_the_chat(cx: &mut TestAppContext) {
+    let (h, ws) = open(cx, two_sessions());
+    frame(cx, h);
+    click(cx, h, "sx-s2");
+    assert!(cx.read(|cx| ws.read(cx).show_claude), "another session is left: the chat stays");
+    click(cx, h, "sx-s");
+    assert!(cx.read(|cx| !ws.read(cx).show_claude), "no session left: the chat hides");
+    assert!(cx.read(|cx| ws.read(cx).project().unwrap().sessions.is_empty()), "no empty session is made in its place");
+}
+
+#[gpui_kit::test]
+fn the_composer_row_never_breaks_in_a_narrow_chat(cx: &mut TestAppContext) {
+    let mut st = state(json!([{"kind":"user","text":"hi"}]), json!({"mode": "auto", "cost": 372.55}));
+    let f = format!("{}/a.py", st["projects"][0]["root"].as_str().unwrap());
+    st["projects"][0]["tabs"] = json!([{"path": f.clone()}]); st["projects"][0]["active"] = json!(f); st["layout"]["claude"] = json!(470);
+    let (h, _ws) = open(cx, st);
+    frame(cx, h);
+    let get = |k: &str| crate::ui::kit::PROBES.with(|p| p.borrow().get(k).copied()).unwrap_or_else(|| panic!("{k} not drawn: {:?}", crate::ui::kit::PROBES.with(|p| p.borrow().keys().cloned().collect::<Vec<_>>())));
+    let (folder, send, mode, engine, model, comp) = (get("folder-s"), get("send-s"), get("mode-s"), get("engine-s"), get("model-s"), get("comp-s"));
+    let mid = |b: gpui_kit::Bounds<gpui_kit::Pixels>| f32::from(b.origin.y + b.size.height / 2.);
+    let right = |b: gpui_kit::Bounds<gpui_kit::Pixels>| b.origin.x + b.size.width;
+    assert!(right(send) < px(1440.) && comp.size.width < px(520.), "the chat is narrow: {comp:?}");
+    // nothing is cut off: the mode and engine chips are whole and inside the chat
+    assert!(mode.size.width > px(60.) && right(mode) <= right(comp) && right(engine) <= right(comp), "mode {mode:?} engine {engine:?} pane {comp:?}");
+    // model … send stay together, and send is at the right edge (never alone on a line)
+    assert!((mid(model) - mid(send)).abs() < 2., "model and send on one line: {model:?} {send:?}");
+    assert!(right(comp) - right(send) < px(40.), "send is at the right: {send:?} {comp:?}");
+}
+
+#[gpui_kit::test]
+fn a_new_version_is_offered_and_waits_for_claude(cx: &mut TestAppContext) {
+    use crate::ui::update::St;
+    let (h, ws) = open(cx, state(json!([{"kind":"user","text":"hi"}]), json!({})));
+    frame(cx, h);
+    let l = crate::core::update::Latest { version: "9.9.9".into(), notes: "- Session tabs can be renamed\n- Faster start".into(), zip: "file:///nonexistent.zip".into(), sha256: "x".into(), pkg: None, date: None };
+    cx.update(|cx| ws.update(cx, |w, cx| { w.upd.st = St::Available(l.clone()); w.upd.card = true; cx.notify(); }));
+    frame(cx, h);
+    // Later: the card goes, the status bar keeps a reminder that brings it back
+    click(cx, h, "upd-later");
+    assert!(cx.read(|cx| !ws.read(cx).upd.card));
+    click(cx, h, "st-update");
+    assert!(cx.read(|cx| ws.read(cx).upd.card));
+    // Claude is working: updating waits for it (nothing is downloaded or restarted yet)
+    cx.update(|cx| ws.update(cx, |w, _| { w.sess_mut("s").unwrap().convo.status = crate::core::session::Status::Working; }));
+    click(cx, h, "upd-now");
+    assert_eq!(cx.read(|cx| ws.read(cx).upd.st.clone()), St::Waiting(l.clone()));
+    click(cx, h, "upd-cancel");
+    assert_eq!(cx.read(|cx| ws.read(cx).upd.st.clone()), St::Available(l));
+}
+
+#[gpui_kit::test]
+fn check_for_updates_from_the_menu(cx: &mut TestAppContext) {
+    let (h, ws) = open(cx, state(json!([]), json!({})));
+    frame(cx, h);
+    // the Tern menu's item: an app-level action (as main() registers it), with nothing focused
+    cx.update(|cx| { cx.on_action(|_: &crate::ui::update::CheckUpdates, cx| crate::ui::shell::with_ws(cx, |w, _, cx| w.check_updates(true, cx))); });
+    cx.update_window(h, |_, window, cx| window.dispatch_action(Box::new(crate::ui::update::CheckUpdates), cx)).unwrap();
+    cx.run_until_parked();
+    assert!(cx.read(|cx| matches!(ws.read(cx).upd.st, crate::ui::update::St::Checking | crate::ui::update::St::Failed(..) | crate::ui::update::St::UpToDate | crate::ui::update::St::Available(_))), "a check started");
+}
