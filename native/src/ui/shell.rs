@@ -60,6 +60,7 @@ pub struct Workspace {
     pub mem_used_pct: u32, pub mem_polling: bool,
     /// the small Ask Claude button next to a selection: (where, what goes into the box)
     pub ask_pop: Option<(gpui_kit::Point<gpui_kit::Pixels>, String)>,
+    pub upd: crate::ui::update::Upd,
     pub choice: Option<crate::ui::choice::Choice>,
     /// a diagram or picture shown larger, with zoom (title, image, zoom)
     pub popup: Option<(String, std::sync::Arc<gpui_kit::Image>, f32)>,
@@ -134,10 +135,11 @@ impl Workspace {
         let mut w = Workspace { saved, show_claude, show_term: false, center: Center::Editor, toast: None, tree: TreeState::default(), editors: Editors::default(),
             engines: std::sync::Arc::new(crate::core::engine::Engines::default()), tx, chat: Default::default(), panes_ui: Default::default(), mode_gen: Default::default(), window_active: true,
             slash_cache: Default::default(), review: None, review_ui: None, review_nonce: 0, confirm_bypass: false, confirm_bypass_for: None, cli_surfaces: Default::default(), focus_later: None,
-            terms: vec![], active_term: None, term_tx, reload_pending: false, overlay: None, retheme: false, last_shift: 0, resizing: None, lsp: Default::default(), lsp_tx, lsp_status: Default::default(), lsp_diag: Default::default(), keymap: vec![], keymap_source: String::new(), sel_stack: Default::default(), rename_at: None, param_info: None, nav: vec![], nav_idx: 0, tree_focus: cx.focus_handle(), mem_used_pct: 0, mem_polling: false, ask_pop: None, choice: None, popup: None, run_info: Default::default() };
+            terms: vec![], active_term: None, term_tx, reload_pending: false, overlay: None, retheme: false, last_shift: 0, resizing: None, lsp: Default::default(), lsp_tx, lsp_status: Default::default(), lsp_diag: Default::default(), keymap: vec![], keymap_source: String::new(), sel_stack: Default::default(), rename_at: None, param_info: None, nav: vec![], nav_idx: 0, tree_focus: cx.focus_handle(), mem_used_pct: 0, mem_polling: false, ask_pop: None, upd: Default::default(), choice: None, popup: None, run_info: Default::default() };
         let (km, src) = crate::core::keymap::load(); w.keymap = km; w.keymap_source = src;
         w.lsp.off.store(std::env::var("TERN_NO_ENGINE").is_ok(), std::sync::atomic::Ordering::Relaxed);
         w.refresh_project();
+        w.start_update_checks(cx);
         w
     }
     /// After a mouse-up: if text is selected in the editor, a terminal or a reply, offer Ask Claude next to it.
@@ -309,6 +311,7 @@ impl Workspace {
                 let dot = match &st { Some(crate::core::lsp::Status::Running) => t.green, Some(crate::core::lsp::Status::Starting) => t.amber, Some(crate::core::lsp::Status::Missing(_)) | Some(crate::core::lsp::Status::Error(_)) => t.red, _ => t.fa };
                 d.child(div().id("st-lsp").flex().items_center().gap(px(8.)).hover(|s| s.text_color(t.tx)).child(div().size(px(7.)).rounded(px(4.)).bg(dot)).child(format!("{label}{}", match &st { Some(crate::core::lsp::Status::Missing(_)) => " · install", Some(crate::core::lsp::Status::Starting) => " · starting", _ => "" }))
                     .on_click(cx.listener(move |w, _, window, cx| { if matches!(st, Some(crate::core::lsp::Status::Missing(_))) { w.install_lsp(&k2, cx); } else { w.open_overlay("settings", window, cx); } }))) })
+            .children(self.update_chip(t, cx))
             .child(div().flex_1())
             .when_some(lang, |d, l| d.child(format!("Ln {line}, Col {col}")).child("UTF-8").child(l))
             .when_some(self.toast.clone(), |d, x| d.child(div().text_color(t.green).child(x)))
@@ -505,6 +508,7 @@ impl Render for Workspace {
             .children(popup)
             .children(askpop)
             .children(smenu)
+            .children(self.update_card(&t, cx))
     }
 }
 

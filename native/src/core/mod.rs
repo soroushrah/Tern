@@ -8,3 +8,4 @@ pub mod import;
 pub mod lsp;
 pub mod keymap;
 pub mod tasks;
+pub mod update;

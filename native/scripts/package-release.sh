@@ -1,0 +1,25 @@
+#!/bin/sh
+# Packages a built Tern for release: dist/Tern-<v>.zip (what the in-app updater installs), dist/Tern-<v>.pkg (first install)
+# and dist/latest.json (what Tern checks). Used by the GitHub workflow and by `release.sh --local`.
+#   scripts/package-release.sh [notes-file]        (run after make-installer.sh)
+# RELEASES_REPO (default soroushrah/tern-releases) and TERN_DL_BASE (a different download base, for tests) can be set.
+set -e
+cd "$(dirname "$0")/.."
+V=$(grep '^version' Cargo.toml | head -1 | cut -d'"' -f2)
+REPO=${RELEASES_REPO:-soroushrah/tern-releases}
+BASE=${TERN_DL_BASE:-https://github.com/$REPO/releases/download/v$V}
+APP="target/release/Tern.app"
+[ -d "$APP" ] || { echo "build first: scripts/make-installer.sh" >&2; exit 1; }
+[ "$(defaults read "$PWD/$APP/Contents/Info.plist" CFBundleShortVersionString)" = "$V" ] || { echo "the app is not version $V" >&2; exit 1; }
+rm -rf dist; mkdir -p dist
+ditto -c -k --keepParent "$APP" "dist/Tern-$V.zip"
+cp "installer/Tern-$V.pkg" "dist/Tern-$V.pkg"
+SUM=$(shasum -a 256 "dist/Tern-$V.zip" | cut -d' ' -f1)
+NOTES=""; [ -n "$1" ] && [ -f "$1" ] && NOTES=$(cat "$1")
+python3 - "$V" "$BASE" "$SUM" "$NOTES" > dist/latest.json <<'PY'
+import json, sys, datetime
+v, base, s, notes = sys.argv[1:5]
+print(json.dumps({"version": v, "notes": notes, "zip": f"{base}/Tern-{v}.zip", "sha256": s, "pkg": f"{base}/Tern-{v}.pkg",
+                  "date": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")}, indent=2))
+PY
+ls -lh dist

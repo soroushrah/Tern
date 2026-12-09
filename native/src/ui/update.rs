@@ -1,0 +1,155 @@
+//! "A new version is out": checked at launch and every few hours; a card in the corner offers it,
+//! a chip in the status bar keeps offering it after "Later". Updating waits for Claude to finish.
+use crate::core::update::{self, Latest};
+use crate::theme::Theme;
+use crate::ui::kit::*;
+use crate::ui::kit::px;
+use crate::ui::shell::Workspace;
+use gpui_kit::prelude::*;
+use gpui_kit::{div, AnyElement, Context, FontWeight, SharedString};
+use std::path::PathBuf;
+use std::time::Duration;
+
+#[derive(Clone, Default, Debug, PartialEq)]
+pub enum St {
+    #[default] Idle,
+    Checking,
+    UpToDate,
+    Available(Latest),
+    /// waiting for every Claude session to finish its turn
+    Waiting(Latest),
+    Downloading(Latest),
+    Installing(Latest),
+    Failed(Option<Latest>, String),
+}
+
+#[derive(Default)]
+pub struct Upd { pub st: St, pub card: bool }
+
+const EVERY: Duration = Duration::from_secs(4 * 3600);
+
+impl Workspace {
+    /// From startup: first check after a few seconds, then every 4 hours.
+    pub fn start_update_checks(&mut self, cx: &mut Context<Self>) {
+        if cfg!(test) { return } // UI tests drive the card themselves
+        let testing = std::env::var("TERN_UPDATE_FEED").is_ok(); // a local feed (manual testing)
+        if !testing && (std::env::var("TERN_NO_ENGINE").is_ok() || update::running_app().is_none()) { return } // `cargo run`
+        cx.spawn(async move |w, cx| {
+            cx.background_executor().timer(Duration::from_secs(if testing { 2 } else { 8 })).await;
+            loop {
+                if w.update(cx, |w, cx| w.check_updates(false, cx)).is_err() { return }
+                cx.background_executor().timer(EVERY).await;
+            }
+        }).detach();
+    }
+
+    /// `by_user`: from Settings → say "up to date" / show errors. Automatic checks stay silent unless there is news.
+    pub fn check_updates(&mut self, by_user: bool, cx: &mut Context<Self>) {
+        if matches!(self.upd.st, St::Checking | St::Downloading(_) | St::Installing(_) | St::Waiting(_)) { return }
+        let was = self.upd.st.clone();
+        if by_user { self.upd.st = St::Checking; cx.notify(); }
+        cx.spawn(async move |w, cx| {
+            let r = cx.background_executor().spawn(async { update::check() }).await;
+            let _ = w.update(cx, |w, cx| {
+                match r {
+                    Ok(Some(l)) => {
+                        let new = !matches!(&was, St::Available(x) if x.version == l.version);
+                        if new || by_user { w.upd.card = true; }
+                        w.upd.st = St::Available(l);
+                        if std::env::var("TERN_AUTO_UPDATE").is_ok() { w.update_now(cx); } // test hook: no clicking needed
+                    }
+                    Ok(None) => { w.upd.st = if by_user { St::UpToDate } else { St::Idle }; if by_user { w.flash(&format!("Tern {} is the latest version", update::current()), cx); } }
+                    Err(e) => if by_user { w.upd.st = St::Failed(None, e); w.upd.card = true; } else { w.upd.st = was; },
+                }
+                cx.notify();
+            });
+        }).detach();
+    }
+
+    fn any_claude_busy(&self) -> usize {
+        self.saved.projects.iter().flat_map(|p| p.sessions.iter()).filter(|s| crate::ui::chat::logic::is_busy(s)).count()
+    }
+
+    /// "Restart & update": wait for Claude, download, check, swap after quitting, reopen.
+    pub fn update_now(&mut self, cx: &mut Context<Self>) {
+        let l = match &self.upd.st { St::Available(l) | St::Failed(Some(l), _) | St::Waiting(l) => l.clone(), _ => return };
+        if self.any_claude_busy() > 0 {
+            self.upd.st = St::Waiting(l); cx.notify();
+            cx.spawn(async move |w, cx| loop {
+                cx.background_executor().timer(Duration::from_secs(2)).await;
+                let go = match w.read_with(cx, |w, _| (matches!(w.upd.st, St::Waiting(_)), w.any_claude_busy())) { Ok((true, 0)) => true, Ok((true, _)) => false, _ => return };
+                if go { let _ = w.update(cx, |w, cx| { if let St::Waiting(l) = w.upd.st.clone() { w.upd.st = St::Available(l); w.update_now(cx); } }); return }
+            }).detach();
+            return;
+        }
+        let Some(app) = update::running_app() else { self.upd.st = St::Failed(Some(l), "Tern is not running from an installed app (a development build)".into()); cx.notify(); return };
+        self.upd.st = St::Downloading(l.clone()); self.upd.card = true; cx.notify();
+        cx.spawn(async move |w, cx| {
+            let l2 = l.clone(); let app2 = app.clone();
+            let r: Result<PathBuf, String> = cx.background_executor().spawn(async move {
+                let new = update::download(&l2)?;
+                if !update::writable(&app2) { update::take_ownership(&app2)?; }
+                if !update::writable(&app2) { return Err("Tern cannot replace itself in this folder".into()) }
+                Ok(new)
+            }).await;
+            let _ = w.update(cx, |w, cx| match r {
+                Ok(new) => {
+                    w.upd.st = St::Installing(l.clone()); cx.notify();
+                    if let Err(e) = update::swap_after_exit(&new, &app) { w.upd.st = St::Failed(Some(l), e); cx.notify(); return }
+                    // everything to disk, then quit: the swap script waits for this process, replaces the app and opens it
+                    w.flush_saves(cx);
+                    crate::core::store::save(&crate::ui::chat::logic::slim_saved(&w.saved));
+                    for sid in w.saved.projects.iter().flat_map(|p| p.sessions.iter().map(|s| s.id.clone())).collect::<Vec<_>>() { w.kill(&sid); }
+                    cx.quit();
+                }
+                Err(e) => { w.upd.st = St::Failed(Some(l), e); cx.notify(); }
+            });
+        }).detach();
+    }
+
+    /// The status bar's reminder (after "Later").
+    pub fn update_chip(&self, t: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let label = match &self.upd.st { St::Available(l) => format!("Update to {}", l.version), St::Waiting(_) => "Update waiting for Claude".into(), St::Downloading(_) => "Downloading update…".into(), _ => return None };
+        Some(div().id("st-update").relative().child(probe("st-update")).flex().items_center().gap(px(6.)).text_color(t.clay).hover(|s| s.text_color(t.tx)).child(icon("up", 12., t.clay)).child(label)
+            .on_click(cx.listener(|w, _, _, cx| { w.upd.card = true; cx.notify(); })).into_any_element())
+    }
+
+    /// The card in the corner.
+    pub fn update_card(&self, t: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.upd.card { return None }
+        let btn = |id: &str, label: &str, primary_btn: bool| div().id(SharedString::from(id.to_string())).relative().child(probe(id.to_string())).h(px(30.)).px(px(14.)).flex().items_center().rounded(px(8.)).text_size(px(13.)).font_weight(FontWeight::SEMIBOLD)
+            .when(primary_btn, |d| d.bg(t.clay).text_color(t.on_clay)).when(!primary_btn, |d| d.bg(t.chip).text_color(t.tx).hover(|s| s.bg(t.hover))).child(label.to_string());
+        let later = btn("upd-later", "Later", false).on_click(cx.listener(|w, _, _, cx| { w.upd.card = false; if matches!(w.upd.st, St::Failed(None, _) | St::UpToDate) { w.upd.st = St::Idle; } cx.notify(); }));
+        let (title, body, actions): (String, Vec<AnyElement>, Vec<AnyElement>) = match &self.upd.st {
+            St::Available(l) => {
+                let busy = self.any_claude_busy();
+                (format!("Tern {} is available", l.version), notes(t, l),
+                 vec![later.into_any_element(), btn("upd-now", if busy > 0 { "Update when Claude finishes" } else { "Restart & update" }, true).on_click(cx.listener(|w, _, _, cx| w.update_now(cx))).into_any_element()])
+            }
+            St::Waiting(l) => (format!("Tern {} is ready to install", l.version), vec![line(t, "Waiting for Claude to finish its turn — then Tern restarts by itself. Your sessions stay.")],
+                vec![btn("upd-cancel", "Cancel", false).on_click(cx.listener(|w, _, _, cx| { if let St::Waiting(l) = w.upd.st.clone() { w.upd.st = St::Available(l); } cx.notify(); })).into_any_element()]),
+            St::Downloading(l) => (format!("Downloading Tern {}…", l.version), vec![div().flex().items_center().gap(px(8.)).text_color(t.mu).child(spin(13., t.clay)).child("Downloading and checking the update").into_any_element()], vec![]),
+            St::Installing(l) => (format!("Installing Tern {}…", l.version), vec![line(t, "Tern restarts in a moment.")], vec![]),
+            St::Failed(l, e) => ("Update failed".into(), vec![line(t, e), line(t, "You can download it from the releases page instead.")],
+                vec![later.into_any_element(), btn("upd-page", "Releases page", false).on_click(cx.listener(|_, _, _, cx| cx.open_url(update::PAGE))).into_any_element()]
+                    .into_iter().chain(l.is_some().then(|| btn("upd-retry", "Try again", true).on_click(cx.listener(|w, _, _, cx| w.update_now(cx))).into_any_element())).collect()),
+            St::Checking => ("Checking for updates…".into(), vec![div().flex().items_center().gap(px(8.)).text_color(t.mu).child(spin(13., t.clay)).child("Asking GitHub for the latest release").into_any_element()], vec![]),
+            St::UpToDate | St::Idle => return None,
+        };
+        Some(div().absolute().right(px(16.)).bottom(px(40.)).w(px(380.)).p(px(16.)).flex().flex_col().gap(px(10.)).rounded(px(14.)).bg(t.modal).border_1().border_color(t.bd2).shadow_lg()
+            .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(div().flex().items_center().gap(px(10.)).child(div().size(px(28.)).rounded(px(8.)).bg(t.clay.opacity(0.15)).flex().items_center().justify_center().child(icon("up", 15., t.clay)))
+                .child(div().flex().flex_col().child(div().font_weight(FontWeight::SEMIBOLD).text_size(px(14.)).text_color(t.tx).child(title)).child(div().text_size(px(12.)).text_color(t.fa).child(format!("You have {}", update::current())))))
+            .children(body)
+            .when(!actions.is_empty(), |d| d.child(div().flex().justify_end().gap(px(8.)).pt(px(4.)).children(actions)))
+            .into_any_element())
+    }
+}
+
+fn line(t: &Theme, s: &str) -> AnyElement { div().text_size(px(13.)).text_color(t.mu).child(s.to_string()).into_any_element() }
+/// What changed: the release notes, a few lines.
+fn notes(t: &Theme, l: &Latest) -> Vec<AnyElement> {
+    let lines: Vec<String> = l.notes.lines().map(|x| x.trim()).filter(|x| !x.is_empty() && !x.starts_with('#')).map(|x| x.trim_start_matches(['-', '*', '•']).trim().to_string()).take(6).collect();
+    if lines.is_empty() { return vec![line(t, "A new version of Tern.")] }
+    vec![div().flex().flex_col().gap(px(3.)).children(lines.into_iter().map(|x| div().flex().gap(px(7.)).text_size(px(13.)).text_color(t.mu).child(div().text_color(t.clay).child("•")).child(div().flex_1().child(x)))).into_any_element()]
+}

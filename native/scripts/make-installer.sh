@@ -45,6 +45,9 @@ PRE
 chmod 755 "$STAGE/scripts/preinstall"
 cat > "$STAGE/scripts/postinstall" <<'POST'
 #!/bin/sh
+# the app belongs to the person using this Mac, so Tern can update itself without a password
+U=$(/usr/bin/stat -f%Su /dev/console 2>/dev/null)
+[ -n "$U" ] && [ "$U" != "root" ] && /usr/sbin/chown -R "$U" "/Applications/Tern.app"
 /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "/Applications/Tern.app" >/dev/null 2>&1
 exit 0
 POST

@@ -1,0 +1,76 @@
+# Push a tag like v0.1.2 (scripts/release.sh does it) → build Tern on a Mac, test it, publish it.
+# The built app goes to the public repo soroushrah/tern-releases; Tern's update check reads latest.json from there.
+# Needs the secret RELEASES_TOKEN: a token that can create releases on soroushrah/tern-releases (release.sh --setup sets it).
+name: Release Tern
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag to build (e.g. v0.1.2)"
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: macos-15
+    timeout-minutes: 90
+    env:
+      TAG: ${{ github.event.inputs.tag || github.ref_name }}
+      RELEASES_REPO: soroushrah/tern-releases
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
+
+      - name: The tag matches the version in Cargo.toml
+        run: |
+          V=$(grep '^version' native/Cargo.toml | head -1 | cut -d'"' -f2)
+          [ "v$V" = "$TAG" ] || { echo "::error::tag $TAG but native/Cargo.toml says $V"; exit 1; }
+          echo "V=$V" >> "$GITHUB_ENV"
+
+      - name: Release notes (the tag's message)
+        run: |
+          git fetch --force origin "refs/tags/$TAG:refs/tags/$TAG"
+          git for-each-ref "refs/tags/$TAG" --format='%(contents)' | sed '/^-----BEGIN PGP/,$d' > notes.md
+          [ -s notes.md ] || echo "Tern $V" > notes.md
+          cat notes.md
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Mermaid (diagrams are built into the app)
+        run: npm ci --ignore-scripts
+
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: native
+
+      - name: Test
+        working-directory: native
+        run: cargo test
+
+      - name: Build the app and the installer
+        working-directory: native
+        run: ./scripts/make-installer.sh
+
+      - name: Package (zip for the updater, pkg for first installs, latest.json)
+        working-directory: native
+        run: ./scripts/package-release.sh ../notes.md
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ secrets.RELEASES_TOKEN }}
+        run: |
+          [ -n "$GH_TOKEN" ] || { echo "::error::the RELEASES_TOKEN secret is missing (run scripts/release.sh --setup)"; exit 1; }
+          gh release create "$TAG" native/dist/* -R "$RELEASES_REPO" --title "Tern $V" --notes-file notes.md

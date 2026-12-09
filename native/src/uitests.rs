@@ -469,3 +469,24 @@ fn the_composer_row_never_breaks_in_a_narrow_chat(cx: &mut TestAppContext) {
     assert!((mid(model) - mid(send)).abs() < 2., "model and send on one line: {model:?} {send:?}");
     assert!(right(comp) - right(send) < px(40.), "send is at the right: {send:?} {comp:?}");
 }
+
+#[gpui_kit::test]
+fn a_new_version_is_offered_and_waits_for_claude(cx: &mut TestAppContext) {
+    use crate::ui::update::St;
+    let (h, ws) = open(cx, state(json!([{"kind":"user","text":"hi"}]), json!({})));
+    frame(cx, h);
+    let l = crate::core::update::Latest { version: "9.9.9".into(), notes: "- Session tabs can be renamed\n- Faster start".into(), zip: "file:///nonexistent.zip".into(), sha256: "x".into(), pkg: None, date: None };
+    cx.update(|cx| ws.update(cx, |w, cx| { w.upd.st = St::Available(l.clone()); w.upd.card = true; cx.notify(); }));
+    frame(cx, h);
+    // Later: the card goes, the status bar keeps a reminder that brings it back
+    click(cx, h, "upd-later");
+    assert!(cx.read(|cx| !ws.read(cx).upd.card));
+    click(cx, h, "st-update");
+    assert!(cx.read(|cx| ws.read(cx).upd.card));
+    // Claude is working: updating waits for it (nothing is downloaded or restarted yet)
+    cx.update(|cx| ws.update(cx, |w, _| { w.sess_mut("s").unwrap().convo.status = crate::core::session::Status::Working; }));
+    click(cx, h, "upd-now");
+    assert_eq!(cx.read(|cx| ws.read(cx).upd.st.clone()), St::Waiting(l.clone()));
+    click(cx, h, "upd-cancel");
+    assert_eq!(cx.read(|cx| ws.read(cx).upd.st.clone()), St::Available(l));
+}
