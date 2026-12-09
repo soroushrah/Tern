@@ -66,6 +66,11 @@ pub struct Live {
     pub dirty: bool,
     /// UI tests (no Claude): the lines that would have been written
     pub test_sent: Vec<String>,
+    /// right-click menu of a session tab: which session, where
+    pub sess_menu: Option<(String, gpui_kit::Point<gpui_kit::Pixels>)>,
+    /// a session tab being renamed in place
+    pub sess_rename: Option<(String, gpui_kit::Entity<gpui_component::input::InputState>)>,
+    pub rename_sub: Option<gpui_kit::Subscription>,
 }
 
 fn rid() -> String { format!("{}{}", store::uid(), store::uid()) }
@@ -166,7 +171,33 @@ impl Workspace {
             if q.active_session.as_deref() == Some(sid) || !q.active_session.as_ref().is_some_and(|a| ids.contains(a)) { q.active_session = ids.first().cloned(); }
             q.panes = ids;
         }
+        // the last session closed: the chat goes away (it opens again with a new session)
+        if self.project().is_some_and(|p| p.sessions.is_empty()) { self.show_claude = false; }
         self.chat.dirty = true; cx.notify();
+    }
+    /// Rename in the tab itself (double-click, or Rename in the tab's menu): Enter or clicking away keeps it, Esc cancels.
+    pub fn start_rename(&mut self, sid: &str, window: &mut Window, cx: &mut Context<Self>) {
+        use gpui_component::input::{InputEvent, InputState}; use gpui_kit::AppContext;
+        let Some(title) = self.sess(sid).map(|s| s.title.clone()) else { return };
+        let inp = cx.new(|cx| { let mut st = InputState::new(window, cx); st.set_value(title, window, cx); st });
+        inp.update(cx, |st, cx| { st.focus(window, cx); st.select_all(window, cx); });
+        let s1 = sid.to_string();
+        self.chat.rename_sub = Some(cx.subscribe(&inp, move |w: &mut Workspace, st, ev: &InputEvent, cx| match ev {
+            InputEvent::PressEnter { .. } | InputEvent::Blur => { let v = st.read(cx).value().to_string(); w.finish_rename(&s1, Some(v), cx); }
+            _ => {}
+        }));
+        self.chat.sess_rename = Some((sid.to_string(), inp)); self.chat.sess_menu = None; cx.notify();
+    }
+    pub fn finish_rename(&mut self, sid: &str, title: Option<String>, cx: &mut Context<Self>) {
+        if self.chat.sess_rename.as_ref().is_none_or(|(s, _)| s != sid) { return }
+        self.chat.sess_rename = None; self.chat.rename_sub = None;
+        if let Some(t) = title { self.rename_session(sid, &t); self.chat.dirty = true; }
+        cx.notify();
+    }
+    pub fn close_other_sessions(&mut self, keep: &str, cx: &mut Context<Self>) {
+        let others: Vec<String> = self.project().map(|p| p.sessions.iter().filter(|x| x.id != keep).map(|x| x.id.clone()).collect()).unwrap_or_default();
+        for o in others { self.close_session(&o, cx); }
+        self.set_session(keep, cx);
     }
     pub fn rename_session(&mut self, sid: &str, title: &str) { let t = title.trim(); if !t.is_empty() { if let Some(s) = self.sess_mut(sid) { s.title = t.chars().take(40).collect(); } } }
     pub fn set_color(&mut self, sid: &str, c: &str) { if let Some(s) = self.sess_mut(sid) { s.color = Some(c.to_string()); } }

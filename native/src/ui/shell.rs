@@ -458,10 +458,24 @@ impl Render for Workspace {
             .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(div().id("askpop").flex().items_center().gap(px(6.)).px(px(10.)).py(px(5.)).rounded(px(7.)).text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(t.tx).hover(|s| s.bg(t.clay).text_color(t.on_clay)).child(icon("spark", 13., t.clay)).child("Ask Claude")
                 .on_click(cx.listener(move |w, _, window, cx| { w.ask_pop = None; w.ask_claude(text.clone(), window, cx); cx.notify(); }))));
+        // a session tab's right-click menu
+        let smenu = self.chat.sess_menu.clone().map(|(sid, p)| {
+            let n = self.project().map(|p| p.sessions.len()).unwrap_or(0);
+            let item = |id: &str, label: &str, danger: bool| div().id(SharedString::from(id.to_string())).relative().child(probe(id.to_string())).flex().items_center().px(px(10.)).h(px(28.)).rounded(px(6.)).text_size(px(13.)).text_color(if danger { t.red } else { t.tx }).hover(|s| s.bg(t.clay).text_color(t.on_clay)).child(label.to_string());
+            let (s1, s2, s3, s4) = (sid.clone(), sid.clone(), sid.clone(), sid.clone());
+            div().absolute().left(p.x.min(window.viewport_size().width - gpui_kit::px(200.))).top(p.y).w(px(190.)).p(px(4.)).flex().flex_col().rounded(px(10.)).bg(t.modal).border_1().border_color(t.bd2).shadow_lg()
+                .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(item("sm-rename", "Rename…", false).on_click(cx.listener(move |w, _, window, cx| w.start_rename(&s1, window, cx))))
+                .child(item("sm-fork", "Fork conversation", false).on_click(cx.listener(move |w, _, _, cx| { w.chat.sess_menu = None; w.fork_session(&s2, cx); cx.notify(); })))
+                .child(div().h(px(1.)).my(px(4.)).bg(t.bd))
+                .child(item("sm-close", "Close", false).on_click(cx.listener(move |w, _, _, cx| { w.chat.sess_menu = None; w.close_session(&s3, cx); })))
+                .when(n > 1, |d| d.child(item("sm-others", "Close other sessions", false).on_click(cx.listener(move |w, _, _, cx| { w.chat.sess_menu = None; w.close_other_sessions(&s4, cx); }))))
+        });
         div().size_full().relative().flex().flex_col().bg(t.bg)
             .on_mouse_move(cx.listener(|w, e: &gpui_kit::MouseMoveEvent, _, cx| { if w.resizing.is_some() { if e.pressed_button == Some(gpui_kit::MouseButton::Left) { w.drag_resize(e.position, cx); } else { w.resizing = None; w.persist(); cx.notify(); } } }))
             .on_mouse_up(gpui_kit::MouseButton::Left, cx.listener(|w, e: &gpui_kit::MouseUpEvent, window, cx| { if w.resizing.take().is_some() { w.persist(); cx.notify(); return } let pos = e.position; cx.defer_in(window, move |w, window, cx| w.selection_popup(pos, window, cx)); }))
-            .on_mouse_down(gpui_kit::MouseButton::Left, cx.listener(|w, _, _, cx| { if w.ask_pop.take().is_some() { cx.notify(); } }))
+            .on_mouse_down(gpui_kit::MouseButton::Left, cx.listener(|w, _, _, cx| { if w.ask_pop.take().is_some() | w.chat.sess_menu.take().is_some() { cx.notify(); } }))
+            .on_mouse_down(gpui_kit::MouseButton::Right, cx.listener(|w, _, _, cx| { if w.chat.sess_menu.take().is_some() { cx.notify(); } }))
             .on_scroll_wheel(cx.listener(|w, _, _, cx| { if w.ask_pop.take().is_some() { cx.notify(); } })).on_action(cx.listener(|w, _: &Save, _, cx| w.save_active(cx))).text_color(t.tx).font_family(SANS).text_size(px(14.))
             .on_drop(cx.listener(|w, p: &gpui_kit::ExternalPaths, _, cx| { let v: Vec<_> = p.paths().to_vec(); w.drop_paths(&v, cx); }))
             .on_action(cx.listener(|w, _: &crate::ui::overlays::ToggleClaude, _, cx| { w.show_claude = !w.show_claude; cx.notify(); }))
@@ -482,7 +496,7 @@ impl Render for Workspace {
             .on_modifiers_changed(cx.listener(|w, e: &gpui_kit::ModifiersChangedEvent, window, cx| { // ⇧⇧ = Search Everywhere, like JetBrains
                 let m = &e.modifiers; if m.shift && !m.control && !m.alt && !m.platform { let now = crate::core::claude::now_ms(); if now - w.last_shift < 350 { w.last_shift = 0; w.open_overlay("search", window, cx); } else { w.last_shift = now; } } }))
             .on_action(cx.listener(|w, _: &crate::ui::overlays::ChatFind, window, cx| { if let Some(s) = w.project().and_then(|p| p.active_session.clone()) { w.open_find(&s, window, cx); } }))
-            .on_action(cx.listener(|w, _: &crate::ui::overlays::CloseOverlay, _, cx| { if w.popup.is_some() { w.popup = None; cx.notify(); } else if w.overlay.is_some() { w.overlay = None; cx.notify(); } else if w.ask_pop.take().is_some() || w.param_info.take().is_some() { cx.notify(); } else { cx.propagate(); } }))
+            .on_action(cx.listener(|w, _: &crate::ui::overlays::CloseOverlay, _, cx| { if w.chat.sess_menu.take().is_some() { cx.notify(); } else if let Some(s) = w.chat.sess_rename.as_ref().map(|x| x.0.clone()) { w.finish_rename(&s, None, cx); } else if w.popup.is_some() { w.popup = None; cx.notify(); } else if w.overlay.is_some() { w.overlay = None; cx.notify(); } else if w.ask_pop.take().is_some() || w.param_info.take().is_some() { cx.notify(); } else { cx.propagate(); } }))
             .child(self.title_bar(&t, cx))
             .child(body)
             .child(self.status(&t, cx))
@@ -490,6 +504,7 @@ impl Render for Workspace {
             .children(choice)
             .children(popup)
             .children(askpop)
+            .children(smenu)
     }
 }
 

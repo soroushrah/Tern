@@ -47,6 +47,8 @@ pub const BUILTIN: &[(&str, &str)] = &[
     ("remote-control", "Let the Claude app continue this session"), ("chrome", "Claude in Chrome (browser control)"), ("expand", "Show every tool call and thought (Ctrl+O)"),
 ];
 const MODE_ORDER: [&str; 5] = ["manual", "acceptEdits", "auto", "plan", "bypassPermissions"];
+/// The mode chip's own words: short, so the composer's row never breaks (the full name is its tooltip)
+pub fn mode_chip(m: &str) -> &'static str { match m { "auto" => "Auto", _ => mode_label(m) } }
 pub fn mode_label(m: &str) -> &'static str { match m { "manual" | "default" => "Ask every time", "acceptEdits" => "Auto-edit", "auto" => "Auto (Claude decides)", "plan" => "Plan", "bypassPermissions" => "Skip permissions", _ => "Auto-edit" } }
 fn status_color(t: &Theme, s: Status) -> Hsla { match s { Status::Working => t.clay, Status::Waiting => t.amber, Status::Done => t.green, Status::Error => t.red, Status::Idle => t.fa } }
 
@@ -469,18 +471,21 @@ impl Workspace {
         let ids = pane_ids(&p);
         if self.slash_cache.get(&p.root).is_none() { let root = p.root.clone(); let v = crate::core::files::slash(&root); self.slash_cache.insert(root, v); }
         let tabs = p.sessions.iter().map(|x| {
-            let on = Some(&x.id) == p.active_session.as_ref(); let shown = ids.contains(&x.id); let (id, close, ren) = (x.id.clone(), x.id.clone(), x.id.clone());
+            let on = Some(&x.id) == p.active_session.as_ref(); let shown = ids.contains(&x.id); let (id, close, ren, menu) = (x.id.clone(), x.id.clone(), x.id.clone(), x.id.clone());
+            let renaming = self.chat.sess_rename.as_ref().filter(|(s, _)| *s == x.id).map(|(_, i)| i.clone());
             let busy = is_busy(x);
-            div().id(SharedString::from(format!("stab-{}", x.id))).group(SharedString::from(format!("stab-{}", x.id))).h(px(30.)).max_w(px(150.)).flex().items_center().gap(px(7.)).px(px(10.)).rounded(px(9.)).flex_none()
+            div().id(SharedString::from(format!("stab-{}", x.id))).group(SharedString::from(format!("stab-{}", x.id))).relative().child(probe(format!("stab-{}", x.id))).h(px(30.)).max_w(px(150.)).flex().items_center().gap(px(7.)).px(px(10.)).rounded(px(9.)).flex_none()
                 .text_size(px(13.)).font_weight(FontWeight::MEDIUM).when(on, |d| d.bg(t.island2).text_color(t.tx)).when(!on, |d| d.text_color(t.mu).hover(|s| s.bg(t.hover)))
                 .when(shown && !on, |d| d.border_b_2().border_color(t.clay.opacity(0.55))).when_some(x.color.clone(), |d, c| d.border_b_2().border_color(hex(&c)))
                 .child(if busy { pulse(status_color(t, x.convo.status)).into_any_element() } else { sdot(status_color(t, x.convo.status)).into_any_element() })
                 .when(x.wt.is_some(), |d| d.child(div().text_color(t.green).child("⎇")))
-                .child(div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(x.title.clone()))
+                .when(renaming.is_none(), |d| d.child(div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(x.title.clone())))
+                .when_some(renaming.clone(), |d, inp| d.max_w(px(240.)).child(div().w(px(170.)).child(gpui_component::input::Input::new(&inp).xsmall().appearance(false))))
                 .when(x.unread, |d| d.child(div().text_color(t.clay).child("•")))
-                .child(div().id(SharedString::from(format!("sx-{}", x.id))).rounded(px(4.)).flex().text_color(t.fa).when(!on, |d| d.invisible().group_hover(SharedString::from(format!("stab-{}", x.id)), |s| s.visible())).hover(|s| s.bg(t.bd2))
+                .child(div().id(SharedString::from(format!("sx-{}", x.id))).relative().child(probe(format!("sx-{}", x.id))).rounded(px(4.)).flex().text_color(t.fa).when(!on, |d| d.invisible().group_hover(SharedString::from(format!("stab-{}", x.id)), |s| s.visible())).hover(|s| s.bg(t.bd2))
                     .child(icon("x", 12., t.fa)).on_click(cx.listener(move |w, _, _, cx| { cx.stop_propagation(); w.close_session(&close, cx); })))
-                .on_click(cx.listener(move |w, e: &gpui_kit::ClickEvent, _, cx| { if e.click_count() >= 2 { w.open_screen(&ren, "rename", cx); } else { w.set_session(&id, cx); } }))
+                .on_click(cx.listener(move |w, e: &gpui_kit::ClickEvent, window, cx| { if w.chat.sess_rename.as_ref().is_some_and(|(s, _)| *s == ren) { return } if e.click_count() >= 2 { w.start_rename(&ren, window, cx); } else { w.set_session(&id, cx); } }))
+                .on_mouse_down(gpui_kit::MouseButton::Right, cx.listener(move |w, e: &gpui_kit::MouseDownEvent, _, cx| { cx.stop_propagation(); w.chat.sess_menu = Some((menu.clone(), e.position)); cx.notify(); }))
         }).collect::<Vec<_>>();
         let splits = ["1", "2c", "2r", "3", "4"].map(|s| { let on = p.split == s; div().id(SharedString::from(format!("sp-{s}"))).relative().child(probe(format!("sp-{s}"))).w(px(28.)).h(px(24.)).rounded(px(7.)).flex().items_center().justify_center()
             .when(on, |d| d.bg(t.clay)).when(!on, |d| d.hover(|x| x.bg(t.hover))).child(gpui_kit::svg().path(SharedString::from(format!("tern/sp{s}.svg"))).w(px(18.)).h(px(14.)).text_color(if on { t.on_clay } else { t.mu }))
@@ -812,8 +817,11 @@ impl Workspace {
         let folder = if s.wt.is_some() { "worktree".to_string() } else if cwd == p.root { p.root.rsplit('/').next().unwrap_or("").to_string() } else { cwd.strip_prefix(&format!("{}/", p.root)).map(String::from).unwrap_or(cwd.clone()) };
         let chipb = |id: &str| chip(t).id(SharedString::from(format!("{id}-{sid}"))).relative().child(probe(format!("{id}-{sid}"))).hover(|s| s.text_color(t.tx));
         let model = s.model_pref.clone().or(s.convo.model.clone()).unwrap_or("model".into()); let model = regex::Regex::new(r"-\d.*$").unwrap().replace(model.trim_start_matches("claude-"), "").to_string();
-        let row = div().flex().items_center().gap(px(6.)).flex_wrap()
-            .child(chipb("folder").max_w(px(150.)).child(icon("folder", 13., t.mu)).child(div().overflow_hidden().whitespace_nowrap().text_ellipsis().child(folder)).on_click(on!(|w, s, _, cx| w.open_screen(s, "folder", cx))))
+        let mode_full = mode.clone();
+        let mode = s.pending_mode.as_ref().map(|m| format!("{} → {}", mode_chip(&s.mode), mode_chip(m))).unwrap_or(mode_chip(&s.mode).to_string());
+        // the tools wrap among themselves; model … send are one group that, when the row is too narrow, moves to its own line on the right
+        let left = div().flex().flex_wrap().items_center().gap(px(6.))
+            .child(chipb("folder").flex_shrink(1.).min_w(px(44.)).max_w(px(150.)).child(icon("folder", 13., t.mu)).child(div().overflow_hidden().whitespace_nowrap().text_ellipsis().child(folder)).on_click(on!(|w, s, _, cx| w.open_screen(s, "folder", cx))))
             .child(chipb("mic").child("🎙").on_click(on!(|w, s, window, cx| w.toggle_voice(s, window, cx))))
             .child(chipb("restart").child("↻").on_click(on!(|w, s, _, cx| w.restart_session(s, cx))))
             .when(s.convo.cli_id.is_some() && !cli, |d| d.child(chipb("toterm").child(icon("term", 13., t.mu)).on_click(on!(|w, s, _, cx| w.continue_in_terminal(s, cx)))))
@@ -821,20 +829,22 @@ impl Workspace {
             .when(undo.is_some() && !improving, |d| d.child(chipb("undo").child("↶ Original").on_click(on!(|w, s, window, cx| { let u = w.ui(s).and_then(|u| u.undo_text.take()); if let Some(u) = u { w.set_text(s, &u, window, cx); } }))))
             .when(!s.convo.msgs.is_empty(), |d| d.child(chipb("expand").when(expand, |d| d.bg(t.sel_soft).text_color(t.tx)).child("⇱").on_click(on!(|w, s, _, cx| { if let Some(u) = w.ui(s) { u.expand_all = !u.expand_all; u.ui_ver += 1; } cx.notify(); })))
                 .child(chipb("find").child(icon("search", 13., t.mu)).on_click(on!(|w, s, window, cx| { if w.panes_ui.get(s).is_some_and(|u| u.find.is_some()) { if let Some(u) = w.ui(s) { u.find = None; u.ui_ver += 1; } cx.notify(); } else { w.open_find(s, window, cx); } }))))
-            .child(chipb("mode").when(s.mode == "bypassPermissions", |d| d.text_color(t.red)).child(icon("pencil", 13., if s.mode == "bypassPermissions" { t.red } else { t.mu })).child(mode).on_click(on!(|w, s, _, cx| w.toggle_mode(s, cx))))
+            .child(chipb("mode").flex_shrink(1.).min_w(px(40.)).when(s.mode == "bypassPermissions", |d| d.text_color(t.red)).child(icon("pencil", 13., if s.mode == "bypassPermissions" { t.red } else { t.mu })).child(div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(mode))
+                .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(format!("{mode_full} · click to change (⇧Tab)")).build(window, cx)).on_click(on!(|w, s, _, cx| w.toggle_mode(s, cx))))
             .child(chipb("engine").when(cli, |d| d.text_color(t.clay)).child(if cli { "CLI" } else { "Stream" }).on_click(on!(|w, s, _, cx| { let e = if w.sess(s).is_some_and(|x| x.engine.as_deref() == Some("cli")) { "stream" } else { "cli" }; w.set_engine(s, e, cx); })))
             .when(cli, |d| d.child(chipb("cliscreen").when(s.cli_term.is_some(), |d| d.bg(t.sel_soft)).child(icon("term", 13., t.mu)).on_click(on!(|w, s, _, cx| { let on = w.sess(s).is_some_and(|x| x.cli_term.is_none()); w.show_cli_term(s, on, cx); }))))
-            .child(div().flex_1())
+            ;
+        let row = left.child(div().flex().flex_none().ml_auto().items_center().gap(px(6.))
             .child(chipb("model").child(model).on_click(on!(|w, s, window, cx| w.open_choice("model", s, window, cx))))
             .child(chipb("effort").child(s.effort.clone().unwrap_or("effort".into())).on_click(on!(|w, s, window, cx| w.open_choice("effort", s, window, cx))))
             .when_some(s.convo.ctx.zip(s.convo.window).filter(|(u, w)| *u > 0 && *w > 0), |d, (u, w)| d.child(context_ring(t, u, w).id(SharedString::from(format!("ring-{sid}"))).on_click(on!(|w, s, _, cx| w.open_screen(s, "context", cx)))))
             .when_some(rate, |d, r| d.child(chipb("meter").child(format!("{}%", if r.used > 1.0 { r.used.round() } else { (r.used * 100.).round() })).on_click(on!(|w, s, _, cx| w.open_screen(s, "usage", cx)))))
             .when(s.convo.cost > 0.0, |d| d.child(div().id(SharedString::from(format!("cost-{sid}"))).mr(px(8.)).text_size(px(12.5)).text_color(t.fa).child(fmt_cost(s.convo.cost)).on_click(on!(|w, s, _, cx| w.open_screen(s, "cost", cx)))))
             .child(if busy { div().id(SharedString::from(format!("stop-{sid}"))).relative().child(probe(format!("stop-{sid}"))).size(px(30.)).rounded(px(10.)).bg(t.clay).flex().items_center().justify_center().child(icon("stop", 14., t.on_clay)).on_click(on!(|w, s, _, cx| w.stop(s, cx))).into_any_element() }
-                else { div().id(SharedString::from(format!("send-{sid}"))).relative().child(probe(format!("send-{sid}"))).size(px(30.)).rounded(px(10.)).bg(t.clay).flex().items_center().justify_center().child(icon("up", 16., t.on_clay)).on_click(on!(|w, s, window, cx| w.submit(s, window, cx))).into_any_element() });
+                else { div().id(SharedString::from(format!("send-{sid}"))).relative().child(probe(format!("send-{sid}"))).size(px(30.)).rounded(px(10.)).bg(t.clay).flex().items_center().justify_center().child(icon("up", 16., t.on_clay)).on_click(on!(|w, s, window, cx| w.submit(s, window, cx))).into_any_element() }));
         let size = self.saved.settings.chat_size;
         let s_v = sid.clone();
-        div().key_context("Composer").capture_key_down(cx.listener(move |w, e: &gpui_kit::KeyDownEvent, window, cx| { if w.vim_key(&s_v, &e.keystroke, window, cx) { cx.stop_propagation(); } })).flex().flex_col().gap(px(8.)).p(px(10.)).rounded(px(14.)).bg(t.island2).border_1().border_color(if focused { t.clay.opacity(0.5) } else { t.bd2 })
+        div().key_context("Composer").relative().child(probe(format!("comp-{sid}"))).capture_key_down(cx.listener(move |w, e: &gpui_kit::KeyDownEvent, window, cx| { if w.vim_key(&s_v, &e.keystroke, window, cx) { cx.stop_propagation(); } })).flex().flex_col().gap(px(8.)).p(px(10.)).rounded(px(14.)).bg(t.island2).border_1().border_color(if focused { t.clay.opacity(0.5) } else { t.bd2 })
             .on_action(act_key!(CEnter, "enter")).on_action(act_key!(CNewline, "newline")).on_action(act_key!(CUp, "up")).on_action(act_key!(CDown, "down")).on_action(act_key!(CTab, "tab"))
             .on_action(act_key!(CShiftTab, "shifttab")).on_action(act_key!(CEsc, "esc")).on_action(act_key!(CRight, "right")).on_action(act_key!(CExpand, "expand")).on_action(act_key!(CBg, "bg"))
             .on_action(act_key!(CImprove, "improve")).on_action(act_key!(CChordX, "chordx")).on_action(act_key!(CChordS, "chords"))

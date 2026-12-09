@@ -18,6 +18,8 @@ pub fn open(cx: &mut TestAppContext, st: serde_json::Value) -> (AnyWindowHandle,
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner()); // the state file is read while the window opens
     let f = std::env::temp_dir().join(format!("tern-uitest-{}-{:?}.json", std::process::id(), std::thread::current().id()));
+    // a fixture that does not parse would make the app import the real web data instead: fail loudly
+    if let Err(e) = serde_json::from_value::<crate::core::store::Saved>(st.clone()) { panic!("test state does not parse: {e}") }
     std::fs::write(&f, st.to_string()).unwrap();
     unsafe { std::env::set_var("TERN_NATIVE_STATE", &f); }
     unsafe { std::env::set_var("TERN_NO_ENGINE", "1"); } // never reach a real Claude from UI tests
@@ -391,4 +393,79 @@ fn go_to_declaration_works_without_a_language_server(cx: &mut TestAppContext) {
     cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { w.open_file(&user, window, cx); let st = w.editors.docs[&user].state.clone(); st.update(cx, |s, cx| s.set_selected_range(3..3, cx)); })).unwrap(); frame(cx, h);
     cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.run_keymap_action("GotoDeclaration", window, cx))).unwrap(); frame(cx, h);
     assert_eq!(cx.read(|cx| ws.read(cx).project().unwrap().active.clone()), Some(dir.join("lib.ts").to_string_lossy().to_string()));
+}
+
+/// A real mouse press and release on a probed element (any button, any click count).
+fn mouse(cx: &mut TestAppContext, h: AnyWindowHandle, name: &str, button: gpui_kit::MouseButton, clicks: usize) {
+    frame(cx, h);
+    let b = crate::ui::kit::PROBES.with(|p| p.borrow().get(name).copied()).unwrap_or_else(|| panic!("{name} not drawn"));
+    let position = point(b.origin.x + b.size.width / 2., b.origin.y + b.size.height / 2.);
+    for n in 1..=clicks {
+        cx.update_window(h, |_, window, cx| {
+            window.dispatch_event(gpui_kit::PlatformInput::MouseDown(gpui_kit::MouseDownEvent { button, position, modifiers: Default::default(), click_count: n, first_mouse: false }), cx);
+            window.dispatch_event(gpui_kit::PlatformInput::MouseUp(gpui_kit::MouseUpEvent { button, position, modifiers: Default::default(), click_count: n }), cx);
+        }).unwrap();
+        cx.run_until_parked();
+    }
+    frame(cx, h);
+}
+
+fn two_sessions() -> serde_json::Value {
+    let mut st = state(json!([{"kind":"user","text":"hi"}]), json!({}));
+    let mut b = st["projects"][0]["sessions"][0].clone(); b["id"] = json!("s2"); b["title"] = json!("Second");
+    st["projects"][0]["sessions"].as_array_mut().unwrap().push(b);
+    st
+}
+
+#[gpui_kit::test]
+fn right_click_a_session_tab_to_rename_it(cx: &mut TestAppContext) {
+    let (h, ws) = open(cx, two_sessions());
+    frame(cx, h);
+    mouse(cx, h, "stab-s2", gpui_kit::MouseButton::Right, 1);
+    assert_eq!(cx.read(|cx| ws.read(cx).chat.sess_menu.as_ref().map(|m| m.0.clone())), Some("s2".into()), "the tab's menu opens");
+    click(cx, h, "sm-rename");
+    assert!(cx.read(|cx| ws.read(cx).chat.sess_menu.is_none()), "the menu closes");
+    // the name is selected: typing replaces it; Enter keeps it
+    input(cx, h, "Payments refactor"); press(cx, h, "enter");
+    assert_eq!(cx.read(|cx| ws.read(cx).sess("s2").unwrap().title.clone()), "Payments refactor");
+    assert!(cx.read(|cx| ws.read(cx).chat.sess_rename.is_none()));
+    // double-click renames too; Esc cancels
+    mouse(cx, h, "stab-s", gpui_kit::MouseButton::Left, 2);
+    assert_eq!(cx.read(|cx| ws.read(cx).chat.sess_rename.as_ref().map(|m| m.0.clone())), Some("s".into()));
+    input(cx, h, "never mind"); press(cx, h, "escape");
+    assert_eq!(cx.read(|cx| ws.read(cx).sess("s").unwrap().title.clone()), "Test");
+    // Close other sessions
+    mouse(cx, h, "stab-s", gpui_kit::MouseButton::Right, 1);
+    click(cx, h, "sm-others");
+    assert_eq!(cx.read(|cx| ws.read(cx).project().unwrap().sessions.iter().map(|x| x.id.clone()).collect::<Vec<_>>()), vec!["s".to_string()]);
+}
+
+#[gpui_kit::test]
+fn closing_the_last_session_hides_the_chat(cx: &mut TestAppContext) {
+    let (h, ws) = open(cx, two_sessions());
+    frame(cx, h);
+    click(cx, h, "sx-s2");
+    assert!(cx.read(|cx| ws.read(cx).show_claude), "another session is left: the chat stays");
+    click(cx, h, "sx-s");
+    assert!(cx.read(|cx| !ws.read(cx).show_claude), "no session left: the chat hides");
+    assert!(cx.read(|cx| ws.read(cx).project().unwrap().sessions.is_empty()), "no empty session is made in its place");
+}
+
+#[gpui_kit::test]
+fn the_composer_row_never_breaks_in_a_narrow_chat(cx: &mut TestAppContext) {
+    let mut st = state(json!([{"kind":"user","text":"hi"}]), json!({"mode": "auto", "cost": 372.55}));
+    let f = format!("{}/a.py", st["projects"][0]["root"].as_str().unwrap());
+    st["projects"][0]["tabs"] = json!([{"path": f.clone()}]); st["projects"][0]["active"] = json!(f); st["layout"]["claude"] = json!(470);
+    let (h, _ws) = open(cx, st);
+    frame(cx, h);
+    let get = |k: &str| crate::ui::kit::PROBES.with(|p| p.borrow().get(k).copied()).unwrap_or_else(|| panic!("{k} not drawn: {:?}", crate::ui::kit::PROBES.with(|p| p.borrow().keys().cloned().collect::<Vec<_>>())));
+    let (folder, send, mode, engine, model, comp) = (get("folder-s"), get("send-s"), get("mode-s"), get("engine-s"), get("model-s"), get("comp-s"));
+    let mid = |b: gpui_kit::Bounds<gpui_kit::Pixels>| f32::from(b.origin.y + b.size.height / 2.);
+    let right = |b: gpui_kit::Bounds<gpui_kit::Pixels>| b.origin.x + b.size.width;
+    assert!(right(send) < px(1440.) && comp.size.width < px(520.), "the chat is narrow: {comp:?}");
+    // nothing is cut off: the mode and engine chips are whole and inside the chat
+    assert!(mode.size.width > px(60.) && right(mode) <= right(comp) && right(engine) <= right(comp), "mode {mode:?} engine {engine:?} pane {comp:?}");
+    // model … send stay together, and send is at the right edge (never alone on a line)
+    assert!((mid(model) - mid(send)).abs() < 2., "model and send on one line: {model:?} {send:?}");
+    assert!(right(comp) - right(send) < px(40.), "send is at the right: {send:?} {comp:?}");
 }
