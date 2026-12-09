@@ -14,7 +14,8 @@ pub fn state(msgs: serde_json::Value, extra: serde_json::Value) -> serde_json::V
         "activeId": "p", "settings": {"theme": "dark", "fontSize": 14, "claudeMode": "acceptEdits", "claudeEngine": "stream"}, "layout": {"tree": 264, "claude": 600, "term": 240, "claudeDock": "side", "claudeH": 320, "claudeOpen": true}, "showTree": true})
 }
 
-pub fn open(cx: &mut TestAppContext, st: serde_json::Value) -> (AnyWindowHandle, Entity<Workspace>) {
+pub fn open(cx: &mut TestAppContext, st: serde_json::Value) -> (AnyWindowHandle, Entity<Workspace>) { open_sized(cx, st, 1440., 900.) }
+pub fn open_sized(cx: &mut TestAppContext, st: serde_json::Value, w: f32, hgt: f32) -> (AnyWindowHandle, Entity<Workspace>) {
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner()); // the state file is read while the window opens
     let f = std::env::temp_dir().join(format!("tern-uitest-{}-{:?}.json", std::process::id(), std::thread::current().id()));
@@ -26,7 +27,7 @@ pub fn open(cx: &mut TestAppContext, st: serde_json::Value) -> (AnyWindowHandle,
     cx.update(|cx| { gpui_kit::init(cx); gpui_component::init(cx); crate::ui::shell::bind_keys(cx); crate::ui::chat::bind_keys(cx); crate::ui::overlays::bind_keys(cx); crate::ui::choice::bind_keys(cx); crate::ui::actions::bind(cx, &crate::core::keymap::load().0);
         let _ = cx.text_system().add_fonts(crate::assets::FONTS.iter().map(|b| std::borrow::Cow::Borrowed(*b)).collect()); });
     let mut ws = None;
-    let h = cx.open_window(size(px(1440.), px(900.)), |window, cx| { let w = cx.new(|cx| Workspace::new(None, window, cx)); ws = Some(w.clone()); gpui_component::Root::new(w, window, cx) });
+    let h = cx.open_window(size(px(w), px(hgt)), |window, cx| { let w = cx.new(|cx| Workspace::new(None, window, cx)); ws = Some(w.clone()); gpui_component::Root::new(w, window, cx) });
     cx.run_until_parked();
     (h.into(), ws.unwrap())
 }
@@ -500,4 +501,24 @@ fn check_for_updates_from_the_menu(cx: &mut TestAppContext) {
     cx.update_window(h, |_, window, cx| window.dispatch_action(Box::new(crate::ui::update::CheckUpdates), cx)).unwrap();
     cx.run_until_parked();
     assert!(cx.read(|cx| matches!(ws.read(cx).upd.st, crate::ui::update::St::Checking | crate::ui::update::St::Failed(..) | crate::ui::update::St::UpToDate | crate::ui::update::St::Available(_))), "a check started");
+}
+
+#[gpui_kit::test]
+fn the_settings_window_scrolls_to_the_end(cx: &mut TestAppContext) {
+    let mut st = state(json!([]), json!({})); st["settings"]["uiZoom"] = json!(1.1); // the default zoom
+    // a laptop-sized window: the settings must still fit, and scroll to their last row
+    let (h, ws) = open_sized(cx, st, 1280., 720.);
+    frame(cx, h);
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.open_overlay("settings", window, cx))).unwrap();
+    frame(cx, h);
+    let get = |k: &str| crate::ui::kit::PROBES.with(|p| p.borrow().get(k).copied()).unwrap_or_else(|| panic!("{k} not drawn"));
+    let (body, before) = (get("set-body"), get("check-updates"));
+    assert!(body.origin.y + body.size.height <= px(720.), "the settings window fits in the Tern window: {body:?}");
+    let at = point(body.origin.x + body.size.width / 2., body.origin.y + body.size.height / 2.);
+    for _ in 0..10 {
+        cx.update_window(h, |_, window, cx| { window.dispatch_event(gpui_kit::PlatformInput::Scroll(gpui_kit::ScrollEvent { position: at, delta: gpui_kit::ScrollDelta::Pixels(point(px(0.), px(-300.))), ..Default::default() }), cx); }).unwrap();
+        frame(cx, h);
+    }
+    let after = get("check-updates");
+    assert!(after.origin.y < before.origin.y - px(100.), "scrolling moves the settings: {before:?} → {after:?}");
 }

@@ -11,6 +11,13 @@ use gpui_kit::{div, AnyElement, App, Context, Entity, FontWeight, SharedString, 
 use crate::ui::kit::px;
 use serde_json::Value;
 
+thread_local! {
+    static OV_MAX: std::cell::Cell<gpui_kit::Pixels> = const { std::cell::Cell::new(gpui_kit::px(10000.)) };
+    static OV_TOP: std::cell::Cell<gpui_kit::Pixels> = const { std::cell::Cell::new(gpui_kit::px(90.)) };
+}
+/// A popup's height limit: its own size, but never taller than the window allows.
+fn ov_max(h: f32) -> gpui_kit::Pixels { px(h).min(OV_MAX.with(|m| m.get())) }
+
 gpui_kit::actions!(tern, [ToggleClaude, ToggleTerm, SearchEverywhere, Switcher, Settings, Commit, NewSession, ChatFind, CloseOverlay, OvUp, OvDown, OvEnter, OvTab, OvShiftTab, FindInFiles, ToggleTree, GotoClass, GotoFile, GotoSymbol]);
 pub fn bind_keys(cx: &mut gpui_kit::App) {
     use gpui_kit::KeyBinding as K;
@@ -170,6 +177,11 @@ impl Workspace {
     }
 
     pub fn overlay_view(&mut self, t: &Theme, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        // a popup always fits the window (small laptop windows, the 1.1 zoom): below the top gap, with a margin at the bottom
+        let vh = window.viewport_size().height;
+        let top = px(90.).min(vh * 0.1);
+        OV_MAX.with(|m| m.set(vh - top - gpui_kit::px(24.)));
+        OV_TOP.with(|m| m.set(top));
         let o = self.overlay.as_ref()?; let kind = o.kind.clone(); let focus = o.focus.clone();
         let modal = |w: f32| div().w(px(w)).max_h(gpui_kit::relative(0.78)).bg(t.modal).border_1().border_color(t.bd2).rounded(px(16.)).shadow_lg().flex().flex_col().overflow_hidden();
         let inner: AnyElement = match kind.as_str() {
@@ -206,7 +218,7 @@ impl Workspace {
             _ => return None,
         };
         let _ = window;
-        Some(div().absolute().inset_0().bg(t.scrim).flex().justify_center().pt(px(90.)).key_context("Overlay").track_focus(&focus)
+        Some(div().absolute().inset_0().bg(t.scrim).flex().justify_center().pt(OV_TOP.with(|m| m.get())).key_context("Overlay").track_focus(&focus)
             .on_mouse_down(gpui_kit::MouseButton::Left, cx.listener(|w, _, _, cx| { w.overlay = None; cx.notify(); }))
             .on_action(cx.listener(|w, _: &OvUp, window, cx| w.ov_key("up", window, cx))).on_action(cx.listener(|w, _: &OvDown, window, cx| w.ov_key("down", window, cx)))
             .on_action(cx.listener(|w, _: &OvEnter, window, cx| w.ov_key("enter", window, cx))).on_action(cx.listener(|w, _: &OvTab, window, cx| w.ov_key("tab", window, cx))).on_action(cx.listener(|w, _: &OvShiftTab, window, cx| w.ov_key("shifttab", window, cx)))
@@ -230,12 +242,12 @@ impl Workspace {
                 .on_mouse_move(cx.listener(move |w, _, _, cx| { if let Some(o) = w.overlay.as_mut() { if o.sel != i { o.sel = i; cx.notify(); } } }))
                 .on_click(cx.listener(move |w, _, window, cx| w.run_item(it2.clone(), window, cx))) }).collect::<Vec<_>>();
         let empty = rows.is_empty();
-        div().w(px(760.)).max_h(px(620.)).bg(t.modal).border_1().border_color(t.bd2).rounded(px(16.)).shadow_lg().flex().flex_col().overflow_hidden()
+        div().w(px(760.)).max_h(ov_max(620.)).bg(t.modal).border_1().border_color(t.bd2).rounded(px(16.)).shadow_lg().flex().flex_col().overflow_hidden()
             .child(div().h(px(52.)).flex().items_center().gap(px(10.)).px(px(16.)).border_b_1().border_color(t.bd).child(icon("search", 18., t.blue))
                 .when_some(self.overlay.as_ref().and_then(|o| o.scope.clone()), |d, sc| { let root = self.project().map(|p| p.root.clone()).unwrap_or_default(); d.child(div().id("scopechip").flex().items_center().gap(px(5.)).px(px(8.)).h(px(24.)).rounded(px(7.)).bg(t.chip).text_size(px(12.5)).text_color(t.mu).child(icon("folder", 12., t.mu)).child(sc.strip_prefix(&format!("{root}/")).unwrap_or(&sc).to_string()).child(icon("x", 11., t.mu)).on_click(cx.listener(|w, _, _, cx| { if let Some(o) = w.overlay.as_mut() { o.scope = None; } w.search_text_later(cx); cx.notify(); }))) })
                 .child(div().flex_1().child(Input::new(&inp).appearance(false))))
             .child(div().flex().gap(px(4.)).px(px(10.)).py(px(6.)).border_b_1().border_color(t.bd).children(tabs))
-            .child(div().id("sr-list").flex_1().min_h(px(60.)).overflow_y_scroll().p(px(8.)).flex().flex_col().gap(px(2.)).children(rows)
+            .child(div().id("sr-list").flex_1().min_h(px(60.).min(ov_max(60.))).overflow_y_scroll().p(px(8.)).flex().flex_col().gap(px(2.)).children(rows)
                 .when(empty, |d| d.child(div().p(px(14.)).text_color(t.mu).child(if tab == "text" && q.chars().count() < 2 { "Type at least 2 characters" } else { "No results" }))))
             .child(div().flex().items_center().gap(px(16.)).px(px(14.)).py(px(8.)).border_t_1().border_color(t.bd).text_size(px(12.5)).text_color(t.mu)
                 .child(div().flex().gap(px(4.)).child(kbd(t, "↑↓")).child("navigate")).child(div().flex().gap(px(4.)).child(kbd(t, "⏎")).child("open")).child(div().flex().gap(px(4.)).child(kbd(t, "⇥")).child("next tab")).child(div().flex_1())
@@ -270,9 +282,9 @@ impl Workspace {
         let row = |label: &str, hint: &str, ctl: AnyElement| div().min_h(px(40.)).flex().items_center().gap(px(14.)).border_b_1().border_color(t.bd).py(px(4.)).child(div().flex_1().flex().flex_col().child(label.to_string()).when(!hint.is_empty(), |d| d.child(div().text_size(px(12.5)).text_color(t.fa).child(hint.to_string())))).child(ctl);
         let h3 = |x: &str| div().mt(px(22.)).mb(px(8.)).text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(t.fa).child(x.to_uppercase());
         let onoff = [(true, "On"), (false, "Off")];
-        div().w(px(760.)).max_h(px(640.)).bg(t.modal).border_1().border_color(t.bd2).rounded(px(16.)).shadow_lg().flex().flex_col().overflow_hidden()
+        div().w(px(760.)).max_h(ov_max(640.)).bg(t.modal).border_1().border_color(t.bd2).rounded(px(16.)).shadow_lg().flex().flex_col().overflow_hidden()
             .child(div().h(px(52.)).flex().items_center().px(px(20.)).border_b_1().border_color(t.bd).child(div().flex_1().font_weight(FontWeight::SEMIBOLD).text_size(px(15.)).child("Settings")).child(kbd(t, "esc")))
-            .child(div().id("set-body").flex_1().overflow_y_scroll().px(px(24.)).pb(px(22.)).pt(px(6.)).flex().flex_col()
+            .child(div().id("set-body").relative().child(probe("set-body")).flex_1().min_h_0().overflow_y_scroll().px(px(24.)).pb(px(22.)).pt(px(6.)).flex().flex_col()
                 .child(h3("Appearance"))
                 .child(row("Theme", "", seg!("theme", [("dark".to_string(), "Dark"), ("light".to_string(), "Light")], st.theme.clone(), |w: &mut Workspace, v: String| { w.saved.settings.theme = v; let th = w.theme(); let _ = th; w.retheme = true; }).into_any_element()))
                 .child(row("Auto-save", "Write changes to disk as you type, when switching away and before sending to Claude", seg!("autosave", onoff, st.auto_save, |w: &mut Workspace, v: bool| w.saved.settings.auto_save = v).into_any_element()))
@@ -371,7 +383,7 @@ impl Workspace {
             div().flex().items_center().gap(px(6.)).px(px(8.)).h(px(24.)).rounded(px(999.)).bg(t.chip).text_size(px(12.)).text_color(if x.ok { t.mu } else { t.amber }).child(div().size(px(6.)).rounded(px(3.)).bg(if x.ok { t.green } else { t.amber })).child(x.name.clone()).into_any_element()).collect()).unwrap_or_default();
         let scripts: Vec<String> = data.as_ref().map(|d| d.0.scripts.iter().map(|s| s.name.clone()).collect()).unwrap_or_default();
         let web = p.web_build.clone().or_else(|| crate::core::tasks::pick_web_build(&scripts));
-        div().w(px(720.)).max_h(px(640.)).bg(t.modal).border_1().border_color(t.bd2).rounded(px(16.)).shadow_lg().flex().flex_col().overflow_hidden()
+        div().w(px(720.)).max_h(ov_max(640.)).bg(t.modal).border_1().border_color(t.bd2).rounded(px(16.)).shadow_lg().flex().flex_col().overflow_hidden()
             .child(div().h(px(52.)).flex().items_center().gap(px(10.)).px(px(16.)).border_b_1().border_color(t.bd).child(icon("play", 17., t.green)).child(div().flex_1().child(Input::new(&inp).appearance(false))).child(kbd(t, "esc")))
             .when_some(data.clone(), |d, (info, tc)| d.child(div().flex().flex_wrap().items_center().gap(px(6.)).px(px(14.)).py(px(8.)).border_b_1().border_color(t.bd).children(chips)
                 .when(info.capacitor.is_some(), |d| d.child(div().px(px(8.)).h(px(24.)).flex().items_center().rounded(px(999.)).bg(t.chip).text_size(px(12.)).text_color(t.mu).child(format!("{} · {} GB", if low { "Low-RAM builds" } else { "Fast builds" }, tc.mem_gb.round()))))
