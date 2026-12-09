@@ -86,6 +86,11 @@ impl Workspace {
         }
         let Some(app) = update::running_app() else { self.upd.st = St::Failed(Some(l), "Tern is not running from an installed app (a development build)".into()); cx.notify(); return };
         self.upd.st = St::Downloading(l.clone()); self.upd.card = true; cx.notify();
+        // the card and the chip show the progress while it downloads
+        cx.spawn(async move |w, cx| loop {
+            cx.background_executor().timer(Duration::from_millis(500)).await;
+            match w.update(cx, |w, cx| { let on = matches!(w.upd.st, St::Downloading(_)); if on { cx.notify(); } on }) { Ok(true) => {} _ => return }
+        }).detach();
         cx.spawn(async move |w, cx| {
             let l2 = l.clone(); let app2 = app.clone();
             let r: Result<PathBuf, String> = cx.background_executor().spawn(async move {
@@ -111,7 +116,7 @@ impl Workspace {
 
     /// The status bar's reminder (after "Later").
     pub fn update_chip(&self, t: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let label = match &self.upd.st { St::Available(l) => format!("Update to {}", l.version), St::Waiting(_) => "Update waiting for Claude".into(), St::Downloading(_) => "Downloading update…".into(), _ => return None };
+        let label = match &self.upd.st { St::Available(l) => format!("Update to {}", l.version), St::Waiting(_) => "Update waiting for Claude".into(), St::Downloading(_) => match *update::PROGRESS.lock().unwrap() { Some(update::Progress { got, total: Some(t), .. }) if t > 0 => format!("Downloading update {}%", got * 100 / t), _ => "Downloading update…".into() }, _ => return None };
         Some(div().id("st-update").relative().child(probe("st-update")).flex().items_center().gap(px(6.)).text_color(t.clay).hover(|s| s.text_color(t.tx)).child(icon("up", 12., t.clay)).child(label)
             .on_click(cx.listener(|w, _, _, cx| { w.upd.card = true; cx.notify(); })).into_any_element())
     }
@@ -130,7 +135,8 @@ impl Workspace {
             }
             St::Waiting(l) => (format!("Tern {} is ready to install", l.version), vec![line(t, "Waiting for Claude to finish its turn — then Tern restarts by itself. Your sessions stay.")],
                 vec![btn("upd-cancel", "Cancel", false).on_click(cx.listener(|w, _, _, cx| { if let St::Waiting(l) = w.upd.st.clone() { w.upd.st = St::Available(l); } cx.notify(); })).into_any_element()]),
-            St::Downloading(l) => (format!("Downloading Tern {}…", l.version), vec![div().flex().items_center().gap(px(8.)).text_color(t.mu).child(spin(13., t.clay)).child("Downloading and checking the update").into_any_element()], vec![]),
+            St::Downloading(l) => (format!("Downloading Tern {}…", l.version), vec![progress_view(t)],
+                vec![btn("upd-cancel-dl", "Cancel", false).on_click(cx.listener(|w, _, _, cx| { update::cancel(); if let St::Downloading(l) = w.upd.st.clone() { w.upd.st = St::Available(l); } cx.notify(); })).into_any_element()]),
             St::Installing(l) => (format!("Installing Tern {}…", l.version), vec![line(t, "Tern restarts in a moment.")], vec![]),
             St::Failed(l, e) => ("Update failed".into(), vec![line(t, e), line(t, "You can download it from the releases page instead.")],
                 vec![later.into_any_element(), btn("upd-page", "Releases page", false).on_click(cx.listener(|_, _, _, cx| cx.open_url(update::PAGE))).into_any_element()]
@@ -148,6 +154,23 @@ impl Workspace {
     }
 }
 
+fn mb(n: u64) -> String { format!("{:.1} MB", n as f64 / 1_048_576.0) }
+/// "6.5 of 17.3 MB · 12 KB/s · about 14 min left", with a bar.
+fn progress_view(t: &Theme) -> AnyElement {
+    let p = update::PROGRESS.lock().unwrap().unwrap_or_default();
+    let frac = p.total.filter(|t| *t > 0).map(|t| (p.got as f64 / t as f64).min(1.0));
+    let mut text = match p.total { Some(tot) => format!("{} of {}", mb(p.got), mb(tot)), None => format!("{} so far", mb(p.got)) };
+    if p.rate > 1.0 {
+        text.push_str(&if p.rate >= 1_048_576.0 { format!(" · {:.1} MB/s", p.rate / 1_048_576.0) } else { format!(" · {:.0} KB/s", p.rate / 1024.0) });
+        if let Some(tot) = p.total { let left = tot.saturating_sub(p.got) as f64 / p.rate; text.push_str(&if left < 60.0 { " · less than a minute left".to_string() } else { format!(" · about {} min left", (left / 60.0).ceil() as u64) }); }
+    } else if p.got == 0 { text = "Connecting…".into(); }
+    let slow = p.rate > 1.0 && p.rate < 100.0 * 1024.0;
+    div().relative().child(probe("upd-progress")).flex().flex_col().gap(px(6.))
+        .child(div().h(px(6.)).w_full().rounded(px(3.)).bg(t.chip).child(div().h_full().rounded(px(3.)).bg(t.clay).w(gpui_kit::relative(frac.unwrap_or(0.05) as f32))))
+        .child(div().text_size(px(12.5)).text_color(t.mu).child(text))
+        .when(slow, |d| d.child(div().text_size(px(12.)).text_color(t.fa).child("The connection is slow. You can keep working; if you close Tern, the download continues next time.")))
+        .into_any_element()
+}
 fn line(t: &Theme, s: &str) -> AnyElement { div().text_size(px(13.)).text_color(t.mu).child(s.to_string()).into_any_element() }
 /// What changed: the release notes, a few lines.
 fn notes(t: &Theme, l: &Latest) -> Vec<AnyElement> {

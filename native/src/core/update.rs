@@ -22,6 +22,8 @@ pub struct Latest {
     /// the installer, for a first install on another Mac
     #[serde(default)] pub pkg: Option<String>,
     #[serde(default)] pub date: Option<String>,
+    /// the zip's size in bytes (for the progress bar; older releases leave it out)
+    #[serde(default)] pub size: Option<u64>,
 }
 
 /// "0.1.10" > "0.1.9"; a leading "v" is ignored; a pre-release ("0.2.0-beta") sorts before its release.
@@ -53,13 +55,82 @@ fn plist(app: &Path, key: &str) -> Option<String> {
     o.status.success().then(|| String::from_utf8_lossy(&o.stdout).trim().to_string())
 }
 
+/// How far the download is (the card shows it): bytes so far, total when known, bytes per second.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Progress { pub got: u64, pub total: Option<u64>, pub rate: f64 }
+pub static PROGRESS: std::sync::Mutex<Option<Progress>> = std::sync::Mutex::new(None);
+static CHILD: std::sync::Mutex<Option<u32>> = std::sync::Mutex::new(None);
+static CANCEL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Stop the download (Cancel, or Tern quitting). What was downloaded stays, so the next try continues from there.
+pub fn cancel() {
+    CANCEL.store(true, std::sync::atomic::Ordering::SeqCst);
+    if let Some(pid) = CHILD.lock().unwrap().take() { let _ = Command::new("/bin/kill").arg("-9").arg(pid.to_string()).status(); }
+}
+
+/// The size of the file at `url`, following redirects (None when the server does not say).
+fn remote_size(url: &str) -> Option<u64> {
+    if url.starts_with("file://") { return std::fs::metadata(url.trim_start_matches("file://")).ok().map(|m| m.len()) }
+    let o = Command::new("/usr/bin/curl").args(["-sIL", "--connect-timeout", "15", "--max-time", "30", url]).output().ok()?;
+    String::from_utf8_lossy(&o.stdout).lines().filter_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").and_then(|v| v.trim().parse::<u64>().ok())).filter(|n| *n > 0).last()
+}
+
+/// A download left running by an earlier Tern (it was quit mid-download) would write into the same file: stop it.
+fn stop_stale(pid_file: &Path) {
+    let Ok(pid) = std::fs::read_to_string(pid_file) else { return };
+    let pid = pid.trim();
+    let cmd = Command::new("/bin/ps").args(["-o", "command=", "-p", pid]).output().map(|o| String::from_utf8_lossy(&o.stdout).to_string()).unwrap_or_default();
+    if cmd.contains("curl") && cmd.contains("Tern") { let _ = Command::new("/bin/kill").arg("-9").arg(pid).status(); }
+    let _ = std::fs::remove_file(pid_file);
+}
+
+/// Download (continuing an earlier, partial download of the same version), showing progress, never on a clock:
+/// it only gives up when nothing arrives for a minute, and tries again from where it stopped.
+fn fetch(url: &str, part: &Path, total: Option<u64>) -> Result<(), String> {
+    let pid_file = part.with_extension("pid");
+    stop_stale(&pid_file);
+    let size = |p: &Path| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+    let mut last_err = String::new();
+    for attempt in 0..8 {
+        if CANCEL.load(std::sync::atomic::Ordering::SeqCst) { return Err("cancelled".into()) }
+        if total.is_some_and(|t| size(part) >= t) { return Ok(()) } // already complete
+        let mut child = Command::new("/usr/bin/curl").args(["-fL", "-sS", "--connect-timeout", "20", "--speed-limit", "512", "--speed-time", "60", "-C", "-", "-o"]).arg(part).arg(url)
+            .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped()).spawn().map_err(|e| e.to_string())?;
+        *CHILD.lock().unwrap() = Some(child.id());
+        let _ = std::fs::write(&pid_file, child.id().to_string());
+        let (mut last, mut t_last, mut rate) = (size(part), std::time::Instant::now(), 0f64);
+        let status = loop {
+            if let Some(st) = child.try_wait().map_err(|e| e.to_string())? { break st }
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            let got = size(part); let dt = t_last.elapsed().as_secs_f64();
+            if dt >= 1.0 { let now = (got.saturating_sub(last)) as f64 / dt; rate = if rate == 0.0 { now } else { rate * 0.7 + now * 0.3 }; last = got; t_last = std::time::Instant::now(); }
+            *PROGRESS.lock().unwrap() = Some(Progress { got, total, rate });
+        };
+        *CHILD.lock().unwrap() = None; let _ = std::fs::remove_file(&pid_file);
+        *PROGRESS.lock().unwrap() = Some(Progress { got: size(part), total, rate: 0.0 });
+        if status.success() { return Ok(()) }
+        if CANCEL.load(std::sync::atomic::Ordering::SeqCst) { return Err("cancelled".into()) }
+        let mut err = String::new(); if let Some(mut e) = child.stderr.take() { use std::io::Read; let _ = e.read_to_string(&mut err); }
+        last_err = err.trim().lines().last().unwrap_or("the download stopped").to_string();
+        // 33/36: the server cannot continue this file: start it again
+        if matches!(status.code(), Some(33) | Some(36)) { let _ = std::fs::remove_file(part); }
+        std::thread::sleep(std::time::Duration::from_secs(if attempt < 2 { 2 } else { 6 }));
+    }
+    Err(format!("the download keeps stopping ({last_err}); check the connection and try again"))
+}
+
 /// Download and check the new app. Returns the unpacked Tern.app, ready to swap in.
 pub fn download(l: &Latest) -> Result<PathBuf, String> {
-    let d = dir().join(&l.version); let _ = std::fs::remove_dir_all(&d); std::fs::create_dir_all(&d).map_err(|e| e.to_string())?;
-    let zip = d.join("Tern.zip");
-    curl(&["--max-time", "900", "-o", &zip.to_string_lossy(), &l.zip])?;
-    let got = sha256(&zip)?;
-    if !got.eq_ignore_ascii_case(l.sha256.trim()) { return Err(format!("the download is damaged (checksum {got} ≠ {})", l.sha256)) }
+    CANCEL.store(false, std::sync::atomic::Ordering::SeqCst);
+    let d = dir().join(&l.version); std::fs::create_dir_all(&d).map_err(|e| e.to_string())?;
+    let (part, zip) = (d.join("Tern.zip.part"), d.join("Tern.zip"));
+    let total = l.size.or_else(|| remote_size(&l.zip));
+    *PROGRESS.lock().unwrap() = Some(Progress { got: std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0), total, rate: 0.0 });
+    fetch(&l.zip, &part, total)?;
+    let got = sha256(&part)?;
+    if !got.eq_ignore_ascii_case(l.sha256.trim()) { let _ = std::fs::remove_file(&part); return Err(format!("the download is damaged (checksum {got} ≠ {}); try again to download it fresh", l.sha256)) }
+    std::fs::rename(&part, &zip).map_err(|e| e.to_string())?;
+    let _ = std::fs::remove_dir_all(d.join("Tern.app"));
     let st = Command::new("/usr/bin/ditto").args(["-x", "-k"]).arg(&zip).arg(&d).status().map_err(|e| e.to_string())?;
     if !st.success() { return Err("could not unpack the update".into()) }
     let app = d.join("Tern.app");
@@ -156,6 +227,13 @@ mod tests {
         // a damaged download is refused
         write_feed("0000"); let l = check().unwrap().unwrap();
         assert!(download(&l).unwrap_err().contains("damaged"));
+        // an interrupted download continues where it stopped: a partial file is completed, not started again
+        let d = dir().join("9.9.9"); let _ = std::fs::remove_dir_all(&d); std::fs::create_dir_all(&d).unwrap();
+        let bytes = std::fs::read(&zip).unwrap();
+        std::fs::write(d.join("Tern.zip.part"), &bytes[..bytes.len() / 2]).unwrap();
+        write_feed(&sum); let l = check().unwrap().unwrap();
+        assert!(download(&l).is_ok(), "the half download was completed and checked");
+        let p = PROGRESS.lock().unwrap().unwrap(); assert_eq!((p.got, p.total), (bytes.len() as u64, Some(bytes.len() as u64)));
         // the same version is "up to date"
         std::fs::write(&feed, serde_json::json!({"version": current(), "zip": "x", "sha256": "x"}).to_string()).unwrap();
         assert_eq!(check().unwrap(), None);
