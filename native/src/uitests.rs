@@ -699,3 +699,61 @@ fn a_slow_update_shows_its_progress_and_can_be_cancelled(cx: &mut TestAppContext
     assert_eq!(cx.read(|cx| ws.read(cx).upd.st.clone()), St::Available(l), "Cancel goes back to the offer (the next try continues the download)");
     *crate::core::update::PROGRESS.lock().unwrap() = None;
 }
+
+/// The text of every user message that would have gone to Claude.
+fn sent_texts(cx: &mut TestAppContext, ws: &Entity<Workspace>) -> Vec<String> {
+    sent(cx, ws).into_iter().filter(|v| v["type"] == "user").filter_map(|v| v["message"]["content"].as_str().map(String::from)).collect()
+}
+fn show_screen(cx: &mut TestAppContext, h: AnyWindowHandle, ws: &Entity<Workspace>, sc: &str, data: serde_json::Value) {
+    // Claude Code answers these commands at once; without a Claude in tests, end the "turn" by hand
+    cx.update(|cx| ws.update(cx, |w, _| { if let Some(s) = w.sess_mut("s") { s.convo.status = crate::core::session::Status::Done; } }));
+    cx.update(|cx| ws.update(cx, |w, cx| w.open_screen("s", sc, cx)));
+    cx.run_until_parked(); // its request to Claude Code ends first (there is none in tests), then the sample answer
+    cx.update(|cx| ws.update(cx, |w, cx| { if let Some(u) = w.panes_ui.get_mut("s") { u.screen_data = Some(Ok(data)); } cx.notify(); }));
+    crate::ui::kit::PROBES.with(|p| p.borrow_mut().clear()); frame(cx, h);
+}
+
+#[gpui_kit::test]
+fn the_command_screens_send_the_right_commands(cx: &mut TestAppContext) {
+    let (h, ws) = open(cx, state(json!([{"kind":"user","text":"hi"},{"kind":"text","text":"hello"}]), json!({})));
+    frame(cx, h);
+    // /advisor: the current one is marked; picking another sends /advisor <model>
+    show_screen(cx, h, &ws, "advisor", json!({"applied": {"advisor": "opus"}}));
+    assert!(drawn("adv-opus") && drawn("adv-off"));
+    click(cx, h, "adv-sonnet");
+    // /autocompact: the presets are a share of the context window
+    show_screen(cx, h, &ws, "autocompact", json!({"autoCompactThreshold": 967000, "maxTokens": 1000000, "isAutoCompactEnabled": true, "autocompactSource": "model-default"}));
+    click(cx, h, "ac-70");
+    show_screen(cx, h, &ws, "autocompact", json!({"autoCompactThreshold": 700000, "maxTokens": 1000000, "isAutoCompactEnabled": true, "autocompactSource": "settings"}));
+    click(cx, h, "ac-0");
+    // /insights and /recap run Claude Code's own command
+    show_screen(cx, h, &ws, "recap", serde_json::Value::Null); click(cx, h, "cmd-run");
+    // /skill-doctor lists skills by size, and can ask Claude Code which are unused
+    show_screen(cx, h, &ws, "skilldoctor", json!({"skills": {"includedSkills": 2, "tokens": 300, "skillFrontmatter": [{"name": "small", "tokens": 100, "source": "user"}, {"name": "big", "tokens": 200, "source": "plugin", "pluginName": "p"}]}}));
+    click(cx, h, "sd-run");
+    // /usage-credits: the credits show in /usage, which opens Claude Code's own dialog to change them
+    show_screen(cx, h, &ws, "usage", json!({"subscription_type": "team", "rate_limits": {"five_hour": {"utilization": 21, "resets_at": "2026-12-09T05:39:59Z", "used_dollars": 3.5, "limit_dollars": 20.0, "remaining_dollars": 16.5}}, "behaviors": {"day": {"recommendations": [{"title": "Start fresh when you switch tasks", "pct": 95, "detail": "run /clear"}]}}}));
+    click(cx, h, "usage-credits");
+    show_screen(cx, h, &ws, "fast", json!({}));
+    assert_eq!(sent_texts(cx, &ws), ["/advisor sonnet", "/autocompact 700000", "/autocompact auto", "/recap", "/skill-doctor", "/usage-credits"]);
+    // /fast in a stream session: set for the session through Claude Code's control channel
+    show_screen(cx, h, &ws, "fast", json!({"fast_mode_state": "off", "fast_mode_disabled_reason": "sdk_opt_in_required"}));
+    click(cx, h, "fast-on");
+    let req = sent(cx, &ws).into_iter().rev().find(|v| v["type"] == "control_request").expect("a control request");
+    assert_eq!((req["request"]["subtype"].as_str(), &req["request"]["settings"]), (Some("apply_flag_settings"), &json!({"fastMode": true})));
+    // /goal: a sentence, then Enter
+    show_screen(cx, h, &ws, "goal", serde_json::Value::Null);
+    input(cx, h, "all tests pass"); press(cx, h, "enter");
+    assert_eq!(sent_texts(cx, &ws).last().map(String::as_str), Some("/goal all tests pass"));
+}
+
+#[gpui_kit::test]
+fn list_agents_shows_what_claude_code_reports(cx: &mut TestAppContext) {
+    let (h, ws) = open(cx, state(json!([]), json!({})));
+    show_screen(cx, h, &ws, "listagents", json!({"agents": [{"name": "Explore", "description": "Fast read-only search agent"}]}));
+    assert_eq!(cx.read(|cx| ws.read(cx).panes_ui["s"].screen.clone()), Some("listagents".into()));
+    // typing the command opens the same screen
+    cx.update(|cx| ws.update(cx, |w, cx| w.close_screen("s", cx)));
+    frame(cx, h); focus_box(cx, h, &ws); input(cx, h, "/list-agents"); press(cx, h, "enter");
+    assert_eq!(cx.read(|cx| ws.read(cx).panes_ui["s"].screen.clone()), Some("listagents".into()));
+}

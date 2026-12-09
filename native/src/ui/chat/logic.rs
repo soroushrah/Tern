@@ -250,9 +250,9 @@ impl Workspace {
     /// A control request on the session's channel; CLI sessions ask a hidden Stream helper for usage, models and side questions.
     pub fn ctl(&mut self, sid: &str, subtype: &str, extra: Value) -> oneshot::Receiver<Result<Value, String>> {
         let (tx, rx) = oneshot::channel();
-        let via_helper = self.sess(sid).is_some_and(|s| s.engine.as_deref() == Some("cli")) && ["get_usage", "list_models", "side_question"].contains(&subtype);
+        let via_helper = self.sess(sid).is_some_and(|s| s.engine.as_deref() == Some("cli")) && ["get_usage", "list_models", "side_question", "initialize", "get_settings", "get_context_usage"].contains(&subtype);
         let target = if via_helper { format!("{sid}~helper") } else { sid.to_string() };
-        let started = if via_helper {
+        let started = if std::env::var("TERN_NO_ENGINE").is_ok() { Ok(()) } else if via_helper {
             if !self.engines.alive(&target) {
                 let Some(p) = self.proj_of(sid) else { let _ = tx.send(Err("session not found".into())); return rx };
                 let s = self.sess(sid); let o = StartOpts { cwd: cwd_of(p, s), resume: None, mode: "default".into(), model: s.and_then(|s| s.model_pref.clone()), effort: None, fork: false, suggest: false, add_dirs: vec![], chrome: false, engine_cli: false, tap: false };
@@ -263,6 +263,8 @@ impl Workspace {
         self.touch(&target);
         let id = rid();
         let mut req = json!({ "subtype": subtype }); if let (Some(o), Some(e)) = (req.as_object_mut(), extra.as_object()) { for (k, v) in e { o.insert(k.clone(), v.clone()); } }
+        // UI tests (no Claude): note the request like a written line, and answer that there is no Claude
+        if std::env::var("TERN_NO_ENGINE").is_ok() { self.chat.test_sent.push(json!({ "type": "control_request", "request_id": id, "request": req }).to_string()); let _ = tx.send(Err("no Claude in tests".into())); return rx }
         match self.engines.write(&target, &json!({ "type": "control_request", "request_id": id, "request": req }).to_string()) {
             Ok(()) => { self.chat.ctl_wait.insert(id, tx); }
             Err(e) => { let _ = tx.send(Err(e)); }

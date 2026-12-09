@@ -334,10 +334,12 @@ hidden = true
 
 [[command]]
 name = "advisor"
-kind = "cli"
+kind = "screen"
+screen = "advisor"
 desc = "Let Claude consult a stronger model at key moments"
 args = "[fable|opus|sonnet|off]"
-wanted = "picker like /model"
+data = "control:get_settings"
+fields = ["/applied"]
 
 [[command]]
 name = "auto-mode-setup"
@@ -347,10 +349,12 @@ args = "[--request-id <uuid>] (--wizard posture=… scope=… depth=… --propos
 
 [[command]]
 name = "autocompact"
-kind = "cli"
+kind = "screen"
+screen = "autocompact"
 desc = "Set how full the context gets before auto-summarizing"
 args = "[auto|<tokens>]"
-wanted = "slider in /context"
+data = "control:get_context_usage"
+fields = ["/autoCompactThreshold", "/maxTokens", "/isAutoCompactEnabled"]
 
 [[command]]
 name = "batch"
@@ -420,10 +424,12 @@ desc = "Renamed to /usage-credits"
 
 [[command]]
 name = "fast"
-kind = "cli"
+kind = "screen"
+screen = "fast"
 desc = "Toggle fast mode (Opus 5.5)"
 args = "[on|off]"
-wanted = "on/off switch next to the model chip"
+data = "control:initialize"
+fields = ["/fast_mode_state"]
 
 [[command]]
 name = "fewer-permission-prompts"
@@ -432,9 +438,9 @@ desc = "Scan your transcripts for common read-only Bash and MCP tool calls, then
 
 [[command]]
 name = "goal"
-kind = "skill"
+kind = "screen"
+screen = "goal"
 desc = "Set a goal"
-wanted = "goal card with progress"
 
 [[command]]
 name = "heapdump"
@@ -453,15 +459,17 @@ desc = "Initialize a new CLAUDE.md file with codebase documentation"
 
 [[command]]
 name = "insights"
-kind = "skill"
+kind = "screen"
+screen = "insights"
 desc = "Generate a report analyzing your Claude Code sessions"
-wanted = "report as a card"
 
 [[command]]
 name = "list-agents"
-kind = "cli"
+kind = "screen"
+screen = "listagents"
 desc = "List subagents, teammates, and other Claude sessions you can message"
-wanted = "list like /agents"
+data = "control:initialize"
+fields = ["/agents/*/name", "/agents/*/description"]
 
 [[command]]
 name = "loop"
@@ -476,9 +484,9 @@ desc = "Make a mod: a change to Claude's own interface or behaviour, such as a t
 
 [[command]]
 name = "recap"
-kind = "skill"
+kind = "screen"
+screen = "recap"
 desc = "Generate a one-line session recap now"
-wanted = "show the recap as a card"
 
 [[command]]
 name = "reload-skills"
@@ -513,9 +521,11 @@ args = "[<target>]"
 
 [[command]]
 name = "skill-doctor"
-kind = "cli"
+kind = "screen"
+screen = "skilldoctor"
 desc = "Show which loaded skills are unused and costing context"
-wanted = "list like /skills"
+data = "control:get_context_usage"
+fields = ["/skills/tokens", "/skills/skillFrontmatter/*/name", "/skills/skillFrontmatter/*/tokens"]
 
 [[command]]
 name = "team-onboarding"
@@ -529,9 +539,11 @@ desc = "Use this skill to configure the Claude Code harness via settings.json"
 
 [[command]]
 name = "usage-credits"
-kind = "cli"
+kind = "screen"
+screen = "usage"
 desc = "Configure usage credits or request them from your admin when you hit a limit"
-wanted = "section in /usage"
+data = "control:get_usage"
+fields = ["/rate_limits"]
 
 [[command]]
 name = "verify"

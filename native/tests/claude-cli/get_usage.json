@@ -2,18 +2,18 @@
   "subscription_type": "text",
   "rate_limits": {
     "five_hour": {
-      "utilization": 21,
-      "utilization_precise": 20.8,
+      "utilization": 35,
       "resets_at": "text",
+      "utilization_precise": 34.5,
       "limit_dollars": null,
       "used_dollars": null,
       "remaining_dollars": null,
       "locked_reason": null
     },
     "seven_day": {
-      "utilization": 48,
-      "utilization_precise": 47.2,
+      "utilization": 50,
       "resets_at": "text",
+      "utilization_precise": 49.5,
       "limit_dollars": null,
       "used_dollars": null,
       "remaining_dollars": null,
@@ -22,18 +22,55 @@
     "seven_day_oauth_apps": null,
     "seven_day_opus": null,
     "seven_day_sonnet": null,
+    "cinder_cove": null,
+    "wattle_ember": null,
+    "extra_usage": {
+      "is_enabled": false,
+      "monthly_limit": null,
+      "used_credits": null,
+      "utilization": null,
+      "currency": null,
+      "disabled_reason": null,
+      "decimal_places": null,
+      "user_disabled": true,
+      "spend_limit_reached": false,
+      "credits_can_pay": "text",
+      "credits_ever_enabled": true,
+      "daily": null,
+      "weekly": null
+    },
+    "limits": [
+      {
+        "kind": "text",
+        "group": "text",
+        "percent": 35,
+        "resets_at": "text",
+        "severity": "text",
+        "is_active": false,
+        "scope": null,
+        "percent_precise": 34.5
+      },
+      {
+        "kind": "text",
+        "group": "text",
+        "percent": 50,
+        "resets_at": "text",
+        "severity": "text",
+        "is_active": true,
+        "scope": null,
+        "percent_precise": 49.5
+      }
+    ],
     "seven_day_cowork": null,
     "seven_day_omelette": null,
     "tangelo": null,
     "iguana_necktie": null,
     "omelette_promotional": null,
     "nimbus_quill": null,
-    "cinder_cove": null,
     "copper_kite": null,
     "brass_thimble": null,
     "harbor_lantern": null,
     "maple_sundial": null,
-    "wattle_ember": null,
     "promo_credits": null,
     "amber_ladder": null,
     "granite_teacup": null,
@@ -47,43 +84,6 @@
     "indicator": null,
     "message_limit": null,
     "usage_scopes": null,
-    "extra_usage": {
-      "is_enabled": false,
-      "monthly_limit": null,
-      "used_credits": null,
-      "utilization": null,
-      "currency": null,
-      "decimal_places": null,
-      "disabled_reason": null,
-      "user_disabled": true,
-      "spend_limit_reached": false,
-      "credits_can_pay": "text",
-      "credits_ever_enabled": true,
-      "daily": null,
-      "weekly": null
-    },
-    "limits": [
-      {
-        "kind": "text",
-        "group": "text",
-        "percent": 21,
-        "severity": "text",
-        "resets_at": "text",
-        "scope": null,
-        "is_active": false,
-        "percent_precise": 20.8
-      },
-      {
-        "kind": "text",
-        "group": "text",
-        "percent": 48,
-        "severity": "text",
-        "resets_at": "text",
-        "scope": null,
-        "is_active": true,
-        "percent_precise": 47.2
-      }
-    ],
     "spend": {
       "used": {
         "amount_minor": 0,
@@ -113,7 +113,7 @@
           "key": "redacted",
           "display_name": "text",
           "percent": 100,
-          "percent_of_limit": 48
+          "percent_of_limit": 50
         },
         {
           "key": "redacted",
