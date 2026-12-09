@@ -367,6 +367,22 @@ pub fn elapsed(t: &Theme, t0: Option<u64>) -> AnyElement {
     match t0 { Some(t0) => div().flex_none().text_size(px(12.)).text_color(t.clay).child(fmt_ms(crate::core::claude::now_ms().saturating_sub(t0))).into_any_element(), None => div().into_any_element() }
 }
 
+/// The questions as plain text, to paste elsewhere (another AI, a message): each question with its numbered options.
+pub fn questions_text(qs: &[Question]) -> String {
+    qs.iter().map(|q| {
+        let mut o = if q.header.is_empty() { q.question.clone() } else { format!("{}: {}", q.header, q.question) };
+        if q.multi_select { o.push_str(" (choose all that apply)"); }
+        for (i, x) in q.options.iter().enumerate() {
+            o.push_str(&format!("\n{}. {}", i + 1, x.label));
+            if let Some(d) = x.description.as_deref().filter(|d| !d.trim().is_empty()) { o.push_str(&format!(" — {d}")); }
+        }
+        o
+    }).collect::<Vec<_>>().join("\n\n")
+}
+/// An option's click picks it, unless the press was a drag that selected its text (to copy it).
+fn unless_selecting(f: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
+    move |e, window, cx| { if gpui_base::TextSelection::has_selection(window, cx) && !gpui_base::TextSelection::selected_text(window, cx).trim().is_empty() { return } f(e, window, cx) }
+}
 fn ask_card(t: &Theme, id: &str, qs: &[Question], state: AskState, answers: Option<&HashMap<String, String>>, c: &RowCtx) -> AnyElement {
     let pending = state == AskState::Pending;
     if !pending || qs.is_empty() {
@@ -393,26 +409,27 @@ fn ask_card(t: &Theme, id: &str, qs: &[Question], state: AskState, answers: Opti
         el = el.child(div().flex().gap(px(8.)).items_baseline().text_size(px(14.5)).font_weight(FontWeight::SEMIBOLD)
                 .when(multi, |d| d.child(div().text_color(t.fa).text_size(px(12.)).child(format!("{}/{}", step + 1, qs.len()))))
                 .when(!q.header.is_empty() && !multi, |d| d.child(div().px(px(6.)).rounded(px(5.)).bg(t.chip).text_size(px(12.)).text_color(t.mu).child(q.header.clone())))
-                .child(div().flex_1().child(q.question.clone())))
+                .child(div().flex_1().min_w_0().relative().child(probe(format!("{}:{}:aq", c.sid, c.idx))).child(TextView::markdown(eid(&c.sid, c.idx, &format!("aq{step}")), literal_md(&q.question)).selectable(true))))
             .child(div().text_size(px(12.)).text_color(t.fa).child(format!("{} · number keys work too", if q.multi_select { "Choose all that apply (Space), then Enter" } else { "Choose one" })));
         let picked = ui.pick.get(&q.question).cloned().unwrap_or_default();
         let preview = q.options.get(ui.hi).and_then(|o| o.preview.clone());
         let list = div().flex().flex_col().gap(px(6.)).flex_1().min_w_0()
             .children(q.options.iter().enumerate().map(|(i, o)| {
                 let on = picked.contains(&o.label); let hi = ui.hi == i; let label = o.label.clone(); let qm = q.multi_select; let qq = q.question.clone(); let n = qs.len();
-                div().id(eid(&c.sid, c.idx, &format!("qo{step}.{i}"))).flex().items_center().gap(px(10.)).px(px(10.)).py(px(7.)).rounded(px(9.)).border_1()
+                div().id(eid(&c.sid, c.idx, &format!("qo{step}.{i}"))).relative().child(probe(format!("{}:{}:qo{step}.{i}", c.sid, c.idx))).flex().items_center().gap(px(10.)).px(px(10.)).py(px(7.)).rounded(px(9.)).border_1()
                     .bg(if on { t.sel_soft } else { t.chip }).border_color(if on { t.clay } else if hi { t.bd2 } else { t.bd })
                     .child(div().w(px(18.)).text_size(px(12.)).text_color(t.fa).child(format!("{}", i + 1)))
                     .child(div().size(px(16.)).flex().items_center().justify_center().rounded(px(if qm { 4. } else { 8. })).border_1().border_color(t.bd2).text_size(px(11.)).text_color(t.clay).child(if on { "✓" } else { "" }))
-                    .child(div().flex().flex_col().flex_1().min_w_0().child(div().text_color(t.tx).child(o.label.clone())).when_some(o.description.clone(), |d, x| d.child(div().text_size(px(12.)).text_color(t.mu).child(x))))
-                    .on_click(set(Box::new(move |u, _| { u.hi = i; let cur = u.pick.entry(qq.clone()).or_default(); if qm { if let Some(p) = cur.iter().position(|x| x == &label) { cur.remove(p); } else { cur.push(label.clone()); } } else { *cur = vec![label.clone()]; u.other.remove(&qq); if n == 1 { return Some(HashMap::from([(qq.clone(), label.clone())])) } u.step += 1; u.hi = 0; } None })))
+                    .child(div().flex().flex_col().flex_1().min_w_0().child(div().text_color(t.tx).child(TextView::markdown(eid(&c.sid, c.idx, &format!("ql{step}.{i}")), literal_md(&o.label)).selectable(true)))
+                        .when_some(o.description.clone(), |d, x| d.child(div().text_size(px(12.)).text_color(t.mu).child(TextView::markdown(eid(&c.sid, c.idx, &format!("qd{step}.{i}")), literal_md(&x)).selectable(true)))))
+                    .on_click(unless_selecting(set(Box::new(move |u, _| { u.hi = i; let cur = u.pick.entry(qq.clone()).or_default(); if qm { if let Some(p) = cur.iter().position(|x| x == &label) { cur.remove(p); } else { cur.push(label.clone()); } } else { *cur = vec![label.clone()]; u.other.remove(&qq); if n == 1 { return Some(HashMap::from([(qq.clone(), label.clone())])) } u.step += 1; u.hi = 0; } None }))))
             }))
             .child({ let on = ui.other.get(&q.question).is_some_and(|s| !s.trim().is_empty()); let hi = ui.hi == q.options.len(); let qm = q.multi_select;
                 div().flex().items_center().gap(px(10.)).px(px(10.)).py(px(4.)).rounded(px(9.)).border_1().bg(if on { t.sel_soft } else { t.chip }).border_color(if on { t.clay } else if hi { t.bd2 } else { t.bd }).text_color(t.fa)
                 .child(div().w(px(18.)).text_size(px(12.)).child(format!("{}", q.options.len() + 1)))
                 .child(div().size(px(16.)).flex().items_center().justify_center().rounded(px(if qm { 4. } else { 8. })).border_1().border_color(t.bd2).text_size(px(11.)).text_color(t.clay).child(if on { "✓" } else { "" }))
                 .child(div().flex_1().min_w_0().children(c.ask_inputs.get(step).map(|inp| gpui_component::input::Input::new(inp).appearance(false)))) });
-        el = el.child(div().flex().gap(px(10.)).child(list).when_some(preview, |d, p| d.child(div().w(gpui_kit::relative(0.45)).font_family(MONO).text_size(px(12.5)).bg(t.bg).rounded(px(8.)).p(px(10.)).child(p))));
+        el = el.child(div().flex().gap(px(10.)).child(list).when_some(preview, |d, p| d.child(div().w(gpui_kit::relative(0.45)).font_family(MONO).text_size(px(12.5)).bg(t.bg).rounded(px(8.)).p(px(10.)).child(TextView::markdown(eid(&c.sid, c.idx, &format!("qp{step}")), literal_md(&p)).selectable(true)))));
     }
     let (sid, id2, qs2) = (c.sid.clone(), id.to_string(), qs.to_vec());
     let send = act(&c.ws, move |w, _, cx| { let ui = w.ask_ui(&sid, &id2); if qs2.iter().all(|q| ui.done(q)) { let a = qs2.iter().map(|q| (q.question.clone(), ui.answer_of(q).join(", "))).collect(); w.answer_card(&sid, &id2, None, None, Some(a), cx); } });
@@ -422,6 +439,8 @@ fn ask_card(t: &Theme, id: &str, qs: &[Question], state: AskState, answers: Opti
         .child(if multi && !review { primary(t).id(eid(&c.sid, c.idx, "anext")).relative().child(probe(format!("{}:{}:anext", c.sid, c.idx))).child(if done_q { "Next →" } else { "Skip for now →" }).on_click(set(Box::new(|u, _| { u.step += 1; u.hi = 0; None }))).into_any_element() }
             else { primary(t).id(eid(&c.sid, c.idx, "asend")).relative().child(probe(format!("{}:{}:asend", c.sid, c.idx))).when(!ready, |d| d.opacity(0.5)).child(if multi { "Send answers" } else { "Send answer" }).on_click(send).into_any_element() })
         .child(div().flex_1())
+        .child({ let txt = questions_text(qs); chip(t).id(eid(&c.sid, c.idx, "acopy")).relative().child(probe(format!("{}:{}:acopy", c.sid, c.idx))).child("Copy")
+            .on_click(act(&c.ws, move |w, _, cx| { cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(txt.clone())); w.flash("Copied", cx); })) })
         .child(div().flex().gap(px(4.)).items_center().text_size(px(12.)).text_color(t.fa).child(kbd(t, "↑↓")).child("move").child(kbd(t, "Space")).child("pick").child(kbd(t, "⏎")).child(if review || !multi { "send" } else { "next" }).when(multi, |d| d.child(kbd(t, "←→")).child("questions"))));
     match c.ask_focus.clone() { Some(f) => el.id(eid(&c.sid, c.idx, "askcard")).track_focus(&f).on_key_down(key_el).into_any_element(), None => el.into_any_element() }
 }

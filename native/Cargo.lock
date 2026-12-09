@@ -7173,6 +7173,8 @@ dependencies = [
  "gpui-base",
  "gpui-component",
  "gpui-kit",
+ "gpui-pre-refineable",
+ "gpui-pre-sum-tree",
  "ignore",
  "lsp-types",
  "native-tls",

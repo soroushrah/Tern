@@ -14,11 +14,16 @@ pub const FONT_SIZE: f32 = 13.0;
 pub const LINE_H: f32 = 18.0;
 
 /// One terminal surface: its grid, focus and last measured size.
-pub struct TermSurface { pub parser: vt100::Parser, pub focus: FocusHandle, pub bounds: Rc<Cell<Option<Bounds<Pixels>>>>, pub size: (u16, u16), pub sel: Option<((u16, u16), (u16, u16))>, pub selecting: bool,
+/// A point in a terminal's text: (line, column). Lines count from the oldest line kept in the scrollback, so a selection
+/// stays on its text while the view scrolls (by the wheel, by a drag past an edge, or by new output).
+pub type TextPos = (i64, u16);
+pub struct TermSurface { pub parser: vt100::Parser, pub focus: FocusHandle, pub bounds: Rc<Cell<Option<Bounds<Pixels>>>>, pub size: (u16, u16), pub sel: Option<(TextPos, TextPos)>, pub selecting: bool,
+    /// while a drag is past the top (negative) or bottom edge: how far, in lines; the view keeps scrolling that way
+    pub drag_out: f32,
     /// the part of a line a trackpad has scrolled so far (its small steps add up to whole lines)
     pub scroll_acc: f32 }
 impl TermSurface {
-    pub fn new(cx: &mut gpui_kit::App) -> Self { TermSurface { parser: vt100::Parser::new(30, 100, 5000), focus: cx.focus_handle(), bounds: Rc::new(Cell::new(None)), size: (30, 100), sel: None, selecting: false, scroll_acc: 0. } }
+    pub fn new(cx: &mut gpui_kit::App) -> Self { TermSurface { parser: vt100::Parser::new(30, 100, 5000), focus: cx.focus_handle(), bounds: Rc::new(Cell::new(None)), size: (30, 100), sel: None, selecting: false, drag_out: 0., scroll_acc: 0. } }
 }
 
 fn ansi(t: &Theme, c: vt100::Color, fg: bool) -> Option<Hsla> {
@@ -34,7 +39,15 @@ fn ansi(t: &Theme, c: vt100::Color, fg: bool) -> Option<Hsla> {
 }
 
 /// The grid as lines of styled text, with the cursor.
-pub fn grid(t: &Theme, p: &vt100::Parser, show_cursor: bool, sel: Option<((u16, u16), (u16, u16))>) -> AnyElement {
+/// Lines in the scrollback (vt100 only tells by moving the view, which is put back).
+pub fn history(p: &mut vt100::Parser) -> usize { let cur = p.screen().scrollback(); p.set_scrollback(usize::MAX); let n = p.screen().scrollback(); p.set_scrollback(cur); n }
+/// The text line shown on view row `row`, and back.
+pub fn line_of(p: &mut vt100::Parser, row: u16) -> i64 { history(p) as i64 - p.screen().scrollback() as i64 + row as i64 }
+/// A selection in view rows (which may lie above or below the view), for drawing.
+pub fn view_sel(p: &mut vt100::Parser, sel: Option<(TextPos, TextPos)>) -> Option<(TextPos, TextPos)> {
+    let (a, b) = sel?; let top = line_of(p, 0); Some(((a.0 - top, a.1), (b.0 - top, b.1)))
+}
+pub fn grid(t: &Theme, p: &vt100::Parser, show_cursor: bool, sel: Option<(TextPos, TextPos)>) -> AnyElement {
     let sc = p.screen(); let sel = sel.map(|(a, b)| if a <= b { (a, b) } else { (b, a) }); let (rows, cols) = sc.size(); let (cr, cc) = sc.cursor_position();
     let mono = font(MONO); let mut bold = font(MONO); bold.weight = gpui_kit::FontWeight::BOLD;
     let lines = (0..rows).map(|r| {
@@ -44,7 +57,7 @@ pub fn grid(t: &Theme, p: &vt100::Parser, show_cursor: bool, sel: Option<((u16, 
             let (s, mut fg, mut bg, b) = match cell { Some(x) => { if x.is_wide_continuation() { continue } let s = x.contents(); (if s.is_empty() { " ".to_string() } else { s.to_string() }, ansi(t, x.fgcolor(), true).unwrap_or(t.tx), ansi(t, x.bgcolor(), false), x.bold()) } None => (" ".into(), t.tx, None, false) };
             if cell.is_some_and(|x| x.inverse()) { let f2 = bg.unwrap_or(t.island); bg = Some(fg); fg = f2; }
             if show_cursor && sc.scrollback() == 0 && r == cr && c == cc && !sc.hide_cursor() { bg = Some(t.clay); fg = t.on_clay; }
-            if let Some((a, b)) = sel { if (r, c) >= a && (r, c) <= b { bg = Some(t.sel); } }
+            if let Some((a, b)) = sel { if (r as i64, c) >= a && (r as i64, c) <= b { bg = Some(t.sel); } }
             let len = s.len(); text.push_str(&s);
             match runs.last_mut() { Some(l) if l.color == fg && l.background_color == bg && (l.font.weight == gpui_kit::FontWeight::BOLD) == b => l.len += len,
                 _ => runs.push(TextRun { len, font: if b { bold.clone() } else { mono.clone() }, color: fg, background_color: bg, underline: None, strikethrough: None }) }
@@ -85,17 +98,36 @@ pub fn cell_at(surf: &TermSurface, pos: gpui_kit::Point<Pixels>, window: &mut Wi
     let cw = window.text_system().advance(fid, px(FONT_SIZE), 'm').map(|s| f32::from(s.width)).unwrap_or(7.8);
     let lh = LINE_H * crate::ui::kit::zoom();
     let x = (f32::from(pos.x) - f32::from(b.origin.x)).max(0.); let y = (f32::from(pos.y) - f32::from(b.origin.y)).max(0.);
-    Some(((y / lh) as u16, (x / cw) as u16))
+    Some((((y / lh) as u16).min(surf.size.0.saturating_sub(1)), (x / cw) as u16))
+}
+/// How far a point is past the top (negative) or bottom (positive) edge of the surface, in lines; 0 inside.
+pub fn past_edge(surf: &TermSurface, pos: gpui_kit::Point<Pixels>) -> f32 {
+    let Some(b) = surf.bounds.get() else { return 0. };
+    let lh = LINE_H * crate::ui::kit::zoom(); let (y, top, bottom) = (f32::from(pos.y), f32::from(b.origin.y), f32::from(b.origin.y + b.size.height));
+    if y < top { (y - top) / lh - 1. } else if y > bottom { (y - bottom) / lh + 1. } else { 0. }
 }
 /// The selected text, line by line.
-pub fn selected_text(p: &vt100::Parser, sel: ((u16, u16), (u16, u16))) -> String {
+/// The selected text, also the lines scrolled out of view: each line is read where it can be seen (the view is put back).
+pub fn selected_text(p: &mut vt100::Parser, sel: (TextPos, TextPos)) -> String {
     let (a, b) = if sel.0 <= sel.1 { sel } else { (sel.1, sel.0) };
-    p.screen().contents_between(a.0, a.1, b.0, b.1 + 1)
+    let (keep, hist) = (p.screen().scrollback(), history(p) as i64); let cols = p.screen().size().1;
+    let mut out = String::new();
+    for line in a.0.max(0)..=b.0 {
+        let back = (hist - line).clamp(0, hist); p.set_scrollback(back as usize);
+        let row = line - (hist - back); if row < 0 || row >= p.screen().size().0 as i64 { continue }
+        let (c0, c1) = (if line == a.0 { a.1 } else { 0 }, if line == b.0 { b.1 + 1 } else { cols });
+        out.push_str(&p.screen().contents_between(row as u16, c0, row as u16, c1));
+        if line != b.0 && !p.screen().row_wrapped(row as u16) { out.push('\n'); }
+    }
+    p.set_scrollback(keep);
+    out
 }
+/// Scroll the view back (`lines` > 0) or forward, within the scrollback.
+fn scroll_view(p: &mut vt100::Parser, lines: i64) { let cur = p.screen().scrollback() as i64; p.set_scrollback((cur + lines).max(0) as usize); }
 /// Mouse and keyboard on a terminal surface: wheel scrolls back, drag selects (copied when copy-on-select is on),
 /// ⌘C copies, ⌘V pastes. `parser_of` finds the grid, `write` sends bytes to the process.
 pub fn mouse_and_paste<E: gpui_kit::InteractiveElement + gpui_kit::StatefulInteractiveElement>(el: E, key: String, cx: &mut Context<Workspace>) -> E {
-    let (k1, k2, k3, k4) = (key.clone(), key.clone(), key.clone(), key.clone());
+    let (k1, k2) = (key.clone(), key.clone());
     el.on_scroll_wheel(cx.listener(move |w, e: &gpui_kit::ScrollWheelEvent, window, cx| {
             let lines = match e.delta { gpui_kit::ScrollDelta::Lines(p) => p.y * 3., gpui_kit::ScrollDelta::Pixels(p) => f32::from(p.y) / (LINE_H * crate::ui::kit::zoom()) };
             let whole = w.term_surface(&k1).map(|s| scroll_steps(&mut s.scroll_acc, lines)).unwrap_or(lines as i64);
@@ -103,16 +135,17 @@ pub fn mouse_and_paste<E: gpui_kit::InteractiveElement + gpui_kit::StatefulInter
                 // a program that asked for the mouse (Claude Code's full-screen view) scrolls itself, like in iTerm
                 let at = w.term_surface(&k1).and_then(|s| cell_at(s, e.position, window)).unwrap_or((0, 0));
                 let to_app = w.term_parser(&k1).and_then(|p| wheel_bytes(p.screen(), whole, at));
-                match to_app { Some(b) => w.term_send(&k1, &b), None => if let Some(p) = w.term_parser(&k1) { let cur = p.screen().scrollback() as i64; p.set_scrollback((cur + whole).max(0) as usize); } }
+                match to_app { Some(b) => w.term_send(&k1, &b), None => if let Some(p) = w.term_parser(&k1) { scroll_view(p, whole); } }
             }
             cx.notify(); }))
-        .on_mouse_down(gpui_kit::MouseButton::Left, cx.listener(move |w, e: &gpui_kit::MouseDownEvent, window, cx| { let at = w.term_surface(&k2).and_then(|s| cell_at(s, e.position, window)); if let (Some(s), Some(c)) = (w.term_surface(&k2), at) { s.sel = Some((c, c)); s.selecting = true; } cx.notify(); }))
-        .on_mouse_move(cx.listener(move |w, e: &gpui_kit::MouseMoveEvent, window, cx| { if e.pressed_button != Some(gpui_kit::MouseButton::Left) { return } let at = w.term_surface(&k3).filter(|s| s.selecting).and_then(|s| cell_at(s, e.position, window)); if let (Some(s), Some(c)) = (w.term_surface(&k3), at) { if let Some(sel) = s.sel.as_mut() { sel.1 = c; } cx.notify(); } }))
-        .on_mouse_up(gpui_kit::MouseButton::Left, cx.listener(move |w, _, _, cx| {
-            let copy = w.saved.settings.copy_on_select;
-            let text = { let Some(s) = w.term_surface(&k4) else { return }; s.selecting = false; match s.sel { Some((a, b)) if a != b => Some((a, b)), _ => { s.sel = None; None } } };
-            if let (Some(sel), true) = (text, copy) { if let Some(p) = w.term_parser(&k4) { let t = selected_text(p, sel); if !t.trim().is_empty() { cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(t)); w.flash("Copied", cx); } } }
+        // press: a new selection; with shift, the current one grows to here, keeping its far end (like every macOS text view)
+        .on_mouse_down(gpui_kit::MouseButton::Left, cx.listener(move |w, e: &gpui_kit::MouseDownEvent, window, cx| {
+            let Some(c) = w.term_surface(&k2).and_then(|s| cell_at(s, e.position, window)) else { return };
+            let Some(line) = w.term_parser(&k2).map(|p| line_of(p, c.0)) else { return };
+            if let Some(s) = w.term_surface(&k2) { let at = (line, c.1); s.sel = Some(match s.sel { Some((a, b)) if e.modifiers.shift => { let (lo, hi) = if a <= b { (a, b) } else { (b, a) }; if at >= lo { (lo, at) } else { (hi, at) } } _ => (at, at) }); s.selecting = true; s.drag_out = 0.; }
             cx.notify(); }))
+        // the drag and the release are followed by the window (term_drag_move, term_drag_end): the pointer leaves the
+        // surface when it goes past an edge to scroll
 }
 
 /// What a wheel step of `lines` (positive: back in time) at cell `at` (row, column) sends to the program, when it
@@ -147,6 +180,17 @@ pub fn measure(bounds: Rc<Cell<Option<Bounds<Pixels>>>>) -> impl IntoElement {
     gpui_kit::canvas(move |b, _, _| { bounds.set(Some(b)); }, |_, _, _, _| {}).absolute().inset_0()
 }
 
+/// Follows a selection drag over the whole window while a terminal surface is drawn: past the surface's edges (where it
+/// scrolls), over other panels, and the release wherever it happens.
+pub fn drag_follow(ws: gpui_kit::WeakEntity<Workspace>) -> impl IntoElement {
+    gpui_kit::canvas(|_, _, _| {}, move |_, _, window, _| {
+        let w1 = ws.clone();
+        window.on_mouse_event(move |e: &gpui_kit::MouseMoveEvent, phase, window, cx| { if phase == gpui_kit::DispatchPhase::Capture { let _ = w1.update(cx, |w, cx| w.term_drag_move(e, window, cx)); } });
+        let w2 = ws.clone();
+        window.on_mouse_event(move |e: &gpui_kit::MouseUpEvent, phase, _, cx| { if phase == gpui_kit::DispatchPhase::Capture && e.button == gpui_kit::MouseButton::Left { let _ = w2.update(cx, |w, cx| w.term_drag_end(cx)); } });
+    }).absolute().size_0()
+}
+
 impl Workspace {
     /// The real CLI behind a CLI-engine session: its own dialogs, menus and start screens, with the keyboard.
     pub fn cli_drawer(&mut self, t: &Theme, s: &Session, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -161,8 +205,9 @@ impl Workspace {
         if let Some((r, c)) = fit(surf, window) { self.engines.resize(&sid, c, r); if let Some(p) = self.chat.screens.get_mut(&sid) { p.set_size(r, c); } }
         let surf = &self.cli_surfaces[&sid];
         let why = if s.cli_term.as_deref() == Some("auto") { Some(s.cli_why.clone().unwrap_or_default()) } else { None };
-        let src = self.chat.screens.get(&sid);
         let csel = self.cli_surfaces.get(&sid).and_then(|x| x.sel);
+        let csel = self.chat.screens.get_mut(&sid).and_then(|p| view_sel(p, csel));
+        let src = self.chat.screens.get(&sid);
         let body = match src { Some(p) => grid(t, p, true, csel), None => div().text_color(t.fa).child("Starting the CLI…").into_any_element() };
         let (s1, s2, s3) = (sid.clone(), sid.clone(), sid.clone());
         let focus = surf.focus.clone(); let bounds = surf.bounds.clone();
@@ -176,8 +221,55 @@ impl Workspace {
             .child(mouse_and_paste(div().id(SharedString::from(format!("cliterm-{sid}"))), format!("cli:{sid}"), cx).track_focus(&focus).flex_1().min_h_0().px(px(8.)).pt(px(2.)).pb(px(6.)).relative().overflow_hidden()
                 .on_key_down(cx.listener(move |w, e: &gpui_kit::KeyDownEvent, _, cx| { if let Some(b) = w.term_key(&format!("cli:{s3}"), &e.keystroke, cx) { let _ = w.engines.keys(&s3, &b); cx.stop_propagation(); } }))
                 .on_mouse_down(gpui_kit::MouseButton::Left, cx.listener(move |_, _, window, cx| { window.focus(&focus, cx); }))
-                .child(measure(bounds)).child(body))
+                .child(measure(bounds)).child(drag_follow(cx.weak_entity())).child(body))
             .into_any_element()
+    }
+    /// The terminal surface a drag is selecting in, if any.
+    fn selecting_term(&self) -> Option<String> {
+        self.cli_surfaces.iter().find(|(_, s)| s.selecting).map(|(k, _)| format!("cli:{k}")).or_else(|| self.terms.iter().find(|t| t.surf.selecting).map(|t| t.id.clone()))
+    }
+    /// The pointer moved anywhere in the window while a terminal selection is dragged: the selection follows it; past an
+    /// edge of the surface the view scrolls that way and keeps selecting.
+    pub fn term_drag_move(&mut self, e: &gpui_kit::MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(k) = self.selecting_term() else { return false };
+        if e.pressed_button != Some(gpui_kit::MouseButton::Left) { return self.term_drag_end(cx) }
+        let out = self.term_surface(&k).map(|s| past_edge(s, e.position)).unwrap_or(0.);
+        let start = out != 0. && self.term_surface(&k).is_some_and(|s| s.drag_out == 0.);
+        if let Some(s) = self.term_surface(&k) { s.drag_out = out; }
+        self.extend_term_sel(&k, e.position, window);
+        if start { self.drag_scroll(k, cx); }
+        cx.notify(); true
+    }
+    /// The button went up (wherever the pointer is): the selection is done, and copied when copy-on-select is on.
+    pub fn term_drag_end(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(k) = self.selecting_term() else { return false };
+        let copy = self.saved.settings.copy_on_select;
+        let sel = { let Some(s) = self.term_surface(&k) else { return false }; s.selecting = false; s.drag_out = 0.; match s.sel { Some((a, b)) if a != b => Some((a, b)), _ => { s.sel = None; None } } };
+        if let (Some(sel), true) = (sel, copy) { if let Some(p) = self.term_parser(&k) { let t = selected_text(p, sel); if !t.trim().is_empty() { cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(t)); self.flash("Copied", cx); } } }
+        cx.notify(); true
+    }
+    /// The selection's moving end goes to the text under `pos` (the first or last visible line when past an edge).
+    fn extend_term_sel(&mut self, key: &str, pos: gpui_kit::Point<Pixels>, window: &mut Window) {
+        let Some(c) = self.term_surface(key).and_then(|s| cell_at(s, pos, window)) else { return };
+        let out = self.term_surface(key).map(|s| s.drag_out).unwrap_or(0.);
+        let Some((line, cols)) = self.term_parser(key).map(|p| (line_of(p, c.0), p.screen().size().1)) else { return };
+        let col = if out < 0. { 0 } else if out > 0. { cols.saturating_sub(1) } else { c.1 };
+        if let Some(sel) = self.term_surface(key).and_then(|s| s.sel.as_mut()) { sel.1 = (line, col); }
+    }
+    /// While a drag stays past an edge, scroll that way (faster the farther out), about 30 times a second.
+    fn drag_scroll(&mut self, key: String, cx: &mut Context<Self>) {
+        cx.spawn(async move |w, cx| loop {
+            cx.background_executor().timer(std::time::Duration::from_millis(33)).await;
+            let go = w.update(cx, |w, cx| {
+                let Some(out) = w.term_surface(&key).filter(|s| s.selecting).map(|s| s.drag_out).filter(|o| *o != 0.) else { return false };
+                let lines = -(out.signum() * out.abs().min(12.).ceil()) as i64; // back in time is up
+                if let Some(p) = w.term_parser(&key) { scroll_view(p, lines); }
+                let Some((top, last, cols)) = w.term_parser(&key).map(|p| { let (r, c) = p.screen().size(); (line_of(p, 0), line_of(p, r - 1), c) }) else { return false };
+                if let Some(sel) = w.term_surface(&key).and_then(|s| s.sel.as_mut()) { sel.1 = if out < 0. { (top, 0) } else { (last, cols.saturating_sub(1)) }; }
+                cx.notify(); true
+            }).unwrap_or(false);
+            if !go { break }
+        }).detach();
     }
     pub fn term_surface(&mut self, key: &str) -> Option<&mut TermSurface> {
         match key.strip_prefix("cli:") { Some(sid) => self.cli_surfaces.get_mut(sid), None => self.terms.iter_mut().find(|t| t.id == key).map(|t| &mut t.surf) }
@@ -237,11 +329,18 @@ mod tests {
     fn a_selection_copies_the_text_across_lines_and_scrollback_moves_the_view() {
         let mut p = vt100::Parser::new(4, 20, 100);
         p.process(b"first line\r\nsecond line\r\nthird\r\nfourth\r\nfifth\r\nsixth");
-        assert_eq!(super::selected_text(&p, ((0, 0), (1, 5))), "third\nfourth");
-        assert_eq!(super::selected_text(&p, ((1, 5), (0, 0))), "third\nfourth", "dragging upwards selects the same");
+        // lines count from the oldest kept: "first line" is 0, the screen shows 2..=5
+        assert_eq!(super::line_of(&mut p, 0), 2);
+        assert_eq!(super::selected_text(&mut p, ((2, 0), (3, 5))), "third\nfourth");
+        assert_eq!(super::selected_text(&mut p, ((3, 5), (2, 0))), "third\nfourth", "dragging upwards selects the same");
+        // a selection reaching into the scrollback copies the lines out of view too, and the view stays where it was
+        assert_eq!(super::selected_text(&mut p, ((0, 0), (3, 5))), "first line\nsecond line\nthird\nfourth");
+        assert_eq!(p.screen().scrollback(), 0);
+        // scrolled back, the same text is the same lines: a selection stays on its text
         p.set_scrollback(2);
-        let t = super::selected_text(&p, ((0, 0), (0, 10)));
-        assert!(t.starts_with("first line"), "scrolled back: {t:?}");
+        assert_eq!(super::line_of(&mut p, 0), 0);
+        assert_eq!(super::view_sel(&mut p, Some(((2, 0), (3, 5)))), Some(((2, 0), (3, 5))), "drawn two rows lower");
+        assert_eq!(super::selected_text(&mut p, ((0, 0), (0, 10))), "first line");
     }
 }
 

@@ -145,6 +145,7 @@ impl Workspace {
                 .child(div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(x.title.clone()))
                 .child(div().id(SharedString::from(format!("ttx-{}", x.id))).rounded(px(4.)).hover(|s| s.bg(t.bd2)).child(icon("x", 12., t.fa)).on_click(cx.listener(move |w, _, _, cx| { cx.stop_propagation(); w.close_term(&cl, cx); })))
                 .on_click(cx.listener(move |w, _, _, cx| { w.active_term = Some(id.clone()); cx.notify(); })) }).collect::<Vec<_>>();
+        let vsel = active.as_ref().and_then(|a| self.terms.iter_mut().find(|x| &x.id == a)).and_then(|x| { let s = x.surf.sel; cliterm::view_sel(&mut x.surf.parser, s) });
         let cur = active.as_ref().and_then(|a| self.terms.iter().find(|x| &x.id == a));
         let run = cur.and_then(|x| x.run);
         let a2 = active.clone().unwrap_or_default(); let a3 = a2.clone(); let a4 = a2.clone();
@@ -159,7 +160,7 @@ impl Workspace {
                 cliterm::mouse_and_paste(div().id("termhost"), x.id.clone(), cx).track_focus(&focus).flex_1().min_h_0().px(px(8.)).pt(px(6.)).pb(px(4.)).relative().overflow_hidden()
                     .on_key_down(cx.listener(move |w, e: &gpui_kit::KeyDownEvent, _, cx| { if let Some(b) = w.term_key(&id, &e.keystroke, cx) { if let Some(p) = w.terms.iter_mut().find(|x| x.id == id).and_then(|x| x.pty.as_mut()) { let _ = p.writer.write_all(b.as_bytes()); let _ = p.writer.flush(); } cx.stop_propagation(); } }))
                     .on_mouse_down(gpui_kit::MouseButton::Left, cx.listener(move |_, _, window, cx| window.focus(&f2, cx)))
-                    .child(cliterm::measure(bounds)).child(cliterm::grid(t, &x.surf.parser, x.pty.is_some(), x.surf.sel)).into_any_element() }
+                    .child(cliterm::measure(bounds)).child(cliterm::drag_follow(cx.weak_entity())).child(cliterm::grid(t, &x.surf.parser, x.pty.is_some(), vsel)).into_any_element() }
             None => div().flex_1().into_any_element(),
         };
         island(t).size_full().child(head).child(body).into_any_element()

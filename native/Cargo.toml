@@ -23,6 +23,9 @@ toml = "0.8"
 lsp-types = { version = "0.97", features = ["proposed"] }
 gpui-base = { version = "0.13.0", default-features = false }
 vt100 = "0.15"
+# the chat's list is a copy of GPUI's (src/ui/chat/vlist.rs): the same versions GPUI uses
+sum_tree = { version = "=0.3.16", package = "gpui-pre-sum-tree" }
+refineable = { version = "=0.3.16", package = "gpui-pre-refineable" }
 zip = { version = "2", default-features = false, features = ["deflate"] }
 objc2 = "0.6"
 objc2-foundation = "0.3"

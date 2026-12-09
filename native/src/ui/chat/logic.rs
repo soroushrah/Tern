@@ -68,6 +68,8 @@ pub struct Live {
     pub sess_ver: HashMap<String, u64>,
     /// conversations drawn since the last spinner step
     pub lists_shown: HashSet<String>,
+    /// the chat whose text can be selected now (the one the pointer is over); the others side by side take no part
+    pub sel_pane: Option<String>,
     /// UI tests (no Claude): the lines that would have been written
     pub test_sent: Vec<String>,
     /// right-click menu of a session tab: which session, where
