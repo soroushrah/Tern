@@ -9,6 +9,13 @@ Tern shows Claude Code's `/` commands in its own chat screens. `native/claude-co
 Tern shows it; the `/` menu, the screens Tern opens and `COMMANDS.md` all come from it. This skill keeps that list true
 for the Claude Code installed on this machine.
 
+## Adding a command to Tern
+
+The same list is where a new Tern command starts. When Tern gets a new `/` command (its own screen or action, or a new
+name for an existing one), add it to `native/claude-commands.toml` in the same change: `kind`, `desc`, and for a screen
+`screen` and the JSON paths it reads in `fields`. The check then covers it on every run. `cargo test` fails while a
+command handled in `native/src/ui/chat/mod.rs` (`run_command`) is missing from the list.
+
 ## 1. Run the check
 
 ```sh

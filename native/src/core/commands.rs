@@ -127,6 +127,23 @@ mod tests {
         }
     }
 
+    /// The rule: every `/` command Tern handles is in claude-commands.toml (so the / menu, COMMANDS.md and the
+    /// Claude Code check know it). A command handled in run_command but not listed fails here.
+    #[test]
+    fn every_command_tern_handles_is_listed() {
+        let src = include_str!("../ui/chat/mod.rs");
+        let start = src.find("pub fn run_command").expect("run_command");
+        let body = &src[start..start + src[start..].find("\n    }\n").expect("end of run_command")];
+        let arm = regex::Regex::new(r#"(?m)^\s+((?:"[a-z-]+"\s*\|\s*)*"[a-z-]+")\s*=>"#).unwrap();
+        let name = regex::Regex::new(r#""([a-z-]+)""#).unwrap();
+        let mut n = 0;
+        for c in arm.captures_iter(body) { for m in name.captures_iter(&c[1]) {
+            n += 1;
+            assert!(find(&m[1]).is_some(), "/{} is handled in run_command but missing from native/claude-commands.toml: add it (or as an alias)", &m[1]);
+        } }
+        assert!(n > 10, "run_command's commands were not found ({n}): update this test");
+    }
+
     #[test]
     fn commands_md_is_up_to_date() {
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../COMMANDS.md");

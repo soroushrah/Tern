@@ -261,6 +261,7 @@ args = "[--force]"
 [[command]]
 name = "terminal"
 kind = "action"
+aliases = ["cli"]
 desc = "Continue this conversation in the interactive Claude Code CLI (terminal panel) — e.g. for Artifacts"
 tern_only = true
 

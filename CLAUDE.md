@@ -45,8 +45,11 @@ from `releases/latest/download/latest.json`. Details: [RELEASING.md](RELEASING.m
 a Tern action, Claude working on it (`skill`), or Claude Code's own screen (`cli`). The chat's / menu, which screen a
 command opens, and `COMMANDS.md` all come from it.
 
-- Add a command: add an entry to the .toml. For a new Tern screen, also draw it in `native/src/ui/chat/screens.rs`,
-  and list the JSON paths it reads in `fields`.
+- **Rule: every `/` command Tern's chat handles must be in `native/claude-commands.toml`.** When you add one (a new
+  screen, a new action, a new name for an old one), add its entry in the same change: `kind`, `desc`, and for a screen
+  `screen` plus the JSON paths it reads in `fields`. Draw a new screen in `native/src/ui/chat/screens.rs`.
+  Then the / menu shows it, `COMMANDS.md` lists it, and the `check-claude-cli` skill checks it against every new
+  Claude Code automatically. The test `every_command_tern_handles_is_listed` fails if a command is handled but not listed.
 - `COMMANDS.md` is generated: run `TERN_WRITE_DOCS=1 cargo test commands_md` after editing the .toml.
 - After Claude Code updates, use the project skill `check-claude-cli` (`.claude/skills/check-claude-cli/SKILL.md`; say
   "check Claude" or type `/check-claude-cli`). It runs `native/scripts/check-claude-cli.sh`. It asks Claude Code itself (no model turn) for its

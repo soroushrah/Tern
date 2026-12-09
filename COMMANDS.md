@@ -63,7 +63,7 @@ How Tern shows each command:
 | `/rename` | Rename this session `[name]` |  |  |
 | `/restart` | Restart Claude for this session (same conversation; reloads tools, MCP, settings) |  | Tern only |
 | `/resume` | Resume a past conversation in this project | `file:~/.claude/projects/*.jsonl` | interactive CLI only |
-| `/terminal` | Continue this conversation in the interactive Claude Code CLI (terminal panel) — e.g. for Artifacts |  | Tern only |
+| `/terminal` `/cli` | Continue this conversation in the interactive Claude Code CLI (terminal panel) — e.g. for Artifacts |  | Tern only |
 | `/vim` | Toggle vim keys in the message box |  | interactive CLI only |
 
 ## Claude works
