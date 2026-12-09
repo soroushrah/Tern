@@ -4,9 +4,9 @@ use serde::Deserialize;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// The releases repo (public: only built apps, no source). TERN_UPDATE_FEED overrides it (tests, a local server).
-pub const FEED: &str = "https://github.com/soroushrah/tern-releases/releases/latest/download/latest.json";
-pub const PAGE: &str = "https://github.com/soroushrah/tern-releases/releases/latest";
+/// The latest release of the (public) Tern repo. TERN_UPDATE_FEED overrides it (tests, a local server).
+pub const FEED: &str = "https://github.com/soroushrah/Tern/releases/latest/download/latest.json";
+pub const PAGE: &str = "https://github.com/soroushrah/Tern/releases/latest";
 pub const BUNDLE_ID: &str = "dev.tern.ide";
 
 pub fn current() -> &'static str { env!("CARGO_PKG_VERSION") }

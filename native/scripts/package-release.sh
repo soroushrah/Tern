@@ -2,11 +2,11 @@
 # Packages a built Tern for release: dist/Tern-<v>.zip (what the in-app updater installs), dist/Tern-<v>.pkg (first install)
 # and dist/latest.json (what Tern checks). Used by the GitHub workflow and by `release.sh --local`.
 #   scripts/package-release.sh [notes-file]        (run after make-installer.sh)
-# RELEASES_REPO (default soroushrah/tern-releases) and TERN_DL_BASE (a different download base, for tests) can be set.
+# RELEASES_REPO (default soroushrah/Tern) and TERN_DL_BASE (a different download base, for tests) can be set.
 set -e
 cd "$(dirname "$0")/.."
 V=$(grep '^version' Cargo.toml | head -1 | cut -d'"' -f2)
-REPO=${RELEASES_REPO:-soroushrah/tern-releases}
+REPO=${RELEASES_REPO:-soroushrah/Tern}
 BASE=${TERN_DL_BASE:-https://github.com/$REPO/releases/download/v$V}
 APP="target/release/Tern.app"
 [ -d "$APP" ] || { echo "build first: scripts/make-installer.sh" >&2; exit 1; }

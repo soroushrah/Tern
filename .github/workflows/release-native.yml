@@ -1,8 +1,7 @@
 # A tag like v0.1.3 → build Tern 0.1.3 on a Mac, test it, publish it. The tag IS the version.
 # Make the tag on github.com (Releases → Draft a new release → "v0.1.3" → Create new tag → Publish), or with scripts/release.sh.
 # What's new = that release's description; else the tag's message; else the commit messages since the last tag.
-# The built app goes to the public repo soroushrah/tern-releases; Tern's update check reads latest.json from there.
-# Needs the secret RELEASES_TOKEN: a token that can create releases on soroushrah/tern-releases (release.sh --setup sets it).
+# The built app is attached to this repo's release for the tag; Tern's update check reads latest.json from the latest release.
 name: Release Tern
 
 on:
@@ -15,7 +14,7 @@ on:
         required: true
 
 permissions:
-  contents: read
+  contents: write   # create the release and attach the app
 
 concurrency:
   group: release
@@ -27,7 +26,7 @@ jobs:
     timeout-minutes: 90
     env:
       TAG: ${{ github.event.inputs.tag || github.ref_name }}
-      RELEASES_REPO: soroushrah/tern-releases
+      RELEASES_REPO: ${{ github.repository }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -85,9 +84,9 @@ jobs:
 
       - name: Publish
         env:
-          GH_TOKEN: ${{ secrets.RELEASES_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
         run: |
-          [ -n "$GH_TOKEN" ] || { echo "::error::the RELEASES_TOKEN secret is missing (run scripts/release.sh --setup)"; exit 1; }
+          # made on github.com (Draft a new release)? then the release exists already: attach the app to it
           if gh release view "$TAG" -R "$RELEASES_REPO" >/dev/null 2>&1; then
             gh release upload "$TAG" native/dist/* -R "$RELEASES_REPO" --clobber   # a re-run
           else

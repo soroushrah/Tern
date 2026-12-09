@@ -5,31 +5,16 @@
 #   scripts/release.sh 0.2.0 "- New thing" "- Fixed thing"     a given version, notes as lines
 #   scripts/release.sh minor               0.1.4 → 0.2.0
 #   scripts/release.sh --local ...         build and publish from this Mac instead of GitHub Actions
-#   scripts/release.sh --setup             once: create the public releases repo and the CI secret
 #
 # Normal path: bumps the version, commits it, tags vX.Y.Z (the tag's message = the release notes) and pushes only the tag.
 # GitHub Actions (.github/workflows/release-native.yml) then builds, tests and publishes; every Tern sees it within hours
 # (or at once with Settings → Check for updates).
 set -e
 cd "$(dirname "$0")/.."
-REPO=${RELEASES_REPO:-soroushrah/tern-releases}
-SRC_REPO=${SOURCE_REPO:-soroushrah/Tern}
+REPO=${RELEASES_REPO:-soroushrah/Tern}
+SRC_REPO=$REPO
 command -v gh >/dev/null || { echo "Install the GitHub CLI first: brew install gh" >&2; exit 1; }
 gh auth status >/dev/null 2>&1 || { echo "Sign in to GitHub first: gh auth login" >&2; exit 1; }
-
-if [ "$1" = "--setup" ]; then
-  if ! gh repo view "$REPO" >/dev/null 2>&1; then
-    gh repo create "$REPO" --public --description "Tern releases (built apps only). Install: download the .pkg from the latest release." --add-readme
-  fi
-  echo "The release workflow needs a token that can create releases on $REPO."
-  echo "Paste a fine-grained token (github.com/settings/personal-access-tokens: repository $REPO, Contents: read and write),"
-  printf "or press Enter to use your current gh sign-in token: "
-  read -r TOK
-  [ -n "$TOK" ] || TOK=$(gh auth token)
-  printf %s "$TOK" | gh secret set RELEASES_TOKEN -R "$SRC_REPO"
-  echo "Done: $REPO exists and $SRC_REPO has the RELEASES_TOKEN secret."
-  exit 0
-fi
 
 LOCAL=0; [ "$1" = "--local" ] && { LOCAL=1; shift; }
 CUR=$(grep '^version' Cargo.toml | head -1 | cut -d'"' -f2)
