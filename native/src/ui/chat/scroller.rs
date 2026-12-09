@@ -48,6 +48,8 @@ impl ChatScrollerState {
             cx.refresh_windows(); // the conversation is a cached view: draw it again with its new rows
         }
     }
+    /// Which rows are ready to be measured (see `rows::row_ready`).
+    pub fn set_ready(&self, ready: impl Fn(usize, &App) -> bool + 'static) { self.list.set_item_measurement_readiness(ready); }
     #[cfg(test)] pub fn kept(&self) -> Option<Range<usize>> { self.keep.clone() }
     pub fn item_count(&self) -> usize { self.list.item_count() }
     pub fn logical_scroll_top(&self) -> ListOffset { self.list.logical_scroll_top() }

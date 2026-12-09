@@ -24,7 +24,7 @@ pub enum St {
 }
 
 #[derive(Default)]
-pub struct Upd { pub st: St, pub card: bool }
+pub struct Upd { pub st: St, pub card: bool, /** the first-launch offer of the `tern` command is showing */ pub cli_card: bool }
 
 gpui_kit::actions!(tern, [CheckUpdates, AboutTern, InstallCli]);
 
@@ -36,6 +36,8 @@ impl Workspace {
         if cfg!(test) { return } // UI tests drive the card themselves
         let testing = std::env::var("TERN_UPDATE_FEED").is_ok(); // a local feed (manual testing)
         if !testing && (std::env::var("TERN_NO_ENGINE").is_ok() || update::running_app().is_none()) { return } // `cargo run`
+        // installed from the disk image, Tern has no `tern` command yet: offer it once
+        self.upd.cli_card = offer_cli(self.saved.settings.cli_asked, std::path::Path::new(crate::core::cli::DEST).exists());
         cx.spawn(async move |w, cx| {
             cx.background_executor().timer(Duration::from_secs(if testing { 2 } else { 8 })).await;
             loop {
@@ -150,6 +152,34 @@ impl Workspace {
                 .child(div().flex().flex_col().child(div().font_weight(FontWeight::SEMIBOLD).text_size(px(14.)).text_color(t.tx).child(title)).child(div().text_size(px(12.)).text_color(t.fa).child(format!("You have {}", update::current())))))
             .children(body)
             .when(!actions.is_empty(), |d| d.child(div().flex().justify_end().gap(px(8.)).pt(px(4.)).children(actions)))
+            .into_any_element())
+    }
+}
+
+/// Whether to offer the `tern` command: not answered before, and not there (the installer adds it).
+pub fn offer_cli(asked: bool, installed: bool) -> bool { !asked && !installed }
+
+impl Workspace {
+    /// The first-launch offer of the `tern` command, in the corner (after any update card).
+    pub fn cli_card(&self, t: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.upd.cli_card || self.upd.card { return None }
+        let btn = |id: &str, label: &str, primary_btn: bool| div().id(SharedString::from(id.to_string())).relative().child(probe(id.to_string())).h(px(30.)).px(px(14.)).flex().items_center().rounded(px(8.)).text_size(px(13.)).font_weight(FontWeight::SEMIBOLD)
+            .when(primary_btn, |d| d.bg(t.clay).text_color(t.on_clay)).when(!primary_btn, |d| d.bg(t.chip).text_color(t.tx).hover(|s| s.bg(t.hover))).child(label.to_string());
+        let done = |w: &mut Workspace, cx: &mut Context<Workspace>| { w.upd.cli_card = false; w.saved.settings.cli_asked = true; w.persist(); cx.notify(); };
+        Some(div().absolute().occlude().right(px(16.)).bottom(px(40.)).w(fit_w(380.)).p(px(16.)).flex().flex_col().gap(px(10.)).rounded(px(14.)).bg(t.modal).border_1().border_color(t.bd2).shadow_lg()
+            .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(div().flex().items_center().gap(px(10.)).child(div().size(px(28.)).rounded(px(8.)).bg(t.clay.opacity(0.15)).flex().items_center().justify_center().child(icon("term", 15., t.clay)))
+                .child(div().font_weight(FontWeight::SEMIBOLD).text_size(px(14.)).text_color(t.tx).child("Open folders from Terminal")))
+            .child(line(t, "Add the tern command: type  tern .  in any folder to open it in Tern. macOS asks for your password once."))
+            .child(div().flex().justify_end().gap(px(8.)).pt(px(4.))
+                .child(btn("cli-later", "Not now", false).on_click(cx.listener(move |w, _, _, cx| done(w, cx))))
+                .child(btn("cli-add", "Add command", true).on_click(cx.listener(move |w, _, _, cx| {
+                    done(w, cx);
+                    cx.spawn(async move |w, cx| {
+                        let r = cx.background_executor().spawn(async { crate::core::cli::install() }).await;
+                        let _ = w.update(cx, |w, cx| w.flash(&match r { Ok(p) => format!("Installed: type  tern .  in any folder ({p})"), Err(e) => e }, cx));
+                    }).detach();
+                }))))
             .into_any_element())
     }
 }

@@ -60,6 +60,8 @@ pub struct Settings {
     #[serde(rename = "parallelBuilds", default = "auto")] pub parallel_builds: String,
     #[serde(rename = "javaHome", default)] pub java_home: String,
     #[serde(rename = "androidHome", default)] pub android_home: String,
+    /// The first-launch offer of the `tern` command was answered (added or "Not now"): it is not made again.
+    #[serde(rename = "cliAsked", default)] pub cli_asked: bool,
 }
 fn yes() -> bool { true } fn zoom11() -> f32 { 1.1 } fn auto() -> String { "auto".into() } fn warm() -> u64 { 5 } fn chat14() -> f32 { 14.0 } fn sans() -> String { "sans".into() }
 impl Default for Settings {

@@ -569,6 +569,7 @@ impl Render for Workspace {
             .children(askpop)
             .children(smenu)
             .children(self.update_card(&t, cx))
+            .children(self.cli_card(&t, cx))
     }
 }
 

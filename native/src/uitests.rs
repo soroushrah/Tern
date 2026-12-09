@@ -1026,6 +1026,44 @@ fn shift_click_beside_the_text_still_extends_the_selection(cx: &mut TestAppConte
     assert!(sel(cx).contains("Answer 3 is short."), "beside question 4: {:?}", sel(cx));
 }
 
+/// Scrolling up past a very long message (a big paste) moves the view by exactly what was scrolled: the message never
+/// jumps to its own start when it comes into view.
+#[gpui_kit::test]
+fn scrolling_up_past_a_long_message_does_not_jump(cx: &mut TestAppContext) {
+    let big: String = (0..400).map(|i| format!("pasted line {i} with some words to make it a bit wider\n")).collect();
+    let mut msgs = vec![json!({"kind":"user","text":"first"}), json!({"kind":"text","text":"ok"}), json!({"kind":"user","text": big}), json!({"kind":"text","text":"got it"})];
+    for i in 0..10 { msgs.push(json!({"kind":"user","text": format!("Question {i}")})); msgs.push(json!({"kind":"text","text": format!("Answer {i}.\n\nA second paragraph of the answer.")})); }
+    let (h, _ws) = open(cx, state(json!(msgs), json!({})));
+    frame(cx, h); frame(cx, h);
+    let shown = |cx: &mut TestAppContext| { crate::ui::kit::PROBES.with(|p| p.borrow_mut().clear()); frame(cx, h);
+        crate::ui::kit::PROBES.with(|p| p.borrow().iter().filter(|(k, _)| k.starts_with("s:") && k.ends_with(":u")).map(|(k, b)| (k.clone(), b.origin.y)).collect::<std::collections::HashMap<_, _>>()) };
+    let at = point(px(900.), px(400.));
+    let mut before = shown(cx);
+    for step in 0..400 {
+        wheel(cx, h, at, 40.);
+        let now = shown(cx);
+        // a 40px scroll keeps what was on screen on screen, 40px lower
+        assert!(now.keys().any(|k| before.contains_key(k)), "step {step}: everything on screen was replaced: {before:?} -> {now:?}");
+        for (k, y) in &now { if let Some(y0) = before.get(k) { let d = f32::from(*y - *y0); assert!(d.abs() < 41., "step {step}: {k} moved {d}px for a 40px scroll"); } }
+        if now.contains_key("s:0:u") { break }
+        before = now;
+    }
+}
+
+/// Installed from the disk image, Tern offers the `tern` command once: "Not now" closes the offer for good.
+#[gpui_kit::test]
+fn the_tern_command_is_offered_once(cx: &mut TestAppContext) {
+    assert!(crate::ui::update::offer_cli(false, false), "not asked, not there: offered");
+    assert!(!crate::ui::update::offer_cli(true, false), "answered before: not again");
+    assert!(!crate::ui::update::offer_cli(false, true), "the installer added it: nothing to offer");
+    let (h, ws) = open(cx, state(json!([{"kind":"user","text":"hi"}]), json!({})));
+    cx.update(|cx| ws.update(cx, |w, cx| { w.upd.cli_card = true; cx.notify(); }));
+    frame(cx, h);
+    assert!(crate::ui::kit::PROBES.with(|p| p.borrow().contains_key("cli-add")), "the offer shows with Add command");
+    click(cx, h, "cli-later");
+    assert!(cx.read(|cx| !ws.read(cx).upd.cli_card && ws.read(cx).saved.settings.cli_asked), "Not now closes it and remembers the answer");
+}
+
 /// The message box's toolbar is one wrapping row: an item moves to the next line only when it does not fit on the
 /// one before (never a group moved together, leaving an empty gap), and send ends the last line on the right.
 fn toolbar_lines(cx: &mut TestAppContext, chat_width: f32) -> (usize, gpui_kit::Pixels, Vec<(String, gpui_kit::Pixels)>) {

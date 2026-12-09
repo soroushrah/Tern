@@ -949,8 +949,9 @@ mod tests {
         let stop = Arc::new(AtomicBool::new(false)); let st2 = stop.clone(); let d2 = d.clone();
         // a fresh session: the follower starts from the log it was given; sub-agents appearing now are new
         let h = std::thread::spawn(move || follow(d2, None, "default".into(), Arc::new(move |v| g2.lock().unwrap().push(v)), st2, Arc::default(), None));
-        // point it at the log the way SessionStart does
-        fs::write(d.join("events").join("0001.json"), json!({"hook_event_name": "SessionStart", "session_id": "s", "transcript_path": log, "source": "startup"}).to_string()).unwrap();
+        // point it at the log the way SessionStart does (written whole at once, as the hook does: the follower must
+        // never catch it half-written)
+        write_atomic(&d.join("events").join("0001.json"), json!({"hook_event_name": "SessionStart", "session_id": "s", "transcript_path": log, "source": "startup"}).to_string().as_bytes()).unwrap();
         std::thread::sleep(Duration::from_millis(2500)); // several scans (every 400 ms)
         stop.store(true, Ordering::SeqCst); h.join().unwrap();
         let g = got.lock().unwrap();
