@@ -62,7 +62,11 @@ impl Workspace {
         let small = |x: String| div().text_size(px(12.5)).text_color(t.mu).child(x).into_any_element();
         let err_el = |x: String| div().text_size(px(13.)).text_color(t.red).child(x).into_any_element();
         let row = |k: AnyElement, v: AnyElement| div().min_h(px(40.)).flex().items_center().gap(px(14.)).border_b_1().border_color(t.bd).py(px(4.)).child(div().flex_1().min_w_0().child(k)).child(v).into_any_element();
-        let labeled = |l: &str, h: &str| div().flex().flex_col().child(l.to_string()).when(!h.is_empty(), |d| d.child(div().text_size(px(12.)).text_color(t.fa).child(h.to_string()))).into_any_element();
+        // a setting: its name and control on one line, its hint under them across the row (a hint beside the control
+        // is measured too wide, and when it wrapped it ran into the next row)
+        let row_h = |l: &str, h: &str, v: AnyElement| div().flex().flex_col().gap(px(2.)).border_b_1().border_color(t.bd).py(px(6.))
+            .child(div().min_h(px(30.)).flex().items_center().gap(px(14.)).child(div().flex_1().min_w_0().child(l.to_string())).child(div().flex_none().child(v)))
+            .when(!h.is_empty(), |d| d.child(div().text_size(px(12.)).text_color(t.fa).child(h.to_string()))).into_any_element();
         let segs = |id: &str, opts: Vec<(String, String)>, cur: &str, on: std::rc::Rc<dyn Fn(&mut Workspace, String, &mut Context<Workspace>)>, cx: &mut Context<Workspace>| {
             let mut d = div().flex().flex_wrap().items_center().p(px(2.)).rounded(px(9.)).bg(t.island2).gap(px(2.));
             for (v, l) in opts { let o = v == cur; let (v2, f) = (v.clone(), on.clone()); d = d.child(div().id(SharedString::from(format!("{id}-{v}"))).relative().child(probe(format!("adm-{id}-{v}"))).h(px(26.)).px(px(12.)).flex().items_center().rounded(px(7.)).text_size(px(13.)).font_weight(FontWeight::MEDIUM).when(o, |d| d.bg(t.island).text_color(t.tx).shadow_sm()).when(!o, |d| d.text_color(t.mu)).child(l).on_click(cx.listener(move |w, _, _, cx| { f(w, v2.clone(), cx); cx.notify(); }))); }
@@ -83,14 +87,14 @@ impl Workspace {
                 if tab == "form" {
                     let field = |me: &mut Workspace, key: &'static str, label: &str, hint: &str, window: &mut Window, cx: &mut Context<Workspace>| { let p2 = path.clone(); let cur = o[key].as_str().map(String::from).or_else(|| o[key].as_u64().map(|n| n.to_string())).unwrap_or_default();
                         let inp = me.admin_input(&sid, &format!("{scope}-{key}"), "", &cur, true, std::rc::Rc::new(move |w, v, cx| { let v = v.trim().to_string(); w.update_settings(&p2, |x| unset(x, key, if key == "cleanupPeriodDays" { v.parse::<u64>().map(|n| json!(n)).unwrap_or(Value::Null) } else { json!(v) }), cx); }), window, cx);
-                        row(labeled(label, hint), div().w(px(220.)).child(Input::new(&inp).small()).into_any_element()) };
+                        row_h(label, hint, div().w(px(220.)).child(Input::new(&inp).small()).into_any_element()) };
                     b.push(field(self, "model", "Model", "alias or full id, e.g. opus, claude-sonnet-5-5", window, cx));
                     b.push(field(self, "outputStyle", "Output style", "how Claude writes (Default, Explanatory, Learning, or yours)", window, cx));
                     let p2 = path.clone(); let dm = o["permissions"]["defaultMode"].as_str().unwrap_or("").to_string();
-                    b.push(row(labeled("Default permission mode", ""), segs("dmode", vec![("".into(), "Default".into()), ("default".into(), "Ask".into()), ("acceptEdits".into(), "Auto-edit".into()), ("auto".into(), "Auto".into()), ("plan".into(), "Plan".into())], &dm, std::rc::Rc::new(move |w, v, cx| w.update_settings(&p2, |x| { if !x["permissions"].is_object() { x["permissions"] = json!({}); } unset(&mut x["permissions"], "defaultMode", json!(v)); if x["permissions"].as_object().is_some_and(|m| m.is_empty()) { x.as_object_mut().unwrap().remove("permissions"); } }, cx)), cx)));
+                    b.push(row_h("Default permission mode", "", segs("dmode", vec![("".into(), "Default".into()), ("default".into(), "Ask".into()), ("acceptEdits".into(), "Auto-edit".into()), ("auto".into(), "Auto".into()), ("plan".into(), "Plan".into())], &dm, std::rc::Rc::new(move |w, v, cx| w.update_settings(&p2, |x| { if !x["permissions"].is_object() { x["permissions"] = json!({}); } unset(&mut x["permissions"], "defaultMode", json!(v)); if x["permissions"].as_object().is_some_and(|m| m.is_empty()) { x.as_object_mut().unwrap().remove("permissions"); } }, cx)), cx)));
                     for (k, l, h) in [("alwaysThinkingEnabled", "Always think", "extended thinking on every turn"), ("includeCoAuthoredBy", "Co-author commits", "add “Co-Authored-By: Claude” to commits"), ("verbose", "Verbose output", "show full tool output")] {
                         let p2 = path.clone(); let on = o[k].as_bool().unwrap_or(false);
-                        b.push(row(labeled(l, h), segs(k, vec![("on".into(), "On".into()), ("off".into(), "Off".into())], if on { "on" } else { "off" }, std::rc::Rc::new(move |w, v, cx| w.update_settings(&p2, |x| unset(x, k, json!(v == "on")), cx)), cx)));
+                        b.push(row_h(l, h, segs(k, vec![("on".into(), "On".into()), ("off".into(), "Off".into())], if on { "on" } else { "off" }, std::rc::Rc::new(move |w, v, cx| w.update_settings(&p2, |x| unset(x, k, json!(v == "on")), cx)), cx)));
                     }
                     b.push(field(self, "cleanupPeriodDays", "Keep history for", "days before old conversations are deleted", window, cx));
                     b.push(small("Environment variables for Claude".into()));
@@ -170,11 +174,11 @@ impl Workspace {
             }
             "theme" => {
                 let st = self.saved.settings.clone();
-                b.push(row(labeled("Appearance", ""), segs("thm", vec![("dark".into(), "Dark".into()), ("light".into(), "Light".into())], &st.theme, std::rc::Rc::new(|w, v, _| { w.saved.settings.theme = v; w.retheme = true; w.persist(); }), cx)));
-                b.push(row(labeled("Chat font", ""), segs("cfont", vec![("sans".into(), "Sans".into()), ("serif".into(), "Serif".into()), ("mono".into(), "Mono".into())], &st.chat_font, std::rc::Rc::new(|w, v, _| { w.saved.settings.chat_font = v; w.retheme = true; w.persist(); }), cx)));
-                b.push(row(labeled(&format!("Chat text size: {}px", st.chat_size), ""), segs("csize", (12..=22).step_by(1).map(|n| (n.to_string(), n.to_string())).collect(), &format!("{}", st.chat_size as i32), std::rc::Rc::new(|w, v, _| { w.saved.settings.chat_size = v.parse().unwrap_or(14.); w.retheme = true; w.persist(); }), cx)));
-                b.push(row(labeled("Interface size", ""), segs("uiz", vec![("0.95".into(), "Small".into()), ("1.1".into(), "Comfortable".into()), ("1.25".into(), "Large".into()), ("1.4".into(), "Extra large".into())], &format!("{}", st.ui_zoom), std::rc::Rc::new(|w, v, _| { w.saved.settings.ui_zoom = v.parse().unwrap_or(1.1); w.retheme = true; w.persist(); }), cx)));
-                b.push(row(labeled("Vim keys in the message box", "Esc for normal mode: h j k l w b 0 $ x dd i a o"), segs("vim", vec![("on".into(), "On".into()), ("off".into(), "Off".into())], if st.vim_input { "on" } else { "off" }, std::rc::Rc::new(|w, v, _| { w.saved.settings.vim_input = v == "on"; w.persist(); }), cx)));
+                b.push(row_h("Appearance", "", segs("thm", vec![("dark".into(), "Dark".into()), ("light".into(), "Light".into())], &st.theme, std::rc::Rc::new(|w, v, _| { w.saved.settings.theme = v; w.retheme = true; w.persist(); }), cx)));
+                b.push(row_h("Chat font", "", segs("cfont", vec![("sans".into(), "Sans".into()), ("serif".into(), "Serif".into()), ("mono".into(), "Mono".into())], &st.chat_font, std::rc::Rc::new(|w, v, _| { w.saved.settings.chat_font = v; w.retheme = true; w.persist(); }), cx)));
+                b.push(row_h(&format!("Chat text size: {}px", st.chat_size), "", segs("csize", (12..=22).step_by(1).map(|n| (n.to_string(), n.to_string())).collect(), &format!("{}", st.chat_size as i32), std::rc::Rc::new(|w, v, _| { w.saved.settings.chat_size = v.parse().unwrap_or(14.); w.retheme = true; w.persist(); }), cx)));
+                b.push(row_h("Interface size", "", segs("uiz", vec![("0.95".into(), "Small".into()), ("1.1".into(), "Comfortable".into()), ("1.25".into(), "Large".into()), ("1.4".into(), "Extra large".into())], &format!("{}", st.ui_zoom), std::rc::Rc::new(|w, v, _| { w.saved.settings.ui_zoom = v.parse().unwrap_or(1.1); w.retheme = true; w.persist(); }), cx)));
+                b.push(row_h("Vim keys in the message box", "Esc for normal mode: h j k l w b 0 $ x dd i a o", segs("vim", vec![("on".into(), "On".into()), ("off".into(), "Off".into())], if st.vim_input { "on" } else { "off" }, std::rc::Rc::new(|w, v, _| { w.saved.settings.vim_input = v == "on"; w.persist(); }), cx)));
             }
             "adddir" => {
                 b.push(small("Give Claude access to folders outside this project (a shared library, another repo). It reloads on your next message.".into()));
@@ -240,7 +244,7 @@ impl Workspace {
             "chrome" => {
                 b.push(small("Lets Claude see and drive your Chrome (needs the “Claude in Chrome” extension). Takes effect when the session restarts.".into()));
                 let on = self.saved.settings.chrome; let s2 = sid.clone();
-                b.push(row(labeled("Use Claude in Chrome", "starts Claude with --chrome"), segs("chrome", vec![("on".into(), "On".into()), ("off".into(), "Off".into())], if on { "on" } else { "off" }, std::rc::Rc::new(move |w, v, cx| { w.saved.settings.chrome = v == "on"; w.persist(); w.restart_session(&s2, cx); }), cx)));
+                b.push(row_h("Use Claude in Chrome", "starts Claude with --chrome", segs("chrome", vec![("on".into(), "On".into()), ("off".into(), "Off".into())], if on { "on" } else { "off" }, std::rc::Rc::new(move |w, v, cx| { w.saved.settings.chrome = v == "on"; w.persist(); w.restart_session(&s2, cx); }), cx)));
                 let st = match self.panes_ui[&sid].screen_data.clone() { Some(Ok(v)) => serde_json::to_string_pretty(v.get("browsers").unwrap_or(&v)).unwrap_or_default(), Some(Err(e)) => e, None => "Checking…".into() };
                 b.push(div().p(px(10.)).rounded(px(8.)).bg(t.bg).font_family(MONO).text_size(px(12.5)).text_color(t.mu).child(st).into_any_element());
             }

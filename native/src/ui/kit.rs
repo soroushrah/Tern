@@ -66,7 +66,8 @@ thread_local! { pub static PROBES: std::cell::RefCell<std::collections::HashMap<
 #[allow(unused_variables)]
 pub fn probe(name: impl Into<String>) -> gpui_kit::AnyElement {
     #[cfg(test)] { let n = name.into(); return gpui_kit::canvas(move |b, _, _| { PROBES.with(|p| p.borrow_mut().insert(n.clone(), b)); }, |_, _, _, _| {}).absolute().inset_0().into_any_element() }
-    #[cfg(not(test))] { div().into_any_element() }
+    // out of the flow like the test version: an in-flow empty div took a gap in rows and pushed their content aside
+    #[cfg(not(test))] { let _ = name; div().absolute().into_any_element() }
 }
 
 /// The chat's font (Settings → Chat font), like today's --chat-font: system sans, New York serif, or the code font.

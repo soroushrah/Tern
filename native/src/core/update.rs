@@ -59,6 +59,8 @@ fn plist(app: &Path, key: &str) -> Option<String> {
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Progress { pub got: u64, pub total: Option<u64>, pub rate: f64 }
 pub static PROGRESS: std::sync::Mutex<Option<Progress>> = std::sync::Mutex::new(None);
+/// Tests that use PROGRESS take turns (the download test reads it, the card test fills it with sample numbers).
+#[cfg(test)] pub static PROGRESS_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 static CHILD: std::sync::Mutex<Option<u32>> = std::sync::Mutex::new(None);
 static CANCEL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -207,6 +209,7 @@ mod tests {
     /// The whole path against a local "release": a zip of a fake Tern.app with its latest.json.
     #[test]
     fn check_download_and_verify_a_release() {
+        let _turn = PROGRESS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let tmp = std::env::temp_dir().join(format!("tern-upd-{}", std::process::id())); let _ = std::fs::remove_dir_all(&tmp);
         let app = tmp.join("src/Tern.app"); std::fs::create_dir_all(app.join("Contents/MacOS")).unwrap();
         std::fs::write(app.join("Contents/MacOS/Tern"), "#!/bin/sh\n").unwrap();

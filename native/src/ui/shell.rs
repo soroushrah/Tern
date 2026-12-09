@@ -126,6 +126,8 @@ impl Workspace {
         if let Ok(sc) = std::env::var("TERN_OPEN_SCREEN") {
             cx.spawn(async move |w, cx| {
                 cx.background_executor().timer(std::time::Duration::from_secs(2)).await;
+                // a popup (settings, search, run…) or a chat screen
+                if ["settings", "search", "run", "switcher", "commit"].contains(&sc.as_str()) { let _ = cx.update(|cx| with_ws(cx, move |w, window, cx| w.open_overlay(&sc, window, cx))); return }
                 let _ = w.update(cx, |w, cx| { if let Some(sid) = w.project().and_then(|p| p.active_session.clone()) { w.show_claude = true; w.open_screen(&sid, &sc, cx); } });
             }).detach();
         }

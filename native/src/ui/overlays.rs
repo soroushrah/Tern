@@ -198,7 +198,7 @@ impl Workspace {
                         .on_click(cx.listener(move |w, _, _, cx| w.switch_to(i, cx))) }).collect::<Vec<_>>();
                 let n = self.saved.projects.len();
                 modal(640.).child(div().h(px(52.)).flex().items_center().px(px(16.)).border_b_1().border_color(t.bd).child(div().flex_1().font_weight(FontWeight::SEMIBOLD).child("Switch project")).child(kbd(t, "esc")))
-                    .child(div().id("sw-list").p(px(8.)).overflow_y_scroll().flex().flex_col().gap(px(2.)).children(rows)
+                    .child(div().id("sw-list").p(px(8.)).overflow_y_scroll().flex().flex_col().child(div().flex_none().flex().flex_col().gap(px(2.)).children(rows))
                         .child(div().id("sw-open").h(px(58.)).flex().items_center().gap(px(12.)).px(px(14.)).rounded(px(10.)).when(sel == n, |d| d.bg(t.sel)).child(icon("plus", 16., t.mu)).child("Open folder…").on_click(cx.listener(move |w, _, _, cx| w.switch_to(n, cx)))))
                     .into_any_element()
             }
@@ -247,7 +247,7 @@ impl Workspace {
                 .when_some(self.overlay.as_ref().and_then(|o| o.scope.clone()), |d, sc| { let root = self.project().map(|p| p.root.clone()).unwrap_or_default(); d.child(div().id("scopechip").flex().items_center().gap(px(5.)).px(px(8.)).h(px(24.)).rounded(px(7.)).bg(t.chip).text_size(px(12.5)).text_color(t.mu).child(icon("folder", 12., t.mu)).child(sc.strip_prefix(&format!("{root}/")).unwrap_or(&sc).to_string()).child(icon("x", 11., t.mu)).on_click(cx.listener(|w, _, _, cx| { if let Some(o) = w.overlay.as_mut() { o.scope = None; } w.search_text_later(cx); cx.notify(); }))) })
                 .child(div().flex_1().child(Input::new(&inp).appearance(false))))
             .child(div().flex().gap(px(4.)).px(px(10.)).py(px(6.)).border_b_1().border_color(t.bd).children(tabs))
-            .child(div().id("sr-list").flex_1().min_h(px(60.).min(ov_max(60.))).overflow_y_scroll().p(px(8.)).flex().flex_col().gap(px(2.)).children(rows)
+            .child(div().id("sr-list").flex_1().min_h(px(60.).min(ov_max(60.))).overflow_y_scroll().p(px(8.)).flex().flex_col().child(div().flex_none().flex().flex_col().gap(px(2.)).children(rows))
                 .when(empty, |d| d.child(div().p(px(14.)).text_color(t.mu).child(if tab == "text" && q.chars().count() < 2 { "Type at least 2 characters" } else { "No results" }))))
             .child(div().flex().items_center().gap(px(16.)).px(px(14.)).py(px(8.)).border_t_1().border_color(t.bd).text_size(px(12.5)).text_color(t.mu)
                 .child(div().flex().gap(px(4.)).child(kbd(t, "↑↓")).child("navigate")).child(div().flex().gap(px(4.)).child(kbd(t, "⏎")).child("open")).child(div().flex().gap(px(4.)).child(kbd(t, "⇥")).child("next tab")).child(div().flex_1())
@@ -279,7 +279,12 @@ impl Workspace {
             for (v, l) in $opts { let on = cur == v; let v2 = v.clone(); d = d.child(div().id(SharedString::from(format!("{}-{}", $id, l))).h(px(26.)).px(px(12.)).flex().items_center().rounded(px(7.)).text_size(px(13.)).font_weight(FontWeight::MEDIUM).when(on, |d| d.bg(t.island).text_color(t.tx).shadow_sm()).when(!on, |d| d.text_color(t.mu)).child(l)
                 .on_click(cx.listener(move |w, _, _, cx| { let f: &dyn Fn(&mut Workspace, _) = &$set; f(w, v2.clone()); w.persist(); cx.notify(); }))); }
             d }}; }
-        let row = |label: &str, hint: &str, ctl: AnyElement| div().min_h(px(40.)).flex().flex_wrap().items_center().gap_x(px(14.)).gap_y(px(6.)).border_b_1().border_color(t.bd).py(px(4.)).child(div().flex_1().min_w(px(220.)).flex().flex_col().child(label.to_string()).when(!hint.is_empty(), |d| d.child(div().text_size(px(12.5)).text_color(t.fa).child(hint.to_string())))).child(div().relative().child(probe(format!("set-ctl:{label}"))).flex_none().max_w_full().child(ctl));
+        // the name and the control on one line, the hint under them across the whole row: a full-width hint is measured
+        // at its real width, so a long one gets all the lines it needs (beside the control it was measured too wide
+        // and a two-line hint ran into the next setting)
+        let row = |label: &str, hint: &str, ctl: AnyElement| div().flex().flex_col().gap(px(3.)).border_b_1().border_color(t.bd).py(px(8.))
+            .child(div().min_h(px(30.)).flex().items_center().gap(px(14.)).child(div().flex_1().min_w_0().child(label.to_string())).child(div().relative().child(probe(format!("set-ctl:{label}"))).flex_none().max_w_full().child(ctl)))
+            .when(!hint.is_empty(), |d| d.child(div().relative().child(probe(format!("set-hint:{label}"))).text_size(px(12.5)).text_color(t.fa).child(hint.to_string())));
         let h3 = |x: &str| div().mt(px(22.)).mb(px(8.)).text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(t.fa).child(x.to_uppercase());
         let onoff = [(true, "On"), (false, "Off")];
         div().w(fit_w(760.)).max_h(ov_max(640.)).bg(t.modal).border_1().border_color(t.bd2).rounded(px(16.)).shadow_lg().flex().flex_col().overflow_hidden()
@@ -401,7 +406,7 @@ impl Workspace {
             .child(div().id("run-list").flex_1().min_h(px(60.)).overflow_y_scroll().p(px(8.)).flex().flex_col().gap(px(2.))
                 .when(data.is_none(), |d| d.child(div().p(px(14.)).text_color(t.mu).child("Looking at the project…")))
                 .when(data.is_some() && shown.is_empty(), |d| d.child(div().p(px(14.)).text_color(t.mu).child(if all_n > 0 { "No matching tasks" } else { "No package.json scripts or Capacitor project found here" })))
-                .children(rows))
+                .child(div().flex_none().flex().flex_col().gap(px(2.)).children(rows)))
             .when(!miss.is_empty(), |d| d.child(div().px(px(14.)).py(px(8.)).border_t_1().border_color(t.bd).text_size(px(13.)).text_color(t.amber).children(miss.iter().map(|(n, f)| div().child(format!("{n} not found. {f}"))))))
             .child(div().flex().items_center().gap(px(16.)).px(px(14.)).py(px(8.)).border_t_1().border_color(t.bd).text_size(px(12.5)).text_color(t.mu)
                 .child(div().flex().gap(px(4.)).child(kbd(t, "↑↓")).child("navigate")).child(div().flex().gap(px(4.)).child(kbd(t, "⏎")).child("run")).child(div().flex_1())

@@ -75,7 +75,14 @@ impl Workspace {
     pub fn screen_view(&mut self, t: &Theme, p: &Project, s: &Session, sc: &str, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let sid = s.id.clone();
         let data = self.panes_ui.get(&sid).and_then(|u| u.screen_data.clone());
-        let row = |k: String, v: String| div().min_h(px(40.)).flex().items_center().gap(px(14.)).border_b_1().border_color(t.bd).child(div().flex_1().child(k)).child(div().text_color(t.mu).child(v));
+        // name and value on one line; a long value goes under the name, across the row, so it wraps instead of
+        // being cut off or running into the next row (text beside a sibling is measured too wide to wrap safely)
+        let row = |k: String, v: String| {
+            let long = k.chars().count() + v.chars().count() > 56;
+            let d = div().relative().child(probe(format!("scr-row:{k}"))).min_h(px(40.)).border_b_1().border_color(t.bd).py(px(6.));
+            if long { d.flex().flex_col().gap(px(2.)).child(div().child(k.clone())).child(div().relative().child(probe(format!("scr-val:{k}"))).text_color(t.mu).child(v)) }
+            else { d.flex().items_center().gap(px(14.)).child(div().flex_1().min_w_0().child(k)).child(div().flex_none().text_color(t.mu).child(v)) }
+        };
         let bar = |f: f64, label: String, sub: String| div().flex().flex_col().gap(px(4.)).child(div().flex().justify_between().text_size(px(13.)).child(label).child(div().text_color(t.mu).child(format!("{}%{}", (f * 100.).round(), if sub.is_empty() { String::new() } else { format!(" · {sub}") }))))
             .child(div().h(px(8.)).rounded(px(4.)).bg(t.chip).child(div().h_full().rounded(px(4.)).w(gpui_kit::relative(f.min(1.) as f32)).bg(if f > 0.85 { t.red } else if f > 0.6 { t.amber } else { t.green })));
         let small = |x: String| div().text_size(px(12.5)).text_color(t.mu).child(x);
@@ -288,7 +295,9 @@ impl Workspace {
         div().absolute().occlude().top(px(34.)).left(px(8.)).right(px(8.)).bottom(px(8.)).bg(t.island).border_1().border_color(t.bd).rounded(px(12.)).shadow_lg().flex().flex_col().overflow_hidden()
             .child(div().flex().items_center().px(px(12.)).py(px(8.)).border_b_1().border_color(t.bd).child(div().font_weight(FontWeight::BOLD).child(title(sc))).child(div().flex_1())
                 .child(iconbtn(t).id("scr-x").hover(|s| s.bg(t.hover)).child(icon("x", 14., t.mu)).on_click(cx.listener(move |w, _, _, cx| w.close_screen(&s9, cx)))))
-            .child(div().id("scr-body").flex_1().min_h_0().overflow_y_scroll().px(px(12.)).py(px(10.)).flex().flex_col().gap(px(8.)).text_size(px(13.5)).children(body))
+            // the rows sit in a box that never shrinks: in a scrolling column, rows with a minimum height were squeezed
+            // to it when the screen was full, and a two-line row ran into the next one
+            .child(div().id("scr-body").flex_1().min_h_0().overflow_y_scroll().px(px(12.)).py(px(10.)).flex().flex_col().text_size(px(13.5)).child(div().flex_none().flex().flex_col().gap(px(8.)).children(body)))
             .into_any_element()
     }
     fn mcp_act(&mut self, sid: &str, sub: &str, extra: Value, cx: &mut Context<Self>) {
@@ -318,7 +327,7 @@ impl Workspace {
         div().absolute().occlude().top(px(34.)).left(px(8.)).right(px(8.)).bottom(px(8.)).bg(t.island).border_1().border_color(t.bd).rounded(px(12.)).shadow_lg().flex().flex_col().overflow_hidden()
             .child(div().flex().items_center().px(px(12.)).py(px(8.)).border_b_1().border_color(t.bd).child(div().font_weight(FontWeight::BOLD).child(if which == "model" { "Model & effort" } else { "Effort" })).child(div().flex_1())
                 .child(iconbtn(t).id("pk-x").hover(|s| s.bg(t.hover)).child(icon("x", 14., t.mu)).on_click(cx.listener(move |w, _, _, cx| w.close_screen(&s9, cx)))))
-            .child(div().id("pk-body").flex_1().min_h_0().overflow_y_scroll().p(px(8.)).flex().flex_col().gap(px(4.)).children(body))
+            .child(div().id("pk-body").flex_1().min_h_0().overflow_y_scroll().p(px(8.)).flex().flex_col().child(div().flex_none().flex().flex_col().gap(px(4.)).children(body)))
             .into_any_element()
     }
 }
