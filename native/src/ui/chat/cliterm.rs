@@ -99,8 +99,13 @@ pub fn mouse_and_paste<E: gpui_kit::InteractiveElement + gpui_kit::StatefulInter
     el.on_scroll_wheel(cx.listener(move |w, e: &gpui_kit::ScrollWheelEvent, window, cx| {
             let lines = match e.delta { gpui_kit::ScrollDelta::Lines(p) => p.y * 3., gpui_kit::ScrollDelta::Pixels(p) => f32::from(p.y) / (LINE_H * crate::ui::kit::zoom()) };
             let whole = w.term_surface(&k1).map(|s| scroll_steps(&mut s.scroll_acc, lines)).unwrap_or(lines as i64);
-            if whole != 0 { if let Some(p) = w.term_parser(&k1) { let cur = p.screen().scrollback() as i64; p.set_scrollback((cur + whole).max(0) as usize); } }
-            let _ = window; cx.notify(); }))
+            if whole != 0 {
+                // a program that asked for the mouse (Claude Code's full-screen view) scrolls itself, like in iTerm
+                let at = w.term_surface(&k1).and_then(|s| cell_at(s, e.position, window)).unwrap_or((0, 0));
+                let to_app = w.term_parser(&k1).and_then(|p| wheel_bytes(p.screen(), whole, at));
+                match to_app { Some(b) => w.term_send(&k1, &b), None => if let Some(p) = w.term_parser(&k1) { let cur = p.screen().scrollback() as i64; p.set_scrollback((cur + whole).max(0) as usize); } }
+            }
+            cx.notify(); }))
         .on_mouse_down(gpui_kit::MouseButton::Left, cx.listener(move |w, e: &gpui_kit::MouseDownEvent, window, cx| { let at = w.term_surface(&k2).and_then(|s| cell_at(s, e.position, window)); if let (Some(s), Some(c)) = (w.term_surface(&k2), at) { s.sel = Some((c, c)); s.selecting = true; } cx.notify(); }))
         .on_mouse_move(cx.listener(move |w, e: &gpui_kit::MouseMoveEvent, window, cx| { if e.pressed_button != Some(gpui_kit::MouseButton::Left) { return } let at = w.term_surface(&k3).filter(|s| s.selecting).and_then(|s| cell_at(s, e.position, window)); if let (Some(s), Some(c)) = (w.term_surface(&k3), at) { if let Some(sel) = s.sel.as_mut() { sel.1 = c; } cx.notify(); } }))
         .on_mouse_up(gpui_kit::MouseButton::Left, cx.listener(move |w, _, _, cx| {
@@ -108,6 +113,25 @@ pub fn mouse_and_paste<E: gpui_kit::InteractiveElement + gpui_kit::StatefulInter
             let text = { let Some(s) = w.term_surface(&k4) else { return }; s.selecting = false; match s.sel { Some((a, b)) if a != b => Some((a, b)), _ => { s.sel = None; None } } };
             if let (Some(sel), true) = (text, copy) { if let Some(p) = w.term_parser(&k4) { let t = selected_text(p, sel); if !t.trim().is_empty() { cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(t)); w.flash("Copied", cx); } } }
             cx.notify(); }))
+}
+
+/// What a wheel step of `lines` (positive: back in time) at cell `at` (row, column) sends to the program, when it
+/// wants it: mouse wheel reports if it turned the mouse on, arrow keys on an alternate screen without the mouse
+/// (as xterm does), and nothing for a plain shell, whose scrollback the view moves instead.
+pub fn wheel_bytes(sc: &vt100::Screen, lines: i64, at: (u16, u16)) -> Option<String> {
+    if lines == 0 { return None }
+    let up = lines > 0; let n = lines.unsigned_abs().min(50) as usize;
+    let (row, col) = (at.0 as u32 + 1, at.1 as u32 + 1);
+    if sc.mouse_protocol_mode() != vt100::MouseProtocolMode::None {
+        let b = if up { 64 } else { 65 };
+        let one = match sc.mouse_protocol_encoding() {
+            vt100::MouseProtocolEncoding::Sgr => format!("\x1b[<{b};{col};{row}M"),
+            _ => { let c = |v: u32| char::from_u32(32 + v.min(223)).unwrap_or(' '); format!("\x1b[M{}{}{}", c(b), c(col), c(row)) }
+        };
+        return Some(one.repeat(n))
+    }
+    if sc.alternate_screen() { return Some((if up { "\x1b[A" } else { "\x1b[B" }).repeat(n)) }
+    None
 }
 
 /// Whole lines to scroll for a wheel or trackpad step of `lines` (fractions are kept in `acc` for the next step;
@@ -158,6 +182,13 @@ impl Workspace {
     pub fn term_surface(&mut self, key: &str) -> Option<&mut TermSurface> {
         match key.strip_prefix("cli:") { Some(sid) => self.cli_surfaces.get_mut(sid), None => self.terms.iter_mut().find(|t| t.id == key).map(|t| &mut t.surf) }
     }
+    /// Bytes to the program in a terminal surface.
+    pub fn term_send(&mut self, key: &str, b: &str) {
+        match key.strip_prefix("cli:") {
+            Some(sid) => { let _ = self.engines.keys(sid, b); }
+            None => if let Some(p) = self.terms.iter_mut().find(|t| t.id == key).and_then(|x| x.pty.as_mut()) { let _ = p.writer.write_all(b.as_bytes()); let _ = p.writer.flush(); }
+        }
+    }
     pub fn term_parser(&mut self, key: &str) -> Option<&mut vt100::Parser> {
         match key.strip_prefix("cli:") { Some(sid) => self.chat.screens.get_mut(sid), None => self.terms.iter_mut().find(|t| t.id == key).map(|t| &mut t.surf.parser) }
     }
@@ -180,6 +211,28 @@ impl Workspace {
 
 #[cfg(test)]
 mod tests {
+    use super::wheel_bytes;
+    #[test]
+    fn the_wheel_goes_to_claude_codes_full_screen_view() {
+        // what Claude Code 2.1.340 sends when it resumes a session: alternate screen, mouse tracking, SGR reports
+        let mut p = vt100::Parser::new(20, 80, 1000);
+        p.process(b"\x1b[?1049h\x1b[?1000h\x1b[?1002h\x1b[?1003h\x1b[?1006h");
+        assert_eq!(wheel_bytes(p.screen(), 2, (4, 9)).as_deref(), Some("\x1b[<64;10;5M\x1b[<64;10;5M"), "two wheel-up reports at the pointer");
+        assert_eq!(wheel_bytes(p.screen(), -1, (0, 0)).as_deref(), Some("\x1b[<65;1;1M"), "wheel down");
+        assert_eq!(wheel_bytes(p.screen(), 0, (0, 0)), None);
+        // the older encoding
+        let mut p = vt100::Parser::new(20, 80, 1000); p.process(b"\x1b[?1000h");
+        assert_eq!(wheel_bytes(p.screen(), 1, (1, 2)).as_deref(), Some("\x1b[M`#\""));
+        // a full-screen program without the mouse (less, man): arrow keys
+        let mut p = vt100::Parser::new(20, 80, 1000); p.process(b"\x1b[?1049h");
+        assert_eq!(wheel_bytes(p.screen(), -2, (0, 0)).as_deref(), Some("\x1b[B\x1b[B"));
+        // a plain shell: the view's own scrollback moves
+        let p = vt100::Parser::new(20, 80, 1000);
+        assert_eq!(wheel_bytes(p.screen(), 3, (0, 0)), None);
+        // and when Claude Code leaves full screen, the wheel scrolls back again
+        let mut p = vt100::Parser::new(20, 80, 1000); p.process(b"\x1b[?1049h\x1b[?1000h\x1b[?1006h\x1b[?1000l\x1b[?1049l");
+        assert_eq!(wheel_bytes(p.screen(), 3, (0, 0)), None);
+    }
     #[test]
     fn a_selection_copies_the_text_across_lines_and_scrollback_moves_the_view() {
         let mut p = vt100::Parser::new(4, 20, 100);
