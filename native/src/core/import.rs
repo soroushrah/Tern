@@ -19,7 +19,9 @@ fn storage_files() -> Vec<PathBuf> {
 /// The web build's localStorage items (key → JSON text).
 pub fn read_web_storage() -> Option<std::collections::HashMap<String, String>> {
     let src = storage_files().into_iter().next()?;
-    let tmp = std::env::temp_dir().join(format!("tern-import-{}", std::process::id()));
+    // a copy of its own: two reads at once (two tests, or two windows) must not share or delete each other's copy
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let tmp = std::env::temp_dir().join(format!("tern-import-{}-{}", std::process::id(), N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
     let _ = std::fs::create_dir_all(&tmp);
     for ext in ["", "-wal", "-shm"] { let f = PathBuf::from(format!("{}{ext}", src.display())); if f.exists() { let _ = std::fs::copy(&f, tmp.join(format!("localstorage.sqlite3{ext}"))); } }
     let o = std::process::Command::new("/usr/bin/sqlite3").arg(tmp.join("localstorage.sqlite3")).arg("select key || char(9) || hex(value) from ItemTable").output().ok()?;

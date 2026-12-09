@@ -122,6 +122,13 @@ impl Workspace {
                 if let Some(s) = snapshot { cx.background_executor().spawn(async move { store::save(&s) }).await; }
             }
         }).detach();
+        // developer aid: TERN_OPEN_SCREEN=usage opens that chat screen in the active session (screenshots, checks)
+        if let Ok(sc) = std::env::var("TERN_OPEN_SCREEN") {
+            cx.spawn(async move |w, cx| {
+                cx.background_executor().timer(std::time::Duration::from_secs(2)).await;
+                let _ = w.update(cx, |w, cx| { if let Some(sid) = w.project().and_then(|p| p.active_session.clone()) { w.show_claude = true; w.open_screen(&sid, &sc, cx); } });
+            }).detach();
+        }
         // test hook: TERN_AUTOSEND="first message;;second message" sends each into the active session after the previous turn ended
         if let Ok(script) = std::env::var("TERN_AUTOSEND") {
             cx.spawn(async move |w, cx| {
@@ -159,7 +166,8 @@ impl Workspace {
         if let Some(kept) = store::BROKEN_STATE.lock().unwrap().take() { w.flash(&format!("Your saved sessions could not be read. The file was kept: {kept}"), cx); }
         cx.set_global(WsHandle(cx.weak_entity()));
         // ⌘Q / Quit Tern: write the sessions and layout before the process ends
-        cx.on_app_quit(|w: &mut Workspace, cx| { if w.saved.settings.auto_save { w.flush_saves(cx); } store::save(&crate::ui::chat::logic::slim_saved(&w.saved)); async {} }).detach();
+        cx.on_app_quit(|w: &mut Workspace, cx| { crate::core::update::cancel(); // never leave a download running behind
+ if w.saved.settings.auto_save { w.flush_saves(cx); } store::save(&crate::ui::chat::logic::slim_saved(&w.saved)); async {} }).detach();
         w
     }
     /// After a mouse-up: if text is selected in the editor, a terminal or a reply, offer Ask Claude next to it.

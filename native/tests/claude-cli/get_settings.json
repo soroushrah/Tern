@@ -1,0 +1,16 @@
+{
+  "applied": {
+    "model": "text",
+    "effort": "text",
+    "advisor": null,
+    "ultracode": false,
+    "ultracodeRequested": false,
+    "ultracodeAvailable": true,
+    "ultrathinkAvailable": false,
+    "outsideFileToolReadsBlocked": false,
+    "outsideFileToolWritesBlocked": false,
+    "outsideBlocksCountLaunchFoldersOnly": false,
+    "launchEnvLeftOwnFilesInPlace": true,
+    "apiProvider": "text"
+  }
+}

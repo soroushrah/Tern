@@ -138,7 +138,9 @@ pub fn main(update: bool) -> i32 {
             Ok(v) => {
                 let missing: Vec<&String> = c.fields.iter().filter(|p| !has_path(v, p)).collect();
                 if missing.is_empty() { println!("  ✓ /{} ({sub})", c.name); } else { problems.push(format!("/{}: Claude Code's {sub} answer has no {}", c.name, missing.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", "))); }
-                let mut v = shape(v, &c.fields); scrub(&mut v);
+                // one recording per request, with what every screen reading it needs (/context, /autocompact and /skill-doctor share one)
+                let all: Vec<String> = m.commands.iter().filter(|x| x.control() == Some(sub)).flat_map(|x| x.fields.clone()).collect();
+                let mut v = shape(v, &all); scrub(&mut v);
                 let _ = std::fs::write(rec.join(format!("{sub}.json")), serde_json::to_string_pretty(&v).unwrap_or_default() + "\n");
             }
             Err(e) => problems.push(format!("/{}: {sub} failed: {e}", c.name)),

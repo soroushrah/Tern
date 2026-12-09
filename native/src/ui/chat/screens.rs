@@ -23,7 +23,9 @@ fn via_claude(_s: &str) -> bool { false }
 
 fn title(s: &str) -> &'static str {
     match s { "config" => "Claude settings", "permissions" => "Permissions", "hooks" => "Hooks", "doctor" => "Health check", "account" => "Account", "style" => "Output style", "theme" => "Appearance", "side" => "Side question", "workspace" => "Changes", "ultra" => "Ultrareview", "remote" => "Remote Control", "chrome" => "Claude in Chrome", "mcp" => "MCP servers", "agents" => "Agents", "skills" => "Skills", "plugins" => "Plugins", "usage" => "Usage", "context" => "Context", "cost" => "Cost", "status" => "Status", "memory" => "Memory", "help" => "Commands",
-        "rewind" => "Rewind", "ide" => "IDE", "resume" => "Resume a conversation", "rename" => "Rename session", "folder" => "Working folder", "task" => "Background task", "adddir" => "Extra folders", _ => "Claude" }
+        "rewind" => "Rewind", "ide" => "IDE", "resume" => "Resume a conversation", "rename" => "Rename session", "folder" => "Working folder", "task" => "Background task", "adddir" => "Extra folders",
+        "fast" => "Fast mode", "advisor" => "Advisor", "autocompact" => "Auto-compact", "listagents" => "Agents", "skilldoctor" => "Skills and context",
+        "goal" => "Goal", "insights" => "Insights", "recap" => "Recap", _ => "Claude" }
 }
 
 impl Workspace {
@@ -41,9 +43,21 @@ impl Workspace {
             "workspace" => ("get_workspace_diff", json!({})), "chrome" => ("get_chrome_browsers", json!({})), "skills" => ("get_skills_dialog", json!({})),
             "task" => { let id = self.panes_ui.get(sid).and_then(|u| u.task.clone()).unwrap_or_default(); ("get_task_output", json!({ "task_id": id })) }
             "resume" => { let h = crate::core::files::history(&self.cwd_for(sid)); if let Some(u) = self.panes_ui.get_mut(sid) { u.screen_data = Some(Ok(serde_json::to_value(&h).unwrap_or_default())); } return }
+            // the command screens (claude-commands.toml): what Claude Code reports about them
+            "fast" | "listagents" => ("initialize", json!({})),
+            "advisor" => ("get_settings", json!({})),
+            "autocompact" | "skilldoctor" => ("get_context_usage", json!({})),
+            "goal" | "insights" | "recap" => { if let Some(u) = self.panes_ui.get_mut(sid) { u.screen_data = Some(Ok(Value::Null)); } return }
             _ => return };
         let rx = self.ctl(sid, sub, extra); let sid = sid.to_string();
         cx.spawn(async move |w, cx| { let r = rx.await.unwrap_or(Err("cancelled".into())); let _ = w.update(cx, |w, cx| { if let Some(u) = w.panes_ui.get_mut(&sid) { u.screen_data = Some(r); } cx.notify(); }); }).detach();
+    }
+    /// Fast mode: the CLI engine takes `/fast on|off` like typed; a stream session sets it for itself
+    /// (Claude Code refuses `/fast` there, "not available in the Agent SDK", but takes the session setting).
+    pub fn set_fast(&mut self, sid: &str, on: bool, cx: &mut Context<Self>) {
+        if self.sess(sid).is_some_and(|s| s.engine.as_deref() == Some("cli")) { self.close_screen(sid, cx); self.send(format!("/fast {}", if on { "on" } else { "off" }), Some(sid.to_string()), vec![], cx); return }
+        let rx = self.ctl(sid, "apply_flag_settings", json!({ "settings": { "fastMode": on } })); let s2 = sid.to_string();
+        cx.spawn(async move |w, cx| { let r = rx.await.unwrap_or(Err("cancelled".into())); let _ = w.update(cx, |w, cx| { match r { Ok(_) => { w.flash(if on { "Fast mode is on for this session" } else { "Fast mode is off" }, cx); w.load_screen(&s2, cx); } Err(e) => w.flash(&format!("Fast mode: {e}"), cx) } }); }).detach();
     }
     pub fn load_screen_models(&mut self, sid: &str, cx: &mut Context<Self>) {
         if let Some(u) = self.panes_ui.get_mut(sid) { u.screen_data = None; }
@@ -78,6 +92,26 @@ impl Workspace {
                 if !d["rate_limits"].is_object() { body.push(small("Plan limits are not available for this account.".into()).into_any_element()); }
                 let cost = if s.engine.as_deref() == Some("cli") { s.convo.cost } else { d["session"]["total_cost_usd"].as_f64().unwrap_or(s.convo.cost) };
                 body.push(row("This session".into(), fmt_cost(cost)).into_any_element());
+                // usage credits (/usage-credits): dollars on top of the plan's limits, per window
+                let money = |v: &Value| v.as_f64().map(|x| format!("${x:.2}"));
+                for (k, l) in [("five_hour", "5-hour window"), ("seven_day", "Weekly window")] {
+                    let r = &d["rate_limits"][k];
+                    if let (Some(used), Some(limit)) = (money(&r["used_dollars"]), money(&r["limit_dollars"])) { body.push(row(format!("Usage credits · {l}"), format!("{used} of {limit}{}", money(&r["remaining_dollars"]).map(|x| format!(" · {x} left")).unwrap_or_default())).into_any_element()); }
+                    if let Some(why) = r["locked_reason"].as_str() { body.push(div().text_size(px(12.5)).text_color(t.red).child(format!("{l}: {why}")).into_any_element()); }
+                }
+                let recs = d["behaviors"]["day"]["recommendations"].as_array().cloned().unwrap_or_default();
+                if !recs.is_empty() {
+                    body.push(div().text_size(px(12.5)).font_weight(FontWeight::BOLD).mt(px(8.)).child("What is using your limits").into_any_element());
+                    // the title and share on one line, the detail (often long) wrapping under it
+                    for r in recs.iter().take(4) {
+                        body.push(div().flex().flex_col().gap(px(2.)).py(px(6.)).border_b_1().border_color(t.bd)
+                            .child(div().flex().gap(px(12.)).child(div().flex_1().min_w_0().child(r["title"].as_str().unwrap_or("").to_string())).child(div().flex_none().text_color(t.mu).child(r["pct"].as_u64().map(|p| format!("{p}%")).unwrap_or_default())))
+                            .when_some(r["detail"].as_str().filter(|d| !d.is_empty()), |d, x| d.child(small(x.to_string())))
+                            .into_any_element());
+                    }
+                }
+                let s1 = sid.clone();
+                body.push(div().flex().child(chip(t).id("usage-credits").relative().child(probe("usage-credits")).mt(px(8.)).child("Usage credits…").on_click(cx.listener(move |w, _, _, cx| { w.close_screen(&s1, cx); w.send("/usage-credits".into(), Some(s1.clone()), vec![], cx); }))).into_any_element());
             } d => body.extend(loading(d)) },
             "context" => if s.engine.as_deref() == Some("cli") {
                 match s.convo.ctx.zip(s.convo.window) { Some((u, w)) if w > 0 => {
@@ -144,12 +178,12 @@ impl Workspace {
                         .child(div().flex_none().text_size(px(13.)).text_color(t.fa).child(ago))
                         .on_click(cx.listener(move |w, _, _, cx| { let cwd = w.cwd_for(&s1); let lines = crate::core::files::transcript(&cwd, &id2); let msgs = crate::core::claude::msgs_from_transcript(&lines, &cwd); w.close_screen(&s1, cx); w.resume_session(&id2, &t2, msgs, &cwd, cx); })).into_any_element()); }
             } d => body.extend(loading(d)) },
-            "rename" | "adddir" => {
+            "rename" | "adddir" | "goal" => {
                 if self.panes_ui.get(&sid).is_some_and(|u| u.screen_input.is_none()) {
                     let init = if sc == "rename" { s.title.clone() } else { String::new() };
-                    let inp = cx.new(|cx| { let mut st = InputState::new(window, cx).placeholder(if sc == "rename" { "Session name" } else { "/path/to/another/folder" }); st.set_value(init, window, cx); st });
+                    let inp = cx.new(|cx| { let mut st = InputState::new(window, cx).placeholder(match sc { "rename" => "Session name", "goal" => "Done when… (e.g. all tests pass and the README shows the new API)", _ => "/path/to/another/folder" }); st.set_value(init, window, cx); st });
                     let (s1, kind) = (sid.clone(), sc.to_string());
-                    let sub = cx.subscribe(&inp, move |w: &mut Workspace, st, ev: &InputEvent, cx| { if let InputEvent::PressEnter { .. } = ev { let v = st.read(cx).value().to_string(); if kind == "rename" { w.rename_session(&s1, &v); } else if !v.trim().is_empty() { w.add_dir(&s1, v.trim(), cx); } w.close_screen(&s1, cx); } });
+                    let sub = cx.subscribe(&inp, move |w: &mut Workspace, st, ev: &InputEvent, cx| { if let InputEvent::PressEnter { .. } = ev { let v = st.read(cx).value().to_string(); if kind == "rename" { w.rename_session(&s1, &v); } else if kind == "goal" { if !v.trim().is_empty() { w.send(format!("/goal {}", v.trim()), Some(s1.clone()), vec![], cx); } } else if !v.trim().is_empty() { w.add_dir(&s1, v.trim(), cx); } w.close_screen(&s1, cx); } });
                     inp.update(cx, |st, cx| st.focus(window, cx));
                     if let Some(u) = self.panes_ui.get_mut(&sid) { u.screen_input = Some(inp); u._subs.push(sub); }
                 }
@@ -172,6 +206,71 @@ impl Workspace {
                 if alive { body.push(chip(t).id("task-stop").text_color(t.red).child("Stop").on_click(cx.listener(move |w, _, _, cx| w.stop_task(&s1, &id, cx))).into_any_element()); }
                 body.push(div().font_family(MONO).text_size(px(12.5)).text_color(t.mu).child(if out.is_empty() { if alive { "Waiting for output…".to_string() } else { "(no output)".into() } } else { out }).into_any_element());
                 if alive { let s2 = sid.clone(); cx.spawn(async move |w, cx| { cx.background_executor().timer(std::time::Duration::from_secs(2)).await; let _ = w.update(cx, |w, cx| { if w.panes_ui.get(&s2).is_some_and(|u| u.screen.as_deref() == Some("task")) { w.load_screen(&s2, cx); } }); }).detach(); }
+            }
+            "fast" => {
+                let cli = s.engine.as_deref() == Some("cli");
+                body.push(small("Faster answers from Opus, at a higher price per token. It applies to this session.".into()).into_any_element());
+                let state = match &data { Some(Ok(d)) if !cli => d["fast_mode_state"].as_str().map(String::from), _ => None };
+                if let Some(st) = &state { body.push(row("Fast mode".into(), match st.as_str() { "on" => "On".into(), "off" => "Off".into(), x => x.replace('_', " ") }).into_any_element()); }
+                if let Some(Ok(d)) = &data { if let Some(r) = d["fast_mode_disabled_reason"].as_str().filter(|r| *r != "sdk_opt_in_required") { body.push(small(format!("Not available: {}", r.replace('_', " "))).into_any_element()); } }
+                let on = state.as_deref() == Some("on");
+                let mut opts = div().flex().flex_wrap().gap(px(8.)).mt(px(4.));
+                for (id, label, want) in [("fast-on", "Turn on", true), ("fast-off", "Turn off", false)] {
+                    let s1 = sid.clone();
+                    opts = opts.child((if want != on || state.is_none() { primary(t) } else { chip(t) }).id(id).relative().child(probe(id)).child(label).on_click(cx.listener(move |w, _, _, cx| w.set_fast(&s1, want, cx))));
+                }
+                body.push(opts.into_any_element());
+            }
+            "advisor" => {
+                body.push(small("Claude can ask a stronger model for advice at key moments. The advisor only steps in when it is stronger than the model you chat with.".into()).into_any_element());
+                let cur = match &data { Some(Ok(d)) => Some(d["applied"]["advisor"].as_str().unwrap_or("off").to_lowercase()), _ => None };
+                if s.engine.as_deref() != Some("cli") { body.extend(loading(&data)); }
+                let mut opts = div().flex().flex_wrap().gap(px(8.)).mt(px(4.));
+                for (v, label) in [("off", "Off"), ("fable", "Fable"), ("opus", "Opus"), ("sonnet", "Sonnet")] {
+                    let (s1, id) = (sid.clone(), format!("adv-{v}"));
+                    let is = cur.as_deref().is_some_and(|c| c == v || c.contains(v));
+                    opts = opts.child((if is { primary(t) } else { chip(t) }).id(SharedString::from(id.clone())).relative().child(probe(id)).child(if is { format!("{label} · now") } else { label.to_string() })
+                        .on_click(cx.listener(move |w, _, _, cx| { w.close_screen(&s1, cx); w.send(format!("/advisor {v}"), Some(s1.clone()), vec![], cx); })));
+                }
+                body.push(opts.into_any_element());
+            }
+            "autocompact" => match &data { Some(Ok(d)) => {
+                let (thr, max) = (d["autoCompactThreshold"].as_f64().unwrap_or(0.), d["maxTokens"].as_f64().unwrap_or(0.));
+                if d["isAutoCompactEnabled"] == false { body.push(row("Auto-compact".into(), "Off".into()).into_any_element()); }
+                else if max > 0. { body.push(bar(thr / max, "Summarizes the conversation when the context reaches".into(), format!("{} of {}", fmt_k(thr as u64), fmt_k(max as u64))).into_any_element()); }
+                body.push(small(match d["autocompactSource"].as_str() { Some("model-default") => "This is the model's default.".into(), Some("settings") => "Set in your Claude Code settings.".into(), Some(x) => format!("Set by {x}."), None => String::new() }).into_any_element());
+                body.push(small("Earlier compaction keeps answers fast and cheap; later keeps more of the conversation word for word.".into()).into_any_element());
+                let mut opts = div().flex().flex_wrap().gap(px(8.)).mt(px(4.));
+                for (label, pct) in [("Default", 0u64), ("At 50%", 50), ("At 70%", 70), ("At 85%", 85)] {
+                    let (s1, id) = (sid.clone(), format!("ac-{pct}"));
+                    let arg = if pct == 0 { "auto".to_string() } else { (((max * pct as f64 / 100.) / 1000.).round() as u64 * 1000).to_string() };
+                    opts = opts.child(chip(t).id(SharedString::from(id.clone())).relative().child(probe(id)).child(label).on_click(cx.listener(move |w, _, _, cx| { w.close_screen(&s1, cx); w.send(format!("/autocompact {arg}"), Some(s1.clone()), vec![], cx); })));
+                }
+                body.push(opts.into_any_element());
+            } d => body.extend(loading(d)) },
+            "listagents" => match &data { Some(Ok(d)) => {
+                let list = d["agents"].as_array().cloned().unwrap_or_default();
+                if list.is_empty() { body.push(small("No agents reported by Claude Code.".into()).into_any_element()); }
+                for a in list { body.push(div().flex().flex_col().py(px(6.)).border_b_1().border_color(t.bd).child(div().font_weight(FontWeight::SEMIBOLD).child(a["name"].as_str().unwrap_or("").to_string())).child(small(a["description"].as_str().unwrap_or("").chars().take(220).collect())).into_any_element()); }
+                let s1 = sid.clone();
+                body.push(div().flex().child(chip(t).id("la-own").mt(px(8.)).child("Teammates and other sessions (Claude Code's /list-agents)").on_click(cx.listener(move |w, _, _, cx| { w.close_screen(&s1, cx); w.send("/list-agents".into(), Some(s1.clone()), vec![], cx); }))).into_any_element());
+            } d => body.extend(loading(d)) },
+            "skilldoctor" => match &data { Some(Ok(d)) => {
+                let sk = &d["skills"];
+                body.push(row("Skills in the context".into(), format!("{} · {} tokens", sk["includedSkills"].as_u64().unwrap_or(0), fmt_k(sk["tokens"].as_u64().unwrap_or(0)))).into_any_element());
+                let mut list = sk["skillFrontmatter"].as_array().cloned().unwrap_or_default();
+                list.sort_by_key(|x| std::cmp::Reverse(x["tokens"].as_u64().unwrap_or(0)));
+                body.push(small("The biggest first. Each skill's description is in every request, whether Claude uses the skill or not.".into()).into_any_element());
+                for x in list.iter().take(25) { body.push(row(x["name"].as_str().unwrap_or("").into(), format!("{} tokens · {}", x["tokens"].as_u64().unwrap_or(0), x["pluginName"].as_str().or(x["source"].as_str()).unwrap_or(""))).into_any_element()); }
+                let s1 = sid.clone();
+                body.push(div().flex().child(primary(t).id("sd-run").relative().child(probe("sd-run")).mt(px(8.)).child("Find the ones you don't use (Claude Code)").on_click(cx.listener(move |w, _, _, cx| { w.close_screen(&s1, cx); w.send("/skill-doctor".into(), Some(s1.clone()), vec![], cx); }))).into_any_element());
+            } d => body.extend(loading(d)) },
+            "insights" | "recap" => {
+                let (text, label, cmd) = if sc == "insights" { ("Claude reads your recent Claude Code sessions and writes a report: what you work on, what slows you down, and what to try. It takes a few minutes and uses tokens.", "Create the report", "/insights") }
+                    else { ("One line on where this session stands: what was done and what is next.", "Recap now", "/recap") };
+                body.push(small(text.into()).into_any_element());
+                let s1 = sid.clone();
+                body.push(div().flex().child(primary(t).id("cmd-run").relative().child(probe("cmd-run")).mt(px(6.)).child(label).on_click(cx.listener(move |w, _, _, cx| { w.close_screen(&s1, cx); w.send(cmd.into(), Some(s1.clone()), vec![], cx); }))).into_any_element());
             }
             _ => body.push(small("Opening…".into()).into_any_element()),
         } }

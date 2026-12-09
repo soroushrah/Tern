@@ -19,10 +19,11 @@ cp "installer/Tern-$V.dmg" "dist/Tern-$V.dmg"
 cp "dist/Tern-$V.dmg" dist/Tern.dmg; cp "dist/Tern-$V.pkg" dist/Tern.pkg
 SUM=$(shasum -a 256 "dist/Tern-$V.zip" | cut -d' ' -f1)
 NOTES=""; [ -n "$1" ] && [ -f "$1" ] && NOTES=$(cat "$1")
-python3 - "$V" "$BASE" "$SUM" "$NOTES" > dist/latest.json <<'PY'
+SIZE=$(stat -f %z "dist/Tern-$V.zip")
+python3 - "$V" "$BASE" "$SUM" "$NOTES" "$SIZE" > dist/latest.json <<'PY'
 import json, sys, datetime
-v, base, s, notes = sys.argv[1:5]
-print(json.dumps({"version": v, "notes": notes, "zip": f"{base}/Tern-{v}.zip", "sha256": s, "pkg": f"{base}/Tern-{v}.pkg",
+v, base, s, notes, size = sys.argv[1:6]
+print(json.dumps({"version": v, "notes": notes, "zip": f"{base}/Tern-{v}.zip", "sha256": s, "size": int(size), "pkg": f"{base}/Tern-{v}.pkg",
                   "date": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")}, indent=2))
 PY
 ls -lh dist

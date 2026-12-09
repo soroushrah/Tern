@@ -1,0 +1,13 @@
+{
+  "fast_mode_state": "text",
+  "agents": [
+    {
+      "name": "text",
+      "description": "text"
+    },
+    {
+      "name": "text",
+      "description": "text"
+    }
+  ]
+}
