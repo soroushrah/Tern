@@ -15,6 +15,8 @@ rm -rf dist; mkdir -p dist
 ditto -c -k --keepParent "$APP" "dist/Tern-$V.zip"
 cp "installer/Tern-$V.pkg" "dist/Tern-$V.pkg"
 cp "installer/Tern-$V.dmg" "dist/Tern-$V.dmg"
+# the same files under fixed names: releases/latest/download/Tern.dmg always serves the newest (the website links there)
+cp "dist/Tern-$V.dmg" dist/Tern.dmg; cp "dist/Tern-$V.pkg" dist/Tern.pkg
 SUM=$(shasum -a 256 "dist/Tern-$V.zip" | cut -d' ' -f1)
 NOTES=""; [ -n "$1" ] && [ -f "$1" ] && NOTES=$(cat "$1")
 python3 - "$V" "$BASE" "$SUM" "$NOTES" > dist/latest.json <<'PY'
