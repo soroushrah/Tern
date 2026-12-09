@@ -271,6 +271,14 @@ impl Workspace {
     pub fn theme(&self) -> Theme { if self.saved.settings.theme == "light" { Theme::light() } else { Theme::dark() } }
     pub fn project(&self) -> Option<&Project> { let id = self.saved.active_id.as_ref()?; self.saved.projects.iter().find(|p| &p.id == id) }
     pub fn persist(&mut self) { self.chat.dirty = true; }
+    /// Put file tab `from` where `to` is.
+    pub fn move_tab(&mut self, from: &str, to: &str, cx: &mut Context<Self>) {
+        let Some(p) = self.project_mut() else { return };
+        let (Some(i), Some(j)) = (p.tabs.iter().position(|x| x.path == from), p.tabs.iter().position(|x| x.path == to)) else { return };
+        if i == j { return }
+        let t = p.tabs.remove(i); p.tabs.insert(j, t);
+        self.persist(); cx.notify();
+    }
 
     fn title_bar(&self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let active = self.saved.active_id.clone();
@@ -368,7 +376,19 @@ impl Workspace {
     fn editor_area(&self, t: &Theme, p: &Project, cx: &mut Context<Self>) -> AnyElement {
         let tabs: Vec<String> = p.tabs.iter().map(|x| x.path.clone()).collect();
         let dirty_set: Vec<String> = tabs.iter().filter(|x| self.editors.is_dirty(x, cx)).cloned().collect();
-        let on = |d: gpui_kit::Stateful<gpui_kit::Div>, path: String| d.on_click(cx.listener(move |w, _, window, cx| w.open_file(&path, window, cx)));
+        let order = tabs.clone(); let tt = *t;
+        let on = |d: gpui_kit::Stateful<gpui_kit::Div>, path: String| {
+            let (p1, p2, p3, order) = (path.clone(), path.clone(), path.clone(), order.clone());
+            let title = path.rsplit('/').next().unwrap_or(&path).to_string();
+            d.on_click(cx.listener(move |w, _, window, cx| w.open_file(&p1, window, cx)))
+                // drag a file tab onto another to put it there
+                .on_drag(crate::ui::chat::TabDrag { kind: "file", id: p2, title }, move |d, _, _, cx| cx.new(|_| crate::ui::chat::DragGhost { title: d.title.clone(), t: tt }))
+                .drag_over::<crate::ui::chat::TabDrag>(move |st, d, _, _| {
+                    let (from, to) = (order.iter().position(|x| *x == d.id), order.iter().position(|x| *x == p3));
+                    match (d.kind, from, to) { ("file", Some(f), Some(t2)) if f != t2 => if f < t2 { st.border_r_2().border_color(tt.clay) } else { st.border_l_2().border_color(tt.clay) }, _ => st }
+                })
+                .on_drop(cx.listener(move |w, d: &crate::ui::chat::TabDrag, _, cx| { if d.kind == "file" { w.move_tab(&d.id, &path, cx); } }))
+        };
         let close = |d: gpui_kit::Stateful<gpui_kit::Div>, path: String| d.on_click(cx.listener(move |w, e: &gpui_kit::ClickEvent, _, cx| { cx.stop_propagation(); if e.modifiers().alt { w.close_other_tabs(&path, cx); } else { w.close_tab(&path, cx); } }));
         let mut a = island(t).flex_1()
             .child(editor::tabs_bar(t, &p.root, &tabs, p.active.as_deref(), &|x| dirty_set.iter().any(|d| d == x), &p.touched, &on, &close));

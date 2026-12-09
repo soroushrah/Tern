@@ -205,6 +205,14 @@ impl Workspace {
         for o in others { self.close_session(&o, cx); }
         self.set_session(keep, cx);
     }
+    /// Put session `from` where `to` is (its tab order).
+    pub fn move_session(&mut self, from: &str, to: &str, cx: &mut Context<Self>) {
+        let Some(q) = self.project_mut() else { return };
+        let (Some(i), Some(j)) = (q.sessions.iter().position(|x| x.id == from), q.sessions.iter().position(|x| x.id == to)) else { return };
+        if i == j { return }
+        let s = q.sessions.remove(i); q.sessions.insert(j, s);
+        self.chat.dirty = true; cx.notify();
+    }
     pub fn rename_session(&mut self, sid: &str, title: &str) { let t = title.trim(); if !t.is_empty() { if let Some(s) = self.sess_mut(sid) { s.title = t.chars().take(40).collect(); } } }
     pub fn set_color(&mut self, sid: &str, c: &str) { if let Some(s) = self.sess_mut(sid) { s.color = Some(c.to_string()); } }
     pub fn unqueue(&mut self, sid: &str, i: usize) { if let Some(s) = self.sess_mut(sid) { if i < s.queue.len() { s.queue.remove(i); } } }
