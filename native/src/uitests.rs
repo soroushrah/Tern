@@ -1050,6 +1050,20 @@ fn scrolling_up_past_a_long_message_does_not_jump(cx: &mut TestAppContext) {
     }
 }
 
+/// Installed from the disk image, Tern offers the `tern` command once: "Not now" closes the offer for good.
+#[gpui_kit::test]
+fn the_tern_command_is_offered_once(cx: &mut TestAppContext) {
+    assert!(crate::ui::update::offer_cli(false, false), "not asked, not there: offered");
+    assert!(!crate::ui::update::offer_cli(true, false), "answered before: not again");
+    assert!(!crate::ui::update::offer_cli(false, true), "the installer added it: nothing to offer");
+    let (h, ws) = open(cx, state(json!([{"kind":"user","text":"hi"}]), json!({})));
+    cx.update(|cx| ws.update(cx, |w, cx| { w.upd.cli_card = true; cx.notify(); }));
+    frame(cx, h);
+    assert!(crate::ui::kit::PROBES.with(|p| p.borrow().contains_key("cli-add")), "the offer shows with Add command");
+    click(cx, h, "cli-later");
+    assert!(cx.read(|cx| !ws.read(cx).upd.cli_card && ws.read(cx).saved.settings.cli_asked), "Not now closes it and remembers the answer");
+}
+
 /// The message box's toolbar is one wrapping row: an item moves to the next line only when it does not fit on the
 /// one before (never a group moved together, leaving an empty gap), and send ends the last line on the right.
 fn toolbar_lines(cx: &mut TestAppContext, chat_width: f32) -> (usize, gpui_kit::Pixels, Vec<(String, gpui_kit::Pixels)>) {
