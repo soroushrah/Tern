@@ -796,3 +796,76 @@ fn screen_rows_keep_their_height_when_the_screen_scrolls(cx: &mut TestAppContext
     let (row, val) = (get("scr-row:cwd"), get("scr-val:cwd"));
     assert!(val.origin.y + val.size.height <= row.origin.y + row.size.height + px(1.), "the long value stays inside its row: value {val:?} row {row:?}");
 }
+
+/// The CLI screen scrolls back with a trackpad: its small pixel steps add up (each used to round down to nothing).
+#[gpui_kit::test]
+fn the_cli_screen_scrolls_back_with_a_trackpad(cx: &mut TestAppContext) {
+    let (h, ws) = open(cx, state(json!([{"kind":"user","text":"hi"}]), json!({"engine": "cli"})));
+    frame(cx, h);
+    cx.update(|cx| ws.update(cx, |w, cx| {
+        let mut p = vt100::Parser::new(30, 100, 2000);
+        for i in 0..200 { p.process(format!("line {i}\r\n").as_bytes()); }
+        w.chat.screens.insert("s".into(), p);
+        w.show_cli_term("s", true, cx);
+    }));
+    crate::ui::kit::PROBES.with(|p| p.borrow_mut().clear()); frame(cx, h);
+    let at = { let b = crate::ui::kit::PROBES.with(|p| p.borrow().get("comp-s").copied()); b.map(|b| point(b.origin.x + px(100.), b.origin.y - px(200.))).unwrap_or(point(px(900.), px(400.))) };
+    let back = |cx: &mut TestAppContext| cx.read(|cx| ws.read(cx).chat.screens.get("s").map(|p| p.screen().scrollback()).unwrap_or(0));
+    assert_eq!(back(cx), 0);
+    for _ in 0..40 { wheel(cx, h, at, 4.); } // a trackpad: many steps of a few pixels
+    assert!(back(cx) >= 5, "the view scrolled back: {} lines", back(cx));
+    for _ in 0..80 { wheel(cx, h, at, -4.); }
+    assert_eq!(back(cx), 0, "and down again to the latest output");
+}
+
+/// The message box's toolbar is one line when there is room, and otherwise exactly two tidy lines: all the tools,
+/// then model … send. Never a chip alone on a line (it used to leave the terminal chip on a line of its own).
+fn toolbar_lines(cx: &mut TestAppContext, chat_width: f32) -> (usize, gpui_kit::Pixels, Vec<(String, gpui_kit::Pixels)>) {
+    let mut st = state(json!([{"kind":"user","text":"hi"}]), json!({"engine": "cli", "mode": "auto", "cost": 1131.72}));
+    let f = format!("{}/a.py", st["projects"][0]["root"].as_str().unwrap());
+    st["projects"][0]["name"] = json!("orca-blue-orig-facility-sme");
+    st["projects"][0]["tabs"] = json!([{"path": f.clone()}]); st["projects"][0]["active"] = json!(f); st["layout"]["claude"] = json!(chat_width); st["settings"]["uiZoom"] = json!(1.1);
+    let (h, ws) = open_sized(cx, st, 1440., 900.);
+    // everything the real toolbar shows: the context ring and the plan-usage meter too
+    cx.update(|cx| ws.update(cx, |w, cx| { w.chat.rate_five = Some(crate::core::claude::Window5 { used: 0.48, resets: 0 }); if let Some(s) = w.sess_mut("s") { s.convo.ctx = Some(480_000); s.convo.window = Some(1_000_000); } cx.notify(); }));
+    frame(cx, h); crate::ui::kit::PROBES.with(|p| p.borrow_mut().clear()); frame(cx, h); // the second frame uses the measured width
+    let mid = |k: &str| crate::ui::kit::PROBES.with(|p| p.borrow().get(&format!("{k}-s")).map(|b| b.origin.y + b.size.height / 2.)).unwrap_or_else(|| panic!("{k} not drawn"));
+    let drawn = |k: &str| crate::ui::kit::PROBES.with(|p| p.borrow().contains_key(&format!("{k}-s")));
+    let tools: Vec<&str> = ["folder", "more", "mic", "restart", "improve", "expand", "find", "mode", "engine", "cliscreen"].into_iter().filter(|k| drawn(k)).collect();
+    let ends = ["model", "effort", "meter", "send"];
+    let mut ys: Vec<(String, gpui_kit::Pixels)> = tools.iter().chain(ends.iter()).map(|k| (k.to_string(), mid(k))).collect();
+    assert!(tools.contains(&"mode") && tools.contains(&"engine"), "the mode and engine chips are always there: {tools:?}");
+    let close = |a: gpui_kit::Pixels, b: gpui_kit::Pixels| (f32::from(a) - f32::from(b)).abs() < 3.;
+    let mut lines: Vec<gpui_kit::Pixels> = vec![]; for (_, y) in &ys { if !lines.iter().any(|l| close(*l, *y)) { lines.push(*y); } }
+    let comp = crate::ui::kit::PROBES.with(|p| p.borrow().get("comp-s").copied()).unwrap().size.width;
+    ys.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap());
+    let tools_line = mid("folder"); for k in tools.iter().copied() { assert!(close(mid(k), tools_line), "{k} is on the tools' line (width {comp:?}): {ys:?}"); }
+    let end_line = mid("send"); for k in ends { assert!(close(mid(k), end_line), "{k} is with send (width {comp:?}): {ys:?}"); }
+    (lines.len(), comp, ys)
+}
+#[gpui_kit::test]
+fn the_toolbar_is_one_line_when_wide(cx: &mut TestAppContext) { let (n, w, ys) = toolbar_lines(cx, 1150.); assert_eq!(n, 1, "one line at {w:?}: {ys:?}"); }
+#[gpui_kit::test]
+fn the_toolbar_stays_one_line_at_a_medium_width(cx: &mut TestAppContext) { let (n, w, ys) = toolbar_lines(cx, 900.); assert_eq!(n, 1, "one line at {w:?}: {ys:?}"); }
+#[gpui_kit::test]
+fn the_toolbar_is_two_tidy_lines_when_narrow(cx: &mut TestAppContext) { let (n, w, ys) = toolbar_lines(cx, 560.); assert_eq!(n, 2, "two lines at {w:?}: {ys:?}"); }
+#[gpui_kit::test]
+fn the_toolbar_is_one_line_at_the_reported_width(cx: &mut TestAppContext) { let (n, w, ys) = toolbar_lines(cx, 1060.); assert_eq!(n, 1, "one line at {w:?} (the width from the bug report): {ys:?}"); }
+/// From the narrowest chat to a wide one, the toolbar is always one line or two tidy lines.
+#[gpui_kit::test]
+fn the_toolbar_is_tidy_at_every_width(cx: &mut TestAppContext) {
+    for w in (0..22).map(|i| 300. + 40. * i as f32) {
+        let (n, cw, ys) = toolbar_lines(cx, w);
+        assert!(n <= 2, "at most two lines at {cw:?}: {ys:?}");
+    }
+}
+
+/// In a tiny message box the less-used tools are in a ⋯ menu, and they still work from there.
+#[gpui_kit::test]
+fn the_tiny_toolbar_keeps_its_tools_in_a_menu(cx: &mut TestAppContext) {
+    let (n, cw, _) = toolbar_lines(cx, 300.);
+    assert_eq!(n, 2, "two lines at {cw:?}");
+    assert!(crate::ui::kit::PROBES.with(|p| p.borrow().contains_key("more-s") && !p.borrow().contains_key("mic-s")), "⋯ instead of the small tools");
+    click(cx, cx.windows()[0], "more-s");
+    assert!(crate::ui::kit::PROBES.with(|p| p.borrow().contains_key("more-restart-s") && p.borrow().contains_key("more-find-s")), "the menu lists them");
+}

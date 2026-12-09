@@ -84,7 +84,18 @@ pub struct PaneUi {
     pub placeholder: &'static str,
     pub screen_data: Option<Result<serde_json::Value, String>>,
     pub _subs: Vec<Subscription>,
+    /// the message box's width at the last frame (unzoomed points): the toolbar picks its layout from it
+    pub comp_w: Rc<std::cell::Cell<f32>>,
+    /// the ⋯ menu of a tiny message box is open
+    pub more_menu: bool,
 }
+
+/// How much the message box's toolbar has to save: Full (one line, all labels), Compact (✨ instead of "Improve",
+/// a shorter folder name, still one line), Narrow (two lines: the tools, then model … send; the folder is an icon),
+/// Tiny (two sessions side by side in a narrow panel: dictation, restart, Improve, expand and search go in a ⋯ menu).
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Fit { Full, Compact, Narrow, Tiny }
+pub fn toolbar_fit(width: f32) -> Fit { if width >= 1000. || width <= 0. { Fit::Full } else if width >= 600. { Fit::Compact } else if width >= 470. { Fit::Narrow } else { Fit::Tiny } }
 
 pub fn find_tool<'a>(l: &'a [Msg], id: &str) -> Option<&'a Tool> { for m in l { if let Msg::Tool(t) = m { if t.id == id { return Some(t) } if let Some(x) = find_tool(&t.kids, id) { return Some(x) } } } None }
 pub fn collect_agents(l: &[Msg]) -> Vec<Tool> { let mut out = vec![]; for m in l { if let Msg::Tool(t) = m { if t.agent.is_some() { out.push((**t).clone()); } out.extend(collect_agents(&t.kids)); } } out }
@@ -131,7 +142,7 @@ impl Workspace {
         self.panes_ui.insert(sid.to_string(), PaneUi { input, scroller, rows: Rc::new(vec![]), fps: vec![], ui_ver: 0, seen_ver: 0, pending_text: RefCell::new(None), open: HashMap::new(), expand_all: false, focus_mode: false,
             find: None, find_only: false, find_cur: 0, agent: None, task: None, sel: 0, dismissed: false, menu_key: String::new(), hist_idx: -1, hist_draft: String::new(), imgs: vec![], improving: false, undo_text: None,
             hide_changed: 0, show_done: false, screen: None, picker: None, ask: HashMap::new(), ask_inputs: HashMap::new(), plan_fb: HashMap::new(), chord_x: 0, vim_normal: false, vim_pending: false, files: None, folder_menu: false, status_line: String::new(), status_key: (u64::MAX, Status::Idle),
-            screen_input: None, admin: Default::default(), screen_data: None, placeholder: "Ask Claude…", _subs: vec![sub] });
+            screen_input: None, admin: Default::default(), screen_data: None, placeholder: "Ask Claude…", _subs: vec![sub], comp_w: Rc::new(std::cell::Cell::new(0.)), more_menu: false });
     }
     fn ui(&mut self, sid: &str) -> Option<&mut PaneUi> { self.panes_ui.get_mut(sid) }
     fn bump(&mut self, sid: &str) { if let Some(u) = self.ui(sid) { u.ui_ver += 1; } }
@@ -822,14 +833,21 @@ impl Workspace {
         let mode_full = mode.clone();
         let mode = s.pending_mode.as_ref().map(|m| format!("{} → {}", mode_chip(&s.mode), mode_chip(m))).unwrap_or(mode_chip(&s.mode).to_string());
         // the tools wrap among themselves; model … send are one group that, when the row is too narrow, moves to its own line on the right
+        let comp_w = self.panes_ui.get(&sid).map(|u| u.comp_w.clone()).unwrap_or_default();
+        let fit = toolbar_fit(comp_w.get());
+        let more_open = fit == Fit::Tiny && self.panes_ui.get(&sid).is_some_and(|u| u.more_menu);
         let left = div().flex().flex_wrap().items_center().gap(px(6.))
-            .child(chipb("folder").flex_shrink(1.).min_w(px(44.)).max_w(px(150.)).child(icon("folder", 13., t.mu)).child(div().overflow_hidden().whitespace_nowrap().text_ellipsis().child(folder)).on_click(on!(|w, s, _, cx| w.open_screen(s, "folder", cx))))
-            .child(chipb("mic").child("🎙").on_click(on!(|w, s, window, cx| w.toggle_voice(s, window, cx))))
-            .child(chipb("restart").child("↻").on_click(on!(|w, s, _, cx| w.restart_session(s, cx))))
+            .child(chipb("folder").flex_shrink(1.).min_w(px(44.)).max_w(px(match fit { Fit::Full => 150., Fit::Compact => 110., Fit::Narrow | Fit::Tiny => 44. })).child(icon("folder", 13., t.mu)).when(!matches!(fit, Fit::Narrow | Fit::Tiny), |d| d.child(div().overflow_hidden().whitespace_nowrap().text_ellipsis().child(folder.clone())))
+                .tooltip({ let f = folder.clone(); move |window, cx| gpui_component::tooltip::Tooltip::new(format!("Working folder: {f}")).build(window, cx) }).on_click(on!(|w, s, _, cx| w.open_screen(s, "folder", cx))))
+            .when(fit == Fit::Tiny, |d| d.child(chipb("more").when(more_open, |d| d.bg(t.sel_soft).text_color(t.tx)).child("⋯").tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Dictate, restart, improve, expand, search").build(window, cx))
+                .on_click(on!(|w, s, _, cx| { if let Some(u) = w.ui(s) { u.more_menu = !u.more_menu; } cx.notify(); }))))
+            .when(fit != Fit::Tiny, |d| d.child(chipb("mic").child("🎙").on_click(on!(|w, s, window, cx| w.toggle_voice(s, window, cx)))))
+            .when(fit != Fit::Tiny, |d| d.child(chipb("restart").child("↻").on_click(on!(|w, s, _, cx| w.restart_session(s, cx)))))
             .when(s.convo.cli_id.is_some() && !cli, |d| d.child(chipb("toterm").child(icon("term", 13., t.mu)).on_click(on!(|w, s, _, cx| w.continue_in_terminal(s, cx)))))
-            .child(chipb("improve").when(improving, |d| d.bg(t.sel_soft).text_color(t.tx)).when(draft_empty && !improving, |d| d.opacity(0.5)).child(if improving { "Improving…" } else { "✨ Improve" }).on_click(on!(|w, s, _, cx| w.improve(s, cx))))
+            .when(fit != Fit::Tiny, |d| d.child(chipb("improve").when(improving, |d| d.bg(t.sel_soft).text_color(t.tx)).when(draft_empty && !improving, |d| d.opacity(0.5)).child(if improving { "Improving…" } else if fit == Fit::Full { "✨ Improve" } else { "✨" })
+                .tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Improve the prompt (⌘⇧I)").build(window, cx)).on_click(on!(|w, s, _, cx| w.improve(s, cx)))))
             .when(undo.is_some() && !improving, |d| d.child(chipb("undo").child("↶ Original").on_click(on!(|w, s, window, cx| { let u = w.ui(s).and_then(|u| u.undo_text.take()); if let Some(u) = u { w.set_text(s, &u, window, cx); } }))))
-            .when(!s.convo.msgs.is_empty(), |d| d.child(chipb("expand").when(expand, |d| d.bg(t.sel_soft).text_color(t.tx)).child("⇱").on_click(on!(|w, s, _, cx| { if let Some(u) = w.ui(s) { u.expand_all = !u.expand_all; u.ui_ver += 1; } cx.notify(); })))
+            .when(!s.convo.msgs.is_empty() && fit != Fit::Tiny, |d| d.child(chipb("expand").when(expand, |d| d.bg(t.sel_soft).text_color(t.tx)).child("⇱").on_click(on!(|w, s, _, cx| { if let Some(u) = w.ui(s) { u.expand_all = !u.expand_all; u.ui_ver += 1; } cx.notify(); })))
                 .child(chipb("find").child(icon("search", 13., t.mu)).on_click(on!(|w, s, window, cx| { if w.panes_ui.get(s).is_some_and(|u| u.find.is_some()) { if let Some(u) = w.ui(s) { u.find = None; u.ui_ver += 1; } cx.notify(); } else { w.open_find(s, window, cx); } }))))
             .child(chipb("mode").flex_shrink(1.).min_w(px(40.)).when(s.mode == "bypassPermissions", |d| d.text_color(t.red)).child(icon("pencil", 13., if s.mode == "bypassPermissions" { t.red } else { t.mu })).child(div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(mode))
                 .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(format!("{mode_full} · click to change (⇧Tab)")).build(window, cx)).on_click(on!(|w, s, _, cx| w.toggle_mode(s, cx))))
@@ -846,7 +864,21 @@ impl Workspace {
                 else { div().id(SharedString::from(format!("send-{sid}"))).relative().child(probe(format!("send-{sid}"))).size(px(30.)).rounded(px(10.)).bg(t.clay).flex().items_center().justify_center().child(icon("up", 16., t.on_clay)).on_click(on!(|w, s, window, cx| w.submit(s, window, cx))).into_any_element() }));
         let size = self.saved.settings.chat_size;
         let s_v = sid.clone();
-        div().key_context("Composer").relative().child(probe(format!("comp-{sid}"))).capture_key_down(cx.listener(move |w, e: &gpui_kit::KeyDownEvent, window, cx| { if w.vim_key(&s_v, &e.keystroke, window, cx) { cx.stop_propagation(); } })).flex().flex_col().gap(px(8.)).p(px(10.)).rounded(px(14.)).bg(t.island2).border_1().border_color(if focused { t.clay.opacity(0.5) } else { t.bd2 })
+        let cw = comp_w.clone();
+        div().key_context("Composer").relative().child(probe(format!("comp-{sid}")))
+            // its width picks the toolbar's layout; crossing into another layout draws once more
+            .child(gpui_kit::canvas(move |b, window, _| { let w = f32::from(b.size.width) / crate::ui::kit::zoom(); let old = cw.get(); cw.set(w); if toolbar_fit(old) != toolbar_fit(w) { window.refresh(); } }, |_, _, _, _| {}).absolute().inset_0())
+            .when(more_open, |d| d.child({
+                let item = |id: &str, label: &str| div().id(SharedString::from(format!("{id}-{sid}"))).relative().child(probe(format!("{id}-{sid}"))).px(px(10.)).h(px(30.)).flex().items_center().rounded(px(7.)).text_size(px(13.)).text_color(t.tx).hover(|s| s.bg(t.hover)).child(label.to_string());
+                macro_rules! close_and { ($f:expr) => {{ let s1 = sid.clone(); cx.listener(move |w: &mut Workspace, _: &gpui_kit::ClickEvent, window: &mut Window, cx: &mut Context<Workspace>| { if let Some(u) = w.ui(&s1) { u.more_menu = false; } let f: &dyn Fn(&mut Workspace, &str, &mut Window, &mut Context<Workspace>) = &$f; f(w, &s1, window, cx); cx.notify(); }) }}; }
+                div().absolute().occlude().left(px(10.)).bottom(gpui_kit::relative(1.)).mb(px(6.)).w(px(220.)).p(px(4.)).flex().flex_col().rounded(px(10.)).bg(t.modal).border_1().border_color(t.bd2).shadow_lg()
+                    .child(item("more-mic", "🎙 Dictate").on_click(close_and!(|w, s, window, cx| w.toggle_voice(s, window, cx))))
+                    .child(item("more-restart", "↻ Restart Claude").on_click(close_and!(|w, s, _, cx| w.restart_session(s, cx))))
+                    .child(item("more-improve", "✨ Improve the prompt").on_click(close_and!(|w, s, _, cx| w.improve(s, cx))))
+                    .when(!s.convo.msgs.is_empty(), |d| d
+                        .child(item("more-expand", if expand { "⇱ Collapse tool calls" } else { "⇱ Expand tool calls" }).on_click(close_and!(|w, s, _, cx| { if let Some(u) = w.ui(s) { u.expand_all = !u.expand_all; u.ui_ver += 1; } cx.notify(); })))
+                        .child(item("more-find", "Search in this chat").on_click(close_and!(|w, s, window, cx| w.open_find(s, window, cx)))))
+            })).capture_key_down(cx.listener(move |w, e: &gpui_kit::KeyDownEvent, window, cx| { if w.vim_key(&s_v, &e.keystroke, window, cx) { cx.stop_propagation(); } })).flex().flex_col().gap(px(8.)).p(px(10.)).rounded(px(14.)).bg(t.island2).border_1().border_color(if focused { t.clay.opacity(0.5) } else { t.bd2 })
             .on_action(act_key!(CEnter, "enter")).on_action(act_key!(CNewline, "newline")).on_action(act_key!(CUp, "up")).on_action(act_key!(CDown, "down")).on_action(act_key!(CTab, "tab"))
             .on_action(act_key!(CShiftTab, "shifttab")).on_action(act_key!(CEsc, "esc")).on_action(act_key!(CRight, "right")).on_action(act_key!(CExpand, "expand")).on_action(act_key!(CBg, "bg"))
             .on_action(act_key!(CImprove, "improve")).on_action(act_key!(CChordX, "chordx")).on_action(act_key!(CChordS, "chords"))

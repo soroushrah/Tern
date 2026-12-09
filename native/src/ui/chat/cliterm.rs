@@ -14,9 +14,11 @@ pub const FONT_SIZE: f32 = 13.0;
 pub const LINE_H: f32 = 18.0;
 
 /// One terminal surface: its grid, focus and last measured size.
-pub struct TermSurface { pub parser: vt100::Parser, pub focus: FocusHandle, pub bounds: Rc<Cell<Option<Bounds<Pixels>>>>, pub size: (u16, u16), pub sel: Option<((u16, u16), (u16, u16))>, pub selecting: bool }
+pub struct TermSurface { pub parser: vt100::Parser, pub focus: FocusHandle, pub bounds: Rc<Cell<Option<Bounds<Pixels>>>>, pub size: (u16, u16), pub sel: Option<((u16, u16), (u16, u16))>, pub selecting: bool,
+    /// the part of a line a trackpad has scrolled so far (its small steps add up to whole lines)
+    pub scroll_acc: f32 }
 impl TermSurface {
-    pub fn new(cx: &mut gpui_kit::App) -> Self { TermSurface { parser: vt100::Parser::new(30, 100, 5000), focus: cx.focus_handle(), bounds: Rc::new(Cell::new(None)), size: (30, 100), sel: None, selecting: false } }
+    pub fn new(cx: &mut gpui_kit::App) -> Self { TermSurface { parser: vt100::Parser::new(30, 100, 5000), focus: cx.focus_handle(), bounds: Rc::new(Cell::new(None)), size: (30, 100), sel: None, selecting: false, scroll_acc: 0. } }
 }
 
 fn ansi(t: &Theme, c: vt100::Color, fg: bool) -> Option<Hsla> {
@@ -96,7 +98,9 @@ pub fn mouse_and_paste<E: gpui_kit::InteractiveElement + gpui_kit::StatefulInter
     let (k1, k2, k3, k4) = (key.clone(), key.clone(), key.clone(), key.clone());
     el.on_scroll_wheel(cx.listener(move |w, e: &gpui_kit::ScrollWheelEvent, window, cx| {
             let lines = match e.delta { gpui_kit::ScrollDelta::Lines(p) => p.y * 3., gpui_kit::ScrollDelta::Pixels(p) => f32::from(p.y) / (LINE_H * crate::ui::kit::zoom()) };
-            if let Some(p) = w.term_parser(&k1) { let cur = p.screen().scrollback() as f32; p.set_scrollback((cur + lines).max(0.) as usize); } let _ = window; cx.notify(); }))
+            let whole = w.term_surface(&k1).map(|s| scroll_steps(&mut s.scroll_acc, lines)).unwrap_or(lines as i64);
+            if whole != 0 { if let Some(p) = w.term_parser(&k1) { let cur = p.screen().scrollback() as i64; p.set_scrollback((cur + whole).max(0) as usize); } }
+            let _ = window; cx.notify(); }))
         .on_mouse_down(gpui_kit::MouseButton::Left, cx.listener(move |w, e: &gpui_kit::MouseDownEvent, window, cx| { let at = w.term_surface(&k2).and_then(|s| cell_at(s, e.position, window)); if let (Some(s), Some(c)) = (w.term_surface(&k2), at) { s.sel = Some((c, c)); s.selecting = true; } cx.notify(); }))
         .on_mouse_move(cx.listener(move |w, e: &gpui_kit::MouseMoveEvent, window, cx| { if e.pressed_button != Some(gpui_kit::MouseButton::Left) { return } let at = w.term_surface(&k3).filter(|s| s.selecting).and_then(|s| cell_at(s, e.position, window)); if let (Some(s), Some(c)) = (w.term_surface(&k3), at) { if let Some(sel) = s.sel.as_mut() { sel.1 = c; } cx.notify(); } }))
         .on_mouse_up(gpui_kit::MouseButton::Left, cx.listener(move |w, _, _, cx| {
@@ -104,6 +108,15 @@ pub fn mouse_and_paste<E: gpui_kit::InteractiveElement + gpui_kit::StatefulInter
             let text = { let Some(s) = w.term_surface(&k4) else { return }; s.selecting = false; match s.sel { Some((a, b)) if a != b => Some((a, b)), _ => { s.sel = None; None } } };
             if let (Some(sel), true) = (text, copy) { if let Some(p) = w.term_parser(&k4) { let t = selected_text(p, sel); if !t.trim().is_empty() { cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(t)); w.flash("Copied", cx); } } }
             cx.notify(); }))
+}
+
+/// Whole lines to scroll for a wheel or trackpad step of `lines` (fractions are kept in `acc` for the next step;
+/// rounding each small trackpad step down to a whole line made it never move).
+pub fn scroll_steps(acc: &mut f32, lines: f32) -> i64 {
+    *acc += lines;
+    let whole = acc.trunc();
+    *acc -= whole;
+    whole as i64
 }
 
 pub fn measure(bounds: Rc<Cell<Option<Bounds<Pixels>>>>) -> impl IntoElement {
@@ -176,5 +189,19 @@ mod tests {
         p.set_scrollback(2);
         let t = super::selected_text(&p, ((0, 0), (0, 10)));
         assert!(t.starts_with("first line"), "scrolled back: {t:?}");
+    }
+}
+
+#[cfg(test)]
+mod trackpad {
+    /// A trackpad sends many steps smaller than a line: they add up, in both directions.
+    #[test]
+    fn small_trackpad_steps_add_up_to_lines() {
+        let mut acc = 0.;
+        let moved: i64 = (0..20).map(|_| super::scroll_steps(&mut acc, 0.25)).sum();
+        assert_eq!(moved, 5, "20 steps of a quarter line scroll 5 lines (each alone would round to 0)");
+        let back: i64 = (0..20).map(|_| super::scroll_steps(&mut acc, -0.25)).sum();
+        assert_eq!(back, -5, "and back down");
+        assert_eq!(super::scroll_steps(&mut 0., 3.0), 3, "a mouse wheel's whole lines move at once");
     }
 }
