@@ -143,7 +143,9 @@ impl Workspace {
                 }
             }).detach();
         }
-        cx.observe_window_activation(window, |w: &mut Workspace, window, cx| { w.window_active = window.is_window_active(); if !w.window_active && w.saved.settings.auto_save { w.flush_saves(cx); } }).detach();
+        cx.observe_window_activation(window, |w: &mut Workspace, window, cx| { w.window_active = window.is_window_active();
+            // back from installing or signing in elsewhere: look again
+            if w.window_active && w.chat.health.as_ref().is_some_and(|h| !h.ok()) { w.check_claude_health(cx); } if !w.window_active && w.saved.settings.auto_save { w.flush_saves(cx); } }).detach();
         let show_claude = saved.layout.claude_open;
         let mut w = Workspace { saved, show_claude, show_term: false, center: Center::Editor, toast: None, tree: TreeState::default(), editors: Editors::default(),
             engines: std::sync::Arc::new(crate::core::engine::Engines::default()), tx, chat: Default::default(), panes_ui: Default::default(), mode_gen: Default::default(), window_active: true,
@@ -153,6 +155,7 @@ impl Workspace {
         w.lsp.off.store(std::env::var("TERN_NO_ENGINE").is_ok(), std::sync::atomic::Ordering::Relaxed);
         w.refresh_project();
         w.start_update_checks(cx);
+        w.check_claude_health(cx);
         cx.set_global(WsHandle(cx.weak_entity()));
         // ⌘Q / Quit Tern: write the sessions and layout before the process ends
         cx.on_app_quit(|w: &mut Workspace, cx| { if w.saved.settings.auto_save { w.flush_saves(cx); } store::save(&crate::ui::chat::logic::slim_saved(&w.saved)); async {} }).detach();

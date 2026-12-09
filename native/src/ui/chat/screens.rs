@@ -14,14 +14,8 @@ use gpui_kit::{div, AnyElement, Context, FontWeight, SharedString, Window};
 use crate::ui::kit::px;
 use serde_json::{json, Value};
 
-pub fn screen_for(cmd: &str) -> Option<&'static str> {
-    Some(match cmd {
-        "mcp" => "mcp", "agents" => "agents", "skills" => "skills", "plugins" => "plugins", "usage" => "usage", "context" => "context", "cost" => "cost", "status" => "status",
-        "memory" => "memory", "help" => "help", "config" | "settings" => "config", "permissions" => "permissions", "hooks" => "hooks", "doctor" => "doctor", "login" | "logout" => "account",
-        "output-style" => "style", "theme" => "theme", "add-dir" => "adddir", "rewind" => "rewind", "ide" => "ide", "btw" | "side" => "side", "changes" => "workspace",
-        "ultrareview" => "ultra", "remote-control" | "rc" => "remote", "chrome" => "chrome", _ => return None,
-    })
-}
+/// The Tern screen a `/` command opens: from native/claude-commands.toml.
+pub fn screen_for(cmd: &str) -> Option<&'static str> { crate::core::commands::screen_for(cmd) }
 /// Screens that read Claude's -p control channel: with the CLI engine the CLI's own version opens instead.
 pub fn cli_own(s: &str) -> bool { ["mcp", "status", "side", "workspace", "ultra", "remote", "chrome", "skills", "rewind"].contains(&s) }
 /// Screens that are the CLI's own dialogs in both engines (settings editors): the command goes to Claude.
@@ -102,7 +96,10 @@ impl Workspace {
             "cost" => { let u = s.convo.usage; for (k, v) in [("Session cost", fmt_cost(s.convo.cost)), ("Turns", s.convo.turns.to_string()), ("Input (fresh)", fmt_k(u.input)), ("Output", fmt_k(u.output)), ("Thinking", fmt_k(u.thinking)), ("Cache read / write", format!("{} / {}", fmt_k(u.cache_read), fmt_k(u.cache_write)))] { body.push(row(k.into(), v).into_any_element()); } }
             "status" => match &data { Some(Ok(d)) => for sec in d["sections"].as_array().cloned().unwrap_or_default() {
                 body.push(div().text_size(px(12.5)).font_weight(FontWeight::BOLD).mt(px(6.)).child(sec["title"].as_str().unwrap_or("").to_string()).into_any_element());
-                for r in sec["rows"].as_array().cloned().unwrap_or_default() { body.push(row(r["label"].as_str().unwrap_or("").into(), r["value"].as_str().unwrap_or("").into()).into_any_element()); }
+                for r in sec["rows"].as_array().cloned().unwrap_or_default() {
+                    // a row without a label is a note (e.g. "settings are managed by your organization")
+                    match r["label"].as_str() { Some(l) => body.push(row(l.into(), r["value"].as_str().unwrap_or("").into()).into_any_element()), None => body.push(small(r["value"].as_str().unwrap_or("").into()).into_any_element()) }
+                }
             }, d => body.extend(loading(d)) },
             "mcp" => match &data { Some(Ok(d)) => {
                 let list = d["mcpServers"].as_array().cloned().unwrap_or_default();
@@ -178,6 +175,16 @@ impl Workspace {
             }
             _ => body.push(small("Opening…".into()).into_any_element()),
         } }
+        // Claude Code did not answer this screen's request (a newer Claude Code may have changed it): its own version always works
+        if matches!(data, Some(Err(_))) {
+            if let Some(name) = crate::core::commands::manifest().commands.iter().find(|c| c.screen.as_deref() == Some(sc)).map(|c| c.name.clone()) {
+                let (s1, s2, n1, sc1) = (sid.clone(), sid.clone(), name.clone(), sc.to_string());
+                body.push(div().flex().gap(px(8.)).mt(px(6.))
+                    .child(chip(t).id("scr-retry").child("Try again").on_click(cx.listener(move |w, _, _, cx| w.open_screen(&s1, &sc1, cx))))
+                    .child(chip(t).id("scr-own").relative().child(probe("scr-own")).child(format!("Use Claude Code's own /{name}")).on_click(cx.listener(move |w, _, _, cx| { w.close_screen(&s2, cx); w.show_cli_for(&s2, &n1, cx); })))
+                    .into_any_element());
+            }
+        }
         let s9 = sid.clone();
         div().absolute().occlude().top(px(34.)).left(px(8.)).right(px(8.)).bottom(px(8.)).bg(t.island).border_1().border_color(t.bd).rounded(px(12.)).shadow_lg().flex().flex_col().overflow_hidden()
             .child(div().flex().items_center().px(px(12.)).py(px(8.)).border_b_1().border_color(t.bd).child(div().font_weight(FontWeight::BOLD).child(title(sc))).child(div().flex_1())

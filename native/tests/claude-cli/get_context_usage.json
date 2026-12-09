@@ -1,0 +1,15 @@
+{
+  "totalTokens": 0,
+  "maxTokens": 0,
+  "model": "text",
+  "categories": [
+    {
+      "name": "text",
+      "tokens": 0
+    },
+    {
+      "name": "text",
+      "tokens": 0
+    }
+  ]
+}

@@ -1,0 +1,33 @@
+{
+  "mcpServers": [
+    {
+      "name": "text",
+      "status": "text",
+      "config": {
+        "type": "text",
+        "command": "text",
+        "args": [
+          "text",
+          "text"
+        ]
+      },
+      "transport": "text",
+      "scope": "text",
+      "source": "text"
+    },
+    {
+      "name": "text",
+      "status": "text",
+      "error": "text",
+      "error_code": "text",
+      "config": {
+        "type": "text",
+        "url": "text"
+      },
+      "transport": "text",
+      "urlHost": "text",
+      "scope": "text",
+      "source": "text"
+    }
+  ]
+}
