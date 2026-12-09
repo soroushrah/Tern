@@ -186,7 +186,7 @@ impl Workspace {
             }
         }
         let s9 = sid.clone();
-        div().absolute().top(px(34.)).left(px(8.)).right(px(8.)).bottom(px(8.)).bg(t.island).border_1().border_color(t.bd).rounded(px(12.)).shadow_lg().flex().flex_col().overflow_hidden()
+        div().absolute().occlude().top(px(34.)).left(px(8.)).right(px(8.)).bottom(px(8.)).bg(t.island).border_1().border_color(t.bd).rounded(px(12.)).shadow_lg().flex().flex_col().overflow_hidden()
             .child(div().flex().items_center().px(px(12.)).py(px(8.)).border_b_1().border_color(t.bd).child(div().font_weight(FontWeight::BOLD).child(title(sc))).child(div().flex_1())
                 .child(iconbtn(t).id("scr-x").hover(|s| s.bg(t.hover)).child(icon("x", 14., t.mu)).on_click(cx.listener(move |w, _, _, cx| w.close_screen(&s9, cx)))))
             .child(div().id("scr-body").flex_1().min_h_0().overflow_y_scroll().px(px(12.)).py(px(10.)).flex().flex_col().gap(px(8.)).text_size(px(13.5)).children(body))
@@ -216,7 +216,7 @@ impl Workspace {
             let on = cur_effort == v; let s1 = sid.clone(); body.push(opt(format!("e{v}"), l.into(), d.into(), on).on_click(cx.listener(move |w, _, _, cx| { w.set_effort(&s1, v, cx); cx.notify(); })).into_any_element());
         }
         let s9 = sid.clone();
-        div().absolute().top(px(34.)).left(px(8.)).right(px(8.)).bottom(px(8.)).bg(t.island).border_1().border_color(t.bd).rounded(px(12.)).shadow_lg().flex().flex_col().overflow_hidden()
+        div().absolute().occlude().top(px(34.)).left(px(8.)).right(px(8.)).bottom(px(8.)).bg(t.island).border_1().border_color(t.bd).rounded(px(12.)).shadow_lg().flex().flex_col().overflow_hidden()
             .child(div().flex().items_center().px(px(12.)).py(px(8.)).border_b_1().border_color(t.bd).child(div().font_weight(FontWeight::BOLD).child(if which == "model" { "Model & effort" } else { "Effort" })).child(div().flex_1())
                 .child(iconbtn(t).id("pk-x").hover(|s| s.bg(t.hover)).child(icon("x", 14., t.mu)).on_click(cx.listener(move |w, _, _, cx| w.close_screen(&s9, cx)))))
             .child(div().id("pk-body").flex_1().min_h_0().overflow_y_scroll().p(px(8.)).flex().flex_col().gap(px(4.)).children(body))

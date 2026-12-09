@@ -129,7 +129,7 @@ impl Workspace {
         let body = match src { Some(p) => grid(t, p, true, csel), None => div().text_color(t.fa).child("Starting the CLI…").into_any_element() };
         let (s1, s2, s3) = (sid.clone(), sid.clone(), sid.clone());
         let focus = surf.focus.clone(); let bounds = surf.bounds.clone();
-        div().absolute().inset_0().bg(t.island).flex().flex_col()
+        div().absolute().occlude().inset_0().bg(t.island).flex().flex_col()
             .child(div().flex().items_center().gap(px(8.)).px(px(10.)).py(px(6.)).text_size(px(12.5)).text_color(t.mu)
                 .child(chip(t).id("cli-back").child("← Back to chat").on_click(cx.listener(move |w, _, _, cx| { w.close_cli(&s1, cx); })))
                 .child(icon("term", 13., t.mu)).child(div().font_weight(gpui_kit::FontWeight::SEMIBOLD).text_color(t.tx).child("Claude CLI"))

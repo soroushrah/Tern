@@ -523,6 +523,82 @@ fn the_settings_window_scrolls_to_the_end(cx: &mut TestAppContext) {
     assert!(after.origin.y < before.origin.y - px(100.), "scrolling moves the settings: {before:?} → {after:?}");
 }
 
+fn pos_of(name: &str) -> gpui_kit::Point<gpui_kit::Pixels> {
+    let b = crate::ui::kit::PROBES.with(|p| p.borrow().get(name).copied()).unwrap_or_else(|| panic!("{name} not drawn"));
+    point(b.origin.x + b.size.width / 2., b.origin.y + b.size.height / 2.)
+}
+fn long_chat() -> serde_json::Value {
+    let mut msgs = vec![];
+    for i in 0..40 { msgs.push(json!({"kind":"user","text":format!("question {i}")})); msgs.push(json!({"kind":"text","text":format!("answer {i}\n\nline two\n\nline three")})); }
+    state(json!(msgs), json!({}))
+}
+fn wheel(cx: &mut TestAppContext, h: AnyWindowHandle, at: gpui_kit::Point<gpui_kit::Pixels>, dy: f32) {
+    cx.update_window(h, |_, window, cx| { window.dispatch_event(gpui_kit::PlatformInput::Scroll(gpui_kit::ScrollEvent { position: at, delta: gpui_kit::ScrollDelta::Pixels(point(px(0.), px(dy))), ..Default::default() }), cx); }).unwrap();
+    frame(cx, h);
+}
+/// Which answer is lowest on screen, and where: if the chat scrolls, this changes.
+fn last_answer_y(cx: &mut TestAppContext, h: AnyWindowHandle) -> (usize, gpui_kit::Pixels) {
+    crate::ui::kit::PROBES.with(|p| p.borrow_mut().retain(|k, _| !(k.starts_with("s:") && k.ends_with(":md"))));
+    frame(cx, h);
+    crate::ui::kit::PROBES.with(|p| p.borrow().iter().filter(|(k, _)| k.starts_with("s:") && k.ends_with(":md")).map(|(k, b)| (k.split(':').nth(1).and_then(|n| n.parse::<usize>().ok()).unwrap_or(0), b.origin.y)).max_by_key(|x| x.0)).expect("an answer is drawn")
+}
+
+#[gpui_kit::test]
+fn a_popup_keeps_clicks_and_scrolling_away_from_what_is_behind(cx: &mut TestAppContext) {
+    let (h, ws) = open(cx, long_chat());
+    frame(cx, h);
+    let new_btn = pos_of("new-session");
+    let chat_spot = { let b = crate::ui::kit::PROBES.with(|p| p.borrow().get("comp-s").copied()).expect("composer"); point(b.origin.x + px(40.), b.origin.y - px(150.)) };
+    let before = last_answer_y(cx, h);
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.open_overlay("settings", window, cx))).unwrap();
+    frame(cx, h);
+    // scrolling over the dimmed background does not scroll the chat behind it
+    for _ in 0..5 { wheel(cx, h, chat_spot, 400.); }
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, _| { let _ = window; assert!(w.overlay.is_some(), "settings still open"); })).unwrap();
+    // a click on the dimmed background closes the popup, and does not press the button behind it
+    let n = cx.read(|cx| ws.read(cx).project().unwrap().sessions.len());
+    cx.update_window(h, |_, window, cx| window.drag(new_btn, new_btn, cx)).unwrap(); frame(cx, h);
+    assert!(cx.read(|cx| ws.read(cx).overlay.is_none()), "the click closed the popup");
+    assert_eq!(cx.read(|cx| ws.read(cx).project().unwrap().sessions.len()), n, "the New session button behind the popup was not pressed");
+    assert_eq!(last_answer_y(cx, h), before, "the chat behind the popup did not scroll");
+    // control: without the popup, the same scrolling does move the chat
+    for _ in 0..5 { wheel(cx, h, chat_spot, 400.); }
+    assert_ne!(last_answer_y(cx, h), before, "control: the chat scrolls when nothing covers it");
+}
+
+#[gpui_kit::test]
+fn a_chat_screen_keeps_scrolling_away_from_the_conversation(cx: &mut TestAppContext) {
+    let (h, ws) = open(cx, long_chat());
+    frame(cx, h);
+    let before = last_answer_y(cx, h);
+    cx.update(|cx| ws.update(cx, |w, cx| w.open_screen("s", "cost", cx)));
+    frame(cx, h);
+    let spot = { let b = crate::ui::kit::PROBES.with(|p| p.borrow().get("comp-s").copied()); b.map(|b| point(b.origin.x + px(40.), b.origin.y - px(150.))).unwrap_or(point(px(900.), px(400.))) };
+    for _ in 0..5 { wheel(cx, h, spot, 400.); }
+    cx.update(|cx| ws.update(cx, |w, cx| w.close_screen("s", cx)));
+    assert_eq!(last_answer_y(cx, h), before, "the conversation under the screen did not scroll");
+    for _ in 0..5 { wheel(cx, h, spot, 400.); }
+    assert_ne!(last_answer_y(cx, h), before, "control: the conversation scrolls when no screen covers it");
+}
+
+#[gpui_kit::test]
+fn settings_fit_a_narrow_window_sideways(cx: &mut TestAppContext) { settings_fit(cx, 900.) }
+#[gpui_kit::test]
+fn settings_fit_the_narrowest_window(cx: &mut TestAppContext) { settings_fit(cx, 800.) }
+fn settings_fit(cx: &mut TestAppContext, width: f32) {
+    let mut st = state(json!([]), json!({})); st["settings"]["uiZoom"] = json!(1.1);
+    let (h, ws) = open_sized(cx, st, width, 720.);
+    frame(cx, h);
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.open_overlay("settings", window, cx))).unwrap();
+    frame(cx, h);
+    let body = crate::ui::kit::PROBES.with(|p| p.borrow().get("set-body").copied()).expect("settings drawn");
+    let right = |b: gpui_kit::Bounds<gpui_kit::Pixels>| b.origin.x + b.size.width;
+    assert!(body.origin.x >= px(0.) && right(body) <= px(width), "the settings window fits the Tern window: {body:?}");
+    let ctls: Vec<(String, gpui_kit::Bounds<gpui_kit::Pixels>)> = crate::ui::kit::PROBES.with(|p| p.borrow().iter().filter(|(k, _)| k.starts_with("set-ctl:")).map(|(k, b)| (k.clone(), *b)).collect());
+    assert!(ctls.len() > 10, "settings rows are drawn ({})", ctls.len());
+    for (k, b) in ctls { assert!(b.origin.x >= body.origin.x && right(b) <= right(body) + px(1.), "{k} is cut off: {b:?} outside {body:?}"); }
+}
+
 fn center_of(name: &str) -> gpui_kit::Point<gpui_kit::Pixels> {
     let b = crate::ui::kit::PROBES.with(|p| p.borrow().get(name).copied()).unwrap_or_else(|| panic!("{name} not drawn"));
     point(b.origin.x + b.size.width / 2., b.origin.y + b.size.height / 2.)
