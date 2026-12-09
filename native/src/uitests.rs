@@ -465,8 +465,8 @@ fn the_composer_row_never_breaks_in_a_narrow_chat(cx: &mut TestAppContext) {
     assert!(right(send) < px(1440.) && comp.size.width < px(520.), "the chat is narrow: {comp:?}");
     // nothing is cut off: the mode and engine chips are whole and inside the chat
     assert!(mode.size.width > px(60.) && right(mode) <= right(comp) && right(engine) <= right(comp), "mode {mode:?} engine {engine:?} pane {comp:?}");
-    // model … send stay together, and send is at the right edge (never alone on a line)
-    assert!((mid(model) - mid(send)).abs() < 2., "model and send on one line: {model:?} {send:?}");
+    // items wrap one by one (the_toolbar_is_tidy_at_every_width); send is at the right edge
+    assert!(mid(model) <= mid(send) + 2., "model is not below send: {model:?} {send:?}");
     assert!(right(comp) - right(send) < px(40.), "send is at the right: {send:?} {comp:?}");
 }
 
@@ -818,8 +818,8 @@ fn the_cli_screen_scrolls_back_with_a_trackpad(cx: &mut TestAppContext) {
     assert_eq!(back(cx), 0, "and down again to the latest output");
 }
 
-/// The message box's toolbar is one line when there is room, and otherwise exactly two tidy lines: all the tools,
-/// then model … send. Never a chip alone on a line (it used to leave the terminal chip on a line of its own).
+/// The message box's toolbar is one wrapping row: an item moves to the next line only when it does not fit on the
+/// one before (never a group moved together, leaving an empty gap), and send ends the last line on the right.
 fn toolbar_lines(cx: &mut TestAppContext, chat_width: f32) -> (usize, gpui_kit::Pixels, Vec<(String, gpui_kit::Pixels)>) {
     let mut st = state(json!([{"kind":"user","text":"hi"}]), json!({"engine": "cli", "mode": "auto", "cost": 1131.72}));
     let f = format!("{}/a.py", st["projects"][0]["root"].as_str().unwrap());
@@ -829,34 +829,47 @@ fn toolbar_lines(cx: &mut TestAppContext, chat_width: f32) -> (usize, gpui_kit::
     // everything the real toolbar shows: the context ring and the plan-usage meter too
     cx.update(|cx| ws.update(cx, |w, cx| { w.chat.rate_five = Some(crate::core::claude::Window5 { used: 0.48, resets: 0 }); if let Some(s) = w.sess_mut("s") { s.convo.ctx = Some(480_000); s.convo.window = Some(1_000_000); } cx.notify(); }));
     frame(cx, h); crate::ui::kit::PROBES.with(|p| p.borrow_mut().clear()); frame(cx, h); // the second frame uses the measured width
-    let mid = |k: &str| crate::ui::kit::PROBES.with(|p| p.borrow().get(&format!("{k}-s")).map(|b| b.origin.y + b.size.height / 2.)).unwrap_or_else(|| panic!("{k} not drawn"));
-    let drawn = |k: &str| crate::ui::kit::PROBES.with(|p| p.borrow().contains_key(&format!("{k}-s")));
-    let tools: Vec<&str> = ["folder", "more", "mic", "restart", "improve", "expand", "find", "mode", "engine", "cliscreen"].into_iter().filter(|k| drawn(k)).collect();
-    let ends = ["model", "effort", "meter", "send"];
-    let mut ys: Vec<(String, gpui_kit::Pixels)> = tools.iter().chain(ends.iter()).map(|k| (k.to_string(), mid(k))).collect();
-    assert!(tools.contains(&"mode") && tools.contains(&"engine"), "the mode and engine chips are always there: {tools:?}");
+    let b = |k: &str| crate::ui::kit::PROBES.with(|p| p.borrow().get(&format!("{k}-s")).copied());
+    let items: Vec<(&str, gpui_kit::Bounds<gpui_kit::Pixels>)> = ["folder", "more", "mic", "restart", "improve", "expand", "find", "mode", "engine", "cliscreen", "model", "effort", "ring", "meter", "cost", "send"]
+        .into_iter().filter_map(|k| b(k).map(|x| (k, x))).collect();
+    let names: Vec<&str> = items.iter().map(|i| i.0).collect();
+    for k in ["folder", "mode", "engine", "model", "effort", "ring", "meter", "cost", "send"] { assert!(names.contains(&k), "{k} is drawn: {names:?}"); }
+    let comp = b("comp").unwrap();
+    let ys: Vec<(String, gpui_kit::Pixels)> = items.iter().map(|(k, x)| (k.to_string(), x.origin.y + x.size.height / 2.)).collect();
     let close = |a: gpui_kit::Pixels, b: gpui_kit::Pixels| (f32::from(a) - f32::from(b)).abs() < 3.;
-    let mut lines: Vec<gpui_kit::Pixels> = vec![]; for (_, y) in &ys { if !lines.iter().any(|l| close(*l, *y)) { lines.push(*y); } }
-    let comp = crate::ui::kit::PROBES.with(|p| p.borrow().get("comp-s").copied()).unwrap().size.width;
-    ys.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap());
-    let tools_line = mid("folder"); for k in tools.iter().copied() { assert!(close(mid(k), tools_line), "{k} is on the tools' line (width {comp:?}): {ys:?}"); }
-    let end_line = mid("send"); for k in ends { assert!(close(mid(k), end_line), "{k} is with send (width {comp:?}): {ys:?}"); }
-    (lines.len(), comp, ys)
+    // lines in reading order; an item starts a new line when it sits below the previous one
+    let mut lines: Vec<Vec<(&str, gpui_kit::Bounds<gpui_kit::Pixels>)>> = vec![];
+    for (i, it) in items.iter().enumerate() {
+        let new_line = i == 0 || it.1.origin.y > items[i - 1].1.origin.y + items[i - 1].1.size.height / 2.;
+        if new_line { lines.push(vec![*it]) } else { lines.last_mut().unwrap().push(*it) }
+    }
+    for l in &lines { let y = l[0].1.origin.y + l[0].1.size.height / 2.; for (k, x) in l { if *k != "ring" { assert!(close(x.origin.y + x.size.height / 2., y), "{k} is centred on its line: {ys:?}"); } } }
+    // the row's inner right edge: send is there, so no item can go past it
+    let right = { let s = b("send").unwrap(); s.origin.x + s.size.width };
+    assert!(f32::from(comp.origin.x + comp.size.width - right) < 20., "send ends the row on the right: {comp:?} {right:?}");
+    assert_eq!(lines.last().unwrap().last().unwrap().0, "send", "send is last: {names:?}");
+    for w in lines.windows(2) {
+        let (last, first) = (w[0].last().unwrap().1, w[1][0].1);
+        let room = f32::from(right - (last.origin.x + last.size.width));
+        // the cost has a margin and the first item may shrink to its minimum, so allow some slack
+        assert!(room < f32::from(first.size.width) + 6. + 10., "{} moved down although {room}px were free on the line above (it needs {:?}): {ys:?}", w[1][0].0, first.size.width);
+    }
+    (lines.len(), comp.size.width, ys)
 }
 #[gpui_kit::test]
 fn the_toolbar_is_one_line_when_wide(cx: &mut TestAppContext) { let (n, w, ys) = toolbar_lines(cx, 1150.); assert_eq!(n, 1, "one line at {w:?}: {ys:?}"); }
 #[gpui_kit::test]
 fn the_toolbar_stays_one_line_at_a_medium_width(cx: &mut TestAppContext) { let (n, w, ys) = toolbar_lines(cx, 900.); assert_eq!(n, 1, "one line at {w:?}: {ys:?}"); }
 #[gpui_kit::test]
-fn the_toolbar_is_two_tidy_lines_when_narrow(cx: &mut TestAppContext) { let (n, w, ys) = toolbar_lines(cx, 560.); assert_eq!(n, 2, "two lines at {w:?}: {ys:?}"); }
+fn the_toolbar_is_two_tidy_lines_when_narrow(cx: &mut TestAppContext) { let (n, w, ys) = toolbar_lines(cx, 560.); assert!(n <= 2, "two lines at {w:?}: {ys:?}"); }
 #[gpui_kit::test]
 fn the_toolbar_is_one_line_at_the_reported_width(cx: &mut TestAppContext) { let (n, w, ys) = toolbar_lines(cx, 1060.); assert_eq!(n, 1, "one line at {w:?} (the width from the bug report): {ys:?}"); }
-/// From the narrowest chat to a wide one, the toolbar is always one line or two tidy lines.
+/// From the narrowest chat to a wide one, the toolbar wraps item by item, in at most two lines.
 #[gpui_kit::test]
 fn the_toolbar_is_tidy_at_every_width(cx: &mut TestAppContext) {
     for w in (0..22).map(|i| 300. + 40. * i as f32) {
         let (n, cw, ys) = toolbar_lines(cx, w);
-        assert!(n <= 2, "at most two lines at {cw:?}: {ys:?}");
+        assert!(n <= if w < 400. { 3 } else { 2 }, "at most two lines (three in a tiny chat) at {cw:?}: {ys:?}");
     }
 }
 
@@ -864,7 +877,7 @@ fn the_toolbar_is_tidy_at_every_width(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn the_tiny_toolbar_keeps_its_tools_in_a_menu(cx: &mut TestAppContext) {
     let (n, cw, _) = toolbar_lines(cx, 300.);
-    assert_eq!(n, 2, "two lines at {cw:?}");
+    assert!(n <= 3, "at most three lines at {cw:?}");
     assert!(crate::ui::kit::PROBES.with(|p| p.borrow().contains_key("more-s") && !p.borrow().contains_key("mic-s")), "⋯ instead of the small tools");
     click(cx, cx.windows()[0], "more-s");
     assert!(crate::ui::kit::PROBES.with(|p| p.borrow().contains_key("more-restart-s") && p.borrow().contains_key("more-find-s")), "the menu lists them");
