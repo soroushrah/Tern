@@ -10,7 +10,8 @@ A release is made by creating a version tag. Pushing code never releases anythin
 3. The tag starts the **Release Tern** workflow (`.github/workflows/release-native.yml`) on a GitHub macOS runner. It:
    - takes the version from the tag (`v0.1.2` builds version 0.1.2; nobody edits `Cargo.toml` by hand),
    - builds `Tern.app` and the installer (`native/scripts/make-installer.sh`),
-   - packages `Tern-<version>.zip`, `Tern-<version>.pkg` and `latest.json` (`native/scripts/package-release.sh`),
+   - packages `Tern-<version>.zip`, `.pkg`, `.dmg` and `latest.json` (`native/scripts/package-release.sh`), plus `Tern.dmg` and
+     `Tern.pkg` under fixed names, so `releases/latest/download/Tern.dmg` (the website's button) is always the newest,
    - attaches them to the release for that tag.
 4. Every installed Tern checks `releases/latest/download/latest.json` at launch and every 4 hours.
    When the version there is newer, a card offers it with the release notes. The update waits until Claude
