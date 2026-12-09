@@ -93,7 +93,7 @@
     <h1>A light Mac IDE with<br>Claude Code built in</h1>
     <p class="lead">Your JetBrains keymap, a real editor, and Claude Code's full chat in one window. Drawn on the GPU, Tern runs in about 100 MB of memory.</p>
     <div class="ctas">
-      <a class="btn primary" id="download" href="https://github.com/soroushrah/Tern/releases/latest/download/Tern.dmg">Download for Mac</a>
+      <a class="btn primary" id="download" href="https://github.com/soroushrah/Tern/releases/latest/download/Tern.pkg">Download for Mac</a>
       <a class="btn ghost" href="https://github.com/soroushrah/Tern">View on GitHub</a>
     </div>
     <div class="meta"><span id="version">Latest release</span> · macOS 13 or newer · Apple silicon (M1 and newer) · Free and open source (MIT)</div>
@@ -127,8 +127,8 @@
         <h2>Install</h2>
         <p class="sub">Tern needs a Mac with an Apple chip and macOS 13 or newer.</p>
         <ol class="steps">
-          <li><strong>Download</strong> <a id="dl-dmg" href="https://github.com/soroushrah/Tern/releases/latest/download/Tern.dmg">the disk image</a> and drag Tern to Applications, or run <a id="dl-pkg" href="https://github.com/soroushrah/Tern/releases/latest/download/Tern.pkg">the installer</a>, which also adds the <code class="inline">tern</code> command.</li>
-          <li><strong>Open it.</strong> Tern is not notarized yet, so the first time, right-click Tern in Applications and choose Open.</li>
+          <li><strong>Download</strong> <a id="dl-pkg" href="https://github.com/soroushrah/Tern/releases/latest/download/Tern.pkg">the installer</a> and run it. It puts Tern in Applications and adds the <code class="inline">tern</code> command, so <code class="inline">tern .</code> opens a folder from Terminal. Tern is not notarized yet: if macOS refuses to open the installer, right-click it and choose Open. Prefer to drag the app yourself? Use <a id="dl-dmg" href="https://github.com/soroushrah/Tern/releases/latest/download/Tern.dmg">the disk image</a>, then Tern menu → Install 'tern' Command….</li>
+          <li><strong>Open it.</strong> The first time, right-click Tern in Applications and choose Open.</li>
           <li><strong>Claude Code.</strong> If it isn't installed or you aren't signed in, the chat shows a card that does it for you.</li>
         </ol>
       </div>
@@ -181,7 +181,7 @@ cargo run --release</pre>
     document.querySelectorAll('.switch button').forEach(x => x.classList.toggle('on', x === b));
     document.getElementById('shot').src = b.dataset.img;
   });
-  // the download links always work (releases/latest/download/Tern.dmg is the newest); this only shows the version number
+  // the download links always work (releases/latest/download/Tern.pkg is the newest); this only shows the version number
   fetch('https://api.github.com/repos/soroushrah/Tern/releases/latest')
     .then(r => r.ok ? r.json() : Promise.reject())
     .then(rel => { const v = (rel.tag_name || '').replace(/^v/, ''); if (v) document.getElementById('version').textContent = 'Version ' + v; })
