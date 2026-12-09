@@ -1,0 +1,16 @@
+name: Improvement or idea
+description: Something you miss, or an idea to make Tern better.
+labels: [enhancement]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What would you like
+      description: What you want to do, and how you do it today (for example, in PhpStorm or the Claude Code CLI).
+    validations:
+      required: true
+  - type: textarea
+    id: why
+    attributes:
+      label: Why it matters
+      description: When you'd use it, and how often.

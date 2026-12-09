@@ -34,6 +34,15 @@ because they can become the release notes.
 
 Changes reach `main` only through pull requests, which the maintainer reviews and merges.
 
+## License
+
+Tern is under the [MIT license](LICENSE). By opening a pull request you agree that your contribution is shared under it too.
+
+## The website
+
+`site/` is the website (soroushrah.github.io/Tern), published by `.github/workflows/pages.yml` when it changes on `main`.
+Its download buttons always point at the newest release's files.
+
 ## Releases
 
 Only maintainers make releases, by creating a `v*` tag. Pushing or merging never releases anything.

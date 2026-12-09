@@ -16,8 +16,7 @@ pub fn state(msgs: serde_json::Value, extra: serde_json::Value) -> serde_json::V
 
 pub fn open(cx: &mut TestAppContext, st: serde_json::Value) -> (AnyWindowHandle, Entity<Workspace>) { open_sized(cx, st, 1440., 900.) }
 pub fn open_sized(cx: &mut TestAppContext, st: serde_json::Value, w: f32, hgt: f32) -> (AnyWindowHandle, Entity<Workspace>) {
-    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner()); // the state file is read while the window opens
+    let _guard = crate::core::store::STATE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner()); // the state file is read while the window opens
     let f = std::env::temp_dir().join(format!("tern-uitest-{}-{:?}.json", std::process::id(), std::thread::current().id()));
     // a fixture that does not parse would make the app import the real web data instead: fail loudly
     if let Err(e) = serde_json::from_value::<crate::core::store::Saved>(st.clone()) { panic!("test state does not parse: {e}") }

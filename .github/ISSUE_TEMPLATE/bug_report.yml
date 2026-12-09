@@ -1,0 +1,36 @@
+name: Bug report
+description: Something in Tern doesn't work as it should.
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you did, what you expected, and what happened instead. A screenshot helps.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: How to make it happen again
+      placeholder: |
+        1. Open a project
+        2. …
+  - type: input
+    id: version
+    attributes:
+      label: Tern version
+      description: Tern menu → About Tern, or Settings → Updates.
+      placeholder: "0.1.2"
+    validations:
+      required: true
+  - type: input
+    id: claude
+    attributes:
+      label: Claude Code version
+      description: "`claude --version` (if the problem is in the chat)"
+  - type: input
+    id: mac
+    attributes:
+      label: Mac and macOS
+      placeholder: "MacBook Pro M3, macOS 15.2"
