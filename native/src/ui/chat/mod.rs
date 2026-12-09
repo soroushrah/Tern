@@ -55,7 +55,9 @@ fn status_color(t: &Theme, s: Status) -> Hsla { match s { Status::Working => t.c
 /// A pane being dragged by its grip (drop it on another pane to swap them).
 #[derive(Clone)]
 pub struct PaneDrag { pub from: usize, pub title: String }
-pub struct DragGhost { title: String, t: Theme }
+/// A session tab or a file tab being dragged to a new place (like PhpStorm): `kind` is "session" or "file".
+pub struct TabDrag { pub kind: &'static str, pub id: String, pub title: String }
+pub struct DragGhost { pub title: String, pub t: Theme }
 impl gpui_kit::Render for DragGhost {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         let t = self.t; div().px(px(10.)).py(px(5.)).rounded(px(8.)).bg(t.island2).border_1().border_color(t.clay).text_color(t.tx).text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).shadow_lg().child(self.title.clone())
@@ -472,6 +474,7 @@ impl Workspace {
         if self.slash_cache.get(&p.root).is_none() { let root = p.root.clone(); let v = crate::core::files::slash(&root); self.slash_cache.insert(root, v); }
         let tabs = p.sessions.iter().map(|x| {
             let on = Some(&x.id) == p.active_session.as_ref(); let shown = ids.contains(&x.id); let (id, close, ren, menu) = (x.id.clone(), x.id.clone(), x.id.clone(), x.id.clone());
+            let (drag_id, drop_id, over_id, tt, order) = (x.id.clone(), x.id.clone(), x.id.clone(), *t, p.sessions.iter().map(|s| s.id.clone()).collect::<Vec<_>>());
             let renaming = self.chat.sess_rename.as_ref().filter(|(s, _)| *s == x.id).map(|(_, i)| i.clone());
             let busy = is_busy(x);
             div().id(SharedString::from(format!("stab-{}", x.id))).group(SharedString::from(format!("stab-{}", x.id))).relative().child(probe(format!("stab-{}", x.id))).h(px(30.)).max_w(px(150.)).flex().items_center().gap(px(7.)).px(px(10.)).rounded(px(9.)).flex_none()
@@ -486,6 +489,13 @@ impl Workspace {
                     .child(icon("x", 12., t.fa)).on_click(cx.listener(move |w, _, _, cx| { cx.stop_propagation(); w.close_session(&close, cx); })))
                 .on_click(cx.listener(move |w, e: &gpui_kit::ClickEvent, window, cx| { if w.chat.sess_rename.as_ref().is_some_and(|(s, _)| *s == ren) { return } if e.click_count() >= 2 { w.start_rename(&ren, window, cx); } else { w.set_session(&id, cx); } }))
                 .on_mouse_down(gpui_kit::MouseButton::Right, cx.listener(move |w, e: &gpui_kit::MouseDownEvent, _, cx| { cx.stop_propagation(); w.chat.sess_menu = Some((menu.clone(), e.position)); cx.notify(); }))
+                // drag a tab onto another to put it there (left of it when moving left, right of it when moving right)
+                .on_drag(TabDrag { kind: "session", id: drag_id, title: x.title.clone() }, move |d, _, _, cx| cx.new(|_| DragGhost { title: d.title.clone(), t: tt }))
+                .drag_over::<TabDrag>(move |st, d: &TabDrag, _, _| {
+                    let (from, to) = (order.iter().position(|x| *x == d.id), order.iter().position(|x| *x == over_id));
+                    match (d.kind, from, to) { ("session", Some(f), Some(t2)) if f != t2 => if f < t2 { st.border_r_2().border_color(tt.clay) } else { st.border_l_2().border_color(tt.clay) }, _ => st }
+                })
+                .on_drop(cx.listener(move |w, d: &TabDrag, _, cx| { if d.kind == "session" { w.move_session(&d.id, &drop_id, cx); } }))
         }).collect::<Vec<_>>();
         let splits = ["1", "2c", "2r", "3", "4"].map(|s| { let on = p.split == s; div().id(SharedString::from(format!("sp-{s}"))).relative().child(probe(format!("sp-{s}"))).w(px(28.)).h(px(24.)).rounded(px(7.)).flex().items_center().justify_center()
             .when(on, |d| d.bg(t.clay)).when(!on, |d| d.hover(|x| x.bg(t.hover))).child(gpui_kit::svg().path(SharedString::from(format!("tern/sp{s}.svg"))).w(px(18.)).h(px(14.)).text_color(if on { t.on_clay } else { t.mu }))
