@@ -749,7 +749,7 @@ impl Workspace {
                     .on_click(cx.listener(move |w, _, window, cx| w.pick_command(&s2, &nm, window, cx)))
             }).collect::<Vec<_>>();
             d = d.child(div().absolute().occlude().left(px(10.)).right(px(10.)).bottom(px(if multi { 60. } else { 130. })).max_h(px(360.)).flex().flex_col().bg(t.modal).border_1().border_color(t.bd2).rounded(px(14.)).shadow_lg().overflow_hidden()
-                .child(div().id("smlist").flex().flex_col().gap(px(2.)).p(px(6.)).overflow_y_scroll().children(list))
+                .child(div().id("smlist").flex().flex_col().p(px(6.)).overflow_y_scroll().child(div().flex_none().flex().flex_col().gap(px(2.)).children(list)))
                 .child(div().flex().items_center().gap(px(12.)).px(px(12.)).py(px(8.)).border_t_1().border_color(t.bd).text_size(px(12.5)).text_color(t.mu)
                     .child(div().flex().gap(px(3.)).child(kbd(t, "↑↓")).child("navigate")).child(div().flex().gap(px(3.)).child(kbd(t, "⏎")).child("select")).child(div().flex().gap(px(3.)).child(kbd(t, "esc")).child("close")).child(div().flex_1()).child(format!("{n} command{}", if n > 1 { "s" } else { "" }))));
         }
@@ -903,7 +903,7 @@ impl Workspace {
                     .child(format!("{} tokens", fmt_k(a.tokens))).child(format!("{} tool call{}", a.tools, if a.tools == 1 { "" } else { "s" })).when(a.ms > 0, |d| d.child(fmt_ms(a.ms))))
                 .when_some(m.input.as_ref().and_then(|i| i["prompt"].as_str()).map(String::from), |d, pr| d.child(div().flex().flex_col().gap(px(4.)).child(div().text_size(px(12.5)).text_color(t.mu).child("Task given to this agent")).child(div().border_l_2().border_color(t.bd).pl(px(10.)).text_size(px(13.)).text_color(t.mu).italic().child(pr))))
                 .when(a.status == AgentStatus::Running && a.last.is_some(), |d| d.child(div().flex().items_center().gap(px(6.)).text_color(t.mu).child(spin(12., t.clay)).child(a.last.clone().unwrap_or_default())))
-                .children(kids)
+                .child(div().flex_none().flex().flex_col().gap(px(8.)).children(kids))
                 .when(m.kids.is_empty() && a.status == AgentStatus::Running, |d| d.child(div().text_size(px(12.5)).text_color(t.fa).child("Waiting for the agent's first step…")))
                 .when_some(m.result.clone(), |d, r| d.child(div().flex().flex_col().gap(px(4.)).child(div().text_size(px(12.5)).text_color(t.fa).child("Final result handed back")).child(rows::markdown(ElementId::Name(format!("av-res-{}", m.id).into()), &r, t, self.saved.settings.chat_size, cx)))))
             .into_any_element()

@@ -693,6 +693,7 @@ fn a_screen_whose_data_fails_offers_claude_codes_own(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn a_slow_update_shows_its_progress_and_can_be_cancelled(cx: &mut TestAppContext) {
+    let _turn = crate::core::update::PROGRESS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     use crate::ui::update::St;
     let (h, ws) = open(cx, state(json!([]), json!({})));
     let l = crate::core::update::Latest { version: "9.9.9".into(), notes: String::new(), zip: "file:///nonexistent.zip".into(), sha256: "x".into(), pkg: None, date: None, size: Some(17_000_000) };
@@ -761,4 +762,37 @@ fn list_agents_shows_what_claude_code_reports(cx: &mut TestAppContext) {
     cx.update(|cx| ws.update(cx, |w, cx| w.close_screen("s", cx)));
     frame(cx, h); focus_box(cx, h, &ws); input(cx, h, "/list-agents"); press(cx, h, "enter");
     assert_eq!(cx.read(|cx| ws.read(cx).panes_ui["s"].screen.clone()), Some("listagents".into()));
+}
+
+/// A Settings hint that wraps gets the room for all its lines (it used to be one line tall and spill into the next row).
+fn settings_rows_hold_their_text(cx: &mut TestAppContext, width: f32) {
+    let mut st = state(json!([]), json!({})); st["settings"]["uiZoom"] = json!(1.1); st["projects"][0]["name"] = json!("orca-blue-orig-facility-sme");
+    let (h, ws) = open_sized(cx, st, width, 720.);
+    frame(cx, h);
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.open_overlay("settings", window, cx))).unwrap();
+    frame(cx, h);
+    let get = |k: &str| crate::ui::kit::PROBES.with(|p| p.borrow().get(k).copied()).unwrap_or_else(|| panic!("{k} not drawn"));
+    let one_line = get("set-hint:Copy on select").size.height;
+    let long = get("set-hint:Build memory");
+    assert!(long.size.height >= one_line * 1.8, "the long Build memory hint wraps and its box holds both lines: {long:?} vs one line {one_line:?}");
+    // and the next row starts below it
+    let next = get("set-ctl:Parallel builds");
+    assert!(next.origin.y >= long.origin.y + long.size.height - px(1.), "the next row starts below the wrapped hint: {next:?} after {long:?}");
+}
+#[gpui_kit::test]
+fn settings_rows_hold_their_text_wide(cx: &mut TestAppContext) { settings_rows_hold_their_text(cx, 1440.) }
+#[gpui_kit::test]
+fn settings_rows_hold_their_text_narrow(cx: &mut TestAppContext) { settings_rows_hold_their_text(cx, 800.) }
+
+/// In a screen that has to scroll, a row keeps its height: a long value under its name stays inside its row
+/// (rows used to be squeezed to their minimum height, and the value ran into the next row).
+#[gpui_kit::test]
+fn screen_rows_keep_their_height_when_the_screen_scrolls(cx: &mut TestAppContext) {
+    let (h, ws) = open_sized(cx, state(json!([]), json!({})), 1200., 600.);
+    let mut rows = vec![json!({"label": "cwd", "value": "/private/tmp/a/rather/long/working/folder/path/for/the/session/that/goes/on"})];
+    for i in 0..30 { rows.push(json!({"label": format!("Row {i}"), "value": "short"})); }
+    show_screen(cx, h, &ws, "status", json!({"sections": [{"title": "Session", "rows": rows}]}));
+    let get = |k: &str| crate::ui::kit::PROBES.with(|p| p.borrow().get(k).copied()).unwrap_or_else(|| panic!("{k} not drawn"));
+    let (row, val) = (get("scr-row:cwd"), get("scr-val:cwd"));
+    assert!(val.origin.y + val.size.height <= row.origin.y + row.size.height + px(1.), "the long value stays inside its row: value {val:?} row {row:?}");
 }
