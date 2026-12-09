@@ -10,3 +10,6 @@ pub mod keymap;
 pub mod tasks;
 pub mod update;
 pub mod cli;
+pub mod commands;
+pub mod claude_health;
+pub mod cli_check;

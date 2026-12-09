@@ -55,6 +55,8 @@ fn main() {
     if std::env::args().any(|a| a == clieng::HOOK_FLAG) { clieng::hook_main(); return }
     if std::env::args().any(|a| a == clieng::STATUS_FLAG) { clieng::status_main(); return }
     if std::env::args().any(|a| a == publish::FLAG) { publish::mcp_main(); return }
+    // a developer tool: check the installed Claude Code against native/claude-commands.toml (scripts/check-claude-cli.sh)
+    if std::env::args().any(|a| a == core::cli_check::FLAG) { std::process::exit(core::cli_check::main(std::env::args().any(|a| a == "--update"))) }
     let open = std::env::args().nth(1).filter(|a| !a.starts_with('-'));
     // folders and files sent by macOS (`tern .`, Finder "Open With", drag onto the Dock icon)
     let (open_tx, open_rx) = futures::channel::mpsc::unbounded::<String>();

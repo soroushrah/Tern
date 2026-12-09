@@ -1,0 +1,550 @@
+# Every Claude Code `/` command Tern knows, and how Tern shows it.
+# This file is the source of truth: the chat's / menu, the screens Tern opens, COMMANDS.md and the CLI check all read it.
+#
+# kind:  screen = Tern's own view (`screen` names it)   action = Tern does it itself
+#        skill  = Claude works on it in the chat        cli    = passed to Claude Code (the CLI's own screen in the CLI engine)
+# data:  where a screen's numbers come from (control:<request> on Claude's control channel, file:, init:, shell:, stream:)
+# fields: JSON paths a control: screen reads; scripts/check-claude-cli.py verifies them against each new Claude Code (* = every item)
+# interactive_only: not listed by `claude -p` (exists only in the interactive CLI), so the check cannot see it
+# wanted: a Tern screen we would like to build for it
+
+[cli]
+version = "2.1.340"   # the Claude Code version this file was last checked against
+checked = "2026-12-09"
+
+[[command]]
+name = "resume"
+kind = "action"
+desc = "Resume a past conversation in this project"
+data = "file:~/.claude/projects/*.jsonl"
+interactive_only = true
+
+[[command]]
+name = "clear"
+kind = "action"
+desc = "Start a fresh session"
+args = "[name]"
+
+[[command]]
+name = "new"
+kind = "action"
+desc = "Start a fresh session"
+tern_only = true
+
+[[command]]
+name = "compact"
+kind = "action"
+desc = "Summarize the conversation to free context"
+args = "<optional custom summarization instructions>"
+
+[[command]]
+name = "model"
+kind = "action"
+desc = "Choose the model"
+args = "<model>"
+data = "control:list_models"
+fields = ["/models/*/value", "/models/*/displayName", "/models/*/description"]
+
+[[command]]
+name = "mcp"
+kind = "screen"
+screen = "mcp"
+desc = "MCP servers and their state"
+args = "[reconnect|enable|disable [<server>|all]]"
+data = "control:mcp_status"
+fields = ["/mcpServers"]
+
+[[command]]
+name = "agents"
+kind = "screen"
+screen = "agents"
+desc = "Available sub-agents"
+data = "init:agents"
+
+[[command]]
+name = "skills"
+kind = "screen"
+screen = "skills"
+desc = "Available skills"
+data = "init:skills"
+interactive_only = true
+
+[[command]]
+name = "plugins"
+kind = "screen"
+screen = "plugins"
+desc = "Installed plugins"
+data = "init:plugins"
+interactive_only = true
+
+[[command]]
+name = "usage"
+kind = "screen"
+screen = "usage"
+desc = "Plan usage and resets"
+data = "control:get_usage"
+fields = ["/subscription_type", "/rate_limits", "/session/total_cost_usd"]
+
+[[command]]
+name = "context"
+kind = "screen"
+screen = "context"
+desc = "Context window fill"
+data = "control:get_context_usage"
+fields = ["/totalTokens", "/maxTokens", "/model", "/categories/*/name", "/categories/*/tokens"]
+
+[[command]]
+name = "cost"
+kind = "screen"
+screen = "cost"
+desc = "Tokens and cost of this session"
+data = "stream:result usage"
+interactive_only = true
+
+[[command]]
+name = "status"
+kind = "screen"
+screen = "status"
+desc = "Model, folder, session"
+data = "control:get_status"
+fields = ["/sections/*/title", "/sections/*/rows/*/value"]
+interactive_only = true
+
+[[command]]
+name = "memory"
+kind = "screen"
+screen = "memory"
+desc = "Edit CLAUDE.md"
+data = "file:CLAUDE.md"
+interactive_only = true
+
+[[command]]
+name = "help"
+kind = "screen"
+screen = "help"
+desc = "What you can do here"
+interactive_only = true
+
+[[command]]
+name = "rename"
+kind = "action"
+desc = "Rename this session"
+args = "[name]"
+
+[[command]]
+name = "effort"
+kind = "action"
+desc = "Choose how hard Claude thinks"
+args = "<low|medium|high|xhigh|max|auto|ultracode [on|off]>"
+
+[[command]]
+name = "copy"
+kind = "action"
+desc = "Copy the whole conversation"
+interactive_only = true
+
+[[command]]
+name = "export"
+kind = "action"
+desc = "Save the conversation as Markdown"
+interactive_only = true
+
+[[command]]
+name = "diff"
+kind = "action"
+desc = "Review the files Claude changed"
+tern_only = true
+
+[[command]]
+name = "config"
+kind = "screen"
+screen = "config"
+aliases = ["settings"]
+desc = "Claude settings (model, style, env…)"
+args = "key=value"
+data = "file:~/.claude/settings.json"
+
+[[command]]
+name = "permissions"
+kind = "screen"
+screen = "permissions"
+desc = "Allow / ask / deny rules"
+data = "file:settings.json (permissions)"
+interactive_only = true
+
+[[command]]
+name = "hooks"
+kind = "screen"
+screen = "hooks"
+desc = "Commands that run around tool calls"
+data = "file:settings.json (hooks)"
+interactive_only = true
+
+[[command]]
+name = "doctor"
+kind = "screen"
+screen = "doctor"
+desc = "Check install, sign-in, settings, MCP"
+args = "[prompt-audit [<path>]]"
+data = "shell:claude doctor checks"
+
+[[command]]
+name = "login"
+kind = "screen"
+screen = "account"
+desc = "Sign in to Anthropic"
+data = "shell:claude auth"
+interactive_only = true
+
+[[command]]
+name = "logout"
+kind = "screen"
+screen = "account"
+desc = "Sign out"
+data = "shell:claude auth"
+interactive_only = true
+
+[[command]]
+name = "output-style"
+kind = "screen"
+screen = "style"
+desc = "How Claude writes"
+args = "[style]"
+data = "file:settings.json (outputStyle)"
+
+[[command]]
+name = "theme"
+kind = "screen"
+screen = "theme"
+desc = "Dark / light, fonts, size, vim keys"
+interactive_only = true
+
+[[command]]
+name = "add-dir"
+kind = "screen"
+screen = "adddir"
+desc = "Give Claude another folder"
+interactive_only = true
+
+[[command]]
+name = "rewind"
+kind = "screen"
+screen = "rewind"
+desc = "Go back to an earlier message"
+data = "file:session transcript"
+interactive_only = true
+
+[[command]]
+name = "vim"
+kind = "action"
+desc = "Toggle vim keys in the message box"
+interactive_only = true
+
+[[command]]
+name = "color"
+kind = "action"
+desc = "Colour this session's tab"
+args = "[red|blue|green|yellow|purple|orange|pink|cyan|default]"
+
+[[command]]
+name = "focus"
+kind = "action"
+desc = "Hide tool calls, read just the answers"
+args = "[on|off]"
+
+[[command]]
+name = "reload-plugins"
+kind = "action"
+desc = "Restart Claude to reload plugins and settings"
+args = "[--force]"
+
+[[command]]
+name = "terminal"
+kind = "action"
+aliases = ["cli"]
+desc = "Continue this conversation in the interactive Claude Code CLI (terminal panel) — e.g. for Artifacts"
+tern_only = true
+
+[[command]]
+name = "restart"
+kind = "action"
+desc = "Restart Claude for this session (same conversation; reloads tools, MCP, settings)"
+tern_only = true
+
+[[command]]
+name = "bug"
+kind = "action"
+desc = "Report a problem to Anthropic"
+interactive_only = true
+
+[[command]]
+name = "ide"
+kind = "screen"
+screen = "ide"
+desc = "About the IDE connection"
+interactive_only = true
+
+[[command]]
+name = "btw"
+kind = "screen"
+screen = "side"
+aliases = ["side"]
+desc = "Ask a side question without interrupting"
+interactive_only = true
+
+[[command]]
+name = "changes"
+kind = "screen"
+screen = "workspace"
+desc = "Files Claude changed, with line counts"
+tern_only = true
+
+[[command]]
+name = "ultrareview"
+kind = "screen"
+screen = "ultra"
+desc = "Cloud multi-agent review of this branch"
+
+[[command]]
+name = "remote-control"
+kind = "screen"
+screen = "remote"
+aliases = ["rc"]
+desc = "Let the Claude app continue this session"
+interactive_only = true
+
+[[command]]
+name = "chrome"
+kind = "screen"
+screen = "chrome"
+desc = "Claude in Chrome (browser control)"
+interactive_only = true
+
+[[command]]
+name = "expand"
+kind = "action"
+desc = "Show every tool call and thought (Ctrl+O)"
+tern_only = true
+
+[[command]]
+name = "__remote-workflow"
+kind = "cli"
+desc = "Run the workflow script delivered in this session environment (server-launched sessions only)"
+hidden = true
+
+[[command]]
+name = "advisor"
+kind = "cli"
+desc = "Let Claude consult a stronger model at key moments"
+args = "[fable|opus|sonnet|off]"
+wanted = "picker like /model"
+
+[[command]]
+name = "auto-mode-setup"
+kind = "skill"
+desc = "Teach auto mode about your environment, plus optional rule tweaks"
+args = "[--request-id <uuid>] (--wizard posture=… scope=… depth=… --propose | --expect-sha256 <64-hex> --apply-file <path>)"
+
+[[command]]
+name = "autocompact"
+kind = "cli"
+desc = "Set how full the context gets before auto-summarizing"
+args = "[auto|<tokens>]"
+wanted = "slider in /context"
+
+[[command]]
+name = "batch"
+kind = "skill"
+desc = "Research and plan a large-scale change, then execute it in parallel across 5–30 isolated worktree agents that each open a PR."
+args = "<instruction>"
+
+[[command]]
+name = "claude-api"
+kind = "skill"
+desc = "Reference for the Claude API / Anthropic SDK"
+
+[[command]]
+name = "claude-approvals"
+kind = "skill"
+desc = "Use BEFORE creating, changing, cleaning up or explaining a Claude Approvals policy file (.claude/approvals.yml) or custom classifier (.claude/classifiers/), or answering a question about its check, cost or speed"
+args = "[what to change or explain]"
+
+[[command]]
+name = "code-review"
+kind = "skill"
+desc = "Review the current diff, or a PR number/branch/path target, for correctness bugs (plus broken CLAUDE.md rules and cleanups where the model's recipe covers them; see /simplify) at the effort level given first, before any target (low|medium|high|xhigh|max: from few high-confidence findings to many, some uncertain; ultra: deep multi-agent review in the cloud); with no level given, it reuses the level you typed last"
+args = "[low|medium|high|xhigh|max|ultra] [--fix] [--comment] [<pr#>|<branch>|<path>] [--max-findings <n>|all]"
+
+[[command]]
+name = "dataviz"
+kind = "skill"
+desc = "Use this skill whenever you are about to create ANY chart, graph, plot, dashboard, or data visualization, in ANY output medium"
+
+[[command]]
+name = "debug"
+kind = "skill"
+desc = "Enable debug logging for this session and help diagnose issues"
+args = "[issue description]"
+
+[[command]]
+name = "deep-research"
+kind = "skill"
+desc = "Deep research harness"
+
+[[command]]
+name = "design"
+kind = "cli"
+desc = "Grant or revoke Claude agent access to your Design projects"
+args = "consent | revoke"
+
+[[command]]
+name = "design-consent"
+kind = "cli"
+desc = "Grant Claude agent access to your Design projects"
+
+[[command]]
+name = "design-revoke"
+kind = "cli"
+desc = "Revoke Claude agent access to your Design projects"
+
+[[command]]
+name = "design-sync"
+kind = "skill"
+desc = "Sync a React design system to Claude Design"
+args = "[<project hint, e.g. \"Acme DS\">]"
+
+[[command]]
+name = "extra-usage"
+kind = "cli"
+desc = "Renamed to /usage-credits"
+
+[[command]]
+name = "fast"
+kind = "cli"
+desc = "Toggle fast mode (Opus 5.5)"
+args = "[on|off]"
+wanted = "on/off switch next to the model chip"
+
+[[command]]
+name = "fewer-permission-prompts"
+kind = "skill"
+desc = "Scan your transcripts for common read-only Bash and MCP tool calls, then add a prioritized allowlist to project .claude/settings.json to reduce permission prompts."
+
+[[command]]
+name = "goal"
+kind = "skill"
+desc = "Set a goal"
+wanted = "goal card with progress"
+
+[[command]]
+name = "heapdump"
+kind = "cli"
+desc = "Dump the JS heap to the Desktop; on Linux with no Desktop folder, the home directory"
+
+[[command]]
+name = "import"
+kind = "cli"
+desc = "Import config from another AI coding agent"
+
+[[command]]
+name = "init"
+kind = "skill"
+desc = "Initialize a new CLAUDE.md file with codebase documentation"
+
+[[command]]
+name = "insights"
+kind = "skill"
+desc = "Generate a report analyzing your Claude Code sessions"
+wanted = "report as a card"
+
+[[command]]
+name = "list-agents"
+kind = "cli"
+desc = "List subagents, teammates, and other Claude sessions you can message"
+wanted = "list like /agents"
+
+[[command]]
+name = "loop"
+kind = "skill"
+desc = "Run a prompt or slash command on a recurring interval (e.g"
+args = "[interval] [prompt]"
+
+[[command]]
+name = "plugin-authoring"
+kind = "skill"
+desc = "Make a mod: a change to Claude's own interface or behaviour, such as a theme, a panel or pane that stays beside the chat and updates, a band, status line, toast, slash command, or hook on tool calls"
+
+[[command]]
+name = "recap"
+kind = "skill"
+desc = "Generate a one-line session recap now"
+wanted = "show the recap as a card"
+
+[[command]]
+name = "reload-skills"
+kind = "cli"
+desc = "Pick up skills added or changed on disk during this session"
+
+[[command]]
+name = "run"
+kind = "skill"
+desc = "Launch and drive this project's app to see a change working"
+
+[[command]]
+name = "run-skill-generator"
+kind = "skill"
+desc = "Author or improve the run-<unit> skill - a per-project skill that tells agents how to build, launch, and drive this project's app"
+
+[[command]]
+name = "schedule"
+kind = "skill"
+desc = "Create, update, list, or run cloud scheduled tasks (formerly \"routines\"): each starts a cloud agent on a cron schedule or once at a set time."
+
+[[command]]
+name = "security-review"
+kind = "skill"
+desc = "Complete a security review of the pending changes on the current branch"
+
+[[command]]
+name = "simplify"
+kind = "skill"
+desc = "Review the changed code for reuse, simplification, efficiency, and altitude cleanups, then apply the fixes"
+args = "[<target>]"
+
+[[command]]
+name = "skill-doctor"
+kind = "cli"
+desc = "Show which loaded skills are unused and costing context"
+wanted = "list like /skills"
+
+[[command]]
+name = "team-onboarding"
+kind = "skill"
+desc = "Help teammates ramp on Claude Code with a guide from your usage"
+
+[[command]]
+name = "update-config"
+kind = "skill"
+desc = "Use this skill to configure the Claude Code harness via settings.json"
+
+[[command]]
+name = "usage-credits"
+kind = "cli"
+desc = "Configure usage credits or request them from your admin when you hit a limit"
+wanted = "section in /usage"
+
+[[command]]
+name = "verify"
+kind = "skill"
+desc = "Verify that a code change actually does what it's supposed to by exercising it end-to-end and observing behavior"
+
+[[command]]
+name = "workflow-authoring"
+kind = "skill"
+desc = "Reference for writing a Workflow tool script (script API and gotchas, resume, quality patterns, worked examples)"
+
+[[command]]
+name = "workflow-launch-exec"
+kind = "cli"
+desc = "Execute a server-launched workflow handoff (workflow_launch event sessions only)"
+hidden = true

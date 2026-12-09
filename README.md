@@ -8,6 +8,7 @@ web-view version below used 500 MB to 2 GB.
   After that, Tern updates itself. The installer also adds the `tern` command: `tern .` opens the current folder.
 - **Develop:** see [CONTRIBUTING.md](CONTRIBUTING.md).
 - **Release:** create a `v*` tag; GitHub builds and publishes it. See [RELEASING.md](RELEASING.md).
+- **Claude Code commands:** which `/` commands Tern shows in its own screens: [COMMANDS.md](COMMANDS.md).
 
 The rest of this file describes the earlier web-view app (Tauri + React + CodeMirror) in `src/` and `src-tauri/`.
 
