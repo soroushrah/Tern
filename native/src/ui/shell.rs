@@ -371,7 +371,7 @@ impl Workspace {
             .child(editor::tabs_bar(t, &p.root, &tabs, p.active.as_deref(), &|x| dirty_set.iter().any(|d| d == x), &p.touched, &on, &close));
         match p.active.as_ref().and_then(|x| self.editors.docs.get(x).map(|d| (x.clone(), d.state.clone()))) {
             Some((path, st)) => { a = a.child(editor::crumbs(t, &p.root, &path)).child(div().relative().flex_1().min_h_0().flex().flex_col().child(editor::editor_view(&st, self.saved.settings.font_size))
-                .when_some(self.param_info.clone(), |d, sig| d.child(div().absolute().top(px(8.)).left(px(60.)).max_w(px(640.)).px(px(12.)).py(px(8.)).rounded(px(10.)).bg(t.modal).border_1().border_color(t.bd2).shadow_lg().font_family(crate::theme::MONO).text_size(px(13.)).text_color(t.tx).child(sig)))); }
+                .when_some(self.param_info.clone(), |d, sig| d.child(div().absolute().occlude().top(px(8.)).left(px(60.)).max_w(px(640.)).px(px(12.)).py(px(8.)).rounded(px(10.)).bg(t.modal).border_1().border_color(t.bd2).shadow_lg().font_family(crate::theme::MONO).text_size(px(13.)).text_color(t.tx).child(sig)))); }
             None => { a = a.child(div().flex_1().flex().items_center().justify_center().text_color(t.fa)
                 .child(div().flex().flex_col().items_center().child(div().text_size(px(18.)).font_weight(FontWeight::SEMIBOLD).text_color(t.tx).mb(px(8.)).child("No file open")).child("Press ⇧ ⇧ to search, or pick a file in the tree"))); }
         }
@@ -426,6 +426,7 @@ pub fn bind_keys(cx: &mut App) { cx.bind_keys([gpui_kit::KeyBinding::new("cmd-s"
 
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::ui::kit::set_view_width(window.viewport_size().width);
         // restore the open file of the active project (tabs are opened lazily, like today's Tern)
         if let Some(path) = self.project().and_then(|p| p.active.clone()) {
             if !self.editors.docs.contains_key(&path) { if self.editors.open(&path, window, cx, |w: &mut Workspace, p: &str, cx| { if w.saved.settings.auto_save { w.schedule_save(p.to_string(), cx); } w.lsp_changed(p, cx); cx.notify(); }).is_ok() { if let Some(st) = self.editors.docs.get(&path).map(|d| d.state.clone()) { self.attach_lsp(&path, &st, cx); } } }
@@ -463,7 +464,7 @@ impl Render for Workspace {
         };
         let ov = self.overlay_view(&t, window, cx);
         let choice = self.choice_view(&t, cx);
-        let popup = self.popup.clone().map(|(title, img, z)| div().absolute().inset_0().bg(t.scrim).flex().items_center().justify_center().key_context("Overlay")
+        let popup = self.popup.clone().map(|(title, img, z)| div().absolute().occlude().inset_0().bg(t.scrim).flex().items_center().justify_center().key_context("Overlay")
             .on_mouse_down(gpui_kit::MouseButton::Left, cx.listener(|w, _, _, cx| { w.popup = None; cx.notify(); }))
             .child(div().on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| cx.stop_propagation()).w(gpui_kit::relative(0.86)).h(gpui_kit::relative(0.86)).bg(t.modal).border_1().border_color(t.bd2).rounded(px(16.)).shadow_lg().flex().flex_col().overflow_hidden()
                 .child(div().h(px(48.)).flex().items_center().gap(px(8.)).px(px(16.)).border_b_1().border_color(t.bd).child(div().font_weight(FontWeight::SEMIBOLD).child(title)).child(div().flex_1())
@@ -473,7 +474,7 @@ impl Render for Workspace {
                     .child(chip(&t).id("pz-fit").child("Fit").on_click(cx.listener(|w, _, _, cx| { if let Some(p) = w.popup.as_mut() { p.2 = 1.0; } cx.notify(); })))
                     .child(iconbtn(&t).id("pz-x").hover(|s| s.bg(t.hover)).child(icon("x", 14., t.mu)).on_click(cx.listener(|w, _, _, cx| { w.popup = None; cx.notify(); }))))
                 .child(div().id("pz-body").flex_1().min_h_0().overflow_scroll().p(px(16.)).flex().justify_center().child(gpui_kit::img(gpui_kit::ImageSource::Image(img)).w(gpui_kit::relative(z)).flex_none()))));
-        let askpop = self.ask_pop.clone().map(|(p, text)| div().absolute().left(p.x.min(window.viewport_size().width - gpui_kit::px(150.))).top((p.y - gpui_kit::px(44.)).max(gpui_kit::px(8.))).p(px(3.)).rounded(px(10.)).bg(t.modal).border_1().border_color(t.bd2).shadow_lg()
+        let askpop = self.ask_pop.clone().map(|(p, text)| div().absolute().occlude().left(p.x.min(window.viewport_size().width - gpui_kit::px(150.))).top((p.y - gpui_kit::px(44.)).max(gpui_kit::px(8.))).p(px(3.)).rounded(px(10.)).bg(t.modal).border_1().border_color(t.bd2).shadow_lg()
             .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(div().id("askpop").flex().items_center().gap(px(6.)).px(px(10.)).py(px(5.)).rounded(px(7.)).text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(t.tx).hover(|s| s.bg(t.clay).text_color(t.on_clay)).child(icon("spark", 13., t.clay)).child("Ask Claude")
                 .on_click(cx.listener(move |w, _, window, cx| { w.ask_pop = None; w.ask_claude(text.clone(), window, cx); cx.notify(); }))));
@@ -482,7 +483,7 @@ impl Render for Workspace {
             let n = self.project().map(|p| p.sessions.len()).unwrap_or(0);
             let item = |id: &str, label: &str, danger: bool| div().id(SharedString::from(id.to_string())).relative().child(probe(id.to_string())).flex().items_center().px(px(10.)).h(px(28.)).rounded(px(6.)).text_size(px(13.)).text_color(if danger { t.red } else { t.tx }).hover(|s| s.bg(t.clay).text_color(t.on_clay)).child(label.to_string());
             let (s1, s2, s3, s4) = (sid.clone(), sid.clone(), sid.clone(), sid.clone());
-            div().absolute().left(p.x.min(window.viewport_size().width - gpui_kit::px(200.))).top(p.y).w(px(190.)).p(px(4.)).flex().flex_col().rounded(px(10.)).bg(t.modal).border_1().border_color(t.bd2).shadow_lg()
+            div().absolute().occlude().left(p.x.min(window.viewport_size().width - gpui_kit::px(200.))).top(p.y).w(px(190.)).p(px(4.)).flex().flex_col().rounded(px(10.)).bg(t.modal).border_1().border_color(t.bd2).shadow_lg()
                 .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .child(item("sm-rename", "Rename…", false).on_click(cx.listener(move |w, _, window, cx| w.start_rename(&s1, window, cx))))
                 .child(item("sm-fork", "Fork conversation", false).on_click(cx.listener(move |w, _, _, cx| { w.chat.sess_menu = None; w.fork_session(&s2, cx); cx.notify(); })))

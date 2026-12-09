@@ -62,7 +62,7 @@ impl Workspace {
         let resume = self.sess(sid).and_then(|s| s.convo.cli_id.clone()).map(|c| format!(" --resume {c}")).unwrap_or_default();
         self.run_in_terminal(&format!("Claude /{name}"), &format!("cd '{dir}' && claude{resume} '/{name}'"), cx);
     }
-    fn close_screen(&mut self, sid: &str, cx: &mut Context<Self>) { if let Some(u) = self.panes_ui.get_mut(sid) { u.screen = None; u.screen_data = None; u.screen_input = None; u.picker = None; } cx.notify(); }
+    pub fn close_screen(&mut self, sid: &str, cx: &mut Context<Self>) { if let Some(u) = self.panes_ui.get_mut(sid) { u.screen = None; u.screen_data = None; u.screen_input = None; u.picker = None; } cx.notify(); }
 
     pub fn screen_view(&mut self, t: &Theme, p: &Project, s: &Session, sc: &str, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let sid = s.id.clone();
@@ -179,7 +179,7 @@ impl Workspace {
             _ => body.push(small("Opening…".into()).into_any_element()),
         } }
         let s9 = sid.clone();
-        div().absolute().top(px(34.)).left(px(8.)).right(px(8.)).bottom(px(8.)).bg(t.island).border_1().border_color(t.bd).rounded(px(12.)).shadow_lg().flex().flex_col().overflow_hidden()
+        div().absolute().occlude().top(px(34.)).left(px(8.)).right(px(8.)).bottom(px(8.)).bg(t.island).border_1().border_color(t.bd).rounded(px(12.)).shadow_lg().flex().flex_col().overflow_hidden()
             .child(div().flex().items_center().px(px(12.)).py(px(8.)).border_b_1().border_color(t.bd).child(div().font_weight(FontWeight::BOLD).child(title(sc))).child(div().flex_1())
                 .child(iconbtn(t).id("scr-x").hover(|s| s.bg(t.hover)).child(icon("x", 14., t.mu)).on_click(cx.listener(move |w, _, _, cx| w.close_screen(&s9, cx)))))
             .child(div().id("scr-body").flex_1().min_h_0().overflow_y_scroll().px(px(12.)).py(px(10.)).flex().flex_col().gap(px(8.)).text_size(px(13.5)).children(body))
@@ -209,7 +209,7 @@ impl Workspace {
             let on = cur_effort == v; let s1 = sid.clone(); body.push(opt(format!("e{v}"), l.into(), d.into(), on).on_click(cx.listener(move |w, _, _, cx| { w.set_effort(&s1, v, cx); cx.notify(); })).into_any_element());
         }
         let s9 = sid.clone();
-        div().absolute().top(px(34.)).left(px(8.)).right(px(8.)).bottom(px(8.)).bg(t.island).border_1().border_color(t.bd).rounded(px(12.)).shadow_lg().flex().flex_col().overflow_hidden()
+        div().absolute().occlude().top(px(34.)).left(px(8.)).right(px(8.)).bottom(px(8.)).bg(t.island).border_1().border_color(t.bd).rounded(px(12.)).shadow_lg().flex().flex_col().overflow_hidden()
             .child(div().flex().items_center().px(px(12.)).py(px(8.)).border_b_1().border_color(t.bd).child(div().font_weight(FontWeight::BOLD).child(if which == "model" { "Model & effort" } else { "Effort" })).child(div().flex_1())
                 .child(iconbtn(t).id("pk-x").hover(|s| s.bg(t.hover)).child(icon("x", 14., t.mu)).on_click(cx.listener(move |w, _, _, cx| w.close_screen(&s9, cx)))))
             .child(div().id("pk-body").flex_1().min_h_0().overflow_y_scroll().p(px(8.)).flex().flex_col().gap(px(4.)).children(body))

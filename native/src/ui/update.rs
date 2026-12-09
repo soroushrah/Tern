@@ -138,7 +138,7 @@ impl Workspace {
             St::Checking => ("Checking for updates…".into(), vec![div().flex().items_center().gap(px(8.)).text_color(t.mu).child(spin(13., t.clay)).child("Asking GitHub for the latest release").into_any_element()], vec![]),
             St::UpToDate | St::Idle => return None,
         };
-        Some(div().absolute().right(px(16.)).bottom(px(40.)).w(px(380.)).p(px(16.)).flex().flex_col().gap(px(10.)).rounded(px(14.)).bg(t.modal).border_1().border_color(t.bd2).shadow_lg()
+        Some(div().absolute().occlude().right(px(16.)).bottom(px(40.)).w(fit_w(380.)).p(px(16.)).flex().flex_col().gap(px(10.)).rounded(px(14.)).bg(t.modal).border_1().border_color(t.bd2).shadow_lg()
             .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(div().flex().items_center().gap(px(10.)).child(div().size(px(28.)).rounded(px(8.)).bg(t.clay.opacity(0.15)).flex().items_center().justify_center().child(icon("up", 15., t.clay)))
                 .child(div().flex().flex_col().child(div().font_weight(FontWeight::SEMIBOLD).text_size(px(14.)).text_color(t.tx).child(title)).child(div().text_size(px(12.)).text_color(t.fa).child(format!("You have {}", update::current())))))

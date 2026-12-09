@@ -104,11 +104,11 @@ impl Workspace {
                 .on_click(cx.listener(move |w, _, window, cx| w.choice_pick(it2.clone(), window, cx))).into_any_element());
         }
         let empty = shown.is_empty();
-        Some(div().absolute().inset_0().bg(t.scrim).flex().justify_center().pt(px(90.)).key_context("Choice")
+        Some(div().absolute().occlude().inset_0().bg(t.scrim).flex().justify_center().pt(px(90.)).key_context("Choice")
             .on_mouse_down(gpui_kit::MouseButton::Left, cx.listener(|w, _, window, cx| w.choice_key("esc", window, cx)))
             .on_action(cx.listener(|w, _: &ChUp, window, cx| w.choice_key("up", window, cx))).on_action(cx.listener(|w, _: &ChDown, window, cx| w.choice_key("down", window, cx)))
             .on_action(cx.listener(|w, _: &ChEnter, window, cx| w.choice_key("enter", window, cx))).on_action(cx.listener(|w, _: &ChEsc, window, cx| w.choice_key("esc", window, cx)))
-            .child(div().on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| cx.stop_propagation()).w(px(640.)).max_h(px(560.)).bg(t.modal).border_1().border_color(t.bd2).rounded(px(16.)).shadow_lg().flex().flex_col().overflow_hidden()
+            .child(div().on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| cx.stop_propagation()).w(fit_w(640.)).max_h(px(560.)).bg(t.modal).border_1().border_color(t.bd2).rounded(px(16.)).shadow_lg().flex().flex_col().overflow_hidden()
                 .child(div().h(px(52.)).flex().items_center().gap(px(10.)).px(px(16.)).border_b_1().border_color(t.bd).child(claude_mark(20., None)).child(div().flex_1().child(Input::new(&inp).appearance(false))).child(kbd(t, "esc")))
                 .when(!note.is_empty(), |d| d.child(div().px(px(16.)).pt(px(6.)).text_size(px(12.5)).text_color(t.mu).child(note)))
                 .child(div().id("ch-list").flex_1().min_h(px(60.)).overflow_y_scroll().p(px(8.)).flex().flex_col().gap(px(2.)).children(rows)

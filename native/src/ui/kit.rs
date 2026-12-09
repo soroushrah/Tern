@@ -7,6 +7,11 @@ static ZOOM: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x
 pub fn set_zoom(z: f32) { ZOOM.store(z.clamp(0.7, 2.0).to_bits(), std::sync::atomic::Ordering::Relaxed); }
 pub fn zoom() -> f32 { f32::from_bits(ZOOM.load(std::sync::atomic::Ordering::Relaxed)) }
 pub fn px(v: f32) -> gpui_kit::Pixels { gpui_kit::px(v * zoom()) }
+thread_local! { static VIEW_W: std::cell::Cell<gpui_kit::Pixels> = const { std::cell::Cell::new(gpui_kit::px(100000.)) }; }
+/// The window's width, set at the start of every frame (popups size themselves to it).
+pub fn set_view_width(w: gpui_kit::Pixels) { VIEW_W.with(|c| c.set(w)); }
+/// A popup's width: its own (zoomed), but never wider than the window, keeping a 16-point margin on each side.
+pub fn fit_w(w: f32) -> gpui_kit::Pixels { px(w).min(VIEW_W.with(|c| c.get()) - gpui_kit::px(32.)).max(gpui_kit::px(200.)) }
 
 /// <Icon n=… s=… c=…>: Tern's 24×24 line icons, stroke 1.6
 pub fn icon(name: &str, size: f32, color: Hsla) -> gpui_kit::Svg {

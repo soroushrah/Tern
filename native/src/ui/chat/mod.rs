@@ -640,7 +640,7 @@ impl Workspace {
     fn jump_buttons(&self, t: &Theme, sid: &str, cx: &mut Context<Self>) -> AnyElement {
         let b = |id: String, l: &'static str| div().id(SharedString::from(id.clone())).relative().child(probe(id)).size(px(24.)).rounded(px(12.)).border_1().border_color(t.bd).bg(t.island2).text_color(t.mu).text_size(px(12.)).flex().items_center().justify_center().hover(|s| s.text_color(t.tx)).child(l);
         let (s1, s2) = (sid.to_string(), sid.to_string());
-        div().absolute().right(px(10.)).top(px(46.)).flex().flex_col().gap(px(4.))
+        div().absolute().occlude().right(px(10.)).top(px(46.)).flex().flex_col().gap(px(4.))
             .child(b(format!("jumpup-{sid}"), "↑").on_click(cx.listener(move |w, _, _, cx| w.jump(&s1, -1, cx))))
             .child(b(format!("jumpdown-{sid}"), "↓").on_click(cx.listener(move |w, _, _, cx| w.jump(&s2, 1, cx))))
             .into_any_element()
@@ -747,7 +747,7 @@ impl Workspace {
                     .on_mouse_move(cx.listener(move |w, _, _, cx| { if let Some(u) = w.ui(&s1) { if u.sel != i { u.sel = i; cx.notify(); } } }))
                     .on_click(cx.listener(move |w, _, window, cx| w.pick_command(&s2, &nm, window, cx)))
             }).collect::<Vec<_>>();
-            d = d.child(div().absolute().left(px(10.)).right(px(10.)).bottom(px(if multi { 60. } else { 130. })).max_h(px(360.)).flex().flex_col().bg(t.modal).border_1().border_color(t.bd2).rounded(px(14.)).shadow_lg().overflow_hidden()
+            d = d.child(div().absolute().occlude().left(px(10.)).right(px(10.)).bottom(px(if multi { 60. } else { 130. })).max_h(px(360.)).flex().flex_col().bg(t.modal).border_1().border_color(t.bd2).rounded(px(14.)).shadow_lg().overflow_hidden()
                 .child(div().id("smlist").flex().flex_col().gap(px(2.)).p(px(6.)).overflow_y_scroll().children(list))
                 .child(div().flex().items_center().gap(px(12.)).px(px(12.)).py(px(8.)).border_t_1().border_color(t.bd).text_size(px(12.5)).text_color(t.mu)
                     .child(div().flex().gap(px(3.)).child(kbd(t, "↑↓")).child("navigate")).child(div().flex().gap(px(3.)).child(kbd(t, "⏎")).child("select")).child(div().flex().gap(px(3.)).child(kbd(t, "esc")).child("close")).child(div().flex_1()).child(format!("{n} command{}", if n > 1 { "s" } else { "" }))));
@@ -760,7 +760,7 @@ impl Workspace {
                     .on_mouse_move(cx.listener(move |w, _, _, cx| { if let Some(u) = w.ui(&s1) { if u.sel != i { u.sel = i; cx.notify(); } } }))
                     .on_click(cx.listener(move |w, _, window, cx| { let t = regex::Regex::new(r"@([^\s@]*)$").unwrap().replace(&w.draft(&s2), format!("@{f2} ")).to_string(); w.set_text(&s2, &t, window, cx); }))
             }).collect::<Vec<_>>();
-            d = d.child(div().absolute().left(px(10.)).right(px(10.)).bottom(px(if multi { 60. } else { 130. })).flex().flex_col().p(px(6.)).bg(t.modal).border_1().border_color(t.bd2).rounded(px(14.)).shadow_lg().children(list));
+            d = d.child(div().absolute().occlude().left(px(10.)).right(px(10.)).bottom(px(if multi { 60. } else { 130. })).flex().flex_col().p(px(6.)).bg(t.modal).border_1().border_color(t.bd2).rounded(px(14.)).shadow_lg().children(list));
         }
         if !s.convo.tasks.is_empty() {
             d = d.child(wrap(div().flex().gap(px(6.)).flex_wrap().children(s.convo.tasks.iter().map(|tk| { let (s1, id) = (sid.clone(), tk.id.clone()); achip(t, SharedString::from(format!("task-{}", tk.id))).child(div().size(px(8.)).rounded(px(4.)).bg(t.clay)).child(if tk.description.is_empty() { tk.kind.clone() } else { tk.description.clone() }).on_click(cx.listener(move |w, _, _, cx| { if let Some(u) = w.ui(&s1) { u.task = Some(id.clone()); } w.open_screen(&s1, "task", cx); })) })).into_any_element()));
@@ -873,7 +873,7 @@ impl Workspace {
         if s.engine.as_deref() == Some("cli") && s.cli_term.is_some() { out.push(self.cli_drawer(t, s, window, cx)); }
         if self.confirm_bypass_for.as_deref() == Some(sid.as_str()) {
             let (s1, s2) = (sid.clone(), sid.clone());
-            out.push(div().absolute().inset_0().bg(t.scrim).flex().items_center().justify_center().child(div().w(px(420.)).p(px(18.)).rounded(px(14.)).bg(t.modal).border_1().border_color(t.bd2).flex().flex_col().gap(px(14.))
+            out.push(div().absolute().occlude().inset_0().bg(t.scrim).flex().items_center().justify_center().child(div().w(fit_w(420.)).p(px(18.)).rounded(px(14.)).bg(t.modal).border_1().border_color(t.bd2).flex().flex_col().gap(px(14.))
                 .child(div().child("Skip permissions starts Claude with --dangerously-skip-permissions: it runs any command and edits any file without asking. Continue?"))
                 .child(div().flex().gap(px(8.)).justify_end().child(ghost(t).id("byp-no").child("Cancel").on_click(cx.listener(move |w, _, _, cx| { w.confirm_bypass_for = None; let _ = &s1; cx.notify(); })))
                     .child(primary(t).id("byp-yes").child("Continue").on_click(cx.listener(move |w, _, _, cx| { w.confirm_bypass_for = None; w.set_mode(&s2, "bypassPermissions", cx); }))))).into_any_element());
@@ -886,7 +886,7 @@ impl Workspace {
         let s1 = sid.clone(); let s2 = sid.clone();
         let ctx = RowCtx { sid: sid.clone(), idx: 99999, ws: cx.weak_entity(), live: is_busy(s), expand: false, open: self.panes_ui[&sid].open.clone(), show_thinking: true, chat_size: self.saved.settings.chat_size, ask: None, plan_rev: false, plan_fb: None, hide_raw_tool: false, ask_inputs: vec![], ask_focus: None };
         let kids: Vec<AnyElement> = m.kids.iter().enumerate().filter_map(|(i, k)| rows::kid_row(t, k, &ctx, &format!("av{i}"), cx)).collect();
-        div().absolute().top(px(34.)).left(px(8.)).right(px(8.)).bottom(px(8.)).bg(t.island).border_1().border_color(t.bd).rounded(px(12.)).shadow_lg().flex().flex_col().overflow_hidden()
+        div().absolute().occlude().top(px(34.)).left(px(8.)).right(px(8.)).bottom(px(8.)).bg(t.island).border_1().border_color(t.bd).rounded(px(12.)).shadow_lg().flex().flex_col().overflow_hidden()
             .child(div().flex().items_center().px(px(12.)).py(px(8.)).border_b_1().border_color(t.bd)
                 .child(chip(t).id("av-back").child("← Main").on_click(cx.listener(move |w, _, _, cx| w.open_agent(&s1, None, cx))))
                 .child(div().ml(px(10.)).font_weight(FontWeight::SEMIBOLD).child(if a.description.is_empty() { "Sub-agent".to_string() } else { a.description.clone() }))
