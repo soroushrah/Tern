@@ -122,6 +122,13 @@ impl Workspace {
                 if let Some(s) = snapshot { cx.background_executor().spawn(async move { store::save(&s) }).await; }
             }
         }).detach();
+        // developer aid: TERN_OPEN_SCREEN=usage opens that chat screen in the active session (screenshots, checks)
+        if let Ok(sc) = std::env::var("TERN_OPEN_SCREEN") {
+            cx.spawn(async move |w, cx| {
+                cx.background_executor().timer(std::time::Duration::from_secs(2)).await;
+                let _ = w.update(cx, |w, cx| { if let Some(sid) = w.project().and_then(|p| p.active_session.clone()) { w.show_claude = true; w.open_screen(&sid, &sc, cx); } });
+            }).detach();
+        }
         // test hook: TERN_AUTOSEND="first message;;second message" sends each into the active session after the previous turn ended
         if let Ok(script) = std::env::var("TERN_AUTOSEND") {
             cx.spawn(async move |w, cx| {

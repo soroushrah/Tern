@@ -11,5 +11,20 @@
       "name": "text",
       "tokens": 0
     }
-  ]
+  ],
+  "autoCompactThreshold": 967000,
+  "isAutoCompactEnabled": true,
+  "skills": {
+    "tokens": 0,
+    "skillFrontmatter": [
+      {
+        "name": "text",
+        "tokens": 0
+      },
+      {
+        "name": "text",
+        "tokens": 0
+      }
+    ]
+  }
 }
