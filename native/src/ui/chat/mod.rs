@@ -6,6 +6,8 @@ pub mod rows;
 pub mod screens;
 pub mod cliterm;
 pub mod admin;
+pub mod scroller;
+pub mod vlist;
 
 use crate::core::claude::{AgentStatus, Msg, Tool, ToolState};
 use crate::core::session::Status;
@@ -14,7 +16,7 @@ use crate::theme::{Theme, MONO};
 use crate::ui::kit::*;
 use crate::ui::shell::{hex, Workspace};
 use gpui_component::input::{InputEvent, InputState, Textarea, TextareaState};
-use gpui_component::message_scroller::{MessageScroller, MessageScrollerState};
+use scroller::{chat_scroller, ChatScrollerState};
 use gpui_component::Sizable;
 use gpui_kit::prelude::*;
 use gpui_kit::{div, AnyElement, App, Context, ElementId, Entity, FontWeight, Hsla, SharedString, Subscription, Window};
@@ -56,7 +58,7 @@ pub enum Row { Msg(usize), Activity, BgAgents }
 /// One pane's own state (SessionPane's useState / useRef).
 pub struct PaneUi {
     pub input: Entity<TextareaState>,
-    pub scroller: Entity<MessageScrollerState>,
+    pub scroller: Entity<ChatScrollerState>,
     pub list: Entity<ChatList>,
     pub rows: Rc<Vec<Row>>,
     pub fps: Vec<u64>,
@@ -79,6 +81,8 @@ pub struct PaneUi {
     pub vim_normal: bool, pub vim_pending: bool,
     pub files: Option<Vec<String>>,
     pub folder_menu: bool,
+    /// this pane's own text selection: a drag in one chat never selects in the one beside it
+    pub sel_scope: gpui_base::TextSelectionScopeId,
     pub status_line: String, pub status_key: (u64, Status),
     pub screen_input: Option<Entity<InputState>>,
     pub admin: admin::AdminUi,
@@ -104,7 +108,7 @@ fn running_tool(l: &[Msg], only_bash: bool) -> Option<&Tool> { for m in l.iter()
 
 /// What a session's conversation view shows; rebuilt only when one of these changes (`key`).
 pub struct ListSnap {
-    pub key: u64, sid: String, ws: gpui_kit::WeakEntity<Workspace>, scroller: Entity<MessageScrollerState>, rows: Rc<Vec<Row>>, sess: Rc<Session>, t: Theme, cfont: &'static str, multi: bool,
+    pub key: u64, sid: String, ws: gpui_kit::WeakEntity<Workspace>, scroller: Entity<ChatScrollerState>, rows: Rc<Vec<Row>>, sess: Rc<Session>, t: Theme, cfont: &'static str, multi: bool,
     expand: bool, open: HashMap<String, bool>, show_thinking: bool, chat_size: f32, ask: HashMap<String, AskUi>,
     plan_fb: HashMap<String, Entity<gpui_component::input::InputState>>, ask_inputs: HashMap<String, (Vec<Entity<gpui_component::input::InputState>>, gpui_kit::FocusHandle)>, find_q: String,
 }
@@ -113,11 +117,11 @@ pub struct ListSnap {
 #[derive(Default)]
 pub struct ChatList { pub snap: Option<Rc<ListSnap>> }
 impl Render for ChatList {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         #[cfg(test)] LIST_RENDERS.with(|c| c.set(c.get() + 1));
         let Some(sn) = self.snap.clone() else { return div().size_full().into_any_element() };
         let scroller = sn.scroller.clone();
-        div().size_full().flex().flex_col().pt(px(12.)).child(MessageScroller::new(SharedString::from(format!("stream-{}", sn.sid)), scroller, move |i: usize, _window: &mut Window, cx: &mut App| {
+        div().size_full().flex().flex_col().pt(px(12.)).child(div().flex_1().min_h_0().child(chat_scroller(SharedString::from(format!("stream-{}", sn.sid)), &scroller, "↓ Latest", move |i: usize, _window: &mut Window, cx: &mut App| {
             rows::FIND_Q.with(|f| *f.borrow_mut() = sn.find_q.clone());
             let Some(row) = sn.rows.get(i).cloned() else { return div().into_any_element() };
             let s = &sn.sess; let tt = sn.t;
@@ -135,7 +139,7 @@ impl Render for ChatList {
                     div().flex().items_center().gap(px(8.)).text_size(px(13.)).text_color(tt.mu).child(spin(13., tt.clay)).child(format!("{n} agent{} still working in the background · Claude continues when {} back", if n > 1 { "s are" } else { " is" }, if n > 1 { "they report" } else { "it reports" })).into_any_element() }
             };
             div().w_full().flex().justify_center().pb(px(12.)).font_family(sn.cfont).child(div().w_full().max_w(px(920.)).px(px(if sn.multi { 12. } else { 14. })).min_w_0().child(el)).into_any_element()
-        }).with_row_style(gpui_kit::StyleRefinement::default().pb(px(0.)).px(px(0.))).with_jump_button_label("↓ Latest").flex_1().min_h_0()).into_any_element()
+        }, window, cx))).into_any_element()
     }
 }
 
@@ -164,7 +168,7 @@ impl Workspace {
         let draft = self.chat.drafts.get(sid).cloned().unwrap_or_default();
         let input = cx.new(|cx| TextareaState::new(window, cx).auto_grow(2, 12).placeholder("Ask Claude…").submit_on_enter(true));
         if !draft.is_empty() { input.update(cx, |s, cx| s.set_value(draft, window, cx)); }
-        let scroller = cx.new(|cx| MessageScrollerState::new(0, cx));
+        let scroller = cx.new(|cx| ChatScrollerState::new(0, cx));
         let s1 = sid.to_string(); let s2 = sid.to_string();
         let sub = cx.subscribe(&input, move |w: &mut Workspace, st, ev: &InputEvent, cx| match ev {
             InputEvent::Change => {
@@ -180,7 +184,7 @@ impl Workspace {
         self.panes_ui.insert(sid.to_string(), PaneUi { input, scroller, list: cx.new(|_| ChatList::default()), rows: Rc::new(vec![]), fps: vec![], ui_ver: 0, seen_ver: 0, pending_text: RefCell::new(None), open: HashMap::new(), expand_all: false, focus_mode: false,
             find: None, find_only: false, find_cur: 0, agent: None, task: None, sel: 0, dismissed: false, menu_key: String::new(), hist_idx: -1, hist_draft: String::new(), imgs: vec![], improving: false, undo_text: None,
             hide_changed: 0, show_done: false, screen: None, picker: None, ask: HashMap::new(), ask_inputs: HashMap::new(), plan_fb: HashMap::new(), chord_x: 0, vim_normal: false, vim_pending: false, files: None, folder_menu: false, status_line: String::new(), status_key: (u64::MAX, Status::Idle),
-            screen_input: None, admin: Default::default(), screen_data: None, placeholder: "Ask Claude…", _subs: vec![sub], comp_w: Rc::new(std::cell::Cell::new(0.)), more_menu: false });
+            screen_input: None, admin: Default::default(), screen_data: None, placeholder: "Ask Claude…", _subs: vec![sub], comp_w: Rc::new(std::cell::Cell::new(0.)), more_menu: false, sel_scope: gpui_base::TextSelectionScopeId::new() });
     }
     fn ui(&mut self, sid: &str) -> Option<&mut PaneUi> { self.panes_ui.get_mut(sid) }
     /// A step of the spinners: the window, and the conversations of working sessions (their activity line and running
@@ -662,7 +666,16 @@ impl Workspace {
         let ov = self.overlays(t, p, &s, window, cx);
         let sid3 = sid.clone(); let sid4 = sid.clone();
         let pane_ix = index; let tdrop = *t;
-        div().id(SharedString::from(format!("pane-{sid}"))).key_context("Pane")
+        // Chats side by side: only the one the pointer is over takes part in a text selection, so a drag in one never
+        // selects text in another. The window keeps its own (default) selection scope active, so the others get a
+        // scope of their own, where nothing can be selected.
+        let scope = self.panes_ui.get(&sid).map(|u| u.sel_scope).unwrap_or_default();
+        let owner = self.chat.sel_pane.clone().or_else(|| p.active_session.clone());
+        let inert = multi && owner.as_deref() != Some(sid.as_str());
+        let sid5 = sid.clone();
+        use gpui_base::ElementExt as _;
+        let el = div().id(SharedString::from(format!("pane-{sid}"))).key_context("Pane")
+            .on_mouse_move(cx.listener(move |w, e: &gpui_kit::MouseMoveEvent, _, cx| { if e.pressed_button.is_none() && w.chat.sel_pane.as_deref() != Some(sid5.as_str()) { w.select_in_pane(&sid5, cx); } }))
             .when(multi, |d| d.drag_over::<PaneDrag>(move |st, dr: &PaneDrag, _, _| if dr.from != pane_ix { st.border_color(tdrop.clay).bg(tdrop.clay.opacity(0.06)) } else { st })
                 .on_drop(cx.listener(move |w, dr: &PaneDrag, _, cx| { if dr.from != pane_ix { w.swap_panes(dr.from, pane_ix, cx); } }))).relative().flex_1().min_w_0().min_h_0().flex().flex_col().rounded(px(14.))
             .when(multi, |d| d.bg(t.island2).border_1().border_color(if focused { t.clay.opacity(0.55) } else { t.bd }).overflow_hidden().when(!focused, |d| d.opacity(0.93)))
@@ -677,8 +690,14 @@ impl Workspace {
             .child(stream)
             .when(!s.convo.msgs.is_empty(), |d| d.child(self.jump_buttons(t, &sid, cx)))
             .child(dock)
-            .children(ov)
-            .into_any_element()
+            .children(ov);
+        if inert { el.text_selection_scope(scope).into_any_element() } else { el.into_any_element() }
+    }
+    /// Text in this chat can be selected now (and no longer in the others): their conversations register again.
+    pub fn select_in_pane(&mut self, sid: &str, cx: &mut Context<Self>) {
+        self.chat.sel_pane = Some(sid.to_string());
+        for u in self.panes_ui.values() { u.list.update(cx, |_, cx| cx.notify()); }
+        cx.notify();
     }
 
     fn pane_header(&self, t: &Theme, s: &Session, index: usize, multi: bool, cx: &mut Context<Self>) -> AnyElement {

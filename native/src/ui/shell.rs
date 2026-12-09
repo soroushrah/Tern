@@ -181,12 +181,12 @@ impl Workspace {
  if w.saved.settings.auto_save { w.flush_saves(cx); } store::save(&crate::ui::chat::logic::slim_saved(&w.saved)); async {} }).detach();
         w
     }
-    /// After a mouse-up: if text is selected in the editor, a terminal or a reply, offer Ask Claude next to it.
+    /// After a mouse-up: if text is selected in the editor or a terminal, offer Ask Claude next to it.
     fn selection_popup(&mut self, pos: gpui_kit::Point<gpui_kit::Pixels>, window: &mut Window, cx: &mut Context<Self>) {
         let mut text: Option<String> = None;
         if self.center == Center::Editor { if let Some(p) = self.project().and_then(|p| p.active.clone()) { if let Some(d) = self.editors.docs.get(&p) { let st = d.state.read(cx); if !st.selected_range().is_empty() && gpui_kit::Focusable::focus_handle(st, cx).is_focused(window) { text = self.selection_ref(cx); } } } }
-        if text.is_none() { for t in &self.terms { if let Some(sel) = t.surf.sel { if sel.0 != sel.1 { let s = crate::ui::chat::cliterm::selected_text(&t.surf.parser, sel); if !s.trim().is_empty() { text = Some(format!("Regarding this terminal output:\n```\n{}\n```\n", s.trim())); } } } } }
-        if text.is_none() && gpui_base::TextSelection::has_selection(window, cx) { let s = gpui_base::TextSelection::selected_text(window, cx); if !s.trim().is_empty() { text = Some(format!("> {}\n\n", s.trim().replace('\n', "\n> "))); } }
+        if text.is_none() { for t in self.terms.iter_mut() { if let Some(sel) = t.surf.sel { if sel.0 != sel.1 { let s = crate::ui::chat::cliterm::selected_text(&mut t.surf.parser, sel); if !s.trim().is_empty() { text = Some(format!("Regarding this terminal output:\n```\n{}\n```\n", s.trim())); } } } } }
+        // not for text selected in the chat: there a selection is copied by itself, and a button over it only gets in the way
         let new = text.map(|t| (pos, t));
         if new.is_some() != self.ask_pop.is_some() || new.is_some() { self.ask_pop = new; cx.notify(); }
     }

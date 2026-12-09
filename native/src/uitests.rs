@@ -171,6 +171,39 @@ fn something_else_can_be_typed_in_the_question_card(cx: &mut TestAppContext) {
     assert!(cx.read(|cx| matches!(ws.read(cx).sess("s").unwrap().convo.msgs[1], crate::core::claude::Msg::Ask { state: crate::core::claude::AskState::Answered, .. })));
 }
 
+/// A question Claude asks can be copied: its text selected by dragging, or all of it (with the options) by Copy. Picking
+/// an option with a click still works, and a drag over an option's text selects it without picking it.
+#[gpui_kit::test]
+fn a_question_card_can_be_selected_and_copied(cx: &mut TestAppContext) {
+    let q = json!({"questions":[{"question":"Which database should the app use?","header":"DB","options":[{"label":"Postgres","description":"Relational, robust"},{"label":"MySQL"}],"multiSelect":false}]});
+    let ask = json!({"kind":"ask","id":"req3","input": q, "questions": q["questions"], "state":"pending"});
+    let (h, ws) = open(cx, state(json!([{"kind":"user","text":"ask me"}, ask]), json!({"status":"waiting"})));
+    frame(cx, h); frame(cx, h);
+    let get = |k: &str| crate::ui::kit::PROBES.with(|p| p.borrow().get(k).copied()).unwrap_or_else(|| panic!("{k} not drawn"));
+    // drag over the question text
+    let qb = get("s:1:aq");
+    let (a, b) = (point(qb.origin.x + px(2.), qb.origin.y + px(8.)), point(qb.origin.x + px(120.), qb.origin.y + px(8.)));
+    cx.update_window(h, |_, window, cx| window.drag(a, b, cx)).unwrap(); cx.run_until_parked(); frame(cx, h);
+    let sel = cx.update_window(h, |_, window, cx| gpui_base::TextSelection::selected_text(window, cx)).unwrap();
+    assert!(!sel.trim().is_empty() && "Which database should the app use?".starts_with(sel.trim()), "the question's text is selected: {sel:?}");
+    // a drag over an option's text selects it and does not answer
+    let ob = get("s:1:qo0.0");
+    let (a, b) = (point(ob.origin.x + px(60.), ob.origin.y + ob.size.height / 2. - px(6.)), point(ob.origin.x + px(110.), ob.origin.y + ob.size.height / 2. - px(6.)));
+    cx.update_window(h, |_, window, cx| window.drag(a, b, cx)).unwrap(); cx.run_until_parked(); frame(cx, h);
+    let sel = cx.update_window(h, |_, window, cx| gpui_base::TextSelection::selected_text(window, cx)).unwrap();
+    assert!(!sel.trim().is_empty() && "Postgres".contains(sel.trim()), "the option's text is selected: {sel:?}");
+    assert!(sent(cx, &ws).iter().all(|v| v["type"] != "control_response"), "selecting an option's text does not answer");
+    // Copy: everything, with the options
+    click(cx, h, "s:1:acopy");
+    let clip = cx.read_from_clipboard().and_then(|c| c.text()).unwrap_or_default();
+    assert_eq!(clip, "DB: Which database should the app use?\n1. Postgres — Relational, robust\n2. MySQL");
+    // a click on an option still picks it (a one-question card answers at once)
+    cx.update_window(h, |_, window, cx| gpui_base::TextSelection::clear(window, cx)).unwrap();
+    click(cx, h, "s:1:qo0.1");
+    let r = sent(cx, &ws).into_iter().find(|v| v["type"] == "control_response").expect("the click answered");
+    assert_eq!(r["response"]["response"]["updatedInput"]["answers"], json!({"Which database should the app use?": "MySQL"}));
+}
+
 fn click(cx: &mut TestAppContext, h: AnyWindowHandle, name: &str) {
     frame(cx, h);
     let b = crate::ui::kit::PROBES.with(|p| p.borrow().get(name).copied()).unwrap_or_else(|| panic!("{name} not drawn; drawn: {:?}", crate::ui::kit::PROBES.with(|p| p.borrow().keys().cloned().collect::<Vec<_>>())));
@@ -816,6 +849,181 @@ fn the_cli_screen_scrolls_back_with_a_trackpad(cx: &mut TestAppContext) {
     assert!(back(cx) >= 5, "the view scrolled back: {} lines", back(cx));
     for _ in 0..80 { wheel(cx, h, at, -4.); }
     assert_eq!(back(cx), 0, "and down again to the latest output");
+}
+
+/// The CLI screen selects like any text view: a drag past the top edge scrolls back and keeps selecting, the selection
+/// stays on its text while the view scrolls, shift-click grows it, and what is copied includes lines out of view.
+#[gpui_kit::test]
+fn the_cli_screen_selects_across_its_scrollback(cx: &mut TestAppContext) {
+    use gpui_kit::{Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput};
+    let (h, ws) = open(cx, state(json!([{"kind":"user","text":"hi"}]), json!({"engine": "cli"})));
+    frame(cx, h);
+    cx.update(|cx| ws.update(cx, |w, cx| {
+        let mut p = vt100::Parser::new(30, 100, 2000);
+        for i in 0..200 { p.process(format!("line {i}\r\n").as_bytes()); }
+        w.chat.screens.insert("s".into(), p);
+        w.show_cli_term("s", true, cx);
+    }));
+    frame(cx, h); frame(cx, h);
+    let b = cx.read(|cx| ws.read(cx).cli_surfaces.get("s").and_then(|s| s.bounds.get())).expect("the CLI screen is drawn");
+    let row_y = |r: f32| b.origin.y + px(crate::ui::chat::cliterm::LINE_H * crate::ui::kit::zoom() * (r + 0.5));
+    let ev = |cx: &mut TestAppContext, e: PlatformInput| { cx.update_window(h, |_, window, cx| { window.dispatch_event(e, cx); }).unwrap(); cx.run_until_parked(); };
+    let shift = Modifiers { shift: true, ..Default::default() };
+    let x = b.origin.x + px(4.);
+    let text = |cx: &mut TestAppContext| cx.update(|cx| ws.update(cx, |w, _| { let sel = w.cli_surfaces.get("s").and_then(|s| s.sel); sel.map(|sel| crate::ui::chat::cliterm::selected_text(w.chat.screens.get_mut("s").unwrap(), sel)).unwrap_or_default() }));
+    let back = |cx: &mut TestAppContext| cx.read(|cx| ws.read(cx).chat.screens.get("s").map(|p| p.screen().scrollback()).unwrap_or(0));
+    // press on the 5th row ("line 175": 200 lines + 1 empty, 30 rows shown), drag above the top and hold there
+    ev(cx, PlatformInput::MouseDown(MouseDownEvent { button: MouseButton::Left, position: point(x + px(200.), row_y(4.)), modifiers: Modifiers::default(), click_count: 1, first_mouse: false }));
+    ev(cx, PlatformInput::MouseMove(MouseMoveEvent { position: point(x, b.origin.y - px(30.)), pressed_button: Some(MouseButton::Left), modifiers: Modifiers::default() }));
+    cx.executor().advance_clock(std::time::Duration::from_millis(400)); cx.run_until_parked(); frame(cx, h);
+    assert!(back(cx) > 5, "holding the drag above the top scrolls back: {}", back(cx));
+    ev(cx, PlatformInput::MouseUp(MouseUpEvent { button: MouseButton::Left, position: point(x, b.origin.y - px(30.)), modifiers: Modifiers::default(), click_count: 1 }));
+    cx.executor().advance_clock(std::time::Duration::from_millis(400)); cx.run_until_parked();
+    let stopped = back(cx);
+    let t = text(cx);
+    assert!(t.trim_end().ends_with("line 175") && t.lines().count() > 6, "the selection reaches from where it started up into the scrollback: {t:?}");
+    // the wheel moves the view; the selection stays on its text, and a shift-click below grows it down
+    for _ in 0..30 { wheel(cx, h, point(x + px(40.), row_y(10.)), -40.); }
+    assert!(back(cx) < stopped, "and scrolling stopped with the drag, then the wheel moved down");
+    assert_eq!(text(cx), t, "scrolling does not change what is selected");
+    ev(cx, PlatformInput::MouseDown(MouseDownEvent { button: MouseButton::Left, position: point(x + px(400.), row_y(29.)), modifiers: shift, click_count: 1, first_mouse: false }));
+    ev(cx, PlatformInput::MouseUp(MouseUpEvent { button: MouseButton::Left, position: point(x + px(400.), row_y(29.)), modifiers: shift, click_count: 1 }));
+    let t2 = text(cx);
+    assert!(t2.starts_with(t.lines().next().unwrap()) && t2.contains("line 199"), "shift-click kept the start and grew the selection to the end: {t2:?}");
+}
+
+/// In a long conversation a selection survives scrolling far away: scroll up many screens and shift-click, and the
+/// selection reaches from there to where it started, every message between included. With nothing selected only the
+/// view is drawn again (a long chat scrolls as fast as a short one).
+#[gpui_kit::test]
+fn a_selection_in_a_long_chat_survives_scrolling_far_away(cx: &mut TestAppContext) {
+    use gpui_kit::{Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, PlatformInput};
+    let para = "A paragraph long enough to wrap over a few lines in the chat, so that every answer is tall. ".repeat(4);
+    let mut msgs = vec![];
+    for i in 0..40 { msgs.push(json!({"kind":"user","text": format!("Question number {i}")})); msgs.push(json!({"kind":"text","text": format!("Answer {i} begins.\n\n{para}\n\n{para}\n\nAnswer {i} ends.")})); }
+    let (h, ws) = open(cx, state(json!(msgs), json!({})));
+    frame(cx, h); frame(cx, h);
+    let drawn = |cx: &mut TestAppContext| { crate::ui::kit::PROBES.with(|p| p.borrow_mut().clear()); frame(cx, h);
+        let mut v: Vec<(usize, gpui_kit::Bounds<gpui_kit::Pixels>)> = crate::ui::kit::PROBES.with(|p| p.borrow().iter().filter(|(k, _)| k.starts_with("s:") && k.ends_with(":u")).filter_map(|(k, b)| k.split(':').nth(1)?.parse().ok().map(|i| (i, *b))).collect());
+        v.sort_by_key(|x| x.0); v };
+    let sel = |cx: &mut TestAppContext| cx.update_window(h, |_, window, cx| gpui_base::TextSelection::selected_text(window, cx)).unwrap();
+    // select "Question number 39" in the last question, at the bottom
+    let (last, b) = *drawn(cx).iter().filter(|(_, b)| b.origin.y > px(0.) && b.origin.y < px(850.)).last().expect("a question on screen");
+    assert_eq!(last, 78, "the chat starts at its end");
+    let y = b.origin.y + px(10.);
+    cx.update_window(h, |_, window, cx| window.drag(point(b.origin.x + px(2.), y), point(b.origin.x + px(300.), y), cx)).unwrap(); cx.run_until_parked(); frame(cx, h);
+    assert!(sel(cx).contains("Question number 39"), "selected: {:?}", sel(cx));
+    // scroll up about 30 screens' worth, in trackpad-sized steps
+    let at = point(b.origin.x + px(100.), px(300.));
+    for _ in 0..120 { wheel(cx, h, at, 200.); }
+    let rows = drawn(cx);
+    let (top, tb) = *rows.iter().find(|(_, b)| b.origin.y > px(60.)).expect("a question in view after scrolling");
+    assert!(top < 40, "scrolled far up: question row {top} in view");
+    assert!(sel(cx).contains("Question number 39"), "the selection is still there after scrolling away: {:?}", sel(cx));
+    // shift-click at the start of that question: the selection now runs from it to the one at the bottom
+    let p = point(tb.origin.x + px(1.), tb.origin.y + px(10.));
+    let shift = Modifiers { shift: true, ..Default::default() };
+    cx.update_window(h, |_, window, cx| { window.dispatch_event(PlatformInput::MouseDown(MouseDownEvent { button: MouseButton::Left, position: p, modifiers: shift, click_count: 1, first_mouse: false }), cx); window.dispatch_event(PlatformInput::MouseUp(MouseUpEvent { button: MouseButton::Left, position: p, modifiers: shift, click_count: 1 }), cx); }).unwrap();
+    cx.run_until_parked(); frame(cx, h);
+    let t = sel(cx); let q = top / 2;
+    assert!(t.starts_with(&format!("Question number {q}")), "starts at the shift-click: {:?}", &t[..t.len().min(80)]);
+    for i in q..39 { assert!(t.contains(&format!("Answer {i} ends.")), "answer {i} (out of view) is in the selection"); }
+    assert!(!t.contains("Answer 39 begins"), "and nothing after where it started");
+    assert!(t.trim_end().ends_with("Answer 38 ends."), "and ends where the first press was (the start of question 39): {:?}", &t[t.len().saturating_sub(60)..]);
+    // nothing selected: back to drawing only near the view
+    cx.update_window(h, |_, window, cx| gpui_base::TextSelection::clear(window, cx)).unwrap();
+    wheel(cx, h, at, 100.); cx.run_until_parked();
+    let kept = cx.read(|cx| ws.read(cx).panes_ui["s"].scroller.read(cx).kept());
+    assert_eq!(kept, None, "only the view is drawn again");
+}
+
+/// A drag held past the top of the chat scrolls it and keeps selecting, also beyond the first screen.
+#[gpui_kit::test]
+fn dragging_a_selection_past_the_top_of_the_chat_scrolls_it(cx: &mut TestAppContext) {
+    use gpui_kit::{Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput};
+    let para = "A paragraph long enough to wrap over a few lines in the chat, so that every answer is tall. ".repeat(4);
+    let mut msgs = vec![];
+    for i in 0..40 { msgs.push(json!({"kind":"user","text": format!("Question number {i}")})); msgs.push(json!({"kind":"text","text": format!("Answer {i} begins.\n\n{para}\n\nAnswer {i} ends.")})); }
+    let (h, ws) = open(cx, state(json!(msgs), json!({})));
+    frame(cx, h); frame(cx, h);
+    let top_row = |cx: &mut TestAppContext| cx.read(|cx| ws.read(cx).panes_ui["s"].scroller.read(cx).logical_scroll_top().item_ix);
+    let qs = |cx: &mut TestAppContext| { crate::ui::kit::PROBES.with(|p| p.borrow_mut().clear()); frame(cx, h);
+        let mut v: Vec<(usize, gpui_kit::Bounds<gpui_kit::Pixels>)> = crate::ui::kit::PROBES.with(|p| p.borrow().iter().filter(|(k, _)| k.starts_with("s:") && k.ends_with(":u")).filter_map(|(k, b)| k.split(':').nth(1)?.parse().ok().map(|i| (i, *b))).collect());
+        v.sort_by_key(|x| x.0); v };
+    let (q, b) = *qs(cx).iter().filter(|(_, b)| b.origin.y > px(300.) && b.origin.y < px(800.)).last().expect("a question on screen");
+    let before = top_row(cx);
+    let ev = |cx: &mut TestAppContext, e: PlatformInput| { cx.update_window(h, |_, window, cx| { window.dispatch_event(e, cx); }).unwrap(); cx.run_until_parked(); };
+    let start = point(b.origin.x + px(20.), b.origin.y + px(10.));
+    ev(cx, PlatformInput::MouseDown(MouseDownEvent { button: MouseButton::Left, position: start, modifiers: Modifiers::default(), click_count: 1, first_mouse: false }));
+    for y in [250., 150., 60., 10.] { ev(cx, PlatformInput::MouseMove(MouseMoveEvent { position: point(start.x, px(y)), pressed_button: Some(MouseButton::Left), modifiers: Modifiers::default() })); frame(cx, h); }
+    for _ in 0..40 { cx.executor().advance_clock(std::time::Duration::from_millis(50)); cx.run_until_parked(); frame(cx, h); }
+    let after = top_row(cx);
+    let sel = cx.update_window(h, |_, window, cx| gpui_base::TextSelection::selected_text(window, cx)).unwrap();
+    ev(cx, PlatformInput::MouseUp(MouseUpEvent { button: MouseButton::Left, position: point(start.x, px(10.)), modifiers: Modifiers::default(), click_count: 1 }));
+    assert!(after + 6 < before, "holding the drag above the chat scrolled it up several messages: row {before} -> {after}");
+    let n = (0..40).filter(|i| sel.contains(&format!("Answer {i} ends."))).count();
+    let last = sel.trim_end().lines().last().unwrap_or("").to_string();
+    assert!(n >= 6 && !last.is_empty() && format!("Question number {}", q / 2).starts_with(&last), "the selection grew with it ({n} answers) and still ends where it was pressed ({last:?})");
+}
+
+/// Two chats side by side: a drag in one selects only there, never text in the one beside it.
+#[gpui_kit::test]
+fn a_selection_stays_in_its_own_chat_when_two_are_side_by_side(cx: &mut TestAppContext) {
+    let msgs = |w: &str| { let mut v = vec![]; for i in 0..6 { v.push(json!({"kind":"user","text": format!("{w} question {i}")})); v.push(json!({"kind":"text","text": format!("{w} answer {i}, a line or two of text.")})); } v };
+    let mut st = state(json!(msgs("Left")), json!({}));
+    st["projects"][0]["sessions"].as_array_mut().unwrap().push(json!({"id": "s2", "title": "Second", "mode": "acceptEdits", "msgs": msgs("Right"), "status": "done", "usage": {"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"thinking":0}, "cost": 0.0, "turns": 1}));
+    st["projects"][0]["split"] = json!("2c"); st["projects"][0]["panes"] = json!(["s", "s2"]);
+    st["layout"]["claude"] = json!(1100);
+    let (h, _ws) = open(cx, st);
+    frame(cx, h); frame(cx, h);
+    let get = |k: &str| crate::ui::kit::PROBES.with(|p| p.borrow().get(k).copied()).unwrap_or_else(|| panic!("{k} not drawn"));
+    let sel = |cx: &mut TestAppContext| cx.update_window(h, |_, window, cx| gpui_base::TextSelection::selected_text(window, cx)).unwrap();
+    // from a question in the left chat down to its last one: across the rows the right chat has beside them
+    let shown = |cx: &mut TestAppContext, pre: &str| { crate::ui::kit::PROBES.with(|p| p.borrow_mut().clear()); frame(cx, h);
+        let mut v: Vec<usize> = crate::ui::kit::PROBES.with(|p| p.borrow().keys().filter(|k| k.starts_with(pre) && k.ends_with(":u")).filter_map(|k| k.split(':').nth(1)?.parse().ok()).collect()); v.sort(); v };
+    let rows = shown(cx, "s:");
+    let (a, b) = (get(&format!("s:{}:u", rows[rows.len().saturating_sub(3)])), get(&format!("s:{}:u", rows[rows.len() - 1])));
+    cx.update_window(h, |_, window, cx| window.drag(point(a.origin.x + px(2.), a.origin.y + px(8.)), point(b.origin.x + px(60.), b.origin.y + px(8.)), cx)).unwrap();
+    cx.run_until_parked(); frame(cx, h);
+    let t = sel(cx);
+    assert!(t.contains("Left question") && t.contains("Left answer"), "the left chat is selected: {t:?}");
+    assert!(!t.contains("Right"), "and nothing of the right one: {t:?}");
+    // the right chat takes no part at all while the pointer is in the left one (nothing there is drawn selected)
+    cx.update_window(h, |_, window, cx| gpui_base::TextSelection::select_all(window, cx)).unwrap();
+    let all = sel(cx);
+    assert!(all.contains("Left") && !all.contains("Right"), "select all takes the left chat only: {all:?}");
+    // and the right chat selects on its own
+    let r = { let rr = shown(cx, "s2:"); get(&format!("s2:{}:u", rr[rr.len() - 1])) };
+    cx.update_window(h, |_, window, cx| window.drag(point(r.origin.x + px(2.), r.origin.y + px(8.)), point(r.origin.x + px(80.), r.origin.y + px(8.)), cx)).unwrap();
+    cx.run_until_parked(); frame(cx, h);
+    let t = sel(cx);
+    assert!(t.contains("Right") && !t.contains("Left"), "only the right chat now: {t:?}");
+}
+
+/// Shift-click extends a selection also when it lands in the empty space beside a message.
+#[gpui_kit::test]
+fn shift_click_beside_the_text_still_extends_the_selection(cx: &mut TestAppContext) {
+    use gpui_kit::{Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, PlatformInput};
+    let mut msgs = vec![];
+    for i in 0..8 { msgs.push(json!({"kind":"user","text": format!("Question {i}")})); msgs.push(json!({"kind":"text","text": format!("Answer {i} is short.")})); }
+    let (h, _ws) = open(cx, state(json!(msgs), json!({})));
+    frame(cx, h); frame(cx, h);
+    let get = |k: &str| crate::ui::kit::PROBES.with(|p| p.borrow().get(k).copied()).unwrap_or_else(|| panic!("{k} not drawn"));
+    let sel = |cx: &mut TestAppContext| cx.update_window(h, |_, window, cx| gpui_base::TextSelection::selected_text(window, cx)).unwrap();
+    let shift_click = |cx: &mut TestAppContext, p: gpui_kit::Point<gpui_kit::Pixels>| {
+        let m = Modifiers { shift: true, ..Default::default() };
+        cx.update_window(h, |_, window, cx| { window.dispatch_event(PlatformInput::MouseDown(MouseDownEvent { button: MouseButton::Left, position: p, modifiers: m, click_count: 1, first_mouse: false }), cx); window.dispatch_event(PlatformInput::MouseUp(MouseUpEvent { button: MouseButton::Left, position: p, modifiers: m, click_count: 1 }), cx); }).unwrap();
+        cx.run_until_parked(); frame(cx, h);
+    };
+    let q = |i: usize| get(&format!("s:{}:u", i * 2));
+    let a = q(2);
+    cx.update_window(h, |_, window, cx| window.drag(point(a.origin.x + px(2.), a.origin.y + px(8.)), point(a.origin.x + px(40.), a.origin.y + px(8.)), cx)).unwrap();
+    cx.run_until_parked(); frame(cx, h);
+    assert!(!sel(cx).is_empty());
+    // the empty space left of a later question (questions sit on the right)
+    let b = q(4);
+    shift_click(cx, point(b.origin.x - px(200.), b.origin.y + px(8.)));
+    assert!(sel(cx).contains("Answer 3 is short."), "beside question 4: {:?}", sel(cx));
 }
 
 /// The message box's toolbar is one wrapping row: an item moves to the next line only when it does not fit on the
