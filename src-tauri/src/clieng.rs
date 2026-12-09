@@ -56,6 +56,16 @@ fn failure_text(e: &Value) -> String {
     t
 }
 
+/// The agent id in an Agent call's result ("agentId: a1b2…" for a background agent, "agent_id: aname-…" for a named one).
+fn agent_id_in(content: &Value) -> Option<String> {
+    let text = content.as_str().map(String::from).unwrap_or_else(|| content.as_array().into_iter().flatten().filter_map(|b| b["text"].as_str()).collect::<Vec<_>>().join("\n"));
+    ["agent_id:", "agentId:"].iter().find_map(|k| {
+        let rest = &text[text.find(k)? + k.len()..];
+        let id: String = rest.trim_start().chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').collect();
+        (!id.is_empty()).then_some(id)
+    })
+}
+
 fn nanos() -> u128 { SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0) }
 fn shq(s: &str) -> String { format!("'{}'", s.replace('\'', "'\\''")) }
 /// Write a file so readers never see half of it.
@@ -209,6 +219,9 @@ pub struct Translator {
     rate_sig: String,
     ctx_sig: String,
     agent_tools: HashMap<String, u32>,          // sub-agent tool_use_id -> tool calls so far
+    /// agent id (as in its log's file name) -> the Agent tool call that started it, read from the call's result; a named
+    /// agent (a "teammate") has no tool call in its own files, only this
+    pub agent_ids: HashMap<String, String>,
     waiting: HashSet<String>,                   // permission requests the chat is showing right now
     tools_seen: HashSet<String>,                // tool calls already shown (from the hook or the log)
     live: HashSet<String>,                      // main-conversation messages that streamed live through the proxy
@@ -289,6 +302,9 @@ impl Translator {
                 if text.trim_start().starts_with("[Request interrupted by user") {
                     if let Some(r) = self.close_turn(true) { out.push(r); }
                 } else if c.as_array().is_some_and(|a| a.iter().any(|b| b["type"] == "tool_result")) {
+                    for b in c.as_array().into_iter().flatten().filter(|b| b["type"] == "tool_result") {
+                        if let (Some(tu), Some(id)) = (b["tool_use_id"].as_str(), agent_id_in(&b["content"])) { self.agent_ids.insert(id, tu.to_string()); }
+                    }
                     self.moved_on(&mut out);
                     out.push(json!({ "type": "user", "message": j["message"] }));
                 }
@@ -675,6 +691,8 @@ fn follow(dir: PathBuf, log: Option<PathBuf>, mode: String, emit: Emit, stop: Ar
     let resumed0 = log.is_some();
     let mut main = log.map(|p| Tailer::new(p, true));
     let mut subs: HashMap<String, (Tailer, Option<String>)> = HashMap::new(); // agent file -> (tailer, tool_use_id)
+    // named agents ("teammates") never finish for good: they work, go idle (their turn ended) and may get more to do
+    let mut teammates: HashMap<String, bool> = HashMap::new(); // agent file -> idle
     let mut old_subs: HashSet<String> = HashSet::new(); // sub-agents from before this run (a resumed session), and finished ones: never again
     let mut scanned = !resumed0;
     let mut status_mtime = None;
@@ -733,13 +751,29 @@ fn follow(dir: PathBuf, log: Option<PathBuf>, mode: String, emit: Emit, stop: Ar
                 if parent.is_none() {
                     let meta = PathBuf::from(path.trim_end_matches(".jsonl").to_string() + ".meta.json");
                     let Some(mj) = fs::read_to_string(&meta).ok().and_then(|x| serde_json::from_str::<Value>(&x).ok()) else { continue };
-                    let Some(tu) = mj["toolUseId"].as_str() else { continue };
-                    *parent = Some(tu.to_string());
                     let agent_id = Path::new(path).file_stem().and_then(|s| s.to_str()).unwrap_or("").trim_start_matches("agent-").to_string();
-                    emit(json!({ "type": "system", "subtype": "task_started", "tool_use_id": tu, "task_id": agent_id, "description": mj["description"], "subagent_type": mj["agentType"], "is_backgrounded": mj["requestShape"] == "background" }));
+                    // a named agent's files do not name its Agent call: the call's result named the agent
+                    let Some(tu) = mj["toolUseId"].as_str().map(String::from).or_else(|| tr.agent_ids.get(&agent_id).cloned()) else { continue };
+                    *parent = Some(tu.clone());
+                    if mj["taskKind"] == "in_process_teammate" { teammates.insert(path.clone(), false); }
+                    let kind = if mj["spawnedAgentType"].is_string() { &mj["spawnedAgentType"] } else { &mj["agentType"] };
+                    emit(json!({ "type": "system", "subtype": "task_started", "tool_use_id": tu, "task_id": agent_id, "description": mj["description"], "subagent_type": kind, "is_backgrounded": mj["requestShape"] == "background" }));
                 }
                 let p = parent.clone().unwrap_or_default();
-                for l in t.lines() { send(tr.sub_line(&l, &p)); }
+                for l in t.lines() {
+                    // a named agent is idle once its turn ends, and working again when it goes on
+                    if let Some(idle) = teammates.get_mut(path.as_str()) {
+                        if let Ok(j) = serde_json::from_str::<Value>(&l) {
+                            if j["type"] == "assistant" {
+                                let ended = j["message"]["stop_reason"] == "end_turn";
+                                if ended && !*idle { *idle = true; send(tr.sub_line(&l, &p)); emit(json!({ "type": "system", "subtype": "task_notification", "tool_use_id": p, "status": "completed" })); continue }
+                                if !ended && *idle { *idle = false; emit(json!({ "type": "system", "subtype": "task_started", "tool_use_id": p, "is_backgrounded": true })); }
+                            }
+                        }
+                    }
+                    send(tr.sub_line(&l, &p));
+                }
+                if teammates.contains_key(path.as_str()) { continue } // never finished for good: keep following it
                 // finished: the meta file says so (also covers agents that ran in the background)
                 let meta = PathBuf::from(path.trim_end_matches(".jsonl").to_string() + ".meta.json");
                 if fs::read_to_string(&meta).ok().and_then(|x| serde_json::from_str::<Value>(&x).ok()).is_some_and(|mj| mj["finished"] == true) {
@@ -935,6 +969,36 @@ mod tests {
         assert!(o.iter().any(|v| v["what"] == "terminal_done"));
         assert!(o.iter().any(|v| v["what"] == "notice" && v["text"] == "Kept model as `Opus 5.5`"));
         assert!(t.log_line(&line(json!({"type": "system", "subtype": "local_command", "content": "<command-name>/model</command-name>"}))).is_empty(), "the start of a command changes nothing");
+    }
+
+    /// A named agent (Claude Code's "teammate", spawned in the background with a name) works, goes idle when its turn
+    /// ends and may work again: its card is linked through the Agent call's result, and shows each change.
+    #[test]
+    fn a_named_agent_is_followed_while_it_works_and_shown_idle_when_its_turn_ends() {
+        let d = std::env::temp_dir().join(format!("tern-team-{}", nanos()));
+        let log = d.join("sess.jsonl"); let sd = d.join("sess/subagents");
+        fs::create_dir_all(d.join("events")).unwrap(); fs::create_dir_all(&sd).unwrap();
+        // what Claude Code 2.1.340 writes: the call's result names the agent; its meta file has no tool call id
+        fs::write(&log, line(json!({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "toolu_team", "content": [{"type": "text", "text": "Spawned successfully. (internal)\nagent_id: aonecore-fm2-dee0\nname: onecore-fm2\nThe agent is now running and will receive instructions via mailbox."}]}]}})) + "\n").unwrap();
+        fs::write(sd.join("agent-aonecore-fm2-dee0.meta.json"), json!({"agentType": "onecore-fm2", "description": "OneCoreEngine FM2 release", "name": "onecore-fm2", "requestShape": "background", "taskKind": "in_process_teammate", "spawnedAgentType": "general-purpose"}).to_string()).unwrap();
+        let a = |stop: &str| line(json!({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": format!("t{}", nanos()), "name": "Bash", "input": {}}], "stop_reason": stop}})) + "\n";
+        fs::write(sd.join("agent-aonecore-fm2-dee0.jsonl"), a("tool_use")).unwrap();
+        let got: Arc<Mutex<Vec<Value>>> = Arc::default(); let g2 = got.clone();
+        let stop = Arc::new(AtomicBool::new(false)); let st2 = stop.clone(); let d2 = d.clone();
+        let h = std::thread::spawn(move || follow(d2, None, "default".into(), Arc::new(move |v| g2.lock().unwrap().push(v)), st2, Arc::default(), None));
+        write_atomic(&d.join("events").join("0001.json"), json!({"hook_event_name": "SessionStart", "session_id": "s", "transcript_path": log, "source": "startup"}).to_string().as_bytes()).unwrap();
+        let sub = sd.join("agent-aonecore-fm2-dee0.jsonl");
+        let append = |s: String| { use std::io::Write as _; fs::OpenOptions::new().append(true).open(&sub).unwrap().write_all(s.as_bytes()).unwrap(); };
+        let events = |sub: &str| got.lock().unwrap().iter().filter(|v| v["subtype"] == sub && v["tool_use_id"] == "toolu_team").count();
+        std::thread::sleep(Duration::from_millis(1500));
+        assert_eq!(events("task_started"), 1, "linked to its card and shown working: {:?}", got.lock().unwrap());
+        assert!(got.lock().unwrap().iter().any(|v| v["subtype"] == "task_started" && v["description"] == "OneCoreEngine FM2 release" && v["is_backgrounded"] == true));
+        append(a("end_turn")); std::thread::sleep(Duration::from_millis(1200));
+        assert_eq!(events("task_notification"), 1, "its turn ended: idle");
+        append(a("tool_use")); std::thread::sleep(Duration::from_millis(1200));
+        assert_eq!(events("task_started"), 2, "it got more to do: working again");
+        stop.store(true, Ordering::SeqCst); h.join().unwrap();
+        let _ = fs::remove_dir_all(d);
     }
 
     #[test]
