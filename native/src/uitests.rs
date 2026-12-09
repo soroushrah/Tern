@@ -882,3 +882,48 @@ fn the_tiny_toolbar_keeps_its_tools_in_a_menu(cx: &mut TestAppContext) {
     click(cx, cx.windows()[0], "more-s");
     assert!(crate::ui::kit::PROBES.with(|p| p.borrow().contains_key("more-restart-s") && p.borrow().contains_key("more-find-s")), "the menu lists them");
 }
+
+/// A conversation is drawn again only when it changes: a redraw elsewhere in the window (a spinner, typing, Claude
+/// working in another session) reuses its last drawing. Rebuilding every visible chat on every frame made scrolling lag.
+/// CLI engine: a paragraph that comes from the log whole is typed out, but never at the cost of being behind the CLI. When
+/// the turn ends right after it, the chat shows the whole text and "done" at once, not after the effect has played.
+#[gpui_kit::test]
+fn the_typing_effect_never_keeps_the_chat_behind_the_cli(cx: &mut TestAppContext) {
+    let (h, ws) = open(cx, state(json!([{"kind":"user","text":"hi"}]), json!({"engine": "cli"})));
+    frame(cx, h);
+    let text = "A long paragraph the CLI wrote to its log in one piece. ".repeat(8);
+    let lines = [
+        json!({"type": "tern", "what": "busy"}),
+        json!({"type": "assistant", "message": {"id": "m1", "content": [{"type": "text", "text": text}]}, "tern_streamed": false}),
+        json!({"type": "result", "subtype": "success", "is_error": false, "result": text, "duration_ms": 900, "num_turns": 1, "usage": {}, "modelUsage": {}, "permission_denials": []}),
+    ];
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| for l in &lines { w.on_engine("s".into(), crate::core::engine::EngineEv::Line(l.to_string()), window, cx); })).unwrap();
+    cx.run_until_parked(); // no clock moves: a typing effect that waited on its timer would still be at the first piece
+    let (status, shown) = cx.read(|cx| { let s = ws.read(cx).sess("s").unwrap(); (s.convo.status.clone(), s.convo.msgs.iter().any(|m| matches!(m, crate::core::claude::Msg::Text { text: t, .. } if t.trim() == text.trim()))) });
+    assert!(shown, "the whole paragraph is shown");
+    assert_eq!(status, crate::core::session::Status::Done, "and the turn is over, like in the CLI");
+}
+
+#[gpui_kit::test]
+fn a_conversation_is_not_redrawn_when_something_else_changes(cx: &mut TestAppContext) {
+    let (h, ws) = open(cx, long_chat());
+    frame(cx, h); frame(cx, h);
+    // the way the app draws a frame (the test helper's render_frame refreshes, which ignores every cache)
+    let draw = |cx: &mut TestAppContext| { cx.run_until_parked(); cx.update_window(h, |_, window, cx| { window.draw(cx).clear(cx); }).unwrap(); cx.run_until_parked(); };
+    draw(cx); draw(cx);
+    let n = || crate::ui::chat::LIST_RENDERS.with(|c| c.get());
+    let before = n();
+    // the window redraws for something else, several times
+    for _ in 0..5 { cx.update(|cx| ws.update(cx, |w, cx| { w.flash("hello", cx); cx.notify(); })); draw(cx); }
+    assert_eq!(n(), before, "the conversation kept its drawing");
+    // the conversation itself changes: it is drawn again, with the new message
+    cx.update(|cx| ws.update(cx, |w, cx| { if let Some(s) = w.sess_mut("s") { s.convo.msgs.push(crate::core::claude::Msg::User { text: "new question".into(), images: vec![] }); } cx.notify(); }));
+    draw(cx);
+    assert!(n() > before, "a change in the conversation draws it again");
+    // a working session's conversation moves with the spinner steps
+    cx.update(|cx| ws.update(cx, |w, cx| { if let Some(s) = w.sess_mut("s") { s.convo.status = crate::core::session::Status::Working; } cx.notify(); }));
+    draw(cx);
+    let b2 = n();
+    cx.update(|cx| ws.update(cx, |w, cx| w.tick_animations(cx))); draw(cx);
+    assert!(n() > b2, "the spinner step redraws the working conversation");
+}
