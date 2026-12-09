@@ -5,7 +5,7 @@ A light desktop IDE with your JetBrains keymap and Claude Code built in.
 **Tern is now a native app** (`native/`, Rust and GPUI, drawn on the GPU). It uses about 100 MB of memory where the
 web-view version below used 500 MB to 2 GB.
 - **Install:** download `Tern-<version>.pkg` from the [latest release](https://github.com/soroushrah/Tern/releases/latest).
-  After that, Tern updates itself.
+  After that, Tern updates itself. The installer also adds the `tern` command: `tern .` opens the current folder.
 - **Develop:** see [CONTRIBUTING.md](CONTRIBUTING.md).
 - **Release:** create a `v*` tag; GitHub builds and publishes it. See [RELEASING.md](RELEASING.md).
 

@@ -9,7 +9,6 @@ A release is made by creating a version tag. Pushing code never releases anythin
 2. A maintainer creates a tag that starts with `v` and a number, such as `v0.1.2`.
 3. The tag starts the **Release Tern** workflow (`.github/workflows/release-native.yml`) on a GitHub macOS runner. It:
    - takes the version from the tag (`v0.1.2` builds version 0.1.2; nobody edits `Cargo.toml` by hand),
-   - runs all tests (`cargo test` in `native/`),
    - builds `Tern.app` and the installer (`native/scripts/make-installer.sh`),
    - packages `Tern-<version>.zip`, `Tern-<version>.pkg` and `latest.json` (`native/scripts/package-release.sh`),
    - attaches them to the release for that tag.
@@ -17,6 +16,9 @@ A release is made by creating a version tag. Pushing code never releases anythin
    When the version there is newer, a card offers it with the release notes. The update waits until Claude
    has finished its turn, checks the download (checksum, bundle id, version, signature), replaces the app and restarts it.
    Users can also check at once: Tern menu → Check for Updates…, Settings → Updates, or Search Everywhere → "updates".
+
+Tests run on every pull request and every push to `main` (`.github/workflows/ci.yml`), so a tag ships tested code.
+That workflow also keeps the build cache warm, so a release build only compiles Tern itself (a few minutes).
 
 Only tags matching `v*` start a build. Only maintainers can create them (see "Repository rules" below).
 

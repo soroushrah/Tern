@@ -23,6 +23,13 @@ fn app_menu(cx: &mut App) {
     cx.on_action(|_: &ShowAll, cx| cx.unhide_other_apps());
     cx.on_action(|_: &ui::update::CheckUpdates, cx| ui::shell::with_ws(cx, |w, _, cx| { w.overlay = None; w.check_updates(true, cx); }));
     cx.on_action(|_: &ui::update::AboutTern, cx| ui::shell::with_ws(cx, |w, _, cx| w.flash(&format!("Tern {} · a light IDE with Claude Code built in", core::update::current()), cx)));
+    cx.on_action(|_: &ui::update::InstallCli, cx| ui::shell::with_ws(cx, |w, _, cx| {
+        cx.spawn(async move |w, cx| {
+            let r = cx.background_executor().spawn(async { core::cli::install() }).await;
+            let _ = w.update(cx, |w, cx| w.flash(&match r { Ok(p) => format!("Installed: type  tern .  in any folder ({p})"), Err(e) => e }, cx));
+        }).detach();
+        let _ = w;
+    }));
     // Settings… (also when nothing has the focus; with focus, the window's own handler takes it first)
     cx.on_action(|a: &ui::actions::RunAction, cx| { let id = a.id.clone(); ui::shell::with_ws(cx, move |w, window, cx| w.run_keymap_action(&id, window, cx)); });
     cx.bind_keys([KeyBinding::new("cmd-q", Quit, None), KeyBinding::new("cmd-h", Hide, None), KeyBinding::new("alt-cmd-h", HideOthers, None)]);
@@ -31,6 +38,7 @@ fn app_menu(cx: &mut App) {
         MenuItem::action("Check for Updates…", ui::update::CheckUpdates),
         MenuItem::separator(),
         MenuItem::action("Settings…", ui::actions::RunAction { id: "ShowSettings".into() }),
+        MenuItem::action("Install 'tern' Command…", ui::update::InstallCli),
         MenuItem::separator(),
         MenuItem::os_submenu("Services", SystemMenuType::Services),
         MenuItem::separator(),

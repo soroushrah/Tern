@@ -33,8 +33,10 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 </dict></plist>
 PLIST
 codesign --force --deep -s - "$APP" >/dev/null 2>&1 || true
-OUT="installer"; STAGE="$OUT/.stage"; rm -rf "$STAGE"; mkdir -p "$STAGE/pkgroot/Applications" "$STAGE/scripts"
+OUT="installer"; STAGE="$OUT/.stage"; rm -rf "$STAGE"; mkdir -p "$STAGE/pkgroot/Applications" "$STAGE/pkgroot/usr/local/bin" "$STAGE/scripts" "$STAGE/dmg"
 cp -R "$APP" "$STAGE/pkgroot/Applications/Tern.app"
+# the `tern` command: `tern .` opens the current folder (the same script as the web-view app's)
+cp ../scripts/tern "$STAGE/pkgroot/usr/local/bin/tern"; chmod 755 "$STAGE/pkgroot/usr/local/bin/tern"
 # The old app is removed first: installing over it would mix its files into the new bundle.
 cat > "$STAGE/scripts/preinstall" <<'PRE'
 #!/bin/sh
@@ -55,5 +57,8 @@ chmod 755 "$STAGE/scripts/postinstall"
 pkgbuild --analyze --root "$STAGE/pkgroot" "$STAGE/components.plist" >/dev/null
 plutil -replace 0.BundleIsRelocatable -bool NO "$STAGE/components.plist"
 pkgbuild --root "$STAGE/pkgroot" --component-plist "$STAGE/components.plist" --scripts "$STAGE/scripts" --identifier dev.tern.ide.pkg --version "$VERSION" --install-location / "$OUT/Tern-$VERSION.pkg" >/dev/null
+# .dmg: drag to Applications (then Tern menu → Install 'tern' Command…)
+cp -R "$APP" "$STAGE/dmg/Tern.app"; ln -s /Applications "$STAGE/dmg/Applications"
+hdiutil create -quiet -volname "Tern" -srcfolder "$STAGE/dmg" -ov -format UDZO "$OUT/Tern-$VERSION.dmg"
 rm -rf "$STAGE"
 ls -lh "$OUT"

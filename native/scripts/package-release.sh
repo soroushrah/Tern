@@ -14,6 +14,7 @@ APP="target/release/Tern.app"
 rm -rf dist; mkdir -p dist
 ditto -c -k --keepParent "$APP" "dist/Tern-$V.zip"
 cp "installer/Tern-$V.pkg" "dist/Tern-$V.pkg"
+cp "installer/Tern-$V.dmg" "dist/Tern-$V.dmg"
 SUM=$(shasum -a 256 "dist/Tern-$V.zip" | cut -d' ' -f1)
 NOTES=""; [ -n "$1" ] && [ -f "$1" ] && NOTES=$(cat "$1")
 python3 - "$V" "$BASE" "$SUM" "$NOTES" > dist/latest.json <<'PY'

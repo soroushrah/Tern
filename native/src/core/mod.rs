@@ -9,3 +9,4 @@ pub mod lsp;
 pub mod keymap;
 pub mod tasks;
 pub mod update;
+pub mod cli;

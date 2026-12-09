@@ -26,7 +26,7 @@ pub enum St {
 #[derive(Default)]
 pub struct Upd { pub st: St, pub card: bool }
 
-gpui_kit::actions!(tern, [CheckUpdates, AboutTern]);
+gpui_kit::actions!(tern, [CheckUpdates, AboutTern, InstallCli]);
 
 const EVERY: Duration = Duration::from_secs(4 * 3600);
 

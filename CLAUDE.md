@@ -19,7 +19,7 @@ npm ci                        # once: Mermaid is built into the app
 cd native
 cargo test                    # must pass before any push or release
 cargo build --release
-./scripts/make-installer.sh   # target/release/Tern.app + installer/Tern-<version>.pkg
+./scripts/make-installer.sh   # target/release/Tern.app + installer/Tern-<version>.pkg (also installs the `tern` command) and .dmg
 ```
 Toolchain: `export PATH="$HOME/.rustup/toolchains/stable-aarch64-apple-darwin/bin:$PATH"`.
 UI tests set `TERN_NO_ENGINE=1` (no Claude, no language servers) and use a temporary state file. A fixture that does not
@@ -30,8 +30,8 @@ Never point a test run at `~/.tern/native/state.json`.
 
 ## Releases
 
-Pushing never releases anything. A `v*` tag does: `.github/workflows/release-native.yml` takes the version from the tag,
-tests, builds, and attaches `Tern-<v>.zip`, `Tern-<v>.pkg` and `latest.json` to the release. Installed apps update
+Pushing never releases anything. `.github/workflows/ci.yml` tests every pull request and push to `main`.
+A `v*` tag releases: `.github/workflows/release-native.yml` takes the version from the tag, builds, and attaches `Tern-<v>.zip`, `Tern-<v>.pkg` and `latest.json` to the release. Installed apps update
 from `releases/latest/download/latest.json`. Details: [RELEASING.md](RELEASING.md).
 
 - Only the maintainer creates `v*` tags (a repository ruleset enforces it). Do not create or push tags unless asked.
