@@ -87,8 +87,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           # made on github.com (Draft a new release)? then the release exists already: attach the app to it
+          # v1.2.3-beta: a pre-release, which "latest" (and so the in-app update) skips
+          PRE=""; case "$V" in *-*) PRE="--prerelease" ;; esac
           if gh release view "$TAG" -R "$RELEASES_REPO" >/dev/null 2>&1; then
-            gh release upload "$TAG" native/dist/* -R "$RELEASES_REPO" --clobber   # a re-run
+            gh release upload "$TAG" native/dist/* -R "$RELEASES_REPO" --clobber   # made on github.com, or a re-run
+            [ -z "$PRE" ] || gh release edit "$TAG" -R "$RELEASES_REPO" --prerelease
           else
-            gh release create "$TAG" native/dist/* -R "$RELEASES_REPO" --title "Tern $V" --notes-file notes.md
+            gh release create "$TAG" native/dist/* -R "$RELEASES_REPO" --title "Tern $V" --notes-file notes.md $PRE
           fi

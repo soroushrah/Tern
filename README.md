@@ -1,6 +1,15 @@
 # Tern
 
-A light desktop IDE (Tauri + React + CodeMirror) with your JetBrains keymap and Claude Code built in.
+A light desktop IDE with your JetBrains keymap and Claude Code built in.
+
+**Tern is now a native app** (`native/`, Rust and GPUI, drawn on the GPU). It uses about 100 MB of memory where the
+web-view version below used 500 MB to 2 GB.
+- **Install:** download `Tern-<version>.pkg` from the [latest release](https://github.com/soroushrah/Tern/releases/latest).
+  After that, Tern updates itself.
+- **Develop:** see [CONTRIBUTING.md](CONTRIBUTING.md).
+- **Release:** create a `v*` tag; GitHub builds and publishes it. See [RELEASING.md](RELEASING.md).
+
+The rest of this file describes the earlier web-view app (Tauri + React + CodeMirror) in `src/` and `src-tauri/`.
 
 ## Run
 - App: `open src-tauri/target/release/bundle/macos/Tern.app`

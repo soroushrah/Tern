@@ -1,0 +1,34 @@
+# Contributing to Tern
+
+## Where the code is
+
+- `native/`: the native Tern app (Rust and GPUI, drawn on the GPU). This is the app people install.
+- `src/` and `src-tauri/`: the earlier web-view app. The native app reuses some of its Rust backend
+  (`src-tauri/src/clieng.rs`, `tap.rs`, `agents.rs`, `extras.rs`, `run.rs`), so changes there affect both.
+
+## Build and test the native app
+
+```sh
+npm ci                     # Mermaid, which is built into the app
+cd native
+cargo test                 # unit tests and headless UI tests
+cargo run --release        # run it
+./scripts/make-installer.sh   # Tern.app and installer/Tern-<version>.pkg
+```
+
+## Making changes
+
+1. Fork the repo, or create a branch if you have access.
+2. Keep each change focused, with tests. UI behaviour is tested in `native/src/uitests.rs` with real mouse and keyboard events.
+3. Run `cargo test` in `native/` before opening a pull request.
+4. Open a pull request against `main`. Describe what a user will notice and how you tested it.
+
+Write commit messages as a change a user would notice ("Session tabs can be renamed"),
+because they can become the release notes.
+
+Changes reach `main` only through pull requests, which the maintainer reviews and merges.
+
+## Releases
+
+Only maintainers make releases, by creating a `v*` tag. Pushing or merging never releases anything.
+See [RELEASING.md](RELEASING.md).
