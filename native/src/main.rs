@@ -12,6 +12,36 @@ mod ui;
 use gpui_kit::{point, px, size, App, AppContext, Bounds, TitlebarOptions, WindowBounds, WindowOptions};
 use std::borrow::Cow;
 
+gpui_kit::actions!(app, [Quit, Hide, HideOthers, ShowAll]);
+
+/// The menu bar's Tern menu, like every Mac app: About, Check for Updates…, Settings…, Hide, Quit.
+fn app_menu(cx: &mut App) {
+    use gpui_kit::{KeyBinding, Menu, MenuItem, SystemMenuType};
+    cx.on_action(|_: &Quit, cx| cx.quit());
+    cx.on_action(|_: &Hide, cx| cx.hide());
+    cx.on_action(|_: &HideOthers, cx| cx.hide_other_apps());
+    cx.on_action(|_: &ShowAll, cx| cx.unhide_other_apps());
+    cx.on_action(|_: &ui::update::CheckUpdates, cx| ui::shell::with_ws(cx, |w, _, cx| { w.overlay = None; w.check_updates(true, cx); }));
+    cx.on_action(|_: &ui::update::AboutTern, cx| ui::shell::with_ws(cx, |w, _, cx| w.flash(&format!("Tern {} · a light IDE with Claude Code built in", core::update::current()), cx)));
+    // Settings… (also when nothing has the focus; with focus, the window's own handler takes it first)
+    cx.on_action(|a: &ui::actions::RunAction, cx| { let id = a.id.clone(); ui::shell::with_ws(cx, move |w, window, cx| w.run_keymap_action(&id, window, cx)); });
+    cx.bind_keys([KeyBinding::new("cmd-q", Quit, None), KeyBinding::new("cmd-h", Hide, None), KeyBinding::new("alt-cmd-h", HideOthers, None)]);
+    cx.set_menus(vec![Menu { name: "Tern".into(), disabled: false, items: vec![
+        MenuItem::action("About Tern", ui::update::AboutTern),
+        MenuItem::action("Check for Updates…", ui::update::CheckUpdates),
+        MenuItem::separator(),
+        MenuItem::action("Settings…", ui::actions::RunAction { id: "ShowSettings".into() }),
+        MenuItem::separator(),
+        MenuItem::os_submenu("Services", SystemMenuType::Services),
+        MenuItem::separator(),
+        MenuItem::action("Hide Tern", Hide),
+        MenuItem::action("Hide Others", HideOthers),
+        MenuItem::action("Show All", ShowAll),
+        MenuItem::separator(),
+        MenuItem::action("Quit Tern", Quit),
+    ] }]);
+}
+
 fn main() {
     // calls from Claude Code itself (hooks, status line, the publish_artifact MCP server): answer and exit, no window
     if std::env::args().any(|a| a == clieng::HOOK_FLAG) { clieng::hook_main(); return }
@@ -28,6 +58,7 @@ fn main() {
         gpui_component::init(cx);
         ui::chat::bind_keys(cx); ui::overlays::bind_keys(cx); ui::choice::bind_keys(cx); ui::actions::bind(cx, &core::keymap::load().0);
         let _ = cx.text_system().add_fonts(assets::FONTS.iter().map(|b| Cow::Borrowed(*b)).collect());
+        app_menu(cx);
         let bounds = Bounds::centered(None, size(px(1440.), px(900.)), cx);
         let opts = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),

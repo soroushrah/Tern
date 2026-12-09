@@ -490,3 +490,14 @@ fn a_new_version_is_offered_and_waits_for_claude(cx: &mut TestAppContext) {
     click(cx, h, "upd-cancel");
     assert_eq!(cx.read(|cx| ws.read(cx).upd.st.clone()), St::Available(l));
 }
+
+#[gpui_kit::test]
+fn check_for_updates_from_the_menu(cx: &mut TestAppContext) {
+    let (h, ws) = open(cx, state(json!([]), json!({})));
+    frame(cx, h);
+    // the Tern menu's item: an app-level action (as main() registers it), with nothing focused
+    cx.update(|cx| { cx.on_action(|_: &crate::ui::update::CheckUpdates, cx| crate::ui::shell::with_ws(cx, |w, _, cx| w.check_updates(true, cx))); });
+    cx.update_window(h, |_, window, cx| window.dispatch_action(Box::new(crate::ui::update::CheckUpdates), cx)).unwrap();
+    cx.run_until_parked();
+    assert!(cx.read(|cx| matches!(ws.read(cx).upd.st, crate::ui::update::St::Checking | crate::ui::update::St::Failed(..) | crate::ui::update::St::UpToDate | crate::ui::update::St::Available(_))), "a check started");
+}

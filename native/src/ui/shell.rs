@@ -15,6 +15,19 @@ pub fn hex(s: &str) -> Hsla { rgb(u32::from_str_radix(s.trim_start_matches('#'),
 #[derive(Clone, Copy, PartialEq)]
 pub enum Center { Editor, Review }
 
+/// The workspace, for the menu bar's actions (they must work whatever has the keyboard focus).
+pub struct WsHandle(pub gpui_kit::WeakEntity<Workspace>);
+impl gpui_kit::Global for WsHandle {}
+/// Run `f` on the workspace from an app-level action (menu bar).
+pub fn with_ws(cx: &mut App, f: impl FnOnce(&mut Workspace, &mut Window, &mut Context<Workspace>) + 'static) {
+    // deferred: a menu action can arrive while the window is being updated (it cannot be updated again from inside)
+    cx.defer(move |cx| {
+        let Some(ws) = cx.try_global::<WsHandle>().and_then(|h| h.0.upgrade()) else { return };
+        let Some(win) = cx.windows().first().copied() else { return };
+        let _ = win.update(cx, |_, window, cx| ws.update(cx, |w, cx| { f(w, window, cx); cx.notify(); }));
+    });
+}
+
 pub struct Workspace {
     pub saved: Saved,
     pub show_claude: bool,
@@ -140,6 +153,9 @@ impl Workspace {
         w.lsp.off.store(std::env::var("TERN_NO_ENGINE").is_ok(), std::sync::atomic::Ordering::Relaxed);
         w.refresh_project();
         w.start_update_checks(cx);
+        cx.set_global(WsHandle(cx.weak_entity()));
+        // ⌘Q / Quit Tern: write the sessions and layout before the process ends
+        cx.on_app_quit(|w: &mut Workspace, cx| { if w.saved.settings.auto_save { w.flush_saves(cx); } store::save(&crate::ui::chat::logic::slim_saved(&w.saved)); async {} }).detach();
         w
     }
     /// After a mouse-up: if text is selected in the editor, a terminal or a reply, offer Ask Claude next to it.

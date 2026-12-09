@@ -26,8 +26,8 @@ pub struct Overlay { pub kind: String, pub input: Option<Entity<InputState>>, pu
 const TABS: [(&str, &str); 7] = [("all", "All"), ("classes", "Classes"), ("files", "Files"), ("symbols", "Symbols"), ("actions", "Actions"), ("text", "Text"), ("recent", "Recent")];
 const CLASS_KINDS: [&str; 7] = ["class", "interface", "trait", "enum", "struct", "type", "mod"];
 /// Actions reachable from Search Everywhere (Actions tab), with their keys.
-const ACTIONS: [(&str, &str, &str); 12] = [("save", "Save", "⌘S"), ("search", "Search Everywhere", "⇧⇧"), ("text", "Find in Files", "⌘⇧F"), ("switch", "Switch Project", "⌘E"), ("claude", "Toggle Claude", "⌘⇧C"),
-    ("term", "Toggle Terminal", "⌥F12"), ("tree", "Toggle Project Tree", "⌘1"), ("session", "New Claude Session", "⌘⇧N"), ("commit", "Commit…", "⌘K"), ("settings", "Settings", "⌘,"), ("review", "Review Changes", ""), ("run", "Run…", "")];
+const ACTIONS: [(&str, &str, &str); 13] = [("save", "Save", "⌘S"), ("search", "Search Everywhere", "⇧⇧"), ("text", "Find in Files", "⌘⇧F"), ("switch", "Switch Project", "⌘E"), ("claude", "Toggle Claude", "⌘⇧C"),
+    ("term", "Toggle Terminal", "⌥F12"), ("tree", "Toggle Project Tree", "⌘1"), ("session", "New Claude Session", "⌘⇧N"), ("commit", "Commit…", "⌘K"), ("settings", "Settings", "⌘,"), ("review", "Review Changes", ""), ("run", "Run…", ""), ("updates", "Check for Updates…", "")];
 
 /// Simple fuzzy score (in-order letters, bonus for word starts and contiguous runs), like fuzzy.ts.
 pub fn fuzzy(hay: &str, q: &str) -> Option<i32> {
@@ -122,7 +122,7 @@ impl Workspace {
             "save" => self.save_active(cx), "search" => self.open_overlay("search", window, cx), "text" => self.open_overlay("text", window, cx), "switch" => self.open_overlay("switcher", window, cx),
             "claude" => self.show_claude = !self.show_claude, "term" => self.show_term = !self.show_term, "tree" => { self.saved.show_tree = !self.saved.show_tree; self.persist(); }
             "session" => { self.new_session(cx); } "commit" => self.open_overlay("commit", window, cx), "settings" => self.open_overlay("settings", window, cx),
-            "review" => { self.center = crate::ui::shell::Center::Review; self.review = None; } "run" => self.open_overlay("run", window, cx), _ => {}
+            "review" => { self.center = crate::ui::shell::Center::Review; self.review = None; } "run" => self.open_overlay("run", window, cx), "updates" => self.check_updates(true, cx), _ => {}
         }
         cx.notify();
     }
