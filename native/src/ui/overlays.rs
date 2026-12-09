@@ -307,6 +307,16 @@ impl Workspace {
                 .child(row(&format!("Tern {}", crate::core::update::current()), "New versions are checked at launch and every 4 hours; a card offers them, and Tern waits for Claude before restarting",
                     div().id("check-updates").relative().child(probe("check-updates")).h(px(28.)).px(px(12.)).flex().items_center().rounded(px(8.)).bg(t.chip).text_size(px(13.)).text_color(t.tx).hover(|s| s.bg(t.hover))
                         .child(if matches!(self.upd.st, crate::ui::update::St::Checking) { "Checking…" } else { "Check for updates" }).on_click(cx.listener(|w, _, _, cx| { w.overlay = None; w.check_updates(true, cx); })).into_any_element()))
+                .child({
+                    let checked = crate::core::commands::manifest().cli.version.clone();
+                    let (label, hint) = match self.chat.health.clone() {
+                        Some(crate::core::claude_health::Health::Ok { version } | crate::core::claude_health::Health::SignedOut { version } | crate::core::claude_health::Health::Old { version }) =>
+                            (format!("Claude Code {version}"), if crate::core::update::newer(&version, &checked) { format!("Newer than the version Tern's / commands were checked with ({checked}). Most likely all is well; a check (native/scripts/check-claude-cli.sh) confirms it.") } else { format!("Tern's / commands were checked with this version ({checked}).") }),
+                        Some(crate::core::claude_health::Health::Missing) => ("Claude Code".into(), "Not installed: the chat shows how to install it.".into()),
+                        None => ("Claude Code".into(), "Checking…".into()),
+                    };
+                    row(&label, &hint, div().into_any_element())
+                })
                 .child(h3("Claude"))
                 .child(row("Live streaming", "CLI engine: show Claude's words, thinking and commands as they are written (a local proxy reads the CLI's answer stream; nothing is changed). Restart a session to apply.", seg!("live", onoff, st.cli_live != Some(false), |w: &mut Workspace, v: bool| w.saved.settings.cli_live = Some(v)).into_any_element()))
                 .child(row("Engine", "for new sessions · switch any session with its Stream / CLI chip", seg!("eng", [("cli".to_string(), "CLI (real interactive claude)"), ("stream".to_string(), "Stream (claude -p)")], st.claude_engine.clone().unwrap_or("cli".into()), |w: &mut Workspace, v: String| w.saved.settings.claude_engine = Some(v)).into_any_element()))

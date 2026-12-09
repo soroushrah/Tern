@@ -33,19 +33,6 @@ pub fn bind_keys(cx: &mut App) {
         K::new("ctrl-x", CChordX, c), K::new("ctrl-s", CChordS, c)]);
 }
 
-pub const BUILTIN: &[(&str, &str)] = &[
-    ("resume", "Resume a past conversation in this project"), ("clear", "Start a fresh session"), ("new", "Start a fresh session"), ("compact", "Summarize the conversation to free context"),
-    ("model", "Choose the model"), ("mcp", "MCP servers and their state"), ("agents", "Available sub-agents"), ("skills", "Available skills"), ("plugins", "Installed plugins"),
-    ("usage", "Plan usage and resets"), ("context", "Context window fill"), ("cost", "Tokens and cost of this session"), ("status", "Model, folder, session"), ("memory", "Edit CLAUDE.md"),
-    ("help", "What you can do here"), ("rename", "Rename this session"), ("effort", "Choose how hard Claude thinks"), ("copy", "Copy the whole conversation"), ("export", "Save the conversation as Markdown"),
-    ("diff", "Review the files Claude changed"), ("config", "Claude settings (model, style, env…)"), ("permissions", "Allow / ask / deny rules"), ("hooks", "Commands that run around tool calls"),
-    ("doctor", "Check install, sign-in, settings, MCP"), ("login", "Sign in to Anthropic"), ("logout", "Sign out"), ("output-style", "How Claude writes"), ("theme", "Dark / light, fonts, size, vim keys"),
-    ("add-dir", "Give Claude another folder"), ("rewind", "Go back to an earlier message"), ("vim", "Toggle vim keys in the message box"), ("color", "Colour this session's tab"),
-    ("focus", "Hide tool calls, read just the answers"), ("reload-plugins", "Restart Claude to reload plugins and settings"), ("terminal", "Continue this conversation in the interactive Claude Code CLI (terminal panel) — e.g. for Artifacts"),
-    ("restart", "Restart Claude for this session (same conversation; reloads tools, MCP, settings)"), ("bug", "Report a problem to Anthropic"), ("ide", "About the IDE connection"),
-    ("btw", "Ask a side question without interrupting"), ("changes", "Files Claude changed, with line counts"), ("ultrareview", "Cloud multi-agent review of this branch"),
-    ("remote-control", "Let the Claude app continue this session"), ("chrome", "Claude in Chrome (browser control)"), ("expand", "Show every tool call and thought (Ctrl+O)"),
-];
 const MODE_ORDER: [&str; 5] = ["manual", "acceptEdits", "auto", "plan", "bypassPermissions"];
 /// The mode chip's own words: short, so the composer's row never breaks (the full name is its tooltip)
 pub fn mode_chip(m: &str) -> &'static str { match m { "auto" => "Auto", _ => mode_label(m) } }
@@ -242,7 +229,7 @@ impl Workspace {
         if self.panes_ui.get(sid).is_some_and(|u| u.dismissed) { return vec![] }
         let root = self.cwd_for(sid);
         let cmds = self.slash_cache.get(&root).cloned().unwrap_or_default();
-        let mut all: Vec<(String, String, String)> = BUILTIN.iter().map(|(n, d)| (n.to_string(), d.to_string(), "built-in".to_string())).collect();
+        let mut all: Vec<(String, String, String)> = crate::core::commands::menu().into_iter().map(|(n, d, src)| (n, d, src.to_string())).collect();
         for c in &cmds { if !all.iter().any(|x| x.0 == c.name) { all.push((c.name.clone(), c.desc.clone(), c.source.clone())); } }
         for n in self.sess(sid).and_then(|s| s.convo.info.as_ref()).map(|i| i.slash.clone()).unwrap_or_default() { if !all.iter().any(|x| x.0 == n) { all.push((n, "Claude Code command".into(), "claude".into())); } }
         let mut v: Vec<_> = all.iter().filter(|c| c.0.to_lowercase().starts_with(&q)).cloned().collect();
@@ -278,6 +265,11 @@ impl Workspace {
         if let Some(u) = self.ui(sid) { u.undo_text = None; u.hist_idx = -1; }
         if let Some(u) = self.panes_ui.get(sid) { let sc = u.scroller.clone(); sc.update(cx, |s, cx| s.scroll_to_end(cx)); }
         if t.starts_with('!') && t.len() > 1 { self.set_text(sid, "", window, cx); self.run_shell_in_chat(sid, t[1..].trim().to_string(), cx); return }
+        // no Claude Code: keep the message in the box and say what to do (the card above shows how)
+        if self.chat.health.as_ref().is_some_and(|h| h.blocks_sending()) && !(t.starts_with('/') && crate::core::commands::find(t[1..].split_whitespace().next().unwrap_or("")).is_some_and(|c| c.kind == crate::core::commands::Kind::Screen || c.kind == crate::core::commands::Kind::Action)) {
+            if let Some(u) = self.ui(sid) { u.imgs = imgs; }
+            self.flash("Install Claude Code first: see the card above the message box", cx); return
+        }
         if t.starts_with('/') && imgs.is_empty() { let mut it = t[1..].splitn(2, char::is_whitespace); let name = it.next().unwrap_or("").to_string(); let rest = it.next().unwrap_or("").trim().to_string(); self.run_command(sid, &name, &rest, window, cx); return }
         self.set_text(sid, "", window, cx);
         self.send(text, Some(sid.to_string()), imgs, cx);
@@ -463,8 +455,7 @@ impl Workspace {
         cx.notify(); true
     }
     fn pick_command(&mut self, sid: &str, name: &str, window: &mut Window, cx: &mut Context<Self>) {
-        const DIRECT: [&str; 18] = ["resume", "clear", "new", "compact", "vim", "color", "focus", "reload-plugins", "bug", "restart", "terminal", "rename", "effort", "copy", "export", "diff", "expand", "model"];
-        if DIRECT.contains(&name) || screens::screen_for(name).is_some() { self.run_command(sid, name, "", window, cx); } else { self.set_text(sid, &format!("/{name} "), window, cx); }
+        if crate::core::commands::is_action(name) || screens::screen_for(name).is_some() { self.run_command(sid, name, "", window, cx); } else { self.set_text(sid, &format!("/{name} "), window, cx); }
     }
 
     // ---------------------------------------------------------------- drawing
@@ -810,6 +801,7 @@ impl Workspace {
             d = d.child(wrap(div().flex().items_center().gap(px(10.)).px(px(12.)).py(px(10.)).rounded(px(12.)).border_1().border_color(t.amber).bg(t.amber.opacity(0.1)).text_size(px(13.5))
                 .child(icon("term", 14., t.amber)).child(div().flex_1().min_w_0().child(format!("Claude is waiting for an answer in the CLI. {wt}")))
                 .child(primary(t).id("cliw").child("Answer in CLI").on_click(cx.listener(move |w, _, _, cx| w.show_cli_term(&s1, true, cx)))).into_any_element())); } }
+        if !multi || focused { if let Some(card) = self.health_card(t, cx) { d = d.child(wrap(card)); } }
         d.child(wrap(self.composer(t, p, s, multi, ghost, input, input_focused, imgs, improving, undo, expand, cx))).into_any_element()
     }
 

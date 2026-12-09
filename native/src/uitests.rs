@@ -567,3 +567,46 @@ fn file_tabs_reorder_by_dragging(cx: &mut TestAppContext) {
     cx.update_window(h, |_, window, cx| window.drag(from, to, cx)).unwrap(); frame(cx, h);
     assert_eq!(names(cx), ["c.py", "a.py", "b.py"]);
 }
+
+fn drawn(name: &str) -> bool { crate::ui::kit::PROBES.with(|p| p.borrow().contains_key(name)) }
+fn clear_probes() { crate::ui::kit::PROBES.with(|p| p.borrow_mut().clear()); }
+
+#[gpui_kit::test]
+fn without_claude_code_the_chat_says_what_to_do(cx: &mut TestAppContext) {
+    use crate::core::claude_health::Health;
+    let (h, ws) = open(cx, state(json!([]), json!({})));
+    frame(cx, h);
+    // not installed: the card offers to install; a message is not sent, and stays in the box
+    cx.update(|cx| ws.update(cx, |w, cx| w.set_health(Health::Missing, cx)));
+    clear_probes(); frame(cx, h);
+    assert!(drawn("hc-install") && drawn("hc-again") && !drawn("hc-hide"), "install card, no Not now");
+    focus_box(cx, h, &ws); input(cx, h, "hello"); press(cx, h, "enter");
+    assert_eq!(draft(cx, &ws), "hello", "the message stays in the box");
+    assert!(cx.read(|cx| ws.read(cx).sess("s").unwrap().convo.msgs.is_empty()), "nothing was sent to a missing Claude Code");
+    // Tern's own screens still open
+    press(cx, h, "cmd-a"); press(cx, h, "backspace"); input(cx, h, "/cost"); press(cx, h, "enter");
+    assert_eq!(cx.read(|cx| ws.read(cx).panes_ui["s"].screen.clone()), Some("cost".into()));
+    // signed out: a sign-in card that can be put away; sending still tries (Claude may have other credentials)
+    cx.update(|cx| ws.update(cx, |w, cx| { w.close_screen("s", cx); w.set_health(Health::SignedOut { version: "2.1.340".into() }, cx); }));
+    clear_probes(); frame(cx, h);
+    assert!(drawn("hc-signin") && drawn("hc-hide"));
+    click(cx, h, "hc-hide"); clear_probes(); frame(cx, h);
+    assert!(!drawn("hc-signin"), "Not now hides it");
+    // too old: an update card
+    cx.update(|cx| ws.update(cx, |w, cx| w.set_health(Health::Old { version: "1.0.88".into() }, cx)));
+    clear_probes(); frame(cx, h);
+    assert!(drawn("hc-update"), "a new problem shows again even after Not now");
+    // ready: no card
+    cx.update(|cx| ws.update(cx, |w, cx| w.set_health(Health::Ok { version: "2.1.340".into() }, cx)));
+    clear_probes(); frame(cx, h);
+    assert!(!drawn("hc-update") && !drawn("hc-install") && !drawn("hc-signin"));
+}
+
+#[gpui_kit::test]
+fn a_screen_whose_data_fails_offers_claude_codes_own(cx: &mut TestAppContext) {
+    let (h, ws) = open(cx, state(json!([]), json!({})));
+    frame(cx, h);
+    cx.update(|cx| ws.update(cx, |w, cx| { w.open_screen("s", "usage", cx); if let Some(u) = w.panes_ui.get_mut("s") { u.screen_data = Some(Err("unknown request get_usage".into())); } cx.notify(); }));
+    clear_probes(); frame(cx, h);
+    assert!(drawn("scr-own"), "Use Claude Code's own /usage");
+}

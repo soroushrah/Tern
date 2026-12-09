@@ -39,6 +39,32 @@ from `releases/latest/download/latest.json`. Details: [RELEASING.md](RELEASING.m
 - The updater lives in `native/src/core/update.rs` (check, download, verify, swap) and `native/src/ui/update.rs` (card, chip).
   Keep its checks: checksum, bundle id `dev.tern.ide`, version, `codesign --verify`.
 
+## Claude Code commands
+
+`native/claude-commands.toml` lists every `/` command of Claude Code and how Tern shows it: its own screen (`screen`),
+a Tern action, Claude working on it (`skill`), or Claude Code's own screen (`cli`). The chat's / menu, which screen a
+command opens, and `COMMANDS.md` all come from it.
+
+- **Rule: every `/` command Tern's chat handles must be in `native/claude-commands.toml`.** When you add one (a new
+  screen, a new action, a new name for an old one), add its entry in the same change: `kind`, `desc`, and for a screen
+  `screen` plus the JSON paths it reads in `fields`. Draw a new screen in `native/src/ui/chat/screens.rs`.
+  Then the / menu shows it, `COMMANDS.md` lists it, and the `check-claude-cli` skill checks it against every new
+  Claude Code automatically. The test `every_command_tern_handles_is_listed` fails if a command is handled but not listed.
+- `COMMANDS.md` is generated: run `TERN_WRITE_DOCS=1 cargo test commands_md` after editing the .toml.
+- After Claude Code updates, use the project skill `check-claude-cli` (`.claude/skills/check-claude-cli/SKILL.md`; say
+  "check Claude" or type `/check-claude-cli`). It runs `native/scripts/check-claude-cli.sh`. It asks Claude Code itself (no model turn) for its
+  commands and the data behind Tern's screens, reports new, removed or changed ones, and records the answers in
+  `native/tests/claude-cli/` (only the fields screens read, text replaced; never commit personal data there).
+  Fix what it reports, then `--update` marks the list as checked against that version.
+- A screen whose data request fails offers Claude Code's own version of the command, so nothing is ever unusable.
+
+## Claude Code not ready
+
+`native/src/core/claude_health.rs` checks that Claude Code is installed, at least `MIN_VERSION`, and signed in
+(`claude auth status`; an API key or a cloud provider counts). The chat shows a card above the message box with the fix
+(install, update or sign in, run in Tern's terminal) and notices by itself when it is ready
+(`native/src/ui/health.rs`). Without Claude Code a message stays in the box instead of being sent.
+
 ## Conventions
 
 - Match the web-view app's behaviour unless the change is an improvement; no feature may get worse.

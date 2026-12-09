@@ -71,6 +71,12 @@ pub struct Live {
     /// a session tab being renamed in place
     pub sess_rename: Option<(String, gpui_kit::Entity<gpui_component::input::InputState>)>,
     pub rename_sub: Option<gpui_kit::Subscription>,
+    /// Is Claude Code installed, new enough and signed in? (None: not checked yet)
+    pub health: Option<crate::core::claude_health::Health>,
+    pub health_checking: bool,
+    pub health_polling: bool,
+    /// "Not now" on the signed-out card
+    pub health_hidden: bool,
 }
 
 fn rid() -> String { format!("{}{}", store::uid(), store::uid()) }
@@ -294,7 +300,7 @@ impl Workspace {
             let _ = w.update(cx, |w, cx| {
                 if let Some(b) = before { w.chat.pending_before.insert(sid.clone(), b); }
                 let line = json!({ "type": "user", "message": { "role": "user", "content": to_blocks(&text, &images) } });
-                if let Err(e) = w.write_line(&sid, &line) { if let Some(s) = w.sess_mut(&sid) { s.convo.status = Status::Error; s.convo.msgs.push(Msg::Error { text: e }); } }
+                if let Err(e) = w.write_line(&sid, &line) { if let Some(s) = w.sess_mut(&sid) { s.convo.status = Status::Error; s.convo.msgs.push(Msg::Error { text: e }); } w.check_claude_health(cx); }
                 cx.notify();
             });
         }).detach();
