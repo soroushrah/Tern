@@ -1037,13 +1037,41 @@ fn activity_line(t: &Theme, s: &Session) -> AnyElement {
             .child(div().text_color(t.fa).child(format!("{why} · {tries}")))
             .child(rows::elapsed(t, Some(*t0))).into_any_element()
     }
-    if matches!(last, Some(Msg::Text { streaming: true, .. })) { return div().into_any_element() }
+    // one line for the whole turn, as the CLI's: what Claude is doing now, then the turn's time, the tokens it has
+    // written so far and how to stop it (it used to show nothing while Claude was writing or thinking)
+    let line = || div().flex().items_center().gap(px(8.)).text_size(px(13.)).text_color(t.mu).whitespace_nowrap().overflow_hidden().min_w_0();
+    let mut el = line().child(spin(13., t.clay));
     if let Some(r) = running_tool(&s.convo.msgs, false) {
         let verb = match r.name.as_str() { "Bash" => "Running", "Read" => "Reading", "Write" | "Edit" => "Writing", _ => "Using" };
-        return base().child(spin(13., t.clay)).child(verb).child(div().font_weight(FontWeight::SEMIBOLD).text_color(t.tx).child(r.name.clone())).child(div().font_family(MONO).text_size(px(12.5)).max_w(px(420.)).overflow_hidden().whitespace_nowrap().text_ellipsis().child(r.summary.clone())).child(rows::elapsed(t, r.t0)).into_any_element()
+        el = el.child(div().flex_none().child(verb)).child(div().flex_none().font_weight(FontWeight::SEMIBOLD).text_color(t.tx).child(r.name.clone()))
+            .child(div().min_w_0().flex_shrink(1.).font_family(MONO).text_size(px(12.5)).overflow_hidden().text_ellipsis().child(r.summary.clone())).child(rows::elapsed(t, r.t0));
+    } else {
+        let what = match last {
+            Some(Msg::Text { streaming: true, .. }) => "Writing…".to_string(),
+            Some(Msg::Thinking { streaming: true, .. }) => "Thinking…".to_string(),
+            _ => match s.convo.thinking_tokens { Some(n) if n > 0 => format!("Thinking · {n} tokens"), _ => "Waiting for the model…".into() },
+        };
+        el = el.child(div().flex_none().child(what));
     }
-    if matches!(last, Some(Msg::Thinking { streaming: true, .. })) { return div().into_any_element() }
-    base().child(spin(13., t.clay)).child(match s.convo.thinking_tokens { Some(n) if n > 0 => format!("Thinking · {n} tokens"), _ => "Waiting for the model…".into() }).into_any_element()
+    if let Some(stats) = turn_stats(s, crate::core::claude::now_ms()) { el = el.child(div().flex_none().text_color(t.fa).child(stats)); }
+    el.into_any_element()
+}
+/// "1m 4s · ↓ 2.3k tokens · esc to stop" for the turn in progress: its time, and the tokens Claude has written in it
+/// (counted from the text, thinking and tool calls so far, as the CLI estimates them while they stream).
+pub fn turn_stats(s: &Session, now: u64) -> Option<String> {
+    let t0 = s.convo.turn_t0?;
+    let secs = now.saturating_sub(t0) / 1000;
+    let time = if secs < 60 { format!("{secs}s") } else { format!("{}m {}s", secs / 60, secs % 60) };
+    let from = s.convo.msgs.iter().rposition(|m| matches!(m, Msg::User { .. })).map(|i| i + 1).unwrap_or(0);
+    fn chars(m: &Msg) -> usize {
+        match m {
+            Msg::Text { text, .. } | Msg::Thinking { text, .. } => text.len(),
+            Msg::Tool(t) => t.input.as_ref().map(|i| i.to_string().len()).unwrap_or(0) + t.kids.iter().map(chars).sum::<usize>(),
+            _ => 0,
+        }
+    }
+    let n = s.convo.msgs[from..].iter().map(chars).sum::<usize>() / 4;
+    Some(if n > 0 { format!("{time} · ↓ {} tokens · esc to stop", rows::fmt_k(n as u64)) } else { format!("{time} · esc to stop") })
 }
 /// Round meter: how full the context window is.
 fn context_ring(t: &Theme, used: u64, win: u64) -> gpui_kit::Div {
@@ -1062,3 +1090,19 @@ fn context_ring(t: &Theme, used: u64, win: u64) -> gpui_kit::Div {
     }).size(px(18.)))
 }
 #[allow(dead_code)] fn _unused(_: Rc<()>) {}
+
+#[cfg(test)]
+mod status_tests {
+    use super::*;
+    use crate::core::claude::Ev;
+    #[test]
+    fn the_status_line_counts_the_whole_turn() {
+        let mut s = Session::default();
+        assert_eq!(turn_stats(&s, 5_000), None, "nothing while idle");
+        // a turn starts (the CLI says it is busy), Claude writes 400 characters
+        crate::core::session::reduce(&mut s.convo, Ev::Tern { what: "busy".into(), text: None, mode: None }, 1_000);
+        s.convo.msgs.push(Msg::Text { text: "x".repeat(400), streaming: true, open: false });
+        assert_eq!(turn_stats(&s, 66_000).as_deref(), Some("1m 5s · ↓ 100 tokens · esc to stop"));
+        assert_eq!(turn_stats(&s, 3_500).as_deref(), Some("2s · ↓ 100 tokens · esc to stop"));
+    }
+}

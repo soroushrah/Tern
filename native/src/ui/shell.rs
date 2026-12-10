@@ -73,6 +73,10 @@ pub struct Workspace {
     pub mem_used_pct: u32, pub mem_polling: bool,
     /// the small Ask Claude button next to a selection: (where, what goes into the box)
     pub ask_pop: Option<(gpui_kit::Point<gpui_kit::Pixels>, String)>,
+    /// The text "Ask Claude" was last offered for: a click elsewhere does not offer the same selection again.
+    pub ask_seen: Option<String>,
+    /// The IDE terminal whose selection drag just ended (set on that release, used once by the popup).
+    pub term_just_selected: Option<String>,
     pub upd: crate::ui::update::Upd,
     pub choice: Option<crate::ui::choice::Choice>,
     /// a diagram or picture shown larger, with zoom (title, image, zoom)
@@ -168,7 +172,7 @@ impl Workspace {
         let mut w = Workspace { saved, show_claude, show_term: false, center: Center::Editor, toast: None, tree: TreeState::default(), editors: Editors::default(),
             engines: std::sync::Arc::new(crate::core::engine::Engines::default()), tx, chat: Default::default(), panes_ui: Default::default(), mode_gen: Default::default(), window_active: true,
             slash_cache: Default::default(), review: None, review_ui: None, review_nonce: 0, confirm_bypass: false, confirm_bypass_for: None, cli_surfaces: Default::default(), focus_later: None,
-            terms: vec![], active_term: None, term_tx, reload_pending: false, overlay: None, retheme: false, last_shift: 0, resizing: None, lsp: Default::default(), lsp_tx, lsp_status: Default::default(), lsp_diag: Default::default(), keymap: vec![], keymap_source: String::new(), sel_stack: Default::default(), rename_at: None, param_info: None, nav: vec![], nav_idx: 0, tree_focus: cx.focus_handle(), mem_used_pct: 0, mem_polling: false, ask_pop: None, upd: Default::default(), choice: None, popup: None, run_info: Default::default() };
+            terms: vec![], active_term: None, term_tx, reload_pending: false, overlay: None, retheme: false, last_shift: 0, resizing: None, lsp: Default::default(), lsp_tx, lsp_status: Default::default(), lsp_diag: Default::default(), keymap: vec![], keymap_source: String::new(), sel_stack: Default::default(), rename_at: None, param_info: None, nav: vec![], nav_idx: 0, tree_focus: cx.focus_handle(), mem_used_pct: 0, mem_polling: false, ask_pop: None, ask_seen: None, term_just_selected: None, upd: Default::default(), choice: None, popup: None, run_info: Default::default() };
         let (km, src) = crate::core::keymap::load(); w.keymap = km; w.keymap_source = src;
         w.lsp.off.store(std::env::var("TERN_NO_ENGINE").is_ok(), std::sync::atomic::Ordering::Relaxed);
         w.refresh_project();
@@ -182,12 +186,16 @@ impl Workspace {
         w
     }
     /// After a mouse-up: if text is selected in the editor or a terminal, offer Ask Claude next to it.
+    /// "Ask Claude" over a selection just made in a file or in the IDE terminal: once per selection, never for a
+    /// selection made earlier (it used to come back at every click anywhere while a terminal still had one), and not in
+    /// the chat, where a selection is copied by itself.
     fn selection_popup(&mut self, pos: gpui_kit::Point<gpui_kit::Pixels>, window: &mut Window, cx: &mut Context<Self>) {
         let mut text: Option<String> = None;
         if self.center == Center::Editor { if let Some(p) = self.project().and_then(|p| p.active.clone()) { if let Some(d) = self.editors.docs.get(&p) { let st = d.state.read(cx); if !st.selected_range().is_empty() && gpui_kit::Focusable::focus_handle(st, cx).is_focused(window) { text = self.selection_ref(cx); } } } }
-        if text.is_none() { for t in self.terms.iter_mut() { if let Some(sel) = t.surf.sel { if sel.0 != sel.1 { let s = crate::ui::chat::cliterm::selected_text(&mut t.surf.parser, sel); if !s.trim().is_empty() { text = Some(format!("Regarding this terminal output:\n```\n{}\n```\n", s.trim())); } } } } }
-        // not for text selected in the chat: there a selection is copied by itself, and a button over it only gets in the way
-        let new = text.map(|t| (pos, t));
+        if let Some(id) = self.term_just_selected.take() {
+            if let Some(t) = self.terms.iter_mut().find(|t| t.id == id) { if let Some(sel) = t.surf.sel { if sel.0 != sel.1 { let s = crate::ui::chat::cliterm::selected_text(&mut t.surf.parser, sel); if !s.trim().is_empty() { text = Some(format!("Regarding this terminal output:\n```\n{}\n```\n", s.trim())); } } } }
+        }
+        let new = match text { None => { self.ask_seen = None; None } Some(t) if self.ask_seen.as_ref() == Some(&t) => None, Some(t) => { self.ask_seen = Some(t.clone()); Some((pos, t)) } };
         if new.is_some() != self.ask_pop.is_some() || new.is_some() { self.ask_pop = new; cx.notify(); }
     }
     /// A folder opens as a project; a file opens in the project that holds it (or its folder as a new project).
@@ -242,6 +250,8 @@ impl Workspace {
     }
     fn open_file_nav(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>, record: bool) {
         if record { self.nav_record(cx); }
+        // a file opened while the files are hidden behind Claude brings them back
+        if self.saved.layout.claude_max && self.saved.layout.claude_dock == "side" { self.saved.layout.claude_max = false; self.chat.dirty = true; }
         let fresh = !self.editors.docs.contains_key(path);
         if let Err(e) = self.editors.open(path, window, cx, |w: &mut Workspace, p: &str, cx| { if w.saved.settings.auto_save { w.schedule_save(p.to_string(), cx); } w.lsp_changed(p, cx); cx.notify(); }) { self.flash(&e, cx); return }
         if fresh { if let Some(st) = self.editors.docs.get(path).map(|d| d.state.clone()) { self.attach_lsp(path, &st, cx); } }
@@ -324,11 +334,21 @@ impl Workspace {
             .into_any_element()
     }
 
+    /// Hide the open files and give Claude the middle, or bring them back.
+    pub fn toggle_files(&mut self, cx: &mut Context<Self>) {
+        let shown = !(self.show_claude && self.saved.layout.claude_max) && self.center == Center::Editor;
+        if shown { self.saved.layout.claude_max = true; self.show_claude = true; } else { self.saved.layout.claude_max = false; self.center = Center::Editor; }
+        self.chat.dirty = true; self.persist(); cx.notify();
+    }
     fn rail(&self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let btn = |id: &'static str, on: bool| div().id(id).size(px(36.)).rounded(px(10.)).flex().items_center().justify_center().when(on, |d| d.bg(t.island2));
         let tree_on = self.saved.show_tree; let rev_on = self.center == Center::Review;
+        let files_btn = self.saved.layout.claude_dock == "side" && self.project().is_some_and(|p| !p.tabs.is_empty());
+        let files_on = !(self.show_claude && self.saved.layout.claude_max) && self.center == Center::Editor;
         div().w(px(44.)).mr(px(8.)).flex_none().flex().flex_col().gap(px(4.)).items_center().pt(px(6.))
             .child(btn("rail-project", tree_on).child(icon("folder", 18., if tree_on { t.blue } else { t.mu })).on_click(cx.listener(|w, _, _, cx| { w.saved.show_tree = !w.saved.show_tree; w.persist(); cx.notify(); })))
+            // the open files: hide them all to give Claude the middle, and bring them back (opening a file does too)
+            .when(files_btn, |d| d.child(btn("rail-files", files_on).child(probe("rail-files")).relative().child(icon("files", 18., if files_on { t.blue } else { t.mu })).on_click(cx.listener(|w, _, _, cx| w.toggle_files(cx)))))
             .child(btn("rail-review", rev_on).child(icon("diff", 18., if rev_on { t.blue } else { t.mu })).on_click(cx.listener(|w, _, _, cx| { w.center = if w.center == Center::Review { Center::Editor } else { Center::Review }; cx.notify(); })))
             .child(btn("rail-claude", self.show_claude).child(claude_mark(20., (!self.show_claude).then_some(t.mu))).on_click(cx.listener(|w, _, _, cx| { w.show_claude = !w.show_claude; cx.notify(); })))
             .child(btn("rail-term", self.show_term).child(icon("term", 18., if self.show_term { t.blue } else { t.mu })).on_click(cx.listener(|w, _, _, cx| { w.show_term = !w.show_term; cx.notify(); })))

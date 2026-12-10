@@ -34,6 +34,8 @@ pub struct Convo {
     #[serde(skip)] pub retry: Option<(crate::core::claude::Retry, u64)>,
     pub turns: u64,
     #[serde(skip)] pub ctx_parts: Option<CtxParts>,
+    /// when the turn Claude is working on started (the status line's timer); None when idle
+    #[serde(skip)] pub turn_t0: Option<u64>,
 }
 
 const RESULT_MAX: usize = 20000;
@@ -98,6 +100,10 @@ fn launched_re() -> &'static Regex { static R: OnceLock<Regex> = OnceLock::new()
 
 /// Apply one Claude event to a session. `now` is injected so tests are deterministic.
 pub fn reduce(s: &mut Convo, ev: Ev, now: u64) {
+    reduce_ev(s, ev, now);
+    if matches!(s.status, Status::Working | Status::Waiting) { s.turn_t0.get_or_insert(now); } else { s.turn_t0 = None; }
+}
+fn reduce_ev(s: &mut Convo, ev: Ev, now: u64) {
     match ev {
         Ev::Init { session_id, model, info } => {
             if !session_id.is_empty() { s.cli_id = Some(session_id); }

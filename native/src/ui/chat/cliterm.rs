@@ -74,11 +74,18 @@ pub fn key_bytes(k: &Keystroke) -> Option<String> {
     let s = match k.key.as_str() {
         "enter" => if m.shift || m.alt { "\x1b\r".into() } else { "\r".into() }, "backspace" => if m.alt { "\x1b\x7f".into() } else { "\x7f".into() }, "tab" => if m.shift { "\x1b[Z".into() } else { "\t".into() }, "escape" => "\x1b".into(),
         "up" => "\x1b[A".into(), "down" => "\x1b[B".into(), "right" => if m.alt { "\x1bf".into() } else { "\x1b[C".into() }, "left" => if m.alt { "\x1bb".into() } else { "\x1b[D".into() },
-        "home" => "\x1b[H".into(), "end" => "\x1b[F".into(), "pageup" => "\x1b[5~".into(), "pagedown" => "\x1b[6~".into(), "delete" => "\x1b[3~".into(), "space" => if m.control { "\0".into() } else { " ".into() },
+        "home" => "\x1b[H".into(), "end" => "\x1b[F".into(), "pageup" => "\x1b[5~".into(), "pagedown" => "\x1b[6~".into(), "delete" => "\x1b[3~".into(),
+        "f1" => "\x1bOP".into(), "f2" => "\x1bOQ".into(), "f3" => "\x1bOR".into(), "f4" => "\x1bOS".into(), "f5" => "\x1b[15~".into(), "f6" => "\x1b[17~".into(),
+        "f7" => "\x1b[18~".into(), "f8" => "\x1b[19~".into(), "f9" => "\x1b[20~".into(), "f10" => "\x1b[21~".into(), "f11" => "\x1b[23~".into(), "f12" => "\x1b[24~".into(), "space" => if m.control { "\0".into() } else { " ".into() },
         k2 if m.control && k2.len() == 1 => { let c = k2.chars().next()?.to_ascii_lowercase(); if c.is_ascii_lowercase() { ((c as u8 - b'a' + 1) as char).to_string() } else { return None } }
         _ => { let ch = k.key_char.clone()?; if m.alt { format!("\x1b{ch}") } else { ch } }
     };
     Some(s)
+}
+
+/// The arrow, Home and End keys in application cursor mode.
+pub fn app_cursor(b: &str) -> String {
+    match b { "\x1b[A" | "\x1b[B" | "\x1b[C" | "\x1b[D" | "\x1b[H" | "\x1b[F" => format!("\x1bO{}", &b[2..]), _ => b.to_string() }
 }
 
 /// Measure the surface and resize the grid (and the process) to fill it.
@@ -126,9 +133,34 @@ pub fn selected_text(p: &mut vt100::Parser, sel: (TextPos, TextPos)) -> String {
 fn scroll_view(p: &mut vt100::Parser, lines: i64) { let cur = p.screen().scrollback() as i64; p.set_scrollback((cur + lines).max(0) as usize); }
 /// Mouse and keyboard on a terminal surface: wheel scrolls back, drag selects (copied when copy-on-select is on),
 /// ⌘C copies, ⌘V pastes. `parser_of` finds the grid, `write` sends bytes to the process.
+/// A key the terminal takes before the IDE: Tab (else it moves the focus), Escape, the control keys, and every one of
+/// the IDE's own shortcuts without ⌘ (⌃R, ⌃G, ⌥↑ …), as PhpStorm's terminal does with "Override IDE shortcuts".
+#[derive(Clone, PartialEq, Debug, gpui_kit::Action)]
+#[action(namespace = tern, no_json)]
+pub struct TermKey(pub &'static str);
+
+/// Keys that stay with the IDE in a terminal.
+const IDE_KEYS: [&str; 1] = ["alt-f12"];
+/// Bind TermKey in the "Terminal" context for the fixed keys and for `shortcuts` (the keymap's), so they reach the
+/// program instead of the IDE.
+pub fn bind_keys(cx: &mut gpui_kit::App, shortcuts: &[&'static str]) {
+    let mut keys: Vec<&'static str> = vec!["tab", "shift-tab", "escape", "ctrl-space", "alt-up", "alt-down", "alt-left", "alt-right", "alt-backspace", "shift-enter", "alt-enter"];
+    for c in 'a'..='z' { keys.push(Box::leak(format!("ctrl-{c}").into_boxed_str())); }
+    keys.extend(shortcuts.iter().copied().filter(|k| !k.contains("cmd") && !IDE_KEYS.contains(k)));
+    keys.sort(); keys.dedup();
+    let b: Vec<_> = keys.into_iter().filter(|k| Keystroke::parse(k).ok().and_then(|ks| key_bytes(&ks)).is_some())
+        .map(|k| gpui_kit::KeyBinding::new(k, TermKey(k), Some("Terminal"))).collect();
+    cx.bind_keys(b);
+}
+
 pub fn mouse_and_paste<E: gpui_kit::InteractiveElement + gpui_kit::StatefulInteractiveElement>(el: E, key: String, cx: &mut Context<Workspace>) -> E {
-    let (k1, k2) = (key.clone(), key.clone());
-    el.on_scroll_wheel(cx.listener(move |w, e: &gpui_kit::ScrollWheelEvent, window, cx| {
+    let (k1, k2, k3) = (key.clone(), key.clone(), key.clone());
+    el.key_context("Terminal")
+        .on_action(cx.listener(move |w, a: &TermKey, _, cx| {
+            let Ok(ks) = Keystroke::parse(a.0) else { return };
+            if let Some(b) = w.term_key(&k3, &ks, cx) { w.term_send(&k3, &b); }
+            cx.notify(); }))
+        .on_scroll_wheel(cx.listener(move |w, e: &gpui_kit::ScrollWheelEvent, window, cx| {
             let lines = match e.delta { gpui_kit::ScrollDelta::Lines(p) => p.y * 3., gpui_kit::ScrollDelta::Pixels(p) => f32::from(p.y) / (LINE_H * crate::ui::kit::zoom()) };
             let whole = w.term_surface(&k1).map(|s| scroll_steps(&mut s.scroll_acc, lines)).unwrap_or(lines as i64);
             if whole != 0 {
@@ -208,7 +240,7 @@ impl Workspace {
         let csel = self.cli_surfaces.get(&sid).and_then(|x| x.sel);
         let csel = self.chat.screens.get_mut(&sid).and_then(|p| view_sel(p, csel));
         let src = self.chat.screens.get(&sid);
-        let body = match src { Some(p) => grid(t, p, true, csel), None => div().text_color(t.fa).child("Starting the CLI…").into_any_element() };
+        let body = match src { Some(p) => grid(t, p, true, csel), None => div().text_color(t.fa).child(match self.chat.cli_start_err.get(&sid) { Some(e) => format!("The CLI could not start: {e}"), None => "Starting the CLI…".to_string() }).into_any_element() };
         let (s1, s2, s3) = (sid.clone(), sid.clone(), sid.clone());
         let focus = surf.focus.clone(); let bounds = surf.bounds.clone();
         div().absolute().occlude().inset_0().bg(t.island).flex().flex_col()
@@ -219,7 +251,7 @@ impl Workspace {
                 .child(div().flex_1())
                 .child(iconbtn(t).id("cli-x").hover(|s| s.bg(t.hover)).child(icon("x", 14., t.mu)).on_click(cx.listener(move |w, _, _, cx| { w.close_cli(&s2, cx); }))))
             .child(mouse_and_paste(div().id(SharedString::from(format!("cliterm-{sid}"))), format!("cli:{sid}"), cx).track_focus(&focus).flex_1().min_h_0().px(px(8.)).pt(px(2.)).pb(px(6.)).relative().overflow_hidden()
-                .on_key_down(cx.listener(move |w, e: &gpui_kit::KeyDownEvent, _, cx| { if let Some(b) = w.term_key(&format!("cli:{s3}"), &e.keystroke, cx) { let _ = w.engines.keys(&s3, &b); cx.stop_propagation(); } }))
+                .on_key_down(cx.listener(move |w, e: &gpui_kit::KeyDownEvent, _, cx| { let k = format!("cli:{s3}"); if let Some(b) = w.term_key(&k, &e.keystroke, cx) { w.term_send(&k, &b); cx.stop_propagation(); } }))
                 .on_mouse_down(gpui_kit::MouseButton::Left, cx.listener(move |_, _, window, cx| { window.focus(&focus, cx); }))
                 .child(measure(bounds)).child(drag_follow(cx.weak_entity())).child(body))
             .into_any_element()
@@ -245,6 +277,7 @@ impl Workspace {
         let Some(k) = self.selecting_term() else { return false };
         let copy = self.saved.settings.copy_on_select;
         let sel = { let Some(s) = self.term_surface(&k) else { return false }; s.selecting = false; s.drag_out = 0.; match s.sel { Some((a, b)) if a != b => Some((a, b)), _ => { s.sel = None; None } } };
+        if sel.is_some() && !k.starts_with("cli:") { self.term_just_selected = Some(k.clone()); }
         if let (Some(sel), true) = (sel, copy) { if let Some(p) = self.term_parser(&k) { let t = selected_text(p, sel); if !t.trim().is_empty() { cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(t)); self.flash("Copied", cx); } } }
         cx.notify(); true
     }
@@ -277,7 +310,7 @@ impl Workspace {
     /// Bytes to the program in a terminal surface.
     pub fn term_send(&mut self, key: &str, b: &str) {
         match key.strip_prefix("cli:") {
-            Some(sid) => { let _ = self.engines.keys(sid, b); }
+            Some(sid) => { if std::env::var("TERN_NO_ENGINE").is_ok() { self.chat.test_sent.push(format!("keys:{b}")); } let _ = self.engines.keys(sid, b); }
             None => if let Some(p) = self.terms.iter_mut().find(|t| t.id == key).and_then(|x| x.pty.as_mut()) { let _ = p.writer.write_all(b.as_bytes()); let _ = p.writer.flush(); }
         }
     }
@@ -288,7 +321,9 @@ impl Workspace {
     pub fn term_key(&mut self, key: &str, k: &Keystroke, cx: &mut Context<Self>) -> Option<String> {
         if k.modifiers.platform && k.key == "c" { let sel = self.term_surface(key).and_then(|s| s.sel); if let (Some(sel), Some(p)) = (sel, self.term_parser(key)) { let t = selected_text(p, sel); cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(t)); } return None }
         if k.modifiers.platform && k.key == "v" { let t = cx.read_from_clipboard().and_then(|c| c.text()).unwrap_or_default(); if t.is_empty() { return None } let br = self.term_parser(key).is_some_and(|p| p.screen().bracketed_paste()); return Some(if br { format!("\x1b[200~{t}\x1b[201~") } else { t }) }
-        let b = key_bytes(k)?;
+        let mut b = key_bytes(k)?;
+        // a program that asked for application cursor keys (zsh's line editor, vim, less) gets ESC O A, as in Terminal
+        if self.term_parser(key).is_some_and(|p| p.screen().application_cursor()) { b = app_cursor(&b); }
         if let Some(s) = self.term_surface(key) { s.sel = None; }
         if let Some(p) = self.term_parser(key) { p.set_scrollback(0); }
         Some(b)

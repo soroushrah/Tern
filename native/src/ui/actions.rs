@@ -17,13 +17,15 @@ pub const EDITOR_IDS: [&str; 24] = ["Find", "Replace", "GotoLine", "CommentByLin
 /// Bind the keymap: editor commands inside the code editor; the rest everywhere (and inside the editor too, so its
 /// own keys never hide one of yours).
 pub fn bind(cx: &mut App, map: &[keymap::Action]) {
-    let mut b = vec![];
+    let mut b = vec![]; let mut shortcuts = vec![];
     for a in map { for k in &a.keys { let Some(ks) = keymap::to_gpui(k) else { continue }; let ks: &'static str = Box::leak(ks.into_boxed_str());
+        if a.id != "ActivateTerminalToolWindow" { shortcuts.push(ks); }
         let editor = EDITOR_IDS.contains(&a.id);
         b.push(KeyBinding::new(ks, RunAction { id: a.id.to_string() }, Some("Input && mode == editor")));
         if !editor { b.push(KeyBinding::new(ks, RunAction { id: a.id.to_string() }, None)); }
     } }
     cx.bind_keys(b);
+    crate::ui::chat::cliterm::bind_keys(cx, &shortcuts);
 }
 
 fn comment_prefix(path: &str) -> (&'static str, &'static str) {
