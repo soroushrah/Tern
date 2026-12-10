@@ -10,7 +10,14 @@ use std::sync::{Arc, Mutex};
 pub enum EngineEv { Line(String), Stderr(String), Exited(i32), Screen(Vec<u8>) }
 pub type Tx = UnboundedSender<(String, EngineEv)>;
 
+#[derive(Default)]
 pub struct StartOpts { pub cwd: String, pub resume: Option<String>, pub mode: String, pub model: Option<String>, pub effort: Option<String>, pub fork: bool, pub suggest: bool, pub add_dirs: Vec<String>, pub chrome: bool, pub engine_cli: bool, pub tap: bool }
+
+/// What the stream engine adds to Claude Code's environment: Claude Code's own Artifact tools (claude-artifacts), which
+/// it otherwise loads only in its interactive CLI and in Anthropic's apps (VS Code, the desktop app). With it the stream
+/// engine gets the same tools, skills, plugins and commands as the VS Code extension (compared on Claude Code 2.1.341).
+/// The switch is not documented: `check-claude-cli` checks after every Claude Code update that it still works.
+pub const STREAM_ENV: [(&str, &str); 1] = [("CLAUDE_CODE_ARTIFACT", "1")];
 
 pub fn live_args(o: &StartOpts) -> Vec<String> {
     let mut a: Vec<String> = ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--forward-subagent-text", "--permission-prompt-tool", "stdio", "--permission-mode"].iter().map(|s| s.to_string()).collect();
@@ -22,7 +29,6 @@ pub fn live_args(o: &StartOpts) -> Vec<String> {
     if o.suggest { a.extend(["--prompt-suggestions".into(), "true".into()]); }
     for d in &o.add_dirs { a.extend(["--add-dir".into(), d.clone()]); }
     if o.chrome { a.push("--chrome".into()); }
-    if let Some(cfg) = crate::publish::mcp_config() { a.extend(["--mcp-config".into(), cfg, "--allowedTools".into(), crate::publish::TOOL.into(), "--append-system-prompt".into(), crate::publish::HINT.into()]); }
     a
 }
 
@@ -37,7 +43,7 @@ impl Engines {
         if std::env::var("TERN_NO_ENGINE").is_ok() { return Err("Claude is off (UI test)".into()) }
         if o.engine_cli { return self.start_cli(id, o, tx) }
         let path = format!("{}:/opt/homebrew/bin:/usr/local/bin", std::env::var("PATH").unwrap_or_default());
-        let mut child: Child = Command::new(crate::backend::claude_bin()).args(live_args(&o)).current_dir(&o.cwd).env("PATH", path).env("TERN_SESSION_MODEL", o.model.clone().unwrap_or_default())
+        let mut child: Child = Command::new(crate::backend::claude_bin()).args(live_args(&o)).current_dir(&o.cwd).env("PATH", path).env("TERN_SESSION_MODEL", o.model.clone().unwrap_or_default()).envs(STREAM_ENV)
             .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| format!("Could not start claude: {e}"))?;
         let pid = child.id();
         let stdin = child.stdin.take().ok_or("no stdin")?;
@@ -85,5 +91,45 @@ impl Engines {
     pub fn stop(&self, id: &str) {
         if let Some(e) = self.cli.lock().unwrap().remove(id) { e.stop(); }
         if let Some((pid, stdin)) = self.stream.lock().unwrap().remove(id) { drop(stdin); let _ = Command::new("kill").arg(pid.to_string()).status(); }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn the_stream_engine_uses_claude_codes_own_artifacts() {
+        let o = StartOpts { cwd: "/tmp".into(), mode: "acceptEdits".into(), ..Default::default() };
+        let a = live_args(&o);
+        assert!(!a.iter().any(|x| x == "--mcp-config" || x == "--append-system-prompt"), "no tool or instructions of Tern's own: {a:?}");
+        assert!(STREAM_ENV.contains(&("CLAUDE_CODE_ARTIFACT", "1")));
+    }
+
+    /// The stream engine, started as Tern starts it, gets Claude Code's Artifact tools. Uses one tiny Haiku message
+    /// (about a cent): `TERN_LIVE=1 cargo test live_stream_engine_artifacts -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn live_stream_engine_artifacts() {
+        use std::io::{BufRead, BufReader, Write};
+        if std::env::var("TERN_LIVE").is_err() { return }
+        let cwd = std::env::current_dir().unwrap().parent().unwrap().to_string_lossy().to_string(); // the Tern repo (a trusted folder)
+        let o = StartOpts { cwd: cwd.clone(), mode: "acceptEdits".into(), model: Some("haiku".into()), suggest: true, ..Default::default() };
+        let mut c = Command::new(crate::backend::claude_bin()).args(live_args(&o)).current_dir(&cwd).envs(STREAM_ENV)
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().expect("claude starts");
+        let mut stdin = c.stdin.take().unwrap();
+        // MCP servers connect in the background: give them time, as a session does before its first message
+        std::thread::sleep(std::time::Duration::from_secs(40));
+        writeln!(stdin, "{}", serde_json::json!({"type": "user", "message": {"role": "user", "content": "Reply with just: ok"}})).unwrap(); stdin.flush().unwrap();
+        let mut tools: Vec<String> = vec![];
+        for l in BufReader::new(c.stdout.take().unwrap()).lines().map_while(Result::ok) {
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(&l) else { continue };
+            if v["type"] == "system" && v["subtype"] == "init" { tools = v["tools"].as_array().into_iter().flatten().filter_map(|t| t.as_str().map(String::from)).collect(); }
+            if v["type"] == "result" { break }
+        }
+        let _ = c.kill();
+        let art: Vec<&String> = tools.iter().filter(|t| t.starts_with("mcp__claude-artifacts__")).collect();
+        eprintln!("{} tools, {} of them Artifacts", tools.len(), art.len());
+        assert!(art.iter().any(|t| t.ends_with("publish_version")), "Claude Code's Artifact tools are there: {art:?}");
+        assert!(!tools.iter().any(|t| t.contains("tern__publish")), "and not Tern's old stand-in");
     }
 }

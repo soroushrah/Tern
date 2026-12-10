@@ -3,7 +3,6 @@ mod backend;
 pub use backend::{claude_bin, extras};
 #[path = "../../src-tauri/src/clieng.rs"] #[allow(dead_code)] mod clieng;
 #[path = "../../src-tauri/src/tap.rs"] #[allow(dead_code)] mod tap;
-#[path = "../../src-tauri/src/publish.rs"] #[allow(dead_code)] mod publish;
 mod core;
 mod theme;
 mod ui;
@@ -51,10 +50,9 @@ fn app_menu(cx: &mut App) {
 }
 
 fn main() {
-    // calls from Claude Code itself (hooks, status line, the publish_artifact MCP server): answer and exit, no window
+    // calls from Claude Code itself (hooks, status line): answer and exit, no window
     if std::env::args().any(|a| a == clieng::HOOK_FLAG) { clieng::hook_main(); return }
     if std::env::args().any(|a| a == clieng::STATUS_FLAG) { clieng::status_main(); return }
-    if std::env::args().any(|a| a == publish::FLAG) { publish::mcp_main(); return }
     // a developer tool: check the installed Claude Code against native/claude-commands.toml (scripts/check-claude-cli.sh)
     if std::env::args().any(|a| a == core::cli_check::FLAG) { std::process::exit(core::cli_check::main(std::env::args().any(|a| a == "--update"))) }
     let open = std::env::args().nth(1).filter(|a| !a.starts_with('-'));

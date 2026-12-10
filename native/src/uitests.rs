@@ -1211,7 +1211,7 @@ fn ask_claude_comes_once_after_a_terminal_selection(cx: &mut TestAppContext) {
         let mut surf = crate::ui::chat::cliterm::TermSurface::new(cx);
         for i in 0..10 { surf.parser.process(format!("output line {i}\r\n").as_bytes()); }
         // a finished task: no shell is started in the test
-        w.terms.push(crate::ui::terminal::TermTab { id: "t1".into(), title: "Task".into(), cmd: Some("true".into()), cwd: "/tmp".into(), surf, pty: None, run: Some(crate::ui::terminal::RunState::Ok), heavy: false, after: None, env: vec![] });
+        let proj = w.saved.active_id.clone().unwrap(); w.terms.push(crate::ui::terminal::TermTab { id: "t1".into(), proj, title: "Task".into(), cmd: Some("true".into()), cwd: "/tmp".into(), surf, pty: None, run: Some(crate::ui::terminal::RunState::Ok), heavy: false, after: None, env: vec![] });
         w.active_term = Some("t1".into()); w.show_term = true; cx.notify();
     }));
     frame(cx, h); frame(cx, h);
@@ -1320,4 +1320,87 @@ fn a_mode_switch_without_background_work_restarts_at_once(cx: &mut TestAppContex
     cx.executor().advance_clock(std::time::Duration::from_secs(2)); cx.run_until_parked();
     assert!(!cx.read(|cx| ws.read(cx).chat.live.contains("s")), "restarted");
     assert!(cx.read(|cx| ws.read(cx).chat.restart_wait.is_empty()));
+}
+
+/// A finished task tab in project `proj` (no shell is started in the tests).
+fn task_tab(cx: &mut gpui_kit::App, id: &str, proj: &str, title: &str, text: &str) -> crate::ui::terminal::TermTab {
+    let mut surf = crate::ui::chat::cliterm::TermSurface::new(cx); surf.parser.process(text.as_bytes());
+    crate::ui::terminal::TermTab { id: id.into(), proj: proj.into(), title: title.into(), cmd: Some("true".into()), cwd: "/tmp".into(), surf, pty: None, run: Some(crate::ui::terminal::RunState::Ok), heavy: false, after: None, env: vec![] }
+}
+fn probe_at(name: &str) -> Option<gpui_kit::Bounds<gpui_kit::Pixels>> { crate::ui::kit::PROBES.with(|p| p.borrow().get(name).copied()) }
+
+/// Each project has its own terminals: switching projects switches the terminal tabs, and back.
+#[gpui_kit::test]
+fn each_project_has_its_own_terminals(cx: &mut TestAppContext) {
+    let mut st = state(json!([{"kind":"user","text":"hi"}]), json!({}));
+    let mut q = st["projects"][0].clone(); q["id"] = json!("q"); q["name"] = json!("other"); q["sessions"][0]["id"] = json!("s2"); q["activeSession"] = json!("s2"); q["panes"] = json!(["s2"]);
+    st["projects"].as_array_mut().unwrap().push(q);
+    let (h, ws) = open(cx, st);
+    cx.update(|cx| ws.update(cx, |w, cx| { let a = task_tab(cx, "t1", "p", "Build", "built\r\n"); let b = task_tab(cx, "t2", "q", "Serve", "served\r\n"); w.terms.push(a); w.terms.push(b); w.show_term = true; cx.notify(); }));
+    frame(cx, h); frame(cx, h);
+    assert!(probe_at("tt-t1").is_some() && probe_at("tt-t2").is_none(), "project p shows only its terminal");
+    cx.update(|cx| ws.update(cx, |w, cx| { w.saved.active_id = Some("q".into()); w.refresh_project(); cx.notify(); }));
+    crate::ui::kit::PROBES.with(|p| p.borrow_mut().clear()); frame(cx, h); frame(cx, h);
+    assert!(probe_at("tt-t2").is_some() && probe_at("tt-t1").is_none(), "project q shows only its own");
+    assert_eq!(cx.read(|cx| ws.read(cx).active_term_id()).as_deref(), Some("t2"));
+    cx.update(|cx| ws.update(cx, |w, cx| { w.saved.active_id = Some("p".into()); w.refresh_project(); cx.notify(); }));
+    crate::ui::kit::PROBES.with(|p| p.borrow_mut().clear()); frame(cx, h); frame(cx, h);
+    assert!(probe_at("tt-t1").is_some() && probe_at("tt-t2").is_none(), "and back");
+    assert_eq!(cx.read(|cx| ws.read(cx).active_term_id()).as_deref(), Some("t1"));
+}
+
+/// A terminal tab is renamed by double-clicking its name; Escape keeps the old name.
+#[gpui_kit::test]
+fn a_terminal_can_be_renamed(cx: &mut TestAppContext) {
+    use gpui_kit::{MouseButton, MouseDownEvent, MouseUpEvent, PlatformInput};
+    let (h, ws) = open(cx, state(json!([{"kind":"user","text":"hi"}]), json!({})));
+    cx.update(|cx| ws.update(cx, |w, cx| { let a = task_tab(cx, "t1", "p", "Terminal 1", "hi\r\n"); w.terms.push(a); w.show_term = true; cx.notify(); }));
+    frame(cx, h); frame(cx, h);
+    let dbl = |cx: &mut TestAppContext| { let b = probe_at("tt-t1").expect("the tab is drawn"); let c = point(b.origin.x + px(30.), b.origin.y + b.size.height / 2.);
+        for n in [1usize, 2] { cx.update_window(h, |_, window, cx| { window.dispatch_event(PlatformInput::MouseDown(MouseDownEvent { button: MouseButton::Left, position: c, modifiers: Default::default(), click_count: n, first_mouse: false }), cx); window.dispatch_event(PlatformInput::MouseUp(MouseUpEvent { button: MouseButton::Left, position: c, modifiers: Default::default(), click_count: n }), cx); }).unwrap(); }
+        cx.run_until_parked(); frame(cx, h); };
+    dbl(cx);
+    assert!(cx.read(|cx| ws.read(cx).term_rename.is_some()), "double-click starts renaming");
+    input(cx, h, "Backend server"); press(cx, h, "enter");
+    assert_eq!(cx.read(|cx| ws.read(cx).terms[0].title.clone()), "Backend server");
+    dbl(cx); input(cx, h, "nope"); press(cx, h, "escape");
+    assert_eq!(cx.read(|cx| ws.read(cx).terms[0].title.clone()), "Backend server", "Escape keeps the name");
+}
+
+/// The terminal can fill the middle (and go back), and fills it by itself when nothing else is there.
+#[gpui_kit::test]
+fn the_terminal_can_fill_the_window(cx: &mut TestAppContext) {
+    let mut st = state(json!([{"kind":"user","text":"hi"}]), json!({}));
+    let a = std::env::temp_dir().join("tern-uitest-proj").join("a.py").to_string_lossy().to_string();
+    st["projects"][0]["tabs"] = json!([{"path": a}]); st["projects"][0]["active"] = json!(a);
+    let (h, ws) = open(cx, st);
+    cx.update(|cx| ws.update(cx, |w, cx| { let a = task_tab(cx, "t1", "p", "Build", "ok\r\n"); w.terms.push(a); w.show_term = true; cx.notify(); }));
+    frame(cx, h); frame(cx, h);
+    let height = |cx: &mut TestAppContext| f32::from(cx.read(|cx| ws.read(cx).terms[0].surf.bounds.get()).expect("drawn").size.height);
+    let low = height(cx);
+    assert!(low < 300., "at the bottom: {low}");
+    click(cx, h, "term-max"); frame(cx, h);
+    let full = height(cx);
+    assert!(full > low + 300., "fills the middle: {low} → {full}");
+    click(cx, h, "term-max"); frame(cx, h);
+    assert!(height(cx) < 300., "back at the bottom");
+    // no file open and Claude hidden: nothing else for the middle, so the terminal takes it, with no button to send it down
+    cx.update(|cx| ws.update(cx, |w, cx| { w.project_mut().unwrap().tabs.clear(); w.project_mut().unwrap().active = None; w.show_claude = false; cx.notify(); }));
+    crate::ui::kit::PROBES.with(|p| p.borrow_mut().clear()); frame(cx, h); frame(cx, h);
+    assert!(height(cx) > low + 300., "fills the empty middle by itself");
+    assert!(probe_at("term-max").is_none());
+}
+
+/// New sessions use the Stream engine unless CLI was picked in Settings (one setting for every project, saved).
+#[gpui_kit::test]
+fn new_sessions_follow_the_engine_setting(cx: &mut TestAppContext) {
+    let mut st = state(json!([{"kind":"user","text":"hi"}]), json!({}));
+    st["settings"].as_object_mut().unwrap().remove("claudeEngine");
+    let (h, ws) = open(cx, st);
+    frame(cx, h);
+    let newest = |cx: &mut TestAppContext| cx.read(|cx| ws.read(cx).project().unwrap().sessions.last().unwrap().engine.clone());
+    cx.update(|cx| ws.update(cx, |w, cx| w.new_session(cx)));
+    assert_eq!(newest(cx), None, "nothing chosen: Stream");
+    cx.update(|cx| ws.update(cx, |w, cx| { w.saved.settings.claude_engine = Some("cli".into()); w.new_session(cx); }));
+    assert_eq!(newest(cx).as_deref(), Some("cli"), "CLI chosen: CLI");
 }

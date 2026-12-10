@@ -22,7 +22,7 @@ pub struct AgentInfo {
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct AgentPatch { pub task_id: Option<String>, pub description: Option<String>, pub kind: Option<String>, pub status: Option<AgentStatus>, pub tokens: Option<u64>, pub tools: Option<u64>, pub ms: Option<u64>, pub last: Option<String>, pub background: Option<bool> }
+pub struct AgentPatch { pub summary: Option<String>, pub task_id: Option<String>, pub description: Option<String>, pub kind: Option<String>, pub status: Option<AgentStatus>, pub tokens: Option<u64>, pub tools: Option<u64>, pub ms: Option<u64>, pub last: Option<String>, pub background: Option<bool> }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct QOption { pub label: String, #[serde(skip_serializing_if = "Option::is_none")] pub description: Option<String>, #[serde(skip_serializing_if = "Option::is_none")] pub preview: Option<String> }
@@ -143,6 +143,12 @@ pub enum Ev {
 fn rel(p: &str, root: &str) -> String { let pre = format!("{root}/"); p.strip_prefix(&pre).unwrap_or(p).to_string() }
 fn first_line(s: &str, n: usize) -> String { s.split('\n').next().unwrap_or("").chars().take(n).collect() }
 pub fn is_agent_tool(n: &str) -> bool { n == "Task" || n == "Agent" }
+impl Tool {
+    /// A sub-agent (the Agent tool), with its own thread.
+    pub fn is_agent(&self) -> bool { self.agent.is_some() && is_agent_tool(&self.name) }
+    /// Any other tool that went on in the background (a shell, a watcher): its task's state.
+    pub fn bg_task(&self) -> Option<&AgentInfo> { self.agent.as_ref().filter(|_| !is_agent_tool(&self.name)) }
+}
 fn num(v: &Value) -> f64 { v.as_f64().or_else(|| v.as_str().and_then(|s| s.parse().ok())).unwrap_or(0.0) }
 fn u(v: &Value) -> u64 { num(v).max(0.0) as u64 }
 fn s(v: &Value) -> String { match v { Value::String(x) => x.clone(), Value::Null => String::new(), x => x.to_string() } }
@@ -291,6 +297,11 @@ pub fn parse_value(j: &Value, root: &str) -> Vec<Ev> {
     }
 }
 
+/// A background task's state, as Claude Code names it.
+fn task_status(s: Option<&str>) -> AgentStatus {
+    match s { Some("completed") => AgentStatus::Done, Some("stopped" | "killed" | "cancelled") => AgentStatus::Stopped, Some("running" | "pending") => AgentStatus::Running, _ => AgentStatus::Failed }
+}
+
 fn parse_system(j: &Value) -> Vec<Ev> {
     let strs = |v: &Value| v.as_array().into_iter().flatten().map(s).collect::<Vec<_>>();
     match j["subtype"].as_str().unwrap_or("") {
@@ -308,9 +319,14 @@ fn parse_system(j: &Value) -> Vec<Ev> {
         }],
         "status" => vec![Ev::Status { status: j["status"].as_str().map(String::from) }],
         "thinking_tokens" => vec![Ev::ThinkingTokens { n: u(&j["estimated_tokens"]) }],
-        "task_started" => vec![Ev::Agent { tool_use_id: s(&j["tool_use_id"]), patch: AgentPatch { task_id: j["task_id"].as_str().map(String::from), description: Some(s(&j["description"])), kind: Some(j["subagent_type"].as_str().unwrap_or("agent").into()), background: Some(j["is_backgrounded"] == true), status: Some(AgentStatus::Running), ..Default::default() } }],
+        "task_started" => vec![Ev::Agent { tool_use_id: s(&j["tool_use_id"]), patch: AgentPatch { task_id: j["task_id"].as_str().map(String::from), description: Some(s(&j["description"])), kind: Some(j["subagent_type"].as_str().or(j["task_type"].as_str().filter(|t| *t != "local_agent")).unwrap_or("agent").into()), background: Some(j["is_backgrounded"] == true), status: Some(AgentStatus::Running), ..Default::default() } }],
         "task_progress" => vec![Ev::Agent { tool_use_id: s(&j["tool_use_id"]), patch: AgentPatch { tokens: Some(u(&j["usage"]["total_tokens"])), tools: Some(u(&j["usage"]["tool_uses"])), ms: Some(u(&j["usage"]["duration_ms"])), last: j["last_tool_name"].as_str().map(String::from), ..Default::default() } }],
-        "task_notification" => vec![Ev::Agent { tool_use_id: s(&j["tool_use_id"]), patch: AgentPatch { status: Some(match j["status"].as_str() { Some("completed") => AgentStatus::Done, Some("stopped") => AgentStatus::Stopped, _ => AgentStatus::Failed }), ..Default::default() } }],
+        "task_notification" => vec![Ev::Agent { tool_use_id: s(&j["tool_use_id"]), patch: AgentPatch { task_id: j["task_id"].as_str().map(String::from), status: Some(task_status(j["status"].as_str())), summary: j["summary"].as_str().map(String::from), ..Default::default() } }],
+        // a task's state changed (it has no tool id: found by its task id); the notification that follows says the same
+        "task_updated" => match j["patch"]["status"].as_str() {
+            Some(st) => vec![Ev::Agent { tool_use_id: String::new(), patch: AgentPatch { task_id: j["task_id"].as_str().map(String::from), status: Some(task_status(Some(st))), ..Default::default() } }],
+            None => vec![],
+        },
         "api_retry" => vec![Ev::Retry { retry: Some(Retry { attempt: u(&j["attempt"]).max(1), max: j["max_retries"].as_u64(), status: j["error_status"].as_u64(), delay_ms: j["retry_delay_ms"].as_u64(), kind: j["error"].as_str().map(String::from) }) }],
         "api_retry_done" => vec![Ev::Retry { retry: None }],
         "compact_boundary" => vec![Ev::Compact { before: j["compact_metadata"]["pre_tokens"].as_u64().filter(|x| *x > 0) }],
