@@ -463,6 +463,8 @@ impl Workspace {
             "esc" if self.saved.settings.vim_input && self.panes_ui.get(sid).is_some_and(|u| !u.vim_normal) => { if let Some(u) = self.ui(sid) { u.vim_normal = true; u.vim_pending = false; } }
             "esc" if busy => self.stop(sid, cx),
             "shifttab" => self.toggle_mode(sid, cx),
+            // ↑ in an empty box takes back the messages still queued, to edit them (as in the CLI)
+            "up" if self.draft(sid).trim().is_empty() && self.sess(sid).is_some_and(|s| !s.convo.queued.is_empty()) => { self.take_back(sid, None, true, cx); }
             "up" | "down" if items.is_empty() && self.panes_ui.get(sid).is_some_and(|u| u.screen.is_none() && u.agent.is_none() && u.task.is_none()) => {
                 let h = self.history(sid); let text = self.draft(sid);
                 let (cur, at_top, at_end) = { let inp = &self.panes_ui[sid].input; let st = inp.read(cx); let c = st.cursor(); (c, c == 0, !text[c.min(text.len())..].contains('\n')) };
@@ -824,7 +826,9 @@ impl Workspace {
         let input = u.input.clone(); let input_focused = gpui_kit::Focusable::focus_handle(input.read(cx), cx).contains_focused(window, cx);
         let busy = is_busy(s); let text = self.draft(&sid);
         let ghost = s.convo.suggestion.clone().filter(|_| !busy && text.is_empty() && imgs.is_empty() && u.screen.is_none() && u.picker.is_none());
-        let agents = collect_agents(&s.convo.msgs);
+        // the agents row: those working, and those that finished since your last message (as the CLI lists them); older
+        // ones stay in the conversation
+        let agents: Vec<Tool> = collect_agents(&s.convo.msgs).into_iter().filter(|a| a.agent.as_ref().is_some_and(|x| x.status == AgentStatus::Running || x.done_at.is_some_and(|i| !s.convo.msgs.iter().skip(i).any(|m| matches!(m, Msg::User { .. }))))).collect();
         let ph: &'static str = if ghost.is_some() { "" } else if self.saved.settings.vim_input && self.panes_ui[&sid].vim_normal { "-- NORMAL --  (i to type)" } else { "Ask Claude…" };
         if self.panes_ui[&sid].placeholder != ph { if let Some(u) = self.panes_ui.get_mut(&sid) { u.placeholder = ph; } input.update(cx, |st, cx| st.set_placeholder(ph, window, cx)); }
         let changed = p.git.len();
@@ -885,6 +889,18 @@ impl Workspace {
                 .child(div().flex_1().min_w_0().flex().flex_col().child(div().font_weight(FontWeight::MEDIUM).child(what)).child(div().text_size(px(12.5)).text_color(t.mu).child("Claude started work in the background (a shell or an agent) that would stop. Restart when it is done.")))
                 .child(chip(t).id("rwait-later").child(probe("rwait-later".to_string())).relative().child("Later").on_click(cx.listener(move |w, _, _, cx| { w.chat.restart_wait.remove(&s1); cx.notify(); })))
                 .child(primary(t).id("rwait-now").child(probe("rwait-now".to_string())).relative().child("Restart now").on_click(cx.listener(move |w, _, _, cx| w.restart_now(&s2, cx)))).into_any_element()));
+        }
+        if !s.convo.queued.is_empty() {
+            d = d.child(wrap(div().flex().flex_col().gap(px(4.)).children(s.convo.queued.iter().enumerate().map(|(i, qd)| { let (q, imgs) = (&qd.text, &qd.images); let (s1, s2, u1, u2) = (sid.clone(), sid.clone(), qd.uuid.clone(), qd.uuid.clone());
+                div().id(SharedString::from(format!("queued-{i}"))).relative().child(probe(format!("queued-{i}"))).flex().items_center().gap(px(8.)).px(px(12.)).py(px(6.)).rounded(px(10.)).bg(t.island2).border_1().border_color(t.bd).text_size(px(13.)).text_color(t.mu)
+                    .child(spin(11., t.fa)).child(div().flex_none().text_color(t.fa).child("Queued"))
+                    .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().text_color(t.tx).child(format!("{}{}", if imgs.is_empty() { String::new() } else { format!("🖼 {} · ", imgs.len()) }, q.lines().next().unwrap_or(""))))
+                    .child(div().flex_none().text_size(px(12.)).text_color(t.fa).child("Claude reads it at its next step · ↑ to edit"))
+                    .child(div().id(SharedString::from(format!("qedit-{i}"))).relative().child(probe(format!("qedit-{i}"))).flex_none().px(px(6.)).rounded(px(6.)).text_size(px(12.)).text_color(t.blue).hover(|s| s.bg(t.hover)).child("Edit")
+                        .on_click(cx.listener(move |w, _, _, cx| w.take_back(&s1, Some(u1.clone()), true, cx))))
+                    .child(div().id(SharedString::from(format!("qx-{i}"))).relative().child(probe(format!("qx-{i}"))).flex_none().px(px(4.)).rounded(px(6.)).text_color(t.fa).hover(|s| s.bg(t.hover)).child("✕")
+                        .on_click(cx.listener(move |w, _, _, cx| w.take_back(&s2, Some(u2.clone()), false, cx))))
+            })).into_any_element()));
         }
         if !s.queue.is_empty() {
             d = d.child(wrap(div().flex().gap(px(6.)).flex_wrap().children(s.queue.iter().enumerate().map(|(i, q)| { let s1 = sid.clone();
@@ -1039,7 +1055,7 @@ impl Workspace {
 
 fn menu_key(v: &str) -> String { if let Some(q) = v.strip_prefix('/') { if !q.contains(char::is_whitespace) { return format!("/{q}") } } regex::Regex::new(r"(?:^|\s)@([^\s@]*)$").unwrap().captures(v).map(|c| format!("@{}", &c[1])).unwrap_or_default() }
 fn achip(t: &Theme, id: SharedString) -> gpui_kit::Stateful<gpui_kit::Div> {
-    div().id(id).flex().items_center().gap(px(6.)).bg(t.chip).border_1().border_color(t.bd).rounded(px(999.)).px(px(10.)).py(px(3.)).text_color(t.tx).text_size(px(12.5)).max_w(px(240.)).overflow_hidden().whitespace_nowrap().hover(|s| s.border_color(t.clay))
+    div().id(id.clone()).relative().child(probe(id.to_string())).flex().items_center().gap(px(6.)).bg(t.chip).border_1().border_color(t.bd).rounded(px(999.)).px(px(10.)).py(px(3.)).text_color(t.tx).text_size(px(12.5)).max_w(px(240.)).overflow_hidden().whitespace_nowrap().hover(|s| s.border_color(t.clay))
 }
 /// What Claude is doing right now, exactly (the running command, the file being written, thinking).
 fn activity_line(t: &Theme, s: &Session) -> AnyElement {

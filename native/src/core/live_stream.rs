@@ -50,6 +50,13 @@ impl Live {
         let line = json!({ "type": "user", "message": { "role": "user", "content": [{ "type": "text", "text": text }] } });
         self.eng.write(&self.id, &line.to_string()).expect("written");
     }
+    /// A message while Claude works, as Tern sends it (logic::send): written at once, shown as queued.
+    fn send_queued(&mut self, text: &str) {
+        let uuid = crate::clieng::new_uuid();
+        let line = json!({ "type": "user", "uuid": uuid, "message": { "role": "user", "content": [{ "type": "text", "text": text }] } });
+        self.eng.write(&self.id, &line.to_string()).expect("written");
+        self.c.queued.push(session::Queued { text: text.into(), images: vec![], uuid });
+    }
     fn control(&mut self, subtype: &str) { let _ = self.eng.write(&self.id, &json!({ "type": "control_request", "request_id": format!("t{}", claude::now_ms()), "request": { "subtype": subtype } }).to_string()); }
     /// Take what Claude sent so far, as Tern does.
     fn pump(&mut self) {
@@ -285,5 +292,73 @@ fn live_stream_command() {
     l.idle(60);
     eprintln!("after /context: {} messages; last: {:?}", l.c.msgs.len(), l.c.msgs.last().map(|m| serde_json::to_string(m).unwrap_or_default().chars().take(300).collect::<String>()));
     assert!(l.c.msgs.len() > 1, "the command's output is shown");
+    l.report();
+}
+
+/// A message sent while Claude works, as Tern sends it: queued, taken in at Claude's next step (after the command
+/// that runs), not after the whole turn; it goes into the conversation where Claude took it in.
+#[test]
+#[ignore]
+fn live_stream_message_while_working() {
+    if !on() { return }
+    let mut l = Live::start("midturn", "acceptEdits"); needs_mcp_time();
+    l.send("Run the Bash command: sleep 10. Then reply with: first done.");
+    l.until(90, "the command to run", |c| { fn run(l: &[Msg]) -> bool { l.iter().any(|m| matches!(m, Msg::Tool(t) if t.name == "Bash" && t.state == ToolState::Run)) } run(&c.msgs) });
+    l.send_queued("Also: end your reply with the word BANANA.");
+    assert_eq!(l.c.queued.len(), 1, "shown as queued");
+    l.idle(120);
+    assert!(l.c.queued.is_empty(), "taken in");
+    let turns = l.c.msgs.iter().filter(|m| matches!(m, Msg::Turn { .. })).count();
+    assert_eq!(turns, 1, "in the same turn, not after it");
+    let pos = |f: &dyn Fn(&Msg) -> bool| l.c.msgs.iter().position(|m| f(m)).unwrap();
+    let (bash, queued, answer) = (pos(&|m| matches!(m, Msg::Tool(t) if t.name == "Bash")), pos(&|m| matches!(m, Msg::User { text, .. } if text.contains("BANANA"))), pos(&|m| matches!(m, Msg::Text { text, .. } if text.contains("BANANA"))));
+    assert!(bash < queued && queued < answer, "where Claude took it in: after the command, before the answer ({bash} {queued} {answer})");
+    assert!(!l.c.msgs.iter().any(|m| matches!(m, Msg::Notice { .. })), "no note for an ordinary command");
+    assert!(!l.tools().iter().any(|t| t.bg_task().is_some()), "an ordinary command is not shown as a background one");
+    l.report();
+}
+
+/// Stop with a message still queued: what Claude Code does with it (printed).
+#[test]
+#[ignore]
+fn live_stream_stop_with_a_queued_message() {
+    if !on() { return }
+    let mut l = Live::start("stopq", "acceptEdits"); needs_mcp_time();
+    l.send("Run the Bash command: sleep 30. Then reply with: done.");
+    l.until(90, "the command to run", |c| { fn run(l: &[Msg]) -> bool { l.iter().any(|m| matches!(m, Msg::Tool(t) if t.name == "Bash" && t.state == ToolState::Run)) } run(&c.msgs) });
+    l.send_queued("Reply with exactly: QUEUED-RAN");
+    std::thread::sleep(Duration::from_secs(1));
+    l.control("interrupt");
+    std::thread::sleep(Duration::from_secs(15)); l.pump();
+    eprintln!("after Stop: status {:?}, queued {:?}", l.c.status, l.c.queued);
+    l.dump();
+    l.report();
+}
+
+/// Taking back a queued message before Claude reads it (↑ in the message box): Claude Code withdraws it and it never runs.
+#[test]
+#[ignore]
+fn live_stream_take_back_a_queued_message() {
+    if !on() { return }
+    let mut l = Live::start("takeback", "acceptEdits"); needs_mcp_time();
+    l.send("Run the Bash command: sleep 8. Then reply with: first done.");
+    l.until(90, "the command to run", |c| { fn run(l: &[Msg]) -> bool { l.iter().any(|m| matches!(m, Msg::Tool(t) if t.name == "Bash" && t.state == ToolState::Run)) } run(&c.msgs) });
+    let uuid = "11111111-2222-4333-8444-555555555555";
+    let line = json!({ "type": "user", "uuid": uuid, "message": { "role": "user", "content": [{ "type": "text", "text": "Reply with exactly: SHOULD-NOT-RUN" }] } });
+    l.eng.write(&l.id, &line.to_string()).unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    l.eng.write(&l.id, &json!({ "type": "control_request", "request_id": "cq1", "request": { "subtype": "cancel_async_message", "message_uuid": uuid } }).to_string()).unwrap();
+    // the answer to the control request
+    let end = Instant::now() + Duration::from_secs(10); let mut answer = None;
+    while answer.is_none() && Instant::now() < end {
+        while let Ok((_, ev)) = l.rx.try_recv() { if let EngineEv::Line(x) = ev { if x.contains("\"cq1\"") { answer = serde_json::from_str::<Value>(&x).ok(); } else { for e in claude::parse(&x, &l.cwd) { session::reduce(&mut l.c, e, claude::now_ms()); } } } }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    eprintln!("cancel answer: {answer:?}");
+    l.idle(90);
+    std::thread::sleep(Duration::from_secs(6)); l.pump();
+    eprintln!("text: {}", l.text().replace('\n', " | "));
+    assert_eq!(answer.as_ref().map(|a| a["response"]["response"]["cancelled"].clone()), Some(json!(true)), "withdrawn");
+    assert!(!l.text().contains("SHOULD-NOT-RUN"), "it never ran");
     l.report();
 }

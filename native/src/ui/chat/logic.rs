@@ -317,7 +317,17 @@ impl Workspace {
             if let Err(e) = self.write_line(&sid, &line) { self.flash(&e.chars().take(120).collect::<String>(), cx); }
             cx.notify(); return;
         }
-        if busy { if let Some(s) = self.sess_mut(&sid) { s.queue.push(text); } cx.notify(); return; }
+        // Claude reads it at its next step (once the command or tool it is running ends), as in the CLI, instead of after the
+        // whole turn; until then it is shown as queued, then in the conversation where Claude took it in (its echo)
+        if busy {
+            let uuid = crate::clieng::new_uuid();
+            let line = json!({ "type": "user", "uuid": uuid, "message": { "role": "user", "content": to_blocks(&text, &images) } });
+            match self.write_line(&sid, &line) {
+                Ok(()) => if let Some(s) = self.sess_mut(&sid) { s.convo.queued.push(session::Queued { text, images, uuid }); },
+                Err(e) => { if let Some(s) = self.sess_mut(&sid) { s.queue.push(text); } self.flash(&e.chars().take(120).collect::<String>(), cx); }
+            }
+            cx.notify(); return;
+        }
         *self.chat.turn_gen.entry(sid.clone()).or_insert(0) += 1;
         if self.saved.settings.auto_save { self.flush_saves(cx); }
         let cwd = self.cwd_for(&sid);
@@ -488,6 +498,32 @@ impl Workspace {
         let rx = self.ctl(sid, "background_tasks", json!({ "tool_use_id": tool_use_id }));
         cx.spawn(async move |w, cx| { let r = rx.await; let _ = w.update(cx, |w, cx| match r { Ok(Ok(v)) => w.flash(if v["backgrounded"].as_bool() == Some(true) { "Running in the background" } else { "That command is not running any more" }, cx), Ok(Err(e)) => w.flash(&e, cx), _ => {} }); }).detach();
     }
+    /// Take queued messages back before Claude reads them (↑ in an empty box, or Edit / ✕ on one): Claude Code withdraws
+    /// each (cancel_async_message) and says whether it could; one it already took in stays and you are told.
+    /// `which`: one message (by its id) or all; `to_box`: put the text back in the message box to edit.
+    pub fn take_back(&mut self, sid: &str, which: Option<String>, to_box: bool, cx: &mut Context<Self>) {
+        let ids: Vec<String> = self.sess(sid).map(|s| s.convo.queued.iter().filter(|q| which.as_ref().is_none_or(|w| *w == q.uuid)).map(|q| q.uuid.clone()).collect()).unwrap_or_default();
+        for uuid in ids {
+            let rx = self.ctl(sid, "cancel_async_message", json!({ "message_uuid": uuid }));
+            let sid = sid.to_string();
+            cx.spawn(async move |w, cx| {
+                let withdrawn = matches!(rx.await, Ok(Ok(v)) if v["cancelled"] == true);
+                let _ = w.update(cx, |w, cx| w.taken_back(&sid, &uuid, withdrawn, to_box, cx));
+            }).detach();
+        }
+    }
+    /// Claude Code answered a take-back: withdrawn (out of the queue, back in the box if asked) or already taken in.
+    pub fn taken_back(&mut self, sid: &str, uuid: &str, withdrawn: bool, to_box: bool, cx: &mut Context<Self>) {
+        if !withdrawn { if self.sess(sid).is_some_and(|s| s.convo.queued.iter().any(|q| q.uuid == uuid)) { self.flash("Claude has already read that message", cx); } return }
+        let Some(q) = self.sess_mut(sid).and_then(|s| { let i = s.convo.queued.iter().position(|q| q.uuid == uuid)?; Some(s.convo.queued.remove(i)) }) else { return };
+        if to_box {
+            let cur = self.draft(sid);
+            let text = if cur.trim().is_empty() { q.text } else { format!("{}\n{}", cur.trim_end(), q.text) };
+            if let Some(u) = self.panes_ui.get_mut(sid) { u.imgs.extend(q.images); }
+            self.set_draft(sid, text, cx);
+        }
+        cx.notify();
+    }
     pub fn stop_task(&mut self, sid: &str, task_id: &str, cx: &mut Context<Self>) {
         let rx = self.ctl(sid, "stop_task", json!({ "task_id": task_id }));
         cx.spawn(async move |w, cx| { if let Ok(Err(e)) = rx.await { let _ = w.update(cx, |w, cx| w.flash(&e, cx)); } }).detach();
@@ -621,6 +657,8 @@ impl Workspace {
                 let planned = self.chat.intentional_stop.remove(&id);
                 if let Some(s) = self.sess_mut(&id) {
                     s.convo.last_total = 0.0;
+                    // messages Claude had not taken in yet: kept, to be sent again
+                    for q in std::mem::take(&mut s.convo.queued) { s.queue.push(q.text); }
                     if is_busy(s) && !planned { s.convo.status = Status::Error; s.convo.msgs.push(Msg::Error { text: "Claude stopped unexpectedly. Send another message to resume the conversation.".into() }); }
                 }
                 cx.notify(); return
