@@ -1173,3 +1173,102 @@ fn a_conversation_is_not_redrawn_when_something_else_changes(cx: &mut TestAppCon
     cx.update(|cx| ws.update(cx, |w, cx| w.tick_animations(cx))); draw(cx);
     assert!(n() > b2, "the spinner step redraws the working conversation");
 }
+
+/// Keys typed in a terminal reach the program, not the IDE: Tab completes (it used to move the focus), ⌃R searches
+/// the history (it used to open Run), Escape and the arrows work in full-screen programs; ⌘ shortcuts stay with the IDE.
+#[gpui_kit::test]
+fn shell_keys_reach_the_terminal_not_the_ide(cx: &mut TestAppContext) {
+    let (h, ws) = open(cx, state(json!([{"kind":"user","text":"hi"}]), json!({"engine": "cli"})));
+    frame(cx, h);
+    cx.update(|cx| ws.update(cx, |w, cx| { w.chat.screens.insert("s".into(), vt100::Parser::new(30, 100, 100)); w.show_cli_term("s", true, cx); }));
+    frame(cx, h); frame(cx, h);
+    let b = cx.read(|cx| ws.read(cx).cli_surfaces.get("s").and_then(|s| s.bounds.get())).expect("the CLI screen is drawn");
+    let at = point(b.origin.x + px(20.), b.origin.y + px(20.));
+    cx.update_window(h, |_, window, cx| { window.dispatch_event(gpui_kit::PlatformInput::MouseDown(gpui_kit::MouseDownEvent { button: gpui_kit::MouseButton::Left, position: at, modifiers: Default::default(), click_count: 1, first_mouse: false }), cx); window.dispatch_event(gpui_kit::PlatformInput::MouseUp(gpui_kit::MouseUpEvent { button: gpui_kit::MouseButton::Left, position: at, modifiers: Default::default(), click_count: 1 }), cx); }).unwrap();
+    cx.run_until_parked(); frame(cx, h);
+    let keys = |cx: &mut TestAppContext| -> Vec<String> { cx.update(|cx| ws.update(cx, |w, _| std::mem::take(&mut w.chat.test_sent))).into_iter().filter_map(|l| l.strip_prefix("keys:").map(String::from)).collect() };
+    keys(cx);
+    for (k, want) in [("g", "g"), ("tab", "\t"), ("shift-tab", "\x1b[Z"), ("ctrl-r", "\x12"), ("ctrl-t", "\x14"), ("ctrl-c", "\x03"), ("escape", "\x1b"), ("up", "\x1b[A"), ("f5", "\x1b[15~"), ("ctrl-g", "\x07")] {
+        press(cx, h, k);
+        assert_eq!(keys(cx), vec![want.to_string()], "{k} goes to the program");
+    }
+    assert!(cx.read(|cx| ws.read(cx).overlay.is_none()), "no IDE window opened (⌃R is Run in the IDE)");
+    // a program that asks for application cursor keys gets them
+    cx.update(|cx| ws.update(cx, |w, _| w.chat.screens.get_mut("s").unwrap().process(b"\x1b[?1h")));
+    press(cx, h, "up"); assert_eq!(keys(cx), vec!["\x1bOA".to_string()]);
+    // ⌘ shortcuts still belong to the IDE
+    press(cx, h, "cmd-e"); assert!(keys(cx).is_empty(), "⌘E is not sent to the program");
+    assert!(cx.read(|cx| ws.read(cx).overlay.is_some()), "⌘E opens Recent Files");
+}
+
+/// "Ask Claude" comes up once, right after a selection is made in the terminal, and not again at every later click
+/// anywhere in the IDE while that selection is still there.
+#[gpui_kit::test]
+fn ask_claude_comes_once_after_a_terminal_selection(cx: &mut TestAppContext) {
+    use gpui_kit::{Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput};
+    let (h, ws) = open(cx, state(json!([{"kind":"user","text":"hi"}]), json!({})));
+    cx.update(|cx| ws.update(cx, |w, cx| {
+        let mut surf = crate::ui::chat::cliterm::TermSurface::new(cx);
+        for i in 0..10 { surf.parser.process(format!("output line {i}\r\n").as_bytes()); }
+        // a finished task: no shell is started in the test
+        w.terms.push(crate::ui::terminal::TermTab { id: "t1".into(), title: "Task".into(), cmd: Some("true".into()), cwd: "/tmp".into(), surf, pty: None, run: Some(crate::ui::terminal::RunState::Ok), heavy: false, after: None, env: vec![] });
+        w.active_term = Some("t1".into()); w.show_term = true; cx.notify();
+    }));
+    frame(cx, h); frame(cx, h);
+    let b = cx.read(|cx| ws.read(cx).terms[0].surf.bounds.get()).expect("the terminal is drawn");
+    let row = |r: f32| b.origin.y + px(crate::ui::chat::cliterm::LINE_H * crate::ui::kit::zoom() * (r + 0.5));
+    let ev = |cx: &mut TestAppContext, e: PlatformInput| { cx.update_window(h, |_, window, cx| { window.dispatch_event(e, cx); }).unwrap(); cx.run_until_parked(); };
+    let m = Modifiers::default();
+    let (a, z) = (point(b.origin.x + px(4.), row(1.)), point(b.origin.x + px(120.), row(3.)));
+    ev(cx, PlatformInput::MouseDown(MouseDownEvent { button: MouseButton::Left, position: a, modifiers: m, click_count: 1, first_mouse: false }));
+    ev(cx, PlatformInput::MouseMove(MouseMoveEvent { position: z, pressed_button: Some(MouseButton::Left), modifiers: m }));
+    ev(cx, PlatformInput::MouseUp(MouseUpEvent { button: MouseButton::Left, position: z, modifiers: m, click_count: 1 }));
+    frame(cx, h);
+    let pop = |cx: &mut TestAppContext| cx.read(|cx| ws.read(cx).ask_pop.as_ref().map(|p| p.1.clone()));
+    assert!(pop(cx).is_some_and(|t| t.contains("output line 1")), "offered after the selection: {:?}", pop(cx));
+    // a click somewhere else in the IDE (the top bar) closes it and does not bring it back
+    let away = point(px(700.), px(12.));
+    for _ in 0..3 {
+        ev(cx, PlatformInput::MouseDown(MouseDownEvent { button: MouseButton::Left, position: away, modifiers: m, click_count: 1, first_mouse: false }));
+        ev(cx, PlatformInput::MouseUp(MouseUpEvent { button: MouseButton::Left, position: away, modifiers: m, click_count: 1 }));
+        frame(cx, h);
+        assert!(pop(cx).is_none(), "not offered again at a click elsewhere");
+    }
+}
+
+/// The Files button on the left hides every open file so Claude gets the middle, and brings them back; opening a
+/// file brings them back too. (Before, Claude went to the side whenever a file was open, until all were closed.)
+#[gpui_kit::test]
+fn the_files_button_hides_and_shows_the_open_files(cx: &mut TestAppContext) {
+    let mut st = state(json!([{"kind":"user","text":"hi"}]), json!({}));
+    let a = std::env::temp_dir().join("tern-uitest-proj").join("a.py").to_string_lossy().to_string();
+    st["projects"][0]["tabs"] = json!([{"path": a}]); st["projects"][0]["active"] = json!(a);
+    let (h, ws) = open(cx, st);
+    frame(cx, h);
+    let width = |name: &str| f32::from(crate::ui::kit::PROBES.with(|p| p.borrow().get(name).copied()).unwrap_or_else(|| panic!("{name} not drawn")).size.width);
+    let side = width("comp-s");
+    assert!(side < 700., "with a file open Claude is on the side: {side}");
+    click(cx, h, "rail-files");
+    let wide = width("comp-s");
+    assert!(wide > side + 200., "the files are hidden and Claude has the middle: {side} → {wide}");
+    assert!(cx.read(|cx| ws.read(cx).project().unwrap().tabs.len()) == 1, "the file is still open, only hidden");
+    click(cx, h, "rail-files");
+    assert!(width("comp-s") < 700., "the files are back");
+    click(cx, h, "rail-files");
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.open_file(&a, window, cx))).unwrap();
+    cx.run_until_parked(); frame(cx, h);
+    assert!(width("comp-s") < 700., "opening a file shows the files again");
+}
+
+/// Opening the CLI screen starts the CLI when it is not running (it used to wait for something else to start it,
+/// showing "Starting the CLI…" until you went back to the chat and opened it again); when it cannot start, it says why.
+#[gpui_kit::test]
+fn opening_the_cli_screen_starts_the_cli(cx: &mut TestAppContext) {
+    let (h, ws) = open(cx, state(json!([{"kind":"user","text":"hi"}]), json!({"engine": "cli"})));
+    frame(cx, h);
+    cx.update(|cx| ws.update(cx, |w, cx| w.show_cli_term("s", true, cx)));
+    frame(cx, h);
+    // the tests have no Claude: the start is tried and its failure is shown instead of a wait that never ends
+    let err = cx.read(|cx| ws.read(cx).chat.cli_start_err.get("s").cloned());
+    assert_eq!(err.as_deref(), Some("Claude is off (UI test)"), "showing the CLI screen tried to start the CLI");
+}

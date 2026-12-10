@@ -342,8 +342,26 @@ pub fn tool_card(t: &Theme, m: &Tool, c: &RowCtx, key: &str, cx: &mut App) -> Op
         .child(if a.is_some() { div().flex_none().text_size(px(12.)).text_color(t.blue).child("Open ↗").into_any_element() } else { div().flex_none().child(icon(if open { "chevd" } else { "chev" }, 12., t.fa)).into_any_element() })
         .on_click(click);
     let mut el = div().w_full().flex().flex_col().gap(px(6.)).px(px(10.)).py(px(8.)).rounded(px(10.)).bg(t.island2).border_1().border_color(if m.state == ToolState::Err { t.red } else { t.bd }).child(head);
-    if let Some(a) = a { if a.status == AgentStatus::Running { if let Some(l) = &a.last { el = el.child(div().flex().items_center().gap(px(6.)).text_size(px(12.5)).text_color(t.mu).child(spin(11., t.clay)).child(l.clone())); } } }
+    // a working agent: its last steps, as the CLI lists them under the agent (it used to show only the last one)
+    if let Some(a) = a { if a.status == AgentStatus::Running {
+        let steps = agent_steps(&m.kids, 3);
+        if steps.is_empty() { if let Some(l) = &a.last { el = el.child(div().flex().items_center().gap(px(6.)).text_size(px(12.5)).text_color(t.mu).child(spin(11., t.clay)).child(l.clone())); } }
+        else {
+            let n = steps.len(); let total = count_tools(&m.kids);
+            el = el.child(div().flex().flex_col().gap(px(2.)).pl(px(20.)).text_size(px(12.5)).text_color(t.mu)
+                .when(total > n, |d| d.child(div().text_color(t.fa).child(format!("+{} more tool use{}", total - n, if total - n == 1 { "" } else { "s" }))))
+                .children(steps.into_iter().enumerate().map(|(i, (name, sum, run))| div().flex().items_center().gap(px(6.)).min_w_0().whitespace_nowrap().overflow_hidden()
+                    .child(if run && i == n - 1 { spin(11., t.clay).into_any_element() } else { div().w(px(11.)).flex_none().text_color(t.fa).child("⎿").into_any_element() })
+                    .child(div().flex_none().font_weight(FontWeight::MEDIUM).text_color(t.tx).child(name)).child(div().min_w_0().overflow_hidden().text_ellipsis().child(sum)))));
+        }
+    } }
     if let (Some(d), false) = (&m.diff, open) { el = el.child(mini_diff(t, &d.del, &d.add, false)); }
+    // what the tool gave back, in short, without opening the card (the CLI's ⎿ line)
+    if !open && a.is_none() { if let Some((lines, more, err)) = result_preview(m) {
+        el = el.child(div().flex().flex_col().pl(px(20.)).font_family(MONO).text_size(px(12.)).line_height(px(18.)).text_color(if err { t.red } else { t.mu })
+            .children(lines.into_iter().map(|l| div().whitespace_nowrap().overflow_hidden().text_ellipsis().child(l)))
+            .when(more > 0, |d| d.child(div().text_color(t.fa).child(format!("… +{more} line{}", if more == 1 { "" } else { "s" })))));
+    } }
     if open {
         let cmd = if m.name == "Bash" { m.input.as_ref().and_then(|i| i["command"].as_str()).unwrap_or("").to_string() } else { String::new() };
         if !cmd.is_empty() { el = el.child(code_block(eid(&c.sid, c.idx, &format!("cmd{key}")), "bash", &format!("$ {cmd}"), t)); }
@@ -356,6 +374,41 @@ pub fn tool_card(t: &Theme, m: &Tool, c: &RowCtx, key: &str, cx: &mut App) -> Op
         el = el.child(div().ml(px(6.)).pl(px(10.)).border_l_1().border_color(t.bd).flex().flex_col().gap(px(6.)).children(kids));
     }
     Some(el.into_any_element())
+}
+/// The last `n` tool calls of an agent (name, what, still running), oldest first.
+pub fn agent_steps(kids: &[Msg], n: usize) -> Vec<(String, String, bool)> {
+    let mut v: Vec<(String, String, bool)> = kids.iter().rev().filter_map(|k| if let Msg::Tool(x) = k { Some((x.name.clone(), x.summary.clone(), x.state == ToolState::Run)) } else { None }).take(n).collect();
+    v.reverse(); v
+}
+/// Lines added and removed between two versions of a passage (the lines both share at the start and the end are not
+/// counted: an edit of one line in a five-line passage is +1 −1, as the CLI says).
+pub fn changed_lines(old: &str, new: &str) -> (usize, usize) {
+    let (o, n): (Vec<&str>, Vec<&str>) = (old.lines().collect(), new.lines().collect());
+    let pre = o.iter().zip(&n).take_while(|(a, b)| a == b).count();
+    let suf = o[pre..].iter().rev().zip(n[pre..].iter().rev()).take_while(|(a, b)| a == b).count();
+    (n.len() - pre - suf, o.len() - pre - suf)
+}
+fn count_tools(kids: &[Msg]) -> usize { kids.iter().filter(|k| matches!(k, Msg::Tool(_))).count() }
+/// A finished tool's result in short: a few lines (and how many more), or a count; and whether it failed.
+pub fn result_preview(m: &Tool) -> Option<(Vec<String>, usize, bool)> {
+    const SKIP: [&str; 5] = ["TodoWrite", "AskUserQuestion", "ExitPlanMode", "EnterPlanMode", "Skill"];
+    if m.state == ToolState::Run || m.agent.is_some() || SKIP.contains(&m.name.as_str()) { return None }
+    let err = m.state == ToolState::Err;
+    if let (Some(d), false) = (&m.diff, err) {
+        let (a, r) = changed_lines(&d.del, &d.add);
+        let mut parts = vec![]; if a > 0 { parts.push(format!("+{a} line{}", if a == 1 { "" } else { "s" })); } if r > 0 { parts.push(format!("−{r} line{}", if r == 1 { "" } else { "s" })); }
+        return (!parts.is_empty()).then(|| (vec![parts.join("  ")], 0, false))
+    }
+    let r = m.result.as_deref()?;
+    static ANSI: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let ansi = ANSI.get_or_init(|| regex::Regex::new(r"\x1b\[[0-9;?]*[A-Za-z]").unwrap());
+    let r = ansi.replace_all(r, "");
+    if m.name == "Read" && !err { let n = r.lines().count(); return Some((vec![format!("Read {n} line{}", if n == 1 { "" } else { "s" })], 0, false)) }
+    let lines: Vec<&str> = r.lines().map(|l| l.rsplit('\r').next().unwrap_or(l)).filter(|l| !l.trim().is_empty()).collect();
+    if lines.is_empty() { return (m.name == "Bash").then(|| (vec!["(no output)".to_string()], 0, false)) }
+    let keep = if err { 2 } else { 3 };
+    let shown = lines.iter().take(keep).map(|l| l.chars().take(300).collect::<String>()).collect();
+    Some((shown, lines.len().saturating_sub(keep), err))
 }
 /// A message inside a tool (sub-agent thread).
 pub fn kid_row(t: &Theme, m: &Msg, c: &RowCtx, key: &str, cx: &mut App) -> Option<AnyElement> {
@@ -494,5 +547,29 @@ mod tests {
         assert!(out.contains("[src/app/main.ts:12](tern-file:src/app/main.ts:12)"), "{out}");
         assert!(out.contains("https://x.com/a.md") && !out.contains("(tern-file:https"), "{out}");
         assert!(out.contains("`npm run build`") && out.contains("keep src/a.ts\n"), "{out}");
+    }
+}
+
+#[cfg(test)]
+mod preview_tests {
+    use super::*;
+    use crate::core::claude::{Diff, Tool, ToolState};
+    fn tool(name: &str, state: ToolState, result: Option<&str>, diff: Option<(&str, &str)>) -> Tool {
+        Tool { raw: None, id: "t".into(), name: name.into(), summary: String::new(), input: None, diff: diff.map(|(d, a)| Diff { del: d.into(), add: a.into() }), state, result: result.map(String::from), t0: None, ms: None, open: false, agent: None, kids: vec![] }
+    }
+    #[test]
+    fn a_finished_tool_shows_its_result_in_short() {
+        let out = (1..=10).map(|i| format!("line {i}")).collect::<Vec<_>>().join("\n");
+        assert_eq!(result_preview(&tool("Bash", ToolState::Done, Some(&out), None)), Some((vec!["line 1".into(), "line 2".into(), "line 3".into()], 7, false)));
+        assert_eq!(result_preview(&tool("Bash", ToolState::Done, Some("\x1b[32mok\x1b[0m\n\n"), None)), Some((vec!["ok".into()], 0, false)), "colors and empty lines are left out");
+        assert_eq!(result_preview(&tool("Bash", ToolState::Done, Some(""), None)), Some((vec!["(no output)".into()], 0, false)));
+        assert_eq!(result_preview(&tool("Read", ToolState::Done, Some("a\nb\nc"), None)), Some((vec!["Read 3 lines".into()], 0, false)));
+        assert_eq!(result_preview(&tool("Bash", ToolState::Err, Some("boom\nat x\nat y"), None)), Some((vec!["boom".into(), "at x".into()], 1, true)));
+        assert_eq!(result_preview(&tool("Bash", ToolState::Run, Some("x"), None)), None, "not while it runs");
+        assert_eq!(result_preview(&tool("TodoWrite", ToolState::Done, Some("x"), None)), None);
+        // an edit of one line in a passage of three
+        assert_eq!(result_preview(&tool("Edit", ToolState::Done, Some("ok"), Some(("a\nb\nc", "a\nB\nc")))), Some((vec!["+1 line  −1 line".into()], 0, false)));
+        assert_eq!(changed_lines("a\nb", "a\nb\nc\nd"), (2, 0));
+        assert_eq!(changed_lines("", "x\ny"), (2, 0));
     }
 }

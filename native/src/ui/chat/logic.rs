@@ -72,6 +72,8 @@ pub struct Live {
     pub sel_pane: Option<String>,
     /// UI tests (no Claude): the lines that would have been written
     pub test_sent: Vec<String>,
+    /// Why the CLI behind a chat could not be started, shown on its screen.
+    pub cli_start_err: HashMap<String, String>,
     /// right-click menu of a session tab: which session, where
     pub sess_menu: Option<(String, gpui_kit::Point<gpui_kit::Pixels>)>,
     /// a session tab being renamed in place
@@ -116,6 +118,7 @@ pub fn slim_saved(s: &store::Saved) -> store::Saved {
     for p in &mut s.projects { for x in &mut p.sessions {
         x.queue.clear(); x.restart = false; x.convo.suggestion = None; x.convo.thinking_tokens = None; x.convo.compacting = false; x.convo.compact_t0 = None; x.convo.retry = None;
         if matches!(x.convo.status, Status::Working | Status::Waiting) { x.convo.status = Status::Idle; }
+        x.convo.turn_t0 = None;
         let n = x.convo.msgs.len(); x.convo.msgs = slim(&x.convo.msgs[n.saturating_sub(200)..]);
     } }
     s
@@ -295,7 +298,7 @@ impl Workspace {
         if self.saved.settings.auto_save { self.flush_saves(cx); }
         let cwd = self.cwd_for(&sid);
         if let Some(s) = self.sess_mut(&sid) {
-            s.convo.status = Status::Working; s.convo.suggestion = None;
+            s.convo.status = Status::Working; s.convo.suggestion = None; s.convo.turn_t0 = Some(crate::core::claude::now_ms());
             if s.convo.msgs.is_empty() && s.wt.is_none() { s.title = text.chars().take(32).collect(); }
             s.convo.msgs.push(Msg::User { text: text.clone(), images: images.clone() });
             // /compact: say so at once (Claude Code reports the compaction only once it has begun)
@@ -396,7 +399,17 @@ impl Workspace {
         self.kill(sid);
         self.flash(if engine == "cli" { "CLI engine: the real interactive claude runs behind this chat" } else { "Stream engine (claude -p)" }, cx);
     }
-    pub fn show_cli_term(&mut self, sid: &str, on: bool, cx: &mut Context<Self>) { if std::env::var("TERN_DEBUG").is_ok() { eprintln!("show_cli_term {sid} {on}"); } if let Some(s) = self.sess_mut(sid) { s.cli_term = on.then(|| "manual".to_string()); } cx.notify(); }
+    /// Show or hide the real CLI behind a chat. Showing it starts the CLI when it is not running (a session not typed in
+    /// yet, or one put to sleep): it used to say "Starting the CLI…" and wait for something else to start it.
+    pub fn show_cli_term(&mut self, sid: &str, on: bool, cx: &mut Context<Self>) {
+        if std::env::var("TERN_DEBUG").is_ok() { eprintln!("show_cli_term {sid} {on}"); }
+        if let Some(s) = self.sess_mut(sid) { s.cli_term = on.then(|| "manual".to_string()); }
+        if on && self.sess(sid).is_some_and(|s| s.engine.as_deref() == Some("cli")) {
+            self.touch(sid);
+            if let Err(e) = self.ensure_live(sid) { self.chat.cli_start_err.insert(sid.to_string(), e); } else { self.chat.cli_start_err.remove(sid); }
+        }
+        cx.notify();
+    }
     pub fn set_model(&mut self, sid: &str, alias: &str, cx: &mut Context<Self>) {
         if let Some(s) = self.sess_mut(sid) { s.model_pref = Some(alias.to_string()).filter(|a| !a.is_empty()); }
         if self.sess(sid).is_some_and(|s| s.engine.as_deref() == Some("cli")) { if self.chat.live.contains(sid) { self.restart_session(sid, cx); } return }
