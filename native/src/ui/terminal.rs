@@ -7,6 +7,7 @@ use crate::ui::shell::Workspace;
 use gpui_kit::prelude::*;
 use gpui_kit::{div, AnyElement, Context, SharedString, Window};
 use crate::ui::kit::px;
+use gpui_component::Sizable;
 use std::io::{Read, Write};
 
 pub struct Pty { pub writer: Box<dyn Write + Send>, pub master: Box<dyn portable_pty::MasterPty + Send>, pub child: Box<dyn portable_pty::Child + Send + Sync> }
@@ -14,7 +15,8 @@ pub struct Pty { pub writer: Box<dyn Write + Send>, pub master: Box<dyn portable
 #[derive(Clone, Copy, PartialEq)]
 pub enum RunState { Queued, Running, Ok, Fail, Stopped, Skipped }
 
-pub struct TermTab { pub id: String, pub title: String, pub cmd: Option<String>, pub cwd: String, pub surf: TermSurface, pub pty: Option<Pty>, pub run: Option<RunState>, pub heavy: bool, pub after: Option<String>, pub env: Vec<(String, String)> }
+/// A terminal tab; each belongs to the project it was opened in (`proj`), and only that project shows it.
+pub struct TermTab { pub id: String, pub proj: String, pub title: String, pub cmd: Option<String>, pub cwd: String, pub surf: TermSurface, pub pty: Option<Pty>, pub run: Option<RunState>, pub heavy: bool, pub after: Option<String>, pub env: Vec<(String, String)> }
 
 pub enum TermEv { Data(String, Vec<u8>), Exit(String, Option<u32>) }
 
@@ -39,10 +41,10 @@ impl Workspace {
         Ok(Pty { writer, master: pair.master, child })
     }
     pub fn open_term(&mut self, cx: &mut Context<Self>) {
-        let Some(root) = self.project().map(|p| p.root.clone()) else { return };
-        let n = self.terms.iter().filter(|t| t.cmd.is_none()).count() + 1;
+        let Some((root, proj)) = self.project().map(|p| (p.root.clone(), p.id.clone())) else { return };
+        let n = self.terms.iter().filter(|t| t.cmd.is_none() && t.proj == proj).count() + 1;
         let id = format!("t{}", crate::core::store::uid());
-        let tab = TermTab { id: id.clone(), title: format!("Terminal {n}"), cmd: None, cwd: root, surf: TermSurface::new(cx), pty: None, run: None, heavy: false, after: None, env: vec![] };
+        let tab = TermTab { id: id.clone(), proj, title: format!("Terminal {n}"), cmd: None, cwd: root, surf: TermSurface::new(cx), pty: None, run: None, heavy: false, after: None, env: vec![] };
         self.terms.push(tab); self.active_term = Some(id); self.show_term = true; cx.notify();
     }
     /// A command in its own terminal tab (Run tasks, "continue in terminal").
@@ -61,7 +63,7 @@ impl Workspace {
         let id = format!("r{}", crate::core::store::uid());
         let jh = p.java_home.clone().filter(|x| !x.is_empty()).unwrap_or(self.saved.settings.java_home.clone()); let ah = p.android_home.clone().filter(|x| !x.is_empty()).unwrap_or(self.saved.settings.android_home.clone());
         let env = if t.heavy || !t.needs.is_empty() { let tc = crate::core::files::run::toolchain_impl(&p.root, &jh, &ah); crate::core::files::run::task_env(&tc) } else { vec![] };
-        self.terms.push(TermTab { id: id.clone(), title: t.title.clone(), cmd: Some(t.cmd.clone()), cwd: p.root.clone(), surf: TermSurface::new(cx), pty: None, run: Some(RunState::Queued), heavy: t.heavy, after, env });
+        self.terms.push(TermTab { id: id.clone(), proj: p.id.clone(), title: t.title.clone(), cmd: Some(t.cmd.clone()), cwd: p.root.clone(), surf: TermSurface::new(cx), pty: None, run: Some(RunState::Queued), heavy: t.heavy, after, env });
         self.active_term = Some(id.clone()); self.show_term = true;
         self.schedule(cx); cx.notify();
         id
@@ -102,8 +104,42 @@ impl Workspace {
     }
     pub fn close_term(&mut self, id: &str, cx: &mut Context<Self>) {
         if let Some(i) = self.terms.iter().position(|t| t.id == id) { if let Some(mut p) = self.terms.remove(i).pty { let _ = p.child.kill(); } }
-        if self.active_term.as_deref() == Some(id) { self.active_term = self.terms.last().map(|t| t.id.clone()); }
-        if self.terms.is_empty() { self.show_term = false; }
+        if self.active_term.as_deref() == Some(id) { self.active_term = self.proj_terms().last().map(|t| t.id.clone()); }
+        if self.proj_terms().next().is_none() { self.show_term = false; self.term_max = false; }
+        cx.notify();
+    }
+    /// The active project's terminals (each project keeps its own).
+    pub fn proj_terms(&self) -> impl Iterator<Item = &TermTab> {
+        let p = self.saved.active_id.clone().unwrap_or_default();
+        self.terms.iter().filter(move |t| t.proj == p)
+    }
+    /// The terminal shown for the active project: the one picked last in it, or its first.
+    pub fn active_term_id(&self) -> Option<String> {
+        let p = self.saved.active_id.clone().unwrap_or_default();
+        let mine = |id: &String| self.terms.iter().any(|t| &t.id == id && t.proj == p);
+        self.active_term.clone().filter(mine).or_else(|| self.term_last.get(&p).cloned().filter(mine)).or_else(|| self.proj_terms().next().map(|t| t.id.clone()))
+    }
+    pub fn pick_term(&mut self, id: &str, cx: &mut Context<Self>) {
+        if let Some(t) = self.terms.iter().find(|t| t.id == id) { self.term_last.insert(t.proj.clone(), id.to_string()); }
+        self.active_term = Some(id.to_string()); cx.notify();
+    }
+    /// Rename a terminal tab in place (double-click its name): Enter or a click elsewhere keeps it, Escape does not.
+    pub fn start_term_rename(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        use gpui_component::input::{InputEvent, InputState};
+        let Some(title) = self.terms.iter().find(|t| t.id == id).map(|t| t.title.clone()) else { return };
+        let inp = cx.new(|cx| { let mut st = InputState::new(window, cx); st.set_value(title, window, cx); st });
+        inp.update(cx, |st, cx| { st.focus(window, cx); st.select_all(window, cx); });
+        let id2 = id.to_string();
+        self.term_rename_sub = Some(cx.subscribe(&inp, move |w: &mut Workspace, st, ev: &InputEvent, cx| match ev {
+            InputEvent::PressEnter { .. } | InputEvent::Blur => { let v = st.read(cx).value().to_string(); w.finish_term_rename(&id2, Some(v), cx); }
+            _ => {}
+        }));
+        self.term_rename = Some((id.to_string(), inp)); cx.notify();
+    }
+    pub fn finish_term_rename(&mut self, id: &str, title: Option<String>, cx: &mut Context<Self>) {
+        if self.term_rename.as_ref().is_none_or(|(s, _)| s != id) { return }
+        self.term_rename = None; self.term_rename_sub = None;
+        if let Some(t) = title.map(|t| t.trim().chars().take(40).collect::<String>()).filter(|t| !t.is_empty()) { if let Some(x) = self.terms.iter_mut().find(|x| x.id == id) { x.title = t; } }
         cx.notify();
     }
     pub fn on_term(&mut self, ev: TermEv, cx: &mut Context<Self>) {
@@ -125,8 +161,8 @@ impl Workspace {
         cx.notify();
     }
     pub fn terminal_panel(&mut self, t: &Theme, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        if self.terms.is_empty() { self.open_term(cx); }
-        let active = self.active_term.clone().or(self.terms.first().map(|x| x.id.clone()));
+        if self.proj_terms().next().is_none() { self.open_term(cx); }
+        let active = self.active_term_id();
         // start the active tab's process at the size it has on screen
         if let Some(a) = active.clone() {
             let idx = self.terms.iter().position(|x| x.id == a);
@@ -138,20 +174,28 @@ impl Workspace {
                 } else if let (Some((r, c)), Some(p)) = (resized, self.terms[i].pty.as_ref()) { let _ = p.master.resize(portable_pty::PtySize { rows: r, cols: c, pixel_width: 0, pixel_height: 0 }); }
             }
         }
-        let tabs = self.terms.iter().map(|x| { let on = Some(&x.id) == active.as_ref(); let (id, cl) = (x.id.clone(), x.id.clone());
+        let renaming = self.term_rename.clone();
+        let tabs = self.proj_terms().map(|x| { let on = Some(&x.id) == active.as_ref(); let (id, cl) = (x.id.clone(), x.id.clone());
+            let ren = renaming.as_ref().filter(|(r, _)| *r == x.id).map(|(_, i)| i.clone());
             div().id(SharedString::from(format!("tt-{}", x.id))).h(px(30.)).max_w(px(200.)).flex().items_center().gap(px(7.)).px(px(10.)).rounded(px(9.)).text_size(px(13.)).font_weight(gpui_kit::FontWeight::MEDIUM)
                 .when(on, |d| d.bg(t.island2).text_color(t.tx)).when(!on, |d| d.text_color(t.mu).hover(|s| s.bg(t.hover)))
                 .child(match x.run { Some(RunState::Running) => spin(13., t.clay).into_any_element(), Some(RunState::Queued) => div().size(px(8.)).rounded(px(4.)).border_1().border_color(t.amber).into_any_element(), Some(RunState::Skipped) => icon("x", 13., t.fa).into_any_element(), Some(RunState::Ok) => icon("check", 13., t.green).into_any_element(), Some(RunState::Fail) => icon("x", 13., t.red).into_any_element(), Some(RunState::Stopped) => icon("stop", 13., t.fa).into_any_element(), None => icon("term", 13., t.mu).into_any_element() })
-                .child(div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(x.title.clone()))
+                .when(ren.is_none(), |d| d.child(div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(x.title.clone())))
+                .when_some(ren.clone(), |d, inp| d.max_w(px(240.)).child(div().w(px(150.)).child(gpui_component::input::Input::new(&inp).xsmall().appearance(false))))
                 .child(div().id(SharedString::from(format!("ttx-{}", x.id))).rounded(px(4.)).hover(|s| s.bg(t.bd2)).child(icon("x", 12., t.fa)).on_click(cx.listener(move |w, _, _, cx| { cx.stop_propagation(); w.close_term(&cl, cx); })))
-                .on_click(cx.listener(move |w, _, _, cx| { w.active_term = Some(id.clone()); cx.notify(); })) }).collect::<Vec<_>>();
+                .relative().child(probe(format!("tt-{}", x.id)))
+                .on_click(cx.listener(move |w, e: &gpui_kit::ClickEvent, window, cx| { if w.term_rename.as_ref().is_some_and(|(r, _)| *r == id) { return } if e.click_count() >= 2 { w.start_term_rename(&id, window, cx); } else { w.pick_term(&id, cx); } })) }).collect::<Vec<_>>();
         let vsel = active.as_ref().and_then(|a| self.terms.iter_mut().find(|x| &x.id == a)).and_then(|x| { let s = x.surf.sel; cliterm::view_sel(&mut x.surf.parser, s) });
         let cur = active.as_ref().and_then(|a| self.terms.iter().find(|x| &x.id == a));
         let run = cur.and_then(|x| x.run);
+        let max_on = self.term_max;
         let a2 = active.clone().unwrap_or_default(); let a3 = a2.clone(); let a4 = a2.clone();
         let head = div().h(px(44.)).flex_none().flex().items_center().gap(px(4.)).px(px(8.)).border_b_1().border_color(t.bd).children(tabs)
             .child(iconbtn(t).id("new-term").hover(|s| s.bg(t.hover)).child(icon("plus", 16., t.mu)).on_click(cx.listener(|w, _, _, cx| w.open_term(cx))))
             .child(div().flex_1())
+            .when(!self.term_auto_full, |d| d.child(iconbtn(t).id("term-max").relative().child(probe("term-max".to_string())).hover(|s| s.bg(t.hover)).child(icon(if self.term_max { "shrink" } else { "expand" }, 15., t.mu))
+                .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(if max_on { "Back to the bottom" } else { "Fill the window" }).build(window, cx))
+                .on_click(cx.listener(|w, _, _, cx| { w.term_max = !w.term_max; cx.notify(); }))))
             .when(matches!(run, Some(RunState::Running) | Some(RunState::Queued)), |d| d.child(chip(t).id("term-stop").child(icon("stop", 12., t.mu)).child("Stop").on_click(cx.listener(move |w, _, _, cx| { if let Some(x) = w.terms.iter_mut().find(|x| x.id == a2) { if let Some(p) = x.pty.as_mut() { let _ = p.child.kill(); } x.run = Some(RunState::Stopped); } cx.notify(); }))))
             .when(run == Some(RunState::Fail), |d| d.child(chip(t).id("term-fix").child(icon("spark", 12., t.clay)).child("Ask Claude to fix").on_click(cx.listener(move |w, _, _, cx| w.ask_fix(&a3, cx)))))
             .when(matches!(run, Some(RunState::Ok | RunState::Fail | RunState::Stopped | RunState::Skipped)), |d| d.child(chip(t).id("term-again").child(icon("play", 12., t.mu)).child("Run again").on_click(cx.listener(move |w, _, _, cx| { let x = w.terms.iter().find(|x| x.id == a4).map(|x| (x.title.clone(), x.cmd.clone())); if let Some((title, Some(cmd))) = x { w.run_in_terminal(&title, &cmd, cx); } }))));

@@ -1,0 +1,289 @@
+//! Live tests of the stream engine against the real Claude Code: Claude started exactly as Tern starts it
+//! (`engine::Engines::start`), its lines through Tern's own `claude::parse` and `session::reduce`, and cards answered
+//! with the answers Tern's buttons send (`card_response`). They use Haiku (a few cents in all) and are off by default:
+//!
+//!   TERN_LIVE=1 cargo test live_stream -- --ignored --nocapture --test-threads=1
+//!
+//! Every message kind Claude Code sends that Tern ignores is printed at the end of each test ("not handled"), so a new
+//! Claude Code feature shows up here first.
+#![cfg(test)]
+
+use crate::core::claude::{self, AgentStatus, AskState, Ev, Msg, PermState, PlanState, ToolState};
+use crate::core::engine::{EngineEv, Engines, StartOpts};
+use crate::core::session::{self, Convo, Status};
+use crate::ui::chat::logic::card_response;
+use serde_json::{json, Value};
+use std::collections::BTreeSet;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+struct Live {
+    eng: Arc<Engines>,
+    rx: futures::channel::mpsc::UnboundedReceiver<(String, EngineEv)>,
+    id: String,
+    cwd: String,
+    c: Convo,
+    exited: Option<i32>,
+    stderr: String,
+    ignored: BTreeSet<String>,
+}
+
+fn on() -> bool { std::env::var("TERN_LIVE").is_ok() }
+
+impl Live {
+    /// A project folder of its own (a git repo with one file) and Claude in it.
+    fn start(name: &str, mode: &str) -> Live {
+        let cwd = std::env::temp_dir().join(format!("tern-live-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&cwd); std::fs::create_dir_all(&cwd).unwrap();
+        std::fs::write(cwd.join("notes.txt"), "alpha\nbeta\ngamma\n").unwrap();
+        let _ = std::process::Command::new("git").arg("init").arg("-q").current_dir(&cwd).status();
+        let cwd = cwd.to_string_lossy().to_string();
+        let (tx, rx) = futures::channel::mpsc::unbounded();
+        let eng = Arc::new(Engines::default());
+        let o = StartOpts { cwd: cwd.clone(), mode: mode.into(), model: Some("haiku".into()), ..Default::default() };
+        eng.start(name, o, tx).expect("claude starts");
+        Live { eng, rx, id: name.into(), cwd, c: Convo::default(), exited: None, stderr: String::new(), ignored: BTreeSet::new() }
+    }
+    /// A message, as Tern sends it.
+    fn send(&mut self, text: &str) {
+        self.c.msgs.push(Msg::User { text: text.into(), images: vec![] }); self.c.status = Status::Working; self.c.turn_t0 = Some(claude::now_ms());
+        let line = json!({ "type": "user", "message": { "role": "user", "content": [{ "type": "text", "text": text }] } });
+        self.eng.write(&self.id, &line.to_string()).expect("written");
+    }
+    fn control(&mut self, subtype: &str) { let _ = self.eng.write(&self.id, &json!({ "type": "control_request", "request_id": format!("t{}", claude::now_ms()), "request": { "subtype": subtype } }).to_string()); }
+    /// Take what Claude sent so far, as Tern does.
+    fn pump(&mut self) {
+        while let Ok((_, ev)) = self.rx.try_recv() {
+            match ev {
+                EngineEv::Line(l) => {
+                    if std::env::var("TERN_LIVE_RAW").is_ok() && !l.contains("\"stream_event\"") { eprintln!("RAW {}", l.chars().take(900).collect::<String>()); }
+                    let evs = claude::parse(&l, &self.cwd);
+                    if evs.is_empty() { if let Ok(v) = serde_json::from_str::<Value>(&l) { let k = format!("{}{}", v["type"].as_str().unwrap_or("?"), v["subtype"].as_str().map(|s| format!("/{s}")).unwrap_or_default()); if !["control_response", "stream_event", "keep_alive"].contains(&v["type"].as_str().unwrap_or("")) { self.ignored.insert(k); } } }
+                    for e in evs { session::reduce(&mut self.c, e, claude::now_ms()); }
+                }
+                EngineEv::Stderr(e) => self.stderr.push_str(&e),
+                EngineEv::Exited(c) => self.exited = Some(c),
+                EngineEv::Screen(_) => {}
+            }
+        }
+    }
+    /// Wait until `f` holds (or fail after `secs`), taking events meanwhile.
+    fn until(&mut self, secs: u64, what: &str, f: impl Fn(&Convo) -> bool) {
+        let end = Instant::now() + Duration::from_secs(secs);
+        loop {
+            self.pump();
+            if f(&self.c) { return }
+            if let Some(c) = self.exited { panic!("Claude exited ({c}) while waiting for {what}; stderr: {}", self.stderr) }
+            if Instant::now() > end { self.dump(); panic!("timed out waiting for {what}") }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+    /// Like idle, allowing every permission Claude asks for on the way.
+    fn idle_allowing(&mut self, secs: u64) {
+        let end = Instant::now() + Duration::from_secs(secs);
+        loop {
+            self.until(end.saturating_duration_since(Instant::now()).as_secs().max(1), "the turn to end", |c| matches!(c.status, Status::Done | Status::Idle | Status::Error) || c.msgs.iter().any(|m| matches!(m, Msg::Perm { state: PermState::Pending, .. })));
+            if self.c.msgs.iter().any(|m| matches!(m, Msg::Perm { state: PermState::Pending, .. })) { self.answer(Some("allow"), None); continue }
+            return
+        }
+    }
+    fn idle(&mut self, secs: u64) { self.until(secs, "the turn to end", |c| matches!(c.status, Status::Done | Status::Idle | Status::Error)); }
+    /// Answer the open card as Tern's buttons do.
+    fn answer(&mut self, decision: Option<&str>, answers: Option<std::collections::HashMap<String, String>>) {
+        let card = self.c.msgs.iter().find(|m| matches!(m, Msg::Perm { state: PermState::Pending, .. } | Msg::Ask { state: AskState::Pending, .. } | Msg::Plan { state: PlanState::Pending, .. })).cloned().expect("a card is open");
+        let id = match &card { Msg::Perm { id, .. } | Msg::Ask { id, .. } | Msg::Plan { id, .. } => id.clone(), _ => unreachable!() };
+        let (resp, _) = card_response(&card, decision, None, answers.clone()).unwrap();
+        self.eng.write(&self.id, &json!({ "type": "control_response", "response": { "subtype": "success", "request_id": id, "response": resp } }).to_string()).unwrap();
+        let ok = decision != Some("deny");
+        for m in self.c.msgs.iter_mut() { match m {
+            Msg::Ask { id: i, state, answers: a, .. } if *i == id => { *state = AskState::Answered; *a = answers.clone(); }
+            Msg::Plan { id: i, state, .. } if *i == id => { *state = if ok { PlanState::Approved } else { PlanState::Rejected }; }
+            Msg::Perm { id: i, state, .. } if *i == id => { *state = if ok { PermState::Allowed } else { PermState::Denied }; }
+            _ => {}
+        } }
+        self.c.status = Status::Working;
+    }
+    fn text(&self) -> String { self.c.msgs.iter().filter_map(|m| if let Msg::Text { text, .. } = m { Some(text.as_str()) } else { None }).collect::<Vec<_>>().join("\n") }
+    fn tools(&self) -> Vec<&claude::Tool> { fn walk<'a>(l: &'a [Msg], out: &mut Vec<&'a claude::Tool>) { for m in l { if let Msg::Tool(t) = m { out.push(t); walk(&t.kids, out); } } } let mut v = vec![]; walk(&self.c.msgs, &mut v); v }
+    fn dump(&self) {
+        eprintln!("--- status {:?}, {} messages", self.c.status, self.c.msgs.len());
+        for m in &self.c.msgs { eprintln!("  {}", serde_json::to_string(m).unwrap_or_default().chars().take(220).collect::<String>()); }
+    }
+    fn report(&self) { eprintln!("[{}] not handled by Tern: {:?}", self.id, self.ignored); }
+}
+impl Drop for Live { fn drop(&mut self) { self.eng.stop(&self.id); let _ = std::fs::remove_dir_all(&self.cwd); } }
+
+fn needs_mcp_time() { std::thread::sleep(Duration::from_secs(8)); }
+
+/// A plain turn: text, the end of the turn with its cost, nothing left working.
+#[test]
+#[ignore]
+fn live_stream_plain_turn() {
+    if !on() { return }
+    let mut l = Live::start("plain", "acceptEdits"); needs_mcp_time();
+    l.send("Reply with exactly: pong");
+    l.idle(90);
+    assert_eq!(l.c.status, Status::Done, "the turn ended well");
+    assert!(l.text().to_lowercase().contains("pong"), "the answer: {}", l.text());
+    assert!(l.c.msgs.iter().any(|m| matches!(m, Msg::Turn { .. })), "the turn's cost and time are shown");
+    assert!(l.c.turn_t0.is_none(), "the status line's timer stopped");
+    assert!(!l.c.msgs.iter().any(|m| matches!(m, Msg::Text { streaming: true, .. } | Msg::Thinking { streaming: true, .. })), "nothing still streaming");
+    l.report();
+}
+
+/// A question card: Claude waits, the answer goes back, Claude uses it.
+#[test]
+#[ignore]
+fn live_stream_question() {
+    if !on() { return }
+    let mut l = Live::start("question", "acceptEdits"); needs_mcp_time();
+    l.send("Use the AskUserQuestion tool to ask me one question: 'Which color?' with the options 'Red' and 'Blue'. After my answer, reply with only the color I picked.");
+    l.until(90, "the question card", |c| c.msgs.iter().any(|m| matches!(m, Msg::Ask { state: AskState::Pending, .. })));
+    assert_eq!(l.c.status, Status::Waiting, "waiting for you");
+    let q = l.c.msgs.iter().find_map(|m| if let Msg::Ask { questions, .. } = m { Some(questions[0].question.clone()) } else { None }).unwrap();
+    l.answer(None, Some([(q, "Blue".to_string())].into_iter().collect()));
+    l.idle(90);
+    assert!(l.text().contains("Blue"), "Claude got the answer: {}", l.text());
+    l.report();
+}
+
+/// Permissions: asked in "ask every time" mode; allowed runs, denied does not.
+#[test]
+#[ignore]
+fn live_stream_permissions() {
+    if !on() { return }
+    let mut l = Live::start("perm", "default"); needs_mcp_time();
+    l.send("Use the Write tool to create the file a.txt containing exactly: hello. Do nothing else.");
+    l.until(90, "the permission card", |c| c.msgs.iter().any(|m| matches!(m, Msg::Perm { state: PermState::Pending, .. })));
+    assert_eq!(l.c.status, Status::Waiting);
+    l.answer(Some("allow"), None);
+    l.idle(90);
+    assert_eq!(std::fs::read_to_string(format!("{}/a.txt", l.cwd)).unwrap_or_default().trim(), "hello", "allowed: the file was written");
+    l.send("Now use the Write tool to create b.txt containing: no. Do nothing else; if it is denied, reply with: denied");
+    l.until(90, "the second permission card", |c| c.msgs.iter().any(|m| matches!(m, Msg::Perm { state: PermState::Pending, .. })));
+    l.answer(Some("deny"), None);
+    l.idle(90);
+    assert!(!std::path::Path::new(&format!("{}/b.txt", l.cwd)).exists(), "denied: nothing written");
+    l.report();
+}
+
+/// Plan mode: the plan card, approved with auto-edit; Claude goes on and edits.
+#[test]
+#[ignore]
+fn live_stream_plan() {
+    if !on() { return }
+    let mut l = Live::start("plan", "plan"); needs_mcp_time();
+    l.send("Plan how to add the line 'delta' to the end of notes.txt, then present the plan with ExitPlanMode. After approval, do it with the Edit tool.");
+    l.until(150, "the plan card", |c| c.msgs.iter().any(|m| matches!(m, Msg::Plan { state: PlanState::Pending, .. })));
+    l.answer(Some("allowAlways"), None);
+    l.idle(150);
+    assert!(std::fs::read_to_string(format!("{}/notes.txt", l.cwd)).unwrap().contains("delta"), "approved: Claude did it");
+    l.report();
+}
+
+/// A shell in the background: its card stays a shell and shows it running, its end is said in the chat, and the
+/// turn Claude starts by itself to answer it shows and ends like any other.
+#[test]
+#[ignore]
+fn live_stream_background_shell() {
+    if !on() { return }
+    let mut l = Live::start("bgshell", "acceptEdits"); needs_mcp_time();
+    l.send("Run this with the Bash tool and run_in_background set to true: sleep 12 && echo BGDONE. Then end your turn right away, saying only: started.");
+    l.idle(90);
+    let t = l.tools().into_iter().find(|t| t.name == "Bash").cloned().expect("a Bash call");
+    assert!(!t.is_agent(), "a shell, not an agent card");
+    assert_eq!(t.bg_task().map(|a| a.status), Some(AgentStatus::Running), "shown running in the background");
+    assert_eq!(l.c.tasks.len(), 1, "listed as a running task");
+    l.until(60, "the shell's end in the chat", |c| c.msgs.iter().any(|m| matches!(m, Msg::Notice { text } if text.contains("completed"))));
+    l.idle(90);
+    let t = l.tools().into_iter().find(|t| t.name == "Bash").cloned().unwrap();
+    assert_eq!(t.bg_task().map(|a| a.status), Some(AgentStatus::Done), "shown finished");
+    assert!(l.c.tasks.is_empty());
+    let turns = l.c.msgs.iter().filter(|m| matches!(m, Msg::Turn { .. })).count();
+    eprintln!("turns: {turns}; text: {}", l.text());
+    assert_eq!(l.c.status, Status::Done, "nothing left working");
+    l.report();
+}
+
+/// A watcher Claude creates (the Monitor tool on a background command): its card shows it watching, and it ends.
+#[test]
+#[ignore]
+fn live_stream_monitor() {
+    if !on() { return }
+    let mut l = Live::start("monitor", "acceptEdits"); needs_mcp_time();
+    l.send("Start this with the Bash tool and run_in_background true: for i in 1 2 3; do echo tick$i; sleep 3; done. Then use the Monitor tool to watch its output until it ends, and finally reply with: watched. If you have no Monitor tool, reply with: no-monitor.");
+    l.idle_allowing(150);
+    if l.text().contains("no-monitor") { eprintln!("this Claude Code has no Monitor tool"); return }
+    for _ in 0..6 { l.pump(); if l.c.tasks.is_empty() { break } l.idle_allowing(30); std::thread::sleep(Duration::from_secs(3)); }
+    l.until(90, "everything to end", |c| c.tasks.is_empty() && matches!(c.status, Status::Done | Status::Idle));
+    for t in l.tools() { eprintln!("tool {} agent={:?} bg={:?} state={:?}", t.name, t.is_agent(), t.bg_task().map(|a| (a.kind.clone(), a.status)), t.state); }
+    assert!(!l.tools().iter().any(|t| t.name != "Agent" && t.name != "Task" && t.is_agent()), "no tool shown as an agent by mistake");
+    assert!(!l.tools().iter().any(|t| t.bg_task().is_some_and(|a| a.status == AgentStatus::Running)), "nothing shown running after it ended");
+    l.report();
+}
+
+/// A sub-agent: its card shows it working with its steps, then done.
+#[test]
+#[ignore]
+fn live_stream_agent() {
+    if !on() { return }
+    let mut l = Live::start("agent", "acceptEdits"); needs_mcp_time();
+    l.send("Use the Agent tool with subagent_type general-purpose and the prompt: 'Read notes.txt and report how many lines it has.' Then tell me the number.");
+    l.until(120, "the agent to start", |c| { fn any(l: &[Msg]) -> bool { l.iter().any(|m| matches!(m, Msg::Tool(t) if t.agent.is_some())) } any(&c.msgs) });
+    // Claude Code may move the agent to the background and end the turn: its end comes later, then Claude answers
+    l.until(180, "the agent to finish", |c| { fn done(l: &[Msg]) -> bool { l.iter().any(|m| matches!(m, Msg::Tool(t) if t.is_agent() && t.agent.as_ref().is_some_and(|a| a.status != AgentStatus::Running))) } done(&c.msgs) });
+    l.idle(180);
+    l.until(60, "Claude's answer", |c| c.msgs.iter().any(|m| matches!(m, Msg::Text { text, streaming: false, .. } if text.contains('3'))));
+    let a = l.tools().into_iter().find(|t| t.agent.is_some()).cloned().unwrap();
+    let info = a.agent.clone().unwrap();
+    assert_eq!(info.status, AgentStatus::Done, "the agent finished: {info:?}");
+    assert!(!a.kids.is_empty(), "its steps are in its card");
+    assert!(l.text().contains('3'), "the answer: {}", l.text());
+    l.report();
+}
+
+/// A background agent: it works while the turn is over, and shows done when it ends.
+#[test]
+#[ignore]
+fn live_stream_background_agent() {
+    if !on() { return }
+    let mut l = Live::start("bgagent", "acceptEdits"); needs_mcp_time();
+    l.send("Use the Agent tool with run_in_background set to true, subagent_type general-purpose, prompt: 'Run the Bash command sleep 10, then reply: finished.' End your turn right after starting it, saying only: launched.");
+    l.until(120, "the background agent", |c| { fn any(l: &[Msg]) -> bool { l.iter().any(|m| matches!(m, Msg::Tool(t) if t.agent.as_ref().is_some_and(|a| a.background))) } any(&c.msgs) });
+    l.until(180, "the background agent to finish", |c| { fn done(l: &[Msg]) -> bool { l.iter().any(|m| matches!(m, Msg::Tool(t) if t.agent.as_ref().is_some_and(|a| a.background && a.status == AgentStatus::Done))) } done(&c.msgs) });
+    l.idle(120);
+    l.report();
+}
+
+/// Stop: Claude stops at once and stays running (a later message goes on in the same process).
+#[test]
+#[ignore]
+fn live_stream_stop() {
+    if !on() { return }
+    let mut l = Live::start("stop", "acceptEdits"); needs_mcp_time();
+    l.send("Run the Bash command: sleep 60. Then say done.");
+    l.until(90, "the command to run", |c| { fn run(l: &[Msg]) -> bool { l.iter().any(|m| matches!(m, Msg::Tool(t) if t.name == "Bash" && t.state == ToolState::Run)) } run(&c.msgs) });
+    let t0 = Instant::now();
+    l.control("interrupt");
+    l.idle(15);
+    eprintln!("stopped in {:?}", t0.elapsed());
+    assert!(t0.elapsed() < Duration::from_secs(10), "stopped quickly");
+    assert!(l.exited.is_none() && l.eng.alive(&l.id), "the process is still there");
+    l.send("Reply with exactly: again");
+    l.idle(90);
+    assert!(l.text().contains("again"));
+    l.report();
+}
+
+/// A / command typed as a message runs in Claude Code (no model turn for /context).
+#[test]
+#[ignore]
+fn live_stream_command() {
+    if !on() { return }
+    let mut l = Live::start("cmd", "acceptEdits"); needs_mcp_time();
+    l.send("/context");
+    l.idle(60);
+    eprintln!("after /context: {} messages; last: {:?}", l.c.msgs.len(), l.c.msgs.last().map(|m| serde_json::to_string(m).unwrap_or_default().chars().take(300).collect::<String>()));
+    assert!(l.c.msgs.len() > 1, "the command's output is shown");
+    l.report();
+}

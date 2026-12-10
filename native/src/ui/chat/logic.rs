@@ -23,6 +23,25 @@ pub fn pane_ids(p: &Project) -> Vec<String> {
     if !ids.is_empty() { return ids.into_iter().take(split_n(&p.split)).collect() }
     p.active_session.clone().or_else(|| p.sessions.first().map(|s| s.id.clone())).into_iter().collect()
 }
+/// What Tern answers Claude Code when you answer a card: a permission (allow, always, deny), a question (the answers)
+/// or a plan (approve, approve with auto-edit, keep planning); and the mode the session switches to, if any.
+pub fn card_response(card: &Msg, decision: Option<&str>, note: Option<String>, answers: Option<HashMap<String, String>>) -> Option<(Value, Option<&'static str>)> {
+    let ok = decision != Some("deny");
+    Some(match card {
+        Msg::Ask { input, .. } => { let mut inp = input.clone(); if let Some(o) = inp.as_object_mut() { o.insert("answers".into(), json!(answers.unwrap_or_default())); } (json!({ "behavior": "allow", "updatedInput": inp }), None) }
+        Msg::Plan { plan, .. } => if ok {
+            let mut r = json!({ "behavior": "allow", "updatedInput": { "plan": plan } });
+            if decision == Some("allowAlways") { r["updatedPermissions"] = json!([{ "type": "setMode", "mode": "acceptEdits", "destination": "session" }]); }
+            (r, Some(if decision == Some("allowAlways") { "acceptEdits" } else { "manual" }))
+        } else { (json!({ "behavior": "deny", "message": note.filter(|n| !n.is_empty()).unwrap_or("Keep planning.".into()) }), None) },
+        Msg::Perm { input, suggestions, .. } => if ok {
+            let mut r = json!({ "behavior": "allow", "updatedInput": input });
+            if decision == Some("allowAlways") && !suggestions.is_empty() { r["updatedPermissions"] = json!(suggestions); }
+            (r, None)
+        } else { (json!({ "behavior": "deny", "message": note.unwrap_or("The user denied this action in Tern.".into()) }), None) },
+        _ => return None,
+    })
+}
 pub fn is_busy(s: &Session) -> bool { matches!(s.convo.status, Status::Working | Status::Waiting) }
 
 pub const IMPROVE_PROMPT: &str = "Rewrite the draft message below into a clear, correct prompt for you (Claude Code) to act on in this project. Fix grammar and spelling. Make it precise, the way a senior engineer would ask: the goal, the relevant files or context you already know from this session (only if clearly relevant), constraints, and what done looks like. Keep the user's intent, language and every specific (names, paths, numbers, commands). Do not invent requirements and do not answer or do the task. Keep it about as short as the task needs. Reply with ONLY the rewritten prompt text: no preamble, no quotes, no code fences.\n\nDraft:\n";
@@ -105,7 +124,7 @@ fn to_blocks(text: &str, images: &[String]) -> Value {
 fn blank(w: &Workspace, title: String) -> Session {
     let st = &w.saved.settings;
     Session { id: store::uid(), title, mode: st.claude_mode.clone(), model_pref: Some(st.model.clone()).filter(|m| !m.is_empty()), effort: Some(st.effort.clone()).filter(|e| !e.is_empty()),
-        engine: if st.claude_engine.as_deref() == Some("stream") { None } else { Some("cli".into()) }, convo: Convo::default(), ..Default::default() }
+        engine: (st.claude_engine.as_deref() == Some("cli")).then(|| "cli".into()), convo: Convo::default(), ..Default::default() }
 }
 fn slim(msgs: &[Msg]) -> Vec<Msg> {
     msgs.iter().map(|m| match m {
@@ -333,9 +352,9 @@ impl Workspace {
             cx.background_executor().timer(std::time::Duration::from_millis(3000)).await;
             let _ = w.update(cx, |w, cx| {
                 let still = w.sess(&sid).is_some_and(is_busy) && *w.chat.turn_gen.get(&sid).unwrap_or(&0) == generation;
-                // the CLI is never ended here (Esc in the CLI does not end it either, and its background work would die):
-                // ask it once more to stop
-                if still && cli { let _ = w.engines.write(&sid, &control(json!({ "subtype": "interrupt" })).to_string()); return }
+                // Claude is never ended here while it has background work (it would die with it), and the CLI never (Esc
+                // in the CLI does not end it either): ask it once more to stop
+                if still && (cli || w.bg_work(&sid)) { let _ = w.engines.write(&sid, &control(json!({ "subtype": "interrupt" })).to_string()); return }
                 if still {
                     w.kill(&sid);
                     if let Some(s) = w.sess_mut(&sid) { let lt = s.convo.last_total; session::reduce(&mut s.convo, Ev::Result { error: false, interrupted: true, text: String::new(), cost: lt, ms: 0, turns: 0, usage: Usage::default(), windows: HashMap::new(), denials: vec![], model: None }, claude::now_ms()); s.convo.last_total = 0.0; }
@@ -348,20 +367,7 @@ impl Workspace {
     pub fn answer_card(&mut self, sid: &str, id: &str, decision: Option<&str>, note: Option<String>, answers: Option<HashMap<String, String>>, cx: &mut Context<Self>) {
         let Some(card) = self.sess(sid).and_then(|s| s.convo.msgs.iter().find(|m| matches!(m, Msg::Perm { id: i, .. } | Msg::Ask { id: i, .. } | Msg::Plan { id: i, .. } if i == id)).cloned()) else { return };
         let ok = decision != Some("deny");
-        let (response, new_mode) = match &card {
-            Msg::Ask { input, .. } => { let mut inp = input.clone(); if let Some(o) = inp.as_object_mut() { o.insert("answers".into(), json!(answers.clone().unwrap_or_default())); } (json!({ "behavior": "allow", "updatedInput": inp }), None) }
-            Msg::Plan { plan, .. } => if ok {
-                let mut r = json!({ "behavior": "allow", "updatedInput": { "plan": plan } });
-                if decision == Some("allowAlways") { r["updatedPermissions"] = json!([{ "type": "setMode", "mode": "acceptEdits", "destination": "session" }]); }
-                (r, Some(if decision == Some("allowAlways") { "acceptEdits" } else { "manual" }))
-            } else { (json!({ "behavior": "deny", "message": note.clone().filter(|n| !n.is_empty()).unwrap_or("Keep planning.".into()) }), None) },
-            Msg::Perm { input, suggestions, .. } => if ok {
-                let mut r = json!({ "behavior": "allow", "updatedInput": input });
-                if decision == Some("allowAlways") && !suggestions.is_empty() { r["updatedPermissions"] = json!(suggestions); }
-                (r, None)
-            } else { (json!({ "behavior": "deny", "message": note.clone().unwrap_or("The user denied this action in Tern.".into()) }), None) },
-            _ => return,
-        };
+        let Some((response, new_mode)) = card_response(&card, decision, note.clone(), answers.clone()) else { return };
         if let Err(e) = self.write_line(sid, &json!({ "type": "control_response", "response": { "subtype": "success", "request_id": id, "response": response } })) { self.flash(&e.chars().take(120).collect::<String>(), cx); return }
         let always = decision == Some("allowAlways");
         if let Some(s) = self.sess_mut(sid) {
@@ -452,7 +458,13 @@ impl Workspace {
         let Some(s) = self.sess(sid) else { return false };
         if !self.chat.live.contains(sid) { return false }
         if !s.convo.tasks.is_empty() { return true }
-        fn bg(m: &Msg) -> bool { match m { Msg::Tool(t) => t.input.as_ref().is_some_and(|i| i["run_in_background"].as_bool() == Some(true)) || t.agent.as_ref().is_some_and(|a| a.background || a.status == claude::AgentStatus::Running) || t.kids.iter().any(bg), _ => false } }
+        // a task Claude Code reports (stream engine) is exact: working until it says it ended. A background shell with no
+        // reports (the CLI engine does not send them) counts as working, to be safe.
+        fn bg(m: &Msg) -> bool { match m { Msg::Tool(t) => (match &t.agent {
+            // a named agent (a teammate) lives in the process even when idle, waiting for messages
+            Some(a) => a.status == claude::AgentStatus::Running || (t.is_agent() && t.input.as_ref().is_some_and(|i| i["name"].as_str().is_some_and(|n| !n.is_empty()))),
+            None => t.input.as_ref().is_some_and(|i| i["run_in_background"].as_bool() == Some(true)),
+        }) || t.kids.iter().any(bg), _ => false } }
         let from = self.chat.proc_from.get(sid).copied().unwrap_or(0).min(s.convo.msgs.len());
         s.convo.msgs[from..].iter().any(bg)
     }

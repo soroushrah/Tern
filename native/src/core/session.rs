@@ -50,6 +50,12 @@ fn map_tool(list: &mut [Msg], id: &str, f: &mut dyn FnMut(&mut Tool)) -> bool {
     false
 }
 
+/// The tool whose background task has this id.
+fn find_task(list: &[Msg], tid: &str) -> Option<String> {
+    for m in list { if let Msg::Tool(t) = m { if t.agent.as_ref().and_then(|a| a.task_id.as_deref()) == Some(tid) { return Some(t.id.clone()) } if let Some(x) = find_task(&t.kids, tid) { return Some(x) } } }
+    None
+}
+
 fn merge_agent(base: Option<AgentInfo>, over: &Option<AgentInfo>) -> Option<AgentInfo> {
     // { ...b.agent, ...clean(o.agent) }: what the card already knew wins over the fresh block
     match (base, over) {
@@ -167,14 +173,21 @@ fn reduce_ev(s: &mut Convo, ev: Ev, now: u64) {
                     t.result = Some(text.chars().take(RESULT_MAX).collect());
                     t.ms = t.t0.map(|x| now.saturating_sub(x)).or(t.ms);
                     if let Some(a) = t.agent.as_mut() {
-                        if launched && !err { a.background = true; }
+                        // started in the background (an agent, or a shell: "Command running in background"): still working
+                        if (launched || a.background) && !err { a.background = true; }
                         else if a.status == AgentStatus::Running { a.status = if err { AgentStatus::Failed } else { AgentStatus::Done }; }
                     }
                 });
             }
         }
         Ev::Agent { tool_use_id, patch } => {
+            // a task update without a tool id belongs to the tool whose task has that id
+            let tool_use_id = if tool_use_id.is_empty() { match patch.task_id.as_deref().and_then(|tid| find_task(&s.msgs, tid)) { Some(x) => x, None => return } } else { tool_use_id };
+            let mut shell_done: Option<String> = None;
             map_tool(&mut s.msgs, &tool_use_id, &mut |t| {
+                // a shell or watcher that ran in the background: its end is said in the chat (Claude often answers it by itself)
+                // (said by the notification, which comes once and carries Claude Code's own summary)
+                if !is_agent_tool(&t.name) && patch.status.is_some_and(|st| st != AgentStatus::Running) { if let Some(sum) = &patch.summary { shell_done = Some(sum.clone()); } }
                 let a = t.agent.get_or_insert(AgentInfo { task_id: None, description: String::new(), kind: "agent".into(), status: AgentStatus::Running, tokens: 0, tools: 0, ms: 0, last: None, background: false });
                 if let Some(v) = &patch.task_id { a.task_id = Some(v.clone()); }
                 if let Some(v) = &patch.description { a.description = v.clone(); }
@@ -186,6 +199,7 @@ fn reduce_ev(s: &mut Convo, ev: Ev, now: u64) {
                 if let Some(v) = &patch.last { a.last = Some(v.clone()); }
                 if let Some(v) = patch.background { a.background = v; }
             });
+            if let Some(t) = shell_done { s.msgs.push(Msg::Notice { text: t }); }
         }
         Ev::Tasks { tasks } => s.tasks = tasks,
         Ev::ToolInput { partial } => {
@@ -356,5 +370,32 @@ mod tests {
         feed(&mut s, &[r#"{"type":"stream_event","event":{"type":"content_block_start","content_block":{"type":"tool_use","id":"b","name":"Bash"}}}"#,
             r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"input_json_delta","partial_json":"{\"command\": \"git sta"}}}"#]);
         assert!(matches!(&s.msgs[0], Msg::Tool(t) if t.summary == "git sta"));
+    }
+
+    /// A shell run in the background (lines as Claude Code 2.1.341 sends them in stream mode): its card stays a Bash
+    /// card (not an agent), shows it running in the background, and its end is said once, with Claude Code's summary.
+    #[test]
+    fn a_background_shell_stays_a_shell_and_its_end_is_said() {
+        let mut s = Convo::default();
+        feed(&mut s, &[
+            r#"{"type":"assistant","message":{"id":"m1","role":"assistant","content":[{"type":"tool_use","id":"tb","name":"Bash","input":{"command":"sleep 12 && echo BGDONE","description":"Sleep 12 seconds","run_in_background":true}}]}}"#,
+            r#"{"type":"system","subtype":"task_started","task_id":"bq1","tool_use_id":"tb","description":"Sleep 12 seconds","is_backgrounded":true,"task_type":"local_bash"}"#,
+            r#"{"type":"user","message":{"role":"user","content":[{"tool_use_id":"tb","type":"tool_result","content":"Command running in background with ID: bq1."}]}}"#,
+            r#"{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"bq1","task_type":"local_bash","description":"Sleep 12 seconds"}]}"#,
+        ]);
+        let t = match &s.msgs[0] { Msg::Tool(t) => t.clone(), m => panic!("{m:?}") };
+        assert!(!t.is_agent(), "not an agent");
+        assert_eq!(t.bg_task().map(|a| (a.kind.as_str(), a.status)), Some(("local_bash", AgentStatus::Running)), "running in the background");
+        assert_eq!(s.tasks.len(), 1);
+        feed(&mut s, &[
+            r#"{"type":"system","subtype":"task_updated","task_id":"bq1","patch":{"status":"completed","end_time":1}}"#,
+            r#"{"type":"system","subtype":"task_notification","task_id":"bq1","tool_use_id":"tb","status":"completed","summary":"Background command \"Sleep 12 seconds\" completed (exit code 0)"}"#,
+            r#"{"type":"system","subtype":"background_tasks_changed","tasks":[]}"#,
+        ]);
+        let t = match &s.msgs[0] { Msg::Tool(t) => t.clone(), m => panic!("{m:?}") };
+        assert_eq!(t.bg_task().map(|a| a.status), Some(AgentStatus::Done));
+        let notes: Vec<_> = s.msgs.iter().filter_map(|m| if let Msg::Notice { text } = m { Some(text.clone()) } else { None }).collect();
+        assert_eq!(notes, vec!["Background command \"Sleep 12 seconds\" completed (exit code 0)".to_string()], "said once");
+        assert!(s.tasks.is_empty());
     }
 }

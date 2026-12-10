@@ -24,7 +24,7 @@ impl AskUi {
 }
 
 /// What a row needs besides the message.
-pub struct RowCtx { pub sid: String, pub idx: usize, pub ws: WeakEntity<Workspace>, pub live: bool, pub expand: bool, pub open: HashMap<String, bool>, pub show_thinking: bool, pub chat_size: f32, pub ask: Option<AskUi>, pub plan_rev: bool, pub plan_fb: Option<gpui_kit::Entity<gpui_component::input::InputState>>, pub hide_raw_tool: bool, pub ask_inputs: Vec<gpui_kit::Entity<gpui_component::input::InputState>>, pub ask_focus: Option<gpui_kit::FocusHandle> }
+pub struct RowCtx { pub sid: String, pub idx: usize, pub ws: WeakEntity<Workspace>, pub live: bool, pub expand: bool, pub open: HashMap<String, bool>, pub show_thinking: bool, pub chat_size: f32, pub ask: Option<AskUi>, pub plan_rev: bool, pub plan_fb: Option<gpui_kit::Entity<gpui_component::input::InputState>>, pub hide_raw_tool: bool, pub ask_inputs: Vec<gpui_kit::Entity<gpui_component::input::InputState>>, pub ask_focus: Option<gpui_kit::FocusHandle> , pub think_before: u64 }
 
 /// A click that runs on the workspace.
 pub fn act(ws: &WeakEntity<Workspace>, f: impl Fn(&mut Workspace, &mut Window, &mut Context<Workspace>) + 'static) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
@@ -232,12 +232,15 @@ pub fn msg_row(t: &Theme, m: &Msg, c: &RowCtx, cx: &mut App) -> Option<AnyElemen
         Msg::Thinking { text, streaming, ms, .. } => {
             if !c.show_thinking && *streaming { return None }
             let key = format!("think{}", c.idx);
-            let open = c.open.get(&key).copied().unwrap_or((*streaming && c.live && c.show_thinking) || c.expand);
+            let empty = text.trim().is_empty();
+            let open = !empty && c.open.get(&key).copied().unwrap_or((*streaming && c.live && c.show_thinking) || c.expand);
             let (sid, k2) = (c.sid.clone(), key.clone());
-            let head = div().id(eid(&c.sid, c.idx, "th")).flex().items_center().gap(px(6.)).text_size(px(13.)).text_color(if *streaming { t.clay } else { t.mu }).py(px(2.))
-                .child(if *streaming { spin(13., t.clay).into_any_element() } else { div().child(icon("chev", 12., t.mu)).when(open, |d| d.with_transformation_rot()).into_any_element() })
-                .child(if *streaming { "Thinking…".to_string() } else { format!("Thought{}", ms.map(|m| format!(" for {}", fmt_ms(m))).unwrap_or_default()) })
-                .on_click(act(&c.ws, move |w, _, cx| { w.toggle_open(&sid, &k2, open, cx); }));
+            let total = ms.map(|m| m + c.think_before).or((c.think_before > 0).then_some(c.think_before));
+            // with nothing to show (the model's thinking is hidden), a plain line: no arrow that opens nothing
+            let head = div().id(eid(&c.sid, c.idx, "th")).flex().items_center().gap(px(6.)).text_size(px(13.)).text_color(if *streaming { t.clay } else if empty { t.fa } else { t.mu }).py(px(1.))
+                .child(if *streaming { spin(13., t.clay).into_any_element() } else if empty { div().w(px(12.)).flex().justify_center().text_color(t.fa).child("✻").into_any_element() } else { div().child(icon("chev", 12., t.mu)).when(open, |d| d.with_transformation_rot()).into_any_element() })
+                .child(if *streaming { "Thinking…".to_string() } else { format!("Thought{}", total.map(|m| format!(" for {}", fmt_ms(m))).unwrap_or_default()) })
+                .when(!empty, |d| d.cursor_pointer().on_click(act(&c.ws, move |w, _, cx| { w.toggle_open(&sid, &k2, open, cx); })));
             div().w_full().flex().flex_col().child(head)
                 .when(open && !text.is_empty(), |d| d.child(div().id(eid(&c.sid, c.idx, "tb")).max_h(px(260.)).overflow_y_scroll().border_l_2().border_color(t.bd).pl(px(10.)).py(px(2.)).mb(px(4.)).text_size(px(13.)).line_height(px(19.5)).text_color(t.mu).italic()
                     .child(gpui_base::SelectableText::new(eid(&c.sid, c.idx, "tt"), text.clone()))))
@@ -317,14 +320,16 @@ fn card(t: &Theme, pending: bool, dim: bool) -> gpui_kit::Div {
 const FILE_TOOLS: [&str; 5] = ["Read", "Write", "Edit", "MultiEdit", "NotebookEdit"];
 
 pub fn tool_card(t: &Theme, m: &Tool, c: &RowCtx, key: &str, cx: &mut App) -> Option<AnyElement> {
-    let a = m.agent.as_ref(); let running = m.state == ToolState::Run;
+    let a = m.agent.as_ref().filter(|_| m.is_agent()); let running = m.state == ToolState::Run;
+    // a shell or watcher that goes on in the background: its own state next to its name
+    let bg = m.bg_task(); let bg_running = bg.is_some_and(|b| b.status == AgentStatus::Running);
     let okey = format!("tool{}", if m.id.is_empty() { key.to_string() } else { m.id.clone() });
     let open = c.open.get(&okey).copied().unwrap_or((c.expand || running) && a.is_none());
     let is_file = FILE_TOOLS.contains(&m.name.as_str()) && !m.summary.is_empty();
     let dur = m.ms.map(fmt_ms).unwrap_or_default();
-    let dots: AnyElement = match m.state { ToolState::Run => spin(13., t.clay).into_any_element(), ToolState::Err => icon("x", 13., t.red).into_any_element(), ToolState::Stopped => div().text_color(t.fa).text_size(px(11.)).child("■").into_any_element(), ToolState::Done => icon("check", 13., t.green).into_any_element() };
+    let dots: AnyElement = if bg_running { spin(13., t.clay).into_any_element() } else { match m.state { ToolState::Run => spin(13., t.clay).into_any_element(), ToolState::Err => icon("x", 13., t.red).into_any_element(), ToolState::Stopped => div().text_color(t.fa).text_size(px(11.)).child("■").into_any_element(), ToolState::Done => icon("check", 13., t.green).into_any_element() } };
     let (sid, ok2, tid) = (c.sid.clone(), okey.clone(), m.id.clone());
-    let click = act(&c.ws, move |w, _, cx| { if w.sess(&sid).is_some_and(|s| crate::ui::chat::find_tool(&s.convo.msgs, &tid).is_some_and(|x| x.agent.is_some())) { w.open_agent(&sid, Some(tid.clone()), cx); } else { w.toggle_open(&sid, &ok2, open, cx); } });
+    let click = act(&c.ws, move |w, _, cx| { if w.sess(&sid).is_some_and(|s| crate::ui::chat::find_tool(&s.convo.msgs, &tid).is_some_and(|x| x.is_agent())) { w.open_agent(&sid, Some(tid.clone()), cx); } else { w.toggle_open(&sid, &ok2, open, cx); } });
     let sum = m.summary.clone();
     let head = div().id(eid(&c.sid, c.idx, &format!("tr{key}"))).flex().items_center().gap(px(7.)).w_full().min_w_0().text_color(t.tx).text_size(px(c.chat_size * 0.92))
         .child(dots)
@@ -337,6 +342,8 @@ pub fn tool_card(t: &Theme, m: &Tool, c: &RowCtx, key: &str, cx: &mut App) -> Op
         .when(a.is_none() && is_file && m.state == ToolState::Done && regex::Regex::new(r"(?i)\.(html?|svg|png|jpe?g|gif|webp|md|markdown)$").unwrap().is_match(&m.summary), |d| { let f = m.summary.clone(); let ws = c.ws.clone();
             d.child(div().id(eid(&c.sid, c.idx, &format!("pv{key}"))).text_size(px(12.)).text_color(t.blue).hover(|s| s.underline()).child("Preview").on_click(move |_, _, cx| { cx.stop_propagation(); let root = ws.upgrade().and_then(|w| w.read(cx).project().map(|p| p.root.clone())).unwrap_or_default(); let full = if f.starts_with('/') { f.clone() } else { format!("{root}/{f}") }; crate::ui::web::preview_file(&full); })) })
         .when(a.is_none() && running, |d| d.child(elapsed(t, m.t0)))
+        .when_some(bg, |d, b| d.child(div().flex_none().text_size(px(12.)).text_color(match b.status { AgentStatus::Running => t.clay, AgentStatus::Done => t.green, AgentStatus::Failed => t.red, AgentStatus::Stopped => t.fa })
+            .child(match b.status { AgentStatus::Running => "in the background", AgentStatus::Done => "finished in the background", AgentStatus::Failed => "failed in the background", AgentStatus::Stopped => "stopped" })))
         .when(a.is_none() && running && m.name == "Bash" && !m.id.is_empty() && !m.id.starts_with("sh-"), |d| { let (sid, id) = (c.sid.clone(), m.id.clone()); d.child(div().id(eid(&c.sid, c.idx, &format!("bg{key}"))).text_size(px(12.)).text_color(t.blue).hover(|s| s.underline()).child("Background").on_click(act(&c.ws, move |w, _, cx| w.background_tool(&sid, &id, cx)))) })
         .when(a.is_none() && !running && !dur.is_empty(), |d| d.child(div().flex_none().text_size(px(12.)).text_color(t.fa).child(dur.clone())))
         .child(if a.is_some() { div().flex_none().text_size(px(12.)).text_color(t.blue).child("Open ↗").into_any_element() } else { div().flex_none().child(icon(if open { "chevd" } else { "chev" }, 12., t.fa)).into_any_element() })
@@ -392,7 +399,7 @@ fn count_tools(kids: &[Msg]) -> usize { kids.iter().filter(|k| matches!(k, Msg::
 /// A finished tool's result in short: a few lines (and how many more), or a count; and whether it failed.
 pub fn result_preview(m: &Tool) -> Option<(Vec<String>, usize, bool)> {
     const SKIP: [&str; 5] = ["TodoWrite", "AskUserQuestion", "ExitPlanMode", "EnterPlanMode", "Skill"];
-    if m.state == ToolState::Run || m.agent.is_some() || SKIP.contains(&m.name.as_str()) { return None }
+    if m.state == ToolState::Run || m.is_agent() || SKIP.contains(&m.name.as_str()) { return None }
     let err = m.state == ToolState::Err;
     if let (Some(d), false) = (&m.diff, err) {
         let (a, r) = changed_lines(&d.del, &d.add);

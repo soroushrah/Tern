@@ -38,6 +38,8 @@ pub fn bind_keys(cx: &mut App) {
 const MODE_ORDER: [&str; 5] = ["manual", "acceptEdits", "auto", "plan", "bypassPermissions"];
 /// The mode chip's own words: short, so the composer's row never breaks (the full name is its tooltip)
 pub fn mode_chip(m: &str) -> &'static str { match m { "auto" => "Auto", _ => mode_label(m) } }
+/// The color a permission mode is shown in (none for "ask every time", the careful default).
+pub fn mode_color(t: &Theme, m: &str) -> Option<Hsla> { match m { "plan" => Some(t.blue), "acceptEdits" => Some(t.clay), "auto" => Some(t.green), "bypassPermissions" => Some(t.red), _ => None } }
 pub fn mode_label(m: &str) -> &'static str { match m { "manual" | "default" => "Ask every time", "acceptEdits" => "Auto-edit", "auto" => "Auto (Claude decides)", "plan" => "Plan", "bypassPermissions" => "Skip permissions", _ => "Auto-edit" } }
 fn status_color(t: &Theme, s: Status) -> Hsla { match s { Status::Working => t.clay, Status::Waiting => t.amber, Status::Done => t.green, Status::Error => t.red, Status::Idle => t.fa } }
 
@@ -103,9 +105,19 @@ pub enum Fit { Full, Compact, Narrow, Tiny }
 pub fn toolbar_fit(width: f32) -> Fit { if width >= 1000. || width <= 0. { Fit::Full } else if width >= 600. { Fit::Compact } else if width >= 470. { Fit::Narrow } else { Fit::Tiny } }
 
 pub fn find_tool<'a>(l: &'a [Msg], id: &str) -> Option<&'a Tool> { for m in l { if let Msg::Tool(t) = m { if t.id == id { return Some(t) } if let Some(x) = find_tool(&t.kids, id) { return Some(x) } } } None }
-pub fn collect_agents(l: &[Msg]) -> Vec<Tool> { let mut out = vec![]; for m in l { if let Msg::Tool(t) = m { if t.agent.is_some() { out.push((**t).clone()); } out.extend(collect_agents(&t.kids)); } } out }
-fn running_tool(l: &[Msg], only_bash: bool) -> Option<&Tool> { for m in l.iter().rev() { if let Msg::Tool(t) = m { if let Some(k) = running_tool(&t.kids, only_bash) { return Some(k) } if t.state == ToolState::Run && t.agent.is_none() && (!only_bash || t.name == "Bash") { return Some(t) } } } None }
+pub fn collect_agents(l: &[Msg]) -> Vec<Tool> { let mut out = vec![]; for m in l { if let Msg::Tool(t) = m { if t.is_agent() { out.push((**t).clone()); } out.extend(collect_agents(&t.kids)); } } out }
+fn running_tool(l: &[Msg], only_bash: bool) -> Option<&Tool> { for m in l.iter().rev() { if let Msg::Tool(t) = m { if let Some(k) = running_tool(&t.kids, only_bash) { return Some(k) } if t.state == ToolState::Run && !t.is_agent() && (!only_bash || t.name == "Bash") { return Some(t) } } } None }
 
+/// A finished thinking block with no text that is followed by another thinking block: shown as part of that one.
+fn merges_into_next(l: &[Msg], i: usize) -> bool {
+    matches!(l.get(i), Some(Msg::Thinking { text, streaming: false, .. }) if text.trim().is_empty()) && matches!(l.get(i + 1), Some(Msg::Thinking { .. }))
+}
+/// The time of the thinking blocks merged into block `k` (those right before it).
+fn merged_think_ms(l: &[Msg], k: usize) -> u64 {
+    let mut ms = 0; let mut i = k;
+    while i > 0 && merges_into_next(l, i - 1) { if let Some(Msg::Thinking { ms: Some(m), .. }) = l.get(i - 1) { ms += m; } i -= 1; }
+    ms
+}
 /// What a session's conversation view shows; rebuilt only when one of these changes (`key`).
 pub struct ListSnap {
     pub key: u64, sid: String, ws: gpui_kit::WeakEntity<Workspace>, scroller: Entity<ChatScrollerState>, rows: Rc<Vec<Row>>, sess: Rc<Session>, t: Theme, cfont: &'static str, multi: bool,
@@ -132,7 +144,8 @@ impl Render for ChatList {
                     let card_id = match m { Msg::Ask { id, .. } | Msg::Plan { id, .. } => Some(id.clone()), _ => None };
                     let ctx = RowCtx { sid: sn.sid.clone(), idx: k, ws: sn.ws.clone(), live: is_busy(s), expand: sn.expand, open: sn.open.clone(), show_thinking: sn.show_thinking, chat_size: sn.chat_size,
                         ask: card_id.as_ref().and_then(|c| sn.ask.get(c).cloned()), plan_rev: card_id.as_ref().is_some_and(|c| sn.plan_fb.contains_key(c)), plan_fb: card_id.as_ref().and_then(|c| sn.plan_fb.get(c).cloned()), hide_raw_tool: false,
-                        ask_inputs: card_id.as_ref().and_then(|c| sn.ask_inputs.get(c)).map(|x| x.0.clone()).unwrap_or_default(), ask_focus: card_id.as_ref().and_then(|c| sn.ask_inputs.get(c)).map(|x| x.1.clone()) };
+                        ask_inputs: card_id.as_ref().and_then(|c| sn.ask_inputs.get(c)).map(|x| x.0.clone()).unwrap_or_default(), ask_focus: card_id.as_ref().and_then(|c| sn.ask_inputs.get(c)).map(|x| x.1.clone()),
+                        think_before: merged_think_ms(&s.convo.msgs, k) };
                     rows::msg_row(&tt, m, &ctx, cx).unwrap_or_else(|| div().into_any_element())
                 }
                 Row::Activity => activity_line(&tt, s),
@@ -617,6 +630,8 @@ impl Workspace {
         for (i, m) in s.convo.msgs.iter().enumerate() {
             if focus_mode && matches!(m, Msg::Tool(_) | Msg::Thinking { .. } | Msg::Checkpoint { .. }) { continue }
             if let Msg::Tool(x) = m { if (x.name == "AskUserQuestion" || x.name == "ExitPlanMode") && card_ids.contains(&x.id) { continue } }
+            // thinking without text right before more thinking: one line for both ("Thought for 17s")
+            if merges_into_next(&s.convo.msgs, i) { continue }
             if let (Some(q), true) = (&find_q, find_only) { if !q.is_empty() && (matches!(m, Msg::Turn { .. } | Msg::Checkpoint { .. }) || !serde_json::to_string(m).unwrap_or_default().to_lowercase().contains(q.as_str())) { continue } }
             rows.push(Row::Msg(i)); fps.push(fp(m));
         }
@@ -851,7 +866,7 @@ impl Workspace {
                 .children(agents.iter().filter(|a| show_done || a.agent.as_ref().is_some_and(|x| x.status == AgentStatus::Running)).map(|a| { let ag = a.agent.clone().unwrap(); let (s1, id) = (sid.clone(), a.id.clone());
                     achip(t, SharedString::from(format!("ag-{}", a.id))).child(div().size(px(8.)).rounded(px(4.)).bg(match ag.status { AgentStatus::Running => t.clay, AgentStatus::Done => t.green, AgentStatus::Failed => t.red, AgentStatus::Stopped => t.fa })).child(if ag.description.is_empty() { ag.kind.clone() } else { ag.description.clone() }).child(div().text_color(t.fa).text_size(px(11.5)).child(fmt_k(ag.tokens)))
                         .on_click(cx.listener(move |w, _, _, cx| w.open_agent(&s1, Some(id.clone()), cx))) }))
-                .when(fin > 0, |d| d.child(achip(t, "ag-fin".into()).opacity(0.7).child(format!("{} {fin} finished", if show_done { "Hide" } else { "Show" })).on_click(cx.listener(move |w, _, _, cx| { if let Some(u) = w.ui(&s5) { u.show_done = !u.show_done; } cx.notify(); })))).into_any_element()));
+                .when(fin > 0, |d| d.child(achip(t, "ag-fin".into()).opacity(0.7).child(format!("{} {fin} finished agent{}", if show_done { "Hide" } else { "Show" }, if fin == 1 { "" } else { "s" })).on_click(cx.listener(move |w, _, _, cx| { if let Some(u) = w.ui(&s5) { u.show_done = !u.show_done; } cx.notify(); })))).into_any_element()));
         }
         if let Some(todos) = s.convo.todos.as_ref().filter(|x| !x.is_empty()) {
             let done = todos.iter().filter(|x| x.status == "completed").count(); let cur = todos.iter().find(|x| x.status == "in_progress");
@@ -905,6 +920,10 @@ impl Workspace {
         let cwd = cwd_of(p, Some(s));
         let folder = if s.wt.is_some() { "worktree".to_string() } else if cwd == p.root { p.root.rsplit('/').next().unwrap_or("").to_string() } else { cwd.strip_prefix(&format!("{}/", p.root)).map(String::from).unwrap_or(cwd.clone()) };
         let chipb = |id: &str| chip(t).id(SharedString::from(format!("{id}-{sid}"))).relative().child(probe(format!("{id}-{sid}"))).hover(|s| s.text_color(t.tx));
+        // an action (not a setting): a plain icon that lights up under the pointer, with its name in a tooltip
+        let ghostb = |id: &str, tip: &'static str| chip(t).id(SharedString::from(format!("{id}-{sid}"))).relative().child(probe(format!("{id}-{sid}"))).px(px(8.)).bg(gpui_kit::transparent_black()).hover(|s| s.bg(t.hover).text_color(t.tx)).tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(tip).build(window, cx));
+        // the mode in its color, also on the box's border: what Claude may do is visible at a glance
+        let mode_col = mode_color(t, &s.mode);
         let model = s.model_pref.clone().or(s.convo.model.clone()).unwrap_or("model".into()); static MODEL_TAIL: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"-\d.*$").unwrap()); let model = MODEL_TAIL.replace(model.trim_start_matches("claude-"), "").to_string();
         let mode_full = mode.clone();
         let mode = s.pending_mode.as_ref().map(|m| format!("{} → {}", mode_chip(&s.mode), mode_chip(m))).unwrap_or(mode_chip(&s.mode).to_string());
@@ -917,18 +936,18 @@ impl Workspace {
                 .tooltip({ let f = folder.clone(); move |window, cx| gpui_component::tooltip::Tooltip::new(format!("Working folder: {f}")).build(window, cx) }).on_click(on!(|w, s, _, cx| w.open_screen(s, "folder", cx))))
             .when(fit == Fit::Tiny, |d| d.child(chipb("more").when(more_open, |d| d.bg(t.sel_soft).text_color(t.tx)).child("⋯").tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Dictate, restart, improve, expand, search").build(window, cx))
                 .on_click(on!(|w, s, _, cx| { if let Some(u) = w.ui(s) { u.more_menu = !u.more_menu; } cx.notify(); }))))
-            .when(fit != Fit::Tiny, |d| d.child(chipb("mic").child("🎙").on_click(on!(|w, s, window, cx| w.toggle_voice(s, window, cx)))))
-            .when(fit != Fit::Tiny, |d| d.child(chipb("restart").child("↻").on_click(on!(|w, s, _, cx| w.restart_session(s, cx)))))
-            .when(s.convo.cli_id.is_some() && !cli, |d| d.child(chipb("toterm").child(icon("term", 13., t.mu)).on_click(on!(|w, s, _, cx| w.continue_in_terminal(s, cx)))))
-            .when(fit != Fit::Tiny, |d| d.child(chipb("improve").when(improving, |d| d.bg(t.sel_soft).text_color(t.tx)).when(draft_empty && !improving, |d| d.opacity(0.5)).child(if improving { "Improving…" } else if fit == Fit::Full { "✨ Improve" } else { "✨" })
-                .tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Improve the prompt (⌘⇧I)").build(window, cx)).on_click(on!(|w, s, _, cx| w.improve(s, cx)))))
+            .when(fit != Fit::Tiny, |d| d.child(ghostb("mic", "Dictate").child("🎙").on_click(on!(|w, s, window, cx| w.toggle_voice(s, window, cx)))))
+            .when(fit != Fit::Tiny, |d| d.child(ghostb("restart", "Restart Claude (same conversation)").child("↻").on_click(on!(|w, s, _, cx| w.restart_session(s, cx)))))
+            .when(s.convo.cli_id.is_some() && !cli, |d| d.child(ghostb("toterm", "Continue in a terminal").child(icon("term", 13., t.mu)).on_click(on!(|w, s, _, cx| w.continue_in_terminal(s, cx)))))
+            .when(fit != Fit::Tiny, |d| d.child(ghostb("improve", "Improve the prompt (⌘⇧I)").when(improving, |d| d.bg(t.sel_soft).text_color(t.tx)).when(draft_empty && !improving, |d| d.opacity(0.5)).child(if improving { "Improving…" } else if fit == Fit::Full { "✨ Improve" } else { "✨" })
+                .on_click(on!(|w, s, _, cx| w.improve(s, cx)))))
             .when(undo.is_some() && !improving, |d| d.child(chipb("undo").child("↶ Original").on_click(on!(|w, s, window, cx| { let u = w.ui(s).and_then(|u| u.undo_text.take()); if let Some(u) = u { w.set_text(s, &u, window, cx); } }))))
-            .when(!s.convo.msgs.is_empty() && fit != Fit::Tiny, |d| d.child(chipb("expand").when(expand, |d| d.bg(t.sel_soft).text_color(t.tx)).child("⇱").on_click(on!(|w, s, _, cx| { if let Some(u) = w.ui(s) { u.expand_all = !u.expand_all; u.ui_ver += 1; } cx.notify(); })))
-                .child(chipb("find").child(icon("search", 13., t.mu)).on_click(on!(|w, s, window, cx| { if w.panes_ui.get(s).is_some_and(|u| u.find.is_some()) { if let Some(u) = w.ui(s) { u.find = None; u.ui_ver += 1; } cx.notify(); } else { w.open_find(s, window, cx); } }))))
-            .child(chipb("mode").flex_shrink(1.).min_w(px(40.)).when(s.mode == "bypassPermissions", |d| d.text_color(t.red)).child(icon("pencil", 13., if s.mode == "bypassPermissions" { t.red } else { t.mu })).child(div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(mode))
+            .when(!s.convo.msgs.is_empty() && fit != Fit::Tiny, |d| d.child(ghostb("expand", "Expand or collapse all tool calls (⌃O)").when(expand, |d| d.bg(t.sel_soft).text_color(t.tx)).child("⇱").on_click(on!(|w, s, _, cx| { if let Some(u) = w.ui(s) { u.expand_all = !u.expand_all; u.ui_ver += 1; } cx.notify(); })))
+                .child(ghostb("find", "Search in this chat (⌘F)").child(icon("search", 13., t.mu)).on_click(on!(|w, s, window, cx| { if w.panes_ui.get(s).is_some_and(|u| u.find.is_some()) { if let Some(u) = w.ui(s) { u.find = None; u.ui_ver += 1; } cx.notify(); } else { w.open_find(s, window, cx); } }))))
+            .child(chipb("mode").flex_shrink(1.).min_w(px(40.)).when_some(mode_col, |d, c| d.text_color(c).bg(c.opacity(0.12))).child(icon("pencil", 13., mode_col.unwrap_or(t.mu))).child(div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(mode))
                 .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(format!("{mode_full} · click to change (⇧Tab)")).build(window, cx)).on_click(on!(|w, s, _, cx| w.toggle_mode(s, cx))))
             .child(chipb("engine").when(cli, |d| d.text_color(t.clay)).child(if cli { "CLI" } else { "Stream" }).on_click(on!(|w, s, _, cx| { let e = if w.sess(s).is_some_and(|x| x.engine.as_deref() == Some("cli")) { "stream" } else { "cli" }; w.set_engine(s, e, cx); })))
-            .when(cli, |d| d.child(chipb("cliscreen").when(s.cli_term.is_some(), |d| d.bg(t.sel_soft)).child(icon("term", 13., t.mu)).on_click(on!(|w, s, _, cx| { let on = w.sess(s).is_some_and(|x| x.cli_term.is_none()); w.show_cli_term(s, on, cx); }))))
+            .when(cli, |d| d.child(ghostb("cliscreen", "The real Claude CLI behind this chat").when(s.cli_term.is_some(), |d| d.bg(t.sel_soft)).child(icon("term", 13., t.mu)).on_click(on!(|w, s, _, cx| { let on = w.sess(s).is_some_and(|x| x.cli_term.is_none()); w.show_cli_term(s, on, cx); }))))
             ;
         let row = left
             .child(chipb("model").child(model).on_click(on!(|w, s, window, cx| w.open_choice("model", s, window, cx))))
@@ -954,7 +973,7 @@ impl Workspace {
                     .when(!s.convo.msgs.is_empty(), |d| d
                         .child(item("more-expand", if expand { "⇱ Collapse tool calls" } else { "⇱ Expand tool calls" }).on_click(close_and!(|w, s, _, cx| { if let Some(u) = w.ui(s) { u.expand_all = !u.expand_all; u.ui_ver += 1; } cx.notify(); })))
                         .child(item("more-find", "Search in this chat").on_click(close_and!(|w, s, window, cx| w.open_find(s, window, cx)))))
-            })).capture_key_down(cx.listener(move |w, e: &gpui_kit::KeyDownEvent, window, cx| { if w.vim_key(&s_v, &e.keystroke, window, cx) { cx.stop_propagation(); } })).flex().flex_col().gap(px(8.)).p(px(10.)).rounded(px(14.)).bg(t.island2).border_1().border_color(if focused { t.clay.opacity(0.5) } else { t.bd2 })
+            })).capture_key_down(cx.listener(move |w, e: &gpui_kit::KeyDownEvent, window, cx| { if w.vim_key(&s_v, &e.keystroke, window, cx) { cx.stop_propagation(); } })).flex().flex_col().gap(px(8.)).p(px(10.)).rounded(px(14.)).bg(t.island2).border_1().border_color(match (mode_col, focused) { (Some(c), true) => c.opacity(0.75), (Some(c), false) => c.opacity(0.4), (None, true) => t.clay.opacity(0.5), (None, false) => t.bd2 })
             .on_action(act_key!(CEnter, "enter")).on_action(act_key!(CNewline, "newline")).on_action(act_key!(CUp, "up")).on_action(act_key!(CDown, "down")).on_action(act_key!(CTab, "tab"))
             .on_action(act_key!(CShiftTab, "shifttab")).on_action(act_key!(CEsc, "esc")).on_action(act_key!(CRight, "right")).on_action(act_key!(CExpand, "expand")).on_action(act_key!(CBg, "bg"))
             .on_action(act_key!(CImprove, "improve")).on_action(act_key!(CChordX, "chordx")).on_action(act_key!(CChordS, "chords"))
@@ -994,7 +1013,7 @@ impl Workspace {
     fn agent_view(&mut self, t: &Theme, s: &Session, m: &Tool, cx: &mut Context<Self>) -> AnyElement {
         let a = m.agent.clone().unwrap(); let sid = s.id.clone(); let all = collect_agents(&s.convo.msgs);
         let s1 = sid.clone(); let s2 = sid.clone();
-        let ctx = RowCtx { sid: sid.clone(), idx: 99999, ws: cx.weak_entity(), live: is_busy(s), expand: false, open: self.panes_ui[&sid].open.clone(), show_thinking: true, chat_size: self.saved.settings.chat_size, ask: None, plan_rev: false, plan_fb: None, hide_raw_tool: false, ask_inputs: vec![], ask_focus: None };
+        let ctx = RowCtx { sid: sid.clone(), idx: 99999, ws: cx.weak_entity(), live: is_busy(s), expand: false, open: self.panes_ui[&sid].open.clone(), show_thinking: true, chat_size: self.saved.settings.chat_size, ask: None, plan_rev: false, plan_fb: None, think_before: 0, hide_raw_tool: false, ask_inputs: vec![], ask_focus: None };
         let kids: Vec<AnyElement> = m.kids.iter().enumerate().filter_map(|(i, k)| rows::kid_row(t, k, &ctx, &format!("av{i}"), cx)).collect();
         div().absolute().occlude().top(px(34.)).left(px(8.)).right(px(8.)).bottom(px(8.)).bg(t.island).border_1().border_color(t.bd).rounded(px(12.)).shadow_lg().flex().flex_col().overflow_hidden()
             .child(div().flex().items_center().px(px(12.)).py(px(8.)).border_b_1().border_color(t.bd)

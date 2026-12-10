@@ -1,4 +1,4 @@
-//! What the reused backend files (src-tauri/src/clieng.rs, tap.rs, publish.rs) expect at the crate root.
+//! What the reused backend files (src-tauri/src/clieng.rs, tap.rs) expect at the crate root.
 pub mod extras {
     pub fn home() -> String { std::env::var("HOME").unwrap_or_default() }
     pub fn full_path() -> String { format!("{}/.cargo/bin:/opt/homebrew/bin:/opt/homebrew/opt/rustup/bin:/usr/local/bin:{}", home(), std::env::var("PATH").unwrap_or_default()) }

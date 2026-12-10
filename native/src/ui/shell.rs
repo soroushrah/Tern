@@ -52,6 +52,14 @@ pub struct Workspace {
     pub focus_later: Option<gpui_kit::Entity<gpui_component::input::TextareaState>>,
     pub terms: Vec<crate::ui::terminal::TermTab>,
     pub active_term: Option<String>,
+    /// The terminal last picked in each project.
+    pub term_last: std::collections::HashMap<String, String>,
+    /// The terminal fills the middle of the window instead of sitting at the bottom.
+    pub term_max: bool,
+    /// The terminal fills the middle by itself this frame (nothing else to show there): no "back to the bottom" button.
+    pub term_auto_full: bool,
+    pub term_rename: Option<(String, gpui_kit::Entity<gpui_component::input::InputState>)>,
+    pub term_rename_sub: Option<gpui_kit::Subscription>,
     pub term_tx: futures::channel::mpsc::UnboundedSender<crate::ui::terminal::TermEv>,
     pub reload_pending: bool,
     pub overlay: Option<crate::ui::overlays::Overlay>,
@@ -173,7 +181,7 @@ impl Workspace {
         let mut w = Workspace { saved, show_claude, show_term: false, center: Center::Editor, toast: None, tree: TreeState::default(), editors: Editors::default(),
             engines: std::sync::Arc::new(crate::core::engine::Engines::default()), tx, chat: Default::default(), panes_ui: Default::default(), mode_gen: Default::default(), window_active: true,
             slash_cache: Default::default(), review: None, review_ui: None, review_nonce: 0, confirm_bypass: false, confirm_bypass_for: None, cli_surfaces: Default::default(), focus_later: None,
-            terms: vec![], active_term: None, term_tx, reload_pending: false, overlay: None, retheme: false, last_shift: 0, resizing: None, lsp: Default::default(), lsp_tx, lsp_status: Default::default(), lsp_diag: Default::default(), keymap: vec![], keymap_source: String::new(), sel_stack: Default::default(), rename_at: None, param_info: None, nav: vec![], nav_idx: 0, tree_focus: cx.focus_handle(), mem_used_pct: 0, mem_polling: false, ask_pop: None, ask_seen: None, term_just_selected: None, upd: Default::default(), choice: None, popup: None, run_info: Default::default() };
+            terms: vec![], active_term: None, term_last: Default::default(), term_max: false, term_auto_full: false, term_rename: None, term_rename_sub: None, term_tx, reload_pending: false, overlay: None, retheme: false, last_shift: 0, resizing: None, lsp: Default::default(), lsp_tx, lsp_status: Default::default(), lsp_diag: Default::default(), keymap: vec![], keymap_source: String::new(), sel_stack: Default::default(), rename_at: None, param_info: None, nav: vec![], nav_idx: 0, tree_focus: cx.focus_handle(), mem_used_pct: 0, mem_polling: false, ask_pop: None, ask_seen: None, term_just_selected: None, upd: Default::default(), choice: None, popup: None, run_info: Default::default() };
         let (km, src) = crate::core::keymap::load(); w.keymap = km; w.keymap_source = src;
         w.lsp.off.store(std::env::var("TERN_NO_ENGINE").is_ok(), std::sync::atomic::Ordering::Relaxed);
         w.refresh_project();
@@ -344,6 +352,7 @@ impl Workspace {
     fn rail(&self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let btn = |id: &'static str, on: bool| div().id(id).size(px(36.)).rounded(px(10.)).flex().items_center().justify_center().when(on, |d| d.bg(t.island2));
         let tree_on = self.saved.show_tree; let rev_on = self.center == Center::Review;
+        let term_on = self.show_term && self.proj_terms().next().is_some();
         let files_btn = self.saved.layout.claude_dock == "side" && self.project().is_some_and(|p| !p.tabs.is_empty());
         let files_on = !(self.show_claude && self.saved.layout.claude_max) && self.center == Center::Editor;
         div().w(px(44.)).mr(px(8.)).flex_none().flex().flex_col().gap(px(4.)).items_center().pt(px(6.))
@@ -352,7 +361,7 @@ impl Workspace {
             .when(files_btn, |d| d.child(btn("rail-files", files_on).child(probe("rail-files")).relative().child(icon("files", 18., if files_on { t.blue } else { t.mu })).on_click(cx.listener(|w, _, _, cx| w.toggle_files(cx)))))
             .child(btn("rail-review", rev_on).child(icon("diff", 18., if rev_on { t.blue } else { t.mu })).on_click(cx.listener(|w, _, _, cx| { w.center = if w.center == Center::Review { Center::Editor } else { Center::Review }; cx.notify(); })))
             .child(btn("rail-claude", self.show_claude).child(claude_mark(20., (!self.show_claude).then_some(t.mu))).on_click(cx.listener(|w, _, _, cx| { w.show_claude = !w.show_claude; cx.notify(); })))
-            .child(btn("rail-term", self.show_term).child(icon("term", 18., if self.show_term { t.blue } else { t.mu })).on_click(cx.listener(|w, _, _, cx| { w.show_term = !w.show_term; cx.notify(); })))
+            .child(btn("rail-term", term_on).child(icon("term", 18., if term_on { t.blue } else { t.mu })).on_click(cx.listener(move |w, _, _, cx| { if term_on { w.show_term = false; } else if w.proj_terms().next().is_none() { w.open_term(cx); } else { w.show_term = true; } cx.notify(); })))
             .child(div().flex_1())
             .child(btn("rail-settings", false).child(icon("gear", 18., t.mu)).on_click(cx.listener(|w, _, window, cx| w.open_overlay("settings", window, cx))))
             .into_any_element()
@@ -506,10 +515,17 @@ impl Render for Workspace {
             Some(p) => {
                 let p = p.clone();
                 let side = self.saved.layout.claude_dock == "side";
-                let max = self.show_claude && self.center == Center::Editor && side && (p.tabs.is_empty() || self.saved.layout.claude_max);
+                // the terminal fills the middle when asked to, or when nothing else would be there (no file open, Claude not
+                // in the middle); otherwise it sits at the bottom
+                // a project without terminals shows none (switching to it does not start a shell by itself)
+                let show_term = self.show_term && self.proj_terms().next().is_some();
+                let empty_mid = p.tabs.is_empty() && !(self.show_claude && side);
+                let term_full = show_term && self.center == Center::Editor && (self.term_max || empty_mid);
+                self.term_auto_full = term_full && !self.term_max;
+                let max = !term_full && self.show_claude && self.center == Center::Editor && side && (p.tabs.is_empty() || self.saved.layout.claude_max);
                 let claude = if self.show_claude { Some(self.claude_panel(&t, window, cx)) } else { None };
-                let center_el = if self.center == Center::Review { self.review_view(&t, window, cx) } else { self.editor_area(&t, &p, cx) };
-                let term = if self.show_term { Some(self.terminal_panel(&t, window, cx)) } else { None };
+                let mut term = if show_term { Some(self.terminal_panel(&t, window, cx)) } else { None };
+                let center_el = if term_full { term.take().unwrap() } else if self.center == Center::Review { self.review_view(&t, window, cx) } else { self.editor_area(&t, &p, cx) };
                 let claude_w = self.saved.layout.claude; let claude_h = self.saved.layout.claude_h; let term_h = self.saved.layout.term;
                 let mut col = div().flex_1().flex().flex_col().min_w_0().min_h_0();
                 let (claude_side, claude_bottom) = match claude { Some(c) if side => (Some(c), None), Some(c) => (None, Some(c)), None => (None, None) };
@@ -580,7 +596,7 @@ impl Render for Workspace {
             .on_modifiers_changed(cx.listener(|w, e: &gpui_kit::ModifiersChangedEvent, window, cx| { // ⇧⇧ = Search Everywhere, like JetBrains
                 let m = &e.modifiers; if m.shift && !m.control && !m.alt && !m.platform { let now = crate::core::claude::now_ms(); if now - w.last_shift < 350 { w.last_shift = 0; w.open_overlay("search", window, cx); } else { w.last_shift = now; } } }))
             .on_action(cx.listener(|w, _: &crate::ui::overlays::ChatFind, window, cx| { if let Some(s) = w.project().and_then(|p| p.active_session.clone()) { w.open_find(&s, window, cx); } }))
-            .on_action(cx.listener(|w, _: &crate::ui::overlays::CloseOverlay, _, cx| { if w.chat.sess_menu.take().is_some() { cx.notify(); } else if let Some(s) = w.chat.sess_rename.as_ref().map(|x| x.0.clone()) { w.finish_rename(&s, None, cx); } else if w.popup.is_some() { w.popup = None; cx.notify(); } else if w.overlay.is_some() { w.overlay = None; cx.notify(); } else if w.ask_pop.take().is_some() || w.param_info.take().is_some() { cx.notify(); } else { cx.propagate(); } }))
+            .on_action(cx.listener(|w, _: &crate::ui::overlays::CloseOverlay, _, cx| { if w.chat.sess_menu.take().is_some() { cx.notify(); } else if let Some(s) = w.term_rename.as_ref().map(|x| x.0.clone()) { w.finish_term_rename(&s, None, cx); } else if let Some(s) = w.chat.sess_rename.as_ref().map(|x| x.0.clone()) { w.finish_rename(&s, None, cx); } else if w.popup.is_some() { w.popup = None; cx.notify(); } else if w.overlay.is_some() { w.overlay = None; cx.notify(); } else if w.ask_pop.take().is_some() || w.param_info.take().is_some() { cx.notify(); } else { cx.propagate(); } }))
             .child(self.title_bar(&t, cx))
             .child(body)
             .child(self.status(&t, cx))

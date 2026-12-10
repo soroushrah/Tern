@@ -43,6 +43,32 @@ fn ask(claude: &str, subtypes: &[String]) -> Result<BTreeMap<String, Result<Valu
     Ok(got)
 }
 
+/// Whether Claude Code in stream mode, started as the stream engine starts it, loads its Artifact tools. MCP servers
+/// connect in the background, so it asks every few seconds for up to 90 s.
+fn stream_has_artifacts(claude: &str) -> Result<bool, String> {
+    let cwd = std::env::temp_dir().join(format!("tern-cli-check-art-{}", std::process::id()));
+    std::fs::create_dir_all(&cwd).map_err(|e| e.to_string())?;
+    let mut child = Command::new(claude).args(["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose"])
+        .current_dir(&cwd).env("PATH", crate::backend::extras::full_path()).envs(crate::core::engine::STREAM_ENV)
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|e| format!("cannot start {claude}: {e}"))?;
+    let mut stdin = child.stdin.take().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let out = child.stdout.take().unwrap();
+    std::thread::spawn(move || { for l in BufReader::new(out).lines().map_while(Result::ok) { if tx.send(l).is_err() { break } } });
+    let end = Instant::now() + Duration::from_secs(90); let mut n = 0; let mut found = false;
+    let _ = writeln!(stdin, "{}", json!({"type": "control_request", "request_id": "init", "request": {"subtype": "initialize"}}));
+    while !found && Instant::now() < end {
+        n += 1; let _ = writeln!(stdin, "{}", json!({"type": "control_request", "request_id": format!("m{n}"), "request": {"subtype": "mcp_status"}})); let _ = stdin.flush();
+        let ask_end = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < ask_end { let Ok(l) = rx.recv_timeout(Duration::from_millis(300)) else { continue };
+            let Ok(v) = serde_json::from_str::<Value>(&l) else { continue };
+            if v["type"] == "control_response" && v["response"]["response"]["mcpServers"].as_array().is_some_and(|a| a.iter().any(|s| s["name"] == "claude-artifacts" && s["status"] == "connected")) { found = true; break }
+        }
+    }
+    drop(stdin); let _ = child.kill(); let _ = child.wait(); let _ = std::fs::remove_dir_all(&cwd);
+    Ok(found)
+}
+
 /// What gets recorded: only the parts a screen reads (its `fields`), with every text replaced by "text" and lists cut
 /// to two items. Numbers and the shape stay, so a changed format still fails the tests; nothing personal is kept.
 pub fn shape(v: &Value, paths: &[String]) -> Value {
@@ -126,6 +152,13 @@ pub fn main(update: bool) -> i32 {
             }
         }
         Err(e) => problems.push(format!("Claude Code did not answer initialize: {e}")),
+    }
+
+    // the stream engine's Artifacts: an undocumented switch (engine::STREAM_ENV), so it is checked here after every update
+    match stream_has_artifacts(&claude) {
+        Ok(true) => println!("Artifacts in the stream engine: ✓ claude-artifacts loads with {:?}", crate::core::engine::STREAM_ENV),
+        Ok(false) => problems.push(format!("the stream engine no longer gets Claude Code's Artifact tools with {:?}  → find the new switch (compare with the VS Code extension's launch) or tell users to use the CLI engine for Artifacts", crate::core::engine::STREAM_ENV)),
+        Err(e) => problems.push(format!("could not check Artifacts in the stream engine: {e}")),
     }
 
     // 2. the data behind Tern's screens, recorded for the tests
