@@ -127,12 +127,13 @@ impl Workspace {
             }
         }).detach();
         // save the state when it changed (once a second at most); end idle Claude processes
+        let file = store::state_path();
         cx.spawn(async move |w, cx| {
             let mut n = 0u64;
             loop {
                 cx.background_executor().timer(std::time::Duration::from_secs(1)).await; n += 1;
                 let Ok(snapshot) = w.update(cx, |w, _| { if n % 30 == 0 { w.reap_idle(); } if w.chat.dirty { w.chat.dirty = false; Some(crate::ui::chat::logic::slim_saved(&w.saved)) } else { None } }) else { break };
-                if let Some(s) = snapshot { cx.background_executor().spawn(async move { store::save(&s) }).await; }
+                if let Some(s) = snapshot { let f = file.clone(); cx.background_executor().spawn(async move { store::save_to(&f, &s) }).await; }
             }
         }).detach();
         // developer aid: TERN_OPEN_SCREEN=usage opens that chat screen in the active session (screenshots, checks)

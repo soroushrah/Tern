@@ -74,6 +74,10 @@ pub struct Live {
     pub test_sent: Vec<String>,
     /// Why the CLI behind a chat could not be started, shown on its screen.
     pub cli_start_err: HashMap<String, String>,
+    /// Where each running Claude process's part of the conversation starts (to find background work it started).
+    pub proc_from: HashMap<String, usize>,
+    /// Sessions whose restart waits for your OK because Claude may still have background work running.
+    pub restart_wait: HashSet<String>,
     /// right-click menu of a session tab: which session, where
     pub sess_menu: Option<(String, gpui_kit::Point<gpui_kit::Pixels>)>,
     /// a session tab being renamed in place
@@ -241,6 +245,7 @@ impl Workspace {
         let cli = o.engine_cli;
         self.engines.start(sid, o, self.tx.clone())?;
         self.chat.live.insert(sid.to_string());
+        let n = self.sess(sid).map(|s| s.convo.msgs.len()).unwrap_or(0); self.chat.proc_from.insert(sid.to_string(), n);
         if cli { self.chat.cli_ready.remove(sid); } else { self.chat.cli_ready.insert(sid.to_string()); }
         if let Some(s) = self.sess_mut(sid) { s.fork = false; s.convo.last_total = 0.0; s.restart = false; }
         Ok(())
@@ -328,6 +333,9 @@ impl Workspace {
             cx.background_executor().timer(std::time::Duration::from_millis(3000)).await;
             let _ = w.update(cx, |w, cx| {
                 let still = w.sess(&sid).is_some_and(is_busy) && *w.chat.turn_gen.get(&sid).unwrap_or(&0) == generation;
+                // the CLI is never ended here (Esc in the CLI does not end it either, and its background work would die):
+                // ask it once more to stop
+                if still && cli { let _ = w.engines.write(&sid, &control(json!({ "subtype": "interrupt" })).to_string()); return }
                 if still {
                     w.kill(&sid);
                     if let Some(s) = w.sess_mut(&sid) { let lt = s.convo.last_total; session::reduce(&mut s.convo, Ev::Result { error: false, interrupted: true, text: String::new(), cost: lt, ms: 0, turns: 0, usage: Usage::default(), windows: HashMap::new(), denials: vec![], model: None }, claude::now_ms()); s.convo.last_total = 0.0; }
@@ -372,6 +380,12 @@ impl Workspace {
     pub fn set_mode(&mut self, sid: &str, mode: &str, cx: &mut Context<Self>) {
         let Some(s) = self.sess(sid) else { return };
         let cli = s.engine.as_deref() == Some("cli"); let live = self.chat.live.contains(sid);
+        if cli && live && !is_busy(s) && self.bg_work(sid) { // switching means a restart, which waits for your OK
+            let cur = s.mode.clone();
+            if let Some(s) = self.sess_mut(sid) { s.pending_mode = (mode != cur).then(|| mode.to_string()); s.restart = mode != cur; }
+            if mode != cur { self.chat.restart_wait.insert(sid.to_string()); }
+            cx.notify(); return;
+        }
         if cli && live && is_busy(s) { // the CLI keeps its mode until the turn ends; the chip shows both
             let cur = s.mode.clone();
             if let Some(s) = self.sess_mut(sid) { s.pending_mode = (mode != cur).then(|| mode.to_string()); s.restart = mode != cur; }
@@ -395,6 +409,7 @@ impl Workspace {
     pub fn set_engine(&mut self, sid: &str, engine: &str, cx: &mut Context<Self>) {
         let Some(s) = self.sess(sid) else { return };
         if is_busy(s) { self.flash("Wait until Claude has finished, then switch", cx); return }
+        if self.bg_work(sid) { self.flash("Claude still has background work running; switch when it is done", cx); return }
         if let Some(s) = self.sess_mut(sid) { s.engine = (engine == "cli").then(|| "cli".to_string()); s.cli_term = None; }
         self.kill(sid);
         self.flash(if engine == "cli" { "CLI engine: the real interactive claude runs behind this chat" } else { "Stream engine (claude -p)" }, cx);
@@ -418,13 +433,34 @@ impl Workspace {
     pub fn set_effort(&mut self, sid: &str, effort: &str, cx: &mut Context<Self>) {
         let live = self.chat.live.contains(sid); let busy = self.sess(sid).is_some_and(is_busy);
         if let Some(s) = self.sess_mut(sid) { s.effort = Some(effort.to_string()).filter(|e| !e.is_empty()); s.restart = live; }
-        if live && !busy { self.kill(sid); if let Some(s) = self.sess_mut(sid) { s.restart = false; } }
+        if live && !busy { if self.bg_work(sid) { self.chat.restart_wait.insert(sid.to_string()); cx.notify(); return } self.kill(sid); if let Some(s) = self.sess_mut(sid) { s.restart = false; } }
         else if live { self.flash("Effort applies from the next message", cx); }
     }
-    /// Stop the process and start it again with the same conversation (--resume): tools, MCP servers, plugins, settings reload.
+    /// Start Claude again with the same conversation (--resume): tools, MCP servers, plugins, settings reload. When it
+    /// may still have background work running (a shell, an agent), it waits for your OK instead, as the work would stop.
     pub fn restart_session(&mut self, sid: &str, cx: &mut Context<Self>) {
+        if self.chat.live.contains(sid) && self.bg_work(sid) {
+            if let Some(s) = self.sess_mut(sid) { s.restart = true; }
+            self.chat.restart_wait.insert(sid.to_string()); cx.notify(); return
+        }
+        self.restart_now(sid, cx);
+    }
+    /// Background work the running Claude may still be doing: a shell or agent it started in the background, a task it
+    /// reports, or an agent still working. (Counted from when the process started; a finished one may still count,
+    /// which only means you are asked first.)
+    pub fn bg_work(&self, sid: &str) -> bool {
+        let Some(s) = self.sess(sid) else { return false };
+        if !self.chat.live.contains(sid) { return false }
+        if !s.convo.tasks.is_empty() { return true }
+        fn bg(m: &Msg) -> bool { match m { Msg::Tool(t) => t.input.as_ref().is_some_and(|i| i["run_in_background"].as_bool() == Some(true)) || t.agent.as_ref().is_some_and(|a| a.background || a.status == claude::AgentStatus::Running) || t.kids.iter().any(bg), _ => false } }
+        let from = self.chat.proc_from.get(sid).copied().unwrap_or(0).min(s.convo.msgs.len());
+        s.convo.msgs[from..].iter().any(bg)
+    }
+    /// Restart now, even if background work stops with it (you said so).
+    pub fn restart_now(&mut self, sid: &str, cx: &mut Context<Self>) {
+        self.chat.restart_wait.remove(sid);
         self.kill(sid);
-        if let Some(s) = self.sess_mut(sid) { s.restart = false; s.convo.status = Status::Idle; }
+        if let Some(s) = self.sess_mut(sid) { s.restart = false; s.convo.status = Status::Idle; if let Some(m) = s.pending_mode.take() { s.mode = m; } }
         let sid = sid.to_string();
         cx.spawn(async move |w, cx| {
             cx.background_executor().timer(std::time::Duration::from_millis(400)).await;
@@ -687,8 +723,8 @@ impl Workspace {
         if s.wt.is_none() { self.reload_clean(cx); self.refresh_git(); }
         if !self.window_active { files::notify(if failed { "Claude hit an error" } else { "Claude finished" }, &p.name); }
         if s.restart {
-            self.kill(sid);
-            if let Some(x) = self.sess_mut(sid) { x.restart = false; if let Some(m) = x.pending_mode.take() { x.mode = m; } }
+            if self.bg_work(sid) { self.chat.restart_wait.insert(sid.to_string()); }
+            else { self.kill(sid); if let Some(x) = self.sess_mut(sid) { x.restart = false; if let Some(m) = x.pending_mode.take() { x.mode = m; } } }
         }
         if let Some(next) = s.queue.first().cloned() {
             if let Some(x) = self.sess_mut(sid) { x.queue.remove(0); }
@@ -718,7 +754,7 @@ impl Workspace {
             let _ = w.update(cx, |w, cx| { if let Some(s) = w.sess_mut(&sid) { if !sug.is_empty() && s.convo.turns == turn && s.convo.suggestion.is_none() && s.convo.status == Status::Done { s.convo.suggestion = Some(sug); } } cx.notify(); });
         }).detach();
     }
-    /// Idle Claude processes are ended after a few minutes; the conversation resumes on the next message.
+    /// Hidden helper processes and idle language servers are ended after a while.
     pub fn reap_idle(&mut self) {
         // projects nobody touched for a while give back their language servers (reopened on the next file)
         let now_s = claude::now_ms() / 1000;
@@ -727,9 +763,7 @@ impl Workspace {
         for r in idle { self.lsp.stop_root(Some(&r)); }
         let warm = self.saved.settings.keep_warm_min.max(1) * 60_000; let now = claude::now_ms();
         for h in self.chat.helpers.clone() { if now - self.chat.touched_at.get(&h).copied().unwrap_or(0) > warm { self.chat.helpers.remove(&h); self.engines.stop(&h); } }
-        for sid in self.chat.live.clone() {
-            if self.sess(&sid).is_none_or(is_busy) { continue }
-            if now - self.chat.touched_at.get(&sid).copied().unwrap_or(0) > warm { self.kill(&sid); }
-        }
+        // Claude itself is never stopped for being idle: a shell or agent it runs in the background would die with it
+        // ("Background shell command didn't finish before the previous session ended"), which the CLI never does
     }
 }

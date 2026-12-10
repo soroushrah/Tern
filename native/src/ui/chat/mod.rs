@@ -862,6 +862,15 @@ impl Workspace {
                 .when(open, |d| d.children(todos.iter().map(|td| div().flex().gap(px(7.)).py(px(1.)).text_color(match td.status.as_str() { "in_progress" => t.tx, "completed" => t.fa, _ => t.mu }).when(td.status == "completed", |d| d.line_through())
                     .child(div().w(px(12.)).flex().justify_center().child(match td.status.as_str() { "completed" => "✓", "in_progress" => "›", _ => "○" })).child(td.content.clone())))).into_any_element()));
         }
+        if self.chat.restart_wait.contains(&sid) {
+            let (s1, s2) = (sid.clone(), sid.clone());
+            let what = match &s.pending_mode { Some(m) => format!("Switching to {} needs Claude to restart.", mode_label(m)), None => "This change needs Claude to restart.".to_string() };
+            d = d.child(wrap(div().flex().items_center().gap(px(10.)).px(px(12.)).py(px(8.)).rounded(px(12.)).bg(t.island2).border_1().border_color(t.amber).child(probe(format!("rwait-{sid}"))).relative()
+                .child(icon("term", 15., t.amber))
+                .child(div().flex_1().min_w_0().flex().flex_col().child(div().font_weight(FontWeight::MEDIUM).child(what)).child(div().text_size(px(12.5)).text_color(t.mu).child("Claude started work in the background (a shell or an agent) that would stop. Restart when it is done.")))
+                .child(chip(t).id("rwait-later").child(probe("rwait-later".to_string())).relative().child("Later").on_click(cx.listener(move |w, _, _, cx| { w.chat.restart_wait.remove(&s1); cx.notify(); })))
+                .child(primary(t).id("rwait-now").child(probe("rwait-now".to_string())).relative().child("Restart now").on_click(cx.listener(move |w, _, _, cx| w.restart_now(&s2, cx)))).into_any_element()));
+        }
         if !s.queue.is_empty() {
             d = d.child(wrap(div().flex().gap(px(6.)).flex_wrap().children(s.queue.iter().enumerate().map(|(i, q)| { let s1 = sid.clone();
                 div().flex().items_center().gap(px(6.)).pl(px(10.)).pr(px(4.)).py(px(2.)).rounded(px(999.)).bg(t.chip).border_1().border_color(t.bd).text_size(px(12.5)).text_color(t.mu).child(q.chars().take(40).collect::<String>())
