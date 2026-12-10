@@ -1272,3 +1272,52 @@ fn opening_the_cli_screen_starts_the_cli(cx: &mut TestAppContext) {
     let err = cx.read(|cx| ws.read(cx).chat.cli_start_err.get("s").cloned());
     assert_eq!(err.as_deref(), Some("Claude is off (UI test)"), "showing the CLI screen tried to start the CLI");
 }
+
+/// Claude is never stopped behind your back: not for being idle, not by Stop, and a restart that a change needs
+/// (mode, model, effort, ↻) waits for your OK while it may have background work running (a shell or an agent it
+/// started in the background would die with it).
+#[gpui_kit::test]
+fn claude_is_never_stopped_while_it_has_background_work(cx: &mut TestAppContext) {
+    let bash = json!({"kind":"tool","id":"b1","name":"Bash","summary":"sync","state":"done","input":{"command":"juris-compose sync","run_in_background":true},"result":"Command running in background with ID: x"});
+    let (h, ws) = open(cx, state(json!([{"kind":"user","text":"sync it"}, bash]), json!({"engine": "cli", "mode": "acceptEdits"})));
+    frame(cx, h);
+    let live = |cx: &mut TestAppContext| cx.read(|cx| ws.read(cx).chat.live.contains("s"));
+    // a running Claude (the tests have none: pretend), started before the conversation's background shell
+    cx.update(|cx| ws.update(cx, |w, _| { w.chat.live.insert("s".into()); w.chat.proc_from.insert("s".into(), 0); }));
+    assert!(cx.read(|cx| ws.read(cx).bg_work("s")), "the background shell counts");
+    // idle for an hour: still running
+    cx.update(|cx| ws.update(cx, |w, _| { w.chat.touched_at.insert("s".into(), 0); w.reap_idle(); }));
+    assert!(live(cx), "never stopped for being idle");
+    // Stop while it works: interrupted, not ended
+    cx.update(|cx| ws.update(cx, |w, cx| { w.sess_mut("s").unwrap().convo.status = crate::core::session::Status::Working; w.stop("s", cx); }));
+    cx.executor().advance_clock(std::time::Duration::from_secs(4)); cx.run_until_parked();
+    assert!(live(cx), "Stop never ends the CLI");
+    cx.update(|cx| ws.update(cx, |w, _| w.sess_mut("s").unwrap().convo.status = crate::core::session::Status::Done));
+    // a mode switch needs a restart: it waits and says why
+    cx.update(|cx| ws.update(cx, |w, cx| w.set_mode("s", "plan", cx)));
+    cx.executor().advance_clock(std::time::Duration::from_secs(2)); cx.run_until_parked(); frame(cx, h);
+    assert!(live(cx), "not restarted");
+    assert_eq!(cx.read(|cx| ws.read(cx).sess("s").unwrap().pending_mode.clone()).as_deref(), Some("plan"), "the switch waits");
+    assert_eq!(cx.read(|cx| ws.read(cx).sess("s").unwrap().mode.clone()), "acceptEdits", "the mode shown is still the one Claude runs in");
+    // ↻ too
+    cx.update(|cx| ws.update(cx, |w, cx| w.restart_session("s", cx))); assert!(live(cx), "↻ waits as well");
+    // "Later" hides the question; "Restart now" restarts and applies the mode
+    click(cx, h, "rwait-later");
+    assert!(!cx.read(|cx| ws.read(cx).chat.restart_wait.contains("s")));
+    cx.update(|cx| ws.update(cx, |w, cx| w.set_mode("s", "plan", cx))); frame(cx, h);
+    click(cx, h, "rwait-now");
+    assert!(!live(cx), "restarted when you said so");
+    assert_eq!(cx.read(|cx| ws.read(cx).sess("s").unwrap().mode.clone()), "plan");
+}
+
+/// Without background work a mode switch restarts the CLI right away, as before.
+#[gpui_kit::test]
+fn a_mode_switch_without_background_work_restarts_at_once(cx: &mut TestAppContext) {
+    let (h, ws) = open(cx, state(json!([{"kind":"user","text":"hi"}]), json!({"engine": "cli", "mode": "acceptEdits"})));
+    frame(cx, h);
+    cx.update(|cx| ws.update(cx, |w, _| { w.chat.live.insert("s".into()); w.chat.proc_from.insert("s".into(), 0); }));
+    cx.update(|cx| ws.update(cx, |w, cx| w.set_mode("s", "plan", cx)));
+    cx.executor().advance_clock(std::time::Duration::from_secs(2)); cx.run_until_parked();
+    assert!(!cx.read(|cx| ws.read(cx).chat.live.contains("s")), "restarted");
+    assert!(cx.read(|cx| ws.read(cx).chat.restart_wait.is_empty()));
+}

@@ -132,7 +132,10 @@ impl Workspace {
         let (title, body, actions): (String, Vec<AnyElement>, Vec<AnyElement>) = match &self.upd.st {
             St::Available(l) => {
                 let busy = self.any_claude_busy();
-                (format!("Tern {} is available", l.version), notes(t, l),
+                let bg = self.chat.live.iter().filter(|sid| self.bg_work(sid)).count();
+                let mut body = notes(t, l);
+                if bg > 0 { body.push(line(t, &format!("Claude has background work running in {bg} session{}; it stops when Tern restarts. Update when it is done.", if bg == 1 { "" } else { "s" }))); }
+                (format!("Tern {} is available", l.version), body,
                  vec![later.into_any_element(), btn("upd-now", if busy > 0 { "Update when Claude finishes" } else { "Restart & update" }, true).on_click(cx.listener(|w, _, _, cx| w.update_now(cx))).into_any_element()])
             }
             St::Waiting(l) => (format!("Tern {} is ready to install", l.version), vec![line(t, "Waiting for Claude to finish its turn — then Tern restarts by itself. Your sessions stay.")],

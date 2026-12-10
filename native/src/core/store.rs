@@ -96,8 +96,10 @@ pub fn load() -> Saved {
     }
     let s = super::import::from_web().unwrap_or_default(); save(&s); s
 }
-pub fn save(s: &Saved) {
-    let p = state_path(); let _ = std::fs::create_dir_all(p.parent().unwrap());
+pub fn save(s: &Saved) { save_to(&state_path(), s) }
+/// Save to the file the app opened (a test's file stays its own even when another test points TERN_NATIVE_STATE elsewhere).
+pub fn save_to(p: &std::path::Path, s: &Saved) {
+    let p = p.to_path_buf(); let _ = std::fs::create_dir_all(p.parent().unwrap());
     if let Ok(t) = serde_json::to_string(s) { let tmp = p.with_extension("tmp"); if std::fs::write(&tmp, t).is_ok() { let _ = std::fs::rename(tmp, p); } }
 }
 pub fn uid() -> String { let n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0); format!("{:08x}", (n as u64).wrapping_mul(0x9E3779B97F4A7C15) >> 32) }
