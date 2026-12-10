@@ -1404,3 +1404,69 @@ fn new_sessions_follow_the_engine_setting(cx: &mut TestAppContext) {
     cx.update(|cx| ws.update(cx, |w, cx| { w.saved.settings.claude_engine = Some("cli".into()); w.new_session(cx); }));
     assert_eq!(newest(cx).as_deref(), Some("cli"), "CLI chosen: CLI");
 }
+
+/// Switching a session between Stream and CLI keeps its model, effort, mode, extra folders and conversation.
+#[gpui_kit::test]
+fn switching_the_engine_keeps_the_sessions_settings(cx: &mut TestAppContext) {
+    let (h, ws) = open(cx, state(json!([{"kind":"user","text":"hi"}]), json!({"engine": "cli", "mode": "plan", "modelPref": "opus", "effort": "high", "addDirs": ["/x"]})));
+    frame(cx, h);
+    let snap = |cx: &mut TestAppContext| cx.read(|cx| { let s = ws.read(cx).sess("s").unwrap(); (s.mode.clone(), s.model_pref.clone(), s.effort.clone(), s.add_dirs.clone(), s.convo.msgs.len()) });
+    let before = snap(cx);
+    cx.update(|cx| ws.update(cx, |w, cx| w.set_engine("s", "stream", cx)));
+    assert_eq!(cx.read(|cx| ws.read(cx).sess("s").unwrap().engine.clone()), None, "now Stream");
+    assert_eq!(snap(cx), before, "same settings on Stream");
+    cx.update(|cx| ws.update(cx, |w, cx| w.set_engine("s", "cli", cx)));
+    assert_eq!(snap(cx), before, "and back on CLI");
+}
+
+/// A finished agent is listed above the message box until your next message (as the CLI lists only what is new), then
+/// only in the conversation.
+#[gpui_kit::test]
+fn finished_agents_leave_the_list_after_your_next_message(cx: &mut TestAppContext) {
+    let agent = json!({"kind":"tool","id":"ta","name":"Agent","summary":"count lines","state":"done","input":{"description":"Count lines","prompt":"x"},
+        "agent":{"description":"Count lines","type":"general-purpose","status":"running","tokens":0,"tools":0,"ms":0,"background":true}});
+    let (h, ws) = open(cx, state(json!([{"kind":"user","text":"go"}, agent]), json!({})));
+    frame(cx, h);
+    assert!(probe_at("ag-ta").is_some(), "working: listed");
+    cx.update(|cx| ws.update(cx, |w, cx| { let s = w.sess_mut("s").unwrap();
+        for e in crate::core::claude::parse(r#"{"type":"system","subtype":"task_notification","tool_use_id":"ta","task_id":"a1","status":"completed"}"#, "/p") { crate::core::session::reduce(&mut s.convo, e, 1); }
+        s.convo.status = crate::core::session::Status::Done; cx.notify(); }));
+    crate::ui::kit::PROBES.with(|p| p.borrow_mut().clear()); frame(cx, h);
+    assert!(probe_at("ag-fin").is_some(), "just finished: still offered");
+    cx.update(|cx| ws.update(cx, |w, cx| w.send("thanks".into(), Some("s".into()), vec![], cx)));
+    crate::ui::kit::PROBES.with(|p| p.borrow_mut().clear()); frame(cx, h); frame(cx, h);
+    assert!(probe_at("ag-fin").is_none() && probe_at("ag-ta").is_none(), "after your next message: gone from the list");
+}
+
+/// A message sent while Claude works goes to Claude at once and shows as queued (Claude reads it at its next step, not
+/// after the whole turn); ↑ in the empty box takes it back to edit; when Claude takes it in, it moves into the conversation.
+#[gpui_kit::test]
+fn a_message_sent_while_claude_works_is_queued_and_can_be_taken_back(cx: &mut TestAppContext) {
+    let (h, ws) = open(cx, state(json!([{"kind":"user","text":"long job"}]), json!({"status": "working"})));
+    frame(cx, h);
+    cx.update(|cx| ws.update(cx, |w, cx| { w.chat.test_sent.clear(); w.send("and also this".into(), Some("s".into()), vec![], cx); }));
+    frame(cx, h);
+    let first: Vec<serde_json::Value> = sent(cx, &ws);
+    let uuid = first.iter().find(|v| v["type"] == "user").and_then(|v| v["uuid"].as_str()).expect("sent to Claude at once, with an id").to_string();
+    assert_eq!(cx.read(|cx| ws.read(cx).sess("s").unwrap().convo.queued.len()), 1);
+    assert!(probe_at("queued-0").is_some(), "shown as queued");
+    // ↑ in the empty box: Tern asks Claude Code to withdraw it
+    focus_box(cx, h, &ws); press(cx, h, "up");
+    assert!(sent(cx, &ws).iter().any(|v| v["request"]["subtype"] == "cancel_async_message" && v["request"]["message_uuid"] == uuid.as_str()), "withdrawn by its id");
+    // Claude Code says it was withdrawn: back in the box, out of the queue
+    cx.update(|cx| ws.update(cx, |w, cx| w.taken_back("s", &uuid, true, true, cx)));
+    cx.run_until_parked(); frame(cx, h);
+    assert!(cx.read(|cx| ws.read(cx).sess("s").unwrap().convo.queued.is_empty()));
+    assert_eq!(draft(cx, &ws), "and also this", "back in the box to edit");
+    // another one that Claude takes in: it moves into the conversation, after what came before
+    cx.update(|cx| ws.update(cx, |w, cx| { w.chat.test_sent.clear(); w.send("second thought".into(), Some("s".into()), vec![], cx); }));
+    let u2 = sent(cx, &ws).iter().find(|v| v["type"] == "user").and_then(|v| v["uuid"].as_str()).unwrap().to_string();
+    cx.update(|cx| ws.update(cx, |w, cx| { let s = w.sess_mut("s").unwrap();
+        for e in crate::core::claude::parse(&json!({"type":"user","isReplay":true,"uuid":u2,"parent_tool_use_id":null,"message":{"role":"user","content":[{"type":"text","text":"second thought"}]}}).to_string(), "/p") { crate::core::session::reduce(&mut s.convo, e, 1); } cx.notify(); }));
+    let (q, last) = cx.read(|cx| { let s = ws.read(cx).sess("s").unwrap(); (s.convo.queued.len(), s.convo.msgs.last().cloned()) });
+    assert_eq!(q, 0);
+    assert!(matches!(last, Some(crate::core::claude::Msg::User { text, .. }) if text == "second thought"), "in the conversation where Claude took it in");
+    // Claude Code says it had already read one: it stays, and you are told
+    cx.update(|cx| ws.update(cx, |w, cx| { w.sess_mut("s").unwrap().convo.queued.push(crate::core::session::Queued { text: "late".into(), images: vec![], uuid: "u3".into() }); w.taken_back("s", "u3", false, true, cx); }));
+    assert_eq!(cx.read(|cx| ws.read(cx).sess("s").unwrap().convo.queued.len()), 1, "kept: Claude has it");
+}

@@ -20,8 +20,9 @@ pub struct StartOpts { pub cwd: String, pub resume: Option<String>, pub mode: St
 pub const STREAM_ENV: [(&str, &str); 1] = [("CLAUDE_CODE_ARTIFACT", "1")];
 
 pub fn live_args(o: &StartOpts) -> Vec<String> {
-    let mut a: Vec<String> = ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--forward-subagent-text", "--permission-prompt-tool", "stdio", "--permission-mode"].iter().map(|s| s.to_string()).collect();
-    a.push(o.mode.clone());
+    let mut a: Vec<String> = ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--replay-user-messages", "--forward-subagent-text", "--permission-prompt-tool", "stdio", "--permission-mode"].iter().map(|s| s.to_string()).collect();
+    // "ask every time" is "manual" in Claude Code's list (as the CLI engine sends it); "default" is an old, unlisted name
+    a.push(if o.mode == "default" || o.mode.is_empty() { "manual".into() } else { o.mode.clone() });
     if o.mode == "bypassPermissions" { a.truncate(a.len() - 2); a.push("--dangerously-skip-permissions".into()); } else { a.push("--allow-dangerously-skip-permissions".into()); }
     if let Some(r) = o.resume.as_ref().filter(|r| !r.is_empty()) { a.extend(["--resume".into(), r.clone()]); if o.fork { a.push("--fork-session".into()); } }
     if let Some(m) = o.model.as_ref().filter(|m| !m.is_empty()) { a.extend(["--model".into(), m.clone()]); }
@@ -103,6 +104,18 @@ mod tests {
         let a = live_args(&o);
         assert!(!a.iter().any(|x| x == "--mcp-config" || x == "--append-system-prompt"), "no tool or instructions of Tern's own: {a:?}");
         assert!(STREAM_ENV.contains(&("CLAUDE_CODE_ARTIFACT", "1")));
+    }
+    /// Both engines start Claude with the session's own model, effort, mode, folders and conversation.
+    #[test]
+    fn both_engines_get_the_same_session_settings() {
+        let o = StartOpts { cwd: "/p".into(), resume: Some("conv1".into()), mode: "default".into(), model: Some("opus".into()), effort: Some("high".into()), add_dirs: vec!["/x".into()], ..Default::default() };
+        let a = live_args(&o).join(" ");
+        for want in ["--resume conv1", "--model opus", "--effort high", "--permission-mode manual", "--add-dir /x"] { assert!(a.contains(want), "stream: {want} in {a}"); }
+        let s = crate::clieng::Sess { resume: o.resume.clone(), fork: false, new_id: "n".into(), mode: o.mode.clone(), model: o.model.clone(), effort: o.effort.clone(), add_dirs: o.add_dirs.clone(), tap: false };
+        let c = crate::clieng::cli_command("/bin/claude", "{}", &s);
+        for want in ["--resume 'conv1'", "--model 'opus'", "--effort 'high'", "--permission-mode 'manual'", "--add-dir '/x'"] { assert!(c.contains(want), "CLI: {want} in {c}"); }
+        let p = live_args(&StartOpts { mode: "plan".into(), ..Default::default() }).join(" ");
+        assert!(p.contains("--permission-mode plan"));
     }
 
     /// The stream engine, started as Tern starts it, gets Claude Code's Artifact tools. Uses one tiny Haiku message

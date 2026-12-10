@@ -19,6 +19,8 @@ pub struct AgentInfo {
     pub tokens: u64, pub tools: u64, pub ms: u64,
     #[serde(skip_serializing_if = "Option::is_none")] pub last: Option<String>,
     #[serde(default)] pub background: bool,
+    /// How many messages the conversation had when it finished (an agent shown as just finished until your next message)
+    #[serde(skip)] pub done_at: Option<usize>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -123,6 +125,10 @@ pub enum Ev {
     Tasks { tasks: Vec<BgTask> },
     Blocks { blocks: Vec<Msg>, parent: Option<String>, ctx: Option<u64>, touched: Vec<String>, streamed: bool },
     Results { items: Vec<(String, String, bool)>, parent: Option<String> },
+    /// Claude took in a message you sent (its echo, `--replay-user-messages`): a queued one goes into the conversation here.
+    Taken { text: String, uuid: Option<String> },
+    /// What happened to a message you sent (by its id): "queued", "started" (Claude took it in), "cancelled" (dropped).
+    Lifecycle { uuid: String, state: String },
     Agent { tool_use_id: String, patch: AgentPatch },
     ThinkingTokens { n: u64 },
     Status { status: Option<String> },
@@ -195,7 +201,7 @@ pub fn result_text(c: &Value) -> String {
 
 /// The agent card a tool_use block starts with.
 fn agent_for(name: &str, input: &Value) -> Option<AgentInfo> {
-    is_agent_tool(name).then(|| AgentInfo { task_id: None, description: s(&input["description"]), kind: input["subagent_type"].as_str().unwrap_or("agent").to_string(), status: AgentStatus::Running, tokens: 0, tools: 0, ms: 0, last: None, background: false })
+    is_agent_tool(name).then(|| AgentInfo { task_id: None, description: s(&input["description"]), kind: input["subagent_type"].as_str().unwrap_or("agent").to_string(), status: AgentStatus::Running, tokens: 0, tools: 0, ms: 0, last: None, background: false, done_at: None })
 }
 
 pub fn parse(line: &str, root: &str) -> Vec<Ev> {
@@ -254,6 +260,11 @@ pub fn parse_value(j: &Value, root: &str) -> Vec<Ev> {
             if blocks.is_empty() && ctx.is_none() { vec![] } else { vec![Ev::Blocks { blocks, parent, ctx, touched, streamed: j["tern_streamed"] == true }] }
         }
         "user" => {
+            if j["isReplay"] == true && j["parent_tool_use_id"].is_null() {
+                let c = &j["message"]["content"];
+                let text = match c.as_str() { Some(t) => t.to_string(), None => c.as_array().into_iter().flatten().filter_map(|b| b["text"].as_str()).collect::<Vec<_>>().join("\n") };
+                return vec![Ev::Taken { text, uuid: j["uuid"].as_str().map(String::from) }]
+            }
             let Some(c) = j["message"]["content"].as_array() else { return vec![] };
             let items: Vec<_> = c.iter().filter(|b| b["type"] == "tool_result").map(|b| (s(&b["tool_use_id"]), result_text(&b["content"]), b["is_error"] == true)).collect();
             if items.is_empty() { vec![] } else { vec![Ev::Results { items, parent }] }
@@ -269,6 +280,7 @@ pub fn parse_value(j: &Value, root: &str) -> Vec<Ev> {
                 denials: j["permission_denials"].as_array().into_iter().flatten().map(|d| Denial { tool: s(&d["tool_name"]), input: d["tool_input"].clone() }).collect(),
             }]
         }
+        "command_lifecycle" => match (j["command_uuid"].as_str(), j["state"].as_str()) { (Some(u), Some(st)) => vec![Ev::Lifecycle { uuid: u.into(), state: st.into() }], _ => vec![] },
         "rate_limit_event" => {
             let w = &j["rate_limit_info"]["unifiedWindows"];
             let win = |k: &str| w[k].is_object().then(|| Window5 { used: num(&w[k]["utilization"]), resets: u(&w[k]["resetsAt"]) });

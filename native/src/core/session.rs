@@ -10,6 +10,11 @@ use std::sync::OnceLock;
 #[serde(rename_all = "lowercase")]
 pub enum Status { #[default] Idle, Working, Waiting, Done, Error }
 
+/// A message sent while Claude was working, not taken in yet; `uuid` is the id it was sent with (to find its echo,
+/// and to withdraw it).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Queued { pub text: String, pub images: Vec<String>, pub uuid: String }
+
 /// The part of a session that Claude's event stream drives.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Convo {
@@ -36,6 +41,9 @@ pub struct Convo {
     #[serde(skip)] pub ctx_parts: Option<CtxParts>,
     /// when the turn Claude is working on started (the status line's timer); None when idle
     #[serde(skip)] pub turn_t0: Option<u64>,
+    /// Messages you sent while Claude was working (text, pictures): Claude reads them at its next step; until then they
+    /// are shown as queued above the message box, then in the conversation where Claude took them in.
+    #[serde(skip)] pub queued: Vec<Queued>,
 }
 
 const RESULT_MAX: usize = 20000;
@@ -134,7 +142,7 @@ fn reduce_ev(s: &mut Convo, ev: Ev, now: u64) {
             let m = match block {
                 Block::Text => Msg::Text { text: String::new(), streaming: true, open: true },
                 Block::Thinking => Msg::Thinking { text: String::new(), streaming: true, open: true, ms: None, t0: Some(now) },
-                Block::Tool => { let n = name.unwrap_or_default(); Msg::Tool(Box::new(Tool { raw: None, id: id.unwrap_or_default(), agent: is_agent_tool(&n).then(|| AgentInfo { task_id: None, description: String::new(), kind: "agent".into(), status: AgentStatus::Running, tokens: 0, tools: 0, ms: 0, last: None, background: false }), name: n, summary: String::new(), input: None, diff: None, state: ToolState::Run, result: None, t0: Some(now), ms: None, open: true, kids: vec![] })) }
+                Block::Tool => { let n = name.unwrap_or_default(); Msg::Tool(Box::new(Tool { raw: None, id: id.unwrap_or_default(), agent: is_agent_tool(&n).then(|| AgentInfo { task_id: None, description: String::new(), kind: "agent".into(), status: AgentStatus::Running, tokens: 0, tools: 0, ms: 0, last: None, background: false, done_at: None }), name: n, summary: String::new(), input: None, diff: None, state: ToolState::Run, result: None, t0: Some(now), ms: None, open: true, kids: vec![] })) }
             };
             s.msgs.push(m);
             if s.status != Status::Waiting { s.status = Status::Working; }
@@ -167,7 +175,7 @@ fn reduce_ev(s: &mut Convo, ev: Ev, now: u64) {
         }
         Ev::Results { items, .. } => {
             for (id, text, err) in items {
-                let launched = launched_re().is_match(text.trim());
+                let launched = launched_re().is_match(text.trim()); let n = s.msgs.len();
                 map_tool(&mut s.msgs, &id, &mut |t| {
                     t.state = if err { ToolState::Err } else { ToolState::Done };
                     t.result = Some(text.chars().take(RESULT_MAX).collect());
@@ -175,20 +183,39 @@ fn reduce_ev(s: &mut Convo, ev: Ev, now: u64) {
                     if let Some(a) = t.agent.as_mut() {
                         // started in the background (an agent, or a shell: "Command running in background"): still working
                         if (launched || a.background) && !err { a.background = true; }
-                        else if a.status == AgentStatus::Running { a.status = if err { AgentStatus::Failed } else { AgentStatus::Done }; }
+                        else if a.status == AgentStatus::Running { a.status = if err { AgentStatus::Failed } else { AgentStatus::Done }; a.done_at = Some(n); }
                     }
                 });
             }
         }
+        Ev::Taken { text, uuid } => {
+            let i = uuid.as_deref().and_then(|u| s.queued.iter().position(|q| q.uuid == u)).or_else(|| s.queued.iter().position(|q| q.text.trim() == text.trim()));
+            if let Some(i) = i {
+                let q = s.queued.remove(i);
+                s.msgs.push(Msg::User { text: q.text, images: q.images });
+                if !matches!(s.status, Status::Working | Status::Waiting) { s.status = Status::Working; }
+            }
+        }
+        Ev::Lifecycle { uuid, state } => if let Some(i) = s.queued.iter().position(|q| q.uuid == uuid) {
+            match state.as_str() {
+                "started" => { let q = s.queued.remove(i); s.msgs.push(Msg::User { text: q.text, images: q.images }); if !matches!(s.status, Status::Working | Status::Waiting) { s.status = Status::Working; } }
+                "cancelled" => { let q = s.queued.remove(i); s.msgs.push(Msg::Notice { text: format!("Not sent (Claude stopped first): {}", q.text.lines().next().unwrap_or("")) }); }
+                _ => {}
+            }
+        },
         Ev::Agent { tool_use_id, patch } => {
             // a task update without a tool id belongs to the tool whose task has that id
             let tool_use_id = if tool_use_id.is_empty() { match patch.task_id.as_deref().and_then(|tid| find_task(&s.msgs, tid)) { Some(x) => x, None => return } } else { tool_use_id };
             let mut shell_done: Option<String> = None;
+            let n = s.msgs.len();
             map_tool(&mut s.msgs, &tool_use_id, &mut |t| {
+                // Claude Code reports ordinary commands as tasks too: only those that run in the background are shown so
+                if !is_agent_tool(&t.name) && t.agent.is_none() && patch.background != Some(true) { return }
+                let was = t.agent.as_ref().map(|a| a.status);
                 // a shell or watcher that ran in the background: its end is said in the chat (Claude often answers it by itself)
                 // (said by the notification, which comes once and carries Claude Code's own summary)
-                if !is_agent_tool(&t.name) && patch.status.is_some_and(|st| st != AgentStatus::Running) { if let Some(sum) = &patch.summary { shell_done = Some(sum.clone()); } }
-                let a = t.agent.get_or_insert(AgentInfo { task_id: None, description: String::new(), kind: "agent".into(), status: AgentStatus::Running, tokens: 0, tools: 0, ms: 0, last: None, background: false });
+                if !is_agent_tool(&t.name) && t.agent.as_ref().is_some_and(|a| a.background) && patch.status.is_some_and(|st| st != AgentStatus::Running) { if let Some(sum) = &patch.summary { shell_done = Some(sum.clone()); } }
+                let a = t.agent.get_or_insert(AgentInfo { task_id: None, description: String::new(), kind: "agent".into(), status: AgentStatus::Running, tokens: 0, tools: 0, ms: 0, last: None, background: false, done_at: None });
                 if let Some(v) = &patch.task_id { a.task_id = Some(v.clone()); }
                 if let Some(v) = &patch.description { a.description = v.clone(); }
                 if let Some(v) = &patch.kind { a.kind = v.clone(); }
@@ -198,6 +225,7 @@ fn reduce_ev(s: &mut Convo, ev: Ev, now: u64) {
                 if let Some(v) = patch.ms { a.ms = v; }
                 if let Some(v) = &patch.last { a.last = Some(v.clone()); }
                 if let Some(v) = patch.background { a.background = v; }
+                if was == Some(AgentStatus::Running) && a.status != AgentStatus::Running { a.done_at = Some(n); }
             });
             if let Some(t) = shell_done { s.msgs.push(Msg::Notice { text: t }); }
         }
@@ -397,5 +425,24 @@ mod tests {
         let notes: Vec<_> = s.msgs.iter().filter_map(|m| if let Msg::Notice { text } = m { Some(text.clone()) } else { None }).collect();
         assert_eq!(notes, vec!["Background command \"Sleep 12 seconds\" completed (exit code 0)".to_string()], "said once");
         assert!(s.tasks.is_empty());
+    }
+
+    /// A queued message (lines as Claude Code 2.1.341 sends them): into the conversation when Claude takes it in, by
+    /// its echo or its "started" report (once); out of the queue, with a note, when it is dropped.
+    #[test]
+    fn a_queued_message_follows_what_claude_code_reports() {
+        let mut s = Convo::default(); s.status = Status::Working;
+        s.queued.push(Queued { text: "also this".into(), images: vec![], uuid: "q1".into() });
+        s.queued.push(Queued { text: "and that".into(), images: vec![], uuid: "q2".into() });
+        feed(&mut s, &[
+            r#"{"type":"command_lifecycle","command_uuid":"q1","state":"queued"}"#,
+            r#"{"type":"user","message":{"role":"user","content":[{"type":"text","text":"also this"}]},"parent_tool_use_id":null,"uuid":"q1","isReplay":true}"#,
+            r#"{"type":"command_lifecycle","command_uuid":"q1","state":"started"}"#,
+        ]);
+        assert_eq!(s.queued.len(), 1);
+        assert_eq!(s.msgs.iter().filter(|m| matches!(m, Msg::User { text, .. } if text == "also this")).count(), 1, "in the conversation once");
+        feed(&mut s, &[r#"{"type":"command_lifecycle","command_uuid":"q2","state":"cancelled"}"#]);
+        assert!(s.queued.is_empty(), "dropped: not stuck as queued");
+        assert!(matches!(s.msgs.last(), Some(Msg::Notice { text }) if text.contains("and that")), "and you are told");
     }
 }
