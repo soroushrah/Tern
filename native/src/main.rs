@@ -61,6 +61,8 @@ fn main() {
     *ui::shell::OPEN_RX.lock().unwrap() = Some(open_rx);
     let app = gpui_kit::application().with_assets(assets::Assets);
     app.on_open_urls(move |urls| { for u in urls { let _ = open_tx.unbounded_send(u); } });
+    // a click on the Dock icon: show the window again (after the red close button hid it)
+    app.on_reopen(|cx| { cx.activate(true); if let Some(w) = cx.windows().first() { let _ = w.update(cx, |_, window, _| window.activate_window()); } });
     app.run(move |cx: &mut App| {
         gpui_kit::init(cx);
         gpui_component::init(cx);
@@ -75,6 +77,9 @@ fn main() {
             ..Default::default()
         };
         let task = gpui_kit::open_window(opts, cx, move |window, cx| {
+            // the red close button hides Tern instead of ending its window: the Dock icon brings it back as it was,
+            // with Claude still working (⌘Q quits)
+            window.on_window_should_close(cx, |_, cx| { cx.hide(); false });
             let ws = cx.new(|cx| ui::shell::Workspace::new(open, window, cx));
             cx.new(|cx| gpui_component::Root::new(ws, window, cx))
         });

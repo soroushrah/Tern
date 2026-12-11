@@ -746,6 +746,11 @@ impl Workspace {
             },
             Ev::Perm { tool, .. } if !focused => files::notify("Claude needs your answer", &format!("{name}: {}", match tool.as_str() { "AskUserQuestion" => "a question".to_string(), "ExitPlanMode" => "a plan to approve".to_string(), t => format!("permission for {t}") })),
             Ev::Result { error, .. } => after = Some(*error),
+            // a push or merge request Claude made: its sound (a tag pushed alone and a merge request show only here)
+            Ev::Results { items, .. } if self.saved.settings.sounds.any() => if let Some(s) = self.sess(id) {
+                for (tid, out, err) in items { if *err { continue }
+                    if let Some(e) = session::bash_cmd(&s.convo.msgs, tid).and_then(|c| crate::core::gitsound::from_command(&c, out)) { crate::core::gitsound::play(e, self.saved.settings.sounds.get(e)); } }
+            },
             _ => {}
         }
         if let Some(s) = self.sess_mut(id) { session::reduce(&mut s.convo, ev, claude::now_ms()); }

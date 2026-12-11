@@ -58,6 +58,17 @@ fn map_tool(list: &mut [Msg], id: &str, f: &mut dyn FnMut(&mut Tool)) -> bool {
     false
 }
 
+/// The command of a Bash tool call (inside agents too), by its id.
+pub fn bash_cmd(list: &[Msg], id: &str) -> Option<String> {
+    for m in list {
+        if let Msg::Tool(t) = m {
+            if t.id == id { return (t.name == "Bash").then(|| t.input.as_ref().and_then(|i| i["command"].as_str()).map(str::to_string)).flatten() }
+            if let Some(c) = bash_cmd(&t.kids, id) { return Some(c) }
+        }
+    }
+    None
+}
+
 /// The tool whose background task has this id.
 fn find_task(list: &[Msg], tid: &str) -> Option<String> {
     for m in list { if let Msg::Tool(t) = m { if t.agent.as_ref().and_then(|a| a.task_id.as_deref()) == Some(tid) { return Some(t.id.clone()) } if let Some(x) = find_task(&t.kids, tid) { return Some(x) } } }

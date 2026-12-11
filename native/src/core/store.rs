@@ -62,6 +62,15 @@ pub struct Settings {
     #[serde(rename = "androidHome", default)] pub android_home: String,
     /// The first-launch offer of the `tern` command was answered (added or "Not now"): it is not made again.
     #[serde(rename = "cliAsked", default)] pub cli_asked: bool,
+    /// Sounds for git moments (copies in ~/.tern/native/sounds; empty = silent)
+    #[serde(default)] pub sounds: Sounds,
+}
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct Sounds { #[serde(default)] pub push: String, #[serde(default)] pub tag: String, #[serde(default)] pub mr: String }
+impl Sounds {
+    pub fn get(&self, ev: super::gitsound::GitEv) -> &str { match ev { super::gitsound::GitEv::Push => &self.push, super::gitsound::GitEv::Tag => &self.tag, super::gitsound::GitEv::Mr => &self.mr } }
+    pub fn set(&mut self, ev: super::gitsound::GitEv, v: String) { match ev { super::gitsound::GitEv::Push => self.push = v, super::gitsound::GitEv::Tag => self.tag = v, super::gitsound::GitEv::Mr => self.mr = v } }
+    pub fn any(&self) -> bool { !(self.push.is_empty() && self.tag.is_empty() && self.mr.is_empty()) }
 }
 fn yes() -> bool { true } fn zoom11() -> f32 { 1.1 } fn auto() -> String { "auto".into() } fn warm() -> u64 { 5 } fn chat14() -> f32 { 14.0 } fn sans() -> String { "sans".into() }
 impl Default for Settings {

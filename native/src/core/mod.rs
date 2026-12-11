@@ -14,3 +14,4 @@ pub mod commands;
 pub mod claude_health;
 pub mod cli_check;
 pub mod live_stream;
+pub mod gitsound;
