@@ -144,6 +144,10 @@ pub enum Ev {
     /// CLI engine: busy | prompt | mode | terminal | terminal_done | slash | drop_open | cli_waiting
     Tern { what: String, text: Option<String>, mode: Option<String> },
     Ctx { used: u64, size: u64, parts: Option<CtxParts> },
+    /// Claude Code saw a git change by a command (kind "push"; new kinds may come)
+    Vcs { kind: String },
+    /// Claude Code saw a change published (a pull or merge request): action "created", …
+    Published { action: String, url: String, id: String, provider: String },
 }
 
 fn rel(p: &str, root: &str) -> String { let pre = format!("{root}/"); p.strip_prefix(&pre).unwrap_or(p).to_string() }
@@ -333,6 +337,8 @@ fn parse_system(j: &Value) -> Vec<Ev> {
         "thinking_tokens" => vec![Ev::ThinkingTokens { n: u(&j["estimated_tokens"]) }],
         "task_started" => vec![Ev::Agent { tool_use_id: s(&j["tool_use_id"]), patch: AgentPatch { task_id: j["task_id"].as_str().map(String::from), description: Some(s(&j["description"])), kind: Some(j["subagent_type"].as_str().or(j["task_type"].as_str().filter(|t| *t != "local_agent")).unwrap_or("agent").into()), background: Some(j["is_backgrounded"] == true), status: Some(AgentStatus::Running), ..Default::default() } }],
         "task_progress" => vec![Ev::Agent { tool_use_id: s(&j["tool_use_id"]), patch: AgentPatch { tokens: Some(u(&j["usage"]["total_tokens"])), tools: Some(u(&j["usage"]["tool_uses"])), ms: Some(u(&j["usage"]["duration_ms"])), last: j["last_tool_name"].as_str().map(String::from), ..Default::default() } }],
+        "vcs_state_changed" => vec![Ev::Vcs { kind: s(&j["kind"]) }],
+        "code_change_published" => vec![Ev::Published { action: s(&j["action"]), url: s(&j["url"]), id: s(&j["identifier"]), provider: s(&j["provider"]) }],
         "task_notification" => vec![Ev::Agent { tool_use_id: s(&j["tool_use_id"]), patch: AgentPatch { task_id: j["task_id"].as_str().map(String::from), status: Some(task_status(j["status"].as_str())), summary: j["summary"].as_str().map(String::from), ..Default::default() } }],
         // a task's state changed (it has no tool id: found by its task id); the notification that follows says the same
         "task_updated" => match j["patch"]["status"].as_str() {
@@ -390,3 +396,20 @@ pub fn msgs_from_transcript(lines: &[String], root: &str) -> Vec<Msg> {
 
 #[allow(dead_code)]
 pub fn obj() -> Map<String, Value> { Map::new() }
+
+#[cfg(test)]
+mod vcs_tests {
+    use super::*;
+    /// Lines Claude Code 2.1.341 sent in a live run (a push, and `gh pr create`).
+    #[test]
+    fn claude_codes_git_and_published_change_messages_are_read() {
+        let push = r#"{"type":"system","subtype":"vcs_state_changed","kind":"push","cwd":"/tmp/x","uuid":"u","session_id":"s","written_at":"2026-12-11T05:09:26.608Z"}"#;
+        assert!(matches!(parse(push, "/tmp/x").as_slice(), [Ev::Vcs { kind }] if kind == "push"));
+        let pr = r#"{"type":"system","subtype":"code_change_published","provider":"github","url":"https://github.com/acme/shop/pull/7","repo":"acme/shop","identifier":"7","action":"created","branch":"main","uuid":"u","session_id":"s"}"#;
+        let evs = parse(pr, "/tmp/x");
+        assert!(matches!(evs.as_slice(), [Ev::Published { action, url, id, .. }] if action == "created" && url.ends_with("/pull/7") && id == "7"));
+        let mut c = crate::core::session::Convo::default();
+        for e in evs { crate::core::session::reduce(&mut c, e, 0); }
+        assert!(matches!(c.msgs.last(), Some(Msg::Notice { text }) if text == "Opened pull request #7: https://github.com/acme/shop/pull/7"));
+    }
+}

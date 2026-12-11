@@ -1,0 +1,127 @@
+//! Who may come in: this Mac's key (its ID), the password check, the lock after wrong passwords, and trusted Macs.
+use serde::{Deserialize, Serialize};
+use std::path::Path;
+
+/// This Mac's secret key, made the first time (only this Mac has it; the ID is its public half).
+pub fn secret_key() -> iroh::SecretKey { secret_key_in(&super::dir()) }
+pub fn secret_key_in(dir: &Path) -> iroh::SecretKey {
+    let f = dir.join("key");
+    if let Ok(b) = std::fs::read(&f) { if let Ok(a) = <[u8; 32]>::try_from(b.as_slice()) { return iroh::SecretKey::from_bytes(&a) } }
+    let k = iroh::SecretKey::generate(); save_key(dir, &k); k
+}
+fn save_key(dir: &Path, k: &iroh::SecretKey) {
+    let _ = std::fs::create_dir_all(dir);
+    let f = dir.join("key"); let tmp = dir.join("key.tmp");
+    if std::fs::write(&tmp, k.to_bytes()).is_ok() {
+        use std::os::unix::fs::PermissionsExt; let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+        let _ = std::fs::rename(tmp, f);
+    }
+}
+/// A new ID: the old one stops working at once, and every Mac must be let in again.
+pub fn new_key_in(dir: &Path) -> iroh::SecretKey { let k = iroh::SecretKey::generate(); save_key(dir, &k); k }
+
+/// The password is never kept or sent: the host keeps a slow hash of it (Argon2id), and a guest proves it knows the
+/// password by answering a fresh nonce with that hash (HMAC-SHA256), bound to both Macs' IDs.
+pub fn hash(password: &str, salt: &[u8]) -> [u8; 32] {
+    use argon2::{Algorithm, Argon2, Params, Version};
+    let a = Argon2::new(Algorithm::Argon2id, Version::V0x13, Params::new(19 * 1024, 2, 1, Some(32)).unwrap());
+    let mut out = [0u8; 32]; a.hash_password_into(password.as_bytes(), salt, &mut out).expect("argon2"); out
+}
+pub fn proof(hash: &[u8; 32], nonce: &str, guest: &str, host: &str) -> String {
+    use hmac::{Hmac, Mac};
+    let mut m = <Hmac<sha2::Sha256> as Mac>::new_from_slice(hash).unwrap();
+    m.update(nonce.as_bytes()); m.update(b"|"); m.update(guest.as_bytes()); m.update(b"|"); m.update(host.as_bytes());
+    hex::encode(m.finalize().into_bytes())
+}
+pub fn check(hash: &[u8; 32], nonce: &str, guest: &str, host: &str, given: &str) -> bool {
+    use hmac::{Hmac, Mac};
+    let Ok(given) = hex::decode(given) else { return false };
+    let mut m = <Hmac<sha2::Sha256> as Mac>::new_from_slice(hash).unwrap();
+    m.update(nonce.as_bytes()); m.update(b"|"); m.update(guest.as_bytes()); m.update(b"|"); m.update(host.as_bytes());
+    m.verify_slice(&given).is_ok() // constant time
+}
+pub fn random_hex(n: usize) -> String { use rand::RngCore; let mut b = vec![0u8; n]; rand::thread_rng().fill_bytes(&mut b); hex::encode(b) }
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct Trusted { pub id: String, pub name: String, pub added_ms: u64, #[serde(default)] pub last_ms: u64 }
+
+/// The host's settings, kept in remote/host.json.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct HostCfg {
+    #[serde(default)] pub enabled: bool,
+    /// salt and Argon2 hash (hex) of the password; None: no password, every new Mac is asked about
+    #[serde(default)] pub pw: Option<(String, String)>,
+    #[serde(default)] pub trusted: Vec<Trusted>,
+    #[serde(default)] pub guard: Guard,
+}
+impl HostCfg {
+    pub fn load_in(dir: &Path) -> HostCfg { std::fs::read_to_string(dir.join("host.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default() }
+    pub fn save_in(&self, dir: &Path) {
+        let _ = std::fs::create_dir_all(dir);
+        if let Ok(t) = serde_json::to_string_pretty(self) { let tmp = dir.join("host.json.tmp"); if std::fs::write(&tmp, t).is_ok() { use std::os::unix::fs::PermissionsExt; let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600)); let _ = std::fs::rename(tmp, dir.join("host.json")); } }
+    }
+    pub fn set_password(&mut self, pw: Option<&str>) {
+        self.pw = pw.filter(|p| !p.is_empty()).map(|p| { let salt = random_hex(16); let h = hash(p, salt.as_bytes()); (salt, hex::encode(h)) });
+        self.guard = Guard::default();
+    }
+    pub fn pw_hash(&self) -> Option<(String, [u8; 32])> {
+        let (salt, h) = self.pw.as_ref()?; let b = hex::decode(h).ok()?; Some((salt.clone(), <[u8; 32]>::try_from(b.as_slice()).ok()?))
+    }
+    pub fn is_trusted(&self, id: &str) -> bool { self.trusted.iter().any(|t| t.id == id) }
+    pub fn trust(&mut self, id: &str, name: &str, now: u64) {
+        if let Some(t) = self.trusted.iter_mut().find(|t| t.id == id) { t.name = name.into(); t.last_ms = now; } else { self.trusted.push(Trusted { id: id.into(), name: name.into(), added_ms: now, last_ms: now }); }
+    }
+}
+
+/// Wrong passwords: after 5 the password stops working for 15 minutes, then 30, 60…; counted for every Mac together
+/// (a guess from a new key each time is still counted). A right password clears it.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct Guard { #[serde(default)] pub fails: u32, #[serde(default)] pub until_ms: u64, #[serde(default)] pub level: u32 }
+pub const TRIES: u32 = 5;
+pub const LOCK_MS: u64 = 15 * 60 * 1000;
+impl Guard {
+    pub fn locked(&self, now: u64) -> Option<u64> { (self.until_ms > now).then(|| self.until_ms - now) }
+    /// A wrong password; Some(ms) when this one locked it.
+    pub fn fail(&mut self, now: u64) -> Option<u64> {
+        self.fails += 1;
+        if self.fails >= TRIES { self.fails = 0; let ms = LOCK_MS << self.level.min(6); self.level += 1; self.until_ms = now + ms; return Some(ms) }
+        None
+    }
+    pub fn ok(&mut self) { *self = Guard::default(); }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn the_password_proves_itself_without_being_sent() {
+        let mut cfg = HostCfg::default(); cfg.set_password(Some("correct horse"));
+        assert!(!cfg.pw.as_ref().unwrap().1.contains("correct"), "only a hash is kept");
+        let (salt, h) = cfg.pw_hash().unwrap();
+        let nonce = random_hex(16);
+        let p = proof(&hash("correct horse", salt.as_bytes()), &nonce, "guest", "host");
+        assert!(check(&h, &nonce, "guest", "host", &p));
+        assert!(!check(&h, &random_hex(16), "guest", "host", &p), "an old answer does not work for a new nonce");
+        assert!(!check(&h, &nonce, "other", "host", &p), "nor for another Mac");
+        let wrong = proof(&hash("wrong", salt.as_bytes()), &nonce, "guest", "host");
+        assert!(!check(&h, &nonce, "guest", "host", &wrong));
+        assert!(!check(&h, &nonce, "guest", "host", "zz"));
+    }
+    #[test]
+    fn wrong_passwords_lock_it_for_longer_each_time() {
+        let mut g = Guard::default(); let t = 1_000_000;
+        for _ in 0..TRIES - 1 { assert_eq!(g.fail(t), None); }
+        assert_eq!(g.fail(t), Some(LOCK_MS)); assert!(g.locked(t + 1).is_some()); assert!(g.locked(t + LOCK_MS).is_none());
+        for _ in 0..TRIES - 1 { g.fail(t); }
+        assert_eq!(g.fail(t), Some(LOCK_MS * 2), "the second lock is longer");
+        g.ok(); assert_eq!(g, Guard::default());
+    }
+    #[test]
+    fn the_id_stays_until_a_new_one_is_made() {
+        let d = std::env::temp_dir().join(format!("tern-remote-key-{}", std::process::id())); let _ = std::fs::remove_dir_all(&d);
+        let a = secret_key_in(&d).public(); assert_eq!(secret_key_in(&d).public(), a, "the same ID every time");
+        use std::os::unix::fs::PermissionsExt; assert_eq!(std::fs::metadata(d.join("key")).unwrap().permissions().mode() & 0o777, 0o600, "only you can read the key");
+        let b = new_key_in(&d).public(); assert_ne!(a, b); assert_eq!(secret_key_in(&d).public(), b);
+        let _ = std::fs::remove_dir_all(d);
+    }
+}

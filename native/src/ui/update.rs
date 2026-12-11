@@ -26,7 +26,7 @@ pub enum St {
 #[derive(Default)]
 pub struct Upd { pub st: St, pub card: bool, /** the first-launch offer of the `tern` command is showing */ pub cli_card: bool }
 
-gpui_kit::actions!(tern, [CheckUpdates, AboutTern, InstallCli]);
+gpui_kit::actions!(tern, [CheckUpdates, AboutTern, InstallCli, ToggleAwake]);
 
 const EVERY: Duration = Duration::from_secs(4 * 3600);
 

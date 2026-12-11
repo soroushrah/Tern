@@ -135,6 +135,9 @@ fn reduce_ev(s: &mut Convo, ev: Ev, now: u64) {
             if model.is_some() { s.model = model.clone(); }
             s.info = Some(if info.tools > 0 || s.info.is_none() { info } else { let mut i = s.info.take().unwrap(); if info.model.is_some() { i.model = info.model; } i });
         }
+        // a pull / merge request Claude opened: said in the conversation, with its link
+        Ev::Published { action, url, id, provider } => { if action == "created" && !url.is_empty() { let what = if provider == "gitlab" { format!("merge request !{id}") } else { format!("pull request #{id}") }; s.msgs.push(Msg::Notice { text: format!("Opened {what}: {url}") }); } }
+        Ev::Vcs { .. } => {}
         Ev::Ctx { used, size, parts } => { if used > 0 && size > 0 { s.ctx = Some(used); s.window = Some(size); s.ctx_parts = parts; } }
         Ev::Tern { what, text, .. } => match what.as_str() {
             "busy" => { if !matches!(s.status, Status::Working | Status::Waiting) { s.status = Status::Working; } }

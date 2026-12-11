@@ -56,6 +56,8 @@ thread_local! { static SYMS: std::cell::RefCell<std::collections::HashMap<String
 fn symbols(root: &str) -> std::sync::Arc<Vec<(String, String, u32)>> {
     let now = crate::core::claude::now_ms();
     if let Some((t, v)) = SYMS.with(|s| s.borrow().get(root).cloned()) { if now - t < 30_000 { return v } }
+    // a project on another Mac: not asked while drawing (it would wait for the network)
+    if crate::core::remote::is_remote(root) { return std::sync::Arc::new(vec![]) }
     let v: Vec<(String, String, u32)> = futures::executor::block_on(crate::core::files::search::index_symbols(root.to_string(), Some(false))).iter().filter_map(|x| serde_json::to_value(x).ok()).map(|x| (x["name"].as_str().unwrap_or("").to_string(), x["path"].as_str().unwrap_or("").to_string(), x["line"].as_u64().unwrap_or(1) as u32)).collect();
     let v = std::sync::Arc::new(v); SYMS.with(|s| s.borrow_mut().insert(root.to_string(), (now, v.clone()))); v
 }
@@ -112,7 +114,15 @@ impl Workspace {
                 if let Some(d) = self.editors.docs.get(&path) { d.state.update(cx, |s, cx| { if let Some(set) = s.diagnostics_mut() { set.clear(); for x in diags { set.push(x); } } cx.notify(); }); }
                 self.lsp_diag.insert(path, 0);
             }
-            Event::Status(key, label, st) => { if st == Status::Stopped { self.lsp_status.remove(&key); } else { self.lsp_status.insert(key, (label, st)); } }
+            Event::Status(key, label, st) => {
+                // a server of a project on another Mac started in the background: its open files attach now
+                if st == Status::Running && crate::core::remote::is_remote(&key) {
+                    let (root, group) = key.split_once("::").map(|(a, b)| (a.to_string(), b.to_string())).unwrap_or_default();
+                    let docs: Vec<(String, Entity<EditorState>)> = self.editors.docs.iter().filter(|(p, _)| p.starts_with(&format!("{root}/")) && lsp::lang_info(p).is_some_and(|i| i.group == group)).map(|(p, d)| (p.clone(), d.state.clone())).collect();
+                    for (p, st) in docs { self.attach_lsp(&p, &st, cx); }
+                }
+                if st == Status::Stopped { self.lsp_status.remove(&key); } else { self.lsp_status.insert(key, (label, st)); }
+            }
         }
         cx.notify();
     }

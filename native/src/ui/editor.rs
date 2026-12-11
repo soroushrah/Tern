@@ -36,6 +36,22 @@ impl Editors {
         self.docs.insert(path.to_string(), Doc { state, saved: text, _sub: sub });
         Ok(())
     }
+    /// Open a file whose text came from elsewhere (another Mac).
+    pub fn open_text<V: 'static>(&mut self, path: &str, text: String, window: &mut Window, cx: &mut Context<V>, on_change: impl Fn(&mut V, &str, &mut Context<V>) + 'static) {
+        if self.docs.contains_key(path) { return }
+        let lang = language_for(path);
+        let t2 = text.clone();
+        let state = cx.new(|cx| EditorState::new(window, cx).language(lang).default_value(t2));
+        let p = path.to_string();
+        let sub = cx.subscribe(&state, move |v, _st, ev: &InputEvent, cx| { if matches!(ev, InputEvent::Change) { on_change(v, &p, cx); } });
+        self.docs.insert(path.to_string(), Doc { state, saved: text, _sub: sub });
+    }
+    /// New text of a file from another Mac: shown unless you have unsaved edits in it.
+    pub fn reload_text<V: 'static>(&mut self, path: &str, text: String, window: &mut Window, cx: &mut Context<V>) {
+        let Some(d) = self.docs.get_mut(path) else { return };
+        if d.state.read(cx).value().as_ref() != d.saved || text == d.saved { return }
+        d.state.update(cx, |s, cx| s.set_value(text.clone(), window, cx)); d.saved = d.state.read(cx).value().to_string();
+    }
     pub fn is_dirty(&self, path: &str, cx: &App) -> bool { self.docs.get(path).is_some_and(|d| d.state.read(cx).value().as_ref() != d.saved) }
     pub fn save(&mut self, path: &str, cx: &App) -> Result<(), String> {
         let Some(d) = self.docs.get_mut(path) else { return Ok(()) };

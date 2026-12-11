@@ -30,7 +30,7 @@ fn main() {
     let extras = fs::read_to_string("../src-tauri/src/extras.rs").unwrap();
     let start = extras.find("// ---------- Claude Code: slash commands").unwrap();
     let body = strip(&extras[start..], &["pub async fn shell_exec", "pub fn read_image"]);
-    fs::write(out.join("claude_files.rs"), format!("use serde::Serialize;\nuse crate::backend::extras::home;\n{body}")).unwrap();
+    fs::write(out.join("claude_files.rs"), format!("use serde::{{Serialize, Deserialize}};\nuse crate::backend::extras::home;\n{body}")).unwrap();
     let a = extras.find("// ---------------------------------------------------------------- search").unwrap();
     let b = extras[a..].find("fn tools_dir").map(|i| a + i).unwrap();
     let body = strip(&extras[a..b], &["pub async fn search_text"]);

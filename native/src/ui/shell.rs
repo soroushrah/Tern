@@ -62,6 +62,8 @@ pub struct Workspace {
     pub term_rename_sub: Option<gpui_kit::Subscription>,
     pub term_tx: futures::channel::mpsc::UnboundedSender<crate::ui::terminal::TermEv>,
     pub reload_pending: bool,
+    /// remote projects: connections, a Mac asking to come in, Connect to a Mac
+    pub remote: crate::ui::remote::RemoteState,
     pub overlay: Option<crate::ui::overlays::Overlay>,
     pub retheme: bool,
     pub last_shift: u64,
@@ -144,6 +146,15 @@ impl Workspace {
                 if let Some(s) = snapshot { let f = file.clone(); cx.background_executor().spawn(async move { store::save_to(&f, &s) }).await; }
             }
         }).detach();
+        // remote projects: answers from other Macs, and Macs asking to come in; serve again if access was on
+        let (remote_tx, mut remote_rx) = futures::channel::mpsc::unbounded::<()>();
+        crate::core::remote::set_ui(remote_tx);
+        cx.spawn_in(window, async move |w, cx| { while remote_rx.next().await.is_some() { while let Ok(Some(_)) = remote_rx.try_next() {} if w.update_in(cx, |w, window, cx| w.pump_remote(window, cx)).is_err() { break } } }).detach();
+        if std::env::var("TERN_NO_ENGINE").is_err() || std::env::var("TERN_REMOTE_LOCAL").is_ok() {
+            crate::core::remote::resume_access();
+            crate::core::awake::apply(&saved.settings.keep_awake, crate::core::remote::host_cfg().enabled);
+            for id in saved.projects.iter().filter_map(|p| crate::core::remote::split(&p.root).map(|x| x.0.to_string())).collect::<std::collections::BTreeSet<_>>() { let _ = crate::core::remote::link(&id); }
+        }
         // sounds for git moments: pushes and new tags in the open projects, whoever made them (nothing is read while no sound is chosen)
         let watches = std::sync::Arc::new(std::sync::Mutex::new(crate::core::gitsound::Watches::default()));
         cx.spawn(async move |w, cx| {
@@ -160,10 +171,11 @@ impl Workspace {
         }).detach();
         // developer aid: TERN_OPEN_SCREEN=usage opens that chat screen in the active session (screenshots, checks)
         if let Ok(sc) = std::env::var("TERN_OPEN_SCREEN") {
-            cx.spawn(async move |w, cx| {
+            cx.spawn_in(window, async move |w, cx| {
                 cx.background_executor().timer(std::time::Duration::from_secs(2)).await;
                 // a popup (settings, search, run…) or a chat screen
-                if ["settings", "search", "run", "switcher", "commit"].contains(&sc.as_str()) { let _ = cx.update(|cx| with_ws(cx, move |w, window, cx| w.open_overlay(&sc, window, cx))); return }
+                if sc == "remote" { let _ = w.update_in(cx, |w, window, cx| w.open_remote(window, cx)); return }
+                if ["settings", "search", "run", "switcher", "commit"].contains(&sc.as_str()) { let _ = w.update_in(cx, move |w, window, cx| w.open_overlay(&sc, window, cx)); return }
                 let _ = w.update(cx, |w, cx| { if let Some(sid) = w.project().and_then(|p| p.active_session.clone()) { w.show_claude = true; w.open_screen(&sid, &sc, cx); } });
             }).detach();
         }
@@ -195,7 +207,7 @@ impl Workspace {
         let mut w = Workspace { saved, show_claude, show_term: false, center: Center::Editor, toast: None, tree: TreeState::default(), editors: Editors::default(),
             engines: std::sync::Arc::new(crate::core::engine::Engines::default()), tx, chat: Default::default(), panes_ui: Default::default(), mode_gen: Default::default(), window_active: true,
             slash_cache: Default::default(), review: None, review_ui: None, review_nonce: 0, confirm_bypass: false, confirm_bypass_for: None, cli_surfaces: Default::default(), focus_later: None,
-            terms: vec![], active_term: None, term_last: Default::default(), term_max: false, term_auto_full: false, term_rename: None, term_rename_sub: None, term_tx, reload_pending: false, overlay: None, retheme: false, last_shift: 0, resizing: None, lsp: Default::default(), lsp_tx, lsp_status: Default::default(), lsp_diag: Default::default(), keymap: vec![], keymap_source: String::new(), sel_stack: Default::default(), rename_at: None, param_info: None, nav: vec![], nav_idx: 0, tree_focus: cx.focus_handle(), mem_used_pct: 0, mem_polling: false, ask_pop: None, ask_seen: None, term_just_selected: None, upd: Default::default(), choice: None, popup: None, run_info: Default::default() };
+            terms: vec![], active_term: None, term_last: Default::default(), term_max: false, term_auto_full: false, term_rename: None, term_rename_sub: None, term_tx, reload_pending: false, remote: Default::default(), overlay: None, retheme: false, last_shift: 0, resizing: None, lsp: Default::default(), lsp_tx, lsp_status: Default::default(), lsp_diag: Default::default(), keymap: vec![], keymap_source: String::new(), sel_stack: Default::default(), rename_at: None, param_info: None, nav: vec![], nav_idx: 0, tree_focus: cx.focus_handle(), mem_used_pct: 0, mem_polling: false, ask_pop: None, ask_seen: None, term_just_selected: None, upd: Default::default(), choice: None, popup: None, run_info: Default::default() };
         let (km, src) = crate::core::keymap::load(); w.keymap = km; w.keymap_source = src;
         w.lsp.off.store(std::env::var("TERN_NO_ENGINE").is_ok(), std::sync::atomic::Ordering::Relaxed);
         w.refresh_project();
@@ -240,6 +252,8 @@ impl Workspace {
         let Some(p) = self.project().cloned() else { return };
         self.tree.load(&p.root);
         for (d, open) in &p.expanded { if *open { self.tree.load(d); } }
+        // a project on another Mac: its git status comes when it answers
+        if crate::core::remote::is_remote(&p.root) { crate::core::remote::git_async(&p.root); return }
         let git: std::collections::HashMap<String, String> = crate::core::fsx::git_status(&p.root).into_iter().collect();
         let branch = crate::core::fsx::git_branch(&p.root);
         if let Some(pm) = self.project_mut() { pm.git = git; pm.branch = branch; }
@@ -272,6 +286,8 @@ impl Workspace {
         if self.nav.get(self.nav_idx).is_some_and(|x| x.0 == cur) { self.nav[self.nav_idx].1 = off; } else { self.nav.truncate(self.nav_idx + 1); self.nav.push((cur, off)); self.nav_idx = self.nav.len() - 1; }
     }
     fn open_file_nav(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>, record: bool) {
+        // a file on another Mac: fetched first, opened when it arrives (RemoteUi::File)
+        if crate::core::remote::is_remote(path) && !self.editors.docs.contains_key(path) { if self.remote.opening.insert(path.to_string()) { crate::core::remote::read_async(path); } return }
         if record { self.nav_record(cx); }
         // a file opened while the files are hidden behind Claude brings them back
         if self.saved.layout.claude_max && self.saved.layout.claude_dock == "side" { self.saved.layout.claude_max = false; self.chat.dirty = true; }
@@ -287,7 +303,7 @@ impl Workspace {
         self.persist(); cx.notify();
     }
     pub fn schedule_save_pub(&mut self, path: String, cx: &mut Context<Self>) { self.schedule_save(path, cx) }
-    fn schedule_save(&mut self, path: String, cx: &mut Context<Self>) {
+    pub fn schedule_save(&mut self, path: String, cx: &mut Context<Self>) {
         cx.spawn(async move |w, cx| { cx.background_executor().timer(std::time::Duration::from_millis(900)).await; let _ = w.update(cx, |w, cx| { if w.editors.is_dirty(&path, cx) { let _ = w.editors.save(&path, cx); w.saved_file(&path, false, cx); w.refresh_git(); cx.notify(); } }); }).detach();
     }
     pub fn save_active(&mut self, cx: &mut Context<Self>) {
@@ -301,6 +317,7 @@ impl Workspace {
     }
     pub fn refresh_git(&mut self) {
         let Some(root) = self.project().map(|p| p.root.clone()) else { return };
+        if crate::core::remote::is_remote(&root) { crate::core::remote::git_async(&root); return }
         let git = crate::core::fsx::git_status(&root).into_iter().collect();
         if let Some(p) = self.project_mut() { p.git = git; }
     }
@@ -341,6 +358,8 @@ impl Workspace {
                 .text_size(px(14.)).font_weight(FontWeight::MEDIUM).border_1()
                 .when(on, |d| d.bg(t.island2).border_color(t.bd2).text_color(t.tx)).when(!on, |d| d.border_color(gpui_kit::transparent_black()).text_color(t.mu).hover(|s| s.bg(t.hover)))
                 .child(div().size(px(8.)).rounded(px(4.)).bg(hex(&p.color)))
+                // a project on another Mac: a globe, colored by its connection
+                .when_some(self.remote_badge(&p.root, t), |d, (c, _)| d.child(icon("globe", 13., c)))
                 .child(p.name.clone())
                 .when(on, |d| d.child(div().id(SharedString::from(format!("pclose-{close}"))).opacity(0.5).rounded(px(5.)).hover(|s| s.opacity(1.).bg(t.bd2))
                     .child(icon("x", 12., t.mu)).on_click(cx.listener(move |w, _, _, cx| { w.close_project(&close); cx.notify(); }))))
@@ -348,7 +367,8 @@ impl Workspace {
         });
         div().h(px(48.)).flex_none().flex().items_center().gap(px(14.)).pl(px(86.)).pr(px(14.))
             .child(div().flex().gap(px(4.)).items_center().children(tabs)
-                .child(iconbtn(t).id("open-folder").hover(|s| s.bg(t.hover)).child(icon("plus", 16., t.mu)).on_click(cx.listener(|w, _, _, cx| w.pick_folder(cx)))))
+                .child(iconbtn(t).id("open-folder").hover(|s| s.bg(t.hover)).child(icon("plus", 16., t.mu)).on_click(cx.listener(|w, _, _, cx| w.pick_folder(cx))))
+                .child(iconbtn(t).id("connect-mac").relative().child(probe("connect-mac")).hover(|s| s.bg(t.hover)).child(icon("globe", 15., t.mu)).tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Connect to a Mac…").build(window, cx)).on_click(cx.listener(|w, _, window, cx| w.open_remote(window, cx)))))
             .child(div().flex_1().h_full())
             .child(iconbtn(t).id("run").hover(|s| s.bg(t.hover)).child(icon("play", 15., t.green)).on_click(cx.listener(|w, _, window, cx| w.open_overlay("run", window, cx))))
             .child(div().id("search-pill").h(px(32.)).w(px(280.)).rounded(px(10.)).bg(t.island).border_1().border_color(t.bd).text_color(t.mu)
@@ -364,7 +384,7 @@ impl Workspace {
         self.chat.dirty = true; self.persist(); cx.notify();
     }
     fn rail(&self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let btn = |id: &'static str, on: bool| div().id(id).size(px(36.)).rounded(px(10.)).flex().items_center().justify_center().when(on, |d| d.bg(t.island2));
+        let btn = |id: &'static str, on: bool| div().id(id).cursor_pointer().size(px(36.)).rounded(px(10.)).flex().items_center().justify_center().when(on, |d| d.bg(t.island2));
         let tree_on = self.saved.show_tree; let rev_on = self.center == Center::Review;
         let term_on = self.show_term && self.proj_terms().next().is_some();
         let files_btn = self.saved.layout.claude_dock == "side" && self.project().is_some_and(|p| !p.tabs.is_empty());
@@ -392,7 +412,12 @@ impl Workspace {
         let lkey = p.zip(li.as_ref()).map(|(p, li)| format!("{}::{}", p.root, li.lang));
         let (line, col) = active.as_ref().and_then(|a| self.editors.docs.get(a)).map(|d| { let st = d.state.read(cx); let pos = st.cursor_position(); (pos.line + 1, pos.character + 1) }).unwrap_or((1, 1));
         let lang = active.as_deref().map(|a| match crate::core::fsx::kind_of(a) { "php" => "PHP", "blade" => "Blade", "ts" | "tsx" => "TypeScript", "js" => "JavaScript", "py" => "Python", "rs" => "Rust", "json" => "JSON", "md" => "Markdown", "yml" => "YAML", "sql" => "SQL", "css" => "CSS", "html" => "HTML", "toml" => "TOML", "sh" => "Shell", "env" => "Env", "xml" => "XML", "vue" => "Vue", "lock" => "Lock", _ => "Text" });
+        let awake = crate::core::awake::is_on();
         div().h(px(30.)).flex_none().flex().items_center().gap(px(18.)).px(px(16.)).text_size(px(13.)).font_weight(FontWeight::MEDIUM).text_color(t.mu)
+            // kept awake: a click lets it sleep again (unless remote access keeps it awake)
+            .when(awake, |d| d.child(div().id("awake").relative().child(probe("awake")).cursor_pointer().flex().items_center().gap(px(5.)).text_color(t.amber).hover(|s| s.text_color(t.tx)).child("☕").child(if self.saved.settings.keep_awake == "off" { "Awake (remote access)" } else { "Awake" })
+                .tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("This Mac does not sleep while Tern is open. Click to let it sleep again.").build(window, cx))
+                .on_click(cx.listener(|w, _, _, cx| { if w.saved.settings.keep_awake != "off" { w.toggle_awake(cx); } else { w.flash("Remote access keeps this Mac awake: turn it off in Settings → Remote access", cx); } }))))
             .when_some(p.and_then(|p| p.branch.clone()), |d, b| d.child(div().flex().items_center().gap(px(6.)).child(icon("branch", 13., t.mu)).child(b)))
             .when_some(p, |d, p| d.child(if p.git.is_empty() { "clean".to_string() } else { format!("{} changed", p.git.len()) }))
             .when(working > 0, |d| d.child(div().flex().items_center().gap(px(6.)).text_color(t.clay).child(pulse(t.clay)).child(format!("{working} Claude working"))))
@@ -499,7 +524,10 @@ impl Workspace {
         }).detach();
     }
     fn close_project(&mut self, id: &str) {
+        // the last project of a remote Mac: its connection ends too
+        let mac = self.saved.projects.iter().find(|p| p.id == id).and_then(|p| crate::core::remote::split(&p.root).map(|x| x.0.to_string()));
         self.saved.projects.retain(|p| p.id != id);
+        if let Some(m) = mac { if !self.saved.projects.iter().any(|p| p.root.starts_with(&crate::core::remote::join(&m, ""))) { crate::core::remote::drop_link(&m); } }
         self.saved.active_id = self.saved.projects.last().map(|p| p.id.clone());
         self.refresh_project(); self.persist();
     }
@@ -530,7 +558,9 @@ impl Render for Workspace {
         if let Some(path) = self.project().and_then(|p| p.active.clone()) {
             if !self.editors.docs.contains_key(&path) { if self.editors.open(&path, window, cx, |w: &mut Workspace, p: &str, cx| { if w.saved.settings.auto_save { w.schedule_save(p.to_string(), cx); } w.lsp_changed(p, cx); cx.notify(); }).is_ok() { if let Some(st) = self.editors.docs.get(&path).map(|d| d.state.clone()) { self.attach_lsp(&path, &st, cx); } } }
         }
-        if self.reload_pending { self.reload_pending = false; self.editors.reload_clean(window, cx); }
+        if self.reload_pending { self.reload_pending = false; self.editors.reload_clean(window, cx);
+            // files of another Mac: asked for again (shown when they come, unless edited here)
+            for p in self.editors.docs.keys().filter(|p| crate::core::remote::is_remote(p)).cloned().collect::<Vec<_>>() { if !self.editors.is_dirty(&p, cx) { crate::core::remote::read_async(&p); } } }
         crate::ui::chat::rows::DARK.with(|d| d.set(self.saved.settings.theme != "light")); crate::ui::chat::rows::md_new_frame();
         if self.saved.layout.claude_open != self.show_claude { self.saved.layout.claude_open = self.show_claude; self.persist(); }
         if self.retheme { self.retheme = false; crate::ui::kit::set_zoom(self.saved.settings.ui_zoom); crate::ui::ctheme::apply(&self.theme(), cx); for u in self.panes_ui.values_mut() { u.ui_ver += 1; } }
@@ -633,6 +663,7 @@ impl Render for Workspace {
             .children(smenu)
             .children(self.update_card(&t, cx))
             .children(self.cli_card(&t, cx))
+            .children(self.remote_ask_card(&t, cx))
     }
 }
 

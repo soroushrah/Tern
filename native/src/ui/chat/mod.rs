@@ -318,6 +318,8 @@ impl Workspace {
         let Some(at) = re.captures(&text).map(|c| c[1].to_lowercase()) else { return vec![] };
         if self.panes_ui.get(sid).is_some_and(|u| u.dismissed) { return vec![] }
         let cwd = self.cwd_for(sid);
+        // a project on another Mac: its file list is asked for once and comes a moment later (never waited for here)
+        if crate::core::remote::is_remote(&cwd) && self.panes_ui.get(sid).is_some_and(|u| u.files.is_none()) { if let Some(u) = self.ui(sid) { u.files = Some(vec![]); } crate::core::remote::files_async(sid, &cwd); }
         if self.panes_ui.get(sid).is_some_and(|u| u.files.is_none()) {
             let all = crate::core::files::search_files(&cwd, 200_000).into_iter().map(|f| f.strip_prefix(&format!("{cwd}/")).map(String::from).unwrap_or(f)).collect();
             if let Some(u) = self.ui(sid) { u.files = Some(all); }
@@ -540,7 +542,9 @@ impl Workspace {
     pub fn claude_panel(&mut self, t: &Theme, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let Some(p) = self.project().cloned() else { return div().into_any_element() };
         let ids = pane_ids(&p);
-        if self.slash_cache.get(&p.root).is_none() { let root = p.root.clone(); let v = crate::core::files::slash(&root); self.slash_cache.insert(root, v); }
+        if self.slash_cache.get(&p.root).is_none() { let root = p.root.clone();
+            // a project on another Mac: its own / commands come a moment later (drawing never waits for the network)
+            if crate::core::remote::is_remote(&root) { crate::core::remote::slash_async(&root); self.slash_cache.insert(root, vec![]); } else { let v = crate::core::files::slash(&root); self.slash_cache.insert(root, v); } }
         let tabs = p.sessions.iter().map(|x| {
             let on = Some(&x.id) == p.active_session.as_ref(); let shown = ids.contains(&x.id); let (id, close, ren, menu) = (x.id.clone(), x.id.clone(), x.id.clone(), x.id.clone());
             let (drag_id, drop_id, over_id, tt, order) = (x.id.clone(), x.id.clone(), x.id.clone(), *t, p.sessions.iter().map(|s| s.id.clone()).collect::<Vec<_>>());
@@ -880,6 +884,15 @@ impl Workspace {
                     .on_click(cx.listener(move |w, _, _, cx| w.toggle_open(&s1, "todos", open, cx))))
                 .when(open, |d| d.children(todos.iter().map(|td| div().flex().gap(px(7.)).py(px(1.)).text_color(match td.status.as_str() { "in_progress" => t.tx, "completed" => t.fa, _ => t.mu }).when(td.status == "completed", |d| d.line_through())
                     .child(div().w(px(12.)).flex().justify_center().child(match td.status.as_str() { "completed" => "✓", "in_progress" => "›", _ => "○" })).child(td.content.clone())))).into_any_element()));
+        }
+        if self.chat.untrusted.contains_key(&sid) {
+            let (s1, s2, busy) = (sid.clone(), sid.clone(), self.chat.trusting.contains(&sid));
+            d = d.child(wrap(div().flex().items_center().gap(px(10.)).px(px(12.)).py(px(8.)).rounded(px(12.)).bg(t.island2).border_1().border_color(t.amber).child(probe(format!("trust-{sid}"))).relative()
+                .child(icon("lock", 15., t.amber))
+                .child(div().flex_1().min_w_0().flex().flex_col().child(div().font_weight(FontWeight::MEDIUM).child("Claude Code doesn't trust this folder yet"))
+                    .child(div().text_size(px(12.5)).text_color(t.mu).child("So this project's own allow rules, plugins and hooks are off. Trust it only if it is your code or your team's.")))
+                .child(chip(t).id("trust-later").child(probe("trust-later".to_string())).relative().child("Not now").on_click(cx.listener(move |w, _, _, cx| { w.chat.untrusted.remove(&s1); cx.notify(); })))
+                .child(primary(t).id("trust-now").child(probe("trust-now".to_string())).relative().when(busy, |d| d.opacity(0.6)).child(if busy { "Trusting…" } else { "Trust this folder" }).on_click(cx.listener(move |w, _, _, cx| w.trust_folder(&s2, cx)))).into_any_element()));
         }
         if self.chat.restart_wait.contains(&sid) {
             let (s1, s2) = (sid.clone(), sid.clone());

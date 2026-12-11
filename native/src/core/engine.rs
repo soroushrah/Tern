@@ -37,11 +37,17 @@ pub fn live_args(o: &StartOpts) -> Vec<String> {
 pub struct Engines { stream: Mutex<HashMap<String, (u32, ChildStdin)>>, cli: Mutex<HashMap<String, Arc<crate::clieng::Eng>>> }
 
 impl Engines {
-    pub fn alive(&self, id: &str) -> bool { self.stream.lock().unwrap().contains_key(id) || self.cli.lock().unwrap().contains_key(id) }
+    pub fn alive(&self, id: &str) -> bool { self.stream.lock().unwrap().contains_key(id) || self.cli.lock().unwrap().contains_key(id) || super::remote::session_alive(id) }
 
     pub fn start(self: &Arc<Self>, id: &str, o: StartOpts, tx: Tx) -> Result<(), String> {
         if self.alive(id) { return Ok(()) }
         if std::env::var("TERN_NO_ENGINE").is_ok() { return Err("Claude is off (UI test)".into()) }
+        // a folder on another Mac: Claude runs there (Stream engine), its lines come back on the same channel
+        if super::remote::is_remote(&o.cwd) {
+            let mut o2 = StartOpts { add_dirs: o.add_dirs.iter().map(|d| super::remote::split(d).map(|(_, p)| p.to_string()).unwrap_or(d.clone())).collect(), ..o };
+            let cwd = std::mem::take(&mut o2.cwd);
+            return super::remote::session_start(id, &cwd, live_args(&o2), o2.model.clone().unwrap_or_default(), tx)
+        }
         if o.engine_cli { return self.start_cli(id, o, tx) }
         let path = format!("{}:/opt/homebrew/bin:/usr/local/bin", std::env::var("PATH").unwrap_or_default());
         let mut child: Child = Command::new(crate::backend::claude_bin()).args(live_args(&o)).current_dir(&o.cwd).env("PATH", path).env("TERN_SESSION_MODEL", o.model.clone().unwrap_or_default()).envs(STREAM_ENV)
@@ -51,7 +57,8 @@ impl Engines {
         self.stream.lock().unwrap().insert(id.to_string(), (pid, stdin));
         let (stdout, stderr) = (child.stdout.take().unwrap(), child.stderr.take().unwrap());
         let (t2, i2) = (tx.clone(), id.to_string());
-        std::thread::spawn(move || { let mut err = String::new(); for l in BufReader::new(stderr).lines().map_while(Result::ok) { err.push_str(&l); err.push('\n'); } if !err.trim().is_empty() { let _ = t2.unbounded_send((i2, EngineEv::Stderr(err))); } });
+        // stderr is shown when Claude ends; the folder-trust notice goes at once (the chat offers to trust the folder)
+        std::thread::spawn(move || { let mut err = String::new(); for l in BufReader::new(stderr).lines().map_while(Result::ok) { if super::trust::is_untrusted_notice(&l) { let _ = t2.unbounded_send((i2.clone(), EngineEv::Stderr(l))); continue } err.push_str(&l); err.push('\n'); } if !err.trim().is_empty() { let _ = t2.unbounded_send((i2, EngineEv::Stderr(err))); } });
         let (me, i3) = (self.clone(), id.to_string());
         std::thread::spawn(move || {
             for l in BufReader::new(stdout).lines().map_while(Result::ok) { let _ = tx.unbounded_send((i3.clone(), EngineEv::Line(l))); }
@@ -82,6 +89,7 @@ impl Engines {
 
     /// A stream-json line for the session (a message, a control request or response).
     pub fn write(&self, id: &str, line: &str) -> Result<(), String> {
+        if super::remote::session_alive(id) { return super::remote::session_send(id, line) }
         if let Some(e) = self.cli.lock().unwrap().get(id).cloned() { return e.write(line) }
         let mut m = self.stream.lock().unwrap();
         let (_, stdin) = m.get_mut(id).ok_or("not-running")?;
@@ -90,6 +98,7 @@ impl Engines {
     pub fn keys(&self, id: &str, data: &str) -> Result<(), String> { self.cli.lock().unwrap().get(id).cloned().ok_or("not-running")?.keys(data) }
     pub fn resize(&self, id: &str, cols: u16, rows: u16) { if let Some(e) = self.cli.lock().unwrap().get(id).cloned() { e.resize(cols, rows); } }
     pub fn stop(&self, id: &str) {
+        super::remote::session_stop(id);
         if let Some(e) = self.cli.lock().unwrap().remove(id) { e.stop(); }
         if let Some((pid, stdin)) = self.stream.lock().unwrap().remove(id) { drop(stdin); let _ = Command::new("kill").arg(pid.to_string()).status(); }
     }
