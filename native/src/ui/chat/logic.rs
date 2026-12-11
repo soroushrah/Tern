@@ -72,6 +72,8 @@ pub struct Live {
     pub verify_wait: std::collections::HashSet<String>,
     /// Inbox items already verified (checks started or report released)
     pub verified: std::collections::HashSet<String>,
+    /// the task whose turn's checkpoint is still being made, per session
+    pub verify_task: HashMap<String, String>,
     pub team_warned: HashSet<String>,
     pub live: HashSet<String>,
     pub intentional_stop: HashSet<String>,
@@ -383,6 +385,7 @@ impl Workspace {
                 if still {
                     w.kill(&sid);
                     if let Some(s) = w.sess_mut(&sid) { let lt = s.convo.last_total; session::reduce(&mut s.convo, Ev::Result { error: false, interrupted: true, text: String::new(), cost: lt, ms: 0, turns: 0, usage: Usage::default(), windows: HashMap::new(), denials: vec![], model: None }, claude::now_ms()); s.convo.last_total = 0.0; }
+                    w.team_turn_end_ex(&sid, false, true, cx); // killed after Stop: the task ends as stopped
                     cx.notify();
                 }
             });
@@ -702,13 +705,15 @@ impl Workspace {
             EngineEv::Exited(_) => {
                 if id.ends_with("~helper") { self.chat.helpers.remove(&id); return }
                 self.chat.live.remove(&id);
+                let mut crashed = false;
                 let planned = self.chat.intentional_stop.remove(&id);
                 if let Some(s) = self.sess_mut(&id) {
                     s.convo.last_total = 0.0;
                     // messages Claude had not taken in yet: kept, to be sent again
                     for q in std::mem::take(&mut s.convo.queued) { s.queue.push(q.text); }
-                    if is_busy(s) && !planned { s.convo.status = Status::Error; s.convo.msgs.push(Msg::Error { text: "Claude stopped unexpectedly. Send another message to resume the conversation.".into() }); }
+                    if is_busy(s) && !planned { crashed = true; s.convo.status = Status::Error; s.convo.msgs.push(Msg::Error { text: "Claude stopped unexpectedly. Send another message to resume the conversation.".into() }); }
                 }
+                if crashed { self.team_task_died(&id, "Its Claude stopped unexpectedly (the process ended). Send the task again to redo it.", cx); }
                 cx.notify(); return
             }
         };
@@ -779,7 +784,7 @@ impl Workspace {
         let name = self.proj_of(id).map(|p| p.name.clone()).unwrap_or_default();
         let wt = self.sess(id).is_some_and(|s| s.wt.is_some());
         let focused = cx.windows().iter().any(|_| self.window_active);
-        let mut after: Option<bool> = None;
+        let mut after: Option<(bool, bool)> = None;
         // Claude's database change on a connection set to Auto: Tern answers the question itself (no card to click)
         let db_auto = match &ev { Ev::Perm { request_id, tool, input, .. } if tool == "mcp__tern-db__db_execute" => {
             let key = input["connection"].as_str().unwrap_or("");
@@ -804,7 +809,7 @@ impl Workspace {
             },
             Ev::Perm { .. } if db_auto.is_some() => {}
             Ev::Perm { tool, input, .. } if !focused => files::notify(&format!("{name} needs your answer"), &match tool.as_str() { "AskUserQuestion" => input["questions"][0]["question"].as_str().unwrap_or("A question").chars().take(180).collect::<String>(), "ExitPlanMode" => "A plan to approve".to_string(), t => format!("May it use {}?", t.trim_start_matches("mcp__tern-db__").trim_start_matches("mcp__")) }),
-            Ev::Result { error, .. } => after = Some(*error),
+            Ev::Result { error, interrupted, .. } => after = Some((*error, *interrupted)),
             // Claude Code's own word that a push went out, or a pull / merge request was opened (the surest sign)
             Ev::Vcs { kind } if kind == "push" => { crate::core::gitsound::play(crate::core::gitsound::GitEv::Push, self.saved.settings.sounds.get(crate::core::gitsound::GitEv::Push)); }
             Ev::Published { action, .. } if action == "created" => { crate::core::gitsound::play(crate::core::gitsound::GitEv::Mr, self.saved.settings.sounds.get(crate::core::gitsound::GitEv::Mr)); }
@@ -822,7 +827,7 @@ impl Workspace {
         }
         if let Some(s) = self.sess_mut(id) { session::reduce(&mut s.convo, ev, claude::now_ms()); }
         if let Some(rid) = db_auto { self.answer_card(id, &rid, Some("allow"), Some("auto (database setting)".into()), None, cx); }
-        if let Some(failed) = after { self.on_turn_end(id, failed, cx); self.team_turn_end(id, failed, cx); }
+        if let Some((failed, stopped)) = after { self.on_turn_end(id, failed, cx); self.team_turn_end_ex(id, failed, stopped, cx); }
     }
     /// A turn finished: checkpoint, unread dot, refresh files, notify, send the next queued message, suggestion.
     fn on_turn_end(&mut self, sid: &str, failed: bool, cx: &mut Context<Self>) {

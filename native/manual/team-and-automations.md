@@ -88,7 +88,18 @@ steps) in their own words. Text read from apps is passed to Claude as data, mark
   "N checks fail" with the last lines: proof that does not depend on the agent's own word.
 - Tern checks work that changed files; work that changed none (a review, a summary, an answer) is not checked and
   never sent back. The report goes to whoever handed the task out once the checks are done, with their result ("Tern's
-  checks: all pass" / "1 of 2 fail … Look before approving"); during fix rounds only the last report goes.
+  checks: all pass" / "1 of 2 fail … Look before approving") or why none ran ("not run (no files changed)", "none set
+  for this project", "not run (the project is on another Mac)"); during fix rounds only the last report goes. While
+  Tern checks, the worker reads "Tern checking its work", its manager "waiting for 1 report · Tern checking", and Now
+  has a "Tern is checking" card; `tern_sessions` says it too. `tern_send` with wait_seconds answers once the checks are
+  done, with their result.
+- Each check command runs with CI=1 (no watch modes, no prompts) and a time limit (10 minutes; `tern_project_checks`
+  {time_limit_min}); past it Tern stops it and it counts as failed. "Stop" next to "Tern is running the checks…" (or
+  `tern_inbox` op stop_checks) stops them.
+- Stopping a worker (Stop, Esc) ends its task as "stopped": the manager hears it with what it had said so far, nothing
+  is checked or sent back, its run ends, and its next waiting task does not start by itself (it starts after the
+  worker's next turn). A worker whose Claude crashed, or that stopped working on a task without finishing it, is found
+  within a minute: its task ends as stopped the same way.
 - **Fix until the checks pass**: `tern_project_checks` {fix_tries: 2} (0 = off; shown next to the checks in the Inbox
   and in `tern_agents`). When the checks fail on finished
   work, Tern sends it back by itself to the session that did it, with the failing output, as "Fix the checks (1/2)";
@@ -110,7 +121,7 @@ steps) in their own words. Text read from apps is passed to Claude as data, mark
   to the session that did it: its report comes back to the Inbox and to its manager), "More…" (Review with a fresh
   Claude — a helper session with another model in plan mode, its verdict comes to the Inbox —, Open its session, Run
   the checks again, Dismiss). "Ask me" items have Go on / Stop. Claude: `tern_inbox` {op: list | get | approve | dismiss
-  | send_back (comment) | merge | commit | pr | checks | review, id, project} (merge, commit and pr answer with
+  | send_back (comment) | merge | commit | pr | checks | stop_checks | review, id, project} (merge, commit and pr answer with
   their real result — a conflict or a failure leaves the item open; pr pushes to the branch's pull request when it has
   one already; op get shows its link; checks runs them again) (`project`: another project's Inbox, by its name).
 - The checks line at the top ("Tern runs: …" or "No checks") with "Ask Claude to add checks" / "Change" (Claude looks

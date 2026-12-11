@@ -58,7 +58,15 @@ impl Workspace {
                             let start = std::time::Instant::now();
                             loop {
                                 cx.background_executor().timer(std::time::Duration::from_millis(500)).await;
-                                let r = w.update(cx, |w, _| w.saved.projects.iter().find(|p| p.id == pid2).and_then(|p| p.team.iter().find(|x| x.id == tid)).filter(|x| x.status == "done" || x.status == "failed" || x.status == "cancelled").map(|x| format!("{} · {}\n{}", x.title, x.status, x.report.clone().unwrap_or_default())));
+                                // done, and checked by Tern (its report is no longer held for the checks)
+                                let r = w.update(cx, |w, _| w.saved.projects.iter().find(|p| p.id == pid2).and_then(|p| {
+                                    let x = p.team.iter().find(|x| x.id == tid)?;
+                                    if !matches!(x.status.as_str(), "done" | "failed" | "cancelled" | "stopped") { return None }
+                                    let item = p.inbox.iter().find(|i| i.task.as_deref() == Some(x.id.as_str()));
+                                    if item.is_some_and(|i| i.hold.is_some()) { return None }
+                                    let checks = item.map(|i| if i.checks.is_empty() { String::new() } else { format!("\n\nTern's checks: {}", i.checks.iter().map(|c| format!("{} {}", c.0, if c.1 { "passed" } else { "FAILED" })).collect::<Vec<_>>().join("; ")) }).unwrap_or_default();
+                                    Some(format!("{} · {}\n{}{checks}", x.title, x.status, x.report.clone().unwrap_or_default()))
+                                }));
                                 match r { Ok(Some(t)) => { crate::core::db::mcp::web_reply(n, Ok(t)); return } Err(_) => return, _ => {} }
                                 if start.elapsed().as_secs() >= wait { let (p3, t3) = (pid2.clone(), tid.clone()); let _ = w.update(cx, move |w, _| { if let Some(x) = w.saved.projects.iter_mut().find(|q| q.id == p3).and_then(|q| q.team.iter_mut().find(|x| x.id == t3)) { x.waiter = false; } }); crate::core::db::mcp::web_reply(n, Ok(format!("Still working on task {tid}; its report comes to you as a message when it finishes."))); return }
                             }
@@ -116,10 +124,11 @@ impl Workspace {
                         let id2 = id.to_string(); self.wt_merge_then(&sid, cx, move |w, r, cx| match r { Ok(()) => { w.inbox_state(&id2, "approved", cx); crate::core::db::mcp::web_reply(n, Ok("Merged into its base branch; approved".into())) } Err(e) => crate::core::db::mcp::web_reply(n, Err(format!("Not merged (the item stays open): {e}"))) }); }
                     "commit" => { if item.files.is_empty() { return reply(Err("No files recorded for this item".into())) } if self.sess(item.sid.as_deref().unwrap_or("")).is_some_and(|s| s.wt.as_ref().is_some_and(|w| !w.merged)) { return reply(Err("Its session has a worktree: use op merge".into())) } self.inbox_commit_then(id, Some(n), cx); }
                     "pr" => { self.inbox_pr_then(id, Some(n), cx); }
+                    "stop_checks" => { crate::ui::team::stop_checks(id); reply(Ok("Stopped its checks (the ones not started are skipped; the item keeps what ran)".into())) }
                     "checks" => { self.inbox_run_checks(&p.id, id, cx); reply(Ok("Running the project's checks again; op get shows the result when they finish".into())) }
                     "send_back" => { if item.sid.is_none() { return reply(Err("No session did this".into())) } let c = a["comment"].as_str().unwrap_or(""); if c.trim().is_empty() { return reply(Err("Give the comment".into())) } self.inbox_send_back(id, c, cx); reply(Ok("Sent back as a new task: the session's report comes back (to the Inbox, and to its manager)".into())) }
                     "review" => { self.inbox_fresh_review(id, cx); reply(Ok("A fresh Claude is reviewing it; its verdict comes to the Inbox".into())) }
-                    _ => reply(Err("op: list, get, approve, dismiss, send_back, merge, commit, pr, checks, review".into())),
+                    _ => reply(Err("op: list, get, approve, dismiss, send_back, merge, commit, pr, checks, stop_checks, review".into())),
                 }
             }
             "tern_answer" => {
@@ -172,7 +181,8 @@ impl Workspace {
             "tern_project_checks" => {
                 let list: Vec<String> = a["checks"].as_array().map(|v| v.iter().filter_map(|x| x.as_str()).map(str::to_string).filter(|x| !x.trim().is_empty()).collect()).unwrap_or_default();
                 let fix = a["fix_tries"].as_u64().map(|n| n.min(20) as u32);
-                if let Some(q) = self.saved.projects.iter_mut().find(|q| q.id == pid) { if a["checks"].is_array() { q.checks = list.clone(); } if let Some(n) = fix { q.checks_fix = n; } }
+                let lim = a["time_limit_min"].as_u64().map(|n| n.clamp(1, 240) as u32);
+                if let Some(q) = self.saved.projects.iter_mut().find(|q| q.id == pid) { if a["checks"].is_array() { q.checks = list.clone(); } if let Some(n) = fix { q.checks_fix = n; } if let Some(n) = lim { q.checks_limit = n; } }
                 let (list, fixn) = self.saved.projects.iter().find(|q| q.id == pid).map(|q| (q.checks.clone(), q.checks_fix)).unwrap_or_default();
                 self.persist(); cx.notify();
                 reply(Ok(if list.is_empty() { "No checks: Tern runs none.".into() } else { format!("Tern now runs on finished work: {}{}", list.join("; "), if fixn > 0 { format!(". When they fail, the work goes back with their output, up to {fixn} time(s)") } else { String::new() }) }))

@@ -23,6 +23,8 @@ pub struct AutoState {
     /// when this Tern started; work begun before it was cut off by a quit or crash
     pub boot: u64,
     pub reconciled: bool,
+    /// tasks "working" whose session was not busy at the last tick (dead at the next one)
+    pub suspect: std::collections::HashSet<String>,
 }
 
 /// An automation turned on, made or given a new trigger: a daily job waits for its next time (never runs at once
@@ -63,11 +65,17 @@ impl Workspace {
 
     /// Every 20 s: schedules and watches that are due, files that changed, waits that ran out.
     pub fn auto_tick(&mut self, cx: &mut Context<Self>) {
+        // the team's own upkeep (no Claude calls): what a quit left, tasks whose session died
+        if !self.auto.reconciled { self.auto.reconciled = true; self.team_reconcile(cx); }
+        let busy = |w: &Self, sid: &str| w.sess(sid).is_some_and(|s| matches!(s.convo.status, crate::core::session::Status::Working | crate::core::session::Status::Waiting));
+        let idle: Vec<(String, String)> = self.saved.projects.iter().flat_map(|p| p.team.iter()).filter(|t| t.status == "working").filter(|t| !busy(self, &t.to) && !self.chat.verify_wait.contains(&t.to)).map(|t| (t.id.clone(), t.to.clone())).collect();
+        let dead: Vec<String> = idle.iter().filter(|(id, _)| self.auto.suspect.contains(id)).map(|(_, s)| s.clone()).collect();
+        self.auto.suspect = idle.into_iter().map(|(id, _)| id).collect();
+        for sid in dead { self.team_task_died(&sid, "Its session stopped working on it without finishing (it crashed, was stopped or closed its turn early).", cx); }
         if std::env::var("TERN_NO_ENGINE").is_ok() && std::env::var("TERN_AUTOMATION_FAKE").is_err() { return }
         let now = au::now();
         let (hm, day0, wd) = local_now();
         self.auto.day0 = day0;
-        if !self.auto.reconciled { self.auto.reconciled = true; self.team_reconcile(cx); }
         // a "Wait for the report" with a time limit that ran out (also while paused or off)
         let all: Vec<Automation> = self.saved.automations.clone();
         for a in &all {
@@ -189,6 +197,7 @@ impl Workspace {
     /// After a quit, crash or restart: tasks and runs that were working when Tern closed end as interrupted (whoever
     /// asked is not woken; the Inbox says so); tasks still waiting are handed out; an Ask me keeps waiting.
     pub fn team_reconcile(&mut self, cx: &mut Context<Self>) {
+        self.auto.reconciled = true;
         let boot = if self.auto.boot == 0 { au::now() } else { self.auto.boot };
         let busy = |w: &Self, sid: &str| w.sess(sid).is_some_and(|s| matches!(s.convo.status, crate::core::session::Status::Working | crate::core::session::Status::Waiting));
         let mut cut: Vec<(String, crate::core::team::TeamTask)> = vec![];
@@ -203,6 +212,8 @@ impl Workspace {
         let queued = |rid: &str| self.saved.projects.iter().flat_map(|p| p.team.iter()).any(|t| t.run.as_deref() == Some(rid) && t.status == "sent");
         let runs: Vec<(String, String, bool)> = self.saved.automations.iter().flat_map(|a| a.runs.iter().filter(|r| r.started < boot && (r.status == "running" || (r.status == "waiting" && !matches!(a.steps.get(r.at), Some(Step::AskMe { .. })) && !queued(&r.id)))).map(|r| (a.id.clone(), r.id.clone(), r.dry)).collect::<Vec<_>>()).collect();
         for (aid, rid, _) in runs { self.auto_finish(&aid, &rid, "failed", "Interrupted: Tern was closed while this ran. Run again with this item to redo it.", cx); }
+        let held: Vec<(String, String)> = self.saved.projects.iter().flat_map(|p| p.inbox.iter().filter(|i| i.hold.is_some()).map(|i| (p.id.clone(), i.id.clone()))).collect();
+        for (pid, iid) in held { self.team_verify(&pid, &iid, cx); }
         let waiting: Vec<String> = self.saved.projects.iter().flat_map(|p| p.team.iter().filter(|t| t.status == "sent").map(|t| t.to.clone())).collect::<std::collections::BTreeSet<_>>().into_iter().collect();
         for sid in waiting { if !busy(self, &sid) { self.team_deliver(&sid, cx); } }
         self.persist(); cx.notify();
@@ -251,7 +262,7 @@ impl Workspace {
                 if open && !run.dry { if let Some(r) = self.auto_run_mut(aid, rid) { r.status = "waiting".into(); r.log.push("Waiting for its session's report".into()); } self.persist(); cx.notify(); return }
                 let done = run.report.clone().unwrap_or_else(|| run.log.last().cloned().unwrap_or_default()); self.auto_finish(aid, rid, "done", &done, cx); return };
             let uses_report = match &step { Step::Act { prompt, .. } | Step::Filter { prompt, .. } => prompt.contains("{{report}}"), Step::Send { text } | Step::Notify { text } | Step::AskMe { text } => text.contains("{{report}}"), _ => false };
-            if uses_report && run.report.is_none() && !run.dry && self.saved.projects.iter().flat_map(|p| p.team.iter()).any(|t| t.run.as_deref() == Some(rid) && (t.status == "sent" || t.status == "working")) {
+            if uses_report && !run.dry && self.saved.projects.iter().flat_map(|p| p.team.iter()).any(|t| t.run.as_deref() == Some(rid) && (t.status == "sent" || t.status == "working")) {
                 // it needs the report: wait for it here, as a Wait step would
                 if let Some(r) = self.auto_run_mut(aid, rid) { r.status = "waiting".into(); r.log.push(format!("Waiting for the report before \"{}\"", step.label())); }
                 self.persist(); cx.notify(); return
