@@ -17,7 +17,7 @@ pub enum Msg {
     /// host → guest: its user is being asked
     Waiting,
     /// host → guest: in; the host's home folder (to browse from)
-    Welcome { home: String, #[serde(default)] name: String },
+    Welcome { home: String, #[serde(default)] name: String, #[serde(default)] version: String },
     /// host → guest: not let in, and why
     Denied { why: String },
     Req { id: u64, op: Op },

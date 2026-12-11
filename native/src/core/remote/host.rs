@@ -18,6 +18,8 @@ pub enum HostEv {
     Joined { name: String, id: String },
     Left { name: String, id: String },
     WrongPassword { name: String, locked_min: Option<u64> },
+    /// a guest asks this Tern to update itself (when Claude is done here)
+    UpdateWanted { name: String },
     /// the question is over (answered, or nobody answered in time): its card goes away
     AskEnded { ask: u64, timed_out: bool },
 }
@@ -34,7 +36,7 @@ fn input(mut w: Box<dyn Write + Send>) -> std::sync::mpsc::Sender<Vec<u8>> {
     std::thread::spawn(move || { while let Ok(b) = rx.recv() { if w.write_all(&b).and_then(|_| w.flush()).is_err() { break } } });
     tx
 }
-struct HostSess { pid: u32, stdin: Option<std::sync::mpsc::Sender<Vec<u8>>>, pty: Option<Box<dyn portable_pty::MasterPty + Send>>, log: VecDeque<(u64, SessEv)>, next: u64, sink: Option<(u64, mpsc::UnboundedSender<Msg>)>, done: bool }
+struct HostSess { /** a guest's Claude is in a turn (a message sent, no result yet) */ busy: bool, pid: u32, stdin: Option<std::sync::mpsc::Sender<Vec<u8>>>, pty: Option<Box<dyn portable_pty::MasterPty + Send>>, log: VecDeque<(u64, SessEv)>, next: u64, sink: Option<(u64, mpsc::UnboundedSender<Msg>)>, done: bool }
 
 pub struct Inner {
     dir: PathBuf,
@@ -82,6 +84,8 @@ impl Host {
         self.update(|c| c.trusted.retain(|t| t.id != id));
         for (_, (_, gid, conn)) in self.inner.guests.lock().unwrap().iter() { if gid == id { conn.close(1u32.into(), b"removed"); } }
     }
+    /// A guest's Claude is in a turn here (an update waits for it).
+    pub fn busy(&self) -> bool { self.inner.sess.lock().unwrap().values().any(|s| s.busy && !s.done) }
     /// Disconnect everyone (access turned off, or a new ID).
     pub fn disconnect_all(&self) { for (_, (_, _, conn)) in self.inner.guests.lock().unwrap().iter() { conn.close(2u32.into(), b"off"); } }
 }
@@ -116,7 +120,7 @@ async fn let_in(inner: &Arc<Inner>, guest: &str, send: &mut iroh::endpoint::Send
     let Ok(Msg::Hello { name, version, .. }) = read_msg(recv).await else { return None };
     let name: String = name.chars().take(80).collect();
     if version != VERSION { let _ = write_msg(send, &Msg::Denied { why: format!("The other Mac has a different Tern (protocol {version}, here {VERSION}). Update both to the same version.") }).await; return None }
-    let welcome = |home: String| Msg::Welcome { home, name: inner.name.clone() };
+    let welcome = |home: String| Msg::Welcome { home, name: inner.name.clone(), version: crate::core::update::current().to_string() };
     let home = std::env::var("HOME").unwrap_or_else(|_| "/".into());
     if inner.cfg.lock().unwrap().is_trusted(guest) {
         inner.cfg.lock().unwrap().trust(guest, &name, now_ms()); inner.cfg.lock().unwrap().save_in(&inner.dir);
@@ -185,9 +189,16 @@ async fn handle(inner: &Arc<Inner>, guest: &str, no: u64, tx: &mpsc::UnboundedSe
             let key = format!("{guest}/{sid}");
             let mut m = inner.sess.lock().unwrap();
             let s = m.get_mut(&key).filter(|s| !s.done).ok_or("not-running")?;
+            if line.contains("\"type\":\"user\"") { s.busy = true; }
             let mut b = line.into_bytes(); b.push(b'\n');
             s.stdin.as_ref().ok_or("not-running")?.send(b).map_err(|_| "not-running".to_string())?;
             json!(true)
+        }
+        // update this Tern (asked from the other Mac): the window does it, after Claude is done here
+        Op::Call { f, .. } if f == "update" => {
+            if crate::core::update::running_app().is_none() { return Err("The other Mac runs a development build of Tern: it cannot update itself".into()) }
+            let name = inner.guests.lock().unwrap().get(&no).map(|g| g.0.clone()).unwrap_or_default();
+            (inner.ui)(HostEv::UpdateWanted { name }); json!("started")
         }
         Op::Call { f, args } => { let g = guest.to_string(); let _ = g; blocking(move || call(&f, &args)).await? }
         Op::PtyOpen { tid, cwd, cmd, rows, cols, task_env, java_home, android_home } => {
@@ -240,12 +251,13 @@ fn spawn_claude(inner: &Arc<Inner>, key: &str, sid: &str, args: &[String], cwd: 
         .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| format!("Could not start claude on the other Mac: {e}"))?;
     let pid = child.id();
     let (stdout, stderr) = (child.stdout.take().unwrap(), child.stderr.take().unwrap());
-    inner.sess.lock().unwrap().insert(key.to_string(), HostSess { pid, stdin: child.stdin.take().map(|s| input(Box::new(s))), pty: None, log: VecDeque::new(), next: 0, sink: Some((no, tx.clone())), done: false });
+    inner.sess.lock().unwrap().insert(key.to_string(), HostSess { busy: false, pid, stdin: child.stdin.take().map(|s| input(Box::new(s))), pty: None, log: VecDeque::new(), next: 0, sink: Some((no, tx.clone())), done: false });
     let push = { let inner = inner.clone(); let (key, sid) = (key.to_string(), sid.to_string()); move |ev: SessEv| {
         let mut m = inner.sess.lock().unwrap();
         let Some(s) = m.get_mut(&key).filter(|s| s.pid == pid) else { return };
         s.next += 1; let seq = s.next;
-        if matches!(ev, SessEv::Exited(_)) { s.done = true; s.stdin = None; }
+        if matches!(ev, SessEv::Exited(_)) { s.done = true; s.stdin = None; s.busy = false; }
+        if let SessEv::Line(l) = &ev { if l.contains("\"type\":\"result\"") { s.busy = false; } }
         if let Some((_, tx)) = &s.sink { if tx.send(Msg::Ev { sid: sid.clone(), seq, ev: ev.clone() }).is_err() { s.sink = None; } }
         s.log.push_back((seq, ev)); while s.log.len() > LOG_MAX { s.log.pop_front(); }
     } };
@@ -277,7 +289,7 @@ fn spawn_pty(inner: &Arc<Inner>, key: &str, tid: &str, cwd: &str, cmd: Option<&s
     let pid = child.process_id().unwrap_or(0);
     let mut reader = pair.master.try_clone_reader().map_err(|e| e.to_string())?;
     let writer = pair.master.take_writer().map_err(|e| e.to_string())?;
-    inner.sess.lock().unwrap().insert(key.to_string(), HostSess { pid, stdin: Some(input(writer)), pty: Some(pair.master), log: VecDeque::new(), next: 0, sink: Some((no, tx.clone())), done: false });
+    inner.sess.lock().unwrap().insert(key.to_string(), HostSess { busy: false, pid, stdin: Some(input(writer)), pty: Some(pair.master), log: VecDeque::new(), next: 0, sink: Some((no, tx.clone())), done: false });
     let (inner2, key2, tid2) = (inner.clone(), key.to_string(), tid.to_string());
     let push = move |ev: SessEv| {
         let mut m = inner2.sess.lock().unwrap();
@@ -336,7 +348,7 @@ fn spawn_proc(inner: &Arc<Inner>, key: &str, tid: &str, bin: &str, args: &[Strin
     let mut child = Command::new(bin).args(args).current_dir(cwd).env("PATH", crate::backend::extras::full_path()).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|e| e.to_string())?;
     let pid = child.id();
     let mut out = child.stdout.take().ok_or("no output")?;
-    inner.sess.lock().unwrap().insert(key.to_string(), HostSess { pid, stdin: child.stdin.take().map(|s| input(Box::new(s))), pty: None, log: VecDeque::new(), next: 0, sink: Some((no, tx.clone())), done: false });
+    inner.sess.lock().unwrap().insert(key.to_string(), HostSess { busy: false, pid, stdin: child.stdin.take().map(|s| input(Box::new(s))), pty: None, log: VecDeque::new(), next: 0, sink: Some((no, tx.clone())), done: false });
     let (inner2, key2, tid2) = (inner.clone(), key.to_string(), tid.to_string());
     let push = move |ev: SessEv| {
         let mut m = inner2.sess.lock().unwrap();

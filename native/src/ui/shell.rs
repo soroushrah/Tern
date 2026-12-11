@@ -151,7 +151,7 @@ impl Workspace {
         crate::core::remote::set_ui(remote_tx);
         cx.spawn_in(window, async move |w, cx| { while remote_rx.next().await.is_some() { while let Ok(Some(_)) = remote_rx.try_next() {} if w.update_in(cx, |w, window, cx| w.pump_remote(window, cx)).is_err() { break } } }).detach();
         if std::env::var("TERN_NO_ENGINE").is_err() || std::env::var("TERN_REMOTE_LOCAL").is_ok() {
-            crate::core::remote::resume_access();
+            if crate::core::instance::is_main() { crate::core::remote::resume_access(); }
             crate::core::awake::apply(&saved.settings.keep_awake);
             for id in saved.projects.iter().filter_map(|p| crate::core::remote::split(&p.root).map(|x| x.0.to_string())).collect::<std::collections::BTreeSet<_>>() { let _ = crate::core::remote::link(&id); }
         }
@@ -211,7 +211,8 @@ impl Workspace {
         let (km, src) = crate::core::keymap::load(); w.keymap = km; w.keymap_source = src;
         w.lsp.off.store(std::env::var("TERN_NO_ENGINE").is_ok(), std::sync::atomic::Ordering::Relaxed);
         w.refresh_project();
-        w.start_update_checks(cx);
+        // updates are left to the first window (one app to replace)
+        if crate::core::instance::is_main() { w.start_update_checks(cx); }
         w.check_claude_health(cx);
         if let Some(kept) = store::BROKEN_STATE.lock().unwrap().take() { w.flash(&format!("Your saved sessions could not be read. The file was kept: {kept}"), cx); }
         cx.set_global(WsHandle(cx.weak_entity()));
@@ -372,6 +373,8 @@ impl Workspace {
                 .on_click(cx.listener(move |w, _, _, cx| { w.switch_project(&id); cx.notify(); }))
         });
         div().h(px(48.)).flex_none().flex().items_center().gap(px(14.)).pl(px(86.)).pr(px(14.))
+            // Tern open a second time: say which window this is (each has its own projects)
+            .when(!crate::core::instance::is_main(), |d| d.child(div().px(px(8.)).h(px(22.)).flex().items_center().rounded(px(6.)).bg(t.chip).text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(t.mu).child(format!("Window {}", crate::core::instance::n()))))
             .child(div().flex().gap(px(4.)).items_center().children(tabs)
                 .child(iconbtn(t).id("open-folder").hover(|s| s.bg(t.hover)).child(icon("plus", 16., t.mu)).on_click(cx.listener(|w, _, _, cx| w.pick_folder(cx))))
                 // the globe: your Macs (menu), or Connect to a Mac

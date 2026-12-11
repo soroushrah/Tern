@@ -26,7 +26,12 @@ pub fn rt() -> &'static tokio::runtime::Runtime {
 }
 
 /// Where the key, password check and trusted Macs are kept (next to the saved state).
-pub fn dir() -> PathBuf { super::store::state_path().parent().map(|p| p.join("remote")).unwrap_or_else(|| PathBuf::from("remote")) }
+pub fn dir() -> PathBuf {
+    let n = super::instance::n();
+    // another window has its own ID for connecting (the first window serves remote access)
+    let name = if n > 1 { format!("remote-{n}") } else { "remote".to_string() };
+    super::store::state_path().parent().map(|p| p.join(&name)).unwrap_or_else(|| PathBuf::from(name))
+}
 
 pub fn is_remote(path: &str) -> bool { path.starts_with(SCHEME) }
 /// `tern://<ID>/a/b` → (ID, "/a/b")
@@ -119,6 +124,7 @@ pub fn my_id() -> String { auth::secret_key().public().to_string() }
 pub fn host_cfg() -> auth::HostCfg { auth::HostCfg::load_in(&dir()) }
 /// Turn remote access on or off (off: everyone connected is disconnected, nobody new gets in).
 pub fn set_access(on: bool) -> Result<(), String> {
+    if on && !super::instance::is_main() { return Err("Remote access is served by your first Tern window (Settings → Remote access there)".into()) }
     let s = svc()?;
     let mut h = s.host.lock().unwrap();
     if on {
@@ -143,6 +149,10 @@ pub fn answer(ask: u64, allow: bool) { with_host(|h| h.answer(ask, allow)); }
 pub fn remove_trusted(id: &str) { let id = id.to_string(); let r = with_host(|h| h.remove(&id)); if r.is_none() { update_host(|c| c.trusted.retain(|t| t.id != id)); } }
 /// Disconnect a Mac working on this one; it must be let in again to come back.
 pub fn kick(id: &str) { remove_trusted(id); }
+/// A guest's Claude is in a turn on this Mac.
+pub fn host_busy() -> bool { with_host(|h| h.busy()).unwrap_or(false) }
+/// Ask the other Mac's Tern to update itself (it waits for Claude there); Err when it cannot.
+pub fn update_other(root: &str) -> Result<(), String> { call(root, "update", serde_json::json!({})).map(|_| ()) }
 pub fn guests() -> Vec<(String, String)> { with_host(|h| h.guests()).unwrap_or_default() }
 
 /// A new ID: the old one stops working at once; everyone must be let in again.
@@ -485,7 +495,7 @@ mod link_tests {
             let p = pair("ask", "/usr/bin/false", Some(true)).await;
             let l = link(&p, None, Default::default());
             let s = until(&l, |s| s.online()).await;
-            assert!(matches!(s, LinkState::Online { ref home, .. } if !home.is_empty()));
+            assert!(matches!(s, LinkState::Online { ref home, ref version, .. } if !home.is_empty() && !version.is_empty()));
             assert_eq!(asked(&p), 1, "asked once");
             std::fs::write(p.hdir.join("hello.txt"), "hi there").unwrap();
             let v = l.call(Op::ListDir { path: p.hdir.to_string_lossy().into() }).await.unwrap();
@@ -850,5 +860,35 @@ mod busy_tests {
         assert!(out.contains("TERM-OK"), "a terminal ran: {out:?}");
         super::proc_kill("busy1");
         let _ = std::fs::remove_dir_all(&home.dir);
+    }
+}
+
+#[cfg(test)]
+mod update_tests {
+    use super::host::HostEv;
+    /// The other Mac says which Tern it runs; asked to update, it is told (its window then updates when Claude is
+    /// done there); while a guest's Claude is in a turn, it counts as busy.
+    #[test]
+    fn the_other_macs_tern_can_be_updated_from_here() {
+        let _g = super::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let bin = super::testkit::fake_claude("upd");
+        let home = super::testkit::home("upd", &bin.to_string_lossy());
+        let root = super::join(&home.id, &home.dir.to_string_lossy());
+        let l = super::link(&home.id).unwrap();
+        super::rt().block_on(async { l.online(std::time::Duration::from_secs(10)).await.unwrap() });
+        assert!(matches!(l.state(), super::LinkState::Online { ref version, .. } if version == crate::core::update::current()), "{:?}", l.state());
+        // a guest's Claude in a turn: busy until its result
+        super::rt().block_on(async { l.start("u1", vec![], home.dir.to_string_lossy().into(), String::new()).await.unwrap(); l.send("u1", r#"{"type":"user","message":"hi"}"#.into()).await.unwrap(); });
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(home.host.busy(), "a turn is going on there");
+        super::rt().block_on(async { l.send("u1", r#"{"type":"result","subtype":"success"}"#.into()).await.unwrap(); });
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(!home.host.busy(), "the turn ended (its result came)");
+        // update: a test build is not an installed app, so it says it cannot
+        let r = super::update_other(&root);
+        assert!(r.as_ref().is_err_and(|e| e.contains("development build")), "{r:?}");
+        assert!(!home.evs.lock().unwrap().iter().any(|e| matches!(e, HostEv::UpdateWanted { .. })));
+        super::rt().block_on(async { l.stop("u1").await });
+        let _ = std::fs::remove_dir_all(&home.dir); let _ = std::fs::remove_dir_all(bin.parent().unwrap());
     }
 }

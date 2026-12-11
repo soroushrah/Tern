@@ -28,6 +28,8 @@ pub struct RemoteState {
     /// a Mac is connected to this one: kept awake meanwhile (unless you turned it off then)
     pub awake_auto: bool,
     pub awake_declined: bool,
+    /// remote Macs asked to update (the banner hides meanwhile)
+    pub updating: HashSet<String>,
     /// the globe's menu is open (your Macs, Connect to a new Mac…), and where
     pub menu: bool,
     pub menu_at: Option<gpui_kit::Point<gpui_kit::Pixels>>,
@@ -192,6 +194,7 @@ impl Workspace {
                     cx.activate(true); window.activate_window();
                     self.remote.ask = Some((ask, name, id));
                 }
+                HostEv::UpdateWanted { name } => { self.upd.auto = true; self.flash(&format!("{name} asked to update Tern here: it updates when Claude is done"), cx); self.check_updates(false, cx); }
                 HostEv::AskEnded { ask, timed_out } => { if self.remote.ask.as_ref().is_some_and(|a| a.0 == ask) { self.remote.ask = None; if timed_out { self.flash("Nobody answered in 2 minutes: the other Mac stopped waiting", cx); } } }
                 HostEv::Joined { name, .. } => {
                     // someone works on this Mac now: it does not sleep meanwhile (☕ turns it off)
@@ -274,6 +277,9 @@ impl Workspace {
 
     /// Settings → Remote access.
     pub fn remote_settings(&mut self, t: &Theme, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        if !crate::core::instance::is_main() {
+            return vec![div().py(px(10.)).text_size(px(13.5)).text_color(t.mu).child(format!("This is Tern window {}. Remote access is served by your first Tern window: turn it on and copy this Mac's ID there. This window can still connect to other Macs (the globe), with an ID of its own: the other Mac asks to allow it once.", crate::core::instance::n())).into_any_element()]
+        }
         let cfg = remote::host_cfg();
         let me = remote::my_id();
         let pw = self.remote.pw_input.get_or_insert_with(|| cx.new(|cx| InputState::new(window, cx).placeholder("New password").masked(true))).clone();
@@ -316,7 +322,23 @@ impl Workspace {
         let (id, _) = remote::split(&root)?; let id = id.to_string();
         let st = self.remote.states.get(&id).cloned().unwrap_or(LinkState::Connecting);
         let (text, color, retry) = match &st {
-            LinkState::Online { .. } => return None,
+            LinkState::Online { version, host, .. } => {
+                let cur = crate::core::update::current();
+                if version.is_empty() || !crate::core::update::newer(cur, version) || self.remote.updating.contains(&id) { return None }
+                let (r1, v1) = (root.clone(), version.clone());
+                return Some(div().mx(px(8.)).mb(px(6.)).px(px(12.)).py(px(6.)).flex().items_center().gap(px(10.)).rounded(px(10.)).bg(t.island2).border_1().border_color(t.blue).text_size(px(13.))
+                    .child(icon("globe", 14., t.blue)).child(div().relative().child(probe("rm-old")).flex_1().min_w_0().child(format!("{host} has Tern {version} (this Mac {cur}). Update it from here: it restarts when Claude is done there, and reconnects by itself.")))
+                    .child(div().id("rm-update").relative().child(probe("rm-update")).cursor_pointer().h(px(24.)).px(px(10.)).flex().items_center().rounded(px(7.)).bg(t.clay).text_color(t.on_clay).text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD).child("Update it")
+                        .on_click(cx.listener(move |w, _, _, cx| {
+                            let (r2, v2, id2) = (r1.clone(), v1.clone(), id.clone()); w.remote.updating.insert(id2.clone()); cx.notify();
+                            cx.spawn(async move |w, cx| {
+                                let r = cx.background_executor().spawn(async move { crate::core::remote::update_other(&r2) }).await;
+                                let _ = w.update(cx, |w, cx| { match r { Ok(()) => w.flash("The other Mac updates when Claude is done there, then reconnects", cx),
+                                    Err(e) => { w.remote.updating.remove(&id2); w.flash(&if e.contains("does not know") { format!("Tern {v2} on the other Mac cannot be updated from here: update it there once (Tern menu → Check for Updates…)") } else { e }, cx) } } cx.notify(); });
+                            }).detach();
+                        })))
+                    .into_any_element())
+            }
             LinkState::Waiting { no_pw } => (if *no_pw { "The other Mac has no password set, so yours is not used: waiting for someone there to click Allow (Settings → Remote access there sets one).".to_string() } else { "Waiting for someone on the other Mac to click Allow (Tern there shows the question).".to_string() }, t.amber, false),
             LinkState::Connecting => ("Connecting to the other Mac…".to_string(), t.mu, false),
             LinkState::Offline(w) if w == "Disconnected" => ("Disconnected from the other Mac. Claude and terminals keep running there until you connect again.".to_string(), t.mu, true),
