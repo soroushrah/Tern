@@ -277,6 +277,9 @@ pub fn msg_row(t: &Theme, m: &Msg, c: &RowCtx, cx: &mut App) -> Option<AnyElemen
                 .when(pending && !c.plan_rev, |d| d.child(div().flex().gap(px(8.)).flex_wrap()
                     .child(primary(t).id(eid(&c.sid, c.idx, "pa")).relative().child(probe(format!("{}:{}:pa", c.sid, c.idx))).child("Approve · auto-edit").on_click(ans("allowAlways")))
                     .child(chip(t).id(eid(&c.sid, c.idx, "pb")).relative().child(probe(format!("{}:{}:pb", c.sid, c.idx))).hover(|s| s.text_color(t.tx)).child("Approve · ask each time").on_click(ans("allow")))
+                    // the plan as the team's work: this session manages, workers do the parts in parallel
+                    .child({ let (sid5, id5) = (c.sid.clone(), id.clone()); chip(t).id(eid(&c.sid, c.idx, "pt")).relative().child(probe(format!("{}:{}:pt", c.sid, c.idx))).hover(|s| s.text_color(t.tx)).flex().items_center().gap(px(5.)).child(icon("spark", 11., t.clay)).child("Approve · hand to the team")
+                        .on_click(act(&c.ws, move |w, _, cx| w.plan_to_team(&sid5, &id5, cx))) })
                     .child(chip(t).id(eid(&c.sid, c.idx, "pc")).relative().child(probe(format!("{}:{}:pc", c.sid, c.idx))).text_color(t.red).child("Keep planning…").on_click(act(&c.ws, move |w, window, cx| w.plan_feedback(&sid, &id2, true, window, cx))))))
                 .when_some(c.plan_fb.clone().filter(|_| pending && c.plan_rev), |d, fb| {
                     let (sid, id3, fb2) = (c.sid.clone(), id.clone(), fb.clone()); let (sid4, id4) = (c.sid.clone(), id.clone());

@@ -413,6 +413,7 @@ impl Workspace {
         if let (["web", "req", n], Ok(v)) = (parts.as_slice(), &r) { if v["tool"].as_str().is_some_and(|t| t.starts_with("tern_")) { if let Ok(n) = n.parse() { self.tern_request(n, v.clone(), window, cx); } return } }
         if parts.first() == Some(&"web") { self.on_web(&parts[1..], r, cx); return }
         if parts.first() == Some(&"files") { self.on_files(&parts[1..], r, cx); return }
+        if parts.first() == Some(&"auto") { self.on_auto(&parts[1..], r, cx); return }
         match parts.as_slice() {
             ["dbs", conn] => { self.db.busy.remove(*conn); self.db.databases.insert(conn.to_string(), r.map(|v| v["databases"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default()));
                 // one database set on the connection: open it

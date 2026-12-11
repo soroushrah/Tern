@@ -2364,3 +2364,141 @@ fn claudes_tern_tools_answer_from_the_window(cx: &mut TestAppContext) {
     assert!(ask(cx, "tern_action", json!({"id": "EditorDeleteLine"})).is_err(), "no text edits");
     let _ = std::fs::remove_dir_all(&root);
 }
+
+// ---------------------------------------------------------------- Agents: team, Inbox, automations
+
+fn agents_state(name: &str) -> (serde_json::Value, String) {
+    let (mut st, root) = files_state(name);
+    let base = st["projects"][0]["sessions"][0].clone();
+    let mut m = base.clone(); m["id"] = json!("s-mgr"); m["title"] = json!("Manager"); m["role"] = json!("manager"); m["msgs"] = json!([]);
+    let mut w1 = base; w1["id"] = json!("s-w1"); w1["title"] = json!("Worker 1"); w1["modelPref"] = json!("sonnet"); w1["effort"] = json!("medium"); w1["msgs"] = json!([]);
+    w1["named"] = json!(true); m["named"] = json!(true);
+    st["projects"][0]["sessions"] = json!([m, w1]);
+    st["projects"][0]["activeSession"] = json!("s-mgr");
+    (st, root)
+}
+/// A worker's turn ends with this answer (what Claude would have written).
+fn finish_turn(cx: &mut TestAppContext, h: AnyWindowHandle, ws: &Entity<Workspace>, sid: &str, answer: &str) {
+    let (sid, answer) = (sid.to_string(), answer.to_string());
+    cx.update_window(h, |_, _, cx| ws.update(cx, |w, cx| {
+        if let Some(s) = w.sess_mut(&sid) { s.convo.msgs.push(crate::core::claude::Msg::Text { text: answer.clone(), streaming: false, open: false }); s.convo.status = crate::core::session::Status::Done; }
+        w.team_turn_end(&sid, false, cx);
+    })).unwrap();
+    frame(cx, h);
+}
+
+/// A manager hands a worker a task; the worker's answer comes back to the manager as its report and lands in the Inbox
+/// (with the checks Tern ran); a second task waits until the worker is free; the Agents view shows it all.
+#[gpui_kit::test]
+fn a_manager_hands_out_tasks_and_reports_come_back(cx: &mut TestAppContext) {
+    let (st, root) = agents_state("team");
+    let (h, ws) = open(cx, st);
+    frame(cx, h);
+    let pid = cx.read(|cx| ws.read(cx).project().unwrap().id.clone());
+    let t1 = cx.update(|cx| ws.update(cx, |w, cx| w.team_send(&pid, Some("s-mgr"), "s-w1", "Fix login", "Make login work; you own src/login.ts", None, cx))).unwrap();
+    let user_msgs = |cx: &mut TestAppContext, sid: &str| cx.read(|cx| ws.read(cx).sess(sid).unwrap().convo.msgs.iter().filter_map(|m| if let crate::core::claude::Msg::User { text, .. } = m { Some(text.clone()) } else { None }).collect::<Vec<_>>());
+    assert!(user_msgs(cx, "s-w1").iter().any(|t| t.starts_with(crate::core::team::TASK_MARK) && t.contains("Fix login") && t.contains("you own src/login.ts")), "the worker got the task");
+    // a second task while it works: it waits
+    cx.update(|cx| ws.update(cx, |w, _| { if let Some(s) = w.sess_mut("s-w1") { s.convo.status = crate::core::session::Status::Working; } }));
+    let t2 = cx.update(|cx| ws.update(cx, |w, cx| w.team_send(&pid, Some("s-mgr"), "s-w1", "Add tests", "Add tests for login", None, cx))).unwrap();
+    assert_eq!(cx.read(|cx| ws.read(cx).project().unwrap().team.iter().find(|t| t.id == t2.id).unwrap().status.clone()), "sent", "waits its turn");
+    // the worker finishes: the report goes to the manager, the Inbox has it, the next task starts
+    finish_turn(cx, h, &ws, "s-w1", "Fixed login in src/login.ts; npm test passes.");
+    let got = user_msgs(cx, "s-mgr");
+    assert!(got.iter().any(|t| t.starts_with(crate::core::team::REPORT_MARK) && t.contains("Worker 1") && t.contains("npm test passes")), "the report came back to the manager: {got:?} · status {:?} · queue {:?}", cx.read(|cx| ws.read(cx).sess("s-mgr").unwrap().convo.status), cx.read(|cx| ws.read(cx).sess("s-mgr").unwrap().queue.clone()));
+    let p = cx.read(|cx| ws.read(cx).project().unwrap().clone());
+    assert_eq!(p.team.iter().find(|t| t.id == t1.id).unwrap().status, "done");
+    assert!(p.inbox.iter().any(|i| i.kind == "task" && i.title.contains("Fix login") && i.state == "new"), "in the Inbox");
+    assert_eq!(p.team.iter().find(|t| t.id == t2.id).unwrap().status, "working", "the next task started");
+    assert!(user_msgs(cx, "s-w1").iter().any(|t| t.contains("Add tests")));
+    // the view: the rail's badge, the team, the Inbox
+    click(cx, h, "rail-agents");
+    assert!(drawn("ag-overview") && drawn("ag-s-0") && drawn("ag-s-1") && drawn("ag-inbox"), "the Agents list");
+    click(cx, h, "ag-inbox");
+    assert!(drawn("ag-ok") || drawn("ag-merge"), "the Inbox item opens with its actions");
+    click(cx, h, "ag-s-1");
+    assert!(drawn("ag-role") && drawn("ag-open"), "a session's page");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// An automation's run goes through its steps: Decide (Claude says yes), a new session, the task handed over, its
+/// report waited for, a notification; the run is in the history, the Inbox has it, and its page shows the flow.
+#[gpui_kit::test]
+fn an_automation_runs_its_steps_and_reports(cx: &mut TestAppContext) {
+    let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    unsafe { std::env::set_var("TERN_AUTOMATION_FAKE", "YES - it is a bug"); }
+    let (st, root) = agents_state("auto");
+    let (h, ws) = open(cx, st);
+    frame(cx, h);
+    let a: crate::core::automation::Automation = serde_json::from_value(json!({"id": "au1", "name": "Bugs to a worker", "enabled": true, "project": root.clone(), "trigger": {"kind": "manual"},
+        "steps": [{"kind": "filter", "prompt": "Go on only for bugs"}, {"kind": "session", "title": "Bug worker", "model": "sonnet", "worktree": false},
+                  {"kind": "send", "text": "Fix this bug:\n{{item}}"}, {"kind": "wait_report", "minutes": 0}, {"kind": "notify", "text": "Fixed {{item.title}}"}]})).unwrap();
+    cx.update(|cx| ws.update(cx, |w, cx| { w.auto_save(a, cx); }));
+    let rid = cx.update(|cx| ws.update(cx, |w, cx| w.auto_start("au1", crate::core::automation::Item { id: "c1".into(), title: "Login crashes".into(), text: "Steps: open login".into(), url: String::new() }, cx))).unwrap();
+    // Decide runs on a background thread: its answer comes back as an event
+    for _ in 0..200 { cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.pump_remote(window, cx))).unwrap(); let st = cx.read(|cx| ws.read(cx).saved.automations[0].runs[0].status.clone()); if st == "waiting" { break } std::thread::sleep(std::time::Duration::from_millis(20)); }
+    let run = cx.read(|cx| ws.read(cx).saved.automations[0].runs.iter().find(|r| r.id == rid).cloned().unwrap());
+    assert_eq!(run.status, "waiting", "waiting for the report: {:?}", run.log);
+    assert_eq!(&run.steps[..4], &["done", "done", "done", "waiting"]);
+    let worker = run.session.clone().expect("a session was started");
+    assert_eq!(cx.read(|cx| ws.read(cx).sess(&worker).unwrap().title.clone()), "Bug worker");
+    finish_turn(cx, h, &ws, &worker, "Fixed the crash in login.");
+    let run = cx.read(|cx| ws.read(cx).saved.automations[0].runs.iter().find(|r| r.id == rid).cloned().unwrap());
+    assert_eq!(run.status, "done", "{:?}", run.log);
+    assert_eq!(run.report.as_deref(), Some("Fixed the crash in login."));
+    assert!(cx.read(|cx| ws.read(cx).project().unwrap().inbox.iter().any(|i| i.kind == "run" && i.summary.contains("Fixed the crash"))), "the run is in the Inbox");
+    // a Decide that says no: the run ends quietly (history only)
+    unsafe { std::env::set_var("TERN_AUTOMATION_FAKE", "NO - a greeting"); }
+    let rid2 = cx.update(|cx| ws.update(cx, |w, cx| w.auto_start("au1", crate::core::automation::Item { id: "c2".into(), title: "Hello".into(), ..Default::default() }, cx))).unwrap();
+    for _ in 0..200 { cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.pump_remote(window, cx))).unwrap(); if cx.read(|cx| ws.read(cx).saved.automations[0].runs.iter().any(|r| r.id == rid2 && r.status == "skipped")) { break } std::thread::sleep(std::time::Duration::from_millis(20)); }
+    assert!(cx.read(|cx| ws.read(cx).saved.automations[0].runs.iter().any(|r| r.id == rid2 && r.status == "skipped")));
+    // its page
+    cx.update(|cx| ws.update(cx, |w, cx| { w.open_agents(cx); w.agents.page = crate::ui::agents::Page::Automation("au1".into()); }));
+    frame(cx, h);
+    assert!(drawn("au-toggle") && drawn("au-run") && drawn("au-edit"), "the automation's page");
+    unsafe { std::env::remove_var("TERN_AUTOMATION_FAKE"); }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Everything in Agents can be done by Claude from the chat: the team, tasks, automations, the Inbox, checks.
+#[gpui_kit::test]
+fn claude_sets_up_agents_from_the_chat(cx: &mut TestAppContext) {
+    let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (st, root) = agents_state("tools");
+    let (h, ws) = open(cx, st);
+    frame(cx, h);
+    let _ = crate::core::remote::take_ui();
+    let ask = |cx: &mut TestAppContext, tool: &str, args: serde_json::Value| -> Result<String, String> {
+        let mut a = args; a["_cwd"] = json!(root.clone()); a["_sid"] = json!("s-mgr");
+        let t = tool.to_string();
+        let th = std::thread::spawn(move || crate::core::remote::rt().block_on(crate::core::db::mcp::ask_window(&t, &a, 30)));
+        for _ in 0..1500 { cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.pump_remote(window, cx))).unwrap(); cx.executor().advance_clock(std::time::Duration::from_millis(250)); cx.run_until_parked(); if th.is_finished() { break } std::thread::sleep(std::time::Duration::from_millis(10)); }
+        th.join().unwrap()
+    };
+    let team = ask(cx, "tern_sessions", json!({})).unwrap();
+    assert!(team.contains("Manager (you)") && team.contains("Worker 1") && team.contains("sonnet"), "{team}");
+    let r = ask(cx, "tern_new_session", json!({"title": "Opus worker", "model": "opus", "effort": "high", "task": "Review the API"})).unwrap();
+    assert!(r.contains("Opus worker") && r.contains("got task"), "{r}");
+    let opus = cx.read(|cx| ws.read(cx).project().unwrap().sessions.iter().find(|s| s.title == "Opus worker").cloned().unwrap());
+    assert_eq!((opus.model_pref.as_deref(), opus.effort.as_deref()), (Some("opus"), Some("high")));
+    assert!(ask(cx, "tern_send", json!({"to": "Worker 1", "task": "Write the docs"})).unwrap().contains("sent to Worker 1"));
+    assert!(ask(cx, "tern_send", json!({"to": "Nobody", "task": "x"})).is_err());
+    assert!(ask(cx, "tern_session_update", json!({"session": "Worker 1", "role": "manager"})).is_ok());
+    assert_eq!(cx.read(|cx| ws.read(cx).sess("s-w1").unwrap().role.clone()).as_deref(), Some("manager"));
+    assert_eq!(cx.read(|cx| ws.read(cx).sess("s-mgr").unwrap().role.clone()), None, "one manager");
+    let saved = ask(cx, "tern_automation", json!({"op": "save", "automation": {"name": "ClickUp to Claude", "enabled": true,
+        "trigger": {"kind": "watch", "prompt": "With ClickUp: tasks assigned to me", "every_min": 5},
+        "steps": [{"kind": "session", "title": "ClickUp worker", "worktree": false}, {"kind": "send", "text": "Do: {{item}}"}, {"kind": "wait_report"}]}})).unwrap();
+    assert!(saved.contains("Made automation ClickUp to Claude") && saved.contains("It is on"), "{saved}");
+    let a = cx.read(|cx| ws.read(cx).saved.automations.iter().find(|a| a.name == "ClickUp to Claude").cloned().unwrap());
+    assert_eq!(a.project.as_deref(), Some(root.as_str()), "works in this project");
+    assert!(ask(cx, "tern_automation", json!({"op": "disable", "id": "ClickUp to Claude"})).is_ok());
+    assert!(!cx.read(|cx| ws.read(cx).saved.automations[0].enabled));
+    assert!(ask(cx, "tern_automation", json!({"op": "save", "automation": {"name": "bad", "trigger": {"kind": "nope"}}})).is_err(), "checked before saved");
+    let all = ask(cx, "tern_agents", json!({})).unwrap();
+    assert!(all.contains("ClickUp to Claude") && all.contains("off") && all.contains("Opus worker"), "{all}");
+    assert!(ask(cx, "tern_project_checks", json!({"checks": ["npm test"]})).unwrap().contains("npm test"));
+    assert_eq!(cx.read(|cx| ws.read(cx).project().unwrap().checks.clone()), vec!["npm test".to_string()]);
+    assert!(ask(cx, "tern_inbox", json!({})).unwrap().contains("empty"));
+    let _ = std::fs::remove_dir_all(&root);
+}

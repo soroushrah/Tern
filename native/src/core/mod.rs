@@ -24,4 +24,6 @@ pub mod docker;
 pub mod xfer;
 pub mod manual;
 pub mod webtrust;
+pub mod team;
+pub mod automation;
 pub mod pasteboard;

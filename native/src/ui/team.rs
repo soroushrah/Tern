@@ -1,0 +1,152 @@
+//! The project's Claude sessions as a team (see core/team.rs): new workers, tasks handed over (a session busy with
+//! one gets the next when it is free), the report sent back to whoever asked when the worker's turn ends, finished
+//! work in the Inbox with the checks Tern ran itself, and a word when two sessions change the same file.
+use crate::core::session::Status;
+use crate::core::store::{self, Session};
+use crate::core::team::{self, InboxItem, TeamTask};
+use crate::ui::shell::Workspace;
+use gpui_kit::Context;
+
+impl Workspace {
+    fn project_by_id(&self, pid: &str) -> Option<&store::Project> { self.saved.projects.iter().find(|p| p.id == pid) }
+    fn project_by_id_mut(&mut self, pid: &str) -> Option<&mut store::Project> { self.saved.projects.iter_mut().find(|p| p.id == pid) }
+    /// A session of the project by its id or title (titles compared without case).
+    pub fn team_find(&self, pid: &str, who: &str) -> Option<String> {
+        let p = self.project_by_id(pid)?; let w = who.trim();
+        p.sessions.iter().find(|s| s.id == w).or_else(|| p.sessions.iter().find(|s| s.title.eq_ignore_ascii_case(w))).or_else(|| p.sessions.iter().find(|s| s.title.to_lowercase().contains(&w.to_lowercase()) && !w.is_empty())).map(|s| s.id.clone())
+    }
+
+    /// A new session (a tab) in a project, not taking the place of the one shown: a worker, with its model, effort, mode
+    /// and, when asked, its own git worktree (so it never edits the same files as the others).
+    pub fn team_new_session(&mut self, pid: &str, title: &str, model: Option<String>, effort: Option<String>, mode: Option<String>, worktree: bool, cx: &mut Context<Self>) -> Result<String, String> {
+        let p = self.project_by_id(pid).cloned().ok_or("No such project")?;
+        let n = p.sessions.len();
+        let mut s: Session = crate::ui::chat::logic::blank_session(self, if title.trim().is_empty() { format!("Worker {}", n + 1) } else { title.trim().chars().take(40).collect() });
+        s.named = true;
+        if let Some(m) = model.filter(|m| !m.is_empty()) { s.model_pref = Some(m); }
+        if let Some(e) = effort.filter(|e| !e.is_empty()) { s.effort = Some(e); }
+        if let Some(m) = mode.filter(|m| !m.is_empty()) { s.mode = m; }
+        if worktree {
+            if crate::core::remote::is_remote(&p.root) { return Err("Worktrees are not available for a project on another Mac yet: the worker works in the project folder".into()) }
+            let w = crate::core::files::agents::wt_create(p.root.clone(), s.title.clone()).map_err(|e| e.trim_start_matches("fatal: ").chars().take(200).collect::<String>())?;
+            s.wt = Some(store::Worktree { path: w.path, branch: w.branch, base: w.base, base_sha: w.base_sha, merged: false });
+        }
+        let id = s.id.clone();
+        if let Some(q) = self.project_by_id_mut(pid) { q.sessions.push(s); }
+        self.chat.dirty = true; cx.notify();
+        Ok(id)
+    }
+
+    /// Hand a session a task. It starts now when the session is free, else when it next finishes. `from`: the asking
+    /// session (its report goes back there); `run`: an automation run waiting for the report.
+    pub fn team_send(&mut self, pid: &str, from: Option<&str>, to: &str, title: &str, brief: &str, run: Option<String>, cx: &mut Context<Self>) -> Result<TeamTask, String> {
+        if from == Some(to) { return Err("A session cannot hand a task to itself".into()) }
+        if self.sess(to).is_none() || self.proj_of(to).map(|p| p.id.as_str()) != Some(pid) { return Err("No such session in this project".into()) }
+        let task = TeamTask { id: format!("t{}", store::uid()), from: from.unwrap_or("").into(), to: to.into(), title: if title.trim().is_empty() { brief.lines().next().unwrap_or("Task").chars().take(60).collect() } else { title.trim().chars().take(80).collect() },
+            brief: brief.to_string(), status: "sent".into(), created: team::now(), done_at: None, report: None, run };
+        if let Some(q) = self.project_by_id_mut(pid) { q.team.push(task.clone()); let n = q.team.len(); if n > 300 { q.team.drain(..n - 300); } }
+        self.team_deliver(to, cx);
+        Ok(task)
+    }
+    /// Start the next waiting task of a session that is free.
+    fn team_deliver(&mut self, sid: &str, cx: &mut Context<Self>) {
+        let Some(s) = self.sess(sid).cloned() else { return };
+        if matches!(s.convo.status, Status::Working | Status::Waiting) { return }
+        let Some(pid) = self.proj_of(sid).map(|p| p.id.clone()) else { return };
+        let working = self.project_by_id(&pid).is_some_and(|p| p.team.iter().any(|t| t.to == sid && t.status == "working"));
+        if working { return }
+        let Some(t) = self.project_by_id(&pid).and_then(|p| p.team.iter().find(|t| t.to == sid && t.status == "sent").cloned()) else { return };
+        let from_title = if t.from.is_empty() { if t.run.is_some() { "an automation".to_string() } else { "you".to_string() } } else { self.sess(&t.from).map(|x| x.title.clone()).unwrap_or("another session".into()) };
+        if let Some(x) = self.project_by_id_mut(&pid).and_then(|p| p.team.iter_mut().find(|x| x.id == t.id)) { x.status = "working".into(); }
+        // a session whose first message is a task is named after it (not after the task's long text)
+        if let Some(x) = self.sess_mut(sid) { if x.convo.msgs.is_empty() && !x.named { x.title = t.title.chars().take(32).collect(); x.named = true; } }
+        self.send(team::task_message(&from_title, &t.id, &t.title, &t.brief), Some(sid.to_string()), vec![], cx);
+    }
+
+    /// A session's turn ended: its working task is done (its answer is the report, sent back and put in the Inbox),
+    /// the next task waiting for it starts, and automations waiting for it go on.
+    pub fn team_turn_end(&mut self, sid: &str, failed: bool, cx: &mut Context<Self>) {
+        let Some(p) = self.proj_of(sid).cloned() else { return };
+        let Some(s) = self.sess(sid).cloned() else { return };
+        if let Some(t) = p.team.iter().find(|t| t.to == sid && t.status == "working").cloned() {
+            let report = team::last_answer(&s.convo.msgs);
+            if let Some(x) = self.project_by_id_mut(&p.id).and_then(|q| q.team.iter_mut().find(|x| x.id == t.id)) { x.status = if failed { "failed".into() } else { "done".into() }; x.done_at = Some(team::now()); x.report = Some(report.clone()); }
+            // back to whoever asked
+            if !t.from.is_empty() && self.sess(&t.from).is_some() { self.send(team::report_message(&s.title, &t.id, &t.title, !failed, &report), Some(t.from.clone()), vec![], cx); }
+            // the Inbox: what it did, the files it changed, and the checks Tern runs itself
+            let files: Vec<String> = self.chat.team_touched.get(sid).cloned().unwrap_or_default();
+            let item = InboxItem { id: format!("i{}", store::uid()), kind: "task".into(), title: format!("{} · {}", s.title, t.title), summary: report.chars().take(4000).collect(), sid: Some(sid.to_string()), task: Some(t.id.clone()),
+                automation: None, files, checks: vec![], state: "new".into(), created: team::now(), failed };
+            let iid = item.id.clone();
+            self.inbox_add(&p.id, item, cx);
+            self.inbox_run_checks(&p.id, &iid, cx);
+            if !self.window_active { crate::core::files::notify(&format!("{} finished", s.title), &t.title); }
+            if let Some(run) = t.run.clone() { self.auto_report(&run, &report, failed, cx); }
+        }
+        // a session finishing can start automations (When … finishes)
+        self.auto_session_done(&p.id, sid, cx);
+        self.team_deliver(sid, cx);
+    }
+
+    pub fn inbox_add(&mut self, pid: &str, item: InboxItem, cx: &mut Context<Self>) {
+        if let Some(q) = self.project_by_id_mut(pid) { q.inbox.insert(0, item); q.inbox.truncate(200); }
+        self.persist(); cx.notify();
+    }
+    /// The project's checks (Agents → Inbox → Checks), run by Tern in the session's folder (its worktree when it has one).
+    pub fn inbox_run_checks(&mut self, pid: &str, iid: &str, cx: &mut Context<Self>) {
+        let Some(p) = self.project_by_id(pid).cloned() else { return };
+        if p.checks.is_empty() || crate::core::remote::is_remote(&p.root) { return }
+        let dir = p.inbox.iter().find(|i| i.id == iid).and_then(|i| i.sid.clone()).and_then(|sid| self.sess(&sid).and_then(|s| s.wt.as_ref().map(|w| w.path.clone()))).unwrap_or(p.root.clone());
+        let (pid, iid, cmds) = (pid.to_string(), iid.to_string(), p.checks.clone());
+        cx.spawn(async move |w, cx| {
+            let res = cx.background_executor().spawn(async move {
+                cmds.into_iter().map(|c| {
+                    let out = std::process::Command::new("/bin/zsh").args(["-lc", &c]).current_dir(&dir).env("PATH", crate::backend::extras::full_path()).output();
+                    match out { Ok(o) => { let all = format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)); let l: Vec<&str> = all.lines().collect(); (c, o.status.success(), l[l.len().saturating_sub(30)..].join("\n")) } Err(e) => (c, false, e.to_string()) }
+                }).collect::<Vec<_>>()
+            }).await;
+            let _ = w.update(cx, |w, cx| { if let Some(i) = w.project_by_id_mut(&pid).and_then(|p| p.inbox.iter_mut().find(|i| i.id == iid)) { i.checks = res; } w.persist(); cx.notify(); });
+        }).detach();
+    }
+
+    /// Files a session changed (from its tool calls); two sessions without worktrees on one file: the user hears it.
+    pub fn team_touch(&mut self, sid: &str, files: &[String], cx: &mut Context<Self>) {
+        let e = self.chat.team_touched.entry(sid.to_string()).or_default();
+        for f in files { if !e.contains(f) { e.push(f.clone()); } }
+        let Some(p) = self.proj_of(sid).cloned() else { return };
+        if self.sess(sid).is_some_and(|s| s.wt.is_some()) { return }
+        let shared: Vec<(String, Vec<String>)> = p.sessions.iter().filter(|s| s.wt.is_none()).filter_map(|s| self.chat.team_touched.get(&s.id).map(|f| (s.id.clone(), f.clone()))).collect();
+        for (file, who) in team::overlaps(&shared) {
+            if !files.contains(&file) { continue }
+            let key = format!("{file}\u{1}{}", who.join(","));
+            if !self.chat.team_warned.insert(key) { continue }
+            let names: Vec<String> = who.iter().filter_map(|x| self.sess(x).map(|s| s.title.clone())).collect();
+            let rel = file.strip_prefix(&format!("{}/", p.root)).unwrap_or(&file).to_string();
+            self.flash(&format!("{} both changed {rel}", names.join(" and ")), cx);
+            if !self.window_active { crate::core::files::notify("Two sessions changed the same file", &format!("{}: {rel}", names.join(" and "))); }
+        }
+    }
+
+    /// The team as text for Claude (tern_sessions).
+    pub fn team_text(&self, pid: &str, me: Option<&str>) -> String {
+        let Some(p) = self.project_by_id(pid) else { return "No project".into() };
+        let mut out = format!("Claude sessions of the project {} (you can hand any of them a task with tern_send; its report comes back to you):\n", p.name);
+        for s in &p.sessions {
+            let state = match s.convo.status { Status::Working => "working", Status::Waiting => "waiting for the user", Status::Error => "stopped with an error", _ => "free" };
+            let task = p.team.iter().filter(|t| t.to == s.id && (t.status == "working" || t.status == "sent")).map(|t| format!("{} ({})", t.title, t.status)).collect::<Vec<_>>();
+            out.push_str(&format!("- {}{} · id {} · {}{}{} · {} · cost ${:.2}{}{}\n", s.title, if me == Some(s.id.as_str()) { " (you)" } else { "" }, s.id, s.model_pref.clone().or(s.convo.model.clone()).unwrap_or("default model".into()),
+                s.effort.as_ref().map(|e| format!(" · {e} effort")).unwrap_or_default(), s.role.as_ref().map(|r| format!(" · {r}")).unwrap_or_default(), state, s.convo.cost,
+                s.wt.as_ref().map(|w| format!(" · own worktree {}", w.branch)).unwrap_or_default(), if task.is_empty() { String::new() } else { format!(" · tasks: {}", task.join("; ")) }));
+        }
+        let open: Vec<&TeamTask> = p.team.iter().filter(|t| t.status == "sent" || t.status == "working").collect();
+        if !open.is_empty() { out.push_str(&format!("\nOpen tasks: {}\n", open.iter().map(|t| format!("{} → {} ({})", t.id, self.sess(&t.to).map(|s| s.title.clone()).unwrap_or_default(), t.status)).collect::<Vec<_>>().join(", "))); }
+        out
+    }
+
+    /// The plan approved as the team's work: this session becomes the manager and splits it into tasks for workers.
+    pub fn plan_to_team(&mut self, sid: &str, plan_id: &str, cx: &mut Context<Self>) {
+        self.answer_card(sid, plan_id, Some("allowAlways"), None, None, cx);
+        if let Some(pid) = self.proj_of(sid).map(|p| p.id.clone()) { if let Some(p) = self.project_by_id_mut(&pid) { for x in p.sessions.iter_mut() { if x.id == sid { x.role = Some("manager".into()); } else if x.role.as_deref() == Some("manager") { x.role = None; } } } }
+        self.send("Run this plan as the team's manager instead of doing all of it yourself: split it into independent tasks (each owning its own files), see the team with tern_sessions, add workers with tern_new_session where needed (a strong model for hard parts, a fast one for routine ones, their own worktrees for code), hand each a clear brief with tern_send, then wait for their reports, check them (the Inbox shows the checks Tern ran), and tell me when it is done.".into(), Some(sid.to_string()), vec![], cx);
+    }
+}

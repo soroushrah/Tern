@@ -67,7 +67,7 @@ pub fn from_web() -> Option<Saved> {
         projects.push(Project { id: s("id").unwrap_or_else(super::store::uid), name: s("name").unwrap_or_default(), root: s("root").unwrap_or_default(), color: s("color").unwrap_or("#7aa2ff".into()),
             tabs, active: r["active"].as_str().map(String::from), expanded, sessions, active_session: s("activeSession"), terms: vec![], active_term: None,
             split: s("split").unwrap_or("1".into()), panes: p["panes"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default(),
-            last_active: 0, git: Default::default(), branch: None, touched: vec![], sel_dir: None, java_home: None, android_home: None, web_build: None });
+            last_active: 0, git: Default::default(), branch: None, touched: vec![], sel_dir: None, java_home: None, android_home: None, web_build: None, team: vec![], inbox: vec![], checks: vec![] });
     }
     let mut settings = Settings::default();
     if let Some(Ok(sv)) = m.get("tern.settings.v1").map(|t| serde_json::from_str::<Value>(t)) {
@@ -82,7 +82,7 @@ pub fn from_web() -> Option<Saved> {
         show_tree = l["treeOpen"].as_bool().unwrap_or(true); show_claude = l["claudeOpen"].as_bool().unwrap_or(true);
     }
     let _ = show_claude;
-    Some(Saved { projects, active_id: pj["activeId"].as_str().map(String::from), settings, layout, show_tree })
+    Some(Saved { projects, active_id: pj["activeId"].as_str().map(String::from), settings, layout, show_tree, automations: vec![] })
 }
 
 #[cfg(test)]

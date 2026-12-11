@@ -16,6 +16,7 @@ pub const TOPICS: &[(&str, &str, &str, &str)] = &[
     ("terminal", "Terminals", "terminal tabs, tasks in tabs, the dev-server address chip, fixing a failed task", include_str!("../../manual/terminal.md")),
     ("git", "Git, review and commit", "changed files, Review, revert / stage, commit, branches, git sounds", include_str!("../../manual/git.md")),
     ("claude", "Claude in Tern", "sessions, the message box, modes, models, permissions, plans, worktrees, artifacts, engines", include_str!("../../manual/chat.md")),
+    ("agents", "Agents: team, Inbox, automations", "several sessions as a team (manager and workers, tasks and reports), the Inbox of finished work with checks, automations and watchers (ClickUp, Teams, Slack, schedules, webhooks…); how Claude sets them up for the user", include_str!("../../manual/agents.md")),
     ("databases", "Databases", "MariaDB / MySQL / PostgreSQL / Oracle, SSH, consoles, commit, results, what Claude may do", include_str!("../../manual/databases.md")),
     ("docker", "Docker", "containers on this Mac, the other Mac and SSH servers; logs, shells, actions; what Claude may do", include_str!("../../manual/docker.md")),
     ("web", "Web panel", "pages in Tern, bookmarks, pages of the other Mac, console, screenshots, reload on save", include_str!("../../manual/web.md")),

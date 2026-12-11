@@ -66,6 +66,9 @@ pub fn ends_with_question(text: &str) -> bool {
 /// Everything about the Claude processes that is not saved: who is live, control requests waiting, the CLI typing queue.
 #[derive(Default)]
 pub struct Live {
+    /// files each session changed (the team's same-file word), and the overlaps already told
+    pub team_touched: HashMap<String, Vec<String>>,
+    pub team_warned: HashSet<String>,
     pub live: HashSet<String>,
     pub intentional_stop: HashSet<String>,
     pub touched_at: HashMap<String, u64>,
@@ -125,6 +128,7 @@ fn to_blocks(text: &str, images: &[String]) -> Value {
     v.push(json!({ "type": "text", "text": text }));
     Value::Array(v)
 }
+pub fn blank_session(w: &Workspace, title: String) -> Session { blank(w, title) }
 fn blank(w: &Workspace, title: String) -> Session {
     let st = &w.saved.settings;
     Session { id: store::uid(), title, mode: st.claude_mode.clone(), model_pref: Some(st.model.clone()).filter(|m| !m.is_empty()), effort: Some(st.effort.clone()).filter(|e| !e.is_empty()),
@@ -338,7 +342,7 @@ impl Workspace {
         let cwd = self.cwd_for(&sid);
         if let Some(s) = self.sess_mut(&sid) {
             s.convo.status = Status::Working; s.convo.suggestion = None; s.convo.turn_t0 = Some(crate::core::claude::now_ms());
-            if s.convo.msgs.is_empty() && s.wt.is_none() { s.title = text.chars().take(32).collect(); }
+            if s.convo.msgs.is_empty() && s.wt.is_none() && !s.named { s.title = text.chars().take(32).collect(); }
             s.convo.msgs.push(Msg::User { text: text.clone(), images: images.clone() });
             // /compact: say so at once (Claude Code reports the compaction only once it has begun)
             if text.trim() == "/compact" || text.trim().starts_with("/compact ") { s.convo.compacting = true; s.convo.compact_t0 = Some(claude::now_ms()); }
@@ -766,6 +770,7 @@ impl Workspace {
             c.filter(|c| c.allow.auto_for(input["sql"].as_str().unwrap_or(""))).map(|_| request_id.clone()) }
             Ev::Perm { request_id, tool, .. } if (tool == "mcp__tern-db__docker_exec" || tool == "mcp__tern-db__docker_action") && self.dk_allow_now().change == 2 => Some(request_id.clone()),
             _ => None };
+        if let Ev::Blocks { touched, .. } = &ev { if !touched.is_empty() { let t = touched.clone(); self.team_touch(id, &t, cx); } }
         match &ev {
             Ev::Blocks { touched, .. } if !touched.is_empty() && !wt => {
                 if let Some(p) = self.proj_of(id).map(|p| p.id.clone()) { if let Some(pm) = self.saved.projects.iter_mut().find(|x| x.id == p) { for t in touched { if !pm.touched.contains(t) { pm.touched.push(t.clone()); } } } }
@@ -779,7 +784,7 @@ impl Workspace {
                 _ => {}
             },
             Ev::Perm { .. } if db_auto.is_some() => {}
-            Ev::Perm { tool, .. } if !focused => files::notify("Claude needs your answer", &format!("{name}: {}", match tool.as_str() { "AskUserQuestion" => "a question".to_string(), "ExitPlanMode" => "a plan to approve".to_string(), t => format!("permission for {t}") })),
+            Ev::Perm { tool, input, .. } if !focused => files::notify(&format!("{name} needs your answer"), &match tool.as_str() { "AskUserQuestion" => input["questions"][0]["question"].as_str().unwrap_or("A question").chars().take(180).collect::<String>(), "ExitPlanMode" => "A plan to approve".to_string(), t => format!("May it use {}?", t.trim_start_matches("mcp__tern-db__").trim_start_matches("mcp__")) }),
             Ev::Result { error, .. } => after = Some(*error),
             // Claude Code's own word that a push went out, or a pull / merge request was opened (the surest sign)
             Ev::Vcs { kind } if kind == "push" => { crate::core::gitsound::play(crate::core::gitsound::GitEv::Push, self.saved.settings.sounds.get(crate::core::gitsound::GitEv::Push)); }
@@ -798,7 +803,7 @@ impl Workspace {
         }
         if let Some(s) = self.sess_mut(id) { session::reduce(&mut s.convo, ev, claude::now_ms()); }
         if let Some(rid) = db_auto { self.answer_card(id, &rid, Some("allow"), Some("auto (database setting)".into()), None, cx); }
-        if let Some(failed) = after { self.on_turn_end(id, failed, cx); }
+        if let Some(failed) = after { self.on_turn_end(id, failed, cx); self.team_turn_end(id, failed, cx); }
     }
     /// A turn finished: checkpoint, unread dot, refresh files, notify, send the next queued message, suggestion.
     fn on_turn_end(&mut self, sid: &str, failed: bool, cx: &mut Context<Self>) {
