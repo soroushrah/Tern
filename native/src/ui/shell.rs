@@ -188,6 +188,8 @@ impl Workspace {
                         else if what == "danger" { let t = w.db_open_console(&c.id, &db, Some("UPDATE customers SET banned = 1;".into()), window, cx); w.db_run(&t, cx); }
                         else if what.starts_with("sql") { let t = w.db_open_console(&c.id, &db, Some("SELECT status, COUNT(*) AS orders, SUM(total) AS revenue\nFROM orders\nGROUP BY status\nORDER BY revenue DESC;".into()), window, cx); if what == "sqlrun" { w.db_run(&t, cx); } }
                         else if !what.is_empty() { w.db_open_table(&c.id, &db, &what, None, window, cx); } } }); return }
+                // settings:<section> opens Settings on that section
+                if let Some(sec) = sc.strip_prefix("settings:") { let sec = sec.to_string(); let _ = w.update_in(cx, move |w, window, cx| { w.open_overlay("settings", window, cx); if let Some(o) = w.overlay.as_mut() { o.tab = sec; } }); return }
                 if ["settings", "search", "run", "switcher", "commit"].contains(&sc.as_str()) { let _ = w.update_in(cx, move |w, window, cx| w.open_overlay(&sc, window, cx)); return }
                 let _ = w.update(cx, |w, cx| { if let Some(sid) = w.project().and_then(|p| p.active_session.clone()) { w.show_claude = true; w.open_screen(&sid, &sc, cx); } });
             }).detach();

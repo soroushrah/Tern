@@ -66,6 +66,8 @@ pub struct Settings {
     #[serde(rename = "cliAsked", default)] pub cli_asked: bool,
     /// Keep the Mac awake: "off", "on" (screen too), "system" (the screen may sleep)
     #[serde(rename = "keepAwake", default = "off")] pub keep_awake: String,
+    /// remote access: n0's lookup and relay servers for Macs outside this network (off: same network only)
+    #[serde(rename = "remoteServers", default = "yes")] pub remote_servers: bool,
     /// your shortcut changes (Settings → Shortcuts): action → its keys (empty: none); the rest are Tern's defaults
     #[serde(default)] pub shortcuts: std::collections::HashMap<String, Vec<String>>,
     /// database connections shown in every project

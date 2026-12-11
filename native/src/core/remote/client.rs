@@ -14,7 +14,7 @@ pub enum LinkState {
     /// the other Mac's user is being asked (no_pw: a password was given but that Mac has none set)
     Waiting { no_pw: bool },
     /// in; `version`: the other Mac's Tern (empty from Terns before 0.1.20)
-    Online { host: String, home: String, version: String },
+    Online { host: String, home: String, version: String, via: String, rtt: u32 },
     /// lost or not reached; trying again
     Offline(String),
     /// not let in (wrong password, not allowed): no more tries until you connect again
@@ -138,9 +138,20 @@ enum Fail { Denied(String), Other(String) }
 /// One connection, from knocking to losing it.
 async fn once(inner: &Arc<LInner>) -> Result<(), Fail> {
     let o = |e: &dyn std::fmt::Display| Fail::Other(e.to_string());
-    let conn = tokio::time::timeout(std::time::Duration::from_secs(30), inner.ep.connect(inner.target.clone(), super::ALPN)).await
-        .map_err(|_| Fail::Other("The other Mac did not answer. Is it on, with Tern open and remote access allowed?".into()))?
-        .map_err(|e| Fail::Other(format!("Could not reach the other Mac ({e})")))?;
+    // on the same network: asked there first, then connected straight to it (no server in between)
+    let mut conn = None;
+    if inner.target.addrs.is_empty() {
+        if let Some(a) = super::lan::find(&inner.target.id.to_string(), std::time::Duration::from_millis(700)).await {
+            let at = iroh::EndpointAddr::from_parts(inner.target.id, [iroh::TransportAddr::Ip(a)]);
+            if let Ok(Ok(c)) = tokio::time::timeout(std::time::Duration::from_secs(6), inner.ep.connect(at, super::ALPN)).await { conn = Some(c); }
+        }
+    }
+    let servers = super::servers_on() || std::env::var("TERN_REMOTE_LOCAL").is_ok();
+    let conn = match conn { Some(c) => c, None => {
+        if !servers && inner.target.addrs.is_empty() { return Err(Fail::Other("Not found on this network. n0's servers are off (Settings → Remote access), so only Macs on the same network can be reached.".into())) }
+        tokio::time::timeout(std::time::Duration::from_secs(30), inner.ep.connect(inner.target.clone(), super::ALPN)).await
+            .map_err(|_| Fail::Other("The other Mac did not answer. Is it on, with Tern open and remote access allowed?".into()))?
+            .map_err(|e| Fail::Other(format!("Could not reach the other Mac ({e})")))? } };
     let host_id = conn.remote_id().to_string();
     let (mut send, mut recv) = conn.open_bi().await.map_err(|e| o(&e))?;
     write_msg(&mut send, &Msg::Hello { name: inner.name.clone(), version: VERSION, proof: None }).await.map_err(|e| o(&e))?;
@@ -166,7 +177,18 @@ async fn once(inner: &Arc<LInner>) -> Result<(), Fail> {
     // what was running before this connection (taken before it is announced: something started from now on is new,
     // and asking for its missed output would find nothing there yet and end it)
     let again: Vec<(String, u64)> = inner.sess.lock().unwrap().iter().map(|(k, v)| (k.clone(), *v)).collect();
-    let _ = inner.state.send_replace(LinkState::Online { host, home, version: host_version });
+    let (via, rtt) = super::lan::describe(&conn);
+    let _ = inner.state.send_replace(LinkState::Online { host, home, version: host_version, via, rtt });
+    // how it reaches the other Mac (relay, or direct once the Macs found a way): shown in the globe menu
+    let (c2, i3) = (conn.clone(), inner.clone());
+    let paths = tokio::spawn(async move {
+        use futures::StreamExt;
+        let mut s = c2.paths_stream();
+        while s.next().await.is_some() {
+            let (v, r) = super::lan::describe(&c2);
+            i3.state.send_if_modified(|st| match st { LinkState::Online { via, rtt, .. } if *via != v || (*rtt).abs_diff(r) > 20 => { *via = v.clone(); *rtt = r; true } _ => false });
+        }
+    });
     let writer = tokio::spawn(async move { while let Some(m) = rx.recv().await { if write_msg(&mut send, &m).await.is_err() { break } } });
     for (sid, after) in again {
         let i2 = inner.clone();
@@ -186,7 +208,7 @@ async fn once(inner: &Arc<LInner>) -> Result<(), Fail> {
         if inner.stop.load(Ordering::Relaxed) { break }
     }
     *inner.out.lock().unwrap() = None;
-    writer.abort();
+    writer.abort(); paths.abort();
     for (_, tx) in inner.pending.lock().unwrap().drain() { let _ = tx.send(Err("The connection to the other Mac was lost".into())); }
     conn.close(0u32.into(), b"bye");
     Ok(())
