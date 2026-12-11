@@ -163,7 +163,7 @@ impl Workspace {
             cx.spawn(async move |w, cx| { if let Ok(Ok(Some(p))) = rx.await { if let Some(p) = p.first() { let r = p.to_string_lossy().to_string(); let _ = w.update(cx, |w, cx| { add_project(&mut w.saved, &r); w.refresh_project(); w.persist(); cx.notify(); }); } } }).detach();
             return
         }
-        self.saved.active_id = Some(self.saved.projects[i].id.clone()); self.refresh_project(); self.persist(); cx.notify();
+        let id = self.saved.projects[i].id.clone(); self.switch_project(&id); cx.notify();
     }
     fn do_commit(&mut self, cx: &mut Context<Self>) {
         let Some(root) = self.project().map(|p| p.root.clone()) else { return };

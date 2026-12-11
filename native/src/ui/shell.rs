@@ -337,14 +337,14 @@ impl Workspace {
         let active = self.saved.active_id.clone();
         let tabs = self.saved.projects.iter().map(|p| {
             let on = Some(&p.id) == active.as_ref(); let id = p.id.clone(); let close = p.id.clone();
-            div().id(SharedString::from(format!("ptab-{}", p.id))).h(px(32.)).px(px(12.)).rounded(px(10.)).flex().items_center().gap(px(8.))
+            div().id(SharedString::from(format!("ptab-{}", p.id))).relative().child(probe(format!("ptab-{}", p.id))).h(px(32.)).px(px(12.)).rounded(px(10.)).flex().items_center().gap(px(8.))
                 .text_size(px(14.)).font_weight(FontWeight::MEDIUM).border_1()
                 .when(on, |d| d.bg(t.island2).border_color(t.bd2).text_color(t.tx)).when(!on, |d| d.border_color(gpui_kit::transparent_black()).text_color(t.mu).hover(|s| s.bg(t.hover)))
                 .child(div().size(px(8.)).rounded(px(4.)).bg(hex(&p.color)))
                 .child(p.name.clone())
                 .when(on, |d| d.child(div().id(SharedString::from(format!("pclose-{close}"))).opacity(0.5).rounded(px(5.)).hover(|s| s.opacity(1.).bg(t.bd2))
                     .child(icon("x", 12., t.mu)).on_click(cx.listener(move |w, _, _, cx| { w.close_project(&close); cx.notify(); }))))
-                .on_click(cx.listener(move |w, _, _, cx| { w.saved.active_id = Some(id.clone()); w.persist(); cx.notify(); }))
+                .on_click(cx.listener(move |w, _, _, cx| { w.switch_project(&id); cx.notify(); }))
         });
         div().h(px(48.)).flex_none().flex().items_center().gap(px(14.)).pl(px(86.)).pr(px(14.))
             .child(div().flex().gap(px(4.)).items_center().children(tabs)
@@ -501,7 +501,12 @@ impl Workspace {
     fn close_project(&mut self, id: &str) {
         self.saved.projects.retain(|p| p.id != id);
         self.saved.active_id = self.saved.projects.last().map(|p| p.id.clone());
-        self.persist();
+        self.refresh_project(); self.persist();
+    }
+    /// Make a project the active one, with its files and git status read now (a project not looked at since Tern
+    /// started had an empty file tree before).
+    pub fn switch_project(&mut self, id: &str) {
+        self.saved.active_id = Some(id.to_string()); self.refresh_project(); self.persist();
     }
 }
 

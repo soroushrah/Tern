@@ -1502,3 +1502,25 @@ fn a_sound_can_be_chosen_for_a_git_moment_and_removed(cx: &mut TestAppContext) {
     assert!(!std::path::Path::new(&kept).exists(), "and the copy is gone");
     let _ = std::fs::remove_dir_all(src);
 }
+
+/// Two projects open: clicking the other project's tab shows its files (they were never read when Tern started with
+/// the first one active, and the tree stayed empty).
+#[gpui_kit::test]
+fn switching_projects_shows_the_other_projects_files(cx: &mut TestAppContext) {
+    let mut st = state(json!([{"kind":"user","text":"hi"}]), json!({}));
+    let other = std::env::temp_dir().join(format!("tern-uitest-proj2-{}", std::process::id())); std::fs::create_dir_all(other.join("src")).unwrap();
+    std::fs::write(other.join("main.rs"), "fn main() {}\n").unwrap(); std::fs::write(other.join("src/lib.rs"), "\n").unwrap();
+    let mut p2 = st["projects"][0].clone(); p2["id"] = json!("p2"); p2["name"] = json!("second"); p2["root"] = json!(other.to_string_lossy()); p2["sessions"] = json!([]); p2["activeSession"] = json!(null); p2["panes"] = json!([]);
+    p2["expanded"] = json!({ other.join("src").to_string_lossy(): true });
+    st["projects"].as_array_mut().unwrap().push(p2);
+    let (h, ws) = open(cx, st);
+    frame(cx, h);
+    let names = |cx: &mut TestAppContext| cx.read(|cx| { let w = ws.read(cx); let p = w.project().unwrap(); crate::ui::tree::rows(&w.tree, &p.root, &p.expanded).into_iter().map(|r| r.name).collect::<Vec<_>>() });
+    assert!(names(cx).contains(&"a.py".to_string()), "the first project's files");
+    click(cx, h, "ptab-p2");
+    let n = names(cx);
+    assert!(n.contains(&"main.rs".to_string()) && n.contains(&"lib.rs".to_string()), "the second project's files and its open folder: {n:?}");
+    click(cx, h, "ptab-p");
+    assert!(names(cx).contains(&"a.py".to_string()), "and back");
+    let _ = std::fs::remove_dir_all(other);
+}
