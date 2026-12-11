@@ -1,5 +1,4 @@
-//! Tern's shortcuts, like keymap.ts: JetBrains action ids with Tern's defaults, replaced by the user's own JetBrains
-//! keymap (the active keymap of their PhpStorm / IntelliJ config and its parents) when one is found.
+//! Tern's shortcuts: Tern's own defaults, with the changes you make in Settings → Shortcuts (saved with your settings).
 use std::collections::{HashMap, HashSet};
 
 pub struct Action { pub id: &'static str, pub title: &'static str, pub keys: Vec<String> }
@@ -29,42 +28,6 @@ pub fn canon(combo: &str) -> String {
     let mut parts: Vec<&str> = combo.split('+').collect(); let key = parts.pop().unwrap_or("");
     let mut out: Vec<&str> = MOD_ORDER.iter().copied().filter(|m| parts.contains(m)).collect(); out.push(key); out.join("+")
 }
-/// "meta shift O" / "control LEFT" (JetBrains XML) → "meta+shift+o" / "ctrl+left"
-pub fn from_jetbrains(ks: &str) -> String {
-    let parts: Vec<&str> = ks.split_whitespace().collect();
-    if parts.len() == 2 && parts.iter().all(|p| p.eq_ignore_ascii_case("shift")) { return "shift shift".into() }
-    let mods: Vec<&str> = parts.iter().filter_map(|p| modname(p)).collect();
-    let key = parts.iter().find(|p| modname(p).is_none()).copied().unwrap_or("");
-    let k = match key.to_uppercase().as_str() { "ENTER" => "enter", "BACK_SPACE" => "backspace", "DELETE" => "delete", "ESCAPE" => "escape", "SPACE" => "space", "TAB" => "tab", "UP" => "up", "DOWN" => "down", "LEFT" => "left", "RIGHT" => "right",
-        "SLASH" => "/", "OPEN_BRACKET" => "[", "CLOSE_BRACKET" => "]", "MINUS" => "-", "EQUALS" => "=", "COMMA" => ",", "PERIOD" => ".", "BACK_QUOTE" => "`", "SEMICOLON" => ";", "QUOTE" => "'", _ => "" };
-    let k = if k.is_empty() { key.to_lowercase() } else { k.to_string() };
-    let mut out: Vec<String> = MOD_ORDER.iter().filter(|m| mods.contains(m)).map(|m| m.to_string()).collect(); out.push(k); out.join("+")
-}
-/// actionId → shortcuts (two-stroke chords skipped, like today)
-pub fn parse_xml(xml: &str) -> HashMap<String, Vec<String>> {
-    let act = regex::Regex::new(r#"(?s)<action\s+id="([^"]+)"\s*(/>|>(.*?)</action>)"#).unwrap();
-    let ks = regex::Regex::new(r#"<keyboard-shortcut\s+first-keystroke="([^"]+)"(\s+second-keystroke="[^"]*")?"#).unwrap();
-    let mut out = HashMap::new();
-    for c in act.captures_iter(xml) {
-        let body = c.get(3).map(|m| m.as_str()).unwrap_or("");
-        out.insert(c[1].to_string(), ks.captures_iter(body).filter(|k| k.get(2).is_none()).map(|k| from_jetbrains(&k[1])).collect());
-    }
-    out
-}
-fn ctrl_to_meta(c: &str) -> String { if c == "shift shift" { return c.into() } canon(&c.split('+').map(|p| if p == "ctrl" { "meta" } else { p }).collect::<Vec<_>>().join("+")) }
-/// Merge a parent-first chain of keymaps (resolveChain).
-pub fn resolve_chain(xmls: &[String]) -> HashMap<String, Vec<String>> {
-    let known: HashSet<&str> = DEFAULTS.iter().map(|a| a.0).collect();
-    let mut eff: HashMap<String, Vec<String>> = HashMap::new();
-    for x in xmls {
-        let mut own = parse_xml(x);
-        if regex::Regex::new(r#"<keymap[^>]*\sname="\$default""#).unwrap().is_match(x) { for v in own.values_mut() { *v = v.iter().map(|c| ctrl_to_meta(c)).collect(); } }
-        let claimed: HashSet<String> = own.iter().filter(|(id, _)| known.contains(id.as_str())).flat_map(|(_, v)| v.iter().map(|c| canon(c))).collect();
-        for (id, v) in eff.iter_mut() { if !own.contains_key(id) && known.contains(id.as_str()) { v.retain(|c| !claimed.contains(&canon(c))); } }
-        for (id, keys) in own { eff.insert(id, keys.iter().map(|c| canon(c)).collect()); }
-    }
-    eff
-}
 /// buildKeymap: the user's keymap wins; Tern's fallbacks only where the shortcut is free.
 pub fn build(overrides: &HashMap<String, Vec<String>>) -> Vec<Action> {
     let registered: HashSet<&str> = DEFAULTS.iter().map(|a| a.0).collect();
@@ -76,13 +39,22 @@ pub fn build(overrides: &HashMap<String, Vec<String>>) -> Vec<Action> {
         Action { id, title, keys: ks }
     }).collect()
 }
-/// The user's JetBrains keymap chain, or none (then Tern's defaults).
-pub fn load() -> (Vec<Action>, String) {
-    match futures::executor::block_on(crate::core::files::jbkeymap::jetbrains_keymap()) {
-        Ok(k) => { let v = serde_json::to_value(&k).unwrap_or_default(); let chain: Vec<String> = v["chain"].as_array().map(|a| a.iter().filter_map(|x| x[1].as_str().map(String::from)).collect()).unwrap_or_default();
-            (build(&resolve_chain(&chain)), v["source"].as_str().unwrap_or("").to_string()) }
-        Err(_) => (build(&HashMap::new()), "built-in defaults".into()),
-    }
+/// Tern's shortcuts with your changes (Settings → Shortcuts), read from the saved settings.
+pub fn load() -> (Vec<Action>, String) { let o = user_overrides(); let n = o.len(); (build(&o), if n == 0 { "Tern's defaults".into() } else { format!("{n} changed") }) }
+pub fn user_overrides() -> HashMap<String, Vec<String>> {
+    std::fs::read_to_string(super::store::state_path()).ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        .and_then(|v| serde_json::from_value(v["settings"]["shortcuts"].clone()).ok()).unwrap_or_default()
+}
+/// A key press while recording a shortcut → "meta+shift+o"; None for a lone modifier. A shortcut needs ⌘, ⌃ or ⌥
+/// (or is an F-key), so plain typing never triggers one.
+pub fn from_keystroke(ctrl: bool, meta: bool, alt: bool, shift: bool, key: &str) -> Option<Result<String, String>> {
+    let k = key.to_lowercase();
+    if ["shift", "control", "alt", "platform", "function", "capslock", ""].contains(&k.as_str()) { return None }
+    let fkey = k.len() >= 2 && k.starts_with('f') && k[1..].chars().all(|c| c.is_ascii_digit());
+    if !(ctrl || meta || alt || fkey) { return Some(Err("Use ⌘, ⌃ or ⌥ with a key (or an F-key)".into())) }
+    let mut parts = vec![]; if ctrl { parts.push("ctrl") } if meta { parts.push("meta") } if alt { parts.push("alt") } if shift { parts.push("shift") }
+    parts.push(&k);
+    Some(Ok(canon(&parts.join("+"))))
 }
 /// "meta+shift+o" → GPUI keystroke "cmd-shift-o"
 pub fn to_gpui(combo: &str) -> Option<String> {
@@ -99,15 +71,23 @@ pub fn label(combo: &str) -> String {
 mod tests {
     use super::*;
     #[test]
-    fn a_child_keymap_wins_and_takes_its_shortcut_from_others() {
-        let parent = r#"<keymap version="1" name="Mac OS X" parent="$default"><action id="GotoFile"><keyboard-shortcut first-keystroke="meta shift O" /></action><action id="SelectNextOccurrence"><keyboard-shortcut first-keystroke="control G" /></action></keymap>"#.to_string();
-        let child = r#"<keymap version="1" name="mine" parent="Mac OS X"><action id="InsertLiveTemplate" /><action id="SelectNextOccurrence"><keyboard-shortcut first-keystroke="control g" /><keyboard-shortcut first-keystroke="meta j" /></action><action id="Find"><keyboard-shortcut first-keystroke="meta shift O" /></action></keymap>"#.to_string();
-        let eff = resolve_chain(&[parent, child]);
-        assert_eq!(eff["SelectNextOccurrence"], vec!["ctrl+g", "meta+j"]);
-        assert!(eff["GotoFile"].is_empty(), "⌘⇧O went to Find: {:?}", eff["GotoFile"]);
-        let map = build(&eff);
+    fn your_changes_win_and_free_keys_stay_with_the_defaults() {
+        let mut o = HashMap::new();
+        o.insert("Find".to_string(), vec!["meta+shift+o".to_string()]);
+        let map = build(&o);
         assert_eq!(map.iter().find(|a| a.id == "Find").unwrap().keys, vec!["meta+shift+o"]);
+        assert!(map.iter().find(|a| a.id == "GotoFile").unwrap().keys.is_empty(), "the key moved: the default holder gives it up");
+        assert_eq!(map.iter().find(|a| a.id == "GotoClass").unwrap().keys, vec!["meta+o"], "others keep theirs");
+        o.insert("Replace".to_string(), vec![]);
+        assert!(build(&o).iter().find(|a| a.id == "Replace").unwrap().keys.is_empty(), "cleared");
         assert_eq!(to_gpui("meta+shift+o").as_deref(), Some("cmd-shift-o"));
-        assert_eq!(label("meta+alt+l"), "⌘⌥L");
+    }
+    #[test]
+    fn a_key_press_becomes_a_shortcut() {
+        assert_eq!(from_keystroke(false, true, false, true, "P"), Some(Ok("meta+shift+p".into())));
+        assert_eq!(from_keystroke(true, false, true, false, "k"), Some(Ok("ctrl+alt+k".into())));
+        assert_eq!(from_keystroke(false, false, false, false, "f5"), Some(Ok("f5".into())));
+        assert!(matches!(from_keystroke(false, false, false, true, "a"), Some(Err(_))), "plain typing is not a shortcut");
+        assert_eq!(from_keystroke(false, true, false, false, "shift"), None, "a lone modifier: keep listening");
     }
 }

@@ -75,6 +75,8 @@ pub struct Workspace {
     pub lsp_diag: std::collections::HashMap<String, u8>,
     pub keymap: Vec<crate::core::keymap::Action>,
     pub keymap_source: String,
+    /// Settings → Shortcuts: the action whose new keys are being recorded (the next key press is taken)
+    pub key_rec: Option<String>,
     pub sel_stack: std::collections::HashMap<String, Vec<std::ops::Range<usize>>>,
     pub rename_at: Option<(String, u32, u32)>,
     pub param_info: Option<String>,
@@ -207,8 +209,21 @@ impl Workspace {
         let mut w = Workspace { saved, show_claude, show_term: false, center: Center::Editor, toast: None, tree: TreeState::default(), editors: Editors::default(),
             engines: std::sync::Arc::new(crate::core::engine::Engines::default()), tx, chat: Default::default(), panes_ui: Default::default(), mode_gen: Default::default(), window_active: true,
             slash_cache: Default::default(), review: None, review_ui: None, review_nonce: 0, confirm_bypass: false, confirm_bypass_for: None, cli_surfaces: Default::default(), focus_later: None,
-            terms: vec![], active_term: None, term_last: Default::default(), term_max: false, term_auto_full: false, term_rename: None, term_rename_sub: None, term_tx, reload_pending: false, remote: Default::default(), overlay: None, retheme: false, last_shift: 0, resizing: None, lsp: Default::default(), lsp_tx, lsp_status: Default::default(), lsp_diag: Default::default(), keymap: vec![], keymap_source: String::new(), sel_stack: Default::default(), rename_at: None, param_info: None, nav: vec![], nav_idx: 0, tree_focus: cx.focus_handle(), mem_used_pct: 0, mem_polling: false, ask_pop: None, ask_seen: None, term_just_selected: None, upd: Default::default(), choice: None, popup: None, run_info: Default::default() };
+            terms: vec![], active_term: None, term_last: Default::default(), term_max: false, term_auto_full: false, term_rename: None, term_rename_sub: None, term_tx, reload_pending: false, remote: Default::default(), overlay: None, retheme: false, last_shift: 0, resizing: None, lsp: Default::default(), lsp_tx, lsp_status: Default::default(), lsp_diag: Default::default(), keymap: vec![], keymap_source: String::new(), key_rec: None, sel_stack: Default::default(), rename_at: None, param_info: None, nav: vec![], nav_idx: 0, tree_focus: cx.focus_handle(), mem_used_pct: 0, mem_polling: false, ask_pop: None, ask_seen: None, term_just_selected: None, upd: Default::default(), choice: None, popup: None, run_info: Default::default() };
         let (km, src) = crate::core::keymap::load(); w.keymap = km; w.keymap_source = src;
+        // recording a shortcut: the key press is taken before any shortcut can run
+        let weak = cx.weak_entity();
+        cx.intercept_keystrokes(move |ev, _window, cx| {
+            let Some(ws) = weak.upgrade() else { return };
+            let Some(id) = ws.read(cx).key_rec.clone() else { return };
+            let k = &ev.keystroke; let m = &k.modifiers;
+            if k.key == "escape" && !m.platform && !m.control && !m.alt { ws.update(cx, |w, cx| { w.key_rec = None; cx.notify(); }); cx.stop_propagation(); return }
+            match crate::core::keymap::from_keystroke(m.control, m.platform, m.alt, m.shift, &k.key) {
+                None => {}
+                Some(Ok(combo)) => { ws.update(cx, |w, cx| w.set_shortcut(&id, Some(combo), cx)); cx.stop_propagation(); }
+                Some(Err(e)) => { ws.update(cx, |w, cx| w.flash(&e, cx)); cx.stop_propagation(); }
+            }
+        }).detach();
         w.lsp.off.store(std::env::var("TERN_NO_ENGINE").is_ok(), std::sync::atomic::Ordering::Relaxed);
         w.refresh_project();
         // updates are left to the first window (one app to replace)
@@ -457,7 +472,7 @@ impl Workspace {
             div().flex().flex_col().items_center().text_color(t.mu)
                 .child(claude_mark(84., None))
                 .child(div().text_size(px(44.)).font_weight(FontWeight::BOLD).text_color(t.tx).child("Tern"))
-                .child(div().my(px(14.)).child("A light IDE with JetBrains keys and Claude Code built in."))
+                .child(div().my(px(14.)).child("A light IDE built around Claude Code: you and your agents, in one place."))
                 .child(primary(t).id("open-folder-big").h(px(40.)).px(px(22.)).text_size(px(14.)).rounded(px(12.)).child("Open a folder").on_click(cx.listener(|w, _, _, cx| w.pick_folder(cx)))))
             .into_any_element()
     }
@@ -548,6 +563,32 @@ impl Workspace {
         if let Some(m) = mac { if !self.saved.projects.iter().any(|p| p.root.starts_with(&crate::core::remote::join(&m, ""))) { crate::core::remote::drop_link(&m); } }
         self.saved.active_id = self.saved.projects.last().map(|p| p.id.clone());
         self.refresh_project(); self.persist();
+    }
+    /// Settings → Shortcuts: give an action these keys (Some), none (Some(None) via clear), or its default (reset).
+    /// A key taken from another action is said, and that action gives it up.
+    pub fn set_shortcut(&mut self, id: &str, combo: Option<String>, cx: &mut Context<Self>) {
+        self.key_rec = None;
+        let o = &mut self.saved.settings.shortcuts;
+        let mut taken_from = None;
+        if let Some(c) = &combo {
+            for a in &self.keymap { if a.id != id && a.keys.contains(c) { taken_from = Some(a.title); let rest: Vec<String> = a.keys.iter().filter(|k| *k != c).cloned().collect(); o.insert(a.id.to_string(), rest); } }
+        }
+        o.insert(id.to_string(), combo.clone().into_iter().collect());
+        self.apply_shortcuts(cx);
+        match (combo, taken_from) { (Some(c), Some(t)) => self.flash(&format!("{} · taken from “{t}”", crate::core::keymap::label(&c)), cx), (Some(c), None) => self.flash(&format!("Shortcut set: {}", crate::core::keymap::label(&c)), cx), _ => self.flash("Shortcut removed", cx) }
+    }
+    pub fn reset_shortcut(&mut self, id: Option<&str>, cx: &mut Context<Self>) {
+        match id { Some(i) => { self.saved.settings.shortcuts.remove(i); } None => self.saved.settings.shortcuts.clear() }
+        self.apply_shortcuts(cx);
+        self.flash(if id.is_some() { "Back to Tern's shortcut" } else { "All shortcuts are Tern's defaults again" }, cx);
+    }
+    fn apply_shortcuts(&mut self, cx: &mut Context<Self>) {
+        let new = crate::core::keymap::build(&self.saved.settings.shortcuts);
+        let old = std::mem::replace(&mut self.keymap, vec![]);
+        crate::ui::actions::rebind(cx, &old, &new);
+        self.keymap = new;
+        let n = self.saved.settings.shortcuts.len(); self.keymap_source = if n == 0 { "Tern's defaults".into() } else { format!("{n} changed") };
+        self.persist(); cx.notify();
     }
     /// A project tab dropped onto another: it takes that place.
     pub fn move_project(&mut self, from: &str, to: &str, cx: &mut Context<Self>) {
@@ -674,7 +715,7 @@ impl Render for Workspace {
             .on_action(cx.listener(|w, _: &crate::ui::overlays::GotoFile, window, cx| w.open_overlay("files", window, cx)))
             .on_action(cx.listener(|w, _: &crate::ui::overlays::GotoSymbol, window, cx| w.open_overlay("symbols", window, cx)))
             .on_action(cx.listener(|w, _: &crate::ui::overlays::FindInFiles, window, cx| w.open_overlay("text", window, cx)))
-            .on_modifiers_changed(cx.listener(|w, e: &gpui_kit::ModifiersChangedEvent, window, cx| { // ⇧⇧ = Search Everywhere, like JetBrains
+            .on_modifiers_changed(cx.listener(|w, e: &gpui_kit::ModifiersChangedEvent, window, cx| { // ⇧⇧ = Search Everywhere
                 let m = &e.modifiers; if m.shift && !m.control && !m.alt && !m.platform { let now = crate::core::claude::now_ms(); if now - w.last_shift < 350 { w.last_shift = 0; w.open_overlay("search", window, cx); } else { w.last_shift = now; } } }))
             .on_action(cx.listener(|w, _: &crate::ui::overlays::ChatFind, window, cx| { if let Some(s) = w.project().and_then(|p| p.active_session.clone()) { w.open_find(&s, window, cx); } }))
             .on_action(cx.listener(|w, _: &crate::ui::overlays::CloseOverlay, _, cx| { if w.chat.sess_menu.take().is_some() { cx.notify(); } else if let Some(s) = w.term_rename.as_ref().map(|x| x.0.clone()) { w.finish_term_rename(&s, None, cx); } else if let Some(s) = w.chat.sess_rename.as_ref().map(|x| x.0.clone()) { w.finish_rename(&s, None, cx); } else if w.popup.is_some() { w.popup = None; cx.notify(); } else if w.overlay.is_some() { w.overlay = None; cx.notify(); } else if w.ask_pop.take().is_some() || w.param_info.take().is_some() { cx.notify(); } else { cx.propagate(); } }))

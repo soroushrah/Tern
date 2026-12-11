@@ -1,6 +1,6 @@
 # Tern
 
-A light desktop IDE with your JetBrains keymap and Claude Code built in.
+A light desktop IDE built around Claude Code: you and your agents work in one place.
 
 **Tern is now a native app** (`native/`, Rust and GPUI, drawn on the GPU). It uses about 100 MB of memory where the
 web-view version below used 500 MB to 2 GB.
@@ -26,7 +26,7 @@ The rest of this file describes the earlier web-view app (Tauri + React + CodeMi
 - Editor with syntax colours for PHP, Blade, TS/TSX/JS, Python, Rust, JSON, Markdown, YAML, SQL, CSS, HTML.
 - Language servers (autocomplete, errors, hover, go to definition/implementation, usages, rename, signature help):
   Intelephense, TypeScript, Pyright, rust-analyzer. Installed into `~/.tern/servers` (Settings → Language servers → Install).
-- Your JetBrains keymap is read from PhpStorm at start-up (active keymap + its parents, from the IDE's own files).
+- Every shortcut can be changed in Settings → Shortcuts (Reset all brings back Tern's defaults).
   Double Shift opens Search Everywhere: Files, Classes, Symbols, Actions, Text, Recent.
 - Reformat (`ReformatCode`) runs Pint, Prettier, ruff/black or rustfmt found in the project. Optional "reformat on save".
 - Claude Code: each session is one long-lived `claude` process (stream-json + control protocol), so follow-ups are instant and an idle one is stopped after a few minutes (RAM) and resumed on the next message. Modes: Auto-edit, Plan, Full access.

@@ -134,7 +134,7 @@ fn scroll_view(p: &mut vt100::Parser, lines: i64) { let cur = p.screen().scrollb
 /// Mouse and keyboard on a terminal surface: wheel scrolls back, drag selects (copied when copy-on-select is on),
 /// ⌘C copies, ⌘V pastes. `parser_of` finds the grid, `write` sends bytes to the process.
 /// A key the terminal takes before the IDE: Tab (else it moves the focus), Escape, the control keys, and every one of
-/// the IDE's own shortcuts without ⌘ (⌃R, ⌃G, ⌥↑ …), as PhpStorm's terminal does with "Override IDE shortcuts".
+/// the IDE's own shortcuts without ⌘ (⌃R, ⌃G, ⌥↑ …): in a terminal they belong to the shell.
 #[derive(Clone, PartialEq, Debug, gpui_kit::Action)]
 #[action(namespace = tern, no_json)]
 pub struct TermKey(pub &'static str);

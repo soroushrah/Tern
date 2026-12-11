@@ -28,6 +28,18 @@ pub fn bind(cx: &mut App, map: &[keymap::Action]) {
     crate::ui::chat::cliterm::bind_keys(cx, &shortcuts);
 }
 
+/// Shortcuts changed in Settings: keys no longer used do nothing, the new ones work at once (no restart).
+pub fn rebind(cx: &mut App, old: &[keymap::Action], new: &[keymap::Action]) {
+    let now: std::collections::HashSet<&String> = new.iter().flat_map(|a| a.keys.iter()).collect();
+    let mut b = vec![];
+    for a in old { for k in &a.keys { if now.contains(k) { continue } let Some(ks) = keymap::to_gpui(k) else { continue }; let ks: &'static str = Box::leak(ks.into_boxed_str());
+        b.push(KeyBinding::new(ks, gpui_kit::NoAction, Some("Input && mode == editor")));
+        if !EDITOR_IDS.contains(&a.id) { b.push(KeyBinding::new(ks, gpui_kit::NoAction, None)); }
+    } }
+    cx.bind_keys(b);
+    bind(cx, new);
+}
+
 fn comment_prefix(path: &str) -> (&'static str, &'static str) {
     match crate::core::fsx::kind_of(path) { "py" | "sh" | "yml" | "toml" | "env" | "props" => ("# ", ""), "sql" => ("-- ", ""), "html" | "xml" | "blade" | "vue" | "md" => ("<!-- ", " -->"), "css" => ("/* ", " */"), _ => ("// ", "") }
 }

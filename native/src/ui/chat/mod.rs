@@ -46,7 +46,7 @@ fn status_color(t: &Theme, s: Status) -> Hsla { match s { Status::Working => t.c
 /// A pane being dragged by its grip (drop it on another pane to swap them).
 #[derive(Clone)]
 pub struct PaneDrag { pub from: usize, pub title: String }
-/// A session tab or a file tab being dragged to a new place (like PhpStorm): `kind` is "session" or "file".
+/// A tab being dragged to a new place: `kind` is "session", "file", "project" or "term".
 pub struct TabDrag { pub kind: &'static str, pub id: String, pub title: String }
 pub struct DragGhost { pub title: String, pub t: Theme }
 impl gpui_kit::Render for DragGhost {

@@ -39,9 +39,6 @@ fn main() {
     let b = extras.find("// ---------------------------------------------------------------- JetBrains keymap").unwrap();
     let body = strip(&extras[a..b], &[]);
     fs::write(out.join("formatters.rs"), format!("use std::{{fs, path::{{Path, PathBuf}}, process::Command}};\nuse crate::backend::extras::{{home, full_path}};\nfn servers_dir() -> PathBuf {{ PathBuf::from(home()).join(\".tern/servers\") }}\n{body}")).unwrap();
-    let c = extras[b..].find("// ---------- Claude Code: slash commands").map(|i| b + i).unwrap();
-    let body = strip(&extras[b..c], &[]);
-    fs::write(out.join("keymap.rs"), format!("use std::{{fs, io::Read, path::{{Path, PathBuf}}}};\nuse serde::Serialize;\nuse crate::backend::extras::home;\n{body}")).unwrap();
     let run = fs::read_to_string("../src-tauri/src/run.rs").unwrap();
     fs::write(out.join("run.rs"), strip(&run, &["pub fn project_info(root", "pub async fn toolchain(", "pub async fn task_environment(", "pub async fn notify(", "pub async fn sys_memory("])).unwrap();
     println!("cargo:rerun-if-changed=../src-tauri/src/run.rs");
