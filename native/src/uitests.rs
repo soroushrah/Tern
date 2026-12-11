@@ -1775,3 +1775,19 @@ fn shortcuts_can_be_changed_and_reset(cx: &mut TestAppContext) {
     assert_eq!(keys(cx, "GotoFile"), vec!["meta+shift+o"]);
     assert!(cx.read(|cx| ws.read(cx).saved.settings.shortcuts.is_empty()));
 }
+
+/// Settings → Language servers explains itself, and for a project on another Mac shows that Mac's servers.
+#[gpui_kit::test]
+fn language_servers_of_a_remote_project_are_the_other_macs(cx: &mut TestAppContext) {
+    let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let home = crate::core::remote::testkit::home("lsp-set", "/usr/bin/false");
+    let mut st = state(json!([{"kind":"user","text":"hi"}]), json!({}));
+    st["projects"][0]["root"] = json!(crate::core::remote::join(&home.id, &home.dir.to_string_lossy()));
+    let (h, ws) = open(cx, st);
+    frame(cx, h);
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.open_overlay("settings", window, cx))).unwrap();
+    frame(cx, h); click(cx, h, "set-tab-lsp");
+    wait_for(cx, h, "the other Mac's servers", |_| crate::ui::kit::PROBES.with(|p| p.borrow().contains_key("set-ctl:PHP · Intelephense")));
+    assert!(crate::ui::kit::PROBES.with(|p| p.borrow().contains_key("set-ctl:Rust · rust-analyzer")), "all four languages");
+    let _ = std::fs::remove_dir_all(&home.dir);
+}

@@ -77,6 +77,8 @@ pub enum RemoteUi {
     Pty { tid: String, data: Option<Vec<u8>>, code: Option<i32> },
     /// what the run picker needs from the other Mac: its tasks found in the folder
     RunInfo { root: String, info: Box<(crate::core::files::run::ProjectInfo, crate::core::files::run::Toolchain)>, tasks: Vec<(String, String, String)> },
+    /// which language servers the other Mac has for a project: language → None installed / Some(what to install)
+    Lsp { root: String, status: HashMap<String, Option<String>> },
     /// a session's @ file list (paths relative to its folder)
     Files { sid: String, files: Vec<String> },
     /// a project's own / commands
@@ -348,6 +350,18 @@ pub fn proc_kill(tid: &str) { if let Some((tx, _)) = PROCS.lock().unwrap().as_mu
 pub fn pty_input(tid: &str, b: &[u8]) { if let Some(tx) = RPTY.lock().unwrap().as_ref().and_then(|m| m.get(tid)) { let _ = tx.send(PtyCmd::In(b.to_vec())); } }
 pub fn pty_resize(tid: &str, rows: u16, cols: u16) { if let Some(tx) = RPTY.lock().unwrap().as_ref().and_then(|m| m.get(tid)) { let _ = tx.send(PtyCmd::Resize(rows, cols)); } }
 pub fn pty_kill(tid: &str) { if let Some(tx) = RPTY.lock().unwrap().as_mut().and_then(|m| m.remove(tid)) { let _ = tx.send(PtyCmd::Kill); } }
+/// Which language servers the other Mac has for this project (comes back as RemoteUi::Lsp).
+pub fn lsp_status_async(root: &str) {
+    let root = root.to_string();
+    std::thread::spawn(move || {
+        let mut status = HashMap::new();
+        for l in ["php", "ts", "py", "rs"] {
+            let r = call(&root, "lsp_server", serde_json::json!({"lang": l, "root": root}));
+            status.insert(l.to_string(), match r { Ok(_) => None, Err(e) => Some(e.split("not-installed:").nth(1).map(str::trim).unwrap_or(&e).to_string()) });
+        }
+        emit(RemoteUi::Lsp { root, status });
+    });
+}
 pub fn files_async(sid: &str, cwd: &str) {
     let (sid, cwd) = (sid.to_string(), cwd.to_string());
     std::thread::spawn(move || { let pre = format!("{cwd}/"); let files = crate::core::files::search_files(&cwd, 200_000).into_iter().map(|f| f.strip_prefix(&pre).map(String::from).unwrap_or(f)).collect(); emit(RemoteUi::Files { sid, files }); });
