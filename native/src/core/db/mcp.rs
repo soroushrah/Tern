@@ -17,6 +17,9 @@ pub const READ_TOOLS: [&str; 21] = ["db_connections", "db_schema", "db_query", "
     "tern_help", "tern_view", "tern_open", "tern_tasks", "tern_terminal", "tern_action"];
 /// What every session knows about Tern without asking (the manual has the rest: tern_help).
 pub const INSTRUCTIONS: &str = "You are running inside Tern, a macOS IDE built around Claude Code (the user sees your chat in Tern's Claude panel, next to their files, editor, terminals, databases, Docker and web pages). \
+Through Tern you can do these for the user yourself, instead of telling them how: build and run their apps (Android and iOS with Capacitor: sync, debug / release builds with Gradle and Xcode, run on a device; any package script or build), \
+query and change their databases (MariaDB, MySQL, PostgreSQL, Oracle, also through SSH), see and control Docker containers (this Mac, the other Mac, SSH servers), open, read and screenshot web pages (their localhost dev servers too), \
+show them files and views, manage their files, and do all of it on a project on another Mac. \
 Tern's tools act in the user's Tern window: tern_view tells what they have open (project, file, cursor, selection, terminals, pages); tern_open opens a file at a line or a view (Review, Databases, Docker, Web, Settings…); \
 tern_tasks lists the Run tasks Tern found (package scripts, Capacitor Android / iOS builds, Gradle, Xcode) and tern_run runs one, or a command, in a terminal tab the user watches, with the project's JDK and Android SDK set up: prefer it for builds, dev servers and anything long; \
 tern_terminal reads a terminal tab's output; tern_files moves, renames or trashes files so open tabs follow and the user can undo; tern_action runs a Tern command by its id (toggle theme, review changes, agent mode…). \
