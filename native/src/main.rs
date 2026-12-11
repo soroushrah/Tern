@@ -16,7 +16,8 @@ gpui_kit::actions!(app, [Quit, Hide, HideOthers, ShowAll]);
 /// The menu bar's Tern menu, like every Mac app: About, Check for Updates…, Settings…, Hide, Quit.
 fn app_menu(cx: &mut App) {
     use gpui_kit::{KeyBinding, Menu, MenuItem, SystemMenuType};
-    cx.on_action(|_: &Quit, cx| cx.quit());
+    // Quit: with database changes not committed, asked first
+    cx.on_action(|_: &Quit, cx| { if cx.try_global::<ui::shell::WsHandle>().and_then(|h| h.0.upgrade()).is_none() || cx.windows().is_empty() { cx.quit(); return } ui::shell::with_ws(cx, |w, _, cx| w.quit_or_ask(cx)) });
     cx.on_action(|_: &Hide, cx| cx.hide());
     cx.on_action(|_: &HideOthers, cx| cx.hide_other_apps());
     cx.on_action(|_: &ShowAll, cx| cx.unhide_other_apps());
@@ -58,6 +59,8 @@ fn main() {
     if std::env::args().any(|a| a == clieng::HOOK_FLAG) { clieng::hook_main(); return }
     if std::env::args().any(|a| a == clieng::STATUS_FLAG) { clieng::status_main(); return }
     // a developer tool: check the installed Claude Code against native/claude-commands.toml (scripts/check-claude-cli.sh)
+    // Claude's database tools, started by Claude Code for a session (MCP on stdin/stdout, answered by the running Tern)
+    if std::env::args().any(|a| a == core::db::mcp::FLAG) { std::process::exit(core::db::mcp::serve_stdio()) }
     if std::env::args().any(|a| a == core::cli_check::FLAG) { std::process::exit(core::cli_check::main(std::env::args().any(|a| a == "--update"))) }
     let args: Vec<String> = std::env::args().collect();
     core::instance::init(&args);

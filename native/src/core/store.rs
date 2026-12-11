@@ -40,6 +40,8 @@ pub struct Project {
     #[serde(default)] pub terms: Vec<TermTab>, #[serde(rename = "activeTerm", default)] pub active_term: Option<String>,
     #[serde(default = "split1")] pub split: String, #[serde(default)] pub panes: Vec<String>,
     #[serde(rename = "lastActive", default)] pub last_active: u64,
+    /// the project's database connections (passwords are in the Keychain)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")] pub dbs: Vec<super::db::config::DbConn>,
     #[serde(skip)] pub git: HashMap<String, String>, #[serde(skip)] pub branch: Option<String>, #[serde(skip)] pub touched: Vec<String>, #[serde(skip)] pub sel_dir: Option<String>,
     #[serde(rename = "javaHome", default, skip_serializing_if = "Option::is_none")] pub java_home: Option<String>, #[serde(rename = "androidHome", default, skip_serializing_if = "Option::is_none")] pub android_home: Option<String>, #[serde(rename = "webBuild", default, skip_serializing_if = "Option::is_none")] pub web_build: Option<String>,
 }
@@ -66,6 +68,8 @@ pub struct Settings {
     #[serde(rename = "keepAwake", default = "off")] pub keep_awake: String,
     /// your shortcut changes (Settings → Shortcuts): action → its keys (empty: none); the rest are Tern's defaults
     #[serde(default)] pub shortcuts: std::collections::HashMap<String, Vec<String>>,
+    /// database connections shown in every project
+    #[serde(rename = "dbsGlobal", default, skip_serializing_if = "Vec::is_empty")] pub dbs_global: Vec<super::db::config::DbConn>,
     /// Macs connected to before (Connect to a Mac lists them)
     #[serde(rename = "remoteMacs", default)] pub remote_macs: Vec<RemoteMac>,
     /// Sounds for git moments (copies in ~/.tern/native/sounds; empty = silent)
@@ -131,6 +135,8 @@ pub fn load_for(n: u32) -> Saved {
     }
     let s = super::import::from_web().unwrap_or_default(); save(&s); s
 }
+/// The saved state as it is on disk (no import, no repair): for Claude's database tools.
+pub fn load_quiet() -> Option<Saved> { std::fs::read_to_string(state_path()).ok().and_then(|t| serde_json::from_str(&t).ok()) }
 pub fn save(s: &Saved) { save_to(&state_path(), s) }
 /// Save to the file the app opened (a test's file stays its own even when another test points TERN_NATIVE_STATE elsewhere).
 pub fn save_to(p: &std::path::Path, s: &Saved) {

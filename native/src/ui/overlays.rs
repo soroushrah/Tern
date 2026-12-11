@@ -61,7 +61,7 @@ struct Item { kind: &'static str, title: String, sub: String, path: Option<Strin
 
 impl Workspace {
     pub fn open_overlay(&mut self, kind: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(root) = self.project().map(|p| p.root.clone()).or_else(|| (kind == "settings" || kind == "switcher" || kind == "remote").then(String::new)) else { return };
+        let Some(root) = self.project().map(|p| p.root.clone()).or_else(|| (kind == "settings" || kind == "switcher" || kind == "remote" || kind == "dbconn").then(String::new)) else { return };
         let (kind, tab) = match kind { "classes" | "files" | "symbols" | "text" | "actions" => ("search", kind), k => (k, "all") };
         if kind == "run" { self.load_run_info(cx); }
         let input = if ["search", "commit", "gotoline", "rename", "run"].contains(&kind) { Some(cx.new(|cx| InputState::new(window, cx).placeholder(match kind { "commit" => "Commit message", "gotoline" => "Line[:column]", "rename" => "New name", "run" => "Run a script, sync Capacitor, build an APK…", _ => "Type to search files, classes, symbols, actions…" }))) } else { None };
@@ -213,6 +213,7 @@ impl Workspace {
             "run" => self.run_picker_view(t, cx),
             "settings" => self.settings_view(t, window, cx),
             "remote" => self.remote_view(t, cx),
+            "dbconn" => self.db_dialog_view(t, cx),
             "gotoline" | "rename" => { let inp = o.input.clone().unwrap(); let title = if kind == "gotoline" { "Go to Line" } else { "Rename" };
                 modal(420.).child(div().h(px(48.)).flex().items_center().px(px(16.)).border_b_1().border_color(t.bd).font_weight(FontWeight::SEMIBOLD).child(title))
                     .child(div().p(px(16.)).flex().flex_col().gap(px(10.)).child(Input::new(&inp)).child(div().text_size(px(12.5)).text_color(t.fa).child(if kind == "gotoline" { "Enter to go · Esc to close" } else { "Enter renames it everywhere (language server) · Esc to close" }))).into_any_element() }

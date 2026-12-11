@@ -40,6 +40,7 @@ sha2 = "0.10"
 rand = "0.8"
 hex = "0.4"
 tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "sync", "time", "macros", "process"] }
+mysql_async = { version = "0.37", default-features = false, features = ["minimal", "rustls-tls"] }
 
 [profile.release]
 opt-level = 3

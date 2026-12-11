@@ -11,7 +11,7 @@ pub enum EngineEv { Line(String), Stderr(String), Exited(i32), Screen(Vec<u8>) }
 pub type Tx = UnboundedSender<(String, EngineEv)>;
 
 #[derive(Default)]
-pub struct StartOpts { pub cwd: String, pub resume: Option<String>, pub mode: String, pub model: Option<String>, pub effort: Option<String>, pub fork: bool, pub suggest: bool, pub add_dirs: Vec<String>, pub chrome: bool, pub engine_cli: bool, pub tap: bool }
+pub struct StartOpts { /** the project has database connections: Claude gets Tern's database tools */ pub db_tools: bool, pub cwd: String, pub resume: Option<String>, pub mode: String, pub model: Option<String>, pub effort: Option<String>, pub fork: bool, pub suggest: bool, pub add_dirs: Vec<String>, pub chrome: bool, pub engine_cli: bool, pub tap: bool }
 
 /// What the stream engine adds to Claude Code's environment: Claude Code's own Artifact tools (claude-artifacts), which
 /// it otherwise loads only in its interactive CLI and in Anthropic's apps (VS Code, the desktop app). With it the stream
@@ -30,7 +30,14 @@ pub fn live_args(o: &StartOpts) -> Vec<String> {
     if o.suggest { a.extend(["--prompt-suggestions".into(), "true".into()]); }
     for d in &o.add_dirs { a.extend(["--add-dir".into(), d.clone()]); }
     if o.chrome { a.push("--chrome".into()); }
+    if o.db_tools { a.extend(super::db::mcp::session_args(&tern_exe(&o.cwd), !super::remote::is_remote(&o.cwd))); }
     a
+}
+
+/// Tern's own program, which serves Claude's database tools (`--db-mcp`): this one, or on the other Mac the installed app.
+pub fn tern_exe(cwd: &str) -> String {
+    if super::remote::is_remote(cwd) { return "/Applications/Tern.app/Contents/MacOS/Tern".into() }
+    std::env::var("TERN_DB_MCP_BIN").unwrap_or_else(|_| std::env::current_exe().map(|p| p.to_string_lossy().to_string()).unwrap_or_default())
 }
 
 #[derive(Default)]
@@ -45,8 +52,17 @@ impl Engines {
         // a folder on another Mac: Claude runs there (Stream engine), its lines come back on the same channel
         if super::remote::is_remote(&o.cwd) {
             let mut o2 = StartOpts { add_dirs: o.add_dirs.iter().map(|d| super::remote::split(d).map(|(_, p)| p.to_string()).unwrap_or(d.clone())).collect(), ..o };
-            let cwd = std::mem::take(&mut o2.cwd);
-            return super::remote::session_start(id, &cwd, live_args(&o2), o2.model.clone().unwrap_or_default(), tx)
+            let full = std::mem::take(&mut o2.cwd);
+            let cwd = super::remote::split(&full).map(|(_, p)| p.to_string()).unwrap_or(full.clone());
+            // Claude's database tools on the other Mac: its installed Tern serves them, with this project's connections
+            let db = std::mem::take(&mut o2.db_tools);
+            let mut args = live_args(&o2);
+            if db {
+                let (_, conns) = super::db::mcp::conns_for(&full);
+                let conns: Vec<_> = conns.into_iter().filter(|c| !c.from_here).collect();
+                if !conns.is_empty() && super::remote::call(&full, "db_guest", serde_json::json!({"root": cwd, "conns": conns})).is_ok() { args.extend(super::db::mcp::session_args(&tern_exe(&full), false)); }
+            }
+            return super::remote::session_start(id, &full, args, o2.model.clone().unwrap_or_default(), tx)
         }
         if o.engine_cli { return self.start_cli(id, o, tx) }
         let path = format!("{}:/opt/homebrew/bin:/usr/local/bin", std::env::var("PATH").unwrap_or_default());

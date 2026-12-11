@@ -14,3 +14,4 @@ pub mod choice;
 pub mod update;
 pub mod health;
 pub mod remote;
+pub mod db;

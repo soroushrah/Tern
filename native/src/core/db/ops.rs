@@ -1,0 +1,86 @@
+//! Every database action as one request, run on this Mac or (a remote project's connection) on the other Mac, with
+//! the answer coming back to the window under a tag. The connection's settings travel with each request; its password
+//! is read from the Keychain of the Mac that connects.
+use super::config::DbConn;
+use super::service;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "op")]
+pub enum DbOp {
+    Connect,
+    Databases,
+    Tables { db: String },
+    Describe { db: String, table: String },
+    Page { db: String, table: String, filter: String, order: Option<(String, bool)>, offset: u64, limit: usize },
+    Count { db: String, table: String, filter: String },
+    /// a statement you run (console, table edits); manual commit keeps it in a transaction
+    Run { sql: String, limit: usize },
+    /// Claude's change: on staging and prod (and manual commit) it waits in a transaction for your Commit
+    ClaudeRun { sql: String },
+    /// Claude's read: read-only, capped
+    Read { sql: String, limit: usize },
+    Explain { sql: String },
+    RowsTouched { sql: String },
+    Commit { keep: bool },
+    /// what waits for Commit on this connection
+    TxState,
+    Cancel,
+    Disconnect,
+    SetPassword { password: String },
+}
+
+fn tx_of(o: &service::Open) -> Value { let (open, pending) = *o.tx.lock().unwrap(); json!({"open": open, "pending": pending}) }
+
+/// Run a request here.
+pub async fn exec(cfg: DbConn, op: DbOp) -> Result<Value, String> {
+    if let DbOp::SetPassword { password } = &op { super::keychain::set(&cfg.id, password)?; return Ok(json!(true)) }
+    if let DbOp::Disconnect = op { service::disconnect(&cfg.id).await; return Ok(json!(true)) }
+    let o = match service::get(&cfg.id) {
+        Some(o) => o,
+        None => { let pass = super::keychain::get(&cfg.id).unwrap_or_default(); service::connect(cfg.clone(), pass).await? }
+    };
+    Ok(match op {
+        DbOp::Connect | DbOp::Databases => json!({"databases": o.db.lock().await.databases().await?}),
+        DbOp::Tables { db } => json!(o.db.lock().await.tables(&db).await?),
+        DbOp::Describe { db, table } => json!(o.db.lock().await.describe(&db, &table).await?),
+        DbOp::Page { db, table, filter, order, offset, limit } => json!(o.db.lock().await.page(&db, &table, &filter, order.as_ref().map(|(c, d)| (c.as_str(), *d)), offset, limit).await?),
+        DbOp::Count { db, table, filter } => json!(o.db.lock().await.count(&db, &table, &filter).await?),
+        DbOp::Run { sql, limit } => { let r = service::run(&o, "", &sql, limit).await?; json!({"rows": r, "tx": tx_of(&o)}) }
+        DbOp::ClaudeRun { sql } => { let r = service::run_held(&o, &sql, !o.cfg.claude_commits_itself()).await?; json!({"rows": r, "tx": tx_of(&o)}) }
+        DbOp::TxState => json!({"tx": tx_of(&o)}),
+        DbOp::Read { sql, limit } => json!(o.db.lock().await.read(&sql, limit, 30).await?),
+        DbOp::Explain { sql } => json!(o.db.lock().await.explain(&sql).await?),
+        DbOp::RowsTouched { sql } => json!(o.db.lock().await.rows_touched(&sql).await),
+        DbOp::Commit { keep } => { service::commit(&o, keep).await?; json!({"tx": tx_of(&o)}) }
+        DbOp::Cancel => { service::cancel(&o).await?; json!(true) }
+        DbOp::Disconnect | DbOp::SetPassword { .. } => unreachable!(),
+    })
+}
+
+/// Where a connection opens: here, or on the other Mac (a remote project's, unless set to this Mac).
+pub fn runs_remote(root: &str, cfg: &DbConn) -> bool { crate::core::remote::is_remote(root) && !cfg.from_here }
+
+/// Ask in the background; the answer comes to the window as RemoteUi::Db { tag, r }.
+pub fn request(tag: String, root: String, cfg: DbConn, op: DbOp) {
+    let remote = runs_remote(&root, &cfg);
+    let rt = crate::core::remote::rt();
+    if remote {
+        std::thread::spawn(move || {
+            let r = crate::core::remote::call(&root, "db", json!({"cfg": cfg, "req": op}));
+            crate::core::remote::emit_db(tag, r);
+        });
+    } else {
+        // a request that fails unexpectedly still answers (no tab left waiting)
+        rt.spawn(async move { let r = match tokio::spawn(exec(cfg, op)).await { Ok(r) => r, Err(_) => Err("Something went wrong reading the answer of the database (please report it)".into()) }; crate::core::remote::emit_db(tag, r); });
+    }
+}
+
+/// The other Mac runs a guest's request (Op::Call "db").
+pub fn host_call(args: &Value) -> Result<Value, String> {
+    let cfg: DbConn = serde_json::from_value(args["cfg"].clone()).map_err(|e| e.to_string())?;
+    let op: DbOp = serde_json::from_value(args["req"].clone()).map_err(|e| e.to_string())?;
+    let h = tokio::runtime::Handle::current();
+    h.block_on(async move { tokio::spawn(exec(cfg, op)).await.unwrap_or_else(|_| Err("Something went wrong reading the answer of the database".into())) })
+}

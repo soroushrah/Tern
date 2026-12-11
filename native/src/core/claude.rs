@@ -184,6 +184,14 @@ pub fn summarize(name: &str, input: &Value, root: &str) -> Summary {
         "TodoWrite" => plain(format!("{} items", input["todos"].as_array().map(|a| a.len()).unwrap_or(0))),
         "Skill" => plain(s(if input["skill"].is_null() { &input["name"] } else { &input["skill"] })),
         _ => {
+            // Tern's database tools: what Claude looks at or runs
+            if let Some(t) = name.strip_prefix("mcp__tern-db__") {
+                let sql = input["sql"].as_str().map(|s| s.split_whitespace().collect::<Vec<_>>().join(" ")).unwrap_or_default();
+                let what = match t { "db_connections" => "Database · connections".to_string(), "db_schema" => format!("Database · schema{}", [input["database"].as_str(), input["table"].as_str()].iter().flatten().map(|x| format!(" {x}")).collect::<String>()),
+                    "db_query" => format!("Database · query: {sql}"), "db_explain" => format!("Database · explain: {sql}"), "db_execute" => format!("Database · change: {sql}"),
+                    "db_show" => format!("Database · show {}", input["table"].as_str().map(str::to_string).unwrap_or(sql)), x => format!("Database · {x}") };
+                return plain(what.chars().take(160).collect());
+            }
             if let Some(rest) = name.strip_prefix("mcp__") { let mut p = rest.split("__"); let srv = p.next().unwrap_or(""); return plain(format!("{srv} · {}", p.collect::<Vec<_>>().join("__"))); }
             plain(first_line(&input.to_string(), 100))
         }

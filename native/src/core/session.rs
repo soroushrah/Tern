@@ -58,6 +58,17 @@ fn map_tool(list: &mut [Msg], id: &str, f: &mut dyn FnMut(&mut Tool)) -> bool {
     false
 }
 
+/// A tool call's name and input (inside agents too), by its id.
+pub fn tool_named(list: &[Msg], id: &str) -> Option<(String, serde_json::Value)> {
+    for m in list {
+        if let Msg::Tool(t) = m {
+            if t.id == id { return Some((t.name.clone(), t.input.clone().unwrap_or_default())) }
+            if let Some(c) = tool_named(&t.kids, id) { return Some(c) }
+        }
+    }
+    None
+}
+
 /// The command of a Bash tool call (inside agents too), by its id.
 pub fn bash_cmd(list: &[Msg], id: &str) -> Option<String> {
     for m in list {
