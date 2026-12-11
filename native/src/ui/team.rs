@@ -78,8 +78,7 @@ impl Workspace {
             let item = InboxItem { id: format!("i{}", store::uid()), kind: "task".into(), title: format!("{} · {}", s.title, t.title), summary: report.chars().take(4000).collect(), sid: Some(sid.to_string()), task: Some(t.id.clone()),
                 automation: None, files, checks: vec![], state: "new".into(), created: team::now(), failed };
             let iid = item.id.clone();
-            self.inbox_add(&p.id, item, cx);
-            self.inbox_run_checks(&p.id, &iid, cx);
+            if t.run.is_none() { self.inbox_add(&p.id, item, cx); self.inbox_run_checks(&p.id, &iid, cx); }
             if !self.window_active { crate::core::files::notify(&format!("{} finished", s.title), &t.title); }
             if let Some(run) = t.run.clone() { self.auto_report(&run, &report, failed, cx); }
         }

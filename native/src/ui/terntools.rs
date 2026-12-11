@@ -75,13 +75,28 @@ impl Workspace {
                     "database" | "databases" => self.open_db(cx),
                     "docker" => { self.center = Center::Docker; self.dk_refresh(true); }
                     "web" => { self.center = Center::Web; }
-                    "agents" | "inbox" | "automations" | "team" => { self.center = Center::Agents; self.agents.page = match v.as_str() { "inbox" => crate::ui::agents::Page::Inbox(None), _ => crate::ui::agents::Page::Overview }; }
+                    "agents" | "team" => { self.center = Center::Agents; }
+                    "inbox" => { self.center = Center::Agents; self.agents.page = crate::ui::agents::Page::Inbox(None); }
+                    "automations" => { self.center = Center::Agents; }
+                    s if s.starts_with("agents:") => {
+                        self.center = Center::Agents;
+                        let raw = a["view"].as_str().unwrap_or("");
+                        let rest = &raw[7..];
+                        let (kind, what) = rest.split_once(':').unwrap_or((rest, ""));
+                        self.agents.page = match kind {
+                            "automation" => match self.saved.automations.iter().find(|x| x.id == what || x.name.eq_ignore_ascii_case(what)) { Some(x) => crate::ui::agents::Page::Automation(x.id.clone()), None => return reply(Err(format!("No automation \"{what}\""))) },
+                            "inbox" => crate::ui::agents::Page::Inbox(Some(what.to_string()).filter(|w| !w.is_empty())),
+                            "session" => match self.team_find(&p.id, what) { Some(sid) => crate::ui::agents::Page::Team(sid), None => return reply(Err(format!("No session \"{what}\""))) },
+                            "new" => crate::ui::agents::Page::New,
+                            _ => crate::ui::agents::Page::Overview,
+                        };
+                    }
                     "terminal" => { self.show_term = true; }
                     "claude" => { self.show_claude = true; }
                     "remote" => self.open_remote(window, cx),
                     "run" | "search" | "settings" | "switcher" | "commit" => self.open_overlay(&v, window, cx),
                     s if s.starts_with("settings:") => { let sec = s[9..].to_string(); self.open_overlay("settings", window, cx); if let Some(o) = self.overlay.as_mut() { o.tab = sec; } }
-                    _ => return reply(Err("Give a path, or a view: editor, review, database, docker, web, terminal, claude, remote, run, search, settings, settings:<section>, switcher, commit".into())),
+                    _ => return reply(Err("Give a path, or a view: editor, review, agents, agents:automation:<id or name>, agents:inbox[:<id>], agents:session:<id or title>, database, docker, web, terminal, claude, remote, run, search, settings, settings:<section>, switcher, commit".into())),
                 }
                 cx.notify();
                 reply(Ok(format!("Showing {v}")))

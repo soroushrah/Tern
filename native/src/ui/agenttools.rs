@@ -130,7 +130,8 @@ impl Workspace {
                 let mut v = a["automation"].clone();
                 if !v.is_object() { return Err("Give `automation` (see the tool's description for its shape)".into()) }
                 // the id or name of one that exists: changed, its runs kept
-                let existing = v["id"].as_str().and_then(|i| find(self, i)).or_else(|| v["name"].as_str().and_then(|i| find(self, i)));
+                let existing = v["id"].as_str().filter(|i| !i.is_empty()).and_then(|i| self.saved.automations.iter().find(|x| x.id == i).map(|x| x.id.clone()));
+                if existing.is_none() { if let Some(n) = v["name"].as_str() { if let Some(other) = self.saved.automations.iter().find(|x| x.name.eq_ignore_ascii_case(n)) { return Err(format!("An automation named \"{}\" exists already (id {}): give its id to change it, or another name", other.name, other.id)) } } }
                 v["id"] = Value::String(existing.clone().unwrap_or_default());
                 if v["project"].is_null() { v["project"] = Value::String(p.root.clone()); }
                 if v["name"].is_null() { v["name"] = Value::String("Automation".into()); }
@@ -138,7 +139,7 @@ impl Workspace {
                 if auto.steps.is_empty() && !matches!(auto.trigger, au::Trigger::Manual) { return Err("An automation needs at least one step".into()) }
                 if auto.enabled { auto.last_check = 0; }
                 let id = self.auto_save(auto.clone(), cx);
-                self.agents.page = crate::ui::agents::Page::Automation(id.clone());
+                self.agents.page = crate::ui::agents::Page::Automation(id.clone()); self.center = crate::ui::shell::Center::Agents;
                 Ok(format!("{} automation {} (id {}): {} → {}. It is {}. The user sees it in Agents (rail) with each run live.", if existing.is_some() { "Changed" } else { "Made" }, auto.name, id, auto.trigger.summary(), auto.steps.iter().map(|s| s.label()).collect::<Vec<_>>().join(" → "), if auto.enabled { "on" } else { "off: enable it with op enable when the user agrees" }))
             }
             "run" => {
@@ -146,7 +147,7 @@ impl Workspace {
                 let it = &a["item"];
                 let item = Item { id: format!("manual-{}", au::now()), title: it["title"].as_str().unwrap_or("Run now").into(), text: it["text"].as_str().unwrap_or("").into(), url: it["url"].as_str().unwrap_or("").into() };
                 let rid = self.auto_start(&id, item, cx).ok_or("Could not start it")?;
-                self.agents.page = crate::ui::agents::Page::Automation(id.clone()); self.agents.sel_run = Some(rid.clone());
+                self.agents.page = crate::ui::agents::Page::Automation(id.clone()); self.agents.sel_run = Some(rid.clone()); self.center = crate::ui::shell::Center::Agents;
                 Ok(format!("Started run {rid}: the user watches it in Agents. tern_agents shows how it goes."))
             }
             "enable" | "disable" => {

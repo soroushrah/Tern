@@ -74,7 +74,8 @@ Claude can do with its tools). New tools for Claude go in `native/src/core/db/mc
 Before a release, check every topic against the release and write its version in `native/manual/CHECKED`:
 `scripts/release.sh` and the release build refuse a version the manual was not checked for. Tests in
 `native/src/core/manual.rs` fail when a tool, a Settings section or a shortcut is missing from the manual.
-Never name a topic `claude.md` (macOS sees it as CLAUDE.md, which Claude Code would read as instructions).
+Never name a topic `claude.md` or `agents.md` (macOS sees them as CLAUDE.md / AGENTS.md, which coding agents read as
+instructions): the topic ids stay "claude" and "agents", their files are `chat.md` and `team-and-automations.md`.
 
 ## Regressions (before every release)
 

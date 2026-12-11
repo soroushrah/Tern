@@ -20,9 +20,11 @@ again and again:
    `mcp__claude_ai_Slack__…`). If the app needed has no connector, say so and how to add one (claude.ai → Settings →
    Connectors, or `claude mcp add`), and offer what works without it (a webhook, a schedule).
 4. Say the plan in plain words, short (When → steps), and build it when the user agrees: `tern_automation` op save
-   (with `enabled: true` when they said to turn it on), `tern_new_session` for workers, `tern_session_update` for roles and
+   (with `enabled: true` when they said to turn it on; a new automation needs a name no other automation has, and
+   changing one means giving its `id`), `tern_new_session` for workers, `tern_session_update` for roles and
    models, `tern_project_checks` for the checks.
-5. Show it: `tern_open` with view "agents". Then say in one line how to see it working and how to change it ("ask me").
+5. Show it: `tern_open` with view "agents:automation:<its name>" (its flow and runs), "agents:session:<title>" (a worker
+   and its tasks), "agents:inbox" or "agents". Then say in one line how to see it working and how to change it ("ask me").
 6. For "Run now" or a test, `tern_automation` op run with a sample `item`, then `tern_agents` to see how it went.
 
 Write rules, tone and limits the user gives (e.g. "only reply in the Support group", "always end with — sent by my
