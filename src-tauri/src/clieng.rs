@@ -175,11 +175,12 @@ pub fn cli_command(claude: &str, settings: &str, session: &Sess) -> String {
     if let Some(m) = session.model.as_deref().filter(|m| !m.is_empty()) { a.push("--model".into()); a.push(shq(m)); }
     if let Some(e) = session.effort.as_deref().filter(|e| !e.is_empty()) { a.push("--effort".into()); a.push(shq(e)); }
     for d in &session.add_dirs { a.push("--add-dir".into()); a.push(shq(d)); }
+    for x in &session.extra { a.push(shq(x)); }
     a.push("--settings".into()); a.push(shq(settings));
     a.join(" ")
 }
 
-pub struct Sess { pub resume: Option<String>, pub fork: bool, pub new_id: String, pub mode: String, pub model: Option<String>, pub effort: Option<String>, pub add_dirs: Vec<String>, /** live streaming through the local proxy (tap.rs) */ pub tap: bool }
+pub struct Sess { pub resume: Option<String>, pub fork: bool, pub new_id: String, pub mode: String, pub model: Option<String>, pub effort: Option<String>, pub add_dirs: Vec<String>, /** live streaming through the local proxy (tap.rs) */ pub tap: bool, /** more arguments for claude (the app's own tools: --mcp-config …) */ pub extra: Vec<String> }
 
 // ---------------------------------------------------------------- reading the log and the events
 
@@ -1070,13 +1071,13 @@ mod tests {
 
     #[test]
     fn the_command_line_resumes_or_starts_and_carries_the_settings() {
-        let s = Sess { resume: Some("abc".into()), fork: false, new_id: "n".into(), mode: "plan".into(), model: Some("opus".into()), effort: None, add_dirs: vec!["/x y".into()], tap: false };
+        let s = Sess { resume: Some("abc".into()), fork: false, new_id: "n".into(), mode: "plan".into(), model: Some("opus".into()), effort: None, add_dirs: vec!["/x y".into()], tap: false, extra: vec![] };
         let c = cli_command("/bin/claude", "{\"a\":1}", &s);
         assert!(c.contains("--resume 'abc'") && !c.contains("--session-id") && c.contains("--permission-mode 'plan'") && c.contains("--model 'opus'") && c.contains("--add-dir '/x y'") && c.contains("--settings '{\"a\":1}'"), "{c}");
         let n = Sess { resume: None, mode: "bypassPermissions".into(), ..s };
         let c = cli_command("/bin/claude", "{}", &n);
         assert!(c.contains("--session-id 'n'") && c.contains("--dangerously-skip-permissions"), "{c}");
-        let d = Sess { mode: "default".into(), resume: None, fork: false, new_id: "n".into(), model: None, effort: None, add_dirs: vec![], tap: false };
+        let d = Sess { mode: "default".into(), resume: None, fork: false, new_id: "n".into(), model: None, effort: None, add_dirs: vec![], tap: false, extra: vec![] };
         assert!(cli_command("/bin/claude", "{}", &d).contains("--permission-mode 'manual'"), "default is passed as the CLI's manual");
         let st: Value = serde_json::from_str(&settings_json("/A/tern", Path::new("/d"))).unwrap();
         assert_eq!(st["hooks"]["PermissionRequest"][0]["hooks"][0]["async"], false);
@@ -1131,7 +1132,7 @@ mod live {
         let screen: Arc<Mutex<Vec<u8>>> = Arc::default(); let sc = screen.clone();
         let exited: Arc<Mutex<Option<i32>>> = Arc::default(); let ex = exited.clone();
         let eng = Eng::start(Start { id: format!("live{}", nanos()), cwd, claude: crate::claude_bin(), exe: tern, home: crate::extras::home(), token: 0,
-            session: Sess { resume: None, fork: false, new_id: new_uuid(), mode: "default".into(), model: None, effort: None, add_dirs: vec![], tap: std::env::var("TERN_TAP").is_ok() } },
+            session: Sess { resume: None, fork: false, new_id: new_uuid(), mode: "default".into(), model: None, effort: None, add_dirs: vec![], tap: std::env::var("TERN_TAP").is_ok(), extra: vec![] } },
             emit, Arc::new(move |b| sc.lock().unwrap().extend_from_slice(b)), Arc::new(move |c| *ex.lock().unwrap() = Some(c))).unwrap();
         let wait = |pred: &dyn Fn(&Value) -> bool, secs: u64| -> Option<Value> {
             let t0 = Instant::now();
@@ -1194,7 +1195,7 @@ mod live_slash {
         let cwd = std::env::current_dir().unwrap().parent().unwrap().to_string_lossy().to_string();
         let got: Arc<Mutex<Vec<Value>>> = Arc::default(); let g2 = got.clone();
         let eng = Eng::start(Start { id: format!("slash{}", nanos()), cwd, claude: crate::claude_bin(), exe: tern, home: crate::extras::home(), token: 0,
-            session: Sess { resume: None, fork: false, new_id: new_uuid(), mode: "default".into(), model: None, effort: None, add_dirs: vec![], tap: std::env::var("TERN_TAP").is_ok() } },
+            session: Sess { resume: None, fork: false, new_id: new_uuid(), mode: "default".into(), model: None, effort: None, add_dirs: vec![], tap: std::env::var("TERN_TAP").is_ok(), extra: vec![] } },
             Arc::new(move |v| { eprintln!("  ← {v}"); g2.lock().unwrap().push(v); }), Arc::new(|_| {}), Arc::new(|_| {})).unwrap();
         let wait = |pred: &dyn Fn(&Value) -> bool, secs: u64| { let t0 = Instant::now(); while t0.elapsed() < Duration::from_secs(secs) { if got.lock().unwrap().iter().any(|v| pred(v)) { return true } std::thread::sleep(Duration::from_millis(100)); } false };
         assert!(wait(&|v| v["subtype"] == "init", 30));
@@ -1221,7 +1222,7 @@ mod live_agents {
         let cwd = std::env::current_dir().unwrap().parent().unwrap().to_string_lossy().to_string();
         let got: Arc<Mutex<Vec<(f64, Value)>>> = Arc::default(); let g2 = got.clone(); let t0 = Instant::now();
         let eng = Eng::start(Start { id: format!("agents{}", nanos()), cwd, claude: crate::claude_bin(), exe: tern, home: crate::extras::home(), token: 0,
-            session: Sess { resume: None, fork: false, new_id: new_uuid(), mode: "auto".into(), model: None, effort: None, add_dirs: vec![], tap: true } },
+            session: Sess { resume: None, fork: false, new_id: new_uuid(), mode: "auto".into(), model: None, effort: None, add_dirs: vec![], tap: true, extra: vec![] } },
             Arc::new(move |v| g2.lock().unwrap().push((t0.elapsed().as_secs_f64(), v))), Arc::new(|_| {}), Arc::new(|_| {})).unwrap();
         let has = |pred: &dyn Fn(&Value) -> bool| got.lock().unwrap().iter().any(|(_, v)| pred(v));
         let wait = |pred: &dyn Fn(&Value) -> bool, secs: u64| { let t = Instant::now(); while t.elapsed() < Duration::from_secs(secs) { if has(pred) { return true } std::thread::sleep(Duration::from_millis(100)); } false };
@@ -1283,7 +1284,7 @@ mod live_plan {
         let file = tmp.join("plan-ok.txt");
         let got: Arc<Mutex<Vec<(f64, Value)>>> = Arc::default(); let g2 = got.clone(); let t0 = Instant::now();
         let eng = Eng::start(Start { id: format!("plan{}", nanos()), cwd, claude: crate::claude_bin(), exe: tern, home: crate::extras::home(), token: 0,
-            session: Sess { resume: None, fork: false, new_id: new_uuid(), mode: "plan".into(), model: None, effort: None, add_dirs: vec![], tap: true } },
+            session: Sess { resume: None, fork: false, new_id: new_uuid(), mode: "plan".into(), model: None, effort: None, add_dirs: vec![], tap: true, extra: vec![] } },
             Arc::new(move |v| g2.lock().unwrap().push((t0.elapsed().as_secs_f64(), v))), Arc::new(|_| {}), Arc::new(|_| {})).unwrap();
         let find = |pred: &dyn Fn(&Value) -> bool, after: usize, secs: u64| -> Option<(usize, Value)> {
             let t = Instant::now();
@@ -1358,7 +1359,7 @@ mod live_plan_agents {
         let file = Path::new(&cwd).join(format!(".tern-plan-test-{}.txt", nanos()));
         let got: Arc<Mutex<Vec<(f64, Value)>>> = Arc::default(); let g2 = got.clone(); let t0 = Instant::now();
         let eng = Eng::start(Start { id: format!("planag{}", nanos()), cwd: cwd.clone(), claude: crate::claude_bin(), exe: tern.clone(), home: crate::extras::home(), token: 0,
-            session: Sess { resume: None, fork: false, new_id: new_uuid(), mode: "plan".into(), model: None, effort: None, add_dirs: vec![], tap: true } },
+            session: Sess { resume: None, fork: false, new_id: new_uuid(), mode: "plan".into(), model: None, effort: None, add_dirs: vec![], tap: true, extra: vec![] } },
             Arc::new(move |v| g2.lock().unwrap().push((t0.elapsed().as_secs_f64(), v))), Arc::new(|_| {}), Arc::new(|_| {})).unwrap();
         let find = |pred: &dyn Fn(&Value) -> bool, after: usize, secs: u64| -> Option<(usize, Value)> {
             let t = Instant::now();
@@ -1420,7 +1421,7 @@ mod live_auto {
         let cwd = std::env::current_dir().unwrap().parent().unwrap().to_string_lossy().to_string();
         let got: Arc<Mutex<Vec<Value>>> = Arc::default(); let g2 = got.clone();
         let eng = Eng::start(Start { id: format!("auto{}", nanos()), cwd, claude: crate::claude_bin(), exe: tern, home: crate::extras::home(), token: 0,
-            session: Sess { resume: None, fork: false, new_id: new_uuid(), mode: "auto".into(), model: None, effort: None, add_dirs: vec![], tap: true } },
+            session: Sess { resume: None, fork: false, new_id: new_uuid(), mode: "auto".into(), model: None, effort: None, add_dirs: vec![], tap: true, extra: vec![] } },
             Arc::new(move |v| g2.lock().unwrap().push(v)), Arc::new(|_| {}), Arc::new(|_| {})).unwrap();
         let t = Instant::now(); while t.elapsed() < Duration::from_secs(30) && !got.lock().unwrap().iter().any(|v| v["subtype"] == "init") { std::thread::sleep(Duration::from_millis(100)); }
         let prompt = std::env::var("TERN_AUTO_PROMPT").unwrap_or_else(|_| "Run these with Bash, one call each: `ls src`, `git status --short | head -3`, `wc -l package.json`. Then say done.".into());
@@ -1452,7 +1453,7 @@ mod live_slow {
         let cwd = std::env::current_dir().unwrap().parent().unwrap().to_string_lossy().to_string();
         let got: Arc<Mutex<Vec<(f64, Value)>>> = Arc::default(); let g2 = got.clone(); let t0 = Instant::now();
         let eng = Eng::start(Start { id: format!("slow{}", nanos()), cwd, claude: crate::claude_bin(), exe: tern, home: crate::extras::home(), token: 0,
-            session: Sess { resume: None, fork: false, new_id: new_uuid(), mode: "manual".into(), model: None, effort: None, add_dirs: vec![], tap: true } },
+            session: Sess { resume: None, fork: false, new_id: new_uuid(), mode: "manual".into(), model: None, effort: None, add_dirs: vec![], tap: true, extra: vec![] } },
             Arc::new(move |v| g2.lock().unwrap().push((t0.elapsed().as_secs_f64(), v))), Arc::new(|_| {}), Arc::new(|_| {})).unwrap();
         let t = Instant::now(); while t.elapsed() < Duration::from_secs(30) && !got.lock().unwrap().iter().any(|(_, v)| v["subtype"] == "init") { std::thread::sleep(Duration::from_millis(100)); }
         eng.write(&json!({"type": "user", "message": {"role": "user", "content": &format!("Run `touch {}` with Bash, then say done.", std::env::temp_dir().join(format!("tern-slow-{}.txt", nanos())).display())}}).to_string()).unwrap();
@@ -1486,7 +1487,7 @@ mod live_restart {
         let got: Arc<Mutex<Vec<(u8, Value)>>> = Arc::default(); // (which engine, event) — one channel, like the app
         let mk = |n: u8, resume: Option<String>, mode: &str| { let g = got.clone();
             Eng::start(Start { id: id.clone(), cwd: cwd.clone(), claude: crate::claude_bin(), exe: tern.clone(), home: crate::extras::home(), token: n as u64,
-                session: Sess { resume, fork: false, new_id: new_uuid(), mode: mode.into(), model: None, effort: None, add_dirs: vec![], tap: true } },
+                session: Sess { resume, fork: false, new_id: new_uuid(), mode: mode.into(), model: None, effort: None, add_dirs: vec![], tap: true, extra: vec![] } },
                 Arc::new(move |v| g.lock().unwrap().push((n, v))), Arc::new(|_| {}), Arc::new(|_| {})).unwrap() };
         let wait = |pred: &dyn Fn(&Value) -> bool, secs: u64| { let t = Instant::now(); while t.elapsed() < Duration::from_secs(secs) { if got.lock().unwrap().iter().any(|(_, v)| pred(v)) { return true } std::thread::sleep(Duration::from_millis(100)); } false };
         let a = mk(1, None, "auto");
@@ -1528,7 +1529,7 @@ mod live_one {
         let cwd = std::env::current_dir().unwrap().parent().unwrap().to_string_lossy().to_string();
         let id = format!("one{}", nanos()); let sid = new_uuid();
         let mk = |tok: u64, resume: Option<String>| Eng::start(Start { id: id.clone(), cwd: cwd.clone(), claude: crate::claude_bin(), exe: tern.clone(), home: crate::extras::home(), token: tok,
-            session: Sess { resume, fork: false, new_id: sid.clone(), mode: "auto".into(), model: None, effort: None, add_dirs: vec![], tap: false } },
+            session: Sess { resume, fork: false, new_id: sid.clone(), mode: "auto".into(), model: None, effort: None, add_dirs: vec![], tap: false, extra: vec![] } },
             Arc::new(|_| {}), Arc::new(|_| {}), Arc::new(|_| {})).unwrap();
         // Tern's session id is in each CLI's hook path (~/.tern/cli/<id>): count the CLIs of this Tern session
         let count = || { let o = std::process::Command::new("ps").args(["-axo", "command"]).output().unwrap(); String::from_utf8_lossy(&o.stdout).lines().filter(|l| l.contains("claude") && l.contains("--settings") && l.contains(&format!(".tern/cli/{id}"))).count() };

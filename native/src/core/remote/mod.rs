@@ -399,6 +399,8 @@ pub fn run_info_async(root: &str, java_home: &str, android_home: &str) {
 // Claude sessions on another Mac: the engine hands them here; each has an ordered queue (start, then its lines).
 enum Cmd { Start { args: Vec<String>, cwd: String, model: String }, Send(String), Stop }
 static RSESS: Mutex<Option<HashMap<String, tokio::sync::mpsc::UnboundedSender<Cmd>>>> = Mutex::new(None);
+/// each remote session's folder (tern://…): Tern's tools in it act on that project in this window
+static RSESS_CWD: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
 fn deliver(sid: String, ev: SessEv) {
     use crate::core::engine::EngineEv;
     // a program's output goes into its pipe (an ended one closes it)
@@ -425,6 +427,20 @@ fn deliver(sid: String, ev: SessEv) {
         return
     }
     if matches!(ev, SessEv::Exited(_)) { if let Some(m) = RSESS.lock().unwrap().as_mut() { m.remove(&sid); } }
+    // the session's Claude (on the other Mac) uses one of Tern's tools that this window answers
+    if let SessEv::Line(l) = &ev { if l.starts_with(host::ASK_LINE) {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(l) {
+            let cwd = RSESS_CWD.lock().unwrap().as_ref().and_then(|m| m.get(&sid).cloned()).unwrap_or_default();
+            std::thread::spawn(move || {
+                let mut args = v["args"].clone(); if let Some(o) = args.as_object_mut() { o.insert("_cwd".into(), serde_json::json!(cwd)); }
+                let tool = v["tool"].as_str().unwrap_or("").to_string();
+                let r = rt().block_on(crate::core::db::mcp::ask_window(&tool, &args, crate::core::db::mcp::wait_secs(&tool, &args)));
+                let mut a = serde_json::json!({"n": v["n"]}); match r { Ok(t) => a["ok"] = serde_json::json!(t), Err(e) => a["err"] = serde_json::json!(e) }
+                let _ = call(&cwd, "tool_reply", a);
+            });
+        }
+        return
+    } }
     let e = match ev { SessEv::Line(l) => EngineEv::Line(l), SessEv::Stderr(e) => EngineEv::Stderr(e), SessEv::Exited(c) => EngineEv::Exited(c), SessEv::Bytes(_) => return };
     if let Some(tx) = ENGINE_TX.lock().unwrap().as_ref() { let _ = tx.unbounded_send((sid, e)); }
 }
@@ -436,6 +452,7 @@ pub fn session_start(sid: &str, cwd: &str, args: Vec<String>, model: String, tx:
     let l = link(id)?;
     let (ctx, mut crx) = tokio::sync::mpsc::unbounded_channel::<Cmd>();
     RSESS.lock().unwrap().get_or_insert_with(HashMap::new).insert(sid.to_string(), ctx.clone());
+    RSESS_CWD.lock().unwrap().get_or_insert_with(HashMap::new).insert(sid.to_string(), cwd.to_string());
     let _ = ctx.send(Cmd::Start { args, cwd: hp.to_string(), model });
     let sid = sid.to_string();
     rt().spawn(async move {
@@ -1014,5 +1031,38 @@ mod update_tests {
         assert!(!home.evs.lock().unwrap().iter().any(|e| matches!(e, HostEv::UpdateWanted { .. })));
         super::rt().block_on(async { l.stop("u1").await });
         let _ = std::fs::remove_dir_all(&home.dir); let _ = std::fs::remove_dir_all(bin.parent().unwrap());
+    }
+}
+
+/// Tern's tools in a session that runs on the other Mac reach the window of the Mac that started it, and the answer
+/// goes back to the other Mac (host::ask_guest → the session's output → this window → "tool_reply").
+#[cfg(test)]
+mod ask_tests {
+    use super::*;
+    #[test]
+    fn a_session_on_the_other_mac_asks_this_window() {
+        let _g = testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let bin = std::env::temp_dir().join(format!("tern-ask-claude-{}", std::process::id()));
+        std::fs::write(&bin, "#!/bin/sh\nwhile read l; do echo \"got $l\"; done\n").unwrap();
+        use std::os::unix::fs::PermissionsExt; std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let home = testkit::home("ask", &bin.to_string_lossy());
+        let (tx, _rx) = futures::channel::mpsc::unbounded();
+        let cwd = join(&home.id, &home.dir.to_string_lossy());
+        session_start("s-ask", &cwd, vec![], String::new(), tx).unwrap();
+        for _ in 0..200 { if host::hosted("s-ask") { break } std::thread::sleep(std::time::Duration::from_millis(25)); }
+        assert!(host::hosted("s-ask"), "Claude runs on the other Mac");
+        // a stand-in for the window: answers Tern's tool questions with what it was asked
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false)); let s2 = stop.clone();
+        let win = std::thread::spawn(move || while !s2.load(std::sync::atomic::Ordering::Relaxed) {
+            for ev in take_ui() { if let RemoteUi::Db { tag, r: Ok(v) } = ev { if let Some(n) = tag.strip_prefix("web\u{1}req\u{1}").and_then(|n| n.parse().ok()) {
+                crate::core::db::mcp::web_reply(n, Ok(format!("{} for {} ({})", v["tool"].as_str().unwrap_or(""), v["args"]["_cwd"].as_str().unwrap_or(""), v["args"]["topic"].as_str().unwrap_or(""))));
+            } } }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        });
+        let r = rt().block_on(host::ask_guest("s-ask", "tern_help", &serde_json::json!({"topic": "run"}), 10));
+        stop.store(true, std::sync::atomic::Ordering::Relaxed); let _ = win.join();
+        assert_eq!(r, Ok(format!("tern_help for {cwd} (run)")), "the window's answer came back to the other Mac");
+        session_stop("s-ask");
+        let _ = std::fs::remove_dir_all(&home.dir); let _ = std::fs::remove_file(&bin);
     }
 }

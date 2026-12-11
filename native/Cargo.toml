@@ -28,8 +28,8 @@ sum_tree = { version = "=0.3.16", package = "gpui-pre-sum-tree" }
 refineable = { version = "=0.3.16", package = "gpui-pre-refineable" }
 zip = { version = "2", default-features = false, features = ["deflate"] }
 objc2 = "0.6"
-objc2-foundation = { version = "0.3", features = ["NSData", "NSDictionary", "NSError", "NSString"] }
-objc2-app-kit = { version = "0.3", features = ["NSImage", "NSBitmapImageRep", "NSImageRep"] }
+objc2-foundation = { version = "0.3", features = ["NSData", "NSDictionary", "NSError", "NSString", "NSURL", "NSArray", "NSFileManager"] }
+objc2-app-kit = { version = "0.3", features = ["NSImage", "NSBitmapImageRep", "NSImageRep", "NSPasteboard"] }
 objc2-web-kit = { version = "0.3", features = ["WKWebView", "WKSnapshotConfiguration", "block2", "objc2-app-kit"] }
 block2 = "0.6"
 gpui-component = { version = "0.13", features = ["tree-sitter-php", "tree-sitter-html", "tree-sitter-java", "tree-sitter-kotlin", "tree-sitter-javascript", "tree-sitter-typescript", "tree-sitter-tsx", "tree-sitter-python", "tree-sitter-rust", "tree-sitter-markdown", "tree-sitter-yaml", "tree-sitter-sql", "tree-sitter-toml", "tree-sitter-css", "tree-sitter-bash"] }

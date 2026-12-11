@@ -44,14 +44,35 @@ pub struct WebState {
     pub order: Vec<String>,
     /// the address bar shows the page's address again (a new page, another tab), even if the box had the focus
     pub url_force: bool,
+    /// a site whose certificate is not trusted: asked whether to visit it anyway
+    pub cert: Option<String>,
+    /// Find in the page (⌘F): the box, and how many matches
+    pub find: Option<Entity<InputState>>,
+    pub find_count: Option<usize>,
 }
 pub struct WebTab { pub id: String, pub project: String, pub title: String, pub url: String, pub via_other: bool, pub loading: bool, /** reload when a file of the project is saved */ pub on_save: bool }
 pub struct BmDlg { pub editing: Option<String>, pub name: Entity<InputState>, pub url: Entity<InputState>, pub global: bool }
 
-/// "localhost:3000" → "http://localhost:3000"; "example.com" → "https://example.com".
+/// The browser commands of the menu bar.
+#[derive(Clone, PartialEq, Debug)]
+pub enum WebCmd { NewTab, OpenLocation, Reload, Back, Forward, Bookmark }
+gpui_kit::actions!(web, [NewTab, OpenLocation, ReloadPage, Back, Forward, AddBookmark]);
+/// The browser keys (as in Safari). Bound before Tern's shortcuts, so the editor's and the tree's own ⌘D / ⌘L / ⌘R
+/// (Duplicate, Go to Line, Replace) still win there; elsewhere they act in the web view only.
+pub fn bind_keys(cx: &mut gpui_kit::App) {
+    use gpui_kit::KeyBinding;
+    cx.bind_keys([KeyBinding::new("cmd-t", NewTab, None), KeyBinding::new("cmd-l", OpenLocation, None), KeyBinding::new("cmd-r", ReloadPage, None),
+        KeyBinding::new("cmd-[", Back, None), KeyBinding::new("cmd-]", Forward, None), KeyBinding::new("cmd-d", AddBookmark, None)]);
+}
+
+/// "localhost:3000" → "http://localhost:3000"; "example.com" → "https://example.com"; words → a web search (as
+/// every browser's address bar does).
 pub fn normalize(u: &str) -> String {
     let t = u.trim();
     if t.is_empty() || t.contains("://") || t.starts_with("about:") { return t.to_string() }
+    let host = t.split(['/', '?', '#']).next().unwrap_or("");
+    let looks_like_address = !t.contains(' ') && (host.contains('.') || host.contains(':') || host.eq_ignore_ascii_case("localhost"));
+    if !looks_like_address { return format!("https://www.google.com/search?q={}", t.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { (b as char).to_string() } else if b == b' ' { "+".into() } else { format!("%{b:02X}") }).collect::<String>()) }
     let local = t.starts_with("localhost") || t.starts_with("127.") || t.starts_with("0.0.0.0") || t.starts_with("[::1]") || t.split(':').next().is_some_and(|h| h.split('.').count() == 4 && h.split('.').all(|x| x.parse::<u8>().is_ok()));
     if local { format!("http://{t}") } else { format!("https://{t}") }
 }
@@ -73,6 +94,7 @@ const HOOK: &str = r#"(function(){ if (window.__tern) return; window.__tern = 1;
   const send = (k, a) => { try { window.ipc.postMessage(JSON.stringify({k, m: Array.from(a).map(x => { try { return typeof x === 'string' ? x : JSON.stringify(x) } catch(e) { return String(x) } }).join(' ').slice(0, 2000)})) } catch(e) {} };
   const e = console.error, w = console.warn; console.error = function(){ send('error', arguments); e.apply(console, arguments) }; console.warn = function(){ send('warn', arguments); w.apply(console, arguments) };
   window.addEventListener('error', ev => send('error', [ev.message + ' (' + (ev.filename||'') + ':' + (ev.lineno||0) + ')']));
+  window.addEventListener('mousedown', () => { try { window.ipc.postMessage(JSON.stringify({k: 'focus', m: ''})) } catch(e) {} }, true);
   window.addEventListener('unhandledrejection', ev => send('error', ['Unhandled promise rejection: ' + (ev.reason && (ev.reason.stack || ev.reason.message) || ev.reason)]));
   // window.open: a Tern tab (the address made absolute, query and hash kept). With no address yet, a stand-in window
   // whose location, once set, opens the tab ("const w = window.open(); w.location.href = …").
@@ -146,6 +168,91 @@ impl Workspace {
         if let Some(t) = self.web.tabs.iter_mut().find(|t| t.id == id) { t.via_other = place == "mac"; }
         if place != "here" && place != "mac" { self.flash("A server's port opens if the server publishes it to your network", cx); }
     }
+    /// A new empty tab (⌘T, the + after the tabs): the address bar takes the keyboard; words search the web.
+    pub fn web_new_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let project = self.saved.active_id.clone().unwrap_or_default();
+        self.center = crate::ui::shell::Center::Web; self.web.hide_tabs = false;
+        let id = format!("wt{}", crate::core::store::uid());
+        let via = self.web_mac().is_some();
+        self.web.tabs.push(WebTab { id: id.clone(), project, title: "New Tab".into(), url: String::new(), via_other: via, loading: false, on_save: false });
+        self.web.active = Some(id); self.web.url_force = true;
+        self.web_focus_address(window, cx);
+        cx.notify();
+    }
+    /// Undo / Redo from the Edit menu when no text box of Tern has the keyboard: to the web page (its text fields).
+    pub fn web_page_edit(&self, redo: bool) {
+        use objc2::{msg_send, sel, class};
+        use wry::WebViewExtMacOS;
+        let Some(id) = self.web_shown() else { return };
+        let views = self.web.views.borrow();
+        let Some(v) = views.get(&id) else { return };
+        let wk = v.webview();
+        let Some(win) = wk.window() else { return };
+        let Some(fr) = win.firstResponder() else { return };
+        unsafe {
+            // only when the keyboard is in this page (never back to Tern's own menu handling)
+            let fr_obj: *const objc2::runtime::AnyObject = objc2::rc::Retained::as_ptr(&fr) as *const _;
+            let is_view: bool = msg_send![fr_obj, isKindOfClass: class!(NSView)];
+            if !is_view { return }
+            let wk_obj: *const objc2::runtime::AnyObject = objc2::rc::Retained::as_ptr(&wk) as *const _;
+            let inside: bool = msg_send![fr_obj, isDescendantOf: wk_obj];
+            if !inside { return }
+            let s = if redo { sel!(redo:) } else { sel!(undo:) };
+            let _: bool = msg_send![fr_obj, tryToPerform: s, with: std::ptr::null::<objc2::runtime::AnyObject>()];
+        }
+    }
+    /// The star / ⌘D: save the page in the list, or edit it when it is saved already (never twice).
+    pub fn web_bookmark_tab(&mut self, tab: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(u) = self.web.tabs.iter().find(|t| t.id == tab).map(|t| t.url.clone()).filter(|u| !u.is_empty()) else { return };
+        let saved = self.web_bookmarks().into_iter().find(|(b, _)| normalize(&b.url) == u).map(|(b, _)| b.id);
+        self.web_open_dialog(saved, Some(u), window, cx);
+    }
+    /// ⌘L: the address bar, its text selected.
+    pub fn web_focus_address(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.web.urlbox.is_none() { self.web.urlbox = Some(cx.new(|cx| InputState::new(window, cx).placeholder("Search or enter website name"))); }
+        let ub = self.web.urlbox.clone().unwrap();
+        self.web_take_keyboard();
+        ub.update(cx, |s, cx| { s.focus(window, cx); let n = s.value().len(); s.set_selected_range(0..n, cx); });
+    }
+    /// ⌘F: find in the page (Enter: next, ⇧Enter: previous, Escape: close).
+    pub fn web_open_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.web.find.is_none() { self.web.find = Some(cx.new(|cx| InputState::new(window, cx).placeholder("Find in page"))); }
+        let f = self.web.find.clone().unwrap();
+        self.web_take_keyboard();
+        f.update(cx, |s, cx| { s.focus(window, cx); let n = s.value().len(); s.set_selected_range(0..n, cx); });
+        cx.notify();
+    }
+    fn web_find(&mut self, back: bool, cx: &mut Context<Self>) {
+        let Some(id) = self.web_shown() else { return };
+        let q = self.web.find.as_ref().map(|f| f.read(cx).value().to_string()).unwrap_or_default();
+        if q.is_empty() { self.web.find_count = None; cx.notify(); return }
+        let qj = serde_json::to_string(&q).unwrap_or_default();
+        let js = format!("(function(q){{ const n = ((document.body && document.body.innerText) || '').toLowerCase().split(q.toLowerCase()).length - 1; window.find(q, false, {back}, true); return n; }})({qj})");
+        if let Some(v) = self.web.views.borrow().get(&id) { let _ = v.evaluate_script_with_callback(&js, |s| crate::core::remote::emit_db("web\u{1}found".into(), Ok(json!(s.trim().parse::<usize>().unwrap_or(0))))); }
+    }
+    /// Browser keys while the web view is shown (⌘T, ⌘L, ⌘F, ⌘R, ⌘D, ⌘[, ⌘], Escape for the find bar).
+    pub fn web_key(&mut self, e: &gpui_kit::KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.center != crate::ui::shell::Center::Web || self.overlay.is_some() { return false }
+        let m = &e.keystroke.modifiers; let k = e.keystroke.key.as_str();
+        let _ = window;
+        if k == "escape" && self.web.find.is_some() && !m.platform { self.web.find = None; self.web.find_count = None; cx.notify(); return true }
+        false
+    }
+    /// The browser commands of the menu bar (File, View, History, Bookmarks) and their keys; in the web view only.
+    pub fn web_menu(&mut self, what: &WebCmd, window: &mut Window, cx: &mut Context<Self>) {
+        let id = self.web_shown();
+        let in_web = self.center == crate::ui::shell::Center::Web;
+        match what {
+            WebCmd::NewTab => self.web_new_tab(window, cx),
+            _ if !in_web => return,
+            WebCmd::OpenLocation => self.web_focus_address(window, cx),
+            WebCmd::Reload => { let Some(id) = id else { return }; if let Some(v) = self.web.views.borrow().get(&id) { let _ = v.reload(); } }
+            WebCmd::Back => { let Some(id) = id else { return }; self.web_run(&id, "history.back()"); }
+            WebCmd::Forward => { let Some(id) = id else { return }; self.web_run(&id, "history.forward()"); }
+            WebCmd::Bookmark => { let Some(id) = id else { return }; self.web_bookmark_tab(&id, window, cx); }
+        }
+        cx.notify();
+    }
     pub fn web_close(&mut self, id: &str, cx: &mut Context<Self>) {
         self.web.views.borrow_mut().remove(id); self.web.made.remove(id); self.web.console.remove(id);
         self.web.tabs.retain(|t| t.id != id);
@@ -155,8 +262,9 @@ impl Workspace {
     /// Hide every page that is not the one to show now (another view, a hidden tab, or something drawn over it), and
     /// unload pages beyond the few kept alive.
     pub fn web_sync(&mut self) {
-        let over = self.overlay.is_some() || self.choice.is_some() || self.popup.is_some() || self.db.confirm.is_some() || self.docker.confirm.is_some() || self.quit_ask
-            || self.remote.menu || self.remote.ask.is_some() || self.db.picker.is_some() || self.db.menu.is_some() || self.chat.sess_menu.is_some() || self.ask_pop.is_some()  || self.upd.card;
+        if let Some(h) = crate::core::webtrust::take_refused().into_iter().last() { if !crate::core::webtrust::allowed(&h) { self.web.cert = Some(h); } }
+        let over = self.web.cert.is_some() || self.overlay.is_some() || self.choice.is_some() || self.popup.is_some() || self.db.confirm.is_some() || self.docker.confirm.is_some() || self.quit_ask
+            || self.remote.menu || self.remote.ask.is_some() || self.files.menu.is_some() || self.files.ask.is_some() || self.files.mover.is_some() || self.files.ai_new.is_some() || self.db.picker.is_some() || self.db.menu.is_some() || self.chat.sess_menu.is_some() || self.ask_pop.is_some()  || self.upd.card;
         let show = (self.center == crate::ui::shell::Center::Web && !self.web.hide_tabs && !over).then(|| self.web_shown()).flatten();
         if show != self.web.shown {
             // a page going out of sight gives the keyboard back first (a hidden page would keep your typing)
@@ -173,12 +281,14 @@ impl Workspace {
         // UI tests: a test window cannot hold a native page
         if cfg!(test) { return Ok(()) }
         let Some(t) = self.web.tabs.iter().find(|t| t.id == id) else { return Ok(()) };
+        // a new tab: no page until an address is typed
+        if t.url.is_empty() { self.web.views.borrow_mut().remove(id); self.web.made.remove(id); return Ok(()) }
         let port = if t.via_other { let mac = self.web_mac().ok_or("not a remote project")?; Some(crate::core::remote::socks::port_for(&mac)?) } else { None };
         if self.web.views.borrow().contains_key(id) && self.web.made.get(id) == Some(&port) { return Ok(()) }
         self.web.views.borrow_mut().remove(id);
         let (tid, tid2) = (id.to_string(), id.to_string());
         let load = if port.is_some() { via_url(&t.url) } else { t.url.clone() };
-        let mut b = wry::WebViewBuilder::new().with_url(&load).with_devtools(true).with_initialization_script(HOOK)
+        let mut b = wry::WebViewBuilder::new().with_url(&load).with_devtools(true).with_user_agent(&user_agent()).with_initialization_script(HOOK)
             .with_bounds(wry::Rect { position: wry::dpi::LogicalPosition::new(0.0, 0.0).into(), size: wry::dpi::LogicalSize::new(10.0, 10.0).into() })
             .with_document_title_changed_handler(move |title| crate::core::remote::emit_db(format!("web\u{1}title\u{1}{tid}"), Ok(json!(title))))
             .with_on_page_load_handler(move |ev, url| crate::core::remote::emit_db(format!("web\u{1}load\u{1}{tid2}"), Ok(json!({"url": url, "done": matches!(ev, wry::PageLoadEvent::Finished)}))))
@@ -190,8 +300,17 @@ impl Workspace {
         // WebKit loads plain http through an HTTP proxy (not through SOCKS)
         if let Some(p) = port { b = b.with_proxy_config(wry::ProxyConfig::Http(wry::ProxyEndpoint { host: "127.0.0.1".into(), port: p.to_string() })); }
         let v = b.build_as_child(window).map_err(|e| e.to_string())?;
+        crate::core::webtrust::watch_page_keys();
         let _ = v.set_visible(false);
+        // certificates: your own machines load with a self-signed one; other sites with a bad one are asked about
+        { use wry::WebViewExtMacOS; let wk = v.webview(); if let Some(d) = unsafe { wk.navigationDelegate() } {
+            crate::core::webtrust::install(unsafe { &*(objc2::rc::Retained::as_ptr(&d) as *const objc2::runtime::AnyObject) });
+            // WebKit looks at which delegate methods exist when the delegate is set: set it again so it sees the new one
+            unsafe { wk.setNavigationDelegate(Some(&d)); }
+        } }
         self.web.views.borrow_mut().insert(id.to_string(), v);
+        // a new page does not take the keyboard by itself (it gets it when you click in it)
+        self.web_take_keyboard();
         self.web.made.insert(id.to_string(), port);
         self.web.shown = None;
         Ok(())
@@ -205,6 +324,7 @@ impl Workspace {
                 // the page went somewhere (a link, a form, a redirect): the address bar follows
                 if self.web.urlbox_for.as_deref() == Some(*id) { self.web.urlbox_for = None; if moved { self.web.url_force = true; } } }
             ["console", id] if v["k"] == "nav" => { if let (Some(u), Some(t)) = (v["m"].as_str(), self.web.tabs.iter_mut().find(|t| t.id == *id)) { let u = shown_url(u); if u != t.url { t.url = u; if self.web.urlbox_for.as_deref() == Some(*id) { self.web.url_force = true; } } } }
+            ["found"] => { self.web.find_count = v.as_u64().map(|n| n as usize); }
             ["console", id] if v["k"] == "open" => { if let Some(u) = v["m"].as_str() { let u = u.to_string(); self.web_open_from(id, &u, cx); } }
             ["console", id] => { if let (Some(k), Some(m)) = (v["k"].as_str(), v["m"].as_str()) { let l = self.web.console.entry(id.to_string()).or_default(); l.push(format!("{k}: {m}")); if l.len() > 200 { l.remove(0); } } }
             ["newtab", id] => { if let Some(u) = v.as_str() { let u = u.to_string(); self.web_open_from(id, &u, cx); } }
@@ -353,7 +473,7 @@ impl Workspace {
         if let Err(e) = self.web_ensure(&id, window) { self.flash(&e, cx); }
         let tab = self.web.tabs.iter().find(|x| x.id == id).map(|x| (x.url.clone(), x.loading, x.via_other));
         let (url, loading, via) = tab.unwrap_or_default();
-        if self.web.urlbox.is_none() { self.web.urlbox = Some(cx.new(|cx| InputState::new(window, cx).placeholder("Address"))); }
+        if self.web.urlbox.is_none() { self.web.urlbox = Some(cx.new(|cx| InputState::new(window, cx).placeholder("Search or enter website name"))); }
         let ub = self.web.urlbox.clone().unwrap();
         if self.web.url_force || (self.web.urlbox_for.as_deref() != Some(id.as_str()) && !gpui_kit::Focusable::focus_handle(ub.read(cx), cx).is_focused(window)) { ub.update(cx, |s, cx| s.set_value(url.clone(), window, cx)); self.web.urlbox_for = Some(id.clone()); self.web.url_force = false; }
         let ib = |idn: &str, ic: &str| div().id(SharedString::from(idn.to_string())).relative().child(probe(idn.to_string())).flex_none().cursor_pointer().size(px(28.)).flex().items_center().justify_center().rounded(px(7.)).hover(|s| s.bg(t.hover)).child(icon(ic, 14., t.mu));
@@ -363,12 +483,16 @@ impl Workspace {
         let wseg = |v: &'static str, l: &str| { let on = width == v; div().id(SharedString::from(format!("webw-{v}"))).relative().child(probe(format!("webw-{v}"))).cursor_pointer().h(px(22.)).px(px(8.)).flex().items_center().rounded(px(6.)).text_size(px(11.5)).when(on, |d| d.bg(t.island).text_color(t.tx).shadow_sm()).when(!on, |d| d.text_color(t.mu)).child(l.to_string()).on_click(cx.listener(move |w, _, _, cx| { w.web.width = v; cx.notify(); })) };
         let errs = self.web.console.get(&id).map(|l| l.iter().filter(|x| x.starts_with("error")).count()).unwrap_or(0);
         let tabs_bar = div().h(px(40.)).flex_none().flex().items_center().gap(px(4.)).px(px(8.)).border_b_1().border_color(t.bd)
-            .child(div().id("web-tabs").flex_1().min_w_0().flex().items_center().gap(px(4.)).overflow_x_scroll().children(self.web_visible().into_iter().map(|x| { let on = x.id == id; let (a, c) = (x.id.clone(), x.id.clone());
-                div().id(SharedString::from(format!("webtab-{}", x.id))).relative().child(probe(format!("webtab-{}", x.id))).flex_none().cursor_pointer().h(px(28.)).max_w(px(220.)).px(px(10.)).flex().items_center().gap(px(6.)).rounded(px(8.)).text_size(px(12.5))
+            .child(div().id("web-tabs").flex_shrink(1.).min_w_0().flex().items_center().gap(px(4.)).overflow_x_scroll().children(self.web_visible().into_iter().map(|x| { let on = x.id == id; let (a, c) = (x.id.clone(), x.id.clone());
+                div().id(SharedString::from(format!("webtab-{}", x.id))).relative().child(probe(format!("webtab-{}", x.id))).flex_shrink(1.).min_w(px(96.)).w(px(200.)).cursor_pointer().h(px(28.)).px(px(10.)).flex().items_center().gap(px(6.)).rounded(px(8.)).text_size(px(12.5))
                     .when(on, |d| d.bg(t.island2).text_color(t.tx)).when(!on, |d| d.text_color(t.mu).hover(|s| s.bg(t.hover)))
                     .child(if x.loading { spin(11., t.mu).into_any_element() } else { icon("web", 11., t.mu).into_any_element() }).child(div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(x.title.clone()))
                     .child(div().id(SharedString::from(format!("webtabx-{}", x.id))).relative().child(probe(format!("webtabx-{}", x.id))).flex_none().rounded(px(4.)).hover(|s| s.bg(t.bd2)).child(icon("x", 10., t.fa)).on_click(cx.listener(move |w, _, _, cx| { cx.stop_propagation(); w.web_close(&c, cx); })))
-                    .on_click(cx.listener(move |w, _, _, cx| { w.web.active = Some(a.clone()); w.web.url_force = true; cx.notify(); })) })));
+                    .on_click(cx.listener(move |w, _, _, cx| { w.web.active = Some(a.clone()); w.web.url_force = true; cx.notify(); })) })))
+            .child(div().id("web-newtab").relative().child(probe("web-newtab")).flex_none().cursor_pointer().size(px(28.)).flex().items_center().justify_center().rounded(px(7.)).hover(|s| s.bg(t.hover)).child(icon("plus", 14., t.mu))
+                .tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("New Tab (⌘T)").build(window, cx))
+                .on_click(cx.listener(|w, _, window, cx| w.web_new_tab(window, cx))))
+            .child(div().flex_1());
         let bar = div().flex_none().flex().flex_wrap().items_center().gap(px(6.)).px(px(8.)).py(px(6.)).border_b_1().border_color(t.bd)
             .child(ib("web-back", "back").on_click(cx.listener(move |w, _, _, _| w.web_run(&i1, "history.back()"))))
             .child(ib("web-fwd", "fwd").on_click(cx.listener(move |w, _, _, _| w.web_run(&i2, "history.forward()"))))
@@ -384,7 +508,10 @@ impl Workspace {
             .child(div().flex().flex_none().p(px(2.)).rounded(px(7.)).bg(t.island2).child(wseg("desktop", "Desktop")).child(wseg("tablet", "Tablet")).child(wseg("phone", "Phone")))
             .when(errs > 0, |d| d.child(div().flex_none().h(px(24.)).px(px(8.)).flex().items_center().rounded(px(6.)).bg(t.red.opacity(0.15)).text_color(t.red).text_size(px(12.)).child(format!("{errs} error{}", if errs == 1 { "" } else { "s" }))
                 .id("web-errs").tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Errors in the page's console (Claude can read them)").build(window, cx))))
-            .child(ib("web-star", "plus").tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Add this page to the list").build(window, cx)).on_click(cx.listener(move |w, _, window, cx| { let u = w.web.tabs.iter().find(|t| t.id == i6).map(|t| t.url.clone()); w.web_open_dialog(None, u, window, cx); })))
+            .child({ let saved = !url.is_empty() && self.web_bookmarks().iter().any(|(b, _)| normalize(&b.url) == url);
+                div().id("web-star").relative().child(probe("web-star")).flex_none().cursor_pointer().size(px(28.)).flex().items_center().justify_center().rounded(px(7.)).hover(|s| s.bg(t.hover)).child(icon(if saved { "starfill" } else { "star" }, 15., if saved { t.amber } else { t.mu }))
+                    .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(if saved { "Saved in the list: edit (⌘D)" } else { "Bookmark this page (⌘D)" }).build(window, cx))
+                    .on_click(cx.listener(move |w, _, window, cx| w.web_bookmark_tab(&i6, window, cx))) })
             .child(div().id("web-chrome").relative().child(probe("web-chrome")).flex_none().cursor_pointer().h(px(26.)).px(px(9.)).flex().items_center().gap(px(5.)).rounded(px(7.)).bg(t.chip).text_size(px(12.)).hover(|s| s.bg(t.hover)).child(icon("ext", 12., t.mu)).child("Chrome")
                 .tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Open in Chrome").build(window, cx))
                 .on_click(cx.listener(move |w, _, _, cx| w.web_chrome(&i7, cx))))
@@ -404,8 +531,30 @@ impl Workspace {
                 .when(self.web.shown.as_deref() != Some(id.as_str()), |d| d.child(div().absolute().inset_0().flex().items_center().justify_center().text_size(px(13.)).text_color(t.mu).child("The page is hidden while a card or popup is open")))
                 .when(loading, |d| d.child(div().absolute().top(px(8.)).right(px(12.)).flex().items_center().gap(px(6.)).text_size(px(12.)).text_color(t.mu).child(spin(12., t.mu)).child("Loading…"))));
         let _ = MONO;
+        let findbar = self.web.find.clone().map(|f| { let n = self.web.find_count;
+            div().flex_none().flex().items_center().gap(px(6.)).px(px(8.)).py(px(5.)).border_b_1().border_color(t.bd).bg(t.island2)
+                .child(div().w(px(260.)).on_key_down(cx.listener(|w, e: &gpui_kit::KeyDownEvent, _, cx| { if e.keystroke.key == "enter" { cx.stop_propagation(); w.web_find(e.keystroke.modifiers.shift, cx); } else if e.keystroke.key == "escape" { cx.stop_propagation(); w.web.find = None; w.web.find_count = None; cx.notify(); } })).child(Input::new(&f).small()))
+                .child(ib("web-find-prev", "back").on_click(cx.listener(|w, _, _, cx| w.web_find(true, cx))))
+                .child(ib("web-find-next", "fwd").on_click(cx.listener(|w, _, _, cx| w.web_find(false, cx))))
+                .child(div().text_size(px(12.)).text_color(t.mu).child(match n { Some(0) => "No matches".to_string(), Some(1) => "1 match".into(), Some(n) => format!("{n} matches"), None => "Enter: next · ⇧Enter: previous".into() }))
+                .child(div().flex_1())
+                .child(div().id("web-find-done").relative().child(probe("web-find-done")).cursor_pointer().h(px(24.)).px(px(10.)).flex().items_center().rounded(px(6.)).bg(t.chip).hover(|s| s.bg(t.hover)).text_size(px(12.)).child("Done").on_click(cx.listener(|w, _, _, cx| { w.web.find = None; w.web.find_count = None; cx.notify(); }))) });
+        let page = if url.is_empty() {
+            // a new tab: type in the address bar, or pick a saved page
+            let bms = self.web_bookmarks(); let tid = id.clone();
+            div().id("web-start").flex_1().min_h_0().overflow_y_scroll().bg(t.island2).flex().flex_col().items_center().pt(px(60.)).gap(px(18.))
+                .child(div().text_size(px(20.)).font_weight(FontWeight::SEMIBOLD).child("New Tab"))
+                .child(div().text_size(px(13.)).text_color(t.mu).child("Type an address or words to search in the bar above (⌘L)."))
+                .when(!bms.is_empty(), |d| d.child(div().w(px(640.)).max_w(gpui_kit::relative(0.92)).flex().flex_col().gap(px(8.))
+                    .child(div().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(t.fa).child("SAVED PAGES"))
+                    .child(div().flex().flex_wrap().gap(px(10.)).children(bms.into_iter().enumerate().map(|(i, (b, _))| { let (u, t2) = (b.url.clone(), tid.clone());
+                        div().id(SharedString::from(format!("web-fav-{i}"))).relative().child(probe(format!("web-fav-{i}"))).cursor_pointer().w(px(150.)).p(px(10.)).rounded(px(10.)).bg(t.island).border_1().border_color(t.bd).hover(|s| s.border_color(t.bd2)).flex().flex_col().gap(px(4.))
+                            .child(icon("web", 16., t.blue)).child(div().text_size(px(12.5)).font_weight(FontWeight::MEDIUM).overflow_hidden().whitespace_nowrap().text_ellipsis().child(b.name.clone())).child(div().text_size(px(11.)).text_color(t.fa).overflow_hidden().whitespace_nowrap().text_ellipsis().child(host_of(&b.url)))
+                            .on_click(cx.listener(move |w, _, _, cx| w.web_load(&t2, &u, cx))) })))))
+                .into_any_element()
+        } else { page.into_any_element() };
         div().flex_1().min_w_0().min_h_0().flex().flex_col().rounded(px(14.)).bg(t.island).border_1().border_color(t.bd).overflow_hidden()
-            .child(tabs_bar).child(bar).child(page).into_any_element()
+            .child(tabs_bar).child(bar).children(findbar).child(page).into_any_element()
     }
 }
 
@@ -459,6 +608,8 @@ impl Workspace {
                 let views = self.web.views.clone();
                 let shot = tool == "web_screenshot";
                 // screenshots go in the project (Claude may read them without asking), never in its changes
+                // a remote project's Claude runs on the other Mac: the picture is made here, then sent there
+                let remote_root = self.project().map(|p| p.root.clone()).filter(|r| crate::core::remote::is_remote(r));
                 let root = self.project().map(|p| p.root.clone()).filter(|r| !crate::core::remote::is_remote(r)).unwrap_or_else(|| std::env::temp_dir().to_string_lossy().to_string());
                 let shot_path = std::path::Path::new(&root).join(".tern/screenshots");
                 if shot { let _ = std::fs::create_dir_all(&shot_path); ignore_locally(&root, ".tern/screenshots/"); }
@@ -470,7 +621,21 @@ impl Workspace {
                         let v = unsafe { &*v };
                         if shot {
                             let path = shot_path.join(format!("{id}.png"));
-                            snapshot(v, move |r| reply(r.and_then(|png| std::fs::write(&path, png).map_err(|e| e.to_string())).map(|_| format!("Screenshot saved: {} (read the image file to see it)", path.display()))));
+                            let rr = remote_root.clone();
+                            snapshot(v, move |r| {
+                                let r = r.and_then(|png| std::fs::write(&path, png).map_err(|e| e.to_string()));
+                                match (r, rr) {
+                                    (Err(e), _) => reply(Err(e)),
+                                    (Ok(()), None) => reply(Ok(format!("Screenshot saved: {} (read the image file to see it)", path.display()))),
+                                    (Ok(()), Some(root)) => { std::thread::spawn(move || {
+                                        let dir = format!("{root}/.tern/screenshots");
+                                        let _ = crate::core::xfer::op(&dir, serde_json::json!({"op": "new_dir", "path": dir}));
+                                        let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                                        let r = crate::core::xfer::put(&[(path.to_string_lossy().to_string(), Some(name.clone()))], &dir, true, &|_, _| {});
+                                        reply(r.map(|_| format!("Screenshot saved: {}/{name} (read the image file to see it)", crate::core::remote::split(&dir).map(|x| x.1.to_string()).unwrap_or(dir.clone()))));
+                                    }); }
+                                }
+                            });
                         } else {
                             let js = "JSON.stringify({title: document.title, url: location.href, text: (document.body ? document.body.innerText : '').slice(0, 60000)})";
                             if v.evaluate_script_with_callback(js, move |s| { let v: Value = serde_json::from_str(&s).ok().and_then(|x: Value| x.as_str().and_then(|t| serde_json::from_str(t).ok())).unwrap_or(Value::Null); reply(Ok(format!("{}\n{}\n\n{}", v["title"].as_str().unwrap_or(""), shown_url(v["url"].as_str().unwrap_or("")), v["text"].as_str().unwrap_or("")))); }).is_err() { crate::core::db::mcp::web_reply(n, Err("Could not read the page".into())); }
@@ -483,6 +648,42 @@ impl Workspace {
     }
 }
 
+/// The page's browser name: Safari's, for the Safari on this Mac (the same WebKit). WebKit's own name has no
+/// "Version/… Safari/…", and many sites give such an unknown browser an old layout or no page at all.
+pub fn user_agent() -> String {
+    static UA: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    UA.get_or_init(|| {
+        let v = std::process::Command::new("/usr/bin/defaults").args(["read", "/Applications/Safari.app/Contents/Info.plist", "CFBundleShortVersionString"]).output().ok()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).filter(|v| !v.is_empty() && v.chars().all(|c| c.is_ascii_digit() || c == '.')).unwrap_or("26.0".into());
+        format!("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/{v} Safari/605.1.15")
+    }).clone()
+}
+
+impl Workspace {
+    /// The question about a site whose certificate is not trusted (Safari's "visit this website").
+    pub fn web_overlays(&self, t: &Theme, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let Some(host) = self.web.cert.clone() else { return vec![] };
+        let h2 = host.clone();
+        vec![div().absolute().occlude().inset_0().bg(t.scrim).flex().items_center().justify_center().child(div().w(px(480.)).max_w(gpui_kit::relative(0.9)).p(px(18.)).rounded(px(14.)).bg(t.modal).border_1().border_color(t.amber).shadow_lg().flex().flex_col().gap(px(10.))
+            .child(div().font_weight(FontWeight::SEMIBOLD).text_size(px(15.)).child("This connection is not private"))
+            .child(div().text_size(px(13.)).text_color(t.mu).child(format!("{host}'s certificate is not trusted by this Mac (self-signed, expired, or for another name). Someone could be pretending to be this site. Visit it only if you know it, for example a server of your own.")))
+            .child(div().text_size(px(12.)).text_color(t.fa).child("Your own machines (localhost, .local, .test, private network addresses) always load. What you allow here is remembered until Tern quits."))
+            .child(div().flex().justify_end().gap(px(8.))
+                .child(div().id("cert-cancel").relative().child(probe("cert-cancel")).cursor_pointer().h(px(28.)).px(px(12.)).flex().items_center().rounded(px(8.)).bg(t.chip).hover(|s| s.bg(t.hover)).text_size(px(13.)).child("Go back")
+                    .on_click(cx.listener(|w, _, _, cx| { w.web.cert = None; cx.notify(); })))
+                .child(div().id("cert-visit").relative().child(probe("cert-visit")).cursor_pointer().h(px(28.)).px(px(12.)).flex().items_center().rounded(px(8.)).bg(t.amber).text_color(gpui_kit::black()).font_weight(FontWeight::SEMIBOLD).text_size(px(13.)).child("Visit this website")
+                    .on_click(cx.listener(move |w, _, _, cx| {
+                        crate::core::webtrust::allow(&h2); w.web.cert = None;
+                        // the pages of that site load again
+                        let ids: Vec<String> = w.web.tabs.iter().filter(|t| url_host(&t.url).eq_ignore_ascii_case(&h2) || url_host(&via_url(&t.url)).eq_ignore_ascii_case(&h2)).map(|t| t.id.clone()).collect();
+                        for id in ids { if let Some(v) = w.web.views.borrow().get(&id) { let _ = v.reload(); } }
+                        cx.notify();
+                    })))))
+            .into_any_element()]
+    }
+}
+fn url_host(u: &str) -> String { u.split("://").nth(1).unwrap_or(u).split(['/', '?', '#']).next().unwrap_or("").rsplit('@').next().unwrap_or("").rsplit_once(':').map(|x| x.0.to_string()).unwrap_or_else(|| u.split("://").nth(1).unwrap_or(u).split(['/', '?', '#']).next().unwrap_or("").to_string()) }
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -494,5 +695,21 @@ mod tests {
         assert_eq!(super::via_url("http://127.0.0.1/"), "http://localhost.tern/");
         assert_eq!(super::via_url("http://localhostish.com/"), "http://localhostish.com/", "only localhost itself");
         assert_eq!(super::shown_url("http://localhost.tern:3000/x"), "http://localhost:3000/x");
+    }
+}
+
+#[cfg(test)]
+mod address_tests {
+    use super::*;
+    /// The address bar like every browser's: addresses go there, words search the web.
+    #[test]
+    fn addresses_go_words_search() {
+        assert_eq!(normalize("localhost:3000"), "http://localhost:3000");
+        assert_eq!(normalize("example.com/a?b=1"), "https://example.com/a?b=1");
+        assert_eq!(normalize("https://x.y/z"), "https://x.y/z");
+        assert_eq!(normalize("localhost"), "http://localhost");
+        assert_eq!(normalize("rust gpui tabs"), "https://www.google.com/search?q=rust+gpui+tabs");
+        assert_eq!(normalize("c++"), "https://www.google.com/search?q=c%2B%2B");
+        assert!(user_agent().contains("Safari/605.1.15") && user_agent().contains("Version/"), "a Safari browser name: {}", user_agent());
     }
 }

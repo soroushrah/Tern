@@ -35,7 +35,9 @@ pub fn open_sized(cx: &mut TestAppContext, st: serde_json::Value, w: f32, hgt: f
     std::fs::write(&f, st.to_string()).unwrap();
     unsafe { std::env::set_var("TERN_NATIVE_STATE", &f); }
     unsafe { std::env::set_var("TERN_NO_ENGINE", "1"); } // never reach a real Claude from UI tests
-    cx.update(|cx| { gpui_kit::init(cx); gpui_component::init(cx); crate::ui::shell::bind_keys(cx); crate::ui::chat::bind_keys(cx); crate::ui::overlays::bind_keys(cx); crate::ui::choice::bind_keys(cx); crate::ui::actions::bind(cx, &crate::core::keymap::load().0);
+    // never your clipboard or your Trash
+    unsafe { std::env::set_var("TERN_PASTEBOARD", format!("tern-uitest-{}", std::process::id())); std::env::set_var("TERN_TRASH_DIR", std::env::temp_dir().join(format!("tern-uitest-trash-{}", std::process::id()))); }
+    cx.update(|cx| { gpui_kit::init(cx); gpui_component::init(cx); crate::ui::shell::bind_keys(cx); crate::ui::chat::bind_keys(cx); crate::ui::overlays::bind_keys(cx); crate::ui::choice::bind_keys(cx); crate::ui::webpanel::bind_keys(cx); crate::ui::actions::bind(cx, &crate::core::keymap::load().0);
         let _ = cx.text_system().add_fonts(crate::assets::FONTS.iter().map(|b| std::borrow::Cow::Borrowed(*b)).collect()); });
     let mut ws = None;
     let h = cx.open_window(size(px(w), px(hgt)), |window, cx| { let w = cx.new(|cx| Workspace::new(None, window, cx)); ws = Some(w.clone()); gpui_component::Root::new(w, window, cx) });
@@ -2182,4 +2184,183 @@ fn a_remote_projects_docker_is_the_other_macs(cx: &mut TestAppContext) {
     frame(cx, h);
     assert!(drawn("dkc-web1") && drawn("dkp-1"), "its containers; This Mac is a place too");
     let _ = std::fs::remove_dir_all(&home.dir);
+}
+
+// ---------------------------------------------------------------- the file tree: managing files
+
+fn files_state(name: &str) -> (serde_json::Value, String) {
+    let root = std::env::temp_dir().join(format!("tern-files-{name}-{}", std::process::id())); let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("src")).unwrap(); std::fs::write(root.join("src/app.ts"), "export const app = 1\n").unwrap(); std::fs::write(root.join("notes.txt"), "n").unwrap();
+    let r = root.to_string_lossy().to_string();
+    let mut st = state(json!([]), json!({})); st["projects"][0]["root"] = json!(r); st["layout"]["claudeOpen"] = json!(false);
+    (st, r)
+}
+fn edit_value(cx: &mut TestAppContext, h: AnyWindowHandle, ws: &Entity<Workspace>, v: &str) {
+    let v = v.to_string();
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { let i = match w.files.edit.as_ref().unwrap() { crate::ui::files::Edit::New { input, .. } | crate::ui::files::Edit::Rename { input, .. } => input.clone() }; i.update(cx, |s, cx| s.set_value(v, window, cx)); w.files_commit(window, cx); })).unwrap();
+    frame(cx, h);
+}
+
+#[gpui_kit::test]
+fn files_are_made_renamed_and_deleted_in_the_tree(cx: &mut TestAppContext) {
+    let (st, root) = files_state("names");
+    let (h, ws) = open(cx, st);
+    frame(cx, h);
+    // right click on empty space: New Folder…
+    cx.update(|cx| ws.update(cx, |w, _| w.files.menu = Some((vec![], gpui_kit::point(px(100.), px(300.))))));
+    click(cx, h, "fm-newdir");
+    edit_value(cx, h, &ws, "docs");
+    assert!(std::path::Path::new(&format!("{root}/docs")).is_dir(), "new folder");
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.files_start_new(&format!("{root}/docs"), false, window, cx))).unwrap();
+    edit_value(cx, h, &ws, "guide/intro.md");
+    assert!(std::path::Path::new(&format!("{root}/docs/guide/intro.md")).is_file(), "new file, with its folder");
+    assert_eq!(cx.read(|cx| ws.read(cx).project().unwrap().active.clone()), Some(format!("{root}/docs/guide/intro.md")), "opened");
+    // rename the open file: its tab follows
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.files_start_rename(&format!("{root}/docs/guide/intro.md"), window, cx))).unwrap();
+    edit_value(cx, h, &ws, "start.md");
+    assert!(std::path::Path::new(&format!("{root}/docs/guide/start.md")).is_file());
+    assert_eq!(cx.read(|cx| ws.read(cx).project().unwrap().active.clone()), Some(format!("{root}/docs/guide/start.md")), "the tab follows the rename");
+    // rename a folder: the tab inside follows too
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.files_start_rename(&format!("{root}/docs"), window, cx))).unwrap();
+    edit_value(cx, h, &ws, "manual");
+    assert_eq!(cx.read(|cx| ws.read(cx).project().unwrap().active.clone()), Some(format!("{root}/manual/guide/start.md")));
+    // delete one file: at once, to the Trash; ⌘Z puts it back
+    cx.update(|cx| ws.update(cx, |w, cx| w.files_delete(vec![format!("{root}/notes.txt")], false, cx)));
+    assert!(!std::path::Path::new(&format!("{root}/notes.txt")).exists());
+    cx.update(|cx| ws.update(cx, |w, cx| w.files_undo(cx)));
+    assert!(std::path::Path::new(&format!("{root}/notes.txt")).exists(), "put back");
+    // a folder: asked first
+    cx.update(|cx| ws.update(cx, |w, cx| { w.tree.load(&root); w.files_delete(vec![format!("{root}/manual")], false, cx); }));
+    frame(cx, h);
+    assert!(drawn("fd-yes"), "asked before deleting a folder");
+    click(cx, h, "fd-yes");
+    assert!(!std::path::Path::new(&format!("{root}/manual")).exists());
+    assert!(cx.read(|cx| ws.read(cx).project().unwrap().tabs.iter().all(|t| !t.path.contains("/manual/"))), "its tabs closed");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[gpui_kit::test]
+fn files_copy_paste_cut_drop_and_drag_in_the_tree(cx: &mut TestAppContext) {
+    let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (st, root) = files_state("copy");
+    let (h, ws) = open(cx, st);
+    frame(cx, h);
+    let wait = |cx: &mut TestAppContext, f: &dyn Fn() -> bool| { for _ in 0..200 { cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.pump_remote(window, cx))).unwrap(); if f() { return } std::thread::sleep(std::time::Duration::from_millis(20)); } };
+    let p = |n: &str| format!("{root}/{n}");
+    // ⌘-click and ⇧-click select
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { w.files_click(&p("notes.txt"), false, false, false, window, cx); w.files_click(&p("src"), true, true, false, window, cx); })).unwrap();
+    assert_eq!(cx.read(|cx| ws.read(cx).files.sel.len()), 2, "⌘-click adds");
+    // copy notes.txt, paste into src; again: the name is taken → keep both
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { w.files_click(&p("notes.txt"), false, false, false, window, cx); w.files_copy(false, cx); w.files_paste(&p("src"), cx); })).unwrap();
+    wait(cx, &|| std::path::Path::new(&p("src/notes.txt")).exists());
+    assert!(std::path::Path::new(&p("src/notes.txt")).exists(), "pasted");
+    cx.update(|cx| ws.update(cx, |w, cx| { w.tree.load(&p("src")); w.files_paste(&p("src"), cx); }));
+    frame(cx, h);
+    assert!(drawn("fq-both"), "the name is taken: asked");
+    click(cx, h, "fq-both");
+    wait(cx, &|| std::path::Path::new(&p("src/notes copy.txt")).exists());
+    assert!(std::path::Path::new(&p("src/notes copy.txt")).exists(), "kept both, as Finder names it");
+    // cut + paste = move
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { w.files_click(&p("src/notes copy.txt"), false, false, false, window, cx); w.files_copy(true, cx); w.files_paste(&root, cx); })).unwrap();
+    wait(cx, &|| std::path::Path::new(&p("notes copy.txt")).exists());
+    assert!(std::path::Path::new(&p("notes copy.txt")).exists() && !std::path::Path::new(&p("src/notes copy.txt")).exists(), "moved");
+    // dropped from Finder: copied
+    let outside = std::env::temp_dir().join(format!("tern-files-outside-{}", std::process::id())); std::fs::create_dir_all(outside.join("pics")).unwrap(); std::fs::write(outside.join("pics/a.png"), [137u8, 80, 78, 71]).unwrap();
+    cx.update(|cx| ws.update(cx, |w, cx| w.files_drop(vec![outside.join("pics").to_string_lossy().to_string()], &p("src"), cx)));
+    wait(cx, &|| std::path::Path::new(&p("src/pics/a.png")).exists());
+    assert_eq!(std::fs::read(p("src/pics/a.png")).unwrap(), vec![137u8, 80, 78, 71], "a folder dropped in, whole");
+    assert!(outside.join("pics/a.png").exists(), "the original stays");
+    // dragged inside the tree: moved
+    cx.update(|cx| ws.update(cx, |w, cx| w.files_drag_move(vec![p("src/pics")], &root, cx)));
+    wait(cx, &|| std::path::Path::new(&p("pics/a.png")).exists());
+    assert!(std::path::Path::new(&p("pics/a.png")).exists() && !std::path::Path::new(&p("src/pics")).exists(), "moved by dragging");
+    // Move to…: the project's folders
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.files_open_mover(vec![p("notes copy.txt")], window, cx))).unwrap();
+    frame(cx, h);
+    assert!(drawn("fmv-0") && drawn("fmv-1"), "the folders to choose from");
+    let _ = std::fs::remove_dir_all(&root); let _ = std::fs::remove_dir_all(&outside);
+}
+
+/// In the tree, the shortcuts act on files (as in PhpStorm) and never on the open file's text; they follow Settings.
+#[gpui_kit::test]
+fn tree_shortcuts_act_on_files_not_the_open_file(cx: &mut TestAppContext) {
+    let (st, root) = files_state("keys");
+    let (h, ws) = open(cx, st);
+    frame(cx, h);
+    let p = |n: &str| format!("{root}/{n}");
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { w.toggle_dir(&p("src")); w.files_click(&p("src/app.ts"), false, false, false, window, cx); })).unwrap();
+    frame(cx, h);
+    press(cx, h, "cmd-d");
+    for _ in 0..100 { cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.pump_remote(window, cx))).unwrap(); if std::path::Path::new(&p("src/app copy.ts")).exists() { break } std::thread::sleep(std::time::Duration::from_millis(20)); }
+    assert!(std::path::Path::new(&p("src/app copy.ts")).exists(), "⌘D in the tree duplicates the file");
+    let text = cx.read(|cx| { let w = ws.read(cx); w.editors.docs.get(&p("src/app.ts")).map(|d| d.state.read(cx).value().to_string()) });
+    assert_eq!(text.as_deref(), Some("export const app = 1\n"), "the open file's text is untouched");
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.files_click(&p("notes.txt"), false, false, false, window, cx))).unwrap();
+    press(cx, h, "cmd-backspace");
+    assert!(!std::path::Path::new(&p("notes.txt")).exists(), "⌘⌫ in the tree: to the Trash");
+    press(cx, h, "cmd-z");
+    assert!(std::path::Path::new(&p("notes.txt")).exists(), "⌘Z puts it back");
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.files_click(&p("notes.txt"), false, false, false, window, cx))).unwrap();
+    press(cx, h, "shift-f6");
+    assert!(cx.read(|cx| matches!(ws.read(cx).files.edit, Some(crate::ui::files::Edit::Rename { .. }))), "⇧F6 renames in the tree");
+    press(cx, h, "escape");
+    assert!(cx.read(|cx| ws.read(cx).files.edit.is_none()));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Claude's Tern tools answered by the window: the manual, what is open, opening a file, the Run tasks, running a
+/// command in a terminal tab and reading it, moving / trashing files (tabs follow, ⌘Z puts back), Tern's own commands.
+#[gpui_kit::test]
+fn claudes_tern_tools_answer_from_the_window(cx: &mut TestAppContext) {
+    let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (st, root) = files_state("tools");
+    std::fs::write(format!("{root}/package.json"), r#"{"name":"t","scripts":{"hello":"echo hi"}}"#).unwrap();
+    let (h, ws) = open(cx, st);
+    frame(cx, h);
+    let _ = crate::core::remote::take_ui();
+    // Claude asks (as the tool server would), the window answers
+    let ask = |cx: &mut TestAppContext, tool: &str, args: serde_json::Value| -> Result<String, String> {
+        let mut a = args; a["_cwd"] = json!(root.clone());
+        let t = tool.to_string();
+        let th = std::thread::spawn(move || crate::core::remote::rt().block_on(crate::core::db::mcp::ask_window(&t, &a, 40)));
+        for _ in 0..1500 {
+            cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.pump_remote(window, cx))).unwrap();
+            cx.executor().advance_clock(std::time::Duration::from_millis(250));
+            cx.run_until_parked();
+            if th.is_finished() { break }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        th.join().unwrap()
+    };
+    assert!(ask(cx, "tern_help", json!({})).unwrap().contains("databases"), "the manual's index");
+    assert!(ask(cx, "tern_help", json!({"topic": "shortcuts"})).unwrap().contains("Search Everywhere"));
+    // open a file at a line; what is open says so
+    assert!(ask(cx, "tern_open", json!({"path": "src/app.ts", "line": 1})).unwrap().contains("Opened"));
+    assert_eq!(cx.read(|cx| ws.read(cx).project().unwrap().active.clone()), Some(format!("{root}/src/app.ts")));
+    let v = ask(cx, "tern_view", json!({})).unwrap();
+    assert!(v.contains("src/app.ts") && v.contains("line 1"), "{v}");
+    assert!(ask(cx, "tern_open", json!({"view": "settings:keymap"})).is_ok());
+    assert_eq!(cx.read(|cx| ws.read(cx).overlay.as_ref().map(|o| o.tab.clone())), Some("keymap".into()));
+    cx.update(|cx| ws.update(cx, |w, cx| { w.overlay = None; cx.notify(); }));
+    // the Run tasks Tern found
+    let tasks = ask(cx, "tern_tasks", json!({})).unwrap();
+    assert!(tasks.contains("hello"), "{tasks}");
+    // tern_run starts a real shell, whose reader thread the test scheduler does not allow: it is checked in the real app
+    // through the real tool server (`tern-native --db-mcp`); here, that the terminals list answers
+    assert!(ask(cx, "tern_terminal", json!({})).is_ok());
+    // files: rename follows the open tab, trash can be put back
+    let r = ask(cx, "tern_files", json!({"op": "rename", "paths": ["src/app.ts"], "to": "main.ts"})).unwrap();
+    assert!(r.contains("main.ts"), "{r}");
+    assert_eq!(cx.read(|cx| ws.read(cx).project().unwrap().active.clone()), Some(format!("{root}/src/main.ts")), "the tab follows");
+    assert!(ask(cx, "tern_files", json!({"op": "trash", "paths": ["notes.txt"]})).is_ok());
+    assert!(!std::path::Path::new(&format!("{root}/notes.txt")).exists());
+    cx.update(|cx| ws.update(cx, |w, cx| w.files_undo(cx)));
+    assert!(std::path::Path::new(&format!("{root}/notes.txt")).exists(), "put back");
+    assert!(ask(cx, "tern_files", json!({"op": "trash", "paths": ["/etc/hosts"]})).is_err(), "never outside the project");
+    // Tern's commands: allowed ones run, text edits are refused
+    let theme = cx.read(|cx| ws.read(cx).saved.settings.theme.clone());
+    assert!(ask(cx, "tern_action", json!({"id": "Tern.ToggleTheme"})).is_ok());
+    assert_ne!(cx.read(|cx| ws.read(cx).saved.settings.theme.clone()), theme, "the theme changed");
+    assert!(ask(cx, "tern_action", json!({"id": "EditorDeleteLine"})).is_err(), "no text edits");
+    let _ = std::fs::remove_dir_all(&root);
 }

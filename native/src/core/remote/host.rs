@@ -246,6 +246,34 @@ async fn handle(inner: &Arc<Inner>, guest: &str, no: u64, tx: &mpsc::UnboundedSe
     })
 }
 
+// ---------------------------------------------------------------- Tern's tools of a session started from the other Mac
+type Sink = Arc<dyn Fn(SessEv) + Send + Sync>;
+static SINKS: Mutex<Option<HashMap<String, (u32, Sink)>>> = Mutex::new(None);
+static ASKS: Mutex<Option<HashMap<u64, oneshot::Sender<Result<String, String>>>>> = Mutex::new(None);
+static ASK_NEXT: AtomicU64 = AtomicU64::new(1);
+/// The first word of a line that is a question for the window of the Mac that started the session (never Claude output).
+pub const ASK_LINE: &str = "{\"type\":\"tern_ask\"";
+/// A session Claude runs in here for another Mac.
+pub fn hosted(sid: &str) -> bool { !sid.is_empty() && SINKS.lock().unwrap().as_ref().is_some_and(|m| m.contains_key(sid)) }
+/// Ask the window of the Mac that started the session `sid` (its web panel, terminals, editor): the question goes with
+/// the session's output, the answer comes back as the call "tool_reply".
+pub async fn ask_guest(sid: &str, tool: &str, args: &serde_json::Value, secs: u64) -> Result<String, String> {
+    let sink = SINKS.lock().unwrap().as_ref().and_then(|m| m.get(sid).map(|x| x.1.clone())).ok_or("This session is not connected to a Tern window")?;
+    let n = ASK_NEXT.fetch_add(1, Ordering::Relaxed);
+    let (tx, rx) = oneshot::channel();
+    ASKS.lock().unwrap().get_or_insert_with(HashMap::new).insert(n, tx);
+    sink(SessEv::Line(serde_json::json!({"type": "tern_ask", "n": n, "tool": tool, "args": args}).to_string()));
+    match tokio::time::timeout(std::time::Duration::from_secs(secs), rx).await {
+        Ok(Ok(r)) => r,
+        _ => { ASKS.lock().unwrap().as_mut().map(|m| m.remove(&n)); Err("The Tern window that started this session did not answer (is it open and connected?)".into()) }
+    }
+}
+fn tool_reply(a: &serde_json::Value) {
+    let n = a["n"].as_u64().unwrap_or(0);
+    let r = match a["err"].as_str() { Some(e) => Err(e.to_string()), None => Ok(a["ok"].as_str().unwrap_or("").to_string()) };
+    if let Some(tx) = ASKS.lock().unwrap().as_mut().and_then(|m| m.remove(&n)) { let _ = tx.send(r); }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn spawn_claude(inner: &Arc<Inner>, key: &str, sid: &str, args: &[String], cwd: &str, model: &str, no: u64, tx: &mpsc::UnboundedSender<Msg>) -> Result<(), String> {
     use std::process::{Command, Stdio};
@@ -265,12 +293,16 @@ fn spawn_claude(inner: &Arc<Inner>, key: &str, sid: &str, args: &[String], cwd: 
         s.log.push_back((seq, ev)); while s.log.len() > LOG_MAX { s.log.pop_front(); }
     } };
     let push = Arc::new(push);
+    // Tern's tools in this session ask the window of the Mac that started it (ask_guest)
+    { let p = push.clone(); SINKS.lock().unwrap().get_or_insert_with(HashMap::new).insert(sid.to_string(), (pid, Arc::new(move |ev| p(ev)))); }
     let p2 = push.clone();
+    let sid_end = sid.to_string();
     std::thread::spawn(move || { let mut err = String::new(); for l in BufReader::new(stderr).lines().map_while(Result::ok) { if crate::core::trust::is_untrusted_notice(&l) { p2(SessEv::Stderr(l)); continue } err.push_str(&l); err.push('\n'); } if !err.trim().is_empty() { p2(SessEv::Stderr(err)); } });
     std::thread::spawn(move || {
         for l in BufReader::new(stdout).lines().map_while(Result::ok) { push(SessEv::Line(l)); }
         let code = child.wait().ok().and_then(|s| s.code()).unwrap_or(-1);
         push(SessEv::Exited(code));
+        if let Some(m) = SINKS.lock().unwrap().as_mut() { if m.get(&sid_end).is_some_and(|x| x.0 == pid) { m.remove(&sid_end); } }
     });
     Ok(())
 }
@@ -344,6 +376,9 @@ pub fn call(f: &str, a: &serde_json::Value) -> Result<serde_json::Value, String>
         "dbstore" => crate::core::db::store::host_call(a)?,
         // Docker of this Mac, for a remote project's Docker panel and Claude
         "docker" => crate::core::docker::host_call(a)?,
+        // files copied to, from and on this Mac for a project worked on from another Mac
+        "fs" => crate::core::xfer::host_call(a)?,
+        "tool_reply" => { tool_reply(a); json!(true) }
         "commit" => { let root = s("root"); crate::core::fsx::git(&root, &["add", "-A"])?; crate::core::fsx::git(&root, &["commit", "-m", &s("msg")])?; json!(true) }
         _ => return Err(format!("Tern on the other Mac does not know \"{f}\" (update both Macs to the same version)")),
     })

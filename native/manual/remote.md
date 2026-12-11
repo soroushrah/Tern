@@ -1,0 +1,98 @@
+# Remote projects (another Mac)
+
+A remote project is a folder on another Mac that runs Tern, opened in this Tern. Tern connects Tern-to-Tern (no SSH) by the other Mac's permanent ID, end-to-end encrypted. Everything of that project runs on the other Mac: files, git, Claude sessions, terminals, builds, language servers, search, its databases and Docker; this Mac shows it and keeps working while the link is away. Claude's Tern tools (web_*, tern_*) still reach the window of the Mac the user sits at, and files can be copied or moved between the two Macs from the file tree. Terms: the host ("the other Mac", the one being worked on) and the guest ("this Mac", the one you sit at).
+
+## IDs and addresses
+
+- Each Tern makes a key pair on first use; "This Mac's ID" is its public half: 64 hex characters. It never changes unless "New ID…" is used. Only the Mac holding the secret key can answer for an ID.
+- Short form in the UI: first 6 characters + "…" + last 4.
+- Remote paths are written `tern://<ID><path on that Mac>`, e.g. `tern://a1b2…/Users/me/code/shop`. Remote projects are saved like local ones.
+- A second Tern window (instance 2, 3…) has an ID of its own for connecting out; only the first window serves remote access.
+
+## Allowing access to this Mac (host side)
+
+Settings → "Remote access" (Claude can open it with tern_open view "settings:remote"):
+- "This Mac's ID": the full ID, "Copy" (flash "ID copied"), "New ID…" (asks inline "Keep it" / red "Make a new ID"; then disconnects every guest and link, makes a new key, clears the "Macs let in" list, keeps the password; flash "New ID made: the old one no longer works").
+- "Allow remote access": "On" / "Off". On: other Macs can connect with this Mac's ID and the same-network finder answers. Off: every connected guest is disconnected at once and new connections are refused. It comes back on at start-up if it was on.
+- "Password": "New password" + "Set" / "Change" (at least 6 characters, else "Use at least 6 characters"), "Remove". With a password, a Mac that has the ID and the password comes in without a question and is remembered. Without one, every new Mac is asked about here.
+- "Use n0's servers": "On" / "Off" (default On). On: n0's free service finds the other Mac by its ID and relays the encrypted connection until the two Macs connect directly; n0 sees which Macs are online, never the content. Off: only Macs on the same network can be reached and Tern never contacts n0. The row says "Applies when Tern restarts." after a change.
+- "Macs let in": each trusted Mac with "ID <short>" and "· connected now", and "Remove" (removes trust and disconnects it now; flash "Removed: it must be let in again"). "None yet." when empty.
+- In a second Tern window the section only says that remote access is served by the first window.
+
+## Letting a Mac in
+
+Order of checks for each incoming connection:
+1. Same protocol version, else denied: "The other Mac has a different Tern (protocol V, here 1). Update both to the same version."
+2. A Mac already let in: in at once.
+3. A password was given and this Mac has one: right → in, and remembered; wrong → "Wrong password." The host gets a notification "<name> tried a wrong password". After 5 wrong tries (counted across all Macs) the password stops working for 15 minutes, then 30, 60… doubling up to 16 hours; only a right password or setting / removing the password resets it. Macs already let in still get in during the lock. Denial while locked: "Too many wrong passwords: the password works again in N min. You can connect without it and be let in on the other Mac."
+4. Otherwise the host is asked: notification "A Mac wants to connect", Tern comes to the front, amber card "<name> wants to connect" ("ID … · If you allow it, it can open and change your files and run Claude on this Mac, now and later (until you remove it in Settings → Remote access).") with "Deny" / "Allow". Allow = trusted for good. Deny: "Not allowed on the other Mac." No answer in 2 minutes: the guest is told "Nobody clicked Allow on the other Mac within 2 minutes. Try again, or connect with its password." Only one question at a time; another Mac knocking meanwhile is told to try again in a moment.
+- Host flashes "<name> connected to this Mac" / "<name> disconnected". Status bar chip while guests are connected: "<name> connected" (or "+N") with "Disconnect" (removes its trust and closes it; it must be let in again; acts on the first guest listed).
+- Keep awake: if the Mac's keep-awake setting is off, a guest joining keeps the Mac awake (screen may sleep) until the last guest leaves; the status bar shows ☕ "Awake · Mac connected". Clicking ☕ (or Tern menu "Keep Mac Awake") turns that off until all guests leave.
+
+## Connecting to a Mac (guest side)
+
+- Globe button in the project tab bar ("Connect to a Mac…"). With known Macs it opens a menu "YOUR MACS": each Mac with a green (online) or grey dot, its name, "short ID · connected · direct, same network, 12 ms" or "· click to connect"; "Disconnect" for an online Mac, "✕" to forget an offline one; "+ Connect to a new Mac…".
+- Dialog "Connect to a Mac": the other Mac's ID ("The other Mac's ID (Settings → Remote access there)") and "Password (only if it has one)", then "Connect". Errors: "Paste the other Mac's ID first", "That is this Mac's own ID…", "That is not a Tern ID (64 letters and digits…)".
+- While asked: "Waiting for the other Mac to let you in. Someone there must click Allow." If a password was typed but the other Mac has none, the password is not used and the text says so.
+- Once in: "Pick a folder on <host name>": starts in that Mac's home folder, subfolders only (hidden ones left out), "↑ Up", then "Open this folder" adds it as a project. Footer: "Claude, files, git, terminals, builds and language servers of this project run on the other Mac."
+- Known Macs are kept in this Mac's state.json (`remoteMacs`), newest first.
+
+## Finding the other Mac and the connection path
+
+- Same network first: a UDP broadcast on port 47491 asking for that ID (IPv4; not Bonjour); only the Mac with that ID answers, and only while its remote access is on. Then a direct connection (6 s).
+- Otherwise through n0 (discovery and relays), up to 30 s: "The other Mac did not answer. Is it on, with Tern open and remote access allowed?". With n0 off and the Mac not on this network: "Not found on this network. n0's servers are off (Settings → Remote access), so only Macs on the same network can be reached."
+- Path shown: "direct, same network", "direct", or "through a relay", with the round-trip time; it updates as the path changes.
+
+## Connection states
+
+- Project tab globe: green online, amber waiting / reconnecting, red denied, grey connecting; its tooltip says "Connected to <host> · <path>", "Waiting to be let in on the other Mac", "Reconnecting… <reason>"…
+- Banner above a project that is not online: waiting ("Waiting for someone on the other Mac to click Allow…"), "Connecting to the other Mac…", offline ("Not connected, trying again by itself: <reason>. Keep working: saves and messages wait and are sent when it is back." + "Try again"), denied (the reason + "Try again" + "Use password…"), after Disconnect ("Disconnected from the other Mac. Claude and terminals keep running there until you connect again." + "Connect"). " · N saved file(s) waiting" is added while saves wait.
+- One link per remote Mac, shared by all its projects. It reconnects by itself after 1, 2, 4, 8, 15, then every 30 s; "Try again" skips the wait. A denial stops retrying until you connect again (no pile of questions on the other Mac).
+- Disconnect (globe menu): flash "Disconnected: Claude and terminals keep running there until you connect again"; nothing reconnects by itself; projects stay. Closing the last project of a Mac drops its link.
+- On reconnect: waiting saves are written, the project refreshes, and every Claude session, terminal and program asks for the output it missed. A session the other Mac no longer has ends.
+- Update banner when the other Mac's Tern is older: "<host> has Tern X (this Mac Y). Update it from here: …" + "Update it"; the other Mac updates when its Claude is done and reconnects. A development build there cannot update itself.
+
+## What runs where
+
+- Files: read (max 5 MB, text only: "File is larger than 5 MB", "Binary or non-UTF-8 file"), write, new file / folder, rename, move, Trash (the other Mac's Trash; ⌘Z in the tree puts back), "Move to…". Saves made while the link is away are kept (newest text per file, in memory only: lost if Tern quits) and written when it is back.
+- Git: status, diffs, Review actions, commit, all on the other Mac.
+- Claude: sessions run that Mac's `claude` in the remote folder and keep running when the guest leaves; up to 50,000 events per session are kept for a returning guest. History, rewind, checkpoints, the project's / commands and the @ file list come from there. Chat `!command` runs there.
+- Terminals and Run tasks: login shell on the other Mac with its PATH, JDK and Android SDK; they keep running while away and replay their output.
+- Language servers, Search Everywhere, file index (up to 200,000 files): on the other Mac.
+- Databases: connections kept and opened on the other Mac unless set to "Connect from: this Mac" (see the databases topic). Docker: the other Mac appears as a place (see docker). Web panel: pages load through the other Mac (see web).
+- Request limits: each request 30 s ("The other Mac did not answer in time"); while offline, file and git requests wait up to 20 s for the link, terminal requests 60 s, Claude messages up to 15 minutes (in order). Messages are at most 32 MiB.
+- A feature the other Mac's Tern does not know: Tern on the other Mac does not know "X" (update both Macs to the same version).
+
+## Claude in a remote project
+
+- Claude runs on the other Mac, in the project folder there: Bash, file edits and builds act on that Mac.
+- Tern's window tools (web_*, tern_view, tern_open, tern_run, tern_terminal, tern_tasks, tern_files, tern_action, tern_help) go back over the link to the Tern window of the Mac that started the session, so web_open, web_read, web_console, tern_view, tern_run etc. work as in a local project. Time limit 30 s (tern_run up to its wait + 30 s); if that window is closed or disconnected: "The Tern window that started this session did not answer (is it open and connected?)".
+- web_open of `http://localhost:PORT` shows the dev server of the Mac Claude runs on (pages load through it). web_screenshot takes the picture on the Mac the user sits at and copies it to the other Mac (`<project>/.tern/screenshots/<tab id>.png`), so Claude there reads it with its file tools.
+- Database and Docker tools run on the other Mac with that Mac's stored connections, servers and Claude permissions; they cannot reach this Mac's own Docker, its SSH servers, or a "Connect from: this Mac" connection.
+
+## Copying and moving files between the Macs
+
+From the file tree (see also the files topic):
+- ⌘C / ⌘X / ⌘V in the tree, or the right-click "Copy ⌘C", "Cut ⌘X", "Paste ⌘V". Copy in one project, paste into a folder of another (local or remote).
+- Drop files from Finder or the desktop onto a folder of a remote project: copied to the other Mac. Dragging rows inside the tree onto a folder moves them.
+- Copying the other Mac's files: usable for Paste in Tern at once; for Finder they are downloaded first to `~/.tern/clipboard/<id>/` (flash "Copied N items: bringing them to this Mac for Finder…", progress "Bringing files to this Mac", then "Copied (paste here, or in Finder)"), so they can be pasted in Finder.
+- Paste uses Tern's own copy / cut if the Mac clipboard has not changed since, else files copied in Finder (always a copy). Nothing there: "Nothing to paste: copy files here or in Finder first".
+- Routes: this Mac → other Mac (upload) and other Mac → this Mac (download) in 1 MiB pieces over the link, folders included, binary-safe; within the same other Mac the copy / move happens there directly; between two different other Macs files pass through a temporary folder on this Mac.
+- Cut and paste (move): in every direction (this Mac → other Mac, other Mac → this Mac, between two different other Macs) everything is copied first and the originals are removed only after everything arrived; within the same other Mac it is a move there.
+- Name clashes ask "N name(s) are already in <folder>" (up to 6 listed): "Cancel", "Skip those", "Keep both" (Finder-style "report copy.pdf", "report copy 2.pdf"), red "Replace" (the old items go to the Trash of their Mac first; ⌘Z in the tree puts them back). A copy into its own folder keeps both by itself; a folder cannot go inside itself.
+- Progress under the tree: "Copying N items… P%" / "Moving N items… P%" with a bar; then "Copied N items" / "Moved N items". Only files go through the clipboard: there is no text clipboard sync between the Macs.
+
+## Security and where things are kept
+
+- Transport: iroh (QUIC), encrypted end to end; the ID is the key, so a wrong Mac cannot answer for it.
+- The password is never stored or sent in clear: the host keeps an Argon2id hash; the guest proves it with an HMAC over a fresh random challenge per connection.
+- Host files in `~/.tern/native/remote/` (`remote-N/` for window N): `key` (secret key, mode 0600) and `host.json` (access on/off, password hash, trusted Macs, wrong-password lock).
+- This Mac's state.json: `remoteServers` (n0 on/off), `remoteMacs` (known Macs), `keepAwake`.
+- Chrome profile for pages through the other Mac: `~/.tern/chrome-through-<short ID>`.
+
+## Known limits
+
+- Pages through the other Mac need the link: while it is down, their connections are dropped; reload the page once it is back (each new connection uses the current link).
+- The wrong-password lock is shared by all Macs and can grow to 16 hours; a Mac already let in is not affected.
+- The host's status-bar "Disconnect" removes trust: that Mac must be let in again.
+- Saves waiting while offline live only in memory.

@@ -98,7 +98,7 @@ pub struct DbTab {
 }
 
 #[derive(Clone, PartialEq, Default, Debug)]
-pub enum Act { #[default] Run, Quit, Disconnect(String), CloseTab(String), RunAll }
+pub enum Act { #[default] Run, Quit, Disconnect(String), CloseTab(String), RunAll, /** cell edits, asked first on prod */ Submit }
 pub struct Confirm { pub title: String, pub body: String, pub tab: String, pub sql: String, pub danger: bool, pub act: Act }
 
 /// The Add / Edit connection popup.
@@ -293,6 +293,9 @@ impl Workspace {
     pub fn db_pending(&self) -> u32 { self.db.tx.values().map(|x| x.1).sum() }
     /// ⌘Q: with changes not committed, asked first (they are rolled back).
     pub fn quit_or_ask(&mut self, cx: &mut Context<Self>) {
+        // ⌘Q while Claude works: the same question as the red button (it says what stops)
+        let working = self.saved.projects.iter().any(|p| p.sessions.iter().any(|s| s.convo.status == crate::core::session::Status::Working));
+        if working && !self.db.quit_ok { self.ask_quit(cx); return }
         let n = self.db_pending();
         if n == 0 || self.db.quit_ok { cx.quit(); return }
         self.center = crate::ui::shell::Center::Database;
@@ -369,7 +372,14 @@ impl Workspace {
     }
 
     /// Submit the cell edits of a table tab: one UPDATE per row, by its primary key.
-    fn db_submit_edits(&mut self, tab: &str, cx: &mut Context<Self>) {
+    fn db_submit_edits(&mut self, tab: &str, cx: &mut Context<Self>) { self.db_submit_edits_ok(tab, false, cx) }
+    pub(crate) fn db_submit_edits_ok(&mut self, tab: &str, asked: bool, cx: &mut Context<Self>) {
+        // a production database: asked first, as for a statement you run
+        if !asked { if let Some(cfg) = self.db_tab_cfg(tab).filter(|c| c.env == Env::Prod) {
+            let n = self.db.tabs.iter().find(|t| t.id == tab).map(|t| t.edits.keys().map(|k| k.0).collect::<std::collections::BTreeSet<_>>().len()).unwrap_or(0);
+            self.db.confirm = Some(Confirm { title: "A production database".into(), body: format!("Save {n} edited row{} on {} (prod)?{}", if n == 1 { "" } else { "s" }, cfg.name, if !cfg.auto_commit() { " They wait in a transaction until you Commit." } else { "" }), tab: tab.into(), sql: String::new(), danger: true, act: Act::Submit });
+            cx.notify(); return
+        } }
         let Some(t) = self.db.tabs.iter().find(|t| t.id == tab) else { return };
         let TabKind::Table { db, table } = &t.kind else { return };
         let Some(Ok(rows)) = &t.rows else { return };
@@ -397,7 +407,12 @@ impl Workspace {
         let parts: Vec<&str> = tag.split('\u{1}').collect();
         // the Docker view's and the web panel's answers come the same way
         if parts.first() == Some(&"dk") { self.on_docker(&parts[1..], r, cx); return }
+        // Tern's tools for Claude come the way the web panel's do (web/req/<n>)
+        // a click in a web page: it has the keyboard now, so Tern's own text boxes let go (⌘A, ⌘C… act in the page)
+        if let (["web", "console", _], Ok(v)) = (parts.as_slice(), &r) { if v["k"] == "focus" { window.blur(cx); return } }
+        if let (["web", "req", n], Ok(v)) = (parts.as_slice(), &r) { if v["tool"].as_str().is_some_and(|t| t.starts_with("tern_")) { if let Ok(n) = n.parse() { self.tern_request(n, v.clone(), window, cx); } return } }
         if parts.first() == Some(&"web") { self.on_web(&parts[1..], r, cx); return }
+        if parts.first() == Some(&"files") { self.on_files(&parts[1..], r, cx); return }
         match parts.as_slice() {
             ["dbs", conn] => { self.db.busy.remove(*conn); self.db.databases.insert(conn.to_string(), r.map(|v| v["databases"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default()));
                 // one database set on the connection: open it
@@ -435,7 +450,7 @@ impl Workspace {
             ["touched", tab, _] => { if let Some(c) = self.db.confirm.as_mut().filter(|c| c.tab == *tab) { c.body = match r.ok().and_then(|v| v.as_u64()) { Some(n) => format!("This changes every row of the table: {n} row{}.", if n == 1 { "" } else { "s" }), None => "This changes every row of the table.".into() }; } }
             ["test"] => { if let Some(d) = self.db.dlg.as_mut() { d.testing = false; d.test = Some(r.map(|v| { let n = v["databases"].as_array().map(|a| a.len()).unwrap_or(0); format!("Connected · {n} database{}", if n == 1 { "" } else { "s" }) })); } }
             ["explain", tab] => { if let Some(t) = self.db.tabs.iter_mut().find(|t| t.id == *tab) { t.msg = Some(match r { Ok(v) => (plan_summary(v.as_str().unwrap_or("")), false), Err(e) => (e, true) }); } }
-            ["txs", conn] => { if let Ok(v) = r { if let (Some(o), Some(p)) = (v["tx"]["open"].as_bool(), v["tx"]["pending"].as_u64()) { self.db.tx.insert(conn.to_string(), (o, p as u32)); if p > 0 { self.flash(&format!("Claude changed data: {p} change{} wait for your Commit in Databases", if p == 1 { "" } else { "s" }), cx); } } } }
+            ["txs", conn] => { if let Ok(v) = r { if let (Some(o), Some(p)) = (v["tx"]["open"].as_bool(), v["tx"]["pending"].as_u64()) { self.db.tx.insert(conn.to_string(), (o, p as u32)); if p > 0 { self.flash(&format!("Claude changed data: {p} change{} wait for your Commit (Databases, under the connection)", if p == 1 { "" } else { "s" }), cx); } } } }
             // a remote project's connections, from the other Mac
             ["store", mac] => { if let Ok(s) = r.and_then(|v| serde_json::from_value::<DbStore>(v).map_err(|e| e.to_string())) { self.db.remote_store.insert(mac.to_string(), s); } }
             ["cancel", _] => {}
@@ -569,7 +584,7 @@ impl Workspace {
         let row = |id: String| div().id(SharedString::from(id.clone())).relative().child(probe(id)).cursor_pointer().min_h(px(28.)).px(px(8.)).flex().items_center().gap(px(6.)).rounded(px(7.)).text_size(px(13.)).hover(|s| s.bg(t.hover));
         let mut list = div().flex().flex_col().gap(px(1.));
         if conns.is_empty() {
-            list = list.child(div().p(px(10.)).text_size(px(13.)).text_color(t.mu).child("No databases yet. Add a connection: MariaDB or MySQL, directly or through SSH. Passwords are kept in your Mac's Keychain."));
+            list = list.child(div().p(px(10.)).text_size(px(13.)).text_color(t.mu).child("No databases yet. Add a connection: MariaDB, MySQL, PostgreSQL or Oracle, directly or through SSH. Passwords are kept in your Mac's Keychain."));
         }
         for (ci, c) in conns.iter().enumerate() {
             let open = self.db.expanded.contains(&c.id);
@@ -583,6 +598,15 @@ impl Workspace {
                 .when(matches!(self.db.databases.get(&c.id), Some(Ok(_))), |d| { let id3 = c.id.clone(); d.child(div().id(SharedString::from(format!("dbc-disc-{ci}"))).relative().child(probe(format!("dbc-disc-{ci}"))).flex_none().cursor_pointer().px(px(3.)).text_size(px(12.)).text_color(t.fa).hover(|s| s.text_color(t.red)).tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Disconnect").build(window, cx)).child("⏏").on_click(cx.listener(move |w, _, _, cx| { cx.stop_propagation(); w.db_ask_disconnect(&id3, cx); }))) })
                 .child(div().id(SharedString::from(format!("dbc-edit-{ci}"))).relative().child(probe(format!("dbc-edit-{ci}"))).flex_none().cursor_pointer().px(px(4.)).text_color(t.fa).hover(|s| s.text_color(t.tx)).child("⋯").on_click(cx.listener(move |w, _, window, cx| { cx.stop_propagation(); w.db_open_dialog(Some(id2.clone()), window, cx); })))
                 .on_click(cx.listener(move |w, _, _, cx| w.db_toggle_conn(&id1, cx))));
+            // changes waiting on the connection's own session (Claude's, or a table's edits): Commit / Roll back right here
+            if tx.1 > 0 {
+                let (k1, k2) = (c.id.clone(), c.id.clone());
+                let mini = |idn: String, label: &str, strong: bool| div().id(SharedString::from(idn.clone())).relative().child(probe(idn)).flex_none().cursor_pointer().h(px(22.)).px(px(8.)).flex().items_center().rounded(px(6.)).text_size(px(12.)).when(strong, |d| d.bg(t.clay).text_color(t.on_clay).font_weight(FontWeight::SEMIBOLD)).when(!strong, |d| d.bg(t.chip).hover(|s| s.bg(t.hover))).child(label.to_string());
+                list = list.child(div().ml(px(22.)).mr(px(4.)).my(px(2.)).px(px(8.)).py(px(5.)).rounded(px(7.)).bg(t.amber.opacity(0.12)).flex().flex_wrap().items_center().gap(px(6.)).text_size(px(12.))
+                    .child(div().flex_1().min_w(px(90.)).text_color(t.amber).child(format!("{} change{} waiting", tx.1, if tx.1 == 1 { "" } else { "s" })))
+                    .child(mini(format!("dbc-rb-{ci}"), "Roll back", false).on_click(cx.listener(move |w, _, _, cx| w.db_commit(&k1, false, cx))))
+                    .child(mini(format!("dbc-commit-{ci}"), "Commit", true).on_click(cx.listener(move |w, _, _, cx| w.db_commit(&k2, true, cx)))));
+            }
             if !open { continue }
             match self.db.databases.get(&c.id) {
                 None => {}
@@ -865,10 +889,11 @@ impl Workspace {
                 .when(!c.sql.is_empty(), |d| d.child(div().p(px(8.)).rounded(px(8.)).bg(t.island2).font_family(MONO).text_size(px(12.)).max_h(px(120.)).overflow_hidden().child(c.sql.clone())))
                 .child(div().flex().justify_end().gap(px(8.))
                     .child(div().id("dbq-cancel").relative().child(probe("dbq-cancel")).child(ghost(t).child("Cancel")).on_click(cx.listener(|w, _, _, cx| { if let Some(c) = w.db.confirm.take() { if c.act == Act::RunAll { w.db.queue.remove(&c.tab); } } cx.notify(); })))
-                    .child(div().id("dbq-run").relative().child(probe("dbq-run")).child(div().h(px(28.)).px(px(12.)).flex().items_center().rounded(px(8.)).cursor_pointer().bg(if c.danger { t.red } else { t.clay }).text_color(gpui_kit::white()).text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).child(match c.act { Act::Run | Act::RunAll => "Run it", Act::Quit => "Quit and roll back", Act::Disconnect(_) => "Disconnect and roll back", Act::CloseTab(_) => "Close and roll back" }))
+                    .child(div().id("dbq-run").relative().child(probe("dbq-run")).child(div().h(px(28.)).px(px(12.)).flex().items_center().rounded(px(8.)).cursor_pointer().bg(if c.danger { t.red } else { t.clay }).text_color(gpui_kit::white()).text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).child(match c.act { Act::Run | Act::RunAll => "Run it", Act::Submit => "Save them", Act::Quit => "Quit and roll back", Act::Disconnect(_) => "Disconnect and roll back", Act::CloseTab(_) => "Close and roll back" }))
                         .on_click(cx.listener(|w, _, _, cx| { if let Some(c) = w.db.confirm.take() { match c.act {
                             Act::Run => { let conn = w.db.tabs.iter().find(|t| t.id == c.tab).map(|t| t.conn.clone()).unwrap_or_default(); w.db_exec(&c.tab, &conn, c.sql, cx); }
                             Act::Quit => { w.db.quit_ok = true; cx.quit(); }
+                            Act::Submit => w.db_submit_edits_ok(&c.tab, true, cx),
                             Act::Disconnect(id) => w.db_disconnect(&id, cx),
                             Act::CloseTab(tab) => w.db_close_tab(&tab, false, cx),
                             Act::RunAll => w.db_next_in_queue(&c.tab, cx),

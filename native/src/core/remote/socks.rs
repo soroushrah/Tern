@@ -13,16 +13,20 @@ static PROXIES: Mutex<Option<HashMap<String, u16>>> = Mutex::new(None);
 /// The proxy for a remote Mac (started the first time): its port on 127.0.0.1.
 pub fn port_for(mac: &str) -> Result<u16, String> {
     if let Some(p) = PROXIES.lock().unwrap().as_ref().and_then(|m| m.get(mac).copied()) { return Ok(p) }
-    let port = super::rt().block_on(start(super::link(mac)?))?;
+    super::link(mac)?;
+    // each page connection takes the Mac's link as it is then (after a Disconnect / Connect or a new link, not a dead one)
+    let m = mac.to_string();
+    let port = super::rt().block_on(start_with(move || super::link(&m).ok()))?;
     PROXIES.lock().unwrap().get_or_insert_with(HashMap::new).insert(mac.to_string(), port);
     Ok(port)
 }
 
 /// A proxy for this link on a free port of 127.0.0.1.
-pub async fn start(link: super::client::Link) -> Result<u16, String> {
+pub async fn start(link: super::client::Link) -> Result<u16, String> { start_with(move || Some(link.clone())).await }
+async fn start_with(link: impl Fn() -> Option<super::client::Link> + Send + 'static) -> Result<u16, String> {
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.map_err(|e| e.to_string())?;
     let port = listener.local_addr().map_err(|e| e.to_string())?.port();
-    tokio::spawn(async move { while let Ok((s, _)) = listener.accept().await { let l = link.clone(); tokio::spawn(async move { let _ = serve(s, l).await; }); } });
+    tokio::spawn(async move { while let Ok((s, _)) = listener.accept().await { let Some(l) = link() else { drop(s); continue }; tokio::spawn(async move { let _ = serve(s, l).await; }); } });
     Ok(port)
 }
 

@@ -50,6 +50,15 @@ When a new bug is reported and fixed, add it here in the same change.
 19. **The address bar follows the page**: links, forms, new tabs (target=_blank, window.open with or without an address),
     single-page app navigation; query and hash kept (0.3.0).
 
+28. **Standard keys work inside native views.** In a web page, ⌘A / ⌘C / ⌘V / ⌘X / ⌘Z select, copy, paste, cut and
+    undo, and Tern's keys (⌘T, ⌘L, ⌘W, ⌘R, ⌘F, ⌘D, ⌘[ / ⌘]) still work; the menu bar (File, Edit, View, History,
+    Bookmarks) has them (⌘A and ⌘F did nothing in a page, 0.3.1).
+29. **Pages load as in Safari.** A dev server's self-signed certificate loads (localhost, .local, private addresses);
+    another site's bad certificate asks, never a white page. The page sees Safari's browser name, so sites do not fall
+    back to an old layout or an empty page (localhost:8543 login page, 0.3.1).
+30. **Browser tabs are standard.** A + right after the tabs opens an empty tab with the address bar ready (words
+    search); tabs shrink and scroll when many, never hide the +; a star bookmarks the page (0.3.1).
+
 ## Remote projects
 
 20. **Works the same on a remote project**, or says clearly why not: files, terminals, Claude, language servers, build,

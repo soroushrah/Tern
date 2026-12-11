@@ -11,7 +11,7 @@ pub enum EngineEv { Line(String), Stderr(String), Exited(i32), Screen(Vec<u8>) }
 pub type Tx = UnboundedSender<(String, EngineEv)>;
 
 #[derive(Default)]
-pub struct StartOpts { /** the project has database connections: Claude gets Tern's database tools */ pub db_tools: bool, pub cwd: String, pub resume: Option<String>, pub mode: String, pub model: Option<String>, pub effort: Option<String>, pub fork: bool, pub suggest: bool, pub add_dirs: Vec<String>, pub chrome: bool, pub engine_cli: bool, pub tap: bool }
+pub struct StartOpts { /** the project has database connections: Claude gets Tern's database tools */ pub db_tools: bool, pub cwd: String, pub resume: Option<String>, pub mode: String, pub model: Option<String>, pub effort: Option<String>, pub fork: bool, pub suggest: bool, pub add_dirs: Vec<String>, pub chrome: bool, pub engine_cli: bool, pub tap: bool, /** Tern's session id (Tern's tools find the window it belongs to) */ pub sid: String }
 
 /// What the stream engine adds to Claude Code's environment: Claude Code's own Artifact tools (claude-artifacts), which
 /// it otherwise loads only in its interactive CLI and in Anthropic's apps (VS Code, the desktop app). With it the stream
@@ -30,7 +30,7 @@ pub fn live_args(o: &StartOpts) -> Vec<String> {
     if o.suggest { a.extend(["--prompt-suggestions".into(), "true".into()]); }
     for d in &o.add_dirs { a.extend(["--add-dir".into(), d.clone()]); }
     if o.chrome { a.push("--chrome".into()); }
-    if o.db_tools { a.extend(super::db::mcp::session_args(&tern_exe(&o.cwd), !super::remote::is_remote(&o.cwd))); }
+    if o.db_tools { a.extend(super::db::mcp::session_args(&tern_exe(&o.cwd), !super::remote::is_remote(&o.cwd), &o.sid)); }
     a
 }
 
@@ -48,6 +48,7 @@ impl Engines {
 
     pub fn start(self: &Arc<Self>, id: &str, o: StartOpts, tx: Tx) -> Result<(), String> {
         if self.alive(id) { return Ok(()) }
+        let o = StartOpts { sid: id.to_string(), ..o };
         if std::env::var("TERN_NO_ENGINE").is_ok() { return Err("Claude is off (UI test)".into()) }
         // a folder on another Mac: Claude runs there (Stream engine), its lines come back on the same channel
         if super::remote::is_remote(&o.cwd) {
@@ -57,7 +58,7 @@ impl Engines {
             // Claude's database tools on the other Mac: its installed Tern serves them, from the connections kept there
             let db = std::mem::take(&mut o2.db_tools);
             let mut args = live_args(&o2);
-            if db { args.extend(super::db::mcp::session_args(&tern_exe(&full), false)); }
+            if db { args.extend(super::db::mcp::session_args(&tern_exe(&full), false, &o2.sid)); }
             let _ = &cwd;
             return super::remote::session_start(id, &full, args, o2.model.clone().unwrap_or_default(), tx)
         }
@@ -86,7 +87,9 @@ impl Engines {
         use crate::clieng::{Eng, Sess, Start};
         let exe = std::env::current_exe().map_err(|e| e.to_string())?.to_string_lossy().to_string();
         let token = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0);
-        let session = Sess { resume: o.resume.filter(|r| !r.is_empty()), fork: o.fork, new_id: crate::clieng::new_uuid(), mode: o.mode, model: o.model, effort: o.effort, add_dirs: o.add_dirs, tap: o.tap };
+        let session = Sess { resume: o.resume.filter(|r| !r.is_empty()), fork: o.fork, new_id: crate::clieng::new_uuid(), mode: o.mode, model: o.model, effort: o.effort, add_dirs: o.add_dirs, tap: o.tap,
+            // Tern's tools, as in the Stream engine
+            extra: if o.db_tools { super::db::mcp::session_args(&tern_exe(&o.cwd), true, id) } else { vec![] } };
         let (t1, t2, t3, i1, i2, i3) = (tx.clone(), tx.clone(), tx, id.to_string(), id.to_string(), id.to_string());
         let me = self.clone();
         let eng = Eng::start(Start { id: id.to_string(), cwd: o.cwd, claude: crate::backend::claude_bin(), exe, session, home: crate::backend::extras::home(), token },
@@ -133,8 +136,12 @@ mod tests {
         let o = StartOpts { cwd: "/p".into(), resume: Some("conv1".into()), mode: "default".into(), model: Some("opus".into()), effort: Some("high".into()), add_dirs: vec!["/x".into()], ..Default::default() };
         let a = live_args(&o).join(" ");
         for want in ["--resume conv1", "--model opus", "--effort high", "--permission-mode manual", "--add-dir /x"] { assert!(a.contains(want), "stream: {want} in {a}"); }
-        let s = crate::clieng::Sess { resume: o.resume.clone(), fork: false, new_id: "n".into(), mode: o.mode.clone(), model: o.model.clone(), effort: o.effort.clone(), add_dirs: o.add_dirs.clone(), tap: false };
+        let s = crate::clieng::Sess { resume: o.resume.clone(), fork: false, new_id: "n".into(), mode: o.mode.clone(), model: o.model.clone(), effort: o.effort.clone(), add_dirs: o.add_dirs.clone(), tap: false, extra: crate::core::db::mcp::session_args("/bin/tern", true, "s1") };
         let c = crate::clieng::cli_command("/bin/claude", "{}", &s);
+        // both engines get Tern's tools, with the session's id (the window it belongs to)
+        assert!(c.contains("--mcp-config") && c.contains("TERN_SID") && c.contains("mcp__tern-db__tern_help"), "CLI: Tern's tools in {c}");
+        let t = live_args(&StartOpts { db_tools: true, sid: "s1".into(), ..Default::default() }).join(" ");
+        assert!(t.contains("--mcp-config") && t.contains("\"TERN_SID\":\"s1\""), "stream: Tern's tools in {t}");
         for want in ["--resume 'conv1'", "--model 'opus'", "--effort 'high'", "--permission-mode 'manual'", "--add-dir '/x'"] { assert!(c.contains(want), "CLI: {want} in {c}"); }
         let p = live_args(&StartOpts { mode: "plan".into(), ..Default::default() }).join(" ");
         assert!(p.contains("--permission-mode plan"));

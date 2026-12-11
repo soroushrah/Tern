@@ -321,7 +321,7 @@ fn start_cli_engine<R: tauri::Runtime>(app: AppHandle<R>, engines: State<CliEngi
     model: Option<String>, effort: Option<String>, fork: bool, add_dirs: Vec<String>, tap: bool) -> Result<(), String> {
     if engines.0.lock().unwrap().contains_key(&id) { return Ok(()); }
     let exe = std::env::current_exe().map_err(|e| e.to_string())?.to_string_lossy().to_string();
-    let session = clieng::Sess { resume: resume.filter(|r| !r.is_empty()), fork, new_id: clieng::new_uuid(), mode: mode.unwrap_or_else(|| "acceptEdits".into()), model, effort, add_dirs, tap };
+    let session = clieng::Sess { resume: resume.filter(|r| !r.is_empty()), fork, new_id: clieng::new_uuid(), mode: mode.unwrap_or_else(|| "acceptEdits".into()), model, effort, add_dirs, tap, extra: vec![] };
     let (a1, a2, a3, i1, i2, i3) = (app.clone(), app.clone(), app.clone(), id.clone(), id.clone(), id.clone());
     let emit: clieng::Emit = Arc::new(move |v| { let _ = a1.emit("claude", serde_json::json!({"id": i1, "line": v.to_string()})); });
     let emit_term: clieng::EmitTerm = Arc::new(move |b| { use base64::Engine; let _ = a2.emit("term", serde_json::json!({"id": format!("clie:{i2}"), "data": base64::engine::general_purpose::STANDARD.encode(b)})); });
