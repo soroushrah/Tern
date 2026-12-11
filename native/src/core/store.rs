@@ -42,6 +42,8 @@ pub struct Project {
     #[serde(rename = "lastActive", default)] pub last_active: u64,
     /// the project's database connections (passwords are in the Keychain)
     #[serde(default, skip_serializing_if = "Vec::is_empty")] pub dbs: Vec<super::db::config::DbConn>,
+    /// the SQL consoles open in Databases (their SQL, connection, database), opened again next time
+    #[serde(rename = "dbConsoles", default, skip_serializing_if = "Vec::is_empty")] pub db_consoles: Vec<crate::ui::db::SavedConsole>,
     #[serde(skip)] pub git: HashMap<String, String>, #[serde(skip)] pub branch: Option<String>, #[serde(skip)] pub touched: Vec<String>, #[serde(skip)] pub sel_dir: Option<String>,
     #[serde(rename = "javaHome", default, skip_serializing_if = "Option::is_none")] pub java_home: Option<String>, #[serde(rename = "androidHome", default, skip_serializing_if = "Option::is_none")] pub android_home: Option<String>, #[serde(rename = "webBuild", default, skip_serializing_if = "Option::is_none")] pub web_build: Option<String>,
 }
@@ -93,8 +95,9 @@ impl Default for Settings {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct Layout { pub tree: f32, pub claude: f32, pub term: f32, #[serde(rename = "claudeDock")] pub claude_dock: String, #[serde(rename = "claudeH")] pub claude_h: f32, #[serde(rename = "claudeMax", default)] pub claude_max: bool, #[serde(rename = "claudeOpen", default)] pub claude_open: bool }
-impl Default for Layout { fn default() -> Self { Layout { tree: 264., claude: 392., term: 240., claude_dock: "side".into(), claude_h: 320., claude_max: false, claude_open: false } } }
+pub struct Layout { pub tree: f32, pub claude: f32, pub term: f32, #[serde(rename = "claudeDock")] pub claude_dock: String, #[serde(rename = "claudeH")] pub claude_h: f32, #[serde(rename = "claudeMax", default)] pub claude_max: bool, #[serde(rename = "claudeOpen", default)] pub claude_open: bool, #[serde(default = "db280")] pub db: f32 }
+impl Default for Layout { fn default() -> Self { Layout { tree: 264., claude: 392., term: 240., claude_dock: "side".into(), claude_h: 320., claude_max: false, claude_open: false, db: 280. } } }
+fn db280() -> f32 { 280. }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Saved { pub projects: Vec<Project>, #[serde(rename = "activeId")] pub active_id: Option<String>, pub settings: Settings, pub layout: Layout, #[serde(rename = "showTree", default = "yes")] pub show_tree: bool }

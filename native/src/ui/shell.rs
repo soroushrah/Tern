@@ -66,6 +66,8 @@ pub struct Workspace {
     pub remote: crate::ui::remote::RemoteState,
     /// the Database view: connections, tabs, results
     pub db: crate::ui::db::DbState,
+    /// the red X was clicked: "Quit Tern?" is asked
+    pub quit_ask: bool,
     pub overlay: Option<crate::ui::overlays::Overlay>,
     pub retheme: bool,
     pub last_shift: u64,
@@ -146,7 +148,7 @@ impl Workspace {
             let mut n = 0u64;
             loop {
                 cx.background_executor().timer(std::time::Duration::from_secs(1)).await; n += 1;
-                let Ok(snapshot) = w.update(cx, |w, _| { if n % 30 == 0 { w.reap_idle(); } if w.chat.dirty { w.chat.dirty = false; Some(crate::ui::chat::logic::slim_saved(&w.saved)) } else { None } }) else { break };
+                let Ok(snapshot) = w.update(cx, |w, cx| { if n % 30 == 0 { w.reap_idle(); } if n % 3 == 0 && w.db_sync_saved(cx) { w.chat.dirty = true; } if w.chat.dirty { w.chat.dirty = false; Some(crate::ui::chat::logic::slim_saved(&w.saved)) } else { None } }) else { break };
                 if let Some(s) = snapshot { let f = file.clone(); cx.background_executor().spawn(async move { store::save_to(&f, &s) }).await; }
             }
         }).detach();
@@ -185,6 +187,8 @@ impl Workspace {
                 if let Some(what) = sc.strip_prefix("db") { let what = what.trim_start_matches(':').to_string();
                     let _ = w.update_in(cx, |w, window, cx| { w.open_db(cx); if let Some(c) = w.db_conns().first().cloned() { w.db_toggle_conn_pub(&c.id, cx); let db = c.database.clone();
                         if what == "add" { w.db_open_dialog(None, window, cx); }
+                        else if what == "empty" { }
+                        else if what == "console" { w.show_claude = false; let t = w.db_open_console(&c.id, "shop_analytics_reporting_warehouse_2026", Some("SELECT * FROM daily_revenue_by_country_and_channel;".into()), window, cx); w.db_run(&t, cx); }
                         else if what == "danger" { let t = w.db_open_console(&c.id, &db, Some("UPDATE customers SET banned = 1;".into()), window, cx); w.db_run(&t, cx); }
                         else if what.starts_with("sql") { let t = w.db_open_console(&c.id, &db, Some("SELECT status, COUNT(*) AS orders, SUM(total) AS revenue\nFROM orders\nGROUP BY status\nORDER BY revenue DESC;".into()), window, cx); if what == "sqlrun" { w.db_run(&t, cx); } }
                         else if !what.is_empty() { w.db_open_table(&c.id, &db, &what, None, window, cx); } } }); return }
@@ -222,7 +226,7 @@ impl Workspace {
         let mut w = Workspace { saved, show_claude, show_term: false, center: Center::Editor, toast: None, tree: TreeState::default(), editors: Editors::default(),
             engines: std::sync::Arc::new(crate::core::engine::Engines::default()), tx, chat: Default::default(), panes_ui: Default::default(), mode_gen: Default::default(), window_active: true,
             slash_cache: Default::default(), review: None, review_ui: None, review_nonce: 0, confirm_bypass: false, confirm_bypass_for: None, cli_surfaces: Default::default(), focus_later: None,
-            terms: vec![], active_term: None, term_last: Default::default(), term_max: false, term_auto_full: false, term_rename: None, term_rename_sub: None, term_tx, reload_pending: false, remote: Default::default(), db: Default::default(), overlay: None, retheme: false, last_shift: 0, resizing: None, lsp: Default::default(), lsp_tx, lsp_status: Default::default(), lsp_diag: Default::default(), keymap: vec![], keymap_source: String::new(), key_rec: None, sel_stack: Default::default(), rename_at: None, param_info: None, nav: vec![], nav_idx: 0, tree_focus: cx.focus_handle(), mem_used_pct: 0, mem_polling: false, ask_pop: None, ask_seen: None, term_just_selected: None, upd: Default::default(), choice: None, popup: None, run_info: Default::default() };
+            terms: vec![], active_term: None, term_last: Default::default(), term_max: false, term_auto_full: false, term_rename: None, term_rename_sub: None, term_tx, reload_pending: false, remote: Default::default(), db: Default::default(), quit_ask: false, overlay: None, retheme: false, last_shift: 0, resizing: None, lsp: Default::default(), lsp_tx, lsp_status: Default::default(), lsp_diag: Default::default(), keymap: vec![], keymap_source: String::new(), key_rec: None, sel_stack: Default::default(), rename_at: None, param_info: None, nav: vec![], nav_idx: 0, tree_focus: cx.focus_handle(), mem_used_pct: 0, mem_polling: false, ask_pop: None, ask_seen: None, term_just_selected: None, upd: Default::default(), choice: None, popup: None, run_info: Default::default() };
         let (km, src) = crate::core::keymap::load(); w.keymap = km; w.keymap_source = src;
         // recording a shortcut: the key press is taken before any shortcut can run
         let weak = cx.weak_entity();
@@ -246,7 +250,7 @@ impl Workspace {
         cx.set_global(WsHandle(cx.weak_entity()));
         // ⌘Q / Quit Tern: write the sessions and layout before the process ends
         cx.on_app_quit(|w: &mut Workspace, cx| { crate::core::update::cancel(); // never leave a download running behind
- if w.saved.settings.auto_save { w.flush_saves(cx); } store::save(&crate::ui::chat::logic::slim_saved(&w.saved)); async {} }).detach();
+ if w.saved.settings.auto_save { w.flush_saves(cx); } w.db_sync_saved(cx); store::save(&crate::ui::chat::logic::slim_saved(&w.saved)); async {} }).detach();
         w
     }
     /// After a mouse-up: if text is selected in the editor or a terminal, offer Ask Claude next to it.
@@ -318,6 +322,8 @@ impl Workspace {
         // a file on another Mac: fetched first, opened when it arrives (RemoteUi::File)
         if crate::core::remote::is_remote(path) && !self.editors.docs.contains_key(path) { if self.remote.opening.insert(path.to_string()) { crate::core::remote::read_async(path); } return }
         if record { self.nav_record(cx); }
+        // a file opened from Databases (search, Claude's links): the editor comes back
+        if self.center == Center::Database { self.center = Center::Editor; }
         // a file opened while the files are hidden behind Claude brings them back
         if self.saved.layout.claude_max && self.saved.layout.claude_dock == "side" { self.saved.layout.claude_max = false; self.chat.dirty = true; }
         let fresh = !self.editors.docs.contains_key(path);
@@ -370,6 +376,27 @@ impl Workspace {
     pub fn theme(&self) -> Theme { if self.saved.settings.theme == "light" { Theme::light() } else { Theme::dark() } }
     pub fn project(&self) -> Option<&Project> { let id = self.saved.active_id.as_ref()?; self.saved.projects.iter().find(|p| &p.id == id) }
     pub fn persist(&mut self) { self.chat.dirty = true; }
+    /// The red X: quit Tern, after asking (what is still going on is said: Claude working, database changes not committed).
+    pub fn ask_quit(&mut self, cx: &mut Context<Self>) { self.quit_ask = true; cx.notify(); }
+    fn quit_card(&self, t: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.quit_ask { return None }
+        let working: usize = self.saved.projects.iter().map(|p| p.sessions.iter().filter(|s| s.convo.status == crate::core::session::Status::Working).count()).sum();
+        let pending = self.db_pending();
+        let mut lines = vec![];
+        if working > 0 { lines.push(format!("Claude is working in {working} session{}: it stops, and you can continue later.", if working == 1 { "" } else { "s" })); }
+        if pending > 0 { lines.push(format!("{pending} database change{} not committed: rolled back.", if pending == 1 { " is" } else { "s are" })); }
+        if lines.is_empty() { lines.push("Your sessions, files and layout are kept for next time.".into()); }
+        let danger = working > 0 || pending > 0;
+        Some(div().absolute().occlude().inset_0().bg(t.scrim).flex().items_center().justify_center().key_context("Overlay")
+            .child(div().w(px(420.)).max_w(gpui_kit::relative(0.9)).p(px(18.)).rounded(px(14.)).bg(t.modal).border_1().border_color(if danger { t.red } else { t.bd2 }).shadow_lg().flex().flex_col().gap(px(10.))
+                .child(div().font_weight(FontWeight::SEMIBOLD).text_size(px(15.)).child("Quit Tern?"))
+                .children(lines.into_iter().map(|l| div().text_size(px(13.)).text_color(t.mu).child(l)))
+                .child(div().flex().justify_end().gap(px(8.)).pt(px(4.))
+                    .child(div().id("quit-cancel").relative().child(probe("quit-cancel")).child(ghost(t).child("Cancel")).on_click(cx.listener(|w, _, _, cx| { w.quit_ask = false; cx.notify(); })))
+                    .child(div().id("quit-yes").relative().child(probe("quit-yes")).child(div().h(px(28.)).px(px(14.)).flex().items_center().rounded(px(8.)).cursor_pointer().bg(if danger { t.red } else { t.clay }).text_color(gpui_kit::white()).text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).child("Quit"))
+                        .on_click(cx.listener(|w, _, _, cx| { w.quit_ask = false; w.db.quit_ok = true; cx.quit(); })))))
+            .into_any_element())
+    }
     /// Put file tab `from` where `to` is.
     pub fn move_tab(&mut self, from: &str, to: &str, cx: &mut Context<Self>) {
         let Some(p) = self.project_mut() else { return };
@@ -429,7 +456,7 @@ impl Workspace {
         let files_btn = self.saved.layout.claude_dock == "side" && self.project().is_some_and(|p| !p.tabs.is_empty());
         let files_on = !(self.show_claude && self.saved.layout.claude_max) && self.center == Center::Editor;
         div().w(px(44.)).mr(px(8.)).flex_none().flex().flex_col().gap(px(4.)).items_center().pt(px(6.))
-            .child(btn("rail-project", tree_on).child(icon("folder", 18., if tree_on { t.blue } else { t.mu })).on_click(cx.listener(|w, _, _, cx| { w.saved.show_tree = !w.saved.show_tree; w.persist(); cx.notify(); })))
+            .child(btn("rail-project", tree_on).relative().child(probe("rail-project")).child(icon("folder", 18., if tree_on { t.blue } else { t.mu })).on_click(cx.listener(|w, _, _, cx| { if w.center != Center::Editor { w.center = Center::Editor; w.saved.show_tree = true; } else { w.saved.show_tree = !w.saved.show_tree; } w.persist(); cx.notify(); })))
             // the open files: hide them all to give Claude the middle, and bring them back (opening a file does too)
             .when(files_btn, |d| d.child(btn("rail-files", files_on).child(probe("rail-files")).relative().child(icon("files", 18., if files_on { t.blue } else { t.mu })).on_click(cx.listener(|w, _, _, cx| w.toggle_files(cx)))))
             // Review, with how many files of this project are changed (a quiet badge instead of a card in the chat)
@@ -438,6 +465,10 @@ impl Workspace {
                     .child(probe("rail-review-n")).child(if n_changed > 99 { "99+".to_string() } else { n_changed.to_string() })))
                 .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(if n_changed > 0 { format!("Review · {n_changed} changed file{}", if n_changed == 1 { "" } else { "s" }) } else { "Review".to_string() }).build(window, cx)).on_click(cx.listener(|w, _, _, cx| { w.center = if w.center == Center::Review { Center::Editor } else { Center::Review }; cx.notify(); })))
             // Database: connections, tables, SQL consoles
+            // the database tabs: hide them to give Claude (or the terminal) the middle, and bring them back
+            .when(self.center == Center::Database && !self.db_visible().is_empty(), |d| { let on = !self.db.hide_tabs; d.child(btn("rail-dbtabs", on).relative().child(probe("rail-dbtabs")).child(icon("files", 18., if on { t.blue } else { t.mu }))
+                .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(if on { "Hide the database tabs" } else { "Show the database tabs" }).build(window, cx))
+                .on_click(cx.listener(|w, _, _, cx| { w.db.hide_tabs = !w.db.hide_tabs; cx.notify(); }))) })
             .child(btn("rail-db", self.center == Center::Database).relative().child(probe("rail-db")).child(icon("database", 18., if self.center == Center::Database { t.blue } else { t.mu })).tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Databases").build(window, cx)).on_click(cx.listener(|w, _, _, cx| { w.center = if w.center == Center::Database { Center::Editor } else { Center::Database }; cx.notify(); })))
             .child(btn("rail-claude", self.show_claude).child(claude_mark(20., (!self.show_claude).then_some(t.mu))).on_click(cx.listener(|w, _, _, cx| { w.show_claude = !w.show_claude; cx.notify(); })))
             .child(btn("rail-term", term_on).child(icon("term", 18., if term_on { t.blue } else { t.mu })).on_click(cx.listener(move |w, _, _, cx| { if term_on { w.show_term = false; } else if w.proj_terms().next().is_none() { w.open_term(cx); } else { w.show_term = true; } cx.notify(); })))
@@ -539,23 +570,23 @@ impl Workspace {
     }
 
     /// .resizer: an 8px edge between panels; drag it to resize (sizes are saved like today's layout).
-    fn resizer(&self, t: &Theme, which: &'static str, x: bool, cx: &mut Context<Self>) -> AnyElement {
+    pub(crate) fn resizer(&self, t: &Theme, which: &'static str, x: bool, cx: &mut Context<Self>) -> AnyElement {
         let on = self.resizing.is_some_and(|r| r.0 == which); let col = t.bd2;
         div().id(SharedString::from(format!("rz-{which}"))).relative().child(probe(format!("rz-{which}"))).flex_none().when(x, |d| d.w(px(8.)).h_full().cursor_col_resize()).when(!x, |d| d.h(px(8.)).w_full().cursor_row_resize())
             .flex().items_center().justify_center().group(SharedString::from(format!("rz-{which}")))
             .child(div().rounded(px(2.)).when(x, |d| d.w(px(2.)).h(px(40.))).when(!x, |d| d.h(px(2.)).w(px(40.))).when(on, |d| d.bg(col)).group_hover(SharedString::from(format!("rz-{which}")), move |s| s.bg(col)))
             .on_mouse_down(gpui_kit::MouseButton::Left, cx.listener(move |w, e: &gpui_kit::MouseDownEvent, _, cx| {
-                let l = &w.saved.layout; let size = match which { "tree" => l.tree, "claude" => l.claude, "term" => l.term, _ => l.claude_h };
+                let l = &w.saved.layout; let size = match which { "tree" => l.tree, "db" => l.db, "claude" => l.claude, "term" => l.term, _ => l.claude_h };
                 w.resizing = Some((which, if x { f32::from(e.position.x) } else { f32::from(e.position.y) }, size)); cx.stop_propagation(); cx.notify(); }))
             .into_any_element()
     }
     fn drag_resize(&mut self, pos: gpui_kit::Point<gpui_kit::Pixels>, cx: &mut Context<Self>) {
         let Some((which, start, size)) = self.resizing else { return };
         let z = crate::ui::kit::zoom();
-        let x = matches!(which, "tree" | "claude"); let p = if x { f32::from(pos.x) } else { f32::from(pos.y) };
+        let x = matches!(which, "tree" | "db" | "claude"); let p = if x { f32::from(pos.x) } else { f32::from(pos.y) };
         let d = (p - start) / z;
         let l = &mut self.saved.layout;
-        match which { "tree" => l.tree = (size + d).clamp(160., 520.), "claude" => l.claude = (size - d).clamp(300., 720.), "term" => l.term = (size - d).clamp(100., 600.), _ => l.claude_h = (size - d).clamp(160., 700.) }
+        match which { "tree" => l.tree = (size + d).clamp(160., 520.), "db" => l.db = (size + d).clamp(200., 640.), "claude" => l.claude = (size - d).clamp(300., 720.), "term" => l.term = (size - d).clamp(100., 600.), _ => l.claude_h = (size - d).clamp(160., 700.) }
         cx.notify();
     }
     fn pick_folder(&mut self, cx: &mut Context<Self>) {
@@ -625,7 +656,7 @@ pub fn add_project(s: &mut Saved, root: &str) {
     let id = store::uid();
     let name = std::path::Path::new(&root).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or(root.clone());
     let color = store::COLORS[s.projects.len() % store::COLORS.len()].to_string();
-    s.projects.push(Project { dbs: vec![], id: id.clone(), name, root, color, tabs: vec![], active: None, expanded: Default::default(), sessions: vec![], active_session: None, terms: vec![], active_term: None, split: "1".into(), panes: vec![], last_active: 0, git: Default::default(), branch: None, touched: vec![], sel_dir: None, java_home: None, android_home: None, web_build: None });
+    s.projects.push(Project { dbs: vec![], db_consoles: vec![], id: id.clone(), name, root, color, tabs: vec![], active: None, expanded: Default::default(), sessions: vec![], active_session: None, terms: vec![], active_term: None, split: "1".into(), panes: vec![], last_active: 0, git: Default::default(), branch: None, touched: vec![], sel_dir: None, java_home: None, android_home: None, web_build: None });
     s.active_id = Some(id);
 }
 
@@ -656,10 +687,14 @@ impl Render for Workspace {
                 // in the middle); otherwise it sits at the bottom
                 // a project without terminals shows none (switching to it does not start a shell by itself)
                 let show_term = self.show_term && self.proj_terms().next().is_some();
-                let empty_mid = p.tabs.is_empty() && !(self.show_claude && side);
-                let term_full = show_term && self.center == Center::Editor && (self.term_max || empty_mid);
+                // Databases: the connections sit on the left like the files; with no tab open (or the tabs hidden) Claude or the
+                // terminal takes the middle, as with no file open
+                let db_mode = self.center == Center::Database;
+                let db_empty = db_mode && self.db_mid_empty();
+                let empty_mid = if db_mode { db_empty && !(self.show_claude && side) } else { p.tabs.is_empty() && !(self.show_claude && side) };
+                let term_full = show_term && (self.center == Center::Editor || db_empty) && (self.term_max || empty_mid);
                 self.term_auto_full = term_full && !self.term_max;
-                let max = !term_full && self.show_claude && self.center == Center::Editor && side && (p.tabs.is_empty() || self.saved.layout.claude_max);
+                let max = !term_full && self.show_claude && side && ((self.center == Center::Editor && (p.tabs.is_empty() || self.saved.layout.claude_max)) || db_empty);
                 let claude = if self.show_claude { Some(self.claude_panel(&t, window, cx)) } else { None };
                 let mut term = if show_term { Some(self.terminal_panel(&t, window, cx)) } else { None };
                 let center_el = if term_full { term.take().unwrap() } else if self.center == Center::Review { self.review_view(&t, window, cx) } else if self.center == Center::Database { self.db_view(&t, window, cx) } else { self.editor_area(&t, &p, cx) };
@@ -671,9 +706,11 @@ impl Render for Workspace {
                 if let Some(c) = claude_bottom { col = col.when(!max, |d| d.child(self.resizer(&t, "claudeH", false, cx))).child(div().h(px(claude_h)).flex_none().flex().child(c)); }
                 if let Some(tm) = term { col = col.child(self.resizer(&t, "term", false, cx)).child(div().h(px(term_h)).flex_none().flex().child(tm)); }
                 let tree_on = self.saved.show_tree && self.center == Center::Editor;
+                let db_panel = if db_mode { Some(self.db_panel(&t, window, cx)) } else { None };
                 div().flex_1().flex().px(px(8.)).min_h_0()
                     .child(self.rail(&t, cx))
                     .when(tree_on, |d| d.child(self.tree_panel(&t, &p, cx)).child(self.resizer(&t, "tree", true, cx)))
+                    .when_some(db_panel, |d, el| d.child(el).child(self.resizer(&t, "db", true, cx)))
                     .child(col)
                     .when_some(claude_side, |d, c| d.child(self.resizer(&t, "claude", true, cx)).child(div().w(px(claude_w)).flex_none().flex().child(c)))
                     .into_any_element()
@@ -711,7 +748,7 @@ impl Render for Workspace {
         div().size_full().relative().flex().flex_col().bg(t.bg)
             .on_mouse_move(cx.listener(|w, e: &gpui_kit::MouseMoveEvent, _, cx| { if w.resizing.is_some() { if e.pressed_button == Some(gpui_kit::MouseButton::Left) { w.drag_resize(e.position, cx); } else { w.resizing = None; w.persist(); cx.notify(); } } }))
             .on_mouse_up(gpui_kit::MouseButton::Left, cx.listener(|w, e: &gpui_kit::MouseUpEvent, window, cx| { if w.resizing.take().is_some() { w.persist(); cx.notify(); return } let pos = e.position; cx.defer_in(window, move |w, window, cx| w.selection_popup(pos, window, cx)); }))
-            .on_mouse_down(gpui_kit::MouseButton::Left, cx.listener(|w, _, _, cx| { if w.ask_pop.take().is_some() | w.chat.sess_menu.take().is_some() | std::mem::take(&mut w.remote.menu) { cx.notify(); } }))
+            .on_mouse_down(gpui_kit::MouseButton::Left, cx.listener(|w, _, _, cx| { if w.ask_pop.take().is_some() | w.chat.sess_menu.take().is_some() | std::mem::take(&mut w.remote.menu) | w.db.picker.take().is_some() | w.db.menu.take().is_some() { cx.notify(); } }))
             .on_mouse_down(gpui_kit::MouseButton::Right, cx.listener(|w, _, _, cx| { if w.chat.sess_menu.take().is_some() { cx.notify(); } }))
             .on_scroll_wheel(cx.listener(|w, _, _, cx| { if w.ask_pop.take().is_some() { cx.notify(); } })).on_action(cx.listener(|w, _: &Save, _, cx| w.save_active(cx))).text_color(t.tx).font_family(SANS).text_size(px(14.))
             .on_drop(cx.listener(|w, p: &gpui_kit::ExternalPaths, _, cx| { let v: Vec<_> = p.paths().to_vec(); w.drop_paths(&v, cx); }))
@@ -747,6 +784,8 @@ impl Render for Workspace {
             .children(self.cli_card(&t, cx))
             .children(self.remote_ask_card(&t, cx))
             .children(self.remote_menu(&t, cx))
+            .children(self.db_overlays(&t, cx))
+            .children(self.quit_card(&t, cx))
     }
 }
 
