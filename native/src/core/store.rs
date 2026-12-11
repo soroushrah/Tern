@@ -91,15 +91,32 @@ impl Default for Layout { fn default() -> Self { Layout { tree: 264., claude: 39
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Saved { pub projects: Vec<Project>, #[serde(rename = "activeId")] pub active_id: Option<String>, pub settings: Settings, pub layout: Layout, #[serde(rename = "showTree", default = "yes")] pub show_tree: bool }
 
-pub fn state_path() -> std::path::PathBuf { if let Ok(p) = std::env::var("TERN_NATIVE_STATE") { return p.into() } std::path::Path::new(&std::env::var("HOME").unwrap_or_default()).join(".tern/native/state.json") }
+pub fn state_path() -> std::path::PathBuf {
+    if let Ok(p) = std::env::var("TERN_NATIVE_STATE") { return p.into() }
+    state_path_for(super::instance::n())
+}
+/// Tern open a second time (New Window): its own projects and sessions.
+pub fn state_path_for(n: u32) -> std::path::PathBuf {
+    let d = std::path::Path::new(&std::env::var("HOME").unwrap_or_default()).join(".tern/native");
+    if n > 1 { d.join(format!("state-{n}.json")) } else { d.join("state.json") }
+}
 /// Tests that point TERN_NATIVE_STATE somewhere hold this, so they do not race (the UI tests' open() too).
 #[cfg(test)] pub static STATE_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// Set when the saved state could not be read: where the unreadable file was kept (Tern says so at start-up).
 pub static BROKEN_STATE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
 /// The saved state; the first time, what today's Tern (web build) had: projects, sessions, settings, layout.
-pub fn load() -> Saved {
-    let path = state_path();
+pub fn load() -> Saved { load_for(super::instance::n()) }
+pub fn load_for(n: u32) -> Saved {
+    let path = if n > 1 && std::env::var("TERN_NATIVE_STATE").is_err() { state_path_for(n) } else { state_path() };
+    // another window: its own projects, with the first window's settings (never an import of old data)
+    if n > 1 {
+        let main = path.with_file_name("state.json");
+        let settings = std::fs::read_to_string(&main).ok().and_then(|t| serde_json::from_str::<Saved>(&t).ok()).map(|s| (s.settings, s.layout));
+        let mut s: Saved = std::fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+        if let Some((st, lay)) = settings { s.settings = st; if s.projects.is_empty() { s.layout = lay; } }
+        return s
+    }
     if let Ok(t) = std::fs::read_to_string(&path) {
         match serde_json::from_str(&t) {
             Ok(s) => return s,

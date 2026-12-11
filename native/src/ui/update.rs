@@ -24,9 +24,9 @@ pub enum St {
 }
 
 #[derive(Default)]
-pub struct Upd { pub st: St, pub card: bool, /** the first-launch offer of the `tern` command is showing */ pub cli_card: bool }
+pub struct Upd { pub st: St, pub card: bool, /** update as soon as found (asked from another Mac) */ pub auto: bool, /** the first-launch offer of the `tern` command is showing */ pub cli_card: bool }
 
-gpui_kit::actions!(tern, [CheckUpdates, AboutTern, InstallCli, ToggleAwake]);
+gpui_kit::actions!(tern, [CheckUpdates, AboutTern, InstallCli, ToggleAwake, NewWindow]);
 
 const EVERY: Duration = Duration::from_secs(4 * 3600);
 
@@ -60,7 +60,7 @@ impl Workspace {
                         let new = !matches!(&was, St::Available(x) if x.version == l.version);
                         if new || by_user { w.upd.card = true; }
                         w.upd.st = St::Available(l);
-                        if std::env::var("TERN_AUTO_UPDATE").is_ok() { w.update_now(cx); } // test hook: no clicking needed
+                        if std::env::var("TERN_AUTO_UPDATE").is_ok() || std::mem::take(&mut w.upd.auto) { w.update_now(cx); } // a test hook, or asked from another Mac
                     }
                     Ok(None) => { w.upd.st = if by_user { St::UpToDate } else { St::Idle }; if by_user { w.flash(&format!("Tern {} is the latest version", update::current()), cx); } }
                     Err(e) => if by_user { w.upd.st = St::Failed(None, e); w.upd.card = true; } else { w.upd.st = was; },
@@ -71,7 +71,8 @@ impl Workspace {
     }
 
     fn any_claude_busy(&self) -> usize {
-        self.saved.projects.iter().flat_map(|p| p.sessions.iter()).filter(|s| crate::ui::chat::logic::is_busy(s)).count()
+        // also Claude working here for another Mac (remote access)
+        self.saved.projects.iter().flat_map(|p| p.sessions.iter()).filter(|s| crate::ui::chat::logic::is_busy(s)).count() + crate::core::remote::host_busy() as usize
     }
 
     /// "Restart & update": wait for Claude, download, check, swap after quitting, reopen.

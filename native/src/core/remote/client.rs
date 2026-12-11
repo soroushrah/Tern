@@ -13,7 +13,8 @@ pub enum LinkState {
     Connecting,
     /// the other Mac's user is being asked (no_pw: a password was given but that Mac has none set)
     Waiting { no_pw: bool },
-    Online { host: String, home: String },
+    /// in; `version`: the other Mac's Tern (empty from Terns before 0.1.20)
+    Online { host: String, home: String, version: String },
     /// lost or not reached; trying again
     Offline(String),
     /// not let in (wrong password, not allowed): no more tries until you connect again
@@ -143,10 +144,10 @@ async fn once(inner: &Arc<LInner>) -> Result<(), Fail> {
     let host_id = conn.remote_id().to_string();
     let (mut send, mut recv) = conn.open_bi().await.map_err(|e| o(&e))?;
     write_msg(&mut send, &Msg::Hello { name: inner.name.clone(), version: VERSION, proof: None }).await.map_err(|e| o(&e))?;
-    let mut no_pw = false; let mut host_name = String::new();
+    let mut no_pw = false; let mut host_name = String::new(); let mut host_version = String::new();
     let home = loop {
         match read_msg(&mut recv).await.map_err(|_| Fail::Other("The other Mac closed the connection".into()))? {
-            Msg::Welcome { home, name } => { host_name = name; break home }
+            Msg::Welcome { home, name, version } => { host_name = name; host_version = version; break home }
             Msg::Denied { why } => return Err(Fail::Denied(why)),
             Msg::Waiting => { let _ = inner.state.send_replace(LinkState::Waiting { no_pw }); }
             Msg::Challenge { nonce, salt, version, .. } => {
@@ -165,7 +166,7 @@ async fn once(inner: &Arc<LInner>) -> Result<(), Fail> {
     // what was running before this connection (taken before it is announced: something started from now on is new,
     // and asking for its missed output would find nothing there yet and end it)
     let again: Vec<(String, u64)> = inner.sess.lock().unwrap().iter().map(|(k, v)| (k.clone(), *v)).collect();
-    let _ = inner.state.send_replace(LinkState::Online { host, home });
+    let _ = inner.state.send_replace(LinkState::Online { host, home, version: host_version });
     let writer = tokio::spawn(async move { while let Some(m) = rx.recv().await { if write_msg(&mut send, &m).await.is_err() { break } } });
     for (sid, after) in again {
         let i2 = inner.clone();

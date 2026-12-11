@@ -22,6 +22,7 @@ fn app_menu(cx: &mut App) {
     cx.on_action(|_: &ShowAll, cx| cx.unhide_other_apps());
     cx.on_action(|_: &ui::update::CheckUpdates, cx| ui::shell::with_ws(cx, |w, _, cx| { w.overlay = None; w.check_updates(true, cx); }));
     cx.on_action(|_: &ui::update::AboutTern, cx| ui::shell::with_ws(cx, |w, _, cx| w.flash(&format!("Tern {} · a light IDE with Claude Code built in", core::update::current()), cx)));
+    cx.on_action(|_: &ui::update::NewWindow, cx| ui::shell::with_ws(cx, |w, _, cx| match core::instance::open_new_window() { Ok(n) => w.flash(&format!("Tern {n} is opening: open a project there"), cx), Err(e) => w.flash(&format!("Could not open a new window: {e}"), cx) }));
     cx.on_action(|_: &ui::update::ToggleAwake, cx| ui::shell::with_ws(cx, |w, _, cx| w.toggle_awake(cx)));
     cx.on_action(|_: &ui::update::InstallCli, cx| ui::shell::with_ws(cx, |w, _, cx| {
         cx.spawn(async move |w, cx| {
@@ -39,6 +40,7 @@ fn app_menu(cx: &mut App) {
         MenuItem::separator(),
         MenuItem::action("Settings…", ui::actions::RunAction { id: "ShowSettings".into() }),
         MenuItem::action("Install 'tern' Command…", ui::update::InstallCli),
+        MenuItem::action("New Window", ui::update::NewWindow),
         MenuItem::action("Keep Mac Awake (on / off)", ui::update::ToggleAwake),
         MenuItem::separator(),
         MenuItem::os_submenu("Services", SystemMenuType::Services),
@@ -57,7 +59,9 @@ fn main() {
     if std::env::args().any(|a| a == clieng::STATUS_FLAG) { clieng::status_main(); return }
     // a developer tool: check the installed Claude Code against native/claude-commands.toml (scripts/check-claude-cli.sh)
     if std::env::args().any(|a| a == core::cli_check::FLAG) { std::process::exit(core::cli_check::main(std::env::args().any(|a| a == "--update"))) }
-    let open = std::env::args().nth(1).filter(|a| !a.starts_with('-'));
+    let args: Vec<String> = std::env::args().collect();
+    core::instance::init(&args);
+    let open = args.iter().skip(1).find(|a| !a.starts_with('-') && !a.chars().all(|c| c.is_ascii_digit())).cloned();
     // folders and files sent by macOS (`tern .`, Finder "Open With", drag onto the Dock icon)
     let (open_tx, open_rx) = futures::channel::mpsc::unbounded::<String>();
     *ui::shell::OPEN_RX.lock().unwrap() = Some(open_rx);
@@ -74,7 +78,7 @@ fn main() {
         let bounds = Bounds::centered(None, size(px(1440.), px(900.)), cx);
         let opts = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
-            titlebar: Some(TitlebarOptions { title: Some("Tern".into()), appears_transparent: true, traffic_light_position: Some(point(px(18.), px(10.))) }),
+            titlebar: Some(TitlebarOptions { title: Some(if core::instance::is_main() { "Tern".into() } else { format!("Tern {}", core::instance::n()).into() }), appears_transparent: true, traffic_light_position: Some(point(px(18.), px(10.))) }),
             window_min_size: Some(size(px(800.), px(500.))),
             ..Default::default()
         };

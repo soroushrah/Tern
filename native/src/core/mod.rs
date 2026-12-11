@@ -18,3 +18,4 @@ pub mod gitsound;
 pub mod remote;
 pub mod trust;
 pub mod awake;
+pub mod instance;
