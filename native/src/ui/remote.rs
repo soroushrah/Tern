@@ -184,6 +184,7 @@ impl Workspace {
             }
             RemoteUi::Patch { key, text } => { self.remote.patches.retain(|_, v| v.is_none()); self.remote.patches.insert(key, Some(text)); }
             RemoteUi::ReviewDone(r) => self.review_done(r, cx),
+            RemoteUi::Db { tag, r } => self.on_db(tag, r, window, cx),
             RemoteUi::Lsp { root, status } => { self.remote.lsp.insert(root, Some(status)); }
             RemoteUi::Files { sid, files } => { if let Some(u) = self.panes_ui.get_mut(&sid) { u.files = Some(files); } }
             RemoteUi::Slash { root, list } => { self.slash_cache.insert(root, list); }

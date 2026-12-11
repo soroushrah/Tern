@@ -1791,3 +1791,70 @@ fn language_servers_of_a_remote_project_are_the_other_macs(cx: &mut TestAppConte
     assert!(crate::ui::kit::PROBES.with(|p| p.borrow().contains_key("set-ctl:Rust · rust-analyzer")), "all four languages");
     let _ = std::fs::remove_dir_all(&home.dir);
 }
+
+// ---------------------------------------------------------------- Databases
+
+fn db_state(dbs: serde_json::Value) -> serde_json::Value { let mut st = state(json!([]), json!({})); st["projects"][0]["dbs"] = dbs; st }
+fn db_conn(id: &str, env: &str) -> serde_json::Value { json!({"id": id, "name": format!("shop {env}"), "engine": "mariadb", "host": "127.0.0.1", "port": 1, "user": "root", "database": "shop", "env": env}) }
+
+#[gpui_kit::test]
+fn a_database_connection_is_added_by_hand(cx: &mut TestAppContext) {
+    let (h, ws) = open(cx, db_state(json!([])));
+    click(cx, h, "rail-db");
+    assert!(cx.read(|cx| ws.read(cx).center == crate::ui::shell::Center::Database), "the rail button opens Databases");
+    click(cx, h, "db-add");
+    assert_eq!(cx.read(|cx| ws.read(cx).overlay.as_ref().map(|o| o.kind.clone())), Some("dbconn".to_string()));
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { let d = w.db.dlg.as_ref().unwrap(); let (n, p) = (d.name.clone(), d.pass.clone()); n.update(cx, |s, cx| s.set_value("Shop prod", window, cx)); p.update(cx, |s, cx| s.set_value("secret-pw", window, cx)); })).unwrap();
+    click(cx, h, "dbenv-prod");
+    click(cx, h, "dba-read");
+    click(cx, h, "dbdlg-save");
+    let c = cx.read(|cx| ws.read(cx).project().unwrap().dbs.clone());
+    assert_eq!(c.len(), 1, "saved in the project");
+    assert_eq!((c[0].name.as_str(), c[0].env, c[0].auto_commit(), c[0].allow.read), ("Shop prod", crate::core::db::config::Env::Prod, false, true), "prod: manual commit; Claude may read");
+    assert!(cx.read(|cx| ws.read(cx).overlay.is_none()), "the popup closes");
+    // the password went to the Keychain (in memory in tests), never into Tern's files
+    for _ in 0..50 { if crate::core::db::keychain::get(&c[0].id).is_some() { break } std::thread::sleep(std::time::Duration::from_millis(20)); cx.run_until_parked(); }
+    assert_eq!(crate::core::db::keychain::get(&c[0].id).as_deref(), Some("secret-pw"));
+    assert!(!serde_json::to_string(&cx.read(|cx| ws.read(cx).saved.clone())).unwrap().contains("secret-pw"), "no password in the saved state");
+    // the Claude panel shows the database Claude can use
+    frame(cx, h);
+    assert!(crate::ui::kit::PROBES.with(|p| p.borrow().contains_key("chat-db")), "database chip in the Claude header");
+    crate::core::db::keychain::remove(&c[0].id);
+}
+
+#[gpui_kit::test]
+fn risky_statements_are_asked_about_first(cx: &mut TestAppContext) {
+    let (h, ws) = open(cx, db_state(json!([db_conn("dbl", "local"), db_conn("dbp", "prod")])));
+    let run = |cx: &mut TestAppContext, conn: &'static str, sql: &'static str| -> Option<String> {
+        cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { w.db.confirm = None; let t = w.db_open_console(conn, "shop", Some(sql.into()), window, cx); w.db_run(&t, cx); })).unwrap();
+        frame(cx, h);
+        cx.read(|cx| ws.read(cx).db.confirm.as_ref().map(|c| c.title.clone()))
+    };
+    assert_eq!(run(cx, "dbl", "DELETE FROM orders").as_deref(), Some("DELETE without WHERE"));
+    click(cx, h, "dbq-cancel");
+    assert!(cx.read(|cx| ws.read(cx).db.confirm.is_none()), "Cancel runs nothing");
+    assert_eq!(run(cx, "dbl", "SELECT 1"), None, "a read is not asked about");
+    assert_eq!(run(cx, "dbl", "UPDATE orders SET qty = 2 WHERE id = 4"), None, "local, with WHERE: runs");
+    assert_eq!(run(cx, "dbp", "UPDATE orders SET qty = 2 WHERE id = 4").as_deref(), Some("A production database"));
+    assert!(run(cx, "dbp", "ALTER TABLE orders ADD x INT").unwrap().contains("saved at once"), "a schema change commits at once: said first");
+    // quitting with changes not committed is asked about
+    cx.update_window(h, |_, _, cx| ws.update(cx, |w, cx| { w.db.confirm = None; w.db.tx.insert("dbp".into(), (true, 2)); w.quit_or_ask(cx); })).unwrap();
+    frame(cx, h);
+    assert_eq!(cx.read(|cx| ws.read(cx).db.confirm.as_ref().map(|c| (c.title.clone(), c.act.clone()))), Some(("2 changes not committed".to_string(), crate::ui::db::Act::Quit)));
+    assert!(crate::ui::kit::PROBES.with(|p| p.borrow().contains_key("db-commit")), "the Commit / Roll back bar shows");
+}
+
+#[gpui_kit::test]
+fn queries_are_saved_with_the_project(cx: &mut TestAppContext) {
+    let (h, ws) = open(cx, db_state(json!([db_conn("dbl", "local")])));
+    let root = cx.read(|cx| ws.read(cx).project().unwrap().root.clone());
+    let _ = std::fs::remove_dir_all(format!("{root}/.tern/queries"));
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { w.db_open_console("dbl", "shop", Some("SELECT * FROM orders WHERE status = 'paid'".into()), window, cx); })).unwrap();
+    click(cx, h, "db-save");
+    input(cx, h, "paid orders"); press(cx, h, "enter");
+    assert_eq!(std::fs::read_to_string(format!("{root}/.tern/queries/paid-orders.sql")).unwrap(), "SELECT * FROM orders WHERE status = 'paid'");
+    click(cx, h, "dbsq-0");
+    let (n, title) = cx.read(|cx| { let w = ws.read(cx); (w.db.tabs.len(), w.db.tabs.last().unwrap().title.clone()) });
+    assert_eq!((n, title.as_str()), (2, "paid-orders"), "a saved query opens in a console");
+    let _ = std::fs::remove_dir_all(format!("{root}/.tern"));
+}

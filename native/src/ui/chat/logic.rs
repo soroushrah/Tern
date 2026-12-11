@@ -263,7 +263,7 @@ impl Workspace {
         if self.chat.live.contains(sid) && self.engines.alive(sid) { return Ok(()) }
         let p = self.proj_of(sid).ok_or("session not found")?; let s = self.sess(sid).ok_or("session not found")?;
         let st = &self.saved.settings;
-        let o = StartOpts { cwd: cwd_of(p, Some(s)), resume: s.convo.cli_id.clone(), mode: s.mode.clone(), model: s.model_pref.clone(), effort: s.effort.clone(), fork: s.fork,
+        let o = StartOpts { db_tools: !p.dbs.is_empty() || !st.dbs_global.is_empty(), cwd: cwd_of(p, Some(s)), resume: s.convo.cli_id.clone(), mode: s.mode.clone(), model: s.model_pref.clone(), effort: s.effort.clone(), fork: s.fork,
             suggest: st.suggest_prompts, add_dirs: s.add_dirs.clone(), chrome: st.chrome, engine_cli: s.engine.as_deref() == Some("cli") && !crate::core::remote::is_remote(&p.root), tap: st.cli_live != Some(false) };
         let cli = o.engine_cli;
         self.engines.start(sid, o, self.tx.clone())?;
@@ -292,7 +292,7 @@ impl Workspace {
         let started = if std::env::var("TERN_NO_ENGINE").is_ok() { Ok(()) } else if via_helper {
             if !self.engines.alive(&target) {
                 let Some(p) = self.proj_of(sid) else { let _ = tx.send(Err("session not found".into())); return rx };
-                let s = self.sess(sid); let o = StartOpts { cwd: cwd_of(p, s), resume: None, mode: "default".into(), model: s.and_then(|s| s.model_pref.clone()), effort: None, fork: false, suggest: false, add_dirs: vec![], chrome: false, engine_cli: false, tap: false };
+                let s = self.sess(sid); let o = StartOpts { db_tools: false, cwd: cwd_of(p, s), resume: None, mode: "default".into(), model: s.and_then(|s| s.model_pref.clone()), effort: None, fork: false, suggest: false, add_dirs: vec![], chrome: false, engine_cli: false, tap: false };
                 self.engines.start(&target, o, self.tx.clone()).map(|_| { self.chat.helpers.insert(target.clone()); })
             } else { Ok(()) }
         } else { self.ensure_live(sid) };
@@ -775,6 +775,11 @@ impl Workspace {
             Ev::Vcs { kind } if kind == "push" => { crate::core::gitsound::play(crate::core::gitsound::GitEv::Push, self.saved.settings.sounds.get(crate::core::gitsound::GitEv::Push)); }
             Ev::Published { action, .. } if action == "created" => { crate::core::gitsound::play(crate::core::gitsound::GitEv::Mr, self.saved.settings.sounds.get(crate::core::gitsound::GitEv::Mr)); }
             // a push or merge request Claude made: its sound (a tag pushed alone and a merge request show only here)
+            // Claude's database tools: db_show opens what it showed; after db_execute, what waits for Commit is asked
+            Ev::Results { items, .. } if self.sess(id).is_some_and(|s| items.iter().any(|(tid, _, _)| session::tool_named(&s.convo.msgs, tid).is_some_and(|(n, _)| n.starts_with("mcp__tern-db__")))) => {
+                let todo: Vec<(String, serde_json::Value)> = items.iter().filter(|(_, _, err)| !*err).filter_map(|(tid, _, _)| self.sess(id).and_then(|s| session::tool_named(&s.convo.msgs, tid))).filter(|(n, _)| n == "mcp__tern-db__db_show" || n == "mcp__tern-db__db_execute").collect();
+                for (n, input) in todo { self.db_after_claude(&n, &input, _window, cx); }
+            }
             Ev::Results { items, .. } if self.saved.settings.sounds.any() => if let Some(s) = self.sess(id) {
                 for (tid, out, err) in items { if *err { continue }
                     for e in session::bash_cmd(&s.convo.msgs, tid).map(|c| crate::core::gitsound::from_command(&c, out)).unwrap_or_default() { crate::core::gitsound::play(e, self.saved.settings.sounds.get(e)); } }

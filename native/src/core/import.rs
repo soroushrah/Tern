@@ -60,7 +60,7 @@ pub fn from_web() -> Option<Saved> {
         let expanded = r["expanded"].as_array().map(|a| a.iter().filter_map(|t| t.as_str()).map(|t| (t.to_string(), true)).collect()).unwrap_or_default();
         let sessions: Vec<Session> = p["sessions"].as_array().map(|a| a.iter().filter_map(session_from).collect()).unwrap_or_default();
         let s = |k: &str| p[k].as_str().map(String::from);
-        projects.push(Project { id: s("id").unwrap_or_else(super::store::uid), name: s("name").unwrap_or_default(), root: s("root").unwrap_or_default(), color: s("color").unwrap_or("#7aa2ff".into()),
+        projects.push(Project { dbs: vec![], id: s("id").unwrap_or_else(super::store::uid), name: s("name").unwrap_or_default(), root: s("root").unwrap_or_default(), color: s("color").unwrap_or("#7aa2ff".into()),
             tabs, active: r["active"].as_str().map(String::from), expanded, sessions, active_session: s("activeSession"), terms: vec![], active_term: None,
             split: s("split").unwrap_or("1".into()), panes: p["panes"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default(),
             last_active: 0, git: Default::default(), branch: None, touched: vec![], sel_dir: None, java_home: None, android_home: None, web_build: None });

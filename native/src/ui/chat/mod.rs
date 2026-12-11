@@ -579,6 +579,12 @@ impl Workspace {
                 .child(iconbtn(t).id("new-session").relative().child(probe("new-session")).hover(|s| s.bg(t.hover)).child(icon("plus", 16., t.mu)).on_click(cx.listener(|w, _, _, cx| { w.new_session(cx); })))
                 .child(iconbtn(t).id("new-wt").hover(|s| s.bg(t.hover)).text_color(t.green).child("⎇").on_click(cx.listener(|w, _, _, cx| w.new_worktree_session(cx)))))
             .child(div().flex_1())
+            // the databases Claude can use in this project (Tern's database tools): click opens Databases
+            .children({ let conns = self.db_conns(); (!conns.is_empty()).then(|| { let tip: SharedString = format!("Claude can use: {} (as each connection allows). Sessions started before a connection was added get it when restarted.", conns.iter().map(|c| c.name.clone()).collect::<Vec<_>>().join(", ")).into();
+                div().id("chat-db").relative().child(probe("chat-db")).cursor_pointer().h(px(26.)).px(px(8.)).mr(px(6.)).flex().items_center().gap(px(5.)).rounded(px(8.)).bg(t.chip).text_size(px(12.)).text_color(t.mu).hover(|s| s.bg(t.hover))
+                    .child(icon("database", 13., t.blue)).child(if conns.len() == 1 { conns[0].name.clone() } else { format!("{} databases", conns.len()) })
+                    .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(tip.clone()).build(window, cx))
+                    .on_click(cx.listener(|w, _, _, cx| w.open_db(cx))) }) })
             .child(div().flex().gap(px(2.)).p(px(3.)).rounded(px(10.)).bg(t.chip).mr(px(6.)).children(splits))
             .when(can_max, |d| d.child(iconbtn(t).id("cmax").hover(|s| s.bg(t.hover)).child(icon(if max { "shrink" } else { "expand" }, 16., t.mu)).on_click(cx.listener(|w, _, _, cx| { w.saved.layout.claude_max = !w.saved.layout.claude_max; w.chat.dirty = true; cx.notify(); }))))
             .child(iconbtn(t).id("cdock").hover(|s| s.bg(t.hover)).child(icon(if side { "dockbottom" } else { "dockside" }, 16., t.mu)).on_click(cx.listener(|w, _, _, cx| { w.saved.layout.claude_dock = if w.saved.layout.claude_dock == "side" { "bottom".into() } else { "side".into() }; w.chat.dirty = true; cx.notify(); })));

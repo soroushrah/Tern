@@ -393,3 +393,47 @@ fn live_stream_push_and_tag_are_heard() {
     assert!(from_repo.contains(&crate::core::gitsound::GitEv::Push) && from_repo.contains(&crate::core::gitsound::GitEv::Tag), "heard from the nested repository: {from_repo:?}");
     l.report();
 }
+
+/// Claude's database tools (TERN_LIVE and TERN_DB_TEST, with the test MariaDB): Claude reads with db_query (no
+/// question), and a change on prod asks first and then waits for Commit.
+#[test]
+#[ignore]
+fn live_stream_database_tools() {
+    if !on() || std::env::var("TERN_DB_TEST").is_err() { return }
+    let _g = crate::core::store::STATE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = std::env::temp_dir().join(format!("tern-live-dbstate-{}", std::process::id())); std::fs::create_dir_all(&dir).unwrap();
+    let state = dir.join("state.json");
+    let bin = std::env::current_dir().unwrap().join("target/debug/tern-native");
+    assert!(bin.exists(), "cargo build first (the tools run as tern-native --db-mcp)");
+    unsafe { std::env::set_var("TERN_NATIVE_STATE", &state); std::env::set_var("TERN_DB_MCP_BIN", &bin); std::env::remove_var("TERN_DB_SOCKET"); }
+    let cwd = std::env::temp_dir().join(format!("tern-live-dbtools-{}", std::process::id())); let _ = std::fs::remove_dir_all(&cwd); std::fs::create_dir_all(&cwd).unwrap();
+    let _ = std::process::Command::new("git").arg("init").arg("-q").current_dir(&cwd).status();
+    let conn = |id: &str, env: &str| json!({"id": id, "name": format!("shop {env}"), "engine": "mariadb", "host": "127.0.0.1", "port": 33099, "user": "root", "database": "shop", "env": env, "allow": {"schema": true, "read": true, "write": true, "ddl": false}});
+    std::fs::write(&state, json!({"projects": [{"id": "p", "name": "shop", "root": cwd.to_string_lossy(), "color": "#7aa2ff", "dbs": [conn("live-db-local", "local"), conn("live-db-prod", "prod")]}], "activeId": "p", "settings": {"theme": "dark", "fontSize": 14, "claudeMode": "acceptEdits"}, "layout": {"tree": 264, "claude": 400, "term": 240, "claudeDock": "side", "claudeH": 320}}).to_string()).unwrap();
+    for id in ["live-db-local", "live-db-prod"] { crate::core::db::keychain::set(id, "tern-test-pw").unwrap(); }
+    crate::core::db::mcp::listen();
+    // Claude in that project, with the tools
+    let (tx, rx) = futures::channel::mpsc::unbounded();
+    let eng = Arc::new(Engines::default());
+    let o = StartOpts { cwd: cwd.to_string_lossy().into(), mode: "acceptEdits".into(), model: Some("haiku".into()), db_tools: true, ..Default::default() };
+    eng.start("dbtools", o, tx).expect("claude starts");
+    let mut l = Live { eng, rx, id: "dbtools".into(), cwd: cwd.to_string_lossy().into(), c: Convo::default(), exited: None, stderr: String::new(), ignored: BTreeSet::new() };
+    needs_mcp_time();
+    l.send("Using the shop local database tools, how many orders have status 'paid'? Answer with just the number.");
+    l.idle(150);
+    let names: Vec<String> = l.tools().iter().map(|t| t.name.clone()).collect();
+    assert!(names.iter().any(|n| n == "mcp__tern-db__db_query"), "Claude used db_query: {names:?}");
+    assert!(!l.c.msgs.iter().any(|m| matches!(m, Msg::Perm { .. })), "a read asks nothing");
+    assert!(l.text().contains("12500") || l.text().contains("12,500"), "the answer: {}", l.text());
+    // a change on prod: asked first, then it waits for Commit
+    l.send("Using db_execute on the shop prod connection, set banned = 1 for the customer with id 7. Then say done.");
+    l.idle_allowing(150);
+    let exec = l.tools().iter().find(|t| t.name == "mcp__tern-db__db_execute").map(|t| t.result.clone().unwrap_or_default()).expect("Claude used db_execute");
+    assert!(exec.contains("waits for the user's Commit"), "held for Commit on prod: {exec}");
+    let held = crate::core::db::service::get("live-db-prod").expect("open");
+    assert_eq!(held.tx.lock().unwrap().1, 1, "one change waiting");
+    crate::core::remote::rt().block_on(crate::core::db::service::commit(&held, false)).unwrap();
+    l.report();
+    for id in ["live-db-local", "live-db-prod"] { crate::core::db::keychain::remove(id); }
+    let _ = std::fs::remove_dir_all(&dir);
+}

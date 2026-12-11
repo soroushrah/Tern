@@ -79,6 +79,8 @@ pub enum RemoteUi {
     RunInfo { root: String, info: Box<(crate::core::files::run::ProjectInfo, crate::core::files::run::Toolchain)>, tasks: Vec<(String, String, String)> },
     /// which language servers the other Mac has for a project: language → None installed / Some(what to install)
     Lsp { root: String, status: HashMap<String, Option<String>> },
+    /// a database request's answer, under the tag it was asked with
+    Db { tag: String, r: Result<serde_json::Value, String> },
     /// a session's @ file list (paths relative to its folder)
     Files { sid: String, files: Vec<String> },
     /// a project's own / commands
@@ -93,6 +95,7 @@ static UI_TX: Mutex<Vec<futures::channel::mpsc::UnboundedSender<()>>> = Mutex::n
 static ENGINE_TX: Mutex<Option<crate::core::engine::Tx>> = Mutex::new(None);
 pub fn set_ui(tx: futures::channel::mpsc::UnboundedSender<()>) { UI_TX.lock().unwrap().push(tx); }
 /// Everything that came since the last time.
+pub fn emit_db(tag: String, r: Result<serde_json::Value, String>) { emit(RemoteUi::Db { tag, r }); }
 pub fn take_ui() -> Vec<RemoteUi> { QUEUE.lock().unwrap().drain(..).collect() }
 pub fn set_engine_tx(tx: crate::core::engine::Tx) { *ENGINE_TX.lock().unwrap() = Some(tx); }
 fn emit(ev: RemoteUi) {
@@ -502,6 +505,36 @@ mod link_tests {
         iroh::EndpointAddr::from_parts(ep.id(), [iroh::TransportAddr::Ip(std::net::SocketAddr::from(([127, 0, 0, 1], port)))])
     }
     fn asked(p: &Pair) -> usize { p.asks.lock().unwrap().iter().filter(|e| matches!(e, HostEv::Ask { .. })).count() }
+
+    /// A remote project's database: its connections go to the other Mac (Claude runs there), and queries run there,
+    /// with the password in that Mac's Keychain. Needs the test MariaDB (TERN_DB_TEST=1).
+    #[test]
+    #[ignore]
+    fn a_remote_projects_database_runs_on_the_other_mac() {
+        if std::env::var("TERN_DB_TEST").is_err() { return }
+        super::rt().block_on(async {
+            let p = pair("db", "/usr/bin/false", Some(true)).await;
+            let l = link(&p, None, Default::default());
+            until(&l, |s| s.online()).await;
+            let cfg = serde_json::json!({"id": "remote-db-test", "name": "shop on the other Mac", "engine": "mariadb", "host": "127.0.0.1", "port": 33099, "user": "root", "database": "shop", "env": "staging", "allow": {"schema": true, "read": true, "write": true, "ddl": false}});
+            let root = p.hdir.to_string_lossy().to_string();
+            l.call(Op::Call { f: "db_guest".into(), args: serde_json::json!({"root": root, "conns": [cfg]}) }).await.unwrap();
+            let (r, conns) = crate::core::db::mcp::conns_for(&format!("{root}/src"));
+            assert_eq!((r.as_str(), conns.len()), (root.as_str(), 1), "Claude on the other Mac sees the project's connection");
+            l.call(Op::Call { f: "db".into(), args: serde_json::json!({"cfg": cfg, "req": {"op": "SetPassword", "password": "tern-test-pw"}}) }).await.unwrap();
+            let v = l.call(Op::Call { f: "db".into(), args: serde_json::json!({"cfg": cfg, "req": {"op": "Read", "sql": "SELECT COUNT(*) FROM orders WHERE status = 'paid'", "limit": 5}}) }).await.unwrap();
+            assert_eq!(v["rows"][0][0], "12500", "{v}");
+            // staging: Claude's change waits for Commit; rolled back here
+            let v = l.call(Op::Call { f: "db".into(), args: serde_json::json!({"cfg": cfg, "req": {"op": "ClaudeRun", "sql": "UPDATE customers SET banned = 1 WHERE id = 9"}}) }).await.unwrap();
+            assert_eq!((v["tx"]["open"].as_bool(), v["tx"]["pending"].as_u64()), (Some(true), Some(1)), "{v}");
+            let v = l.call(Op::Call { f: "db".into(), args: serde_json::json!({"cfg": cfg, "req": {"op": "Commit", "keep": false}}) }).await.unwrap();
+            assert_eq!(v["tx"]["pending"].as_u64(), Some(0));
+            let _ = l.call(Op::Call { f: "db".into(), args: serde_json::json!({"cfg": cfg, "req": {"op": "Disconnect"}}) }).await;
+            crate::core::db::keychain::remove("remote-db-test");
+            l.close();
+            let _ = (std::fs::remove_dir_all(&p.hdir), std::fs::remove_dir_all(&p.gdir));
+        });
+    }
 
     #[test]
     fn a_new_mac_is_asked_about_and_then_trusted() {
