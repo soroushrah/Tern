@@ -7,7 +7,7 @@ use crate::ui::shell::Workspace;
 use gpui_kit::{Context, Window};
 use serde_json::Value;
 
-pub const TOOLS: [&str; 8] = ["tern_agents", "tern_sessions", "tern_send", "tern_new_session", "tern_session_update", "tern_automation", "tern_inbox", "tern_project_checks"];
+pub const TOOLS: [&str; 12] = ["tern_agents", "tern_sessions", "tern_send", "tern_new_session", "tern_session_update", "tern_automation", "tern_inbox", "tern_project_checks", "tern_session_peek", "tern_session_close", "tern_task_cancel", "tern_approve_plan"];
 
 impl Workspace {
     /// Everything set up in Agents, as text for Claude.
@@ -42,8 +42,9 @@ impl Workspace {
             "tern_send" => {
                 let to = a["to"].as_str().unwrap_or("");
                 let Some(sid) = self.team_find(&pid, to) else { return reply(Err(format!("No session \"{to}\" in this project: tern_sessions lists them"))) };
-                let task = a["task"].as_str().unwrap_or("").to_string();
+                let mut task = a["task"].as_str().unwrap_or("").to_string();
                 if task.trim().is_empty() { return reply(Err("Give the task".into())) }
+                if a["plan_first"].as_bool() == Some(true) { task.push_str("\n\nPlan first: do not change anything yet. Reply with your plan only (the files you will change, the steps, how you will check it). You get a go-ahead (or changes to the plan) as a new task."); }
                 match self.team_send(&pid, me.as_deref(), &sid, a["title"].as_str().unwrap_or(""), &task, None, cx) {
                     Err(e) => reply(Err(e)),
                     Ok(t) => {
@@ -104,18 +105,57 @@ impl Workspace {
                 }
                 let Some(item) = p.inbox.iter().find(|i| i.id == id).cloned() else { return reply(Err(format!("No Inbox item {id}"))) };
                 match op {
+                    "get" => reply(Ok(format!("{}\nstate {} · {}{}\nWhat was asked:\n{}\n\nReport:\n{}\n\nFiles: {}\nChecks Tern ran: {}", item.title, item.state, crate::ui::agents::ago(item.created), if item.failed { " · failed" } else { "" }, item.asked, item.summary, item.files.join(", "), if item.checks.is_empty() { "none (the project has no checks)".into() } else { item.checks.iter().map(|c| format!("{} {}\n{}", c.0, if c.1 { "passed" } else { "FAILED" }, c.2)).collect::<Vec<_>>().join("\n") }))),
                     "approve" => { self.inbox_state(id, "approved", cx); reply(Ok("Approved".into())) }
                     "dismiss" => { self.inbox_state(id, "dismissed", cx); reply(Ok("Dismissed".into())) }
                     "merge" => { let Some(sid) = item.sid.clone() else { return reply(Err("No session did this".into())) }; if self.sess(&sid).and_then(|s| s.wt.clone()).is_none() { return reply(Err("Its session has no worktree: the changes are in the project already".into())) } self.wt_merge(&sid, cx); self.inbox_state(id, "approved", cx); reply(Ok("Merged (see the flash in Tern for the result)".into())) }
-                    "send_back" => { let Some(sid) = item.sid.clone() else { return reply(Err("No session did this".into())) }; let c = a["comment"].as_str().unwrap_or(""); if c.trim().is_empty() { return reply(Err("Give the comment".into())) } self.send(format!("Feedback on your last work: {c}"), Some(sid), vec![], cx); self.inbox_state(id, "sent back", cx); reply(Ok("Sent back to the session".into())) }
+                    "send_back" => { if item.sid.is_none() { return reply(Err("No session did this".into())) } let c = a["comment"].as_str().unwrap_or(""); if c.trim().is_empty() { return reply(Err("Give the comment".into())) } self.inbox_send_back(id, c, cx); reply(Ok("Sent back as a new task: the session's report comes back (to the Inbox, and to its manager)".into())) }
                     "review" => { self.inbox_fresh_review(id, cx); reply(Ok("A fresh Claude is reviewing it; its verdict comes to the Inbox".into())) }
-                    _ => reply(Err("op: list, approve, dismiss, send_back, merge, review".into())),
+                    _ => reply(Err("op: list, get, approve, dismiss, send_back, merge, review".into())),
                 }
+            }
+            "tern_session_peek" => {
+                let who = a["session"].as_str().unwrap_or("");
+                let Some(sid) = self.team_find(&pid, who) else { return reply(Err(format!("No session \"{who}\" in this project"))) };
+                let s = self.sess(&sid).cloned().unwrap();
+                let n = a["messages"].as_u64().unwrap_or(6).clamp(1, 30) as usize;
+                let last: Vec<String> = s.convo.msgs.iter().rev().filter_map(|m| match m { crate::core::claude::Msg::User { text, .. } => Some(format!("[to it] {}", text.chars().take(600).collect::<String>())), crate::core::claude::Msg::Text { text, .. } => Some(format!("[it] {}", text.chars().take(1200).collect::<String>())), crate::core::claude::Msg::Tool(t) => Some(format!("[tool] {} {}", t.name, t.summary)), _ => None }).take(n).collect::<Vec<_>>().into_iter().rev().collect();
+                let todos = s.convo.todos.as_ref().map(|v| v.iter().map(|x| format!("{} {}", match x.status.as_str() { "completed" => "✓", "in_progress" => "▶", _ => "·" }, x.content)).collect::<Vec<_>>().join("\n")).unwrap_or_default();
+                reply(Ok(format!("{} · {:?}{}\n{}{}\n\nLast messages:\n{}", s.title, s.convo.status, crate::ui::agents::activity(&s).map(|x| format!(" · now: {x}")).unwrap_or_default(), if todos.is_empty() { String::new() } else { format!("Its todo list:\n{todos}\n") }, format!("cost ${:.2}", s.convo.cost), last.join("\n"))))
+            }
+            "tern_session_close" => {
+                let who = a["session"].as_str().unwrap_or("");
+                let Some(sid) = self.team_find(&pid, who) else { return reply(Err(format!("No session \"{who}\" in this project"))) };
+                if me.as_deref() == Some(sid.as_str()) { return reply(Err("A session cannot close itself".into())) }
+                let wt = self.sess(&sid).and_then(|s| s.wt.clone());
+                if let Some(w) = wt.filter(|w| !w.merged) { if a["remove_worktree"].as_bool() == Some(true) { let _ = crate::core::files::agents::wt_remove(p.root.clone(), w.path, w.branch); } else { return reply(Err(format!("It has its own worktree with work not merged (branch {}): merge it (tern_inbox op merge) or pass remove_worktree true to throw it away", w.branch))) } }
+                for t in self.saved.projects.iter_mut().filter(|q| q.id == pid).flat_map(|q| q.team.iter_mut()) { if t.to == sid && (t.status == "sent" || t.status == "working") { t.status = "cancelled".into(); } }
+                self.close_session(&sid, cx); self.persist();
+                reply(Ok("Closed".into()))
+            }
+            "tern_task_cancel" => {
+                let id = a["task"].as_str().unwrap_or("");
+                let Some(t) = p.team.iter().find(|t| t.id == id).cloned() else { return reply(Err(format!("No task {id}"))) };
+                if t.status != "sent" && t.status != "working" { return reply(Err(format!("Task {id} is {} already", t.status))) }
+                if t.status == "working" { self.stop(&t.to, cx); }
+                if let Some(x) = self.saved.projects.iter_mut().find(|q| q.id == pid).and_then(|q| q.team.iter_mut().find(|x| x.id == id)) { x.status = "cancelled".into(); }
+                self.persist(); cx.notify();
+                reply(Ok(format!("Cancelled task {id}{}", if t.status == "working" { " (its session was stopped)" } else { "" })))
+            }
+            "tern_approve_plan" => {
+                let who = a["session"].as_str().unwrap_or("");
+                let Some(sid) = self.team_find(&pid, who) else { return reply(Err(format!("No session \"{who}\" in this project"))) };
+                let plan = self.sess(&sid).and_then(|s| s.convo.msgs.iter().rev().find_map(|m| if let crate::core::claude::Msg::Plan { id, state: crate::core::claude::PlanState::Pending, .. } = m { Some(id.clone()) } else { None }));
+                let Some(plan) = plan else { return reply(Err("That session has no plan waiting (a worker in plan mode shows one; with plan_first it sends its plan as its report instead)".into())) };
+                let ok = a["approve"].as_bool().unwrap_or(true);
+                let fb = a["feedback"].as_str().map(str::to_string).filter(|f| !f.is_empty());
+                self.answer_card(&sid, &plan, Some(if ok { "allowAlways" } else { "deny" }), fb, None, cx);
+                reply(Ok(if ok { "Approved: it goes on (edits allowed)".into() } else { "Sent back with your feedback: it plans again".into() }))
             }
             "tern_project_checks" => {
                 let list: Vec<String> = a["checks"].as_array().map(|v| v.iter().filter_map(|x| x.as_str()).map(str::to_string).filter(|x| !x.trim().is_empty()).collect()).unwrap_or_default();
                 if let Some(q) = self.saved.projects.iter_mut().find(|q| q.id == pid) { q.checks = list.clone(); }
-                self.agents.checks = None; self.persist(); cx.notify();
+                self.persist(); cx.notify();
                 reply(Ok(if list.is_empty() { "No checks: Tern runs none.".into() } else { format!("Tern now runs on finished work: {}", list.join("; ")) }))
             }
             _ => reply(Err(format!("Unknown tool {tool}"))),
@@ -142,13 +182,28 @@ impl Workspace {
                 self.agents.page = crate::ui::agents::Page::Automation(id.clone()); self.center = crate::ui::shell::Center::Agents;
                 Ok(format!("{} automation {} (id {}): {} → {}. It is {}. The user sees it in Agents (rail) with each run live.", if existing.is_some() { "Changed" } else { "Made" }, auto.name, id, auto.trigger.summary(), auto.steps.iter().map(|s| s.label()).collect::<Vec<_>>().join(" → "), if auto.enabled { "on" } else { "off: enable it with op enable when the user agrees" }))
             }
-            "run" => {
+            "run" | "test" => {
                 let id = find(self, a["id"].as_str().unwrap_or("")).ok_or("No such automation")?;
                 let it = &a["item"];
                 let item = Item { id: format!("manual-{}", au::now()), title: it["title"].as_str().unwrap_or("Run now").into(), text: it["text"].as_str().unwrap_or("").into(), url: it["url"].as_str().unwrap_or("").into() };
-                let rid = self.auto_start(&id, item, cx).ok_or("Could not start it")?;
+                let rid = self.auto_start(&id, item, op == "test", cx).ok_or("Could not start it")?;
                 self.agents.page = crate::ui::agents::Page::Automation(id.clone()); self.agents.sel_run = Some(rid.clone()); self.center = crate::ui::shell::Center::Agents;
                 Ok(format!("Started run {rid}: the user watches it in Agents. tern_agents shows how it goes."))
+            }
+            "get" => {
+                let id = find(self, a["id"].as_str().unwrap_or("")).ok_or("No such automation")?;
+                let x = self.saved.automations.iter().find(|x| x.id == id).cloned().unwrap();
+                let mut s = serde_json::to_string_pretty(&serde_json::json!({"id": x.id, "name": x.name, "enabled": x.enabled, "project": x.project, "describe": x.describe, "trigger": x.trigger, "steps": x.steps, "skip_existing": x.skip_existing})).unwrap_or_default();
+                s.push_str(&format!("\nLast check: {} · found/new: {:?} · error: {} · Claude calls cost ${:.3}\nRuns (newest first):\n", if x.last_check == 0 { "never".into() } else { crate::ui::agents::ago(x.last_check) }, x.last_found, x.last_error.clone().unwrap_or("none".into()), x.cost));
+                for r in x.runs.iter().take(10) { s.push_str(&format!("- run {} · {}{} · {} · item: {} · steps: {}\n  log: {}\n{}", r.id, r.status, if r.dry { " (test)" } else { "" }, crate::ui::agents::ago(r.started), r.item.title, r.steps.join(","), r.log.join(" | ").chars().take(1500).collect::<String>(), r.report.as_ref().map(|t| format!("  report: {}\n", t.chars().take(1500).collect::<String>())).unwrap_or_default())); }
+                Ok(s)
+            }
+            "answer" => {
+                let id = find(self, a["id"].as_str().unwrap_or("")).ok_or("No such automation")?;
+                let rid = a["run"].as_str().map(str::to_string).or_else(|| self.saved.automations.iter().find(|x| x.id == id).and_then(|x| x.runs.iter().find(|r| r.status == "waiting").map(|r| r.id.clone()))).ok_or("No run waiting for an answer")?;
+                let go = a["go"].as_bool().unwrap_or(true);
+                self.auto_answer(&id, &rid, go, cx);
+                Ok(if go { "It goes on".into() } else { "Stopped".into() })
             }
             "enable" | "disable" => {
                 let id = find(self, a["id"].as_str().unwrap_or("")).ok_or("No such automation")?;
@@ -163,7 +218,7 @@ impl Workspace {
                 for r in &runs { self.auto_stop(&id, r, cx); }
                 Ok(format!("Stopped {} run(s)", runs.len()))
             }
-            _ => Err("op: save, run, enable, disable, delete, stop".into()),
+            _ => Err("op: save, get, test, run, answer, enable, disable, delete, stop".into()),
         }
     }
 }

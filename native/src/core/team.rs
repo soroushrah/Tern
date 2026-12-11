@@ -41,6 +41,8 @@ pub struct InboxItem {
     pub state: String,
     pub created: u64,
     #[serde(default)] pub failed: bool,
+    /// what was asked (the task's brief), to compare with what was done
+    #[serde(default, skip_serializing_if = "String::is_empty")] pub asked: String,
 }
 
 pub fn now() -> u64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0) }

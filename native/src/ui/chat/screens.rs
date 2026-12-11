@@ -22,7 +22,7 @@ pub fn cli_own(s: &str) -> bool { ["mcp", "status", "side", "workspace", "ultra"
 fn via_claude(_s: &str) -> bool { false }
 
 fn title(s: &str) -> &'static str {
-    match s { "config" => "Claude settings", "permissions" => "Permissions", "hooks" => "Hooks", "doctor" => "Health check", "account" => "Account", "style" => "Output style", "theme" => "Appearance", "side" => "Side question", "workspace" => "Changes", "ultra" => "Ultrareview", "remote" => "Remote Control", "chrome" => "Claude in Chrome", "mcp" => "MCP servers", "agents" => "Agents", "skills" => "Skills", "plugins" => "Plugins", "usage" => "Usage", "context" => "Context", "cost" => "Cost", "status" => "Status", "memory" => "Memory", "help" => "Commands",
+    match s { "config" => "Claude settings", "permissions" => "Permissions", "hooks" => "Hooks", "doctor" => "Health check", "account" => "Account", "style" => "Output style", "theme" => "Appearance", "side" => "Side question", "workspace" => "Changes", "ultra" => "Ultrareview", "remote" => "Remote Control", "chrome" => "Claude in Chrome", "mcp" => "MCP servers", "agents" => "Sub-agents", "skills" => "Skills", "plugins" => "Plugins", "usage" => "Usage", "context" => "Context", "cost" => "Cost", "status" => "Status", "memory" => "Memory", "help" => "Commands",
         "rewind" => "Rewind", "ide" => "IDE", "resume" => "Resume a conversation", "rename" => "Rename session", "folder" => "Working folder", "task" => "Background task", "adddir" => "Extra folders",
         "fast" => "Fast mode", "advisor" => "Advisor", "autocompact" => "Auto-compact", "listagents" => "Agents", "skilldoctor" => "Skills and context",
         "goal" => "Goal", "insights" => "Insights", "recap" => "Recap", _ => "Claude" }

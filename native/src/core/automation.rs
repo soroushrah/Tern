@@ -21,13 +21,24 @@ pub struct Automation {
     #[serde(default)] pub seen: Vec<String>,
     #[serde(default)] pub last_check: u64,
     #[serde(default)] pub runs: Vec<Run>,
+    /// a watcher's first check only notes what is there already (no runs for old items); false: it works on them too
+    #[serde(default = "yes")] pub skip_existing: bool,
+    #[serde(default)] pub primed: bool,
+    /// the last check: items found, new ones, its error
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub last_found: Option<(u32, u32)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub last_error: Option<String>,
+    /// what its Claude calls cost (checks, Decide, Act; sessions count in their own cost)
+    #[serde(default)] pub cost: f64,
 }
+fn yes() -> bool { true }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Trigger {
     /// every N minutes, or every day at HH:MM (this Mac's time)
-    Schedule { #[serde(default)] every_min: u32, #[serde(default, skip_serializing_if = "Option::is_none")] at: Option<String> },
+    Schedule { #[serde(default)] every_min: u32, #[serde(default, skip_serializing_if = "Option::is_none")] at: Option<String>,
+        /// only these days ("mon" … "sun"); empty: every day
+        #[serde(default, skip_serializing_if = "Vec::is_empty")] days: Vec<String> },
     /// an app checked every N minutes by a small Claude call with the user's connectors (ClickUp, Teams, Slack, Jira…):
     /// `prompt` says what to look for; new items start runs
     Watch { prompt: String, #[serde(default = "five")] every_min: u32, #[serde(default, skip_serializing_if = "Option::is_none")] model: Option<String> },
@@ -83,7 +94,8 @@ impl Step {
 impl Trigger {
     pub fn summary(&self) -> String {
         match self {
-            Trigger::Schedule { every_min, at } => match at { Some(a) => format!("Every day at {a}"), None => format!("Every {} min", (*every_min).max(1)) },
+            Trigger::Schedule { every_min, at, days } => { let d = if days.is_empty() { "Every day".to_string() } else { format!("On {}", days.iter().map(|x| { let mut c = x.chars(); c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default() }).collect::<Vec<_>>().join(", ")) };
+                match at { Some(a) => format!("{d} at {a}"), None => format!("Every {} min{}", (*every_min).max(1), if days.is_empty() { String::new() } else { format!(" ({})", d.to_lowercase()) }) } }
             Trigger::Watch { prompt, every_min, .. } => format!("Every {} min: {}", (*every_min).max(1), prompt.chars().take(120).collect::<String>()),
             Trigger::Webhook { token } => format!("Webhook …/hook/{token}"), Trigger::Files { pattern } => format!("Files change: {pattern}"),
             Trigger::SessionDone { session } => format!("When {} finishes", if session.is_empty() { "a session".into() } else { format!("\"{session}\"") }), Trigger::Manual => "Run now only".into(),
@@ -110,21 +122,29 @@ pub struct Run {
     #[serde(default, skip_serializing_if = "Option::is_none")] pub report: Option<String>,
     /// the step being run
     #[serde(default)] pub at: usize,
+    /// a test run: deciding is real, nothing is sent, started or changed (each step says what it would have done)
+    #[serde(default)] pub dry: bool,
+    #[serde(default)] pub cost: f64,
+    /// when the step that waits began (for its time limit)
+    #[serde(default)] pub wait_since: u64,
 }
 
 pub fn now() -> u64 { super::team::now() }
 
 /// Is the trigger due now (a schedule or a watch)? `last` is the last check, ms.
-pub fn due(t: &Trigger, last: u64, now_ms: u64, local_hm: (u32, u32), local_day_start_ms: u64) -> bool {
+pub fn due(t: &Trigger, last: u64, now_ms: u64, local_hm: (u32, u32), local_day_start_ms: u64) -> bool { due_on(t, last, now_ms, local_hm, local_day_start_ms, "") }
+/// The same, on a weekday ("mon" … "sun"; empty: any day).
+pub fn due_on(t: &Trigger, last: u64, now_ms: u64, local_hm: (u32, u32), local_day_start_ms: u64, weekday: &str) -> bool {
+    if let Trigger::Schedule { days, .. } = t { if !days.is_empty() && !weekday.is_empty() && !days.iter().any(|d| d.to_lowercase().starts_with(&weekday[..3.min(weekday.len())])) { return false } }
     match t {
-        Trigger::Schedule { every_min, at: Some(at) } => {
+        Trigger::Schedule { every_min, at: Some(at), .. } => {
             let _ = every_min;
             let (h, m) = at.split_once(':').map(|(h, m)| (h.trim().parse::<u32>().unwrap_or(9), m.trim().parse::<u32>().unwrap_or(0))).unwrap_or((9, 0));
             let passed = local_hm >= (h, m);
             let target = local_day_start_ms + (h as u64 * 3600 + m as u64 * 60) * 1000;
             passed && last < target
         }
-        Trigger::Schedule { every_min, at: None } | Trigger::Watch { every_min, .. } => now_ms.saturating_sub(last) >= (*every_min).max(1) as u64 * 60_000,
+        Trigger::Schedule { every_min, at: None, .. } | Trigger::Watch { every_min, .. } => now_ms.saturating_sub(last) >= (*every_min).max(1) as u64 * 60_000,
         _ => false,
     }
 }
@@ -162,17 +182,31 @@ pub fn filter_yes(answer: &str) -> bool { answer.trim_start().to_uppercase().sta
 
 /// A one-off Claude call (a watch check, a Decide or Act step): `claude -p` in the folder, the user's connectors and
 /// settings, the model given (default Haiku: quick and cheap). Returns its answer text.
-pub fn claude_once(prompt: &str, model: Option<&str>, cwd: &str) -> Result<String, String> {
-    if let Ok(fake) = std::env::var("TERN_AUTOMATION_FAKE") { return Ok(fake) }
+pub fn claude_once(prompt: &str, model: Option<&str>, cwd: &str) -> Result<String, String> { claude_call(prompt, model, cwd, 600).map(|x| x.0) }
+/// The same with a time limit (seconds), and what it cost (dollars, as Claude Code reports it).
+pub fn claude_call(prompt: &str, model: Option<&str>, cwd: &str, limit_s: u64) -> Result<(String, f64), String> {
+    if let Ok(fake) = std::env::var("TERN_AUTOMATION_FAKE") { return Ok((fake, 0.001)) }
     if std::env::var("TERN_NO_ENGINE").is_ok() { return Err("Claude is off (UI test)".into()) }
+    use std::io::Read;
     let bin = crate::backend::claude_bin();
     let path = format!("{}:/opt/homebrew/bin:/usr/local/bin", std::env::var("PATH").unwrap_or_default());
     let dir = if cwd.is_empty() || crate::core::remote::is_remote(cwd) || !std::path::Path::new(cwd).is_dir() { std::env::var("HOME").unwrap_or("/".into()) } else { cwd.to_string() };
-    let out = std::process::Command::new(bin).args(["-p", prompt, "--output-format", "json", "--model", model.unwrap_or("haiku"), "--dangerously-skip-permissions"])
-        .current_dir(dir).env("PATH", path).stdin(std::process::Stdio::null()).output().map_err(|e| format!("Could not start claude: {e}"))?;
-    let v: Value = serde_json::from_slice(&out.stdout).map_err(|_| { let e = String::from_utf8_lossy(&out.stderr).trim().chars().take(300).collect::<String>(); if e.is_empty() { "Claude gave no answer".to_string() } else { e } })?;
+    let mut child = std::process::Command::new(bin).args(["-p", prompt, "--output-format", "json", "--model", model.unwrap_or("haiku"), "--dangerously-skip-permissions"])
+        .current_dir(dir).env("PATH", path).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().map_err(|e| format!("Could not start claude: {e}"))?;
+    let (mut so, mut se) = (child.stdout.take().unwrap(), child.stderr.take().unwrap());
+    let out_t = std::thread::spawn(move || { let mut b = vec![]; let _ = so.read_to_end(&mut b); b });
+    let err_t = std::thread::spawn(move || { let mut b = vec![]; let _ = se.read_to_end(&mut b); b });
+    let t0 = std::time::Instant::now();
+    loop {
+        if let Ok(Some(_)) = child.try_wait() { break }
+        if t0.elapsed().as_secs() >= limit_s.max(10) { let _ = child.kill(); let _ = child.wait(); return Err(format!("Claude took longer than {} min: stopped", limit_s.max(10) / 60)) }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    let out = out_t.join().unwrap_or_default(); let err = err_t.join().unwrap_or_default();
+    let v: Value = serde_json::from_slice(&out).map_err(|_| { let e = String::from_utf8_lossy(&err).trim().chars().take(300).collect::<String>(); if e.is_empty() { "Claude gave no answer".to_string() } else { e } })?;
+    let cost = v["total_cost_usd"].as_f64().unwrap_or(0.0);
     if v["is_error"].as_bool() == Some(true) { return Err(v["result"].as_str().unwrap_or("Claude stopped with an error").to_string()) }
-    Ok(v["result"].as_str().unwrap_or("").to_string())
+    Ok((v["result"].as_str().unwrap_or("").to_string(), cost))
 }
 
 /// The sentence → an automation: Claude writes it in Tern's format (checked before it is shown to the user).
@@ -190,7 +224,7 @@ Answer ONLY with one JSON object, no other words:
    {{"kind":"webhook","token":"a-short-word"}} | {{"kind":"files","pattern":"glob"}} | {{"kind":"session_done","session":"session title"}} | {{"kind":"manual"}},
  "steps": a list of
    {{"kind":"filter","prompt":"plain-words rule: go on only if ..."}} |
-   {{"kind":"session","title":"...","model":"opus|sonnet|haiku" or null,"effort":"low|medium|high|xhigh" or null,"mode":"default|acceptEdits|plan|bypassPermissions" or null,"worktree":true|false,"reuse":true|false}} |
+   {{"kind":"session","title":"...","model":"opus|sonnet|haiku" or null,"effort":"low|medium|high|xhigh" or null,"mode":"default|acceptEdits|plan|bypassPermissions" or null,"worktree":true|false,"reuse":true}} |
    {{"kind":"send","text":"the task, with {{{{item}}}} where the item goes"}} | {{"kind":"wait_report","minutes":0}} |
    {{"kind":"ask_me","text":"..."}} | {{"kind":"act","prompt":"what to do in which app, e.g. With ClickUp, comment {{{{report}}}} on card {{{{item.url}}}}"}} |
    {{"kind":"notify","text":"..."}} | {{"kind":"run_task","task":"task title"}}
@@ -301,9 +335,9 @@ mod tests {
     #[test]
     fn schedules_are_due_when_their_time_comes() {
         let day = 1_000_000_000_000u64; let now_ms = day + 10 * 3_600_000;
-        assert!(due(&Trigger::Schedule { every_min: 0, at: Some("09:00".into()) }, 0, now_ms, (10, 0), day));
-        assert!(!due(&Trigger::Schedule { every_min: 0, at: Some("09:00".into()) }, day + 9 * 3_600_000 + 1, now_ms, (10, 0), day), "ran today already");
-        assert!(!due(&Trigger::Schedule { every_min: 0, at: Some("18:00".into()) }, 0, now_ms, (10, 0), day), "not yet");
+        assert!(due(&Trigger::Schedule { every_min: 0, at: Some("09:00".into()), days: vec![] }, 0, now_ms, (10, 0), day));
+        assert!(!due(&Trigger::Schedule { every_min: 0, at: Some("09:00".into()), days: vec![] }, day + 9 * 3_600_000 + 1, now_ms, (10, 0), day), "ran today already");
+        assert!(!due(&Trigger::Schedule { every_min: 0, at: Some("18:00".into()), days: vec![] }, 0, now_ms, (10, 0), day), "not yet");
         assert!(due(&Trigger::Watch { prompt: "x".into(), every_min: 5, model: None }, now_ms - 6 * 60_000, now_ms, (10, 0), day));
         assert!(!due(&Trigger::Watch { prompt: "x".into(), every_min: 5, model: None }, now_ms - 60_000, now_ms, (10, 0), day));
     }
