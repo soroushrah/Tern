@@ -328,7 +328,8 @@ impl Workspace {
     // ---------------------------------------------------------------- talking to Claude
     pub fn send(&mut self, text: String, sid: Option<String>, images: Vec<String>, cx: &mut Context<Self>) {
         if text.trim().is_empty() && images.is_empty() { return }
-        if let Some(s) = &sid { self.chat.user_stopped.remove(s); } else if let Some(s) = self.project().and_then(|p| p.active_session.clone()) { self.chat.user_stopped.remove(&s); }
+        let terns_own = text.starts_with(crate::core::team::REPORT_MARK) || text.starts_with(crate::core::team::TASK_MARK) || text.starts_with("📋 Plan from");
+        if !terns_own { if let Some(s) = &sid { self.chat.user_stopped.remove(s); } else if let Some(s) = self.project().and_then(|p| p.active_session.clone()) { self.chat.user_stopped.remove(&s); } }
         let sid = match sid.or_else(|| self.project().and_then(|p| p.active_session.clone())) { Some(s) => s, None => self.new_session(cx) };
         let Some(s) = self.sess(&sid) else { return };
         let busy = is_busy(s); let cli = s.engine.as_deref() == Some("cli");

@@ -72,7 +72,9 @@ impl Workspace {
                                 match r { Ok(Some(t)) => { crate::core::db::mcp::web_reply(n, Ok(t)); return } Err(_) => return, _ => {} }
                                 if start.elapsed().as_secs() >= wait { let (p3, t3) = (pid2.clone(), tid.clone()); let _ = w.update(cx, move |w, _| { if let Some(q) = w.saved.projects.iter_mut().find(|q| q.id == p3) {
                                     // the report is no longer waited for here: it goes to the caller as a message (also one held for the checks)
-                                    let chain: Vec<(String, String)> = q.team.iter().filter(|x| x.id == t3 || x.waiter).map(|x| (x.id.clone(), x.from.clone())).collect();
+                                    let mut ids = vec![t3.clone()];
+                                    while let Some(next) = q.team.iter().find(|x| x.parent.as_deref() == ids.last().map(|s| s.as_str()) && x.fix_round > 0) { ids.push(next.id.clone()); }
+                                    let chain: Vec<(String, String)> = q.team.iter().filter(|x| ids.contains(&x.id)).map(|x| (x.id.clone(), x.from.clone())).collect();
                                     for x in q.team.iter_mut().filter(|x| chain.iter().any(|c| c.0 == x.id)) { x.waiter = false; }
                                     for i in q.inbox.iter_mut() { if let (Some(h), Some(t)) = (i.hold.as_mut(), i.task.as_ref()) { if h.0.is_empty() { if let Some(c) = chain.iter().find(|c| &c.0 == t) { h.0 = c.1.clone(); } } } }
                                 } }); crate::core::db::mcp::web_reply(n, Ok(format!("Still working on task {tid}; its report comes to you as a message when it finishes."))); return }

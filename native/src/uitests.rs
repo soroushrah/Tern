@@ -2814,6 +2814,8 @@ fn every_turn_end_finishes_its_task(cx: &mut TestAppContext) {
     cx.update(|cx| ws.update(cx, |w, cx| { if let Some(s) = w.sess_mut("s-w1") { s.convo.status = crate::core::session::Status::Done; } w.team_turn_end_ex("s-w1", false, true, cx); }));
     assert_eq!(cx.read(|cx| ws.read(cx).project().unwrap().team.iter().find(|t| t.id == t2.id).unwrap().status.clone()), "working", "a moment to steer it on");
     cx.update(|cx| ws.update(cx, |w, cx| { w.auto.reconciled = true; w.auto_tick(cx); w.auto_tick(cx); }));
+    assert_eq!(cx.read(|cx| ws.read(cx).project().unwrap().team.iter().find(|t| t.id == t2.id).unwrap().status.clone()), "working", "after the user's Stop there is longer to type a correction");
+    cx.update(|cx| ws.update(cx, |w, cx| { w.auto_tick(cx); w.auto_tick(cx); }));
     let p = cx.read(|cx| ws.read(cx).project().unwrap().clone());
     assert_eq!(p.team.iter().find(|t| t.id == t2.id).unwrap().status, "stopped");
     assert_eq!(p.team.iter().find(|t| t.id == t3.id).unwrap().status, "sent", "the user stopped this worker: Three waits");
@@ -2836,6 +2838,11 @@ fn every_turn_end_finishes_its_task(cx: &mut TestAppContext) {
     assert_eq!(p.team.iter().find(|t| t.id == t5.id).unwrap().status, "stopped", "the second ends it");
     assert_eq!(p.team.iter().find(|t| t.id == t6.id).unwrap().status, "working", "and its next task starts (it was not the user who stopped it)");
     finish_turn(cx, h, &ws, "s-w1", "Six done.");
+    // the user stops a worker; a report from Tern then wakes it: the stopped task stays stopped (not "done")
+    let t7 = cx.update(|cx| ws.update(cx, |w, cx| w.team_send(&pid, Some("s-mgr"), "s-w1", "Seven", "seventh", None, cx))).unwrap();
+    cx.update(|cx| ws.update(cx, |w, cx| { if let Some(s) = w.sess_mut("s-w1") { s.convo.status = crate::core::session::Status::Done; } w.team_turn_end_ex("s-w1", false, true, cx); w.send(format!("{}Helper · sub (task tx)\n\nDone.", crate::core::team::REPORT_MARK), Some("s-w1".into()), vec![], cx); }));
+    finish_turn(cx, h, &ws, "s-w1", "Noted the helper's report.");
+    assert_eq!(cx.read(|cx| ws.read(cx).project().unwrap().team.iter().find(|t| t.id == t7.id).unwrap().status.clone()), "stopped", "Tern's report is not the user's correction");
     // a check that hangs is stopped
     cx.update(|cx| ws.update(cx, |w, _| { if let Some(p) = w.saved.projects.iter_mut().find(|p| p.id == pid) { p.checks = vec!["sleep 60".into()]; p.checks_fix = 0; } }));
     let iid = cx.read(|cx| ws.read(cx).project().unwrap().inbox.iter().find(|i| i.task.as_deref() == Some(t1.id.as_str())).unwrap().id.clone());
