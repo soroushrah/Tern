@@ -196,7 +196,22 @@ pub fn summarize(name: &str, input: &Value, root: &str) -> Summary {
                 let sql = input["sql"].as_str().map(|s| s.split_whitespace().collect::<Vec<_>>().join(" ")).unwrap_or_default();
                 let what = match t { "db_connections" => "Database · connections".to_string(), "db_schema" => format!("Database · schema{}", [input["database"].as_str(), input["table"].as_str()].iter().flatten().map(|x| format!(" {x}")).collect::<String>()),
                     "db_query" => format!("Database · query: {sql}"), "db_explain" => format!("Database · explain: {sql}"), "db_execute" => format!("Database · change: {sql}"),
-                    "db_show" => format!("Database · show {}", input["table"].as_str().map(str::to_string).unwrap_or(sql)), x => format!("Database · {x}") };
+                    "db_show" => format!("Database · show {}", input["table"].as_str().map(str::to_string).unwrap_or(sql)), x => {
+                        // Tern's own tools say what they do, in Tern's words (not "Database")
+                        let s = |k: &str| input[k].as_str().unwrap_or("").chars().take(80).collect::<String>();
+                        match x {
+                            "tern_automation" => format!("Tern · automation {}{}", s("op"), { let n = input["automation"]["name"].as_str().map(str::to_string).unwrap_or(s("id")); if n.is_empty() { String::new() } else { format!(" {n}") } }),
+                            "tern_send" => format!("Tern · task to {}: {}", s("to"), if s("title").is_empty() { s("task") } else { s("title") }),
+                            "tern_inbox" => format!("Tern · Inbox {}{}", if s("op").is_empty() { "list".into() } else { s("op") }, if s("id").is_empty() { String::new() } else { format!(" {}", s("id")) }),
+                            "tern_help" => format!("Tern · manual{}", [s("topic"), s("search")].iter().filter(|v| !v.is_empty()).map(|v| format!(" {v}")).collect::<String>()),
+                            "tern_open" => format!("Tern · open {}", s("view")), "tern_project_checks" => "Tern · project checks".to_string(),
+                            "tern_new_session" => format!("Tern · new session {}", s("title")), "tern_session_update" | "tern_session_peek" | "tern_session_close" | "tern_answer" | "tern_approve_plan" => format!("Tern · {} {}", x.trim_start_matches("tern_").replace('_', " "), s("session")),
+                            x if x.starts_with("tern_") => format!("Tern · {}", x.trim_start_matches("tern_").replace('_', " ")),
+                            x if x.starts_with("docker_") => format!("Docker · {}", x.trim_start_matches("docker_").replace('_', " ")),
+                            x if x.starts_with("web_") => format!("Web · {}", x.trim_start_matches("web_").replace('_', " ")),
+                            x => format!("Database · {x}"),
+                        }
+                    } };
                 return plain(what.chars().take(160).collect());
             }
             if let Some(rest) = name.strip_prefix("mcp__") { let mut p = rest.split("__"); let srv = p.next().unwrap_or(""); return plain(format!("{srv} · {}", p.collect::<Vec<_>>().join("__"))); }
@@ -426,5 +441,19 @@ mod vcs_tests {
         let mut c = crate::core::session::Convo::default();
         for e in evs { crate::core::session::reduce(&mut c, e, 0); }
         assert!(matches!(c.msgs.last(), Some(Msg::Notice { text }) if text == "Opened pull request #7: https://github.com/acme/shop/pull/7"));
+    }
+}
+#[cfg(test)]
+mod label_tests {
+    use super::*;
+    /// Tern's own tools read as Tern's, not as the database's.
+    #[test]
+    fn terns_tools_are_labelled_by_what_they_do() {
+        let s = |n: &str, v: Value| summarize(&format!("mcp__tern-db__{n}"), &v, "/p").summary;
+        assert_eq!(s("tern_help", serde_json::json!({"topic": "agents"})), "Tern · manual agents");
+        assert_eq!(s("tern_automation", serde_json::json!({"op": "save", "automation": {"name": "Daily"}})), "Tern · automation save Daily");
+        assert_eq!(s("tern_send", serde_json::json!({"to": "Docs", "title": "Write it", "task": "long"})), "Tern · task to Docs: Write it");
+        assert!(s("docker_logs", serde_json::json!({})).starts_with("Docker · logs"));
+        assert!(s("db_query", serde_json::json!({"sql": "select 1"})).starts_with("Database · query"));
     }
 }
