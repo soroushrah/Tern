@@ -42,24 +42,32 @@ When a new bug is reported and fixed, add it here in the same change.
 17. **One user action never changes another's work.** A read by Claude must not commit the user's waiting changes
     (MariaDB read-only transaction, 0.2.3); one console's changes do not mix with another's (0.2.2).
 
+## Keyboard and native views
+
+18. **A native view never keeps the keyboard.** After clicking in a web page, a click anywhere on Tern (the address bar,
+    the SQL console, a search box) types there, and a hidden page never takes typing (SQL console could not be typed
+    in after using the web panel, 0.3.0).
+19. **The address bar follows the page**: links, forms, new tabs (target=_blank, window.open with or without an address),
+    single-page app navigation; query and hash kept (0.3.0).
+
 ## Remote projects
 
-18. **Works the same on a remote project**, or says clearly why not: files, terminals, Claude, language servers, build,
+20. **Works the same on a remote project**, or says clearly why not: files, terminals, Claude, language servers, build,
     project settings (SDKs), databases, and every new feature. The other Mac's config and network are used when the
     work runs there; the UI says which Mac (0.1.19 – 0.2.3).
-19. **Never hangs** waiting for the other Mac: time limits, and the UI keeps responding (install on the host hung Tern,
+21. **Never hangs** waiting for the other Mac: time limits, and the UI keeps responding (install on the host hung Tern,
     0.1.18).
-20. **Connecting with a password works**, and a refused Mac is not knocked on again by background work (0.1.18).
+22. **Connecting with a password works**, and a refused Mac is not knocked on again by background work (0.1.18).
 
 ## Claude and permissions
 
-21. **Ask or Auto.** Anything Claude can change offers Off / Ask / Auto, and Auto never applies on prod without a
+23. **Ask or Auto.** Anything Claude can change offers Off / Ask / Auto, and Auto never applies on prod without a
     Commit (Claude's database changes, 0.2.2).
-22. **Trust and permission prompts appear in the chat** (folder trust in stream mode, 0.1.18).
-23. **Live tests with real Claude** pass before any change to how Claude is started (live_stream tests).
+24. **Trust and permission prompts appear in the chat** (folder trust in stream mode, 0.1.18).
+25. **Live tests with real Claude** pass before any change to how Claude is started (live_stream tests).
 
 ## Sounds and background work
 
-24. **Background checks only run when their feature is on** (git sounds off → no watcher, 0.1.16), and they find nested
+26. **Background checks only run when their feature is on** (git sounds off → no watcher, 0.1.16), and they find nested
     repositories (0.1.18).
-25. **New shortcuts** show in Settings → Shortcuts and can be changed and reset (0.1.21).
+27. **New shortcuts** show in Settings → Shortcuts and can be changed and reset (0.1.21).

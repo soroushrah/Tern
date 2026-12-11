@@ -42,6 +42,8 @@ pub struct WebState {
     pub renaming: Option<(String, Entity<InputState>)>,
     pub drag: Option<String>,
     pub order: Vec<String>,
+    /// the address bar shows the page's address again (a new page, another tab), even if the box had the focus
+    pub url_force: bool,
 }
 pub struct WebTab { pub id: String, pub project: String, pub title: String, pub url: String, pub via_other: bool, pub loading: bool, /** reload when a file of the project is saved */ pub on_save: bool }
 pub struct BmDlg { pub editing: Option<String>, pub name: Entity<InputState>, pub url: Entity<InputState>, pub global: bool }
@@ -72,6 +74,22 @@ const HOOK: &str = r#"(function(){ if (window.__tern) return; window.__tern = 1;
   const e = console.error, w = console.warn; console.error = function(){ send('error', arguments); e.apply(console, arguments) }; console.warn = function(){ send('warn', arguments); w.apply(console, arguments) };
   window.addEventListener('error', ev => send('error', [ev.message + ' (' + (ev.filename||'') + ':' + (ev.lineno||0) + ')']));
   window.addEventListener('unhandledrejection', ev => send('error', ['Unhandled promise rejection: ' + (ev.reason && (ev.reason.stack || ev.reason.message) || ev.reason)]));
+  // window.open: a Tern tab (the address made absolute, query and hash kept). With no address yet, a stand-in window
+  // whose location, once set, opens the tab ("const w = window.open(); w.location.href = …").
+  const tab = u => { try { const a = new URL(String(u), location.href).href; if (a && a !== 'about:blank') window.ipc.postMessage(JSON.stringify({k: 'open', m: a})) } catch(e) {} };
+  window.open = function(u) {
+    let opened = false; const go = v => { if (!opened && v && String(v) !== 'about:blank') { opened = true; tab(v) } };
+    const loc = { assign: go, replace: go, reload() {}, toString() { return String(u || 'about:blank') } };
+    Object.defineProperty(loc, 'href', { get() { return String(u || 'about:blank') }, set: go });
+    const w = { closed: false, opener: window, close() { this.closed = true }, focus() {}, blur() {}, postMessage() {}, document: { write() {}, writeln() {}, open() {}, close() {} } };
+    Object.defineProperty(w, 'location', { get() { return loc }, set: go });
+    go(u);
+    return w;
+  };
+  // single-page apps change the address without loading a page: the address bar follows them too
+  const nav = () => { try { window.ipc.postMessage(JSON.stringify({k: 'nav', m: location.href})) } catch(e) {} };
+  for (const f of ['pushState', 'replaceState']) { const o = history[f]; history[f] = function() { const r = o.apply(this, arguments); nav(); return r } }
+  window.addEventListener('popstate', nav); window.addEventListener('hashchange', nav);
 })();"#;
 
 impl Workspace {
@@ -101,6 +119,27 @@ impl Workspace {
         cx.notify();
         id
     }
+    /// A page asked for a new tab (a link with target=_blank, window.open): opened beside it, loaded the same way (through
+    /// the other Mac when it was), the address bar showing it as it is.
+    fn web_open_from(&mut self, from: &str, url: &str, cx: &mut Context<Self>) {
+        let via = self.web.tabs.iter().find(|t| t.id == from).map(|t| t.via_other);
+        let url = shown_url(url);
+        if url.is_empty() || url == "about:blank" { return }
+        let id = self.web_open(&url, cx);
+        if let (Some(v), Some(t)) = (via, self.web.tabs.iter_mut().find(|t| t.id == id)) { t.via_other = v; }
+        self.web.url_force = true;
+    }
+    /// A click on Tern itself: the keyboard comes back from the page (a native page keeps it after you click in it, so
+    /// the address bar and every other box of Tern would otherwise not get your typing).
+    pub fn web_take_keyboard(&self) {
+        use wry::WebViewExtMacOS;
+        let views = self.web.views.borrow();
+        let Some(v) = views.values().next() else { return };
+        let wk = v.webview();
+        let (Some(win), Some(host)) = (wk.window(), unsafe { wk.superview() }) else { return };
+        let same = win.firstResponder().is_some_and(|fr| objc2::rc::Retained::as_ptr(&fr) as *const objc2::runtime::AnyObject == objc2::rc::Retained::as_ptr(&host) as *const objc2::runtime::AnyObject);
+        if !same { win.makeFirstResponder(Some(&host)); }
+    }
     /// A port of a Docker container: this Mac's localhost, or (the other Mac's) through it.
     pub fn web_open_for_place(&mut self, place: &str, url: &str, _window: &mut Window, cx: &mut Context<Self>) {
         let id = self.web_open(url, cx);
@@ -120,6 +159,8 @@ impl Workspace {
             || self.remote.menu || self.remote.ask.is_some() || self.db.picker.is_some() || self.db.menu.is_some() || self.chat.sess_menu.is_some() || self.ask_pop.is_some()  || self.upd.card;
         let show = (self.center == crate::ui::shell::Center::Web && !self.web.hide_tabs && !over).then(|| self.web_shown()).flatten();
         if show != self.web.shown {
+            // a page going out of sight gives the keyboard back first (a hidden page would keep your typing)
+            if self.web.shown.is_some() { self.web_take_keyboard(); }
             for (id, v) in self.web.views.borrow().iter() { let _ = v.set_visible(Some(id) == show.as_ref()); }
             self.web.shown = show.clone();
         }
@@ -143,7 +184,7 @@ impl Workspace {
             .with_on_page_load_handler(move |ev, url| crate::core::remote::emit_db(format!("web\u{1}load\u{1}{tid2}"), Ok(json!({"url": url, "done": matches!(ev, wry::PageLoadEvent::Finished)}))))
             .with_ipc_handler({ let t3 = id.to_string(); move |req: wry::http::Request<String>| crate::core::remote::emit_db(format!("web\u{1}console\u{1}{t3}"), Ok(serde_json::from_str(req.body()).unwrap_or(Value::Null))) })
             // a link that opens a new window opens a new tab here
-            .with_new_window_req_handler(|url, _| { crate::core::remote::emit_db("web\u{1}newtab".into(), Ok(json!(url))); wry::NewWindowResponse::Deny });
+            .with_new_window_req_handler({ let t4 = id.to_string(); move |url, _| { crate::core::remote::emit_db(format!("web\u{1}newtab\u{1}{t4}"), Ok(json!(url))); wry::NewWindowResponse::Deny } });
         // developer check: every page through a given proxy (TERN_WEB_PROXY_TEST=port)
         let port = std::env::var("TERN_WEB_PROXY_TEST").ok().and_then(|p| p.parse().ok()).or(port);
         // WebKit loads plain http through an HTTP proxy (not through SOCKS)
@@ -159,10 +200,14 @@ impl Workspace {
         let v = r.unwrap_or(Value::Null);
         match parts {
             ["title", id] => { if let Some(t) = self.web.tabs.iter_mut().find(|t| t.id == *id) { if let Some(s) = v.as_str().filter(|s| !s.trim().is_empty()) { t.title = s.chars().take(80).collect(); } } }
-            ["load", id] => { if let Some(t) = self.web.tabs.iter_mut().find(|t| t.id == *id) { if let Some(u) = v["url"].as_str() { t.url = shown_url(u); } t.loading = !v["done"].as_bool().unwrap_or(false); }
-                if self.web.urlbox_for.as_deref() == Some(*id) { self.web.urlbox_for = None; } }
+            ["load", id] => { let mut moved = false;
+                if let Some(t) = self.web.tabs.iter_mut().find(|t| t.id == *id) { if let Some(u) = v["url"].as_str() { let u = shown_url(u); moved = u != t.url; t.url = u; } t.loading = !v["done"].as_bool().unwrap_or(false); }
+                // the page went somewhere (a link, a form, a redirect): the address bar follows
+                if self.web.urlbox_for.as_deref() == Some(*id) { self.web.urlbox_for = None; if moved { self.web.url_force = true; } } }
+            ["console", id] if v["k"] == "nav" => { if let (Some(u), Some(t)) = (v["m"].as_str(), self.web.tabs.iter_mut().find(|t| t.id == *id)) { let u = shown_url(u); if u != t.url { t.url = u; if self.web.urlbox_for.as_deref() == Some(*id) { self.web.url_force = true; } } } }
+            ["console", id] if v["k"] == "open" => { if let Some(u) = v["m"].as_str() { let u = u.to_string(); self.web_open_from(id, &u, cx); } }
             ["console", id] => { if let (Some(k), Some(m)) = (v["k"].as_str(), v["m"].as_str()) { let l = self.web.console.entry(id.to_string()).or_default(); l.push(format!("{k}: {m}")); if l.len() > 200 { l.remove(0); } } }
-            ["newtab"] => { if let Some(u) = v.as_str() { let u = u.to_string(); self.web_open(&u, cx); } }
+            ["newtab", id] => { if let Some(u) = v.as_str() { let u = u.to_string(); self.web_open_from(id, &u, cx); } }
             ["req", n] => { if let Ok(n) = n.parse() { self.web_request(n, v, cx); } }
             _ => {}
         }
@@ -180,6 +225,8 @@ impl Workspace {
         let via = self.web.made.get(id).copied().flatten().is_some();
         if let Some(t) = self.web.tabs.iter_mut().find(|t| t.id == id) { t.url = url.clone(); t.loading = true; }
         if let Some(v) = self.web.views.borrow().get(id) { let _ = v.load_url(&if via { via_url(&url) } else { url.clone() }); }
+        // the bar shows the full address (http://… added)
+        self.web.url_force = true;
         cx.notify();
     }
     /// Open in Chrome (in a remote project through the other Mac: a separate Chrome profile that uses Tern's proxy, so
@@ -308,7 +355,7 @@ impl Workspace {
         let (url, loading, via) = tab.unwrap_or_default();
         if self.web.urlbox.is_none() { self.web.urlbox = Some(cx.new(|cx| InputState::new(window, cx).placeholder("Address"))); }
         let ub = self.web.urlbox.clone().unwrap();
-        if self.web.urlbox_for.as_deref() != Some(id.as_str()) && !gpui_kit::Focusable::focus_handle(ub.read(cx), cx).is_focused(window) { ub.update(cx, |s, cx| s.set_value(url.clone(), window, cx)); self.web.urlbox_for = Some(id.clone()); }
+        if self.web.url_force || (self.web.urlbox_for.as_deref() != Some(id.as_str()) && !gpui_kit::Focusable::focus_handle(ub.read(cx), cx).is_focused(window)) { ub.update(cx, |s, cx| s.set_value(url.clone(), window, cx)); self.web.urlbox_for = Some(id.clone()); self.web.url_force = false; }
         let ib = |idn: &str, ic: &str| div().id(SharedString::from(idn.to_string())).relative().child(probe(idn.to_string())).flex_none().cursor_pointer().size(px(28.)).flex().items_center().justify_center().rounded(px(7.)).hover(|s| s.bg(t.hover)).child(icon(ic, 14., t.mu));
         let (i1, i2, i3, i4, i5, i6, i7) = (id.clone(), id.clone(), id.clone(), id.clone(), id.clone(), id.clone(), id.clone());
         let mac_name = self.web_mac().map(|m| match self.remote.states.get(&m) { Some(crate::core::remote::client::LinkState::Online { host, .. }) => host.clone(), _ => crate::core::remote::short(&m) });
@@ -321,7 +368,7 @@ impl Workspace {
                     .when(on, |d| d.bg(t.island2).text_color(t.tx)).when(!on, |d| d.text_color(t.mu).hover(|s| s.bg(t.hover)))
                     .child(if x.loading { spin(11., t.mu).into_any_element() } else { icon("web", 11., t.mu).into_any_element() }).child(div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(x.title.clone()))
                     .child(div().id(SharedString::from(format!("webtabx-{}", x.id))).relative().child(probe(format!("webtabx-{}", x.id))).flex_none().rounded(px(4.)).hover(|s| s.bg(t.bd2)).child(icon("x", 10., t.fa)).on_click(cx.listener(move |w, _, _, cx| { cx.stop_propagation(); w.web_close(&c, cx); })))
-                    .on_click(cx.listener(move |w, _, _, cx| { w.web.active = Some(a.clone()); cx.notify(); })) })));
+                    .on_click(cx.listener(move |w, _, _, cx| { w.web.active = Some(a.clone()); w.web.url_force = true; cx.notify(); })) })));
         let bar = div().flex_none().flex().flex_wrap().items_center().gap(px(6.)).px(px(8.)).py(px(6.)).border_b_1().border_color(t.bd)
             .child(ib("web-back", "back").on_click(cx.listener(move |w, _, _, _| w.web_run(&i1, "history.back()"))))
             .child(ib("web-fwd", "fwd").on_click(cx.listener(move |w, _, _, _| w.web_run(&i2, "history.forward()"))))
