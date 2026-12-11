@@ -130,6 +130,8 @@ impl Workspace {
         let lang = lang_key.rsplit("::").next().unwrap_or("");
         let Some(script) = lsp::install_script(lang) else { return };
         self.lsp.status.lock().unwrap().remove(lang_key); self.lsp_status.remove(lang_key);
+        // a project on another Mac: ask it again next time (it installs there, in its terminal)
+        if let Some((root, _)) = lang_key.rsplit_once("::") { self.remote.lsp.remove(root); }
         self.run_in_terminal(&format!("Install {}", match lang { "php" => "Intelephense", "ts" => "TypeScript server", "py" => "Pyright", _ => "rust-analyzer" }), script, cx);
         self.flash("Installing — reopen the file when it finishes", cx);
     }

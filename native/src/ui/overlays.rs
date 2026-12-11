@@ -278,7 +278,12 @@ impl Workspace {
         let root = self.project().map(|p| p.root.clone()).unwrap_or_default();
         // a project on another Mac: its servers are looked for there when a file opens (not here)
         let remote_root = crate::core::remote::is_remote(&root);
-        let servers: Vec<(&str, &str, Option<String>)> = if remote_root { vec![] } else { [("php", "PHP · Intelephense"), ("ts", "TypeScript / JavaScript"), ("py", "Python · Pyright"), ("rs", "Rust · rust-analyzer")].iter().map(|(l, n)| (*l, *n, crate::core::lsp::server_for(l, &root).err())).collect() };
+        const LSPS: [(&str, &str); 4] = [("php", "PHP · Intelephense"), ("ts", "TypeScript / JavaScript"), ("py", "Python · Pyright"), ("rs", "Rust · rust-analyzer")];
+        // a project on another Mac: its servers are looked for there (asked once when Settings opens; None = not known yet)
+        let servers: Vec<(&str, &str, Option<String>)> = if remote_root {
+            if !self.remote.lsp.contains_key(&root) { self.remote.lsp.insert(root.clone(), None); crate::core::remote::lsp_status_async(&root); }
+            match self.remote.lsp.get(&root).cloned().flatten() { Some(st) => LSPS.iter().map(|(l, n)| (*l, *n, st.get(*l).cloned().flatten())).collect(), None => vec![] }
+        } else { LSPS.iter().map(|(l, n)| (*l, *n, crate::core::lsp::server_for(l, &root).err())).collect() };
         macro_rules! seg { ($id:expr, $opts:expr, $cur:expr, $set:expr) => {{
             let cur = $cur; let mut d = div().flex().flex_wrap().items_center().p(px(2.)).rounded(px(9.)).bg(t.island2);
             for (v, l) in $opts { let on = cur == v; let v2 = v.clone(); d = d.child(div().id(SharedString::from(format!("{}-{}", $id, l))).cursor_pointer().h(px(26.)).px(px(12.)).flex().items_center().rounded(px(7.)).text_size(px(13.)).font_weight(FontWeight::MEDIUM).when(on, |d| d.bg(t.island).text_color(t.tx).shadow_sm()).when(!on, |d| d.text_color(t.mu)).child(l)
@@ -351,6 +356,8 @@ impl Workspace {
                             .child(btn(format!("snd-off-{k}"), "✕").on_click(cx.listener(move |w, _, _, cx| { crate::core::gitsound::forget(ev); w.saved.settings.sounds.set(ev, String::new()); w.persist(); cx.notify(); }))))
                         .child(btn(format!("snd-pick-{k}"), "Choose…").on_click(cx.listener(move |w, _, _, cx| w.pick_sound(ev, cx)))).into_any_element())
                 })))
+                .when(sec == "lsp", |d| d.child(div().pb(px(6.)).text_size(px(12.5)).text_color(t.fa).child(if remote_root { "Language servers give the editor its smarts for a language: completion, go to definition, hover info and error underlines. This project is on another Mac: these are the servers there, and Install puts one there." } else { "Language servers give the editor its smarts for a language: completion, go to definition, hover info and error underlines. Optional: without one a file still opens and edits normally. Each starts only when you open a file of its language." })))
+                .when(sec == "lsp" && remote_root && servers.is_empty(), |d| d.child(div().py(px(10.)).text_size(px(13.)).text_color(t.mu).child("Asking the other Mac…")))
                 .when(sec == "lsp", |d| d.children(servers.into_iter().map(|(l, n, miss)| row(n, "", match miss { None => div().flex().items_center().gap(px(8.)).text_size(px(13.)).text_color(t.mu).child(div().size(px(7.)).rounded(px(4.)).bg(t.green)).child("installed").into_any_element(),
                     Some(_) => primary(t).id(SharedString::from(format!("inst-{l}"))).child("Install").on_click(cx.listener(move |w, _, _, cx| { let k = format!("{}::{l}", w.project().map(|p| p.root.clone()).unwrap_or_default()); w.overlay = None; w.install_lsp(&k, cx); })).into_any_element() }))))
                 .when(sec == "keymap", |d| d.child(self.shortcuts_view(t, cx)))

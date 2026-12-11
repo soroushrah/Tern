@@ -28,6 +28,8 @@ pub struct RemoteState {
     /// a Mac is connected to this one: kept awake meanwhile (unless you turned it off then)
     pub awake_auto: bool,
     pub awake_declined: bool,
+    /// language servers of remote projects: project root → (language → None installed / Some(what to install)); None while asking
+    pub lsp: HashMap<String, Option<HashMap<String, Option<String>>>>,
     /// remote Macs asked to update (the banner hides meanwhile)
     pub updating: HashSet<String>,
     /// the globe's menu is open (your Macs, Connect to a new Mac…), and where
@@ -182,6 +184,7 @@ impl Workspace {
             }
             RemoteUi::Patch { key, text } => { self.remote.patches.retain(|_, v| v.is_none()); self.remote.patches.insert(key, Some(text)); }
             RemoteUi::ReviewDone(r) => self.review_done(r, cx),
+            RemoteUi::Lsp { root, status } => { self.remote.lsp.insert(root, Some(status)); }
             RemoteUi::Files { sid, files } => { if let Some(u) = self.panes_ui.get_mut(&sid) { u.files = Some(files); } }
             RemoteUi::Slash { root, list } => { self.slash_cache.insert(root, list); }
             RemoteUi::Pty { tid, data, code } => match data { Some(d) => self.on_term(crate::ui::terminal::TermEv::Data(tid, d), cx), None => self.on_term(crate::ui::terminal::TermEv::Exit(tid, code.filter(|c| *c >= 0).map(|c| c as u32)), cx) },
