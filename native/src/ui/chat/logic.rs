@@ -636,13 +636,14 @@ impl Workspace {
             Err(e) => self.flash(&e.trim_start_matches("fatal: ").chars().take(160).collect::<String>(), cx),
         }
     }
-    pub fn wt_merge(&mut self, sid: &str, cx: &mut Context<Self>) {
-        let Some((root, s)) = self.proj_of(sid).map(|p| p.root.clone()).zip(self.sess(sid).cloned()) else { return };
-        let Some(wt) = s.wt.clone() else { return };
+    pub fn wt_merge(&mut self, sid: &str, cx: &mut Context<Self>) -> Result<(), String> {
+        let Some((root, s)) = self.proj_of(sid).map(|p| p.root.clone()).zip(self.sess(sid).cloned()) else { return Err("No such session".into()) };
+        let Some(wt) = s.wt.clone() else { return Err("It has no worktree".into()) };
         match files::agents::wt_merge(root, wt.path, wt.branch, format!("Tern: {}", s.title)) {
             Ok(_) => { if let Some(x) = self.sess_mut(sid) { if let Some(w) = x.wt.as_mut() { w.merged = true; } } self.flash(&format!("Merged into {}", wt.base), cx); self.reload_clean(cx); self.refresh_git(); }
-            Err(e) => self.flash(&e.chars().take(200).collect::<String>(), cx),
+            Err(e) => { self.flash(&e.chars().take(200).collect::<String>(), cx); return Err(e) }
         }
+        Ok(())
     }
     pub fn wt_discard(&mut self, sid: &str, cx: &mut Context<Self>) {
         let Some((root, wt)) = self.proj_of(sid).map(|p| p.root.clone()).zip(self.sess(sid).and_then(|s| s.wt.clone())) else { return };
@@ -814,7 +815,7 @@ impl Workspace {
         let visible = self.saved.active_id.as_deref() == Some(p.id.as_str()) && p.active_session.as_deref() == Some(sid);
         if let Some(x) = self.sess_mut(sid) { x.unread = !visible; }
         if let Some(before) = self.chat.pending_before.remove(sid) {
-            let cwd = cwd_of(&p, Some(&s)); let sid2 = sid.to_string();
+            let cwd = cwd_of(&p, Some(&s)); let sid2 = sid.to_string(); let cwd2 = cwd.clone();
             cx.spawn(async move |w, cx| {
                 let r = cx.background_executor().spawn(async move {
                     let after = files::checkpoint_create(cwd.clone(), "after".into())?;
@@ -822,7 +823,9 @@ impl Workspace {
                     Some((before, after, fl))
                 }).await;
                 if let Some((before, after, fl)) = r { if !fl.is_empty() { let _ = w.update(cx, |w, cx| {
+                    let paths: Vec<String> = fl.iter().map(|c| c.path.clone()).collect();
                     if let Some(x) = w.sess_mut(&sid2) { x.convo.msgs.push(Msg::Checkpoint { before, after, files: fl.into_iter().map(|c| claude::CheckpointFile { path: c.path, code: c.code }).collect(), restored: false, safety: None }); }
+                    w.team_checkpoint(&sid2, &cwd2, &paths, cx);
                     cx.notify();
                 }); } }
             }).detach();

@@ -8,8 +8,8 @@ use crate::ui::shell::Workspace;
 use gpui_kit::Context;
 
 impl Workspace {
-    fn project_by_id(&self, pid: &str) -> Option<&store::Project> { self.saved.projects.iter().find(|p| p.id == pid) }
-    fn project_by_id_mut(&mut self, pid: &str) -> Option<&mut store::Project> { self.saved.projects.iter_mut().find(|p| p.id == pid) }
+    pub fn project_by_id(&self, pid: &str) -> Option<&store::Project> { self.saved.projects.iter().find(|p| p.id == pid) }
+    pub fn project_by_id_mut(&mut self, pid: &str) -> Option<&mut store::Project> { self.saved.projects.iter_mut().find(|p| p.id == pid) }
     /// A session of the project by its id or title (titles compared without case).
     pub fn team_find(&self, pid: &str, who: &str) -> Option<String> {
         let p = self.project_by_id(pid)?; let w = who.trim();
@@ -49,7 +49,7 @@ impl Workspace {
         Ok(task)
     }
     /// Start the next waiting task of a session that is free.
-    fn team_deliver(&mut self, sid: &str, cx: &mut Context<Self>) {
+    pub fn team_deliver(&mut self, sid: &str, cx: &mut Context<Self>) {
         let Some(s) = self.sess(sid).cloned() else { return };
         if matches!(s.convo.status, Status::Working | Status::Waiting) { return }
         let Some(pid) = self.proj_of(sid).map(|p| p.id.clone()) else { return };
@@ -58,6 +58,7 @@ impl Workspace {
         let Some(t) = self.project_by_id(&pid).and_then(|p| p.team.iter().find(|t| t.to == sid && t.status == "sent").cloned()) else { return };
         let from_title = if t.from.is_empty() { if t.run.is_some() { "an automation".to_string() } else { "you".to_string() } } else { self.sess(&t.from).map(|x| x.title.clone()).unwrap_or("another session".into()) };
         if let Some(x) = self.project_by_id_mut(&pid).and_then(|p| p.team.iter_mut().find(|x| x.id == t.id)) { x.status = "working".into(); }
+        self.chat.team_touched.remove(sid);
         // a session whose first message is a task is named after it (not after the task's long text)
         if let Some(x) = self.sess_mut(sid) { if x.convo.msgs.is_empty() && !x.named { x.title = t.title.chars().take(32).collect(); x.named = true; } }
         self.send(team::task_message(&from_title, &t.id, &t.title, &t.brief), Some(sid.to_string()), vec![], cx);
@@ -85,6 +86,31 @@ impl Workspace {
         // a session finishing can start automations (When … finishes)
         self.auto_session_done(&p.id, sid, cx);
         self.team_deliver(sid, cx);
+    }
+
+    /// A turn's checkpoint is in: the files it changed (also by shell commands) go on that session's newest Inbox item,
+    /// except, in a folder shared with other sessions, files another session edited.
+    pub fn team_checkpoint(&mut self, sid: &str, cwd: &str, files: &[String], cx: &mut Context<Self>) {
+        let Some(p) = self.proj_of(sid).cloned() else { return };
+        let shared = self.sess(sid).is_some_and(|s| s.wt.is_none());
+        let others: Vec<String> = if shared { p.sessions.iter().filter(|s| s.id != sid && s.wt.is_none()).flat_map(|s| self.chat.team_touched.get(&s.id).cloned().unwrap_or_default()).collect() } else { vec![] };
+        let abs: Vec<String> = files.iter().map(|f| if f.starts_with('/') { f.clone() } else { format!("{}/{}", cwd.trim_end_matches('/'), f) }).filter(|f| !others.contains(f)).collect();
+        let now = team::now();
+        let Some(it) = self.project_by_id_mut(&p.id).and_then(|q| q.inbox.iter_mut().find(|i| i.sid.as_deref() == Some(sid) && i.kind != "ask" && now.saturating_sub(i.created) < 600_000)) else { return };
+        for f in abs { if !it.files.contains(&f) { it.files.push(f); } }
+        self.persist(); cx.notify();
+    }
+    /// Its tasks fail (or one of them): whoever handed them hears it, runs waiting on them end.
+    pub fn team_cancel(&mut self, sid: &str, task: Option<&str>, why: &str, cx: &mut Context<Self>) {
+        let mut ended: Vec<TeamTask> = vec![];
+        for p in self.saved.projects.iter_mut() { for t in p.team.iter_mut().filter(|t| t.to == sid && (t.status == "sent" || t.status == "working") && task.is_none_or(|x| x == t.id)) { ended.push(t.clone()); t.status = "cancelled".into(); t.done_at = Some(team::now()); t.report = Some(why.to_string()); } }
+        let title = self.sess(sid).map(|s| s.title.clone()).unwrap_or("a session".into());
+        for t in ended {
+            if t.status == "working" && task.is_some() { self.stop(sid, cx); }
+            if !t.from.is_empty() && t.from != sid && self.sess(&t.from).is_some() { self.send(format!("{}{title} · {} (task {}, cancelled)\n\n{why}", team::REPORT_MARK, t.title, t.id), Some(t.from.clone()), vec![], cx); }
+            if let Some(run) = t.run.clone() { if let Some(aid) = self.saved.automations.iter().find(|a| a.runs.iter().any(|r| r.id == run)).map(|a| a.id.clone()) { self.auto_finish(&aid, &run, "failed", why, cx); } }
+        }
+        self.persist(); cx.notify();
     }
 
     pub fn inbox_add(&mut self, pid: &str, item: InboxItem, cx: &mut Context<Self>) {
