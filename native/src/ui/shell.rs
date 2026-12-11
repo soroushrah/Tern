@@ -696,7 +696,7 @@ pub fn add_project(s: &mut Saved, root: &str) {
     let id = store::uid();
     let name = std::path::Path::new(&root).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or(root.clone());
     let color = store::COLORS[s.projects.len() % store::COLORS.len()].to_string();
-    s.projects.push(Project { id: id.clone(), name, root, color, tabs: vec![], active: None, expanded: Default::default(), sessions: vec![], active_session: None, terms: vec![], active_term: None, split: "1".into(), panes: vec![], last_active: 0, git: Default::default(), branch: None, touched: vec![], sel_dir: None, java_home: None, android_home: None, web_build: None, team: vec![], inbox: vec![], checks: vec![], checks_fix: 0 });
+    s.projects.push(Project { id: id.clone(), name, root, color, tabs: vec![], active: None, expanded: Default::default(), sessions: vec![], active_session: None, terms: vec![], active_term: None, split: "1".into(), panes: vec![], last_active: 0, git: Default::default(), branch: None, touched: vec![], sel_dir: None, java_home: None, android_home: None, web_build: None, team: vec![], inbox: vec![], checks: vec![], checks_fix: 0, checks_limit: 0 });
     s.active_id = Some(id);
 }
 

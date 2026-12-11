@@ -2653,7 +2653,8 @@ fn agents_recover_after_a_quit_and_runs_end_once(cx: &mut TestAppContext) {
     cx.update(|cx| ws.update(cx, |w, cx| w.auto_tick(cx)));
     assert!(cx.read(|cx| ws.read(cx).saved.automations.iter().find(|a| a.id == did).unwrap().runs.is_empty()), "a daily job made after its time waits for tomorrow");
     assert!(cx.read(|cx| { let w = ws.read(cx); w.auto_next(w.saved.automations.iter().find(|a| a.id == did).unwrap()) }).is_some_and(|n| !n.starts_with("today") && n != "soon"));
-    // the files a turn changed (its checkpoint) go on its Inbox item
+    // the files a turn changed (its checkpoint, made after the turn ended) go on its Inbox item
+    cx.update(|cx| ws.update(cx, |w, _| { w.chat.verify_wait.insert("s-w1".into()); }));
     finish_turn(cx, h, &ws, "s-w1", "Tests added.");
     cx.update(|cx| ws.update(cx, |w, cx| w.team_checkpoint("s-w1", &root, &["tests/login_test.sh".to_string()], cx)));
     let item = cx.read(|cx| ws.read(cx).project().unwrap().inbox.iter().find(|i| i.task.as_deref() == Some(t2.id.as_str())).cloned().unwrap());
@@ -2765,7 +2766,7 @@ fn reports_come_checked_and_follow_ups_carry_on(cx: &mut TestAppContext) {
     finish_turn(cx, h, &ws, "s-w1", "Looks fine.");
     let item = cx.read(|cx| ws.read(cx).project().unwrap().inbox.iter().find(|i| i.task.as_deref() == Some(t1.id.as_str())).cloned().unwrap());
     assert!(item.checks.is_empty() && item.hold.is_none(), "not checked, not held");
-    assert!(mgr_msgs(cx).iter().any(|m| m.contains("Looks fine.") && !m.contains("Tern's checks")), "the report went at once");
+    assert!(mgr_msgs(cx).iter().any(|m| m.contains("Looks fine.") && m.contains("Tern's checks: not run (no files changed)")), "the report went at once, saying why nothing was checked");
     finish_turn(cx, h, &ws, "s-mgr", "ok");
     // work that changed a file: the report waits for the checks and says they pass
     let t2 = cx.update(|cx| ws.update(cx, |w, cx| w.team_send(&pid, Some("s-mgr"), "s-w1", "Fix login", "Fix it", None, cx))).unwrap();
@@ -2782,5 +2783,54 @@ fn reports_come_checked_and_follow_ups_carry_on(cx: &mut TestAppContext) {
     assert_eq!(follow.title, first.title, "the same work goes on");
     assert!(follow.files.iter().any(|f| f.ends_with("/login.ts")) && follow.files.iter().any(|f| f.ends_with("/logout.ts")), "{:?}", follow.files);
     assert!(follow.asked.contains("Fix it") && follow.asked.contains("Also the logout"), "{}", follow.asked);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+
+/// Round 6: two tasks for one worker — the first's report is still checked and released when the checkpoint comes in
+/// after the second started; Stop ends a task as stopped (no checks, no fix round, the next one waits); a task whose
+/// session died is ended by the sweep; a hanging check can be stopped.
+#[gpui_kit::test]
+fn every_turn_end_finishes_its_task(cx: &mut TestAppContext) {
+    let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (st, root) = agents_state("turnend");
+    let (h, ws) = open(cx, st);
+    frame(cx, h);
+    let pid = cx.read(|cx| ws.read(cx).project().unwrap().id.clone());
+    let mgr_msgs = |cx: &mut TestAppContext| -> Vec<String> { cx.read(|cx| { let s = ws.read(cx).sess("s-mgr").unwrap(); s.convo.msgs.iter().filter_map(|m| if let crate::core::claude::Msg::User { text, .. } = m { Some(text.clone()) } else { None }).chain(s.convo.queued.iter().map(|q| q.text.clone())).chain(s.queue.iter().cloned()).collect() }) };
+    cx.update(|cx| ws.update(cx, |w, _| { if let Some(p) = w.saved.projects.iter_mut().find(|p| p.id == pid) { p.checks = vec!["true".into()]; p.checks_fix = 2; } }));
+    let (t1, t2) = cx.update(|cx| ws.update(cx, |w, cx| (w.team_send(&pid, Some("s-mgr"), "s-w1", "One", "first", None, cx).unwrap(), w.team_send(&pid, Some("s-mgr"), "s-w1", "Two", "second", None, cx).unwrap())));
+    // the turn of task One ends while its checkpoint is still being made; task Two starts at once
+    cx.update(|cx| ws.update(cx, |w, _| { w.chat.verify_wait.insert("s-w1".into()); }));
+    finish_turn(cx, h, &ws, "s-w1", "Did one.");
+    assert_eq!(cx.read(|cx| ws.read(cx).project().unwrap().team.iter().find(|t| t.id == t2.id).unwrap().status.clone()), "working", "Two started");
+    // the checkpoint comes in now (a shell command changed a file): One's item gets it, the checks run, the report goes
+    cx.update(|cx| ws.update(cx, |w, cx| w.team_checkpoint("s-w1", &root, &["one.txt".to_string()], cx)));
+    wait_for(cx, h, "One's checked report", |cx| mgr_msgs(cx).iter().any(|m| m.contains("Did one.") && m.contains("Tern's checks: all pass")));
+    let p = cx.read(|cx| ws.read(cx).project().unwrap().clone());
+    assert!(p.inbox.iter().find(|i| i.task.as_deref() == Some(t1.id.as_str())).unwrap().files.iter().any(|f| f.ends_with("/one.txt")));
+    // Stop on task Two: stopped, the manager hears it, nothing checked or sent back; a third task waits
+    let t3 = cx.update(|cx| ws.update(cx, |w, cx| w.team_send(&pid, Some("s-mgr"), "s-w1", "Three", "third", None, cx))).unwrap();
+    cx.update(|cx| ws.update(cx, |w, cx| { if let Some(s) = w.sess_mut("s-w1") { s.convo.status = crate::core::session::Status::Done; } w.team_turn_end_ex("s-w1", false, true, cx); }));
+    let p = cx.read(|cx| ws.read(cx).project().unwrap().clone());
+    assert_eq!(p.team.iter().find(|t| t.id == t2.id).unwrap().status, "stopped");
+    assert_eq!(p.team.iter().find(|t| t.id == t3.id).unwrap().status, "sent", "the user stopped this worker: Three waits");
+    assert!(!p.team.iter().any(|t| t.title.starts_with("Fix the checks")), "no fix round on stopped work");
+    assert!(mgr_msgs(cx).iter().any(|m| m.contains("Two") && m.contains("stopped")), "the manager hears it");
+    // a session that died with a task working: the sweep ends it at its second look
+    cx.update(|cx| ws.update(cx, |w, _| { if let Some(x) = w.saved.projects.iter_mut().find(|p| p.id == pid).and_then(|p| p.team.iter_mut().find(|x| x.id == t3.id)) { x.status = "working".into(); } }));
+    cx.update(|cx| ws.update(cx, |w, cx| { w.auto.reconciled = true; w.auto_tick(cx); }));
+    assert_eq!(cx.read(|cx| ws.read(cx).project().unwrap().team.iter().find(|t| t.id == t3.id).unwrap().status.clone()), "working", "one look is not enough");
+    cx.update(|cx| ws.update(cx, |w, cx| w.auto_tick(cx)));
+    assert_eq!(cx.read(|cx| ws.read(cx).project().unwrap().team.iter().find(|t| t.id == t3.id).unwrap().status.clone()), "stopped", "the second ends it");
+    // a check that hangs is stopped
+    cx.update(|cx| ws.update(cx, |w, _| { if let Some(p) = w.saved.projects.iter_mut().find(|p| p.id == pid) { p.checks = vec!["sleep 60".into()]; p.checks_fix = 0; } }));
+    let iid = cx.read(|cx| ws.read(cx).project().unwrap().inbox.iter().find(|i| i.task.as_deref() == Some(t1.id.as_str())).unwrap().id.clone());
+    cx.update(|cx| ws.update(cx, |w, cx| w.inbox_run_checks(&pid, &iid, cx)));
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    crate::ui::team::stop_checks(&iid);
+    let t0 = std::time::Instant::now();
+    wait_for(cx, h, "the stopped check", |cx| cx.read(|cx| ws.read(cx).project().unwrap().inbox.iter().find(|i| i.id == iid).is_some_and(|i| i.checks.first().is_some_and(|c| !c.1))));
+    assert!(t0.elapsed().as_secs() < 30, "it did not wait for sleep 60");
     let _ = std::fs::remove_dir_all(&root);
 }

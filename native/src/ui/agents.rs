@@ -72,6 +72,8 @@ pub fn activity(s: &Session) -> Option<String> {
     let start = s.convo.msgs.iter().rposition(|m| matches!(m, Msg::User { .. })).unwrap_or(0);
     s.convo.msgs[start..].iter().rev().find_map(|m| if let Msg::Tool(t) = m { Some(format!("{} {}", t.name.trim_start_matches("mcp__tern-db__"), t.summary).trim().chars().take(80).collect::<String>()) } else { None })
 }
+/// What a working session is doing now (its todo step or last tool), for Claude's tools.
+pub fn activity_of(s: &Session) -> Option<String> { activity(s) }
 /// A session's state in words: (word, colour, pulsing). `review`: its finished work waits in the Inbox.
 fn state_of_r(t: &Theme, s: &Session, review: bool) -> (String, Hsla, bool) {
     if review && !matches!(s.convo.status, Status::Working | Status::Waiting | Status::Error) { return ("done · to review".into(), t.green, false) }
@@ -142,8 +144,11 @@ impl Workspace {
                 let sid = s.id.clone(); let on = page == Page::Team(sid.clone());
                 let review = p.inbox.iter().any(|i| i.sid.as_deref() == Some(s.id.as_str()) && (i.state == "new" || i.state == "seen") && i.kind != "ask");
                 let (word, col, live) = state_of_r(t, s, review);
-                let out = p.team.iter().filter(|x| x.from == s.id && (x.status == "sent" || x.status == "working")).count();
-                let (word, col) = if out > 0 && !matches!(s.convo.status, Status::Working | Status::Waiting) { (format!("waiting for {out} report{}", if out == 1 { "" } else { "s" }), t.mu) } else { (word, col) };
+                let checking = p.inbox.iter().any(|i| i.sid.as_deref() == Some(s.id.as_str()) && self.agents.checks_running.contains(&i.id));
+                let (word, col, live) = if checking && !matches!(s.convo.status, Status::Working | Status::Waiting) { ("Tern checking its work".to_string(), t.clay, true) } else { (word, col, live) };
+                let held = p.inbox.iter().filter(|i| i.hold.as_ref().is_some_and(|h| h.0 == s.id)).count();
+                let out = p.team.iter().filter(|x| x.from == s.id && (x.status == "sent" || x.status == "working")).count() + held;
+                let (word, col) = if out > 0 && !matches!(s.convo.status, Status::Working | Status::Waiting) { (format!("waiting for {out} report{}{}", if out == 1 { "" } else { "s" }, if held > 0 { " · Tern checking" } else { "" }), t.mu) } else { (word, col) };
                 let task = p.team.iter().rev().find(|x| x.to == s.id && (x.status == "working" || x.status == "sent")).map(|x| x.title.clone());
                 let queued = p.team.iter().filter(|x| x.to == s.id && x.status == "sent").count();
                 let word = if queued > 0 && !live { format!("{queued} queued") } else if queued > 0 { format!("{word} · {queued} queued") } else { word };
@@ -297,6 +302,14 @@ impl Workspace {
                 .when_some(doing, |d, x| d.child(div().text_size(px(12.5)).text_color(t.clay).overflow_hidden().whitespace_nowrap().text_ellipsis().child(x)))
                 .on_click(cx.listener(move |w, _, _, cx| w.agents_pick_session(&sid, cx))).into_any_element());
         } }
+        // Tern checking finished work (the report waits for it)
+        if let Some(p) = self.project() { for i in p.inbox.iter().filter(|i| self.agents.checks_running.contains(&i.id)) {
+            let id = i.id.clone();
+            now.push(self.card(t, format!("ag-chk-{}", i.id)).cursor_pointer().hover(|x| x.border_color(t.bd2))
+                .child(div().flex().items_center().gap(px(8.)).child(spin(12., t.clay)).child(div().font_weight(FontWeight::SEMIBOLD).child("Tern is checking")).child(div().flex_1().min_w_0().text_size(px(12.5)).text_color(t.mu).overflow_hidden().whitespace_nowrap().text_ellipsis().child(i.title.clone())))
+                .child(div().text_size(px(12.)).text_color(t.fa).child(format!("{}{}", p.checks.join(" · "), if i.hold.is_some() { " — its report goes out when they finish" } else { "" })))
+                .on_click(cx.listener(move |w, _, _, cx| { w.agents.page = Page::Inbox(Some(id.clone())); cx.notify(); })).into_any_element());
+        } }
         col = col.child(div().flex().flex_col().gap(px(8.)).child(self.section(t, "Now", Some(now.len())))
             .when(now.is_empty(), |d| d.child(div().text_size(px(13.)).text_color(t.fa).child("Nothing is running. Working sessions and automation runs show here, step by step.")))
             .children(now));
@@ -392,7 +405,7 @@ impl Workspace {
             let el = node(i + 1, s.label(), if open { s.full() } else { s.summary() }, &st, i + 1 == a.steps.len());
             flow = flow.child(div().id(SharedString::from(key.clone())).when(long, |d| d.cursor_pointer().on_click(cx.listener(move |w, _, _, cx| { if !w.agents.asked.remove(&key) { w.agents.asked.insert(key.clone()); } cx.notify(); }))).child(el));
         }
-        let lands = if a.steps.iter().any(|s| matches!(s, Step::Session { .. } | Step::Send { .. })) { "Then: its report goes to the Inbox, with the project's checks" } else if a.steps.iter().any(|s| matches!(s, Step::Act { .. })) { "Then: done (the Act step's answer is in the run)" } else { "Then: done (the run keeps its log)" };
+        let lands = if a.steps.iter().any(|s| matches!(s, Step::Session { .. } | Step::Send { .. })) { "Then: its report goes to the Inbox (with the project's checks when it changed files)" } else if a.steps.iter().any(|s| matches!(s, Step::Act { .. })) { "Then: done (the Act step's answer is in the run)" } else { "Then: done (the run keeps its log)" };
         let proj = a.project.as_ref().map(|r| self.saved.projects.iter().find(|p| p.root.trim_end_matches('/') == r.trim_end_matches('/')).map(|p| p.name.clone()).unwrap_or_else(|| r.clone())).unwrap_or("the project shown".into());
         flow = flow.child(div().pl(px(38.)).text_size(px(12.)).text_color(t.fa).child(format!("{lands} · works in {proj}")));
         let runs = div().w(px(250.)).flex_grow(1.).flex_shrink_0().flex().flex_col().gap(px(4.)).child(self.section(t, "Runs", Some(a.runs.len())))
@@ -521,7 +534,7 @@ impl Workspace {
             }
             // proof Tern got itself, apart from what the agent says
             let running = self.agents.checks_running.contains(&i.id);
-            let checks_el = (if running { div().flex().items_center().gap(px(6.)).text_size(px(12.)).text_color(t.mu).child(spin(11., t.mu)).child("Tern is running the checks…").into_any_element() }
+            let checks_el = (if running { let ic = i.id.clone(); div().flex().items_center().gap(px(6.)).text_size(px(12.)).text_color(t.mu).child(spin(11., t.mu)).child("Tern is running the checks…").child(div().id("ag-stopchecks").cursor_pointer().text_color(t.fa).hover(|s| s.text_color(t.tx)).child("Stop").on_click(move |_, _, _| crate::ui::team::stop_checks(&ic))).into_any_element() }
                 else if i.checks.is_empty() { div().text_size(px(12.)).text_color(t.fa).child(if p.checks.is_empty() { "Not verified by Tern: this project has no checks (Ask Claude to add checks, above). Only the agent's own word above." } else if i.sid.is_none() { "Nothing for Tern to check: no session changed code for this item." } else { if i.files.is_empty() { "Not checked by Tern: this work changed no files." } else { "Tern's checks did not run for this item (the work failed, or it ran on another Mac). More… → Run the checks again." } }).into_any_element() }
                 else { div().flex().flex_col().gap(px(4.)).child(div().text_size(px(11.)).font_weight(FontWeight::SEMIBOLD).text_color(t.fa).child("VERIFIED BY TERN"))
                     .children(i.checks.iter().map(|(cmd, ok, out)| div().flex().flex_col().gap(px(2.)).child(div().flex().items_center().gap(px(6.)).text_size(px(12.5)).child(if *ok { icon("check", 11., t.green) } else { icon("x", 11., t.red) }).child(div().font_family(crate::theme::MONO).child(cmd.clone()))).when(!*ok, |d| d.child(div().text_size(px(11.5)).font_family(crate::theme::MONO).text_color(t.mu).child(out.lines().rev().take(8).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n")))))).into_any_element() });
@@ -603,11 +616,11 @@ impl Workspace {
                 let _ = run("git", &["add", "-A"]);
                 let c = run("git", &["commit", "-q", "-m", &title])?; if !c.status.success() && !out(&c).contains("nothing to commit") && !out(&c).is_empty() { return Err(out(&c)) }
                 // its remote: the one its base branch follows, else the first one
-                let remote = run("git", &["config", &format!("branch.{}.remote", wt.base)]).ok().map(|o| out(&o)).filter(|r| !r.is_empty())
+                let remote = run("git", &["config", &format!("branch.{}.remote", wt.base)]).ok().map(|o| out(&o)).filter(|r| !r.is_empty() && r != ".")
                     .or_else(|| run("git", &["remote"]).ok().and_then(|o| out(&o).lines().next().map(str::to_string))).ok_or("This project has no remote to push to")?;
                 let p = run("git", &["push", "-u", &remote, &wt.branch])?; if !p.status.success() { return Err(out(&p)) }
                 // a pull request for this branch already: the push updated it
-                if let Ok(v) = run("gh", &["pr", "view", &wt.branch, "--json", "url", "-q", ".url"]) { let u = out(&v); if v.status.success() && u.starts_with("http") { return Ok((u, true)) } }
+                if let Ok(v) = run("gh", &["pr", "view", &wt.branch, "--json", "url,state", "-q", "select(.state == \"OPEN\") | .url"]) { let u = out(&v); if v.status.success() && u.starts_with("http") { return Ok((u, true)) } }
                 let g = run("gh", &["pr", "create", "--base", &wt.base, "--head", &wt.branch, "--title", &title, "--body", &body])?;
                 if !g.status.success() { return Err(out(&g)) }
                 let o = out(&g); Ok((o.lines().rev().find(|l| l.starts_with("http")).unwrap_or(&o).to_string(), false))
@@ -622,9 +635,11 @@ impl Workspace {
     pub fn inbox_commit(&mut self, iid: &str, cx: &mut Context<Self>) { self.inbox_commit_then(iid, None, cx) }
     /// `answer`: Claude's call waiting for the result.
     pub fn inbox_commit_then(&mut self, iid: &str, answer: Option<u64>, cx: &mut Context<Self>) {
-        let Some((root, item)) = self.saved.projects.iter().find_map(|p| p.inbox.iter().find(|x| x.id == iid).map(|x| (p.root.clone(), x.clone()))) else { return };
+        let say = |m: Result<String, String>| if let Some(a) = answer { crate::core::db::mcp::web_reply(a, m) };
+        let Some((root, item)) = self.saved.projects.iter().find_map(|p| p.inbox.iter().find(|x| x.id == iid).map(|x| (p.root.clone(), x.clone()))) else { say(Err("No such item".into())); return };
         let files: Vec<String> = item.files.iter().map(|f| f.strip_prefix(&format!("{root}/")).unwrap_or(f).to_string()).collect();
-        if files.is_empty() { return }
+        if files.is_empty() { say(Err("No files recorded for this item".into())); return }
+        if !self.agents.busy.insert(format!("commit-{iid}")) { say(Err("It is being committed already".into())); return }
         let msg = if item.kind == "run" { item.title.clone() } else { item.title.split_once(" · ").map(|x| x.1.to_string()).unwrap_or(item.title.clone()) };
         let iid = iid.to_string();
         self.flash("Committing…", cx);
@@ -641,10 +656,10 @@ impl Workspace {
                 let o = git(&c).map_err(|e| e.to_string())?; if !o.status.success() { return Err(format!("{}{}", String::from_utf8_lossy(&o.stdout).trim(), String::from_utf8_lossy(&o.stderr).trim())) }
                 Ok(keep.len())
             }).await;
-            let _ = w.update(cx, |w, cx| match res {
+            let _ = w.update(cx, |w, cx| { w.agents.busy.remove(&format!("commit-{iid}")); match res {
                 Ok(n) => { w.inbox_state(&iid, "approved", cx); w.refresh_git(); let m = format!("Committed {n} file{}: {msg}", if n == 1 { "" } else { "s" }); w.flash(&m, cx); if let Some(a) = answer { crate::core::db::mcp::web_reply(a, Ok(format!("{m}. The item is approved."))); } }
                 Err(e) => { let m = format!("Not committed: {}", e.chars().take(300).collect::<String>()); w.flash(&m, cx); if let Some(a) = answer { crate::core::db::mcp::web_reply(a, Err(m)); } }
-            });
+            } });
         }).detach();
     }
     /// The code this work changed: a worktree session's branch, else the checkpoints of its task's turns.

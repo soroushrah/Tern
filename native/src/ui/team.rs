@@ -7,6 +7,31 @@ use crate::core::team::{self, InboxItem, TeamTask};
 use crate::ui::shell::Workspace;
 use gpui_kit::Context;
 
+/// Checks running now (Inbox item → its process group) and the ones the user stopped.
+static CHECK_PIDS: std::sync::Mutex<Vec<(String, u32)>> = std::sync::Mutex::new(Vec::new());
+static CHECK_STOPPED: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> = std::sync::LazyLock::new(Default::default);
+/// One check command in its folder: CI=1 (no watch modes or prompts), its own process group, killed past `limit`.
+fn run_check(cmd: &str, dir: &str, limit: std::time::Duration, iid: &str) -> std::io::Result<std::process::Output> {
+    use std::os::unix::process::CommandExt;
+    let child = std::process::Command::new("/bin/zsh").args(["-lc", cmd]).current_dir(dir).env("PATH", crate::backend::extras::full_path()).env("CI", "1")
+        .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).process_group(0).spawn()?;
+    let pid = child.id();
+    CHECK_PIDS.lock().unwrap_or_else(|e| e.into_inner()).push((iid.to_string(), pid));
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || { let _ = tx.send(child.wait_with_output()); });
+    let r = match rx.recv_timeout(limit) {
+        Ok(r) => r,
+        Err(_) => { let _ = std::process::Command::new("/bin/kill").args(["-9", &format!("-{pid}")]).status(); let mut o = rx.recv().unwrap_or_else(|_| Err(std::io::Error::other("killed")))?; o.stderr.extend_from_slice(format!("\n(Tern stopped it after {} min: the checks' time limit)", limit.as_secs() / 60).as_bytes()); Ok(o) }
+    };
+    CHECK_PIDS.lock().unwrap_or_else(|e| e.into_inner()).retain(|x| x.1 != pid);
+    r
+}
+/// Stop the checks running for an Inbox item (its process groups are killed; the rest are not started).
+pub fn stop_checks(iid: &str) {
+    CHECK_STOPPED.lock().unwrap_or_else(|e| e.into_inner()).insert(iid.to_string());
+    for (_, pid) in CHECK_PIDS.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|x| x.0 == iid) { let _ = std::process::Command::new("/bin/kill").args(["-9", &format!("-{pid}")]).status(); }
+}
+
 impl Workspace {
     pub fn project_by_id(&self, pid: &str) -> Option<&store::Project> { self.saved.projects.iter().find(|p| p.id == pid) }
     pub fn project_by_id_mut(&mut self, pid: &str) -> Option<&mut store::Project> { self.saved.projects.iter_mut().find(|p| p.id == pid) }
@@ -66,9 +91,13 @@ impl Workspace {
 
     /// A session's turn ended: its working task is done (its answer is the report, sent back and put in the Inbox),
     /// the next task waiting for it starts, and automations waiting for it go on.
-    pub fn team_turn_end(&mut self, sid: &str, failed: bool, cx: &mut Context<Self>) {
+    pub fn team_turn_end(&mut self, sid: &str, failed: bool, cx: &mut Context<Self>) { self.team_turn_end_ex(sid, failed, false, cx) }
+    /// `stopped`: the user (or Claude for them) stopped the turn: its task ends as stopped — no checks, no fix round,
+    /// and the next waiting task is not started (the user stopped this worker).
+    pub fn team_turn_end_ex(&mut self, sid: &str, failed: bool, stopped: bool, cx: &mut Context<Self>) {
         let Some(p) = self.proj_of(sid).cloned() else { return };
         let Some(s) = self.sess(sid).cloned() else { return };
+        if stopped { if p.team.iter().any(|t| t.to == sid && t.status == "working") { self.team_task_died(sid, "Stopped before it finished.", cx); } self.auto_session_done(&p.id, sid, cx); return }
         if let Some(t) = p.team.iter().find(|t| t.to == sid && t.status == "working").cloned() {
             let report = team::last_answer(&s.convo.msgs);
             if let Some(x) = self.project_by_id_mut(&p.id).and_then(|q| q.team.iter_mut().find(|x| x.id == t.id)) { x.status = if failed { "failed".into() } else { "done".into() }; x.done_at = Some(team::now()); x.report = Some(report.clone()); }
@@ -87,8 +116,9 @@ impl Workspace {
                 None => (format!("{} · {}", s.title, t.title), t.brief.clone()),
             };
             let item = InboxItem { pr: first.as_ref().and_then(|f| f.pr.clone()), id: format!("i{}", store::uid()), kind: "task".into(), title, summary: report.chars().take(4000).collect(), sid: Some(sid.to_string()), task: Some(t.id.clone()),
-                automation: None, files, checks: vec![], state: "new".into(), created: team::now(), failed, asked, hold: if t.run.is_none() && to_sender { Some((t.from.clone(), msg)) } else { None } };
+                automation: None, files, checks: vec![], state: "new".into(), created: team::now(), failed, asked, hold: if t.run.is_none() && to_sender { Some((t.from.clone(), msg)) } else if t.run.is_none() && waited { Some((String::new(), msg)) } else { None } };
             let iid = item.id.clone();
+            if self.chat.verify_wait.contains(sid) { self.chat.verify_task.insert(sid.to_string(), t.id.clone()); }
             if t.run.is_none() { self.inbox_add(&p.id, item, cx); if !self.chat.verify_wait.contains(sid) { self.team_verify(&p.id, &iid, cx); } }
             if !self.window_active { crate::core::files::notify(&format!("{} finished", s.title), &t.title); }
             if let Some(run) = t.run.clone() { self.auto_report(&run, &report, failed, cx); }
@@ -108,20 +138,22 @@ impl Workspace {
         let shared = self.sess(sid).is_some_and(|s| s.wt.is_none());
         let others: Vec<String> = if shared { p.sessions.iter().filter(|s| s.id != sid && s.wt.is_none()).flat_map(|s| self.chat.team_touched.get(&s.id).cloned().unwrap_or_default()).collect() } else { vec![] };
         let abs: Vec<String> = files.iter().map(|f| if f.starts_with('/') { f.clone() } else { format!("{}/{}", cwd.trim_end_matches('/'), f) }).filter(|f| !others.contains(f)).collect();
-        // the task whose turn this was: the newest one of this session that just finished, and only when this turn was
-        // that task's (a plain chat turn afterwards is not)
-        let now = team::now();
-        let last_user = self.sess(sid).and_then(|s| s.convo.msgs.iter().rev().find_map(|m| if let crate::core::claude::Msg::User { text, .. } = m { Some(text.clone()) } else { None })).unwrap_or_default();
-        let Some(t) = p.team.iter().filter(|t| t.to == sid && (t.status == "done" || t.status == "failed") && t.done_at.is_some_and(|d| now.saturating_sub(d) < 600_000)).max_by_key(|t| t.done_at).cloned().filter(|t| last_user.contains(&format!("(task {})", t.id))) else { self.persist(); return };
+        // the task whose turn this was (remembered when the turn ended; a plain chat turn has none)
+        let Some(t) = self.chat.verify_task.remove(sid).and_then(|tid| p.team.iter().find(|x| x.id == tid).cloned()) else { self.persist(); return };
         if let Some(x) = self.project_by_id_mut(&p.id).and_then(|q| q.team.iter_mut().find(|x| x.id == t.id)) { for f in &abs { if !x.files.contains(f) { x.files.push(f.clone()); } } }
-        // its Inbox item (a task's, or its run's once that is filed), while it waits for a decision
-        let mut found = None;
-        if let Some(it) = self.project_by_id_mut(&p.id).and_then(|q| q.inbox.iter_mut().find(|i| (i.state == "new" || i.state == "seen") && (i.task.as_deref() == Some(t.id.as_str()) || (i.kind == "run" && t.run.is_some() && i.sid.as_deref() == Some(sid) && i.created >= t.created)))) {
+        // its Inbox item (a task's, or its run's once that is filed)
+        let mut found: Option<(String, String)> = None;
+        if let Some(it) = self.project_by_id_mut(&p.id).and_then(|q| q.inbox.iter_mut().find(|i| i.task.as_deref() == Some(t.id.as_str()) || (i.kind == "run" && t.run.is_some() && i.sid.as_deref() == Some(sid) && i.created >= t.created))) {
             for f in abs { if !it.files.contains(&f) { it.files.push(f); } }
-            if it.kind == "task" { found = Some(it.id.clone()); }
+            found = Some((it.id.clone(), it.kind.clone()));
         }
         self.persist(); cx.notify();
-        if let Some(iid) = found { self.team_verify(&p.id, &iid, cx); }
+        match found {
+            Some((iid, k)) if k == "task" => self.team_verify(&p.id, &iid, cx),
+            // a run's work changed files by shell commands only: checked now that they are known
+            Some((iid, _)) => { let has = self.project_by_id(&p.id).and_then(|q| q.inbox.iter().find(|i| i.id == iid)).is_some_and(|i| !i.files.is_empty() && !i.failed && i.checks.is_empty()); if has && self.chat.verified.insert(iid.clone()) { self.inbox_run_checks(&p.id, &iid, cx); } }
+            None => {}
+        }
     }
     /// The work of an Inbox item is complete (its files known): Tern runs the project's checks on it when it changed
     /// files, then the report goes to whoever handed the task out with the checks' result (or the work goes back to be
@@ -130,17 +162,39 @@ impl Workspace {
         if !self.chat.verified.insert(iid.to_string()) { return }
         let Some(p) = self.project_by_id(pid).cloned() else { return };
         let Some(item) = p.inbox.iter().find(|i| i.id == iid).cloned() else { return };
-        if item.files.is_empty() || p.checks.is_empty() || crate::core::remote::is_remote(&p.root) { self.release_report(pid, iid, None, cx); return }
+        let why = if item.files.is_empty() { Some("not run (no files changed)") } else if p.checks.is_empty() { Some("none set for this project") } else if crate::core::remote::is_remote(&p.root) { Some("not run (the project is on another Mac)") } else { None };
+        if let Some(w) = why { self.release_report_why(pid, iid, w, cx); return }
         self.inbox_run_checks(pid, iid, cx);
     }
     /// Send a held report to whoever handed the task out, with Tern's checks (None: none ran).
+    pub fn release_report_why(&mut self, pid: &str, iid: &str, why: &str, cx: &mut Context<Self>) {
+        let Some((to, msg)) = self.project_by_id_mut(pid).and_then(|q| q.inbox.iter_mut().find(|i| i.id == iid)).and_then(|i| i.hold.take()) else { return };
+        self.chat.verified.remove(iid); self.persist();
+        if !to.is_empty() && self.sess(&to).is_some() { self.send(format!("{msg}\n\nTern's checks: {why}."), Some(to), vec![], cx); }
+    }
     pub fn release_report(&mut self, pid: &str, iid: &str, checks: Option<&[(String, bool, String)]>, cx: &mut Context<Self>) {
         let Some((to, msg)) = self.project_by_id_mut(pid).and_then(|q| q.inbox.iter_mut().find(|i| i.id == iid)).and_then(|i| i.hold.take()) else { return };
+        self.chat.verified.remove(iid);
         let line = match checks { Some(c) if c.iter().all(|x| x.1) => format!("\n\nTern's checks: all pass ({}).", c.iter().map(|x| x.0.clone()).collect::<Vec<_>>().join(", ")), Some(c) => format!("\n\nTern's checks: {} of {} fail ({}). Look before approving.", c.iter().filter(|x| !x.1).count(), c.len(), c.iter().filter(|x| !x.1).map(|x| x.0.clone()).collect::<Vec<_>>().join(", ")), None => String::new() };
         self.persist();
-        if self.sess(&to).is_some() { self.send(format!("{msg}{line}"), Some(to), vec![], cx); }
+        if !to.is_empty() && self.sess(&to).is_some() { self.send(format!("{msg}{line}"), Some(to), vec![], cx); }
     }
     /// Its tasks fail (or one of them): whoever handed them hears it, runs waiting on them end.
+    /// Its working task ended without finishing (stopped, crashed, killed): it is "stopped" with what it said so far,
+    /// whoever handed it out hears it, its run ends; nothing is checked or sent back.
+    pub fn team_task_died(&mut self, sid: &str, why: &str, cx: &mut Context<Self>) {
+        let Some(p) = self.proj_of(sid).cloned() else { return };
+        let Some(t) = p.team.iter().find(|t| t.to == sid && t.status == "working").cloned() else { return };
+        let so_far = self.sess(sid).map(|s| team::last_answer(&s.convo.msgs)).unwrap_or_default();
+        let report = if so_far.trim().is_empty() { why.to_string() } else { format!("{why}\n\nWhat it had said so far:\n{so_far}") };
+        if let Some(x) = self.project_by_id_mut(&p.id).and_then(|q| q.team.iter_mut().find(|x| x.id == t.id)) { x.status = "stopped".into(); x.done_at = Some(team::now()); x.report = Some(report.clone()); x.waiter = false; }
+        let title = self.sess(sid).map(|s| s.title.clone()).unwrap_or("A session".into());
+        if !t.from.is_empty() && t.from != sid && self.sess(&t.from).is_some() { self.send(format!("{}{title} · {} (task {}, stopped)\n\n{report}", team::REPORT_MARK, t.title, t.id), Some(t.from.clone()), vec![], cx); }
+        if let Some(run) = t.run.clone() { if let Some(aid) = self.saved.automations.iter().find(|a| a.runs.iter().any(|r| r.id == run)).map(|a| a.id.clone()) { self.auto_finish(&aid, &run, "stopped", why, cx); } }
+        else { self.inbox_add(&p.id, InboxItem { id: format!("i{}", store::uid()), kind: "task".into(), title: format!("{title} · {}", t.title), summary: report, sid: Some(sid.to_string()), task: Some(t.id.clone()), state: "new".into(), created: team::now(), failed: true, asked: t.brief.clone(), ..Default::default() }, cx); }
+        self.chat.verify_task.remove(sid);
+        self.persist(); cx.notify();
+    }
     pub fn team_cancel(&mut self, sid: &str, task: Option<&str>, why: &str, cx: &mut Context<Self>) { self.team_cancel_by(sid, task, why, None, cx) }
     pub fn team_cancel_by(&mut self, sid: &str, task: Option<&str>, why: &str, by: Option<&str>, cx: &mut Context<Self>) {
         let mut ended: Vec<TeamTask> = vec![];
@@ -190,6 +244,8 @@ impl Workspace {
         if p.checks.is_empty() || crate::core::remote::is_remote(&p.root) { return }
         let dir = p.inbox.iter().find(|i| i.id == iid).and_then(|i| i.sid.clone()).and_then(|sid| self.sess(&sid).and_then(|s| s.wt.as_ref().map(|w| w.path.clone()))).unwrap_or(p.root.clone());
         let (pid, iid, cmds) = (pid.to_string(), iid.to_string(), p.checks.clone());
+        let limit = std::time::Duration::from_secs(if p.checks_limit == 0 { 600 } else { p.checks_limit as u64 * 60 });
+        let iid_bg = iid.clone();
         self.agents.checks_running.insert(iid.clone()); cx.notify();
         cx.spawn(async move |w, cx| {
             let res = cx.background_executor().spawn(async move {
@@ -198,12 +254,14 @@ impl Workspace {
                     let mut q = Q.lock().unwrap_or_else(|e| e.into_inner()); q.get_or_insert_with(Default::default).entry(dir.clone()).or_default().clone() };
                 let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
                 cmds.into_iter().map(|c| {
-                    let out = std::process::Command::new("/bin/zsh").args(["-lc", &c]).current_dir(&dir).env("PATH", crate::backend::extras::full_path()).output();
+                    if CHECK_STOPPED.lock().unwrap_or_else(|e| e.into_inner()).contains(&iid_bg) { return (c, false, "Stopped".to_string()) }
+                    let out = run_check(&c, &dir, limit, &iid_bg);
                     match out { Ok(o) => { let all = format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)); let l: Vec<&str> = all.lines().collect(); (c, o.status.success(), l[l.len().saturating_sub(30)..].join("\n")) } Err(e) => (c, false, e.to_string()) }
                 }).collect::<Vec<_>>()
             }).await;
             let _ = w.update(cx, |w, cx| {
                 w.agents.checks_running.remove(&iid);
+                CHECK_STOPPED.lock().unwrap_or_else(|e| e.into_inner()).remove(&iid);
                 let failed: Vec<(String, String)> = res.iter().filter(|c| !c.1).map(|c| (c.0.clone(), c.2.clone())).collect();
                 if let Some(i) = w.project_by_id_mut(&pid).and_then(|p| p.inbox.iter_mut().find(|i| i.id == iid)) { i.checks = res; }
                 w.persist(); cx.notify();
@@ -239,7 +297,8 @@ impl Workspace {
         let Some(p) = self.project_by_id(pid) else { return "No project".into() };
         let mut out = format!("Claude sessions of the project {} (you can hand any of them a task with tern_send; its report comes back to you):\n", p.name);
         for s in &p.sessions {
-            let state = match s.convo.status { Status::Working => "working", Status::Waiting => "waiting for the user", Status::Error => "stopped with an error", _ => "free" };
+            let checking = p.inbox.iter().any(|i| i.sid.as_deref() == Some(s.id.as_str()) && self.agents.checks_running.contains(&i.id));
+            let state = match s.convo.status { Status::Working => format!("working{}", crate::ui::agents::activity_of(s).map(|a| format!(" ({a})")).unwrap_or_default()), Status::Waiting => "waiting for the user".into(), Status::Error => "stopped with an error".into(), _ if checking => "done; Tern is running the checks on its work (its report follows)".into(), _ => "free".into() };
             let task = p.team.iter().filter(|t| t.to == s.id && (t.status == "working" || t.status == "sent")).map(|t| format!("{} ({})", t.title, t.status)).collect::<Vec<_>>();
             out.push_str(&format!("- {}{} · id {} · {}{}{} · {} · cost ${:.2}{}{}\n", s.title, if me == Some(s.id.as_str()) { " (you)" } else { "" }, s.id, s.model_pref.clone().or(s.convo.model.clone()).unwrap_or("default model".into()),
                 s.effort.as_ref().map(|e| format!(" · {e} effort")).unwrap_or_default(), s.role.as_ref().map(|r| format!(" · {r}")).unwrap_or_default(), state, s.convo.cost,
