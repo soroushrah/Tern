@@ -337,7 +337,8 @@ pub fn call(f: &str, a: &serde_json::Value) -> Result<serde_json::Value, String>
         "trust" => { crate::core::trust::trust_folder(&s("cwd"))?; json!(true) }
         "db" => crate::core::db::ops::host_call(a)?,
         // the connections of a project worked on from another Mac, for its Claude's database tools here
-        "db_guest" => { let conns: Vec<crate::core::db::config::DbConn> = serde_json::from_value(a["conns"].clone()).map_err(|e| e.to_string())?; crate::core::db::mcp::set_guest_dbs(a["root"].as_str().unwrap_or(""), conns); serde_json::json!(true) }
+        // the connections kept on this Mac (for a project worked on from another Mac): read, keep, remove
+        "dbstore" => crate::core::db::store::host_call(a)?,
         "commit" => { let root = s("root"); crate::core::fsx::git(&root, &["add", "-A"])?; crate::core::fsx::git(&root, &["commit", "-m", &s("msg")])?; json!(true) }
         _ => return Err(format!("Tern on the other Mac does not know \"{f}\" (update both Macs to the same version)")),
     })

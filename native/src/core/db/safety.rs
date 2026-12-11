@@ -19,18 +19,45 @@ pub enum Kind {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Statement { pub text: String, pub kind: Kind, pub verb: String, /** UPDATE/DELETE without WHERE */ pub no_where: bool }
 
-/// The statements of a script, split on `;` outside quotes and comments, each classified.
+/// An Oracle PL/SQL block (or a stored program) is being read: its inner `;` don't end it (a line with only `/` does).
+fn in_block(cur: &str, dollar: bool) -> bool {
+    if dollar { return false }
+    let w = words(cur);
+    match w.first().map(String::as_str) {
+        Some("DECLARE") => true,
+        Some("BEGIN") => !matches!(w.get(1).map(String::as_str), None | Some("TRANSACTION") | Some("WORK") | Some("TRAN")),
+        Some("CREATE") => { let rest: Vec<&str> = w.iter().skip(1).map(String::as_str).filter(|x| !["OR", "REPLACE", "EDITIONABLE", "NONEDITIONABLE"].contains(x)).collect(); matches!(rest.first(), Some(&"PROCEDURE") | Some(&"FUNCTION") | Some(&"PACKAGE") | Some(&"TRIGGER") | Some(&"TYPE")) && rest.len() > 1 }
+        _ => false,
+    }
+}
+
+/// The statements of a script, split on `;` outside quotes and comments, each classified. PostgreSQL `$tag$ … $tag$`
+/// bodies are quoted text; Oracle blocks (BEGIN … END; DECLARE …; CREATE PROCEDURE …) end at a line with only `/`.
 pub fn split(sql: &str) -> Vec<Statement> {
-    let mut out = vec![]; let mut cur = String::new();
+    let mut out = vec![]; let mut cur = String::new(); let mut dollar = false;
     let b: Vec<char> = sql.chars().collect(); let mut i = 0;
     while i < b.len() {
         let c = b[i];
+        // a line with only "/" (SQL*Plus) ends the statement
+        if c == '/' && (i == 0 || b[i - 1] == '\n') && b[i + 1..].iter().take_while(|x| **x != '\n').all(|x| x.is_whitespace()) {
+            let t = cur.trim().to_string(); if !t.is_empty() { out.push(classify(&t)); } cur.clear(); dollar = false;
+            while i < b.len() && b[i] != '\n' { i += 1; } continue
+        }
         match c {
+            // PostgreSQL dollar quoting: $$ … $$ or $tag$ … $tag$
+            '$' if { let mut j = i + 1; while j < b.len() && (b[j].is_alphanumeric() || b[j] == '_') { j += 1; } j < b.len() && b[j] == '$' && !(j > i + 1 && b[i + 1].is_ascii_digit()) } => {
+                let mut j = i + 1; while b[j] != '$' { j += 1; }
+                let tag: String = b[i..=j].iter().collect(); cur.push_str(&tag); i = j + 1; dollar = true;
+                let tl: Vec<char> = tag.chars().collect();
+                while i < b.len() { if b[i] == '$' && b[i..].starts_with(&tl) { cur.push_str(&tag); i += tl.len(); break } cur.push(b[i]); i += 1; }
+                continue
+            }
             '\'' | '"' | '`' => { let q = c; cur.push(c); i += 1; while i < b.len() { cur.push(b[i]); if b[i] == '\\' && i + 1 < b.len() { i += 1; cur.push(b[i]); } else if b[i] == q { if i + 1 < b.len() && b[i + 1] == q { i += 1; cur.push(b[i]); } else { break } } i += 1; } }
             '-' if i + 1 < b.len() && b[i + 1] == '-' => { while i < b.len() && b[i] != '\n' { i += 1; } cur.push(' '); continue }
             '#' => { while i < b.len() && b[i] != '\n' { i += 1; } cur.push(' '); continue }
             '/' if i + 1 < b.len() && b[i + 1] == '*' => { i += 2; while i + 1 < b.len() && !(b[i] == '*' && b[i + 1] == '/') { i += 1; } i += 2; cur.push(' '); continue }
-            ';' => { let t = cur.trim().to_string(); if !t.is_empty() { out.push(classify(&t)); } cur.clear(); }
+            ';' if in_block(&cur, dollar) => cur.push(c),
+            ';' => { let t = cur.trim().to_string(); if !t.is_empty() { out.push(classify(&t)); } cur.clear(); dollar = false; }
             _ => cur.push(c),
         }
         i += 1;
@@ -58,6 +85,9 @@ pub fn classify(t: &str) -> Statement {
         }
         "INSERT" | "UPDATE" | "DELETE" | "REPLACE" | "MERGE" | "LOAD" | "CALL" | "DO" | "HANDLER" | "UPSERT" | "COPY" => Kind::Write,
         "CREATE" | "ALTER" | "DROP" | "TRUNCATE" | "RENAME" | "GRANT" | "REVOKE" | "COMMENT" | "ANALYZE" | "OPTIMIZE" | "REPAIR" | "FLUSH" | "PURGE" | "INSTALL" | "UNINSTALL" => Kind::Schema,
+        // an Oracle PL/SQL block can change anything; BEGIN alone (or BEGIN TRANSACTION / WORK) starts a transaction
+        "BEGIN" if !matches!(w.get(1).map(String::as_str), None | Some("TRANSACTION") | Some("WORK") | Some("TRAN") | Some("ISOLATION") | Some("READ")) => Kind::Write,
+        "DECLARE" => Kind::Write,
         "BEGIN" | "START" | "COMMIT" | "ROLLBACK" | "SAVEPOINT" | "RELEASE" | "XA" | "LOCK" | "UNLOCK" => Kind::Tx,
         "SET" if w.iter().any(|x| x == "AUTOCOMMIT" || x == "TRANSACTION") => Kind::Tx,
         _ => Kind::Other,
@@ -136,5 +166,26 @@ mod at_tests {
         assert_eq!(super::statement_at(s, 15), "UPDATE t SET a = ';' WHERE id = 2");
         assert_eq!(super::statement_at(s, s.len()), "SELECT 3");
         assert_eq!(super::statement_at("SELECT 9;\n", 10), "SELECT 9", "after the last ; on an empty line");
+    }
+}
+
+#[cfg(test)]
+mod dialect_tests {
+    use super::*;
+    #[test]
+    fn postgres_bodies_and_oracle_blocks_stay_whole() {
+        let pg = "CREATE FUNCTION add1(i int) RETURNS int AS $$ BEGIN RETURN i + 1; END; $$ LANGUAGE plpgsql; SELECT add1(2);";
+        let s = split(pg);
+        assert_eq!(s.len(), 2, "{s:?}"); assert_eq!(s[1].verb, "SELECT");
+        let tagged = split("DO $body$ BEGIN PERFORM 1; END $body$; SELECT 1");
+        assert_eq!(tagged.len(), 2, "{tagged:?}");
+        assert_eq!(split("SELECT $1, 'a;b'").len(), 1, "a $1 parameter is not a quote");
+        let ora = "BEGIN\n  UPDATE t SET a = 1;\n  COMMIT;\nEND;\n/\nSELECT * FROM t";
+        let s = split(ora);
+        assert_eq!(s.len(), 2, "{s:?}"); assert_eq!((s[0].kind, s[1].kind), (Kind::Write, Kind::Read), "a PL/SQL block is a change");
+        let proc = "CREATE OR REPLACE PROCEDURE p AS BEGIN NULL; END;\n/\nSELECT 1 FROM dual";
+        assert_eq!(split(proc).len(), 2);
+        assert_eq!(classify("BEGIN").kind, Kind::Tx); assert_eq!(classify("BEGIN TRANSACTION").kind, Kind::Tx);
+        assert_eq!(split("SELECT 1; SELECT 2").len(), 2, "plain SQL still splits");
     }
 }

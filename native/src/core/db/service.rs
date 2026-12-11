@@ -2,7 +2,7 @@
 //! runtime and answer through the window's queue (never waiting while drawing). Manual commit keeps a transaction open
 //! per connection, with the number of changes waiting for Commit.
 use super::config::DbConn;
-use super::driver::{Db, Describe, Rows, TableInfo};
+use super::driver::{Canceller, Db, Describe, Rows, TableInfo};
 use super::tunnel::Tunnel;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -23,7 +23,7 @@ pub enum DbUi {
     Note { conn: String, text: String },
 }
 
-pub struct Open { pub db: AMutex<Db>, pub conn_id: u32, pub tunnel: Mutex<Option<Tunnel>>, pub cfg: DbConn, pub host: String, pub port: u16, pub pass: String, pub tx: Mutex<(bool, u32)> }
+pub struct Open { pub db: AMutex<Db>, pub canceller: Canceller, pub ddl_commits: bool, pub tunnel: Mutex<Option<Tunnel>>, pub cfg: DbConn, pub host: String, pub port: u16, pub pass: String, pub tx: Mutex<(bool, u32)> }
 
 static OPEN: Mutex<Option<HashMap<String, Arc<Open>>>> = Mutex::new(None);
 static UI: Mutex<Option<Box<dyn Fn(DbUi) + Send>>> = Mutex::new(None);
@@ -36,12 +36,17 @@ pub fn is_open(id: &str) -> bool { OPEN.lock().unwrap().as_ref().is_some_and(|m|
 pub async fn connect(cfg: DbConn, pass: String) -> Result<Arc<Open>, String> {
     if let Some(o) = OPEN.lock().unwrap().as_ref().and_then(|m| m.get(&cfg.key()).cloned()) { return Ok(o) }
     let (host, port, tunnel) = match &cfg.ssh {
-        Some(s) => { let (h, p, s2) = (cfg.host.clone(), cfg.port(), s.clone()); let t = tokio::task::spawn_blocking(move || super::tunnel::open(&s2, &h, p)).await.map_err(|e| e.to_string())??; ("127.0.0.1".to_string(), t.port, Some(t)) }
+        Some(s) => {
+            // the SSH password or key passphrase (if one is saved) is handed to ssh by Tern itself, from the Keychain
+            let askpass = super::keychain::get(&format!("{}#ssh", cfg.id)).map(|_| format!("{}#ssh", cfg.id));
+            let (h, p, s2) = (cfg.host.clone(), cfg.port(), s.clone());
+            let t = tokio::task::spawn_blocking(move || super::tunnel::open(&s2, &h, p, askpass.as_deref())).await.map_err(|e| e.to_string())??;
+            ("127.0.0.1".to_string(), t.port, Some(t)) }
         None => (cfg.host.clone(), cfg.port(), None),
     };
-    let db = Db::connect(&host, port, &cfg.user, &pass, &cfg.database).await?;
-    let conn_id = db.id;
-    let o = Arc::new(Open { db: AMutex::new(db), conn_id, tunnel: Mutex::new(tunnel), cfg: cfg.clone(), host, port, pass, tx: Mutex::new((false, 0)) });
+    let db = Db::connect(&cfg, &host, port, &pass).await?;
+    let (canceller, ddl_commits) = (db.canceller(), db.ddl_commits());
+    let o = Arc::new(Open { db: AMutex::new(db), canceller, ddl_commits, tunnel: Mutex::new(tunnel), cfg: cfg.clone(), host, port, pass, tx: Mutex::new((false, 0)) });
     OPEN.lock().unwrap().get_or_insert_with(HashMap::new).insert(cfg.key(), o.clone());
     Ok(o)
 }
@@ -59,12 +64,14 @@ pub async fn run(o: &Arc<Open>, tab: &str, sql: &str, limit: usize) -> Result<Ro
     let st = super::safety::classify(sql);
     let manual = !o.cfg.auto_commit();
     let mut d = o.db.lock().await;
-    if manual && st.kind == Kind::Write { let mut t = o.tx.lock().unwrap().clone(); if !t.0 { drop(t); d.exec("START TRANSACTION").await?; t = (true, 0); *o.tx.lock().unwrap() = t; } }
+    // a change joins the transaction (PostgreSQL's schema changes too: they can be rolled back there)
+    let joins = st.kind == Kind::Write || (st.kind == Kind::Schema && !o.ddl_commits);
+    if manual && joins { let open = o.tx.lock().unwrap().0; if !open { d.begin().await?; *o.tx.lock().unwrap() = (true, 0); } }
     let r = d.run(sql, limit, 0).await;
     drop(d);
     match st.kind {
-        Kind::Write if manual && r.is_ok() => { let mut t = o.tx.lock().unwrap(); t.1 += 1; let (a, b) = *t; drop(t); emit(DbUi::Tx { conn: o.cfg.id.clone(), open: a, pending: b }); }
-        Kind::Schema | Kind::Tx => { *o.tx.lock().unwrap() = (false, 0); emit(DbUi::Tx { conn: o.cfg.id.clone(), open: false, pending: 0 }); }
+        _ if joins && manual && r.is_ok() => { let mut t = o.tx.lock().unwrap(); t.1 += 1; let (a, b) = *t; drop(t); emit(DbUi::Tx { conn: o.cfg.id.clone(), open: a, pending: b }); }
+        Kind::Schema | Kind::Tx if r.is_ok() || st.kind == Kind::Tx => { *o.tx.lock().unwrap() = (false, 0); emit(DbUi::Tx { conn: o.cfg.id.clone(), open: false, pending: 0 }); }
         _ => {}
     }
     let _ = tab;
@@ -76,10 +83,11 @@ pub async fn run_held(o: &Arc<Open>, sql: &str, hold: bool) -> Result<Rows, Stri
     let st = super::safety::classify(sql);
     let mut d = o.db.lock().await;
     let open = o.tx.lock().unwrap().0;
-    if (hold || open) && st.kind == Kind::Write && !open { d.exec("START TRANSACTION").await?; *o.tx.lock().unwrap() = (true, 0); }
+    let joins = st.kind == Kind::Write || (st.kind == Kind::Schema && !o.ddl_commits);
+    if (hold || open) && joins && !open { d.begin().await?; *o.tx.lock().unwrap() = (true, 0); }
     let r = d.run(sql, 50, 0).await;
     drop(d);
-    if r.is_ok() { match st.kind { Kind::Write if o.tx.lock().unwrap().0 => { o.tx.lock().unwrap().1 += 1; } Kind::Schema => { *o.tx.lock().unwrap() = (false, 0); } _ => {} } }
+    if r.is_ok() { match st.kind { _ if joins && o.tx.lock().unwrap().0 => { o.tx.lock().unwrap().1 += 1; } Kind::Schema => { *o.tx.lock().unwrap() = (false, 0); } _ => {} } }
     r
 }
 pub async fn commit(o: &Arc<Open>, keep: bool) -> Result<(), String> {
@@ -90,4 +98,10 @@ pub async fn commit(o: &Arc<Open>, keep: bool) -> Result<(), String> {
     Ok(())
 }
 /// Stop the running statement of this connection (from a second connection).
-pub async fn cancel(o: &Arc<Open>) -> Result<(), String> { super::driver::cancel(&o.host, o.port, &o.cfg.user, &o.pass, o.conn_id).await }
+pub async fn cancel(o: &Arc<Open>) -> Result<(), String> {
+    match o.canceller.clone() {
+        Canceller::My { conn_id } => super::driver::cancel(&o.host, o.port, &o.cfg.user, &o.pass, conn_id).await,
+        Canceller::Pg(t) => t.cancel_query(super::pg::tls()).await.map_err(|e| e.to_string()),
+        Canceller::Ora(c) => tokio::task::spawn_blocking(move || c.break_execution().map_err(super::ora::err)).await.map_err(|e| e.to_string())?,
+    }
+}

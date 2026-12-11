@@ -7,8 +7,8 @@ pub enum Engine { #[default] Mariadb, Mysql, Postgres, Oracle }
 impl Engine {
     pub fn label(self) -> &'static str { match self { Engine::Mariadb => "MariaDB", Engine::Mysql => "MySQL", Engine::Postgres => "PostgreSQL", Engine::Oracle => "Oracle" } }
     pub fn default_port(self) -> u16 { match self { Engine::Mariadb | Engine::Mysql => 3306, Engine::Postgres => 5432, Engine::Oracle => 1521 } }
-    /// Ready in this version (the rest are on the way).
-    pub fn ready(self) -> bool { matches!(self, Engine::Mariadb | Engine::Mysql) }
+    /// Ready in this version.
+    pub fn ready(self) -> bool { true }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -58,11 +58,20 @@ pub struct DbConn {
     /// tables and columns Claude does not see (a column as "table.column")
     #[serde(default)] pub hidden: Vec<String>,
     /// a console's own database session (not saved): its key in the open sessions; the password stays the connection's
+    /// the schema a console works in (not saved): PostgreSQL search_path, Oracle CURRENT_SCHEMA, MariaDB the database
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub schema: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")] pub session: Option<String>,
 }
 impl DbConn {
     /// The open session this configuration uses: a console's own, or the connection's.
     pub fn key(&self) -> String { self.session.clone().unwrap_or_else(|| self.id.clone()) }
+    /// What the tree's level under the connection opens by itself, and a new console works in: MariaDB's database, or
+    /// PostgreSQL's "public" schema, or the Oracle user's own schema.
+    pub fn default_db(&self) -> String {
+        match self.engine { Engine::Postgres => "public".into(), Engine::Oracle => self.user.to_uppercase(), _ => self.database.clone() }
+    }
+    /// The word for the level under a connection.
+    pub fn level_word(&self) -> &'static str { match self.engine { Engine::Postgres | Engine::Oracle => "schema", _ => "database" } }
     pub fn port(&self) -> u16 { if self.port == 0 { self.engine.default_port() } else { self.port } }
     pub fn auto_commit(&self) -> bool { self.auto_commit.unwrap_or(self.env.auto_commit()) }
     /// Claude's writes here run in a transaction you commit (always on staging and prod).

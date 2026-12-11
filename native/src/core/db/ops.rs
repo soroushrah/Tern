@@ -24,6 +24,8 @@ pub enum DbOp {
     Explain { sql: String },
     RowsTouched { sql: String },
     Commit { keep: bool },
+    /// the SSH password (or key passphrase), kept in the Keychain of the Mac that connects
+    SetSshPassword { password: String },
     /// what waits for Commit on this connection
     TxState,
     Cancel,
@@ -36,7 +38,11 @@ fn tx_of(o: &service::Open) -> Value { let (open, pending) = *o.tx.lock().unwrap
 /// Run a request here.
 pub async fn exec(cfg: DbConn, op: DbOp) -> Result<Value, String> {
     if let DbOp::SetPassword { password } = &op { super::keychain::set(&cfg.id, password)?; return Ok(json!(true)) }
-    if let DbOp::Disconnect = op { service::disconnect(&cfg.key()).await; return Ok(json!(true)) }
+    if let DbOp::SetSshPassword { password } = &op { super::keychain::set(&format!("{}#ssh", cfg.id), password)?; return Ok(json!(true)) }
+    if let DbOp::Disconnect = op { service::disconnect(&cfg.key()).await; service::disconnect(&format!("{}#read", cfg.key())).await; return Ok(json!(true)) }
+    // Claude's reads use a session of their own: they never touch a transaction of yours (in MariaDB a read-only
+    // transaction would otherwise commit the changes you have waiting)
+    let cfg = if matches!(op, DbOp::Read { .. }) { let mut c = cfg; c.session = Some(format!("{}#read", c.key())); c } else { cfg };
     let o = match service::get(&cfg.key()) {
         Some(o) => o,
         None => { let pass = super::keychain::get(&cfg.id).unwrap_or_default(); service::connect(cfg.clone(), pass).await? }
@@ -55,7 +61,7 @@ pub async fn exec(cfg: DbConn, op: DbOp) -> Result<Value, String> {
         DbOp::RowsTouched { sql } => json!(o.db.lock().await.rows_touched(&sql).await),
         DbOp::Commit { keep } => { service::commit(&o, keep).await?; json!({"tx": tx_of(&o)}) }
         DbOp::Cancel => { service::cancel(&o).await?; json!(true) }
-        DbOp::Disconnect | DbOp::SetPassword { .. } => unreachable!(),
+        DbOp::Disconnect | DbOp::SetPassword { .. } | DbOp::SetSshPassword { .. } => unreachable!(),
     })
 }
 

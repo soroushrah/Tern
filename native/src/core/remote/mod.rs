@@ -563,9 +563,12 @@ mod link_tests {
             until(&l, |s| s.online()).await;
             let cfg = serde_json::json!({"id": "remote-db-test", "name": "shop on the other Mac", "engine": "mariadb", "host": "127.0.0.1", "port": 33099, "user": "root", "database": "shop", "env": "staging", "allow": {"schema": true, "read": true, "write": true, "ddl": false}});
             let root = p.hdir.to_string_lossy().to_string();
-            l.call(Op::Call { f: "db_guest".into(), args: serde_json::json!({"root": root, "conns": [cfg]}) }).await.unwrap();
+            // kept on the other Mac (it owns the folder): Claude there finds it, and so does its own Tern
+            l.call(Op::Call { f: "dbstore".into(), args: serde_json::json!({"op": "put", "conn": cfg, "folder": root}) }).await.unwrap();
             let (r, conns) = crate::core::db::mcp::conns_for(&format!("{root}/src"));
             assert_eq!((r.as_str(), conns.len()), (root.as_str(), 1), "Claude on the other Mac sees the project's connection");
+            let back = l.call(Op::Call { f: "dbstore".into(), args: serde_json::json!({"op": "get"}) }).await.unwrap();
+            assert!(back["folders"][root.as_str()]["dbs"][0]["id"] == "remote-db-test", "read back from the other Mac: {back}");
             l.call(Op::Call { f: "db".into(), args: serde_json::json!({"cfg": cfg, "req": {"op": "SetPassword", "password": "tern-test-pw"}}) }).await.unwrap();
             let v = l.call(Op::Call { f: "db".into(), args: serde_json::json!({"cfg": cfg, "req": {"op": "Read", "sql": "SELECT COUNT(*) FROM orders WHERE status = 'paid'", "limit": 5}}) }).await.unwrap();
             assert_eq!(v["rows"][0][0], "12500", "{v}");
@@ -576,6 +579,7 @@ mod link_tests {
             assert_eq!(v["tx"]["pending"].as_u64(), Some(0));
             let _ = l.call(Op::Call { f: "db".into(), args: serde_json::json!({"cfg": cfg, "req": {"op": "Disconnect"}}) }).await;
             crate::core::db::keychain::remove("remote-db-test");
+            let _ = crate::core::db::store::update(|s| s.remove("remote-db-test"));
             l.close();
             let _ = (std::fs::remove_dir_all(&p.hdir), std::fs::remove_dir_all(&p.gdir));
         });

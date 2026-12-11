@@ -263,7 +263,7 @@ impl Workspace {
         if self.chat.live.contains(sid) && self.engines.alive(sid) { return Ok(()) }
         let p = self.proj_of(sid).ok_or("session not found")?; let s = self.sess(sid).ok_or("session not found")?;
         let st = &self.saved.settings;
-        let o = StartOpts { db_tools: !p.dbs.is_empty() || !st.dbs_global.is_empty(), cwd: cwd_of(p, Some(s)), resume: s.convo.cli_id.clone(), mode: s.mode.clone(), model: s.model_pref.clone(), effort: s.effort.clone(), fork: s.fork,
+        let o = StartOpts { db_tools: { let remote = crate::core::remote::is_remote(&p.root); self.db_conns_of(p).iter().any(|c| !(remote && c.from_here)) }, cwd: cwd_of(p, Some(s)), resume: s.convo.cli_id.clone(), mode: s.mode.clone(), model: s.model_pref.clone(), effort: s.effort.clone(), fork: s.fork,
             suggest: st.suggest_prompts, add_dirs: s.add_dirs.clone(), chrome: st.chrome, engine_cli: s.engine.as_deref() == Some("cli") && !crate::core::remote::is_remote(&p.root), tap: st.cli_live != Some(false) };
         let cli = o.engine_cli;
         self.engines.start(sid, o, self.tx.clone())?;
@@ -760,8 +760,7 @@ impl Workspace {
         // Claude's database change on a connection set to Auto: Tern answers the question itself (no card to click)
         let db_auto = match &ev { Ev::Perm { request_id, tool, input, .. } if tool == "mcp__tern-db__db_execute" => {
             let key = input["connection"].as_str().unwrap_or("");
-            let mut conns: Vec<crate::core::db::config::DbConn> = self.proj_of(id).map(|p| p.dbs.clone()).unwrap_or_default();
-            conns.extend(self.saved.settings.dbs_global.iter().cloned());
+            let conns: Vec<crate::core::db::config::DbConn> = self.proj_of(id).map(|p| self.db_conns_of(p)).unwrap_or_default();
             let c = conns.iter().find(|c| c.id == key).or_else(|| conns.iter().find(|c| c.name.eq_ignore_ascii_case(key))).or_else(|| (conns.len() == 1).then(|| &conns[0]));
             c.filter(|c| c.allow.auto_for(input["sql"].as_str().unwrap_or(""))).map(|_| request_id.clone()) }
             _ => None };

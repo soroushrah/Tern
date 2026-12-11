@@ -41,6 +41,11 @@ rand = "0.8"
 hex = "0.4"
 tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "sync", "time", "macros", "process"] }
 mysql_async = { version = "0.37", default-features = false, features = ["minimal", "rustls-tls"] }
+tokio-postgres = "0.7"
+tokio-postgres-rustls = "0.13"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+# Oracle through Oracle's Instant Client, loaded at run time only when an Oracle connection is used (Tern downloads it)
+oracle = "0.6"
 
 [profile.release]
 opt-level = 3

@@ -54,14 +54,11 @@ impl Engines {
             let mut o2 = StartOpts { add_dirs: o.add_dirs.iter().map(|d| super::remote::split(d).map(|(_, p)| p.to_string()).unwrap_or(d.clone())).collect(), ..o };
             let full = std::mem::take(&mut o2.cwd);
             let cwd = super::remote::split(&full).map(|(_, p)| p.to_string()).unwrap_or(full.clone());
-            // Claude's database tools on the other Mac: its installed Tern serves them, with this project's connections
+            // Claude's database tools on the other Mac: its installed Tern serves them, from the connections kept there
             let db = std::mem::take(&mut o2.db_tools);
             let mut args = live_args(&o2);
-            if db {
-                let (_, conns) = super::db::mcp::conns_for(&full);
-                let conns: Vec<_> = conns.into_iter().filter(|c| !c.from_here).collect();
-                if !conns.is_empty() && super::remote::call(&full, "db_guest", serde_json::json!({"root": cwd, "conns": conns})).is_ok() { args.extend(super::db::mcp::session_args(&tern_exe(&full), false)); }
-            }
+            if db { args.extend(super::db::mcp::session_args(&tern_exe(&full), false)); }
+            let _ = &cwd;
             return super::remote::session_start(id, &full, args, o2.model.clone().unwrap_or_default(), tx)
         }
         if o.engine_cli { return self.start_cli(id, o, tx) }
