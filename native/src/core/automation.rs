@@ -81,6 +81,10 @@ impl Step {
             Step::Act { .. } => "Act in an app", Step::Notify { .. } => "Notify", Step::RunTask { .. } => "Run a task" }
     }
     /// A one-line summary for the step card.
+    /// The whole text of a step (the flow shows it when the step is clicked).
+    pub fn full(&self) -> String {
+        match self { Step::Filter { prompt, .. } | Step::Act { prompt, .. } => prompt.clone(), Step::Send { text } | Step::AskMe { text } | Step::Notify { text } => text.clone(), _ => self.summary() }
+    }
     pub fn summary(&self) -> String {
         let cut = |s: &str| { let s = s.replace('\n', " "); if s.chars().count() > 140 { format!("{}…", s.chars().take(140).collect::<String>()) } else { s } };
         match self {
