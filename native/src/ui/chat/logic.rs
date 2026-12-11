@@ -207,6 +207,8 @@ impl Workspace {
         cx.notify();
     }
     pub fn close_session(&mut self, sid: &str, cx: &mut Context<Self>) {
+        // its open tasks fail: whoever handed them hears it, automation runs waiting on it end
+        self.team_task_gone(sid, "Its session was closed", cx);
         self.kill(sid);
         self.panes_ui.remove(sid);
         if let Some(q) = self.project_mut() {

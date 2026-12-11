@@ -17,7 +17,7 @@ pub const DEFAULTS: &[(&str, &str, &[&str])] = &[
     ("GotoPreviousError", "Previous Error", &["shift+f2"]), ("ActivateProjectToolWindow", "Toggle Project Panel", &["meta+1"]), ("ActivateTerminalToolWindow", "Toggle Terminal", &["alt+f12"]),
     ("Tern.SendToClaude", "Send Selection to Claude", &["meta+alt+k"]), ("Tern.AgentMode", "Agent Mode: hide the file tree, give Claude the room", &["meta+alt+a"]),
     ("Tern.NewWorktreeSession", "New Claude Session in a Git Worktree", &["meta+alt+w"]), ("Tern.Run", "Run Tasks (scripts, Capacitor, builds)…", &["ctrl+r"]),
-    ("Tern.ToggleClaude", "Toggle Claude Panel", &["meta+`", "meta+2"]), ("Tern.NewSession", "New Claude Session", &["meta+alt+n"]), ("Tern.SwitchProject", "Switch Project", &["meta+alt+p"]),
+    ("Tern.ToggleClaude", "Toggle Claude Panel", &["meta+`", "meta+2"]), ("Tern.Agents", "Show Agents", &["meta+3"]), ("Tern.Inbox", "Agents Inbox", &["meta+alt+i"]), ("Tern.NewSession", "New Claude Session", &["meta+alt+n"]), ("Tern.SwitchProject", "Switch Project", &["meta+alt+p"]),
     ("Tern.ReviewChanges", "Review Changes", &["meta+alt+d"]), ("Tern.OpenFolder", "Open Folder…", &[]), ("ShowSettings", "Settings", &["meta+,"]), ("Tern.ToggleTheme", "Toggle Light/Dark Theme", &[]),
 ];
 

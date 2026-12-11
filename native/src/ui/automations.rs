@@ -16,6 +16,10 @@ pub struct AutoState {
     /// checks running now (a watch's Claude call): automation ids
     pub checking: std::collections::HashSet<String>,
     pub tick: u64,
+    /// the start of today on this Mac (ms), kept by the 20 s tick (the views read it, never the clock)
+    pub day0: u64,
+    /// "Check now" results not to start runs: automation id → its found items, for the page
+    pub peek: std::collections::HashMap<String, Result<Vec<Item>, String>>,
 }
 
 fn emit(tag: String, r: Result<Value, String>) { crate::core::remote::emit_db(tag, r) }
@@ -47,15 +51,22 @@ impl Workspace {
     /// Sessions an automation's runs started (theirs: their files do not trigger it again; free ones are reused).
     fn auto_sessions(&self, aid: &str) -> Vec<String> {
         let mut v: Vec<String> = self.saved.automations.iter().find(|a| a.id == aid).map(|a| a.runs.iter().filter_map(|r| r.session.clone()).collect()).unwrap_or_default();
-        v.dedup(); v.retain(|s| self.sess(s).is_some()); v
+        v.sort(); v.dedup(); v.retain(|s| self.sess(s).is_some()); v
     }
 
     /// Every 20 s: schedules and watches that are due, files that changed, waits that ran out.
     pub fn auto_tick(&mut self, cx: &mut Context<Self>) {
         if std::env::var("TERN_NO_ENGINE").is_ok() && std::env::var("TERN_AUTOMATION_FAKE").is_err() { return }
-        if self.saved.automations_paused { return }
         let now = au::now();
         let (hm, day0, wd) = local_now();
+        self.auto.day0 = day0;
+        // a "Wait for the report" with a time limit that ran out (also while paused or off)
+        let all: Vec<Automation> = self.saved.automations.clone();
+        for a in &all {
+            let late: Vec<(String, usize)> = a.runs.iter().filter(|r| r.status == "waiting" && r.wait_since > 0).filter_map(|r| match a.steps.get(r.at) { Some(Step::WaitReport { minutes }) if *minutes > 0 && now.saturating_sub(r.wait_since) > *minutes as u64 * 60_000 => Some((r.id.clone(), *minutes as usize)), _ => None }).collect();
+            for (rid, m) in late { self.auto_finish(&a.id, &rid, "failed", &format!("No report within {m} min"), cx); }
+        }
+        if self.saved.automations_paused { self.persist(); return }
         let list: Vec<Automation> = self.saved.automations.iter().filter(|a| a.enabled).cloned().collect();
         for a in list {
             match &a.trigger {
@@ -70,7 +81,7 @@ impl Workspace {
                     std::thread::spawn(move || { let r = au::claude_call(&p, m.as_deref(), &cwd, lim); emit(format!("auto\u{1}watch\u{1}{aid}"), r.map(|(t, c)| json!({"text": t, "cost": c}))); });
                 }
                 Trigger::Files { pattern } => {
-                    let Some(root) = a.project.clone().or_else(|| self.project().map(|p| p.root.clone())) else { continue };
+                    let Some(root) = a.project.clone().filter(|r| !r.is_empty()) else { continue };
                     let cur: std::collections::HashMap<String, u64> = au::file_stamps(&root, pattern).into_iter().collect();
                     let before = self.auto.stamps.insert(a.id.clone(), cur.clone());
                     if let Some(before) = before {
@@ -82,9 +93,6 @@ impl Workspace {
                 }
                 _ => {}
             }
-            // a "Wait for the report" with a time limit that ran out
-            let late: Vec<(String, usize)> = a.runs.iter().filter(|r| r.status == "waiting" && r.wait_since > 0).filter_map(|r| match a.steps.get(r.at) { Some(Step::WaitReport { minutes }) if *minutes > 0 && now.saturating_sub(r.wait_since) > *minutes as u64 * 60_000 => Some((r.id.clone(), *minutes as usize)), _ => None }).collect();
-            for (rid, m) in late { self.auto_finish(&a.id, &rid, "failed", &format!("No report within {m} min"), cx); }
         }
         self.persist();
     }
@@ -102,11 +110,13 @@ impl Workspace {
                         let fresh: Vec<Item> = items.iter().filter(|i| !a.seen.contains(&i.id)).cloned().collect();
                         // the first check only notes what is there already (unless asked to work on it too)
                         let quiet = !a.primed && a.skip_existing;
+                        // at most 5 runs a check; the rest wait for the next check (seen only once started)
+                        let take: Vec<Item> = if quiet { fresh.clone() } else { fresh.iter().take(5).cloned().collect() };
                         if let Some(x) = self.auto_mut(aid) {
-                            for i in &fresh { x.seen.push(i.id.clone()); } let n = x.seen.len(); if n > 2000 { x.seen.drain(..n - 2000); }
+                            for i in &take { x.seen.push(i.id.clone()); } let n = x.seen.len(); if n > 2000 { x.seen.drain(..n - 2000); }
                             x.primed = true; x.cost += cost; x.last_found = Some((items.len() as u32, if quiet { 0 } else { fresh.len() as u32 })); x.last_error = None;
                         }
-                        if !quiet { for i in fresh.into_iter().take(5) { self.auto_start(aid, i, false, cx); } }
+                        if !quiet { for i in take { self.auto_start(aid, i, false, cx); } }
                     }
                     Err(e) => { if let Some(a) = self.auto_mut(aid) { a.last_error = Some(e.chars().take(300).collect()); a.last_found = None; } }
                 }
@@ -124,6 +134,13 @@ impl Workspace {
                     (_, _) => { if let Some(run) = self.auto_run_mut(aid, rid) { if let Some(s) = run.steps.get_mut(at) { *s = "failed".into(); } } self.auto_finish(aid, rid, "failed", &format!("Step failed: {text}"), cx); }
                 }
             }
+            ["peek", aid] => {
+                self.auto.checking.remove(*aid);
+                let res = r.map(|v| au::parse_items(v["text"].as_str().unwrap_or(""))).map_err(|e| e.chars().take(400).collect::<String>());
+                if let (Ok(v), Some(x)) = (&res, self.auto_mut(aid)) { x.last_error = None; x.last_found = Some((v.len() as u32, v.iter().filter(|i| !x.seen.contains(&i.id)).count() as u32)); }
+                if let (Err(e), Some(x)) = (&res, self.auto_mut(aid)) { x.last_error = Some(e.clone()); }
+                self.auto.peek.insert(aid.to_string(), res);
+            }
             ["hook", token] => {
                 let body = r.ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default();
                 if self.saved.automations_paused { return }
@@ -135,6 +152,24 @@ impl Workspace {
         self.persist(); cx.notify();
     }
 
+    /// Check now: a watcher's check once, its items shown on its page (no runs start, nothing is marked seen).
+    pub fn auto_check_now(&mut self, aid: &str, cx: &mut Context<Self>) {
+        let Some(a) = self.saved.automations.iter().find(|a| a.id == aid).cloned() else { return };
+        let Trigger::Watch { prompt, model, .. } = &a.trigger else { self.flash("Only watchers check an app", cx); return };
+        if !self.auto.checking.insert(aid.to_string()) { return }
+        let cwd = a.project.clone().unwrap_or_default(); let (p, m, id, lim) = (au::watch_prompt(prompt), model.clone(), aid.to_string(), limit_for(&a.trigger));
+        std::thread::spawn(move || { let r = au::claude_call(&p, m.as_deref(), &cwd, lim); emit(format!("auto\u{1}peek\u{1}{id}"), r.map(|(t, c)| json!({"text": t, "cost": c}))); });
+        cx.notify();
+    }
+    /// A session closed or its task cancelled: its open tasks fail, whoever asked hears it, runs waiting on it end.
+    pub fn team_task_gone(&mut self, sid: &str, why: &str, cx: &mut Context<Self>) {
+        let mut ended: Vec<crate::core::team::TeamTask> = vec![];
+        for p in self.saved.projects.iter_mut() { for t in p.team.iter_mut().filter(|t| t.to == sid && (t.status == "sent" || t.status == "working")) { t.status = "cancelled".into(); t.done_at = Some(team::now()); t.report = Some(why.to_string()); ended.push(t.clone()); } }
+        for t in ended {
+            if !t.from.is_empty() && t.from != sid && self.sess(&t.from).is_some() { self.send(format!("{}{} · {} (task {}, cancelled)\n\n{why}", team::REPORT_MARK, self.sess(sid).map(|s| s.title.clone()).unwrap_or("a session".into()), t.title, t.id), Some(t.from.clone()), vec![], cx); }
+            if let Some(run) = t.run.clone() { if let Some(aid) = self.saved.automations.iter().find(|a| a.runs.iter().any(|r| r.id == run)).map(|a| a.id.clone()) { self.auto_finish(&aid, &run, "failed", why, cx); } }
+        }
+    }
     /// A run starts for one item (Run now, Test, a trigger, a webhook…). `dry`: a test run.
     pub fn auto_start(&mut self, aid: &str, item: Item, dry: bool, cx: &mut Context<Self>) -> Option<String> {
         let a = self.saved.automations.iter().find(|a| a.id == aid)?.clone();
@@ -186,7 +221,7 @@ impl Workspace {
                     // never more than 3 sessions of one automation: a free one of its own is used again
                     let own_free = self.auto_sessions(aid).into_iter().filter(|s| self.sess(s).is_some_and(|x| !matches!(x.convo.status, crate::core::session::Status::Working | crate::core::session::Status::Waiting))).collect::<Vec<_>>();
                     let sid = if reuse { self.team_find(&pid, &name) } else if self.auto_sessions(aid).len() >= 3 { own_free.first().cloned() } else { None };
-                    let sid = match sid { Some(s) => Ok(s), None => self.team_new_session(&pid, &name, model, effort, mode, worktree, cx) };
+                    let sid = match sid { Some(s) => Ok(s), None => self.team_new_session(&pid, &name, model, effort, mode, worktree, cx).inspect(|s| { if let Some(x) = self.sess_mut(s) { x.role = Some("automation".into()); } }) };
                     match sid { Ok(s) => { if let Some(r) = self.auto_run_mut(aid, rid) { r.session = Some(s.clone()); } let t = self.sess(&s).map(|x| x.title.clone()).unwrap_or_default(); self.auto_step_done(aid, rid, at, &format!("Session: {t}")); }
                         Err(e) => { self.auto_finish(aid, rid, "failed", &e, cx); return } }
                 }
@@ -234,6 +269,8 @@ impl Workspace {
     }
     /// The user (or Claude for them) answered an Ask me step: Go on / Stop.
     pub fn auto_answer(&mut self, aid: &str, rid: &str, go: bool, cx: &mut Context<Self>) {
+        let asking = self.saved.automations.iter().find(|a| a.id == aid).is_some_and(|a| a.runs.iter().any(|r| r.id == rid && r.status == "waiting" && matches!(a.steps.get(r.at), Some(Step::AskMe { .. }))));
+        if !asking { for p in self.saved.projects.iter_mut() { for i in p.inbox.iter_mut().filter(|i| i.kind == "ask" && i.task.as_deref() == Some(rid)) { i.state = "dismissed".into(); } } self.flash("That question is not waiting any more", cx); return }
         let at = self.auto_run_mut(aid, rid).map(|r| r.at).unwrap_or(0);
         for p in self.saved.projects.iter_mut() { for i in p.inbox.iter_mut().filter(|i| i.kind == "ask" && i.task.as_deref() == Some(rid)) { i.state = if go { "approved".into() } else { "dismissed".into() }; } }
         if go { if let Some(r) = self.auto_run_mut(aid, rid) { r.status = "running".into(); } self.auto_step_done(aid, rid, at, "You said go on"); self.auto_advance(aid, rid, cx); }
@@ -246,7 +283,7 @@ impl Workspace {
             r.status = status.into(); r.ended = Some(au::now()); if !note.is_empty() { r.log.push(note.chars().take(2000).collect()); }
             for s in r.steps.iter_mut() { if s == "running" || s == "waiting" { *s = if status == "done" { "done".into() } else { "failed".into() }; } else if s == "pending" && status != "done" { *s = "skipped".into(); } }
         }
-        for p in self.saved.projects.iter_mut() { for i in p.inbox.iter_mut().filter(|i| i.kind == "ask" && i.task.as_deref() == Some(rid) && i.state == "new") { i.state = "dismissed".into(); } }
+        for p in self.saved.projects.iter_mut() { for i in p.inbox.iter_mut().filter(|i| i.kind == "ask" && i.task.as_deref() == Some(rid) && (i.state == "new" || i.state == "seen")) { i.state = "dismissed".into(); } }
         let run = self.saved.automations.iter().find(|a| a.id == aid).and_then(|a| a.runs.iter().find(|r| r.id == rid)).cloned();
         // finished work goes to the Inbox, with the project's checks (runs that decided "no", and test runs, stay in the history)
         if let (Some(run), "done" | "failed") = (run, status) {
@@ -286,7 +323,18 @@ impl Workspace {
     pub fn auto_next(&self, a: &Automation) -> Option<String> {
         if !a.enabled || self.saved.automations_paused { return None }
         match &a.trigger {
-            Trigger::Schedule { at: Some(t), days, .. } => Some(if days.is_empty() { format!("at {t}") } else { format!("{} at {t}", days.join(", ")) }),
+            Trigger::Schedule { at: Some(t), days, .. } => {
+                let (hm, day0, wd) = local_now();
+                let (h, m) = t.split_once(':').map(|(h, m)| (h.trim().parse::<u32>().unwrap_or(9), m.trim().parse::<u32>().unwrap_or(0))).unwrap_or((9, 0));
+                let today_ok = days.is_empty() || days.iter().any(|d| d.to_lowercase().starts_with(&wd[..3.min(wd.len())]));
+                let ran_today = a.last_check >= day0;
+                if today_ok && hm < (h, m) { return Some(format!("today {t}")) }
+                if today_ok && !ran_today && hm >= (h, m) { return Some("soon".into()) }
+                const W: [&str; 7] = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"];
+                let i = W.iter().position(|d| wd.starts_with(d)).unwrap_or(0);
+                for k in 1..=7 { let d = W[(i + k) % 7]; if days.is_empty() || days.iter().any(|x| x.to_lowercase().starts_with(d)) { return Some(if k == 1 { format!("tomorrow {t}") } else { format!("{} {t}", d[..1].to_uppercase() + &d[1..]) }) } }
+                Some(format!("at {t}"))
+            }
             Trigger::Schedule { every_min, at: None, .. } | Trigger::Watch { every_min, .. } => { let left = (a.last_check + (*every_min).max(1) as u64 * 60_000).saturating_sub(au::now()); Some(if left < 30_000 { "soon".into() } else { format!("in {} min", (left + 30_000) / 60_000) }) }
             _ => None,
         }
@@ -297,10 +345,27 @@ fn first_line(s: &str) -> String { s.lines().find(|l| !l.trim().is_empty()).unwr
 
 /// This Mac's local time: (hour, minute), the start of today (ms), and the weekday ("mon" … "sun").
 pub fn local_now() -> ((u32, u32), u64, String) {
-    let out = std::process::Command::new("/bin/date").arg("+%H %M %s %a").output().ok().map(|o| String::from_utf8_lossy(&o.stdout).to_string()).unwrap_or_default();
-    let parts: Vec<&str> = out.split_whitespace().collect();
-    let v: Vec<u64> = parts.iter().take(3).filter_map(|x| x.parse().ok()).collect();
-    if v.len() < 3 { return ((0, 0), 0, String::new()) }
-    let (h, m, s) = (v[0], v[1], v[2]);
-    ((h as u32, m as u32), (s - h * 3600 - m * 60 - (s % 60)) * 1000, parts.get(3).map(|d| d.to_lowercase()).unwrap_or_default())
+    // this Mac's clock and time zone (localtime_r: no process, cheap enough for every redraw)
+    #[repr(C)] struct Tm { sec: i32, min: i32, hour: i32, mday: i32, mon: i32, year: i32, wday: i32, yday: i32, isdst: i32, gmtoff: i64, zone: *const i8 }
+    unsafe extern "C" { fn localtime_r(t: *const i64, out: *mut Tm) -> *mut Tm; }
+    let s = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+    let mut tm = Tm { sec: 0, min: 0, hour: 0, mday: 0, mon: 0, year: 0, wday: 0, yday: 0, isdst: 0, gmtoff: 0, zone: std::ptr::null() };
+    if unsafe { localtime_r(&s, &mut tm) }.is_null() { return ((0, 0), 0, String::new()) }
+    let into_day = tm.hour as i64 * 3600 + tm.min as i64 * 60 + tm.sec as i64;
+    const D: [&str; 7] = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"];
+    ((tm.hour as u32, tm.min as u32), ((s - into_day).max(0) as u64) * 1000, D[tm.wday.clamp(0, 6) as usize].to_string())
+}
+#[cfg(test)]
+mod clock_tests {
+    #[test]
+    fn the_local_clock_matches_date() {
+        let ((h, m), day0, wd) = super::local_now();
+        let out = String::from_utf8_lossy(&std::process::Command::new("/bin/date").arg("+%H %M %a").output().unwrap().stdout).to_lowercase();
+        let p: Vec<&str> = out.split_whitespace().collect();
+        let (dh, dm): (u32, u32) = (p[0].parse().unwrap(), p[1].parse().unwrap());
+        assert!(dh == h && (dm as i64 - m as i64).abs() <= 1, "{h}:{m} vs {out}");
+        assert_eq!(wd, p[2]);
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
+        assert!(now >= day0 && now - day0 < 86_400_000 && (now - day0) / 3_600_000 == h as u64 || (now - day0) / 3_600_000 == h as u64 + 1);
+    }
 }
