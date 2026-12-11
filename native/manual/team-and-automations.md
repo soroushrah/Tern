@@ -88,7 +88,9 @@ steps) in their own words. Text read from apps is passed to Claude as data, mark
   "N checks fail" with the last lines: proof that does not depend on the agent's own word.
 - **Fix until the checks pass**: `tern_project_checks` {fix_tries: 2} (0 = off). When the checks fail on finished
   work, Tern sends it back by itself to the session that did it, with the failing output, as "Fix the checks (1/2)";
-  the Inbox then gets the fixed work (or the last try, with its failures). Ask Claude "fix until the tests pass".
+  the Inbox then gets the fixed work (or the last try, with its failures). A fix round that changed no file (the
+  session says why, e.g. the checks and its task disagree) ends the tries at once: it is in the Inbox for the user.
+  Ask Claude "fix until the tests pass".
 - The Inbox is a list, one line per item (✓ or ✗, title, files changed, a "checks pass" / "N checks fail" chip, state,
   when); the open item shows "▸ What was asked" (the brief, to compare), the report (formatted), the changed files
   (click one to open it), and either "VERIFIED BY TERN" with each check's result, "Tern is running the checks…", or

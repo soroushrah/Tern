@@ -74,7 +74,7 @@ impl Workspace {
                         if let Some(r) = s("role") { if let Some(x) = self.sess_mut(&sid) { x.role = Some(r); } }
                         let title = self.sess(&sid).map(|x| x.title.clone()).unwrap_or_default();
                         let mut out = format!("Added {title} (id {sid}).");
-                        if let Some(task) = s("task") { match self.team_send(&pid, me.as_deref(), &sid, "", &task, None, cx) { Ok(t) => out.push_str(&format!(" It got task {}; its report comes back to you.", t.id)), Err(e) => out.push_str(&format!(" The task was not sent: {e}")) } }
+                        if let Some(task) = s("task") { match self.team_send(&pid, me.as_deref(), &sid, &s("task_title").unwrap_or_default(), &task, None, cx) { Ok(t) => out.push_str(&format!(" It got task {}; its report comes back to you.", t.id)), Err(e) => out.push_str(&format!(" The task was not sent: {e}")) } }
                         self.persist(); reply(Ok(out))
                     }
                 }

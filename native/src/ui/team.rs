@@ -131,8 +131,11 @@ impl Workspace {
         let Some(item) = p.inbox.iter().find(|i| i.id == iid).cloned() else { return };
         if item.state != "new" && item.state != "seen" { return }
         let Some(sid) = item.sid.clone() else { return };
-        let round = item.task.as_ref().and_then(|t| p.team.iter().find(|x| &x.id == t)).map(|t| t.fix_round).unwrap_or(0);
+        let task = item.task.as_ref().and_then(|t| p.team.iter().find(|x| &x.id == t)).cloned();
+        let round = task.as_ref().map(|t| t.fix_round).unwrap_or(0);
         if round >= p.checks_fix { return }
+        // a fix round that changed nothing (the session explained why instead): another try would change nothing either
+        if round > 0 && task.as_ref().is_some_and(|t| t.files.is_empty()) && item.files.is_empty() && !self.chat.team_touched.get(&sid).is_some_and(|f| !f.is_empty()) { return }
         let out: String = failed.iter().map(|(c, o)| format!("$ {c}\n{}", o.lines().rev().take(25).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n"))).collect::<Vec<_>>().join("\n\n");
         let brief = format!("Tern's checks fail on your last work. Fix it so they pass, then say what you changed.\n\n{out}");
         let title = format!("Fix the checks ({}/{})", round + 1, p.checks_fix);

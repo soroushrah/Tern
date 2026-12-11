@@ -2725,15 +2725,22 @@ fn runs_stay_stopped_and_reports_always_land(cx: &mut TestAppContext) {
     assert!(cx.read(|cx| ws.read(cx).saved.automations.iter().find(|a| a.id == "au8").unwrap().runs.is_empty()), "turned on after its time: waits for tomorrow");
     assert!(ask(cx, "tern_automation", json!({"op": "save", "automation": {"name": "Bad files", "trigger": {"kind": "files", "pattern": "src/{a,b"}, "steps": []}})).is_err(), "an unreadable pattern is refused");
     // fix until the checks pass: a failing check sends the work back once
-    assert!(ask(cx, "tern_project_checks", json!({"checks": ["false"], "fix_tries": 1})).unwrap().contains("up to 1"));
+    assert!(ask(cx, "tern_project_checks", json!({"checks": ["false"], "fix_tries": 2})).unwrap().contains("up to 2"));
     let pid = cx.read(|cx| ws.read(cx).project().unwrap().id.clone());
     let t = cx.update(|cx| ws.update(cx, |w, cx| w.team_send(&pid, Some("s-mgr"), "s-w1", "Make it pass", "Do it", None, cx))).unwrap();
     finish_turn(cx, h, &ws, "s-w1", "Done, I think.");
-    wait_for(cx, h, "the fix task", |cx| cx.read(|cx| ws.read(cx).project().unwrap().team.iter().any(|x| x.title.starts_with("Fix the checks (1/1)"))));
+    wait_for(cx, h, "the fix task", |cx| cx.read(|cx| ws.read(cx).project().unwrap().team.iter().any(|x| x.title.starts_with("Fix the checks (1/2)"))));
     let p = cx.read(|cx| ws.read(cx).project().unwrap().clone());
     assert_eq!(p.inbox.iter().find(|i| i.task.as_deref() == Some(t.id.as_str())).unwrap().state, "sent back");
     let fix = p.team.iter().find(|x| x.title.starts_with("Fix the checks")).unwrap();
     assert!(fix.brief.contains("$ false") && fix.fix_round == 1 && fix.to == "s-w1");
+    // the fix round changes nothing (the worker explains a conflict): no second try, it waits in the Inbox
+    cx.update(|cx| ws.update(cx, |w, _| { w.chat.team_touched.remove("s-w1"); }));
+    finish_turn(cx, h, &ws, "s-w1", "The check and the task disagree; I changed nothing.");
+    wait_for(cx, h, "the checks on the fix round", |cx| cx.read(|cx| ws.read(cx).project().unwrap().inbox.iter().any(|i| i.title.contains("Fix the checks (1/2)") && !i.checks.is_empty())));
+    let p = cx.read(|cx| ws.read(cx).project().unwrap().clone());
+    assert!(!p.team.iter().any(|x| x.title.starts_with("Fix the checks (2/2)")), "no second try when the first changed nothing");
+    assert_eq!(p.inbox.iter().find(|i| i.title.contains("Fix the checks (1/2)")).unwrap().state, "new", "it waits for the user");
     unsafe { std::env::remove_var("TERN_AUTOMATION_FAKE"); }
     let _ = std::fs::remove_dir_all(&root);
 }
