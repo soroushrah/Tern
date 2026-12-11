@@ -1020,10 +1020,10 @@ mod update_tests {
         assert!(matches!(l.state(), super::LinkState::Online { ref version, .. } if version == crate::core::update::current()), "{:?}", l.state());
         // a guest's Claude in a turn: busy until its result
         super::rt().block_on(async { l.start("u1", vec![], home.dir.to_string_lossy().into(), String::new()).await.unwrap(); l.send("u1", r#"{"type":"user","message":"hi"}"#.into()).await.unwrap(); });
-        std::thread::sleep(std::time::Duration::from_millis(300));
+        for _ in 0..60 { if home.host.busy() { break } std::thread::sleep(std::time::Duration::from_millis(50)); } // under load it can take longer than 300 ms
         assert!(home.host.busy(), "a turn is going on there");
         super::rt().block_on(async { l.send("u1", r#"{"type":"result","subtype":"success"}"#.into()).await.unwrap(); });
-        std::thread::sleep(std::time::Duration::from_millis(300));
+        for _ in 0..60 { if !home.host.busy() { break } std::thread::sleep(std::time::Duration::from_millis(50)); }
         assert!(!home.host.busy(), "the turn ended (its result came)");
         // update: a test build is not an installed app, so it says it cannot
         let r = super::update_other(&root);

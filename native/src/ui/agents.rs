@@ -3,7 +3,7 @@
 //! middle shows today's numbers, what needs you (answered right there), what runs now (each worker's current action,
 //! each run's steps lighting up), then what finished; one click opens the details. Everything is set up by asking
 //! Claude (the box at the top, "Edit with Claude"); nothing has to be configured by hand.
-use crate::core::automation::{Automation, Run, Trigger};
+use crate::core::automation::{Automation, Run, Step, Trigger};
 use crate::core::claude::Msg;
 use crate::core::session::Status;
 use crate::core::store::Session;
@@ -143,11 +143,14 @@ impl Workspace {
                 let out = p.team.iter().filter(|x| x.from == s.id && (x.status == "sent" || x.status == "working")).count();
                 let (word, col) = if out > 0 && !matches!(s.convo.status, Status::Working | Status::Waiting) { (format!("waiting for {out} report{}", if out == 1 { "" } else { "s" }), t.mu) } else { (word, col) };
                 let task = p.team.iter().rev().find(|x| x.to == s.id && (x.status == "working" || x.status == "sent")).map(|x| x.title.clone());
-                let doing = if s.convo.status == Status::Working { activity(s).or(task.clone()) } else { task };
-                list.child(row(format!("ag-s-{i}"), on).child(if live { pulse(col).into_any_element() } else { sdot(if s.convo.status == Status::Error { t.red } else { t.bd2 }).into_any_element() })
+                let queued = p.team.iter().filter(|x| x.to == s.id && x.status == "sent").count();
+                let word = if queued > 0 && !live { format!("{queued} queued") } else if queued > 0 { format!("{word} · {queued} queued") } else { word };
+                let doing = if s.convo.status == Status::Working { activity(s).or(task.clone()) } else if queued > 0 { None } else { task };
+                let lit = live || review;
+                list.child(row(format!("ag-s-{i}"), on).child(if live { pulse(col).into_any_element() } else { sdot(if s.convo.status == Status::Error { t.red } else if review { t.green } else { t.bd2 }).into_any_element() })
                     .child(div().flex_1().min_w_0().flex().flex_col()
                         .child(div().flex().items_center().gap(px(6.)).child(div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(s.title.clone())).when(s.role.as_deref() == Some("manager"), |d| d.child(div().flex_none().px(px(5.)).rounded(px(5.)).bg(t.blue.opacity(0.18)).text_color(t.blue).text_size(px(10.)).child("manager"))))
-                        .child(div().text_size(px(11.)).text_color(if live { col } else { t.fa }).overflow_hidden().whitespace_nowrap().text_ellipsis().child(match doing { Some(d) => format!("{word} · {d}"), None => word })))
+                        .child(div().text_size(px(11.)).text_color(if lit { col } else { t.fa }).overflow_hidden().whitespace_nowrap().text_ellipsis().child(match doing { Some(d) => format!("{word} · {d}"), None => word })))
                     .on_click(cx.listener(move |w, _, _, cx| w.agents_pick_session(&sid, cx))))
             };
             for (i, s) in members.iter().enumerate() { list = add(list, s, i, cx); }
@@ -295,7 +298,9 @@ impl Workspace {
         col = col.child(div().flex().flex_col().gap(px(8.)).child(self.section(t, "Now", Some(now.len())))
             .when(now.is_empty(), |d| d.child(div().text_size(px(13.)).text_color(t.fa).child("Nothing is running. Working sessions and automation runs show here, step by step.")))
             .children(now));
-        let coming: Vec<(String, String, String)> = self.saved.automations.iter().filter(|a| matches!(a.trigger, Trigger::Schedule { .. })).filter_map(|a| self.auto_next(a).map(|n| (a.id.clone(), a.name.clone(), n))).collect();
+        let here = self.project().map(|p| p.root.trim_end_matches('/').to_string()).unwrap_or_default();
+        let pname = |a: &Automation| a.project.as_ref().filter(|r| r.trim_end_matches('/') != here).map(|r| self.saved.projects.iter().find(|p| p.root.trim_end_matches('/') == r.trim_end_matches('/')).map(|p| p.name.clone()).unwrap_or_else(|| r.rsplit('/').next().unwrap_or("").to_string()));
+        let coming: Vec<(String, String, String)> = self.saved.automations.iter().filter(|a| matches!(a.trigger, Trigger::Schedule { .. })).filter_map(|a| self.auto_next(a).map(|n| (a.id.clone(), match pname(a) { Some(p) => format!("{} · {p}", a.name), None => a.name.clone() }, n))).collect();
         let watching: Vec<String> = if self.saved.automations_paused { vec![] } else { self.saved.automations.iter().filter(|a| a.enabled && matches!(a.trigger, Trigger::Watch { .. } | Trigger::Webhook { .. } | Trigger::Files { .. } | Trigger::SessionDone { .. })).map(|a| a.name.clone()).collect() };
         if !coming.is_empty() || !watching.is_empty() {
             col = col.child(div().flex().flex_col().gap(px(4.)).child(self.section(t, "Coming up", Some(coming.len())))
@@ -385,6 +390,9 @@ impl Workspace {
             let el = node(i + 1, s.label(), if open { s.full() } else { s.summary() }, &st, i + 1 == a.steps.len());
             flow = flow.child(div().id(SharedString::from(key.clone())).when(long, |d| d.cursor_pointer().on_click(cx.listener(move |w, _, _, cx| { if !w.agents.asked.remove(&key) { w.agents.asked.insert(key.clone()); } cx.notify(); }))).child(el));
         }
+        let lands = if a.steps.iter().any(|s| matches!(s, Step::Session { .. } | Step::Send { .. })) { "Then: its report goes to the Inbox, with the project's checks" } else if a.steps.iter().any(|s| matches!(s, Step::Act { .. })) { "Then: done (the Act step's answer is in the run)" } else { "Then: done (the run keeps its log)" };
+        let proj = a.project.as_ref().map(|r| self.saved.projects.iter().find(|p| p.root.trim_end_matches('/') == r.trim_end_matches('/')).map(|p| p.name.clone()).unwrap_or_else(|| r.clone())).unwrap_or("the project shown".into());
+        flow = flow.child(div().pl(px(38.)).text_size(px(12.)).text_color(t.fa).child(format!("{lands} · works in {proj}")));
         let runs = div().w(px(250.)).flex_grow(1.).flex_shrink_0().flex().flex_col().gap(px(4.)).child(self.section(t, "Runs", Some(a.runs.len())))
             .when(a.runs.is_empty(), |d| d.child(div().text_size(px(12.5)).text_color(t.fa).child(if a.enabled { "Waiting for its trigger. Test runs it safely now." } else { "Turn it on, or Test it first" })))
             .children(a.runs.iter().take(30).map(|r| { let (rid, on) = (r.id.clone(), run.as_ref().is_some_and(|x| x.id == r.id));
@@ -497,27 +505,29 @@ impl Workspace {
                         .child(ghost(t).id("ag-ask-stop").child("Stop").on_click(cx.listener(move |w, _, _, cx| w.auto_answer(&aid2, &rid2, false, cx)))));
                 col = col.child(d); continue
             }
+            let mut body = div().flex().flex_col().gap(px(10.));
             if !i.asked.is_empty() {
-                d = d.child(div().id(SharedString::from(format!("ag-ia-{}", i.id))).cursor_pointer().text_size(px(12.)).text_color(t.fa).hover(|s| s.text_color(t.tx)).child(if asked_open { "▾ What was asked" } else { "▸ What was asked" }).on_click(cx.listener(move |w, _, _, cx| { if !w.agents.asked.remove(&iid_f) { w.agents.asked.insert(iid_f.clone()); } cx.notify(); })))
+                body = body.child(div().id(SharedString::from(format!("ag-ia-{}", i.id))).cursor_pointer().text_size(px(12.)).text_color(t.fa).hover(|s| s.text_color(t.tx)).child(if asked_open { "▾ What was asked" } else { "▸ What was asked" }).on_click(cx.listener(move |w, _, _, cx| { if !w.agents.asked.remove(&iid_f) { w.agents.asked.insert(iid_f.clone()); } cx.notify(); })))
                     .when(asked_open, |x| x.child(div().pl(px(10.)).border_l_2().border_color(t.bd2).text_size(px(12.5)).text_color(t.mu).child(i.asked.chars().take(3000).collect::<String>())));
             }
-            d = d.child(crate::ui::chat::rows::markdown(gpui_kit::ElementId::Name(SharedString::from(format!("ag-md-{}", i.id))), &i.summary.chars().take(6000).collect::<String>(), t, 13., cx));
+            body = body.child(crate::ui::chat::rows::markdown(gpui_kit::ElementId::Name(SharedString::from(format!("ag-md-{}", i.id))), &i.summary.chars().take(6000).collect::<String>(), t, 13., cx));
             if !i.files.is_empty() {
-                d = d.child(div().flex().flex_wrap().items_center().gap(px(6.)).text_size(px(12.)).child(div().text_color(t.fa).child("Changed:"))
+                body = body.child(div().flex().flex_wrap().items_center().gap(px(6.)).text_size(px(12.)).child(div().text_color(t.fa).child("Changed:"))
                     .children(i.files.iter().take(20).enumerate().map(|(k, f)| { let f2 = f.clone(); let rel = f.strip_prefix(&format!("{}/", p.root)).unwrap_or(f).to_string();
                         div().id(SharedString::from(format!("ag-if-{}-{k}", i.id))).cursor_pointer().px(px(6.)).rounded(px(5.)).bg(t.chip).font_family(crate::theme::MONO).text_color(t.mu).hover(|s| s.text_color(t.tx)).child(rel)
                             .on_click(cx.listener(move |w, _, window, cx| w.open_file(&f2, window, cx))) })));
             }
             // proof Tern got itself, apart from what the agent says
             let running = self.agents.checks_running.contains(&i.id);
-            d = d.child(if running { div().flex().items_center().gap(px(6.)).text_size(px(12.)).text_color(t.mu).child(spin(11., t.mu)).child("Tern is running the checks…").into_any_element() }
+            body = body.child(if running { div().flex().items_center().gap(px(6.)).text_size(px(12.)).text_color(t.mu).child(spin(11., t.mu)).child("Tern is running the checks…").into_any_element() }
                 else if i.checks.is_empty() { div().text_size(px(12.)).text_color(t.fa).child(if p.checks.is_empty() { "Not verified by Tern: this project has no checks (Ask Claude to add checks, above). Only the agent's own word above." } else if i.sid.is_none() { "Nothing for Tern to check: no session changed code for this item." } else { "Tern's checks did not run for this item (the work failed, or it ran on another Mac). More… → Run the checks again." }).into_any_element() }
                 else { div().flex().flex_col().gap(px(4.)).child(div().text_size(px(11.)).font_weight(FontWeight::SEMIBOLD).text_color(t.fa).child("VERIFIED BY TERN"))
                     .children(i.checks.iter().map(|(cmd, ok, out)| div().flex().flex_col().gap(px(2.)).child(div().flex().items_center().gap(px(6.)).text_size(px(12.5)).child(if *ok { icon("check", 11., t.green) } else { icon("x", 11., t.red) }).child(div().font_family(crate::theme::MONO).child(cmd.clone()))).when(!*ok, |d| d.child(div().text_size(px(11.5)).font_family(crate::theme::MONO).text_color(t.mu).child(out.lines().rev().take(8).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n")))))).into_any_element() });
             let sid_back = i.sid.clone(); let sid_open = i.sid.clone(); let sid_merge = i.sid.clone();
             d = d.child(div().flex().flex_wrap().gap(px(8.))
                     .child(primary(t).id("ag-show").relative().child(probe("ag-show")).child("Show changes").on_click(cx.listener(move |w, _, _, cx| w.inbox_show_changes(&iid_a, cx))))
-                    .when(has_wt, |x| x.child(ghost(t).id("ag-merge").relative().child(probe("ag-merge")).child("Approve and merge").on_click(cx.listener(move |w, _, _, cx| { if let Some(s) = sid_merge.clone() { if w.wt_merge(&s, cx).is_ok() { w.inbox_state(&iid_b, "approved", cx); } } }))))
+                    .when(has_wt, |x| x.child(ghost(t).id("ag-merge").relative().child(probe("ag-merge")).child("Approve and merge").on_click(cx.listener(move |w, _, _, cx| { if let Some(s) = sid_merge.clone() { let i = iid_b.clone(); w.wt_merge_then(&s, cx, move |w, r, cx| { if r.is_ok() { w.inbox_state(&i, "approved", cx); } }); } }))))
+                    .when(has_wt && i.pr.is_none() && !crate::core::remote::is_remote(&p.root), |x| { let ip = iid_c.clone(); x.child(ghost(t).id("ag-pr").relative().child(probe("ag-pr")).child("Open pull request").tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Push its branch and open a pull request with its report (needs a remote and the gh command)").build(window, cx)).on_click(cx.listener(move |w, _, _, cx| w.inbox_pr(&ip, cx)))) })
                     .when(!has_wt && !i.files.is_empty() && !crate::core::remote::is_remote(&p.root), |x| { let ic = iid_c.clone(); x.child(ghost(t).id("ag-commit").relative().child(probe("ag-commit")).child("Approve and commit").tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Commit the files it changed, with its title as the message").build(window, cx)).on_click(cx.listener(move |w, _, _, cx| w.inbox_commit(&ic, cx)))) })
                     .when(!has_wt, |x| x.child(ghost(t).id("ag-ok").relative().child(probe("ag-ok")).child("Approve").on_click(cx.listener(move |w, _, _, cx| w.inbox_state(&iid_c, "approved", cx)))))
                     .when(sid_back.is_some(), |x| x.child(ghost(t).id("ag-back").relative().child(probe("ag-back")).child("Send back…").on_click(cx.listener(move |w, _, window, cx| { let inp = cx.new(|cx| InputState::new(window, cx).placeholder("What should it change? Enter sends it as a new task")); inp.update(cx, |x, cx| x.focus(window, cx)); w.agents.comment = Some((iid_d.clone(), inp)); cx.notify(); }))))
@@ -527,7 +537,10 @@ impl Workspace {
                     .when_some(sid_open, |d, s| d.child(ghost(t).id("ag-open-s").child("Open its session").on_click(cx.listener(move |w, _, _, cx| w.agents_pick_session(&s, cx)))))
                     .when(i.sid.is_some(), |d| { let r3 = i.id.clone(); d.child(ghost(t).id("ag-rerun").child("Run the checks again").on_click(cx.listener(move |w, _, _, cx| { let pid = w.project().map(|p| p.id.clone()).unwrap_or_default(); w.inbox_run_checks(&pid, &r3, cx); w.flash("Running the checks", cx); }))) })
                     .child(div().id("ag-dismiss").cursor_pointer().h(px(28.)).px(px(10.)).flex().items_center().text_size(px(12.5)).text_color(t.fa).hover(|s| s.text_color(t.tx)).child("Dismiss").on_click(cx.listener(move |w, _, _, cx| w.inbox_state(&r2, "dismissed", cx))))) })
-                .when_some(self.agents.comment.clone().filter(|(x, _)| *x == i.id), |d, (iid, inp)| { let inp2 = inp.clone(); d.child(div().on_key_down(cx.listener(move |w, e: &gpui_kit::KeyDownEvent, _, cx| { if e.keystroke.key == "enter" { let v = inp.read(cx).value().to_string(); if v.trim().is_empty() { return } w.agents.comment = None; w.inbox_send_back(&iid, &v, cx); } else if e.keystroke.key == "escape" { w.agents.comment = None; cx.notify(); } })).child(Input::new(&inp2))) });
+                .when_some(self.agents.comment.clone().filter(|(x, _)| *x == i.id), |d, (iid, inp)| { let inp2 = inp.clone(); d.child(div().on_key_down(cx.listener(move |w, e: &gpui_kit::KeyDownEvent, _, cx| { if e.keystroke.key == "enter" { let v = inp.read(cx).value().to_string(); if v.trim().is_empty() { return } w.agents.comment = None; w.agents.want_focus = true; w.inbox_send_back(&iid, &v, cx); } else if e.keystroke.key == "escape" { w.agents.comment = None; w.agents.want_focus = true; cx.notify(); } })).child(Input::new(&inp2))) });
+            // where a pull request was opened for it
+            if let Some(url) = i.pr.clone() { let u2 = url.clone(); d = d.child(div().id("ag-pr-url").cursor_pointer().text_size(px(12.5)).text_color(t.blue).hover(|s| s.underline()).child(format!("Pull request: {url}")).on_click(move |_, _, cx| cx.open_url(&u2))); }
+            d = d.child(body);
             col = col.child(d);
         }
         col.into_any_element()
@@ -555,7 +568,7 @@ impl Workspace {
                 match key {
                     "a" if item.kind == "ask" => { let (aid, rid) = (item.automation.clone().unwrap_or_default(), item.task.clone().unwrap_or_default()); self.auto_answer(&aid, &rid, true, cx); }
                     "a" => { let wt = item.sid.as_ref().and_then(|s| self.sess(s)).and_then(|s| s.wt.clone()).is_some_and(|w| !w.merged);
-                        if wt { if self.wt_merge(item.sid.as_deref().unwrap_or(""), cx).is_ok() { self.inbox_state(&id, "approved", cx); } } else { self.inbox_state(&id, "approved", cx); } }
+                        if wt { let i = id.clone(); self.wt_merge_then(item.sid.as_deref().unwrap_or(""), cx, move |w, r, cx| { if r.is_ok() { w.inbox_state(&i, "approved", cx); } }); } else { self.inbox_state(&id, "approved", cx); } }
                     "e" => { self.inbox_state(&id, "dismissed", cx); }
                     "r" => { if item.sid.is_none() { return false } let inp = cx.new(|cx| InputState::new(window, cx).placeholder("What should it change? Enter sends it as a new task")); inp.update(cx, |x, cx| x.focus(window, cx)); self.agents.comment = Some((id.clone(), inp)); cx.notify(); return true }
                     _ => { self.inbox_show_changes(&id, cx); return true }
@@ -568,6 +581,33 @@ impl Workspace {
             _ => return false,
         }
         true
+    }
+    /// Open a pull request for a worktree session's work: commit what is left, push its branch, `gh pr create` with the
+    /// report as the body; the item keeps the link and reads "pull request".
+    pub fn inbox_pr(&mut self, iid: &str, cx: &mut Context<Self>) {
+        let Some((_, item)) = self.saved.projects.iter().find_map(|p| p.inbox.iter().find(|x| x.id == iid).map(|x| (p.root.clone(), x.clone()))) else { return };
+        let Some(wt) = item.sid.as_ref().and_then(|s| self.sess(s)).and_then(|s| s.wt.clone()) else { self.flash("Only work done in a worktree becomes a pull request", cx); return };
+        let title = item.title.split_once(" · ").map(|x| x.1.to_string()).unwrap_or(item.title.clone());
+        let body = format!("{}\n\n---\nWhat was asked:\n{}\n\nOpened from Tern's Inbox.", item.summary.chars().take(6000).collect::<String>(), item.asked.chars().take(3000).collect::<String>());
+        let iid = iid.to_string();
+        self.flash("Opening a pull request…", cx);
+        cx.spawn(async move |w, cx| {
+            let r = cx.background_executor().spawn(async move {
+                let run = |cmd: &str, args: &[&str]| std::process::Command::new(cmd).args(args).current_dir(&wt.path).env("PATH", crate::backend::extras::full_path()).output().map_err(|e| e.to_string());
+                let _ = run("git", &["add", "-A"]);
+                let c = run("git", &["commit", "-q", "-m", &title])?; let ce = String::from_utf8_lossy(&c.stdout).to_string() + &String::from_utf8_lossy(&c.stderr);
+                if !c.status.success() && !ce.contains("nothing to commit") && !ce.trim().is_empty() { return Err(ce.trim().to_string()) }
+                let p = run("git", &["push", "-u", "origin", &wt.branch])?; if !p.status.success() { return Err(String::from_utf8_lossy(&p.stderr).trim().to_string()) }
+                let g = run("gh", &["pr", "create", "--base", &wt.base, "--head", &wt.branch, "--title", &title, "--body", &body])?;
+                let out = String::from_utf8_lossy(&g.stdout).to_string(); let err = String::from_utf8_lossy(&g.stderr).to_string();
+                if !g.status.success() { return Err(err.trim().to_string()) }
+                Ok(out.lines().rev().find(|l| l.starts_with("http")).unwrap_or(out.trim()).to_string())
+            }).await;
+            let _ = w.update(cx, |w, cx| match r {
+                Ok(url) => { for p in w.saved.projects.iter_mut() { if let Some(x) = p.inbox.iter_mut().find(|x| x.id == iid) { x.pr = Some(url.clone()); x.state = "pull request".into(); } } w.persist(); w.flash(&format!("Pull request opened: {url}"), cx); cx.notify(); }
+                Err(e) => w.flash(&format!("No pull request: {}", e.chars().take(200).collect::<String>()), cx),
+            });
+        }).detach();
     }
     /// Approve and commit: the files the work changed, committed with its title (work outside a worktree).
     pub fn inbox_commit(&mut self, iid: &str, cx: &mut Context<Self>) {

@@ -35,6 +35,8 @@ pub struct Session {
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
 pub struct TermTab { pub id: String, pub title: String, #[serde(default)] pub run: bool }
 
+fn is_zero_u32(n: &u32) -> bool { *n == 0 }
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Project {
     pub id: String, pub name: String, pub root: String, pub color: String,
@@ -49,6 +51,8 @@ pub struct Project {
     #[serde(default, skip_serializing_if = "Vec::is_empty")] pub inbox: Vec<crate::core::team::InboxItem>,
     /// commands Tern runs itself to check finished work (e.g. "npm test", "cargo check")
     #[serde(default, skip_serializing_if = "Vec::is_empty")] pub checks: Vec<String>,
+    /// when the checks fail on finished work, Tern sends it back with their output, up to this many times (0: never)
+    #[serde(default, rename = "checksFix", skip_serializing_if = "is_zero_u32")] pub checks_fix: u32,
     /// the project's database connections (passwords are in the Keychain)
     #[serde(skip)] pub git: HashMap<String, String>, #[serde(skip)] pub branch: Option<String>, #[serde(skip)] pub touched: Vec<String>, #[serde(skip)] pub sel_dir: Option<String>,
     #[serde(rename = "javaHome", default, skip_serializing_if = "Option::is_none")] pub java_home: Option<String>, #[serde(rename = "androidHome", default, skip_serializing_if = "Option::is_none")] pub android_home: Option<String>, #[serde(rename = "webBuild", default, skip_serializing_if = "Option::is_none")] pub web_build: Option<String>,
