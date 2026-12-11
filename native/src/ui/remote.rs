@@ -16,6 +16,8 @@ use std::collections::{HashMap, HashSet};
 pub struct RemoteState {
     /// each remote Mac's connection, by ID
     pub states: HashMap<String, LinkState>,
+    /// Settings: the n0 switch as the network side started with it (a change applies at the next start)
+    pub servers_at_start: Option<bool>,
     /// a Mac asking to come in: (question, its name, its ID)
     pub ask: Option<(u64, String, String)>,
     /// remote files being fetched to open
@@ -102,7 +104,7 @@ impl Workspace {
             let online = st.as_ref().is_some_and(|s| s.online());
             let (id1, id2, id3) = (m.id.clone(), m.id.clone(), m.id.clone());
             col = col.child(item(format!("rmac-{i}")).child(div().size(px(8.)).flex_none().rounded(px(4.)).bg(if online { t.green } else { t.fa }))
-                .child(div().flex_1().min_w_0().flex().flex_col().child(div().overflow_hidden().whitespace_nowrap().text_ellipsis().text_color(t.tx).child(m.name.clone())).child(div().text_size(px(11.5)).text_color(t.fa).child(format!("{} · {}", remote::short(&m.id), if online { "connected" } else { "click to connect" }))))
+                .child(div().flex_1().min_w_0().flex().flex_col().child(div().overflow_hidden().whitespace_nowrap().text_ellipsis().text_color(t.tx).child(m.name.clone())).child(div().text_size(px(11.5)).text_color(t.fa).child(format!("{} · {}", remote::short(&m.id), match &st { Some(LinkState::Online { via, rtt, .. }) => match via_words(via, *rtt) { w if w.is_empty() => "connected".to_string(), w => format!("connected · {w}") }, _ => "click to connect".to_string() }))))
                 .when(online, |d| d.child(div().id(SharedString::from(format!("rmac-off-{i}"))).relative().child(probe(format!("rmac-off-{i}"))).cursor_pointer().px(px(8.)).h(px(24.)).flex().items_center().rounded(px(6.)).bg(t.chip).text_size(px(12.)).text_color(t.tx).hover(|s| s.bg(t.hover)).child("Disconnect")
                     .on_click(cx.listener(move |w, _, _, cx| { cx.stop_propagation(); remote::disconnect(&id2); w.remote.menu = false; w.flash("Disconnected: Claude and terminals keep running there until you connect again", cx); cx.notify(); }))))
                 .when(!online, |d| d.child(div().id(SharedString::from(format!("rmac-x-{i}"))).relative().child(probe(format!("rmac-x-{i}"))).cursor_pointer().px(px(6.)).text_color(t.fa).hover(|s| s.text_color(t.tx)).child("✕")
@@ -310,6 +312,12 @@ impl Workspace {
                 .child(b("rm-setpw", if cfg.pw.is_some() { "Change" } else { "Set" }).on_click(cx.listener(move |w, _, window, cx| { let v = pw.read(cx).value().to_string(); if v.chars().count() < 6 { w.flash("Use at least 6 characters", cx); return } remote::update_host(|c| c.set_password(Some(&v))); pw.update(cx, |s, cx| s.set_value("", window, cx)); w.flash("Password set", cx); cx.notify(); })))
                 .when(cfg.pw.is_some(), |d| d.child(b("rm-nopw", "Remove").on_click(cx.listener(|w, _, _, cx| { remote::update_host(|c| c.set_password(None)); w.flash("No password: new Macs are asked about", cx); cx.notify(); })))).into_any_element()).into_any_element(),
         ];
+        let servers = self.saved.settings.remote_servers;
+        let started = self.remote.servers_at_start.get_or_insert(servers).to_owned();
+        out.push(row("Use n0's servers", &format!("For Macs outside this network: n0's free service finds the other Mac by its ID, and passes the encrypted connection along until the two Macs connect directly. n0 sees which Macs are online, never the content. Off: only Macs on this network can be reached, and Tern never contacts n0.{}", if started != servers { " Applies when Tern restarts." } else { "" }),
+            div().flex().items_center().p(px(2.)).rounded(px(9.)).bg(t.island2)
+                .child(seg("rm-n0-on", "On", servers).on_click(cx.listener(|w, _, _, cx| { w.saved.settings.remote_servers = true; w.persist(); cx.notify(); })))
+                .child(seg("rm-n0-off", "Off", !servers).on_click(cx.listener(|w, _, _, cx| { w.saved.settings.remote_servers = false; w.persist(); cx.notify(); }))).into_any_element()).into_any_element());
         let guests = remote::guests();
         if cfg.trusted.is_empty() { out.push(row("Macs let in", "None yet.", div().into_any_element()).into_any_element()); }
         for (i, tr) in cfg.trusted.iter().enumerate() {
@@ -363,7 +371,7 @@ impl Workspace {
     pub fn remote_badge(&self, root: &str, t: &Theme) -> Option<(gpui_kit::Hsla, String)> {
         let (id, _) = remote::split(root)?;
         Some(match self.remote.states.get(id) {
-            Some(LinkState::Online { host, .. }) => (t.green, format!("Connected to {host}")),
+            Some(LinkState::Online { host, via, rtt, .. }) => (t.green, format!("Connected to {host}{}", match via_words(via, *rtt) { w if w.is_empty() => w, w => format!(" · {w}") })),
             Some(LinkState::Waiting { .. }) => (t.amber, "Waiting to be let in on the other Mac".into()),
             Some(LinkState::Denied(w)) => (t.red, w.clone()),
             Some(LinkState::Offline(w)) => (t.amber, format!("Reconnecting… {w}")),
@@ -373,3 +381,10 @@ impl Workspace {
 }
 
 #[allow(dead_code)] fn _unused(_: &Window) {}
+
+/// How the connection reaches the other Mac, in words: directly on this network, directly over the internet, or
+/// through a relay (n0's server passes the encrypted data along: when a direct way is blocked, or just before one is found).
+pub fn via_words(via: &str, rtt: u32) -> String {
+    let ms = if rtt > 0 { format!(", {rtt} ms") } else { String::new() };
+    match via { "lan" => format!("direct, same network{ms}"), "direct" => format!("direct{ms}"), "relay" => format!("through a relay{ms}"), _ => String::new() }
+}

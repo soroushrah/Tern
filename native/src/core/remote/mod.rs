@@ -12,6 +12,7 @@ pub mod proto;
 pub mod auth;
 pub mod host;
 pub mod client;
+pub mod lan;
 
 use std::path::PathBuf;
 use std::sync::OnceLock;
@@ -104,7 +105,11 @@ fn emit(ev: RemoteUi) {
     UI_TX.lock().unwrap().retain(|tx| tx.unbounded_send(()).is_ok());
 }
 
-pub struct Service { pub ep: iroh::Endpoint, host: Mutex<Option<Host>>, links: Mutex<HashMap<String, Link>> }
+pub struct Service { pub ep: iroh::Endpoint, host: Mutex<Option<Host>>, links: Mutex<HashMap<String, Link>>, lan: Mutex<Option<tokio::task::JoinHandle<()>>> }
+
+/// Settings → Remote access: n0's servers (lookup and relay) are used for Macs outside this network. Off: Tern never
+/// contacts them, and only Macs on the same network can be reached (read when the network side starts).
+pub fn servers_on() -> bool { super::store::load_quiet().map(|s| s.settings.remote_servers).unwrap_or(true) }
 static SVC: Mutex<Option<Arc<Service>>> = Mutex::new(None);
 /// Tests: reach a Mac at this address instead of looking its ID up on the internet.
 pub static TEST_ADDRS: Mutex<Option<HashMap<String, iroh::EndpointAddr>>> = Mutex::new(None);
@@ -116,10 +121,10 @@ pub fn svc() -> Result<Arc<Service>, String> {
     let key = auth::secret_key();
     let local = std::env::var("TERN_REMOTE_LOCAL").is_ok();
     let ep = rt().block_on(async move {
-        let b = if local { iroh::Endpoint::builder(iroh::endpoint::presets::Minimal).relay_mode(iroh::RelayMode::Disabled) } else { iroh::Endpoint::builder(iroh::endpoint::presets::N0) };
+        let b = if local || !servers_on() { iroh::Endpoint::builder(iroh::endpoint::presets::Minimal).relay_mode(iroh::RelayMode::Disabled) } else { iroh::Endpoint::builder(iroh::endpoint::presets::N0) };
         tokio::time::timeout(std::time::Duration::from_secs(15), b.secret_key(key).bind()).await
     }).map_err(|_| "Could not start the network side (timed out)".to_string())?.map_err(|e| format!("Could not start the network side: {e}"))?;
-    let s = Arc::new(Service { ep, host: Mutex::new(None), links: Mutex::new(HashMap::new()) });
+    let s = Arc::new(Service { ep, host: Mutex::new(None), links: Mutex::new(HashMap::new()), lan: Mutex::new(None) });
     *g = Some(s.clone());
     Ok(s)
 }
@@ -136,9 +141,12 @@ pub fn set_access(on: bool) -> Result<(), String> {
         let host = match h.as_ref() { Some(x) => x.clone(), None => { let x = Host::start(s.ep.clone(), dir(), crate::backend::claude_bin(), computer_name(), |e| emit(RemoteUi::Host(e))); *h = Some(x.clone()); x } };
         host.update(|c| c.enabled = true);
         s.ep.set_alpns(vec![ALPN.to_vec()]);
+        // a Mac on the same network asking for this ID gets its local address (no server in between)
+        let mut l = s.lan.lock().unwrap(); if l.is_none() { *l = Some(lan::serve(s.ep.clone(), lan::PORT)); }
     } else {
         if let Some(x) = h.as_ref() { x.update(|c| c.enabled = false); x.disconnect_all(); } else { let mut c = host_cfg(); c.enabled = false; c.save_in(&dir()); }
         s.ep.set_alpns(vec![]);
+        if let Some(t) = s.lan.lock().unwrap().take() { t.abort(); }
     }
     Ok(())
 }
@@ -505,6 +513,43 @@ mod link_tests {
         iroh::EndpointAddr::from_parts(ep.id(), [iroh::TransportAddr::Ip(std::net::SocketAddr::from(([127, 0, 0, 1], port)))])
     }
     fn asked(p: &Pair) -> usize { p.asks.lock().unwrap().iter().filter(|e| matches!(e, HostEv::Ask { .. })).count() }
+
+    /// Same network, no server: the Mac is found by asking the network for its ID, and the connection says it is
+    /// direct on this network. Manual (it uses the real network port): cargo test found_on_this_network -- --ignored
+    #[test]
+    #[ignore]
+    fn found_on_this_network_without_a_server() {
+        super::rt().block_on(async {
+            let p = pair("lan", "/usr/bin/false", Some(true)).await;
+            let serve = super::lan::serve(p.hep.clone(), super::lan::PORT);
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let l = Link::open(p.gep.clone(), iroh::EndpointAddr::from_parts(p.hep.id(), []), "Laptop".into(), None, |_, _| {});
+            let s = until(&l, |s| s.online()).await;
+            assert!(matches!(s, LinkState::Online { ref via, .. } if via == "lan"), "direct on this network: {s:?}");
+            l.close(); serve.abort();
+            let _ = (std::fs::remove_dir_all(&p.hdir), std::fs::remove_dir_all(&p.gdir));
+        });
+    }
+
+    /// Over the internet through n0 (manual, needs internet): found by ID alone, and the connection says how it goes.
+    #[test]
+    #[ignore]
+    fn through_n0_the_path_is_reported() {
+        super::rt().block_on(async {
+            let (hdir, gdir) = (tmp("n0-h"), tmp("n0-g"));
+            let mk = |d: std::path::PathBuf| async move { iroh::Endpoint::builder(iroh::endpoint::presets::N0).secret_key(super::auth::secret_key_in(&d)).alpns(vec![super::ALPN.to_vec()]).bind().await.unwrap() };
+            let (hep, gep) = (mk(hdir.clone()).await, mk(gdir.clone()).await);
+            let host = Host::start(hep.clone(), hdir.clone(), "/usr/bin/false".into(), "Home Mac".into(), |_| {});
+            host.update(|c| { c.enabled = true; c.set_password(Some("pw-123456")); });
+            tokio::time::sleep(Duration::from_secs(3)).await; // published
+            let l = Link::open(gep.clone(), iroh::EndpointAddr::from_parts(hep.id(), []), "Laptop".into(), Some("pw-123456".into()), |_, _| {});
+            let mut seen = vec![];
+            for _ in 0..300 { if let LinkState::Online { via, rtt, .. } = l.state() { if seen.last() != Some(&via) { eprintln!("path: {via} {rtt} ms"); seen.push(via.clone()); } if via != "relay" && !via.is_empty() { break } } tokio::time::sleep(Duration::from_millis(100)).await; }
+            assert!(!seen.is_empty(), "connected through n0: {:?}", l.state());
+            l.close();
+            let _ = (std::fs::remove_dir_all(&hdir), std::fs::remove_dir_all(&gdir));
+        });
+    }
 
     /// A remote project's database: its connections go to the other Mac (Claude runs there), and queries run there,
     /// with the password in that Mac's Keychain. Needs the test MariaDB (TERN_DB_TEST=1).

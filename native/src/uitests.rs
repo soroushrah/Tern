@@ -1858,3 +1858,15 @@ fn queries_are_saved_with_the_project(cx: &mut TestAppContext) {
     assert_eq!((n, title.as_str()), (2, "paid-orders"), "a saved query opens in a console");
     let _ = std::fs::remove_dir_all(format!("{root}/.tern"));
 }
+
+#[gpui_kit::test]
+fn n0s_servers_can_be_turned_off(cx: &mut TestAppContext) {
+    let (h, ws) = open(cx, state(json!([]), json!({})));
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.open_overlay("settings", window, cx))).unwrap();
+    frame(cx, h); click(cx, h, "set-tab-remote");
+    assert!(cx.read(|cx| ws.read(cx).saved.settings.remote_servers), "on by default");
+    click(cx, h, "rm-n0-off");
+    assert!(!cx.read(|cx| ws.read(cx).saved.settings.remote_servers), "off: same network only");
+    click(cx, h, "rm-n0-on");
+    assert!(cx.read(|cx| ws.read(cx).saved.settings.remote_servers));
+}
