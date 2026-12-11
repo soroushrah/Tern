@@ -22,7 +22,7 @@ pub const SCHEME: &str = "tern://";
 /// The network side runs on its own small tokio runtime (iroh needs tokio; the window has its own executor).
 pub fn rt() -> &'static tokio::runtime::Runtime {
     static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
-    RT.get_or_init(|| tokio::runtime::Builder::new_multi_thread().worker_threads(2).thread_name("tern-remote").enable_all().build().expect("tokio runtime"))
+    RT.get_or_init(|| tokio::runtime::Builder::new_multi_thread().worker_threads(4).thread_name("tern-remote").enable_all().build().expect("tokio runtime"))
 }
 
 /// Where the key, password check and trusted Macs are kept (next to the saved state).
@@ -125,18 +125,14 @@ pub fn set_access(on: bool) -> Result<(), String> {
         let host = match h.as_ref() { Some(x) => x.clone(), None => { let x = Host::start(s.ep.clone(), dir(), crate::backend::claude_bin(), computer_name(), |e| emit(RemoteUi::Host(e))); *h = Some(x.clone()); x } };
         host.update(|c| c.enabled = true);
         s.ep.set_alpns(vec![ALPN.to_vec()]);
-        awake_for_access(true);
     } else {
         if let Some(x) = h.as_ref() { x.update(|c| c.enabled = false); x.disconnect_all(); } else { let mut c = host_cfg(); c.enabled = false; c.save_in(&dir()); }
         s.ep.set_alpns(vec![]);
-        awake_for_access(false);
     }
     Ok(())
 }
 /// At start-up: serve again if access was on.
 pub fn resume_access() { if host_cfg().enabled { let _ = set_access(true); } }
-/// Remote access just changed: the Mac stays awake while it is on (with the setting's own choice on top).
-fn awake_for_access(on: bool) { let mode = std::fs::read_to_string(super::store::state_path()).ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok()).and_then(|v| v["settings"]["keepAwake"].as_str().map(str::to_string)).unwrap_or_else(|| "off".into()); super::awake::apply(&mode, on); }
 pub fn with_host<T>(f: impl FnOnce(&Host) -> T) -> Option<T> { let s = SVC.lock().unwrap().clone()?; let h = s.host.lock().unwrap().clone()?; Some(f(&h)) }
 /// Change the host's settings whether or not it is serving now.
 pub fn update_host(f: impl FnOnce(&mut auth::HostCfg)) {
@@ -145,6 +141,8 @@ pub fn update_host(f: impl FnOnce(&mut auth::HostCfg)) {
 }
 pub fn answer(ask: u64, allow: bool) { with_host(|h| h.answer(ask, allow)); }
 pub fn remove_trusted(id: &str) { let id = id.to_string(); let r = with_host(|h| h.remove(&id)); if r.is_none() { update_host(|c| c.trusted.retain(|t| t.id != id)); } }
+/// Disconnect a Mac working on this one; it must be let in again to come back.
+pub fn kick(id: &str) { remove_trusted(id); }
 pub fn guests() -> Vec<(String, String)> { with_host(|h| h.guests()).unwrap_or_default() }
 
 /// A new ID: the old one stops working at once; everyone must be let in again.
@@ -162,19 +160,29 @@ pub fn new_id() {
 /// The link to a remote Mac (opened the first time; reconnects by itself).
 pub fn link(id: &str) -> Result<Link, String> { link_with(id, None) }
 pub fn link_with(id: &str, password: Option<String>) -> Result<Link, String> {
+    if password.is_some() { if let Some(s) = DISCONNECTED.lock().unwrap().as_mut() { s.remove(id); } }
+    if is_disconnected(id) { return Err("Disconnected from the other Mac (Connect to work there again)".into()) }
     let s = svc()?;
-    if let Some(l) = s.links.lock().unwrap().get(id).cloned() { if password.is_some() || !l.state().online() { l.retry(password); } return Ok(l) }
+    // an open link reconnects by itself; only a new password (Connect, Use password…) knocks again at once
+    if let Some(l) = s.links.lock().unwrap().get(id).cloned() { if password.is_some() { l.retry(password); } return Ok(l) }
     let target: iroh::EndpointAddr = match TEST_ADDRS.lock().unwrap().as_ref().and_then(|m| m.get(id).cloned()) {
         Some(a) => a,
         None => id.parse::<iroh::EndpointId>().map_err(|_| "That is not a Tern ID (64 letters and digits, from Settings → Remote access on the other Mac)".to_string())?.into(),
     };
     let l = Link::open(s.ep.clone(), target, computer_name(), password, deliver);
     let (id2, mut rx) = (id.to_string(), l.watch());
-    rt().spawn(async move { emit(RemoteUi::State { id: id2.clone(), state: rx.borrow().clone() }); while rx.changed().await.is_ok() { let st = rx.borrow().clone(); emit(RemoteUi::State { id: id2.clone(), state: st }); } });
+    rt().spawn(async move { emit(RemoteUi::State { id: id2.clone(), state: rx.borrow().clone() }); while rx.changed().await.is_ok() { let st = rx.borrow().clone(); if st.online() { flush_pending(&id2); } emit(RemoteUi::State { id: id2.clone(), state: st }); } });
     s.links.lock().unwrap().insert(id.to_string(), l.clone());
     Ok(l)
 }
 /// Forget a remote Mac's link (its last project was closed).
+/// Macs you disconnected from: nothing reconnects to them by itself until you connect again.
+static DISCONNECTED: Mutex<Option<std::collections::HashSet<String>>> = Mutex::new(None);
+pub fn is_disconnected(id: &str) -> bool { DISCONNECTED.lock().unwrap().as_ref().is_some_and(|s| s.contains(id)) }
+/// Disconnect from a Mac (its projects stay; Claude and terminals keep running there until you come back).
+pub fn disconnect(id: &str) { DISCONNECTED.lock().unwrap().get_or_insert_with(Default::default).insert(id.to_string()); drop_link(id); emit(RemoteUi::State { id: id.to_string(), state: LinkState::Offline("Disconnected".into()) }); }
+/// Try again now (after "not let in", after Disconnect, or not to wait for the next try).
+pub fn reconnect(id: &str) { if let Some(s) = DISCONNECTED.lock().unwrap().as_mut() { s.remove(id); } if let Ok(l) = link(id) { l.retry(None); } }
 pub fn drop_link(id: &str) { if let Some(s) = SVC.lock().unwrap().clone() { if let Some(l) = s.links.lock().unwrap().remove(id) { l.close(); } } }
 
 /// Ask the other Mac something; the answer comes to the window as `then(result)`.
@@ -199,9 +207,28 @@ pub fn read_async(path: &str) {
     let p = path.to_string();
     ask(path, |hp| Op::Read { path: hp.into() }, move |_, r| emit(RemoteUi::File { path: p, text: r.and_then(|v| v.as_str().map(str::to_string).ok_or_else(|| "not text".to_string())) }));
 }
+/// Saves made while the other Mac was away: kept (the newest text of each file) and written when it is back.
+static PENDING: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
+pub fn pending_saves(id: &str) -> usize { let pre = join(id, ""); PENDING.lock().unwrap().as_ref().map(|m| m.keys().filter(|k| k.starts_with(&pre)).count()).unwrap_or(0) }
 pub fn write_async(path: &str, text: &str) {
     let (p, t) = (path.to_string(), text.to_string());
-    ask(path, move |hp| Op::Write { path: hp.into(), text: t }, move |_, r| emit(RemoteUi::Saved { path: p, err: r.err() }));
+    let t2 = t.clone();
+    ask(path, move |hp| Op::Write { path: hp.into(), text: t }, move |id, r| {
+        let away = link_state_of(id).is_none_or(|s| !s.online());
+        match r {
+            Ok(_) => { if let Some(m) = PENDING.lock().unwrap().as_mut() { if m.get(&p) == Some(&t2) { m.remove(&p); } } emit(RemoteUi::Saved { path: p, err: None }) }
+            // not connected: kept, and written when it is back (no error each time)
+            Err(_) if away => { PENDING.lock().unwrap().get_or_insert_with(HashMap::new).insert(p.clone(), t2); emit(RemoteUi::Saved { path: p, err: None }); }
+            Err(e) => emit(RemoteUi::Saved { path: p, err: Some(e) }),
+        }
+    });
+}
+fn link_state_of(id: &str) -> Option<LinkState> { SVC.lock().unwrap().clone()?.links.lock().unwrap().get(id).map(|l| l.state()) }
+/// Back online: write what was saved meanwhile.
+fn flush_pending(id: &str) {
+    let pre = join(id, "");
+    let todo: Vec<(String, String)> = PENDING.lock().unwrap().as_ref().map(|m| m.iter().filter(|(k, _)| k.starts_with(&pre)).map(|(k, v)| (k.clone(), v.clone())).collect()).unwrap_or_default();
+    for (p, t) in todo { write_async(&p, &t); }
 }
 /// Review's diff of a project on another Mac; it comes back as RemoteUi::Patch under `key`.
 pub fn patch_async(root: &str, a: Option<String>, b: Option<String>, key: String) {
@@ -250,10 +277,11 @@ pub fn rejoin(id: &str, mut v: serde_json::Value) -> serde_json::Value {
 }
 
 // Terminals on another Mac: ordered like sessions (open, then input and size), output to the window.
-enum PtyCmd { Open { cwd: String, cmd: Option<String>, rows: u16, cols: u16, task_env: bool }, In(Vec<u8>), Resize(u16, u16), Kill }
+enum PtyCmd { Open { cwd: String, cmd: Option<String>, rows: u16, cols: u16, task_env: Option<(String, String)> }, In(Vec<u8>), Resize(u16, u16), Kill }
 static RPTY: Mutex<Option<HashMap<String, tokio::sync::mpsc::UnboundedSender<PtyCmd>>>> = Mutex::new(None);
 /// Open a terminal (a login shell, or `cmd`) in a folder of another Mac; `tid` is Tern's terminal id.
-pub fn pty_open(tid: &str, cwd: &str, cmd: Option<String>, rows: u16, cols: u16, task_env: bool) -> Result<(), String> {
+/// `task_env`: a build's toolchain is set up there, with the project's own JDK / SDK paths (of that Mac) when given.
+pub fn pty_open(tid: &str, cwd: &str, cmd: Option<String>, rows: u16, cols: u16, task_env: Option<(String, String)>) -> Result<(), String> {
     let (id, hp) = split(cwd).ok_or("not a remote folder")?;
     let l = link(id)?;
     let key = format!("pty:{tid}");
@@ -319,11 +347,11 @@ pub fn slash_async(root: &str) {
     std::thread::spawn(move || { let list = crate::core::files::slash(&root); emit(RemoteUi::Slash { root, list }); });
 }
 /// What the run picker needs, asked of the other Mac (comes back as RemoteUi::RunInfo).
-pub fn run_info_async(root: &str) {
+pub fn run_info_async(root: &str, java_home: &str, android_home: &str) {
     let r0 = root.to_string();
     let Some((id, _)) = split(root) else { return }; let id = id.to_string();
     let Ok(l) = link(&id) else { return };
-    let args = serde_json::json!({ "root": host_path(root), "jh": "", "ah": "" });
+    let args = serde_json::json!({ "root": host_path(root), "jh": java_home, "ah": android_home });
     rt().spawn(async move {
         if l.online(std::time::Duration::from_secs(20)).await.is_err() { return }
         if let Ok(v) = l.call(Op::Call { f: "run_info".into(), args }).await {
@@ -341,7 +369,9 @@ fn deliver(sid: String, ev: SessEv) {
     if let Some(tid) = sid.strip_prefix("proc:") {
         use base64::Engine; use std::io::Write;
         match ev {
-            SessEv::Bytes(b) => if let Ok(d) = base64::engine::general_purpose::STANDARD.decode(b) { if let Some((_, w)) = PROCS.lock().unwrap().as_mut().and_then(|m| m.get_mut(tid)) { let _ = w.write_all(&d); } },
+            SessEv::Bytes(b) => if let Ok(d) = base64::engine::general_purpose::STANDARD.decode(b) {
+                let w = PROCS.lock().unwrap().as_ref().and_then(|m| m.get(tid)).and_then(|(_, w)| w.try_clone().ok());
+                if let Some(mut w) = w { let _ = w.write_all(&d); } },
             SessEv::Exited(_) => { PROCS.lock().unwrap().as_mut().map(|m| m.remove(tid)); }
             _ => {}
         }
@@ -375,7 +405,8 @@ pub fn session_start(sid: &str, cwd: &str, args: Vec<String>, model: String, tx:
     rt().spawn(async move {
         while let Some(c) = crx.recv().await {
             // the link may still be connecting (start-up) or coming back (a dropped connection): wait for it
-            if !matches!(c, Cmd::Stop) { if let Err(e) = l.online(std::time::Duration::from_secs(60)).await { deliver(sid.clone(), SessEv::Stderr(e)); if matches!(c, Cmd::Start { .. }) { deliver(sid.clone(), SessEv::Exited(-1)); return } continue } }
+            // (a message written while the other Mac is away waits for it, in order: up to 15 minutes)
+            if !matches!(c, Cmd::Stop) { if let Err(e) = l.online(std::time::Duration::from_secs(900)).await { deliver(sid.clone(), SessEv::Stderr(e)); if matches!(c, Cmd::Start { .. }) { deliver(sid.clone(), SessEv::Exited(-1)); return } continue } }
             match c {
                 Cmd::Start { args, cwd, model } => if let Err(e) = l.start(&sid, args, cwd, model).await { deliver(sid.clone(), SessEv::Stderr(e)); deliver(sid.clone(), SessEv::Exited(-1)); return },
                 Cmd::Send(line) => if let Err(e) = l.send(&sid, line).await { if !l.state().online() { deliver(sid.clone(), SessEv::Stderr(format!("Not sent: {e}"))); } else { deliver(sid.clone(), SessEv::Stderr(e)); } },
@@ -475,6 +506,41 @@ mod link_tests {
             let l3 = link(&p, None, Default::default());
             until(&l3, |s| s.online()).await;
             assert_eq!(asked(&p), 2, "asked again after being removed");
+            let _ = (std::fs::remove_dir_all(&p.hdir), std::fs::remove_dir_all(&p.gdir));
+        });
+    }
+
+    #[test]
+    fn an_unanswered_question_ends_and_background_work_does_not_knock_again() {
+        super::rt().block_on(async {
+            let p = pair("noanswer", "/usr/bin/false", None).await;
+            let l = link(&p, None, Default::default());
+            until(&l, |s| matches!(s, LinkState::Waiting { .. })).await;
+            let s = until(&l, |s| matches!(s, LinkState::Denied(_))).await;
+            assert!(matches!(s, LinkState::Denied(ref w) if w.contains("Nobody clicked Allow")), "{s:?}");
+            assert!(p.asks.lock().unwrap().iter().any(|e| matches!(e, HostEv::AskEnded { timed_out: true, .. })), "the card on the other Mac goes away");
+            // asking things of a Mac that did not let you in does not knock again (no pile of questions there)
+            for _ in 0..5 { let _ = l.call(Op::Ping).await; }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            assert_eq!(asked(&p), 1, "asked once");
+            // Try again does
+            l.retry(None); l.retry(None);
+            until(&l, |s| matches!(s, LinkState::Waiting { .. })).await;
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert_eq!(asked(&p), 2, "asked again, once (one attempt at a time)");
+            l.close();
+            let _ = (std::fs::remove_dir_all(&p.hdir), std::fs::remove_dir_all(&p.gdir));
+        });
+    }
+
+    #[test]
+    fn a_password_for_a_mac_without_one_says_so() {
+        super::rt().block_on(async {
+            let p = pair("nopw", "/usr/bin/false", None).await;
+            let l = link(&p, Some("whatever"), Default::default());
+            let s = until(&l, |s| matches!(s, LinkState::Waiting { .. })).await;
+            assert_eq!(s, LinkState::Waiting { no_pw: true }, "told: that Mac has no password, someone must click Allow");
+            l.close();
             let _ = (std::fs::remove_dir_all(&p.hdir), std::fs::remove_dir_all(&p.gdir));
         });
     }
@@ -591,7 +657,6 @@ pub mod testkit {
 #[cfg(test)]
 mod engine_tests {
     use crate::core::engine::{EngineEv, Engines, StartOpts};
-    use futures::StreamExt;
     #[test]
     fn a_session_in_a_folder_of_another_mac_runs_claude_there() {
         let _g = super::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -604,7 +669,18 @@ mod engine_tests {
         assert!(e.alive("rs1"));
         e.write("rs1", r#"{"type":"user","n":1}"#).unwrap();
         e.write("rs1", r#"{"type":"user","n":2}"#).unwrap();
-        let got: Vec<String> = futures::executor::block_on(async { let mut v = vec![]; while v.len() < 3 { match rx.next().await { Some((id, EngineEv::Line(l))) => { assert_eq!(id, "rs1"); v.push(l) } Some((_, EngineEv::Stderr(s))) => panic!("stderr: {s}"), Some(_) => {} None => break } } v });
+        // never wait for ever (a hang would hold the other remote tests too)
+        let mut got: Vec<String> = vec![];
+        let t0 = std::time::Instant::now();
+        while got.len() < 3 {
+            match rx.try_next() {
+                Ok(Some((id, EngineEv::Line(l)))) => { assert_eq!(id, "rs1"); got.push(l) }
+                Ok(Some((_, EngineEv::Stderr(s)))) => panic!("stderr: {s}"),
+                Ok(Some((_, EngineEv::Exited(c)))) => panic!("Claude ended ({c}) after {got:?}"),
+                Ok(_) => {}
+                Err(_) => { assert!(t0.elapsed().as_secs() < 20, "no answer in 20 s: got {got:?}, link {:?}, home saw {:?}", super::link(&home.id).map(|l| l.state()), home.evs.lock().unwrap()); std::thread::sleep(std::time::Duration::from_millis(30)); }
+            }
+        }
         assert!(got[0].contains("init") && got[0].contains(&home.dir.file_name().unwrap().to_string_lossy().to_string()), "Claude started in the other Mac's folder: {}", got[0]);
         assert!(got[1].contains(r#""n":1"#) && got[2].contains(r#""n":2"#), "lines arrive, in order: {got:?}");
         e.stop("rs1");
@@ -708,6 +784,71 @@ while True:
         assert_eq!(lsp::path_of(&u), file, "a definition opens the file of the other Mac");
         let _: lsp_types::Uri = u.parse().expect("a valid URI for the editor");
         srv.stop();
+        let _ = std::fs::remove_dir_all(&home.dir);
+    }
+}
+
+#[cfg(test)]
+mod install_repro {
+    /// TERN_LIVE: a real npm install in a terminal of the other Mac; the other Mac keeps answering, and a new
+    /// connection gets in afterwards.
+    #[test]
+    #[ignore]
+    fn live_an_npm_install_in_a_remote_terminal() {
+        if std::env::var("TERN_LIVE").is_err() { return }
+        let _g = super::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let home = super::testkit::home("npm", "/usr/bin/false");
+        let root = super::join(&home.id, &home.dir.to_string_lossy());
+        let pre = home.dir.join("servers");
+        super::pty_open("npmtest", &root, Some(format!("npm i --prefix {} intelephense", pre.to_string_lossy())), 30, 100, None).unwrap();
+        let t0 = std::time::Instant::now(); let mut bytes = 0usize; let mut code = None; let mut slow = 0u128;
+        while t0.elapsed().as_secs() < 240 && code.is_none() {
+            for ev in super::take_ui() { if let super::RemoteUi::Pty { data, code: c, .. } = ev { if let Some(d) = data { bytes += d.len(); } if c.is_some() { code = c; } } }
+            let t = std::time::Instant::now();
+            let r = super::call(&root, "shell", serde_json::json!({"cwd": root, "cmd": "echo ok"}));
+            let ms = t.elapsed().as_millis(); slow = slow.max(ms);
+            assert!(r.is_ok(), "the other Mac stopped answering after {:?}: {r:?}", t0.elapsed());
+            std::thread::sleep(std::time::Duration::from_millis(300));
+        }
+        eprintln!("npm ended {code:?} after {:?}, {bytes} bytes, slowest answer {slow} ms", t0.elapsed());
+        assert_eq!(code, Some(0));
+        // a new Mac can still come in
+        super::drop_link(&home.id);
+        assert!(super::call(&root, "shell", serde_json::json!({"cwd": root, "cmd": "echo again"})).is_ok(), "connects again");
+        let _ = std::fs::remove_dir_all(&home.dir);
+    }
+}
+
+#[cfg(test)]
+mod busy_tests {
+    use std::io::Write;
+    /// A program on the other Mac that does not read its input for a while (a language server indexing a big
+    /// project) must not stop that Mac from answering, nor from letting a Mac connect.
+    #[test]
+    fn a_busy_program_does_not_stop_the_other_mac() {
+        let _g = super::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let home = super::testkit::home("busy", "/usr/bin/false");
+        let root = super::join(&home.id, &home.dir.to_string_lossy());
+        let (mut w, _r) = super::proc_open("busy1", &root, "/bin/sleep", &["20".into()]).unwrap();
+        // far more than a pipe holds (64 KB): the program reads none of it
+        let chunk = vec![b'x'; 32 * 1024];
+        for _ in 0..12 { if let Err(e) = w.write_all(&chunk) { panic!("{e}; host events: {:?}", home.evs.lock().unwrap()) } }
+        std::thread::sleep(std::time::Duration::from_millis(800));
+        let t = std::time::Instant::now();
+        let r = super::call(&root, "shell", serde_json::json!({"cwd": root, "cmd": "echo still here"}));
+        assert_eq!(r.unwrap().as_str().unwrap().trim(), "still here");
+        assert!(t.elapsed().as_secs() < 3, "answered at once, not after the program: {:?}", t.elapsed());
+        // and a new connection gets in
+        super::drop_link(&home.id);
+        let t = std::time::Instant::now();
+        assert!(super::call(&root, "shell", serde_json::json!({"cwd": root, "cmd": "echo again"})).is_ok());
+        assert!(t.elapsed().as_secs() < 5, "connected again at once: {:?}", t.elapsed());
+        // and a terminal still works meanwhile
+        super::pty_open("busyterm", &root, Some("echo TERM-OK".into()), 10, 40, None).unwrap();
+        let t0 = std::time::Instant::now(); let mut out = String::new();
+        while t0.elapsed().as_secs() < 5 && !out.contains("TERM-OK") { for ev in super::take_ui() { if let super::RemoteUi::Pty { data: Some(d), .. } = ev { out.push_str(&String::from_utf8_lossy(&d)); } } std::thread::sleep(std::time::Duration::from_millis(50)); }
+        assert!(out.contains("TERM-OK"), "a terminal ran: {out:?}");
+        super::proc_kill("busy1");
         let _ = std::fs::remove_dir_all(&home.dir);
     }
 }

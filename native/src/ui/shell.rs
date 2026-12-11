@@ -152,7 +152,7 @@ impl Workspace {
         cx.spawn_in(window, async move |w, cx| { while remote_rx.next().await.is_some() { while let Ok(Some(_)) = remote_rx.try_next() {} if w.update_in(cx, |w, window, cx| w.pump_remote(window, cx)).is_err() { break } } }).detach();
         if std::env::var("TERN_NO_ENGINE").is_err() || std::env::var("TERN_REMOTE_LOCAL").is_ok() {
             crate::core::remote::resume_access();
-            crate::core::awake::apply(&saved.settings.keep_awake, crate::core::remote::host_cfg().enabled);
+            crate::core::awake::apply(&saved.settings.keep_awake);
             for id in saved.projects.iter().filter_map(|p| crate::core::remote::split(&p.root).map(|x| x.0.to_string())).collect::<std::collections::BTreeSet<_>>() { let _ = crate::core::remote::link(&id); }
         }
         // sounds for git moments: pushes and new tags in the open projects, whoever made them (nothing is read while no sound is chosen)
@@ -352,8 +352,10 @@ impl Workspace {
 
     fn title_bar(&self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let active = self.saved.active_id.clone();
+        let order: Vec<String> = self.saved.projects.iter().map(|p| p.id.clone()).collect(); let tt = *t;
         let tabs = self.saved.projects.iter().map(|p| {
             let on = Some(&p.id) == active.as_ref(); let id = p.id.clone(); let close = p.id.clone();
+            let (drag_id, drop_id, over_id, order) = (p.id.clone(), p.id.clone(), p.id.clone(), order.clone());
             div().id(SharedString::from(format!("ptab-{}", p.id))).relative().child(probe(format!("ptab-{}", p.id))).h(px(32.)).px(px(12.)).rounded(px(10.)).flex().items_center().gap(px(8.))
                 .text_size(px(14.)).font_weight(FontWeight::MEDIUM).border_1()
                 .when(on, |d| d.bg(t.island2).border_color(t.bd2).text_color(t.tx)).when(!on, |d| d.border_color(gpui_kit::transparent_black()).text_color(t.mu).hover(|s| s.bg(t.hover)))
@@ -363,12 +365,17 @@ impl Workspace {
                 .child(p.name.clone())
                 .when(on, |d| d.child(div().id(SharedString::from(format!("pclose-{close}"))).opacity(0.5).rounded(px(5.)).hover(|s| s.opacity(1.).bg(t.bd2))
                     .child(icon("x", 12., t.mu)).on_click(cx.listener(move |w, _, _, cx| { w.close_project(&close); cx.notify(); }))))
+                // drag a project onto another to put it there, like session tabs
+                .on_drag(crate::ui::chat::TabDrag { kind: "project", id: drag_id, title: p.name.clone() }, move |d, _, _, cx| cx.new(|_| crate::ui::chat::DragGhost { title: d.title.clone(), t: tt }))
+                .drag_over::<crate::ui::chat::TabDrag>(move |st, d: &crate::ui::chat::TabDrag, _, _| { let (f, t2) = (order.iter().position(|x| *x == d.id), order.iter().position(|x| *x == over_id)); match (d.kind, f, t2) { ("project", Some(f), Some(t2)) if f != t2 => if f < t2 { st.border_r_2().border_color(tt.clay) } else { st.border_l_2().border_color(tt.clay) }, _ => st } })
+                .on_drop(cx.listener(move |w, d: &crate::ui::chat::TabDrag, _, cx| { if d.kind == "project" { w.move_project(&d.id, &drop_id, cx); } }))
                 .on_click(cx.listener(move |w, _, _, cx| { w.switch_project(&id); cx.notify(); }))
         });
         div().h(px(48.)).flex_none().flex().items_center().gap(px(14.)).pl(px(86.)).pr(px(14.))
             .child(div().flex().gap(px(4.)).items_center().children(tabs)
                 .child(iconbtn(t).id("open-folder").hover(|s| s.bg(t.hover)).child(icon("plus", 16., t.mu)).on_click(cx.listener(|w, _, _, cx| w.pick_folder(cx))))
-                .child(iconbtn(t).id("connect-mac").relative().child(probe("connect-mac")).hover(|s| s.bg(t.hover)).child(icon("globe", 15., t.mu)).tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Connect to a Mac…").build(window, cx)).on_click(cx.listener(|w, _, window, cx| w.open_remote(window, cx)))))
+                // the globe: your Macs (menu), or Connect to a Mac
+                .child(div().relative().child(iconbtn(t).id("connect-mac").relative().child(probe("connect-mac")).hover(|s| s.bg(t.hover)).child(icon("globe", 15., t.mu)).tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Connect to a Mac…").build(window, cx)).on_click(cx.listener(|w, e: &gpui_kit::ClickEvent, window, cx| { if w.saved.settings.remote_macs.is_empty() { w.open_remote(window, cx); } else { w.remote.menu = !w.remote.menu; w.remote.menu_at = Some(e.position()); cx.notify(); } })))))
             .child(div().flex_1().h_full())
             .child(iconbtn(t).id("run").hover(|s| s.bg(t.hover)).child(icon("play", 15., t.green)).on_click(cx.listener(|w, _, window, cx| w.open_overlay("run", window, cx))))
             .child(div().id("search-pill").h(px(32.)).w(px(280.)).rounded(px(10.)).bg(t.island).border_1().border_color(t.bd).text_color(t.mu)
@@ -386,6 +393,7 @@ impl Workspace {
     fn rail(&self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let btn = |id: &'static str, on: bool| div().id(id).cursor_pointer().size(px(36.)).rounded(px(10.)).flex().items_center().justify_center().when(on, |d| d.bg(t.island2));
         let tree_on = self.saved.show_tree; let rev_on = self.center == Center::Review;
+        let n_changed = self.project().map(|p| p.git.len()).unwrap_or(0);
         let term_on = self.show_term && self.proj_terms().next().is_some();
         let files_btn = self.saved.layout.claude_dock == "side" && self.project().is_some_and(|p| !p.tabs.is_empty());
         let files_on = !(self.show_claude && self.saved.layout.claude_max) && self.center == Center::Editor;
@@ -393,7 +401,11 @@ impl Workspace {
             .child(btn("rail-project", tree_on).child(icon("folder", 18., if tree_on { t.blue } else { t.mu })).on_click(cx.listener(|w, _, _, cx| { w.saved.show_tree = !w.saved.show_tree; w.persist(); cx.notify(); })))
             // the open files: hide them all to give Claude the middle, and bring them back (opening a file does too)
             .when(files_btn, |d| d.child(btn("rail-files", files_on).child(probe("rail-files")).relative().child(icon("files", 18., if files_on { t.blue } else { t.mu })).on_click(cx.listener(|w, _, _, cx| w.toggle_files(cx)))))
-            .child(btn("rail-review", rev_on).child(icon("diff", 18., if rev_on { t.blue } else { t.mu })).on_click(cx.listener(|w, _, _, cx| { w.center = if w.center == Center::Review { Center::Editor } else { Center::Review }; cx.notify(); })))
+            // Review, with how many files of this project are changed (a quiet badge instead of a card in the chat)
+            .child(btn("rail-review", rev_on).relative().child(probe("rail-review")).child(icon("diff", 18., if rev_on { t.blue } else { t.mu }))
+                .when(n_changed > 0, |d| d.child(div().absolute().top(px(2.)).right(px(1.)).min_w(px(16.)).h(px(16.)).px(px(4.)).rounded(px(8.)).bg(t.clay).text_color(t.on_clay).text_size(px(10.)).font_weight(FontWeight::BOLD).flex().items_center().justify_center()
+                    .child(probe("rail-review-n")).child(if n_changed > 99 { "99+".to_string() } else { n_changed.to_string() })))
+                .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(if n_changed > 0 { format!("Review · {n_changed} changed file{}", if n_changed == 1 { "" } else { "s" }) } else { "Review".to_string() }).build(window, cx)).on_click(cx.listener(|w, _, _, cx| { w.center = if w.center == Center::Review { Center::Editor } else { Center::Review }; cx.notify(); })))
             .child(btn("rail-claude", self.show_claude).child(claude_mark(20., (!self.show_claude).then_some(t.mu))).on_click(cx.listener(|w, _, _, cx| { w.show_claude = !w.show_claude; cx.notify(); })))
             .child(btn("rail-term", term_on).child(icon("term", 18., if term_on { t.blue } else { t.mu })).on_click(cx.listener(move |w, _, _, cx| { if term_on { w.show_term = false; } else if w.proj_terms().next().is_none() { w.open_term(cx); } else { w.show_term = true; } cx.notify(); })))
             .child(div().flex_1())
@@ -412,12 +424,15 @@ impl Workspace {
         let lkey = p.zip(li.as_ref()).map(|(p, li)| format!("{}::{}", p.root, li.lang));
         let (line, col) = active.as_ref().and_then(|a| self.editors.docs.get(a)).map(|d| { let st = d.state.read(cx); let pos = st.cursor_position(); (pos.line + 1, pos.character + 1) }).unwrap_or((1, 1));
         let lang = active.as_deref().map(|a| match crate::core::fsx::kind_of(a) { "php" => "PHP", "blade" => "Blade", "ts" | "tsx" => "TypeScript", "js" => "JavaScript", "py" => "Python", "rs" => "Rust", "json" => "JSON", "md" => "Markdown", "yml" => "YAML", "sql" => "SQL", "css" => "CSS", "html" => "HTML", "toml" => "TOML", "sh" => "Shell", "env" => "Env", "xml" => "XML", "vue" => "Vue", "lock" => "Lock", _ => "Text" });
-        let awake = crate::core::awake::is_on();
+        let awake = self.awake_on();
         div().h(px(30.)).flex_none().flex().items_center().gap(px(18.)).px(px(16.)).text_size(px(13.)).font_weight(FontWeight::MEDIUM).text_color(t.mu)
             // kept awake: a click lets it sleep again (unless remote access keeps it awake)
-            .when(awake, |d| d.child(div().id("awake").relative().child(probe("awake")).cursor_pointer().flex().items_center().gap(px(5.)).text_color(t.amber).hover(|s| s.text_color(t.tx)).child("☕").child(if self.saved.settings.keep_awake == "off" { "Awake (remote access)" } else { "Awake" })
-                .tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("This Mac does not sleep while Tern is open. Click to let it sleep again.").build(window, cx))
-                .on_click(cx.listener(|w, _, _, cx| { if w.saved.settings.keep_awake != "off" { w.toggle_awake(cx); } else { w.flash("Remote access keeps this Mac awake: turn it off in Settings → Remote access", cx); } }))))
+            .children(self.remote_guests_chip(t, cx))
+            // ☕: keep this Mac awake, on or off with one click
+            .child(div().id("awake").relative().child(probe("awake")).cursor_pointer().flex().items_center().gap(px(5.)).px(px(6.)).h(px(22.)).rounded(px(6.)).when(awake, |d| d.bg(t.amber_soft).text_color(t.amber)).when(!awake, |d| d.text_color(t.fa)).hover(|s| s.text_color(t.tx))
+                .child("☕").when(awake, |d| d.child(if self.remote.awake_auto { "Awake · Mac connected" } else { "Awake" }))
+                .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(if awake { "This Mac stays awake while Tern is open. Click to let it sleep." } else { "Keep this Mac awake while Tern is open" }).build(window, cx))
+                .on_click(cx.listener(|w, _, _, cx| w.toggle_awake(cx))))
             .when_some(p.and_then(|p| p.branch.clone()), |d, b| d.child(div().flex().items_center().gap(px(6.)).child(icon("branch", 13., t.mu)).child(b)))
             .when_some(p, |d, p| d.child(if p.git.is_empty() { "clean".to_string() } else { format!("{} changed", p.git.len()) }))
             .when(working > 0, |d| d.child(div().flex().items_center().gap(px(6.)).text_color(t.clay).child(pulse(t.clay)).child(format!("{working} Claude working"))))
@@ -531,6 +546,13 @@ impl Workspace {
         self.saved.active_id = self.saved.projects.last().map(|p| p.id.clone());
         self.refresh_project(); self.persist();
     }
+    /// A project tab dropped onto another: it takes that place.
+    pub fn move_project(&mut self, from: &str, to: &str, cx: &mut Context<Self>) {
+        let ps = &mut self.saved.projects;
+        let (Some(i), Some(j)) = (ps.iter().position(|x| x.id == from), ps.iter().position(|x| x.id == to)) else { return };
+        if i == j { return }
+        let p = ps.remove(i); ps.insert(j, p); self.persist(); cx.notify();
+    }
     /// Make a project the active one, with its files and git status read now (a project not looked at since Tern
     /// started had an empty file tree before).
     pub fn switch_project(&mut self, id: &str) {
@@ -630,7 +652,7 @@ impl Render for Workspace {
         div().size_full().relative().flex().flex_col().bg(t.bg)
             .on_mouse_move(cx.listener(|w, e: &gpui_kit::MouseMoveEvent, _, cx| { if w.resizing.is_some() { if e.pressed_button == Some(gpui_kit::MouseButton::Left) { w.drag_resize(e.position, cx); } else { w.resizing = None; w.persist(); cx.notify(); } } }))
             .on_mouse_up(gpui_kit::MouseButton::Left, cx.listener(|w, e: &gpui_kit::MouseUpEvent, window, cx| { if w.resizing.take().is_some() { w.persist(); cx.notify(); return } let pos = e.position; cx.defer_in(window, move |w, window, cx| w.selection_popup(pos, window, cx)); }))
-            .on_mouse_down(gpui_kit::MouseButton::Left, cx.listener(|w, _, _, cx| { if w.ask_pop.take().is_some() | w.chat.sess_menu.take().is_some() { cx.notify(); } }))
+            .on_mouse_down(gpui_kit::MouseButton::Left, cx.listener(|w, _, _, cx| { if w.ask_pop.take().is_some() | w.chat.sess_menu.take().is_some() | std::mem::take(&mut w.remote.menu) { cx.notify(); } }))
             .on_mouse_down(gpui_kit::MouseButton::Right, cx.listener(|w, _, _, cx| { if w.chat.sess_menu.take().is_some() { cx.notify(); } }))
             .on_scroll_wheel(cx.listener(|w, _, _, cx| { if w.ask_pop.take().is_some() { cx.notify(); } })).on_action(cx.listener(|w, _: &Save, _, cx| w.save_active(cx))).text_color(t.tx).font_family(SANS).text_size(px(14.))
             .on_drop(cx.listener(|w, p: &gpui_kit::ExternalPaths, _, cx| { let v: Vec<_> = p.paths().to_vec(); w.drop_paths(&v, cx); }))
@@ -654,6 +676,7 @@ impl Render for Workspace {
             .on_action(cx.listener(|w, _: &crate::ui::overlays::ChatFind, window, cx| { if let Some(s) = w.project().and_then(|p| p.active_session.clone()) { w.open_find(&s, window, cx); } }))
             .on_action(cx.listener(|w, _: &crate::ui::overlays::CloseOverlay, _, cx| { if w.chat.sess_menu.take().is_some() { cx.notify(); } else if let Some(s) = w.term_rename.as_ref().map(|x| x.0.clone()) { w.finish_term_rename(&s, None, cx); } else if let Some(s) = w.chat.sess_rename.as_ref().map(|x| x.0.clone()) { w.finish_rename(&s, None, cx); } else if w.popup.is_some() { w.popup = None; cx.notify(); } else if w.overlay.is_some() { w.overlay = None; cx.notify(); } else if w.ask_pop.take().is_some() || w.param_info.take().is_some() { cx.notify(); } else { cx.propagate(); } }))
             .child(self.title_bar(&t, cx))
+            .children(self.remote_banner(&t, cx))
             .child(body)
             .child(self.status(&t, cx))
             .children(ov)
@@ -664,6 +687,7 @@ impl Render for Workspace {
             .children(self.update_card(&t, cx))
             .children(self.cli_card(&t, cx))
             .children(self.remote_ask_card(&t, cx))
+            .children(self.remote_menu(&t, cx))
     }
 }
 

@@ -542,17 +542,19 @@ fn the_settings_window_scrolls_to_the_end(cx: &mut TestAppContext) {
     let (h, ws) = open_sized(cx, st, 1280., 720.);
     frame(cx, h);
     cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.open_overlay("settings", window, cx))).unwrap();
-    frame(cx, h);
+    // the longest category, opened from its name on the left
+    frame(cx, h); click(cx, h, "set-tab-claude");
     let get = |k: &str| crate::ui::kit::PROBES.with(|p| p.borrow().get(k).copied()).unwrap_or_else(|| panic!("{k} not drawn"));
-    let (body, before) = (get("set-body"), get("check-updates"));
+    let (body, before) = (get("set-body"), get("set-ctl:Vim keys in the message box"));
     assert!(body.origin.y + body.size.height <= px(720.), "the settings window fits in the Tern window: {body:?}");
     let at = point(body.origin.x + body.size.width / 2., body.origin.y + body.size.height / 2.);
     for _ in 0..10 {
         cx.update_window(h, |_, window, cx| { window.dispatch_event(gpui_kit::PlatformInput::Scroll(gpui_kit::ScrollEvent { position: at, delta: gpui_kit::ScrollDelta::Pixels(point(px(0.), px(-300.))), ..Default::default() }), cx); }).unwrap();
         frame(cx, h);
     }
-    let after = get("check-updates");
-    assert!(after.origin.y < before.origin.y - px(100.), "scrolling moves the settings: {before:?} → {after:?}");
+    let after = get("set-ctl:Vim keys in the message box");
+    assert!(after.origin.y <= before.origin.y, "scrolling reaches the last row: {before:?} → {after:?}");
+    assert!(after.origin.y + after.size.height <= body.origin.y + body.size.height + px(1.), "the last row is in view: {after:?} in {body:?}");
 }
 
 fn pos_of(name: &str) -> gpui_kit::Point<gpui_kit::Pixels> {
@@ -628,12 +630,19 @@ fn settings_fit_named(cx: &mut TestAppContext, width: f32, name: &str) {
     frame(cx, h);
     cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.open_overlay("settings", window, cx))).unwrap();
     frame(cx, h);
-    let body = crate::ui::kit::PROBES.with(|p| p.borrow().get("set-body").copied()).expect("settings drawn");
     let right = |b: gpui_kit::Bounds<gpui_kit::Pixels>| b.origin.x + b.size.width;
-    assert!(body.origin.x >= px(0.) && right(body) <= px(width), "the settings window fits the Tern window: {body:?}");
-    let ctls: Vec<(String, gpui_kit::Bounds<gpui_kit::Pixels>)> = crate::ui::kit::PROBES.with(|p| p.borrow().iter().filter(|(k, _)| k.starts_with("set-ctl:")).map(|(k, b)| (k.clone(), *b)).collect());
-    assert!(ctls.len() > 10, "settings rows are drawn ({})", ctls.len());
-    for (k, b) in ctls { assert!(b.origin.x >= body.origin.x && right(b) <= right(body) + px(1.), "{k} is cut off: {b:?} outside {body:?}"); }
+    // every category: its window fits, and every control is inside it
+    let mut total = 0;
+    for (id, _) in crate::ui::overlays::SETTINGS_TABS {
+        cx.update(|cx| ws.update(cx, |w, cx| { if let Some(o) = w.overlay.as_mut() { o.tab = id.to_string(); } cx.notify(); }));
+        clear_probes(); frame(cx, h);
+        let body = crate::ui::kit::PROBES.with(|p| p.borrow().get("set-body").copied()).expect("settings drawn");
+        assert!(body.origin.x >= px(0.) && right(body) <= px(width), "{id}: the settings window fits the Tern window: {body:?}");
+        let ctls: Vec<(String, gpui_kit::Bounds<gpui_kit::Pixels>)> = crate::ui::kit::PROBES.with(|p| p.borrow().iter().filter(|(k, _)| k.starts_with("set-ctl:")).map(|(k, b)| (k.clone(), *b)).collect());
+        for (k, b) in &ctls { assert!(b.origin.x >= body.origin.x && right(*b) <= right(body) + px(1.), "{id}: {k} is cut off: {b:?} outside {body:?}"); }
+        total += ctls.len();
+    }
+    assert!(total > 20, "settings rows are drawn ({total})");
 }
 
 fn center_of(name: &str) -> gpui_kit::Point<gpui_kit::Pixels> {
@@ -806,6 +815,8 @@ fn settings_rows_hold_their_text(cx: &mut TestAppContext, width: f32) {
     frame(cx, h);
     let get = |k: &str| crate::ui::kit::PROBES.with(|p| p.borrow().get(k).copied()).unwrap_or_else(|| panic!("{k} not drawn"));
     let one_line = get("set-hint:Copy on select").size.height;
+    cx.update(|cx| ws.update(cx, |w, cx| { if let Some(o) = w.overlay.as_mut() { o.tab = "editor".into(); } cx.notify(); }));
+    clear_probes(); frame(cx, h);
     let long = get("set-hint:Build memory");
     assert!(long.size.height >= one_line * 1.8, "the long Build memory hint wraps and its box holds both lines: {long:?} vs one line {one_line:?}");
     // and the next row starts below it
@@ -1478,7 +1489,7 @@ fn a_sound_can_be_chosen_for_a_git_moment_and_removed(cx: &mut TestAppContext) {
     let (h, ws) = open(cx, state(json!([{"kind":"user","text":"hi"}]), json!({})));
     frame(cx, h);
     cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.open_overlay("settings", window, cx))).unwrap();
-    frame(cx, h);
+    frame(cx, h); click(cx, h, "set-tab-sounds");
     assert!(crate::ui::kit::PROBES.with(|p| p.borrow().contains_key("snd-pick-tag")), "a Choose… button for tags");
     assert!(!crate::ui::kit::PROBES.with(|p| p.borrow().contains_key("snd-off-tag")), "nothing chosen: nothing to remove");
     let src = std::env::temp_dir().join(format!("tern-snd-{}", std::process::id())); std::fs::create_dir_all(&src).unwrap();
@@ -1539,6 +1550,7 @@ fn a_folder_of_another_mac_opens_as_a_project(cx: &mut TestAppContext) {
     let home = crate::core::remote::testkit::home("ui", "/usr/bin/false");
     let shop = home.dir.join("shop"); std::fs::create_dir_all(shop.join("src")).unwrap();
     std::fs::write(shop.join("README.md"), "# Shop\n").unwrap(); std::fs::write(shop.join("src/app.py"), "print('hi')\n").unwrap();
+    for i in 0..80 { std::fs::create_dir_all(home.dir.join(format!("folder-{i:02}"))).unwrap(); } // a long list to scroll
     let (h, ws) = open(cx, state(json!([{"kind":"user","text":"hi"}]), json!({})));
     frame(cx, h);
     click(cx, h, "connect-mac");
@@ -1548,6 +1560,13 @@ fn a_folder_of_another_mac_opens_as_a_project(cx: &mut TestAppContext) {
     click(cx, h, "rc-go");
     wait_for(cx, h, "the other Mac's folders", |cx| cx.read(|cx| ws.read(cx).remote.dlg.as_ref().and_then(|d| d.browse.as_ref()).is_some_and(|b| b.1.as_ref().is_some_and(|r| r.is_ok()))));
     assert!(home.evs.lock().unwrap().iter().any(|e| matches!(e, crate::core::remote::host::HostEv::Ask { .. })), "the other Mac was asked");
+    // the folder list scrolls; Open stays whole inside the window
+    cx.update(|cx| ws.update(cx, |w, cx| { let p = crate::core::remote::join(&home.id, &home.dir.to_string_lossy()); w.remote_browse_pub(&p, cx); }));
+    wait_for(cx, h, "the long folder list", |cx| cx.read(|cx| ws.read(cx).remote.dlg.as_ref().and_then(|d| d.browse.as_ref()).is_some_and(|b| b.1.as_ref().is_some_and(|r| r.as_ref().is_ok_and(|v| v.len() > 50)))));
+    let open_btn = crate::ui::kit::PROBES.with(|p| p.borrow().get("rb-open").copied()).expect("Open drawn");
+    assert!(open_btn.origin.y + open_btn.size.height <= px(900.) && open_btn.origin.y >= px(0.), "Open is whole in the window: {open_btn:?}");
+    // the Mac is remembered for the globe's menu, by its own name
+    assert!(cx.read(|cx| ws.read(cx).saved.settings.remote_macs.iter().any(|m| m.id == home.id && m.name == "Home Mac")), "remembered");
     // go to the shop folder and open it
     let shop_path = crate::core::remote::join(&home.id, &shop.to_string_lossy());
     cx.update(|cx| ws.update(cx, |w, cx| { w.remote_open_folder(&shop_path, cx); }));
@@ -1574,6 +1593,24 @@ fn a_folder_of_another_mac_opens_as_a_project(cx: &mut TestAppContext) {
     wait_for(cx, h, "the diff from the other Mac", |cx| cx.read(|cx| ws.read(cx).review_ui.as_ref().is_some_and(|u| u.files.iter().any(|f| f.0 == "README.md"))));
     cx.update(|cx| ws.update(cx, |w, cx| { if let Some(u) = w.review_ui.as_mut() { u.cur = Some("README.md".into()); } w.review_file_act_pub("stage", cx); }));
     wait_for(cx, h, "README.md staged on the other Mac", |_| String::from_utf8_lossy(&std::process::Command::new("git").args(["diff", "--cached", "--name-only"]).current_dir(&shop).output().unwrap().stdout).contains("README.md"));
+    // the globe's menu: Disconnect; nothing reconnects by itself; Connect from the banner comes back
+    cx.update(|cx| ws.update(cx, |w, cx| { w.remote.menu = true; cx.notify(); }));
+    let i = cx.read(|cx| ws.read(cx).saved.settings.remote_macs.iter().position(|m| m.id == home.id)).expect("in the menu");
+    click(cx, h, &format!("rmac-off-{i}"));
+    wait_for(cx, h, "disconnected", |cx| cx.read(|cx| ws.read(cx).remote.states.get(&home.id).is_some_and(|s| !s.online())));
+    assert!(crate::core::remote::is_disconnected(&home.id));
+    cx.update(|cx| ws.update(cx, |w, _| w.refresh_project()));
+    std::thread::sleep(std::time::Duration::from_millis(600)); frame(cx, h);
+    assert!(cx.read(|cx| !ws.read(cx).remote.states.get(&home.id).is_some_and(|s| s.online())), "it stays disconnected");
+    // a save while away is kept, and written when it is back
+    cx.update_window(h, |_, window, cx| st.update(cx, |s, cx| s.set_value("# Shop\nSaved while away\n", window, cx))).unwrap();
+    cx.update(|cx| ws.update(cx, |w, cx| w.save_active(cx)));
+    wait_for(cx, h, "the save kept", |_| crate::core::remote::pending_saves(&home.id) == 1);
+    assert_ne!(std::fs::read_to_string(shop.join("README.md")).unwrap(), "# Shop\nSaved while away\n", "not written while away");
+    click(cx, h, "rm-retry");
+    wait_for(cx, h, "connected again", |cx| cx.read(|cx| ws.read(cx).remote.states.get(&home.id).is_some_and(|s| s.online())));
+    wait_for(cx, h, "the kept save written", |_| std::fs::read_to_string(shop.join("README.md")).unwrap() == "# Shop\nSaved while away\n");
+    assert_eq!(crate::core::remote::pending_saves(&home.id), 0);
     let _ = std::fs::remove_dir_all(&home.dir);
 }
 
@@ -1598,15 +1635,19 @@ fn a_mac_asking_to_come_in_is_shown_and_can_be_allowed(cx: &mut TestAppContext) 
     click(cx, h, "ra-allow");
     for _ in 0..200 { if l.state().online() { break } std::thread::sleep(std::time::Duration::from_millis(25)); }
     assert!(l.state().online(), "let in: {:?}", l.state());
+    // someone works on this Mac: it is kept awake, and the status bar says who is connected
+    wait_for(cx, h, "kept awake while connected", |cx| cx.read(|cx| ws.read(cx).remote.awake_auto));
+    assert!(crate::ui::kit::PROBES.with(|p| p.borrow().contains_key("rm-kick")), "Disconnect is offered here");
     assert!(cx.read(|cx| ws.read(cx).remote.ask.is_none()), "the card went away");
     assert!(crate::core::remote::host_cfg().is_trusted(&gid), "trusted from now on");
     // Settings → Remote access lists it, and Remove disconnects it
     cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.open_overlay("settings", window, cx))).unwrap();
-    frame(cx, h);
+    frame(cx, h); click(cx, h, "set-tab-remote");
     assert!(crate::ui::kit::PROBES.with(|p| p.borrow().contains_key("rm-id")), "this Mac's ID is shown");
     crate::core::remote::remove_trusted(&gid);
     for _ in 0..200 { if !l.state().online() { break } std::thread::sleep(std::time::Duration::from_millis(25)); }
     assert!(!l.state().online(), "removed: disconnected");
+    wait_for(cx, h, "back to sleeping as usual", |cx| cx.read(|cx| !ws.read(cx).remote.awake_auto));
     assert!(!crate::core::remote::host_cfg().is_trusted(&gid));
     l.close();
     crate::core::remote::set_access(false).unwrap();
@@ -1664,4 +1705,41 @@ fn an_untrusted_folder_offers_to_trust_it(cx: &mut TestAppContext) {
     assert!(!cx.read(|cx| ws.read(cx).sess("s").unwrap().convo.msgs.iter().any(|m| matches!(m, crate::core::claude::Msg::Error { .. }))), "not shown as an error");
     click(cx, h, "trust-later");
     assert!(!crate::ui::kit::PROBES.with(|p| p.borrow().contains_key("trust-now")) || cx.read(|cx| ws.read(cx).chat.untrusted.is_empty()), "Not now hides it");
+}
+
+/// Project tabs and terminal tabs reorder by dragging, like session tabs; a click is still a click.
+#[gpui_kit::test]
+fn project_and_terminal_tabs_reorder_by_dragging(cx: &mut TestAppContext) {
+    let mut st = state(json!([{"kind":"user","text":"hi"}]), json!({}));
+    for (id, name) in [("p2", "beta"), ("p3", "gamma")] { let mut p = st["projects"][0].clone(); p["id"] = json!(id); p["name"] = json!(name); p["sessions"] = json!([]); p["activeSession"] = json!(null); p["panes"] = json!([]); st["projects"].as_array_mut().unwrap().push(p); }
+    let (h, ws) = open(cx, st);
+    frame(cx, h);
+    let projects = |cx: &mut TestAppContext| cx.read(|cx| ws.read(cx).saved.projects.iter().map(|p| p.id.clone()).collect::<Vec<_>>());
+    let (from, to) = (center_of("ptab-p3"), center_of("ptab-p"));
+    cx.update_window(h, |_, window, cx| window.drag(from, to, cx)).unwrap(); frame(cx, h);
+    assert_eq!(projects(cx), ["p3", "p", "p2"], "the third project moved first");
+    click(cx, h, "ptab-p2");
+    assert_eq!(cx.read(|cx| ws.read(cx).saved.active_id.clone()), Some("p2".into()), "a click switches");
+    assert_eq!(projects(cx), ["p3", "p", "p2"], "and moves nothing");
+    // terminals of the active project
+    cx.update(|cx| ws.update(cx, |w, cx| { for i in 1..=3 { let t = task_tab(cx, &format!("t{i}"), "p2", &format!("Terminal {i}"), "ok"); w.terms.push(t); } w.active_term = Some("t1".into()); w.show_term = true; cx.notify(); }));
+    frame(cx, h);
+    let terms = |cx: &mut TestAppContext| cx.read(|cx| ws.read(cx).proj_terms().map(|t| t.title.clone()).collect::<Vec<_>>());
+    assert_eq!(terms(cx), ["Terminal 1", "Terminal 2", "Terminal 3"]);
+    let ids: Vec<String> = cx.read(|cx| ws.read(cx).proj_terms().map(|t| t.id.clone()).collect());
+    let (from, to) = (center_of(&format!("tt-{}", ids[0])), center_of(&format!("tt-{}", ids[2])));
+    cx.update_window(h, |_, window, cx| window.drag(from, to, cx)).unwrap(); frame(cx, h);
+    assert_eq!(terms(cx), ["Terminal 2", "Terminal 3", "Terminal 1"], "the first terminal moved last");
+}
+
+/// Changed files are shown as a count on the Review icon, not as a card over the chat.
+#[gpui_kit::test]
+fn changed_files_are_a_badge_on_review_not_a_card(cx: &mut TestAppContext) {
+    let (h, ws) = open(cx, state(json!([{"kind":"user","text":"hi"}]), json!({})));
+    cx.update(|cx| ws.update(cx, |w, cx| { if let Some(p) = w.project_mut() { p.git = [("/x/a.py".to_string(), "M".to_string()), ("/x/b.py".to_string(), "?".to_string())].into_iter().collect(); } cx.notify(); }));
+    clear_probes(); frame(cx, h);
+    assert!(drawn("rail-review-n"), "a count on the Review icon");
+    assert!(!drawn("chg-review"), "no card over the chat");
+    click(cx, h, "rail-review");
+    assert!(cx.read(|cx| ws.read(cx).center == crate::ui::shell::Center::Review), "the icon opens Review");
 }

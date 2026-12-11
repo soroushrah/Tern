@@ -16,6 +16,8 @@ thread_local! {
     static OV_TOP: std::cell::Cell<gpui_kit::Pixels> = const { std::cell::Cell::new(gpui_kit::px(90.)) };
 }
 /// A popup's height limit: its own size, but never taller than the window allows.
+/// Settings' categories (left), in order.
+pub const SETTINGS_TABS: [(&str, &str); 8] = [("general", "General"), ("editor", "Editor"), ("claude", "Claude"), ("remote", "Remote access"), ("sounds", "Sounds"), ("lsp", "Language servers"), ("keymap", "Keymap"), ("updates", "Updates")];
 pub(crate) fn ov_max(h: f32) -> gpui_kit::Pixels { px(h).min(OV_MAX.with(|m| m.get())) }
 
 gpui_kit::actions!(tern, [ToggleClaude, ToggleTerm, SearchEverywhere, Switcher, Settings, Commit, NewSession, ChatFind, CloseOverlay, OvUp, OvDown, OvEnter, OvTab, OvShiftTab, FindInFiles, ToggleTree, GotoClass, GotoFile, GotoSymbol]);
@@ -267,6 +269,7 @@ impl Workspace {
     fn settings_view(&mut self, t: &Theme, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         use crate::core::gitsound::GitEv;
         let st = self.saved.settings.clone();
+        let sec = self.overlay.as_ref().map(|o| o.tab.clone()).filter(|t| SETTINGS_TABS.iter().any(|x| x.0 == t)).unwrap_or("general".into());
         let jdk = self.setting_input("jdk", "auto-detected", st.java_home.clone(), |w, v| w.saved.settings.java_home = v, window, cx);
         let sdk = self.setting_input("sdk", "auto-detected", st.android_home.clone(), |w, v| w.saved.settings.android_home = v, window, cx);
         let proj = self.project().map(|p| (p.name.clone(), p.java_home.clone().unwrap_or_default(), p.android_home.clone().unwrap_or_default()));
@@ -277,7 +280,7 @@ impl Workspace {
         let remote_root = crate::core::remote::is_remote(&root);
         let servers: Vec<(&str, &str, Option<String>)> = if remote_root { vec![] } else { [("php", "PHP · Intelephense"), ("ts", "TypeScript / JavaScript"), ("py", "Python · Pyright"), ("rs", "Rust · rust-analyzer")].iter().map(|(l, n)| (*l, *n, crate::core::lsp::server_for(l, &root).err())).collect() };
         macro_rules! seg { ($id:expr, $opts:expr, $cur:expr, $set:expr) => {{
-            let cur = $cur; let mut d = div().flex().items_center().p(px(2.)).rounded(px(9.)).bg(t.island2);
+            let cur = $cur; let mut d = div().flex().flex_wrap().items_center().p(px(2.)).rounded(px(9.)).bg(t.island2);
             for (v, l) in $opts { let on = cur == v; let v2 = v.clone(); d = d.child(div().id(SharedString::from(format!("{}-{}", $id, l))).cursor_pointer().h(px(26.)).px(px(12.)).flex().items_center().rounded(px(7.)).text_size(px(13.)).font_weight(FontWeight::MEDIUM).when(on, |d| d.bg(t.island).text_color(t.tx).shadow_sm()).when(!on, |d| d.text_color(t.mu)).child(l)
                 .on_click(cx.listener(move |w, _, _, cx| { let f: &dyn Fn(&mut Workspace, _) = &$set; f(w, v2.clone()); w.persist(); cx.notify(); }))); }
             d }}; }
@@ -285,36 +288,40 @@ impl Workspace {
         // at its real width, so a long one gets all the lines it needs (beside the control it was measured too wide
         // and a two-line hint ran into the next setting)
         let row = |label: &str, hint: &str, ctl: AnyElement| div().flex().flex_col().gap(px(3.)).border_b_1().border_color(t.bd).py(px(8.))
-            .child(div().min_h(px(30.)).flex().items_center().gap(px(14.)).child(div().flex_1().min_w_0().child(label.to_string())).child(div().relative().child(probe(format!("set-ctl:{label}"))).flex_none().max_w_full().child(ctl)))
+            // too narrow for both on one line: the control goes under the name (never off to the side)
+            .child(div().min_h(px(30.)).flex().flex_wrap().items_center().gap_x(px(14.)).gap_y(px(6.)).child(div().flex_1().min_w(px(160.)).child(label.to_string())).child(div().relative().child(probe(format!("set-ctl:{label}"))).max_w_full().child(ctl)))
             .when(!hint.is_empty(), |d| d.child(div().relative().child(probe(format!("set-hint:{label}"))).text_size(px(12.5)).text_color(t.fa).child(hint.to_string())));
         let h3 = |x: &str| div().mt(px(22.)).mb(px(8.)).text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(t.fa).child(x.to_uppercase());
         let onoff = [(true, "On"), (false, "Off")];
-        div().w(fit_w(760.)).max_h(ov_max(640.)).bg(t.modal).border_1().border_color(t.bd2).rounded(px(16.)).shadow_lg().flex().flex_col().overflow_hidden()
+        div().w(fit_w(860.)).h(ov_max(640.)).bg(t.modal).border_1().border_color(t.bd2).rounded(px(16.)).shadow_lg().flex().flex_col().overflow_hidden()
             .child(div().h(px(52.)).flex().items_center().px(px(20.)).border_b_1().border_color(t.bd).child(div().flex_1().font_weight(FontWeight::SEMIBOLD).text_size(px(15.)).child("Settings")).child(kbd(t, "esc")))
-            .child(div().id("set-body").relative().child(probe("set-body")).flex_1().min_h_0().overflow_y_scroll().overflow_x_scroll().px(px(24.)).pb(px(22.)).pt(px(6.)).flex().flex_col()
-                .child(h3("Appearance"))
-                .child(row("Theme", "", seg!("theme", [("dark".to_string(), "Dark"), ("light".to_string(), "Light")], st.theme.clone(), |w: &mut Workspace, v: String| { w.saved.settings.theme = v; let th = w.theme(); let _ = th; w.retheme = true; }).into_any_element()))
-                .child(row("Auto-save", "Write changes to disk as you type, when switching away and before sending to Claude", seg!("autosave", onoff, st.auto_save, |w: &mut Workspace, v: bool| w.saved.settings.auto_save = v).into_any_element()))
-                .child(row("Copy on select", "Claude chat & terminal, like the Claude Code CLI", seg!("cos", onoff, st.copy_on_select, |w: &mut Workspace, v: bool| w.saved.settings.copy_on_select = v).into_any_element()))
-                .child(row("Editor font size", "", seg!("fs", [(12.0f32, "12"), (13., "13"), (14., "14"), (15., "15"), (16., "16"), (18., "18")], st.font_size, |w: &mut Workspace, v: f32| w.saved.settings.font_size = v).into_any_element()))
-                .child(h3("Editor"))
-                .child(row("Build memory", "Gradle and Xcode without the IDE. Auto = low-RAM on Macs under 12 GB (single-use JVM, capped heap, 2 workers)", seg!("bmode", [("auto".to_string(), "Auto"), ("low".to_string(), "Low RAM"), ("fast".to_string(), "Fast")], st.build_mode.clone(), |w: &mut Workspace, v: String| w.saved.settings.build_mode = v).into_any_element()))
-                .child(row("Parallel builds", "Android and iOS at the same time. Auto = only on Macs with 16 GB or more; otherwise they queue", seg!("pbuild", [("auto".to_string(), "Auto"), ("on".to_string(), "On"), ("off".to_string(), "Off")], st.parallel_builds.clone(), |w: &mut Workspace, v: String| w.saved.settings.parallel_builds = v).into_any_element()))
-                .child(row("JDK path", "All projects. Empty = auto-detect (JAVA_HOME, Homebrew, Android Studio's bundled JDK)", div().w(px(300.)).child(Input::new(&jdk).small()).into_any_element()))
-                .child(row("Android SDK path", "All projects. Empty = auto-detect (ANDROID_HOME, android/local.properties, ~/Library/Android/sdk)", div().w(px(300.)).child(Input::new(&sdk).small()).into_any_element()))
-                .when_some(proj.clone().zip(pj).zip(ps), |d, (((n, _, _), pj), ps)| d
-                    .child(row(&format!("JDK path · {n}"), "Only this project (e.g. it needs JDK 17 while others use 21). Empty = use the setting above", div().w(px(300.)).child(Input::new(&pj).small()).into_any_element()))
-                    .child(row(&format!("Android SDK path · {n}"), "Only this project. Empty = use the setting above", div().w(px(300.)).child(Input::new(&ps).small()).into_any_element())))
-                .child(row("Reformat on save", "(Pint, Prettier, ruff/black, rustfmt when found in the project)", seg!("fos", onoff, st.format_on_save, |w: &mut Workspace, v: bool| w.saved.settings.format_on_save = v).into_any_element()))
-                .child(h3("Reading"))
-                .child(row("Interface size", "scales the whole IDE", seg!("zoom", [(0.95f32, "Small"), (1.1, "Comfortable"), (1.25, "Large"), (1.4, "Extra large")], st.ui_zoom, |w: &mut Workspace, v: f32| { w.saved.settings.ui_zoom = v; w.retheme = true; }).into_any_element()))
-                .child(row("Code size", "editor and terminal", seg!("codesz", [(12.0f32, "12"), (13., "13"), (14., "14"), (15., "15"), (16., "16"), (18., "18")], st.font_size, |w: &mut Workspace, v: f32| w.saved.settings.font_size = v).into_any_element()))
-                .child(row("Chat text size", "", seg!("cs", [(13.0f32, "13"), (14., "14"), (15., "15"), (16., "16"), (18., "18")], st.chat_size, |w: &mut Workspace, v: f32| { w.saved.settings.chat_size = v; for u in w.panes_ui.values_mut() { u.ui_ver += 1; } }).into_any_element()))
-                .child(h3("Updates"))
-                .child(row(&format!("Tern {}", crate::core::update::current()), "New versions are checked at launch and every 4 hours; a card offers them, and Tern waits for Claude before restarting",
+            .child(div().flex_1().min_h_0().flex()
+                // the categories: one is shown at a time
+                .child(div().w(px(176.)).flex_none().border_r_1().border_color(t.bd).p(px(8.)).flex().flex_col().gap(px(2.)).children(SETTINGS_TABS.iter().map(|(id, title)| { let on = sec == *id; let id2 = id.to_string();
+                    div().id(SharedString::from(format!("set-tab-{id}"))).relative().child(probe(format!("set-tab-{id}"))).cursor_pointer().h(px(32.)).px(px(10.)).flex().items_center().rounded(px(8.)).text_size(px(13.5))
+                        .when(on, |d| d.bg(t.sel).text_color(t.tx).font_weight(FontWeight::MEDIUM)).when(!on, |d| d.text_color(t.mu).hover(|s| s.bg(t.hover)))
+                        .child(title.to_string()).on_click(cx.listener(move |w, _, _, cx| { if let Some(o) = w.overlay.as_mut() { o.tab = id2.clone(); } cx.notify(); })) })))
+            .child(div().id("set-body").relative().child(probe("set-body")).flex_1().min_w_0().min_h_0().overflow_y_scroll().overflow_x_hidden().px(px(24.)).pb(px(22.)).pt(px(14.)).flex().flex_col()
+                .child(div().mb(px(4.)).text_size(px(16.)).font_weight(FontWeight::SEMIBOLD).child(SETTINGS_TABS.iter().find(|x| x.0 == sec).map(|x| x.1).unwrap_or("")))
+                .when(sec == "general", |d| d.child(row("Theme", "", seg!("theme", [("dark".to_string(), "Dark"), ("light".to_string(), "Light")], st.theme.clone(), |w: &mut Workspace, v: String| { w.saved.settings.theme = v; let th = w.theme(); let _ = th; w.retheme = true; }).into_any_element())))
+                .when(sec == "general", |d| d.child(row("Auto-save", "Write changes to disk as you type, when switching away and before sending to Claude", seg!("autosave", onoff, st.auto_save, |w: &mut Workspace, v: bool| w.saved.settings.auto_save = v).into_any_element())))
+                .when(sec == "general", |d| d.child(row("Copy on select", "Claude chat & terminal, like the Claude Code CLI", seg!("cos", onoff, st.copy_on_select, |w: &mut Workspace, v: bool| w.saved.settings.copy_on_select = v).into_any_element())))
+                .when(sec == "general", |d| d.child(row("Editor font size", "", seg!("fs", [(12.0f32, "12"), (13., "13"), (14., "14"), (15., "15"), (16., "16"), (18., "18")], st.font_size, |w: &mut Workspace, v: f32| w.saved.settings.font_size = v).into_any_element())))
+                .when(sec == "editor", |d| d.child(row("Build memory", "Gradle and Xcode without the IDE. Auto = low-RAM on Macs under 12 GB (single-use JVM, capped heap, 2 workers)", seg!("bmode", [("auto".to_string(), "Auto"), ("low".to_string(), "Low RAM"), ("fast".to_string(), "Fast")], st.build_mode.clone(), |w: &mut Workspace, v: String| w.saved.settings.build_mode = v).into_any_element())))
+                .when(sec == "editor", |d| d.child(row("Parallel builds", "Android and iOS at the same time. Auto = only on Macs with 16 GB or more; otherwise they queue", seg!("pbuild", [("auto".to_string(), "Auto"), ("on".to_string(), "On"), ("off".to_string(), "Off")], st.parallel_builds.clone(), |w: &mut Workspace, v: String| w.saved.settings.parallel_builds = v).into_any_element())))
+                .when(sec == "editor", |d| d.child(row("JDK path", "Projects on this Mac. Empty = auto-detect (JAVA_HOME, Homebrew, Android Studio's bundled JDK)", div().w(px(300.)).max_w_full().child(Input::new(&jdk).small()).into_any_element())))
+                .when(sec == "editor", |d| d.child(row("Android SDK path", "Projects on this Mac. Empty = auto-detect (ANDROID_HOME, android/local.properties, ~/Library/Android/sdk)", div().w(px(300.)).max_w_full().child(Input::new(&sdk).small()).into_any_element())))
+                .when(sec == "editor", |d| d.when_some(proj.clone().zip(pj).zip(ps), |d, (((n, _, _), pj), ps)| d
+                    .child(row(&format!("JDK path · {n}"), if remote_root { "This project is on another Mac: a path on that Mac (its builds run there). Empty = found there automatically" } else { "Only this project (e.g. it needs JDK 17 while others use 21). Empty = use the setting above" }, div().w(px(300.)).max_w_full().child(Input::new(&pj).small()).into_any_element()))
+                    .child(row(&format!("Android SDK path · {n}"), if remote_root { "A path on the other Mac. Empty = found there automatically" } else { "Only this project. Empty = use the setting above" }, div().w(px(300.)).max_w_full().child(Input::new(&ps).small()).into_any_element()))))
+                .when(sec == "editor", |d| d.child(row("Reformat on save", "(Pint, Prettier, ruff/black, rustfmt when found in the project)", seg!("fos", onoff, st.format_on_save, |w: &mut Workspace, v: bool| w.saved.settings.format_on_save = v).into_any_element())))
+                .when(sec == "general", |d| d.child(row("Interface size", "scales the whole IDE", seg!("zoom", [(0.95f32, "Small"), (1.1, "Comfortable"), (1.25, "Large"), (1.4, "Extra large")], st.ui_zoom, |w: &mut Workspace, v: f32| { w.saved.settings.ui_zoom = v; w.retheme = true; }).into_any_element())))
+                .when(sec == "general", |d| d.child(row("Code size", "editor and terminal", seg!("codesz", [(12.0f32, "12"), (13., "13"), (14., "14"), (15., "15"), (16., "16"), (18., "18")], st.font_size, |w: &mut Workspace, v: f32| w.saved.settings.font_size = v).into_any_element())))
+                .when(sec == "general", |d| d.child(row("Chat text size", "", seg!("cs", [(13.0f32, "13"), (14., "14"), (15., "15"), (16., "16"), (18., "18")], st.chat_size, |w: &mut Workspace, v: f32| { w.saved.settings.chat_size = v; for u in w.panes_ui.values_mut() { u.ui_ver += 1; } }).into_any_element())))
+                .when(sec == "updates", |d| d.child(row(&format!("Tern {}", crate::core::update::current()), "New versions are checked at launch and every 4 hours; a card offers them, and Tern waits for Claude before restarting",
                     div().id("check-updates").cursor_pointer().relative().child(probe("check-updates")).h(px(28.)).px(px(12.)).flex().items_center().rounded(px(8.)).bg(t.chip).text_size(px(13.)).text_color(t.tx).hover(|s| s.bg(t.hover))
-                        .child(if matches!(self.upd.st, crate::ui::update::St::Checking) { "Checking…" } else { "Check for updates" }).on_click(cx.listener(|w, _, _, cx| { w.overlay = None; w.check_updates(true, cx); })).into_any_element()))
-                .child({
+                        .child(if matches!(self.upd.st, crate::ui::update::St::Checking) { "Checking…" } else { "Check for updates" }).on_click(cx.listener(|w, _, _, cx| { w.overlay = None; w.check_updates(true, cx); })).into_any_element())))
+                .when(sec == "updates", |d| d.child({
                     let checked = crate::core::commands::manifest().cli.version.clone();
                     let (label, hint) = match self.chat.health.clone() {
                         Some(crate::core::claude_health::Health::Ok { version } | crate::core::claude_health::Health::SignedOut { version } | crate::core::claude_health::Health::Old { version }) =>
@@ -323,22 +330,19 @@ impl Workspace {
                         None => ("Claude Code".into(), "Checking…".into()),
                     };
                     row(&label, &hint, div().into_any_element())
-                })
-                .child(h3("Claude"))
-                .child(row("Live streaming", "CLI engine: show Claude's words, thinking and commands as they are written (a local proxy reads the CLI's answer stream; nothing is changed). Restart a session to apply.", seg!("live", onoff, st.cli_live != Some(false), |w: &mut Workspace, v: bool| w.saved.settings.cli_live = Some(v)).into_any_element()))
-                .child(row("Engine", "for new sessions, in every project · switch any session with its Stream / CLI chip", seg!("eng", [("stream".to_string(), "Stream (direct, recommended)"), ("cli".to_string(), "CLI (the interactive claude behind the chat)")], st.claude_engine.clone().unwrap_or("stream".into()), |w: &mut Workspace, v: String| w.saved.settings.claude_engine = Some(v)).into_any_element()))
-                .child(row("Default permission mode for new sessions", "", seg!("mode", [("manual".to_string(), "Ask"), ("acceptEdits".to_string(), "Auto-edit"), ("auto".to_string(), "Auto"), ("plan".to_string(), "Plan")], st.claude_mode.clone(), |w: &mut Workspace, v: String| w.saved.settings.claude_mode = v).into_any_element()))
-                .child(row("Model", "for new sessions", seg!("model", [("".to_string(), "Default"), ("opus".to_string(), "Opus"), ("sonnet".to_string(), "Sonnet"), ("haiku".to_string(), "Haiku")], st.model.clone(), |w: &mut Workspace, v: String| w.saved.settings.model = v).into_any_element()))
-                .child(row("Effort", "how hard Claude thinks", seg!("effort", [("".to_string(), "Default"), ("low".to_string(), "Low"), ("medium".to_string(), "Medium"), ("high".to_string(), "High"), ("max".to_string(), "Max")], st.effort.clone(), |w: &mut Workspace, v: String| w.saved.settings.effort = v).into_any_element()))
-                .child(row("Keep Claude warm", "minutes an idle session keeps its process (RAM); it resumes instantly after", seg!("warm", [(2u64, "2"), (5, "5"), (10, "10"), (30, "30")], st.keep_warm_min, |w: &mut Workspace, v: u64| w.saved.settings.keep_warm_min = v).into_any_element()))
-                .child(row("Show thinking live", "expand Claude's reasoning while it streams", seg!("think", onoff, st.show_thinking, |w: &mut Workspace, v: bool| w.saved.settings.show_thinking = v).into_any_element()))
-                .child(row("Suggest next prompts", "grey text in the box after each reply; → or Tab uses it (one small extra model call per reply)", seg!("sug", onoff, st.suggest_prompts, |w: &mut Workspace, v: bool| w.saved.settings.suggest_prompts = v).into_any_element()))
-                .child(row("Vim keys in the message box", "", seg!("vim", onoff, st.vim_input, |w: &mut Workspace, v: bool| w.saved.settings.vim_input = v).into_any_element()))
-                .child(row("Keep this Mac awake", "While Tern is open, so long Claude work and builds are not cut off by sleep (macOS caffeinate). While remote access is on, the Mac stays awake anyway (the screen may sleep).", seg!("awake", [("off".to_string(), "Off"), ("on".to_string(), "On"), ("system".to_string(), "On, screen may sleep")], st.keep_awake.clone(), |w: &mut Workspace, v: String| { w.saved.settings.keep_awake = v; w.apply_awake(); }).into_any_element()))
-                .child(h3("Remote access"))
-                .children(self.remote_settings(t, window, cx))
-                .child(h3("Sounds"))
-                .children([(GitEv::Push, "Push", "when a push leaves this Mac: by Claude, Tern's terminal or any other app"), (GitEv::Tag, "New tag", "when a tag is made here (tags that come with a fetch or pull stay silent)"), (GitEv::Mr, "Merge request", "when Claude opens a pull or merge request (gh pr create, glab mr create)")].into_iter().map(|(ev, label, hint)| {
+                }))
+                .when(sec == "claude", |d| d.child(row("Live streaming", "CLI engine: show Claude's words, thinking and commands as they are written (a local proxy reads the CLI's answer stream; nothing is changed). Restart a session to apply.", seg!("live", onoff, st.cli_live != Some(false), |w: &mut Workspace, v: bool| w.saved.settings.cli_live = Some(v)).into_any_element())))
+                .when(sec == "claude", |d| d.child(row("Engine", "for new sessions, in every project · switch any session with its Stream / CLI chip", seg!("eng", [("stream".to_string(), "Stream (direct, recommended)"), ("cli".to_string(), "CLI (the interactive claude behind the chat)")], st.claude_engine.clone().unwrap_or("stream".into()), |w: &mut Workspace, v: String| w.saved.settings.claude_engine = Some(v)).into_any_element())))
+                .when(sec == "claude", |d| d.child(row("Default permission mode for new sessions", "", seg!("mode", [("manual".to_string(), "Ask"), ("acceptEdits".to_string(), "Auto-edit"), ("auto".to_string(), "Auto"), ("plan".to_string(), "Plan")], st.claude_mode.clone(), |w: &mut Workspace, v: String| w.saved.settings.claude_mode = v).into_any_element())))
+                .when(sec == "claude", |d| d.child(row("Model", "for new sessions", seg!("model", [("".to_string(), "Default"), ("opus".to_string(), "Opus"), ("sonnet".to_string(), "Sonnet"), ("haiku".to_string(), "Haiku")], st.model.clone(), |w: &mut Workspace, v: String| w.saved.settings.model = v).into_any_element())))
+                .when(sec == "claude", |d| d.child(row("Effort", "how hard Claude thinks", seg!("effort", [("".to_string(), "Default"), ("low".to_string(), "Low"), ("medium".to_string(), "Medium"), ("high".to_string(), "High"), ("max".to_string(), "Max")], st.effort.clone(), |w: &mut Workspace, v: String| w.saved.settings.effort = v).into_any_element())))
+                .when(sec == "claude", |d| d.child(row("Keep Claude warm", "minutes an idle session keeps its process (RAM); it resumes instantly after", seg!("warm", [(2u64, "2"), (5, "5"), (10, "10"), (30, "30")], st.keep_warm_min, |w: &mut Workspace, v: u64| w.saved.settings.keep_warm_min = v).into_any_element())))
+                .when(sec == "claude", |d| d.child(row("Show thinking live", "expand Claude's reasoning while it streams", seg!("think", onoff, st.show_thinking, |w: &mut Workspace, v: bool| w.saved.settings.show_thinking = v).into_any_element())))
+                .when(sec == "claude", |d| d.child(row("Suggest next prompts", "grey text in the box after each reply; → or Tab uses it (one small extra model call per reply)", seg!("sug", onoff, st.suggest_prompts, |w: &mut Workspace, v: bool| w.saved.settings.suggest_prompts = v).into_any_element())))
+                .when(sec == "claude", |d| d.child(row("Vim keys in the message box", "", seg!("vim", onoff, st.vim_input, |w: &mut Workspace, v: bool| w.saved.settings.vim_input = v).into_any_element())))
+                .when(sec == "general", |d| d.child(row("Keep this Mac awake", "While Tern is open, so long Claude work and builds are not cut off by sleep (macOS caffeinate). Also ☕ in the status bar. While another Mac is connected to this one, it stays awake by itself.", seg!("awake", [("off".to_string(), "Off"), ("on".to_string(), "On"), ("system".to_string(), "On, screen may sleep")], st.keep_awake.clone(), |w: &mut Workspace, v: String| { w.saved.settings.keep_awake = v; w.apply_awake(); }).into_any_element())))
+                .when(sec == "remote", |d| d.children(self.remote_settings(t, window, cx)))
+                .when(sec == "sounds", |d| d.children([(GitEv::Push, "Push", "when a push leaves this Mac: by Claude, Tern's terminal or any other app"), (GitEv::Tag, "New tag", "when a tag is made here (tags that come with a fetch or pull stay silent)"), (GitEv::Mr, "Merge request", "when Claude opens a pull or merge request (gh pr create, glab mr create)")].into_iter().map(|(ev, label, hint)| {
                     let file = st.sounds.get(ev).to_string(); let k = ev.key(); let f2 = file.clone();
                     let btn = |id: String, txt: &str| div().id(SharedString::from(id.clone())).cursor_pointer().relative().child(probe(id)).h(px(28.)).px(px(10.)).flex().items_center().rounded(px(8.)).bg(t.chip).text_size(px(13.)).text_color(t.tx).hover(|s| s.bg(t.hover)).child(txt.to_string());
                     row(label, hint, div().flex().items_center().gap(px(6.))
@@ -346,13 +350,12 @@ impl Workspace {
                         .when(!file.is_empty(), |d| d.child(btn(format!("snd-play-{k}"), "▶").on_click(move |_, _, _| crate::core::gitsound::play_now(&f2)))
                             .child(btn(format!("snd-off-{k}"), "✕").on_click(cx.listener(move |w, _, _, cx| { crate::core::gitsound::forget(ev); w.saved.settings.sounds.set(ev, String::new()); w.persist(); cx.notify(); }))))
                         .child(btn(format!("snd-pick-{k}"), "Choose…").on_click(cx.listener(move |w, _, _, cx| w.pick_sound(ev, cx)))).into_any_element())
-                }))
-                .child(div().mt(px(22.)).mb(px(8.)).text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(t.fa).child("LANGUAGE SERVERS"))
-                .children(servers.into_iter().map(|(l, n, miss)| row(n, "", match miss { None => div().flex().items_center().gap(px(8.)).text_size(px(13.)).text_color(t.mu).child(div().size(px(7.)).rounded(px(4.)).bg(t.green)).child("installed").into_any_element(),
-                    Some(_) => primary(t).id(SharedString::from(format!("inst-{l}"))).child("Install").on_click(cx.listener(move |w, _, _, cx| { let k = format!("{}::{l}", w.project().map(|p| p.root.clone()).unwrap_or_default()); w.overlay = None; w.install_lsp(&k, cx); })).into_any_element() })))
-                .child(div().mt(px(22.)).mb(px(8.)).text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(t.fa).flex().gap(px(6.)).child("KEYMAP").child(div().font_weight(FontWeight::NORMAL).child(format!("· {}", self.keymap_source))))
-                .child(div().flex().flex_wrap().children(self.keymap.iter().map(|a| div().w(gpui_kit::relative(0.5)).pr(px(28.)).h(px(32.)).flex().items_center().justify_between().border_b_1().border_color(t.bd).text_size(px(13.))
+                })))
+                .when(sec == "lsp", |d| d.children(servers.into_iter().map(|(l, n, miss)| row(n, "", match miss { None => div().flex().items_center().gap(px(8.)).text_size(px(13.)).text_color(t.mu).child(div().size(px(7.)).rounded(px(4.)).bg(t.green)).child("installed").into_any_element(),
+                    Some(_) => primary(t).id(SharedString::from(format!("inst-{l}"))).child("Install").on_click(cx.listener(move |w, _, _, cx| { let k = format!("{}::{l}", w.project().map(|p| p.root.clone()).unwrap_or_default()); w.overlay = None; w.install_lsp(&k, cx); })).into_any_element() }))))
+                .when(sec == "keymap", |d| d.child(div().flex().flex_wrap().children(self.keymap.iter().map(|a| div().w(gpui_kit::relative(0.5)).pr(px(28.)).h(px(32.)).flex().items_center().justify_between().border_b_1().border_color(t.bd).text_size(px(13.))
                     .child(div().overflow_hidden().whitespace_nowrap().text_ellipsis().child(a.title)).child(div().flex().gap(px(4.)).children(a.keys.iter().map(|k| kbd(t, crate::core::keymap::label(k)))))))))
+))
             .into_any_element()
     }
 }
@@ -363,7 +366,7 @@ impl Workspace {
         let jh = p.java_home.clone().filter(|x| !x.is_empty()).unwrap_or(self.saved.settings.java_home.clone()); let ah = p.android_home.clone().filter(|x| !x.is_empty()).unwrap_or(self.saved.settings.android_home.clone());
         let root = p.root.clone();
         // a project on another Mac: its tasks and tools are looked at there
-        if crate::core::remote::is_remote(&root) { crate::core::remote::run_info_async(&root); return }
+        if crate::core::remote::is_remote(&root) { crate::core::remote::run_info_async(&root, p.java_home.as_deref().unwrap_or(""), p.android_home.as_deref().unwrap_or("")); return }
         cx.spawn(async move |w, cx| {
             let r2 = root.clone();
             let data = cx.background_executor().spawn(async move { (crate::core::files::run::project_info_impl(&r2), crate::core::files::run::toolchain_impl(&r2, &jh, &ah)) }).await;

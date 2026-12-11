@@ -64,9 +64,13 @@ pub struct Settings {
     #[serde(rename = "cliAsked", default)] pub cli_asked: bool,
     /// Keep the Mac awake: "off", "on" (screen too), "system" (the screen may sleep)
     #[serde(rename = "keepAwake", default = "off")] pub keep_awake: String,
+    /// Macs connected to before (Connect to a Mac lists them)
+    #[serde(rename = "remoteMacs", default)] pub remote_macs: Vec<RemoteMac>,
     /// Sounds for git moments (copies in ~/.tern/native/sounds; empty = silent)
     #[serde(default)] pub sounds: Sounds,
 }
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct RemoteMac { pub id: String, pub name: String, #[serde(default)] pub last_ms: u64 }
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct Sounds { #[serde(default)] pub push: String, #[serde(default)] pub tag: String, #[serde(default)] pub mr: String }
 impl Sounds {

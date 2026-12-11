@@ -25,6 +25,12 @@ pub struct RemoteState {
     pub pw_input: Option<Entity<InputState>>,
     /// New ID… was clicked: asked once more
     pub confirm_new: bool,
+    /// a Mac is connected to this one: kept awake meanwhile (unless you turned it off then)
+    pub awake_auto: bool,
+    pub awake_declined: bool,
+    /// the globe's menu is open (your Macs, Connect to a new Mac…), and where
+    pub menu: bool,
+    pub menu_at: Option<gpui_kit::Point<gpui_kit::Pixels>>,
     /// tasks found in the folders of remote projects (Run…), by project root
     pub tasks: HashMap<String, Vec<(String, String, String)>>,
     /// Review's diffs of remote projects, by review key (asked: None until it comes)
@@ -57,8 +63,11 @@ impl Workspace {
         if id.is_empty() { d.err = Some("Paste the other Mac's ID first".into()); cx.notify(); return }
         if id == remote::my_id() { d.err = Some("That is this Mac's own ID. Paste the ID of the other Mac.".into()); cx.notify(); return }
         d.err = None; d.target = Some(id.clone()); d.browse = None;
-        match remote::link_with(&id, Some(pw).filter(|p| !p.is_empty())) {
-            Ok(l) => { let st = l.state(); self.remote.states.insert(id.clone(), st.clone()); if let LinkState::Online { home, .. } = st { self.remote_browse(&remote::join(&id, &home), cx); } }
+        let pw = Some(pw).filter(|p| !p.is_empty());
+        if pw.is_none() { remote::reconnect(&id); }
+        let fresh = pw.is_none();
+        match remote::link_with(&id, pw) {
+            Ok(l) => { if fresh && !l.state().online() { l.retry(None); } let st = l.state(); self.remote.states.insert(id.clone(), st.clone()); if let LinkState::Online { home, .. } = st { self.remote_browse(&remote::join(&id, &home), cx); } }
             Err(e) => { if let Some(d) = self.remote.dlg.as_mut() { d.err = Some(e); d.target = None; } }
         }
         cx.notify();
@@ -67,6 +76,50 @@ impl Workspace {
         if let Some(d) = self.remote.dlg.as_mut() { d.browse = Some((path.to_string(), None)); }
         remote::browse(path); cx.notify();
     }
+    #[cfg(test)] pub fn remote_browse_pub(&mut self, path: &str, cx: &mut Context<Self>) { self.remote_browse(path, cx) }
+    /// A Mac from the globe's menu: connect (again) and show its folders.
+    pub fn remote_quick(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.remote.menu = false;
+        self.open_remote(window, cx);
+        if let Some(d) = self.remote.dlg.as_ref() { let inp = d.id.clone(); let id = id.to_string(); inp.update(cx, |s, cx| s.set_value(id, window, cx)); }
+        self.remote_connect(cx);
+    }
+    /// The globe's menu: the Macs you connected to (one click to connect again), Disconnect, Connect to a new Mac….
+    pub fn remote_menu(&self, t: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.remote.menu { return None }
+        let item = |id: String| div().id(SharedString::from(id.clone())).relative().child(probe(id)).cursor_pointer().flex().items_center().gap(px(8.)).px(px(10.)).min_h(px(34.)).rounded(px(7.)).text_size(px(13.)).hover(|s| s.bg(t.hover));
+        let macs = self.saved.settings.remote_macs.clone();
+        let at = self.remote.menu_at.unwrap_or(gpui_kit::point(px(200.), px(12.)));
+        let mut col = div().absolute().occlude().left((at.x - px(16.)).max(px(8.))).top(px(46.)).w(px(320.)).max_w(gpui_kit::relative(0.9)).p(px(4.)).flex().flex_col().rounded(px(10.)).bg(t.modal).border_1().border_color(t.bd2).shadow_lg()
+            .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| cx.stop_propagation());
+        if !macs.is_empty() { col = col.child(div().px(px(10.)).pt(px(6.)).pb(px(4.)).text_size(px(11.5)).font_weight(FontWeight::SEMIBOLD).text_color(t.fa).child("YOUR MACS")); }
+        for (i, m) in macs.iter().enumerate() {
+            let st = self.remote.states.get(&m.id).cloned();
+            let online = st.as_ref().is_some_and(|s| s.online());
+            let (id1, id2, id3) = (m.id.clone(), m.id.clone(), m.id.clone());
+            col = col.child(item(format!("rmac-{i}")).child(div().size(px(8.)).flex_none().rounded(px(4.)).bg(if online { t.green } else { t.fa }))
+                .child(div().flex_1().min_w_0().flex().flex_col().child(div().overflow_hidden().whitespace_nowrap().text_ellipsis().text_color(t.tx).child(m.name.clone())).child(div().text_size(px(11.5)).text_color(t.fa).child(format!("{} · {}", remote::short(&m.id), if online { "connected" } else { "click to connect" }))))
+                .when(online, |d| d.child(div().id(SharedString::from(format!("rmac-off-{i}"))).relative().child(probe(format!("rmac-off-{i}"))).cursor_pointer().px(px(8.)).h(px(24.)).flex().items_center().rounded(px(6.)).bg(t.chip).text_size(px(12.)).text_color(t.tx).hover(|s| s.bg(t.hover)).child("Disconnect")
+                    .on_click(cx.listener(move |w, _, _, cx| { cx.stop_propagation(); remote::disconnect(&id2); w.remote.menu = false; w.flash("Disconnected: Claude and terminals keep running there until you connect again", cx); cx.notify(); }))))
+                .when(!online, |d| d.child(div().id(SharedString::from(format!("rmac-x-{i}"))).relative().child(probe(format!("rmac-x-{i}"))).cursor_pointer().px(px(6.)).text_color(t.fa).hover(|s| s.text_color(t.tx)).child("✕")
+                    .on_click(cx.listener(move |w, _, _, cx| { cx.stop_propagation(); w.saved.settings.remote_macs.retain(|x| x.id != id3); w.persist(); cx.notify(); }))))
+                .on_click(cx.listener(move |w, _, window, cx| w.remote_quick(&id1, window, cx))));
+        }
+        if !macs.is_empty() { col = col.child(div().h(px(1.)).my(px(4.)).bg(t.bd)); }
+        col = col.child(item("rmac-new".into()).child(icon("plus", 13., t.mu)).child(div().text_color(t.tx).child("Connect to a new Mac…")).on_click(cx.listener(|w, _, window, cx| { w.remote.menu = false; w.open_remote(window, cx); })));
+        Some(col.into_any_element())
+    }
+    /// The Mac being worked on: who is connected now, and Disconnect (it must be let in again).
+    pub fn remote_guests_chip(&self, t: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let g = remote::guests();
+        let (name, id) = g.first().cloned()?;
+        let more = g.len().saturating_sub(1);
+        Some(div().flex().items_center().gap(px(6.)).text_color(t.green).child(icon("globe", 13., t.green)).child(format!("{name}{} connected", if more > 0 { format!(" +{more}") } else { String::new() }))
+            .child(div().id("rm-kick").relative().child(probe("rm-kick")).cursor_pointer().px(px(6.)).h(px(20.)).flex().items_center().rounded(px(5.)).bg(t.chip).text_size(px(12.)).text_color(t.tx).hover(|s| s.bg(t.hover)).child("Disconnect")
+                .tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Disconnect it now; it must be let in again (Allow, or the password) to come back").build(window, cx))
+                .on_click(cx.listener(move |w, _, _, cx| { remote::kick(&id); w.flash("Disconnected: that Mac must be let in again to come back", cx); cx.notify(); })))
+            .into_any_element())
+    }
     /// Open a folder of the other Mac as a project.
     pub fn remote_open_folder(&mut self, path: &str, cx: &mut Context<Self>) {
         crate::ui::shell::add_project(&mut self.saved, path);
@@ -74,13 +127,21 @@ impl Workspace {
         self.refresh_project(); self.persist(); cx.notify();
     }
 
-    /// Keep the Mac awake as the setting and remote access say.
-    pub fn apply_awake(&self) { crate::core::awake::apply(&self.saved.settings.keep_awake, remote::host_cfg().enabled); }
-    /// Tern menu → Keep Mac Awake: on (screen too) or off.
+    /// Keep the Mac awake as the setting says, or while a Mac is connected to this one (the screen may sleep then).
+    pub fn apply_awake(&self) {
+        let mode = if self.saved.settings.keep_awake != "off" { self.saved.settings.keep_awake.as_str() } else if self.remote.awake_auto { "system" } else { "off" };
+        crate::core::awake::apply(mode);
+    }
+    pub fn awake_on(&self) -> bool { self.saved.settings.keep_awake != "off" || self.remote.awake_auto }
+    /// ☕ (status bar) and Tern menu → Keep Mac Awake: on or off for this Mac.
     pub fn toggle_awake(&mut self, cx: &mut Context<Self>) {
-        self.saved.settings.keep_awake = if self.saved.settings.keep_awake == "off" { "on".into() } else { "off".into() };
+        if self.awake_on() {
+            self.saved.settings.keep_awake = "off".into();
+            // turned off while a Mac is connected: it stays off until that Mac has left
+            if self.remote.awake_auto { self.remote.awake_auto = false; self.remote.awake_declined = true; }
+        } else { self.saved.settings.keep_awake = "on".into(); }
         self.apply_awake(); self.persist();
-        self.flash(if self.saved.settings.keep_awake == "off" { "The Mac sleeps as usual again" } else { "This Mac stays awake while Tern is open" }, cx);
+        self.flash(if self.awake_on() { "This Mac stays awake while Tern is open" } else { "The Mac sleeps as usual again" }, cx);
         cx.notify();
     }
     /// Take what came from the network side.
@@ -102,6 +163,13 @@ impl Workspace {
             }
             RemoteUi::Saved { path, err } => { if let Some(e) = err { self.flash(&format!("Not saved on the other Mac ({}): {e}", path.rsplit('/').next().unwrap_or(""), ), cx); } else { self.refresh_git(); } }
             RemoteUi::State { id, state } => {
+                // remembered for the globe's menu (named as that Mac calls itself)
+                if let LinkState::Online { host, .. } = &state {
+                    let now = crate::core::claude::now_ms();
+                    let macs = &mut self.saved.settings.remote_macs;
+                    match macs.iter_mut().find(|m| m.id == id) { Some(m) => { m.name = host.clone(); m.last_ms = now; } None => macs.push(crate::core::store::RemoteMac { id: id.clone(), name: host.clone(), last_ms: now }) }
+                    macs.sort_by(|a, b| b.last_ms.cmp(&a.last_ms)); self.persist();
+                }
                 let back = state.online() && !self.remote.states.get(&id).is_some_and(|s| s.online());
                 self.remote.states.insert(id.clone(), state.clone());
                 // the dialog: in → show the other Mac's folders
@@ -119,11 +187,21 @@ impl Workspace {
             RemoteUi::Browse { id, path, entries } => { if let Some(d) = self.remote.dlg.as_mut() { if d.target.as_deref() == Some(&id) && d.browse.as_ref().is_some_and(|b| b.0 == path) { d.browse = Some((path, Some(entries))); } } }
             RemoteUi::Host(e) => match e {
                 HostEv::Ask { ask, name, id } => {
-                    if !self.window_active { crate::core::files::notify("A Mac wants to connect", &format!("{name} asks to work on this Mac")); }
+                    // someone is waiting: Tern comes to the front (it may be hidden or behind other windows), and macOS says so
+                    crate::core::files::notify("A Mac wants to connect", &format!("{name} asks to work on this Mac: Allow or Deny in Tern"));
+                    cx.activate(true); window.activate_window();
                     self.remote.ask = Some((ask, name, id));
                 }
-                HostEv::Joined { name, .. } => self.flash(&format!("{name} connected to this Mac"), cx),
-                HostEv::Left { name, .. } => self.flash(&format!("{name} disconnected"), cx),
+                HostEv::AskEnded { ask, timed_out } => { if self.remote.ask.as_ref().is_some_and(|a| a.0 == ask) { self.remote.ask = None; if timed_out { self.flash("Nobody answered in 2 minutes: the other Mac stopped waiting", cx); } } }
+                HostEv::Joined { name, .. } => {
+                    // someone works on this Mac now: it does not sleep meanwhile (☕ turns it off)
+                    if self.saved.settings.keep_awake == "off" && !self.remote.awake_declined && !self.remote.awake_auto { self.remote.awake_auto = true; self.apply_awake(); }
+                    self.flash(&format!("{name} connected to this Mac{}", if self.remote.awake_auto { " · kept awake while it is connected" } else { "" }), cx);
+                }
+                HostEv::Left { name, .. } => {
+                    if remote::guests().is_empty() { self.remote.awake_declined = false; if self.remote.awake_auto { self.remote.awake_auto = false; self.apply_awake(); } }
+                    self.flash(&format!("{name} disconnected"), cx);
+                }
                 HostEv::WrongPassword { name, locked_min } => {
                     let t = match locked_min { Some(m) => format!("{name}: too many wrong passwords. The password is off for {m} min."), None => format!("{name} tried a wrong password") };
                     crate::core::files::notify("Remote access", &t); self.flash(&t, cx);
@@ -137,7 +215,7 @@ impl Workspace {
     pub fn remote_view(&mut self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let Some(d) = self.remote.dlg.as_ref() else { return div().into_any_element() };
         let st = d.target.as_ref().and_then(|id| self.remote.states.get(id).cloned());
-        let head = |title: &str| div().h(px(52.)).flex().items_center().gap(px(10.)).px(px(16.)).border_b_1().border_color(t.bd).child(icon("globe", 16., t.blue)).child(div().flex_1().font_weight(FontWeight::SEMIBOLD).child(title.to_string())).child(kbd(t, "esc"));
+        let head = |title: &str| div().h(px(52.)).flex_none().flex().items_center().gap(px(10.)).px(px(16.)).border_b_1().border_color(t.bd).child(icon("globe", 16., t.blue)).child(div().flex_1().font_weight(FontWeight::SEMIBOLD).child(title.to_string())).child(kbd(t, "esc"));
         let modal = div().w(fit_w(620.)).max_h(crate::ui::overlays::ov_max(600.)).bg(t.modal).border_1().border_color(t.bd2).rounded(px(16.)).shadow_lg().flex().flex_col().overflow_hidden();
         let btn = |id: &str, _: &str| div().id(SharedString::from(id.to_string())).cursor_pointer().relative().child(probe(id.to_string()));
         if let Some((path, list)) = d.browse.clone() {
@@ -153,19 +231,22 @@ impl Workspace {
             let host = match &st { Some(LinkState::Online { host, .. }) => host.clone(), _ => remote::short(&id) };
             let p2 = path.clone();
             return modal.child(head(&format!("Pick a folder on {host}")))
-                .child(div().flex().items_center().gap(px(8.)).px(px(16.)).py(px(8.)).border_b_1().border_color(t.bd)
+                .child(div().flex_none().flex().items_center().gap(px(8.)).px(px(16.)).py(px(8.)).border_b_1().border_color(t.bd)
                     .when_some(up, |d, u| d.child(btn("rb-up", "").child(chip(t).child("↑ Up")).on_click(cx.listener(move |w, _, _, cx| w.remote_browse(&u, cx)))))
                     .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().font_family(MONO).text_size(px(12.5)).text_color(t.mu).child(host_path.clone())))
-                .child(div().id("rb-list").flex_1().min_h(px(120.)).overflow_y_scroll().p(px(8.)).flex().flex_col().gap(px(2.)).child(div().flex_none().flex().flex_col().gap(px(2.)).children(rows)))
-                .child(div().flex().items_center().gap(px(8.)).px(px(16.)).py(px(10.)).border_t_1().border_color(t.bd)
-                    .child(div().flex_1().text_size(px(12.5)).text_color(t.fa).child("Claude, files, git, terminals, builds and language servers of this project run on the other Mac."))
-                    .child(btn("rb-open", "").child(primary(t).child("Open this folder")).on_click(cx.listener(move |w, _, _, cx| w.remote_open_folder(&p2, cx)))))
+                // the folders scroll; the bar with Open stays whole below them
+                .child(div().id("rb-list").flex_1().min_h_0().overflow_y_scroll().p(px(8.)).flex().flex_col().gap(px(2.)).child(div().flex_none().flex().flex_col().gap(px(2.)).children(rows)))
+                .child(div().flex_none().flex().flex_wrap().items_center().gap(px(8.)).px(px(16.)).py(px(10.)).border_t_1().border_color(t.bd)
+                    .child(div().flex_1().min_w(px(180.)).text_size(px(12.5)).text_color(t.fa).child("Claude, files, git, terminals, builds and language servers of this project run on the other Mac."))
+                    .child(btn("rb-open", "").flex_none().child(primary(t).child("Open this folder")).on_click(cx.listener(move |w, _, _, cx| w.remote_open_folder(&p2, cx)))))
                 .into_any_element();
         }
         let (idi, pwi) = (d.id.clone(), d.pw.clone());
         let busy = matches!(st, Some(LinkState::Connecting) | Some(LinkState::Offline(_))) && d.target.is_some();
-        let waiting = matches!(st, Some(LinkState::Waiting));
-        let status: Option<(String, gpui_kit::Hsla)> = if let Some(e) = &d.err { Some((e.clone(), t.red)) } else if waiting { Some(("Waiting for the other Mac to let you in. Someone there must click Allow.".into(), t.amber)) }
+        let waiting = matches!(st, Some(LinkState::Waiting { .. }));
+        let no_pw = matches!(st, Some(LinkState::Waiting { no_pw: true }));
+        let status: Option<(String, gpui_kit::Hsla)> = if let Some(e) = &d.err { Some((e.clone(), t.red)) } else if no_pw { Some(("The other Mac has no password set, so the password is not used: waiting for someone there to click Allow. (Set a password there in Settings → Remote access.)".into(), t.amber)) }
+            else if waiting { Some(("Waiting for the other Mac to let you in. Someone there must click Allow.".into(), t.amber)) }
             else if let Some(LinkState::Offline(w)) = &st { Some((format!("Still trying… {w}"), t.amber)) } else if busy { Some(("Connecting…".into(), t.mu)) } else { None };
         modal.child(head("Connect to a Mac"))
             .child(div().p(px(16.)).flex().flex_col().gap(px(10.))
@@ -229,12 +310,35 @@ impl Workspace {
         out
     }
 
+    /// A remote project whose Mac is not connected: what is happening, and what to do.
+    pub fn remote_banner(&self, t: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let root = self.project()?.root.clone();
+        let (id, _) = remote::split(&root)?; let id = id.to_string();
+        let st = self.remote.states.get(&id).cloned().unwrap_or(LinkState::Connecting);
+        let (text, color, retry) = match &st {
+            LinkState::Online { .. } => return None,
+            LinkState::Waiting { no_pw } => (if *no_pw { "The other Mac has no password set, so yours is not used: waiting for someone there to click Allow (Settings → Remote access there sets one).".to_string() } else { "Waiting for someone on the other Mac to click Allow (Tern there shows the question).".to_string() }, t.amber, false),
+            LinkState::Connecting => ("Connecting to the other Mac…".to_string(), t.mu, false),
+            LinkState::Offline(w) if w == "Disconnected" => ("Disconnected from the other Mac. Claude and terminals keep running there until you connect again.".to_string(), t.mu, true),
+            LinkState::Offline(w) => (format!("Not connected, trying again by itself: {w}. Keep working: saves and messages wait and are sent when it is back."), t.amber, true),
+            LinkState::Denied(w) => (w.clone(), t.red, true),
+        };
+        let waiting = remote::pending_saves(&id);
+        let text = if waiting > 0 { format!("{text} · {waiting} saved file{} waiting", if waiting == 1 { "" } else { "s" }) } else { text };
+        let (i1, i2) = (id.clone(), id.clone());
+        let btn = |idn: &str, l: &str| div().id(SharedString::from(idn.to_string())).relative().child(probe(idn.to_string())).cursor_pointer().h(px(24.)).px(px(10.)).flex().items_center().rounded(px(7.)).bg(t.chip).text_size(px(12.5)).text_color(t.tx).hover(|s| s.bg(t.hover)).child(l.to_string());
+        Some(div().mx(px(8.)).mb(px(6.)).px(px(12.)).py(px(6.)).flex().items_center().gap(px(10.)).rounded(px(10.)).bg(t.island2).border_1().border_color(color).text_size(px(13.))
+            .child(icon("globe", 14., color)).child(div().relative().child(probe("rm-banner")).flex_1().min_w_0().child(text))
+            .when(retry, |d| d.child(btn("rm-retry", if matches!(&st, LinkState::Offline(w) if w == "Disconnected") { "Connect" } else { "Try again" }).on_click(cx.listener(move |_, _, _, cx| { remote::reconnect(&i1); cx.notify(); }))))
+            .when(matches!(st, LinkState::Denied(_)), |d| d.child(btn("rm-pw", "Use password…").on_click(cx.listener(move |w, _, window, cx| { w.open_remote(window, cx); let id = i2.clone(); if let Some(dl) = w.remote.dlg.as_ref() { let inp = dl.id.clone(); inp.update(cx, |s, cx| s.set_value(id, window, cx)); } }))))
+            .into_any_element())
+    }
     /// The state of a remote project's Mac, for its tab: (color, words).
     pub fn remote_badge(&self, root: &str, t: &Theme) -> Option<(gpui_kit::Hsla, String)> {
         let (id, _) = remote::split(root)?;
         Some(match self.remote.states.get(id) {
             Some(LinkState::Online { host, .. }) => (t.green, format!("Connected to {host}")),
-            Some(LinkState::Waiting) => (t.amber, "Waiting to be let in on the other Mac".into()),
+            Some(LinkState::Waiting { .. }) => (t.amber, "Waiting to be let in on the other Mac".into()),
             Some(LinkState::Denied(w)) => (t.red, w.clone()),
             Some(LinkState::Offline(w)) => (t.amber, format!("Reconnecting… {w}")),
             _ => (t.fa, "Connecting…".into()),
