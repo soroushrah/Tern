@@ -18,4 +18,8 @@ pub mod db;
 pub mod docker;
 pub mod files;
 pub mod terntools;
+pub mod team;
+pub mod automations;
+pub mod agents;
+pub mod agenttools;
 pub mod webpanel;

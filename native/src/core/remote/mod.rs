@@ -432,7 +432,7 @@ fn deliver(sid: String, ev: SessEv) {
         if let Ok(v) = serde_json::from_str::<serde_json::Value>(l) {
             let cwd = RSESS_CWD.lock().unwrap().as_ref().and_then(|m| m.get(&sid).cloned()).unwrap_or_default();
             std::thread::spawn(move || {
-                let mut args = v["args"].clone(); if let Some(o) = args.as_object_mut() { o.insert("_cwd".into(), serde_json::json!(cwd)); }
+                let mut args = v["args"].clone(); if let Some(o) = args.as_object_mut() { o.insert("_cwd".into(), serde_json::json!(cwd)); o.insert("_sid".into(), serde_json::json!(sid.clone())); }
                 let tool = v["tool"].as_str().unwrap_or("").to_string();
                 let r = rt().block_on(crate::core::db::mcp::ask_window(&tool, &args, crate::core::db::mcp::wait_secs(&tool, &args)));
                 let mut a = serde_json::json!({"n": v["n"]}); match r { Ok(t) => a["ok"] = serde_json::json!(t), Err(e) => a["err"] = serde_json::json!(e) }

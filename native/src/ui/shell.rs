@@ -13,7 +13,7 @@ pub static OPEN_RX: std::sync::Mutex<Option<futures::channel::mpsc::UnboundedRec
 pub fn hex(s: &str) -> Hsla { rgb(u32::from_str_radix(s.trim_start_matches('#'), 16).unwrap_or(0x7aa2ff)).into() }
 
 #[derive(Clone, Copy, PartialEq)]
-pub enum Center { Editor, Review, Database, Docker, Web }
+pub enum Center { Editor, Review, Database, Docker, Web, Agents }
 
 /// The workspace, for the menu bar's actions (they must work whatever has the keyboard focus).
 pub struct WsHandle(pub gpui_kit::WeakEntity<Workspace>);
@@ -70,6 +70,9 @@ pub struct Workspace {
     pub quit_ask: bool,
     /// the file tree's selection, copy / paste, names being typed, questions
     pub files: crate::ui::files::FilesState,
+    /// Agents: the team, the Inbox, automations (and their runner)
+    pub agents: crate::ui::agents::AgentsState,
+    pub auto: crate::ui::automations::AutoState,
     /// the Docker view and the web panel
     pub docker: crate::ui::docker::DockerState,
     pub web: crate::ui::webpanel::WebState,
@@ -153,7 +156,7 @@ impl Workspace {
             let mut n = 0u64;
             loop {
                 cx.background_executor().timer(std::time::Duration::from_secs(1)).await; n += 1;
-                let Ok(snapshot) = w.update(cx, |w, cx| { if n % 30 == 0 { w.reap_idle(); } if n % 2 == 0 && w.db_refresh_store() { cx.notify(); } if n % 3 == 0 { w.db_sync_saved(cx); } if n % 15 == 0 && matches!(w.center, Center::Database | Center::Web) { w.db_ask_remote_store(false); } if w.center == Center::Docker { w.dk_refresh(false); } if w.chat.dirty { w.chat.dirty = false; Some(crate::ui::chat::logic::slim_saved(&w.saved)) } else { None } }) else { break };
+                let Ok(snapshot) = w.update(cx, |w, cx| { if n % 20 == 0 { w.auto_tick(cx); } if n % 30 == 0 { w.reap_idle(); } if n % 2 == 0 && w.db_refresh_store() { cx.notify(); } if n % 3 == 0 { w.db_sync_saved(cx); } if n % 15 == 0 && matches!(w.center, Center::Database | Center::Web) { w.db_ask_remote_store(false); } if w.center == Center::Docker { w.dk_refresh(false); } if w.chat.dirty { w.chat.dirty = false; Some(crate::ui::chat::logic::slim_saved(&w.saved)) } else { None } }) else { break };
                 if let Some(s) = snapshot { let f = file.clone(); cx.background_executor().spawn(async move { store::save_to(&f, &s) }).await; }
             }
         }).detach();
@@ -167,7 +170,7 @@ impl Workspace {
             for id in saved.projects.iter().filter_map(|p| crate::core::remote::split(&p.root).map(|x| x.0.to_string())).collect::<std::collections::BTreeSet<_>>() { let _ = crate::core::remote::link(&id); }
         }
         // Claude's database tools ask this Tern (a local socket)
-        if std::env::var("TERN_NO_ENGINE").is_err() { crate::core::db::mcp::listen(); }
+        if std::env::var("TERN_NO_ENGINE").is_err() { crate::core::db::mcp::listen(); crate::core::automation::listen_hooks(crate::core::automation::HOOK_PORT); }
         // sounds for git moments: pushes and new tags in the open projects, whoever made them (nothing is read while no sound is chosen)
         let watches = std::sync::Arc::new(std::sync::Mutex::new(crate::core::gitsound::Watches::default()));
         cx.spawn(async move |w, cx| {
@@ -235,7 +238,7 @@ impl Workspace {
         let mut w = Workspace { saved, show_claude, show_term: false, center: Center::Editor, toast: None, tree: TreeState::default(), editors: Editors::default(),
             engines: std::sync::Arc::new(crate::core::engine::Engines::default()), tx, chat: Default::default(), panes_ui: Default::default(), mode_gen: Default::default(), window_active: true,
             slash_cache: Default::default(), review: None, review_ui: None, review_nonce: 0, confirm_bypass: false, confirm_bypass_for: None, cli_surfaces: Default::default(), focus_later: None,
-            terms: vec![], active_term: None, term_last: Default::default(), term_max: false, term_auto_full: false, term_rename: None, term_rename_sub: None, term_tx, reload_pending: false, remote: Default::default(), db: Default::default(), quit_ask: false, files: Default::default(), docker: Default::default(), web: Default::default(), overlay: None, retheme: false, last_shift: 0, resizing: None, lsp: Default::default(), lsp_tx, lsp_status: Default::default(), lsp_diag: Default::default(), keymap: vec![], keymap_source: String::new(), key_rec: None, sel_stack: Default::default(), rename_at: None, param_info: None, nav: vec![], nav_idx: 0, tree_focus: cx.focus_handle(), mem_used_pct: 0, mem_polling: false, ask_pop: None, ask_seen: None, term_just_selected: None, upd: Default::default(), choice: None, popup: None, run_info: Default::default() };
+            terms: vec![], active_term: None, term_last: Default::default(), term_max: false, term_auto_full: false, term_rename: None, term_rename_sub: None, term_tx, reload_pending: false, remote: Default::default(), db: Default::default(), quit_ask: false, files: Default::default(), agents: Default::default(), auto: Default::default(), docker: Default::default(), web: Default::default(), overlay: None, retheme: false, last_shift: 0, resizing: None, lsp: Default::default(), lsp_tx, lsp_status: Default::default(), lsp_diag: Default::default(), keymap: vec![], keymap_source: String::new(), key_rec: None, sel_stack: Default::default(), rename_at: None, param_info: None, nav: vec![], nav_idx: 0, tree_focus: cx.focus_handle(), mem_used_pct: 0, mem_polling: false, ask_pop: None, ask_seen: None, term_just_selected: None, upd: Default::default(), choice: None, popup: None, run_info: Default::default() };
         // database connections: this Mac's store
         w.db_refresh_store();
         let (km, src) = crate::core::keymap::load(); w.keymap = km; w.keymap_source = src;
@@ -334,7 +337,7 @@ impl Workspace {
         if crate::core::remote::is_remote(path) && !self.editors.docs.contains_key(path) { if self.remote.opening.insert(path.to_string()) { crate::core::remote::read_async(path); } return }
         if record { self.nav_record(cx); }
         // a file opened from Databases (search, Claude's links): the editor comes back
-        if matches!(self.center, Center::Database | Center::Docker | Center::Web) { self.center = Center::Editor; }
+        if matches!(self.center, Center::Database | Center::Docker | Center::Web | Center::Agents) { self.center = Center::Editor; }
         // a file opened while the files are hidden behind Claude brings them back
         if self.saved.layout.claude_max && self.saved.layout.claude_dock == "side" { self.saved.layout.claude_max = false; self.chat.dirty = true; }
         let fresh = !self.editors.docs.contains_key(path);
@@ -481,6 +484,12 @@ impl Workspace {
             .when(self.center == Center::Database && !self.db_visible().is_empty(), |d| { let on = !self.db.hide_tabs; d.child(btn("rail-dbtabs", on).relative().child(probe("rail-dbtabs")).child(icon("files", 18., if on { t.blue } else { t.mu }))
                 .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(if on { "Hide the database tabs" } else { "Show the database tabs" }).build(window, cx))
                 .on_click(cx.listener(|w, _, _, cx| { w.db.hide_tabs = !w.db.hide_tabs; cx.notify(); }))) })
+            // Agents: the team, the Inbox, automations (a dot when something needs you)
+            .child({ let (_, needs, review) = self.agents_counts(); let on = self.center == Center::Agents; let n = needs + review;
+                btn("rail-agents", on).relative().child(probe("rail-agents")).child(icon("spark", 18., if on { t.blue } else { t.mu }))
+                    .when(n > 0, |d| d.child(div().absolute().top(px(2.)).right(px(1.)).min_w(px(16.)).h(px(16.)).px(px(4.)).rounded(px(8.)).bg(if needs > 0 { t.amber } else { t.clay }).text_color(t.on_clay).text_size(px(10.)).font_weight(FontWeight::BOLD).flex().items_center().justify_center().child(n.to_string())))
+                    .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(if needs > 0 { format!("Agents · {needs} need you") } else if review > 0 { format!("Agents · {review} to review") } else { "Agents: team, Inbox, automations".to_string() }).build(window, cx))
+                    .on_click(cx.listener(|w, _, _, cx| w.open_agents(cx))) })
             // Docker: this Mac, the other Mac, servers
             .child(btn("rail-docker", self.center == Center::Docker).relative().child(probe("rail-docker")).child(icon("box", 18., if self.center == Center::Docker { t.blue } else { t.mu })).tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Docker").build(window, cx)).on_click(cx.listener(|w, _, _, cx| { w.center = if w.center == Center::Docker { Center::Editor } else { Center::Docker }; if w.center == Center::Docker { w.dk_refresh(true); } cx.notify(); })))
             // Web: bookmarks and pages
@@ -681,7 +690,7 @@ pub fn add_project(s: &mut Saved, root: &str) {
     let id = store::uid();
     let name = std::path::Path::new(&root).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or(root.clone());
     let color = store::COLORS[s.projects.len() % store::COLORS.len()].to_string();
-    s.projects.push(Project { id: id.clone(), name, root, color, tabs: vec![], active: None, expanded: Default::default(), sessions: vec![], active_session: None, terms: vec![], active_term: None, split: "1".into(), panes: vec![], last_active: 0, git: Default::default(), branch: None, touched: vec![], sel_dir: None, java_home: None, android_home: None, web_build: None });
+    s.projects.push(Project { id: id.clone(), name, root, color, tabs: vec![], active: None, expanded: Default::default(), sessions: vec![], active_session: None, terms: vec![], active_term: None, split: "1".into(), panes: vec![], last_active: 0, git: Default::default(), branch: None, touched: vec![], sel_dir: None, java_home: None, android_home: None, web_build: None, team: vec![], inbox: vec![], checks: vec![] });
     s.active_id = Some(id);
 }
 
@@ -716,7 +725,7 @@ impl Render for Workspace {
                 let show_term = self.show_term && self.proj_terms().next().is_some();
                 // Databases: the connections sit on the left like the files; with no tab open (or the tabs hidden) Claude or the
                 // terminal takes the middle, as with no file open
-                let db_mode = matches!(self.center, Center::Database | Center::Docker | Center::Web);
+                let db_mode = matches!(self.center, Center::Database | Center::Docker | Center::Web | Center::Agents);
                 let db_empty = match self.center { Center::Database => self.db_mid_empty(), Center::Web => self.web_mid_empty(), _ => false };
                 let empty_mid = if db_mode { db_empty && !(self.show_claude && side) } else { p.tabs.is_empty() && !(self.show_claude && side) };
                 let term_full = show_term && (self.center == Center::Editor || db_empty) && (self.term_max || empty_mid);
@@ -724,7 +733,7 @@ impl Render for Workspace {
                 let max = !term_full && self.show_claude && side && ((self.center == Center::Editor && (p.tabs.is_empty() || self.saved.layout.claude_max)) || db_empty);
                 let claude = if self.show_claude { Some(self.claude_panel(&t, window, cx)) } else { None };
                 let mut term = if show_term { Some(self.terminal_panel(&t, window, cx)) } else { None };
-                let center_el = if term_full { term.take().unwrap() } else if self.center == Center::Review { self.review_view(&t, window, cx) } else if self.center == Center::Database { self.db_view(&t, window, cx) } else if self.center == Center::Docker { self.docker_view(&t, window, cx) } else if self.center == Center::Web { self.web_view(&t, window, cx) } else { self.editor_area(&t, &p, cx) };
+                let center_el = if term_full { term.take().unwrap() } else if self.center == Center::Review { self.review_view(&t, window, cx) } else if self.center == Center::Database { self.db_view(&t, window, cx) } else if self.center == Center::Docker { self.docker_view(&t, window, cx) } else if self.center == Center::Agents { self.agents_view(&t, window, cx) } else if self.center == Center::Web { self.web_view(&t, window, cx) } else { self.editor_area(&t, &p, cx) };
                 let claude_w = self.saved.layout.claude; let claude_h = self.saved.layout.claude_h; let term_h = self.saved.layout.term;
                 let mut col = div().flex_1().flex().flex_col().min_w_0().min_h_0();
                 let (claude_side, claude_bottom) = match claude { Some(c) if side => (Some(c), None), Some(c) => (None, Some(c)), None => (None, None) };
@@ -733,7 +742,7 @@ impl Render for Workspace {
                 if let Some(c) = claude_bottom { col = col.when(!max, |d| d.child(self.resizer(&t, "claudeH", false, cx))).child(div().h(px(claude_h)).flex_none().flex().child(c)); }
                 if let Some(tm) = term { col = col.child(self.resizer(&t, "term", false, cx)).child(div().h(px(term_h)).flex_none().flex().child(tm)); }
                 let tree_on = self.saved.show_tree && self.center == Center::Editor;
-                let db_panel = match self.center { Center::Database => Some(self.db_panel(&t, window, cx)), Center::Docker => Some(self.docker_panel(&t, window, cx)), Center::Web => Some(self.web_panel(&t, window, cx)), _ => None };
+                let db_panel = match self.center { Center::Database => Some(self.db_panel(&t, window, cx)), Center::Docker => Some(self.docker_panel(&t, window, cx)), Center::Web => Some(self.web_panel(&t, window, cx)), Center::Agents => Some(self.agents_panel(&t, window, cx)), _ => None };
                 div().flex_1().flex().px(px(8.)).min_h_0()
                     .child(self.rail(&t, cx))
                     .when(tree_on, |d| d.child(self.tree_panel(&t, &p, cx)).child(self.resizer(&t, "tree", true, cx)))

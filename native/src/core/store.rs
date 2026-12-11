@@ -23,6 +23,10 @@ pub struct Session {
     #[serde(default)] pub queue: Vec<String>,
     #[serde(default)] pub fork: bool, #[serde(default)] pub restart: bool,
     #[serde(skip_serializing_if = "Option::is_none")] pub engine: Option<String>,
+    /// "manager" when the user made it the team's manager (others are workers)
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub role: Option<String>,
+    /// its title was given (a worker, Agents setup): the first message does not rename it
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub named: bool,
     #[serde(skip)] pub cli_term: Option<String>, #[serde(skip)] pub cli_why: Option<String>, #[serde(skip)] pub cli_wait: Option<String>,
     #[serde(rename = "pendingMode", skip)] pub pending_mode: Option<String>,
     #[serde(flatten)] pub convo: Convo,
@@ -40,6 +44,11 @@ pub struct Project {
     #[serde(default)] pub terms: Vec<TermTab>, #[serde(rename = "activeTerm", default)] pub active_term: Option<String>,
     #[serde(default = "split1")] pub split: String, #[serde(default)] pub panes: Vec<String>,
     #[serde(rename = "lastActive", default)] pub last_active: u64,
+    /// tasks the project's sessions handed each other, and finished work to review
+    #[serde(default, skip_serializing_if = "Vec::is_empty")] pub team: Vec<crate::core::team::TeamTask>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")] pub inbox: Vec<crate::core::team::InboxItem>,
+    /// commands Tern runs itself to check finished work (e.g. "npm test", "cargo check")
+    #[serde(default, skip_serializing_if = "Vec::is_empty")] pub checks: Vec<String>,
     /// the project's database connections (passwords are in the Keychain)
     #[serde(skip)] pub git: HashMap<String, String>, #[serde(skip)] pub branch: Option<String>, #[serde(skip)] pub touched: Vec<String>, #[serde(skip)] pub sel_dir: Option<String>,
     #[serde(rename = "javaHome", default, skip_serializing_if = "Option::is_none")] pub java_home: Option<String>, #[serde(rename = "androidHome", default, skip_serializing_if = "Option::is_none")] pub android_home: Option<String>, #[serde(rename = "webBuild", default, skip_serializing_if = "Option::is_none")] pub web_build: Option<String>,
@@ -96,7 +105,9 @@ impl Default for Layout { fn default() -> Self { Layout { tree: 264., claude: 39
 fn db280() -> f32 { 280. }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct Saved { pub projects: Vec<Project>, #[serde(rename = "activeId")] pub active_id: Option<String>, pub settings: Settings, pub layout: Layout, #[serde(rename = "showTree", default = "yes")] pub show_tree: bool }
+pub struct Saved { pub projects: Vec<Project>, #[serde(rename = "activeId")] pub active_id: Option<String>, pub settings: Settings, pub layout: Layout, #[serde(rename = "showTree", default = "yes")] pub show_tree: bool,
+    /// watchers and flows (Agents → Automations)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")] pub automations: Vec<crate::core::automation::Automation> }
 
 pub fn state_path() -> std::path::PathBuf {
     if let Ok(p) = std::env::var("TERN_NATIVE_STATE") { return p.into() }
@@ -146,7 +157,7 @@ pub fn save_to(p: &std::path::Path, s: &Saved) {
 }
 pub fn uid() -> String { let n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0); format!("{:08x}", (n as u64).wrapping_mul(0x9E3779B97F4A7C15) >> 32) }
 
-impl Default for Saved { fn default() -> Self { Saved { projects: vec![], active_id: None, settings: Settings::default(), layout: Layout::default(), show_tree: true } } }
+impl Default for Saved { fn default() -> Self { Saved { projects: vec![], active_id: None, settings: Settings::default(), layout: Layout::default(), show_tree: true, automations: vec![] } } }
 
 #[cfg(test)]
 mod state_file_tests {

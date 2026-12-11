@@ -58,6 +58,7 @@ impl Workspace {
         let Some(p) = self.tool_project(&cwd) else { return reply(Err("No project is open in Tern".into())) };
         let root = p.root.clone();
         match tool.as_str() {
+            t if crate::ui::agenttools::TOOLS.contains(&t) => self.agent_tool(n, t, &a, &p, window, cx),
             "tern_help" => reply(Ok(crate::core::manual::help(a["topic"].as_str().unwrap_or(""), a["search"].as_str().unwrap_or(""), &self.keymap))),
             "tern_view" => reply(Ok(self.tool_view(&p, cx))),
             "tern_open" => {
@@ -74,12 +75,28 @@ impl Workspace {
                     "database" | "databases" => self.open_db(cx),
                     "docker" => { self.center = Center::Docker; self.dk_refresh(true); }
                     "web" => { self.center = Center::Web; }
+                    "agents" | "team" => { self.center = Center::Agents; }
+                    "inbox" => { self.center = Center::Agents; self.agents.page = crate::ui::agents::Page::Inbox(None); }
+                    "automations" => { self.center = Center::Agents; }
+                    s if s.starts_with("agents:") => {
+                        self.center = Center::Agents;
+                        let raw = a["view"].as_str().unwrap_or("");
+                        let rest = &raw[7..];
+                        let (kind, what) = rest.split_once(':').unwrap_or((rest, ""));
+                        self.agents.page = match kind {
+                            "automation" => match self.saved.automations.iter().find(|x| x.id == what || x.name.eq_ignore_ascii_case(what)) { Some(x) => crate::ui::agents::Page::Automation(x.id.clone()), None => return reply(Err(format!("No automation \"{what}\""))) },
+                            "inbox" => crate::ui::agents::Page::Inbox(Some(what.to_string()).filter(|w| !w.is_empty())),
+                            "session" => match self.team_find(&p.id, what) { Some(sid) => crate::ui::agents::Page::Team(sid), None => return reply(Err(format!("No session \"{what}\""))) },
+                            "new" => crate::ui::agents::Page::New,
+                            _ => crate::ui::agents::Page::Overview,
+                        };
+                    }
                     "terminal" => { self.show_term = true; }
                     "claude" => { self.show_claude = true; }
                     "remote" => self.open_remote(window, cx),
                     "run" | "search" | "settings" | "switcher" | "commit" => self.open_overlay(&v, window, cx),
                     s if s.starts_with("settings:") => { let sec = s[9..].to_string(); self.open_overlay("settings", window, cx); if let Some(o) = self.overlay.as_mut() { o.tab = sec; } }
-                    _ => return reply(Err("Give a path, or a view: editor, review, database, docker, web, terminal, claude, remote, run, search, settings, settings:<section>, switcher, commit".into())),
+                    _ => return reply(Err("Give a path, or a view: editor, review, agents, agents:automation:<id or name>, agents:inbox[:<id>], agents:session:<id or title>, database, docker, web, terminal, claude, remote, run, search, settings, settings:<section>, switcher, commit".into())),
                 }
                 cx.notify();
                 reply(Ok(format!("Showing {v}")))
@@ -115,7 +132,7 @@ impl Workspace {
         let here = self.project().map(|x| x.id == p.id).unwrap_or(false);
         s.push_str(&format!("Tern {} · project {} · folder {}{}\n", crate::core::update::current(), p.name, Self::claude_path(&p.root), if crate::core::remote::is_remote(&p.root) { " (on the other Mac; you run there too)" } else { "" }));
         if !here { s.push_str(&format!("The user is looking at another project now: {}\n", self.project().map(|x| x.name.clone()).unwrap_or_default())); }
-        let view = match self.center { Center::Editor => "editor", Center::Review => "review (changed files)", Center::Database => "databases", Center::Docker => "docker", Center::Web => "web panel" };
+        let view = match self.center { Center::Editor => "editor", Center::Review => "review (changed files)", Center::Database => "databases", Center::Docker => "docker", Center::Web => "web panel", Center::Agents => "agents (team, inbox, automations)" };
         s.push_str(&format!("View: {view} · Claude panel {} · terminal {} · theme {}\n", if self.show_claude { "shown" } else { "hidden" }, if self.show_term { "shown" } else { "hidden" }, self.saved.settings.theme));
         if let Some(a) = p.active.clone() {
             let (line, col, sel, dirty) = self.editors.docs.get(&a).map(|d| { let st = d.state.read(cx); let pos = st.cursor_position(); let sel = st.selected_value().to_string(); (pos.line + 1, pos.character + 1, sel, st.value().as_ref() != d.saved) }).unwrap_or((1, 1, String::new(), false));

@@ -17,8 +17,8 @@ Every Claude session Tern starts has Tern's tools (named `mcp__tern-db__…`). T
 ## The window
 
 - Top to bottom: title bar, a remote banner (only for a project on another Mac that is not connected or runs an older Tern), the body, the status bar.
-- Body, left to right: the rail (a column of buttons), the file tree (when shown and the center is the Editor) or the side panel of Databases / Docker / Web, the middle column, and the Claude panel when it is docked at the side (the default).
-- Middle column: the center view (Editor, Review, Databases, Docker or Web), then Claude when docked at the bottom, then the terminal panel at the bottom.
+- Body, left to right: the rail (a column of buttons), the file tree (when shown and the center is the Editor) or the side panel of Agents / Databases / Docker / Web, the middle column, and the Claude panel when it is docked at the side (the default).
+- Middle column: the center view (Editor, Review, Agents, Databases, Docker or Web), then Claude when docked at the bottom, then the terminal panel at the bottom.
 - The Claude panel's header has a button that moves it between the side and the bottom (details: topic claude).
 - Claude takes the whole middle when docked at the side and no file tabs are open, or Agent Mode / the Files rail button hid the files, or the Database / Web view has nothing open.
 - The terminal fills the middle when maximized ("Fill the window") or when nothing else would be there; its "Back to the bottom" button is then hidden if it fills the middle by itself.
@@ -41,6 +41,7 @@ Top to bottom:
 - Files (only when Claude is docked at the side and the project has open file tabs): hides all open files so Claude gets the middle, and brings them back. Opening any file also brings them back.
 - Review (diff icon): toggles the Review view. A badge shows the number of changed files ("99+" above 99); tooltip "Review · N changed files".
 - In the Databases view with tabs open: "Hide the database tabs" / "Show the database tabs".
+- Agents (spark): the team of sessions, the Inbox of finished work and automations (topic agents). A badge: amber with how many things need the user (a session waiting for an answer, an automation asking), else clay with new Inbox items.
 - Docker (box): toggles the Docker view (topic docker).
 - Web: toggles the Web panel; with pages open, a "Hide the pages" / "Show the pages" button (topic web).
 - Databases: toggles the Database view (topic databases).
