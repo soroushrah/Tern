@@ -106,6 +106,7 @@ impl Workspace {
         self.chat.team_touched.remove(sid);
         // a session whose first message is a task is named after it (not after the task's long text)
         if let Some(x) = self.sess_mut(sid) { if x.convo.msgs.is_empty() && !x.named { x.title = t.title.chars().take(32).collect(); x.named = true; } }
+        self.chat.user_stopped.remove(sid); // a new task: the user's earlier Stop was about the one before
         self.send(team::task_message(&from_title, &t.id, &t.title, &t.brief), Some(sid.to_string()), vec![], cx);
     }
 
@@ -120,7 +121,7 @@ impl Workspace {
         if stopped {
             // a task stopped by the user stays its task for a moment: a correction sent now (Esc, then a new message) goes
             // on with it, as in the CLI; else the sweep ends it as stopped within a minute (its files kept)
-            if let Some(t) = p.team.iter().find(|t| t.to == sid && t.status == "working") { self.claim_checkpoint(sid, &t.id.clone()); self.chat.user_stopped.insert(sid.to_string()); }
+            if let Some(t) = p.team.iter().find(|t| t.to == sid && t.status == "working") { self.claim_checkpoint(sid, &t.id.clone()); self.chat.user_stopped.insert(sid.to_string()); self.auto.suspect.remove(&t.id); }
             if self.chat.cancel_deliver.remove(sid) { self.team_deliver(sid, cx); }
             self.auto_session_done(&p.id, sid, cx); return
         }
