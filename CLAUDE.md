@@ -65,6 +65,17 @@ command opens, and `COMMANDS.md` all come from it.
 (install, update or sign in, run in Tern's terminal) and notices by itself when it is ready
 (`native/src/ui/health.rs`). Without Claude Code a message stays in the box instead of being sent.
 
+## Claude's manual (every feature, every release)
+
+Claude in Tern's chat learns Tern from `native/manual/*.md` (built into the app, read with the tool `tern_help`; the
+shortcuts, `/` commands and tools topics are written from the app itself). **Rule: every new or changed feature updates
+its topic in the same change** (what the user sees, exact labels, how to reach it, limits, remote behaviour, and what
+Claude can do with its tools). New tools for Claude go in `native/src/core/db/mcp.rs` and are explained in a topic.
+Before a release, check every topic against the release and write its version in `native/manual/CHECKED`:
+`scripts/release.sh` and the release build refuse a version the manual was not checked for. Tests in
+`native/src/core/manual.rs` fail when a tool, a Settings section or a shortcut is missing from the manual.
+Never name a topic `claude.md` (macOS sees it as CLAUDE.md, which Claude Code would read as instructions).
+
 ## Regressions (before every release)
 
 [REGRESSIONS.md](REGRESSIONS.md) lists every bug a user reported, as a rule. Before a release, check **each new or
@@ -73,6 +84,10 @@ bug is reported and fixed, add it to the list in the same change.
 
 ## Conventions
 
+- **Standard UI first (rule for every feature).** Do what people already know from the apps they use: macOS (menus,
+  ⌘ keys, Edit menu, Trash, Finder), browsers (tabs with a +, address bar that searches, star, ⌘T / ⌘L / ⌘F),
+  PhpStorm / VS Code (file tree, editor), Safari, DBeaver. Never invent a new way for something that already has a
+  standard one; add features on top of it, so it stays easy.
 - Match the web-view app's behaviour unless the change is an improvement; no feature may get worse.
 - Stability over features: test with real data before calling something done.
 - The CLI-engine proxy (`tap.rs`) must never store or log the Authorization header.

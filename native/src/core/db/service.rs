@@ -85,6 +85,11 @@ pub async fn run_held(o: &Arc<Open>, sql: &str, hold: bool) -> Result<Rows, Stri
     let mut d = o.db.lock().await;
     let open = o.tx.lock().unwrap().0;
     let joins = st.kind == Kind::Write || (st.kind == Kind::Schema && !o.ddl_commits);
+    // MariaDB / MySQL / Oracle commit a schema change at once, and everything waiting with it: never behind the user's back
+    if st.kind == Kind::Schema && o.ddl_commits && open {
+        let n = o.tx.lock().unwrap().1;
+        return Err(format!("Not run: on {} a schema change commits at once, and would also commit the {n} change{} waiting for the user's Commit. Ask the user to Commit or Roll back in Tern first (Databases).", o.cfg.engine.label(), if n == 1 { "" } else { "s" }))
+    }
     if (hold || open) && joins && !open { d.begin().await?; *o.tx.lock().unwrap() = (true, 0); }
     let r = d.run(sql, 50, 0).await;
     drop(d);

@@ -158,9 +158,9 @@ impl Workspace {
                 None => {}
             }
         }
-        let allow = self.db.store.docker_allow;
+        let allow = self.dk_allow_now();
         let seg3 = |id: &'static str, cur: u8, v: u8, l: &str| div().id(SharedString::from(format!("{id}-{v}"))).relative().child(probe(format!("{id}-{v}"))).cursor_pointer().h(px(22.)).px(px(8.)).flex().items_center().rounded(px(6.)).text_size(px(11.5)).when(cur == v, |d| d.bg(t.island).text_color(t.tx).shadow_sm()).when(cur != v, |d| d.text_color(t.mu)).child(l.to_string())
-            .on_click(cx.listener(move |w, _, _, cx| { let mut a = w.db.store.docker_allow; a.change = v; w.dk_allow(a); cx.notify(); }));
+            .on_click(cx.listener(move |w, _, _, cx| { let mut a = w.dk_allow_now(); a.change = v; w.dk_allow(a); cx.notify(); }));
         div().w(px(self.saved.layout.db)).flex_none().min_h_0().flex().flex_col().rounded(px(14.)).bg(t.island).border_1().border_color(t.bd).overflow_hidden()
             .child(div().h(px(44.)).flex_none().flex().items_center().gap(px(8.)).px(px(12.)).border_b_1().border_color(t.bd).child(icon("box", 15., t.blue)).child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().font_weight(FontWeight::SEMIBOLD).child("Docker"))
                 .child(div().id("dk-refresh").relative().child(probe("dk-refresh")).flex_none().cursor_pointer().size(px(26.)).flex().items_center().justify_center().rounded(px(7.)).hover(|s| s.bg(t.hover)).child(icon("reload", 13., t.mu)).on_click(cx.listener(|w, _, _, cx| { w.dk_refresh(true); cx.notify(); })))
@@ -173,12 +173,23 @@ impl Workspace {
             .child(div().flex_none().border_t_1().border_color(t.bd).px(px(12.)).py(px(8.)).flex().flex_col().gap(px(6.)).text_size(px(12.))
                 .child(div().flex().items_center().gap(px(8.)).child(div().flex_1().min_w_0().text_color(t.fa).child("Claude may see containers and logs"))
                     .child(div().id("dk-read").relative().child(probe("dk-read")).cursor_pointer().w(px(30.)).h(px(18.)).rounded(px(9.)).bg(if allow.read { t.green } else { t.bd2 }).flex().items_center().px(px(2.)).when(allow.read, |d| d.justify_end()).child(div().size(px(14.)).rounded(px(7.)).bg(gpui_kit::white()))
-                        .on_click(cx.listener(|w, _, _, cx| { let mut a = w.db.store.docker_allow; a.read = !a.read; w.dk_allow(a); cx.notify(); }))))
+                        .on_click(cx.listener(|w, _, _, cx| { let mut a = w.dk_allow_now(); a.read = !a.read; w.dk_allow(a); cx.notify(); }))))
                 .child(div().flex().flex_wrap().items_center().gap(px(8.)).child(div().flex_1().min_w(px(120.)).text_color(t.fa).child("Claude may run commands, start, stop"))
                     .child(div().flex().flex_none().p(px(2.)).rounded(px(7.)).bg(t.island2).child(seg3("dk-change", allow.change, 0, "Off")).child(seg3("dk-change", allow.change, 1, "Ask")).child(seg3("dk-change", allow.change, 2, "Auto")))))
             .into_any_element()
     }
-    fn dk_allow(&mut self, a: crate::core::db::store::DockerAllow) { let _ = crate::core::db::store::update_at(&self.db.store_path, |s| s.docker_allow = a); self.db_refresh_store(); }
+    /// What Claude may do with Docker, from the Mac Claude runs on (a remote project's Claude reads the other Mac's).
+    pub(crate) fn dk_allow_now(&self) -> crate::core::db::store::DockerAllow {
+        match self.project().and_then(|p| crate::core::remote::split(&p.root).map(|x| x.0.to_string())) {
+            Some(mac) => self.db.remote_store.get(&mac).map(|s| s.docker_allow).unwrap_or_default(),
+            None => self.db.store.docker_allow,
+        }
+    }
+    fn dk_allow(&mut self, a: crate::core::db::store::DockerAllow) {
+        let remote = self.project().is_some_and(|p| crate::core::remote::is_remote(&p.root));
+        if remote { self.db_store_edit(true, serde_json::json!({"op": "dk_allow", "allow": a})); }
+        else { let _ = crate::core::db::store::update_at(&self.db.store_path, |s| s.docker_allow = a); self.db_refresh_store(); }
+    }
 
     /// The right side: a container's details, or the place's overview.
     pub fn docker_view(&mut self, t: &Theme, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {

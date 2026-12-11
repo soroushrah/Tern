@@ -1,0 +1,492 @@
+//! Managing files in the tree, here and in a remote project (the work then runs on the other Mac): select (click, ⌘-click,
+//! ⇧-click, arrows), new file / folder and rename right in the tree, duplicate, copy / cut / paste (with Finder too),
+//! drag to move, drop from Finder to copy, Move to…, delete to the Trash with ⌘Z, copy path, reveal in Finder, a terminal
+//! or a search in that folder. And Claude: ask about these files, write a new file, update references after a rename or
+//! move, and a check before deleting code other files still mention.
+use crate::core::xfer;
+use crate::theme::Theme;
+use crate::ui::kit::*;
+use crate::ui::shell::Workspace;
+use gpui_component::input::{Input, InputState};
+use gpui_component::Sizable;
+use gpui_kit::prelude::*;
+use gpui_kit::{div, AnyElement, Context, Entity, FontWeight, SharedString, Window};
+use crate::ui::kit::px;
+use serde_json::json;
+
+/// The name the new-item row uses in the tree.
+pub const NEW_ROW: &str = "\u{1}new";
+
+#[derive(Default)]
+pub struct FilesState {
+    /// selected paths (in click order), and where a ⇧-click range starts
+    pub sel: Vec<String>,
+    pub anchor: Option<String>,
+    /// Tern's own copy / cut, and the Mac clipboard's count when it was put there (Finder's copy is newer when it differs)
+    pub clip: Option<(Vec<String>, bool, isize)>,
+    /// a name being typed: a new file / folder in a folder, or a new name
+    pub edit: Option<Edit>,
+    /// the right-click menu: what it is about, where
+    pub menu: Option<(Vec<String>, gpui_kit::Point<gpui_kit::Pixels>)>,
+    pub ask: Option<Ask>,
+    /// what went to the Trash, to put back with ⌘Z
+    pub undo: Vec<Vec<(String, String)>>,
+    /// a copy running: what, how far (0…1)
+    pub busy: Option<(String, f32)>,
+    /// a code file renamed or moved: offer Claude to update what refers to it
+    pub refs: Option<(String, String)>,
+    /// "Move to…": what moves, the filter box, the project's folders
+    pub mover: Option<(Vec<String>, Entity<InputState>, Vec<String>)>,
+    /// "New file with Claude…": in which folder, the description box
+    pub ai_new: Option<(String, Entity<InputState>)>,
+}
+pub enum Edit { New { parent: String, dir: bool, input: Entity<InputState> }, Rename { path: String, input: Entity<InputState> } }
+pub enum Ask {
+    /// names taken where things are pasted / dropped / moved: replace, keep both or skip
+    Clash { srcs: Vec<String>, dir: String, mv: bool, taken: Vec<String> },
+    /// a delete that needs a yes: several items, a folder, or code other files mention
+    Delete { paths: Vec<String>, refs: Vec<(String, Vec<String>)> },
+}
+
+fn parent(p: &str) -> String { p.rsplit_once('/').map(|x| x.0.to_string()).unwrap_or_default() }
+fn is_code(p: &str) -> bool { let e = p.rsplit('.').next().unwrap_or("").to_lowercase(); ["rs", "ts", "tsx", "js", "jsx", "mjs", "py", "php", "java", "kt", "go", "rb", "swift", "c", "h", "cpp", "hpp", "cs", "vue", "svelte", "scala", "dart", "m", "mm", "ex", "exs"].contains(&e.as_str()) }
+
+impl Workspace {
+    fn root(&self) -> String { self.project().map(|p| p.root.clone()).unwrap_or_default() }
+    /// What an action is about: the selection, else the open file.
+    pub fn files_targets(&self) -> Vec<String> { if !self.files.sel.is_empty() { self.files.sel.clone() } else { self.project().and_then(|p| p.active.clone()).into_iter().collect() } }
+    fn is_dir(&self, p: &str) -> bool { self.tree.dirs.values().flatten().any(|e| e.path == p && e.is_dir) || p == self.root() }
+    /// The folder things go into: a selected folder, else the folder of the selected file, else the project.
+    fn files_dir_for(&self, paths: &[String]) -> String {
+        match paths.first() { Some(p) if self.is_dir(p) => p.clone(), Some(p) => parent(p), None => self.root() }
+    }
+    pub(crate) fn reload_dirs(&mut self, dirs: &[String]) { let mut seen = std::collections::HashSet::new(); for d in dirs { if seen.insert(d.clone()) { self.tree.load(d); } } self.refresh_git(); }
+    /// A file / folder that moved (renamed): open tabs follow it (saved, reopened at the new path), the tree keeps it open.
+    pub(crate) fn files_moved(&mut self, from: &str, to: &str, cx: &mut Context<Self>) {
+        let pre = format!("{from}/");
+        let tabs: Vec<String> = self.project().map(|p| p.tabs.iter().map(|t| t.path.clone()).filter(|t| t == from || t.starts_with(&pre)).collect()).unwrap_or_default();
+        for t in &tabs { if self.editors.is_dirty(t, cx) { let _ = self.editors.save(t, cx); } self.editors.close(t); }
+        let fix = |p: &str| if p == from { to.to_string() } else if let Some(r) = p.strip_prefix(&pre) { format!("{to}/{r}") } else { p.to_string() };
+        if let Some(p) = self.project_mut() {
+            for t in p.tabs.iter_mut() { t.path = fix(&t.path); }
+            if let Some(a) = p.active.clone() { p.active = Some(fix(&a)); }
+            let ex: Vec<(String, bool)> = p.expanded.iter().map(|(k, v)| (fix(k), *v)).collect(); p.expanded = ex.into_iter().collect();
+            if let Some(s) = p.sel_dir.clone() { p.sel_dir = Some(fix(&s)); }
+        }
+        self.files.sel = self.files.sel.iter().map(|p| fix(p)).collect();
+        self.persist(); cx.notify();
+    }
+    pub(crate) fn files_gone(&mut self, paths: &[String], cx: &mut Context<Self>) {
+        let open: Vec<String> = self.project().map(|p| p.tabs.iter().map(|t| t.path.clone()).filter(|t| paths.iter().any(|g| t == g || t.starts_with(&format!("{g}/")))).collect()).unwrap_or_default();
+        for t in open { self.editors.close(&t); if let Some(p) = self.project_mut() { p.tabs.retain(|x| x.path != t); if p.active.as_deref() == Some(t.as_str()) { p.active = p.tabs.last().map(|x| x.path.clone()); } } }
+        self.files.sel.retain(|s| !paths.contains(s));
+        self.persist(); cx.notify();
+    }
+
+    // ---------------------------------------------------------------- selecting
+    /// A click on a row: plain (select it, open a file / open or close a folder), ⌘ (add / remove), ⇧ (a range).
+    pub fn files_click(&mut self, path: &str, is_dir: bool, cmd: bool, shift: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let f = self.tree_focus.clone(); window.focus(&f, cx);
+        self.files.menu = None; self.files.edit = None;
+        if cmd { if let Some(i) = self.files.sel.iter().position(|x| x == path) { self.files.sel.remove(i); } else { self.files.sel.push(path.to_string()); } self.files.anchor = Some(path.to_string()); cx.notify(); return }
+        if shift {
+            let rows = self.project().map(|p| crate::ui::tree::rows(&self.tree, &p.root, &p.expanded)).unwrap_or_default();
+            let a = self.files.anchor.clone().unwrap_or_else(|| path.to_string());
+            let (i, j) = (rows.iter().position(|r| r.path == a), rows.iter().position(|r| r.path == path));
+            if let (Some(i), Some(j)) = (i, j) { let (lo, hi) = if i <= j { (i, j) } else { (j, i) }; self.files.sel = rows[lo..=hi].iter().map(|r| r.path.clone()).collect(); }
+            cx.notify(); return
+        }
+        self.files.sel = vec![path.to_string()]; self.files.anchor = Some(path.to_string());
+        if let Some(p) = self.project_mut() { p.sel_dir = is_dir.then(|| path.to_string()); }
+        if is_dir { self.toggle_dir(path); cx.notify(); } else {
+            self.open_file(path, window, cx);
+            // the keyboard stays in the tree (arrows, Enter to rename, ⌘C …), as in PhpStorm and VS Code; click the editor to type
+            let f = self.tree_focus.clone(); window.focus(&f, cx);
+        }
+    }
+    /// Keys in the tree: arrows, Enter (rename), ⌘C / ⌘X / ⌘V / ⌘Z, Escape. Duplicate (⌘D), Delete (⌘⌫) and Rename (⇧F6)
+    /// come from the shortcuts (Settings → Shortcuts), as in PhpStorm.
+    pub fn files_key(&mut self, e: &gpui_kit::KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let m = &e.keystroke.modifiers; let k = e.keystroke.key.as_str();
+        if self.files.edit.is_some() { return false }
+        let rows = self.project().map(|p| crate::ui::tree::rows(&self.tree, &p.root, &p.expanded)).unwrap_or_default();
+        let cur = self.files.sel.last().cloned();
+        let at = cur.as_ref().and_then(|c| rows.iter().position(|r| &r.path == c));
+        match (m.platform, m.shift, k) {
+            (false, _, "down") | (false, _, "up") => { let n = match (at, k) { (None, _) => 0, (Some(i), "down") => (i + 1).min(rows.len().saturating_sub(1)), (Some(i), _) => i.saturating_sub(1) };
+                if let Some(r) = rows.get(n) { if m.shift { self.files.sel.push(r.path.clone()); } else { self.files.sel = vec![r.path.clone()]; self.files.anchor = Some(r.path.clone()); } if let Some(p) = self.project_mut() { p.sel_dir = r.is_dir.then(|| r.path.clone()); } } }
+            (false, false, "right") | (false, false, "left") => if let Some(r) = at.and_then(|i| rows.get(i)) { if r.is_dir && (r.open != (k == "right")) { self.toggle_dir(&r.path.clone()); } else if k == "left" && !r.is_dir { let pd = parent(&r.path); if rows.iter().any(|x| x.path == pd) { self.files.sel = vec![pd]; } } },
+            (false, false, "enter") => if let [one] = self.files.sel.as_slice() { let p = one.clone(); self.files_start_rename(&p, window, cx); },
+            (false, false, "escape") => { self.files.sel.clear(); }
+            (true, false, "c") => self.files_copy(false, cx),
+            (true, false, "x") => self.files_copy(true, cx),
+            (true, false, "v") => { let d = self.files_dir_for(&self.files.sel.clone()); self.files_paste(&d, cx); }
+            (true, false, "z") => self.files_undo(cx),
+            _ => return false,
+        }
+        cx.notify();
+        true
+    }
+
+    // ---------------------------------------------------------------- new, rename, duplicate
+    pub fn files_start_new(&mut self, parent_dir: &str, dir: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder(if dir { "Folder name" } else { "File name, e.g. utils.ts (folders/ are made too)" }));
+        input.update(cx, |s, cx| s.focus(window, cx));
+        if parent_dir != self.root() { if let Some(p) = self.project_mut() { p.expanded.insert(parent_dir.to_string(), true); } self.tree.load(parent_dir); }
+        self.files.edit = Some(Edit::New { parent: parent_dir.to_string(), dir, input }); self.files.menu = None; cx.notify();
+    }
+    pub fn files_start_rename(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let name = xfer::base(path);
+        let input = cx.new(|cx| { let mut s = InputState::new(window, cx); s.set_value(name.clone(), window, cx); s });
+        // the name without its extension is selected (as Finder does)
+        input.update(cx, |s, cx| { s.focus(window, cx); let end = if self.is_dir(path) { name.len() } else { name.rfind('.').filter(|i| *i > 0).unwrap_or(name.len()) }; s.set_selected_range(0..end, cx); });
+        self.files.edit = Some(Edit::Rename { path: path.to_string(), input }); self.files.menu = None; cx.notify();
+    }
+    /// Enter in the name box: make the file / folder, or rename.
+    pub fn files_commit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(edit) = self.files.edit.take() else { return };
+        let f = self.tree_focus.clone(); window.focus(&f, cx);
+        let name = match &edit { Edit::New { input, .. } | Edit::Rename { input, .. } => input.read(cx).value().trim().to_string() };
+        if name.is_empty() || name == "." || name == ".." || name.contains('\0') { cx.notify(); return }
+        match edit {
+            Edit::New { parent: pd, dir, .. } => {
+                let path = format!("{pd}/{}", name.trim_start_matches('/'));
+                let r = xfer::op(&path, json!({"op": if dir { "new_dir" } else { "new_file" }, "path": path}));
+                match r {
+                    Ok(_) => { let made_in = parent(&path); self.reload_dirs(&[pd.clone(), made_in.clone()]); self.files.sel = vec![path.clone()];
+                        if !dir { self.open_file(&path, window, cx); } else if let Some(p) = self.project_mut() { p.expanded.insert(path.clone(), true); } }
+                    Err(e) => self.flash(&e, cx),
+                }
+            }
+            Edit::Rename { path, .. } => {
+                if name.contains('/') { self.flash("A name cannot have a slash (use Move to… or drag it)", cx); return }
+                let to = format!("{}/{name}", parent(&path));
+                if to == path { cx.notify(); return }
+                match xfer::op(&path, json!({"op": "rename", "from": path, "to": to})) {
+                    Ok(_) => { self.files_moved(&path, &to, cx); self.reload_dirs(&[parent(&path)]); if is_code(&path) || self.is_dir(&to) { self.files.refs = Some((path, to)); } }
+                    Err(e) => self.flash(&e, cx),
+                }
+            }
+        }
+        cx.notify();
+    }
+    pub fn files_duplicate(&mut self, cx: &mut Context<Self>) {
+        let Some(p) = self.files_targets().first().cloned() else { return };
+        let pd = parent(&p);
+        let names: Vec<String> = self.tree.dirs.get(&pd).map(|v| v.iter().map(|e| xfer::base(&e.path)).collect()).unwrap_or_default();
+        let name = xfer::free_name(|n| names.iter().any(|x| x == n), &xfer::base(&p));
+        self.files_run(vec![(p, Some(name))], pd, false, cx);
+    }
+
+    // ---------------------------------------------------------------- copy, cut, paste, drop, move
+    pub fn files_copy(&mut self, cut: bool, cx: &mut Context<Self>) {
+        let paths = self.files_targets();
+        if paths.is_empty() { return }
+        let n = paths.len();
+        if paths.iter().all(|p| !crate::core::remote::is_remote(p)) {
+            let count = crate::core::pasteboard::write_files(&paths, None);
+            self.files.clip = Some((paths, cut, count));
+            self.flash(&format!("{} {n} item{} (paste here, or in Finder)", if cut { "Cut" } else { "Copied" }, if n == 1 { "" } else { "s" }), cx);
+            return
+        }
+        // the other Mac's files: in Tern at once; for Finder they come to this Mac first
+        self.files.clip = Some((paths.clone(), cut, -1));
+        self.flash(&format!("{} {n} item{}: bringing them to this Mac for Finder…", if cut { "Cut" } else { "Copied" }, if n == 1 { "" } else { "s" }), cx);
+        std::thread::spawn(move || {
+            let dir = std::path::Path::new(&std::env::var("HOME").unwrap_or_default()).join(format!(".tern/clipboard/{}", crate::core::store::uid()));
+            let _ = std::fs::create_dir_all(&dir);
+            let srcs: Vec<(String, Option<String>)> = paths.iter().map(|p| (p.clone(), Some(xfer::base(p)))).collect();
+            let r = xfer::download(&srcs, &dir.to_string_lossy(), &|d, t| crate::core::remote::emit_db("files\u{1}progress".into(), Ok(json!({"what": "Bringing files to this Mac", "f": d as f64 / t as f64}))))
+                .map(|_| { let local: Vec<String> = srcs.iter().map(|(_, n)| dir.join(n.as_ref().unwrap()).to_string_lossy().to_string()).collect(); crate::core::pasteboard::write_files(&local, None) });
+            crate::core::remote::emit_db("files\u{1}copied".into(), r.map(|c| json!(c)));
+        });
+    }
+    /// Paste into a folder: Tern's own copy / cut when it is still what the Mac clipboard has, else what Finder copied.
+    pub fn files_paste(&mut self, dir: &str, cx: &mut Context<Self>) {
+        let now = crate::core::pasteboard::change_count(None);
+        let (srcs, mv) = match &self.files.clip {
+            Some((paths, cut, count)) if *count == now || *count == -1 => (paths.clone(), *cut),
+            _ => (crate::core::pasteboard::read_files(None), false),
+        };
+        if srcs.is_empty() { self.flash("Nothing to paste: copy files here or in Finder first", cx); return }
+        if mv { self.files.clip = None; }
+        self.files_place(srcs, dir.to_string(), mv, cx);
+    }
+    /// Files dropped from Finder or the desktop onto a folder: copied there.
+    pub fn files_drop(&mut self, paths: Vec<String>, dir: &str, cx: &mut Context<Self>) { self.files_place(paths, dir.to_string(), false, cx); }
+    /// Rows dragged inside the tree onto a folder: moved there.
+    pub fn files_drag_move(&mut self, paths: Vec<String>, dir: &str, cx: &mut Context<Self>) {
+        let paths: Vec<String> = paths.into_iter().filter(|p| parent(p) != dir && p != dir && !dir.starts_with(&format!("{p}/"))).collect();
+        if paths.is_empty() { return }
+        self.files_place(paths, dir.to_string(), true, cx);
+    }
+    /// Put things into a folder: names taken there are asked about first (replace / keep both / skip).
+    fn files_place(&mut self, srcs: Vec<String>, dir: String, mv: bool, cx: &mut Context<Self>) {
+        let names: Vec<String> = srcs.iter().map(|s| xfer::base(s)).collect();
+        // moving within the same folder means nothing; a copy of a file onto itself keeps both
+        let taken = match xfer::taken(&dir, &names) { Ok(t) => t, Err(e) => { self.flash(&e, cx); return } };
+        let taken: Vec<String> = taken.into_iter().filter(|n| srcs.iter().any(|s| xfer::base(s) == *n && parent(s) != dir)).collect();
+        let self_copies = srcs.iter().any(|s| parent(s) == dir);
+        if taken.is_empty() && !self_copies { let plan = srcs.iter().map(|s| (s.clone(), Some(xfer::base(s)))).collect(); self.files_run(plan, dir, mv, cx); return }
+        if taken.is_empty() && self_copies && !mv { self.files_resolve(srcs, dir, mv, xfer::Clash::KeepBoth, cx); return }
+        self.files.ask = Some(Ask::Clash { srcs, dir, mv, taken }); cx.notify();
+    }
+    fn files_resolve(&mut self, srcs: Vec<String>, dir: String, mv: bool, how: xfer::Clash, cx: &mut Context<Self>) {
+        // Replace: what has those names goes to the Trash first (⌘Z in the tree puts it back)
+        if matches!(how, xfer::Clash::Replace) {
+            let old: Vec<String> = srcs.iter().filter(|s| parent(s) != dir).map(|s| format!("{dir}/{}", xfer::base(s))).collect();
+            let old: Vec<String> = match xfer::taken(&dir, &old.iter().map(|p| xfer::base(p)).collect::<Vec<_>>()) { Ok(t) => old.into_iter().filter(|p| t.contains(&xfer::base(p))).collect(), Err(_) => vec![] };
+            if !old.is_empty() {
+                match xfer::op(&old[0], json!({"op": "trash", "paths": old})).and_then(|v| serde_json::from_value::<Vec<(String, String)>>(v).map_err(|e| e.to_string())) {
+                    Ok(done) => { self.files.undo.push(done); self.files_gone(&old, cx); }
+                    Err(e) => { self.flash(&format!("Could not replace: {e}"), cx); return }
+                }
+            }
+        }
+        let existing: Vec<String> = { let mut v: Vec<String> = self.tree.dirs.get(&dir).map(|x| x.iter().map(|e| xfer::base(&e.path)).collect()).unwrap_or_default(); if let Ok(t) = xfer::taken(&dir, &srcs.iter().map(|s| xfer::base(s)).collect::<Vec<_>>()) { v.extend(t); } v };
+        let mut used = existing.clone();
+        let plan: Vec<(String, Option<String>)> = srcs.iter().map(|s| { let n = xfer::base(s);
+            let clash = existing.contains(&n) && !(mv && parent(s) == dir);
+            let name = match (clash || parent(s) == dir, how) { (false, _) => Some(n), (true, xfer::Clash::Replace) => Some(n), (true, xfer::Clash::Skip) => None, (true, xfer::Clash::KeepBoth) => Some(xfer::free_name(|x| used.iter().any(|u| u == x), &n)) };
+            if let Some(x) = &name { used.push(x.clone()); }
+            (s.clone(), name) }).collect();
+        self.files_run(plan, dir, mv, cx);
+    }
+    /// Copy / move on a background thread (with progress), then the tree and the open tabs follow.
+    fn files_run(&mut self, plan: Vec<(String, Option<String>)>, dir: String, mv: bool, cx: &mut Context<Self>) {
+        let n = plan.iter().filter(|p| p.1.is_some()).count();
+        if n == 0 { return }
+        let what = format!("{} {n} item{}", if mv { "Moving" } else { "Copying" }, if n == 1 { "" } else { "s" });
+        self.files.busy = Some((what.clone(), 0.));
+        let p2 = plan.clone(); let d2 = dir.clone();
+        std::thread::spawn(move || {
+            let r = xfer::put(&p2, &d2, mv, &|d, t| crate::core::remote::emit_db("files\u{1}progress".into(), Ok(json!({"what": what, "f": d as f64 / t as f64}))));
+            crate::core::remote::emit_db("files\u{1}done".into(), r.map(|n| json!({"n": n, "plan": p2, "dir": d2, "mv": mv})));
+        });
+        cx.notify();
+    }
+    pub fn files_open_mover(&mut self, paths: Vec<String>, window: &mut Window, cx: &mut Context<Self>) {
+        let root = self.root();
+        let dirs: Vec<String> = xfer::op(&root, json!({"op": "dirs", "root": root})).ok().and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default();
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Move to which folder? Type to filter"));
+        input.update(cx, |s, cx| s.focus(window, cx));
+        self.files.mover = Some((paths, input, dirs)); self.files.menu = None; cx.notify();
+    }
+
+    // ---------------------------------------------------------------- delete, undo
+    /// To the Trash. One file goes at once (⌘Z puts it back); several, a folder, or code other files mention are asked
+    /// about first.
+    pub fn files_delete(&mut self, paths: Vec<String>, confirmed: bool, cx: &mut Context<Self>) {
+        let root = self.root();
+        let paths: Vec<String> = paths.into_iter().filter(|p| *p != root).collect();
+        if paths.is_empty() { return }
+        if !confirmed {
+            let code: Vec<String> = paths.iter().filter(|p| is_code(p) || self.is_dir(p)).cloned().collect();
+            let refs: Vec<(String, Vec<String>)> = if code.is_empty() { vec![] } else { xfer::op(&root, json!({"op": "mentions", "root": root, "paths": code})).ok().and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default() };
+            if paths.len() > 1 || paths.iter().any(|p| self.is_dir(p)) || !refs.is_empty() { self.files.ask = Some(Ask::Delete { paths, refs }); self.files.menu = None; cx.notify(); return }
+        }
+        match xfer::op(&paths[0], json!({"op": "trash", "paths": paths})).and_then(|v| serde_json::from_value::<Vec<(String, String)>>(v).map_err(|e| e.to_string())) {
+            Ok(done) => { let n = done.len(); self.files.undo.push(done); self.files_gone(&paths, cx); self.reload_dirs(&paths.iter().map(|p| parent(p)).collect::<Vec<_>>()); self.flash(&format!("Moved {n} item{} to the Trash · ⌘Z in the tree puts {} back", if n == 1 { "" } else { "s" }, if n == 1 { "it" } else { "them" }), cx); }
+            Err(e) => self.flash(&e, cx),
+        }
+    }
+    pub fn files_undo(&mut self, cx: &mut Context<Self>) {
+        let Some(items) = self.files.undo.pop() else { self.flash("Nothing to put back", cx); return };
+        let any = items[0].0.clone();
+        match xfer::op(&any, json!({"op": "untrash", "items": items})) {
+            Ok(_) => { self.reload_dirs(&items.iter().map(|x| parent(&x.0)).collect::<Vec<_>>()); self.flash(&format!("Put back {} item{}", items.len(), if items.len() == 1 { "" } else { "s" }), cx); }
+            Err(e) => { self.flash(&e, cx); }
+        }
+    }
+
+    // ---------------------------------------------------------------- answers from the background
+    pub fn on_files(&mut self, parts: &[&str], r: Result<serde_json::Value, String>, cx: &mut Context<Self>) {
+        match (parts, r) {
+            (["progress"], Ok(v)) => { self.files.busy = Some((v["what"].as_str().unwrap_or("").to_string(), v["f"].as_f64().unwrap_or(0.) as f32)); }
+            (["done"], Ok(v)) => {
+                self.files.busy = None;
+                let dir = v["dir"].as_str().unwrap_or("").to_string(); let mv = v["mv"].as_bool().unwrap_or(false);
+                let plan: Vec<(String, Option<String>)> = serde_json::from_value(v["plan"].clone()).unwrap_or_default();
+                let mut dirs = vec![dir.clone()];
+                if mv { for (s, n) in &plan { if let Some(n) = n { let to = format!("{dir}/{n}"); self.files_moved(s, &to, cx); dirs.push(parent(s)); if is_code(s) { self.files.refs = Some((s.clone(), to)); } } } }
+                self.files.sel = plan.iter().filter_map(|(_, n)| n.as_ref().map(|n| format!("{dir}/{n}"))).collect();
+                self.reload_dirs(&dirs);
+                let n = v["n"].as_u64().unwrap_or(0);
+                self.flash(&format!("{} {n} item{}", if mv { "Moved" } else { "Copied" }, if n == 1 { "" } else { "s" }), cx);
+            }
+            (["done"], Err(e)) => { self.files.busy = None; self.flash(&e, cx); }
+            (["copied"], Ok(c)) => { if let Some(clip) = self.files.clip.as_mut() { clip.2 = c.as_i64().unwrap_or(-1) as isize; } self.files.busy = None; self.flash("Copied (paste here, or in Finder)", cx); }
+            (["copied"], Err(e)) => { self.files.busy = None; self.flash(&e, cx); }
+            _ => {}
+        }
+        cx.notify();
+    }
+
+    // ---------------------------------------------------------------- Claude
+    fn files_ask_claude(&mut self, paths: Vec<String>, window: &mut Window, cx: &mut Context<Self>) {
+        let root = self.root();
+        let refs: Vec<String> = paths.iter().map(|p| format!("@{}", p.strip_prefix(&format!("{root}/")).unwrap_or(p))).collect();
+        self.ask_claude(format!("{} — ", refs.join(" ")), window, cx);
+    }
+    fn files_ai_new(&mut self, dir: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("What should the new file do? Claude picks the name and follows the project's style"));
+        input.update(cx, |s, cx| s.focus(window, cx));
+        self.files.ai_new = Some((dir.to_string(), input)); self.files.menu = None; cx.notify();
+    }
+
+    // ---------------------------------------------------------------- what floats over the tree
+    pub fn files_overlays(&self, t: &Theme, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let mut v = vec![];
+        let root = self.root();
+        let rel = |p: &str| p.strip_prefix(&format!("{root}/")).map(str::to_string).unwrap_or_else(|| if p == root { "the project".into() } else { p.to_string() });
+        if let Some((paths, at)) = self.files.menu.clone() {
+            let one = paths.len() == 1; let first = paths.first().cloned().unwrap_or(root.clone());
+            let dir = self.files_dir_for(&paths); let remote = crate::core::remote::is_remote(&root); let on_root = paths.is_empty();
+            let it = |id: &str, label: &str, key: &str| div().id(SharedString::from(id.to_string())).relative().child(probe(id.to_string())).cursor_pointer().px(px(10.)).min_h(px(28.)).flex().items_center().gap(px(10.)).rounded(px(6.)).text_size(px(13.)).hover(|s| s.bg(t.hover)).child(div().flex_1().child(label.to_string())).child(div().text_size(px(11.5)).text_color(t.fa).child(key.to_string()));
+            let sep = || div().h(px(1.)).my(px(3.)).bg(t.bd);
+            macro_rules! act { ($id:expr, $label:expr, $key:expr, $f:expr) => { it($id, $label, $key).on_click(cx.listener($f)) } }
+            let (d1, d2, d3, p1, p2, p3, p4, p5, p6, p7, f1, f2, f3, f4) = (dir.clone(), dir.clone(), dir.clone(), paths.clone(), paths.clone(), paths.clone(), paths.clone(), paths.clone(), paths.clone(), paths.clone(), first.clone(), first.clone(), first.clone(), first.clone());
+            let d4 = dir.clone(); let d5 = dir.clone(); let d6 = dir.clone();
+            let key_of = |id: &str| self.keymap.iter().find(|a| a.id == id).and_then(|a| a.keys.first()).map(|k| crate::core::keymap::label(k)).unwrap_or_default();
+            let (k_dup, k_del) = (key_of("EditorDuplicate"), key_of("EditorDeleteLine"));
+            let mut col = div().absolute().occlude().left(at.x).top(at.y).w(px(260.)).p(px(4.)).flex().flex_col().rounded(px(10.)).bg(t.modal).border_1().border_color(t.bd2).shadow_lg()
+                .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(act!("fm-newfile", "New File…", "", move |w, _, window, cx| w.files_start_new(&d1, false, window, cx)))
+                .child(act!("fm-newdir", "New Folder…", "", move |w, _, window, cx| w.files_start_new(&d2, true, window, cx)))
+                .child(it("fm-ainew", "New file with Claude…", "").child(icon("spark", 12., t.clay)).on_click(cx.listener(move |w, _, window, cx| w.files_ai_new(&d3, window, cx))));
+            if !on_root {
+                col = col.child(sep())
+                    .when(one, |c| c.child(act!("fm-rename", "Rename…", "↩", move |w, _, window, cx| w.files_start_rename(&f1, window, cx))))
+                    .child(act!("fm-dup", "Duplicate", &k_dup, move |w, _, _, cx| { w.files.sel = p1.clone(); w.files.menu = None; w.files_duplicate(cx); }))
+                    .child(act!("fm-copy", "Copy", "⌘C", move |w, _, _, cx| { w.files.sel = p2.clone(); w.files.menu = None; w.files_copy(false, cx); }))
+                    .child(act!("fm-cut", "Cut", "⌘X", move |w, _, _, cx| { w.files.sel = p3.clone(); w.files.menu = None; w.files_copy(true, cx); }));
+            }
+            col = col.child(act!("fm-paste", "Paste", "⌘V", move |w, _, _, cx| { w.files.menu = None; w.files_paste(&d4, cx); }));
+            if !on_root {
+                col = col.child(act!("fm-move", "Move to…", "", move |w, _, window, cx| w.files_open_mover(p4.clone(), window, cx)))
+                    .child(it("fm-delete", "Move to Trash", &k_del).text_color(t.red).on_click(cx.listener(move |w, _, _, cx| { w.files.menu = None; w.files_delete(p5.clone(), false, cx); })))
+                    .child(sep())
+                    .child(act!("fm-path", "Copy Path", "", move |w, _, _, cx| { let s = f2.clone(); let s = crate::core::remote::split(&s).map(|x| x.1.to_string()).unwrap_or(s); cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(s)); w.files.menu = None; w.flash("Path copied", cx); }))
+                    .child(act!("fm-relpath", "Copy Relative Path", "", move |w, _, _, cx| { let r = w.root(); let s = f3.strip_prefix(&format!("{r}/")).unwrap_or(&f3).to_string(); cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(s)); w.files.menu = None; w.flash("Relative path copied", cx); }));
+            }
+            col = col.when(!remote, |c| c.child(act!("fm-reveal", "Reveal in Finder", "", move |w, _, _, cx| { let _ = std::process::Command::new("/usr/bin/open").arg("-R").arg(&f4).status(); w.files.menu = None; cx.notify(); })))
+                .child(act!("fm-term", "Open Terminal Here", "", move |w, _, _, cx| { w.files.menu = None; w.open_term_at(&d5, cx); }))
+                .child(act!("fm-find", "Find in This Folder…", "", move |w, _, window, cx| { w.files.menu = None; w.open_overlay("text", window, cx); if let Some(o) = w.overlay.as_mut() { o.scope = Some(d6.clone()); } }))
+                .child(sep())
+                .child(it("fm-ask", if on_root { "Ask Claude about the project" } else if one { "Ask Claude about this" } else { "Ask Claude about these" }, "").child(icon("spark", 12., t.clay)).on_click(cx.listener(move |w, _, window, cx| { w.files.menu = None; let p = if p6.is_empty() { vec![w.root()] } else { p6.clone() }; w.files_ask_claude(p, window, cx); })));
+            let _ = p7;
+            v.push(col.into_any_element());
+        }
+        let card = |w: f32, danger: bool| div().w(px(w)).max_w(gpui_kit::relative(0.9)).p(px(18.)).rounded(px(14.)).bg(t.modal).border_1().border_color(if danger { t.red } else { t.bd2 }).shadow_lg().flex().flex_col().gap(px(10.));
+        let scrim = || div().absolute().occlude().inset_0().bg(t.scrim).flex().items_center().justify_center();
+        let btn = |id: &str, label: &str, strong: bool, color: gpui_kit::Hsla| div().id(SharedString::from(id.to_string())).relative().child(probe(id.to_string())).cursor_pointer().h(px(28.)).px(px(12.)).flex().items_center().rounded(px(8.)).text_size(px(13.)).when(strong, |d| d.bg(color).text_color(gpui_kit::white()).font_weight(FontWeight::SEMIBOLD)).when(!strong, |d| d.bg(t.chip).hover(|s| s.bg(t.hover)));
+        match &self.files.ask {
+            Some(Ask::Clash { srcs, dir, mv, taken }) => {
+                let (s1, s2, s3, d1, d2, d3, m) = (srcs.clone(), srcs.clone(), srcs.clone(), dir.clone(), dir.clone(), dir.clone(), *mv);
+                v.push(scrim().child(card(460., false)
+                    .child(div().font_weight(FontWeight::SEMIBOLD).text_size(px(15.)).child(format!("{} name{} already in {}", taken.len(), if taken.len() == 1 { " is" } else { "s are" }, rel(dir))))
+                    .child(div().text_size(px(12.5)).font_family(crate::theme::MONO).text_color(t.mu).child(taken.iter().take(6).cloned().collect::<Vec<_>>().join(", ")))
+                    .child(div().flex().justify_end().gap(px(8.))
+                        .child(btn("fq-cancel", "Cancel", false, t.chip).on_click(cx.listener(|w, _, _, cx| { w.files.ask = None; cx.notify(); })))
+                        .child(btn("fq-skip", "Skip those", false, t.chip).on_click(cx.listener(move |w, _, _, cx| { w.files.ask = None; w.files_resolve(s1.clone(), d1.clone(), m, xfer::Clash::Skip, cx); })))
+                        .child(btn("fq-both", "Keep both", false, t.chip).on_click(cx.listener(move |w, _, _, cx| { w.files.ask = None; w.files_resolve(s2.clone(), d2.clone(), m, xfer::Clash::KeepBoth, cx); })))
+                        .child(btn("fq-replace", "Replace", true, t.red).on_click(cx.listener(move |w, _, _, cx| { w.files.ask = None; w.files_resolve(s3.clone(), d3.clone(), m, xfer::Clash::Replace, cx); })))))
+                    .into_any_element());
+            }
+            Some(Ask::Delete { paths, refs }) => {
+                let (p1, p2) = (paths.clone(), paths.clone());
+                let names: Vec<String> = paths.iter().map(|p| rel(p)).collect();
+                let used: Vec<String> = refs.iter().map(|(p, f)| format!("{} is mentioned in {} file{}: {}{}", xfer::base(p), f.len(), if f.len() == 1 { "" } else { "s" }, f.iter().take(3).cloned().collect::<Vec<_>>().join(", "), if f.len() > 3 { ", …" } else { "" })).collect();
+                v.push(scrim().child(card(500., !refs.is_empty())
+                    .child(div().font_weight(FontWeight::SEMIBOLD).text_size(px(15.)).child(format!("Move {} item{} to the Trash?", paths.len(), if paths.len() == 1 { "" } else { "s" })))
+                    .child(div().text_size(px(12.5)).text_color(t.mu).child(names.iter().take(6).cloned().collect::<Vec<_>>().join(", ") + if names.len() > 6 { ", …" } else { "" }))
+                    .children(used.into_iter().map(|u| div().text_size(px(12.5)).text_color(t.amber).child(u)))
+                    .child(div().text_size(px(12.)).text_color(t.fa).child("⌘Z in the tree, or Finder's Put Back, brings them back."))
+                    .child(div().flex().flex_wrap().justify_end().gap(px(8.))
+                        .child(btn("fd-cancel", "Cancel", false, t.chip).on_click(cx.listener(|w, _, _, cx| { w.files.ask = None; cx.notify(); })))
+                        .when(!refs.is_empty(), |d| d.child(btn("fd-claude", "Ask Claude to clean up first", false, t.chip).on_click(cx.listener(move |w, _, window, cx| { w.files.ask = None; let r = w.root(); let list = p1.iter().map(|p| format!("`{}`", p.strip_prefix(&format!("{r}/")).unwrap_or(p))).collect::<Vec<_>>().join(", "); w.ask_claude(format!("I want to delete {list}. Other files still use it: update or remove those uses so nothing breaks, then delete it."), window, cx); }))))
+                        .child(btn("fd-yes", "Move to Trash", true, t.red).on_click(cx.listener(move |w, _, _, cx| { w.files.ask = None; w.files_delete(p2.clone(), true, cx); })))))
+                    .into_any_element());
+            }
+            None => {}
+        }
+        if let Some((paths, input, dirs)) = self.files.mover.clone() {
+            let q = input.read(cx).value().to_lowercase();
+            let list: Vec<String> = dirs.iter().filter(|d| q.is_empty() || rel(d).to_lowercase().contains(&q)).take(200).cloned().collect();
+            v.push(scrim().child(card(520., false).child(div().font_weight(FontWeight::SEMIBOLD).text_size(px(15.)).child(format!("Move {} item{} to…", paths.len(), if paths.len() == 1 { "" } else { "s" })))
+                .child(Input::new(&input).small())
+                .child(div().id("fmv-list").max_h(px(320.)).overflow_y_scroll().flex().flex_col().children(list.into_iter().enumerate().map(|(i, d)| { let (p, d2) = (paths.clone(), d.clone());
+                    div().id(SharedString::from(format!("fmv-{i}"))).relative().child(probe(format!("fmv-{i}"))).cursor_pointer().px(px(8.)).min_h(px(28.)).flex().items_center().gap(px(8.)).rounded(px(6.)).text_size(px(13.)).hover(|s| s.bg(t.hover)).child(icon("folder", 13., t.mu)).child(div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(rel(&d)))
+                        .on_click(cx.listener(move |w, _, _, cx| { w.files.mover = None; w.files_drag_move(p.clone(), &d2, cx); })) })))
+                .child(div().flex().justify_end().child(btn("fmv-cancel", "Cancel", false, t.chip).on_click(cx.listener(|w, _, _, cx| { w.files.mover = None; cx.notify(); })))))
+                .into_any_element());
+        }
+        if let Some((dir, input)) = self.files.ai_new.clone() {
+            let d2 = dir.clone();
+            v.push(scrim().child(card(540., false).child(div().flex().items_center().gap(px(8.)).child(icon("spark", 14., t.clay)).child(div().font_weight(FontWeight::SEMIBOLD).text_size(px(15.)).child(format!("New file in {} with Claude", rel(&dir)))))
+                .child(div().on_key_down(cx.listener(move |w, e: &gpui_kit::KeyDownEvent, window, cx| { if e.keystroke.key == "enter" { let what = w.files.ai_new.as_ref().map(|x| x.1.read(cx).value().to_string()).unwrap_or_default(); if what.trim().is_empty() { return } w.files.ai_new = None; let r = w.root(); let where_ = d2.strip_prefix(&format!("{r}/")).map(|s| format!("`{s}/`")).unwrap_or("the project's root".into()); w.ask_claude(format!("Create a new file in {where_}: {what}. Pick a fitting name, follow this project's existing style and conventions (look at nearby files first), and wire it in where needed."), window, cx); } else if e.keystroke.key == "escape" { w.files.ai_new = None; cx.notify(); } })).child(Input::new(&input)))
+                .child(div().flex().justify_end().child(btn("fai-cancel", "Cancel", false, t.chip).on_click(cx.listener(|w, _, _, cx| { w.files.ai_new = None; cx.notify(); })))))
+                .into_any_element());
+        }
+        v
+    }
+    /// Under the tree: a copy running, or "update references with Claude" after a rename / move of code.
+    pub fn files_footer(&self, t: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if let Some((what, f)) = self.files.busy.clone() {
+            return Some(div().flex_none().px(px(12.)).py(px(8.)).border_t_1().border_color(t.bd).flex().flex_col().gap(px(5.)).text_size(px(12.)).text_color(t.mu)
+                .child(div().flex().items_center().gap(px(6.)).child(spin(11., t.clay)).child(format!("{what}… {}%", (f * 100.) as u32)))
+                .child(div().h(px(4.)).rounded(px(2.)).bg(t.bd).child(div().h_full().w(gpui_kit::relative(f.clamp(0.02, 1.))).rounded(px(2.)).bg(t.clay))).into_any_element())
+        }
+        let (from, to) = self.files.refs.clone()?;
+        let (f2, t2) = (from.clone(), to.clone());
+        Some(div().flex_none().px(px(10.)).py(px(8.)).border_t_1().border_color(t.bd).flex().items_center().gap(px(6.)).text_size(px(12.))
+            .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().text_color(t.mu).child(format!("{} → {}", xfer::base(&from), xfer::base(&to))))
+            .child(div().id("fr-claude").relative().child(probe("fr-claude")).flex_none().cursor_pointer().h(px(24.)).px(px(8.)).flex().items_center().gap(px(5.)).rounded(px(6.)).bg(t.clay).text_color(t.on_clay).font_weight(FontWeight::SEMIBOLD).child(icon("spark", 11., t.on_clay)).child("Update references")
+                .tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Ask Claude to update every import and reference to the new name or place").build(window, cx))
+                .on_click(cx.listener(move |w, _, window, cx| { w.files.refs = None; let r = w.root(); let rel = |p: &str| p.strip_prefix(&format!("{r}/")).unwrap_or(p).to_string(); w.ask_claude(format!("I renamed / moved `{}` to `{}`. Find and update every import, path and reference to it in this project (code, configs, docs), then check it still builds.", rel(&f2), rel(&t2)), window, cx); })))
+            .child(div().id("fr-x").relative().child(probe("fr-x")).flex_none().cursor_pointer().child(icon("x", 11., t.fa)).on_click(cx.listener(|w, _, _, cx| { w.files.refs = None; cx.notify(); })))
+            .into_any_element())
+    }
+}
+
+impl Workspace {
+    /// The tree's rows, with the row for a name being typed for a new file / folder.
+    pub fn files_rows(&self) -> Vec<crate::ui::tree::RowInfo> {
+        let Some(p) = self.project() else { return vec![] };
+        let mut rows = crate::ui::tree::rows(&self.tree, &p.root, &p.expanded);
+        if let Some(Edit::New { parent: pd, dir, .. }) = &self.files.edit {
+            let (at, depth) = match rows.iter().position(|r| &r.path == pd) { Some(i) => (i + 1, rows[i].depth + 1), None => (0, 0) };
+            rows.insert(at.min(rows.len()), crate::ui::tree::RowInfo { path: NEW_ROW.into(), is_dir: *dir, name: String::new(), depth, open: false });
+        }
+        rows
+    }
+    /// One row: selection, clicks (⌘ / ⇧), right click, dragging to move, drops, the name box when typing a name.
+    pub fn files_row(&mut self, t: &Theme, r: &crate::ui::tree::RowInfo, active: bool, git: &std::collections::HashMap<String, String>, touched: bool, cx: &mut Context<Self>) -> AnyElement {
+        let editing = match &self.files.edit { Some(Edit::New { input, .. }) if r.path == NEW_ROW => Some(input.clone()), Some(Edit::Rename { path, input }) if *path == r.path => Some(input.clone()), _ => None };
+        if let Some(input) = editing {
+            let ic = if r.is_dir { icon("folder", 16., t.mu).into_any_element() } else { crate::ui::tree::file_badge(if r.path == NEW_ROW { "new.txt" } else { &r.path }, 22.) };
+            return div().id(SharedString::from(format!("t:edit:{}", r.path))).h(px(30.)).w_full().flex().items_center().gap(px(7.)).pr(px(16.)).pl(px(16. + r.depth as f32 * 16. + 20.))
+                .child(ic)
+                .child(div().flex_1().on_key_down(cx.listener(|w, e: &gpui_kit::KeyDownEvent, window, cx| { if e.keystroke.key == "enter" { cx.stop_propagation(); w.files_commit(window, cx); } else if e.keystroke.key == "escape" { cx.stop_propagation(); w.files.edit = None; let f = w.tree_focus.clone(); window.focus(&f, cx); cx.notify(); } })).child(Input::new(&input).xsmall()))
+                .into_any_element()
+        }
+        let sel = self.files.sel.contains(&r.path);
+        let (path, is_dir) = (r.path.clone(), r.is_dir);
+        let (p1, p2, p3) = (path.clone(), path.clone(), path.clone());
+        // where things dropped on this row go: the folder, or the file's folder
+        let target = if is_dir { path.clone() } else { parent(&path) };
+        let (t1, t2) = (target.clone(), target.clone());
+        let dragging: Vec<String> = if sel { self.files.sel.clone() } else { vec![path.clone()] };
+        let tt = *t;
+        // a full-width row (its highlight too), inset from the panel's edges
+        let row = crate::ui::tree::row(t, r, active, sel, git, touched)
+            .on_click(cx.listener(move |w, e: &gpui_kit::ClickEvent, window, cx| { let m = e.modifiers(); w.files_click(&p1, is_dir, m.platform, m.shift, window, cx); }))
+            .on_mouse_down(gpui_kit::MouseButton::Right, cx.listener(move |w, e: &gpui_kit::MouseDownEvent, _, cx| { cx.stop_propagation(); if !w.files.sel.contains(&p2) { w.files.sel = vec![p2.clone()]; } w.files.menu = Some((w.files.sel.clone(), e.position)); cx.notify(); }))
+            .on_drag(crate::ui::chat::TabDrag { kind: "tree", id: dragging.join("\n"), title: if dragging.len() == 1 { xfer::base(&p3) } else { format!("{} items", dragging.len()) } }, move |d, _, _, cx| cx.new(|_| crate::ui::chat::DragGhost { title: d.title.clone(), t: tt }))
+            .drag_over::<crate::ui::chat::TabDrag>(move |st, d, _, _| if d.kind == "tree" && is_dir { st.bg(tt.blue.opacity(0.18)) } else { st })
+            .drag_over::<gpui_kit::ExternalPaths>(move |st, _, _, _| if is_dir { st.bg(tt.blue.opacity(0.18)) } else { st })
+            .on_drop(cx.listener(move |w, d: &crate::ui::chat::TabDrag, _, cx| { if d.kind == "tree" { cx.stop_propagation(); w.files_drag_move(d.id.split('\n').map(str::to_string).collect(), &t1, cx); } }))
+            .on_drop(cx.listener(move |w, p: &gpui_kit::ExternalPaths, _, cx| { cx.stop_propagation(); let v: Vec<String> = p.paths().iter().map(|x| x.to_string_lossy().to_string()).collect(); w.files_drop(v, &t2, cx); }));
+        div().w_full().px(px(6.)).child(row).into_any_element()
+    }
+}

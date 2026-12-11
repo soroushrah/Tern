@@ -6,19 +6,19 @@ pub struct Action { pub id: &'static str, pub title: &'static str, pub keys: Vec
 pub const DEFAULTS: &[(&str, &str, &[&str])] = &[
     ("SearchEverywhere", "Search Everywhere", &["shift shift"]), ("GotoFile", "Go to File", &["meta+shift+o"]), ("GotoClass", "Go to Class", &["meta+o"]), ("GotoSymbol", "Go to Symbol", &["meta+alt+o"]),
     ("RecentFiles", "Recent Files", &["meta+e"]), ("GotoAction", "Find Action", &["meta+shift+a"]), ("FindInPath", "Find in Files", &["ctrl+shift+f"]), ("Find", "Find in File", &["meta+f"]),
-    ("Replace", "Replace in File", &["meta+r"]), ("GotoLine", "Go to Line", &["meta+l"]), ("CommentByLineComment", "Comment Line", &["meta+/"]), ("EditorDuplicate", "Duplicate Line", &["meta+d"]),
-    ("EditorDeleteLine", "Delete Line", &["meta+backspace"]), ("EditorSelectWord", "Extend Selection", &["alt+up"]), ("EditorUnSelectWord", "Shrink Selection", &["alt+down"]),
+    ("Replace", "Replace in File", &["meta+r"]), ("GotoLine", "Go to Line", &["meta+l"]), ("CommentByLineComment", "Comment Line", &["meta+/"]), ("EditorDuplicate", "Duplicate Line (in the file tree: the files)", &["meta+d"]),
+    ("EditorDeleteLine", "Delete Line (in the file tree: files to the Trash)", &["meta+backspace"]), ("EditorSelectWord", "Extend Selection", &["alt+up"]), ("EditorUnSelectWord", "Shrink Selection", &["alt+down"]),
     ("SelectNextOccurrence", "Select Next Occurrence", &["ctrl+g"]), ("MoveLineUp", "Move Line Up", &["alt+shift+up"]), ("MoveLineDown", "Move Line Down", &["alt+shift+down"]),
     ("MoveStatementUp", "Move Statement Up", &["meta+shift+up"]), ("MoveStatementDown", "Move Statement Down", &["meta+shift+down"]), ("EditorJoinLines", "Join Lines", &["ctrl+shift+j"]),
     ("CollapseRegion", "Fold", &["meta+-"]), ("ExpandRegion", "Unfold", &["meta+="]), ("SaveAll", "Save", &["meta+s"]), ("CloseContent", "Close Tab", &["meta+w"]),
     ("PreviousTab", "Previous Tab", &["meta+shift+["]), ("NextTab", "Next Tab", &["meta+shift+]"]), ("Back", "Back", &["meta+alt+left"]), ("Forward", "Forward", &["meta+alt+right"]),
-    ("GotoDeclaration", "Go to Declaration", &["meta+b"]), ("GotoImplementation", "Go to Implementation", &["meta+alt+b"]), ("FindUsages", "Find Usages", &["alt+f7"]), ("RenameElement", "Rename", &["shift+f6"]),
+    ("GotoDeclaration", "Go to Declaration", &["meta+b"]), ("GotoImplementation", "Go to Implementation", &["meta+alt+b"]), ("FindUsages", "Find Usages", &["alt+f7"]), ("RenameElement", "Rename (symbol, or a file in the tree)", &["shift+f6"]),
     ("ParameterInfo", "Parameter Info", &["meta+p"]), ("CodeCompletion", "Basic Completion", &["ctrl+space"]), ("ReformatCode", "Reformat Code", &["meta+alt+l"]), ("GotoNextError", "Next Error", &["f2"]),
     ("GotoPreviousError", "Previous Error", &["shift+f2"]), ("ActivateProjectToolWindow", "Toggle Project Panel", &["meta+1"]), ("ActivateTerminalToolWindow", "Toggle Terminal", &["alt+f12"]),
     ("Tern.SendToClaude", "Send Selection to Claude", &["meta+alt+k"]), ("Tern.AgentMode", "Agent Mode: hide the file tree, give Claude the room", &["meta+alt+a"]),
     ("Tern.NewWorktreeSession", "New Claude Session in a Git Worktree", &["meta+alt+w"]), ("Tern.Run", "Run Tasks (scripts, Capacitor, builds)…", &["ctrl+r"]),
     ("Tern.ToggleClaude", "Toggle Claude Panel", &["meta+`", "meta+2"]), ("Tern.NewSession", "New Claude Session", &["meta+alt+n"]), ("Tern.SwitchProject", "Switch Project", &["meta+alt+p"]),
-    ("Tern.ReviewChanges", "Review Changes", &["meta+alt+d"]), ("Tern.OpenFolder", "Open Folder…", &["meta+shift+o"]), ("ShowSettings", "Settings", &["meta+,"]), ("Tern.ToggleTheme", "Toggle Light/Dark Theme", &[]),
+    ("Tern.ReviewChanges", "Review Changes", &["meta+alt+d"]), ("Tern.OpenFolder", "Open Folder…", &[]), ("ShowSettings", "Settings", &["meta+,"]), ("Tern.ToggleTheme", "Toggle Light/Dark Theme", &[]),
 ];
 
 const MOD_ORDER: [&str; 4] = ["ctrl", "meta", "alt", "shift"];

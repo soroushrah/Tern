@@ -68,6 +68,8 @@ pub struct Workspace {
     pub db: crate::ui::db::DbState,
     /// the red X was clicked: "Quit Tern?" is asked
     pub quit_ask: bool,
+    /// the file tree's selection, copy / paste, names being typed, questions
+    pub files: crate::ui::files::FilesState,
     /// the Docker view and the web panel
     pub docker: crate::ui::docker::DockerState,
     pub web: crate::ui::webpanel::WebState,
@@ -233,7 +235,7 @@ impl Workspace {
         let mut w = Workspace { saved, show_claude, show_term: false, center: Center::Editor, toast: None, tree: TreeState::default(), editors: Editors::default(),
             engines: std::sync::Arc::new(crate::core::engine::Engines::default()), tx, chat: Default::default(), panes_ui: Default::default(), mode_gen: Default::default(), window_active: true,
             slash_cache: Default::default(), review: None, review_ui: None, review_nonce: 0, confirm_bypass: false, confirm_bypass_for: None, cli_surfaces: Default::default(), focus_later: None,
-            terms: vec![], active_term: None, term_last: Default::default(), term_max: false, term_auto_full: false, term_rename: None, term_rename_sub: None, term_tx, reload_pending: false, remote: Default::default(), db: Default::default(), quit_ask: false, docker: Default::default(), web: Default::default(), overlay: None, retheme: false, last_shift: 0, resizing: None, lsp: Default::default(), lsp_tx, lsp_status: Default::default(), lsp_diag: Default::default(), keymap: vec![], keymap_source: String::new(), key_rec: None, sel_stack: Default::default(), rename_at: None, param_info: None, nav: vec![], nav_idx: 0, tree_focus: cx.focus_handle(), mem_used_pct: 0, mem_polling: false, ask_pop: None, ask_seen: None, term_just_selected: None, upd: Default::default(), choice: None, popup: None, run_info: Default::default() };
+            terms: vec![], active_term: None, term_last: Default::default(), term_max: false, term_auto_full: false, term_rename: None, term_rename_sub: None, term_tx, reload_pending: false, remote: Default::default(), db: Default::default(), quit_ask: false, files: Default::default(), docker: Default::default(), web: Default::default(), overlay: None, retheme: false, last_shift: 0, resizing: None, lsp: Default::default(), lsp_tx, lsp_status: Default::default(), lsp_diag: Default::default(), keymap: vec![], keymap_source: String::new(), key_rec: None, sel_stack: Default::default(), rename_at: None, param_info: None, nav: vec![], nav_idx: 0, tree_focus: cx.focus_handle(), mem_used_pct: 0, mem_polling: false, ask_pop: None, ask_seen: None, term_just_selected: None, upd: Default::default(), choice: None, popup: None, run_info: Default::default() };
         // database connections: this Mac's store
         w.db_refresh_store();
         let (km, src) = crate::core::keymap::load(); w.keymap = km; w.keymap_source = src;
@@ -504,7 +506,7 @@ impl Workspace {
         let ls = p.zip(li.as_ref()).and_then(|(p, li)| self.lsp_status.get(&format!("{}::{}", p.root, li.group)).cloned());
         let lkey = p.zip(li.as_ref()).map(|(p, li)| format!("{}::{}", p.root, li.lang));
         let (line, col) = active.as_ref().and_then(|a| self.editors.docs.get(a)).map(|d| { let st = d.state.read(cx); let pos = st.cursor_position(); (pos.line + 1, pos.character + 1) }).unwrap_or((1, 1));
-        let lang = active.as_deref().map(|a| match crate::core::fsx::kind_of(a) { "php" => "PHP", "blade" => "Blade", "ts" | "tsx" => "TypeScript", "js" => "JavaScript", "py" => "Python", "rs" => "Rust", "json" => "JSON", "md" => "Markdown", "yml" => "YAML", "sql" => "SQL", "css" => "CSS", "html" => "HTML", "toml" => "TOML", "sh" => "Shell", "env" => "Env", "xml" => "XML", "vue" => "Vue", "lock" => "Lock", _ => "Text" });
+        let lang = active.as_deref().map(|a| match crate::core::fsx::kind_of(a) { "php" => "PHP", "blade" => "Blade", "ts" | "tsx" => "TypeScript", "js" => "JavaScript", "py" => "Python", "rs" => "Rust", "json" => "JSON", "md" => "Markdown", "yml" => "YAML", "sql" => "SQL", "css" => "CSS", "html" => "HTML", "toml" => "TOML", "sh" => "Shell", "env" => "Env", "xml" => "XML", "vue" => "Vue", "lock" => "Lock", "java" => "Java", "kt" => "Kotlin", "props" => "Properties", _ => "Text" });
         let awake = self.awake_on();
         div().h(px(30.)).flex_none().flex().items_center().gap(px(18.)).px(px(16.)).text_size(px(13.)).font_weight(FontWeight::MEDIUM).text_color(t.mu)
             // kept awake: a click lets it sleep again (unless remote access keeps it awake)
@@ -541,21 +543,24 @@ impl Workspace {
     }
 
     fn tree_panel(&self, t: &Theme, p: &Project, cx: &mut Context<Self>) -> AnyElement {
-        let rows = tree::rows(&self.tree, &p.root, &p.expanded);
+        let rows = self.files_rows();
         let header = div().h(px(44.)).flex_none().flex().items_center().gap(px(8.)).px(px(14.)).border_b_1().border_color(t.bd).font_weight(FontWeight::SEMIBOLD)
-            .child(div().size(px(8.)).rounded(px(4.)).bg(hex(&p.color))).child(p.name.clone()).child(div().flex_1())
+            .child(div().size(px(8.)).rounded(px(4.)).bg(hex(&p.color))).child(div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(p.name.clone())).child(div().flex_1())
             .when_some(p.branch.clone(), |d, b| d.child(div().flex().items_center().gap(px(5.)).text_size(px(13.)).font_weight(FontWeight::MEDIUM).text_color(t.mu).child(icon("branch", 12., t.mu)).child(b)));
-        let active = p.active.clone(); let git = p.git.clone(); let touched = p.touched.clone(); let tt = *t; let seld = p.sel_dir.clone();
+        let active = p.active.clone(); let git = p.git.clone(); let touched = p.touched.clone(); let tt = *t;
         let body = gpui_kit::uniform_list("tree", rows.len(), cx.processor(move |w: &mut Workspace, range: std::ops::Range<usize>, _window, cx| {
-            let rows = { let p = w.project().cloned(); p.map(|p| tree::rows(&w.tree, &p.root, &p.expanded)).unwrap_or_default() };
-            range.filter_map(|i| rows.get(i).map(|r| {
-                let path = r.path.clone(); let is_dir = r.is_dir;
-                tree::row(&tt, r, active.as_deref() == Some(r.path.as_str()), seld.as_deref() == Some(r.path.as_str()), &git, touched.contains(&r.path))
-                    .on_click(cx.listener(move |w, _, window, cx| { let f = w.tree_focus.clone(); window.focus(&f, cx); if let Some(p) = w.project_mut() { p.sel_dir = is_dir.then(|| path.clone()); } if is_dir { w.toggle_dir(&path); cx.notify(); } else { w.open_file(&path, window, cx); } }))
-            })).collect::<Vec<_>>()
+            let rows = w.files_rows();
+            range.filter_map(|i| rows.get(i).map(|r| w.files_row(&tt, r, active.as_deref() == Some(r.path.as_str()), &git, touched.contains(&r.path), cx))).collect::<Vec<_>>()
         })).track_scroll(&self.tree.scroll).flex_1().py(px(8.));
-        let body = div().id("treebody").track_focus(&self.tree_focus).flex_1().min_h_0().flex().flex_col().child(body);
-        island(t).w(px(self.saved.layout.tree)).flex_none().child(header).child(body).into_any_element()
+        let root = p.root.clone(); let root2 = p.root.clone();
+        let body = div().id("treebody").key_context("FileTree").relative().child(probe("treebody")).track_focus(&self.tree_focus).flex_1().min_h_0().flex().flex_col().child(body)
+            .on_key_down(cx.listener(|w, e: &gpui_kit::KeyDownEvent, window, cx| { if w.files_key(e, window, cx) { cx.stop_propagation(); } }))
+            // right click on empty space: new file / folder / paste in the project
+            .on_mouse_down(gpui_kit::MouseButton::Right, cx.listener(|w, e: &gpui_kit::MouseDownEvent, _, cx| { w.files.menu = Some((vec![], e.position)); cx.notify(); }))
+            // dropped on empty space: into the project's root
+            .on_drop(cx.listener(move |w, p: &gpui_kit::ExternalPaths, _, cx| { cx.stop_propagation(); let v: Vec<String> = p.paths().iter().map(|x| x.to_string_lossy().to_string()).collect(); w.files_drop(v, &root, cx); }))
+            .on_drop(cx.listener(move |w, d: &crate::ui::chat::TabDrag, _, cx| { if d.kind == "tree" { cx.stop_propagation(); w.files_drag_move(d.id.split('\n').map(str::to_string).collect(), &root2, cx); } }));
+        island(t).w(px(self.saved.layout.tree)).flex_none().child(header).child(body).children(self.files_footer(t, cx)).into_any_element()
     }
 
     fn editor_area(&self, t: &Theme, p: &Project, cx: &mut Context<Self>) -> AnyElement {
@@ -606,7 +611,7 @@ impl Workspace {
         match which { "tree" => l.tree = (size + d).clamp(160., 520.), "db" => l.db = (size + d).clamp(200., 640.), "claude" => l.claude = (size - d).clamp(300., 720.), "term" => l.term = (size - d).clamp(100., 600.), _ => l.claude_h = (size - d).clamp(160., 700.) }
         cx.notify();
     }
-    fn pick_folder(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn pick_folder(&mut self, cx: &mut Context<Self>) {
         let rx = cx.prompt_for_paths(gpui_kit::PathPromptOptions { files: false, directories: true, multiple: false, prompt: Some("Open".into()) });
         cx.spawn(async move |w, cx| {
             if let Ok(Ok(Some(paths))) = rx.await { if let Some(p) = paths.first() { let root = p.to_string_lossy().to_string(); let _ = w.update(cx, |w, cx| { add_project(&mut w.saved, &root); w.refresh_project(); w.persist(); cx.notify(); }); } }
@@ -771,8 +776,9 @@ impl Render for Workspace {
             .on_mouse_move(cx.listener(|w, e: &gpui_kit::MouseMoveEvent, _, cx| { if w.resizing.is_some() { if e.pressed_button == Some(gpui_kit::MouseButton::Left) { w.drag_resize(e.position, cx); } else { w.resizing = None; w.persist(); cx.notify(); } } }))
             .on_mouse_up(gpui_kit::MouseButton::Left, cx.listener(|w, e: &gpui_kit::MouseUpEvent, window, cx| { if w.resizing.take().is_some() { w.persist(); cx.notify(); return } let pos = e.position; cx.defer_in(window, move |w, window, cx| w.selection_popup(pos, window, cx)); }))
             // a click anywhere on Tern takes the keyboard back from a web page
+            .capture_key_down(cx.listener(|w, e: &gpui_kit::KeyDownEvent, window, cx| { if w.web_key(e, window, cx) { cx.stop_propagation(); } }))
             .capture_any_mouse_down(cx.listener(|w, _, _, _| w.web_take_keyboard()))
-            .on_mouse_down(gpui_kit::MouseButton::Left, cx.listener(|w, _, _, cx| { if w.ask_pop.take().is_some() | w.chat.sess_menu.take().is_some() | std::mem::take(&mut w.remote.menu) | w.db.picker.take().is_some() | w.db.menu.take().is_some() { cx.notify(); } }))
+            .on_mouse_down(gpui_kit::MouseButton::Left, cx.listener(|w, _, _, cx| { if w.ask_pop.take().is_some() | w.chat.sess_menu.take().is_some() | std::mem::take(&mut w.remote.menu) | w.db.picker.take().is_some() | w.db.menu.take().is_some() | w.files.menu.take().is_some() { cx.notify(); } }))
             .on_mouse_down(gpui_kit::MouseButton::Right, cx.listener(|w, _, _, cx| { if w.chat.sess_menu.take().is_some() { cx.notify(); } }))
             .on_scroll_wheel(cx.listener(|w, _, _, cx| { if w.ask_pop.take().is_some() { cx.notify(); } })).on_action(cx.listener(|w, _: &Save, _, cx| w.save_active(cx))).text_color(t.tx).font_family(SANS).text_size(px(14.))
             .on_drop(cx.listener(|w, p: &gpui_kit::ExternalPaths, _, cx| { let v: Vec<_> = p.paths().to_vec(); w.drop_paths(&v, cx); }))
@@ -784,6 +790,16 @@ impl Render for Workspace {
             .on_action(cx.listener(|w, _: &crate::ui::overlays::Commit, window, cx| w.open_overlay("commit", window, cx)))
             .on_action(cx.listener(|w, _: &crate::ui::overlays::NewSession, _, cx| { w.new_session(cx); }))
             .on_action(cx.listener(|w, a: &crate::ui::actions::RunAction, window, cx| w.run_keymap_action(&a.id.clone(), window, cx)))
+            // the browser commands (menu bar and keys)
+            .on_action(cx.listener(|w, _: &crate::ui::webpanel::NewTab, window, cx| w.web_menu(&crate::ui::webpanel::WebCmd::NewTab, window, cx)))
+            .on_action(cx.listener(|w, _: &crate::ui::webpanel::OpenLocation, window, cx| w.web_menu(&crate::ui::webpanel::WebCmd::OpenLocation, window, cx)))
+            .on_action(cx.listener(|w, _: &crate::ui::webpanel::ReloadPage, window, cx| w.web_menu(&crate::ui::webpanel::WebCmd::Reload, window, cx)))
+            .on_action(cx.listener(|w, _: &crate::ui::webpanel::Back, window, cx| w.web_menu(&crate::ui::webpanel::WebCmd::Back, window, cx)))
+            .on_action(cx.listener(|w, _: &crate::ui::webpanel::Forward, window, cx| w.web_menu(&crate::ui::webpanel::WebCmd::Forward, window, cx)))
+            .on_action(cx.listener(|w, _: &crate::ui::webpanel::AddBookmark, window, cx| w.web_menu(&crate::ui::webpanel::WebCmd::Bookmark, window, cx)))
+            // Undo / Redo that no text box took: the web page's (when it has the keyboard)
+            .on_action(cx.listener(|w, _: &gpui_component::input::Undo, _, _| { if w.center == Center::Web { w.web_page_edit(false); } }))
+            .on_action(cx.listener(|w, _: &gpui_component::input::Redo, _, _| { if w.center == Center::Web { w.web_page_edit(true); } }))
             .key_context("Workspace")
             .on_mouse_down(gpui_kit::MouseButton::Left, cx.listener(|w, _, _, cx| { if w.param_info.take().is_some() { cx.notify(); } }))
             .on_action(cx.listener(|w, _: &crate::ui::overlays::ToggleTree, _, cx| { w.saved.show_tree = !w.saved.show_tree; w.persist(); cx.notify(); }))
@@ -810,6 +826,8 @@ impl Render for Workspace {
             .children(self.remote_menu(&t, cx))
             .children(self.db_overlays(&t, cx))
             .children(self.docker_overlays(&t, cx))
+            .children(self.files_overlays(&t, cx))
+            .children(self.web_overlays(&t, cx))
             .children(self.quit_card(&t, cx))
     }
 }

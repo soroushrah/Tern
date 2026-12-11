@@ -324,7 +324,6 @@ impl Workspace {
                     .child(row(&format!("Android SDK path · {n}"), if remote_root { "A path on the other Mac. Empty = found there automatically" } else { "Only this project. Empty = use the setting above" }, div().w(px(300.)).max_w_full().child(Input::new(&ps).small()).into_any_element()))))
                 .when(sec == "editor", |d| d.child(row("Reformat on save", "(Pint, Prettier, ruff/black, rustfmt when found in the project)", seg!("fos", onoff, st.format_on_save, |w: &mut Workspace, v: bool| w.saved.settings.format_on_save = v).into_any_element())))
                 .when(sec == "general", |d| d.child(row("Interface size", "scales the whole IDE", seg!("zoom", [(0.95f32, "Small"), (1.1, "Comfortable"), (1.25, "Large"), (1.4, "Extra large")], st.ui_zoom, |w: &mut Workspace, v: f32| { w.saved.settings.ui_zoom = v; w.retheme = true; }).into_any_element())))
-                .when(sec == "general", |d| d.child(row("Code size", "editor and terminal", seg!("codesz", [(12.0f32, "12"), (13., "13"), (14., "14"), (15., "15"), (16., "16"), (18., "18")], st.font_size, |w: &mut Workspace, v: f32| w.saved.settings.font_size = v).into_any_element())))
                 .when(sec == "general", |d| d.child(row("Chat text size", "", seg!("cs", [(13.0f32, "13"), (14., "14"), (15., "15"), (16., "16"), (18., "18")], st.chat_size, |w: &mut Workspace, v: f32| { w.saved.settings.chat_size = v; for u in w.panes_ui.values_mut() { u.ui_ver += 1; } }).into_any_element())))
                 .when(sec == "updates", |d| d.child(row(&format!("Tern {}", crate::core::update::current()), "New versions are checked at launch and every 4 hours; a card offers them, and Tern waits for Claude before restarting",
                     div().id("check-updates").cursor_pointer().relative().child(probe("check-updates")).h(px(28.)).px(px(12.)).flex().items_center().rounded(px(8.)).bg(t.chip).text_size(px(13.)).text_color(t.tx).hover(|s| s.bg(t.hover))
@@ -344,7 +343,7 @@ impl Workspace {
                 .when(sec == "claude", |d| d.child(row("Default permission mode for new sessions", "", seg!("mode", [("manual".to_string(), "Ask"), ("acceptEdits".to_string(), "Auto-edit"), ("auto".to_string(), "Auto"), ("plan".to_string(), "Plan")], st.claude_mode.clone(), |w: &mut Workspace, v: String| w.saved.settings.claude_mode = v).into_any_element())))
                 .when(sec == "claude", |d| d.child(row("Model", "for new sessions", seg!("model", [("".to_string(), "Default"), ("opus".to_string(), "Opus"), ("sonnet".to_string(), "Sonnet"), ("haiku".to_string(), "Haiku")], st.model.clone(), |w: &mut Workspace, v: String| w.saved.settings.model = v).into_any_element())))
                 .when(sec == "claude", |d| d.child(row("Effort", "how hard Claude thinks", seg!("effort", [("".to_string(), "Default"), ("low".to_string(), "Low"), ("medium".to_string(), "Medium"), ("high".to_string(), "High"), ("max".to_string(), "Max")], st.effort.clone(), |w: &mut Workspace, v: String| w.saved.settings.effort = v).into_any_element())))
-                .when(sec == "claude", |d| d.child(row("Keep Claude warm", "minutes an idle session keeps its process (RAM); it resumes instantly after", seg!("warm", [(2u64, "2"), (5, "5"), (10, "10"), (30, "30")], st.keep_warm_min, |w: &mut Workspace, v: u64| w.saved.settings.keep_warm_min = v).into_any_element())))
+                .when(sec == "claude", |d| d.child(row("Keep Claude warm", "minutes Tern's small helper Claude processes (titles, prompt improving) stay ready after use; your chat sessions keep running so their background work never stops", seg!("warm", [(2u64, "2"), (5, "5"), (10, "10"), (30, "30")], st.keep_warm_min, |w: &mut Workspace, v: u64| w.saved.settings.keep_warm_min = v).into_any_element())))
                 .when(sec == "claude", |d| d.child(row("Show thinking live", "expand Claude's reasoning while it streams", seg!("think", onoff, st.show_thinking, |w: &mut Workspace, v: bool| w.saved.settings.show_thinking = v).into_any_element())))
                 .when(sec == "claude", |d| d.child(row("Suggest next prompts", "grey text in the box after each reply; → or Tab uses it (one small extra model call per reply)", seg!("sug", onoff, st.suggest_prompts, |w: &mut Workspace, v: bool| w.saved.settings.suggest_prompts = v).into_any_element())))
                 .when(sec == "claude", |d| d.child(row("Vim keys in the message box", "", seg!("vim", onoff, st.vim_input, |w: &mut Workspace, v: bool| w.saved.settings.vim_input = v).into_any_element())))
@@ -370,7 +369,7 @@ impl Workspace {
 }
 
 impl Workspace {
-    fn load_run_info(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn load_run_info(&mut self, cx: &mut Context<Self>) {
         let Some(p) = self.project().cloned() else { return };
         let jh = p.java_home.clone().filter(|x| !x.is_empty()).unwrap_or(self.saved.settings.java_home.clone()); let ah = p.android_home.clone().filter(|x| !x.is_empty()).unwrap_or(self.saved.settings.android_home.clone());
         let root = p.root.clone();
@@ -382,7 +381,7 @@ impl Workspace {
             let _ = w.update(cx, |w, cx| { w.run_info.insert(root, data); cx.notify(); });
         }).detach();
     }
-    fn run_tasks(&self) -> Vec<crate::core::tasks::RunTask> {
+    pub(crate) fn run_tasks(&self) -> Vec<crate::core::tasks::RunTask> {
         let Some(p) = self.project() else { return vec![] }; let Some((info, tc)) = self.run_info.get(&p.root) else { return vec![] };
         let low = crate::core::tasks::low_ram_for(&self.saved.settings.build_mode, tc.mem_gb);
         let mut ts = crate::core::tasks::build_tasks(info, low, p.web_build.clone());

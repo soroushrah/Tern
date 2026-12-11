@@ -1,0 +1,127 @@
+//! Tern's manual, for Claude: what every part of Tern does, built into the app (native/manual/*.md). Claude reads it
+//! with the tool tern_help (an index, a topic, or a search); the shortcuts (with the user's own changes), Tern's tools
+//! for Claude and the `/` commands are written from the app itself, so they are always current.
+//!
+//! Rule: a feature that is added or changed updates its topic here in the same change (CLAUDE.md, RELEASING.md);
+//! `manual/CHECKED` names the version the whole manual was last checked against, and a release of another version fails.
+use crate::core::keymap::Action;
+
+/// (topic, title, what it covers, text)
+pub const TOPICS: &[(&str, &str, &str, &str)] = &[
+    ("overview", "Tern at a glance", "the window, the rail, projects, views, what is where", include_str!("../../manual/overview.md")),
+    ("files", "Files and the file tree", "the tree, selecting, new / rename / duplicate / move / copy / paste / Finder / Trash / undo, remote files", include_str!("../../manual/files.md")),
+    ("editor", "The editor", "tabs, editing, saving, language servers, navigation, preview of Markdown / Mermaid / HTML", include_str!("../../manual/editor.md")),
+    ("search", "Search and navigation", "Search Everywhere, files, classes, symbols, text in files, actions, recent files, switching projects", include_str!("../../manual/search.md")),
+    ("run", "Run tasks and builds", "package scripts, Capacitor Android / iOS, Gradle, Xcode, JDK / Android SDK, build order, memory", include_str!("../../manual/run.md")),
+    ("terminal", "Terminals", "terminal tabs, tasks in tabs, the dev-server address chip, fixing a failed task", include_str!("../../manual/terminal.md")),
+    ("git", "Git, review and commit", "changed files, Review, revert / stage, commit, branches, git sounds", include_str!("../../manual/git.md")),
+    ("claude", "Claude in Tern", "sessions, the message box, modes, models, permissions, plans, worktrees, artifacts, engines", include_str!("../../manual/chat.md")),
+    ("databases", "Databases", "MariaDB / MySQL / PostgreSQL / Oracle, SSH, consoles, commit, results, what Claude may do", include_str!("../../manual/databases.md")),
+    ("docker", "Docker", "containers on this Mac, the other Mac and SSH servers; logs, shells, actions; what Claude may do", include_str!("../../manual/docker.md")),
+    ("web", "Web panel", "pages in Tern, bookmarks, pages of the other Mac, console, screenshots, reload on save", include_str!("../../manual/web.md")),
+    ("remote", "Remote projects (another Mac)", "opening a folder of another Mac, letting Macs in, what runs where, files both ways", include_str!("../../manual/remote.md")),
+    ("settings", "Settings", "every section and option", include_str!("../../manual/settings.md")),
+    ("app", "The app", "updates, the tern command, Claude Code setup, keeping the Mac awake, importing, sounds, files Tern keeps", include_str!("../../manual/app.md")),
+    ("shortcuts", "Shortcuts", "every shortcut, with the user's own changes (written from the app)", ""),
+    ("commands", "/ commands", "every Claude Code / command and how Tern shows it (written from the app)", ""),
+    ("tools", "Tern's tools for Claude", "every tool Tern gives Claude, what it does, which ask first (written from the app)", ""),
+];
+/// The version the whole manual was last checked against (a release must match it).
+pub const CHECKED: &str = include_str!("../../manual/CHECKED");
+
+fn generated(topic: &str, keymap: &[Action]) -> String {
+    match topic {
+        "shortcuts" => {
+            let mut s = String::from("# Shortcuts\n\nThe user's current shortcuts (Settings → Shortcuts changes them; ⌘⇧A Find Action runs any of them by name).\nIn the file tree, Duplicate, Delete Line and Rename act on the selected files.\n\n");
+            for a in keymap { s.push_str(&format!("- {}: {} (action id {})\n", a.title, if a.keys.is_empty() { "no shortcut".to_string() } else { a.keys.iter().map(|k| crate::core::keymap::label(k)).collect::<Vec<_>>().join(" or ") }, a.id)); }
+            s.push_str("\nFixed keys: in the file tree ⌘C / ⌘X / ⌘V copy, cut and paste files (Finder too), ⌘Z puts back what went to the Trash, Enter renames, arrows move, ⇧-click selects a range and ⌘-click adds; in the chat Enter sends and ⇧Enter starts a new line; Escape closes a popup.\nIn the web view, as in Safari (also while a page has the keyboard; the menu bar has them too): ⌘T New Tab, ⌘L Open Location, ⌘W Close Tab, ⌘R Reload Page, ⌘[ Back, ⌘] Forward, ⌘D Add Bookmark, ⌘F Find in page, and ⌘A / ⌘C / ⌘V / ⌘X / ⌘Z / ⇧⌘Z in the page. In the editor and the file tree ⌘D / ⌘L / ⌘R keep their own meaning.\n");
+            s
+        }
+        "commands" => {
+            let mut s = String::from("# / commands\n\nWhat each of Claude Code's / commands does in Tern's chat: its own screen, a Tern action, Claude doing it, or Claude Code's own screen.\n\n");
+            for c in crate::core::commands::manifest().commands.iter().filter(|c| !c.hidden) {
+                let how = match c.kind { crate::core::commands::Kind::Screen => "Tern's own screen", crate::core::commands::Kind::Action => "a Tern action", crate::core::commands::Kind::Skill => "Claude does it", crate::core::commands::Kind::Cli => "Claude Code's own screen" };
+                s.push_str(&format!("- /{}{}: {} ({how})\n", c.name, if c.aliases.is_empty() { String::new() } else { format!(" (also /{})", c.aliases.join(", /")) }, c.desc));
+            }
+            s
+        }
+        "tools" => {
+            let mut s = String::from("# Tern's tools for Claude\n\nTools named mcp__tern-db__… in every Claude session Tern starts. The ones marked \"asks first\" show the user an Allow card unless they allowed it.\n\n");
+            for t in crate::core::db::mcp::tool_list() { let n = t["name"].as_str().unwrap_or(""); s.push_str(&format!("- {n}{}: {}\n", if crate::core::db::mcp::READ_TOOLS.contains(&n) { "" } else { " (asks first)" }, t["description"].as_str().unwrap_or(""))); }
+            s
+        }
+        _ => String::new(),
+    }
+}
+fn text(topic: &str, keymap: &[Action]) -> Option<String> {
+    let t = TOPICS.iter().find(|t| t.0 == topic)?;
+    Some(if t.3.is_empty() { generated(topic, keymap) } else { t.3.to_string() })
+}
+
+/// tern_help: no topic → the index; a topic → its text; a search → the sections that have every word.
+pub fn help(topic: &str, search: &str, keymap: &[Action]) -> String {
+    let (topic, search) = (topic.trim().to_lowercase(), search.trim().to_lowercase());
+    if !topic.is_empty() {
+        return text(&topic, keymap).unwrap_or_else(|| format!("No topic \"{topic}\". Topics: {}", TOPICS.iter().map(|t| t.0).collect::<Vec<_>>().join(", ")))
+    }
+    if !search.is_empty() {
+        let words: Vec<&str> = search.split_whitespace().collect();
+        let mut out = String::new();
+        for (id, title, _, _) in TOPICS {
+            let body = text(id, keymap).unwrap_or_default();
+            // sections: a heading and what follows it, up to the next heading
+            let mut secs: Vec<String> = vec![]; let mut cur = String::new();
+            for l in body.lines() { if l.starts_with('#') && !cur.trim().is_empty() { secs.push(std::mem::take(&mut cur)); } cur.push_str(l); cur.push('\n'); }
+            secs.push(cur);
+            for s in secs { let low = s.to_lowercase(); if words.iter().all(|w| low.contains(w)) { out.push_str(&format!("[{title} · tern_help topic \"{id}\"]\n{}\n", s.trim())); out.push('\n'); } }
+            if out.len() > 14_000 { out.truncate(14_000); out.push_str("\n… (more: search with more words, or read a topic)"); break }
+        }
+        return if out.is_empty() { format!("Nothing in the manual has all of \"{search}\". Topics: {}", TOPICS.iter().map(|t| t.0).collect::<Vec<_>>().join(", ")) } else { out }
+    }
+    let mut s = String::from("Tern's manual. Read a topic with tern_help {\"topic\": …} or search it with {\"search\": \"words\"}.\n\n");
+    for (id, title, about, _) in TOPICS { s.push_str(&format!("- {id}: {title} ({about})\n")); }
+    s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn all_text() -> String { TOPICS.iter().map(|t| t.3).collect::<Vec<_>>().join("\n") }
+    /// Every tool Tern gives Claude is explained in a written topic (not only in the generated list).
+    #[test]
+    fn every_tool_is_in_the_manual() {
+        let all = all_text();
+        let missing: Vec<String> = crate::core::db::mcp::tool_list().iter().map(|t| t["name"].as_str().unwrap_or("").to_string()).filter(|n| !all.contains(n.as_str())).collect();
+        assert!(missing.is_empty(), "explain these tools in native/manual/*.md: {missing:?}");
+    }
+    /// Every Settings section and every option label shown there is in the settings topic.
+    #[test]
+    fn every_settings_section_is_in_the_manual() {
+        let s = TOPICS.iter().find(|t| t.0 == "settings").unwrap().3;
+        let missing: Vec<&str> = crate::ui::overlays::SETTINGS_TABS.iter().map(|x| x.1).filter(|t| !s.contains(t)).collect();
+        assert!(missing.is_empty(), "add these Settings sections to native/manual/settings.md: {missing:?}");
+    }
+    /// Every shortcut action is named in a written topic too (what it does, not only its key).
+    #[test]
+    fn every_shortcut_is_explained() {
+        let all = all_text();
+        let missing: Vec<&str> = crate::core::keymap::DEFAULTS.iter().map(|a| a.1).filter(|t| !all.contains(t.split(" (").next().unwrap_or(t))).collect();
+        assert!(missing.is_empty(), "explain these shortcuts in native/manual/*.md: {missing:?}");
+    }
+    /// The manual was checked for this version (bump manual/CHECKED after checking every topic against the release).
+    #[test]
+    fn the_manual_was_checked_for_this_release() {
+        // scripts/release.sh and the release build set TERN_RELEASE_VERSION; otherwise it is a version at all
+        let c = CHECKED.trim();
+        assert!(c.split('.').count() == 3 && c.split('.').all(|x| x.parse::<u32>().is_ok()), "native/manual/CHECKED: a version like 0.3.2");
+        if let Ok(want) = std::env::var("TERN_RELEASE_VERSION") { assert_eq!(c, want.trim_start_matches('v'), "check every topic of native/manual against this release, then write its version in native/manual/CHECKED"); }
+    }
+    #[test]
+    fn help_has_an_index_topics_and_search() {
+        let km = crate::core::keymap::build(&Default::default());
+        assert!(help("", "", &km).contains("databases"));
+        assert!(help("shortcuts", "", &km).contains("Search Everywhere"));
+        assert!(help("", "capacitor android", &km).to_lowercase().contains("android"));
+        assert!(help("nope", "", &km).starts_with("No topic"));
+    }
+}

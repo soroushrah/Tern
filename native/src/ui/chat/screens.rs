@@ -155,7 +155,7 @@ impl Workspace {
             "agents" | "skills" | "plugins" => { let i = s.convo.info.clone().unwrap_or_default(); let l = match sc { "agents" => i.agents, "skills" => i.skills, _ => i.plugins };
                 if l.is_empty() { body.push(none(sc).into_any_element()); } for a in l { body.push(row(a, if sc == "plugins" { "enabled".into() } else { String::new() }).into_any_element()); } }
             "help" => for x in ["/resume — open an earlier conversation", "/clear — start a fresh session", "/compact — summarize to free context", "/model — model & effort", "/mcp /agents /skills /plugins — what is available", "/usage /context /cost /status — meters", "/memory — edit CLAUDE.md", "@file — attach a file by name", "Paste an image to attach it", "Esc / ⌃C — interrupt"] { body.push(small(x.into()).py(px(2.)).into_any_element()); },
-            "ide" => body.push(small("Tern is your IDE: Claude already sees the files you have open, your selection (⌘⌥K) and git changes, and edits appear in the editor with a diff. Nothing to connect.".into()).into_any_element()),
+            "ide" => body.push(small("Tern is your IDE, nothing to connect. Claude asks Tern what you have open (the file, cursor line, selected text, terminals, pages) with its tern_view tool, opens files and views, runs tasks in terminal tabs you watch, and its edits appear in the editor with a diff. ⌘⌥K sends the selection with its file and lines; @ mentions files.".into()).into_any_element()),
             "memory" => {
                 for (label, path) in [("This project", format!("{}/CLAUDE.md", self.cwd_for(&sid))), ("All projects", format!("{}/.claude/CLAUDE.md", crate::backend::extras::home()))] {
                     let (p2, s1) = (path.clone(), sid.clone());

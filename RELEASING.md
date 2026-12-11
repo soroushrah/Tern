@@ -25,6 +25,13 @@ Only tags matching `v*` start a build. Only maintainers can create them (see "Re
 
 ## Making a release
 
+**First, always:**
+- Check every new or changed feature against [REGRESSIONS.md](REGRESSIONS.md).
+- Update Claude's manual, `native/manual/*.md`, which Claude in Tern reads with `tern_help`. Every new or changed feature
+  goes in its topic: what the user sees, how to reach it, limits, remote behaviour, and what Claude can do. Then write the
+  new version in `native/manual/CHECKED`. The release script and the release build stop if `CHECKED` is not the version
+  being released.
+
 Pick one way.
 
 **On github.com**

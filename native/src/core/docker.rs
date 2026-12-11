@@ -49,7 +49,22 @@ fn ssh_target(s: &DockerServer) -> (String, Vec<(String, String)>) {
         let me = std::env::var("TERN_SSH_ASKPASS_BIN").ok().or_else(|| std::env::current_exe().ok().map(|p| p.to_string_lossy().to_string())).unwrap_or_default();
         env = vec![("SSH_ASKPASS".into(), me), ("SSH_ASKPASS_REQUIRE".into(), "force".into()), ("DISPLAY".into(), ":0".into()), (crate::core::db::tunnel::ASKPASS_ENV.into(), id)];
     }
+    // a key file: docker's ssh connection runs `ssh` from PATH, so a small `ssh` of the server's own adds `-i <key>`
+    if let Some(dir) = key_wrapper(s) { env.push(("PATH".into(), format!("{dir}:{}", path_env()))); }
     (addr, env)
+}
+/// A folder with an `ssh` that uses the server's key file (None: no key set).
+fn key_wrapper(s: &DockerServer) -> Option<String> {
+    let k = s.key.trim(); if k.is_empty() { return None }
+    let home = std::env::var("HOME").unwrap_or_default();
+    let key = if let Some(r) = k.strip_prefix("~/") { format!("{home}/{r}") } else { k.to_string() };
+    let dir = std::path::Path::new(&home).join(".tern/ssh-key").join(s.id.replace(['/', '.'], "_"));
+    std::fs::create_dir_all(&dir).ok()?;
+    let f = dir.join("ssh");
+    let script = format!("#!/bin/sh\nexec /usr/bin/ssh -i '{}' -o IdentitiesOnly=yes \"$@\"\n", key.replace('\'', "'\\''"));
+    if std::fs::read_to_string(&f).ok().as_deref() != Some(script.as_str()) { std::fs::write(&f, &script).ok()?; }
+    use std::os::unix::fs::PermissionsExt; std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o755)).ok()?;
+    Some(dir.to_string_lossy().to_string())
 }
 /// The PATH docker needs for its helpers (credential helpers, compose, ssh).
 fn path_env() -> String { format!("{}:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:{}/.orbstack/bin", std::env::var("PATH").unwrap_or_default(), std::env::var("HOME").unwrap_or_default()) }
@@ -156,8 +171,9 @@ fn run_merged(server: Option<&DockerServer>, args: &[&str], limit: Duration) -> 
     let quoted: Vec<String> = args.iter().map(|a| format!("'{}'", a.replace('\'', "'\\''"))).collect();
     let mut c = Command::new("/bin/sh");
     let mut pre = String::new();
+    c.env("PATH", path_env());
     if let Some(s) = server { let (addr, env) = ssh_target(s); pre = format!("-H '{addr}' "); for (k, v) in env { c.env(k, v); } }
-    c.env("PATH", path_env()).arg("-c").arg(format!("'{}' {pre}{} 2>&1; echo \"\n[exit $?]\"", docker_bin(), quoted.join(" "))).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    c.arg("-c").arg(format!("'{}' {pre}{} 2>&1; echo \"\n[exit $?]\"", docker_bin(), quoted.join(" "))).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
     let child = c.spawn().map_err(|e| e.to_string())?;
     let pid = child.id();
     let (tx, rx) = std::sync::mpsc::channel();
@@ -212,5 +228,22 @@ mod tests {
         let e = exec(None, DockerOp::Exec { container: "tern-pgtest".into(), command: "echo hi from $(hostname)".into() }).unwrap();
         assert!(e.as_str().unwrap().starts_with("hi from"), "{e}");
         assert!(run(None, &["inspect", "no-such-container-tern"], Duration::from_secs(10)).unwrap_err().contains("gone") || true);
+    }
+}
+#[cfg(test)]
+mod key_tests {
+    use super::*;
+    /// A server's key file is used: docker's ssh runs a small `ssh` that adds `-i <key>`.
+    #[test]
+    fn a_servers_key_file_is_used() {
+        let s = DockerServer { id: "srv-key-test".into(), name: "x".into(), host: "h".into(), user: "u".into(), port: 0, key: "~/.ssh/id_test".into() };
+        let (_, env) = ssh_target(&s);
+        let path = env.iter().find(|e| e.0 == "PATH").map(|e| e.1.clone()).expect("PATH with the wrapper");
+        let dir = path.split(':').next().unwrap();
+        let script = std::fs::read_to_string(format!("{dir}/ssh")).unwrap();
+        assert!(script.contains("-i '") && script.contains("/.ssh/id_test'") && script.contains("IdentitiesOnly=yes"), "{script}");
+        assert!(terminal_cmd(Some(&s), "ps").contains("PATH='"), "the terminal command uses it too");
+        let none = DockerServer { key: String::new(), ..s };
+        assert!(ssh_target(&none).1.iter().all(|e| e.0 != "PATH"));
     }
 }

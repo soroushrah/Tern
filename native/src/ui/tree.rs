@@ -43,7 +43,7 @@ pub fn rows(st: &TreeState, root: &str, expanded: &HashMap<String, bool>) -> Vec
 pub fn row(t: &Theme, r: &RowInfo, active: bool, sel: bool, git: &HashMap<String, String>, touched: bool) -> gpui_kit::Stateful<gpui_kit::Div> {
     let g = git.get(&r.path).cloned();
     let dirty = r.is_dir && !r.open && git.keys().any(|k| k.starts_with(&format!("{}/", r.path)));
-    div().id(SharedString::from(format!("t:{}", r.path))).h(px(28.)).flex().items_center().gap(px(7.)).pr(px(12.)).mx(px(6.)).rounded(px(8.))
+    div().id(SharedString::from(format!("t:{}", r.path))).h(px(28.)).w_full().flex().items_center().gap(px(7.)).pr(px(12.)).rounded(px(8.))
         .pl(px(10. + r.depth as f32 * 16.)).text_color(t.tree_tx).hover(|s| s.bg(t.hover))
         .when(sel && !active, |d| d.bg(t.blue.opacity(0.14)))
         .when(active, |d| d.bg(t.island2).text_color(t.tx).font_weight(FontWeight::MEDIUM))

@@ -37,15 +37,16 @@ fn s(r: &Row, i: usize) -> String { cell(r, i).unwrap_or_default() }
 pub fn q(name: &str) -> String { format!("`{}`", name.replace('`', "``")) }
 
 /// MariaDB / MySQL.
-pub struct My { pub conn: Conn, pub id: u32 }
+pub struct My { pub conn: Conn, pub id: u32, /** MariaDB (else MySQL): how a read is given a time limit */ pub maria: bool }
 
 impl My {
     pub async fn connect(host: &str, port: u16, user: &str, pass: &str, db: &str) -> Result<My, String> {
         let o = OptsBuilder::default().ip_or_hostname(host).tcp_port(port).user(Some(user)).pass(Some(pass)).db_name((!db.is_empty()).then_some(db))
             .conn_ttl(None).prefer_socket(false);
-        let conn = Conn::new(Opts::from(o)).await.map_err(|e| friendly(&e.to_string()))?;
+        let mut conn = Conn::new(Opts::from(o)).await.map_err(|e| friendly(&e.to_string()))?;
         let id = conn.id();
-        Ok(My { conn, id })
+        let v: Option<String> = conn.query_first("SELECT VERSION()").await.unwrap_or(None);
+        Ok(My { conn, id, maria: v.unwrap_or_default().to_lowercase().contains("mariadb") })
     }
     pub async fn databases(&mut self) -> Result<Vec<String>, String> {
         let r: Vec<Row> = self.conn.query("SELECT SCHEMA_NAME FROM information_schema.SCHEMATA WHERE SCHEMA_NAME NOT IN ('information_schema','performance_schema','mysql','sys') ORDER BY 1").await.map_err(|e| friendly(&e.to_string()))?;
@@ -78,7 +79,11 @@ impl My {
         // a plain SELECT without LIMIT fetches only what is shown (one more row says "there is more"), not the whole table
         let base = sql.trim().trim_end_matches(';').trim();
         let capped = if st.kind == super::safety::Kind::Read && st.verb == "SELECT" && !base.to_uppercase().split(|c: char| !c.is_alphanumeric()).any(|w| w == "LIMIT") { format!("{base} LIMIT {}", limit + 1) } else { base.to_string() };
-        let sql2 = if timeout_s > 0 && st.kind == super::safety::Kind::Read && st.verb == "SELECT" { format!("SET STATEMENT max_statement_time={timeout_s} FOR {capped}") } else { capped };
+        // a time limit: MariaDB's SET STATEMENT; MySQL's optimizer hint (milliseconds) right after SELECT
+        let sql2 = if timeout_s > 0 && st.kind == super::safety::Kind::Read && st.verb == "SELECT" {
+            if self.maria { format!("SET STATEMENT max_statement_time={timeout_s} FOR {capped}") }
+            else { let i = capped.to_uppercase().find("SELECT").unwrap_or(0) + 6; format!("{} /*+ MAX_EXECUTION_TIME({}) */{}", &capped[..i], timeout_s as u64 * 1000, &capped[i..]) }
+        } else { capped };
         let mut res = self.conn.query_iter(sql2).await.map_err(|e| friendly(&e.to_string()))?;
         let cols: Vec<Col> = res.columns_ref().iter().map(|c| Col { name: c.name_str().to_string(), ty: format!("{:?}", c.column_type()).trim_start_matches("MYSQL_TYPE_").to_lowercase() }).collect();
         let mut rows = vec![]; let mut more = false;

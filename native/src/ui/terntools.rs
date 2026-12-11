@@ -1,0 +1,236 @@
+//! Tern's tools for Claude, answered by the window (tern_help, tern_view, tern_open, tern_tasks, tern_run,
+//! tern_terminal, tern_files, tern_action): Claude sees what the user has open, opens files and views, runs tasks in
+//! terminal tabs the user watches, reads them, and moves / trashes files the way the tree does. A session of a remote
+//! project asks through the other Mac (remote::host::ask_guest); paths are then that Mac's, and are mapped here.
+use crate::ui::shell::{Center, Workspace};
+use crate::ui::terminal::RunState;
+use gpui_kit::{Context, Window};
+use serde_json::Value;
+
+/// Commands Claude may run with tern_action: views, navigation, popups; none edits the open file's text.
+pub const ACTIONS: &[&str] = &["SearchEverywhere", "GotoFile", "GotoClass", "GotoSymbol", "RecentFiles", "GotoAction", "FindInPath", "Find", "GotoLine",
+    "CollapseRegion", "ExpandRegion", "SaveAll", "PreviousTab", "NextTab", "Back", "Forward", "GotoDeclaration", "FindUsages", "GotoNextError", "GotoPreviousError",
+    "ActivateProjectToolWindow", "ActivateTerminalToolWindow", "Tern.AgentMode", "Tern.Run", "Tern.ToggleClaude", "Tern.SwitchProject", "Tern.ReviewChanges", "ShowSettings", "Tern.ToggleTheme"];
+
+/// All of a terminal's text (its history too), the last `n` lines.
+pub fn term_tail(p: &mut vt100::Parser, n: usize) -> String {
+    let cur = p.screen().scrollback();
+    let h = crate::ui::chat::cliterm::history(p);
+    let (rows, cols) = p.screen().size();
+    let total = h + rows as usize;
+    let mut lines: Vec<Option<String>> = vec![None; total];
+    let mut s = h as i64;
+    loop {
+        p.set_scrollback(s as usize);
+        let start = h - s as usize;
+        for (i, r) in p.screen().rows(0, cols).enumerate() { if let Some(slot) = lines.get_mut(start + i) { if slot.is_none() { *slot = Some(r); } } }
+        if s == 0 { break }
+        s = (s - rows as i64).max(0);
+    }
+    p.set_scrollback(cur);
+    let mut v: Vec<String> = lines.into_iter().map(|l| l.unwrap_or_default().trim_end().to_string()).collect();
+    while v.last().is_some_and(|l| l.is_empty()) { v.pop(); }
+    v[v.len().saturating_sub(n)..].join("\n")
+}
+
+impl Workspace {
+    /// The project a tool call is about: the one whose folder the session runs in.
+    fn tool_project(&self, cwd: &str) -> Option<crate::core::store::Project> {
+        let mut ps: Vec<&crate::core::store::Project> = self.saved.projects.iter().filter(|p| cwd == p.root || cwd.starts_with(&format!("{}/", p.root))).collect();
+        ps.sort_by_key(|p| std::cmp::Reverse(p.root.len()));
+        ps.first().map(|p| (*p).clone()).or_else(|| self.project().cloned())
+    }
+    /// A path Claude gave (absolute on its Mac, or relative to the project) as Tern names it.
+    fn tool_path(root: &str, p: &str) -> String {
+        let p = p.trim();
+        if crate::core::remote::is_remote(p) { return p.to_string() }
+        let abs = if p.starts_with('/') { p.to_string() } else { format!("{}/{}", crate::core::remote::split(root).map(|x| x.1.to_string()).unwrap_or(root.to_string()).trim_end_matches('/'), p.trim_start_matches("./")) };
+        match crate::core::remote::split(root) { Some((id, _)) => crate::core::remote::join(id, &abs), None => abs }
+    }
+    /// A path as Claude knows it (the other Mac's own path for a remote project).
+    fn claude_path(p: &str) -> String { crate::core::remote::split(p).map(|x| x.1.to_string()).unwrap_or(p.to_string()) }
+
+    pub fn tern_request(&mut self, n: u64, req: Value, window: &mut Window, cx: &mut Context<Self>) {
+        let reply = move |r: Result<String, String>| crate::core::db::mcp::web_reply(n, r);
+        let tool = req["tool"].as_str().unwrap_or("").to_string();
+        let a = req["args"].clone();
+        let cwd = a["_cwd"].as_str().unwrap_or("").to_string();
+        let Some(p) = self.tool_project(&cwd) else { return reply(Err("No project is open in Tern".into())) };
+        let root = p.root.clone();
+        match tool.as_str() {
+            "tern_help" => reply(Ok(crate::core::manual::help(a["topic"].as_str().unwrap_or(""), a["search"].as_str().unwrap_or(""), &self.keymap))),
+            "tern_view" => reply(Ok(self.tool_view(&p, cx))),
+            "tern_open" => {
+                if let Some(path) = a["path"].as_str().filter(|s| !s.is_empty()) {
+                    if self.project().map(|x| x.id.clone()) != Some(p.id.clone()) { return reply(Err(format!("The user is looking at another project; the file belongs to {} (they can switch with ⌥⌘P)", p.name))) }
+                    let full = Self::tool_path(&root, path);
+                    self.open_file(&full, window, cx); if let Some(l) = a["line"].as_u64().filter(|l| *l > 0) { self.goto_line(&full, l as usize, window, cx); }
+                    return reply(Ok(format!("Opened {}{}", Self::claude_path(&full), a["line"].as_u64().map(|l| format!(" at line {l}")).unwrap_or_default())))
+                }
+                let v = a["view"].as_str().unwrap_or("").to_lowercase();
+                match v.as_str() {
+                    "editor" => { self.center = Center::Editor; }
+                    "review" => self.run_keymap_action("Tern.ReviewChanges", window, cx),
+                    "database" | "databases" => self.open_db(cx),
+                    "docker" => { self.center = Center::Docker; self.dk_refresh(true); }
+                    "web" => { self.center = Center::Web; }
+                    "terminal" => { self.show_term = true; }
+                    "claude" => { self.show_claude = true; }
+                    "remote" => self.open_remote(window, cx),
+                    "run" | "search" | "settings" | "switcher" | "commit" => self.open_overlay(&v, window, cx),
+                    s if s.starts_with("settings:") => { let sec = s[9..].to_string(); self.open_overlay("settings", window, cx); if let Some(o) = self.overlay.as_mut() { o.tab = sec; } }
+                    _ => return reply(Err("Give a path, or a view: editor, review, database, docker, web, terminal, claude, remote, run, search, settings, settings:<section>, switcher, commit".into())),
+                }
+                cx.notify();
+                reply(Ok(format!("Showing {v}")))
+            }
+            "tern_tasks" => self.tool_tasks(n, p, cx),
+            "tern_run" => self.tool_run(n, p, a, cx),
+            "tern_terminal" => {
+                let lines = a["lines"].as_u64().unwrap_or(200).clamp(1, 2000) as usize;
+                match a["tab"].as_str().filter(|s| !s.is_empty()) {
+                    Some(id) => match self.terms.iter_mut().find(|t| t.id == id) {
+                        Some(t) => { let state = term_state(t); let text = term_tail(&mut t.surf.parser, lines); reply(Ok(format!("{} · {state}\n{}", t.title, if text.is_empty() { "(no output yet)".into() } else { text }))) }
+                        None => reply(Err(format!("No terminal tab {id}: tern_terminal without a tab lists them"))),
+                    },
+                    None => {
+                        let list: Vec<String> = self.terms.iter().filter(|t| t.proj == p.id).map(|t| format!("tab {} · {} · {}{}{}", t.id, t.title, term_state(t), t.cmd.as_ref().map(|c| format!(" · {}", c.chars().take(200).collect::<String>())).unwrap_or_default(), t.url.as_ref().map(|u| format!(" · serving {u}")).unwrap_or_default())).collect();
+                        reply(Ok(if list.is_empty() { "No terminal tabs in this project".into() } else { list.join("\n") }))
+                    }
+                }
+            }
+            "tern_files" => reply(self.tool_files(&root, &a, cx)),
+            "tern_action" => {
+                let id = a["id"].as_str().unwrap_or("");
+                if !ACTIONS.contains(&id) { return reply(Err(format!("Not one of the commands you may run: {}", ACTIONS.join(", ")))) }
+                self.run_keymap_action(id, window, cx); cx.notify();
+                reply(Ok(format!("Ran {id}")))
+            }
+            _ => reply(Err(format!("Unknown tool {tool}"))),
+        }
+    }
+
+    fn tool_view(&self, p: &crate::core::store::Project, cx: &mut Context<Self>) -> String {
+        let mut s = String::new();
+        let here = self.project().map(|x| x.id == p.id).unwrap_or(false);
+        s.push_str(&format!("Tern {} · project {} · folder {}{}\n", crate::core::update::current(), p.name, Self::claude_path(&p.root), if crate::core::remote::is_remote(&p.root) { " (on the other Mac; you run there too)" } else { "" }));
+        if !here { s.push_str(&format!("The user is looking at another project now: {}\n", self.project().map(|x| x.name.clone()).unwrap_or_default())); }
+        let view = match self.center { Center::Editor => "editor", Center::Review => "review (changed files)", Center::Database => "databases", Center::Docker => "docker", Center::Web => "web panel" };
+        s.push_str(&format!("View: {view} · Claude panel {} · terminal {} · theme {}\n", if self.show_claude { "shown" } else { "hidden" }, if self.show_term { "shown" } else { "hidden" }, self.saved.settings.theme));
+        if let Some(a) = p.active.clone() {
+            let (line, col, sel, dirty) = self.editors.docs.get(&a).map(|d| { let st = d.state.read(cx); let pos = st.cursor_position(); let sel = st.selected_value().to_string(); (pos.line + 1, pos.character + 1, sel, st.value().as_ref() != d.saved) }).unwrap_or((1, 1, String::new(), false));
+            s.push_str(&format!("File in the editor: {} · line {line}, column {col}{}\n", Self::claude_path(&a), if dirty { " · not saved yet" } else { "" }));
+            if !sel.is_empty() { s.push_str(&format!("Selected text ({} characters):\n```\n{}\n```\n", sel.chars().count(), sel.chars().take(4000).collect::<String>())); }
+        } else { s.push_str("No file open in the editor\n"); }
+        if !p.tabs.is_empty() { s.push_str(&format!("Open tabs: {}\n", p.tabs.iter().map(|t| Self::claude_path(&t.path)).collect::<Vec<_>>().join(", "))); }
+        if here && !self.files.sel.is_empty() { s.push_str(&format!("Selected in the file tree: {}\n", self.files.sel.iter().map(|x| Self::claude_path(x)).collect::<Vec<_>>().join(", "))); }
+        let terms: Vec<String> = self.terms.iter().filter(|t| t.proj == p.id).map(|t| format!("{} ({}, {}{})", t.title, t.id, term_state(t), t.url.as_ref().map(|u| format!(", serving {u}")).unwrap_or_default())).collect();
+        if !terms.is_empty() { s.push_str(&format!("Terminal tabs: {}\n", terms.join("; "))); }
+        let pages: Vec<String> = self.web.tabs.iter().filter(|t| t.project == p.id || t.project.is_empty()).map(|t| format!("{} · {} ({})", t.title, t.url, t.id)).collect();
+        if !pages.is_empty() { s.push_str(&format!("Web pages: {}\n", pages.join("; "))); }
+        if let Some(b) = &p.branch { s.push_str(&format!("Git branch: {b} · {} changed file(s)\n", p.git.len())); }
+        s
+    }
+
+    fn tool_tasks(&mut self, n: u64, p: crate::core::store::Project, cx: &mut Context<Self>) {
+        if self.project().map(|x| x.id.clone()) != Some(p.id.clone()) { return crate::core::db::mcp::web_reply(n, Err(format!("The user is looking at another project; ask them to switch to {} (⌥⌘P)", p.name))) }
+        if !self.run_info.contains_key(&p.root) { self.load_run_info(cx); }
+        cx.spawn(async move |w, cx| {
+            for _ in 0..100 {
+                let r = w.update(cx, |w, cx| w.run_info.contains_key(&p.root).then(|| w.tasks_text(cx)));
+                match r { Ok(Some(t)) => { crate::core::db::mcp::web_reply(n, Ok(t)); return } Ok(None) => {} Err(_) => return }
+                cx.background_executor().timer(std::time::Duration::from_millis(200)).await;
+            }
+            crate::core::db::mcp::web_reply(n, Err("Tern is still looking at the project's build files; try again in a moment".into()));
+        }).detach();
+    }
+    fn tasks_text(&self, _cx: &mut Context<Self>) -> String {
+        let Some(p) = self.project() else { return String::new() };
+        let Some((_, tc)) = self.run_info.get(&p.root) else { return String::new() };
+        let mut s = String::from("Run tasks (run one with tern_run {\"task\": id}):\n");
+        for t in self.run_tasks() {
+            let miss = crate::core::tasks::missing_tools(&t, Some(tc));
+            s.push_str(&format!("- {} · id {} · {}{}{}{}\n", t.title, t.id, t.group, if t.heavy { " · heavy (runs alone unless parallel builds are on)" } else { "" },
+                if t.steps.is_empty() { format!(" · {}", t.cmd.chars().take(300).collect::<String>()) } else { format!(" · steps: {}", t.steps.iter().map(|x| x.title.clone()).collect::<Vec<_>>().join(" → ")) },
+                if miss.is_empty() { String::new() } else { format!(" · NEEDS {}", miss.iter().map(|m| format!("{} ({})", m.0, m.1)).collect::<Vec<_>>().join(", ")) }));
+        }
+        s.push_str(&format!("Toolchain: {}\n", tc.tools.iter().map(|x| format!("{} {}", x.name, if x.ok { "ok" } else { "missing" })).collect::<Vec<_>>().join(", ")));
+        s
+    }
+
+    fn tool_run(&mut self, n: u64, p: crate::core::store::Project, a: Value, cx: &mut Context<Self>) {
+        let reply = move |r: Result<String, String>| crate::core::db::mcp::web_reply(n, r);
+        if let Some(id) = a["stop"].as_str().filter(|s| !s.is_empty()) {
+            let Some(t) = self.terms.iter_mut().find(|t| t.id == id) else { return reply(Err(format!("No terminal tab {id}"))) };
+            if let Some(pty) = t.pty.as_mut() { pty.kill(); } if t.run == Some(RunState::Queued) { t.run = Some(RunState::Stopped); }
+            cx.notify(); return reply(Ok(format!("Stopped {}", t.title)))
+        }
+        if self.project().map(|x| x.id.clone()) != Some(p.id.clone()) { return reply(Err(format!("The user is looking at another project; ask them to switch to {} (⌥⌘P) to run it there", p.name))) }
+        let tab = if let Some(task) = a["task"].as_str().filter(|s| !s.is_empty()) {
+            let Some(t) = self.run_tasks().into_iter().find(|t| t.id == task) else { return reply(Err(format!("No task {task}: tern_tasks lists them"))) };
+            let tc = self.run_info.get(&p.root).map(|x| x.1.clone());
+            let miss = crate::core::tasks::missing_tools(&t, tc.as_ref());
+            if !miss.is_empty() { return reply(Err(format!("{} needs {} first", t.title, miss.iter().map(|m| format!("{} ({})", m.0, m.1)).collect::<Vec<_>>().join(", ")))) }
+            self.run_task(t, None, cx)
+        } else if let Some(c) = a["command"].as_str().filter(|s| !s.trim().is_empty()) {
+            let title = a["title"].as_str().filter(|s| !s.is_empty()).map(str::to_string).unwrap_or_else(|| c.chars().take(40).collect());
+            // with the project's JDK and Android SDK set up, like a build task
+            self.run_task(crate::core::tasks::RunTask { id: "cmd".into(), group: "Scripts", title, cmd: c.to_string(), heavy: false, needs: vec!["JDK".into()], steps: vec![] }, None, cx)
+        } else { return reply(Err("Give a task id (tern_tasks) or a command".into())) };
+        if tab.is_empty() { return reply(Err("Could not start it".into())) }
+        let wait = a["wait_seconds"].as_u64().unwrap_or(120).min(600);
+        cx.spawn(async move |w, cx| {
+            let start = std::time::Instant::now();
+            loop {
+                cx.background_executor().timer(std::time::Duration::from_millis(400)).await;
+                let r = w.update(cx, |w, _| {
+                    let t = w.terms.iter_mut().find(|t| t.id == tab)?;
+                    let done = matches!(t.run, Some(RunState::Ok) | Some(RunState::Fail) | Some(RunState::Stopped) | Some(RunState::Skipped));
+                    (done || start.elapsed().as_secs() >= wait).then(|| format!("tab {} · {} · {}\n{}", t.id, t.title, term_state(t), term_tail(&mut t.surf.parser, 150)))
+                });
+                match r { Ok(Some(t)) => { crate::core::db::mcp::web_reply(n, Ok(t)); return } Ok(None) => {} Err(_) => return }
+                if start.elapsed().as_secs() > wait + 20 { crate::core::db::mcp::web_reply(n, Err("The terminal tab was closed".into())); return }
+            }
+        }).detach();
+    }
+
+    fn tool_files(&mut self, root: &str, a: &Value, cx: &mut Context<Self>) -> Result<String, String> {
+        let paths: Vec<String> = a["paths"].as_array().map(|v| v.iter().filter_map(|x| x.as_str()).map(|x| Self::tool_path(root, x)).collect()).unwrap_or_default();
+        if paths.is_empty() { return Err("Give paths".into()) }
+        let base = crate::core::remote::split(root).map(|x| x.1.to_string()).unwrap_or(root.to_string());
+        let inside = |p: &str| { let q = Self::claude_path(p); q == base || q.starts_with(&format!("{}/", base.trim_end_matches('/'))) };
+        if let Some(out) = paths.iter().find(|p| !inside(p)) { return Err(format!("{} is not in this project", Self::claude_path(out))) }
+        let parent = |p: &str| p.rsplit_once('/').map(|x| x.0.to_string()).unwrap_or_default();
+        match a["op"].as_str().unwrap_or("") {
+            "trash" => {
+                if paths.iter().any(|p| Self::claude_path(p) == base) { return Err("Not the project folder itself".into()) }
+                let done: Vec<(String, String)> = serde_json::from_value(crate::core::xfer::op(&paths[0], serde_json::json!({"op": "trash", "paths": paths}))?).map_err(|e| e.to_string())?;
+                let n = done.len(); self.files.undo.push(done); self.files_gone(&paths, cx); self.reload_dirs(&paths.iter().map(|p| parent(p)).collect::<Vec<_>>());
+                self.flash(&format!("Claude moved {n} item{} to the Trash · ⌘Z in the tree puts {} back", if n == 1 { "" } else { "s" }, if n == 1 { "it" } else { "them" }), cx);
+                Ok(format!("Moved {n} item(s) to the Trash (the user can put them back)"))
+            }
+            "rename" | "move" => {
+                let to = a["to"].as_str().filter(|s| !s.is_empty()).ok_or("Give `to`")?;
+                let pairs: Vec<(String, String)> = if a["op"] == "rename" {
+                    if paths.len() != 1 { return Err("rename: one path".into()) }
+                    let t = if to.contains('/') { Self::tool_path(root, to) } else { format!("{}/{to}", parent(&paths[0])) };
+                    vec![(paths[0].clone(), t)]
+                } else { let d = Self::tool_path(root, to); paths.iter().map(|p| (p.clone(), format!("{d}/{}", crate::core::xfer::base(p)))).collect() };
+                if let Some(out) = pairs.iter().find(|x| !inside(&x.1)) { return Err(format!("{} is not in this project", Self::claude_path(&out.1))) }
+                let mut dirs = vec![];
+                for (f, t) in &pairs {
+                    if a["op"] == "move" { let _ = crate::core::xfer::op(t, serde_json::json!({"op": "new_dir", "path": parent(t)})); }
+                    crate::core::xfer::op(f, serde_json::json!({"op": "rename", "from": f, "to": t}))?;
+                    self.files_moved(f, t, cx); dirs.push(parent(f)); dirs.push(parent(t));
+                }
+                self.reload_dirs(&dirs);
+                Ok(pairs.iter().map(|(f, t)| format!("{} → {}", Self::claude_path(f), Self::claude_path(t))).collect::<Vec<_>>().join("\n"))
+            }
+            _ => Err("op: move, rename or trash".into()),
+        }
+    }
+}
+
+fn term_state(t: &crate::ui::terminal::TermTab) -> &'static str {
+    match t.run { Some(RunState::Queued) => "waiting its turn", Some(RunState::Running) => "running", Some(RunState::Ok) => "finished", Some(RunState::Fail) => "failed", Some(RunState::Stopped) => "stopped", Some(RunState::Skipped) => "skipped", None => if t.pty.is_some() { "shell open" } else { "ended" } }
+}

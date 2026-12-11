@@ -21,3 +21,7 @@ pub mod awake;
 pub mod instance;
 pub mod db;
 pub mod docker;
+pub mod xfer;
+pub mod manual;
+pub mod webtrust;
+pub mod pasteboard;

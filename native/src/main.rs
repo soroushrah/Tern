@@ -34,6 +34,16 @@ fn app_menu(cx: &mut App) {
     }));
     // Settings… (also when nothing has the focus; with focus, the window's own handler takes it first)
     cx.on_action(|a: &ui::actions::RunAction, cx| { let id = a.id.clone(); ui::shell::with_ws(cx, move |w, window, cx| w.run_keymap_action(&id, window, cx)); });
+    // the browser commands and Undo / Redo while a web page has the keyboard (nothing of Tern has the focus then)
+    { use ui::webpanel::{WebCmd, NewTab, OpenLocation, ReloadPage, Back, Forward, AddBookmark};
+      cx.on_action(|_: &NewTab, cx| ui::shell::with_ws(cx, |w, window, cx| w.web_menu(&WebCmd::NewTab, window, cx)));
+      cx.on_action(|_: &OpenLocation, cx| ui::shell::with_ws(cx, |w, window, cx| w.web_menu(&WebCmd::OpenLocation, window, cx)));
+      cx.on_action(|_: &ReloadPage, cx| ui::shell::with_ws(cx, |w, window, cx| w.web_menu(&WebCmd::Reload, window, cx)));
+      cx.on_action(|_: &Back, cx| ui::shell::with_ws(cx, |w, window, cx| w.web_menu(&WebCmd::Back, window, cx)));
+      cx.on_action(|_: &Forward, cx| ui::shell::with_ws(cx, |w, window, cx| w.web_menu(&WebCmd::Forward, window, cx)));
+      cx.on_action(|_: &AddBookmark, cx| ui::shell::with_ws(cx, |w, window, cx| w.web_menu(&WebCmd::Bookmark, window, cx)));
+      cx.on_action(|_: &gpui_component::input::Undo, cx| ui::shell::with_ws(cx, |w, _, _| w.web_page_edit(false)));
+      cx.on_action(|_: &gpui_component::input::Redo, cx| ui::shell::with_ws(cx, |w, _, _| w.web_page_edit(true))); };
     cx.bind_keys([KeyBinding::new("cmd-q", Quit, None), KeyBinding::new("cmd-h", Hide, None), KeyBinding::new("alt-cmd-h", HideOthers, None)]);
     cx.set_menus(vec![Menu { name: "Tern".into(), disabled: false, items: vec![
         MenuItem::action("About Tern", ui::update::AboutTern),
@@ -51,7 +61,30 @@ fn app_menu(cx: &mut App) {
         MenuItem::action("Show All", ShowAll),
         MenuItem::separator(),
         MenuItem::action("Quit Tern", Quit),
-    ] }]);
+    ] },
+    // as in Safari: tabs, the page, its history and bookmarks (the web view)
+    Menu { name: "File".into(), disabled: false, items: vec![
+        MenuItem::action("New Tab", ui::webpanel::NewTab),
+        MenuItem::action("Open Location…", ui::webpanel::OpenLocation),
+        MenuItem::separator(),
+        MenuItem::action("Close Tab", ui::actions::RunAction { id: "CloseContent".into() }),
+    ] },
+    // the standard Edit menu: its keys work in every text box and in web pages (Select All, Copy, Paste… go to whatever has
+    // the keyboard, as in any Mac app)
+    Menu { name: "Edit".into(), disabled: false, items: vec![
+        MenuItem::os_action("Undo", gpui_component::input::Undo, gpui_kit::OsAction::Undo),
+        MenuItem::os_action("Redo", gpui_component::input::Redo, gpui_kit::OsAction::Redo),
+        MenuItem::separator(),
+        MenuItem::os_action("Cut", gpui_component::input::Cut, gpui_kit::OsAction::Cut),
+        MenuItem::os_action("Copy", gpui_component::input::Copy, gpui_kit::OsAction::Copy),
+        MenuItem::os_action("Paste", gpui_component::input::Paste, gpui_kit::OsAction::Paste),
+        MenuItem::os_action("Select All", gpui_component::input::SelectAll, gpui_kit::OsAction::SelectAll),
+        MenuItem::separator(),
+        MenuItem::action("Find…", ui::actions::RunAction { id: "Find".into() }),
+    ] },
+    Menu { name: "View".into(), disabled: false, items: vec![MenuItem::action("Reload Page", ui::webpanel::ReloadPage)] },
+    Menu { name: "History".into(), disabled: false, items: vec![MenuItem::action("Back", ui::webpanel::Back), MenuItem::action("Forward", ui::webpanel::Forward)] },
+    Menu { name: "Bookmarks".into(), disabled: false, items: vec![MenuItem::action("Add Bookmark…", ui::webpanel::AddBookmark)] }]);
 }
 
 fn main() {
@@ -77,7 +110,7 @@ fn main() {
     app.run(move |cx: &mut App| {
         gpui_kit::init(cx);
         gpui_component::init(cx);
-        ui::chat::bind_keys(cx); ui::overlays::bind_keys(cx); ui::choice::bind_keys(cx); ui::actions::bind(cx, &core::keymap::load().0);
+        ui::chat::bind_keys(cx); ui::overlays::bind_keys(cx); ui::choice::bind_keys(cx); ui::webpanel::bind_keys(cx); ui::actions::bind(cx, &core::keymap::load().0);
         let _ = cx.text_system().add_fonts(assets::FONTS.iter().map(|b| Cow::Borrowed(*b)).collect());
         app_menu(cx);
         let bounds = Bounds::centered(None, size(px(1440.), px(900.)), cx);

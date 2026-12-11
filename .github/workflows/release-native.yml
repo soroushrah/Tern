@@ -39,6 +39,8 @@ jobs:
           echo "$V" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$' || { echo "::error::tag $TAG is not a version like v1.2.3"; exit 1; }
           sed -i '' "s/^version = \".*\"/version = \"$V\"/" native/Cargo.toml
           grep '^version' native/Cargo.toml
+          # Claude's manual (native/manual) must have been checked against this release
+          [ "$(tr -d ' \n' < native/manual/CHECKED)" = "$V" ] || { echo "::error::native/manual/CHECKED is not $V: check every topic of native/manual against this release (new and changed features), then write $V there"; exit 1; }
           echo "V=$V" >> "$GITHUB_ENV"
 
       - name: Release notes

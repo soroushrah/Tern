@@ -16,6 +16,8 @@ pub const EDITOR_IDS: [&str; 24] = ["Find", "Replace", "GotoLine", "CommentByLin
 
 /// Bind the keymap: editor commands inside the code editor; the rest everywhere (and inside the editor too, so its
 /// own keys never hide one of yours).
+/// Editor shortcuts that also act in the file tree (on the selected files).
+pub const TREE_IDS: [&str; 3] = ["EditorDuplicate", "EditorDeleteLine", "RenameElement"];
 pub fn bind(cx: &mut App, map: &[keymap::Action]) {
     let mut b = vec![]; let mut shortcuts = vec![];
     for a in map { for k in &a.keys { let Some(ks) = keymap::to_gpui(k) else { continue }; let ks: &'static str = Box::leak(ks.into_boxed_str());
@@ -23,6 +25,8 @@ pub fn bind(cx: &mut App, map: &[keymap::Action]) {
         let editor = EDITOR_IDS.contains(&a.id);
         b.push(KeyBinding::new(ks, RunAction { id: a.id.to_string() }, Some("Input && mode == editor")));
         if !editor { b.push(KeyBinding::new(ks, RunAction { id: a.id.to_string() }, None)); }
+        // the file tree: Duplicate, Delete and Rename act on the selected files
+        if TREE_IDS.contains(&a.id) { b.push(KeyBinding::new(ks, RunAction { id: a.id.to_string() }, Some("FileTree"))); }
     } }
     cx.bind_keys(b);
     crate::ui::chat::cliterm::bind_keys(cx, &shortcuts);
@@ -35,6 +39,7 @@ pub fn rebind(cx: &mut App, old: &[keymap::Action], new: &[keymap::Action]) {
     for a in old { for k in &a.keys { if now.contains(k) { continue } let Some(ks) = keymap::to_gpui(k) else { continue }; let ks: &'static str = Box::leak(ks.into_boxed_str());
         b.push(KeyBinding::new(ks, gpui_kit::NoAction, Some("Input && mode == editor")));
         if !EDITOR_IDS.contains(&a.id) { b.push(KeyBinding::new(ks, gpui_kit::NoAction, None)); }
+        if TREE_IDS.contains(&a.id) { b.push(KeyBinding::new(ks, gpui_kit::NoAction, Some("FileTree"))); }
     } }
     cx.bind_keys(b);
     bind(cx, new);
@@ -48,9 +53,22 @@ impl Workspace {
     fn active_editor(&self) -> Option<(String, Entity<EditorState>)> { let p = self.project()?.active.clone()?; Some((p.clone(), self.editors.docs.get(&p)?.state.clone())) }
 
     pub fn run_keymap_action(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        // ⌘F in the web view finds in the page
+        if id == "Find" && self.center == Center::Web && self.web_shown().is_some() { self.web_open_find(window, cx); return }
         // ⌘F in the Claude chat (or with no file open) searches the conversation
         if id == "Find" && self.center != Center::Editor || id == "Find" && self.active_editor().is_none() { if let Some(s) = self.project().and_then(|p| p.active_session.clone()) { self.open_find(&s, window, cx); } return }
+        // in the file tree (as in PhpStorm): Duplicate, Delete and Rename act on the selected files
+        if self.tree_focus.is_focused(window) && self.files.edit.is_none() {
+            match id {
+                "EditorDuplicate" => { self.files_duplicate(cx); return }
+                "EditorDeleteLine" => { let t = self.files_targets(); self.files_delete(t, false, cx); return }
+                "RenameElement" => { if let [one] = self.files.sel.as_slice() { let p = one.clone(); self.files_start_rename(&p, window, cx); } return }
+                _ => {}
+            }
+        }
         if EDITOR_IDS.contains(&id) { if self.center == Center::Editor { if let Some((path, st)) = self.active_editor() { self.editor_cmd(id, &path, &st, window, cx); } } return }
+        // the web view: ⌘W closes the page's tab
+        if id == "CloseContent" && self.center == Center::Web { if let Some(t) = self.web_shown() { self.web_close(&t, cx); return } }
         let p = self.project().cloned();
         match id {
             "SearchEverywhere" => self.open_overlay("search", window, cx), "GotoFile" => self.open_overlay("files", window, cx), "GotoClass" => self.open_overlay("classes", window, cx),
@@ -79,7 +97,7 @@ impl Workspace {
             "ReformatCode" => self.reformat(window, cx),
             "ShowSettings" => self.open_overlay("settings", window, cx),
             "Tern.ToggleTheme" => { self.saved.settings.theme = if self.saved.settings.theme == "dark" { "light".into() } else { "dark".into() }; self.retheme = true; self.persist(); }
-            "Tern.OpenFolder" => self.open_overlay("switcher", window, cx),
+            "Tern.OpenFolder" => self.pick_folder(cx),
             _ => {}
         }
         cx.notify();

@@ -1,0 +1,97 @@
+# The editor
+
+The editor shows the project's open files as tabs with a code editor (syntax highlighting, find / replace, multiple cursors, folding) plus Tern's line commands (comment, duplicate, delete, move, join, extend selection), saving and auto-save, reformatting with the project's formatter, and language-server features (completion, hover, go to declaration / implementation, find usages, rename, parameter info, error underlines) for PHP, TypeScript / JavaScript, Python and Rust. Shortcut keys below are the defaults; the user can change them in Settings → Shortcuts, and tern_help topic "shortcuts" has the current ones.
+
+## Opening files
+
+- Click a file in the tree, pick it in Search Everywhere / "Go to File" (topic search), or Claude opens it with tern_open (`{"path": …, "line": N}`).
+- Opening a file switches the center back to the Editor (from Review, Databases, Docker or Web), brings the files back if Claude was taking the middle, focuses the editor and adds a tab.
+- Limits: a file larger than 5 MB is not opened ("File is larger than 5 MB"); a binary or non-UTF-8 file is not opened ("Binary or non-UTF-8 file"). There is no image viewer or hex view in the editor.
+- After a restart the tabs come back; each file is read when its tab is first shown.
+- With no file open: "No file open" / "Press ⇧ ⇧ to search, or pick a file in the tree".
+
+## Tabs
+
+- Each tab: file badge, name, a clay dot when Claude changed the file, an amber dot when it has unsaved edits (shown only when it has no clay dot), and × to close.
+- Closing a tab with unsaved edits saves them first; there is no "discard changes?" question.
+- ⌥-click on a tab's × closes all other tabs.
+- Drag a tab onto another to reorder.
+- "Close Tab" (⌘W) closes the active tab. "Previous Tab" (⌘⇧[) and "Next Tab" (⌘⇧]) switch tabs, wrapping around at the ends.
+- Above the code: breadcrumbs with the file's path relative to the project.
+
+## Syntax highlighting
+
+Highlighted: PHP, HTML (also Blade, XML and Vue files), Java, Kotlin, JavaScript, TypeScript, TSX, Python, Rust, JSON, Markdown, YAML, SQL, TOML, CSS, and shell syntax for sh / .env / .properties. Everything else is plain text. The status bar names the language (Java, Kotlin and .properties files show "Java", "Kotlin", "Properties"). Font size: Settings → General → "Editor font size" (12–18).
+
+## Saving and auto-save
+
+- "Save" (⌘S; ⌘S always saves, even if the user rebinds the action) saves the active file only (despite its id SaveAll), shows "Saved", tells the language server and refreshes git. If "Reformat on save" is on (Settings → Editor) an explicit ⌘S also reformats.
+- Auto-save (Settings → General → Auto-save, on by default) writes a file 0.9 s after typing stops, and also saves every unsaved file when Tern's window loses focus, before a message is sent to Claude, and on quit.
+- With auto-save off none of that happens: files are written only by ⌘S or when their tab closes, and Claude (which reads the disk) does not see unsaved edits. Before an update installs, Tern saves every file regardless.
+- Files changed on disk by someone else (Claude, git, a checkpoint restore, the formatter, a rename) reload in the editor unless they have unsaved edits there; then the editor keeps the user's version.
+
+## Back and Forward
+
+"Back" (⌘⌥←) and "Forward" (⌘⌥→) move through the history of places (file and cursor position) visited by opening files and jumping.
+
+## Go to Line
+
+"Go to Line" (⌘L) opens a small box "Line[:column]" ("Enter to go · Esc to close") for the active file.
+
+## Find in File and Replace in File
+
+- "Find in File" (⌘F) opens the editor's own search panel in the active file; "Replace in File" (⌘R) opens it with replace.
+- ⌘F while the Claude chat is focused, or with no file open / another view showing, searches the active Claude conversation instead (topic claude).
+- Searching all files: "Find in Files" (topic search).
+
+## Line commands
+
+These act only in the Editor view on the active file:
+- "Comment Line" (⌘/): toggles line comments on the selected lines with the language's marker: `# ` (Python, shell, YAML, TOML, .env, .properties), `-- ` (SQL), `<!-- … -->` (HTML, XML, Blade, Vue, Markdown), `/* … */` (CSS), `// ` for everything else. If every non-blank line is already commented it uncomments; comments go at the smallest indentation.
+- "Duplicate Line (in the file tree: the files)" (⌘D): without a selection, inserts a copy of the current line below it; with a selection, inserts a copy of the selection right after it. When the file tree has focus the same key duplicates the selected files instead (topic files).
+- "Delete Line (in the file tree: files to the Trash)" (⌘⌫): deletes the line(s) the cursor or selection is on. When the tree has focus it moves the selected files to the Trash instead (topic files).
+- "Move Line Up" (⌥⇧↑) / "Move Line Down" (⌥⇧↓): swaps the current line with the one above / below.
+- "Move Statement Up" (⌘⇧↑) / "Move Statement Down" (⌘⇧↓): currently the same as moving the line (no statement detection).
+- "Join Lines" (⌃⇧J): joins the next line (its leading spaces removed) to the current one with a space.
+- "Extend Selection" (⌥↑): grows the selection step by step: the word, then the inside of the enclosing brackets or quotes (`()`, `[]`, `{}`, `""`, `''`, backticks), then including the brackets, then the whole line, then the whole file. "Shrink Selection" (⌥↓) steps back through the same steps.
+- "Select Next Occurrence" (⌃G): first selects the word at the cursor; each further press adds the next match (wrapping to the top) as an extra cursor, so typing edits all of them.
+- "Fold" (⌘-) / "Unfold" (⌘=): folds / unfolds the innermost foldable block at the cursor.
+- "Next Error" (F2) / "Previous Error" (⇧F2): jumps to the next / previous diagnostic (wrapping); none: "No problems in this file".
+
+## Reformat Code
+
+"Reformat Code" (⌘⌥L) saves the file and runs the project's formatter: Pint (PHP), Prettier (JS / TS / CSS / HTML…), ruff or black (Python), rustfmt (Rust). The first use in a project may show "Setting up the formatter (first time only)…". Then the file reloads and a toast says "Formatted with <tool>", or shows the error (first 140 characters). "Reformat on save" (Settings → Editor, off by default) does it on every ⌘S.
+
+## Language servers
+
+- Languages: PHP → Intelephense; TypeScript, TSX and JavaScript → TypeScript language server (one server for the group); Python → Pyright; Rust → rust-analyzer. Other languages (Java, Kotlin, Go…) have no language server in Tern.
+- Optional: files open and edit without one. A server starts the first time a file of its language opens in that project, one per project and language. Servers stop when the project closes, and those of a project not used for 10 minutes are stopped (they start again when a file is opened).
+- Tern looks for the server in `~/.tern/servers` (where its Install puts them), then the project's `node_modules/.bin`, then for Rust `rustup which rust-analyzer`, then the PATH (with Homebrew and cargo folders added). TypeScript uses the project's own `typescript` package if present.
+- Installing: Settings → Language servers → "Install", or click the red language item in the status bar ("· install"). It runs in a terminal tab ("Install Intelephense", "Install TypeScript server", "Install Pyright", "Install rust-analyzer"): `npm i --prefix ~/.tern/servers …` for the first three, `rustup component add rust-analyzer` for Rust. Toast "Installing — reopen the file when it finishes". A server found missing is not looked for again until Install is clicked.
+- Status bar: language name with a dot: green running, amber "· starting", red missing ("· install") or failed.
+- In a project on another Mac the server runs on that Mac; Settings → Language servers lists that Mac's servers ("Asking the other Mac…") and Install installs there.
+
+## Language-server features
+
+- Completion pops up while typing (after letters, digits and `_ . $ > : \ /`); "Basic Completion" (⌃Space) asks for it explicitly.
+- Hover shows type / documentation; diagnostics underline errors and warnings.
+- "Go to Declaration" (⌘B, or ⌘-click): jumps to the definition. Without a language server for the file Tern uses its own symbol index: one match opens it, several open Search Everywhere's Symbols tab with the word, none shows "No declaration found for “word”".
+- "Go to Implementation" (⌘⌥B): one result opens; several are listed in Search Everywhere's Text tab; none: "No implementation found".
+- "Find Usages" (⌥F7): all references including the declaration, listed in Search Everywhere's Text tab (a fixed list; Enter opens one); none: "No usages found".
+- "Rename (symbol, or a file in the tree)" (⇧F6): a "Rename" box with the new name ("Enter renames it everywhere (language server) · Esc to close"). The edits are written straight to the files on disk and open files reload; toast "Renamed (N places)". Files with unsaved edits do not reload, so save first if auto-save is off. With the file tree focused, ⇧F6 renames the selected file instead (topic files).
+- "Parameter Info" (⌘P): the signature of the call at the cursor in a small popup at the top of the editor; click or Esc closes; none: "No parameter info here".
+- Without a server for the file, Go to Implementation, Find Usages, Rename and Parameter Info say "No language server for this file (see Settings ⌘,)".
+
+## Claude and the editor
+
+- "Send Selection to Claude" (⌘⌥K): puts `@relative/path#Lx-y` plus the selected code (if under 60 lines) into the Claude message box; with no selection `@relative/path `. The user sends it.
+- Selecting text with the mouse shows an "Ask Claude" button that does the same.
+- Claude sees the open file, cursor and selection with tern_view, and opens a file at a line with tern_open. With tern_action it can run navigation commands in the editor (e.g. GotoLine, Find, GotoDeclaration, FindUsages, GotoNextError, CollapseRegion, Back, NextTab, SaveAll) but no command that changes the text; Claude edits files with its own file tools, and the editor reloads them.
+
+## Previews
+
+The editor has no Markdown preview. Mermaid diagrams and HTML that Claude writes in the chat are rendered in the chat (topic claude); web pages open in the Web panel (topic web).
+
+## Remote projects
+
+Files of a project on another Mac open and save over the connection (the 5 MB limit applies); changes made there (by Claude or others) are fetched again like local ones. Formatter and language server run on that Mac.

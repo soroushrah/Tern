@@ -1,0 +1,59 @@
+# Git, review and commit
+
+Tern shows the project's git state everywhere (branch, changed-file count, colored names in the tree), has a Review view of every change as a diff where the user can revert selected lines, reject or stage a file, edit beside the diff and commit all, and can play sounds when a push, a new tag or a pull / merge request happens. There is no branch switcher, pull / push button or history view in Tern: those are done in a terminal tab or by asking Claude.
+
+## Where git state shows
+
+- Branch: the file tree header and the status bar (branch icon + name).
+- Status bar: "clean" or "N changed" (every untracked file counts).
+- Rail Review button badge: the number of changed files ("99+" above 99).
+- File tree: M amber, A green, U green (untracked), D red, R blue; collapsed folders with changes get an amber dot (topic files).
+- tern_view tells Claude the branch and the number of changed files.
+- Git status refreshes after saving, switching project, rename / move / trash in the tree, commit, and Review actions. Changes made outside Tern (a commit in a terminal) show after the next of those.
+- A folder that is not a git repository shows no branch and no changes.
+
+## Review (changed files)
+
+- Open: rail Review button, "Review Changes" (default ⌘⌥D; the user can change it in Settings → Shortcuts), tern_open `{"view": "review"}` or tern_action Tern.ReviewChanges. Pressing it again (or "← Back to editor") returns to the Editor.
+- Default content: the working tree against HEAD, with untracked files shown as new files. Other contents opened from the Claude chat: one turn's changes (its checkpoint diff) or a worktree session's branch (topic claude); their title shows in the header.
+- Left: the changed files with +N / −N; click one to focus it (the others fold).
+- "Side by side" / "Unified" switches the diff layout (unified by default).
+- Empty: "No changes" / "The working tree matches HEAD."
+- In a project on another Mac the diff is made on that Mac ("Reading the changes on the other Mac…"), and revert / reject / stage / commit run there.
+
+## Review actions (working tree vs HEAD)
+
+- "Revert selection": select changed lines by dragging over the line numbers ("Select the changed lines to revert (drag over line numbers)"), then click: the hunks touching those lines go back to HEAD. Toast "Reverted N changes", or "No change in the selected lines".
+- "Edit file" / "Done editing": opens the focused file in an editor at the right (45 % of the width) to fix it while looking at the diff; the diff updates as it saves.
+- "Reject file": puts the focused file back to HEAD; an untracked (new) file is deleted. Toast "Reverted <name>". There is no undo for this except git itself.
+- "Stage file": `git add` on the focused file ("Staged <name>"). The Review still compares with HEAD, so staged changes stay listed.
+- "Commit all…": opens the commit dialog.
+
+## Commit
+
+- The dialog "Commit N changed files" with a "Commit message" box, "Cancel" and "Commit all" (Enter). It runs `git add -A` then `git commit -m <message>`: every change, including untracked files, is committed. An empty message does nothing. Toast "Committed" or the git error (first 120 characters).
+- Open it from Review's "Commit all…", or Claude with tern_open `{"view": "commit"}` (it only opens the dialog; the user types the message). There is no default shortcut for it.
+- There is no partial commit, amend or push in Tern's UI: use a terminal tab or ask Claude (Claude runs git through its Bash tool).
+
+## Worktree sessions
+
+"New Claude Session in a Git Worktree" (default ⌘⌥W) starts a Claude session in its own git worktree and branch. Its Review shows "Discard" (red: removes the worktree and its branch and closes the session; toast "Worktree discarded") and "Merge" ("Merged" when done) instead of the file actions. Details: topic claude.
+
+## Git sounds
+
+Settings → Sounds has three rows, each with the chosen sound's name or "None", "▶" (play), "✕" (remove) and "Choose…":
+- "Push": "when a push leaves this Mac: by Claude, Tern's terminal or any other app".
+- "New tag": "when a tag is made here (tags that come with a fetch or pull stay silent)".
+- "Merge request": "when Claude opens a pull or merge request (gh pr create, glab mr create)".
+
+Details:
+- "Choose…" accepts mp3, m4a, wav, aiff, aif, aac or caf; Tern keeps its own copy in `~/.tern/native/sounds/` and plays it once.
+- Pushes and tags are noticed by watching the open local projects' repositories (and git repositories nested up to 5 folders deep, skipping node_modules, vendor, target, dist, build, .git, .next, Pods, .gradle) once a second: a push shows up in the remote-branch logs, a tag as a new tag file. Tags arriving with a fetch or pull, and tags packed by git, stay silent.
+- Claude's own successful Bash commands also count: `git push` (not when it says "Everything up-to-date"), `git tag <name>` (not listing, deleting or verifying), `gh pr create`, `glab mr create`, and a push with `-o merge_request.create`. Claude Code's own "pushed" and "pull request created" events play the Push and Merge request sounds too.
+- Each sound plays at most once per 5 seconds. Nothing is watched while no push / tag sound is set, and turning one on does not play for past events.
+- Repositories of projects on another Mac are not watched, but Claude's commands in their sessions still play sounds here (they are read from the chat).
+
+## What Claude can do
+
+- Read the branch and change count with tern_view; show the user the Review with tern_open `{"view": "review"}` or tern_action Tern.ReviewChanges; open the commit dialog with tern_open `{"view": "commit"}`.
+- Do any git work itself with its Bash tool (status, diff, commit, branch, push, pull, rebase). Tern's tree, status bar and Review pick up the result.

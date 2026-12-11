@@ -16,4 +16,6 @@ pub mod health;
 pub mod remote;
 pub mod db;
 pub mod docker;
+pub mod files;
+pub mod terntools;
 pub mod webpanel;

@@ -506,3 +506,35 @@ fn live_stream_docker_tools() {
     l.report();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Claude knows Tern: asked about Tern itself, it reads Tern's manual (tern_help) and answers from it (TERN_LIVE).
+#[test]
+#[ignore]
+fn live_stream_claude_reads_terns_manual() {
+    if !on() { return }
+    let _g = crate::core::store::STATE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = std::env::temp_dir().join(format!("tern-live-manual-{}", std::process::id())); std::fs::create_dir_all(&dir).unwrap();
+    let state = dir.join("state.json");
+    let bin = std::env::current_dir().unwrap().join("target/debug/tern-native");
+    assert!(bin.exists(), "cargo build first (the tools run as tern-native --db-mcp)");
+    unsafe { std::env::set_var("TERN_NATIVE_STATE", &state); std::env::set_var("TERN_DB_MCP_BIN", &bin); std::env::remove_var("TERN_DB_SOCKET"); }
+    let cwd = std::env::temp_dir().join(format!("tern-live-manual-proj-{}", std::process::id())); let _ = std::fs::remove_dir_all(&cwd); std::fs::create_dir_all(&cwd).unwrap();
+    let _ = std::process::Command::new("git").arg("init").arg("-q").current_dir(&cwd).status();
+    std::fs::write(&state, json!({"projects": [{"id": "p", "name": "app", "root": cwd.to_string_lossy(), "color": "#7aa2ff"}], "activeId": "p", "settings": {"theme": "dark", "fontSize": 14, "claudeMode": "acceptEdits"}, "layout": {"tree": 264, "claude": 400, "term": 240, "claudeDock": "side", "claudeH": 320}}).to_string()).unwrap();
+    crate::core::db::mcp::listen();
+    let (tx, rx) = futures::channel::mpsc::unbounded();
+    let eng = Arc::new(Engines::default());
+    let o = StartOpts { cwd: cwd.to_string_lossy().into(), mode: "acceptEdits".into(), model: Some("haiku".into()), db_tools: true, ..Default::default() };
+    eng.start("manual", o, tx).expect("claude starts");
+    let mut l = Live { eng, rx, id: "manual".into(), cwd: cwd.to_string_lossy().into(), c: Convo::default(), exited: None, stderr: String::new(), ignored: BTreeSet::new() };
+    needs_mcp_time();
+    l.send("In this IDE, how do I move a file to the Trash from the file tree, and how do I get it back? Answer in one short sentence.");
+    l.idle(150);
+    let names: Vec<String> = l.tools().iter().map(|t| t.name.clone()).collect();
+    assert!(names.iter().any(|n| n == "mcp__tern-db__tern_help"), "Claude read Tern's manual: {names:?}");
+    assert!(!l.c.msgs.iter().any(|m| matches!(m, Msg::Perm { .. })), "reading the manual asks nothing");
+    let t = l.text();
+    assert!(t.contains("⌘Z") || t.to_lowercase().contains("cmd+z") || t.to_lowercase().contains("cmd-z") || t.to_lowercase().contains("command"), "the answer comes from the manual: {t}");
+    l.report();
+    let _ = std::fs::remove_dir_all(&dir);
+}

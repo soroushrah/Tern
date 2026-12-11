@@ -67,6 +67,24 @@ impl Workspace {
         let tab = TermTab { id: id.clone(), proj, title: format!("Terminal {n}"), cmd: None, cwd: root, surf: TermSurface::new(cx), pty: None, run: None, heavy: false, after: None, env: vec![], url: None };
         self.terms.push(tab); self.active_term = Some(id); self.show_term = true; cx.notify();
     }
+    /// A shell in its own tab, in that folder (the tree's "Open Terminal Here"; on the other Mac for a remote project).
+    pub fn open_term_at(&mut self, cwd: &str, cx: &mut Context<Self>) {
+        let Some(proj) = self.project().map(|p| p.id.clone()) else { return };
+        let id = format!("t{}", crate::core::store::uid());
+        let title = cwd.trim_end_matches('/').rsplit('/').next().unwrap_or("Terminal").to_string();
+        self.terms.push(TermTab { id: id.clone(), proj, title, cmd: None, cwd: cwd.to_string(), surf: TermSurface::new(cx), pty: None, run: None, heavy: false, after: None, env: vec![], url: None });
+        self.active_term = Some(id); self.show_term = true; cx.notify();
+    }
+    /// Run a finished task again as it first ran: its folder, its JDK / Android SDK, and its turn behind other heavy builds.
+    pub fn run_again(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(x) = self.terms.iter().find(|x| x.id == id) else { return };
+        let Some(cmd) = x.cmd.clone() else { return };
+        let nid = format!("r{}", crate::core::store::uid());
+        let tab = TermTab { id: nid.clone(), proj: x.proj.clone(), title: x.title.clone(), cmd: Some(cmd), cwd: x.cwd.clone(), surf: TermSurface::new(cx), pty: None, run: Some(RunState::Queued), heavy: x.heavy, after: None, env: x.env.clone(), url: None };
+        self.terms.push(tab);
+        self.active_term = Some(nid); self.show_term = true;
+        self.schedule(cx); cx.notify();
+    }
     /// A command in its own terminal tab (Run tasks, "continue in terminal").
     pub fn run_in_terminal(&mut self, title: &str, cmd: &str, cx: &mut Context<Self>) {
         let t = crate::core::tasks::RunTask { id: "cmd".into(), group: "Scripts", title: title.into(), cmd: cmd.into(), heavy: false, needs: vec![], steps: vec![] };
@@ -244,7 +262,7 @@ impl Workspace {
                 .on_click(cx.listener(|w, _, _, cx| { w.term_max = !w.term_max; cx.notify(); }))))
             .when(matches!(run, Some(RunState::Running) | Some(RunState::Queued)), |d| d.child(chip(t).id("term-stop").child(icon("stop", 12., t.mu)).child("Stop").on_click(cx.listener(move |w, _, _, cx| { if let Some(x) = w.terms.iter_mut().find(|x| x.id == a2) { if let Some(p) = x.pty.as_mut() { p.kill(); } x.run = Some(RunState::Stopped); } cx.notify(); }))))
             .when(run == Some(RunState::Fail), |d| d.child(chip(t).id("term-fix").child(icon("spark", 12., t.clay)).child("Ask Claude to fix").on_click(cx.listener(move |w, _, _, cx| w.ask_fix(&a3, cx)))))
-            .when(matches!(run, Some(RunState::Ok | RunState::Fail | RunState::Stopped | RunState::Skipped)), |d| d.child(chip(t).id("term-again").child(icon("play", 12., t.mu)).child("Run again").on_click(cx.listener(move |w, _, _, cx| { let x = w.terms.iter().find(|x| x.id == a4).map(|x| (x.title.clone(), x.cmd.clone())); if let Some((title, Some(cmd))) = x { w.run_in_terminal(&title, &cmd, cx); } }))));
+            .when(matches!(run, Some(RunState::Ok | RunState::Fail | RunState::Stopped | RunState::Skipped)), |d| d.child(chip(t).id("term-again").child(icon("play", 12., t.mu)).child("Run again").on_click(cx.listener(move |w, _, _, cx| { w.run_again(&a4, cx); }))));
         let body: AnyElement = match cur {
             Some(x) => { let (id, focus, bounds) = (x.id.clone(), x.surf.focus.clone(), x.surf.bounds.clone()); let f2 = focus.clone();
                 cliterm::mouse_and_paste(div().id("termhost"), x.id.clone(), cx).track_focus(&focus).flex_1().min_h_0().px(px(8.)).pt(px(6.)).pb(px(4.)).relative().overflow_hidden()

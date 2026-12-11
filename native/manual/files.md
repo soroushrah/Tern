@@ -1,0 +1,130 @@
+# Files and the file tree
+
+The file tree (left of the editor) shows the project's folders and files and is where the user manages them: select with click / ⌘-click / ⇧-click / arrows, make new files and folders, rename, duplicate, copy / cut / paste (also to and from Finder), drag to move, drop from Finder to copy, Move to…, Move to Trash with ⌘Z to put back, copy paths, reveal in Finder, open a terminal or a search in a folder, and hand files to Claude. Everything also works in a project on another Mac (the work runs on that Mac). Claude can move, rename and trash files the same way with the tool tern_files.
+
+## Showing the tree
+
+- Rail Folder button, or "Toggle Project Panel" (default ⌘1), shows / hides it. "Agent Mode: hide the file tree, give Claude the room" (⌘⌥A) hides it and maximizes Claude.
+- It is shown only while the center view is the Editor (Databases / Docker / Web show their own side panel there). The rail Folder button returns to the Editor with the tree.
+- Header: project color dot, project name, and the git branch.
+- Width: drag its right edge (160–520 px).
+
+## What the rows show
+
+- Folders first, then files, each sorted alphabetically ignoring case. Only `.git` and `.DS_Store` are hidden; dotfiles (`.env`, `.github`…) are shown. Ignored folders such as node_modules are shown too.
+- Each file has a small type badge: PHP, BLD (.blade.php), TS, TSX, JS (js/jsx/mjs), PY, RS, { } (json), MD, ENV (.env, .env.*), YML, SQL, TML (toml), CSS, HTM, SH (sh/zsh), LCK (*.lock, package-lock.json), XML, JVA, KT (kt/kts), PRP (.properties), VUE, else TXT.
+- Git state colors the name with a letter: M amber (modified), A green (added), U green (untracked), D red (deleted), R blue (renamed). A collapsed folder that contains changes gets an amber dot.
+- A clay dot marks files Claude changed in this project. The file open in the editor is highlighted; selected rows are light blue.
+
+## Selecting (click, ⌘-click, ⇧-click, arrows)
+
+- Click a file: selects it and opens it in the editor, but the keyboard stays in the tree (arrows, Enter, ⌘C… keep working); click into the editor to type.
+- Click a folder: selects it and opens / closes it.
+- ⌘-click adds or removes a row from the selection. ⇧-click selects the range from the last clicked row (the anchor) to this one.
+- ↑ / ↓ move the selection (with ⇧ they extend it). → opens a folder; ← closes an open folder, or on a file jumps to its parent folder. Enter renames (only with exactly one row selected). Esc clears the selection.
+- Actions without a selection use the file open in the editor.
+
+## Keys in the tree
+
+These act on the selected files while the tree has keyboard focus:
+- ⌘C Copy, ⌘X Cut, ⌘V Paste (into the selected folder, or the selected file's folder, or the project root), ⌘Z puts back the last batch moved to the Trash. These keys are fixed.
+- The shortcut actions "Duplicate Line (in the file tree: the files)" (default ⌘D), "Delete Line (in the file tree: files to the Trash)" (default ⌘⌫) and "Rename (symbol, or a file in the tree)" (default ⇧F6) act on files when the tree has focus: Duplicate duplicates the first selected file or folder, Delete Line moves the selection to the Trash (with the same checks as the menu), Rename starts renaming (one item only). Their keys follow the user's shortcut settings, and the right-click menu shows the current key.
+
+## Right-click menu
+
+Right-click a row (it becomes the selection unless it was already selected; with several rows selected the menu is about all of them). Right-click on empty space in the tree is about the project root and shows fewer items. Items, top to bottom:
+- "New File…", "New Folder…", "New file with Claude…" (in the clicked folder, or the clicked file's folder, or the root).
+- On items only: "Rename…" (↩; only with one item), "Duplicate" (shows its key), "Copy" (⌘C), "Cut" (⌘X).
+- "Paste" (⌘V).
+- On items only: "Move to…", "Move to Trash" (red, shows its key), "Copy Path", "Copy Relative Path".
+- "Reveal in Finder" (not shown for projects on another Mac), "Open Terminal Here", "Find in This Folder…".
+- "Ask Claude about this" / "Ask Claude about these" / "Ask Claude about the project" (on empty space).
+
+## New File… and New Folder…
+
+- A name box appears in the tree under the target folder (the folder opens). File placeholder: "File name, e.g. utils.ts (folders/ are made too)"; folder placeholder "Folder name".
+- Slashes make intermediate folders: `lib/utils/date.ts` creates `lib/utils/` and the file.
+- Enter creates it: a new file opens in the editor, a new folder opens in the tree; the new item is selected. Esc cancels.
+- An empty name, ".", ".." are ignored. A name that exists gives "<name> exists already".
+
+## Rename…
+
+- Enter, ⇧F6 (Rename) or "Rename…" opens a name box on the row with the name selected up to the extension (the whole name for folders), as Finder does.
+- Enter renames, Esc cancels. A "/" in the name is refused: "A name cannot have a slash (use Move to… or drag it)". A name already taken is refused ("<name> exists already"), except a change of upper / lower case only.
+- Open tabs of the file (or of files inside a renamed folder) follow: unsaved edits are saved, then the tab reopens at the new path. Expanded folders and the selection follow too.
+- After renaming a code file (rs, ts, tsx, js, jsx, mjs, py, php, java, kt, go, rb, swift, c, h, cpp, hpp, cs, vue, svelte, scala, dart, m, mm, ex, exs) or any folder, a bar under the tree shows "old → new" with an "Update references" chip and ×. "Update references" puts into the Claude message box: "I renamed / moved `a` to `b`. Find and update every import, path and reference to it in this project (code, configs, docs), then check it still builds." The user then sends it. × dismisses the bar.
+
+## Duplicate
+
+Copies the first selected item (or the open file) next to itself with a free Finder-style name: "report copy.pdf", then "report copy 2.pdf"…. Folders are copied whole. Runs in the background with progress.
+
+## Copy, Cut, Paste (also with Finder)
+
+- Copy / Cut put the files on the macOS clipboard too, so they can be pasted in Finder. Toast "Copied N items (paste here, or in Finder)" / "Cut N items…".
+- Paste uses Tern's own copy or cut if the Mac clipboard has not changed since; otherwise it pastes whatever files Finder (or another app) copied. Nothing there: "Nothing to paste: copy files here or in Finder first".
+- Cut then Paste moves the files and clears Tern's clipboard. Copy then Paste copies. A move to or from another Mac copies everything first and removes the originals only after everything arrived (so a failed transfer leaves them where they were).
+- Pasting into the folder the files came from keeps both (a "copy" name) without asking.
+- Files of a project on another Mac: Copy / Cut work inside Tern at once; for Finder they are first brought to this Mac (into `~/.tern/clipboard/<id>/`), with "Bringing files to this Mac…" progress under the tree, then "Copied (paste here, or in Finder)".
+
+## Drag and drop
+
+- Drag rows (a multi-selection drags all selected rows) onto a folder row, onto a file row (= that file's folder) or onto empty tree space (= the project root): they move there. A folder cannot go into itself or one of its own subfolders; dropping into the folder it is already in does nothing. Folder rows highlight while something is dragged over them.
+- Drag files or folders from Finder or the desktop onto a folder row, file row or empty space: they are copied there (never moved).
+- Dropping files from Finder on any other part of the window adds them as `@path` references in the Claude message box instead.
+
+## Name clashes (Replace / Keep both / Skip)
+
+When pasted, dropped or moved items have names that already exist in the target folder, a card asks: "N names are already in <folder>" (or "1 name is…") with up to 6 of the names, and buttons "Cancel", "Skip those" (only the clashing ones are left out), "Keep both" (clashing ones get a "copy" name) and "Replace" (red; the existing items with those names go to the Trash first, then the new ones take their place; ⌘Z in the tree, or Finder's Put Back, brings the old ones back. Nothing is deleted for good. If they cannot be moved to the Trash: "Could not replace: …" and nothing is copied or moved).
+
+## Copy / move progress
+
+Copies and moves run in the background; a bar under the tree shows "Copying N items… X%" or "Moving N items… X%". At the end the moved / copied items are selected and a toast says "Copied N items" / "Moved N items". Moving code files shows the "Update references" bar (see Rename…). Open tabs of moved files follow them.
+
+## Move to…
+
+A dialog "Move N items to…" with a filter box ("Move to which folder? Type to filter") listing the project's folders (the root first; .git, node_modules, target, vendor, .next, dist, build, .gradle, .idea, __pycache__, .venv, Pods, DerivedData are left out; at most 200 shown). Click a folder to move there (same clash card as above). Cancel closes it.
+
+## Move to Trash and ⌘Z (delete)
+
+- Items go to the macOS Trash (Finder's "Put Back" works too). The project folder itself cannot be deleted.
+- One plain file goes immediately: "Moved 1 item to the Trash · ⌘Z in the tree puts it back".
+- Several items, a folder, or a code file (or folder) that other files still mention first show a card "Move N items to the Trash?" with the names (up to 6), "⌘Z in the tree, or Finder's Put Back, brings them back.", and buttons "Cancel" / "Move to Trash" (red).
+- The mentions check: in a git project, Tern searches the tracked files (`git grep`) for the item's name without extension as a whole word (names shorter than 3 letters are not checked). Each hit shows in amber: "X is mentioned in N files: a, b, c, …", the card gets a red border, and a third button "Ask Claude to clean up first" puts into the Claude message box: "I want to delete `x`. Other files still use it: update or remove those uses so nothing breaks, then delete it." Outside a git repository there is no mentions check.
+- Open tabs of deleted files close.
+- ⌘Z in the tree puts back the last batch ("Put back N items"); each further ⌘Z goes one batch earlier; with nothing left: "Nothing to put back". ⌘Z only works while the tree has keyboard focus (click a row first).
+
+## Copy Path, Copy Relative Path, Reveal in Finder
+
+- "Copy Path": the absolute path (for another Mac's project, the path on that Mac). Toast "Path copied".
+- "Copy Relative Path": relative to the project root. Toast "Relative path copied".
+- "Reveal in Finder": shows the item in Finder. Not offered for projects on another Mac.
+
+## Open Terminal Here, Find in This Folder…
+
+- "Open Terminal Here": a new terminal tab named after the folder, started in that folder (on the other Mac for a remote project). Topic terminal.
+- "Find in This Folder…": opens Search Everywhere on the Text tab limited to that folder; a scope chip with the folder name and × shows it, and × widens the search to the whole project. "Find in Files" (default ⌃⇧F) with the tree focused does the same for the selected folder. Topic search.
+
+## Claude and files
+
+- "Ask Claude about this / these / the project": puts `@relative/path` references (or `@` the project root) followed by " — " into the Claude message box and opens the Claude panel; the user types the question.
+- "New file with Claude…": a dialog "New file in <folder> with Claude" with the box "What should the new file do? Claude picks the name and follows the project's style". Enter puts into the message box: "Create a new file in `dir/`: <what>. Pick a fitting name, follow this project's existing style and conventions (look at nearby files first), and wire it in where needed." Esc or Cancel closes it. (Messages placed in the box are not sent automatically; the user sends them.)
+- "Update references" after a rename or move, and "Ask Claude to clean up first" before a delete (above).
+
+## tern_files: Claude moving, renaming and trashing files
+
+Claude should prefer the tool tern_files to `mv` / `rm` for the user's files: open tabs follow a move or rename, and trashed items go to the Mac's Trash where the user can put them back with ⌘Z in the tree.
+- `{"op": "move", "paths": [...], "to": "folder"}`: moves the paths into that folder (created if missing).
+- `{"op": "rename", "paths": ["one/path"], "to": "newname"}`: a name without "/" renames in the same folder; a path moves it there. Exactly one path.
+- `{"op": "trash", "paths": [...]}`: to the Trash; the user sees "Claude moved N items to the Trash · ⌘Z in the tree puts them back".
+- Paths may be relative to the project or absolute; everything (also `to`) must be inside the project, and the project folder itself cannot be trashed.
+- A target name that exists is refused ("X exists already"); there is no clash card. tern_files does not run the mentions check and does not show the "Update references" bar: after moving or renaming code, Claude should update imports and references itself, and before trashing code check for uses.
+- It asks the user first (an Allow card) unless allowed. In a project on another Mac it acts on that Mac with that Mac's paths.
+- New files and copies are not part of tern_files: Claude writes files with its normal tools.
+
+## Files changed by others
+
+Files changed on disk by Claude, git, a formatter or another program reload in the open editor unless they have unsaved edits. The tree reloads folders after Tern's own file operations and git status refreshes on save, project switch, rename / move / trash, commit and review actions.
+
+## Projects on another Mac
+
+Folder listings and every file operation (new, rename, duplicate, trash and put back, Move to…, the mentions check) run on the other Mac. Copy and move work in every direction: within that Mac (done there), from this Mac or Finder into the remote project (uploaded in pieces with progress), from the remote project into a local project or to Finder (downloaded with progress), and between two different Macs (through this one). Cut / paste between Macs, in every direction, removes the originals after everything arrived. "Reveal in Finder" is hidden; "Copy Path" gives the other Mac's path. Topic remote.

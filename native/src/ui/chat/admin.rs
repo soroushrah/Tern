@@ -167,7 +167,7 @@ impl Workspace {
                 let mut names = vec!["Default".to_string(), "Explanatory".into(), "Learning".into()];
                 for d in [format!("{}/.claude/output-styles", crate::backend::extras::home()), format!("{root}/.claude/output-styles")] { for e in std::fs::read_dir(d).into_iter().flatten().flatten() { let n = e.file_name().to_string_lossy().to_string(); if let Some(x) = n.strip_suffix(".md") { if !names.iter().any(|y| y == x) { names.push(x.into()); } } } }
                 let cur = o["outputStyle"].as_str().filter(|x| !x.is_empty()).unwrap_or("Default").to_string();
-                b.push(small("How Claude writes its answers. Applies from the next message.".into()));
+                b.push(small("How Claude writes its answers. Applies when the session next starts (a new session, or ↻ Restart).".into()));
                 for n in names { let on = n == cur; let (p2, n2) = (path.clone(), n.clone());
                     b.push(div().id(SharedString::from(format!("style-{n}"))).relative().child(probe(format!("adm-style-{n}"))).flex().items_center().gap(px(10.)).px(px(12.)).py(px(8.)).rounded(px(10.)).border_1().bg(if on { t.sel_soft } else { t.chip }).border_color(if on { t.clay } else { t.bd }).child(div().flex_1().font_weight(FontWeight::SEMIBOLD).child(n.clone())).when(on, |d| d.child(div().text_color(t.clay).child("✓")))
                         .on_click(cx.listener(move |w, _, _, cx| { let n3 = n2.clone(); w.update_settings(&p2, |x| unset(x, "outputStyle", json!(if n3 == "Default" { "" } else { n3.as_str() })), cx); w.flash(&format!("Output style: {n2} (from the next session start)"), cx); })).into_any_element()); }

@@ -362,7 +362,8 @@ impl Workspace {
             "model" => { clear(self, window, cx); self.open_choice("model", sid, window, cx); }
             "effort" => { clear(self, window, cx); if ["low", "medium", "high", "xhigh", "max"].contains(&rest) { self.set_effort(sid, rest, cx); } else { self.open_choice("effort", sid, window, cx); } }
             "vim" => { clear(self, window, cx); self.saved.settings.vim_input = !self.saved.settings.vim_input; let on = self.saved.settings.vim_input; self.flash(if on { "Vim keys on — Esc for normal mode" } else { "Vim keys off" }, cx); }
-            "color" => { clear(self, window, cx); const C: [&str; 6] = ["#e08a63", "#7aa2ff", "#8fd19e", "#b794f6", "#f2b66d", "#f08aa0"]; let cur = self.sess(sid).and_then(|s| s.color.clone()).unwrap_or_default(); let i = C.iter().position(|c| *c == cur).map(|i| i + 1).unwrap_or(0) % C.len(); let c = if rest.is_empty() { C[i].to_string() } else { rest.to_string() }; self.set_color(sid, &c); }
+            "color" => { clear(self, window, cx); const C: [&str; 6] = ["#e08a63", "#7aa2ff", "#8fd19e", "#b794f6", "#f2b66d", "#f08aa0"]; let cur = self.sess(sid).and_then(|s| s.color.clone()).unwrap_or_default(); let i = C.iter().position(|c| *c == cur).map(|i| i + 1).unwrap_or(0) % C.len(); let named = match rest.trim().to_lowercase().as_str() { "red" => "#f08a8a", "orange" => "#e08a63", "yellow" => "#f2c76d", "green" => "#8fd19e", "blue" => "#7aa2ff", "purple" | "violet" => "#b794f6", "pink" => "#f08aa0", "cyan" | "teal" => "#5fd3d0", "gray" | "grey" => "#98a0b0", _ => "" };
+                let c = if rest.is_empty() { C[i].to_string() } else if !named.is_empty() { named.to_string() } else { rest.to_string() }; self.set_color(sid, &c); }
             "focus" => { clear(self, window, cx); let on = self.ui(sid).map(|u| { u.focus_mode = !u.focus_mode; u.focus_mode }).unwrap_or(false); self.flash(if on { "Focus: only answers" } else { "Showing everything" }, cx); }
             "terminal" | "cli" => { clear(self, window, cx); if cli { self.show_cli_term(sid, true, cx); } else { self.continue_in_terminal(sid, cx); } }
             "reload-plugins" | "restart" => { clear(self, window, cx); self.restart_session(sid, cx); }
@@ -580,7 +581,7 @@ impl Workspace {
                 .child(iconbtn(t).id("new-wt").hover(|s| s.bg(t.hover)).text_color(t.green).child("⎇").on_click(cx.listener(|w, _, _, cx| w.new_worktree_session(cx)))))
             .child(div().flex_1())
             // the databases Claude can use in this project (Tern's database tools): click opens Databases
-            .children({ let conns = self.db_conns(); (!conns.is_empty()).then(|| { let tip: SharedString = format!("Claude can use: {} (as each connection allows). Sessions started before a connection was added get it when restarted.", conns.iter().map(|c| c.name.clone()).collect::<Vec<_>>().join(", ")).into();
+            .children({ let conns = self.db_conns(); (!conns.is_empty()).then(|| { let tip: SharedString = format!("Claude can use: {} (as each connection allows). Every session sees new connections at once.", conns.iter().map(|c| c.name.clone()).collect::<Vec<_>>().join(", ")).into();
                 div().id("chat-db").relative().child(probe("chat-db")).cursor_pointer().h(px(26.)).px(px(8.)).mr(px(6.)).flex().items_center().gap(px(5.)).rounded(px(8.)).bg(t.chip).text_size(px(12.)).text_color(t.mu).hover(|s| s.bg(t.hover))
                     .child(icon("database", 13., t.blue)).child(if conns.len() == 1 { conns[0].name.clone() } else { format!("{} databases", conns.len()) })
                     .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(tip.clone()).build(window, cx))
@@ -939,7 +940,10 @@ impl Workspace {
 
     #[allow(clippy::too_many_arguments)]
     fn composer(&mut self, t: &Theme, p: &crate::core::store::Project, s: &Session, multi: bool, ghost: Option<String>, input: Entity<TextareaState>, focused: bool, imgs: Vec<String>, improving: bool, undo: Option<String>, expand: bool, cx: &mut Context<Self>) -> AnyElement {
-        let sid = s.id.clone(); let busy = is_busy(s); let cli = s.engine.as_deref() == Some("cli");
+        let sid = s.id.clone(); let busy = is_busy(s);
+        // a remote project's Claude always runs the Stream engine on the other Mac: no CLI chip there
+        let remote_proj = crate::core::remote::is_remote(&p.root);
+        let cli = s.engine.as_deref() == Some("cli") && !remote_proj;
         let draft_empty = self.draft(&sid).trim().is_empty();
         let mode = s.pending_mode.as_ref().map(|m| format!("{} → {} after this turn", mode_label(&s.mode), mode_label(m))).unwrap_or(mode_label(&s.mode).to_string());
         let rate = self.chat.rate_five.clone();
@@ -976,7 +980,7 @@ impl Workspace {
                 .child(ghostb("find", "Search in this chat (⌘F)").child(icon("search", 13., t.mu)).on_click(on!(|w, s, window, cx| { if w.panes_ui.get(s).is_some_and(|u| u.find.is_some()) { if let Some(u) = w.ui(s) { u.find = None; u.ui_ver += 1; } cx.notify(); } else { w.open_find(s, window, cx); } }))))
             .child(chipb("mode").flex_shrink(1.).min_w(px(40.)).when_some(mode_col, |d, c| d.text_color(c).bg(c.opacity(0.12))).child(icon("pencil", 13., mode_col.unwrap_or(t.mu))).child(div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(mode))
                 .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(format!("{mode_full} · click to change (⇧Tab)")).build(window, cx)).on_click(on!(|w, s, _, cx| w.toggle_mode(s, cx))))
-            .child(chipb("engine").when(cli, |d| d.text_color(t.clay)).child(if cli { "CLI" } else { "Stream" }).on_click(on!(|w, s, _, cx| { let e = if w.sess(s).is_some_and(|x| x.engine.as_deref() == Some("cli")) { "stream" } else { "cli" }; w.set_engine(s, e, cx); })))
+            .when(!remote_proj, |d| d.child(chipb("engine").when(cli, |d| d.text_color(t.clay)).child(if cli { "CLI" } else { "Stream" }).on_click(on!(|w, s, _, cx| { let e = if w.sess(s).is_some_and(|x| x.engine.as_deref() == Some("cli")) { "stream" } else { "cli" }; w.set_engine(s, e, cx); }))))
             .when(cli, |d| d.child(ghostb("cliscreen", "The real Claude CLI behind this chat").when(s.cli_term.is_some(), |d| d.bg(t.sel_soft)).child(icon("term", 13., t.mu)).on_click(on!(|w, s, _, cx| { let on = w.sess(s).is_some_and(|x| x.cli_term.is_none()); w.show_cli_term(s, on, cx); }))))
             ;
         let row = left
@@ -1035,7 +1039,7 @@ impl Workspace {
             out.push(div().absolute().occlude().inset_0().bg(t.scrim).flex().items_center().justify_center().child(div().w(fit_w(420.)).p(px(18.)).rounded(px(14.)).bg(t.modal).border_1().border_color(t.bd2).flex().flex_col().gap(px(14.))
                 .child(div().child("Skip permissions starts Claude with --dangerously-skip-permissions: it runs any command and edits any file without asking. Continue?"))
                 .child(div().flex().gap(px(8.)).justify_end().child(ghost(t).id("byp-no").child("Cancel").on_click(cx.listener(move |w, _, _, cx| { w.confirm_bypass_for = None; let _ = &s1; cx.notify(); })))
-                    .child(primary(t).id("byp-yes").child("Continue").on_click(cx.listener(move |w, _, _, cx| { w.confirm_bypass_for = None; w.set_mode(&s2, "bypassPermissions", cx); }))))).into_any_element());
+                    .child(primary(t).id("byp-yes").child("Continue").on_click(cx.listener(move |w, _, _, cx| { w.confirm_bypass_for = None; w.confirm_bypass = true; w.set_mode(&s2, "bypassPermissions", cx); }))))).into_any_element());
         }
         out
     }
