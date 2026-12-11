@@ -99,7 +99,8 @@ steps) in their own words. Text read from apps is passed to Claude as data, mark
   running the checks…" (or `tern_inbox` op stop_checks) stops them: that is neither a pass nor a failure — no fix round,
   and the report goes out with "Tern's checks: stopped by the user before they finished".
 - Stopping a worker (Stop, Esc — also in the middle of a command) keeps its task for a moment: a correction sent to it
-  now goes on with the same task, as steering does in the CLI. If nothing follows, within a minute the task ends as
+  now goes on with the same task, as steering does in the CLI (Tern's own messages — reports, tasks — do not count). If
+  nothing follows, within a minute or so the task ends as
   "stopped": the manager hears it with what it had said so far, its Inbox item has the files it changed so far (to look
   at or commit), nothing is checked or sent back, and its next waiting task does not start by itself (it starts with
   the worker's next task or message; `tern_sessions` lists waiting tasks). A cancelled task (`tern_task_cancel`) hands

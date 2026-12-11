@@ -24,7 +24,7 @@ pub struct AutoState {
     pub boot: u64,
     pub reconciled: bool,
     /// tasks "working" whose session was not busy at the last tick (dead at the next one)
-    pub suspect: std::collections::HashSet<String>,
+    pub suspect: std::collections::HashMap<String, u32>,
 }
 
 /// An automation turned on, made or given a new trigger: a daily job waits for its next time (never runs at once
@@ -69,8 +69,10 @@ impl Workspace {
         if !self.auto.reconciled { self.auto.reconciled = true; self.team_reconcile(cx); }
         let busy = |w: &Self, sid: &str| w.sess(sid).is_some_and(|s| matches!(s.convo.status, crate::core::session::Status::Working | crate::core::session::Status::Waiting));
         let idle: Vec<(String, String)> = self.saved.projects.iter().flat_map(|p| p.team.iter()).filter(|t| t.status == "working").filter(|t| !busy(self, &t.to) && !self.checkpoint_pending(&t.to)).map(|t| (t.id.clone(), t.to.clone())).collect();
-        let dead: Vec<String> = idle.iter().filter(|(id, _)| self.auto.suspect.contains(id)).map(|(_, s)| s.clone()).collect();
-        self.auto.suspect = idle.into_iter().map(|(id, _)| id).collect();
+        // looks in a row: 2 (20–40 s), or 4 after the user's Stop (time to type a correction)
+        let counts: std::collections::HashMap<String, u32> = idle.iter().map(|(id, _)| (id.clone(), self.auto.suspect.get(id).copied().unwrap_or(0) + 1)).collect();
+        let dead: Vec<String> = idle.iter().filter(|(id, s)| counts[id] >= if self.chat.user_stopped.contains(s) { 4 } else { 2 }).map(|(_, s)| s.clone()).collect();
+        self.auto.suspect = counts;
         for sid in dead { let why = if self.chat.user_stopped.contains(&sid) { "Stopped before it finished." } else { "Its session stopped working on it without finishing (it crashed, or its turn ended early)." }; self.team_task_died(&sid, why, cx); }
         if std::env::var("TERN_NO_ENGINE").is_ok() && std::env::var("TERN_AUTOMATION_FAKE").is_err() { return }
         let now = au::now();

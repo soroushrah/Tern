@@ -50,7 +50,7 @@ pub fn stop_checks(iid: &str) {
 impl Workspace {
     /// This turn's checkpoint (still being made) belongs to this task. True: one is coming.
     fn claim_checkpoint(&mut self, sid: &str, tid: &str) -> bool {
-        match self.chat.verify_task.get_mut(sid).and_then(|q| q.back_mut()) { Some(slot) => { if slot.is_none() { *slot = Some(tid.to_string()); } true } None => false }
+        match self.chat.verify_task.get_mut(sid).and_then(|q| q.back_mut()) { Some(slot) if slot.is_none() => { *slot = Some(tid.to_string()); true } Some(slot) => slot.as_deref() == Some(tid), None => false }
     }
     pub fn checkpoint_pending(&self, sid: &str) -> bool { self.chat.verify_task.get(sid).is_some_and(|q| !q.is_empty()) }
     pub fn project_by_id(&self, pid: &str) -> Option<&store::Project> { self.saved.projects.iter().find(|p| p.id == pid) }
@@ -124,6 +124,8 @@ impl Workspace {
             if self.chat.cancel_deliver.remove(sid) { self.team_deliver(sid, cx); }
             self.auto_session_done(&p.id, sid, cx); return
         }
+        // a turn started by Tern's own message (a report) while the user's Stop stands: the stopped task stays stopped
+        if self.chat.user_stopped.contains(sid) && p.team.iter().any(|t| t.to == sid && t.status == "working") { self.team_task_died(sid, "Stopped before it finished.", cx); self.auto_session_done(&p.id, sid, cx); return }
         if let Some(t) = p.team.iter().find(|t| t.to == sid && t.status == "working").cloned() {
             let report = team::last_answer(&s.convo.msgs);
             if let Some(x) = self.project_by_id_mut(&p.id).and_then(|q| q.team.iter_mut().find(|x| x.id == t.id)) { x.status = if failed { "failed".into() } else { "done".into() }; x.done_at = Some(team::now()); x.report = Some(report.clone()); }
@@ -174,8 +176,9 @@ impl Workspace {
             found = Some((it.id.clone(), it.kind.clone()));
         }
         self.persist(); cx.notify();
+        let more = self.chat.verify_task.get(sid).is_some_and(|q| q.iter().any(|x| x.as_deref() == Some(t.id.as_str())));
         match found {
-            Some((iid, k)) if k == "task" => self.team_verify(&p.id, &iid, cx),
+            Some((iid, k)) if k == "task" => { if !more { self.team_verify(&p.id, &iid, cx) } }
             // a run's work changed files by shell commands only: checked now that they are known
             Some((iid, _)) => { let has = self.project_by_id(&p.id).and_then(|q| q.inbox.iter().find(|i| i.id == iid)).is_some_and(|i| !i.files.is_empty() && !i.failed && i.checks.is_empty()); if has && self.chat.verified.insert(iid.clone()) { self.inbox_run_checks(&p.id, &iid, cx); } }
             None => {}
@@ -214,6 +217,7 @@ impl Workspace {
         let so_far = self.sess(sid).map(|s| team::last_answer(&s.convo.msgs)).unwrap_or_default();
         let report = if so_far.trim().is_empty() { why.to_string() } else { format!("{why}\n\nWhat it had said so far:\n{so_far}") };
         if let Some(x) = self.project_by_id_mut(&p.id).and_then(|q| q.team.iter_mut().find(|x| x.id == t.id)) { x.status = "stopped".into(); x.done_at = Some(team::now()); x.report = Some(report.clone()); x.waiter = false; }
+        if let Some(q) = self.chat.verify_task.get_mut(sid) { for x in q.iter_mut() { if x.as_deref() == Some(t.id.as_str()) { *x = None; } } }
         let title = self.sess(sid).map(|s| s.title.clone()).unwrap_or("A session".into());
         if !t.from.is_empty() && t.from != sid && self.sess(&t.from).is_some() { self.send(format!("{}{title} · {} (task {}, stopped)\n\n{report}", team::REPORT_MARK, t.title, t.id), Some(t.from.clone()), vec![], cx); }
         // what it changed before it stopped (its checkpoints, its edits), to look at or commit
@@ -223,7 +227,7 @@ impl Workspace {
             Some(run) => {
                 // the run ends only when it was waiting on this task (not when it has moved on, e.g. to an Ask me)
                 let waiting_on_it = self.saved.automations.iter().find(|a| a.runs.iter().any(|r| r.id == run)).and_then(|a| a.runs.iter().find(|r| r.id == run).map(|r| (a.id.clone(), r.status == "running" || (r.status == "waiting" && !matches!(a.steps.get(r.at), Some(crate::core::automation::Step::AskMe { .. }))))));
-                if let Some((aid, true)) = waiting_on_it { self.auto_finish(&aid, &run, "failed", why, cx); }
+                if let Some((aid, true)) = waiting_on_it { let st = if self.chat.user_stopped.contains(sid) { "stopped" } else { "failed" }; self.auto_finish(&aid, &run, st, why, cx); }
             }
             None => { self.inbox_add(&p.id, InboxItem { id: format!("i{}", store::uid()), kind: "task".into(), title: format!("{title} · {}", t.title), summary: report, sid: Some(sid.to_string()), task: Some(t.id.clone()), files, state: "new".into(), created: team::now(), failed: true, asked: t.brief.clone(), ..Default::default() }, cx); }
         }
@@ -237,7 +241,10 @@ impl Workspace {
         for p in self.saved.projects.iter_mut() { for t in p.team.iter_mut().filter(|t| t.to == sid && (t.status == "sent" || t.status == "working") && task.is_none_or(|x| x == t.id)) { ended.push(t.clone()); t.status = "cancelled".into(); t.done_at = Some(team::now()); t.report = Some(why.to_string()); } }
         let title = self.sess(sid).map(|s| s.title.clone()).unwrap_or("a session".into());
         for t in ended {
-            if t.status == "working" && task.is_some() { self.chat.cancel_deliver.insert(sid.to_string()); self.stop(sid, cx); }
+            if t.status == "working" && task.is_some() {
+                if self.sess(sid).is_some_and(|s| matches!(s.convo.status, crate::core::session::Status::Working | crate::core::session::Status::Waiting)) { self.chat.cancel_deliver.insert(sid.to_string()); self.stop(sid, cx); }
+                else { self.chat.user_stopped.remove(sid); self.team_deliver(sid, cx); }
+            }
             if !t.from.is_empty() && t.from != sid && by != Some(t.from.as_str()) && self.sess(&t.from).is_some() { self.send(format!("{}{title} · {} (task {}, cancelled)\n\n{why}", team::REPORT_MARK, t.title, t.id), Some(t.from.clone()), vec![], cx); }
             if let Some(run) = t.run.clone() { if let Some(aid) = self.saved.automations.iter().find(|a| a.runs.iter().any(|r| r.id == run)).map(|a| a.id.clone()) { self.auto_finish(&aid, &run, "failed", why, cx); } }
         }
@@ -289,7 +296,7 @@ impl Workspace {
                 // one folder runs its checks one set at a time (two `cargo test` in one folder collide)
                 let lock = { static Q: std::sync::Mutex<Option<std::collections::HashMap<String, std::sync::Arc<std::sync::Mutex<()>>>>> = std::sync::Mutex::new(None);
                     let mut q = Q.lock().unwrap_or_else(|e| e.into_inner()); q.get_or_insert_with(Default::default).entry(dir.clone()).or_default().clone() };
-                let _g = loop { if let Ok(g) = lock.try_lock() { break Some(g) } if CHECK_STOPPED.lock().unwrap_or_else(|e| e.into_inner()).contains(&iid_bg) { break None } std::thread::sleep(std::time::Duration::from_millis(200)); };
+                let _g = loop { match lock.try_lock() { Ok(g) => break Some(g), Err(std::sync::TryLockError::Poisoned(e)) => break Some(e.into_inner()), Err(_) => {} } if CHECK_STOPPED.lock().unwrap_or_else(|e| e.into_inner()).contains(&iid_bg) { break None } std::thread::sleep(std::time::Duration::from_millis(200)); };
                 cmds.into_iter().map(|c| {
                     if CHECK_STOPPED.lock().unwrap_or_else(|e| e.into_inner()).contains(&iid_bg) { return (c, false, "Stopped".to_string()) }
                     let out = run_check(&c, &dir, limit, &iid_bg);
