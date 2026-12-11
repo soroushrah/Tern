@@ -53,7 +53,8 @@ pub async fn connect(cfg: DbConn, pass: String) -> Result<Arc<Open>, String> {
 pub fn get(id: &str) -> Option<Arc<Open>> { OPEN.lock().unwrap().as_ref().and_then(|m| m.get(id).cloned()) }
 pub async fn disconnect(id: &str) {
     let o = OPEN.lock().unwrap().as_mut().and_then(|m| m.remove(id));
-    if let Some(o) = o { let mut d = o.db.lock().await; let _ = d.exec("ROLLBACK").await; o.tunnel.lock().unwrap().take(); }
+    // only what is waiting is rolled back (nothing is sent when no transaction is open)
+    if let Some(o) = o { if o.tx.lock().unwrap().0 { let mut d = o.db.lock().await; let _ = d.exec("ROLLBACK").await; } o.tunnel.lock().unwrap().take(); }
     emit(DbUi::Tx { conn: id.to_string(), open: false, pending: 0 });
 }
 

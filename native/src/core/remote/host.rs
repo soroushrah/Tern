@@ -97,6 +97,9 @@ async fn serve(inner: Arc<Inner>, conn: iroh::endpoint::Connection) {
     let no = inner.next.fetch_add(1, Ordering::Relaxed);
     inner.guests.lock().unwrap().insert(no, (name.clone(), guest.clone(), conn.clone()));
     (inner.ui)(HostEv::Joined { name: name.clone(), id: guest.clone() });
+    // extra streams: pages loaded through this Mac (only for a Mac that was let in, like everything else here)
+    let c2 = conn.clone();
+    let tunnels = tokio::spawn(async move { while let Ok((s, r)) = c2.accept_bi().await { tokio::spawn(tunnel_in(s, r)); } });
     // one writer: replies and session output go out in order
     let (tx, mut rx) = mpsc::unbounded_channel::<Msg>();
     let writer = tokio::spawn(async move { while let Some(m) = rx.recv().await { if write_msg(&mut send, &m).await.is_err() { break } } });
@@ -111,7 +114,7 @@ async fn serve(inner: Arc<Inner>, conn: iroh::endpoint::Connection) {
     // gone: its sessions keep running, their output is kept for when it comes back
     for s in inner.sess.lock().unwrap().values_mut() { if s.sink.as_ref().is_some_and(|(n, _)| *n == no) { s.sink = None; } }
     inner.guests.lock().unwrap().remove(&no);
-    writer.abort();
+    writer.abort(); tunnels.abort();
     (inner.ui)(HostEv::Left { name, id: guest });
 }
 
@@ -339,6 +342,8 @@ pub fn call(f: &str, a: &serde_json::Value) -> Result<serde_json::Value, String>
         // the connections of a project worked on from another Mac, for its Claude's database tools here
         // the connections kept on this Mac (for a project worked on from another Mac): read, keep, remove
         "dbstore" => crate::core::db::store::host_call(a)?,
+        // Docker of this Mac, for a remote project's Docker panel and Claude
+        "docker" => crate::core::docker::host_call(a)?,
         "commit" => { let root = s("root"); crate::core::fsx::git(&root, &["add", "-A"])?; crate::core::fsx::git(&root, &["commit", "-m", &s("msg")])?; json!(true) }
         _ => return Err(format!("Tern on the other Mac does not know \"{f}\" (update both Macs to the same version)")),
     })
@@ -370,4 +375,19 @@ fn spawn_proc(inner: &Arc<Inner>, key: &str, tid: &str, bin: &str, args: &[Strin
         push(SessEv::Exited(code));
     });
     Ok(())
+}
+
+/// An extra stream from a guest: connect to the address it names (on this Mac's network), then pass bytes both ways.
+async fn tunnel_in(mut send: iroh::endpoint::SendStream, mut recv: iroh::endpoint::RecvStream) {
+    let Ok(Msg::Tunnel { host, port }) = read_msg(&mut recv).await else { return };
+    let tcp = match tokio::time::timeout(std::time::Duration::from_secs(10), tokio::net::TcpStream::connect((host.as_str(), port))).await {
+        Ok(Ok(t)) => t,
+        Ok(Err(e)) => { let _ = write_msg(&mut send, &Msg::TunnelErr { why: e.to_string() }).await; let _ = send.finish(); return }
+        Err(_) => { let _ = write_msg(&mut send, &Msg::TunnelErr { why: "no answer".into() }).await; let _ = send.finish(); return }
+    };
+    if write_msg(&mut send, &Msg::TunnelOk).await.is_err() { return }
+    let (mut tr, mut tw) = tcp.into_split();
+    let up = async { let _ = tokio::io::copy(&mut recv, &mut tw).await; let _ = tokio::io::AsyncWriteExt::shutdown(&mut tw).await; };
+    let down = async { let _ = tokio::io::copy(&mut tr, &mut send).await; let _ = send.finish(); };
+    tokio::join!(up, down);
 }

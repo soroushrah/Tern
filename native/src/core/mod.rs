@@ -20,3 +20,4 @@ pub mod trust;
 pub mod awake;
 pub mod instance;
 pub mod db;
+pub mod docker;

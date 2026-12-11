@@ -263,7 +263,8 @@ impl Workspace {
         if self.chat.live.contains(sid) && self.engines.alive(sid) { return Ok(()) }
         let p = self.proj_of(sid).ok_or("session not found")?; let s = self.sess(sid).ok_or("session not found")?;
         let st = &self.saved.settings;
-        let o = StartOpts { db_tools: { let remote = crate::core::remote::is_remote(&p.root); self.db_conns_of(p).iter().any(|c| !(remote && c.from_here)) }, cwd: cwd_of(p, Some(s)), resume: s.convo.cli_id.clone(), mode: s.mode.clone(), model: s.model_pref.clone(), effort: s.effort.clone(), fork: s.fork,
+        // Tern's tools (databases, Docker, web) are in every session
+        let o = StartOpts { db_tools: true, cwd: cwd_of(p, Some(s)), resume: s.convo.cli_id.clone(), mode: s.mode.clone(), model: s.model_pref.clone(), effort: s.effort.clone(), fork: s.fork,
             suggest: st.suggest_prompts, add_dirs: s.add_dirs.clone(), chrome: st.chrome, engine_cli: s.engine.as_deref() == Some("cli") && !crate::core::remote::is_remote(&p.root), tap: st.cli_live != Some(false) };
         let cli = o.engine_cli;
         self.engines.start(sid, o, self.tx.clone())?;
@@ -763,6 +764,7 @@ impl Workspace {
             let conns: Vec<crate::core::db::config::DbConn> = self.proj_of(id).map(|p| self.db_conns_of(p)).unwrap_or_default();
             let c = conns.iter().find(|c| c.id == key).or_else(|| conns.iter().find(|c| c.name.eq_ignore_ascii_case(key))).or_else(|| (conns.len() == 1).then(|| &conns[0]));
             c.filter(|c| c.allow.auto_for(input["sql"].as_str().unwrap_or(""))).map(|_| request_id.clone()) }
+            Ev::Perm { request_id, tool, .. } if (tool == "mcp__tern-db__docker_exec" || tool == "mcp__tern-db__docker_action") && self.db.store.docker_allow.change == 2 => Some(request_id.clone()),
             _ => None };
         match &ev {
             Ev::Blocks { touched, .. } if !touched.is_empty() && !wt => {
