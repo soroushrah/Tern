@@ -27,6 +27,8 @@ pub struct TeamTask {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub waiter: bool,
     /// how many times Tern sent it back because its checks failed (fix until the checks pass)
     #[serde(default, skip_serializing_if = "is_zero")] pub fix_round: u32,
+    /// the task this one follows up (a send back, a fix round): its Inbox item carries on that one's
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub parent: Option<String>,
 }
 
 /// Something finished, to look at: a task's report, an automation run, a review.
@@ -53,6 +55,8 @@ pub struct InboxItem {
     #[serde(default, skip_serializing_if = "String::is_empty")] pub asked: String,
     /// the pull request opened for it
     #[serde(default, skip_serializing_if = "Option::is_none")] pub pr: Option<String>,
+    /// the report to send to whoever handed the task out, once Tern has checked the work (with the checks' result)
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub hold: Option<(String, String)>,
 }
 
 pub fn now() -> u64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0) }

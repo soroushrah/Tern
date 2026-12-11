@@ -42,7 +42,7 @@ impl Workspace {
     pub fn team_send(&mut self, pid: &str, from: Option<&str>, to: &str, title: &str, brief: &str, run: Option<String>, cx: &mut Context<Self>) -> Result<TeamTask, String> {
         if from == Some(to) { return Err("A session cannot hand a task to itself".into()) }
         if self.sess(to).is_none() || self.proj_of(to).map(|p| p.id.as_str()) != Some(pid) { return Err("No such session in this project".into()) }
-        let task = TeamTask { files: vec![], waiter: false, fix_round: 0, id: format!("t{}", store::uid()), from: from.unwrap_or("").into(), to: to.into(), title: if title.trim().is_empty() { brief.lines().next().unwrap_or("Task").chars().take(60).collect() } else { title.trim().chars().take(80).collect() },
+        let task = TeamTask { files: vec![], waiter: false, fix_round: 0, parent: None, id: format!("t{}", store::uid()), from: from.unwrap_or("").into(), to: to.into(), title: if title.trim().is_empty() { brief.lines().next().unwrap_or("Task").chars().take(60).collect() } else { title.trim().chars().take(80).collect() },
             brief: brief.to_string(), status: "sent".into(), created: team::now(), done_at: None, report: None, run };
         if let Some(q) = self.project_by_id_mut(pid) { q.team.push(task.clone()); let n = q.team.len(); if n > 300 { q.team.drain(..n - 300); } }
         self.team_deliver(to, cx);
@@ -74,13 +74,22 @@ impl Workspace {
             if let Some(x) = self.project_by_id_mut(&p.id).and_then(|q| q.team.iter_mut().find(|x| x.id == t.id)) { x.status = if failed { "failed".into() } else { "done".into() }; x.done_at = Some(team::now()); x.report = Some(report.clone()); }
             // back to whoever asked
             let waited = self.project_by_id(&p.id).and_then(|q| q.team.iter().find(|x| x.id == t.id)).is_some_and(|x| x.waiter);
-            if !t.from.is_empty() && !waited && self.sess(&t.from).is_some() { self.send(team::report_message(&s.title, &t.id, &t.title, !failed, &report), Some(t.from.clone()), vec![], cx); }
-            // the Inbox: what it did, the files it changed, and the checks Tern runs itself
-            let files: Vec<String> = self.chat.team_touched.get(sid).cloned().unwrap_or_default();
-            let item = InboxItem { pr: None, id: format!("i{}", store::uid()), kind: "task".into(), title: format!("{} · {}", s.title, t.title), summary: report.chars().take(4000).collect(), sid: Some(sid.to_string()), task: Some(t.id.clone()),
-                automation: None, files, checks: vec![], state: "new".into(), created: team::now(), failed, asked: t.brief.clone() };
+            let to_sender = !t.from.is_empty() && !waited && self.sess(&t.from).is_some();
+            let msg = team::report_message(&s.title, &t.id, &t.title, !failed, &report);
+            // an automation's task reports at once (its run goes on); other work reports once Tern checked it
+            if t.run.is_some() && to_sender { self.send(msg.clone(), Some(t.from.clone()), vec![], cx); }
+            // the Inbox: what it did, the files it changed, and the checks Tern runs itself; a follow-up (send back, fix
+            // round) carries on its first item: the same title, what was asked, every file so far
+            let mut files: Vec<String> = self.chat.team_touched.get(sid).cloned().unwrap_or_default();
+            let first = t.parent.as_ref().and_then(|pt| p.inbox.iter().find(|i| i.task.as_deref() == Some(pt.as_str())).cloned());
+            let (title, asked) = match &first {
+                Some(f) => { for x in &f.files { if !files.contains(x) { files.insert(0, x.clone()); } } (f.title.clone(), format!("{}\n\nThen: {} — {}", f.asked, t.title, t.brief.chars().take(600).collect::<String>())) }
+                None => (format!("{} · {}", s.title, t.title), t.brief.clone()),
+            };
+            let item = InboxItem { pr: first.as_ref().and_then(|f| f.pr.clone()), id: format!("i{}", store::uid()), kind: "task".into(), title, summary: report.chars().take(4000).collect(), sid: Some(sid.to_string()), task: Some(t.id.clone()),
+                automation: None, files, checks: vec![], state: "new".into(), created: team::now(), failed, asked, hold: if t.run.is_none() && to_sender { Some((t.from.clone(), msg)) } else { None } };
             let iid = item.id.clone();
-            if t.run.is_none() { self.inbox_add(&p.id, item, cx); self.inbox_run_checks(&p.id, &iid, cx); }
+            if t.run.is_none() { self.inbox_add(&p.id, item, cx); if !self.chat.verify_wait.contains(sid) { self.team_verify(&p.id, &iid, cx); } }
             if !self.window_active { crate::core::files::notify(&format!("{} finished", s.title), &t.title); }
             if let Some(run) = t.run.clone() { self.auto_report(&run, &report, failed, cx); }
         }
@@ -92,22 +101,44 @@ impl Workspace {
     /// A turn's checkpoint is in: the files it changed (also by shell commands) go on that session's newest Inbox item,
     /// except, in a folder shared with other sessions, files another session edited.
     pub fn team_checkpoint(&mut self, sid: &str, cwd: &str, files: &[String], cx: &mut Context<Self>) {
+        self.chat.verify_wait.remove(sid);
         let Some(p) = self.proj_of(sid).cloned() else { return };
-        if files.is_empty() { return }
         // a worktree that changed after its merge has work to merge again
-        if let Some(w) = self.sess_mut(sid).and_then(|s| s.wt.as_mut()) { w.merged = false; }
+        if !files.is_empty() { if let Some(w) = self.sess_mut(sid).and_then(|s| s.wt.as_mut()) { w.merged = false; } }
         let shared = self.sess(sid).is_some_and(|s| s.wt.is_none());
         let others: Vec<String> = if shared { p.sessions.iter().filter(|s| s.id != sid && s.wt.is_none()).flat_map(|s| self.chat.team_touched.get(&s.id).cloned().unwrap_or_default()).collect() } else { vec![] };
         let abs: Vec<String> = files.iter().map(|f| if f.starts_with('/') { f.clone() } else { format!("{}/{}", cwd.trim_end_matches('/'), f) }).filter(|f| !others.contains(f)).collect();
-        // the task whose turn this was: the newest one of this session that just finished (a plain chat turn has none)
+        // the task whose turn this was: the newest one of this session that just finished, and only when this turn was
+        // that task's (a plain chat turn afterwards is not)
         let now = team::now();
-        let Some(t) = p.team.iter().filter(|t| t.to == sid && (t.status == "done" || t.status == "failed") && t.done_at.is_some_and(|d| now.saturating_sub(d) < 600_000)).max_by_key(|t| t.done_at).cloned() else { self.persist(); return };
+        let last_user = self.sess(sid).and_then(|s| s.convo.msgs.iter().rev().find_map(|m| if let crate::core::claude::Msg::User { text, .. } = m { Some(text.clone()) } else { None })).unwrap_or_default();
+        let Some(t) = p.team.iter().filter(|t| t.to == sid && (t.status == "done" || t.status == "failed") && t.done_at.is_some_and(|d| now.saturating_sub(d) < 600_000)).max_by_key(|t| t.done_at).cloned().filter(|t| last_user.contains(&format!("(task {})", t.id))) else { self.persist(); return };
         if let Some(x) = self.project_by_id_mut(&p.id).and_then(|q| q.team.iter_mut().find(|x| x.id == t.id)) { for f in &abs { if !x.files.contains(f) { x.files.push(f.clone()); } } }
         // its Inbox item (a task's, or its run's once that is filed), while it waits for a decision
+        let mut found = None;
         if let Some(it) = self.project_by_id_mut(&p.id).and_then(|q| q.inbox.iter_mut().find(|i| (i.state == "new" || i.state == "seen") && (i.task.as_deref() == Some(t.id.as_str()) || (i.kind == "run" && t.run.is_some() && i.sid.as_deref() == Some(sid) && i.created >= t.created)))) {
             for f in abs { if !it.files.contains(&f) { it.files.push(f); } }
+            if it.kind == "task" { found = Some(it.id.clone()); }
         }
         self.persist(); cx.notify();
+        if let Some(iid) = found { self.team_verify(&p.id, &iid, cx); }
+    }
+    /// The work of an Inbox item is complete (its files known): Tern runs the project's checks on it when it changed
+    /// files, then the report goes to whoever handed the task out with the checks' result (or the work goes back to be
+    /// fixed). Work that changed nothing is not checked, and its report goes at once.
+    pub fn team_verify(&mut self, pid: &str, iid: &str, cx: &mut Context<Self>) {
+        if !self.chat.verified.insert(iid.to_string()) { return }
+        let Some(p) = self.project_by_id(pid).cloned() else { return };
+        let Some(item) = p.inbox.iter().find(|i| i.id == iid).cloned() else { return };
+        if item.files.is_empty() || p.checks.is_empty() || crate::core::remote::is_remote(&p.root) { self.release_report(pid, iid, None, cx); return }
+        self.inbox_run_checks(pid, iid, cx);
+    }
+    /// Send a held report to whoever handed the task out, with Tern's checks (None: none ran).
+    pub fn release_report(&mut self, pid: &str, iid: &str, checks: Option<&[(String, bool, String)]>, cx: &mut Context<Self>) {
+        let Some((to, msg)) = self.project_by_id_mut(pid).and_then(|q| q.inbox.iter_mut().find(|i| i.id == iid)).and_then(|i| i.hold.take()) else { return };
+        let line = match checks { Some(c) if c.iter().all(|x| x.1) => format!("\n\nTern's checks: all pass ({}).", c.iter().map(|x| x.0.clone()).collect::<Vec<_>>().join(", ")), Some(c) => format!("\n\nTern's checks: {} of {} fail ({}). Look before approving.", c.iter().filter(|x| !x.1).count(), c.len(), c.iter().filter(|x| !x.1).map(|x| x.0.clone()).collect::<Vec<_>>().join(", ")), None => String::new() };
+        self.persist();
+        if self.sess(&to).is_some() { self.send(format!("{msg}{line}"), Some(to), vec![], cx); }
     }
     /// Its tasks fail (or one of them): whoever handed them hears it, runs waiting on them end.
     pub fn team_cancel(&mut self, sid: &str, task: Option<&str>, why: &str, cx: &mut Context<Self>) { self.team_cancel_by(sid, task, why, None, cx) }
@@ -125,25 +156,28 @@ impl Workspace {
 
     /// The checks failed on finished work: with the project's "fix until the checks pass", it goes back to the session
     /// that did it with their output, as a new task (up to the project's number of times).
-    fn checks_fix(&mut self, pid: &str, iid: &str, failed: &[(String, String)], cx: &mut Context<Self>) {
-        let Some(p) = self.project_by_id(pid).cloned() else { return };
-        if p.checks_fix == 0 { return }
-        let Some(item) = p.inbox.iter().find(|i| i.id == iid).cloned() else { return };
-        if item.state != "new" && item.state != "seen" { return }
-        let Some(sid) = item.sid.clone() else { return };
+    fn checks_fix(&mut self, pid: &str, iid: &str, failed: &[(String, String)], cx: &mut Context<Self>) -> bool {
+        let Some(p) = self.project_by_id(pid).cloned() else { return false };
+        if p.checks_fix == 0 { return false }
+        let Some(item) = p.inbox.iter().find(|i| i.id == iid).cloned() else { return false };
+        if item.state != "new" && item.state != "seen" { return false }
+        if item.files.is_empty() { return false } // a review, a summary, an answer: nothing of its own to fix
+        let Some(sid) = item.sid.clone() else { return false };
         let task = item.task.as_ref().and_then(|t| p.team.iter().find(|x| &x.id == t)).cloned();
         let round = task.as_ref().map(|t| t.fix_round).unwrap_or(0);
-        if round >= p.checks_fix { return }
+        if round >= p.checks_fix { return false }
         // a fix round that changed nothing (the session explained why instead): another try would change nothing either
-        if round > 0 && task.as_ref().is_some_and(|t| t.files.is_empty()) && item.files.is_empty() && !self.chat.team_touched.get(&sid).is_some_and(|f| !f.is_empty()) { return }
+        if round > 0 && task.as_ref().is_some_and(|t| t.files.is_empty()) && !self.chat.team_touched.get(&sid).is_some_and(|f| !f.is_empty()) { return false }
         let out: String = failed.iter().map(|(c, o)| format!("$ {c}\n{}", o.lines().rev().take(25).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n"))).collect::<Vec<_>>().join("\n\n");
         let brief = format!("Tern's checks fail on your last work. Fix it so they pass, then say what you changed.\n\n{out}");
         let title = format!("Fix the checks ({}/{})", round + 1, p.checks_fix);
         let from = item.task.as_ref().and_then(|t| p.team.iter().find(|x| &x.id == t)).map(|t| t.from.clone()).filter(|f| !f.is_empty());
         if let Ok(t) = self.team_send(pid, from.as_deref(), &sid, &title, &brief, None, cx) {
-            if let Some(x) = self.project_by_id_mut(pid).and_then(|q| q.team.iter_mut().find(|x| x.id == t.id)) { x.fix_round = round + 1; }
+            if let Some(x) = self.project_by_id_mut(pid).and_then(|q| q.team.iter_mut().find(|x| x.id == t.id)) { x.fix_round = round + 1; x.parent = item.task.clone(); }
             self.inbox_state(iid, "sent back", cx);
+            return true
         }
+        false
     }
 
     pub fn inbox_add(&mut self, pid: &str, item: InboxItem, cx: &mut Context<Self>) {
@@ -173,7 +207,10 @@ impl Workspace {
                 let failed: Vec<(String, String)> = res.iter().filter(|c| !c.1).map(|c| (c.0.clone(), c.2.clone())).collect();
                 if let Some(i) = w.project_by_id_mut(&pid).and_then(|p| p.inbox.iter_mut().find(|i| i.id == iid)) { i.checks = res; }
                 w.persist(); cx.notify();
-                if !failed.is_empty() { w.checks_fix(&pid, &iid, &failed, cx); }
+                let res = w.project_by_id(&pid).and_then(|p| p.inbox.iter().find(|i| i.id == iid)).map(|i| i.checks.clone()).unwrap_or_default();
+                let fixing = !failed.is_empty() && w.checks_fix(&pid, &iid, &failed, cx);
+                if fixing { if let Some(i) = w.project_by_id_mut(&pid).and_then(|p| p.inbox.iter_mut().find(|i| i.id == iid)) { i.hold = None; } } // the fix round's report is the one that goes
+                else { w.release_report(&pid, &iid, Some(&res), cx); }
             });
         }).detach();
     }

@@ -68,6 +68,10 @@ pub fn ends_with_question(text: &str) -> bool {
 pub struct Live {
     /// files each session changed (the team's same-file word), and the overlaps already told
     pub team_touched: HashMap<String, Vec<String>>,
+    /// sessions whose turn's checkpoint is still being made (Tern checks their work once it is in)
+    pub verify_wait: std::collections::HashSet<String>,
+    /// Inbox items already verified (checks started or report released)
+    pub verified: std::collections::HashSet<String>,
     pub team_warned: HashSet<String>,
     pub live: HashSet<String>,
     pub intentional_stop: HashSet<String>,
@@ -641,11 +645,13 @@ impl Workspace {
     pub fn wt_merge_then(&mut self, sid: &str, cx: &mut Context<Self>, done: impl FnOnce(&mut Self, Result<(), String>, &mut Context<Self>) + 'static) {
         let Some((root, s)) = self.proj_of(sid).map(|p| p.root.clone()).zip(self.sess(sid).cloned()) else { done(self, Err("No such session".into()), cx); return };
         let Some(wt) = s.wt.clone() else { done(self, Err("It has no worktree".into()), cx); return };
+        if !self.agents.busy.insert(format!("merge-{sid}")) { done(self, Err("It is being merged already".into()), cx); return }
         self.flash(&format!("Merging into {}…", wt.base), cx);
         let sid = sid.to_string(); let (path, branch, msg) = (wt.path.clone(), wt.branch.clone(), format!("Tern: {}", s.title));
         cx.spawn(async move |w, cx| {
             let r = cx.background_executor().spawn(async move { files::agents::wt_merge(root, path, branch, msg) }).await;
             let _ = w.update(cx, |w, cx| {
+                w.agents.busy.remove(&format!("merge-{sid}"));
                 let r = match r {
                     Ok(_) => { if let Some(x) = w.sess_mut(&sid) { if let Some(m) = x.wt.as_mut() { m.merged = true; } } w.flash(&format!("Merged into {}", wt.base), cx); w.reload_clean(cx); w.refresh_git(); Ok(()) }
                     Err(e) => { w.flash(&e.chars().take(200).collect::<String>(), cx); Err(e) }
@@ -824,6 +830,7 @@ impl Workspace {
         let visible = self.saved.active_id.as_deref() == Some(p.id.as_str()) && p.active_session.as_deref() == Some(sid);
         if let Some(x) = self.sess_mut(sid) { x.unread = !visible; }
         if let Some(before) = self.chat.pending_before.remove(sid) {
+            self.chat.verify_wait.insert(sid.to_string());
             let cwd = cwd_of(&p, Some(&s)); let sid2 = sid.to_string(); let cwd2 = cwd.clone();
             cx.spawn(async move |w, cx| {
                 let r = cx.background_executor().spawn(async move {
@@ -831,12 +838,16 @@ impl Workspace {
                     let fl = files::checkpoint_files(cwd, before.clone(), Some(after.clone())).ok()?;
                     Some((before, after, fl))
                 }).await;
-                if let Some((before, after, fl)) = r { if !fl.is_empty() { let _ = w.update(cx, |w, cx| {
-                    let paths: Vec<String> = fl.iter().map(|c| c.path.clone()).collect();
-                    if let Some(x) = w.sess_mut(&sid2) { x.convo.msgs.push(Msg::Checkpoint { before, after, files: fl.into_iter().map(|c| claude::CheckpointFile { path: c.path, code: c.code }).collect(), restored: false, safety: None }); }
+                // always told, also when nothing changed: the team's report waits for this to know what to check
+                let _ = w.update(cx, |w, cx| {
+                    let mut paths: Vec<String> = vec![];
+                    if let Some((before, after, fl)) = r { if !fl.is_empty() {
+                        paths = fl.iter().map(|c| c.path.clone()).collect();
+                        if let Some(x) = w.sess_mut(&sid2) { x.convo.msgs.push(Msg::Checkpoint { before, after, files: fl.into_iter().map(|c| claude::CheckpointFile { path: c.path, code: c.code }).collect(), restored: false, safety: None }); }
+                    } }
                     w.team_checkpoint(&sid2, &cwd2, &paths, cx);
                     cx.notify();
-                }); } }
+                });
             }).detach();
         }
         if s.wt.is_none() { self.reload_clean(cx); self.refresh_git(); }

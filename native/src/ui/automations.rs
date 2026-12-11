@@ -112,7 +112,9 @@ impl Workspace {
                     let before = self.auto.stamps.insert(a.id.clone(), cur.clone());
                     if let Some(before) = before {
                         // files its own sessions changed do not start it again
-                        let own: Vec<String> = self.auto_sessions(&a.id).iter().filter_map(|s| self.chat.team_touched.get(s).cloned()).flatten().collect();
+                        let mut own: Vec<String> = self.auto_sessions(&a.id).iter().filter_map(|s| self.chat.team_touched.get(s).cloned()).flatten().collect();
+                        let runs: Vec<&str> = a.runs.iter().take(10).map(|r| r.id.as_str()).collect();
+                        own.extend(self.saved.projects.iter().flat_map(|p| p.team.iter()).filter(|t| t.run.as_deref().is_some_and(|r| runs.contains(&r))).flat_map(|t| t.files.clone()));
                         let changed: Vec<String> = cur.iter().filter(|(f, t)| before.get(*f) != Some(t)).map(|(f, _)| f.clone()).filter(|f| !own.iter().any(|o| o.ends_with(&format!("/{f}")) || o == f)).collect();
                         if !changed.is_empty() { self.auto_start(&a.id, Item { id: format!("files-{now}"), title: format!("{} file{} changed", changed.len(), if changed.len() == 1 { "" } else { "s" }), text: changed.join("\n"), url: String::new() }, false, cx); }
                     }
@@ -191,6 +193,7 @@ impl Workspace {
         let busy = |w: &Self, sid: &str| w.sess(sid).is_some_and(|s| matches!(s.convo.status, crate::core::session::Status::Working | crate::core::session::Status::Waiting));
         let mut cut: Vec<(String, crate::core::team::TeamTask)> = vec![];
         for p in &self.saved.projects { for t in p.team.iter().filter(|t| t.status == "working" && t.created < boot) { if !busy(self, &t.to) { cut.push((p.id.clone(), t.clone())); } } }
+        for p in self.saved.projects.iter_mut() { for t in p.team.iter_mut() { t.waiter = false; } }
         const WHY: &str = "Interrupted: Tern was closed while this was working. Send it again to redo it.";
         for (pid, t) in &cut {
             if let Some(x) = self.project_by_id_mut(pid).and_then(|q| q.team.iter_mut().find(|x| x.id == t.id)) { x.status = "failed".into(); x.done_at = Some(team::now()); x.report = Some(WHY.into()); }
@@ -247,6 +250,12 @@ impl Workspace {
                 let open = self.saved.projects.iter().flat_map(|p| p.team.iter()).any(|t| t.run.as_deref() == Some(rid) && (t.status == "sent" || t.status == "working"));
                 if open && !run.dry { if let Some(r) = self.auto_run_mut(aid, rid) { r.status = "waiting".into(); r.log.push("Waiting for its session's report".into()); } self.persist(); cx.notify(); return }
                 let done = run.report.clone().unwrap_or_else(|| run.log.last().cloned().unwrap_or_default()); self.auto_finish(aid, rid, "done", &done, cx); return };
+            let uses_report = match &step { Step::Act { prompt, .. } | Step::Filter { prompt, .. } => prompt.contains("{{report}}"), Step::Send { text } | Step::Notify { text } | Step::AskMe { text } => text.contains("{{report}}"), _ => false };
+            if uses_report && run.report.is_none() && !run.dry && self.saved.projects.iter().flat_map(|p| p.team.iter()).any(|t| t.run.as_deref() == Some(rid) && (t.status == "sent" || t.status == "working")) {
+                // it needs the report: wait for it here, as a Wait step would
+                if let Some(r) = self.auto_run_mut(aid, rid) { r.status = "waiting".into(); r.log.push(format!("Waiting for the report before \"{}\"", step.label())); }
+                self.persist(); cx.notify(); return
+            }
             if let Some(r) = self.auto_run_mut(aid, rid) { if let Some(s) = r.steps.get_mut(at) { *s = "running".into(); } }
             let pid = self.auto_project(&a);
             let cwd = pid.as_ref().and_then(|p| self.saved.projects.iter().find(|x| &x.id == p)).map(|p| p.root.clone()).unwrap_or_default();
@@ -309,11 +318,11 @@ impl Workspace {
                 Step::Notify { text } => { crate::core::files::notify(&a.name, &au::fill(&text, &run.item, report.as_deref()).chars().take(240).collect::<String>()); self.auto_step_done(aid, rid, at, "Notified"); }
                 Step::RunTask { task } => {
                     let Some(pid) = pid.clone() else { self.auto_finish(aid, rid, "failed", "No project", cx); return };
-                    let shown = self.saved.active_id.clone();
+                    let shown = self.saved.active_id.clone(); let (term_was, show_was) = (self.active_term.clone(), self.show_term);
                     if shown.as_deref() != Some(pid.as_str()) { self.switch_project(&pid); }
                     let t = self.run_tasks().into_iter().find(|t| t.id == task || t.title.eq_ignore_ascii_case(&task));
                     let started = t.map(|t| { let title = t.title.clone(); self.run_task(t, None, cx); title });
-                    if let Some(s) = shown.filter(|s| s != &pid) { self.switch_project(&s); }
+                    if let Some(s) = shown.filter(|s| s != &pid) { self.switch_project(&s); self.active_term = term_was; self.show_term = show_was; }
                     match started { Some(title) => { self.auto_step_done(aid, rid, at, &format!("Started {title} (in the terminal; the run does not wait for it)")); }
                         None => { self.auto_finish(aid, rid, "failed", &format!("No Run task \"{task}\""), cx); return } }
                 }
@@ -328,6 +337,7 @@ impl Workspace {
         let Some(a) = self.saved.automations.iter().find(|a| a.id == aid).cloned() else { return };
         let Some(run) = a.runs.iter().find(|r| r.id == rid) else { return };
         if run.status == "waiting" && (matches!(a.steps.get(run.at), Some(Step::WaitReport { .. })) || run.at >= a.steps.len()) { let at = run.at; self.auto_step_done(&aid, rid, at, "Report in"); self.auto_advance(&aid, rid, cx); }
+        else if run.status == "waiting" && !matches!(a.steps.get(run.at), Some(Step::AskMe { .. })) { if let Some(r) = self.auto_run_mut(&aid, rid) { r.status = "running".into(); r.log.push("Report in".into()); } self.auto_advance(&aid, rid, cx); }
     }
     /// The user (or Claude for them) answered an Ask me step: Go on / Stop.
     pub fn auto_answer(&mut self, aid: &str, rid: &str, go: bool, cx: &mut Context<Self>) {
@@ -361,11 +371,11 @@ impl Workspace {
             if let Some(pid) = self.auto_project(&a) {
                 let summary = run.report.clone().unwrap_or_else(|| run.log.join("\n"));
                 let asked = a.steps.iter().find_map(|s| if let Step::Send { text } = s { Some(au::fill(text, &run.item, None)) } else { None }).unwrap_or_else(|| au::fill("{{item}}", &run.item, None));
-                let item = InboxItem { pr: None, id: format!("i{}", store::uid()), kind: "run".into(), title: format!("{} · {}", a.name, if run.item.title.is_empty() { "run".into() } else { run.item.title.clone() }), summary: summary.chars().take(6000).collect(), sid: run.session.clone(), task: None, automation: Some(aid.to_string()),
+                let item = InboxItem { pr: None, hold: None, id: format!("i{}", store::uid()), kind: "run".into(), title: format!("{} · {}", a.name, if run.item.title.is_empty() { "run".into() } else { run.item.title.clone() }), summary: summary.chars().take(6000).collect(), sid: run.session.clone(), task: None, automation: Some(aid.to_string()),
                     files: { let mut f: Vec<String> = self.saved.projects.iter().flat_map(|p| p.team.iter()).filter(|t| t.run.as_deref() == Some(rid)).flat_map(|t| t.files.clone()).collect(); for x in run.session.as_ref().and_then(|s| self.chat.team_touched.get(s).cloned()).unwrap_or_default() { if !f.contains(&x) { f.push(x); } } f }, checks: vec![], state: "new".into(), created: team::now(), failed: status == "failed", asked };
-                let iid = item.id.clone(); let has_session = run.session.is_some();
-                self.inbox_add(&pid, item, cx);
-                if has_session && status == "done" { self.inbox_run_checks(&pid, &iid, cx); }
+                let iid = item.id.clone(); let has_session = run.session.is_some(); let changed = !item.files.is_empty();
+                if has_session || status == "failed" { self.inbox_add(&pid, item, cx); }
+                if has_session && changed && status == "done" { self.inbox_run_checks(&pid, &iid, cx); }
             }
         }
         self.persist(); cx.notify();

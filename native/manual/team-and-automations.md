@@ -86,9 +86,15 @@ steps) in their own words. Text read from apps is passed to Claude as data, mark
   shared with other sessions, files another session edited are left out. A folder runs one set of checks at a time (two
   workers sharing the project folder are checked one after the other). Shown as "checks pass" or
   "N checks fail" with the last lines: proof that does not depend on the agent's own word.
-- **Fix until the checks pass**: `tern_project_checks` {fix_tries: 2} (0 = off). When the checks fail on finished
+- Tern checks work that changed files; work that changed none (a review, a summary, an answer) is not checked and
+  never sent back. The report goes to whoever handed the task out once the checks are done, with their result ("Tern's
+  checks: all pass" / "1 of 2 fail … Look before approving"); during fix rounds only the last report goes.
+- **Fix until the checks pass**: `tern_project_checks` {fix_tries: 2} (0 = off; shown next to the checks in the Inbox
+  and in `tern_agents`). When the checks fail on finished
   work, Tern sends it back by itself to the session that did it, with the failing output, as "Fix the checks (1/2)";
-  the Inbox then gets the fixed work (or the last try, with its failures). A fix round that changed no file (the
+  the Inbox then gets the fixed work (or the last try, with its failures). A follow-up (a fix round, or Send back) is the
+  same Inbox item going on: the first title, what was asked then and after, and every file changed so far (so Show
+  changes, Approve and commit and Open pull request cover the whole work). A fix round that changed no file (the
   session says why, e.g. the checks and its task disagree) ends the tries at once: it is in the Inbox for the user.
   Ask Claude "fix until the tests pass".
 - The Inbox is a list, one line per item (✓ or ✗, title, files changed, a "checks pass" / "N checks fail" chip, state,
@@ -104,8 +110,9 @@ steps) in their own words. Text read from apps is passed to Claude as data, mark
   to the session that did it: its report comes back to the Inbox and to its manager), "More…" (Review with a fresh
   Claude — a helper session with another model in plan mode, its verdict comes to the Inbox —, Open its session, Run
   the checks again, Dismiss). "Ask me" items have Go on / Stop. Claude: `tern_inbox` {op: list | get | approve | dismiss
-  | send_back (comment) | merge | commit | pr | checks | review, id, project} (merge says whether it merged: a conflict
-  leaves the item open; commit is "Approve and commit"; checks runs them again) (`project`: another project's Inbox, by its name).
+  | send_back (comment) | merge | commit | pr | checks | review, id, project} (merge, commit and pr answer with
+  their real result — a conflict or a failure leaves the item open; pr pushes to the branch's pull request when it has
+  one already; op get shows its link; checks runs them again) (`project`: another project's Inbox, by its name).
 - The checks line at the top ("Tern runs: …" or "No checks") with "Ask Claude to add checks" / "Change" (Claude looks
   at how the project builds and tests and sets them).
 - Keys in the Inbox (as in Mail or Linear, once the page has the focus — a click, or ⌥⌘I): j / k or ↓ / ↑ open the
@@ -150,7 +157,9 @@ Steps (`steps`), with `{{item}}`, `{{item.title}}`, `{{item.text}}`, `{{item.url
 - `{"kind":"send","text":"Work on this ClickUp task:\n{{item}}"}` — Hand over: the session gets it as a task.
 - `{"kind":"wait_report","minutes":0}` — wait for that session's report (it is then `{{report}}`); minutes > 0: the
   run fails when no report came in that long. A flow that hands work over and has no Wait still waits for the report
-  at its end (the run stays "waiting"), so the report always reaches the Inbox with the checks.
+  at its end (the run stays "waiting", "Waiting for the report"), so the report always reaches the Inbox with the
+  checks; a step whose text uses `{{report}}` waits for it the same way. Runs whose flow has no session (only Decide,
+  Act, Notify…) stay in the run history; they go to the Inbox only when they fail.
 - `{"kind":"ask_me","text":"Send this reply?\n{{report}}"}` — Ask me: stops until the user clicks Go on or Stop (Agents
   → Needs you, a notification, an Inbox item).
 - `{"kind":"act","prompt":"With ClickUp, comment {{report}} on the task {{item.url}}"}` — Act in an app: a one-off
@@ -248,8 +257,8 @@ step ended do not). Every automation's Claude calls (checks, Decide, Act) are co
   "Interrupted: Tern was closed while this was working" (in the Inbox and the run history; the manager is not woken);
   send the task again or "Run again with this item". Tasks still waiting are handed out; an "Ask me" keeps waiting.
 - Automations run while Tern is open (also hidden: quit offers "Keep running in the background"); a daily job missed
-  while Tern was closed (or paused) runs once, late, when Tern opens again (or on Resume all), like a Mac's own
-  scheduled jobs; a run waiting on a task that had not started yet keeps waiting.
+  while Tern was closed (or paused) runs once, late, when Tern opens again (or on Resume all) the same day; days
+  missed before that are not made up; a run waiting on a task that had not started yet keeps waiting.
 - Stopping a run (or turning its automation off) also drops a Decide or Act answer that comes back afterwards;
   `tern_automation` op stop with `run` stops one run, without it all of them.
 - Changing a working session's model, mode or effort (`tern_session_update`) waits for its turn to end.
