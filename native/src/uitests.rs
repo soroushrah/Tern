@@ -2843,6 +2843,12 @@ fn every_turn_end_finishes_its_task(cx: &mut TestAppContext) {
     cx.update(|cx| ws.update(cx, |w, cx| { if let Some(s) = w.sess_mut("s-w1") { s.convo.status = crate::core::session::Status::Done; } w.team_turn_end_ex("s-w1", false, true, cx); w.send(format!("{}Helper · sub (task tx)\n\nDone.", crate::core::team::REPORT_MARK), Some("s-w1".into()), vec![], cx); }));
     finish_turn(cx, h, &ws, "s-w1", "Noted the helper's report.");
     assert_eq!(cx.read(|cx| ws.read(cx).project().unwrap().team.iter().find(|t| t.id == t7.id).unwrap().status.clone()), "stopped", "Tern's report is not the user's correction");
+    // Stop, then the task is cancelled while the worker is idle: the next task it gets finishes as done (not "stopped")
+    let (t8, t9) = cx.update(|cx| ws.update(cx, |w, cx| (w.team_send(&pid, Some("s-mgr"), "s-w1", "Eight", "eighth", None, cx).unwrap(), w.team_send(&pid, Some("s-mgr"), "s-w1", "Nine", "ninth", None, cx).unwrap())));
+    cx.update(|cx| ws.update(cx, |w, cx| { if let Some(s) = w.sess_mut("s-w1") { s.convo.status = crate::core::session::Status::Done; } w.team_turn_end_ex("s-w1", false, true, cx); w.team_cancel_by("s-w1", Some(&t8.id), "Cancelled", Some("s-mgr"), cx); }));
+    assert_eq!(cx.read(|cx| ws.read(cx).project().unwrap().team.iter().find(|t| t.id == t9.id).unwrap().status.clone()), "working", "the next task was handed out");
+    finish_turn(cx, h, &ws, "s-w1", "Nine done.");
+    assert_eq!(cx.read(|cx| ws.read(cx).project().unwrap().team.iter().find(|t| t.id == t9.id).unwrap().status.clone()), "done", "the old Stop does not carry over to a new task");
     // a check that hangs is stopped
     cx.update(|cx| ws.update(cx, |w, _| { if let Some(p) = w.saved.projects.iter_mut().find(|p| p.id == pid) { p.checks = vec!["sleep 60".into()]; p.checks_fix = 0; } }));
     let iid = cx.read(|cx| ws.read(cx).project().unwrap().inbox.iter().find(|i| i.task.as_deref() == Some(t1.id.as_str())).unwrap().id.clone());
