@@ -636,14 +636,23 @@ impl Workspace {
             Err(e) => self.flash(&e.trim_start_matches("fatal: ").chars().take(160).collect::<String>(), cx),
         }
     }
-    pub fn wt_merge(&mut self, sid: &str, cx: &mut Context<Self>) -> Result<(), String> {
-        let Some((root, s)) = self.proj_of(sid).map(|p| p.root.clone()).zip(self.sess(sid).cloned()) else { return Err("No such session".into()) };
-        let Some(wt) = s.wt.clone() else { return Err("It has no worktree".into()) };
-        match files::agents::wt_merge(root, wt.path, wt.branch, format!("Tern: {}", s.title)) {
-            Ok(_) => { if let Some(x) = self.sess_mut(sid) { if let Some(w) = x.wt.as_mut() { w.merged = true; } } self.flash(&format!("Merged into {}", wt.base), cx); self.reload_clean(cx); self.refresh_git(); }
-            Err(e) => { self.flash(&e.chars().take(200).collect::<String>(), cx); return Err(e) }
-        }
-        Ok(())
+    /// Merge a worktree session's branch into its base, off the UI thread (git hooks can take a while); `done` hears
+    /// whether it merged.
+    pub fn wt_merge_then(&mut self, sid: &str, cx: &mut Context<Self>, done: impl FnOnce(&mut Self, Result<(), String>, &mut Context<Self>) + 'static) {
+        let Some((root, s)) = self.proj_of(sid).map(|p| p.root.clone()).zip(self.sess(sid).cloned()) else { done(self, Err("No such session".into()), cx); return };
+        let Some(wt) = s.wt.clone() else { done(self, Err("It has no worktree".into()), cx); return };
+        self.flash(&format!("Merging into {}…", wt.base), cx);
+        let sid = sid.to_string(); let (path, branch, msg) = (wt.path.clone(), wt.branch.clone(), format!("Tern: {}", s.title));
+        cx.spawn(async move |w, cx| {
+            let r = cx.background_executor().spawn(async move { files::agents::wt_merge(root, path, branch, msg) }).await;
+            let _ = w.update(cx, |w, cx| {
+                let r = match r {
+                    Ok(_) => { if let Some(x) = w.sess_mut(&sid) { if let Some(m) = x.wt.as_mut() { m.merged = true; } } w.flash(&format!("Merged into {}", wt.base), cx); w.reload_clean(cx); w.refresh_git(); Ok(()) }
+                    Err(e) => { w.flash(&e.chars().take(200).collect::<String>(), cx); Err(e) }
+                };
+                done(w, r, cx); cx.notify();
+            });
+        }).detach();
     }
     pub fn wt_discard(&mut self, sid: &str, cx: &mut Context<Self>) {
         let Some((root, wt)) = self.proj_of(sid).map(|p| p.root.clone()).zip(self.sess(sid).and_then(|s| s.wt.clone())) else { return };

@@ -2678,3 +2678,62 @@ fn agents_recover_after_a_quit_and_runs_end_once(cx: &mut TestAppContext) {
     unsafe { std::env::remove_var("TERN_AUTOMATION_FAKE"); }
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// Round 4: a stopped run ignores a late Decide answer; a flow that hands work over without a Wait still files the
+/// report; turning a daily job on from the chat does not run it at once; failing checks send the work back by themselves.
+#[gpui_kit::test]
+fn runs_stay_stopped_and_reports_always_land(cx: &mut TestAppContext) {
+    let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    unsafe { std::env::set_var("TERN_AUTOMATION_FAKE", "YES"); }
+    let (st, root) = agents_state("auto4");
+    let (h, ws) = open(cx, st);
+    frame(cx, h);
+    let _ = crate::core::remote::take_ui();
+    // a run stopped while its Decide call is out: the answer coming back later changes nothing
+    let a: crate::core::automation::Automation = serde_json::from_value(json!({"id": "au6", "name": "Decide", "enabled": true, "project": root.clone(), "trigger": {"kind": "manual"}, "steps": [{"kind": "filter", "prompt": "yes?"}, {"kind": "notify", "text": "sent"}]})).unwrap();
+    cx.update(|cx| ws.update(cx, |w, cx| { w.auto_save(a, cx); }));
+    let rid = cx.update(|cx| ws.update(cx, |w, cx| w.auto_start("au6", crate::core::automation::Item { id: "1".into(), title: "x".into(), ..Default::default() }, false, cx))).unwrap();
+    cx.update(|cx| ws.update(cx, |w, cx| { w.auto_stop("au6", &rid, cx); w.on_auto(&["step", "au6", &rid, "filter"], Ok(json!({"text": "YES", "cost": 0.01})), cx); }));
+    let r = cx.read(|cx| ws.read(cx).saved.automations.iter().find(|a| a.id == "au6").unwrap().runs[0].clone());
+    assert_eq!(r.status, "stopped", "{:?}", r.log);
+    assert!(!r.log.iter().any(|l| l.starts_with("Decided yes")), "the late answer is ignored");
+    // Hand over without Wait: the run waits at its end and the report lands in the Inbox
+    let b: crate::core::automation::Automation = serde_json::from_value(json!({"id": "au7", "name": "Handover", "enabled": true, "project": root.clone(), "trigger": {"kind": "manual"}, "steps": [{"kind": "session", "title": "H worker"}, {"kind": "send", "text": "Do {{item}}"}]})).unwrap();
+    cx.update(|cx| ws.update(cx, |w, cx| { w.auto_save(b, cx); }));
+    let rid = cx.update(|cx| ws.update(cx, |w, cx| w.auto_start("au7", crate::core::automation::Item { id: "2".into(), title: "y".into(), ..Default::default() }, false, cx))).unwrap();
+    let run = cx.read(|cx| ws.read(cx).saved.automations.iter().find(|a| a.id == "au7").unwrap().runs[0].clone());
+    assert_eq!(run.status, "waiting", "it waits for the report: {:?}", run.log);
+    finish_turn(cx, h, &ws, run.session.as_deref().unwrap(), "Did y.");
+    let run = cx.read(|cx| ws.read(cx).saved.automations.iter().find(|a| a.id == "au7").unwrap().runs[0].clone());
+    assert_eq!(run.status, "done"); assert_eq!(run.report.as_deref(), Some("Did y."));
+    assert!(cx.read(|cx| ws.read(cx).project().unwrap().inbox.iter().any(|i| i.kind == "run" && i.summary.contains("Did y."))), "the report is in the Inbox");
+    let _ = rid;
+    // a daily job off since its time passed, turned on from the chat: no run now
+    let ((hh, mm), _, _) = crate::ui::automations::local_now();
+    let past = format!("{:02}:{:02}", if mm == 0 { hh.saturating_sub(1) } else { hh }, if mm == 0 { 59 } else { mm - 1 });
+    let d: crate::core::automation::Automation = serde_json::from_value(json!({"id": "au8", "name": "Daily2", "enabled": false, "last_check": 1, "project": root.clone(), "trigger": {"kind": "schedule", "at": past}, "steps": [{"kind": "notify", "text": "hi"}]})).unwrap();
+    cx.update(|cx| ws.update(cx, |w, cx| { w.saved.automations.push(d); w.persist(); cx.notify(); }));
+    let ask = |cx: &mut TestAppContext, tool: &str, args: serde_json::Value| -> Result<String, String> {
+        let mut a = args; a["_cwd"] = json!(root.clone()); a["_sid"] = json!("s-mgr");
+        let t = tool.to_string();
+        let th = std::thread::spawn(move || crate::core::remote::rt().block_on(crate::core::db::mcp::ask_window(&t, &a, 30)));
+        for _ in 0..400 { cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.pump_remote(window, cx))).unwrap(); cx.run_until_parked(); if th.is_finished() { break } std::thread::sleep(std::time::Duration::from_millis(10)); }
+        th.join().unwrap()
+    };
+    assert!(ask(cx, "tern_automation", json!({"op": "enable", "id": "au8"})).is_ok());
+    cx.update(|cx| ws.update(cx, |w, cx| w.auto_tick(cx)));
+    assert!(cx.read(|cx| ws.read(cx).saved.automations.iter().find(|a| a.id == "au8").unwrap().runs.is_empty()), "turned on after its time: waits for tomorrow");
+    assert!(ask(cx, "tern_automation", json!({"op": "save", "automation": {"name": "Bad files", "trigger": {"kind": "files", "pattern": "src/{a,b"}, "steps": []}})).is_err(), "an unreadable pattern is refused");
+    // fix until the checks pass: a failing check sends the work back once
+    assert!(ask(cx, "tern_project_checks", json!({"checks": ["false"], "fix_tries": 1})).unwrap().contains("up to 1"));
+    let pid = cx.read(|cx| ws.read(cx).project().unwrap().id.clone());
+    let t = cx.update(|cx| ws.update(cx, |w, cx| w.team_send(&pid, Some("s-mgr"), "s-w1", "Make it pass", "Do it", None, cx))).unwrap();
+    finish_turn(cx, h, &ws, "s-w1", "Done, I think.");
+    wait_for(cx, h, "the fix task", |cx| cx.read(|cx| ws.read(cx).project().unwrap().team.iter().any(|x| x.title.starts_with("Fix the checks (1/1)"))));
+    let p = cx.read(|cx| ws.read(cx).project().unwrap().clone());
+    assert_eq!(p.inbox.iter().find(|i| i.task.as_deref() == Some(t.id.as_str())).unwrap().state, "sent back");
+    let fix = p.team.iter().find(|x| x.title.starts_with("Fix the checks")).unwrap();
+    assert!(fix.brief.contains("$ false") && fix.fix_round == 1 && fix.to == "s-w1");
+    unsafe { std::env::remove_var("TERN_AUTOMATION_FAKE"); }
+    let _ = std::fs::remove_dir_all(&root);
+}

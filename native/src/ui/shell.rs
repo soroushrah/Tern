@@ -242,6 +242,8 @@ impl Workspace {
         // database connections: this Mac's store
         w.db_refresh_store();
         w.auto.boot = crate::core::automation::now();
+        // what a quit left behind is settled as soon as the window is up (not at the first 20 s tick)
+        cx.spawn(async move |w, cx| { cx.background_executor().timer(std::time::Duration::from_millis(1500)).await; let _ = w.update(cx, |w, cx| { if !w.auto.reconciled { w.auto.reconciled = true; w.team_reconcile(cx); } }); }).detach();
         let (km, src) = crate::core::keymap::load(); w.keymap = km; w.keymap_source = src;
         // recording a shortcut: the key press is taken before any shortcut can run
         let weak = cx.weak_entity();
@@ -694,7 +696,7 @@ pub fn add_project(s: &mut Saved, root: &str) {
     let id = store::uid();
     let name = std::path::Path::new(&root).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or(root.clone());
     let color = store::COLORS[s.projects.len() % store::COLORS.len()].to_string();
-    s.projects.push(Project { id: id.clone(), name, root, color, tabs: vec![], active: None, expanded: Default::default(), sessions: vec![], active_session: None, terms: vec![], active_term: None, split: "1".into(), panes: vec![], last_active: 0, git: Default::default(), branch: None, touched: vec![], sel_dir: None, java_home: None, android_home: None, web_build: None, team: vec![], inbox: vec![], checks: vec![] });
+    s.projects.push(Project { id: id.clone(), name, root, color, tabs: vec![], active: None, expanded: Default::default(), sessions: vec![], active_session: None, terms: vec![], active_term: None, split: "1".into(), panes: vec![], last_active: 0, git: Default::default(), branch: None, touched: vec![], sel_dir: None, java_home: None, android_home: None, web_build: None, team: vec![], inbox: vec![], checks: vec![], checks_fix: 0 });
     s.active_id = Some(id);
 }
 

@@ -50,6 +50,8 @@ impl Workspace {
                     Ok(t) => {
                         let who = self.sess(&sid).map(|s| s.title.clone()).unwrap_or_default();
                         let wait = a["wait_seconds"].as_u64().unwrap_or(0).min(1800);
+                        // while this call waits, the report comes back here (not also as a message)
+                        if wait > 0 { if let Some(x) = self.saved.projects.iter_mut().find(|q| q.id == pid).and_then(|q| q.team.iter_mut().find(|x| x.id == t.id)) { x.waiter = true; } }
                         if wait == 0 { return reply(Ok(format!("Task {} sent to {who} ({}). Its report comes back to you as a message when it finishes.", t.id, if t.status == "working" || self.sess(&sid).is_some_and(|s| s.convo.status == crate::core::session::Status::Working) { "working on it" } else { "it starts when it is free" }))) }
                         let (tid, pid2) = (t.id.clone(), pid.clone());
                         cx.spawn(async move |w, cx| {
@@ -58,7 +60,7 @@ impl Workspace {
                                 cx.background_executor().timer(std::time::Duration::from_millis(500)).await;
                                 let r = w.update(cx, |w, _| w.saved.projects.iter().find(|p| p.id == pid2).and_then(|p| p.team.iter().find(|x| x.id == tid)).filter(|x| x.status == "done" || x.status == "failed" || x.status == "cancelled").map(|x| format!("{} · {}\n{}", x.title, x.status, x.report.clone().unwrap_or_default())));
                                 match r { Ok(Some(t)) => { crate::core::db::mcp::web_reply(n, Ok(t)); return } Err(_) => return, _ => {} }
-                                if start.elapsed().as_secs() >= wait { crate::core::db::mcp::web_reply(n, Ok(format!("Still working on task {tid}; its report comes to you as a message when it finishes."))); return }
+                                if start.elapsed().as_secs() >= wait { let (p3, t3) = (pid2.clone(), tid.clone()); let _ = w.update(cx, move |w, _| { if let Some(x) = w.saved.projects.iter_mut().find(|q| q.id == p3).and_then(|q| q.team.iter_mut().find(|x| x.id == t3)) { x.waiter = false; } }); crate::core::db::mcp::web_reply(n, Ok(format!("Still working on task {tid}; its report comes to you as a message when it finishes."))); return }
                             }
                         }).detach();
                     }
@@ -111,12 +113,13 @@ impl Workspace {
                     "approve" => { self.inbox_state(id, "approved", cx); reply(Ok("Approved".into())) }
                     "dismiss" => { self.inbox_state(id, "dismissed", cx); reply(Ok("Dismissed".into())) }
                     "merge" => { let Some(sid) = item.sid.clone() else { return reply(Err("No session did this".into())) }; if self.sess(&sid).and_then(|s| s.wt.clone()).is_none() { return reply(Err("Its session has no worktree: the changes are in the project already (op commit commits them)".into())) }
-                        match self.wt_merge(&sid, cx) { Ok(()) => { self.inbox_state(id, "approved", cx); reply(Ok("Merged into its base branch; approved".into())) } Err(e) => reply(Err(format!("Not merged (the item stays open): {e}"))) } }
+                        let id2 = id.to_string(); self.wt_merge_then(&sid, cx, move |w, r, cx| match r { Ok(()) => { w.inbox_state(&id2, "approved", cx); crate::core::db::mcp::web_reply(n, Ok("Merged into its base branch; approved".into())) } Err(e) => crate::core::db::mcp::web_reply(n, Err(format!("Not merged (the item stays open): {e}"))) }); }
                     "commit" => { if item.files.is_empty() { return reply(Err("No files recorded for this item".into())) } if self.sess(item.sid.as_deref().unwrap_or("")).is_some_and(|s| s.wt.as_ref().is_some_and(|w| !w.merged)) { return reply(Err("Its session has a worktree: use op merge".into())) } self.inbox_commit(id, cx); reply(Ok(format!("Committing {} file(s) with its title as the message; the item is approved when it is done (a failure shows in Tern)", item.files.len()))) }
+                    "pr" => { if self.sess(item.sid.as_deref().unwrap_or("")).and_then(|s| s.wt.clone()).is_none() { return reply(Err("Only work done in a worktree becomes a pull request".into())) } self.inbox_pr(id, cx); reply(Ok("Opening a pull request (push its branch, gh pr create with its report); op get shows the link when it is open, a failure shows in Tern".into())) }
                     "checks" => { self.inbox_run_checks(&p.id, id, cx); reply(Ok("Running the project's checks again; op get shows the result when they finish".into())) }
                     "send_back" => { if item.sid.is_none() { return reply(Err("No session did this".into())) } let c = a["comment"].as_str().unwrap_or(""); if c.trim().is_empty() { return reply(Err("Give the comment".into())) } self.inbox_send_back(id, c, cx); reply(Ok("Sent back as a new task: the session's report comes back (to the Inbox, and to its manager)".into())) }
                     "review" => { self.inbox_fresh_review(id, cx); reply(Ok("A fresh Claude is reviewing it; its verdict comes to the Inbox".into())) }
-                    _ => reply(Err("op: list, get, approve, dismiss, send_back, merge, commit, checks, review".into())),
+                    _ => reply(Err("op: list, get, approve, dismiss, send_back, merge, commit, pr, checks, review".into())),
                 }
             }
             "tern_answer" => {
@@ -152,7 +155,7 @@ impl Workspace {
                 let id = a["task"].as_str().unwrap_or("");
                 let Some(t) = p.team.iter().find(|t| t.id == id).cloned() else { return reply(Err(format!("No task {id}"))) };
                 if t.status != "sent" && t.status != "working" { return reply(Err(format!("Task {id} is {} already", t.status))) }
-                self.team_cancel(&t.to, Some(id), "Cancelled", cx);
+                self.team_cancel_by(&t.to, Some(id), "Cancelled", me.as_deref(), cx);
                 self.persist(); cx.notify();
                 reply(Ok(format!("Cancelled task {id}{}", if t.status == "working" { " (its session was stopped)" } else { "" })))
             }
@@ -168,9 +171,11 @@ impl Workspace {
             }
             "tern_project_checks" => {
                 let list: Vec<String> = a["checks"].as_array().map(|v| v.iter().filter_map(|x| x.as_str()).map(str::to_string).filter(|x| !x.trim().is_empty()).collect()).unwrap_or_default();
-                if let Some(q) = self.saved.projects.iter_mut().find(|q| q.id == pid) { q.checks = list.clone(); }
+                let fix = a["fix_tries"].as_u64().map(|n| n.min(20) as u32);
+                if let Some(q) = self.saved.projects.iter_mut().find(|q| q.id == pid) { if a["checks"].is_array() { q.checks = list.clone(); } if let Some(n) = fix { q.checks_fix = n; } }
+                let (list, fixn) = self.saved.projects.iter().find(|q| q.id == pid).map(|q| (q.checks.clone(), q.checks_fix)).unwrap_or_default();
                 self.persist(); cx.notify();
-                reply(Ok(if list.is_empty() { "No checks: Tern runs none.".into() } else { format!("Tern now runs on finished work: {}", list.join("; ")) }))
+                reply(Ok(if list.is_empty() { "No checks: Tern runs none.".into() } else { format!("Tern now runs on finished work: {}{}", list.join("; "), if fixn > 0 { format!(". When they fail, the work goes back with their output, up to {fixn} time(s)") } else { String::new() }) }))
             }
             _ => reply(Err(format!("Unknown tool {tool}"))),
         }
@@ -198,7 +203,8 @@ impl Workspace {
                 let mut auto: Automation = serde_json::from_value(v).map_err(|e| format!("Not a Tern automation: {e}"))?;
                 if auto.steps.is_empty() && !matches!(auto.trigger, au::Trigger::Manual) { return Err("An automation needs at least one step".into()) }
                 let was_on = existing.as_ref().and_then(|e| self.saved.automations.iter().find(|x| &x.id == e)).is_some_and(|x| x.enabled);
-                if auto.enabled && !was_on && !matches!(auto.trigger, au::Trigger::Schedule { at: Some(_), .. }) { auto.last_check = 0; }
+                if let au::Trigger::Files { pattern } = &auto.trigger { if !pattern.trim().is_empty() && !pattern.trim().ends_with('/') && au::glob_regex(pattern).is_none() { return Err(format!("The file pattern \"{pattern}\" cannot be read: use *, **, ? and {{a,b}}")) } }
+                if auto.enabled && !was_on { crate::ui::automations::mark_on(&mut auto); }
                 let id = self.auto_save(auto.clone(), cx);
                 self.agents.page = crate::ui::agents::Page::Automation(id.clone());
                 Ok(format!("{} automation {} (id {}): {} → {}. It is {}. The user sees it in Agents (rail) with each run live.", if existing.is_some() { "Changed" } else { "Made" }, auto.name, id, auto.trigger.summary(), auto.steps.iter().map(|s| s.label()).collect::<Vec<_>>().join(" → "), if auto.enabled { "on" } else { "off: enable it with op enable when the user agrees" }))
@@ -236,14 +242,15 @@ impl Workspace {
             }
             "enable" | "disable" => {
                 let id = find(self, a["id"].as_str().unwrap_or("")).ok_or("No such automation")?;
-                if let Some(x) = self.saved.automations.iter_mut().find(|x| x.id == id) { let was = x.enabled; x.enabled = op == "enable"; if x.enabled && !was && !matches!(x.trigger, au::Trigger::Schedule { at: Some(_), .. }) { x.last_check = 0; } }
+                if let Some(x) = self.saved.automations.iter_mut().find(|x| x.id == id) { let was = x.enabled; x.enabled = op == "enable"; if x.enabled && !was { crate::ui::automations::mark_on(x); } }
                 self.persist(); cx.notify();
                 Ok(format!("{} is {}", id, if op == "enable" { "on: it runs by itself while Tern is open" } else { "off" }))
             }
             "delete" => { let id = find(self, a["id"].as_str().unwrap_or("")).ok_or("No such automation")?; self.auto_delete(&id, cx); Ok("Deleted".into()) }
             "stop" => {
                 let id = find(self, a["id"].as_str().unwrap_or("")).ok_or("No such automation")?;
-                let runs: Vec<String> = self.saved.automations.iter().find(|x| x.id == id).map(|x| x.runs.iter().filter(|r| r.status == "running" || r.status == "waiting").map(|r| r.id.clone()).collect()).unwrap_or_default();
+                let one = a["run"].as_str().filter(|r| !r.is_empty());
+                let runs: Vec<String> = self.saved.automations.iter().find(|x| x.id == id).map(|x| x.runs.iter().filter(|r| (r.status == "running" || r.status == "waiting") && one.is_none_or(|o| o == r.id)).map(|r| r.id.clone()).collect()).unwrap_or_default();
                 for r in &runs { self.auto_stop(&id, r, cx); }
                 Ok(format!("Stopped {} run(s)", runs.len()))
             }

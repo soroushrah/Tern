@@ -24,6 +24,9 @@ pub struct Automation {
     /// a watcher's first check only notes what is there already (no runs for old items); false: it works on them too
     #[serde(default = "yes")] pub skip_existing: bool,
     #[serde(default)] pub primed: bool,
+    /// at most this many sessions of its own (default 3) and runs started by one check (default 5): the user's to set
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub max_sessions: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub max_runs_per_check: Option<u32>,
     /// the last check: items found, new ones, its error
     #[serde(default, skip_serializing_if = "Option::is_none")] pub last_found: Option<(u32, u32)>,
     #[serde(default, skip_serializing_if = "Option::is_none")] pub last_error: Option<String>,
@@ -286,15 +289,36 @@ pub fn hook_item(body: &str) -> Item {
 }
 
 /// Files of the project matching a pattern ("src/**/*.ts", "*.log", "app/"), with their change times.
+/// A file pattern as people write it (gitignore style): `*` within a folder, `**` across folders, `?` one character,
+/// `{ts,tsx}` either; without a `/` it matches the file name at any depth. None: it cannot be read.
+pub fn glob_regex(pat: &str) -> Option<regex::Regex> {
+    let pat = pat.trim().trim_start_matches("./");
+    if pat.is_empty() { return None }
+    let anywhere = !pat.trim_end_matches('/').contains('/');
+    let mut r = String::from(if anywhere { "^(?:.*/)?" } else { "^" });
+    let cs: Vec<char> = pat.chars().collect(); let mut i = 0; let mut brace = 0;
+    while i < cs.len() {
+        let c = cs[i];
+        match c {
+            '*' if cs.get(i + 1) == Some(&'*') => { if cs.get(i + 2) == Some(&'/') { r.push_str("(?:.*/)?"); i += 3; continue } r.push_str(".*"); i += 2; continue }
+            '*' => r.push_str("[^/]*"), '?' => r.push_str("[^/]"),
+            '{' => { brace += 1; r.push_str("(?:") } '}' if brace > 0 => { brace -= 1; r.push(')') } ',' if brace > 0 => r.push('|'),
+            c => r.push_str(&regex::escape(&c.to_string())),
+        }
+        i += 1;
+    }
+    if brace != 0 { return None }
+    r.push('$');
+    regex::Regex::new(&r).ok()
+}
 pub fn file_stamps(root: &str, pattern: &str) -> Vec<(String, u64)> {
     if crate::core::remote::is_remote(root) { return vec![] }
     let pat = pattern.trim().trim_start_matches("./");
+    let re = glob_regex(pat);
     let matcher = |rel: &str| -> bool {
         if pat.is_empty() { return true }
-        if let Some(ext) = pat.strip_prefix("**/*.").or_else(|| pat.strip_prefix("*.")) { return rel.ends_with(&format!(".{ext}")) }
-        if let Some((dir, rest)) = pat.split_once("/**") { let ext = rest.trim_start_matches("/*."); return rel.starts_with(&format!("{dir}/")) && (rest.is_empty() || rest == "/*" || rel.ends_with(&format!(".{ext}"))) }
-        if pat.ends_with('/') { return rel.starts_with(pat) }
-        rel == pat
+        if pat.ends_with('/') { return rel.starts_with(pat) || rel.contains(&format!("/{pat}")) }
+        re.as_ref().is_some_and(|r| r.is_match(rel))
     };
     let mut out = vec![];
     let skip = ["node_modules", ".git", "target", "dist", "build", "vendor", ".next", "Pods", ".tern"];
@@ -324,6 +348,18 @@ pub fn templates() -> Vec<(&'static str, &'static str)> {
     ]
 }
 
+#[cfg(test)]
+mod glob_tests {
+    #[test]
+    fn file_patterns_match_as_people_write_them() {
+        let m = |p: &str, f: &str| super::glob_regex(p).is_some_and(|r| r.is_match(f));
+        assert!(m("*.ts", "src/a/b.ts") && m("*.ts", "b.ts") && !m("*.ts", "b.tsx"));
+        assert!(m("src/**/*.{ts,tsx}", "src/a/b.tsx") && m("src/**/*.{ts,tsx}", "src/b.ts") && !m("src/**/*.{ts,tsx}", "lib/b.ts"));
+        assert!(m("logs/*.log", "logs/x.log") && !m("logs/*.log", "logs/a/x.log"));
+        assert!(m("**/test_*.py", "a/b/test_x.py") && m("**/test_*.py", "test_x.py") && !m("**/test_*.py", "a/xtest_x.py"));
+        assert!(super::glob_regex("src/{a,b").is_none());
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;

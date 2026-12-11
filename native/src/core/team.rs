@@ -3,6 +3,8 @@
 //! project see each other (never another project, never another Mac's sessions unless it is that project).
 use serde::{Deserialize, Serialize};
 
+fn is_zero(n: &u32) -> bool { *n == 0 }
+
 /// A task one session handed another.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct TeamTask {
@@ -19,6 +21,12 @@ pub struct TeamTask {
     #[serde(default, skip_serializing_if = "Option::is_none")] pub report: Option<String>,
     /// an automation run waiting for this report
     #[serde(default, skip_serializing_if = "Option::is_none")] pub run: Option<String>,
+    /// the files its turn changed (from its checkpoint, also by shell commands)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")] pub files: Vec<String>,
+    /// a tern_send is waiting for this report itself (the "📬 Report" message is not sent too)
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub waiter: bool,
+    /// how many times Tern sent it back because its checks failed (fix until the checks pass)
+    #[serde(default, skip_serializing_if = "is_zero")] pub fix_round: u32,
 }
 
 /// Something finished, to look at: a task's report, an automation run, a review.
@@ -43,6 +51,8 @@ pub struct InboxItem {
     #[serde(default)] pub failed: bool,
     /// what was asked (the task's brief), to compare with what was done
     #[serde(default, skip_serializing_if = "String::is_empty")] pub asked: String,
+    /// the pull request opened for it
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub pr: Option<String>,
 }
 
 pub fn now() -> u64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0) }

@@ -91,7 +91,24 @@ impl Workspace {
                 }
                 Trigger::Files { pattern } => {
                     let Some(root) = a.project.clone().filter(|r| !r.is_empty()) else { continue };
-                    let cur: std::collections::HashMap<String, u64> = au::file_stamps(&root, pattern).into_iter().collect();
+                    if !self.auto.checking.insert(a.id.clone()) { continue }
+                    let (id, pat) = (a.id.clone(), pattern.clone());
+                    std::thread::spawn(move || { let v: std::collections::HashMap<String, u64> = au::file_stamps(&root, &pat).into_iter().collect(); emit(format!("auto\u{1}files\u{1}{id}"), Ok(json!(v))); });
+                }
+                _ => {}
+            }
+        }
+        self.persist();
+    }
+    /// A Files trigger's look at the folder came back: changed files (not its own sessions' edits) start a run.
+    fn auto_files(&mut self, aid: &str, cur: std::collections::HashMap<String, u64>, cx: &mut Context<Self>) {
+        self.auto.checking.remove(aid);
+        let Some(a) = self.saved.automations.iter().find(|a| a.id == aid).cloned() else { return };
+        if !a.enabled || self.saved.automations_paused { return }
+        let now = au::now();
+        {
+            {
+                {
                     let before = self.auto.stamps.insert(a.id.clone(), cur.clone());
                     if let Some(before) = before {
                         // files its own sessions changed do not start it again
@@ -100,10 +117,8 @@ impl Workspace {
                         if !changed.is_empty() { self.auto_start(&a.id, Item { id: format!("files-{now}"), title: format!("{} file{} changed", changed.len(), if changed.len() == 1 { "" } else { "s" }), text: changed.join("\n"), url: String::new() }, false, cx); }
                     }
                 }
-                _ => {}
             }
         }
-        self.persist();
     }
 
     /// Answers from background work (watch checks, Decide and Act steps, webhooks).
@@ -121,7 +136,7 @@ impl Workspace {
                         // the first check only notes what is there already (unless asked to work on it too)
                         let quiet = !a.primed && a.skip_existing;
                         // at most 5 runs a check; the rest wait for the next check (seen only once started)
-                        let take: Vec<Item> = if quiet { fresh.clone() } else { fresh.iter().take(5).cloned().collect() };
+                        let take: Vec<Item> = if quiet { fresh.clone() } else { fresh.iter().take(a.max_runs_per_check.unwrap_or(5).max(1) as usize).cloned().collect() };
                         if let Some(x) = self.auto_mut(aid) {
                             for i in &take { x.seen.push(i.id.clone()); } let n = x.seen.len(); if n > 2000 { x.seen.drain(..n - 2000); }
                             x.primed = true; x.cost += cost; x.last_found = Some((items.len() as u32, if quiet { 0 } else { fresh.len() as u32 })); x.last_error = None;
@@ -137,12 +152,19 @@ impl Workspace {
                 if let Some(a) = self.auto_mut(aid) { a.cost += cost; }
                 if let Some(run) = self.auto_run_mut(aid, rid) { run.cost += cost; }
                 let at = self.auto_run_mut(aid, rid).map(|run| run.at).unwrap_or(0);
+                let want = |s: &Step| matches!((*kind, s), ("filter", Step::Filter { .. }) | ("act", Step::Act { .. }));
+                let live = self.saved.automations.iter().find(|a| a.id == *aid).is_some_and(|a| a.runs.iter().any(|r| r.id == *rid && r.status == "running" && a.steps.get(r.at).is_some_and(|s| want(s))));
+                if !live { self.persist(); cx.notify(); return } // stopped, deleted or ended meanwhile: its answer is only costed
                 match (*kind, ok) {
                     ("filter", true) if au::filter_yes(&text) => { self.auto_step_done(aid, rid, at, &format!("Decided yes: {}", first_line(&text))); self.auto_advance(aid, rid, cx); }
                     ("filter", true) => { self.auto_finish(aid, rid, "skipped", &format!("Decided no: {}", first_line(&text)), cx); }
                     ("act", true) => { self.auto_step_done(aid, rid, at, &format!("Done: {}", text.chars().take(600).collect::<String>())); self.auto_advance(aid, rid, cx); }
                     (_, _) => { if let Some(run) = self.auto_run_mut(aid, rid) { if let Some(s) = run.steps.get_mut(at) { *s = "failed".into(); } } self.auto_finish(aid, rid, "failed", &format!("Step failed: {text}"), cx); }
                 }
+            }
+            ["files", aid] => {
+                let cur: std::collections::HashMap<String, u64> = r.ok().and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default();
+                self.auto_files(aid, cur, cx);
             }
             ["peek", aid] => {
                 self.auto.checking.remove(*aid);
@@ -175,7 +197,8 @@ impl Workspace {
             if t.run.is_none() { let title = self.sess(&t.to).map(|s| s.title.clone()).unwrap_or("A session".into());
                 self.inbox_add(pid, InboxItem { id: format!("i{}", store::uid()), kind: "task".into(), title: format!("{title} · {}", t.title), summary: WHY.into(), sid: Some(t.to.clone()), task: Some(t.id.clone()), state: "new".into(), created: team::now(), failed: true, asked: t.brief.clone(), ..Default::default() }, cx); }
         }
-        let runs: Vec<(String, String, bool)> = self.saved.automations.iter().flat_map(|a| a.runs.iter().filter(|r| r.started < boot && (r.status == "running" || (r.status == "waiting" && !matches!(a.steps.get(r.at), Some(Step::AskMe { .. }))))).map(|r| (a.id.clone(), r.id.clone(), r.dry)).collect::<Vec<_>>()).collect();
+        let queued = |rid: &str| self.saved.projects.iter().flat_map(|p| p.team.iter()).any(|t| t.run.as_deref() == Some(rid) && t.status == "sent");
+        let runs: Vec<(String, String, bool)> = self.saved.automations.iter().flat_map(|a| a.runs.iter().filter(|r| r.started < boot && (r.status == "running" || (r.status == "waiting" && !matches!(a.steps.get(r.at), Some(Step::AskMe { .. })) && !queued(&r.id)))).map(|r| (a.id.clone(), r.id.clone(), r.dry)).collect::<Vec<_>>()).collect();
         for (aid, rid, _) in runs { self.auto_finish(&aid, &rid, "failed", "Interrupted: Tern was closed while this ran. Run again with this item to redo it.", cx); }
         let waiting: Vec<String> = self.saved.projects.iter().flat_map(|p| p.team.iter().filter(|t| t.status == "sent").map(|t| t.to.clone())).collect::<std::collections::BTreeSet<_>>().into_iter().collect();
         for sid in waiting { if !busy(self, &sid) { self.team_deliver(&sid, cx); } }
@@ -220,7 +243,10 @@ impl Workspace {
             let Some(run) = a.runs.iter().find(|r| r.id == rid).cloned() else { return };
             if run.status != "running" { return }
             let at = run.at;
-            let Some(step) = a.steps.get(at).cloned() else { let done = run.report.clone().unwrap_or_else(|| run.log.last().cloned().unwrap_or_default()); self.auto_finish(aid, rid, "done", &done, cx); return };
+            let Some(step) = a.steps.get(at).cloned() else {
+                let open = self.saved.projects.iter().flat_map(|p| p.team.iter()).any(|t| t.run.as_deref() == Some(rid) && (t.status == "sent" || t.status == "working"));
+                if open && !run.dry { if let Some(r) = self.auto_run_mut(aid, rid) { r.status = "waiting".into(); r.log.push("Waiting for its session's report".into()); } self.persist(); cx.notify(); return }
+                let done = run.report.clone().unwrap_or_else(|| run.log.last().cloned().unwrap_or_default()); self.auto_finish(aid, rid, "done", &done, cx); return };
             if let Some(r) = self.auto_run_mut(aid, rid) { if let Some(s) = r.steps.get_mut(at) { *s = "running".into(); } }
             let pid = self.auto_project(&a);
             let cwd = pid.as_ref().and_then(|p| self.saved.projects.iter().find(|x| &x.id == p)).map(|p| p.root.clone()).unwrap_or_default();
@@ -253,7 +279,7 @@ impl Workspace {
                     let own_free = self.auto_sessions(aid).into_iter().filter(|s| self.sess(s).is_some_and(|x| !matches!(x.convo.status, crate::core::session::Status::Working | crate::core::session::Status::Waiting))).collect::<Vec<_>>();
                     let own = self.auto_sessions(aid);
                     let exact = self.project_by_id(&pid).and_then(|p| p.sessions.iter().find(|s| s.title.eq_ignore_ascii_case(&name)).map(|s| s.id.clone()));
-                    let sid = if reuse { exact } else if own.len() >= 3 { own_free.first().cloned().or_else(|| own.iter().min_by_key(|s| self.project_by_id(&pid).map(|p| p.team.iter().filter(|t| &t.to == *s && t.status == "sent").count()).unwrap_or(0)).cloned()) } else { None };
+                    let sid = if reuse { exact } else if own.len() >= a.max_sessions.unwrap_or(3).max(1) as usize { own_free.first().cloned().or_else(|| own.iter().min_by_key(|s| self.project_by_id(&pid).map(|p| p.team.iter().filter(|t| &t.to == *s && t.status == "sent").count()).unwrap_or(0)).cloned()) } else { None };
                     let sid = match sid { Some(s) => Ok(s), None => self.team_new_session(&pid, &name, model, effort, mode, worktree, cx).inspect(|s| { if let Some(x) = self.sess_mut(s) { x.role = Some("automation".into()); } }) };
                     match sid { Ok(s) => { if let Some(r) = self.auto_run_mut(aid, rid) { r.session = Some(s.clone()); } let t = self.sess(&s).map(|x| x.title.clone()).unwrap_or_default(); self.auto_step_done(aid, rid, at, &format!("Session: {t}")); }
                         Err(e) => { self.auto_finish(aid, rid, "failed", &e, cx); return } }
@@ -283,9 +309,12 @@ impl Workspace {
                 Step::Notify { text } => { crate::core::files::notify(&a.name, &au::fill(&text, &run.item, report.as_deref()).chars().take(240).collect::<String>()); self.auto_step_done(aid, rid, at, "Notified"); }
                 Step::RunTask { task } => {
                     let Some(pid) = pid.clone() else { self.auto_finish(aid, rid, "failed", "No project", cx); return };
-                    if self.saved.active_id.as_deref() != Some(pid.as_str()) { self.switch_project(&pid); }
+                    let shown = self.saved.active_id.clone();
+                    if shown.as_deref() != Some(pid.as_str()) { self.switch_project(&pid); }
                     let t = self.run_tasks().into_iter().find(|t| t.id == task || t.title.eq_ignore_ascii_case(&task));
-                    match t { Some(t) => { let title = t.title.clone(); self.run_task(t, None, cx); self.auto_step_done(aid, rid, at, &format!("Started {title}")); }
+                    let started = t.map(|t| { let title = t.title.clone(); self.run_task(t, None, cx); title });
+                    if let Some(s) = shown.filter(|s| s != &pid) { self.switch_project(&s); }
+                    match started { Some(title) => { self.auto_step_done(aid, rid, at, &format!("Started {title} (in the terminal; the run does not wait for it)")); }
                         None => { self.auto_finish(aid, rid, "failed", &format!("No Run task \"{task}\""), cx); return } }
                 }
             }
@@ -298,7 +327,7 @@ impl Workspace {
         if failed { self.auto_finish(&aid, rid, "failed", "The session stopped with an error", cx); return }
         let Some(a) = self.saved.automations.iter().find(|a| a.id == aid).cloned() else { return };
         let Some(run) = a.runs.iter().find(|r| r.id == rid) else { return };
-        if run.status == "waiting" && matches!(a.steps.get(run.at), Some(Step::WaitReport { .. })) { let at = run.at; self.auto_step_done(&aid, rid, at, "Report in"); self.auto_advance(&aid, rid, cx); }
+        if run.status == "waiting" && (matches!(a.steps.get(run.at), Some(Step::WaitReport { .. })) || run.at >= a.steps.len()) { let at = run.at; self.auto_step_done(&aid, rid, at, "Report in"); self.auto_advance(&aid, rid, cx); }
     }
     /// The user (or Claude for them) answered an Ask me step: Go on / Stop.
     pub fn auto_answer(&mut self, aid: &str, rid: &str, go: bool, cx: &mut Context<Self>) {
@@ -332,8 +361,8 @@ impl Workspace {
             if let Some(pid) = self.auto_project(&a) {
                 let summary = run.report.clone().unwrap_or_else(|| run.log.join("\n"));
                 let asked = a.steps.iter().find_map(|s| if let Step::Send { text } = s { Some(au::fill(text, &run.item, None)) } else { None }).unwrap_or_else(|| au::fill("{{item}}", &run.item, None));
-                let item = InboxItem { id: format!("i{}", store::uid()), kind: "run".into(), title: format!("{} · {}", a.name, if run.item.title.is_empty() { "run".into() } else { run.item.title.clone() }), summary: summary.chars().take(6000).collect(), sid: run.session.clone(), task: None, automation: Some(aid.to_string()),
-                    files: run.session.as_ref().and_then(|s| self.chat.team_touched.get(s).cloned()).unwrap_or_default(), checks: vec![], state: "new".into(), created: team::now(), failed: status == "failed", asked };
+                let item = InboxItem { pr: None, id: format!("i{}", store::uid()), kind: "run".into(), title: format!("{} · {}", a.name, if run.item.title.is_empty() { "run".into() } else { run.item.title.clone() }), summary: summary.chars().take(6000).collect(), sid: run.session.clone(), task: None, automation: Some(aid.to_string()),
+                    files: { let mut f: Vec<String> = self.saved.projects.iter().flat_map(|p| p.team.iter()).filter(|t| t.run.as_deref() == Some(rid)).flat_map(|t| t.files.clone()).collect(); for x in run.session.as_ref().and_then(|s| self.chat.team_touched.get(s).cloned()).unwrap_or_default() { if !f.contains(&x) { f.push(x); } } f }, checks: vec![], state: "new".into(), created: team::now(), failed: status == "failed", asked };
                 let iid = item.id.clone(); let has_session = run.session.is_some();
                 self.inbox_add(&pid, item, cx);
                 if has_session && status == "done" { self.inbox_run_checks(&pid, &iid, cx); }
@@ -356,10 +385,12 @@ impl Workspace {
     pub fn auto_save(&mut self, mut a: Automation, cx: &mut Context<Self>) -> String {
         if a.id.is_empty() { a.id = format!("au{}", store::uid()); }
         if let Some(x) = self.saved.automations.iter_mut().find(|x| x.id == a.id) { let (runs, seen, last, primed, cost) = (x.runs.clone(), x.seen.clone(), x.last_check, x.primed, x.cost); let trig_same = x.trigger == a.trigger;
+            let was_on = x.enabled;
             let same_watch = matches!((&x.trigger, &a.trigger), (Trigger::Watch { prompt: p1, .. }, Trigger::Watch { prompt: p2, .. }) if p1 == p2);
             *x = a.clone(); x.runs = runs; x.cost = cost;
             if trig_same { x.seen = seen; x.last_check = last; x.primed = primed; }
-            else { if same_watch { x.seen = seen; x.primed = primed; } mark_on(x); } }
+            else { if same_watch { x.seen = seen; x.primed = primed; } mark_on(x); }
+            if x.enabled && !was_on { mark_on(x); } }
         else { mark_on(&mut a); self.saved.automations.push(a.clone()); }
         self.auto.peek.remove(&a.id);
         self.persist(); cx.notify();

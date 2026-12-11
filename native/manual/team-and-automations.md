@@ -47,7 +47,10 @@ steps) in their own words. Text read from apps is passed to Claude as data, mark
 - `tern_send` {to, task, title, wait_seconds}: hand a session a task. It starts at once when that session is free, else
   when it finishes what it is doing. The task shows in its chat as "📨 Task from <sender> · <title> (task t…)". When its
   turn ends, its final answer goes back to the sender as "📬 Report from <worker> · <title>" (a message in the
-  sender's chat, which wakes it), and lands in the Inbox with the files it changed and the checks Tern ran.
+  sender's chat, which wakes it), and lands in the Inbox with the files it changed and the checks Tern ran. `title` (a few
+  words) names it in the Inbox and the lists. With `wait_seconds`, the report comes back as this call's answer when it
+  finishes in time (and is then not sent as a message too); else as the message. Cancelling your own task
+  (`tern_task_cancel`) does not send you a "cancelled" report.
 - Tasks given from the "Agents setup" helper report back to the helper. When a manager should hear the reports, create
   the workers without `task` and have the manager hand out the tasks (a message to the manager asking it to).
 - `tern_answer` {session, allow | answers, feedback}: answer what another session waits on for the user (its
@@ -55,8 +58,8 @@ steps) in their own words. Text read from apps is passed to Claude as data, mark
 - `tern_new_session` {title, model, effort, mode, worktree, role, task}: add a worker as a new tab (the session shown
   does not change). `worktree: true` gives it its own git worktree and branch (only for projects on this Mac): its
   edits never mix with the others'; the Inbox then offers "Approve and merge".
-- `tern_session_update` {session, title, model, effort, mode, role}: change one (model / mode changes restart it at its
-  next message; role "manager" moves the badge).
+- `tern_session_update` {session, title, model, effort, mode, role}: change one (a model, mode or effort change restarts it
+  at once when it is free, and when its turn ends when it is working; role "manager" moves the badge).
 - `tern_session_peek` {session, messages}: what a session is doing now (its todo step or last tool call, its todo
   list, cost, last messages) — to check on a worker without waiting for its report; never in a loop.
 - `tern_session_close` {session, remove_worktree}: close a worker that is done (its open tasks are cancelled; a worktree
@@ -83,18 +86,23 @@ steps) in their own words. Text read from apps is passed to Claude as data, mark
   shared with other sessions, files another session edited are left out. A folder runs one set of checks at a time (two
   workers sharing the project folder are checked one after the other). Shown as "checks pass" or
   "N checks fail" with the last lines: proof that does not depend on the agent's own word.
+- **Fix until the checks pass**: `tern_project_checks` {fix_tries: 2} (0 = off). When the checks fail on finished
+  work, Tern sends it back by itself to the session that did it, with the failing output, as "Fix the checks (1/2)";
+  the Inbox then gets the fixed work (or the last try, with its failures). Ask Claude "fix until the tests pass".
 - The Inbox is a list, one line per item (✓ or ✗, title, files changed, a "checks pass" / "N checks fail" chip, state,
   when); the open item shows "▸ What was asked" (the brief, to compare), the report (formatted), the changed files
   (click one to open it), and either "VERIFIED BY TERN" with each check's result, "Tern is running the checks…", or
-  why it is not verified (the project has no checks; nothing changed code; the checks did not run). Clicking the open
-  item's line closes it; nothing opens by itself. Approved, merged and sent-back items leave the list: "Show done (n)"
+  why it is not verified (the project has no checks; nothing changed code; the checks did not run). The open item has its
+  buttons first, then what was asked, the report, the files and the checks. Clicking the open item's line closes it; nothing opens by itself. Approved, merged and sent-back items leave the list: "Show done (n)"
   shows them. Its buttons: "Show changes" (the diff in Review: a worktree session's branch, else the checkpoints of
-  its task's turns), "Approve and merge" (a worktree session), "Approve and commit" (files changed outside a worktree: Tern commits just
+  its task's turns), "Approve and merge" (a worktree session; the window stays usable while git works), "Open pull request" (a worktree
+  session: pushes its branch, opens a pull request with the report as its text — needs a remote and the gh command;
+  the item then reads "pull request" with its link), "Approve and commit" (files changed outside a worktree: Tern commits just
   those files, the task's title as the message) or "Approve", "Send back…" (a comment sent as a new task
   to the session that did it: its report comes back to the Inbox and to its manager), "More…" (Review with a fresh
   Claude — a helper session with another model in plan mode, its verdict comes to the Inbox —, Open its session, Run
   the checks again, Dismiss). "Ask me" items have Go on / Stop. Claude: `tern_inbox` {op: list | get | approve | dismiss
-  | send_back (comment) | merge | commit | checks | review, id, project} (merge says whether it merged: a conflict
+  | send_back (comment) | merge | commit | pr | checks | review, id, project} (merge says whether it merged: a conflict
   leaves the item open; commit is "Approve and commit"; checks runs them again) (`project`: another project's Inbox, by its name).
 - The checks line at the top ("Tern runs: …" or "No checks") with "Ask Claude to add checks" / "Change" (Claude looks
   at how the project builds and tests and sets them).
@@ -118,13 +126,15 @@ Triggers (`trigger`):
 - `{"kind":"watch","prompt":"With ClickUp: tasks assigned to me in the list Sprint, created or changed in the last day","every_min":5,"model":"haiku"}`:
   every N minutes a small Claude call (default Haiku: quick and cheap) with the user's connectors looks for items and
   answers them as a list; items already seen never start a run again (they are remembered by id). A check starts at
-  most 5 runs; more new items wait for the next check. Its first check only
+  most 5 runs (`"max_runs_per_check"` changes it); more new items wait for the next check. Its first check only
   notes what is there already (`"skip_existing": true`, the default; false: it works on those too). A check has a time
   limit (3 of its intervals, 2–15 minutes).
 - `{"kind":"webhook","token":"deploy"}`: a POST to `http://127.0.0.1:47811/hook/deploy` on this Mac starts a run; its
   JSON body (id, title, text, url) is the item. Only programs on this Mac can reach it.
-- `{"kind":"files","pattern":"src/**/*.ts"}` (also `*.log`, `logs/`): files of the project changed (checked every 20 s);
-  changes its own sessions made do not start it again.
+- `{"kind":"files","pattern":"src/**/*.{ts,tsx}"}`: files of the project changed (looked at every 20 s, off the UI);
+  changes its own sessions made do not start it again. Patterns as in .gitignore: `*` within a folder, `**` across
+  folders, `?`, `{a,b}`; without a `/` the name matches at any depth (`*.log`); `logs/` a folder. A pattern Tern
+  cannot read is refused when saved.
 - `{"kind":"session_done","session":"Worker 1"}` (empty: any session): a session finished a turn; its answer is the item.
 - `{"kind":"manual"}`: only Run now.
 
@@ -132,18 +142,20 @@ Steps (`steps`), with `{{item}}`, `{{item.title}}`, `{{item.text}}`, `{{item.url
 - `{"kind":"filter","prompt":"Go on only if the message reports a bug"}` — Decide: a quick Claude call says yes or no;
   no ends the run quietly (it shows in the history as "nothing to do", not in the Inbox).
 - `{"kind":"session","title":"ClickUp worker","model":"sonnet","effort":"medium","mode":"acceptEdits","worktree":true,"reuse":false}`
-  — a new session (a tab) or, with reuse, the session of that title (kept between runs). One automation never has more
-  than 3 sessions of its own: past that, a free one of them is used again, or the task waits for the least busy
+  — a new session (a tab) or, with reuse, the session of that title (kept between runs). One automation has at most
+  3 sessions of its own (`"max_sessions"` changes it): past that, a free one of them is used again, or the task waits for the least busy
   one. "Use" (reuse) means the session of exactly that title.
 - `{"kind":"send","text":"Work on this ClickUp task:\n{{item}}"}` — Hand over: the session gets it as a task.
 - `{"kind":"wait_report","minutes":0}` — wait for that session's report (it is then `{{report}}`); minutes > 0: the
-  run fails when no report came in that long.
+  run fails when no report came in that long. A flow that hands work over and has no Wait still waits for the report
+  at its end (the run stays "waiting"), so the report always reaches the Inbox with the checks.
 - `{"kind":"ask_me","text":"Send this reply?\n{{report}}"}` — Ask me: stops until the user clicks Go on or Stop (Agents
   → Needs you, a notification, an Inbox item).
 - `{"kind":"act","prompt":"With ClickUp, comment {{report}} on the task {{item.url}}"}` — Act in an app: a one-off
   Claude call with the user's connectors (post a reply, create a card, send a Telegram alert…).
 - `{"kind":"notify","text":"New bug: {{item.title}}"}` — a Mac notification.
-- `{"kind":"run_task","task":"Android: build debug APK"}` — one of the project's Run tasks, in a terminal tab.
+- `{"kind":"run_task","task":"Android: build debug APK"}` — one of the project's Run tasks, in a terminal tab of its
+  project (the project shown does not change). The run goes on at once: it does not wait for the task to finish.
 
 The Watch, Decide and Act calls run Claude Code without permission prompts (they are unattended), in the project's
 folder, with the user's own settings and connectors; sessions started by a flow use the mode set in their step.
@@ -188,7 +200,7 @@ step ended do not). Every automation's Claude calls (checks, Decide, Act) are co
   - TEAM · project, with the line "Your chats in this project. Any can hand another a task.": each session with a dot
     (pulsing clay working, pulsing amber needs you, green "done · to review" when its work waits in the Inbox, grey
     free, red error), its title, a "manager" badge, and in words what it does ("working 3m · Editing src/login.ts
-    (2/5)", "needs you", "free"; a manager whose tasks are out: "waiting for 2 reports"); clicking one opens its page
+    (2/5)", "needs you", "free"; a manager whose tasks are out: "waiting for 2 reports"; tasks waiting their turn: "2 queued"); clicking one opens its page
     and switches the chat on the right to it. Helper sessions (setup, reviews) and the sessions automations start are
     grouped under "Helpers (n)". A session an automation run uses shows in that run's card on Now, not twice;
   - AUTOMATIONS with "Pause all" / "Resume all": each with a dot (pulsing while a run goes, a spinner while checking,
@@ -199,7 +211,7 @@ step ended do not). Every automation's Claude calls (checks, Decide, Act) are co
   "Needs you" (each waiting session with the question itself; a question with choices has them as buttons — "May it use Bash: npm test?", the plan, the question
   card's question — answered right there: Allow / Deny / Approve, or Open; each Ask me step with Go on / Stop), "Now"
   (each running run with its step line; each working session with its task, current action, time and cost), "To
-  review" (the newest Inbox items, one line each), "Coming up" (each scheduled automation's next run, and one "Watching: …" line for the watchers, webhooks and other
+  review" (the newest Inbox items, one line each), "Coming up" (each scheduled automation's next run — another project's with its name — and one "Watching: …" line for the watchers, webhooks and other
   triggers that are on). The numbers: working
   now (this project's sessions and the automations' runs), need you (everywhere), to review (this project's Inbox),
   done and failed today (finished today), and below them what Claude cost so far (this project's chats; the
@@ -207,7 +219,8 @@ step ended do not). Every automation's Claude calls (checks, Decide, Act) are co
 - An automation's page: its name, an On/Off switch, Run now, Check now (a watcher: checks its app once and lists what
   it found, no runs start), Test (a test run), "Edit with Claude", "Delete…" (asks
   first); the user's words; its health ("Checked 3 min ago · 2 found, 0 new · next in 2 min · its Claude calls cost
-  $0.04", or the last check's error); the Flow (When, then each step, connected, lit by the selected run; a long step opens to its whole text when clicked); Runs (newest
+  $0.04", or the last check's error); the Flow (When, then each step, connected, lit by the selected run; a long step opens to its whole text when clicked; it ends with where the result
+  goes and the project it works in); Runs (newest
   first, test runs marked); This run (the item, the log, the report, "Run again with this item", Open its session, Stop this run). Turning a
   daily job (at a time) back on does not run it again the same day; its next run reads "today 09:00", "tomorrow
   09:00" or "Mon 09:00".
@@ -233,5 +246,8 @@ step ended do not). Every automation's Claude calls (checks, Decide, Act) are co
   "Interrupted: Tern was closed while this was working" (in the Inbox and the run history; the manager is not woken);
   send the task again or "Run again with this item". Tasks still waiting are handed out; an "Ask me" keeps waiting.
 - Automations run while Tern is open (also hidden: quit offers "Keep running in the background"); a daily job missed
-  while Tern was closed does not run when Tern opens again.
+  while Tern was closed (or paused) runs once, late, when Tern opens again (or on Resume all), like a Mac's own
+  scheduled jobs; a run waiting on a task that had not started yet keeps waiting.
+- Stopping a run (or turning its automation off) also drops a Decide or Act answer that comes back afterwards;
+  `tern_automation` op stop with `run` stops one run, without it all of them.
 - Changing a working session's model, mode or effort (`tern_session_update`) waits for its turn to end.
