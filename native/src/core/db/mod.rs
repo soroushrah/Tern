@@ -3,6 +3,9 @@
 pub mod config;
 pub mod driver;
 pub mod keychain;
+pub mod store;
+pub mod pg;
+pub mod ora;
 pub mod mcp;
 pub mod ops;
 pub mod safety;

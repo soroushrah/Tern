@@ -36,15 +36,16 @@ fn s(r: &Row, i: usize) -> String { cell(r, i).unwrap_or_default() }
 /// `name` quoted for MariaDB/MySQL.
 pub fn q(name: &str) -> String { format!("`{}`", name.replace('`', "``")) }
 
-pub struct Db { pub conn: Conn, pub id: u32 }
+/// MariaDB / MySQL.
+pub struct My { pub conn: Conn, pub id: u32 }
 
-impl Db {
-    pub async fn connect(host: &str, port: u16, user: &str, pass: &str, db: &str) -> Result<Db, String> {
+impl My {
+    pub async fn connect(host: &str, port: u16, user: &str, pass: &str, db: &str) -> Result<My, String> {
         let o = OptsBuilder::default().ip_or_hostname(host).tcp_port(port).user(Some(user)).pass(Some(pass)).db_name((!db.is_empty()).then_some(db))
             .conn_ttl(None).prefer_socket(false);
         let conn = Conn::new(Opts::from(o)).await.map_err(|e| friendly(&e.to_string()))?;
         let id = conn.id();
-        Ok(Db { conn, id })
+        Ok(My { conn, id })
     }
     pub async fn databases(&mut self) -> Result<Vec<String>, String> {
         let r: Vec<Row> = self.conn.query("SELECT SCHEMA_NAME FROM information_schema.SCHEMATA WHERE SCHEMA_NAME NOT IN ('information_schema','performance_schema','mysql','sys') ORDER BY 1").await.map_err(|e| friendly(&e.to_string()))?;
@@ -114,14 +115,7 @@ impl Db {
     }
     /// How many rows a write would touch (counted before it runs, for the approval card).
     pub async fn rows_touched(&mut self, sql: &str) -> Option<u64> {
-        let st = super::safety::classify(sql);
-        let w: Vec<String> = sql.split_whitespace().map(str::to_string).collect();
-        let up = |s: &str| s.to_uppercase();
-        let where_at = w.iter().position(|x| up(x) == "WHERE");
-        let table = match st.verb.as_str() { "UPDATE" => w.get(1).cloned(), "DELETE" => w.iter().position(|x| up(x) == "FROM").and_then(|i| w.get(i + 1).cloned()), _ => None }?;
-        let cond = where_at.map(|i| w[i + 1..].join(" ")).unwrap_or_else(|| "1=1".into());
-        let cond = cond.split(|c| c == ';').next().unwrap_or("").to_string();
-        let cond = regex_cut(&cond);
+        let (table, cond) = touched_parts(sql)?;
         self.conn.query_first::<Row, _>(format!("SELECT COUNT(*) FROM {table} WHERE {cond}")).await.ok().flatten().and_then(|r| cell(&r, 0)).and_then(|n| n.parse().ok())
     }
     pub async fn exec(&mut self, sql: &str) -> Result<(), String> { self.conn.query_drop(sql).await.map_err(|e| friendly(&e.to_string())) }
@@ -132,8 +126,19 @@ impl Db {
 }
 /// Stop this connection's running query (from another connection: KILL QUERY).
 pub async fn cancel(host: &str, port: u16, user: &str, pass: &str, conn_id: u32) -> Result<(), String> {
-    let mut d = Db::connect(host, port, user, pass, "").await?;
+    let mut d = My::connect(host, port, user, pass, "").await?;
     d.exec(&format!("KILL QUERY {conn_id}")).await
+}
+/// The table and condition of an UPDATE / DELETE (to count the rows it would touch).
+pub fn touched_parts(sql: &str) -> Option<(String, String)> {
+    let st = super::safety::classify(sql);
+    let w: Vec<String> = sql.split_whitespace().map(str::to_string).collect();
+    let up = |s: &str| s.to_uppercase();
+    let where_at = w.iter().position(|x| up(x) == "WHERE");
+    let table = match st.verb.as_str() { "UPDATE" => w.get(1).cloned(), "DELETE" => w.iter().position(|x| up(x) == "FROM").and_then(|i| w.get(i + 1).cloned()), _ => None }?;
+    let cond = where_at.map(|i| w[i + 1..].join(" ")).unwrap_or_else(|| "1=1".into());
+    let cond = cond.split(|c| c == ';').next().unwrap_or("").to_string();
+    Some((table, regex_cut(&cond)))
 }
 /// ORDER BY / LIMIT after the WHERE of an UPDATE/DELETE are not part of the condition.
 fn regex_cut(cond: &str) -> String {
@@ -150,3 +155,39 @@ pub fn friendly(e: &str) -> String {
     if l.contains("max_statement_time") || l.contains("query execution was interrupted") || l.contains("execution time limit") || l.contains("query was interrupted") { return "Stopped: it ran longer than the time limit (or you cancelled it).".into() }
     e.trim_start_matches("Server error: ").to_string()
 }
+
+/// An open database session of any kind; each does the same things in its own words.
+pub enum Db { My(My), Pg(super::pg::Pg), Ora(super::ora::Ora) }
+/// How a running statement is stopped from outside its session.
+#[derive(Clone)]
+pub enum Canceller { My { conn_id: u32 }, Pg(tokio_postgres::CancelToken), Ora(std::sync::Arc<oracle::Connection>) }
+macro_rules! each { ($s:expr, $d:ident => $e:expr) => { match $s { Db::My($d) => $e, Db::Pg($d) => $e, Db::Ora($d) => $e } } }
+impl Db {
+    pub async fn connect(cfg: &super::config::DbConn, host: &str, port: u16, pass: &str) -> Result<Db, String> {
+        use super::config::Engine;
+        Ok(match cfg.engine {
+            Engine::Postgres => Db::Pg(super::pg::Pg::connect(host, port, &cfg.user, pass, &cfg.database, cfg.schema.as_deref()).await?),
+            Engine::Oracle => Db::Ora(super::ora::Ora::connect(host, port, &cfg.user, pass, &cfg.database, cfg.schema.as_deref(), cfg.auto_commit()).await?),
+            _ => Db::My(My::connect(host, port, &cfg.user, pass, if cfg.schema.as_deref().is_some_and(|s| !s.is_empty()) { cfg.schema.as_deref().unwrap() } else { &cfg.database }).await?),
+        })
+    }
+    pub fn canceller(&self) -> Canceller { match self { Db::My(d) => Canceller::My { conn_id: d.id }, Db::Pg(d) => Canceller::Pg(d.cancel.clone()), Db::Ora(d) => Canceller::Ora(d.conn.clone()) } }
+    /// Schema changes are committed at once (MariaDB, MySQL, Oracle) or wait in the transaction (PostgreSQL).
+    pub fn ddl_commits(&self) -> bool { !matches!(self, Db::Pg(_)) }
+    pub async fn databases(&mut self) -> Result<Vec<String>, String> { each!(self, d => d.databases().await) }
+    pub async fn tables(&mut self, db: &str) -> Result<Vec<TableInfo>, String> { each!(self, d => d.tables(db).await) }
+    pub async fn describe(&mut self, db: &str, table: &str) -> Result<Describe, String> { each!(self, d => d.describe(db, table).await) }
+    pub async fn run(&mut self, sql: &str, limit: usize, timeout_s: u32) -> Result<Rows, String> { each!(self, d => d.run(sql, limit, timeout_s).await) }
+    pub async fn read(&mut self, sql: &str, limit: usize, timeout_s: u32) -> Result<Rows, String> { each!(self, d => d.read(sql, limit, timeout_s).await) }
+    pub async fn page(&mut self, db: &str, table: &str, filter: &str, order: Option<(&str, bool)>, offset: u64, limit: usize) -> Result<Rows, String> { each!(self, d => d.page(db, table, filter, order, offset, limit).await) }
+    pub async fn count(&mut self, db: &str, table: &str, filter: &str) -> Result<u64, String> { each!(self, d => d.count(db, table, filter).await) }
+    pub async fn rows_touched(&mut self, sql: &str) -> Option<u64> { each!(self, d => d.rows_touched(sql).await) }
+    pub async fn exec(&mut self, sql: &str) -> Result<(), String> { each!(self, d => d.exec(sql).await) }
+    pub async fn explain(&mut self, sql: &str) -> Result<String, String> { each!(self, d => d.explain(sql).await) }
+    /// Start a transaction for changes that wait for Commit.
+    pub async fn begin(&mut self) -> Result<(), String> { match self { Db::My(d) => d.exec("START TRANSACTION").await, Db::Pg(d) => d.exec("BEGIN").await, Db::Ora(d) => d.begin().await } }
+}
+/// Quote a name the way this database does.
+pub fn quote(engine: super::config::Engine, name: &str) -> String { if matches!(engine, super::config::Engine::Mariadb | super::config::Engine::Mysql) { q(name) } else { super::pg::q(name) } }
+/// Text as a literal for this database (MariaDB/MySQL also escape backslashes).
+pub fn literal(engine: super::config::Engine, s: &str) -> String { if matches!(engine, super::config::Engine::Mariadb | super::config::Engine::Mysql) { format!("'{}'", s.replace('\\', "\\\\").replace('\'', "''")) } else { super::pg::lit(s) } }

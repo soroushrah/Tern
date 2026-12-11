@@ -148,7 +148,7 @@ impl Workspace {
             let mut n = 0u64;
             loop {
                 cx.background_executor().timer(std::time::Duration::from_secs(1)).await; n += 1;
-                let Ok(snapshot) = w.update(cx, |w, cx| { if n % 30 == 0 { w.reap_idle(); } if n % 3 == 0 && w.db_sync_saved(cx) { w.chat.dirty = true; } if w.chat.dirty { w.chat.dirty = false; Some(crate::ui::chat::logic::slim_saved(&w.saved)) } else { None } }) else { break };
+                let Ok(snapshot) = w.update(cx, |w, cx| { if n % 30 == 0 { w.reap_idle(); } if n % 2 == 0 && w.db_refresh_store() { cx.notify(); } if n % 3 == 0 { w.db_sync_saved(cx); } if n % 15 == 0 && w.center == Center::Database { w.db_ask_remote_store(false); } if w.chat.dirty { w.chat.dirty = false; Some(crate::ui::chat::logic::slim_saved(&w.saved)) } else { None } }) else { break };
                 if let Some(s) = snapshot { let f = file.clone(); cx.background_executor().spawn(async move { store::save_to(&f, &s) }).await; }
             }
         }).detach();
@@ -184,8 +184,9 @@ impl Workspace {
                 // a popup (settings, search, run…) or a chat screen
                 if sc == "remote" { let _ = w.update_in(cx, |w, window, cx| w.open_remote(window, cx)); return }
                 // TERN_OPEN_SCREEN=db:<table> (or db:sql) opens the Database view on the first connection
+                if sc == "db:addsave" { let _ = w.update_in(cx, |w, window, cx| { w.open_db(cx); w.db_open_dialog(None, window, cx); w.db_dlg_fill_test(window, cx); }); return }
                 if let Some(what) = sc.strip_prefix("db") { let what = what.trim_start_matches(':').to_string();
-                    let _ = w.update_in(cx, |w, window, cx| { w.open_db(cx); if let Some(c) = w.db_conns().first().cloned() { w.db_toggle_conn_pub(&c.id, cx); let db = c.database.clone();
+                    let _ = w.update_in(cx, |w, window, cx| { w.open_db(cx); if let Some(c) = w.db_conns().first().cloned() { w.db_toggle_conn_pub(&c.id, cx); let db = c.default_db();
                         if what == "add" { w.db_open_dialog(None, window, cx); }
                         else if what == "empty" { }
                         else if what == "console" { w.show_claude = false; let t = w.db_open_console(&c.id, "shop_analytics_reporting_warehouse_2026", Some("SELECT * FROM daily_revenue_by_country_and_channel;".into()), window, cx); w.db_run(&t, cx); }
@@ -227,6 +228,8 @@ impl Workspace {
             engines: std::sync::Arc::new(crate::core::engine::Engines::default()), tx, chat: Default::default(), panes_ui: Default::default(), mode_gen: Default::default(), window_active: true,
             slash_cache: Default::default(), review: None, review_ui: None, review_nonce: 0, confirm_bypass: false, confirm_bypass_for: None, cli_surfaces: Default::default(), focus_later: None,
             terms: vec![], active_term: None, term_last: Default::default(), term_max: false, term_auto_full: false, term_rename: None, term_rename_sub: None, term_tx, reload_pending: false, remote: Default::default(), db: Default::default(), quit_ask: false, overlay: None, retheme: false, last_shift: 0, resizing: None, lsp: Default::default(), lsp_tx, lsp_status: Default::default(), lsp_diag: Default::default(), keymap: vec![], keymap_source: String::new(), key_rec: None, sel_stack: Default::default(), rename_at: None, param_info: None, nav: vec![], nav_idx: 0, tree_focus: cx.focus_handle(), mem_used_pct: 0, mem_polling: false, ask_pop: None, ask_seen: None, term_just_selected: None, upd: Default::default(), choice: None, popup: None, run_info: Default::default() };
+        // database connections: this Mac's store
+        w.db_refresh_store();
         let (km, src) = crate::core::keymap::load(); w.keymap = km; w.keymap_source = src;
         // recording a shortcut: the key press is taken before any shortcut can run
         let weak = cx.weak_entity();
@@ -602,9 +605,12 @@ impl Workspace {
             if let Ok(Ok(Some(paths))) = rx.await { if let Some(p) = paths.first().cloned() { let _ = w.update(cx, |w, cx| set_sound(w, ev, &p, cx)); } }
         }).detach();
     }
+    pub fn close_project_pub(&mut self, id: &str) { self.close_project(id) }
     fn close_project(&mut self, id: &str) {
         // the last project of a remote Mac: its connection ends too
         let mac = self.saved.projects.iter().find(|p| p.id == id).and_then(|p| crate::core::remote::split(&p.root).map(|x| x.0.to_string()));
+        // its database connections and consoles are kept with the folder (the store); its tabs close
+        self.db.tabs.retain(|t| t.project != id);
         self.saved.projects.retain(|p| p.id != id);
         if let Some(m) = mac { if !self.saved.projects.iter().any(|p| p.root.starts_with(&crate::core::remote::join(&m, ""))) { crate::core::remote::drop_link(&m); } }
         self.saved.active_id = self.saved.projects.last().map(|p| p.id.clone());
@@ -656,7 +662,7 @@ pub fn add_project(s: &mut Saved, root: &str) {
     let id = store::uid();
     let name = std::path::Path::new(&root).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or(root.clone());
     let color = store::COLORS[s.projects.len() % store::COLORS.len()].to_string();
-    s.projects.push(Project { dbs: vec![], db_consoles: vec![], id: id.clone(), name, root, color, tabs: vec![], active: None, expanded: Default::default(), sessions: vec![], active_session: None, terms: vec![], active_term: None, split: "1".into(), panes: vec![], last_active: 0, git: Default::default(), branch: None, touched: vec![], sel_dir: None, java_home: None, android_home: None, web_build: None });
+    s.projects.push(Project { id: id.clone(), name, root, color, tabs: vec![], active: None, expanded: Default::default(), sessions: vec![], active_session: None, terms: vec![], active_term: None, split: "1".into(), panes: vec![], last_active: 0, git: Default::default(), branch: None, touched: vec![], sel_dir: None, java_home: None, android_home: None, web_build: None });
     s.active_id = Some(id);
 }
 

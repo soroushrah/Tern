@@ -18,6 +18,18 @@ pub fn open(cx: &mut TestAppContext, st: serde_json::Value) -> (AnyWindowHandle,
 pub fn open_sized(cx: &mut TestAppContext, st: serde_json::Value, w: f32, hgt: f32) -> (AnyWindowHandle, Entity<Workspace>) {
     let _guard = crate::core::store::STATE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner()); // the state file is read while the window opens
     let f = std::env::temp_dir().join(format!("tern-uitest-{}-{:?}.json", std::process::id(), std::thread::current().id()));
+    // database connections in a fixture go to this test's own connection store (Tern keeps them there, not in projects)
+    let mut st = st;
+    let mut store = crate::core::db::store::DbStore::default();
+    if let Some(ps) = st["projects"].as_array_mut() { for p in ps {
+        let root = p["root"].as_str().unwrap_or("").to_string();
+        if let Some(o) = p.as_object_mut() {
+            for c in o.remove("dbs").and_then(|v| serde_json::from_value::<Vec<crate::core::db::config::DbConn>>(v).ok()).unwrap_or_default() { store.put(Some(&root), c); }
+            if let Some(cs) = o.remove("dbConsoles").and_then(|v| serde_json::from_value(v).ok()) { store.set_consoles(&root, cs); }
+        } } }
+    if let Some(g) = st["settings"].as_object_mut().and_then(|o| o.remove("dbsGlobal")) { for c in serde_json::from_value::<Vec<crate::core::db::config::DbConn>>(g).unwrap_or_default() { store.put(None, c); } }
+    let stem = f.file_stem().unwrap().to_string_lossy().to_string();
+    std::fs::write(f.with_file_name(format!("{stem}.databases.json")), serde_json::to_string(&store).unwrap()).unwrap();
     // a fixture that does not parse would make the app import the real web data instead: fail loudly
     if let Err(e) = serde_json::from_value::<crate::core::store::Saved>(st.clone()) { panic!("test state does not parse: {e}") }
     std::fs::write(&f, st.to_string()).unwrap();
@@ -1808,8 +1820,10 @@ fn a_database_connection_is_added_by_hand(cx: &mut TestAppContext) {
     click(cx, h, "dbenv-prod");
     click(cx, h, "dba-read");
     click(cx, h, "dbdlg-save");
-    let c = cx.read(|cx| ws.read(cx).project().unwrap().dbs.clone());
-    assert_eq!(c.len(), 1, "saved in the project");
+    let c = cx.read(|cx| ws.read(cx).db_conns());
+    assert_eq!(c.len(), 1, "kept for the project's folder");
+    let sp = cx.read(|cx| ws.read(cx).db.store_path.clone());
+    assert_eq!(crate::core::db::store::load_at(&sp).folder(&cx.read(|cx| ws.read(cx).project().unwrap().root.clone())).dbs.len(), 1, "in this Mac's connection store (shared by every window)");
     assert_eq!((c[0].name.as_str(), c[0].env, c[0].auto_commit(), c[0].allow.read), ("Shop prod", crate::core::db::config::Env::Prod, false, true), "prod: manual commit; Claude may read");
     assert!(cx.read(|cx| ws.read(cx).overlay.is_none()), "the popup closes");
     // the password went to the Keychain (in memory in tests), never into Tern's files
@@ -1948,8 +1962,10 @@ fn consoles_come_back_and_rows_copy_as_csv(cx: &mut TestAppContext) {
     assert_eq!((title.as_str(), sql.as_str(), auto), ("paid", "SELECT * FROM orders WHERE status = 'paid'", Some(false)), "the console from last time");
     // what is typed is kept
     cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { let ed = w.db.tabs[0].editor.clone().unwrap(); ed.update(cx, |s, cx| s.set_value("SELECT 1", window, cx)); })).unwrap();
-    assert!(cx.update(|cx| ws.update(cx, |w, cx| w.db_sync_saved(cx))));
-    assert_eq!(cx.read(|cx| ws.read(cx).project().unwrap().db_consoles[0].sql.clone()), "SELECT 1");
+    cx.update(|cx| ws.update(cx, |w, cx| { w.db_sync_saved(cx); }));
+    let root = cx.read(|cx| ws.read(cx).project().unwrap().root.clone());
+    let sp = cx.read(|cx| ws.read(cx).db.store_path.clone());
+    assert_eq!(crate::core::db::store::load_at(&sp).folder(&root).consoles[0].sql, "SELECT 1", "kept in the store");
     // copy as CSV (quotes where needed)
     cx.update(|cx| ws.update(cx, |w, cx| { let id = w.db.tabs[0].id.clone(); w.db.tabs[0].rows = Some(Ok(serde_json::from_value(json!({"cols": [{"name": "id", "ty": "long"}, {"name": "note", "ty": "string"}], "rows": [["1", "a, b"], ["2", null]], "affected": 0, "more": false, "ms": 1, "last_id": 0})).unwrap())); w.db_copy(&id, "csv", 0, 0, cx); }));
     assert_eq!(cx.read_from_clipboard().and_then(|c| c.text()).unwrap_or_default(), "id,note\n1,\"a, b\"\n2,\n");
@@ -1963,4 +1979,84 @@ fn the_red_x_asks_before_quitting(cx: &mut TestAppContext) {
     assert!(drawn("quit-yes") && drawn("quit-cancel"), "Quit Tern? is asked");
     click(cx, h, "quit-cancel");
     assert!(!cx.read(|cx| ws.read(cx).quit_ask), "Cancel keeps Tern open");
+}
+
+#[gpui_kit::test]
+fn a_folders_connections_come_back_when_it_is_opened_again(cx: &mut TestAppContext) {
+    let mut st = db_state(json!([db_conn("dbl", "local")]));
+    st["projects"][0]["dbConsoles"] = json!([{"conn": "dbl", "db": "shop", "title": "mine", "sql": "SELECT 1"}]);
+    let (_h, ws) = open(cx, st);
+    let root = cx.read(|cx| ws.read(cx).project().unwrap().root.clone());
+    cx.update(|cx| ws.update(cx, |w, _| w.close_project_pub("p")));
+    assert!(cx.read(|cx| ws.read(cx).saved.projects.is_empty()), "closed");
+    cx.update(|cx| ws.update(cx, |w, _| crate::ui::shell::add_project(&mut w.saved, &root)));
+    let n = cx.read(|cx| ws.read(cx).db_conns().len());
+    assert_eq!(n, 1, "the folder's connection is back (kept with the folder, not the project tab)");
+    let sp = cx.read(|cx| ws.read(cx).db.store_path.clone());
+    assert_eq!(crate::core::db::store::load_at(&sp).folder(&root).consoles.len(), 1, "and its console");
+}
+
+#[gpui_kit::test]
+fn postgres_oracle_and_an_ssh_password_in_the_popup(cx: &mut TestAppContext) {
+    let (h, ws) = open(cx, db_state(json!([])));
+    click(cx, h, "rail-db");
+    click(cx, h, "db-add");
+    let port = |cx: &mut TestAppContext| cx.read(|cx| ws.read(cx).db.dlg.as_ref().unwrap().port.read(cx).value().to_string());
+    assert_eq!(port(cx), "3306", "MariaDB first");
+    click(cx, h, "dbe-PostgreSQL");
+    assert_eq!(port(cx), "5432", "PostgreSQL's port follows");
+    click(cx, h, "dbe-Oracle");
+    assert_eq!(port(cx), "1521");
+    click(cx, h, "dbe-PostgreSQL");
+    click(cx, h, "dbssh");
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { let d = w.db.dlg.as_ref().unwrap(); let (n, sh, sp) = (d.name.clone(), d.ssh_host.clone(), d.ssh_pass.clone()); n.update(cx, |s, cx| s.set_value("pg prod", window, cx)); sh.update(cx, |s, cx| s.set_value("bastion", window, cx)); sp.update(cx, |s, cx| s.set_value("ssh-secret", window, cx)); })).unwrap();
+    click(cx, h, "dbdlg-save");
+    let c = cx.read(|cx| ws.read(cx).db_conns()[0].clone());
+    assert_eq!((c.engine, c.port(), c.ssh.as_ref().map(|s| s.host.clone())), (crate::core::db::config::Engine::Postgres, 5432, Some("bastion".to_string())));
+    for _ in 0..50 { if crate::core::db::keychain::get(&format!("{}#ssh", c.id)).is_some() { break } std::thread::sleep(std::time::Duration::from_millis(20)); cx.run_until_parked(); }
+    assert_eq!(crate::core::db::keychain::get(&format!("{}#ssh", c.id)).as_deref(), Some("ssh-secret"), "the SSH password in the Keychain");
+    assert!(!serde_json::to_string(&cx.read(|cx| ws.read(cx).saved.clone())).unwrap().contains("ssh-secret"), "never in Tern's files");
+    assert_eq!(c.default_db(), "public", "PostgreSQL opens the public schema");
+    crate::core::db::keychain::remove(&format!("{}#ssh", c.id));
+}
+
+#[gpui_kit::test]
+fn a_remote_projects_connection_is_kept_on_the_other_mac(cx: &mut TestAppContext) {
+    let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let home = crate::core::remote::testkit::home("dbstore", "/usr/bin/false");
+    let host_store = home.dir.join("host-databases.json");
+    let mut st = state(json!([]), json!({}));
+    let folder = home.dir.to_string_lossy().to_string();
+    st["projects"][0]["root"] = json!(crate::core::remote::join(&home.id, &folder));
+    let (h, ws) = open(cx, st);
+    // from here on, the in-process "other Mac" keeps its own store
+    *crate::core::db::store::PATH_OVERRIDE.lock().unwrap() = Some(host_store.clone());
+    cx.update(|cx| ws.update(cx, |w, _| w.show_claude = false));
+    click(cx, h, "rail-db");
+    click(cx, h, "db-add");
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { let n = w.db.dlg.as_ref().unwrap().name.clone(); n.update(cx, |s, cx| s.set_value("on the other Mac", window, cx)); })).unwrap();
+    click(cx, h, "dbdlg-save");
+    // kept on the other Mac (it owns the folder), not here
+    for _ in 0..200 { if !crate::core::db::store::load_at(&host_store).folder(&folder).dbs.is_empty() { break } std::thread::sleep(std::time::Duration::from_millis(25)); cx.run_until_parked(); }
+    assert_eq!(crate::core::db::store::load_at(&host_store).folder(&folder).dbs.first().map(|c| c.name.clone()).as_deref(), Some("on the other Mac"), "in the other Mac's store: its own Tern sees it too");
+    let here = cx.read(|cx| ws.read(cx).db.store_path.clone());
+    assert!(crate::core::db::store::load_at(&here).folders.is_empty(), "nothing kept on this Mac");
+    wait_for(cx, h, "the other Mac's answer", |cx| cx.read(|cx| ws.read(cx).db_conns().len() == 1));
+    *crate::core::db::store::PATH_OVERRIDE.lock().unwrap() = None;
+    let _ = std::fs::remove_dir_all(&home.dir);
+}
+
+#[gpui_kit::test]
+fn a_connection_saved_in_another_window_shows_here(cx: &mut TestAppContext) {
+    let (h, ws) = open(cx, db_state(json!([])));
+    let (sp, root) = cx.read(|cx| { let w = ws.read(cx); (w.db.store_path.clone(), w.project().unwrap().root.clone()) });
+    assert!(cx.read(|cx| ws.read(cx).db_conns().is_empty()));
+    // the other window writes the shared store (a moment later: the file's time must change)
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    crate::core::db::store::update_at(&sp, |s| s.put(Some(&root), serde_json::from_value(db_conn("from-w2", "local")).unwrap())).unwrap();
+    crate::core::db::store::update_at(&sp, |s| s.put(None, serde_json::from_value(db_conn("global-w2", "dev")).unwrap())).unwrap();
+    cx.update(|cx| ws.update(cx, |w, _| { w.db_refresh_store(); }));
+    frame(cx, h);
+    let ids: Vec<String> = cx.read(|cx| ws.read(cx).db_conns().iter().map(|c| c.id.clone()).collect());
+    assert_eq!(ids, vec!["from-w2".to_string(), "global-w2".to_string()], "this folder's and the global one, from the other window");
 }

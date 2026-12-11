@@ -409,7 +409,8 @@ fn live_stream_database_tools() {
     let cwd = std::env::temp_dir().join(format!("tern-live-dbtools-{}", std::process::id())); let _ = std::fs::remove_dir_all(&cwd); std::fs::create_dir_all(&cwd).unwrap();
     let _ = std::process::Command::new("git").arg("init").arg("-q").current_dir(&cwd).status();
     let conn = |id: &str, env: &str| json!({"id": id, "name": format!("shop {env}"), "engine": "mariadb", "host": "127.0.0.1", "port": 33099, "user": "root", "database": "shop", "env": env, "allow": {"schema": true, "read": true, "write": true, "ddl": false}});
-    std::fs::write(&state, json!({"projects": [{"id": "p", "name": "shop", "root": cwd.to_string_lossy(), "color": "#7aa2ff", "dbs": [conn("live-db-local", "local"), conn("live-db-prod", "prod")]}], "activeId": "p", "settings": {"theme": "dark", "fontSize": 14, "claudeMode": "acceptEdits"}, "layout": {"tree": 264, "claude": 400, "term": 240, "claudeDock": "side", "claudeH": 320}}).to_string()).unwrap();
+    std::fs::write(dir.join("databases.json"), json!({"folders": {cwd.to_string_lossy(): {"dbs": [conn("live-db-local", "local"), conn("live-db-prod", "prod")]}}}).to_string()).unwrap();
+    std::fs::write(&state, json!({"projects": [{"id": "p", "name": "shop", "root": cwd.to_string_lossy(), "color": "#7aa2ff"}], "activeId": "p", "settings": {"theme": "dark", "fontSize": 14, "claudeMode": "acceptEdits"}, "layout": {"tree": 264, "claude": 400, "term": 240, "claudeDock": "side", "claudeH": 320}}).to_string()).unwrap();
     for id in ["live-db-local", "live-db-prod"] { crate::core::db::keychain::set(id, "tern-test-pw").unwrap(); }
     crate::core::db::mcp::listen();
     // Claude in that project, with the tools
@@ -435,5 +436,42 @@ fn live_stream_database_tools() {
     crate::core::remote::rt().block_on(crate::core::db::service::commit(&held, false)).unwrap();
     l.report();
     for id in ["live-db-local", "live-db-prod"] { crate::core::db::keychain::remove(id); }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Claude's database tools on PostgreSQL and Oracle (TERN_LIVE, TERN_PG_TEST, TERN_ORA_TEST + TERN_ORACLE_CLIENT_DIR).
+#[test]
+#[ignore]
+fn live_stream_database_tools_postgres_and_oracle() {
+    if !on() || std::env::var("TERN_PG_TEST").is_err() || std::env::var("TERN_ORA_TEST").is_err() { return }
+    let _g = crate::core::store::STATE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = std::env::temp_dir().join(format!("tern-live-dbstate2-{}", std::process::id())); std::fs::create_dir_all(&dir).unwrap();
+    let state = dir.join("state.json");
+    let bin = std::env::current_dir().unwrap().join("target/debug/tern-native");
+    unsafe { std::env::set_var("TERN_NATIVE_STATE", &state); std::env::set_var("TERN_DB_MCP_BIN", &bin); std::env::remove_var("TERN_DB_SOCKET"); }
+    let cwd = std::env::temp_dir().join(format!("tern-live-dbtools2-{}", std::process::id())); let _ = std::fs::remove_dir_all(&cwd); std::fs::create_dir_all(&cwd).unwrap();
+    let _ = std::process::Command::new("git").arg("init").arg("-q").current_dir(&cwd).status();
+    let allow = json!({"schema": true, "read": true, "write": false, "ddl": false});
+    std::fs::write(dir.join("databases.json"), json!({"folders": {cwd.to_string_lossy(): {"dbs": [
+        {"id": "live-pg", "name": "shop pg", "engine": "postgres", "host": "127.0.0.1", "port": 35432, "user": "postgres", "database": "shop", "env": "local", "allow": allow},
+        {"id": "live-ora", "name": "shop oracle", "engine": "oracle", "host": "127.0.0.1", "port": 31521, "user": "shop", "database": "FREEPDB1", "env": "local", "allow": allow}]}}}).to_string()).unwrap();
+    std::fs::write(&state, json!({"projects": [{"id": "p", "name": "shop", "root": cwd.to_string_lossy(), "color": "#7aa2ff"}],
+        "activeId": "p", "settings": {"theme": "dark", "fontSize": 14, "claudeMode": "acceptEdits"}, "layout": {"tree": 264, "claude": 400, "term": 240, "claudeDock": "side", "claudeH": 320}}).to_string()).unwrap();
+    for id in ["live-pg", "live-ora"] { crate::core::db::keychain::set(id, "tern-test-pw").unwrap(); }
+    crate::core::db::mcp::listen();
+    let (tx, rx) = futures::channel::mpsc::unbounded();
+    let eng = Arc::new(Engines::default());
+    let o = StartOpts { cwd: cwd.to_string_lossy().into(), mode: "acceptEdits".into(), model: Some("haiku".into()), db_tools: true, ..Default::default() };
+    eng.start("dbtools2", o, tx).expect("claude starts");
+    let mut l = Live { eng, rx, id: "dbtools2".into(), cwd: cwd.to_string_lossy().into(), c: Convo::default(), exited: None, stderr: String::new(), ignored: BTreeSet::new() };
+    needs_mcp_time();
+    l.send("With Tern's database tools: how many rows of the orders table have status 'paid' in the shop pg connection, and how many in the shop oracle connection? Answer like: pg=N oracle=M");
+    l.idle(200);
+    let queries: Vec<String> = l.tools().iter().filter(|t| t.name == "mcp__tern-db__db_query").map(|t| t.result.clone().unwrap_or_default()).collect();
+    assert!(queries.len() >= 2, "Claude queried both: {:?}", l.tools().iter().map(|t| t.name.clone()).collect::<Vec<_>>());
+    let text = l.text().replace(',', "");
+    assert!(text.contains("pg=12500") && text.contains("oracle=12500"), "the answer: {text}");
+    l.report();
+    for id in ["live-pg", "live-ora"] { crate::core::db::keychain::remove(id); }
     let _ = std::fs::remove_dir_all(&dir);
 }

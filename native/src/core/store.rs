@@ -41,9 +41,6 @@ pub struct Project {
     #[serde(default = "split1")] pub split: String, #[serde(default)] pub panes: Vec<String>,
     #[serde(rename = "lastActive", default)] pub last_active: u64,
     /// the project's database connections (passwords are in the Keychain)
-    #[serde(default, skip_serializing_if = "Vec::is_empty")] pub dbs: Vec<super::db::config::DbConn>,
-    /// the SQL consoles open in Databases (their SQL, connection, database), opened again next time
-    #[serde(rename = "dbConsoles", default, skip_serializing_if = "Vec::is_empty")] pub db_consoles: Vec<crate::ui::db::SavedConsole>,
     #[serde(skip)] pub git: HashMap<String, String>, #[serde(skip)] pub branch: Option<String>, #[serde(skip)] pub touched: Vec<String>, #[serde(skip)] pub sel_dir: Option<String>,
     #[serde(rename = "javaHome", default, skip_serializing_if = "Option::is_none")] pub java_home: Option<String>, #[serde(rename = "androidHome", default, skip_serializing_if = "Option::is_none")] pub android_home: Option<String>, #[serde(rename = "webBuild", default, skip_serializing_if = "Option::is_none")] pub web_build: Option<String>,
 }
@@ -73,7 +70,6 @@ pub struct Settings {
     /// your shortcut changes (Settings → Shortcuts): action → its keys (empty: none); the rest are Tern's defaults
     #[serde(default)] pub shortcuts: std::collections::HashMap<String, Vec<String>>,
     /// database connections shown in every project
-    #[serde(rename = "dbsGlobal", default, skip_serializing_if = "Vec::is_empty")] pub dbs_global: Vec<super::db::config::DbConn>,
     /// Macs connected to before (Connect to a Mac lists them)
     #[serde(rename = "remoteMacs", default)] pub remote_macs: Vec<RemoteMac>,
     /// Sounds for git moments (copies in ~/.tern/native/sounds; empty = silent)

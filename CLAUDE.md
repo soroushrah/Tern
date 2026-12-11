@@ -65,6 +65,12 @@ command opens, and `COMMANDS.md` all come from it.
 (install, update or sign in, run in Tern's terminal) and notices by itself when it is ready
 (`native/src/ui/health.rs`). Without Claude Code a message stays in the box instead of being sent.
 
+## Regressions (before every release)
+
+[REGRESSIONS.md](REGRESSIONS.md) lists every bug a user reported, as a rule. Before a release, check **each new or
+changed feature** against every item there (UI test or the real app), not only where the bug first appeared. When a new
+bug is reported and fixed, add it to the list in the same change.
+
 ## Conventions
 
 - Match the web-view app's behaviour unless the change is an improvement; no feature may get worse.
