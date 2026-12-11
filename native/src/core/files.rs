@@ -4,7 +4,6 @@
 pub mod agents { include!(concat!(env!("OUT_DIR"), "/agents.rs")); }
 pub mod claude_files { include!(concat!(env!("OUT_DIR"), "/claude_files.rs")); }
 pub mod run { include!(concat!(env!("OUT_DIR"), "/run.rs")); }
-pub mod jbkeymap { include!(concat!(env!("OUT_DIR"), "/keymap.rs")); }
 pub mod formatters { include!(concat!(env!("OUT_DIR"), "/formatters.rs")); }
 pub mod search { include!(concat!(env!("OUT_DIR"), "/search.rs")); }
 pub use claude_files::{Hist, Slash};

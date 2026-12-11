@@ -1743,3 +1743,35 @@ fn changed_files_are_a_badge_on_review_not_a_card(cx: &mut TestAppContext) {
     click(cx, h, "rail-review");
     assert!(cx.read(|cx| ws.read(cx).center == crate::ui::shell::Center::Review), "the icon opens Review");
 }
+
+/// Settings → Shortcuts: Change records the next key press (before any shortcut runs), a taken key moves, Reset and
+/// Reset all bring back Tern's defaults; the new keys work at once.
+#[gpui_kit::test]
+fn shortcuts_can_be_changed_and_reset(cx: &mut TestAppContext) {
+    let (h, ws) = open(cx, state(json!([{"kind":"user","text":"hi"}]), json!({})));
+    frame(cx, h);
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.open_overlay("settings", window, cx))).unwrap();
+    frame(cx, h); click(cx, h, "set-tab-keymap");
+    let keys = |cx: &mut TestAppContext, id: &str| cx.read(|cx| ws.read(cx).keymap.iter().find(|a| a.id == id).unwrap().keys.clone());
+    assert_eq!(keys(cx, "GotoLine"), vec!["meta+l"]);
+    let i = cx.read(|cx| ws.read(cx).keymap.iter().position(|a| a.id == "GotoLine").unwrap());
+    click(cx, h, &format!("sc-change-{i}"));
+    assert_eq!(cx.read(|cx| ws.read(cx).key_rec.clone()).as_deref(), Some("GotoLine"), "recording");
+    press(cx, h, "cmd-shift-o");   // GotoFile's key: taken from it
+    assert_eq!(keys(cx, "GotoLine"), vec!["meta+shift+o"]);
+    assert!(keys(cx, "GotoFile").is_empty(), "the key moved");
+    assert!(cx.read(|cx| ws.read(cx).key_rec.is_none()), "done recording");
+    assert!(cx.read(|cx| ws.read(cx).overlay.as_ref().is_some_and(|o| o.kind == "settings")), "the old shortcut did not run (Settings is still open)");
+    // a plain letter is not a shortcut: still recording
+    click(cx, h, &format!("sc-change-{i}"));
+    press(cx, h, "a");
+    assert!(cx.read(|cx| ws.read(cx).key_rec.is_some()), "still recording after a plain letter");
+    press(cx, h, "escape");
+    assert!(cx.read(|cx| ws.read(cx).key_rec.is_none()), "Esc cancels");
+    // saved with the settings
+    assert_eq!(cx.read(|cx| ws.read(cx).saved.settings.shortcuts.get("GotoLine").cloned()), Some(vec!["meta+shift+o".to_string()]));
+    click(cx, h, "sc-reset-all");
+    assert_eq!(keys(cx, "GotoLine"), vec!["meta+l"]);
+    assert_eq!(keys(cx, "GotoFile"), vec!["meta+shift+o"]);
+    assert!(cx.read(|cx| ws.read(cx).saved.settings.shortcuts.is_empty()));
+}

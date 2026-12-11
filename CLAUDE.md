@@ -1,6 +1,6 @@
 # Tern
 
-A light macOS IDE with a JetBrains keymap and Claude Code built in.
+A light macOS IDE built around Claude Code: you and your agents work in one place.
 
 ## Layout
 

@@ -17,7 +17,7 @@ thread_local! {
 }
 /// A popup's height limit: its own size, but never taller than the window allows.
 /// Settings' categories (left), in order.
-pub const SETTINGS_TABS: [(&str, &str); 8] = [("general", "General"), ("editor", "Editor"), ("claude", "Claude"), ("remote", "Remote access"), ("sounds", "Sounds"), ("lsp", "Language servers"), ("keymap", "Keymap"), ("updates", "Updates")];
+pub const SETTINGS_TABS: [(&str, &str); 8] = [("general", "General"), ("editor", "Editor"), ("claude", "Claude"), ("remote", "Remote access"), ("sounds", "Sounds"), ("lsp", "Language servers"), ("keymap", "Shortcuts"), ("updates", "Updates")];
 pub(crate) fn ov_max(h: f32) -> gpui_kit::Pixels { px(h).min(OV_MAX.with(|m| m.get())) }
 
 gpui_kit::actions!(tern, [ToggleClaude, ToggleTerm, SearchEverywhere, Switcher, Settings, Commit, NewSession, ChatFind, CloseOverlay, OvUp, OvDown, OvEnter, OvTab, OvShiftTab, FindInFiles, ToggleTree, GotoClass, GotoFile, GotoSymbol]);
@@ -353,8 +353,7 @@ impl Workspace {
                 })))
                 .when(sec == "lsp", |d| d.children(servers.into_iter().map(|(l, n, miss)| row(n, "", match miss { None => div().flex().items_center().gap(px(8.)).text_size(px(13.)).text_color(t.mu).child(div().size(px(7.)).rounded(px(4.)).bg(t.green)).child("installed").into_any_element(),
                     Some(_) => primary(t).id(SharedString::from(format!("inst-{l}"))).child("Install").on_click(cx.listener(move |w, _, _, cx| { let k = format!("{}::{l}", w.project().map(|p| p.root.clone()).unwrap_or_default()); w.overlay = None; w.install_lsp(&k, cx); })).into_any_element() }))))
-                .when(sec == "keymap", |d| d.child(div().flex().flex_wrap().children(self.keymap.iter().map(|a| div().w(gpui_kit::relative(0.5)).pr(px(28.)).h(px(32.)).flex().items_center().justify_between().border_b_1().border_color(t.bd).text_size(px(13.))
-                    .child(div().overflow_hidden().whitespace_nowrap().text_ellipsis().child(a.title)).child(div().flex().gap(px(4.)).children(a.keys.iter().map(|k| kbd(t, crate::core::keymap::label(k)))))))))
+                .when(sec == "keymap", |d| d.child(self.shortcuts_view(t, cx)))
 ))
             .into_any_element()
     }
@@ -451,4 +450,33 @@ pub fn detect_tasks(root: &str) -> Vec<(String, String, String)> {
     if rd("Cargo.toml").is_some() { for (t, c) in [("build", "cargo build"), ("run", "cargo run"), ("test", "cargo test")] { v.push((t.into(), c.into(), "Cargo".into())); } }
     if std::path::Path::new(&format!("{root}/gradlew")).exists() { for (t, c) in [("build", "./gradlew build"), ("test", "./gradlew test"), ("assembleDebug", "./gradlew assembleDebug")] { v.push((t.into(), c.into(), "Gradle".into())); } }
     v
+}
+
+impl Workspace {
+    /// Settings → Shortcuts: every action with its keys; Change (press the new keys), Clear, Reset, and Reset all.
+    fn shortcuts_view(&mut self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let changed = &self.saved.settings.shortcuts;
+        let rec = self.key_rec.clone();
+        let b = |id: String, label: &str| div().id(SharedString::from(id.clone())).relative().child(probe(id)).cursor_pointer().h(px(24.)).px(px(9.)).flex().items_center().rounded(px(7.)).bg(t.chip).text_size(px(12.)).text_color(t.tx).hover(|s| s.bg(t.hover)).child(label.to_string());
+        let mut col = div().flex().flex_col()
+            .child(div().flex().flex_wrap().items_center().gap(px(10.)).pb(px(8.)).border_b_1().border_color(t.bd)
+                .child(div().flex_1().min_w(px(200.)).text_size(px(12.5)).text_color(t.fa).child("Click Change, then press the new keys (⌘, ⌃ or ⌥ with a key, or an F-key). Esc cancels. ⇧⇧ opens Search everywhere."))
+                .when(!changed.is_empty(), |d| d.child(b("sc-reset-all".into(), &format!("Reset all ({})", changed.len())).on_click(cx.listener(|w, _, _, cx| w.reset_shortcut(None, cx))))));
+        for (i, a) in self.keymap.iter().enumerate() {
+            let is_changed = changed.contains_key(a.id);
+            let recording = rec.as_deref() == Some(a.id);
+            let (id1, id2, id3) = (a.id.to_string(), a.id.to_string(), a.id.to_string());
+            col = col.child(div().min_h(px(38.)).flex().flex_wrap().items_center().gap_x(px(10.)).gap_y(px(4.)).py(px(4.)).border_b_1().border_color(t.bd).text_size(px(13.))
+                .child(div().flex_1().min_w(px(180.)).flex().items_center().gap(px(6.)).child(a.title).when(is_changed, |d| d.child(div().size(px(6.)).rounded(px(3.)).bg(t.clay))))
+                .child(div().relative().child(probe(format!("sc-keys-{i}"))).flex().flex_wrap().gap(px(4.)).items_center()
+                    .when(recording, |d| d.child(div().px(px(8.)).h(px(22.)).flex().items_center().rounded(px(6.)).border_1().border_color(t.clay).text_color(t.clay).text_size(px(12.)).child("Press the new keys…")))
+                    .when(!recording && a.keys.is_empty(), |d| d.child(div().text_size(px(12.)).text_color(t.fa).child("none")))
+                    .when(!recording, |d| d.children(a.keys.iter().map(|k| kbd(t, crate::core::keymap::label(k))))))
+                .child(div().flex().gap(px(4.))
+                    .child(b(format!("sc-change-{i}"), if recording { "Cancel" } else { "Change" }).on_click(cx.listener(move |w, _, _, cx| { w.key_rec = if w.key_rec.as_deref() == Some(id1.as_str()) { None } else { Some(id1.clone()) }; cx.notify(); })))
+                    .when(!a.keys.is_empty() && !recording, |d| d.child(b(format!("sc-clear-{i}"), "Clear").on_click(cx.listener(move |w, _, _, cx| w.set_shortcut(&id2, None, cx)))))
+                    .when(is_changed && !recording, |d| d.child(b(format!("sc-reset-{i}"), "Reset").on_click(cx.listener(move |w, _, _, cx| w.reset_shortcut(Some(&id3), cx)))))));
+        }
+        col.into_any_element()
+    }
 }

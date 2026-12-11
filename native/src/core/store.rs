@@ -64,6 +64,8 @@ pub struct Settings {
     #[serde(rename = "cliAsked", default)] pub cli_asked: bool,
     /// Keep the Mac awake: "off", "on" (screen too), "system" (the screen may sleep)
     #[serde(rename = "keepAwake", default = "off")] pub keep_awake: String,
+    /// your shortcut changes (Settings → Shortcuts): action → its keys (empty: none); the rest are Tern's defaults
+    #[serde(default)] pub shortcuts: std::collections::HashMap<String, Vec<String>>,
     /// Macs connected to before (Connect to a Mac lists them)
     #[serde(rename = "remoteMacs", default)] pub remote_macs: Vec<RemoteMac>,
     /// Sounds for git moments (copies in ~/.tern/native/sounds; empty = silent)
