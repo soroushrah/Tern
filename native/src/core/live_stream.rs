@@ -362,3 +362,34 @@ fn live_stream_take_back_a_queued_message() {
     assert!(!l.text().contains("SHOULD-NOT-RUN"), "it never ran");
     l.report();
 }
+
+/// Sounds: Claude pushes and tags in a nested repository (as in real projects); Tern hears it from Claude's own
+/// command and from the repository.
+#[test]
+#[ignore]
+fn live_stream_push_and_tag_are_heard() {
+    if !on() { return }
+    let mut l = Live::start("sounds", "acceptEdits");
+    let git = |d: &std::path::Path, a: &[&str]| { let o = std::process::Command::new("git").args(a).current_dir(d).env("GIT_AUTHOR_NAME", "t").env("GIT_AUTHOR_EMAIL", "t@t").env("GIT_COMMITTER_NAME", "t").env("GIT_COMMITTER_EMAIL", "t@t").output().unwrap(); assert!(o.status.success(), "{a:?}"); };
+    let root = std::path::PathBuf::from(&l.cwd);
+    let pkg = root.join(".dev/pkg"); std::fs::create_dir_all(&pkg).unwrap();
+    let bare = root.join("pkg-remote.git");
+    git(&root, &["init", "-q", "--bare", "-b", "main", bare.to_str().unwrap()]);
+    git(&pkg, &["init", "-q", "-b", "main"]); std::fs::write(pkg.join("x"), "1\n").unwrap(); git(&pkg, &["add", "."]); git(&pkg, &["commit", "-qm", "one"]);
+    git(&pkg, &["remote", "add", "origin", bare.to_str().unwrap()]); git(&pkg, &["push", "-q", "-u", "origin", "main"]);
+    let roots = vec![l.cwd.clone()];
+    let mut ws = crate::core::gitsound::Watches::default();
+    assert!(ws.poll(&roots, true, true).is_empty());
+    needs_mcp_time();
+    l.send("Run this exact command with the Bash tool, once, and nothing else: br=main; [ -n \"$br\" ] || exit 1; (cd .dev/pkg && echo two >> x && git -c user.name=t -c user.email=t@t commit -qam two && git push -q origin $br 2>&1 | head -2) && (cd .dev/pkg && git tag v9)");
+    l.idle_allowing(150);
+    let bash = l.tools().into_iter().find(|t| t.name == "Bash").expect("Claude ran the command").clone();
+    let cmd = bash.input.as_ref().and_then(|i| i["command"].as_str()).unwrap_or_default().to_string();
+    let heard = crate::core::gitsound::from_command(&cmd, bash.result.as_deref().unwrap_or(""));
+    assert!(heard.contains(&crate::core::gitsound::GitEv::Push) && heard.contains(&crate::core::gitsound::GitEv::Tag), "heard from Claude's command {cmd:?}: {heard:?}");
+    assert_eq!(crate::core::session::bash_cmd(&l.c.msgs, &bash.id).as_deref(), Some(cmd.as_str()), "the command is found by the tool's id when its result comes");
+    std::thread::sleep(Duration::from_millis(1800));
+    let from_repo = ws.poll(&roots, true, true);
+    assert!(from_repo.contains(&crate::core::gitsound::GitEv::Push) && from_repo.contains(&crate::core::gitsound::GitEv::Tag), "heard from the nested repository: {from_repo:?}");
+    l.report();
+}

@@ -1,13 +1,13 @@
 //! Project tasks: package.json scripts, Capacitor (Android / iOS) and the toolchain they need.
 //! Everything is detected per machine (no hard-coded paths), so the same Tern works on any Mac.
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-#[derive(Serialize, Debug, Clone, PartialEq)]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct Script { pub name: String, pub cmd: String }
 
-#[derive(Serialize, Debug, Clone, Default)]
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
 pub struct Capacitor {
     pub app_id: String,
     pub app_name: String,
@@ -19,7 +19,7 @@ pub struct Capacitor {
 }
 
 /// A Maven or Gradle project, and whether it is Spring Boot. Found by reading a few files — no JVM, no indexing.
-#[derive(Serialize, Debug, Clone, Default)]
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
 pub struct JavaInfo {
     /// "maven" or "gradle"
     pub build: String,
@@ -65,7 +65,7 @@ pub fn java_info_impl(r: &Path) -> Option<JavaInfo> {
     Some(j)
 }
 
-#[derive(Serialize, Debug, Clone, Default)]
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
 pub struct ProjectInfo {
     pub java: Option<JavaInfo>,
     pub pm: String,
@@ -115,10 +115,10 @@ pub fn project_info_impl(root: &str) -> ProjectInfo {
 pub fn project_info(root: String) -> ProjectInfo { project_info_impl(&root) }
 
 // ---------------------------------------------------------------- toolchain
-#[derive(Serialize, Debug, Clone, Default)]
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
 pub struct Tool { pub name: String, pub ok: bool, pub path: String, pub fix: String }
 
-#[derive(Serialize, Debug, Clone, Default)]
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
 pub struct Toolchain {
     pub mem_gb: f64,
     pub java_home: String,
@@ -248,7 +248,7 @@ pub async fn notify(title: String, body: String) {
 }
 
 // ---------------------------------------------------------------- memory
-#[derive(Serialize, Debug, Clone)]
+#[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct Mem { pub total_gb: f64, pub used_pct: u32 }
 
 /// Used memory like Activity Monitor: active + wired + compressed pages over total.

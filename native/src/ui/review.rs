@@ -39,8 +39,17 @@ impl Workspace {
         let req = self.review.clone();
         let git_sig = self.project().map(|p| { let mut v: Vec<_> = p.git.iter().map(|(a, b)| format!("{a}{b}")).collect(); v.sort(); v.join("|") }).unwrap_or_default();
         let key = format!("{}|{}|{}|{}", root, req.as_ref().map(|r| format!("{}{}{:?}", r.cwd, r.a, r.b)).unwrap_or_default(), git_sig, self.review_nonce);
+        // a project on another Mac: its diff is made there and comes back (drawn when it is here)
+        let remote_patch = if crate::core::remote::is_remote(&root) {
+            match self.remote.patches.get(&key).cloned() {
+                Some(Some(p)) => Some(p),
+                Some(None) => return div().size_full().flex().items_center().justify_center().text_color(t.mu).child("Reading the changes on the other Mac…").into_any_element(),
+                None => { self.remote.patches.insert(key.clone(), None); crate::core::remote::patch_async(&root, req.as_ref().map(|r| r.a.clone()), req.as_ref().and_then(|r| r.b.clone()), key.clone());
+                    return div().size_full().flex().items_center().justify_center().text_color(t.mu).child("Reading the changes on the other Mac…").into_any_element() }
+            }
+        } else { None };
         if self.review_ui.as_ref().is_none_or(|u| u.key != key) {
-            let patch = patch_for(&root, req.as_ref());
+            let patch = remote_patch.unwrap_or_else(|| patch_for(&root, req.as_ref()));
             let files = DiffFile::parse(&patch).unwrap_or_default();
             let list: Vec<(String, usize, usize)> = files.iter().map(|f| (f.path().to_string(), f.additions(), f.deletions())).collect();
             let split = self.review_ui.as_ref().map(|u| u.split).unwrap_or(false);
@@ -92,7 +101,29 @@ impl Workspace {
         let Some(sel) = u.state.read(cx).selected_lines() else { self.flash("Select the changed lines to revert (drag over line numbers)", cx); return };
         let file = sel.path().to_string(); let modified = sel.side() == gpui_component::diff::DiffSide::Modified;
         let (a, b) = (sel.start().min(sel.end()), sel.start().max(sel.end()));
-        let patch = git_out(&root, &["diff", "--no-color", "-U0", "HEAD", "--", &file]);
+        if crate::core::remote::is_remote(&root) { crate::core::remote::review_act(&root, "revert", &file, a, b, modified); return }
+        match revert_lines(&root, &file, a, b, modified) {
+            Ok(n) => { self.refresh_git(); self.reload_clean(cx); self.review_nonce += 1; self.flash(&format!("Reverted {n} change{}", if n == 1 { "" } else { "s" }), cx); }
+            Err(e) => self.flash(&e, cx),
+        }
+    }
+    fn review_file_act(&mut self, what: &str, cx: &mut Context<Self>) {
+        let Some(root) = self.project().map(|p| p.root.clone()) else { return };
+        let Some(cur) = self.review_ui.as_ref().and_then(|u| u.cur.clone()) else { return };
+        if crate::core::remote::is_remote(&root) { crate::core::remote::review_act(&root, what, &cur, 0, 0, false); return }
+        match file_act(&root, &cur, what) { Ok(msg) => { self.refresh_git(); self.reload_clean(cx); self.review_nonce += 1; self.flash(&msg, cx); } Err(e) => self.flash(&e, cx) }
+    }
+    #[cfg(test)] pub fn review_file_act_pub(&mut self, what: &str, cx: &mut Context<Self>) { self.review_file_act(what, cx) }
+    /// A Review action done on the other Mac came back.
+    pub fn review_done(&mut self, r: Result<String, String>, cx: &mut Context<Self>) {
+        match r { Ok(msg) => { self.refresh_git(); self.reload_clean(cx); self.review_nonce += 1; self.flash(&msg, cx); } Err(e) => self.flash(&e, cx) }
+    }
+}
+
+/// Revert the changes in lines a..=b of a file (of the new side, or the old side) in a folder; how many changes.
+/// Runs where the files are: here, or on the other Mac for a remote project.
+pub fn revert_lines(root: &str, file: &str, a: usize, b: usize, modified: bool) -> Result<usize, String> {
+        let patch = git_out(root, &["diff", "--no-color", "-U0", "HEAD", "--", &file]);
         let mut head = String::new(); let mut hunks: Vec<(usize, usize, usize, usize, String)> = vec![]; // old start, old len, new start, new len, text
         let re = regex::Regex::new(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@").unwrap();
         for l in patch.split_inclusive('\n') {
@@ -100,24 +131,21 @@ impl Workspace {
             else if let Some(h) = hunks.last_mut() { h.4.push_str(l); } else { head.push_str(l); }
         }
         let pick: Vec<&(usize, usize, usize, usize, String)> = hunks.iter().filter(|h| { let (s, n) = if modified { (h.2, h.3) } else { (h.0, h.1) }; let (s, e) = (s.max(1), s + n.max(1) - 1); s <= b && a <= e }).collect();
-        if pick.is_empty() || head.is_empty() { self.flash("No change in the selected lines", cx); return }
+        if pick.is_empty() || head.is_empty() { return Err("No change in the selected lines".into()) }
         let p = format!("{head}{}", pick.iter().map(|h| h.4.clone()).collect::<String>());
-        let tmp = std::env::temp_dir().join(format!("tern-revert-{}.patch", std::process::id()));
+        let tmp = std::env::temp_dir().join(format!("tern-revert-{}-{}.patch", std::process::id(), crate::core::store::uid()));
         let _ = std::fs::write(&tmp, p);
-        match crate::core::fsx::git(&root, &["apply", "-R", "--unidiff-zero", &tmp.to_string_lossy()]) {
-            Ok(_) => { self.refresh_git(); self.reload_clean(cx); self.review_nonce += 1; self.flash(&format!("Reverted {} change{}", pick.len(), if pick.len() == 1 { "" } else { "s" }), cx); }
-            Err(e) => self.flash(&e.chars().take(160).collect::<String>(), cx),
-        }
+        let r = crate::core::fsx::git(root, &["apply", "-R", "--unidiff-zero", &tmp.to_string_lossy()]);
         let _ = std::fs::remove_file(tmp);
-    }
-    fn review_file_act(&mut self, what: &str, cx: &mut Context<Self>) {
-        let Some(root) = self.project().map(|p| p.root.clone()) else { return };
-        let Some(cur) = self.review_ui.as_ref().and_then(|u| u.cur.clone()) else { return };
-        let name = cur.rsplit('/').next().unwrap_or("").to_string();
-        let r = if what == "reject" {
-            let tracked = !git_out(&root, &["ls-files", &cur]).trim().is_empty();
-            if tracked { crate::core::fsx::git(&root, &["restore", "--source=HEAD", "--staged", "--worktree", "--", &cur]).map(|_| ()) } else { std::fs::remove_file(format!("{root}/{cur}")).map_err(|e| e.to_string()) }
-        } else { crate::core::fsx::git(&root, &["add", "--", &cur]).map(|_| ()) };
-        match r { Ok(()) => { self.refresh_git(); self.reload_clean(cx); self.review_nonce += 1; self.flash(&format!("{} {name}", if what == "reject" { "Reverted" } else { "Staged" }), cx); } Err(e) => self.flash(&e, cx) }
-    }
+        r.map(|_| pick.len()).map_err(|e| e.chars().take(160).collect())
+}
+
+/// Reject (back to HEAD, or delete if new) or stage a whole file; what to tell.
+pub fn file_act(root: &str, cur: &str, what: &str) -> Result<String, String> {
+    let name = cur.rsplit('/').next().unwrap_or("").to_string();
+    if what == "reject" {
+        let tracked = !git_out(root, &["ls-files", cur]).trim().is_empty();
+        if tracked { crate::core::fsx::git(root, &["restore", "--source=HEAD", "--staged", "--worktree", "--", cur])?; } else { std::fs::remove_file(format!("{root}/{cur}")).map_err(|e| e.to_string())?; }
+        Ok(format!("Reverted {name}"))
+    } else { crate::core::fsx::git(root, &["add", "--", cur])?; Ok(format!("Staged {name}")) }
 }

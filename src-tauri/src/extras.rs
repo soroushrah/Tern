@@ -1,6 +1,6 @@
 //! Language-server bridge, PTY terminal, text/symbol search, formatters and JetBrains keymap loader.
 use base64::Engine;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
     fs,
@@ -513,9 +513,9 @@ pub async fn jetbrains_keymap() -> Result<KeymapChain, String> {
 
 
 // ---------- Claude Code: slash commands, past sessions, transcripts ----------
-#[derive(Serialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Slash { pub name: String, pub desc: String, pub source: String }
-#[derive(Serialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Hist { pub id: String, pub title: String, pub mtime: u64, pub turns: u32, pub branch: String }
 
 fn frontmatter_desc(text: &str) -> String {

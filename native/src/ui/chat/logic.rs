@@ -97,6 +97,10 @@ pub struct Live {
     pub proc_from: HashMap<String, usize>,
     /// Sessions whose restart waits for your OK because Claude may still have background work running.
     pub restart_wait: HashSet<String>,
+    /// sessions whose folder Claude Code does not trust yet (its allow rules, plugins and hooks are off): session → folder
+    pub untrusted: std::collections::HashMap<String, String>,
+    /// a Trust this folder in progress
+    pub trusting: HashSet<String>,
     /// right-click menu of a session tab: which session, where
     pub sess_menu: Option<(String, gpui_kit::Point<gpui_kit::Pixels>)>,
     /// a session tab being renamed in place
@@ -260,7 +264,7 @@ impl Workspace {
         let p = self.proj_of(sid).ok_or("session not found")?; let s = self.sess(sid).ok_or("session not found")?;
         let st = &self.saved.settings;
         let o = StartOpts { cwd: cwd_of(p, Some(s)), resume: s.convo.cli_id.clone(), mode: s.mode.clone(), model: s.model_pref.clone(), effort: s.effort.clone(), fork: s.fork,
-            suggest: st.suggest_prompts, add_dirs: s.add_dirs.clone(), chrome: st.chrome, engine_cli: s.engine.as_deref() == Some("cli"), tap: st.cli_live != Some(false) };
+            suggest: st.suggest_prompts, add_dirs: s.add_dirs.clone(), chrome: st.chrome, engine_cli: s.engine.as_deref() == Some("cli") && !crate::core::remote::is_remote(&p.root), tap: st.cli_live != Some(false) };
         let cli = o.engine_cli;
         self.engines.start(sid, o, self.tx.clone())?;
         self.chat.live.insert(sid.to_string());
@@ -341,7 +345,7 @@ impl Workspace {
         cx.notify();
         let label = format!("before: {}", text.chars().take(50).collect::<String>());
         cx.spawn(async move |w, cx| {
-            let before = cx.background_executor().spawn(async move { files::agents::checkpoint_create(cwd, label) }).await;
+            let before = cx.background_executor().spawn(async move { files::checkpoint_create(cwd, label) }).await;
             let _ = w.update(cx, |w, cx| {
                 if let Some(b) = before { w.chat.pending_before.insert(sid.clone(), b); }
                 let line = json!({ "type": "user", "message": { "role": "user", "content": to_blocks(&text, &images) } });
@@ -454,6 +458,24 @@ impl Workspace {
     }
     /// Start Claude again with the same conversation (--resume): tools, MCP servers, plugins, settings reload. When it
     /// may still have background work running (a shell, an agent), it waits for your OK instead, as the work would stop.
+    /// Trust this folder (the card): Claude Code's own question, answered Yes; then Claude restarts to use the folder's settings.
+    pub fn trust_folder(&mut self, sid: &str, cx: &mut Context<Self>) {
+        let Some(cwd) = self.chat.untrusted.get(sid).cloned() else { return };
+        if !self.chat.trusting.insert(sid.to_string()) { return }
+        let sid = sid.to_string(); cx.notify();
+        cx.spawn(async move |w, cx| {
+            let c2 = cwd.clone();
+            let r = cx.background_executor().spawn(async move { crate::core::trust::trust_folder(&c2) }).await;
+            let _ = w.update(cx, |w, cx| {
+                w.chat.trusting.remove(&sid);
+                match r {
+                    Ok(()) => { w.chat.untrusted.retain(|_, c| *c != cwd); w.flash("Folder trusted: Claude restarts with its settings", cx); w.restart_session(&sid, cx); }
+                    Err(e) => w.flash(&format!("Not trusted: {e}"), cx),
+                }
+                cx.notify();
+            });
+        }).detach();
+    }
     pub fn restart_session(&mut self, sid: &str, cx: &mut Context<Self>) {
         if self.chat.live.contains(sid) && self.bg_work(sid) {
             if let Some(s) = self.sess_mut(sid) { s.restart = true; }
@@ -589,7 +611,7 @@ impl Workspace {
     pub fn restore_checkpoint(&mut self, sid: &str, idx: usize, cx: &mut Context<Self>) {
         let cwd = self.cwd_for(sid);
         let Some(Msg::Checkpoint { before, restored, safety, .. }) = self.sess(sid).and_then(|s| s.convo.msgs.get(idx).cloned()) else { return };
-        let r = if restored { files::agents::checkpoint_restore(cwd, safety.unwrap_or_default()) } else { files::agents::checkpoint_restore(cwd, before) };
+        let r = if restored { files::checkpoint_restore(cwd, safety.unwrap_or_default()) } else { files::checkpoint_restore(cwd, before) };
         match r {
             Ok(sf) => {
                 if let Some(s) = self.sess_mut(sid) { if let Some(Msg::Checkpoint { restored: r, safety: s2, .. }) = s.convo.msgs.get_mut(idx) { *r = !restored; *s2 = if restored { None } else { Some(sf) }; } }
@@ -601,6 +623,7 @@ impl Workspace {
     }
     pub fn new_worktree_session(&mut self, cx: &mut Context<Self>) {
         let Some(p) = self.project().cloned() else { return };
+        if crate::core::remote::is_remote(&p.root) { self.flash("Worktree sessions are not available for a project on another Mac yet", cx); return }
         match files::agents::wt_create(p.root.clone(), format!("session {}", p.sessions.len() + 1)) {
             Ok(w) => { let id = self.new_session(cx); if let Some(s) = self.sess_mut(&id) { s.title = w.branch.trim_start_matches("tern/").chars().take(24).collect(); s.wt = Some(store::Worktree { path: w.path, branch: w.branch, base: w.base, base_sha: w.base_sha, merged: false }); } }
             Err(e) => self.flash(&e.trim_start_matches("fatal: ").chars().take(160).collect::<String>(), cx),
@@ -648,6 +671,8 @@ impl Workspace {
             EngineEv::Line(l) => l,
             EngineEv::Stderr(e) => {
                 if id.ends_with("~helper") { return }
+                // not trusted yet: a card offers to trust the folder (it is not an error)
+                if crate::core::trust::is_untrusted_notice(&e) { if let Some(cwd) = self.proj_of(&id).zip(self.sess(&id)).map(|(p, s)| cwd_of(p, Some(s))) { self.chat.untrusted.insert(id.clone(), cwd); } let rest: Vec<&str> = e.lines().filter(|l| !crate::core::trust::is_untrusted_notice(l)).collect(); if rest.iter().all(|l| l.trim().is_empty()) { cx.notify(); return } }
                 let t = e.trim(); if !t.is_empty() { let t: String = t.chars().take(400).collect(); if let Some(s) = self.sess_mut(&id) { s.convo.msgs.push(Msg::Error { text: t }); } }
                 cx.notify(); return
             }
@@ -746,10 +771,13 @@ impl Workspace {
             },
             Ev::Perm { tool, .. } if !focused => files::notify("Claude needs your answer", &format!("{name}: {}", match tool.as_str() { "AskUserQuestion" => "a question".to_string(), "ExitPlanMode" => "a plan to approve".to_string(), t => format!("permission for {t}") })),
             Ev::Result { error, .. } => after = Some(*error),
+            // Claude Code's own word that a push went out, or a pull / merge request was opened (the surest sign)
+            Ev::Vcs { kind } if kind == "push" => { crate::core::gitsound::play(crate::core::gitsound::GitEv::Push, self.saved.settings.sounds.get(crate::core::gitsound::GitEv::Push)); }
+            Ev::Published { action, .. } if action == "created" => { crate::core::gitsound::play(crate::core::gitsound::GitEv::Mr, self.saved.settings.sounds.get(crate::core::gitsound::GitEv::Mr)); }
             // a push or merge request Claude made: its sound (a tag pushed alone and a merge request show only here)
             Ev::Results { items, .. } if self.saved.settings.sounds.any() => if let Some(s) = self.sess(id) {
                 for (tid, out, err) in items { if *err { continue }
-                    if let Some(e) = session::bash_cmd(&s.convo.msgs, tid).and_then(|c| crate::core::gitsound::from_command(&c, out)) { crate::core::gitsound::play(e, self.saved.settings.sounds.get(e)); } }
+                    for e in session::bash_cmd(&s.convo.msgs, tid).map(|c| crate::core::gitsound::from_command(&c, out)).unwrap_or_default() { crate::core::gitsound::play(e, self.saved.settings.sounds.get(e)); } }
             },
             _ => {}
         }
@@ -765,8 +793,8 @@ impl Workspace {
             let cwd = cwd_of(&p, Some(&s)); let sid2 = sid.to_string();
             cx.spawn(async move |w, cx| {
                 let r = cx.background_executor().spawn(async move {
-                    let after = files::agents::checkpoint_create(cwd.clone(), "after".into())?;
-                    let fl = files::agents::checkpoint_files(cwd, before.clone(), Some(after.clone())).ok()?;
+                    let after = files::checkpoint_create(cwd.clone(), "after".into())?;
+                    let fl = files::checkpoint_files(cwd, before.clone(), Some(after.clone())).ok()?;
                     Some((before, after, fl))
                 }).await;
                 if let Some((before, after, fl)) = r { if !fl.is_empty() { let _ = w.update(cx, |w, cx| {

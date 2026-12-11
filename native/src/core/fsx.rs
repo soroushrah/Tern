@@ -22,12 +22,15 @@ pub fn list_dir(path: &Path) -> Result<Vec<Entry>, String> {
 }
 
 pub fn read_file(path: &Path) -> Result<String, String> {
+    if super::remote::is_remote(&path.to_string_lossy()) { return Err("on the other Mac".into()) }
     let meta = fs::metadata(path).map_err(|e| e.to_string())?;
     if meta.len() > MAX_FILE_BYTES { return Err("File is larger than 5 MB".into()) }
     String::from_utf8(fs::read(path).map_err(|e| e.to_string())?).map_err(|_| "Binary or non-UTF-8 file".into())
 }
 
 pub fn write_file(path: &str, content: &str) -> Result<(), String> {
+    // a file on another Mac: sent there (a failure is reported when the answer comes)
+    if super::remote::is_remote(path) { super::remote::write_async(path, content); return Ok(()) }
     if let Some(d) = Path::new(path).parent() { let _ = fs::create_dir_all(d); }
     fs::write(path, content).map_err(|e| e.to_string())
 }
@@ -52,12 +55,13 @@ pub fn git(root: &str, args: &[&str]) -> Result<String, String> {
     if o.status.success() { Ok(String::from_utf8_lossy(&o.stdout).to_string()) } else { Err(String::from_utf8_lossy(&o.stderr).to_string()) }
 }
 pub fn git_status(root: &str) -> Vec<(String, String)> {
+    if super::remote::is_remote(root) { return vec![] }
     match git(root, &["status", "--porcelain=v1", "-z", "-uall"]) {
         Ok(raw) => { let top = git(root, &["rev-parse", "--show-toplevel"]).unwrap_or_default(); let base = if top.trim().is_empty() { PathBuf::from(root) } else { PathBuf::from(top.trim()) }; parse_porcelain(&base, &raw) }
         Err(_) => vec![],
     }
 }
-pub fn git_branch(root: &str) -> Option<String> { git(root, &["rev-parse", "--abbrev-ref", "HEAD"]).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) }
+pub fn git_branch(root: &str) -> Option<String> { if super::remote::is_remote(root) { return None } git(root, &["rev-parse", "--abbrev-ref", "HEAD"]).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) }
 pub fn git_show_head(root: &str, path: &str) -> String {
     let top = git(root, &["rev-parse", "--show-toplevel"]).unwrap_or_default();
     let rel = Path::new(path).strip_prefix(top.trim()).map(|p| p.to_string_lossy().to_string()).unwrap_or(path.to_string());

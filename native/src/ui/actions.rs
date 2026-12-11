@@ -178,7 +178,7 @@ impl Workspace {
         let e = text[at.min(text.len())..].find(|c: char| !(c.is_alphanumeric() || c == '_')).map(|i| at + i).unwrap_or(text.len());
         let word = text[s..e].to_string(); if word.is_empty() { return }
         let Some(root) = self.project().map(|p| p.root.clone()) else { return };
-        let hits: Vec<serde_json::Value> = futures::executor::block_on(crate::core::files::search::index_symbols(root, Some(false))).iter().filter_map(|x| serde_json::to_value(x).ok()).filter(|x| x["name"] == word.as_str()).collect();
+        let hits: Vec<serde_json::Value> = crate::core::files::symbols(&root).into_iter().filter(|x| x["name"] == word.as_str()).collect();
         match hits.len() {
             0 => self.flash(&format!("No declaration found for “{word}”"), cx),
             1 => { let p = hits[0]["path"].as_str().unwrap_or("").to_string(); let l = hits[0]["line"].as_u64().unwrap_or(1) as usize; self.open_file(&p, window, cx); self.goto_line(&p, l, window, cx); }

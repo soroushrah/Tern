@@ -55,12 +55,13 @@ fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
 fn mtime(p: &Path) -> Option<SystemTime> { std::fs::metadata(p).and_then(|m| m.modified()).ok() }
 
 impl Watch {
-    pub fn new(root: &Path) -> Option<Watch> {
-        let git = git_dir(root)?;
+    pub fn new(root: &Path) -> Option<Watch> { Some(Watch::at(git_dir(root)?)) }
+    /// Watch a git folder (the first look only records what is there).
+    pub fn at(git: PathBuf) -> Watch {
         let mut w = Watch { git, logs: HashMap::new(), tags: HashMap::new(), pending: HashMap::new() };
         w.logs = w.read_logs().into_iter().collect();
         w.tags = w.read_tags();
-        Some(w)
+        w
     }
     fn read_logs(&self) -> Vec<(PathBuf, u64)> {
         let mut files = vec![]; walk(&self.git.join("logs/refs/remotes"), &mut files);
@@ -123,16 +124,23 @@ impl Watch {
     }
 }
 
-/// A command Claude ran that finished without an error: a tag pushed alone and a merge request show only here.
-pub fn from_command(cmd: &str, output: &str) -> Option<GitEv> {
-    // each command of a chain on its own: `cd x && git push`, `git -C x push`; text that only mentions it does not count
-    let re = regex::Regex::new(r"^(?:\w+=\S+\s+)*(?:(git)(?:\s+-C\s+\S+)?\s+push\b|(gh)\s+pr\s+create\b|(glab)\s+mr\s+create\b)").unwrap();
-    let mut out = None;
-    for part in cmd.split(['&', ';', '|', '\n']) {
-        let Some(m) = re.captures(part.trim()) else { continue };
-        if m.get(2).is_some() || m.get(3).is_some() || part.contains("merge_request.create") { return Some(GitEv::Mr) }
-        if !output.contains("Everything up-to-date") { out = Some(GitEv::Push); }
-    }
+/// A command Claude ran that finished without an error: what it did (pushes and tags in any repository, also nested
+/// ones the watcher does not see, a tag pushed alone, a merge request). A command counts wherever a command can start
+/// in a script (after `;`, `&&`, `||`, `|`, `(`, `{`, `then`, `do`…), not inside quoted text.
+pub fn from_command(cmd: &str, output: &str) -> Vec<GitEv> {
+    // quoted text is not run: drop it (echo "git push" is not a push)
+    let unq = regex::Regex::new(r#"'[^']*'|"(?:[^"\\]|\\.)*""#).unwrap().replace_all(cmd, " q ").to_string();
+    let start = r"(?:^|[;&|(){}\n]|\bthen\b|\bdo\b|\belse\b)\s*(?:\w+=\S*\s+)*(?:(?:command|exec|time|nohup)\s+)?";
+    let git = r"git(?:\s+-[Cc]\s+\S+|\s+--no-pager)*\s+";
+    let has = |re: &str| regex::Regex::new(&format!("{start}{re}")).unwrap().is_match(&unq);
+    let mut out = vec![];
+    if has(r"gh\s+pr\s+create\b") || has(r"glab\s+mr\s+create\b") || unq.contains("merge_request.create") { out.push(GitEv::Mr); }
+    if has(&format!(r"{git}push\b")) && !output.contains("Everything up-to-date") { out.push(GitEv::Push); }
+    // a new tag: `git tag v1`, `git tag -a v1 -m …` (not listing, deleting or verifying)
+    let tag = regex::Regex::new(&format!(r"{start}{git}tag((?:\s+\S+)*)")).unwrap();
+    if tag.captures_iter(&unq).any(|c| { let a = c.get(1).map(|m| m.as_str()).unwrap_or(""); let words: Vec<&str> = a.split_whitespace().take_while(|w| !["&&", "||", ";", "|"].contains(w)).collect();
+        !words.is_empty() && !words.iter().any(|w| ["-l", "--list", "-d", "--delete", "-v", "--verify", "-n", "--contains", "--no-contains", "--merged", "--points-at"].contains(w) || w.starts_with("--sort") || w.starts_with("--format") || w.starts_with("-n"))
+            && words.iter().any(|w| !w.starts_with('-') && *w != "q") }) { out.push(GitEv::Tag); }
     out
 }
 
@@ -180,21 +188,47 @@ pub fn play_now(file: &str) {
     std::thread::spawn(move || { let _ = std::process::Command::new("afplay").arg(f).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status(); });
 }
 
-/// Every watched project: one Watch per folder, made the first time it is seen.
+/// Repositories in a project: the one it is in, and nested ones (packages with their own repository), a few levels
+/// down; dependency folders are skipped.
+pub fn repos_in(root: &Path) -> Vec<PathBuf> {
+    const SKIP: [&str; 9] = ["node_modules", "vendor", "target", "dist", "build", ".git", ".next", "Pods", ".gradle"];
+    let mut out: Vec<PathBuf> = git_dir(root).into_iter().collect();
+    fn walk(d: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+        if depth > 5 || out.len() > 200 { return }
+        let Ok(rd) = std::fs::read_dir(d) else { return };
+        for e in rd.flatten() {
+            let p = e.path();
+            if !e.file_type().is_ok_and(|t| t.is_dir()) { continue }
+            let name = e.file_name(); let name = name.to_string_lossy();
+            if SKIP.contains(&name.as_ref()) { continue }
+            if p.join(".git").exists() { if let Some(g) = git_dir(&p) { if !out.contains(&g) { out.push(g); } } }
+            walk(&p, depth + 1, out);
+        }
+    }
+    walk(root, 1, &mut out);
+    out
+}
+
+/// Every watched project: each of its repositories (nested ones too) is watched; looked for again now and then.
 #[derive(Default)]
-pub struct Watches { map: HashMap<String, Option<Watch>>, on: (bool, bool) }
+pub struct Watches { map: HashMap<PathBuf, Watch>, repos: HashMap<String, Vec<PathBuf>>, ticks: u64, on: (bool, bool) }
 impl Watches {
     /// Look for the moments whose sound is on. When one is turned on or off, every repository is looked at afresh,
     /// so what happened while a sound was off makes no sound later.
     pub fn poll(&mut self, roots: &[String], push: bool, tag: bool) -> Vec<GitEv> {
-        if (push, tag) != self.on { self.map.clear(); self.on = (push, tag); }
+        if (push, tag) != self.on { self.map.clear(); self.repos.clear(); self.on = (push, tag); }
         if !push && !tag { return vec![] }
-        let keep: HashSet<&String> = roots.iter().collect(); self.map.retain(|k, _| keep.contains(k));
+        self.ticks += 1;
+        let keep: HashSet<&String> = roots.iter().collect(); self.repos.retain(|k, _| keep.contains(k));
+        // new nested repositories are found every 30 looks (a new one starts quiet: what is in it is old)
+        if self.ticks % 30 == 1 { self.repos.clear(); }
+        for r in roots { if super::remote::is_remote(r) { continue } if !self.repos.contains_key(r) { self.repos.insert(r.clone(), repos_in(Path::new(r))); } }
+        let all: HashSet<PathBuf> = self.repos.values().flatten().cloned().collect();
+        self.map.retain(|k, _| all.contains(k));
         let mut out = vec![];
-        for r in roots {
-            let w = self.map.entry(r.clone()).or_insert_with(|| Watch::new(Path::new(r)));
-            if w.is_none() && Path::new(r).join(".git").exists() { *w = Watch::new(Path::new(r)); continue } // git init later
-            if let Some(w) = w { for e in w.poll_some(SystemTime::now(), push, tag) { if !out.contains(&e) { out.push(e) } } }
+        for g in all {
+            let w = self.map.entry(g.clone()).or_insert_with(|| Watch::at(g.clone()));
+            for e in w.poll_some(SystemTime::now(), push, tag) { if !out.contains(&e) { out.push(e) } }
         }
         out
     }
@@ -250,7 +284,31 @@ mod tests {
         git(&a, &["tag", "t2"]); std::thread::sleep(TAG_SETTLE + Duration::from_millis(200));
         assert_eq!(ws.poll(&roots, true, true), vec![GitEv::Tag]);
         assert!(ws.poll(&roots, false, false).is_empty(), "all off: nothing is read");
-        assert!(ws.map.is_empty(), "and nothing is kept");
+        assert!(ws.map.is_empty() && ws.repos.is_empty(), "and nothing is kept");
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn pushes_and_tags_in_nested_repositories_are_heard() {
+        let (d, _, a) = setup("nested");
+        // a package with its own repository inside the project
+        let pkg = a.join(".dev/packages/billing"); std::fs::create_dir_all(&pkg).unwrap();
+        let premote = d.join("billing.git");
+        git(&d, &["init", "-q", "--bare", "-b", "main", premote.to_str().unwrap()]);
+        git(&pkg, &["init", "-q", "-b", "main"]); std::fs::write(pkg.join("x"), "1").unwrap(); git(&pkg, &["add", "."]); git(&pkg, &["commit", "-qm", "one"]);
+        git(&pkg, &["remote", "add", "origin", premote.to_str().unwrap()]); git(&pkg, &["push", "-q", "-u", "origin", "main"]);
+        // a dependency folder is not looked in
+        let dep = a.join("node_modules/dep"); std::fs::create_dir_all(&dep).unwrap(); git(&dep, &["init", "-q"]);
+        let found = repos_in(&a);
+        assert!(found.iter().any(|g| g.starts_with(&pkg)), "the nested package: {found:?}");
+        assert!(!found.iter().any(|g| g.starts_with(&dep)), "not node_modules: {found:?}");
+        let roots = vec![a.to_string_lossy().to_string()];
+        let mut ws = Watches::default();
+        assert!(ws.poll(&roots, true, true).is_empty(), "old work is quiet");
+        std::fs::write(pkg.join("x"), "2").unwrap(); git(&pkg, &["commit", "-qam", "two"]); git(&pkg, &["push", "-q"]);
+        assert_eq!(ws.poll(&roots, true, true), vec![GitEv::Push], "a push in the nested package");
+        git(&pkg, &["tag", "1.0.0"]); std::thread::sleep(TAG_SETTLE + Duration::from_millis(200));
+        assert_eq!(ws.poll(&roots, true, true), vec![GitEv::Tag], "a tag in the nested package");
         let _ = std::fs::remove_dir_all(d);
     }
 
@@ -268,13 +326,30 @@ mod tests {
     }
 
     #[test]
-    fn claudes_commands_say_what_the_repository_cannot() {
-        assert_eq!(from_command("git push origin v1.2.0", "To github.com:x/y.git\n * [new tag] v1.2.0 -> v1.2.0"), Some(GitEv::Push));
-        assert_eq!(from_command("cd /x && git push", "Everything up-to-date"), None);
-        assert_eq!(from_command("gh pr create --title t --body b", "https://github.com/x/y/pull/3"), Some(GitEv::Mr));
-        assert_eq!(from_command("glab mr create -f", ""), Some(GitEv::Mr));
-        assert_eq!(from_command("git push -o merge_request.create origin feat", ""), Some(GitEv::Mr));
-        assert_eq!(from_command("echo 'git push is not run here'", ""), None);
-        assert_eq!(from_command("git status", ""), None);
+    fn claudes_commands_say_what_it_did_in_any_repository() {
+        use GitEv::*;
+        let f = |c: &str| from_command(c, "");
+        assert_eq!(from_command("git push origin v1.2.0", " * [new tag] v1.2.0 -> v1.2.0"), vec![Push]);
+        assert_eq!(from_command("cd /x && git push", "Everything up-to-date"), vec![]);
+        assert_eq!(f("gh pr create --title t --body b"), vec![Mr]);
+        assert_eq!(f("glab mr create -f"), vec![Mr]);
+        assert_eq!(f("git push -o merge_request.create origin feat"), vec![Mr, Push]);
+        assert_eq!(f("echo 'git push is not run here'"), vec![]);
+        assert_eq!(f(r#"echo "then git push" && ls"#), vec![]);
+        assert_eq!(f("git status"), vec![]);
+        // as Claude writes them (from real sessions)
+        assert_eq!(f("br=feat/x; [ \"$(git branch --show-current)\" = $br ] || exit 1; git push -q -u origin $br 2>&1 | grep -vE '^remote:|^$' | head -2"), vec![Push]);
+        assert_eq!(f("(cd contract-financing && git push -q origin HEAD) ; (cd ccris && glab mr create -F x.md)"), vec![Mr, Push]);
+        assert_eq!(f("cd /a/b && git -C sub push --follow-tags"), vec![Push]);
+        assert_eq!(f("if git diff --quiet; then\n  git push\nfi"), vec![Push]);
+        assert_eq!(f("for r in a b; do (cd $r && git push); done"), vec![Push]);
+        // tags
+        assert_eq!(f("git tag v3.0.1 && git push origin v3.0.1"), vec![Push, Tag]);
+        assert_eq!(f("git tag -a 2.0.0 -m 'release 2.0.0'"), vec![Tag]);
+        assert_eq!(f("git tag --sort=-v:refname | head -5"), vec![]);
+        assert_eq!(f("git tag -l '3.*'"), vec![]);
+        assert_eq!(f("git tag"), vec![]);
+        assert_eq!(f("git tag -d old"), vec![]);
+        assert_eq!(f("git fetch -q origin --tags; git tag --sort=-v:refname | head -5"), vec![]);
     }
 }

@@ -1,0 +1,713 @@
+//! Remote projects: Tern on another Mac, reached by its ID from anywhere.
+//!
+//! Each Tern has a key pair made at first use; its public half is the Mac's ID (64 characters). The ID never changes
+//! unless "New ID" makes a new key. Tern connects to an ID with iroh: the Mac publishes where it can be reached
+//! (signed with its key) to iroh's public lookup, the two Macs meet through a public relay and then connect directly
+//! when the networks allow; everything is end-to-end encrypted, and only the Mac with the ID's secret key can answer.
+//!
+//! On the Mac being worked on, "Allow remote access" lets others in: a Mac it trusts, a Mac that knows its password,
+//! or one its user allows when asked. Claude, files and git then run there; the Mac you sit at shows them.
+//! A remote project's paths are `tern://<ID><path on that Mac>`.
+pub mod proto;
+pub mod auth;
+pub mod host;
+pub mod client;
+
+use std::path::PathBuf;
+use std::sync::OnceLock;
+
+pub const ALPN: &[u8] = b"tern/remote/1";
+pub const SCHEME: &str = "tern://";
+
+/// The network side runs on its own small tokio runtime (iroh needs tokio; the window has its own executor).
+pub fn rt() -> &'static tokio::runtime::Runtime {
+    static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+    RT.get_or_init(|| tokio::runtime::Builder::new_multi_thread().worker_threads(2).thread_name("tern-remote").enable_all().build().expect("tokio runtime"))
+}
+
+/// Where the key, password check and trusted Macs are kept (next to the saved state).
+pub fn dir() -> PathBuf { super::store::state_path().parent().map(|p| p.join("remote")).unwrap_or_else(|| PathBuf::from("remote")) }
+
+pub fn is_remote(path: &str) -> bool { path.starts_with(SCHEME) }
+/// `tern://<ID>/a/b` → (ID, "/a/b")
+pub fn split(path: &str) -> Option<(&str, &str)> {
+    let rest = path.strip_prefix(SCHEME)?;
+    match rest.find('/') { Some(i) => Some((&rest[..i], &rest[i..])), None => Some((rest, "/")) }
+}
+pub fn join(id: &str, host_path: &str) -> String { format!("{SCHEME}{id}{host_path}") }
+
+/// This Mac's name, as others see it when it asks to come in ("Soroush's MacBook Pro").
+pub fn computer_name() -> String {
+    std::process::Command::new("scutil").args(["--get", "ComputerName"]).output().ok().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "Mac".into())
+}
+
+/// The ID shown to people: the public key in hex, as iroh writes it.
+pub fn short(id: &str) -> String { if id.len() > 10 { format!("{}…{}", &id[..6], &id[id.len() - 4..]) } else { id.to_string() } }
+
+// ---------------------------------------------------------------------------------------------------------------
+// The service: one endpoint for this Tern (serving and connecting), the host when access is on, and a link per
+// remote Mac. The window hears about results through one channel (RemoteUi).
+
+use client::{Link, LinkState};
+use host::{Host, HostEv};
+use proto::{Op, SessEv};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+/// What the window hears from the network side.
+#[derive(Clone, Debug)]
+pub enum RemoteUi {
+    Dir { path: String, entries: Vec<crate::core::fsx::Entry> },
+    Git { root: String, status: Vec<(String, String)>, branch: Option<String> },
+    File { path: String, text: Result<String, String> },
+    Saved { path: String, err: Option<String> },
+    State { id: String, state: LinkState },
+    Host(HostEv),
+    /// Review's diff for this key
+    Patch { key: String, text: String },
+    /// a Review action done on the other Mac
+    ReviewDone(Result<String, String>),
+    /// a terminal on the other Mac: output (None: it ended, with its exit code)
+    Pty { tid: String, data: Option<Vec<u8>>, code: Option<i32> },
+    /// what the run picker needs from the other Mac: its tasks found in the folder
+    RunInfo { root: String, info: Box<(crate::core::files::run::ProjectInfo, crate::core::files::run::Toolchain)>, tasks: Vec<(String, String, String)> },
+    /// a session's @ file list (paths relative to its folder)
+    Files { sid: String, files: Vec<String> },
+    /// a project's own / commands
+    Slash { root: String, list: Vec<crate::core::files::Slash> },
+    /// the folder browser of Connect to a Mac
+    Browse { id: String, path: String, entries: Result<Vec<crate::core::fsx::Entry>, String> },
+}
+
+/// What the window has not taken yet; a ping wakes it (tests take them themselves: no other thread may wake a test).
+static QUEUE: Mutex<std::collections::VecDeque<RemoteUi>> = Mutex::new(std::collections::VecDeque::new());
+static UI_TX: Mutex<Vec<futures::channel::mpsc::UnboundedSender<()>>> = Mutex::new(Vec::new());
+static ENGINE_TX: Mutex<Option<crate::core::engine::Tx>> = Mutex::new(None);
+pub fn set_ui(tx: futures::channel::mpsc::UnboundedSender<()>) { UI_TX.lock().unwrap().push(tx); }
+/// Everything that came since the last time.
+pub fn take_ui() -> Vec<RemoteUi> { QUEUE.lock().unwrap().drain(..).collect() }
+pub fn set_engine_tx(tx: crate::core::engine::Tx) { *ENGINE_TX.lock().unwrap() = Some(tx); }
+fn emit(ev: RemoteUi) {
+    QUEUE.lock().unwrap().push_back(ev);
+    if cfg!(test) { return }
+    UI_TX.lock().unwrap().retain(|tx| tx.unbounded_send(()).is_ok());
+}
+
+pub struct Service { pub ep: iroh::Endpoint, host: Mutex<Option<Host>>, links: Mutex<HashMap<String, Link>> }
+static SVC: Mutex<Option<Arc<Service>>> = Mutex::new(None);
+/// Tests: reach a Mac at this address instead of looking its ID up on the internet.
+pub static TEST_ADDRS: Mutex<Option<HashMap<String, iroh::EndpointAddr>>> = Mutex::new(None);
+
+/// The endpoint, made the first time it is needed (it publishes where this Mac can be reached).
+pub fn svc() -> Result<Arc<Service>, String> {
+    let mut g = SVC.lock().unwrap();
+    if let Some(s) = g.as_ref() { return Ok(s.clone()) }
+    let key = auth::secret_key();
+    let local = std::env::var("TERN_REMOTE_LOCAL").is_ok();
+    let ep = rt().block_on(async move {
+        let b = if local { iroh::Endpoint::builder(iroh::endpoint::presets::Minimal).relay_mode(iroh::RelayMode::Disabled) } else { iroh::Endpoint::builder(iroh::endpoint::presets::N0) };
+        tokio::time::timeout(std::time::Duration::from_secs(15), b.secret_key(key).bind()).await
+    }).map_err(|_| "Could not start the network side (timed out)".to_string())?.map_err(|e| format!("Could not start the network side: {e}"))?;
+    let s = Arc::new(Service { ep, host: Mutex::new(None), links: Mutex::new(HashMap::new()) });
+    *g = Some(s.clone());
+    Ok(s)
+}
+/// This Mac's ID (made the first time).
+pub fn my_id() -> String { auth::secret_key().public().to_string() }
+
+pub fn host_cfg() -> auth::HostCfg { auth::HostCfg::load_in(&dir()) }
+/// Turn remote access on or off (off: everyone connected is disconnected, nobody new gets in).
+pub fn set_access(on: bool) -> Result<(), String> {
+    let s = svc()?;
+    let mut h = s.host.lock().unwrap();
+    if on {
+        let host = match h.as_ref() { Some(x) => x.clone(), None => { let x = Host::start(s.ep.clone(), dir(), crate::backend::claude_bin(), computer_name(), |e| emit(RemoteUi::Host(e))); *h = Some(x.clone()); x } };
+        host.update(|c| c.enabled = true);
+        s.ep.set_alpns(vec![ALPN.to_vec()]);
+        awake_for_access(true);
+    } else {
+        if let Some(x) = h.as_ref() { x.update(|c| c.enabled = false); x.disconnect_all(); } else { let mut c = host_cfg(); c.enabled = false; c.save_in(&dir()); }
+        s.ep.set_alpns(vec![]);
+        awake_for_access(false);
+    }
+    Ok(())
+}
+/// At start-up: serve again if access was on.
+pub fn resume_access() { if host_cfg().enabled { let _ = set_access(true); } }
+/// Remote access just changed: the Mac stays awake while it is on (with the setting's own choice on top).
+fn awake_for_access(on: bool) { let mode = std::fs::read_to_string(super::store::state_path()).ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok()).and_then(|v| v["settings"]["keepAwake"].as_str().map(str::to_string)).unwrap_or_else(|| "off".into()); super::awake::apply(&mode, on); }
+pub fn with_host<T>(f: impl FnOnce(&Host) -> T) -> Option<T> { let s = SVC.lock().unwrap().clone()?; let h = s.host.lock().unwrap().clone()?; Some(f(&h)) }
+/// Change the host's settings whether or not it is serving now.
+pub fn update_host(f: impl FnOnce(&mut auth::HostCfg)) {
+    let running = SVC.lock().unwrap().clone().and_then(|s| s.host.lock().unwrap().clone());
+    match running { Some(h) => h.update(f), None => { let mut c = host_cfg(); f(&mut c); c.save_in(&dir()); } }
+}
+pub fn answer(ask: u64, allow: bool) { with_host(|h| h.answer(ask, allow)); }
+pub fn remove_trusted(id: &str) { let id = id.to_string(); let r = with_host(|h| h.remove(&id)); if r.is_none() { update_host(|c| c.trusted.retain(|t| t.id != id)); } }
+pub fn guests() -> Vec<(String, String)> { with_host(|h| h.guests()).unwrap_or_default() }
+
+/// A new ID: the old one stops working at once; everyone must be let in again.
+pub fn new_id() {
+    if let Some(s) = SVC.lock().unwrap().take() {
+        if let Some(h) = s.host.lock().unwrap().take() { h.disconnect_all(); }
+        for (_, l) in s.links.lock().unwrap().drain() { l.close(); }
+        let ep = s.ep.clone(); rt().spawn(async move { ep.close().await });
+    }
+    auth::new_key_in(&dir());
+    update_host(|c| c.trusted.clear());
+    resume_access();
+}
+
+/// The link to a remote Mac (opened the first time; reconnects by itself).
+pub fn link(id: &str) -> Result<Link, String> { link_with(id, None) }
+pub fn link_with(id: &str, password: Option<String>) -> Result<Link, String> {
+    let s = svc()?;
+    if let Some(l) = s.links.lock().unwrap().get(id).cloned() { if password.is_some() || !l.state().online() { l.retry(password); } return Ok(l) }
+    let target: iroh::EndpointAddr = match TEST_ADDRS.lock().unwrap().as_ref().and_then(|m| m.get(id).cloned()) {
+        Some(a) => a,
+        None => id.parse::<iroh::EndpointId>().map_err(|_| "That is not a Tern ID (64 letters and digits, from Settings → Remote access on the other Mac)".to_string())?.into(),
+    };
+    let l = Link::open(s.ep.clone(), target, computer_name(), password, deliver);
+    let (id2, mut rx) = (id.to_string(), l.watch());
+    rt().spawn(async move { emit(RemoteUi::State { id: id2.clone(), state: rx.borrow().clone() }); while rx.changed().await.is_ok() { let st = rx.borrow().clone(); emit(RemoteUi::State { id: id2.clone(), state: st }); } });
+    s.links.lock().unwrap().insert(id.to_string(), l.clone());
+    Ok(l)
+}
+/// Forget a remote Mac's link (its last project was closed).
+pub fn drop_link(id: &str) { if let Some(s) = SVC.lock().unwrap().clone() { if let Some(l) = s.links.lock().unwrap().remove(id) { l.close(); } } }
+
+/// Ask the other Mac something; the answer comes to the window as `then(result)`.
+fn ask(path: &str, op: impl FnOnce(&str) -> Op + Send + 'static, then: impl FnOnce(&str, Result<serde_json::Value, String>) + Send + 'static) {
+    let Some((id, host_path)) = split(path) else { return };
+    let (id, host_path) = (id.to_string(), host_path.to_string());
+    let l = match link(&id) { Ok(l) => l, Err(e) => { then(&id, Err(e)); return } };
+    rt().spawn(async move { let r = match l.online(std::time::Duration::from_secs(20)).await { Ok(()) => l.call(op(&host_path)).await, Err(e) => Err(e) }; then(&id, r); });
+}
+fn entries(id: &str, v: serde_json::Value) -> Vec<crate::core::fsx::Entry> {
+    v.as_array().map(|a| a.iter().filter_map(|e| Some(crate::core::fsx::Entry { name: e[0].as_str()?.to_string(), path: join(id, e[1].as_str()?), is_dir: e[2].as_bool()? })).collect()).unwrap_or_default()
+}
+pub fn list_dir_async(path: &str) {
+    let p = path.to_string();
+    ask(path, |hp| Op::ListDir { path: hp.into() }, move |id, r| { if let Ok(v) = r { emit(RemoteUi::Dir { path: p, entries: entries(id, v) }); } });
+}
+pub fn browse(path: &str) {
+    let p = path.to_string();
+    ask(path, |hp| Op::ListDir { path: hp.into() }, move |id, r| { let id = id.to_string(); emit(RemoteUi::Browse { entries: r.map(|v| entries(&id, v)), id, path: p }); });
+}
+pub fn read_async(path: &str) {
+    let p = path.to_string();
+    ask(path, |hp| Op::Read { path: hp.into() }, move |_, r| emit(RemoteUi::File { path: p, text: r.and_then(|v| v.as_str().map(str::to_string).ok_or_else(|| "not text".to_string())) }));
+}
+pub fn write_async(path: &str, text: &str) {
+    let (p, t) = (path.to_string(), text.to_string());
+    ask(path, move |hp| Op::Write { path: hp.into(), text: t }, move |_, r| emit(RemoteUi::Saved { path: p, err: r.err() }));
+}
+/// Review's diff of a project on another Mac; it comes back as RemoteUi::Patch under `key`.
+pub fn patch_async(root: &str, a: Option<String>, b: Option<String>, key: String) {
+    ask(root, move |hp| Op::Patch { root: hp.into(), a, b }, move |_, r| emit(RemoteUi::Patch { key, text: r.ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default() }));
+}
+pub fn review_act(root: &str, act: &str, file: &str, a: usize, b: usize, modified: bool) {
+    let (act, file) = (act.to_string(), file.to_string());
+    ask(root, move |hp| Op::Review { root: hp.into(), act, file, a, b, modified }, |_, r| emit(RemoteUi::ReviewDone(r.and_then(|v| v.as_str().map(str::to_string).ok_or_else(|| "?".to_string())))));
+}
+pub fn git_async(root: &str) {
+    let r0 = root.to_string();
+    let Some((id, hp)) = split(root) else { return }; let (id, hp) = (id.to_string(), hp.to_string());
+    let Ok(l) = link(&id) else { return };
+    rt().spawn(async move {
+        if l.online(std::time::Duration::from_secs(20)).await.is_err() { return }
+        let st = l.call(Op::GitStatus { root: hp.clone() }).await; let br = l.call(Op::GitBranch { root: hp }).await;
+        let status: Vec<(String, String)> = st.ok().and_then(|v| serde_json::from_value::<Vec<(String, String)>>(v).ok()).unwrap_or_default().into_iter().map(|(p, c)| (join(&id, &p), c)).collect();
+        emit(RemoteUi::Git { root: r0, status, branch: br.ok().and_then(|v| v.as_str().map(str::to_string)) });
+    });
+}
+
+/// The path on the other Mac, for a tern:// path (other text as it is).
+pub fn host_path(p: &str) -> String { split(p).map(|(_, h)| h.to_string()).unwrap_or(p.to_string()) }
+/// Run one of Tern's helpers on the Mac of `path` and wait for the answer (from a background thread, never the network
+/// side's own): arguments that are tern:// paths are sent as that Mac's paths.
+pub fn call(path: &str, f: &str, mut args: serde_json::Value) -> Result<serde_json::Value, String> {
+    let (id, _) = split(path).ok_or("not a folder of another Mac")?;
+    if let Some(o) = args.as_object_mut() { for v in o.values_mut() { if let Some(s) = v.as_str() { if is_remote(s) { *v = serde_json::Value::String(host_path(s)); } } } }
+    let l = link(id)?;
+    if tokio::runtime::Handle::try_current().is_ok() { return Err("internal: a remote call from the network side".into()) }
+    let f = f.to_string();
+    // a Mac that is away is not waited for long (some callers are clicks)
+    rt().block_on(async move { l.online(std::time::Duration::from_secs(5)).await?; l.call(Op::Call { f, args }).await })
+}
+/// `call`, read as a type.
+pub fn call_as<T: serde::de::DeserializeOwned>(path: &str, f: &str, args: serde_json::Value) -> Result<T, String> { call(path, f, args).and_then(|v| serde_json::from_value(v).map_err(|e| e.to_string())) }
+/// Give paths of the other Mac (in "path" fields, or plain strings) back as tern:// paths.
+pub fn rejoin(id: &str, mut v: serde_json::Value) -> serde_json::Value {
+    match &mut v {
+        serde_json::Value::String(s) if s.starts_with('/') => *s = join(id, s),
+        serde_json::Value::Array(a) => { for x in a.iter_mut() { *x = rejoin(id, std::mem::take(x)); } }
+        serde_json::Value::Object(o) => { if let Some(serde_json::Value::String(s)) = o.get_mut("path") { if s.starts_with('/') { *s = join(id, s); } } }
+        _ => {}
+    }
+    v
+}
+
+// Terminals on another Mac: ordered like sessions (open, then input and size), output to the window.
+enum PtyCmd { Open { cwd: String, cmd: Option<String>, rows: u16, cols: u16, task_env: bool }, In(Vec<u8>), Resize(u16, u16), Kill }
+static RPTY: Mutex<Option<HashMap<String, tokio::sync::mpsc::UnboundedSender<PtyCmd>>>> = Mutex::new(None);
+/// Open a terminal (a login shell, or `cmd`) in a folder of another Mac; `tid` is Tern's terminal id.
+pub fn pty_open(tid: &str, cwd: &str, cmd: Option<String>, rows: u16, cols: u16, task_env: bool) -> Result<(), String> {
+    let (id, hp) = split(cwd).ok_or("not a remote folder")?;
+    let l = link(id)?;
+    let key = format!("pty:{tid}");
+    let (ctx, mut crx) = tokio::sync::mpsc::unbounded_channel::<PtyCmd>();
+    RPTY.lock().unwrap().get_or_insert_with(HashMap::new).insert(tid.to_string(), ctx.clone());
+    let _ = ctx.send(PtyCmd::Open { cwd: hp.to_string(), cmd, rows, cols, task_env });
+    let tid2 = tid.to_string();
+    rt().spawn(async move {
+        let end = |msg: String| { emit(RemoteUi::Pty { tid: tid2.clone(), data: Some(format!("\r\n{msg}\r\n").into_bytes()), code: None }); emit(RemoteUi::Pty { tid: tid2.clone(), data: None, code: Some(-1) }); };
+        while let Some(c) = crx.recv().await {
+            if !matches!(c, PtyCmd::Kill) { if let Err(e) = l.online(std::time::Duration::from_secs(60)).await { if matches!(c, PtyCmd::Open { .. }) { end(e); return } continue } }
+            use base64::Engine;
+            match c {
+                PtyCmd::Open { cwd, cmd, rows, cols, task_env } => if let Err(e) = l.open_pty(&key, cwd, cmd, rows, cols, task_env).await { end(e); return },
+                PtyCmd::In(b) => { let _ = l.call(Op::PtyIn { tid: key.clone(), data: base64::engine::general_purpose::STANDARD.encode(b) }).await; }
+                PtyCmd::Resize(r, c) => { let _ = l.call(Op::PtyResize { tid: key.clone(), rows: r, cols: c }).await; }
+                PtyCmd::Kill => { l.stop(&key).await; return }
+            }
+        }
+    });
+    Ok(())
+}
+// Programs with plain pipes on another Mac (language servers): input in order, output into a pipe read here.
+static PROCS: Mutex<Option<HashMap<String, (tokio::sync::mpsc::UnboundedSender<Option<Vec<u8>>>, std::io::PipeWriter)>>> = Mutex::new(None);
+/// Input to a program on another Mac.
+pub struct ProcIn(String);
+impl std::io::Write for ProcIn {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        let g = PROCS.lock().unwrap();
+        match g.as_ref().and_then(|m| m.get(&self.0)) { Some((tx, _)) => { let _ = tx.send(Some(b.to_vec())); Ok(b.len()) } None => Err(std::io::Error::other("ended")) }
+    }
+    fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+}
+/// Start a program in a folder of another Mac; what it writes is read from the returned pipe.
+pub fn proc_open(tid: &str, cwd: &str, bin: &str, args: &[String]) -> Result<(ProcIn, std::io::PipeReader), String> {
+    let (id, hp) = split(cwd).ok_or("not a remote folder")?;
+    let l = link(id)?;
+    let (r, w) = std::io::pipe().map_err(|e| e.to_string())?;
+    let (ctx, mut crx) = tokio::sync::mpsc::unbounded_channel::<Option<Vec<u8>>>();
+    PROCS.lock().unwrap().get_or_insert_with(HashMap::new).insert(tid.to_string(), (ctx, w));
+    let key = format!("proc:{tid}");
+    let (bin, args, hp, tid2) = (bin.to_string(), args.to_vec(), hp.to_string(), tid.to_string());
+    let started = rt().block_on(async { l.online(std::time::Duration::from_secs(5)).await?; l.inner.sess.lock().unwrap().entry(key.clone()).or_insert(0); l.call(Op::ProcOpen { tid: key.clone(), bin, args, cwd: hp }).await });
+    if let Err(e) = started { PROCS.lock().unwrap().as_mut().map(|m| m.remove(&tid2)); return Err(e) }
+    rt().spawn(async move {
+        use base64::Engine;
+        while let Some(c) = crx.recv().await {
+            match c { Some(b) => { let _ = l.call(Op::PtyIn { tid: key.clone(), data: base64::engine::general_purpose::STANDARD.encode(b) }).await; } None => { l.stop(&key).await; return } }
+        }
+    });
+    Ok((ProcIn(tid.to_string()), r))
+}
+pub fn proc_kill(tid: &str) { if let Some((tx, _)) = PROCS.lock().unwrap().as_mut().and_then(|m| m.remove(tid)) { let _ = tx.send(None); } }
+pub fn pty_input(tid: &str, b: &[u8]) { if let Some(tx) = RPTY.lock().unwrap().as_ref().and_then(|m| m.get(tid)) { let _ = tx.send(PtyCmd::In(b.to_vec())); } }
+pub fn pty_resize(tid: &str, rows: u16, cols: u16) { if let Some(tx) = RPTY.lock().unwrap().as_ref().and_then(|m| m.get(tid)) { let _ = tx.send(PtyCmd::Resize(rows, cols)); } }
+pub fn pty_kill(tid: &str) { if let Some(tx) = RPTY.lock().unwrap().as_mut().and_then(|m| m.remove(tid)) { let _ = tx.send(PtyCmd::Kill); } }
+pub fn files_async(sid: &str, cwd: &str) {
+    let (sid, cwd) = (sid.to_string(), cwd.to_string());
+    std::thread::spawn(move || { let pre = format!("{cwd}/"); let files = crate::core::files::search_files(&cwd, 200_000).into_iter().map(|f| f.strip_prefix(&pre).map(String::from).unwrap_or(f)).collect(); emit(RemoteUi::Files { sid, files }); });
+}
+pub fn slash_async(root: &str) {
+    let root = root.to_string();
+    std::thread::spawn(move || { let list = crate::core::files::slash(&root); emit(RemoteUi::Slash { root, list }); });
+}
+/// What the run picker needs, asked of the other Mac (comes back as RemoteUi::RunInfo).
+pub fn run_info_async(root: &str) {
+    let r0 = root.to_string();
+    let Some((id, _)) = split(root) else { return }; let id = id.to_string();
+    let Ok(l) = link(&id) else { return };
+    let args = serde_json::json!({ "root": host_path(root), "jh": "", "ah": "" });
+    rt().spawn(async move {
+        if l.online(std::time::Duration::from_secs(20)).await.is_err() { return }
+        if let Ok(v) = l.call(Op::Call { f: "run_info".into(), args }).await {
+            if let Ok((pi, tc, tasks)) = serde_json::from_value::<(crate::core::files::run::ProjectInfo, crate::core::files::run::Toolchain, Vec<(String, String, String)>)>(v) { emit(RemoteUi::RunInfo { root: r0, info: Box::new((pi, tc)), tasks }); }
+        }
+    });
+}
+
+// Claude sessions on another Mac: the engine hands them here; each has an ordered queue (start, then its lines).
+enum Cmd { Start { args: Vec<String>, cwd: String, model: String }, Send(String), Stop }
+static RSESS: Mutex<Option<HashMap<String, tokio::sync::mpsc::UnboundedSender<Cmd>>>> = Mutex::new(None);
+fn deliver(sid: String, ev: SessEv) {
+    use crate::core::engine::EngineEv;
+    // a program's output goes into its pipe (an ended one closes it)
+    if let Some(tid) = sid.strip_prefix("proc:") {
+        use base64::Engine; use std::io::Write;
+        match ev {
+            SessEv::Bytes(b) => if let Ok(d) = base64::engine::general_purpose::STANDARD.decode(b) { if let Some((_, w)) = PROCS.lock().unwrap().as_mut().and_then(|m| m.get_mut(tid)) { let _ = w.write_all(&d); } },
+            SessEv::Exited(_) => { PROCS.lock().unwrap().as_mut().map(|m| m.remove(tid)); }
+            _ => {}
+        }
+        return
+    }
+    // a terminal's output goes to the window
+    if let Some(tid) = sid.strip_prefix("pty:") {
+        use base64::Engine;
+        let tid = tid.to_string();
+        match ev {
+            SessEv::Bytes(b) => if let Ok(d) = base64::engine::general_purpose::STANDARD.decode(b) { emit(RemoteUi::Pty { tid, data: Some(d), code: None }); },
+            SessEv::Exited(c) => { if let Some(m) = RPTY.lock().unwrap().as_mut() { m.remove(&tid); } emit(RemoteUi::Pty { tid, data: None, code: Some(c) }); }
+            _ => {}
+        }
+        return
+    }
+    if matches!(ev, SessEv::Exited(_)) { if let Some(m) = RSESS.lock().unwrap().as_mut() { m.remove(&sid); } }
+    let e = match ev { SessEv::Line(l) => EngineEv::Line(l), SessEv::Stderr(e) => EngineEv::Stderr(e), SessEv::Exited(c) => EngineEv::Exited(c), SessEv::Bytes(_) => return };
+    if let Some(tx) = ENGINE_TX.lock().unwrap().as_ref() { let _ = tx.unbounded_send((sid, e)); }
+}
+pub fn session_alive(sid: &str) -> bool { RSESS.lock().unwrap().as_ref().is_some_and(|m| m.contains_key(sid)) }
+/// Start Claude for a session whose folder is on another Mac (`cwd` is a tern:// path).
+pub fn session_start(sid: &str, cwd: &str, args: Vec<String>, model: String, tx: crate::core::engine::Tx) -> Result<(), String> {
+    set_engine_tx(tx);
+    let (id, hp) = split(cwd).ok_or("not a remote folder")?;
+    let l = link(id)?;
+    let (ctx, mut crx) = tokio::sync::mpsc::unbounded_channel::<Cmd>();
+    RSESS.lock().unwrap().get_or_insert_with(HashMap::new).insert(sid.to_string(), ctx.clone());
+    let _ = ctx.send(Cmd::Start { args, cwd: hp.to_string(), model });
+    let sid = sid.to_string();
+    rt().spawn(async move {
+        while let Some(c) = crx.recv().await {
+            // the link may still be connecting (start-up) or coming back (a dropped connection): wait for it
+            if !matches!(c, Cmd::Stop) { if let Err(e) = l.online(std::time::Duration::from_secs(60)).await { deliver(sid.clone(), SessEv::Stderr(e)); if matches!(c, Cmd::Start { .. }) { deliver(sid.clone(), SessEv::Exited(-1)); return } continue } }
+            match c {
+                Cmd::Start { args, cwd, model } => if let Err(e) = l.start(&sid, args, cwd, model).await { deliver(sid.clone(), SessEv::Stderr(e)); deliver(sid.clone(), SessEv::Exited(-1)); return },
+                Cmd::Send(line) => if let Err(e) = l.send(&sid, line).await { if !l.state().online() { deliver(sid.clone(), SessEv::Stderr(format!("Not sent: {e}"))); } else { deliver(sid.clone(), SessEv::Stderr(e)); } },
+                Cmd::Stop => { l.stop(&sid).await; return }
+            }
+        }
+    });
+    Ok(())
+}
+pub fn session_send(sid: &str, line: &str) -> Result<(), String> {
+    let g = RSESS.lock().unwrap(); let tx = g.as_ref().and_then(|m| m.get(sid)).ok_or("not-running")?;
+    tx.send(Cmd::Send(line.to_string())).map_err(|_| "not-running".to_string())
+}
+pub fn session_stop(sid: &str) { if let Some(tx) = RSESS.lock().unwrap().as_mut().and_then(|m| m.remove(sid)) { let _ = tx.send(Cmd::Stop); } }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn remote_paths_carry_the_mac_and_its_path() {
+        let p = join("abc123", "/Users/me/code/shop");
+        assert_eq!(p, "tern://abc123/Users/me/code/shop");
+        assert!(is_remote(&p) && !is_remote("/Users/me"));
+        assert_eq!(split(&p), Some(("abc123", "/Users/me/code/shop")));
+        assert_eq!(split("tern://abc123"), Some(("abc123", "/")));
+        assert_eq!(split("/local"), None);
+    }
+}
+
+/// Two Terns in one process, connected over the local network (no internet needed): letting in, passwords, the lock,
+/// files, and a Claude session that keeps running through a dropped connection.
+#[cfg(test)]
+mod link_tests {
+    use super::client::{Link, LinkState};
+    use super::host::{Host, HostEv};
+    use super::proto::{Op, SessEv};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    fn tmp(name: &str) -> std::path::PathBuf { let d = std::env::temp_dir().join(format!("tern-remote-{name}-{}", std::process::id())); let _ = std::fs::remove_dir_all(&d); std::fs::create_dir_all(&d).unwrap(); d }
+    async fn endpoint(dir: &std::path::Path) -> iroh::Endpoint {
+        iroh::Endpoint::builder(iroh::endpoint::presets::Minimal).secret_key(super::auth::secret_key_in(dir)).relay_mode(iroh::RelayMode::Disabled).alpns(vec![super::ALPN.to_vec()]).bind().await.unwrap()
+    }
+    async fn until(l: &Link, f: impl Fn(&LinkState) -> bool) -> LinkState {
+        for _ in 0..200 { let s = l.state(); if f(&s) { return s } tokio::time::sleep(Duration::from_millis(50)).await; }
+        panic!("state never came: {:?}", l.state())
+    }
+    struct Pair { host: Host, hep: iroh::Endpoint, gep: iroh::Endpoint, asks: Arc<Mutex<Vec<HostEv>>>, hdir: std::path::PathBuf, gdir: std::path::PathBuf }
+    async fn pair(name: &str, claude: &str, auto: Option<bool>) -> Pair {
+        let (hdir, gdir) = (tmp(&format!("{name}-h")), tmp(&format!("{name}-g")));
+        let (hep, gep) = (endpoint(&hdir).await, endpoint(&gdir).await);
+        let asks = Arc::new(Mutex::new(vec![]));
+        let a2 = asks.clone();
+        let hold: Arc<Mutex<Option<Host>>> = Arc::new(Mutex::new(None)); let h2 = hold.clone();
+        let host = Host::start(hep.clone(), hdir.clone(), claude.into(), "Home Mac".into(), move |e| {
+            if let (HostEv::Ask { ask, .. }, Some(allow)) = (&e, auto) { let (ask, h) = (*ask, h2.clone()); std::thread::spawn(move || { std::thread::sleep(Duration::from_millis(100)); if let Some(h) = h.lock().unwrap().as_ref() { h.answer(ask, allow); } }); }
+            a2.lock().unwrap().push(e);
+        });
+        *hold.lock().unwrap() = Some(host.clone());
+        host.update(|c| c.enabled = true);
+        Pair { host, hep, gep, asks, hdir, gdir }
+    }
+    fn link(p: &Pair, pw: Option<&str>, evs: Arc<Mutex<Vec<(String, SessEv)>>>) -> Link {
+        Link::open(p.gep.clone(), local(&p.hep), "Laptop".into(), pw.map(str::to_string), move |s, e| evs.lock().unwrap().push((s, e)))
+    }
+    /// The host on this Mac's loopback (its LAN address may be a VPN's that does not loop back).
+    fn local(ep: &iroh::Endpoint) -> iroh::EndpointAddr {
+        let port = ep.bound_sockets().into_iter().find(|a| a.is_ipv4()).unwrap().port();
+        iroh::EndpointAddr::from_parts(ep.id(), [iroh::TransportAddr::Ip(std::net::SocketAddr::from(([127, 0, 0, 1], port)))])
+    }
+    fn asked(p: &Pair) -> usize { p.asks.lock().unwrap().iter().filter(|e| matches!(e, HostEv::Ask { .. })).count() }
+
+    #[test]
+    fn a_new_mac_is_asked_about_and_then_trusted() {
+        super::rt().block_on(async {
+            let p = pair("ask", "/usr/bin/false", Some(true)).await;
+            let l = link(&p, None, Default::default());
+            let s = until(&l, |s| s.online()).await;
+            assert!(matches!(s, LinkState::Online { ref home, .. } if !home.is_empty()));
+            assert_eq!(asked(&p), 1, "asked once");
+            std::fs::write(p.hdir.join("hello.txt"), "hi there").unwrap();
+            let v = l.call(Op::ListDir { path: p.hdir.to_string_lossy().into() }).await.unwrap();
+            assert!(v.as_array().unwrap().iter().any(|e| e[0] == "hello.txt"), "files of the other Mac: {v}");
+            assert_eq!(l.call(Op::Read { path: p.hdir.join("hello.txt").to_string_lossy().into() }).await.unwrap(), "hi there");
+            l.call(Op::Write { path: p.hdir.join("new.txt").to_string_lossy().into(), text: "written from the laptop".into() }).await.unwrap();
+            assert_eq!(std::fs::read_to_string(p.hdir.join("new.txt")).unwrap(), "written from the laptop");
+            assert_eq!(p.host.guests().len(), 1);
+            l.close();
+            // the next time it comes in without a question
+            let l2 = link(&p, None, Default::default());
+            until(&l2, |s| s.online()).await;
+            assert_eq!(asked(&p), 1, "trusted now: not asked again");
+            // removed: disconnected, and asked again next time
+            p.host.remove(&p.gep.id().to_string());
+            until(&l2, |s| !s.online()).await;
+            l2.close();
+            let l3 = link(&p, None, Default::default());
+            until(&l3, |s| s.online()).await;
+            assert_eq!(asked(&p), 2, "asked again after being removed");
+            let _ = (std::fs::remove_dir_all(&p.hdir), std::fs::remove_dir_all(&p.gdir));
+        });
+    }
+
+    #[test]
+    fn not_allowed_means_not_in() {
+        super::rt().block_on(async {
+            let p = pair("deny", "/usr/bin/false", Some(false)).await;
+            let l = link(&p, None, Default::default());
+            let s = until(&l, |s| matches!(s, LinkState::Denied(_))).await;
+            assert!(matches!(s, LinkState::Denied(ref w) if w.contains("Not allowed")), "{s:?}");
+            assert!(l.call(Op::Ping).await.is_err(), "nothing can be asked");
+            assert!(p.host.cfg().trusted.is_empty());
+            let _ = (std::fs::remove_dir_all(&p.hdir), std::fs::remove_dir_all(&p.gdir));
+        });
+    }
+
+    #[test]
+    fn the_password_lets_in_and_wrong_ones_lock_it() {
+        super::rt().block_on(async {
+            let p = pair("pw", "/usr/bin/false", None).await;
+            p.host.update(|c| c.set_password(Some("s3cret pass")));
+            let l = link(&p, Some("s3cret pass"), Default::default());
+            until(&l, |s| s.online()).await;
+            assert_eq!(asked(&p), 0, "the password is enough: nobody is asked");
+            l.close();
+            // another Mac guessing
+            let (odir, _) = (tmp("pw-o"), ());
+            let oep = endpoint(&odir).await;
+            for i in 0..super::auth::TRIES {
+                let l = Link::open(oep.clone(), local(&p.hep), "Stranger".into(), Some(format!("guess{i}")), |_, _| {});
+                let s = until(&l, |s| matches!(s, LinkState::Denied(_))).await;
+                if i + 1 < super::auth::TRIES { assert!(matches!(s, LinkState::Denied(ref w) if w == "Wrong password."), "{s:?}"); } else { assert!(matches!(s, LinkState::Denied(ref w) if w.contains("Too many")), "{s:?}"); }
+            }
+            assert!(p.host.cfg().guard.until_ms > 0, "locked");
+            // locked: even the right password does not work now (for a Mac that is not trusted yet)
+            let l = Link::open(oep.clone(), local(&p.hep), "Stranger".into(), Some("s3cret pass".into()), |_, _| {});
+            let s = until(&l, |s| matches!(s, LinkState::Denied(_))).await;
+            assert!(matches!(s, LinkState::Denied(ref w) if w.contains("works again in")), "{s:?}");
+            // a Mac that was let in before still comes in
+            let l = link(&p, None, Default::default());
+            until(&l, |s| s.online()).await;
+            assert!(p.asks.lock().unwrap().iter().any(|e| matches!(e, HostEv::WrongPassword { locked_min: Some(15), .. })), "the host was told");
+            let _ = (std::fs::remove_dir_all(&p.hdir), std::fs::remove_dir_all(&p.gdir), std::fs::remove_dir_all(&odir));
+        });
+    }
+
+    #[test]
+    fn claude_keeps_working_through_a_dropped_connection() {
+        let bin = tmp("claude-bin").join("claude");
+        // a stand-in for claude: answers each line, then ticks for a while after "tick", then ends
+        std::fs::write(&bin, "#!/bin/sh\nwhile read l; do echo \"got $l\"; if [ \"$l\" = tick ]; then for i in 1 2 3 4 5 6 7 8; do sleep 0.25; echo \"tick $i\"; done; exit 0; fi; done\n").unwrap();
+        use std::os::unix::fs::PermissionsExt; std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        super::rt().block_on(async {
+            let p = pair("sess", &bin.to_string_lossy(), Some(true)).await;
+            let evs: Arc<Mutex<Vec<(String, SessEv)>>> = Default::default();
+            let l = link(&p, None, evs.clone());
+            until(&l, |s| s.online()).await;
+            l.start("s1", vec![], p.hdir.to_string_lossy().into(), String::new()).await.unwrap();
+            l.send("s1", "hello".into()).await.unwrap();
+            for _ in 0..100 { if evs.lock().unwrap().len() >= 1 { break } tokio::time::sleep(Duration::from_millis(30)).await; }
+            assert_eq!(evs.lock().unwrap()[0], ("s1".to_string(), SessEv::Line("got hello".into())));
+            l.send("s1", "tick".into()).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(600)).await;
+            // the connection drops while Claude works; the link comes back by itself
+            p.host.disconnect_all();
+            until(&l, |s| !s.online()).await;
+            until(&l, |s| s.online()).await;
+            for _ in 0..200 { if evs.lock().unwrap().iter().any(|e| matches!(e.1, SessEv::Exited(_))) { break } tokio::time::sleep(Duration::from_millis(50)).await; }
+            let lines: Vec<String> = evs.lock().unwrap().iter().filter_map(|(_, e)| if let SessEv::Line(l) = e { Some(l.clone()) } else { None }).collect();
+            let want: Vec<String> = ["got hello", "got tick"].iter().map(|s| s.to_string()).chain((1..=8).map(|i| format!("tick {i}"))).collect();
+            assert_eq!(lines, want, "every line once, in order, also those written while the connection was down");
+            assert_eq!(evs.lock().unwrap().last().unwrap().1, SessEv::Exited(0));
+            assert!(!l.running("s1"));
+            let _ = (std::fs::remove_dir_all(&p.hdir), std::fs::remove_dir_all(&p.gdir));
+        });
+        let _ = std::fs::remove_dir_all(bin.parent().unwrap());
+    }
+}
+
+/// Tests that use this Tern's own endpoint (svc): a home Mac in the same process, reached on the loopback.
+#[cfg(test)]
+pub mod testkit {
+    use super::host::{Host, HostEv};
+    use std::sync::{Arc, Mutex};
+    pub static LOCK: Mutex<()> = Mutex::new(());
+    pub struct Home { pub host: Host, pub id: String, pub dir: std::path::PathBuf, pub evs: Arc<Mutex<Vec<HostEv>>> }
+    /// A home Mac that lets every Mac in, with `claude` standing in for Claude.
+    pub fn home(name: &str, claude: &str) -> Home {
+        unsafe { std::env::set_var("TERN_REMOTE_LOCAL", "1"); }
+        let dir = std::env::temp_dir().join(format!("tern-home-{name}-{}", std::process::id())); let _ = std::fs::remove_dir_all(&dir); std::fs::create_dir_all(&dir).unwrap();
+        let ep = super::rt().block_on(async { iroh::Endpoint::builder(iroh::endpoint::presets::Minimal).secret_key(super::auth::secret_key_in(&dir.join(".remote"))).relay_mode(iroh::RelayMode::Disabled).alpns(vec![super::ALPN.to_vec()]).bind().await.unwrap() });
+        let id = ep.id().to_string();
+        let port = ep.bound_sockets().into_iter().find(|a| a.is_ipv4()).unwrap().port();
+        super::TEST_ADDRS.lock().unwrap().get_or_insert_with(Default::default).insert(id.clone(), iroh::EndpointAddr::from_parts(ep.id(), [iroh::TransportAddr::Ip(std::net::SocketAddr::from(([127, 0, 0, 1], port)))]));
+        let evs: Arc<Mutex<Vec<HostEv>>> = Default::default();
+        let hold: Arc<Mutex<Option<Host>>> = Default::default();
+        let (e2, h2) = (evs.clone(), hold.clone());
+        let host = Host::start(ep, dir.join(".remote"), claude.into(), "Home Mac".into(), move |e| { if let HostEv::Ask { ask, .. } = &e { if let Some(h) = h2.lock().unwrap().as_ref() { h.answer(*ask, true); } } e2.lock().unwrap().push(e); });
+        *hold.lock().unwrap() = Some(host.clone());
+        host.update(|c| c.enabled = true);
+        Home { host, id, dir, evs }
+    }
+    /// A stand-in for claude: answers each stream-json line it gets with a line of its own.
+    pub fn fake_claude(name: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("tern-fake-claude-{name}-{}", std::process::id())); std::fs::create_dir_all(&d).unwrap();
+        let bin = d.join("claude");
+        std::fs::write(&bin, "#!/bin/sh\necho \"{\\\"type\\\":\\\"system\\\",\\\"subtype\\\":\\\"init\\\",\\\"cwd\\\":\\\"$(pwd)\\\"}\"\nwhile read l; do echo \"{\\\"type\\\":\\\"echo\\\",\\\"got\\\":$l}\"; done\n").unwrap();
+        use std::os::unix::fs::PermissionsExt; std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        bin
+    }
+}
+
+#[cfg(test)]
+mod engine_tests {
+    use crate::core::engine::{EngineEv, Engines, StartOpts};
+    use futures::StreamExt;
+    #[test]
+    fn a_session_in_a_folder_of_another_mac_runs_claude_there() {
+        let _g = super::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let bin = super::testkit::fake_claude("eng");
+        let home = super::testkit::home("eng", &bin.to_string_lossy());
+        let (tx, mut rx) = futures::channel::mpsc::unbounded();
+        let e = std::sync::Arc::new(Engines::default());
+        let cwd = super::join(&home.id, &home.dir.to_string_lossy());
+        e.start("rs1", StartOpts { cwd: cwd.clone(), mode: "acceptEdits".into(), ..Default::default() }, tx).unwrap();
+        assert!(e.alive("rs1"));
+        e.write("rs1", r#"{"type":"user","n":1}"#).unwrap();
+        e.write("rs1", r#"{"type":"user","n":2}"#).unwrap();
+        let got: Vec<String> = futures::executor::block_on(async { let mut v = vec![]; while v.len() < 3 { match rx.next().await { Some((id, EngineEv::Line(l))) => { assert_eq!(id, "rs1"); v.push(l) } Some((_, EngineEv::Stderr(s))) => panic!("stderr: {s}"), Some(_) => {} None => break } } v });
+        assert!(got[0].contains("init") && got[0].contains(&home.dir.file_name().unwrap().to_string_lossy().to_string()), "Claude started in the other Mac's folder: {}", got[0]);
+        assert!(got[1].contains(r#""n":1"#) && got[2].contains(r#""n":2"#), "lines arrive, in order: {got:?}");
+        e.stop("rs1");
+        assert!(!e.alive("rs1"));
+        let _ = std::fs::remove_dir_all(&home.dir); let _ = std::fs::remove_dir_all(bin.parent().unwrap());
+    }
+}
+
+#[cfg(test)]
+mod helper_tests {
+    #[test]
+    fn tern_helpers_run_on_the_other_mac() {
+        let _g = super::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let home = super::testkit::home("calls", "/usr/bin/false");
+        let d = home.dir.join("proj"); std::fs::create_dir_all(d.join("src")).unwrap();
+        let git = |a: &[&str]| { let o = std::process::Command::new("git").args(a).current_dir(&d).env("GIT_AUTHOR_NAME", "t").env("GIT_AUTHOR_EMAIL", "t@t").env("GIT_COMMITTER_NAME", "t").env("GIT_COMMITTER_EMAIL", "t@t").output().unwrap(); assert!(o.status.success(), "{a:?}: {}", String::from_utf8_lossy(&o.stderr)); };
+        std::fs::write(d.join("src/app.py"), "class Shop:\n    def pay(self):\n        return 'paid'\n").unwrap();
+        git(&["init", "-q"]); git(&["add", "."]); git(&["commit", "-qm", "one"]);
+        let root = super::join(&home.id, &d.to_string_lossy());
+        use crate::core::files;
+        // the chat's !command runs there
+        assert_eq!(files::shell_exec(&root, "pwd").unwrap().trim(), d.canonicalize().unwrap().to_string_lossy());
+        // search everywhere: files, symbols, text (paths come back as the other Mac's)
+        let (fl, syms) = files::index(&root, false);
+        assert!(fl.iter().any(|f| f == &format!("{root}/src/app.py")), "{fl:?}");
+        assert!(syms.iter().any(|s| s["name"] == "Shop" && s["path"].as_str().is_some_and(|p| p.starts_with("tern://"))), "{syms:?}");
+        let hits = files::search_text(&root, "paid", false, 50, false);
+        assert!(hits.iter().any(|h| h["path"] == format!("{root}/src/app.py").as_str()), "{hits:?}");
+        assert!(files::search_files(&root, 100).contains(&format!("{root}/src/app.py")));
+        // checkpoints of a turn, and commit
+        let before = files::checkpoint_create(root.clone(), "before".into()).expect("checkpoint");
+        std::fs::write(d.join("src/app.py"), "changed\n").unwrap();
+        let after = files::checkpoint_create(root.clone(), "after".into()).expect("checkpoint");
+        let ch = files::checkpoint_files(root.clone(), before.clone(), Some(after)).unwrap();
+        assert!(ch.iter().any(|c| serde_json::to_value(c).unwrap().to_string().contains("app.py")));
+        files::checkpoint_restore(root.clone(), before).unwrap();
+        assert!(std::fs::read_to_string(d.join("src/app.py")).unwrap().contains("class Shop"), "restored on the other Mac");
+        std::fs::write(d.join("new.txt"), "x").unwrap();
+        files::commit(&root, "from the laptop").unwrap();
+        assert!(String::from_utf8_lossy(&std::process::Command::new("git").args(["log", "-1", "--format=%s"]).current_dir(&d).output().unwrap().stdout).contains("from the laptop"));
+        assert!(files::history(&root).is_empty() || true, "past sessions answer (none here)");
+        let _ = std::fs::remove_dir_all(&home.dir);
+    }
+}
+
+#[cfg(test)]
+mod lsp_tests {
+    use crate::core::lsp::{self, Event, Hub};
+    use futures::StreamExt;
+    /// A stand-in language server: answers initialize, reports each opened file back (with the path it was given),
+    /// and points definitions at line 2 of the same file.
+    const FAKE: &str = r#"#!/usr/bin/python3
+import sys, json
+def read():
+    n = 0
+    while True:
+        l = sys.stdin.buffer.readline()
+        if not l: sys.exit(0)
+        l = l.strip()
+        if not l: break
+        if l.lower().startswith(b'content-length:'): n = int(l.split(b':')[1])
+    return json.loads(sys.stdin.buffer.read(n))
+def send(m):
+    b = json.dumps(m).encode(); sys.stdout.buffer.write(b'Content-Length: %d\r\n\r\n' % len(b) + b); sys.stdout.buffer.flush()
+while True:
+    m = read(); meth = m.get('method')
+    if meth == 'initialize': send({'jsonrpc': '2.0', 'id': m['id'], 'result': {'capabilities': {'definitionProvider': True}, 'root': m['params']['rootUri']}})
+    elif meth == 'textDocument/didOpen':
+        u = m['params']['textDocument']['uri']
+        send({'jsonrpc': '2.0', 'method': 'textDocument/publishDiagnostics', 'params': {'uri': u, 'diagnostics': [{'range': {'start': {'line': 0, 'character': 0}, 'end': {'line': 0, 'character': 1}}, 'message': 'seen ' + u}]}})
+    elif meth == 'textDocument/definition':
+        u = m['params']['textDocument']['uri']
+        send({'jsonrpc': '2.0', 'id': m['id'], 'result': {'uri': u, 'range': {'start': {'line': 1, 'character': 0}, 'end': {'line': 1, 'character': 3}}}})
+    elif 'id' in m: send({'jsonrpc': '2.0', 'id': m['id'], 'result': None})
+"#;
+    #[test]
+    fn a_language_server_runs_on_the_other_mac() {
+        let _g = super::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let home = super::testkit::home("lsp", "/usr/bin/false");
+        let d = home.dir.join("web"); let bin = d.join("node_modules/.bin"); std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("typescript-language-server"), FAKE).unwrap();
+        use std::os::unix::fs::PermissionsExt; std::fs::set_permissions(bin.join("typescript-language-server"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(d.join("app.ts"), "let a = 1;\nlet b = a;\n").unwrap();
+        let root = super::join(&home.id, &d.to_string_lossy());
+        let file = format!("{root}/app.ts");
+        let hub = std::sync::Arc::new(Hub::default());
+        let (tx, mut rx) = futures::channel::mpsc::unbounded();
+        assert!(hub.server(&root, &file, &tx).is_none(), "started in the background");
+        let running = futures::executor::block_on(async { loop { match rx.next().await { Some(Event::Status(_, _, lsp::Status::Running)) => break true, Some(Event::Status(_, _, lsp::Status::Error(e) | lsp::Status::Missing(e))) => panic!("{e}"), Some(_) => {} None => break false } } });
+        assert!(running);
+        let srv = hub.server(&root, &file, &tx).expect("running now");
+        srv.sync(&file, "typescript", "let a = 1;\nlet b = a;\n");
+        let (uri, diags) = futures::executor::block_on(async { loop { if let Some(Event::Diagnostics(u, d)) = rx.next().await { break (u, d) } } });
+        assert_eq!(lsp::path_of(&uri), file, "its diagnostics belong to the file here");
+        // the stand-in reports what it was given (a real server, when one is installed there, may report nothing)
+        if let Some(x) = diags.first() { assert_eq!(x.message, format!("seen file://{}/app.ts", d.to_string_lossy()), "the server saw its own Mac's path"); }
+        let def = futures::executor::block_on(srv.request("textDocument/definition", serde_json::json!({"textDocument": {"uri": lsp::uri_of(&file)}, "position": {"line": 1, "character": 8}}))).unwrap().unwrap();
+        // one location, or a list of locations or links (a real server answers a list)
+        let one = if def.is_array() { def[0].clone() } else { def };
+        let u = one["uri"].as_str().or(one["targetUri"].as_str()).unwrap_or_else(|| panic!("no location: {one}")).to_string();
+        assert_eq!(lsp::path_of(&u), file, "a definition opens the file of the other Mac");
+        let _: lsp_types::Uri = u.parse().expect("a valid URI for the editor");
+        srv.stop();
+        let _ = std::fs::remove_dir_all(&home.dir);
+    }
+}

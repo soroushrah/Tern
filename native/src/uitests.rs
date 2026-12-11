@@ -1524,3 +1524,144 @@ fn switching_projects_shows_the_other_projects_files(cx: &mut TestAppContext) {
     assert!(names(cx).contains(&"a.py".to_string()), "and back");
     let _ = std::fs::remove_dir_all(other);
 }
+
+/// Wait for something that comes from the network (real threads), drawing meanwhile.
+fn wait_for(cx: &mut TestAppContext, h: AnyWindowHandle, what: &str, f: impl Fn(&mut TestAppContext) -> bool) {
+    for _ in 0..300 { cx.update_window(h, |root, window, cx| { if let Ok(ws) = root.downcast::<gpui_component::Root>() { let v = ws.read(cx).view().clone(); if let Ok(w) = v.downcast::<Workspace>() { w.update(cx, |w, cx| w.pump_remote(window, cx)); } } }).unwrap(); frame(cx, h); if f(cx) { return } std::thread::sleep(std::time::Duration::from_millis(30)); }
+    panic!("never happened: {what}");
+}
+
+/// Connect to a Mac: paste its ID, it lets you in, pick a folder on it; its files show in the tree, open, and save
+/// back to the other Mac.
+#[gpui_kit::test]
+fn a_folder_of_another_mac_opens_as_a_project(cx: &mut TestAppContext) {
+    let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let home = crate::core::remote::testkit::home("ui", "/usr/bin/false");
+    let shop = home.dir.join("shop"); std::fs::create_dir_all(shop.join("src")).unwrap();
+    std::fs::write(shop.join("README.md"), "# Shop\n").unwrap(); std::fs::write(shop.join("src/app.py"), "print('hi')\n").unwrap();
+    let (h, ws) = open(cx, state(json!([{"kind":"user","text":"hi"}]), json!({})));
+    frame(cx, h);
+    click(cx, h, "connect-mac");
+    let idi = cx.read(|cx| ws.read(cx).remote.dlg.as_ref().unwrap().id.clone());
+    let hid = home.id.clone();
+    cx.update_window(h, |_, window, cx| idi.update(cx, |s, cx| s.set_value(hid.clone(), window, cx))).unwrap();
+    click(cx, h, "rc-go");
+    wait_for(cx, h, "the other Mac's folders", |cx| cx.read(|cx| ws.read(cx).remote.dlg.as_ref().and_then(|d| d.browse.as_ref()).is_some_and(|b| b.1.as_ref().is_some_and(|r| r.is_ok()))));
+    assert!(home.evs.lock().unwrap().iter().any(|e| matches!(e, crate::core::remote::host::HostEv::Ask { .. })), "the other Mac was asked");
+    // go to the shop folder and open it
+    let shop_path = crate::core::remote::join(&home.id, &shop.to_string_lossy());
+    cx.update(|cx| ws.update(cx, |w, cx| { w.remote_open_folder(&shop_path, cx); }));
+    frame(cx, h);
+    let root = cx.read(|cx| ws.read(cx).project().unwrap().root.clone());
+    assert_eq!(root, shop_path, "a project on the other Mac");
+    assert!(cx.read(|cx| ws.read(cx).remote_badge(&root, &crate::theme::Theme::dark()).is_some_and(|b| b.1.starts_with("Connected"))), "its tab says connected");
+    let names = |cx: &mut TestAppContext| cx.read(|cx| { let w = ws.read(cx); let p = w.project().unwrap(); crate::ui::tree::rows(&w.tree, &p.root, &p.expanded).into_iter().map(|r| r.name).collect::<Vec<_>>() });
+    wait_for(cx, h, "the other Mac's files in the tree", |cx| names(cx).contains(&"README.md".to_string()));
+    assert!(names(cx).contains(&"src".to_string()));
+    // open a file of the other Mac, change it, save: the other Mac has the change
+    let readme = crate::core::remote::join(&home.id, &shop.join("README.md").to_string_lossy());
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.open_file(&readme, window, cx))).unwrap();
+    wait_for(cx, h, "the file open", |cx| cx.read(|cx| ws.read(cx).editors.docs.contains_key(&readme)));
+    assert_eq!(ed(cx, &ws, &readme), "# Shop\n");
+    let st = cx.read(|cx| ws.read(cx).editors.docs[&readme].state.clone());
+    cx.update_window(h, |_, window, cx| st.update(cx, |s, cx| s.set_value("# Shop\nEdited from the laptop\n", window, cx))).unwrap();
+    cx.update(|cx| ws.update(cx, |w, cx| w.save_active(cx)));
+    wait_for(cx, h, "the change on the other Mac", |_| std::fs::read_to_string(shop.join("README.md")).unwrap() == "# Shop\nEdited from the laptop\n");
+    // Review: the diff is made on the other Mac; staging a file there works too
+    std::process::Command::new("git").args(["init", "-q"]).current_dir(&shop).status().unwrap();
+    std::process::Command::new("git").args(["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "init"]).current_dir(&shop).status().unwrap();
+    cx.update(|cx| ws.update(cx, |w, cx| { w.center = crate::ui::shell::Center::Review; w.refresh_git(); cx.notify(); }));
+    wait_for(cx, h, "the diff from the other Mac", |cx| cx.read(|cx| ws.read(cx).review_ui.as_ref().is_some_and(|u| u.files.iter().any(|f| f.0 == "README.md"))));
+    cx.update(|cx| ws.update(cx, |w, cx| { if let Some(u) = w.review_ui.as_mut() { u.cur = Some("README.md".into()); } w.review_file_act_pub("stage", cx); }));
+    wait_for(cx, h, "README.md staged on the other Mac", |_| String::from_utf8_lossy(&std::process::Command::new("git").args(["diff", "--cached", "--name-only"]).current_dir(&shop).output().unwrap().stdout).contains("README.md"));
+    let _ = std::fs::remove_dir_all(&home.dir);
+}
+
+/// The Mac being worked on: with remote access on, a Mac knocking shows Allow / Deny; Allow lets it in and trusts it.
+#[gpui_kit::test]
+fn a_mac_asking_to_come_in_is_shown_and_can_be_allowed(cx: &mut TestAppContext) {
+    let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    unsafe { std::env::set_var("TERN_REMOTE_LOCAL", "1"); }
+    let (h, ws) = open(cx, state(json!([{"kind":"user","text":"hi"}]), json!({})));
+    frame(cx, h);
+    crate::core::remote::set_access(true).unwrap();
+    // another Mac, with its own key, knocks on this one (over the loopback)
+    let svc = crate::core::remote::svc().unwrap();
+    let port = svc.ep.bound_sockets().into_iter().find(|a| a.is_ipv4()).unwrap().port();
+    let me = iroh::EndpointAddr::from_parts(svc.ep.id(), [iroh::TransportAddr::Ip(std::net::SocketAddr::from(([127, 0, 0, 1], port)))]);
+    let gdir = std::env::temp_dir().join(format!("tern-guest-{}", std::process::id())); let _ = std::fs::remove_dir_all(&gdir);
+    let gep = crate::core::remote::rt().block_on(async { iroh::Endpoint::builder(iroh::endpoint::presets::Minimal).secret_key(crate::core::remote::auth::secret_key_in(&gdir)).relay_mode(iroh::RelayMode::Disabled).bind().await.unwrap() });
+    let gid = gep.id().to_string();
+    let l = crate::core::remote::client::Link::open(gep, me, "Office Mac".into(), None, |_, _| {});
+    wait_for(cx, h, "the question", |cx| cx.read(|cx| ws.read(cx).remote.ask.is_some()));
+    assert_eq!(cx.read(|cx| ws.read(cx).remote.ask.as_ref().unwrap().1.clone()), "Office Mac");
+    click(cx, h, "ra-allow");
+    for _ in 0..200 { if l.state().online() { break } std::thread::sleep(std::time::Duration::from_millis(25)); }
+    assert!(l.state().online(), "let in: {:?}", l.state());
+    assert!(cx.read(|cx| ws.read(cx).remote.ask.is_none()), "the card went away");
+    assert!(crate::core::remote::host_cfg().is_trusted(&gid), "trusted from now on");
+    // Settings → Remote access lists it, and Remove disconnects it
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.open_overlay("settings", window, cx))).unwrap();
+    frame(cx, h);
+    assert!(crate::ui::kit::PROBES.with(|p| p.borrow().contains_key("rm-id")), "this Mac's ID is shown");
+    crate::core::remote::remove_trusted(&gid);
+    for _ in 0..200 { if !l.state().online() { break } std::thread::sleep(std::time::Duration::from_millis(25)); }
+    assert!(!l.state().online(), "removed: disconnected");
+    assert!(!crate::core::remote::host_cfg().is_trusted(&gid));
+    l.close();
+    crate::core::remote::set_access(false).unwrap();
+    let _ = std::fs::remove_dir_all(&gdir);
+}
+
+/// With no project open (a Mac only being worked on from elsewhere), Settings still opens: Remote access is there.
+#[gpui_kit::test]
+fn settings_open_with_no_project(cx: &mut TestAppContext) {
+    let st = json!({"projects": [], "activeId": null, "settings": {"theme": "dark", "fontSize": 14, "claudeMode": "acceptEdits"}, "layout": {"tree": 264, "claude": 600, "term": 240, "claudeDock": "side", "claudeH": 320}, "showTree": true});
+    let (h, ws) = open(cx, st);
+    frame(cx, h);
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.open_overlay("settings", window, cx))).unwrap();
+    frame(cx, h);
+    assert!(cx.read(|cx| ws.read(cx).overlay.is_some()), "opened");
+    assert!(crate::ui::kit::PROBES.with(|p| p.borrow().contains_key("set-body")), "and drawn");
+}
+
+/// A terminal and a run task of a project on another Mac run there.
+#[gpui_kit::test]
+fn terminals_and_tasks_of_a_remote_project_run_on_the_other_mac(cx: &mut TestAppContext) {
+    let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let home = crate::core::remote::testkit::home("term", "/usr/bin/false");
+    let d = home.dir.join("site"); std::fs::create_dir_all(&d).unwrap();
+    let root = crate::core::remote::join(&home.id, &d.to_string_lossy());
+    let mut st = state(json!([{"kind":"user","text":"hi"}]), json!({}));
+    st["projects"][0]["root"] = json!(root);
+    let (h, ws) = open(cx, st);
+    frame(cx, h);
+    cx.update(|cx| ws.update(cx, |w, cx| w.open_term(cx)));
+    frame(cx, h);
+    let tid = cx.read(|cx| ws.read(cx).terms[0].id.clone());
+    wait_for(cx, h, "the shell on the other Mac", |cx| cx.read(|cx| ws.read(cx).terms[0].pty.as_ref().is_some_and(|p| p.remote.is_some())));
+    cx.update(|cx| ws.update(cx, |w, _| { if let Some(p) = w.terms[0].pty.as_mut() { let _ = p.writer.write_all(b"echo HOME-$((40+2)); pwd\r"); } }));
+    let screen = |cx: &mut TestAppContext| cx.read(|cx| ws.read(cx).terms.iter().find(|t| t.id == tid).map(|t| t.surf.parser.screen().contents()).unwrap_or_default());
+    let real = d.canonicalize().unwrap().to_string_lossy().to_string();
+    wait_for(cx, h, "the shell's answer", |cx| { let s = screen(cx); s.contains("HOME-42") && s.contains(&real) });
+    // a run task: its exit code comes back
+    cx.update(|cx| ws.update(cx, |w, cx| w.run_in_terminal("check", "echo TASK-RAN; exit 3", cx)));
+    wait_for(cx, h, "the task to end", |cx| cx.read(|cx| ws.read(cx).terms.iter().any(|t| t.cmd.is_some() && t.run == Some(crate::ui::terminal::RunState::Fail))));
+    let out = cx.read(|cx| ws.read(cx).terms.iter().find(|t| t.cmd.is_some()).unwrap().surf.parser.screen().contents());
+    assert!(out.contains("TASK-RAN") && out.contains("exited with code 3"), "{out}");
+    cx.update(|cx| ws.update(cx, |w, cx| w.close_term(&tid, cx)));
+    let _ = std::fs::remove_dir_all(&home.dir);
+}
+
+/// Claude Code's "not trusted" notice becomes a card (not an error); Not now hides it.
+#[gpui_kit::test]
+fn an_untrusted_folder_offers_to_trust_it(cx: &mut TestAppContext) {
+    let (h, ws) = open(cx, state(json!([{"kind":"user","text":"hi"}]), json!({})));
+    frame(cx, h);
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.on_engine("s".into(), crate::core::engine::EngineEv::Stderr("Ignoring 1 permissions.allow entry from .claude/settings.json: this workspace has not been trusted. Run Claude Code interactively here once and accept the trust dialog".into()), window, cx))).unwrap();
+    frame(cx, h);
+    assert!(crate::ui::kit::PROBES.with(|p| p.borrow().contains_key("trust-now")), "Trust this folder is offered");
+    assert!(!cx.read(|cx| ws.read(cx).sess("s").unwrap().convo.msgs.iter().any(|m| matches!(m, crate::core::claude::Msg::Error { .. }))), "not shown as an error");
+    click(cx, h, "trust-later");
+    assert!(!crate::ui::kit::PROBES.with(|p| p.borrow().contains_key("trust-now")) || cx.read(|cx| ws.read(cx).chat.untrusted.is_empty()), "Not now hides it");
+}

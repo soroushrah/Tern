@@ -22,6 +22,7 @@ fn app_menu(cx: &mut App) {
     cx.on_action(|_: &ShowAll, cx| cx.unhide_other_apps());
     cx.on_action(|_: &ui::update::CheckUpdates, cx| ui::shell::with_ws(cx, |w, _, cx| { w.overlay = None; w.check_updates(true, cx); }));
     cx.on_action(|_: &ui::update::AboutTern, cx| ui::shell::with_ws(cx, |w, _, cx| w.flash(&format!("Tern {} · a light IDE with Claude Code built in", core::update::current()), cx)));
+    cx.on_action(|_: &ui::update::ToggleAwake, cx| ui::shell::with_ws(cx, |w, _, cx| w.toggle_awake(cx)));
     cx.on_action(|_: &ui::update::InstallCli, cx| ui::shell::with_ws(cx, |w, _, cx| {
         cx.spawn(async move |w, cx| {
             let r = cx.background_executor().spawn(async { core::cli::install() }).await;
@@ -38,6 +39,7 @@ fn app_menu(cx: &mut App) {
         MenuItem::separator(),
         MenuItem::action("Settings…", ui::actions::RunAction { id: "ShowSettings".into() }),
         MenuItem::action("Install 'tern' Command…", ui::update::InstallCli),
+        MenuItem::action("Keep Mac Awake (on / off)", ui::update::ToggleAwake),
         MenuItem::separator(),
         MenuItem::os_submenu("Services", SystemMenuType::Services),
         MenuItem::separator(),

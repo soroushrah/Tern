@@ -17,17 +17,19 @@ pub fn walk(root: &str, include_ignored: bool) -> impl Iterator<Item = ignore::D
     b.filter_entry(|e| !NEVER_INDEX.iter().any(|n| e.file_name() == *n)).build().flatten()
 }
 pub fn search_files(root: &str, limit: usize) -> Vec<String> {
+    if let Some((id, _)) = super::remote::split(root) { return super::remote::call_as::<Vec<String>>(root, "files", serde_json::json!({"root": root, "limit": limit})).unwrap_or_default().into_iter().map(|p| super::remote::join(id, &p)).collect() }
     let mut out = Vec::new();
     for e in walk(root, false) { if e.file_type().map(|t| t.is_file()).unwrap_or(false) { out.push(e.path().to_string_lossy().to_string()); if out.len() >= limit { break; } } }
     out
 }
-pub fn slash(root: &str) -> Vec<Slash> { claude_files::slash_commands_impl(root, &crate::backend::extras::home()) }
-pub fn history(root: &str) -> Vec<Hist> { claude_files::history_impl(root, &crate::backend::extras::home()) }
-pub fn transcript(root: &str, id: &str) -> Vec<String> { claude_files::claude_transcript(root.into(), id.into()) }
-pub fn rewind(root: &str, id: &str, keep: usize) -> Result<String, String> { claude_files::rewind_impl(root, &crate::backend::extras::home(), id, keep) }
+pub fn slash(root: &str) -> Vec<Slash> { if super::remote::is_remote(root) { return super::remote::call_as(root, "slash", serde_json::json!({"root": root})).unwrap_or_default() } claude_files::slash_commands_impl(root, &crate::backend::extras::home()) }
+pub fn history(root: &str) -> Vec<Hist> { if super::remote::is_remote(root) { return super::remote::call_as(root, "history", serde_json::json!({"root": root})).unwrap_or_default() } claude_files::history_impl(root, &crate::backend::extras::home()) }
+pub fn transcript(root: &str, id: &str) -> Vec<String> { if super::remote::is_remote(root) { return super::remote::call_as(root, "transcript", serde_json::json!({"root": root, "id": id})).unwrap_or_default() } claude_files::claude_transcript(root.into(), id.into()) }
+pub fn rewind(root: &str, id: &str, keep: usize) -> Result<String, String> { if super::remote::is_remote(root) { return super::remote::call_as(root, "rewind", serde_json::json!({"root": root, "id": id, "keep": keep})) } claude_files::rewind_impl(root, &crate::backend::extras::home(), id, keep) }
 
 /// The chat's `!command`: run it in a folder, output capped, killed after 60 s (extras.rs shell_exec).
 pub fn shell_exec(cwd: &str, cmd: &str) -> Result<String, String> {
+    if super::remote::is_remote(cwd) { return super::remote::call_as(cwd, "shell", serde_json::json!({"cwd": cwd, "cmd": cmd})) }
     use std::process::{Command, Stdio};
     let mut c = Command::new("/bin/zsh").args(["-lc", cmd]).current_dir(cwd).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| e.to_string())?;
     let t0 = std::time::Instant::now();
@@ -58,4 +60,42 @@ pub fn start_dictation() {
 pub fn notify(title: &str, body: &str) {
     let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
     let _ = std::process::Command::new("osascript").args(["-e", &format!("display notification \"{}\" with title \"{}\"", esc(body), esc(title))]).spawn();
+}
+
+// The same helpers for a folder here or on another Mac (tern://): the other Mac runs them and answers.
+/// Search everywhere's index: the files, and the symbols (as JSON).
+pub fn index(root: &str, include: bool) -> (Vec<String>, Vec<serde_json::Value>) {
+    if let Some((id, _)) = super::remote::split(root) {
+        let v = super::remote::call(root, "index", serde_json::json!({"root": root, "include": include})).unwrap_or_default();
+        let files = v["files"].as_array().map(|a| a.iter().filter_map(|x| x.as_str()).map(|p| super::remote::join(id, p)).collect()).unwrap_or_default();
+        let syms = super::remote::rejoin(id, v["syms"].clone()).as_array().cloned().unwrap_or_default();
+        return (files, syms)
+    }
+    let files: Vec<String> = search::walk(root, include).filter(|e| e.file_type().is_some_and(|t| t.is_file())).map(|e| e.path().to_string_lossy().to_string()).take(200_000).collect();
+    let syms = futures::executor::block_on(search::index_symbols(root.to_string(), Some(include)));
+    (files, syms.iter().filter_map(|s| serde_json::to_value(s).ok()).collect())
+}
+pub fn symbols(root: &str) -> Vec<serde_json::Value> {
+    if super::remote::is_remote(root) { return index(root, false).1 }
+    futures::executor::block_on(search::index_symbols(root.to_string(), Some(false))).iter().filter_map(|x| serde_json::to_value(x).ok()).collect()
+}
+pub fn search_text(root: &str, q: &str, case: bool, limit: usize, include: bool) -> Vec<serde_json::Value> {
+    if let Some((id, _)) = super::remote::split(root) { return super::remote::rejoin(id, super::remote::call(root, "search_text", serde_json::json!({"root": root, "q": q, "case": case, "limit": limit, "include": include})).unwrap_or_default()).as_array().cloned().unwrap_or_default() }
+    search::search_text_impl(root, q, case, limit, include).iter().filter_map(|h| serde_json::to_value(h).ok()).collect()
+}
+pub fn checkpoint_create(cwd: String, label: String) -> Option<String> {
+    if super::remote::is_remote(&cwd) { return super::remote::call_as::<Option<String>>(&cwd, "checkpoint_create", serde_json::json!({"cwd": cwd, "label": label})).ok().flatten() }
+    agents::checkpoint_create(cwd, label)
+}
+pub fn checkpoint_restore(cwd: String, sha: String) -> Result<String, String> {
+    if super::remote::is_remote(&cwd) { return super::remote::call_as(&cwd, "checkpoint_restore", serde_json::json!({"cwd": cwd, "sha": sha})) }
+    agents::checkpoint_restore(cwd, sha)
+}
+pub fn checkpoint_files(cwd: String, before: String, after: Option<String>) -> Result<Vec<agents::Change>, String> {
+    if super::remote::is_remote(&cwd) { return super::remote::call_as(&cwd, "checkpoint_files", serde_json::json!({"cwd": cwd, "before": before, "after": after})) }
+    agents::checkpoint_files(cwd, before, after)
+}
+pub fn commit(root: &str, msg: &str) -> Result<(), String> {
+    if super::remote::is_remote(root) { return super::remote::call(root, "commit", serde_json::json!({"root": root, "msg": msg})).map(|_| ()) }
+    super::fsx::git(root, &["add", "-A"]).and_then(|_| super::fsx::git(root, &["commit", "-m", msg])).map(|_| ())
 }

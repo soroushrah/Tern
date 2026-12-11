@@ -1,6 +1,6 @@
 //! Agent workspace plumbing: isolated git worktrees for parallel Claude sessions, and checkpoints (snapshots of the
 //! working tree taken around every turn) that can be diffed and rolled back. All plain `git`, no extra dependencies.
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -42,7 +42,7 @@ pub struct Worktree {
     pub base: String,     // branch the worktree was cut from
     pub base_sha: String, // commit it was cut from (diffs are against this)
 }
-#[derive(Serialize, Clone)]
+#[derive(Serialize, Deserialize, Clone)]
 pub struct Change {
     pub path: String, // absolute
     pub code: String, // A | M | D

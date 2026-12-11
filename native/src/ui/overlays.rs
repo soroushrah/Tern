@@ -16,7 +16,7 @@ thread_local! {
     static OV_TOP: std::cell::Cell<gpui_kit::Pixels> = const { std::cell::Cell::new(gpui_kit::px(90.)) };
 }
 /// A popup's height limit: its own size, but never taller than the window allows.
-fn ov_max(h: f32) -> gpui_kit::Pixels { px(h).min(OV_MAX.with(|m| m.get())) }
+pub(crate) fn ov_max(h: f32) -> gpui_kit::Pixels { px(h).min(OV_MAX.with(|m| m.get())) }
 
 gpui_kit::actions!(tern, [ToggleClaude, ToggleTerm, SearchEverywhere, Switcher, Settings, Commit, NewSession, ChatFind, CloseOverlay, OvUp, OvDown, OvEnter, OvTab, OvShiftTab, FindInFiles, ToggleTree, GotoClass, GotoFile, GotoSymbol]);
 pub fn bind_keys(cx: &mut gpui_kit::App) {
@@ -59,7 +59,7 @@ struct Item { kind: &'static str, title: String, sub: String, path: Option<Strin
 
 impl Workspace {
     pub fn open_overlay(&mut self, kind: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(root) = self.project().map(|p| p.root.clone()).or_else(|| (kind == "settings" || kind == "switcher").then(String::new)) else { return };
+        let Some(root) = self.project().map(|p| p.root.clone()).or_else(|| (kind == "settings" || kind == "switcher" || kind == "remote").then(String::new)) else { return };
         let (kind, tab) = match kind { "classes" | "files" | "symbols" | "text" | "actions" => ("search", kind), k => (k, "all") };
         if kind == "run" { self.load_run_info(cx); }
         let input = if ["search", "commit", "gotoline", "rename", "run"].contains(&kind) { Some(cx.new(|cx| InputState::new(window, cx).placeholder(match kind { "commit" => "Commit message", "gotoline" => "Line[:column]", "rename" => "New name", "run" => "Run a script, sync Capacitor, build an APK…", _ => "Type to search files, classes, symbols, actions…" }))) } else { None };
@@ -80,9 +80,7 @@ impl Workspace {
         let inc = self.overlay.as_ref().is_some_and(|o| o.include);
         cx.spawn(async move |w, cx| {
             let (files, syms) = cx.background_executor().spawn(async move {
-                let files: Vec<String> = crate::core::files::search::walk(&root, inc).filter(|e| e.file_type().is_some_and(|t| t.is_file())).map(|e| e.path().to_string_lossy().to_string()).take(200_000).collect();
-                let syms = futures::executor::block_on(crate::core::files::search::index_symbols(root.clone(), Some(inc)));
-                (files, syms.iter().filter_map(|s| serde_json::to_value(s).ok()).collect::<Vec<Value>>())
+                crate::core::files::index(&root, inc)
             }).await;
             let _ = w.update(cx, |w, cx| { if let Some(o) = w.overlay.as_mut() { o.files = files; o.syms = syms; o.loading = false; } cx.notify(); });
         }).detach();
@@ -95,7 +93,7 @@ impl Workspace {
             cx.background_executor().timer(std::time::Duration::from_millis(200)).await;
             let still = w.read_with(cx, |w, cx| w.overlay.as_ref().and_then(|o| o.input.as_ref()).map(|i| i.read(cx).value().to_string()) == Some(q.clone())).unwrap_or(false);
             if !still || q.chars().count() < 2 { let _ = w.update(cx, |w, cx| { if let Some(o) = w.overlay.as_mut() { o.hits.clear(); } cx.notify(); }); return }
-            let hits = cx.background_executor().spawn(async move { crate::core::files::search::search_text_impl(&root, &q, false, 300, inc).iter().filter_map(|h| serde_json::to_value(h).ok()).collect::<Vec<Value>>() }).await;
+            let hits = cx.background_executor().spawn(async move { crate::core::files::search_text(&root, &q, false, 300, inc) }).await;
             let _ = w.update(cx, |w, cx| { if let Some(o) = w.overlay.as_mut() { o.hits = hits; } cx.notify(); });
         }).detach();
     }
@@ -169,7 +167,7 @@ impl Workspace {
         let Some(root) = self.project().map(|p| p.root.clone()) else { return };
         let msg = self.overlay.as_ref().and_then(|o| o.input.as_ref()).map(|i| i.read(cx).value().trim().to_string()).unwrap_or_default();
         if msg.is_empty() { return }
-        let r = crate::core::fsx::git(&root, &["add", "-A"]).and_then(|_| crate::core::fsx::git(&root, &["commit", "-m", &msg]));
+        let r = crate::core::files::commit(&root, &msg);
         match r { Ok(_) => { self.overlay = None; self.refresh_git(); self.review_nonce += 1; self.flash("Committed", cx); } Err(e) => self.flash(&e.chars().take(120).collect::<String>(), cx) }
     }
     pub fn goto_line(&mut self, path: &str, line: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -212,6 +210,7 @@ impl Workspace {
             }
             "run" => self.run_picker_view(t, cx),
             "settings" => self.settings_view(t, window, cx),
+            "remote" => self.remote_view(t, cx),
             "gotoline" | "rename" => { let inp = o.input.clone().unwrap(); let title = if kind == "gotoline" { "Go to Line" } else { "Rename" };
                 modal(420.).child(div().h(px(48.)).flex().items_center().px(px(16.)).border_b_1().border_color(t.bd).font_weight(FontWeight::SEMIBOLD).child(title))
                     .child(div().p(px(16.)).flex().flex_col().gap(px(10.)).child(Input::new(&inp)).child(div().text_size(px(12.5)).text_color(t.fa).child(if kind == "gotoline" { "Enter to go · Esc to close" } else { "Enter renames it everywhere (language server) · Esc to close" }))).into_any_element() }
@@ -274,10 +273,12 @@ impl Workspace {
         let pj = proj.clone().map(|(_, j, _)| self.setting_input("pjdk", if st.java_home.is_empty() { "same as all projects" } else { "same as all projects" }, j, |w, v| { if let Some(p) = w.project_mut() { p.java_home = Some(v).filter(|x| !x.is_empty()); } }, window, cx));
         let ps = proj.clone().map(|(_, _, a)| self.setting_input("psdk", "same as all projects", a, |w, v| { if let Some(p) = w.project_mut() { p.android_home = Some(v).filter(|x| !x.is_empty()); } }, window, cx));
         let root = self.project().map(|p| p.root.clone()).unwrap_or_default();
-        let servers: Vec<(&str, &str, Option<String>)> = [("php", "PHP · Intelephense"), ("ts", "TypeScript / JavaScript"), ("py", "Python · Pyright"), ("rs", "Rust · rust-analyzer")].iter().map(|(l, n)| (*l, *n, crate::core::lsp::server_for(l, &root).err())).collect();
+        // a project on another Mac: its servers are looked for there when a file opens (not here)
+        let remote_root = crate::core::remote::is_remote(&root);
+        let servers: Vec<(&str, &str, Option<String>)> = if remote_root { vec![] } else { [("php", "PHP · Intelephense"), ("ts", "TypeScript / JavaScript"), ("py", "Python · Pyright"), ("rs", "Rust · rust-analyzer")].iter().map(|(l, n)| (*l, *n, crate::core::lsp::server_for(l, &root).err())).collect() };
         macro_rules! seg { ($id:expr, $opts:expr, $cur:expr, $set:expr) => {{
             let cur = $cur; let mut d = div().flex().items_center().p(px(2.)).rounded(px(9.)).bg(t.island2);
-            for (v, l) in $opts { let on = cur == v; let v2 = v.clone(); d = d.child(div().id(SharedString::from(format!("{}-{}", $id, l))).h(px(26.)).px(px(12.)).flex().items_center().rounded(px(7.)).text_size(px(13.)).font_weight(FontWeight::MEDIUM).when(on, |d| d.bg(t.island).text_color(t.tx).shadow_sm()).when(!on, |d| d.text_color(t.mu)).child(l)
+            for (v, l) in $opts { let on = cur == v; let v2 = v.clone(); d = d.child(div().id(SharedString::from(format!("{}-{}", $id, l))).cursor_pointer().h(px(26.)).px(px(12.)).flex().items_center().rounded(px(7.)).text_size(px(13.)).font_weight(FontWeight::MEDIUM).when(on, |d| d.bg(t.island).text_color(t.tx).shadow_sm()).when(!on, |d| d.text_color(t.mu)).child(l)
                 .on_click(cx.listener(move |w, _, _, cx| { let f: &dyn Fn(&mut Workspace, _) = &$set; f(w, v2.clone()); w.persist(); cx.notify(); }))); }
             d }}; }
         // the name and the control on one line, the hint under them across the whole row: a full-width hint is measured
@@ -311,7 +312,7 @@ impl Workspace {
                 .child(row("Chat text size", "", seg!("cs", [(13.0f32, "13"), (14., "14"), (15., "15"), (16., "16"), (18., "18")], st.chat_size, |w: &mut Workspace, v: f32| { w.saved.settings.chat_size = v; for u in w.panes_ui.values_mut() { u.ui_ver += 1; } }).into_any_element()))
                 .child(h3("Updates"))
                 .child(row(&format!("Tern {}", crate::core::update::current()), "New versions are checked at launch and every 4 hours; a card offers them, and Tern waits for Claude before restarting",
-                    div().id("check-updates").relative().child(probe("check-updates")).h(px(28.)).px(px(12.)).flex().items_center().rounded(px(8.)).bg(t.chip).text_size(px(13.)).text_color(t.tx).hover(|s| s.bg(t.hover))
+                    div().id("check-updates").cursor_pointer().relative().child(probe("check-updates")).h(px(28.)).px(px(12.)).flex().items_center().rounded(px(8.)).bg(t.chip).text_size(px(13.)).text_color(t.tx).hover(|s| s.bg(t.hover))
                         .child(if matches!(self.upd.st, crate::ui::update::St::Checking) { "Checking…" } else { "Check for updates" }).on_click(cx.listener(|w, _, _, cx| { w.overlay = None; w.check_updates(true, cx); })).into_any_element()))
                 .child({
                     let checked = crate::core::commands::manifest().cli.version.clone();
@@ -333,10 +334,13 @@ impl Workspace {
                 .child(row("Show thinking live", "expand Claude's reasoning while it streams", seg!("think", onoff, st.show_thinking, |w: &mut Workspace, v: bool| w.saved.settings.show_thinking = v).into_any_element()))
                 .child(row("Suggest next prompts", "grey text in the box after each reply; → or Tab uses it (one small extra model call per reply)", seg!("sug", onoff, st.suggest_prompts, |w: &mut Workspace, v: bool| w.saved.settings.suggest_prompts = v).into_any_element()))
                 .child(row("Vim keys in the message box", "", seg!("vim", onoff, st.vim_input, |w: &mut Workspace, v: bool| w.saved.settings.vim_input = v).into_any_element()))
+                .child(row("Keep this Mac awake", "While Tern is open, so long Claude work and builds are not cut off by sleep (macOS caffeinate). While remote access is on, the Mac stays awake anyway (the screen may sleep).", seg!("awake", [("off".to_string(), "Off"), ("on".to_string(), "On"), ("system".to_string(), "On, screen may sleep")], st.keep_awake.clone(), |w: &mut Workspace, v: String| { w.saved.settings.keep_awake = v; w.apply_awake(); }).into_any_element()))
+                .child(h3("Remote access"))
+                .children(self.remote_settings(t, window, cx))
                 .child(h3("Sounds"))
                 .children([(GitEv::Push, "Push", "when a push leaves this Mac: by Claude, Tern's terminal or any other app"), (GitEv::Tag, "New tag", "when a tag is made here (tags that come with a fetch or pull stay silent)"), (GitEv::Mr, "Merge request", "when Claude opens a pull or merge request (gh pr create, glab mr create)")].into_iter().map(|(ev, label, hint)| {
                     let file = st.sounds.get(ev).to_string(); let k = ev.key(); let f2 = file.clone();
-                    let btn = |id: String, txt: &str| div().id(SharedString::from(id.clone())).relative().child(probe(id)).h(px(28.)).px(px(10.)).flex().items_center().rounded(px(8.)).bg(t.chip).text_size(px(13.)).text_color(t.tx).hover(|s| s.bg(t.hover)).child(txt.to_string());
+                    let btn = |id: String, txt: &str| div().id(SharedString::from(id.clone())).cursor_pointer().relative().child(probe(id)).h(px(28.)).px(px(10.)).flex().items_center().rounded(px(8.)).bg(t.chip).text_size(px(13.)).text_color(t.tx).hover(|s| s.bg(t.hover)).child(txt.to_string());
                     row(label, hint, div().flex().items_center().gap(px(6.))
                         .child(div().relative().child(probe(format!("snd-name-{k}"))).max_w(px(180.)).overflow_hidden().whitespace_nowrap().text_ellipsis().text_size(px(13.)).text_color(if file.is_empty() { t.fa } else { t.mu }).child(if file.is_empty() { "None".to_string() } else { crate::core::gitsound::label(ev, &file) }))
                         .when(!file.is_empty(), |d| d.child(btn(format!("snd-play-{k}"), "▶").on_click(move |_, _, _| crate::core::gitsound::play_now(&f2)))
@@ -358,6 +362,8 @@ impl Workspace {
         let Some(p) = self.project().cloned() else { return };
         let jh = p.java_home.clone().filter(|x| !x.is_empty()).unwrap_or(self.saved.settings.java_home.clone()); let ah = p.android_home.clone().filter(|x| !x.is_empty()).unwrap_or(self.saved.settings.android_home.clone());
         let root = p.root.clone();
+        // a project on another Mac: its tasks and tools are looked at there
+        if crate::core::remote::is_remote(&root) { crate::core::remote::run_info_async(&root); return }
         cx.spawn(async move |w, cx| {
             let r2 = root.clone();
             let data = cx.background_executor().spawn(async move { (crate::core::files::run::project_info_impl(&r2), crate::core::files::run::toolchain_impl(&r2, &jh, &ah)) }).await;
@@ -370,7 +376,8 @@ impl Workspace {
         let mut ts = crate::core::tasks::build_tasks(info, low, p.web_build.clone());
         // tasks not covered by today's detection (composer, make, cargo) still come last
         let known: std::collections::HashSet<String> = ts.iter().map(|x| x.cmd.clone()).collect();
-        for (title, cmd, group) in detect_tasks(&p.root) { if group != "Scripts" && !known.contains(&cmd) { ts.push(crate::core::tasks::RunTask { id: format!("x:{cmd}"), group: "Scripts", title: format!("{title} ({group})"), cmd, heavy: false, needs: vec![], steps: vec![] }); } }
+        let found = if crate::core::remote::is_remote(&p.root) { self.remote.tasks.get(&p.root).cloned().unwrap_or_default() } else { detect_tasks(&p.root) };
+        for (title, cmd, group) in found { if group != "Scripts" && !known.contains(&cmd) { ts.push(crate::core::tasks::RunTask { id: format!("x:{cmd}"), group: "Scripts", title: format!("{title} ({group})"), cmd, heavy: false, needs: vec![], steps: vec![] }); } }
         ts
     }
     fn run_tasks_shown(&self, cx: &App) -> Vec<crate::core::tasks::RunTask> {

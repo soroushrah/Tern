@@ -36,14 +36,14 @@ pub fn kbd(t: &Theme, text: impl Into<SharedString>) -> gpui_kit::Div {
 
 /// .chip: 28px high, radius 8, chip background, muted text, 13px medium
 pub fn chip(t: &Theme) -> gpui_kit::Div {
-    div().h(px(28.)).px(px(10.)).rounded(px(8.)).bg(t.chip).text_color(t.mu).text_size(px(13.)).font_weight(gpui_kit::FontWeight::MEDIUM).flex().items_center().gap(px(6.)).flex_none()
+    div().cursor_pointer().h(px(28.)).px(px(10.)).rounded(px(8.)).bg(t.chip).text_color(t.mu).text_size(px(13.)).font_weight(gpui_kit::FontWeight::MEDIUM).flex().items_center().gap(px(6.)).flex_none()
 }
 /// .iconbtn: 32×32, radius 10, muted
-pub fn iconbtn(t: &Theme) -> gpui_kit::Div { div().size(px(32.)).rounded(px(10.)).text_color(t.mu).flex().items_center().justify_center().flex_none() }
+pub fn iconbtn(t: &Theme) -> gpui_kit::Div { div().cursor_pointer().size(px(32.)).rounded(px(10.)).text_color(t.mu).flex().items_center().justify_center().flex_none() }
 /// .primary: clay button
-pub fn primary(t: &Theme) -> gpui_kit::Div { div().h(px(28.)).px(px(12.)).rounded(px(8.)).bg(t.clay).text_color(t.on_clay).text_size(px(13.)).font_weight(gpui_kit::FontWeight::SEMIBOLD).flex().items_center().justify_center().flex_none() }
+pub fn primary(t: &Theme) -> gpui_kit::Div { div().cursor_pointer().h(px(28.)).px(px(12.)).rounded(px(8.)).bg(t.clay).text_color(t.on_clay).text_size(px(13.)).font_weight(gpui_kit::FontWeight::SEMIBOLD).flex().items_center().justify_center().flex_none() }
 /// .ghost: outlined button
-pub fn ghost(t: &Theme) -> gpui_kit::Div { div().h(px(28.)).px(px(12.)).rounded(px(8.)).border_1().border_color(t.bd2).text_color(t.tx).text_size(px(13.)).font_weight(gpui_kit::FontWeight::MEDIUM).flex().items_center().justify_center().flex_none() }
+pub fn ghost(t: &Theme) -> gpui_kit::Div { div().cursor_pointer().h(px(28.)).px(px(12.)).rounded(px(8.)).border_1().border_color(t.bd2).text_color(t.tx).text_size(px(13.)).font_weight(gpui_kit::FontWeight::MEDIUM).flex().items_center().justify_center().flex_none() }
 /// .island: a panel
 pub fn island(t: &Theme) -> gpui_kit::Div { div().bg(t.island).border_1().border_color(t.bd).rounded(px(14.)).flex().flex_col().min_w_0().min_h_0().overflow_hidden() }
 

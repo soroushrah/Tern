@@ -123,7 +123,7 @@ fn rich_block(t: &Theme, kind: &'static str, code: &str, id: &str) -> AnyElement
     let page = |body: String| format!("<!doctype html><meta charset=utf-8><body style=\"margin:0;display:grid;place-items:center;min-height:100vh;background:{}\">{body}</body>", if kind == "html" { "#fff" } else if DARK.with(|d| d.get()) { "#14171c" } else { "#fff" });
     let big_html = match (&st, kind) { (_, "html") => code.to_string(), (RichState::Image(_, svg), _) => page(svg.clone()), _ => String::new() };
     let copy_text = match (&st, kind) { (RichState::Image(_, svg), "mermaid") => svg.clone(), _ => code.to_string() };
-    let btn = |id2: String, l: &str| div().id(SharedString::from(id2)).px(px(6.)).text_size(px(12.)).text_color(t.fa).hover(|s| s.text_color(t.tx)).child(l.to_string());
+    let btn = |id2: String, l: &str| div().id(SharedString::from(id2)).cursor_pointer().px(px(6.)).text_size(px(12.)).text_color(t.fa).hover(|s| s.text_color(t.tx)).child(l.to_string());
     let title = label.to_string();
     let head = div().flex().items_center().gap(px(6.)).px(px(10.)).py(px(4.)).border_b_1().border_color(t.bd).text_size(px(12.)).text_color(t.fa).child(label).child(div().flex_1())
         .when(!big_html.is_empty(), |d| { let img = if let RichState::Image(i, _) = &st { Some(i.clone()) } else { None }; d.child(btn(format!("{id}-big"), "Open larger").on_click(move |_, _, cx| {
@@ -197,7 +197,7 @@ fn markdown_plain(id: ElementId, text: &str, t: &Theme, size: f32, cx: &mut App)
                 if let Some(f) = url.strip_prefix("tern-file:") { if let Some(w) = ws.as_ref() { let f = f.to_string(); let _ = w.update(cx, |w, cx| w.open_mention(&f, window, cx)); } }
                 else { cx.open_url(url); }
             })
-            .code_block_actions(|cb, _, _| { let code = cb.code().to_string(); div().id("cbcopy").px(px(6.)).text_size(px(12.)).text_color(gpui_kit::rgb(0x98a1b3)).hover(|s| s.text_color(gpui_kit::rgb(0xeceef3))).child("Copy").on_click(move |_, _, cx| cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(code.clone()))) }))
+            .code_block_actions(|cb, _, _| { let code = cb.code().to_string(); div().id("cbcopy").cursor_pointer().px(px(6.)).text_size(px(12.)).text_color(gpui_kit::rgb(0x98a1b3)).hover(|s| s.text_color(gpui_kit::rgb(0xeceef3))).child("Copy").on_click(move |_, _, cx| cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(code.clone()))) }))
         .into_any_element()
 }
 fn code_block(id: ElementId, lang: &str, code: &str, t: &Theme) -> AnyElement {
@@ -287,7 +287,7 @@ pub fn msg_row(t: &Theme, m: &Msg, c: &RowCtx, cx: &mut App) -> Option<AnyElemen
         }
         Msg::Turn { ms, cost, usage: u, .. } => {
             let (sid, idx) = (c.sid.clone(), c.idx);
-            let tact = |id: &str, l: &'static str| div().id(eid(&c.sid, idx, id)).relative().child(probe(format!("{}:{}:{}", c.sid, idx, id))).text_size(px(12.)).text_color(t.fa).hover(|s| s.text_color(t.tx)).child(l);
+            let tact = |id: &str, l: &'static str| div().id(eid(&c.sid, idx, id)).cursor_pointer().relative().child(probe(format!("{}:{}:{}", c.sid, idx, id))).text_size(px(12.)).text_color(t.fa).hover(|s| s.text_color(t.tx)).child(l);
             let (s1, s2, s3) = (sid.clone(), sid.clone(), sid.clone());
             div().w_full().flex().flex_wrap().items_center().gap(px(10.)).text_size(px(12.)).text_color(t.fa).pt(px(2.)).pb(px(6.))
                 .child(fmt_ms(*ms)).child(fmt_cost(*cost)).child(format!("{} in", fmt_k(u.input + u.cache_read + u.cache_write))).child(format!("{} out", fmt_k(u.output)))
@@ -335,19 +335,19 @@ pub fn tool_card(t: &Theme, m: &Tool, c: &RowCtx, key: &str, cx: &mut App) -> Op
         .child(dots)
         .child(div().font_weight(FontWeight::SEMIBOLD).flex_none().child(if a.is_some() { "Agent".to_string() } else { m.name.clone() }))
         .child(if let Some(a) = a { div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().text_color(t.mu).child(if a.description.is_empty() { m.summary.clone() } else { a.description.clone() }).into_any_element() }
-            else if is_file { let s2 = sum.clone(); div().id(eid(&c.sid, c.idx, &format!("tf{key}"))).min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().text_color(t.blue).hover(|s| s.underline()).child(sum.clone()).on_click(act(&c.ws, move |w, window, cx| w.open_mention(&s2, window, cx))).into_any_element() }
+            else if is_file { let s2 = sum.clone(); div().id(eid(&c.sid, c.idx, &format!("tf{key}"))).cursor_pointer().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().text_color(t.blue).hover(|s| s.underline()).child(sum.clone()).on_click(act(&c.ws, move |w, window, cx| w.open_mention(&s2, window, cx))).into_any_element() }
             else { div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().text_color(t.mu).child(m.summary.clone()).into_any_element() })
         .when(is_file && a.is_none(), |d| d.child(div().flex_1()))
         .when_some(a, |d, a| d.child(div().flex_none().text_size(px(12.)).text_color(t.fa).child(a.kind.clone())).child(div().flex_none().text_size(px(12.)).text_color(t.fa).child(format!("{} tokens · {} tool{}{}", fmt_k(a.tokens), a.tools, if a.tools == 1 { "" } else { "s" }, if a.ms > 0 { format!(" · {}", fmt_ms(a.ms)) } else { String::new() }))))
         .when(a.is_none() && is_file && m.state == ToolState::Done && regex::Regex::new(r"(?i)\.(html?|svg|png|jpe?g|gif|webp|md|markdown)$").unwrap().is_match(&m.summary), |d| { let f = m.summary.clone(); let ws = c.ws.clone();
-            d.child(div().id(eid(&c.sid, c.idx, &format!("pv{key}"))).text_size(px(12.)).text_color(t.blue).hover(|s| s.underline()).child("Preview").on_click(move |_, _, cx| { cx.stop_propagation(); let root = ws.upgrade().and_then(|w| w.read(cx).project().map(|p| p.root.clone())).unwrap_or_default(); let full = if f.starts_with('/') { f.clone() } else { format!("{root}/{f}") }; crate::ui::web::preview_file(&full); })) })
+            d.child(div().id(eid(&c.sid, c.idx, &format!("pv{key}"))).cursor_pointer().text_size(px(12.)).text_color(t.blue).hover(|s| s.underline()).child("Preview").on_click(move |_, _, cx| { cx.stop_propagation(); let root = ws.upgrade().and_then(|w| w.read(cx).project().map(|p| p.root.clone())).unwrap_or_default(); let full = if f.starts_with('/') { f.clone() } else { format!("{root}/{f}") }; crate::ui::web::preview_file(&full); })) })
         .when(a.is_none() && running, |d| d.child(elapsed(t, m.t0)))
         .when_some(bg, |d, b| d.child(div().flex_none().text_size(px(12.)).text_color(match b.status { AgentStatus::Running => t.clay, AgentStatus::Done => t.green, AgentStatus::Failed => t.red, AgentStatus::Stopped => t.fa })
             .child(match b.status { AgentStatus::Running => "in the background", AgentStatus::Done => "finished in the background", AgentStatus::Failed => "failed in the background", AgentStatus::Stopped => "stopped" })))
         .when(a.is_none() && running && m.name == "Bash" && !m.id.is_empty() && !m.id.starts_with("sh-"), |d| { let (sid, id) = (c.sid.clone(), m.id.clone()); d.child(div().id(eid(&c.sid, c.idx, &format!("bg{key}"))).text_size(px(12.)).text_color(t.blue).hover(|s| s.underline()).child("Background").on_click(act(&c.ws, move |w, _, cx| w.background_tool(&sid, &id, cx)))) })
         .when(a.is_none() && !running && !dur.is_empty(), |d| d.child(div().flex_none().text_size(px(12.)).text_color(t.fa).child(dur.clone())))
         .child(if a.is_some() { div().flex_none().text_size(px(12.)).text_color(t.blue).child("Open ↗").into_any_element() } else { div().flex_none().child(icon(if open { "chevd" } else { "chev" }, 12., t.fa)).into_any_element() })
-        .on_click(click);
+        .cursor_pointer().on_click(click);
     let mut el = div().w_full().flex().flex_col().gap(px(6.)).px(px(10.)).py(px(8.)).rounded(px(10.)).bg(t.island2).border_1().border_color(if m.state == ToolState::Err { t.red } else { t.bd }).child(head);
     // a working agent: its last steps, as the CLI lists them under the agent (it used to show only the last one)
     if let Some(a) = a { if a.status == AgentStatus::Running {

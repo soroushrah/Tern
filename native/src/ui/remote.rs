@@ -1,0 +1,245 @@
+//! Remote projects in the window: Connect to a Mac (ID, password, the other Mac's folders), the question a Mac
+//! asking to come in raises here, the Remote access settings, and what comes back from the other Mac.
+use crate::core::fsx::Entry;
+use crate::core::remote::{self, client::LinkState, host::HostEv, RemoteUi};
+use crate::theme::{Theme, MONO};
+use crate::ui::kit::*;
+use crate::ui::shell::Workspace;
+use gpui_component::input::{Input, InputState};
+use gpui_component::Sizable;
+use gpui_kit::prelude::*;
+use gpui_kit::{div, AnyElement, Context, Entity, FontWeight, SharedString, Window};
+use crate::ui::kit::px;
+use std::collections::{HashMap, HashSet};
+
+#[derive(Default)]
+pub struct RemoteState {
+    /// each remote Mac's connection, by ID
+    pub states: HashMap<String, LinkState>,
+    /// a Mac asking to come in: (question, its name, its ID)
+    pub ask: Option<(u64, String, String)>,
+    /// remote files being fetched to open
+    pub opening: HashSet<String>,
+    pub dlg: Option<Dlg>,
+    /// the password field in Settings
+    pub pw_input: Option<Entity<InputState>>,
+    /// New ID… was clicked: asked once more
+    pub confirm_new: bool,
+    /// tasks found in the folders of remote projects (Run…), by project root
+    pub tasks: HashMap<String, Vec<(String, String, String)>>,
+    /// Review's diffs of remote projects, by review key (asked: None until it comes)
+    pub patches: HashMap<String, Option<String>>,
+}
+
+pub struct Dlg {
+    pub id: Entity<InputState>,
+    pub pw: Entity<InputState>,
+    /// the Mac being connected to
+    pub target: Option<String>,
+    /// the folder shown in the browser, and what is in it
+    pub browse: Option<(String, Option<Result<Vec<Entry>, String>>)>,
+    pub err: Option<String>,
+}
+
+impl Workspace {
+    /// Connect to a Mac…: paste its ID (and its password if it has one), then pick a folder on it.
+    pub fn open_remote(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let id = cx.new(|cx| InputState::new(window, cx).placeholder("The other Mac's ID (Settings → Remote access there)"));
+        let pw = cx.new(|cx| InputState::new(window, cx).placeholder("Password (only if it has one)").masked(true));
+        id.update(cx, |s, cx| s.focus(window, cx));
+        self.remote.dlg = Some(Dlg { id, pw, target: None, browse: None, err: None });
+        self.open_overlay("remote", window, cx);
+    }
+    pub fn remote_connect(&mut self, cx: &mut Context<Self>) {
+        let Some(d) = self.remote.dlg.as_mut() else { return };
+        let id = d.id.read(cx).value().trim().to_lowercase();
+        let pw = d.pw.read(cx).value().to_string();
+        if id.is_empty() { d.err = Some("Paste the other Mac's ID first".into()); cx.notify(); return }
+        if id == remote::my_id() { d.err = Some("That is this Mac's own ID. Paste the ID of the other Mac.".into()); cx.notify(); return }
+        d.err = None; d.target = Some(id.clone()); d.browse = None;
+        match remote::link_with(&id, Some(pw).filter(|p| !p.is_empty())) {
+            Ok(l) => { let st = l.state(); self.remote.states.insert(id.clone(), st.clone()); if let LinkState::Online { home, .. } = st { self.remote_browse(&remote::join(&id, &home), cx); } }
+            Err(e) => { if let Some(d) = self.remote.dlg.as_mut() { d.err = Some(e); d.target = None; } }
+        }
+        cx.notify();
+    }
+    fn remote_browse(&mut self, path: &str, cx: &mut Context<Self>) {
+        if let Some(d) = self.remote.dlg.as_mut() { d.browse = Some((path.to_string(), None)); }
+        remote::browse(path); cx.notify();
+    }
+    /// Open a folder of the other Mac as a project.
+    pub fn remote_open_folder(&mut self, path: &str, cx: &mut Context<Self>) {
+        crate::ui::shell::add_project(&mut self.saved, path);
+        self.overlay = None; self.remote.dlg = None;
+        self.refresh_project(); self.persist(); cx.notify();
+    }
+
+    /// Keep the Mac awake as the setting and remote access say.
+    pub fn apply_awake(&self) { crate::core::awake::apply(&self.saved.settings.keep_awake, remote::host_cfg().enabled); }
+    /// Tern menu → Keep Mac Awake: on (screen too) or off.
+    pub fn toggle_awake(&mut self, cx: &mut Context<Self>) {
+        self.saved.settings.keep_awake = if self.saved.settings.keep_awake == "off" { "on".into() } else { "off".into() };
+        self.apply_awake(); self.persist();
+        self.flash(if self.saved.settings.keep_awake == "off" { "The Mac sleeps as usual again" } else { "This Mac stays awake while Tern is open" }, cx);
+        cx.notify();
+    }
+    /// Take what came from the network side.
+    pub fn pump_remote(&mut self, window: &mut Window, cx: &mut Context<Self>) { for ev in remote::take_ui() { self.on_remote(ev, window, cx); } }
+    /// What came back from the other Mac (or from a Mac asking to come in).
+    pub fn on_remote(&mut self, ev: RemoteUi, window: &mut Window, cx: &mut Context<Self>) {
+        match ev {
+            RemoteUi::Dir { path, entries } => { self.tree.dirs.insert(path, entries); }
+            RemoteUi::Git { root, status, branch } => { if let Some(p) = self.saved.projects.iter_mut().find(|p| p.root == root) { p.git = status.into_iter().collect(); p.branch = branch; } }
+            RemoteUi::File { path, text } => {
+                if self.remote.opening.remove(&path) {
+                    match text {
+                        Ok(t) => { self.editors.open_text(&path, t, window, cx, |w: &mut Workspace, p: &str, cx| { if w.saved.settings.auto_save { w.schedule_save(p.to_string(), cx); } w.lsp_changed(p, cx); cx.notify(); });
+                            if let Some(st) = self.editors.docs.get(&path).map(|d| d.state.clone()) { self.attach_lsp(&path, &st, cx); }
+                            self.open_file(&path, window, cx); }
+                        Err(e) => self.flash(&format!("Could not open it: {e}"), cx),
+                    }
+                } else if let Ok(t) = text { self.editors.reload_text(&path, t, window, cx); }
+            }
+            RemoteUi::Saved { path, err } => { if let Some(e) = err { self.flash(&format!("Not saved on the other Mac ({}): {e}", path.rsplit('/').next().unwrap_or(""), ), cx); } else { self.refresh_git(); } }
+            RemoteUi::State { id, state } => {
+                let back = state.online() && !self.remote.states.get(&id).is_some_and(|s| s.online());
+                self.remote.states.insert(id.clone(), state.clone());
+                // the dialog: in → show the other Mac's folders
+                if let (LinkState::Online { home, .. }, Some(d)) = (&state, self.remote.dlg.as_ref()) { if d.target.as_deref() == Some(&id) && d.browse.is_none() { let h = remote::join(&id, home); self.remote_browse(&h, cx); } }
+                if let (LinkState::Denied(w), Some(d)) = (&state, self.remote.dlg.as_mut()) { if d.target.as_deref() == Some(&id) { d.err = Some(w.clone()); d.target = None; } }
+                // back online: read the project again (what failed while it was away)
+                if back && self.project().is_some_and(|p| p.root.starts_with(&remote::join(&id, ""))) { self.refresh_project(); }
+            }
+            RemoteUi::Patch { key, text } => { self.remote.patches.retain(|_, v| v.is_none()); self.remote.patches.insert(key, Some(text)); }
+            RemoteUi::ReviewDone(r) => self.review_done(r, cx),
+            RemoteUi::Files { sid, files } => { if let Some(u) = self.panes_ui.get_mut(&sid) { u.files = Some(files); } }
+            RemoteUi::Slash { root, list } => { self.slash_cache.insert(root, list); }
+            RemoteUi::Pty { tid, data, code } => match data { Some(d) => self.on_term(crate::ui::terminal::TermEv::Data(tid, d), cx), None => self.on_term(crate::ui::terminal::TermEv::Exit(tid, code.filter(|c| *c >= 0).map(|c| c as u32)), cx) },
+            RemoteUi::RunInfo { root, info, tasks } => { self.remote.tasks.insert(root.clone(), tasks); self.run_info.insert(root, *info); }
+            RemoteUi::Browse { id, path, entries } => { if let Some(d) = self.remote.dlg.as_mut() { if d.target.as_deref() == Some(&id) && d.browse.as_ref().is_some_and(|b| b.0 == path) { d.browse = Some((path, Some(entries))); } } }
+            RemoteUi::Host(e) => match e {
+                HostEv::Ask { ask, name, id } => {
+                    if !self.window_active { crate::core::files::notify("A Mac wants to connect", &format!("{name} asks to work on this Mac")); }
+                    self.remote.ask = Some((ask, name, id));
+                }
+                HostEv::Joined { name, .. } => self.flash(&format!("{name} connected to this Mac"), cx),
+                HostEv::Left { name, .. } => self.flash(&format!("{name} disconnected"), cx),
+                HostEv::WrongPassword { name, locked_min } => {
+                    let t = match locked_min { Some(m) => format!("{name}: too many wrong passwords. The password is off for {m} min."), None => format!("{name} tried a wrong password") };
+                    crate::core::files::notify("Remote access", &t); self.flash(&t, cx);
+                }
+            },
+        }
+        cx.notify();
+    }
+
+    /// The Connect to a Mac popup.
+    pub fn remote_view(&mut self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let Some(d) = self.remote.dlg.as_ref() else { return div().into_any_element() };
+        let st = d.target.as_ref().and_then(|id| self.remote.states.get(id).cloned());
+        let head = |title: &str| div().h(px(52.)).flex().items_center().gap(px(10.)).px(px(16.)).border_b_1().border_color(t.bd).child(icon("globe", 16., t.blue)).child(div().flex_1().font_weight(FontWeight::SEMIBOLD).child(title.to_string())).child(kbd(t, "esc"));
+        let modal = div().w(fit_w(620.)).max_h(crate::ui::overlays::ov_max(600.)).bg(t.modal).border_1().border_color(t.bd2).rounded(px(16.)).shadow_lg().flex().flex_col().overflow_hidden();
+        let btn = |id: &str, _: &str| div().id(SharedString::from(id.to_string())).cursor_pointer().relative().child(probe(id.to_string()));
+        if let Some((path, list)) = d.browse.clone() {
+            let (id, host_path) = remote::split(&path).map(|(a, b)| (a.to_string(), b.to_string())).unwrap_or_default();
+            let up = std::path::Path::new(&host_path).parent().map(|p| remote::join(&id, &p.to_string_lossy()));
+            let rows: Vec<AnyElement> = match &list {
+                None => vec![div().p(px(14.)).text_color(t.mu).child("Reading the other Mac's folders…").into_any_element()],
+                Some(Err(e)) => vec![div().p(px(14.)).text_color(t.red).child(e.clone()).into_any_element()],
+                Some(Ok(v)) => v.iter().filter(|e| e.is_dir && !e.name.starts_with('.')).enumerate().map(|(i, e)| { let p = e.path.clone();
+                    btn(&format!("rb-{i}"), "").h(px(34.)).flex().items_center().gap(px(10.)).px(px(12.)).rounded(px(8.)).hover(|s| s.bg(t.hover)).child(icon("folder", 15., t.blue)).child(e.name.clone())
+                        .on_click(cx.listener(move |w, _, _, cx| w.remote_browse(&p, cx))).into_any_element() }).collect(),
+            };
+            let host = match &st { Some(LinkState::Online { host, .. }) => host.clone(), _ => remote::short(&id) };
+            let p2 = path.clone();
+            return modal.child(head(&format!("Pick a folder on {host}")))
+                .child(div().flex().items_center().gap(px(8.)).px(px(16.)).py(px(8.)).border_b_1().border_color(t.bd)
+                    .when_some(up, |d, u| d.child(btn("rb-up", "").child(chip(t).child("↑ Up")).on_click(cx.listener(move |w, _, _, cx| w.remote_browse(&u, cx)))))
+                    .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().font_family(MONO).text_size(px(12.5)).text_color(t.mu).child(host_path.clone())))
+                .child(div().id("rb-list").flex_1().min_h(px(120.)).overflow_y_scroll().p(px(8.)).flex().flex_col().gap(px(2.)).child(div().flex_none().flex().flex_col().gap(px(2.)).children(rows)))
+                .child(div().flex().items_center().gap(px(8.)).px(px(16.)).py(px(10.)).border_t_1().border_color(t.bd)
+                    .child(div().flex_1().text_size(px(12.5)).text_color(t.fa).child("Claude, files, git, terminals, builds and language servers of this project run on the other Mac."))
+                    .child(btn("rb-open", "").child(primary(t).child("Open this folder")).on_click(cx.listener(move |w, _, _, cx| w.remote_open_folder(&p2, cx)))))
+                .into_any_element();
+        }
+        let (idi, pwi) = (d.id.clone(), d.pw.clone());
+        let busy = matches!(st, Some(LinkState::Connecting) | Some(LinkState::Offline(_))) && d.target.is_some();
+        let waiting = matches!(st, Some(LinkState::Waiting));
+        let status: Option<(String, gpui_kit::Hsla)> = if let Some(e) = &d.err { Some((e.clone(), t.red)) } else if waiting { Some(("Waiting for the other Mac to let you in. Someone there must click Allow.".into(), t.amber)) }
+            else if let Some(LinkState::Offline(w)) = &st { Some((format!("Still trying… {w}"), t.amber)) } else if busy { Some(("Connecting…".into(), t.mu)) } else { None };
+        modal.child(head("Connect to a Mac"))
+            .child(div().p(px(16.)).flex().flex_col().gap(px(10.))
+                .child(div().text_size(px(13.)).text_color(t.mu).child("Work on another Mac from here: its files, git and Claude sessions. On the other Mac, open Tern → Settings → Remote access, turn it on and copy its ID."))
+                .child(Input::new(&idi)).child(Input::new(&pwi))
+                .when_some(status, |d, (s, c)| d.child(div().relative().child(probe("rc-status")).text_size(px(13.)).text_color(c).child(s)))
+                .child(div().flex().justify_end().gap(px(8.))
+                    .child(btn("rc-cancel", "").child(ghost(t).child("Cancel")).on_click(cx.listener(|w, _, _, cx| { w.overlay = None; w.remote.dlg = None; cx.notify(); })))
+                    .child(btn("rc-go", "").child(primary(t).child(if busy || waiting { "Connecting…" } else { "Connect" })).on_click(cx.listener(|w, _, _, cx| w.remote_connect(cx))))))
+            .into_any_element()
+    }
+
+    /// A Mac asking to come in: Allow / Deny, on top of everything.
+    pub fn remote_ask_card(&self, t: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (ask, name, id) = self.remote.ask.clone()?;
+        Some(div().absolute().occlude().top(px(56.)).left_0().right_0().flex().justify_center()
+            .child(div().w(px(460.)).p(px(16.)).rounded(px(14.)).bg(t.modal).border_1().border_color(t.amber).shadow_lg().flex().flex_col().gap(px(8.))
+                .child(div().flex().items_center().gap(px(8.)).child(icon("globe", 16., t.amber)).child(div().font_weight(FontWeight::SEMIBOLD).child(format!("{name} wants to connect"))))
+                .child(div().text_size(px(13.)).text_color(t.mu).child(format!("ID {} · If you allow it, it can open and change your files and run Claude on this Mac, now and later (until you remove it in Settings → Remote access).", remote::short(&id))))
+                .child(div().flex().justify_end().gap(px(8.))
+                    .child(div().id("ra-deny").relative().child(probe("ra-deny")).child(ghost(t).child("Deny")).on_click(cx.listener(move |w, _, _, cx| { remote::answer(ask, false); w.remote.ask = None; cx.notify(); })))
+                    .child(div().id("ra-allow").relative().child(probe("ra-allow")).child(primary(t).child("Allow")).on_click(cx.listener(move |w, _, _, cx| { remote::answer(ask, true); w.remote.ask = None; cx.notify(); })))))
+            .into_any_element())
+    }
+
+    /// Settings → Remote access.
+    pub fn remote_settings(&mut self, t: &Theme, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let cfg = remote::host_cfg();
+        let me = remote::my_id();
+        let pw = self.remote.pw_input.get_or_insert_with(|| cx.new(|cx| InputState::new(window, cx).placeholder("New password").masked(true))).clone();
+        let row = |label: &str, hint: &str, ctl: AnyElement| div().flex().flex_col().gap(px(3.)).border_b_1().border_color(t.bd).py(px(8.))
+            .child(div().min_h(px(30.)).flex().items_center().gap(px(14.)).child(div().flex_1().min_w_0().child(label.to_string())).child(div().flex_none().max_w_full().child(ctl)))
+            .when(!hint.is_empty(), |d| d.child(div().text_size(px(12.5)).text_color(t.fa).child(hint.to_string())));
+        let b = |id: &str, label: &str| div().id(SharedString::from(id.to_string())).cursor_pointer().relative().child(probe(id.to_string())).h(px(28.)).px(px(10.)).flex().items_center().rounded(px(8.)).bg(t.chip).text_size(px(13.)).text_color(t.tx).hover(|s| s.bg(t.hover)).child(label.to_string());
+        let on = cfg.enabled;
+        let seg = |id: &str, label: &str, sel: bool| div().id(SharedString::from(id.to_string())).cursor_pointer().relative().child(probe(id.to_string())).h(px(26.)).px(px(12.)).flex().items_center().rounded(px(7.)).text_size(px(13.)).font_weight(FontWeight::MEDIUM).when(sel, |d| d.bg(t.island).text_color(t.tx).shadow_sm()).when(!sel, |d| d.text_color(t.mu)).child(label.to_string());
+        let me2 = me.clone();
+        let mut out = vec![
+            row("This Mac's ID", "Give it to the Mac you want to work from. It stays the same until you make a new one.", div().flex().items_center().gap(px(6.))
+                .child(div().relative().child(probe("rm-id")).w(px(250.)).overflow_hidden().whitespace_nowrap().text_ellipsis().font_family(MONO).text_size(px(12.)).text_color(t.mu).child(me.clone()))
+                .child(b("rm-copy", "Copy").on_click(cx.listener(move |w, _, _, cx| { cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(me2.clone())); w.flash("ID copied", cx); })))
+                .when(!self.remote.confirm_new, |d| d.child(b("rm-new", "New ID…").on_click(cx.listener(|w, _, _, cx| { w.remote.confirm_new = true; cx.notify(); }))))
+                // asked once more: the old ID stops working and everyone must be let in again
+                .when(self.remote.confirm_new, |d| d.child(b("rm-new-no", "Keep it").on_click(cx.listener(|w, _, _, cx| { w.remote.confirm_new = false; cx.notify(); })))
+                    .child(div().id("rm-new-yes").cursor_pointer().relative().child(probe("rm-new-yes")).h(px(28.)).px(px(10.)).flex().items_center().rounded(px(8.)).bg(t.red).text_size(px(13.)).text_color(gpui_kit::white()).child("Make a new ID").on_click(cx.listener(|w, _, _, cx| { w.remote.confirm_new = false; remote::new_id(); w.flash("New ID made: the old one no longer works", cx); cx.notify(); })))).into_any_element()).into_any_element(),
+            row("Allow remote access", "Other Macs can connect with this Mac's ID: a Mac you let in, or one that knows the password. Claude, files and git run here.", div().flex().items_center().p(px(2.)).rounded(px(9.)).bg(t.island2)
+                .child(seg("rm-on", "On", on).on_click(cx.listener(|w, _, _, cx| { if let Err(e) = remote::set_access(true) { w.flash(&e, cx); } cx.notify(); })))
+                .child(seg("rm-off", "Off", !on).on_click(cx.listener(|_, _, _, cx| { let _ = remote::set_access(false); cx.notify(); }))).into_any_element()).into_any_element(),
+            row("Password", if cfg.pw.is_some() { "Set: a Mac with the ID and this password comes in without asking. 5 wrong tries turn it off for 15 minutes (longer each time)." } else { "None: every new Mac is asked about here (Allow / Deny)." }, div().flex().items_center().gap(px(6.))
+                .child(div().w(px(180.)).child(Input::new(&pw).small()))
+                .child(b("rm-setpw", if cfg.pw.is_some() { "Change" } else { "Set" }).on_click(cx.listener(move |w, _, window, cx| { let v = pw.read(cx).value().to_string(); if v.chars().count() < 6 { w.flash("Use at least 6 characters", cx); return } remote::update_host(|c| c.set_password(Some(&v))); pw.update(cx, |s, cx| s.set_value("", window, cx)); w.flash("Password set", cx); cx.notify(); })))
+                .when(cfg.pw.is_some(), |d| d.child(b("rm-nopw", "Remove").on_click(cx.listener(|w, _, _, cx| { remote::update_host(|c| c.set_password(None)); w.flash("No password: new Macs are asked about", cx); cx.notify(); })))).into_any_element()).into_any_element(),
+        ];
+        let guests = remote::guests();
+        if cfg.trusted.is_empty() { out.push(row("Macs let in", "None yet.", div().into_any_element()).into_any_element()); }
+        for (i, tr) in cfg.trusted.iter().enumerate() {
+            let now_in = guests.iter().any(|g| g.1 == tr.id);
+            let id = tr.id.clone();
+            out.push(row(&tr.name, &format!("ID {}{}", remote::short(&tr.id), if now_in { " · connected now" } else { "" }), b(&format!("rm-rm-{i}"), "Remove").on_click(cx.listener(move |w, _, _, cx| { remote::remove_trusted(&id); w.flash("Removed: it must be let in again", cx); cx.notify(); })).into_any_element()).into_any_element());
+        }
+        out
+    }
+
+    /// The state of a remote project's Mac, for its tab: (color, words).
+    pub fn remote_badge(&self, root: &str, t: &Theme) -> Option<(gpui_kit::Hsla, String)> {
+        let (id, _) = remote::split(root)?;
+        Some(match self.remote.states.get(id) {
+            Some(LinkState::Online { host, .. }) => (t.green, format!("Connected to {host}")),
+            Some(LinkState::Waiting) => (t.amber, "Waiting to be let in on the other Mac".into()),
+            Some(LinkState::Denied(w)) => (t.red, w.clone()),
+            Some(LinkState::Offline(w)) => (t.amber, format!("Reconnecting… {w}")),
+            _ => (t.fa, "Connecting…".into()),
+        })
+    }
+}
+
+#[allow(dead_code)] fn _unused(_: &Window) {}
