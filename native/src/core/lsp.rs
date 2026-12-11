@@ -78,13 +78,22 @@ pub struct Server {
     docs: Mutex<HashMap<String, (i32, u64)>>,
     pub label: &'static str,
 }
+/// Change every value that is a file URI (a whole string), wherever it is in a message.
+fn map_uris(v: Value, f: &dyn Fn(&str) -> Option<String>) -> Value {
+    match v {
+        Value::String(s) => match f(&s) { Some(n) => Value::String(n), None => Value::String(s) },
+        Value::Array(a) => Value::Array(a.into_iter().map(|x| map_uris(x, f)).collect()),
+        Value::Object(o) => Value::Object(o.into_iter().map(|(k, x)| (k, map_uris(x, f))).collect()),
+        x => x,
+    }
+}
 fn frame(msg: &Value) -> Vec<u8> { let b = msg.to_string(); format!("Content-Length: {}\r\n\r\n{b}", b.len()).into_bytes() }
 fn hash(t: &str) -> u64 { use std::hash::{Hash, Hasher}; let mut h = std::collections::hash_map::DefaultHasher::new(); t.hash(&mut h); h.finish() }
 
 impl Server {
     fn send(&self, msg: Value) {
         // to a server on another Mac: its own paths
-        let msg = match &self.remote { Some((id, _)) => serde_json::from_str(&msg.to_string().replace(&format!("file:///tern-remote/{id}/"), "file:///")).unwrap_or(msg), None => msg };
+        let msg = match &self.remote { Some((id, _)) => { let from = format!("file:///tern-remote/{id}/"); map_uris(msg, &|u| u.strip_prefix(from.as_str()).map(|r| format!("file:///{r}"))) } None => msg };
         let mut s = self.stdin.lock().unwrap(); let _ = s.write_all(&frame(&msg)); let _ = s.flush();
     }
     pub fn notify(&self, method: &str, params: Value) { self.send(json!({"jsonrpc": "2.0", "method": method, "params": params})); }
@@ -165,9 +174,9 @@ impl Hub {
                 let mut len = 0usize;
                 loop { let mut l = String::new(); if r.read_line(&mut l).unwrap_or(0) == 0 { let _ = tx2.unbounded_send(Event::Status(key2.clone(), String::new(), Status::Stopped)); me.servers.lock().unwrap().remove(&key2); return } let l = l.trim(); if l.is_empty() { break } if let Some(v) = l.strip_prefix("Content-Length:") { len = v.trim().parse().unwrap_or(0); } }
                 let mut buf = vec![0u8; len]; if r.read_exact(&mut buf).is_err() { return }
-                // from a server on another Mac: its paths are that Mac's files here
-                if let Some(id) = &rid { buf = String::from_utf8_lossy(&buf).replace("file:///", &format!("file:///tern-remote/{id}/")).into_bytes(); }
                 let Ok(m) = serde_json::from_slice::<Value>(&buf) else { continue };
+                // from a server on another Mac: its file URIs are that Mac's files here (text that mentions a path is left as it is)
+                let m = match &rid { Some(id) => map_uris(m, &|u| u.strip_prefix("file:///").map(|r| format!("file:///tern-remote/{id}/{r}"))), None => m };
                 let method = m["method"].as_str().unwrap_or("");
                 if let (Some(id), "") = (m["id"].as_i64(), method) { // a response
                     if let Some(w) = pending.lock().unwrap().remove(&id) { let _ = w.send(if m.get("error").is_some() { Err(m["error"]["message"].as_str().unwrap_or("error").to_string()) } else { Ok(m["result"].clone()) }); }
