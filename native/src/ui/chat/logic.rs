@@ -771,6 +771,7 @@ impl Workspace {
             Ev::Perm { request_id, tool, .. } if (tool == "mcp__tern-db__docker_exec" || tool == "mcp__tern-db__docker_action") && self.dk_allow_now().change == 2 => Some(request_id.clone()),
             _ => None };
         if let Ev::Blocks { touched, .. } = &ev { if !touched.is_empty() { let t = touched.clone(); self.team_touch(id, &t, cx); } }
+        if let Ev::Perm { tool, input, .. } = &ev { if tool == "ExitPlanMode" { let plan = input["plan"].as_str().unwrap_or("").to_string(); self.team_plan(id, &plan, cx); } }
         match &ev {
             Ev::Blocks { touched, .. } if !touched.is_empty() && !wt => {
                 if let Some(p) = self.proj_of(id).map(|p| p.id.clone()) { if let Some(pm) = self.saved.projects.iter_mut().find(|x| x.id == p) { for t in touched { if !pm.touched.contains(t) { pm.touched.push(t.clone()); } } } }

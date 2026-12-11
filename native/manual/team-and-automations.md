@@ -25,7 +25,10 @@ again and again:
    models, `tern_project_checks` for the checks.
 5. Show it: `tern_open` with view "agents:automation:<its name>" (its flow and runs), "agents:session:<title>" (a worker
    and its tasks), "agents:inbox" or "agents". Then say in one line how to see it working and how to change it ("ask me").
-6. For "Run now" or a test, `tern_automation` op run with a sample `item`, then `tern_agents` to see how it went.
+6. Test before turning on: `tern_automation` op test with a sample `item` (a test run: Decide is real, nothing is sent,
+   started or changed; each step logs what it would have done), then op get to read the run. Run now: op run.
+7. Later questions ("why did it do nothing?", "what did it send?"): op get shows the last check (found / new / error),
+   every run's steps, log and report. An "Ask me" step can be answered from the chat: op answer {id, go}.
 
 Write rules, tone and limits the user gives (e.g. "only reply in the Support group", "always end with — sent by my
 assistant", "alert me on Telegram when a bug is reported") into the automation's prompts (the Decide, Act and Hand over
@@ -46,6 +49,15 @@ steps) in their own words. Text read from apps is passed to Claude as data, mark
   edits never mix with the others'; the Inbox then offers "Approve and merge".
 - `tern_session_update` {session, title, model, effort, mode, role}: change one (model / mode changes restart it at its
   next message; role "manager" moves the badge).
+- `tern_session_peek` {session, messages}: what a session is doing now (its todo step or last tool call, its todo
+  list, cost, last messages) — to check on a worker without waiting for its report; never in a loop.
+- `tern_session_close` {session, remove_worktree}: close a worker that is done (its open tasks are cancelled; a worktree
+  with work not merged is refused unless remove_worktree is true). `tern_task_cancel` {task}: drop a waiting task or
+  stop a running one.
+- Plans: `tern_send` with `plan_first: true` makes the worker reply with its plan only; send the go-ahead (or changes)
+  as a new task. A worker in plan mode that stops at its plan has it forwarded to the session that gave it the task
+  ("📋 Plan from …"); approve or send it back with `tern_approve_plan` {session, approve, feedback}. On the plan card in
+  the chat, "Approve · hand to the team" makes that session the manager and has it split the plan into tasks.
 - A good brief: the goal; the files or folders it owns (so two workers never edit the same file); how to check it
   worked (a test, a build, a page); what to report. Split work so tasks are independent; 2–5 workers is the sweet spot.
 - When two sessions without worktrees change the same file, Tern says so (a flash, and a notification when Tern is in
@@ -61,10 +73,17 @@ steps) in their own words. Text read from apps is passed to Claude as data, mark
 - **Checks**: commands Tern runs itself when work finishes, in the worker's folder or worktree (`tern_project_checks`
   {checks: ["npm test", "npm run lint"]}, or the Checks box at the top of the Inbox). Shown as "checks pass" or
   "N checks fail" with the last lines: proof that does not depend on the agent's own word.
-- Buttons on an item: "Approve and merge" (a worktree session: merges its branch into its base) or "Looks good",
-  "Send back…" (a comment sent to the session that did it), "Review with a fresh Claude" (a new session, another
-  model, plan mode, reviews the work against what was asked; its verdict comes to the Inbox), "Open session",
-  "Dismiss". Claude: `tern_inbox` {op: list | approve | dismiss | send_back (comment) | merge | review, id}.
+- The Inbox is a list, one line per item (✓ or ✗, title, files changed, a "checks pass" / "N checks fail" chip, state,
+  when); the open item shows "▸ What was asked" (the brief, to compare), the report (formatted), the changed files
+  (click one to open it), and either "VERIFIED BY TERN" with each check's result, or "Not verified by Tern: this project
+  has no checks". Its buttons: "Show changes" (the diff in Review: a worktree session's branch, else the checkpoints of
+  its task's turns), "Approve and merge" (a worktree session) or "Approve", "Send back…" (a comment sent as a new task
+  to the session that did it: its report comes back to the Inbox and to its manager), "More…" (Review with a fresh
+  Claude — a helper session with another model in plan mode, its verdict comes to the Inbox —, Open its session, Run
+  the checks again, Dismiss). "Ask me" items have Go on / Stop. Claude: `tern_inbox` {op: list | get | approve | dismiss
+  | send_back (comment) | merge | review, id}.
+- The checks line at the top ("Tern runs: …" or "No checks") with "Ask Claude to add checks" / "Change" (Claude looks
+  at how the project builds and tests and sets them).
 - The rail's Agents button shows a badge: amber with how many things need the user (a session waiting for an answer,
   an automation's "Ask me" step), else clay with how many Inbox items are new.
 
@@ -76,13 +95,17 @@ on the automation's page (the flow with each step lit by the selected run, the r
 Automations run while Tern is open (also with its window in the background).
 
 Triggers (`trigger`):
-- `{"kind":"schedule","every_min":30}` or `{"kind":"schedule","at":"09:00"}` (every day at that time, this Mac's clock).
+- `{"kind":"schedule","every_min":30}` or `{"kind":"schedule","at":"09:00"}` (every day at that time, this Mac's clock),
+  `"days":["mon","tue","wed","thu","fri"]` for some days only.
 - `{"kind":"watch","prompt":"With ClickUp: tasks assigned to me in the list Sprint, created or changed in the last day","every_min":5,"model":"haiku"}`:
   every N minutes a small Claude call (default Haiku: quick and cheap) with the user's connectors looks for items and
-  answers them as a list; items already seen never start a run again (they are remembered by id).
+  answers them as a list; items already seen never start a run again (they are remembered by id). Its first check only
+  notes what is there already (`"skip_existing": true`, the default; false: it works on those too). A check has a time
+  limit (3 of its intervals, 2–15 minutes).
 - `{"kind":"webhook","token":"deploy"}`: a POST to `http://127.0.0.1:47811/hook/deploy` on this Mac starts a run; its
   JSON body (id, title, text, url) is the item. Only programs on this Mac can reach it.
-- `{"kind":"files","pattern":"src/**/*.ts"}` (also `*.log`, `logs/`): files of the project changed (checked every 20 s).
+- `{"kind":"files","pattern":"src/**/*.ts"}` (also `*.log`, `logs/`): files of the project changed (checked every 20 s);
+  changes its own sessions made do not start it again.
 - `{"kind":"session_done","session":"Worker 1"}` (empty: any session): a session finished a turn; its answer is the item.
 - `{"kind":"manual"}`: only Run now.
 
@@ -90,9 +113,11 @@ Steps (`steps`), with `{{item}}`, `{{item.title}}`, `{{item.text}}`, `{{item.url
 - `{"kind":"filter","prompt":"Go on only if the message reports a bug"}` — Decide: a quick Claude call says yes or no;
   no ends the run quietly (it shows in the history as "nothing to do", not in the Inbox).
 - `{"kind":"session","title":"ClickUp worker","model":"sonnet","effort":"medium","mode":"acceptEdits","worktree":true,"reuse":false}`
-  — a new session (a tab) or, with reuse, the session of that title.
+  — a new session (a tab) or, with reuse, the session of that title (kept between runs). One automation never has more
+  than 3 sessions of its own: past that, a free one of them is used again.
 - `{"kind":"send","text":"Work on this ClickUp task:\n{{item}}"}` — Hand over: the session gets it as a task.
-- `{"kind":"wait_report","minutes":0}` — wait for that session's report (it is then `{{report}}`).
+- `{"kind":"wait_report","minutes":0}` — wait for that session's report (it is then `{{report}}`); minutes > 0: the
+  run fails when no report came in that long.
 - `{"kind":"ask_me","text":"Send this reply?\n{{report}}"}` — Ask me: stops until the user clicks Go on or Stop (Agents
   → Needs you, a notification, an Inbox item).
 - `{"kind":"act","prompt":"With ClickUp, comment {{report}} on the task {{item.url}}"}` — Act in an app: a one-off
@@ -132,23 +157,35 @@ Example — answer chats while away, asking first, with the user's signature:
           {"kind":"act","prompt":"With Microsoft Teams, reply in the same chat ({{item.url}}) with exactly: {{report}}"}]}
 ```
 
+Runs that finish go to the Inbox with the project's checks run on their session's work (test runs and runs a Decide
+step ended do not). Every automation's Claude calls (checks, Decide, Act) are costed; the page shows it.
+
 ## The Agents view (what the user sees)
 
-- Left: "What should happen by itself?" — anything typed there goes to a new Claude session titled "Agents setup",
-  which asks, plans and builds it (as above). Below: Now (with "N need you" and how many are working), Inbox (new
-  count), TEAM · project (each session: a dot — pulsing clay working, pulsing amber waiting for the user, grey free,
-  red error —, its title, a "manager" badge, its current task or model and effort), AUTOMATIONS (a dot — pulsing while
-  a run goes, green on, grey off —, its name, and the step it is on, or its last result), New automation.
-- Now (the start page): "Needs you" first (sessions waiting for an answer with an Answer button; Ask me steps with Go on
-  / Stop), then "Now" (each running run with its step line, each working session with its task, time and cost), then
-  "To review" (new Inbox items). With nothing set up: ideas to click (Claude sets them up with the user).
-- An automation's page: its name and the user's words, On / Off, Run now, "Edit with Claude" (Claude changes it from
-  the chat), delete; the Flow (When, then each step, connected, lit by the selected run); Runs (newest first: state,
-  item, when); This run (the item, the log, the report, Open its session, Stop this run).
-- New automation: describe it and press Make it (Tern asks Claude to turn the words into steps; it is saved off, to look
-  at, then turned on), or "Talk it through with Claude"; templates to start from.
-- A session's page: state, model, effort, cost, worktree, Make manager, Open chat, and its tasks (to and from it, with
-  reports).
+- Left: "What should happen by itself? Ask Claude…" — anything typed there goes to the project's "Agents setup"
+  session (one, reused when free; a helper), where Claude asks, plans, builds, tests and shows it. Below:
+  - Now (with "N need you" and "N working"), Inbox (count of new items);
+  - TEAM · project, with the line "Your chats in this project. Any can hand another a task.": each session with a dot
+    (pulsing clay working, pulsing amber needs you, grey free, red error), its title, a "manager" badge, and in words
+    what it does ("working 3m · Editing src/login.ts (2/5)", "needs you", "free"); clicking one opens its page and
+    switches the chat on the right to it. Helper sessions (setup, reviews) are grouped under "Helpers (n)";
+  - AUTOMATIONS with "Pause all" / "Resume all": each with a dot (pulsing while a run goes, a spinner while checking,
+    green on, grey off) and in words its state ("Checking now…", the step it is on, "Done 3 min ago · next in 4 min",
+    "Check failed: …", "Off", "Paused"); New automation.
+- Now (the start page): a row of numbers (working now, need you, to review, done today, failed today, Claude cost),
+  "Needs you" (each waiting session with the question itself — "May it use Bash: npm test?", the plan, the question
+  card's question — answered right there: Allow / Deny / Approve, or Open; each Ask me step with Go on / Stop), "Now"
+  (each running run with its step line; each working session with its task, current action, time and cost), "To
+  review" (the newest Inbox items, one line each). With nothing set up: ideas to click.
+- An automation's page: its name, an On/Off switch, Run now, Test (a test run), "Edit with Claude", "Delete…" (asks
+  first); the user's words; its health ("Checked 3 min ago · 2 found, 0 new · next in 2 min · its Claude calls cost
+  $0.04", or the last check's error); the Flow (When, then each step, connected, lit by the selected run); Runs (newest
+  first, test runs marked); This run (the item, the log, the report, Open its session, Stop this run).
+- New automation: a box for the words and "Ask Claude to set it up" (⌘↩); templates fill the box.
+- A session's page: its state in words, model, effort, cost, worktree, Make manager, Stop (while working), what it is
+  doing now, and its tasks (to and from it: "▸ What was asked", the report).
+- Quitting while automations are on offers "Keep running in the background" (Tern hides; automations keep going).
+- The chat's own "/agents" screen (Claude Code's sub-agents) is titled "Sub-agents"; it is a different thing.
 
 ## Limits
 

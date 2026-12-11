@@ -76,7 +76,7 @@ impl Workspace {
             // the Inbox: what it did, the files it changed, and the checks Tern runs itself
             let files: Vec<String> = self.chat.team_touched.get(sid).cloned().unwrap_or_default();
             let item = InboxItem { id: format!("i{}", store::uid()), kind: "task".into(), title: format!("{} · {}", s.title, t.title), summary: report.chars().take(4000).collect(), sid: Some(sid.to_string()), task: Some(t.id.clone()),
-                automation: None, files, checks: vec![], state: "new".into(), created: team::now(), failed };
+                automation: None, files, checks: vec![], state: "new".into(), created: team::now(), failed, asked: t.brief.clone() };
             let iid = item.id.clone();
             if t.run.is_none() { self.inbox_add(&p.id, item, cx); self.inbox_run_checks(&p.id, &iid, cx); }
             if !self.window_active { crate::core::files::notify(&format!("{} finished", s.title), &t.title); }
@@ -147,5 +147,14 @@ impl Workspace {
         self.answer_card(sid, plan_id, Some("allowAlways"), None, None, cx);
         if let Some(pid) = self.proj_of(sid).map(|p| p.id.clone()) { if let Some(p) = self.project_by_id_mut(&pid) { for x in p.sessions.iter_mut() { if x.id == sid { x.role = Some("manager".into()); } else if x.role.as_deref() == Some("manager") { x.role = None; } } } }
         self.send("Run this plan as the team's manager instead of doing all of it yourself: split it into independent tasks (each owning its own files), see the team with tern_sessions, add workers with tern_new_session where needed (a strong model for hard parts, a fast one for routine ones, their own worktrees for code), hand each a clear brief with tern_send, then wait for their reports, check them (the Inbox shows the checks Tern ran), and tell me when it is done.".into(), Some(sid.to_string()), vec![], cx);
+    }
+
+    /// A worker in plan mode stopped at its plan: the session that handed it the task gets the plan to approve.
+    pub fn team_plan(&mut self, sid: &str, plan: &str, cx: &mut Context<Self>) {
+        let Some(p) = self.proj_of(sid).cloned() else { return };
+        let Some(t) = p.team.iter().find(|t| t.to == sid && t.status == "working" && !t.from.is_empty()).cloned() else { return };
+        if self.sess(&t.from).is_none() { return }
+        let worker = self.sess(sid).map(|s| s.title.clone()).unwrap_or_default();
+        self.send(format!("📋 Plan from {worker} for task {} ({}):\n\n{}\n\n— Approve it with tern_approve_plan {{\"session\": \"{worker}\"}}, or send it back with feedback (approve false).", t.id, t.title, plan.chars().take(8000).collect::<String>()), Some(t.from.clone()), vec![], cx);
     }
 }
