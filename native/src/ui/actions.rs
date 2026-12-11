@@ -81,6 +81,8 @@ impl Workspace {
             "PreviousTab" | "NextTab" => if let Some(p) = p { if p.tabs.len() > 1 { let i = p.tabs.iter().position(|t| Some(&t.path) == p.active.as_ref()).unwrap_or(0) as isize; let n = p.tabs.len() as isize; let j = ((i + if id == "NextTab" { 1 } else { -1 }) % n + n) % n; let f = p.tabs[j as usize].path.clone(); self.open_file(&f, window, cx); } },
             "Back" | "Forward" => self.nav_back(if id == "Back" { -1 } else { 1 }, window, cx),
             "ActivateProjectToolWindow" => { self.saved.show_tree = !self.saved.show_tree; self.persist(); }
+            "Tern.Agents" => { if self.center == crate::ui::shell::Center::Agents { self.center = crate::ui::shell::Center::Editor; } else { self.open_agents(cx); } }
+            "Tern.Inbox" => { self.agents.page = crate::ui::agents::Page::Inbox(None); self.open_agents(cx); }
             "ActivateTerminalToolWindow" => { if self.proj_terms().next().is_none() { self.open_term(cx); } else { self.show_term = !self.show_term; } }
             "Tern.ToggleClaude" => {
                 let sid = p.as_ref().and_then(|p| p.active_session.clone());

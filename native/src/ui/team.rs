@@ -97,14 +97,19 @@ impl Workspace {
         if p.checks.is_empty() || crate::core::remote::is_remote(&p.root) { return }
         let dir = p.inbox.iter().find(|i| i.id == iid).and_then(|i| i.sid.clone()).and_then(|sid| self.sess(&sid).and_then(|s| s.wt.as_ref().map(|w| w.path.clone()))).unwrap_or(p.root.clone());
         let (pid, iid, cmds) = (pid.to_string(), iid.to_string(), p.checks.clone());
+        self.agents.checks_running.insert(iid.clone()); cx.notify();
         cx.spawn(async move |w, cx| {
             let res = cx.background_executor().spawn(async move {
+                // one folder runs its checks one set at a time (two `cargo test` in one folder collide)
+                let lock = { static Q: std::sync::Mutex<Option<std::collections::HashMap<String, std::sync::Arc<std::sync::Mutex<()>>>>> = std::sync::Mutex::new(None);
+                    let mut q = Q.lock().unwrap_or_else(|e| e.into_inner()); q.get_or_insert_with(Default::default).entry(dir.clone()).or_default().clone() };
+                let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
                 cmds.into_iter().map(|c| {
                     let out = std::process::Command::new("/bin/zsh").args(["-lc", &c]).current_dir(&dir).env("PATH", crate::backend::extras::full_path()).output();
                     match out { Ok(o) => { let all = format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)); let l: Vec<&str> = all.lines().collect(); (c, o.status.success(), l[l.len().saturating_sub(30)..].join("\n")) } Err(e) => (c, false, e.to_string()) }
                 }).collect::<Vec<_>>()
             }).await;
-            let _ = w.update(cx, |w, cx| { if let Some(i) = w.project_by_id_mut(&pid).and_then(|p| p.inbox.iter_mut().find(|i| i.id == iid)) { i.checks = res; } w.persist(); cx.notify(); });
+            let _ = w.update(cx, |w, cx| { w.agents.checks_running.remove(&iid); if let Some(i) = w.project_by_id_mut(&pid).and_then(|p| p.inbox.iter_mut().find(|i| i.id == iid)) { i.checks = res; } w.persist(); cx.notify(); });
         }).detach();
     }
 

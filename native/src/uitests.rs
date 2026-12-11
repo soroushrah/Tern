@@ -2415,7 +2415,14 @@ fn a_manager_hands_out_tasks_and_reports_come_back(cx: &mut TestAppContext) {
     click(cx, h, "rail-agents");
     assert!(drawn("ag-overview") && drawn("ag-s-0") && drawn("ag-s-1") && drawn("ag-inbox"), "the Agents list");
     click(cx, h, "ag-inbox");
+    assert!(!drawn("ag-ok") && !drawn("ag-merge"), "the Inbox is a list: nothing opens by itself");
+    let first = cx.read(|cx| ws.read(cx).project().unwrap().inbox.iter().find(|i| i.title.contains("Fix login")).unwrap().id.clone());
+    click(cx, h, &format!("ag-ih-{first}"));
     assert!(drawn("ag-ok") || drawn("ag-merge"), "the Inbox item opens with its actions");
+    assert!(drawn("ag-commit") || drawn("ag-merge") || cx.read(|cx| ws.read(cx).project().unwrap().inbox.iter().find(|i| i.id == first).unwrap().files.is_empty()), "Approve and commit for changed files");
+    click(cx, h, &format!("ag-ih-{first}"));
+    clear_probes(); frame(cx, h);
+    assert!(!drawn("ag-ok") && !drawn("ag-merge"), "clicking it again closes it: {:?}", cx.read(|cx| ws.read(cx).agents.page.clone()));
     click(cx, h, "ag-s-1");
     assert!(drawn("ag-role"), "a session's page");
     assert_eq!(cx.read(|cx| ws.read(cx).project().unwrap().active_session.clone()).as_deref(), Some("s-w1"), "picking a team member shows its chat");
@@ -2504,6 +2511,14 @@ fn claude_sets_up_agents_from_the_chat(cx: &mut TestAppContext) {
     assert!(saved.contains("Made automation ClickUp to Claude") && saved.contains("It is on"), "{saved}");
     let a = cx.read(|cx| ws.read(cx).saved.automations.iter().find(|a| a.name == "ClickUp to Claude").cloned().unwrap());
     assert_eq!(a.project.as_deref(), Some(root.as_str()), "works in this project");
+    // a change gives only what changes: the rest (on, its steps) stays
+    assert!(ask(cx, "tern_automation", json!({"op": "save", "automation": {"id": a.id, "trigger": {"kind": "watch", "prompt": "With ClickUp: tasks assigned to me", "every_min": 10}}})).is_ok());
+    let b = cx.read(|cx| ws.read(cx).saved.automations.iter().find(|x| x.id == a.id).cloned().unwrap());
+    assert!(b.enabled && b.steps.len() == 3 && matches!(b.trigger, crate::core::automation::Trigger::Watch { every_min: 10, .. }), "a partial change keeps it on and keeps its steps");
+    assert_eq!(cx.read(|cx| ws.read(cx).saved.automations.len()), 1, "changed, not added");
+    assert!(ask(cx, "tern_automation", json!({"op": "pause_all"})).is_ok() && cx.read(|cx| ws.read(cx).saved.automations_paused));
+    assert!(ask(cx, "tern_automation", json!({"op": "resume_all"})).is_ok() && !cx.read(|cx| ws.read(cx).saved.automations_paused));
+    assert!(ask(cx, "tern_automation", json!({"op": "answer", "id": a.id, "go": true})).is_err(), "nothing waits at an Ask me step");
     assert!(ask(cx, "tern_automation", json!({"op": "disable", "id": "ClickUp to Claude"})).is_ok());
     assert!(!cx.read(|cx| ws.read(cx).saved.automations[0].enabled));
     assert!(ask(cx, "tern_automation", json!({"op": "save", "automation": {"name": "bad", "trigger": {"kind": "nope"}}})).is_err(), "checked before saved");
@@ -2519,6 +2534,14 @@ fn claude_sets_up_agents_from_the_chat(cx: &mut TestAppContext) {
     assert!(ask(cx, "tern_session_close", json!({"session": "Opus worker"})).unwrap().contains("Closed"));
     assert!(cx.read(|cx| ws.read(cx).project().unwrap().sessions.iter().all(|s| s.title != "Opus worker")));
     assert!(ask(cx, "tern_session_close", json!({"session": "Manager"})).is_err(), "not itself");
+    // a worker closed with a task from the manager: the manager hears it, the task is not left "working"
+    let t3 = cx.update(|cx| ws.update(cx, |w, cx| { let pid = w.project().unwrap().id.clone(); w.team_send(&pid, Some("s-mgr"), "s-w1", "Rename the module", "Rename x to y", None, cx) })).unwrap();
+    cx.update(|cx| ws.update(cx, |w, cx| w.close_session("s-w1", cx)));
+    let p = cx.read(|cx| ws.read(cx).project().unwrap().clone());
+    assert_eq!(p.team.iter().find(|t| t.id == t3.id).unwrap().status, "cancelled");
+    let mgr: Vec<String> = cx.read(|cx| ws.read(cx).sess("s-mgr").unwrap().convo.msgs.iter().filter_map(|m| if let crate::core::claude::Msg::User { text, .. } = m { Some(text.clone()) } else { None }).collect());
+    let queued: Vec<String> = cx.read(|cx| { let s = ws.read(cx).sess("s-mgr").unwrap(); s.queue.iter().cloned().chain(s.convo.queued.iter().map(|q| q.text.clone())).collect() });
+    assert!(mgr.iter().chain(queued.iter()).any(|t| t.contains("cancelled") && t.contains("Rename the module")), "the manager hears it: {mgr:?} {queued:?}");
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -2571,6 +2594,20 @@ fn automations_test_runs_first_checks_and_ask_me(cx: &mut TestAppContext) {
     assert_eq!(a3.runs[0].item.title, "new one");
     assert_eq!(a3.last_found, Some((2, 1)));
     assert!((a3.cost - 0.02).abs() < 1e-9, "its checks are costed");
+    // 7 new items: 5 runs now, the other 2 at the next check (none lost)
+    let seven: Vec<serde_json::Value> = (0..7).map(|k| json!({"id": format!("n{k}"), "title": format!("item {k}")})).collect();
+    let text = serde_json::to_string(&seven).unwrap();
+    cx.update(|cx| ws.update(cx, |w, cx| w.on_auto(&["watch", "au3"], Ok(json!({"text": text.clone(), "cost": 0.0})), cx)));
+    assert_eq!(cx.read(|cx| ws.read(cx).saved.automations.iter().find(|a| a.id == "au3").unwrap().runs.len()), 6);
+    cx.update(|cx| ws.update(cx, |w, cx| w.on_auto(&["watch", "au3"], Ok(json!({"text": text.clone(), "cost": 0.0})), cx)));
+    let titles: Vec<String> = cx.read(|cx| ws.read(cx).saved.automations.iter().find(|a| a.id == "au3").unwrap().runs.iter().map(|r| r.item.title.clone()).collect());
+    assert_eq!(titles.len(), 8, "the 2 left start at the next check: {titles:?}");
+    for k in 0..7 { assert!(titles.contains(&format!("item {k}")), "item {k} ran"); }
+    // a Go on for a run that is not waiting at Ask me any more does nothing
+    let before = cx.read(|cx| ws.read(cx).saved.automations.iter().find(|a| a.id == "au2").unwrap().runs.iter().find(|r| r.id == rid).cloned().unwrap());
+    cx.update(|cx| ws.update(cx, |w, cx| w.auto_answer("au2", &rid, true, cx)));
+    let after = cx.read(|cx| ws.read(cx).saved.automations.iter().find(|a| a.id == "au2").unwrap().runs.iter().find(|r| r.id == rid).cloned().unwrap());
+    assert_eq!((after.status.clone(), after.log.len()), (before.status.clone(), before.log.len()), "a finished run is not started again");
     unsafe { std::env::remove_var("TERN_AUTOMATION_FAKE"); }
     let _ = std::fs::remove_dir_all(&root);
 }
