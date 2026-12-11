@@ -74,3 +74,25 @@ fn defaults_follow_the_environment() {
     assert_eq!(c.engine, Engine::Mariadb); assert_eq!(c.port(), 33099);
     assert!(!c.allow.read && c.allow.schema, "Claude sees the schema; data reading is opt-in");
 }
+
+/// Two consoles on one connection are two sessions: a change waiting in one is not seen by the other, and rolling it
+/// back touches only its own (like DBeaver's editor per connection).
+#[test]
+#[ignore]
+fn db_two_consoles_have_their_own_sessions() {
+    if std::env::var("TERN_DB_TEST").is_err() { return }
+    rt().block_on(async {
+        let mut a = conn("consoles-test", Env::Staging); a.session = Some("consoles-test#a".into());
+        let mut b = conn("consoles-test", Env::Staging); b.session = Some("consoles-test#b".into());
+        let oa = super::service::connect(a.clone(), "tern-test-pw".into()).await.unwrap();
+        let ob = super::service::connect(b.clone(), "tern-test-pw".into()).await.unwrap();
+        assert_ne!(oa.conn_id, ob.conn_id, "two server sessions");
+        super::service::run(&oa, "", "UPDATE customers SET banned = 1 WHERE id = 11", 5).await.unwrap();
+        assert_eq!(oa.tx.lock().unwrap().1, 1, "waits in console a");
+        assert_eq!(ob.tx.lock().unwrap().1, 0, "console b has nothing waiting");
+        let seen = super::service::run(&ob, "", "SELECT banned FROM customers WHERE id = 11", 5).await.unwrap();
+        assert_eq!(seen.rows[0][0].as_deref(), Some("0"), "b does not see a's change before Commit");
+        super::service::commit(&oa, false).await.unwrap();
+        super::service::disconnect(&a.key()).await; super::service::disconnect(&b.key()).await;
+    });
+}

@@ -22,8 +22,19 @@ impl Env {
 
 /// What Claude may do with this connection: each is its own switch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Allow { pub schema: bool, pub read: bool, pub write: bool, pub ddl: bool }
-impl Default for Allow { fn default() -> Self { Allow { schema: true, read: false, write: false, ddl: false } } }
+pub struct Allow { pub schema: bool, pub read: bool, pub write: bool, pub ddl: bool,
+    /// changes run without asking (Tern answers Claude Code's question itself); on staging and prod they still wait for Commit
+    #[serde(default, rename = "writeAuto")] pub write_auto: bool,
+    #[serde(default, rename = "ddlAuto")] pub ddl_auto: bool }
+impl Default for Allow { fn default() -> Self { Allow { schema: true, read: false, write: false, ddl: false, write_auto: false, ddl_auto: false } } }
+impl Allow {
+    /// Claude's change `sql` runs without asking: allowed, and set to Auto for its kind (one data or schema change).
+    pub fn auto_for(&self, sql: &str) -> bool {
+        let st = super::safety::split(sql);
+        let [one] = st.as_slice() else { return false };
+        match one.kind { super::safety::Kind::Write => self.write && self.write_auto, super::safety::Kind::Schema => self.ddl && self.ddl_auto, _ => false }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DbConn {
@@ -46,8 +57,12 @@ pub struct DbConn {
     #[serde(default)] pub global: bool,
     /// tables and columns Claude does not see (a column as "table.column")
     #[serde(default)] pub hidden: Vec<String>,
+    /// a console's own database session (not saved): its key in the open sessions; the password stays the connection's
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub session: Option<String>,
 }
 impl DbConn {
+    /// The open session this configuration uses: a console's own, or the connection's.
+    pub fn key(&self) -> String { self.session.clone().unwrap_or_else(|| self.id.clone()) }
     pub fn port(&self) -> u16 { if self.port == 0 { self.engine.default_port() } else { self.port } }
     pub fn auto_commit(&self) -> bool { self.auto_commit.unwrap_or(self.env.auto_commit()) }
     /// Claude's writes here run in a transaction you commit (always on staging and prod).

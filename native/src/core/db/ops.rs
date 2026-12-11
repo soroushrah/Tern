@@ -36,8 +36,8 @@ fn tx_of(o: &service::Open) -> Value { let (open, pending) = *o.tx.lock().unwrap
 /// Run a request here.
 pub async fn exec(cfg: DbConn, op: DbOp) -> Result<Value, String> {
     if let DbOp::SetPassword { password } = &op { super::keychain::set(&cfg.id, password)?; return Ok(json!(true)) }
-    if let DbOp::Disconnect = op { service::disconnect(&cfg.id).await; return Ok(json!(true)) }
-    let o = match service::get(&cfg.id) {
+    if let DbOp::Disconnect = op { service::disconnect(&cfg.key()).await; return Ok(json!(true)) }
+    let o = match service::get(&cfg.key()) {
         Some(o) => o,
         None => { let pass = super::keychain::get(&cfg.id).unwrap_or_default(); service::connect(cfg.clone(), pass).await? }
     };

@@ -88,7 +88,8 @@ fn main() {
         let task = gpui_kit::open_window(opts, cx, move |window, cx| {
             // the red close button hides Tern instead of ending its window: the Dock icon brings it back as it was,
             // with Claude still working (⌘Q quits)
-            window.on_window_should_close(cx, |_, cx| { cx.hide(); false });
+            // the red X quits Tern after asking (also in full screen); the window stays until you answer
+            window.on_window_should_close(cx, |_, cx| { ui::shell::with_ws(cx, |w, _, cx| w.ask_quit(cx)); false });
             let ws = cx.new(|cx| ui::shell::Workspace::new(open, window, cx));
             cx.new(|cx| gpui_component::Root::new(ws, window, cx))
         });

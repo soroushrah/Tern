@@ -60,7 +60,7 @@ pub fn from_web() -> Option<Saved> {
         let expanded = r["expanded"].as_array().map(|a| a.iter().filter_map(|t| t.as_str()).map(|t| (t.to_string(), true)).collect()).unwrap_or_default();
         let sessions: Vec<Session> = p["sessions"].as_array().map(|a| a.iter().filter_map(session_from).collect()).unwrap_or_default();
         let s = |k: &str| p[k].as_str().map(String::from);
-        projects.push(Project { dbs: vec![], id: s("id").unwrap_or_else(super::store::uid), name: s("name").unwrap_or_default(), root: s("root").unwrap_or_default(), color: s("color").unwrap_or("#7aa2ff".into()),
+        projects.push(Project { dbs: vec![], db_consoles: vec![], id: s("id").unwrap_or_else(super::store::uid), name: s("name").unwrap_or_default(), root: s("root").unwrap_or_default(), color: s("color").unwrap_or("#7aa2ff".into()),
             tabs, active: r["active"].as_str().map(String::from), expanded, sessions, active_session: s("activeSession"), terms: vec![], active_term: None,
             split: s("split").unwrap_or("1".into()), panes: p["panes"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default(),
             last_active: 0, git: Default::default(), branch: None, touched: vec![], sel_dir: None, java_home: None, android_home: None, web_build: None });
@@ -74,7 +74,7 @@ pub fn from_web() -> Option<Saved> {
     let mut layout = Layout::default(); let mut show_tree = true; let mut show_claude = true;
     if let Some(Ok(l)) = m.get("tern.layout.v1").map(|t| serde_json::from_str::<Value>(t)) {
         let f = |k: &str, d: f32| l[k].as_f64().map(|x| x as f32).unwrap_or(d);
-        layout = Layout { tree: f("tree", 264.), claude: f("claude", 392.), term: f("term", 240.), claude_dock: l["claudeDock"].as_str().unwrap_or("side").into(), claude_h: f("claudeH", 320.), claude_max: l["claudeMax"].as_bool().unwrap_or(false), claude_open: l["claudeOpen"].as_bool().unwrap_or(false) };
+        layout = Layout { db: 280., tree: f("tree", 264.), claude: f("claude", 392.), term: f("term", 240.), claude_dock: l["claudeDock"].as_str().unwrap_or("side").into(), claude_h: f("claudeH", 320.), claude_max: l["claudeMax"].as_bool().unwrap_or(false), claude_open: l["claudeOpen"].as_bool().unwrap_or(false) };
         show_tree = l["treeOpen"].as_bool().unwrap_or(true); show_claude = l["claudeOpen"].as_bool().unwrap_or(true);
     }
     let _ = show_claude;

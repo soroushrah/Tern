@@ -757,6 +757,14 @@ impl Workspace {
         let wt = self.sess(id).is_some_and(|s| s.wt.is_some());
         let focused = cx.windows().iter().any(|_| self.window_active);
         let mut after: Option<bool> = None;
+        // Claude's database change on a connection set to Auto: Tern answers the question itself (no card to click)
+        let db_auto = match &ev { Ev::Perm { request_id, tool, input, .. } if tool == "mcp__tern-db__db_execute" => {
+            let key = input["connection"].as_str().unwrap_or("");
+            let mut conns: Vec<crate::core::db::config::DbConn> = self.proj_of(id).map(|p| p.dbs.clone()).unwrap_or_default();
+            conns.extend(self.saved.settings.dbs_global.iter().cloned());
+            let c = conns.iter().find(|c| c.id == key).or_else(|| conns.iter().find(|c| c.name.eq_ignore_ascii_case(key))).or_else(|| (conns.len() == 1).then(|| &conns[0]));
+            c.filter(|c| c.allow.auto_for(input["sql"].as_str().unwrap_or(""))).map(|_| request_id.clone()) }
+            _ => None };
         match &ev {
             Ev::Blocks { touched, .. } if !touched.is_empty() && !wt => {
                 if let Some(p) = self.proj_of(id).map(|p| p.id.clone()) { if let Some(pm) = self.saved.projects.iter_mut().find(|x| x.id == p) { for t in touched { if !pm.touched.contains(t) { pm.touched.push(t.clone()); } } } }
@@ -769,6 +777,7 @@ impl Workspace {
                 "terminal" => { let t = text.clone(); if let Some(s) = self.sess_mut(id) { if s.cli_term.is_none() { s.cli_term = Some("auto".into()); } s.cli_why = t.clone(); } if !focused { files::notify("Claude needs you in the CLI", &format!("{name}: {}", t.unwrap_or("a dialog is open".into()))); } }
                 _ => {}
             },
+            Ev::Perm { .. } if db_auto.is_some() => {}
             Ev::Perm { tool, .. } if !focused => files::notify("Claude needs your answer", &format!("{name}: {}", match tool.as_str() { "AskUserQuestion" => "a question".to_string(), "ExitPlanMode" => "a plan to approve".to_string(), t => format!("permission for {t}") })),
             Ev::Result { error, .. } => after = Some(*error),
             // Claude Code's own word that a push went out, or a pull / merge request was opened (the surest sign)
@@ -787,6 +796,7 @@ impl Workspace {
             _ => {}
         }
         if let Some(s) = self.sess_mut(id) { session::reduce(&mut s.convo, ev, claude::now_ms()); }
+        if let Some(rid) = db_auto { self.answer_card(id, &rid, Some("allow"), Some("auto (database setting)".into()), None, cx); }
         if let Some(failed) = after { self.on_turn_end(id, failed, cx); }
     }
     /// A turn finished: checkpoint, unread dot, refresh files, notify, send the next queued message, suggestion.

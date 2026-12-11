@@ -248,6 +248,10 @@ pub fn msg_row(t: &Theme, m: &Msg, c: &RowCtx, cx: &mut App) -> Option<AnyElemen
         }
         Msg::Tool(tool) => { if c.hide_raw_tool { return None } return tool_card(t, tool, c, &format!("{}", c.idx), cx) }
         Msg::Perm { id, tool, input, suggestions, state, note } => {
+            // a database change on a connection set to Auto: Tern said yes by itself; one quiet line, nothing to click
+            if note.as_deref() == Some("auto (database setting)") {
+                return Some(div().flex().items_center().gap(px(6.)).px(px(4.)).py(px(2.)).text_size(px(12.5)).text_color(t.fa).child(icon("database", 12., t.fa)).child("Allowed without asking: this connection is set to Auto for changes").into_any_element())
+            }
             let pending = *state == PermState::Pending;
             let pv = if tool == "Bash" { input["command"].as_str().unwrap_or("").to_string() } else { input.get("file_path").or(input.get("path")).or(input.get("url")).or(input.get("pattern")).and_then(|v| v.as_str()).map(String::from).unwrap_or_else(|| pretty(input).chars().take(400).collect()) };
             let ans = |d: &'static str| { let (sid, id) = (c.sid.clone(), id.clone()); act(&c.ws, move |w, _, cx| w.answer_card(&sid, &id, Some(d), None, None, cx)) };

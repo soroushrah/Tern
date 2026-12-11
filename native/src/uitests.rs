@@ -1838,7 +1838,7 @@ fn risky_statements_are_asked_about_first(cx: &mut TestAppContext) {
     assert_eq!(run(cx, "dbp", "UPDATE orders SET qty = 2 WHERE id = 4").as_deref(), Some("A production database"));
     assert!(run(cx, "dbp", "ALTER TABLE orders ADD x INT").unwrap().contains("saved at once"), "a schema change commits at once: said first");
     // quitting with changes not committed is asked about
-    cx.update_window(h, |_, _, cx| ws.update(cx, |w, cx| { w.db.confirm = None; w.db.tx.insert("dbp".into(), (true, 2)); w.quit_or_ask(cx); })).unwrap();
+    cx.update_window(h, |_, _, cx| ws.update(cx, |w, cx| { w.db.confirm = None; let k = w.db_shown().map(|t| w.db_tab_key(&t)).unwrap(); assert!(k.starts_with("dbp#"), "a console has its own session: {k}"); w.db.tx.insert(k, (true, 2)); w.quit_or_ask(cx); })).unwrap();
     frame(cx, h);
     assert_eq!(cx.read(|cx| ws.read(cx).db.confirm.as_ref().map(|c| (c.title.clone(), c.act.clone()))), Some(("2 changes not committed".to_string(), crate::ui::db::Act::Quit)));
     assert!(crate::ui::kit::PROBES.with(|p| p.borrow().contains_key("db-commit")), "the Commit / Roll back bar shows");
@@ -1869,4 +1869,98 @@ fn n0s_servers_can_be_turned_off(cx: &mut TestAppContext) {
     assert!(!cx.read(|cx| ws.read(cx).saved.settings.remote_servers), "off: same network only");
     click(cx, h, "rm-n0-on");
     assert!(cx.read(|cx| ws.read(cx).saved.settings.remote_servers));
+}
+
+#[gpui_kit::test]
+fn claudes_database_changes_run_without_asking_when_set_to_auto(cx: &mut TestAppContext) {
+    let mut auto = db_conn("dba", "local"); auto["allow"] = json!({"schema": true, "read": true, "write": true, "ddl": true, "writeAuto": true, "ddlAuto": false});
+    let mut st = db_state(json!([auto]));
+    st["projects"][0]["sessions"][0]["msgs"] = json!([{"kind":"user","text":"go"}]);
+    let (h, ws) = open(cx, st);
+    let perm = |rid: &str, sql: &str| crate::core::claude::Ev::Perm { request_id: rid.into(), tool: "mcp__tern-db__db_execute".into(), input: json!({"connection": "dba", "sql": sql}), tool_use_id: None, suggestions: vec![] };
+    let send = |cx: &mut TestAppContext, e: crate::core::claude::Ev| { cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.apply_ev("s", e, window, cx))).unwrap(); frame(cx, h); };
+    // a data change: Auto, answered by Tern
+    send(cx, perm("r1", "UPDATE orders SET qty = 2 WHERE id = 4"));
+    let r = sent(cx, &ws).into_iter().find(|v| v["type"] == "control_response" && v["response"]["request_id"] == "r1").expect("answered by itself");
+    assert_eq!(r["response"]["response"]["behavior"], "allow");
+    // a schema change: Ask, the card waits for you
+    send(cx, perm("r2", "ALTER TABLE orders ADD x INT"));
+    assert!(!sent(cx, &ws).iter().any(|v| v["response"]["request_id"] == "r2"), "asked, not answered");
+    assert!(cx.read(|cx| ws.read(cx).sess("s").unwrap().convo.msgs.iter().any(|m| matches!(m, crate::core::claude::Msg::Perm { id, state: crate::core::claude::PermState::Pending, .. } if id == "r2"))));
+}
+
+#[gpui_kit::test]
+fn a_sql_console_is_one_click_away(cx: &mut TestAppContext) {
+    let (h, ws) = open(cx, db_state(json!([db_conn("dbl", "local")])));
+    cx.update(|cx| ws.update(cx, |w, _| w.show_claude = false));
+    click(cx, h, "rail-db");
+    click(cx, h, "db-empty-sql");
+    assert_eq!(cx.read(|cx| ws.read(cx).db.tabs.len()), 1, "the empty view's button (Claude hidden: the middle shows it)");
+    click(cx, h, "db-new-sql");
+    click(cx, h, "db-tab-new");
+    let t = cx.read(|cx| ws.read(cx).db.tabs.iter().map(|t| (t.conn.clone(), matches!(t.kind, crate::ui::db::TabKind::Console { .. }))).collect::<Vec<_>>());
+    assert_eq!(t, vec![("dbl".to_string(), true); 3], "header SQL and + in the tabs bar open consoles");
+}
+
+#[gpui_kit::test]
+fn databases_without_a_tab_give_claude_the_middle(cx: &mut TestAppContext) {
+    let (h, ws) = open(cx, db_state(json!([db_conn("dbl", "local")])));
+    click(cx, h, "rail-db");
+    clear_probes(); frame(cx, h);
+    assert!(drawn("db-add") && drawn("new-session") && !drawn("db-tab-new"), "connections on the left, Claude in the middle, no empty tabs area");
+    click(cx, h, "db-new-sql");
+    clear_probes(); frame(cx, h);
+    assert!(drawn("db-tab-new") && drawn("rail-dbtabs"), "a tab: the middle shows it, and the rail can hide it");
+    click(cx, h, "rail-dbtabs");
+    clear_probes(); frame(cx, h);
+    assert!(!drawn("db-tab-new") && drawn("db-add"), "hidden: Claude has the middle again, the connections stay");
+    // the folder button goes back to the files at once
+    click(cx, h, "rail-project");
+    assert!(cx.read(|cx| { let w = ws.read(cx); w.center == crate::ui::shell::Center::Editor && w.saved.show_tree }));
+}
+
+#[gpui_kit::test]
+fn a_console_chooses_where_it_runs_and_how_it_commits(cx: &mut TestAppContext) {
+    let (h, ws) = open(cx, db_state(json!([db_conn("dba", "local"), db_conn("dbb", "staging")])));
+    cx.update(|cx| ws.update(cx, |w, _| w.show_claude = false));
+    click(cx, h, "rail-db");
+    click(cx, h, "db-new-sql");
+    let tab = cx.read(|cx| ws.read(cx).db_shown().unwrap());
+    assert_eq!(cx.read(|cx| ws.read(cx).db_tab_key(&tab)), format!("dba#{tab}"), "its own session");
+    click(cx, h, "db-pick-conn"); click(cx, h, "dbpick-c-1");
+    let (conn, manual) = cx.read(|cx| { let w = ws.read(cx); (w.db.tabs[0].conn.clone(), !w.db_tab_cfg(&tab).unwrap().auto_commit()) });
+    assert_eq!((conn.as_str(), manual), ("dbb", true), "on staging: manual commit by default");
+    click(cx, h, "db-auto");
+    assert!(cx.read(|cx| ws.read(cx).db_tab_cfg(&tab).unwrap().auto_commit()), "this console: auto commit");
+    // with changes waiting, it can't move before Commit / Roll back
+    cx.update(|cx| ws.update(cx, |w, _| { let k = w.db_tab_key(&tab); w.db.tx.insert(k, (true, 1)); }));
+    click(cx, h, "db-manual");
+    assert!(cx.read(|cx| ws.read(cx).db_tab_cfg(&tab).unwrap().auto_commit()), "refused: commit or roll back first");
+}
+
+#[gpui_kit::test]
+fn consoles_come_back_and_rows_copy_as_csv(cx: &mut TestAppContext) {
+    let mut st = db_state(json!([db_conn("dbl", "local")]));
+    st["projects"][0]["dbConsoles"] = json!([{"conn": "dbl", "db": "shop", "title": "paid", "sql": "SELECT * FROM orders WHERE status = 'paid'", "auto": false}]);
+    let (h, ws) = open(cx, st);
+    click(cx, h, "rail-db");
+    let (title, sql, auto) = cx.read(|cx| { let w = ws.read(cx); let t = &w.db.tabs[0]; (t.title.clone(), t.editor.as_ref().unwrap().read(cx).value().to_string(), t.auto) });
+    assert_eq!((title.as_str(), sql.as_str(), auto), ("paid", "SELECT * FROM orders WHERE status = 'paid'", Some(false)), "the console from last time");
+    // what is typed is kept
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { let ed = w.db.tabs[0].editor.clone().unwrap(); ed.update(cx, |s, cx| s.set_value("SELECT 1", window, cx)); })).unwrap();
+    assert!(cx.update(|cx| ws.update(cx, |w, cx| w.db_sync_saved(cx))));
+    assert_eq!(cx.read(|cx| ws.read(cx).project().unwrap().db_consoles[0].sql.clone()), "SELECT 1");
+    // copy as CSV (quotes where needed)
+    cx.update(|cx| ws.update(cx, |w, cx| { let id = w.db.tabs[0].id.clone(); w.db.tabs[0].rows = Some(Ok(serde_json::from_value(json!({"cols": [{"name": "id", "ty": "long"}, {"name": "note", "ty": "string"}], "rows": [["1", "a, b"], ["2", null]], "affected": 0, "more": false, "ms": 1, "last_id": 0})).unwrap())); w.db_copy(&id, "csv", 0, 0, cx); }));
+    assert_eq!(cx.read_from_clipboard().and_then(|c| c.text()).unwrap_or_default(), "id,note\n1,\"a, b\"\n2,\n");
+}
+
+#[gpui_kit::test]
+fn the_red_x_asks_before_quitting(cx: &mut TestAppContext) {
+    let (h, ws) = open(cx, db_state(json!([db_conn("dbl", "local")])));
+    cx.update(|cx| ws.update(cx, |w, cx| { w.db.tx.insert("dbl".into(), (true, 3)); w.ask_quit(cx); }));
+    clear_probes(); frame(cx, h);
+    assert!(drawn("quit-yes") && drawn("quit-cancel"), "Quit Tern? is asked");
+    click(cx, h, "quit-cancel");
+    assert!(!cx.read(|cx| ws.read(cx).quit_ask), "Cancel keeps Tern open");
 }

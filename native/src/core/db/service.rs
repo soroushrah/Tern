@@ -34,7 +34,7 @@ pub fn is_open(id: &str) -> bool { OPEN.lock().unwrap().as_ref().is_some_and(|m|
 
 /// Connect (through SSH when set), then the databases are listed.
 pub async fn connect(cfg: DbConn, pass: String) -> Result<Arc<Open>, String> {
-    if let Some(o) = OPEN.lock().unwrap().as_ref().and_then(|m| m.get(&cfg.id).cloned()) { return Ok(o) }
+    if let Some(o) = OPEN.lock().unwrap().as_ref().and_then(|m| m.get(&cfg.key()).cloned()) { return Ok(o) }
     let (host, port, tunnel) = match &cfg.ssh {
         Some(s) => { let (h, p, s2) = (cfg.host.clone(), cfg.port(), s.clone()); let t = tokio::task::spawn_blocking(move || super::tunnel::open(&s2, &h, p)).await.map_err(|e| e.to_string())??; ("127.0.0.1".to_string(), t.port, Some(t)) }
         None => (cfg.host.clone(), cfg.port(), None),
@@ -42,7 +42,7 @@ pub async fn connect(cfg: DbConn, pass: String) -> Result<Arc<Open>, String> {
     let db = Db::connect(&host, port, &cfg.user, &pass, &cfg.database).await?;
     let conn_id = db.id;
     let o = Arc::new(Open { db: AMutex::new(db), conn_id, tunnel: Mutex::new(tunnel), cfg: cfg.clone(), host, port, pass, tx: Mutex::new((false, 0)) });
-    OPEN.lock().unwrap().get_or_insert_with(HashMap::new).insert(cfg.id.clone(), o.clone());
+    OPEN.lock().unwrap().get_or_insert_with(HashMap::new).insert(cfg.key(), o.clone());
     Ok(o)
 }
 pub fn get(id: &str) -> Option<Arc<Open>> { OPEN.lock().unwrap().as_ref().and_then(|m| m.get(id).cloned()) }
