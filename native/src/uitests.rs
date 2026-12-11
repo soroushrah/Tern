@@ -2448,7 +2448,7 @@ fn a_manager_hands_out_tasks_and_reports_come_back(cx: &mut TestAppContext) {
     finish_turn(cx, h, &ws, "s-w1", "Empty passwords are refused now.");
     let p = cx.read(|cx| ws.read(cx).project().unwrap().clone());
     assert_eq!(p.inbox.iter().find(|i| i.id == iid).unwrap().state, "sent back");
-    assert!(p.inbox.iter().any(|i| i.title.contains("Changes:") && i.summary.contains("Empty passwords")), "the new report is in the Inbox");
+    assert!(p.inbox.iter().any(|i| i.title.contains("Fix login") && i.summary.contains("Empty passwords") && i.state == "new"), "the new report is in the Inbox, as the same work going on");
     assert!(user_msgs(cx, "s-mgr").iter().any(|t| t.contains("Empty passwords")), "and back at the manager");
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -2723,11 +2723,12 @@ fn runs_stay_stopped_and_reports_always_land(cx: &mut TestAppContext) {
     assert!(ask(cx, "tern_automation", json!({"op": "enable", "id": "au8"})).is_ok());
     cx.update(|cx| ws.update(cx, |w, cx| w.auto_tick(cx)));
     assert!(cx.read(|cx| ws.read(cx).saved.automations.iter().find(|a| a.id == "au8").unwrap().runs.is_empty()), "turned on after its time: waits for tomorrow");
-    assert!(ask(cx, "tern_automation", json!({"op": "save", "automation": {"name": "Bad files", "trigger": {"kind": "files", "pattern": "src/{a,b"}, "steps": []}})).is_err(), "an unreadable pattern is refused");
+    assert!(ask(cx, "tern_automation", json!({"op": "save", "automation": {"name": "Bad files", "trigger": {"kind": "files", "pattern": "src/{a,b"}, "steps": [{"kind": "notify", "text": "x"}]}})).is_err(), "an unreadable pattern is refused");
     // fix until the checks pass: a failing check sends the work back once
     assert!(ask(cx, "tern_project_checks", json!({"checks": ["false"], "fix_tries": 2})).unwrap().contains("up to 2"));
     let pid = cx.read(|cx| ws.read(cx).project().unwrap().id.clone());
     let t = cx.update(|cx| ws.update(cx, |w, cx| w.team_send(&pid, Some("s-mgr"), "s-w1", "Make it pass", "Do it", None, cx))).unwrap();
+    cx.update(|cx| ws.update(cx, |w, _| { w.chat.team_touched.insert("s-w1".into(), vec![format!("{root}/a.txt")]); }));
     finish_turn(cx, h, &ws, "s-w1", "Done, I think.");
     wait_for(cx, h, "the fix task", |cx| cx.read(|cx| ws.read(cx).project().unwrap().team.iter().any(|x| x.title.starts_with("Fix the checks (1/2)"))));
     let p = cx.read(|cx| ws.read(cx).project().unwrap().clone());
@@ -2737,10 +2738,49 @@ fn runs_stay_stopped_and_reports_always_land(cx: &mut TestAppContext) {
     // the fix round changes nothing (the worker explains a conflict): no second try, it waits in the Inbox
     cx.update(|cx| ws.update(cx, |w, _| { w.chat.team_touched.remove("s-w1"); }));
     finish_turn(cx, h, &ws, "s-w1", "The check and the task disagree; I changed nothing.");
-    wait_for(cx, h, "the checks on the fix round", |cx| cx.read(|cx| ws.read(cx).project().unwrap().inbox.iter().any(|i| i.title.contains("Fix the checks (1/2)") && !i.checks.is_empty())));
+    let fix_id = fix.id.clone();
+    wait_for(cx, h, "the checks on the fix round", |cx| cx.read(|cx| ws.read(cx).project().unwrap().inbox.iter().any(|i| i.task.as_deref() == Some(fix_id.as_str()) && !i.checks.is_empty())));
     let p = cx.read(|cx| ws.read(cx).project().unwrap().clone());
     assert!(!p.team.iter().any(|x| x.title.starts_with("Fix the checks (2/2)")), "no second try when the first changed nothing");
-    assert_eq!(p.inbox.iter().find(|i| i.title.contains("Fix the checks (1/2)")).unwrap().state, "new", "it waits for the user");
+    let it = p.inbox.iter().find(|i| i.task.as_deref() == Some(fix_id.as_str())).unwrap();
+    assert_eq!(it.state, "new", "it waits for the user");
+    assert!(it.title.contains("Make it pass") && it.files.iter().any(|f| f.ends_with("/a.txt")), "the same work goes on: {} {:?}", it.title, it.files);
     unsafe { std::env::remove_var("TERN_AUTOMATION_FAKE"); }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Round 5: the report reaches the manager after Tern's checks, with their result; work that changed nothing is not
+/// checked (its report goes at once, never sent back); a follow-up carries on the first item (title, files).
+#[gpui_kit::test]
+fn reports_come_checked_and_follow_ups_carry_on(cx: &mut TestAppContext) {
+    let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (st, root) = agents_state("verify");
+    let (h, ws) = open(cx, st);
+    frame(cx, h);
+    let pid = cx.read(|cx| ws.read(cx).project().unwrap().id.clone());
+    let mgr_msgs = |cx: &mut TestAppContext| -> Vec<String> { cx.read(|cx| { let s = ws.read(cx).sess("s-mgr").unwrap(); s.convo.msgs.iter().filter_map(|m| if let crate::core::claude::Msg::User { text, .. } = m { Some(text.clone()) } else { None }).chain(s.convo.queued.iter().map(|q| q.text.clone())).chain(s.queue.iter().cloned()).collect() }) };
+    cx.update(|cx| ws.update(cx, |w, _| { if let Some(p) = w.saved.projects.iter_mut().find(|p| p.id == pid) { p.checks = vec!["true".into()]; p.checks_fix = 2; } }));
+    // a review that changed nothing: not checked, its report goes at once, nothing sent back
+    let t1 = cx.update(|cx| ws.update(cx, |w, cx| w.team_send(&pid, Some("s-mgr"), "s-w1", "Review login", "Look at it", None, cx))).unwrap();
+    finish_turn(cx, h, &ws, "s-w1", "Looks fine.");
+    let item = cx.read(|cx| ws.read(cx).project().unwrap().inbox.iter().find(|i| i.task.as_deref() == Some(t1.id.as_str())).cloned().unwrap());
+    assert!(item.checks.is_empty() && item.hold.is_none(), "not checked, not held");
+    assert!(mgr_msgs(cx).iter().any(|m| m.contains("Looks fine.") && !m.contains("Tern's checks")), "the report went at once");
+    finish_turn(cx, h, &ws, "s-mgr", "ok");
+    // work that changed a file: the report waits for the checks and says they pass
+    let t2 = cx.update(|cx| ws.update(cx, |w, cx| w.team_send(&pid, Some("s-mgr"), "s-w1", "Fix login", "Fix it", None, cx))).unwrap();
+    cx.update(|cx| ws.update(cx, |w, _| { w.chat.team_touched.insert("s-w1".into(), vec![format!("{root}/login.ts")]); }));
+    finish_turn(cx, h, &ws, "s-w1", "Fixed the login.");
+    wait_for(cx, h, "the checked report", |cx| mgr_msgs(cx).iter().any(|m| m.contains("Fixed the login.") && m.contains("Tern's checks: all pass")));
+    // send back: the follow-up's item has the first title and its files plus the new ones
+    let first = cx.read(|cx| ws.read(cx).project().unwrap().inbox.iter().find(|i| i.task.as_deref() == Some(t2.id.as_str())).cloned().unwrap());
+    cx.update(|cx| ws.update(cx, |w, cx| w.inbox_send_back(&first.id, "Also the logout", cx)));
+    cx.update(|cx| ws.update(cx, |w, _| { w.chat.team_touched.insert("s-w1".into(), vec![format!("{root}/logout.ts")]); }));
+    finish_turn(cx, h, &ws, "s-w1", "Logout too.");
+    let p = cx.read(|cx| ws.read(cx).project().unwrap().clone());
+    let follow = p.inbox.iter().find(|i| i.summary.contains("Logout too.")).unwrap();
+    assert_eq!(follow.title, first.title, "the same work goes on");
+    assert!(follow.files.iter().any(|f| f.ends_with("/login.ts")) && follow.files.iter().any(|f| f.ends_with("/logout.ts")), "{:?}", follow.files);
+    assert!(follow.asked.contains("Fix it") && follow.asked.contains("Also the logout"), "{}", follow.asked);
     let _ = std::fs::remove_dir_all(&root);
 }

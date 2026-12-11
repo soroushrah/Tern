@@ -42,6 +42,8 @@ pub struct AgentsState {
     /// the Inbox's keys (j/k, ↩, a, e, r, c) work while the Agents page has the focus
     pub focus: Option<gpui_kit::FocusHandle>,
     pub want_focus: bool,
+    /// work going on that a second click must not start again (a merge, a pull request)
+    pub busy: std::collections::HashSet<String>,
 }
 
 /// "2 min ago"
@@ -169,9 +171,9 @@ impl Workspace {
             let aid = a.id.clone(); let on = page == Page::Automation(aid.clone());
             let last = a.runs.first();
             let live = last.is_some_and(|r| r.status == "running" || r.status == "waiting");
-            let checking = self.auto.checking.contains(&a.id);
+            let checking = self.auto.checking.contains(&a.id) && matches!(a.trigger, Trigger::Watch { .. });
             let dot: AnyElement = if live { pulse(run_color(t, &last.unwrap().status)).into_any_element() } else if checking { spin(10., t.mu).into_any_element() } else if a.enabled && !paused { sdot(t.green).into_any_element() } else { sdot(t.bd2).into_any_element() };
-            let sub = if live { last.map(|r| { let at = r.at.min(a.steps.len().saturating_sub(1)); format!("{} · {}", a.steps.get(at).map(|s| s.label()).unwrap_or("…"), r.item.title.chars().take(40).collect::<String>()) }).unwrap_or_default() }
+            let sub = if live { last.map(|r| { let what = if r.at >= a.steps.len() { "Waiting for the report" } else { a.steps.get(r.at).map(|s| s.label()).unwrap_or("…") }; format!("{what} · {}", r.item.title.chars().take(40).collect::<String>()) }).unwrap_or_default() }
                 else if checking { "Checking now…".into() }
                 else if !a.enabled { "Off".into() } else if paused { "Paused".into() }
                 else if let Some(e) = &a.last_error { format!("Check failed: {}", e.chars().take(40).collect::<String>()) }
@@ -221,7 +223,7 @@ impl Workspace {
     fn run_line(&self, t: &Theme, a: &Automation, r: &Run) -> gpui_kit::Div {
         let mut marks = div().flex().items_center().gap(px(4.));
         for (i, s) in r.steps.iter().enumerate() { marks = marks.child(step_icon(t, s)).when(i + 1 < r.steps.len(), |d| d.child(div().w(px(10.)).h(px(1.)).bg(t.bd2))); }
-        let cur = a.steps.get(r.at).map(|s| s.label()).unwrap_or("Finishing");
+        let cur = a.steps.get(r.at).map(|s| s.label()).unwrap_or(if r.status == "waiting" { "the report" } else { "Finishing" });
         div().flex().items_center().gap(px(10.)).child(marks).child(div().text_size(px(12.)).text_color(run_color(t, &r.status)).child(match r.status.as_str() { "waiting" => format!("Waiting: {cur}"), "running" => cur.to_string(), s => s.to_string() }))
     }
 
@@ -345,7 +347,7 @@ impl Workspace {
             .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(if on { "Runs by itself while Tern is open: click to turn off" } else { "Click to turn it on" }).build(window, cx))
             .on_click(cx.listener(move |w, _, _, cx| { if let Some(x) = w.saved.automations.iter_mut().find(|x| x.id == i1) { x.enabled = !x.enabled; if x.enabled { crate::ui::automations::mark_on(x); } } w.persist(); cx.notify(); }));
         let health = {
-            let checking = self.auto.checking.contains(&a.id);
+            let checking = self.auto.checking.contains(&a.id) && matches!(a.trigger, Trigger::Watch { .. });
             let mut parts: Vec<String> = vec![];
             if checking { parts.push("Checking now…".into()); }
             else if let Some(e) = &a.last_error { parts.push(format!("Last check failed: {}", e.chars().take(200).collect::<String>())); }
@@ -473,7 +475,7 @@ impl Workspace {
         let mut col = div().flex().flex_col().gap(px(6.))
             .child(div().flex().flex_wrap().items_center().gap(px(10.)).child(div().flex_1().text_size(px(18.)).font_weight(FontWeight::SEMIBOLD).child("Inbox"))
                 .child(div().flex().items_center().gap(px(8.)).text_size(px(12.)).text_color(t.fa).child(checks_line)
-                    .child(div().id("ag-checks").relative().child(probe("ag-checks")).cursor_pointer().text_color(t.clay).hover(|s| s.text_color(t.tx)).child(if p.checks.is_empty() { "Ask Claude to add checks" } else { "Change" })
+                    .child(div().id("ag-checks").relative().child(probe("ag-checks")).cursor_pointer().text_color(t.clay).hover(|s| s.text_color(t.tx)).child(if p.checks.is_empty() { "Ask Claude to add checks".to_string() } else if p.checks_fix > 0 { format!("Change (fails go back to be fixed, up to {}×)", p.checks_fix) } else { "Change".to_string() })
                         .on_click(cx.listener(|w, _, _, cx| w.agents_ask_claude("Set the checks Tern runs on finished work in this project (look at how this project builds and tests, then use tern_project_checks).", cx))))))
             .child(div().pb(px(6.)).flex().items_center().gap(px(10.)).text_size(px(12.5)).text_color(t.mu).child(div().flex_1().min_w_0().flex().flex_col().gap(px(2.)).child("Finished work from the team and automations. Look at the changes, then approve or send back.").child(div().text_size(px(11.5)).text_color(t.fa).child("Keys: j / k next, previous · ↩ open · a approve · r send back · e dismiss · c changes")))
                 .when(done_n > 0, |d| d.child(div().id("ag-done").relative().child(probe("ag-done")).cursor_pointer().text_color(t.fa).hover(|s| s.text_color(t.tx)).child(if show_done { "Hide done".to_string() } else { format!("Show done ({done_n})") }).on_click(cx.listener(|w, _, _, cx| { w.agents.show_done = !w.agents.show_done; cx.notify(); })))));
@@ -519,8 +521,8 @@ impl Workspace {
             }
             // proof Tern got itself, apart from what the agent says
             let running = self.agents.checks_running.contains(&i.id);
-            body = body.child(if running { div().flex().items_center().gap(px(6.)).text_size(px(12.)).text_color(t.mu).child(spin(11., t.mu)).child("Tern is running the checks…").into_any_element() }
-                else if i.checks.is_empty() { div().text_size(px(12.)).text_color(t.fa).child(if p.checks.is_empty() { "Not verified by Tern: this project has no checks (Ask Claude to add checks, above). Only the agent's own word above." } else if i.sid.is_none() { "Nothing for Tern to check: no session changed code for this item." } else { "Tern's checks did not run for this item (the work failed, or it ran on another Mac). More… → Run the checks again." }).into_any_element() }
+            let checks_el = (if running { div().flex().items_center().gap(px(6.)).text_size(px(12.)).text_color(t.mu).child(spin(11., t.mu)).child("Tern is running the checks…").into_any_element() }
+                else if i.checks.is_empty() { div().text_size(px(12.)).text_color(t.fa).child(if p.checks.is_empty() { "Not verified by Tern: this project has no checks (Ask Claude to add checks, above). Only the agent's own word above." } else if i.sid.is_none() { "Nothing for Tern to check: no session changed code for this item." } else { if i.files.is_empty() { "Not checked by Tern: this work changed no files." } else { "Tern's checks did not run for this item (the work failed, or it ran on another Mac). More… → Run the checks again." } }).into_any_element() }
                 else { div().flex().flex_col().gap(px(4.)).child(div().text_size(px(11.)).font_weight(FontWeight::SEMIBOLD).text_color(t.fa).child("VERIFIED BY TERN"))
                     .children(i.checks.iter().map(|(cmd, ok, out)| div().flex().flex_col().gap(px(2.)).child(div().flex().items_center().gap(px(6.)).text_size(px(12.5)).child(if *ok { icon("check", 11., t.green) } else { icon("x", 11., t.red) }).child(div().font_family(crate::theme::MONO).child(cmd.clone()))).when(!*ok, |d| d.child(div().text_size(px(11.5)).font_family(crate::theme::MONO).text_color(t.mu).child(out.lines().rev().take(8).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n")))))).into_any_element() });
             let sid_back = i.sid.clone(); let sid_open = i.sid.clone(); let sid_merge = i.sid.clone();
@@ -540,7 +542,7 @@ impl Workspace {
                 .when_some(self.agents.comment.clone().filter(|(x, _)| *x == i.id), |d, (iid, inp)| { let inp2 = inp.clone(); d.child(div().on_key_down(cx.listener(move |w, e: &gpui_kit::KeyDownEvent, _, cx| { if e.keystroke.key == "enter" { let v = inp.read(cx).value().to_string(); if v.trim().is_empty() { return } w.agents.comment = None; w.agents.want_focus = true; w.inbox_send_back(&iid, &v, cx); } else if e.keystroke.key == "escape" { w.agents.comment = None; w.agents.want_focus = true; cx.notify(); } })).child(Input::new(&inp2))) });
             // where a pull request was opened for it
             if let Some(url) = i.pr.clone() { let u2 = url.clone(); d = d.child(div().id("ag-pr-url").cursor_pointer().text_size(px(12.5)).text_color(t.blue).hover(|s| s.underline()).child(format!("Pull request: {url}")).on_click(move |_, _, cx| cx.open_url(&u2))); }
-            d = d.child(body);
+            d = d.child(checks_el).child(body);
             col = col.child(d);
         }
         col.into_any_element()
@@ -584,9 +586,12 @@ impl Workspace {
     }
     /// Open a pull request for a worktree session's work: commit what is left, push its branch, `gh pr create` with the
     /// report as the body; the item keeps the link and reads "pull request".
-    pub fn inbox_pr(&mut self, iid: &str, cx: &mut Context<Self>) {
-        let Some((_, item)) = self.saved.projects.iter().find_map(|p| p.inbox.iter().find(|x| x.id == iid).map(|x| (p.root.clone(), x.clone()))) else { return };
-        let Some(wt) = item.sid.as_ref().and_then(|s| self.sess(s)).and_then(|s| s.wt.clone()) else { self.flash("Only work done in a worktree becomes a pull request", cx); return };
+    pub fn inbox_pr(&mut self, iid: &str, cx: &mut Context<Self>) { self.inbox_pr_then(iid, None, cx) }
+    pub fn inbox_pr_then(&mut self, iid: &str, answer: Option<u64>, cx: &mut Context<Self>) {
+        let reply = |m: Result<String, String>| if let Some(a) = answer { crate::core::db::mcp::web_reply(a, m) };
+        let Some((_, item)) = self.saved.projects.iter().find_map(|p| p.inbox.iter().find(|x| x.id == iid).map(|x| (p.root.clone(), x.clone()))) else { reply(Err("No such item".into())); return };
+        let Some(wt) = item.sid.as_ref().and_then(|s| self.sess(s)).and_then(|s| s.wt.clone()) else { self.flash("Only work done in a worktree becomes a pull request", cx); reply(Err("Only work done in a worktree becomes a pull request".into())); return };
+        if !self.agents.busy.insert(format!("pr-{iid}")) { reply(Err("A pull request is being opened for it already".into())); return }
         let title = item.title.split_once(" · ").map(|x| x.1.to_string()).unwrap_or(item.title.clone());
         let body = format!("{}\n\n---\nWhat was asked:\n{}\n\nOpened from Tern's Inbox.", item.summary.chars().take(6000).collect::<String>(), item.asked.chars().take(3000).collect::<String>());
         let iid = iid.to_string();
@@ -594,23 +599,29 @@ impl Workspace {
         cx.spawn(async move |w, cx| {
             let r = cx.background_executor().spawn(async move {
                 let run = |cmd: &str, args: &[&str]| std::process::Command::new(cmd).args(args).current_dir(&wt.path).env("PATH", crate::backend::extras::full_path()).output().map_err(|e| e.to_string());
+                let out = |o: &std::process::Output| format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)).trim().to_string();
                 let _ = run("git", &["add", "-A"]);
-                let c = run("git", &["commit", "-q", "-m", &title])?; let ce = String::from_utf8_lossy(&c.stdout).to_string() + &String::from_utf8_lossy(&c.stderr);
-                if !c.status.success() && !ce.contains("nothing to commit") && !ce.trim().is_empty() { return Err(ce.trim().to_string()) }
-                let p = run("git", &["push", "-u", "origin", &wt.branch])?; if !p.status.success() { return Err(String::from_utf8_lossy(&p.stderr).trim().to_string()) }
+                let c = run("git", &["commit", "-q", "-m", &title])?; if !c.status.success() && !out(&c).contains("nothing to commit") && !out(&c).is_empty() { return Err(out(&c)) }
+                // its remote: the one its base branch follows, else the first one
+                let remote = run("git", &["config", &format!("branch.{}.remote", wt.base)]).ok().map(|o| out(&o)).filter(|r| !r.is_empty())
+                    .or_else(|| run("git", &["remote"]).ok().and_then(|o| out(&o).lines().next().map(str::to_string))).ok_or("This project has no remote to push to")?;
+                let p = run("git", &["push", "-u", &remote, &wt.branch])?; if !p.status.success() { return Err(out(&p)) }
+                // a pull request for this branch already: the push updated it
+                if let Ok(v) = run("gh", &["pr", "view", &wt.branch, "--json", "url", "-q", ".url"]) { let u = out(&v); if v.status.success() && u.starts_with("http") { return Ok((u, true)) } }
                 let g = run("gh", &["pr", "create", "--base", &wt.base, "--head", &wt.branch, "--title", &title, "--body", &body])?;
-                let out = String::from_utf8_lossy(&g.stdout).to_string(); let err = String::from_utf8_lossy(&g.stderr).to_string();
-                if !g.status.success() { return Err(err.trim().to_string()) }
-                Ok(out.lines().rev().find(|l| l.starts_with("http")).unwrap_or(out.trim()).to_string())
+                if !g.status.success() { return Err(out(&g)) }
+                let o = out(&g); Ok((o.lines().rev().find(|l| l.starts_with("http")).unwrap_or(&o).to_string(), false))
             }).await;
-            let _ = w.update(cx, |w, cx| match r {
-                Ok(url) => { for p in w.saved.projects.iter_mut() { if let Some(x) = p.inbox.iter_mut().find(|x| x.id == iid) { x.pr = Some(url.clone()); x.state = "pull request".into(); } } w.persist(); w.flash(&format!("Pull request opened: {url}"), cx); cx.notify(); }
-                Err(e) => w.flash(&format!("No pull request: {}", e.chars().take(200).collect::<String>()), cx),
-            });
+            let _ = w.update(cx, |w, cx| { w.agents.busy.remove(&format!("pr-{iid}")); match r {
+                Ok((url, again)) => { for p in w.saved.projects.iter_mut() { if let Some(x) = p.inbox.iter_mut().find(|x| x.id == iid) { x.pr = Some(url.clone()); x.state = "pull request".into(); } } w.persist(); let m = if again { format!("Pushed to its pull request: {url}") } else { format!("Pull request opened: {url}") }; w.flash(&m, cx); if let Some(a) = answer { crate::core::db::mcp::web_reply(a, Ok(m)); } cx.notify(); }
+                Err(e) => { let m = format!("No pull request: {}", e.chars().take(300).collect::<String>()); w.flash(&m, cx); if let Some(a) = answer { crate::core::db::mcp::web_reply(a, Err(m)); } }
+            } });
         }).detach();
     }
     /// Approve and commit: the files the work changed, committed with its title (work outside a worktree).
-    pub fn inbox_commit(&mut self, iid: &str, cx: &mut Context<Self>) {
+    pub fn inbox_commit(&mut self, iid: &str, cx: &mut Context<Self>) { self.inbox_commit_then(iid, None, cx) }
+    /// `answer`: Claude's call waiting for the result.
+    pub fn inbox_commit_then(&mut self, iid: &str, answer: Option<u64>, cx: &mut Context<Self>) {
         let Some((root, item)) = self.saved.projects.iter().find_map(|p| p.inbox.iter().find(|x| x.id == iid).map(|x| (p.root.clone(), x.clone()))) else { return };
         let files: Vec<String> = item.files.iter().map(|f| f.strip_prefix(&format!("{root}/")).unwrap_or(f).to_string()).collect();
         if files.is_empty() { return }
@@ -631,8 +642,8 @@ impl Workspace {
                 Ok(keep.len())
             }).await;
             let _ = w.update(cx, |w, cx| match res {
-                Ok(n) => { w.inbox_state(&iid, "approved", cx); w.refresh_git(); w.flash(&format!("Committed {n} file{}: {msg}", if n == 1 { "" } else { "s" }), cx); }
-                Err(e) => w.flash(&format!("Not committed: {}", e.chars().take(200).collect::<String>()), cx),
+                Ok(n) => { w.inbox_state(&iid, "approved", cx); w.refresh_git(); let m = format!("Committed {n} file{}: {msg}", if n == 1 { "" } else { "s" }); w.flash(&m, cx); if let Some(a) = answer { crate::core::db::mcp::web_reply(a, Ok(format!("{m}. The item is approved."))); } }
+                Err(e) => { let m = format!("Not committed: {}", e.chars().take(300).collect::<String>()); w.flash(&m, cx); if let Some(a) = answer { crate::core::db::mcp::web_reply(a, Err(m)); } }
             });
         }).detach();
     }
@@ -657,7 +668,7 @@ impl Workspace {
         let from = item.task.as_ref().and_then(|t| self.saved.projects.iter().find(|p| p.id == pid).and_then(|p| p.team.iter().find(|x| &x.id == t))).map(|x| x.from.clone()).filter(|f| !f.is_empty() && f != &sid);
         let title = format!("Changes: {}", item.title.split(" · ").last().unwrap_or(&item.title).chars().take(60).collect::<String>());
         match self.team_send(&pid, from.as_deref(), &sid, &title, &format!("Feedback on your work for \"{}\":\n{comment}\n\nChange it, check it again, and report what you changed.", item.title), None, cx) {
-            Ok(_) => { self.inbox_state(iid, "sent back", cx); self.flash("Sent back as a new task: its report comes to the Inbox", cx); }
+            Ok(t) => { if let Some(x) = self.saved.projects.iter_mut().find(|p| p.id == pid).and_then(|q| q.team.iter_mut().find(|x| x.id == t.id)) { x.parent = item.task.clone(); } self.inbox_state(iid, "sent back", cx); self.flash("Sent back as a new task: its report comes to the Inbox", cx); }
             Err(e) => self.flash(&e, cx),
         }
     }
