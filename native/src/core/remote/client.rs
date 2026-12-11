@@ -31,6 +31,8 @@ pub struct LInner {
     password: Mutex<Option<String>>,
     state: watch::Sender<LinkState>,
     out: Mutex<Option<mpsc::UnboundedSender<Msg>>>,
+    /// the connection while online (extra streams: pages loaded through the other Mac)
+    conn: Mutex<Option<iroh::endpoint::Connection>>,
     pending: Pending,
     next: AtomicU64,
     /// running sessions → the last output number received
@@ -53,7 +55,7 @@ const CALL_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 impl Link {
     pub fn open(ep: iroh::Endpoint, target: impl Into<iroh::EndpointAddr>, name: String, password: Option<String>, events: impl Fn(String, SessEv) + Send + Sync + 'static) -> Link {
         let (state, _) = watch::channel(LinkState::Connecting);
-        let inner = Arc::new(LInner { ep, target: target.into(), name, password: Mutex::new(password), state, out: Mutex::new(None), pending: Default::default(), next: AtomicU64::new(1), sess: Default::default(), events: Box::new(events), stop: AtomicBool::new(false), kick: Default::default(), running: AtomicBool::new(true) });
+        let inner = Arc::new(LInner { ep, target: target.into(), name, password: Mutex::new(password), state, out: Mutex::new(None), conn: Mutex::new(None), pending: Default::default(), next: AtomicU64::new(1), sess: Default::default(), events: Box::new(events), stop: AtomicBool::new(false), kick: Default::default(), running: AtomicBool::new(true) });
         let l = Link { inner };
         let i2 = l.inner.clone();
         super::rt().spawn(async move { run(i2).await });
@@ -70,6 +72,18 @@ impl Link {
     }
     pub fn close(&self) { self.inner.stop.store(true, Ordering::Relaxed); self.inner.kick.notify_one(); if let Some(o) = self.inner.out.lock().unwrap().take() { drop(o); } }
     pub async fn call(&self, op: Op) -> Result<Value, String> { call(&self.inner, op).await }
+    /// A stream to `host:port` as the other Mac reaches it (for pages loaded through it).
+    pub async fn tunnel(&self, host: &str, port: u16) -> Result<(iroh::endpoint::SendStream, iroh::endpoint::RecvStream), String> {
+        let conn = self.inner.conn.lock().unwrap().clone().ok_or("not connected to the other Mac")?;
+        let (mut s, mut r) = conn.open_bi().await.map_err(|e| e.to_string())?;
+        write_msg(&mut s, &Msg::Tunnel { host: host.to_string(), port }).await.map_err(|e| e.to_string())?;
+        match tokio::time::timeout(std::time::Duration::from_secs(15), read_msg(&mut r)).await {
+            Ok(Ok(Msg::TunnelOk)) => Ok((s, r)),
+            Ok(Ok(Msg::TunnelErr { why })) => Err(why),
+            Ok(_) => Err("The other Mac's Tern cannot load pages for this one yet (update it)".into()),
+            Err(_) => Err("no answer from the other Mac".into()),
+        }
+    }
     /// Wait until connected (or not let in, or too long): right after start-up the link is still connecting.
     pub async fn online(&self, wait: std::time::Duration) -> Result<(), String> {
         let mut rx = self.inner.state.subscribe();
@@ -174,6 +188,7 @@ async fn once(inner: &Arc<LInner>) -> Result<(), Fail> {
     let host = if host_name.is_empty() { conn.remote_id().fmt_short().to_string() } else { host_name };
     let (tx, mut rx) = mpsc::unbounded_channel::<Msg>();
     *inner.out.lock().unwrap() = Some(tx);
+    *inner.conn.lock().unwrap() = Some(conn.clone());
     // what was running before this connection (taken before it is announced: something started from now on is new,
     // and asking for its missed output would find nothing there yet and end it)
     let again: Vec<(String, u64)> = inner.sess.lock().unwrap().iter().map(|(k, v)| (k.clone(), *v)).collect();
@@ -209,6 +224,7 @@ async fn once(inner: &Arc<LInner>) -> Result<(), Fail> {
     }
     *inner.out.lock().unwrap() = None;
     writer.abort(); paths.abort();
+    *inner.conn.lock().unwrap() = None;
     for (_, tx) in inner.pending.lock().unwrap().drain() { let _ = tx.send(Err("The connection to the other Mac was lost".into())); }
     conn.close(0u32.into(), b"bye");
     Ok(())

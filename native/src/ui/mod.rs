@@ -15,3 +15,5 @@ pub mod update;
 pub mod health;
 pub mod remote;
 pub mod db;
+pub mod docker;
+pub mod webpanel;

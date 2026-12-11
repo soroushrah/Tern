@@ -13,6 +13,7 @@ pub mod auth;
 pub mod host;
 pub mod client;
 pub mod lan;
+pub mod socks;
 
 use std::path::PathBuf;
 use std::sync::OnceLock;
@@ -548,6 +549,33 @@ mod link_tests {
             assert!(!seen.is_empty(), "connected through n0: {:?}", l.state());
             l.close();
             let _ = (std::fs::remove_dir_all(&hdir), std::fs::remove_dir_all(&gdir));
+        });
+    }
+
+    /// Pages through the other Mac: a SOCKS5 proxy here, a stream over the link, the other Mac's own localhost there.
+    #[test]
+    fn a_page_loads_through_the_other_mac() {
+        super::rt().block_on(async {
+            let p = pair("socks", "/usr/bin/false", Some(true)).await;
+            let l = link(&p, None, Default::default());
+            until(&l, |s| s.online()).await;
+            // a web server only the "other Mac" side reaches (its own 127.0.0.1)
+            let web = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap(); let wport = web.local_addr().unwrap().port();
+            tokio::spawn(async move { while let Ok((mut s, _)) = web.accept().await { use tokio::io::{AsyncReadExt, AsyncWriteExt}; let mut b = [0u8; 1024]; let _ = s.read(&mut b).await; let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 21\r\nConnection: close\r\n\r\nhello from the host!\n").await; } });
+            let port = super::socks::start(l.clone()).await.unwrap();
+            let out = tokio::task::spawn_blocking(move || std::process::Command::new("/usr/bin/curl").args(["-s", "--max-time", "10", "--socks5-hostname", &format!("127.0.0.1:{port}"), &format!("http://localhost:{wport}/")]).output().unwrap()).await.unwrap();
+            assert_eq!(String::from_utf8_lossy(&out.stdout), "hello from the host!\n", "loaded through the link");
+            // a closed port says so (no hang)
+            let out = tokio::task::spawn_blocking(move || std::process::Command::new("/usr/bin/curl").args(["-s", "-o", "/dev/null", "-w", "%{http_code}", "--max-time", "10", "--socks5-hostname", &format!("127.0.0.1:{port}"), "http://localhost:1/"]).output().unwrap()).await.unwrap();
+            assert_eq!(String::from_utf8_lossy(&out.stdout), "000", "refused, quickly");
+            // the same port as an HTTP proxy (Tern's web panel): CONNECT, with the stand-in name for the other Mac's localhost
+            let out = tokio::task::spawn_blocking(move || std::process::Command::new("/usr/bin/curl").args(["-s", "--max-time", "10", "--proxytunnel", "-x", &format!("http://127.0.0.1:{port}"), &format!("http://localhost.tern:{wport}/")]).output().unwrap()).await.unwrap();
+            assert_eq!(String::from_utf8_lossy(&out.stdout), "hello from the host!\n", "HTTP CONNECT through the link, localhost.tern → localhost");
+            // and a plain proxied request
+            let out = tokio::task::spawn_blocking(move || std::process::Command::new("/usr/bin/curl").args(["-s", "--max-time", "10", "-x", &format!("http://127.0.0.1:{port}"), &format!("http://localhost.tern:{wport}/")]).output().unwrap()).await.unwrap();
+            assert_eq!(String::from_utf8_lossy(&out.stdout), "hello from the host!\n", "a plain proxied request");
+            l.close();
+            let _ = (std::fs::remove_dir_all(&p.hdir), std::fs::remove_dir_all(&p.gdir));
         });
     }
 

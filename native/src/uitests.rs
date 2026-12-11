@@ -1234,7 +1234,7 @@ fn ask_claude_comes_once_after_a_terminal_selection(cx: &mut TestAppContext) {
         let mut surf = crate::ui::chat::cliterm::TermSurface::new(cx);
         for i in 0..10 { surf.parser.process(format!("output line {i}\r\n").as_bytes()); }
         // a finished task: no shell is started in the test
-        let proj = w.saved.active_id.clone().unwrap(); w.terms.push(crate::ui::terminal::TermTab { id: "t1".into(), proj, title: "Task".into(), cmd: Some("true".into()), cwd: "/tmp".into(), surf, pty: None, run: Some(crate::ui::terminal::RunState::Ok), heavy: false, after: None, env: vec![] });
+        let proj = w.saved.active_id.clone().unwrap(); w.terms.push(crate::ui::terminal::TermTab { id: "t1".into(), proj, title: "Task".into(), cmd: Some("true".into()), cwd: "/tmp".into(), surf, pty: None, run: Some(crate::ui::terminal::RunState::Ok), heavy: false, after: None, env: vec![], url: None });
         w.active_term = Some("t1".into()); w.show_term = true; cx.notify();
     }));
     frame(cx, h); frame(cx, h);
@@ -1348,7 +1348,7 @@ fn a_mode_switch_without_background_work_restarts_at_once(cx: &mut TestAppContex
 /// A finished task tab in project `proj` (no shell is started in the tests).
 fn task_tab(cx: &mut gpui_kit::App, id: &str, proj: &str, title: &str, text: &str) -> crate::ui::terminal::TermTab {
     let mut surf = crate::ui::chat::cliterm::TermSurface::new(cx); surf.parser.process(text.as_bytes());
-    crate::ui::terminal::TermTab { id: id.into(), proj: proj.into(), title: title.into(), cmd: Some("true".into()), cwd: "/tmp".into(), surf, pty: None, run: Some(crate::ui::terminal::RunState::Ok), heavy: false, after: None, env: vec![] }
+    crate::ui::terminal::TermTab { id: id.into(), proj: proj.into(), title: title.into(), cmd: Some("true".into()), cwd: "/tmp".into(), surf, pty: None, run: Some(crate::ui::terminal::RunState::Ok), heavy: false, after: None, env: vec![], url: None }
 }
 fn probe_at(name: &str) -> Option<gpui_kit::Bounds<gpui_kit::Pixels>> { crate::ui::kit::PROBES.with(|p| p.borrow().get(name).copied()) }
 
@@ -2059,4 +2059,127 @@ fn a_connection_saved_in_another_window_shows_here(cx: &mut TestAppContext) {
     frame(cx, h);
     let ids: Vec<String> = cx.read(|cx| ws.read(cx).db_conns().iter().map(|c| c.id.clone()).collect());
     assert_eq!(ids, vec!["from-w2".to_string(), "global-w2".to_string()], "this folder's and the global one, from the other window");
+}
+
+// ---------------------------------------------------------------- Docker and Web
+
+/// A pretend docker (fixed answers; what it was asked goes to a log), so tests never touch real containers.
+fn fake_docker() -> (std::path::PathBuf, std::path::PathBuf) {
+    // written once for every test (rewriting a script while another test runs it fails)
+    static ONE: std::sync::OnceLock<(std::path::PathBuf, std::path::PathBuf)> = std::sync::OnceLock::new();
+    ONE.get_or_init(make_fake_docker).clone()
+}
+fn make_fake_docker() -> (std::path::PathBuf, std::path::PathBuf) {
+    let d = std::env::temp_dir().join(format!("tern-fake-docker-{}", std::process::id())); let _ = std::fs::create_dir_all(&d);
+    let bin = d.join("docker"); let log = d.join("asked.log");
+    std::fs::write(&bin, format!(r#"#!/bin/sh
+echo "$@" >> '{log}'
+case "$1" in
+ version) echo "29.9.9";;
+ ps) echo '{{"ID":"abc123","Names":"web1","Image":"nginx:1","State":"running","Status":"Up 2 minutes","HealthStatus":"healthy","Labels":"com.docker.compose.project=shop,com.docker.compose.service=web","Ports":"0.0.0.0:8080->80/tcp","RunningFor":"2 minutes ago","Networks":"shop_default"}}'
+     echo '{{"ID":"def456","Names":"db1","Image":"postgres:17","State":"exited","Status":"Exited (0) 1 hour ago","HealthStatus":"none","Labels":"","Ports":"","RunningFor":"1 hour ago","Networks":"bridge"}}';;
+ stats) echo '{{"Name":"web1","CPUPerc":"1.50%","MemUsage":"20MiB / 8GiB"}}';;
+ images) echo '{{"ID":"i1","Repository":"nginx","Tag":"1","Size":"50MB","CreatedSince":"2 days ago","Containers":"1"}}';;
+ restart|start|stop|rm) echo "$2";;
+esac
+"#, log = log.display())).unwrap();
+    use std::os::unix::fs::PermissionsExt; std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    unsafe { std::env::set_var("TERN_DOCKER_BIN", &bin); }
+    (bin, log)
+}
+
+#[gpui_kit::test]
+fn docker_shows_containers_and_asks_before_removing(cx: &mut TestAppContext) {
+    // answers come through the queue every test window shares: not at the same time as the remote tests
+    let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (_bin, log) = fake_docker();
+    let (h, ws) = open(cx, state(json!([]), json!({})));
+    cx.update(|cx| ws.update(cx, |w, _| w.show_claude = false));
+    click(cx, h, "rail-docker");
+    wait_for(cx, h, "the containers", |cx| cx.read(|cx| matches!(ws.read(cx).docker.snaps.get("here"), Some(Ok(_)))));
+    frame(cx, h);
+    assert!(drawn("dkc-web1") && drawn("dkc-db1") && drawn("dkg-0"), "containers, grouped by compose project");
+    click(cx, h, "dkc-web1");
+    assert!(drawn("dk-shell") && drawn("dk-stop") && drawn("dk-port-0"), "a running container's actions and its port");
+    click(cx, h, "dk-rm");
+    assert!(cx.read(|cx| ws.read(cx).docker.confirm.is_some()), "Remove asks first");
+    click(cx, h, "dkq-cancel");
+    assert!(cx.read(|cx| ws.read(cx).docker.confirm.is_none()));
+    assert!(!std::fs::read_to_string(&log).unwrap_or_default().lines().any(|l| l.starts_with("rm")), "nothing removed");
+    click(cx, h, "dk-restart");
+    wait_for(cx, h, "the restart", |_| std::fs::read_to_string(&log).unwrap_or_default().lines().any(|l| l == "restart web1"));
+    // what Claude may do with Docker: kept in this Mac's store
+    click(cx, h, "dk-change-2");
+    assert_eq!(cx.read(|cx| ws.read(cx).db.store.docker_allow.change), 2, "Auto");
+    let sp = cx.read(|cx| ws.read(cx).db.store_path.clone());
+    assert_eq!(crate::core::db::store::load_at(&sp).docker_allow.change, 2, "saved for every window");
+}
+
+#[gpui_kit::test]
+fn a_docker_server_is_kept_with_its_password_in_the_keychain(cx: &mut TestAppContext) {
+    let _ = fake_docker();
+    let (h, ws) = open(cx, state(json!([]), json!({})));
+    click(cx, h, "rail-docker");
+    click(cx, h, "dk-add");
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { let d = w.docker.dlg.as_ref().unwrap(); let (n, ho, p) = (d.name.clone(), d.host.clone(), d.pass.clone()); n.update(cx, |s, cx| s.set_value("Staging", window, cx)); ho.update(cx, |s, cx| s.set_value("staging.example.com", window, cx)); p.update(cx, |s, cx| s.set_value("ssh-secret-1", window, cx)); })).unwrap();
+    click(cx, h, "dkdlg-save");
+    let servers = cx.read(|cx| ws.read(cx).db.store.docker.clone());
+    assert_eq!(servers.iter().map(|s| (s.name.as_str(), s.host.as_str())).collect::<Vec<_>>(), vec![("Staging", "staging.example.com")]);
+    assert_eq!(crate::core::db::keychain::get(&format!("{}#ssh", servers[0].id)).as_deref(), Some("ssh-secret-1"));
+    let sp = cx.read(|cx| ws.read(cx).db.store_path.clone());
+    assert!(!std::fs::read_to_string(&sp).unwrap().contains("ssh-secret-1"), "never in Tern's files");
+    frame(cx, h);
+    assert!(drawn("dkp-1"), "the server is a place in the list");
+    crate::core::db::keychain::remove(&format!("{}#ssh", servers[0].id));
+}
+
+#[gpui_kit::test]
+fn web_pages_bookmarks_and_popups(cx: &mut TestAppContext) {
+    let (h, ws) = open(cx, state(json!([]), json!({})));
+    click(cx, h, "rail-web");
+    frame(cx, h);
+    assert!(drawn("web-add") && drawn("new-session"), "no page open: the list on the left, Claude in the middle");
+    // an address typed in the search box opens
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { let s = w.web.search.clone().unwrap(); s.update(cx, |s, cx| s.set_value("localhost:3000", window, cx)); })).unwrap();
+    click(cx, h, "web-go");
+    let tab = cx.read(|cx| ws.read(cx).web.tabs.iter().map(|t| t.url.clone()).collect::<Vec<_>>());
+    assert_eq!(tab, vec!["http://localhost:3000".to_string()]);
+    cx.update(|cx| ws.update(cx, |w, _| w.show_claude = false));
+    frame(cx, h);
+    assert!(drawn("web-chrome") && drawn("web-copy") && drawn("rail-webtabs"), "the page's bar, and the rail can hide pages");
+    // keep it: in this project's folder, then in every project
+    click(cx, h, "web-star"); click(cx, h, "webbm-save");
+    let root = cx.read(|cx| ws.read(cx).project().unwrap().root.clone());
+    let sp = cx.read(|cx| ws.read(cx).db.store_path.clone());
+    assert_eq!(crate::core::db::store::load_at(&sp).folder(&root).bookmarks.len(), 1, "kept with the folder");
+    click(cx, h, "webb-edit-0"); click(cx, h, "webbm-global"); click(cx, h, "webbm-save");
+    let st = crate::core::db::store::load_at(&sp);
+    assert_eq!((st.folder(&root).bookmarks.len(), st.bookmarks.len()), (0, 1), "moved to every project");
+    // a popup over the page: the native page is hidden (and comes back after)
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.open_overlay("settings", window, cx))).unwrap();
+    cx.update(|cx| ws.update(cx, |w, _| w.web_sync()));
+    assert!(cx.read(|cx| ws.read(cx).web.shown.is_none()), "hidden under the popup");
+    cx.update(|cx| ws.update(cx, |w, _| { w.overlay = None; w.web_sync(); }));
+    assert!(cx.read(|cx| ws.read(cx).web.shown.is_some()), "shown again");
+    click(cx, h, "rail-webtabs");
+    assert!(cx.read(|cx| ws.read(cx).web_mid_empty()), "pages hidden: Claude or the terminal may take the middle");
+}
+
+#[gpui_kit::test]
+fn a_remote_projects_docker_is_the_other_macs(cx: &mut TestAppContext) {
+    let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (_bin, log) = fake_docker();
+    let home = crate::core::remote::testkit::home("docker", "/usr/bin/false");
+    let mut st = state(json!([]), json!({}));
+    st["projects"][0]["root"] = json!(crate::core::remote::join(&home.id, &home.dir.to_string_lossy()));
+    let (h, ws) = open(cx, st);
+    cx.update(|cx| ws.update(cx, |w, _| w.show_claude = false));
+    click(cx, h, "rail-docker");
+    // the first ask can come before the link is up: the panel asks again every few seconds
+    for _ in 0..400 { if cx.read(|cx| matches!(ws.read(cx).docker.snaps.get("mac"), Some(Ok(_)))) { break } cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { w.pump_remote(window, cx); w.dk_refresh(false); })).unwrap(); std::thread::sleep(std::time::Duration::from_millis(30)); }
+    wait_for(cx, h, "the other Mac's containers", |cx| cx.read(|cx| matches!(ws.read(cx).docker.snaps.get("mac"), Some(Ok(_)))));
+    assert!(std::fs::read_to_string(&log).unwrap_or_default().contains("ps -a"), "docker ran on the other Mac's side");
+    frame(cx, h);
+    assert!(drawn("dkc-web1") && drawn("dkp-1"), "its containers; This Mac is a place too");
+    let _ = std::fs::remove_dir_all(&home.dir);
 }

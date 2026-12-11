@@ -30,7 +30,7 @@ impl Write for RemoteIn {
 pub enum RunState { Queued, Running, Ok, Fail, Stopped, Skipped }
 
 /// A terminal tab; each belongs to the project it was opened in (`proj`), and only that project shows it.
-pub struct TermTab { pub id: String, pub proj: String, pub title: String, pub cmd: Option<String>, pub cwd: String, pub surf: TermSurface, pub pty: Option<Pty>, pub run: Option<RunState>, pub heavy: bool, pub after: Option<String>, pub env: Vec<(String, String)> }
+pub struct TermTab { pub id: String, pub proj: String, pub title: String, pub cmd: Option<String>, pub cwd: String, pub surf: TermSurface, pub pty: Option<Pty>, pub run: Option<RunState>, pub heavy: bool, pub after: Option<String>, pub env: Vec<(String, String)>, /** the last local web address it printed (a dev server) */ pub url: Option<String> }
 
 pub enum TermEv { Data(String, Vec<u8>), Exit(String, Option<u32>) }
 
@@ -64,7 +64,7 @@ impl Workspace {
         let Some((root, proj)) = self.project().map(|p| (p.root.clone(), p.id.clone())) else { return };
         let n = self.terms.iter().filter(|t| t.cmd.is_none() && t.proj == proj).count() + 1;
         let id = format!("t{}", crate::core::store::uid());
-        let tab = TermTab { id: id.clone(), proj, title: format!("Terminal {n}"), cmd: None, cwd: root, surf: TermSurface::new(cx), pty: None, run: None, heavy: false, after: None, env: vec![] };
+        let tab = TermTab { id: id.clone(), proj, title: format!("Terminal {n}"), cmd: None, cwd: root, surf: TermSurface::new(cx), pty: None, run: None, heavy: false, after: None, env: vec![], url: None };
         self.terms.push(tab); self.active_term = Some(id); self.show_term = true; cx.notify();
     }
     /// A command in its own terminal tab (Run tasks, "continue in terminal").
@@ -72,8 +72,14 @@ impl Workspace {
         let t = crate::core::tasks::RunTask { id: "cmd".into(), group: "Scripts", title: title.into(), cmd: cmd.into(), heavy: false, needs: vec![], steps: vec![] };
         self.run_task(t, None, cx);
     }
+    /// A command in its own terminal tab, in that folder (this Mac's home for Docker of this Mac, even in a remote project).
+    pub fn run_in_terminal_at(&mut self, title: &str, cmd: &str, cwd: &str, cx: &mut Context<Self>) -> String {
+        let t = crate::core::tasks::RunTask { id: "cmd".into(), group: "Scripts", title: title.into(), cmd: cmd.into(), heavy: false, needs: vec![], steps: vec![] };
+        self.run_task_in(t, None, Some(cwd.to_string()), cx)
+    }
     /// Queue a task (and its steps: the first runs, the rest after it succeeds) and start what may start now.
-    pub fn run_task(&mut self, t: crate::core::tasks::RunTask, after: Option<String>, cx: &mut Context<Self>) -> String {
+    pub fn run_task(&mut self, t: crate::core::tasks::RunTask, after: Option<String>, cx: &mut Context<Self>) -> String { self.run_task_in(t, after, None, cx) }
+    fn run_task_in(&mut self, t: crate::core::tasks::RunTask, after: Option<String>, cwd: Option<String>, cx: &mut Context<Self>) -> String {
         if !t.steps.is_empty() {
             let mut it = t.steps.into_iter(); let first = it.next().unwrap(); let prep = self.run_task(first, after, cx);
             let mut last = prep.clone(); for s in it { last = self.run_task(s, Some(prep.clone()), cx); }
@@ -84,7 +90,7 @@ impl Workspace {
         let jh = p.java_home.clone().filter(|x| !x.is_empty()).unwrap_or(self.saved.settings.java_home.clone()); let ah = p.android_home.clone().filter(|x| !x.is_empty()).unwrap_or(self.saved.settings.android_home.clone());
         // on another Mac its own toolchain is used (a marker asks for it there)
         let env = if crate::core::remote::is_remote(&p.root) { if t.heavy || !t.needs.is_empty() { vec![("TERN_JAVA_HOME".to_string(), p.java_home.clone().unwrap_or_default()), ("TERN_ANDROID_HOME".to_string(), p.android_home.clone().unwrap_or_default())] } else { vec![] } } else if t.heavy || !t.needs.is_empty() { let tc = crate::core::files::run::toolchain_impl(&p.root, &jh, &ah); crate::core::files::run::task_env(&tc) } else { vec![] };
-        self.terms.push(TermTab { id: id.clone(), proj: p.id.clone(), title: t.title.clone(), cmd: Some(t.cmd.clone()), cwd: p.root.clone(), surf: TermSurface::new(cx), pty: None, run: Some(RunState::Queued), heavy: t.heavy, after, env });
+        self.terms.push(TermTab { id: id.clone(), proj: p.id.clone(), title: t.title.clone(), cmd: Some(t.cmd.clone()), cwd: cwd.unwrap_or(p.root.clone()), surf: TermSurface::new(cx), pty: None, run: Some(RunState::Queued), heavy: t.heavy, after, env, url: None });
         self.active_term = Some(id.clone()); self.show_term = true;
         self.schedule(cx); cx.notify();
         id
@@ -172,7 +178,7 @@ impl Workspace {
     }
     pub fn on_term(&mut self, ev: TermEv, cx: &mut Context<Self>) {
         match ev {
-            TermEv::Data(id, b) => { if let Some(t) = self.terms.iter_mut().find(|t| t.id == id) { t.surf.parser.process(&b); } }
+            TermEv::Data(id, b) => { if let Some(t) = self.terms.iter_mut().find(|t| t.id == id) { t.surf.parser.process(&b); if let Some(u) = dev_url(&b) { t.url = Some(u); } } }
             TermEv::Exit(id, given) => {
                 if let Some(t) = self.terms.iter_mut().find(|t| t.id == id) {
                     let code = given.or_else(|| t.pty.as_mut().and_then(|p| p.child.as_mut()).and_then(|c| { for _ in 0..40 { if let Ok(Some(s)) = c.try_wait() { return Some(s.exit_code()) } std::thread::sleep(std::time::Duration::from_millis(25)); } None }));
@@ -224,9 +230,15 @@ impl Workspace {
         let run = cur.and_then(|x| x.run);
         let max_on = self.term_max;
         let a2 = active.clone().unwrap_or_default(); let a3 = a2.clone(); let a4 = a2.clone();
+        // a dev server's address printed here: open it in Tern's web panel (through the other Mac in a remote project)
+        let devurl = active.as_ref().and_then(|a| self.terms.iter().find(|x| &x.id == a)).and_then(|x| x.url.clone());
         let head = div().h(px(44.)).flex_none().flex().items_center().gap(px(4.)).px(px(8.)).border_b_1().border_color(t.bd).children(tabs)
             .child(iconbtn(t).id("new-term").hover(|s| s.bg(t.hover)).child(icon("plus", 16., t.mu)).on_click(cx.listener(|w, _, _, cx| w.open_term(cx))))
             .child(div().flex_1())
+            .when_some(devurl, |d, u| { let label = u.split("://").nth(1).unwrap_or(&u).trim_end_matches('/').to_string(); let u2 = u.clone();
+                d.child(div().id("term-open-web").relative().child(probe("term-open-web")).flex_none().cursor_pointer().h(px(26.)).px(px(9.)).mr(px(6.)).flex().items_center().gap(px(5.)).rounded(px(7.)).bg(t.chip).text_size(px(12.)).text_color(t.blue).hover(|s| s.bg(t.hover)).child(icon("web", 12., t.blue)).child(format!("Open {label}"))
+                    .tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Open it in Tern's web panel").build(window, cx))
+                    .on_click(cx.listener(move |w, _, _, cx| { w.web_open(&u2, cx); }))) })
             .when(!self.term_auto_full, |d| d.child(iconbtn(t).id("term-max").relative().child(probe("term-max".to_string())).hover(|s| s.bg(t.hover)).child(icon(if self.term_max { "shrink" } else { "expand" }, 15., t.mu))
                 .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(if max_on { "Back to the bottom" } else { "Fill the window" }).build(window, cx))
                 .on_click(cx.listener(|w, _, _, cx| { w.term_max = !w.term_max; cx.notify(); }))))
@@ -249,5 +261,34 @@ impl Workspace {
         let log: String = { let c = x.surf.parser.screen().contents(); let l: Vec<&str> = c.lines().collect(); l[l.len().saturating_sub(80)..].join("\n") };
         let text = format!("The task `{}` (\"{}\") failed.\n\nLast output:\n```\n{}\n```\n\nFind the root cause in this project and fix it. Do not just re-run the task.", x.cmd.clone().unwrap_or_default(), x.title, if log.trim().is_empty() { "(no output captured)".into() } else { log });
         let sid = self.new_session(cx); self.send(text, Some(sid), vec![], cx);
+    }
+}
+
+/// A local web address in a terminal's output ("Local: http://localhost:5173/"): what a dev server prints.
+pub fn dev_url(b: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(b);
+    // colour codes out
+    let mut clean = String::with_capacity(text.len()); let mut it = text.chars().peekable();
+    while let Some(c) = it.next() { if c == '\x1b' { if it.peek() == Some(&'[') { it.next(); for d in it.by_ref() { if d.is_ascii_alphabetic() { break } } } continue } clean.push(c); }
+    let mut found = None;
+    for pre in ["http://localhost:", "http://127.0.0.1:", "http://0.0.0.0:", "https://localhost:", "http://[::1]:"] {
+        let mut from = 0;
+        while let Some(i) = clean[from..].find(pre) {
+            let start = from + i; let rest = &clean[start + pre.len()..];
+            let port: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if !port.is_empty() { let tail: String = rest[port.len()..].chars().take_while(|c| !c.is_whitespace() && !matches!(c, '"' | '\'' | ')' | ']' | '>' | ',')).collect(); found = Some(format!("{}{port}{}", pre.replace("0.0.0.0", "localhost"), tail.trim_end_matches('.'))); }
+            from = start + pre.len();
+        }
+    }
+    found
+}
+
+#[cfg(test)]
+mod dev_url_tests {
+    #[test]
+    fn dev_server_addresses_are_found_in_terminal_output() {
+        assert_eq!(super::dev_url(b"  \x1b[32m\xe2\x9e\x9c\x1b[39m  \x1b[1mLocal\x1b[22m:   \x1b[36mhttp://localhost:\x1b[1m5173\x1b[22m/\x1b[39m\n").as_deref(), Some("http://localhost:5173/"));
+        assert_eq!(super::dev_url(b"Server running at http://0.0.0.0:8000.").as_deref(), Some("http://localhost:8000"));
+        assert_eq!(super::dev_url(b"compiled successfully"), None);
     }
 }

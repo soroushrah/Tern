@@ -475,3 +475,34 @@ fn live_stream_database_tools_postgres_and_oracle() {
     for id in ["live-pg", "live-ora"] { crate::core::db::keychain::remove(id); }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Claude's Docker tools (TERN_LIVE and TERN_DOCKER_TEST, this Mac's Docker with the test containers): it lists
+/// containers and reads logs without asking.
+#[test]
+#[ignore]
+fn live_stream_docker_tools() {
+    if !on() || std::env::var("TERN_DOCKER_TEST").is_err() { return }
+    let _g = crate::core::store::STATE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = std::env::temp_dir().join(format!("tern-live-dkstate-{}", std::process::id())); std::fs::create_dir_all(&dir).unwrap();
+    let state = dir.join("state.json");
+    let bin = std::env::current_dir().unwrap().join("target/debug/tern-native");
+    unsafe { std::env::set_var("TERN_NATIVE_STATE", &state); std::env::set_var("TERN_DB_MCP_BIN", &bin); std::env::remove_var("TERN_DB_SOCKET"); std::env::remove_var("TERN_DOCKER_BIN"); }
+    let cwd = std::env::temp_dir().join(format!("tern-live-dk-{}", std::process::id())); let _ = std::fs::remove_dir_all(&cwd); std::fs::create_dir_all(&cwd).unwrap();
+    let _ = std::process::Command::new("git").arg("init").arg("-q").current_dir(&cwd).status();
+    std::fs::write(&state, json!({"projects": [{"id": "p", "name": "dk", "root": cwd.to_string_lossy(), "color": "#7aa2ff"}], "activeId": "p", "settings": {"theme": "dark", "fontSize": 14, "claudeMode": "acceptEdits"}, "layout": {"tree": 264, "claude": 400, "term": 240, "claudeDock": "side", "claudeH": 320}}).to_string()).unwrap();
+    crate::core::db::mcp::listen();
+    let (tx, rx) = futures::channel::mpsc::unbounded();
+    let eng = Arc::new(Engines::default());
+    let o = StartOpts { cwd: cwd.to_string_lossy().into(), mode: "acceptEdits".into(), model: Some("haiku".into()), db_tools: true, ..Default::default() };
+    eng.start("dktools", o, tx).expect("claude starts");
+    let mut l = Live { eng, rx, id: "dktools".into(), cwd: cwd.to_string_lossy().into(), c: Convo::default(), exited: None, stderr: String::new(), ignored: BTreeSet::new() };
+    needs_mcp_time();
+    l.send("With Tern's Docker tools (not Bash): which host port does the container tern-pgtest publish? Answer with just the number.");
+    l.idle(150);
+    let names: Vec<String> = l.tools().iter().map(|t| t.name.clone()).collect();
+    assert!(names.iter().any(|n| n == "mcp__tern-db__docker_containers" || n == "mcp__tern-db__docker_inspect"), "Claude used Tern's Docker tools: {names:?}");
+    assert!(!l.c.msgs.iter().any(|m| matches!(m, Msg::Perm { .. })), "reading asks nothing");
+    assert!(l.text().contains("35432"), "the answer: {}", l.text());
+    l.report();
+    let _ = std::fs::remove_dir_all(&dir);
+}

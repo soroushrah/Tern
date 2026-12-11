@@ -185,6 +185,13 @@ pub fn summarize(name: &str, input: &Value, root: &str) -> Summary {
         "Skill" => plain(s(if input["skill"].is_null() { &input["name"] } else { &input["skill"] })),
         _ => {
             // Tern's database tools: what Claude looks at or runs
+            if let Some(t) = name.strip_prefix("mcp__tern-db__").filter(|t| t.starts_with("docker_") || t.starts_with("web_")) {
+                let s = |k: &str| input[k].as_str().unwrap_or("").to_string();
+                let what = match t { "docker_places" => "Docker · places".to_string(), "docker_containers" => "Docker · containers".to_string(), "docker_logs" => format!("Docker · logs of {}", s("container")), "docker_inspect" => format!("Docker · inspect {}", s("container")),
+                    "docker_exec" => format!("Docker · run in {}: {}", s("container"), s("command")), "docker_action" => format!("Docker · {} {}", s("action"), s("container")),
+                    "web_open" => format!("Web · open {}", s("url")), "web_read" => "Web · read the page".into(), "web_console" => "Web · console errors".into(), "web_screenshot" => "Web · screenshot".into(), "web_reload" => "Web · reload".into(), "web_pages" => "Web · pages".into(), x => x.to_string() };
+                return plain(what.chars().take(160).collect());
+            }
             if let Some(t) = name.strip_prefix("mcp__tern-db__") {
                 let sql = input["sql"].as_str().map(|s| s.split_whitespace().collect::<Vec<_>>().join(" ")).unwrap_or_default();
                 let what = match t { "db_connections" => "Database · connections".to_string(), "db_schema" => format!("Database · schema{}", [input["database"].as_str(), input["table"].as_str()].iter().flatten().map(|x| format!(" {x}")).collect::<String>()),

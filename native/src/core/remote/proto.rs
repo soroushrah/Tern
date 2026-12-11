@@ -24,6 +24,11 @@ pub enum Msg {
     Resp { id: u64, ok: Option<Value>, err: Option<String> },
     /// a Claude session's output, numbered so a guest that was away gets what it missed
     Ev { sid: String, seq: u64, ev: SessEv },
+    /// guest → host, first on an extra stream: connect it to this address on the host (pages loaded through the other
+    /// Mac); then the stream carries the bytes both ways
+    Tunnel { host: String, port: u16 },
+    TunnelOk,
+    TunnelErr { why: String },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]

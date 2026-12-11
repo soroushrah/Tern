@@ -1,0 +1,94 @@
+//! Pages of a remote project loaded "through the other Mac": a small proxy on this Mac (127.0.0.1, a free port, one per
+//! remote Mac) whose every connection becomes a stream over Tern's encrypted link and comes out on the other Mac. So
+//! http://localhost:3000, or an address only that Mac's network (office, VPN) reaches, loads as the other Mac sees it.
+//! It speaks HTTP (CONNECT, and plain requests) for Tern's web panel and SOCKS5 for Chrome, on the same port. WebKit never
+//! sends `localhost` to a proxy, so the web panel asks for `localhost.tern`, which becomes the other Mac's localhost here.
+//! Names are looked up on the other Mac. Only TCP (web pages and WebSockets), nothing else.
+use std::collections::HashMap;
+use std::sync::Mutex;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+static PROXIES: Mutex<Option<HashMap<String, u16>>> = Mutex::new(None);
+
+/// The proxy for a remote Mac (started the first time): its port on 127.0.0.1.
+pub fn port_for(mac: &str) -> Result<u16, String> {
+    if let Some(p) = PROXIES.lock().unwrap().as_ref().and_then(|m| m.get(mac).copied()) { return Ok(p) }
+    let port = super::rt().block_on(start(super::link(mac)?))?;
+    PROXIES.lock().unwrap().get_or_insert_with(HashMap::new).insert(mac.to_string(), port);
+    Ok(port)
+}
+
+/// A proxy for this link on a free port of 127.0.0.1.
+pub async fn start(link: super::client::Link) -> Result<u16, String> {
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.map_err(|e| e.to_string())?;
+    let port = listener.local_addr().map_err(|e| e.to_string())?.port();
+    tokio::spawn(async move { while let Ok((s, _)) = listener.accept().await { let l = link.clone(); tokio::spawn(async move { let _ = serve(s, l).await; }); } });
+    Ok(port)
+}
+
+/// The stand-in name for the other Mac's localhost (WebKit sends no `localhost` to a proxy).
+pub const LOCAL_ALIAS: &str = "localhost.tern";
+fn real_host(h: &str) -> String { if h.eq_ignore_ascii_case(LOCAL_ALIAS) { "localhost".into() } else { h.to_string() } }
+
+/// One browser connection: HTTP (CONNECT host:port, or a plain request with a full URL) or SOCKS5, then a stream
+/// through the other Mac.
+async fn serve(mut s: tokio::net::TcpStream, link: super::client::Link) -> std::io::Result<()> {
+    let mut first = [0u8; 1];
+    if s.peek(&mut first).await? == 0 { return Ok(()) }
+    if first[0] != 5 { return serve_http(s, link).await }
+    let mut h = [0u8; 2]; s.read_exact(&mut h).await?;
+    let mut methods = vec![0u8; h[1] as usize]; s.read_exact(&mut methods).await?;
+    s.write_all(&[5, 0]).await?;
+    let mut r = [0u8; 4]; s.read_exact(&mut r).await?;
+    if r[1] != 1 { s.write_all(&[5, 7, 0, 1, 0, 0, 0, 0, 0, 0]).await?; return Ok(()) }
+    let host = match r[3] {
+        1 => { let mut a = [0u8; 4]; s.read_exact(&mut a).await?; std::net::Ipv4Addr::from(a).to_string() }
+        3 => { let mut n = [0u8; 1]; s.read_exact(&mut n).await?; let mut d = vec![0u8; n[0] as usize]; s.read_exact(&mut d).await?; String::from_utf8_lossy(&d).to_string() }
+        4 => { let mut a = [0u8; 16]; s.read_exact(&mut a).await?; std::net::Ipv6Addr::from(a).to_string() }
+        _ => return Ok(()),
+    };
+    let mut p = [0u8; 2]; s.read_exact(&mut p).await?;
+    let port = u16::from_be_bytes(p);
+    let (mut send, mut recv) = match link.tunnel(&real_host(&host), port).await {
+        Ok(x) => x,
+        Err(_) => { s.write_all(&[5, 5, 0, 1, 0, 0, 0, 0, 0, 0]).await?; return Ok(()) }
+    };
+    s.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
+    let (mut sr, mut sw) = s.into_split();
+    let up = async { let _ = tokio::io::copy(&mut sr, &mut send).await; let _ = send.finish(); };
+    let down = async { let _ = tokio::io::copy(&mut recv, &mut sw).await; let _ = sw.shutdown().await; };
+    tokio::join!(up, down);
+    Ok(())
+}
+
+/// HTTP proxy: `CONNECT host:port` tunnels; a plain request (`GET http://host:port/…`) goes to that host as it is.
+async fn serve_http(mut s: tokio::net::TcpStream, link: super::client::Link) -> std::io::Result<()> {
+    let mut head = Vec::new(); let mut buf = [0u8; 4096];
+    while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+        let n = s.read(&mut buf).await?; if n == 0 { return Ok(()) }
+        head.extend_from_slice(&buf[..n]);
+        if head.len() > 64 * 1024 { return Ok(()) }
+    }
+    let line = String::from_utf8_lossy(head.split(|b| *b == b'\n').next().unwrap_or(&[])).trim().to_string();
+    let mut it = line.split_whitespace();
+    let (method, target) = (it.next().unwrap_or(""), it.next().unwrap_or(""));
+    let connect = method.eq_ignore_ascii_case("CONNECT");
+    let hostport = if connect { target.to_string() } else { target.split("://").nth(1).unwrap_or("").split('/').next().unwrap_or("").to_string() };
+    let (host, port) = match hostport.rsplit_once(':') { Some((h, p)) if p.parse::<u16>().is_ok() => (h.trim_matches(|c| c == '[' || c == ']').to_string(), p.parse().unwrap()), _ => (hostport.clone(), if connect { 443 } else { 80 }) };
+    let (mut send, mut recv) = match link.tunnel(&real_host(&host), port).await {
+        Ok(x) => x,
+        Err(e) => { s.write_all(format!("HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nThe other Mac could not reach {host}:{port} ({e})\n").as_bytes()).await?; return Ok(()) }
+    };
+    if connect {
+        s.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n").await?;
+        let end = head.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+        if head.len() > end { send.write_all(&head[end..]).await.map_err(std::io::Error::other)?; }
+    } else {
+        send.write_all(&head).await.map_err(std::io::Error::other)?;
+    }
+    let (mut sr, mut sw) = s.into_split();
+    let up = async { let _ = tokio::io::copy(&mut sr, &mut send).await; let _ = send.finish(); };
+    let down = async { let _ = tokio::io::copy(&mut recv, &mut sw).await; let _ = sw.shutdown().await; };
+    tokio::join!(up, down);
+    Ok(())
+}

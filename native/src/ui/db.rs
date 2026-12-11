@@ -147,7 +147,7 @@ impl Workspace {
         std::thread::spawn(move || { let r = crate::core::remote::call(&root, "dbstore", serde_json::json!({"op": "get"})); crate::core::remote::emit_db(format!("store\u{1}{mac}"), r); });
     }
     /// Change where the active project's connections are kept: this Mac's store, or the other Mac's (`remote`).
-    fn db_store_edit(&mut self, remote: bool, a: Value) {
+    pub(crate) fn db_store_edit(&mut self, remote: bool, a: Value) {
         let mac = self.project().and_then(|p| db_where(&p.root)).map(|x| x.0);
         match (remote, mac) {
             (true, Some(mac)) => {
@@ -395,6 +395,9 @@ impl Workspace {
     /// An answer from a database request.
     pub fn on_db(&mut self, tag: String, r: Result<Value, String>, window: &mut Window, cx: &mut Context<Self>) {
         let parts: Vec<&str> = tag.split('\u{1}').collect();
+        // the Docker view's and the web panel's answers come the same way
+        if parts.first() == Some(&"dk") { self.on_docker(&parts[1..], r, cx); return }
+        if parts.first() == Some(&"web") { self.on_web(&parts[1..], r, cx); return }
         match parts.as_slice() {
             ["dbs", conn] => { self.db.busy.remove(*conn); self.db.databases.insert(conn.to_string(), r.map(|v| v["databases"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default()));
                 // one database set on the connection: open it
