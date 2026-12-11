@@ -17,7 +17,7 @@ pub enum Msg {
     /// host → guest: its user is being asked
     Waiting,
     /// host → guest: in; the host's home folder (to browse from)
-    Welcome { home: String },
+    Welcome { home: String, #[serde(default)] name: String },
     /// host → guest: not let in, and why
     Denied { why: String },
     Req { id: u64, op: Op },
@@ -42,7 +42,7 @@ pub enum Op {
     /// one of Tern's helpers, run on that Mac (`remote::host::call`): history, slash, shell, index, search_text…
     Call { f: String, args: Value },
     /// a terminal on that Mac: a login shell, or a command; its output comes back as session events (Bytes)
-    PtyOpen { tid: String, cwd: String, cmd: Option<String>, rows: u16, cols: u16, task_env: bool },
+    PtyOpen { tid: String, cwd: String, cmd: Option<String>, rows: u16, cols: u16, task_env: bool, #[serde(default)] java_home: String, #[serde(default)] android_home: String },
     /// a program on that Mac with plain pipes (a language server); its output comes back as Bytes, input with PtyIn
     ProcOpen { tid: String, bin: String, args: Vec<String>, cwd: String },
     PtyIn { tid: String, data: String },

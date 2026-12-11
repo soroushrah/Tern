@@ -18,14 +18,23 @@ pub enum HostEv {
     Joined { name: String, id: String },
     Left { name: String, id: String },
     WrongPassword { name: String, locked_min: Option<u64> },
+    /// the question is over (answered, or nobody answered in time): its card goes away
+    AskEnded { ask: u64, timed_out: bool },
 }
 
 /// How long a question waits for an answer.
-const ASK_WAIT: std::time::Duration = std::time::Duration::from_secs(120);
+const ASK_WAIT: std::time::Duration = std::time::Duration::from_secs(if cfg!(test) { 2 } else { 120 });
 /// Output kept per session for a guest that is away (the oldest goes first).
 const LOG_MAX: usize = 50_000;
 
-struct HostSess { pid: u32, stdin: Option<Box<dyn Write + Send>>, pty: Option<Box<dyn portable_pty::MasterPty + Send>>, log: VecDeque<(u64, SessEv)>, next: u64, sink: Option<(u64, mpsc::UnboundedSender<Msg>)>, done: bool }
+/// Input for a program, written by a thread of its own: a program that is busy and not reading (a language server
+/// indexing) must never hold up anything else here (it used to block the lock every session and terminal needs).
+fn input(mut w: Box<dyn Write + Send>) -> std::sync::mpsc::Sender<Vec<u8>> {
+    let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    std::thread::spawn(move || { while let Ok(b) = rx.recv() { if w.write_all(&b).and_then(|_| w.flush()).is_err() { break } } });
+    tx
+}
+struct HostSess { pid: u32, stdin: Option<std::sync::mpsc::Sender<Vec<u8>>>, pty: Option<Box<dyn portable_pty::MasterPty + Send>>, log: VecDeque<(u64, SessEv)>, next: u64, sink: Option<(u64, mpsc::UnboundedSender<Msg>)>, done: bool }
 
 pub struct Inner {
     dir: PathBuf,
@@ -107,7 +116,7 @@ async fn let_in(inner: &Arc<Inner>, guest: &str, send: &mut iroh::endpoint::Send
     let Ok(Msg::Hello { name, version, .. }) = read_msg(recv).await else { return None };
     let name: String = name.chars().take(80).collect();
     if version != VERSION { let _ = write_msg(send, &Msg::Denied { why: format!("The other Mac has a different Tern (protocol {version}, here {VERSION}). Update both to the same version.") }).await; return None }
-    let welcome = |home: String| Msg::Welcome { home };
+    let welcome = |home: String| Msg::Welcome { home, name: inner.name.clone() };
     let home = std::env::var("HOME").unwrap_or_else(|_| "/".into());
     if inner.cfg.lock().unwrap().is_trusted(guest) {
         inner.cfg.lock().unwrap().trust(guest, &name, now_ms()); inner.cfg.lock().unwrap().save_in(&inner.dir);
@@ -137,12 +146,15 @@ async fn let_in(inner: &Arc<Inner>, guest: &str, send: &mut iroh::endpoint::Send
     inner.asks.lock().unwrap().insert(ask, tx);
     write_msg(send, &Msg::Waiting).await.ok()?;
     (inner.ui)(HostEv::Ask { ask, name: name.clone(), id: guest.to_string() });
-    let allowed = tokio::time::timeout(ASK_WAIT, rx).await.ok().and_then(|r| r.ok()).unwrap_or(false);
+    let answer = tokio::time::timeout(ASK_WAIT, rx).await;
+    let timed_out = answer.is_err();
+    let allowed = answer.ok().and_then(|r| r.ok()).unwrap_or(false);
     inner.asks.lock().unwrap().remove(&ask);
+    (inner.ui)(HostEv::AskEnded { ask, timed_out });
     if allowed {
         { let mut c = inner.cfg.lock().unwrap(); c.trust(guest, &name, now_ms()); c.save_in(&inner.dir); }
         write_msg(send, &welcome(home)).await.ok()?; Some(name)
-    } else { let _ = write_msg(send, &Msg::Denied { why: "Not allowed on the other Mac.".into() }).await; None }
+    } else { let _ = write_msg(send, &Msg::Denied { why: if timed_out { "Nobody clicked Allow on the other Mac within 2 minutes. Try again, or connect with its password.".into() } else { "Not allowed on the other Mac.".into() } }).await; None }
 }
 
 fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T, String> + Send + 'static) -> impl std::future::Future<Output = Result<T, String>> {
@@ -173,16 +185,16 @@ async fn handle(inner: &Arc<Inner>, guest: &str, no: u64, tx: &mpsc::UnboundedSe
             let key = format!("{guest}/{sid}");
             let mut m = inner.sess.lock().unwrap();
             let s = m.get_mut(&key).filter(|s| !s.done).ok_or("not-running")?;
-            let w = s.stdin.as_mut().ok_or("not-running")?;
-            w.write_all(line.as_bytes()).and_then(|_| w.write_all(b"\n")).and_then(|_| w.flush()).map_err(|e| format!("not-running: {e}"))?;
+            let mut b = line.into_bytes(); b.push(b'\n');
+            s.stdin.as_ref().ok_or("not-running")?.send(b).map_err(|_| "not-running".to_string())?;
             json!(true)
         }
         Op::Call { f, args } => { let g = guest.to_string(); let _ = g; blocking(move || call(&f, &args)).await? }
-        Op::PtyOpen { tid, cwd, cmd, rows, cols, task_env } => {
+        Op::PtyOpen { tid, cwd, cmd, rows, cols, task_env, java_home, android_home } => {
             let key = format!("{guest}/{tid}");
             let running = inner.sess.lock().unwrap().get(&key).is_some_and(|s| !s.done);
             if running { if let Some(s) = inner.sess.lock().unwrap().get_mut(&key) { s.sink = Some((no, tx.clone())); } return Ok(json!("attached")) }
-            spawn_pty(inner, &key, &tid, &cwd, cmd.as_deref(), rows, cols, task_env, no, tx)?;
+            spawn_pty(inner, &key, &tid, &cwd, cmd.as_deref(), rows, cols, task_env.then_some((java_home.as_str(), android_home.as_str())), no, tx)?;
             json!("started")
         }
         Op::ProcOpen { tid, bin, args, cwd } => {
@@ -196,7 +208,7 @@ async fn handle(inner: &Arc<Inner>, guest: &str, no: u64, tx: &mpsc::UnboundedSe
             let key = format!("{guest}/{tid}");
             let mut m = inner.sess.lock().unwrap();
             let s = m.get_mut(&key).filter(|s| !s.done).ok_or("not-running")?;
-            let w = s.stdin.as_mut().ok_or("not-running")?; w.write_all(&b).and_then(|_| w.flush()).map_err(|e| e.to_string())?;
+            s.stdin.as_ref().ok_or("not-running")?.send(b).map_err(|_| "not-running".to_string())?;
             json!(true)
         }
         Op::PtyResize { tid, rows, cols } => {
@@ -228,7 +240,7 @@ fn spawn_claude(inner: &Arc<Inner>, key: &str, sid: &str, args: &[String], cwd: 
         .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| format!("Could not start claude on the other Mac: {e}"))?;
     let pid = child.id();
     let (stdout, stderr) = (child.stdout.take().unwrap(), child.stderr.take().unwrap());
-    inner.sess.lock().unwrap().insert(key.to_string(), HostSess { pid, stdin: child.stdin.take().map(|s| Box::new(s) as Box<dyn Write + Send>), pty: None, log: VecDeque::new(), next: 0, sink: Some((no, tx.clone())), done: false });
+    inner.sess.lock().unwrap().insert(key.to_string(), HostSess { pid, stdin: child.stdin.take().map(|s| input(Box::new(s))), pty: None, log: VecDeque::new(), next: 0, sink: Some((no, tx.clone())), done: false });
     let push = { let inner = inner.clone(); let (key, sid) = (key.to_string(), sid.to_string()); move |ev: SessEv| {
         let mut m = inner.sess.lock().unwrap();
         let Some(s) = m.get_mut(&key).filter(|s| s.pid == pid) else { return };
@@ -250,7 +262,7 @@ fn spawn_claude(inner: &Arc<Inner>, key: &str, sid: &str, args: &[String], cwd: 
 
 /// A terminal on this Mac for a guest: a login shell (or a command in it), like Tern's own terminal.
 #[allow(clippy::too_many_arguments)]
-fn spawn_pty(inner: &Arc<Inner>, key: &str, tid: &str, cwd: &str, cmd: Option<&str>, rows: u16, cols: u16, task_env: bool, no: u64, tx: &mpsc::UnboundedSender<Msg>) -> Result<(), String> {
+fn spawn_pty(inner: &Arc<Inner>, key: &str, tid: &str, cwd: &str, cmd: Option<&str>, rows: u16, cols: u16, task_env: Option<(&str, &str)>, no: u64, tx: &mpsc::UnboundedSender<Msg>) -> Result<(), String> {
     use portable_pty::{native_pty_system, CommandBuilder, PtySize};
     use std::io::Read;
     let pair = native_pty_system().openpty(PtySize { rows: rows.max(2), cols: cols.max(10), pixel_width: 0, pixel_height: 0 }).map_err(|e| e.to_string())?;
@@ -258,13 +270,14 @@ fn spawn_pty(inner: &Arc<Inner>, key: &str, tid: &str, cwd: &str, cmd: Option<&s
     c.arg("-l"); if let Some(x) = cmd { c.arg("-i"); c.arg("-c"); c.arg(x); }
     c.cwd(cwd); c.env("TERM", "xterm-256color"); c.env("PATH", crate::backend::extras::full_path());
     // builds (Gradle, Xcode) need this Mac's JDK and SDK
-    if task_env { let tc = crate::core::files::run::toolchain_impl(cwd, "", ""); for (k, v) in crate::core::files::run::task_env(&tc) { c.env(k, v); } }
+    // (the project's own JDK / SDK when set: paths on this Mac)
+    if let Some((jh, ah)) = task_env { let tc = crate::core::files::run::toolchain_impl(cwd, jh, ah); for (k, v) in crate::core::files::run::task_env(&tc) { c.env(k, v); } }
     let mut child = pair.slave.spawn_command(c).map_err(|e| format!("Could not open a terminal on the other Mac: {e}"))?;
     drop(pair.slave);
     let pid = child.process_id().unwrap_or(0);
     let mut reader = pair.master.try_clone_reader().map_err(|e| e.to_string())?;
     let writer = pair.master.take_writer().map_err(|e| e.to_string())?;
-    inner.sess.lock().unwrap().insert(key.to_string(), HostSess { pid, stdin: Some(writer), pty: Some(pair.master), log: VecDeque::new(), next: 0, sink: Some((no, tx.clone())), done: false });
+    inner.sess.lock().unwrap().insert(key.to_string(), HostSess { pid, stdin: Some(input(writer)), pty: Some(pair.master), log: VecDeque::new(), next: 0, sink: Some((no, tx.clone())), done: false });
     let (inner2, key2, tid2) = (inner.clone(), key.to_string(), tid.to_string());
     let push = move |ev: SessEv| {
         let mut m = inner2.sess.lock().unwrap();
@@ -323,7 +336,7 @@ fn spawn_proc(inner: &Arc<Inner>, key: &str, tid: &str, bin: &str, args: &[Strin
     let mut child = Command::new(bin).args(args).current_dir(cwd).env("PATH", crate::backend::extras::full_path()).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|e| e.to_string())?;
     let pid = child.id();
     let mut out = child.stdout.take().ok_or("no output")?;
-    inner.sess.lock().unwrap().insert(key.to_string(), HostSess { pid, stdin: child.stdin.take().map(|s| Box::new(s) as Box<dyn Write + Send>), pty: None, log: VecDeque::new(), next: 0, sink: Some((no, tx.clone())), done: false });
+    inner.sess.lock().unwrap().insert(key.to_string(), HostSess { pid, stdin: child.stdin.take().map(|s| input(Box::new(s))), pty: None, log: VecDeque::new(), next: 0, sink: Some((no, tx.clone())), done: false });
     let (inner2, key2, tid2) = (inner.clone(), key.to_string(), tid.to_string());
     let push = move |ev: SessEv| {
         let mut m = inner2.sess.lock().unwrap();

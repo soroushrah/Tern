@@ -59,11 +59,13 @@ plutil -replace 0.BundleIsRelocatable -bool NO "$STAGE/components.plist"
 pkgbuild --root "$STAGE/pkgroot" --component-plist "$STAGE/components.plist" --scripts "$STAGE/scripts" --identifier dev.tern.ide.pkg --version "$VERSION" --install-location / "$OUT/Tern-$VERSION.pkg" >/dev/null
 # .dmg: drag to Applications (then Tern menu → Install 'tern' Command…)
 cp -R "$APP" "$STAGE/dmg/Tern.app"; ln -s /Applications "$STAGE/dmg/Applications"
-# hdiutil sometimes fails with "Resource busy" (it did on a GitHub runner for v0.1.5): try again, and show why it failed
+# the designed window (background with the arrow and the first-launch help, icons in place): scripts/dmg/make-dmg.sh
+# (Finder lays it out; a plain .dmg when Finder cannot be driven). hdiutil sometimes fails with "Resource busy" (it did
+# on a GitHub runner for v0.1.5): try again
 ok=0
 for try in 1 2 3 4 5; do
-  if hdiutil create -quiet -volname "Tern" -srcfolder "$STAGE/dmg" -ov -format UDZO "$OUT/Tern-$VERSION.dmg"; then ok=1; break; fi
-  echo "hdiutil failed (try $try); trying again" >&2; sleep $((try * 3))
+  if scripts/dmg/make-dmg.sh "$STAGE/dmg/Tern.app" "$OUT/Tern-$VERSION.dmg"; then ok=1; break; fi
+  echo "making the .dmg failed (try $try); trying again" >&2; sleep $((try * 3))
 done
 [ "$ok" = 1 ] || { echo "could not make the .dmg" >&2; exit 1; }
 rm -rf "$STAGE"

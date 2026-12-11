@@ -40,7 +40,8 @@ impl Workspace {
         use portable_pty::{native_pty_system, CommandBuilder, PtySize};
         // a folder of another Mac: the shell runs there (its JDK and SDK for builds)
         if crate::core::remote::is_remote(cwd) {
-            crate::core::remote::pty_open(id, cwd, cmd.map(str::to_string), rows, cols, !env.is_empty())?;
+            let te = (!env.is_empty()).then(|| { let g = |k: &str| env.iter().find(|x| x.0 == k).map(|x| x.1.clone()).unwrap_or_default(); (g("TERN_JAVA_HOME"), g("TERN_ANDROID_HOME")) });
+            crate::core::remote::pty_open(id, cwd, cmd.map(str::to_string), rows, cols, te)?;
             return Ok(Pty { writer: Box::new(RemoteIn(id.to_string())), master: None, child: None, remote: Some(id.to_string()) })
         }
         let pair = native_pty_system().openpty(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 }).map_err(|e| e.to_string())?;
@@ -82,7 +83,7 @@ impl Workspace {
         let id = format!("r{}", crate::core::store::uid());
         let jh = p.java_home.clone().filter(|x| !x.is_empty()).unwrap_or(self.saved.settings.java_home.clone()); let ah = p.android_home.clone().filter(|x| !x.is_empty()).unwrap_or(self.saved.settings.android_home.clone());
         // on another Mac its own toolchain is used (a marker asks for it there)
-        let env = if crate::core::remote::is_remote(&p.root) { if t.heavy || !t.needs.is_empty() { vec![("TERN_TASK_ENV".to_string(), "1".to_string())] } else { vec![] } } else if t.heavy || !t.needs.is_empty() { let tc = crate::core::files::run::toolchain_impl(&p.root, &jh, &ah); crate::core::files::run::task_env(&tc) } else { vec![] };
+        let env = if crate::core::remote::is_remote(&p.root) { if t.heavy || !t.needs.is_empty() { vec![("TERN_JAVA_HOME".to_string(), p.java_home.clone().unwrap_or_default()), ("TERN_ANDROID_HOME".to_string(), p.android_home.clone().unwrap_or_default())] } else { vec![] } } else if t.heavy || !t.needs.is_empty() { let tc = crate::core::files::run::toolchain_impl(&p.root, &jh, &ah); crate::core::files::run::task_env(&tc) } else { vec![] };
         self.terms.push(TermTab { id: id.clone(), proj: p.id.clone(), title: t.title.clone(), cmd: Some(t.cmd.clone()), cwd: p.root.clone(), surf: TermSurface::new(cx), pty: None, run: Some(RunState::Queued), heavy: t.heavy, after, env });
         self.active_term = Some(id.clone()); self.show_term = true;
         self.schedule(cx); cx.notify();
@@ -122,6 +123,12 @@ impl Workspace {
             if !go { break }
             cx.background_executor().timer(std::time::Duration::from_secs(4)).await;
         }).detach();
+    }
+    /// A terminal tab dropped onto another: it takes that place.
+    pub fn move_term(&mut self, from: &str, to: &str, cx: &mut Context<Self>) {
+        let (Some(i), Some(j)) = (self.terms.iter().position(|x| x.id == from), self.terms.iter().position(|x| x.id == to)) else { return };
+        if i == j { return }
+        let t = self.terms.remove(i); self.terms.insert(j, t); cx.notify();
     }
     pub fn close_term(&mut self, id: &str, cx: &mut Context<Self>) {
         if let Some(i) = self.terms.iter().position(|t| t.id == id) { if let Some(mut p) = self.terms.remove(i).pty { p.kill(); } }
@@ -196,7 +203,9 @@ impl Workspace {
             }
         }
         let renaming = self.term_rename.clone();
+        let order: Vec<String> = self.proj_terms().map(|x| x.id.clone()).collect(); let tt = *t;
         let tabs = self.proj_terms().map(|x| { let on = Some(&x.id) == active.as_ref(); let (id, cl) = (x.id.clone(), x.id.clone());
+            let (drag_id, drop_id, over_id, order) = (x.id.clone(), x.id.clone(), x.id.clone(), order.clone());
             let ren = renaming.as_ref().filter(|(r, _)| *r == x.id).map(|(_, i)| i.clone());
             div().id(SharedString::from(format!("tt-{}", x.id))).h(px(30.)).max_w(px(200.)).flex().items_center().gap(px(7.)).px(px(10.)).rounded(px(9.)).text_size(px(13.)).font_weight(gpui_kit::FontWeight::MEDIUM)
                 .when(on, |d| d.bg(t.island2).text_color(t.tx)).when(!on, |d| d.text_color(t.mu).hover(|s| s.bg(t.hover)))
@@ -205,6 +214,10 @@ impl Workspace {
                 .when_some(ren.clone(), |d, inp| d.max_w(px(240.)).child(div().w(px(150.)).child(gpui_component::input::Input::new(&inp).xsmall().appearance(false))))
                 .child(div().id(SharedString::from(format!("ttx-{}", x.id))).rounded(px(4.)).hover(|s| s.bg(t.bd2)).child(icon("x", 12., t.fa)).on_click(cx.listener(move |w, _, _, cx| { cx.stop_propagation(); w.close_term(&cl, cx); })))
                 .relative().child(probe(format!("tt-{}", x.id)))
+                // drag a tab onto another to put it there, like session tabs
+                .on_drag(crate::ui::chat::TabDrag { kind: "term", id: drag_id, title: x.title.clone() }, move |d, _, _, cx| cx.new(|_| crate::ui::chat::DragGhost { title: d.title.clone(), t: tt }))
+                .drag_over::<crate::ui::chat::TabDrag>(move |st, d: &crate::ui::chat::TabDrag, _, _| { let (f, t2) = (order.iter().position(|x| *x == d.id), order.iter().position(|x| *x == over_id)); match (d.kind, f, t2) { ("term", Some(f), Some(t2)) if f != t2 => if f < t2 { st.border_r_2().border_color(tt.clay) } else { st.border_l_2().border_color(tt.clay) }, _ => st } })
+                .on_drop(cx.listener(move |w, d: &crate::ui::chat::TabDrag, _, cx| { if d.kind == "term" { w.move_term(&d.id, &drop_id, cx); } }))
                 .on_click(cx.listener(move |w, e: &gpui_kit::ClickEvent, window, cx| { if w.term_rename.as_ref().is_some_and(|(r, _)| *r == id) { return } if e.click_count() >= 2 { w.start_term_rename(&id, window, cx); } else { w.pick_term(&id, cx); } })) }).collect::<Vec<_>>();
         let vsel = active.as_ref().and_then(|a| self.terms.iter_mut().find(|x| &x.id == a)).and_then(|x| { let s = x.surf.sel; cliterm::view_sel(&mut x.surf.parser, s) });
         let cur = active.as_ref().and_then(|a| self.terms.iter().find(|x| &x.id == a));

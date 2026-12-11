@@ -55,6 +55,29 @@
   .card h3 { margin: 0 0 8px; font-size: 18px; }
   .card p { margin: 0; color: var(--mu); font-size: 15px; }
 
+  .guide { position: fixed; inset: 0; z-index: 50; background: rgba(6,7,10,.62); backdrop-filter: blur(6px); display: grid; place-items: center; padding: 20px; }
+  .guide[hidden] { display: none; }
+  .guide-card { position: relative; width: min(560px, 100%); max-height: calc(100vh - 40px); overflow: auto; background: var(--island); border: 1px solid var(--bd); border-radius: 20px; padding: 30px 30px 22px; box-shadow: 0 40px 120px rgba(0,0,0,.6); text-align: left; animation: pop .22s ease-out; }
+  @keyframes pop { from { transform: translateY(10px) scale(.98); opacity: 0 } to { transform: none; opacity: 1 } }
+  .guide-x { position: absolute; top: 14px; right: 14px; width: 32px; height: 32px; border-radius: 10px; border: 0; background: var(--island2); color: var(--mu); cursor: pointer; font-size: 14px; }
+  .guide-x:hover { color: var(--tx); }
+  .guide-icon { width: 56px; height: 56px; border-radius: 14px; }
+  .guide-card h3 { margin: 12px 0 2px; font-size: 22px; }
+  .guide-sub { margin: 0 0 18px; color: var(--mu); }
+  .guide-steps { list-style: none; margin: 0; padding: 0; display: grid; gap: 12px; }
+  .guide-steps li { display: flex; gap: 14px; background: var(--island2); border: 1px solid var(--bd); border-radius: 14px; padding: 14px 16px; }
+  .guide-steps .n { flex: none; width: 28px; height: 28px; border-radius: 50%; background: var(--clay); color: var(--on-clay); font-weight: 700; display: grid; place-items: center; font-size: 14px; }
+  .guide-steps strong { display: block; color: var(--tx); }
+  .guide-steps span { color: var(--mu); font-size: 15px; }
+  .guide-steps .drag { display: inline-flex; align-items: center; gap: 8px; margin-left: 4px; vertical-align: middle; }
+  .guide-steps .drag img { width: 22px; height: 22px; border-radius: 5px; }
+  .guide-steps .drag i { color: var(--clay); font-style: normal; font-weight: 700; }
+  .guide-steps .apps { background: rgba(122,162,255,.15); color: var(--blue); padding: 1px 8px; border-radius: 6px; font-size: 13px; }
+  .path { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 10px 0 12px; }
+  .path b { background: rgba(224,138,99,.14); color: var(--clay); border: 1px solid rgba(224,138,99,.35); border-radius: 8px; padding: 3px 10px; font-size: 13px; font-weight: 600; }
+  .path i { color: var(--fa); font-style: normal; }
+  .btn.small { height: 36px; padding: 0 14px; font-size: 14px; border-radius: 10px; }
+  .guide-foot { margin: 16px 0 0; color: var(--fa); font-size: 13px; }
   ol.steps { list-style: none; padding: 0; margin: 0; display: grid; gap: 14px; counter-reset: s; }
   ol.steps li { counter-increment: s; background: var(--island); border: 1px solid var(--bd); border-radius: 14px; padding: 18px 20px 18px 64px; position: relative; color: var(--mu); }
   ol.steps li::before { content: counter(s); position: absolute; left: 20px; top: 16px; width: 30px; height: 30px; border-radius: 50%; background: var(--clay); color: var(--on-clay); font-weight: 700; display: grid; place-items: center; }
@@ -93,7 +116,7 @@
     <h1>A light Mac IDE with<br>Claude Code built in</h1>
     <p class="lead">Your JetBrains keymap, a real editor, and Claude Code's full chat in one window. Drawn on the GPU, Tern runs in about 100 MB of memory.</p>
     <div class="ctas">
-      <a class="btn primary" id="download" href="https://github.com/soroushrah/Tern/releases/latest/download/Tern.pkg">Download for Mac</a>
+      <a class="btn primary dl" id="download" href="https://github.com/soroushrah/Tern/releases/latest/download/Tern.dmg">Download for Mac</a>
       <a class="btn ghost" href="https://github.com/soroushrah/Tern">View on GitHub</a>
     </div>
     <div class="meta"><span id="version">Latest release</span> · macOS 13 or newer · Apple silicon (M1 and newer) · Free and open source (MIT)</div>
@@ -127,8 +150,8 @@
         <h2>Install</h2>
         <p class="sub">Tern needs a Mac with an Apple chip and macOS 13 or newer.</p>
         <ol class="steps">
-          <li><strong>Download</strong> <a id="dl-pkg" href="https://github.com/soroushrah/Tern/releases/latest/download/Tern.pkg">the installer</a> and run it. It puts Tern in Applications and adds the <code class="inline">tern</code> command, so <code class="inline">tern .</code> opens a folder from Terminal. Tern is not notarized yet: if macOS refuses to open the installer, right-click it and choose Open. Prefer to drag the app yourself? Use <a id="dl-dmg" href="https://github.com/soroushrah/Tern/releases/latest/download/Tern.dmg">the disk image</a>, then Tern menu → Install 'tern' Command….</li>
-          <li><strong>Open it.</strong> The first time, right-click Tern in Applications and choose Open.</li>
+          <li><strong>Download</strong> <a class="dl" id="dl-dmg" href="https://github.com/soroushrah/Tern/releases/latest/download/Tern.dmg">Tern.dmg</a>, open it and drag Tern into Applications. Prefer an installer? <a id="dl-pkg" href="https://github.com/soroushrah/Tern/releases/latest/download/Tern.pkg">Tern.pkg</a> also adds the <code class="inline">tern</code> command (with the .dmg: Tern menu → Install 'tern' Command…).</li>
+          <li><strong>Open it.</strong> Tern is not notarized yet, so the first time macOS may say it can't be opened: go to System Settings → Privacy &amp; Security, click <em>Open Anyway</em>, and open Tern again.</li>
           <li><strong>Claude Code.</strong> If it isn't installed or you aren't signed in, the chat shows a card that does it for you.</li>
         </ol>
       </div>
@@ -175,13 +198,36 @@ cargo run --release</pre>
   </div>
 </footer>
 
+<!-- after Download: how to install, and what to do if macOS blocks the first launch -->
+<div class="guide" id="guide" hidden>
+  <div class="guide-card" role="dialog" aria-modal="true" aria-labelledby="guide-title">
+    <button class="guide-x" aria-label="Close" onclick="closeGuide()">✕</button>
+    <img src="img/icon.png" alt="" class="guide-icon">
+    <h3 id="guide-title">Tern is downloading</h3>
+    <p class="guide-sub">Three steps and you're in.</p>
+    <ol class="guide-steps">
+      <li><span class="n">1</span><div><strong>Open Tern.dmg</strong><span>from your Downloads (or the browser's download bar).</span></div></li>
+      <li><span class="n">2</span><div><strong>Drag Tern into Applications</strong><span>in the window that opens. <span class="drag"><img src="img/icon.png" alt=""> <i>→</i> <span class="apps">Applications</span></span></span></div></li>
+      <li><span class="n">3</span><div><strong>Open Tern</strong><span>from Applications. If macOS says it can't be opened (Tern is not from the App Store yet):</span>
+        <div class="path"><b>System Settings</b><i>›</i><b>Privacy &amp; Security</b><i>›</i><b>Open Anyway</b></div>
+        <a class="btn ghost small" href="x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension">Open Privacy &amp; Security</a></div></li>
+    </ol>
+    <p class="guide-foot">Download didn't start? <a href="https://github.com/soroushrah/Tern/releases/latest/download/Tern.dmg">Download Tern.dmg</a> · or the <a href="https://github.com/soroushrah/Tern/releases/latest/download/Tern.pkg">.pkg installer</a></p>
+  </div>
+</div>
+
 <script>
+  // the download links start the download; the guide explains the next steps
+  function closeGuide() { document.getElementById('guide').hidden = true; }
+  document.querySelectorAll('a.dl').forEach(a => a.addEventListener('click', () => { setTimeout(() => { document.getElementById('guide').hidden = false; }, 250); }));
+  document.getElementById('guide').addEventListener('click', e => { if (e.target.id === 'guide') closeGuide(); });
+  document.addEventListener('keydown', e => { if (e.key === 'Escape') closeGuide(); });
   // the screenshot switch
   document.querySelectorAll('.switch button').forEach(b => b.onclick = () => {
     document.querySelectorAll('.switch button').forEach(x => x.classList.toggle('on', x === b));
     document.getElementById('shot').src = b.dataset.img;
   });
-  // the download links always work (releases/latest/download/Tern.pkg is the newest); this only shows the version number
+  // the download links always work (releases/latest/download/Tern.dmg is the newest); this only shows the version number
   fetch('https://api.github.com/repos/soroushrah/Tern/releases/latest')
     .then(r => r.ok ? r.json() : Promise.reject())
     .then(rel => { const v = (rel.tag_name || '').replace(/^v/, ''); if (v) document.getElementById('version').textContent = 'Version ' + v; })

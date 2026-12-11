@@ -920,13 +920,8 @@ impl Workspace {
                 div().flex().items_center().gap(px(6.)).pl(px(10.)).pr(px(4.)).py(px(2.)).rounded(px(999.)).bg(t.chip).border_1().border_color(t.bd).text_size(px(12.5)).text_color(t.mu).child(q.chars().take(40).collect::<String>())
                     .child(div().id(SharedString::from(format!("uq-{i}"))).text_color(t.fa).child("✕").on_click(cx.listener(move |w, _, _, cx| { w.unqueue(&s1, i); cx.notify(); }))) })).into_any_element()));
         }
-        if changed > 0 && changed != hide_changed && (!multi || focused) {
-            let s1 = sid.clone();
-            d = d.child(wrap(div().flex().items_center().gap(px(10.)).px(px(if multi { 10. } else { 12. })).py(px(if multi { 6. } else { 10. })).rounded(px(12.)).bg(t.island2).border_1().border_color(t.bd2)
-                .child(icon("diff", 16., t.clay)).child(div().flex_1().font_weight(FontWeight::MEDIUM).child(format!("{changed} file{} changed", if changed > 1 { "s" } else { "" })))
-                .child(primary(t).id("chg-review").child("Review").on_click(cx.listener(|w, _, _, cx| { w.center = crate::ui::shell::Center::Review; w.review = None; cx.notify(); })))
-                .child(iconbtn(t).id("chg-hide").hover(|s| s.bg(t.hover)).child(icon("x", 14., t.mu)).on_click(cx.listener(move |w, _, _, cx| { if let Some(u) = w.ui(&s1) { u.hide_changed = changed; } cx.notify(); }))).into_any_element()));
-        }
+        // (changed files are not a card here any more: the Review icon on the left shows how many)
+        let _ = (changed, hide_changed, focused);
         if !status_line.is_empty() { d = d.child(wrap(div().px(px(10.)).pb(px(2.)).font_family(MONO).text_size(px(12.)).text_color(t.fa).overflow_hidden().whitespace_nowrap().text_ellipsis().child(status_line).into_any_element())); }
         if s.engine.as_deref() == Some("cli") && s.cli_term.is_none() { if let Some(wt) = s.cli_wait.clone() { let s1 = sid.clone();
             d = d.child(wrap(div().flex().items_center().gap(px(10.)).px(px(12.)).py(px(10.)).rounded(px(12.)).border_1().border_color(t.amber).bg(t.amber.opacity(0.1)).text_size(px(13.5))

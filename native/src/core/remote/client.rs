@@ -11,8 +11,8 @@ use tokio::sync::{mpsc, oneshot, watch};
 #[derive(Clone, Debug, PartialEq)]
 pub enum LinkState {
     Connecting,
-    /// the other Mac's user is being asked
-    Waiting,
+    /// the other Mac's user is being asked (no_pw: a password was given but that Mac has none set)
+    Waiting { no_pw: bool },
     Online { host: String, home: String },
     /// lost or not reached; trying again
     Offline(String),
@@ -38,6 +38,8 @@ pub struct LInner {
     stop: AtomicBool,
     /// a reconnect is wanted now (instead of waiting out the pause)
     kick: tokio::sync::Notify,
+    /// a connection loop is going (one at a time: never two knocking at once)
+    running: AtomicBool,
 }
 
 #[derive(Clone)]
@@ -50,7 +52,7 @@ const CALL_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 impl Link {
     pub fn open(ep: iroh::Endpoint, target: impl Into<iroh::EndpointAddr>, name: String, password: Option<String>, events: impl Fn(String, SessEv) + Send + Sync + 'static) -> Link {
         let (state, _) = watch::channel(LinkState::Connecting);
-        let inner = Arc::new(LInner { ep, target: target.into(), name, password: Mutex::new(password), state, out: Mutex::new(None), pending: Default::default(), next: AtomicU64::new(1), sess: Default::default(), events: Box::new(events), stop: AtomicBool::new(false), kick: Default::default() });
+        let inner = Arc::new(LInner { ep, target: target.into(), name, password: Mutex::new(password), state, out: Mutex::new(None), pending: Default::default(), next: AtomicU64::new(1), sess: Default::default(), events: Box::new(events), stop: AtomicBool::new(false), kick: Default::default(), running: AtomicBool::new(true) });
         let l = Link { inner };
         let i2 = l.inner.clone();
         super::rt().spawn(async move { run(i2).await });
@@ -61,9 +63,9 @@ impl Link {
     /// Try again now, with this password (after Denied or while offline).
     pub fn retry(&self, password: Option<String>) {
         if password.is_some() { *self.inner.password.lock().unwrap() = password; }
-        let was_denied = matches!(self.state(), LinkState::Denied(_));
         self.inner.kick.notify_one();
-        if was_denied { let i2 = self.inner.clone(); super::rt().spawn(async move { run(i2).await }); }
+        // after "not let in" the loop has ended: start one again (only one at a time)
+        if !self.inner.running.swap(true, Ordering::SeqCst) { let i2 = self.inner.clone(); super::rt().spawn(async move { run(i2).await }); }
     }
     pub fn close(&self) { self.inner.stop.store(true, Ordering::Relaxed); self.inner.kick.notify_one(); if let Some(o) = self.inner.out.lock().unwrap().take() { drop(o); } }
     pub async fn call(&self, op: Op) -> Result<Value, String> { call(&self.inner, op).await }
@@ -84,9 +86,10 @@ impl Link {
         r.map(|_| ())
     }
     /// Open a terminal on the other Mac; its output comes to `events` (also after reconnects).
-    pub async fn open_pty(&self, tid: &str, cwd: String, cmd: Option<String>, rows: u16, cols: u16, task_env: bool) -> Result<(), String> {
+    pub async fn open_pty(&self, tid: &str, cwd: String, cmd: Option<String>, rows: u16, cols: u16, task_env: Option<(String, String)>) -> Result<(), String> {
         self.inner.sess.lock().unwrap().entry(tid.to_string()).or_insert(0);
-        let r = call(&self.inner, Op::PtyOpen { tid: tid.into(), cwd, cmd, rows, cols, task_env }).await;
+        let (jh, ah) = task_env.clone().unwrap_or_default();
+        let r = call(&self.inner, Op::PtyOpen { tid: tid.into(), cwd, cmd, rows, cols, task_env: task_env.is_some(), java_home: jh, android_home: ah }).await;
         if r.is_err() { self.inner.sess.lock().unwrap().remove(tid); }
         r.map(|_| ())
     }
@@ -108,10 +111,13 @@ async fn call(inner: &Arc<LInner>, op: Op) -> Result<Value, String> {
     }
 }
 fn offline_text(s: &LinkState) -> String {
-    match s { LinkState::Denied(w) => w.clone(), LinkState::Offline(w) => format!("The other Mac is not connected: {w}"), LinkState::Waiting => "Waiting for the other Mac to let you in".into(), _ => "Connecting to the other Mac…".into() }
+    match s { LinkState::Denied(w) => w.clone(), LinkState::Offline(w) => format!("The other Mac is not connected: {w}"), LinkState::Waiting { .. } => "Waiting for the other Mac to let you in".into(), _ => "Connecting to the other Mac…".into() }
 }
 
 async fn run(inner: Arc<LInner>) {
+    struct Done(Arc<LInner>);
+    impl Drop for Done { fn drop(&mut self) { self.0.running.store(false, Ordering::SeqCst); } }
+    let _done = Done(inner.clone());
     let mut tries = 0usize;
     while !inner.stop.load(Ordering::Relaxed) {
         let _ = inner.state.send_replace(LinkState::Connecting);
@@ -137,27 +143,30 @@ async fn once(inner: &Arc<LInner>) -> Result<(), Fail> {
     let host_id = conn.remote_id().to_string();
     let (mut send, mut recv) = conn.open_bi().await.map_err(|e| o(&e))?;
     write_msg(&mut send, &Msg::Hello { name: inner.name.clone(), version: VERSION, proof: None }).await.map_err(|e| o(&e))?;
+    let mut no_pw = false; let mut host_name = String::new();
     let home = loop {
         match read_msg(&mut recv).await.map_err(|_| Fail::Other("The other Mac closed the connection".into()))? {
-            Msg::Welcome { home } => break home,
+            Msg::Welcome { home, name } => { host_name = name; break home }
             Msg::Denied { why } => return Err(Fail::Denied(why)),
-            Msg::Waiting => { let _ = inner.state.send_replace(LinkState::Waiting); }
+            Msg::Waiting => { let _ = inner.state.send_replace(LinkState::Waiting { no_pw }); }
             Msg::Challenge { nonce, salt, version, .. } => {
                 if version != VERSION { return Err(Fail::Denied(format!("The other Mac has a different Tern (protocol {version}, here {VERSION}). Update both to the same version."))) }
                 let pw = inner.password.lock().unwrap().clone();
+                no_pw = pw.is_some() && salt.is_none();
                 let proof = match (pw, salt) { (Some(p), Some(s)) => { let me = inner.ep.id().to_string(); let host = host_id.clone(); Some(tokio::task::spawn_blocking(move || auth::proof(&auth::hash(&p, s.as_bytes()), &nonce, &me, &host)).await.map_err(|e| o(&e))?) } _ => None };
                 write_msg(&mut send, &Msg::Hello { name: inner.name.clone(), version: VERSION, proof }).await.map_err(|e| o(&e))?;
             }
             _ => {}
         }
     };
-    let host = conn.remote_id().fmt_short().to_string();
+    let host = if host_name.is_empty() { conn.remote_id().fmt_short().to_string() } else { host_name };
     let (tx, mut rx) = mpsc::unbounded_channel::<Msg>();
     *inner.out.lock().unwrap() = Some(tx);
+    // what was running before this connection (taken before it is announced: something started from now on is new,
+    // and asking for its missed output would find nothing there yet and end it)
+    let again: Vec<(String, u64)> = inner.sess.lock().unwrap().iter().map(|(k, v)| (k.clone(), *v)).collect();
     let _ = inner.state.send_replace(LinkState::Online { host, home });
     let writer = tokio::spawn(async move { while let Some(m) = rx.recv().await { if write_msg(&mut send, &m).await.is_err() { break } } });
-    // back after a break: each running session sends what it missed
-    let again: Vec<(String, u64)> = inner.sess.lock().unwrap().iter().map(|(k, v)| (k.clone(), *v)).collect();
     for (sid, after) in again {
         let i2 = inner.clone();
         tokio::spawn(async move { if let Err(e) = call(&i2, Op::Attach { sid: sid.clone(), after }).await { if e == "gone" { i2.sess.lock().unwrap().remove(&sid); (i2.events)(sid, SessEv::Exited(-1)); } } });
