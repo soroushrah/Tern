@@ -10,21 +10,36 @@ use gpui_kit::Context;
 /// Checks running now (Inbox item → its process group) and the ones the user stopped.
 static CHECK_PIDS: std::sync::Mutex<Vec<(String, u32)>> = std::sync::Mutex::new(Vec::new());
 static CHECK_STOPPED: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> = std::sync::LazyLock::new(Default::default);
-/// One check command in its folder: CI=1 (no watch modes or prompts), its own process group, killed past `limit`.
+/// One check command in its folder: CI=1 (no watch modes or prompts), its own process group, killed past `limit` or
+/// on Stop; its output is read on the side, so a child left holding the pipes never makes Tern wait.
 fn run_check(cmd: &str, dir: &str, limit: std::time::Duration, iid: &str) -> std::io::Result<std::process::Output> {
-    use std::os::unix::process::CommandExt;
-    let child = std::process::Command::new("/bin/zsh").args(["-lc", cmd]).current_dir(dir).env("PATH", crate::backend::extras::full_path()).env("CI", "1")
+    use std::io::Read; use std::os::unix::process::CommandExt;
+    let mut child = std::process::Command::new("/bin/zsh").args(["-lc", cmd]).current_dir(dir).env("PATH", crate::backend::extras::full_path()).env("CI", "1")
         .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).process_group(0).spawn()?;
     let pid = child.id();
-    CHECK_PIDS.lock().unwrap_or_else(|e| e.into_inner()).push((iid.to_string(), pid));
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || { let _ = tx.send(child.wait_with_output()); });
-    let r = match rx.recv_timeout(limit) {
-        Ok(r) => r,
-        Err(_) => { let _ = std::process::Command::new("/bin/kill").args(["-9", &format!("-{pid}")]).status(); let mut o = rx.recv().unwrap_or_else(|_| Err(std::io::Error::other("killed")))?; o.stderr.extend_from_slice(format!("\n(Tern stopped it after {} min: the checks' time limit)", limit.as_secs() / 60).as_bytes()); Ok(o) }
+    struct Gone(u32); impl Drop for Gone { fn drop(&mut self) { CHECK_PIDS.lock().unwrap_or_else(|e| e.into_inner()).retain(|x| x.1 != self.0); } }
+    CHECK_PIDS.lock().unwrap_or_else(|e| e.into_inner()).push((iid.to_string(), pid)); let _gone = Gone(pid);
+    let buf = std::sync::Arc::new(std::sync::Mutex::new((Vec::<u8>::new(), Vec::<u8>::new())));
+    let (mut so, mut se) = (child.stdout.take(), child.stderr.take());
+    let (b1, b2) = (buf.clone(), buf.clone());
+    let r1 = std::thread::spawn(move || { let mut v = vec![]; if let Some(o) = so.as_mut() { let _ = o.read_to_end(&mut v); } b1.lock().unwrap_or_else(|e| e.into_inner()).0 = v; });
+    let r2 = std::thread::spawn(move || { let mut v = vec![]; if let Some(o) = se.as_mut() { let _ = o.read_to_end(&mut v); } b2.lock().unwrap_or_else(|e| e.into_inner()).1 = v; });
+    let t0 = std::time::Instant::now(); let mut note = String::new();
+    let status = loop {
+        if let Some(st) = child.try_wait()? { break st }
+        let stopped = CHECK_STOPPED.lock().unwrap_or_else(|e| e.into_inner()).contains(iid);
+        if stopped || t0.elapsed() >= limit {
+            let _ = std::process::Command::new("/bin/kill").args(["-9", &format!("-{pid}")]).status();
+            note = if stopped { "\n(stopped by the user)".into() } else { format!("\n(Tern stopped it after {} min: the checks' time limit)", limit.as_secs() / 60) };
+            break child.wait()?
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
     };
-    CHECK_PIDS.lock().unwrap_or_else(|e| e.into_inner()).retain(|x| x.1 != pid);
-    r
+    // its output: what came until the pipes closed, at most 2 s more
+    let t1 = std::time::Instant::now(); while !(r1.is_finished() && r2.is_finished()) && t1.elapsed() < std::time::Duration::from_secs(2) { std::thread::sleep(std::time::Duration::from_millis(50)); }
+    let (stdout, mut stderr) = std::mem::take(&mut *buf.lock().unwrap_or_else(|e| e.into_inner()));
+    stderr.extend_from_slice(note.as_bytes());
+    Ok(std::process::Output { status, stdout, stderr })
 }
 /// Stop the checks running for an Inbox item (its process groups are killed; the rest are not started).
 pub fn stop_checks(iid: &str) {
@@ -33,6 +48,11 @@ pub fn stop_checks(iid: &str) {
 }
 
 impl Workspace {
+    /// This turn's checkpoint (still being made) belongs to this task. True: one is coming.
+    fn claim_checkpoint(&mut self, sid: &str, tid: &str) -> bool {
+        match self.chat.verify_task.get_mut(sid).and_then(|q| q.back_mut()) { Some(slot) => { if slot.is_none() { *slot = Some(tid.to_string()); } true } None => false }
+    }
+    pub fn checkpoint_pending(&self, sid: &str) -> bool { self.chat.verify_task.get(sid).is_some_and(|q| !q.is_empty()) }
     pub fn project_by_id(&self, pid: &str) -> Option<&store::Project> { self.saved.projects.iter().find(|p| p.id == pid) }
     pub fn project_by_id_mut(&mut self, pid: &str) -> Option<&mut store::Project> { self.saved.projects.iter_mut().find(|p| p.id == pid) }
     /// A session of the project by its id or title (titles compared without case).
@@ -97,7 +117,13 @@ impl Workspace {
     pub fn team_turn_end_ex(&mut self, sid: &str, failed: bool, stopped: bool, cx: &mut Context<Self>) {
         let Some(p) = self.proj_of(sid).cloned() else { return };
         let Some(s) = self.sess(sid).cloned() else { return };
-        if stopped { if p.team.iter().any(|t| t.to == sid && t.status == "working") { self.team_task_died(sid, "Stopped before it finished.", cx); } self.auto_session_done(&p.id, sid, cx); return }
+        if stopped {
+            // a task stopped by the user stays its task for a moment: a correction sent now (Esc, then a new message) goes
+            // on with it, as in the CLI; else the sweep ends it as stopped within a minute (its files kept)
+            if let Some(t) = p.team.iter().find(|t| t.to == sid && t.status == "working") { self.claim_checkpoint(sid, &t.id.clone()); self.chat.user_stopped.insert(sid.to_string()); }
+            if self.chat.cancel_deliver.remove(sid) { self.team_deliver(sid, cx); }
+            self.auto_session_done(&p.id, sid, cx); return
+        }
         if let Some(t) = p.team.iter().find(|t| t.to == sid && t.status == "working").cloned() {
             let report = team::last_answer(&s.convo.msgs);
             if let Some(x) = self.project_by_id_mut(&p.id).and_then(|q| q.team.iter_mut().find(|x| x.id == t.id)) { x.status = if failed { "failed".into() } else { "done".into() }; x.done_at = Some(team::now()); x.report = Some(report.clone()); }
@@ -118,8 +144,8 @@ impl Workspace {
             let item = InboxItem { pr: first.as_ref().and_then(|f| f.pr.clone()), id: format!("i{}", store::uid()), kind: "task".into(), title, summary: report.chars().take(4000).collect(), sid: Some(sid.to_string()), task: Some(t.id.clone()),
                 automation: None, files, checks: vec![], state: "new".into(), created: team::now(), failed, asked, hold: if t.run.is_none() && to_sender { Some((t.from.clone(), msg)) } else if t.run.is_none() && waited { Some((String::new(), msg)) } else { None } };
             let iid = item.id.clone();
-            if self.chat.verify_wait.contains(sid) { self.chat.verify_task.insert(sid.to_string(), t.id.clone()); }
-            if t.run.is_none() { self.inbox_add(&p.id, item, cx); if !self.chat.verify_wait.contains(sid) { self.team_verify(&p.id, &iid, cx); } }
+            let pending = self.claim_checkpoint(sid, &t.id);
+            if t.run.is_none() { self.inbox_add(&p.id, item, cx); if !pending { self.team_verify(&p.id, &iid, cx); } }
             if !self.window_active { crate::core::files::notify(&format!("{} finished", s.title), &t.title); }
             if let Some(run) = t.run.clone() { self.auto_report(&run, &report, failed, cx); }
         }
@@ -131,7 +157,6 @@ impl Workspace {
     /// A turn's checkpoint is in: the files it changed (also by shell commands) go on that session's newest Inbox item,
     /// except, in a folder shared with other sessions, files another session edited.
     pub fn team_checkpoint(&mut self, sid: &str, cwd: &str, files: &[String], cx: &mut Context<Self>) {
-        self.chat.verify_wait.remove(sid);
         let Some(p) = self.proj_of(sid).cloned() else { return };
         // a worktree that changed after its merge has work to merge again
         if !files.is_empty() { if let Some(w) = self.sess_mut(sid).and_then(|s| s.wt.as_mut()) { w.merged = false; } }
@@ -139,7 +164,8 @@ impl Workspace {
         let others: Vec<String> = if shared { p.sessions.iter().filter(|s| s.id != sid && s.wt.is_none()).flat_map(|s| self.chat.team_touched.get(&s.id).cloned().unwrap_or_default()).collect() } else { vec![] };
         let abs: Vec<String> = files.iter().map(|f| if f.starts_with('/') { f.clone() } else { format!("{}/{}", cwd.trim_end_matches('/'), f) }).filter(|f| !others.contains(f)).collect();
         // the task whose turn this was (remembered when the turn ended; a plain chat turn has none)
-        let Some(t) = self.chat.verify_task.remove(sid).and_then(|tid| p.team.iter().find(|x| x.id == tid).cloned()) else { self.persist(); return };
+        let slot = self.chat.verify_task.get_mut(sid).and_then(|q| q.pop_front()).flatten();
+        let Some(t) = slot.and_then(|tid| p.team.iter().find(|x| x.id == tid).cloned()) else { self.persist(); return };
         if let Some(x) = self.project_by_id_mut(&p.id).and_then(|q| q.team.iter_mut().find(|x| x.id == t.id)) { for f in &abs { if !x.files.contains(f) { x.files.push(f.clone()); } } }
         // its Inbox item (a task's, or its run's once that is filed)
         let mut found: Option<(String, String)> = None;
@@ -190,9 +216,19 @@ impl Workspace {
         if let Some(x) = self.project_by_id_mut(&p.id).and_then(|q| q.team.iter_mut().find(|x| x.id == t.id)) { x.status = "stopped".into(); x.done_at = Some(team::now()); x.report = Some(report.clone()); x.waiter = false; }
         let title = self.sess(sid).map(|s| s.title.clone()).unwrap_or("A session".into());
         if !t.from.is_empty() && t.from != sid && self.sess(&t.from).is_some() { self.send(format!("{}{title} · {} (task {}, stopped)\n\n{report}", team::REPORT_MARK, t.title, t.id), Some(t.from.clone()), vec![], cx); }
-        if let Some(run) = t.run.clone() { if let Some(aid) = self.saved.automations.iter().find(|a| a.runs.iter().any(|r| r.id == run)).map(|a| a.id.clone()) { self.auto_finish(&aid, &run, "stopped", why, cx); } }
-        else { self.inbox_add(&p.id, InboxItem { id: format!("i{}", store::uid()), kind: "task".into(), title: format!("{title} · {}", t.title), summary: report, sid: Some(sid.to_string()), task: Some(t.id.clone()), state: "new".into(), created: team::now(), failed: true, asked: t.brief.clone(), ..Default::default() }, cx); }
-        self.chat.verify_task.remove(sid);
+        // what it changed before it stopped (its checkpoints, its edits), to look at or commit
+        let mut files = self.project_by_id(&p.id).and_then(|q| q.team.iter().find(|x| x.id == t.id)).map(|x| x.files.clone()).unwrap_or_default();
+        for f in self.chat.team_touched.get(sid).cloned().unwrap_or_default() { if !files.contains(&f) { files.push(f); } }
+        match t.run.clone() {
+            Some(run) => {
+                // the run ends only when it was waiting on this task (not when it has moved on, e.g. to an Ask me)
+                let waiting_on_it = self.saved.automations.iter().find(|a| a.runs.iter().any(|r| r.id == run)).and_then(|a| a.runs.iter().find(|r| r.id == run).map(|r| (a.id.clone(), r.status == "running" || (r.status == "waiting" && !matches!(a.steps.get(r.at), Some(crate::core::automation::Step::AskMe { .. }))))));
+                if let Some((aid, true)) = waiting_on_it { self.auto_finish(&aid, &run, "failed", why, cx); }
+            }
+            None => { self.inbox_add(&p.id, InboxItem { id: format!("i{}", store::uid()), kind: "task".into(), title: format!("{title} · {}", t.title), summary: report, sid: Some(sid.to_string()), task: Some(t.id.clone()), files, state: "new".into(), created: team::now(), failed: true, asked: t.brief.clone(), ..Default::default() }, cx); }
+        }
+        // the next waiting task: not when the user stopped this worker
+        if !self.chat.user_stopped.remove(sid) && !self.sess(sid).is_some_and(|s| matches!(s.convo.status, crate::core::session::Status::Working | crate::core::session::Status::Waiting)) { self.team_deliver(sid, cx); }
         self.persist(); cx.notify();
     }
     pub fn team_cancel(&mut self, sid: &str, task: Option<&str>, why: &str, cx: &mut Context<Self>) { self.team_cancel_by(sid, task, why, None, cx) }
@@ -201,7 +237,7 @@ impl Workspace {
         for p in self.saved.projects.iter_mut() { for t in p.team.iter_mut().filter(|t| t.to == sid && (t.status == "sent" || t.status == "working") && task.is_none_or(|x| x == t.id)) { ended.push(t.clone()); t.status = "cancelled".into(); t.done_at = Some(team::now()); t.report = Some(why.to_string()); } }
         let title = self.sess(sid).map(|s| s.title.clone()).unwrap_or("a session".into());
         for t in ended {
-            if t.status == "working" && task.is_some() { self.stop(sid, cx); }
+            if t.status == "working" && task.is_some() { self.chat.cancel_deliver.insert(sid.to_string()); self.stop(sid, cx); }
             if !t.from.is_empty() && t.from != sid && by != Some(t.from.as_str()) && self.sess(&t.from).is_some() { self.send(format!("{}{title} · {} (task {}, cancelled)\n\n{why}", team::REPORT_MARK, t.title, t.id), Some(t.from.clone()), vec![], cx); }
             if let Some(run) = t.run.clone() { if let Some(aid) = self.saved.automations.iter().find(|a| a.runs.iter().any(|r| r.id == run)).map(|a| a.id.clone()) { self.auto_finish(&aid, &run, "failed", why, cx); } }
         }
@@ -227,7 +263,8 @@ impl Workspace {
         let title = format!("Fix the checks ({}/{})", round + 1, p.checks_fix);
         let from = item.task.as_ref().and_then(|t| p.team.iter().find(|x| &x.id == t)).map(|t| t.from.clone()).filter(|f| !f.is_empty());
         if let Ok(t) = self.team_send(pid, from.as_deref(), &sid, &title, &brief, None, cx) {
-            if let Some(x) = self.project_by_id_mut(pid).and_then(|q| q.team.iter_mut().find(|x| x.id == t.id)) { x.fix_round = round + 1; x.parent = item.task.clone(); }
+            let waited = item.hold.as_ref().is_some_and(|h| h.0.is_empty());
+            if let Some(x) = self.project_by_id_mut(pid).and_then(|q| q.team.iter_mut().find(|x| x.id == t.id)) { x.fix_round = round + 1; x.parent = item.task.clone(); if waited { x.waiter = true; } }
             self.inbox_state(iid, "sent back", cx);
             return true
         }
@@ -252,7 +289,7 @@ impl Workspace {
                 // one folder runs its checks one set at a time (two `cargo test` in one folder collide)
                 let lock = { static Q: std::sync::Mutex<Option<std::collections::HashMap<String, std::sync::Arc<std::sync::Mutex<()>>>>> = std::sync::Mutex::new(None);
                     let mut q = Q.lock().unwrap_or_else(|e| e.into_inner()); q.get_or_insert_with(Default::default).entry(dir.clone()).or_default().clone() };
-                let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
+                let _g = loop { if let Ok(g) = lock.try_lock() { break Some(g) } if CHECK_STOPPED.lock().unwrap_or_else(|e| e.into_inner()).contains(&iid_bg) { break None } std::thread::sleep(std::time::Duration::from_millis(200)); };
                 cmds.into_iter().map(|c| {
                     if CHECK_STOPPED.lock().unwrap_or_else(|e| e.into_inner()).contains(&iid_bg) { return (c, false, "Stopped".to_string()) }
                     let out = run_check(&c, &dir, limit, &iid_bg);
@@ -261,11 +298,12 @@ impl Workspace {
             }).await;
             let _ = w.update(cx, |w, cx| {
                 w.agents.checks_running.remove(&iid);
-                CHECK_STOPPED.lock().unwrap_or_else(|e| e.into_inner()).remove(&iid);
+                let was_stopped = CHECK_STOPPED.lock().unwrap_or_else(|e| e.into_inner()).remove(&iid);
                 let failed: Vec<(String, String)> = res.iter().filter(|c| !c.1).map(|c| (c.0.clone(), c.2.clone())).collect();
                 if let Some(i) = w.project_by_id_mut(&pid).and_then(|p| p.inbox.iter_mut().find(|i| i.id == iid)) { i.checks = res; }
                 w.persist(); cx.notify();
                 let res = w.project_by_id(&pid).and_then(|p| p.inbox.iter().find(|i| i.id == iid)).map(|i| i.checks.clone()).unwrap_or_default();
+                if was_stopped { w.release_report_why(&pid, &iid, "stopped by the user before they finished", cx); return }
                 let fixing = !failed.is_empty() && w.checks_fix(&pid, &iid, &failed, cx);
                 if fixing { if let Some(i) = w.project_by_id_mut(&pid).and_then(|p| p.inbox.iter_mut().find(|i| i.id == iid)) { i.hold = None; } } // the fix round's report is the one that goes
                 else { w.release_report(&pid, &iid, Some(&res), cx); }

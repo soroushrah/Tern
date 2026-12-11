@@ -276,6 +276,8 @@ fn live_stream_stop() {
     eprintln!("stopped in {:?}", t0.elapsed());
     assert!(t0.elapsed() < Duration::from_secs(10), "stopped quickly");
     assert!(l.exited.is_none() && l.eng.alive(&l.id), "the process is still there");
+    // a Stop during a tool call ("aborted_tools") is a Stop, not an error
+    assert!(l.c.status != Status::Error && !l.c.msgs.iter().any(|m| matches!(m, Msg::Error { .. })), "a stop is not shown as an error: {:?}", l.c.status);
     l.send("Reply with exactly: again");
     l.idle(90);
     assert!(l.text().contains("again"));
