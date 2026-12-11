@@ -266,6 +266,7 @@ impl Workspace {
         inp
     }
     fn settings_view(&mut self, t: &Theme, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        use crate::core::gitsound::GitEv;
         let st = self.saved.settings.clone();
         let jdk = self.setting_input("jdk", "auto-detected", st.java_home.clone(), |w, v| w.saved.settings.java_home = v, window, cx);
         let sdk = self.setting_input("sdk", "auto-detected", st.android_home.clone(), |w, v| w.saved.settings.android_home = v, window, cx);
@@ -332,6 +333,16 @@ impl Workspace {
                 .child(row("Show thinking live", "expand Claude's reasoning while it streams", seg!("think", onoff, st.show_thinking, |w: &mut Workspace, v: bool| w.saved.settings.show_thinking = v).into_any_element()))
                 .child(row("Suggest next prompts", "grey text in the box after each reply; → or Tab uses it (one small extra model call per reply)", seg!("sug", onoff, st.suggest_prompts, |w: &mut Workspace, v: bool| w.saved.settings.suggest_prompts = v).into_any_element()))
                 .child(row("Vim keys in the message box", "", seg!("vim", onoff, st.vim_input, |w: &mut Workspace, v: bool| w.saved.settings.vim_input = v).into_any_element()))
+                .child(h3("Sounds"))
+                .children([(GitEv::Push, "Push", "when a push leaves this Mac: by Claude, Tern's terminal or any other app"), (GitEv::Tag, "New tag", "when a tag is made here (tags that come with a fetch or pull stay silent)"), (GitEv::Mr, "Merge request", "when Claude opens a pull or merge request (gh pr create, glab mr create)")].into_iter().map(|(ev, label, hint)| {
+                    let file = st.sounds.get(ev).to_string(); let k = ev.key(); let f2 = file.clone();
+                    let btn = |id: String, txt: &str| div().id(SharedString::from(id.clone())).relative().child(probe(id)).h(px(28.)).px(px(10.)).flex().items_center().rounded(px(8.)).bg(t.chip).text_size(px(13.)).text_color(t.tx).hover(|s| s.bg(t.hover)).child(txt.to_string());
+                    row(label, hint, div().flex().items_center().gap(px(6.))
+                        .child(div().relative().child(probe(format!("snd-name-{k}"))).max_w(px(180.)).overflow_hidden().whitespace_nowrap().text_ellipsis().text_size(px(13.)).text_color(if file.is_empty() { t.fa } else { t.mu }).child(if file.is_empty() { "None".to_string() } else { crate::core::gitsound::label(ev, &file) }))
+                        .when(!file.is_empty(), |d| d.child(btn(format!("snd-play-{k}"), "▶").on_click(move |_, _, _| crate::core::gitsound::play_now(&f2)))
+                            .child(btn(format!("snd-off-{k}"), "✕").on_click(cx.listener(move |w, _, _, cx| { crate::core::gitsound::forget(ev); w.saved.settings.sounds.set(ev, String::new()); w.persist(); cx.notify(); }))))
+                        .child(btn(format!("snd-pick-{k}"), "Choose…").on_click(cx.listener(move |w, _, _, cx| w.pick_sound(ev, cx)))).into_any_element())
+                }))
                 .child(div().mt(px(22.)).mb(px(8.)).text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(t.fa).child("LANGUAGE SERVERS"))
                 .children(servers.into_iter().map(|(l, n, miss)| row(n, "", match miss { None => div().flex().items_center().gap(px(8.)).text_size(px(13.)).text_color(t.mu).child(div().size(px(7.)).rounded(px(4.)).bg(t.green)).child("installed").into_any_element(),
                     Some(_) => primary(t).id(SharedString::from(format!("inst-{l}"))).child("Install").on_click(cx.listener(move |w, _, _, cx| { let k = format!("{}::{l}", w.project().map(|p| p.root.clone()).unwrap_or_default()); w.overlay = None; w.install_lsp(&k, cx); })).into_any_element() })))

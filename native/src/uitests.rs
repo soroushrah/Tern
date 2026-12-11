@@ -1470,3 +1470,35 @@ fn a_message_sent_while_claude_works_is_queued_and_can_be_taken_back(cx: &mut Te
     cx.update(|cx| ws.update(cx, |w, cx| { w.sess_mut("s").unwrap().convo.queued.push(crate::core::session::Queued { text: "late".into(), images: vec![], uuid: "u3".into() }); w.taken_back("s", "u3", false, true, cx); }));
     assert_eq!(cx.read(|cx| ws.read(cx).sess("s").unwrap().convo.queued.len()), 1, "kept: Claude has it");
 }
+
+/// Settings → Sounds: a chosen file is kept as a copy and named by its original; ✕ makes that moment silent again.
+#[gpui_kit::test]
+fn a_sound_can_be_chosen_for_a_git_moment_and_removed(cx: &mut TestAppContext) {
+    use crate::core::gitsound::GitEv;
+    let (h, ws) = open(cx, state(json!([{"kind":"user","text":"hi"}]), json!({})));
+    frame(cx, h);
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.open_overlay("settings", window, cx))).unwrap();
+    frame(cx, h);
+    assert!(crate::ui::kit::PROBES.with(|p| p.borrow().contains_key("snd-pick-tag")), "a Choose… button for tags");
+    assert!(!crate::ui::kit::PROBES.with(|p| p.borrow().contains_key("snd-off-tag")), "nothing chosen: nothing to remove");
+    let src = std::env::temp_dir().join(format!("tern-snd-{}", std::process::id())); std::fs::create_dir_all(&src).unwrap();
+    let mp3 = src.join("bomb.mp3"); std::fs::write(&mp3, b"ID3 not really a sound").unwrap();
+    cx.update(|cx| ws.update(cx, |w, cx| crate::ui::shell::set_sound(w, GitEv::Tag, &mp3, cx)));
+    let kept = cx.read(|cx| ws.read(cx).saved.settings.sounds.tag.clone());
+    assert!(kept.ends_with("tag-bomb.mp3") && std::path::Path::new(&kept).exists(), "kept as a copy: {kept}");
+    assert_eq!(crate::core::gitsound::label(GitEv::Tag, &kept), "bomb.mp3");
+    std::fs::remove_file(&mp3).unwrap();
+    assert!(std::path::Path::new(&kept).exists(), "the copy stays when the original goes");
+    // a file Tern cannot play is refused
+    let txt = src.join("notes.txt"); std::fs::write(&txt, "x").unwrap();
+    cx.update(|cx| ws.update(cx, |w, cx| crate::ui::shell::set_sound(w, GitEv::Push, &txt, cx)));
+    assert_eq!(cx.read(|cx| ws.read(cx).saved.settings.sounds.push.clone()), "", "a .txt is not a sound");
+    frame(cx, h);
+    // scroll the settings until the row is in view (the window is 900 high)
+    let spot = { let b = crate::ui::kit::PROBES.with(|p| p.borrow().get("set-body").copied()).unwrap(); point(b.origin.x + px(40.), b.origin.y + px(80.)) };
+    for _ in 0..40 { let y = crate::ui::kit::PROBES.with(|p| p.borrow().get("snd-off-tag").copied()).unwrap().origin.y; if y > px(150.) && y < px(700.) { break } wheel(cx, h, spot, -120.); }
+    click(cx, h, "snd-off-tag");
+    assert_eq!(cx.read(|cx| ws.read(cx).saved.settings.sounds.tag.clone()), "", "✕: silent again");
+    assert!(!std::path::Path::new(&kept).exists(), "and the copy is gone");
+    let _ = std::fs::remove_dir_all(src);
+}
