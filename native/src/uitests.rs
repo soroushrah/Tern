@@ -2654,7 +2654,7 @@ fn agents_recover_after_a_quit_and_runs_end_once(cx: &mut TestAppContext) {
     assert!(cx.read(|cx| ws.read(cx).saved.automations.iter().find(|a| a.id == did).unwrap().runs.is_empty()), "a daily job made after its time waits for tomorrow");
     assert!(cx.read(|cx| { let w = ws.read(cx); w.auto_next(w.saved.automations.iter().find(|a| a.id == did).unwrap()) }).is_some_and(|n| !n.starts_with("today") && n != "soon"));
     // the files a turn changed (its checkpoint, made after the turn ended) go on its Inbox item
-    cx.update(|cx| ws.update(cx, |w, _| { w.chat.verify_wait.insert("s-w1".into()); }));
+    cx.update(|cx| ws.update(cx, |w, _| { w.chat.verify_task.entry("s-w1".into()).or_default().push_back(None); }));
     finish_turn(cx, h, &ws, "s-w1", "Tests added.");
     cx.update(|cx| ws.update(cx, |w, cx| w.team_checkpoint("s-w1", &root, &["tests/login_test.sh".to_string()], cx)));
     let item = cx.read(|cx| ws.read(cx).project().unwrap().inbox.iter().find(|i| i.task.as_deref() == Some(t2.id.as_str())).cloned().unwrap());
@@ -2801,7 +2801,7 @@ fn every_turn_end_finishes_its_task(cx: &mut TestAppContext) {
     cx.update(|cx| ws.update(cx, |w, _| { if let Some(p) = w.saved.projects.iter_mut().find(|p| p.id == pid) { p.checks = vec!["true".into()]; p.checks_fix = 2; } }));
     let (t1, t2) = cx.update(|cx| ws.update(cx, |w, cx| (w.team_send(&pid, Some("s-mgr"), "s-w1", "One", "first", None, cx).unwrap(), w.team_send(&pid, Some("s-mgr"), "s-w1", "Two", "second", None, cx).unwrap())));
     // the turn of task One ends while its checkpoint is still being made; task Two starts at once
-    cx.update(|cx| ws.update(cx, |w, _| { w.chat.verify_wait.insert("s-w1".into()); }));
+    cx.update(|cx| ws.update(cx, |w, _| { w.chat.verify_task.entry("s-w1".into()).or_default().push_back(None); }));
     finish_turn(cx, h, &ws, "s-w1", "Did one.");
     assert_eq!(cx.read(|cx| ws.read(cx).project().unwrap().team.iter().find(|t| t.id == t2.id).unwrap().status.clone()), "working", "Two started");
     // the checkpoint comes in now (a shell command changed a file): One's item gets it, the checks run, the report goes
@@ -2812,17 +2812,30 @@ fn every_turn_end_finishes_its_task(cx: &mut TestAppContext) {
     // Stop on task Two: stopped, the manager hears it, nothing checked or sent back; a third task waits
     let t3 = cx.update(|cx| ws.update(cx, |w, cx| w.team_send(&pid, Some("s-mgr"), "s-w1", "Three", "third", None, cx))).unwrap();
     cx.update(|cx| ws.update(cx, |w, cx| { if let Some(s) = w.sess_mut("s-w1") { s.convo.status = crate::core::session::Status::Done; } w.team_turn_end_ex("s-w1", false, true, cx); }));
+    assert_eq!(cx.read(|cx| ws.read(cx).project().unwrap().team.iter().find(|t| t.id == t2.id).unwrap().status.clone()), "working", "a moment to steer it on");
+    cx.update(|cx| ws.update(cx, |w, cx| { w.auto.reconciled = true; w.auto_tick(cx); w.auto_tick(cx); }));
     let p = cx.read(|cx| ws.read(cx).project().unwrap().clone());
     assert_eq!(p.team.iter().find(|t| t.id == t2.id).unwrap().status, "stopped");
     assert_eq!(p.team.iter().find(|t| t.id == t3.id).unwrap().status, "sent", "the user stopped this worker: Three waits");
     assert!(!p.team.iter().any(|t| t.title.starts_with("Fix the checks")), "no fix round on stopped work");
     assert!(mgr_msgs(cx).iter().any(|m| m.contains("Two") && m.contains("stopped")), "the manager hears it");
-    // a session that died with a task working: the sweep ends it at its second look
-    cx.update(|cx| ws.update(cx, |w, _| { if let Some(x) = w.saved.projects.iter_mut().find(|p| p.id == pid).and_then(|p| p.team.iter_mut().find(|x| x.id == t3.id)) { x.status = "working".into(); } }));
-    cx.update(|cx| ws.update(cx, |w, cx| { w.auto.reconciled = true; w.auto_tick(cx); }));
-    assert_eq!(cx.read(|cx| ws.read(cx).project().unwrap().team.iter().find(|t| t.id == t3.id).unwrap().status.clone()), "working", "one look is not enough");
+    // Stop, then a correction: the same task goes on (steering), and ends normally
+    let t4 = cx.update(|cx| ws.update(cx, |w, cx| { w.team_deliver("s-w1", cx); w.project().unwrap().team.iter().find(|t| t.id == t3.id).cloned().unwrap() }));
+    assert_eq!(t4.status, "working");
+    cx.update(|cx| ws.update(cx, |w, cx| { if let Some(s) = w.sess_mut("s-w1") { s.convo.status = crate::core::session::Status::Done; } w.team_turn_end_ex("s-w1", false, true, cx); w.send("Do it in c.txt instead".into(), Some("s-w1".into()), vec![], cx); w.auto_tick(cx); w.auto_tick(cx); }));
+    assert_eq!(cx.read(|cx| ws.read(cx).project().unwrap().team.iter().find(|t| t.id == t3.id).unwrap().status.clone()), "working", "steered: still its task");
+    finish_turn(cx, h, &ws, "s-w1", "Used c.txt.");
+    assert_eq!(cx.read(|cx| ws.read(cx).project().unwrap().team.iter().find(|t| t.id == t3.id).unwrap().status.clone()), "done");
+    // a session that died with a task working: the sweep ends it at its second look, and its next task starts
+    let (t5, t6) = cx.update(|cx| ws.update(cx, |w, cx| (w.team_send(&pid, Some("s-mgr"), "s-w1", "Five", "fifth", None, cx).unwrap(), w.team_send(&pid, Some("s-mgr"), "s-w1", "Six", "sixth", None, cx).unwrap())));
+    cx.update(|cx| ws.update(cx, |w, _| { if let Some(s) = w.sess_mut("s-w1") { s.convo.status = crate::core::session::Status::Error; } }));
     cx.update(|cx| ws.update(cx, |w, cx| w.auto_tick(cx)));
-    assert_eq!(cx.read(|cx| ws.read(cx).project().unwrap().team.iter().find(|t| t.id == t3.id).unwrap().status.clone()), "stopped", "the second ends it");
+    assert_eq!(cx.read(|cx| ws.read(cx).project().unwrap().team.iter().find(|t| t.id == t5.id).unwrap().status.clone()), "working", "one look is not enough");
+    cx.update(|cx| ws.update(cx, |w, cx| w.auto_tick(cx)));
+    let p = cx.read(|cx| ws.read(cx).project().unwrap().clone());
+    assert_eq!(p.team.iter().find(|t| t.id == t5.id).unwrap().status, "stopped", "the second ends it");
+    assert_eq!(p.team.iter().find(|t| t.id == t6.id).unwrap().status, "working", "and its next task starts (it was not the user who stopped it)");
+    finish_turn(cx, h, &ws, "s-w1", "Six done.");
     // a check that hangs is stopped
     cx.update(|cx| ws.update(cx, |w, _| { if let Some(p) = w.saved.projects.iter_mut().find(|p| p.id == pid) { p.checks = vec!["sleep 60".into()]; p.checks_fix = 0; } }));
     let iid = cx.read(|cx| ws.read(cx).project().unwrap().inbox.iter().find(|i| i.task.as_deref() == Some(t1.id.as_str())).unwrap().id.clone());
@@ -2832,5 +2845,17 @@ fn every_turn_end_finishes_its_task(cx: &mut TestAppContext) {
     let t0 = std::time::Instant::now();
     wait_for(cx, h, "the stopped check", |cx| cx.read(|cx| ws.read(cx).project().unwrap().inbox.iter().find(|i| i.id == iid).is_some_and(|i| i.checks.first().is_some_and(|c| !c.1))));
     assert!(t0.elapsed().as_secs() < 30, "it did not wait for sleep 60");
+    assert!(!cx.read(|cx| ws.read(cx).project().unwrap().team.iter().any(|t| t.title.starts_with("Fix the checks"))), "a stopped check never starts a fix round");
+    // two turns end before the first one's checkpoint comes in: each checkpoint goes to its own task
+    let (ta, tb) = cx.update(|cx| ws.update(cx, |w, cx| (w.team_send(&pid, Some("s-mgr"), "s-w1", "A", "a", None, cx).unwrap(), w.team_send(&pid, Some("s-mgr"), "s-w1", "B", "b", None, cx).unwrap())));
+    cx.update(|cx| ws.update(cx, |w, _| { w.chat.verify_task.entry("s-w1".into()).or_default().push_back(None); }));
+    finish_turn(cx, h, &ws, "s-w1", "A done.");
+    cx.update(|cx| ws.update(cx, |w, _| { w.chat.verify_task.entry("s-w1".into()).or_default().push_back(None); }));
+    finish_turn(cx, h, &ws, "s-w1", "B done.");
+    cx.update(|cx| ws.update(cx, |w, cx| { w.team_checkpoint("s-w1", &root, &["a.txt".to_string()], cx); w.team_checkpoint("s-w1", &root, &["b.txt".to_string()], cx); }));
+    let p = cx.read(|cx| ws.read(cx).project().unwrap().clone());
+    let fa = p.team.iter().find(|t| t.id == ta.id).unwrap().files.clone(); let fb = p.team.iter().find(|t| t.id == tb.id).unwrap().files.clone();
+    assert!(fa.iter().any(|f| f.ends_with("/a.txt")) && !fa.iter().any(|f| f.ends_with("/b.txt")), "{fa:?}");
+    assert!(fb.iter().any(|f| f.ends_with("/b.txt")) && !fb.iter().any(|f| f.ends_with("/a.txt")), "{fb:?}");
     let _ = std::fs::remove_dir_all(&root);
 }

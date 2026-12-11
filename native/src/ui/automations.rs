@@ -68,10 +68,10 @@ impl Workspace {
         // the team's own upkeep (no Claude calls): what a quit left, tasks whose session died
         if !self.auto.reconciled { self.auto.reconciled = true; self.team_reconcile(cx); }
         let busy = |w: &Self, sid: &str| w.sess(sid).is_some_and(|s| matches!(s.convo.status, crate::core::session::Status::Working | crate::core::session::Status::Waiting));
-        let idle: Vec<(String, String)> = self.saved.projects.iter().flat_map(|p| p.team.iter()).filter(|t| t.status == "working").filter(|t| !busy(self, &t.to) && !self.chat.verify_wait.contains(&t.to)).map(|t| (t.id.clone(), t.to.clone())).collect();
+        let idle: Vec<(String, String)> = self.saved.projects.iter().flat_map(|p| p.team.iter()).filter(|t| t.status == "working").filter(|t| !busy(self, &t.to) && !self.checkpoint_pending(&t.to)).map(|t| (t.id.clone(), t.to.clone())).collect();
         let dead: Vec<String> = idle.iter().filter(|(id, _)| self.auto.suspect.contains(id)).map(|(_, s)| s.clone()).collect();
         self.auto.suspect = idle.into_iter().map(|(id, _)| id).collect();
-        for sid in dead { self.team_task_died(&sid, "Its session stopped working on it without finishing (it crashed, was stopped or closed its turn early).", cx); }
+        for sid in dead { let why = if self.chat.user_stopped.contains(&sid) { "Stopped before it finished." } else { "Its session stopped working on it without finishing (it crashed, or its turn ended early)." }; self.team_task_died(&sid, why, cx); }
         if std::env::var("TERN_NO_ENGINE").is_ok() && std::env::var("TERN_AUTOMATION_FAKE").is_err() { return }
         let now = au::now();
         let (hm, day0, wd) = local_now();

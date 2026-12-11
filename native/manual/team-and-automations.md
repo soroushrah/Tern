@@ -92,14 +92,20 @@ steps) in their own words. Text read from apps is passed to Claude as data, mark
   for this project", "not run (the project is on another Mac)"); during fix rounds only the last report goes. While
   Tern checks, the worker reads "Tern checking its work", its manager "waiting for 1 report · Tern checking", and Now
   has a "Tern is checking" card; `tern_sessions` says it too. `tern_send` with wait_seconds answers once the checks are
-  done, with their result.
+  done, with their result (after Tern's fix rounds, the last one); when the wait ends first, the report comes as a
+  message as usual.
 - Each check command runs with CI=1 (no watch modes, no prompts) and a time limit (10 minutes; `tern_project_checks`
-  {time_limit_min}); past it Tern stops it and it counts as failed. "Stop" next to "Tern is running the checks…" (or
-  `tern_inbox` op stop_checks) stops them.
-- Stopping a worker (Stop, Esc) ends its task as "stopped": the manager hears it with what it had said so far, nothing
-  is checked or sent back, its run ends, and its next waiting task does not start by itself (it starts after the
-  worker's next turn). A worker whose Claude crashed, or that stopped working on a task without finishing it, is found
-  within a minute: its task ends as stopped the same way.
+  {time_limit_min}; `tern_agents` shows it); past it Tern stops it and it counts as failed. "Stop" next to "Tern is
+  running the checks…" (or `tern_inbox` op stop_checks) stops them: that is neither a pass nor a failure — no fix round,
+  and the report goes out with "Tern's checks: stopped by the user before they finished".
+- Stopping a worker (Stop, Esc — also in the middle of a command) keeps its task for a moment: a correction sent to it
+  now goes on with the same task, as steering does in the CLI. If nothing follows, within a minute the task ends as
+  "stopped": the manager hears it with what it had said so far, its Inbox item has the files it changed so far (to look
+  at or commit), nothing is checked or sent back, and its next waiting task does not start by itself (it starts with
+  the worker's next task or message; `tern_sessions` lists waiting tasks). A cancelled task (`tern_task_cancel`) hands
+  the worker its next one. A worker whose Claude crashed, or that stopped working on a task without finishing it, is
+  found within a minute: its task ends the same way and its next task starts. An automation run ends with it only when
+  it was waiting on that task.
 - **Fix until the checks pass**: `tern_project_checks` {fix_tries: 2} (0 = off; shown next to the checks in the Inbox
   and in `tern_agents`). When the checks fail on finished
   work, Tern sends it back by itself to the session that did it, with the failing output, as "Fix the checks (1/2)";

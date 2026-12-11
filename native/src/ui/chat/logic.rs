@@ -68,12 +68,15 @@ pub fn ends_with_question(text: &str) -> bool {
 pub struct Live {
     /// files each session changed (the team's same-file word), and the overlaps already told
     pub team_touched: HashMap<String, Vec<String>>,
-    /// sessions whose turn's checkpoint is still being made (Tern checks their work once it is in)
-    pub verify_wait: std::collections::HashSet<String>,
+    /// sessions that stopped a turn by Stop / Esc: its task ends as stopped unless the user steers it on
+    pub user_stopped: std::collections::HashSet<String>,
+    /// sessions where a cancelled task's Stop should hand out the next waiting one
+    pub cancel_deliver: std::collections::HashSet<String>,
     /// Inbox items already verified (checks started or report released)
     pub verified: std::collections::HashSet<String>,
-    /// the task whose turn's checkpoint is still being made, per session
-    pub verify_task: HashMap<String, String>,
+    /// turns whose checkpoint is still being made, oldest first, each with the task the turn was for (None: a plain
+    /// chat turn); Tern checks a task's work once its checkpoint is in
+    pub verify_task: HashMap<String, std::collections::VecDeque<Option<String>>>,
     pub team_warned: HashSet<String>,
     pub live: HashSet<String>,
     pub intentional_stop: HashSet<String>,
@@ -325,6 +328,7 @@ impl Workspace {
     // ---------------------------------------------------------------- talking to Claude
     pub fn send(&mut self, text: String, sid: Option<String>, images: Vec<String>, cx: &mut Context<Self>) {
         if text.trim().is_empty() && images.is_empty() { return }
+        if let Some(s) = &sid { self.chat.user_stopped.remove(s); } else if let Some(s) = self.project().and_then(|p| p.active_session.clone()) { self.chat.user_stopped.remove(&s); }
         let sid = match sid.or_else(|| self.project().and_then(|p| p.active_session.clone())) { Some(s) => s, None => self.new_session(cx) };
         let Some(s) = self.sess(&sid) else { return };
         let busy = is_busy(s); let cli = s.engine.as_deref() == Some("cli");
@@ -835,7 +839,7 @@ impl Workspace {
         let visible = self.saved.active_id.as_deref() == Some(p.id.as_str()) && p.active_session.as_deref() == Some(sid);
         if let Some(x) = self.sess_mut(sid) { x.unread = !visible; }
         if let Some(before) = self.chat.pending_before.remove(sid) {
-            self.chat.verify_wait.insert(sid.to_string());
+            self.chat.verify_task.entry(sid.to_string()).or_default().push_back(None);
             let cwd = cwd_of(&p, Some(&s)); let sid2 = sid.to_string(); let cwd2 = cwd.clone();
             cx.spawn(async move |w, cx| {
                 let r = cx.background_executor().spawn(async move {

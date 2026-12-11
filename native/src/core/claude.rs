@@ -307,7 +307,7 @@ pub fn parse_value(j: &Value, root: &str) -> Vec<Ev> {
             let mut windows = HashMap::new();
             let mut model = None;
             if let Some(m) = j["modelUsage"].as_object() { for (k, v) in m { if let Some(w) = v["contextWindow"].as_u64().filter(|w| *w > 0) { windows.insert(k.clone(), w); } model = Some(k.clone()); } }
-            let aborted = j["terminal_reason"] == "aborted_streaming";
+            let aborted = j["terminal_reason"].as_str().is_some_and(|r| r.starts_with("aborted")); // aborted_streaming, aborted_tools
             vec![Ev::Result {
                 error: j["is_error"] == true && !aborted, interrupted: aborted, text: j["result"].as_str().unwrap_or("").to_string(),
                 cost: num(&j["total_cost_usd"]), ms: u(&j["duration_ms"]), turns: u(&j["num_turns"]), usage: usage_of(&j["usage"]), windows, model,
@@ -455,5 +455,17 @@ mod label_tests {
         assert_eq!(s("tern_send", serde_json::json!({"to": "Docs", "title": "Write it", "task": "long"})), "Tern · task to Docs: Write it");
         assert!(s("docker_logs", serde_json::json!({})).starts_with("Docker · logs"));
         assert!(s("db_query", serde_json::json!({"sql": "select 1"})).starts_with("Database · query"));
+    }
+}
+
+#[cfg(test)]
+mod stop_tests {
+    use super::*;
+    /// Claude Code 2.1.346, live: a Stop during a Bash call ends with terminal_reason "aborted_tools" and is_error true.
+    #[test]
+    fn a_stop_in_the_middle_of_a_tool_is_a_stop_not_an_error() {
+        let line = serde_json::json!({"type": "result", "subtype": "error_during_execution", "is_error": true, "terminal_reason": "aborted_tools", "result": ""});
+        let evs = parse(&line.to_string(), "/p");
+        assert!(evs.iter().any(|e| matches!(e, Ev::Result { error: false, interrupted: true, .. })), "{evs:?}");
     }
 }
