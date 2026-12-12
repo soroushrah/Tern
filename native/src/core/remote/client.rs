@@ -102,6 +102,8 @@ impl Link {
         self.inner.sess.lock().unwrap().entry(sid.to_string()).or_insert(0);
         let r = call(&self.inner, Op::Start { sid: sid.into(), args, cwd, model }).await;
         if r.is_err() { self.inner.sess.lock().unwrap().remove(sid); }
+        // it ran already (another device): what came before is not this device's to receive again at a reconnect
+        if let Ok(v) = &r { if let Some(n) = v["next"].as_u64() { if let Some(last) = self.inner.sess.lock().unwrap().get_mut(sid) { *last = (*last).max(n); } } }
         r.map(|_| ())
     }
     /// Open a terminal on the other Mac; its output comes to `events` (also after reconnects).
@@ -114,11 +116,15 @@ impl Link {
     }
     /// Show a session that runs on the other machine as it is now (its history comes from Claude's transcript): its
     /// output comes to `events` from now on, with the message being written and any question waiting for an answer.
-    pub async fn join(&self, sid: &str) -> Result<(), String> {
+    /// Its answer: the machine's count of whole messages when it joined (None from an older Tern).
+    pub async fn join(&self, sid: &str) -> Result<Option<u64>, String> {
         self.inner.sess.lock().unwrap().insert(sid.to_string(), 0);
         let r = call(&self.inner, Op::Attach { sid: sid.into(), after: super::proto::JOIN }).await;
-        if r.is_err() { self.inner.sess.lock().unwrap().remove(sid); }
-        r.map(|_| ())
+        match r {
+            Err(e) => { self.inner.sess.lock().unwrap().remove(sid); Err(e) }
+            // from here on: a reconnect asks only for what came after this (nothing old is sent again)
+            Ok(v) => { let n = v["next"].as_u64().or(v.as_u64()).unwrap_or(0); if let Some(last) = self.inner.sess.lock().unwrap().get_mut(sid) { *last = (*last).max(n); } Ok(v["rev"].as_u64()) }
+        }
     }
     pub async fn send(&self, sid: &str, line: String) -> Result<(), String> { call(&self.inner, Op::Send { sid: sid.into(), line }).await.map(|_| ()) }
     pub async fn stop(&self, sid: &str) { self.inner.sess.lock().unwrap().remove(sid); let _ = call(&self.inner, Op::Stop { sid: sid.into() }).await; }

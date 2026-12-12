@@ -465,7 +465,8 @@ impl Workspace {
     pub fn ask_quit(&mut self, cx: &mut Context<Self>) { self.quit_ask = true; cx.notify(); }
     fn quit_card(&self, t: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
         if !self.quit_ask { return None }
-        let working: usize = self.saved.projects.iter().map(|p| p.sessions.iter().filter(|s| s.convo.status == crate::core::session::Status::Working).count()).sum();
+        // sessions on another machine go on there when Tern quits
+        let working: usize = self.saved.projects.iter().filter(|p| !crate::core::remote::is_remote(&p.root)).map(|p| p.sessions.iter().filter(|s| s.convo.status == crate::core::session::Status::Working).count()).sum();
         let pending = self.db_pending();
         let mut lines = vec![];
         if working > 0 { lines.push(format!("Claude is working in {working} session{}: it stops, and you can continue later.", if working == 1 { "" } else { "s" })); }

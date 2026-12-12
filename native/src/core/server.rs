@@ -99,6 +99,8 @@ pub fn main(args: &[String]) -> i32 {
     // everything of a server lives in its own folder (its key, the devices, passwords), apart from a Tern app's
     if std::env::var("TERN_NATIVE_STATE").is_err() { unsafe { std::env::set_var("TERN_NATIVE_STATE", dir().join("state.json")); } }
     let a: Vec<&str> = args.iter().skip(1).map(|s| s.as_str()).filter(|s| *s != FLAG).collect();
+    // a command's output into `head` or `less` that closes early: it just stops (the server itself keeps the default)
+    if a.first().is_some_and(|c| *c != "run") { unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL); } }
     let r = match a.first().copied().unwrap_or("help") {
         "run" => run(),
         "pair" => pair(),

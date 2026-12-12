@@ -105,7 +105,11 @@ pub fn set_ui(tx: futures::channel::mpsc::UnboundedSender<()>) { UI_TX.lock().un
 /// Everything that came since the last time.
 pub fn emit_db(tag: String, r: Result<serde_json::Value, String>) { emit(RemoteUi::Db { tag, r }); }
 pub fn take_ui() -> Vec<RemoteUi> { QUEUE.lock().unwrap().drain(..).collect() }
-pub fn set_engine_tx(tx: crate::core::engine::Tx) { *ENGINE_TX.lock().unwrap() = Some(tx); }
+pub fn set_engine_tx(tx: crate::core::engine::Tx) {
+    let old = ENGINE_TX.lock().unwrap().replace(tx);
+    // UI tests: an earlier test's window must not be woken from this test's thread (dropping its sender would)
+    if cfg!(test) { std::mem::forget(old); }
+}
 fn emit(ev: RemoteUi) {
     QUEUE.lock().unwrap().push_back(ev);
     if cfg!(test) { return }
@@ -605,7 +609,15 @@ fn session_open(sid: &str, cwd: &str, first: Cmd, tx: crate::core::engine::Tx) -
             match c {
                 Cmd::Start { args, cwd, model } => if let Err(e) = l.start(&sid, args, cwd, model).await { deliver(sid.clone(), SessEv::Stderr(e)); deliver(sid.clone(), SessEv::Exited(-1)); return },
                 // no longer running there: it ends here quietly (the next message starts it again, resuming the conversation)
-                Cmd::Join => if l.join(&sid).await.is_err() { forget_rsess(&sid); deliver(sid.clone(), SessEv::Exited(-1)); return },
+                Cmd::Join => {
+                    // a paragraph this window kept half-written goes: the message being written comes again whole
+                    deliver(sid.clone(), SessEv::Line(r#"{"type":"tern","what":"drop_open"}"#.into()));
+                    match l.join(&sid).await {
+                        Err(_) => { forget_rsess(&sid); deliver(sid.clone(), SessEv::Exited(-1)); return }
+                        // the window compares the count with the one its transcript was read at
+                        Ok(rev) => { if let Some(r) = rev { deliver(sid.clone(), SessEv::Line(serde_json::json!({"type": "tern", "what": "joined", "rev": r}).to_string())); } }
+                    }
+                }
                 Cmd::Send(line) => if let Err(e) = l.send(&sid, line).await { if !l.state().online() { deliver(sid.clone(), SessEv::Stderr(format!("Not sent: {e}"))); } else { deliver(sid.clone(), SessEv::Stderr(e)); } },
                 Cmd::Stop => { l.stop(&sid).await; return }
             }
@@ -1763,7 +1775,6 @@ done
     /// and the reconnect asks for everything after 0. In the window the conversation it read from the transcript is
     /// written a second time, and every old `tern_ask` in the log is acted on again (tern_run runs its command again).
     #[test]
-    #[ignore = "review 0.6.3: B1 a joined idle session is replayed whole after a reconnect (client.rs join leaves the last seq at 0)"]
     fn review_063_a_joined_idle_session_is_not_replayed_after_a_reconnect() {
         let bin = rv_claude("b1");
         super::rt().block_on(async {
@@ -1802,7 +1813,6 @@ done
     /// so they keep it as live: what they write is answered "not-running" and goes nowhere, and they neither join the
     /// Claude that is started next (their window believes it is live) nor read its conversation.
     #[test]
-    #[ignore = "review 0.6.3: B2 Op::Stop from one device removes the session without telling the other devices (no Exited)"]
     fn review_063_stopping_a_session_on_one_device_tells_the_others() {
         let bin = rv_claude("b2");
         super::rt().block_on(async {
@@ -1835,7 +1845,6 @@ done
     /// count stands still until the new process has written more messages than all before it. A device that was away
     /// compares its own count with it and finds nothing new: it never reads what happened.
     #[test]
-    #[ignore = "review 0.6.3: B3 rev does not grow after Claude is started again (HostSess.rev restarts at 0, the registry keeps the max)"]
     fn review_063_the_count_goes_on_after_claude_is_started_again() {
         let bin = rv_claude("b3");
         super::rt().block_on(async {
@@ -1868,7 +1877,6 @@ done
     /// device showing the session and each acts on it: with two devices a command runs twice on the machine, a
     /// message is handed over twice, a form is sent twice. The first answer is used, the other thrown away.
     #[test]
-    #[ignore = "review 0.6.3: B6 tern_ask is fanned out to every device showing the session: window tools with effects run once per device"]
     fn review_063_a_tool_question_goes_to_one_window() {
         let bin = rv_claude("b4");
         super::rt().block_on(async {
@@ -1898,7 +1906,6 @@ done
     /// is still running (no whole message came since): the join replays everything after the last whole message, the
     /// answered question included, and leaves out the answer (the other device's echo).
     #[test]
-    #[ignore = "review 0.6.3: B7 a device joining during a long tool is asked a question that was already answered (JOIN replays control_request after `mark`, not the answer)"]
     fn review_063_an_answered_question_is_not_asked_again_while_its_tool_runs() {
         let bin = rv_claude("b5");
         super::rt().block_on(async {
@@ -1930,7 +1937,6 @@ done
     /// between is in neither: the join sends only what came after the last whole message, and its answer does not say
     /// which count the device joined at. Being live from then on, the device never reads the transcript again.
     #[test]
-    #[ignore = "review 0.6.3: B8 a whole message written between reading the list and joining is lost on that device (the join carries no count)"]
     fn review_063_what_happened_between_the_list_and_the_join_is_not_lost() {
         let bin = rv_claude("b6");
         super::rt().block_on(async {
@@ -1966,7 +1972,6 @@ done
     /// R. A session that is forgotten while it runs (closed on a device that did not show it live, so no stop is
     /// sent) keeps running on the machine but is in no list any more, and an "attached" start does not list it again.
     #[test]
-    #[ignore = "review 0.6.3: R3 sess_forget of a running session leaves Claude running there, listed nowhere"]
     fn review_063_a_forgotten_session_does_not_keep_running_unlisted() {
         let bin = rv_claude("r3");
         super::rt().block_on(async {
@@ -1998,7 +2003,6 @@ done
     /// taken as it is, so a device that names `<other device>/pty:<id>` reads another device's terminal, types into
     /// it and ends it.
     #[test]
-    #[ignore = "review 0.6.3: R4 skey takes any existing key: one device attaches to another device's terminal by naming <device id>/pty:<id>"]
     fn review_063_a_device_cannot_attach_to_another_devices_terminal() {
         super::rt().block_on(async {
             let p = pair("rv-r4", "/usr/bin/false", Some(true)).await;

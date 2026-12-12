@@ -1678,7 +1678,6 @@ fn rv_sync(cx: &mut TestAppContext, h: AnyWindowHandle, ws: &Entity<Workspace>, 
 /// the reading after that puts the placeholder back. With one device only: every new session of a remote project
 /// whose first message is written a little after opening it ends up called "Session N".
 #[gpui_kit::test]
-#[ignore = "review 0.6.3: B4 a new remote session's name goes back to \"Session N\" (the sync hands the placeholder to the machine, then takes it back as the session's name)"]
 fn review_063_a_new_remote_sessions_name_stays(cx: &mut TestAppContext) {
     let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let claude = rv_ui_claude("name");
@@ -1716,7 +1715,6 @@ fn review_063_a_new_remote_sessions_name_stays(cx: &mut TestAppContext) {
 /// B10. Another device sends the same words twice ("go on", "yes", "continue"): this window shows them once. The echo
 /// is dropped when one of the last twelve entries is a message of yours with the same text.
 #[gpui_kit::test]
-#[ignore = "review 0.6.3: B10 the same message sent twice from another device shows once (remote_echo drops a text seen in the last 12 entries)"]
 fn review_063_the_same_message_twice_from_another_device_shows_twice(cx: &mut TestAppContext) {
     let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let claude = rv_ui_claude("twice");
@@ -1763,7 +1761,6 @@ fn review_063_the_same_message_twice_from_another_device_shows_twice(cx: &mut Te
 /// inner project's session is added to the outer project too. The same session is then twice in this window, and
 /// everything that finds a session by its id (its output, its folder, renaming, closing) reaches only the first.
 #[gpui_kit::test]
-#[ignore = "review 0.6.3: B9 a session of a project inside another project of the same machine is added to both (one id twice in the window)"]
 fn review_063_a_session_of_a_project_inside_another_shows_once(cx: &mut TestAppContext) {
     let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let claude = rv_ui_claude("nested");

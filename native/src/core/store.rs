@@ -30,6 +30,8 @@ pub struct Session {
     /// a session on another machine: Claude's whole messages this window has seen (the machine counts them too: more
     /// there means it went on while this window was away)
     #[serde(rename = "remoteRev", default, skip_serializing_if = "is_zero_u64")] pub remote_rev: u64,
+    /// a session on another machine: its name as the machine last had it (a change there or here is told apart)
+    #[serde(rename = "remoteTitle", default, skip_serializing_if = "String::is_empty")] pub remote_title: String,
     #[serde(skip)] pub cli_term: Option<String>, #[serde(skip)] pub cli_why: Option<String>, #[serde(skip)] pub cli_wait: Option<String>,
     #[serde(rename = "pendingMode", skip)] pub pending_mode: Option<String>,
     #[serde(flatten)] pub convo: Convo,

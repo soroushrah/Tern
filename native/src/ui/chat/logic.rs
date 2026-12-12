@@ -79,6 +79,8 @@ pub struct Live {
     pub verify_task: HashMap<String, std::collections::VecDeque<Option<String>>>,
     pub team_warned: HashSet<String>,
     pub live: HashSet<String>,
+    /// sessions on another machine closed here, not yet forgotten there (id → its folder)
+    pub remote_closed: HashMap<String, String>,
     pub intentional_stop: HashSet<String>,
     pub touched_at: HashMap<String, u64>,
     pub pending_before: HashMap<String, String>,
@@ -226,7 +228,12 @@ impl Workspace {
         self.team_task_gone(sid, "Its session was closed", cx);
         // a session on another machine: closed there too (other devices no longer get it)
         let cwd = self.cwd_for(sid);
-        if crate::core::remote::is_remote(&cwd) { let s2 = sid.to_string(); cx.background_executor().spawn(async move { let _ = crate::core::remote::call(&cwd, "sess_forget", json!({ "sid": s2 })); }).detach(); }
+        if crate::core::remote::is_remote(&cwd) {
+            // kept until the machine has it (it may be away): the list read later does not bring it back
+            self.chat.remote_closed.insert(sid.to_string(), cwd.clone());
+            let s2 = sid.to_string();
+            cx.spawn(async move |w, cx| { let ok = cx.background_executor().spawn({ let s3 = s2.clone(); async move { crate::core::remote::call(&cwd, "sess_forget", json!({ "sid": s3 })).is_ok() } }).await; if ok { let _ = w.update(cx, |w, _| { w.chat.remote_closed.remove(&s2); }); } }).detach();
+        }
         self.kill(sid);
         self.panes_ui.remove(sid);
         if let Some(q) = self.project_mut() {
@@ -283,8 +290,7 @@ impl Workspace {
                 let c = &l["message"]["content"];
                 let text = c.as_str().map(String::from).unwrap_or_else(|| c.as_array().map(|a| a.iter().filter_map(|b| (b["type"] == "text").then(|| b["text"].as_str().unwrap_or("").to_string())).collect::<Vec<_>>().join("\n")).unwrap_or_default());
                 if text.trim().is_empty() { return }
-                let start = s.convo.msgs.len().saturating_sub(12);
-                if s.convo.msgs[start..].iter().any(|m| matches!(m, Msg::User { text: t, .. } if t.trim() == text.trim())) { return }
+                // (the machine sends a device none of its own messages: the same text twice is two messages)
                 s.convo.msgs.push(Msg::User { text, images: vec![] });
                 if !matches!(s.convo.status, Status::Working | Status::Waiting) { s.convo.status = Status::Working; }
             }
@@ -318,9 +324,10 @@ impl Workspace {
     pub fn rename_session(&mut self, sid: &str, title: &str) {
         let t = title.trim(); if t.is_empty() { return }
         let t: String = t.chars().take(40).collect();
-        if let Some(s) = self.sess_mut(sid) { s.title = t.clone(); }
-        // a session on another machine: its other devices get the name too
         let cwd = self.cwd_for(sid);
+        let remote = crate::core::remote::is_remote(&cwd);
+        if let Some(s) = self.sess_mut(sid) { s.title = t.clone(); s.named = true; if remote { s.remote_title = t.clone(); } }
+        // a session on another machine: its other devices get the name too
         if crate::core::remote::is_remote(&cwd) { let s2 = sid.to_string(); std::thread::spawn(move || { let _ = crate::core::remote::call(&cwd, "sess_note", json!({ "sid": s2, "title": t })); }); }
     }
     pub fn set_color(&mut self, sid: &str, c: &str) { if let Some(s) = self.sess_mut(sid) { s.color = Some(c.to_string()); } }
@@ -794,7 +801,15 @@ impl Workspace {
         // a session on another machine, shown on several devices: what another device wrote, and Claude's count
         if line.starts_with("{\"type\":\"tern_echo\"") { self.remote_echo(&id, &line); cx.notify(); return }
         if line.starts_with("{\"type\":\"tern\",\"what\":\"gap\"") { self.remote_reload(&id, cx); return }
-        if crate::core::remote::proto::turn_line(&line) && crate::core::remote::is_remote(&self.cwd_for(&id)) { if let Some(s) = self.sess_mut(&id) { s.remote_rev += 1; } }
+        // joined a session there: if whole messages came since its transcript was read here, it is read again
+        if line.starts_with("{\"type\":\"tern\",\"what\":\"joined\"") {
+            let rev = serde_json::from_str::<Value>(&line).ok().and_then(|j| j["rev"].as_u64()).unwrap_or(0);
+            let behind = self.sess(&id).is_some_and(|s| rev > s.remote_rev);
+            if let Some(s) = self.sess_mut(&id) { s.remote_rev = s.remote_rev.max(rev); }
+            if behind { self.remote_reload(&id, cx); }
+            return
+        }
+        if crate::core::remote::is_remote(&self.cwd_for(&id)) && crate::core::remote::proto::turn_line(&line) { if let Some(s) = self.sess_mut(&id) { s.remote_rev += 1; } }
         if !self.chat.cli_ready.contains(&id) && line.contains("\"subtype\":\"init\"") { // the CLI is up: send what waited
             self.chat.cli_ready.insert(id.clone());
             for l in self.chat.cli_pending.remove(&id).unwrap_or_default() { let _ = self.engines.write(&id, &l); }
