@@ -482,7 +482,10 @@ async fn handle(inner: &Arc<Inner>, guest: &str, no: u64, tx: &mpsc::UnboundedSe
             if let Some(plain) = tid.strip_prefix("pty:").filter(|t| t.starts_with("srv-")) {
                 let mut m = inner.sess.lock().unwrap();
                 let s = m.get_mut(&srv_key(plain)).ok_or("This terminal tab is gone from the other machine")?;
-                for (seq, ev) in s.log.iter() { let _ = tx.send(Msg::Ev { sid: tid.clone(), seq: *seq, ev: ev.clone() }); }
+                // its end comes last (a program it left behind may have written after the shell ended)
+                let last = s.log.back().map(|x| x.0).unwrap_or(0);
+                for (seq, ev) in s.log.iter().filter(|(_, e)| !matches!(e, SessEv::Exited(_))) { let _ = tx.send(Msg::Ev { sid: tid.clone(), seq: *seq, ev: ev.clone() }); }
+                if let Some((_, e)) = s.log.iter().find(|(_, e)| matches!(e, SessEv::Exited(_))) { let _ = tx.send(Msg::Ev { sid: tid.clone(), seq: last + 1, ev: e.clone() }); }
                 if !s.done { add_sink(s, no, tx); }
                 return Ok(json!("attached"))
             }
