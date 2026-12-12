@@ -1,0 +1,121 @@
+//! Tabs for files that are not text: pictures drawn by Tern; everything else (audio, video, archives, fonts,
+//! documents, programs) on a card with what a Mac user expects: Quick Look, Open with Default App, Reveal in Finder.
+use crate::core::filetypes::{self, Kind};
+use crate::theme::Theme;
+use crate::ui::editor::View;
+use crate::ui::kit::*;
+use crate::ui::shell::Workspace;
+use gpui_kit::prelude::*;
+use gpui_kit::{div, px, rgb, AnyElement, Context, FontWeight, Hsla, ObjectFit, StyledImage};
+
+/// The one Quick Look window (its file and process): closed by the next Space, never left behind.
+static QUICK_LOOK: std::sync::Mutex<Option<(String, std::process::Child)>> = std::sync::Mutex::new(None);
+/// Commands the card's buttons would run, in tests (no window may open on the Mac running them).
+pub static RAN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+fn run(args: &[&str]) -> Option<std::process::Child> {
+    if std::env::var("TERN_NO_ENGINE").is_ok() { RAN.lock().unwrap().push(args.join(" ")); return None }
+    std::process::Command::new(args[0]).args(&args[1..]).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().ok()
+}
+/// Close Quick Look (Tern quits).
+pub fn close_quick_look() { if let Some((_, mut c)) = QUICK_LOOK.lock().unwrap().take() { let _ = c.kill(); let _ = c.wait(); } }
+/// Drop a picture from the drawing cache (it changed on disk, or its tab closed: its memory is given back).
+pub fn forget_picture(path: &str, cx: &mut gpui_kit::App) {
+    cx.remove_asset::<gpui_kit::ImgResourceLoader>(&gpui_kit::Resource::Path(std::sync::Arc::from(std::path::Path::new(path))));
+}
+
+impl Workspace {
+    /// A local file that is not text gets a view (true); text files go to the editor (false).
+    pub fn open_view(&mut self, path: &str) -> bool {
+        if crate::core::remote::is_remote(path) { return false }
+        let kind = filetypes::kind_of_file(path);
+        if kind.is_text() { return false }
+        let size = std::fs::metadata(path).ok().filter(|m| m.is_file()).map(|m| m.len());
+        // a known non-text name whose content is text after all (a .dat of numbers): offered as text too
+        let text_ok = size.is_some_and(|n| n <= 5 * 1024 * 1024) && std::fs::read(path).ok().is_some_and(|b| !filetypes::looks_binary(&b) && std::str::from_utf8(&b).is_ok());
+        self.editors.views.insert(path.to_string(), View { kind, size, text_ok });
+        true
+    }
+    /// Quick Look, as Space does in Finder: a second Space (or Quick Look of the same file) closes it.
+    pub fn quick_look(&mut self, path: &str, cx: &mut Context<Self>) {
+        if crate::core::remote::is_remote(path) { self.flash("Quick Look needs the file on this Mac: Download to this Mac first", cx); return }
+        let mut g = QUICK_LOOK.lock().unwrap();
+        if let Some((p, mut child)) = g.take() {
+            let open = matches!(child.try_wait(), Ok(None));
+            let _ = child.kill(); let _ = child.wait();
+            if open && p == path { return }
+        }
+        if let Some(child) = run(&["qlmanage", "-p", path]) { *g = Some((path.to_string(), child)); }
+    }
+    /// Open with Default App (`open`, off the window's thread: Launch Services may take a moment).
+    pub fn open_default_app(&mut self, path: &str, cx: &mut Context<Self>) {
+        if !std::path::Path::new(path).exists() { self.flash("The file is not there any more", cx); return }
+        let p = path.to_string();
+        cx.spawn(async move |w, cx| {
+            let ok = cx.background_executor().spawn(async move { run(&["open", &p]).map(|mut c| c.wait().is_ok_and(|s| s.success())).unwrap_or(false) }).await;
+            if !ok { let _ = w.update(cx, |w, cx| w.flash("No app on this Mac opens this kind of file", cx)); }
+        }).detach();
+    }
+    pub fn reveal_in_finder(&mut self, path: &str) { if let Some(mut c) = run(&["open", "-R", path]) { std::thread::spawn(move || { let _ = c.wait(); }); } }
+    /// "Open as Text Anyway" for a file of another machine: asked for as text (the editor says why if it is not).
+    pub fn remote_open_text(&mut self, path: &str, cx: &mut Context<Self>) {
+        self.editors.views.remove(path);
+        if self.remote.opening.insert(path.to_string()) { crate::core::remote::read_async(path); }
+        cx.notify();
+    }
+    /// A view's file changed or went away on disk: its kind, size and picture are read again.
+    pub fn view_changed(&mut self, path: &str, cx: &mut Context<Self>) {
+        if !self.editors.views.contains_key(path) { return }
+        forget_picture(path, cx);
+        if std::path::Path::new(path).exists() { self.editors.gone.remove(path); self.open_view(path); } else { self.editors.gone.insert(path.to_string()); }
+    }
+    /// "Open as Text Anyway": the editor, for a file whose content is text.
+    pub fn open_as_text(&mut self, path: &str, window: &mut gpui_kit::Window, cx: &mut Context<Self>) {
+        self.editors.views.remove(path);
+        if let Err(e) = self.editors.open(path, window, cx, |w: &mut Workspace, p: &str, cx| { if w.saved.settings.auto_save { w.schedule_save(p.to_string(), cx); } w.lsp_changed(p, cx); cx.notify(); }) {
+            self.flash(&e, cx); self.open_view(path);
+        }
+        cx.notify();
+    }
+    pub fn file_view(&self, t: &Theme, path: &str, v: &View, cx: &mut Context<Self>) -> AnyElement {
+        let name = path.rsplit('/').next().unwrap_or(path).to_string();
+        let remote = crate::core::remote::is_remote(path);
+        let col: Hsla = rgb(v.kind.colour()).into();
+        let label = filetypes::of(path).map(|x| x.0).unwrap_or("BIN".into());
+        let about = format!("{}{}", v.kind.word(), v.size.map(|n| format!(" · {}", filetypes::size_words(n))).unwrap_or_default());
+        let (p1, p2, p3, p4, p5) = (path.to_string(), path.to_string(), path.to_string(), path.to_string(), path.to_string());
+        let buttons = div().flex().flex_wrap().justify_center().gap(px(8.))
+            .when(!remote, |d| d.child(primary(t).id("fv-ql").relative().child(probe("fv-ql")).child("Quick Look").on_click(cx.listener(move |w, _, _, cx| w.quick_look(&p1, cx))))
+                .child(ghost(t).id("fv-open").relative().child(probe("fv-open")).child("Open with Default App").on_click(cx.listener(move |w, _, _, cx| w.open_default_app(&p2, cx))))
+                .child(ghost(t).id("fv-reveal").relative().child(probe("fv-reveal")).child("Reveal in Finder").on_click(cx.listener(move |w, _, _, _| w.reveal_in_finder(&p3)))))
+            .when(remote, |d| d.child(primary(t).id("fv-download").relative().child(probe("fv-download")).child("Download to this Mac").on_click(cx.listener(move |w, _, _, cx| {
+                let dl = std::env::var("HOME").map(|h| format!("{h}/Downloads")).unwrap_or("/tmp".into());
+                w.files_place(vec![p4.clone()], dl, false, cx); w.flash("Downloading to your Downloads folder…", cx);
+            }))))
+            .when(remote, |d| { let p6 = path.to_string(); d.child(ghost(t).id("fv-rtext").relative().child(probe("fv-rtext")).child("Open as Text Anyway").on_click(cx.listener(move |w, _, _, cx| w.remote_open_text(&p6, cx)))) })
+            .when(v.text_ok, |d| d.child(ghost(t).id("fv-text").relative().child(probe("fv-text")).child("Open as Text Anyway").on_click(cx.listener(move |w, _, window, cx| w.open_as_text(&p5, window, cx)))));
+        let head = div().flex().flex_col().items_center().gap(px(6.))
+            .child(div().h(px(34.)).px(px(10.)).rounded(px(8.)).bg(col.opacity(0.15)).text_color(col).text_size(px(15.)).font_weight(FontWeight::BOLD).flex().items_center().child(label))
+            .child(div().text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).text_color(t.tx).child(name))
+            .child(div().text_size(px(12.5)).text_color(t.mu).child(if remote { format!("{about} · on the other machine") } else { about }));
+        // a picture Tern draws: shown, with the same buttons under it
+        if v.kind == Kind::Image && !remote && filetypes::tern_draws(path) && v.size.is_some_and(|n| n <= filetypes::DRAW_MAX) {
+            let fa = t.fa;
+            return div().id("fv-image").relative().child(probe("fv-image")).flex_1().min_h_0().flex().flex_col().gap(px(10.)).p(px(16.))
+                .child(div().flex_1().min_h_0().flex().items_center().justify_center().rounded(px(8.)).bg(t.island2)
+                    .child(gpui_kit::img(std::path::PathBuf::from(path)).size_full().object_fit(ObjectFit::Contain)
+                        .with_fallback(move || div().id("fv-nodraw").relative().child(probe("fv-nodraw")).text_size(px(13.)).text_color(fa).child("Tern cannot draw this picture (damaged, or a format it does not read): Quick Look or its app can.").into_any_element())))
+                .child(div().flex().flex_wrap().items_center().justify_center().gap(px(12.)).child(div().text_size(px(12.5)).text_color(t.mu).child(head)).child(buttons))
+                .into_any_element()
+        }
+        div().id("fv-card").relative().child(probe("fv-card")).flex_1().min_h_0().flex().flex_col().items_center().justify_center().gap(px(16.)).p(px(24.))
+            .child(head)
+            .child(div().max_w(px(420.)).text_center().text_size(px(12.5)).text_color(t.fa).child(match v.kind {
+                Kind::Audio | Kind::Video => "Tern does not play media: Quick Look plays it here, or open it in its app.",
+                Kind::Archive => "An archive: Quick Look lists what is inside; Open with Default App unpacks it.",
+                _ if remote => "This file is on the other machine and is not text by its name: download it to look at it here, or open it as text if it is.",
+                _ => "This file is not text, so the editor does not open it.",
+            }))
+            .child(buttons)
+            .into_any_element()
+    }
+}

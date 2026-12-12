@@ -28,3 +28,4 @@ pub mod team;
 pub mod automation;
 pub mod pasteboard;
 pub mod fswatch;
+pub mod filetypes;

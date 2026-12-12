@@ -12,7 +12,8 @@ The file tree (left of the editor) shows the project's folders and files and is 
 ## What the rows show
 
 - Folders first, then files, each sorted alphabetically ignoring case. Only `.git` and `.DS_Store` are hidden; dotfiles (`.env`, `.github`…) are shown. Ignored folders such as node_modules are shown too.
-- Each file has a small type badge: PHP, BLD (.blade.php), TS, TSX, JS (js/jsx/mjs), PY, RS, { } (json), MD, ENV (.env, .env.*), YML, SQL, TML (toml), CSS, HTM, SH (sh/zsh), LCK (*.lock, package-lock.json), XML, JVA, KT (kt/kts), PRP (.properties), VUE, else TXT.
+- Each file has a small type badge: PHP, BLD (.blade.php), TS, TSX, JS (js/jsx/mjs), PY, RS, { } (json), MD, ENV (.env, .env.*), YML, SQL, TML (toml), CSS, HTM, SH (sh/zsh), LCK (*.lock, package-lock.json), XML, JVA, KT (kt/kts), PRP (.properties), VUE; every other known file (about 450 extensions and names such as Dockerfile, Makefile, go.mod, LICENSE, .gitignore) shows its extension in up to 3 letters (MP3, PNG, ZIP, GO, C++, WF2…) in the colour of its kind: source code blue, markup pink, data and settings orange, text grey, images green, audio violet, video orange-red, archives yellow, fonts purple, documents light blue, programs and binary data grey; else TXT.
+- Space with a file selected in the tree: Quick Look (as in Finder).
 - Git state colors the name with a letter: M amber (modified), A green (added), U green (untracked), D red (deleted), R blue (renamed). A collapsed folder that contains changes gets an amber dot.
 - A clay dot marks files Claude changed in this project. The file open in the editor is highlighted; selected rows are light blue.
 

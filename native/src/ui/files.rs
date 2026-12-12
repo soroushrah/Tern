@@ -65,7 +65,9 @@ impl Workspace {
     pub(crate) fn files_moved(&mut self, from: &str, to: &str, cx: &mut Context<Self>) {
         let pre = format!("{from}/");
         let tabs: Vec<String> = self.project().map(|p| p.tabs.iter().map(|t| t.path.clone()).filter(|t| t == from || t.starts_with(&pre)).collect()).unwrap_or_default();
-        for t in &tabs { if self.editors.is_dirty(t, cx) { let _ = self.editors.save(t, cx); } self.editors.close(t); }
+        // a picture or card follows its file to the new name (read again there)
+        let views: Vec<String> = tabs.iter().filter(|t| self.editors.views.contains_key(*t)).cloned().collect();
+        for t in &tabs { if self.editors.is_dirty(t, cx) { let _ = self.editors.save(t, cx); } if self.editors.views.contains_key(t) { crate::ui::viewer::forget_picture(t, cx); } self.editors.close(t); }
         let fix = |p: &str| if p == from { to.to_string() } else if let Some(r) = p.strip_prefix(&pre) { format!("{to}/{r}") } else { p.to_string() };
         if let Some(p) = self.project_mut() {
             for t in p.tabs.iter_mut() { t.path = fix(&t.path); }
@@ -74,6 +76,7 @@ impl Workspace {
             if let Some(s) = p.sel_dir.clone() { p.sel_dir = Some(fix(&s)); }
         }
         self.files.sel = self.files.sel.iter().map(|p| fix(p)).collect();
+        for v in views { self.open_view(&fix(&v)); }
         self.persist(); cx.notify();
     }
     pub(crate) fn files_gone(&mut self, paths: &[String], cx: &mut Context<Self>) {
@@ -118,6 +121,8 @@ impl Workspace {
             (false, false, "right") | (false, false, "left") => if let Some(r) = at.and_then(|i| rows.get(i)) { if r.is_dir && (r.open != (k == "right")) { self.toggle_dir(&r.path.clone()); } else if k == "left" && !r.is_dir { let pd = parent(&r.path); if rows.iter().any(|x| x.path == pd) { self.files.sel = vec![pd]; } } },
             (false, false, "enter") => if let [one] = self.files.sel.as_slice() { let p = one.clone(); self.files_start_rename(&p, window, cx); },
             (false, false, "escape") => { self.files.sel.clear(); }
+            // Quick Look, as in Finder
+            (false, false, "space") => if let Some(p) = self.files.sel.last().cloned().filter(|p| !self.is_dir(p)) { self.quick_look(&p, cx); },
             (true, false, "c") => self.files_copy(false, cx),
             (true, false, "x") => self.files_copy(true, cx),
             (true, false, "v") => { let d = self.files_dir_for(&self.files.sel.clone()); self.files_paste(&d, cx); }
@@ -221,7 +226,7 @@ impl Workspace {
         self.files_place(paths, dir.to_string(), true, cx);
     }
     /// Put things into a folder: names taken there are asked about first (replace / keep both / skip).
-    fn files_place(&mut self, srcs: Vec<String>, dir: String, mv: bool, cx: &mut Context<Self>) {
+    pub(crate) fn files_place(&mut self, srcs: Vec<String>, dir: String, mv: bool, cx: &mut Context<Self>) {
         let names: Vec<String> = srcs.iter().map(|s| xfer::base(s)).collect();
         // moving within the same folder means nothing; a copy of a file onto itself keeps both
         let taken = match xfer::taken(&dir, &names) { Ok(t) => t, Err(e) => { self.flash(&e, cx); return } };

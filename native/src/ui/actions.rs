@@ -50,7 +50,7 @@ fn comment_prefix(path: &str) -> (&'static str, &'static str) {
 }
 
 impl Workspace {
-    fn active_editor(&self) -> Option<(String, Entity<EditorState>)> { let p = self.project()?.active.clone()?; Some((p.clone(), self.editors.docs.get(&p)?.state.clone())) }
+    fn active_editor(&self) -> Option<(String, Entity<EditorState>)> { let p = self.project()?.active.clone()?; if self.editors.views.contains_key(&p) { return None } Some((p.clone(), self.editors.docs.get(&p)?.state.clone())) }
 
     pub fn run_keymap_action(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         // ⌘F in the web view finds in the page
