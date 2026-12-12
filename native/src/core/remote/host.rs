@@ -1137,3 +1137,17 @@ mod recheck_tests {
         assert!(asked == 0 && now == "typed more\n", "{asked} question(s) \"changed on the other machine\" about the user's own save; the file has {now:?}");
     }
 }
+
+/// Review 0.6.4: what the review's tests need to reach inside a host (tests only).
+#[cfg(test)]
+pub mod review_064_kit {
+    /// A tab the machine opened that ended more than a day ago, as `forget_ended` sees it.
+    pub fn age_tab(h: &super::Host, tid: &str) {
+        if let Some(s) = h.inner.sess.lock().unwrap().get_mut(&super::srv_key(tid)) { s.ended = Some(std::time::SystemTime::now() - std::time::Duration::from_secs(25 * 3600)); }
+    }
+    /// How many tabs the machine keeps, and how many of them still run.
+    pub fn tabs(h: &super::Host) -> (usize, usize) {
+        let tabs = h.inner.tabs.lock().unwrap().clone(); let m = h.inner.sess.lock().unwrap();
+        (tabs.len(), tabs.iter().filter(|t| m.get(&super::srv_key(&t.tid)).is_some_and(|s| !s.done)).count())
+    }
+}

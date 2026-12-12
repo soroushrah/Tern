@@ -2531,6 +2531,487 @@ done
         let out = super::host::fit_transcript(lines.clone());
         assert_eq!(out.len(), lines.len(), "every message is still there (shortened where it must be): {} of {} lines came back", out.len(), lines.len());
     }
+
+    // ---------------------------------------------------------------- review 0.6.4 (work continues with no window)
+    /// A machine with a project and a Claude session ("nw") that no device shows: the laptop started it and left.
+    /// The stand-in Claude answers every line with a result.
+    async fn rv64(name: &str) -> (Pair, std::path::PathBuf, String) {
+        let bin = tmp(&format!("claude-{name}")).join("claude");
+        std::fs::write(&bin, "#!/bin/sh\nwhile read l; do echo '{\"type\":\"result\",\"subtype\":\"success\"}'; done\n").unwrap();
+        use std::os::unix::fs::PermissionsExt; std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let p = pair(name, &bin.to_string_lossy(), Some(true)).await;
+        let proj = p.hdir.join("app"); std::fs::create_dir_all(&proj).unwrap();
+        let root = proj.to_string_lossy().to_string();
+        let a = link(&p, None, Default::default());
+        until(&a, |s| s.online()).await;
+        a.start("nw", vec![], root.clone(), String::new()).await.unwrap();
+        a.close(); drop(a);
+        for _ in 0..100 { if p.host.watched("nw") == Some(false) { break } tokio::time::sleep(Duration::from_millis(30)).await; }
+        assert_eq!(p.host.watched("nw"), Some(false), "nobody shows the session");
+        (p, proj, root)
+    }
+    fn rv64_end(p: &Pair, name: &str) { let _ = (std::fs::remove_dir_all(&p.hdir), std::fs::remove_dir_all(&p.gdir), std::fs::remove_dir_all(std::env::temp_dir().join(format!("tern-remote-claude-{name}-{}", std::process::id())))); }
+    async fn rv64_ask(tool: &str, args: serde_json::Value) -> Result<String, String> { super::host::ask_guest("nw", tool, &args, 30).await }
+    fn rv64_tid(r: &str) -> String { r.split_whitespace().nth(1).unwrap_or("").to_string() }
+
+    /// B2. `/config`, `/permissions`, `/hooks`, `/memory` and the settings lines of `/doctor` read and write a
+    /// machine's files with the calls "text_get" and "text_put" (`core::remote::text_get`, `text_put`). The machine
+    /// has no such calls (`host::call` ends in "does not know"), so in a project on a server these screens say
+    /// "Reading it from the other machine…" for ever, every change is refused with "Still reading it…", and
+    /// /memory → Open says the server does not know "text_get".
+    #[test]
+    #[ignore = "review 0.6.4: B2 the machine does not answer text_get / text_put, so the settings screens of a server project never load"]
+    fn review_064_the_machine_reads_and_writes_a_settings_file_for_a_device() {
+        super::rt().block_on(async {
+            let p = pair("rv64-text", "/usr/bin/false", Some(true)).await;
+            let proj = p.hdir.join("app"); std::fs::create_dir_all(proj.join(".claude")).unwrap();
+            let f = proj.join(".claude/settings.json"); std::fs::write(&f, "{\"model\":\"opus\"}\n").unwrap();
+            let b = link(&p, None, Default::default());
+            until(&b, |s| s.online()).await;
+            let got = b.call(Op::Call { f: "text_get".into(), args: serde_json::json!({"path": f.to_string_lossy()}) }).await;
+            let none = b.call(Op::Call { f: "text_get".into(), args: serde_json::json!({"path": proj.join(".claude/settings.local.json").to_string_lossy()}) }).await;
+            let new = proj.join("sub/.claude/CLAUDE.md");
+            let put = b.call(Op::Call { f: "text_put".into(), args: serde_json::json!({"path": new.to_string_lossy(), "text": "remember\n"}) }).await;
+            let written = std::fs::read_to_string(&new).ok();
+            b.close(); rv64_end(&p, "rv64-text");
+            assert_eq!(got, Ok(serde_json::json!("{\"model\":\"opus\"}\n")), "the file's text");
+            assert_eq!(none, Ok(serde_json::Value::Null), "a file that is not there: none (not an error)");
+            assert!(put.is_ok() && written.as_deref() == Some("remember\n"), "written, its folder made: {put:?}, {written:?}");
+        });
+    }
+
+    /// B6. A tab the machine opened is shown by a device, but what the device types never reaches it: `PtyIn` and
+    /// `PtyResize` look for `<device>/pty:srv-…`, while the tab is kept as `srv/srv-…` (only Stop and Attach map the
+    /// name). A command that asks something (a password, "Proceed? [y/N]", a REPL) waits for ever, ⌃C does nothing,
+    /// and the tab stays 160 columns wide whatever the panel's size.
+    #[test]
+    #[ignore = "review 0.6.4: B6 what a device types into a tab the machine opened never reaches it (PtyIn / PtyResize are not mapped to srv/…)"]
+    fn review_064_typing_into_a_tab_the_machine_opened_reaches_it() {
+        super::rt().block_on(async {
+            let (p, _proj, root) = rv64("rv64-type").await;
+            let r = rv64_ask("tern_run", serde_json::json!({"command": "printf 'Proceed? '; read x; echo got-$x", "title": "Asks", "wait_seconds": 1})).await.unwrap();
+            let tid = rv64_tid(&r);
+            assert!(r.contains("running") && r.contains("Proceed?"), "{r}");
+            let eb: Arc<Mutex<Vec<(String, SessEv)>>> = Default::default();
+            let b = link(&p, None, eb.clone());
+            until(&b, |s| s.online()).await;
+            b.open_pty(&format!("pty:{tid}"), root.clone(), None, 24, 80, None).await.unwrap();
+            use base64::Engine;
+            let typed = b.call(Op::PtyIn { tid: format!("pty:{tid}"), data: base64::engine::general_purpose::STANDARD.encode("yes\n") }).await;
+            let mut text = String::new();
+            for _ in 0..40 { text = rv64_ask("tern_terminal", serde_json::json!({"tab": tid})).await.unwrap_or_default(); if text.contains("got-yes") { break } tokio::time::sleep(Duration::from_millis(100)).await; }
+            // tidy up whatever the outcome
+            b.stop(&format!("pty:{tid}")).await; b.close(); rv64_end(&p, "rv64-type");
+            assert!(typed.is_ok() && text.contains("got-yes"), "typed: {typed:?}; the tab: {text}");
+        });
+    }
+
+    /// B5. Stopping a tab (tern_run {stop}) should end the command and what it started, and the tab should say so.
+    /// It answers "Stopped <tab>" in every case, but the signal goes to the shell (an interactive shell ignores it) and
+    /// to the shell's own group, while each command it runs is in a group of its own: a command made of more than one
+    /// step goes on, and the tab stays "running". Seen with zsh on the Mac and bash on Linux.
+    #[test]
+    #[ignore = "review 0.6.4: B5 tern_run {stop} answers Stopped while the command goes on (the shell ignores the signal, its commands are in groups of their own)"]
+    fn review_064_stopping_a_tab_ends_everything_it_started() {
+        super::rt().block_on(async {
+            let (p, _proj, _root) = rv64("rv64-stop").await;
+            let alive = |pat: &str| std::process::Command::new("pgrep").args(["-f", pat]).output().map(|o| !String::from_utf8_lossy(&o.stdout).trim().is_empty()).unwrap_or(false);
+            let mut seen = vec![];
+            for (i, cmd) in ["sleep 4321", "sleep 4322; echo after", "sh -c 'sleep 4323 & wait'", "(sleep 4324; echo sub) | cat"].iter().enumerate() {
+                let r = rv64_ask("tern_run", serde_json::json!({"command": cmd, "wait_seconds": 1})).await.unwrap();
+                let tid = rv64_tid(&r);
+                let was = alive(&format!("sleep 432{}", i + 1));
+                let stop = rv64_ask("tern_run", serde_json::json!({"stop": tid})).await;
+                let mut state = String::new();
+                for _ in 0..30 { state = rv64_ask("tern_terminal", serde_json::json!({"tab": tid})).await.unwrap_or_default().lines().next().unwrap_or("").to_string(); if !state.contains("running") { break } tokio::time::sleep(Duration::from_millis(100)).await; }
+                let left = alive(&format!("sleep 432{}", i + 1));
+                println!("OBS {cmd:?}: started {was}, stop {stop:?}, then {state:?}, its sleep still alive: {left}");
+                seen.push((cmd.to_string(), was, state, left));
+            }
+            let _ = std::process::Command::new("pkill").args(["-f", "sleep 432[1-4]"]).status();
+            rv64_end(&p, "rv64-stop");
+            for (cmd, was, state, left) in seen { assert!(was && !state.contains("running") && !left, "{cmd}: ran {was}; after the stop the tab says {state:?} and its sleep is alive: {left}"); }
+        });
+    }
+
+    /// B4 (second half). A tab that ended more than a day ago loses its output (`forget_ended`, 24 h) but stays in the machine's
+    /// list of tabs: `srv_tabs` goes on naming it (state "gone"), so every window adds it again at every look (30 s),
+    /// opening it fails with "This terminal tab is gone from the other machine", and the window cannot close it there
+    /// (a tab that is not running sends no Stop).
+    #[test]
+    #[ignore = "review 0.6.4: B4 a tab whose output the machine forgot (ended over 24 h ago) is still listed for every device, as \"gone\""]
+    fn review_064_a_tab_the_machine_forgot_is_no_longer_listed() {
+        super::rt().block_on(async {
+            let (p, _proj, root) = rv64("rv64-gone").await;
+            let r = rv64_ask("tern_run", serde_json::json!({"command": "echo old-build", "title": "Old"})).await.unwrap();
+            let tid = rv64_tid(&r);
+            assert!(r.contains("finished (exit 0)"), "{r}");
+            super::host::review_064_kit::age_tab(&p.host, &tid);
+            let b = link(&p, None, Default::default());
+            until(&b, |s| s.online()).await;
+            // any terminal a device opens makes the machine forget what ended long ago
+            b.open_pty("pty:rv64x", root.clone(), Some("true".into()), 24, 80, None).await.unwrap();
+            let tabs = b.call(Op::Call { f: "srv_tabs".into(), args: serde_json::json!({"root": root}) }).await.unwrap();
+            let open = b.open_pty(&format!("pty:{tid}"), root.clone(), None, 24, 80, None).await;
+            let claude = rv64_ask("tern_terminal", serde_json::json!({})).await.unwrap_or_default();
+            b.stop("pty:rv64x").await; b.close(); rv64_end(&p, "rv64-gone");
+            println!("OBS srv_tabs: {tabs}; opening it: {open:?}; tern_terminal: {claude}");
+            assert_eq!(tabs, serde_json::json!([]), "a tab with nothing left to show is not listed (opening it gives {open:?})");
+        });
+    }
+
+    /// G2. The acceptance: "send, close the lid". A tool call that went to the window just before the lid closed
+    /// (tern_run of the build) waits for that window's answer for its whole time limit (tern_run: its wait + 30 s, up
+    /// to 630 s) although the machine sees the device leave; it then fails with "No Tern window showing this session
+    /// answered", the build's tab belongs to the device and is not in the machine's list, and Claude runs the build
+    /// a second time.
+    #[test]
+    #[ignore = "review 0.6.4: G2 a tool call waiting for a window that then leaves is not answered when the device goes (it waits its whole time limit)"]
+    fn review_064_a_tool_waiting_for_a_window_that_left_is_answered_when_it_leaves() {
+        super::rt().block_on(async {
+            let (p, _proj, root) = rv64("rv64-left").await;
+            let a = link(&p, None, Default::default());
+            until(&a, |s| s.online()).await;
+            a.start("nw", vec![], root.clone(), String::new()).await.unwrap();
+            assert_eq!(p.host.watched("nw"), Some(true));
+            let t0 = std::time::Instant::now();
+            let ask = tokio::spawn(async { super::host::ask_guest("nw", "tern_run", &serde_json::json!({"command": "echo built"}), 12).await });
+            tokio::time::sleep(Duration::from_millis(800)).await;
+            // the lid closes: the machine sees the device go
+            a.close(); drop(a);
+            for _ in 0..100 { if p.host.watched("nw") == Some(false) { break } tokio::time::sleep(Duration::from_millis(30)).await; }
+            let gone_at = t0.elapsed();
+            let r = ask.await.unwrap();
+            let took = t0.elapsed();
+            rv64_end(&p, "rv64-left");
+            println!("OBS the device was gone after {gone_at:?}; the tool call was answered after {took:?}: {r:?}");
+            assert!(took < gone_at + Duration::from_secs(4), "answered {took:?} after it was asked (the device left after {gone_at:?}): {r:?}");
+        });
+    }
+
+    /// R2. The machine keeps "its 30 latest tabs", but only finished ones are ever dropped: commands that do not end
+    /// (dev servers, watchers, a prompt nobody can answer — B6) are kept without a limit, each with a shell, its
+    /// processes and up to 16 MB of output.
+    #[test]
+    #[ignore = "review 0.6.4: R2 tabs that never end are kept without a limit (SRV_TABS_MAX only drops finished ones)"]
+    fn review_064_tabs_that_never_end_are_limited() {
+        super::rt().block_on(async {
+            let (p, _proj, _root) = rv64("rv64-many").await;
+            let mut calls = vec![];
+            for i in 0..34 { calls.push(tokio::spawn(async move { rv64_ask("tern_run", serde_json::json!({"command": format!("sleep 61{i:02}"), "wait_seconds": 0})).await })); }
+            let mut refused = 0; let mut tids = vec![];
+            for c in calls { match c.await.unwrap() { Ok(r) => tids.push(rv64_tid(&r)), Err(_) => refused += 1 } }
+            let (kept, running) = super::host::review_064_kit::tabs(&p.host);
+            for t in &tids { let _ = rv64_ask("tern_run", serde_json::json!({"stop": t})).await; }
+            let _ = std::process::Command::new("pkill").args(["-f", "sleep 61[0-9][0-9]"]).status();
+            rv64_end(&p, "rv64-many");
+            println!("OBS 34 commands that do not end: {kept} tabs kept, {running} running, {refused} refused");
+            assert!(running <= 30, "{running} tabs run at once on the machine ({refused} were refused)");
+        });
+    }
+
+    /// Check (passes): the machine answers Claude's database and Docker questions set to Auto itself, with or without
+    /// a device, tells the devices, and leaves the rest waiting. The release has no test of `db::mcp::auto_answer`.
+    #[test]
+    #[ignore = "review 0.6.4: check — the machine's own Auto answers (sets db::store::PATH_OVERRIDE: run it alone)"]
+    fn review_064_the_machine_answers_auto_questions_itself() {
+        let bin = tmp("claude-rv64-auto").join("claude");
+        std::fs::write(&bin, r#"#!/bin/sh
+n=0
+while IFS= read -r l; do
+  case "$l" in
+    *control_response*) echo '{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"ran-after-allow"}]}}'; echo '{"type":"result","subtype":"success"}';;
+    *'"type":"user"'*) n=$((n+1)); tool=db_execute; sql="UPDATE t SET a = 1 WHERE id = 2"; conn=shop
+      case "$l" in *ddl*) sql="ALTER TABLE t ADD c INT";; *docker*) tool=docker_exec;; *other*) conn=nosuch;; *byname*) conn=SHOP;; esac
+      echo "{\"type\":\"control_request\",\"request_id\":\"q$n\",\"request\":{\"subtype\":\"can_use_tool\",\"tool_name\":\"mcp__tern-db__$tool\",\"input\":{\"connection\":\"$conn\",\"sql\":\"$sql\"}}}";;
+  esac
+done
+"#).unwrap();
+        use std::os::unix::fs::PermissionsExt; std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let user = |t: &str| serde_json::json!({"type":"user","message":{"role":"user","content":t}}).to_string();
+        super::rt().block_on(async {
+            let p = pair("rv64-auto", &bin.to_string_lossy(), Some(true)).await;
+            let proj = p.hdir.join("app"); std::fs::create_dir_all(&proj).unwrap();
+            let root = proj.to_string_lossy().to_string();
+            // the machine's own store: one connection, data changes on Auto, schema changes asked; Docker on Auto
+            let store = p.hdir.join("databases.json");
+            std::fs::write(&store, serde_json::json!({"folders": {root.clone(): {"dbs": [
+                {"id": "c1", "name": "shop", "host": "h", "user": "u", "allow": {"schema": true, "read": true, "write": true, "ddl": true, "writeAuto": true, "ddlAuto": false}},
+                {"id": "c2", "name": "other", "host": "h", "user": "u", "allow": {"schema": true, "read": true, "write": true, "ddl": false, "writeAuto": false, "ddlAuto": false}}]}}, "dockerAllow": {"read": true, "change": 2}}).to_string()).unwrap();
+            *crate::core::db::store::PATH_OVERRIDE.lock().unwrap() = Some(store.clone());
+            let conns = crate::core::db::mcp::conns_for(&root).1.len();
+            let ea: Arc<Mutex<Vec<(String, SessEv)>>> = Default::default();
+            let lines = |e: &Arc<Mutex<Vec<(String, SessEv)>>>| e.lock().unwrap().iter().filter_map(|(_, x)| if let SessEv::Line(l) = x { Some(l.clone()) } else { None }).collect::<Vec<_>>();
+            let a = link(&p, None, ea.clone());
+            until(&a, |s| s.online()).await;
+            a.start("auto1", vec![], root.clone(), String::new()).await.unwrap();
+            let waiting = |b: &Link| { let (b, root) = (b.clone(), root.clone()); async move { b.call(Op::Call { f: "sessions".into(), args: serde_json::json!({"root": root}) }).await.unwrap()[0]["waiting"].clone() } };
+            let count = |e: &Arc<Mutex<Vec<(String, SessEv)>>>, what: &str| lines(e).iter().filter(|l| l.contains(what)).count();
+            // 1. a device shows the session: the machine answers, the device sees the question and the answer
+            a.send("auto1", user("change")).await.unwrap();
+            for _ in 0..100 { if count(&ea, "\"result\"") >= 1 { break } tokio::time::sleep(Duration::from_millis(30)).await; }
+            let l1 = lines(&ea);
+            let one = (l1.iter().any(|l| l.contains("control_request") && l.contains("\"q1\"")), l1.iter().any(|l| l.starts_with("{\"type\":\"tern_echo\"") && l.contains("this machine") && l.contains("\"q1\"") && l.contains("\"allow\"")), l1.iter().any(|l| l.contains("ran-after-allow")), waiting(&a).await);
+            // 2. a schema change (asked): it waits for a device
+            a.send("auto1", user("ddl")).await.unwrap();
+            for _ in 0..100 { if count(&ea, "\"q2\"") >= 1 { break } tokio::time::sleep(Duration::from_millis(30)).await; }
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let two = (count(&ea, "tern_echo"), waiting(&a).await);
+            a.send("auto1", serde_json::json!({"type":"control_response","response":{"subtype":"success","request_id":"q2","response":{"behavior":"deny","message":"no"}}}).to_string()).await.unwrap();
+            for _ in 0..100 { if count(&ea, "\"result\"") >= 2 { break } tokio::time::sleep(Duration::from_millis(30)).await; }
+            // 3. nobody shows it: Docker on Auto is answered all the same
+            a.send("auto1", user("docker")).await.unwrap(); a.close(); drop(a);
+            let eb: Arc<Mutex<Vec<(String, SessEv)>>> = Default::default();
+            for _ in 0..100 { if p.host.watched("auto1") == Some(false) && !p.host.busy() { break } tokio::time::sleep(Duration::from_millis(30)).await; }
+            let three = (p.host.watched("auto1"), p.host.busy());
+            // 4. a device that joins later is not asked the answered question again; a connection by another name
+            let b = link(&p, None, eb.clone());
+            until(&b, |s| s.online()).await;
+            b.join("auto1").await.unwrap();
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let four = lines(&eb);
+            b.send("auto1", user("byname")).await.unwrap();
+            for _ in 0..100 { if count(&eb, "\"result\"") >= 1 { break } tokio::time::sleep(Duration::from_millis(30)).await; }
+            let five = count(&eb, "ran-after-allow");
+            // 5. a connection that is not there: asked (two connections, so no "the only one")
+            b.send("auto1", user("other")).await.unwrap();
+            for _ in 0..100 { if count(&eb, "\"q5\"") >= 1 { break } tokio::time::sleep(Duration::from_millis(30)).await; }
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let six = waiting(&b).await;
+            b.stop("auto1").await; b.close();
+            *crate::core::db::store::PATH_OVERRIDE.lock().unwrap() = None;
+            let _ = (std::fs::remove_dir_all(&p.hdir), std::fs::remove_dir_all(&p.gdir));
+            println!("OBS conns {conns}; 1 {one:?}; 2 {two:?}; 3 {three:?}; 4 {four:?}; 5 {five}; 6 {six}");
+            assert_eq!(conns, 2, "the machine's store has the project's connections");
+            assert_eq!(one, (true, true, true, serde_json::json!(false)), "a data change on Auto: asked, answered by the machine (said to the device), run, nothing waits");
+            assert_eq!(two, (1, serde_json::json!(true)), "a schema change (asked): no answer from the machine, it waits");
+            assert_eq!(three, (Some(false), false), "with no device, Docker on Auto is answered and the turn ends");
+            assert!(four.iter().all(|l| !l.contains("control_request")), "a device that joins is not asked what was answered: {four:?}");
+            assert_eq!(five, 1, "a connection named in another case is found");
+            assert_eq!(six, serde_json::json!(true), "an unknown connection waits for the user");
+        });
+        let _ = std::fs::remove_dir_all(bin.parent().unwrap());
+    }
+
+    /// Review 0.6.4, live, the machine's side for the second half of the live run. The release's `tern-server run`
+    /// never opens the socket Claude's tools talk to (B1: `db::mcp::listen()` is called by the window only), so nothing
+    /// of "work with no window" can be reached through Claude Code there. This is the same host as a server's
+    /// (pairing code, no window) plus that one call, so the rest can be seen with real processes:
+    ///   TERN_LIVE_SERVE=/srv TERN_NATIVE_STATE=/srv/state.json TERN_DB_MCP_BIN=/usr/local/bin/tern-server \
+    ///     cargo test --no-default-features review_064_live_serve -- --ignored --nocapture
+    /// It prints "PAIRING tern-pair:<id>:<code>:PORT <port>" and serves until the file <dir>/stop is there.
+    #[test]
+    #[ignore = "review 0.6.4 live: a server with the tool socket the release lacks (TERN_LIVE_SERVE=<folder>)"]
+    fn review_064_live_serve() {
+        let Ok(dir) = std::env::var("TERN_LIVE_SERVE") else { return };
+        let hdir = std::path::PathBuf::from(dir); std::fs::create_dir_all(&hdir).unwrap();
+        let _ = std::fs::remove_file(hdir.join("stop"));
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
+        let _host = super::rt().block_on(async {
+            let ep = endpoint(&hdir).await;
+            let port = ep.bound_sockets().into_iter().find(|a| a.is_ipv4()).unwrap().port();
+            let host = Host::start(ep.clone(), hdir.clone(), crate::backend::claude_bin(), "rv064 server".into(), |e| println!("SRV {e:?}"));
+            host.update(|c| { c.enabled = true; c.server = true; });
+            let code = super::auth::new_pair_code(&hdir, now);
+            println!("PAIRING tern-pair:{}:{}:PORT {}", ep.id(), code, port);
+            host
+        });
+        crate::core::db::mcp::listen();
+        while !hdir.join("stop").exists() { std::thread::sleep(Duration::from_millis(500)); }
+    }
+
+    /// Review 0.6.4, live (B1 and the acceptance): one device against a real `tern-server` (release build) in another container, whose
+    /// `claude` is a stand-in that calls Tern's tools the way Claude Code does: it starts the MCP server named in
+    /// `--mcp-config` and sends tools/call (native/target/rv064/claude, not in git).
+    ///   TERN_LIVE_PAIRING=… TERN_LIVE_KEYS=/keys TERN_LIVE_PHASE=pair|window|closed|back|long|stop|settings \
+    ///     cargo test --no-default-features review_064_live -- --ignored --nocapture
+    /// Each phase is one run of the test (the device is gone between them). It prints what it sees ("OBS …").
+    #[test]
+    #[ignore = "review 0.6.4 live: needs a running Tern Server (TERN_LIVE_PAIRING, TERN_LIVE_KEYS, TERN_LIVE_PHASE)"]
+    fn review_064_live_claude_works_on_a_server_with_no_window() {
+        let phase = std::env::var("TERN_LIVE_PHASE").unwrap_or_else(|_| "window".into());
+        let (id, code, addr) = crate::core::server::parse_pairing(&std::env::var("TERN_LIVE_PAIRING").expect("TERN_LIVE_PAIRING")).expect("a pairing string");
+        let keys = std::path::PathBuf::from(std::env::var("TERN_LIVE_KEYS").expect("TERN_LIVE_KEYS"));
+        let sa: std::net::SocketAddr = addr.expect("an address in the pairing string").parse().expect("ip:port");
+        let target = iroh::EndpointAddr::from_parts(id.parse::<iroh::EndpointId>().unwrap(), [iroh::TransportAddr::Ip(sa)]);
+        let user = |v: serde_json::Value| serde_json::json!({"type":"user","message":{"role":"user","content":v.to_string()}}).to_string();
+        super::rt().block_on(async {
+            let da = keys.join("a"); std::fs::create_dir_all(&da).unwrap();
+            let ep = endpoint(&da).await;
+            let ea: RvEvs = Default::default();
+            let e2 = ea.clone();
+            let a = Link::open(ep.clone(), target.clone(), "Laptop".into(), Some(code.clone()), move |s, e| e2.lock().unwrap().push((s, e)));
+            let mut st = a.state();
+            for _ in 0..300 { st = a.state(); if st.online() { break } if let LinkState::Denied(w) = &st { panic!("not let in: {w}") } tokio::time::sleep(Duration::from_millis(100)).await; }
+            let LinkState::Online { home, version, host, .. } = st else { panic!("not connected: {:?}", a.state()) };
+            println!("OBS phase {phase}: connected to {host} (Tern {version}), home {home}, caps auto_answers: {}", a.has("auto_answers"));
+            if phase == "pair" { a.close(); return }
+            let proj = format!("{home}/proj");
+            let out = format!("{proj}/.rv064-{phase}.json");
+            let sh = |cmd: &str| { let (a, home, cmd) = (a.clone(), home.clone(), cmd.to_string()); async move { a.call(Op::Call { f: "shell".into(), args: serde_json::json!({ "cwd": home, "cmd": cmd }) }).await } };
+            let sess = |a: &Link| { let (a, proj) = (a.clone(), proj.clone()); async move { a.call(Op::Call { f: "sessions".into(), args: serde_json::json!({ "root": proj }) }).await.unwrap().as_array().and_then(|l| l.iter().find(|e| e["sid"] == "live64").cloned()).unwrap_or(serde_json::Value::Null) } };
+            let tabs = |a: &Link| { let (a, proj) = (a.clone(), proj.clone()); async move { a.call(Op::Call { f: "srv_tabs".into(), args: serde_json::json!({ "root": proj }) }).await } };
+            // the arguments a Tern window gives Claude for a project on another machine
+            let args = crate::core::db::mcp::session_args(super::host::MAC_APP_EXE, false, "live64");
+            use base64::Engine;
+            let b64 = |evs: &RvEvs, sid: &str| -> String { evs.lock().unwrap().iter().filter(|(s, _)| s == sid).filter_map(|(_, e)| if let SessEv::Bytes(b) = e { base64::engine::general_purpose::STANDARD.decode(b).ok().map(|d| String::from_utf8_lossy(&d).to_string()) } else { None }).collect() };
+            match phase.as_str() {
+                // a window shows the session: Tern's tools come to it over the link (as before 0.6.4)
+                "window" => {
+                    sh("mkdir -p proj && cd proj && printf '{\"scripts\":{\"test\":\"echo tested\"}}' > package.json && echo x > old.txt && git init -q . 2>/dev/null; true").await.unwrap();
+                    a.start("live64", args.clone(), proj.clone(), String::new()).await.unwrap();
+                    a.send("live64", user(serde_json::json!({"steps": [{"tool": "tern_help", "args": {"topic": "server"}}, {"tool": "tern_view", "args": {}}], "out": out}))).await.unwrap();
+                    // this "window" answers the second one (tern_help is the manual: whoever answers it)
+                    let mut asked = vec![];
+                    for _ in 0..400 {
+                        let asks: Vec<serde_json::Value> = rv_lines(&ea).iter().filter(|l| l.starts_with("{\"type\":\"tern_ask\"")).filter_map(|l| serde_json::from_str(l).ok()).collect();
+                        for q in asks { let n = q["n"].as_u64().unwrap_or(0); if !asked.contains(&n) { asked.push(n); println!("OBS the window was asked {} {}", q["tool"], q["args"]); let _ = a.call(Op::Call { f: "tool_reply".into(), args: serde_json::json!({"n": n, "ok": format!("the window's answer to {}", q["tool"].as_str().unwrap_or(""))}) }).await; } }
+                        if rv_lines(&ea).iter().any(|l| l.contains("\"type\":\"result\"")) { break }
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                    let got = a.call(Op::Read { path: out.clone() }).await;
+                    println!("OBS with a window: {}", got.as_ref().map(|v| v.as_str().unwrap_or("").to_string()).unwrap_or_else(|e| e.clone()));
+                    println!("OBS claude's arguments on the server: {:?}", sh("cat ~/rv064-argv.json").await);
+                }
+                // the message is sent and the lid closes: Claude works on with no window (the stand-in waits 3 s first)
+                "closed" => {
+                    a.start("live64", args.clone(), proj.clone(), String::new()).await.unwrap();
+                    a.send("live64", user(serde_json::json!({"delay": 3, "out": out, "steps": [
+                        {"tool": "tern_tasks", "args": {}},
+                        {"tool": "tern_run", "args": {"command": "for i in 1 2 3 4 5 6 7 8; do echo line-$i; sleep 1; done; echo built-ok; exit 0", "title": "Build", "wait_seconds": 60}},
+                        {"tool": "tern_run", "args": {"task": "npm:test", "wait_seconds": 30}},
+                        {"tool": "tern_run", "args": {"command": "echo tests-failed; exit 2", "title": "Tests"}},
+                        {"tool": "tern_terminal", "args": {}},
+                        {"tool": "tern_files", "args": {"op": "rename", "paths": ["old.txt"], "to": "new.txt"}},
+                        {"tool": "tern_files", "args": {"op": "trash", "paths": ["/etc/hostname"]}},
+                        {"tool": "tern_sessions", "args": {}},
+                        {"tool": "tern_help", "args": {"topic": "remote"}},
+                        {"tool": "web_open", "args": {"url": "http://localhost:3000"}},
+                        {"tool": "tern_view", "args": {}}]}))).await.unwrap();
+                    println!("OBS sent; the lid closes");
+                }
+                // the lid opens again
+                "back" => {
+                    let e = sess(&a).await;
+                    println!("OBS the session: running {} busy {} waiting {} rev {} devices {}", e["running"], e["busy"], e["waiting"], e["rev"], e["devices"]);
+                    let got = a.call(Op::Read { path: format!("{proj}/.rv064-closed.json") }).await;
+                    println!("OBS what Claude got with no window:\n{}", got.as_ref().map(|v| v.as_str().unwrap_or("").to_string()).unwrap_or_else(|e| e.clone()));
+                    let t = tabs(&a).await;
+                    println!("OBS the machine's tabs: {t:?}");
+                    let list = t.unwrap_or_default().as_array().cloned().unwrap_or_default();
+                    for tab in &list {
+                        let tid = format!("pty:{}", tab["tid"].as_str().unwrap_or(""));
+                        let r = a.open_pty(&tid, proj.clone(), None, 24, 80, None).await;
+                        tokio::time::sleep(Duration::from_millis(500)).await;
+                        let text = b64(&ea, &tid);
+                        let code = ea.lock().unwrap().iter().find_map(|(s, e)| if s == &tid { if let SessEv::Exited(c) = e { Some(*c) } else { None } } else { None });
+                        println!("OBS tab {} ({}, {}): opened {r:?}, {} bytes, exit {code:?}, last lines: {:?}", tab["tid"], tab["title"], tab["state"], text.len(), text.lines().rev().take(3).collect::<Vec<_>>());
+                    }
+                    println!("OBS files: {:?}", sh("ls proj; ls ~/.local/share/Trash/files 2>/dev/null; cat /etc/hostname").await);
+                    let finished = e["busy"] == false && e["running"] == true;
+                    let build = list.iter().any(|t| t["title"] == "Build" && t["state"] == "finished (exit 0)");
+                    assert!(finished && build, "the acceptance: a finished turn ({finished}) and a terminal tab with the output ({build})");
+                }
+                // a command that does not end, started with no window; the device comes back and looks at it
+                "long" => {
+                    a.start("live64", args.clone(), proj.clone(), String::new()).await.unwrap();
+                    a.send("live64", user(serde_json::json!({"delay": 3, "out": out, "steps": [
+                        {"tool": "tern_run", "args": {"command": "echo dev-server-up; sleep 7777; echo never", "title": "Dev server", "wait_seconds": 3}},
+                        {"tool": "tern_run", "args": {"command": "printf 'Proceed? [y/N] '; read x; echo answered-$x", "title": "Asks", "wait_seconds": 3}}]}))).await.unwrap();
+                    a.close();
+                    tokio::time::sleep(Duration::from_secs(14)).await;
+                    let eb: RvEvs = Default::default(); let e3 = eb.clone();
+                    let b = Link::open(ep.clone(), target.clone(), "Laptop".into(), Some(code.clone()), move |s, e| e3.lock().unwrap().push((s, e)));
+                    for _ in 0..300 { if b.state().online() { break } tokio::time::sleep(Duration::from_millis(100)).await; }
+                    let got = b.call(Op::Read { path: out.clone() }).await;
+                    println!("OBS what Claude got:\n{}", got.as_ref().map(|v| v.as_str().unwrap_or("").to_string()).unwrap_or_else(|e| e.clone()));
+                    let t = tabs(&b).await.unwrap_or_default();
+                    println!("OBS the machine's tabs: {t}");
+                    for tab in t.as_array().cloned().unwrap_or_default().iter().filter(|t| t["state"] == "running") {
+                        let tid = format!("pty:{}", tab["tid"].as_str().unwrap_or(""));
+                        let r = b.open_pty(&tid, proj.clone(), None, 24, 80, None).await;
+                        let typed = b.call(Op::PtyIn { tid: tid.clone(), data: base64::engine::general_purpose::STANDARD.encode("y\n") }).await;
+                        let sized = b.call(Op::PtyResize { tid: tid.clone(), rows: 24, cols: 80 }).await;
+                        tokio::time::sleep(Duration::from_millis(800)).await;
+                        println!("OBS running tab {} ({}): opened {r:?}, typed {typed:?}, resized {sized:?}, shows {:?}", tab["tid"], tab["title"], b64(&eb, &tid));
+                    }
+                    println!("OBS on the server: {:?}", sh("ps -eo pid,pgid,sid,tty,args | grep -E 'sleep 7777|read x|bash|zsh' | grep -v grep").await);
+                    b.close();
+                }
+                // with no window again: Claude stops the tabs it started
+                "stop" => {
+                    let t = tabs(&a).await.unwrap_or_default();
+                    let running: Vec<String> = t.as_array().cloned().unwrap_or_default().iter().filter(|t| t["state"] == "running").filter_map(|t| t["tid"].as_str().map(String::from)).collect();
+                    a.start("live64", args.clone(), proj.clone(), String::new()).await.unwrap();
+                    let mut steps: Vec<serde_json::Value> = running.iter().map(|t| serde_json::json!({"tool": "tern_run", "args": {"stop": t}})).collect();
+                    steps.push(serde_json::json!({"tool": "tern_terminal", "args": {}}));
+                    a.send("live64", user(serde_json::json!({"delay": 3, "out": out, "steps": steps}))).await.unwrap();
+                    a.close();
+                    tokio::time::sleep(Duration::from_secs(8)).await;
+                    let eb: RvEvs = Default::default(); let e3 = eb.clone();
+                    let b = Link::open(ep.clone(), target.clone(), "Laptop".into(), Some(code.clone()), move |s, e| e3.lock().unwrap().push((s, e)));
+                    for _ in 0..300 { if b.state().online() { break } tokio::time::sleep(Duration::from_millis(100)).await; }
+                    let got = b.call(Op::Read { path: out.clone() }).await;
+                    println!("OBS stopping {running:?}:\n{}", got.as_ref().map(|v| v.as_str().unwrap_or("").to_string()).unwrap_or_else(|e| e.clone()));
+                    println!("OBS the machine's tabs: {:?}", tabs(&b).await);
+                    println!("OBS on the server: {:?}", b.call(Op::Call { f: "shell".into(), args: serde_json::json!({ "cwd": home, "cmd": "ps -eo pid,pgid,sid,tty,args | grep -E 'sleep 7777|read x' | grep -v grep; echo ps-done" }) }).await);
+                    // the user closes every tab that is left
+                    for tab in tabs(&b).await.unwrap_or_default().as_array().cloned().unwrap_or_default() { let tid = tab["tid"].as_str().unwrap_or("").to_string(); println!("OBS srv_tab_close {tid}: {:?}", b.call(Op::Call { f: "srv_tab_close".into(), args: serde_json::json!({"tid": tid}) }).await); }
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    println!("OBS after closing them: tabs {:?}; processes {:?}", tabs(&b).await, b.call(Op::Call { f: "shell".into(), args: serde_json::json!({ "cwd": home, "cmd": "ps -eo pid,pgid,args | grep -E 'sleep 7777|read x' | grep -v grep; echo ps-done" }) }).await);
+                    b.close();
+                }
+                // the lid closes the way a lid does: the laptop sleeps without a word (pause this container from outside
+                // when it prints READY); Claude then calls a tool every 5 s for 2 minutes
+                "sleep" => {
+                    a.start("live64", args.clone(), proj.clone(), String::new()).await.unwrap();
+                    let steps: Vec<serde_json::Value> = (0..1).map(|_| serde_json::json!({"tool": "tern_help", "args": {"topic": "run"}})).collect();
+                    let _ = steps;
+                    a.send("live64", user(serde_json::json!({"delay": 6, "out": out, "steps": [
+                        {"tool": "tern_terminal", "args": {}}, {"tool": "tern_terminal", "args": {}}, {"tool": "tern_terminal", "args": {}}, {"tool": "tern_terminal", "args": {}}]}))).await.unwrap();
+                    println!("READY"); use std::io::Write; let _ = std::io::stdout().flush();
+                    tokio::time::sleep(Duration::from_secs(400)).await;
+                }
+                // after "sleep": what Claude's calls got while the machine still thought the laptop was there
+                "woke" => {
+                    let got = a.call(Op::Read { path: format!("{proj}/.rv064-sleep.json") }).await;
+                    println!("OBS what Claude got while the laptop slept:\n{}", got.as_ref().map(|v| v.as_str().unwrap_or("").to_string()).unwrap_or_else(|e| e.clone()));
+                }
+                // files with no window: the Trash of the machine, and a link that leads out of the project
+                "files" => {
+                    sh("mkdir -p /tmp/outside && echo keep > /tmp/outside/victim.txt && cd proj && ln -sfn /tmp/outside link && echo t > trash-me.txt && mkdir -p sub && echo m > move-me.txt").await.unwrap();
+                    a.start("live64", args.clone(), proj.clone(), String::new()).await.unwrap();
+                    a.send("live64", user(serde_json::json!({"delay": 3, "out": out, "steps": [
+                        {"tool": "tern_files", "args": {"op": "trash", "paths": ["trash-me.txt"]}},
+                        {"tool": "tern_files", "args": {"op": "move", "paths": ["move-me.txt"], "to": "sub/deeper"}},
+                        {"tool": "tern_files", "args": {"op": "trash", "paths": ["sub/../../proj"]}},
+                        {"tool": "tern_files", "args": {"op": "trash", "paths": ["link/victim.txt"]}},
+                        {"tool": "tern_files", "args": {"op": "rename", "paths": ["new.txt"], "to": "link/moved-out.txt"}}]}))).await.unwrap();
+                    a.close();
+                    tokio::time::sleep(Duration::from_secs(7)).await;
+                    let eb: RvEvs = Default::default(); let e3 = eb.clone();
+                    let b = Link::open(ep.clone(), target.clone(), "Laptop".into(), Some(code.clone()), move |s, e| e3.lock().unwrap().push((s, e)));
+                    for _ in 0..300 { if b.state().online() { break } tokio::time::sleep(Duration::from_millis(100)).await; }
+                    let got = b.call(Op::Read { path: out.clone() }).await;
+                    println!("OBS files with no window:\n{}", got.as_ref().map(|v| v.as_str().unwrap_or("").to_string()).unwrap_or_else(|e| e.clone()));
+                    println!("OBS on the server: {:?}", b.call(Op::Call { f: "shell".into(), args: serde_json::json!({ "cwd": home, "cmd": "echo proj:; ls -R proj | head -20; echo outside:; ls /tmp/outside; echo trash:; ls ~/.local/share/Trash/files 2>&1" }) }).await);
+                    b.close();
+                }
+                // a device writes Claude's settings on the server (/config, /permissions, /hooks, /memory)
+                "settings" => {
+                    let f = format!("{proj}/.claude/settings.json");
+                    let put = a.call(Op::Call { f: "text_put".into(), args: serde_json::json!({"path": f, "text": "{\n  \"model\": \"opus\"\n}\n"}) }).await;
+                    let get = a.call(Op::Call { f: "text_get".into(), args: serde_json::json!({"path": f}) }).await;
+                    let home_file = a.call(Op::Call { f: "text_get".into(), args: serde_json::json!({"path": format!("{home}/.claude/settings.json")}) }).await;
+                    println!("OBS text_put: {put:?}; text_get: {get:?}; the home's settings: {home_file:?}; on the server: {:?}", sh("cat proj/.claude/settings.json 2>&1").await);
+                    assert!(put.is_ok() && get == Ok(serde_json::json!("{\n  \"model\": \"opus\"\n}\n")), "a settings write from a device: {put:?}, read back {get:?}");
+                }
+                p => panic!("no phase {p}"),
+            }
+            a.close();
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        });
+    }
 }
 
 /// Tests that use this Tern's own endpoint (svc): a home Mac in the same process, reached on the loopback.
