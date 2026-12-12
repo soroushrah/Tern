@@ -2976,6 +2976,203 @@ done
         });
     }
 
+    // ------------------------------------------------------------ final check of 0.6.4 (tests only)
+    fn fin64_text(evs: &Arc<Mutex<Vec<(String, SessEv)>>>, tid: &str) -> (String, Option<usize>, Option<i32>, usize) {
+        use base64::Engine;
+        let v = evs.lock().unwrap();
+        let mine: Vec<&SessEv> = v.iter().filter(|e| e.0 == tid).map(|e| &e.1).collect();
+        let mut text = String::new();
+        for e in &mine { if let SessEv::Bytes(b) = e { if let Ok(d) = base64::engine::general_purpose::STANDARD.decode(b) { text.push_str(&String::from_utf8_lossy(&d)); } } }
+        let at = mine.iter().position(|e| matches!(e, SessEv::Exited(_)));
+        let code = mine.iter().find_map(|e| if let SessEv::Exited(c) = e { Some(*c) } else { None });
+        (text, at, code, mine.len())
+    }
+    /// Final check, N4 for a device's own terminals. An interactive shell that is told `exit 3` ends its tab with that
+    /// code, what it wrote before is there, and nothing comes after the end. A command with much output loses none
+    /// of its last lines to the 300 ms the waiter gives the reader.
+    #[test]
+    fn final_064_a_devices_terminal_ends_with_its_shell_and_keeps_its_last_output() {
+        let _one = RV64_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        super::rt().block_on(async {
+            let (p, _proj, root) = rv64("fin64-term").await;
+            let eb: Arc<Mutex<Vec<(String, SessEv)>>> = Default::default();
+            let b = link(&p, None, eb.clone());
+            until(&b, |s| s.online()).await;
+            use base64::Engine;
+            // 1. an interactive shell, `exit 3`
+            b.open_pty("pty:fin-a", root.clone(), None, 24, 80, None).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            let typed = b.call(Op::PtyIn { tid: "pty:fin-a".into(), data: base64::engine::general_purpose::STANDARD.encode("echo before-$((40+2)); exit 3\n") }).await;
+            let t0 = std::time::Instant::now();
+            for _ in 0..200 { if fin64_text(&eb, "pty:fin-a").1.is_some() { break } tokio::time::sleep(Duration::from_millis(50)).await; }
+            let took = t0.elapsed();
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let a = fin64_text(&eb, "pty:fin-a");
+            let after = b.call(Op::PtyIn { tid: "pty:fin-a".into(), data: base64::engine::general_purpose::STANDARD.encode("x\n") }).await;
+            // 2. much output, then the end: every time the last line is there before the end
+            let mut lost = vec![];
+            for i in 0..6 {
+                let tid = format!("pty:fin-b{i}");
+                b.open_pty(&tid, root.clone(), Some("seq 1 120000; echo THE-LAST-LINE".into()), 24, 80, None).await.unwrap();
+                for _ in 0..400 { if fin64_text(&eb, &tid).1.is_some() { break } tokio::time::sleep(Duration::from_millis(50)).await; }
+                let r = fin64_text(&eb, &tid);
+                if !(r.0.contains("THE-LAST-LINE") && r.0.contains("119999") && r.2 == Some(0)) { lost.push(format!("run {i}: {} bytes, end at {:?} of {}, code {:?}, tail {:?}", r.0.len(), r.1, r.3, r.2, r.0.chars().rev().take(60).collect::<String>().chars().rev().collect::<String>())); }
+            }
+            // 3. a command that leaves a writer behind: the tab ends with the shell; what comes later is observed
+            b.open_pty("pty:fin-c", root.clone(), Some("(sleep 2; echo LATE-$((1+1))-LINE) & echo first-line".into()), 24, 80, None).await.unwrap();
+            let t1 = std::time::Instant::now();
+            for _ in 0..200 { if fin64_text(&eb, "pty:fin-c").1.is_some() { break } tokio::time::sleep(Duration::from_millis(50)).await; }
+            let c_end = t1.elapsed();
+            tokio::time::sleep(Duration::from_millis(3500)).await;
+            let c = fin64_text(&eb, "pty:fin-c");
+            b.stop("pty:fin-a").await; b.stop("pty:fin-c").await; b.close(); rv64_end(&p, "fin64-term");
+            println!("OBS exit 3: typed {typed:?}, ended after {took:?} with {:?}, {} events, end at {:?}; typing after the end: {after:?}", a.2, a.3, a.1);
+            println!("OBS writer left behind: ended after {c_end:?} code {:?}; the device has first-line: {}, LATE-LINE: {}; events {} end at {:?}", c.2, c.0.contains("first-line"), c.0.contains("LATE-2-LINE"), c.3, c.1);
+            assert!(typed.is_ok() && a.2 == Some(3) && a.0.contains("before-42") && a.1 == Some(a.3 - 1), "exit 3: code {:?}, end at {:?} of {} events, text {:?}", a.2, a.1, a.3, a.0);
+            assert!(after.is_err(), "typing into the ended terminal: {after:?}");
+            assert!(lost.is_empty(), "the end of the output was lost: {lost:?}");
+            assert!(c.2 == Some(0) && c.0.contains("first-line") && c_end < Duration::from_secs(2), "writer left behind: ended after {c_end:?}: {c:?}");
+        });
+    }
+
+    /// Final check, N4 for a tab of the machine: what a program left behind writes after the shell ended is in the
+    /// machine's copy (tern_terminal). A device that opens the tab later is sent the end in the middle of the output
+    /// and drops what follows it (client.rs:279 forgets the terminal at its end).
+    #[test]
+    #[ignore = "final check 0.6.4: a device shows less of an ended tab than tern_terminal does when a program left behind wrote after the shell ended (small)"]
+    fn final_064_a_device_shows_what_was_written_after_the_shell_ended() {
+        let _one = RV64_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        super::rt().block_on(async {
+            let (p, _proj, root) = rv64("fin64-late").await;
+            let r = rv64_ask("tern_run", serde_json::json!({"command": "(sleep 2; echo LATE-$((1+1))-LINE) & echo first-line", "title": "late", "wait_seconds": 5})).await.unwrap();
+            let tid = rv64_tid(&r);
+            tokio::time::sleep(Duration::from_millis(3500)).await;
+            let machine = rv64_ask("tern_terminal", serde_json::json!({"tab": tid})).await.unwrap_or_default();
+            let eb: Arc<Mutex<Vec<(String, SessEv)>>> = Default::default();
+            let b = link(&p, None, eb.clone());
+            until(&b, |s| s.online()).await;
+            let open = b.open_pty(&format!("pty:{tid}"), root.clone(), None, 24, 80, None).await;
+            tokio::time::sleep(Duration::from_millis(800)).await;
+            let d = fin64_text(&eb, &format!("pty:{tid}"));
+            b.close(); rv64_end(&p, "fin64-late");
+            println!("OBS answer {:?}; the machine's copy: {:?}; the device ({open:?}): {} events, end at {:?}, LATE-2-LINE: {}", r.lines().next(), machine, d.3, d.1, d.0.contains("LATE-2-LINE"));
+            assert!(r.contains("finished (exit 0)"), "the machine: {r}");
+            // (zsh on a Mac ends what the command left behind, so nothing is written late there: nothing to compare)
+            if !machine.contains("LATE-2-LINE") { return }
+            assert!(d.0.contains("LATE-2-LINE"), "the machine's copy has LATE-2-LINE, the device that opened the tab does not ({} events, the end at {:?})", d.3, d.1);
+        });
+    }
+
+    /// Final check, N1 wider: looks at the tabs, devices opening and stopping tabs, tabs closed, tern_terminal,
+    /// the sessions list and new tabs past the 30th, all at once. The machine keeps answering.
+    #[test]
+    fn final_064_everything_at_once_never_stops_the_machine() {
+        let _one = RV64_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
+        std::thread::spawn(move || {
+            super::rt().block_on(async {
+                let (p, _proj, root) = rv64("fin64-all").await;
+                let mut first = vec![];
+                for _ in 0..31 { first.push(tokio::spawn(async { rv64_ask("tern_run", serde_json::json!({"command": "echo hello", "wait_seconds": 0})).await })); }
+                for f in first { let _ = f.await; }
+                let b = link(&p, None, Default::default());
+                until(&b, |s| s.online()).await;
+                let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let n = Arc::new(std::sync::atomic::AtomicU64::new(0));
+                let mut bg = vec![];
+                for k in 0..6u32 { let (b, root, stop, n) = (b.clone(), root.clone(), stop.clone(), n.clone()); bg.push(tokio::spawn(async move {
+                    let mut i = 0u64;
+                    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        i += 1;
+                        let tabs = b.call(Op::Call { f: "srv_tabs".into(), args: serde_json::json!({"root": root}) }).await.ok().and_then(|v| v.as_array().cloned()).unwrap_or_default();
+                        let pick = tabs.get((i as usize * 7 + k as usize) % tabs.len().max(1)).and_then(|t| t["tid"].as_str().map(str::to_string));
+                        match (k % 3, pick) {
+                            (0, Some(t)) => { let _ = b.open_pty(&format!("pty:{t}"), root.clone(), None, 24, 80, None).await; if i % 2 == 0 { b.stop(&format!("pty:{t}")).await; } }
+                            (1, Some(t)) => { let _ = b.call(Op::Call { f: "srv_tab_close".into(), args: serde_json::json!({"tid": t}) }).await; let _ = b.call(Op::Call { f: "sessions".into(), args: serde_json::json!({"root": root}) }).await; }
+                            (_, Some(t)) => { let _ = rv64_ask("tern_terminal", serde_json::json!({"tab": t, "lines": 20})).await; let _ = rv64_ask("tern_terminal", serde_json::json!({})).await; let _ = rv64_ask("tern_sessions", serde_json::json!({})).await; }
+                            _ => {}
+                        }
+                        n.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                })); }
+                let mut runs = 0;
+                for r in 0..20 {
+                    let mut batch = vec![];
+                    for j in 0..8 { let cmd = if (r + j) % 5 == 0 { "sleep 1; echo slow" } else { "echo quick" }; batch.push(tokio::spawn(async move { rv64_ask("tern_run", serde_json::json!({"command": cmd, "wait_seconds": 0})).await })); }
+                    for f in batch { let _ = f.await; runs += 1; }
+                }
+                stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                for l in bg { let _ = l.await; }
+                let last = b.call(Op::Call { f: "srv_tabs".into(), args: serde_json::json!({"root": root}) }).await.map(|v| v.as_array().map(|a| a.len()).unwrap_or(0));
+                let kept = super::host::review_064_kit::tabs(&p.host);
+                b.close(); rv64_end(&p, "fin64-all");
+                let _ = tx.send(format!("{runs} tabs opened, {} rounds of the others; the last look: {last:?}; kept (tabs, running): {kept:?}", n.load(std::sync::atomic::Ordering::Relaxed)));
+            });
+        });
+        match rx.recv_timeout(Duration::from_secs(240)) {
+            Ok(m) => println!("OBS {m}"),
+            Err(_) => panic!("the machine stopped answering"),
+        }
+    }
+
+    /// Final check, R6: what `merge_diff` makes of two settings, `merge_patch` turns the first into the second.
+    #[test]
+    fn final_064_a_merge_patch_made_here_gives_the_same_settings_there() {
+        use serde_json::json;
+        let cases = vec![
+            (json!({}), json!({"a": 1})), (json!({"a": 1}), json!({})), (json!({"a": {"b": 1, "c": 2}}), json!({"a": {"c": 2}})),
+            (json!({"a": {"b": 1}}), json!({"a": {}})), (json!({"a": 1}), json!({"a": {}})), (json!({"a": {"b": 1}}), json!({"a": [1]})),
+            (json!({"a": [1, 2]}), json!({"a": [1, 2, 3]})), (json!({"a": [1, 2]}), json!({"a": []})), (json!({"a": [{"x": 1}]}), json!({"a": [{"x": 2}]})),
+            (json!({"a": {"b": {"c": 1}}}), json!({"a": {"b": {}}, "d": ""})), (json!([]), json!({"a": 1})), (json!("x"), json!({"a": {}})),
+            (json!({"hooks": {"PostToolUse": [{"matcher": "Edit", "hooks": [{"type": "command", "command": "x"}]}]}}), json!({"hooks": {}})),
+            (json!({"env": {"A": "1", "B": "2"}, "model": "opus"}), json!({"env": {"B": "3"}, "permissions": {"allow": ["Bash(ls)"], "deny": []}})),
+            (json!({"a": false, "b": 0, "c": ""}), json!({"a": true, "b": 0.5, "c": "é\n"})),
+        ];
+        for (a, b) in cases { let d = super::merge_diff(&a, &b); let mut t = a.clone(); super::merge_patch(&mut t, &d); assert_eq!(t, b, "from {a} with the patch {d}"); }
+        // (known: a value of null cannot be written by a merge patch; settings have none)
+        let (a, b) = (json!({"a": 1}), json!({"a": 1, "n": null}));
+        let d = super::merge_diff(&a, &b); let mut t = a.clone(); super::merge_patch(&mut t, &d);
+        println!("OBS a null value: patch {d}, result {t} (wanted {b})");
+    }
+
+    /// Final check, R6, the machine's side of "json_patch": no file, an empty one, one that is not JSON (refused,
+    /// left as it is), one that is not an object, a patch that is not JSON.
+    #[test]
+    fn final_064_the_machine_applies_a_settings_patch_to_the_file_as_it_is() {
+        use serde_json::json;
+        let d = tmp("fin64-patch"); let f = |n: &str| d.join(n).to_string_lossy().to_string();
+        let call = |n: &str, patch: &str| super::host::call("json_patch", &json!({"path": f(n), "patch": patch}));
+        let read = |n: &str| std::fs::read_to_string(f(n)).unwrap_or("<none>".into());
+        // no file (and no folder yet)
+        assert!(call("new/.claude/settings.json", "{\"model\":\"opus\"}").is_ok()); assert_eq!(serde_json::from_str::<serde_json::Value>(&read("new/.claude/settings.json")).unwrap(), json!({"model": "opus"}));
+        std::fs::write(f("empty.json"), "").unwrap(); assert!(call("empty.json", "{\"a\":{\"b\":1}}").is_ok()); assert_eq!(serde_json::from_str::<serde_json::Value>(&read("empty.json")).unwrap(), json!({"a": {"b": 1}}));
+        std::fs::write(f("blank.json"), " \n\n").unwrap(); assert!(call("blank.json", "{\"a\":null}").is_ok()); assert_eq!(serde_json::from_str::<serde_json::Value>(&read("blank.json")).unwrap(), json!({}));
+        std::fs::write(f("bad.json"), "{ \"model\": \"opus\", }\n").unwrap(); let r = call("bad.json", "{\"a\":1}"); assert!(r.is_err(), "{r:?}"); assert_eq!(read("bad.json"), "{ \"model\": \"opus\", }\n");
+        std::fs::write(f("arr.json"), "[1]\n").unwrap(); let r = call("arr.json", "{\"a\":1}"); println!("OBS a file that is an array: {r:?} → {:?}", read("arr.json"));
+        std::fs::write(f("ok.json"), "{\"a\":1,\"keep\":{\"x\":[1,2]}}").unwrap(); let r = call("ok.json", "not json"); assert!(r.is_err()); assert_eq!(read("ok.json"), "{\"a\":1,\"keep\":{\"x\":[1,2]}}");
+        assert!(call("ok.json", "{\"a\":null,\"keep\":{\"y\":true}}").is_ok()); assert_eq!(serde_json::from_str::<serde_json::Value>(&read("ok.json")).unwrap(), json!({"keep": {"x": [1, 2], "y": true}}));
+        // text_put with a base: refused when the file changed, written when it did not, "none" for no file
+        let put = |n: &str, t: &str, b: &str| super::host::call("text_put", &json!({"path": f(n), "text": t, "base": b}));
+        let h = super::proto::text_hash(&read("ok.json"));
+        assert!(put("ok.json", "{}\n", &super::proto::text_hash("something else")).is_err()); assert!(put("ok.json", "{}\n", &h).is_ok()); assert_eq!(read("ok.json"), "{}\n");
+        assert!(put("fresh.json", "{}\n", "none").is_ok()); assert!(put("fresh.json", "{\"a\":1}\n", "none").is_err(), "a file made meanwhile is not written over");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Final check, R6: a file the machine cannot read as text (not UTF-8) is not a missing file. "json_patch" takes
+    /// every read error for "no file" (`read_to_string(..).unwrap_or_default()`), so the patch alone is written over it.
+    #[test]
+    #[ignore = "final check 0.6.4: json_patch writes over a file it could not read (any read error counts as no file) (small)"]
+    fn final_064_a_settings_file_that_cannot_be_read_is_not_written_over() {
+        use serde_json::json;
+        let d = tmp("fin64-unread"); let f = d.join("settings.json");
+        std::fs::write(&f, [0xffu8, 0xfe, b'{', b'}']).unwrap();
+        let r = super::host::call("json_patch", &json!({"path": f.to_string_lossy(), "patch": "{\"a\":1}"}));
+        let now = std::fs::read(&f).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&d);
+        assert!(r.is_err() && now == [0xffu8, 0xfe, b'{', b'}'], "the call: {r:?}; the file now: {:?}", String::from_utf8_lossy(&now));
+    }
+
     /// Review 0.6.4, live, the machine's side for the second half of the live run. The release's `tern-server run`
     /// never opens the socket Claude's tools talk to (B1: `db::mcp::listen()` is called by the window only), so nothing
     /// of "work with no window" can be reached through Claude Code there. This is the same host as a server's

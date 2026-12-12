@@ -1934,6 +1934,64 @@ fn recheck_064_a_settings_change_keeps_what_changed_on_the_machine_meanwhile(cx:
     assert!(on_disk.contains("cargo build"), "the rule added on the machine 2 s before the change is gone: {on_disk}");
 }
 
+/// Final check of 0.6.4 (R6). A settings file of the machine that is not valid JSON: the screen says "Fix the JSON
+/// first (Raw tab)". The Raw tab's Save goes through `write_settings` like every other change, so it is sent as a
+/// patch, and the machine refuses a patch for a file that is not JSON ("fix it first (Raw JSON)"). The file can no
+/// longer be repaired from the screen that says to repair it there.
+#[gpui_kit::test]
+#[ignore = "final check 0.6.4: R6 the Raw JSON save of a server project cannot repair a file that is not valid JSON (it is sent as a patch, which the machine refuses for such a file)"]
+fn final_064_raw_json_repairs_a_settings_file_of_the_machine_that_is_not_json(cx: &mut TestAppContext) {
+    let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (home, h, ws, root, shop, bin) = rv64_machine_with_a_tab(cx, "fin64-raw", "");
+    let file = shop.join(".claude/settings.json");
+    std::fs::write(&file, "{\n  \"model\": \"opus\",\n}\n").unwrap();
+    let path = crate::ui::chat::admin::settings_path("project", &root);
+    let mut got = crate::ui::chat::admin::read_settings(&path);
+    for _ in 0..100 { if got.1.as_deref().is_some_and(|e| e.contains("not valid JSON")) { break } wait_for(cx, h, "", |_| true); std::thread::sleep(std::time::Duration::from_millis(30)); got = crate::ui::chat::admin::read_settings(&path); }
+    let _ = crate::core::remote::take_ui();
+    // the Raw tab's Save with the repaired text (admin.rs: "rawsave")
+    let fixed: serde_json::Value = serde_json::from_str("{\n  \"model\": \"opus\"\n}\n").unwrap();
+    let wrote = crate::ui::chat::admin::write_settings(&path, &fixed);
+    let (mut on_disk, mut said) = (String::new(), vec![]);
+    for _ in 0..100 { on_disk = std::fs::read_to_string(&file).unwrap_or_default(); for e in crate::core::remote::take_ui() { if let crate::core::remote::RemoteUi::Saved { err: Some(e), .. } = e { said.push(e); } } if serde_json::from_str::<serde_json::Value>(&on_disk).is_ok() || !said.is_empty() { break } wait_for(cx, h, "", |_| true); std::thread::sleep(std::time::Duration::from_millis(30)); }
+    let _ = ws;
+    crate::core::remote::drop_link(&home.id); let _ = crate::core::remote::take_ui();
+    let _ = (std::fs::remove_dir_all(&bin), std::fs::remove_dir_all(&home.dir));
+    println!("OBS the screen read: {:?}; Save answered {wrote:?}; the window was told {said:?}; the machine's file now: {on_disk:?}", got.1);
+    assert!(got.1.as_deref().is_some_and(|e| e.contains("not valid JSON")), "the screen read {got:?}");
+    assert!(serde_json::from_str::<serde_json::Value>(&on_disk).is_ok(), "Save in the Raw tab answered {wrote:?}, the window was told {said:?}, and the machine's file is still {on_disk:?}");
+}
+
+/// Final check of 0.6.4 (R6). A merge patch sends a list whole. The permission rules are a list: a rule added on a
+/// device replaces the machine's list with the device's copy plus the rule, so a rule added on the machine since
+/// the copy was read ("always allow", answered on another device) is lost. The same for hooks.
+#[gpui_kit::test]
+#[ignore = "final check 0.6.4: R6 a rule added on a device still removes a rule added on the machine since the device read the file (a merge patch sends a list whole)"]
+fn final_064_a_rule_added_on_a_device_keeps_a_rule_added_on_the_machine_meanwhile(cx: &mut TestAppContext) {
+    let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (home, h, ws, root, shop, bin) = rv64_machine_with_a_tab(cx, "fin64-list", "");
+    let path = crate::ui::chat::admin::settings_path("project", &root);
+    let mut got = crate::ui::chat::admin::read_settings(&path);
+    for _ in 0..100 { if got.1.is_none() { break } wait_for(cx, h, "", |_| true); std::thread::sleep(std::time::Duration::from_millis(30)); got = crate::ui::chat::admin::read_settings(&path); }
+    assert!(got.1.is_none() && got.0["model"] == "opus", "read: {got:?}");
+    // on the machine, Claude Code adds a rule ("always allow", answered on another device)
+    let file = shop.join(".claude/settings.json");
+    std::fs::write(&file, "{\n  \"model\": \"opus\",\n  \"permissions\": { \"allow\": [\"Bash(npm test)\", \"Bash(cargo build)\"] }\n}\n").unwrap();
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    // the user adds a rule in /permissions on the device
+    let (mut v, err, _) = crate::ui::chat::admin::read_settings(&path);
+    let mut allow = v["permissions"]["allow"].as_array().cloned().unwrap_or_default(); allow.push(json!("Bash(ls)")); v["permissions"]["allow"] = json!(allow);
+    let wrote = crate::ui::chat::admin::write_settings(&path, &v);
+    let mut on_disk = String::new();
+    for _ in 0..100 { on_disk = std::fs::read_to_string(&file).unwrap_or_default(); if on_disk.contains("Bash(ls)") { break } wait_for(cx, h, "", |_| true); std::thread::sleep(std::time::Duration::from_millis(30)); }
+    let _ = ws;
+    crate::core::remote::drop_link(&home.id); let _ = crate::core::remote::take_ui();
+    let _ = (std::fs::remove_dir_all(&bin), std::fs::remove_dir_all(&home.dir));
+    println!("OBS read error {err:?}; write {wrote:?}; the machine's file now: {on_disk}");
+    assert!(on_disk.contains("Bash(ls)"), "the rule was written: {on_disk}");
+    assert!(on_disk.contains("cargo build"), "the rule added on the machine 2 s before is gone: {on_disk}");
+}
+
 /// Recheck (B4). "A placeholder is never told to the machine" holds for this window's own new sessions, but not for
 /// one it gets from the machine's list before it has a name there: it is added as "Session", marked as named, with
 /// an empty name remembered for the machine, so the same reading tells the machine "Session" as its name. The device
