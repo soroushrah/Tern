@@ -1791,6 +1791,45 @@ fn review_063_a_session_of_a_project_inside_another_shows_once(cx: &mut TestAppC
     assert_eq!(places.len(), 1, "the session is in one project of this window, the one whose folder it runs in: {places:?}");
 }
 
+/// Recheck (B4). "A placeholder is never told to the machine" holds for this window's own new sessions, but not for
+/// one it gets from the machine's list before it has a name there: it is added as "Session", marked as named, with
+/// an empty name remembered for the machine, so the same reading tells the machine "Session" as its name. The device
+/// that opened it then takes "Session" in place of its own "Session N" (and loses a name its first message gave it,
+/// when that name reached the machine just before this window's "Session" did).
+#[gpui_kit::test]
+#[ignore = "recheck 0.6.3: B4 a session listed without a name is added as \"Session\" and that placeholder is told to the machine as its name"]
+fn recheck_063_a_session_the_machine_has_no_name_for_is_not_given_a_placeholder(cx: &mut TestAppContext) {
+    let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let claude = rv_ui_claude("noname");
+    let home = crate::core::remote::testkit::home("rc-noname", &claude.to_string_lossy());
+    crate::core::remote::TEST_PUMP.store(true, std::sync::atomic::Ordering::Relaxed); let _off = RvPumpOff;
+    let shop = home.dir.join("shop"); std::fs::create_dir_all(&shop).unwrap();
+    let (h, ws) = open(cx, state(json!([{"kind":"user","text":"hi"}]), json!({})));
+    frame(cx, h);
+    let _ = crate::core::remote::link(&home.id);
+    wait_live(cx, h, "connected", |cx| cx.read(|cx| ws.read(cx).remote.states.get(&home.id).is_some_and(|s| s.online())));
+    let root = crate::core::remote::join(&home.id, &shop.to_string_lossy());
+    cx.update(|cx| ws.update(cx, |w, cx| w.remote_open_folder(&root, cx)));
+    frame(cx, h);
+    // the phone opens a new session there and has not written yet (the stand-in names Claude's session at once)
+    let pev: std::sync::Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+    let phone = rv_phone(&claude.parent().unwrap().join("phone"), &home.id, pev.clone());
+    crate::core::remote::rt().block_on(async { phone.start("phone-new", vec![], shop.to_string_lossy().into(), String::new()).await.unwrap(); });
+    let reg = || crate::core::remote::host::reg_load(&home.dir.join(".remote")).into_iter().find(|e| e.sid == "phone-new");
+    for _ in 0..200 { if reg().is_some_and(|e| !e.claude_id.is_empty()) { break } std::thread::sleep(std::time::Duration::from_millis(30)); }
+    assert!(reg().is_some_and(|e| e.title.is_empty() && !e.claude_id.is_empty()), "the machine lists it, without a name: {:?}", reg());
+    rv_sync(cx, h, &ws, &root);
+    let here = cx.read(|cx| ws.read(cx).saved.projects.iter().flat_map(|p| p.sessions.iter()).find(|s| s.id == "phone-new").map(|s| s.title.clone()));
+    // (the name is told from a thread)
+    for _ in 0..40 { if reg().is_some_and(|e| !e.title.is_empty()) { break } std::thread::sleep(std::time::Duration::from_millis(50)); }
+    let there = reg().map(|e| e.title).unwrap_or_default();
+    crate::core::remote::rt().block_on(async { phone.stop("phone-new").await; let _ = phone.call(crate::core::remote::proto::Op::Call { f: "sess_forget".into(), args: json!({ "sid": "phone-new" }) }).await; });
+    phone.close();
+    let _ = std::fs::remove_dir_all(claude.parent().unwrap());
+    assert!(here.is_some(), "the session shows in this window");
+    assert_eq!(there, "", "this window gave the machine no name for it (here it is called {here:?})");
+}
+
 /// Connect to a Mac: paste its ID, it lets you in, pick a folder on it; its files show in the tree, open, and save
 /// back to the other Mac.
 #[gpui_kit::test]

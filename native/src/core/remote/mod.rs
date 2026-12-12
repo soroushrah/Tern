@@ -2211,6 +2211,45 @@ done
                     a.close(); b.close();
                     println!("LIVE PHASE big OK");
                 }
+                // recheck N1: the laptop is away (the network is cut from outside, then restored) while the phone
+                // ends Claude, starts it again and writes; what does the laptop get when it is back?
+                "away" => {
+                    a.start("away1", vec![], proj.clone(), String::new()).await.unwrap();
+                    for i in 1..=3 { a.send("away1", user("hello")).await.unwrap(); rv_wait(&ea, "\"result\"", i).await; }
+                    let cid = entry(&list(&a).await, "away1")["claude_id"].as_str().unwrap_or("").to_string();
+                    b.close(); drop(b);
+                    println!("OBS the laptop has seen 3 turns of away1 (Claude {cid}); the network goes away now");
+                    std::fs::write(keys.join("net-ready"), "1").unwrap();
+                    for _ in 0..1200 { if keys.join("net-done").exists() { break } tokio::time::sleep(Duration::from_millis(100)).await; }
+                    // the network is back: the phone is first (a new connection), the laptop is still waiting to try again
+                    let eb2: RvEvs = Default::default();
+                    let b = open(&epb, "Phone", &code_b, eb2.clone());
+                    on(b.clone()).await;
+                    let back_already = a.state().online();
+                    b.stop("away1").await;
+                    b.start("away1", vec!["--resume".into(), cid.clone()], proj.clone(), String::new()).await.unwrap();
+                    b.send("away1", user("from the phone")).await.unwrap();
+                    rv_wait(&eb2, "\"result\"", 1).await;
+                    let told = ea.lock().unwrap().iter().any(|(_, e)| matches!(e, SessEv::Exited(_)));
+                    println!("OBS the phone ended Claude, started it again and one turn happened; the laptop was online then: {back_already}; it was told Exited: {told} (the case needs false, false)");
+                    on(a.clone()).await;
+                    tokio::time::sleep(Duration::from_millis(2000)).await;
+                    let got = rv_lines(&ea);
+                    println!("OBS the laptop is back: gap line {}, results seen {} (3 are from before), lines in all {}", got.iter().any(|l| l.contains("\"what\":\"gap\"")), got.iter().filter(|l| l.contains("\"type\":\"result\"")).count(), got.len());
+                    b.send("away1", user("more")).await.unwrap();
+                    rv_wait(&eb2, "\"result\"", 2).await;
+                    tokio::time::sleep(Duration::from_millis(1000)).await;
+                    let later = rv_lines(&ea).iter().filter(|l| l.contains("\"type\":\"result\"")).count();
+                    let sent = a.send("away1", user("from the laptop")).await;
+                    rv_wait(&eb2, "\"result\"", 3).await;
+                    tokio::time::sleep(Duration::from_millis(1000)).await;
+                    let own = rv_lines(&ea).iter().filter(|l| l.contains("\"type\":\"result\"")).count();
+                    println!("OBS one more turn from the phone: the laptop has seen {later} results (N1 when still 3); the laptop writes itself ({sent:?}) and Claude answers (the phone saw it): the laptop has seen {own} results; the laptop counts the session as running: {}", a.running("away1"));
+                    b.stop("away1").await;
+                    let _ = b.call(Op::Call { f: "sess_forget".into(), args: serde_json::json!({ "sid": "away1" }) }).await;
+                    a.close(); b.close();
+                    println!("LIVE PHASE away OK");
+                }
                 // after `tern-server service restart`
                 _ => {
                     let cid = std::fs::read_to_string(keys.join("cid")).unwrap();
@@ -2246,6 +2285,149 @@ done
                 }
             }
         });
+    }
+
+    // ------------------------------------------------------------ recheck of 0.6.3 (after the fixes in 308efc7)
+    /// Recheck N1. A device that was away while another device ended Claude and started it again (a new effort, a
+    /// rewind, or after a server restart) is meant to get a "gap" line and the new process's output from its start
+    /// (host.rs, Attach with `after > next`). The host sends them, numbered from 1, but the device still holds the old
+    /// process's last number and takes only larger ones (client.rs, `seq > *last`): the gap line and the replay are
+    /// thrown away, and so is everything the new Claude writes until its numbers pass the old one. The window believes
+    /// the session is live, so nothing reads the transcript either.
+    #[test]
+    #[ignore = "recheck 0.6.3: N1 a device away while Claude was started again gets neither the gap line nor the new output (the client drops every seq up to the old process's last)"]
+    fn recheck_063_a_device_away_while_claude_was_started_again_hears_of_it() {
+        let bin = rv_claude("n1");
+        super::rt().block_on(async {
+            let p = pair("rc-n1", &bin.to_string_lossy(), Some(true)).await;
+            let root = p.hdir.to_string_lossy().to_string();
+            let ea: RvEvs = Default::default();
+            let a = link(&p, None, ea.clone());
+            until(&a, |s| s.online()).await;
+            a.start("rcn1", vec![], root.clone(), String::new()).await.unwrap();
+            // three turns: the laptop's last number is well past what a new Claude writes in one turn
+            for i in 1..=3 { a.send("rcn1", RV_USER.into()).await.unwrap(); rv_wait(&ea, "\"result\"", i).await; }
+            // a phone the machine knows already (it connects at once later)
+            let ec0: RvEvs = Default::default();
+            let (c0, d2, ep2) = rv_second("rc-n1", &p, ec0.clone()).await;
+            c0.close();
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            // the laptop's connection drops (it comes back after a second); meanwhile the phone ends Claude, starts it
+            // again and one turn happens
+            p.host.disconnect_all();
+            until(&a, |s| !s.online()).await;
+            let ec: RvEvs = Default::default(); let ec2 = ec.clone();
+            let c = Link::open(ep2.clone(), local(&p.hep), "Phone".into(), None, move |s, e| ec2.lock().unwrap().push((s, e)));
+            until(&c, |s| s.online()).await;
+            c.stop("rcn1").await;
+            c.start("rcn1", vec!["--resume".into(), "cid-rv".into()], root.clone(), String::new()).await.unwrap();
+            c.send("rcn1", RV_USER.into()).await.unwrap();
+            rv_wait(&ec, "\"result\"", 1).await;
+            let away = !ea.lock().unwrap().iter().any(|(_, e)| matches!(e, SessEv::Exited(_)));
+            until(&a, |s| s.online()).await;
+            tokio::time::sleep(Duration::from_millis(700)).await;
+            let got = rv_lines(&ea);
+            let (gap, results) = (got.iter().any(|l| l.contains("\"what\":\"gap\"")), got.iter().filter(|l| l.contains("\"type\":\"result\"")).count());
+            // and what the new Claude writes from now on
+            c.send("rcn1", RV_USER.into()).await.unwrap();
+            rv_wait(&ec, "\"result\"", 2).await;
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let later = rv_lines(&ea).iter().filter(|l| l.contains("\"type\":\"result\"")).count();
+            c.stop("rcn1").await; a.close(); c.close();
+            let _ = (std::fs::remove_dir_all(&p.hdir), std::fs::remove_dir_all(&p.gdir), std::fs::remove_dir_all(&d2));
+            assert!(away, "the test's premise: the laptop was away while Claude was ended (it was told Exited, so it was back too early)");
+            assert!(gap || results > 3, "back online, the laptop is told that Claude was started again (a gap line, or the new output): it got gap {gap}, {results} results (3 are its own, from before)");
+            assert!(later > 3, "and it gets what the new Claude writes from then on (results seen: {later}, 3 from before)");
+        });
+        let _ = std::fs::remove_dir_all(bin.parent().unwrap());
+    }
+
+    /// Recheck N2. A device that ends a session's Claude and starts it again right away (the window does: a new effort
+    /// or a restart that waited for the end of the turn, then the next queued message; `restart_now` after 400 ms)
+    /// sends the stop and the start one after the other, and the machine handles each request in a task of its own:
+    ///   - stop first: since 308efc7 the stop sends Exited to every device, the one that asked included. It arrives
+    ///     after the device has begun the new start, is taken for the new Claude's end, and the device forgets the
+    ///     session: the new Claude runs on the machine and answers, and this device shows none of it (new);
+    ///   - start first: it attaches to the Claude that the stop then ends; the next message is answered
+    ///     "not-running" (as before 0.6.3, where the device was not even told).
+    /// Either way the restart fails. Both orders show up when this test is run a few times.
+    #[test]
+    #[ignore = "recheck 0.6.3: N2 a stop followed at once by a start on the same device loses the new Claude (the stop's Exited, new in 308efc7, ends it on that device; or the start attaches to the Claude being ended)"]
+    fn recheck_063_stopping_and_starting_again_at_once_keeps_the_new_claude() {
+        let bin = rv_claude("n2");
+        super::rt().block_on(async {
+            let p = pair("rc-n2", &bin.to_string_lossy(), Some(true)).await;
+            let root = p.hdir.to_string_lossy().to_string();
+            let ea: RvEvs = Default::default();
+            let a = link(&p, None, ea.clone());
+            until(&a, |s| s.online()).await;
+            a.start("rcn2", vec![], root.clone(), String::new()).await.unwrap();
+            a.send("rcn2", RV_USER.into()).await.unwrap();
+            rv_wait(&ea, "\"result\"", 1).await;
+            // as the window does it: the old session's task sends the stop, the new session's task the start
+            let (_, started) = tokio::join!(a.stop("rcn2"), a.start("rcn2", vec!["--resume".into(), "cid-rv".into()], root.clone(), String::new()));
+            let sent = a.send("rcn2", RV_USER.into()).await;
+            for _ in 0..60 { if rv_lines(&ea).iter().filter(|l| l.contains("\"type\":\"result\"")).count() >= 2 { break } tokio::time::sleep(Duration::from_millis(30)).await; }
+            let results = rv_lines(&ea).iter().filter(|l| l.contains("\"type\":\"result\"")).count();
+            let exited = ea.lock().unwrap().iter().any(|(_, e)| matches!(e, SessEv::Exited(_)));
+            let running = a.running("rcn2");
+            let there = a.call(Op::Call { f: "sessions".into(), args: serde_json::json!({ "root": root }) }).await.unwrap();
+            a.stop("rcn2").await; let _ = a.call(Op::Stop { sid: "rcn2".into() }).await; a.close();
+            let _ = (std::fs::remove_dir_all(&p.hdir), std::fs::remove_dir_all(&p.gdir));
+            assert!(started.is_ok() && sent.is_ok() && results >= 2 && running && !exited, "the new Claude's answer shows on the device that restarted it: start {started:?}, send {sent:?}, results seen {results} (2 expected), still counted as running here {running}, told Exited {exited}; on the machine: {there}");
+        });
+        let _ = std::fs::remove_dir_all(bin.parent().unwrap());
+    }
+
+    /// Recheck (R4). `skey` no longer takes a name with a `/`, but "sess_forget" does not go through it: it removes
+    /// whatever has that key and ends its process. A device that names `<other device>/pty:<id>` ends another
+    /// device's terminal; the owner is not told (the event carries the whole key as its name), so its tab hangs.
+    #[test]
+    #[ignore = "recheck 0.6.3: R4 sess_forget takes any key: one device ends another device's terminal by naming <device id>/pty:<id>"]
+    fn recheck_063_a_device_cannot_end_another_devices_terminal_by_forgetting_it() {
+        super::rt().block_on(async {
+            let p = pair("rc-r4", "/usr/bin/false", Some(true)).await;
+            let root = p.hdir.to_string_lossy().to_string();
+            let ea: RvEvs = Default::default();
+            let a = link(&p, None, ea.clone());
+            until(&a, |s| s.online()).await;
+            a.open_pty("pty:rcr4", root.clone(), Some("echo one; sleep 2; echo two-after-the-sleep; sleep 3".into()), 24, 80, None).await.unwrap();
+            for _ in 0..100 { if ea.lock().unwrap().iter().any(|(_, e)| matches!(e, SessEv::Bytes(_))) { break } tokio::time::sleep(Duration::from_millis(30)).await; }
+            let eb: RvEvs = Default::default();
+            let (b, d2, _ep2) = rv_second("rc-r4", &p, eb.clone()).await;
+            let theirs = format!("{}/pty:rcr4", p.gep.id());
+            let r = b.call(Op::Call { f: "sess_forget".into(), args: serde_json::json!({ "sid": theirs }) }).await;
+            // the laptop's terminal goes on: it can still be typed into, and its later output arrives
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            use base64::Engine;
+            let typed = a.call(Op::PtyIn { tid: "pty:rcr4".into(), data: base64::engine::general_purpose::STANDARD.encode("\n") }).await;
+            let text = |e: &RvEvs| e.lock().unwrap().iter().filter_map(|(_, e)| if let SessEv::Bytes(b) = e { base64::engine::general_purpose::STANDARD.decode(b).ok() } else { None }).map(|b| String::from_utf8_lossy(&b).to_string()).collect::<String>();
+            for _ in 0..100 { if text(&ea).contains("two-after-the-sleep\r") || text(&ea).contains("two-after-the-sleep\n") { break } tokio::time::sleep(Duration::from_millis(30)).await; }
+            let went_on = text(&ea).lines().any(|l| l.trim() == "two-after-the-sleep");
+            a.stop("pty:rcr4").await; a.close(); b.close();
+            let _ = (std::fs::remove_dir_all(&p.hdir), std::fs::remove_dir_all(&p.gdir), std::fs::remove_dir_all(&d2));
+            assert!(typed.is_ok() && went_on, "another device's terminal is not ended by forgetting it (forget answered {r:?}; typing into it then: {typed:?}; its later output arrived: {went_on})");
+        });
+    }
+
+    /// Recheck (B5). `fit_transcript` cuts a text over 64 KB out of a long line, but a line that is still over 256 KB
+    /// after that is left out whole. Several tool results in one message (five files of 60 KB read at once) make such
+    /// a line: the message is gone, not shortened. When it is one of your own messages, every message after it is
+    /// counted one short, which is what a rewind counts by (`rewind_session` → `rewind_impl`).
+    #[test]
+    #[ignore = "recheck 0.6.3: B5 fit_transcript leaves a line out whole when it is over 256 KB in parts under 64 KB each (the message is gone, later prompts are counted one short)"]
+    fn recheck_063_a_long_line_in_small_parts_is_shortened_not_left_out() {
+        let part = "y".repeat(60_000);
+        let results: Vec<serde_json::Value> = (0..5).map(|i| serde_json::json!({"type": "tool_result", "tool_use_id": format!("t{i}"), "content": part})).collect();
+        let prompt: Vec<serde_json::Value> = (0..5).map(|_| serde_json::json!({"type": "text", "text": part})).collect();
+        let lines = vec![
+            serde_json::json!({"type": "user", "message": {"role": "user", "content": "first"}}).to_string(),
+            serde_json::json!({"type": "user", "message": {"role": "user", "content": results}}).to_string(),
+            serde_json::json!({"type": "user", "message": {"role": "user", "content": prompt}}).to_string(),
+            serde_json::json!({"type": "user", "message": {"role": "user", "content": "last"}}).to_string(),
+        ];
+        let out = super::host::fit_transcript(lines.clone());
+        assert_eq!(out.len(), lines.len(), "every message is still there (shortened where it must be): {} of {} lines came back", out.len(), lines.len());
     }
 }
 
