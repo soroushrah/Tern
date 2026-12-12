@@ -93,7 +93,11 @@ pub struct Settings {
     #[serde(default)] pub sounds: Sounds,
 }
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
-pub struct RemoteMac { pub id: String, pub name: String, #[serde(default)] pub last_ms: u64 }
+pub struct RemoteMac { pub id: String, pub name: String, #[serde(default)] pub last_ms: u64,
+    /// a Tern Server's address (host:port, from its pairing string): reached there directly, without any lookup
+    #[serde(default, skip_serializing_if = "String::is_empty")] pub addr: String,
+    /// a Tern Server (not a Mac with Tern's window): says "server" in Tern
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub server: bool }
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct Sounds { #[serde(default)] pub push: String, #[serde(default)] pub tag: String, #[serde(default)] pub mr: String }
 impl Sounds {

@@ -22,6 +22,10 @@ pub enum HostEv {
     UpdateWanted { name: String },
     /// the question is over (answered, or nobody answered in time): its card goes away
     AskEnded { ask: u64, timed_out: bool },
+    /// a Tern Server: a device came in with the pairing code (it is trusted from now on)
+    Paired { name: String, id: String },
+    /// a Tern Server: a device was not let in, and why (for the server's log)
+    Refused { name: String, id: String, why: String },
 }
 
 /// How long a question waits for an answer.
@@ -40,6 +44,8 @@ const KNOCKING_MAX: usize = 8;
 static KNOCKING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 /// What a guest reads when it asked for something this Tern does not know.
 pub fn unknown_text(kind: &str) -> String { format!("Tern on the other machine does not know \"{}\" (update both to the same version)", kind.chars().take(60).collect::<String>()) }
+/// What a device that is not paired reads, from a Tern Server.
+pub const PAIR_HOW: &str = "This is a Tern Server: pair this device first. On the server run  tern-server pair  and enter the pairing string it shows in Tern (Connect to a server…).";
 /// One write of a file at a time here, and no read in the middle of one: a save's check and its write are one step
 /// (two guests saving with the same base), and a read never sees a file half written. A lock per file, so a slow file
 /// holds up only itself.
@@ -132,6 +138,16 @@ impl Host {
         h
     }
     #[allow(dead_code)] pub fn cfg(&self) -> HostCfg { self.inner.cfg.lock().unwrap().clone() }
+    /// Read host.json again (changed by `tern-server remove` from another process): a device no longer trusted is
+    /// disconnected at once.
+    pub fn reload(&self) {
+        let fresh = HostCfg::load_in(&self.inner.dir);
+        let gone: Vec<String> = { let c = self.inner.cfg.lock().unwrap(); c.trusted.iter().filter(|t| !fresh.is_trusted(&t.id)).map(|t| t.id.clone()).collect() };
+        *self.inner.cfg.lock().unwrap() = fresh;
+        for (_, (_, gid, conn)) in self.inner.guests.lock().unwrap().iter() { if gone.contains(gid) { conn.close(1u32.into(), b"removed"); } }
+    }
+    /// Who is connected and since when, for `tern-server status`: (name, ID).
+    pub fn connected(&self) -> Vec<(String, String)> { self.guests() }
     pub fn update(&self, f: impl FnOnce(&mut HostCfg)) { let mut c = self.inner.cfg.lock().unwrap(); f(&mut c); c.save_in(&self.inner.dir); }
     /// Answer a Mac that asked to come in.
     pub fn answer(&self, ask: u64, allow: bool) { if let Some(tx) = self.inner.asks.lock().unwrap().remove(&ask) { let _ = tx.send(allow); } }
@@ -201,6 +217,27 @@ async fn let_in(inner: &Arc<Inner>, guest: &str, send: &mut iroh::endpoint::Send
         write_msg(send, &welcome(home)).await.ok()?; return Some((name, caps))
     }
     let nonce = auth::random_hex(16);
+    // a Tern Server: a pairing code or nothing (no one is there to ask; a password is not used)
+    if inner.cfg.lock().unwrap().server {
+        let Some(pc) = auth::pair_code(&inner.dir, now_ms()) else { let _ = write_msg(send, &Msg::Denied { why: PAIR_HOW.into() }).await; (inner.ui)(HostEv::Refused { name: name.clone(), id: guest.to_string(), why: "no pairing code on the server".into() }); return None };
+        write_msg(send, &Msg::Challenge { host: inner.name.clone(), nonce: nonce.clone(), salt: Some(pc.salt.clone()), version: VERSION }).await.ok()?;
+        let Ok(Ok(Msg::Hello { proof, .. })) = tokio::time::timeout(HELLO_WAIT, read_msg_max(recv, MAX_PRE)).await else { return None };
+        let hash = hex::decode(&pc.hash).ok().and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok());
+        if let (Some(proof), Some(hash)) = (proof, hash) {
+            if auth::check(&hash, &nonce, guest, &inner.me, &proof) {
+                auth::pair_used(&inner.dir);
+                { let mut c = inner.cfg.lock().unwrap(); c.trust(guest, &name, now_ms()); c.save_in(&inner.dir); }
+                (inner.ui)(HostEv::Paired { name: name.clone(), id: guest.to_string() });
+                write_msg(send, &welcome(home)).await.ok()?; return Some((name, caps))
+            }
+            auth::pair_wrong(&inner.dir, pc);
+            (inner.ui)(HostEv::Refused { name: name.clone(), id: guest.to_string(), why: "wrong pairing code".into() });
+            let _ = write_msg(send, &Msg::Denied { why: "Wrong pairing code (or it has ended). On the server, run  tern-server pair  for a new one.".into() }).await;
+            return None
+        }
+        let _ = write_msg(send, &Msg::Denied { why: PAIR_HOW.into() }).await;
+        return None
+    }
     let pw = inner.cfg.lock().unwrap().pw_hash();
     write_msg(send, &Msg::Challenge { host: inner.name.clone(), nonce: nonce.clone(), salt: pw.as_ref().map(|p| p.0.clone()), version: VERSION }).await.ok()?;
     let Ok(Ok(Msg::Hello { proof, .. })) = tokio::time::timeout(HELLO_WAIT, read_msg_max(recv, MAX_PRE)).await else { return None };

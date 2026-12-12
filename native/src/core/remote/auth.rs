@@ -53,6 +53,42 @@ pub struct HostCfg {
     #[serde(default)] pub pw: Option<(String, String)>,
     #[serde(default)] pub trusted: Vec<Trusted>,
     #[serde(default)] pub guard: Guard,
+    /// a Tern Server (no one at the screen to ask): a new device gets in only with a pairing code (`tern-server pair`)
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub server: bool,
+}
+
+/// A one-time pairing code of a Tern Server (`tern-server pair`), kept in remote/pair.json while it is valid: its
+/// salt and Argon2 hash (never the code), when it ends, and wrong tries (5 end it). The running server reads it at
+/// each knock, so the command that makes it needs no way to talk to the server.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct PairCode { pub salt: String, pub hash: String, pub until_ms: u64, #[serde(default)] pub tries: u32 }
+pub const PAIR_MS: u64 = 10 * 60 * 1000;
+/// Letters easy to read and type (no 0/O, 1/I/L): 32 of them, 12 in a code (60 bits; 5 tries).
+const PAIR_ABC: &[u8] = b"ABCDEFGHJKMNPQRSTUVWXYZ23456789";
+pub fn new_pair_code(dir: &Path, now: u64) -> String {
+    use rand::Rng;
+    let mut r = rand::thread_rng();
+    let raw: String = (0..12).map(|_| PAIR_ABC[r.gen_range(0..PAIR_ABC.len())] as char).collect();
+    let code = format!("{}-{}-{}", &raw[0..4], &raw[4..8], &raw[8..12]);
+    let salt = random_hex(16);
+    let p = PairCode { hash: hex::encode(hash(&code, salt.as_bytes())), salt, until_ms: now + PAIR_MS, tries: 0 };
+    write_private(&dir.join("pair.json"), &serde_json::to_string(&p).unwrap_or_default());
+    code
+}
+/// The code a person types: capitals, dashes put back (typed with spaces or lower case is the same code).
+pub fn normal_code(c: &str) -> String { let raw: String = c.chars().filter(|c| c.is_ascii_alphanumeric()).map(|c| c.to_ascii_uppercase()).collect(); if raw.len() == 12 { format!("{}-{}-{}", &raw[0..4], &raw[4..8], &raw[8..12]) } else { c.trim().to_string() } }
+pub fn pair_code(dir: &Path, now: u64) -> Option<PairCode> {
+    let p: PairCode = serde_json::from_str(&std::fs::read_to_string(dir.join("pair.json")).ok()?).ok()?;
+    if p.until_ms <= now || p.tries >= TRIES { let _ = std::fs::remove_file(dir.join("pair.json")); return None }
+    Some(p)
+}
+pub fn pair_used(dir: &Path) { let _ = std::fs::remove_file(dir.join("pair.json")); }
+pub fn pair_wrong(dir: &Path, mut p: PairCode) { p.tries += 1; if p.tries >= TRIES { pair_used(dir) } else { write_private(&dir.join("pair.json"), &serde_json::to_string(&p).unwrap_or_default()); } }
+fn write_private(f: &Path, text: &str) {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    if let Some(d) = f.parent() { let _ = std::fs::create_dir_all(d); }
+    let tmp = f.with_extension(format!("tmp-{}", std::process::id()));
+    if let Ok(mut fh) = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp) { use std::io::Write; let _ = fh.write_all(text.as_bytes()); let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600)); let _ = std::fs::rename(&tmp, f); }
 }
 impl HostCfg {
     pub fn load_in(dir: &Path) -> HostCfg { std::fs::read_to_string(dir.join("host.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default() }

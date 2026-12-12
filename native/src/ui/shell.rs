@@ -166,6 +166,8 @@ impl Workspace {
         cx.spawn_in(window, async move |w, cx| { while remote_rx.next().await.is_some() { while let Ok(Some(_)) = remote_rx.try_next() {} if w.update_in(cx, |w, window, cx| w.pump_remote(window, cx)).is_err() { break } } }).detach();
         if std::env::var("TERN_NO_ENGINE").is_err() || std::env::var("TERN_REMOTE_LOCAL").is_ok() {
             if crate::core::instance::is_main() { crate::core::remote::resume_access(); }
+            // Tern Servers are reached at their known address
+            for m in &saved.settings.remote_macs { if !m.addr.is_empty() { crate::core::remote::set_addr(&m.id, &m.addr); } }
             crate::core::awake::apply(&saved.settings.keep_awake);
             for id in saved.projects.iter().filter_map(|p| crate::core::remote::split(&p.root).map(|x| x.0.to_string())).collect::<std::collections::BTreeSet<_>>() { let _ = crate::core::remote::link(&id); }
         }

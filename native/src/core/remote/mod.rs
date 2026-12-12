@@ -118,8 +118,21 @@ pub struct Service { pub ep: iroh::Endpoint, host: Mutex<Option<Host>>, links: M
 /// contacts them, and only Macs on the same network can be reached (read when the network side starts).
 pub fn servers_on() -> bool { if cfg!(test) { return false } super::store::load_quiet().map(|s| s.settings.remote_servers).unwrap_or(true) } // tests: this Mac only, never n0's servers
 static SVC: Mutex<Option<Arc<Service>>> = Mutex::new(None);
+/// Tern Servers' addresses (from their pairing strings, kept with the known machines): reached there directly.
+static ADDRS: Mutex<Option<HashMap<String, std::net::SocketAddr>>> = Mutex::new(None);
+/// Remember where a server is (an address that does not parse is ignored; a name is looked up).
+pub fn set_addr(id: &str, addr: &str) {
+    use std::net::ToSocketAddrs;
+    if let Some(a) = addr.parse::<std::net::SocketAddr>().ok().or_else(|| addr.to_socket_addrs().ok().and_then(|mut i| i.next())) { ADDRS.lock().unwrap().get_or_insert_with(HashMap::new).insert(id.to_string(), a); }
+}
 /// Tests: reach a Mac at this address instead of looking its ID up on the internet.
 pub static TEST_ADDRS: Mutex<Option<HashMap<String, iroh::EndpointAddr>>> = Mutex::new(None);
+
+/// A Tern Server's network: a fixed UDP port (so a device can reach it at host:port without any lookup) and whether
+/// n0's lookup and relays are used too (set before the first svc()).
+#[derive(Clone, Debug)]
+pub struct ServerNet { pub port: u16, pub relays: bool }
+pub static SERVER_NET: Mutex<Option<ServerNet>> = Mutex::new(None);
 
 /// The endpoint, made the first time it is needed (it publishes where this Mac can be reached).
 pub fn svc() -> Result<Arc<Service>, String> {
@@ -127,9 +140,19 @@ pub fn svc() -> Result<Arc<Service>, String> {
     if let Some(s) = g.as_ref() { return Ok(s.clone()) }
     let key = auth::secret_key();
     let local = std::env::var("TERN_REMOTE_LOCAL").is_ok();
+    let net = SERVER_NET.lock().unwrap().clone();
     let ep = rt().block_on(async move {
-        let b = if local || !servers_on() { iroh::Endpoint::builder(iroh::endpoint::presets::Minimal).relay_mode(iroh::RelayMode::Disabled) } else { iroh::Endpoint::builder(iroh::endpoint::presets::N0) };
-        tokio::time::timeout(std::time::Duration::from_secs(15), b.secret_key(key).bind()).await
+        let relays = match &net { Some(n) => n.relays && !local, None => !local && servers_on() };
+        let b = || if relays { iroh::Endpoint::builder(iroh::endpoint::presets::N0) } else { iroh::Endpoint::builder(iroh::endpoint::presets::Minimal).relay_mode(iroh::RelayMode::Disabled) };
+        match &net {
+            // a server: its fixed port, on IPv4 and IPv6 (IPv4 only where the machine has no IPv6)
+            Some(n) => {
+                let both = b().clear_ip_transports().bind_addr(format!("0.0.0.0:{}", n.port)).and_then(|x| x.bind_addr(format!("[::]:{}", n.port)));
+                let first = match both { Ok(x) => tokio::time::timeout(std::time::Duration::from_secs(15), x.secret_key(key.clone()).bind()).await.ok().and_then(|r| r.ok()), Err(_) => None };
+                match first { Some(ep) => Ok(Ok(ep)), None => { let v4 = b().clear_ip_transports().bind_addr(format!("0.0.0.0:{}", n.port)).map_err(|e| e.to_string()); match v4 { Ok(x) => tokio::time::timeout(std::time::Duration::from_secs(15), x.secret_key(key).bind()).await.map(|r| r.map_err(|e| e.to_string())), Err(e) => Ok(Err(e)) } } }
+            }
+            None => tokio::time::timeout(std::time::Duration::from_secs(15), b().secret_key(key).bind()).await.map(|r| r.map_err(|e| e.to_string())),
+        }
     }).map_err(|_| "Could not start the network side (timed out)".to_string())?.map_err(|e| format!("Could not start the network side: {e}"))?;
     let s = Arc::new(Service { ep, host: Mutex::new(None), links: Mutex::new(HashMap::new()), lan: Mutex::new(None) });
     *g = Some(s.clone());
@@ -157,6 +180,18 @@ pub fn set_access(on: bool) -> Result<(), String> {
     }
     Ok(())
 }
+/// A Tern Server: serve with no window (a device gets in only with a pairing code), `events` its log.
+pub fn serve_as_server(name: String, lan_too: bool, events: impl Fn(HostEv) + Send + Sync + 'static) -> Result<Host, String> {
+    let s = svc()?;
+    let mut h = s.host.lock().unwrap();
+    let host = match h.as_ref() { Some(x) => x.clone(), None => { let x = Host::start(s.ep.clone(), dir(), crate::backend::claude_bin(), name, events); *h = Some(x.clone()); x } };
+    host.update(|c| { c.enabled = true; c.server = true; });
+    s.ep.set_alpns(vec![ALPN.to_vec()]);
+    if lan_too { let mut l = s.lan.lock().unwrap(); if l.is_none() { *l = Some(lan::serve(s.ep.clone(), lan::PORT)); } }
+    Ok(host)
+}
+/// Where this machine can be reached directly (its bound addresses), for the pairing string.
+pub fn bound_addrs() -> Vec<std::net::SocketAddr> { svc().map(|s| s.ep.bound_sockets()).unwrap_or_default() }
 /// At start-up: serve again if access was on.
 pub fn resume_access() { if host_cfg().enabled { let _ = set_access(true); } }
 pub fn with_host<T>(f: impl FnOnce(&Host) -> T) -> Option<T> { let s = SVC.lock().unwrap().clone()?; let h = s.host.lock().unwrap().clone()?; Some(f(&h)) }
@@ -197,7 +232,11 @@ pub fn link_with(id: &str, password: Option<String>) -> Result<Link, String> {
     if let Some(l) = s.links.lock().unwrap().get(id).cloned() { if password.is_some() { l.retry(password); } return Ok(l) }
     let target: iroh::EndpointAddr = match TEST_ADDRS.lock().unwrap().as_ref().and_then(|m| m.get(id).cloned()) {
         Some(a) => a,
-        None => id.parse::<iroh::EndpointId>().map_err(|_| "That is not a Tern ID (64 letters and digits, from Settings → Remote access on the other Mac)".to_string())?.into(),
+        None => {
+            let eid = id.parse::<iroh::EndpointId>().map_err(|_| "That is not a Tern ID (64 letters and digits, from Settings → Remote access on the other Mac)".to_string())?;
+            // a server with a known address: straight there (the lookup still finds other paths when it is on)
+            match ADDRS.lock().unwrap().as_ref().and_then(|m| m.get(id).cloned()) { Some(a) => iroh::EndpointAddr::from_parts(eid, [iroh::TransportAddr::Ip(a)]), None => eid.into() }
+        }
     };
     let l = Link::open(s.ep.clone(), target, computer_name(), password, deliver);
     let (id2, mut rx) = (id.to_string(), l.watch());
@@ -623,6 +662,43 @@ mod link_tests {
         iroh::EndpointAddr::from_parts(ep.id(), [iroh::TransportAddr::Ip(std::net::SocketAddr::from(([127, 0, 0, 1], port)))])
     }
     fn asked(p: &Pair) -> usize { p.asks.lock().unwrap().iter().filter(|e| matches!(e, HostEv::Ask { .. })).count() }
+
+    /// 0.6.2: a Tern Server lets a new device in only with its one-time pairing code (never asks: no one is there);
+    /// the code works once, five wrong tries end it, and a device removed with `tern-server remove` is disconnected.
+    #[test]
+    fn a_server_lets_in_only_with_its_pairing_code() {
+        super::rt().block_on(async {
+            let p = pair("srv", "/usr/bin/false", None).await;
+            p.host.update(|c| c.server = true);
+            // no code: refused at once, told how to pair, nobody asked
+            let l = link(&p, None, Default::default());
+            let s = until(&l, |s| matches!(s, LinkState::Denied(_))).await;
+            assert!(matches!(&s, LinkState::Denied(w) if w.contains("tern-server pair")), "{s:?}");
+            assert_eq!(asked(&p), 0, "a server never asks");
+            // the code: in, and trusted from then on
+            let code = super::auth::new_pair_code(&p.hdir, now_ms());
+            l.retry(Some(super::auth::normal_code(&code.to_lowercase().replace('-', " "))));
+            until(&l, |s| s.online()).await;
+            assert!(p.host.cfg().is_trusted(&p.gep.id().to_string()));
+            assert!(!p.hdir.join("pair.json").exists(), "used once");
+            // a second device with the same code: refused
+            let d2 = tmp("srv-2"); let ep2 = endpoint(&d2).await;
+            let l2 = Link::open(ep2.clone(), local(&p.hep), "Phone".into(), Some(code.clone()), |_, _| {});
+            assert!(matches!(until(&l2, |s| matches!(s, LinkState::Denied(_))).await, LinkState::Denied(_)));
+            // five wrong tries end a new code
+            let c3 = super::auth::new_pair_code(&p.hdir, now_ms());
+            for _ in 0..5 { l2.retry(Some("WRNG-WRNG-WRNG".into())); tokio::time::sleep(Duration::from_millis(400)).await; }
+            l2.retry(Some(c3)); tokio::time::sleep(Duration::from_millis(600)).await;
+            assert!(!l2.state().online(), "the code ended after five wrong tries");
+            l2.close();
+            // removed by `tern-server remove` (another process writes host.json): disconnected at once
+            let mut c = super::auth::HostCfg::load_in(&p.hdir); c.trusted.clear(); c.save_in(&p.hdir);
+            p.host.reload();
+            until(&l, |s| !s.online()).await;
+            l.close();
+        });
+    }
+    fn now_ms() -> u64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64 }
 
     /// 0.6.0: a newer Tern's request this one does not know is answered and the link stays up; both sides say what
     /// they can do; a peer not let in yet gets a short time and small messages; a save never overwrites a file that
