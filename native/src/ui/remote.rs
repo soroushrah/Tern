@@ -536,8 +536,9 @@ impl Workspace {
                 // started on another device: shown here too
                 let Some(m) = msgs.remove(&e.sid) else { continue };
                 let mut s = crate::ui::chat::logic::blank_session(self, if e.title.is_empty() { "Session".into() } else { e.title.chars().take(40).collect() });
-                s.remote_title = e.title.clone();
-                s.id = e.sid.clone(); s.named = true;
+                s.remote_title = s.title.clone();
+                // a name only if the machine has one (a placeholder here is never told to the machine)
+                s.id = e.sid.clone(); s.named = !e.title.is_empty();
                 if !e.mode.is_empty() { s.mode = e.mode.clone(); }
                 if !e.effort.is_empty() { s.effort = Some(e.effort.clone()); }
                 if !e.model.is_empty() { s.model_pref = Some(e.model.clone()); }

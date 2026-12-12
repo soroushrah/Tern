@@ -65,8 +65,9 @@ pub enum Op {
     /// a stream-json line to the session
     Send { sid: String, line: String },
     Stop { sid: String },
-    /// after a reconnect: the session's output after `after`
-    Attach { sid: String, after: u64 },
+    /// after a reconnect: the session's output after `after`. `epoch`: the Claude process the device last saw (its
+    /// output numbers begin again with each process); another one answers {"restarted": true} and sends nothing
+    Attach { sid: String, after: u64, #[serde(default, skip_serializing_if = "Option::is_none")] epoch: Option<u32> },
     Ping,
 }
 

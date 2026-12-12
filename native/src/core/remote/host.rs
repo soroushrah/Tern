@@ -256,6 +256,13 @@ async fn serve(inner: Arc<Inner>, conn: iroh::endpoint::Connection) {
         // a request from a newer Tern: answered, and the link stays up
         let m = match got { Got::Msg(m) => m, Got::Unknown { kind, id } => { if let Some(id) = id { let _ = tx.send(Msg::Resp { id, ok: None, err: Some(unknown_text(&kind)) }); } continue } };
         let Msg::Req { id, op } = m else { continue };
+        // a session's start, stop, messages and attach are done in the order they came (a stop and the start that
+        // follows it must not swap); they are quick. Everything else runs on its own.
+        if matches!(op, Op::Start { .. } | Op::Stop { .. } | Op::Send { .. } | Op::Attach { .. }) {
+            let r = handle(&inner, &guest, no, &tx, op).await;
+            let _ = tx.send(match r { Ok(v) => Msg::Resp { id, ok: Some(v), err: None }, Err(e) => Msg::Resp { id, ok: None, err: Some(e) } });
+            continue
+        }
         let (inner, tx, guest) = (inner.clone(), tx.clone(), guest.clone());
         tokio::spawn(async move {
             let r = handle(&inner, &guest, no, &tx, op).await;
@@ -381,23 +388,23 @@ async fn handle(inner: &Arc<Inner>, guest: &str, no: u64, tx: &mpsc::UnboundedSe
             let _one = START_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             let key = skey(inner, guest, &sid);
             { let mut m = inner.sess.lock().unwrap();
-              if let Some(s) = m.get_mut(&key).filter(|s| !s.done) { add_sink(s, no, tx); s.last_writer = Some(no); return Ok(json!({ "attached": true, "next": s.next })) } }
+              if let Some(s) = m.get_mut(&key).filter(|s| !s.done) { add_sink(s, no, tx); s.last_writer = Some(no); return Ok(json!({ "attached": true, "next": s.next, "epoch": s.pid })) } }
             // a session belongs to this machine: any trusted device shows it, sends to it, and finds it in the list
             inner.sess.lock().unwrap().remove(&format!("{guest}/{sid}"));
-            spawn_claude(inner, &sid, &sid, &args, &cwd, &model, no, tx)?;
             // its count of whole messages goes on from what the list has (devices compare it to know what they missed)
             let base = reg_load(&inner.dir).into_iter().find(|e| e.sid == sid).map(|e| e.rev).unwrap_or(0);
-            if let Some(s) = inner.sess.lock().unwrap().get_mut(&sid) { s.rev += base; s.last_writer = Some(no); }
+            spawn_claude(inner, &sid, &sid, &args, &cwd, &model, no, tx, base)?;
+            let epoch = inner.sess.lock().unwrap().get_mut(&sid).map(|s| { s.last_writer = Some(no); s.pid }).unwrap_or(0);
             let by = inner.guests.lock().unwrap().get(&no).map(|g| g.0.clone()).unwrap_or_default();
             let (now, effort, mode) = (now_ms(), arg_after(&args, "--effort"), arg_after(&args, "--permission-mode"));
             let resume = arg_after(&args, "--resume");
             // Tern's hidden helpers are not sessions anyone shows
-            if sid.contains('~') { return Ok(json!("started")) }
+            if sid.contains('~') { return Ok(json!({ "started": true, "epoch": epoch })) }
             reg_edit(inner, |v| match v.iter_mut().find(|e| e.sid == sid) {
                 Some(e) => { e.cwd = cwd.clone(); e.last = now; if !model.is_empty() { e.model = model.clone(); } if !effort.is_empty() { e.effort = effort.clone(); } if !mode.is_empty() { e.mode = mode.clone(); } if !resume.is_empty() { e.claude_id = resume.clone(); } }
                 None => v.push(RegEntry { sid: sid.clone(), cwd: cwd.clone(), model: model.clone(), effort, mode, claude_id: resume, last: now, by, ..Default::default() }),
             });
-            json!("started")
+            json!({ "started": true, "epoch": epoch })
         }
         Op::Send { sid, line } => {
             let key = skey(inner, guest, &sid);
@@ -423,6 +430,7 @@ async fn handle(inner: &Arc<Inner>, guest: &str, no: u64, tx: &mpsc::UnboundedSe
         }
         Op::Call { f, args } if f == "sess_forget" => {
             let sid = args["sid"].as_str().unwrap_or("").to_string();
+            if sid.contains('/') { return Err("not a session".into()) }
             reg_edit(inner, |v| v.retain(|e| e.sid != sid));
             // closed: its Claude ends too (every device showing it hears it)
             if let Some(mut s) = inner.sess.lock().unwrap().remove(&sid) { s.stdin.take(); if !s.done { let seq = s.next + 1; fan_out(&mut s, &sid, seq, &SessEv::Exited(-1), None); unsafe { libc::kill(s.pid as i32, libc::SIGTERM); } } }
@@ -469,14 +477,18 @@ async fn handle(inner: &Arc<Inner>, guest: &str, no: u64, tx: &mpsc::UnboundedSe
             let key = skey(inner, guest, &sid);
             if let Some(mut s) = inner.sess.lock().unwrap().remove(&key) { s.stdin.take();
                 // every device showing it hears that it ended (it starts again, resuming, at the next message)
-                if !s.done { let seq = s.next + 1; fan_out(&mut s, &sid, seq, &SessEv::Exited(-1), None); }
-                if !s.done { let _ = std::process::Command::new("kill").arg(s.pid.to_string()).stderr(std::process::Stdio::null()).status(); } }
+                // (not to the device that asked: it knows, and may be starting it again already)
+                if !s.done { let seq = s.next + 1; fan_out(&mut s, &sid, seq, &SessEv::Exited(-1), Some(no)); }
+                if !s.done { unsafe { libc::kill(s.pid as i32, libc::SIGTERM); } } }
             json!(true)
         }
-        Op::Attach { sid, after } => {
+        Op::Attach { sid, after, epoch } => {
             let key = skey(inner, guest, &sid);
             let mut m = inner.sess.lock().unwrap();
             let s = m.get_mut(&key).ok_or("gone")?;
+            // Claude was started again since the device saw it: it starts over from 0 with this one (and reads the
+            // transcript again); nothing is sent now
+            if after != super::proto::JOIN && epoch.is_some_and(|e| e != 0 && e != s.pid) { return Ok(json!({ "restarted": true, "epoch": s.pid })) }
             // this device's own messages are not sent back to it
             let mine = format!("{{\"type\":\"tern_echo\",\"by\":{}", serde_json::to_string(guest).unwrap_or_default());
             let own = |ev: &SessEv| matches!(ev, SessEv::Line(l) if l.starts_with(&mine));
@@ -491,7 +503,7 @@ async fn handle(inner: &Arc<Inner>, guest: &str, no: u64, tx: &mpsc::UnboundedSe
                 for (seq, ev) in s.log.iter().filter(|(q, e)| (*q > s.mark || waiting.contains(q)) && !own(e) && !stale_ask(e) && !answered(q, e) && !matches!(e, SessEv::Line(l) if l.starts_with("{\"type\":\"tern_echo\""))) { let _ = tx.send(Msg::Ev { sid: sid.clone(), seq: *seq, ev: ev.clone() }); }
                 add_sink(s, no, tx);
                 // where it starts: the device reads the transcript again if more whole messages came since it read it
-                return Ok(json!({ "next": s.next, "rev": s.rev }))
+                return Ok(json!({ "next": s.next, "rev": s.rev, "epoch": s.pid }))
             } else {
                 // Claude was started again since the device last saw it (the numbers began again): all of the new
                 // process's output, and the device reads the transcript again
@@ -501,7 +513,7 @@ async fn handle(inner: &Arc<Inner>, guest: &str, no: u64, tx: &mpsc::UnboundedSe
                 for (seq, ev) in s.log.iter().filter(|(q, e)| *q > after && !own(e)) { let _ = tx.send(Msg::Ev { sid: sid.clone(), seq: *seq, ev: ev.clone() }); }
             }
             add_sink(s, no, tx);
-            json!(s.next)
+            if epoch.is_some() { json!({ "next": s.next, "epoch": s.pid }) } else { json!(s.next) }
         }
     })
 }
@@ -532,7 +544,10 @@ pub async fn ask_guest(sid: &str, tool: &str, args: &serde_json::Value, secs: u6
             let Some(to) = pick else { ASKS.lock().unwrap().as_mut().map(|a| a.remove(&n)); return Err("No Tern window shows this session now (the user's laptop is closed or Tern is quit).".into()) };
             // not kept for later: a question goes to one window, once
             s.next += 1; let seq = s.next;
-            if let Some((_, t)) = s.sinks.iter().find(|(x, _)| *x == to) { let _ = t.send(Msg::Ev { sid: sid.to_string(), seq, ev: SessEv::Line(line) }); }
+            // that window, else (its connection is gone) the next one, newest first
+            let mut order: Vec<u64> = vec![to]; order.extend(s.sinks.iter().rev().map(|x| x.0).filter(|x| *x != to));
+            let sent = order.iter().any(|o| s.sinks.iter().find(|(x, _)| x == o).is_some_and(|(_, t)| t.send(Msg::Ev { sid: sid.to_string(), seq, ev: SessEv::Line(line.clone()) }).is_ok()));
+            if !sent { ASKS.lock().unwrap().as_mut().map(|a| a.remove(&n)); return Err("No Tern window shows this session now (the user's laptop is closed or Tern is quit).".into()) }
         }
         None => sink(SessEv::Line(line)),
     }
@@ -548,7 +563,7 @@ fn tool_reply(a: &serde_json::Value) {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn spawn_claude(inner: &Arc<Inner>, key: &str, sid: &str, args: &[String], cwd: &str, model: &str, no: u64, tx: &mpsc::UnboundedSender<Msg>) -> Result<(), String> {
+fn spawn_claude(inner: &Arc<Inner>, key: &str, sid: &str, args: &[String], cwd: &str, model: &str, no: u64, tx: &mpsc::UnboundedSender<Msg>, base_rev: u64) -> Result<(), String> {
     use std::process::{Command, Stdio};
     let path = format!("{}:/opt/homebrew/bin:/usr/local/bin", std::env::var("PATH").unwrap_or_default());
     let args = with_own_exe(args);
@@ -558,7 +573,7 @@ fn spawn_claude(inner: &Arc<Inner>, key: &str, sid: &str, args: &[String], cwd: 
         .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| format!("Could not start claude on the other Mac: {e}"))?;
     let pid = child.id();
     let (stdout, stderr) = (child.stdout.take().unwrap(), child.stderr.take().unwrap());
-    inner.sess.lock().unwrap().insert(key.to_string(), HostSess { busy: false, pid, stdin: child.stdin.take().map(|s| input(Box::new(s))), pty: None, log: VecDeque::new(), next: 0, sinks: vec![(no, tx.clone())], done: false, rev: 0, mark: 0, waiting: vec![], last_writer: None, bytes: 0, small_log: false, ended: None });
+    inner.sess.lock().unwrap().insert(key.to_string(), HostSess { busy: false, pid, stdin: child.stdin.take().map(|s| input(Box::new(s))), pty: None, log: VecDeque::new(), next: 0, sinks: vec![(no, tx.clone())], done: false, rev: base_rev, mark: 0, waiting: vec![], last_writer: None, bytes: 0, small_log: false, ended: None });
     let push = { let inner = inner.clone(); let (key, sid) = (key.to_string(), sid.to_string()); move |ev: SessEv| {
         let mut m = inner.sess.lock().unwrap();
         let Some(s) = m.get_mut(&key).filter(|s| s.pid == pid) else { return };
@@ -637,7 +652,14 @@ fn spawn_pty(inner: &Arc<Inner>, key: &str, tid: &str, cwd: &str, cmd: Option<&s
 pub fn fit_transcript(lines: Vec<String>) -> Vec<String> {
     const LINE: usize = 256 * 1024; const PART: usize = 64 * 1024; const ALL: usize = 12 * 1024 * 1024;
     fn cut(v: &mut serde_json::Value) { match v { serde_json::Value::String(t) if t.len() > PART => *t = "[left out: too large to show]".into(), serde_json::Value::Array(a) => a.iter_mut().for_each(cut), serde_json::Value::Object(o) => o.values_mut().for_each(cut), _ => {} } }
-    let mut out: Vec<String> = lines.into_iter().filter_map(|l| if l.len() <= LINE { Some(l) } else { let mut j: serde_json::Value = serde_json::from_str(&l).ok()?; cut(&mut j); Some(j.to_string()).filter(|t| t.len() <= LINE) }).collect();
+    fn cut_to(v: &mut serde_json::Value, max: usize) { match v { serde_json::Value::String(t) if t.len() > max => { let mut e = max; while !t.is_char_boundary(e) { e -= 1; } t.truncate(e); t.push_str(" […]"); } serde_json::Value::Array(a) => a.iter_mut().for_each(|x| cut_to(x, max)), serde_json::Value::Object(o) => o.values_mut().for_each(|x| cut_to(x, max)), _ => {} } }
+    let mut out: Vec<String> = lines.into_iter().filter_map(|l| {
+        if l.len() <= LINE { return Some(l) }
+        let mut j: serde_json::Value = serde_json::from_str(&l).ok()?; cut(&mut j);
+        // still too long (many parts): each part shorter, until it fits
+        for max in [16 * 1024, 4 * 1024, 1024, 256] { if j.to_string().len() <= LINE { break } cut_to(&mut j, max); }
+        Some(j.to_string()).filter(|t| t.len() <= LINE)
+    }).collect();
     let mut total = 0; let mut keep = out.len();
     for (i, l) in out.iter().enumerate().rev() { total += l.len() + 8; if total > ALL { break } keep = i; }
     out.drain(..keep);

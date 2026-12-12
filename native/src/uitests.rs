@@ -1797,7 +1797,6 @@ fn review_063_a_session_of_a_project_inside_another_shows_once(cx: &mut TestAppC
 /// that opened it then takes "Session" in place of its own "Session N" (and loses a name its first message gave it,
 /// when that name reached the machine just before this window's "Session" did).
 #[gpui_kit::test]
-#[ignore = "recheck 0.6.3: B4 a session listed without a name is added as \"Session\" and that placeholder is told to the machine as its name"]
 fn recheck_063_a_session_the_machine_has_no_name_for_is_not_given_a_placeholder(cx: &mut TestAppContext) {
     let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let claude = rv_ui_claude("noname");

@@ -318,7 +318,12 @@ impl Workspace {
         cx.spawn(async move |w, cx| {
             let c2 = cwd.clone();
             let msgs = cx.background_executor().spawn(async move { let lines = crate::core::files::transcript(&c2, &cid); (!lines.is_empty()).then(|| claude::msgs_from_transcript(&lines, &c2)) }).await;
-            if let Some(m) = msgs { let _ = w.update(cx, |w, cx| { if let Some(s) = w.sess_mut(&sid) { s.convo.msgs = m; } cx.notify(); }); }
+            if let Some(m) = msgs { let _ = w.update(cx, |w, cx| { if let Some(s) = w.sess_mut(&sid) {
+                // what the transcript cannot have: questions still waiting, and the message being written
+                let keep: Vec<Msg> = s.convo.msgs.iter().filter(|x| matches!(x, Msg::Perm { state: claude::PermState::Pending, .. } | Msg::Ask { state: claude::AskState::Pending, .. } | Msg::Plan { state: claude::PlanState::Pending, .. } | Msg::Text { open: true, .. } | Msg::Thinking { open: true, .. })).cloned().collect();
+                s.convo.msgs = m;
+                s.convo.msgs.extend(keep);
+            } cx.notify(); }); }
         }).detach();
     }
     pub fn rename_session(&mut self, sid: &str, title: &str) {

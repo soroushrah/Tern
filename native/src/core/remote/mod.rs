@@ -592,6 +592,8 @@ pub fn session_start(sid: &str, cwd: &str, args: Vec<String>, model: String, tx:
 /// Show a session that already runs on the other machine (started by another device, or by this Tern before it was
 /// quit): it ends here at once if it no longer runs there.
 pub fn session_join(sid: &str, cwd: &str, tx: crate::core::engine::Tx) -> Result<(), String> { session_open(sid, cwd, Cmd::Join, tx) }
+/// Each session's queue task: a start after a stop waits for the stop to be answered (so they reach the machine in order).
+static RTASK: Mutex<Option<HashMap<String, tokio::task::JoinHandle<()>>>> = Mutex::new(None);
 fn session_open(sid: &str, cwd: &str, first: Cmd, tx: crate::core::engine::Tx) -> Result<(), String> {
     set_engine_tx(tx);
     let (id, hp) = split(cwd).ok_or("not a remote folder")?;
@@ -601,7 +603,10 @@ fn session_open(sid: &str, cwd: &str, first: Cmd, tx: crate::core::engine::Tx) -
     RSESS_CWD.lock().unwrap().get_or_insert_with(HashMap::new).insert(sid.to_string(), cwd.to_string());
     let _ = hp; let _ = ctx.send(first);
     let sid = sid.to_string();
-    rt().spawn(async move {
+    let before = RTASK.lock().unwrap().get_or_insert_with(HashMap::new).remove(&sid);
+    let s2 = sid.clone();
+    let h = rt().spawn(async move {
+        if let Some(b) = before { let _ = tokio::time::timeout(std::time::Duration::from_secs(10), b).await; }
         while let Some(c) = crx.recv().await {
             // the link may still be connecting (start-up) or coming back (a dropped connection): wait for it
             // (a message written while the other Mac is away waits for it, in order: up to 15 minutes)
@@ -623,6 +628,7 @@ fn session_open(sid: &str, cwd: &str, first: Cmd, tx: crate::core::engine::Tx) -
             }
         }
     });
+    RTASK.lock().unwrap().get_or_insert_with(HashMap::new).insert(s2, h);
     Ok(())
 }
 /// A folder of a stand-in machine of the tests (its Claude is a stand-in too: UI tests may reach it).
@@ -759,7 +765,9 @@ mod link_tests {
             let c3 = super::auth::new_pair_code(&p.hdir, now_ms());
             // each wrong try answered before the next (a slow machine must not run them together)
             let wrong = |p: &Pair| p.asks.lock().unwrap().iter().filter(|e| matches!(e, HostEv::Refused { why, .. } if why == "wrong pairing code")).count();
-            for i in 0..5 { l2.retry(Some("WRNG-WRNG-WRNG".into())); for _ in 0..200 { if wrong(&p) > i { break } tokio::time::sleep(Duration::from_millis(50)).await; } }
+            // (a try that misses the wait for its proof on a busy machine is not counted, rightly: tried again)
+            for _ in 0..20 { let before = wrong(&p); if before >= 5 { break } l2.retry(Some("WRNG-WRNG-WRNG".into())); for _ in 0..200 { if wrong(&p) > before { break } tokio::time::sleep(Duration::from_millis(50)).await; } }
+            assert_eq!(wrong(&p), 5, "five wrong tries counted");
             l2.retry(Some(c3)); tokio::time::sleep(Duration::from_millis(600)).await;
             assert!(!l2.state().online(), "the code ended after five wrong tries");
             l2.close();
@@ -1958,7 +1966,7 @@ done
             rv_wait(&ea, "\"result\"", 2).await;
             // then the phone joins
             b.inner.sess.lock().unwrap().insert("rvb6".into(), 0);
-            let r = b.call(Op::Attach { sid: "rvb6".into(), after: super::proto::JOIN }).await.unwrap();
+            let r = b.call(Op::Attach { sid: "rvb6".into(), after: super::proto::JOIN, epoch: None }).await.unwrap();
             tokio::time::sleep(Duration::from_millis(300)).await;
             let got = rv_lines(&eb);
             let told = got.iter().any(|l| l.contains("second") || l.contains("\"gap\"")) || r.get("rev").is_some();
@@ -2016,7 +2024,7 @@ done
             let (b, d2, _ep2) = rv_second("rv-r4", &p, eb.clone()).await;
             let theirs = format!("{}/pty:rvr4", p.gep.id());
             b.inner.sess.lock().unwrap().insert(theirs.clone(), 0);
-            let r = b.call(Op::Attach { sid: theirs.clone(), after: 0 }).await;
+            let r = b.call(Op::Attach { sid: theirs.clone(), after: 0, epoch: None }).await;
             tokio::time::sleep(Duration::from_millis(200)).await;
             let read = eb.lock().unwrap().iter().filter(|(_, e)| matches!(e, SessEv::Bytes(_))).count();
             a.stop("pty:rvr4").await;
@@ -2295,7 +2303,6 @@ done
     /// thrown away, and so is everything the new Claude writes until its numbers pass the old one. The window believes
     /// the session is live, so nothing reads the transcript either.
     #[test]
-    #[ignore = "recheck 0.6.3: N1 a device away while Claude was started again gets neither the gap line nor the new output (the client drops every seq up to the old process's last)"]
     fn recheck_063_a_device_away_while_claude_was_started_again_hears_of_it() {
         let bin = rv_claude("n1");
         super::rt().block_on(async {
@@ -2352,7 +2359,6 @@ done
     ///     "not-running" (as before 0.6.3, where the device was not even told).
     /// Either way the restart fails. Both orders show up when this test is run a few times.
     #[test]
-    #[ignore = "recheck 0.6.3: N2 a stop followed at once by a start on the same device loses the new Claude (the stop's Exited, new in 308efc7, ends it on that device; or the start attaches to the Claude being ended)"]
     fn recheck_063_stopping_and_starting_again_at_once_keeps_the_new_claude() {
         let bin = rv_claude("n2");
         super::rt().block_on(async {
@@ -2383,7 +2389,6 @@ done
     /// whatever has that key and ends its process. A device that names `<other device>/pty:<id>` ends another
     /// device's terminal; the owner is not told (the event carries the whole key as its name), so its tab hangs.
     #[test]
-    #[ignore = "recheck 0.6.3: R4 sess_forget takes any key: one device ends another device's terminal by naming <device id>/pty:<id>"]
     fn recheck_063_a_device_cannot_end_another_devices_terminal_by_forgetting_it() {
         super::rt().block_on(async {
             let p = pair("rc-r4", "/usr/bin/false", Some(true)).await;
@@ -2415,7 +2420,6 @@ done
     /// a line: the message is gone, not shortened. When it is one of your own messages, every message after it is
     /// counted one short, which is what a rewind counts by (`rewind_session` → `rewind_impl`).
     #[test]
-    #[ignore = "recheck 0.6.3: B5 fit_transcript leaves a line out whole when it is over 256 KB in parts under 64 KB each (the message is gone, later prompts are counted one short)"]
     fn recheck_063_a_long_line_in_small_parts_is_shortened_not_left_out() {
         let part = "y".repeat(60_000);
         let results: Vec<serde_json::Value> = (0..5).map(|i| serde_json::json!({"type": "tool_result", "tool_use_id": format!("t{i}"), "content": part})).collect();
