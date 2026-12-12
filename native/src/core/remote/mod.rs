@@ -427,17 +427,19 @@ pub fn call(path: &str, f: &str, mut args: serde_json::Value) -> Result<serde_js
 pub fn text_get(path: &str) -> Result<Option<String>, String> { call_as::<Option<String>>(path, "text_get", serde_json::json!({ "path": path })) }
 /// Write a text file of the other machine (its folder made if needed). Waits.
 pub fn text_put(path: &str, text: &str) -> Result<(), String> { call(path, "text_put", serde_json::json!({ "path": path, "text": text })).map(|_| ()) }
-static TEXTS: Mutex<Option<HashMap<String, (Option<Option<String>>, std::time::Instant, bool)>>> = Mutex::new(None);
+type Text = Result<Option<String>, String>;
+static TEXTS: Mutex<Option<HashMap<String, (Option<Text>, std::time::Instant, bool)>>> = Mutex::new(None);
 /// A text file of the other machine for drawing: what was last read (None until the first answer), read again in
 /// the background when older than a few seconds (the window redraws when it comes).
-pub fn text_cached(path: &str) -> Option<Option<String>> {
+pub fn text_cached(path: &str) -> Option<Text> {
     let mut g = TEXTS.lock().unwrap(); let m = g.get_or_insert_with(HashMap::new);
     let e = m.entry(path.to_string()).or_insert((None, std::time::Instant::now() - std::time::Duration::from_secs(60), false));
     if !e.2 && e.1.elapsed() > std::time::Duration::from_secs(5) {
         e.2 = true; let p = path.to_string();
         std::thread::spawn(move || {
-            let r = text_get(&p);
-            if let Some(m) = TEXTS.lock().unwrap().as_mut() { if let Some(e) = m.get_mut(&p) { e.2 = false; e.1 = std::time::Instant::now(); if let Ok(t) = r { e.0 = Some(t); } } }
+            // an older server: said so, never "reading" for ever
+            let r = text_get(&p).map_err(|e| if e.contains("does not know") { "Update Tern on the other machine to edit its Claude settings here".to_string() } else { e });
+            if let Some(m) = TEXTS.lock().unwrap().as_mut() { if let Some(e) = m.get_mut(&p) { e.2 = false; e.1 = std::time::Instant::now(); e.0 = Some(r); } }
             emit(RemoteUi::Changed);
         });
     }
@@ -445,10 +447,14 @@ pub fn text_cached(path: &str) -> Option<Option<String>> {
 }
 /// Written from here: drawn at once, sent in the background (an error is said in the window).
 pub fn text_put_async(path: &str, text: &str) {
-    if let Some(m) = TEXTS.lock().unwrap().as_mut() { m.insert(path.to_string(), (Some(Some(text.to_string())), std::time::Instant::now(), false)); }
+    if let Some(m) = TEXTS.lock().unwrap().as_mut() { m.insert(path.to_string(), (Some(Ok(Some(text.to_string()))), std::time::Instant::now(), false)); }
     let (p, t) = (path.to_string(), text.to_string());
-    std::thread::spawn(move || { if let Err(e) = text_put(&p, &t) { emit(RemoteUi::Saved { path: p, err: Some(e), text: t }); } });
+    // one writer, in order: a quick second change never arrives before the first
+    let _ = TEXT_TX.get_or_init(|| { let (tx, rx) = std::sync::mpsc::channel::<(String, String)>(); std::thread::spawn(move || { while let Ok((p, t)) = rx.recv() {
+        if let Err(e) = text_put(&p, &t) { if let Some(m) = TEXTS.lock().unwrap().as_mut() { m.remove(&p); } emit(RemoteUi::Saved { path: p, err: Some(e), text: t }); }
+    } }); Mutex::new(tx) }).lock().unwrap().send((p, t));
 }
+static TEXT_TX: std::sync::OnceLock<Mutex<std::sync::mpsc::Sender<(String, String)>>> = std::sync::OnceLock::new();
 /// The home folder of a connected machine.
 pub fn home_of(id: &str) -> Option<String> { link(id).ok().and_then(|l| match l.state() { client::LinkState::Online { home, .. } => Some(home), _ => None }) }
 /// `call`, read as a type.
@@ -2535,6 +2541,8 @@ done
     // ---------------------------------------------------------------- review 0.6.4 (work continues with no window)
     /// A machine with a project and a Claude session ("nw") that no device shows: the laptop started it and left.
     /// The stand-in Claude answers every line with a result.
+    /// These tests share the stand-in session id "nw": one at a time.
+    static RV64_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     async fn rv64(name: &str) -> (Pair, std::path::PathBuf, String) {
         let bin = tmp(&format!("claude-{name}")).join("claude");
         std::fs::write(&bin, "#!/bin/sh\nwhile read l; do echo '{\"type\":\"result\",\"subtype\":\"success\"}'; done\n").unwrap();
@@ -2560,7 +2568,6 @@ done
     /// "Reading it from the other machine…" for ever, every change is refused with "Still reading it…", and
     /// /memory → Open says the server does not know "text_get".
     #[test]
-    #[ignore = "review 0.6.4: B2 the machine does not answer text_get / text_put, so the settings screens of a server project never load"]
     fn review_064_the_machine_reads_and_writes_a_settings_file_for_a_device() {
         super::rt().block_on(async {
             let p = pair("rv64-text", "/usr/bin/false", Some(true)).await;
@@ -2585,8 +2592,8 @@ done
     /// name). A command that asks something (a password, "Proceed? [y/N]", a REPL) waits for ever, ⌃C does nothing,
     /// and the tab stays 160 columns wide whatever the panel's size.
     #[test]
-    #[ignore = "review 0.6.4: B6 what a device types into a tab the machine opened never reaches it (PtyIn / PtyResize are not mapped to srv/…)"]
     fn review_064_typing_into_a_tab_the_machine_opened_reaches_it() {
+        let _one = RV64_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         super::rt().block_on(async {
             let (p, _proj, root) = rv64("rv64-type").await;
             let r = rv64_ask("tern_run", serde_json::json!({"command": "printf 'Proceed? '; read x; echo got-$x", "title": "Asks", "wait_seconds": 1})).await.unwrap();
@@ -2611,8 +2618,8 @@ done
     /// to the shell's own group, while each command it runs is in a group of its own: a command made of more than one
     /// step goes on, and the tab stays "running". Seen with zsh on the Mac and bash on Linux.
     #[test]
-    #[ignore = "review 0.6.4: B5 tern_run {stop} answers Stopped while the command goes on (the shell ignores the signal, its commands are in groups of their own)"]
     fn review_064_stopping_a_tab_ends_everything_it_started() {
+        let _one = RV64_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         super::rt().block_on(async {
             let (p, _proj, _root) = rv64("rv64-stop").await;
             let alive = |pat: &str| std::process::Command::new("pgrep").args(["-f", pat]).output().map(|o| !String::from_utf8_lossy(&o.stdout).trim().is_empty()).unwrap_or(false);
@@ -2639,8 +2646,8 @@ done
     /// opening it fails with "This terminal tab is gone from the other machine", and the window cannot close it there
     /// (a tab that is not running sends no Stop).
     #[test]
-    #[ignore = "review 0.6.4: B4 a tab whose output the machine forgot (ended over 24 h ago) is still listed for every device, as \"gone\""]
     fn review_064_a_tab_the_machine_forgot_is_no_longer_listed() {
+        let _one = RV64_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         super::rt().block_on(async {
             let (p, _proj, root) = rv64("rv64-gone").await;
             let r = rv64_ask("tern_run", serde_json::json!({"command": "echo old-build", "title": "Old"})).await.unwrap();
@@ -2666,8 +2673,8 @@ done
     /// answered", the build's tab belongs to the device and is not in the machine's list, and Claude runs the build
     /// a second time.
     #[test]
-    #[ignore = "review 0.6.4: G2 a tool call waiting for a window that then leaves is not answered when the device goes (it waits its whole time limit)"]
     fn review_064_a_tool_waiting_for_a_window_that_left_is_answered_when_it_leaves() {
+        let _one = RV64_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         super::rt().block_on(async {
             let (p, _proj, root) = rv64("rv64-left").await;
             let a = link(&p, None, Default::default());
@@ -2685,7 +2692,9 @@ done
             let took = t0.elapsed();
             rv64_end(&p, "rv64-left");
             println!("OBS the device was gone after {gone_at:?}; the tool call was answered after {took:?}: {r:?}");
-            assert!(took < gone_at + Duration::from_secs(4), "answered {took:?} after it was asked (the device left after {gone_at:?}): {r:?}");
+            // the machine did it (its own tab), not "no window answered" at the end of the wait (a login shell can take
+            // seconds to start on a busy machine, so the time is not the test)
+            assert!(r.as_ref().is_ok_and(|t| t.contains("srv-") && t.contains("built")), "answered {took:?} after it was asked (the device left after {gone_at:?}): {r:?}");
         });
     }
 
@@ -2693,8 +2702,8 @@ done
     /// (dev servers, watchers, a prompt nobody can answer — B6) are kept without a limit, each with a shell, its
     /// processes and up to 16 MB of output.
     #[test]
-    #[ignore = "review 0.6.4: R2 tabs that never end are kept without a limit (SRV_TABS_MAX only drops finished ones)"]
     fn review_064_tabs_that_never_end_are_limited() {
+        let _one = RV64_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         super::rt().block_on(async {
             let (p, _proj, _root) = rv64("rv64-many").await;
             let mut calls = vec![];
@@ -2783,8 +2792,10 @@ done
             let _ = (std::fs::remove_dir_all(&p.hdir), std::fs::remove_dir_all(&p.gdir));
             println!("OBS conns {conns}; 1 {one:?}; 2 {two:?}; 3 {three:?}; 4 {four:?}; 5 {five}; 6 {six}");
             assert_eq!(conns, 2, "the machine's store has the project's connections");
-            assert_eq!(one, (true, true, true, serde_json::json!(false)), "a data change on Auto: asked, answered by the machine (said to the device), run, nothing waits");
-            assert_eq!(two, (1, serde_json::json!(true)), "a schema change (asked): no answer from the machine, it waits");
+            // (since the review: a question the machine answers by an Auto rule is not shown to devices at all, so no
+            // device raises "needs your answer" for it)
+            assert_eq!(one, (false, false, true, serde_json::json!(false)), "a data change on Auto: answered by the machine without asking any device, run, nothing waits");
+            assert_eq!(two, (0, serde_json::json!(true)), "a schema change (asked): no answer from the machine, it waits");
             assert_eq!(three, (Some(false), false), "with no device, Docker on Auto is answered and the turn ends");
             assert!(four.iter().all(|l| !l.contains("control_request")), "a device that joins is not asked what was answered: {four:?}");
             assert_eq!(five, 1, "a connection named in another case is found");

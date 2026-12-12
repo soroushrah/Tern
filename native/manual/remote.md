@@ -74,7 +74,7 @@ Order of checks for each incoming connection:
 ## Claude in a remote project
 
 - Claude runs on the other Mac, in the project folder there: Bash, file edits and builds act on that Mac.
-- Tern's window tools (web_*, tern_view, tern_open, tern_run, tern_terminal, tern_tasks, tern_files, tern_action, tern_help) go back over the link to one Tern window showing the session (the device that wrote into it last, else the newest), so a command runs once, so web_open, web_read, web_console, tern_view, tern_run etc. work as in a local project. Time limit 30 s (tern_run up to its wait + 30 s); if no window shows the session: "No Tern window shows this session now (the user's laptop is closed or Tern is quit)." at once; if the window does not answer in time: "No Tern window showing this session answered (is one open and connected?)".
+- Tern's window tools (web_*, tern_view, tern_open, tern_run, tern_terminal, tern_tasks, tern_files, tern_action, tern_help) go back over the link (with no window showing the session, the machine answers tern_run, tern_terminal, tern_tasks, tern_files, tern_sessions and tern_help itself: "Work with no window" below) to one Tern window showing the session (the device that wrote into it last, else the newest), so a command runs once, so web_open, web_read, web_console, tern_view, tern_run etc. work as in a local project. Time limit 30 s (tern_run up to its wait + 30 s); if no window shows the session: "No Tern window shows this session now (the user's laptop is closed or Tern is quit)." at once; if the window does not answer in time: "No Tern window showing this session answered (is one open and connected?)".
 
 ## Work with no window (0.6.4)
 
@@ -89,13 +89,19 @@ Order of checks for each incoming connection:
   - `tern_files` moves, renames and trashes files of the project there (the Trash of the machine; on Linux the
     freedesktop Trash).
   - `tern_help` answers from the manual.
+  - If the window Claude asked goes away before it answers (the lid closes), the machine does the call itself once
+    it notices (about 35 s for a laptop that went to sleep; at once for one that quit).
   - `tern_sessions` lists the project's sessions on the machine (working, free, waiting for the user, not running);
     team tasks and the Inbox are not there until 0.6.5.
   - Every other window tool (web_*, tern_view, tern_open, tern_action…) answers at once that no window shows the
     session, instead of waiting 30 s.
+- Limits: the machine's tabs live in its memory (a restart of the server ends them); a tab shows the newest 16 MB of
+  its output; at most 30 tabs run at once. Claude still asks before commands and edits it is not allowed to make by
+  itself (Settings of the session's permission mode, or `/permissions`); with the laptop closed such a question waits
+  for a device, so for "send and close the lid" pick Auto-edit / Auto or allow the project's commands first.
+- Typing into a tab of the machine reaches it (⌃C stops what runs); closing it ends everything it started.
 - Database and Docker actions the user set to Auto are approved by the machine itself, by its rules (the connections
-  and Docker setting kept there), once, whether or not a window shows the session; the card shows as allowed on every
-  device. Other questions wait for a device (they show on the first one that opens the project).
+  and Docker setting kept there), once, whether or not a window shows the session; no device is asked or notified. Other questions wait for a device (they show on the first one that opens the project).
 - `/config`, `/permissions`, `/hooks` and `/memory` in a project on another machine read and write that machine's
   Claude settings (its home folder's `~/.claude/settings.json`, `~/.claude/CLAUDE.md`, and the project's files there),
   since Claude runs there. A screen shows "Reading it from the other machine…" for a moment the first time.

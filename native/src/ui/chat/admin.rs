@@ -32,19 +32,24 @@ pub fn home_for(root: &str) -> String {
 }
 /// Whether the file is there (a file of another machine: as last read).
 pub fn settings_exists(path: &str) -> bool {
-    if crate::core::remote::is_remote(path) { return matches!(crate::core::remote::text_cached(path), Some(Some(_))) }
+    if crate::core::remote::is_remote(path) { return matches!(crate::core::remote::text_cached(path), Some(Ok(Some(_)))) }
     std::path::Path::new(path).exists()
 }
 /// (object, error, raw text)
 pub fn read_settings(path: &str) -> (Value, Option<String>, String) {
     let t = if crate::core::remote::is_remote(path) {
-        match crate::core::remote::text_cached(path) { None => return (json!({}), Some("Reading it from the other machine…".into()), "{}".into()), Some(t) => t.unwrap_or_default() }
+        if path.contains("/~/") { return (json!({}), Some("Not connected to the other machine".into()), "{}".into()) }
+        match crate::core::remote::text_cached(path) { None => return (json!({}), Some("Reading it from the other machine…".into()), "{}".into()), Some(Err(e)) => return (json!({}), Some(format!("Could not read it: {e}")), "{}".into()), Some(Ok(t)) => t.unwrap_or_default() }
     } else { std::fs::read_to_string(path).unwrap_or_default() };
     if t.trim().is_empty() { return (json!({}), None, "{}".into()) }
     match serde_json::from_str::<Value>(&t) { Ok(v) if v.is_object() => { let raw = serde_json::to_string_pretty(&v).unwrap_or_default(); (v, None, raw) } Ok(_) => (json!({}), Some("This file is not a JSON object".into()), t), Err(e) => (json!({}), Some(format!("This file is not valid JSON: {}", e.to_string().chars().take(80).collect::<String>())), t) }
 }
 pub fn write_settings(path: &str, v: &Value) -> Result<(), String> {
-    if crate::core::remote::is_remote(path) { crate::core::remote::text_put_async(path, &(serde_json::to_string_pretty(v).unwrap_or_default() + "\n")); return Ok(()) }
+    if crate::core::remote::is_remote(path) {
+        // only a file that was read (never write defaults over one that is still being read)
+        if path.contains("/~/") || !matches!(crate::core::remote::text_cached(path), Some(Ok(_))) { return Err("Not read from the other machine yet: try again in a moment".into()) }
+        crate::core::remote::text_put_async(path, &(serde_json::to_string_pretty(v).unwrap_or_default() + "\n")); return Ok(())
+    }
     if let Some(d) = std::path::Path::new(path).parent() { let _ = std::fs::create_dir_all(d); }
     std::fs::write(path, serde_json::to_string_pretty(v).unwrap_or_default() + "\n").map_err(|e| e.to_string())
 }
@@ -94,7 +99,12 @@ impl Workspace {
         let scope = self.admin(&sid).scope.clone();
         let scope_tabs = |me: &mut Workspace, cx: &mut Context<Workspace>| { let s2 = sid.clone(); segs("scope", SCOPES.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect(), &me.panes_ui[&sid].admin.scope.clone(), std::rc::Rc::new(move |w, v, _| { let a = w.admin(&s2); a.scope = v; a.inputs.clear(); }), cx) };
         let mut b: Vec<AnyElement> = vec![];
-        match sc {
+        // a file of the other machine not read yet (or not readable): nothing to edit until it is (a form made now
+        // would hold empty values and could write them over the real file)
+        let not_ready = if ["config", "permissions", "hooks"].contains(&sc) { let p = settings_path(&scope, &root); if crate::core::remote::is_remote(&p) { read_settings(&p).1.filter(|e| e.starts_with("Reading") || e.starts_with("Could not") || e.starts_with("Not connected")) } else { None } } else { None };
+        if let Some(e) = not_ready.clone() { b.push(scope_tabs(self, cx)); b.push(small(e)); self.admin(&sid).raw = None; }
+        match if not_ready.is_some() { "" } else { sc } {
+            "" => {}
             "config" => {
                 let path = settings_path(&scope, &root); let (o, err, raw) = read_settings(&path); let tab = self.admin(&sid).tab.clone();
                 b.push(scope_tabs(self, cx)); b.push(small(path.clone()));
@@ -297,6 +307,12 @@ impl Workspace {
                 let total: f64 = sh("sysctl -n hw.memsize").parse().unwrap_or(0.0); let vm = sh("vm_stat");
                 let page = 16384.0; let grab = |k: &str| vm.lines().find(|l| l.starts_with(k)).and_then(|l| l.split(':').nth(1)).and_then(|x| x.trim().trim_end_matches('.').parse::<f64>().ok()).unwrap_or(0.0);
                 if total > 0.0 { let used = (grab("Pages active") + grab("Pages wired down") + grab("Pages occupied by compressor")) * page; let pct = used / total * 100.0; out.push(("Memory".into(), pct < 90.0, format!("{:.0}% of {:.0} GB in use", pct, total / 1e9), "Close other apps or lower “keep Claude warm”".into())); }
+                else {
+                    // Linux (a Tern Server): /proc/meminfo
+                    let mi = sh("cat /proc/meminfo"); let kb = |k: &str| mi.lines().find(|l| l.starts_with(k)).and_then(|l| l.split_whitespace().nth(1)).and_then(|x| x.parse::<f64>().ok()).unwrap_or(0.0);
+                    let (t, a) = (kb("MemTotal:"), kb("MemAvailable:"));
+                    if t > 0.0 { let pct = (t - a) / t * 100.0; out.push(("Memory".into(), pct < 90.0, format!("{:.0}% of {:.0} GB in use", pct, t * 1024.0 / 1e9), "Stop builds or dev servers you no longer need on the server".into())); }
+                }
                 out
             }).await;
             let _ = w.update(cx, |w, cx| { if let Some(u) = w.panes_ui.get_mut(&sid) { u.admin.checks = Some(out); u.admin.busy = false; } cx.notify(); });

@@ -164,6 +164,7 @@ impl Workspace {
                             w.close_screen(&s1, cx);
                             // a file of the other machine (Claude runs there): made there if it is not there yet, then opened
                             if crate::core::remote::is_remote(&p2) {
+                                if p2.contains("/~/") { w.flash("Not connected to the other machine", cx); return }
                                 let p3 = p2.clone();
                                 cx.spawn_in(window, async move |w, cx| {
                                     let p4 = p3.clone();

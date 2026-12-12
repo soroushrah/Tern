@@ -157,6 +157,8 @@ fn run() -> Result<(), String> {
             HostEv::Ask { .. } | HostEv::AskEnded { .. } => {}
         }
     })?;
+    // Claude's Tern tools on this machine reach the server here (their own process asks over this socket)
+    crate::core::db::mcp::listen();
     std::fs::create_dir_all(dir()).map_err(|e| e.to_string())?;
     std::fs::write(pid_file(), std::process::id().to_string()).map_err(|e| e.to_string())?;
     { let h = host.clone(); *BEFORE_RESTART.lock().unwrap() = Some(Box::new(move || { h.disconnect_all(); std::thread::sleep(std::time::Duration::from_millis(300)); })); }
@@ -278,6 +280,12 @@ fn doctor() -> Result<(), String> {
     // programs some projects use: there or not, neither is wrong
     for (c, why) in [("docker", "the Docker view"), ("node", "JavaScript projects, Claude Code by npm")] { match have(c) { Some(p) => line(true, c, p), None => println!("– {c:<14} not found ({why})") } }
     line(true, "service", crate::core::server_svc::service_state());
+    // Claude's Tern tools (tern_run, databases, Docker…) reach the server through this socket
+    if running_pid().is_some() {
+        let sock = crate::core::db::mcp::socket_path();
+        let ok = std::os::unix::net::UnixStream::connect(&sock).is_ok();
+        line(ok, "Tern tools", if ok { "Claude's Tern tools reach the server".to_string() } else { format!("not reachable ({}): tern-server service restart", sock.display()) });
+    }
     Ok(())
 }
 fn set_port(p: &str) -> Result<(), String> { let n: u16 = p.parse().map_err(|_| "tern-server port <1024–65535>".to_string())?; if n < 1024 { return Err("Use a port of 1024 or more".into()) } let mut c = load_cfg(); c.port = n; save_cfg(&c)?; println!("Port {n} (UDP). Restart Tern Server to use it: tern-server service restart"); Ok(()) }

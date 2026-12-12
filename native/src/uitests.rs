@@ -1866,7 +1866,6 @@ fn rv64_machine_with_a_tab(cx: &mut TestAppContext, name: &str, cmd: &str) -> (c
 /// called), so the machine keeps it and the window's next look at the machine (every 30 s, and at every start of
 /// Tern) puts it back. The manual: "closing one closes it on the machine".
 #[gpui_kit::test]
-#[ignore = "review 0.6.4: B4 an ended tab of the machine that is closed in the window comes back at the next look (30 s) and at every start"]
 fn review_064_a_finished_tab_of_the_machine_stays_closed(cx: &mut TestAppContext) {
     let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let (home, h, ws, root, shop, bin) = rv64_machine_with_a_tab(cx, "rv64-close", "echo built-on-server");
@@ -1891,7 +1890,6 @@ fn review_064_a_finished_tab_of_the_machine_stays_closed(cx: &mut TestAppContext
 /// screen says "Reading it from the other machine…" for good and refuses every change. Before 0.6.4 these screens
 /// were not about the machine at all; now they show nothing.
 #[gpui_kit::test]
-#[ignore = "review 0.6.4: B2 the settings screens of a project on another machine never get past \"Reading it from the other machine…\""]
 fn review_064_the_settings_of_a_server_project_are_read(cx: &mut TestAppContext) {
     let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let (home, h, ws, root, _shop, bin) = rv64_machine_with_a_tab(cx, "rv64-set", "");

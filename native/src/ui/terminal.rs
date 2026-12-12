@@ -155,7 +155,12 @@ impl Workspace {
         let t = self.terms.remove(i); self.terms.insert(j, t); cx.notify();
     }
     pub fn close_term(&mut self, id: &str, cx: &mut Context<Self>) {
-        if let Some(i) = self.terms.iter().position(|t| t.id == id) { if let Some(mut p) = self.terms.remove(i).pty { p.kill(); } }
+        if let Some(i) = self.terms.iter().position(|t| t.id == id) {
+            let t = self.terms.remove(i);
+            // a tab the other machine opened: closed there too, ended or not (it does not come back at the next look)
+            if id.starts_with("srv-") && crate::core::remote::is_remote(&t.cwd) { let (cwd, tid) = (t.cwd.clone(), id.to_string()); std::thread::spawn(move || { let _ = crate::core::remote::call(&cwd, "srv_tab_close", serde_json::json!({ "tid": tid })); }); }
+            if let Some(mut p) = t.pty { p.kill(); }
+        }
         if self.active_term.as_deref() == Some(id) { self.active_term = self.proj_terms().last().map(|t| t.id.clone()); }
         if self.proj_terms().next().is_none() { self.show_term = false; self.term_max = false; }
         cx.notify();
