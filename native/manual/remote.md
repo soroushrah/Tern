@@ -89,8 +89,10 @@ Order of checks for each incoming connection:
   - `tern_files` moves, renames and trashes files of the project there (the Trash of the machine; on Linux the
     freedesktop Trash).
   - `tern_help` answers from the manual.
-  - If the window Claude asked goes away before it answers (the lid closes), the machine does the call itself once
-    it notices (about 35 s for a laptop that went to sleep; at once for one that quit).
+  - If the window Claude asked goes away before it answers (the lid closes), the machine notices (about 35 s for a
+    laptop that went to sleep; at once for one that quit) and answers tern_help, tern_tasks, tern_terminal and
+    tern_sessions itself; for the others (tern_run, tern_files…) it answers at once that the window may have started
+    them, so nothing runs twice.
   - `tern_sessions` lists the project's sessions on the machine (working, free, waiting for the user, not running);
     team tasks and the Inbox are not there until 0.6.5.
   - Every other window tool (web_*, tern_view, tern_open, tern_action…) answers at once that no window shows the

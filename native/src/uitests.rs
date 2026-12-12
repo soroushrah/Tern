@@ -1939,7 +1939,6 @@ fn recheck_064_a_settings_change_keeps_what_changed_on_the_machine_meanwhile(cx:
 /// patch, and the machine refuses a patch for a file that is not JSON ("fix it first (Raw JSON)"). The file can no
 /// longer be repaired from the screen that says to repair it there.
 #[gpui_kit::test]
-#[ignore = "final check 0.6.4: R6 the Raw JSON save of a server project cannot repair a file that is not valid JSON (it is sent as a patch, which the machine refuses for such a file)"]
 fn final_064_raw_json_repairs_a_settings_file_of_the_machine_that_is_not_json(cx: &mut TestAppContext) {
     let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let (home, h, ws, root, shop, bin) = rv64_machine_with_a_tab(cx, "fin64-raw", "");
@@ -1966,7 +1965,6 @@ fn final_064_raw_json_repairs_a_settings_file_of_the_machine_that_is_not_json(cx
 /// device replaces the machine's list with the device's copy plus the rule, so a rule added on the machine since
 /// the copy was read ("always allow", answered on another device) is lost. The same for hooks.
 #[gpui_kit::test]
-#[ignore = "final check 0.6.4: R6 a rule added on a device still removes a rule added on the machine since the device read the file (a merge patch sends a list whole)"]
 fn final_064_a_rule_added_on_a_device_keeps_a_rule_added_on_the_machine_meanwhile(cx: &mut TestAppContext) {
     let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let (home, h, ws, root, shop, bin) = rv64_machine_with_a_tab(cx, "fin64-list", "");

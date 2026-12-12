@@ -44,10 +44,19 @@ pub fn read_settings(path: &str) -> (Value, Option<String>, String) {
     if t.trim().is_empty() { return (json!({}), None, "{}".into()) }
     match serde_json::from_str::<Value>(&t) { Ok(v) if v.is_object() => { let raw = serde_json::to_string_pretty(&v).unwrap_or_default(); (v, None, raw) } Ok(_) => (json!({}), Some("This file is not a JSON object".into()), t), Err(e) => (json!({}), Some(format!("This file is not valid JSON: {}", e.to_string().chars().take(80).collect::<String>())), t) }
 }
+/// Raw JSON: the whole file as written (also over a file there that is not valid JSON), only if it did not change
+/// there since it was read.
+pub fn write_settings_whole(path: &str, v: &Value) -> Result<(), String> {
+    if path.contains("/~/") || crate::core::remote::text_cached(path).is_none() { return Err("Not read from the other machine yet: try again in a moment".into()) }
+    crate::core::remote::text_put_async(path, &(serde_json::to_string_pretty(v).unwrap_or_default() + "\n"));
+    Ok(())
+}
 pub fn write_settings(path: &str, v: &Value) -> Result<(), String> {
     if crate::core::remote::is_remote(path) {
         // only a file that was read (never write defaults over one that is still being read)
         let Some(Ok(before)) = (if path.contains("/~/") { None } else { crate::core::remote::text_cached(path) }) else { return Err("Not read from the other machine yet: try again in a moment".into()) };
+        // a file there that is not valid JSON: written whole (a repair), still only if it did not change meanwhile
+        if before.as_deref().is_some_and(|t| !t.trim().is_empty() && serde_json::from_str::<Value>(t).is_err()) { return write_settings_whole(path, v) }
         // only what changed goes, applied there to the file as it is then (what changed there meanwhile stays)
         let before: Value = before.as_deref().filter(|t| !t.trim().is_empty()).and_then(|t| serde_json::from_str(t).ok()).unwrap_or(json!({}));
         crate::core::remote::json_patch_async(path, &before, v); return Ok(())
@@ -137,7 +146,7 @@ impl Workspace {
                     let rawi = if let Some(i) = self.panes_ui[&sid].admin.raw.clone() { i } else { let r2 = raw.clone(); let i = cx.new(|cx| { let mut s = TextareaState::new(window, cx).rows(14); s.set_value(r2, window, cx); s }); self.admin(&sid).raw = Some(i.clone()); i };
                     let (p2, i2) = (path.clone(), rawi.clone());
                     b.push(div().h(px(300.)).font_family(MONO).text_size(px(13.)).child(Textarea::new(&rawi).h_full()).into_any_element());
-                    b.push(btn("rawsave", "Save", true, std::rc::Rc::new(move |w, _, cx| { let t = i2.read(cx).value().to_string(); match serde_json::from_str::<Value>(if t.trim().is_empty() { "{}" } else { &t }) { Ok(v) => { if let Err(e) = write_settings(&p2, &v) { w.flash(&e, cx); } else { w.flash("Saved", cx); } } Err(e) => w.flash(&format!("Invalid JSON: {}", e.to_string().chars().take(80).collect::<String>()), cx) } }), cx));
+                    b.push(btn("rawsave", "Save", true, std::rc::Rc::new(move |w, _, cx| { let t = i2.read(cx).value().to_string(); match serde_json::from_str::<Value>(if t.trim().is_empty() { "{}" } else { &t }) { Ok(v) => { let r = if crate::core::remote::is_remote(&p2) { write_settings_whole(&p2, &v) } else { write_settings(&p2, &v) }; if let Err(e) = r { w.flash(&e, cx); } else { w.flash("Saved", cx); } } Err(e) => w.flash(&format!("Invalid JSON: {}", e.to_string().chars().take(80).collect::<String>()), cx) } }), cx));
                 }
             }
             "permissions" => {

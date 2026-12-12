@@ -463,7 +463,14 @@ pub fn merge_diff(a: &serde_json::Value, b: &serde_json::Value) -> serde_json::V
     match (a, b) {
         (serde_json::Value::Object(x), serde_json::Value::Object(y)) => {
             let mut out = serde_json::Map::new();
-            for (k, v) in y { match x.get(k) { Some(o) if o == v => {}, Some(o) if o.is_object() && v.is_object() => { out.insert(k.clone(), merge_diff(o, v)); } _ => { out.insert(k.clone(), v.clone()); } } }
+            let strs = |a: &serde_json::Value| a.as_array().filter(|v| v.iter().all(|x| x.is_string())).map(|v| v.iter().filter_map(|x| x.as_str().map(String::from)).collect::<Vec<_>>());
+            for (k, v) in y { match x.get(k) {
+                Some(o) if o == v => {},
+                Some(o) if o.is_object() && v.is_object() => { out.insert(k.clone(), merge_diff(o, v)); }
+                // a list of rules: what was added and taken away (the machine applies it to its list as it is then)
+                Some(o) if strs(o).is_some() && strs(v).is_some() => { let (a, b) = (strs(o).unwrap(), strs(v).unwrap());
+                    out.insert(k.clone(), serde_json::json!({ "__tern_list": { "add": b.iter().filter(|x| !a.contains(x)).collect::<Vec<_>>(), "remove": a.iter().filter(|x| !b.contains(x)).collect::<Vec<_>>() } })); }
+                _ => { out.insert(k.clone(), v.clone()); } } }
             for k in x.keys() { if !y.contains_key(k) { out.insert(k.clone(), serde_json::Value::Null); } }
             serde_json::Value::Object(out)
         }
@@ -475,7 +482,16 @@ pub fn merge_patch(t: &mut serde_json::Value, p: &serde_json::Value) {
     let Some(po) = p.as_object() else { *t = p.clone(); return };
     if !t.is_object() { *t = serde_json::json!({}); }
     let to = t.as_object_mut().unwrap();
-    for (k, v) in po { if v.is_null() { to.remove(k); } else if v.is_object() { merge_patch(to.entry(k.clone()).or_insert(serde_json::json!({})), v); } else { to.insert(k.clone(), v.clone()); } }
+    for (k, v) in po {
+        if v.is_null() { to.remove(k); }
+        else if let Some(l) = v.get("__tern_list") {
+            let mut cur: Vec<serde_json::Value> = to.get(k).and_then(|x| x.as_array().cloned()).unwrap_or_default();
+            for r in l["remove"].as_array().into_iter().flatten() { cur.retain(|x| x != r); }
+            for a in l["add"].as_array().into_iter().flatten() { if !cur.contains(a) { cur.push(a.clone()); } }
+            to.insert(k.clone(), serde_json::Value::Array(cur));
+        }
+        else if v.is_object() { merge_patch(to.entry(k.clone()).or_insert(serde_json::json!({})), v); } else { to.insert(k.clone(), v.clone()); }
+    }
 }
 /// Change a JSON settings file of the other machine: only what changed is sent, and applied there to the file as it is
 /// now (a rule added there meanwhile stays). In order, in the background; an error is said in the window.
@@ -3039,7 +3055,6 @@ done
     /// machine's copy (tern_terminal). A device that opens the tab later is sent the end in the middle of the output
     /// and drops what follows it (client.rs:279 forgets the terminal at its end).
     #[test]
-    #[ignore = "final check 0.6.4: a device shows less of an ended tab than tern_terminal does when a program left behind wrote after the shell ended (small)"]
     fn final_064_a_device_shows_what_was_written_after_the_shell_ended() {
         let _one = RV64_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         super::rt().block_on(async {
@@ -3162,7 +3177,6 @@ done
     /// Final check, R6: a file the machine cannot read as text (not UTF-8) is not a missing file. "json_patch" takes
     /// every read error for "no file" (`read_to_string(..).unwrap_or_default()`), so the patch alone is written over it.
     #[test]
-    #[ignore = "final check 0.6.4: json_patch writes over a file it could not read (any read error counts as no file) (small)"]
     fn final_064_a_settings_file_that_cannot_be_read_is_not_written_over() {
         use serde_json::json;
         let d = tmp("fin64-unread"); let f = d.join("settings.json");

@@ -619,7 +619,7 @@ pub async fn ask_guest(sid: &str, tool: &str, args: &serde_json::Value, secs: u6
                     // the window may have started it already (a command, a move): only what changes nothing is done again
                     let safe = ["tern_help", "tern_tasks", "tern_terminal", "tern_sessions"].contains(&tool);
                     if watched { Err("The Tern window that was asked went away; ask again".into()) }
-                    else if !safe { Err(format!("The Tern window that was doing {tool} went away (the laptop closed) before it answered: it may have started it. tern_terminal shows the machine's tabs; ask again if nothing ran.")) }
+                    else if !safe { Err(format!("The Tern window that was doing {tool} went away (the laptop closed) before it answered: it may have started it (in that window's own terminal tab, which keeps running on this machine; Bash `ps` shows it). Ask again only if nothing ran.")) }
                     else { no_window(&i, &cwd, tool, args).await } }
                 None => Err("The Tern window that was asked went away".into()),
             }
@@ -923,7 +923,8 @@ pub fn call(f: &str, a: &serde_json::Value) -> Result<serde_json::Value, String>
         // a JSON settings file changed by a merge patch, on the file as it is now
         "json_patch" => { let p = s("path"); let patch: serde_json::Value = serde_json::from_str(&s("patch")).map_err(|e| e.to_string())?;
             let l = file_lock(&p); let _one = l.lock().unwrap_or_else(|e| e.into_inner());
-            let cur = std::fs::read_to_string(&p).unwrap_or_default();
+            // a file that cannot be read is not written over (only one that is not there yet)
+            let cur = match std::fs::read_to_string(&p) { Ok(t) => t, Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(), Err(e) => return Err(format!("Could not read it there: {e}")) };
             let mut v: serde_json::Value = if cur.trim().is_empty() { json!({}) } else { serde_json::from_str(&cur).map_err(|_| "The file there is not valid JSON: fix it first (Raw JSON)".to_string())? };
             super::merge_patch(&mut v, &patch);
             if let Some(d) = std::path::Path::new(&p).parent() { std::fs::create_dir_all(d).map_err(|e| e.to_string())?; }
