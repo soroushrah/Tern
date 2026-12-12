@@ -4506,6 +4506,70 @@ fn review_065_an_automations_inbox_item_stays_in_a_server_project(cx: &mut TestA
     assert!(kept, "the automation's question is gone from the Inbox after the window read the machine's team");
 }
 
+/// Re-check of 0.6.5 (B12's second part): an automation's Send step hands its task to the machine with the run's id,
+/// and the mirror calls auto_report for a task with a run that finished there. The machine's team_send does not keep
+/// the run, and the mirror replaces the window's list with the machine's: the run's id is gone at the first read, so
+/// auto_report is never called and "Wait for the report" has nothing to find.
+#[gpui_kit::test]
+#[ignore = "recheck 0.6.5: N7 a task an automation handed to a server project loses its run at the first read: the run never gets the report"]
+fn recheck_065_an_automations_task_keeps_its_run_on_a_server_project(cx: &mut TestAppContext) {
+    let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (home, h, ws, root, _root_h, phone, _evs, bin, _pump) = rv65_team_window(cx, "rc65-run");
+    let pid = cx.read(|cx| ws.read(cx).project().unwrap().id.clone());
+    let sent = cx.update(|cx| ws.update(cx, |w, cx| w.team_send(&pid, None, "tw", "Nightly · tidy", "Tidy the folder again", Some("run-1".into()), cx).map(|t| t.id)));
+    let tid = sent.clone().unwrap_or_default();
+    let at_once = cx.read(|cx| ws.read(cx).project_by_id(&pid).unwrap().team.iter().find(|t| t.id == tid).and_then(|t| t.run.clone()));
+    let mut after = (String::new(), None);
+    for _ in 0..40 {
+        rv65_sync(cx, h, &ws, &root);
+        after = cx.read(|cx| ws.read(cx).project_by_id(&pid).unwrap().team.iter().find(|t| t.id == tid).map(|t| (t.status.clone(), t.run.clone())).unwrap_or_default());
+        if after.0 == "done" { break }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    rv65_done(&home, &phone, &bin);
+    println!("OBS the automation's task {sent:?}: its run right after the send {at_once:?}; after the window read the machine's team: {after:?}");
+    assert!(sent.is_ok() && at_once.as_deref() == Some("run-1"), "the set-up: {sent:?}, {at_once:?}");
+    assert!(after.1.as_deref() == Some("run-1"), "the task lost its run ({after:?}): the automation's run never gets its report");
+}
+
+/// Re-check of 0.6.5 (B11 again): closing a worker's tab (close_session → team_task_gone → team_cancel_by) has no
+/// guard for a project whose team the machine runs. The window cancels the worker's tasks in its own copy, writes the
+/// "cancelled" report into the manager's session itself, and ends the worker's Claude on the machine. On the machine
+/// the task is never cancelled: it stays waiting (or working) for a session that is gone.
+#[gpui_kit::test]
+#[ignore = "recheck 0.6.5: N9 closing a worker's tab cancels its tasks in the window's copy only; the machine keeps them for a session that is gone"]
+fn recheck_065_closing_a_workers_tab_cancels_its_tasks_on_the_machine(cx: &mut TestAppContext) {
+    use crate::core::team::TeamTask;
+    let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (home, h, ws, root, root_h, phone, evs, bin, _pump) = rv65_team_window(cx, "rc65-close");
+    let pid = cx.read(|cx| ws.read(cx).project().unwrap().id.clone());
+    // a task waits for the worker on the machine (as when the worker is busy)
+    std::thread::sleep(std::time::Duration::from_millis(1200)); // (the set-up's own task has fully ended there)
+    crate::core::remote::serverteam::edit(&home.host.inner, &root_h, |st| st.tasks.push(TeamTask { id: "t-q".into(), from: "tm".into(), to: "tw".into(), title: "Queued".into(), brief: "x".into(), status: "sent".into(), created: 5, ..Default::default() }));
+    // (the manager's and the worker's tabs are in this window, as when the window made the sessions)
+    cx.update(|cx| ws.update(cx, |w, cx| {
+        for (title, id) in [("Manager", "tm"), ("Worker", "tw")] {
+            let sid = w.team_new_session(&pid, title, None, None, None, false, cx).unwrap();
+            if let Some(s) = w.project_by_id_mut(&pid).unwrap().sessions.iter_mut().find(|s| s.id == sid) { s.id = id.into(); }
+        }
+    }));
+    rv65_sync(cx, h, &ws, &root);
+    let mirrored = cx.read(|cx| ws.read(cx).project_by_id(&pid).unwrap().team.iter().find(|t| t.id == "t-q").map(|t| t.status.clone()).unwrap_or_default());
+    cx.update(|cx| ws.update(cx, |w, cx| w.close_session("tw", cx)));
+    let here = cx.read(|cx| ws.read(cx).project_by_id(&pid).unwrap().team.iter().find(|t| t.id == "t-q").map(|t| t.status.clone()).unwrap_or_default());
+    let told = |e: &Rv65Evs| e.lock().unwrap().iter().any(|(s, x)| s == "tm" && matches!(x, crate::core::remote::proto::SessEv::Line(l) if l.contains("cancelled") && l.contains("Queued")));
+    for _ in 0..30 { wait_live(cx, h, "", |_| true); if told(&evs) { break } std::thread::sleep(std::time::Duration::from_millis(100)); }
+    let by_laptop = told(&evs);
+    let there = crate::core::remote::serverteam::load(&home.host.inner, &root_h).tasks.iter().find(|t| t.id == "t-q").map(|t| t.status.clone()).unwrap_or_default();
+    let listed = crate::core::remote::host::reg_load(&home.dir.join(".remote")).iter().any(|e| e.sid == "tw");
+    rv65_sync(cx, h, &ws, &root);
+    let again = cx.read(|cx| ws.read(cx).project_by_id(&pid).unwrap().team.iter().find(|t| t.id == "t-q").map(|t| t.status.clone()).unwrap_or_default());
+    rv65_done(&home, &phone, &bin);
+    println!("OBS the task in the window before the close: {mirrored:?}; right after: {here:?}; the laptop wrote the \"cancelled\" report into the manager on the machine: {by_laptop}; on the machine the task is {there:?} and the worker is still in its list: {listed}; in the window after the next read: {again:?}");
+    assert!(mirrored == "sent", "the set-up: {mirrored:?}");
+    assert!(there != "sent" && !by_laptop, "the machine still has the closed worker's task as {there:?} (worker listed: {listed}); the laptop wrote the cancelled report itself: {by_laptop}");
+}
+
 /// The files of an Inbox item come from the machine as its own paths (/home/…/a.txt). The window shows and opens a
 /// server project's files as tern://<machine>/…: the chip shows the whole path and a click opens a file of that name
 /// on the laptop (none).
