@@ -55,6 +55,8 @@ pub struct Project {
     #[serde(default, rename = "checksFix", skip_serializing_if = "is_zero_u32")] pub checks_fix: u32,
     /// the most a check command may run, in minutes (0: 10)
     #[serde(default, rename = "checksLimit", skip_serializing_if = "is_zero_u32")] pub checks_limit: u32,
+    /// CI failing on a pull request from the Inbox goes back to the worker to fix, and its fix is pushed, up to this many times (0: Tern only shows it)
+    #[serde(default, rename = "ciFix", skip_serializing_if = "is_zero_u32")] pub ci_fix: u32,
     /// the project's database connections (passwords are in the Keychain)
     #[serde(skip)] pub git: HashMap<String, String>, #[serde(skip)] pub branch: Option<String>, #[serde(skip)] pub touched: Vec<String>, #[serde(skip)] pub sel_dir: Option<String>,
     #[serde(rename = "javaHome", default, skip_serializing_if = "Option::is_none")] pub java_home: Option<String>, #[serde(rename = "androidHome", default, skip_serializing_if = "Option::is_none")] pub android_home: Option<String>, #[serde(rename = "webBuild", default, skip_serializing_if = "Option::is_none")] pub web_build: Option<String>,

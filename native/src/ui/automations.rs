@@ -25,6 +25,10 @@ pub struct AutoState {
     pub reconciled: bool,
     /// tasks "working" whose session was not busy at the last tick (dead at the next one)
     pub suspect: std::collections::HashMap<String, u32>,
+    /// when Tern last looked at the Inbox's pull requests (ms)
+    pub pr_seen: u64,
+    /// CI fixes already pushed by themselves (item ids)
+    pub pushed: std::collections::HashSet<String>,
 }
 
 /// An automation turned on, made or given a new trigger: a daily job waits for its next time (never runs at once
@@ -74,6 +78,7 @@ impl Workspace {
         let dead: Vec<String> = idle.iter().filter(|(id, s)| counts[id] >= if self.chat.user_stopped.contains(s) { 4 } else { 2 }).map(|(_, s)| s.clone()).collect();
         self.auto.suspect = counts;
         for sid in dead { let why = if self.chat.user_stopped.contains(&sid) { "Stopped before it finished." } else { "Its session stopped working on it without finishing (it crashed, or its turn ended early)." }; self.team_task_died(&sid, why, cx); }
+        self.pr_watch(false, cx);
         if std::env::var("TERN_NO_ENGINE").is_ok() && std::env::var("TERN_AUTOMATION_FAKE").is_err() { return }
         let now = au::now();
         let (hm, day0, wd) = local_now();
@@ -384,7 +389,7 @@ impl Workspace {
             if let Some(pid) = self.auto_project(&a) {
                 let summary = run.report.clone().unwrap_or_else(|| run.log.join("\n"));
                 let asked = a.steps.iter().find_map(|s| if let Step::Send { text } = s { Some(au::fill(text, &run.item, None)) } else { None }).unwrap_or_else(|| au::fill("{{item}}", &run.item, None));
-                let item = InboxItem { pr: None, hold: None, id: format!("i{}", store::uid()), kind: "run".into(), title: format!("{} · {}", a.name, if run.item.title.is_empty() { "run".into() } else { run.item.title.clone() }), summary: summary.chars().take(6000).collect(), sid: run.session.clone(), task: None, automation: Some(aid.to_string()),
+                let item = InboxItem { pr: None, hold: None, pr_ci: String::new(), pr_note: String::new(), id: format!("i{}", store::uid()), kind: "run".into(), title: format!("{} · {}", a.name, if run.item.title.is_empty() { "run".into() } else { run.item.title.clone() }), summary: summary.chars().take(6000).collect(), sid: run.session.clone(), task: None, automation: Some(aid.to_string()),
                     files: { let mut f: Vec<String> = self.saved.projects.iter().flat_map(|p| p.team.iter()).filter(|t| t.run.as_deref() == Some(rid)).flat_map(|t| t.files.clone()).collect(); for x in run.session.as_ref().and_then(|s| self.chat.team_touched.get(s).cloned()).unwrap_or_default() { if !f.contains(&x) { f.push(x); } } f }, checks: vec![], state: "new".into(), created: team::now(), failed: status == "failed", asked };
                 let iid = item.id.clone(); let has_session = run.session.is_some(); let changed = !item.files.is_empty();
                 if has_session || status == "failed" { self.inbox_add(&pid, item, cx); }

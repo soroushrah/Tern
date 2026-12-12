@@ -2787,6 +2787,65 @@ fn reports_come_checked_and_follow_ups_carry_on(cx: &mut TestAppContext) {
 }
 
 
+/// 0.5.10: a pull request from the Inbox is watched — its CI shows on the item, a failure brings it back to the Inbox
+/// (or, when the project fixes CI by itself, goes back to the worker with the log, and the checked fix is pushed);
+/// merged marks the work done.
+#[gpui_kit::test]
+fn pull_requests_ci_is_watched_and_fixed(cx: &mut TestAppContext) {
+    let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (st, root) = agents_state("prci");
+    let (h, ws) = open(cx, st);
+    frame(cx, h);
+    let pid = cx.read(|cx| ws.read(cx).project().unwrap().id.clone());
+    let url = "https://github.com/o/r/pull/7";
+    std::fs::create_dir_all(format!("{root}/.wt")).unwrap();
+    cx.update(|cx| ws.update(cx, |w, _| {
+        if let Some(s) = w.sess_mut("s-w1") { s.wt = Some(crate::core::store::Worktree { path: format!("{root}/.wt"), branch: "tern/w1".into(), base: "main".into(), base_sha: String::new(), merged: false }); }
+        if let Some(p) = w.saved.projects.iter_mut().find(|p| p.id == pid) { p.checks = vec!["true".into()]; }
+    }));
+    let t1 = cx.update(|cx| ws.update(cx, |w, cx| w.team_send(&pid, Some("s-mgr"), "s-w1", "Fix login", "Fix it", None, cx))).unwrap();
+    cx.update(|cx| ws.update(cx, |w, _| { w.chat.team_touched.insert("s-w1".into(), vec![format!("{root}/login.ts")]); }));
+    finish_turn(cx, h, &ws, "s-w1", "Fixed the login.");
+    let item = |cx: &mut TestAppContext, task: &str| cx.read(|cx| ws.read(cx).project().unwrap().inbox.iter().find(|i| i.task.as_deref() == Some(task)).cloned().unwrap());
+    wait_for(cx, h, "checked", |cx| !item(cx, &t1.id).checks.is_empty());
+    let iid = item(cx, &t1.id).id;
+    cx.update(|cx| ws.update(cx, |w, _| { for p in w.saved.projects.iter_mut() { if let Some(x) = p.inbox.iter_mut().find(|x| x.id == iid) { x.pr = Some(url.into()); x.state = "pull request".into(); } } }));
+    // CI runs, then fails: the item shows it and comes back to the Inbox (Tern does not fix CI by itself unless asked)
+    cx.update(|cx| ws.update(cx, |w, cx| w.pr_apply(url, "running", "", cx)));
+    assert_eq!(item(cx, &t1.id).pr_ci, "running");
+    cx.update(|cx| ws.update(cx, |w, cx| w.pr_apply(url, "failing", "test, lint", cx)));
+    let x = item(cx, &t1.id);
+    assert_eq!((x.pr_ci.as_str(), x.pr_note.as_str(), x.state.as_str()), ("failing", "test, lint", "new"), "back in the Inbox to look at");
+    frame(cx, h);
+    // Fix CI: a new task to the worker carrying the log, marked as fixing that pull request
+    cx.update(|cx| ws.update(cx, |w, cx| w.inbox_fix_ci(&iid, None, cx)));
+    wait_for(cx, h, "the CI fix task", |cx| cx.read(|cx| ws.read(cx).project().unwrap().team.iter().any(|t| t.ci.as_deref() == Some(url))));
+    let fix = cx.read(|cx| ws.read(cx).project().unwrap().team.iter().find(|t| t.ci.as_deref() == Some(url)).cloned().unwrap());
+    assert!(fix.brief.contains("CI fails on your pull request") && fix.brief.contains("test, lint"), "{}", fix.brief);
+    assert_eq!(fix.parent.as_deref(), Some(t1.id.as_str()));
+    // the fix's report: an item of the same pull request, which a push sends (by itself when the project fixes CI)
+    cx.update(|cx| ws.update(cx, |w, _| { if let Some(p) = w.saved.projects.iter_mut().find(|p| p.id == pid) { p.ci_fix = 2; } w.chat.team_touched.insert("s-w1".into(), vec![format!("{root}/login.ts")]); }));
+    finish_turn(cx, h, &ws, "s-w1", "Fixed the test.");
+    wait_for(cx, h, "the fix checked", |cx| !item(cx, &fix.id).checks.is_empty());
+    let f = item(cx, &fix.id);
+    assert_eq!(f.pr.as_deref(), Some(url), "the follow-up keeps its pull request");
+    cx.update(|cx| ws.update(cx, |w, cx| w.pr_watch(false, cx)));
+    let f = item(cx, &fix.id);
+    assert!(cx.read(|cx| ws.read(cx).auto.pushed.contains(&f.id)), "the checked fix is pushed by itself: {} {} {:?} {:?} {}", f.state, f.failed, f.hold, f.checks, f.pr_ci);
+    // a new failure while no fix is on its way goes back by itself, counted against the tries
+    cx.update(|cx| ws.update(cx, |w, cx| { for p in w.saved.projects.iter_mut() { for t in p.team.iter_mut() { if t.ci.is_some() { t.status = "done".into(); } } } w.pr_apply(url, "running", "", cx); w.pr_apply(url, "failing", "test", cx); }));
+    wait_for(cx, h, "the second fix", |cx| cx.read(|cx| ws.read(cx).project().unwrap().team.iter().filter(|t| t.ci.as_deref() == Some(url)).count() == 2));
+    // tries used up: it stays in the Inbox for the user
+    cx.update(|cx| ws.update(cx, |w, cx| { for p in w.saved.projects.iter_mut() { for t in p.team.iter_mut() { if t.ci.is_some() { t.status = "done".into(); } } } w.pr_apply(url, "running", "", cx); w.pr_apply(url, "failing", "test", cx); }));
+    frame(cx, h);
+    assert_eq!(cx.read(|cx| ws.read(cx).project().unwrap().team.iter().filter(|t| t.ci.as_deref() == Some(url)).count()), 2, "no third try");
+    // merged: every item of it is done
+    cx.update(|cx| ws.update(cx, |w, cx| w.pr_apply(url, "merged", "", cx)));
+    let p = cx.read(|cx| ws.read(cx).project().unwrap().clone());
+    assert!(p.inbox.iter().filter(|i| i.pr.as_deref() == Some(url)).all(|i| i.pr_ci == "merged" && matches!(i.state.as_str(), "merged" | "sent back")), "{:?}", p.inbox.iter().map(|i| (i.state.clone(), i.pr_ci.clone())).collect::<Vec<_>>());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// Round 6: two tasks for one worker — the first's report is still checked and released when the checkpoint comes in
 /// after the second started; Stop ends a task as stopped (no checks, no fix round, the next one waits); a task whose
 /// session died is ended by the sweep; a hanging check can be stopped.
