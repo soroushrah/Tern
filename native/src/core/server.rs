@@ -117,6 +117,7 @@ pub fn main(args: &[String]) -> i32 {
         "service" => crate::core::server_svc::service(a.get(1).copied().unwrap_or("status")),
         "update" => crate::core::server_svc::update(true),
         "port" => set_port(a.get(1).copied().unwrap_or("")),
+        "hooks" => set_hooks(a.get(1).copied().unwrap_or("")),
         "relays" => set_relays(a.get(1).copied().unwrap_or("")),
         "address" => set_address(a.get(1).copied().unwrap_or("")),
         "id" => { println!("{}", crate::core::remote::my_id()); Ok(()) }
@@ -139,6 +140,7 @@ const HELP: &str = "Tern Server: your projects, terminals and Claude Code on thi
   tern-server service install      start with the machine (uninstall | status)
   tern-server update               the newest version, checked and swapped in
   tern-server port <number>        the UDP port it listens on (default 47490)
+  tern-server hooks <number>       the TCP port webhooks of automations come in on (default 47491)
   tern-server relays on|off        n0's lookup and relays (reachable by ID alone, and through firewalls)
   tern-server address <host:port>  the address put in pairing strings (a server behind NAT: its public one; auto: its own)
   tern-server run                  serve now, in this terminal (what the service runs)";
@@ -343,6 +345,7 @@ fn doctor() -> Result<(), String> {
     Ok(())
 }
 fn set_port(p: &str) -> Result<(), String> { let n: u16 = p.parse().map_err(|_| "tern-server port <1024–65535>".to_string())?; if n < 1024 { return Err("Use a port of 1024 or more".into()) } let mut c = load_cfg(); c.port = n; save_cfg(&c)?; println!("Port {n} (UDP). Restart Tern Server to use it: tern-server service restart"); Ok(()) }
+fn set_hooks(p: &str) -> Result<(), String> { let n: u16 = p.parse().map_err(|_| "tern-server hooks <1024–65535> (the TCP port webhooks of automations come in on)".to_string())?; if n < 1024 { return Err("Use a port of 1024 or more".into()) } let mut c = load_cfg(); c.hook_port = Some(n); save_cfg(&c)?; println!("Webhooks come in on TCP port {n} from the next start (tern-server service restart)"); Ok(()) }
 fn set_address(v: &str) -> Result<(), String> { let mut c = load_cfg(); c.address = if v.is_empty() || v == "auto" { None } else { Some(v.to_string()) }; save_cfg(&c)?; println!("{}", match &c.address { Some(a) => format!("Pairing strings now say {a} (the address devices reach this server at)."), None => "Pairing strings say this machine's own address again.".into() }); Ok(()) }
 fn set_relays(v: &str) -> Result<(), String> { let mut c = load_cfg(); c.relays = match v { "on" => true, "off" => false, _ => return Err("tern-server relays on|off".into()) }; save_cfg(&c)?; println!("n0 relays {v}. Restart Tern Server to use it: tern-server service restart"); Ok(()) }
 

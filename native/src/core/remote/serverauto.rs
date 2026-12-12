@@ -51,6 +51,23 @@ pub fn local_in(tz: &str, now_ms: u64) -> ((u32, u32), u64, String) {
     let wd = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"][zdt.weekday().to_monday_zero_offset() as usize].to_string();
     ((zdt.hour() as u32, zdt.minute() as u32), day0, wd)
 }
+/// Whether a schedule is due now, in its own zone. "Every day at HH:MM" counts from the first moment that time means
+/// that day: a time a daylight-saving change skips runs at the next valid time, a time it repeats runs once.
+pub fn due_in(t: &Trigger, last: u64, now_ms: u64, tz: &str) -> bool {
+    let (hm, day0, wd) = local_in(tz, now_ms);
+    let Trigger::Schedule { at: Some(at), days, .. } = t else { return au::due_on(t, last, now_ms, hm, day0, &wd) };
+    if !days.is_empty() && !days.iter().any(|d| d.to_lowercase().starts_with(&wd)) { return false }
+    let (h, m) = at.split_once(':').map(|(h, m)| (h.trim().parse::<i8>().unwrap_or(9), m.trim().parse::<i8>().unwrap_or(0))).unwrap_or((9, 0));
+    if hm < (h as u32, m as u32) { return false }
+    let z = if tz.is_empty() { jiff::tz::TimeZone::system() } else { jiff::tz::TimeZone::get(tz).unwrap_or_else(|_| jiff::tz::TimeZone::system()) };
+    let Ok(ts) = jiff::Timestamp::from_millisecond(now_ms as i64) else { return false };
+    let date = ts.to_zoned(z.clone()).date();
+    // the earliest instant that wall time means today (in a skipped hour: read with the offset after it, an instant
+    // before the change; a repeated hour: the first)
+    let a = z.to_ambiguous_zoned(date.at(h, m, 0, 0));
+    let Some(target) = [a.clone().earlier(), a.later()].into_iter().flatten().map(|x| x.timestamp().as_millisecond() as u64).min() else { return false };
+    last < target
+}
 /// This Mac's (or this machine's) zone, to keep with a schedule.
 pub fn here_zone() -> String { jiff::tz::TimeZone::system().iana_name().unwrap_or("").to_string() }
 
@@ -239,9 +256,9 @@ pub fn tick(inner: &Arc<Inner>) {
         }
         if st.paused { continue }
         for a in st.automations.iter().filter(|a| a.enabled) {
-            let (hm, day0, wd) = local_in(&a.tz, now);
+            let (hm, day0, _) = local_in(&a.tz, now);
             match &a.trigger {
-                Trigger::Schedule { .. } if au::due_on(&a.trigger, a.last_check, now, hm, day0, &wd) => {
+                Trigger::Schedule { .. } if due_in(&a.trigger, a.last_check, now, &a.tz) => {
                     edit(inner, &root, |st| if let Some(x) = st.automations.iter_mut().find(|x| x.id == a.id) { x.last_check = now; });
                     start(inner, &root, &a.id, Item { id: format!("tick-{now}"), title: "Scheduled run".into(), ..Default::default() }, false);
                 }
@@ -404,4 +421,47 @@ pub fn tool(inner: &Arc<Inner>, sid: &str, a: &serde_json::Value) -> Option<Resu
         "delete" => { let Some(id) = find(a["id"].as_str().unwrap_or("")) else { return Some(Err("No such automation".into())) }; delete(inner, &root, &id); Ok("Deleted".into()) }
         _ => Err("op: list, save, run, test, on, off, answer, stop, delete (on this machine)".into()),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn a_schedule_runs_at_the_users_time_in_their_zone() {
+        // 2026-03-29: Berlin moves 02:00 → 03:00 (02:30 never happens); 2026-10-25: back 03:00 → 02:00 (02:30 twice)
+        let ms = |s: &str| s.parse::<jiff::Timestamp>().unwrap().as_millisecond() as u64;
+        assert_eq!(local_in("Europe/Berlin", ms("2026-07-01T07:00:00Z")).0, (9, 0), "summer: UTC+2");
+        assert_eq!(local_in("Asia/Kuala_Lumpur", ms("2026-07-01T01:00:00Z")).0, (9, 0));
+        assert_eq!(local_in("Europe/Berlin", ms("2026-07-01T07:00:00Z")).2, "wed");
+        let t = Trigger::Schedule { every_min: 0, at: Some("02:30".into()), days: vec![] };
+        // the skipped 02:30: at 01:59 not yet, at 03:00 (the next valid time) it runs, once
+        let z = "Europe/Berlin";
+        assert!(!due_in(&t, 0, ms("2026-03-29T00:59:00Z"), z));
+        let at3 = ms("2026-03-29T01:00:00Z"); assert_eq!(local_in(z, at3).0, (3, 0)); assert!(due_in(&t, 0, at3, z), "the skipped 02:30 runs at 03:00");
+        assert!(!due_in(&t, at3, ms("2026-03-29T01:20:00Z"), z), "once");
+        assert!(!due_in(&t, at3, ms("2026-03-29T01:45:00Z"), z), "and not again at 03:30");
+        // the repeated 01:30 on the fall-back day: once
+        // (Berlin repeats 02:00–03:00 on 2026-10-25: 02:30 is first at 00:30Z, then again at 01:30Z)
+        let t = Trigger::Schedule { every_min: 0, at: Some("02:30".into()), days: vec![] };
+        let first = ms("2026-10-25T00:30:00Z"); assert_eq!(local_in(z, first).0, (2, 30)); assert!(due_in(&t, 0, first, z));
+        let second = ms("2026-10-25T01:30:00Z"); assert_eq!(local_in(z, second).0, (2, 30)); assert!(!due_in(&t, first, second, z), "the repeated hour does not run it again");
+        // an ordinary day: due from 09:00, once
+        let t9 = Trigger::Schedule { every_min: 0, at: Some("09:00".into()), days: vec!["wed".into()] };
+        assert!(due_in(&t9, 0, ms("2026-07-01T07:05:00Z"), z) && !due_in(&t9, ms("2026-07-01T07:05:00Z"), ms("2026-07-01T09:00:00Z"), z));
+        assert!(!due_in(&t9, 0, ms("2026-07-02T07:05:00Z"), z), "Thursday is not one of its days");
+        // an unknown zone: the machine's own, never a crash
+        let _ = local_in("Mars/Olympus", ms("2026-07-01T07:00:00Z"));
+    }
+    #[test]
+    fn a_webhook_needs_its_signature_and_runs_once_per_delivery() {
+        // GitHub's own example (docs.github.com, "Validating webhook deliveries")
+        let (secret, body) = ("It's a Secret to Everybody", b"Hello, World!".as_slice());
+        let good = "x-hub-signature-256: sha256=757107ea0eb2509fc211221cce984b8a37570b6d7586c22c46f4379c8b043e17\r\nx-github-delivery: d1";
+        let mut seen = vec![];
+        assert_eq!(hook_ok(secret, good, body, &mut seen), Ok(()));
+        assert_eq!(hook_ok(secret, good, body, &mut seen), Err("delivered already"));
+        assert_eq!(hook_ok(secret, "x-hub-signature-256: sha256=00\r\nx-github-delivery: d2", body, &mut seen), Err("wrong signature"));
+        assert_eq!(hook_ok(secret, "x-github-delivery: d3", body, &mut seen), Err("no signature"));
+        assert_eq!(hook_ok("", "x-github-delivery: d4", body, &mut seen), Ok(()), "no secret: the token in the URL is the key");
+    }
 }

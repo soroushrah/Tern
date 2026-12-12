@@ -96,7 +96,7 @@ impl Workspace {
         let list: Vec<Automation> = self.saved.automations.iter().filter(|a| a.enabled && !self.auto_elsewhere(a)).cloned().collect();
         for a in list {
             match &a.trigger {
-                Trigger::Schedule { .. } if au::due_on(&a.trigger, a.last_check, now, hm, day0, &wd) => {
+                Trigger::Schedule { .. } if crate::core::remote::serverauto::due_in(&a.trigger, a.last_check, now, &a.tz) => {
                     if let Some(x) = self.auto_mut(&a.id) { x.last_check = now; }
                     self.auto_start(&a.id, Item { id: format!("tick-{now}"), title: "Scheduled run".into(), ..Default::default() }, false, cx);
                 }

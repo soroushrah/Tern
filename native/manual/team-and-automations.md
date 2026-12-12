@@ -96,8 +96,8 @@ steps) in their own words. Text read from apps is passed to Claude as data, mark
   stopped ends its task as stopped (no checks, the next task waits); a check that leaves a program running is not
   waited for; cancelling a working task interrupts its turn.
 - Not on another machine yet: worktree sessions (workers share the project folder, so give them different files),
-  merge and pull requests from the Inbox (Claude can run git and gh there itself), CI watching, "Show changes" for work
-  done with no device connected, and automations (0.6.6).
+  merge and pull requests from the Inbox (Claude can run git and gh there itself), CI watching, and "Show changes" for
+  work done with no device connected.
 
 ## Inbox
 
@@ -177,6 +177,22 @@ steps) in their own words. Text read from apps is passed to Claude as data, mark
   an automation's "Ask me" step), else clay with how many Inbox items are new.
 
 ## Automations
+
+### Automations of a project on a Tern Server or another Mac (0.6.6)
+
+- They run on that machine, with or without a Tern window open: schedules, watchers (Claude checks an app with the
+  connectors of Claude Code there), webhooks, files changing, "when a session finishes", and every step (decide,
+  session, send, wait for the report, ask me, act, notify, run a task). Agents shows them and their runs as they are
+  there; Run now, Test, On / Off, Stop, Go on and Delete act there. Ones made in this window before 0.6.6 move there
+  by themselves when the machine is connected (said once).
+- A schedule is kept with the time zone of the Mac that made it, so "every weekday at 09:00" is your 09:00 wherever the
+  server is. On a day the clocks change, a time that does not exist runs at the next valid time and a time that
+  happens twice runs once. A run missed while the server was off runs once when it is back (the latest only).
+- Ask me: the question goes to the Inbox and is announced; Go on from any device continues the run there.
+- Its Claude calls (watchers, Decide, Act) and its sessions use the account of the person who made it (topic server).
+  Cost cap: `max_cost_day` (USD) pauses it for the day when reached and says so.
+- Webhook URL on a server: `http://<the server's address>:47491/hook/<token>` (topic server, Network); with a `secret`
+  in its trigger, GitHub's signature is checked and a delivery sent again runs once.
 
 An automation = **When** (its trigger) + **steps** run in order for each item the trigger finds. Each run shows live:
 in Agents → Now (a line of step marks: ✓ done, spinner running, pulsing waiting, ✗ failed, the current step named) and
