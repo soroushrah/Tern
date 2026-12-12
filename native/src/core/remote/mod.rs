@@ -105,7 +105,11 @@ pub fn set_ui(tx: futures::channel::mpsc::UnboundedSender<()>) { UI_TX.lock().un
 /// Everything that came since the last time.
 pub fn emit_db(tag: String, r: Result<serde_json::Value, String>) { emit(RemoteUi::Db { tag, r }); }
 pub fn take_ui() -> Vec<RemoteUi> { QUEUE.lock().unwrap().drain(..).collect() }
-pub fn set_engine_tx(tx: crate::core::engine::Tx) { *ENGINE_TX.lock().unwrap() = Some(tx); }
+pub fn set_engine_tx(tx: crate::core::engine::Tx) {
+    let old = ENGINE_TX.lock().unwrap().replace(tx);
+    // UI tests: an earlier test's window must not be woken from this test's thread (dropping its sender would)
+    if cfg!(test) { std::mem::forget(old); }
+}
 fn emit(ev: RemoteUi) {
     QUEUE.lock().unwrap().push_back(ev);
     if cfg!(test) { return }
@@ -527,7 +531,7 @@ pub fn run_info_async(root: &str, java_home: &str, android_home: &str) {
 }
 
 // Claude sessions on another Mac: the engine hands them here; each has an ordered queue (start, then its lines).
-enum Cmd { Start { args: Vec<String>, cwd: String, model: String }, Send(String), Stop }
+enum Cmd { Start { args: Vec<String>, cwd: String, model: String }, Join, Send(String), Stop }
 static RSESS: Mutex<Option<HashMap<String, tokio::sync::mpsc::UnboundedSender<Cmd>>>> = Mutex::new(None);
 /// each remote session's folder (tern://…): Tern's tools in it act on that project in this window
 static RSESS_CWD: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
@@ -573,32 +577,77 @@ fn deliver(sid: String, ev: SessEv) {
         }
     } }
     let e = match ev { SessEv::Line(l) => EngineEv::Line(l), SessEv::Stderr(e) => EngineEv::Stderr(e), SessEv::Exited(c) => EngineEv::Exited(c), SessEv::Bytes(_) => return };
+    // UI tests take it themselves (their scheduler must not be woken from the network's threads)
+    #[cfg(test)] if TEST_PUMP.load(std::sync::atomic::Ordering::Relaxed) { TEST_ENGINE_Q.lock().unwrap().push((sid, e)); return }
     if let Some(tx) = ENGINE_TX.lock().unwrap().as_ref() { let _ = tx.unbounded_send((sid, e)); }
 }
+#[cfg(test)] pub static TEST_PUMP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[cfg(test)] pub static TEST_ENGINE_Q: Mutex<Vec<(String, crate::core::engine::EngineEv)>> = Mutex::new(Vec::new());
 pub fn session_alive(sid: &str) -> bool { RSESS.lock().unwrap().as_ref().is_some_and(|m| m.contains_key(sid)) }
 /// Start Claude for a session whose folder is on another Mac (`cwd` is a tern:// path).
 pub fn session_start(sid: &str, cwd: &str, args: Vec<String>, model: String, tx: crate::core::engine::Tx) -> Result<(), String> {
+    let (_, hp) = split(cwd).ok_or("not a remote folder")?;
+    session_open(sid, cwd, Cmd::Start { args, cwd: hp.to_string(), model }, tx)
+}
+/// Show a session that already runs on the other machine (started by another device, or by this Tern before it was
+/// quit): it ends here at once if it no longer runs there.
+pub fn session_join(sid: &str, cwd: &str, tx: crate::core::engine::Tx) -> Result<(), String> { session_open(sid, cwd, Cmd::Join, tx) }
+/// Each session's queue task: a start after a stop waits for the stop to be answered (so they reach the machine in order).
+static RTASK: Mutex<Option<HashMap<String, tokio::task::JoinHandle<()>>>> = Mutex::new(None);
+fn session_open(sid: &str, cwd: &str, first: Cmd, tx: crate::core::engine::Tx) -> Result<(), String> {
     set_engine_tx(tx);
     let (id, hp) = split(cwd).ok_or("not a remote folder")?;
     let l = link(id)?;
     let (ctx, mut crx) = tokio::sync::mpsc::unbounded_channel::<Cmd>();
     RSESS.lock().unwrap().get_or_insert_with(HashMap::new).insert(sid.to_string(), ctx.clone());
     RSESS_CWD.lock().unwrap().get_or_insert_with(HashMap::new).insert(sid.to_string(), cwd.to_string());
-    let _ = ctx.send(Cmd::Start { args, cwd: hp.to_string(), model });
+    let _ = hp; let _ = ctx.send(first);
     let sid = sid.to_string();
-    rt().spawn(async move {
+    let before = RTASK.lock().unwrap().get_or_insert_with(HashMap::new).remove(&sid);
+    let s2 = sid.clone();
+    let h = rt().spawn(async move {
+        if let Some(b) = before { let _ = tokio::time::timeout(std::time::Duration::from_secs(10), b).await; }
         while let Some(c) = crx.recv().await {
             // the link may still be connecting (start-up) or coming back (a dropped connection): wait for it
             // (a message written while the other Mac is away waits for it, in order: up to 15 minutes)
-            if !matches!(c, Cmd::Stop) { if let Err(e) = l.online(std::time::Duration::from_secs(900)).await { deliver(sid.clone(), SessEv::Stderr(e)); if matches!(c, Cmd::Start { .. }) { deliver(sid.clone(), SessEv::Exited(-1)); return } continue } }
+            if !matches!(c, Cmd::Stop) { if let Err(e) = l.online(std::time::Duration::from_secs(900)).await { deliver(sid.clone(), SessEv::Stderr(e)); if matches!(c, Cmd::Start { .. } | Cmd::Join) { forget_rsess(&sid); deliver(sid.clone(), SessEv::Exited(-1)); return } continue } }
             match c {
                 Cmd::Start { args, cwd, model } => if let Err(e) = l.start(&sid, args, cwd, model).await { deliver(sid.clone(), SessEv::Stderr(e)); deliver(sid.clone(), SessEv::Exited(-1)); return },
+                // no longer running there: it ends here quietly (the next message starts it again, resuming the conversation)
+                Cmd::Join => {
+                    // a paragraph this window kept half-written goes: the message being written comes again whole
+                    deliver(sid.clone(), SessEv::Line(r#"{"type":"tern","what":"drop_open"}"#.into()));
+                    match l.join(&sid).await {
+                        Err(_) => { forget_rsess(&sid); deliver(sid.clone(), SessEv::Exited(-1)); return }
+                        // the window compares the count with the one its transcript was read at
+                        Ok(rev) => { if let Some(r) = rev { deliver(sid.clone(), SessEv::Line(serde_json::json!({"type": "tern", "what": "joined", "rev": r}).to_string())); } }
+                    }
+                }
                 Cmd::Send(line) => if let Err(e) = l.send(&sid, line).await { if !l.state().online() { deliver(sid.clone(), SessEv::Stderr(format!("Not sent: {e}"))); } else { deliver(sid.clone(), SessEv::Stderr(e)); } },
                 Cmd::Stop => { l.stop(&sid).await; return }
             }
         }
     });
+    RTASK.lock().unwrap().get_or_insert_with(HashMap::new).insert(s2, h);
     Ok(())
+}
+/// A folder of a stand-in machine of the tests (its Claude is a stand-in too: UI tests may reach it).
+pub fn test_machine(cwd: &str) -> bool { is_remote(cwd) && split(cwd).is_some_and(|(id, _)| TEST_ADDRS.lock().unwrap().as_ref().is_some_and(|m| m.contains_key(id))) }
+fn forget_rsess(sid: &str) { if let Some(m) = RSESS.lock().unwrap().as_mut() { m.remove(sid); } }
+/// A session of a project on another machine, as that machine lists it (sessions belong to the machine).
+#[derive(Clone, Debug, Default, serde::Deserialize)]
+pub struct RemoteSession {
+    pub sid: String, pub cwd: String, #[serde(default)] pub title: String, #[serde(default)] pub mode: String, #[serde(default)] pub effort: String,
+    #[serde(default)] pub model: String, #[serde(default)] pub claude_id: String, #[serde(default)] pub rev: u64, #[serde(default)] pub last: u64,
+    #[serde(default)] pub by: String, #[serde(default)] pub role: String,
+    #[serde(default)] pub running: bool, #[serde(default)] pub busy: bool, #[serde(default)] pub waiting: bool, #[serde(default)] pub devices: u64,
+}
+/// The sessions the machine keeps for a folder of it (tern://…) and its subfolders. Older Terns keep none: empty.
+pub fn sessions(root: &str) -> Result<Vec<RemoteSession>, String> {
+    match call_as::<Vec<RemoteSession>>(root, "sessions", serde_json::json!({ "root": root })) {
+        Err(e) if e.contains("does not know") || e.contains("unknown") => Ok(vec![]),
+        r => r,
+    }
 }
 pub fn session_send(sid: &str, line: &str) -> Result<(), String> {
     let g = RSESS.lock().unwrap(); let tx = g.as_ref().and_then(|m| m.get(sid)).ok_or("not-running")?;
@@ -716,7 +765,9 @@ mod link_tests {
             let c3 = super::auth::new_pair_code(&p.hdir, now_ms());
             // each wrong try answered before the next (a slow machine must not run them together)
             let wrong = |p: &Pair| p.asks.lock().unwrap().iter().filter(|e| matches!(e, HostEv::Refused { why, .. } if why == "wrong pairing code")).count();
-            for i in 0..5 { l2.retry(Some("WRNG-WRNG-WRNG".into())); for _ in 0..200 { if wrong(&p) > i { break } tokio::time::sleep(Duration::from_millis(50)).await; } }
+            // (a try that misses the wait for its proof on a busy machine is not counted, rightly: tried again)
+            for _ in 0..20 { let before = wrong(&p); if before >= 5 { break } l2.retry(Some("WRNG-WRNG-WRNG".into())); for _ in 0..200 { if wrong(&p) > before { break } tokio::time::sleep(Duration::from_millis(50)).await; } }
+            assert_eq!(wrong(&p), 5, "five wrong tries counted");
             l2.retry(Some(c3)); tokio::time::sleep(Duration::from_millis(600)).await;
             assert!(!l2.state().online(), "the code ended after five wrong tries");
             l2.close();
@@ -1581,6 +1632,90 @@ mod link_tests {
     }
 
     #[test]
+    fn a_session_belongs_to_the_machine_every_device_shows_it() {
+        let bin = tmp("claude-shared").join("claude");
+        // a stand-in for claude: names its session, answers, asks a question for "ask", goes on once answered
+        std::fs::write(&bin, r#"#!/bin/sh
+echo '{"type":"system","subtype":"init","session_id":"cid-1"}'
+while read l; do
+  case "$l" in
+    *control_response*) echo '{"type":"assistant","message":{"content":[{"type":"text","text":"allowed"}]}}'; echo '{"type":"result","subtype":"success"}';;
+    *'"ask"'*) echo '{"type":"assistant","message":{"content":[{"type":"text","text":"need"}]}}'; echo '{"type":"control_request","request_id":"r1","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{}}}';;
+    *) echo '{"type":"stream_event","event":{}}'; echo '{"type":"assistant","message":{"content":[{"type":"text","text":"hi"}]}}'; echo '{"type":"result","subtype":"success"}';;
+  esac
+done
+"#).unwrap();
+        use std::os::unix::fs::PermissionsExt; std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        type Evs = Arc<Mutex<Vec<(String, SessEv)>>>;
+        let lines = |e: &Evs| -> Vec<String> { e.lock().unwrap().iter().filter_map(|(_, e)| if let SessEv::Line(l) = e { Some(l.clone()) } else { None }).collect() };
+        async fn wait_for(e: &Evs, what: &str) { for _ in 0..200 { if e.lock().unwrap().iter().any(|(_, x)| matches!(x, SessEv::Line(l) if l.contains(what))) { return } tokio::time::sleep(Duration::from_millis(30)).await; } panic!("never came: {what} in {:?}", e.lock().unwrap()) }
+        super::rt().block_on(async {
+            let p = pair("shared", &bin.to_string_lossy(), Some(true)).await;
+            let root = p.hdir.to_string_lossy().to_string();
+            // the laptop starts a session and writes into it
+            let ea: Evs = Default::default();
+            let a = link(&p, None, ea.clone());
+            until(&a, |s| s.online()).await;
+            a.start("s1", vec!["--effort".into(), "high".into()], root.clone(), "opus".into()).await.unwrap();
+            a.send("s1", r#"{"type":"user","message":{"role":"user","content":"hello"}}"#.into()).await.unwrap();
+            wait_for(&ea, "\"result\"").await;
+            // the machine lists it, with Claude's own id (its transcript) and what it is doing
+            let list = a.call(Op::Call { f: "sessions".into(), args: serde_json::json!({ "root": root }) }).await.unwrap();
+            let e = &list.as_array().unwrap()[0];
+            assert_eq!((e["sid"].as_str(), e["claude_id"].as_str(), e["model"].as_str(), e["effort"].as_str(), e["running"].as_bool()), (Some("s1"), Some("cid-1"), Some("opus"), Some("high"), Some(true)), "{list}");
+            assert_eq!(e["rev"], 2, "Claude's whole messages counted (the partial one is not): {list}");
+            let other = a.call(Op::Call { f: "sessions".into(), args: serde_json::json!({ "root": "/elsewhere" }) }).await.unwrap();
+            assert_eq!(other, serde_json::json!([]), "only the folder's own sessions");
+            // a second device joins it, sees it as it is now, and writes into it: the laptop sees that message
+            let (d2, ep2) = { let d = tmp("shared-g2"); let ep = endpoint(&d).await; (d, ep) };
+            let eb: Evs = Default::default();
+            let e2 = eb.clone();
+            let b = Link::open(ep2.clone(), local(&p.hep), "Phone".into(), None, move |s, e| e2.lock().unwrap().push((s, e)));
+            until(&b, |s| s.online()).await;
+            b.join("s1").await.unwrap();
+            assert!(!lines(&eb).iter().any(|l| l.contains("\"hi\"")), "joining sends nothing old (the history comes from the transcript): {:?}", lines(&eb));
+            b.send("s1", r#"{"type":"user","message":{"role":"user","content":"ask"}}"#.into()).await.unwrap();
+            wait_for(&ea, "tern_echo").await;
+            wait_for(&ea, "control_request").await;
+            wait_for(&eb, "control_request").await;
+            assert!(lines(&ea).iter().any(|l| l.starts_with("{\"type\":\"tern_echo\"") && l.contains("\"ask\"")), "the laptop sees the phone's message");
+            assert!(!lines(&ea).iter().any(|l| l.starts_with("{\"type\":\"tern_echo\"") && l.contains("hello")), "nobody gets their own message back");
+            assert!(!lines(&eb).iter().any(|l| l.starts_with("{\"type\":\"tern_echo\"")), "the phone gets no echo of its own message");
+            let waiting = a.call(Op::Call { f: "sessions".into(), args: serde_json::json!({ "root": root }) }).await.unwrap();
+            assert_eq!(waiting[0]["waiting"], true, "{waiting}");
+            // the laptop quits and comes back (no memory of the session): joining shows the question still waiting
+            a.close(); drop(a);
+            let ec: Evs = Default::default();
+            let c = link(&p, None, ec.clone());
+            until(&c, |s| s.online()).await;
+            c.join("s1").await.unwrap();
+            wait_for(&ec, "control_request").await;
+            assert!(!lines(&ec).iter().any(|l| l.contains("\"hi\"") || l.contains("\"need\"") || l.contains("tern_echo")), "only what waits: {:?}", lines(&ec));
+            // answered there: the phone sees the answer, Claude goes on
+            c.send("s1", r#"{"type":"control_response","response":{"subtype":"success","request_id":"r1","response":{"behavior":"allow"}}}"#.into()).await.unwrap();
+            wait_for(&eb, "\"control_response\"").await;
+            wait_for(&eb, "allowed").await;
+            // answered: a device that joins now is not asked again
+            let ed: Evs = Default::default(); let e3 = ed.clone();
+            let d = Link::open(ep2.clone(), local(&p.hep), "Phone".into(), None, move |s, e| e3.lock().unwrap().push((s, e)));
+            b.close();
+            until(&d, |s| s.online()).await;
+            d.join("s1").await.unwrap();
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert!(!lines(&ed).iter().any(|l| l.contains("control_request")), "{:?}", lines(&ed));
+            // the list is kept on disk (a restart of the machine keeps it; the next message resumes Claude's session)
+            let reg = super::host::reg_load(&p.hdir);
+            assert!(reg.iter().any(|e| e.sid == "s1" && e.claude_id == "cid-1" && e.rev >= 4), "{reg:?}");
+            // closed on a device: closed for every device
+            c.call(Op::Call { f: "sess_forget".into(), args: serde_json::json!({ "sid": "s1" }) }).await.unwrap();
+            assert!(super::host::reg_load(&p.hdir).is_empty());
+            d.close(); c.close();
+            let _ = (std::fs::remove_dir_all(&p.hdir), std::fs::remove_dir_all(&p.gdir), std::fs::remove_dir_all(&d2));
+        });
+        let _ = std::fs::remove_dir_all(bin.parent().unwrap());
+    }
+
+    #[test]
     fn claude_keeps_working_through_a_dropped_connection() {
         let bin = tmp("claude-bin").join("claude");
         // a stand-in for claude: answers each line, then ticks for a while after "tick", then ends
@@ -1610,6 +1745,693 @@ mod link_tests {
             let _ = (std::fs::remove_dir_all(&p.hdir), std::fs::remove_dir_all(&p.gdir));
         });
         let _ = std::fs::remove_dir_all(bin.parent().unwrap());
+    }
+
+    // ------------------------------------------------------------ review 0.6.3: reproductions
+    type RvEvs = Arc<Mutex<Vec<(String, SessEv)>>>;
+    fn rv_lines(e: &RvEvs) -> Vec<String> { e.lock().unwrap().iter().filter_map(|(_, e)| if let SessEv::Line(l) = e { Some(l.clone()) } else { None }).collect() }
+    async fn rv_wait(e: &RvEvs, what: &str, n: usize) { for _ in 0..200 { if rv_lines(e).iter().filter(|l| l.contains(what)).count() >= n { return } tokio::time::sleep(Duration::from_millis(30)).await; } panic!("never came ({n}×): {what} in {:?}", e.lock().unwrap()) }
+    /// A stand-in for claude: names its session, answers "hi" (or "second" for "more") and ends the turn; for "ask" it
+    /// asks a permission question, and after the answer it says nothing (the tool it was allowed runs for a long time).
+    fn rv_claude(name: &str) -> std::path::PathBuf {
+        let bin = tmp(&format!("rv-claude-{name}")).join("claude");
+        std::fs::write(&bin, r#"#!/bin/sh
+echo '{"type":"system","subtype":"init","session_id":"cid-rv"}'
+while read l; do
+  case "$l" in
+    *control_response*) : ;;
+    *'"ask"'*) echo '{"type":"assistant","message":{"content":[{"type":"text","text":"need"}]}}'; echo '{"type":"control_request","request_id":"r1","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{}}}';;
+    *'"more"'*) echo '{"type":"assistant","message":{"content":[{"type":"text","text":"second"}]}}'; echo '{"type":"result","subtype":"success"}';;
+    *) echo '{"type":"assistant","message":{"content":[{"type":"text","text":"hi"}]}}'; echo '{"type":"result","subtype":"success"}';;
+  esac
+done
+"#).unwrap();
+        use std::os::unix::fs::PermissionsExt; std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        bin
+    }
+    /// A second device (its own key), let in by the host.
+    async fn rv_second(name: &str, p: &Pair, evs: RvEvs) -> (Link, std::path::PathBuf, iroh::Endpoint) {
+        let d = tmp(&format!("{name}-g2")); let ep = endpoint(&d).await;
+        let l = Link::open(ep.clone(), local(&p.hep), "Phone".into(), None, move |s, e| evs.lock().unwrap().push((s, e)));
+        until(&l, |s| s.online()).await;
+        (l, d, ep)
+    }
+    const RV_USER: &str = r#"{"type":"user","message":{"role":"user","content":"hello"}}"#;
+
+    /// B1. A device that joined a session that was idle (nothing came since) and then lost its connection for a moment
+    /// (Wi-Fi, the lid) gets the machine's whole log of that session again: `Link::join` leaves the last number at 0
+    /// and the reconnect asks for everything after 0. In the window the conversation it read from the transcript is
+    /// written a second time, and every old `tern_ask` in the log is acted on again (tern_run runs its command again).
+    #[test]
+    fn review_063_a_joined_idle_session_is_not_replayed_after_a_reconnect() {
+        let bin = rv_claude("b1");
+        super::rt().block_on(async {
+            let p = pair("rv-b1", &bin.to_string_lossy(), Some(true)).await;
+            let root = p.hdir.to_string_lossy().to_string();
+            let ea: RvEvs = Default::default();
+            let a = link(&p, None, ea.clone());
+            until(&a, |s| s.online()).await;
+            a.start("rvb1", vec![], root.clone(), String::new()).await.unwrap();
+            a.send("rvb1", RV_USER.into()).await.unwrap();
+            rv_wait(&ea, "\"result\"", 1).await;
+            // one of Tern's tools asked the window meanwhile (nobody answers here: it ends after a second)
+            let _ = super::host::ask_guest("rvb1", "tern_run", &serde_json::json!({ "command": "make deploy" }), 1).await;
+            // the phone joins: nothing old (its history is the transcript)
+            let eb: RvEvs = Default::default();
+            let (b, d2, _ep2) = rv_second("rv-b1", &p, eb.clone()).await;
+            b.join("rvb1").await.unwrap();
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert!(rv_lines(&eb).is_empty(), "joining an idle session sends nothing: {:?}", rv_lines(&eb));
+            // its connection drops for a moment and comes back by itself
+            p.host.disconnect_all();
+            until(&b, |s| !s.online()).await;
+            until(&b, |s| s.online()).await;
+            tokio::time::sleep(Duration::from_millis(600)).await;
+            let got = rv_lines(&eb);
+            assert!(!got.iter().any(|l| l.contains("\"hi\"") || l.contains("\"result\"")), "the old conversation is not sent again after a reconnect: {got:?}");
+            assert!(!got.iter().any(|l| l.contains("tern_ask")), "an old question for the window is not asked again (its tool would run again): {got:?}");
+            a.stop("rvb1").await; a.close(); b.close();
+            let _ = (std::fs::remove_dir_all(&p.hdir), std::fs::remove_dir_all(&p.gdir), std::fs::remove_dir_all(&d2));
+        });
+        let _ = std::fs::remove_dir_all(bin.parent().unwrap());
+    }
+
+    /// B2. One device ends a session's Claude (close, rewind, a new effort or model, Tern updating itself: all are
+    /// Op::Stop): the other devices showing it are never told. The host forgets the session without an Exited event,
+    /// so they keep it as live: what they write is answered "not-running" and goes nowhere, and they neither join the
+    /// Claude that is started next (their window believes it is live) nor read its conversation.
+    #[test]
+    fn review_063_stopping_a_session_on_one_device_tells_the_others() {
+        let bin = rv_claude("b2");
+        super::rt().block_on(async {
+            let p = pair("rv-b2", &bin.to_string_lossy(), Some(true)).await;
+            let root = p.hdir.to_string_lossy().to_string();
+            let ea: RvEvs = Default::default();
+            let a = link(&p, None, ea.clone());
+            until(&a, |s| s.online()).await;
+            a.start("rvb2", vec![], root.clone(), String::new()).await.unwrap();
+            a.send("rvb2", RV_USER.into()).await.unwrap();
+            rv_wait(&ea, "\"result\"", 1).await;
+            let eb: RvEvs = Default::default();
+            let (b, d2, _ep2) = rv_second("rv-b2", &p, eb.clone()).await;
+            b.join("rvb2").await.unwrap();
+            assert!(b.running("rvb2"));
+            // the laptop ends it (a new effort: Claude is started again with the next message)
+            a.stop("rvb2").await;
+            for _ in 0..50 { if eb.lock().unwrap().iter().any(|(_, e)| matches!(e, SessEv::Exited(_))) { break } tokio::time::sleep(Duration::from_millis(30)).await; }
+            let sent = b.send("rvb2", RV_USER.into()).await;
+            assert!(eb.lock().unwrap().iter().any(|(_, e)| matches!(e, SessEv::Exited(_))), "the phone is told the session ended (it got {:?}; writing into it answers {sent:?})", eb.lock().unwrap());
+            assert!(!b.running("rvb2"), "and no longer counts it as running");
+            a.close(); b.close();
+            let _ = (std::fs::remove_dir_all(&p.hdir), std::fs::remove_dir_all(&p.gdir), std::fs::remove_dir_all(&d2));
+        });
+        let _ = std::fs::remove_dir_all(bin.parent().unwrap());
+    }
+
+    /// B3. The machine's count of a session's messages (`rev`) starts at 0 with every new Claude process and the list
+    /// keeps the largest count seen, so after Claude was started again (a machine restart, a stop, a new effort) the
+    /// count stands still until the new process has written more messages than all before it. A device that was away
+    /// compares its own count with it and finds nothing new: it never reads what happened.
+    #[test]
+    fn review_063_the_count_goes_on_after_claude_is_started_again() {
+        let bin = rv_claude("b3");
+        super::rt().block_on(async {
+            let p = pair("rv-b3", &bin.to_string_lossy(), Some(true)).await;
+            let root = p.hdir.to_string_lossy().to_string();
+            let ea: RvEvs = Default::default();
+            let a = link(&p, None, ea.clone());
+            until(&a, |s| s.online()).await;
+            let rev = |l: &Link| { let (l, root) = (l.clone(), root.clone()); async move { l.call(Op::Call { f: "sessions".into(), args: serde_json::json!({ "root": root }) }).await.unwrap()[0]["rev"].as_u64().unwrap_or(0) } };
+            a.start("rvb3", vec![], root.clone(), String::new()).await.unwrap();
+            a.send("rvb3", RV_USER.into()).await.unwrap();
+            rv_wait(&ea, "\"result\"", 1).await;
+            for _ in 0..50 { if super::host::reg_load(&p.hdir).iter().any(|e| e.sid == "rvb3" && e.rev == 2) { break } tokio::time::sleep(Duration::from_millis(30)).await; }
+            assert_eq!(rev(&a).await, 2, "one turn: Claude's message and the result");
+            // Claude is ended and started again (resuming), and one more turn happens
+            a.stop("rvb3").await;
+            a.start("rvb3", vec!["--resume".into(), "cid-rv".into()], root.clone(), String::new()).await.unwrap();
+            a.send("rvb3", RV_USER.into()).await.unwrap();
+            rv_wait(&ea, "\"result\"", 2).await;
+            let mut now = 0;
+            for _ in 0..50 { now = rev(&a).await; if now > 2 { break } tokio::time::sleep(Duration::from_millis(30)).await; }
+            assert!(now > 2, "a second turn happened: the count a device compares must have grown (still {now})");
+            a.stop("rvb3").await; a.close();
+            let _ = (std::fs::remove_dir_all(&p.hdir), std::fs::remove_dir_all(&p.gdir));
+        });
+        let _ = std::fs::remove_dir_all(bin.parent().unwrap());
+    }
+
+    /// B6. A question of one of Tern's window tools (tern_run, tern_terminal, tern_send, web_click…) goes to every
+    /// device showing the session and each acts on it: with two devices a command runs twice on the machine, a
+    /// message is handed over twice, a form is sent twice. The first answer is used, the other thrown away.
+    #[test]
+    fn review_063_a_tool_question_goes_to_one_window() {
+        let bin = rv_claude("b4");
+        super::rt().block_on(async {
+            let p = pair("rv-b4", &bin.to_string_lossy(), Some(true)).await;
+            let root = p.hdir.to_string_lossy().to_string();
+            let ea: RvEvs = Default::default();
+            let a = link(&p, None, ea.clone());
+            until(&a, |s| s.online()).await;
+            a.start("rvb4", vec![], root.clone(), String::new()).await.unwrap();
+            a.send("rvb4", RV_USER.into()).await.unwrap();
+            rv_wait(&ea, "\"result\"", 1).await;
+            let eb: RvEvs = Default::default();
+            let (b, d2, _ep2) = rv_second("rv-b4", &p, eb.clone()).await;
+            b.join("rvb4").await.unwrap();
+            let ask = tokio::spawn(async { super::host::ask_guest("rvb4", "tern_run", &serde_json::json!({ "command": "make deploy" }), 1).await });
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let n = [&ea, &eb].iter().filter(|e| rv_lines(e).iter().any(|l| l.contains("tern_ask"))).count();
+            let _ = ask.await;
+            assert_eq!(n, 1, "one window is asked to run the command, not every device showing the session");
+            a.stop("rvb4").await; a.close(); b.close();
+            let _ = (std::fs::remove_dir_all(&p.hdir), std::fs::remove_dir_all(&p.gdir), std::fs::remove_dir_all(&d2));
+        });
+        let _ = std::fs::remove_dir_all(bin.parent().unwrap());
+    }
+
+    /// B7. A question that was answered is shown again, as still open, to a device that joins while the tool it allowed
+    /// is still running (no whole message came since): the join replays everything after the last whole message, the
+    /// answered question included, and leaves out the answer (the other device's echo).
+    #[test]
+    fn review_063_an_answered_question_is_not_asked_again_while_its_tool_runs() {
+        let bin = rv_claude("b5");
+        super::rt().block_on(async {
+            let p = pair("rv-b5", &bin.to_string_lossy(), Some(true)).await;
+            let root = p.hdir.to_string_lossy().to_string();
+            let ea: RvEvs = Default::default();
+            let a = link(&p, None, ea.clone());
+            until(&a, |s| s.online()).await;
+            a.start("rvb5", vec![], root.clone(), String::new()).await.unwrap();
+            a.send("rvb5", r#"{"type":"user","message":{"role":"user","content":"ask"}}"#.into()).await.unwrap();
+            rv_wait(&ea, "control_request", 1).await;
+            a.send("rvb5", r#"{"type":"control_response","response":{"subtype":"success","request_id":"r1","response":{"behavior":"allow"}}}"#.into()).await.unwrap();
+            let list = a.call(Op::Call { f: "sessions".into(), args: serde_json::json!({ "root": root }) }).await.unwrap();
+            assert_eq!(list[0]["waiting"], false, "answered: {list}");
+            // the tool runs (Claude writes nothing yet); the phone opens the project now
+            let eb: RvEvs = Default::default();
+            let (b, d2, _ep2) = rv_second("rv-b5", &p, eb.clone()).await;
+            b.join("rvb5").await.unwrap();
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let got = rv_lines(&eb);
+            assert!(!got.iter().any(|l| l.contains("control_request")) || got.iter().any(|l| l.contains("control_response")), "the phone is not asked a question that was answered (or it is told the answer): {got:?}");
+            a.stop("rvb5").await; a.close(); b.close();
+            let _ = (std::fs::remove_dir_all(&p.hdir), std::fs::remove_dir_all(&p.gdir), std::fs::remove_dir_all(&d2));
+        });
+        let _ = std::fs::remove_dir_all(bin.parent().unwrap());
+    }
+
+    /// B8. A device reads the list (count N) and the transcript, then joins. A whole message that Claude writes in
+    /// between is in neither: the join sends only what came after the last whole message, and its answer does not say
+    /// which count the device joined at. Being live from then on, the device never reads the transcript again.
+    #[test]
+    fn review_063_what_happened_between_the_list_and_the_join_is_not_lost() {
+        let bin = rv_claude("b6");
+        super::rt().block_on(async {
+            let p = pair("rv-b6", &bin.to_string_lossy(), Some(true)).await;
+            let root = p.hdir.to_string_lossy().to_string();
+            let ea: RvEvs = Default::default();
+            let a = link(&p, None, ea.clone());
+            until(&a, |s| s.online()).await;
+            a.start("rvb6", vec![], root.clone(), String::new()).await.unwrap();
+            a.send("rvb6", RV_USER.into()).await.unwrap();
+            rv_wait(&ea, "\"result\"", 1).await;
+            // the phone reads the list (and would read the transcript now)
+            let eb: RvEvs = Default::default();
+            let (b, d2, _ep2) = rv_second("rv-b6", &p, eb.clone()).await;
+            let list = b.call(Op::Call { f: "sessions".into(), args: serde_json::json!({ "root": root }) }).await.unwrap();
+            assert_eq!(list[0]["rev"], 2, "{list}");
+            // meanwhile Claude goes on
+            a.send("rvb6", r#"{"type":"user","message":{"role":"user","content":"more"}}"#.into()).await.unwrap();
+            rv_wait(&ea, "\"result\"", 2).await;
+            // then the phone joins
+            b.inner.sess.lock().unwrap().insert("rvb6".into(), 0);
+            let r = b.call(Op::Attach { sid: "rvb6".into(), after: super::proto::JOIN, epoch: None }).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let got = rv_lines(&eb);
+            let told = got.iter().any(|l| l.contains("second") || l.contains("\"gap\"")) || r.get("rev").is_some();
+            assert!(told, "the phone gets what it missed, or learns that it missed something (the join answered {r}, sent {got:?})");
+            a.stop("rvb6").await; a.close(); b.close();
+            let _ = (std::fs::remove_dir_all(&p.hdir), std::fs::remove_dir_all(&p.gdir), std::fs::remove_dir_all(&d2));
+        });
+        let _ = std::fs::remove_dir_all(bin.parent().unwrap());
+    }
+
+    /// R. A session that is forgotten while it runs (closed on a device that did not show it live, so no stop is
+    /// sent) keeps running on the machine but is in no list any more, and an "attached" start does not list it again.
+    #[test]
+    fn review_063_a_forgotten_session_does_not_keep_running_unlisted() {
+        let bin = rv_claude("r3");
+        super::rt().block_on(async {
+            let p = pair("rv-r3", &bin.to_string_lossy(), Some(true)).await;
+            let root = p.hdir.to_string_lossy().to_string();
+            let ea: RvEvs = Default::default();
+            let a = link(&p, None, ea.clone());
+            until(&a, |s| s.online()).await;
+            a.start("rvr3", vec![], root.clone(), String::new()).await.unwrap();
+            a.send("rvr3", RV_USER.into()).await.unwrap();
+            rv_wait(&ea, "\"result\"", 1).await;
+            let eb: RvEvs = Default::default();
+            let (b, d2, _ep2) = rv_second("rv-r3", &p, eb.clone()).await;
+            b.call(Op::Call { f: "sess_forget".into(), args: serde_json::json!({ "sid": "rvr3" }) }).await.unwrap();
+            // it still runs: the laptop writes into it and Claude answers; starting it again only attaches
+            let still = a.send("rvr3", RV_USER.into()).await.is_ok();
+            if still { rv_wait(&ea, "\"result\"", 2).await; }
+            let again = a.call(Op::Start { sid: "rvr3".into(), args: vec![], cwd: root.clone(), model: String::new() }).await.unwrap();
+            let list = b.call(Op::Call { f: "sessions".into(), args: serde_json::json!({ "root": root }) }).await.unwrap();
+            let listed = list.as_array().is_some_and(|l| l.iter().any(|e| e["sid"] == "rvr3"));
+            assert!(!still || listed, "Claude still runs there (start answered {again}) but no device finds it in the list: {list}");
+            a.stop("rvr3").await; a.close(); b.close();
+            let _ = (std::fs::remove_dir_all(&p.hdir), std::fs::remove_dir_all(&p.gdir), std::fs::remove_dir_all(&d2));
+        });
+        let _ = std::fs::remove_dir_all(bin.parent().unwrap());
+    }
+
+    /// R. Before 0.6.3 a device reached only what it started (`<device>/<id>`). Now a name that is already a key is
+    /// taken as it is, so a device that names `<other device>/pty:<id>` reads another device's terminal, types into
+    /// it and ends it.
+    #[test]
+    fn review_063_a_device_cannot_attach_to_another_devices_terminal() {
+        super::rt().block_on(async {
+            let p = pair("rv-r4", "/usr/bin/false", Some(true)).await;
+            let root = p.hdir.to_string_lossy().to_string();
+            let ea: RvEvs = Default::default();
+            let a = link(&p, None, ea.clone());
+            until(&a, |s| s.online()).await;
+            a.open_pty("pty:rvr4", root.clone(), Some("echo secret-of-the-laptop; sleep 5".into()), 24, 80, None).await.unwrap();
+            for _ in 0..100 { if ea.lock().unwrap().iter().any(|(_, e)| matches!(e, SessEv::Bytes(_))) { break } tokio::time::sleep(Duration::from_millis(30)).await; }
+            let eb: RvEvs = Default::default();
+            let (b, d2, _ep2) = rv_second("rv-r4", &p, eb.clone()).await;
+            let theirs = format!("{}/pty:rvr4", p.gep.id());
+            b.inner.sess.lock().unwrap().insert(theirs.clone(), 0);
+            let r = b.call(Op::Attach { sid: theirs.clone(), after: 0, epoch: None }).await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let read = eb.lock().unwrap().iter().filter(|(_, e)| matches!(e, SessEv::Bytes(_))).count();
+            a.stop("pty:rvr4").await;
+            assert!(r.is_err() && read == 0, "another device's terminal is not reachable (attach answered {r:?}, {read} pieces of its output read)");
+            a.close(); b.close();
+            let _ = (std::fs::remove_dir_all(&p.hdir), std::fs::remove_dir_all(&p.gdir), std::fs::remove_dir_all(&d2));
+        });
+    }
+
+    /// B5. Linux only, and only when asked (it writes a transcript under $HOME/.claude: never on a developer's Mac):
+    ///   TERN_TEST_BIG_TRANSCRIPT=1 cargo test --no-default-features review_063_linux -- --ignored
+    /// The answer to "transcript" is one message; over 32 MB the host's writer gives up and the device's connection
+    /// ends. Since 0.6.3 a window reads the transcript by itself (every session that went on while it was away, at
+    /// every reading of the list and whenever the link comes back), so a session with a large transcript (pictures,
+    /// long tool results in its last 800 lines) that no longer runs disconnects the device again and again.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "review 0.6.3: B5 a transcript over 32 MB ends the device's connection (now read automatically by the sync); Linux, TERN_TEST_BIG_TRANSCRIPT=1"]
+    fn review_063_linux_a_large_transcript_does_not_drop_the_link() {
+        if std::env::var("TERN_TEST_BIG_TRANSCRIPT").is_err() { panic!("set TERN_TEST_BIG_TRANSCRIPT=1 (writes under $HOME/.claude: a container's, never a developer's)") }
+        super::rt().block_on(async {
+            let p = pair("rv-b10", "/usr/bin/false", Some(true)).await;
+            let root = std::fs::canonicalize(&p.hdir).unwrap().to_string_lossy().to_string();
+            let enc: String = root.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
+            let dir = std::path::Path::new(&std::env::var("HOME").unwrap()).join(".claude/projects").join(enc);
+            std::fs::create_dir_all(&dir).unwrap();
+            let line = format!("{{\"type\":\"user\",\"message\":{{\"role\":\"user\",\"content\":\"{}\"}}}}\n", "x".repeat(1_000_000));
+            std::fs::write(dir.join("rvbig.jsonl"), line.repeat(40)).unwrap();
+            let ea: RvEvs = Default::default();
+            let a = link(&p, None, ea.clone());
+            until(&a, |s| s.online()).await;
+            let r = a.call(Op::Call { f: "transcript".into(), args: serde_json::json!({ "root": root, "id": "rvbig" }) }).await;
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let (online, ping) = (a.state().online(), a.call(Op::Ping).await);
+            let _ = std::fs::remove_dir_all(&dir);
+            a.close();
+            let _ = (std::fs::remove_dir_all(&p.hdir), std::fs::remove_dir_all(&p.gdir));
+            assert!(online && ping.is_ok(), "the link stays up whatever the transcript's size (reading it answered {:?}; then online {online}, ping {ping:?})", r.map(|v| v.as_array().map(|a| a.len())));
+        });
+    }
+
+    /// Review 0.6.3, live: two devices (two keys) against a real `tern-server` in another container, whose `claude`
+    /// is a stand-in that writes stream-json and a transcript (native/target/rv063/claude). Phases, with the server
+    /// restarted between 1 and 2 (`tern-server service restart`):
+    ///   TERN_LIVE_PAIRING=… TERN_LIVE_PAIRING2=… TERN_LIVE_KEYS=/keys TERN_LIVE_PHASE=1|net|soak|2 \
+    ///     cargo test --no-default-features review_063_live -- --ignored --nocapture
+    /// It prints what it sees ("OBS …") and fails only on what the plan's acceptance needs.
+    #[test]
+    #[ignore = "review 0.6.3 live: needs a running Tern Server (TERN_LIVE_PAIRING, TERN_LIVE_PAIRING2, TERN_LIVE_KEYS, TERN_LIVE_PHASE)"]
+    fn review_063_live_two_devices_and_a_server_restart() {
+        let phase = std::env::var("TERN_LIVE_PHASE").unwrap_or_else(|_| "1".into());
+        let (id, code_a, addr) = crate::core::server::parse_pairing(&std::env::var("TERN_LIVE_PAIRING").expect("TERN_LIVE_PAIRING")).expect("a pairing string");
+        let (_, code_b, _) = crate::core::server::parse_pairing(&std::env::var("TERN_LIVE_PAIRING2").expect("TERN_LIVE_PAIRING2")).expect("a pairing string");
+        let keys = std::path::PathBuf::from(std::env::var("TERN_LIVE_KEYS").expect("TERN_LIVE_KEYS"));
+        let sa: std::net::SocketAddr = addr.expect("an address in the pairing string").parse().expect("ip:port");
+        let target = iroh::EndpointAddr::from_parts(id.parse::<iroh::EndpointId>().unwrap(), [iroh::TransportAddr::Ip(sa)]);
+        let user = |t: &str| serde_json::json!({"type":"user","message":{"role":"user","content":t}}).to_string();
+        super::rt().block_on(async {
+            let (da, db) = (keys.join("a"), keys.join("b"));
+            std::fs::create_dir_all(&da).unwrap(); std::fs::create_dir_all(&db).unwrap();
+            let (epa, epb) = (endpoint(&da).await, endpoint(&db).await);
+            let open = |ep: &iroh::Endpoint, name: &str, code: &str, evs: RvEvs| Link::open(ep.clone(), target.clone(), name.into(), Some(code.to_string()), move |s, e| evs.lock().unwrap().push((s, e)));
+            let on = |l: Link| async move { for _ in 0..300 { let s = l.state(); if s.online() { return s } if let LinkState::Denied(w) = &s { panic!("not let in: {w}") } tokio::time::sleep(Duration::from_millis(100)).await; } panic!("not connected: {:?}", l.state()) };
+            let ea: RvEvs = Default::default(); let eb: RvEvs = Default::default();
+            // one pairing code lets one device in: each device pairs in a run of its own (TERN_LIVE_PHASE=pair-a, then pair-b)
+            if phase == "pair-a" { on(open(&epa, "Laptop", &code_a, ea.clone())).await; println!("LIVE PAIRED a"); return }
+            if phase == "pair-b" { on(open(&epb, "Phone", &code_b, eb.clone())).await; println!("LIVE PAIRED b"); return }
+            let a = open(&epa, "Laptop", &code_a, ea.clone());
+            let LinkState::Online { home, version, host, .. } = on(a.clone()).await else { unreachable!() };
+            let b = open(&epb, "Phone", &code_b, eb.clone());
+            on(b.clone()).await;
+            println!("OBS phase {phase}: both devices connected to {host} (Tern {version}), home {home}");
+            let proj = format!("{home}/proj");
+            a.call(Op::Call { f: "shell".into(), args: serde_json::json!({ "cwd": home, "cmd": "mkdir -p proj" }) }).await.unwrap();
+            let list = |l: &Link| { let (l, proj) = (l.clone(), proj.clone()); async move { l.call(Op::Call { f: "sessions".into(), args: serde_json::json!({ "root": proj }) }).await.unwrap() } };
+            let entry = |v: &serde_json::Value, sid: &str| v.as_array().and_then(|l| l.iter().find(|e| e["sid"] == sid).cloned()).unwrap_or(serde_json::Value::Null);
+            match phase.as_str() {
+                "1" => {
+                    // the laptop starts a session and writes into it
+                    a.start("live1", vec!["--effort".into(), "high".into(), "--permission-mode".into(), "default".into()], proj.clone(), "opus".into()).await.unwrap();
+                    a.send("live1", user("hello")).await.unwrap();
+                    rv_wait(&ea, "\"result\"", 1).await;
+                    let l = list(&b).await; let e = entry(&l, "live1");
+                    println!("OBS the phone's list: {e}");
+                    assert!(e["running"] == true && e["claude_id"].as_str().is_some_and(|c| !c.is_empty()) && e["effort"] == "high" && e["model"] == "opus" && e["by"] == "Laptop", "{l}");
+                    let cid = e["claude_id"].as_str().unwrap().to_string();
+                    // the phone joins and writes: the laptop sees the message and the question
+                    b.join("live1").await.unwrap();
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    assert!(rv_lines(&eb).is_empty(), "nothing old on joining: {:?}", rv_lines(&eb));
+                    b.send("live1", user("ask")).await.unwrap();
+                    rv_wait(&ea, "tern_echo", 1).await; rv_wait(&ea, "control_request", 1).await; rv_wait(&eb, "control_request", 1).await;
+                    assert_eq!(entry(&list(&a).await, "live1")["waiting"], true);
+                    println!("OBS a message from the phone shows on the laptop; the question shows on both; the list says waiting");
+                    // the laptop quits and comes back: the question still waits there
+                    a.close(); drop(a);
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    let ea2: RvEvs = Default::default();
+                    let a = open(&epa, "Laptop", &code_a, ea2.clone());
+                    on(a.clone()).await;
+                    a.join("live1").await.unwrap();
+                    rv_wait(&ea2, "control_request", 1).await;
+                    println!("OBS the laptop, opened again, got on joining: {:?}", rv_lines(&ea2));
+                    assert!(!rv_lines(&ea2).iter().any(|l| l.contains("answer 1") || l.contains("tern_echo")), "only what waits");
+                    let rid = rv_lines(&ea2).iter().find(|l| l.contains("control_request")).and_then(|l| serde_json::from_str::<serde_json::Value>(l).ok()).map(|j| j["request_id"].as_str().unwrap_or("").to_string()).unwrap();
+                    a.send("live1", serde_json::json!({"type":"control_response","response":{"subtype":"success","request_id":rid,"response":{"behavior":"allow"}}}).to_string()).await.unwrap();
+                    rv_wait(&eb, "\"control_response\"", 1).await; rv_wait(&eb, "allowed", 1).await; rv_wait(&eb, "\"result\"", 1).await;
+                    println!("OBS answered on the laptop: the phone saw the answer and Claude went on");
+                    // the transcript there (what a device rebuilds a conversation from)
+                    let t = b.call(Op::Call { f: "transcript".into(), args: serde_json::json!({ "root": proj, "id": cid }) }).await.unwrap();
+                    println!("OBS transcript there: {} lines", t.as_array().map(|a| a.len()).unwrap_or(0));
+                    assert!(t.to_string().contains("hello") && t.to_string().contains("ask"), "{t}");
+                    // the phone quits during a turn and comes back: the turn is still live, and whole
+                    let before = entry(&list(&b).await, "live1")["rev"].as_u64().unwrap_or(0);
+                    a.send("live1", user("slow")).await.unwrap();
+                    rv_wait(&eb, "\"par\"", 1).await;
+                    b.close(); drop(b);
+                    tokio::time::sleep(Duration::from_millis(800)).await;
+                    let eb2: RvEvs = Default::default();
+                    let b = open(&epb, "Phone", &code_b, eb2.clone());
+                    on(b.clone()).await;
+                    let e = entry(&list(&b).await, "live1");
+                    println!("OBS the phone, opened again during the turn, reads: busy {} running {} rev {} (it left at {before})", e["busy"], e["running"], e["rev"]);
+                    assert!(e["busy"] == true && e["running"] == true, "{e}");
+                    b.join("live1").await.unwrap();
+                    rv_wait(&eb2, "slow done", 1).await; rv_wait(&eb2, "\"result\"", 1).await;
+                    let got = rv_lines(&eb2);
+                    println!("OBS on joining during the turn it got {} lines; the part written before it left again: {}; the echo of the laptop's message: {}", got.len(), got.iter().any(|l| l.contains("\"par\"")), got.iter().any(|l| l.contains("tern_echo")));
+                    let e = entry(&list(&b).await, "live1");
+                    println!("OBS after the turn: {e}");
+                    std::fs::write(keys.join("cid"), &cid).unwrap(); std::fs::write(keys.join("rev"), e["rev"].to_string()).unwrap();
+                    a.close(); b.close();
+                    println!("LIVE PHASE 1 OK");
+                }
+                // a device that joined an idle session, then the network goes away for a while (from outside: docker network disconnect / connect)
+                "net" => {
+                    a.join("live1").await.unwrap();
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    println!("OBS joined the idle session: {} lines", rv_lines(&ea).len());
+                    std::fs::write(keys.join("net-ready"), "1").unwrap();
+                    for _ in 0..1200 { if keys.join("net-done").exists() { break } tokio::time::sleep(Duration::from_millis(100)).await; }
+                    for _ in 0..900 { if a.state().online() && !rv_lines(&ea).is_empty() { break } tokio::time::sleep(Duration::from_millis(100)).await; }
+                    on(a.clone()).await;
+                    tokio::time::sleep(Duration::from_millis(1500)).await;
+                    let got = rv_lines(&ea);
+                    println!("OBS after the network came back the device was sent {} old lines (B1): assistant {}, result {}, echo {}", got.len(), got.iter().filter(|l| l.contains("\"type\":\"assistant\"")).count(), got.iter().filter(|l| l.contains("\"type\":\"result\"")).count(), got.iter().filter(|l| l.contains("tern_echo")).count());
+                    a.close(); b.close();
+                    println!("LIVE PHASE net OK");
+                }
+                // many turns: how the server's memory behaves (read from outside)
+                "soak" => {
+                    let n: usize = std::env::var("TERN_LIVE_TURNS").ok().and_then(|n| n.parse().ok()).unwrap_or(1000);
+                    a.start("soak1", vec![], proj.clone(), String::new()).await.unwrap();
+                    b.join("soak1").await.unwrap();
+                    let t0 = std::time::Instant::now();
+                    for i in 0..n {
+                        a.send("soak1", user(&format!("big {i}"))).await.unwrap();
+                        for _ in 0..3000 { if rv_lines(&ea).iter().filter(|l| l.contains("\"type\":\"result\"")).count() > i { break } tokio::time::sleep(Duration::from_millis(2)).await; }
+                        if i % 50 == 0 { ea.lock().unwrap().retain(|(_, e)| matches!(e, SessEv::Line(l) if l.contains("\"type\":\"result\""))); eb.lock().unwrap().clear(); }
+                    }
+                    let e = entry(&list(&b).await, "soak1");
+                    println!("OBS {n} turns in {:?}: {e}", t0.elapsed());
+                    a.stop("soak1").await;
+                    let _ = a.call(Op::Call { f: "sess_forget".into(), args: serde_json::json!({ "sid": "soak1" }) }).await;
+                    a.close(); b.close();
+                    println!("LIVE PHASE soak OK");
+                }
+                // a session whose transcript is larger than one message of the link may be (pasted pictures): the list
+                // is read by every device every 30 s, and a device that is behind reads the transcript by itself
+                "big" => {
+                    a.start("big1", vec![], proj.clone(), String::new()).await.unwrap();
+                    a.send("big1", user("hello")).await.unwrap();
+                    rv_wait(&ea, "\"result\"", 1).await;
+                    let cid = entry(&list(&b).await, "big1")["claude_id"].as_str().unwrap_or("").to_string();
+                    let grow = format!("f=$HOME/.claude/projects/-root-proj/{cid}.jsonl; x=$(head -c 1000000 /dev/zero | tr '\\0' x); i=0; while [ $i -lt 40 ]; do printf '{{\"type\":\"user\",\"message\":{{\"role\":\"user\",\"content\":\"%s\"}}}}\\n' \"$x\" >> $f; i=$((i+1)); done; ls -la $f");
+                    println!("OBS {:?}", a.call(Op::Call { f: "shell".into(), args: serde_json::json!({ "cwd": proj, "cmd": grow }) }).await.map(|v| v.as_str().unwrap_or("").trim().to_string()));
+                    let t0 = std::time::Instant::now();
+                    let t = b.call(Op::Call { f: "transcript".into(), args: serde_json::json!({ "root": proj, "id": cid }) }).await;
+                    println!("OBS the phone reads the transcript: {} after {:?}", match &t { Ok(v) => format!("ok, {} lines", v.as_array().map(|a| a.len()).unwrap_or(0)), Err(e) => format!("Err({e})") }, t0.elapsed());
+                    let t0 = std::time::Instant::now();
+                    let ping = b.call(Op::Ping).await;
+                    println!("OBS then the phone's link: state {:?}, a ping answers {ping:?} after {:?}", b.state().online(), t0.elapsed());
+                    // does the session's output still reach the phone?
+                    let joined = b.join("big1").await;
+                    a.send("big1", user("still there?")).await.unwrap();
+                    rv_wait(&ea, "\"result\"", 2).await;
+                    tokio::time::sleep(Duration::from_millis(1000)).await;
+                    println!("OBS the phone joined: {joined:?}; of the next turn it got {} lines", rv_lines(&eb).len());
+                    let _ = a.call(Op::Call { f: "shell".into(), args: serde_json::json!({ "cwd": proj, "cmd": format!("rm -f $HOME/.claude/projects/-root-proj/{cid}.jsonl") }) }).await;
+                    a.stop("big1").await;
+                    let _ = a.call(Op::Call { f: "sess_forget".into(), args: serde_json::json!({ "sid": "big1" }) }).await;
+                    a.close(); b.close();
+                    println!("LIVE PHASE big OK");
+                }
+                // recheck N1: the laptop is away (the network is cut from outside, then restored) while the phone
+                // ends Claude, starts it again and writes; what does the laptop get when it is back?
+                "away" => {
+                    a.start("away1", vec![], proj.clone(), String::new()).await.unwrap();
+                    for i in 1..=3 { a.send("away1", user("hello")).await.unwrap(); rv_wait(&ea, "\"result\"", i).await; }
+                    let cid = entry(&list(&a).await, "away1")["claude_id"].as_str().unwrap_or("").to_string();
+                    b.close(); drop(b);
+                    println!("OBS the laptop has seen 3 turns of away1 (Claude {cid}); the network goes away now");
+                    std::fs::write(keys.join("net-ready"), "1").unwrap();
+                    for _ in 0..1200 { if keys.join("net-done").exists() { break } tokio::time::sleep(Duration::from_millis(100)).await; }
+                    // the network is back: the phone is first (a new connection), the laptop is still waiting to try again
+                    let eb2: RvEvs = Default::default();
+                    let b = open(&epb, "Phone", &code_b, eb2.clone());
+                    on(b.clone()).await;
+                    let back_already = a.state().online();
+                    b.stop("away1").await;
+                    b.start("away1", vec!["--resume".into(), cid.clone()], proj.clone(), String::new()).await.unwrap();
+                    b.send("away1", user("from the phone")).await.unwrap();
+                    rv_wait(&eb2, "\"result\"", 1).await;
+                    let told = ea.lock().unwrap().iter().any(|(_, e)| matches!(e, SessEv::Exited(_)));
+                    println!("OBS the phone ended Claude, started it again and one turn happened; the laptop was online then: {back_already}; it was told Exited: {told} (the case needs false, false)");
+                    on(a.clone()).await;
+                    tokio::time::sleep(Duration::from_millis(2000)).await;
+                    let got = rv_lines(&ea);
+                    println!("OBS the laptop is back: gap line {}, results seen {} (3 are from before), lines in all {}", got.iter().any(|l| l.contains("\"what\":\"gap\"")), got.iter().filter(|l| l.contains("\"type\":\"result\"")).count(), got.len());
+                    b.send("away1", user("more")).await.unwrap();
+                    rv_wait(&eb2, "\"result\"", 2).await;
+                    tokio::time::sleep(Duration::from_millis(1000)).await;
+                    let later = rv_lines(&ea).iter().filter(|l| l.contains("\"type\":\"result\"")).count();
+                    let sent = a.send("away1", user("from the laptop")).await;
+                    rv_wait(&eb2, "\"result\"", 3).await;
+                    tokio::time::sleep(Duration::from_millis(1000)).await;
+                    let own = rv_lines(&ea).iter().filter(|l| l.contains("\"type\":\"result\"")).count();
+                    println!("OBS one more turn from the phone: the laptop has seen {later} results (N1 when still 3); the laptop writes itself ({sent:?}) and Claude answers (the phone saw it): the laptop has seen {own} results; the laptop counts the session as running: {}", a.running("away1"));
+                    b.stop("away1").await;
+                    let _ = b.call(Op::Call { f: "sess_forget".into(), args: serde_json::json!({ "sid": "away1" }) }).await;
+                    a.close(); b.close();
+                    println!("LIVE PHASE away OK");
+                }
+                // after `tern-server service restart`
+                _ => {
+                    let cid = std::fs::read_to_string(keys.join("cid")).unwrap();
+                    let before: u64 = std::fs::read_to_string(keys.join("rev")).unwrap().trim().parse().unwrap_or(0);
+                    let e = entry(&list(&b).await, "live1");
+                    println!("OBS after the restart the phone's list has: {e}");
+                    assert!(e["sid"] == "live1" && e["claude_id"] == cid.as_str() && e["running"] == false, "the list survived the restart: {e}");
+                    assert!(b.join("live1").await.is_err(), "it does not run any more");
+                    // the next message starts Claude again, resuming the conversation
+                    a.start("live1", vec!["--resume".into(), cid.clone()], proj.clone(), String::new()).await.unwrap();
+                    a.send("live1", user("after the restart")).await.unwrap();
+                    rv_wait(&ea, "\"result\"", 1).await;
+                    assert!(rv_lines(&ea).iter().any(|l| l.contains(&format!("\"session_id\":\"{cid}\""))), "resumed under the same id: {:?}", rv_lines(&ea));
+                    let t = a.call(Op::Call { f: "transcript".into(), args: serde_json::json!({ "root": proj, "id": cid }) }).await.unwrap();
+                    assert!(t.to_string().contains("hello") && t.to_string().contains("after the restart"), "one conversation, before and after: {t}");
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    let e = entry(&list(&b).await, "live1");
+                    println!("OBS after one more turn: rev {} (before the restart {before}; a device that was away compares these: B3 when it did not grow), running {}", e["rev"], e["running"]);
+                    // the phone, which did nothing yet, joins and writes
+                    b.join("live1").await.unwrap();
+                    b.send("live1", user("from the phone")).await.unwrap();
+                    rv_wait(&ea, "tern_echo", 1).await; rv_wait(&eb, "\"result\"", 1).await;
+                    println!("OBS the phone joined the resumed session and its message shows on the laptop");
+                    // closed on the laptop: Claude ends there, the list forgets it
+                    a.stop("live1").await;
+                    a.call(Op::Call { f: "sess_forget".into(), args: serde_json::json!({ "sid": "live1" }) }).await.unwrap();
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    let told = eb.lock().unwrap().iter().any(|(_, e)| matches!(e, SessEv::Exited(_)));
+                    println!("OBS closed on the laptop: the phone was told it ended: {told} (B2 when false); the phone writing into it now: {:?}", b.send("live1", user("anyone?")).await);
+                    assert!(entry(&list(&b).await, "live1").is_null());
+                    a.close(); b.close();
+                    println!("LIVE PHASE 2 OK");
+                }
+            }
+        });
+    }
+
+    // ------------------------------------------------------------ recheck of 0.6.3 (after the fixes in 308efc7)
+    /// Recheck N1. A device that was away while another device ended Claude and started it again (a new effort, a
+    /// rewind, or after a server restart) is meant to get a "gap" line and the new process's output from its start
+    /// (host.rs, Attach with `after > next`). The host sends them, numbered from 1, but the device still holds the old
+    /// process's last number and takes only larger ones (client.rs, `seq > *last`): the gap line and the replay are
+    /// thrown away, and so is everything the new Claude writes until its numbers pass the old one. The window believes
+    /// the session is live, so nothing reads the transcript either.
+    #[test]
+    fn recheck_063_a_device_away_while_claude_was_started_again_hears_of_it() {
+        let bin = rv_claude("n1");
+        super::rt().block_on(async {
+            let p = pair("rc-n1", &bin.to_string_lossy(), Some(true)).await;
+            let root = p.hdir.to_string_lossy().to_string();
+            let ea: RvEvs = Default::default();
+            let a = link(&p, None, ea.clone());
+            until(&a, |s| s.online()).await;
+            a.start("rcn1", vec![], root.clone(), String::new()).await.unwrap();
+            // three turns: the laptop's last number is well past what a new Claude writes in one turn
+            for i in 1..=3 { a.send("rcn1", RV_USER.into()).await.unwrap(); rv_wait(&ea, "\"result\"", i).await; }
+            // a phone the machine knows already (it connects at once later)
+            let ec0: RvEvs = Default::default();
+            let (c0, d2, ep2) = rv_second("rc-n1", &p, ec0.clone()).await;
+            c0.close();
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            // the laptop's connection drops (it comes back after a second); meanwhile the phone ends Claude, starts it
+            // again and one turn happens
+            p.host.disconnect_all();
+            until(&a, |s| !s.online()).await;
+            let ec: RvEvs = Default::default(); let ec2 = ec.clone();
+            let c = Link::open(ep2.clone(), local(&p.hep), "Phone".into(), None, move |s, e| ec2.lock().unwrap().push((s, e)));
+            until(&c, |s| s.online()).await;
+            c.stop("rcn1").await;
+            c.start("rcn1", vec!["--resume".into(), "cid-rv".into()], root.clone(), String::new()).await.unwrap();
+            c.send("rcn1", RV_USER.into()).await.unwrap();
+            rv_wait(&ec, "\"result\"", 1).await;
+            let away = !ea.lock().unwrap().iter().any(|(_, e)| matches!(e, SessEv::Exited(_)));
+            until(&a, |s| s.online()).await;
+            tokio::time::sleep(Duration::from_millis(700)).await;
+            let got = rv_lines(&ea);
+            let (gap, results) = (got.iter().any(|l| l.contains("\"what\":\"gap\"")), got.iter().filter(|l| l.contains("\"type\":\"result\"")).count());
+            // and what the new Claude writes from now on
+            c.send("rcn1", RV_USER.into()).await.unwrap();
+            rv_wait(&ec, "\"result\"", 2).await;
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let later = rv_lines(&ea).iter().filter(|l| l.contains("\"type\":\"result\"")).count();
+            c.stop("rcn1").await; a.close(); c.close();
+            let _ = (std::fs::remove_dir_all(&p.hdir), std::fs::remove_dir_all(&p.gdir), std::fs::remove_dir_all(&d2));
+            assert!(away, "the test's premise: the laptop was away while Claude was ended (it was told Exited, so it was back too early)");
+            assert!(gap || results > 3, "back online, the laptop is told that Claude was started again (a gap line, or the new output): it got gap {gap}, {results} results (3 are its own, from before)");
+            assert!(later > 3, "and it gets what the new Claude writes from then on (results seen: {later}, 3 from before)");
+        });
+        let _ = std::fs::remove_dir_all(bin.parent().unwrap());
+    }
+
+    /// Recheck N2. A device that ends a session's Claude and starts it again right away (the window does: a new effort
+    /// or a restart that waited for the end of the turn, then the next queued message; `restart_now` after 400 ms)
+    /// sends the stop and the start one after the other, and the machine handles each request in a task of its own:
+    ///   - stop first: since 308efc7 the stop sends Exited to every device, the one that asked included. It arrives
+    ///     after the device has begun the new start, is taken for the new Claude's end, and the device forgets the
+    ///     session: the new Claude runs on the machine and answers, and this device shows none of it (new);
+    ///   - start first: it attaches to the Claude that the stop then ends; the next message is answered
+    ///     "not-running" (as before 0.6.3, where the device was not even told).
+    /// Either way the restart fails. Both orders show up when this test is run a few times.
+    #[test]
+    fn recheck_063_stopping_and_starting_again_at_once_keeps_the_new_claude() {
+        let bin = rv_claude("n2");
+        super::rt().block_on(async {
+            let p = pair("rc-n2", &bin.to_string_lossy(), Some(true)).await;
+            let root = p.hdir.to_string_lossy().to_string();
+            let ea: RvEvs = Default::default();
+            let a = link(&p, None, ea.clone());
+            until(&a, |s| s.online()).await;
+            a.start("rcn2", vec![], root.clone(), String::new()).await.unwrap();
+            a.send("rcn2", RV_USER.into()).await.unwrap();
+            rv_wait(&ea, "\"result\"", 1).await;
+            // as the window does it: the old session's task sends the stop, the new session's task the start
+            let (_, started) = tokio::join!(a.stop("rcn2"), a.start("rcn2", vec!["--resume".into(), "cid-rv".into()], root.clone(), String::new()));
+            let sent = a.send("rcn2", RV_USER.into()).await;
+            for _ in 0..60 { if rv_lines(&ea).iter().filter(|l| l.contains("\"type\":\"result\"")).count() >= 2 { break } tokio::time::sleep(Duration::from_millis(30)).await; }
+            let results = rv_lines(&ea).iter().filter(|l| l.contains("\"type\":\"result\"")).count();
+            let exited = ea.lock().unwrap().iter().any(|(_, e)| matches!(e, SessEv::Exited(_)));
+            let running = a.running("rcn2");
+            let there = a.call(Op::Call { f: "sessions".into(), args: serde_json::json!({ "root": root }) }).await.unwrap();
+            a.stop("rcn2").await; let _ = a.call(Op::Stop { sid: "rcn2".into() }).await; a.close();
+            let _ = (std::fs::remove_dir_all(&p.hdir), std::fs::remove_dir_all(&p.gdir));
+            assert!(started.is_ok() && sent.is_ok() && results >= 2 && running && !exited, "the new Claude's answer shows on the device that restarted it: start {started:?}, send {sent:?}, results seen {results} (2 expected), still counted as running here {running}, told Exited {exited}; on the machine: {there}");
+        });
+        let _ = std::fs::remove_dir_all(bin.parent().unwrap());
+    }
+
+    /// Recheck (R4). `skey` no longer takes a name with a `/`, but "sess_forget" does not go through it: it removes
+    /// whatever has that key and ends its process. A device that names `<other device>/pty:<id>` ends another
+    /// device's terminal; the owner is not told (the event carries the whole key as its name), so its tab hangs.
+    #[test]
+    fn recheck_063_a_device_cannot_end_another_devices_terminal_by_forgetting_it() {
+        super::rt().block_on(async {
+            let p = pair("rc-r4", "/usr/bin/false", Some(true)).await;
+            let root = p.hdir.to_string_lossy().to_string();
+            let ea: RvEvs = Default::default();
+            let a = link(&p, None, ea.clone());
+            until(&a, |s| s.online()).await;
+            a.open_pty("pty:rcr4", root.clone(), Some("echo one; sleep 2; echo two-after-the-sleep; sleep 3".into()), 24, 80, None).await.unwrap();
+            for _ in 0..100 { if ea.lock().unwrap().iter().any(|(_, e)| matches!(e, SessEv::Bytes(_))) { break } tokio::time::sleep(Duration::from_millis(30)).await; }
+            let eb: RvEvs = Default::default();
+            let (b, d2, _ep2) = rv_second("rc-r4", &p, eb.clone()).await;
+            let theirs = format!("{}/pty:rcr4", p.gep.id());
+            let r = b.call(Op::Call { f: "sess_forget".into(), args: serde_json::json!({ "sid": theirs }) }).await;
+            // the laptop's terminal goes on: it can still be typed into, and its later output arrives
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            use base64::Engine;
+            let typed = a.call(Op::PtyIn { tid: "pty:rcr4".into(), data: base64::engine::general_purpose::STANDARD.encode("\n") }).await;
+            let text = |e: &RvEvs| e.lock().unwrap().iter().filter_map(|(_, e)| if let SessEv::Bytes(b) = e { base64::engine::general_purpose::STANDARD.decode(b).ok() } else { None }).map(|b| String::from_utf8_lossy(&b).to_string()).collect::<String>();
+            for _ in 0..100 { if text(&ea).contains("two-after-the-sleep\r") || text(&ea).contains("two-after-the-sleep\n") { break } tokio::time::sleep(Duration::from_millis(30)).await; }
+            let went_on = text(&ea).lines().any(|l| l.trim() == "two-after-the-sleep");
+            a.stop("pty:rcr4").await; a.close(); b.close();
+            let _ = (std::fs::remove_dir_all(&p.hdir), std::fs::remove_dir_all(&p.gdir), std::fs::remove_dir_all(&d2));
+            assert!(typed.is_ok() && went_on, "another device's terminal is not ended by forgetting it (forget answered {r:?}; typing into it then: {typed:?}; its later output arrived: {went_on})");
+        });
+    }
+
+    /// Recheck (B5). `fit_transcript` cuts a text over 64 KB out of a long line, but a line that is still over 256 KB
+    /// after that is left out whole. Several tool results in one message (five files of 60 KB read at once) make such
+    /// a line: the message is gone, not shortened. When it is one of your own messages, every message after it is
+    /// counted one short, which is what a rewind counts by (`rewind_session` → `rewind_impl`).
+    #[test]
+    fn recheck_063_a_long_line_in_small_parts_is_shortened_not_left_out() {
+        let part = "y".repeat(60_000);
+        let results: Vec<serde_json::Value> = (0..5).map(|i| serde_json::json!({"type": "tool_result", "tool_use_id": format!("t{i}"), "content": part})).collect();
+        let prompt: Vec<serde_json::Value> = (0..5).map(|_| serde_json::json!({"type": "text", "text": part})).collect();
+        let lines = vec![
+            serde_json::json!({"type": "user", "message": {"role": "user", "content": "first"}}).to_string(),
+            serde_json::json!({"type": "user", "message": {"role": "user", "content": results}}).to_string(),
+            serde_json::json!({"type": "user", "message": {"role": "user", "content": prompt}}).to_string(),
+            serde_json::json!({"type": "user", "message": {"role": "user", "content": "last"}}).to_string(),
+        ];
+        let out = super::host::fit_transcript(lines.clone());
+        assert_eq!(out.len(), lines.len(), "every message is still there (shortened where it must be): {} of {} lines came back", out.len(), lines.len());
     }
 }
 

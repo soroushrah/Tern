@@ -37,6 +37,8 @@ pub struct LInner {
     next: AtomicU64,
     /// running sessions → the last output number received
     pub(super) sess: Mutex<HashMap<String, u64>>,
+    /// each session's Claude process as last seen (its output numbers begin again with each process)
+    epochs: Mutex<HashMap<String, u32>>,
     events: Box<dyn Fn(String, SessEv) + Send + Sync>,
     stop: AtomicBool,
     /// what the other side's Tern can do (its Welcome's caps; empty from older Terns)
@@ -57,7 +59,7 @@ const CALL_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 impl Link {
     pub fn open(ep: iroh::Endpoint, target: impl Into<iroh::EndpointAddr>, name: String, password: Option<String>, events: impl Fn(String, SessEv) + Send + Sync + 'static) -> Link {
         let (state, _) = watch::channel(LinkState::Connecting);
-        let inner = Arc::new(LInner { ep, target: target.into(), name, password: Mutex::new(password), state, out: Mutex::new(None), conn: Mutex::new(None), pending: Default::default(), next: AtomicU64::new(1), sess: Default::default(), caps: Default::default(), events: Box::new(events), stop: AtomicBool::new(false), kick: Default::default(), running: AtomicBool::new(true) });
+        let inner = Arc::new(LInner { ep, target: target.into(), name, password: Mutex::new(password), state, out: Mutex::new(None), conn: Mutex::new(None), pending: Default::default(), next: AtomicU64::new(1), sess: Default::default(), epochs: Default::default(), caps: Default::default(), events: Box::new(events), stop: AtomicBool::new(false), kick: Default::default(), running: AtomicBool::new(true) });
         let l = Link { inner };
         let i2 = l.inner.clone();
         super::rt().spawn(async move { run(i2).await });
@@ -102,6 +104,12 @@ impl Link {
         self.inner.sess.lock().unwrap().entry(sid.to_string()).or_insert(0);
         let r = call(&self.inner, Op::Start { sid: sid.into(), args, cwd, model }).await;
         if r.is_err() { self.inner.sess.lock().unwrap().remove(sid); }
+        // it ran already (another device): what came before is not this device's to receive again at a reconnect
+        if let Ok(v) = &r {
+            // a new Claude: its numbers start at 0 here too
+            if let Some(e) = v["epoch"].as_u64() { let old = self.inner.epochs.lock().unwrap().insert(sid.to_string(), e as u32); if old.is_some_and(|o| o != e as u32) { if let Some(last) = self.inner.sess.lock().unwrap().get_mut(sid) { *last = 0; } } }
+            if let Some(n) = v["next"].as_u64() { if let Some(last) = self.inner.sess.lock().unwrap().get_mut(sid) { *last = (*last).max(n); } }
+        }
         r.map(|_| ())
     }
     /// Open a terminal on the other Mac; its output comes to `events` (also after reconnects).
@@ -112,8 +120,23 @@ impl Link {
         if r.is_err() { self.inner.sess.lock().unwrap().remove(tid); }
         r.map(|_| ())
     }
+    /// Show a session that runs on the other machine as it is now (its history comes from Claude's transcript): its
+    /// output comes to `events` from now on, with the message being written and any question waiting for an answer.
+    /// Its answer: the machine's count of whole messages when it joined (None from an older Tern).
+    pub async fn join(&self, sid: &str) -> Result<Option<u64>, String> {
+        self.inner.sess.lock().unwrap().insert(sid.to_string(), 0);
+        let r = call(&self.inner, Op::Attach { sid: sid.into(), after: super::proto::JOIN, epoch: None }).await;
+        match r {
+            Err(e) => { self.inner.sess.lock().unwrap().remove(sid); Err(e) }
+            // from here on: a reconnect asks only for what came after this (nothing old is sent again)
+            Ok(v) => {
+                if let Some(e) = v["epoch"].as_u64() { self.inner.epochs.lock().unwrap().insert(sid.to_string(), e as u32); }
+                let n = v["next"].as_u64().or(v.as_u64()).unwrap_or(0); if let Some(last) = self.inner.sess.lock().unwrap().get_mut(sid) { *last = (*last).max(n); } Ok(v["rev"].as_u64())
+            }
+        }
+    }
     pub async fn send(&self, sid: &str, line: String) -> Result<(), String> { call(&self.inner, Op::Send { sid: sid.into(), line }).await.map(|_| ()) }
-    pub async fn stop(&self, sid: &str) { self.inner.sess.lock().unwrap().remove(sid); let _ = call(&self.inner, Op::Stop { sid: sid.into() }).await; }
+    pub async fn stop(&self, sid: &str) { self.inner.sess.lock().unwrap().remove(sid); self.inner.epochs.lock().unwrap().remove(sid); let _ = call(&self.inner, Op::Stop { sid: sid.into() }).await; }
     #[allow(dead_code)] pub fn running(&self, sid: &str) -> bool { self.inner.sess.lock().unwrap().contains_key(sid) }
 }
 
@@ -216,7 +239,29 @@ async fn once(inner: &Arc<LInner>) -> Result<(), Fail> {
     let writer = tokio::spawn(async move { while let Some(m) = rx.recv().await { if write_msg(&mut send, &m).await.is_err() { break } } });
     for (sid, after) in again {
         let i2 = inner.clone();
-        tokio::spawn(async move { if let Err(e) = call(&i2, Op::Attach { sid: sid.clone(), after }).await { if e == "gone" { i2.sess.lock().unwrap().remove(&sid); (i2.events)(sid, SessEv::Exited(-1)); } } });
+        tokio::spawn(async move {
+            let epoch = i2.epochs.lock().unwrap().get(&sid).copied();
+            match call(&i2, Op::Attach { sid: sid.clone(), after, epoch }).await {
+                Err(e) => if e == "gone" { i2.sess.lock().unwrap().remove(&sid); i2.epochs.lock().unwrap().remove(&sid); (i2.events)(sid, SessEv::Exited(-1)); },
+                // Claude was started again meanwhile (by another device, a restart of the machine): this device starts
+                // over with the new one, and its window reads the conversation again
+                Ok(v) if v["restarted"] == true => {
+                    let e = v["epoch"].as_u64().unwrap_or(0) as u32;
+                    i2.epochs.lock().unwrap().insert(sid.clone(), e);
+                    if let Some(last) = i2.sess.lock().unwrap().get_mut(&sid) { *last = 0; }
+                    // the old Claude's half-written paragraph goes; the conversation is read again
+                    (i2.events)(sid.clone(), SessEv::Line(r#"{"type":"tern","what":"drop_open"}"#.into()));
+                    (i2.events)(sid.clone(), SessEv::Line(r#"{"type":"tern","what":"gap"}"#.into()));
+                    // ended or started once more meanwhile: as at the first attach
+                    match call(&i2, Op::Attach { sid: sid.clone(), after: 0, epoch: Some(e) }).await {
+                        Err(e) if e == "gone" => { i2.sess.lock().unwrap().remove(&sid); i2.epochs.lock().unwrap().remove(&sid); (i2.events)(sid, SessEv::Exited(-1)); }
+                        Ok(v) if v["restarted"] == true => { i2.sess.lock().unwrap().remove(&sid); i2.epochs.lock().unwrap().remove(&sid); (i2.events)(sid, SessEv::Exited(-1)); }
+                        _ => {}
+                    }
+                }
+                Ok(_) => {}
+            }
+        });
     }
     while let Ok(got) = read_any(&mut recv, MAX_MSG).await {
         // something from a newer Tern: skipped (a request is answered), the link stays up
@@ -231,7 +276,7 @@ async fn once(inner: &Arc<LInner>) -> Result<(), Fail> {
             Msg::Ev { sid, seq, ev } => {
                 let fresh = { let mut m = inner.sess.lock().unwrap(); match m.get_mut(&sid) { Some(last) if seq > *last => { *last = seq; true } _ => false } };
                 if !fresh { continue }
-                if matches!(ev, SessEv::Exited(_)) { inner.sess.lock().unwrap().remove(&sid); }
+                if matches!(ev, SessEv::Exited(_)) { inner.sess.lock().unwrap().remove(&sid); inner.epochs.lock().unwrap().remove(&sid); }
                 (inner.events)(sid, ev);
             }
             _ => {}

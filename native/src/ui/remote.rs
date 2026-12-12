@@ -38,6 +38,9 @@ pub struct RemoteState {
     pub lsp: HashMap<String, Option<HashMap<String, Option<String>>>>,
     /// remote Macs asked to update (the banner hides meanwhile)
     pub updating: HashSet<String>,
+    /// sessions of projects on other machines: when each project's list was last read (root → ms), and those being read
+    pub synced: HashMap<String, u64>,
+    pub syncing: HashSet<String>,
     /// the globe's menu is open (your Macs, Connect to a new Mac…), and where
     pub menu: bool,
     pub menu_at: Option<gpui_kit::Point<gpui_kit::Pixels>>,
@@ -246,6 +249,9 @@ impl Workspace {
                 }
                 let back = state.online() && !self.remote.states.get(&id).is_some_and(|s| s.online());
                 self.remote.states.insert(id.clone(), state.clone());
+                // back: the sessions of every project on that machine (running ones are joined again, ones that went on
+                // meanwhile are read again)
+                if back { for r in self.saved.projects.iter().filter(|p| remote::split(&p.root).is_some_and(|(i, _)| i == id)).map(|p| p.root.clone()).collect::<Vec<_>>() { self.remote_sessions_sync(&r, cx); } }
                 // the dialog: in → show the other Mac's folders
                 if let (LinkState::Online { home, .. }, Some(d)) = (&state, self.remote.dlg.as_ref()) { if d.target.as_deref() == Some(&id) && d.browse.is_none() { let h = remote::join(&id, home); self.remote_browse(&h, cx); } }
                 if let (LinkState::Denied(w), Some(d)) = (&state, self.remote.dlg.as_mut()) { if d.target.as_deref() == Some(&id) { d.err = Some(w.clone()); d.target = None; } }
@@ -457,4 +463,116 @@ impl Workspace {
 pub fn via_words(via: &str, rtt: u32) -> String {
     let ms = if rtt > 0 { format!(", {rtt} ms") } else { String::new() };
     match via { "lan" => format!("direct, same network{ms}"), "direct" => format!("direct{ms}"), "relay" => format!("through a relay{ms}"), _ => String::new() }
+}
+
+
+// ---------------------------------------------------------------- sessions belong to the machine (0.6.3)
+/// What this window knows of a session, to decide what to read from the other machine.
+#[allow(dead_code)] struct Known { rev: u64, live: bool, title: String }
+impl Workspace {
+    /// Every few seconds: the shown project, if it is on another machine, reads that machine's sessions (every 30 s,
+    /// and at once when it is shown or comes back online).
+    pub fn remote_sessions_tick(&mut self, cx: &mut Context<Self>) {
+        let Some(root) = self.project().map(|p| p.root.clone()) else { return };
+        let Some((id, _)) = remote::split(&root) else { return };
+        if !self.remote.states.get(id).is_some_and(|s| s.online()) { return }
+        let now = crate::core::claude::now_ms();
+        if self.remote.synced.get(&root).is_some_and(|t| now.saturating_sub(*t) < 30_000) { return }
+        self.remote_sessions_sync(&root, cx);
+    }
+    /// Read the sessions the other machine keeps for a project: new ones appear here, ones that went on while this
+    /// window was away get their conversation again from Claude's transcript there, running ones are joined (their
+    /// output shows live, questions waiting for an answer included).
+    pub fn remote_sessions_sync(&mut self, root: &str, cx: &mut Context<Self>) {
+        if std::env::var("TERN_NO_ENGINE").is_ok() && std::env::var("TERN_REMOTE_LOCAL").is_err() { return }
+        if !self.remote.syncing.insert(root.to_string()) { return }
+        self.remote.synced.insert(root.to_string(), crate::core::claude::now_ms());
+        // every project of this window (a session of a project inside another is known once)
+        let known: HashMap<String, Known> = self.saved.projects.iter().flat_map(|p| p.sessions.iter())
+            .map(|s| (s.id.clone(), Known { rev: s.remote_rev, live: self.engines.alive(&s.id), title: s.title.clone() })).collect();
+        let closed: Vec<String> = self.chat.remote_closed.iter().filter(|(_, c)| *c == root || c.starts_with(&format!("{root}/"))).map(|(k, _)| k.clone()).collect();
+        let root = root.to_string();
+        cx.spawn(async move |w, cx| {
+            let r2 = root.clone();
+            let got = cx.background_executor().spawn(async move {
+                let mut forgot: Vec<String> = vec![];
+                let list: Vec<remote::RemoteSession> = remote::sessions(&r2)?.into_iter().filter(|e| !closed.contains(&e.sid)).collect();
+                let mid = remote::split(&r2).map(|x| x.0.to_string()).unwrap_or_default();
+                // the conversation from Claude's transcript there: for a session new here, or one that went on meanwhile
+                let mut msgs: HashMap<String, Vec<crate::core::claude::Msg>> = HashMap::new();
+                for e in &list {
+                    let k = known.get(&e.sid);
+                    let behind = k.is_none_or(|k| !k.live && e.rev > k.rev);
+                    if !behind || e.claude_id.is_empty() { continue }
+                    let cwd = remote::join(&mid, &e.cwd);
+                    let lines = crate::core::files::transcript(&cwd, &e.claude_id);
+                    if lines.is_empty() && k.is_some() { continue }
+                    msgs.insert(e.sid.clone(), crate::core::claude::msgs_from_transcript(&lines, &cwd));
+                }
+                // sessions closed here while the machine was away: closed there now
+                for sid in &closed { if remote::call(&r2, "sess_forget", serde_json::json!({ "sid": sid })).is_ok() { forgot.push(sid.clone()); } }
+                Ok::<_, String>((list, msgs, forgot))
+            }).await;
+            let _ = w.update(cx, |w, cx| {
+                w.remote.syncing.remove(&root);
+                if let Ok((list, msgs, forgot)) = got { for f in forgot { w.chat.remote_closed.remove(&f); } w.apply_remote_sessions(&root, list, msgs, cx); }
+            });
+        }).detach();
+    }
+    fn apply_remote_sessions(&mut self, root: &str, list: Vec<remote::RemoteSession>, mut msgs: HashMap<String, Vec<crate::core::claude::Msg>>, cx: &mut Context<Self>) {
+        use crate::core::session::Status;
+        let Some(mid) = remote::split(root).map(|x| x.0.to_string()) else { return };
+        let host_root = remote::split(root).map(|x| x.1.to_string()).unwrap_or_default();
+        let mut join: Vec<(String, String)> = vec![];
+        let mut changed = false;
+        // oldest first, so new ones are added in the order they were made
+        for e in list.iter().rev() {
+            let cwd_full = remote::join(&mid, &e.cwd);
+            let exists = self.saved.projects.iter().any(|p| p.sessions.iter().any(|s| s.id == e.sid));
+            // a project of this window inside this one, closer to the session's folder: it is that project's
+            let closer = self.saved.projects.iter().any(|p| p.root.len() > root.len() && remote::split(&p.root).is_some_and(|(i, h)| i == mid && (e.cwd == h || e.cwd.starts_with(&format!("{}/", h.trim_end_matches('/'))))));
+            if !exists && closer { continue }
+            if !exists {
+                // started on another device: shown here too
+                let Some(m) = msgs.remove(&e.sid) else { continue };
+                let mut s = crate::ui::chat::logic::blank_session(self, if e.title.is_empty() { "Session".into() } else { e.title.chars().take(40).collect() });
+                s.remote_title = s.title.clone();
+                // a name only if the machine has one (a placeholder here is never told to the machine)
+                s.id = e.sid.clone(); s.named = !e.title.is_empty();
+                if !e.mode.is_empty() { s.mode = e.mode.clone(); }
+                if !e.effort.is_empty() { s.effort = Some(e.effort.clone()); }
+                if !e.model.is_empty() { s.model_pref = Some(e.model.clone()); }
+                if !e.role.is_empty() { s.role = Some(e.role.clone()); }
+                if e.cwd.trim_end_matches('/') != host_root.trim_end_matches('/') { s.cwd = Some(cwd_full.clone()); }
+                s.convo.msgs = m; s.convo.cli_id = Some(e.claude_id.clone()).filter(|c| !c.is_empty()); s.remote_rev = e.rev;
+                if let Some(p) = self.saved.projects.iter_mut().find(|p| p.root == root) { p.sessions.push(s); }
+                changed = true;
+            } else if let Some(m) = msgs.remove(&e.sid) {
+                // it went on while this window was away: its conversation as Claude has it
+                if let Some(s) = self.sess_mut(&e.sid) { s.convo.msgs = m; s.remote_rev = e.rev; if !e.claude_id.is_empty() { s.convo.cli_id = Some(e.claude_id.clone()); } }
+                changed = true;
+            }
+            let live = self.engines.alive(&e.sid);
+            let mut tell: Option<String> = None;
+            if let Some(s) = self.sess_mut(&e.sid) {
+                // its name: changed there since this window last saw it → taken; changed here (named, or given by the
+                // first message) → told to the machine; a placeholder of a session with nothing in it is never told
+                let mine = s.title != s.remote_title && (s.named || !s.convo.msgs.is_empty());
+                if mine { if e.title != s.title { tell = Some(s.title.clone()); } s.remote_title = s.title.clone(); }
+                else if !e.title.is_empty() && e.title != s.remote_title { s.title = e.title.chars().take(40).collect(); s.remote_title = e.title.clone(); changed = true; }
+                if !live {
+                    let st = if e.waiting { Status::Waiting } else if e.busy { Status::Working } else { Status::Idle };
+                    // not running there any more: not shown as working (the next message resumes it); Done and Error stay
+                    if matches!(s.convo.status, Status::Working | Status::Waiting) || (e.running && st != Status::Idle) { if s.convo.status != st { s.convo.status = st; changed = true; } }
+                }
+            }
+            if let Some(t) = tell { let (r, sid) = (root.to_string(), e.sid.clone()); std::thread::spawn(move || { let _ = remote::call(&r, "sess_note", serde_json::json!({ "sid": sid, "title": t })); }); }
+            if e.running && !live { join.push((e.sid.clone(), cwd_full)); }
+        }
+        for (sid, cwd) in join {
+            // it started long ago (no start-up line will come): what is written to it goes at once
+            if remote::session_join(&sid, &cwd, self.tx.clone()).is_ok() { self.chat.cli_ready.insert(sid.clone()); self.chat.live.insert(sid); changed = true; }
+        }
+        if changed { self.chat.dirty = true; cx.notify(); }
+    }
 }

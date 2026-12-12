@@ -99,11 +99,11 @@ pub fn give_back_pair_code(dir: &Path, mut p: PairCode, wrong: bool) {
 }
 pub fn pair_used(dir: &Path) { let _ = std::fs::remove_file(dir.join("pair.json")); }
 pub fn pair_wrong(dir: &Path, mut p: PairCode) { p.tries += 1; if p.tries >= TRIES { pair_used(dir) } else { write_private(&dir.join("pair.json"), &serde_json::to_string(&p).unwrap_or_default()); } }
-fn write_private(f: &Path, text: &str) {
+pub(crate) fn write_private(f: &Path, text: &str) {
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     if let Some(d) = f.parent() { let _ = std::fs::create_dir_all(d); }
     let tmp = f.with_extension(format!("tmp-{}", std::process::id()));
-    if let Ok(mut fh) = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp) { use std::io::Write; let _ = fh.write_all(text.as_bytes()); let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600)); let _ = std::fs::rename(&tmp, f); }
+    if let Ok(mut fh) = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp) { use std::io::Write; let _ = fh.write_all(text.as_bytes()); let _ = fh.sync_all(); let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600)); let _ = std::fs::rename(&tmp, f); }
 }
 impl HostCfg {
     /// Change it as it is on disk now, under a lock shared with other processes (`tern-server remove` writes it while

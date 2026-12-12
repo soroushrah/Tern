@@ -156,7 +156,7 @@ impl Workspace {
             let mut n = 0u64;
             loop {
                 cx.background_executor().timer(std::time::Duration::from_secs(1)).await; n += 1;
-                let Ok(snapshot) = w.update(cx, |w, cx| { if n % 20 == 0 { w.auto_tick(cx); } if n % 30 == 0 { w.reap_idle(); } if n % 2 == 0 && w.db_refresh_store() { cx.notify(); } if n % 3 == 0 { w.db_sync_saved(cx); } if n % 15 == 0 && matches!(w.center, Center::Database | Center::Web) { w.db_ask_remote_store(false); } if w.center == Center::Docker { w.dk_refresh(false); } if w.chat.dirty { w.chat.dirty = false; Some(crate::ui::chat::logic::slim_saved(&w.saved)) } else { None } }) else { break };
+                let Ok(snapshot) = w.update(cx, |w, cx| { if n % 20 == 0 { w.auto_tick(cx); } if n % 5 == 0 { w.remote_sessions_tick(cx); } if n % 30 == 0 { w.reap_idle(); } if n % 2 == 0 && w.db_refresh_store() { cx.notify(); } if n % 3 == 0 { w.db_sync_saved(cx); } if n % 15 == 0 && matches!(w.center, Center::Database | Center::Web) { w.db_ask_remote_store(false); } if w.center == Center::Docker { w.dk_refresh(false); } if w.chat.dirty { w.chat.dirty = false; Some(crate::ui::chat::logic::slim_saved(&w.saved)) } else { None } }) else { break };
                 if let Some(s) = snapshot { let f = file.clone(); cx.background_executor().spawn(async move { store::save_to(&f, &s) }).await; }
             }
         }).detach();
@@ -465,7 +465,8 @@ impl Workspace {
     pub fn ask_quit(&mut self, cx: &mut Context<Self>) { self.quit_ask = true; cx.notify(); }
     fn quit_card(&self, t: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
         if !self.quit_ask { return None }
-        let working: usize = self.saved.projects.iter().map(|p| p.sessions.iter().filter(|s| s.convo.status == crate::core::session::Status::Working).count()).sum();
+        // sessions on another machine go on there when Tern quits
+        let working: usize = self.saved.projects.iter().filter(|p| !crate::core::remote::is_remote(&p.root)).map(|p| p.sessions.iter().filter(|s| s.convo.status == crate::core::session::Status::Working).count()).sum();
         let pending = self.db_pending();
         let mut lines = vec![];
         if working > 0 { lines.push(format!("Claude is working in {working} session{}: it stops, and you can continue later.", if working == 1 { "" } else { "s" })); }

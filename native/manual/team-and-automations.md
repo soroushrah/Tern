@@ -43,7 +43,8 @@ steps) in their own words. Text read from apps is passed to Claude as data, mark
 - Every session of a project is part of its team. One can be the **manager** (role "manager", a blue badge): the
   user tells it what they need, it hands tasks out and collects reports. Any session can hand any other a task.
 - `tern_sessions`: the team (id, title, model, effort, role, working / free / waiting for the user, its tasks, cost,
-  its own worktree).
+  its own worktree). In a project on another machine it includes sessions started there from other devices (once the
+  window has read that machine's list).
 - `tern_send` {to, task, title, wait_seconds}: hand a session a task. It starts at once when that session is free, else
   when it finishes what it is doing. The task shows in its chat as "📨 Task from <sender> · <title> (task t…)". When its
   turn ends, its final answer goes back to the sender as "📬 Report from <worker> · <title>" (a message in the

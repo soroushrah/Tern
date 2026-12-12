@@ -66,7 +66,7 @@ Order of checks for each incoming connection:
 - Saves never overwrite work done there meanwhile (0.6.0): each save says which version of the file it was based on (the text an editor here last showed). If the file changed on the other machine since (Claude, a terminal or someone else), was removed there, or is no longer text, nothing is written: a toast says "<file> changed on the other machine since you last saw it: nothing was overwritten. Choose which version to keep." and the editor shows a bar "This file changed on the other machine since you last saw it. Your save did not overwrite it." with "Load Their Version" (their text replaces the editor's; "Could not load their version: …" when it cannot be read), "Keep Mine" (writes yours over it) and "Discard Mine" (your edits go; the editor shows their text again). Until the user chooses, the editor keeps the user's text as unsaved edits, background reloads leave it alone, ⌘S says "Choose which version to keep first: Load Their Version, Keep Mine or Discard Mine" and sends nothing, and ⌘W does not close the tab (same words). A refused save of a file with no open tab opens it with the user's text and the bar; if the file is not on the other machine any more, the editor opens with the user's text anyway ("<file> is not on the other machine any more (…): your text is kept here; Keep Mine puts it back"). Only a lost link makes a save wait; an error of the other machine (its disk, permissions, a timeout with the link up) is said ("Not saved on the other machine (<file>): …") and the editor stays unsaved. A save made while the other machine was away waits with the version it was based on (also when its tab is closed meanwhile) and is checked when the machine is back; a newer save of the same file always replaces a waiting one. When the link drops after the other machine wrote a save but before its answer came, Tern knows that save as its own (no question). ⌘S on a file of another machine says "Saving on the other machine…"; it counts as saved (no amber dot) when that machine wrote it. When another writer here (e.g. /export) writes a file that is open with no unsaved edits, the editor shows what was written; with unsaved edits, the bar asks which version to keep. An undo made while a save is on its way stays undone. Quitting Tern with saves not yet written there says "N files are not saved on the other machine yet: they are lost if you quit now." on the quit card, and ⌘Q asks the same question first. A file of another machine counts as saved (no amber dot) only when that machine has written it; one save per file is on its way at a time (a newer one waits and goes after it, based on what the first wrote), so quick saves while typing never conflict with each other. The other machine checks and writes each file as one step (a lock per file, which reads wait for too, so a read never sees it half written); it writes the file in place (links, permissions and Finder tags stay). A Tern older than 0.6.0 on the other machine writes without checking.
 - Different Tern versions on the two machines (0.6.0): each side says what it can do when it connects; a request the other side does not know is answered "Tern on the other machine does not know "<request>" (update both to the same version)" and the connection stays up (before 0.6.0 such a request dropped the connection); messages it does not know are skipped, also while connecting.
 - Protection before a Mac is let in (0.6.0): it has 10 seconds to say who it is and prove its password, its messages may be at most 16 KB, and at most 8 Macs may knock at once ("Busy with other connections. Try again in a moment.").
-- Output kept for a Mac that is away: per Claude session or terminal at most 50,000 events and 64 MB (the newest), per language server 2 MB; ended sessions, terminals and language servers are forgotten a day after they ended (checked when a new one starts).
+- Output kept for a Mac that is away: per Claude session or terminal at most 50,000 events and 16 MB (the newest), per language server 2 MB; ended sessions, terminals and language servers are forgotten a day after they ended (checked when a new one starts).
 - Claude's Tern tools in a session on the other Mac run that Mac's own Tern program (wherever it is installed).
 - Request limits: each request 30 s ("The other Mac did not answer in time"); while offline, file and git requests wait up to 20 s for the link, terminal requests 60 s, Claude messages up to 15 minutes (in order). Messages are at most 32 MiB.
 - A feature the other Mac's Tern does not know: Tern on the other Mac does not know "X" (update both Macs to the same version).
@@ -74,7 +74,35 @@ Order of checks for each incoming connection:
 ## Claude in a remote project
 
 - Claude runs on the other Mac, in the project folder there: Bash, file edits and builds act on that Mac.
-- Tern's window tools (web_*, tern_view, tern_open, tern_run, tern_terminal, tern_tasks, tern_files, tern_action, tern_help) go back over the link to the Tern window of the Mac that started the session, so web_open, web_read, web_console, tern_view, tern_run etc. work as in a local project. Time limit 30 s (tern_run up to its wait + 30 s); if that window is closed or disconnected: "The Tern window that started this session did not answer (is it open and connected?)".
+- Tern's window tools (web_*, tern_view, tern_open, tern_run, tern_terminal, tern_tasks, tern_files, tern_action, tern_help) go back over the link to one Tern window showing the session (the device that wrote into it last, else the newest), so a command runs once, so web_open, web_read, web_console, tern_view, tern_run etc. work as in a local project. Time limit 30 s (tern_run up to its wait + 30 s); if no window shows the session: "No Tern window shows this session now (the user's laptop is closed or Tern is quit)." at once; if the window does not answer in time: "No Tern window showing this session answered (is one open and connected?)".
+
+## Sessions belong to the other machine (0.6.3)
+
+- A Claude session in a project on another Mac or a Tern Server belongs to that machine, not to the device that
+  started it. Every trusted device that opens the project sees the same sessions: a session started from another
+  device appears in the session list by itself (read when the project is shown, when the machine comes back online,
+  and every 30 s), with its name and its conversation (read from Claude Code's own transcript there).
+- A running session is shown live on every device at once. A message one device sends shows on the others; a
+  question Claude asks (a permission, a question, a plan) shows on every device and the first answer counts (the
+  card is marked answered on the others).
+- Quitting Tern (or closing the laptop) does not stop Claude there. Opened again, the session's conversation is read
+  again if it went on meanwhile, and a running session shows live again, with any question still waiting for an answer.
+- If the machine restarted, its sessions are still listed (kept in `sessions.json` there); the next message starts
+  Claude again and resumes the conversation.
+- Renaming a session renames it on every device (also a name given by the first message, by a team task or by
+  Claude). Closing a session (its ✕) stops it on the machine, ends it on every device showing it, and takes it off the
+  machine's list, so no device gets it again (devices that already have it keep their copy until they close it). A
+  session closed while the machine is away is closed there when it is back.
+- Ending a session's Claude on one device (closing it, rewind, a new model or effort) ends it on every device; the
+  next message from any device starts it again, resuming the conversation. Installing a Tern update on one device
+  does not end sessions on other machines.
+- A session that went on while a device was away gets its conversation from Claude Code's transcript: Tern's own notes
+  in it (errors, "Claude stopped") are not in the transcript. A message being written when a device joins shows when
+  it is finished. The machine keeps a session's recent output only (so a device away for a long turn reads the
+  transcript again).
+- Each device answers Claude's database and Docker questions by its own Auto rules while it shows the session, and
+  does its own end-of-turn work (checkpoints, team reports). Very long transcripts are read in part: lines with
+  pictures or huge tool results leave those out, and only the newest 12 MB are read.
 - web_open of `http://localhost:PORT` shows the dev server of the Mac Claude runs on (pages load through it). web_screenshot takes the picture on the Mac the user sits at and copies it to the other Mac (`<project>/.tern/screenshots/<tab id>.png`), so Claude there reads it with its file tools.
 - Database and Docker tools run on the other Mac with that Mac's stored connections, servers and Claude permissions; they cannot reach this Mac's own Docker, its SSH servers, or a "Connect from: this Mac" connection.
 

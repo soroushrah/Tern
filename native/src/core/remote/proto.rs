@@ -65,8 +65,9 @@ pub enum Op {
     /// a stream-json line to the session
     Send { sid: String, line: String },
     Stop { sid: String },
-    /// after a reconnect: the session's output after `after`
-    Attach { sid: String, after: u64 },
+    /// after a reconnect: the session's output after `after`. `epoch`: the Claude process the device last saw (its
+    /// output numbers begin again with each process); another one answers {"restarted": true} and sends nothing
+    Attach { sid: String, after: u64, #[serde(default, skip_serializing_if = "Option::is_none")] epoch: Option<u32> },
     Ping,
 }
 
@@ -104,6 +105,21 @@ pub async fn read_any<R: AsyncRead + Unpin>(r: &mut R, max: u32) -> std::io::Res
 /// A short fingerprint of a file's text (to tell whether it changed since it was read).
 /// SHA-256 of the bytes with a version prefix: the same in every build (the guest computes it, the host compares).
 /// A host that gets a base without a prefix it knows writes without checking.
+/// Attach with this `after`: join a session as it is now (a device that has its history from Claude's transcript):
+/// the message being written and any question waiting for an answer come again, nothing older.
+pub const JOIN: u64 = u64::MAX;
+/// One of Claude's whole messages (assistant, user, result), as its transcript has them: counted the same way on the
+/// server and on every device, so a device knows when something happened in a session while it was away.
+pub fn turn_line(l: &str) -> bool {
+    if l.contains("\"stream_event\"") || !l.starts_with('{') { return false }
+    serde_json::from_str::<serde_json::Value>(l).ok().is_some_and(|j| matches!(j["type"].as_str(), Some("assistant" | "user" | "result")))
+}
+/// A line a device wrote into a session (a message, an answer to a question), as every other device sees it.
+pub fn echo_line(by: &str, line: &str) -> Option<String> {
+    let j: serde_json::Value = serde_json::from_str(line).ok()?;
+    if !matches!(j["type"].as_str(), Some("user" | "control_response")) { return None }
+    Some(serde_json::json!({"type": "tern_echo", "by": by, "line": j}).to_string())
+}
 pub fn text_hash(t: &str) -> String { use sha2::Digest; let d = sha2::Sha256::digest(t.as_bytes()); format!("s1:{}", d.iter().map(|b| format!("{b:02x}")).collect::<String>()) }
 
 #[cfg(test)]

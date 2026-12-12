@@ -109,7 +109,8 @@ impl Workspace {
                     // everything to disk, then quit: the swap script waits for this process, replaces the app and opens it
                     w.flush_saves(cx);
                     crate::core::store::save(&crate::ui::chat::logic::slim_saved(&w.saved));
-                    for sid in w.saved.projects.iter().flat_map(|p| p.sessions.iter().map(|s| s.id.clone())).collect::<Vec<_>>() { w.kill(&sid); }
+                    // sessions on another machine go on there (other devices may show them): only this Mac's end
+                    for sid in w.saved.projects.iter().filter(|p| !crate::core::remote::is_remote(&p.root)).flat_map(|p| p.sessions.iter().map(|s| s.id.clone())).collect::<Vec<_>>() { w.kill(&sid); }
                     cx.quit();
                 }
                 Err(e) => { w.upd.st = St::Failed(Some(l), e); cx.notify(); }
