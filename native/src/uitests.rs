@@ -1791,6 +1791,205 @@ fn review_063_a_session_of_a_project_inside_another_shows_once(cx: &mut TestAppC
     assert_eq!(places.len(), 1, "the session is in one project of this window, the one whose folder it runs in: {places:?}");
 }
 
+/// Work with no window: Claude ran a command on the machine while no window showed its session; when the laptop
+/// opens the project, the machine's tab is there with the output, ended with its exit code.
+#[gpui_kit::test]
+fn a_tab_the_machine_opened_shows_when_the_laptop_comes_back(cx: &mut TestAppContext) {
+    use crate::core::remote::client::Link;
+    let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let bin = std::env::temp_dir().join(format!("tern-nowin-ui-{}", std::process::id())); let _ = std::fs::remove_dir_all(&bin); std::fs::create_dir_all(&bin).unwrap();
+    let claude = bin.join("claude");
+    std::fs::write(&claude, "#!/bin/sh\nwhile read l; do :; done\n").unwrap();
+    use std::os::unix::fs::PermissionsExt; std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let home = crate::core::remote::testkit::home("nowin", &claude.to_string_lossy());
+    let shop = home.dir.join("shop"); std::fs::create_dir_all(&shop).unwrap();
+    // a phone started Claude there and went away; Claude then ran a build
+    let pdir = bin.join("phone"); std::fs::create_dir_all(&pdir).unwrap();
+    let addr = crate::core::remote::TEST_ADDRS.lock().unwrap().as_ref().unwrap()[&home.id].clone();
+    crate::core::remote::rt().block_on(async {
+        let ep = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal).secret_key(crate::core::remote::auth::secret_key_in(&pdir)).relay_mode(iroh::RelayMode::Disabled).alpns(vec![crate::core::remote::ALPN.to_vec()]).bind().await.unwrap();
+        let l = Link::open(ep, addr, "Phone".into(), None, |_, _| {});
+        l.online(std::time::Duration::from_secs(20)).await.unwrap();
+        l.start("nw-ui", vec![], shop.to_string_lossy().into(), String::new()).await.unwrap();
+        l.close();
+        for _ in 0..100 { if home.host.watched("nw-ui") == Some(false) { break } tokio::time::sleep(std::time::Duration::from_millis(30)).await; }
+        let r = crate::core::remote::host::ask_guest("nw-ui", "tern_run", &json!({"command": "echo built-on-server", "title": "Build"}), 30).await.unwrap();
+        assert!(r.contains("finished (exit 0)"), "{r}");
+    });
+    // the laptop opens the project: the tab is there, with the output
+    let (h, ws) = open(cx, state(json!([{"kind":"user","text":"hi"}]), json!({})));
+    frame(cx, h);
+    let _ = crate::core::remote::link(&home.id);
+    wait_for(cx, h, "connected", |cx| cx.read(|cx| ws.read(cx).remote.states.get(&home.id).is_some_and(|s| s.online())));
+    let root = crate::core::remote::join(&home.id, &shop.to_string_lossy());
+    cx.update(|cx| ws.update(cx, |w, cx| { w.remote_open_folder(&root, cx); w.remote_sessions_sync(&root, cx); }));
+    wait_live(cx, h, "the machine's tab", |cx| cx.read(|cx| ws.read(cx).terms.iter().any(|t| t.id.starts_with("srv-") && t.title == "Build")));
+    wait_live(cx, h, "its output and its end", |cx| cx.update(|cx| ws.update(cx, |w, _| w.terms.iter_mut().find(|t| t.id.starts_with("srv-")).is_some_and(|t| t.run == Some(crate::ui::terminal::RunState::Ok) && crate::ui::terntools::term_tail(&mut t.surf.parser, 50).contains("built-on-server")))));
+    let _ = std::fs::remove_dir_all(&bin);
+}
+
+/// Review 0.6.4: a machine with a project ("shop") in which Claude ran `cmd` in a tab while no device showed its
+/// session; then this window opens the project. Gives the machine, the project's tern:// root and its folder there.
+#[cfg(test)]
+fn rv64_machine_with_a_tab(cx: &mut TestAppContext, name: &str, cmd: &str) -> (crate::core::remote::testkit::Home, AnyWindowHandle, Entity<Workspace>, String, std::path::PathBuf, std::path::PathBuf) {
+    use crate::core::remote::client::Link;
+    let bin = std::env::temp_dir().join(format!("tern-{name}-{}", std::process::id())); let _ = std::fs::remove_dir_all(&bin); std::fs::create_dir_all(&bin).unwrap();
+    let claude = bin.join("claude");
+    std::fs::write(&claude, "#!/bin/sh\nwhile read l; do :; done\n").unwrap();
+    use std::os::unix::fs::PermissionsExt; std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let home = crate::core::remote::testkit::home(name, &claude.to_string_lossy());
+    let shop = home.dir.join("shop"); std::fs::create_dir_all(shop.join(".claude")).unwrap();
+    std::fs::write(shop.join(".claude/settings.json"), "{\n  \"model\": \"opus\",\n  \"permissions\": { \"allow\": [\"Bash(npm test)\"] }\n}\n").unwrap();
+    let pdir = bin.join("phone"); std::fs::create_dir_all(&pdir).unwrap();
+    let addr = crate::core::remote::TEST_ADDRS.lock().unwrap().as_ref().unwrap()[&home.id].clone();
+    let sid = format!("{name}-s");
+    crate::core::remote::rt().block_on(async {
+        let ep = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal).secret_key(crate::core::remote::auth::secret_key_in(&pdir)).relay_mode(iroh::RelayMode::Disabled).alpns(vec![crate::core::remote::ALPN.to_vec()]).bind().await.unwrap();
+        let l = Link::open(ep, addr, "Phone".into(), None, |_, _| {});
+        l.online(std::time::Duration::from_secs(20)).await.unwrap();
+        l.start(&sid, vec![], shop.to_string_lossy().into(), String::new()).await.unwrap();
+        l.close();
+        for _ in 0..100 { if home.host.watched(&sid) == Some(false) { break } tokio::time::sleep(std::time::Duration::from_millis(30)).await; }
+        if !cmd.is_empty() { let r = crate::core::remote::host::ask_guest(&sid, "tern_run", &json!({"command": cmd, "title": "Build"}), 30).await.unwrap(); assert!(r.contains("finished (exit 0)"), "{r}"); }
+    });
+    let (h, ws) = open(cx, state(json!([{"kind":"user","text":"hi"}]), json!({})));
+    frame(cx, h);
+    let _ = crate::core::remote::link(&home.id);
+    wait_for(cx, h, "connected", |cx| cx.read(|cx| ws.read(cx).remote.states.get(&home.id).is_some_and(|s| s.online())));
+    let root = crate::core::remote::join(&home.id, &shop.to_string_lossy());
+    cx.update(|cx| ws.update(cx, |w, cx| { w.remote_open_folder(&root, cx); w.remote_sessions_sync(&root, cx); }));
+    (home, h, ws, root, shop, bin)
+}
+
+/// B4. A tab the machine opened that has ended cannot be closed in the window: closing a tab tells the machine only
+/// while its command runs (`close_term` stops a tab's pty, and an ended tab has none; "srv_tab_close" is never
+/// called), so the machine keeps it and the window's next look at the machine (every 30 s, and at every start of
+/// Tern) puts it back. The manual: "closing one closes it on the machine".
+#[gpui_kit::test]
+fn review_064_a_finished_tab_of_the_machine_stays_closed(cx: &mut TestAppContext) {
+    let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (home, h, ws, root, shop, bin) = rv64_machine_with_a_tab(cx, "rv64-close", "echo built-on-server");
+    wait_live(cx, h, "the machine's tab, ended", |cx| cx.read(|cx| ws.read(cx).terms.iter().any(|t| t.id.starts_with("srv-") && t.run == Some(crate::ui::terminal::RunState::Ok))));
+    let tid = cx.read(|cx| ws.read(cx).terms.iter().find(|t| t.id.starts_with("srv-")).map(|t| t.id.clone()).unwrap());
+    // the user closes the tab (its ✕)
+    cx.update(|cx| ws.update(cx, |w, cx| w.close_term(&tid, cx)));
+    assert!(cx.read(|cx| ws.read(cx).terms.iter().all(|t| t.id != tid)));
+    for _ in 0..30 { wait_for(cx, h, "", |_| true); std::thread::sleep(std::time::Duration::from_millis(30)); }
+    let kept = crate::core::remote::call(&root, "srv_tabs", json!({ "root": root })).map(|v| v.as_array().map(|a| a.len()).unwrap_or(0));
+    // the window's next look at the machine
+    cx.update(|cx| ws.update(cx, |w, cx| w.remote_sessions_sync(&root, cx)));
+    for _ in 0..60 { wait_live(cx, h, "", |_| true); std::thread::sleep(std::time::Duration::from_millis(30)); }
+    let back = cx.read(|cx| ws.read(cx).terms.iter().any(|t| t.id == tid));
+    crate::core::remote::drop_link(&home.id); let _ = crate::core::remote::take_ui();
+    let _ = (std::fs::remove_dir_all(&bin), std::fs::remove_dir_all(&home.dir), shop);
+    assert!(!back, "the tab I closed is back in the Terminal panel (the machine still keeps {kept:?} tab(s) of the project)");
+}
+
+/// B2, in the window. `/config` (and `/permissions`, `/hooks`, the settings lines of `/doctor`) of a project on
+/// another machine reads that machine's settings file through "text_get", which the machine does not answer: the
+/// screen says "Reading it from the other machine…" for good and refuses every change. Before 0.6.4 these screens
+/// were not about the machine at all; now they show nothing.
+#[gpui_kit::test]
+fn review_064_the_settings_of_a_server_project_are_read(cx: &mut TestAppContext) {
+    let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (home, h, ws, root, _shop, bin) = rv64_machine_with_a_tab(cx, "rv64-set", "");
+    let path = crate::ui::chat::admin::settings_path("project", &root);
+    let mut got = crate::ui::chat::admin::read_settings(&path);
+    for _ in 0..100 { if got.1.is_none() { break } wait_for(cx, h, "", |_| true); std::thread::sleep(std::time::Duration::from_millis(30)); got = crate::ui::chat::admin::read_settings(&path); }
+    let direct = crate::core::remote::text_get(&path);
+    let _ = ws;
+    crate::core::remote::drop_link(&home.id); let _ = crate::core::remote::take_ui();
+    let _ = (std::fs::remove_dir_all(&bin), std::fs::remove_dir_all(&home.dir));
+    assert!(got.1.is_none() && got.0["model"] == "opus", "after 3 s the screen has {:?} (error {:?}); asked directly: {direct:?}", got.0, got.1);
+}
+
+/// Re-check of 0.6.4 (R6, still open). A change made in `/config`, `/permissions` or `/hooks` of a server project is
+/// the window's copy of the file plus the change, written whole, with nothing to say what the copy was made from.
+/// The copy is read again only while a screen draws, and at most every 5 s. What changed on the machine since
+/// (Claude Code adding an "always allow" rule, another device, an editor) is written over.
+#[gpui_kit::test]
+fn recheck_064_a_settings_change_keeps_what_changed_on_the_machine_meanwhile(cx: &mut TestAppContext) {
+    let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (home, h, ws, root, shop, bin) = rv64_machine_with_a_tab(cx, "rc64-set", "");
+    let path = crate::ui::chat::admin::settings_path("project", &root);
+    // the screen is open and has read the file
+    let mut got = crate::ui::chat::admin::read_settings(&path);
+    for _ in 0..100 { if got.1.is_none() { break } wait_for(cx, h, "", |_| true); std::thread::sleep(std::time::Duration::from_millis(30)); got = crate::ui::chat::admin::read_settings(&path); }
+    assert!(got.1.is_none() && got.0["model"] == "opus", "read: {got:?}");
+    // on the machine, a rule is added (the user answered "always allow" to Claude on another device)
+    let file = shop.join(".claude/settings.json");
+    std::fs::write(&file, "{\n  \"model\": \"opus\",\n  \"permissions\": { \"allow\": [\"Bash(npm test)\", \"Bash(cargo build)\"] }\n}\n").unwrap();
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    // the user switches "Always think" on: what `update_settings` does
+    let (mut v, err, _) = crate::ui::chat::admin::read_settings(&path);
+    v["alwaysThinkingEnabled"] = json!(true);
+    let wrote = crate::ui::chat::admin::write_settings(&path, &v);
+    let mut on_disk = String::new();
+    for _ in 0..100 { on_disk = std::fs::read_to_string(&file).unwrap_or_default(); if on_disk.contains("alwaysThinkingEnabled") { break } wait_for(cx, h, "", |_| true); std::thread::sleep(std::time::Duration::from_millis(30)); }
+    let _ = ws;
+    crate::core::remote::drop_link(&home.id); let _ = crate::core::remote::take_ui();
+    let _ = (std::fs::remove_dir_all(&bin), std::fs::remove_dir_all(&home.dir));
+    println!("OBS read error {err:?}; write {wrote:?}; the machine's file now: {on_disk}");
+    assert!(on_disk.contains("alwaysThinkingEnabled"), "the change was written: {on_disk}");
+    assert!(on_disk.contains("cargo build"), "the rule added on the machine 2 s before the change is gone: {on_disk}");
+}
+
+/// Final check of 0.6.4 (R6). A settings file of the machine that is not valid JSON: the screen says "Fix the JSON
+/// first (Raw tab)". The Raw tab's Save goes through `write_settings` like every other change, so it is sent as a
+/// patch, and the machine refuses a patch for a file that is not JSON ("fix it first (Raw JSON)"). The file can no
+/// longer be repaired from the screen that says to repair it there.
+#[gpui_kit::test]
+fn final_064_raw_json_repairs_a_settings_file_of_the_machine_that_is_not_json(cx: &mut TestAppContext) {
+    let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (home, h, ws, root, shop, bin) = rv64_machine_with_a_tab(cx, "fin64-raw", "");
+    let file = shop.join(".claude/settings.json");
+    std::fs::write(&file, "{\n  \"model\": \"opus\",\n}\n").unwrap();
+    let path = crate::ui::chat::admin::settings_path("project", &root);
+    let mut got = crate::ui::chat::admin::read_settings(&path);
+    for _ in 0..100 { if got.1.as_deref().is_some_and(|e| e.contains("not valid JSON")) { break } wait_for(cx, h, "", |_| true); std::thread::sleep(std::time::Duration::from_millis(30)); got = crate::ui::chat::admin::read_settings(&path); }
+    let _ = crate::core::remote::take_ui();
+    // the Raw tab's Save with the repaired text (admin.rs: "rawsave")
+    let fixed: serde_json::Value = serde_json::from_str("{\n  \"model\": \"opus\"\n}\n").unwrap();
+    let wrote = crate::ui::chat::admin::write_settings(&path, &fixed);
+    let (mut on_disk, mut said) = (String::new(), vec![]);
+    for _ in 0..100 { on_disk = std::fs::read_to_string(&file).unwrap_or_default(); for e in crate::core::remote::take_ui() { if let crate::core::remote::RemoteUi::Saved { err: Some(e), .. } = e { said.push(e); } } if serde_json::from_str::<serde_json::Value>(&on_disk).is_ok() || !said.is_empty() { break } wait_for(cx, h, "", |_| true); std::thread::sleep(std::time::Duration::from_millis(30)); }
+    let _ = ws;
+    crate::core::remote::drop_link(&home.id); let _ = crate::core::remote::take_ui();
+    let _ = (std::fs::remove_dir_all(&bin), std::fs::remove_dir_all(&home.dir));
+    println!("OBS the screen read: {:?}; Save answered {wrote:?}; the window was told {said:?}; the machine's file now: {on_disk:?}", got.1);
+    assert!(got.1.as_deref().is_some_and(|e| e.contains("not valid JSON")), "the screen read {got:?}");
+    assert!(serde_json::from_str::<serde_json::Value>(&on_disk).is_ok(), "Save in the Raw tab answered {wrote:?}, the window was told {said:?}, and the machine's file is still {on_disk:?}");
+}
+
+/// Final check of 0.6.4 (R6). A merge patch sends a list whole. The permission rules are a list: a rule added on a
+/// device replaces the machine's list with the device's copy plus the rule, so a rule added on the machine since
+/// the copy was read ("always allow", answered on another device) is lost. The same for hooks.
+#[gpui_kit::test]
+fn final_064_a_rule_added_on_a_device_keeps_a_rule_added_on_the_machine_meanwhile(cx: &mut TestAppContext) {
+    let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (home, h, ws, root, shop, bin) = rv64_machine_with_a_tab(cx, "fin64-list", "");
+    let path = crate::ui::chat::admin::settings_path("project", &root);
+    let mut got = crate::ui::chat::admin::read_settings(&path);
+    for _ in 0..100 { if got.1.is_none() { break } wait_for(cx, h, "", |_| true); std::thread::sleep(std::time::Duration::from_millis(30)); got = crate::ui::chat::admin::read_settings(&path); }
+    assert!(got.1.is_none() && got.0["model"] == "opus", "read: {got:?}");
+    // on the machine, Claude Code adds a rule ("always allow", answered on another device)
+    let file = shop.join(".claude/settings.json");
+    std::fs::write(&file, "{\n  \"model\": \"opus\",\n  \"permissions\": { \"allow\": [\"Bash(npm test)\", \"Bash(cargo build)\"] }\n}\n").unwrap();
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    // the user adds a rule in /permissions on the device
+    let (mut v, err, _) = crate::ui::chat::admin::read_settings(&path);
+    let mut allow = v["permissions"]["allow"].as_array().cloned().unwrap_or_default(); allow.push(json!("Bash(ls)")); v["permissions"]["allow"] = json!(allow);
+    let wrote = crate::ui::chat::admin::write_settings(&path, &v);
+    let mut on_disk = String::new();
+    for _ in 0..100 { on_disk = std::fs::read_to_string(&file).unwrap_or_default(); if on_disk.contains("Bash(ls)") { break } wait_for(cx, h, "", |_| true); std::thread::sleep(std::time::Duration::from_millis(30)); }
+    let _ = ws;
+    crate::core::remote::drop_link(&home.id); let _ = crate::core::remote::take_ui();
+    let _ = (std::fs::remove_dir_all(&bin), std::fs::remove_dir_all(&home.dir));
+    println!("OBS read error {err:?}; write {wrote:?}; the machine's file now: {on_disk}");
+    assert!(on_disk.contains("Bash(ls)"), "the rule was written: {on_disk}");
+    assert!(on_disk.contains("cargo build"), "the rule added on the machine 2 s before is gone: {on_disk}");
+}
+
 /// Recheck (B4). "A placeholder is never told to the machine" holds for this window's own new sessions, but not for
 /// one it gets from the machine's list before it has a name there: it is added as "Session", marked as named, with
 /// an empty name remembered for the machine, so the same reading tells the machine "Session" as its name. The device

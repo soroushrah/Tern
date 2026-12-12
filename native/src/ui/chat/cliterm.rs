@@ -40,7 +40,7 @@ fn ansi(t: &Theme, c: vt100::Color, fg: bool) -> Option<Hsla> {
 
 /// The grid as lines of styled text, with the cursor.
 /// Lines in the scrollback (vt100 only tells by moving the view, which is put back).
-pub fn history(p: &mut vt100::Parser) -> usize { let cur = p.screen().scrollback(); p.set_scrollback(usize::MAX); let n = p.screen().scrollback(); p.set_scrollback(cur); n }
+pub fn history(p: &mut vt100::Parser) -> usize { crate::core::termtext::history(p) }
 /// The text line shown on view row `row`, and back.
 pub fn line_of(p: &mut vt100::Parser, row: u16) -> i64 { history(p) as i64 - p.screen().scrollback() as i64 + row as i64 }
 /// A selection in view rows (which may lie above or below the view), for drawing.

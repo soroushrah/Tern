@@ -265,6 +265,7 @@ impl Workspace {
             RemoteUi::Files { sid, files } => { if let Some(u) = self.panes_ui.get_mut(&sid) { u.files = Some(files); } }
             RemoteUi::Slash { root, list } => { self.slash_cache.insert(root, list); }
             RemoteUi::Pty { tid, data, code } => match data { Some(d) => self.on_term(crate::ui::terminal::TermEv::Data(tid, d), cx), None => self.on_term(crate::ui::terminal::TermEv::Exit(tid, code.filter(|c| *c >= 0).map(|c| c as u32)), cx) },
+            RemoteUi::Changed => cx.notify(),
             RemoteUi::RunInfo { root, info, tasks } => { self.remote.tasks.insert(root.clone(), tasks); self.run_info.insert(root, *info); }
             RemoteUi::Browse { id, path, entries } => { if let Some(d) = self.remote.dlg.as_mut() { if d.target.as_deref() == Some(&id) && d.browse.as_ref().is_some_and(|b| b.0 == path) { d.browse = Some((path, Some(entries))); } } }
             RemoteUi::Host(e) => match e {
@@ -511,13 +512,30 @@ impl Workspace {
                 }
                 // sessions closed here while the machine was away: closed there now
                 for sid in &closed { if remote::call(&r2, "sess_forget", serde_json::json!({ "sid": sid })).is_ok() { forgot.push(sid.clone()); } }
-                Ok::<_, String>((list, msgs, forgot))
+                // terminal tabs the machine opened itself (Claude's tern_run while no window showed the session)
+                let tabs: Vec<serde_json::Value> = remote::call(&r2, "srv_tabs", serde_json::json!({ "root": r2 })).ok().and_then(|v| v.as_array().cloned()).unwrap_or_default();
+                Ok::<_, String>((list, msgs, forgot, tabs))
             }).await;
             let _ = w.update(cx, |w, cx| {
                 w.remote.syncing.remove(&root);
-                if let Ok((list, msgs, forgot)) = got { for f in forgot { w.chat.remote_closed.remove(&f); } w.apply_remote_sessions(&root, list, msgs, cx); }
+                if let Ok((list, msgs, forgot, tabs)) = got { for f in forgot { w.chat.remote_closed.remove(&f); } w.apply_remote_sessions(&root, list, msgs, cx); w.apply_server_tabs(&root, tabs, cx); }
             });
         }).detach();
+    }
+    /// The machine's own terminal tabs show here as tabs of the project, with their output so far (running or ended).
+    fn apply_server_tabs(&mut self, root: &str, tabs: Vec<serde_json::Value>, cx: &mut Context<Self>) {
+        let Some(mid) = remote::split(root).map(|x| x.0.to_string()) else { return };
+        let Some(proj) = self.saved.projects.iter().find(|p| p.root == root).map(|p| p.id.clone()) else { return };
+        let mut added = false;
+        for t in tabs {
+            let tid = t["tid"].as_str().unwrap_or("").to_string();
+            if !tid.starts_with("srv-") || self.terms.iter().any(|x| x.id == tid) { continue }
+            let title = t["title"].as_str().unwrap_or("Terminal").to_string();
+            self.terms.push(crate::ui::terminal::TermTab { id: tid, proj: proj.clone(), title, cmd: t["cmd"].as_str().map(String::from), cwd: remote::join(&mid, t["root"].as_str().unwrap_or("")),
+                surf: crate::ui::chat::cliterm::TermSurface::new(cx), pty: None, run: Some(crate::ui::terminal::RunState::Queued), heavy: false, after: None, env: vec![], url: None });
+            added = true;
+        }
+        if added { self.schedule(cx); cx.notify(); }
     }
     fn apply_remote_sessions(&mut self, root: &str, list: Vec<remote::RemoteSession>, mut msgs: HashMap<String, Vec<crate::core::claude::Msg>>, cx: &mut Context<Self>) {
         use crate::core::session::Status;

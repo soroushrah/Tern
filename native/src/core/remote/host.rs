@@ -94,6 +94,8 @@ fn add_sink(s: &mut HostSess, no: u64, tx: &mpsc::UnboundedSender<Msg>) { s.sink
 /// device's terminals and programs by device (and sessions started by a Tern before 0.6.3, kept as they were).
 fn skey(inner: &Inner, guest: &str, sid: &str) -> String {
     let m = inner.sess.lock().unwrap();
+    // a terminal tab this machine opened itself: any device may show it
+    if let Some(t) = sid.strip_prefix("pty:").filter(|t| t.starts_with("srv-")) { return format!("srv/{t}") }
     // a device's own terminals and programs ("<device>/…") are never reached by naming them
     if !sid.contains('/') && m.contains_key(sid) { sid.to_string() } else { format!("{guest}/{sid}") }
 }
@@ -156,8 +158,25 @@ fn sessions_of(inner: &Inner, root: &str) -> serde_json::Value {
     }).collect())
 }
 
+/// End a terminal and everything it started: the job in front (its process group), the shell, and after a moment
+/// whatever is left. Returns at once; the tab shows it ended when its program has.
+fn end_terminal(s: &mut HostSess) {
+    let pg = s.pty.as_ref().and_then(|p| p.process_group_leader()).filter(|g| *g > 0);
+    let pid = s.pid as i32;
+    unsafe {
+        if let Some(g) = pg { libc::kill(-g, libc::SIGTERM); libc::kill(-g, libc::SIGHUP); }
+        if pid > 0 { libc::kill(pid, libc::SIGHUP); libc::kill(pid, libc::SIGTERM); }
+    }
+    s.stdin = None; s.pty = None;
+    std::thread::spawn(move || { std::thread::sleep(std::time::Duration::from_secs(3)); unsafe { if let Some(g) = pg { libc::kill(-g, libc::SIGKILL); } if pid > 0 { libc::kill(-pid, libc::SIGKILL); libc::kill(pid, libc::SIGKILL); } } });
+}
 /// Forget sessions and terminals that ended long ago.
-fn forget_ended(inner: &Inner) { inner.sess.lock().unwrap().retain(|_, s| !s.done || s.ended.is_none_or(|t| t.elapsed().is_ok_and(|e| e < ENDED_KEEP))); }
+fn forget_ended(inner: &Inner) {
+    let mut m = inner.sess.lock().unwrap();
+    m.retain(|_, s| !s.done || s.ended.is_none_or(|t| t.elapsed().is_ok_and(|e| e < ENDED_KEEP)));
+    // a tab of the machine goes with its output
+    inner.tabs.lock().unwrap().retain(|t| m.contains_key(&srv_key(&t.tid)));
+}
 /// This Tern's own program, for Claude's Tern tools started here (a guest names the Mac app's usual place).
 fn own_exe() -> String { std::env::var("TERN_DB_MCP_BIN").unwrap_or_else(|_| std::env::current_exe().map(|p| p.to_string_lossy().to_string()).unwrap_or_default()) }
 pub const MAC_APP_EXE: &str = "/Applications/Tern.app/Contents/MacOS/Tern";
@@ -176,7 +195,7 @@ fn input(mut w: Box<dyn Write + Send>) -> std::sync::mpsc::Sender<Vec<u8>> {
     std::thread::spawn(move || { while let Ok(b) = rx.recv() { if w.write_all(&b).and_then(|_| w.flush()).is_err() { break } } });
     tx
 }
-struct HostSess { /** a guest's Claude is in a turn (a message sent, no result yet) */ busy: bool, pid: u32, stdin: Option<std::sync::mpsc::Sender<Vec<u8>>>, pty: Option<Box<dyn portable_pty::MasterPty + Send>>, log: VecDeque<(u64, SessEv)>, next: u64, /** every device showing it (a session belongs to the machine, not to the device that started it) */ sinks: Vec<(u64, mpsc::UnboundedSender<Msg>)>, done: bool, /** Claude's whole messages so far ([`super::proto::turn_line`]) */ rev: u64, /** the seq of the last whole message: a device that joins gets what came after it */ mark: u64, /** questions Claude waits on (request id, seq) */ waiting: Vec<(String, u64)>, /** the device that wrote into it last: Tern's tool questions go to it */ last_writer: Option<u64>, /** this start of its program (random: process ids repeat after a restart of the machine) */ epoch: u32, /** bytes kept in `log` */ bytes: usize, /** keep only a small tail (language servers) */ small_log: bool, ended: Option<std::time::SystemTime> }
+struct HostSess { /** its folder (Claude's, a terminal's) */ cwd: String, /** a guest's Claude is in a turn (a message sent, no result yet) */ busy: bool, pid: u32, stdin: Option<std::sync::mpsc::Sender<Vec<u8>>>, pty: Option<Box<dyn portable_pty::MasterPty + Send>>, log: VecDeque<(u64, SessEv)>, next: u64, /** every device showing it (a session belongs to the machine, not to the device that started it) */ sinks: Vec<(u64, mpsc::UnboundedSender<Msg>)>, done: bool, /** Claude's whole messages so far ([`super::proto::turn_line`]) */ rev: u64, /** the seq of the last whole message: a device that joins gets what came after it */ mark: u64, /** questions Claude waits on (request id, seq) */ waiting: Vec<(String, u64)>, /** the device that wrote into it last: Tern's tool questions go to it */ last_writer: Option<u64>, /** this start of its program (random: process ids repeat after a restart of the machine) */ epoch: u32, /** bytes kept in `log` */ bytes: usize, /** keep only a small tail (language servers) */ small_log: bool, ended: Option<std::time::SystemTime> }
 
 pub struct Inner {
     dir: PathBuf,
@@ -185,6 +204,8 @@ pub struct Inner {
     asks: Mutex<HashMap<u64, oneshot::Sender<bool>>>,
     next: AtomicU64,
     sess: Mutex<HashMap<String, HostSess>>,
+    /// terminal tabs this machine opened itself (Claude's tern_run while no window showed the session)
+    tabs: Mutex<Vec<SrvTab>>,
     claude: String,
     name: String,
     me: String,
@@ -203,7 +224,7 @@ impl Host {
     /// Serve on this endpoint (its ALPN list must include ALPN while access is on).
     pub fn start(ep: iroh::Endpoint, dir: PathBuf, claude: String, name: String, ui: impl Fn(HostEv) + Send + Sync + 'static) -> Host {
         let cfg = HostCfg::load_in(&dir);
-        let inner = Arc::new(Inner { dir, cfg: Mutex::new(cfg), ui: Box::new(ui), asks: Default::default(), next: AtomicU64::new(1), sess: Default::default(), claude, name, me: ep.id().to_string(), guests: Default::default(), peer_caps: Default::default() });
+        let inner = Arc::new(Inner { dir, cfg: Mutex::new(cfg), ui: Box::new(ui), asks: Default::default(), next: AtomicU64::new(1), sess: Default::default(), tabs: Default::default(), claude, name, me: ep.id().to_string(), guests: Default::default(), peer_caps: Default::default() });
         let h = Host { inner, ep };
         let h2 = h.clone();
         super::rt().spawn(async move {
@@ -218,6 +239,8 @@ impl Host {
     #[allow(dead_code)] pub fn cfg(&self) -> HostCfg { self.inner.cfg.lock().unwrap().clone() }
     /// Read host.json again (changed by `tern-server remove` from another process): a device no longer trusted is
     /// disconnected at once.
+    /// Whether a device shows the session now (None: no such session).
+    pub fn watched(&self, sid: &str) -> Option<bool> { self.inner.sess.lock().unwrap().get(sid).map(|s| !s.sinks.is_empty()) }
     pub fn reload(&self) { apply_cfg(&self.inner, HostCfg::load_in(&self.inner.dir)); }
     /// Who is connected and since when, for `tern-server status`: (name, ID).
     pub fn connected(&self) -> Vec<(String, String)> { self.guests() }
@@ -232,7 +255,7 @@ impl Host {
         for (_, (_, gid, conn)) in self.inner.guests.lock().unwrap().iter() { if gid == id { conn.close(1u32.into(), b"removed"); } }
     }
     /// A guest's Claude is in a turn here (an update waits for it).
-    pub fn busy(&self) -> bool { self.inner.sess.lock().unwrap().values().any(|s| s.busy && !s.done) }
+    pub fn busy(&self) -> bool { self.inner.sess.lock().unwrap().iter().any(|(k, s)| !s.done && (s.busy || k.starts_with("srv/"))) }
     /// Disconnect everyone (access turned off, or a new ID).
     pub fn disconnect_all(&self) { for (_, (_, _, conn)) in self.inner.guests.lock().unwrap().iter() { conn.close(2u32.into(), b"off"); } }
 }
@@ -429,6 +452,8 @@ async fn handle(inner: &Arc<Inner>, guest: &str, no: u64, tx: &mpsc::UnboundedSe
             json!(true)
         }
         Op::Call { f, args } if f == "sessions" => sessions_of(inner, args["root"].as_str().unwrap_or("")),
+        Op::Call { f, args } if f == "srv_tabs" => { forget_ended(inner); let m = inner.sess.lock().unwrap(); json!(tabs_of(inner, args["root"].as_str().unwrap_or("")).into_iter().filter_map(|t| { let s = m.get(&srv_key(&t.tid))?; let mut j = serde_json::to_value(&t).unwrap_or_default(); j["state"] = srv_tab_state(s).into(); Some(j) }).collect::<Vec<_>>()) }
+        Op::Call { f, args } if f == "srv_tab_close" => { let tid = args["tid"].as_str().unwrap_or("").to_string(); inner.tabs.lock().unwrap().retain(|t| t.tid != tid); if let Some(mut s) = inner.sess.lock().unwrap().remove(&srv_key(&tid)) { if !s.done { end_terminal(&mut s); } } json!(true) }
         Op::Call { f, args } if f == "sess_note" => {
             let sid = args["sid"].as_str().unwrap_or("").to_string();
             let txt = |k: &str| args[k].as_str().map(|t| t.chars().filter(|c| !c.is_control()).take(200).collect::<String>());
@@ -453,6 +478,17 @@ async fn handle(inner: &Arc<Inner>, guest: &str, no: u64, tx: &mpsc::UnboundedSe
         Op::Call { f, args } => { let g = guest.to_string(); let _ = g; blocking(move || call(&f, &args)).await? }
         Op::PtyOpen { tid, cwd, cmd, rows, cols, task_env, java_home, android_home } => {
             forget_ended(inner);
+            // a tab this machine opened itself: shown with all its output so far (running or ended)
+            if let Some(plain) = tid.strip_prefix("pty:").filter(|t| t.starts_with("srv-")) {
+                let mut m = inner.sess.lock().unwrap();
+                let s = m.get_mut(&srv_key(plain)).ok_or("This terminal tab is gone from the other machine")?;
+                // its end comes last (a program it left behind may have written after the shell ended)
+                let last = s.log.back().map(|x| x.0).unwrap_or(0);
+                for (seq, ev) in s.log.iter().filter(|(_, e)| !matches!(e, SessEv::Exited(_))) { let _ = tx.send(Msg::Ev { sid: tid.clone(), seq: *seq, ev: ev.clone() }); }
+                if let Some((_, e)) = s.log.iter().find(|(_, e)| matches!(e, SessEv::Exited(_))) { let _ = tx.send(Msg::Ev { sid: tid.clone(), seq: last + 1, ev: e.clone() }); }
+                if !s.done { add_sink(s, no, tx); }
+                return Ok(json!("attached"))
+            }
             let key = format!("{guest}/{tid}");
             let running = inner.sess.lock().unwrap().get(&key).is_some_and(|s| !s.done);
             if running { if let Some(s) = inner.sess.lock().unwrap().get_mut(&key) { add_sink(s, no, tx); } return Ok(json!("attached")) }
@@ -469,24 +505,26 @@ async fn handle(inner: &Arc<Inner>, guest: &str, no: u64, tx: &mpsc::UnboundedSe
         Op::PtyIn { tid, data } => {
             use base64::Engine;
             let b = base64::engine::general_purpose::STANDARD.decode(data).map_err(|e| e.to_string())?;
-            let key = format!("{guest}/{tid}");
+            let key = skey(inner, guest, &tid);
             let mut m = inner.sess.lock().unwrap();
             let s = m.get_mut(&key).filter(|s| !s.done).ok_or("not-running")?;
             s.stdin.as_ref().ok_or("not-running")?.send(b).map_err(|_| "not-running".to_string())?;
             json!(true)
         }
         Op::PtyResize { tid, rows, cols } => {
-            let key = format!("{guest}/{tid}");
+            let key = skey(inner, guest, &tid);
             if let Some(p) = inner.sess.lock().unwrap().get(&key).and_then(|s| s.pty.as_ref()) { let _ = p.resize(portable_pty::PtySize { rows, cols, pixel_width: 0, pixel_height: 0 }); }
             json!(true)
         }
         Op::Stop { sid } => {
             let key = skey(inner, guest, &sid);
+            // a tab this machine opened, closed on a device: gone for every device
+            if let Some(t) = key.strip_prefix("srv/") { inner.tabs.lock().unwrap().retain(|x| x.tid != t); }
             if let Some(mut s) = inner.sess.lock().unwrap().remove(&key) { s.stdin.take();
                 // every device showing it hears that it ended (it starts again, resuming, at the next message)
                 // (not to the device that asked: it knows, and may be starting it again already)
                 if !s.done { let seq = s.next + 1; fan_out(&mut s, &sid, seq, &SessEv::Exited(-1), Some(no)); }
-                if !s.done { unsafe { libc::kill(s.pid as i32, libc::SIGTERM); } } }
+                if !s.done { if s.pty.is_some() { end_terminal(&mut s); } else { unsafe { libc::kill(s.pid as i32, libc::SIGTERM); } } } }
             json!(true)
         }
         Op::Attach { sid, after, epoch } => {
@@ -542,6 +580,12 @@ pub async fn ask_guest(sid: &str, tool: &str, args: &serde_json::Value, secs: u6
     let (tx, rx) = oneshot::channel();
     ASKS.lock().unwrap().get_or_insert_with(HashMap::new).insert(n, tx);
     let line = serde_json::json!({"type": "tern_ask", "n": n, "tool": tool, "args": args}).to_string();
+    // no device shows the session (the laptop is closed, Tern is quit): this machine answers what it can itself
+    if let Some(inner) = inner.upgrade() {
+        let (watched, cwd) = { let m = inner.sess.lock().unwrap(); m.get(sid).map(|s| (!s.sinks.is_empty(), s.cwd.clone())).unwrap_or((false, String::new())) };
+        if !watched { ASKS.lock().unwrap().as_mut().map(|a| a.remove(&n)); return no_window(&inner, &cwd, tool, args).await }
+    }
+    let mut asked: Option<u64> = None;
     match inner.upgrade() {
         // one window acts on it (the device that wrote into the session last, else the newest): a command runs once
         Some(inner) => {
@@ -553,20 +597,195 @@ pub async fn ask_guest(sid: &str, tool: &str, args: &serde_json::Value, secs: u6
             s.next += 1; let seq = s.next;
             // that window, else (its connection is gone) the next one, newest first
             let mut order: Vec<u64> = vec![to]; order.extend(s.sinks.iter().rev().map(|x| x.0).filter(|x| *x != to));
-            let sent = order.iter().any(|o| s.sinks.iter().find(|(x, _)| x == o).is_some_and(|(_, t)| t.send(Msg::Ev { sid: sid.to_string(), seq, ev: SessEv::Line(line.clone()) }).is_ok()));
-            if !sent { ASKS.lock().unwrap().as_mut().map(|a| a.remove(&n)); return Err("No Tern window shows this session now (the user's laptop is closed or Tern is quit).".into()) }
+            let sent = order.iter().find(|o| s.sinks.iter().find(|(x, _)| x == *o).is_some_and(|(_, t)| t.send(Msg::Ev { sid: sid.to_string(), seq, ev: SessEv::Line(line.clone()) }).is_ok())).copied();
+            asked = sent;
+            if sent.is_none() { ASKS.lock().unwrap().as_mut().map(|a| a.remove(&n)); return Err("No Tern window shows this session now (the user's laptop is closed or Tern is quit).".into()) }
         }
         None => sink(SessEv::Line(line)),
     }
-    match tokio::time::timeout(std::time::Duration::from_secs(secs), rx).await {
-        Ok(Ok(r)) => r,
-        _ => { ASKS.lock().unwrap().as_mut().map(|m| m.remove(&n)); Err("No Tern window showing this session answered (is one open and connected?)".into()) }
+    // the window asked goes away before it answers (the lid closed): with no other window, this machine does it
+    let gone = { let (inner, sid) = (inner.clone(), sid.to_string()); async move {
+        let Some(to) = asked else { return std::future::pending::<()>().await };
+        loop { tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            let Some(i) = inner.upgrade() else { return std::future::pending::<()>().await };
+            if !i.sess.lock().unwrap().get(&sid).is_some_and(|s| s.sinks.iter().any(|(x, _)| *x == to)) { return } }
+    } };
+    tokio::select! {
+        r = tokio::time::timeout(std::time::Duration::from_secs(secs), rx) => match r {
+            Ok(Ok(r)) => r,
+            _ => { ASKS.lock().unwrap().as_mut().map(|m| m.remove(&n)); Err("No Tern window showing this session answered (is one open and connected?)".into()) }
+        },
+        _ = gone => {
+            ASKS.lock().unwrap().as_mut().map(|m| m.remove(&n));
+            match inner.upgrade() {
+                Some(i) => { let (watched, cwd) = { let m = i.sess.lock().unwrap(); m.get(sid).map(|s| (!s.sinks.is_empty(), s.cwd.clone())).unwrap_or((false, String::new())) };
+                    // the window may have started it already (a command, a move): only what changes nothing is done again
+                    let safe = ["tern_help", "tern_tasks", "tern_terminal", "tern_sessions"].contains(&tool);
+                    if watched { Err("The Tern window that was asked went away; ask again".into()) }
+                    else if !safe { Err(format!("The Tern window that was doing {tool} went away (the laptop closed) before it answered: it may have started it (in that window's own terminal tab, which keeps running on this machine; Bash `ps` shows it). Ask again only if nothing ran.")) }
+                    else { no_window(&i, &cwd, tool, args).await } }
+                None => Err("The Tern window that was asked went away".into()),
+            }
+        }
     }
 }
 fn tool_reply(a: &serde_json::Value) {
     let n = a["n"].as_u64().unwrap_or(0);
     let r = match a["err"].as_str() { Some(e) => Err(e.to_string()), None => Ok(a["ok"].as_str().unwrap_or("").to_string()) };
     if let Some(tx) = ASKS.lock().unwrap().as_mut().and_then(|m| m.remove(&n)) { let _ = tx.send(r); }
+}
+
+// ---------------------------------------------------------------- work with no window (0.6.4)
+/// A terminal tab this machine opened itself; devices show it when they come (tern_terminal, the Terminal panel).
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct SrvTab { pub tid: String, pub title: String, pub cmd: String, pub root: String, pub started: u64 }
+const SRV_TABS_MAX: usize = 30;
+fn srv_key(tid: &str) -> String { format!("srv/{tid}") }
+/// Its state and last lines, as tern_terminal and tern_run give them.
+fn srv_tab_state(s: &HostSess) -> String {
+    let code = s.log.iter().rev().find_map(|(_, e)| if let SessEv::Exited(c) = e { Some(*c) } else { None });
+    match (s.done, code) { (false, _) => "running".to_string(), (true, Some(0)) => "finished (exit 0)".into(), (true, Some(c)) => format!("failed (exit {c})"), (true, None) => "ended".into() }
+}
+fn srv_tab_text(inner: &Inner, t: &SrvTab, lines: usize) -> String {
+    use base64::Engine;
+    let m = inner.sess.lock().unwrap();
+    let Some(s) = m.get(&srv_key(&t.tid)) else { return format!("tab {} · {} · gone", t.tid, t.title) };
+    let state = srv_tab_state(s);
+    if lines == 0 { return format!("tab {} · {} · {state}", t.tid, t.title) }
+    let mut p = vt100::Parser::new(50, 160, 5000);
+    for (_, e) in &s.log { if let SessEv::Bytes(b) = e { if let Ok(d) = base64::engine::general_purpose::STANDARD.decode(b) { p.process(&d); } } }
+    let tail = crate::core::termtext::tail(&mut p, lines);
+    format!("tab {} · {} · {state}\n{}", t.tid, t.title, if tail.trim().is_empty() { "(no output yet)".into() } else { tail })
+}
+/// Open a terminal tab here that runs `cmd` in `root` (with the JDK and SDK found here, like a build task).
+fn srv_run(inner: &Arc<Inner>, root: &str, title: &str, cmd: &str) -> Result<SrvTab, String> {
+    // counted and started as one step (many runs at once never pass the limit together)
+    static ONE: Mutex<()> = Mutex::new(());
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    { let m = inner.sess.lock().unwrap(); let running = inner.tabs.lock().unwrap().iter().filter(|t| m.get(&srv_key(&t.tid)).is_some_and(|s| !s.done)).count();
+      if running >= SRV_TABS_MAX { return Err(format!("{running} terminal tabs run on this machine already: stop one first (tern_run with stop and its tab id; tern_terminal lists them)")) } }
+    let tid = format!("srv-{}", crate::core::store::uid());
+    // a channel nobody reads: the tab's output is kept for the devices that come later
+    let (tx, _) = mpsc::unbounded_channel::<Msg>();
+    // its output goes out as a device's terminal ("pty:…"), so a device that opens the tab gets it as its own
+    spawn_pty(inner, &srv_key(&tid), &format!("pty:{tid}"), root, Some(cmd), 50, 160, Some(("", "")), 0, &tx)?;
+    let t = SrvTab { tid, title: title.chars().take(60).collect(), cmd: cmd.to_string(), root: root.to_string(), started: now_ms() };
+    // (locks always in this order: the sessions, then the tabs)
+    let mut m = inner.sess.lock().unwrap();
+    let mut tabs = inner.tabs.lock().unwrap();
+    tabs.push(t.clone());
+    // the oldest finished tabs go first
+    while tabs.len() > SRV_TABS_MAX {
+        let Some(i) = tabs.iter().position(|x| m.get(&srv_key(&x.tid)).is_none_or(|s| s.done)) else { break };
+        let gone = tabs.remove(i); m.remove(&srv_key(&gone.tid));
+    }
+    Ok(t)
+}
+fn tabs_of(inner: &Inner, root: &str) -> Vec<SrvTab> {
+    let r = root.trim_end_matches('/');
+    inner.tabs.lock().unwrap().iter().filter(|t| t.root == r || t.root.starts_with(&format!("{r}/")) || r.starts_with(&format!("{}/", t.root))).cloned().collect()
+}
+/// Tern's tools of a session no device shows: what needs no window is done here, the rest says so at once.
+async fn no_window(inner: &Arc<Inner>, cwd: &str, tool: &str, a: &serde_json::Value) -> Result<String, String> {
+    // the folder Claude runs in (its project, or its worktree)
+    if cwd.is_empty() { return Err("This session ended on this machine".into()) }
+    let root = cwd.to_string();
+    match tool {
+        "tern_help" => Ok(crate::core::manual::help(a["topic"].as_str().unwrap_or(""), a["search"].as_str().unwrap_or(""), &crate::core::keymap::load().0)),
+        "tern_tasks" => { let r = cwd.to_string(); blocking(move || { let (info, tc) = (crate::core::files::run::project_info_impl(&r), crate::core::files::run::toolchain_impl(&r, "", "")); Ok(crate::core::tasks::tasks_text(&crate::core::tasks::all_tasks(&info, crate::core::tasks::low_ram_for("auto", tc.mem_gb), None, crate::core::tasks::detect_tasks(&r)), &tc)) }).await }
+        "tern_terminal" => {
+            let lines = a["lines"].as_u64().unwrap_or(200).clamp(1, 2000) as usize;
+            let tabs = tabs_of(inner, &root);
+            match a["tab"].as_str().filter(|s| !s.is_empty()) {
+                Some(id) => tabs.iter().find(|t| t.tid == id).map(|t| srv_tab_text(inner, t, lines)).ok_or(format!("No terminal tab {id} on this machine (with no Tern window open, only the tabs it opened for you are here): tern_terminal without a tab lists them")),
+                None => Ok(if tabs.is_empty() { "No terminal tabs opened on this machine while no Tern window is open (the user's own tabs show when their Tern is open)".into() } else { tabs.iter().map(|t| srv_tab_text(inner, t, 0) + &format!(" · {}", t.cmd.chars().take(200).collect::<String>())).collect::<Vec<_>>().join("\n") }),
+            }
+        }
+        "tern_run" => {
+            if let Some(id) = a["stop"].as_str().filter(|s| !s.is_empty()) {
+                { let mut m = inner.sess.lock().unwrap(); let s = m.get_mut(&srv_key(id)).filter(|s| !s.done).ok_or(format!("No running terminal tab {id}"))?; end_terminal(s); }
+                for _ in 0..50 { if inner.sess.lock().unwrap().get(&srv_key(id)).is_none_or(|s| s.done) { return Ok(format!("Stopped {id}")) } tokio::time::sleep(std::time::Duration::from_millis(100)).await; }
+                return Err(format!("{id} did not end yet (it was told to stop; tern_terminal shows when it has)"))
+            }
+            let (title, cmd) = if let Some(task) = a["task"].as_str().filter(|s| !s.is_empty()) {
+                let (r, task) = (cwd.to_string(), task.to_string());
+                blocking(move || {
+                    let (info, tc) = (crate::core::files::run::project_info_impl(&r), crate::core::files::run::toolchain_impl(&r, "", ""));
+                    let all = crate::core::tasks::all_tasks(&info, crate::core::tasks::low_ram_for("auto", tc.mem_gb), None, crate::core::tasks::detect_tasks(&r));
+                    let t = all.into_iter().find(|t| t.id == task).ok_or(format!("No task {task}: tern_tasks lists them"))?;
+                    let miss = crate::core::tasks::missing_tools(&t, Some(&tc));
+                    if !miss.is_empty() { return Err(format!("{} needs {} first", t.title, miss.iter().map(|m| format!("{} ({})", m.0, m.1)).collect::<Vec<_>>().join(", "))) }
+                    Ok((t.title.clone(), crate::core::tasks::task_command(&t)))
+                }).await?
+            } else if let Some(c) = a["command"].as_str().filter(|s| !s.trim().is_empty()) {
+                (a["title"].as_str().filter(|s| !s.is_empty()).map(str::to_string).unwrap_or_else(|| c.chars().take(40).collect()), c.to_string())
+            } else { return Err("Give a task id (tern_tasks) or a command".into()) };
+            let t = srv_run(inner, cwd, &title, &cmd)?;
+            let wait = a["wait_seconds"].as_u64().unwrap_or(120).min(600);
+            let start = std::time::Instant::now();
+            loop {
+                tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+                let done = inner.sess.lock().unwrap().get(&srv_key(&t.tid)).is_none_or(|s| s.done);
+                if done || start.elapsed().as_secs() >= wait { return Ok(srv_tab_text(inner, &t, 150)) }
+            }
+        }
+        "tern_files" => { let (r, a) = (root.clone(), a.clone()); blocking(move || files_here(&r, &a)).await }
+        "tern_sessions" => {
+            let v = sessions_of(inner, &root);
+            let list: Vec<String> = v.as_array().into_iter().flatten().map(|e| format!("{} · {} · {}{} · {}{}", e["sid"].as_str().unwrap_or(""), if e["title"].as_str().unwrap_or("").is_empty() { "(no name yet)" } else { e["title"].as_str().unwrap_or("") },
+                if e["waiting"] == true { "waiting for the user" } else if e["busy"] == true { "working" } else if e["running"] == true { "free" } else { "not running (starts at its next message)" },
+                e["model"].as_str().filter(|m| !m.is_empty()).map(|m| format!(" · {m}")).unwrap_or_default(), e["cwd"].as_str().unwrap_or(""),
+                e["role"].as_str().filter(|r| !r.is_empty()).map(|r| format!(" · {r}")).unwrap_or_default())).collect();
+            Ok(if list.is_empty() { "No sessions of this project on this machine".into() } else { format!("Sessions of this project on this machine (no Tern window is open, so tasks and the Inbox are not here yet):\n{}", list.join("\n")) })
+        }
+        _ => Err(format!("No Tern window shows this session now (the user's laptop is closed or Tern is quit), and {tool} needs one. Carry on without it (tern_run, tern_terminal, tern_tasks, tern_files, tern_sessions and tern_help work here), or leave it for when the user is back.")),
+    }
+}
+/// A path with "." and ".." taken out (without asking the disk).
+fn lexical(p: &str) -> String {
+    let mut out: Vec<&str> = vec![];
+    for c in p.split('/') { match c { "" | "." => {} ".." => { out.pop(); } x => out.push(x) } }
+    format!("/{}", out.join("/"))
+}
+/// tern_files on this machine (no window to update): move, rename, or trash (the freedesktop or macOS Trash).
+fn files_here(root: &str, a: &serde_json::Value) -> Result<String, String> {
+    let abs = |p: &str| if p.starts_with('/') { p.to_string() } else { format!("{}/{}", root.trim_end_matches('/'), p.trim_start_matches("./")) };
+    let paths: Vec<String> = a["paths"].as_array().map(|v| v.iter().filter_map(|x| x.as_str()).map(abs).collect()).unwrap_or_default();
+    if paths.is_empty() { return Err("Give paths".into()) }
+    // ".." is refused outright: through a link it could lead anywhere (the check and the move must mean one place)
+    let dotdot = |p: &str| p.split('/').any(|c| c == "..");
+    if paths.iter().any(|p| dotdot(p)) || a["to"].as_str().is_some_and(dotdot) { return Err("Give paths without \"..\" (relative to the project, or absolute inside it)".into()) }
+    let base = root.trim_end_matches('/');
+    if base.is_empty() { return Err("No project folder".into()) }
+    // the real place: links inside the project that lead out of it do not count as inside
+    let real_base = std::fs::canonicalize(base).map(|p| p.to_string_lossy().to_string()).unwrap_or(base.to_string());
+    let real = |p: &str| { let n = lexical(p); let mut cur = std::path::PathBuf::from(&n); let mut rest: Vec<std::ffi::OsString> = vec![];
+        loop { if let Ok(r) = std::fs::canonicalize(&cur) { let mut r = r; for x in rest.iter().rev() { r.push(x); } return r.to_string_lossy().to_string() }
+            match (cur.file_name().map(|x| x.to_os_string()), cur.parent().map(|x| x.to_path_buf())) { (Some(f), Some(par)) => { rest.push(f); cur = par; } _ => return n } } };
+    let inside = |p: &str| { let n = lexical(p); let r = real(p); (n == base || n.starts_with(&format!("{base}/"))) && (r == real_base || r.starts_with(&format!("{real_base}/"))) };
+    if let Some(out) = paths.iter().find(|p| !inside(p)) { return Err(format!("{out} is not in this project")) }
+    let parent = |p: &str| p.rsplit_once('/').map(|x| x.0.to_string()).unwrap_or_default();
+    match a["op"].as_str().unwrap_or("") {
+        "trash" => {
+            if paths.iter().any(|p| lexical(p) == base || real(p) == real_base) { return Err("Not the project folder itself".into()) }
+            let done: Vec<(String, String)> = serde_json::from_value(crate::core::xfer::op(&paths[0], serde_json::json!({"op": "trash", "paths": paths}))?).map_err(|e| e.to_string())?;
+            Ok(format!("Moved {} item(s) to the Trash (the user can put them back)", done.len()))
+        }
+        "rename" | "move" => {
+            let to = a["to"].as_str().filter(|s| !s.is_empty()).ok_or("Give `to`")?;
+            let pairs: Vec<(String, String)> = if a["op"] == "rename" {
+                if paths.len() != 1 { return Err("rename: one path".into()) }
+                vec![(paths[0].clone(), if to.contains('/') { abs(to) } else { format!("{}/{to}", parent(&paths[0])) })]
+            } else { let d = abs(to); paths.iter().map(|p| (p.clone(), format!("{d}/{}", crate::core::xfer::base(p)))).collect() };
+            if let Some(out) = pairs.iter().find(|x| !inside(&x.1)) { return Err(format!("{} is not in this project", out.1)) }
+            for (f, t) in &pairs {
+                if a["op"] == "move" { let _ = crate::core::xfer::op(t, serde_json::json!({"op": "new_dir", "path": parent(t)})); }
+                crate::core::xfer::op(f, serde_json::json!({"op": "rename", "from": f, "to": t}))?;
+            }
+            Ok(format!("Done: {}", pairs.iter().map(|(f, t)| format!("{f} → {t}")).collect::<Vec<_>>().join(", ")))
+        }
+        o => Err(format!("op must be move, rename or trash (not {o})")),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -580,24 +799,34 @@ fn spawn_claude(inner: &Arc<Inner>, key: &str, sid: &str, args: &[String], cwd: 
         .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| format!("Could not start claude on the other Mac: {e}"))?;
     let pid = child.id();
     let (stdout, stderr) = (child.stdout.take().unwrap(), child.stderr.take().unwrap());
-    inner.sess.lock().unwrap().insert(key.to_string(), HostSess { busy: false, pid, stdin: child.stdin.take().map(|s| input(Box::new(s))), pty: None, log: VecDeque::new(), next: 0, sinks: vec![(no, tx.clone())], done: false, rev: base_rev, mark: 0, waiting: vec![], last_writer: None, epoch: new_epoch(), bytes: 0, small_log: false, ended: None });
+    inner.sess.lock().unwrap().insert(key.to_string(), HostSess { cwd: String::new(), busy: false, pid, stdin: child.stdin.take().map(|s| input(Box::new(s))), pty: None, log: VecDeque::new(), next: 0, sinks: vec![(no, tx.clone())], done: false, rev: base_rev, mark: 0, waiting: vec![], last_writer: None, epoch: new_epoch(), bytes: 0, small_log: false, ended: None });
+    if let Some(s) = inner.sess.lock().unwrap().get_mut(key) { s.cwd = cwd.to_string(); }
     let push = { let inner = inner.clone(); let (key, sid) = (key.to_string(), sid.to_string()); move |ev: SessEv| {
         let mut m = inner.sess.lock().unwrap();
         let Some(s) = m.get_mut(&key).filter(|s| s.pid == pid) else { return };
         s.next += 1; let seq = s.next;
         if matches!(ev, SessEv::Exited(_)) { s.done = true; s.stdin = None; s.busy = false; s.waiting.clear(); }
         let mut note: Option<(u64, String, bool)> = None;
+        let mut answered_here = false;
         if let SessEv::Line(l) = &ev {
             let ours = !l.starts_with("{\"type\":\"tern");
             if ours && l.contains("\"type\":\"result\"") { s.busy = false; }
             if ours && super::proto::turn_line(l) { s.rev += 1; s.mark = seq; note = Some((s.rev, String::new(), l.contains("\"type\":\"result\""))); }
             if ours && l.contains("\"subtype\":\"init\"") { if let Some(id) = serde_json::from_str::<serde_json::Value>(l).ok().and_then(|j| j["session_id"].as_str().map(String::from)) { note = Some((s.rev, id, true)); } }
             // a question Claude waits on: shown to a device that joins later, until someone answers
-            if ours && l.contains("\"control_request\"") { if let Ok(j) = serde_json::from_str::<serde_json::Value>(l) { if j["type"] == "control_request" && j["request"]["subtype"] == "can_use_tool" { s.waiting.push((j["request_id"].as_str().unwrap_or("").to_string(), seq)); } } }
+            if ours && l.contains("\"control_request\"") { if let Ok(j) = serde_json::from_str::<serde_json::Value>(l) { if j["type"] == "control_request" && j["request"]["subtype"] == "can_use_tool" {
+                // a database or Docker action the user set to Auto is answered here, once, by the machine's rules
+                // (devices showing the session leave it: "auto_answers")
+                let auto = crate::core::db::mcp::auto_answer(&s.cwd, &j);
+                match (auto, s.stdin.as_ref()) {
+                    (Some(a), Some(w)) => { let mut b = a.clone().into_bytes(); b.push(b'\n'); let _ = w.send(b); answered_here = true; }
+                    _ => s.waiting.push((j["request_id"].as_str().unwrap_or("").to_string(), seq)),
+                }
+            } } }
             if ours && l.contains("\"control_cancel_request\"") { if let Ok(j) = serde_json::from_str::<serde_json::Value>(l) { let rid = j["request_id"].as_str().unwrap_or(""); s.waiting.retain(|(r, _)| r != rid); } }
         }
-        fan_out(s, &sid, seq, &ev, None);
-        keep(s, seq, ev);
+        // a question answered here by an Auto rule is not shown to the devices (nobody needs to answer it)
+        if !answered_here { fan_out(s, &sid, seq, &ev, None); keep(s, seq, ev); }
         drop(m);
         // the list on disk: what happened (written at the end of a turn and when Claude names its session)
         if let Some((rev, id, _)) = note { if key == sid && !sid.contains('~') { let now = now_ms(); reg_touch(&inner, &sid, |e| { e.rev = rev; e.last = now; if !id.is_empty() { e.claude_id = id; } }); } }
@@ -634,7 +863,8 @@ fn spawn_pty(inner: &Arc<Inner>, key: &str, tid: &str, cwd: &str, cmd: Option<&s
     let pid = child.process_id().unwrap_or(0);
     let mut reader = pair.master.try_clone_reader().map_err(|e| e.to_string())?;
     let writer = pair.master.take_writer().map_err(|e| e.to_string())?;
-    inner.sess.lock().unwrap().insert(key.to_string(), HostSess { busy: false, pid, stdin: Some(input(writer)), pty: Some(pair.master), log: VecDeque::new(), next: 0, sinks: vec![(no, tx.clone())], done: false, rev: 0, mark: 0, waiting: vec![], last_writer: None, epoch: new_epoch(), bytes: 0, small_log: false, ended: None });
+    inner.sess.lock().unwrap().insert(key.to_string(), HostSess { cwd: String::new(), busy: false, pid, stdin: Some(input(writer)), pty: Some(pair.master), log: VecDeque::new(), next: 0, sinks: vec![(no, tx.clone())], done: false, rev: 0, mark: 0, waiting: vec![], last_writer: None, epoch: new_epoch(), bytes: 0, small_log: false, ended: None });
+    if let Some(s) = inner.sess.lock().unwrap().get_mut(key) { s.cwd = cwd.to_string(); }
     let (inner2, key2, tid2) = (inner.clone(), key.to_string(), tid.to_string());
     let push = move |ev: SessEv| {
         let mut m = inner2.sess.lock().unwrap();
@@ -644,11 +874,17 @@ fn spawn_pty(inner: &Arc<Inner>, key: &str, tid: &str, cwd: &str, cmd: Option<&s
         fan_out(s, &tid2, seq, &ev, None);
         keep(s, seq, ev);
     };
+    // the tab ends when its shell ends (a program it left in the background keeps the terminal open, as in
+    // Terminal.app, but the tab is finished); what the shell wrote last is read first
+    let push = Arc::new(push); let p2 = push.clone();
     std::thread::spawn(move || {
         use base64::Engine;
         let mut buf = [0u8; 16384];
-        while let Ok(n) = reader.read(&mut buf) { if n == 0 { break } push(SessEv::Bytes(base64::engine::general_purpose::STANDARD.encode(&buf[..n]))); }
+        while let Ok(n) = reader.read(&mut buf) { if n == 0 { break } p2(SessEv::Bytes(base64::engine::general_purpose::STANDARD.encode(&buf[..n]))); }
+    });
+    std::thread::spawn(move || {
         let code = child.wait().ok().map(|s| s.exit_code() as i32).unwrap_or(-1);
+        std::thread::sleep(std::time::Duration::from_millis(300));
         push(SessEv::Exited(code));
     });
     Ok(())
@@ -684,6 +920,24 @@ pub fn call(f: &str, a: &serde_json::Value) -> Result<serde_json::Value, String>
         "rewind" => json!(files::rewind(&s("root"), &s("id"), a["keep"].as_u64().unwrap_or(0) as usize)?),
         "slash" => json!(files::slash(&s("root"))),
         "shell" => json!(files::shell_exec(&s("cwd"), &s("cmd"))?),
+        // a settings or memory file (Claude's, on this machine): none is no error; at most 4 MB
+        "text_get" => { let p = s("path"); let l = file_lock(&p); let _one = l.lock().unwrap_or_else(|e| e.into_inner());
+            match std::fs::metadata(&p) { Ok(m) if m.len() > 4 << 20 => return Err("The file is too large to show here".into()), Ok(_) => json!(std::fs::read_to_string(&p).map_err(|e| e.to_string())?), Err(e) if e.kind() == std::io::ErrorKind::NotFound => serde_json::Value::Null, Err(e) => return Err(e.to_string()) } }
+        // a JSON settings file changed by a merge patch, on the file as it is now
+        "json_patch" => { let p = s("path"); let patch: serde_json::Value = serde_json::from_str(&s("patch")).map_err(|e| e.to_string())?;
+            let l = file_lock(&p); let _one = l.lock().unwrap_or_else(|e| e.into_inner());
+            // a file that cannot be read is not written over (only one that is not there yet)
+            let cur = match std::fs::read_to_string(&p) { Ok(t) => t, Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(), Err(e) => return Err(format!("Could not read it there: {e}")) };
+            let mut v: serde_json::Value = if cur.trim().is_empty() { json!({}) } else { serde_json::from_str(&cur).map_err(|_| "The file there is not valid JSON: fix it first (Raw JSON)".to_string())? };
+            super::merge_patch(&mut v, &patch);
+            if let Some(d) = std::path::Path::new(&p).parent() { std::fs::create_dir_all(d).map_err(|e| e.to_string())?; }
+            crate::core::fsx::write_file(&p, &(serde_json::to_string_pretty(&v).unwrap_or_default() + "\n"))?; json!(true) }
+        "text_put" => { let p = s("path"); let t = s("text"); if t.len() > 4 << 20 { return Err("Too large".into()) }
+            let l = file_lock(&p); let _one = l.lock().unwrap_or_else(|e| e.into_inner());
+            // changed here since the device read it (another device, Claude, a terminal): not overwritten
+            if let Some(b) = a["base"].as_str() { let now = std::fs::read_to_string(&p).ok(); let h = now.as_deref().map(super::proto::text_hash).unwrap_or("none".into()); if h != b { return Err("changed on the other machine since it was read".into()) } }
+            if let Some(d) = std::path::Path::new(&p).parent() { std::fs::create_dir_all(d).map_err(|e| e.to_string())?; }
+            crate::core::fsx::write_file(&p, &t)?; json!(true) }
         "files" => json!(files::search_files(&s("root"), a["limit"].as_u64().unwrap_or(200_000) as usize)),
         "index" => {
             let (root, inc) = (s("root"), b("include"));
@@ -724,7 +978,7 @@ fn spawn_proc(inner: &Arc<Inner>, key: &str, tid: &str, bin: &str, args: &[Strin
     let mut child = Command::new(bin).args(args).current_dir(cwd).env("PATH", crate::backend::extras::full_path()).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|e| e.to_string())?;
     let pid = child.id();
     let mut out = child.stdout.take().ok_or("no output")?;
-    inner.sess.lock().unwrap().insert(key.to_string(), HostSess { busy: false, pid, stdin: child.stdin.take().map(|s| input(Box::new(s))), pty: None, log: VecDeque::new(), next: 0, sinks: vec![(no, tx.clone())], done: false, rev: 0, mark: 0, waiting: vec![], last_writer: None, epoch: new_epoch(), bytes: 0, small_log: false, ended: None });
+    inner.sess.lock().unwrap().insert(key.to_string(), HostSess { cwd: String::new(), busy: false, pid, stdin: child.stdin.take().map(|s| input(Box::new(s))), pty: None, log: VecDeque::new(), next: 0, sinks: vec![(no, tx.clone())], done: false, rev: 0, mark: 0, waiting: vec![], last_writer: None, epoch: new_epoch(), bytes: 0, small_log: false, ended: None });
     let (inner2, key2, tid2) = (inner.clone(), key.to_string(), tid.to_string());
     let push = move |ev: SessEv| {
         let mut m = inner2.sess.lock().unwrap();
@@ -762,7 +1016,7 @@ async fn tunnel_in(mut send: iroh::endpoint::SendStream, mut recv: iroh::endpoin
 #[cfg(test)]
 mod limits_tests {
     use super::*;
-    fn sess(small: bool) -> HostSess { HostSess { busy: false, pid: 0, stdin: None, pty: None, log: VecDeque::new(), next: 0, sinks: vec![], done: false, rev: 0, mark: 0, waiting: vec![], last_writer: None, epoch: new_epoch(), bytes: 0, small_log: small, ended: None } }
+    fn sess(small: bool) -> HostSess { HostSess { cwd: String::new(), busy: false, pid: 0, stdin: None, pty: None, log: VecDeque::new(), next: 0, sinks: vec![], done: false, rev: 0, mark: 0, waiting: vec![], last_writer: None, epoch: new_epoch(), bytes: 0, small_log: small, ended: None } }
     #[test]
     fn logs_stay_within_their_bytes_and_tools_find_this_tern() {
         // one busy terminal: 200 MB of output keeps at most 64 MB (the newest), a language server 2 MB
@@ -967,5 +1221,19 @@ mod recheck_tests {
         let asked = evs.iter().filter(|e| matches!(e, RemoteUi::Saved { err: Some(e), .. } if e == "conflict")).count();
         remote::drop_link(&home.id); let _ = remote::take_ui(); let _ = std::fs::remove_dir_all(&home.dir);
         assert!(asked == 0 && now == "typed more\n", "{asked} question(s) \"changed on the other machine\" about the user's own save; the file has {now:?}");
+    }
+}
+
+/// Review 0.6.4: what the review's tests need to reach inside a host (tests only).
+#[cfg(test)]
+pub mod review_064_kit {
+    /// A tab the machine opened that ended more than a day ago, as `forget_ended` sees it.
+    pub fn age_tab(h: &super::Host, tid: &str) {
+        if let Some(s) = h.inner.sess.lock().unwrap().get_mut(&super::srv_key(tid)) { s.ended = Some(std::time::SystemTime::now() - std::time::Duration::from_secs(25 * 3600)); }
+    }
+    /// How many tabs the machine keeps, and how many of them still run.
+    pub fn tabs(h: &super::Host) -> (usize, usize) {
+        let tabs = h.inner.tabs.lock().unwrap().clone(); let m = h.inner.sess.lock().unwrap();
+        (tabs.len(), tabs.iter().filter(|t| m.get(&super::srv_key(&t.tid)).is_some_and(|s| !s.done)).count())
     }
 }

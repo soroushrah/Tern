@@ -10,7 +10,9 @@ pub const VERSION: u32 = 1;
 pub const MAX_PRE: u32 = 16 * 1024;
 /// What this Tern's side of the link can do (sent in Hello and Welcome; a peer turns features on from it).
 /// Old Terns send none. Add a word when a new request or behaviour appears; never rename one.
-pub const CAPS: &[&str] = &["tolerant", "caps", "fs_changes", "write_base", "host_exe"];
+/// "auto_answers": the machine answers Claude's database and Docker questions set to Auto itself (devices leave them).
+/// "text_files": the machine reads and writes Claude's settings and memory files for a device (text_get / text_put).
+pub const CAPS: &[&str] = &["tolerant", "caps", "fs_changes", "write_base", "host_exe", "auto_answers", "text_files"];
 pub fn caps() -> Vec<String> { CAPS.iter().map(|c| c.to_string()).collect() }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]

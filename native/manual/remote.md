@@ -74,7 +74,39 @@ Order of checks for each incoming connection:
 ## Claude in a remote project
 
 - Claude runs on the other Mac, in the project folder there: Bash, file edits and builds act on that Mac.
-- Tern's window tools (web_*, tern_view, tern_open, tern_run, tern_terminal, tern_tasks, tern_files, tern_action, tern_help) go back over the link to one Tern window showing the session (the device that wrote into it last, else the newest), so a command runs once, so web_open, web_read, web_console, tern_view, tern_run etc. work as in a local project. Time limit 30 s (tern_run up to its wait + 30 s); if no window shows the session: "No Tern window shows this session now (the user's laptop is closed or Tern is quit)." at once; if the window does not answer in time: "No Tern window showing this session answered (is one open and connected?)".
+- Tern's window tools (web_*, tern_view, tern_open, tern_run, tern_terminal, tern_tasks, tern_files, tern_action, tern_help) go back over the link (with no window showing the session, the machine answers tern_run, tern_terminal, tern_tasks, tern_files, tern_sessions and tern_help itself: "Work with no window" below) to one Tern window showing the session (the device that wrote into it last, else the newest), so a command runs once, so web_open, web_read, web_console, tern_view, tern_run etc. work as in a local project. Time limit 30 s (tern_run up to its wait + 30 s); if no window shows the session: "No Tern window shows this session now (the user's laptop is closed or Tern is quit)." at once; if the window does not answer in time: "No Tern window showing this session answered (is one open and connected?)".
+
+## Work with no window (0.6.4)
+
+- When no Tern window shows a session on the other machine (the laptop is closed, Tern is quit, or no device has the
+  project open), Claude keeps working there and the machine answers Tern's tools itself:
+  - `tern_run` runs the command or Run task in a terminal tab of the machine and waits for it as usual (exit code and
+    last lines). The tab shows in every device's Terminal panel when it opens the project, with all its output and
+    how it ended (running ones go on live). Closing it on a device closes it for every device. The machine keeps its
+    30 latest tabs.
+  - `tern_terminal` lists and reads those tabs (the devices' own tabs are not there while no window is open).
+  - `tern_tasks` lists the project's Run tasks as found on the machine (its own JDK and SDKs).
+  - `tern_files` moves, renames and trashes files of the project there (the Trash of the machine; on Linux the
+    freedesktop Trash).
+  - `tern_help` answers from the manual.
+  - If the window Claude asked goes away before it answers (the lid closes), the machine notices (about 35 s for a
+    laptop that went to sleep; at once for one that quit) and answers tern_help, tern_tasks, tern_terminal and
+    tern_sessions itself; for the others (tern_run, tern_files…) it answers at once that the window may have started
+    them, so nothing runs twice.
+  - `tern_sessions` lists the project's sessions on the machine (working, free, waiting for the user, not running);
+    team tasks and the Inbox are not there until 0.6.5.
+  - Every other window tool (web_*, tern_view, tern_open, tern_action…) answers at once that no window shows the
+    session, instead of waiting 30 s.
+- Limits: the machine's tabs live in its memory (a restart of the server ends them); a tab shows the newest 16 MB of
+  its output; at most 30 tabs run at once. Claude still asks before commands and edits it is not allowed to make by
+  itself (Settings of the session's permission mode, or `/permissions`); with the laptop closed such a question waits
+  for a device, so for "send and close the lid" pick Auto-edit / Auto or allow the project's commands first.
+- Typing into a tab of the machine reaches it (⌃C stops what runs); closing it ends everything it started.
+- Database and Docker actions the user set to Auto are approved by the machine itself, by its rules (the connections
+  and Docker setting kept there), once, whether or not a window shows the session; no device is asked or notified. Other questions wait for a device (they show on the first one that opens the project).
+- `/config`, `/permissions`, `/hooks` and `/memory` in a project on another machine read and write that machine's
+  Claude settings (its home folder's `~/.claude/settings.json`, `~/.claude/CLAUDE.md`, and the project's files there),
+  since Claude runs there. A screen shows "Reading it from the other machine…" for a moment the first time.
 
 ## Sessions belong to the other machine (0.6.3)
 
@@ -100,8 +132,7 @@ Order of checks for each incoming connection:
   in it (errors, "Claude stopped") are not in the transcript. A message being written when a device joins shows when
   it is finished. The machine keeps a session's recent output only (so a device away for a long turn reads the
   transcript again).
-- Each device answers Claude's database and Docker questions by its own Auto rules while it shows the session, and
-  does its own end-of-turn work (checkpoints, team reports). Very long transcripts are read in part: lines with
+- Each device showing a session does its own end-of-turn work (checkpoints, team reports) until 0.6.5. Very long transcripts are read in part: lines with
   pictures or huge tool results leave those out, and only the newest 12 MB are read.
 - web_open of `http://localhost:PORT` shows the dev server of the Mac Claude runs on (pages load through it). web_screenshot takes the picture on the Mac the user sits at and copies it to the other Mac (`<project>/.tern/screenshots/<tab id>.png`), so Claude there reads it with its file tools.
 - Database and Docker tools run on the other Mac with that Mac's stored connections, servers and Claude permissions; they cannot reach this Mac's own Docker, its SSH servers, or a "Connect from: this Mac" connection.

@@ -65,3 +65,5 @@ Found per Mac, without opening the IDEs:
 ## Projects on another Mac
 
 Tasks and the toolchain are detected on the other Mac and builds run there with that Mac's JDK, SDK and Xcode; per-project JDK / SDK paths are paths on that Mac. The RAM chip and the heavy-build memory check only count tasks of this Mac.
+
+With no Tern window showing Claude's session (laptop closed, Tern quit), Claude's tern_tasks and tern_run still work: the machine lists its tasks and runs them in terminal tabs of its own, which show in the Terminal panel when a device opens the project (topic remote, "Work with no window"). A server updates itself only when no such tab runs.

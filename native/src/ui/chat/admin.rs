@@ -19,16 +19,48 @@ pub struct AdminUi { pub scope: String, pub tab: String, pub inputs: HashMap<Str
 const SCOPES: [(&str, &str); 3] = [("user", "All projects"), ("project", "This project (shared)"), ("local", "This project (just me)")];
 const EVENTS: [&str; 9] = ["PreToolUse", "PostToolUse", "UserPromptSubmit", "Stop", "SubagentStop", "SessionStart", "SessionEnd", "Notification", "PreCompact"];
 
+/// Claude's settings file of a scope. A project on another machine: that machine's files (Claude runs there).
 pub fn settings_path(scope: &str, root: &str) -> String {
-    match scope { "user" => format!("{}/.claude/settings.json", crate::backend::extras::home()), "project" => format!("{root}/.claude/settings.json"), _ => format!("{root}/.claude/settings.local.json") }
+    match scope { "user" => format!("{}/.claude/settings.json", home_for(root)), "project" => format!("{root}/.claude/settings.json"), _ => format!("{root}/.claude/settings.local.json") }
+}
+/// The home folder Claude uses for a project: this Mac's, or the other machine's (as a tern:// path).
+pub fn home_for(root: &str) -> String {
+    match crate::core::remote::split(root) {
+        Some((id, _)) => crate::core::remote::join(id, &crate::core::remote::home_of(id).unwrap_or_else(|| "/~".into())),
+        None => crate::backend::extras::home(),
+    }
+}
+/// Whether the file is there (a file of another machine: as last read).
+pub fn settings_exists(path: &str) -> bool {
+    if crate::core::remote::is_remote(path) { return matches!(crate::core::remote::text_cached(path), Some(Ok(Some(_)))) }
+    std::path::Path::new(path).exists()
 }
 /// (object, error, raw text)
 pub fn read_settings(path: &str) -> (Value, Option<String>, String) {
-    let t = std::fs::read_to_string(path).unwrap_or_default();
+    let t = if crate::core::remote::is_remote(path) {
+        if path.contains("/~/") { return (json!({}), Some("Not connected to the other machine".into()), "{}".into()) }
+        match crate::core::remote::text_cached(path) { None => return (json!({}), Some("Reading it from the other machine…".into()), "{}".into()), Some(Err(e)) => return (json!({}), Some(format!("Could not read it: {e}")), "{}".into()), Some(Ok(t)) => t.unwrap_or_default() }
+    } else { std::fs::read_to_string(path).unwrap_or_default() };
     if t.trim().is_empty() { return (json!({}), None, "{}".into()) }
     match serde_json::from_str::<Value>(&t) { Ok(v) if v.is_object() => { let raw = serde_json::to_string_pretty(&v).unwrap_or_default(); (v, None, raw) } Ok(_) => (json!({}), Some("This file is not a JSON object".into()), t), Err(e) => (json!({}), Some(format!("This file is not valid JSON: {}", e.to_string().chars().take(80).collect::<String>())), t) }
 }
+/// Raw JSON: the whole file as written (also over a file there that is not valid JSON), only if it did not change
+/// there since it was read.
+pub fn write_settings_whole(path: &str, v: &Value) -> Result<(), String> {
+    if path.contains("/~/") || crate::core::remote::text_cached(path).is_none() { return Err("Not read from the other machine yet: try again in a moment".into()) }
+    crate::core::remote::text_put_async(path, &(serde_json::to_string_pretty(v).unwrap_or_default() + "\n"));
+    Ok(())
+}
 pub fn write_settings(path: &str, v: &Value) -> Result<(), String> {
+    if crate::core::remote::is_remote(path) {
+        // only a file that was read (never write defaults over one that is still being read)
+        let Some(Ok(before)) = (if path.contains("/~/") { None } else { crate::core::remote::text_cached(path) }) else { return Err("Not read from the other machine yet: try again in a moment".into()) };
+        // a file there that is not valid JSON: written whole (a repair), still only if it did not change meanwhile
+        if before.as_deref().is_some_and(|t| !t.trim().is_empty() && serde_json::from_str::<Value>(t).is_err()) { return write_settings_whole(path, v) }
+        // only what changed goes, applied there to the file as it is then (what changed there meanwhile stays)
+        let before: Value = before.as_deref().filter(|t| !t.trim().is_empty()).and_then(|t| serde_json::from_str(t).ok()).unwrap_or(json!({}));
+        crate::core::remote::json_patch_async(path, &before, v); return Ok(())
+    }
     if let Some(d) = std::path::Path::new(path).parent() { let _ = std::fs::create_dir_all(d); }
     std::fs::write(path, serde_json::to_string_pretty(v).unwrap_or_default() + "\n").map_err(|e| e.to_string())
 }
@@ -50,7 +82,7 @@ impl Workspace {
     fn clear_input(&mut self, sid: &str, key: &str) { self.panes_ui.get_mut(sid).unwrap().admin.inputs.remove(key); }
     fn update_settings(&mut self, path: &str, f: impl FnOnce(&mut Value), cx: &mut Context<Self>) {
         let (mut v, err, _) = read_settings(path);
-        if err.is_some() { self.flash("Fix the JSON first (Raw tab)", cx); return }
+        if let Some(e) = err { self.flash(if e.starts_with("Reading") { "Still reading it from the other machine: try again in a moment" } else { "Fix the JSON first (Raw tab)" }, cx); return }
         f(&mut v);
         if let Err(e) = write_settings(path, &v) { self.flash(&e, cx); }
         cx.notify();
@@ -78,7 +110,12 @@ impl Workspace {
         let scope = self.admin(&sid).scope.clone();
         let scope_tabs = |me: &mut Workspace, cx: &mut Context<Workspace>| { let s2 = sid.clone(); segs("scope", SCOPES.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect(), &me.panes_ui[&sid].admin.scope.clone(), std::rc::Rc::new(move |w, v, _| { let a = w.admin(&s2); a.scope = v; a.inputs.clear(); }), cx) };
         let mut b: Vec<AnyElement> = vec![];
-        match sc {
+        // a file of the other machine not read yet (or not readable): nothing to edit until it is (a form made now
+        // would hold empty values and could write them over the real file)
+        let not_ready = if ["config", "permissions", "hooks"].contains(&sc) { let p = settings_path(&scope, &root); if crate::core::remote::is_remote(&p) { read_settings(&p).1.filter(|e| e.starts_with("Reading") || e.starts_with("Could not") || e.starts_with("Not connected")) } else { None } } else { None };
+        if let Some(e) = not_ready.clone() { b.push(scope_tabs(self, cx)); b.push(small(e)); self.admin(&sid).raw = None; }
+        match if not_ready.is_some() { "" } else { sc } {
+            "" => {}
             "config" => {
                 let path = settings_path(&scope, &root); let (o, err, raw) = read_settings(&path); let tab = self.admin(&sid).tab.clone();
                 b.push(scope_tabs(self, cx)); b.push(small(path.clone()));
@@ -109,7 +146,7 @@ impl Workspace {
                     let rawi = if let Some(i) = self.panes_ui[&sid].admin.raw.clone() { i } else { let r2 = raw.clone(); let i = cx.new(|cx| { let mut s = TextareaState::new(window, cx).rows(14); s.set_value(r2, window, cx); s }); self.admin(&sid).raw = Some(i.clone()); i };
                     let (p2, i2) = (path.clone(), rawi.clone());
                     b.push(div().h(px(300.)).font_family(MONO).text_size(px(13.)).child(Textarea::new(&rawi).h_full()).into_any_element());
-                    b.push(btn("rawsave", "Save", true, std::rc::Rc::new(move |w, _, cx| { let t = i2.read(cx).value().to_string(); match serde_json::from_str::<Value>(if t.trim().is_empty() { "{}" } else { &t }) { Ok(v) => { if let Err(e) = write_settings(&p2, &v) { w.flash(&e, cx); } else { w.flash("Saved", cx); } } Err(e) => w.flash(&format!("Invalid JSON: {}", e.to_string().chars().take(80).collect::<String>()), cx) } }), cx));
+                    b.push(btn("rawsave", "Save", true, std::rc::Rc::new(move |w, _, cx| { let t = i2.read(cx).value().to_string(); match serde_json::from_str::<Value>(if t.trim().is_empty() { "{}" } else { &t }) { Ok(v) => { let r = if crate::core::remote::is_remote(&p2) { write_settings_whole(&p2, &v) } else { write_settings(&p2, &v) }; if let Err(e) = r { w.flash(&e, cx); } else { w.flash("Saved", cx); } } Err(e) => w.flash(&format!("Invalid JSON: {}", e.to_string().chars().take(80).collect::<String>()), cx) } }), cx));
                 }
             }
             "permissions" => {
@@ -276,11 +313,17 @@ impl Workspace {
                 let v = sh("claude --version 2>&1 | head -1"); out.push(("Claude Code".into(), v.chars().any(|c| c.is_ascii_digit()) && v.contains('.'), if v.is_empty() { "not found".into() } else { v }, "Install: npm i -g @anthropic-ai/claude-code".into()));
                 let au = sh("claude auth status 2>&1 | head -4"); let bad = regex::Regex::new(r"(?i)not logged|not signed|error|ERR").unwrap().is_match(&au); out.push(("Signed in".into(), !bad && !au.is_empty(), au.replace('\n', " · ").chars().take(160).collect(), "Run /login".into()));
                 for (n, c) in [("git", "git --version"), ("node", "node --version"), ("ripgrep", "rg --version | head -1")] { let r = sh(&format!("{c} 2>&1")); out.push((n.into(), r.chars().any(|c| c.is_ascii_digit()) && !r.contains("not found"), r.lines().next().unwrap_or("").chars().take(80).collect(), if n == "ripgrep" { "brew install ripgrep (faster search)".into() } else { String::new() })); }
-                for (sc, l) in SCOPES { let f = settings_path(sc, &root); let exists = std::path::Path::new(&f).exists(); let (_, err, _) = read_settings(&f); out.push((format!("Settings · {l}"), err.is_none(), if !exists { "not present (fine)".into() } else if let Some(e) = err { e } else { "valid".into() }, "Fix the JSON in /config → Raw".into())); }
+                for (sc, l) in SCOPES { let f = settings_path(sc, &root); if crate::core::remote::is_remote(&f) { let _ = crate::core::remote::text_cached(&f); for _ in 0..50 { if crate::core::remote::text_cached(&f).is_some() { break } std::thread::sleep(std::time::Duration::from_millis(100)); } } let exists = settings_exists(&f); let (_, err, _) = read_settings(&f); out.push((format!("Settings · {l}"), err.is_none(), if !exists { "not present (fine)".into() } else if let Some(e) = err { e } else { "valid".into() }, "Fix the JSON in /config → Raw".into())); }
                 for m in mcp { let ok = m.status == "connected"; out.push((format!("MCP · {}", m.name), ok, m.status, if ok { String::new() } else { "Check the server command in your MCP config, then /reload-plugins".into() })); }
                 let total: f64 = sh("sysctl -n hw.memsize").parse().unwrap_or(0.0); let vm = sh("vm_stat");
                 let page = 16384.0; let grab = |k: &str| vm.lines().find(|l| l.starts_with(k)).and_then(|l| l.split(':').nth(1)).and_then(|x| x.trim().trim_end_matches('.').parse::<f64>().ok()).unwrap_or(0.0);
                 if total > 0.0 { let used = (grab("Pages active") + grab("Pages wired down") + grab("Pages occupied by compressor")) * page; let pct = used / total * 100.0; out.push(("Memory".into(), pct < 90.0, format!("{:.0}% of {:.0} GB in use", pct, total / 1e9), "Close other apps or lower “keep Claude warm”".into())); }
+                else {
+                    // Linux (a Tern Server): /proc/meminfo
+                    let mi = sh("cat /proc/meminfo"); let kb = |k: &str| mi.lines().find(|l| l.starts_with(k)).and_then(|l| l.split_whitespace().nth(1)).and_then(|x| x.parse::<f64>().ok()).unwrap_or(0.0);
+                    let (t, a) = (kb("MemTotal:"), kb("MemAvailable:"));
+                    if t > 0.0 { let pct = (t - a) / t * 100.0; out.push(("Memory".into(), pct < 90.0, format!("{:.0}% of {:.0} GB in use", pct, t * 1024.0 / 1e9), "Stop builds or dev servers you no longer need on the server".into())); }
+                }
                 out
             }).await;
             let _ = w.update(cx, |w, cx| { if let Some(u) = w.panes_ui.get_mut(&sid) { u.admin.checks = Some(out); u.admin.busy = false; } cx.notify(); });
