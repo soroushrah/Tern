@@ -1783,6 +1783,9 @@ done
             assert!(proj.join("new.txt").exists() && !proj.join("old.txt").exists(), "{f}");
             assert!(ask("tern_files", serde_json::json!({"op": "trash", "paths": ["../../etc"]})).await.is_err());
             assert!(ask("tern_help", serde_json::json!({"topic": "server"})).await.unwrap().contains("tern-server"));
+            // the project's sessions, from the machine's list
+            let ss = ask("tern_sessions", serde_json::json!({})).await.unwrap();
+            assert!(ss.contains("nw1") && ss.contains("free"), "{ss}");
             // what needs a window says so at once
             let t1 = std::time::Instant::now();
             let e = ask("web_open", serde_json::json!({"url": "http://localhost:3000"})).await.unwrap_err();

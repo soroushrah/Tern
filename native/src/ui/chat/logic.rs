@@ -878,13 +878,15 @@ impl Workspace {
         let focused = cx.windows().iter().any(|_| self.window_active);
         let mut after: Option<(bool, bool)> = None;
         // Claude's database change on a connection set to Auto: Tern answers the question itself (no card to click)
-        let db_auto = match &ev { Ev::Perm { request_id, tool, input, .. } if tool == "mcp__tern-db__db_execute" => {
+        // a session on a machine that answers Auto questions itself: left to it (one answer, by its rules)
+        let machine_answers = crate::core::remote::split(&self.cwd_for(id)).is_some_and(|(m, _)| crate::core::remote::link(m).is_ok_and(|l| l.has("auto_answers")));
+        let db_auto = if machine_answers { None } else { match &ev { Ev::Perm { request_id, tool, input, .. } if tool == "mcp__tern-db__db_execute" => {
             let key = input["connection"].as_str().unwrap_or("");
             let conns: Vec<crate::core::db::config::DbConn> = self.proj_of(id).map(|p| self.db_conns_of(p)).unwrap_or_default();
             let c = conns.iter().find(|c| c.id == key).or_else(|| conns.iter().find(|c| c.name.eq_ignore_ascii_case(key))).or_else(|| (conns.len() == 1).then(|| &conns[0]));
             c.filter(|c| c.allow.auto_for(input["sql"].as_str().unwrap_or(""))).map(|_| request_id.clone()) }
             Ev::Perm { request_id, tool, .. } if (tool == "mcp__tern-db__docker_exec" || tool == "mcp__tern-db__docker_action") && self.dk_allow_now().change == 2 => Some(request_id.clone()),
-            _ => None };
+            _ => None } };
         if let Ev::Blocks { touched, .. } = &ev { if !touched.is_empty() { let t = touched.clone(); self.team_touch(id, &t, cx); } }
         if let Ev::Perm { tool, input, .. } = &ev { if tool == "ExitPlanMode" { let plan = input["plan"].as_str().unwrap_or("").to_string(); self.team_plan(id, &plan, cx); } }
         match &ev {

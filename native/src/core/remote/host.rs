@@ -675,7 +675,15 @@ async fn no_window(inner: &Arc<Inner>, cwd: &str, tool: &str, a: &serde_json::Va
             }
         }
         "tern_files" => { let (r, a) = (root.clone(), a.clone()); blocking(move || files_here(&r, &a)).await }
-        _ => Err(format!("No Tern window shows this session now (the user's laptop is closed or Tern is quit), and {tool} needs one. Carry on without it (tern_run, tern_terminal, tern_tasks, tern_files and tern_help work here), or leave it for when the user is back.")),
+        "tern_sessions" => {
+            let v = sessions_of(inner, &root);
+            let list: Vec<String> = v.as_array().into_iter().flatten().map(|e| format!("{} · {} · {}{} · {}{}", e["sid"].as_str().unwrap_or(""), if e["title"].as_str().unwrap_or("").is_empty() { "(no name yet)" } else { e["title"].as_str().unwrap_or("") },
+                if e["waiting"] == true { "waiting for the user" } else if e["busy"] == true { "working" } else if e["running"] == true { "free" } else { "not running (starts at its next message)" },
+                e["model"].as_str().filter(|m| !m.is_empty()).map(|m| format!(" · {m}")).unwrap_or_default(), e["cwd"].as_str().unwrap_or(""),
+                e["role"].as_str().filter(|r| !r.is_empty()).map(|r| format!(" · {r}")).unwrap_or_default())).collect();
+            Ok(if list.is_empty() { "No sessions of this project on this machine".into() } else { format!("Sessions of this project on this machine (no Tern window is open, so tasks and the Inbox are not here yet):\n{}", list.join("\n")) })
+        }
+        _ => Err(format!("No Tern window shows this session now (the user's laptop is closed or Tern is quit), and {tool} needs one. Carry on without it (tern_run, tern_terminal, tern_tasks, tern_files, tern_sessions and tern_help work here), or leave it for when the user is back.")),
     }
 }
 /// A path with "." and ".." taken out (without asking the disk).
@@ -743,8 +751,9 @@ fn spawn_claude(inner: &Arc<Inner>, key: &str, sid: &str, args: &[String], cwd: 
             if ours && l.contains("\"subtype\":\"init\"") { if let Some(id) = serde_json::from_str::<serde_json::Value>(l).ok().and_then(|j| j["session_id"].as_str().map(String::from)) { note = Some((s.rev, id, true)); } }
             // a question Claude waits on: shown to a device that joins later, until someone answers
             if ours && l.contains("\"control_request\"") { if let Ok(j) = serde_json::from_str::<serde_json::Value>(l) { if j["type"] == "control_request" && j["request"]["subtype"] == "can_use_tool" {
-                // nobody shows the session: a database or Docker action the user set to Auto is answered here
-                let auto = if s.sinks.is_empty() { crate::core::db::mcp::auto_answer(&s.cwd, &j) } else { None };
+                // a database or Docker action the user set to Auto is answered here, once, by the machine's rules
+                // (devices showing the session leave it: "auto_answers")
+                let auto = crate::core::db::mcp::auto_answer(&s.cwd, &j);
                 match (auto, s.stdin.as_ref()) {
                     (Some(a), Some(w)) => { let mut b = a.clone().into_bytes(); b.push(b'\n'); let _ = w.send(b); if let Some(e) = super::proto::echo_line("this machine", &a) { auto_echo = Some(e); } }
                     _ => s.waiting.push((j["request_id"].as_str().unwrap_or("").to_string(), seq)),
@@ -754,8 +763,8 @@ fn spawn_claude(inner: &Arc<Inner>, key: &str, sid: &str, args: &[String], cwd: 
         }
         fan_out(s, &sid, seq, &ev, None);
         keep(s, seq, ev);
-        // the answer given here, for the devices that come later (their card shows it answered)
-        if let Some(e) = auto_echo { s.next += 1; let seq = s.next; keep(s, seq, SessEv::Line(e)); }
+        // the answer given here, for the devices showing it and those that come later (their card shows it answered)
+        if let Some(e) = auto_echo { s.next += 1; let seq = s.next; let ev = SessEv::Line(e); fan_out(s, &sid, seq, &ev, None); keep(s, seq, ev); }
         drop(m);
         // the list on disk: what happened (written at the end of a turn and when Claude names its session)
         if let Some((rev, id, _)) = note { if key == sid && !sid.contains('~') { let now = now_ms(); reg_touch(&inner, &sid, |e| { e.rev = rev; e.last = now; if !id.is_empty() { e.claude_id = id; } }); } }

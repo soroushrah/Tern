@@ -89,10 +89,13 @@ Order of checks for each incoming connection:
   - `tern_files` moves, renames and trashes files of the project there (the Trash of the machine; on Linux the
     freedesktop Trash).
   - `tern_help` answers from the manual.
+  - `tern_sessions` lists the project's sessions on the machine (working, free, waiting for the user, not running);
+    team tasks and the Inbox are not there until 0.6.5.
   - Every other window tool (web_*, tern_view, tern_open, tern_action…) answers at once that no window shows the
     session, instead of waiting 30 s.
-- Database and Docker actions the user set to Auto are approved on the machine by the same rules while no window
-  shows the session; other questions wait for a device (they show on the first one that opens the project).
+- Database and Docker actions the user set to Auto are approved by the machine itself, by its rules (the connections
+  and Docker setting kept there), once, whether or not a window shows the session; the card shows as allowed on every
+  device. Other questions wait for a device (they show on the first one that opens the project).
 - `/config`, `/permissions`, `/hooks` and `/memory` in a project on another machine read and write that machine's
   Claude settings (its home folder's `~/.claude/settings.json`, `~/.claude/CLAUDE.md`, and the project's files there),
   since Claude runs there. A screen shows "Reading it from the other machine…" for a moment the first time.
@@ -121,8 +124,7 @@ Order of checks for each incoming connection:
   in it (errors, "Claude stopped") are not in the transcript. A message being written when a device joins shows when
   it is finished. The machine keeps a session's recent output only (so a device away for a long turn reads the
   transcript again).
-- Each device answers Claude's database and Docker questions by its own Auto rules while it shows the session, and
-  does its own end-of-turn work (checkpoints, team reports). Very long transcripts are read in part: lines with
+- Each device showing a session does its own end-of-turn work (checkpoints, team reports) until 0.6.5. Very long transcripts are read in part: lines with
   pictures or huge tool results leave those out, and only the newest 12 MB are read.
 - web_open of `http://localhost:PORT` shows the dev server of the Mac Claude runs on (pages load through it). web_screenshot takes the picture on the Mac the user sits at and copies it to the other Mac (`<project>/.tern/screenshots/<tab id>.png`), so Claude there reads it with its file tools.
 - Database and Docker tools run on the other Mac with that Mac's stored connections, servers and Claude permissions; they cannot reach this Mac's own Docker, its SSH servers, or a "Connect from: this Mac" connection.
