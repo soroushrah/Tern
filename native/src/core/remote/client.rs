@@ -142,7 +142,9 @@ async fn run(inner: Arc<LInner>) {
         let _ = inner.state.send_replace(LinkState::Connecting);
         match once(&inner).await {
             Ok(()) => { tries = 0; let _ = inner.state.send_replace(LinkState::Offline("The connection was lost".into())); }
-            Err(Fail::Denied(w)) => { let _ = inner.state.send_replace(LinkState::Denied(w)); return }
+            // not let in: the loop ends. It says so only after it counts as ended, so a retry right after the answer
+            // (Connect again, a new code) always starts a new one instead of waking this one as it leaves
+            Err(Fail::Denied(w)) => { inner.running.store(false, Ordering::SeqCst); let _ = inner.state.send_replace(LinkState::Denied(w)); return }
             Err(Fail::Other(e)) => { let _ = inner.state.send_replace(LinkState::Offline(e)); }
         }
         if inner.stop.load(Ordering::Relaxed) { break }
