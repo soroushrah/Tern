@@ -484,7 +484,7 @@ impl Workspace {
         let done_n = p.inbox.iter().filter(|i| !matches!(i.state.as_str(), "new" | "seen" | "dismissed")).count();
         let items: Vec<crate::core::team::InboxItem> = p.inbox.iter().filter(|i| i.state != "dismissed" && (show_done || i.state == "new" || i.state == "seen")).take(80).cloned().collect();
         let open_id = sel.clone();
-        let checks_line = if p.checks.is_empty() { "No checks: Tern verifies nothing itself".to_string() } else { format!("Tern runs: {}", p.checks.join(" · ")) };
+        let checks_line = if p.checks.is_empty() { "No checks: Tern verifies nothing itself".to_string() } else { format!("Tern runs: {}", p.checks.join(" · ")) } + &if p.ci_fix > 0 { format!(" · failing CI is fixed and pushed, up to {}×", p.ci_fix) } else { String::new() };
         let mut col = div().flex().flex_col().gap(px(6.))
             .child(div().flex().flex_wrap().items_center().gap(px(10.)).child(div().flex_1().text_size(px(18.)).font_weight(FontWeight::SEMIBOLD).child("Inbox"))
                 .child(div().flex().items_center().gap(px(8.)).text_size(px(12.)).text_color(t.fa).child(checks_line)
@@ -502,6 +502,7 @@ impl Workspace {
                 .child(div().flex_1().min_w_0().font_weight(if i.state == "new" { FontWeight::SEMIBOLD } else { FontWeight::NORMAL }).overflow_hidden().whitespace_nowrap().text_ellipsis().child(i.title.clone()))
                 .when(!i.files.is_empty(), |d| d.child(div().flex_none().text_size(px(11.5)).text_color(t.fa).child(format!("{} file{}", i.files.len(), if i.files.len() == 1 { "" } else { "s" }))))
                 .when(!i.checks.is_empty(), |d| d.child(div().flex_none().text_size(px(11.5)).px(px(6.)).rounded(px(6.)).bg(if bad == 0 { t.green.opacity(0.15) } else { t.red.opacity(0.15) }).text_color(if bad == 0 { t.green } else { t.red }).child(if bad == 0 { "checks pass".to_string() } else { format!("{bad} check{} fail", if bad == 1 { "" } else { "s" }) })))
+                .when(!i.pr_ci.is_empty() && !matches!(i.pr_ci.as_str(), "merged" | "closed"), |d| { let (c, l) = ci_look(&i.pr_ci, t); d.child(div().flex_none().text_size(px(11.5)).px(px(6.)).rounded(px(6.)).bg(c.opacity(0.15)).text_color(c).child(l)) })
                 .when(i.state != "new" && i.state != "seen", |d| d.child(div().flex_none().text_size(px(11.5)).text_color(t.fa).child(i.state.clone())))
                 .child(div().flex_none().text_size(px(12.)).text_color(t.fa).child(ago(i.created)))
                 .on_click(cx.listener(move |w, _, _, cx| { let pid = w.project().map(|p| p.id.clone()).unwrap_or_default(); if let Some(x) = w.saved.projects.iter_mut().find(|p| p.id == pid).and_then(|p| p.inbox.iter_mut().find(|x| x.id == id)) { if x.state == "new" { x.state = "seen".into(); } } let again = w.agents.page == Page::Inbox(Some(id.clone())); w.agents.page = Page::Inbox(if again { None } else { Some(id.clone()) }); w.agents.more = None; cx.notify(); }));
@@ -542,6 +543,8 @@ impl Workspace {
             d = d.child(div().flex().flex_wrap().gap(px(8.))
                     .child(primary(t).id("ag-show").relative().child(probe("ag-show")).child("Show changes").on_click(cx.listener(move |w, _, _, cx| w.inbox_show_changes(&iid_a, cx))))
                     .when(has_wt, |x| x.child(ghost(t).id("ag-merge").relative().child(probe("ag-merge")).child("Approve and merge").on_click(cx.listener(move |w, _, _, cx| { if let Some(s) = sid_merge.clone() { let i = iid_b.clone(); w.wt_merge_then(&s, cx, move |w, r, cx| { if r.is_ok() { w.inbox_state(&i, "approved", cx); } }); } }))))
+                    .when(i.pr_ci == "failing" && i.sid.is_some(), |x| { let ip = iid_c.clone(); x.child(ghost(t).id("ag-fixci").relative().child(probe("ag-fixci")).child("Fix CI").tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Send the failing CI log back to the session that did it, as a new task").build(window, cx)).on_click(cx.listener(move |w, _, _, cx| w.inbox_fix_ci(&ip, None, cx)))) })
+                    .when(has_wt && i.pr.is_some() && i.state != "pull request" && !matches!(i.pr_ci.as_str(), "merged" | "closed") && !crate::core::remote::is_remote(&p.root), |x| { let ip = iid_c.clone(); x.child(ghost(t).id("ag-push").relative().child(probe("ag-push")).child("Push to pull request").tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Commit and push this work to its pull request (CI runs again)").build(window, cx)).on_click(cx.listener(move |w, _, _, cx| w.inbox_pr(&ip, cx)))) })
                     .when(has_wt && i.pr.is_none() && !crate::core::remote::is_remote(&p.root), |x| { let ip = iid_c.clone(); x.child(ghost(t).id("ag-pr").relative().child(probe("ag-pr")).child("Open pull request").tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Push its branch and open a pull request with its report (needs a remote and the gh command)").build(window, cx)).on_click(cx.listener(move |w, _, _, cx| w.inbox_pr(&ip, cx)))) })
                     .when(!has_wt && !i.files.is_empty() && !crate::core::remote::is_remote(&p.root), |x| { let ic = iid_c.clone(); x.child(ghost(t).id("ag-commit").relative().child(probe("ag-commit")).child("Approve and commit").tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Commit the files it changed, with its title as the message").build(window, cx)).on_click(cx.listener(move |w, _, _, cx| w.inbox_commit(&ic, cx)))) })
                     .when(!has_wt, |x| x.child(ghost(t).id("ag-ok").relative().child(probe("ag-ok")).child("Approve").on_click(cx.listener(move |w, _, _, cx| w.inbox_state(&iid_c, "approved", cx)))))
@@ -554,7 +557,13 @@ impl Workspace {
                     .child(div().id("ag-dismiss").cursor_pointer().h(px(28.)).px(px(10.)).flex().items_center().text_size(px(12.5)).text_color(t.fa).hover(|s| s.text_color(t.tx)).child("Dismiss").on_click(cx.listener(move |w, _, _, cx| w.inbox_state(&r2, "dismissed", cx))))) })
                 .when_some(self.agents.comment.clone().filter(|(x, _)| *x == i.id), |d, (iid, inp)| { let inp2 = inp.clone(); d.child(div().on_key_down(cx.listener(move |w, e: &gpui_kit::KeyDownEvent, _, cx| { if e.keystroke.key == "enter" { let v = inp.read(cx).value().to_string(); if v.trim().is_empty() { return } w.agents.comment = None; w.agents.want_focus = true; w.inbox_send_back(&iid, &v, cx); } else if e.keystroke.key == "escape" { w.agents.comment = None; w.agents.want_focus = true; cx.notify(); } })).child(Input::new(&inp2))) });
             // where a pull request was opened for it
-            if let Some(url) = i.pr.clone() { let u2 = url.clone(); d = d.child(div().id("ag-pr-url").cursor_pointer().text_size(px(12.5)).text_color(t.blue).hover(|s| s.underline()).child(format!("Pull request: {url}")).on_click(move |_, _, cx| cx.open_url(&u2))); }
+            if let Some(url) = i.pr.clone() { let u2 = url.clone();
+                let ci = if i.pr_ci.is_empty() { None } else { Some(ci_look(&i.pr_ci, t)) };
+                d = d.child(div().flex().flex_wrap().items_center().gap(px(8.)).text_size(px(12.5))
+                    .child(div().id("ag-pr-url").cursor_pointer().text_color(t.blue).hover(|s| s.underline()).child(format!("Pull request: {url}")).on_click(move |_, _, cx| cx.open_url(&u2)))
+                    .when_some(ci, |d, (c, l)| d.child(div().text_color(c).child(if i.pr_note.is_empty() { l.to_string() } else { format!("{l}: {}", i.pr_note) })))
+                    .when(!matches!(i.pr_ci.as_str(), "merged" | "closed"), |d| d.child(div().id("ag-ci-now").relative().child(probe("ag-ci-now")).cursor_pointer().text_color(t.fa).hover(|s| s.text_color(t.tx)).child(if self.agents.busy.contains("pr-watch") { "Checking…" } else { "Check now" }).on_click(cx.listener(|w, _, _, cx| { w.pr_watch(true, cx); cx.notify(); })))));
+            }
             d = d.child(checks_el).child(body);
             col = col.child(d);
         }
@@ -626,7 +635,7 @@ impl Workspace {
                 let o = out(&g); Ok((o.lines().rev().find(|l| l.starts_with("http")).unwrap_or(&o).to_string(), false))
             }).await;
             let _ = w.update(cx, |w, cx| { w.agents.busy.remove(&format!("pr-{iid}")); match r {
-                Ok((url, again)) => { for p in w.saved.projects.iter_mut() { if let Some(x) = p.inbox.iter_mut().find(|x| x.id == iid) { x.pr = Some(url.clone()); x.state = "pull request".into(); } } w.persist(); let m = if again { format!("Pushed to its pull request: {url}") } else { format!("Pull request opened: {url}") }; w.flash(&m, cx); if let Some(a) = answer { crate::core::db::mcp::web_reply(a, Ok(m)); } cx.notify(); }
+                Ok((url, again)) => { for p in w.saved.projects.iter_mut() { if let Some(x) = p.inbox.iter_mut().find(|x| x.id == iid) { x.pr = Some(url.clone()); x.state = "pull request".into(); x.pr_ci = "running".into(); x.pr_note.clear(); } } w.auto.pr_seen = crate::core::team::now().saturating_sub(90_000); w.persist(); let m = if again { format!("Pushed to its pull request: {url}") } else { format!("Pull request opened: {url}") }; w.flash(&m, cx); if let Some(a) = answer { crate::core::db::mcp::web_reply(a, Ok(m)); } cx.notify(); }
                 Err(e) => { let m = format!("No pull request: {}", e.chars().take(300).collect::<String>()); w.flash(&m, cx); if let Some(a) = answer { crate::core::db::mcp::web_reply(a, Err(m)); } }
             } });
         }).detach();
@@ -677,16 +686,109 @@ impl Workspace {
         self.center = Center::Review; cx.notify();
     }
     /// Send back: a new task to the session that did it (its report comes back to whoever asked the first time, and to the Inbox).
-    pub fn inbox_send_back(&mut self, iid: &str, comment: &str, cx: &mut Context<Self>) {
-        let Some((pid, item)) = self.saved.projects.iter().find_map(|p| p.inbox.iter().find(|x| x.id == iid).map(|x| (p.id.clone(), x.clone()))) else { return };
-        let Some(sid) = item.sid.clone() else { return };
+    pub fn inbox_send_back(&mut self, iid: &str, comment: &str, cx: &mut Context<Self>) { let _ = self.inbox_send_back_task(iid, comment, cx); }
+    /// The same, giving the new task's id.
+    pub fn inbox_send_back_task(&mut self, iid: &str, comment: &str, cx: &mut Context<Self>) -> Result<String, String> {
+        let Some((pid, item)) = self.saved.projects.iter().find_map(|p| p.inbox.iter().find(|x| x.id == iid).map(|x| (p.id.clone(), x.clone()))) else { return Err("No such item".into()) };
+        let Some(sid) = item.sid.clone() else { return Err("No session did this work".into()) };
         let from = item.task.as_ref().and_then(|t| self.saved.projects.iter().find(|p| p.id == pid).and_then(|p| p.team.iter().find(|x| &x.id == t))).map(|x| x.from.clone()).filter(|f| !f.is_empty() && f != &sid);
         let title = format!("Changes: {}", item.title.split(" · ").last().unwrap_or(&item.title).chars().take(60).collect::<String>());
         match self.team_send(&pid, from.as_deref(), &sid, &title, &format!("Feedback on your work for \"{}\":\n{comment}\n\nChange it, check it again, and report what you changed.", item.title), None, cx) {
-            Ok(t) => { if let Some(x) = self.saved.projects.iter_mut().find(|p| p.id == pid).and_then(|q| q.team.iter_mut().find(|x| x.id == t.id)) { x.parent = item.task.clone(); } self.inbox_state(iid, "sent back", cx); self.flash("Sent back as a new task: its report comes to the Inbox", cx); }
-            Err(e) => self.flash(&e, cx),
+            Ok(t) => { if let Some(x) = self.saved.projects.iter_mut().find(|p| p.id == pid).and_then(|q| q.team.iter_mut().find(|x| x.id == t.id)) { x.parent = item.task.clone(); } self.inbox_state(iid, "sent back", cx); self.flash("Sent back as a new task: its report comes to the Inbox", cx); Ok(t.id) }
+            Err(e) => { self.flash(&e, cx); Err(e) }
         }
     }
+    /// Pull requests opened from the Inbox: their CI, and whether they were merged or closed (`gh pr view`, every 2 min,
+    /// or now with `force`). A fix whose CI failed and whose own checks pass is pushed when the project fixes CI by itself.
+    pub fn pr_watch(&mut self, force: bool, cx: &mut Context<Self>) {
+        self.pr_autopush(cx);
+        let now = crate::core::team::now();
+        if !force && now.saturating_sub(self.auto.pr_seen) < 120_000 { return }
+        if std::env::var("TERN_NO_ENGINE").is_ok() { return }
+        let mut urls: Vec<(String, String)> = vec![];
+        for p in &self.saved.projects { if crate::core::remote::is_remote(&p.root) { continue } for i in &p.inbox { if let Some(u) = &i.pr { if i.state != "dismissed" && !matches!(i.pr_ci.as_str(), "merged" | "closed") && !urls.iter().any(|x| &x.0 == u) { urls.push((u.clone(), p.root.clone())); } } } }
+        if urls.is_empty() || !self.agents.busy.insert("pr-watch".into()) { return }
+        self.auto.pr_seen = now;
+        cx.spawn(async move |w, cx| {
+            let got = cx.background_executor().spawn(async move {
+                urls.into_iter().filter_map(|(u, root)| {
+                    let o = std::process::Command::new("gh").args(["pr", "view", &u, "--json", "state,statusCheckRollup"]).current_dir(&root).env("PATH", crate::backend::extras::full_path()).output().ok()?;
+                    if !o.status.success() { return None }
+                    let v: serde_json::Value = serde_json::from_slice(&o.stdout).ok()?;
+                    let (ci, note) = crate::core::team::pr_ci_of(&v); Some((u, ci, note))
+                }).collect::<Vec<_>>()
+            }).await;
+            let _ = w.update(cx, |w, cx| { w.agents.busy.remove("pr-watch"); for (u, ci, note) in got { w.pr_apply(&u, &ci, &note, cx); } });
+        }).detach();
+    }
+    /// What a pull request's CI now is: every item with it shows it; a new failure brings its latest item back to the
+    /// Inbox (or goes back to be fixed, when the project fixes CI by itself); merged marks them done.
+    pub fn pr_apply(&mut self, url: &str, ci: &str, note: &str, cx: &mut Context<Self>) {
+        let Some(p) = self.saved.projects.iter().find(|p| p.inbox.iter().any(|i| i.pr.as_deref() == Some(url) && i.state != "dismissed")) else { return };
+        let (pid, tries) = (p.id.clone(), p.ci_fix);
+        let rounds = p.team.iter().filter(|t| t.ci.as_deref() == Some(url)).count() as u32;
+        let Some(last) = p.inbox.iter().filter(|i| i.pr.as_deref() == Some(url) && i.state != "dismissed").max_by_key(|i| i.created).cloned() else { return };
+        if last.pr_ci == ci && last.pr_note == note { return }
+        let old = last.pr_ci.clone();
+        if let Some(q) = self.saved.projects.iter_mut().find(|q| q.id == pid) { for i in q.inbox.iter_mut().filter(|i| i.pr.as_deref() == Some(url)) { i.pr_ci = ci.into(); i.pr_note = note.into(); if ci == "merged" && matches!(i.state.as_str(), "new" | "seen" | "pull request") { i.state = "merged".into(); } } }
+        let name = last.title.split(" · ").last().unwrap_or(&last.title).chars().take(60).collect::<String>();
+        let tell = |w: &mut Self, head: &str, body: &str, cx: &mut Context<Self>| { w.flash(&format!("{head}: {body}"), cx); if !w.window_active { crate::core::files::notify(head, body); } };
+        match ci {
+            "failing" if old != "failing" => {
+                let alive = last.sid.as_ref().and_then(|s| self.sess(s)).is_some_and(|s| s.wt.as_ref().is_some_and(|w| !w.merged));
+                // a fix of it is still on its way: its push brings the next result
+                let fixing = self.saved.projects.iter().find(|q| q.id == pid).is_some_and(|q| q.team.iter().any(|t| t.ci.as_deref() == Some(url) && matches!(t.status.as_str(), "sent" | "working")));
+                if fixing {}
+                else if tries > 0 && rounds < tries && alive { self.inbox_fix_ci(&last.id, None, cx); tell(self, "CI failed", &format!("{name} ({note}): sent back to be fixed, try {} of {tries}", rounds + 1), cx); }
+                else {
+                    if let Some(x) = self.saved.projects.iter_mut().find(|q| q.id == pid).and_then(|q| q.inbox.iter_mut().find(|i| i.id == last.id)) { x.state = "new".into(); }
+                    tell(self, "CI failed", &format!("{name} ({note}){}", if tries > 0 && rounds >= tries { format!(", still after {rounds} fix tries") } else { String::new() }), cx);
+                }
+            }
+            "passing" if old == "running" || old == "failing" => tell(self, "CI passes", &name, cx),
+            "merged" => tell(self, "Merged", &name, cx),
+            "closed" => tell(self, "Pull request closed", &name, cx),
+            _ => {}
+        }
+        self.persist(); cx.notify();
+    }
+    /// Fix CI: the failing checks' names and the end of their logs go back to the session that did it, as a new task
+    /// (its report comes to the Inbox; "Push to pull request" sends the fix).
+    pub fn inbox_fix_ci(&mut self, iid: &str, answer: Option<u64>, cx: &mut Context<Self>) {
+        let reply = move |m: Result<String, String>| if let Some(a) = answer { crate::core::db::mcp::web_reply(a, m) };
+        let Some((root, item)) = self.saved.projects.iter().find_map(|p| p.inbox.iter().find(|x| x.id == iid).map(|x| (p.root.clone(), x.clone()))) else { reply(Err("No such item".into())); return };
+        let Some(url) = item.pr.clone() else { reply(Err("It has no pull request".into())); return };
+        if item.sid.as_ref().and_then(|s| self.sess(s)).is_none() { reply(Err("The session that did it is closed: open the pull request to see what failed".into())); return }
+        if !self.agents.busy.insert(format!("ci-{iid}")) { reply(Err("It is being sent back already".into())); return }
+        let (iid, names) = (iid.to_string(), item.pr_note.clone());
+        self.flash("Getting the failing CI logs…", cx);
+        cx.spawn(async move |w, cx| {
+            let u2 = url.clone();
+            let logs = cx.background_executor().spawn(async move { ci_logs(&u2, &root) }).await;
+            let _ = w.update(cx, |w, cx| { w.agents.busy.remove(&format!("ci-{iid}"));
+                let comment = format!("CI fails on your pull request {url}{}.\n\n{logs}\n\nFix the cause in your worktree (not the check), run the failing check yourself if you can, and commit. Tern pushes your fix to the same pull request.", if names.is_empty() { String::new() } else { format!(" ({names})") });
+                match w.inbox_send_back_task(&iid, &comment, cx) {
+                    Ok(tid) => { for q in w.saved.projects.iter_mut() { if let Some(x) = q.team.iter_mut().find(|x| x.id == tid) { x.ci = Some(url.clone()); } } w.persist(); reply(Ok(format!("Sent back with the failing CI log as task {tid}; its report comes to the Inbox, then push it with op pr"))); }
+                    Err(e) => reply(Err(e)),
+                }
+            });
+        }).detach();
+    }
+    /// A CI fix whose report is in and whose checks passed: pushed to its pull request (when the project fixes CI by itself).
+    fn pr_autopush(&mut self, cx: &mut Context<Self>) {
+        let mut go: Vec<String> = vec![];
+        for p in &self.saved.projects {
+            if p.ci_fix == 0 || crate::core::remote::is_remote(&p.root) { continue }
+            for i in &p.inbox {
+                let Some(u) = &i.pr else { continue };
+                let ci_task = i.task.as_ref().and_then(|t| p.team.iter().find(|x| &x.id == t)).is_some_and(|t| t.ci.as_deref() == Some(u.as_str()));
+                let checked = i.checks.iter().all(|c| c.1) && (p.checks.is_empty() || !i.checks.is_empty() || i.files.is_empty());
+                if ci_task && i.state == "new" && !i.failed && i.hold.is_none() && checked && !self.agents.checks_running.contains(&i.id) && !matches!(i.pr_ci.as_str(), "merged" | "closed") && !self.auto.pushed.contains(&i.id) { go.push(i.id.clone()); }
+            }
+        }
+        for iid in go { self.auto.pushed.insert(iid.clone()); self.inbox_pr(&iid, cx); }
+    }
+
     /// A second opinion: a new helper session (another model) reviews the work against what was asked; its answer is a new Inbox item.
     pub fn inbox_fresh_review(&mut self, iid: &str, cx: &mut Context<Self>) {
         let Some((pid, item)) = self.saved.projects.iter().find_map(|p| p.inbox.iter().find(|x| x.id == iid).map(|x| (p.id.clone(), x.clone()))) else { return };
@@ -700,4 +802,24 @@ impl Workspace {
         let _ = self.team_send(&pid, None, &sid, &format!("Review: {}", item.title.chars().take(50).collect::<String>()), &brief, None, cx);
         self.flash("A fresh Claude is reviewing it: its verdict comes to the Inbox", cx);
     }
+}
+
+/// A pull request's CI as a colour and a short label.
+fn ci_look(ci: &str, t: &Theme) -> (gpui_kit::Hsla, &'static str) {
+    match ci { "passing" => (t.green, "CI passes"), "failing" => (t.red, "CI fails"), "running" => (t.amber, "CI running"), "merged" => (t.green, "merged"), "closed" => (t.fa, "closed"), _ => (t.fa, "no CI") }
+}
+/// The failing checks of a pull request, with the end of each GitHub Actions job's log (at most 3 jobs, 8000 characters).
+fn ci_logs(url: &str, root: &str) -> String {
+    if std::env::var("TERN_NO_ENGINE").is_ok() { return "(no logs in tests)".into() }
+    let run = |args: &[&str]| std::process::Command::new("gh").args(args).current_dir(root).env("PATH", crate::backend::extras::full_path()).output().ok().filter(|o| !o.stdout.is_empty()).map(|o| String::from_utf8_lossy(&o.stdout).to_string());
+    let Some(v) = run(&["pr", "checks", url, "--json", "name,bucket,link"]).and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok()) else { return "(Tern could not read its checks: look at the pull request)".into() };
+    let bad: Vec<(String, String)> = v.as_array().cloned().unwrap_or_default().iter().filter(|c| c["bucket"] == "fail").map(|c| (c["name"].as_str().unwrap_or("check").to_string(), c["link"].as_str().unwrap_or("").to_string())).collect();
+    if bad.is_empty() { return "(no check is failing now)".into() }
+    let mut out = String::new();
+    for (name, link) in bad.iter().take(3) {
+        let job = link.split("/job/").nth(1).map(|j| j.split(|c: char| !c.is_ascii_digit()).next().unwrap_or("").to_string()).filter(|j| !j.is_empty());
+        let log = job.and_then(|j| run(&["run", "view", "--job", &j, "--log-failed"])).map(|l| { let lines: Vec<&str> = l.lines().collect(); lines[lines.len().saturating_sub(80)..].join("\n") });
+        out.push_str(&format!("Failing: {name} {link}\n{}\n\n", log.map(|l| format!("```\n{l}\n```")).unwrap_or_else(|| "(no log Tern can read: open the link)".into())));
+    }
+    out.chars().rev().take(8000).collect::<Vec<_>>().into_iter().rev().collect()
 }

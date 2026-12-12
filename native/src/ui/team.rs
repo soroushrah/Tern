@@ -87,7 +87,7 @@ impl Workspace {
     pub fn team_send(&mut self, pid: &str, from: Option<&str>, to: &str, title: &str, brief: &str, run: Option<String>, cx: &mut Context<Self>) -> Result<TeamTask, String> {
         if from == Some(to) { return Err("A session cannot hand a task to itself".into()) }
         if self.sess(to).is_none() || self.proj_of(to).map(|p| p.id.as_str()) != Some(pid) { return Err("No such session in this project".into()) }
-        let task = TeamTask { files: vec![], waiter: false, fix_round: 0, parent: None, id: format!("t{}", store::uid()), from: from.unwrap_or("").into(), to: to.into(), title: if title.trim().is_empty() { brief.lines().next().unwrap_or("Task").chars().take(60).collect() } else { title.trim().chars().take(80).collect() },
+        let task = TeamTask { files: vec![], waiter: false, fix_round: 0, parent: None, ci: None, id: format!("t{}", store::uid()), from: from.unwrap_or("").into(), to: to.into(), title: if title.trim().is_empty() { brief.lines().next().unwrap_or("Task").chars().take(60).collect() } else { title.trim().chars().take(80).collect() },
             brief: brief.to_string(), status: "sent".into(), created: team::now(), done_at: None, report: None, run };
         if let Some(q) = self.project_by_id_mut(pid) { q.team.push(task.clone()); let n = q.team.len(); if n > 300 { q.team.drain(..n - 300); } }
         self.team_deliver(to, cx);
@@ -144,7 +144,7 @@ impl Workspace {
                 Some(f) => { for x in &f.files { if !files.contains(x) { files.insert(0, x.clone()); } } (f.title.clone(), format!("{}\n\nThen: {} — {}", f.asked, t.title, t.brief.chars().take(600).collect::<String>())) }
                 None => (format!("{} · {}", s.title, t.title), t.brief.clone()),
             };
-            let item = InboxItem { pr: first.as_ref().and_then(|f| f.pr.clone()), id: format!("i{}", store::uid()), kind: "task".into(), title, summary: report.chars().take(4000).collect(), sid: Some(sid.to_string()), task: Some(t.id.clone()),
+            let item = InboxItem { pr: first.as_ref().and_then(|f| f.pr.clone()), pr_ci: String::new(), pr_note: String::new(), id: format!("i{}", store::uid()), kind: "task".into(), title, summary: report.chars().take(4000).collect(), sid: Some(sid.to_string()), task: Some(t.id.clone()),
                 automation: None, files, checks: vec![], state: "new".into(), created: team::now(), failed, asked, hold: if t.run.is_none() && to_sender { Some((t.from.clone(), msg)) } else if t.run.is_none() && waited { Some((String::new(), msg)) } else { None } };
             let iid = item.id.clone();
             let pending = self.claim_checkpoint(sid, &t.id);

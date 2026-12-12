@@ -123,14 +123,28 @@ steps) in their own words. Text read from apps is passed to Claude as data, mark
   shows them. Its buttons: "Show changes" (the diff in Review: a worktree session's branch, else the checkpoints of
   its task's turns), "Approve and merge" (a worktree session; the window stays usable while git works), "Open pull request" (a worktree
   session: pushes its branch, opens a pull request with the report as its text — needs a remote and the gh command;
-  the item then reads "pull request" with its link), "Approve and commit" (files changed outside a worktree: Tern commits just
+  the item then reads "pull request" with its link; Tern then watches it — see "Pull requests and CI" below), "Approve and commit" (files changed outside a worktree: Tern commits just
   those files, the task's title as the message) or "Approve", "Send back…" (a comment sent as a new task
   to the session that did it: its report comes back to the Inbox and to its manager), "More…" (Review with a fresh
   Claude — a helper session with another model in plan mode, its verdict comes to the Inbox —, Open its session, Run
   the checks again, Dismiss). "Ask me" items have Go on / Stop. Claude: `tern_inbox` {op: list | get | approve | dismiss
-  | send_back (comment) | merge | commit | pr | checks | stop_checks | review, id, project} (merge, commit and pr answer with
+  | send_back (comment) | merge | commit | pr | fix_ci | ci | checks | stop_checks | review, id, project} (merge, commit and pr answer with
   their real result — a conflict or a failure leaves the item open; pr pushes to the branch's pull request when it has
   one already; op get shows its link; checks runs them again) (`project`: another project's Inbox, by its name).
+- **Pull requests and CI** (0.5.10): Tern looks at every pull request opened from the Inbox every 2 minutes (and at
+  once after a push) with `gh pr view`: the item's line has a chip "CI running" (amber), "CI passes" (green) or
+  "CI fails" (red), and the open item shows "Pull request: <link> · CI fails: <failing checks>" with "Check now".
+  When CI starts failing, the item comes back to the Inbox as new (a notification when Tern is not in front);
+  "CI passes", "Merged" and "Pull request closed" are told too. Merged marks every item of that pull request
+  "merged" (done). Buttons: "Fix CI" (CI fails: the failing checks' names and the end of their GitHub Actions logs go
+  to the session that did it as a new task; its report is a new item of the same work, same pull request) and
+  "Push to pull request" (a follow-up of work with a pull request: commits and pushes it there; CI runs again).
+  **Fix CI by itself**: `tern_project_checks` {ci_fix_tries: 2} (0 = off, the default: Tern only shows CI). Then a new
+  CI failure goes back to the worker by itself with the log, and its fix is pushed by itself once its report is in and
+  Tern's own checks pass, up to N times; after that the item stays in the Inbox, "still after N fix tries". The Inbox's
+  checks line says "failing CI is fixed and pushed, up to N×". Claude: `tern_inbox` op fix_ci (send back with the log),
+  op ci (look now), op pr (push a follow-up to its pull request); op get shows "pull request: <link> · CI fails: …".
+  Needs the gh command signed in; pull requests of projects on another Mac are not watched.
 - The checks line at the top ("Tern runs: …" or "No checks") with "Ask Claude to add checks" / "Change" (Claude looks
   at how the project builds and tests and sets them).
 - Keys in the Inbox (as in Mail or Linear, once the page has the focus — a click, or ⌥⌘I): j / k or ↓ / ↑ open the
