@@ -67,7 +67,15 @@ impl Workspace {
         let tabs: Vec<String> = self.project().map(|p| p.tabs.iter().map(|t| t.path.clone()).filter(|t| t == from || t.starts_with(&pre)).collect()).unwrap_or_default();
         // open editors (unsaved edits included) and views follow the file to its new name
         let fix0 = |p: &str| if p == from { to.to_string() } else if let Some(r) = p.strip_prefix(&pre) { format!("{to}/{r}") } else { p.to_string() };
-        for t in &tabs { if self.editors.views.contains_key(t) { crate::ui::viewer::forget_picture(t, cx); } self.editors.rename(t, &fix0(t)); }
+        // each editor opens again under its new name (its saving, language server and colours follow the name); unsaved
+        // edits are carried over to it, never written to the old name
+        for t in &tabs {
+            let unsaved = self.editors.docs.get(t).map(|d| (d.state.read(cx).value().to_string(), d.saved.clone())).filter(|(now, saved)| now != saved).map(|x| x.0);
+            if let Some(text) = unsaved { self.editors.carry.insert(fix0(t), text); }
+            if self.editors.views.contains_key(t) { crate::ui::viewer::forget_picture(t, cx); }
+            if crate::core::remote::is_remote(t) { crate::core::remote::moved(t, &fix0(t)); }
+            self.editors.changed.remove(t); self.editors.close(t);
+        }
         let fix = |p: &str| if p == from { to.to_string() } else if let Some(r) = p.strip_prefix(&pre) { format!("{to}/{r}") } else { p.to_string() };
         if let Some(p) = self.project_mut() {
             for t in p.tabs.iter_mut() { t.path = fix(&t.path); }

@@ -3577,6 +3577,8 @@ fn rc_a_remote_save_counts_when_the_other_machine_answers(cx: &mut TestAppContex
         if let Some(p) = w.project_mut() { p.tabs.push(crate::core::store::Tab { path: path.clone(), ..Default::default() }); p.active = Some(path.clone()); }
     })).unwrap();
     set(cx, "v2\n"); assert!(dirty(cx));
+    // (as after two saves of this editor whose answers are still on their way)
+    cx.update(|cx| ws.update(cx, |w, _| { w.editors.sent.insert(path.clone(), vec!["v1 and a bit\n".into(), "v2\n".into()]); }));
     // the answer to an older save: what was written is the saved text, what was typed since stays unsaved
     on(cx, RemoteUi::Saved { path: path.clone(), err: None, text: "v1 and a bit\n".into() });
     assert!(dirty(cx) && ed(cx, &ws, &path) == "v2\n", "an answer never changes the editor's text");
@@ -3699,4 +3701,111 @@ fn rc_a_write_from_elsewhere_is_not_undone_by_the_open_editor(cx: &mut TestAppCo
     let (there, shown) = (std::fs::read_to_string(&f).unwrap(), ed(cx, &ws, &path));
     remote::drop_link(&home.id); let _ = remote::take_ui(); let _ = std::fs::remove_dir_all(&home.dir);
     assert!(!unsaved && there == "export 2, longer\n", "after the second export the open editor (showing {shown:?}) counts as unsaved: {unsaved}; after the next auto-save the other machine has {there:?}");
+}
+
+// ---------------------------------------------------------------------- final check of 0.6.0 (plans/review-0.6.0-final.md)
+
+/// Final check X1 (new in 43668b7): a renamed or moved file's editor now follows it (`Editors::rename` moves the Doc to
+/// the new name), but the editor's change handler was made for the OLD name (`Editors::open`: `let p = path…` inside
+/// the subscription). After the rename every key calls `schedule_save(old name)` and `lsp_changed(old name)`: both
+/// look the old name up in `editors.docs`, find nothing and do nothing. So the file is no longer saved by itself
+/// (auto-save is on by default; the amber dot stays until ⌘S, a message to Claude, or Tern going to the background),
+/// and its language server never hears another edit (completion and hover also still ask for the old name:
+/// `lspui::Provider.path`). Before 43668b7 the editor was closed and opened again under the new name.
+/// Fix: when an editor is renamed, subscribe it again with the new name (and attach it to the language server again,
+/// closing the old name there); for a file of another machine carry its base too (`remote::BASES` is keyed by path).
+#[gpui_kit::test]
+fn fin_an_editor_that_followed_a_rename_still_saves_by_itself(cx: &mut TestAppContext) {
+    let (mut st, root) = ftr_root("fin-rename");
+    let (a, b) = (format!("{root}/a.txt"), format!("{root}/b.txt"));
+    st["projects"][0]["tabs"] = json!([{"path": a}]); st["projects"][0]["active"] = json!(a);
+    let (h, ws) = open(cx, st); frame(cx, h); frame(cx, h);
+    // real keys: the caret at the start of the file, then the text typed; auto-save writes 0.9 s after a change
+    let typed = |cx: &mut TestAppContext, path: &str, text: &str| {
+        let path = path.to_string();
+        cx.update_window(h, |_, window, cx| { let s = ws.read(cx).editors.docs[&path].state.clone(); s.update(cx, |x, cx| { x.focus(window, cx); x.set_selected_range(0..0, cx); }); }).unwrap();
+        frame(cx, h);
+        input(cx, h, text);
+        for _ in 0..6 { cx.executor().advance_clock(std::time::Duration::from_millis(250)); cx.run_until_parked(); }
+        frame(cx, h);
+    };
+    // before the rename: what is typed is on disk a moment later
+    typed(cx, &a, "one ");
+    assert_eq!(ed(cx, &ws, &a), "one plain\n", "typed into the editor");
+    assert_eq!(std::fs::read_to_string(&a).unwrap(), "one plain\n", "auto-save works before the rename");
+    // ⇧F6 in the tree (ui/files.rs: the file is renamed, then files_moved)
+    std::fs::rename(&a, &b).unwrap();
+    cx.update(|cx| ws.update(cx, |w, cx| w.files_moved(&a, &b, cx))); frame(cx, h);
+    assert!(cx.read(|cx| ws.read(cx).editors.docs.contains_key(&b)), "the editor followed the file");
+    typed(cx, &b, "two ");
+    let (shown, disk, dirty, old_back) = (ed(cx, &ws, &b), std::fs::read_to_string(&b).unwrap(), cx.read(|cx| ws.read(cx).editors.is_dirty(&b, cx)), std::path::Path::new(&a).exists());
+    let _ = std::fs::remove_dir_all(&root);
+    assert!(!old_back, "the old name came back");
+    assert_eq!(shown, "two one plain\n", "typed into the renamed editor");
+    assert!(disk == shown && !dirty, "typed after the rename and not saved by itself: the editor shows {shown:?}, the disk has {disk:?}, the editor counts as unsaved: {dirty}");
+}
+
+/// Final check X2 (new in 43668b7): a tab whose file could not be shown is remembered in `editors.failed` so the frame
+/// does not try again every frame. Nothing but a click on the tab takes it out again (the comment in the frame says
+/// "until it changes"; `fs_apply` and `fs_resync` do not look at `failed`). A tab that comes back after a restart
+/// while its file is not there (another branch is checked out, a volume not mounted yet, the file made a moment
+/// later) says "No file open" under its selected tab for good, also after the file is there and Tern has read the
+/// disk again. Before 43668b7 the frame tried on every frame, so the file showed as soon as it was there.
+/// Fix: `fs_apply` removes a changed path from `failed` (and `fs_resync` clears it).
+#[gpui_kit::test]
+fn fin_a_tab_whose_file_was_missing_shows_it_once_it_is_there(cx: &mut TestAppContext) {
+    let (mut st, root) = ftr_root("fin-missing");
+    let late = format!("{root}/late.txt");
+    st["projects"][0]["tabs"] = json!([{"path": late}]); st["projects"][0]["active"] = json!(late);
+    let (h, ws) = open(cx, st); frame(cx, h); frame(cx, h);
+    assert!(!cx.read(|cx| ws.read(cx).editors.docs.contains_key(&late)), "nothing to show yet");
+    // git checkout brings the file; the watcher reports it, and the user comes back to Tern (both read the disk again)
+    std::fs::write(&late, "here now\n").unwrap();
+    cx.update(|cx| ws.update(cx, |w, cx| { w.fs_apply(&root, &[late.clone()], false, false, cx); w.fs_resync(cx); }));
+    for _ in 0..5 { frame(cx, h); }
+    let shown = cx.read(|cx| ws.read(cx).editors.docs.contains_key(&late));
+    let d = ftr_drawn(cx, h);
+    let _ = std::fs::remove_dir_all(&root);
+    assert!(shown, "the file is there and the disk was read again, the selected tab still shows no editor (drawn: {:?})", d.iter().filter(|k| k.starts_with("tab:")).collect::<Vec<_>>());
+}
+
+/// Final check X3 (new in 43668b7, the N9 fix): `Saved` for an editor with no unsaved edits that shows another text
+/// than the one written puts the written text in the editor. That is right for a write from elsewhere (/export). It is
+/// wrong for the editor's OWN save when the user went back to the last saved text while that save was on its way or
+/// waiting: type a line (auto-save sends it; the other machine is away, so it waits), undo it (the editor shows the
+/// saved text again, so it counts as clean), the machine comes back, the waiting save is written, and its answer puts
+/// the undone line back into the editor. Before 43668b7 the editor kept what the user sees and counted as unsaved.
+/// Fix: tell the editor's own saves from other writers (remember the text each editor last sent; `Saved` with that
+/// text is `confirm`, never `set_text`).
+#[gpui_kit::test]
+fn fin_an_undo_while_a_save_waits_is_not_taken_back(cx: &mut TestAppContext) {
+    use crate::core::remote;
+    let _g = remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let home = remote::testkit::home("fin-undo", "/usr/bin/false");
+    let d = home.dir.join("proj"); std::fs::create_dir_all(&d).unwrap();
+    let f = d.join("app.txt"); std::fs::write(&f, "v1\n").unwrap();
+    let root = remote::join(&home.id, &d.to_string_lossy());
+    let path = format!("{root}/app.txt");
+    let mut st = state(json!([]), json!({}));
+    st["projects"][0]["root"] = json!(root);
+    st["layout"]["claudeOpen"] = json!(false);
+    let (h, ws) = open(cx, st);
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.open_file(&path, window, cx))).unwrap();
+    wait_for(cx, h, "the file of the other machine opened", |cx| cx.read(|cx| ws.read(cx).editors.docs.contains_key(&path)));
+    let set = |cx: &mut TestAppContext, text: &str| { let text = text.to_string(); cx.update_window(h, |_, window, cx| { let s = ws.read(cx).editors.docs[&path].state.clone(); s.update(cx, |x, cx| x.set_value(text, window, cx)); }).unwrap(); cx.run_until_parked(); };
+    // the other machine is away; I type a line and it is saved (it waits)
+    remote::disconnect(&home.id);
+    set(cx, "a line I typed\nv1\n");
+    cx.update(|cx| ws.update(cx, |w, cx| w.flush_saves(cx)));
+    assert_eq!(remote::pending_saves(&home.id), 1, "the save waits");
+    // I undo it: the editor shows the saved text again
+    set(cx, "v1\n");
+    assert!(!cx.read(|cx| ws.read(cx).editors.is_dirty(&path, cx)));
+    // the machine is back: the waiting save is written there, and its answer comes
+    remote::reconnect(&home.id);
+    wait_for(cx, h, "the waiting save was written", |_| std::fs::read_to_string(&f).unwrap() == "a line I typed\nv1\n");
+    for _ in 0..20 { cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.pump_remote(window, cx))).unwrap(); frame(cx, h); std::thread::sleep(std::time::Duration::from_millis(20)); }
+    let shown = ed(cx, &ws, &path);
+    remote::drop_link(&home.id); let _ = remote::take_ui(); let _ = std::fs::remove_dir_all(&home.dir);
+    assert_eq!(shown, "v1\n", "the line I had undone is back in the editor");
 }

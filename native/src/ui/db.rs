@@ -296,6 +296,9 @@ impl Workspace {
         // ⌘Q while Claude works: the same question as the red button (it says what stops)
         let working = self.saved.projects.iter().any(|p| p.sessions.iter().any(|s| s.convo.status == crate::core::session::Status::Working));
         if working && !self.db.quit_ok { self.ask_quit(cx); return }
+        // saves not yet written on another machine: the same question (they are lost otherwise)
+        let remote = crate::core::remote::unsaved_remote() + self.editors.changed.iter().filter(|p| crate::core::remote::is_remote(p)).count();
+        if remote > 0 && !self.db.quit_ok { self.ask_quit(cx); return }
         let n = self.db_pending();
         if n == 0 || self.db.quit_ok { cx.quit(); return }
         self.center = crate::ui::shell::Center::Database;

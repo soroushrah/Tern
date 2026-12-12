@@ -241,7 +241,12 @@ pub fn read_async(path: &str) {
 static BASES: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
 /// An editor shows this text of the file now (opened, reloaded, or the other machine's version chosen).
 pub fn seen(path: &str, text: &str) { seen_hash(path, proto::text_hash(text)); }
-fn seen_hash(path: &str, h: String) { BASES.lock().unwrap().get_or_insert_with(HashMap::new).insert(path.to_string(), h); }
+fn seen_hash(path: &str, h: String) { if let Some(m) = UNANSWERED.lock().unwrap().as_mut() { m.remove(path); } BASES.lock().unwrap().get_or_insert_with(HashMap::new).insert(path.to_string(), h); }
+/// A file was renamed or moved: its base and a waiting save follow it.
+pub fn moved(from: &str, to: &str) {
+    if let Some(m) = BASES.lock().unwrap().as_mut() { if let Some(b) = m.remove(from) { m.insert(to.to_string(), b); } }
+    if let Some(m) = PENDING.lock().unwrap().as_mut() { if let Some(w) = m.remove(from) { m.insert(to.to_string(), w); } }
+}
 /// The file's tab closed: its base is forgotten, unless a save of it is still on its way or waiting (it is checked
 /// against what the user saw when it was made).
 pub fn forget(path: &str) {
@@ -286,7 +291,9 @@ fn next_write(p: &str) -> Option<(String, bool)> {
     q
 }
 /// An error that means the link went away (not the other machine saying no).
-fn link_lost(e: &str) -> bool { let e = e.to_lowercase(); ["connection", "not connected", "did not answer", "lost", "timed out", "time out", "offline", "away", "closed"].iter().any(|w| e.contains(w)) }
+/// Only this Tern's own words for a link that went away (client.rs): an error of the other machine's disk with similar
+/// words ("Operation timed out", "Socket is not connected") is said, never silently kept waiting.
+fn link_lost(e: &str) -> bool { e == "The connection to the other Mac was lost" || e.starts_with("The other Mac is not connected") || e == "not connected to the other Mac" || e == "closed" || e.starts_with("Waiting for the other Mac") }
 fn send_write(p: String, t: String, force: bool, base: Option<String>) {
     let path = p.clone(); let t2 = t.clone(); let b2 = base.clone();
     ask(&path, move |hp| Op::Write { path: hp.into(), text: t, base }, move |id, r| {
@@ -307,6 +314,7 @@ fn send_write(p: String, t: String, force: bool, base: Option<String>) {
             }
             // changed there since this Tern saw it: nothing is overwritten; the editor keeps the text and asks
             Err(e) if e.starts_with("conflict") => {
+                if let Some(m) = UNANSWERED.lock().unwrap().as_mut() { m.remove(&p); }
                 let newest = INFLIGHT.lock().unwrap().as_mut().and_then(|m| m.remove(&p)).flatten().map(|x| x.0).unwrap_or(t2);
                 emit(RemoteUi::Saved { path: p, err: Some("conflict".into()), text: newest });
             }
@@ -1608,5 +1616,43 @@ mod base_tests {
         wait("nothing is on its way", || !inflight(&path));
         let n = take_ui().len(); let _ = n;
         drop_link(&home.id); let _ = std::fs::remove_dir_all(&home.dir);
+    }
+
+    // ------------------------------------------------------------------ final check of 0.6.0 (plans/review-0.6.0-final.md)
+    /// Final check X4 (new in 43668b7): the hash kept for a save whose answer was lost (UNANSWERED) is taken out only
+    /// when a later save of the file is written, or when a refusal names exactly that hash. A refusal that names
+    /// another text leaves it there, and so does "Load Their Version". From then on a change made there by someone
+    /// else that happens to leave the file with the text of that old save (git checkout or a revert there, Claude
+    /// putting a line back) is taken for this Tern's own save: the next save is written over it with no question.
+    /// What is replaced has the text the user once typed, so the loss is small; the rule "never without a question"
+    /// is broken all the same.
+    /// Fix: forget the file's UNANSWERED entry when a refusal with another text arrives, and when an editor takes a
+    /// text (`seen`).
+    #[test]
+    fn a_change_there_is_not_taken_for_an_old_save_of_mine() {
+        let _g = testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (home, f, path) = opened("stalehash", "v1\n");
+        let _ = take_ui();
+        // away: my save waits (it never reached the other machine)
+        disconnect(&home.id);
+        write_async(&path, "mine\n");
+        assert_eq!(pending_saves(&home.id), 1, "the save waits");
+        // Claude changes the file there; back online my save is refused, and I take their version
+        std::fs::write(&f, "Claude's\n").unwrap();
+        reconnect(&home.id);
+        let t = std::time::Instant::now(); let mut evs = vec![];
+        while conflicts(&evs, &path) == 0 && t.elapsed().as_secs() < 10 { evs.extend(take_ui()); std::thread::sleep(std::time::Duration::from_millis(20)); }
+        assert_eq!(conflicts(&evs, &path), 1, "the waiting save is refused");
+        seen(&path, "Claude's\n"); // Load Their Version
+        // later, someone there leaves the file with the text my refused save had (a revert, git checkout); I am typing
+        std::fs::write(&f, "mine\n").unwrap();
+        write_async(&path, "Claude's, and a line of mine\n");
+        let t = std::time::Instant::now(); let mut evs = vec![];
+        while t.elapsed().as_secs() < 5 && conflicts(&evs, &path) == 0 && std::fs::read_to_string(&f).unwrap() == "mine\n" { evs.extend(take_ui()); std::thread::sleep(std::time::Duration::from_millis(20)); }
+        std::thread::sleep(std::time::Duration::from_millis(200)); evs.extend(take_ui());
+        let (now, asked) = (std::fs::read_to_string(&f).unwrap(), conflicts(&evs, &path));
+        drop_link(&home.id); let _ = take_ui(); let _ = std::fs::remove_dir_all(&home.dir);
+        if let Some(m) = UNANSWERED.lock().unwrap().as_mut() { m.remove(&path); }
+        assert!(asked == 1 && now == "mine\n", "the file changed there since I last saw it and my save went over it with no question: {asked} question(s), the file has {now:?}");
     }
 }

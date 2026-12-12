@@ -390,7 +390,11 @@ impl Workspace {
         }
         if self.open_view(path) { return Ok(()) }
         match self.editors.open(path, window, cx, |w: &mut Workspace, p: &str, cx| { if w.saved.settings.auto_save { w.schedule_save(p.to_string(), cx); } w.lsp_changed(p, cx); cx.notify(); }) {
-            Ok(()) => { if let Some(st) = self.editors.docs.get(path).map(|d| d.state.clone()) { self.attach_lsp(path, &st, cx); } Ok(()) }
+            Ok(()) => {
+                if let Some(text) = self.editors.carry.remove(path) { self.editors.set_unsaved(path, text, window, cx); }
+                if let Some(st) = self.editors.docs.get(path).map(|d| d.state.clone()) { self.attach_lsp(path, &st, cx); }
+                Ok(())
+            }
             // a name that says text, content that is not (or too large to edit): the card, never a dead end
             Err(e) if e.contains("non-UTF-8") || e.contains("larger than") => {
                 let kind = crate::core::filetypes::of(path).map(|x| x.1).filter(|k| !k.is_text()).unwrap_or(crate::core::filetypes::Kind::Binary);
@@ -409,6 +413,7 @@ impl Workspace {
         let Some(path) = self.project().and_then(|p| p.active.clone()) else { return };
         if self.editors.views.contains_key(&path) { return } // a picture or card: nothing to save
         let remote = crate::core::remote::is_remote(&path);
+        if remote && self.editors.changed.contains(&path) { self.flash("Choose which version to keep first: Load Their Version, Keep Mine or Discard Mine", cx); return }
         match self.editors.save(&path, cx) { Ok(()) => { self.saved_file(&path, true, cx); self.refresh_git(); self.flash(if remote { "Saving on the other machine…" } else { "Saved" }, cx); } Err(e) => self.flash(&e, cx) }
     }
     /// After a file is written: tell its language server, and reformat it when "Reformat on save" is on (an explicit ⌘S).
@@ -432,7 +437,7 @@ impl Workspace {
     }
     pub fn close_tab(&mut self, path: &str, cx: &mut Context<Self>) {
         // a question is open about this file (it changed on the other machine): closing would lose the user's text
-        if self.editors.changed.contains(path) && crate::core::remote::is_remote(path) { self.flash("Choose which version to keep first: Load Their Version or Keep Mine", cx); return }
+        if self.editors.changed.contains(path) && crate::core::remote::is_remote(path) { self.flash("Choose which version to keep first: Load Their Version, Keep Mine or Discard Mine", cx); return }
         if self.editors.views.contains_key(path) { crate::ui::viewer::forget_picture(path, cx); }
         if self.editors.is_dirty(path, cx) { let _ = self.editors.save(path, cx); }
         self.editors.close(path);

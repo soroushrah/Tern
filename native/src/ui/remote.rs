@@ -164,9 +164,10 @@ impl Workspace {
             RemoteUi::File { path, text } => {
                 if self.remote.opening.remove(&path) {
                     match text {
-                        Ok(t) => { remote::seen(&path, &t); self.editors.views.remove(&path); self.editors.open_text(&path, t, window, cx, |w: &mut Workspace, p: &str, cx| { if w.saved.settings.auto_save { w.schedule_save(p.to_string(), cx); } w.lsp_changed(p, cx); cx.notify(); });
+                        Ok(t) => { remote::seen(&path, &t); self.editors.views.remove(&path); let carried = self.editors.carry.remove(&path); self.editors.open_text(&path, t, window, cx, |w: &mut Workspace, p: &str, cx| { if w.saved.settings.auto_save { w.schedule_save(p.to_string(), cx); } w.lsp_changed(p, cx); cx.notify(); });
                             // a refused save of this file: the user's text comes back as unsaved edits, with the question
                             if let Some(mine) = self.remote.refused.remove(&path) { self.editors.set_unsaved(&path, mine, window, cx); self.editors.changed.insert(path.clone()); }
+                            else if let Some(mine) = carried { self.editors.set_unsaved(&path, mine, window, cx); }
                             if let Some(st) = self.editors.docs.get(&path).map(|d| d.state.clone()) { self.attach_lsp(&path, &st, cx); }
                             self.open_file(&path, window, cx); }
                         // a refused save of a file that cannot be read there (removed): the user's text still gets an
@@ -196,9 +197,15 @@ impl Workspace {
             // written there: an editor showing that text (or edited since) counts it as saved; one with no edits that
             // shows something else takes what was written (another writer here, e.g. /export, wrote the file)
             RemoteUi::Saved { path, err: None, text } => {
+                // one of this editor's own saves: it and the ones sent before it are answered
+                let mine = match self.editors.sent.get_mut(&path).and_then(|v| v.iter().position(|t| *t == text).map(|i| (v, i))) { Some((v, i)) => { v.drain(..=i); true } None => false };
                 let state = self.editors.docs.get(&path).map(|d| (d.state.read(cx).value().to_string(), d.saved.clone()));
                 match state {
-                    Some((now, saved)) if now != text && now == saved => { self.editors.set_text(&path, text.clone(), window, cx); remote::seen(&path, &text); }
+                    // this editor's own save: what it sent is saved now (edits or an undo made since stay as they are)
+                    Some(_) if mine => self.editors.confirm(&path, &text),
+                    // another writer here (e.g. /export): an editor with no edits shows it; one with edits asks
+                    Some((now, saved)) if now == saved => { if now != text { self.editors.set_text(&path, text.clone(), window, cx); remote::seen(&path, &text); } }
+                    Some((now, _)) if now != text => { self.editors.changed.insert(path.clone()); }
                     Some(_) => self.editors.confirm(&path, &text),
                     None => {}
                 }
