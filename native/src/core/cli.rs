@@ -6,6 +6,7 @@ pub const SCRIPT: &str = include_str!("../../../scripts/tern");
 pub const DEST: &str = "/usr/local/bin/tern";
 
 pub fn install() -> Result<String, String> {
+    if !cfg!(target_os = "macos") { return Err("The tern command is installed with the Mac app".into()) }
     use std::os::unix::fs::PermissionsExt;
     let direct = std::fs::create_dir_all("/usr/local/bin").and_then(|_| std::fs::write(DEST, SCRIPT)).and_then(|_| std::fs::set_permissions(DEST, std::fs::Permissions::from_mode(0o755)));
     if direct.is_ok() { return Ok(DEST.into()) }

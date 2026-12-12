@@ -47,8 +47,10 @@ pub fn join(id: &str, host_path: &str) -> String { format!("{SCHEME}{id}{host_pa
 
 /// This Mac's name, as others see it when it asks to come in ("Soroush's MacBook Pro").
 pub fn computer_name() -> String {
-    std::process::Command::new("scutil").args(["--get", "ComputerName"]).output().ok().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "Mac".into())
+    #[cfg(target_os = "macos")] { std::process::Command::new("scutil").args(["--get", "ComputerName"]).output().ok().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).filter(|s| !s.is_empty()).unwrap_or_else(|| "Mac".into()) }
+    // Linux: the machine's host name ("web-1")
+    #[cfg(not(target_os = "macos"))] { std::fs::read_to_string("/etc/hostname").ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+        .or_else(|| std::process::Command::new("hostname").output().ok().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).filter(|s| !s.is_empty())).unwrap_or_else(|| "Linux server".into()) }
 }
 
 /// The ID shown to people: the public key in hex, as iroh writes it.
@@ -517,8 +519,9 @@ fn deliver(sid: String, ev: SessEv) {
     }
     if matches!(ev, SessEv::Exited(_)) { if let Some(m) = RSESS.lock().unwrap().as_mut() { m.remove(&sid); } }
     // the session's Claude (on the other Mac) uses one of Tern's tools that this window answers
-    if let SessEv::Line(l) = &ev { if l.starts_with(host::ASK_LINE) {
-        if let Ok(v) = serde_json::from_str::<serde_json::Value>(l) {
+    // (told by its type, not by how its text starts: JSON's key order is not something to count on)
+    if let SessEv::Line(l) = &ev { if l.contains(host::ASK_TYPE) {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(l).map_err(|_| ()).and_then(|v| if v["type"] == "tern_ask" { Ok(v) } else { Err(()) }) {
             let cwd = RSESS_CWD.lock().unwrap().as_ref().and_then(|m| m.get(&sid).cloned()).unwrap_or_default();
             std::thread::spawn(move || {
                 let mut args = v["args"].clone(); if let Some(o) = args.as_object_mut() { o.insert("_cwd".into(), serde_json::json!(cwd)); o.insert("_sid".into(), serde_json::json!(sid.clone())); }
@@ -527,8 +530,8 @@ fn deliver(sid: String, ev: SessEv) {
                 let mut a = serde_json::json!({"n": v["n"]}); match r { Ok(t) => a["ok"] = serde_json::json!(t), Err(e) => a["err"] = serde_json::json!(e) }
                 let _ = call(&cwd, "tool_reply", a);
             });
+            return
         }
-        return
     } }
     let e = match ev { SessEv::Line(l) => EngineEv::Line(l), SessEv::Stderr(e) => EngineEv::Stderr(e), SessEv::Exited(c) => EngineEv::Exited(c), SessEv::Bytes(_) => return };
     if let Some(tx) = ENGINE_TX.lock().unwrap().as_ref() { let _ = tx.unbounded_send((sid, e)); }
@@ -1232,6 +1235,8 @@ mod helper_tests {
         files::checkpoint_restore(root.clone(), before).unwrap();
         assert!(std::fs::read_to_string(d.join("src/app.py")).unwrap().contains("class Shop"), "restored on the other Mac");
         std::fs::write(d.join("new.txt"), "x").unwrap();
+        // (a machine with no git identity, as a fresh server or CI: the commit's author comes from the environment)
+        for (k, v) in [("GIT_AUTHOR_NAME", "t"), ("GIT_AUTHOR_EMAIL", "t@t"), ("GIT_COMMITTER_NAME", "t"), ("GIT_COMMITTER_EMAIL", "t@t")] { if std::env::var(k).is_err() { unsafe { std::env::set_var(k, v); } } }
         files::commit(&root, "from the laptop").unwrap();
         assert!(String::from_utf8_lossy(&std::process::Command::new("git").args(["log", "-1", "--format=%s"]).current_dir(&d).output().unwrap().stdout).contains("from the laptop"));
         assert!(files::history(&root).is_empty() || true, "past sessions answer (none here)");
@@ -1654,5 +1659,44 @@ mod base_tests {
         drop_link(&home.id); let _ = take_ui(); let _ = std::fs::remove_dir_all(&home.dir);
         if let Some(m) = UNANSWERED.lock().unwrap().as_mut() { m.remove(&path); }
         assert!(asked == 1 && now == "mine\n", "the file changed there since I last saw it and my save went over it with no question: {asked} question(s), the file has {now:?}");
+    }
+}
+
+#[cfg(test)]
+mod name_tests {
+    /// The name the other side sees for this machine: one line, never empty (on Linux its host name).
+    #[test]
+    fn this_machine_has_a_name() {
+        let n = super::computer_name();
+        assert!(!n.is_empty() && n == n.trim() && !n.contains('\n'), "{n:?}");
+        // Linux: the name in /etc/hostname when there is one (what `hostnamectl` sets)
+        #[cfg(not(target_os = "macos"))]
+        if let Some(h) = std::fs::read_to_string("/etc/hostname").ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) { assert_eq!(n, h); }
+    }
+}
+
+#[cfg(test)]
+mod ask_line_tests {
+    use super::*;
+    /// Review 0.6.1, finding M2: a line of the session that is not a question for the window, but has "tern_ask" in it
+    /// as a value (Claude searching Tern's own code: Grep with the pattern tern_ask), is part of the conversation.
+    #[test]
+    fn a_line_that_only_mentions_tern_ask_still_reaches_the_chat() {
+        use crate::core::engine::EngineEv;
+        let sid = format!("review-ask-{}", std::process::id());
+        let grep = r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t1","name":"Grep","input":{"pattern":"tern_ask"}}]}}"#;
+        for _ in 0..50 {
+            let (tx, mut rx) = futures::channel::mpsc::unbounded();
+            let old = ENGINE_TX.lock().unwrap().replace(tx);
+            for l in ["first", grep, "last"] { deliver(sid.clone(), SessEv::Line(l.to_string())); }
+            *ENGINE_TX.lock().unwrap() = old;
+            let mut got = vec![];
+            while let Ok(Some((s, ev))) = rx.try_next() { if let EngineEv::Line(l) = ev { if s == sid { got.push(l); } } }
+            // (another test started a session meanwhile and took the channel: once more)
+            if got.first().map(String::as_str) != Some("first") || got.last().map(String::as_str) != Some("last") { continue }
+            assert_eq!(got, vec!["first", grep, "last"], "the line with Claude's tool call was dropped");
+            return
+        }
+        panic!("the channel was never this test's");
     }
 }

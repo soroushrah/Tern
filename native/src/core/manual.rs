@@ -97,6 +97,7 @@ mod tests {
     }
     /// Every Settings section and every option label shown there is in the settings topic.
     #[test]
+    #[cfg(feature = "ui")]
     fn every_settings_section_is_in_the_manual() {
         let s = TOPICS.iter().find(|t| t.0 == "settings").unwrap().3;
         let missing: Vec<&str> = crate::ui::overlays::SETTINGS_TABS.iter().map(|x| x.1).filter(|t| !s.contains(t)).collect();

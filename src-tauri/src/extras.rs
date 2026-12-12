@@ -164,7 +164,7 @@ pub async fn lsp_install(lang: String) -> Result<String, String> {
         _ => return Err("unknown language".into()),
     };
     let _ = fs::create_dir_all(servers_dir());
-    let o = Command::new("/bin/zsh").args(["-lc", &script]).env("PATH", full_path()).output().map_err(|e| e.to_string())?;
+    let o = Command::new(if cfg!(target_os = "macos") { "/bin/zsh" } else { "/bin/bash" }).args(["-lc", &script]).env("PATH", full_path()).output().map_err(|e| e.to_string())?;
     let text = format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
     if o.status.success() { Ok(text) } else { Err(text) }
 }
@@ -185,7 +185,7 @@ pub fn term_open<R: tauri::Runtime>(app: AppHandle<R>, state: State<Terms>, id: 
         return Ok(());
     }
     let pair = native_pty_system().openpty(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 }).map_err(|e| e.to_string())?;
-    let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into());
+    let shell = std::env::var("SHELL").unwrap_or_else(|_| if cfg!(target_os = "macos") { "/bin/zsh".into() } else { "/bin/bash".into() });
     let mut cmd = CommandBuilder::new(shell);
     // Interactive login shell so nvm/asdf/etc. from .zprofile and .zshrc are on PATH; with `command` it runs that and exits.
     cmd.arg("-l");
@@ -429,7 +429,7 @@ pub async fn format_file(root: String, path: String) -> Result<String, String> {
     let mut found = formatter_for(Path::new(&root), Path::new(&path));
     if found.is_none() {
         let script = formatter_install_script(&ext).ok_or("No formatter for this file type")?;
-        let o = Command::new("/bin/zsh").args(["-lc", &script]).env("PATH", full_path()).output().map_err(|e| e.to_string())?;
+        let o = Command::new(if cfg!(target_os = "macos") { "/bin/zsh" } else { "/bin/bash" }).args(["-lc", &script]).env("PATH", full_path()).output().map_err(|e| e.to_string())?;
         found = formatter_for(Path::new(&root), Path::new(&path));
         if found.is_none() { return Err(format!("Could not set up a formatter automatically: {}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)).chars().take(300).collect::<String>()); }
     }
@@ -581,7 +581,7 @@ pub fn slash_commands_impl(root: &str, home: &str) -> Vec<Slash> {
 pub async fn shell_exec(cwd: String, cmd: String) -> Result<String, String> {
     tauri::async_runtime::spawn_blocking(move || {
         use std::process::{Command, Stdio};
-        let mut c = Command::new("/bin/zsh").args(["-lc", &cmd]).current_dir(&cwd).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| e.to_string())?;
+        let mut c = Command::new(if cfg!(target_os = "macos") { "/bin/zsh" } else { "/bin/bash" }).args(["-lc", &cmd]).current_dir(&cwd).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| e.to_string())?;
         let t0 = std::time::Instant::now();
         loop {
             if c.try_wait().map_err(|e| e.to_string())?.is_some() { break; }

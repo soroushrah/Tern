@@ -257,8 +257,8 @@ async fn handle(inner: &Arc<Inner>, guest: &str, no: u64, tx: &mpsc::UnboundedSe
         Op::GitStatus { root } => json!(blocking(move || Ok(fsx::git_status(&root))).await?),
         Op::GitBranch { root } => json!(blocking(move || Ok(fsx::git_branch(&root))).await?),
         Op::GitShowHead { root, path } => json!(blocking(move || Ok(fsx::git_show_head(&root, &path))).await?),
-        Op::Patch { root, a, b } => json!(blocking(move || Ok(match a { Some(a) => crate::ui::review::patch_for(&root, Some(&crate::ui::review::ReviewReq { title: String::new(), cwd: root.clone(), a, b, files: vec![], wt_sid: None })), None => crate::ui::review::patch_for(&root, None) })).await?),
-        Op::Review { root, act, file, a, b, modified } => json!(blocking(move || if act == "revert" { crate::ui::review::revert_lines(&root, &file, a, b, modified).map(|n| format!("Reverted {n} change{}", if n == 1 { "" } else { "s" })) } else { crate::ui::review::file_act(&root, &file, &act) }).await?),
+        Op::Patch { root, a, b } => json!(blocking(move || Ok(match a { Some(a) => crate::core::review::patch_for(&root, Some(&crate::core::review::ReviewReq { title: String::new(), cwd: root.clone(), a, b, files: vec![], wt_sid: None })), None => crate::core::review::patch_for(&root, None) })).await?),
+        Op::Review { root, act, file, a, b, modified } => json!(blocking(move || if act == "revert" { crate::core::review::revert_lines(&root, &file, a, b, modified).map(|n| format!("Reverted {n} change{}", if n == 1 { "" } else { "s" })) } else { crate::core::review::file_act(&root, &file, &act) }).await?),
         Op::Start { sid, args, cwd, model } => {
             let key = format!("{guest}/{sid}");
             let running = inner.sess.lock().unwrap().get(&key).is_some_and(|s| !s.done);
@@ -333,7 +333,7 @@ static SINKS: Mutex<Option<HashMap<String, (u32, Sink)>>> = Mutex::new(None);
 static ASKS: Mutex<Option<HashMap<u64, oneshot::Sender<Result<String, String>>>>> = Mutex::new(None);
 static ASK_NEXT: AtomicU64 = AtomicU64::new(1);
 /// The first word of a line that is a question for the window of the Mac that started the session (never Claude output).
-pub const ASK_LINE: &str = "{\"type\":\"tern_ask\"";
+pub const ASK_TYPE: &str = "\"tern_ask\"";
 /// A session Claude runs in here for another Mac.
 pub fn hosted(sid: &str) -> bool { !sid.is_empty() && SINKS.lock().unwrap().as_ref().is_some_and(|m| m.contains_key(sid)) }
 /// Ask the window of the Mac that started the session `sid` (its web panel, terminals, editor): the question goes with
@@ -396,7 +396,7 @@ fn spawn_pty(inner: &Arc<Inner>, key: &str, tid: &str, cwd: &str, cmd: Option<&s
     use portable_pty::{native_pty_system, CommandBuilder, PtySize};
     use std::io::Read;
     let pair = native_pty_system().openpty(PtySize { rows: rows.max(2), cols: cols.max(10), pixel_width: 0, pixel_height: 0 }).map_err(|e| e.to_string())?;
-    let mut c = CommandBuilder::new(std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into()));
+    let mut c = CommandBuilder::new(crate::core::fsx::user_shell());
     c.arg("-l"); if let Some(x) = cmd { c.arg("-i"); c.arg("-c"); c.arg(x); }
     c.cwd(cwd); c.env("TERM", "xterm-256color"); c.env("PATH", crate::backend::extras::full_path());
     // builds (Gradle, Xcode) need this Mac's JDK and SDK
@@ -447,7 +447,7 @@ pub fn call(f: &str, a: &serde_json::Value) -> Result<serde_json::Value, String>
             json!({ "files": fl, "syms": syms })
         }
         "search_text" => json!(files::search::search_text_impl(&s("root"), &s("q"), b("case"), a["limit"].as_u64().unwrap_or(300) as usize, b("include"))),
-        "run_info" => { let root = s("root"); json!([files::run::project_info_impl(&root), files::run::toolchain_impl(&root, &s("jh"), &s("ah")), crate::ui::overlays::detect_tasks(&root)]) }
+        "run_info" => { let root = s("root"); json!([files::run::project_info_impl(&root), files::run::toolchain_impl(&root, &s("jh"), &s("ah")), crate::core::tasks::detect_tasks(&root)]) }
         "checkpoint_create" => json!(files::agents::checkpoint_create(s("cwd"), s("label"))),
         "checkpoint_restore" => json!(files::agents::checkpoint_restore(s("cwd"), s("sha"))?),
         "checkpoint_files" => json!(files::agents::checkpoint_files(s("cwd"), s("before"), a["after"].as_str().map(str::to_string))?),
