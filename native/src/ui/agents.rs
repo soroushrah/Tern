@@ -342,7 +342,8 @@ impl Workspace {
                 .children(crate::core::automation::templates().into_iter().take(4).enumerate().map(|(i, (title, words))| { let w2 = words.to_string();
                     self.card(t, format!("ag-idea-{i}")).cursor_pointer().hover(|s| s.border_color(t.bd2)).child(div().font_weight(FontWeight::MEDIUM).child(title.to_string())).child(div().text_size(px(12.5)).text_color(t.mu).child(words.to_string()))
                         .on_click(cx.listener(move |w, _, _, cx| w.agents_ask_claude(&w2, cx))).into_any_element() }))
-                .child(div().text_size(px(12.)).text_color(t.fa).child("Click one to have Claude set it up with you, or type what you need in the box on the left. For a team: \"Make this session the manager and give it 3 workers: Opus for hard parts, two Sonnet.\"")));
+                .child(div().flex().flex_wrap().items_center().gap(px(10.)).child(div().flex_1().min_w(px(200.)).text_size(px(12.)).text_color(t.fa).child("Click one to have Claude set it up with you, or type what you need in the box on the left. For a team: \"Make this session the manager and give it 3 workers: Opus for hard parts, two Sonnet.\""))
+                    .child(ghost(t).id("ag-ideas-me").relative().child(probe("ag-ideas-me")).flex().items_center().gap(px(6.)).child(icon("spark", 11., t.clay)).child("Ideas for me").on_click(cx.listener(|w, _, _, cx| w.agents_ask_claude(IDEAS_FOR_ME, cx))))));
         }
         col.into_any_element()
     }
@@ -378,6 +379,7 @@ impl Workspace {
                 .child(btn("au-run").child(icon("play", 11., t.mu)).child("Run now").on_click(cx.listener(move |w, _, _, cx| { let n = crate::core::team::now(); if let Some(r) = w.auto_start(&i2, crate::core::automation::Item { id: format!("manual-{n}"), title: "Run now".into(), ..Default::default() }, false, cx) { w.agents.sel_run = Some(r); } cx.notify(); })))
                 .when(matches!(a.trigger, Trigger::Watch { .. }), |d| { let ic = a.id.clone(); d.child(btn("au-check").child("Check now").tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Check the app once now and show what it finds (no runs start)").build(window, cx)).on_click(cx.listener(move |w, _, _, cx| w.auto_check_now(&ic, cx)))) })
                 .child(btn("au-test").child("Test").tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("A test run: it decides for real, but sends, starts and changes nothing; each step says what it would have done").build(window, cx)).on_click(cx.listener(move |w, _, _, cx| { let n = crate::core::team::now(); if let Some(r) = w.auto_start(&i5, crate::core::automation::Item { id: format!("test-{n}"), title: "Test run".into(), text: "A sample item for a test run".into(), ..Default::default() }, true, cx) { w.agents.sel_run = Some(r); } cx.notify(); })))
+                .child({ let i7 = a.id.clone(); btn("au-keep").child("Save as idea").on_click(cx.listener(move |w, _, _, cx| { let x = w.saved.automations.iter().find(|x| x.id == i7).cloned(); if let Some(x) = x { let words = if x.describe.trim().is_empty() { x.name.clone() } else { x.describe.clone() }; match w.idea_save(&x.name, &words, false) { Ok(_) => w.flash("Kept under My ideas (New automation)", cx), Err(e) => w.flash(&e, cx) } } })) })
                 .child(btn("au-edit").child(icon("spark", 11., t.clay)).child("Edit with Claude").on_click(cx.listener(move |w, _, _, cx| { let x = w.saved.automations.iter().find(|x| x.id == i3).cloned(); if let Some(x) = x { w.agents_ask_claude(&format!("Change my automation \"{}\" (id {}): (ask me what to change)", x.name, x.id), cx); } })))
                 .child(div().id("au-del").relative().child(probe("au-del")).cursor_pointer().h(px(28.)).px(px(8.)).flex().items_center().rounded(px(8.)).text_size(px(12.5)).text_color(t.fa).hover(|s| s.bg(t.hover).text_color(t.red)).child("Delete…")
                     .on_click(cx.listener(move |w, _, _, cx| { w.agents.confirm_delete = Some(i4.clone()); cx.notify(); }))))
@@ -391,19 +393,33 @@ impl Workspace {
                 .children(match pk { Ok(v) => v.into_iter().take(10).map(|i| div().text_color(t.mu).overflow_hidden().whitespace_nowrap().text_ellipsis().child(format!("{} · {}", i.title, if i.url.is_empty() { i.id } else { i.url }))).collect::<Vec<_>>(), Err(e) => vec![div().text_color(t.red).child(e)] })));
         // the flow: the trigger, then each step, lit by the run picked (its latest by default)
         let mut flow = div().flex().flex_col();
-        let node = |n: usize, label: &str, text: String, state: &str, last: bool| {
+        let node = |n: usize, label: &str, text: String, state: &str, last: bool, extra: Option<AnyElement>| {
             div().flex().gap(px(12.))
                 .child(div().w(px(26.)).flex_none().flex().flex_col().items_center().child(div().size(px(26.)).rounded(px(13.)).flex().items_center().justify_center().bg(t.island2).border_1().border_color(if state == "running" || state == "waiting" { run_color(t, state) } else { t.bd2 }).child(if state == "pending" || state.is_empty() { div().text_size(px(11.)).text_color(t.fa).child(if n == 0 { "▸".to_string() } else { n.to_string() }).into_any_element() } else { step_icon(t, state) }))
                     .when(!last, |d| d.child(div().w(px(2.)).flex_1().min_h(px(14.)).bg(if state == "done" { t.green.opacity(0.5) } else { t.bd }))))
-                .child(div().flex_1().min_w_0().pb(px(14.)).flex().flex_col().gap(px(2.)).child(div().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(t.fa).child(label.to_uppercase())).child(div().text_size(px(13.)).child(text)))
+                .child(div().flex_1().min_w_0().pb(px(14.)).flex().flex_col().gap(px(2.)).child(div().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(t.fa).child(label.to_uppercase())).child(div().text_size(px(13.)).child(text)).children(extra))
         };
-        flow = flow.child(node(0, "When", a.trigger.summary(), if run.is_some() { "done" } else { "" }, a.steps.is_empty()));
+        flow = flow.child(node(0, "When", a.trigger.summary(), if run.is_some() { "done" } else { "" }, a.steps.is_empty(), None));
         for (i, s) in a.steps.iter().enumerate() {
             let st = run.as_ref().and_then(|r| r.steps.get(i)).cloned().unwrap_or_default();
             let key = format!("flow-{}-{i}", a.id); let open = self.agents.asked.contains(&key);
             let long = s.full().chars().count() > 140;
-            let el = node(i + 1, s.label(), if open { s.full() } else { s.summary() }, &st, i + 1 == a.steps.len());
-            flow = flow.child(div().id(SharedString::from(key.clone())).when(long, |d| d.cursor_pointer().on_click(cx.listener(move |w, _, _, cx| { if !w.agents.asked.remove(&key) { w.agents.asked.insert(key.clone()); } cx.notify(); }))).child(el));
+            // what this step did in the selected run: one line; open, the whole of it, the words it used, and Run again from here
+            let note = run.as_ref().and_then(|r| r.notes.get(i)).cloned().filter(|n| !n.trim().is_empty());
+            let extra = run.as_ref().filter(|_| note.is_some() || open).map(|r| {
+                let used = crate::core::automation::fill(&s.full(), &r.item, r.report.as_deref());
+                let ended = !matches!(r.status.as_str(), "running" | "waiting");
+                let (aid2, rid2) = (a.id.clone(), r.id.clone());
+                div().flex().flex_col().gap(px(4.)).mt(px(2.))
+                    .when_some(note.clone(), |d, n| d.child(div().text_size(px(12.)).font_family(crate::theme::MONO).text_color(if st == "failed" { t.red } else { t.mu }).child(if open { n.chars().take(4000).collect::<String>() } else { one_line(&n, 140) })))
+                    .when(open && used != s.full(), |d| d.child(div().text_size(px(11.5)).text_color(t.fa).child(format!("In this run: {}", used.chars().take(1500).collect::<String>()))))
+                    .when(open && ended, |d| d.child(div().id(SharedString::from(format!("au-again-{i}"))).relative().child(probe(format!("au-again-{i}"))).cursor_pointer().text_size(px(12.)).text_color(t.clay).hover(|s| s.text_color(t.tx)).child("Run again from here")
+                        .on_click(cx.listener(move |w, _, _, cx| { cx.stop_propagation(); match w.auto_rerun_from(&aid2, &rid2, i, cx) { Ok(_) => w.flash(&format!("Running again from step {}", i + 1), cx), Err(e) => w.flash(&e, cx) } }))))
+                    .into_any_element()
+            });
+            let el = node(i + 1, s.label(), if open { s.full() } else { s.summary() }, &st, i + 1 == a.steps.len(), extra);
+            let can_open = long || run.is_some();
+            flow = flow.child(div().id(SharedString::from(key.clone())).relative().child(probe(key.clone())).when(can_open, |d| d.cursor_pointer().on_click(cx.listener(move |w, _, _, cx| { if !w.agents.asked.remove(&key) { w.agents.asked.insert(key.clone()); } cx.notify(); }))).child(el));
         }
         let lands = if a.steps.iter().any(|s| matches!(s, Step::Session { .. } | Step::Send { .. })) { "Then: its report goes to the Inbox (with the project's checks when it changed files)" } else if a.steps.iter().any(|s| matches!(s, Step::Act { .. })) { "Then: done (the Act step's answer is in the run)" } else { "Then: done (the run keeps its log)" };
         let proj = a.project.as_ref().map(|r| self.saved.projects.iter().find(|p| p.root.trim_end_matches('/') == r.trim_end_matches('/')).map(|p| p.name.clone()).unwrap_or_else(|| r.clone())).unwrap_or("the project shown".into());
@@ -430,15 +446,28 @@ impl Workspace {
     }
 
     fn agents_new(&mut self, t: &Theme, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        if self.agents.words.is_none() { self.agents.words = Some(cx.new(|cx| InputState::new(window, cx).placeholder("e.g. Every 5 minutes check ClickUp for new tasks assigned to me; for each, a Sonnet session in its own worktree does it and comments the result on the card"))); }
+        if self.agents.words.is_none() { self.agents.words = Some(cx.new(|cx| InputState::new(window, cx).placeholder("e.g. Every night at 2:00 run the tests 5 times; when one fails only sometimes, a session finds why and fixes it"))); }
         let words = self.agents.words.clone().unwrap();
+        let mine = self.ideas_all();
         let go = cx.listener(|w, _, _, cx| { let s = w.agents.words.as_ref().map(|i| i.read(cx).value().to_string()).unwrap_or_default(); w.agents_ask_claude(&s, cx); });
         div().flex().flex_col().gap(px(16.))
             .child(div().text_size(px(18.)).font_weight(FontWeight::SEMIBOLD).child("New automation"))
-            .child(div().text_size(px(13.)).text_color(t.mu).child("Say in your words what should happen and when. Claude asks what is missing, uses your app connectors (ClickUp, Teams, Slack, Jira, Telegram…), builds it, tests it and shows it here."))
+            .child(div().text_size(px(13.)).text_color(t.mu).child("Say in your words what should happen and when. Claude asks what is missing, uses the app connectors you have (your chat, issue tracker, email…, or none), builds it, tests it and shows it here."))
             .child(div().on_key_down(cx.listener(|w, e: &gpui_kit::KeyDownEvent, _, cx| { if e.keystroke.key == "enter" && e.keystroke.modifiers.platform { let s = w.agents.words.as_ref().map(|i| i.read(cx).value().to_string()).unwrap_or_default(); w.agents_ask_claude(&s, cx); } })).child(Input::new(&words)))
             .child(div().flex().items_center().gap(px(8.)).child(primary(t).id("au-build").relative().child(probe("au-build")).flex().items_center().gap(px(6.)).child(icon("spark", 12., t.on_clay)).child("Ask Claude to set it up").on_click(go)).child(div().text_size(px(12.)).text_color(t.fa).child("⌘↩")))
-            .child(self.section(t, "Or start from", None))
+            .child(div().flex().items_center().gap(px(10.)).child(div().flex_1().child(self.section(t, "Ideas for me", None)))
+                .child(ghost(t).id("au-ideas-me").relative().child(probe("au-ideas-me")).flex().items_center().gap(px(6.)).child(icon("spark", 11., t.clay)).child("Ask Claude for ideas").on_click(cx.listener(|w, _, _, cx| w.agents_ask_claude(IDEAS_FOR_ME, cx)))))
+            .child(div().text_size(px(12.5)).text_color(t.fa).child("Claude looks at this project and the app connectors you have, and keeps 3–5 ideas that fit you under My ideas. Click an idea to put it in the box; change it, then ask Claude."))
+            .when(!mine.is_empty(), |d| d.child(self.section(t, "My ideas", Some(mine.len())))
+                .children(mine.into_iter().enumerate().map(|(i, idea)| { let (w2, iid) = (idea.words.clone(), idea.id.clone());
+                    self.card(t, format!("au-my-{i}")).cursor_pointer().hover(|s| s.border_color(t.bd2))
+                        .child(div().flex().items_center().gap(px(8.)).child(div().flex_1().min_w_0().font_weight(FontWeight::MEDIUM).overflow_hidden().whitespace_nowrap().text_ellipsis().child(idea.title.clone()))
+                            .when(idea.shared, |d| d.child(div().flex_none().text_size(px(11.)).px(px(6.)).rounded(px(6.)).bg(t.chip).text_color(t.mu).child("shared in the project")))
+                            .child(div().id(SharedString::from(format!("au-my-x-{i}"))).relative().child(probe(format!("au-my-x-{i}"))).flex_none().p(px(3.)).rounded(px(5.)).hover(|s| s.bg(t.bd2)).child(icon("x", 11., t.fa))
+                                .on_click(cx.listener(move |w, _, _, cx| { cx.stop_propagation(); let _ = w.idea_delete(&iid); cx.notify(); }))))
+                        .child(div().text_size(px(12.5)).text_color(t.mu).child(idea.words.clone()))
+                        .on_click(cx.listener(move |w, _, window, cx| { if let Some(i) = w.agents.words.clone() { let v = w2.clone(); i.update(cx, |s, cx| s.set_value(v, window, cx)); } cx.notify(); })).into_any_element() })))
+            .child(self.section(t, "Ideas", None))
             .children(crate::core::automation::templates().into_iter().enumerate().map(|(i, (title, w))| { let w2 = w.to_string();
                 self.card(t, format!("au-tpl-{i}")).cursor_pointer().hover(|s| s.border_color(t.bd2)).child(div().font_weight(FontWeight::MEDIUM).child(title.to_string())).child(div().text_size(px(12.5)).text_color(t.mu).child(w.to_string()))
                     .on_click(cx.listener(move |w, _, window, cx| { if let Some(i) = w.agents.words.clone() { let v = w2.clone(); i.update(cx, |s, cx| s.set_value(v, window, cx)); } cx.notify(); })).into_any_element() }))
@@ -801,6 +830,41 @@ impl Workspace {
             if item.asked.is_empty() { "(see the report)".into() } else { item.asked.chars().take(4000).collect::<String>() }, item.summary.chars().take(6000).collect::<String>(), if item.files.is_empty() { "(see git diff)".into() } else { item.files.join(", ") }, wt.map(|w| format!("Its work is in the worktree {} (branch {}); compare it with {}.\n", w.path, w.branch, w.base)).unwrap_or_default());
         let _ = self.team_send(&pid, None, &sid, &format!("Review: {}", item.title.chars().take(50).collect::<String>()), &brief, None, cx);
         self.flash("A fresh Claude is reviewing it: its verdict comes to the Inbox", cx);
+    }
+}
+
+/// "Ideas for me": Claude suggests automations from this project and the connectors it really has, and keeps them.
+pub const IDEAS_FOR_ME: &str = "Suggest 3 to 5 automations that would really help me in this project. First look: how this project builds, tests and ships (its scripts, CI, git remote, issue tracker), what the team set up already (tern_agents), and which app connectors you actually have in this chat (your tools; name none you do not have). For each idea: a short title and the words to set it up (when, what, where the result goes). Keep each with tern_automation op save_idea, then show me the list (tern_open view agents) and ask which one to build first. Build nothing yet.";
+
+impl Workspace {
+    /// The user's ideas, then the project's shared ones.
+    pub fn ideas_all(&self) -> Vec<crate::core::automation::Idea> {
+        let mut v = self.saved.ideas.clone();
+        if let Some(p) = self.project() { v.extend(crate::core::automation::project_ideas(&p.root)); }
+        v
+    }
+    /// Keep an idea: with the user's settings, or `share` in the project's .tern/automation-ideas.json (for the team).
+    /// The same title again replaces it.
+    pub fn idea_save(&mut self, title: &str, words: &str, share: bool) -> Result<String, String> {
+        let (title, words) = (title.trim().chars().take(80).collect::<String>(), words.trim().chars().take(2000).collect::<String>());
+        if title.is_empty() || words.is_empty() { return Err("An idea needs a title and its words".into()) }
+        let id = format!("idea{}", crate::core::store::uid());
+        let idea = crate::core::automation::Idea { id: id.clone(), title: title.clone(), words, created: crate::core::team::now(), shared: share };
+        if share {
+            let root = self.project().map(|p| p.root.clone()).filter(|r| !crate::core::remote::is_remote(r)).ok_or("Shared ideas need a project on this Mac")?;
+            let mut v = crate::core::automation::project_ideas(&root); v.retain(|x| !x.title.eq_ignore_ascii_case(&title)); v.push(idea);
+            crate::core::automation::write_project_ideas(&root, &v)?;
+        } else { self.saved.ideas.retain(|x| !x.title.eq_ignore_ascii_case(&title)); self.saved.ideas.push(idea); self.persist(); }
+        Ok(id)
+    }
+    /// Remove an idea (by id or title), the user's or the project's.
+    pub fn idea_delete(&mut self, id: &str) -> Result<(), String> {
+        let hit = |x: &crate::core::automation::Idea| x.id == id || x.title.eq_ignore_ascii_case(id);
+        if self.saved.ideas.iter().any(hit) { self.saved.ideas.retain(|x| !hit(x)); self.persist(); return Ok(()) }
+        let root = self.project().map(|p| p.root.clone()).unwrap_or_default();
+        let mut v = crate::core::automation::project_ideas(&root);
+        if !v.iter().any(hit) { return Err("No such idea".into()) }
+        v.retain(|x| !hit(x)); crate::core::automation::write_project_ideas(&root, &v)
     }
 }
 

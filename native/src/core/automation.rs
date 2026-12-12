@@ -132,6 +132,8 @@ pub struct Run {
     /// a test run: deciding is real, nothing is sent, started or changed (each step says what it would have done)
     #[serde(default)] pub dry: bool,
     #[serde(default)] pub cost: f64,
+    /// what each step did in this run (by step), for the run's flow
+    #[serde(default, skip_serializing_if = "Vec::is_empty")] pub notes: Vec<String>,
     /// when the step that waits began (for its time limit)
     #[serde(default)] pub wait_since: u64,
 }
@@ -336,20 +338,52 @@ pub fn file_stamps(root: &str, pattern: &str) -> Vec<(String, u64)> {
     out
 }
 
-/// Templates to start from.
+/// Ideas to start from: none needs a particular app (Claude uses the connectors the user has, or none).
 pub fn templates() -> Vec<(&'static str, &'static str)> {
     vec![
-        ("New ClickUp task → a session works on it", "Every 5 minutes, check ClickUp for new tasks assigned to me. For each new one, start a Sonnet session in its own worktree, give it the task, wait for its report, then comment the report on the ClickUp task."),
-        ("Bug reported in a chat group → card and alert", "Every 5 minutes, check the Dev group in Microsoft Teams for new messages. If a message reports a bug, create a ClickUp task with the details and notify me."),
-        ("Answer my messages while I'm away", "Every 10 minutes, check my unanswered Teams chats. Draft a short reply for each in my tone and ask me before sending; then send the reply."),
         ("Nightly review of the day's changes", "Every day at 18:00, start an Opus session that reviews today's git changes in this project for bugs and risky code, and put its report in the Inbox."),
-        ("CI or test failure → fix it", "When files under logs/ change, if they contain a test failure, start a session that finds the root cause and fixes it, then notify me."),
+        ("Failing CI on my pull requests → fixed", "When CI fails on a pull request opened from the Inbox, send the failing log back to the worker and push its fix once Tern's checks pass, up to 2 tries."),
+        ("Weekly dependency updates as a pull request", "Every Monday at 9:00, start a Sonnet session in its own worktree that updates the project's dependencies (minor and patch versions only), runs the tests, and reports what changed; I open the pull request from the Inbox."),
+        ("Flaky test hunt", "Every night at 2:00, run the test suite 5 times. If a test fails only sometimes, start a session that finds why and fixes it; its report comes to the Inbox."),
+        ("Docs that no longer match the code", "Every Friday at 16:00, start a session that compares the README and docs with the code changed this week and updates what no longer matches; its report comes to the Inbox."),
+        ("New issues → a worker", "Every 10 minutes, check this project's issue tracker (GitHub issues, or the tracker I have connected) for new issues labelled \"tern\". For each, a Sonnet session in its own worktree works on it; its report comes to the Inbox."),
+        ("Bug reports in my team's chat → tasks", "Every 10 minutes, check my team's chat (the chat app I have connected) for new messages that report a bug. For each, create a task in our tracker with the details and notify me."),
+        ("Release notes draft", "Every Friday at 17:00, draft release notes from this week's commits, written for users, and put them in the Inbox."),
         ("Webhook → a task", "When the webhook 'deploy' is called, start a session that checks the deployed app's health and reports back."),
     ]
 }
 
+/// An idea the user (or Claude for them) kept: its words make an automation with Claude. Kept with the user's settings,
+/// or shared in the project (`.tern/automation-ideas.json`, for the team through git).
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize, PartialEq)]
+pub struct Idea { pub id: String, pub title: String, pub words: String, #[serde(default)] pub created: u64, #[serde(default, skip_serializing)] pub shared: bool }
+
+pub fn ideas_file(root: &str) -> std::path::PathBuf { std::path::Path::new(root).join(".tern").join("automation-ideas.json") }
+/// The project's shared ideas (none when the file is missing or not readable).
+pub fn project_ideas(root: &str) -> Vec<Idea> {
+    if root.is_empty() || crate::core::remote::is_remote(root) { return vec![] }
+    std::fs::read_to_string(ideas_file(root)).ok().and_then(|t| serde_json::from_str::<Vec<Idea>>(&t).ok()).unwrap_or_default().into_iter().map(|mut i| { i.shared = true; i }).collect()
+}
+pub fn write_project_ideas(root: &str, ideas: &[Idea]) -> Result<(), String> {
+    let f = ideas_file(root);
+    if let Some(d) = f.parent() { std::fs::create_dir_all(d).map_err(|e| e.to_string())?; }
+    std::fs::write(&f, serde_json::to_string_pretty(ideas).unwrap_or_default() + "\n").map_err(|e| e.to_string())
+}
+
 #[cfg(test)]
 mod glob_tests {
+    #[test]
+    fn built_in_ideas_need_no_particular_app() {
+        for (t, w) in super::templates() { for app in ["ClickUp", "Teams", "Slack", "Jira", "Telegram"] { assert!(!t.contains(app) && !w.contains(app), "{t}: names {app}"); } }
+        let dir = std::env::temp_dir().join(format!("tern-ideas-{}", std::process::id())); let _ = std::fs::remove_dir_all(&dir); std::fs::create_dir_all(&dir).unwrap();
+        let root = dir.to_string_lossy().to_string();
+        assert!(super::project_ideas(&root).is_empty());
+        super::write_project_ideas(&root, &[super::Idea { id: "x".into(), title: "T".into(), words: "W".into(), created: 1, shared: true }]).unwrap();
+        let back = super::project_ideas(&root);
+        assert_eq!((back.len(), back[0].shared, back[0].words.as_str()), (1, true, "W"));
+        assert!(!std::fs::read_to_string(super::ideas_file(&root)).unwrap().contains("shared"), "shared is not written");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
     #[test]
     fn file_patterns_match_as_people_write_them() {
         let m = |p: &str, f: &str| super::glob_regex(p).is_some_and(|r| r.is_match(f));

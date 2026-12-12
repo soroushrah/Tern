@@ -117,7 +117,9 @@ pub struct Saved { pub projects: Vec<Project>, #[serde(rename = "activeId")] pub
     /// watchers and flows (Agents → Automations)
     #[serde(default, skip_serializing_if = "Vec::is_empty")] pub automations: Vec<crate::core::automation::Automation>,
     /// every automation paused at once (Agents → Pause all)
-    #[serde(rename = "automationsPaused", default, skip_serializing_if = "std::ops::Not::not")] pub automations_paused: bool }
+    #[serde(rename = "automationsPaused", default, skip_serializing_if = "std::ops::Not::not")] pub automations_paused: bool,
+    /// the user's own automation ideas (Agents → New automation → My ideas)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")] pub ideas: Vec<crate::core::automation::Idea> }
 
 pub fn state_path() -> std::path::PathBuf {
     if let Ok(p) = std::env::var("TERN_NATIVE_STATE") { return p.into() }
@@ -167,7 +169,7 @@ pub fn save_to(p: &std::path::Path, s: &Saved) {
 }
 pub fn uid() -> String { let n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0); format!("{:08x}", (n as u64).wrapping_mul(0x9E3779B97F4A7C15) >> 32) }
 
-impl Default for Saved { fn default() -> Self { Saved { projects: vec![], active_id: None, settings: Settings::default(), layout: Layout::default(), show_tree: true, automations: vec![], automations_paused: false } } }
+impl Default for Saved { fn default() -> Self { Saved { projects: vec![], active_id: None, settings: Settings::default(), layout: Layout::default(), show_tree: true, automations: vec![], automations_paused: false, ideas: vec![] } } }
 
 #[cfg(test)]
 mod state_file_tests {

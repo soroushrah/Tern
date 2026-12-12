@@ -260,14 +260,26 @@ step ended do not). Every automation's Claude calls (checks, Decide, Act) are co
   done and failed today (finished today), and below them what Claude cost so far (this project's chats; the
   automations' own calls). With nothing set up: ideas to click.
 - An automation's page: its name, an On/Off switch, Run now, Check now (a watcher: checks its app once and lists what
-  it found, no runs start), Test (a test run), "Edit with Claude", "Delete…" (asks
+  it found, no runs start), Test (a test run), "Save as idea" (keeps its words under My ideas, to make another like it), "Edit with Claude", "Delete…" (asks
   first); the user's words; its health ("Checked 3 min ago · 2 found, 0 new · next in 2 min · its Claude calls cost
-  $0.04", or the last check's error); the Flow (When, then each step, connected, lit by the selected run; a long step opens to its whole text when clicked; it ends with where the result
-  goes and the project it works in); Runs (newest
+  $0.04", or the last check's error); the Flow (When, then each step, connected, lit by the selected run; under each step, one line of what it did in that run (Decide's answer, the session it
+  started, what it sent, what it would have done in a test, why it failed — in red); clicking a step opens it: its whole
+  text, the whole result, "In this run: …" (its words with the item and report filled in) and "Run again from here" (a
+  run that ended: a new run with the same item, session and report so far, the steps before it as they were, going on
+  from that step; a test run stays a test); it ends with where the result goes and the project it works in); Runs (newest
   first, test runs marked); This run (the item, the log, the report, "Run again with this item", Open its session, Stop this run). Turning a
   daily job (at a time) back on does not run it again the same day; its next run reads "today 09:00", "tomorrow
   09:00" or "Mon 09:00".
-- New automation: a box for the words and "Ask Claude to set it up" (⌘↩); templates fill the box.
+- New automation: a box for the words and "Ask Claude to set it up" (⌘↩). Below it: "Ideas for me" with "Ask Claude
+  for ideas" (Claude looks at the project — how it builds, tests and ships — and at the app connectors it really has,
+  keeps 3–5 ideas that fit with save_idea, and asks which to build; it builds nothing yet); "My ideas" (kept by the user
+  or Claude: the title, the words, "shared in the project" for the project's ones, × removes it); "Ideas" (built in, none
+  needs a particular app: nightly review, failing CI on my pull requests → fixed, weekly dependency updates, flaky test
+  hunt, docs that no longer match the code, new issues → a worker, bug reports in my team's chat → tasks, release notes
+  draft, webhook → a task). Clicking an idea puts its words in the box to change before asking Claude. The Agents
+  overview (nothing set up yet) shows four ideas and "Ideas for me". Ideas are kept with the user's settings, or with
+  share true in the project's `.tern/automation-ideas.json` (commit it and the team sees them too). Claude:
+  `tern_automation` op ideas, save_idea {title, words, share}, delete_idea {idea}, run_from {id, run, step}.
 - A session's page: its state in words, model, effort, cost, worktree, Make manager, Stop (while working), what it is
   doing now, and its tasks (to and from it: "▸ What was asked", the report).
 - Quitting while automations are on offers "Keep running in the background" (Tern hides; automations keep going).
