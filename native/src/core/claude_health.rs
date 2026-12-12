@@ -19,6 +19,9 @@ pub enum Health {
 }
 
 impl Health {
+    /// As another machine sends it (its Claude Code, for a project there).
+    pub fn to_json(&self) -> Value { match self { Health::Ok { version } => serde_json::json!({"state": "ok", "version": version}), Health::Missing => serde_json::json!({"state": "missing"}), Health::Old { version } => serde_json::json!({"state": "old", "version": version}), Health::SignedOut { version } => serde_json::json!({"state": "signedout", "version": version}) } }
+    pub fn from_json(v: &Value) -> Option<Health> { let ver = v["version"].as_str().unwrap_or("").to_string(); Some(match v["state"].as_str()? { "ok" => Health::Ok { version: ver }, "missing" => Health::Missing, "old" => Health::Old { version: ver }, "signedout" => Health::SignedOut { version: ver }, _ => return None }) }
     pub fn ok(&self) -> bool { matches!(self, Health::Ok { .. }) }
     /// Sending would surely fail (signed out still lets it try: Claude may have other credentials).
     pub fn blocks_sending(&self) -> bool { matches!(self, Health::Missing) }

@@ -59,8 +59,16 @@ fn pid_file() -> PathBuf { dir().join("server.pid") }
 /// The pid of the running server, if one runs.
 pub fn running_pid() -> Option<u32> {
     let pid: u32 = std::fs::read_to_string(pid_file()).ok()?.trim().parse().ok()?;
-    let alive = std::process::Command::new("kill").args(["-0", &pid.to_string()]).stderr(std::process::Stdio::null()).status().is_ok_and(|s| s.success());
-    alive.then_some(pid)
+    alive(pid).then_some(pid)
+}
+/// A process is there (signal 0: no `kill` command needed — a minimal Linux has none).
+pub fn alive(pid: u32) -> bool {
+    if pid == 0 || !unsafe { libc::kill(pid as libc::pid_t, 0) == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM) } { return false }
+    // a process that ended but was not collected (a container whose first process collects nothing) is not running
+    !std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|st| st.rsplit_once(')').is_some_and(|(_, rest)| rest.trim_start().starts_with('Z')))
+}
+/// Ask a process to stop (SIGTERM).
+pub fn stop(pid: u32) { if pid > 0 { unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM); } }
 }
 
 /// The program: what `tern-server <command>` does. Its exit code.
@@ -235,7 +243,8 @@ fn doctor() -> Result<(), String> {
     let port_free = std::net::UdpSocket::bind(("0.0.0.0", cfg.port)).is_ok();
     line(port_free || running_pid().is_some(), "UDP port", format!("{}{}", cfg.port, if port_free { " (free)" } else if running_pid().is_some() { " (in use by Tern Server)" } else { " (in use by another program: tern-server port <n>)" }));
     line(true, "relays", if cfg.relays { "n0's lookup and relays: reachable by ID, and through firewalls that block UDP".into() } else { format!("off: devices need this machine's address and UDP {} open", cfg.port) });
-    for (c, why) in [("docker", "the Docker view"), ("node", "JavaScript projects, Claude Code by npm"), ("psql", "")] { if let Some(p) = have(c) { line(true, c, p); } else if !why.is_empty() { line(true, c, format!("not found ({why})")); } }
+    // programs some projects use: there or not, neither is wrong
+    for (c, why) in [("docker", "the Docker view"), ("node", "JavaScript projects, Claude Code by npm")] { match have(c) { Some(p) => line(true, c, p), None => println!("– {c:<14} not found ({why})") } }
     line(true, "service", crate::core::server_svc::service_state());
     Ok(())
 }

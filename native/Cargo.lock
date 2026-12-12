@@ -9472,6 +9472,7 @@ dependencies = [
  "hmac 0.12.1",
  "ignore",
  "iroh",
+ "libc",
  "lsp-types",
  "mysql_async",
  "native-tls",

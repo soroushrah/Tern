@@ -1,4 +1,6 @@
-# Remote projects (another Mac)
+# Remote projects (another Mac, or a Tern Server)
+
+A Linux server or a Mac without Tern's window runs Tern Server (topic server): you pair it once with its pairing string (Connect to a Mac or server…), then everything below works the same for it.
 
 A remote project is a folder on another Mac that runs Tern, opened in this Tern. Tern connects Tern-to-Tern (no SSH) by the other Mac's permanent ID, end-to-end encrypted. Everything of that project runs on the other Mac: files, git, Claude sessions, terminals, builds, language servers, search, its databases and Docker; this Mac shows it and keeps working while the link is away. Claude's Tern tools (web_*, tern_*) still reach the window of the Mac the user sits at, and files can be copied or moved between the two Macs from the file tree. Terms: the host ("the other Mac", the one being worked on) and the guest ("this Mac", the one you sit at).
 

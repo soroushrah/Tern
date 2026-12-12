@@ -13,7 +13,9 @@ const UNIT: &str = "tern-server";
 const LABEL: &str = "dev.tern.server";
 
 fn home() -> String { std::env::var("HOME").unwrap_or_else(|_| "/".into()) }
-fn exe() -> Result<PathBuf, String> { std::env::current_exe().map_err(|e| e.to_string()) }
+/// This program's path (after an update replaced its file, Linux names the running one "… (deleted)": the new file is
+/// at the same path without that).
+fn exe() -> Result<PathBuf, String> { let p = std::env::current_exe().map_err(|e| e.to_string())?; Ok(PathBuf::from(p.to_string_lossy().trim_end_matches(" (deleted)").to_string())) }
 fn ok(cmd: &str, args: &[&str]) -> bool { Command::new(cmd).args(args).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success()) }
 fn out(cmd: &str, args: &[&str]) -> String { Command::new(cmd).args(args).output().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default() }
 fn user() -> String { std::env::var("USER").ok().filter(|u| !u.is_empty()).unwrap_or_else(|| out("id", &["-un"])) }
@@ -110,7 +112,7 @@ fn start_background(exe: &str, log: &str) -> Result<(), String> {
 fn uninstall() -> Result<(), String> {
     if cfg!(target_os = "macos") { let _ = ok("launchctl", &["bootout", &format!("gui/{}/{LABEL}", out("id", &["-u"]))]); let _ = std::fs::remove_file(plist_path()); println!("Removed: Tern Server no longer starts by itself."); return Ok(()) }
     if unit_path().exists() { let _ = ok("systemctl", &["--user", "disable", "--now", UNIT]); let _ = std::fs::remove_file(unit_path()); let _ = ok("systemctl", &["--user", "daemon-reload"]); }
-    if let Some(pid) = crate::core::server::running_pid() { let _ = ok("kill", &[&pid.to_string()]); }
+    if let Some(pid) = crate::core::server::running_pid() { crate::core::server::stop(pid); }
     let _ = std::fs::remove_file(crate::core::server::dir().join("server.pid"));
     let now = out("sh", &["-c", "crontab -l 2>/dev/null"]);
     if now.contains("tern-server") || now.contains(" run >> ") && now.contains(".tern/server") { let keep: String = now.lines().filter(|l| !(l.starts_with("@reboot") && l.contains(".tern/server"))).map(|l| format!("{l}\n")).collect(); let mut c = Command::new("crontab").arg("-").stdin(Stdio::piped()).spawn().map_err(|e| e.to_string())?; { use std::io::Write; let _ = c.stdin.take().unwrap().write_all(keep.as_bytes()); } let _ = c.wait(); }
@@ -120,7 +122,8 @@ fn uninstall() -> Result<(), String> {
 fn restart() -> Result<(), String> {
     if cfg!(target_os = "macos") { return if ok("launchctl", &["kickstart", "-k", &format!("gui/{}/{LABEL}", out("id", &["-u"]))]) { Ok(()) } else { Err("Not installed as a service (tern-server service install)".into()) } }
     if unit_path().exists() { return if ok("systemctl", &["--user", "restart", UNIT]) { Ok(()) } else { Err("systemctl could not restart it".into()) } }
-    if let Some(pid) = crate::core::server::running_pid() { let _ = ok("kill", &[&pid.to_string()]); std::thread::sleep(std::time::Duration::from_millis(800)); }
+    if let Some(pid) = crate::core::server::running_pid() { crate::core::server::stop(pid); for _ in 0..40 { if !crate::core::server::alive(pid) { break } std::thread::sleep(std::time::Duration::from_millis(150)); } }
+    let _ = std::fs::remove_file(crate::core::server::dir().join("server.pid"));
     let exe = exe()?; start_background(&exe.to_string_lossy(), &crate::core::server::dir().join("service.out").to_string_lossy())
 }
 fn xml(s: &str) -> String { s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;") }

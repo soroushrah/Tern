@@ -499,6 +499,8 @@ pub fn call(f: &str, a: &serde_json::Value) -> Result<serde_json::Value, String>
         // files copied to, from and on this Mac for a project worked on from another Mac
         "fs" => crate::core::xfer::host_call(a)?,
         "tool_reply" => { tool_reply(a); json!(true) }
+        // Claude Code on this machine (installed, version, signed in): the window's card for a project here
+        "health" => crate::core::claude_health::check().to_json(),
         // what changed in a folder the other Mac shows (made, removed, renamed, written here — by anyone), after its last look
         "fs_changes" => { let root = s("root"); crate::core::fswatch::watch_guest(&root)?; crate::core::fswatch::drop_idle(std::time::Duration::from_secs(300)); let c = crate::core::fswatch::changes(&root, a["after"].as_u64().unwrap_or(0)); json!({"seq": c.seq, "paths": c.paths, "git": c.git, "all": c.all}) }
         "commit" => { let root = s("root"); crate::core::fsx::git(&root, &["add", "-A"])?; crate::core::fsx::git(&root, &["commit", "-m", &s("msg")])?; json!(true) }

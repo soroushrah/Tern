@@ -120,6 +120,10 @@ pub struct Live {
     pub rename_sub: Option<gpui_kit::Subscription>,
     /// Is Claude Code installed, new enough and signed in? (None: not checked yet)
     pub health: Option<crate::core::claude_health::Health>,
+    /// the machine `health` is about (a server or another Mac); None: this Mac
+    pub health_on: Option<String>,
+    /// the shown project moved to another machine: its Claude Code is checked at the next frame
+    pub health_recheck: bool,
     pub health_checking: bool,
     pub health_polling: bool,
     /// "Not now" on the signed-out card

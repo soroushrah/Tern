@@ -21,6 +21,7 @@ pub const TOPICS: &[(&str, &str, &str, &str)] = &[
     ("docker", "Docker", "containers on this Mac, the other Mac and SSH servers; logs, shells, actions; what Claude may do", include_str!("../../manual/docker.md")),
     ("web", "Web panel", "pages in Tern, bookmarks, pages of the other Mac, console, screenshots, reload on save", include_str!("../../manual/web.md")),
     ("remote", "Remote projects (another Mac)", "opening a folder of another Mac, letting Macs in, what runs where, files both ways", include_str!("../../manual/remote.md")),
+    ("server", "Tern Server (Linux servers, Macs without the window)", "installing tern-server, pairing a device, the service, updates, what runs on the server, its commands, security", include_str!("../../manual/server.md")),
     ("settings", "Settings", "every section and option", include_str!("../../manual/settings.md")),
     ("app", "The app", "updates, the tern command, Claude Code setup, keeping the Mac awake, importing, sounds, files Tern keeps", include_str!("../../manual/app.md")),
     ("shortcuts", "Shortcuts", "every shortcut, with the user's own changes (written from the app)", ""),

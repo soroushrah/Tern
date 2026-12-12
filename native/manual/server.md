@@ -1,0 +1,96 @@
+# Tern Server
+
+Tern Server is Tern without its window, on a machine you work on from Tern on your laptop: a Linux server (a VPS, an
+office machine, a cloud VM) or a Mac used as a server. Your projects, terminals, builds, databases on that machine,
+Docker, web pages (through that machine), and Claude Code sessions all run there; your laptop is the window. It is the
+same program as Tern (same version, same engine), built without the window: on Linux it is `tern-server`; on a Mac it
+is the Tern app started as `Tern --server`.
+
+## Installing (Linux)
+
+- One line, as the user that should own the projects (no root needed):
+  `curl -fsSL https://github.com/soroushrah/Tern/releases/latest/download/install-server.sh | sh`
+- It downloads the newest `tern-server` for the machine (x86_64 or aarch64 Linux; built on Debian bullseye, so it runs
+  on glibc 2.31 and newer), checks its SHA-256, puts it in `~/.local/bin/tern-server`, installs the service (below),
+  runs `tern-server doctor` and prints a pairing string. `TERN_NO_SERVICE=1` installs only.
+- What the machine needs: curl, tar; git for Review, commits and worktrees; Claude Code for Claude sessions (the install
+  command is shown by doctor: `curl -fsSL https://claude.ai/install.sh | bash`).
+
+## A Mac without the window
+
+- The Tern app is the server: `/Applications/Tern.app/Contents/MacOS/Tern --server service install` makes a LaunchAgent
+  that starts it when the user logs in, with no window and no Dock icon. The Mac must stay logged in (System Settings →
+  Users & Groups → Automatic login, for a Mac used as a server). Every `tern-server` command below works as
+  `Tern --server <command>`. It updates with the app (Tern → Check for Updates…).
+
+## Pairing a device
+
+- On the server: `tern-server pair`. It prints a pairing string `tern-pair:<ID>:<CODE>:<address:port>` and the same as
+  a QR code. The code is valid for 10 minutes, works for one device, and ends after 5 wrong tries.
+- In Tern on the laptop: the globe in the status bar → "Connect to a Mac or server…" → paste the pairing string into
+  the first box (or the server's ID there and the code in the second box) → Connect. Then pick a folder on the server
+  ("Open this folder"): it opens as a project.
+- A device not paired is refused at once: "This is a Tern Server: pair this device first. On the server run
+  tern-server pair and enter the pairing string it shows in Tern (Connect to a server…)." A server never asks "Allow?"
+  (nobody is at its screen) and does not use a password.
+- `tern-server devices` lists the devices let in (name, ID, added, last seen); `tern-server remove <name or ID>` takes
+  one's access away and disconnects it at once.
+
+## Running it (the service)
+
+- `tern-server service install`:
+  - Linux with systemd: a user service `tern-server` (`~/.config/systemd/user/tern-server.service`), started now and at
+    every boot, restarted by itself; lingering is turned on so it runs with nobody logged in (when the system refuses,
+    it prints `sudo loginctl enable-linger <you>` to run once). Its PATH is the user's login shell's (Claude Code, node,
+    docker are found as in a terminal).
+  - No systemd (a container, some VMs): started in the background now; cron's `@reboot` starts it after a reboot when
+    cron is there.
+  - macOS: the LaunchAgent above.
+- `tern-server service status | restart | uninstall`; `tern-server run` serves in the terminal (what the service runs).
+- `tern-server status`: running or not, version, name, ID, address, devices, Claude Code, service.
+- `tern-server doctor`: Claude Code (installed, version, signed in), git, the shells it uses, the UDP port, relays,
+  docker / node, the service.
+- `tern-server logs`: the last 200 lines of `~/.tern/server/server.log` (start, devices connecting and leaving, pairing,
+  refusals, updates).
+
+## Network
+
+- It listens on UDP port 47490 (`tern-server port <n>` changes it; restart after). The pairing string carries its
+  address, so the laptop goes straight there; open that UDP port in the server's firewall for a direct connection.
+- n0's lookup and relays are on by default (`tern-server relays on|off`): the server is then also reachable by its ID
+  alone and through firewalls that block UDP (slower, through a relay). With relays off, only the address works.
+
+## Claude Code on the server
+
+- Sessions of a project on the server run the server's own Claude Code, signed in on the server with your subscription.
+  Tern shows a card above the message box when it is missing, too old or not signed in "on <server>": Install, Update
+  or Sign in runs it in a terminal of that server (sign-in shows a link: open it on your laptop, approve, paste the code
+  back). Tern never copies your laptop's sign-in to the server.
+
+## Updates
+
+- From the laptop: when the server runs an older Tern, Tern offers to update it (as for another Mac); the server
+  updates when no Claude turn is running there and restarts.
+- On the server: `tern-server update` (the newest release, checked against its SHA-256, swapped in place, restarted).
+  `auto_update` in `~/.tern/server/server.json` lets it update by itself (when idle, checked hourly).
+
+## Where it keeps things
+
+- `~/.tern/server/`: `remote/` (its ID key, mode 600; `host.json` with the devices let in; `pair.json` while a code is
+  valid), `server.json` (port, relays, name, auto_update), `secrets.json` (passwords of database connections kept on
+  the server, mode 600: Linux has no Keychain), `server.log`, `server.pid`, `state.json`.
+
+## Claude
+
+- `tern_remote`: op list (known Macs and servers, connected or not), op connect with `pairing` (the string from
+  tern-server pair, which the user gives) or `id` + `password`, op status with `machine` (connection, Tern version,
+  Claude Code there), op open with `machine` and `folder` (opens a folder there as a project).
+- Claude can also tell the user the install line and the commands above; it never invents a pairing string.
+
+## Limits (0.6.2)
+
+- With the laptop closed, Claude sessions on the server keep running (as on another Mac) but the Agents area, the
+  Inbox, automations and Tern's tools that need a window wait for a window (coming in 0.6.3–0.6.6).
+- Pages through the server: requests to the server's localhost reach its dev servers as `localhost` (Vite, Rails and
+  Django accept them); a live-reload socket opened through a tunnel (CONNECT) is passed as it is.
+- x86_64 and aarch64 Linux with glibc 2.31 or newer; no Alpine (musl) build yet.

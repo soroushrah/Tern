@@ -762,7 +762,10 @@ impl Workspace {
     /// Make a project the active one, with its files and git status read now (a project not looked at since Tern
     /// started had an empty file tree before).
     pub fn switch_project(&mut self, id: &str) {
+        // the card about Claude Code was about the other project's machine: checked again for this one
+        let was = self.project().map(|p| crate::core::remote::split(&p.root).map(|x| x.0.to_string()));
         self.saved.active_id = Some(id.to_string()); self.refresh_project(); self.persist();
+        if self.project().map(|p| crate::core::remote::split(&p.root).map(|x| x.0.to_string())) != was { self.chat.health_recheck = true; }
     }
 }
 
@@ -793,6 +796,7 @@ impl Render for Workspace {
             }
             if crate::core::remote::is_remote(&path) && !self.editors.docs.contains_key(&path) && !self.editors.views.contains_key(&path) && crate::core::filetypes::of(&path).is_some_and(|(_, k)| crate::core::filetypes::surely_binary(k)) { let _ = self.tab_content(&path, window, cx); }
         }
+        if self.chat.health_recheck { self.chat.health_recheck = false; self.chat.health = None; self.check_claude_health(cx); }
         if self.reload_pending { self.reload_pending = false; self.editors.reload_clean(window, cx);
             // files of another Mac: asked for again (shown when they come, unless edited here)
             for p in self.editors.docs.keys().filter(|p| crate::core::remote::is_remote(p)).cloned().collect::<Vec<_>>() { if !self.editors.is_dirty(&p, cx) { crate::core::remote::read_async(&p); } } }

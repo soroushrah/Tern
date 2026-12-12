@@ -34,6 +34,37 @@ async fn start_with(link: impl Fn() -> Option<super::client::Link> + Send + 'sta
 pub const LOCAL_ALIAS: &str = "localhost.tern";
 fn real_host(h: &str) -> String { if h.eq_ignore_ascii_case(LOCAL_ALIAS) { "localhost".into() } else { h.to_string() } }
 
+/// A plain request for `localhost.tern:<port>`, as the dev server expects one from its own machine: the path alone in
+/// the request line, `Host: localhost:<port>`, Origin and Referer on localhost; the connection ends after it (each
+/// request of the page comes this way), unless it is an Upgrade (a live-reload socket).
+pub fn as_local(head: &[u8], port: u16) -> Vec<u8> {
+    let end = head.windows(4).position(|w| w == b"\r\n\r\n").map(|i| i + 4).unwrap_or(head.len());
+    let (h, body) = head.split_at(end);
+    let text = String::from_utf8_lossy(h);
+    let alias = format!("http://{LOCAL_ALIAS}:{port}");
+    let local = format!("http://localhost:{port}");
+    let upgrade = text.lines().any(|l| l.to_ascii_lowercase().starts_with("upgrade:"));
+    let mut out = String::new();
+    for (i, l) in text.split("\r\n").enumerate() {
+        if l.is_empty() { continue }
+        if i == 0 {
+            let mut p = l.splitn(3, ' ');
+            let (m, t, v) = (p.next().unwrap_or(""), p.next().unwrap_or(""), p.next().unwrap_or("HTTP/1.1"));
+            let path = t.split("://").nth(1).map(|r| r.find('/').map(|i| &r[i..]).unwrap_or("/")).unwrap_or(t);
+            out.push_str(&format!("{m} {path} {v}\r\n"));
+            continue
+        }
+        let low = l.to_ascii_lowercase();
+        if low.starts_with("host:") { out.push_str(&format!("Host: localhost:{port}\r\n")); }
+        else if low.starts_with("origin:") || low.starts_with("referer:") { out.push_str(&l.replace(&alias, &local)); out.push_str("\r\n"); }
+        else if (low.starts_with("connection:") || low.starts_with("proxy-connection:")) && !upgrade { }
+        else { out.push_str(l); out.push_str("\r\n"); }
+    }
+    if !upgrade { out.push_str("Connection: close\r\n"); }
+    out.push_str("\r\n");
+    let mut v = out.into_bytes(); v.extend_from_slice(body); v
+}
+
 /// One browser connection: HTTP (CONNECT host:port, or a plain request with a full URL) or SOCKS5, then a stream
 /// through the other Mac.
 async fn serve(mut s: tokio::net::TcpStream, link: super::client::Link) -> std::io::Result<()> {
@@ -87,6 +118,10 @@ async fn serve_http(mut s: tokio::net::TcpStream, link: super::client::Link) -> 
         s.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n").await?;
         let end = head.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
         if head.len() > end { send.write_all(&head[end..]).await.map_err(std::io::Error::other)?; }
+    } else if host.eq_ignore_ascii_case(LOCAL_ALIAS) {
+        // the other machine's localhost: the dev server sees "localhost", as in its own browser (Vite, Rails, Django
+        // refuse hosts they do not know)
+        send.write_all(&as_local(&head, port)).await.map_err(std::io::Error::other)?;
     } else {
         send.write_all(&head).await.map_err(std::io::Error::other)?;
     }
@@ -95,4 +130,22 @@ async fn serve_http(mut s: tokio::net::TcpStream, link: super::client::Link) -> 
     let down = async { let _ = tokio::io::copy(&mut recv, &mut sw).await; let _ = sw.shutdown().await; };
     tokio::join!(up, down);
     Ok(())
+}
+
+#[cfg(test)]
+mod local_tests {
+    #[test]
+    fn a_dev_server_sees_localhost_as_from_its_own_browser() {
+        let req = b"GET http://localhost.tern:5173/src/main.ts?t=1 HTTP/1.1\r\nHost: localhost.tern:5173\r\nOrigin: http://localhost.tern:5173\r\nReferer: http://localhost.tern:5173/\r\nProxy-Connection: keep-alive\r\nAccept: */*\r\n\r\n";
+        let out = String::from_utf8(super::as_local(req, 5173)).unwrap();
+        assert!(out.starts_with("GET /src/main.ts?t=1 HTTP/1.1\r\n"), "{out}");
+        assert!(out.contains("Host: localhost:5173\r\n") && out.contains("Origin: http://localhost:5173\r\n") && out.contains("Referer: http://localhost:5173/\r\n"), "{out}");
+        assert!(!out.contains("localhost.tern") && !out.to_lowercase().contains("proxy-connection") && out.contains("Connection: close\r\n") && out.ends_with("\r\n\r\n"), "{out}");
+        // a body that came with the head stays; a live-reload socket keeps its Upgrade
+        let post = b"POST http://localhost.tern:3000/api HTTP/1.1\r\nHost: localhost.tern:3000\r\nContent-Length: 2\r\n\r\nhi";
+        assert!(String::from_utf8(super::as_local(post, 3000)).unwrap().ends_with("\r\n\r\nhi"));
+        let ws = b"GET http://localhost.tern:5173/ HTTP/1.1\r\nHost: localhost.tern:5173\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n";
+        let w = String::from_utf8(super::as_local(ws, 5173)).unwrap();
+        assert!(w.contains("Connection: Upgrade") && !w.contains("Connection: close"), "{w}");
+    }
 }

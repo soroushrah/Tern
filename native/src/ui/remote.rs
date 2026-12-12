@@ -58,6 +58,11 @@ pub struct Dlg {
 }
 
 impl Workspace {
+    /// What a machine of a remote path is called: its name as it said (a server or a Mac), else a short ID.
+    pub fn machine_name(&self, path: &str) -> String {
+        let Some((id, _)) = remote::split(path) else { return "this Mac".into() };
+        match self.saved.settings.remote_macs.iter().find(|m| m.id == id) { Some(m) if !m.name.is_empty() => m.name.clone(), _ => remote::short(id) }
+    }
     /// Connect to a Mac…: paste its ID (and its password if it has one), then pick a folder on it.
     pub fn open_remote(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let id = cx.new(|cx| InputState::new(window, cx).placeholder("The other Mac's ID, or a server's pairing string (tern-pair:…)"));
@@ -231,6 +236,8 @@ impl Workspace {
             RemoteUi::Saved { path, err: Some(e), .. } => { self.flash(&format!("Not saved on the other machine ({}): {e}", path.rsplit('/').next().unwrap_or("")), cx); }
             RemoteUi::State { id, state } => {
                 // remembered for the globe's menu (named as that Mac calls itself)
+                // the shown project is on this machine: its Claude Code is checked (the card says what is missing there)
+                if state.online() && self.project().is_some_and(|p| remote::split(&p.root).is_some_and(|(i, _)| i == id)) { self.check_claude_health(cx); }
                 if let LinkState::Online { host, .. } = &state {
                     let now = crate::core::claude::now_ms();
                     let macs = &mut self.saved.settings.remote_macs;

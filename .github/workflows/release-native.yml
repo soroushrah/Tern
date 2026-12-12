@@ -21,7 +21,40 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # Tern Server for Linux (the engine without the window), Intel and ARM, built on Debian bullseye (glibc 2.31) so it
+  # runs on most Linux machines of the last years
+  server-linux:
+    strategy:
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: x86_64
+          - runner: ubuntu-24.04-arm
+            arch: aarch64
+    runs-on: ${{ matrix.runner }}
+    container: rust:1-bullseye
+    timeout-minutes: 60
+    env:
+      TAG: ${{ github.event.inputs.tag || github.ref_name }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
+      - name: Build tern-server
+        run: |
+          V="${TAG#v}"
+          sed -i "s/^version = \".*\"/version = \"$V\"/" native/Cargo.toml
+          cd native && cargo build --release --locked --no-default-features
+          mkdir -p ../server-dist && cp target/release/tern-native ../server-dist/tern-server && strip ../server-dist/tern-server
+          ../server-dist/tern-server version
+          cd ../server-dist && tar -czf tern-server-linux-${{ matrix.arch }}.tar.gz tern-server && rm tern-server
+      - uses: actions/upload-artifact@v4
+        with:
+          name: server-linux-${{ matrix.arch }}
+          path: server-dist/tern-server-linux-${{ matrix.arch }}.tar.gz
+
   release:
+    needs: server-linux
     runs-on: macos-26
     timeout-minutes: 90
     env:
@@ -84,6 +117,28 @@ jobs:
       - name: Package (zip for the updater, pkg for first installs, latest.json)
         working-directory: native
         run: ./scripts/package-release.sh ../notes.md
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: server-linux-*
+          path: server-dist
+          merge-multiple: true
+
+      - name: Tern Server in latest.json, and its install script
+        run: |
+          cp server-dist/*.tar.gz site/install-server.sh native/dist/
+          python3 - "$V" "${{ github.repository }}" <<'PY'
+          import json, hashlib, glob, os, sys
+          v, repo = sys.argv[1], sys.argv[2]
+          p = "native/dist/latest.json"; j = json.load(open(p))
+          j["server"] = {}
+          for f in sorted(glob.glob("native/dist/tern-server-linux-*.tar.gz")):
+              name = os.path.basename(f); arch = name[len("tern-server-linux-"):-len(".tar.gz")]
+              j["server"][f"linux-{arch}"] = {"url": f"https://github.com/{repo}/releases/download/v{v}/{name}", "sha256": hashlib.sha256(open(f, "rb").read()).hexdigest()}
+              open(f + ".sha256", "w").write(j["server"][f"linux-{arch}"]["sha256"] + "\n")
+          json.dump(j, open(p, "w"), indent=2)
+          print(json.dumps(j["server"], indent=2))
+          PY
 
       - name: Publish
         env:

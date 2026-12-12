@@ -663,6 +663,33 @@ mod link_tests {
     }
     fn asked(p: &Pair) -> usize { p.asks.lock().unwrap().iter().filter(|e| matches!(e, HostEv::Ask { .. })).count() }
 
+    /// Live (0.6.2): a real Tern Server on a Linux machine, with the pairing string `tern-server pair` printed there:
+    ///   TERN_LIVE_PAIRING='tern-pair:<ID>:<CODE>:127.0.0.1:47490' cargo test a_real_tern_server -- --ignored --nocapture
+    /// Pairs, then works there: its home folder, a file written and read back, a terminal, a command, git.
+    #[test]
+    #[ignore]
+    fn a_real_tern_server_pairs_and_works() {
+        let s = std::env::var("TERN_LIVE_PAIRING").expect("TERN_LIVE_PAIRING");
+        let (id, code, addr) = crate::core::server::parse_pairing(&s).expect("a pairing string");
+        if let Some(a) = &addr { super::set_addr(&id, a); }
+        let l = super::link_with(&id, Some(code)).unwrap();
+        let st = super::rt().block_on(async { for _ in 0..450 { let s = l.state(); if s.online() || matches!(s, LinkState::Denied(_)) { return s } tokio::time::sleep(Duration::from_millis(100)).await; } l.state() });
+        let LinkState::Online { host, home, version, .. } = st else { panic!("not connected: {st:?}") };
+        println!("connected to {host} (Tern {version}), home {home}");
+        let root = super::join(&id, &home);
+        let f = format!("{root}/tern-live.txt");
+        super::rt().block_on(async { l.call(Op::Write { path: super::split(&f).unwrap().1.into(), text: "written from the Mac\n".into(), base: None }).await }).unwrap();
+        let back = super::rt().block_on(async { l.call(Op::Read { path: super::split(&f).unwrap().1.into() }).await }).unwrap();
+        assert_eq!(back, serde_json::json!("written from the Mac\n"));
+        let out = crate::core::files::shell_exec(&root, "uname -sm; whoami; echo $0; git --version 2>&1 | head -1").unwrap();
+        println!("shell there:\n{out}");
+        assert!(out.contains("Linux"), "{out}");
+        let h = super::call(&root, "health", serde_json::json!({})).unwrap();
+        println!("Claude Code there: {h}");
+        let ls = super::rt().block_on(async { l.call(Op::ListDir { path: home.clone() }).await }).unwrap();
+        assert!(ls.to_string().contains("tern-live.txt"), "{ls}");
+        println!("LIVE SERVER OK");
+    }
     /// 0.6.2: a Tern Server lets a new device in only with its one-time pairing code (never asks: no one is there);
     /// the code works once, five wrong tries end it, and a device removed with `tern-server remove` is disconnected.
     #[test]
