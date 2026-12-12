@@ -22,6 +22,8 @@ pub struct RemoteState {
     pub ask: Option<(u64, String, String)>,
     /// remote files being fetched to open
     pub opening: HashSet<String>,
+    /// files whose other machine's version is to replace the editor's (Load Their Version after a conflict)
+    pub take_theirs: HashSet<String>,
     pub dlg: Option<Dlg>,
     /// the password field in Settings
     pub pw_input: Option<Entity<InputState>>,
@@ -165,8 +167,13 @@ impl Workspace {
                             self.open_file(&path, window, cx); }
                         Err(e) => self.flash(&format!("Could not open it: {e}"), cx),
                     }
-                } else if let Ok(t) = text { self.editors.reload_text(&path, t, window, cx); }
+                } else if let Ok(t) = text {
+                    if self.remote.take_theirs.remove(&path) { self.editors.set_text(&path, t, window, cx); self.editors.changed.remove(&path); cx.notify(); }
+                    else { self.editors.reload_text(&path, t, window, cx); }
+                }
             }
+            // changed on the other machine since this Tern last saw it (Claude worked there meanwhile): not overwritten
+            RemoteUi::Saved { path, err: Some(e) } if e == "conflict" => { self.editors.changed.insert(path.clone()); self.flash(&format!("{} changed on the other machine since you last saw it: nothing was overwritten. Choose which version to keep.", path.rsplit('/').next().unwrap_or("")), cx); cx.notify(); }
             RemoteUi::Saved { path, err } => { if let Some(e) = err { self.flash(&format!("Not saved on the other Mac ({}): {e}", path.rsplit('/').next().unwrap_or(""), ), cx); } else { self.refresh_git(); } }
             RemoteUi::State { id, state } => {
                 // remembered for the globe's menu (named as that Mac calls itself)

@@ -3043,3 +3043,29 @@ fn ideas_are_kept_and_runs_show_each_step(cx: &mut TestAppContext) {
     assert!(again.notes[0] == run.notes[0] && again.notes[1].contains("Second Hello") && again.log[0].contains("Again from step 2"), "{:?} {:?}", again.notes, again.log);
     assert!(ask(cx, "tern_automation", json!({"op": "run_from", "id": "au9", "step": 9})).is_err(), "no step 9");
 }
+
+/// 0.6.0: a save to another machine that was refused because the file changed there meanwhile (Claude worked on it
+/// while the laptop was away) overwrites nothing and asks: Load Their Version or Keep Mine.
+#[gpui_kit::test]
+fn a_save_that_would_overwrite_the_servers_change_asks(cx: &mut TestAppContext) {
+    let path = "tern://0000000000000000000000000000000000000000000000000000000000000000/srv/app/main.py".to_string();
+    let mut st = state(json!([]), json!({}));
+    st["layout"]["claudeOpen"] = json!(false);
+    let (h, ws) = open(cx, st); frame(cx, h);
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| {
+        w.editors.open_text(&path, "mine\n".into(), window, cx, |_: &mut Workspace, _: &str, _| {});
+        if let Some(p) = w.project_mut() { p.tabs.push(crate::core::store::Tab { path: path.clone(), ..Default::default() }); p.active = Some(path.clone()); }
+        w.on_remote(crate::core::remote::RemoteUi::Saved { path: path.clone(), err: Some("conflict".into()) }, window, cx);
+    })).unwrap();
+    frame(cx, h);
+    assert!(cx.read(|cx| ws.read(cx).editors.changed.contains(&path)));
+    let drawn = crate::ui::kit::PROBES.with(|p| p.borrow().keys().cloned().collect::<Vec<_>>());
+    assert!(drawn.iter().any(|k| k == "disk-load") && drawn.iter().any(|k| k == "disk-keep"), "{drawn:?}");
+    // Load Their Version: the other machine's text replaces the editor's when it comes
+    click(cx, h, "disk-load");
+    assert!(cx.read(|cx| ws.read(cx).remote.take_theirs.contains(&path)));
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.on_remote(crate::core::remote::RemoteUi::File { path: path.clone(), text: Ok("theirs\n".into()) }, window, cx))).unwrap();
+    frame(cx, h);
+    assert_eq!(ed(cx, &ws, &path), "theirs\n");
+    assert!(!cx.read(|cx| ws.read(cx).editors.changed.contains(&path)), "the question is answered");
+}

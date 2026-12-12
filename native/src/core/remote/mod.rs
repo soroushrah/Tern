@@ -229,18 +229,28 @@ pub fn browse(path: &str) {
 }
 pub fn read_async(path: &str) {
     let p = path.to_string();
-    ask(path, |hp| Op::Read { path: hp.into() }, move |_, r| emit(RemoteUi::File { path: p, text: r.and_then(|v| v.as_str().map(str::to_string).ok_or_else(|| "not text".to_string())) }));
+    ask(path, |hp| Op::Read { path: hp.into() }, move |_, r| { let text = r.and_then(|v| v.as_str().map(str::to_string).ok_or_else(|| "not text".to_string())); if let Ok(t) = &text { seen(&p, t); } emit(RemoteUi::File { path: p, text }) });
 }
+/// The text each open file of another machine had there when this Tern last read or wrote it (a write is refused
+/// when the file there changed since: Claude or someone else worked on it meanwhile).
+static BASES: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
+pub fn seen(path: &str, text: &str) { BASES.lock().unwrap().get_or_insert_with(HashMap::new).insert(path.to_string(), proto::text_hash(text)); }
+fn base_of(path: &str) -> Option<String> { BASES.lock().unwrap().as_ref().and_then(|m| m.get(path).cloned()) }
+/// Write over whatever is there now (the user chose "Keep Mine" after a conflict).
+pub fn write_over(path: &str, text: &str) { BASES.lock().unwrap().get_or_insert_with(HashMap::new).remove(path); write_async(path, text); }
 /// Saves made while the other Mac was away: kept (the newest text of each file) and written when it is back.
 static PENDING: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
 pub fn pending_saves(id: &str) -> usize { let pre = join(id, ""); PENDING.lock().unwrap().as_ref().map(|m| m.keys().filter(|k| k.starts_with(&pre)).count()).unwrap_or(0) }
 pub fn write_async(path: &str, text: &str) {
     let (p, t) = (path.to_string(), text.to_string());
     let t2 = t.clone();
-    ask(path, move |hp| Op::Write { path: hp.into(), text: t }, move |id, r| {
+    let base = base_of(path);
+    ask(path, move |hp| Op::Write { path: hp.into(), text: t, base }, move |id, r| {
         let away = link_state_of(id).is_none_or(|s| !s.online());
         match r {
-            Ok(_) => { if let Some(m) = PENDING.lock().unwrap().as_mut() { if m.get(&p) == Some(&t2) { m.remove(&p); } } emit(RemoteUi::Saved { path: p, err: None }) }
+            Ok(_) => { if let Some(m) = PENDING.lock().unwrap().as_mut() { if m.get(&p) == Some(&t2) { m.remove(&p); } } seen(&p, &t2); emit(RemoteUi::Saved { path: p, err: None }) }
+            // changed there since this Tern saw it: nothing is overwritten; the editor asks which version to keep
+            Err(e) if e.starts_with("conflict") => { if let Some(m) = PENDING.lock().unwrap().as_mut() { m.remove(&p); } emit(RemoteUi::Saved { path: p, err: Some("conflict".into()) }) }
             // not connected: kept, and written when it is back (no error each time)
             Err(_) if away => { PENDING.lock().unwrap().get_or_insert_with(HashMap::new).insert(p.clone(), t2); emit(RemoteUi::Saved { path: p, err: None }); }
             Err(e) => emit(RemoteUi::Saved { path: p, err: Some(e) }),
@@ -532,6 +542,66 @@ mod link_tests {
     }
     fn asked(p: &Pair) -> usize { p.asks.lock().unwrap().iter().filter(|e| matches!(e, HostEv::Ask { .. })).count() }
 
+    /// 0.6.0: a newer Tern's request this one does not know is answered and the link stays up; both sides say what
+    /// they can do; a peer not let in yet gets a short time and small messages; a save never overwrites a file that
+    /// changed there since it was read.
+    #[test]
+    fn newer_requests_do_not_drop_the_link_and_saves_never_overwrite() {
+        super::rt().block_on(async {
+            use super::proto::{read_any, write_msg, Got, Msg, MAX_MSG, VERSION};
+            let p = pair("tolerant", "/usr/bin/false", Some(true)).await;
+            // a raw guest: says hello with caps, is let in, then sends a request from the future
+            let conn = p.gep.connect(local(&p.hep), super::ALPN).await.unwrap();
+            let (mut s, mut r) = conn.open_bi().await.unwrap();
+            let hello = Msg::Hello { name: "Future Mac".into(), version: VERSION, proof: None, caps: vec!["tolerant".into(), "teleport".into()], app: "9.9.9".into() };
+            write_msg(&mut s, &hello).await.unwrap();
+            let caps = loop { match read_any(&mut r, MAX_MSG).await.unwrap() {
+                Got::Msg(Msg::Challenge { .. }) => write_msg(&mut s, &hello).await.unwrap(),
+                Got::Msg(Msg::Welcome { caps, .. }) => break caps,
+                _ => {}
+            } };
+            assert!(caps.iter().any(|c| c == "tolerant") && caps.iter().any(|c| c == "write_base"), "{caps:?}");
+            let raw = |v: serde_json::Value| { let b = serde_json::to_vec(&v).unwrap(); let mut f = (b.len() as u32).to_be_bytes().to_vec(); f.extend(b); f };
+            use tokio::io::AsyncWriteExt;
+            s.write_all(&raw(serde_json::json!({"t": "Req", "id": 41, "op": {"op": "Teleport", "to": "mars"}}))).await.unwrap();
+            s.write_all(&raw(serde_json::json!({"t": "Hologram", "x": 1}))).await.unwrap();
+            let dir = p.hdir.join("w"); std::fs::create_dir_all(&dir).unwrap();
+            write_msg(&mut s, &Msg::Req { id: 42, op: Op::ListDir { path: dir.to_string_lossy().into() } }).await.unwrap();
+            let (mut unknown, mut listed) = (None, false);
+            while unknown.is_none() || !listed {
+                match tokio::time::timeout(Duration::from_secs(5), read_any(&mut r, MAX_MSG)).await.expect("the link stayed up").unwrap() {
+                    Got::Msg(Msg::Resp { id: 41, err, .. }) => unknown = err,
+                    Got::Msg(Msg::Resp { id: 42, ok, .. }) => listed = ok.is_some(),
+                    _ => {}
+                }
+            }
+            assert!(unknown.unwrap().contains("Teleport"), "answered with what it does not know");
+            // a peer not let in yet: a huge first message is refused, and silence ends after the time limit
+            let c2 = p.gep.connect(local(&p.hep), super::ALPN).await.unwrap();
+            let (mut s2, mut r2) = c2.open_bi().await.unwrap();
+            s2.write_all(&raw(serde_json::json!({"t": "Hello", "name": "x".repeat(100_000), "version": VERSION, "proof": null}))).await.unwrap();
+            assert!(tokio::time::timeout(Duration::from_secs(5), read_any(&mut r2, MAX_MSG)).await.expect("closed at once").is_err(), "a 100 KB hello is not read");
+            let c3 = p.gep.connect(local(&p.hep), super::ALPN).await.unwrap();
+            let (_s3, _r3) = c3.open_bi().await.unwrap();
+            assert!(tokio::time::timeout(Duration::from_secs(5), c3.closed()).await.is_ok(), "silence is not waited for");
+            // a save based on an old version is refused; based on what is there, it goes through
+            let f = p.hdir.join("w/app.txt"); std::fs::write(&f, "mine\n").unwrap();
+            let l = link(&p, None, Default::default());
+            until(&l, |s| s.online()).await;
+            assert!(l.has("write_base") && l.has("tolerant"), "the host said what it can do");
+            let old = super::proto::text_hash("mine\n");
+            std::fs::write(&f, "changed by Claude overnight\n").unwrap();
+            let r = l.call(Op::Write { path: f.to_string_lossy().into(), text: "my offline save\n".into(), base: Some(old.clone()) }).await;
+            assert!(r.unwrap_err().starts_with("conflict"));
+            assert_eq!(std::fs::read_to_string(&f).unwrap(), "changed by Claude overnight\n", "nothing overwritten");
+            let now = super::proto::text_hash("changed by Claude overnight\n");
+            l.call(Op::Write { path: f.to_string_lossy().into(), text: "both\n".into(), base: Some(now) }).await.unwrap();
+            l.call(Op::Write { path: f.to_string_lossy().into(), text: "forced\n".into(), base: None }).await.unwrap();
+            assert_eq!(std::fs::read_to_string(&f).unwrap(), "forced\n");
+            l.close();
+        });
+    }
+
     /// Same network, no server: the Mac is found by asking the network for its ID, and the connection says it is
     /// direct on this network. Manual (it uses the real network port): cargo test found_on_this_network -- --ignored
     #[test]
@@ -642,7 +712,7 @@ mod link_tests {
             let v = l.call(Op::ListDir { path: p.hdir.to_string_lossy().into() }).await.unwrap();
             assert!(v.as_array().unwrap().iter().any(|e| e[0] == "hello.txt"), "files of the other Mac: {v}");
             assert_eq!(l.call(Op::Read { path: p.hdir.join("hello.txt").to_string_lossy().into() }).await.unwrap(), "hi there");
-            l.call(Op::Write { path: p.hdir.join("new.txt").to_string_lossy().into(), text: "written from the laptop".into() }).await.unwrap();
+            l.call(Op::Write { path: p.hdir.join("new.txt").to_string_lossy().into(), text: "written from the laptop".into(), base: None }).await.unwrap();
             assert_eq!(std::fs::read_to_string(p.hdir.join("new.txt")).unwrap(), "written from the laptop");
             assert_eq!(p.host.guests().len(), 1);
             l.close();

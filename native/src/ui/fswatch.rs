@@ -110,6 +110,12 @@ impl Workspace {
             return Some(bar().bg(t.red.opacity(0.08)).child(div().flex_1().min_w(px(160.)).text_color(t.tx).child("This file was deleted on disk. Saving (⌘S) puts it back."))
                 .child(ghost(t).id("disk-close").relative().child(probe("disk-close")).child("Close Tab").on_click(cx.listener(move |w, _, _, cx| w.close_tab(&p, cx)))).into_any_element())
         }
+        if self.editors.changed.contains(path) && remote::is_remote(path) {
+            let (p1, p2) = (path.to_string(), path.to_string());
+            return Some(bar().bg(t.amber.opacity(0.10)).child(div().flex_1().min_w(px(160.)).text_color(t.tx).font_weight(FontWeight::MEDIUM).child("This file changed on the other machine since you last saw it. Your save did not overwrite it."))
+                .child(ghost(t).id("disk-load").relative().child(probe("disk-load")).child("Load Their Version").on_click(cx.listener(move |w, _, _, cx| { w.remote.take_theirs.insert(p1.clone()); remote::read_async(&p1); cx.notify(); })))
+                .child(ghost(t).id("disk-keep").relative().child(probe("disk-keep")).child("Keep Mine").on_click(cx.listener(move |w, _, _, cx| { let text = w.editors.docs.get(&p2).map(|d| d.state.read(cx).value().to_string()); if let Some(text) = text { remote::write_over(&p2, &text); } w.editors.changed.remove(&p2); cx.notify(); }))).into_any_element())
+        }
         if self.editors.changed.contains(path) {
             let (p1, p2) = (path.to_string(), path.to_string());
             return Some(bar().bg(t.amber.opacity(0.10)).child(div().flex_1().min_w(px(160.)).text_color(t.tx).font_weight(FontWeight::MEDIUM).child("This file changed on disk, and you have unsaved edits."))

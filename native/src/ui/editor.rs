@@ -56,6 +56,11 @@ impl Editors {
         if d.state.read(cx).value().as_ref() != d.saved || text == d.saved { return }
         d.state.update(cx, |s, cx| s.set_value(text.clone(), window, cx)); d.saved = d.state.read(cx).value().to_string();
     }
+    /// Put this text in the editor as the file's saved text (the user chose the other machine's version).
+    pub fn set_text<V: 'static>(&mut self, path: &str, text: String, window: &mut Window, cx: &mut Context<V>) {
+        let Some(d) = self.docs.get_mut(path) else { return };
+        d.state.update(cx, |s, cx| s.set_value(text, window, cx)); d.saved = d.state.read(cx).value().to_string();
+    }
     pub fn is_dirty(&self, path: &str, cx: &App) -> bool { self.docs.get(path).is_some_and(|d| d.state.read(cx).value().as_ref() != d.saved) }
     pub fn save(&mut self, path: &str, cx: &App) -> Result<(), String> {
         let Some(d) = self.docs.get_mut(path) else { return Ok(()) };
