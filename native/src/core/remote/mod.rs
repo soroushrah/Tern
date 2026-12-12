@@ -271,8 +271,8 @@ static INFLIGHT: Mutex<Option<HashMap<String, Option<(String, bool)>>>> = Mutex:
 /// is known as this Tern's own save, not someone else's change.
 static UNANSWERED: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
 pub fn pending_saves(id: &str) -> usize { let pre = join(id, ""); PENDING.lock().unwrap().as_ref().map(|m| m.keys().filter(|k| k.starts_with(&pre)).count()).unwrap_or(0) }
-/// Files of another machine with a save on its way or waiting (Tern quitting says so).
-pub fn unsaved_remote() -> usize { let a = INFLIGHT.lock().unwrap().as_ref().map(|m| m.len()).unwrap_or(0); let b = PENDING.lock().unwrap().as_ref().map(|m| m.keys().filter(|k| !INFLIGHT.lock().unwrap().as_ref().is_some_and(|i| i.contains_key(*k))).count()).unwrap_or(0); a + b }
+/// Files of another machine whose save is waiting for it to come back.
+pub fn pending_paths() -> Vec<String> { PENDING.lock().unwrap().as_ref().map(|m| m.keys().cloned().collect()).unwrap_or_default() }
 pub fn write_async(path: &str, text: &str) { write_ex(path, text, false) }
 fn write_ex(path: &str, text: &str, force: bool) {
     // a newer save replaces a waiting one of the same file (never the other way round)
@@ -295,7 +295,7 @@ fn next_write(p: &str) -> Option<(String, bool)> {
 /// An error that means the link went away (not the other machine saying no).
 /// Only this Tern's own words for a link that went away (client.rs): an error of the other machine's disk with similar
 /// words ("Operation timed out", "Socket is not connected") is said, never silently kept waiting.
-fn link_lost(e: &str) -> bool { e == "The connection to the other Mac was lost" || e.starts_with("The other Mac is not connected") || e == "not connected to the other Mac" || e == "closed" || e.starts_with("Waiting for the other Mac") }
+fn link_lost(e: &str) -> bool { e == "The connection to the other Mac was lost" || e.starts_with("The other Mac is not connected") || e == "not connected to the other Mac" || e == "closed" || e.starts_with("Waiting for the other Mac") || e.starts_with("Connecting to the other Mac") }
 fn send_write(p: String, t: String, force: bool, base: Option<String>) {
     let path = p.clone(); let t2 = t.clone(); let b2 = base.clone();
     ask(&path, move |hp| Op::Write { path: hp.into(), text: t, base }, move |id, r| {
