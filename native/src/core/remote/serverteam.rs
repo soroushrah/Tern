@@ -469,12 +469,15 @@ pub fn inbox_text(inner: &Inner, root: &str) -> String {
 
 /// A new session of the project in the machine's list (it starts with its first task or message), on the account of
 /// the device (or the session) that adds it.
-pub fn new_session(inner: &Inner, root: &str, title: &str, model: &str, effort: &str, mode: &str, role: &str, by: &str, sid: Option<&str>) -> Result<String, String> {
+pub fn new_session(inner: &Inner, root: &str, title: &str, model: &str, effort: &str, mode: &str, role: &str, by: &str, sid: Option<&str>, worktree: bool) -> Result<String, String> {
     let sid = sid.filter(|s| !s.is_empty() && !s.contains('/')).map(String::from).unwrap_or_else(crate::core::store::uid);
     if host::reg_load(host::dir_of(inner)).iter().any(|e| e.sid == sid) { return Ok(sid) }
     let n = host::reg_load(host::dir_of(inner)).iter().filter(|e| e.project == root).count();
-    host::reg_add(inner, host::RegEntry { sid: sid.clone(), cwd: root.into(), project: root.into(), title: if title.trim().is_empty() { format!("Worker {}", n + 1) } else { title.trim().chars().take(40).collect() },
-        model: model.into(), effort: effort.into(), mode: mode.into(), role: role.into(), by_id: by.into(), last: team::now(), ..Default::default() });
+    let title: String = if title.trim().is_empty() { format!("Worker {}", n + 1) } else { title.trim().chars().take(40).collect() };
+    // its own worktree here: its own branch, so it never edits the files the others edit
+    let wt = if worktree { Some(super::wt::local_create(root, &title).map_err(|e| e.trim_start_matches("fatal: ").chars().take(200).collect::<String>())?) } else { None };
+    host::reg_add(inner, host::RegEntry { sid: sid.clone(), cwd: wt.as_ref().map(|w| w.path.clone()).unwrap_or(root.into()), project: root.into(), title,
+        model: model.into(), effort: effort.into(), mode: mode.into(), role: role.into(), by_id: by.into(), last: team::now(), wt, ..Default::default() });
     Ok(sid)
 }
 /// Claude's team tools of a session on this machine, answered here (with or without a window): the team lives here.
@@ -556,8 +559,8 @@ pub async fn tool(inner: &Arc<Inner>, sid: &str, tool: &str, a: &serde_json::Val
         "tern_new_session" => {
             let by = host::reg_load(host::dir_of(inner)).into_iter().find(|e| e.sid == sid).map(|e| e.by_id).unwrap_or_default();
             let g = |k: &str| a[k].as_str().unwrap_or("").to_string();
-            let new = match new_session(inner, &root, &g("title"), &g("model"), &g("effort"), &g("mode"), &g("role"), &by, None) { Ok(x) => x, Err(e) => return Some(Err(e)) };
-            let note = if a["worktree"] == true { " (worktrees on another machine come later: it works in the project folder)" } else { "" };
+            let new = match new_session(inner, &root, &g("title"), &g("model"), &g("effort"), &g("mode"), &g("role"), &by, None, a["worktree"] == true) { Ok(x) => x, Err(e) => return Some(Err(e)) };
+            let note = match host::reg_load(host::dir_of(inner)).into_iter().find(|e| e.sid == new).and_then(|e| e.wt) { Some(w) => format!(" in its own worktree (branch {})", w.branch), None => String::new() };
             let task = g("task");
             if task.trim().is_empty() { return Some(Ok(format!("Added {} (id {new}){note}. It starts with its first task (tern_send).", title_of(inner, &new)))) }
             let title = a["task_title"].as_str().unwrap_or("").to_string();

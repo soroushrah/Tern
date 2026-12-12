@@ -68,14 +68,16 @@ impl Workspace {
         // the machine runs this project's team: the session is made there (tasks can go to it at once), shown here
         if let Some(root) = self.server_team(pid) {
             let host_root = crate::core::remote::split(&root).map(|x| x.1.to_string()).unwrap_or_default();
-            let sid = crate::core::remote::call(&root, "team_new_session", serde_json::json!({ "root": host_root, "title": title, "model": model.clone().unwrap_or_default(), "effort": effort.clone().unwrap_or_default(), "mode": mode.clone().unwrap_or_default() }))?.as_str().unwrap_or("").to_string();
+            let sid = crate::core::remote::call(&root, "team_new_session", serde_json::json!({ "root": host_root, "title": title, "model": model.clone().unwrap_or_default(), "effort": effort.clone().unwrap_or_default(), "mode": mode.clone().unwrap_or_default(), "worktree": worktree }))?;
+            // with its own worktree there: (sid, where it works)
+            let (sid, wt) = match sid.as_str() { Some(x) => (x.to_string(), None), None => (sid["sid"].as_str().unwrap_or("").to_string(), serde_json::from_value::<store::Worktree>(sid["wt"].clone()).ok()) };
             if sid.is_empty() { return Err("The other machine did not add it".into()) }
             let mut s: Session = crate::ui::chat::logic::blank_session(self, if title.trim().is_empty() { format!("Worker {}", p.sessions.len() + 1) } else { title.trim().chars().take(40).collect() });
             s.id = sid.clone(); s.named = true; s.remote_title = s.title.clone();
             if let Some(m) = model.filter(|m| !m.is_empty()) { s.model_pref = Some(m); }
             if let Some(e) = effort.filter(|e| !e.is_empty()) { s.effort = Some(e); }
             if let Some(m) = mode.filter(|m| !m.is_empty()) { s.mode = m; }
-            let _ = worktree;
+            if let Some(((id, _), w)) = crate::core::remote::split(&root).zip(wt) { s.wt = Some(store::Worktree { path: crate::core::remote::join(id, &w.path), ..w }); }
             if let Some(q) = self.project_by_id_mut(pid) { q.sessions.push(s); }
             self.chat.dirty = true; cx.notify();
             return Ok(sid)
@@ -87,9 +89,8 @@ impl Workspace {
         if let Some(e) = effort.filter(|e| !e.is_empty()) { s.effort = Some(e); }
         if let Some(m) = mode.filter(|m| !m.is_empty()) { s.mode = m; }
         if worktree {
-            if crate::core::remote::is_remote(&p.root) { return Err("Worktrees are not available for a project on another Mac yet: the worker works in the project folder".into()) }
-            let w = crate::core::files::agents::wt_create(p.root.clone(), s.title.clone()).map_err(|e| e.trim_start_matches("fatal: ").chars().take(200).collect::<String>())?;
-            s.wt = Some(store::Worktree { path: w.path, branch: w.branch, base: w.base, base_sha: w.base_sha, merged: false });
+            let w = crate::core::remote::wt::create(&p.root, &s.title).map_err(|e| e.trim_start_matches("fatal: ").chars().take(200).collect::<String>())?;
+            s.wt = Some(w);
         }
         let id = s.id.clone();
         if let Some(q) = self.project_by_id_mut(pid) { q.sessions.push(s); }

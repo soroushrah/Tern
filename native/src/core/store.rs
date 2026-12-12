@@ -8,7 +8,7 @@ pub const COLORS: [&str; 6] = ["#7aa2ff", "#5fd3a8", "#f2b66d", "#b794f6", "#f08
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
 pub struct Tab { pub path: String, #[serde(default)] pub dirty: bool }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Worktree { pub path: String, pub branch: String, pub base: String, #[serde(rename = "baseSha")] pub base_sha: String, #[serde(default)] pub merged: bool }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]

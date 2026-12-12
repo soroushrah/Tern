@@ -713,8 +713,7 @@ impl Workspace {
     }
     pub fn new_worktree_session(&mut self, cx: &mut Context<Self>) {
         let Some(p) = self.project().cloned() else { return };
-        if crate::core::remote::is_remote(&p.root) { self.flash("Worktree sessions are not available for a project on another Mac yet", cx); return }
-        match files::agents::wt_create(p.root.clone(), format!("session {}", p.sessions.len() + 1)) {
+        match crate::core::remote::wt::create(&p.root, &format!("session {}", p.sessions.len() + 1)) {
             Ok(w) => { let id = self.new_session(cx); if let Some(s) = self.sess_mut(&id) { s.title = w.branch.trim_start_matches("tern/").chars().take(24).collect(); s.wt = Some(store::Worktree { path: w.path, branch: w.branch, base: w.base, base_sha: w.base_sha, merged: false }); } }
             Err(e) => self.flash(&e.trim_start_matches("fatal: ").chars().take(160).collect::<String>(), cx),
         }
@@ -728,7 +727,7 @@ impl Workspace {
         self.flash(&format!("Merging into {}…", wt.base), cx);
         let sid = sid.to_string(); let (path, branch, msg) = (wt.path.clone(), wt.branch.clone(), format!("Tern: {}", s.title));
         cx.spawn(async move |w, cx| {
-            let r = cx.background_executor().spawn(async move { files::agents::wt_merge(root, path, branch, msg) }).await;
+            let r = cx.background_executor().spawn(async move { crate::core::remote::wt::merge(&root, &path, &branch, &msg) }).await;
             let _ = w.update(cx, |w, cx| {
                 w.agents.busy.remove(&format!("merge-{sid}"));
                 let r = match r {
@@ -741,7 +740,7 @@ impl Workspace {
     }
     pub fn wt_discard(&mut self, sid: &str, cx: &mut Context<Self>) {
         let Some((root, wt)) = self.proj_of(sid).map(|p| p.root.clone()).zip(self.sess(sid).and_then(|s| s.wt.clone())) else { return };
-        let _ = files::agents::wt_remove(root, wt.path, wt.branch);
+        let _ = crate::core::remote::wt::remove(&root, &wt.path, &wt.branch);
         self.close_session(sid, cx); self.flash("Worktree discarded", cx);
     }
     pub fn set_session_cwd(&mut self, sid: &str, cwd: Option<String>, cx: &mut Context<Self>) {

@@ -62,6 +62,13 @@ pub struct Dlg {
     /// the folder shown in the browser, and what is in it
     pub browse: Option<(String, Option<Result<Vec<Entry>, String>>)>,
     pub err: Option<String>,
+    /// Install on a server over SSH (0.6.7): user@host, its password if it asks for one, what the install says
+    pub ssh: Entity<InputState>,
+    pub ssh_pw: Entity<InputState>,
+    pub ssh_open: bool,
+    pub ssh_busy: bool,
+    pub ssh_need_pw: bool,
+    pub ssh_lines: Vec<String>,
 }
 
 impl Workspace {
@@ -75,13 +82,19 @@ impl Workspace {
         let id = cx.new(|cx| InputState::new(window, cx).placeholder("The other Mac's ID, or a server's pairing string (tern-pair:…)"));
         let pw = cx.new(|cx| InputState::new(window, cx).placeholder("Password or pairing code (only if needed)").masked(true));
         id.update(cx, |s, cx| s.focus(window, cx));
-        self.remote.dlg = Some(Dlg { id, pw, target: None, browse: None, err: None });
+        let ssh = cx.new(|cx| InputState::new(window, cx).placeholder("user@server (or a name from your ~/.ssh/config)"));
+        let ssh_pw = cx.new(|cx| InputState::new(window, cx).placeholder("Its SSH password (used once, never kept)").masked(true));
+        self.remote.dlg = Some(Dlg { id, pw, target: None, browse: None, err: None, ssh, ssh_pw, ssh_open: false, ssh_busy: false, ssh_need_pw: false, ssh_lines: vec![] });
         self.open_overlay("remote", window, cx);
     }
     pub fn remote_connect(&mut self, cx: &mut Context<Self>) {
-        let Some(d) = self.remote.dlg.as_mut() else { return };
+        let Some(d) = self.remote.dlg.as_ref() else { return };
         let typed = d.id.read(cx).value().trim().to_string();
-        let mut pw = d.pw.read(cx).value().to_string();
+        let pw = d.pw.read(cx).value().to_string();
+        self.remote_connect_as(typed, pw, cx)
+    }
+    pub fn remote_connect_with(&mut self, pairing: &str, cx: &mut Context<Self>) { self.remote_connect_as(pairing.to_string(), String::new(), cx) }
+    fn remote_connect_as(&mut self, typed: String, mut pw: String, cx: &mut Context<Self>) {
         // a Tern Server's pairing string: its ID, its one-time code and where it is
         let pairing = crate::core::server::parse_pairing(&typed);
         let id = match &pairing { Some((id, code, addr)) => { pw = code.clone(); if let Some(a) = addr { remote::set_addr(id, a); } id.clone() } None => typed.to_lowercase() };
@@ -101,6 +114,51 @@ impl Workspace {
             Ok(l) => { if fresh && !l.state().online() { l.retry(None); } let st = l.state(); self.remote.states.insert(id.clone(), st.clone()); if let LinkState::Online { home, .. } = st { self.remote_browse(&remote::join(&id, &home), cx); } }
             Err(e) => { if let Some(d) = self.remote.dlg.as_mut() { d.err = Some(e); d.target = None; } }
         }
+        cx.notify();
+    }
+    /// Install on a server over SSH: Tern Server is installed (or updated) there with your own ssh, then Tern connects
+    /// to it with the pairing string it shows, all by itself.
+    pub fn remote_ssh_install(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(d) = self.remote.dlg.as_mut() else { return };
+        if d.ssh_busy { return }
+        let target = d.ssh.read(cx).value().trim().to_string();
+        if let Err(e) = crate::core::serversetup::ssh_args(&target) { d.err = Some(e); cx.notify(); return }
+        let pw = d.ssh_pw.read(cx).value().to_string();
+        d.ssh_pw.update(cx, |s, cx| s.set_value("", window, cx));
+        let Some(d) = self.remote.dlg.as_mut() else { return };
+        d.ssh_busy = true; d.err = None; d.ssh_lines = vec![format!("Connecting to {target}…")];
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
+        let t2 = target.clone();
+        let job = cx.background_executor().spawn(async move { crate::core::serversetup::ssh_install(&t2, Some(pw.as_str()).filter(|p| !p.is_empty()), move |l| { let _ = tx.send(l); }) });
+        cx.spawn(async move |w, cx| {
+            let mut job = std::pin::pin!(job);
+            let r = loop {
+                if let std::task::Poll::Ready(r) = futures::poll!(job.as_mut()) { break r }
+                let lines: Vec<String> = rx.try_iter().collect();
+                if !lines.is_empty() { let _ = w.update(cx, |w, cx| { if let Some(d) = w.remote.dlg.as_mut() { d.ssh_lines.extend(lines); let n = d.ssh_lines.len(); if n > 8 { d.ssh_lines.drain(..n - 8); } } cx.notify(); }); }
+                cx.background_executor().timer(std::time::Duration::from_millis(150)).await;
+            };
+            let _ = w.update(cx, |w, cx| {
+                let Some(d) = w.remote.dlg.as_mut() else { return };
+                d.ssh_busy = false;
+                match r {
+                    Ok(pairing) => {
+                        // the address ssh used is where Tern connects too (the pairing string may name an inner one)
+                        let pairing = match (crate::core::server::parse_pairing(&pairing), crate::core::serversetup::ssh_hostname(&target)) {
+                            (Some((id, code, addr)), Some(h)) if addr.as_deref().is_none_or(|a| a.starts_with("10.") || a.starts_with("192.168.") || a.starts_with("172.") || a.starts_with("127.")) && h != "localhost" => {
+                                let port = addr.as_deref().and_then(|a| a.rsplit_once(':')).map(|(_, p)| p.to_string()).unwrap_or("47490".into());
+                                let _ = &code; format!("tern-pair:{id}:{code}:{h}:{port}") }
+                            _ => pairing,
+                        };
+                        d.ssh_need_pw = false; d.ssh_open = false; d.ssh_lines.push("Installed. Connecting…".into());
+                        w.remote_connect_with(&pairing, cx);
+                    }
+                    Err(e) if e == "password" => { d.ssh_need_pw = true; d.err = Some(if d.ssh_lines.len() > 1 { "Wrong password, or this server does not take passwords: try again, or set up an SSH key".into() } else { "This server asks for a password: type it below and press Install".into() }); }
+                    Err(e) => { d.err = Some(e); }
+                }
+                cx.notify();
+            });
+        }).detach();
         cx.notify();
     }
     fn remote_browse(&mut self, path: &str, cx: &mut Context<Self>) {
@@ -331,10 +389,17 @@ impl Workspace {
                 .child(div().id("rb-list").flex_1().min_h_0().overflow_y_scroll().p(px(8.)).flex().flex_col().gap(px(2.)).child(div().flex_none().flex().flex_col().gap(px(2.)).children(rows)))
                 .child(div().flex_none().flex().flex_wrap().items_center().gap(px(8.)).px(px(16.)).py(px(10.)).border_t_1().border_color(t.bd)
                     .child(div().flex_1().min_w(px(180.)).text_size(px(12.5)).text_color(t.fa).child("Claude, files, git, terminals, builds and language servers of this project run on the other Mac."))
+                    .child(btn("rb-setup", "").flex_none().child(ghost(t).child("Copy my Claude setup")).on_click(cx.listener(move |w, _, _, cx| {
+                        let id2 = id.clone();
+                        w.flash("Copying your Claude setup (settings, CLAUDE.md, agents, skills; never your login)…", cx);
+                        cx.spawn(async move |w, cx| { let r = cx.background_executor().spawn(async move { remote::copy_setup(&id2) }).await;
+                            let _ = w.update(cx, |w, cx| match r { Ok(m) => w.flash(&m, cx), Err(e) => w.flash(&format!("Not copied: {e}"), cx) }); }).detach();
+                    })))
                     .child(btn("rb-open", "").flex_none().child(primary(t).child("Open this folder")).on_click(cx.listener(move |w, _, _, cx| w.remote_open_folder(&p2, cx)))))
                 .into_any_element();
         }
         let (idi, pwi) = (d.id.clone(), d.pw.clone());
+        let (sshi, sshpw, ssh_open, ssh_busy, need_pw, ssh_lines) = (d.ssh.clone(), d.ssh_pw.clone(), d.ssh_open, d.ssh_busy, d.ssh_need_pw, d.ssh_lines.clone());
         let busy = matches!(st, Some(LinkState::Connecting) | Some(LinkState::Offline(_))) && d.target.is_some();
         let waiting = matches!(st, Some(LinkState::Waiting { .. }));
         let no_pw = matches!(st, Some(LinkState::Waiting { no_pw: true }));
@@ -346,6 +411,18 @@ impl Workspace {
                 .child(div().text_size(px(13.)).text_color(t.mu).child("Work on another Mac or a server from here: its files, terminals, git and Claude sessions. Another Mac: open Tern → Settings → Remote access there, turn it on and copy its ID. A Linux server or a Mac without Tern's window: install Tern Server there, run  tern-server pair  and paste the pairing string here."))
                 .child(Input::new(&idi)).child(Input::new(&pwi))
                 .when_some(status, |d, (s, c)| d.child(div().relative().child(probe("rc-status")).text_size(px(13.)).text_color(c).child(s)))
+                // no Tern Server yet: install it from here with your own ssh (keys, ~/.ssh/config), then it connects
+                .child(div().border_t_1().border_color(t.bd).pt(px(10.)).flex().flex_col().gap(px(8.))
+                    .when(!ssh_open, |x| x.child(btn("rc-ssh", "").flex().items_center().gap(px(8.)).text_size(px(13.)).text_color(t.blue).child("No Tern Server there yet? Install it over SSH…")
+                        .on_click(cx.listener(|w, _, window, cx| { if let Some(d) = w.remote.dlg.as_mut() { d.ssh_open = true; let s = d.ssh.clone(); s.update(cx, |s, cx| s.focus(window, cx)); } cx.notify(); }))))
+                    .when(ssh_open, |x| x
+                        .child(div().text_size(px(13.)).text_color(t.mu).child("Tern installs Tern Server on a Linux server (or a Mac) with your own ssh: your keys and ~/.ssh/config, no root needed. Then it connects by itself."))
+                        .child(Input::new(&sshi))
+                        .when(need_pw, |x| x.child(Input::new(&sshpw)))
+                        .when(!ssh_lines.is_empty(), |x| x.child(div().relative().child(probe("rc-ssh-log")).p(px(8.)).rounded(px(8.)).bg(t.island2).font_family(MONO).text_size(px(11.5)).text_color(t.mu).flex().flex_col()
+                            .children(ssh_lines.iter().map(|l| div().overflow_hidden().whitespace_nowrap().text_ellipsis().child(l.clone())))))
+                        .child(div().flex().justify_end().child(btn("rc-ssh-go", "").child(primary(t).child(if ssh_busy { "Installing…" } else { "Install and connect" }))
+                            .on_click(cx.listener(|w, _, window, cx| w.remote_ssh_install(window, cx)))))))
                 .child(div().flex().justify_end().gap(px(8.))
                     .child(btn("rc-cancel", "").child(ghost(t).child("Cancel")).on_click(cx.listener(|w, _, _, cx| { w.overlay = None; w.remote.dlg = None; cx.notify(); })))
                     .child(btn("rc-go", "").child(primary(t).child(if busy || waiting { "Connecting…" } else { "Connect" })).on_click(cx.listener(|w, _, _, cx| w.remote_connect(cx))))))
@@ -613,13 +690,15 @@ impl Workspace {
                 if !e.effort.is_empty() { s.effort = Some(e.effort.clone()); }
                 if !e.model.is_empty() { s.model_pref = Some(e.model.clone()); }
                 if !e.role.is_empty() { s.role = Some(e.role.clone()); }
-                if e.cwd.trim_end_matches('/') != host_root.trim_end_matches('/') { s.cwd = Some(cwd_full.clone()); }
+                // its own worktree there: shown with its branch (Review & merge, pull request act there)
+                if let Some(w) = e.wt.clone() { s.wt = Some(crate::core::store::Worktree { path: remote::join(&mid, &w.path), ..w }); }
+                else if e.cwd.trim_end_matches('/') != host_root.trim_end_matches('/') { s.cwd = Some(cwd_full.clone()); }
                 s.convo.msgs = m; s.convo.cli_id = Some(e.claude_id.clone()).filter(|c| !c.is_empty()); s.remote_rev = e.rev;
                 if let Some(p) = self.saved.projects.iter_mut().find(|p| p.root == root) { p.sessions.push(s); }
                 changed = true;
             } else if let Some(m) = msgs.remove(&e.sid) {
                 // it went on while this window was away: its conversation as Claude has it
-                if let Some(s) = self.sess_mut(&e.sid) { s.convo.msgs = m; s.remote_rev = e.rev; if !e.claude_id.is_empty() { s.convo.cli_id = Some(e.claude_id.clone()); } }
+                if let Some(s) = self.sess_mut(&e.sid) { s.convo.msgs = m; s.remote_rev = e.rev; if !e.claude_id.is_empty() { s.convo.cli_id = Some(e.claude_id.clone()); } if let (Some(w), Some(x)) = (e.wt.as_ref(), s.wt.as_mut()) { x.merged |= w.merged; } }
                 changed = true;
             }
             let live = self.engines.alive(&e.sid);

@@ -73,6 +73,23 @@ impl Workspace {
                     reply(Ok(format!("{}\nClaude Code there: {}", match st { Ok(LinkState::Online { host, version, via, .. }) => format!("{host}: connected (Tern {version}{})", if via.is_empty() { String::new() } else { format!(", {via}") }), Ok(s) => format!("not connected: {s:?}"), Err(e) => e }, h.map(|h| crate::core::server::health_words(&h)).unwrap_or("unknown (not connected, or an older Tern there)".into()))));
                 }).detach();
             }
+            // install Tern Server over SSH with this Mac's keys (no password through Claude), then connect to it
+            "install" => {
+                let target = a["target"].as_str().unwrap_or("").to_string();
+                if let Err(e) = crate::core::serversetup::ssh_args(&target) { return reply(Err(e)) }
+                cx.spawn(async move |w, cx| {
+                    let r = cx.background_executor().spawn({ let t = target.clone(); async move { crate::core::serversetup::ssh_install(&t, None, |_| {}) } }).await;
+                    match r {
+                        Ok(p) => { let _ = w.update(cx, |w, cx| w.tool_remote(n, &serde_json::json!({ "op": "connect", "pairing": p }), cx)); }
+                        Err(e) if e == "password" => reply(Err(format!("{target} asks for a password: the user installs it in Connect to a Mac or server… → Install it over SSH (the password is typed there), or sets up an SSH key"))),
+                        Err(e) => reply(Err(e)),
+                    }
+                }).detach();
+            }
+            "copy_setup" => {
+                let Some(id) = a["machine"].as_str().and_then(|m| find(self, m)) else { return reply(Err("No such machine (op list shows them)".into())) };
+                cx.spawn(async move |_w, cx| { let r = cx.background_executor().spawn(async move { remote::copy_setup(&id) }).await; reply(r); }).detach();
+            }
             "open" => {
                 let Some(id) = a["machine"].as_str().and_then(|m| find(self, m)) else { return reply(Err("No such machine (op list shows them)".into())) };
                 let Some(f) = a["folder"].as_str().filter(|f| f.starts_with('/')) else { return reply(Err("Give `folder`: an absolute path on that machine".into())) };

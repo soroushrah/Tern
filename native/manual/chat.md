@@ -48,7 +48,7 @@ Default keys; the user can change every one in Settings → Shortcuts (the topic
 
 ## Worktree sessions
 
-- "⎇" in the header or ⌘⌥W. Needs a git repository with at least one commit ("This project has no commits yet, so it cannot be branched"). Not available for remote projects ("Worktree sessions are not available for a project on another Mac yet").
+- "⎇" in the header or ⌘⌥W. Needs a git repository with at least one commit ("This project has no commits yet, so it cannot be branched"). In a project on another Mac or a Tern Server (0.6.7) the worktree is made there (`~/.tern/worktrees` of that machine), and Review & merge, Discard and pull requests act there with its git and gh.
 - Creates `~/.tern/worktrees/<repo>-<slug>-<hex>` on a new branch `tern/<slug>-<hex>` from the current HEAD. Git-ignored node_modules, vendor, .env, .env.local and .venv are symlinked from the main checkout. The main checkout is untouched while Claude works; Claude's edits there do not reload the editor.
 - The session is titled with the branch; the folder chip reads "worktree"; the pane header shows "⎇ branch" (grey once merged) and "Review & merge".
 - "Review & merge" opens Review of the branch against its base, with "Merge" and "Discard". Merge commits everything ("Tern: <title>") and merges with `--no-ff` into whatever the main checkout has checked out: "Merged into <base>"; on conflict nothing changes ("Merge was not applied (nothing changed): …"). Discard removes the worktree and branch and closes the session at once, without confirmation.

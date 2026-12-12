@@ -16,6 +16,25 @@ is the Tern app started as `Tern --server`.
 - What the machine needs: curl, tar; git for Review, commits and worktrees; Claude Code for Claude sessions (the install
   command is shown by doctor: `curl -fsSL https://claude.ai/install.sh | bash`).
 
+## Installing from Tern over SSH (0.6.7)
+
+- Tern → globe → "Connect to a Mac or server…" → "No Tern Server there yet? Install it over SSH…": type the server as
+  `user@host`, `user@host:port`, `user@host -p port` or a name from `~/.ssh/config`, then "Install and connect". Tern
+  runs the one-line install above there with this Mac's own `ssh` (your keys, ssh-agent and `~/.ssh/config`, as VS
+  Code's Remote-SSH does), shows its progress, reads the pairing string it prints and connects by itself; a private
+  address in it is replaced by the host ssh reached. Running it again updates the server.
+- A server that asks for a password: a password box appears ("This server asks for a password"); it is given to ssh
+  through SSH_ASKPASS for that one run and never kept. A host key that changed is refused by ssh (said with the fix).
+- Claude can do it too: `tern_remote` op install with `target` (keys only; a server that wants a password is left to
+  the dialog), then it connects by itself.
+
+## Your Claude setup on the server (0.6.7)
+
+- "Copy my Claude setup" (in the folder picker after connecting; or ask Claude: `tern_remote` op copy_setup) copies from
+  this Mac's `~/.claude`: settings.json, CLAUDE.md, and the agents, skills, commands and output-styles folders. Never a
+  login, credentials, history or transcripts. Only what the server lacks is added: its own files stay, and settings get
+  only the keys they do not have. Says what was added and kept. On a shared server only its owner can do it.
+
 ## A Mac without the window
 
 - The Tern app is the server: `/Applications/Tern.app/Contents/MacOS/Tern --server service install` makes a LaunchAgent
@@ -128,15 +147,15 @@ is the Tern app started as `Tern --server`.
   Claude Code there), op open with `machine` and `folder` (opens a folder there as a project).
 - Claude can also tell the user the install line and the commands above; it never invents a pairing string.
 
-## Limits (0.6.6)
+## Limits (0.6.7)
 
 - A Mac used as a server keeps running the version it started with after the app updates itself: restart it
   (`Tern --server service restart`).
 - With the laptop closed, Claude sessions on the server keep running, and every paired device shows the same sessions
   (0.6.3; see "Sessions belong to the other machine" in the remote topic), and Claude's tern_run, tern_terminal,
   tern_tasks, tern_files and tern_help work with no window (0.6.4; "Work with no window" in the remote topic). Teams,
-  the Inbox (0.6.5) and automations (0.6.6) run on the server too. Your own Claude setup
-  (skills, agents, settings) is not copied to the server: set it up there (Claude Code's own files in its home).
+  the Inbox (0.6.5), automations (0.6.6) and worktree sessions (0.6.7) run on the server too. Your Claude setup is
+  copied with "Copy my Claude setup" (above); MCP servers that need programs or logins on your Mac are not.
 - Pages through the server: requests to the server's localhost reach its dev servers as `localhost` (Vite, Rails and
   Django accept them), also inside the Web panel's tunnels; each request then has a connection of its own. Answers are
   not changed back: a redirect to `http://localhost:<port>` leaves the tunnel's address; https to localhost passes as is.

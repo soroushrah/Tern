@@ -416,6 +416,67 @@ pub fn git_async(root: &str) {
 pub fn host_path(p: &str) -> String { split(p).map(|(_, h)| h.to_string()).unwrap_or(p.to_string()) }
 /// Run one of Tern's helpers on the Mac of `path` and wait for the answer (from a background thread, never the network
 /// side's own): arguments that are tern:// paths are sent as that Mac's paths.
+/// Worktrees where the project is (0.6.7): made, merged, removed and opened as a pull request on that machine (git,
+/// gh and its credentials there), on this Mac for a project here. Paths are as the window knows them (remote ones joined).
+pub mod wt {
+    use super::{call, is_remote, join, split};
+    use crate::core::store::Worktree;
+    fn host(p: &str) -> String { split(p).map(|x| x.1.to_string()).unwrap_or_else(|| p.to_string()) }
+    fn back(root: &str, w: Worktree) -> Worktree { match split(root) { Some((id, _)) => Worktree { path: join(id, &w.path), ..w }, None => w } }
+    pub fn create(root: &str, name: &str) -> Result<Worktree, String> {
+        if is_remote(root) { let v = call(root, "wt", serde_json::json!({ "op": "create", "root": host(root), "name": name }))?; return serde_json::from_value(v).map(|w| back(root, w)).map_err(|e| e.to_string()) }
+        local_create(root, name)
+    }
+    pub fn local_create(root: &str, name: &str) -> Result<Worktree, String> {
+        let w = crate::core::files::agents::wt_create(root.to_string(), name.to_string())?;
+        Ok(Worktree { path: w.path, branch: w.branch, base: w.base, base_sha: w.base_sha, merged: false })
+    }
+    pub fn merge(root: &str, path: &str, branch: &str, msg: &str) -> Result<String, String> {
+        if is_remote(root) { return call(root, "wt", serde_json::json!({ "op": "merge", "root": host(root), "path": host(path), "branch": branch, "message": msg })).map(|v| v.as_str().unwrap_or("").to_string()) }
+        crate::core::files::agents::wt_merge(root.into(), path.into(), branch.into(), msg.into())
+    }
+    pub fn remove(root: &str, path: &str, branch: &str) -> Result<(), String> {
+        if is_remote(root) { return call(root, "wt", serde_json::json!({ "op": "remove", "root": host(root), "path": host(path), "branch": branch })).map(|_| ()) }
+        crate::core::files::agents::wt_remove(root.into(), path.into(), branch.into())
+    }
+    /// Commit what is left, push the branch, open (or update) its pull request with gh. (url, it existed already)
+    pub fn pr(root: &str, path: &str, base: &str, branch: &str, title: &str, body: &str) -> Result<(String, bool), String> {
+        if is_remote(root) {
+            let v = call(root, "wt", serde_json::json!({ "op": "pr", "root": host(root), "path": host(path), "base": base, "branch": branch, "title": title, "body": body }))?;
+            return Ok((v["url"].as_str().unwrap_or("").to_string(), v["again"].as_bool().unwrap_or(false)))
+        }
+        local_pr(path, base, branch, title, body)
+    }
+    pub fn local_pr(path: &str, base: &str, branch: &str, title: &str, body: &str) -> Result<(String, bool), String> {
+        let run = |cmd: &str, args: &[&str]| std::process::Command::new(cmd).args(args).current_dir(path).env("PATH", crate::backend::extras::full_path()).output().map_err(|e| e.to_string());
+        let out = |o: &std::process::Output| format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)).trim().to_string();
+        let _ = run("git", &["add", "-A"]);
+        let c = run("git", &["commit", "-q", "-m", title])?; if !c.status.success() && !out(&c).contains("nothing to commit") && !out(&c).is_empty() { return Err(out(&c)) }
+        // its remote: the one its base branch follows, else the first one
+        let remote = run("git", &["config", &format!("branch.{base}.remote")]).ok().map(|o| out(&o)).filter(|r| !r.is_empty() && r != ".")
+            .or_else(|| run("git", &["remote"]).ok().and_then(|o| out(&o).lines().next().map(str::to_string))).ok_or("This project has no remote to push to")?;
+        let p = run("git", &["push", "-u", &remote, branch])?; if !p.status.success() { return Err(out(&p)) }
+        // a pull request for this branch already: the push updated it
+        if let Ok(v) = run("gh", &["pr", "view", branch, "--json", "url,state", "-q", "select(.state == \"OPEN\") | .url"]) { let u = out(&v); if v.status.success() && u.starts_with("http") { return Ok((u, true)) } }
+        let g = run("gh", &["pr", "create", "--base", base, "--head", branch, "--title", title, "--body", body])?;
+        if !g.status.success() { return Err(out(&g)) }
+        let o = out(&g); Ok((o.lines().rev().find(|l| l.starts_with("http")).unwrap_or(&o).to_string(), false))
+    }
+}
+/// Copy this Mac's Claude setup (settings, CLAUDE.md, agents, skills, commands, output styles; never a login) to a
+/// machine: what it lacks is added, its own kept. A line that says what happened.
+pub fn copy_setup(id: &str) -> Result<String, String> {
+    let home = crate::core::serversetup::home().ok_or("No home folder")?;
+    let files = crate::core::serversetup::setup_files(&home);
+    if files.is_empty() { return Ok("This Mac has no Claude setup to copy (~/.claude has no settings, CLAUDE.md, agents, skills or commands)".into()) }
+    let r = call(&join(id, "/"), "claude_setup_put", serde_json::json!({ "files": files }))?;
+    let n = |k: &str| r[k].as_array().map(|a| a.len()).unwrap_or(0);
+    Ok(match (n("added"), n("kept")) {
+        (0, k) => format!("It already had your Claude setup ({k} kept as it is there)"),
+        (a, 0) => format!("Your Claude setup is there: {a} added"),
+        (a, k) => format!("Your Claude setup is there: {a} added, {k} it had already kept as they were"),
+    })
+}
 pub fn call(path: &str, f: &str, mut args: serde_json::Value) -> Result<serde_json::Value, String> {
     let (id, _) = split(path).ok_or("not a folder of another Mac")?;
     if let Some(o) = args.as_object_mut() { for v in o.values_mut() { if let Some(s) = v.as_str() { if is_remote(s) { *v = serde_json::Value::String(host_path(s)); } } } }
@@ -734,6 +795,7 @@ pub struct RemoteSession {
     pub sid: String, pub cwd: String, #[serde(default)] pub title: String, #[serde(default)] pub mode: String, #[serde(default)] pub effort: String,
     #[serde(default)] pub model: String, #[serde(default)] pub claude_id: String, #[serde(default)] pub rev: u64, #[serde(default)] pub last: u64,
     #[serde(default)] pub by: String, #[serde(default)] pub role: String, #[serde(default)] pub project: String,
+    #[serde(default)] pub wt: Option<crate::core::store::Worktree>,
     #[serde(default)] pub running: bool, #[serde(default)] pub busy: bool, #[serde(default)] pub waiting: bool, #[serde(default)] pub devices: u64,
 }
 /// The sessions the machine keeps for a folder of it (tern://…) and its subfolders. Older Terns keep none: empty.
@@ -1974,6 +2036,46 @@ done
             let _ = (std::fs::remove_dir_all(&p.hdir), std::fs::remove_dir_all(&p.gdir));
         });
         let _ = std::fs::remove_dir_all(bin.parent().unwrap());
+    }
+
+    #[test]
+    fn worktrees_and_the_claude_setup_live_on_the_server() {
+        let _one = RV64_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        super::rt().block_on(async {
+            let p = pair("wt", "/usr/bin/false", Some(true)).await;
+            let proj = p.hdir.join("app"); std::fs::create_dir_all(&proj).unwrap();
+            let git = |args: &[&str]| { let o = std::process::Command::new("git").args(args).current_dir(&proj).output().unwrap(); assert!(o.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&o.stderr)); };
+            git(&["init", "-q", "-b", "main"]); git(&["config", "user.email", "t@t"]); git(&["config", "user.name", "t"]);
+            std::fs::write(proj.join("a.txt"), "one\n").unwrap(); git(&["add", "-A"]); git(&["commit", "-q", "-m", "first"]);
+            let root = proj.to_string_lossy().to_string();
+            let a = link(&p, None, Default::default());
+            until(&a, |s| s.online()).await;
+            // a worker with its own worktree, made there
+            let r = a.call(Op::Call { f: "team_new_session".into(), args: serde_json::json!({ "root": root, "title": "Fixer", "worktree": true }) }).await.unwrap();
+            let sid = r["sid"].as_str().expect("sid and its worktree").to_string();
+            let wt: crate::core::store::Worktree = serde_json::from_value(r["wt"].clone()).unwrap();
+            assert!(std::path::Path::new(&wt.path).is_dir() && wt.base == "main", "{wt:?}");
+            let e = super::host::reg_load(&p.hdir).into_iter().find(|e| e.sid == sid).unwrap();
+            assert_eq!((e.cwd.as_str(), e.project.as_str()), (wt.path.as_str(), root.as_str()), "it works in its worktree, in the project");
+            // its work merged there; every device sees it merged
+            std::fs::write(std::path::Path::new(&wt.path).join("b.txt"), "two\n").unwrap();
+            a.call(Op::Call { f: "wt".into(), args: serde_json::json!({ "op": "merge", "root": root, "path": wt.path, "branch": wt.branch, "message": "Tern: Fixer" }) }).await.unwrap();
+            assert_eq!(std::fs::read_to_string(proj.join("b.txt")).unwrap(), "two\n");
+            assert!(super::host::reg_load(&p.hdir).into_iter().find(|e| e.sid == sid).unwrap().wt.unwrap().merged);
+            assert!(a.call(Op::Call { f: "wt".into(), args: serde_json::json!({ "op": "remove", "root": "/x/../etc", "path": "/etc", "branch": "x" }) }).await.is_err(), "only real folders");
+            // the Claude setup: added where missing, never a login, never over the server's own
+            let srv = p.hdir.join("home"); std::fs::create_dir_all(srv.join(".claude")).unwrap();
+            std::fs::write(srv.join(".claude/CLAUDE.md"), "server's own").unwrap();
+            *crate::core::serversetup::TEST_HOME.lock().unwrap() = Some(srv.clone());
+            let files = vec![("CLAUDE.md", "mine"), ("agents/rev.md", "a reviewer")];
+            let r = a.call(Op::Call { f: "claude_setup_put".into(), args: serde_json::json!({ "files": files }) }).await.unwrap();
+            assert_eq!((r["added"].as_array().unwrap().len(), r["kept"].as_array().unwrap().len()), (1, 1), "{r}");
+            assert_eq!(std::fs::read_to_string(srv.join(".claude/CLAUDE.md")).unwrap(), "server's own");
+            assert!(a.call(Op::Call { f: "claude_setup_put".into(), args: serde_json::json!({ "files": [[".credentials.json", "x"]] }) }).await.is_err());
+            *crate::core::serversetup::TEST_HOME.lock().unwrap() = None;
+            a.close();
+            let _ = (std::fs::remove_dir_all(&p.hdir), std::fs::remove_dir_all(&p.gdir));
+        });
     }
 
     #[test]

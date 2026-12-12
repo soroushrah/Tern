@@ -167,7 +167,7 @@ impl Workspace {
                 let Some(sid) = self.team_find(&pid, who) else { return reply(Err(format!("No session \"{who}\" in this project"))) };
                 if me.as_deref() == Some(sid.as_str()) { return reply(Err("A session cannot close itself".into())) }
                 let wt = self.sess(&sid).and_then(|s| s.wt.clone());
-                if let Some(w) = wt.filter(|w| !w.merged) { if a["remove_worktree"].as_bool() == Some(true) { let _ = crate::core::files::agents::wt_remove(p.root.clone(), w.path, w.branch); } else { return reply(Err(format!("It has its own worktree with work not merged (branch {}): merge it (tern_inbox op merge) or pass remove_worktree true to throw it away", w.branch))) } }
+                if let Some(w) = wt.filter(|w| !w.merged) { if a["remove_worktree"].as_bool() == Some(true) { let _ = crate::core::remote::wt::remove(&p.root, &w.path, &w.branch); } else { return reply(Err(format!("It has its own worktree with work not merged (branch {}): merge it (tern_inbox op merge) or pass remove_worktree true to throw it away", w.branch))) } }
                 self.close_session(&sid, cx); self.persist();
                 reply(Ok("Closed".into()))
             }

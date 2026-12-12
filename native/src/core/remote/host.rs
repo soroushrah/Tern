@@ -118,6 +118,8 @@ pub struct RegEntry {
     #[serde(default)] pub project: String,
     /// the device that started it (its Claude account is used: its own key, or the company key)
     #[serde(default)] pub by_id: String,
+    /// its own git worktree here (0.6.7): it works on its own branch, merged or opened as a pull request when done
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub wt: Option<crate::core::store::Worktree>,
     /// whose account it runs on, as said to people ("Ann's key", "the company key", "the server's login")
     #[serde(default)] pub account: String,
 }
@@ -495,6 +497,33 @@ async fn handle(inner: &Arc<Inner>, guest: &str, no: u64, tx: &mpsc::UnboundedSe
             let t = blocking(move || super::serverteam::send_dev(&i2, a2["root"].as_str().unwrap_or(""), a2["from"].as_str().unwrap_or(""), a2["to"].as_str().unwrap_or(""), a2["title"].as_str().unwrap_or(""), a2["brief"].as_str().unwrap_or(""), &dev, a2["run"].as_str().map(String::from))).await?;
             json!(t)
         }
+        // worktrees made, merged, removed and opened as pull requests here (0.6.7): only inside projects this machine has
+        Op::Call { f, args } if f == "wt" => {
+            let a = args.clone();
+            let s = move |k: &str| a[k].as_str().unwrap_or("").to_string();
+            let (root, path) = (s("root"), s("path"));
+            let i3 = inner.clone();
+            if root.is_empty() || root.contains("/../") || (!path.is_empty() && (path.contains("/../") || !path.starts_with('/'))) { return Err("Not a project folder".into()) }
+            blocking(move || Ok(match s("op").as_str() {
+                "create" => json!(super::wt::local_create(&root, &s("name"))?),
+                "merge" => { let r = crate::core::files::agents::wt_merge(root, path.clone(), s("branch"), s("message"))?;
+                    // every device sees it merged
+                    reg_edit(&i3, |v| for e in v.iter_mut() { if let Some(w) = e.wt.as_mut().filter(|w| w.path == path) { w.merged = true; } });
+                    json!(r) }
+                "remove" => { crate::core::files::agents::wt_remove(root, path, s("branch"))?; json!(true) }
+                "pr" => { let (u, again) = super::wt::local_pr(&path, &s("base"), &s("branch"), &s("title"), &s("body"))?; json!({ "url": u, "again": again }) }
+                o => return Err(format!("No worktree action {o}")),
+            })).await?
+        }
+        // the user's Claude setup (settings, CLAUDE.md, agents, skills, commands, output styles) copied here (0.6.7):
+        // only what is missing; never a login. On a shared server only its owners change its Claude.
+        Op::Call { f, args } if f == "claude_setup_put" => {
+            if !is_owner(inner, guest) { return Err("Only the server's owner can change its Claude setup".into()) }
+            let files: Vec<(String, String)> = serde_json::from_value(args["files"].clone()).map_err(|_| "No files".to_string())?;
+            let home = crate::core::serversetup::home().ok_or("No home folder here")?;
+            let (added, kept) = blocking(move || crate::core::serversetup::apply_setup(&home, &files)).await?;
+            json!({ "added": added, "kept": kept })
+        }
         // the project's automations on this machine (0.6.6)
         Op::Call { f, args } if f == "auto_state" => json!(super::serverauto::load(inner, args["root"].as_str().unwrap_or(""))),
         Op::Call { f, args } if f == "auto_save" => {
@@ -517,7 +546,9 @@ async fn handle(inner: &Arc<Inner>, guest: &str, no: u64, tx: &mpsc::UnboundedSe
         }
         Op::Call { f, args } if f == "team_new_session" => {
             let s = |k: &str| args[k].as_str().unwrap_or("").to_string();
-            json!(super::serverteam::new_session(inner, &s("root"), &s("title"), &s("model"), &s("effort"), &s("mode"), &s("role"), guest, args["sid"].as_str())?)
+            { let sid = super::serverteam::new_session(inner, &s("root"), &s("title"), &s("model"), &s("effort"), &s("mode"), &s("role"), guest, args["sid"].as_str(), args["worktree"] == true)?;
+                // with its worktree: the window shows where it works
+                match reg_load(dir_of(inner)).into_iter().find(|e| e.sid == sid).and_then(|e| e.wt) { Some(w) => json!({ "sid": sid, "wt": w }), None => json!(sid) } }
         }
         Op::Call { f, args } if f == "inbox_act" => {
             let (i2, a2) = (inner.clone(), args.clone());
