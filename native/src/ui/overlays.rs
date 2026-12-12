@@ -384,12 +384,8 @@ impl Workspace {
     pub(crate) fn run_tasks(&self) -> Vec<crate::core::tasks::RunTask> {
         let Some(p) = self.project() else { return vec![] }; let Some((info, tc)) = self.run_info.get(&p.root) else { return vec![] };
         let low = crate::core::tasks::low_ram_for(&self.saved.settings.build_mode, tc.mem_gb);
-        let mut ts = crate::core::tasks::build_tasks(info, low, p.web_build.clone());
-        // tasks not covered by today's detection (composer, make, cargo) still come last
-        let known: std::collections::HashSet<String> = ts.iter().map(|x| x.cmd.clone()).collect();
         let found = if crate::core::remote::is_remote(&p.root) { self.remote.tasks.get(&p.root).cloned().unwrap_or_default() } else { detect_tasks(&p.root) };
-        for (title, cmd, group) in found { if group != "Scripts" && !known.contains(&cmd) { ts.push(crate::core::tasks::RunTask { id: format!("x:{cmd}"), group: "Scripts", title: format!("{title} ({group})"), cmd, heavy: false, needs: vec![], steps: vec![] }); } }
-        ts
+        crate::core::tasks::all_tasks(info, low, p.web_build.clone(), found)
     }
     fn run_tasks_shown(&self, cx: &App) -> Vec<crate::core::tasks::RunTask> {
         let q = self.overlay.as_ref().and_then(|o| o.input.as_ref()).map(|i| i.read(cx).value().to_string()).unwrap_or_default();

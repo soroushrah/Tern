@@ -114,6 +114,29 @@ mod tests {
     }
 }
 
+/// The Run tasks of a project as the user sees them under Run (⌃R): the build tasks Tern knows, then scripts found in
+/// other build files (composer, make, cargo) not covered by them.
+pub fn all_tasks(info: &crate::core::files::run::ProjectInfo, low_ram: bool, web_build: Option<String>, found: Vec<(String, String, String)>) -> Vec<RunTask> {
+    let mut ts = build_tasks(info, low_ram, web_build);
+    let known: std::collections::HashSet<String> = ts.iter().map(|x| x.cmd.clone()).collect();
+    for (title, cmd, group) in found { if group != "Scripts" && !known.contains(&cmd) { ts.push(RunTask { id: format!("x:{cmd}"), group: "Scripts", title: format!("{title} ({group})"), cmd, heavy: false, needs: vec![], steps: vec![] }); } }
+    ts
+}
+/// The tasks as Claude reads them (tern_tasks).
+pub fn tasks_text(tasks: &[RunTask], tc: &crate::core::files::run::Toolchain) -> String {
+    let mut s = String::from("Run tasks (run one with tern_run {\"task\": id}):\n");
+    for t in tasks {
+        let miss = missing_tools(t, Some(tc));
+        s.push_str(&format!("- {} · id {} · {}{}{}{}\n", t.title, t.id, t.group, if t.heavy { " · heavy (runs alone unless parallel builds are on)" } else { "" },
+            if t.steps.is_empty() { format!(" · {}", t.cmd.chars().take(300).collect::<String>()) } else { format!(" · steps: {}", t.steps.iter().map(|x| x.title.clone()).collect::<Vec<_>>().join(" → ")) },
+            if miss.is_empty() { String::new() } else { format!(" · NEEDS {}", miss.iter().map(|m| format!("{} ({})", m.0, m.1)).collect::<Vec<_>>().join(", ")) }));
+    }
+    s.push_str(&format!("Toolchain: {}\n", tc.tools.iter().map(|x| format!("{} {}", x.name, if x.ok { "ok" } else { "missing" })).collect::<Vec<_>>().join(", ")));
+    s
+}
+/// One command for a task (its steps one after the other).
+pub fn task_command(t: &RunTask) -> String { if t.steps.is_empty() { t.cmd.clone() } else { t.steps.iter().map(task_command).collect::<Vec<_>>().join(" && ") } }
+
 /// Run tasks found in the project (tasks.ts): npm/pnpm/yarn scripts, composer scripts, make targets, cargo, gradle.
 pub fn detect_tasks(root: &str) -> Vec<(String, String, String)> {
     let mut v = vec![];

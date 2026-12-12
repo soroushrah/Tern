@@ -19,16 +19,32 @@ pub struct AdminUi { pub scope: String, pub tab: String, pub inputs: HashMap<Str
 const SCOPES: [(&str, &str); 3] = [("user", "All projects"), ("project", "This project (shared)"), ("local", "This project (just me)")];
 const EVENTS: [&str; 9] = ["PreToolUse", "PostToolUse", "UserPromptSubmit", "Stop", "SubagentStop", "SessionStart", "SessionEnd", "Notification", "PreCompact"];
 
+/// Claude's settings file of a scope. A project on another machine: that machine's files (Claude runs there).
 pub fn settings_path(scope: &str, root: &str) -> String {
-    match scope { "user" => format!("{}/.claude/settings.json", crate::backend::extras::home()), "project" => format!("{root}/.claude/settings.json"), _ => format!("{root}/.claude/settings.local.json") }
+    match scope { "user" => format!("{}/.claude/settings.json", home_for(root)), "project" => format!("{root}/.claude/settings.json"), _ => format!("{root}/.claude/settings.local.json") }
+}
+/// The home folder Claude uses for a project: this Mac's, or the other machine's (as a tern:// path).
+pub fn home_for(root: &str) -> String {
+    match crate::core::remote::split(root) {
+        Some((id, _)) => crate::core::remote::join(id, &crate::core::remote::home_of(id).unwrap_or_else(|| "/~".into())),
+        None => crate::backend::extras::home(),
+    }
+}
+/// Whether the file is there (a file of another machine: as last read).
+pub fn settings_exists(path: &str) -> bool {
+    if crate::core::remote::is_remote(path) { return matches!(crate::core::remote::text_cached(path), Some(Some(_))) }
+    std::path::Path::new(path).exists()
 }
 /// (object, error, raw text)
 pub fn read_settings(path: &str) -> (Value, Option<String>, String) {
-    let t = std::fs::read_to_string(path).unwrap_or_default();
+    let t = if crate::core::remote::is_remote(path) {
+        match crate::core::remote::text_cached(path) { None => return (json!({}), Some("Reading it from the other machine…".into()), "{}".into()), Some(t) => t.unwrap_or_default() }
+    } else { std::fs::read_to_string(path).unwrap_or_default() };
     if t.trim().is_empty() { return (json!({}), None, "{}".into()) }
     match serde_json::from_str::<Value>(&t) { Ok(v) if v.is_object() => { let raw = serde_json::to_string_pretty(&v).unwrap_or_default(); (v, None, raw) } Ok(_) => (json!({}), Some("This file is not a JSON object".into()), t), Err(e) => (json!({}), Some(format!("This file is not valid JSON: {}", e.to_string().chars().take(80).collect::<String>())), t) }
 }
 pub fn write_settings(path: &str, v: &Value) -> Result<(), String> {
+    if crate::core::remote::is_remote(path) { crate::core::remote::text_put_async(path, &(serde_json::to_string_pretty(v).unwrap_or_default() + "\n")); return Ok(()) }
     if let Some(d) = std::path::Path::new(path).parent() { let _ = std::fs::create_dir_all(d); }
     std::fs::write(path, serde_json::to_string_pretty(v).unwrap_or_default() + "\n").map_err(|e| e.to_string())
 }
@@ -50,7 +66,7 @@ impl Workspace {
     fn clear_input(&mut self, sid: &str, key: &str) { self.panes_ui.get_mut(sid).unwrap().admin.inputs.remove(key); }
     fn update_settings(&mut self, path: &str, f: impl FnOnce(&mut Value), cx: &mut Context<Self>) {
         let (mut v, err, _) = read_settings(path);
-        if err.is_some() { self.flash("Fix the JSON first (Raw tab)", cx); return }
+        if let Some(e) = err { self.flash(if e.starts_with("Reading") { "Still reading it from the other machine: try again in a moment" } else { "Fix the JSON first (Raw tab)" }, cx); return }
         f(&mut v);
         if let Err(e) = write_settings(path, &v) { self.flash(&e, cx); }
         cx.notify();
@@ -276,7 +292,7 @@ impl Workspace {
                 let v = sh("claude --version 2>&1 | head -1"); out.push(("Claude Code".into(), v.chars().any(|c| c.is_ascii_digit()) && v.contains('.'), if v.is_empty() { "not found".into() } else { v }, "Install: npm i -g @anthropic-ai/claude-code".into()));
                 let au = sh("claude auth status 2>&1 | head -4"); let bad = regex::Regex::new(r"(?i)not logged|not signed|error|ERR").unwrap().is_match(&au); out.push(("Signed in".into(), !bad && !au.is_empty(), au.replace('\n', " · ").chars().take(160).collect(), "Run /login".into()));
                 for (n, c) in [("git", "git --version"), ("node", "node --version"), ("ripgrep", "rg --version | head -1")] { let r = sh(&format!("{c} 2>&1")); out.push((n.into(), r.chars().any(|c| c.is_ascii_digit()) && !r.contains("not found"), r.lines().next().unwrap_or("").chars().take(80).collect(), if n == "ripgrep" { "brew install ripgrep (faster search)".into() } else { String::new() })); }
-                for (sc, l) in SCOPES { let f = settings_path(sc, &root); let exists = std::path::Path::new(&f).exists(); let (_, err, _) = read_settings(&f); out.push((format!("Settings · {l}"), err.is_none(), if !exists { "not present (fine)".into() } else if let Some(e) = err { e } else { "valid".into() }, "Fix the JSON in /config → Raw".into())); }
+                for (sc, l) in SCOPES { let f = settings_path(sc, &root); if crate::core::remote::is_remote(&f) { let _ = crate::core::remote::text_cached(&f); for _ in 0..50 { if crate::core::remote::text_cached(&f).is_some() { break } std::thread::sleep(std::time::Duration::from_millis(100)); } } let exists = settings_exists(&f); let (_, err, _) = read_settings(&f); out.push((format!("Settings · {l}"), err.is_none(), if !exists { "not present (fine)".into() } else if let Some(e) = err { e } else { "valid".into() }, "Fix the JSON in /config → Raw".into())); }
                 for m in mcp { let ok = m.status == "connected"; out.push((format!("MCP · {}", m.name), ok, m.status, if ok { String::new() } else { "Check the server command in your MCP config, then /reload-plugins".into() })); }
                 let total: f64 = sh("sysctl -n hw.memsize").parse().unwrap_or(0.0); let vm = sh("vm_stat");
                 let page = 16384.0; let grab = |k: &str| vm.lines().find(|l| l.starts_with(k)).and_then(|l| l.split(':').nth(1)).and_then(|x| x.trim().trim_end_matches('.').parse::<f64>().ok()).unwrap_or(0.0);

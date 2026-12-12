@@ -76,6 +76,27 @@ Order of checks for each incoming connection:
 - Claude runs on the other Mac, in the project folder there: Bash, file edits and builds act on that Mac.
 - Tern's window tools (web_*, tern_view, tern_open, tern_run, tern_terminal, tern_tasks, tern_files, tern_action, tern_help) go back over the link to one Tern window showing the session (the device that wrote into it last, else the newest), so a command runs once, so web_open, web_read, web_console, tern_view, tern_run etc. work as in a local project. Time limit 30 s (tern_run up to its wait + 30 s); if no window shows the session: "No Tern window shows this session now (the user's laptop is closed or Tern is quit)." at once; if the window does not answer in time: "No Tern window showing this session answered (is one open and connected?)".
 
+## Work with no window (0.6.4)
+
+- When no Tern window shows a session on the other machine (the laptop is closed, Tern is quit, or no device has the
+  project open), Claude keeps working there and the machine answers Tern's tools itself:
+  - `tern_run` runs the command or Run task in a terminal tab of the machine and waits for it as usual (exit code and
+    last lines). The tab shows in every device's Terminal panel when it opens the project, with all its output and
+    how it ended (running ones go on live). Closing it on a device closes it for every device. The machine keeps its
+    30 latest tabs.
+  - `tern_terminal` lists and reads those tabs (the devices' own tabs are not there while no window is open).
+  - `tern_tasks` lists the project's Run tasks as found on the machine (its own JDK and SDKs).
+  - `tern_files` moves, renames and trashes files of the project there (the Trash of the machine; on Linux the
+    freedesktop Trash).
+  - `tern_help` answers from the manual.
+  - Every other window tool (web_*, tern_view, tern_open, tern_action…) answers at once that no window shows the
+    session, instead of waiting 30 s.
+- Database and Docker actions the user set to Auto are approved on the machine by the same rules while no window
+  shows the session; other questions wait for a device (they show on the first one that opens the project).
+- `/config`, `/permissions`, `/hooks` and `/memory` in a project on another machine read and write that machine's
+  Claude settings (its home folder's `~/.claude/settings.json`, `~/.claude/CLAUDE.md`, and the project's files there),
+  since Claude runs there. A screen shows "Reading it from the other machine…" for a moment the first time.
+
 ## Sessions belong to the other machine (0.6.3)
 
 - A Claude session in a project on another Mac or a Tern Server belongs to that machine, not to the device that

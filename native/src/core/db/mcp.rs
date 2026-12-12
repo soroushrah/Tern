@@ -200,6 +200,25 @@ static WEB_NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::ne
 pub fn web_reply(n: u64, r: Result<String, String>) { if let Some(tx) = WEB_REQS.lock().unwrap().as_mut().and_then(|m| m.remove(&n)) { let _ = tx.send(r); } }
 /// How long a window tool may take: a run waits for its task (up to 10 minutes), the rest answer at once.
 pub fn wait_secs(tool: &str, args: &Value) -> u64 { match tool { "tern_remote" => 45, "tern_run" => args["wait_seconds"].as_u64().unwrap_or(120).min(600) + 30, "tern_send" => args["wait_seconds"].as_u64().unwrap_or(0).min(1800) + 30, _ => 30 } }
+/// A question Claude asks with no window to answer it (a Tern Server with the laptop closed): database and Docker
+/// actions the user set to Auto are answered here as the window would (the answer line for Claude), the rest wait.
+pub fn auto_answer(cwd: &str, req: &Value) -> Option<String> {
+    let r = &req["request"];
+    if r["subtype"] != "can_use_tool" { return None }
+    let (tool, input) = (r["tool_name"].as_str().unwrap_or(""), &r["input"]);
+    let ok = match tool {
+        "mcp__tern-db__db_execute" => {
+            let (_, conns) = conns_for(cwd);
+            let key = input["connection"].as_str().unwrap_or("");
+            let c = conns.iter().find(|c| c.id == key).or_else(|| conns.iter().find(|c| c.name.eq_ignore_ascii_case(key))).or_else(|| (conns.len() == 1).then(|| &conns[0]));
+            c.is_some_and(|c| c.allow.auto_for(input["sql"].as_str().unwrap_or("")))
+        }
+        "mcp__tern-db__docker_exec" | "mcp__tern-db__docker_action" => super::store::load().docker_allow.change == 2,
+        _ => false,
+    };
+    ok.then(|| json!({"type": "control_response", "response": {"subtype": "success", "request_id": req["request_id"], "response": {"behavior": "allow", "updatedInput": input}}}).to_string())
+}
+
 pub async fn ask_window(tool: &str, args: &Value, secs: u64) -> Result<String, String> {
     let n = WEB_NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let (tx, rx) = tokio::sync::oneshot::channel();

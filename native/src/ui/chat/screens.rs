@@ -157,10 +157,24 @@ impl Workspace {
             "help" => for x in ["/resume — open an earlier conversation", "/clear — start a fresh session", "/compact — summarize to free context", "/model — model & effort", "/mcp /agents /skills /plugins — what is available", "/usage /context /cost /status — meters", "/memory — edit CLAUDE.md", "@file — attach a file by name", "Paste an image to attach it", "Esc / ⌃C — interrupt"] { body.push(small(x.into()).py(px(2.)).into_any_element()); },
             "ide" => body.push(small("Tern is your IDE, nothing to connect. Claude asks Tern what you have open (the file, cursor line, selected text, terminals, pages) with its tern_view tool, opens files and views, runs tasks in terminal tabs you watch, and its edits appear in the editor with a diff. ⌘⌥K sends the selection with its file and lines; @ mentions files.".into()).into_any_element()),
             "memory" => {
-                for (label, path) in [("This project", format!("{}/CLAUDE.md", self.cwd_for(&sid))), ("All projects", format!("{}/.claude/CLAUDE.md", crate::backend::extras::home()))] {
+                for (label, path) in [("This project", format!("{}/CLAUDE.md", self.cwd_for(&sid))), ("All projects", format!("{}/.claude/CLAUDE.md", crate::ui::chat::admin::home_for(&self.proj_of(&sid).map(|p| p.root.clone()).unwrap_or_default())))] {
                     let (p2, s1) = (path.clone(), sid.clone());
                     body.push(div().flex().items_center().gap(px(10.)).py(px(6.)).border_b_1().border_color(t.bd).child(div().w(px(110.)).font_weight(FontWeight::SEMIBOLD).child(label)).child(div().flex_1().font_family(MONO).text_size(px(12.5)).text_color(t.mu).child(path.clone()))
-                        .child(primary(t).id(SharedString::from(format!("mem-{label}"))).child("Open").on_click(cx.listener(move |w, _, window, cx| { if !std::path::Path::new(&p2).exists() { let _ = crate::core::fsx::write_file(&p2, ""); } w.close_screen(&s1, cx); w.open_file(&p2, window, cx); }))).into_any_element());
+                        .child(primary(t).id(SharedString::from(format!("mem-{label}"))).child("Open").on_click(cx.listener(move |w, _, window, cx| {
+                            w.close_screen(&s1, cx);
+                            // a file of the other machine (Claude runs there): made there if it is not there yet, then opened
+                            if crate::core::remote::is_remote(&p2) {
+                                let p3 = p2.clone();
+                                cx.spawn_in(window, async move |w, cx| {
+                                    let p4 = p3.clone();
+                                    let r = cx.background_executor().spawn(async move { match crate::core::remote::text_get(&p4) { Ok(None) => crate::core::remote::text_put(&p4, ""), Ok(Some(_)) => Ok(()), Err(e) => Err(e) } }).await;
+                                    let _ = w.update_in(cx, |w, window, cx| match r { Ok(()) => w.open_file(&p3, window, cx), Err(e) => w.flash(&e, cx) });
+                                }).detach();
+                                return
+                            }
+                            if !std::path::Path::new(&p2).exists() { let _ = crate::core::fsx::write_file(&p2, ""); }
+                            w.open_file(&p2, window, cx);
+                        }))).into_any_element());
                 }
                 body.push(small("Instructions Claude reads at the start of every session. Saved files take effect on the next message.".into()).into_any_element());
             }

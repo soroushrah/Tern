@@ -8,6 +8,7 @@ pub mod import;
 pub mod lsp;
 pub mod keymap;
 pub mod tasks;
+pub mod termtext;
 pub mod update;
 pub mod cli;
 pub mod commands;

@@ -95,6 +95,8 @@ pub enum RemoteUi {
     Slash { root: String, list: Vec<crate::core::files::Slash> },
     /// the folder browser of Connect to a Mac
     Browse { id: String, path: String, entries: Result<Vec<crate::core::fsx::Entry>, String> },
+    /// something read from the other machine changed (a settings file): redraw
+    Changed,
 }
 
 /// What the window has not taken yet; a ping wakes it (tests take them themselves: no other thread may wake a test).
@@ -421,6 +423,34 @@ pub fn call(path: &str, f: &str, mut args: serde_json::Value) -> Result<serde_js
     // a Mac that is away is not waited for long (some callers are clicks)
     rt().block_on(async move { l.online(std::time::Duration::from_secs(5)).await?; l.call(Op::Call { f, args }).await })
 }
+/// A text file of the other machine (None: there is none). Waits (not for the window's own thread).
+pub fn text_get(path: &str) -> Result<Option<String>, String> { call_as::<Option<String>>(path, "text_get", serde_json::json!({ "path": path })) }
+/// Write a text file of the other machine (its folder made if needed). Waits.
+pub fn text_put(path: &str, text: &str) -> Result<(), String> { call(path, "text_put", serde_json::json!({ "path": path, "text": text })).map(|_| ()) }
+static TEXTS: Mutex<Option<HashMap<String, (Option<Option<String>>, std::time::Instant, bool)>>> = Mutex::new(None);
+/// A text file of the other machine for drawing: what was last read (None until the first answer), read again in
+/// the background when older than a few seconds (the window redraws when it comes).
+pub fn text_cached(path: &str) -> Option<Option<String>> {
+    let mut g = TEXTS.lock().unwrap(); let m = g.get_or_insert_with(HashMap::new);
+    let e = m.entry(path.to_string()).or_insert((None, std::time::Instant::now() - std::time::Duration::from_secs(60), false));
+    if !e.2 && e.1.elapsed() > std::time::Duration::from_secs(5) {
+        e.2 = true; let p = path.to_string();
+        std::thread::spawn(move || {
+            let r = text_get(&p);
+            if let Some(m) = TEXTS.lock().unwrap().as_mut() { if let Some(e) = m.get_mut(&p) { e.2 = false; e.1 = std::time::Instant::now(); if let Ok(t) = r { e.0 = Some(t); } } }
+            emit(RemoteUi::Changed);
+        });
+    }
+    e.0.clone()
+}
+/// Written from here: drawn at once, sent in the background (an error is said in the window).
+pub fn text_put_async(path: &str, text: &str) {
+    if let Some(m) = TEXTS.lock().unwrap().as_mut() { m.insert(path.to_string(), (Some(Some(text.to_string())), std::time::Instant::now(), false)); }
+    let (p, t) = (path.to_string(), text.to_string());
+    std::thread::spawn(move || { if let Err(e) = text_put(&p, &t) { emit(RemoteUi::Saved { path: p, err: Some(e), text: t }); } });
+}
+/// The home folder of a connected machine.
+pub fn home_of(id: &str) -> Option<String> { link(id).ok().and_then(|l| match l.state() { client::LinkState::Online { home, .. } => Some(home), _ => None }) }
 /// `call`, read as a type.
 pub fn call_as<T: serde::de::DeserializeOwned>(path: &str, f: &str, args: serde_json::Value) -> Result<T, String> { call(path, f, args).and_then(|v| serde_json::from_value(v).map_err(|e| e.to_string())) }
 /// Give paths of the other Mac (in "path" fields, or plain strings) back as tern:// paths.
@@ -1711,6 +1741,71 @@ done
             assert!(super::host::reg_load(&p.hdir).is_empty());
             d.close(); c.close();
             let _ = (std::fs::remove_dir_all(&p.hdir), std::fs::remove_dir_all(&p.gdir), std::fs::remove_dir_all(&d2));
+        });
+        let _ = std::fs::remove_dir_all(bin.parent().unwrap());
+    }
+
+    #[test]
+    fn with_no_window_the_machine_runs_claudes_tools_itself() {
+        let bin = tmp("claude-nowin").join("claude");
+        std::fs::write(&bin, "#!/bin/sh\nwhile read l; do echo '{\"type\":\"result\",\"subtype\":\"success\"}'; done\n").unwrap();
+        use std::os::unix::fs::PermissionsExt; std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        super::rt().block_on(async {
+            let p = pair("nowin", &bin.to_string_lossy(), Some(true)).await;
+            let proj = p.hdir.join("app"); std::fs::create_dir_all(&proj).unwrap();
+            std::fs::write(proj.join("package.json"), r#"{"scripts":{"test":"echo tested"}}"#).unwrap();
+            std::fs::write(proj.join("old.txt"), "x").unwrap();
+            let root = proj.to_string_lossy().to_string();
+            let evs: Arc<Mutex<Vec<(String, SessEv)>>> = Default::default();
+            let a = link(&p, None, evs.clone());
+            until(&a, |s| s.online()).await;
+            a.start("nw1", vec![], root.clone(), String::new()).await.unwrap();
+            // the laptop closes: nobody shows the session
+            a.close(); drop(a);
+            for _ in 0..100 { if p.host.watched("nw1") == Some(false) { break } tokio::time::sleep(Duration::from_millis(30)).await; }
+            let ask = |tool: &'static str, args: serde_json::Value| async move { super::host::ask_guest("nw1", tool, &args, 30).await };
+            // a command in a tab of the machine: it waits for the end and gives the exit code and the output
+            let t0 = std::time::Instant::now();
+            let r = ask("tern_run", serde_json::json!({"command": "echo built-ok; exit 3", "title": "Build"})).await.unwrap();
+            assert!(r.contains("Build") && r.contains("failed (exit 3)") && r.contains("built-ok"), "{r}");
+            assert!(t0.elapsed() < Duration::from_secs(10), "no 30 s wait for a window");
+            let tid = r.split_whitespace().nth(1).unwrap().to_string();
+            assert!(tid.starts_with("srv-"), "{r}");
+            let list = ask("tern_terminal", serde_json::json!({})).await.unwrap();
+            assert!(list.contains(&tid) && list.contains("echo built-ok"), "{list}");
+            let one = ask("tern_terminal", serde_json::json!({"tab": tid})).await.unwrap();
+            assert!(one.contains("built-ok"), "{one}");
+            // the project's Run tasks, and running one by its id
+            let tasks = ask("tern_tasks", serde_json::json!({})).await.unwrap();
+            assert!(tasks.contains("test"), "{tasks}");
+            // files: renamed here; nothing outside the project
+            let f = ask("tern_files", serde_json::json!({"op": "rename", "paths": ["old.txt"], "to": "new.txt"})).await.unwrap();
+            assert!(proj.join("new.txt").exists() && !proj.join("old.txt").exists(), "{f}");
+            assert!(ask("tern_files", serde_json::json!({"op": "trash", "paths": ["../../etc"]})).await.is_err());
+            assert!(ask("tern_help", serde_json::json!({"topic": "server"})).await.unwrap().contains("tern-server"));
+            // what needs a window says so at once
+            let t1 = std::time::Instant::now();
+            let e = ask("web_open", serde_json::json!({"url": "http://localhost:3000"})).await.unwrap_err();
+            assert!(e.contains("No Tern window") && t1.elapsed() < Duration::from_secs(2), "{e}");
+            // a device that comes back sees the tab, with all its output and how it ended
+            let eb: Arc<Mutex<Vec<(String, SessEv)>>> = Default::default();
+            let b = link(&p, None, eb.clone());
+            until(&b, |s| s.online()).await;
+            let tabs = b.call(Op::Call { f: "srv_tabs".into(), args: serde_json::json!({"root": root}) }).await.unwrap();
+            assert_eq!(tabs[0]["tid"], serde_json::json!(tid), "{tabs}");
+            assert_eq!(tabs[0]["state"], "failed (exit 3)", "{tabs}");
+            b.open_pty(&format!("pty:{tid}"), root.clone(), None, 24, 80, None).await.unwrap();
+            for _ in 0..100 { if eb.lock().unwrap().iter().any(|e| matches!(e.1, SessEv::Exited(_))) { break } tokio::time::sleep(Duration::from_millis(30)).await; }
+            use base64::Engine;
+            let out: String = eb.lock().unwrap().iter().filter_map(|(_, e)| if let SessEv::Bytes(b) = e { base64::engine::general_purpose::STANDARD.decode(b).ok().map(|d| String::from_utf8_lossy(&d).to_string()) } else { None }).collect();
+            assert!(out.contains("built-ok"), "{out}");
+            assert!(eb.lock().unwrap().iter().any(|e| e.1 == SessEv::Exited(3)));
+            // closed on a device: gone for every device
+            b.stop(&format!("pty:{tid}")).await;
+            let tabs = b.call(Op::Call { f: "srv_tabs".into(), args: serde_json::json!({"root": root}) }).await.unwrap();
+            assert_eq!(tabs, serde_json::json!([]));
+            b.close();
+            let _ = (std::fs::remove_dir_all(&p.hdir), std::fs::remove_dir_all(&p.gdir));
         });
         let _ = std::fs::remove_dir_all(bin.parent().unwrap());
     }

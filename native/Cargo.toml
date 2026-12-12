@@ -28,7 +28,7 @@ ignore = "0.4.35"
 toml = "0.8"
 lsp-types = { version = "0.97", features = ["proposed"] }
 gpui-base = { version = "0.13.0", default-features = false, optional = true }
-vt100 = { version = "0.15", optional = true }
+vt100 = "0.15"
 # the chat's list is a copy of GPUI's (src/ui/chat/vlist.rs): the same versions GPUI uses
 sum_tree = { version = "=0.3.16", package = "gpui-pre-sum-tree", optional = true }
 refineable = { version = "=0.3.16", package = "gpui-pre-refineable", optional = true }
@@ -60,7 +60,7 @@ wry = { version = "0.58", default-features = false, features = ["os-webview", "d
 [features]
 # the window (GPUI, the web panel, the Mac window libraries); off: Tern's engine only (Tern Server, Linux)
 default = ["ui"]
-ui = ["dep:gpui-kit", "dep:gpui-base", "dep:gpui-component", "dep:sum_tree", "dep:refineable", "dep:vt100", "dep:wry", "dep:objc2-app-kit", "dep:objc2-web-kit", "dep:block2"]
+ui = ["dep:gpui-kit", "dep:gpui-base", "dep:gpui-component", "dep:sum_tree", "dep:refineable", "dep:wry", "dep:objc2-app-kit", "dep:objc2-web-kit", "dep:block2"]
 
 [profile.release]
 opt-level = 3

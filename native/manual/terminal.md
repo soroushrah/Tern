@@ -30,6 +30,7 @@ The terminal panel (bottom of the middle column) holds the project's terminal ta
 ## Task tabs
 
 - Run tasks (topic run), tern_run, language-server installs, Claude Code install / update / sign-in, and "Continue in terminal" from the chat each run in their own tab.
+- In a project on another machine (a Tern Server), tabs Claude opened there with tern_run while no Tern window showed its session appear when the project is opened (named as Claude named them), with their whole output and how they ended; closing one closes it on the machine (topic remote, "Work with no window").
 - When a task ends the tab prints "[finished]", "[exited with code N]" or "[ended]". If Tern is not the front app, macOS shows a notification "Task finished" / "Task failed" with the title.
 - "Stop" kills the running process (a waiting task is marked stopped).
 - "Run again" runs the tab's command again in a new tab with the same title, the same JDK / Android SDK environment, and (for a heavy build) its turn in the heavy-build queue. For a multi-step task it re-runs only that tab's step; to run every step again use the Run list.

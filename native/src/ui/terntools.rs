@@ -13,25 +13,7 @@ pub const ACTIONS: &[&str] = &["SearchEverywhere", "GotoFile", "GotoClass", "Got
     "ActivateProjectToolWindow", "ActivateTerminalToolWindow", "Tern.AgentMode", "Tern.Run", "Tern.ToggleClaude", "Tern.Agents", "Tern.Inbox", "Synchronize", "Tern.SwitchProject", "Tern.ReviewChanges", "ShowSettings", "Tern.ToggleTheme"];
 
 /// All of a terminal's text (its history too), the last `n` lines.
-pub fn term_tail(p: &mut vt100::Parser, n: usize) -> String {
-    let cur = p.screen().scrollback();
-    let h = crate::ui::chat::cliterm::history(p);
-    let (rows, cols) = p.screen().size();
-    let total = h + rows as usize;
-    let mut lines: Vec<Option<String>> = vec![None; total];
-    let mut s = h as i64;
-    loop {
-        p.set_scrollback(s as usize);
-        let start = h - s as usize;
-        for (i, r) in p.screen().rows(0, cols).enumerate() { if let Some(slot) = lines.get_mut(start + i) { if slot.is_none() { *slot = Some(r); } } }
-        if s == 0 { break }
-        s = (s - rows as i64).max(0);
-    }
-    p.set_scrollback(cur);
-    let mut v: Vec<String> = lines.into_iter().map(|l| l.unwrap_or_default().trim_end().to_string()).collect();
-    while v.last().is_some_and(|l| l.is_empty()) { v.pop(); }
-    v[v.len().saturating_sub(n)..].join("\n")
-}
+pub fn term_tail(p: &mut vt100::Parser, n: usize) -> String { crate::core::termtext::tail(p, n) }
 
 impl Workspace {
     /// The project a tool call is about: the one whose folder the session runs in.
@@ -221,15 +203,7 @@ impl Workspace {
     fn tasks_text(&self, _cx: &mut Context<Self>) -> String {
         let Some(p) = self.project() else { return String::new() };
         let Some((_, tc)) = self.run_info.get(&p.root) else { return String::new() };
-        let mut s = String::from("Run tasks (run one with tern_run {\"task\": id}):\n");
-        for t in self.run_tasks() {
-            let miss = crate::core::tasks::missing_tools(&t, Some(tc));
-            s.push_str(&format!("- {} · id {} · {}{}{}{}\n", t.title, t.id, t.group, if t.heavy { " · heavy (runs alone unless parallel builds are on)" } else { "" },
-                if t.steps.is_empty() { format!(" · {}", t.cmd.chars().take(300).collect::<String>()) } else { format!(" · steps: {}", t.steps.iter().map(|x| x.title.clone()).collect::<Vec<_>>().join(" → ")) },
-                if miss.is_empty() { String::new() } else { format!(" · NEEDS {}", miss.iter().map(|m| format!("{} ({})", m.0, m.1)).collect::<Vec<_>>().join(", ")) }));
-        }
-        s.push_str(&format!("Toolchain: {}\n", tc.tools.iter().map(|x| format!("{} {}", x.name, if x.ok { "ok" } else { "missing" })).collect::<Vec<_>>().join(", ")));
-        s
+        crate::core::tasks::tasks_text(&self.run_tasks(), tc)
     }
 
     fn tool_run(&mut self, n: u64, p: crate::core::store::Project, a: Value, cx: &mut Context<Self>) {

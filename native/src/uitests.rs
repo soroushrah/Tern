@@ -1789,6 +1789,41 @@ fn review_063_a_session_of_a_project_inside_another_shows_once(cx: &mut TestAppC
     phone.close();
     let _ = std::fs::remove_dir_all(claude.parent().unwrap());
     assert_eq!(places.len(), 1, "the session is in one project of this window, the one whose folder it runs in: {places:?}");
+/// Work with no window: Claude ran a command on the machine while no window showed its session; when the laptop
+/// opens the project, the machine's tab is there with the output, ended with its exit code.
+#[gpui_kit::test]
+fn a_tab_the_machine_opened_shows_when_the_laptop_comes_back(cx: &mut TestAppContext) {
+    use crate::core::remote::client::Link;
+    let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let bin = std::env::temp_dir().join(format!("tern-nowin-ui-{}", std::process::id())); let _ = std::fs::remove_dir_all(&bin); std::fs::create_dir_all(&bin).unwrap();
+    let claude = bin.join("claude");
+    std::fs::write(&claude, "#!/bin/sh\nwhile read l; do :; done\n").unwrap();
+    use std::os::unix::fs::PermissionsExt; std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let home = crate::core::remote::testkit::home("nowin", &claude.to_string_lossy());
+    let shop = home.dir.join("shop"); std::fs::create_dir_all(&shop).unwrap();
+    // a phone started Claude there and went away; Claude then ran a build
+    let pdir = bin.join("phone"); std::fs::create_dir_all(&pdir).unwrap();
+    let addr = crate::core::remote::TEST_ADDRS.lock().unwrap().as_ref().unwrap()[&home.id].clone();
+    crate::core::remote::rt().block_on(async {
+        let ep = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal).secret_key(crate::core::remote::auth::secret_key_in(&pdir)).relay_mode(iroh::RelayMode::Disabled).alpns(vec![crate::core::remote::ALPN.to_vec()]).bind().await.unwrap();
+        let l = Link::open(ep, addr, "Phone".into(), None, |_, _| {});
+        l.online(std::time::Duration::from_secs(20)).await.unwrap();
+        l.start("nw-ui", vec![], shop.to_string_lossy().into(), String::new()).await.unwrap();
+        l.close();
+        for _ in 0..100 { if home.host.watched("nw-ui") == Some(false) { break } tokio::time::sleep(std::time::Duration::from_millis(30)).await; }
+        let r = crate::core::remote::host::ask_guest("nw-ui", "tern_run", &json!({"command": "echo built-on-server", "title": "Build"}), 30).await.unwrap();
+        assert!(r.contains("finished (exit 0)"), "{r}");
+    });
+    // the laptop opens the project: the tab is there, with the output
+    let (h, ws) = open(cx, state(json!([{"kind":"user","text":"hi"}]), json!({})));
+    frame(cx, h);
+    let _ = crate::core::remote::link(&home.id);
+    wait_for(cx, h, "connected", |cx| cx.read(|cx| ws.read(cx).remote.states.get(&home.id).is_some_and(|s| s.online())));
+    let root = crate::core::remote::join(&home.id, &shop.to_string_lossy());
+    cx.update(|cx| ws.update(cx, |w, cx| { w.remote_open_folder(&root, cx); w.remote_sessions_sync(&root, cx); }));
+    wait_live(cx, h, "the machine's tab", |cx| cx.read(|cx| ws.read(cx).terms.iter().any(|t| t.id.starts_with("srv-") && t.title == "Build")));
+    wait_live(cx, h, "its output and its end", |cx| cx.update(|cx| ws.update(cx, |w, _| w.terms.iter_mut().find(|t| t.id.starts_with("srv-")).is_some_and(|t| t.run == Some(crate::ui::terminal::RunState::Ok) && crate::ui::terntools::term_tail(&mut t.surf.parser, 50).contains("built-on-server")))));
+    let _ = std::fs::remove_dir_all(&bin);
 }
 
 /// Recheck (B4). "A placeholder is never told to the machine" holds for this window's own new sessions, but not for
