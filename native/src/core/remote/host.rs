@@ -333,7 +333,7 @@ static SINKS: Mutex<Option<HashMap<String, (u32, Sink)>>> = Mutex::new(None);
 static ASKS: Mutex<Option<HashMap<u64, oneshot::Sender<Result<String, String>>>>> = Mutex::new(None);
 static ASK_NEXT: AtomicU64 = AtomicU64::new(1);
 /// The first word of a line that is a question for the window of the Mac that started the session (never Claude output).
-pub const ASK_LINE: &str = "{\"type\":\"tern_ask\"";
+pub const ASK_TYPE: &str = "\"tern_ask\"";
 /// A session Claude runs in here for another Mac.
 pub fn hosted(sid: &str) -> bool { !sid.is_empty() && SINKS.lock().unwrap().as_ref().is_some_and(|m| m.contains_key(sid)) }
 /// Ask the window of the Mac that started the session `sid` (its web panel, terminals, editor): the question goes with

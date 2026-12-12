@@ -519,8 +519,9 @@ fn deliver(sid: String, ev: SessEv) {
     }
     if matches!(ev, SessEv::Exited(_)) { if let Some(m) = RSESS.lock().unwrap().as_mut() { m.remove(&sid); } }
     // the session's Claude (on the other Mac) uses one of Tern's tools that this window answers
-    if let SessEv::Line(l) = &ev { if l.starts_with(host::ASK_LINE) {
-        if let Ok(v) = serde_json::from_str::<serde_json::Value>(l) {
+    // (told by its type, not by how its text starts: JSON's key order is not something to count on)
+    if let SessEv::Line(l) = &ev { if l.contains(host::ASK_TYPE) {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(l).map_err(|_| ()).and_then(|v| if v["type"] == "tern_ask" { Ok(v) } else { Err(()) }) {
             let cwd = RSESS_CWD.lock().unwrap().as_ref().and_then(|m| m.get(&sid).cloned()).unwrap_or_default();
             std::thread::spawn(move || {
                 let mut args = v["args"].clone(); if let Some(o) = args.as_object_mut() { o.insert("_cwd".into(), serde_json::json!(cwd)); o.insert("_sid".into(), serde_json::json!(sid.clone())); }
@@ -1234,6 +1235,8 @@ mod helper_tests {
         files::checkpoint_restore(root.clone(), before).unwrap();
         assert!(std::fs::read_to_string(d.join("src/app.py")).unwrap().contains("class Shop"), "restored on the other Mac");
         std::fs::write(d.join("new.txt"), "x").unwrap();
+        // (a machine with no git identity, as a fresh server or CI: the commit's author comes from the environment)
+        for (k, v) in [("GIT_AUTHOR_NAME", "t"), ("GIT_AUTHOR_EMAIL", "t@t"), ("GIT_COMMITTER_NAME", "t"), ("GIT_COMMITTER_EMAIL", "t@t")] { if std::env::var(k).is_err() { unsafe { std::env::set_var(k, v); } } }
         files::commit(&root, "from the laptop").unwrap();
         assert!(String::from_utf8_lossy(&std::process::Command::new("git").args(["log", "-1", "--format=%s"]).current_dir(&d).output().unwrap().stdout).contains("from the laptop"));
         assert!(files::history(&root).is_empty() || true, "past sessions answer (none here)");

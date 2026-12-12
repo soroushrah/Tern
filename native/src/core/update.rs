@@ -206,8 +206,10 @@ mod tests {
         assert!(newer("0.2.0", "0.2.0-beta") && !newer("0.2.0-beta", "0.2.0"));
     }
 
-    /// The whole path against a local "release": a zip of a fake Tern.app with its latest.json.
+    /// The whole path against a local "release": a zip of a fake Tern.app with its latest.json. (The Mac app's updater;
+    /// Tern Server on Linux gets its own in 0.6.2.)
     #[test]
+    #[cfg(target_os = "macos")]
     fn check_download_and_verify_a_release() {
         let _turn = PROGRESS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let tmp = std::env::temp_dir().join(format!("tern-upd-{}", std::process::id())); let _ = std::fs::remove_dir_all(&tmp);
