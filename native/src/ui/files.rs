@@ -65,7 +65,9 @@ impl Workspace {
     pub(crate) fn files_moved(&mut self, from: &str, to: &str, cx: &mut Context<Self>) {
         let pre = format!("{from}/");
         let tabs: Vec<String> = self.project().map(|p| p.tabs.iter().map(|t| t.path.clone()).filter(|t| t == from || t.starts_with(&pre)).collect()).unwrap_or_default();
-        for t in &tabs { if self.editors.is_dirty(t, cx) { let _ = self.editors.save(t, cx); } self.editors.close(t); }
+        // a picture or card follows its file to the new name (read again there)
+        let views: Vec<String> = tabs.iter().filter(|t| self.editors.views.contains_key(*t)).cloned().collect();
+        for t in &tabs { if self.editors.is_dirty(t, cx) { let _ = self.editors.save(t, cx); } if self.editors.views.contains_key(t) { crate::ui::viewer::forget_picture(t, cx); } self.editors.close(t); }
         let fix = |p: &str| if p == from { to.to_string() } else if let Some(r) = p.strip_prefix(&pre) { format!("{to}/{r}") } else { p.to_string() };
         if let Some(p) = self.project_mut() {
             for t in p.tabs.iter_mut() { t.path = fix(&t.path); }
@@ -74,6 +76,7 @@ impl Workspace {
             if let Some(s) = p.sel_dir.clone() { p.sel_dir = Some(fix(&s)); }
         }
         self.files.sel = self.files.sel.iter().map(|p| fix(p)).collect();
+        for v in views { self.open_view(&fix(&v)); }
         self.persist(); cx.notify();
     }
     pub(crate) fn files_gone(&mut self, paths: &[String], cx: &mut Context<Self>) {

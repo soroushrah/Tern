@@ -3093,6 +3093,13 @@ fn files_that_are_not_text_open_on_a_card_or_as_a_picture(cx: &mut TestAppContex
     let d = drawn();
     assert!(d.iter().any(|k| k == "fv-card") && d.iter().any(|k| k == "fv-ql") && d.iter().any(|k| k == "fv-open") && d.iter().any(|k| k == "fv-reveal") && !d.iter().any(|k| k == "fv-text"), "{d:?}");
     assert_eq!(cx.read(|cx| ws.read(cx).project().unwrap().active.clone()), Some(format!("{root}/song.mp3")), "it has its own tab");
+    // the card's buttons run what Finder would (recorded in tests: no window may open here)
+    crate::ui::viewer::RAN.lock().unwrap().clear();
+    click(cx, h, "fv-ql"); click(cx, h, "fv-reveal"); click(cx, h, "fv-open");
+    for _ in 0..50 { if crate::ui::viewer::RAN.lock().unwrap().len() >= 3 { break } cx.run_until_parked(); std::thread::sleep(std::time::Duration::from_millis(20)); }
+    let ran = crate::ui::viewer::RAN.lock().unwrap().clone();
+    let song = format!("{root}/song.mp3");
+    assert!(ran.contains(&format!("qlmanage -p {song}")) && ran.contains(&format!("open -R {song}")) && ran.contains(&format!("open {song}")), "{ran:?}");
     // a picture: Tern's image view
     open_it(cx, &format!("{root}/dot.png"));
     assert!(drawn().iter().any(|k| k == "fv-image"));
@@ -3107,3 +3114,261 @@ fn files_that_are_not_text_open_on_a_card_or_as_a_picture(cx: &mut TestAppContex
     assert!(!cx.read(|cx| ws.read(cx).editors.views.contains_key(&format!("{root}/song.mp3"))));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// ---- Review of "Tern knows about 450 kinds of files" (plans/review-filetypes.md). The tests marked #[ignore] fail
+// ---- today: each one is a bug of that review; take the #[ignore] away with the fix. Run them with
+// ---- `cargo test ftr_ -- --ignored`. None of them presses Quick Look, Open with Default App or Reveal in Finder
+// ---- (they would open windows on the Mac that runs the tests).
+const FTR_PNG_1: [u8; 70] = [137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0, 31, 21, 196, 137, 0, 0, 0, 13, 73, 68, 65, 84, 120, 156, 99, 248, 207, 192, 240, 31, 0, 5, 0, 1, 255, 137, 153, 61, 29, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130];
+const FTR_PNG_2: [u8; 74] = [137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 2, 0, 0, 0, 2, 8, 6, 0, 0, 0, 114, 182, 13, 36, 0, 0, 0, 17, 73, 68, 65, 84, 120, 156, 99, 248, 207, 192, 240, 31, 132, 25, 96, 12, 0, 71, 202, 7, 249, 103, 89, 110, 183, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130];
+fn ftr_root(name: &str) -> (serde_json::Value, String) {
+    let dir = std::env::temp_dir().join(format!("tern-uitest-ftr-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir); std::fs::create_dir_all(&dir).unwrap();
+    let root = std::fs::canonicalize(&dir).unwrap().to_string_lossy().to_string();
+    std::fs::write(format!("{root}/song.mp3"), b"ID3\x04\x00\x00\x00\x00\x00\x00\xff\xfb").unwrap();
+    std::fs::write(format!("{root}/dot.png"), FTR_PNG_1).unwrap();
+    std::fs::write(format!("{root}/logo.svg"), "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"8\" height=\"8\"><rect width=\"8\" height=\"8\"/></svg>\n").unwrap();
+    std::fs::write(format!("{root}/numbers.dat"), "1 2 3\n").unwrap();
+    std::fs::write(format!("{root}/a.txt"), "plain\n").unwrap();
+    let mut st = state(json!([]), json!({}));
+    st["projects"][0]["root"] = json!(root); st["layout"]["claudeOpen"] = json!(false);
+    (st, root)
+}
+fn ftr_open(cx: &mut TestAppContext, h: AnyWindowHandle, ws: &Entity<Workspace>, p: &str) { let p = p.to_string(); cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.open_file(&p, window, cx))).unwrap(); frame(cx, h); }
+/// What this frame draws (the probes of earlier frames are forgotten first).
+fn ftr_drawn(cx: &mut TestAppContext, h: AnyWindowHandle) -> Vec<String> { clear_probes(); frame(cx, h); crate::ui::kit::PROBES.with(|p| p.borrow().keys().cloned().collect()) }
+fn ftr_has(d: &[String], k: &str) -> bool { d.iter().any(|x| x == k) }
+fn ftr_active(cx: &mut TestAppContext, ws: &Entity<Workspace>) -> Option<String> { cx.read(|cx| ws.read(cx).project().unwrap().active.clone()) }
+fn ftr_picture(cx: &mut TestAppContext, h: AnyWindowHandle, path: &str) -> Option<Result<(i32, i32), String>> {
+    let src = gpui_kit::Resource::Path(std::sync::Arc::from(std::path::Path::new(path)));
+    for _ in 0..50 { frame(cx, h); if let Some(r) = cx.update(|cx| cx.fetch_asset::<gpui_kit::ImgResourceLoader>(&src)) { return Some(r.map(|i| { let s = i.size(0); (s.width.0, s.height.0) }).map_err(|e| e.to_string())) } std::thread::sleep(std::time::Duration::from_millis(20)); }
+    None
+}
+
+/// Covered and fine: a card or picture tab works with Back / Forward, next / previous tab, ⌘W and "close the others",
+/// and each frame draws the right thing (the first test of the feature never forgot the probes of earlier frames).
+#[gpui_kit::test]
+fn ftr_cards_work_with_back_forward_and_the_tab_keys(cx: &mut TestAppContext) {
+    let (st, root) = ftr_root("nav");
+    let (h, ws) = open(cx, st); frame(cx, h);
+    let (txt, song, png) = (format!("{root}/a.txt"), format!("{root}/song.mp3"), format!("{root}/dot.png"));
+    ftr_open(cx, h, &ws, &txt); ftr_open(cx, h, &ws, &song);
+    let d = ftr_drawn(cx, h); assert!(ftr_has(&d, "fv-card") && !ftr_has(&d, "fv-image"), "{d:?}");
+    ftr_open(cx, h, &ws, &png);
+    let d = ftr_drawn(cx, h); assert!(ftr_has(&d, "fv-image") && !ftr_has(&d, "fv-card"), "{d:?}");
+    assert_eq!(ftr_picture(cx, h, &png), Some(Ok((1, 1))), "the picture is read and decoded");
+    // the "1×1 PNG" of files_that_are_not_text_open_on_a_card_or_as_a_picture is damaged (wrong checksum, cut short):
+    // that test passes with an image view that draws nothing
+    let old = format!("{root}/old-test.png");
+    std::fs::write(&old, [137u8, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0, 31, 21, 196, 137, 0, 0, 0, 13, 73, 68, 65, 84, 120, 156, 99, 248, 15, 4, 0, 9, 251, 3, 253, 227, 85, 242, 156, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130]).unwrap();
+    ftr_open(cx, h, &ws, &old);
+    assert!(matches!(ftr_picture(cx, h, &old), Some(Err(_))), "the first test's picture does not decode");
+    cx.update(|cx| ws.update(cx, |w, cx| w.close_tab(&old, cx))); frame(cx, h);
+    ftr_open(cx, h, &ws, &png);
+    let act = |cx: &mut TestAppContext, id: &str| { cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.run_keymap_action(id, window, cx))).unwrap(); frame(cx, h); };
+    act(cx, "Back"); assert_eq!(ftr_active(cx, &ws), Some(song.clone()));
+    let d = ftr_drawn(cx, h); assert!(ftr_has(&d, "fv-card"), "{d:?}");
+    act(cx, "Back"); assert_eq!(ftr_active(cx, &ws), Some(txt.clone()));
+    let d = ftr_drawn(cx, h); assert!(!ftr_has(&d, "fv-card") && !ftr_has(&d, "fv-image"), "the editor again: {d:?}");
+    act(cx, "Forward"); act(cx, "Forward"); assert_eq!(ftr_active(cx, &ws), Some(png.clone()));
+    act(cx, "PreviousTab"); assert_eq!(ftr_active(cx, &ws), Some(song.clone()));
+    act(cx, "NextTab"); act(cx, "NextTab"); assert_eq!(ftr_active(cx, &ws), Some(txt.clone()), "around to the first tab");
+    act(cx, "PreviousTab"); assert_eq!(ftr_active(cx, &ws), Some(png.clone()));
+    // ⌘F with a card in front finds in the chat (there is no text here), and the editor's commands do nothing
+    act(cx, "CommentByLineComment"); act(cx, "ReformatCode");
+    act(cx, "CloseContent");
+    assert!(!cx.read(|cx| ws.read(cx).editors.views.contains_key(&png)) && ftr_active(cx, &ws) == Some(song.clone()), "⌘W closes the picture");
+    cx.update(|cx| ws.update(cx, |w, cx| w.close_other_tabs(&song, cx))); frame(cx, h);
+    assert_eq!(cx.read(|cx| ws.read(cx).project().unwrap().tabs.len()), 1);
+    let d = ftr_drawn(cx, h); assert!(ftr_has(&d, "fv-card"), "{d:?}");
+    // the file kinds people meet: case, two extensions, names without one
+    use crate::core::filetypes::{kind_of_file, of, Kind};
+    assert_eq!(of("/a/FILE.MP3").unwrap(), ("MP3".into(), Kind::Audio));
+    assert_eq!(of("/a/x.d.ts").unwrap().1, Kind::Code); assert_eq!(of("/a/x.tar.gz").unwrap(), ("GZ".into(), Kind::Archive));
+    assert_eq!(of("/a/Makefile.am"), None); assert_eq!(of("/a/.bashrc"), None);
+    std::fs::write(format!("{root}/Makefile.am"), "all:\n").unwrap(); std::fs::write(format!("{root}/empty"), "").unwrap();
+    assert_eq!(kind_of_file(&format!("{root}/Makefile.am")), Kind::Text); assert_eq!(kind_of_file(&format!("{root}/empty")), Kind::Text);
+    assert_eq!(kind_of_file(&root), Kind::Text, "a folder is not read");
+    assert_eq!(kind_of_file(&format!("{root}/nothing-here")), Kind::Text, "a missing file: the editor says why");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// BUG 2: after a restart the tab of a file that is not text is the active tab, but "No file open" is drawn until it
+/// is clicked (only open_file makes the card; the frame's "restore the open file" only knows the text editor).
+#[gpui_kit::test]
+fn ftr_a_card_tab_comes_back_after_a_restart(cx: &mut TestAppContext) {
+    let (mut st, root) = ftr_root("restart");
+    let song = format!("{root}/song.mp3");
+    st["projects"][0]["tabs"] = json!([{"path": song}]); st["projects"][0]["active"] = json!(song);
+    let (h, _ws) = open(cx, st); frame(cx, h); frame(cx, h);
+    let d = ftr_drawn(cx, h);
+    assert!(ftr_has(&d, "fv-card"), "the song's card after a restart: {:?}", d.iter().filter(|k| k.starts_with("fv-") || k.starts_with("tab:")).collect::<Vec<_>>());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// BUG 2 (same cause): a picture that is text inside (SVG) is a picture when clicked, and the text editor after a restart.
+#[gpui_kit::test]
+fn ftr_a_picture_tab_is_the_same_after_a_restart(cx: &mut TestAppContext) {
+    let (mut st, root) = ftr_root("restart-svg");
+    let svg = format!("{root}/logo.svg");
+    st["projects"][0]["tabs"] = json!([{"path": svg}]); st["projects"][0]["active"] = json!(svg);
+    let (h, ws) = open(cx, st); frame(cx, h); frame(cx, h);
+    let after_restart = ftr_has(&ftr_drawn(cx, h), "fv-image");
+    cx.update(|cx| ws.update(cx, |w, cx| w.close_tab(&svg, cx)));
+    ftr_open(cx, h, &ws, &svg);
+    let when_opened = ftr_has(&ftr_drawn(cx, h), "fv-image");
+    assert_eq!(after_restart, when_opened, "the same file opens the same way (picture: {when_opened}) after a restart (picture: {after_restart})");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// BUG 1: while a card or picture is in front, every frame tries to open the file in the text editor. A file that is
+/// text inside (an SVG, a .dat of numbers) then has a hidden editor behind its view, and the editor's keys work on it
+/// unseen: Duplicate Line (⌘D) with the picture in front changes the SVG, and closing the tab writes it to disk.
+/// (A file that is not text is read again from disk for every frame instead.)
+#[gpui_kit::test]
+fn ftr_a_card_has_no_hidden_editor_behind_it(cx: &mut TestAppContext) {
+    let (st, root) = ftr_root("hidden");
+    let (h, ws) = open(cx, st); frame(cx, h);
+    let mut hidden = vec![];
+    // (SVG opens as text since the review's finding 3; a .dat whose content is text is the case left)
+    for f in ["numbers.dat"] {
+        let p = format!("{root}/{f}");
+        ftr_open(cx, h, &ws, &p); frame(cx, h);
+        assert!(cx.read(|cx| ws.read(cx).editors.views.contains_key(&p)), "{f} has its view");
+        if cx.read(|cx| ws.read(cx).editors.docs.contains_key(&p)) { hidden.push(f); }
+    }
+    let svg = format!("{root}/numbers.dat"); let before = std::fs::read_to_string(&svg).unwrap();
+    assert!(ftr_has(&ftr_drawn(cx, h), "fv-card"), "the card is in front");
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.run_keymap_action("EditorDuplicate", window, cx))).unwrap(); frame(cx, h);
+    cx.update(|cx| ws.update(cx, |w, cx| w.close_tab(&svg, cx)));
+    let after = std::fs::read_to_string(&svg).unwrap();
+    let _ = std::fs::remove_dir_all(&root);
+    assert!(hidden.is_empty() && before == after, "a text editor was opened behind the view of: {hidden:?}; ⌘D with the picture in front, then ⌘W, left the SVG {}", if before == after { "as it was".to_string() } else { format!("changed on disk: {after:?}") });
+}
+
+/// BUG 3: a file of another machine with text inside but a name that is not text (an SVG, a .dat, an .rtf) opened in
+/// the editor before; now it only gets "Download to this Mac" (no "Open as Text Anyway"), so it cannot be edited.
+#[gpui_kit::test]
+fn ftr_a_remote_svg_can_still_be_opened_as_text(cx: &mut TestAppContext) {
+    let (st, root) = ftr_root("remote");
+    let (h, ws) = open(cx, st); frame(cx, h);
+    let svg = crate::core::remote::join("ftr-no-such-mac", "/srv/app/logo.svg");
+    ftr_open(cx, h, &ws, &svg);
+    let d = ftr_drawn(cx, h);
+    let asked = cx.read(|cx| ws.read(cx).remote.opening.contains(&svg));
+    let _ = std::fs::remove_dir_all(&root);
+    assert!(asked || ftr_has(&d, "fv-text"), "the text of the other machine's SVG is asked for, or the card offers it: asked {asked}, drawn {:?}", d.iter().filter(|k| k.starts_with("fv-")).collect::<Vec<_>>());
+}
+
+/// BUG 2 (same cause): renaming a file whose card is open (⇧F6 in the tree) leaves its tab on "No file open".
+#[gpui_kit::test]
+fn ftr_a_renamed_file_keeps_its_card(cx: &mut TestAppContext) {
+    let (st, root) = ftr_root("rename");
+    let (h, ws) = open(cx, st); frame(cx, h);
+    let (song, tune) = (format!("{root}/song.mp3"), format!("{root}/tune.mp3"));
+    ftr_open(cx, h, &ws, &song);
+    std::fs::rename(&song, &tune).unwrap();
+    cx.update(|cx| ws.update(cx, |w, cx| w.files_moved(&song, &tune, cx))); frame(cx, h);
+    assert_eq!(ftr_active(cx, &ws), Some(tune.clone()), "the tab follows the file");
+    let d = ftr_drawn(cx, h);
+    assert!(ftr_has(&d, "fv-card"), "the card of the renamed file: {:?}", d.iter().filter(|k| k.starts_with("fv-") || k.starts_with("tab:")).collect::<Vec<_>>());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// BUG 5: the views do not follow the disk (the 0.5.11 watcher only reloads text editors). A picture that changed is
+/// drawn from GPUI's cache for as long as Tern runs, even after its tab is closed and opened again; a card keeps the
+/// old size; a deleted file keeps a tab that says nothing.
+#[gpui_kit::test]
+fn ftr_a_picture_and_a_card_follow_the_disk(cx: &mut TestAppContext) {
+    let (st, root) = ftr_root("disk");
+    let (h, ws) = open(cx, st); frame(cx, h);
+    let (png, song) = (format!("{root}/dot.png"), format!("{root}/song.mp3"));
+    ftr_open(cx, h, &ws, &png);
+    assert_eq!(ftr_picture(cx, h, &png), Some(Ok((1, 1))));
+    ftr_open(cx, h, &ws, &song);
+    // Claude (or another app) writes a new picture and a longer song, and Tern reads the disk again (⌥⌘Y)
+    std::fs::write(&png, FTR_PNG_2).unwrap(); std::fs::write(&song, vec![0xffu8; 4096]).unwrap();
+    cx.update(|cx| ws.update(cx, |w, cx| w.fs_resync(cx))); frame(cx, h);
+    let size = cx.read(|cx| ws.read(cx).editors.views.get(&song).and_then(|v| v.size));
+    cx.update(|cx| ws.update(cx, |w, cx| w.close_tab(&png, cx)));
+    ftr_open(cx, h, &ws, &png);
+    let pic = ftr_picture(cx, h, &png);
+    std::fs::remove_file(&song).unwrap();
+    cx.update(|cx| ws.update(cx, |w, cx| w.fs_resync(cx))); frame(cx, h);
+    let says_gone = cx.read(|cx| { let w = ws.read(cx); w.editors.gone.contains(&song) || !w.project().unwrap().tabs.iter().any(|t| t.path == song) });
+    assert!(pic == Some(Ok((2, 2))) && size == Some(4096) && says_gone, "the new picture is drawn: {pic:?} (want 2×2); the card's size: {size:?} (want 4096); the deleted song's tab says so or is closed: {says_gone}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// BUG 4: a name Tern takes for text is never checked against its content, so these still fail the way the .mp3 did
+/// ("Binary or non-UTF-8 file", no tab): a Keynote file (.key), a Python pickle (.pkl), a video stream (.ts), a
+/// program (a.out), bun.lockb, a binary certificate (.cer), a file called "build".
+#[gpui_kit::test]
+fn ftr_a_text_name_with_binary_content_opens_on_a_card(cx: &mut TestAppContext) {
+    let (st, root) = ftr_root("lying");
+    let (h, ws) = open(cx, st); frame(cx, h);
+    let mut failed = vec![];
+    for (name, bytes) in [("deck.key", &b"PK\x03\x04\x14\x00\x00\x00\x08\x00\xff\xfe"[..]), ("model.pkl", &b"\x80\x04\x95\x10\x00\x00\x00\x00\x00\x00\x00"[..]), ("clip.ts", &b"\x47\x40\x00\x10\x00\x00\xb0\x0d\x00\x01\xc1"[..]),
+        ("a.out", &b"\xcf\xfa\xed\xfe\x0c\x00\x00\x01\x00\x00"[..]), ("bun.lockb", &b"#!/usr/bin/env bun\nbun-lockfile-format-v0\n\x02\x00\x00\x00\xff\xfe"[..]), ("ca.cer", &b"\x30\x82\x03\x5d\x30\x82\x02\x45\xa0\x03\x02\x01\x02"[..]), ("build", &b"\xcf\xfa\xed\xfe\x0c\x00\x00\x01"[..])] {
+        let p = format!("{root}/{name}"); std::fs::write(&p, bytes).unwrap();
+        ftr_open(cx, h, &ws, &p);
+        let toast = cx.read(|cx| ws.read(cx).toast.clone().map(|t| t.to_string()));
+        if ftr_active(cx, &ws) != Some(p.clone()) || !cx.read(|cx| ws.read(cx).editors.views.contains_key(&p)) { failed.push(format!("{name}: {}", toast.unwrap_or("nothing".into()))); }
+    }
+    assert!(failed.is_empty(), "no card, only a message, for: {failed:?}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// BUG 6: a picture GPUI cannot decode (AVIF is not built in; a damaged or empty .png) is an empty image view with
+/// no word about it, instead of the card.
+#[gpui_kit::test]
+fn ftr_a_picture_tern_cannot_draw_gets_the_card(cx: &mut TestAppContext) {
+    let (st, root) = ftr_root("broken");
+    let (h, ws) = open(cx, st); frame(cx, h);
+    // an AVIF made by macOS (sips), when this Mac can write one
+    let avif = format!("{root}/dot.avif");
+    let made = std::process::Command::new("sips").args(["-s", "format", "avif", &format!("{root}/dot.png"), "--out", &avif]).output().is_ok_and(|o| o.status.success()) && std::path::Path::new(&avif).exists();
+    let broken = format!("{root}/broken.png"); std::fs::write(&broken, b"\x89PNG\r\n\x1a\n\x00\x00\x00\x00damaged").unwrap();
+    let mut bad = vec![];
+    for p in [Some(broken), made.then_some(avif)].into_iter().flatten() {
+        ftr_open(cx, h, &ws, &p);
+        let pic = ftr_picture(cx, h, &p);
+        let d = ftr_drawn(cx, h);
+        frame(cx, h); let d2 = ftr_drawn(cx, h);
+        if ftr_has(&d, "fv-image") && !matches!(pic, Some(Ok(_))) && !ftr_has(&d2, "fv-nodraw") { bad.push(format!("{}: an image view with nothing in it ({pic:?})", p.rsplit('/').next().unwrap())); }
+    }
+    assert!(bad.is_empty(), "{bad:?} (an AVIF was made: {made})");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// BUG 7: Claude's tools talk about a card as if it were text in the editor: tern_open answers "Opened song.mp3 at
+/// line 3", tern_view says "File in the editor: song.mp3 · line 1, column 1"; ⌘S on a card says "Saved".
+#[gpui_kit::test]
+fn ftr_claude_and_save_know_a_card_is_not_text(cx: &mut TestAppContext) {
+    let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (st, root) = ftr_root("tools");
+    let (h, ws) = open(cx, st); frame(cx, h);
+    let _ = crate::core::remote::take_ui();
+    let ask = |cx: &mut TestAppContext, tool: &str, args: serde_json::Value| -> Result<String, String> {
+        let mut a = args; a["_cwd"] = json!(root.clone());
+        let t = tool.to_string();
+        let th = std::thread::spawn(move || crate::core::remote::rt().block_on(crate::core::db::mcp::ask_window(&t, &a, 40)));
+        for _ in 0..1500 {
+            cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.pump_remote(window, cx))).unwrap();
+            cx.executor().advance_clock(std::time::Duration::from_millis(250));
+            cx.run_until_parked();
+            if th.is_finished() { break }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        th.join().unwrap()
+    };
+    let opened = ask(cx, "tern_open", json!({"path": "song.mp3", "line": 3})).unwrap();
+    frame(cx, h);
+    assert!(cx.read(|cx| ws.read(cx).editors.views.contains_key(&format!("{root}/song.mp3"))), "tern_open shows the card");
+    let view = ask(cx, "tern_view", json!({})).unwrap();
+    cx.update(|cx| ws.update(cx, |w, cx| { w.toast = None; w.save_active(cx); }));
+    let toast = cx.read(|cx| ws.read(cx).toast.clone().map(|t| t.to_string()));
+    let _ = std::fs::remove_dir_all(&root);
+    assert!(!opened.contains("at line") && !view.contains("line 1, column 1") && toast.as_deref() != Some("Saved"), "tern_open: {opened:?}\ntern_view: {view}\n⌘S: {toast:?}");
+}
+

@@ -341,11 +341,12 @@ impl Workspace {
     }
     fn open_file_nav(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>, record: bool) {
         // a file on another Mac that is not text by its name: the card (Download to this Mac), not a failed read
-        if crate::core::remote::is_remote(path) && !self.editors.docs.contains_key(path) && crate::core::filetypes::of(path).is_some_and(|(_, k)| !k.is_text()) {
+        if crate::core::remote::is_remote(path) && !self.editors.docs.contains_key(path) && crate::core::filetypes::of(path).is_some_and(|(_, k)| crate::core::filetypes::surely_binary(k)) {
             if record { self.nav_record(cx); }
             let kind = crate::core::filetypes::of(path).map(|x| x.1).unwrap_or(crate::core::filetypes::Kind::Binary);
             self.editors.views.insert(path.to_string(), crate::ui::editor::View { kind, size: None, text_ok: false });
-            if matches!(self.center, Center::Database | Center::Docker | Center::Web | Center::Agents) { self.center = Center::Editor; }
+            self.center = Center::Editor;
+            if self.saved.layout.claude_max && self.saved.layout.claude_dock == "side" { self.saved.layout.claude_max = false; self.chat.dirty = true; }
             if let Some(p) = self.project_mut() { if !p.tabs.iter().any(|t| t.path == path) { p.tabs.push(store::Tab { path: path.to_string(), dirty: false }); } p.active = Some(path.to_string()); }
             self.persist(); cx.notify(); return
         }
@@ -362,7 +363,16 @@ impl Workspace {
             if let Some(p) = self.project_mut() { if !p.tabs.iter().any(|t| t.path == path) { p.tabs.push(store::Tab { path: path.to_string(), dirty: false }); } p.active = Some(path.to_string()); }
             self.center = Center::Editor; self.persist(); cx.notify(); return
         }
-        if let Err(e) = self.editors.open(path, window, cx, |w: &mut Workspace, p: &str, cx| { if w.saved.settings.auto_save { w.schedule_save(p.to_string(), cx); } w.lsp_changed(p, cx); cx.notify(); }) { self.flash(&e, cx); return }
+        if let Err(e) = self.editors.open(path, window, cx, |w: &mut Workspace, p: &str, cx| { if w.saved.settings.auto_save { w.schedule_save(p.to_string(), cx); } w.lsp_changed(p, cx); cx.notify(); }) {
+            // a name that says text, content that is not (or too large to edit): the card, never a dead end
+            if e.contains("non-UTF-8") || e.contains("larger than") {
+                let kind = crate::core::filetypes::of(path).map(|x| x.1).filter(|k| !k.is_text()).unwrap_or(crate::core::filetypes::Kind::Binary);
+                self.editors.views.insert(path.to_string(), crate::ui::editor::View { kind, size: std::fs::metadata(path).ok().map(|m| m.len()), text_ok: false });
+                if let Some(p) = self.project_mut() { if !p.tabs.iter().any(|t| t.path == path) { p.tabs.push(store::Tab { path: path.to_string(), dirty: false }); } p.active = Some(path.to_string()); }
+                self.center = Center::Editor; self.persist(); cx.notify(); return
+            }
+            self.flash(&e, cx); return
+        }
         if fresh { if let Some(st) = self.editors.docs.get(path).map(|d| d.state.clone()) { self.attach_lsp(path, &st, cx); } }
         if let Some(p) = self.project_mut() {
             if !p.tabs.iter().any(|t| t.path == path) { p.tabs.push(store::Tab { path: path.to_string(), dirty: false }); }
@@ -378,6 +388,7 @@ impl Workspace {
     }
     pub fn save_active(&mut self, cx: &mut Context<Self>) {
         let Some(path) = self.project().and_then(|p| p.active.clone()) else { return };
+        if self.editors.views.contains_key(&path) { return } // a picture or card: nothing to save
         match self.editors.save(&path, cx) { Ok(()) => { self.saved_file(&path, true, cx); self.refresh_git(); self.flash("Saved", cx); } Err(e) => self.flash(&e, cx) }
     }
     /// After a file is written: tell its language server, and reformat it when "Reformat on save" is on (an explicit ⌘S).
@@ -400,6 +411,7 @@ impl Workspace {
         cx.notify();
     }
     pub fn close_tab(&mut self, path: &str, cx: &mut Context<Self>) {
+        if self.editors.views.contains_key(path) { crate::ui::viewer::forget_picture(path, cx); }
         if self.editors.is_dirty(path, cx) { let _ = self.editors.save(path, cx); }
         self.editors.close(path);
         if let Some(p) = self.project_mut() {
@@ -734,7 +746,9 @@ impl Render for Workspace {
         crate::ui::kit::set_view_width(window.viewport_size().width);
         // restore the open file of the active project (tabs are opened lazily, like today's Tern)
         if let Some(path) = self.project().and_then(|p| p.active.clone()) {
-            if !self.editors.docs.contains_key(&path) { if self.editors.open(&path, window, cx, |w: &mut Workspace, p: &str, cx| { if w.saved.settings.auto_save { w.schedule_save(p.to_string(), cx); } w.lsp_changed(p, cx); cx.notify(); }).is_ok() { if let Some(st) = self.editors.docs.get(&path).map(|d| d.state.clone()) { self.attach_lsp(&path, &st, cx); } } }
+            // a tab whose file is not text comes back as its picture or card (after a restart, a rename), never as a
+            // hidden editor behind it
+            if !self.editors.docs.contains_key(&path) && !self.editors.views.contains_key(&path) && !self.open_view(&path) { if self.editors.open(&path, window, cx, |w: &mut Workspace, p: &str, cx| { if w.saved.settings.auto_save { w.schedule_save(p.to_string(), cx); } w.lsp_changed(p, cx); cx.notify(); }).is_ok() { if let Some(st) = self.editors.docs.get(&path).map(|d| d.state.clone()) { self.attach_lsp(&path, &st, cx); } } }
         }
         if self.reload_pending { self.reload_pending = false; self.editors.reload_clean(window, cx);
             // files of another Mac: asked for again (shown when they come, unless edited here)

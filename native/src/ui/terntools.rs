@@ -65,7 +65,10 @@ impl Workspace {
                 if let Some(path) = a["path"].as_str().filter(|s| !s.is_empty()) {
                     if self.project().map(|x| x.id.clone()) != Some(p.id.clone()) { return reply(Err(format!("The user is looking at another project; the file belongs to {} (they can switch with ⌥⌘P)", p.name))) }
                     let full = Self::tool_path(&root, path);
-                    self.open_file(&full, window, cx); if let Some(l) = a["line"].as_u64().filter(|l| *l > 0) { self.goto_line(&full, l as usize, window, cx); }
+                    self.open_file(&full, window, cx);
+                    // not text: shown on its card or as a picture (no line to go to)
+                    if let Some(v) = self.editors.views.get(&full) { return reply(Ok(format!("Shown {} ({}{}): it is not text, so Tern shows it as {} with Quick Look, Open with Default App and Reveal in Finder; it is not opened in the editor", Self::claude_path(&full), v.kind.word(), v.size.map(|n| format!(", {}", crate::core::filetypes::size_words(n))).unwrap_or_default(), if v.kind == crate::core::filetypes::Kind::Image { "a picture" } else { "a card" }))) }
+                    if let Some(l) = a["line"].as_u64().filter(|l| *l > 0) { self.goto_line(&full, l as usize, window, cx); }
                     return reply(Ok(format!("Opened {}{}", Self::claude_path(&full), a["line"].as_u64().map(|l| format!(" at line {l}")).unwrap_or_default())))
                 }
                 let v = a["view"].as_str().unwrap_or("").to_lowercase();
@@ -134,7 +137,9 @@ impl Workspace {
         if !here { s.push_str(&format!("The user is looking at another project now: {}\n", self.project().map(|x| x.name.clone()).unwrap_or_default())); }
         let view = match self.center { Center::Editor => "editor", Center::Review => "review (changed files)", Center::Database => "databases", Center::Docker => "docker", Center::Web => "web panel", Center::Agents => "agents (team, inbox, automations)" };
         s.push_str(&format!("View: {view} · Claude panel {} · terminal {} · theme {}\n", if self.show_claude { "shown" } else { "hidden" }, if self.show_term { "shown" } else { "hidden" }, self.saved.settings.theme));
-        if let Some(a) = p.active.clone() {
+        if let Some(v) = p.active.clone().and_then(|a| self.editors.views.get(&a).map(|v| (a, v.clone()))) {
+            s.push_str(&format!("File in front: {} ({}{}, shown {}, not text: no cursor or selection)\n", Self::claude_path(&v.0), v.1.kind.word(), v.1.size.map(|n| format!(", {}", crate::core::filetypes::size_words(n))).unwrap_or_default(), if v.1.kind == crate::core::filetypes::Kind::Image { "as a picture" } else { "on a card" }));
+        } else if let Some(a) = p.active.clone() {
             let (line, col, sel, dirty) = self.editors.docs.get(&a).map(|d| { let st = d.state.read(cx); let pos = st.cursor_position(); let sel = st.selected_value().to_string(); (pos.line + 1, pos.character + 1, sel, st.value().as_ref() != d.saved) }).unwrap_or((1, 1, String::new(), false));
             s.push_str(&format!("File in the editor: {} · line {line}, column {col}{}\n", Self::claude_path(&a), if dirty { " · not saved yet" } else { "" }));
             if !sel.is_empty() { s.push_str(&format!("Selected text ({} characters):\n```\n{}\n```\n", sel.chars().count(), sel.chars().take(4000).collect::<String>())); }

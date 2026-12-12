@@ -29,7 +29,7 @@ const CODE: &[&str] = &["c", "h", "cpp", "cc", "cxx", "c++", "hpp", "hh", "hxx",
     "res", "resi", "purs", "idr", "agda", "lean", "coq", "thy", "sml", "sig", "fut", "odin", "jai", "mojo", "gleam", "roc", "pony", "cr", "raku", "rakumod", "p6", "pm6", "bal",
     "ballerina", "abap", "apex", "cls", "trigger", "vb", "vbs", "bas", "frm", "fsproj", "csproj", "vbproj", "sln", "xaml", "razor", "cshtml", "vhd", "vhdl", "sv", "svh", "vh",
     "nut", "wren", "jsonnet", "libsonnet", "dhall", "cue", "rego", "pkl", "bicep", "zsh-theme", "nu", "elv", "xonsh"];
-const MARKUP: &[&str] = &["html", "htm", "xhtml", "shtml", "xml", "xsd", "xsl", "xslt", "dtd", "rss", "atom", "svgz", "css", "scss", "sass", "less", "styl", "pcss", "postcss",
+const MARKUP: &[&str] = &["html", "htm", "xhtml", "shtml", "xml", "xsd", "xsl", "xslt", "dtd", "rss", "atom", "svg", "css", "scss", "sass", "less", "styl", "pcss", "postcss",
     "md", "mdx", "markdown", "mdown", "mkd", "rst", "adoc", "asciidoc", "tex", "ltx", "sty", "cls-tex", "bib", "org", "textile", "wiki", "twig", "liquid", "hbs", "handlebars",
     "mustache", "ejs", "pug", "jade", "haml", "slim", "njk", "jinja", "jinja2", "j2", "tmpl", "tpl", "gohtml", "erb", "blade", "jsp", "asp", "aspx", "vm", "ftl", "soy", "mjml", "typ"];
 const DATA: &[&str] = &["json", "jsonc", "json5", "jsonl", "ndjson", "geojson", "topojson", "har", "webmanifest", "yaml", "yml", "toml", "ini", "cfg", "conf", "config", "cnf",
@@ -39,7 +39,7 @@ const DATA: &[&str] = &["json", "jsonc", "json5", "jsonl", "ndjson", "geojson", 
     "pbxproj", "entitlements", "strings", "stringsdict", "resx", "po", "pot", "arb", "xliff", "xlf", "ics", "vcf", "gpx", "kml", "srt", "vtt", "sub", "ass", "cue-sheet", "m3u",
     "m3u8", "pls", "map", "har-json", "tfstate", "http", "rest"];
 const TEXT: &[&str] = &["txt", "text", "log", "out", "err", "diff", "patch", "rej", "orig", "bak", "tmp", "nfo", "readme", "license", "authors", "changelog", "todo", "me", "1", "man"];
-const IMAGE: &[&str] = &["png", "jpg", "jpeg", "jpe", "jfif", "gif", "webp", "bmp", "ico", "cur", "icns", "tif", "tiff", "heic", "heif", "avif", "jxl", "svg", "psd", "psb", "ai",
+const IMAGE: &[&str] = &["png", "jpg", "jpeg", "jpe", "jfif", "gif", "webp", "bmp", "ico", "cur", "icns", "tif", "tiff", "heic", "heif", "avif", "jxl", "psd", "psb", "ai",
     "eps", "raw", "cr2", "cr3", "nef", "arw", "orf", "rw2", "dng", "xcf", "sketch", "fig", "kra", "exr", "hdr", "tga", "dds", "pbm", "pgm", "ppm", "pnm", "qoi", "apng"];
 const AUDIO: &[&str] = &["mp3", "wav", "wave", "flac", "aac", "m4a", "m4b", "m4p", "ogg", "oga", "opus", "aiff", "aif", "aifc", "caf", "wma", "mid", "midi", "amr", "ape", "wv",
     "alac", "ac3", "dts", "au", "snd", "ra", "mka", "spx", "weba"];
@@ -47,7 +47,7 @@ const VIDEO: &[&str] = &["mp4", "m4v", "mov", "qt", "avi", "mkv", "webm", "wmv",
     "asf", "divx", "hevc", "m2ts", "ts-video"];
 const ARCHIVE: &[&str] = &["zip", "tar", "gz", "tgz", "bz2", "tbz", "tbz2", "xz", "txz", "zst", "tzst", "7z", "rar", "jar", "war", "ear", "aar", "apk", "aab", "xapk", "ipa",
     "dmg", "pkg", "mpkg", "deb", "rpm", "iso", "img", "cab", "lz", "lzma", "lz4", "z", "whl", "egg", "gem", "nupkg", "crate", "vsix", "xpi", "crx", "snap", "flatpak",
-    "appimage", "msi", "msix", "appx", "sit", "sitx", "cpio", "ar", "shar", "br"];
+    "appimage", "msi", "msix", "appx", "sit", "sitx", "cpio", "ar", "shar", "br", "svgz"];
 const FONT: &[&str] = &["ttf", "otf", "woff", "woff2", "eot", "fon", "fnt", "ttc", "dfont", "pfb", "pfm", "afm"];
 const DOCUMENT: &[&str] = &["pdf", "doc", "docx", "dot", "dotx", "xls", "xlsx", "xlsm", "xlsb", "xlt", "ppt", "pptx", "pps", "ppsx", "odt", "ods", "odp", "odg", "rtf", "pages",
     "numbers", "epub", "mobi", "azw", "azw3", "djvu", "xps", "oxps", "one", "vsd", "vsdx", "mpp", "pub-doc", "indd", "idml", "afdesign", "afphoto"];
@@ -61,8 +61,8 @@ fn by_name(n: &str) -> Option<(&'static str, Kind)> {
     Some(match n {
         "dockerfile" | "containerfile" => ("DKR", Kind::Code), "makefile" | "gnumakefile" | "bsdmakefile" => ("MK", Kind::Code), "cmakelists.txt" => ("CMK", Kind::Code),
         "gemfile" | "rakefile" | "podfile" | "fastfile" | "appfile" | "brewfile" | "vagrantfile" | "guardfile" | "dangerfile" => ("RB", Kind::Code),
-        "jenkinsfile" => ("JNK", Kind::Code), "procfile" => ("PRC", Kind::Data), "justfile" => ("JST", Kind::Code), "tiltfile" | "buck" | "build" | "workspace" => ("BZL", Kind::Code),
-        "go.mod" | "go.sum" | "go.work" => ("GO", Kind::Data), "cargo.lock" | "package-lock.json" | "yarn.lock" | "pnpm-lock.yaml" | "composer.lock" | "gemfile.lock" | "poetry.lock" | "bun.lockb" => ("LCK", Kind::Data),
+        "jenkinsfile" => ("JNK", Kind::Code), "procfile" => ("PRC", Kind::Data), "justfile" => ("JST", Kind::Code), "tiltfile" => ("BZL", Kind::Code),
+        "go.mod" | "go.sum" | "go.work" => ("GO", Kind::Data), "cargo.lock" | "package-lock.json" | "yarn.lock" | "pnpm-lock.yaml" | "composer.lock" | "gemfile.lock" | "poetry.lock" => ("LCK", Kind::Data), "bun.lockb" => ("LCK", Kind::Binary),
         "license" | "licence" | "copying" | "notice" | "authors" | "contributors" | "readme" | "changelog" | "changes" | "history" | "todo" => ("TXT", Kind::Text),
         ".gitignore" | ".gitattributes" | ".gitmodules" | ".dockerignore" | ".npmignore" | ".editorconfig" | ".npmrc" | ".nvmrc" | ".prettierrc" | ".eslintrc" | ".babelrc" => ("CFG", Kind::Data),
         ".ds_store" => ("BIN", Kind::Binary),
@@ -84,7 +84,10 @@ fn label(ext: &str) -> String {
 
 /// (badge text, kind) for a file name, or None when only its content can tell.
 pub fn of(path: &str) -> Option<(String, Kind)> {
-    let n = path.rsplit('/').next().unwrap_or(path).to_lowercase();
+    let orig = path.rsplit('/').next().unwrap_or(path);
+    // Bazel's files are named in capitals (a program called "build" is not one)
+    if matches!(orig, "BUILD" | "WORKSPACE" | "BUCK" | "BUILD.bazel" | "WORKSPACE.bazel" | "MODULE.bazel") { return Some(("BZL".into(), Kind::Code)) }
+    let n = orig.to_lowercase();
     if let Some((l, k)) = by_name(&n) { return Some((l.to_string(), k)) }
     if n.ends_with(".blade.php") { return Some(("BLD".into(), Kind::Markup)) }
     if n == ".env" || n.starts_with(".env.") { return Some(("ENV".into(), Kind::Data)) }
@@ -113,8 +116,12 @@ pub fn kind_of_file(path: &str) -> Kind {
 /// Pictures drawn in Tern's image view (others of kind Image open on the card).
 pub fn tern_draws(path: &str) -> bool {
     let n = path.to_lowercase();
-    ["png", "jpg", "jpeg", "jpe", "jfif", "gif", "webp", "bmp", "ico", "svg", "tif", "tiff", "avif"].iter().any(|e| n.ends_with(&format!(".{e}")))
+    ["png", "jpg", "jpeg", "jpe", "jfif", "gif", "webp", "bmp", "ico", "tif", "tiff"].iter().any(|e| n.ends_with(&format!(".{e}")))
 }
+/// Pictures larger than this on disk are not drawn (decoded whole into memory and sent to the GPU): the card instead.
+pub const DRAW_MAX: u64 = 30 * 1024 * 1024;
+/// Never text, whatever is inside (a file of another machine with such a name gets the card; others are asked for).
+pub fn surely_binary(k: Kind) -> bool { matches!(k, Kind::Audio | Kind::Video | Kind::Archive | Kind::Font | Kind::Document | Kind::Binary | Kind::Image) }
 
 /// "1.4 MB"
 pub fn size_words(n: u64) -> String {
@@ -136,6 +143,10 @@ mod tests {
         assert_eq!(of("/a/font.woff2").unwrap(), ("WF2".into(), Kind::Font));
         for e in [CODE, MARKUP, DATA, TEXT, IMAGE, AUDIO, VIDEO, ARCHIVE, FONT, DOCUMENT, BINARY].concat() { assert!(label(e).chars().count() <= 3, "{e}: {}", label(e)); }
         assert_eq!(of("/a/report.PDF").unwrap().1, Kind::Document);
+        assert_eq!(of("/a/logo.svg").unwrap().1, Kind::Markup, "SVG is text first, as in VS Code");
+        assert_eq!(of("/a/bun.lockb").unwrap().1, Kind::Binary);
+        assert_eq!(of("/a/build"), None, "a program called build: by content");
+        assert_eq!(of("/a/BUILD").unwrap().0, "BZL");
         assert_eq!(of("/a/data.json").unwrap().0, "{ }");
         assert_eq!(of("/a/.hidden"), None, "a dot file with no known name: by content");
         assert_eq!(of("/a/noext"), None);

@@ -52,6 +52,7 @@ impl Workspace {
         let dirs: Vec<String> = fswatch::dirs_of(paths).into_iter().filter(|d| self.tree.dirs.contains_key(d)).collect();
         for d in &dirs { self.tree.load(d); }
         if paths.iter().any(|p| self.editors.docs.contains_key(p)) { self.reload_clean(cx); }
+        for p in paths.iter().filter(|p| self.editors.views.contains_key(*p)).cloned().collect::<Vec<_>>() { self.view_changed(&p, cx); }
         let quiet = |p: &str| p.strip_prefix(root).unwrap_or(p).split('/').any(|seg| NOISY.contains(&seg));
         if git || !dirs.is_empty() || paths.iter().any(|p| !quiet(p)) { self.fs_git(cx); }
         cx.notify();
@@ -72,6 +73,7 @@ impl Workspace {
         for d in &dirs { self.tree.load(d); }
         if !self.tree.dirs.contains_key(&root) { self.tree.load(&root); }
         if self.tree.watched.as_deref() == Some(root.as_str()) { self.tree.seq = fswatch::changes(&root, u64::MAX).seq; }
+        for p in self.editors.views.keys().cloned().collect::<Vec<_>>() { self.view_changed(&p, cx); }
         self.refresh_git(); self.reload_clean(cx); cx.notify();
     }
     /// A project on another Mac: what changed there since the last look (its Tern watches the folder). A Tern too old
