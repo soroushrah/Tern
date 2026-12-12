@@ -38,17 +38,45 @@ const HELLO_WAIT: std::time::Duration = std::time::Duration::from_secs(if cfg!(t
 /// Peers not let in yet, at once (more are refused until those finish).
 const KNOCKING_MAX: usize = 8;
 static KNOCKING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// What a guest reads when it asked for something this Tern does not know.
+pub fn unknown_text(kind: &str) -> String { format!("Tern on the other machine does not know \"{}\" (update both to the same version)", kind.chars().take(60).collect::<String>()) }
+/// One write at a time here: a check and its write are one step (two guests saving with the same base, or a read
+/// seeing a file half written).
+static WRITING: Mutex<()> = Mutex::new(());
+/// Write a file whole, never half: a temporary file next to it, then renamed over it (a link is written through).
+pub fn write_whole(path: &str, text: &str) -> Result<(), String> {
+    let p = std::path::Path::new(path);
+    let link = std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink());
+    if link || !p.exists() { return crate::core::fsx::write_file(path, text) }
+    let tmp = p.with_file_name(format!(".{}.tern-save", p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()));
+    let perms = std::fs::metadata(p).ok().map(|m| m.permissions());
+    std::fs::write(&tmp, text).map_err(|e| e.to_string())?;
+    if let Some(pm) = perms { let _ = std::fs::set_permissions(&tmp, pm); }
+    std::fs::rename(&tmp, p).map_err(|e| { let _ = std::fs::remove_file(&tmp); e.to_string() })
+}
+/// Whether a save based on `base` may replace what is at `path` now: refused when the file changed since, was removed,
+/// or is no longer text.
+pub fn may_write(path: &str, text: &str, base: Option<&str>) -> Result<(), String> {
+    let Some(b) = base.filter(|b| b.starts_with("s1:")) else { return Ok(()) };
+    match std::fs::read(path) {
+        Err(_) => Err("conflict gone".into()),
+        Ok(bytes) => match String::from_utf8(bytes) {
+            Err(_) => Err("conflict not-text".into()),
+            Ok(now) => { let h = super::proto::text_hash(&now); if h != b && h != super::proto::text_hash(text) { Err(format!("conflict {h}")) } else { Ok(()) } }
+        },
+    }
+}
 fn ev_size(ev: &SessEv) -> usize { match ev { SessEv::Line(l) | SessEv::Stderr(l) | SessEv::Bytes(l) => l.len() + 16, SessEv::Exited(_) => 16 } }
 /// Keep an event for a guest that comes back, within the session's limits.
 fn keep(s: &mut HostSess, seq: u64, ev: SessEv) {
     s.bytes += ev_size(&ev);
-    if matches!(ev, SessEv::Exited(_)) { s.ended = Some(std::time::Instant::now()); }
+    if matches!(ev, SessEv::Exited(_)) { s.ended = Some(std::time::SystemTime::now()); }
     s.log.push_back((seq, ev));
     let cap = if s.small_log { LOG_BYTES_PROC } else { LOG_BYTES };
     while s.log.len() > LOG_MAX || (s.bytes > cap && s.log.len() > 1) { if let Some((_, e)) = s.log.pop_front() { s.bytes = s.bytes.saturating_sub(ev_size(&e)); } }
 }
 /// Forget sessions and terminals that ended long ago.
-fn forget_ended(inner: &Inner) { inner.sess.lock().unwrap().retain(|_, s| !s.done || s.ended.is_none_or(|t| t.elapsed() < ENDED_KEEP)); }
+fn forget_ended(inner: &Inner) { inner.sess.lock().unwrap().retain(|_, s| !s.done || s.ended.is_none_or(|t| t.elapsed().is_ok_and(|e| e < ENDED_KEEP))); }
 /// This Tern's own program, for Claude's Tern tools started here (a guest names the Mac app's usual place).
 fn own_exe() -> String { std::env::var("TERN_DB_MCP_BIN").unwrap_or_else(|_| std::env::current_exe().map(|p| p.to_string_lossy().to_string()).unwrap_or_default()) }
 pub const MAC_APP_EXE: &str = "/Applications/Tern.app/Contents/MacOS/Tern";
@@ -67,7 +95,7 @@ fn input(mut w: Box<dyn Write + Send>) -> std::sync::mpsc::Sender<Vec<u8>> {
     std::thread::spawn(move || { while let Ok(b) = rx.recv() { if w.write_all(&b).and_then(|_| w.flush()).is_err() { break } } });
     tx
 }
-struct HostSess { /** a guest's Claude is in a turn (a message sent, no result yet) */ busy: bool, pid: u32, stdin: Option<std::sync::mpsc::Sender<Vec<u8>>>, pty: Option<Box<dyn portable_pty::MasterPty + Send>>, log: VecDeque<(u64, SessEv)>, next: u64, sink: Option<(u64, mpsc::UnboundedSender<Msg>)>, done: bool, /** bytes kept in `log` */ bytes: usize, /** keep only a small tail (language servers) */ small_log: bool, ended: Option<std::time::Instant> }
+struct HostSess { /** a guest's Claude is in a turn (a message sent, no result yet) */ busy: bool, pid: u32, stdin: Option<std::sync::mpsc::Sender<Vec<u8>>>, pty: Option<Box<dyn portable_pty::MasterPty + Send>>, log: VecDeque<(u64, SessEv)>, next: u64, sink: Option<(u64, mpsc::UnboundedSender<Msg>)>, done: bool, /** bytes kept in `log` */ bytes: usize, /** keep only a small tail (language servers) */ small_log: bool, ended: Option<std::time::SystemTime> }
 
 pub struct Inner {
     dir: PathBuf,
@@ -81,8 +109,8 @@ pub struct Inner {
     me: String,
     /// connection number → (guest name, guest ID, closer)
     guests: Mutex<HashMap<u64, (String, String, iroh::endpoint::Connection)>>,
-    /// what each guest's Tern can do (its Hello's caps; empty from older Terns)
-    peer_caps: Mutex<HashMap<String, Vec<String>>>,
+    /// what each connected guest's Tern can do (its Hello's caps; empty from older Terns), by connection number
+    peer_caps: Mutex<HashMap<u64, Vec<String>>>,
 }
 
 #[derive(Clone)]
@@ -127,9 +155,10 @@ async fn serve(inner: Arc<Inner>, conn: iroh::endpoint::Connection) {
     let guest = conn.remote_id().to_string();
     // a peer that opens no stream (or says nothing) is closed after the hello time
     let Ok(Ok((mut send, mut recv))) = tokio::time::timeout(HELLO_WAIT, conn.accept_bi()).await else { conn.close(3u32.into(), b"no hello"); return };
-    let name = match let_in(&inner, &guest, &mut send, &mut recv).await { Some(n) => n, None => { let _ = send.finish(); let _ = tokio::time::timeout(std::time::Duration::from_secs(5), conn.closed()).await; conn.close(4u32.into(), b"not let in"); return } };
+    let (name, caps) = match let_in(&inner, &guest, &mut send, &mut recv).await { Some(n) => n, None => { let _ = send.finish(); let _ = tokio::time::timeout(std::time::Duration::from_secs(5), conn.closed()).await; conn.close(4u32.into(), b"not let in"); return } };
     let no = inner.next.fetch_add(1, Ordering::Relaxed);
     inner.guests.lock().unwrap().insert(no, (name.clone(), guest.clone(), conn.clone()));
+    inner.peer_caps.lock().unwrap().insert(no, caps);
     (inner.ui)(HostEv::Joined { name: name.clone(), id: guest.clone() });
     // extra streams: pages loaded through this Mac (only for a Mac that was let in, like everything else here)
     let c2 = conn.clone();
@@ -139,7 +168,7 @@ async fn serve(inner: Arc<Inner>, conn: iroh::endpoint::Connection) {
     let writer = tokio::spawn(async move { while let Some(m) = rx.recv().await { if write_msg(&mut send, &m).await.is_err() { break } } });
     while let Ok(got) = read_any(&mut recv, MAX_MSG).await {
         // a request from a newer Tern: answered, and the link stays up
-        let m = match got { Got::Msg(m) => m, Got::Unknown { kind, id } => { if let Some(id) = id { let _ = tx.send(Msg::Resp { id, ok: None, err: Some(format!("Tern here does not know \"{kind}\" (update it to the same version)")) }); } continue } };
+        let m = match got { Got::Msg(m) => m, Got::Unknown { kind, id } => { if let Some(id) = id { let _ = tx.send(Msg::Resp { id, ok: None, err: Some(unknown_text(&kind)) }); } continue } };
         let Msg::Req { id, op } = m else { continue };
         let (inner, tx, guest) = (inner.clone(), tx.clone(), guest.clone());
         tokio::spawn(async move {
@@ -150,12 +179,13 @@ async fn serve(inner: Arc<Inner>, conn: iroh::endpoint::Connection) {
     // gone: its sessions keep running, their output is kept for when it comes back
     for s in inner.sess.lock().unwrap().values_mut() { if s.sink.as_ref().is_some_and(|(n, _)| *n == no) { s.sink = None; } }
     inner.guests.lock().unwrap().remove(&no);
+    inner.peer_caps.lock().unwrap().remove(&no);
     writer.abort(); tunnels.abort();
     (inner.ui)(HostEv::Left { name, id: guest });
 }
 
 /// The door: trusted Macs come in, a right password comes in (and is trusted from then on), anyone else is asked about.
-async fn let_in(inner: &Arc<Inner>, guest: &str, send: &mut iroh::endpoint::SendStream, recv: &mut iroh::endpoint::RecvStream) -> Option<String> {
+async fn let_in(inner: &Arc<Inner>, guest: &str, send: &mut iroh::endpoint::SendStream, recv: &mut iroh::endpoint::RecvStream) -> Option<(String, Vec<String>)> {
     // a peer that is not trusted yet: a few at once, a short time, small messages
     let trusted = inner.cfg.lock().unwrap().is_trusted(guest);
     struct Knock(bool);
@@ -165,14 +195,14 @@ async fn let_in(inner: &Arc<Inner>, guest: &str, send: &mut iroh::endpoint::Send
         Knock(true)
     };
     let Ok(Ok(Msg::Hello { name, version, caps, .. })) = tokio::time::timeout(HELLO_WAIT, read_msg_max(recv, MAX_PRE)).await else { return None };
-    inner.peer_caps.lock().unwrap().insert(guest.to_string(), caps);
+    let _ = &caps;
     let name: String = name.chars().take(80).collect();
     if version != VERSION { let _ = write_msg(send, &Msg::Denied { why: format!("The other Mac has a different Tern (protocol {version}, here {VERSION}). Update both to the same version.") }).await; return None }
     let welcome = |home: String| Msg::Welcome { home, name: inner.name.clone(), version: crate::core::update::current().to_string(), caps: super::proto::caps() };
     let home = std::env::var("HOME").unwrap_or_else(|_| "/".into());
     if inner.cfg.lock().unwrap().is_trusted(guest) {
         inner.cfg.lock().unwrap().trust(guest, &name, now_ms()); inner.cfg.lock().unwrap().save_in(&inner.dir);
-        write_msg(send, &welcome(home)).await.ok()?; return Some(name)
+        write_msg(send, &welcome(home)).await.ok()?; return Some((name, caps))
     }
     let nonce = auth::random_hex(16);
     let pw = inner.cfg.lock().unwrap().pw_hash();
@@ -184,7 +214,7 @@ async fn let_in(inner: &Arc<Inner>, guest: &str, send: &mut iroh::endpoint::Send
         if let Some(ms) = locked { let _ = write_msg(send, &Msg::Denied { why: format!("Too many wrong passwords: the password works again in {} min. You can connect without it and be let in on the other Mac.", ms.div_ceil(60_000)) }).await; return None }
         if auth::check(&hash, &nonce, guest, &inner.me, &proof) {
             { let mut c = inner.cfg.lock().unwrap(); c.guard.ok(); c.trust(guest, &name, now); c.save_in(&inner.dir); }
-            write_msg(send, &welcome(home)).await.ok()?; return Some(name)
+            write_msg(send, &welcome(home)).await.ok()?; return Some((name, caps))
         }
         let lock = { let mut c = inner.cfg.lock().unwrap(); let l = c.guard.fail(now); c.save_in(&inner.dir); l };
         (inner.ui)(HostEv::WrongPassword { name: name.clone(), locked_min: lock.map(|ms| ms / 60_000) });
@@ -205,7 +235,7 @@ async fn let_in(inner: &Arc<Inner>, guest: &str, send: &mut iroh::endpoint::Send
     (inner.ui)(HostEv::AskEnded { ask, timed_out });
     if allowed {
         { let mut c = inner.cfg.lock().unwrap(); c.trust(guest, &name, now_ms()); c.save_in(&inner.dir); }
-        write_msg(send, &welcome(home)).await.ok()?; Some(name)
+        write_msg(send, &welcome(home)).await.ok()?; Some((name, caps))
     } else { let _ = write_msg(send, &Msg::Denied { why: if timed_out { "Nobody clicked Allow on the other Mac within 2 minutes. Try again, or connect with its password.".into() } else { "Not allowed on the other Mac.".into() } }).await; None }
 }
 
@@ -221,9 +251,11 @@ async fn handle(inner: &Arc<Inner>, guest: &str, no: u64, tx: &mpsc::UnboundedSe
         Op::ListDir { path } => { let v = blocking(move || fsx::list_dir(std::path::Path::new(&path))).await?; json!(v.into_iter().map(|e| json!([e.name, e.path, e.is_dir])).collect::<Vec<_>>()) }
         Op::Read { path } => json!(blocking(move || fsx::read_file(std::path::Path::new(&path))).await?),
         Op::Write { path, text, base } => { blocking(move || {
-            // changed here since the writer last saw it (Claude, a terminal, someone else): not overwritten
-            if let Some(b) = base { if let Ok(now) = std::fs::read_to_string(&path) { let h = super::proto::text_hash(&now); if h != b && h != super::proto::text_hash(&text) { return Err(format!("conflict {h}")) } } }
-            fsx::write_file(&path, &text)
+            // changed, removed or no longer text here since the writer last saw it (Claude, a terminal, someone else):
+            // not overwritten; checked and written as one step
+            let _one = WRITING.lock().unwrap_or_else(|e| e.into_inner());
+            may_write(&path, &text, base.as_deref())?;
+            if base.is_some() { write_whole(&path, &text) } else { fsx::write_file(&path, &text) }
         }).await?; json!(true) }
         Op::GitStatus { root } => json!(blocking(move || Ok(fsx::git_status(&root))).await?),
         Op::GitBranch { root } => json!(blocking(move || Ok(fsx::git_branch(&root))).await?),
@@ -254,6 +286,7 @@ async fn handle(inner: &Arc<Inner>, guest: &str, no: u64, tx: &mpsc::UnboundedSe
         }
         Op::Call { f, args } => { let g = guest.to_string(); let _ = g; blocking(move || call(&f, &args)).await? }
         Op::PtyOpen { tid, cwd, cmd, rows, cols, task_env, java_home, android_home } => {
+            forget_ended(inner);
             let key = format!("{guest}/{tid}");
             let running = inner.sess.lock().unwrap().get(&key).is_some_and(|s| !s.done);
             if running { if let Some(s) = inner.sess.lock().unwrap().get_mut(&key) { s.sink = Some((no, tx.clone())); } return Ok(json!("attached")) }
@@ -261,6 +294,7 @@ async fn handle(inner: &Arc<Inner>, guest: &str, no: u64, tx: &mpsc::UnboundedSe
             json!("started")
         }
         Op::ProcOpen { tid, bin, args, cwd } => {
+            forget_ended(inner);
             let key = format!("{guest}/{tid}");
             spawn_proc(inner, &key, &tid, &bin, &args, &cwd, no, tx)?;
             if let Some(x) = inner.sess.lock().unwrap().get_mut(&key) { x.small_log = true; }
@@ -503,5 +537,84 @@ mod limits_tests {
         let out = with_exe(&args, "/opt/tern/bin/tern-server");
         assert!(out[1].contains("\"command\":\"/opt/tern/bin/tern-server\"") && !out[1].contains("/Applications"), "{}", out[1]);
         assert_eq!(out[2], "-p");
+    }
+    // ------------------------------------------------------------------ 0.6.0 review: Macs that are not let in
+    async fn endpoint() -> iroh::Endpoint {
+        iroh::Endpoint::builder(iroh::endpoint::presets::Minimal).secret_key(iroh::SecretKey::generate()).relay_mode(iroh::RelayMode::Disabled).alpns(vec![crate::core::remote::ALPN.to_vec()]).bind().await.unwrap()
+    }
+    fn local(ep: &iroh::Endpoint) -> iroh::EndpointAddr {
+        let port = ep.bound_sockets().into_iter().find(|a| a.is_ipv4()).unwrap().port();
+        iroh::EndpointAddr::from_parts(ep.id(), [iroh::TransportAddr::Ip(std::net::SocketAddr::from(([127, 0, 0, 1], port)))])
+    }
+    fn frame(v: serde_json::Value) -> Vec<u8> { let b = serde_json::to_vec(&v).unwrap(); let mut f = (b.len() as u32).to_be_bytes().to_vec(); f.extend(b); f }
+    async fn a_host(name: &str) -> (Host, iroh::Endpoint, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("tern-host-{name}-{}", std::process::id())); let _ = std::fs::remove_dir_all(&dir); std::fs::create_dir_all(&dir).unwrap();
+        let hep = endpoint().await;
+        let host = Host::start(hep.clone(), dir.clone(), "/usr/bin/false".into(), "Home Mac".into(), |_| {});
+        host.update(|c| c.enabled = true);
+        (host, hep, dir)
+    }
+
+    /// Review finding (memory, before trust): anyone who has the ID can connect with a new key each time. Such a Mac is
+    /// refused, and must leave nothing behind on this one. Today each one leaves its Hello's `caps` (up to 16 KB of
+    /// words) in `peer_caps`, which is never read and never emptied: memory grows with every knock, for as long as
+    /// Tern runs. Fix: keep a guest's caps only once it is let in (with its connection, removed when it leaves).
+    #[test]
+    fn a_mac_that_is_not_let_in_leaves_nothing_behind() {
+        crate::core::remote::rt().block_on(async {
+            let (host, hep, dir) = a_host("strangers").await;
+            for _ in 0..20 {
+                let g = endpoint().await;
+                let conn = g.connect(local(&hep), crate::core::remote::ALPN).await.unwrap();
+                let (mut s, mut r) = conn.open_bi().await.unwrap();
+                // refused at once (another protocol version); the same happens after a wrong password or "Not allowed"
+                s.write_all(&frame(serde_json::json!({"t": "Hello", "name": "x", "version": 99, "proof": null, "caps": vec!["c"; 3000]}))).await.unwrap();
+                assert!(matches!(read_msg(&mut r).await, Ok(Msg::Denied { .. })));
+                conn.close(0u32.into(), b"bye"); g.close().await;
+            }
+            let kept = host.inner.peer_caps.lock().unwrap().len();
+            let _ = std::fs::remove_dir_all(&dir);
+            assert_eq!(kept, 0, "{kept} Macs that were refused are still remembered (about 100 KB each here)");
+        });
+    }
+
+    /// The door: 8 Macs that are not trusted may knock at once, the next is told to try again, and when the 8 run out
+    /// of time (they said nothing) the door is free again: no place is lost to a Mac that went silent or away.
+    /// Run alone (the count is one for the whole program, so it would turn away other tests' Macs):
+    /// cargo test only_a_few_strangers_knock_at_once -- --ignored
+    #[test]
+    #[ignore = "run alone: fills the door for a second, which other remote tests in the same run would feel"]
+    fn only_a_few_strangers_knock_at_once_and_the_door_frees_up() {
+        crate::core::remote::rt().block_on(async {
+            let (_host, hep, dir) = a_host("door").await;
+            let hello = frame(serde_json::json!({"t": "Hello", "name": "Late Mac", "version": VERSION, "proof": null}));
+            let mut eps = vec![]; for _ in 0..KNOCKING_MAX + 2 { eps.push(endpoint().await); }
+            let at = local(&hep);
+            // 8 that start a message and never finish it
+            let held: Vec<_> = futures::future::join_all(eps[..KNOCKING_MAX].iter().map(|g| { let at = at.clone(); async move {
+                let conn = g.connect(at, crate::core::remote::ALPN).await.unwrap();
+                let (mut s, r) = conn.open_bi().await.unwrap(); s.write_all(&[0, 0]).await.unwrap(); (conn, s, r)
+            } })).await;
+            let t = std::time::Instant::now();
+            while KNOCKING.load(Ordering::Relaxed) < KNOCKING_MAX { assert!(t.elapsed() < HELLO_WAIT, "all 8 are at the door: {}", KNOCKING.load(Ordering::Relaxed)); tokio::time::sleep(std::time::Duration::from_millis(5)).await; }
+            // the ninth
+            let c9 = eps[KNOCKING_MAX].connect(at.clone(), crate::core::remote::ALPN).await.unwrap();
+            let (mut s9, mut r9) = c9.open_bi().await.unwrap(); s9.write_all(&hello).await.unwrap();
+            match read_msg(&mut r9).await { Ok(Msg::Denied { why }) => assert!(why.starts_with("Busy"), "{why}"), o => panic!("the ninth was not turned away: {o:?}") }
+            assert_eq!(KNOCKING.load(Ordering::Relaxed), KNOCKING_MAX, "the one turned away takes no place");
+            // half of them go away without a word: their places are free at once, not after the time limit
+            let t = std::time::Instant::now();
+            for (conn, _, _) in held.iter().take(KNOCKING_MAX / 2) { conn.close(0u32.into(), b"gone"); }
+            while KNOCKING.load(Ordering::Relaxed) > KNOCKING_MAX / 2 { assert!(t.elapsed() < HELLO_WAIT / 2, "a Mac that left still holds its place: {}", KNOCKING.load(Ordering::Relaxed)); tokio::time::sleep(std::time::Duration::from_millis(5)).await; }
+            // the others run out of time: every place is free again
+            let t = std::time::Instant::now();
+            while KNOCKING.load(Ordering::Relaxed) > 0 { assert!(t.elapsed() < HELLO_WAIT * 3, "places never came back: {}", KNOCKING.load(Ordering::Relaxed)); tokio::time::sleep(std::time::Duration::from_millis(20)).await; }
+            let c10 = eps[KNOCKING_MAX + 1].connect(at, crate::core::remote::ALPN).await.unwrap();
+            let (mut s10, mut r10) = c10.open_bi().await.unwrap(); s10.write_all(&hello).await.unwrap();
+            assert!(matches!(read_msg(&mut r10).await, Ok(Msg::Challenge { .. })), "the next Mac is heard");
+            // the silent ones were closed by this Mac, not kept
+            for (conn, _, _) in held.iter().skip(KNOCKING_MAX / 2) { assert!(tokio::time::timeout(std::time::Duration::from_secs(8), conn.closed()).await.is_ok(), "a silent Mac is closed"); }
+            let _ = std::fs::remove_dir_all(&dir);
+        });
     }
 }

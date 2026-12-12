@@ -175,7 +175,10 @@ async fn once(inner: &Arc<LInner>) -> Result<(), Fail> {
     write_msg(&mut send, &Msg::Hello { name: inner.name.clone(), version: VERSION, proof: None, caps: super::proto::caps(), app: crate::core::update::current().to_string() }).await.map_err(|e| o(&e))?;
     let mut no_pw = false; let mut host_name = String::new(); let mut host_version = String::new();
     let home = loop {
-        match read_msg(&mut recv).await.map_err(|_| Fail::Other("The other Mac closed the connection".into()))? {
+        // anything a newer Tern says before its Welcome that this one does not know is skipped
+        let got = read_any(&mut recv, MAX_MSG).await.map_err(|_| Fail::Other("The other Mac closed the connection".into()))?;
+        let Got::Msg(m) = got else { continue };
+        match m {
             Msg::Welcome { home, name, version, caps } => { host_name = name; host_version = version; *inner.caps.lock().unwrap() = caps; break home }
             Msg::Denied { why } => return Err(Fail::Denied(why)),
             Msg::Waiting => { let _ = inner.state.send_replace(LinkState::Waiting { no_pw }); }
@@ -214,9 +217,14 @@ async fn once(inner: &Arc<LInner>) -> Result<(), Fail> {
         tokio::spawn(async move { if let Err(e) = call(&i2, Op::Attach { sid: sid.clone(), after }).await { if e == "gone" { i2.sess.lock().unwrap().remove(&sid); (i2.events)(sid, SessEv::Exited(-1)); } } });
     }
     while let Ok(got) = read_any(&mut recv, MAX_MSG).await {
-        // something from a newer Tern: skipped, the link stays up
-        let Got::Msg(m) = got else { continue };
+        // something from a newer Tern: skipped (a request is answered), the link stays up
+        let m = match got {
+            Got::Msg(m) => m,
+            Got::Unknown { kind, id } => { if let Some(id) = id { if let Some(tx) = inner.out.lock().unwrap().as_ref() { let _ = tx.send(Msg::Resp { id, ok: None, err: Some(super::host::unknown_text(&kind)) }); } } continue }
+        };
         match m {
+            // a request from the other side: this Tern serves none yet; it answers so the other side need not wait
+            Msg::Req { id, op } => { let kind = serde_json::to_value(&op).ok().and_then(|v| v["op"].as_str().map(str::to_string)).unwrap_or("?".into()); if let Some(tx) = inner.out.lock().unwrap().as_ref() { let _ = tx.send(Msg::Resp { id, ok: None, err: Some(super::host::unknown_text(&kind)) }); } }
             Msg::Resp { id, ok, err } => { if let Some(tx) = inner.pending.lock().unwrap().remove(&id) { let _ = tx.send(match err { Some(e) => Err(e), None => Ok(ok.unwrap_or(Value::Null)) }); } }
             Msg::Ev { sid, seq, ev } => {
                 let fresh = { let mut m = inner.sess.lock().unwrap(); match m.get_mut(&sid) { Some(last) if seq > *last => { *last = seq; true } _ => false } };

@@ -2933,6 +2933,8 @@ fn every_turn_end_finishes_its_task(cx: &mut TestAppContext) {
 /// Disk reads everything again.
 #[gpui_kit::test]
 fn the_tree_and_open_files_follow_changes_made_outside_tern(cx: &mut TestAppContext) {
+    // wait_for reads the remote queue: one test at a time with the remote tests
+    let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = std::env::temp_dir().join(format!("tern-uitest-fs-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir); std::fs::create_dir_all(dir.join("sub")).unwrap();
     let root = std::fs::canonicalize(&dir).unwrap().to_string_lossy().to_string();
@@ -3055,7 +3057,7 @@ fn a_save_that_would_overwrite_the_servers_change_asks(cx: &mut TestAppContext) 
     cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| {
         w.editors.open_text(&path, "mine\n".into(), window, cx, |_: &mut Workspace, _: &str, _| {});
         if let Some(p) = w.project_mut() { p.tabs.push(crate::core::store::Tab { path: path.clone(), ..Default::default() }); p.active = Some(path.clone()); }
-        w.on_remote(crate::core::remote::RemoteUi::Saved { path: path.clone(), err: Some("conflict".into()) }, window, cx);
+        w.on_remote(crate::core::remote::RemoteUi::Saved { path: path.clone(), err: Some("conflict".into()), text: "mine\n".into() }, window, cx);
     })).unwrap();
     frame(cx, h);
     assert!(cx.read(|cx| ws.read(cx).editors.changed.contains(&path)));
@@ -3068,4 +3070,81 @@ fn a_save_that_would_overwrite_the_servers_change_asks(cx: &mut TestAppContext) 
     frame(cx, h);
     assert_eq!(ed(cx, &ws, &path), "theirs\n");
     assert!(!cx.read(|cx| ws.read(cx).editors.changed.contains(&path)), "the question is answered");
+}
+
+/// 0.6.0 review finding 2: while the question "Load Their Version / Keep Mine" is open, the editor must keep my text.
+/// It does not: ⌘S marks the text as saved at once (Editors::save), before the other machine answers, so after the
+/// refusal the editor counts as clean. Open files of another machine are read again in the background (every change
+/// it reports, polled every 2 s: after a conflict there always is one; and coming back to Tern), and a clean editor
+/// takes what was read: my version is replaced by theirs with the bar still showing, and "Keep Mine" then writes
+/// their text. The save that was refused is gone from the waiting saves too, so the text exists nowhere any more.
+/// Fix: on a conflict make the editor's text unsaved again (or let reload_text skip files with an open question).
+#[gpui_kit::test]
+fn the_question_after_a_refused_save_keeps_my_text(cx: &mut TestAppContext) {
+    let path = "tern://0000000000000000000000000000000000000000000000000000000000000000/srv/app/main.py".to_string();
+    let mut st = state(json!([]), json!({}));
+    st["layout"]["claudeOpen"] = json!(false);
+    let (h, ws) = open(cx, st); frame(cx, h);
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| {
+        // as it is after ⌘S: the editor's text is "mine" and counts as saved
+        w.editors.open_text(&path, "mine\n".into(), window, cx, |_: &mut Workspace, _: &str, _| {});
+        if let Some(p) = w.project_mut() { p.tabs.push(crate::core::store::Tab { path: path.clone(), ..Default::default() }); p.active = Some(path.clone()); }
+        w.on_remote(crate::core::remote::RemoteUi::Saved { path: path.clone(), err: Some("conflict".into()), text: "mine\n".into() }, window, cx);
+    })).unwrap();
+    frame(cx, h);
+    assert!(drawn("disk-load") && drawn("disk-keep"), "the question is asked");
+    assert!(cx.read(|cx| !ws.read(cx).editors.is_dirty(&path, cx)), "(the editor counts as saved: this is why the next read replaces it)");
+    // the background read of open files (shell.rs asks for every remote file that is not dirty) comes back
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.on_remote(crate::core::remote::RemoteUi::File { path: path.clone(), text: Ok("theirs\n".into()) }, window, cx))).unwrap();
+    frame(cx, h);
+    assert_eq!(ed(cx, &ws, &path), "mine\n", "my text was replaced before I chose");
+    assert!(drawn("disk-keep") && cx.read(|cx| ws.read(cx).editors.changed.contains(&path)), "the question is still open");
+}
+
+/// 0.6.0 review finding 2, the whole way with a real other machine (the plan's sequence, review 2.3): a file of
+/// another machine is open; the link goes away; I edit and press ⌘S (the save waits); Claude changes the file there;
+/// the link comes back. The waiting save is refused and the question shows (good), and then the editor reads the file
+/// again, as it does for every open file when Tern comes back, and shows Claude's text: my edits are in no editor, in
+/// no waiting save and on no disk. "Keep Mine" has nothing of mine left to keep.
+#[gpui_kit::test]
+fn a_save_made_while_away_is_still_mine_to_keep_when_it_is_refused(cx: &mut TestAppContext) {
+    use crate::core::remote;
+    let _g = remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let home = remote::testkit::home("uioff", "/usr/bin/false");
+    let d = home.dir.join("proj"); std::fs::create_dir_all(&d).unwrap();
+    let f = d.join("app.txt"); std::fs::write(&f, "v1\n").unwrap();
+    let root = remote::join(&home.id, &d.to_string_lossy());
+    let path = format!("{root}/app.txt");
+    let mut st = state(json!([]), json!({}));
+    st["projects"][0]["root"] = json!(root);
+    st["layout"]["claudeOpen"] = json!(false);
+    let (h, ws) = open(cx, st);
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.open_file(&path, window, cx))).unwrap();
+    wait_for(cx, h, "the file of the other machine opened", |cx| cx.read(|cx| ws.read(cx).editors.docs.contains_key(&path)));
+    assert_eq!(ed(cx, &ws, &path), "v1\n");
+    // the lid closes; I edit and save
+    remote::disconnect(&home.id);
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| {
+        let st = w.editors.docs[&path].state.clone();
+        st.update(cx, |s, cx| s.set_value("mine, written on the train\n", window, cx));
+        if let Some(p) = w.project_mut() { p.active = Some(path.clone()); }
+        w.save_active(cx);
+    })).unwrap();
+    assert_eq!(remote::pending_saves(&home.id), 1, "the save waits");
+    // Claude works there overnight; the lid opens
+    std::fs::write(&f, "Claude's, written overnight\n").unwrap();
+    remote::reconnect(&home.id);
+    wait_for(cx, h, "the waiting save was refused and the question shows", |cx| cx.read(|cx| ws.read(cx).editors.changed.contains(&path)));
+    assert_eq!(std::fs::read_to_string(&f).unwrap(), "Claude's, written overnight\n", "nothing was overwritten there");
+    // back in Tern: every open file is read again (the same happens by itself: window to the front, the 2 s look at
+    // what changed there, File → Reload All from Disk)
+    cx.update(|cx| ws.update(cx, |w, cx| w.fs_resync(cx)));
+    for _ in 0..40 {
+        cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.pump_remote(window, cx))).unwrap(); frame(cx, h);
+        if ed(cx, &ws, &path) != "mine, written on the train\n" { break }
+        std::thread::sleep(std::time::Duration::from_millis(30));
+    }
+    let (shown, waiting) = (ed(cx, &ws, &path), remote::pending_saves(&home.id));
+    remote::drop_link(&home.id); let _ = remote::take_ui(); let _ = std::fs::remove_dir_all(&home.dir);
+    assert_eq!(shown, "mine, written on the train\n", "the editor no longer has my text ({waiting} waiting saves hold it): it is lost");
 }

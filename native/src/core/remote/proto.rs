@@ -96,12 +96,15 @@ pub async fn read_any<R: AsyncRead + Unpin>(r: &mut R, max: u32) -> std::io::Res
             let v: Value = serde_json::from_slice(&b).map_err(std::io::Error::other)?;
             let kind = v["t"].as_str().unwrap_or("?").to_string();
             let op = v["op"]["op"].as_str().or(v["op"].as_object().and_then(|o| o.keys().next().map(|k| k.as_str()))).unwrap_or("");
-            Ok(Got::Unknown { kind: if op.is_empty() { kind.clone() } else { format!("{kind} {op}") }, id: if kind == "Req" { v["id"].as_u64() } else { None } })
+            // a request is named by what it asks for; any other message by its kind
+            Ok(Got::Unknown { kind: if kind == "Req" && !op.is_empty() { op.to_string() } else { kind.clone() }, id: if kind == "Req" { v["id"].as_u64() } else { None } })
         }
     }
 }
 /// A short fingerprint of a file's text (to tell whether it changed since it was read).
-pub fn text_hash(t: &str) -> String { use std::hash::{Hash, Hasher}; let mut h = std::collections::hash_map::DefaultHasher::new(); t.hash(&mut h); format!("{:016x}-{}", h.finish(), t.len()) }
+/// SHA-256 of the bytes with a version prefix: the same in every build (the guest computes it, the host compares).
+/// A host that gets a base without a prefix it knows writes without checking.
+pub fn text_hash(t: &str) -> String { use sha2::Digest; let d = sha2::Sha256::digest(t.as_bytes()); format!("s1:{}", d.iter().map(|b| format!("{b:02x}")).collect::<String>()) }
 
 #[cfg(test)]
 mod tests {
@@ -123,11 +126,146 @@ mod tests {
         a.write_all(&raw(serde_json::json!({"t": "Hologram"}))).await.unwrap();
         // an old peer's Hello (no caps, no app) still reads
         a.write_all(&raw(serde_json::json!({"t": "Hello", "name": "Old Mac", "version": 1, "proof": null}))).await.unwrap();
-        assert_eq!(read_any(&mut b, MAX_MSG).await.unwrap(), Got::Unknown { kind: "Req Teleport".into(), id: Some(9) });
+        assert_eq!(read_any(&mut b, MAX_MSG).await.unwrap(), Got::Unknown { kind: "Teleport".into(), id: Some(9) });
         assert_eq!(read_any(&mut b, MAX_MSG).await.unwrap(), Got::Unknown { kind: "Hologram".into(), id: None });
         assert!(matches!(read_any(&mut b, MAX_MSG).await.unwrap(), Got::Msg(Msg::Hello { caps, .. }) if caps.is_empty()));
         a.write_all(&raw(serde_json::json!({"t": "Hello", "name": "x".repeat(MAX_PRE as usize), "version": 1, "proof": null}))).await.unwrap();
         assert!(read_msg_max(&mut b, MAX_PRE).await.is_err(), "too big before trust");
         assert_ne!(text_hash("a"), text_hash("b")); assert_eq!(text_hash("a"), text_hash("a"));
+    }
+    // ------------------------------------------------------------------ 0.6.0 review: Terns before 0.6.0 on the other side
+    /// The messages as Tern 0.5.13 declares them (copied from its proto.rs): what an old Mac can read and what it sends.
+    mod v0513 {
+        use serde::{Deserialize, Serialize};
+        use serde_json::Value;
+        #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+        #[serde(tag = "t")]
+        pub enum Msg {
+            Challenge { host: String, nonce: String, salt: Option<String>, version: u32 },
+            Hello { name: String, version: u32, proof: Option<String> },
+            Waiting,
+            Welcome { home: String, #[serde(default)] name: String, #[serde(default)] version: String },
+            Denied { why: String },
+            Req { id: u64, op: Op },
+            Resp { id: u64, ok: Option<Value>, err: Option<String> },
+            Ev { sid: String, seq: u64, ev: super::SessEv },
+            Tunnel { host: String, port: u16 },
+            TunnelOk,
+            TunnelErr { why: String },
+        }
+        #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+        #[serde(tag = "op")]
+        pub enum Op {
+            ListDir { path: String },
+            Read { path: String },
+            Write { path: String, text: String },
+            GitStatus { root: String },
+            GitBranch { root: String },
+            GitShowHead { root: String, path: String },
+            Patch { root: String, a: Option<String>, b: Option<String> },
+            Review { root: String, act: String, file: String, a: usize, b: usize, modified: bool },
+            Call { f: String, args: Value },
+            PtyOpen { tid: String, cwd: String, cmd: Option<String>, rows: u16, cols: u16, task_env: bool, #[serde(default)] java_home: String, #[serde(default)] android_home: String },
+            ProcOpen { tid: String, bin: String, args: Vec<String>, cwd: String },
+            PtyIn { tid: String, data: String },
+            PtyResize { tid: String, rows: u16, cols: u16 },
+            Start { sid: String, args: Vec<String>, cwd: String, model: String },
+            Send { sid: String, line: String },
+            Stop { sid: String },
+            Attach { sid: String, after: u64 },
+            Ping,
+        }
+    }
+
+    /// Both directions with a Tern 0.5.13 on the other side: every frame it sends reads here as the same message, and
+    /// every frame this Tern sends reads there (the new fields are ignored, nothing else changed). The old frames are
+    /// the bytes 0.5.13's own code writes (made with its proto.rs).
+    #[test]
+    fn tern_0_5_13_and_this_one_read_each_other() {
+        let old_frames = [
+            r#"{"t":"Hello","name":"Old Mac","version":1,"proof":null}"#,
+            r#"{"t":"Hello","name":"Old Mac","version":1,"proof":"ab12"}"#,
+            r#"{"t":"Challenge","host":"Home","nonce":"n","salt":"s","version":1}"#,
+            r#"{"t":"Waiting"}"#,
+            r#"{"t":"Welcome","home":"/Users/me","name":"Home","version":"0.5.13"}"#,
+            r#"{"t":"Denied","why":"no"}"#,
+            r#"{"t":"Req","id":7,"op":{"op":"Write","path":"/x","text":"t\r\n"}}"#,
+            r#"{"t":"Req","id":8,"op":{"op":"Read","path":"/x"}}"#,
+            r#"{"t":"Req","id":9,"op":{"op":"Call","f":"fs_changes","args":{"after":0,"root":"/p"}}}"#,
+            r#"{"t":"Req","id":10,"op":{"op":"PtyOpen","tid":"t","cwd":"/","cmd":null,"rows":24,"cols":80,"task_env":false,"java_home":"","android_home":""}}"#,
+            r#"{"t":"Req","id":11,"op":{"op":"Start","sid":"s","args":["-p"],"cwd":"/","model":"m"}}"#,
+            r#"{"t":"Req","id":12,"op":{"op":"Attach","sid":"s","after":3}}"#,
+            r#"{"t":"Req","id":13,"op":{"op":"Ping"}}"#,
+            r#"{"t":"Resp","id":7,"ok":true,"err":null}"#,
+            r#"{"t":"Resp","id":8,"ok":null,"err":"gone"}"#,
+            r#"{"t":"Ev","sid":"s","seq":3,"ev":{"k":"Line","v":"{}"}}"#,
+            r#"{"t":"Ev","sid":"s","seq":4,"ev":{"k":"Exited","v":0}}"#,
+            r#"{"t":"Tunnel","host":"localhost","port":5173}"#,
+            r#"{"t":"TunnelOk"}"#,
+            r#"{"t":"TunnelErr","why":"x"}"#,
+        ];
+        for f in old_frames {
+            let old: v0513::Msg = serde_json::from_str(f).unwrap();
+            assert_eq!(serde_json::to_string(&old).unwrap(), f, "the frame is what 0.5.13 writes");
+            let new: Msg = serde_json::from_str(f).unwrap_or_else(|e| panic!("an old Mac's {f} does not read here: {e}"));
+            // sent back by this Tern, the old one reads the same message (nothing renamed, no field it needs gone)
+            let back = serde_json::to_string(&new).unwrap();
+            assert_eq!(serde_json::from_str::<v0513::Msg>(&back).unwrap(), old, "{back}");
+        }
+        // an old Mac's Hello and Welcome carry no caps and no app version; its save carries no base
+        assert!(matches!(serde_json::from_str::<Msg>(old_frames[0]).unwrap(), Msg::Hello { caps, app, .. } if caps.is_empty() && app.is_empty()));
+        assert!(matches!(serde_json::from_str::<Msg>(old_frames[4]).unwrap(), Msg::Welcome { caps, .. } if caps.is_empty()));
+        assert!(matches!(serde_json::from_str::<Msg>(old_frames[6]).unwrap(), Msg::Req { op: Op::Write { base: None, .. }, .. }));
+        // what this Tern sends that is new: an old Mac reads all of it
+        let ours = [
+            Msg::Hello { name: "New Mac".into(), version: VERSION, proof: Some("ab".into()), caps: caps(), app: "0.6.0".into() },
+            Msg::Welcome { home: "/home/me".into(), name: "Server".into(), version: "0.6.0".into(), caps: caps() },
+            Msg::Req { id: 1, op: Op::Write { path: "/x".into(), text: "t".into(), base: Some(text_hash("old")) } },
+            Msg::Req { id: 2, op: Op::Write { path: "/x".into(), text: "t".into(), base: None } },
+            Msg::Resp { id: 1, ok: None, err: Some("conflict 0-0".into()) },
+            Msg::Denied { why: "Busy with other connections. Try again in a moment.".into() },
+        ];
+        for m in &ours { let f = serde_json::to_string(m).unwrap(); serde_json::from_str::<v0513::Msg>(&f).unwrap_or_else(|e| panic!("0.5.13 cannot read {f}: {e}")); }
+        assert_eq!(serde_json::to_string(&ours[3]).unwrap(), r#"{"t":"Req","id":2,"op":{"op":"Write","path":"/x","text":"t"}}"#, "a save without a base is the old frame, byte for byte");
+        assert_eq!(serde_json::from_str::<v0513::Msg>(&serde_json::to_string(&ours[2]).unwrap()).unwrap(), v0513::Msg::Req { id: 1, op: v0513::Op::Write { path: "/x".into(), text: "t".into() } }, "an old host writes it (it does not check the base)");
+    }
+
+    /// The fingerprint is made on one machine and compared on the other, by two programs that may be built years apart
+    /// and for different systems: it must never change. (std's DefaultHasher, which makes it today, promises no such
+    /// thing: if this fails after a Rust update, every save to a Tern built before it is refused as a conflict.)
+    #[test]
+    fn the_fingerprint_of_a_text_is_the_same_everywhere() {
+        assert_eq!(text_hash(""), "s1:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+        assert_eq!(text_hash("a"), "s1:ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb");
+        assert_eq!(text_hash("mine\n"), "s1:fcbc800db3f1867000b852f1ce0044b8f1584f76ade1ed6e65189824f95c3cda");
+        assert_eq!(text_hash("é\r\n"), "s1:64da669b12bbeda0ca8f2840891bd8834e5b8206f24c7703e20ac1d472612b0e");
+        assert_ne!(text_hash("a\n"), text_hash("a\r\n"), "line ends count: the file is compared as it is");
+    }
+
+    /// From a newer Tern: an event of a kind this one does not know is skipped (told apart, no request to answer), a
+    /// known message with fields this one does not know reads as before, and a known request that lacks a field gets
+    /// its number back so it can be answered.
+    #[tokio::test]
+    async fn newer_events_and_fields_do_not_break_the_stream() {
+        let (mut a, mut b) = tokio::io::duplex(1 << 16);
+        let raw = |v: serde_json::Value| { let b = serde_json::to_vec(&v).unwrap(); let mut f = (b.len() as u32).to_be_bytes().to_vec(); f.extend(b); f };
+        use tokio::io::AsyncWriteExt;
+        a.write_all(&raw(serde_json::json!({"t": "Ev", "sid": "s", "seq": 5, "ev": {"k": "Usage", "v": {"in": 1}}}))).await.unwrap();
+        a.write_all(&raw(serde_json::json!({"t": "Ev", "sid": "s", "seq": 6, "ev": {"k": "Line", "v": "x", "ts": 12}}))).await.unwrap();
+        a.write_all(&raw(serde_json::json!({"t": "Welcome", "home": "/h", "name": "S", "version": "0.7.0", "caps": ["x"], "health": {"claude": "ok"}}))).await.unwrap();
+        a.write_all(&raw(serde_json::json!({"t": "Req", "id": 3, "op": {"op": "Write", "path": "/x", "text": "t", "base": "h", "mode": 420}}))).await.unwrap();
+        a.write_all(&raw(serde_json::json!({"t": "Req", "id": 4, "op": {"op": "Write", "path": "/x"}}))).await.unwrap();
+        a.write_all(&raw(serde_json::json!({"t": "Resp", "id": 3, "ok": true, "err": null, "took": 3}))).await.unwrap();
+        a.write_all(&raw(serde_json::json!(["not", "an", "object"]))).await.unwrap();
+        assert_eq!(read_any(&mut b, MAX_MSG).await.unwrap(), Got::Unknown { kind: "Ev".into(), id: None });
+        assert_eq!(read_any(&mut b, MAX_MSG).await.unwrap(), Got::Msg(Msg::Ev { sid: "s".into(), seq: 6, ev: SessEv::Line("x".into()) }));
+        assert!(matches!(read_any(&mut b, MAX_MSG).await.unwrap(), Got::Msg(Msg::Welcome { caps, .. }) if caps == ["x"]));
+        assert!(matches!(read_any(&mut b, MAX_MSG).await.unwrap(), Got::Msg(Msg::Req { id: 3, op: Op::Write { base: Some(_), .. } })));
+        assert_eq!(read_any(&mut b, MAX_MSG).await.unwrap(), Got::Unknown { kind: "Write".into(), id: Some(4) });
+        assert!(matches!(read_any(&mut b, MAX_MSG).await.unwrap(), Got::Msg(Msg::Resp { id: 3, .. })));
+        assert_eq!(read_any(&mut b, MAX_MSG).await.unwrap(), Got::Unknown { kind: "?".into(), id: None });
+        // what is not JSON at all still ends the stream (the two sides no longer agree where a message starts)
+        a.write_all(&[0, 0, 0, 3, b'{', b'{', b'{']).await.unwrap();
+        assert!(read_any(&mut b, MAX_MSG).await.is_err());
     }
 }
