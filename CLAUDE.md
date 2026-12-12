@@ -89,6 +89,17 @@ bug is reported and fixed, add it to the list in the same change.
 
 ## Conventions
 
+- **The device is only a window; the destination does the work (hard rule for every feature).** Tern's purpose: on
+  any device (Mac now; later a tablet, a phone, Windows or Linux) a person connects to a destination (a Tern Server, a
+  Mac at home, a cloud PC, a codespace) and does all agentic work there: code, review, browser, agents, automations,
+  monitoring, control. A $100 tablet must do what a $2,000 machine does. So:
+  - work and its state live on the destination and keep going with no device connected; a feature never needs the
+    device to stay on (only things truly about the device itself run there);
+  - every action is reachable by touch (no hover-only or shortcut-only actions), and what needs the user is easy to
+    see and answer from any device;
+  - logic another client would need (Claude's start arguments, reading Claude's output into a conversation, team and
+    automation logic) belongs on the destination, behind the protocol, not in the Mac window;
+  - every release's review checks new and changed features against this rule; gaps go into `plans/`.
 - **Standard UI first (rule for every feature).** Do what people already know from the apps they use: macOS (menus,
   ⌘ keys, Edit menu, Trash, Finder), browsers (tabs with a +, address bar that searches, star, ⌘T / ⌘L / ⌘F),
   PhpStorm / VS Code (file tree, editor), Safari, DBeaver. Never invent a new way for something that already has a
