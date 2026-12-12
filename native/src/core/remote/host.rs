@@ -616,7 +616,11 @@ pub async fn ask_guest(sid: &str, tool: &str, args: &serde_json::Value, secs: u6
             ASKS.lock().unwrap().as_mut().map(|m| m.remove(&n));
             match inner.upgrade() {
                 Some(i) => { let (watched, cwd) = { let m = i.sess.lock().unwrap(); m.get(sid).map(|s| (!s.sinks.is_empty(), s.cwd.clone())).unwrap_or((false, String::new())) };
-                    if watched { Err("The Tern window that was asked went away; ask again".into()) } else { no_window(&i, &cwd, tool, args).await } }
+                    // the window may have started it already (a command, a move): only what changes nothing is done again
+                    let safe = ["tern_help", "tern_tasks", "tern_terminal", "tern_sessions"].contains(&tool);
+                    if watched { Err("The Tern window that was asked went away; ask again".into()) }
+                    else if !safe { Err(format!("The Tern window that was doing {tool} went away (the laptop closed) before it answered: it may have started it. tern_terminal shows the machine's tabs; ask again if nothing ran.")) }
+                    else { no_window(&i, &cwd, tool, args).await } }
                 None => Err("The Tern window that was asked went away".into()),
             }
         }
@@ -663,13 +667,14 @@ fn srv_run(inner: &Arc<Inner>, root: &str, title: &str, cmd: &str) -> Result<Srv
     // its output goes out as a device's terminal ("pty:…"), so a device that opens the tab gets it as its own
     spawn_pty(inner, &srv_key(&tid), &format!("pty:{tid}"), root, Some(cmd), 50, 160, Some(("", "")), 0, &tx)?;
     let t = SrvTab { tid, title: title.chars().take(60).collect(), cmd: cmd.to_string(), root: root.to_string(), started: now_ms() };
+    // (locks always in this order: the sessions, then the tabs)
+    let mut m = inner.sess.lock().unwrap();
     let mut tabs = inner.tabs.lock().unwrap();
     tabs.push(t.clone());
     // the oldest finished tabs go first
     while tabs.len() > SRV_TABS_MAX {
-        let m = inner.sess.lock().unwrap();
         let Some(i) = tabs.iter().position(|x| m.get(&srv_key(&x.tid)).is_none_or(|s| s.done)) else { break };
-        drop(m); let gone = tabs.remove(i); inner.sess.lock().unwrap().remove(&srv_key(&gone.tid));
+        let gone = tabs.remove(i); m.remove(&srv_key(&gone.tid));
     }
     Ok(t)
 }
@@ -744,6 +749,9 @@ fn files_here(root: &str, a: &serde_json::Value) -> Result<String, String> {
     let abs = |p: &str| if p.starts_with('/') { p.to_string() } else { format!("{}/{}", root.trim_end_matches('/'), p.trim_start_matches("./")) };
     let paths: Vec<String> = a["paths"].as_array().map(|v| v.iter().filter_map(|x| x.as_str()).map(abs).collect()).unwrap_or_default();
     if paths.is_empty() { return Err("Give paths".into()) }
+    // ".." is refused outright: through a link it could lead anywhere (the check and the move must mean one place)
+    let dotdot = |p: &str| p.split('/').any(|c| c == "..");
+    if paths.iter().any(|p| dotdot(p)) || a["to"].as_str().is_some_and(dotdot) { return Err("Give paths without \"..\" (relative to the project, or absolute inside it)".into()) }
     let base = root.trim_end_matches('/');
     if base.is_empty() { return Err("No project folder".into()) }
     // the real place: links inside the project that lead out of it do not count as inside
@@ -863,11 +871,17 @@ fn spawn_pty(inner: &Arc<Inner>, key: &str, tid: &str, cwd: &str, cmd: Option<&s
         fan_out(s, &tid2, seq, &ev, None);
         keep(s, seq, ev);
     };
+    // the tab ends when its shell ends (a program it left in the background keeps the terminal open, as in
+    // Terminal.app, but the tab is finished); what the shell wrote last is read first
+    let push = Arc::new(push); let p2 = push.clone();
     std::thread::spawn(move || {
         use base64::Engine;
         let mut buf = [0u8; 16384];
-        while let Ok(n) = reader.read(&mut buf) { if n == 0 { break } push(SessEv::Bytes(base64::engine::general_purpose::STANDARD.encode(&buf[..n]))); }
+        while let Ok(n) = reader.read(&mut buf) { if n == 0 { break } p2(SessEv::Bytes(base64::engine::general_purpose::STANDARD.encode(&buf[..n]))); }
+    });
+    std::thread::spawn(move || {
         let code = child.wait().ok().map(|s| s.exit_code() as i32).unwrap_or(-1);
+        std::thread::sleep(std::time::Duration::from_millis(300));
         push(SessEv::Exited(code));
     });
     Ok(())
@@ -906,8 +920,18 @@ pub fn call(f: &str, a: &serde_json::Value) -> Result<serde_json::Value, String>
         // a settings or memory file (Claude's, on this machine): none is no error; at most 4 MB
         "text_get" => { let p = s("path"); let l = file_lock(&p); let _one = l.lock().unwrap_or_else(|e| e.into_inner());
             match std::fs::metadata(&p) { Ok(m) if m.len() > 4 << 20 => return Err("The file is too large to show here".into()), Ok(_) => json!(std::fs::read_to_string(&p).map_err(|e| e.to_string())?), Err(e) if e.kind() == std::io::ErrorKind::NotFound => serde_json::Value::Null, Err(e) => return Err(e.to_string()) } }
+        // a JSON settings file changed by a merge patch, on the file as it is now
+        "json_patch" => { let p = s("path"); let patch: serde_json::Value = serde_json::from_str(&s("patch")).map_err(|e| e.to_string())?;
+            let l = file_lock(&p); let _one = l.lock().unwrap_or_else(|e| e.into_inner());
+            let cur = std::fs::read_to_string(&p).unwrap_or_default();
+            let mut v: serde_json::Value = if cur.trim().is_empty() { json!({}) } else { serde_json::from_str(&cur).map_err(|_| "The file there is not valid JSON: fix it first (Raw JSON)".to_string())? };
+            super::merge_patch(&mut v, &patch);
+            if let Some(d) = std::path::Path::new(&p).parent() { std::fs::create_dir_all(d).map_err(|e| e.to_string())?; }
+            crate::core::fsx::write_file(&p, &(serde_json::to_string_pretty(&v).unwrap_or_default() + "\n"))?; json!(true) }
         "text_put" => { let p = s("path"); let t = s("text"); if t.len() > 4 << 20 { return Err("Too large".into()) }
             let l = file_lock(&p); let _one = l.lock().unwrap_or_else(|e| e.into_inner());
+            // changed here since the device read it (another device, Claude, a terminal): not overwritten
+            if let Some(b) = a["base"].as_str() { let now = std::fs::read_to_string(&p).ok(); let h = now.as_deref().map(super::proto::text_hash).unwrap_or("none".into()); if h != b { return Err("changed on the other machine since it was read".into()) } }
             if let Some(d) = std::path::Path::new(&p).parent() { std::fs::create_dir_all(d).map_err(|e| e.to_string())?; }
             crate::core::fsx::write_file(&p, &t)?; json!(true) }
         "files" => json!(files::search_files(&s("root"), a["limit"].as_u64().unwrap_or(200_000) as usize)),

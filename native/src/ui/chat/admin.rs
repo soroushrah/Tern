@@ -47,8 +47,10 @@ pub fn read_settings(path: &str) -> (Value, Option<String>, String) {
 pub fn write_settings(path: &str, v: &Value) -> Result<(), String> {
     if crate::core::remote::is_remote(path) {
         // only a file that was read (never write defaults over one that is still being read)
-        if path.contains("/~/") || !matches!(crate::core::remote::text_cached(path), Some(Ok(_))) { return Err("Not read from the other machine yet: try again in a moment".into()) }
-        crate::core::remote::text_put_async(path, &(serde_json::to_string_pretty(v).unwrap_or_default() + "\n")); return Ok(())
+        let Some(Ok(before)) = (if path.contains("/~/") { None } else { crate::core::remote::text_cached(path) }) else { return Err("Not read from the other machine yet: try again in a moment".into()) };
+        // only what changed goes, applied there to the file as it is then (what changed there meanwhile stays)
+        let before: Value = before.as_deref().filter(|t| !t.trim().is_empty()).and_then(|t| serde_json::from_str(t).ok()).unwrap_or(json!({}));
+        crate::core::remote::json_patch_async(path, &before, v); return Ok(())
     }
     if let Some(d) = std::path::Path::new(path).parent() { let _ = std::fs::create_dir_all(d); }
     std::fs::write(path, serde_json::to_string_pretty(v).unwrap_or_default() + "\n").map_err(|e| e.to_string())

@@ -427,6 +427,8 @@ pub fn call(path: &str, f: &str, mut args: serde_json::Value) -> Result<serde_js
 pub fn text_get(path: &str) -> Result<Option<String>, String> { call_as::<Option<String>>(path, "text_get", serde_json::json!({ "path": path })) }
 /// Write a text file of the other machine (its folder made if needed). Waits.
 pub fn text_put(path: &str, text: &str) -> Result<(), String> { call(path, "text_put", serde_json::json!({ "path": path, "text": text })).map(|_| ()) }
+/// The same, only if the file is still as it was read (`base`: its hash, "none" for no file).
+fn text_put_base(path: &str, text: &str, base: &str) -> Result<(), String> { call(path, "text_put", serde_json::json!({ "path": path, "text": text, "base": base })).map(|_| ()) }
 type Text = Result<Option<String>, String>;
 static TEXTS: Mutex<Option<HashMap<String, (Option<Text>, std::time::Instant, bool)>>> = Mutex::new(None);
 /// A text file of the other machine for drawing: what was last read (None until the first answer), read again in
@@ -447,14 +449,52 @@ pub fn text_cached(path: &str) -> Option<Text> {
 }
 /// Written from here: drawn at once, sent in the background (an error is said in the window).
 pub fn text_put_async(path: &str, text: &str) {
+    // what the change was made on: the machine refuses it if the file changed there meanwhile
+    let base = TEXTS.lock().unwrap().as_ref().and_then(|m| m.get(path)).and_then(|e| e.0.clone()).and_then(|r| r.ok()).map(|t| t.as_deref().map(proto::text_hash).unwrap_or("none".into()));
     if let Some(m) = TEXTS.lock().unwrap().as_mut() { m.insert(path.to_string(), (Some(Ok(Some(text.to_string()))), std::time::Instant::now(), false)); }
     let (p, t) = (path.to_string(), text.to_string());
+    let t = (t, base.unwrap_or_default());
     // one writer, in order: a quick second change never arrives before the first
-    let _ = TEXT_TX.get_or_init(|| { let (tx, rx) = std::sync::mpsc::channel::<(String, String)>(); std::thread::spawn(move || { while let Ok((p, t)) = rx.recv() {
-        if let Err(e) = text_put(&p, &t) { if let Some(m) = TEXTS.lock().unwrap().as_mut() { m.remove(&p); } emit(RemoteUi::Saved { path: p, err: Some(e), text: t }); }
-    } }); Mutex::new(tx) }).lock().unwrap().send((p, t));
+    let _ = TEXT_TX.get_or_init(text_writer).lock().unwrap().send((p, t));
 }
-static TEXT_TX: std::sync::OnceLock<Mutex<std::sync::mpsc::Sender<(String, String)>>> = std::sync::OnceLock::new();
+static TEXT_TX: std::sync::OnceLock<Mutex<std::sync::mpsc::Sender<(String, (String, String))>>> = std::sync::OnceLock::new();
+/// A JSON merge patch (RFC 7386) from `a` to `b`: what changed, keys removed as null, arrays whole.
+pub fn merge_diff(a: &serde_json::Value, b: &serde_json::Value) -> serde_json::Value {
+    match (a, b) {
+        (serde_json::Value::Object(x), serde_json::Value::Object(y)) => {
+            let mut out = serde_json::Map::new();
+            for (k, v) in y { match x.get(k) { Some(o) if o == v => {}, Some(o) if o.is_object() && v.is_object() => { out.insert(k.clone(), merge_diff(o, v)); } _ => { out.insert(k.clone(), v.clone()); } } }
+            for k in x.keys() { if !y.contains_key(k) { out.insert(k.clone(), serde_json::Value::Null); } }
+            serde_json::Value::Object(out)
+        }
+        _ => b.clone(),
+    }
+}
+/// Apply a JSON merge patch (RFC 7386).
+pub fn merge_patch(t: &mut serde_json::Value, p: &serde_json::Value) {
+    let Some(po) = p.as_object() else { *t = p.clone(); return };
+    if !t.is_object() { *t = serde_json::json!({}); }
+    let to = t.as_object_mut().unwrap();
+    for (k, v) in po { if v.is_null() { to.remove(k); } else if v.is_object() { merge_patch(to.entry(k.clone()).or_insert(serde_json::json!({})), v); } else { to.insert(k.clone(), v.clone()); } }
+}
+/// Change a JSON settings file of the other machine: only what changed is sent, and applied there to the file as it is
+/// now (a rule added there meanwhile stays). In order, in the background; an error is said in the window.
+pub fn json_patch_async(path: &str, before: &serde_json::Value, after: &serde_json::Value) {
+    let patch = merge_diff(before, after);
+    if patch.as_object().is_some_and(|o| o.is_empty()) { return }
+    if let Some(m) = TEXTS.lock().unwrap().as_mut() { m.insert(path.to_string(), (Some(Ok(Some(serde_json::to_string_pretty(after).unwrap_or_default()))), std::time::Instant::now() - std::time::Duration::from_secs(10), false)); }
+    let (p, t) = (path.to_string(), patch.to_string());
+    let _ = TEXT_TX.get_or_init(text_writer).lock().unwrap().send((p, (t, "patch".into())));
+}
+fn text_writer() -> Mutex<std::sync::mpsc::Sender<(String, (String, String))>> {
+    let (tx, rx) = std::sync::mpsc::channel::<(String, (String, String))>();
+    std::thread::spawn(move || { while let Ok((p, (t, base))) = rx.recv() {
+        let r = if base == "patch" { call(&p, "json_patch", serde_json::json!({ "path": p, "patch": t })).map(|_| ()) } else if base.is_empty() { text_put(&p, &t) } else { text_put_base(&p, &t, &base) };
+        if let Some(m) = TEXTS.lock().unwrap().as_mut() { m.remove(&p); }
+        if let Err(e) = r { emit(RemoteUi::Saved { path: p, err: Some(if e.contains("changed on the other machine") { "it changed there meanwhile: read again, make the change once more".into() } else { e }), text: t }); } else { emit(RemoteUi::Changed); }
+    } });
+    Mutex::new(tx)
+}
 /// The home folder of a connected machine.
 pub fn home_of(id: &str) -> Option<String> { link(id).ok().and_then(|l| match l.state() { client::LinkState::Online { home, .. } => Some(home), _ => None }) }
 /// `call`, read as a type.
@@ -2692,9 +2732,9 @@ done
             let took = t0.elapsed();
             rv64_end(&p, "rv64-left");
             println!("OBS the device was gone after {gone_at:?}; the tool call was answered after {took:?}: {r:?}");
-            // the machine did it (its own tab), not "no window answered" at the end of the wait (a login shell can take
-            // seconds to start on a busy machine, so the time is not the test)
-            assert!(r.as_ref().is_ok_and(|t| t.contains("srv-") && t.contains("built")), "answered {took:?} after it was asked (the device left after {gone_at:?}): {r:?}");
+            // (since the re-check: a command the window may have started is not run again here; the answer says so
+            // at once instead of at the end of the wait)
+            assert!(r.as_ref().is_err_and(|e| e.contains("went away") && e.contains("may have started")) && took < gone_at + Duration::from_secs(4), "answered {took:?} after it was asked (the device left after {gone_at:?}): {r:?}");
         });
     }
 
@@ -2812,7 +2852,6 @@ done
     /// machine opens a tab past the 30th stops both for good, and with them every session of the machine: the
     /// sessions' lock is the one every line of Claude's output needs.
     #[test]
-    #[ignore = "re-check 0.6.4: N1 the machine's two locks are taken in both orders since the fixes (a look at its tabs while it opens a tab past the 30th can stop the whole machine)"]
     fn recheck_064_looking_at_the_tabs_while_the_machine_opens_one_never_stops_the_machine() {
         let _one = RV64_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (tx, rx) = std::sync::mpsc::channel::<String>();
@@ -2854,7 +2893,6 @@ done
     /// tab of its own, beside the first: two builds in one folder, a dev server that finds its port taken, a deploy
     /// or a migration run twice.
     #[test]
-    #[ignore = "re-check 0.6.4: N2 a command a window had already started is started again by the machine when that window leaves (the fix for G2)"]
     fn recheck_064_a_command_the_window_already_started_is_not_run_again_when_it_leaves() {
         let _one = RV64_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         super::rt().block_on(async {
@@ -2888,7 +2926,6 @@ done
     /// the project that leads out of it, is "x in the project" for the check and a file beside the link's target for
     /// the disk.
     #[test]
-    #[ignore = "re-check 0.6.4: N3 (R5) tern_files with no window: a link followed by .. still leads out of the project"]
     fn recheck_064_a_link_followed_by_dotdot_does_not_lead_out_of_the_project() {
         let _one = RV64_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         super::rt().block_on(async {
@@ -2916,7 +2953,6 @@ done
     /// what was left is in a group of its own. The tab counts as running for the limit of 30 and for updates.
     /// On a Mac (zsh) the tab ends as "finished" and this test passes.
     #[test]
-    #[ignore = "re-check 0.6.4: N4 (B5) a tab whose command left a program running behind it stays \"running\" and cannot be stopped"]
     fn recheck_064_a_tab_whose_command_went_to_the_background_can_be_stopped() {
         let _one = RV64_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         super::rt().block_on(async {

@@ -1908,7 +1908,6 @@ fn review_064_the_settings_of_a_server_project_are_read(cx: &mut TestAppContext)
 /// The copy is read again only while a screen draws, and at most every 5 s. What changed on the machine since
 /// (Claude Code adding an "always allow" rule, another device, an editor) is written over.
 #[gpui_kit::test]
-#[ignore = "re-check 0.6.4: R6 a settings change from a device writes its copy of the file over what changed on the machine since it was read"]
 fn recheck_064_a_settings_change_keeps_what_changed_on_the_machine_meanwhile(cx: &mut TestAppContext) {
     let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let (home, h, ws, root, shop, bin) = rv64_machine_with_a_tab(cx, "rc64-set", "");
