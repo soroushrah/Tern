@@ -4184,7 +4184,6 @@ done
     /// N4 again, by Claude's tool: a member's own session (on her key) calls tern_inbox send_back on an item of the
     /// owner's worker. inbox_act asks may_drive about the first task's sender, not about the session that calls.
     #[test]
-    #[ignore = "final check 0.6.5: a member's Claude sends work back into a session on the owner's login"]
     fn final_065_a_members_claude_does_not_send_work_back_into_the_owners_login() {
         let _one = RV64_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         super::rt().block_on(async {
@@ -4230,7 +4229,6 @@ done
     /// A member's device hands her own worker a task and names the owner's manager as its sender: the device decides
     /// for the target only, so the worker's report is written into the owner's session on the server's login.
     #[test]
-    #[ignore = "final check 0.6.5: a member names the owner's session as the sender; the report goes into it"]
     fn final_065_a_members_task_does_not_report_into_the_owners_session() {
         let _one = RV64_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         super::rt().block_on(async {
@@ -4265,7 +4263,6 @@ done
     /// the first task, so the fix round's report is held for a waiter that is gone: the asking session was told "its
     /// report comes back to you as a message" and never gets one.
     #[test]
-    #[ignore = "final check 0.6.5: a tern_send that stopped waiting during a fix round never gets the report"]
     fn final_065_a_tern_send_that_stopped_waiting_still_gets_the_fix_rounds_report() {
         let _one = RV64_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         super::rt().block_on(async {
@@ -4290,7 +4287,6 @@ done
     /// Closing a worker's tab sends Op::Stop and sess_forget one after the other: session_stopped and cancel both
     /// look for the working task, and neither ends it only if it still works. Counted over 12 closes.
     #[test]
-    #[ignore = "final check 0.6.5: a worker closed while it works: how often its task is reported twice"]
     fn final_065_closing_a_working_session_reports_its_task_once() {
         let _one = RV64_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         super::rt().block_on(async {
@@ -4322,7 +4318,6 @@ done
     /// shell commands names the file's name. A command that only reads a file another worker changed names it too, and
     /// a command that makes files without naming them (a build, a formatter) names none.
     #[test]
-    #[ignore = "final check 0.6.5: the shared folder's file rule, a read and a build"]
     fn final_065_in_a_shared_folder_a_read_is_not_a_change_and_a_build_is() {
         let _one = RV64_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         super::rt().block_on(async {
@@ -4366,13 +4361,12 @@ done
     /// is "another working session in this folder" and the worker is never alone: what a build or a formatter made is
     /// not in the item, and the checks do not run. With the manager idle (the task sent from a device) it is.
     #[test]
-    #[ignore = "final check 0.6.5: a worker whose manager is in a turn: a build's files are not counted"]
     fn final_065_a_build_is_checked_also_while_the_manager_is_in_its_turn() {
         let _one = RV64_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         super::rt().block_on(async {
             let (p, a, _ev, root, bin) = rv65("fc65-mgr").await;
             let script = std::fs::read_to_string(&bin).unwrap().replace("    *SLOW*)", concat!(
-                "    *GENS*) echo made$$ >> out.gen; echo '{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"tool_use\",\"id\":\"b3\",\"name\":\"Bash\",\"input\":{\"command\":\"npm run build\"}},{\"type\":\"text\",\"text\":\"built it\"}]}}'; ok;;\n",
+                "    *GENS*) g=$((g+1)); echo made$$ >> out.gen; echo '{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"tool_use\",\"id\":\"b3'$g'\",\"name\":\"Bash\",\"input\":{\"command\":\"npm run build\"}},{\"type\":\"text\",\"text\":\"built it\"}]}}'; ok;;\n",
                 "    *SLOW*)"));
             let new = bin.with_extension("new"); std::fs::write(&new, script).unwrap();
             use std::os::unix::fs::PermissionsExt; std::fs::set_permissions(&new, std::fs::Permissions::from_mode(0o755)).unwrap();

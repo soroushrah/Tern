@@ -100,6 +100,8 @@ pub fn send_dev(inner: &Arc<Inner>, root: &str, from: &str, to: &str, title: &st
     if from == to { return Err("A session cannot hand a task to itself".into()) }
     if !host::reg_load(host::dir_of(inner)).iter().any(|e| e.sid == to) { return Err("No such session in this project".into()) }
     may_drive(inner, to, from, Some(device))?;
+    // a member's device never names one of the owner's sessions as the sender (its report would land there)
+    if !from.is_empty() && !host::is_owner(inner, device) && host::session_of_owner(inner, from) { return Err("Name one of your own sessions as the sender".into()) }
     send_ex_checked(inner, root, from, to, title, brief, |x| x.run = run)
 }
 pub fn send_by(inner: &Arc<Inner>, root: &str, from: &str, to: &str, title: &str, brief: &str, device: Option<&str>) -> Result<TeamTask, String> {
@@ -148,7 +150,9 @@ pub fn deliver(inner: &Arc<Inner>, root: &str, sid: &str) {
 fn end_task(inner: &Arc<Inner>, root: &str, sid: &str, t: &TeamTask, status: &str, why: &str, next: bool) {
     let (so_far, _) = host::last_turn(inner, sid);
     let report = if so_far.trim().is_empty() { why.to_string() } else { format!("{why}\n\nWhat it had said so far:\n{so_far}") };
-    edit(inner, root, |st| if let Some(x) = st.tasks.iter_mut().find(|x| x.id == t.id) { x.status = status.into(); x.done_at = Some(team::now()); x.report = Some(report.clone()); });
+    // ended only if it is still waiting or working (a cancel, a stop and an exit can come together: one report)
+    let mine = edit(inner, root, |st| match st.tasks.iter_mut().find(|x| x.id == t.id && (x.status == "working" || x.status == "sent")) { Some(x) => { x.status = status.into(); x.done_at = Some(team::now()); x.report = Some(report.clone()); true } None => false });
+    if !mine { return }
     let me = title_of(inner, sid);
     if !t.from.is_empty() && t.from != sid { if let Err(e) = host::send_text(inner, &t.from, &format!("{}{me} · {} (task {}, {status})\n\n{report}", team::REPORT_MARK, t.title, t.id)) { notice(inner, root, "A report could not be delivered", &format!("{me} · {}: {e}", t.title), &t.from); } }
     edit(inner, root, |st| st.inbox.insert(0, InboxItem { id: format!("i{}", crate::core::store::uid()), kind: "task".into(), title: format!("{me} · {}", t.title), summary: report.chars().take(4000).collect(), sid: Some(sid.into()), task: Some(t.id.clone()), state: "new".into(), created: team::now(), failed: true, asked: t.brief.clone(), ..Default::default() }));
@@ -193,12 +197,14 @@ fn git_state(dir: &str) -> std::collections::HashMap<String, (String, u64, u64)>
     // (only this folder's own files: "-- ." limits it to the project inside a bigger repository; -z keeps every name as it is)
     let Ok(o) = std::process::Command::new("git").args(["status", "--porcelain", "-z", "-uall", "--", "."]).current_dir(dir).env("PATH", crate::backend::extras::full_path()).output() else { return Default::default() };
     if !o.status.success() { return Default::default() }
-    let top = std::process::Command::new("git").args(["rev-parse", "--show-toplevel"]).current_dir(dir).output().ok().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or(dir.to_string());
+    // paths as the project names them (git gives them from the repository's top, which may be the real path behind a
+    // link, e.g. /private/var on a Mac): the project folder's own place in the repository is taken off
+    let prefix = std::process::Command::new("git").args(["rev-parse", "--show-prefix"]).current_dir(dir).output().ok().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
     let out = String::from_utf8_lossy(&o.stdout).to_string();
     let mut items: Vec<(String, String)> = vec![]; let mut it = out.split('\0');
     while let Some(e) = it.next() { if e.len() < 4 { continue } let (st, path) = (e[..2].to_string(), e[3..].to_string()); if st.starts_with('R') || st.starts_with('C') { let _ = it.next(); } items.push((st, path)); }
     items.into_iter().map(|(st, path)| {
-        let full = format!("{top}/{path}");
+        let full = format!("{}/{}", dir.trim_end_matches('/'), path.strip_prefix(&prefix).unwrap_or(&path));
         let l = format!("{st} ");
         let m = std::fs::metadata(&full).ok();
         (full, (l[..2].to_string(), m.as_ref().map(|m| m.len()).unwrap_or(0), m.and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_millis() as u64).unwrap_or(0)))
@@ -232,7 +238,19 @@ pub fn turn_end(inner: &Arc<Inner>, sid: &str, failed: bool, stopped: bool) {
     // in a folder shared with other working sessions: a changed file counts when this turn's own shell commands
     // named it (it is most likely theirs otherwise)
     let cmds = if alone { vec![] } else { host::turn_commands(inner, sid) };
-    for f in from_git { let base = f.rsplit('/').next().unwrap_or(&f); if (alone || cmds.iter().any(|c| c.contains(base))) && !files.contains(&f) { files.push(f); } }
+    let rel = |f: &str| f.strip_prefix(&format!("{}/", cwd0.trim_end_matches('/'))).unwrap_or(f).to_string();
+    let writes = |c: &str| [">", "tee ", "sed -i", "mv ", "cp ", "touch ", "rm ", "mkdir ", "git checkout", "git apply", "patch "].iter().any(|w| c.contains(w));
+    let names = |c: &str, f: &str| { let r = rel(f); c.contains(&format!(" {r}")) || c.contains(&format!(">{r}")) || c.contains(&format!("/{r}")) || c.contains(f) };
+    // a build or a run may make files without naming them
+    let may_change = |c: &str| writes(c) || ["npm ", "pnpm ", "yarn", "make", "cargo ", "go ", "gradle", "mvn ", "python", "node ", "./", "sh ", "bash "].iter().any(|w| c.contains(w));
+    if !alone {
+        // what the other sessions of this folder claim (their own edits, files their write commands name)
+        let others: Vec<String> = host::reg_load(host::dir_of(inner)).into_iter().filter(|e| e.sid != sid && e.cwd == cwd0).map(|e| e.sid).collect();
+        let claimed = |f: &str| others.iter().any(|o| { let (_, t) = host::last_turn(inner, o); t.iter().any(|x| x == f) || host::turn_commands(inner, o).iter().any(|c| writes(c) && names(c, f)) });
+        let mine_named = |f: &str| cmds.iter().any(|c| writes(c) && names(c, f));
+        let changed_any = cmds.iter().any(|c| may_change(c));
+        for f in from_git { if !files.contains(&f) && (mine_named(&f) || (changed_any && !claimed(&f))) { files.push(f); } }
+    } else { for f in from_git { if !files.contains(&f) { files.push(f); } } }
     if let Some(m) = SHARED.lock().unwrap_or_else(|e| e.into_inner()).as_mut() { m.remove(sid); }
     let me = title_of(inner, sid);
     edit(inner, &root, |st| if let Some(x) = st.tasks.iter_mut().find(|x| x.id == t.id) { x.status = if failed { "failed".into() } else { "done".into() }; x.done_at = Some(team::now()); x.report = Some(report.clone()); for f in &files { if !x.files.contains(f) { x.files.push(f.clone()); } } });
@@ -364,7 +382,9 @@ pub fn cancel(inner: &Arc<Inner>, root: &str, sid: &str, task: Option<&str>, why
 
 /// An Inbox action: approve, dismiss, seen, send_back (with a comment: a new task to the session that did it).
 pub fn inbox_act(inner: &Arc<Inner>, root: &str, iid: &str, op: &str, comment: &str) -> Result<String, String> { inbox_act_by(inner, root, iid, op, comment, None) }
-pub fn inbox_act_by(inner: &Arc<Inner>, root: &str, iid: &str, op: &str, comment: &str, device: Option<&str>) -> Result<String, String> {
+pub fn inbox_act_by(inner: &Arc<Inner>, root: &str, iid: &str, op: &str, comment: &str, device: Option<&str>) -> Result<String, String> { inbox_act_as(inner, root, iid, op, comment, device, None) }
+/// `caller`: the session whose Claude asks (tern_inbox): send back is its work.
+pub fn inbox_act_as(inner: &Arc<Inner>, root: &str, iid: &str, op: &str, comment: &str, device: Option<&str>, caller: Option<&str>) -> Result<String, String> {
     let st = load(inner, root);
     let item = st.inbox.iter().find(|i| i.id == iid).cloned().ok_or(format!("No Inbox item {iid}"))?;
     let set = |s: &str| edit(inner, root, |st| if let Some(i) = st.inbox.iter_mut().find(|i| i.id == iid) { i.state = s.into(); });
@@ -376,7 +396,7 @@ pub fn inbox_act_by(inner: &Arc<Inner>, root: &str, iid: &str, op: &str, comment
             let sid = item.sid.clone().ok_or("No session did this")?;
             if comment.trim().is_empty() { return Err("Give the comment".into()) }
             let from = item.task.as_ref().and_then(|t| st.tasks.iter().find(|x| &x.id == t)).map(|t| t.from.clone()).unwrap_or_default();
-            if let Some(d) = device { may_drive(inner, &sid, "", Some(d))?; } else { may_drive(inner, &sid, &from, None)?; }
+            match (device, caller) { (Some(d), _) => may_drive(inner, &sid, "", Some(d))?, (None, Some(c)) => may_drive(inner, &sid, c, None)?, _ => may_drive(inner, &sid, &from, None)? }
             set("sent back");
             send_ex_checked(inner, root, &from, &sid, &format!("Sent back: {}", item.title.chars().take(50).collect::<String>()), comment, |x| x.parent = item.task.clone())?;
             Ok("Sent back as a new task: the session's report comes back".into())
@@ -477,8 +497,13 @@ pub async fn tool(inner: &Arc<Inner>, sid: &str, tool: &str, a: &serde_json::Val
                 match t { Some(t) if !checking && ["done", "failed", "stopped", "cancelled"].contains(&t.status.as_str()) => return Some(Ok(format!("Task {tid} {}:\n{}", t.status, t.report.unwrap_or_default()))), None => return Some(Err("The task is gone".into())), _ => {} }
                 if t0.elapsed().as_secs() >= wait {
                     // no longer waited for: its report goes to the asking session as a message, when it comes
-                    edit(inner, &root, |st| { let from = st.tasks.iter_mut().find(|x| x.id == tid).map(|x| { x.waiter = false; x.from.clone() }).unwrap_or_default();
-                        for i in st.inbox.iter_mut().filter(|i| i.task.as_deref() == Some(tid.as_str())) { if let Some(h) = i.hold.as_mut() { if h.0.is_empty() { h.0 = from.clone(); } } } });
+                    // the task and its fix rounds: no longer waited for; their reports go to the asking session as messages
+                    edit(inner, &root, |st| {
+                        let mut chain = vec![tid.clone()];
+                        loop { let more: Vec<String> = st.tasks.iter().filter(|x| x.parent.as_ref().is_some_and(|p| chain.contains(p)) && !chain.contains(&x.id)).map(|x| x.id.clone()).collect(); if more.is_empty() { break } chain.extend(more); }
+                        let from = st.tasks.iter().find(|x| x.id == tid).map(|x| x.from.clone()).unwrap_or_default();
+                        for x in st.tasks.iter_mut().filter(|x| chain.contains(&x.id)) { x.waiter = false; }
+                        for i in st.inbox.iter_mut().filter(|i| i.task.as_ref().is_some_and(|t| chain.contains(t))) { if let Some(h) = i.hold.as_mut() { if h.0.is_empty() { h.0 = from.clone(); } } } });
                     return Some(Ok(format!("Task {tid} is not finished after {wait} s: its report comes back to you as a message when it is.")))
                 }
             }
@@ -492,7 +517,7 @@ pub async fn tool(inner: &Arc<Inner>, sid: &str, tool: &str, a: &serde_json::Val
                     if i.files.is_empty() { "none recorded".into() } else { i.files.join(", ") }, if i.checks.is_empty() { "none".into() } else { i.checks.iter().map(|c| format!("\n$ {} → {}\n{}", c.0, if c.1 { "passed" } else { "FAILED" }, c.2)).collect::<String>() })).ok_or(format!("No Inbox item {id}")))
             }
             let (op, id, comment) = (op.to_string(), id.to_string(), a["comment"].as_str().unwrap_or("").to_string());
-            blocking(Box::new(move || inbox_act(&i2, &r2, &id, &op, &comment))).await
+            blocking(Box::new(move || inbox_act_as(&i2, &r2, &id, &op, &comment, None, Some(&s2)))).await
         }
         "tern_project_checks" => {
             let cmds: Option<Vec<String>> = a["commands"].as_array().or(a["checks"].as_array()).map(|v| v.iter().filter_map(|x| x.as_str().map(String::from)).filter(|x| !x.trim().is_empty()).collect());
