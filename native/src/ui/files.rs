@@ -118,6 +118,8 @@ impl Workspace {
             (false, false, "right") | (false, false, "left") => if let Some(r) = at.and_then(|i| rows.get(i)) { if r.is_dir && (r.open != (k == "right")) { self.toggle_dir(&r.path.clone()); } else if k == "left" && !r.is_dir { let pd = parent(&r.path); if rows.iter().any(|x| x.path == pd) { self.files.sel = vec![pd]; } } },
             (false, false, "enter") => if let [one] = self.files.sel.as_slice() { let p = one.clone(); self.files_start_rename(&p, window, cx); },
             (false, false, "escape") => { self.files.sel.clear(); }
+            // Quick Look, as in Finder
+            (false, false, "space") => if let Some(p) = self.files.sel.last().cloned().filter(|p| !self.is_dir(p)) { self.quick_look(&p, cx); },
             (true, false, "c") => self.files_copy(false, cx),
             (true, false, "x") => self.files_copy(true, cx),
             (true, false, "v") => { let d = self.files_dir_for(&self.files.sel.clone()); self.files_paste(&d, cx); }
@@ -221,7 +223,7 @@ impl Workspace {
         self.files_place(paths, dir.to_string(), true, cx);
     }
     /// Put things into a folder: names taken there are asked about first (replace / keep both / skip).
-    fn files_place(&mut self, srcs: Vec<String>, dir: String, mv: bool, cx: &mut Context<Self>) {
+    pub(crate) fn files_place(&mut self, srcs: Vec<String>, dir: String, mv: bool, cx: &mut Context<Self>) {
         let names: Vec<String> = srcs.iter().map(|s| xfer::base(s)).collect();
         // moving within the same folder means nothing; a copy of a file onto itself keeps both
         let taken = match xfer::taken(&dir, &names) { Ok(t) => t, Err(e) => { self.flash(&e, cx); return } };

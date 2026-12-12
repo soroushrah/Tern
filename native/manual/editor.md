@@ -6,7 +6,8 @@ The editor shows the project's open files as tabs with a code editor (syntax hig
 
 - Click a file in the tree, pick it in Search Everywhere / "Go to File" (topic search), or Claude opens it with tern_open (`{"path": …, "line": N}`).
 - Opening a file switches the center back to the Editor (from Review, Databases, Docker or Web), brings the files back if Claude was taking the middle, focuses the editor and adds a tab.
-- Limits: a file larger than 5 MB is not opened ("File is larger than 5 MB"); a binary or non-UTF-8 file is not opened ("Binary or non-UTF-8 file"). There is no image viewer or hex view in the editor.
+- Limits: a text file larger than 5 MB is not opened ("File is larger than 5 MB"); a text file that is not UTF-8 is not opened ("Binary or non-UTF-8 file").
+- Files that are not text never open in the editor. Tern knows a file's kind by its name (about 450 extensions and names), else by its first 8 KB (a zero byte or bytes that are not UTF-8: not text). A picture Tern can draw (PNG, JPG, GIF, WebP, BMP, ICO, SVG, TIFF, AVIF) opens in its tab as an image view (fitted to the tab) with its kind, size and the buttons below. Every other file that is not text (audio, video, archives, fonts, PDF and Office documents, programs, databases…) opens in its tab on a card: its badge, name, kind and size, a line on what to do, and "Quick Look" (macOS Quick Look plays media, lists archives, shows documents), "Open with Default App" ("No app on this Mac opens this kind of file" when none does), "Reveal in Finder", and "Open as Text Anyway" when its content is text after all (e.g. a .dat of numbers). A file of another machine that is not text by its name shows the card with "Download to this Mac" (copied to Downloads). There is no hex view.
 - After a restart the tabs come back; each file is read when its tab is first shown.
 - With no file open: "No file open" / "Press ⇧ ⇧ to search, or pick a file in the tree".
 

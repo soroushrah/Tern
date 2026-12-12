@@ -3069,3 +3069,41 @@ fn a_save_that_would_overwrite_the_servers_change_asks(cx: &mut TestAppContext) 
     assert_eq!(ed(cx, &ws, &path), "theirs\n");
     assert!(!cx.read(|cx| ws.read(cx).editors.changed.contains(&path)), "the question is answered");
 }
+
+/// Files that are not text: a song opens on a card (Quick Look, Open with Default App, Reveal in Finder), a picture in
+/// Tern's image view, a known non-text name with text inside can still be opened as text; the tree's badges say the kind.
+#[gpui_kit::test]
+fn files_that_are_not_text_open_on_a_card_or_as_a_picture(cx: &mut TestAppContext) {
+    let dir = std::env::temp_dir().join(format!("tern-uitest-ft-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir); std::fs::create_dir_all(&dir).unwrap();
+    let root = std::fs::canonicalize(&dir).unwrap().to_string_lossy().to_string();
+    std::fs::write(format!("{root}/song.mp3"), b"ID3\x04\x00\x00\x00\x00\x00\x00\xff\xfb").unwrap();
+    // a 1×1 PNG
+    std::fs::write(format!("{root}/dot.png"), [137u8, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0, 31, 21, 196, 137, 0, 0, 0, 13, 73, 68, 65, 84, 120, 156, 99, 248, 15, 4, 0, 9, 251, 3, 253, 227, 85, 242, 156, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130]).unwrap();
+    std::fs::write(format!("{root}/numbers.dat"), "1 2 3\n").unwrap();
+    std::fs::write(format!("{root}/blob"), b"\x00\x01\x02").unwrap();
+    let mut st = state(json!([]), json!({}));
+    st["projects"][0]["root"] = json!(root); st["layout"]["claudeOpen"] = json!(false);
+    let (h, ws) = open(cx, st); frame(cx, h);
+    let open_it = |cx: &mut TestAppContext, p: &str| { let p = p.to_string(); cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.open_file(&p, window, cx))).unwrap(); frame(cx, h); };
+    let drawn = || crate::ui::kit::PROBES.with(|p| p.borrow().keys().cloned().collect::<Vec<_>>());
+    // a song: the card, never the text editor
+    open_it(cx, &format!("{root}/song.mp3"));
+    assert!(!cx.read(|cx| ws.read(cx).editors.docs.contains_key(&format!("{root}/song.mp3"))), "not opened as text");
+    let d = drawn();
+    assert!(d.iter().any(|k| k == "fv-card") && d.iter().any(|k| k == "fv-ql") && d.iter().any(|k| k == "fv-open") && d.iter().any(|k| k == "fv-reveal") && !d.iter().any(|k| k == "fv-text"), "{d:?}");
+    assert_eq!(cx.read(|cx| ws.read(cx).project().unwrap().active.clone()), Some(format!("{root}/song.mp3")), "it has its own tab");
+    // a picture: Tern's image view
+    open_it(cx, &format!("{root}/dot.png"));
+    assert!(drawn().iter().any(|k| k == "fv-image"));
+    // a file with no extension and binary content: the card; a .dat with text inside can be opened as text
+    open_it(cx, &format!("{root}/blob"));
+    assert!(drawn().iter().any(|k| k == "fv-card"));
+    open_it(cx, &format!("{root}/numbers.dat"));
+    click(cx, h, "fv-text");
+    assert_eq!(ed(cx, &ws, &format!("{root}/numbers.dat")), "1 2 3\n");
+    // closing the card's tab forgets it
+    cx.update(|cx| ws.update(cx, |w, cx| w.close_tab(&format!("{root}/song.mp3"), cx)));
+    assert!(!cx.read(|cx| ws.read(cx).editors.views.contains_key(&format!("{root}/song.mp3"))));
+    let _ = std::fs::remove_dir_all(&dir);
+}

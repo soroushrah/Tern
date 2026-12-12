@@ -340,6 +340,15 @@ impl Workspace {
         if self.nav.get(self.nav_idx).is_some_and(|x| x.0 == cur) { self.nav[self.nav_idx].1 = off; } else { self.nav.truncate(self.nav_idx + 1); self.nav.push((cur, off)); self.nav_idx = self.nav.len() - 1; }
     }
     fn open_file_nav(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>, record: bool) {
+        // a file on another Mac that is not text by its name: the card (Download to this Mac), not a failed read
+        if crate::core::remote::is_remote(path) && !self.editors.docs.contains_key(path) && crate::core::filetypes::of(path).is_some_and(|(_, k)| !k.is_text()) {
+            if record { self.nav_record(cx); }
+            let kind = crate::core::filetypes::of(path).map(|x| x.1).unwrap_or(crate::core::filetypes::Kind::Binary);
+            self.editors.views.insert(path.to_string(), crate::ui::editor::View { kind, size: None, text_ok: false });
+            if matches!(self.center, Center::Database | Center::Docker | Center::Web | Center::Agents) { self.center = Center::Editor; }
+            if let Some(p) = self.project_mut() { if !p.tabs.iter().any(|t| t.path == path) { p.tabs.push(store::Tab { path: path.to_string(), dirty: false }); } p.active = Some(path.to_string()); }
+            self.persist(); cx.notify(); return
+        }
         // a file on another Mac: fetched first, opened when it arrives (RemoteUi::File)
         if crate::core::remote::is_remote(path) && !self.editors.docs.contains_key(path) { if self.remote.opening.insert(path.to_string()) { crate::core::remote::read_async(path); } return }
         if record { self.nav_record(cx); }
@@ -348,6 +357,11 @@ impl Workspace {
         // a file opened while the files are hidden behind Claude brings them back
         if self.saved.layout.claude_max && self.saved.layout.claude_dock == "side" { self.saved.layout.claude_max = false; self.chat.dirty = true; }
         let fresh = !self.editors.docs.contains_key(path);
+        // not text (a picture, a song, an archive…): its own tab, never the text editor
+        if fresh && (self.editors.views.contains_key(path) || self.open_view(path)) {
+            if let Some(p) = self.project_mut() { if !p.tabs.iter().any(|t| t.path == path) { p.tabs.push(store::Tab { path: path.to_string(), dirty: false }); } p.active = Some(path.to_string()); }
+            self.center = Center::Editor; self.persist(); cx.notify(); return
+        }
         if let Err(e) = self.editors.open(path, window, cx, |w: &mut Workspace, p: &str, cx| { if w.saved.settings.auto_save { w.schedule_save(p.to_string(), cx); } w.lsp_changed(p, cx); cx.notify(); }) { self.flash(&e, cx); return }
         if fresh { if let Some(st) = self.editors.docs.get(path).map(|d| d.state.clone()) { self.attach_lsp(path, &st, cx); } }
         if let Some(p) = self.project_mut() {
@@ -604,6 +618,9 @@ impl Workspace {
         let close = |d: gpui_kit::Stateful<gpui_kit::Div>, path: String| d.on_click(cx.listener(move |w, e: &gpui_kit::ClickEvent, _, cx| { cx.stop_propagation(); if e.modifiers().alt { w.close_other_tabs(&path, cx); } else { w.close_tab(&path, cx); } }));
         let mut a = island(t).flex_1()
             .child(editor::tabs_bar(t, &p.root, &tabs, &self.editors.gone, p.active.as_deref(), &|x| dirty_set.iter().any(|d| d == x), &p.touched, &on, &close));
+        if let Some((path, v)) = p.active.as_ref().and_then(|x| self.editors.views.get(x).map(|v| (x.clone(), v.clone()))) {
+            return a.child(editor::crumbs(t, &p.root, &path)).child(self.file_view(t, &path, &v, cx)).into_any_element()
+        }
         match p.active.as_ref().and_then(|x| self.editors.docs.get(x).map(|d| (x.clone(), d.state.clone()))) {
             Some((path, st)) => { a = a.child(editor::crumbs(t, &p.root, &path)).children(self.disk_bar(t, &path, cx)).child(div().relative().flex_1().min_h_0().flex().flex_col().child(editor::editor_view(&st, self.saved.settings.font_size))
                 .when_some(self.param_info.clone(), |d, sig| d.child(div().absolute().occlude().top(px(8.)).left(px(60.)).max_w(px(640.)).px(px(12.)).py(px(8.)).rounded(px(10.)).bg(t.modal).border_1().border_color(t.bd2).shadow_lg().font_family(crate::theme::MONO).text_size(px(13.)).text_color(t.tx).child(sig)))); }

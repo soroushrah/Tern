@@ -25,7 +25,13 @@ pub struct Editors { pub docs: HashMap<String, Doc>,
     /// open files with unsaved edits whose file changed on disk since (the bar: Load the disk version / Keep mine)
     pub changed: std::collections::HashSet<String>,
     /// open files deleted on disk (the tab says so; saving puts the file back)
-    pub gone: std::collections::HashSet<String> }
+    pub gone: std::collections::HashSet<String>,
+    /// files open in a tab that are not text: a picture, or a card (Quick Look, Open with Default App…)
+    pub views: HashMap<String, View> }
+
+/// A tab for a file that is not text.
+#[derive(Clone, Debug)]
+pub struct View { pub kind: crate::core::filetypes::Kind, pub size: Option<u64>, /** its content is UTF-8 text after all */ pub text_ok: bool }
 
 impl Editors {
     /// The document for a file, opened (read from disk) the first time.
@@ -67,7 +73,7 @@ impl Editors {
         let text = d.state.read(cx).value().to_string();
         fsx::write_file(path, &text)?; d.saved = text; self.changed.remove(path); self.gone.remove(path); Ok(())
     }
-    pub fn close(&mut self, path: &str) { self.docs.remove(path); self.changed.remove(path); self.gone.remove(path); }
+    pub fn close(&mut self, path: &str) { self.docs.remove(path); self.changed.remove(path); self.gone.remove(path); self.views.remove(path); }
     /// The bar's choice for a file changed on disk while it had unsaved edits: the disk's text, or keep the edits
     /// (the next save writes them over the disk's).
     pub fn take_disk<V: 'static>(&mut self, path: &str, disk: bool, window: &mut Window, cx: &mut Context<V>) {
