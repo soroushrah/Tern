@@ -254,8 +254,26 @@ impl Workspace {
         self.auto_advance(aid, &rid, cx);
         Some(rid)
     }
+    /// Run again from a step: a new run with the same item (and session and report so far), the steps before it as
+    /// they were, going on from that step. A test run stays a test.
+    pub fn auto_rerun_from(&mut self, aid: &str, rid: &str, step: usize, cx: &mut Context<Self>) -> Result<String, String> {
+        let a = self.saved.automations.iter().find(|a| a.id == aid).cloned().ok_or("No such automation")?;
+        let old = a.runs.iter().find(|r| r.id == rid).cloned().ok_or("No such run")?;
+        if old.status == "running" || old.status == "waiting" { return Err("That run is still going: stop it first".into()) }
+        if step >= a.steps.len() { return Err(format!("It has {} steps (1 to {})", a.steps.len(), a.steps.len())) }
+        let nid = format!("r{}", store::uid());
+        let mut steps: Vec<String> = (0..a.steps.len()).map(|i| if i < step { old.steps.get(i).cloned().unwrap_or("done".into()) } else { "pending".into() }).collect();
+        for s in steps.iter_mut().take(step) { if s != "done" { *s = "done".into(); } }
+        let mut notes: Vec<String> = old.notes.iter().take(step).cloned().collect(); notes.resize(step, String::new());
+        let run = Run { id: nid.clone(), started: au::now(), item: old.item.clone(), steps, status: "running".into(), dry: old.dry, session: old.session.clone(), report: old.report.clone(), at: step, notes, log: vec![format!("Again from step {} (run {rid})", step + 1)], ..Default::default() };
+        if let Some(x) = self.auto_mut(aid) { x.runs.insert(0, run); x.runs.truncate(30); }
+        self.agents.sel_run = Some(nid.clone());
+        self.auto_advance(aid, &nid, cx);
+        self.persist(); cx.notify();
+        Ok(nid)
+    }
     fn auto_step_done(&mut self, aid: &str, rid: &str, at: usize, note: &str) {
-        if let Some(run) = self.auto_run_mut(aid, rid) { if let Some(s) = run.steps.get_mut(at) { *s = "done".into(); } if !note.is_empty() { run.log.push(note.chars().take(800).collect()); } run.at = at + 1; run.status = "running".into(); run.wait_since = 0; }
+        if let Some(run) = self.auto_run_mut(aid, rid) { if let Some(s) = run.steps.get_mut(at) { *s = "done".into(); } if !note.is_empty() { run.log.push(note.chars().take(800).collect()); if run.notes.len() <= at { run.notes.resize(at + 1, String::new()); } run.notes[at] = note.chars().take(4000).collect(); } run.at = at + 1; run.status = "running".into(); run.wait_since = 0; }
     }
     /// Go through the steps from where the run is, until one has to wait (Claude working, a report, the user).
     pub fn auto_advance(&mut self, aid: &str, rid: &str, cx: &mut Context<Self>) {
@@ -379,6 +397,8 @@ impl Workspace {
         }
         if let Some(r) = self.auto_run_mut(aid, rid) {
             r.status = status.into(); r.ended = Some(au::now()); if !note.is_empty() { r.log.push(note.chars().take(2000).collect()); }
+            // the step it ended at says why (a failure, a limit, a stop)
+            if status != "done" && !note.is_empty() && r.at < r.steps.len() { let at = r.at; if r.notes.len() <= at { r.notes.resize(at + 1, String::new()); } r.notes[at] = note.chars().take(4000).collect(); }
             for s in r.steps.iter_mut() { if s == "running" || s == "waiting" { *s = if status == "done" { "done".into() } else { "failed".into() }; } else if s == "pending" && status != "done" { *s = "skipped".into(); } }
         }
         for p in self.saved.projects.iter_mut() { for i in p.inbox.iter_mut().filter(|i| i.kind == "ask" && i.task.as_deref() == Some(rid) && (i.state == "new" || i.state == "seen")) { i.state = "dismissed".into(); } }

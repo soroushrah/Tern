@@ -241,6 +241,28 @@ impl Workspace {
                 self.agents.page = crate::ui::agents::Page::Automation(id.clone()); self.agents.sel_run = Some(rid.clone());
                 Ok(format!("Started run {rid}: the user watches it in Agents. tern_agents shows how it goes."))
             }
+            "ideas" => {
+                let mine = self.ideas_all();
+                let mut s = String::from("Ideas kept (My ideas):\n");
+                if mine.is_empty() { s.push_str("(none yet)\n"); }
+                for i in &mine { s.push_str(&format!("- {} [{}{}]: {}\n", i.title, i.id, if i.shared { ", shared in the project" } else { "" }, i.words)); }
+                s.push_str("Built in:\n"); for (t, w) in au::templates() { s.push_str(&format!("- {t}: {w}\n")); }
+                Ok(s)
+            }
+            "save_idea" => {
+                let id = self.idea_save(a["title"].as_str().unwrap_or(""), a["words"].as_str().unwrap_or(""), a["share"].as_bool().unwrap_or(false))?;
+                cx.notify();
+                Ok(format!("Kept as idea {id}{}: it shows under My ideas in Agents → New automation", if a["share"].as_bool().unwrap_or(false) { " in the project's .tern/automation-ideas.json (commit it to share it with the team)" } else { "" }))
+            }
+            "delete_idea" => { self.idea_delete(a["idea"].as_str().or(a["id"].as_str()).unwrap_or(""))?; cx.notify(); Ok("Idea removed".into()) }
+            "run_from" => {
+                let id = find(self, a["id"].as_str().unwrap_or("")).ok_or("No such automation")?;
+                let rid = a["run"].as_str().map(str::to_string).or_else(|| self.saved.automations.iter().find(|x| x.id == id).and_then(|x| x.runs.first()).map(|r| r.id.clone())).ok_or("It has no runs")?;
+                let step = a["step"].as_u64().unwrap_or(1).max(1) as usize - 1;
+                let nid = self.auto_rerun_from(&id, &rid, step, cx)?;
+                self.agents.page = crate::ui::agents::Page::Automation(id.clone());
+                Ok(format!("Started run {nid}: run {rid} again from step {} (same item, session and report so far)", step + 1))
+            }
             "get" => {
                 let id = find(self, a["id"].as_str().unwrap_or("")).ok_or("No such automation")?;
                 let x = self.saved.automations.iter().find(|x| x.id == id).cloned().unwrap();
@@ -248,7 +270,7 @@ impl Workspace {
                 s.push_str(&format!("\nLast check: {} · found/new: {:?} · error: {} · Claude calls cost ${:.3}\nRuns (newest first):\n", if x.last_check == 0 { "never".into() } else { crate::ui::agents::ago(x.last_check) }, x.last_found, x.last_error.clone().unwrap_or("none".into()), x.cost));
                 s.push_str(&format!("Next: {}\n", self.auto_next(&x).unwrap_or_else(|| if !x.enabled { "off".into() } else if self.saved.automations_paused { "paused (Pause all)".into() } else { "when its trigger fires".into() })));
                 if let Some(pk) = self.auto.peek.get(&x.id) { s.push_str(&match pk { Ok(v) => format!("Check now found {} item(s): {}\n", v.len(), v.iter().map(|i| format!("{} ({})", i.title, i.id)).collect::<Vec<_>>().join("; ")), Err(e) => format!("Check now failed: {e}\n") }); }
-                for r in x.runs.iter().take(10) { s.push_str(&format!("- run {} · {}{} · {} · item: {} · steps: {}\n  log: {}\n{}", r.id, r.status, if r.dry { " (test)" } else { "" }, crate::ui::agents::ago(r.started), r.item.title, r.steps.join(","), r.log.join(" | ").chars().take(1500).collect::<String>(), r.report.as_ref().map(|t| format!("  report: {}\n", t.chars().take(1500).collect::<String>())).unwrap_or_default())); }
+                for r in x.runs.iter().take(10) { s.push_str(&format!("- run {} · {}{} · {} · item: {} · steps: {}\n  log: {}\n{}", r.id, r.status, if r.dry { " (test)" } else { "" }, crate::ui::agents::ago(r.started), r.item.title, r.steps.iter().enumerate().map(|(k, st)| match r.notes.get(k).filter(|n| !n.is_empty()) { Some(n) => format!("{}:{st} ({})", k + 1, n.chars().take(200).collect::<String>()), None => format!("{}:{st}", k + 1) }).collect::<Vec<_>>().join(", "), r.log.join(" | ").chars().take(1500).collect::<String>(), r.report.as_ref().map(|t| format!("  report: {}\n", t.chars().take(1500).collect::<String>())).unwrap_or_default())); }
                 Ok(s)
             }
             "answer" => {

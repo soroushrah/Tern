@@ -2488,7 +2488,6 @@ fn an_automation_runs_its_steps_and_reports(cx: &mut TestAppContext) {
     cx.update(|cx| ws.update(cx, |w, cx| { w.open_agents(cx); w.agents.page = crate::ui::agents::Page::Automation("au1".into()); }));
     frame(cx, h);
     assert!(drawn("au-toggle") && drawn("au-run") && drawn("au-edit"), "the automation's page");
-    unsafe { std::env::remove_var("TERN_AUTOMATION_FAKE"); }
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -2621,7 +2620,6 @@ fn automations_test_runs_first_checks_and_ask_me(cx: &mut TestAppContext) {
     cx.update(|cx| ws.update(cx, |w, cx| w.auto_answer("au2", &rid, true, cx)));
     let after = cx.read(|cx| ws.read(cx).saved.automations.iter().find(|a| a.id == "au2").unwrap().runs.iter().find(|r| r.id == rid).cloned().unwrap());
     assert_eq!((after.status.clone(), after.log.len()), (before.status.clone(), before.log.len()), "a finished run is not started again");
-    unsafe { std::env::remove_var("TERN_AUTOMATION_FAKE"); }
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -2676,7 +2674,6 @@ fn agents_recover_after_a_quit_and_runs_end_once(cx: &mut TestAppContext) {
     cx.update(|cx| ws.update(cx, |w, cx| { w.auto_save(wa, cx); w.saved.automations_paused = true; w.on_auto(&["watch", "au5"], Ok(json!({"text": "[{\"id\":\"a\",\"title\":\"one\"}]", "cost": 0.0})), cx); w.saved.automations_paused = false; }));
     let a5 = cx.read(|cx| ws.read(cx).saved.automations.iter().find(|a| a.id == "au5").cloned().unwrap());
     assert!(a5.runs.is_empty() && a5.seen.is_empty(), "nothing started, nothing marked seen");
-    unsafe { std::env::remove_var("TERN_AUTOMATION_FAKE"); }
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -2746,7 +2743,6 @@ fn runs_stay_stopped_and_reports_always_land(cx: &mut TestAppContext) {
     let it = p.inbox.iter().find(|i| i.task.as_deref() == Some(fix_id.as_str())).unwrap();
     assert_eq!(it.state, "new", "it waits for the user");
     assert!(it.title.contains("Make it pass") && it.files.iter().any(|f| f.ends_with("/a.txt")), "the same work goes on: {} {:?}", it.title, it.files);
-    unsafe { std::env::remove_var("TERN_AUTOMATION_FAKE"); }
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -2987,4 +2983,63 @@ fn the_tree_and_open_files_follow_changes_made_outside_tern(cx: &mut TestAppCont
     click(cx, h, "tree-reload");
     assert!(shows(cx, &format!("{root}/again.ts")), "the tree's reload button");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 0.5.12: ideas are general and the user's own (kept by Claude or from an automation, shared in the project or not),
+/// and a run shows what each step did, and can run again from a step.
+#[gpui_kit::test]
+fn ideas_are_kept_and_runs_show_each_step(cx: &mut TestAppContext) {
+    let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    unsafe { std::env::set_var("TERN_AUTOMATION_FAKE", "YES"); }
+    let (st, root) = agents_state("ideas");
+    let _ = std::fs::remove_file(crate::core::automation::ideas_file(&root));
+    let (h, ws) = open(cx, st);
+    frame(cx, h);
+    let _ = crate::core::remote::take_ui();
+    let ask = |cx: &mut TestAppContext, tool: &str, args: serde_json::Value| -> Result<String, String> {
+        let mut a = args; a["_cwd"] = json!(root.clone()); a["_sid"] = json!("s-mgr");
+        let t = tool.to_string();
+        let th = std::thread::spawn(move || crate::core::remote::rt().block_on(crate::core::db::mcp::ask_window(&t, &a, 30)));
+        for _ in 0..1500 { cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.pump_remote(window, cx))).unwrap(); cx.executor().advance_clock(std::time::Duration::from_millis(250)); cx.run_until_parked(); if th.is_finished() { break } std::thread::sleep(std::time::Duration::from_millis(10)) }
+        th.join().unwrap()
+    };
+    // Claude keeps ideas for the user: one private, one shared with the team in the project
+    assert!(ask(cx, "tern_automation", json!({"op": "save_idea", "title": "Morning summary", "words": "Every weekday at 9:00, summarize yesterday's commits into the Inbox."})).is_ok());
+    let r = ask(cx, "tern_automation", json!({"op": "save_idea", "title": "Lint on push", "words": "When files under src/ change, run the linter and report problems.", "share": true})).unwrap();
+    assert!(r.contains(".tern/automation-ideas.json"), "{r}");
+    assert!(std::fs::read_to_string(crate::core::automation::ideas_file(&root)).unwrap().contains("Lint on push"));
+    let list = ask(cx, "tern_automation", json!({"op": "ideas"})).unwrap();
+    assert!(list.contains("Morning summary") && list.contains("shared in the project") && list.contains("Flaky test hunt"), "{list}");
+    assert!(ask(cx, "tern_automation", json!({"op": "save_idea", "title": "", "words": "x"})).is_err());
+    // the New automation page shows them; × removes one
+    cx.update(|cx| ws.update(cx, |w, cx| { w.agents.page = crate::ui::agents::Page::New; w.open_agents(cx); }));
+    frame(cx, h); frame(cx, h);
+    let drawn = crate::ui::kit::PROBES.with(|p| p.borrow().keys().cloned().collect::<Vec<_>>());
+    assert!(drawn.iter().any(|k| k == "au-my-1") && drawn.iter().any(|k| k == "au-ideas-me"), "{drawn:?}");
+    click(cx, h, "au-my-x-0");
+    assert!(!cx.read(|cx| ws.read(cx).saved.ideas.iter().any(|i| i.title == "Morning summary")), "removed");
+    assert!(ask(cx, "tern_automation", json!({"op": "delete_idea", "idea": "Lint on push"})).is_ok());
+    assert!(!std::fs::read_to_string(crate::core::automation::ideas_file(&root)).unwrap().contains("Lint on push"));
+    // a run: each step says what it did; "Run again from here" goes on from that step with the same item
+    let a: crate::core::automation::Automation = serde_json::from_value(json!({"id": "au9", "name": "Tell me", "enabled": true, "project": root.clone(), "trigger": {"kind": "manual"},
+        "steps": [{"kind": "notify", "text": "First {{item.title}}"}, {"kind": "notify", "text": "Second {{item.title}}"}]})).unwrap();
+    cx.update(|cx| ws.update(cx, |w, cx| { w.auto_save(a, cx); }));
+    let rid = cx.update(|cx| ws.update(cx, |w, cx| w.auto_start("au9", crate::core::automation::Item { id: "x".into(), title: "Hello".into(), ..Default::default() }, true, cx))).unwrap();
+    for _ in 0..100 { cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.pump_remote(window, cx))).unwrap(); if cx.read(|cx| ws.read(cx).saved.automations.iter().find(|a| a.id == "au9").unwrap().runs[0].status != "running") { break } std::thread::sleep(std::time::Duration::from_millis(20)); }
+    let run = cx.read(|cx| ws.read(cx).saved.automations.iter().find(|a| a.id == "au9").unwrap().runs.iter().find(|r| r.id == rid).cloned().unwrap());
+    assert_eq!(run.status, "done", "{:?}", run.log);
+    assert_eq!(run.notes.len(), 2, "{:?}", run.notes);
+    assert!(run.notes[1].contains("Second Hello"), "{:?}", run.notes);
+    let got = ask(cx, "tern_automation", json!({"op": "get", "id": "au9"})).unwrap();
+    assert!(got.contains("2:done (") && got.contains("Second Hello"), "{got}");
+    // open the second step in the flow and run again from it
+    cx.update(|cx| ws.update(cx, |w, cx| { w.agents.page = crate::ui::agents::Page::Automation("au9".into()); w.agents.sel_run = Some(rid.clone()); w.open_agents(cx); }));
+    frame(cx, h);
+    click(cx, h, "flow-au9-1");
+    click(cx, h, "au-again-1");
+    for _ in 0..100 { cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.pump_remote(window, cx))).unwrap(); if cx.read(|cx| ws.read(cx).saved.automations.iter().find(|a| a.id == "au9").unwrap().runs.len() == 2 && ws.read(cx).saved.automations.iter().find(|a| a.id == "au9").unwrap().runs[0].status != "running") { break } std::thread::sleep(std::time::Duration::from_millis(20)); }
+    let again = cx.read(|cx| ws.read(cx).saved.automations.iter().find(|a| a.id == "au9").unwrap().runs[0].clone());
+    assert!(again.id != rid && again.status == "done" && again.dry && again.item.title == "Hello", "{again:?}");
+    assert!(again.notes[0] == run.notes[0] && again.notes[1].contains("Second Hello") && again.log[0].contains("Again from step 2"), "{:?} {:?}", again.notes, again.log);
+    assert!(ask(cx, "tern_automation", json!({"op": "run_from", "id": "au9", "step": 9})).is_err(), "no step 9");
 }
