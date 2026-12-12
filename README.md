@@ -11,7 +11,7 @@ web-view version below used 500 MB to 2 GB.
 - **Release:** create a `v*` tag; GitHub builds and publishes it. See [RELEASING.md](RELEASING.md).
 - **Claude Code commands:** which `/` commands Tern shows in its own screens: [COMMANDS.md](COMMANDS.md).
 
-Tern is free and open source under the [MIT license](LICENSE). Bug reports, ideas and pull requests are welcome:
+Tern is free to use, and its source is open to read, change and contribute to under the [Functional Source License 1.1](LICENSE) (FSL-1.1-ALv2): use it for anything, at home or at work, except to sell a competing product or service built from it. Each version becomes Apache 2.0 two years after its release. The name and logo are not covered: see [TRADEMARK.md](TRADEMARK.md). Bug reports, ideas and pull requests are welcome:
 see [CONTRIBUTING.md](CONTRIBUTING.md), and the [good first issues](https://github.com/soroushrah/Tern/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22).
 
 The rest of this file describes the earlier web-view app (Tauri + React + CodeMirror) in `src/` and `src-tauri/`.
