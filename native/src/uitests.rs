@@ -1903,6 +1903,38 @@ fn review_064_the_settings_of_a_server_project_are_read(cx: &mut TestAppContext)
     assert!(got.1.is_none() && got.0["model"] == "opus", "after 3 s the screen has {:?} (error {:?}); asked directly: {direct:?}", got.0, got.1);
 }
 
+/// Re-check of 0.6.4 (R6, still open). A change made in `/config`, `/permissions` or `/hooks` of a server project is
+/// the window's copy of the file plus the change, written whole, with nothing to say what the copy was made from.
+/// The copy is read again only while a screen draws, and at most every 5 s. What changed on the machine since
+/// (Claude Code adding an "always allow" rule, another device, an editor) is written over.
+#[gpui_kit::test]
+#[ignore = "re-check 0.6.4: R6 a settings change from a device writes its copy of the file over what changed on the machine since it was read"]
+fn recheck_064_a_settings_change_keeps_what_changed_on_the_machine_meanwhile(cx: &mut TestAppContext) {
+    let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (home, h, ws, root, shop, bin) = rv64_machine_with_a_tab(cx, "rc64-set", "");
+    let path = crate::ui::chat::admin::settings_path("project", &root);
+    // the screen is open and has read the file
+    let mut got = crate::ui::chat::admin::read_settings(&path);
+    for _ in 0..100 { if got.1.is_none() { break } wait_for(cx, h, "", |_| true); std::thread::sleep(std::time::Duration::from_millis(30)); got = crate::ui::chat::admin::read_settings(&path); }
+    assert!(got.1.is_none() && got.0["model"] == "opus", "read: {got:?}");
+    // on the machine, a rule is added (the user answered "always allow" to Claude on another device)
+    let file = shop.join(".claude/settings.json");
+    std::fs::write(&file, "{\n  \"model\": \"opus\",\n  \"permissions\": { \"allow\": [\"Bash(npm test)\", \"Bash(cargo build)\"] }\n}\n").unwrap();
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    // the user switches "Always think" on: what `update_settings` does
+    let (mut v, err, _) = crate::ui::chat::admin::read_settings(&path);
+    v["alwaysThinkingEnabled"] = json!(true);
+    let wrote = crate::ui::chat::admin::write_settings(&path, &v);
+    let mut on_disk = String::new();
+    for _ in 0..100 { on_disk = std::fs::read_to_string(&file).unwrap_or_default(); if on_disk.contains("alwaysThinkingEnabled") { break } wait_for(cx, h, "", |_| true); std::thread::sleep(std::time::Duration::from_millis(30)); }
+    let _ = ws;
+    crate::core::remote::drop_link(&home.id); let _ = crate::core::remote::take_ui();
+    let _ = (std::fs::remove_dir_all(&bin), std::fs::remove_dir_all(&home.dir));
+    println!("OBS read error {err:?}; write {wrote:?}; the machine's file now: {on_disk}");
+    assert!(on_disk.contains("alwaysThinkingEnabled"), "the change was written: {on_disk}");
+    assert!(on_disk.contains("cargo build"), "the rule added on the machine 2 s before the change is gone: {on_disk}");
+}
+
 /// Recheck (B4). "A placeholder is never told to the machine" holds for this window's own new sessions, but not for
 /// one it gets from the machine's list before it has a name there: it is added as "Session", marked as named, with
 /// an empty name remembered for the machine, so the same reading tells the machine "Session" as its name. The device

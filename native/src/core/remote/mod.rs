@@ -2804,6 +2804,142 @@ done
         let _ = std::fs::remove_dir_all(bin.parent().unwrap());
     }
 
+    // ---------------------------------------------------------------- re-check of 0.6.4 (the fixes of 75fa87f)
+    /// N1. Since the fixes, the machine takes its two locks in both orders. `forget_ended`, the "srv_tabs" request and
+    /// the count at the start of `srv_run` hold the sessions and then take the tabs; the end of `srv_run` (dropping the
+    /// oldest finished tab once there are more than 30) holds the tabs and then takes the sessions. A device's look at
+    /// the machine (every 30 s for each window and project, and at every terminal a device opens) at the moment the
+    /// machine opens a tab past the 30th stops both for good, and with them every session of the machine: the
+    /// sessions' lock is the one every line of Claude's output needs.
+    #[test]
+    #[ignore = "re-check 0.6.4: N1 the machine's two locks are taken in both orders since the fixes (a look at its tabs while it opens a tab past the 30th can stop the whole machine)"]
+    fn recheck_064_looking_at_the_tabs_while_the_machine_opens_one_never_stops_the_machine() {
+        let _one = RV64_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
+        std::thread::spawn(move || {
+            super::rt().block_on(async {
+                let (p, _proj, root) = rv64("rc64-lock").await;
+                // 31 finished tabs: from here on every new tab drops the oldest one
+                let mut first = vec![];
+                for _ in 0..31 { first.push(tokio::spawn(async { rv64_ask("tern_run", serde_json::json!({"command": "true", "wait_seconds": 0})).await })); }
+                for f in first { let _ = f.await; }
+                let b = link(&p, None, Default::default());
+                until(&b, |s| s.online()).await;
+                let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let looks = Arc::new(std::sync::atomic::AtomicU64::new(0));
+                let mut lookers = vec![];
+                for _ in 0..8 { let (b, root, stop, looks) = (b.clone(), root.clone(), stop.clone(), looks.clone()); lookers.push(tokio::spawn(async move { while !stop.load(std::sync::atomic::Ordering::Relaxed) { let _ = b.call(Op::Call { f: "srv_tabs".into(), args: serde_json::json!({"root": root}) }).await; looks.fetch_add(1, std::sync::atomic::Ordering::Relaxed); } })); }
+                let mut runs = 0;
+                for _ in 0..30 {
+                    let mut batch = vec![];
+                    for _ in 0..8 { batch.push(tokio::spawn(async { rv64_ask("tern_run", serde_json::json!({"command": "true", "wait_seconds": 0})).await })); }
+                    for f in batch { let _ = f.await; runs += 1; }
+                }
+                stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                for l in lookers { let _ = l.await; }
+                let last = b.call(Op::Call { f: "srv_tabs".into(), args: serde_json::json!({"root": root}) }).await.map(|v| v.as_array().map(|a| a.len()).unwrap_or(0));
+                b.close(); rv64_end(&p, "rc64-lock");
+                let _ = tx.send(format!("{runs} tabs opened past the 30th during {} looks; the last look: {last:?}", looks.load(std::sync::atomic::Ordering::Relaxed)));
+            });
+        });
+        match rx.recv_timeout(Duration::from_secs(240)) {
+            Ok(m) => println!("OBS {m}"),
+            Err(_) => panic!("the machine stopped answering: a look at its tabs and a new tab wait for each other's lock (srv_run holds the tabs and wants the sessions; forget_ended / srv_tabs hold the sessions and want the tabs)"),
+        }
+    }
+
+    /// N2. The fix for G2 lets the machine do a tool call itself when the window it asked goes away. A window that got
+    /// `tern_run` has started the command by then, in a terminal tab of its own on the machine, and that tab goes on
+    /// when the lid closes ("its sessions keep running"). The machine then starts the same command a second time, in a
+    /// tab of its own, beside the first: two builds in one folder, a dev server that finds its port taken, a deploy
+    /// or a migration run twice.
+    #[test]
+    #[ignore = "re-check 0.6.4: N2 a command a window had already started is started again by the machine when that window leaves (the fix for G2)"]
+    fn recheck_064_a_command_the_window_already_started_is_not_run_again_when_it_leaves() {
+        let _one = RV64_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        super::rt().block_on(async {
+            let (p, proj, root) = rv64("rc64-twice").await;
+            let evs: RvEvs = Default::default();
+            let a = link(&p, None, evs.clone());
+            until(&a, |s| s.online()).await;
+            a.start("nw", vec![], root.clone(), String::new()).await.unwrap();
+            let cmd = "echo run >> runs.txt; sleep 4; echo built";
+            let ask = tokio::spawn(async move { super::host::ask_guest("nw", "tern_run", &serde_json::json!({"command": cmd, "wait_seconds": 30}), 60).await });
+            // the window gets the question and does what a Tern window does with tern_run: a terminal tab of its own
+            let mut got = false;
+            for _ in 0..100 { if rv_lines(&evs).iter().any(|l| l.starts_with("{\"type\":\"tern_ask\"") && l.contains("tern_run")) { got = true; break } tokio::time::sleep(Duration::from_millis(30)).await; }
+            assert!(got, "the window was asked");
+            a.open_pty("pty:rc64w", root.clone(), Some(cmd.into()), 24, 80, None).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            // the lid closes while the command runs
+            a.close(); drop(a);
+            let r = ask.await.unwrap();
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            let runs = std::fs::read_to_string(proj.join("runs.txt")).unwrap_or_default().lines().count();
+            let (kept, _) = super::host::review_064_kit::tabs(&p.host);
+            rv64_end(&p, "rc64-twice");
+            println!("OBS the command ran {runs} time(s); the machine opened {kept} tab(s) of its own; Claude got: {r:?}");
+            assert_eq!(runs, 1, "the command the window had started ran {runs} times (Claude got {r:?})");
+        });
+    }
+
+    /// N3 (R5). The check of `tern_files` with no window takes ".." out of the path as text, then asks the disk where
+    /// that shortened path is; the file operation gets the path as Claude wrote it. `link/../x`, with `link` a link in
+    /// the project that leads out of it, is "x in the project" for the check and a file beside the link's target for
+    /// the disk.
+    #[test]
+    #[ignore = "re-check 0.6.4: N3 (R5) tern_files with no window: a link followed by .. still leads out of the project"]
+    fn recheck_064_a_link_followed_by_dotdot_does_not_lead_out_of_the_project() {
+        let _one = RV64_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        super::rt().block_on(async {
+            let (p, proj, _root) = rv64("rc64-link").await;
+            let out = tmp("rc64-outside"); std::fs::create_dir_all(out.join("sub")).unwrap();
+            std::fs::write(out.join("victim.txt"), "keep").unwrap();
+            std::fs::write(proj.join("mine.txt"), "mine").unwrap();
+            std::os::unix::fs::symlink(out.join("sub"), proj.join("link")).unwrap();
+            let moved = rv64_ask("tern_files", serde_json::json!({"op": "rename", "paths": ["mine.txt"], "to": "link/../moved-out.txt"})).await;
+            let took = rv64_ask("tern_files", serde_json::json!({"op": "rename", "paths": ["link/../victim.txt"], "to": "taken.txt"})).await;
+            // (the Trash only on Linux: on a Mac a failing run would leave the file in the user's own Trash)
+            let trashed = if cfg!(target_os = "linux") { std::fs::write(out.join("victim2.txt"), "keep").unwrap(); Some(rv64_ask("tern_files", serde_json::json!({"op": "trash", "paths": ["link/../victim2.txt"]})).await) } else { None };
+            let plain = rv64_ask("tern_files", serde_json::json!({"op": "rename", "paths": ["link/x.txt"], "to": "y.txt"})).await;
+            let (went_out, came_in, gone2) = (out.join("moved-out.txt").exists(), !out.join("victim.txt").exists(), cfg!(target_os = "linux") && !out.join("victim2.txt").exists());
+            let _ = std::fs::remove_dir_all(&out); rv64_end(&p, "rc64-link");
+            println!("OBS rename mine.txt → link/../moved-out.txt: {moved:?} (now outside: {went_out}); rename link/../victim.txt → taken.txt: {took:?} (taken from outside: {came_in}); trash link/../victim2.txt: {trashed:?} (gone from outside: {gone2}); through the link directly: {plain:?}");
+            assert!(plain.is_err(), "a path through the link is refused: {plain:?}");
+            assert!(!went_out && !came_in && !gone2, "link/../ leads out of the project: a file moved out {went_out}, a file outside taken {came_in}, a file outside trashed {gone2}");
+        });
+    }
+
+    /// N4 (B5). A tab's command that leaves something running behind it (`npm run dev > dev.log 2>&1 &`): the shell
+    /// ends, and on Linux what it left keeps the terminal open, so the tab stays "running" (the tab ends when the
+    /// terminal closes, not when its shell does). Stop cannot end it: the terminal has no job in front any more, and
+    /// what was left is in a group of its own. The tab counts as running for the limit of 30 and for updates.
+    /// On a Mac (zsh) the tab ends as "finished" and this test passes.
+    #[test]
+    #[ignore = "re-check 0.6.4: N4 (B5) a tab whose command left a program running behind it stays \"running\" and cannot be stopped"]
+    fn recheck_064_a_tab_whose_command_went_to_the_background_can_be_stopped() {
+        let _one = RV64_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        super::rt().block_on(async {
+            let (p, _proj, _root) = rv64("rc64-bg").await;
+            let alive = |pat: &str| std::process::Command::new("pgrep").args(["-f", pat]).output().map(|o| !String::from_utf8_lossy(&o.stdout).trim().is_empty()).unwrap_or(false);
+            let r = rv64_ask("tern_run", serde_json::json!({"command": "sleep 4329 > /dev/null 2>&1 & echo started", "wait_seconds": 2})).await.unwrap();
+            let tid = rv64_tid(&r);
+            let (was, state0) = (alive("sleep 4329"), r.lines().next().unwrap_or("").to_string());
+            let t0 = std::time::Instant::now();
+            let stop = rv64_ask("tern_run", serde_json::json!({"stop": tid})).await;
+            let took = t0.elapsed();
+            tokio::time::sleep(Duration::from_secs(4)).await;
+            let state = rv64_ask("tern_terminal", serde_json::json!({"tab": tid})).await.unwrap_or_default().lines().next().unwrap_or("").to_string();
+            let left = alive("sleep 4329");
+            let (_, running) = super::host::review_064_kit::tabs(&p.host);
+            let _ = std::process::Command::new("pkill").args(["-f", "sleep 4329"]).status();
+            rv64_end(&p, "rc64-bg");
+            println!("OBS after the command: {state0:?}, its sleep alive: {was}; stop after {took:?}: {stop:?}; then {state:?}, sleep alive: {left}, tabs counted as running: {running}");
+            // (what the command left behind may live on, as in any terminal: zsh on a Mac ends the tab and leaves it)
+            assert!(!state.contains("running"), "the shell ended, and after the stop ({stop:?}) the tab still says {state:?} (what it left behind is alive: {left})");
+        });
+    }
+
     /// Review 0.6.4, live, the machine's side for the second half of the live run. The release's `tern-server run`
     /// never opens the socket Claude's tools talk to (B1: `db::mcp::listen()` is called by the window only), so nothing
     /// of "work with no window" can be reached through Claude Code there. This is the same host as a server's
@@ -2971,6 +3107,19 @@ done
                     tokio::time::sleep(Duration::from_millis(500)).await;
                     println!("OBS after closing them: tabs {:?}; processes {:?}", tabs(&b).await, b.call(Op::Call { f: "shell".into(), args: serde_json::json!({ "cwd": home, "cmd": "ps -eo pid,pgid,args | grep -E 'sleep 7777|read x' | grep -v grep; echo ps-done" }) }).await);
                     b.close();
+                }
+                // re-check: the user closes tabs of the machine while their commands run (after "long")
+                "close" => {
+                    let t = tabs(&a).await.unwrap_or_default();
+                    let running: Vec<String> = t.as_array().cloned().unwrap_or_default().iter().filter(|t| t["state"] == "running").filter_map(|t| t["tid"].as_str().map(String::from)).collect();
+                    println!("OBS before: running tabs {running:?}; processes {:?}", sh("ps -eo pid,pgid,sid,args | grep -E 'sleep 7777|read x|bash -l -i' | grep -v grep; echo ps-done").await);
+                    for tid in &running { println!("OBS srv_tab_close {tid}: {:?}", a.call(Op::Call { f: "srv_tab_close".into(), args: serde_json::json!({"tid": tid}) }).await); }
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    println!("OBS 0.5 s after closing them: tabs {:?}; processes {:?}", tabs(&a).await, sh("ps -eo pid,pgid,sid,args | grep -E 'sleep 7777|read x|bash -l -i' | grep -v grep; echo ps-done").await);
+                    tokio::time::sleep(Duration::from_secs(4)).await;
+                    let left = sh("ps -eo pid,pgid,sid,args | grep -E 'sleep 7777|read x|bash -l -i' | grep -v grep; echo ps-done").await;
+                    println!("OBS 4.5 s after: processes {left:?}");
+                    assert!(!running.is_empty() && left == Ok(serde_json::json!("ps-done\n")), "closing running tabs {running:?} left: {left:?}");
                 }
                 // the lid closes the way a lid does: the laptop sleeps without a word (pause this container from outside
                 // when it prints READY); Claude then calls a tool every 5 s for 2 minutes
