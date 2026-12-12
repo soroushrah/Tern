@@ -478,6 +478,8 @@ async fn handle(inner: &Arc<Inner>, guest: &str, no: u64, tx: &mpsc::UnboundedSe
         Op::Call { f, args } if f == "my_key" => {
             let k = args["key"].as_str().unwrap_or("").trim().to_string();
             if k.is_empty() { inner.keys.lock().unwrap().remove(guest); } else { inner.keys.lock().unwrap().insert(guest.to_string(), k); }
+            // tasks that waited for this person's key start now
+            let i2 = inner.clone(); std::thread::spawn(move || super::serverteam::reconcile_waiting(&i2));
             json!(true)
         }
         // who used how much, this month and before (an estimate from Claude Code: the Console has the real figures)
@@ -487,7 +489,7 @@ async fn handle(inner: &Arc<Inner>, guest: &str, no: u64, tx: &mpsc::UnboundedSe
         Op::Call { f, args } if f == "team_send" => {
             let (i2, a2) = (inner.clone(), args.clone());
             let dev = guest.to_string();
-            let t = blocking(move || super::serverteam::send_by(&i2, a2["root"].as_str().unwrap_or(""), a2["from"].as_str().unwrap_or(""), a2["to"].as_str().unwrap_or(""), a2["title"].as_str().unwrap_or(""), a2["brief"].as_str().unwrap_or(""), if a2["from"].as_str().unwrap_or("").is_empty() { Some(dev.as_str()) } else { None })).await?;
+            let t = blocking(move || super::serverteam::send_dev(&i2, a2["root"].as_str().unwrap_or(""), a2["from"].as_str().unwrap_or(""), a2["to"].as_str().unwrap_or(""), a2["title"].as_str().unwrap_or(""), a2["brief"].as_str().unwrap_or(""), &dev, a2["run"].as_str().map(String::from))).await?;
             json!(t)
         }
         Op::Call { f, args } if f == "team_new_session" => {
@@ -496,7 +498,8 @@ async fn handle(inner: &Arc<Inner>, guest: &str, no: u64, tx: &mpsc::UnboundedSe
         }
         Op::Call { f, args } if f == "inbox_act" => {
             let (i2, a2) = (inner.clone(), args.clone());
-            json!(blocking(move || super::serverteam::inbox_act(&i2, a2["root"].as_str().unwrap_or(""), a2["id"].as_str().unwrap_or(""), a2["op"].as_str().unwrap_or(""), a2["comment"].as_str().unwrap_or(""))).await?)
+            let dev = guest.to_string();
+            json!(blocking(move || super::serverteam::inbox_act_by(&i2, a2["root"].as_str().unwrap_or(""), a2["id"].as_str().unwrap_or(""), a2["op"].as_str().unwrap_or(""), a2["comment"].as_str().unwrap_or(""), Some(&dev))).await?)
         }
         Op::Call { f, args } if f == "team_cancel" => {
             let (i2, a2) = (inner.clone(), args.clone());
@@ -513,6 +516,8 @@ async fn handle(inner: &Arc<Inner>, guest: &str, no: u64, tx: &mpsc::UnboundedSe
         Op::Call { f, args } if f == "sess_forget" => {
             let sid = args["sid"].as_str().unwrap_or("").to_string();
             if sid.contains('/') { return Err("not a session".into()) }
+            // closed: its tasks are cancelled (whoever asked hears it), before it leaves the list
+            if let Some(root) = super::serverteam::root_of(inner, &sid) { let (i, r, s2) = (inner.clone(), root, sid.clone()); blocking(move || Ok(super::serverteam::cancel(&i, &r, &s2, None, "Its session was closed"))).await?; }
             reg_edit(inner, |v| v.retain(|e| e.sid != sid));
             // closed: its Claude ends too (every device showing it hears it)
             if let Some(mut s) = inner.sess.lock().unwrap().remove(&sid) { s.stdin.take(); if !s.done { let seq = s.next + 1; fan_out(&mut s, &sid, seq, &SessEv::Exited(-1), None); unsafe { libc::kill(s.pid as i32, libc::SIGTERM); } } }
@@ -575,6 +580,8 @@ async fn handle(inner: &Arc<Inner>, guest: &str, no: u64, tx: &mpsc::UnboundedSe
                 // (not to the device that asked: it knows, and may be starting it again already)
                 if !s.done { let seq = s.next + 1; fan_out(&mut s, &sid, seq, &SessEv::Exited(-1), Some(no)); }
                 if !s.done { if s.pty.is_some() { end_terminal(&mut s); } else { unsafe { libc::kill(s.pid as i32, libc::SIGTERM); } } } }
+            // a Claude a device ended (Stop, a restart, a rewind): its task ends as stopped
+            if key == sid { let (i, s2) = (inner.clone(), sid.clone()); std::thread::spawn(move || super::serverteam::session_stopped(&i, &s2)); }
             json!(true)
         }
         Op::Attach { sid, after, epoch } => {
@@ -718,6 +725,10 @@ pub(crate) fn uses_owner_login(inner: &Inner, sid: &str) -> bool {
     matches!(cred_for(inner, &e.by_id), Ok(Cred::Login))
 }
 pub(crate) fn is_owner(inner: &Inner, device: &str) -> bool { let c = inner.cfg.lock().unwrap(); !c.server || c.is_owner(device) }
+/// A session the owner's side started (an owner's device, or the machine itself).
+pub(crate) fn session_of_owner(inner: &Inner, sid: &str) -> bool { reg_load(&inner.dir).into_iter().find(|e| e.sid == sid).is_none_or(|e| e.by_id.is_empty() || is_owner(inner, &e.by_id)) }
+/// Whether the machine can start this session's Claude now (a member's key arrives when their device connects).
+pub(crate) fn can_start(inner: &Inner, sid: &str) -> Result<(), String> { let by = reg_load(&inner.dir).into_iter().find(|e| e.sid == sid).map(|e| e.by_id).unwrap_or_default(); cred_for(inner, &by).map(|_| ()) }
 /// Interrupt a session's turn (as Esc does).
 pub(crate) fn interrupt(inner: &Inner, sid: &str) {
     let line = serde_json::json!({"type": "control_request", "request_id": format!("tern-int-{}", now_ms()), "request": {"subtype": "interrupt"}}).to_string();
@@ -730,7 +741,9 @@ pub(crate) fn answer_waiting(inner: &Inner, sid: &str, allow: bool, answers: &se
     use crate::core::claude::{Msg as M, PermState, AskState, PlanState};
     let mut m = inner.sess.lock().unwrap();
     let s = m.get_mut(sid).filter(|s| !s.done).ok_or("That session is not running")?;
-    let card = s.convo.as_ref().and_then(|c| c.msgs.iter().rev().find(|x| matches!(x, M::Perm { state: PermState::Pending, .. } | M::Ask { state: AskState::Pending, .. } | M::Plan { state: PlanState::Pending, .. })).cloned()).ok_or("Nothing is waiting in that session")?;
+    // only a question that still waits (one a device or an Auto rule answered is not answered again)
+    let open: Vec<String> = s.waiting.iter().map(|w| w.0.clone()).collect();
+    let card = s.convo.as_ref().and_then(|c| c.msgs.iter().rev().find(|x| match x { M::Perm { id, state: PermState::Pending, .. } | M::Ask { id, state: AskState::Pending, .. } | M::Plan { id, state: PlanState::Pending, .. } => open.contains(id), _ => false }).cloned()).ok_or("Nothing is waiting in that session")?;
     let (rid, resp, what) = match &card {
         M::Perm { id, input, .. } => (id.clone(), if allow { serde_json::json!({"behavior": "allow", "updatedInput": input}) } else { serde_json::json!({"behavior": "deny", "message": feedback.unwrap_or("Denied")}) }, if allow { "Allowed" } else { "Denied" }),
         M::Plan { id, plan, .. } => (id.clone(), if allow { serde_json::json!({"behavior": "allow", "updatedInput": {"plan": plan}}) } else { serde_json::json!({"behavior": "deny", "message": feedback.unwrap_or("Keep planning.")}) }, if allow { "Approved the plan" } else { "Sent the plan back" }),
@@ -777,7 +790,9 @@ pub(crate) fn start_session(inner: &Arc<Inner>, sid: &str) -> Result<(), String>
     args.extend(crate::core::db::mcp::session_args(&own_exe(), false, sid));
     let (tx, _) = mpsc::unbounded_channel::<Msg>();
     let cred = cred_for(inner, &e.by_id)?;
+    let account = match &cred { Cred::Key(_, who) => who.clone(), Cred::Login => "the server's login".to_string() };
     spawn_claude(inner, sid, sid, &args, &e.cwd, &e.model, 0, &tx, e.rev, &cred)?;
+    reg_touch(inner, sid, |x| x.account = account);
     if let Some(s) = inner.sess.lock().unwrap().get_mut(sid) { s.sinks.clear(); }
     Ok(())
 }
@@ -800,6 +815,15 @@ pub(crate) fn sess_state(inner: &Inner, sid: &str) -> (bool, bool, bool) { inner
 /// The answer of its last turn, and the files that turn changed.
 pub(crate) fn last_turn(inner: &Inner, sid: &str) -> (String, Vec<String>) { inner.sess.lock().unwrap().get(sid).map(|s| (s.convo.as_ref().map(|c| crate::core::team::last_answer(&c.msgs)).unwrap_or_default(), s.touched.clone())).unwrap_or_default() }
 pub(crate) fn dir_of(inner: &Inner) -> &std::path::Path { &inner.dir }
+/// The shell commands its last turn ran (Claude's Bash calls after the last message it was sent).
+pub(crate) fn turn_commands(inner: &Inner, sid: &str) -> Vec<String> {
+    use crate::core::claude::Msg as M;
+    let m = inner.sess.lock().unwrap();
+    let Some(c) = m.get(sid).and_then(|s| s.convo.as_ref()) else { return vec![] };
+    let start = c.msgs.iter().rposition(|x| matches!(x, M::User { .. })).map(|i| i + 1).unwrap_or(0);
+    fn walk(v: &[M], out: &mut Vec<String>) { for x in v { if let M::Tool(t) = x { if t.name == "Bash" { if let Some(cmd) = t.input.as_ref().and_then(|i| i["command"].as_str()) { out.push(cmd.to_string()); } } walk(&t.kids, out); } } }
+    let mut out = vec![]; walk(&c.msgs[start..], &mut out); out
+}
 pub(crate) fn notify_ui(inner: &Inner, title: &str, text: &str) { (inner.ui)(HostEv::Notice { title: title.into(), text: text.into() }); }
 
 // ---------------------------------------------------------------- work with no window (0.6.4)

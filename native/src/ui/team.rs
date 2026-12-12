@@ -113,6 +113,8 @@ impl Workspace {
         match crate::core::remote::link(id) { Ok(l) => !l.state().online() || l.has("server_team"), Err(_) => true }
     }
     pub fn team_send(&mut self, pid: &str, from: Option<&str>, to: &str, title: &str, brief: &str, run: Option<String>, cx: &mut Context<Self>) -> Result<TeamTask, String> {
+        // not connected yet to the machine that may run this project's team: not sent here (it would be lost)
+        if self.server_team(pid).is_none() && self.team_elsewhere(pid) { return Err("Not connected to the other machine yet: try again in a moment".into()) }
         // the machine runs this project's team: the task is handed there (the mirror shows it at once)
         if let Some(root) = self.server_team(pid) {
             let v = crate::core::remote::call(&root, "team_send", serde_json::json!({ "root": root, "from": from.unwrap_or(""), "to": to, "title": title, "brief": brief, "run": run }))?;
@@ -280,6 +282,8 @@ impl Workspace {
     }
     pub fn team_cancel(&mut self, sid: &str, task: Option<&str>, why: &str, cx: &mut Context<Self>) { self.team_cancel_by(sid, task, why, None, cx) }
     pub fn team_cancel_by(&mut self, sid: &str, task: Option<&str>, why: &str, by: Option<&str>, cx: &mut Context<Self>) {
+        // the machine runs this project's team: it cancels there (closing the session tells it)
+        if self.proj_of(sid).is_some_and(|p| self.team_elsewhere(&p.id.clone())) { return }
         let mut ended: Vec<TeamTask> = vec![];
         for p in self.saved.projects.iter_mut() { for t in p.team.iter_mut().filter(|t| t.to == sid && (t.status == "sent" || t.status == "working") && task.is_none_or(|x| x == t.id)) { ended.push(t.clone()); t.status = "cancelled".into(); t.done_at = Some(team::now()); t.report = Some(why.to_string()); } }
         let title = self.sess(sid).map(|s| s.title.clone()).unwrap_or("a session".into());

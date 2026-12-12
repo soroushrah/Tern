@@ -4511,7 +4511,6 @@ fn review_065_an_automations_inbox_item_stays_in_a_server_project(cx: &mut TestA
 /// the run, and the mirror replaces the window's list with the machine's: the run's id is gone at the first read, so
 /// auto_report is never called and "Wait for the report" has nothing to find.
 #[gpui_kit::test]
-#[ignore = "recheck 0.6.5: N7 a task an automation handed to a server project loses its run at the first read: the run never gets the report"]
 fn recheck_065_an_automations_task_keeps_its_run_on_a_server_project(cx: &mut TestAppContext) {
     let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let (home, h, ws, root, _root_h, phone, _evs, bin, _pump) = rv65_team_window(cx, "rc65-run");
@@ -4537,7 +4536,6 @@ fn recheck_065_an_automations_task_keeps_its_run_on_a_server_project(cx: &mut Te
 /// "cancelled" report into the manager's session itself, and ends the worker's Claude on the machine. On the machine
 /// the task is never cancelled: it stays waiting (or working) for a session that is gone.
 #[gpui_kit::test]
-#[ignore = "recheck 0.6.5: N9 closing a worker's tab cancels its tasks in the window's copy only; the machine keeps them for a session that is gone"]
 fn recheck_065_closing_a_workers_tab_cancels_its_tasks_on_the_machine(cx: &mut TestAppContext) {
     use crate::core::team::TeamTask;
     let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -4557,7 +4555,8 @@ fn recheck_065_closing_a_workers_tab_cancels_its_tasks_on_the_machine(cx: &mut T
     let mirrored = cx.read(|cx| ws.read(cx).project_by_id(&pid).unwrap().team.iter().find(|t| t.id == "t-q").map(|t| t.status.clone()).unwrap_or_default());
     cx.update(|cx| ws.update(cx, |w, cx| w.close_session("tw", cx)));
     let here = cx.read(|cx| ws.read(cx).project_by_id(&pid).unwrap().team.iter().find(|t| t.id == "t-q").map(|t| t.status.clone()).unwrap_or_default());
-    let told = |e: &Rv65Evs| e.lock().unwrap().iter().any(|(s, x)| s == "tm" && matches!(x, crate::core::remote::proto::SessEv::Line(l) if l.contains("cancelled") && l.contains("Queued")));
+    // (the machine's own cancel report is right; one the laptop wrote is not: told apart by who wrote it)
+    let told = |e: &Rv65Evs| e.lock().unwrap().iter().any(|(s, x)| s == "tm" && matches!(x, crate::core::remote::proto::SessEv::Line(l) if l.contains("cancelled") && l.contains("Queued") && !l.contains("\"by\":\"this machine\"")));
     for _ in 0..30 { wait_live(cx, h, "", |_| true); if told(&evs) { break } std::thread::sleep(std::time::Duration::from_millis(100)); }
     let by_laptop = told(&evs);
     let there = crate::core::remote::serverteam::load(&home.host.inner, &root_h).tasks.iter().find(|t| t.id == "t-q").map(|t| t.status.clone()).unwrap_or_default();

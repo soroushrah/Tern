@@ -3877,7 +3877,8 @@ done
             o.close();
             let _ = (std::fs::remove_dir_all(&p.hdir), std::fs::remove_dir_all(&p.gdir), std::fs::remove_dir_all(&odir), std::fs::remove_dir_all(bin.parent().unwrap()));
             println!("OBS the task: {} ({}); Inbox items {}, notices {}; the asking session was told: {told:?}", d["status"], d["report"], st["inbox"].as_array().map(|v| v.len()).unwrap_or(0), st["notices"].as_array().map(|v| v.len()).unwrap_or(0));
-            assert_eq!(d["status"], "failed", "{d}");
+            // (since the re-check, N2: it waits for her key instead of failing; whoever opens the project is told why)
+            assert_eq!(d["status"], "sent", "{d}");
             assert!(!told.is_empty() || st["inbox"].as_array().is_some_and(|v| !v.is_empty()) || st["notices"].as_array().is_some_and(|v| !v.is_empty()), "the task failed to start and nobody was told (no report, no Inbox item, no notice)");
         });
     }
@@ -3949,7 +3950,6 @@ done
     /// of model or mode, closing the tab: Op::Stop). The machine takes the session out of its list first, so the exit
     /// is never seen: the task stays "working" and the session gets no other until the server restarts.
     #[test]
-    #[ignore = "recheck 0.6.5: N1 a session a device ends (Op::Stop) keeps its task 'working' for good"]
     fn recheck_065_a_session_a_device_ends_does_not_keep_its_task() {
         let _one = RV64_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         super::rt().block_on(async {
@@ -3972,7 +3972,6 @@ done
     /// connects). reconcile hands out every waiting task at once: a member's tasks cannot start and all fail, before
     /// her device had a chance to send the key again.
     #[test]
-    #[ignore = "recheck 0.6.5: N2 after a restart a member's waiting tasks all fail (her key is not there yet)"]
     fn recheck_065_after_a_restart_a_members_waiting_tasks_wait_for_her_key() {
         let _one = RV64_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         super::rt().block_on(async {
@@ -4016,7 +4015,6 @@ done
     /// was started before still runs on the login, and the manager is refused: "only the owner's sessions may hand it
     /// work".
     #[test]
-    #[ignore = "recheck 0.6.5: N3 the owner's session on a key cannot hand work to the owner's session on the server's login"]
     fn recheck_065_the_owners_sessions_hand_each_other_work_whatever_account_each_runs_on() {
         let _one = RV64_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         super::rt().block_on(async {
@@ -4042,7 +4040,6 @@ done
     /// inbox_act send_back) has no such check, and team_send believes the `from` a device gives: a member's comment
     /// becomes a task of the owner's session, done on the owner's account.
     #[test]
-    #[ignore = "recheck 0.6.5: N4 a member's Send back (and a team_send that names an owner's session as sender) is work on the owner's login"]
     fn recheck_065_a_member_does_not_send_work_back_into_a_session_on_the_owners_login() {
         let _one = RV64_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         super::rt().block_on(async {
@@ -4086,7 +4083,6 @@ done
     /// yet), so whatever anybody changed in the folder during the task counts as that task's files: the Inbox item
     /// lists another worker's files, and "Approve and commit" would commit them under this task's title.
     #[test]
-    #[ignore = "recheck 0.6.5: N5 a task's files (from git) include what another worker changed in the shared folder meanwhile"]
     fn recheck_065_a_tasks_files_are_its_own_not_another_workers() {
         let _one = RV64_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         super::rt().block_on(async {
@@ -4117,7 +4113,6 @@ done
     /// card a device answered (or an Auto rule) stays pending there until the turn ends, so with nothing waiting
     /// tern_answer answers it a second time and says "Allowed".
     #[test]
-    #[ignore = "recheck 0.6.5: N6 tern_answer answers a question a device already answered, and says Allowed"]
     fn recheck_065_tern_answer_says_nothing_waits_after_a_device_answered() {
         let _one = RV64_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         super::rt().block_on(async {
@@ -4167,7 +4162,6 @@ done
     /// waiting tern_send is answered at once with the first report: "done", no word that the checks failed or that the
     /// work went back. (The fix round's report comes later as a message.) The tool says "fix rounds first, when on".
     #[test]
-    #[ignore = "recheck 0.6.5: N8 a waiting tern_send is answered 'done' with no word of the checks when they fail and a fix round starts"]
     fn recheck_065_a_waiting_tern_send_waits_for_the_fix_round() {
         let _one = RV64_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         super::rt().block_on(async {
