@@ -74,7 +74,29 @@ Order of checks for each incoming connection:
 ## Claude in a remote project
 
 - Claude runs on the other Mac, in the project folder there: Bash, file edits and builds act on that Mac.
-- Tern's window tools (web_*, tern_view, tern_open, tern_run, tern_terminal, tern_tasks, tern_files, tern_action, tern_help) go back over the link to the Tern window of the Mac that started the session, so web_open, web_read, web_console, tern_view, tern_run etc. work as in a local project. Time limit 30 s (tern_run up to its wait + 30 s); if that window is closed or disconnected: "The Tern window that started this session did not answer (is it open and connected?)".
+- Tern's window tools (web_*, tern_view, tern_open, tern_run, tern_terminal, tern_tasks, tern_files, tern_action, tern_help) go back over the link to the Tern windows showing the session (the first to answer counts), so web_open, web_read, web_console, tern_view, tern_run etc. work as in a local project. Time limit 30 s (tern_run up to its wait + 30 s); if no such window is open and connected: "No Tern window showing this session answered (is one open and connected?)".
+
+## Sessions belong to the other machine (0.6.3)
+
+- A Claude session in a project on another Mac or a Tern Server belongs to that machine, not to the device that
+  started it. Every trusted device that opens the project sees the same sessions: a session started from another
+  device appears in the session list by itself (read when the project is shown, when the machine comes back online,
+  and every 30 s), with its name and its conversation (read from Claude Code's own transcript there).
+- A running session is shown live on every device at once. A message one device sends shows on the others; a
+  question Claude asks (a permission, a question, a plan) shows on every device and the first answer counts (the
+  card is marked answered on the others).
+- Quitting Tern (or closing the laptop) does not stop Claude there. Opened again, the session's conversation is read
+  again if it went on meanwhile, and a running session shows live again, with any question still waiting for an answer.
+- If the machine restarted, its sessions are still listed (kept in `sessions.json` there); the next message starts
+  Claude again and resumes the conversation.
+- Renaming a session renames it on every device. Closing a session (its ✕) stops it on the machine and removes it from
+  every device's list (devices that already show it keep their copy until they close it).
+- A session that went on while a device was away gets its conversation from Claude Code's transcript: Tern's own notes
+  in it (errors, "Claude stopped") are not in the transcript. A message being written when a device joins shows when
+  it is finished. The machine keeps a session's recent output only (so a device away for a long turn reads the
+  transcript again).
+- Tern's tools in such a session ask any window showing it; two windows may both act on one question (both open a
+  page, for example).
 - web_open of `http://localhost:PORT` shows the dev server of the Mac Claude runs on (pages load through it). web_screenshot takes the picture on the Mac the user sits at and copies it to the other Mac (`<project>/.tern/screenshots/<tab id>.png`), so Claude there reads it with its file tools.
 - Database and Docker tools run on the other Mac with that Mac's stored connections, servers and Claude permissions; they cannot reach this Mac's own Docker, its SSH servers, or a "Connect from: this Mac" connection.
 

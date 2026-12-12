@@ -1562,6 +1562,81 @@ fn wait_for(cx: &mut TestAppContext, h: AnyWindowHandle, what: &str, f: impl Fn(
     panic!("never happened: {what}");
 }
 
+/// `wait_for`, with the test clock moving (Claude's output reaches the window once per frame timer).
+fn wait_live(cx: &mut TestAppContext, h: AnyWindowHandle, what: &str, f: impl Fn(&mut TestAppContext) -> bool) {
+    for _ in 0..300 {
+        let evs: Vec<_> = std::mem::take(&mut *crate::core::remote::TEST_ENGINE_Q.lock().unwrap());
+        if !evs.is_empty() { cx.update_window(h, |root, window, cx| { if let Ok(ws) = root.downcast::<gpui_component::Root>() { let v = ws.read(cx).view().clone(); if let Ok(w) = v.downcast::<Workspace>() { w.update(cx, |w, cx| for (id, e) in evs { w.on_engine(id, e, window, cx); }); } } }).unwrap(); }
+        wait_for(cx, h, what, |_| true); if f(cx) { return } std::thread::sleep(std::time::Duration::from_millis(30));
+    }
+    panic!("never happened: {what}");
+}
+/// Sessions belong to the machine: a session started from a phone shows on the laptop, live; the phone's message
+/// shows there, the laptop answers Claude's question, and the phone sees the answer.
+#[gpui_kit::test]
+fn a_session_started_on_another_device_shows_live(cx: &mut TestAppContext) {
+    use crate::core::remote::{client::Link, proto::SessEv};
+    let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let bin = std::env::temp_dir().join(format!("tern-shared-ui-{}", std::process::id())); let _ = std::fs::remove_dir_all(&bin); std::fs::create_dir_all(&bin).unwrap();
+    let claude = bin.join("claude");
+    std::fs::write(&claude, r#"#!/bin/sh
+echo '{"type":"system","subtype":"init","session_id":"cid-ui"}'
+while read l; do
+  case "$l" in
+    *control_response*) echo '{"type":"assistant","message":{"id":"m3","content":[{"type":"text","text":"allowed"}]}}'; echo '{"type":"result","subtype":"success"}';;
+    *'"ask"'*) echo '{"type":"control_request","request_id":"r1","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"ls"}}}';;
+    *) echo '{"type":"assistant","message":{"id":"m1","content":[{"type":"text","text":"hi there"}]}}'; echo '{"type":"result","subtype":"success"}';;
+  esac
+done
+"#).unwrap();
+    use std::os::unix::fs::PermissionsExt; std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let home = crate::core::remote::testkit::home("shared", &claude.to_string_lossy());
+    crate::core::remote::TEST_PUMP.store(true, std::sync::atomic::Ordering::Relaxed);
+    struct Off; impl Drop for Off { fn drop(&mut self) { crate::core::remote::TEST_PUMP.store(false, std::sync::atomic::Ordering::Relaxed); } } let _off = Off;
+    let shop = home.dir.join("shop"); std::fs::create_dir_all(&shop).unwrap();
+    let (h, ws) = open(cx, state(json!([{"kind":"user","text":"hi"}]), json!({})));
+    frame(cx, h);
+    // the laptop opens the folder on the machine
+    let _ = crate::core::remote::link(&home.id);
+    wait_live(cx, h, "connected", |cx| cx.read(|cx| ws.read(cx).remote.states.get(&home.id).is_some_and(|s| s.online())));
+    let root = crate::core::remote::join(&home.id, &shop.to_string_lossy());
+    cx.update(|cx| ws.update(cx, |w, cx| w.remote_open_folder(&root, cx)));
+    frame(cx, h);
+    // a phone starts a session there and writes into it
+    let pdir = bin.join("phone"); std::fs::create_dir_all(&pdir).unwrap();
+    let addr = crate::core::remote::TEST_ADDRS.lock().unwrap().as_ref().unwrap()[&home.id].clone();
+    let pev: std::sync::Arc<std::sync::Mutex<Vec<String>>> = Default::default(); let p2 = pev.clone();
+    let phone = crate::core::remote::rt().block_on(async {
+        let ep = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal).secret_key(crate::core::remote::auth::secret_key_in(&pdir)).relay_mode(iroh::RelayMode::Disabled).alpns(vec![crate::core::remote::ALPN.to_vec()]).bind().await.unwrap();
+        let l = Link::open(ep, addr, "Phone".into(), None, move |_, e| if let SessEv::Line(x) = e { p2.lock().unwrap().push(x) });
+        l.online(std::time::Duration::from_secs(20)).await.unwrap();
+        l.start("phone-1", vec![], shop.to_string_lossy().into(), String::new()).await.unwrap();
+        l.call(crate::core::remote::proto::Op::Call { f: "sess_note".into(), args: json!({ "sid": "phone-1", "title": "From the phone" }) }).await.unwrap();
+        l.send("phone-1", r#"{"type":"user","message":{"role":"user","content":"hello"}}"#.into()).await.unwrap();
+        l
+    });
+    for _ in 0..200 { if pev.lock().unwrap().iter().any(|l| l.contains("\"result\"")) { break } std::thread::sleep(std::time::Duration::from_millis(30)); }
+    // the laptop reads the machine's sessions: the phone's is there, named, and joined (it runs)
+    cx.update(|cx| ws.update(cx, |w, cx| w.remote_sessions_sync(&root, cx)));
+    wait_live(cx, h, "the phone's session on the laptop", |cx| cx.read(|cx| ws.read(cx).saved.projects.iter().any(|p| p.root == root && p.sessions.iter().any(|s| s.id == "phone-1" && s.title == "From the phone"))));
+    wait_live(cx, h, "joined", |cx| cx.read(|cx| ws.read(cx).chat.live.contains("phone-1")));
+    // the phone asks Claude something that needs an answer: the laptop shows the phone's message and the question
+    crate::core::remote::rt().block_on(async { phone.send("phone-1", r#"{"type":"user","message":{"role":"user","content":"ask"}}"#.into()).await.unwrap() });
+    let msgs = |cx: &mut TestAppContext| cx.read(|cx| ws.read(cx).sess("phone-1").map(|s| s.convo.msgs.clone()).unwrap_or_default());
+    wait_live(cx, h, "the question on the laptop", |cx| msgs(cx).iter().any(|m| matches!(m, crate::core::claude::Msg::Perm { id, .. } if id == "r1")));
+    assert!(msgs(cx).iter().any(|m| matches!(m, crate::core::claude::Msg::User { text, .. } if text == "ask")), "the phone's message shows on the laptop: {:?}", msgs(cx));
+    // answered on the laptop: the phone sees the answer, Claude goes on, the laptop shows it
+    cx.update(|cx| ws.update(cx, |w, cx| w.answer_card("phone-1", "r1", Some("allow"), None, None, cx)));
+    wait_live(cx, h, "Claude went on", |cx| msgs(cx).iter().any(|m| matches!(m, crate::core::claude::Msg::Text { text, .. } if text.contains("allowed"))));
+    for _ in 0..200 { if pev.lock().unwrap().iter().any(|l| l.contains("tern_echo") && l.contains("r1")) { break } std::thread::sleep(std::time::Duration::from_millis(30)); }
+    assert!(pev.lock().unwrap().iter().any(|l| l.contains("tern_echo") && l.contains("r1")), "the phone saw the laptop's answer");
+    // closed on the laptop: closed on the machine
+    cx.update(|cx| ws.update(cx, |w, cx| w.close_session("phone-1", cx)));
+    wait_live(cx, h, "closed on the machine", |_| crate::core::remote::host::reg_load(&home.dir.join(".remote")).iter().all(|e| e.sid != "phone-1"));
+    phone.close();
+    let _ = std::fs::remove_dir_all(&bin);
+}
+
 /// Connect to a Mac: paste its ID, it lets you in, pick a folder on it; its files show in the tree, open, and save
 /// back to the other Mac.
 #[gpui_kit::test]

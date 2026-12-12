@@ -27,6 +27,9 @@ pub struct Session {
     #[serde(default, skip_serializing_if = "Option::is_none")] pub role: Option<String>,
     /// its title was given (a worker, Agents setup): the first message does not rename it
     #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub named: bool,
+    /// a session on another machine: Claude's whole messages this window has seen (the machine counts them too: more
+    /// there means it went on while this window was away)
+    #[serde(rename = "remoteRev", default, skip_serializing_if = "is_zero_u64")] pub remote_rev: u64,
     #[serde(skip)] pub cli_term: Option<String>, #[serde(skip)] pub cli_why: Option<String>, #[serde(skip)] pub cli_wait: Option<String>,
     #[serde(rename = "pendingMode", skip)] pub pending_mode: Option<String>,
     #[serde(flatten)] pub convo: Convo,
@@ -36,6 +39,7 @@ pub struct Session {
 pub struct TermTab { pub id: String, pub title: String, #[serde(default)] pub run: bool }
 
 fn is_zero_u32(n: &u32) -> bool { *n == 0 }
+fn is_zero_u64(n: &u64) -> bool { *n == 0 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Project {

@@ -294,6 +294,8 @@ fn reduce_ev(s: &mut Convo, ev: Ev, now: u64) {
             s.thinking_tokens = None; s.compacting = false; s.compact_t0 = None; s.retry = None;
         }
         Ev::Perm { request_id, tool, input, tool_use_id, suggestions } => {
+            // the same question again (shown again to a device that joins a session on another machine): one card
+            let seen = s.msgs.iter().any(|x| matches!(x, Msg::Perm { id, .. } | Msg::Ask { id, .. } | Msg::Plan { id, .. } if *id == request_id));
             let m = if tool == "AskUserQuestion" {
                 let questions = input["questions"].as_array().into_iter().flatten().map(|q| Question {
                     question: q["question"].as_str().unwrap_or("").into(), header: q["header"].as_str().unwrap_or("").into(),
@@ -304,7 +306,7 @@ fn reduce_ev(s: &mut Convo, ev: Ev, now: u64) {
             } else if tool == "ExitPlanMode" {
                 Msg::Plan { id: request_id, tool_use_id, plan: input["plan"].as_str().unwrap_or("").into(), state: PlanState::Pending, feedback: None }
             } else { Msg::Perm { id: request_id, tool, input, suggestions, state: PermState::Pending, note: None } };
-            s.msgs.push(m); s.status = Status::Waiting;
+            if !seen { s.msgs.push(m); s.status = Status::Waiting; }
         }
         Ev::Notice { text } => s.msgs.push(Msg::Notice { text }),
         Ev::Suggest { text } => s.suggestion = Some(text),

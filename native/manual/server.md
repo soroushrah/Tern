@@ -91,7 +91,7 @@ is the Tern app started as `Tern --server`.
 ## Where it keeps things
 
 - `~/.tern/server/`: `remote/` (its ID key, mode 600; `host.json` with the devices let in; `pair.json` while a code is
-  valid), `server.json` (port, relays, name, auto_update), `secrets.json` (passwords of database connections kept on
+  valid; `sessions.json`: the server's Claude sessions, kept across restarts), `server.json` (port, relays, name, auto_update), `secrets.json` (passwords of database connections kept on
   the server, mode 600: Linux has no Keychain), `server.log`, `server.pid`, `state.json`.
 
 ## Claude
@@ -101,12 +101,13 @@ is the Tern app started as `Tern --server`.
   Claude Code there), op open with `machine` and `folder` (opens a folder there as a project).
 - Claude can also tell the user the install line and the commands above; it never invents a pairing string.
 
-## Limits (0.6.2)
+## Limits (0.6.3)
 
 - A Mac used as a server keeps running the version it started with after the app updates itself: restart it
   (`Tern --server service restart`).
-- With the laptop closed, Claude sessions on the server keep running (as on another Mac) but the Agents area, the
-  Inbox, automations and Tern's tools that need a window wait for a window (coming in 0.6.3–0.6.6).
+- With the laptop closed, Claude sessions on the server keep running, and every paired device shows the same sessions
+  (0.6.3; see "Sessions belong to the other machine" in the remote topic). The Agents area, the Inbox, automations and
+  Tern's tools that need a window still wait for a window (coming in 0.6.4–0.6.6).
 - Pages through the server: requests to the server's localhost reach its dev servers as `localhost` (Vite, Rails and
   Django accept them), also inside the Web panel's tunnels; each request then has a connection of its own. Answers are
   not changed back: a redirect to `http://localhost:<port>` leaves the tunnel's address; https to localhost passes as is.

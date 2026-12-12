@@ -112,6 +112,14 @@ impl Link {
         if r.is_err() { self.inner.sess.lock().unwrap().remove(tid); }
         r.map(|_| ())
     }
+    /// Show a session that runs on the other machine as it is now (its history comes from Claude's transcript): its
+    /// output comes to `events` from now on, with the message being written and any question waiting for an answer.
+    pub async fn join(&self, sid: &str) -> Result<(), String> {
+        self.inner.sess.lock().unwrap().insert(sid.to_string(), 0);
+        let r = call(&self.inner, Op::Attach { sid: sid.into(), after: super::proto::JOIN }).await;
+        if r.is_err() { self.inner.sess.lock().unwrap().remove(sid); }
+        r.map(|_| ())
+    }
     pub async fn send(&self, sid: &str, line: String) -> Result<(), String> { call(&self.inner, Op::Send { sid: sid.into(), line }).await.map(|_| ()) }
     pub async fn stop(&self, sid: &str) { self.inner.sess.lock().unwrap().remove(sid); let _ = call(&self.inner, Op::Stop { sid: sid.into() }).await; }
     #[allow(dead_code)] pub fn running(&self, sid: &str) -> bool { self.inner.sess.lock().unwrap().contains_key(sid) }
