@@ -341,7 +341,8 @@ impl Workspace {
     // ---------------------------------------------------------------- processes
     pub fn kill(&mut self, sid: &str) {
         self.chat.cli_ready.remove(sid); self.chat.cli_pending.remove(sid);
-        if self.chat.live.remove(sid) { self.chat.intentional_stop.insert(sid.to_string()); self.engines.stop(sid); }
+        // (a session on another machine sends no end back to the device that stopped it: nothing to wait for)
+        if self.chat.live.remove(sid) { if !crate::core::remote::is_remote(&self.cwd_for(sid)) { self.chat.intentional_stop.insert(sid.to_string()); } self.engines.stop(sid); }
         self.chat.screens.remove(sid);
     }
     pub fn ensure_live(&mut self, sid: &str) -> Result<(), String> {
@@ -805,7 +806,11 @@ impl Workspace {
         if self.proj_of(&id).is_none() { return }
         // a session on another machine, shown on several devices: what another device wrote, and Claude's count
         if line.starts_with("{\"type\":\"tern_echo\"") { self.remote_echo(&id, &line); cx.notify(); return }
-        if line.starts_with("{\"type\":\"tern\",\"what\":\"gap\"") { self.remote_reload(&id, cx); return }
+        if line.starts_with("{\"type\":\"tern\",\"what\":\"gap\"") {
+            // what comes next (a new Claude's output from its start) says again whether it works
+            if let Some(s) = self.sess_mut(&id) { if s.convo.status == Status::Working { s.convo.status = Status::Idle; } }
+            self.remote_reload(&id, cx); return
+        }
         // joined a session there: if whole messages came since its transcript was read here, it is read again
         if line.starts_with("{\"type\":\"tern\",\"what\":\"joined\"") {
             let rev = serde_json::from_str::<Value>(&line).ok().and_then(|j| j["rev"].as_u64()).unwrap_or(0);

@@ -249,8 +249,15 @@ async fn once(inner: &Arc<LInner>) -> Result<(), Fail> {
                     let e = v["epoch"].as_u64().unwrap_or(0) as u32;
                     i2.epochs.lock().unwrap().insert(sid.clone(), e);
                     if let Some(last) = i2.sess.lock().unwrap().get_mut(&sid) { *last = 0; }
+                    // the old Claude's half-written paragraph goes; the conversation is read again
+                    (i2.events)(sid.clone(), SessEv::Line(r#"{"type":"tern","what":"drop_open"}"#.into()));
                     (i2.events)(sid.clone(), SessEv::Line(r#"{"type":"tern","what":"gap"}"#.into()));
-                    let _ = call(&i2, Op::Attach { sid, after: 0, epoch: Some(e) }).await;
+                    // ended or started once more meanwhile: as at the first attach
+                    match call(&i2, Op::Attach { sid: sid.clone(), after: 0, epoch: Some(e) }).await {
+                        Err(e) if e == "gone" => { i2.sess.lock().unwrap().remove(&sid); i2.epochs.lock().unwrap().remove(&sid); (i2.events)(sid, SessEv::Exited(-1)); }
+                        Ok(v) if v["restarted"] == true => { i2.sess.lock().unwrap().remove(&sid); i2.epochs.lock().unwrap().remove(&sid); (i2.events)(sid, SessEv::Exited(-1)); }
+                        _ => {}
+                    }
                 }
                 Ok(_) => {}
             }
