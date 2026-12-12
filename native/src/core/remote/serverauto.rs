@@ -173,9 +173,10 @@ pub fn advance(inner: &Arc<Inner>, root: &str, aid: &str, rid: &str) {
             }
             Step::AskMe { text } => {
                 let q = au::fill(&text, &run.item, report.as_deref());
-                wait_here(inner, root, aid, rid, at, &format!("Asking you: {q}"));
+                // the question is visible before the run counts as waiting on it
                 serverteam::edit(inner, root, |st| st.inbox.insert(0, InboxItem { id: format!("i{}", crate::core::store::uid()), kind: "ask".into(), title: format!("{} asks you", a.name), summary: format!("{q}\n\n{}", au::fill("{{item}}", &run.item, None)), sid: run.session.clone(), task: Some(rid.to_string()), automation: Some(aid.to_string()), state: "new".into(), created: au::now(), ..Default::default() }));
                 serverteam::notice_root(inner, root, &format!("{} needs you", a.name), &q, "");
+                wait_here(inner, root, aid, rid, at, &format!("Asking you: {q}"));
                 return
             }
             Step::Notify { text } => { serverteam::notice_root(inner, root, &a.name, &au::fill(&text, &run.item, report.as_deref()), ""); step_done(inner, root, aid, rid, at, "Notified"); }

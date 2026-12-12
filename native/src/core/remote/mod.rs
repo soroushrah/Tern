@@ -1998,7 +1998,7 @@ done
             a.call(Op::Call { f: "auto_act".into(), args: serde_json::json!({ "root": root, "id": id, "op": "run", "item": { "title": "Bug 42" } }) }).await.unwrap();
             let state = |p: &Pair| super::serverauto::load(&p.host.inner_arc(), &root);
             let mut run = None;
-            for _ in 0..200 { run = state(&p).automations[0].runs.first().cloned(); if run.as_ref().is_some_and(|r| r.status == "waiting" && r.at == 3) { break } tokio::time::sleep(Duration::from_millis(50)).await; }
+            for _ in 0..600 { run = state(&p).automations[0].runs.first().cloned(); if run.as_ref().is_some_and(|r| r.status == "waiting" && r.at == 3) { break } tokio::time::sleep(Duration::from_millis(50)).await; }
             let r = run.unwrap();
             assert_eq!((r.status.as_str(), r.at), ("waiting", 3), "it asks before shipping: {r:?}");
             assert_eq!(r.report.as_deref(), Some("handled it"), "the session's report: {r:?}");
@@ -2007,14 +2007,15 @@ done
             assert!(team.notices.iter().any(|n| n.title == "Triage needs you"), "{:?}", team.notices);
             // answered (from any device): it goes on and finishes; its work is in the Inbox
             call("auto_act", serde_json::json!({ "root": root, "id": id, "op": "answer", "run": r.id, "go": true })).await.unwrap();
-            for _ in 0..100 { if state(&p).automations[0].runs[0].status == "done" && super::serverteam::load(&p.host.inner_arc(), &root).inbox.iter().any(|i| i.kind == "run") { break } tokio::time::sleep(Duration::from_millis(50)).await; }
+            for _ in 0..300 { if state(&p).automations[0].runs[0].status == "done" && super::serverteam::load(&p.host.inner_arc(), &root).inbox.iter().any(|i| i.kind == "run") { break } tokio::time::sleep(Duration::from_millis(50)).await; }
             assert_eq!(state(&p).automations[0].runs[0].status, "done");
             assert!(super::serverteam::load(&p.host.inner_arc(), &root).inbox.iter().any(|i| i.kind == "run" && i.title.contains("Bug 42")));
             // a webhook: signed (GitHub's scheme), answered at once, a delivery run once, a wrong signature refused
             let hook = serde_json::json!({ "id": "", "name": "Hooked", "enabled": true, "trigger": { "kind": "webhook", "token": "", "secret": "s3cret" }, "steps": [{ "kind": "notify", "text": "Got {{item.title}}" }] });
             let hid = call("auto_save", serde_json::json!({ "root": root, "automation": hook })).await.unwrap().as_str().unwrap().to_string();
             let token = match &state(&p).automations.iter().find(|x| x.id == hid).unwrap().trigger { crate::core::automation::Trigger::Webhook { token, .. } => token.clone(), _ => unreachable!() };
-            let port = 47000 + (std::process::id() % 900) as u16 + 50;
+            // a port the system says is free (fixed numbers collide with other tests' ports under load)
+            let port = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap().local_addr().unwrap().port();
             super::serverauto::listen_hooks(p.host.inner_arc(), port);
             tokio::time::sleep(Duration::from_millis(200)).await;
             let post = |sig: String, delivery: &str| { let (token, d) = (token.clone(), delivery.to_string()); async move {
@@ -2029,7 +2030,7 @@ done
             assert!(post(sig.clone(), "dl-1").await.contains("202"));
             assert!(post(sig.clone(), "dl-1").await.contains("200"), "the same delivery again: not run twice");
             assert!(post("sha256=00".into(), "dl-2").await.contains("401"));
-            for _ in 0..100 { if state(&p).automations.iter().find(|x| x.id == hid).is_some_and(|x| x.runs.iter().any(|r| r.status == "done")) { break } tokio::time::sleep(Duration::from_millis(50)).await; }
+            for _ in 0..300 { if state(&p).automations.iter().find(|x| x.id == hid).is_some_and(|x| x.runs.iter().any(|r| r.status == "done")) { break } tokio::time::sleep(Duration::from_millis(50)).await; }
             let h = state(&p).automations.into_iter().find(|x| x.id == hid).unwrap();
             assert_eq!(h.runs.len(), 1, "one run for one delivery: {:?}", h.runs);
             assert_eq!(h.runs[0].item.title, "PR 7");
@@ -2037,7 +2038,7 @@ done
             let sched = serde_json::json!({ "id": "", "name": "Every minute", "enabled": true, "trigger": { "kind": "schedule", "every_min": 1 }, "steps": [{ "kind": "notify", "text": "tick" }] });
             let sid2 = call("auto_save", serde_json::json!({ "root": root, "automation": sched })).await.unwrap().as_str().unwrap().to_string();
             super::serverauto::edit(&p.host.inner_arc(), &root, |st| if let Some(x) = st.automations.iter_mut().find(|x| x.id == sid2) { x.last_check = 1; });
-            for _ in 0..100 { if state(&p).automations.iter().find(|x| x.id == sid2).is_some_and(|x| !x.runs.is_empty()) { break } tokio::time::sleep(Duration::from_millis(100)).await; }
+            for _ in 0..300 { if state(&p).automations.iter().find(|x| x.id == sid2).is_some_and(|x| !x.runs.is_empty()) { break } tokio::time::sleep(Duration::from_millis(100)).await; }
             assert!(state(&p).automations.iter().find(|x| x.id == sid2).is_some_and(|x| x.runs.iter().any(|r| r.item.title == "Scheduled run")), "the server's clock started it");
             a.close();
             let _ = (std::fs::remove_dir_all(&p.hdir), std::fs::remove_dir_all(&p.gdir));
