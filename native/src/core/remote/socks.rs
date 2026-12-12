@@ -148,4 +148,26 @@ mod local_tests {
         let w = String::from_utf8(super::as_local(ws, 5173)).unwrap();
         assert!(w.contains("Connection: Upgrade") && !w.contains("Connection: close"), "{w}");
     }
+
+    // ---- added by the 0.6.2 review ----
+    /// Headers in any case, a request for the root with no path, and headers that only mention the stand-in name in
+    /// passing stay as they are.
+    #[test]
+    fn headers_in_any_case_and_a_url_without_a_path() {
+        let req = b"GET http://LOCALHOST.TERN:8000 HTTP/1.1\r\nhost: LOCALHOST.TERN:8000\r\nCONNECTION: keep-alive\r\nCookie: a=b\r\nX-Note: seen at http://localhost.tern:8000\r\n\r\n";
+        let out = String::from_utf8(super::as_local(req, 8000)).unwrap();
+        assert!(out.starts_with("GET / HTTP/1.1\r\n"), "{out}");
+        assert!(out.contains("Host: localhost:8000\r\n") && out.contains("Cookie: a=b\r\n") && out.contains("X-Note: seen at http://localhost.tern:8000\r\n"), "{out}");
+        assert_eq!(out.to_lowercase().matches("connection:").count(), 1, "{out}");
+        assert_eq!(out.lines().filter(|l| l.to_lowercase().starts_with("host:")).count(), 1, "{out}");
+    }
+    /// REVIEW 0.6.2, bug: the path is taken with `split("://").nth(1)`, which stops at the next "://": an address
+    /// inside the query (a sign-in redirect, an image proxy: `?next=http://…`) is cut off.
+    #[test]
+    #[ignore = "review 0.6.2: fails until as_local takes everything after the first ://host"]
+    fn an_address_inside_the_query_stays_whole() {
+        let req = b"GET http://localhost.tern:3000/login?next=http://localhost.tern:3000/admin/users HTTP/1.1\r\nHost: localhost.tern:3000\r\n\r\n";
+        let out = String::from_utf8(super::as_local(req, 3000)).unwrap();
+        assert!(out.starts_with("GET /login?next=http://localhost.tern:3000/admin/users HTTP/1.1\r\n") || out.starts_with("GET /login?next=http://localhost:3000/admin/users HTTP/1.1\r\n"), "{out}");
+    }
 }

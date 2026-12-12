@@ -263,4 +263,87 @@ mod tests {
         assert_eq!(parse_pairing("tern-pair:short:ABCD"), None);
         assert!(qr(&s).is_some_and(|q| q.lines().count() > 10));
     }
+
+    // ---- added by the 0.6.2 review ----
+    /// Tests that point TERN_SERVER_DIR somewhere hold this.
+    static DIR_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    fn with_dir<T>(name: &str, f: impl FnOnce(&Path) -> T) -> T {
+        let _g = DIR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let d = std::env::temp_dir().join(format!("tern-server-test-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d); std::fs::create_dir_all(&d).unwrap();
+        unsafe { std::env::set_var("TERN_SERVER_DIR", &d); }
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&d)));
+        unsafe { std::env::remove_var("TERN_SERVER_DIR"); }
+        let _ = std::fs::remove_dir_all(&d);
+        match r { Ok(v) => v, Err(e) => std::panic::resume_unwind(e) }
+    }
+    /// A pairing string with an IPv6 address or a host name keeps its address whole; one with no code, or an ID that
+    /// is not 64 hex digits, is not a pairing string.
+    #[test]
+    fn a_pairing_string_keeps_an_ipv6_address_or_a_host_name_whole() {
+        let id = "0123456789abcdef".repeat(4);
+        assert_eq!(parse_pairing(&format!("tern-pair:{id}:ABCD-EFGH-JKMN:[2001:db8::7]:47490")), Some((id.clone(), "ABCD-EFGH-JKMN".into(), Some("[2001:db8::7]:47490".into()))));
+        assert_eq!(parse_pairing(&format!("tern-pair:{id}:ABCD-EFGH-JKMN:dev.example.com:5000")), Some((id.clone(), "ABCD-EFGH-JKMN".into(), Some("dev.example.com:5000".into()))));
+        assert_eq!(parse_pairing(&format!("tern-pair:{id}:ABCD-EFGH-JKMN:")), Some((id.clone(), "ABCD-EFGH-JKMN".into(), None)), "an empty address is no address");
+        assert_eq!(parse_pairing(&format!("tern-pair:{id}")), None, "no code");
+        assert_eq!(parse_pairing(&format!("tern-pair:{}:ABCD-EFGH-JKMN", "g".repeat(64))), None, "not hex");
+        assert_eq!(parse_pairing(&id), None, "a bare ID is typed in the first box, not parsed as a pairing string");
+    }
+    /// server.json written by an older or newer Tern Server still loads (missing and unknown fields).
+    #[test]
+    fn the_settings_load_with_missing_and_unknown_fields() {
+        with_dir("cfg", |d| {
+            assert_eq!((load_cfg().port, load_cfg().relays), (DEFAULT_PORT, true), "no file: the defaults");
+            std::fs::write(d.join("server.json"), r#"{"port": 5000, "later": {"x": 1}}"#).unwrap();
+            let c = load_cfg();
+            assert_eq!((c.port, c.relays, c.lan, c.auto_update), (5000, true, false, false));
+            set_relays("off").unwrap(); set_port("6000").unwrap();
+            let c = load_cfg(); assert_eq!((c.port, c.relays), (6000, false));
+            assert!(set_port("80").is_err() && set_port("x").is_err() && set_relays("maybe").is_err());
+        });
+    }
+    /// REVIEW 0.6.2, bug: past 5 MB `log` keeps the newer half with `&t[t.len() / 2..]`; when the middle byte is
+    /// inside a letter of more than one byte (a device named "Zoë’s MacBook Pro", the "·" of the start line) that
+    /// panics, the file is never shortened, and every later line panics too (the start line of `run` among them: the
+    /// service then restarts for ever). A device not let in chooses its name, so anyone with the ID can cause it.
+    #[test]
+    #[ignore = "review 0.6.2: fails until log() cuts at a line (or character) boundary"]
+    fn the_log_is_shortened_at_any_length_of_non_ascii_text() {
+        with_dir("log", |d| {
+            let line = "2026-12-12 10:00:00 refused: Zoë’s MacBook Pro (3f9a1c22b7): no pairing code on the server\n";
+            let mut t = line.repeat(5 * 1024 * 1024 / line.len() + 2);
+            while t.is_char_boundary(t.len() / 2) { t.insert(0, 'x'); }
+            std::fs::write(d.join("server.log"), &t).unwrap();
+            log("connected: Laptop (0123456789)");
+            let now = std::fs::read_to_string(d.join("server.log")).unwrap();
+            assert!(now.len() < t.len(), "the older half went");
+            assert!(now.trim_end().ends_with("connected: Laptop (0123456789)"), "and the new line is there");
+        });
+    }
+    /// REVIEW 0.6.2, bug: `running_pid` believes any living process with the number in server.pid is Tern Server.
+    /// The file stays after a reboot (nothing removes it when the server is stopped by a signal), so when that number
+    /// belongs to another program then, `tern-server run` says "runs already" and the service restarts for ever; and
+    /// `service restart` / `uninstall` / `update` send that other program SIGTERM.
+    #[test]
+    #[ignore = "review 0.6.2: fails until the pid file is checked against the process (or replaced by a lock)"]
+    fn a_pid_file_left_from_before_a_reboot_is_not_a_running_server() {
+        with_dir("pid", |d| {
+            // process 1 (init / launchd) lives on every machine and is not Tern Server
+            std::fs::write(d.join("server.pid"), "1").unwrap();
+            assert_eq!(running_pid(), None, "another program's process number is not a running Tern Server");
+        });
+    }
+    #[test]
+    fn a_missing_or_ended_process_is_not_running() {
+        with_dir("pid2", |d| {
+            assert_eq!(running_pid(), None, "no file");
+            std::fs::write(d.join("server.pid"), "not a number").unwrap(); assert_eq!(running_pid(), None);
+            // a process that ended: its number is free again
+            let mut c = std::process::Command::new("true").spawn().unwrap(); let pid = c.id(); let _ = c.wait();
+            std::fs::write(d.join("server.pid"), pid.to_string()).unwrap();
+            assert_eq!(running_pid(), None, "ended");
+            std::fs::write(d.join("server.pid"), std::process::id().to_string()).unwrap();
+            assert_eq!(running_pid(), Some(std::process::id()));
+        });
+    }
 }

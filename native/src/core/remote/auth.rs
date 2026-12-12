@@ -160,4 +160,58 @@ mod tests {
         let b = new_key_in(&d).public(); assert_ne!(a, b); assert_eq!(secret_key_in(&d).public(), b);
         let _ = std::fs::remove_dir_all(d);
     }
+
+    // ---- added by the 0.6.2 review ----
+    fn tmp(name: &str) -> std::path::PathBuf { let d = std::env::temp_dir().join(format!("tern-pair-{name}-{}", std::process::id())); let _ = std::fs::remove_dir_all(&d); std::fs::create_dir_all(&d).unwrap(); d }
+    /// A pairing code: twelve letters in three groups, kept only as a hash in a file only its owner reads, gone when
+    /// its ten minutes are over; typed in lower case or with spaces it is the same code.
+    #[test]
+    fn a_pairing_code_is_kept_as_a_hash_and_ends_with_time() {
+        let d = tmp("time");
+        let code = new_pair_code(&d, 1_000);
+        let groups: Vec<&str> = code.split('-').collect();
+        assert!(groups.len() == 3 && groups.iter().all(|g| g.len() == 4 && g.bytes().all(|b| PAIR_ABC.contains(&b))), "{code}");
+        let text = std::fs::read_to_string(d.join("pair.json")).unwrap();
+        assert!(!text.contains(&code) && !text.contains(&code.replace('-', "")), "never the code itself");
+        use std::os::unix::fs::PermissionsExt; assert_eq!(std::fs::metadata(d.join("pair.json")).unwrap().permissions().mode() & 0o777, 0o600);
+        let p = pair_code(&d, 1_000 + PAIR_MS - 1).expect("valid until the last millisecond");
+        assert_eq!(hex::encode(hash(&normal_code(&code.to_lowercase().replace('-', " ")), p.salt.as_bytes())), p.hash, "typed in lower case with spaces");
+        assert!(pair_code(&d, 1_000 + PAIR_MS).is_none(), "ended");
+        assert!(!d.join("pair.json").exists(), "and its file is gone");
+        // a new code replaces the one before: the old one no longer works
+        let (a, b) = (new_pair_code(&d, 5_000), new_pair_code(&d, 5_000));
+        let p = pair_code(&d, 5_001).unwrap();
+        assert_ne!(a, b);
+        assert_ne!(hex::encode(hash(&a, p.salt.as_bytes())), p.hash);
+        assert_eq!(hex::encode(hash(&b, p.salt.as_bytes())), p.hash);
+        // wrong tries one after the other: the fifth ends it
+        for i in 0..TRIES { let p = pair_code(&d, 5_001).unwrap_or_else(|| panic!("ended after {i} tries")); pair_wrong(&d, p); }
+        assert!(pair_code(&d, 5_001).is_none());
+        // a file that is not a code is no code
+        std::fs::write(d.join("pair.json"), "{").unwrap(); assert!(pair_code(&d, 1).is_none());
+        let _ = std::fs::remove_dir_all(d);
+    }
+    /// REVIEW 0.6.2, risk: the wrong tries are counted from the copy each knock read when it was challenged, so a
+    /// knock that waits with its answer (it has 10 s) writes an old count back: the count goes 4 → 1 and the code
+    /// never ends. (Eight knocks at once also count as one.) 31^12 codes make guessing hopeless anyway; the limit just
+    /// does not hold as the manual says.
+    #[test]
+    #[ignore = "review 0.6.2: fails until wrong tries are counted under one lock in the server (not from a copy)"]
+    fn five_wrong_tries_end_a_code_even_when_one_of_them_was_slow() {
+        let d = tmp("slow");
+        let _ = new_pair_code(&d, 1_000);
+        let slow = pair_code(&d, 1_001).unwrap();                                   // challenged, answers later
+        for _ in 0..TRIES - 1 { pair_wrong(&d, pair_code(&d, 1_001).unwrap()); }    // four wrong tries meanwhile
+        pair_wrong(&d, slow);                                                       // the fifth
+        assert!(pair_code(&d, 1_001).is_none(), "five wrong tries end the code");
+        let _ = std::fs::remove_dir_all(d);
+    }
+    /// The comment above PAIR_ABC says 32 letters and 60 bits; it has 31 (59.4 bits). Noted in the review; this keeps
+    /// the alphabet free of the letters that are misread.
+    #[test]
+    fn the_pairing_alphabet_has_no_letters_that_are_misread() {
+        assert_eq!(PAIR_ABC.len(), 31);
+        assert!(!PAIR_ABC.iter().any(|b| b"0O1IL".contains(b)));
+        let mut a = PAIR_ABC.to_vec(); a.sort(); a.dedup(); assert_eq!(a.len(), PAIR_ABC.len(), "no letter twice");
+    }
 }
