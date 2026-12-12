@@ -445,21 +445,7 @@ impl Workspace {
     }
 }
 
-/// Run tasks found in the project (tasks.ts): npm/pnpm/yarn scripts, composer scripts, make targets, cargo, gradle.
-pub fn detect_tasks(root: &str) -> Vec<(String, String, String)> {
-    let mut v = vec![];
-    let rd = |f: &str| std::fs::read_to_string(format!("{root}/{f}")).ok();
-    if let Some(pkg) = rd("package.json").and_then(|t| serde_json::from_str::<Value>(&t).ok()) {
-        let pm = if std::path::Path::new(&format!("{root}/pnpm-lock.yaml")).exists() { "pnpm" } else if std::path::Path::new(&format!("{root}/yarn.lock")).exists() { "yarn" } else if std::path::Path::new(&format!("{root}/bun.lockb")).exists() { "bun" } else { "npm" };
-        if let Some(o) = pkg["scripts"].as_object() { for k in o.keys() { v.push((k.clone(), format!("{pm} run {k}"), "Scripts".to_string())); } }
-    }
-    if let Some(c) = rd("composer.json").and_then(|t| serde_json::from_str::<Value>(&t).ok()) { if let Some(o) = c["scripts"].as_object() { for k in o.keys() { v.push((k.clone(), format!("composer run {k}"), "Composer".into())); } } }
-    if std::path::Path::new(&format!("{root}/artisan")).exists() { v.push(("serve".into(), "php artisan serve".into(), "Laravel".into())); v.push(("test".into(), "php artisan test".into(), "Laravel".into())); }
-    if let Some(m) = rd("Makefile") { for l in m.lines() { if let Some(t) = l.split(':').next().filter(|t| !t.is_empty() && !t.starts_with(['\t', '.', '#', ' ']) && t.chars().all(|c| c.is_alphanumeric() || c == '-' || c == '_') && l.contains(':') && !l.contains(":=")) { v.push((t.to_string(), format!("make {t}"), "Make".into())); } } }
-    if rd("Cargo.toml").is_some() { for (t, c) in [("build", "cargo build"), ("run", "cargo run"), ("test", "cargo test")] { v.push((t.into(), c.into(), "Cargo".into())); } }
-    if std::path::Path::new(&format!("{root}/gradlew")).exists() { for (t, c) in [("build", "./gradlew build"), ("test", "./gradlew test"), ("assembleDebug", "./gradlew assembleDebug")] { v.push((t.into(), c.into(), "Gradle".into())); } }
-    v
-}
+pub use crate::core::tasks::detect_tasks;
 
 impl Workspace {
     /// Settings → Shortcuts: every action with its keys; Change (press the new keys), Clear, Reset, and Reset all.

@@ -17,6 +17,9 @@ pub fn apply(mode: &str) {
     if let Some((mut c, _)) = g.take() { let _ = c.kill(); let _ = c.wait(); }
     let Some(f) = want else { return };
     if std::env::var("TERN_NO_ENGINE").is_ok() { return } // tests: never hold the real Mac awake
+    // Linux: systemd's inhibitor for as long as Tern runs (no systemd: nothing)
+    #[cfg(not(target_os = "macos"))] { let _ = f; if let Ok(c) = std::process::Command::new("systemd-inhibit").args(["--what=sleep:idle", "--who=Tern", "--why=Claude is working", "--mode=block", "tail", &format!("--pid={}", std::process::id()), "-f", "/dev/null"]).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn() { *g = Some((c, f.to_string())); } return }
+    #[allow(unreachable_code)]
     if let Ok(c) = std::process::Command::new("/usr/bin/caffeinate").args([f, "-w", &std::process::id().to_string()]).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn() { *g = Some((c, f.to_string())); }
 }
 pub fn is_on() -> bool { CHILD.lock().unwrap().as_mut().is_some_and(|(c, _)| matches!(c.try_wait(), Ok(None))) }

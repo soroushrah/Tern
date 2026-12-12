@@ -22,6 +22,10 @@ cargo build --release
 ./scripts/make-installer.sh   # target/release/Tern.app + installer/Tern-<version>.pkg (also installs the `tern` command) and .dmg
 ```
 Toolchain: `export PATH="$HOME/.rustup/toolchains/stable-aarch64-apple-darwin/bin:$PATH"`.
+
+Tern's engine without the window (feature `ui` off; what Tern Server runs, and what CI tests on Linux Intel and ARM):
+`cargo test --no-default-features`. Code in `src/core/` must build that way: no GPUI, no `crate::ui`, and anything
+macOS-only behind `#[cfg(target_os = "macos")]` with a Linux version. Window-only modules are behind `#[cfg(feature = "ui")]`.
 UI tests set `TERN_NO_ENGINE=1` (no Claude, no language servers) and use a temporary state file. A fixture that does not
 parse fails the test, so the app never falls back to importing real data.
 

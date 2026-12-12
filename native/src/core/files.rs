@@ -30,7 +30,7 @@ pub fn rewind(root: &str, id: &str, keep: usize) -> Result<String, String> { if 
 pub fn shell_exec(cwd: &str, cmd: &str) -> Result<String, String> {
     if super::remote::is_remote(cwd) { return super::remote::call_as(cwd, "shell", serde_json::json!({"cwd": cwd, "cmd": cmd})) }
     use std::process::{Command, Stdio};
-    let mut c = Command::new("/bin/zsh").args(["-lc", cmd]).current_dir(cwd).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| e.to_string())?;
+    let mut c = Command::new(super::fsx::login_shell()).args(["-lc", cmd]).current_dir(cwd).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| e.to_string())?;
     let t0 = std::time::Instant::now();
     loop {
         if c.try_wait().map_err(|e| e.to_string())?.is_some() { break; }
@@ -57,8 +57,12 @@ pub fn start_dictation() {
 
 /// A desktop notification (run.rs notify), used when Claude finishes or needs you while Tern is in the background.
 pub fn notify(title: &str, body: &str) {
-    let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
-    let _ = std::process::Command::new("osascript").args(["-e", &format!("display notification \"{}\" with title \"{}\"", esc(body), esc(title))]).spawn();
+    #[cfg(target_os = "macos")] {
+        let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
+        let _ = std::process::Command::new("osascript").args(["-e", &format!("display notification \"{}\" with title \"{}\"", esc(body), esc(title))]).spawn();
+    }
+    // Linux: the desktop's notifications when there is a desktop (a server has none: nothing to show)
+    #[cfg(not(target_os = "macos"))] { let _ = std::process::Command::new("notify-send").args([title, body]).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn(); }
 }
 
 // The same helpers for a folder here or on another Mac (tern://): the other Mac runs them and answers.

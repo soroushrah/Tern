@@ -34,7 +34,7 @@ pub struct Snapshot { pub version: String, pub containers: Vec<Container>, pub i
 /// The docker command: on PATH, or where Homebrew, OrbStack and Docker Desktop put it (an app's PATH is short).
 pub fn docker_bin() -> String {
     let home = std::env::var("HOME").unwrap_or_default();
-    let cands = [format!("{home}/.orbstack/bin/docker"), "/opt/homebrew/bin/docker".into(), "/usr/local/bin/docker".into(), "/Applications/Docker.app/Contents/Resources/bin/docker".into(), "/Applications/OrbStack.app/Contents/MacOS/xbin/docker".into()];
+    let cands = [format!("{home}/.orbstack/bin/docker"), "/opt/homebrew/bin/docker".into(), "/usr/local/bin/docker".into(), "/usr/bin/docker".into(), "/Applications/Docker.app/Contents/Resources/bin/docker".into(), "/Applications/OrbStack.app/Contents/MacOS/xbin/docker".into()];
     if let Ok(p) = std::env::var("TERN_DOCKER_BIN") { return p }
     for d in std::env::var("PATH").unwrap_or_default().split(':') { let p = format!("{d}/docker"); if std::path::Path::new(&p).exists() { return p } }
     cands.into_iter().find(|p| std::path::Path::new(p).exists()).unwrap_or_else(|| "docker".into())

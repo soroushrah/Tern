@@ -540,7 +540,7 @@ impl Eng {
         }
         drop(tx);
         let pair = native_pty_system().openpty(PtySize { rows: 45, cols: 140, pixel_width: 0, pixel_height: 0 }).map_err(|e| e.to_string())?;
-        let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into());
+        let shell = std::env::var("SHELL").unwrap_or_else(|_| if cfg!(target_os = "macos") { "/bin/zsh".into() } else { "/bin/bash".into() });
         let mut cmd = CommandBuilder::new(shell);
         cmd.args(["-l", "-i", "-c", &cmdline]);
         cmd.cwd(&s.cwd);

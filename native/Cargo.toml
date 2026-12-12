@@ -9,7 +9,7 @@ name = "tern-native"
 path = "src/main.rs"
 
 [dependencies]
-gpui-kit = { version = "0.13", default-features = false, features = ["gpui-pre", "component", "assets"] }
+gpui-kit = { version = "0.13", default-features = false, features = ["gpui-pre", "component", "assets"], optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 notify = "9"
@@ -23,18 +23,13 @@ flate2 = "1"
 ignore = "0.4.35"
 toml = "0.8"
 lsp-types = { version = "0.97", features = ["proposed"] }
-gpui-base = { version = "0.13.0", default-features = false }
-vt100 = "0.15"
+gpui-base = { version = "0.13.0", default-features = false, optional = true }
+vt100 = { version = "0.15", optional = true }
 # the chat's list is a copy of GPUI's (src/ui/chat/vlist.rs): the same versions GPUI uses
-sum_tree = { version = "=0.3.16", package = "gpui-pre-sum-tree" }
-refineable = { version = "=0.3.16", package = "gpui-pre-refineable" }
+sum_tree = { version = "=0.3.16", package = "gpui-pre-sum-tree", optional = true }
+refineable = { version = "=0.3.16", package = "gpui-pre-refineable", optional = true }
 zip = { version = "2", default-features = false, features = ["deflate"] }
-objc2 = "0.6"
-objc2-foundation = { version = "0.3", features = ["NSData", "NSDictionary", "NSError", "NSString", "NSURL", "NSArray", "NSFileManager"] }
-objc2-app-kit = { version = "0.3", features = ["NSImage", "NSBitmapImageRep", "NSImageRep", "NSPasteboard"] }
-objc2-web-kit = { version = "0.3", features = ["WKWebView", "WKSnapshotConfiguration", "block2", "objc2-app-kit"] }
-block2 = "0.6"
-gpui-component = { version = "0.13", features = ["tree-sitter-php", "tree-sitter-html", "tree-sitter-java", "tree-sitter-kotlin", "tree-sitter-javascript", "tree-sitter-typescript", "tree-sitter-tsx", "tree-sitter-python", "tree-sitter-rust", "tree-sitter-markdown", "tree-sitter-yaml", "tree-sitter-sql", "tree-sitter-toml", "tree-sitter-css", "tree-sitter-bash"] }
+gpui-component = { version = "0.13", features = ["tree-sitter-php", "tree-sitter-html", "tree-sitter-java", "tree-sitter-kotlin", "tree-sitter-javascript", "tree-sitter-typescript", "tree-sitter-tsx", "tree-sitter-python", "tree-sitter-rust", "tree-sitter-markdown", "tree-sitter-yaml", "tree-sitter-sql", "tree-sitter-toml", "tree-sitter-css", "tree-sitter-bash"], optional = true }
 iroh = "1.7"
 argon2 = "0.5"
 hmac = "0.12"
@@ -49,13 +44,26 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 # Oracle through Oracle's Instant Client, loaded at run time only when an Oracle connection is used (Tern downloads it)
 oracle = "0.6"
 # the web panel: macOS's own WebKit (WKWebView) inside Tern's window
-wry = { version = "0.58", default-features = false, features = ["os-webview", "devtools", "mac-proxy"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", features = ["NSData", "NSDictionary", "NSError", "NSString", "NSURL", "NSArray", "NSFileManager"] }
+objc2-app-kit = { version = "0.3", features = ["NSImage", "NSBitmapImageRep", "NSImageRep", "NSPasteboard"], optional = true }
+objc2-web-kit = { version = "0.3", features = ["WKWebView", "WKSnapshotConfiguration", "block2", "objc2-app-kit"], optional = true }
+block2 = { version = "0.6", optional = true }
+wry = { version = "0.58", default-features = false, features = ["os-webview", "devtools", "mac-proxy"], optional = true }
+
+[features]
+# the window (GPUI, the web panel, the Mac window libraries); off: Tern's engine only (Tern Server, Linux)
+default = ["ui"]
+ui = ["dep:gpui-kit", "dep:gpui-base", "dep:gpui-component", "dep:sum_tree", "dep:refineable", "dep:vt100", "dep:wry", "dep:objc2-app-kit", "dep:objc2-web-kit", "dep:block2"]
 
 [profile.release]
 opt-level = 3
 debug = false
 
-[dev-dependencies]
+# the window's tests (UI tests) need GPUI's test platform: on the Mac only (Linux tests the engine)
+[target.'cfg(target_os = "macos")'.dev-dependencies]
 gpui-kit = { version = "0.13", default-features = false, features = ["gpui-pre", "component", "assets", "test-support"] }
 
 [build-dependencies]

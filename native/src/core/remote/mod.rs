@@ -47,8 +47,10 @@ pub fn join(id: &str, host_path: &str) -> String { format!("{SCHEME}{id}{host_pa
 
 /// This Mac's name, as others see it when it asks to come in ("Soroush's MacBook Pro").
 pub fn computer_name() -> String {
-    std::process::Command::new("scutil").args(["--get", "ComputerName"]).output().ok().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "Mac".into())
+    #[cfg(target_os = "macos")] { std::process::Command::new("scutil").args(["--get", "ComputerName"]).output().ok().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).filter(|s| !s.is_empty()).unwrap_or_else(|| "Mac".into()) }
+    // Linux: the machine's host name ("web-1")
+    #[cfg(not(target_os = "macos"))] { std::fs::read_to_string("/etc/hostname").ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+        .or_else(|| std::process::Command::new("hostname").output().ok().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).filter(|s| !s.is_empty())).unwrap_or_else(|| "Linux server".into()) }
 }
 
 /// The ID shown to people: the public key in hex, as iroh writes it.

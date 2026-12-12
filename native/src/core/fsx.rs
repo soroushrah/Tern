@@ -100,3 +100,9 @@ mod tests {
         assert_eq!(v, vec![("/r/a.php".into(), "M".into()), ("/r/b.txt".into(), "?".into()), ("/r/c.rs".into(), "A".into()), ("/r/new.rs".into(), "R".into())]);
     }
 }
+
+/// The user's login shell (its PATH, version managers, aliases): $SHELL, else zsh on a Mac and bash elsewhere.
+pub fn login_shell() -> String {
+    std::env::var("SHELL").ok().filter(|s| !s.is_empty() && std::path::Path::new(s).exists())
+        .unwrap_or_else(|| if cfg!(target_os = "macos") { "/bin/zsh".into() } else if std::path::Path::new("/bin/bash").exists() { "/bin/bash".into() } else { "/bin/sh".into() })
+}

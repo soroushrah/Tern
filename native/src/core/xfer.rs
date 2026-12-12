@@ -86,12 +86,16 @@ pub fn rename(from: &str, to: &str) -> Result<(), String> {
 }
 /// Into the Trash (macOS's own, so Finder's Put Back works too): (where it was, where it is now) for each, to undo.
 pub fn trash(paths: &[String]) -> Result<Vec<(String, String)>, String> {
-    use objc2_foundation::{NSFileManager, NSString, NSURL};
     // tests: a trash of their own (never yours)
     if let Ok(t) = std::env::var("TERN_TRASH_DIR") {
         std::fs::create_dir_all(&t).map_err(|e| e.to_string())?;
         return paths.iter().map(|p| { let to = Path::new(&t).join(format!("{}-{}", crate::core::store::uid(), base(p))); std::fs::rename(p, &to).map_err(|e| e.to_string())?; Ok((p.clone(), to.to_string_lossy().to_string())) }).collect()
     }
+    trash_os(paths)
+}
+#[cfg(target_os = "macos")]
+fn trash_os(paths: &[String]) -> Result<Vec<(String, String)>, String> {
+    use objc2_foundation::{NSFileManager, NSString, NSURL};
     let fm = NSFileManager::defaultManager();
     let mut out = vec![];
     for p in paths {
@@ -103,9 +107,34 @@ pub fn trash(paths: &[String]) -> Result<Vec<(String, String)>, String> {
     }
     Ok(out)
 }
+/// Linux: the freedesktop.org Trash (~/.local/share/Trash: files/ and info/*.trashinfo), as GNOME's and KDE's file
+/// managers use it, so their Restore works too. Put back (⌘Z) renames the item back.
+#[cfg(not(target_os = "macos"))]
+fn trash_os(paths: &[String]) -> Result<Vec<(String, String)>, String> {
+    let home = std::env::var("XDG_DATA_HOME").map(std::path::PathBuf::from).unwrap_or_else(|_| Path::new(&std::env::var("HOME").unwrap_or_default()).join(".local/share"));
+    let (files, info) = (home.join("Trash/files"), home.join("Trash/info"));
+    std::fs::create_dir_all(&files).map_err(|e| e.to_string())?; std::fs::create_dir_all(&info).map_err(|e| e.to_string())?;
+    let mut out = vec![];
+    for p in paths {
+        let name = free_name(|n| files.join(n).exists() || info.join(format!("{n}.trashinfo")).exists(), &base(p));
+        let abs = std::fs::canonicalize(p).map(|x| x.to_string_lossy().to_string()).unwrap_or(p.clone());
+        let enc: String = abs.bytes().map(|b| if b.is_ascii_alphanumeric() || b"/-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect();
+        let when = std::process::Command::new("date").arg("+%Y-%m-%dT%H:%M:%S").output().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
+        std::fs::write(info.join(format!("{name}.trashinfo")), format!("[Trash Info]\nPath={enc}\nDeletionDate={when}\n")).map_err(|e| e.to_string())?;
+        let to = files.join(&name);
+        if let Err(e) = std::fs::rename(p, &to) { let _ = std::fs::remove_file(info.join(format!("{name}.trashinfo"))); return Err(format!("{}: {e}", base(p))) }
+        out.push((p.clone(), to.to_string_lossy().to_string()));
+    }
+    Ok(out)
+}
 /// Put trashed items back where they were.
 pub fn untrash(items: &[(String, String)]) -> Result<(), String> {
-    for (orig, now) in items { if !now.is_empty() { rename(now, orig)?; } }
+    for (orig, now) in items {
+        if now.is_empty() { continue }
+        rename(now, orig)?;
+        // Linux: its .trashinfo goes too
+        #[cfg(not(target_os = "macos"))] { let p = Path::new(now); if let (Some(dir), Some(n)) = (p.parent().and_then(|d| d.parent()), p.file_name()) { let _ = std::fs::remove_file(dir.join("info").join(format!("{}.trashinfo", n.to_string_lossy()))); } }
+    }
     Ok(())
 }
 /// The project's folders (for "Move to…"), without the ones nobody moves things into (.git, node_modules, build output).

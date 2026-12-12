@@ -19,7 +19,9 @@ pub fn client_dir() -> PathBuf {
     if let Ok(d) = std::env::var("TERN_ORACLE_CLIENT_DIR") { return PathBuf::from(d) }
     PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".tern/oracle/instantclient")
 }
-pub fn client_installed() -> bool { client_dir().join("libclntsh.dylib").exists() }
+/// Oracle's client library: Instant Client of its own on a Mac (downloaded); on Linux the one installed on the machine
+/// (`libclntsh.so`, found by the system as usual) or in ~/.tern/oracle/instantclient.
+pub fn client_installed() -> bool { client_dir().join(if cfg!(target_os = "macos") { "libclntsh.dylib" } else { "libclntsh.so" }).exists() }
 
 /// Signed by Oracle, untouched.
 fn signed_by_oracle(lib: &std::path::Path) -> bool {
@@ -56,6 +58,8 @@ static INIT: Mutex<Option<Result<(), String>>> = Mutex::new(None);
 pub fn ensure_client() -> Result<(), String> {
     let mut g = INIT.lock().unwrap();
     if let Some(Ok(())) = g.as_ref() { return Ok(()) }
+    #[cfg(not(target_os = "macos"))] { let _ = install; let _ = signed_by_oracle; *g = Some(Ok(())); return Ok(()) } // Linux: Oracle's own installed client (the driver reports when it is missing)
+    #[allow(unreachable_code)]
     if !client_installed() { install()?; }
     if !signed_by_oracle(&client_dir().join("libclntsh.dylib")) { return Err(format!("Oracle Instant Client in {} is not signed by Oracle: not loaded. Remove that folder to download it again.", client_dir().display())) }
     let r = oracle::InitParams::new().oracle_client_lib_dir(client_dir()).map_err(err)?.init().map(|_| ()).map_err(err);

@@ -16,7 +16,7 @@ pub mod extras {
 pub fn claude_bin() -> String {
     if let Ok(b) = std::env::var("TERN_CLAUDE_BIN") { return b }
     let home = std::env::var("HOME").unwrap_or_default();
-    for c in [format!("{home}/.local/bin/claude"), "/opt/homebrew/bin/claude".into(), "/usr/local/bin/claude".into()] { if std::path::Path::new(&c).exists() { return c } }
-    if let Ok(o) = std::process::Command::new("/bin/zsh").args(["-lc", "command -v claude"]).output() { let p = String::from_utf8_lossy(&o.stdout).trim().to_string(); if !p.is_empty() { return p } }
+    for c in [format!("{home}/.local/bin/claude"), format!("{home}/.claude/local/claude"), "/opt/homebrew/bin/claude".into(), "/usr/local/bin/claude".into(), "/usr/bin/claude".into(), format!("{home}/.npm-global/bin/claude")] { if std::path::Path::new(&c).exists() { return c } }
+    if let Ok(o) = std::process::Command::new(crate::core::fsx::login_shell()).args(["-lc", "command -v claude"]).output() { let p = String::from_utf8_lossy(&o.stdout).trim().to_string(); if !p.is_empty() { return p } }
     "claude".into()
 }

@@ -306,7 +306,7 @@ async fn handle(req: Value) -> Result<String, String> {
             super::safety::read_only_ok(sql).map_err(|e| format!("Explain takes one read statement: {e}"))?;
             let v = run_op(&root, &c, DbOp::Explain { sql: sql.into() }).await?;
             let j = v.as_str().unwrap_or("").to_string();
-            Ok(format!("{}\n\nFull plan (JSON):\n{}", crate::ui::db::plan_summary(&j), j.chars().take(6000).collect::<String>()))
+            Ok(format!("{}\n\nFull plan (JSON):\n{}", crate::core::db::plan::plan_summary(&j), j.chars().take(6000).collect::<String>()))
         }
         "db_show" => {
             if !c.allow.read { return deny("read data") }

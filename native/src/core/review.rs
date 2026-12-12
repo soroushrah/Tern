@@ -1,0 +1,56 @@
+//! Review's data and git actions (no window): the diff of a request, reverting lines, rejecting or staging a file.
+//! They run where the files are: in Tern, or on another machine for a remote project.
+
+/// What to compare: `a` (a commit) against `b` (a commit) or, without `b`, the working tree.
+#[derive(Clone, PartialEq)]
+pub struct ReviewReq { pub title: String, pub cwd: String, pub a: String, pub b: Option<String>, pub files: Vec<(String, String)>, pub wt_sid: Option<String> }
+
+
+pub fn git_out(cwd: &str, args: &[&str]) -> String { std::process::Command::new("git").arg("-C").arg(cwd).args(args).output().map(|o| String::from_utf8_lossy(&o.stdout).to_string()).unwrap_or_default() }
+
+/// The unified diff text for a review request (untracked files included as new).
+pub fn patch_for(root: &str, req: Option<&ReviewReq>) -> String {
+    match req {
+        Some(r) => match &r.b { Some(b) => git_out(&r.cwd, &["diff", "--no-color", &r.a, b]), None => {
+            let mut p = git_out(&r.cwd, &["diff", "--no-color", &r.a]);
+            for f in git_out(&r.cwd, &["ls-files", "--others", "--exclude-standard"]).lines() { p.push_str(&git_out(&r.cwd, &["diff", "--no-color", "--no-index", "/dev/null", f])); }
+            p
+        } },
+        None => {
+            let mut p = git_out(root, &["diff", "--no-color", "HEAD"]);
+            for f in git_out(root, &["ls-files", "--others", "--exclude-standard"]).lines() { p.push_str(&git_out(root, &["diff", "--no-color", "--no-index", "/dev/null", f])); }
+            p
+        }
+    }
+}
+
+
+/// Revert the changes in lines a..=b of a file (of the new side, or the old side) in a folder; how many changes.
+/// Runs where the files are: here, or on the other Mac for a remote project.
+pub fn revert_lines(root: &str, file: &str, a: usize, b: usize, modified: bool) -> Result<usize, String> {
+        let patch = git_out(root, &["diff", "--no-color", "-U0", "HEAD", "--", &file]);
+        let mut head = String::new(); let mut hunks: Vec<(usize, usize, usize, usize, String)> = vec![]; // old start, old len, new start, new len, text
+        let re = regex::Regex::new(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@").unwrap();
+        for l in patch.split_inclusive('\n') {
+            if let Some(c) = re.captures(l) { let g = |i: usize, d: usize| c.get(i).map(|m| m.as_str().parse().unwrap_or(d)).unwrap_or(d); hunks.push((g(1, 0), g(2, 1), g(3, 0), g(4, 1), l.to_string())); }
+            else if let Some(h) = hunks.last_mut() { h.4.push_str(l); } else { head.push_str(l); }
+        }
+        let pick: Vec<&(usize, usize, usize, usize, String)> = hunks.iter().filter(|h| { let (s, n) = if modified { (h.2, h.3) } else { (h.0, h.1) }; let (s, e) = (s.max(1), s + n.max(1) - 1); s <= b && a <= e }).collect();
+        if pick.is_empty() || head.is_empty() { return Err("No change in the selected lines".into()) }
+        let p = format!("{head}{}", pick.iter().map(|h| h.4.clone()).collect::<String>());
+        let tmp = std::env::temp_dir().join(format!("tern-revert-{}-{}.patch", std::process::id(), crate::core::store::uid()));
+        let _ = std::fs::write(&tmp, p);
+        let r = crate::core::fsx::git(root, &["apply", "-R", "--unidiff-zero", &tmp.to_string_lossy()]);
+        let _ = std::fs::remove_file(tmp);
+        r.map(|_| pick.len()).map_err(|e| e.chars().take(160).collect())
+}
+
+/// Reject (back to HEAD, or delete if new) or stage a whole file; what to tell.
+pub fn file_act(root: &str, cur: &str, what: &str) -> Result<String, String> {
+    let name = cur.rsplit('/').next().unwrap_or("").to_string();
+    if what == "reject" {
+        let tracked = !git_out(root, &["ls-files", cur]).trim().is_empty();
+        if tracked { crate::core::fsx::git(root, &["restore", "--source=HEAD", "--staged", "--worktree", "--", cur])?; } else { std::fs::remove_file(format!("{root}/{cur}")).map_err(|e| e.to_string())?; }
+        Ok(format!("Reverted {name}"))
+    } else { crate::core::fsx::git(root, &["add", "--", cur])?; Ok(format!("Staged {name}")) }
+}
