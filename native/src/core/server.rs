@@ -106,6 +106,9 @@ pub fn main(args: &[String]) -> i32 {
         "pair" => pair(),
         "devices" => devices(),
         "remove" => remove(a.get(1).copied().unwrap_or("")),
+        "role" => set_role(a.get(1).copied().unwrap_or(""), a.get(2).copied().unwrap_or("")),
+        "key" => company_key(a.get(1).copied().unwrap_or("status")),
+        "usage" => usage(),
         "status" => status(),
         "doctor" => doctor(),
         "logs" => { let t = std::fs::read_to_string(dir().join("server.log")).unwrap_or_default(); let lines: Vec<&str> = t.lines().collect(); println!("{}", lines[lines.len().saturating_sub(200)..].join("\n")); Ok(()) }
@@ -126,6 +129,9 @@ const HELP: &str = "Tern Server: your projects, terminals and Claude Code on thi
   tern-server status               running or not, its ID and address, devices, Claude Code
   tern-server devices              the devices let in
   tern-server remove <name or ID>  take a device's access away (it is disconnected at once)
+  tern-server role <device> owner|member  owners may use this server's own Claude login; members use their own key or the company key
+  tern-server key set|clear|status the company's Claude API key for everyone (asked for, never on the command line)
+  tern-server usage                Claude's cost per person this month (Claude Code's estimate)
   tern-server doctor               what this machine has and lacks
   tern-server logs                 the last lines of its log
   tern-server service install      start with the machine (uninstall | status)
@@ -154,6 +160,7 @@ fn run() -> Result<(), String> {
             HostEv::Refused { name, id, why } => log(&format!("refused: {name} ({}): {why}", short(&id))),
             HostEv::WrongPassword { name, .. } => log(&format!("refused: {name}: wrong password")),
             HostEv::UpdateWanted { name } => { log(&format!("{name} asked for an update: it comes when nothing runs here")); UPDATE_WANTED.store(true, std::sync::atomic::Ordering::Relaxed); }
+            HostEv::Notice { title, text } => log(&format!("{title}: {text}")),
             HostEv::Ask { .. } | HostEv::AskEnded { .. } => {}
         }
     })?;
@@ -238,10 +245,53 @@ fn qr(s: &str) -> Option<String> {
 fn devices() -> Result<(), String> {
     let c = crate::core::remote::host_cfg();
     if c.trusted.is_empty() { println!("No device is let in yet: tern-server pair"); return Ok(()) }
-    for t in &c.trusted { println!("{:<28} {}  added {}  last seen {}", t.name, short(&t.id), ago(t.added_ms), if t.last_ms == 0 { "never".into() } else { ago(t.last_ms) }); }
+    for t in &c.trusted { println!("{:<28} {}  {:<6}  added {}  last seen {}", t.name, short(&t.id), if t.role == "member" { "member" } else { "owner" }, ago(t.added_ms), if t.last_ms == 0 { "never".into() } else { ago(t.last_ms) }); }
     Ok(())
 }
 fn ago(ms: u64) -> String { let s = now_ms().saturating_sub(ms) / 1000; if s < 120 { "just now".into() } else if s < 7200 { format!("{} min ago", s / 60) } else if s < 172800 { format!("{} h ago", s / 3600) } else { format!("{} days ago", s / 86400) } }
+fn set_role(who: &str, role: &str) -> Result<(), String> {
+    if who.trim().is_empty() || !["owner", "member"].contains(&role) { return Err("tern-server role <name or ID> owner|member (tern-server devices lists them)".into()) }
+    let w = who.to_lowercase(); let mut n = 0;
+    crate::core::remote::auth::HostCfg::edit_in(&crate::core::remote::dir(), |c| { for t in c.trusted.iter_mut().filter(|t| t.name.to_lowercase() == w || t.id.starts_with(&w)) { t.role = role.into(); n += 1; } });
+    if n == 0 { return Err(format!("No device \"{who}\" (tern-server devices lists them)")) }
+    println!("{n} device(s) now {role}{}", if role == "member" { ": their sessions use their own Claude API key or the company key, never this server's own login" } else { "" });
+    Ok(())
+}
+fn company_key(op: &str) -> Result<(), String> {
+    use crate::core::remote::host::{company_key, COMPANY_KEY};
+    match op {
+        "set" => {
+            // asked for, not typed on the command line (it would stay in the shell's history)
+            eprint!("The company's Claude API key (from console.anthropic.com; input hidden): ");
+            let k = read_hidden()?;
+            if !k.trim().starts_with("sk-") { return Err("That does not look like a Claude API key (they start with sk-)".into()) }
+            crate::core::db::keychain::set(COMPANY_KEY, k.trim())?;
+            println!("\nSet. Sessions of devices without their own key use it (a running Claude keeps what it started with).");
+            Ok(())
+        }
+        "clear" => { crate::core::db::keychain::set(COMPANY_KEY, "")?; println!("Cleared: members need their own key now"); Ok(()) }
+        _ => { println!("{}", if company_key().is_some() { "A company key is set (kept in this server's private secrets file)" } else { "No company key: owners use this server's Claude login, members their own key" }); Ok(()) }
+    }
+}
+fn read_hidden() -> Result<String, String> {
+    use std::io::BufRead;
+    let tty = std::io::IsTerminal::is_terminal(&std::io::stdin());
+    let mut t: libc::termios = unsafe { std::mem::zeroed() };
+    if tty { unsafe { libc::tcgetattr(0, &mut t); let mut q = t; q.c_lflag &= !libc::ECHO; libc::tcsetattr(0, libc::TCSANOW, &q); } }
+    let mut line = String::new(); let r = std::io::stdin().lock().read_line(&mut line);
+    if tty { unsafe { libc::tcsetattr(0, libc::TCSANOW, &t); } }
+    r.map_err(|e| e.to_string())?; Ok(line.trim().to_string())
+}
+fn usage() -> Result<(), String> {
+    let v: serde_json::Value = std::fs::read_to_string(dir().join("remote/usage.json")).or_else(|_| std::fs::read_to_string(dir().join("usage.json"))).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+    let Some(months) = v.as_object().filter(|m| !m.is_empty()) else { println!("No Claude use recorded yet"); return Ok(()) };
+    for (m, people) in months.iter().rev().take(3) {
+        println!("{m}");
+        for (_, p) in people.as_object().into_iter().flatten() { println!("  {:<28} ${:>8.2}  {} turns  ({})", p["name"].as_str().unwrap_or("?"), p["cost"].as_f64().unwrap_or(0.0), p["turns"].as_u64().unwrap_or(0), p["account"].as_str().unwrap_or("")); }
+    }
+    println!("(Claude Code's own estimate; the Anthropic Console has the real figures for API keys)");
+    Ok(())
+}
 fn remove(who: &str) -> Result<(), String> {
     if who.trim().is_empty() { return Err("tern-server remove <name or ID> (tern-server devices lists them)".into()) }
     let hdir = crate::core::remote::dir();

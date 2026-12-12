@@ -599,6 +599,11 @@ impl Workspace {
         col.into_any_element()
     }
     pub fn inbox_state(&mut self, iid: &str, state: &str, cx: &mut Context<Self>) {
+        // an item of a team on another machine: changed there (the mirror changes at once)
+        if let Some(root) = self.saved.projects.iter().find(|p| p.inbox.iter().any(|x| x.id == iid)).map(|p| p.id.clone()).and_then(|pid| self.server_team(&pid)) {
+            let op = match state { "approved" => "approve", "dismissed" => "dismiss", "seen" => "seen", _ => "" };
+            if !op.is_empty() { let (r, id, op) = (root.clone(), iid.to_string(), op.to_string()); std::thread::spawn(move || { let _ = crate::core::remote::call(&r, "inbox_act", serde_json::json!({ "root": r, "id": id, "op": op })); }); }
+        }
         for p in self.saved.projects.iter_mut() { if let Some(x) = p.inbox.iter_mut().find(|x| x.id == iid) { x.state = state.into(); } }
         self.persist(); cx.notify();
     }
@@ -719,6 +724,12 @@ impl Workspace {
     /// The same, giving the new task's id.
     pub fn inbox_send_back_task(&mut self, iid: &str, comment: &str, cx: &mut Context<Self>) -> Result<String, String> {
         let Some((pid, item)) = self.saved.projects.iter().find_map(|p| p.inbox.iter().find(|x| x.id == iid).map(|x| (p.id.clone(), x.clone()))) else { return Err("No such item".into()) };
+        if let Some(root) = self.server_team(&pid) {
+            let r = crate::core::remote::call(&root, "inbox_act", serde_json::json!({ "root": root, "id": iid, "op": "send_back", "comment": comment }))?;
+            if let Some(x) = self.project_by_id_mut(&pid).and_then(|p| p.inbox.iter_mut().find(|x| x.id == iid)) { x.state = "sent back".into(); }
+            cx.notify(); let _ = item;
+            return Ok(r.as_str().unwrap_or("").to_string())
+        }
         let Some(sid) = item.sid.clone() else { return Err("No session did this work".into()) };
         let from = item.task.as_ref().and_then(|t| self.saved.projects.iter().find(|p| p.id == pid).and_then(|p| p.team.iter().find(|x| &x.id == t))).map(|x| x.from.clone()).filter(|f| !f.is_empty() && f != &sid);
         let title = format!("Changes: {}", item.title.split(" · ").last().unwrap_or(&item.title).chars().take(60).collect::<String>());

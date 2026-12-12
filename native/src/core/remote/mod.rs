@@ -9,6 +9,7 @@
 //! or one its user allows when asked. Claude, files and git then run there; the Mac you sit at shows them.
 //! A remote project's paths are `tern://<ID><path on that Mac>`.
 pub mod proto;
+pub mod serverteam;
 pub mod auth;
 pub mod host;
 pub mod client;
@@ -731,7 +732,7 @@ fn forget_rsess(sid: &str) { if let Some(m) = RSESS.lock().unwrap().as_mut() { m
 pub struct RemoteSession {
     pub sid: String, pub cwd: String, #[serde(default)] pub title: String, #[serde(default)] pub mode: String, #[serde(default)] pub effort: String,
     #[serde(default)] pub model: String, #[serde(default)] pub claude_id: String, #[serde(default)] pub rev: u64, #[serde(default)] pub last: u64,
-    #[serde(default)] pub by: String, #[serde(default)] pub role: String,
+    #[serde(default)] pub by: String, #[serde(default)] pub role: String, #[serde(default)] pub project: String,
     #[serde(default)] pub running: bool, #[serde(default)] pub busy: bool, #[serde(default)] pub waiting: bool, #[serde(default)] pub devices: u64,
 }
 /// The sessions the machine keeps for a folder of it (tern://…) and its subfolders. Older Terns keep none: empty.
@@ -1870,6 +1871,105 @@ done
             let tabs = b.call(Op::Call { f: "srv_tabs".into(), args: serde_json::json!({"root": root}) }).await.unwrap();
             assert_eq!(tabs, serde_json::json!([]));
             b.close();
+            let _ = (std::fs::remove_dir_all(&p.hdir), std::fs::remove_dir_all(&p.gdir));
+        });
+        let _ = std::fs::remove_dir_all(bin.parent().unwrap());
+    }
+
+    #[test]
+    fn the_server_runs_the_team_with_or_without_a_device() {
+        let _one = RV64_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let bin = tmp("claude-team").join("claude");
+        // a stand-in Claude: a task → it writes a file and reports; a report → it thanks; anything else → ok
+        std::fs::write(&bin, r#"#!/bin/sh
+echo '{"type":"system","subtype":"init","session_id":"cid-team"}'
+while read l; do
+  case "$l" in
+    *"Task from"*) echo "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"tool_use\",\"id\":\"w1\",\"name\":\"Write\",\"input\":{\"file_path\":\"$PWD/a.txt\",\"content\":\"x\"}},{\"type\":\"text\",\"text\":\"done: fixed it\"}]}}"; echo '{"type":"result","subtype":"success","total_cost_usd":0.02}';;
+    *"Report from"*) echo '{"type":"assistant","message":{"content":[{"type":"text","text":"thanks"}]}}'; echo '{"type":"result","subtype":"success","total_cost_usd":0.01}';;
+    *) echo '{"type":"assistant","message":{"content":[{"type":"text","text":"ok"}]}}'; echo '{"type":"result","subtype":"success"}';;
+  esac
+done
+"#).unwrap();
+        use std::os::unix::fs::PermissionsExt; std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        super::rt().block_on(async {
+            let p = pair("team", &bin.to_string_lossy(), Some(true)).await;
+            let proj = p.hdir.join("app"); std::fs::create_dir_all(&proj).unwrap();
+            let root = proj.to_string_lossy().to_string();
+            let ev: Arc<Mutex<Vec<(String, SessEv)>>> = Default::default();
+            let a = link(&p, None, ev.clone());
+            until(&a, |s| s.online()).await;
+            for (sid, title) in [("m1", "Manager"), ("w1", "Worker")] {
+                a.start(sid, vec![], root.clone(), String::new()).await.unwrap();
+                a.call(Op::Call { f: "sess_note".into(), args: serde_json::json!({ "sid": sid, "title": title, "project": root }) }).await.unwrap();
+            }
+            let state = |a: &Link| { let (a, r) = (a.clone(), root.clone()); async move { a.call(Op::Call { f: "team_state".into(), args: serde_json::json!({ "root": r }) }).await.unwrap() } };
+            let reports = |e: &Arc<Mutex<Vec<(String, SessEv)>>>| e.lock().unwrap().iter().filter(|(s, x)| s == "m1" && matches!(x, SessEv::Line(l) if l.contains("tern_echo") && l.contains("Report from"))).count();
+            // 1. the manager hands the worker a task: it starts, its answer is the report (back to the manager), the
+            //    Inbox gets it with the file it changed
+            a.call(Op::Call { f: "team_send".into(), args: serde_json::json!({ "root": root, "from": "m1", "to": "w1", "title": "Fix it", "brief": "Fix the thing" }) }).await.unwrap();
+            for _ in 0..200 { if reports(&ev) >= 1 { break } tokio::time::sleep(Duration::from_millis(30)).await; }
+            let st = state(&a).await;
+            assert_eq!(st["tasks"][0]["status"], "done", "{st}");
+            assert!(st["inbox"][0]["summary"].as_str().unwrap().contains("done: fixed it") && st["inbox"][0]["files"][0].as_str().unwrap().ends_with("a.txt"), "{st}");
+            assert_eq!(reports(&ev), 1, "the report reached the manager");
+            assert!(ev.lock().unwrap().iter().any(|(s, x)| s == "m1" && matches!(x, SessEv::Line(l) if l.contains("Tern's checks: none set"))), "the report says no checks ran");
+            // 2. checks that fail, with one fix round: the work goes back to the worker, then the report says they fail
+            let r = super::host::ask_guest("m1", "tern_project_checks", &serde_json::json!({ "checks": ["exit 1"], "fix_tries": 1 }), 10).await.unwrap();
+            assert!(r.contains("exit 1") && r.contains("fix rounds 1"), "{r}");
+            a.call(Op::Call { f: "team_send".into(), args: serde_json::json!({ "root": root, "from": "m1", "to": "w1", "title": "Again", "brief": "Do it again" }) }).await.unwrap();
+            for _ in 0..300 { if reports(&ev) >= 2 { break } tokio::time::sleep(Duration::from_millis(50)).await; }
+            let st = state(&a).await;
+            let titles: Vec<String> = st["tasks"].as_array().unwrap().iter().map(|t| t["title"].as_str().unwrap().to_string()).collect();
+            assert!(titles.contains(&"Fix the checks (1/1)".to_string()), "a fix round went to the worker: {titles:?}");
+            assert!(ev.lock().unwrap().iter().any(|(s, x)| s == "m1" && matches!(x, SessEv::Line(l) if l.contains("1 of 1 fail"))), "the report says the checks fail");
+            // 3. the laptop closes: the manager's Claude still hands out work, the worker does it, the report comes back
+            a.close(); drop(a);
+            for _ in 0..100 { if p.host.watched("m1") == Some(false) { break } tokio::time::sleep(Duration::from_millis(30)).await; }
+            let _ = super::host::ask_guest("m1", "tern_project_checks", &serde_json::json!({ "checks": [] }), 10).await;
+            let r = super::host::ask_guest("m1", "tern_send", &serde_json::json!({ "to": "Worker", "title": "Third", "task": "One more", "wait_seconds": 20 }), 60).await.unwrap();
+            assert!(r.contains("done") && r.contains("done: fixed it"), "with no device, a waited task's report is the answer: {r}");
+            let s = super::host::ask_guest("m1", "tern_sessions", &serde_json::json!({}), 10).await.unwrap();
+            assert!(s.contains("Worker") && s.contains("Manager"), "{s}");
+            let ib = super::host::ask_guest("m1", "tern_inbox", &serde_json::json!({}), 10).await.unwrap();
+            assert!(ib.contains("Third") && ib.contains("Again"), "{ib}");
+            // usage per person is kept (Claude Code's cost per turn)
+            let u: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(p.hdir.join("usage.json")).unwrap()).unwrap();
+            let total: f64 = u.as_object().unwrap().values().flat_map(|m| m.as_object().unwrap().values()).map(|e| e["cost"].as_f64().unwrap()).sum();
+            // (Claude Code's cost is a running total per Claude; each turn adds what it grew by)
+            assert!(total >= 0.03 - 1e-9, "{u}");
+            let _ = (std::fs::remove_dir_all(&p.hdir), std::fs::remove_dir_all(&p.gdir));
+        });
+        let _ = std::fs::remove_dir_all(bin.parent().unwrap());
+    }
+
+    #[test]
+    fn a_member_never_runs_on_the_owners_login() {
+        let bin = tmp("claude-cred").join("claude");
+        // a stand-in Claude that says which key it got (the last 4 characters) and whether commands are scrubbed
+        std::fs::write(&bin, "#!/bin/sh\nk=$(printf %s \"$ANTHROPIC_API_KEY\" | tail -c 4)\necho \"{\\\"type\\\":\\\"system\\\",\\\"subtype\\\":\\\"init\\\",\\\"session_id\\\":\\\"c\\\",\\\"key\\\":\\\"[$k]\\\",\\\"scrub\\\":\\\"$CLAUDE_CODE_SUBPROCESS_ENV_SCRUB\\\"}\"\nwhile read l; do :; done\n").unwrap();
+        use std::os::unix::fs::PermissionsExt; std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        super::rt().block_on(async {
+            let p = pair("cred", &bin.to_string_lossy(), Some(true)).await;
+            let root = p.hdir.to_string_lossy().to_string();
+            // a Tern Server with an owner (another device) and this device as a member
+            let me = p.gep.id().to_string();
+            p.host.update(|c| { c.server = true; c.trusted = vec![super::auth::Trusted { id: "owner-device".into(), name: "Owner".into(), added_ms: 1, last_ms: 1, role: "owner".into() }, super::auth::Trusted { id: me.clone(), name: "Ann".into(), added_ms: 2, last_ms: 2, role: "member".into() }]; });
+            let ev: Arc<Mutex<Vec<(String, SessEv)>>> = Default::default();
+            let a = link(&p, None, ev.clone());
+            until(&a, |s| s.online()).await;
+            // no key of her own, no company key: refused, with what to do
+            let e = a.start("k1", vec![], root.clone(), String::new()).await.unwrap_err();
+            assert!(e.contains("owner") && e.contains("API key"), "{e}");
+            // her own key: used, alone, and Claude's commands do not see it
+            a.call(Op::Call { f: "my_key".into(), args: serde_json::json!({ "key": "sk-ant-test-ANN1" }) }).await.unwrap();
+            a.start("k2", vec![], root.clone(), String::new()).await.unwrap();
+            for _ in 0..100 { if ev.lock().unwrap().iter().any(|(s, _)| s == "k2") { break } tokio::time::sleep(Duration::from_millis(30)).await; }
+            let init = ev.lock().unwrap().iter().find_map(|(s, x)| if let (true, SessEv::Line(l)) = (s == "k2", x) { Some(l.clone()) } else { None }).unwrap_or_default();
+            assert!(init.contains("[ANN1]") && init.contains("\"scrub\":\"1\""), "{init}");
+            let list = a.call(Op::Call { f: "sessions".into(), args: serde_json::json!({ "root": root }) }).await.unwrap();
+            assert!(list.as_array().unwrap().iter().any(|e| e["sid"] == "k2" && e["account"] == "Laptop's key"), "the session says whose account: {list}");
+            a.stop("k2").await; a.close();
             let _ = (std::fs::remove_dir_all(&p.hdir), std::fs::remove_dir_all(&p.gdir));
         });
         let _ = std::fs::remove_dir_all(bin.parent().unwrap());
