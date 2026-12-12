@@ -36,10 +36,13 @@ pub struct Cfg {
     #[serde(default)] pub auto_update: bool,
     /// its name as devices see it (default: the machine's host name)
     #[serde(default)] pub name: Option<String>,
+    /// the address devices reach it at (host or IP, with :port), for a server behind NAT (most cloud machines): put in
+    /// pairing strings instead of the address of its own network card
+    #[serde(default)] pub address: Option<String>,
 }
 fn default_port() -> u16 { DEFAULT_PORT }
 fn yes() -> bool { true }
-impl Default for Cfg { fn default() -> Self { Cfg { port: DEFAULT_PORT, relays: true, lan: false, auto_update: false, name: None } } }
+impl Default for Cfg { fn default() -> Self { Cfg { port: DEFAULT_PORT, relays: true, lan: false, auto_update: false, name: None, address: None } } }
 pub fn load_cfg() -> Cfg { std::fs::read_to_string(dir().join("server.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default() }
 fn save_cfg(c: &Cfg) -> Result<(), String> { std::fs::create_dir_all(dir()).map_err(|e| e.to_string())?; std::fs::write(dir().join("server.json"), serde_json::to_string_pretty(c).unwrap_or_default()).map_err(|e| e.to_string()) }
 
@@ -51,16 +54,36 @@ pub fn log(line: &str) {
     let _ = std::fs::create_dir_all(dir());
     let f = dir().join("server.log");
     // kept short: past 5 MB the older half goes
-    if std::fs::metadata(&f).is_ok_and(|m| m.len() > 5 * 1024 * 1024) { if let Ok(t) = std::fs::read_to_string(&f) { let _ = std::fs::write(&f, &t[t.len() / 2..]); } }
+    if std::fs::metadata(&f).is_ok_and(|m| m.len() > 5 * 1024 * 1024) {
+        // the newer half, from a line start (never inside a character)
+        if let Ok(b) = std::fs::read(&f) { let mid = b.len() / 2; let cut = b[mid..].iter().position(|c| *c == b'\n').map(|i| mid + i + 1).unwrap_or(b.len()); let _ = std::fs::write(&f, &b[cut..]); }
+    }
     if let Ok(mut fh) = std::fs::OpenOptions::new().create(true).append(true).open(&f) { let _ = writeln!(fh, "{} {line}", stamp()); }
-    eprintln!("{line}");
+    // in a terminal also on the screen (a service's output file would only grow)
+    if unsafe { libc::isatty(2) } == 1 { eprintln!("{line}"); }
 }
 fn pid_file() -> PathBuf { dir().join("server.pid") }
-/// The pid of the running server, if one runs.
+fn lock_file() -> PathBuf { dir().join("server.lock") }
+/// The pid of the running server, if one runs: a server holds a lock on server.lock while it serves (a number in a
+/// file left by a server that was killed, then given to another program after a reboot, never counts).
 pub fn running_pid() -> Option<u32> {
-    let pid: u32 = std::fs::read_to_string(pid_file()).ok()?.trim().parse().ok()?;
-    alive(pid).then_some(pid)
+    use std::os::unix::io::AsRawFd;
+    let f = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(lock_file()).ok()?;
+    let held = unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0;
+    if !held { unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_UN); } return None }
+    std::fs::read_to_string(pid_file()).ok().and_then(|t| t.trim().parse().ok()).filter(|p| alive(*p))
 }
+/// Take the serving lock for this process (kept until it exits); false when another server holds it.
+fn take_lock() -> bool {
+    use std::os::unix::io::AsRawFd;
+    let Ok(f) = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(lock_file()) else { return false };
+    if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 { return false }
+    std::mem::forget(f); // held for as long as this process runs
+    true
+}
+/// SIGTERM / SIGINT: devices are told at once (they reconnect in a second, not after half a minute), then it ends.
+static STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+extern "C" fn on_stop(_: libc::c_int) { STOP.store(true, std::sync::atomic::Ordering::SeqCst); }
 /// A process is there (signal 0: no `kill` command needed — a minimal Linux has none).
 pub fn alive(pid: u32) -> bool {
     if pid == 0 || !unsafe { libc::kill(pid as libc::pid_t, 0) == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM) } { return false }
@@ -88,6 +111,7 @@ pub fn main(args: &[String]) -> i32 {
         "update" => crate::core::server_svc::update(true),
         "port" => set_port(a.get(1).copied().unwrap_or("")),
         "relays" => set_relays(a.get(1).copied().unwrap_or("")),
+        "address" => set_address(a.get(1).copied().unwrap_or("")),
         "id" => { println!("{}", crate::core::remote::my_id()); Ok(()) }
         "version" | "--version" | "-V" => { println!("Tern Server {}", crate::core::update::current()); Ok(()) }
         _ => { println!("{}", HELP); Ok(()) }
@@ -106,11 +130,15 @@ const HELP: &str = "Tern Server: your projects, terminals and Claude Code on thi
   tern-server update               the newest version, checked and swapped in
   tern-server port <number>        the UDP port it listens on (default 47490)
   tern-server relays on|off        n0's lookup and relays (reachable by ID alone, and through firewalls)
+  tern-server address <host:port>  the address put in pairing strings (a server behind NAT: its public one; auto: its own)
   tern-server run                  serve now, in this terminal (what the service runs)";
 
 /// Serve until stopped.
 fn run() -> Result<(), String> {
-    if let Some(pid) = running_pid() { if pid != std::process::id() { return Err(format!("Tern Server runs already (pid {pid}). tern-server status tells more.")) } }
+    std::fs::create_dir_all(dir()).map_err(|e| e.to_string())?;
+    if !take_lock() { return Err(format!("Tern Server runs already{}. tern-server status tells more.", running_pid().map(|p| format!(" (pid {p})")).unwrap_or_default())) }
+    unsafe { libc::signal(libc::SIGTERM, on_stop as usize); libc::signal(libc::SIGINT, on_stop as usize); }
+    if unsafe { libc::geteuid() } == 0 { log("warning: running as root — every paired device can do anything on this machine. Run it as a normal user (the projects' owner)."); }
     let cfg = load_cfg();
     *crate::core::remote::SERVER_NET.lock().unwrap() = Some(crate::core::remote::ServerNet { port: cfg.port, relays: cfg.relays });
     let name = cfg.name.clone().unwrap_or_else(crate::core::remote::computer_name);
@@ -137,7 +165,7 @@ fn run() -> Result<(), String> {
     let mut seen = std::fs::metadata(hdir.join("host.json")).and_then(|m| m.modified()).ok();
     let mut last_update_look = now_ms();
     loop {
-        std::thread::sleep(std::time::Duration::from_secs(2));
+        for _ in 0..10 { if STOP.load(std::sync::atomic::Ordering::SeqCst) { break } std::thread::sleep(std::time::Duration::from_millis(200)); }
         let now = std::fs::metadata(hdir.join("host.json")).and_then(|m| m.modified()).ok();
         if now != seen { seen = now; host.reload(); }
         // an update a device asked for, or auto-update once an hour: when no Claude turn runs here
@@ -146,7 +174,7 @@ fn run() -> Result<(), String> {
             last_update_look = now_ms(); UPDATE_WANTED.store(false, std::sync::atomic::Ordering::Relaxed);
             if let Err(e) = crate::core::server_svc::update(false) { if asked { log(&format!("update: {e}")); } }
         }
-        if !std::path::Path::new(&pid_file()).exists() { log("stopped (its pid file was removed)"); return Ok(()) }
+        if STOP.load(std::sync::atomic::Ordering::SeqCst) { log("stopping"); host.disconnect_all(); std::thread::sleep(std::time::Duration::from_millis(300)); let _ = std::fs::remove_file(pid_file()); return Ok(()) }
     }
 }
 static UPDATE_WANTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -162,11 +190,11 @@ fn pair() -> Result<(), String> {
     let hdir = crate::core::remote::dir();
     let code = crate::core::remote::auth::new_pair_code(&hdir, now_ms());
     let id = crate::core::remote::my_id();
-    let addr = public_addr(cfg.port);
+    let addr = cfg.address.clone().map(|a| if a.contains(':') { a } else { format!("{a}:{}", cfg.port) }).or_else(|| public_addr(cfg.port));
     let s = pairing_string(&id, &code, addr.as_deref());
     println!("Pairing string (valid 10 minutes, for one device):\n\n  {s}\n");
     if let Some(q) = qr(&s) { println!("{q}"); }
-    println!("In Tern on your laptop: the globe in the status bar → Connect to a server… → paste it (or type the ID and the code {code}).");
+    println!("In Tern on your laptop: the globe in the project tab bar → Connect to a Mac or server… → paste it (or type the ID and the code {code}).");
     if running_pid().is_none() { println!("\nTern Server is not running yet: tern-server service install (or tern-server run)."); }
     log("a pairing code was made");
     Ok(())
@@ -209,13 +237,11 @@ fn ago(ms: u64) -> String { let s = now_ms().saturating_sub(ms) / 1000; if s < 1
 fn remove(who: &str) -> Result<(), String> {
     if who.trim().is_empty() { return Err("tern-server remove <name or ID> (tern-server devices lists them)".into()) }
     let hdir = crate::core::remote::dir();
-    let mut c = crate::core::remote::host_cfg();
-    let before = c.trusted.len();
     let w = who.to_lowercase();
-    c.trusted.retain(|t| !(t.id.starts_with(&w) || t.name.to_lowercase() == w));
-    let n = before - c.trusted.len();
+    let mut n = 0;
+    // under the same lock the running server takes for its own changes: never undone by a device connecting meanwhile
+    crate::core::remote::auth::HostCfg::edit_in(&hdir, |c| { let before = c.trusted.len(); c.trusted.retain(|t| !(t.id.starts_with(&w) || t.name.to_lowercase() == w)); n = before - c.trusted.len(); });
     if n == 0 { return Err(format!("No device \"{who}\" (tern-server devices lists them)")) }
-    c.save_in(&hdir);
     log(&format!("removed: {who} ({n} device{})", if n == 1 { "" } else { "s" }));
     println!("Removed {n} device{}; {} disconnected at once if connected.", if n == 1 { "" } else { "s" }, if n == 1 { "it is" } else { "they are" });
     Ok(())
@@ -249,6 +275,7 @@ fn doctor() -> Result<(), String> {
     Ok(())
 }
 fn set_port(p: &str) -> Result<(), String> { let n: u16 = p.parse().map_err(|_| "tern-server port <1024–65535>".to_string())?; if n < 1024 { return Err("Use a port of 1024 or more".into()) } let mut c = load_cfg(); c.port = n; save_cfg(&c)?; println!("Port {n} (UDP). Restart Tern Server to use it: tern-server service restart"); Ok(()) }
+fn set_address(v: &str) -> Result<(), String> { let mut c = load_cfg(); c.address = if v.is_empty() || v == "auto" { None } else { Some(v.to_string()) }; save_cfg(&c)?; println!("{}", match &c.address { Some(a) => format!("Pairing strings now say {a} (the address devices reach this server at)."), None => "Pairing strings say this machine's own address again.".into() }); Ok(()) }
 fn set_relays(v: &str) -> Result<(), String> { let mut c = load_cfg(); c.relays = match v { "on" => true, "off" => false, _ => return Err("tern-server relays on|off".into()) }; save_cfg(&c)?; println!("n0 relays {v}. Restart Tern Server to use it: tern-server service restart"); Ok(()) }
 
 #[cfg(test)]
@@ -307,7 +334,6 @@ mod tests {
     /// panics, the file is never shortened, and every later line panics too (the start line of `run` among them: the
     /// service then restarts for ever). A device not let in chooses its name, so anyone with the ID can cause it.
     #[test]
-    #[ignore = "review 0.6.2: fails until log() cuts at a line (or character) boundary"]
     fn the_log_is_shortened_at_any_length_of_non_ascii_text() {
         with_dir("log", |d| {
             let line = "2026-12-12 10:00:00 refused: Zoë’s MacBook Pro (3f9a1c22b7): no pairing code on the server\n";
@@ -325,7 +351,6 @@ mod tests {
     /// belongs to another program then, `tern-server run` says "runs already" and the service restarts for ever; and
     /// `service restart` / `uninstall` / `update` send that other program SIGTERM.
     #[test]
-    #[ignore = "review 0.6.2: fails until the pid file is checked against the process (or replaced by a lock)"]
     fn a_pid_file_left_from_before_a_reboot_is_not_a_running_server() {
         with_dir("pid", |d| {
             // process 1 (init / launchd) lives on every machine and is not Tern Server
@@ -342,7 +367,10 @@ mod tests {
             let mut c = std::process::Command::new("true").spawn().unwrap(); let pid = c.id(); let _ = c.wait();
             std::fs::write(d.join("server.pid"), pid.to_string()).unwrap();
             assert_eq!(running_pid(), None, "ended");
+            // this process's number counts only while it holds the serving lock (a server serving)
             std::fs::write(d.join("server.pid"), std::process::id().to_string()).unwrap();
+            assert_eq!(running_pid(), None, "a number without the lock");
+            assert!(take_lock());
             assert_eq!(running_pid(), Some(std::process::id()));
         });
     }

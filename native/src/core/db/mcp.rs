@@ -199,7 +199,7 @@ static WEB_NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::ne
 /// The window's answer to a web request.
 pub fn web_reply(n: u64, r: Result<String, String>) { if let Some(tx) = WEB_REQS.lock().unwrap().as_mut().and_then(|m| m.remove(&n)) { let _ = tx.send(r); } }
 /// How long a window tool may take: a run waits for its task (up to 10 minutes), the rest answer at once.
-pub fn wait_secs(tool: &str, args: &Value) -> u64 { match tool { "tern_run" => args["wait_seconds"].as_u64().unwrap_or(120).min(600) + 30, "tern_send" => args["wait_seconds"].as_u64().unwrap_or(0).min(1800) + 30, _ => 30 } }
+pub fn wait_secs(tool: &str, args: &Value) -> u64 { match tool { "tern_remote" => 45, "tern_run" => args["wait_seconds"].as_u64().unwrap_or(120).min(600) + 30, "tern_send" => args["wait_seconds"].as_u64().unwrap_or(0).min(1800) + 30, _ => 30 } }
 pub async fn ask_window(tool: &str, args: &Value, secs: u64) -> Result<String, String> {
     let n = WEB_NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let (tx, rx) = tokio::sync::oneshot::channel();

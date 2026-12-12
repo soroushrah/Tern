@@ -73,12 +73,14 @@ impl Workspace {
                 };
                 let l = match remote::link_with(&id, pw.clone()) { Ok(l) => l, Err(e) => return reply(Err(e)) };
                 if pw.is_none() { l.retry(None); }
-                // answer when connected, refused or after 30 s
-                cx.spawn(async move |_w, cx| {
+                // answer when connected, refused or after 30 s (waited on the network's own runtime)
+                let _ = cx;
+                remote::rt().spawn(async move {
                     let mut rx = l.watch();
-                    let st = cx.background_executor().spawn(async move { let end = std::time::Instant::now() + std::time::Duration::from_secs(30); loop { let s = rx.borrow().clone(); if s.online() || matches!(s, LinkState::Denied(_)) || std::time::Instant::now() > end { return s } let _ = futures::executor::block_on(async { tokio::time::timeout(std::time::Duration::from_millis(500), rx.changed()).await }); } }).await;
+                    let end = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+                    let st = loop { let s = rx.borrow_and_update().clone(); if s.online() || matches!(s, LinkState::Denied(_)) { break s } if tokio::time::timeout_at(end, rx.changed()).await.is_err() { break l.state() } };
                     reply(match st { LinkState::Online { host, home, version, .. } => Ok(format!("Connected to {host} (Tern {version}); its home folder is {home}. Open a folder there with op open.")), LinkState::Denied(w) => Err(format!("Not let in: {w}")), s => Err(format!("Not connected yet: {s:?}")) });
-                }).detach();
+                });
             }
             "status" => {
                 let Some(id) = a["machine"].as_str().and_then(|m| find(self, m)) else { return reply(Err("No such machine (op list shows them)".into())) };

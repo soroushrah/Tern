@@ -26,8 +26,10 @@ is the Tern app started as `Tern --server`.
 ## Pairing a device
 
 - On the server: `tern-server pair`. It prints a pairing string `tern-pair:<ID>:<CODE>:<address:port>` and the same as
-  a QR code. The code is valid for 10 minutes, works for one device, and ends after 5 wrong tries.
-- In Tern on the laptop: the globe in the status bar → "Connect to a Mac or server…" → paste the pairing string into
+  a QR code. The code is valid for 10 minutes, works for one device (two knocking at the same moment: one gets it), and
+  ends after 5 wrong tries. Behind NAT (most cloud machines) set the address devices reach it at once:
+  `tern-server address <public-host-or-IP>[:port]` (`auto` goes back to the machine's own address).
+- In Tern on the laptop: the globe in the project tab bar → "Connect to a Mac or server…" → paste the pairing string into
   the first box (or the server's ID there and the code in the second box) → Connect. Then pick a folder on the server
   ("Open this folder"): it opens as a project.
 - A device not paired is refused at once: "This is a Tern Server: pair this device first. On the server run
@@ -47,11 +49,23 @@ is the Tern app started as `Tern --server`.
     cron is there.
   - macOS: the LaunchAgent above.
 - `tern-server service status | restart | uninstall`; `tern-server run` serves in the terminal (what the service runs).
+  On a stop (systemd, launchd, Ctrl-C) it tells connected devices first, so they reconnect within a second.
 - `tern-server status`: running or not, version, name, ID, address, devices, Claude Code, service.
 - `tern-server doctor`: Claude Code (installed, version, signed in), git, the shells it uses, the UDP port, relays,
   docker / node, the service.
 - `tern-server logs`: the last 200 lines of `~/.tern/server/server.log` (start, devices connecting and leaving, pairing,
   refusals, updates).
+
+## Security
+
+- A paired device can do what the server's user can do on that machine (files, terminals, Claude with its permissions),
+  as with SSH access. Pair only your own devices, remove the ones you no longer use, and run Tern Server as a normal user
+  that owns the projects (it warns in its log when it runs as root).
+- The connection is end-to-end encrypted; the ID is the server's key (`~/.tern/server/remote/key`, mode 600). Back up
+  `~/.tern/server` to keep its ID (devices then stay paired after a reinstall); someone with that key can pose as it.
+- The log (`tern-server logs`) records starts, pairing, devices connecting, leaving and refused, removals and updates.
+- Updates are checked against the SHA-256 the GitHub release lists (no separate signature yet), and are downloaded into a
+  folder only this user can open.
 
 ## Network
 
@@ -89,8 +103,11 @@ is the Tern app started as `Tern --server`.
 
 ## Limits (0.6.2)
 
+- A Mac used as a server keeps running the version it started with after the app updates itself: restart it
+  (`Tern --server service restart`).
 - With the laptop closed, Claude sessions on the server keep running (as on another Mac) but the Agents area, the
   Inbox, automations and Tern's tools that need a window wait for a window (coming in 0.6.3–0.6.6).
 - Pages through the server: requests to the server's localhost reach its dev servers as `localhost` (Vite, Rails and
-  Django accept them); a live-reload socket opened through a tunnel (CONNECT) is passed as it is.
+  Django accept them), also inside the Web panel's tunnels; each request then has a connection of its own. Answers are
+  not changed back: a redirect to `http://localhost:<port>` leaves the tunnel's address; https to localhost passes as is.
 - x86_64 and aarch64 Linux with glibc 2.31 or newer; no Alpine (musl) build yet.

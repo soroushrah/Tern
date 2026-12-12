@@ -14,14 +14,16 @@ pub const DOCS: &str = "https://docs.claude.com/en/docs/claude-code/setup";
 impl Workspace {
     /// At start-up, when Tern comes back to the front while something is wrong, and after a session failed to start.
     pub fn check_claude_health(&mut self, cx: &mut Context<Self>) {
-        if std::env::var("TERN_NO_ENGINE").is_ok() || self.chat.health_checking { return } // tests set the state themselves
+        if std::env::var("TERN_NO_ENGINE").is_ok() { return } // tests set the state themselves
+        // each check is numbered: an answer that comes after a newer check started (another project) is dropped
+        self.chat.health_gen += 1; let nth = self.chat.health_gen;
         self.chat.health_checking = true;
         // the machine the shown project is on: this Mac, or a server / another Mac (its Claude Code runs the sessions)
         let root = self.project().map(|p| p.root.clone()).filter(|r| crate::core::remote::is_remote(r));
         self.chat.health_on = root.as_ref().map(|r| self.machine_name(r));
         cx.spawn(async move |w, cx| {
             let h = cx.background_executor().spawn(async move { match root { Some(r) => crate::core::remote::call(&r, "health", serde_json::json!({})).ok().and_then(|v| Health::from_json(&v)).unwrap_or(Health::Ok { version: String::new() }), None => claude_health::check() } }).await;
-            let _ = w.update(cx, |w, cx| { w.chat.health_checking = false; w.set_health(h, cx); });
+            let _ = w.update(cx, |w, cx| { if w.chat.health_gen != nth { return } w.chat.health_checking = false; w.set_health(h, cx); });
         }).detach();
     }
     pub fn set_health(&mut self, h: Health, cx: &mut Context<Self>) {

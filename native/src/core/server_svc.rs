@@ -21,7 +21,9 @@ fn out(cmd: &str, args: &[&str]) -> String { Command::new(cmd).args(args).output
 fn user() -> String { std::env::var("USER").ok().filter(|u| !u.is_empty()).unwrap_or_else(|| out("id", &["-un"])) }
 /// The login shell's PATH (a service has a bare one: Claude Code, node, docker must be found as in a terminal).
 fn login_path() -> String {
-    let p = out(&crate::core::fsx::login_shell(), &["-lc", "echo $PATH"]);
+    // after a marker: a profile that prints a greeting does not end up in it
+    let raw = out(&crate::core::fsx::login_shell(), &["-lc", "printf '\n__TERN_PATH__%s\n' \"$PATH\""]);
+    let p = raw.lines().find_map(|l| l.strip_prefix("__TERN_PATH__")).unwrap_or("").to_string();
     let base = if p.is_empty() { std::env::var("PATH").unwrap_or_default() } else { p };
     format!("{}/.local/bin:{base}", home())
 }
@@ -80,7 +82,7 @@ fn install() -> Result<(), String> {
         return Ok(())
     }
     if systemd_user() {
-        let unit = format!("[Unit]\nDescription=Tern Server\nAfter=network-online.target\n\n[Service]\nExecStart={exe_s} run\nRestart=always\nRestartSec=3\nEnvironment=PATH={}\nEnvironment=SHELL={}\nEnvironment=HOME={}\n\n[Install]\nWantedBy=default.target\n", login_path(), crate::core::fsx::user_shell(), home());
+        let unit = format!("[Unit]\nDescription=Tern Server\nAfter=network-online.target\n\n[Service]\nExecStart=\"{exe_s}\" run\nRestart=always\nRestartSec=3\nEnvironment=\"PATH={}\"\nEnvironment=\"SHELL={}\"\nEnvironment=\"HOME={}\"\n\n[Install]\nWantedBy=default.target\n", login_path(), crate::core::fsx::user_shell(), home());
         let p = unit_path();
         std::fs::create_dir_all(p.parent().unwrap()).map_err(|e| e.to_string())?;
         std::fs::write(&p, unit).map_err(|e| e.to_string())?;
@@ -119,6 +121,15 @@ fn uninstall() -> Result<(), String> {
     println!("Removed: Tern Server is stopped and no longer starts by itself. Its folder ~/.tern/server (ID, devices) is kept.");
     Ok(())
 }
+/// Restart from inside the server (an update it made itself): with a service, ending is enough (systemd and launchd
+/// start it again); without one it starts the new program first (the serving lock is let go as this one ends).
+pub fn restart_self() -> ! {
+    crate::core::server::log("restarting into the new version");
+    let _ = std::fs::remove_file(crate::core::server::dir().join("server.pid"));
+    let managed = cfg!(target_os = "macos") || unit_path().exists();
+    if !managed { if let Ok(exe) = exe() { let log = crate::core::server::dir().join("service.out"); let _ = Command::new("sh").args(["-c", &format!("sleep 1; exec setsid \"$0\" run >> \"$1\" 2>&1 < /dev/null &"), &exe.to_string_lossy(), &log.to_string_lossy()]).spawn(); } }
+    std::process::exit(0)
+}
 fn restart() -> Result<(), String> {
     if cfg!(target_os = "macos") { return if ok("launchctl", &["kickstart", "-k", &format!("gui/{}/{LABEL}", out("id", &["-u"]))]) { Ok(()) } else { Err("Not installed as a service (tern-server service install)".into()) } }
     if unit_path().exists() { return if ok("systemctl", &["--user", "restart", UNIT]) { Ok(()) } else { Err("systemctl could not restart it".into()) } }
@@ -137,12 +148,15 @@ pub fn update(interactive: bool) -> Result<(), String> {
     let url = std::env::var("TERN_UPDATE_URL").unwrap_or_else(|_| "https://github.com/soroushrah/Tern/releases/latest/download/latest.json".into());
     let latest: serde_json::Value = serde_json::from_str(&out("curl", &["-fsSL", "--connect-timeout", "15", &url])).map_err(|_| "Could not read the newest version from GitHub (network?)".to_string())?;
     let v = latest["version"].as_str().unwrap_or("").to_string();
+    if !v.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-') || v.is_empty() { return Err("The newest version's name is not a version: not used".into()) }
     if !crate::core::update::newer(&v, crate::core::update::current()) { if interactive { println!("Up to date (Tern Server {}).", crate::core::update::current()); } return Ok(()) }
     let b = &latest["server"][build_name()];
     let (Some(file), Some(sum)) = (b["url"].as_str(), b["sha256"].as_str()) else { return Err(format!("Tern {v} has no Tern Server for {} yet", build_name())) };
     if interactive { println!("Updating to Tern Server {v}…"); }
-    let tmp = std::env::temp_dir().join(format!("tern-server-{v}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&tmp); std::fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
+    // a folder only this user can open, new each time (another user of the machine cannot put a program in it)
+    let tmp = crate::core::server::dir().join("update");
+    let _ = std::fs::remove_dir_all(&tmp);
+    { use std::os::unix::fs::DirBuilderExt; std::fs::DirBuilder::new().recursive(false).mode(0o700).create(&tmp).map_err(|e| format!("Could not make {}: {e}", tmp.display()))?; }
     let tgz = tmp.join("tern-server.tar.gz");
     if !ok("curl", &["-fsSL", "--connect-timeout", "20", "-o", &tgz.to_string_lossy(), file]) { return Err("The download failed".into()) }
     let got = { use sha2::Digest; let b = std::fs::read(&tgz).map_err(|e| e.to_string())?; sha2::Sha256::digest(&b).iter().map(|x| format!("{x:02x}")).collect::<String>() };
@@ -159,6 +173,10 @@ pub fn update(interactive: bool) -> Result<(), String> {
     crate::core::server::log(&format!("updated to {v}"));
     if interactive { println!("Updated to {v}."); }
     // the running server restarts into it (the service starts it again; without one it is started anew)
-    if crate::core::server::running_pid().is_some() { let _ = restart(); }
+    match crate::core::server::running_pid() {
+        Some(pid) if pid == std::process::id() => restart_self(),
+        Some(_) => { let _ = restart(); }
+        None => {}
+    }
     Ok(())
 }

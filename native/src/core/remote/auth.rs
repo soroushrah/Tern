@@ -82,6 +82,21 @@ pub fn pair_code(dir: &Path, now: u64) -> Option<PairCode> {
     if p.until_ms <= now || p.tries >= TRIES { let _ = std::fs::remove_file(dir.join("pair.json")); return None }
     Some(p)
 }
+/// Take the code for one knock (renamed away: a second device knocking at the same moment finds none); given back
+/// with `give_back_pair_code` when the knock did not use it.
+pub fn take_pair_code(dir: &Path, now: u64) -> Option<PairCode> {
+    let taken = dir.join(format!("pair.taken-{}-{}", std::process::id(), random_hex(4)));
+    std::fs::rename(dir.join("pair.json"), &taken).ok()?;
+    let p: Option<PairCode> = std::fs::read_to_string(&taken).ok().and_then(|t| serde_json::from_str(&t).ok());
+    let _ = std::fs::remove_file(&taken);
+    p.filter(|p| p.until_ms > now && p.tries < TRIES)
+}
+/// Put a taken code back (a wrong try counted), unless a new one was made meanwhile or it is used up.
+pub fn give_back_pair_code(dir: &Path, mut p: PairCode, wrong: bool) {
+    if wrong { p.tries += 1; }
+    if p.tries >= TRIES || dir.join("pair.json").exists() { return }
+    write_private(&dir.join("pair.json"), &serde_json::to_string(&p).unwrap_or_default());
+}
 pub fn pair_used(dir: &Path) { let _ = std::fs::remove_file(dir.join("pair.json")); }
 pub fn pair_wrong(dir: &Path, mut p: PairCode) { p.tries += 1; if p.tries >= TRIES { pair_used(dir) } else { write_private(&dir.join("pair.json"), &serde_json::to_string(&p).unwrap_or_default()); } }
 fn write_private(f: &Path, text: &str) {
@@ -91,6 +106,17 @@ fn write_private(f: &Path, text: &str) {
     if let Ok(mut fh) = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp) { use std::io::Write; let _ = fh.write_all(text.as_bytes()); let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600)); let _ = std::fs::rename(&tmp, f); }
 }
 impl HostCfg {
+    /// Change it as it is on disk now, under a lock shared with other processes (`tern-server remove` writes it while
+    /// the server runs): a change made elsewhere is never written over. The new settings are returned.
+    pub fn edit_in(dir: &Path, f: impl FnOnce(&mut HostCfg)) -> HostCfg {
+        use std::os::unix::io::AsRawFd;
+        let _ = std::fs::create_dir_all(dir);
+        let lock = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(dir.join("host.lock")).ok();
+        if let Some(l) = &lock { unsafe { libc::flock(l.as_raw_fd(), libc::LOCK_EX); } }
+        let mut c = HostCfg::load_in(dir); f(&mut c); c.save_in(dir);
+        if let Some(l) = &lock { unsafe { libc::flock(l.as_raw_fd(), libc::LOCK_UN); } }
+        c
+    }
     pub fn load_in(dir: &Path) -> HostCfg { std::fs::read_to_string(dir.join("host.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default() }
     pub fn save_in(&self, dir: &Path) {
         let _ = std::fs::create_dir_all(dir);
@@ -196,14 +222,15 @@ mod tests {
     /// never ends. (Eight knocks at once also count as one.) 31^12 codes make guessing hopeless anyway; the limit just
     /// does not hold as the manual says.
     #[test]
-    #[ignore = "review 0.6.2: fails until wrong tries are counted under one lock in the server (not from a copy)"]
     fn five_wrong_tries_end_a_code_even_when_one_of_them_was_slow() {
         let d = tmp("slow");
         let _ = new_pair_code(&d, 1_000);
-        let slow = pair_code(&d, 1_001).unwrap();                                   // challenged, answers later
-        for _ in 0..TRIES - 1 { pair_wrong(&d, pair_code(&d, 1_001).unwrap()); }    // four wrong tries meanwhile
-        pair_wrong(&d, slow);                                                       // the fifth
-        assert!(pair_code(&d, 1_001).is_none(), "five wrong tries end the code");
+        // (fixed: a knock takes the code; others knocking meanwhile find none, and each wrong answer counts once)
+        let slow = take_pair_code(&d, 1_001).unwrap();
+        assert!(take_pair_code(&d, 1_001).is_none(), "a second knock at the same moment finds no code");
+        give_back_pair_code(&d, slow, true);
+        for _ in 0..TRIES - 1 { let c = take_pair_code(&d, 1_001).unwrap(); give_back_pair_code(&d, c, true); }
+        assert!(take_pair_code(&d, 1_001).is_none(), "five wrong tries end the code");
         let _ = std::fs::remove_dir_all(d);
     }
     /// The comment above PAIR_ABC says 32 letters and 60 bits; it has 31 (59.4 bits). Noted in the review; this keeps

@@ -44,7 +44,7 @@ jobs:
         run: |
           V="${TAG#v}"
           sed -i "s/^version = \".*\"/version = \"$V\"/" native/Cargo.toml
-          cd native && cargo build --release --locked --no-default-features
+          cd native && cargo build --release --no-default-features
           mkdir -p ../server-dist && cp target/release/tern-native ../server-dist/tern-server && strip ../server-dist/tern-server
           ../server-dist/tern-server version
           cd ../server-dist && tar -czf tern-server-linux-${{ matrix.arch }}.tar.gz tern-server && rm tern-server

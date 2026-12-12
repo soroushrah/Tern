@@ -33,7 +33,7 @@ Order of checks for each incoming connection:
 
 ## Connecting to a Mac (guest side)
 
-- Globe button in the project tab bar ("Connect to a Mac…"). With known Macs it opens a menu "YOUR MACS": each Mac with a green (online) or grey dot, its name, "short ID · connected · direct, same network, 12 ms" or "· click to connect"; "Disconnect" for an online Mac, "✕" to forget an offline one; "+ Connect to a new Mac…".
+- Globe button in the project tab bar ("Connect to a Mac or server…"). With known Macs and servers it opens a menu "MACS AND SERVERS": each Mac with a green (online) or grey dot, its name, "short ID · connected · direct, same network, 12 ms" or "· click to connect"; "Disconnect" for an online Mac, "✕" to forget an offline one; "+ Connect to a Mac or server…" (the dialog "Connect to a Mac or server": the ID or a server's pairing string, and a password or pairing code).
 - Dialog "Connect to a Mac": the other Mac's ID ("The other Mac's ID (Settings → Remote access there)") and "Password (only if it has one)", then "Connect". Errors: "Paste the other Mac's ID first", "That is this Mac's own ID…", "That is not a Tern ID (64 letters and digits…)".
 - While asked: "Waiting for the other Mac to let you in. Someone there must click Allow." If a password was typed but the other Mac has none, the password is not used and the text says so.
 - Once in: "Pick a folder on <host name>": starts in that Mac's home folder, subfolders only (hidden ones left out), "↑ Up", then "Open this folder" adds it as a project. Footer: "Claude, files, git, terminals, builds and language servers of this project run on the other Mac."

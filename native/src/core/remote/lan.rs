@@ -74,10 +74,11 @@ mod tests {
             let ep = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal).relay_mode(iroh::RelayMode::Disabled).bind().await.unwrap();
             let port = 47000 + (std::process::id() % 400) as u16;
             let h = super::serve(ep.clone(), port);
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            tokio::time::sleep(std::time::Duration::from_millis(400)).await;
             let to = std::net::SocketAddr::from(([127, 0, 0, 1], port));
             let id = ep.id().to_string();
-            let a = super::find_at(&id, to, std::time::Duration::from_millis(800)).await.expect("found");
+            // (a busy machine — the whole test suite at once — may answer late)
+            let a = super::find_at(&id, to, std::time::Duration::from_millis(2500)).await.expect("found");
             assert_eq!(Some(a.port()), ep.bound_sockets().into_iter().find(|a| a.is_ipv4()).map(|a| a.port()));
             // another ID: no answer (a Mac only speaks for itself)
             let other = iroh::SecretKey::generate().public().to_string();

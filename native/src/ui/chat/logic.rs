@@ -124,6 +124,8 @@ pub struct Live {
     pub health_on: Option<String>,
     /// the shown project moved to another machine: its Claude Code is checked at the next frame
     pub health_recheck: bool,
+    /// the number of the newest Claude Code check (older answers are dropped)
+    pub health_gen: u64,
     pub health_checking: bool,
     pub health_polling: bool,
     /// "Not now" on the signed-out card

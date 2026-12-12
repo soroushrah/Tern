@@ -50,7 +50,7 @@ pub fn as_local(head: &[u8], port: u16) -> Vec<u8> {
         if i == 0 {
             let mut p = l.splitn(3, ' ');
             let (m, t, v) = (p.next().unwrap_or(""), p.next().unwrap_or(""), p.next().unwrap_or("HTTP/1.1"));
-            let path = t.split("://").nth(1).map(|r| r.find('/').map(|i| &r[i..]).unwrap_or("/")).unwrap_or(t);
+            let path = match t.strip_prefix("http://").or_else(|| t.strip_prefix("https://")) { Some(r) => r.find('/').map(|i| &r[i..]).unwrap_or("/"), None => t };
             out.push_str(&format!("{m} {path} {v}\r\n"));
             continue
         }
@@ -114,7 +114,20 @@ async fn serve_http(mut s: tokio::net::TcpStream, link: super::client::Link) -> 
         Ok(x) => x,
         Err(e) => { s.write_all(format!("HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nThe other Mac could not reach {host}:{port} ({e})\n").as_bytes()).await?; return Ok(()) }
     };
-    if connect {
+    if connect && host.eq_ignore_ascii_case(LOCAL_ALIAS) {
+        // the Web panel tunnels every page (plain http too): the request inside, read here, reaches the dev server as
+        // one from its own browser; the tunnel then ends with that answer (the next request comes in a new one)
+        s.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n").await?;
+        let end = head.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+        let mut inner = head[end..].to_vec();
+        while !inner.windows(4).any(|w| w == b"\r\n\r\n") && inner.len() < 64 * 1024 {
+            let n = s.read(&mut buf).await?; if n == 0 { break }
+            inner.extend_from_slice(&buf[..n]);
+        }
+        // TLS (https) or anything not HTTP passes as it is
+        let http = inner.first().is_some_and(|b| b.is_ascii_uppercase()) && inner.windows(4).any(|w| w == b"\r\n\r\n");
+        send.write_all(&if http { as_local(&inner, port) } else { inner }).await.map_err(std::io::Error::other)?;
+    } else if connect {
         s.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n").await?;
         let end = head.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
         if head.len() > end { send.write_all(&head[end..]).await.map_err(std::io::Error::other)?; }
@@ -164,7 +177,6 @@ mod local_tests {
     /// REVIEW 0.6.2, bug: the path is taken with `split("://").nth(1)`, which stops at the next "://": an address
     /// inside the query (a sign-in redirect, an image proxy: `?next=http://…`) is cut off.
     #[test]
-    #[ignore = "review 0.6.2: fails until as_local takes everything after the first ://host"]
     fn an_address_inside_the_query_stays_whole() {
         let req = b"GET http://localhost.tern:3000/login?next=http://localhost.tern:3000/admin/users HTTP/1.1\r\nHost: localhost.tern:3000\r\n\r\n";
         let out = String::from_utf8(super::as_local(req, 3000)).unwrap();

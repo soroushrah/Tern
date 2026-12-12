@@ -2322,7 +2322,6 @@ fn tree_shortcuts_act_on_files_not_the_open_file(cx: &mut TestAppContext) {
 /// new connection. Claude's tool call then gets no answer.
 /// Expected: list → nothing yet; connect to a machine that lets this one in → "Connected to …"; list → that machine.
 #[gpui_kit::test]
-#[ignore = "review 0.6.2: panics until tool_remote waits inside remote::rt() (or with the executor's own timer)"]
 fn claudes_tern_remote_tool_connects_and_lists(cx: &mut TestAppContext) {
     let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let home = crate::core::remote::testkit::home("tool-remote", "/usr/bin/false");

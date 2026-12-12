@@ -24,7 +24,11 @@ install -m 755 "$T/tern-server" "$HOME/.local/bin/tern-server"
 TS="$HOME/.local/bin/tern-server"
 say "Installed: $("$TS" version) in $TS"
 case ":$PATH:" in *":$HOME/.local/bin:"*) ;; *) say "(add ~/.local/bin to your PATH to type just tern-server: echo 'export PATH=\"\$HOME/.local/bin:\$PATH\"' >> ~/.profile)" ;; esac
-if [ "${TERN_NO_SERVICE:-}" != 1 ]; then "$TS" service install || say "The service did not start: $TS doctor tells more"; fi
+if [ "${TERN_NO_SERVICE:-}" != 1 ]; then
+  # installed again while it runs: the running one becomes the new one
+  if "$TS" status 2>/dev/null | grep -q '^Running'; then "$TS" service restart || true; fi
+  "$TS" service install || say "The service did not start: $TS doctor tells more"
+fi
 say ""
 "$TS" doctor || true
 say ""

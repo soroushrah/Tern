@@ -116,7 +116,7 @@ impl Workspace {
         let at = self.remote.menu_at.unwrap_or(gpui_kit::point(px(200.), px(12.)));
         let mut col = div().absolute().occlude().left((at.x - px(16.)).max(px(8.))).top(px(46.)).w(px(320.)).max_w(gpui_kit::relative(0.9)).p(px(4.)).flex().flex_col().rounded(px(10.)).bg(t.modal).border_1().border_color(t.bd2).shadow_lg()
             .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| cx.stop_propagation());
-        if !macs.is_empty() { col = col.child(div().px(px(10.)).pt(px(6.)).pb(px(4.)).text_size(px(11.5)).font_weight(FontWeight::SEMIBOLD).text_color(t.fa).child("YOUR MACS")); }
+        if !macs.is_empty() { col = col.child(div().px(px(10.)).pt(px(6.)).pb(px(4.)).text_size(px(11.5)).font_weight(FontWeight::SEMIBOLD).text_color(t.fa).child("MACS AND SERVERS")); }
         for (i, m) in macs.iter().enumerate() {
             let st = self.remote.states.get(&m.id).cloned();
             let online = st.as_ref().is_some_and(|s| s.online());
@@ -130,7 +130,7 @@ impl Workspace {
                 .on_click(cx.listener(move |w, _, window, cx| w.remote_quick(&id1, window, cx))));
         }
         if !macs.is_empty() { col = col.child(div().h(px(1.)).my(px(4.)).bg(t.bd)); }
-        col = col.child(item("rmac-new".into()).child(icon("plus", 13., t.mu)).child(div().text_color(t.tx).child("Connect to a new Mac…")).on_click(cx.listener(|w, _, window, cx| { w.remote.menu = false; w.open_remote(window, cx); })));
+        col = col.child(item("rmac-new".into()).child(icon("plus", 13., t.mu)).child(div().text_color(t.tx).child("Connect to a Mac or server…")).on_click(cx.listener(|w, _, window, cx| { w.remote.menu = false; w.open_remote(window, cx); })));
         Some(col.into_any_element())
     }
     /// The Mac being worked on: who is connected now, and Disconnect (it must be let in again).

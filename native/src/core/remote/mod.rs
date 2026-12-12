@@ -714,7 +714,9 @@ mod link_tests {
             assert!(matches!(until(&l2, |s| matches!(s, LinkState::Denied(_))).await, LinkState::Denied(_)));
             // five wrong tries end a new code
             let c3 = super::auth::new_pair_code(&p.hdir, now_ms());
-            for _ in 0..5 { l2.retry(Some("WRNG-WRNG-WRNG".into())); tokio::time::sleep(Duration::from_millis(400)).await; }
+            // each wrong try answered before the next (a slow machine must not run them together)
+            let wrong = |p: &Pair| p.asks.lock().unwrap().iter().filter(|e| matches!(e, HostEv::Refused { why, .. } if why == "wrong pairing code")).count();
+            for i in 0..5 { l2.retry(Some("WRNG-WRNG-WRNG".into())); for _ in 0..200 { if wrong(&p) > i { break } tokio::time::sleep(Duration::from_millis(50)).await; } }
             l2.retry(Some(c3)); tokio::time::sleep(Duration::from_millis(600)).await;
             assert!(!l2.state().online(), "the code ended after five wrong tries");
             l2.close();
@@ -846,7 +848,6 @@ mod link_tests {
     /// REVIEW 0.6.2, bug: "works for one device". Two devices that knock in the same moment both read pair.json
     /// before either answered; both answers are checked against the copy each read, so both are let in for good.
     #[test]
-    #[ignore = "review 0.6.2: fails until the code is taken (removed) under a lock before the device is trusted"]
     fn one_pairing_code_lets_in_one_device_when_two_come_at_once() {
         super::rt().block_on(async {
             let p = pair("srv-race", "/usr/bin/false", None).await;
@@ -867,7 +868,6 @@ mod link_tests {
     /// 2 s later. A device that connects in between makes the server save its own list ("last seen"), which still has
     /// the removed device: the removal is undone, and `remove` had answered "Removed 1 device".
     #[test]
-    #[ignore = "review 0.6.2: fails until the server reads host.json again before each save (or remove asks the server)"]
     fn a_removed_device_stays_removed_when_another_connects_before_the_server_looked() {
         super::rt().block_on(async {
             let p = pair("srv-rm", "/usr/bin/false", None).await;
@@ -927,7 +927,6 @@ mod link_tests {
     /// test `a_page_loads_through_the_other_mac` says the same). `serve_http` rewrites only requests that are not
     /// CONNECT: the page's request still arrives as `Host: localhost.tern:<port>` and Vite answers "Blocked request".
     #[test]
-    #[ignore = "review 0.6.2: fails until the first request inside a CONNECT tunnel to localhost.tern is rewritten too"]
     fn a_page_in_the_web_panels_tunnel_reaches_the_dev_server_as_localhost() {
         super::rt().block_on(async {
             let p = pair("socks-tun", "/usr/bin/false", Some(true)).await;
