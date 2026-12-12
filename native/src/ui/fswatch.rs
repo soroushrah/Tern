@@ -1,0 +1,121 @@
+//! The tree, git's colours and open files follow changes made outside Tern: Finder, a terminal, git, Claude's shell
+//! commands, the other Mac. A local project is watched (core/fswatch.rs: one batch a moment after the first change);
+//! a project on another Mac is asked every 2 s while Tern is in front; coming back to Tern, the toolbar's reload button
+//! and Reload All from Disk (⌥⌘Y) read every shown folder again.
+use crate::core::{fswatch, remote};
+use crate::theme::Theme;
+use crate::ui::kit::*;
+use crate::ui::shell::Workspace;
+use gpui_kit::prelude::*;
+use gpui_kit::{div, px, AnyElement, Context, FontWeight};
+
+/// Folders whose changes alone do not make Tern read git's status again (they are ignored by git almost always).
+const NOISY: &[&str] = &["node_modules", "target", ".build", "build", "dist", ".next", "vendor", "Pods", ".gradle", "DerivedData", ".venv", "__pycache__", ".cache"];
+
+impl Workspace {
+    /// Once at start: the watcher wakes the window through the queue remote and database answers use; another Mac's
+    /// project is asked what changed every 2 s.
+    pub fn fs_start(&mut self, cx: &mut Context<Self>) {
+        fswatch::on_wake(|root| remote::emit_db(format!("fs\u{1}{root}"), Ok(serde_json::Value::Null)));
+        cx.spawn(async move |w, cx| loop {
+            cx.background_executor().timer(std::time::Duration::from_secs(2)).await;
+            if w.update(cx, |w, cx| w.fs_remote_poll(cx)).is_err() { break }
+        }).detach();
+    }
+    /// Watch the shown project (the one before stops being watched).
+    pub fn fs_watch(&mut self, root: &str) {
+        if self.tree.watched.as_deref() == Some(root) { return }
+        if let Some(old) = self.tree.watched.take() { fswatch::unwatch(&old); }
+        if remote::is_remote(root) || root.is_empty() { return }
+        if fswatch::watch(root).is_ok() { self.tree.watched = Some(root.to_string()); self.tree.seq = fswatch::changes(root, u64::MAX).seq; }
+    }
+    /// The watcher saw a change: read the batch a moment later (a storm of changes is one read).
+    pub fn fs_wake(&mut self, cx: &mut Context<Self>) {
+        if self.tree.due { return }
+        self.tree.due = true;
+        cx.spawn(async move |w, cx| { cx.background_executor().timer(std::time::Duration::from_millis(250)).await; let _ = w.update(cx, |w, cx| { w.tree.due = false; w.fs_flush(cx); }); }).detach();
+    }
+    /// Read what changed in the watched project since the last read and show it.
+    pub fn fs_flush(&mut self, cx: &mut Context<Self>) {
+        let Some(root) = self.tree.watched.clone() else { return };
+        let c = fswatch::changes(&root, self.tree.seq);
+        // its watcher started again (numbers from 0): read everything shown
+        if c.seq < self.tree.seq { self.tree.seq = c.seq; self.fs_resync(cx); return }
+        self.tree.seq = c.seq;
+        self.fs_apply(&root, &c.paths, c.git, c.all, cx);
+    }
+    /// Changed paths: their folders that the tree shows are read again (a removed folder leaves it), open files reload
+    /// (unsaved edits are kept and the file says it changed on disk; a deleted one says so), git's colours follow.
+    pub fn fs_apply(&mut self, root: &str, paths: &[String], git: bool, all: bool, cx: &mut Context<Self>) {
+        if all { self.fs_resync(cx); return }
+        if paths.is_empty() && !git { return }
+        let dirs: Vec<String> = fswatch::dirs_of(paths).into_iter().filter(|d| self.tree.dirs.contains_key(d)).collect();
+        for d in &dirs { self.tree.load(d); }
+        if paths.iter().any(|p| self.editors.docs.contains_key(p)) { self.reload_clean(cx); }
+        let quiet = |p: &str| p.strip_prefix(root).unwrap_or(p).split('/').any(|seg| NOISY.contains(&seg));
+        if git || !dirs.is_empty() || paths.iter().any(|p| !quiet(p)) { self.fs_git(cx); }
+        cx.notify();
+    }
+    /// git's status again, at most once a second (the last change of a burst is always read).
+    fn fs_git(&mut self, cx: &mut Context<Self>) {
+        let now = crate::core::team::now();
+        if now.saturating_sub(self.tree.git_at) >= 1000 { self.tree.git_at = now; self.refresh_git(); return }
+        if self.tree.git_at > now { return } // one is already waiting
+        let wait = 1000 - now.saturating_sub(self.tree.git_at);
+        self.tree.git_at = now + wait;
+        cx.spawn(async move |w, cx| { cx.background_executor().timer(std::time::Duration::from_millis(wait)).await; let _ = w.update(cx, |w, cx| { w.refresh_git(); cx.notify(); }); }).detach();
+    }
+    /// Read every folder the tree shows again, git's status and open files (back in Tern, the reload button, ⌥⌘Y).
+    pub fn fs_resync(&mut self, cx: &mut Context<Self>) {
+        let Some(root) = self.project().map(|p| p.root.clone()) else { return };
+        let dirs: Vec<String> = self.tree.dirs.keys().filter(|d| **d == root || d.starts_with(&format!("{root}/"))).cloned().collect();
+        for d in &dirs { self.tree.load(d); }
+        if !self.tree.dirs.contains_key(&root) { self.tree.load(&root); }
+        if self.tree.watched.as_deref() == Some(root.as_str()) { self.tree.seq = fswatch::changes(&root, u64::MAX).seq; }
+        self.refresh_git(); self.reload_clean(cx); cx.notify();
+    }
+    /// A project on another Mac: what changed there since the last look (its Tern watches the folder). A Tern too old
+    /// to tell is not asked again; coming back to Tern still reads everything shown.
+    fn fs_remote_poll(&mut self, cx: &mut Context<Self>) {
+        if !self.window_active || self.tree.rpoll { return }
+        let Some(root) = self.project().map(|p| p.root.clone()).filter(|r| remote::is_remote(r)) else { return };
+        let online = remote::split(&root).and_then(|(id, _)| self.remote.states.get(id)).is_some_and(|st| st.online());
+        if self.tree.rold.contains(&root) || !online { return }
+        let after = self.tree.rseq.get(&root).copied();
+        self.tree.rpoll = true;
+        cx.spawn(async move |w, cx| {
+            let r2 = root.clone();
+            let r = cx.background_executor().spawn(async move { remote::call(&r2, "fs_changes", serde_json::json!({"root": r2, "after": after.unwrap_or(0)})) }).await;
+            let _ = w.update(cx, |w, cx| { w.tree.rpoll = false; match r {
+                Ok(v) => {
+                    let seq = v["seq"].as_u64().unwrap_or(0);
+                    w.tree.rseq.insert(root.clone(), seq);
+                    // the first look only marks where to start
+                    let Some(after) = after else { return };
+                    if seq < after { w.fs_resync(cx); return }
+                    let Some(id) = remote::split(&root).map(|x| x.0.to_string()) else { return };
+                    let paths: Vec<String> = v["paths"].as_array().map(|a| a.iter().filter_map(|p| p.as_str()).map(|p| remote::join(&id, p)).collect()).unwrap_or_default();
+                    w.fs_apply(&root, &paths, v["git"].as_bool().unwrap_or(false), v["all"].as_bool().unwrap_or(false), cx);
+                }
+                Err(e) if e.contains("does not know") => { w.tree.rold.insert(root); }
+                Err(_) => {}
+            } });
+        }).detach();
+    }
+    /// The bar over a file that changed on disk while it had unsaved edits, or that was deleted.
+    pub fn disk_bar(&self, t: &Theme, path: &str, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let bar = || div().flex_none().flex().flex_wrap().items_center().gap(px(10.)).px(px(16.)).py(px(6.)).text_size(px(12.5)).border_b_1().border_color(t.bd);
+        if self.editors.gone.contains(path) {
+            let p = path.to_string();
+            return Some(bar().bg(t.red.opacity(0.08)).child(div().flex_1().min_w(px(160.)).text_color(t.tx).child("This file was deleted on disk. Saving (⌘S) puts it back."))
+                .child(ghost(t).id("disk-close").relative().child(probe("disk-close")).child("Close Tab").on_click(cx.listener(move |w, _, _, cx| w.close_tab(&p, cx)))).into_any_element())
+        }
+        if self.editors.changed.contains(path) {
+            let (p1, p2) = (path.to_string(), path.to_string());
+            return Some(bar().bg(t.amber.opacity(0.10)).child(div().flex_1().min_w(px(160.)).text_color(t.tx).font_weight(FontWeight::MEDIUM).child("This file changed on disk, and you have unsaved edits."))
+                .child(ghost(t).id("disk-load").relative().child(probe("disk-load")).child("Load Disk Version").on_click(cx.listener(move |w, _, window, cx| { w.editors.take_disk(&p1, true, window, cx); cx.notify(); })))
+                .child(ghost(t).id("disk-keep").relative().child(probe("disk-keep")).child("Keep Mine").on_click(cx.listener(move |w, _, window, cx| { w.editors.take_disk(&p2, false, window, cx); cx.notify(); }))).into_any_element())
+        }
+        None
+    }
+}

@@ -21,7 +21,11 @@ pub fn language_for(path: &str) -> &'static str {
 pub struct Doc { pub state: Entity<EditorState>, pub saved: String, _sub: Subscription }
 
 #[derive(Default)]
-pub struct Editors { pub docs: HashMap<String, Doc> }
+pub struct Editors { pub docs: HashMap<String, Doc>,
+    /// open files with unsaved edits whose file changed on disk since (the bar: Load the disk version / Keep mine)
+    pub changed: std::collections::HashSet<String>,
+    /// open files deleted on disk (the tab says so; saving puts the file back)
+    pub gone: std::collections::HashSet<String> }
 
 impl Editors {
     /// The document for a file, opened (read from disk) the first time.
@@ -56,29 +60,42 @@ impl Editors {
     pub fn save(&mut self, path: &str, cx: &App) -> Result<(), String> {
         let Some(d) = self.docs.get_mut(path) else { return Ok(()) };
         let text = d.state.read(cx).value().to_string();
-        fsx::write_file(path, &text)?; d.saved = text; Ok(())
+        fsx::write_file(path, &text)?; d.saved = text; self.changed.remove(path); self.gone.remove(path); Ok(())
     }
-    pub fn close(&mut self, path: &str) { self.docs.remove(path); }
+    pub fn close(&mut self, path: &str) { self.docs.remove(path); self.changed.remove(path); self.gone.remove(path); }
+    /// The bar's choice for a file changed on disk while it had unsaved edits: the disk's text, or keep the edits
+    /// (the next save writes them over the disk's).
+    pub fn take_disk<V: 'static>(&mut self, path: &str, disk: bool, window: &mut Window, cx: &mut Context<V>) {
+        self.changed.remove(path);
+        let Some(d) = self.docs.get_mut(path) else { return };
+        let Ok(text) = fsx::read_file(std::path::Path::new(path)) else { return };
+        if disk { d.state.update(cx, |s, cx| s.set_value(text.clone(), window, cx)); d.saved = d.state.read(cx).value().to_string(); } else { d.saved = text; }
+    }
     /// Files changed on disk (by Claude, git, a checkpoint) reload in the editor unless they have unsaved edits.
     pub fn reload_clean<V: 'static>(&mut self, window: &mut Window, cx: &mut Context<V>) {
         for (path, d) in self.docs.iter_mut() {
-            if d.state.read(cx).value().as_ref() != d.saved { continue }
-            let Ok(disk) = fsx::read_file(std::path::Path::new(path)) else { continue };
+            if crate::core::remote::is_remote(path) { continue }
+            let disk = match fsx::read_file(std::path::Path::new(path)) {
+                Ok(t) => { self.gone.remove(path); t }
+                Err(_) => { if !std::path::Path::new(path).exists() { self.gone.insert(path.clone()); } continue }
+            };
+            if d.state.read(cx).value().as_ref() != d.saved { if disk != d.saved { self.changed.insert(path.clone()); } continue }
             if disk != d.saved { d.state.update(cx, |s, cx| s.set_value(disk.clone(), window, cx)); d.saved = d.state.read(cx).value().to_string(); }
+            self.changed.remove(path);
         }
     }
     /// Save every unsaved file (before Claude reads the project).
     pub fn save_all(&mut self, cx: &App) { let paths: Vec<String> = self.docs.keys().cloned().collect(); for p in paths { if self.is_dirty(&p, cx) { let _ = self.save(&p, cx); } } }
 }
 
-pub fn tabs_bar(t: &Theme, root: &str, tabs: &[String], active: Option<&str>, dirty: &dyn Fn(&str) -> bool, claude: &[String], on: &dyn Fn(gpui_kit::Stateful<gpui_kit::Div>, String) -> gpui_kit::Stateful<gpui_kit::Div>, close: &dyn Fn(gpui_kit::Stateful<gpui_kit::Div>, String) -> gpui_kit::Stateful<gpui_kit::Div>) -> AnyElement {
+pub fn tabs_bar(t: &Theme, root: &str, tabs: &[String], gone: &std::collections::HashSet<String>, active: Option<&str>, dirty: &dyn Fn(&str) -> bool, claude: &[String], on: &dyn Fn(gpui_kit::Stateful<gpui_kit::Div>, String) -> gpui_kit::Stateful<gpui_kit::Div>, close: &dyn Fn(gpui_kit::Stateful<gpui_kit::Div>, String) -> gpui_kit::Stateful<gpui_kit::Div>) -> AnyElement {
     let _ = root;
     div().h(px(44.)).flex_none().flex().items_center().gap(px(4.)).px(px(8.)).border_b_1().border_color(t.bd).overflow_hidden()
         .children(tabs.iter().map(|p| {
             let is = Some(p.as_str()) == active; let name = p.rsplit('/').next().unwrap_or(p).to_string();
             let tab = div().id(SharedString::from(format!("tab:{p}"))).relative().child(probe(format!("tab:{p}"))).h(px(32.)).flex().items_center().gap(px(8.)).pl(px(10.)).pr(px(8.)).rounded(px(9.)).text_color(t.mu).whitespace_nowrap()
                 .when(is, |d| d.bg(t.island2).text_color(t.tx).font_weight(FontWeight::MEDIUM))
-                .child(file_badge(p, 22.)).child(name)
+                .child(file_badge(p, 22.)).child(div().when(gone.contains(p), |d| d.line_through().text_color(t.red)).child(name))
                 .when(claude.contains(p), |d| d.child(div().size(px(6.)).rounded(px(3.)).bg(t.clay)))
                 .when(!claude.contains(p) && dirty(p), |d| d.child(div().size(px(6.)).rounded(px(3.)).bg(t.amber)))
                 .child(close(div().id(SharedString::from(format!("x:{p}"))).flex().rounded(px(5.)).hover(|s| s.bg(t.bd2)).child(icon("x", 14., t.fa)), p.clone()));

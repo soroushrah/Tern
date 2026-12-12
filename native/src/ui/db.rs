@@ -407,6 +407,8 @@ impl Workspace {
         let parts: Vec<&str> = tag.split('\u{1}').collect();
         // the Docker view's and the web panel's answers come the same way
         if parts.first() == Some(&"dk") { self.on_docker(&parts[1..], r, cx); return }
+        // files changed outside Tern (the watcher): read them in a moment, in one batch
+        if parts.first() == Some(&"fs") { self.fs_wake(cx); return }
         // Tern's tools for Claude come the way the web panel's do (web/req/<n>)
         // a click in a web page: it has the keyboard now, so Tern's own text boxes let go (⌘A, ⌘C… act in the page)
         if let (["web", "console", _], Ok(v)) = (parts.as_slice(), &r) { if v["k"] == "focus" { window.blur(cx); return } }

@@ -69,6 +69,8 @@ fn app_menu(cx: &mut App) {
         MenuItem::action("Open Location…", ui::webpanel::OpenLocation),
         MenuItem::separator(),
         MenuItem::action("Close Tab", ui::actions::RunAction { id: "CloseContent".into() }),
+        MenuItem::separator(),
+        MenuItem::action("Reload All from Disk", ui::actions::RunAction { id: "Synchronize".into() }),
     ] },
     // the standard Edit menu: its keys work in every text box and in web pages (Select All, Copy, Paste… go to whatever has
     // the keyboard, as in any Mac app)
