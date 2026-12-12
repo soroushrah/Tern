@@ -29,6 +29,8 @@ toml = "0.8"
 lsp-types = { version = "0.97", features = ["proposed"] }
 gpui-base = { version = "0.13.0", default-features = false, optional = true }
 vt100 = "0.15"
+# time zones (IANA) for schedules run on a server in the user's own zone; a copy of the zone database for servers without one
+jiff = { version = "0.2", features = ["tzdb-bundle-always"] }
 # the chat's list is a copy of GPUI's (src/ui/chat/vlist.rs): the same versions GPUI uses
 sum_tree = { version = "=0.3.16", package = "gpui-pre-sum-tree", optional = true }
 refineable = { version = "=0.3.16", package = "gpui-pre-refineable", optional = true }

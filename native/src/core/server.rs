@@ -28,6 +28,8 @@ pub fn dir() -> PathBuf {
 pub struct Cfg {
     /// the UDP port it listens on (devices reach it at host:port)
     #[serde(default = "default_port")] pub port: u16,
+    /// the TCP port webhooks of automations come in on (default 47491)
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub hook_port: Option<u16>,
     /// n0's lookup and relays too (reachable by its ID alone, through firewalls that block UDP)
     #[serde(default = "yes")] pub relays: bool,
     /// answer Macs on the same network that look for its ID
@@ -42,7 +44,7 @@ pub struct Cfg {
 }
 fn default_port() -> u16 { DEFAULT_PORT }
 fn yes() -> bool { true }
-impl Default for Cfg { fn default() -> Self { Cfg { port: DEFAULT_PORT, relays: true, lan: false, auto_update: false, name: None, address: None } } }
+impl Default for Cfg { fn default() -> Self { Cfg { port: DEFAULT_PORT, hook_port: None, relays: true, lan: false, auto_update: false, name: None, address: None } } }
 pub fn load_cfg() -> Cfg { std::fs::read_to_string(dir().join("server.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default() }
 fn save_cfg(c: &Cfg) -> Result<(), String> { std::fs::create_dir_all(dir()).map_err(|e| e.to_string())?; std::fs::write(dir().join("server.json"), serde_json::to_string_pretty(c).unwrap_or_default()).map_err(|e| e.to_string()) }
 
@@ -166,6 +168,8 @@ fn run() -> Result<(), String> {
     })?;
     // Claude's Tern tools on this machine reach the server here (their own process asks over this socket)
     crate::core::db::mcp::listen();
+    // webhooks of the automations of its projects (/hook/<token>, on every address; behind NAT a tunnel brings them)
+    crate::core::remote::serverauto::listen_hooks(host.inner_arc(), cfg.hook_port.unwrap_or(47491));
     std::fs::create_dir_all(dir()).map_err(|e| e.to_string())?;
     std::fs::write(pid_file(), std::process::id().to_string()).map_err(|e| e.to_string())?;
     { let h = host.clone(); *BEFORE_RESTART.lock().unwrap() = Some(Box::new(move || { h.disconnect_all(); std::thread::sleep(std::time::Duration::from_millis(300)); })); }

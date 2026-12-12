@@ -13,7 +13,8 @@ pub const MAX_PRE: u32 = 16 * 1024;
 /// "auto_answers": the machine answers Claude's database and Docker questions set to Auto itself (devices leave them).
 /// "text_files": the machine reads and writes Claude's settings and memory files for a device (text_get / text_put).
 /// "server_team": the machine runs its projects' teams itself (tasks, reports, the Inbox, checks); devices show them.
-pub const CAPS: &[&str] = &["tolerant", "caps", "fs_changes", "write_base", "host_exe", "auto_answers", "text_files", "server_team"];
+/// "server_auto": the machine runs its projects' automations itself (schedules, watchers, webhooks, files).
+pub const CAPS: &[&str] = &["tolerant", "caps", "fs_changes", "write_base", "host_exe", "auto_answers", "text_files", "server_team", "server_auto"];
 pub fn caps() -> Vec<String> { CAPS.iter().map(|c| c.to_string()).collect() }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]

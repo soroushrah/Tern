@@ -359,7 +359,7 @@ impl Workspace {
             .child(div().w(px(32.)).h(px(18.)).rounded(px(9.)).bg(if on { t.green } else { t.bd2 }).flex().items_center().when(on, |d| d.justify_end()).px(px(2.)).child(div().size(px(14.)).rounded(px(7.)).bg(gpui_kit::white())))
             .child(if on { "On" } else { "Off" })
             .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(if on { "Runs by itself while Tern is open: click to turn off" } else { "Click to turn it on" }).build(window, cx))
-            .on_click(cx.listener(move |w, _, _, cx| { if let Some(x) = w.saved.automations.iter_mut().find(|x| x.id == i1) { x.enabled = !x.enabled; if x.enabled { crate::ui::automations::mark_on(x); } } w.persist(); cx.notify(); }));
+            .on_click(cx.listener(move |w, _, _, cx| { let on = !w.saved.automations.iter().find(|x| x.id == i1).is_some_and(|x| x.enabled); w.auto_set_on(&i1, on, cx); }));
         let health = {
             let checking = self.auto.checking.contains(&a.id) && matches!(a.trigger, Trigger::Watch { .. });
             let mut parts: Vec<String> = vec![];

@@ -288,8 +288,7 @@ impl Workspace {
             }
             "enable" | "disable" => {
                 let id = find(self, a["id"].as_str().unwrap_or("")).ok_or("No such automation")?;
-                if let Some(x) = self.saved.automations.iter_mut().find(|x| x.id == id) { let was = x.enabled; x.enabled = op == "enable"; if x.enabled && !was { crate::ui::automations::mark_on(x); } }
-                self.persist(); cx.notify();
+                self.auto_set_on(&id, op == "enable", cx);
                 Ok(format!("{} is {}", id, if op == "enable" { "on: it runs by itself while Tern is open" } else { "off" }))
             }
             "delete" => { let id = find(self, a["id"].as_str().unwrap_or("")).ok_or("No such automation")?; self.auto_delete(&id, cx); Ok("Deleted".into()) }

@@ -10,6 +10,7 @@
 //! A remote project's paths are `tern://<ID><path on that Mac>`.
 pub mod proto;
 pub mod serverteam;
+pub mod serverauto;
 pub mod auth;
 pub mod host;
 pub mod client;

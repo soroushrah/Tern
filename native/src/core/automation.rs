@@ -32,7 +32,16 @@ pub struct Automation {
     #[serde(default, skip_serializing_if = "Option::is_none")] pub last_error: Option<String>,
     /// what its Claude calls cost (checks, Decide, Act; sessions count in their own cost)
     #[serde(default)] pub cost: f64,
+    /// the time zone its schedule is in (IANA, e.g. "Europe/Berlin": the Mac's, when it was made); "" the machine's own
+    #[serde(default, skip_serializing_if = "String::is_empty")] pub tz: String,
+    /// on a Tern Server: the device that made it (its Claude account is used: its own key, or the company key)
+    #[serde(default, skip_serializing_if = "String::is_empty")] pub by_id: String,
+    /// the most its Claude calls may cost in a day (USD): over it, it pauses and says so; None: no cap
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub max_cost_day: Option<f64>,
+    /// (day number, what that day cost so far)
+    #[serde(default, skip_serializing_if = "is_zero_day")] pub day_cost: (u64, f64),
 }
+fn is_zero_day(d: &(u64, f64)) -> bool { d.0 == 0 }
 fn yes() -> bool { true }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -45,8 +54,9 @@ pub enum Trigger {
     /// an app checked every N minutes by a small Claude call with the user's connectors (ClickUp, Teams, Slack, Jira…):
     /// `prompt` says what to look for; new items start runs
     Watch { prompt: String, #[serde(default = "five")] every_min: u32, #[serde(default, skip_serializing_if = "Option::is_none")] model: Option<String> },
-    /// a POST to http://127.0.0.1:<port>/hook/<token> (its body is the item)
-    Webhook { token: String },
+    /// a POST to http://127.0.0.1:<port>/hook/<token> (its body is the item); on a Tern Server, also from outside, with
+    /// GitHub's signature (X-Hub-Signature-256) checked when a secret is set
+    Webhook { token: String, #[serde(default, skip_serializing_if = "String::is_empty")] secret: String },
     /// files of the project matching a pattern (e.g. "src/**/*.ts", "*.log") changed
     Files { pattern: String },
     /// a session of the project finished a turn (its answer is the item)
@@ -104,7 +114,7 @@ impl Trigger {
             Trigger::Schedule { every_min, at, days } => { let d = if days.is_empty() { "Every day".to_string() } else { format!("On {}", days.iter().map(|x| { let mut c = x.chars(); c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default() }).collect::<Vec<_>>().join(", ")) };
                 match at { Some(a) => format!("{d} at {a}"), None => format!("Every {} min{}", (*every_min).max(1), if days.is_empty() { String::new() } else { format!(" ({})", d.to_lowercase()) }) } }
             Trigger::Watch { prompt, every_min, .. } => format!("Every {} min: {}", (*every_min).max(1), prompt.chars().take(120).collect::<String>()),
-            Trigger::Webhook { token } => format!("Webhook …/hook/{token}"), Trigger::Files { pattern } => format!("Files change: {pattern}"),
+            Trigger::Webhook { token, .. } => format!("Webhook …/hook/{token}"), Trigger::Files { pattern } => format!("Files change: {pattern}"),
             Trigger::SessionDone { session } => format!("When {} finishes", if session.is_empty() { "a session".into() } else { format!("\"{session}\"") }), Trigger::Manual => "Run now only".into(),
         }
     }
@@ -193,14 +203,19 @@ pub fn filter_yes(answer: &str) -> bool { answer.trim_start().to_uppercase().sta
 /// settings, the model given (default Haiku: quick and cheap). Returns its answer text.
 pub fn claude_once(prompt: &str, model: Option<&str>, cwd: &str) -> Result<String, String> { claude_call(prompt, model, cwd, 600).map(|x| x.0) }
 /// The same with a time limit (seconds), and what it cost (dollars, as Claude Code reports it).
-pub fn claude_call(prompt: &str, model: Option<&str>, cwd: &str, limit_s: u64) -> Result<(String, f64), String> {
+pub fn claude_call(prompt: &str, model: Option<&str>, cwd: &str, limit_s: u64) -> Result<(String, f64), String> { claude_call_with(prompt, model, cwd, limit_s, &[], false) }
+/// The same with an account of its own: `env` set (a key), and when `only` the other credentials taken out.
+pub fn claude_call_with(prompt: &str, model: Option<&str>, cwd: &str, limit_s: u64, env: &[(String, String)], only: bool) -> Result<(String, f64), String> {
     if let Ok(fake) = std::env::var("TERN_AUTOMATION_FAKE") { return Ok((fake, 0.001)) }
     if std::env::var("TERN_NO_ENGINE").is_ok() { return Err("Claude is off (UI test)".into()) }
     use std::io::Read;
     let bin = crate::backend::claude_bin();
     let path = format!("{}:/opt/homebrew/bin:/usr/local/bin", std::env::var("PATH").unwrap_or_default());
     let dir = if cwd.is_empty() || crate::core::remote::is_remote(cwd) || !std::path::Path::new(cwd).is_dir() { std::env::var("HOME").unwrap_or("/".into()) } else { cwd.to_string() };
-    let mut child = std::process::Command::new(bin).args(["-p", prompt, "--output-format", "json", "--model", model.unwrap_or("haiku"), "--dangerously-skip-permissions"])
+    let mut cmd = std::process::Command::new(bin);
+    if only { cmd.env_remove("ANTHROPIC_AUTH_TOKEN").env_remove("CLAUDE_CODE_OAUTH_TOKEN").env("CLAUDE_CODE_SUBPROCESS_ENV_SCRUB", "1"); }
+    for (k, v) in env { cmd.env(k, v); }
+    let mut child = cmd.args(["-p", prompt, "--output-format", "json", "--model", model.unwrap_or("haiku"), "--dangerously-skip-permissions"])
         .current_dir(dir).env("PATH", path).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().map_err(|e| format!("Could not start claude: {e}"))?;
     let (mut so, mut se) = (child.stdout.take().unwrap(), child.stderr.take().unwrap());
     let out_t = std::thread::spawn(move || { let mut b = vec![]; let _ = so.read_to_end(&mut b); b });

@@ -240,6 +240,8 @@ impl Host {
         let h = Host { inner, ep };
         // the team's work a stop cut off (any host: the tasks of the sessions it runs)
         h.reconcile_team();
+        // the automations of its projects: every 20 s (schedules, watchers, files, waits)
+        { let w = Arc::downgrade(&h.inner); std::thread::spawn(move || loop { std::thread::sleep(std::time::Duration::from_secs(if cfg!(test) { 2 } else { 20 })); let Some(i) = w.upgrade() else { break }; super::serverauto::tick(&i); }); }
         let h2 = h.clone();
         super::rt().spawn(async move {
             while let Some(inc) = h2.ep.accept().await {
@@ -253,6 +255,7 @@ impl Host {
     #[allow(dead_code)] pub fn cfg(&self) -> HostCfg { self.inner.cfg.lock().unwrap().clone() }
     /// Read host.json again (changed by `tern-server remove` from another process): a device no longer trusted is
     /// disconnected at once.
+    pub fn inner_arc(&self) -> Arc<Inner> { self.inner.clone() }
     /// Whether a device shows the session now (None: no such session).
     pub fn watched(&self, sid: &str) -> Option<bool> { self.inner.sess.lock().unwrap().get(sid).map(|s| !s.sinks.is_empty()) }
     pub fn reload(&self) { apply_cfg(&self.inner, HostCfg::load_in(&self.inner.dir)); }
@@ -492,6 +495,26 @@ async fn handle(inner: &Arc<Inner>, guest: &str, no: u64, tx: &mpsc::UnboundedSe
             let t = blocking(move || super::serverteam::send_dev(&i2, a2["root"].as_str().unwrap_or(""), a2["from"].as_str().unwrap_or(""), a2["to"].as_str().unwrap_or(""), a2["title"].as_str().unwrap_or(""), a2["brief"].as_str().unwrap_or(""), &dev, a2["run"].as_str().map(String::from))).await?;
             json!(t)
         }
+        // the project's automations on this machine (0.6.6)
+        Op::Call { f, args } if f == "auto_state" => json!(super::serverauto::load(inner, args["root"].as_str().unwrap_or(""))),
+        Op::Call { f, args } if f == "auto_save" => {
+            let a: crate::core::automation::Automation = serde_json::from_value(args["automation"].clone()).map_err(|e| format!("Not a Tern automation: {e}"))?;
+            json!(super::serverauto::save(inner, args["root"].as_str().unwrap_or(""), a, guest)?)
+        }
+        Op::Call { f, args } if f == "auto_act" => {
+            let (i2, a2) = (inner.clone(), args.clone());
+            json!(blocking(move || { let (r, id, rid) = (a2["root"].as_str().unwrap_or(""), a2["id"].as_str().unwrap_or(""), a2["run"].as_str().unwrap_or(""));
+                match a2["op"].as_str().unwrap_or("") {
+                    "delete" => Ok(super::serverauto::delete(&i2, r, id).to_string()),
+                    "on" => Ok(super::serverauto::set_on(&i2, r, id, true).to_string()),
+                    "off" => Ok(super::serverauto::set_on(&i2, r, id, false).to_string()),
+                    "run" | "test" => { let it = &a2["item"]; let item = crate::core::automation::Item { id: format!("manual-{}", now_ms()), title: it["title"].as_str().unwrap_or("Run now").into(), text: it["text"].as_str().unwrap_or("").into(), url: it["url"].as_str().unwrap_or("").into() }; super::serverauto::start(&i2, r, id, item, a2["op"] == "test").ok_or("Could not start it".to_string()) }
+                    "answer" => super::serverauto::answer(&i2, r, id, rid, a2["go"].as_bool().unwrap_or(true)),
+                    "stop" => { super::serverauto::stop(&i2, r, id, rid); Ok("Stopped".into()) }
+                    "pause" => { super::serverauto::edit(&i2, r, |st| st.paused = a2["paused"].as_bool().unwrap_or(true)); Ok("ok".into()) }
+                    o => Err(format!("No automation action {o}")),
+                } }).await?)
+        }
         Op::Call { f, args } if f == "team_new_session" => {
             let s = |k: &str| args[k].as_str().unwrap_or("").to_string();
             json!(super::serverteam::new_session(inner, &s("root"), &s("title"), &s("model"), &s("effort"), &s("mode"), &s("role"), guest, args["sid"].as_str())?)
@@ -634,7 +657,11 @@ pub fn hosted(sid: &str) -> bool { !sid.is_empty() && SINKS.lock().unwrap().as_r
 pub async fn ask_guest(sid: &str, tool: &str, args: &serde_json::Value, secs: u64) -> Result<String, String> {
     let (sink, inner) = SINKS.lock().unwrap().as_ref().and_then(|m| m.get(sid).map(|x| (x.1.clone(), x.2.clone()))).ok_or("This session is not connected to a Tern window")?;
     // the team of a project on this machine lives here: its tools are answered here, window or not
-    if let Some(i) = inner.upgrade() { if let Some(r) = super::serverteam::tool(&i, sid, tool, args).await { return r } }
+    if let Some(i) = inner.upgrade() {
+        if let Some(r) = super::serverteam::tool(&i, sid, tool, args).await { return r }
+        // the project's automations live here too
+        if tool == "tern_automation" { let (i2, s2, a2) = (i.clone(), sid.to_string(), args.clone()); if let Ok(Some(r)) = tokio::task::spawn_blocking(move || super::serverauto::tool(&i2, &s2, &a2)).await { return r } }
+    }
     let n = ASK_NEXT.fetch_add(1, Ordering::Relaxed);
     let (tx, rx) = oneshot::channel();
     ASKS.lock().unwrap().get_or_insert_with(HashMap::new).insert(n, tx);
@@ -724,6 +751,12 @@ pub(crate) fn uses_owner_login(inner: &Inner, sid: &str) -> bool {
     if !e.account.is_empty() && inner.sess.lock().unwrap().get(sid).is_some_and(|s| !s.done) { return e.account == "the server's login" }
     matches!(cred_for(inner, &e.by_id), Ok(Cred::Login))
 }
+/// A one-off Claude call's account (an automation's): the environment to set, and whether to take out the rest.
+pub(crate) fn cred_pairs(inner: &Inner, device: &str) -> Result<(Vec<(String, String)>, bool), String> {
+    match cred_for(inner, device)? { Cred::Key(k, _) => Ok((vec![("ANTHROPIC_API_KEY".into(), k)], true)), Cred::Login => Ok((vec![], false)) }
+}
+/// A command in a terminal tab of this machine (an automation's Run task step): its title.
+pub(crate) fn run_tab(inner: &Arc<Inner>, root: &str, title: &str, cmd: &str) -> Result<String, String> { srv_run(inner, root, title, cmd).map(|t| t.title) }
 pub(crate) fn is_owner(inner: &Inner, device: &str) -> bool { let c = inner.cfg.lock().unwrap(); !c.server || c.is_owner(device) }
 /// A session the owner's side started (an owner's device, or the machine itself).
 pub(crate) fn session_of_owner(inner: &Inner, sid: &str) -> bool { reg_load(&inner.dir).into_iter().find(|e| e.sid == sid).is_none_or(|e| e.by_id.is_empty() || is_owner(inner, &e.by_id)) }

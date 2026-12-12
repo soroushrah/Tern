@@ -23,6 +23,8 @@ pub struct AutoState {
     /// when this Tern started; work begun before it was cut off by a quit or crash
     pub boot: u64,
     pub reconciled: bool,
+    /// automations moved to the machine of their project (0.6.6), once each
+    pub moved: std::collections::HashSet<String>,
     /// tasks "working" whose session was not busy at the last tick (dead at the next one)
     pub suspect: std::collections::HashMap<String, u32>,
     /// when Tern last looked at the Inbox's pull requests (ms)
@@ -84,14 +86,14 @@ impl Workspace {
         let (hm, day0, wd) = local_now();
         self.auto.day0 = day0;
         // a "Wait for the report" with a time limit that ran out (also while paused or off)
-        let all: Vec<Automation> = self.saved.automations.clone();
+        let all: Vec<Automation> = self.saved.automations.iter().filter(|a| !self.auto_elsewhere(a)).cloned().collect();
         for a in &all {
             let late: Vec<(String, usize)> = a.runs.iter().filter(|r| r.status == "waiting" && r.wait_since > 0).filter_map(|r| match a.steps.get(r.at) { Some(Step::WaitReport { minutes }) if *minutes > 0 && now.saturating_sub(r.wait_since) > *minutes as u64 * 60_000 => Some((r.id.clone(), *minutes as usize)), _ => None }).collect();
             for (rid, m) in late { self.auto_finish(&a.id, &rid, "failed", &format!("No report within {m} min"), cx); }
         }
         if self.center == crate::ui::shell::Center::Agents { cx.notify(); }
         if self.saved.automations_paused { self.persist(); return }
-        let list: Vec<Automation> = self.saved.automations.iter().filter(|a| a.enabled).cloned().collect();
+        let list: Vec<Automation> = self.saved.automations.iter().filter(|a| a.enabled && !self.auto_elsewhere(a)).cloned().collect();
         for a in list {
             match &a.trigger {
                 Trigger::Schedule { .. } if au::due_on(&a.trigger, a.last_check, now, hm, day0, &wd) => {
@@ -193,7 +195,7 @@ impl Workspace {
             ["hook", token] => {
                 let body = r.ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default();
                 if self.saved.automations_paused { return }
-                let ids: Vec<String> = self.saved.automations.iter().filter(|a| a.enabled && matches!(&a.trigger, Trigger::Webhook { token: t } if t == *token)).map(|a| a.id.clone()).collect();
+                let ids: Vec<String> = self.saved.automations.iter().filter(|a| a.enabled && matches!(&a.trigger, Trigger::Webhook { token: t, .. } if t == *token)).map(|a| a.id.clone()).collect();
                 for aid in ids { self.auto_start(&aid, au::hook_item(&body), false, cx); }
             }
             _ => {}
@@ -218,7 +220,7 @@ impl Workspace {
                 self.inbox_add(pid, InboxItem { id: format!("i{}", store::uid()), kind: "task".into(), title: format!("{title} · {}", t.title), summary: WHY.into(), sid: Some(t.to.clone()), task: Some(t.id.clone()), state: "new".into(), created: team::now(), failed: true, asked: t.brief.clone(), ..Default::default() }, cx); }
         }
         let queued = |rid: &str| self.saved.projects.iter().flat_map(|p| p.team.iter()).any(|t| t.run.as_deref() == Some(rid) && t.status == "sent");
-        let runs: Vec<(String, String, bool)> = self.saved.automations.iter().flat_map(|a| a.runs.iter().filter(|r| r.started < boot && (r.status == "running" || (r.status == "waiting" && !matches!(a.steps.get(r.at), Some(Step::AskMe { .. })) && !queued(&r.id)))).map(|r| (a.id.clone(), r.id.clone(), r.dry)).collect::<Vec<_>>()).collect();
+        let runs: Vec<(String, String, bool)> = self.saved.automations.iter().filter(|a| !self.auto_elsewhere(a)).flat_map(|a| a.runs.iter().filter(|r| r.started < boot && (r.status == "running" || (r.status == "waiting" && !matches!(a.steps.get(r.at), Some(Step::AskMe { .. })) && !queued(&r.id)))).map(|r| (a.id.clone(), r.id.clone(), r.dry)).collect::<Vec<_>>()).collect();
         for (aid, rid, _) in runs { self.auto_finish(&aid, &rid, "failed", "Interrupted: Tern was closed while this ran. Run again with this item to redo it.", cx); }
         let held: Vec<(String, String)> = self.saved.projects.iter().filter(|p| !self.team_elsewhere(&p.id)).flat_map(|p| p.inbox.iter().filter(|i| i.hold.is_some()).map(|i| (p.id.clone(), i.id.clone()))).collect();
         for (pid, iid) in held { self.team_verify(&pid, &iid, cx); }
@@ -236,7 +238,52 @@ impl Workspace {
         cx.notify();
     }
     /// Delete an automation: its runs stop (their sessions' tasks too) and its questions go.
+    /// An automation of a project on a machine that runs them itself (0.6.6): that project's root here (tern://…).
+    pub fn auto_server(&self, a: &Automation) -> Option<String> {
+        let root = a.project.clone().filter(|r| crate::core::remote::is_remote(r))?;
+        let (id, _) = crate::core::remote::split(&root)?;
+        crate::core::remote::link(id).ok().filter(|l| l.has("server_auto")).map(|_| root)
+    }
+    /// Its project is on another machine that runs (or may run: not connected yet) its automations: this window's
+    /// engine leaves it alone.
+    pub fn auto_elsewhere(&self, a: &Automation) -> bool {
+        let Some(root) = a.project.clone().filter(|r| crate::core::remote::is_remote(r)) else { return false };
+        let Some((id, _)) = crate::core::remote::split(&root) else { return false };
+        match crate::core::remote::link(id) { Ok(l) => !l.state().online() || l.has("server_auto"), Err(_) => true }
+    }
+    fn auto_act(&self, root: &str, aid: &str, op: &str, extra: Value) -> Result<String, String> {
+        let mut args = json!({ "root": root, "id": aid, "op": op }); if let (Some(o), Some(e)) = (args.as_object_mut(), extra.as_object()) { for (k, v) in e { o.insert(k.clone(), v.clone()); } }
+        crate::core::remote::call(root, "auto_act", args).map(|v| v.as_str().unwrap_or("").to_string())
+    }
+    /// On or off (an automation of a server project: there).
+    pub fn auto_set_on(&mut self, aid: &str, on: bool, cx: &mut Context<Self>) {
+        if let Some(root) = self.saved.automations.iter().find(|x| x.id == aid).and_then(|a| self.auto_server(a)) { if let Err(e) = self.auto_act(&root, aid, if on { "on" } else { "off" }, json!({})) { self.flash(&e, cx); return } }
+        if let Some(x) = self.saved.automations.iter_mut().find(|x| x.id == aid) { let was = x.enabled; x.enabled = on; if on && !was { mark_on(x); } }
+        self.persist(); cx.notify();
+    }
+    /// The machine's automations of a project, shown here as they are there; the ones this window had for that project
+    /// from before 0.6.6 move there once (they run there from then on).
+    pub fn apply_server_autos(&mut self, root: &str, st: crate::core::remote::serverauto::AutoState, cx: &mut Context<Self>) {
+        let host_root = crate::core::remote::split(root).map(|x| x.1.to_string()).unwrap_or_default();
+        let old: Vec<Automation> = self.saved.automations.iter().filter(|a| a.project.as_deref() == Some(root) && !st.automations.iter().any(|x| x.id == a.id)).cloned().collect();
+        let moving = old.iter().filter(|a| !self.auto.moved.contains(&a.id)).cloned().collect::<Vec<_>>();
+        for a in &moving {
+            self.auto.moved.insert(a.id.clone());
+            let mut b = a.clone(); b.project = Some(host_root.clone()); b.runs.clear(); if b.tz.is_empty() { b.tz = crate::core::remote::serverauto::here_zone(); }
+            let _ = crate::core::remote::call(root, "auto_save", json!({ "root": host_root, "automation": b }));
+        }
+        if !moving.is_empty() { self.flash(&format!("{} automation{} of this project now run{} on the other machine (also with your laptop closed)", moving.len(), if moving.len() == 1 { "" } else { "s" }, if moving.len() == 1 { "s" } else { "" }), cx); return }
+        let mine: Vec<Automation> = st.automations.into_iter().map(|mut a| { a.project = Some(root.to_string()); a }).collect();
+        let before: Vec<Automation> = self.saved.automations.iter().filter(|a| a.project.as_deref() == Some(root)).cloned().collect();
+        if before != mine { self.saved.automations.retain(|a| a.project.as_deref() != Some(root)); self.saved.automations.extend(mine); cx.notify(); }
+    }
     pub fn auto_delete(&mut self, aid: &str, cx: &mut Context<Self>) {
+        if let Some(root) = self.saved.automations.iter().find(|x| x.id == aid).and_then(|a| self.auto_server(a)) {
+            if let Err(e) = self.auto_act(&root, aid, "delete", json!({})) { self.flash(&e, cx); return }
+            self.saved.automations.retain(|x| x.id != aid);
+            if self.agents.page == crate::ui::agents::Page::Automation(aid.to_string()) { self.agents.page = crate::ui::agents::Page::Overview; }
+            self.persist(); cx.notify(); return
+        }
         let live: Vec<String> = self.saved.automations.iter().find(|x| x.id == aid).map(|x| x.runs.iter().filter(|r| r.status == "running" || r.status == "waiting").map(|r| r.id.clone()).collect()).unwrap_or_default();
         for r in live { self.auto_finish(aid, &r, "stopped", "Its automation was deleted", cx); }
         for p in self.saved.projects.iter_mut() { for i in p.inbox.iter_mut().filter(|i| i.automation.as_deref() == Some(aid) && i.kind == "ask") { i.state = "dismissed".into(); } }
@@ -249,6 +296,8 @@ impl Workspace {
     /// A run starts for one item (Run now, Test, a trigger, a webhook…). `dry`: a test run.
     pub fn auto_start(&mut self, aid: &str, item: Item, dry: bool, cx: &mut Context<Self>) -> Option<String> {
         let a = self.saved.automations.iter().find(|a| a.id == aid)?.clone();
+        // a server project's automation runs there
+        if let Some(root) = self.auto_server(&a) { return match self.auto_act(&root, aid, if dry { "test" } else { "run" }, json!({ "item": item })) { Ok(r) => Some(r), Err(e) => { self.flash(&e, cx); None } } }
         let rid = format!("r{}", store::uid());
         let run = Run { id: rid.clone(), started: au::now(), item, steps: vec!["pending".into(); a.steps.len()], status: "running".into(), dry, ..Default::default() };
         if let Some(x) = self.auto_mut(aid) { x.runs.insert(0, run); x.runs.truncate(30); }
@@ -378,6 +427,7 @@ impl Workspace {
     }
     /// The user (or Claude for them) answered an Ask me step: Go on / Stop.
     pub fn auto_answer(&mut self, aid: &str, rid: &str, go: bool, cx: &mut Context<Self>) {
+        if let Some(root) = self.saved.automations.iter().find(|x| x.id == aid).and_then(|a| self.auto_server(a)) { match self.auto_act(&root, aid, "answer", json!({ "run": rid, "go": go })) { Ok(m) => self.flash(&m, cx), Err(e) => self.flash(&e, cx) } return }
         let asking = self.saved.automations.iter().find(|a| a.id == aid).is_some_and(|a| a.runs.iter().any(|r| r.id == rid && r.status == "waiting" && matches!(a.steps.get(r.at), Some(Step::AskMe { .. }))));
         if !asking { for p in self.saved.projects.iter_mut() { for i in p.inbox.iter_mut().filter(|i| i.kind == "ask" && i.task.as_deref() == Some(rid)) { i.state = "dismissed".into(); } } self.flash("That question is not waiting any more", cx); return }
         let at = self.auto_run_mut(aid, rid).map(|r| r.at).unwrap_or(0);
@@ -385,7 +435,10 @@ impl Workspace {
         if go { if let Some(r) = self.auto_run_mut(aid, rid) { r.status = "running".into(); } self.auto_step_done(aid, rid, at, "You said go on"); self.auto_advance(aid, rid, cx); }
         else { self.auto_finish(aid, rid, "stopped", "You stopped it", cx); }
     }
-    pub fn auto_stop(&mut self, aid: &str, rid: &str, cx: &mut Context<Self>) { self.auto_finish(aid, rid, "stopped", "Stopped", cx); }
+    pub fn auto_stop(&mut self, aid: &str, rid: &str, cx: &mut Context<Self>) {
+        if let Some(root) = self.saved.automations.iter().find(|x| x.id == aid).and_then(|a| self.auto_server(a)) { if let Err(e) = self.auto_act(&root, aid, "stop", json!({ "run": rid })) { self.flash(&e, cx); } return }
+        self.auto_finish(aid, rid, "stopped", "Stopped", cx);
+    }
     pub fn auto_finish(&mut self, aid: &str, rid: &str, status: &str, note: &str, cx: &mut Context<Self>) {
         let Some(a) = self.saved.automations.iter().find(|a| a.id == aid).cloned() else { return };
         if !a.runs.iter().any(|r| r.id == rid && (r.status == "running" || r.status == "waiting")) { return } // ended already
@@ -424,7 +477,7 @@ impl Workspace {
         if self.saved.automations_paused { return }
         let Some(root) = self.saved.projects.iter().find(|p| p.id == pid).map(|p| p.root.clone()) else { return };
         let Some(s) = self.sess(sid).cloned() else { return };
-        let ids: Vec<String> = self.saved.automations.iter().filter(|a| a.enabled && a.project.as_deref().is_none_or(|r| r.trim_end_matches('/') == root))
+        let ids: Vec<String> = self.saved.automations.iter().filter(|a| a.enabled && !self.auto_elsewhere(a) && a.project.as_deref().is_none_or(|r| r.trim_end_matches('/') == root))
             .filter(|a| matches!(&a.trigger, Trigger::SessionDone { session } if session.is_empty() || session.eq_ignore_ascii_case(&s.title) || session == sid))
             .filter(|a| !a.runs.iter().any(|r| r.session.as_deref() == Some(sid))).map(|a| a.id.clone()).collect();
         for aid in ids { self.auto_start(&aid, Item { id: format!("{sid}-{}", s.convo.turns), title: format!("{} finished", s.title), text: team::last_answer(&s.convo.msgs), url: String::new() }, false, cx); }
@@ -433,6 +486,15 @@ impl Workspace {
     /// Save an automation (new or changed); returns its id.
     pub fn auto_save(&mut self, mut a: Automation, cx: &mut Context<Self>) -> String {
         if a.id.is_empty() { a.id = format!("au{}", store::uid()); }
+        // the time zone its schedule is in (this Mac's): kept with it, so a server elsewhere runs it at your time
+        if a.tz.is_empty() { a.tz = crate::core::remote::serverauto::here_zone(); }
+        if let Some(root) = self.auto_server(&a) {
+            let mut b = a.clone(); b.project = crate::core::remote::split(&root).map(|x| x.1.to_string());
+            match crate::core::remote::call(&root, "auto_save", json!({ "root": b.project.clone().unwrap_or_default(), "automation": b })) {
+                Ok(v) => { let id = v.as_str().unwrap_or(&a.id).to_string(); a.id = id.clone(); if let Some(x) = self.saved.automations.iter_mut().find(|x| x.id == id) { let runs = x.runs.clone(); *x = a; x.runs = runs; } else { self.saved.automations.push(a); } self.persist(); cx.notify(); return id }
+                Err(e) => { self.flash(&format!("Not saved on the other machine: {e}"), cx); return a.id }
+            }
+        }
         if let Some(x) = self.saved.automations.iter_mut().find(|x| x.id == a.id) { let (runs, seen, last, primed, cost) = (x.runs.clone(), x.seen.clone(), x.last_check, x.primed, x.cost); let trig_same = x.trigger == a.trigger;
             let was_on = x.enabled;
             let same_watch = matches!((&x.trigger, &a.trigger), (Trigger::Watch { prompt: p1, .. }, Trigger::Watch { prompt: p2, .. }) if p1 == p2);

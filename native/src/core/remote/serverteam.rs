@@ -72,6 +72,18 @@ fn notice(inner: &Inner, root: &str, title: &str, text: &str, sid: &str) {
     host::notify_ui(inner, title, text);
 }
 
+/// Something a person should hear about this project (an automation finished, needs them, paused).
+pub fn notice_root(inner: &Inner, root: &str, title: &str, text: &str, sid: &str) { notice(inner, root, title, text, sid) }
+/// An automation's task to a session (from the machine itself), carrying its run.
+pub fn send_run(inner: &Arc<Inner>, root: &str, to: &str, title: &str, brief: &str, rid: &str) -> Result<TeamTask, String> {
+    if !host::reg_load(host::dir_of(inner)).iter().any(|e| e.sid == to) { return Err("No such session in this project".into()) }
+    let rid = rid.to_string();
+    send_ex_checked(inner, root, "", to, title, brief, move |x| x.run = Some(rid))
+}
+/// A task an automation waits on ended: its run goes on (or fails).
+fn tell_run(inner: &Arc<Inner>, root: &str, t: &TeamTask, report: &str, failed: bool) {
+    if let Some(rid) = t.run.clone() { let (i, r, rep, f) = (inner.clone(), root.to_string(), report.to_string(), failed); std::thread::spawn(move || super::serverauto::report(&i, &r, &rid, &rep, f)); }
+}
 /// A question waits in a session and no device shows it: whoever opens the project next hears it.
 pub fn notice_waiting(inner: &Arc<Inner>, sid: &str, what: &str) {
     let Some(root) = root_of(inner, sid) else { return };
@@ -153,6 +165,7 @@ fn end_task(inner: &Arc<Inner>, root: &str, sid: &str, t: &TeamTask, status: &st
     // ended only if it is still waiting or working (a cancel, a stop and an exit can come together: one report)
     let mine = edit(inner, root, |st| match st.tasks.iter_mut().find(|x| x.id == t.id && (x.status == "working" || x.status == "sent")) { Some(x) => { x.status = status.into(); x.done_at = Some(team::now()); x.report = Some(report.clone()); true } None => false });
     if !mine { return }
+    tell_run(inner, root, t, &report, true);
     let me = title_of(inner, sid);
     if !t.from.is_empty() && t.from != sid { if let Err(e) = host::send_text(inner, &t.from, &format!("{}{me} · {} (task {}, {status})\n\n{report}", team::REPORT_MARK, t.title, t.id)) { notice(inner, root, "A report could not be delivered", &format!("{me} · {}: {e}", t.title), &t.from); } }
     edit(inner, root, |st| st.inbox.insert(0, InboxItem { id: format!("i{}", crate::core::store::uid()), kind: "task".into(), title: format!("{me} · {}", t.title), summary: report.chars().take(4000).collect(), sid: Some(sid.into()), task: Some(t.id.clone()), state: "new".into(), created: team::now(), failed: true, asked: t.brief.clone(), ..Default::default() }));
@@ -221,6 +234,8 @@ fn git_changed(sid: &str, dir: &str) -> Vec<String> {
 /// A session's turn ended here: its working task is done (its answer is the report), its work is checked, the report
 /// goes to whoever asked, and its next task starts.
 pub fn turn_end(inner: &Arc<Inner>, sid: &str, failed: bool, stopped: bool) {
+    // automations started "when a session finishes"
+    if !failed && !stopped { let (i, s2) = (inner.clone(), sid.to_string()); std::thread::spawn(move || super::serverauto::session_done(&i, &s2)); }
     let Some(root) = root_of(inner, sid).or_else(|| roots(inner).into_iter().find(|r| load(inner, r).tasks.iter().any(|t| t.to == sid && t.status == "working"))) else { return };
     let st = load(inner, &root);
     let Some(t) = st.tasks.iter().find(|t| t.to == sid && t.status == "working").cloned() else {
@@ -255,6 +270,7 @@ pub fn turn_end(inner: &Arc<Inner>, sid: &str, failed: bool, stopped: bool) {
     let me = title_of(inner, sid);
     edit(inner, &root, |st| if let Some(x) = st.tasks.iter_mut().find(|x| x.id == t.id) { x.status = if failed { "failed".into() } else { "done".into() }; x.done_at = Some(team::now()); x.report = Some(report.clone()); for f in &files { if !x.files.contains(f) { x.files.push(f.clone()); } } });
     let msg = team::report_message(&me, &t.id, &t.title, !failed, &report);
+    tell_run(inner, &root, &t, &report, failed);
     // a follow-up (fix round, send back) carries on its first item
     let first = t.parent.as_ref().and_then(|pt| st.inbox.iter().find(|i| i.task.as_deref() == Some(pt.as_str())).cloned());
     let mut all_files = files.clone();
