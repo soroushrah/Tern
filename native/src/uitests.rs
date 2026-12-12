@@ -1637,6 +1637,163 @@ done
     let _ = std::fs::remove_dir_all(&bin);
 }
 
+// ---------------------------------------------------------------- review 0.6.3: reproductions (the window's side)
+/// A stand-in for claude for the review's tests: names its session and answers every message ("hi there", a new
+/// message id each time).
+fn rv_ui_claude(name: &str) -> std::path::PathBuf {
+    let bin = std::env::temp_dir().join(format!("tern-rv-ui-{name}-{}", std::process::id())); let _ = std::fs::remove_dir_all(&bin); std::fs::create_dir_all(&bin).unwrap();
+    let claude = bin.join("claude");
+    std::fs::write(&claude, r#"#!/bin/sh
+echo '{"type":"system","subtype":"init","session_id":"cid-rv-ui"}'
+n=0
+while read l; do
+  n=$((n+1))
+  echo "{\"type\":\"assistant\",\"message\":{\"id\":\"m$n\",\"content\":[{\"type\":\"text\",\"text\":\"hi there\"}]}}"; echo '{"type":"result","subtype":"success"}'
+done
+"#).unwrap();
+    use std::os::unix::fs::PermissionsExt; std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+    claude
+}
+struct RvPumpOff; impl Drop for RvPumpOff { fn drop(&mut self) { crate::core::remote::TEST_PUMP.store(false, std::sync::atomic::Ordering::Relaxed); } }
+/// A phone: a second device of the machine `id`.
+fn rv_phone(dir: &std::path::Path, id: &str, evs: std::sync::Arc<std::sync::Mutex<Vec<String>>>) -> crate::core::remote::client::Link {
+    use crate::core::remote::{client::Link, proto::SessEv};
+    std::fs::create_dir_all(dir).unwrap();
+    let addr = crate::core::remote::TEST_ADDRS.lock().unwrap().as_ref().unwrap()[id].clone();
+    crate::core::remote::rt().block_on(async {
+        let ep = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal).secret_key(crate::core::remote::auth::secret_key_in(dir)).relay_mode(iroh::RelayMode::Disabled).alpns(vec![crate::core::remote::ALPN.to_vec()]).bind().await.unwrap();
+        let l = Link::open(ep, addr, "Phone".into(), None, move |_, e| if let SessEv::Line(x) = e { evs.lock().unwrap().push(x) });
+        l.online(std::time::Duration::from_secs(20)).await.unwrap();
+        l
+    })
+}
+fn rv_sync(cx: &mut TestAppContext, h: AnyWindowHandle, ws: &Entity<Workspace>, root: &str) {
+    cx.update(|cx| ws.update(cx, |w, cx| w.remote_sessions_sync(root, cx)));
+    wait_live(cx, h, "the machine's list read", |cx| cx.read(|cx| !ws.read(cx).remote.syncing.contains(root)));
+}
+
+/// B4. A new session in a project on another machine is started there as soon as its message box has the focus (the
+/// warm-up), so the machine lists it before it has a name. The next reading of the list (every 30 s) gives the
+/// machine this window's placeholder ("Session 2") as its name; the first message then names the session here, and
+/// the reading after that puts the placeholder back. With one device only: every new session of a remote project
+/// whose first message is written a little after opening it ends up called "Session N".
+#[gpui_kit::test]
+#[ignore = "review 0.6.3: B4 a new remote session's name goes back to \"Session N\" (the sync hands the placeholder to the machine, then takes it back as the session's name)"]
+fn review_063_a_new_remote_sessions_name_stays(cx: &mut TestAppContext) {
+    let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let claude = rv_ui_claude("name");
+    let home = crate::core::remote::testkit::home("rv-name", &claude.to_string_lossy());
+    crate::core::remote::TEST_PUMP.store(true, std::sync::atomic::Ordering::Relaxed); let _off = RvPumpOff;
+    let shop = home.dir.join("shop"); std::fs::create_dir_all(&shop).unwrap();
+    let (h, ws) = open(cx, state(json!([{"kind":"user","text":"hi"}]), json!({})));
+    frame(cx, h);
+    let _ = crate::core::remote::link(&home.id);
+    wait_live(cx, h, "connected", |cx| cx.read(|cx| ws.read(cx).remote.states.get(&home.id).is_some_and(|s| s.online())));
+    let root = crate::core::remote::join(&home.id, &shop.to_string_lossy());
+    cx.update(|cx| ws.update(cx, |w, cx| w.remote_open_folder(&root, cx)));
+    frame(cx, h);
+    // a new session; its message box gets the focus: Claude is started there ahead of the first message
+    let sid = cx.update(|cx| ws.update(cx, |w, cx| { let s = w.new_session(cx); w.warm(&s); s }));
+    let reg = || crate::core::remote::host::reg_load(&home.dir.join(".remote"));
+    wait_live(cx, h, "started on the machine", |_| reg().iter().any(|e| e.sid == sid));
+    let placeholder = cx.read(|cx| ws.read(cx).sess(&sid).unwrap().title.clone());
+    // the list is read while the first message is being written
+    rv_sync(cx, h, &ws, &root);
+    // the first message names the session
+    cx.update(|cx| ws.update(cx, |w, cx| w.send("Fix the login page".into(), Some(sid.clone()), vec![], cx)));
+    wait_live(cx, h, "Claude answered", |cx| cx.read(|cx| ws.read(cx).sess(&sid).is_some_and(|s| s.convo.msgs.iter().any(|m| matches!(m, crate::core::claude::Msg::Text { text, .. } if text.contains("hi there"))))));
+    let named = cx.read(|cx| ws.read(cx).sess(&sid).unwrap().title.clone());
+    assert_eq!(named, "Fix the login page", "named after its first message");
+    // the list is read again
+    rv_sync(cx, h, &ws, &root);
+    let after = cx.read(|cx| ws.read(cx).sess(&sid).unwrap().title.clone());
+    cx.update(|cx| ws.update(cx, |w, cx| w.close_session(&sid, cx)));
+    wait_live(cx, h, "closed on the machine", |_| reg().iter().all(|e| e.sid != sid));
+    let _ = std::fs::remove_dir_all(claude.parent().unwrap());
+    assert_eq!(after, "Fix the login page", "the name stays (the machine was told {placeholder:?} and gave it back)");
+}
+
+/// B10. Another device sends the same words twice ("go on", "yes", "continue"): this window shows them once. The echo
+/// is dropped when one of the last twelve entries is a message of yours with the same text.
+#[gpui_kit::test]
+#[ignore = "review 0.6.3: B10 the same message sent twice from another device shows once (remote_echo drops a text seen in the last 12 entries)"]
+fn review_063_the_same_message_twice_from_another_device_shows_twice(cx: &mut TestAppContext) {
+    let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let claude = rv_ui_claude("twice");
+    let home = crate::core::remote::testkit::home("rv-twice", &claude.to_string_lossy());
+    crate::core::remote::TEST_PUMP.store(true, std::sync::atomic::Ordering::Relaxed); let _off = RvPumpOff;
+    let shop = home.dir.join("shop"); std::fs::create_dir_all(&shop).unwrap();
+    let (h, ws) = open(cx, state(json!([{"kind":"user","text":"hi"}]), json!({})));
+    frame(cx, h);
+    let _ = crate::core::remote::link(&home.id);
+    wait_live(cx, h, "connected", |cx| cx.read(|cx| ws.read(cx).remote.states.get(&home.id).is_some_and(|s| s.online())));
+    let root = crate::core::remote::join(&home.id, &shop.to_string_lossy());
+    cx.update(|cx| ws.update(cx, |w, cx| w.remote_open_folder(&root, cx)));
+    frame(cx, h);
+    let pev: std::sync::Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+    let phone = rv_phone(&claude.parent().unwrap().join("phone"), &home.id, pev.clone());
+    let results = |n: usize| { for _ in 0..200 { if pev.lock().unwrap().iter().filter(|l| l.contains("\"result\"")).count() >= n { return } std::thread::sleep(std::time::Duration::from_millis(30)); } panic!("the phone never saw result {n}") };
+    let go = r#"{"type":"user","message":{"role":"user","content":"go on"}}"#;
+    crate::core::remote::rt().block_on(async {
+        phone.start("phone-2x", vec![], shop.to_string_lossy().into(), String::new()).await.unwrap();
+        phone.send("phone-2x", r#"{"type":"user","message":{"role":"user","content":"hello"}}"#.into()).await.unwrap();
+    });
+    results(1);
+    rv_sync(cx, h, &ws, &root);
+    wait_live(cx, h, "joined", |cx| cx.read(|cx| ws.read(cx).chat.live.contains("phone-2x")));
+    let users = |cx: &mut TestAppContext| cx.read(|cx| ws.read(cx).sess("phone-2x").map(|s| s.convo.msgs.iter().filter(|m| matches!(m, crate::core::claude::Msg::User { text, .. } if text == "go on")).count()).unwrap_or(0));
+    let answers = |cx: &mut TestAppContext| cx.read(|cx| ws.read(cx).sess("phone-2x").map(|s| s.convo.msgs.iter().filter(|m| matches!(m, crate::core::claude::Msg::Text { .. })).count()).unwrap_or(0));
+    crate::core::remote::rt().block_on(async { phone.send("phone-2x", go.into()).await.unwrap() });
+    results(2);
+    wait_live(cx, h, "the first \"go on\" and its answer on the laptop", |cx| users(cx) == 1 && answers(cx) == 1);
+    crate::core::remote::rt().block_on(async { phone.send("phone-2x", go.into()).await.unwrap() });
+    results(3);
+    wait_live(cx, h, "the second answer on the laptop", |cx| answers(cx) == 2);
+    let n = users(cx);
+    let all = cx.read(|cx| ws.read(cx).sess("phone-2x").map(|s| s.convo.msgs.clone()).unwrap_or_default());
+    cx.update(|cx| ws.update(cx, |w, cx| w.close_session("phone-2x", cx)));
+    wait_live(cx, h, "closed on the machine", |_| crate::core::remote::host::reg_load(&home.dir.join(".remote")).iter().all(|e| e.sid != "phone-2x"));
+    phone.close();
+    let _ = std::fs::remove_dir_all(claude.parent().unwrap());
+    assert_eq!(n, 2, "both messages of the phone show on the laptop: {all:?}");
+}
+
+/// B9. Two projects of this window on the same machine, one inside the other (a repository and one of its packages,
+/// a home folder and a project in it): the machine lists a folder's sessions with those of its subfolders, so the
+/// inner project's session is added to the outer project too. The same session is then twice in this window, and
+/// everything that finds a session by its id (its output, its folder, renaming, closing) reaches only the first.
+#[gpui_kit::test]
+#[ignore = "review 0.6.3: B9 a session of a project inside another project of the same machine is added to both (one id twice in the window)"]
+fn review_063_a_session_of_a_project_inside_another_shows_once(cx: &mut TestAppContext) {
+    let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let claude = rv_ui_claude("nested");
+    let home = crate::core::remote::testkit::home("rv-nested", &claude.to_string_lossy());
+    crate::core::remote::TEST_PUMP.store(true, std::sync::atomic::Ordering::Relaxed); let _off = RvPumpOff;
+    let shop = home.dir.join("shop"); let web = shop.join("web"); std::fs::create_dir_all(&web).unwrap();
+    let (h, ws) = open(cx, state(json!([{"kind":"user","text":"hi"}]), json!({})));
+    frame(cx, h);
+    let _ = crate::core::remote::link(&home.id);
+    wait_live(cx, h, "connected", |cx| cx.read(|cx| ws.read(cx).remote.states.get(&home.id).is_some_and(|s| s.online())));
+    let (root, inner) = (crate::core::remote::join(&home.id, &shop.to_string_lossy()), crate::core::remote::join(&home.id, &web.to_string_lossy()));
+    cx.update(|cx| ws.update(cx, |w, cx| { w.remote_open_folder(&root, cx); w.remote_open_folder(&inner, cx); }));
+    frame(cx, h);
+    let pev: std::sync::Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+    let phone = rv_phone(&claude.parent().unwrap().join("phone"), &home.id, pev.clone());
+    crate::core::remote::rt().block_on(async {
+        phone.start("phone-in", vec![], web.to_string_lossy().into(), String::new()).await.unwrap();
+        phone.send("phone-in", r#"{"type":"user","message":{"role":"user","content":"hello"}}"#.into()).await.unwrap();
+    });
+    for _ in 0..200 { if pev.lock().unwrap().iter().any(|l| l.contains("\"result\"")) { break } std::thread::sleep(std::time::Duration::from_millis(30)); }
+    // both projects read the machine's list (each does when it is shown)
+    rv_sync(cx, h, &ws, &inner);
+    rv_sync(cx, h, &ws, &root);
+    let places: Vec<String> = cx.read(|cx| ws.read(cx).saved.projects.iter().filter(|p| p.sessions.iter().any(|s| s.id == "phone-in")).map(|p| p.root.clone()).collect());
+    crate::core::remote::rt().block_on(async { phone.stop("phone-in").await; let _ = phone.call(crate::core::remote::proto::Op::Call { f: "sess_forget".into(), args: json!({ "sid": "phone-in" }) }).await; });
+    phone.close();
+    let _ = std::fs::remove_dir_all(claude.parent().unwrap());
+    assert_eq!(places.len(), 1, "the session is in one project of this window, the one whose folder it runs in: {places:?}");
+}
+
 /// Connect to a Mac: paste its ID, it lets you in, pick a folder on it; its files show in the tree, open, and save
 /// back to the other Mac.
 #[gpui_kit::test]
