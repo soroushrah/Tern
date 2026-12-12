@@ -36,7 +36,7 @@ Changes reach `main` only through pull requests, which the maintainer reviews an
 
 ## License
 
-Tern is under the [MIT license](LICENSE). By opening a pull request you agree that your contribution is shared under it too.
+Tern is under the [Functional Source License 1.1, Apache 2.0 future license](LICENSE) (FSL-1.1-ALv2). By opening a pull request you agree that your contribution is shared under it too, and that Soroush Rahmani may also license your contribution under other terms (for example a commercial license, or Apache 2.0 earlier than two years). You keep the copyright of what you wrote, and you confirm you have the right to contribute it.
 
 ## The website
 
