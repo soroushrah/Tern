@@ -78,6 +78,20 @@ steps) in their own words. Text read from apps is passed to Claude as data, mark
   two Sonnet medium in their own worktrees" → `tern_session_update` (role manager) on the asking session, then
   `tern_new_session` three times.
 
+## Teams on a Tern Server or another Mac (0.6.5)
+
+- In a project on another machine, the team runs on that machine: tasks are handed out there, a worker's answer is its
+  report, the project's checks run there (with fix rounds), and the report goes to whoever asked, with or without a
+  device connected. Close the laptop after "hand these out"; reopen to the Inbox with check results.
+- Every device shows the same team and Inbox (read from the machine when the project is shown, when it comes back
+  online, and every 30 s); approving, dismissing, sending back, Commit and "Run the checks again" act on the machine.
+  What finished while you were away is said once (a notification when Tern is not in front).
+- Claude's team tools (tern_sessions, tern_send with wait_seconds and plan_first, tern_inbox list / get / approve /
+  dismiss / send_back / checks / commit, tern_project_checks, tern_task_cancel, tern_session_peek) are answered by the
+  machine for its sessions. Each session says whose Claude account it uses (topic server).
+- Not on another machine yet: worktree sessions (workers share the project folder), merge and pull requests from the
+  Inbox (Claude can run git and gh there itself), CI watching, and automations (0.6.6).
+
 ## Inbox
 
 - Every finished task (from a session or an automation) and every finished automation run is an Inbox item: title,

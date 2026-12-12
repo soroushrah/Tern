@@ -76,6 +76,20 @@ is the Tern app started as `Tern --server`.
 
 ## Claude Code on the server
 
+- Whose Claude account a session uses (0.6.5), in this order: the person's own Claude API key (Tern → Settings →
+  Remote → "Your Claude API key for servers"; kept in their Mac's Keychain, sent to the server when they connect and
+  held there in memory only), else the company key (`tern-server key set`, asked for with hidden input, kept in the
+  server's private secrets file), else the server's own Claude login. The server's own login is only for its owners:
+  a member device with neither key is refused with what to do, because one person's subscription must not be shared
+  (Anthropic's terms). Each Claude starts with exactly one of these, and the commands Claude runs never see it
+  (`CLAUDE_CODE_SUBPROCESS_ENV_SCRUB`).
+- Owners and members: the first device paired is the owner, later ones are members (`tern-server devices` shows it;
+  `tern-server role <device> owner|member` changes it). Devices paired before 0.6.5 are owners.
+- `tern-server usage`: Claude's cost per person this month (Claude Code's own estimate per turn; the Anthropic Console
+  has the real figures for API keys). Each session also says whose account it uses (tern_sessions, the session list).
+- Not supported: carrying a person's claude.ai subscription sign-in through Tern to a shared server (Anthropic's terms
+  do not allow apps to pass those credentials on). For a team, use API keys (each person's own, or a company key) or a
+  Claude Team / Enterprise plan with each person signed in on their own server.
 - Sessions of a project on the server run the server's own Claude Code, signed in on the server with your subscription.
   Tern shows a card above the message box when it is missing, too old or not signed in "on <server>": Install, Update
   or Sign in runs it in a terminal of that server (sign-in shows a link: open it on your laptop, approve, paste the code
@@ -101,14 +115,14 @@ is the Tern app started as `Tern --server`.
   Claude Code there), op open with `machine` and `folder` (opens a folder there as a project).
 - Claude can also tell the user the install line and the commands above; it never invents a pairing string.
 
-## Limits (0.6.4)
+## Limits (0.6.5)
 
 - A Mac used as a server keeps running the version it started with after the app updates itself: restart it
   (`Tern --server service restart`).
 - With the laptop closed, Claude sessions on the server keep running, and every paired device shows the same sessions
   (0.6.3; see "Sessions belong to the other machine" in the remote topic), and Claude's tern_run, tern_terminal,
-  tern_tasks, tern_files and tern_help work with no window (0.6.4; "Work with no window" in the remote topic). The
-  Agents area, the Inbox and automations still need a window (coming in 0.6.5–0.6.6). Your own Claude setup
+  tern_tasks, tern_files and tern_help work with no window (0.6.4; "Work with no window" in the remote topic). Teams
+  and the Inbox run on the server too (0.6.5); automations still need a window (coming in 0.6.6). Your own Claude setup
   (skills, agents, settings) is not copied to the server: set it up there (Claude Code's own files in its home).
 - Pages through the server: requests to the server's localhost reach its dev servers as `localhost` (Vite, Rails and
   Django accept them), also inside the Web panel's tunnels; each request then has a connection of its own. Answers are

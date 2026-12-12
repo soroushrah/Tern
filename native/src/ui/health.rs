@@ -22,7 +22,7 @@ impl Workspace {
         let root = self.project().map(|p| p.root.clone()).filter(|r| crate::core::remote::is_remote(r));
         self.chat.health_on = root.as_ref().map(|r| self.machine_name(r));
         cx.spawn(async move |w, cx| {
-            let h = cx.background_executor().spawn(async move { match root { Some(r) => crate::core::remote::call(&r, "health", serde_json::json!({})).ok().and_then(|v| Health::from_json(&v)).unwrap_or(Health::Ok { version: String::new() }), None => claude_health::check() } }).await;
+            let h = cx.background_executor().spawn(async move { match root { Some(r) => crate::core::remote::call(&r, "health", serde_json::json!({})).ok().and_then(|v| Health::from_json(&v)).map(|h| match h { Health::SignedOut { version } if crate::core::db::keychain::get(crate::ui::remote::MY_KEY).is_some_and(|k| !k.is_empty()) => Health::Ok { version }, h => h }).unwrap_or(Health::Ok { version: String::new() }), None => claude_health::check() } }).await;
             let _ = w.update(cx, |w, cx| { if w.chat.health_gen != nth { return } w.chat.health_checking = false; w.set_health(h, cx); });
         }).detach();
     }

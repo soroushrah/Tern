@@ -1571,6 +1571,64 @@ fn wait_live(cx: &mut TestAppContext, h: AnyWindowHandle, what: &str, f: impl Fn
     }
     panic!("never happened: {what}");
 }
+/// The machine runs the team (0.6.5): a task handed out there shows on the laptop as it goes, with its Inbox item;
+/// approving it on the laptop approves it there.
+#[gpui_kit::test]
+fn the_machines_team_shows_on_the_laptop(cx: &mut TestAppContext) {
+    use crate::core::remote::{client::Link, proto::Op};
+    let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let bin = std::env::temp_dir().join(format!("tern-team-ui-{}", std::process::id())); let _ = std::fs::remove_dir_all(&bin); std::fs::create_dir_all(&bin).unwrap();
+    let claude = bin.join("claude");
+    std::fs::write(&claude, "#!/bin/sh\nwhile read l; do echo '{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"all done\"}]}}'; echo '{\"type\":\"result\",\"subtype\":\"success\"}'; done\n").unwrap();
+    use std::os::unix::fs::PermissionsExt; std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let home = crate::core::remote::testkit::home("team-ui", &claude.to_string_lossy());
+    crate::core::remote::TEST_PUMP.store(true, std::sync::atomic::Ordering::Relaxed);
+    struct Off; impl Drop for Off { fn drop(&mut self) { crate::core::remote::TEST_PUMP.store(false, std::sync::atomic::Ordering::Relaxed); } } let _off = Off;
+    let shop = home.dir.join("shop"); std::fs::create_dir_all(&shop).unwrap();
+    let root_h = shop.to_string_lossy().to_string();
+    let (h, ws) = open(cx, state(json!([{"kind":"user","text":"hi"}]), json!({})));
+    frame(cx, h);
+    let _ = crate::core::remote::link(&home.id);
+    wait_live(cx, h, "connected", |cx| cx.read(|cx| ws.read(cx).remote.states.get(&home.id).is_some_and(|s| s.online())));
+    let root = crate::core::remote::join(&home.id, &root_h);
+    cx.update(|cx| ws.update(cx, |w, cx| w.remote_open_folder(&root, cx)));
+    frame(cx, h);
+    // a phone starts a manager and a worker there, and the manager hands the worker a task
+    let pdir = bin.join("phone"); std::fs::create_dir_all(&pdir).unwrap();
+    let addr = crate::core::remote::TEST_ADDRS.lock().unwrap().as_ref().unwrap()[&home.id].clone();
+    let phone = crate::core::remote::rt().block_on(async {
+        let ep = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal).secret_key(crate::core::remote::auth::secret_key_in(&pdir)).relay_mode(iroh::RelayMode::Disabled).alpns(vec![crate::core::remote::ALPN.to_vec()]).bind().await.unwrap();
+        let l = Link::open(ep, addr, "Phone".into(), None, |_, _| {});
+        l.online(std::time::Duration::from_secs(20)).await.unwrap();
+        for (sid, t) in [("tm", "Manager"), ("tw", "Worker")] {
+            l.start(sid, vec![], root_h.clone(), String::new()).await.unwrap();
+            l.call(Op::Call { f: "sess_note".into(), args: json!({ "sid": sid, "title": t, "project": root_h }) }).await.unwrap();
+        }
+        l.call(Op::Call { f: "team_send".into(), args: json!({ "root": root_h, "from": "tm", "to": "tw", "title": "Tidy up", "brief": "Tidy the folder" }) }).await.unwrap();
+        l
+    });
+    // the laptop reads the machine: the task done, its Inbox item with the worker's answer
+    let inbox = |cx: &mut TestAppContext| cx.read(|cx| ws.read(cx).project().map(|p| p.inbox.clone()).unwrap_or_default());
+    for _ in 0..60 {
+        cx.update(|cx| ws.update(cx, |w, cx| { w.remote.synced.clear(); w.remote_sessions_sync(&root, cx); }));
+        wait_live(cx, h, "read", |cx| cx.read(|cx| !ws.read(cx).remote.syncing.contains(&root)));
+        if !inbox(cx).is_empty() { break }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let items = inbox(cx);
+    assert!(items.iter().any(|i| i.summary.contains("all done") && i.title.contains("Tidy up")), "{items:?}");
+    assert!(cx.read(|cx| ws.read(cx).project().unwrap().team.iter().any(|t| t.title == "Tidy up" && t.status == "done")));
+    // approved on the laptop: approved on the machine
+    let iid = items[0].id.clone();
+    cx.update(|cx| ws.update(cx, |w, cx| w.inbox_state(&iid, "approved", cx)));
+    let st = || crate::core::remote::rt().block_on(async { phone.call(Op::Call { f: "team_state".into(), args: json!({ "root": root_h }) }).await.unwrap() });
+    for _ in 0..100 { if st()["inbox"][0]["state"] == "approved" { break } std::thread::sleep(std::time::Duration::from_millis(30)); }
+    assert_eq!(st()["inbox"][0]["state"], "approved");
+    crate::core::remote::rt().block_on(async { phone.stop("tm").await; phone.stop("tw").await; });
+    phone.close();
+    let _ = std::fs::remove_dir_all(&bin);
+}
+
 /// Sessions belong to the machine: a session started from a phone shows on the laptop, live; the phone's message
 /// shows there, the laptop answers Claude's question, and the phone sees the answer.
 #[gpui_kit::test]

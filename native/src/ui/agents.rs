@@ -678,8 +678,17 @@ impl Workspace {
     pub fn inbox_commit(&mut self, iid: &str, cx: &mut Context<Self>) { self.inbox_commit_then(iid, None, cx) }
     /// `answer`: Claude's call waiting for the result.
     pub fn inbox_commit_then(&mut self, iid: &str, answer: Option<u64>, cx: &mut Context<Self>) {
-        let say = |m: Result<String, String>| if let Some(a) = answer { crate::core::db::mcp::web_reply(a, m) };
+        let say = move |m: Result<String, String>| if let Some(a) = answer { crate::core::db::mcp::web_reply(a, m) };
         let Some((root, item)) = self.saved.projects.iter().find_map(|p| p.inbox.iter().find(|x| x.id == iid).map(|x| (p.root.clone(), x.clone()))) else { say(Err("No such item".into())); return };
+        // a team on another machine: committed there
+        if let Some(pid) = self.saved.projects.iter().find(|p| p.root == root).map(|p| p.id.clone()) { if let Some(r) = self.server_team(&pid) {
+            let id = iid.to_string(); self.flash("Committing on the other machine…", cx);
+            cx.spawn(async move |w, cx| {
+                let res = cx.background_executor().spawn(async move { crate::core::remote::call(&r, "inbox_act", serde_json::json!({ "root": r, "id": id, "op": "commit" })).map(|v| v.as_str().unwrap_or("").to_string()) }).await;
+                let _ = w.update(cx, |w, cx| { match &res { Ok(m) => w.flash(m, cx), Err(e) => w.flash(e, cx) } say(res); });
+            }).detach();
+            return
+        } }
         let files: Vec<String> = item.files.iter().map(|f| f.strip_prefix(&format!("{root}/")).unwrap_or(f).to_string()).collect();
         if files.is_empty() { say(Err("No files recorded for this item".into())); return }
         if !self.agents.busy.insert(format!("commit-{iid}")) { say(Err("It is being committed already".into())); return }

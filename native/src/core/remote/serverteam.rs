@@ -244,7 +244,21 @@ pub fn inbox_act(inner: &Arc<Inner>, root: &str, iid: &str, op: &str, comment: &
             std::thread::spawn(move || run_checks(&i2, &r2, &id2, &cwd, &cmds, limit));
             Ok("Running the project's checks; op get shows the result when they finish".into())
         }
-        _ => Err("op: approve, dismiss, seen, send_back, checks".into()),
+        // its files committed in the project (on this machine), the item's title as the message
+        "commit" => {
+            if item.files.is_empty() { return Err("No files recorded for this item".into()) }
+            let files: Vec<String> = item.files.iter().map(|f| f.strip_prefix(&format!("{}/", root.trim_end_matches('/'))).unwrap_or(f).to_string()).collect();
+            let msg = item.title.split_once(" · ").map(|x| x.1.to_string()).unwrap_or(item.title.clone());
+            let git = |args: &[&str]| std::process::Command::new("git").args(args).current_dir(root).env("PATH", crate::backend::extras::full_path()).output().map_err(|e| e.to_string());
+            let mut add = vec!["add", "--"]; add.extend(files.iter().map(|f| f.as_str()));
+            let a = git(&add)?; if !a.status.success() { return Err(String::from_utf8_lossy(&a.stderr).trim().chars().take(300).collect()) }
+            let mut c = vec!["commit", "-m", msg.as_str(), "--"]; c.extend(files.iter().map(|f| f.as_str()));
+            let o = git(&c)?;
+            if !o.status.success() { let e = format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)); return Err(if e.contains("nothing to commit") { "Nothing to commit: those files have no changes".into() } else { e.trim().chars().take(300).collect() }) }
+            set("approved");
+            Ok(format!("Committed {} file(s): {msg}", files.len()))
+        }
+        _ => Err("op: approve, dismiss, seen, send_back, checks, commit".into()),
     }
 }
 

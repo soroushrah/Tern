@@ -108,6 +108,14 @@ Order of checks for each incoming connection:
   Claude settings (its home folder's `~/.claude/settings.json`, `~/.claude/CLAUDE.md`, and the project's files there),
   since Claude runs there. A screen shows "Reading it from the other machine…" for a moment the first time.
 
+## Your Claude API key for servers (0.6.5)
+
+- Settings → Remote → "Your Claude API key for servers": optional. On a Tern Server you share with others, your
+  sessions run on this key (your own account and usage) instead of the owner's sign-in. Set / Change / Remove; kept in
+  this Mac's Keychain; sent only to servers you are paired with, held there in memory (sent again when you reconnect).
+  Without it, a server you own uses its own Claude login, and a shared one uses the company key if its owner set one
+  (topic server).
+
 ## Sessions belong to the other machine (0.6.3)
 
 - A Claude session in a project on another Mac or a Tern Server belongs to that machine, not to the device that
