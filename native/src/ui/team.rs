@@ -65,6 +65,21 @@ impl Workspace {
     /// and, when asked, its own git worktree (so it never edits the same files as the others).
     pub fn team_new_session(&mut self, pid: &str, title: &str, model: Option<String>, effort: Option<String>, mode: Option<String>, worktree: bool, cx: &mut Context<Self>) -> Result<String, String> {
         let p = self.project_by_id(pid).cloned().ok_or("No such project")?;
+        // the machine runs this project's team: the session is made there (tasks can go to it at once), shown here
+        if let Some(root) = self.server_team(pid) {
+            let host_root = crate::core::remote::split(&root).map(|x| x.1.to_string()).unwrap_or_default();
+            let sid = crate::core::remote::call(&root, "team_new_session", serde_json::json!({ "root": host_root, "title": title, "model": model.clone().unwrap_or_default(), "effort": effort.clone().unwrap_or_default(), "mode": mode.clone().unwrap_or_default() }))?.as_str().unwrap_or("").to_string();
+            if sid.is_empty() { return Err("The other machine did not add it".into()) }
+            let mut s: Session = crate::ui::chat::logic::blank_session(self, if title.trim().is_empty() { format!("Worker {}", p.sessions.len() + 1) } else { title.trim().chars().take(40).collect() });
+            s.id = sid.clone(); s.named = true; s.remote_title = s.title.clone();
+            if let Some(m) = model.filter(|m| !m.is_empty()) { s.model_pref = Some(m); }
+            if let Some(e) = effort.filter(|e| !e.is_empty()) { s.effort = Some(e); }
+            if let Some(m) = mode.filter(|m| !m.is_empty()) { s.mode = m; }
+            let _ = worktree;
+            if let Some(q) = self.project_by_id_mut(pid) { q.sessions.push(s); }
+            self.chat.dirty = true; cx.notify();
+            return Ok(sid)
+        }
         let n = p.sessions.len();
         let mut s: Session = crate::ui::chat::logic::blank_session(self, if title.trim().is_empty() { format!("Worker {}", n + 1) } else { title.trim().chars().take(40).collect() });
         s.named = true;
@@ -84,7 +99,31 @@ impl Workspace {
 
     /// Hand a session a task. It starts now when the session is free, else when it next finishes. `from`: the asking
     /// session (its report goes back there); `run`: an automation run waiting for the report.
+    /// A project on a machine that runs its team itself (a Tern Server, 0.6.5): its root there.
+    pub fn server_team(&self, pid: &str) -> Option<String> {
+        let root = self.project_by_id(pid)?.root.clone();
+        let (id, _) = crate::core::remote::split(&root)?;
+        crate::core::remote::link(id).ok().filter(|l| l.has("server_team")).map(|_| root)
+    }
+    /// The team of this project may live on another machine (it does, or the connection has not said yet): this window
+    /// never acts on its copy (it would send reports or fail tasks the machine handles).
+    pub fn team_elsewhere(&self, pid: &str) -> bool {
+        let Some(root) = self.project_by_id(pid).map(|p| p.root.clone()) else { return false };
+        let Some((id, _)) = crate::core::remote::split(&root) else { return false };
+        match crate::core::remote::link(id) { Ok(l) => !l.state().online() || l.has("server_team"), Err(_) => true }
+    }
     pub fn team_send(&mut self, pid: &str, from: Option<&str>, to: &str, title: &str, brief: &str, run: Option<String>, cx: &mut Context<Self>) -> Result<TeamTask, String> {
+        // not connected yet to the machine that may run this project's team: not sent here (it would be lost)
+        if self.server_team(pid).is_none() && self.team_elsewhere(pid) { return Err("Not connected to the other machine yet: try again in a moment".into()) }
+        // the machine runs this project's team: the task is handed there (the mirror shows it at once)
+        if let Some(root) = self.server_team(pid) {
+            let v = crate::core::remote::call(&root, "team_send", serde_json::json!({ "root": root, "from": from.unwrap_or(""), "to": to, "title": title, "brief": brief, "run": run }))?;
+            let t: TeamTask = serde_json::from_value(v).map_err(|e| e.to_string())?;
+            let mut t = t; t.run = run;
+            if let Some(q) = self.project_by_id_mut(pid) { q.team.push(t.clone()); }
+            cx.notify();
+            return Ok(t)
+        }
         if from == Some(to) { return Err("A session cannot hand a task to itself".into()) }
         if self.sess(to).is_none() || self.proj_of(to).map(|p| p.id.as_str()) != Some(pid) { return Err("No such session in this project".into()) }
         let task = TeamTask { files: vec![], waiter: false, fix_round: 0, parent: None, ci: None, id: format!("t{}", store::uid()), from: from.unwrap_or("").into(), to: to.into(), title: if title.trim().is_empty() { brief.lines().next().unwrap_or("Task").chars().take(60).collect() } else { title.trim().chars().take(80).collect() },
@@ -96,6 +135,8 @@ impl Workspace {
     /// Start the next waiting task of a session that is free.
     pub fn team_deliver(&mut self, sid: &str, cx: &mut Context<Self>) {
         let Some(s) = self.sess(sid).cloned() else { return };
+        // (the machine runs this project's team itself)
+        if self.proj_of(sid).is_some_and(|p| self.team_elsewhere(&p.id.clone())) { return }
         if matches!(s.convo.status, Status::Working | Status::Waiting) { return }
         let Some(pid) = self.proj_of(sid).map(|p| p.id.clone()) else { return };
         let working = self.project_by_id(&pid).is_some_and(|p| p.team.iter().any(|t| t.to == sid && t.status == "working"));
@@ -117,6 +158,8 @@ impl Workspace {
     /// and the next waiting task is not started (the user stopped this worker).
     pub fn team_turn_end_ex(&mut self, sid: &str, failed: bool, stopped: bool, cx: &mut Context<Self>) {
         let Some(p) = self.proj_of(sid).cloned() else { return };
+        // the machine runs this project's team: its tasks, reports and checks happen there (the mirror shows them)
+        if self.team_elsewhere(&p.id) { self.auto_session_done(&p.id, sid, cx); let _ = (failed, stopped); return }
         let Some(s) = self.sess(sid).cloned() else { return };
         if stopped {
             // a task stopped by the user stays its task for a moment: a correction sent now (Esc, then a new message) goes
@@ -214,6 +257,7 @@ impl Workspace {
     /// whoever handed it out hears it, its run ends; nothing is checked or sent back.
     pub fn team_task_died(&mut self, sid: &str, why: &str, cx: &mut Context<Self>) {
         let Some(p) = self.proj_of(sid).cloned() else { return };
+        if self.team_elsewhere(&p.id) { return }
         let Some(t) = p.team.iter().find(|t| t.to == sid && t.status == "working").cloned() else { return };
         let so_far = self.sess(sid).map(|s| team::last_answer(&s.convo.msgs)).unwrap_or_default();
         let report = if so_far.trim().is_empty() { why.to_string() } else { format!("{why}\n\nWhat it had said so far:\n{so_far}") };
@@ -238,6 +282,8 @@ impl Workspace {
     }
     pub fn team_cancel(&mut self, sid: &str, task: Option<&str>, why: &str, cx: &mut Context<Self>) { self.team_cancel_by(sid, task, why, None, cx) }
     pub fn team_cancel_by(&mut self, sid: &str, task: Option<&str>, why: &str, by: Option<&str>, cx: &mut Context<Self>) {
+        // the machine runs this project's team: it cancels there (closing the session tells it)
+        if self.proj_of(sid).is_some_and(|p| self.team_elsewhere(&p.id.clone())) { return }
         let mut ended: Vec<TeamTask> = vec![];
         for p in self.saved.projects.iter_mut() { for t in p.team.iter_mut().filter(|t| t.to == sid && (t.status == "sent" || t.status == "working") && task.is_none_or(|x| x == t.id)) { ended.push(t.clone()); t.status = "cancelled".into(); t.done_at = Some(team::now()); t.report = Some(why.to_string()); } }
         let title = self.sess(sid).map(|s| s.title.clone()).unwrap_or("a session".into());
@@ -285,6 +331,7 @@ impl Workspace {
     }
     /// The project's checks (Agents → Inbox → Checks), run by Tern in the session's folder (its worktree when it has one).
     pub fn inbox_run_checks(&mut self, pid: &str, iid: &str, cx: &mut Context<Self>) {
+        if let Some(root) = self.server_team(pid) { let (r, id) = (root.clone(), iid.to_string()); std::thread::spawn(move || { let _ = crate::core::remote::call(&r, "inbox_act", serde_json::json!({ "root": r, "id": id, "op": "checks" })); }); return }
         let Some(p) = self.project_by_id(pid).cloned() else { return };
         if p.checks.is_empty() || crate::core::remote::is_remote(&p.root) { return }
         let dir = p.inbox.iter().find(|i| i.id == iid).and_then(|i| i.sid.clone()).and_then(|sid| self.sess(&sid).and_then(|s| s.wt.as_ref().map(|w| w.path.clone()))).unwrap_or(p.root.clone());

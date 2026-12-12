@@ -1571,6 +1571,64 @@ fn wait_live(cx: &mut TestAppContext, h: AnyWindowHandle, what: &str, f: impl Fn
     }
     panic!("never happened: {what}");
 }
+/// The machine runs the team (0.6.5): a task handed out there shows on the laptop as it goes, with its Inbox item;
+/// approving it on the laptop approves it there.
+#[gpui_kit::test]
+fn the_machines_team_shows_on_the_laptop(cx: &mut TestAppContext) {
+    use crate::core::remote::{client::Link, proto::Op};
+    let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let bin = std::env::temp_dir().join(format!("tern-team-ui-{}", std::process::id())); let _ = std::fs::remove_dir_all(&bin); std::fs::create_dir_all(&bin).unwrap();
+    let claude = bin.join("claude");
+    std::fs::write(&claude, "#!/bin/sh\nwhile read l; do echo '{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"all done\"}]}}'; echo '{\"type\":\"result\",\"subtype\":\"success\"}'; done\n").unwrap();
+    use std::os::unix::fs::PermissionsExt; std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let home = crate::core::remote::testkit::home("team-ui", &claude.to_string_lossy());
+    crate::core::remote::TEST_PUMP.store(true, std::sync::atomic::Ordering::Relaxed);
+    struct Off; impl Drop for Off { fn drop(&mut self) { crate::core::remote::TEST_PUMP.store(false, std::sync::atomic::Ordering::Relaxed); } } let _off = Off;
+    let shop = home.dir.join("shop"); std::fs::create_dir_all(&shop).unwrap();
+    let root_h = shop.to_string_lossy().to_string();
+    let (h, ws) = open(cx, state(json!([{"kind":"user","text":"hi"}]), json!({})));
+    frame(cx, h);
+    let _ = crate::core::remote::link(&home.id);
+    wait_live(cx, h, "connected", |cx| cx.read(|cx| ws.read(cx).remote.states.get(&home.id).is_some_and(|s| s.online())));
+    let root = crate::core::remote::join(&home.id, &root_h);
+    cx.update(|cx| ws.update(cx, |w, cx| w.remote_open_folder(&root, cx)));
+    frame(cx, h);
+    // a phone starts a manager and a worker there, and the manager hands the worker a task
+    let pdir = bin.join("phone"); std::fs::create_dir_all(&pdir).unwrap();
+    let addr = crate::core::remote::TEST_ADDRS.lock().unwrap().as_ref().unwrap()[&home.id].clone();
+    let phone = crate::core::remote::rt().block_on(async {
+        let ep = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal).secret_key(crate::core::remote::auth::secret_key_in(&pdir)).relay_mode(iroh::RelayMode::Disabled).alpns(vec![crate::core::remote::ALPN.to_vec()]).bind().await.unwrap();
+        let l = Link::open(ep, addr, "Phone".into(), None, |_, _| {});
+        l.online(std::time::Duration::from_secs(20)).await.unwrap();
+        for (sid, t) in [("tm", "Manager"), ("tw", "Worker")] {
+            l.start(sid, vec![], root_h.clone(), String::new()).await.unwrap();
+            l.call(Op::Call { f: "sess_note".into(), args: json!({ "sid": sid, "title": t, "project": root_h }) }).await.unwrap();
+        }
+        l.call(Op::Call { f: "team_send".into(), args: json!({ "root": root_h, "from": "tm", "to": "tw", "title": "Tidy up", "brief": "Tidy the folder" }) }).await.unwrap();
+        l
+    });
+    // the laptop reads the machine: the task done, its Inbox item with the worker's answer
+    let inbox = |cx: &mut TestAppContext| cx.read(|cx| ws.read(cx).project().map(|p| p.inbox.clone()).unwrap_or_default());
+    for _ in 0..60 {
+        cx.update(|cx| ws.update(cx, |w, cx| { w.remote.synced.clear(); w.remote_sessions_sync(&root, cx); }));
+        wait_live(cx, h, "read", |cx| cx.read(|cx| !ws.read(cx).remote.syncing.contains(&root)));
+        if !inbox(cx).is_empty() { break }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let items = inbox(cx);
+    assert!(items.iter().any(|i| i.summary.contains("all done") && i.title.contains("Tidy up")), "{items:?}");
+    assert!(cx.read(|cx| ws.read(cx).project().unwrap().team.iter().any(|t| t.title == "Tidy up" && t.status == "done")));
+    // approved on the laptop: approved on the machine
+    let iid = items[0].id.clone();
+    cx.update(|cx| ws.update(cx, |w, cx| w.inbox_state(&iid, "approved", cx)));
+    let st = || crate::core::remote::rt().block_on(async { phone.call(Op::Call { f: "team_state".into(), args: json!({ "root": root_h }) }).await.unwrap() });
+    for _ in 0..100 { if st()["inbox"][0]["state"] == "approved" { break } std::thread::sleep(std::time::Duration::from_millis(30)); }
+    assert_eq!(st()["inbox"][0]["state"], "approved");
+    crate::core::remote::rt().block_on(async { phone.stop("tm").await; phone.stop("tw").await; });
+    phone.close();
+    let _ = std::fs::remove_dir_all(&bin);
+}
+
 /// Sessions belong to the machine: a session started from a phone shows on the laptop, live; the phone's message
 /// shows there, the laptop answers Claude's question, and the phone sees the answer.
 #[gpui_kit::test]
@@ -4311,4 +4369,214 @@ fn fin_an_undo_while_a_save_waits_is_not_taken_back(cx: &mut TestAppContext) {
     let shown = ed(cx, &ws, &path);
     remote::drop_link(&home.id); let _ = remote::take_ui(); let _ = std::fs::remove_dir_all(&home.dir);
     assert_eq!(shown, "v1\n", "the line I had undone is back in the editor");
+}
+
+// ---- Review of 0.6.5 (plans/review-0.6.5.md). Tests only: each is ignored and fails today for the finding it names;
+// ---- take the #[ignore] away with the fix. Run them with: cargo test review_065 -- --ignored --test-threads=1
+type Rv65Evs = std::sync::Arc<std::sync::Mutex<Vec<(String, crate::core::remote::proto::SessEv)>>>;
+struct Rv65Pump;
+impl Drop for Rv65Pump { fn drop(&mut self) { crate::core::remote::TEST_PUMP.store(false, std::sync::atomic::Ordering::Relaxed); } }
+/// A machine that runs its project's team, shown in a window: the project "shop" there with a manager (tm) and a
+/// worker (tw) that a phone started, and one task the worker finished (it wrote a.txt), read by the window.
+#[allow(clippy::type_complexity)]
+fn rv65_team_window(cx: &mut TestAppContext, name: &str) -> (crate::core::remote::testkit::Home, AnyWindowHandle, Entity<Workspace>, String, String, crate::core::remote::client::Link, Rv65Evs, std::path::PathBuf, Rv65Pump) {
+    use crate::core::remote::{client::Link, proto::Op};
+    let bin = std::env::temp_dir().join(format!("tern-{name}-{}", std::process::id())); let _ = std::fs::remove_dir_all(&bin); std::fs::create_dir_all(&bin).unwrap();
+    let claude = bin.join("claude");
+    std::fs::write(&claude, r#"#!/bin/sh
+while read l; do
+  case "$l" in
+    *"Task from"*) echo "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"tool_use\",\"id\":\"w1\",\"name\":\"Write\",\"input\":{\"file_path\":\"$PWD/a.txt\",\"content\":\"x\"}},{\"type\":\"text\",\"text\":\"all done\"}]}}";;
+    *) echo '{"type":"assistant","message":{"content":[{"type":"text","text":"ok"}]}}';;
+  esac
+  echo '{"type":"result","subtype":"success"}'
+done
+"#).unwrap();
+    use std::os::unix::fs::PermissionsExt; std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let home = crate::core::remote::testkit::home(name, &claude.to_string_lossy());
+    crate::core::remote::TEST_PUMP.store(true, std::sync::atomic::Ordering::Relaxed);
+    let pump = Rv65Pump;
+    let shop = home.dir.join("shop"); std::fs::create_dir_all(&shop).unwrap();
+    let root_h = shop.to_string_lossy().to_string();
+    let (h, ws) = open(cx, state(json!([{"kind":"user","text":"hi"}]), json!({})));
+    frame(cx, h);
+    let _ = crate::core::remote::link(&home.id);
+    wait_live(cx, h, "connected", |cx| cx.read(|cx| ws.read(cx).remote.states.get(&home.id).is_some_and(|s| s.online())));
+    let root = crate::core::remote::join(&home.id, &root_h);
+    cx.update(|cx| ws.update(cx, |w, cx| w.remote_open_folder(&root, cx)));
+    frame(cx, h);
+    let pdir = bin.join("phone"); std::fs::create_dir_all(&pdir).unwrap();
+    let addr = crate::core::remote::TEST_ADDRS.lock().unwrap().as_ref().unwrap()[&home.id].clone();
+    let evs: Rv65Evs = Default::default(); let e2 = evs.clone();
+    let phone = crate::core::remote::rt().block_on(async {
+        let ep = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal).secret_key(crate::core::remote::auth::secret_key_in(&pdir)).relay_mode(iroh::RelayMode::Disabled).alpns(vec![crate::core::remote::ALPN.to_vec()]).bind().await.unwrap();
+        let l = Link::open(ep, addr, "Phone".into(), None, move |s, e| e2.lock().unwrap().push((s, e)));
+        l.online(std::time::Duration::from_secs(20)).await.unwrap();
+        for (sid, t) in [("tm", "Manager"), ("tw", "Worker")] {
+            l.start(sid, vec![], root_h.clone(), String::new()).await.unwrap();
+            l.call(Op::Call { f: "sess_note".into(), args: json!({ "sid": sid, "title": t, "project": root_h }) }).await.unwrap();
+        }
+        l.call(Op::Call { f: "team_send".into(), args: json!({ "root": root_h, "from": "tm", "to": "tw", "title": "Tidy up", "brief": "Tidy the folder" }) }).await.unwrap();
+        l
+    });
+    for _ in 0..60 {
+        rv65_sync(cx, h, &ws, &root);
+        if cx.read(|cx| ws.read(cx).project().is_some_and(|p| p.inbox.iter().any(|i| i.title.contains("Tidy up")))) { break }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    (home, h, ws, root, root_h, phone, evs, bin, pump)
+}
+/// The window reads the machine's sessions and team now.
+fn rv65_sync(cx: &mut TestAppContext, h: AnyWindowHandle, ws: &Entity<Workspace>, root: &str) {
+    cx.update(|cx| ws.update(cx, |w, cx| { w.remote.synced.clear(); w.remote_sessions_sync(root, cx); }));
+    wait_live(cx, h, "read", |cx| cx.read(|cx| !ws.read(cx).remote.syncing.contains(root)));
+}
+fn rv65_done(home: &crate::core::remote::testkit::Home, phone: &crate::core::remote::client::Link, bin: &std::path::Path) {
+    crate::core::remote::rt().block_on(async { phone.stop("tm").await; phone.stop("tw").await; });
+    phone.close();
+    crate::core::remote::drop_link(&home.id); let _ = crate::core::remote::take_ui();
+    let _ = (std::fs::remove_dir_all(bin), std::fs::remove_dir_all(&home.dir));
+}
+
+/// A worker added from the laptop (the + in Agents, Claude's tern_new_session, "Review with a fresh Claude", an
+/// automation's session) is a tab of the window until its first message starts its Claude on the machine. The machine
+/// hands tasks only to sessions in its own list, so the new worker cannot be given its task: "No such session in this
+/// project". tern_new_session with a task answers "The task was not sent", the fresh review says it is reviewing and
+/// nothing runs, and a manager cannot add workers by itself.
+#[gpui_kit::test]
+fn review_065_a_worker_added_on_the_laptop_can_be_handed_a_task(cx: &mut TestAppContext) {
+    let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (home, _h, ws, _root, _root_h, phone, _evs, bin, _pump) = rv65_team_window(cx, "rv65-new");
+    let pid = cx.read(|cx| ws.read(cx).project().unwrap().id.clone());
+    let r = cx.update(|cx| ws.update(cx, |w, cx| {
+        let sid = w.team_new_session(&pid, "Worker 2", None, None, None, false, cx)?;
+        w.team_send(&pid, Some("tm"), &sid, "Tidy more", "Tidy the other folder", None, cx).map(|t| t.id)
+    }));
+    rv65_done(&home, &phone, &bin);
+    assert!(r.is_ok(), "the new worker's task: {r:?}");
+}
+
+/// Tern starts (1.5 s later `team_reconcile` runs over every project): for a project whose team the machine runs, the
+/// window's copy of the team is treated as the window's own. A report the machine holds while it checks the work is
+/// sent to the manager by the laptop ("Tern's checks: not run (the project is on another Mac)"), and a task that is
+/// working there is failed here with an Inbox item "Interrupted: Tern was closed while this was working".
+#[gpui_kit::test]
+fn review_065_starting_tern_leaves_the_machines_team_alone(cx: &mut TestAppContext) {
+    use crate::core::team::{InboxItem, TeamTask};
+    let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (home, h, ws, _root, _root_h, phone, evs, bin, _pump) = rv65_team_window(cx, "rv65-boot");
+    let pid = cx.read(|cx| ws.read(cx).project().unwrap().id.clone());
+    // what the window last read from the machine before Tern was quit: a task still working, a report held for the checks
+    cx.update(|cx| ws.update(cx, |w, cx| {
+        // (the manager's tab is in this window, as when the window made the session; the stand-in Claude keeps no
+        // transcript, so the window does not add it by itself here)
+        let sid = w.team_new_session(&pid, "Manager", None, None, None, false, cx).unwrap();
+        let p = w.project_by_id_mut(&pid).unwrap();
+        if let Some(s) = p.sessions.iter_mut().find(|s| s.id == sid) { s.id = "tm".into(); }
+        p.checks = vec!["true".into()];
+        p.team.push(TeamTask { id: "t-now".into(), from: "tm".into(), to: "tw".into(), title: "Still going".into(), brief: "x".into(), status: "working".into(), created: 1, ..Default::default() });
+        p.inbox.insert(0, InboxItem { id: "i-held".into(), kind: "task".into(), title: "Worker · Held".into(), summary: "held report".into(), sid: Some("tw".into()), task: Some("t-held".into()), files: vec!["/x/a.txt".into()], state: "new".into(), created: 1, hold: Some(("tm".into(), "📬 Report from Worker · Held (task t-held)\n\nheld report".into())), ..Default::default() });
+        w.team_reconcile(cx);
+    }));
+    let sent = |e: &Rv65Evs| e.lock().unwrap().iter().any(|(s, x)| s == "tm" && matches!(x, crate::core::remote::proto::SessEv::Line(l) if l.contains("held report")));
+    for _ in 0..40 { wait_live(cx, h, "", |_| true); if sent(&evs) { break } std::thread::sleep(std::time::Duration::from_millis(100)); }
+    let (to_manager, local) = (sent(&evs), cx.read(|cx| { let p = ws.read(cx).project_by_id(&pid).unwrap(); (p.team.iter().find(|t| t.id == "t-now").map(|t| t.status.clone()).unwrap_or_default(), p.inbox.iter().any(|i| i.summary.contains("Interrupted: Tern was closed"))) }));
+    let line = evs.lock().unwrap().iter().find_map(|(s, x)| if let (true, crate::core::remote::proto::SessEv::Line(l)) = (s == "tm", x) { l.contains("held report").then(|| l.chars().take(300).collect::<String>()) } else { None });
+    // (what the window did with the report it "released": taken off the item, and written into the manager's chat here)
+    let (taken, in_chat) = cx.read(|cx| { let w = ws.read(cx); (w.project_by_id(&pid).unwrap().inbox.iter().find(|i| i.id == "i-held").is_some_and(|i| i.hold.is_none()), w.sess("tm").map(|s| format!("{:?} queued {:?}", s.convo.msgs.iter().rev().take(2).collect::<Vec<_>>(), s.convo.queued.iter().map(|q| q.text.chars().take(80).collect::<String>()).collect::<Vec<_>>())).unwrap_or_default().chars().take(500).collect::<String>()) });
+    rv65_done(&home, &phone, &bin);
+    println!("OBS the manager on the machine got: {line:?}; the report taken off the item here: {taken}; the manager's chat here: {in_chat}; the working task here: {}; an \"Interrupted\" item: {}", local.0, local.1);
+    assert!(!to_manager && !taken, "the laptop released the machine's held report itself (taken off the item: {taken}; reached the manager: {line:?})");
+    assert!(local.0 == "working" && !local.1, "the laptop failed a task that is working on the machine ({}), Inbox item: {}", local.0, local.1);
+}
+
+/// Automations still run in the window (0.6.6 moves them). What they put in the Inbox of a server project (a run's
+/// result, "… asks you") is in the window's list only, and the next read of the machine's team (every 30 s) replaces
+/// the whole list: the item is gone.
+#[gpui_kit::test]
+fn review_065_an_automations_inbox_item_stays_in_a_server_project(cx: &mut TestAppContext) {
+    use crate::core::team::InboxItem;
+    let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (home, h, ws, root, _root_h, phone, _evs, bin, _pump) = rv65_team_window(cx, "rv65-auto");
+    let pid = cx.read(|cx| ws.read(cx).project().unwrap().id.clone());
+    cx.update(|cx| ws.update(cx, |w, cx| w.inbox_add(&pid, InboxItem { id: "i-ask".into(), kind: "ask".into(), title: "Nightly asks you".into(), summary: "Deploy it?".into(), state: "new".into(), created: 1, ..Default::default() }, cx)));
+    rv65_sync(cx, h, &ws, &root);
+    let kept = cx.read(|cx| ws.read(cx).project_by_id(&pid).unwrap().inbox.iter().any(|i| i.id == "i-ask"));
+    rv65_done(&home, &phone, &bin);
+    assert!(kept, "the automation's question is gone from the Inbox after the window read the machine's team");
+}
+
+/// Re-check of 0.6.5 (B12's second part): an automation's Send step hands its task to the machine with the run's id,
+/// and the mirror calls auto_report for a task with a run that finished there. The machine's team_send does not keep
+/// the run, and the mirror replaces the window's list with the machine's: the run's id is gone at the first read, so
+/// auto_report is never called and "Wait for the report" has nothing to find.
+#[gpui_kit::test]
+fn recheck_065_an_automations_task_keeps_its_run_on_a_server_project(cx: &mut TestAppContext) {
+    let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (home, h, ws, root, _root_h, phone, _evs, bin, _pump) = rv65_team_window(cx, "rc65-run");
+    let pid = cx.read(|cx| ws.read(cx).project().unwrap().id.clone());
+    let sent = cx.update(|cx| ws.update(cx, |w, cx| w.team_send(&pid, None, "tw", "Nightly · tidy", "Tidy the folder again", Some("run-1".into()), cx).map(|t| t.id)));
+    let tid = sent.clone().unwrap_or_default();
+    let at_once = cx.read(|cx| ws.read(cx).project_by_id(&pid).unwrap().team.iter().find(|t| t.id == tid).and_then(|t| t.run.clone()));
+    let mut after = (String::new(), None);
+    for _ in 0..40 {
+        rv65_sync(cx, h, &ws, &root);
+        after = cx.read(|cx| ws.read(cx).project_by_id(&pid).unwrap().team.iter().find(|t| t.id == tid).map(|t| (t.status.clone(), t.run.clone())).unwrap_or_default());
+        if after.0 == "done" { break }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    rv65_done(&home, &phone, &bin);
+    println!("OBS the automation's task {sent:?}: its run right after the send {at_once:?}; after the window read the machine's team: {after:?}");
+    assert!(sent.is_ok() && at_once.as_deref() == Some("run-1"), "the set-up: {sent:?}, {at_once:?}");
+    assert!(after.1.as_deref() == Some("run-1"), "the task lost its run ({after:?}): the automation's run never gets its report");
+}
+
+/// Re-check of 0.6.5 (B11 again): closing a worker's tab (close_session → team_task_gone → team_cancel_by) has no
+/// guard for a project whose team the machine runs. The window cancels the worker's tasks in its own copy, writes the
+/// "cancelled" report into the manager's session itself, and ends the worker's Claude on the machine. On the machine
+/// the task is never cancelled: it stays waiting (or working) for a session that is gone.
+#[gpui_kit::test]
+fn recheck_065_closing_a_workers_tab_cancels_its_tasks_on_the_machine(cx: &mut TestAppContext) {
+    use crate::core::team::TeamTask;
+    let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (home, h, ws, root, root_h, phone, evs, bin, _pump) = rv65_team_window(cx, "rc65-close");
+    let pid = cx.read(|cx| ws.read(cx).project().unwrap().id.clone());
+    // a task waits for the worker on the machine (as when the worker is busy)
+    std::thread::sleep(std::time::Duration::from_millis(1200)); // (the set-up's own task has fully ended there)
+    crate::core::remote::serverteam::edit(&home.host.inner, &root_h, |st| st.tasks.push(TeamTask { id: "t-q".into(), from: "tm".into(), to: "tw".into(), title: "Queued".into(), brief: "x".into(), status: "sent".into(), created: 5, ..Default::default() }));
+    // (the manager's and the worker's tabs are in this window, as when the window made the sessions)
+    cx.update(|cx| ws.update(cx, |w, cx| {
+        for (title, id) in [("Manager", "tm"), ("Worker", "tw")] {
+            let sid = w.team_new_session(&pid, title, None, None, None, false, cx).unwrap();
+            if let Some(s) = w.project_by_id_mut(&pid).unwrap().sessions.iter_mut().find(|s| s.id == sid) { s.id = id.into(); }
+        }
+    }));
+    rv65_sync(cx, h, &ws, &root);
+    let mirrored = cx.read(|cx| ws.read(cx).project_by_id(&pid).unwrap().team.iter().find(|t| t.id == "t-q").map(|t| t.status.clone()).unwrap_or_default());
+    cx.update(|cx| ws.update(cx, |w, cx| w.close_session("tw", cx)));
+    let here = cx.read(|cx| ws.read(cx).project_by_id(&pid).unwrap().team.iter().find(|t| t.id == "t-q").map(|t| t.status.clone()).unwrap_or_default());
+    // (the machine's own cancel report is right; one the laptop wrote is not: told apart by who wrote it)
+    let told = |e: &Rv65Evs| e.lock().unwrap().iter().any(|(s, x)| s == "tm" && matches!(x, crate::core::remote::proto::SessEv::Line(l) if l.contains("cancelled") && l.contains("Queued") && !l.contains("\"by\":\"this machine\"")));
+    for _ in 0..30 { wait_live(cx, h, "", |_| true); if told(&evs) { break } std::thread::sleep(std::time::Duration::from_millis(100)); }
+    let by_laptop = told(&evs);
+    let there = crate::core::remote::serverteam::load(&home.host.inner, &root_h).tasks.iter().find(|t| t.id == "t-q").map(|t| t.status.clone()).unwrap_or_default();
+    let listed = crate::core::remote::host::reg_load(&home.dir.join(".remote")).iter().any(|e| e.sid == "tw");
+    rv65_sync(cx, h, &ws, &root);
+    let again = cx.read(|cx| ws.read(cx).project_by_id(&pid).unwrap().team.iter().find(|t| t.id == "t-q").map(|t| t.status.clone()).unwrap_or_default());
+    rv65_done(&home, &phone, &bin);
+    println!("OBS the task in the window before the close: {mirrored:?}; right after: {here:?}; the laptop wrote the \"cancelled\" report into the manager on the machine: {by_laptop}; on the machine the task is {there:?} and the worker is still in its list: {listed}; in the window after the next read: {again:?}");
+    assert!(mirrored == "sent", "the set-up: {mirrored:?}");
+    assert!(there != "sent" && !by_laptop, "the machine still has the closed worker's task as {there:?} (worker listed: {listed}); the laptop wrote the cancelled report itself: {by_laptop}");
+}
+
+/// The files of an Inbox item come from the machine as its own paths (/home/…/a.txt). The window shows and opens a
+/// server project's files as tern://<machine>/…: the chip shows the whole path and a click opens a file of that name
+/// on the laptop (none).
+#[gpui_kit::test]
+fn review_065_the_files_of_an_inbox_item_open_on_the_machine(cx: &mut TestAppContext) {
+    let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (home, _h, ws, root, _root_h, phone, _evs, bin, _pump) = rv65_team_window(cx, "rv65-files");
+    let files = cx.read(|cx| ws.read(cx).project().unwrap().inbox.iter().find(|i| i.title.contains("Tidy up")).map(|i| i.files.clone()).unwrap_or_default());
+    rv65_done(&home, &phone, &bin);
+    let _ = root; assert!(!files.is_empty() && files.iter().all(|f| f.starts_with("tern://")), "the item's files are the machine's own paths: {files:?}");
 }

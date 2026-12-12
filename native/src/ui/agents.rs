@@ -575,7 +575,7 @@ impl Workspace {
                     .when(i.pr_ci == "failing" && i.sid.is_some(), |x| { let ip = iid_c.clone(); x.child(ghost(t).id("ag-fixci").relative().child(probe("ag-fixci")).child("Fix CI").tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Send the failing CI log back to the session that did it, as a new task").build(window, cx)).on_click(cx.listener(move |w, _, _, cx| w.inbox_fix_ci(&ip, None, cx)))) })
                     .when(has_wt && i.pr.is_some() && i.state != "pull request" && !matches!(i.pr_ci.as_str(), "merged" | "closed") && !crate::core::remote::is_remote(&p.root), |x| { let ip = iid_c.clone(); x.child(ghost(t).id("ag-push").relative().child(probe("ag-push")).child("Push to pull request").tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Commit and push this work to its pull request (CI runs again)").build(window, cx)).on_click(cx.listener(move |w, _, _, cx| w.inbox_pr(&ip, cx)))) })
                     .when(has_wt && i.pr.is_none() && !crate::core::remote::is_remote(&p.root), |x| { let ip = iid_c.clone(); x.child(ghost(t).id("ag-pr").relative().child(probe("ag-pr")).child("Open pull request").tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Push its branch and open a pull request with its report (needs a remote and the gh command)").build(window, cx)).on_click(cx.listener(move |w, _, _, cx| w.inbox_pr(&ip, cx)))) })
-                    .when(!has_wt && !i.files.is_empty() && !crate::core::remote::is_remote(&p.root), |x| { let ic = iid_c.clone(); x.child(ghost(t).id("ag-commit").relative().child(probe("ag-commit")).child("Approve and commit").tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Commit the files it changed, with its title as the message").build(window, cx)).on_click(cx.listener(move |w, _, _, cx| w.inbox_commit(&ic, cx)))) })
+                    .when(!has_wt && !i.files.is_empty() && (!crate::core::remote::is_remote(&p.root) || self.server_team(&p.id).is_some()), |x| { let ic = iid_c.clone(); x.child(ghost(t).id("ag-commit").relative().child(probe("ag-commit")).child("Approve and commit").tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Commit the files it changed, with its title as the message").build(window, cx)).on_click(cx.listener(move |w, _, _, cx| w.inbox_commit(&ic, cx)))) })
                     .when(!has_wt, |x| x.child(ghost(t).id("ag-ok").relative().child(probe("ag-ok")).child("Approve").on_click(cx.listener(move |w, _, _, cx| w.inbox_state(&iid_c, "approved", cx)))))
                     .when(sid_back.is_some(), |x| x.child(ghost(t).id("ag-back").relative().child(probe("ag-back")).child("Send back…").on_click(cx.listener(move |w, _, window, cx| { let inp = cx.new(|cx| InputState::new(window, cx).placeholder("What should it change? Enter sends it as a new task")); inp.update(cx, |x, cx| x.focus(window, cx)); w.agents.comment = Some((iid_d.clone(), inp)); cx.notify(); }))))
                     .child(div().id("ag-more").relative().child(probe("ag-more")).cursor_pointer().h(px(28.)).px(px(10.)).flex().items_center().rounded(px(8.)).text_size(px(12.5)).text_color(t.mu).hover(|s| s.bg(t.hover)).child(if more { "Less" } else { "More…" }).on_click(cx.listener(move |w, _, _, cx| { w.agents.more = if w.agents.more.as_deref() == Some(iid_e.as_str()) { None } else { Some(iid_e.clone()) }; cx.notify(); }))))
@@ -599,6 +599,11 @@ impl Workspace {
         col.into_any_element()
     }
     pub fn inbox_state(&mut self, iid: &str, state: &str, cx: &mut Context<Self>) {
+        // an item of a team on another machine: changed there (the mirror changes at once)
+        if let Some(root) = self.saved.projects.iter().find(|p| p.inbox.iter().any(|x| x.id == iid)).map(|p| p.id.clone()).and_then(|pid| self.server_team(&pid)) {
+            let op = match state { "approved" => "approve", "dismissed" => "dismiss", "seen" => "seen", _ => "" };
+            if !op.is_empty() { let (r, id, op) = (root.clone(), iid.to_string(), op.to_string()); std::thread::spawn(move || { let _ = crate::core::remote::call(&r, "inbox_act", serde_json::json!({ "root": r, "id": id, "op": op })); }); }
+        }
         for p in self.saved.projects.iter_mut() { if let Some(x) = p.inbox.iter_mut().find(|x| x.id == iid) { x.state = state.into(); } }
         self.persist(); cx.notify();
     }
@@ -673,8 +678,17 @@ impl Workspace {
     pub fn inbox_commit(&mut self, iid: &str, cx: &mut Context<Self>) { self.inbox_commit_then(iid, None, cx) }
     /// `answer`: Claude's call waiting for the result.
     pub fn inbox_commit_then(&mut self, iid: &str, answer: Option<u64>, cx: &mut Context<Self>) {
-        let say = |m: Result<String, String>| if let Some(a) = answer { crate::core::db::mcp::web_reply(a, m) };
+        let say = move |m: Result<String, String>| if let Some(a) = answer { crate::core::db::mcp::web_reply(a, m) };
         let Some((root, item)) = self.saved.projects.iter().find_map(|p| p.inbox.iter().find(|x| x.id == iid).map(|x| (p.root.clone(), x.clone()))) else { say(Err("No such item".into())); return };
+        // a team on another machine: committed there
+        if let Some(pid) = self.saved.projects.iter().find(|p| p.root == root).map(|p| p.id.clone()) { if let Some(r) = self.server_team(&pid) {
+            let id = iid.to_string(); self.flash("Committing on the other machine…", cx);
+            cx.spawn(async move |w, cx| {
+                let res = cx.background_executor().spawn(async move { crate::core::remote::call(&r, "inbox_act", serde_json::json!({ "root": r, "id": id, "op": "commit" })).map(|v| v.as_str().unwrap_or("").to_string()) }).await;
+                let _ = w.update(cx, |w, cx| { match &res { Ok(m) => w.flash(m, cx), Err(e) => w.flash(e, cx) } say(res); });
+            }).detach();
+            return
+        } }
         let files: Vec<String> = item.files.iter().map(|f| f.strip_prefix(&format!("{root}/")).unwrap_or(f).to_string()).collect();
         if files.is_empty() { say(Err("No files recorded for this item".into())); return }
         if !self.agents.busy.insert(format!("commit-{iid}")) { say(Err("It is being committed already".into())); return }
@@ -719,6 +733,12 @@ impl Workspace {
     /// The same, giving the new task's id.
     pub fn inbox_send_back_task(&mut self, iid: &str, comment: &str, cx: &mut Context<Self>) -> Result<String, String> {
         let Some((pid, item)) = self.saved.projects.iter().find_map(|p| p.inbox.iter().find(|x| x.id == iid).map(|x| (p.id.clone(), x.clone()))) else { return Err("No such item".into()) };
+        if let Some(root) = self.server_team(&pid) {
+            let r = crate::core::remote::call(&root, "inbox_act", serde_json::json!({ "root": root, "id": iid, "op": "send_back", "comment": comment }))?;
+            if let Some(x) = self.project_by_id_mut(&pid).and_then(|p| p.inbox.iter_mut().find(|x| x.id == iid)) { x.state = "sent back".into(); }
+            cx.notify(); let _ = item;
+            return Ok(r.as_str().unwrap_or("").to_string())
+        }
         let Some(sid) = item.sid.clone() else { return Err("No session did this work".into()) };
         let from = item.task.as_ref().and_then(|t| self.saved.projects.iter().find(|p| p.id == pid).and_then(|p| p.team.iter().find(|x| &x.id == t))).map(|x| x.from.clone()).filter(|f| !f.is_empty() && f != &sid);
         let title = format!("Changes: {}", item.title.split(" · ").last().unwrap_or(&item.title).chars().take(60).collect::<String>());

@@ -9,6 +9,7 @@
 //! or one its user allows when asked. Claude, files and git then run there; the Mac you sit at shows them.
 //! A remote project's paths are `tern://<ID><path on that Mac>`.
 pub mod proto;
+pub mod serverteam;
 pub mod auth;
 pub mod host;
 pub mod client;
@@ -731,7 +732,7 @@ fn forget_rsess(sid: &str) { if let Some(m) = RSESS.lock().unwrap().as_mut() { m
 pub struct RemoteSession {
     pub sid: String, pub cwd: String, #[serde(default)] pub title: String, #[serde(default)] pub mode: String, #[serde(default)] pub effort: String,
     #[serde(default)] pub model: String, #[serde(default)] pub claude_id: String, #[serde(default)] pub rev: u64, #[serde(default)] pub last: u64,
-    #[serde(default)] pub by: String, #[serde(default)] pub role: String,
+    #[serde(default)] pub by: String, #[serde(default)] pub role: String, #[serde(default)] pub project: String,
     #[serde(default)] pub running: bool, #[serde(default)] pub busy: bool, #[serde(default)] pub waiting: bool, #[serde(default)] pub devices: u64,
 }
 /// The sessions the machine keeps for a folder of it (tern://…) and its subfolders. Older Terns keep none: empty.
@@ -1870,6 +1871,105 @@ done
             let tabs = b.call(Op::Call { f: "srv_tabs".into(), args: serde_json::json!({"root": root}) }).await.unwrap();
             assert_eq!(tabs, serde_json::json!([]));
             b.close();
+            let _ = (std::fs::remove_dir_all(&p.hdir), std::fs::remove_dir_all(&p.gdir));
+        });
+        let _ = std::fs::remove_dir_all(bin.parent().unwrap());
+    }
+
+    #[test]
+    fn the_server_runs_the_team_with_or_without_a_device() {
+        let _one = RV64_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let bin = tmp("claude-team").join("claude");
+        // a stand-in Claude: a task → it writes a file and reports; a report → it thanks; anything else → ok
+        std::fs::write(&bin, r#"#!/bin/sh
+echo '{"type":"system","subtype":"init","session_id":"cid-team"}'
+while read l; do
+  case "$l" in
+    *"Task from"*) echo "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"tool_use\",\"id\":\"w1\",\"name\":\"Write\",\"input\":{\"file_path\":\"$PWD/a.txt\",\"content\":\"x\"}},{\"type\":\"text\",\"text\":\"done: fixed it\"}]}}"; echo '{"type":"result","subtype":"success","total_cost_usd":0.02}';;
+    *"Report from"*) echo '{"type":"assistant","message":{"content":[{"type":"text","text":"thanks"}]}}'; echo '{"type":"result","subtype":"success","total_cost_usd":0.01}';;
+    *) echo '{"type":"assistant","message":{"content":[{"type":"text","text":"ok"}]}}'; echo '{"type":"result","subtype":"success"}';;
+  esac
+done
+"#).unwrap();
+        use std::os::unix::fs::PermissionsExt; std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        super::rt().block_on(async {
+            let p = pair("team", &bin.to_string_lossy(), Some(true)).await;
+            let proj = p.hdir.join("app"); std::fs::create_dir_all(&proj).unwrap();
+            let root = proj.to_string_lossy().to_string();
+            let ev: Arc<Mutex<Vec<(String, SessEv)>>> = Default::default();
+            let a = link(&p, None, ev.clone());
+            until(&a, |s| s.online()).await;
+            for (sid, title) in [("m1", "Manager"), ("w1", "Worker")] {
+                a.start(sid, vec![], root.clone(), String::new()).await.unwrap();
+                a.call(Op::Call { f: "sess_note".into(), args: serde_json::json!({ "sid": sid, "title": title, "project": root }) }).await.unwrap();
+            }
+            let state = |a: &Link| { let (a, r) = (a.clone(), root.clone()); async move { a.call(Op::Call { f: "team_state".into(), args: serde_json::json!({ "root": r }) }).await.unwrap() } };
+            let reports = |e: &Arc<Mutex<Vec<(String, SessEv)>>>| e.lock().unwrap().iter().filter(|(s, x)| s == "m1" && matches!(x, SessEv::Line(l) if l.contains("tern_echo") && l.contains("Report from"))).count();
+            // 1. the manager hands the worker a task: it starts, its answer is the report (back to the manager), the
+            //    Inbox gets it with the file it changed
+            a.call(Op::Call { f: "team_send".into(), args: serde_json::json!({ "root": root, "from": "m1", "to": "w1", "title": "Fix it", "brief": "Fix the thing" }) }).await.unwrap();
+            for _ in 0..200 { if reports(&ev) >= 1 { break } tokio::time::sleep(Duration::from_millis(30)).await; }
+            let st = state(&a).await;
+            assert_eq!(st["tasks"][0]["status"], "done", "{st}");
+            assert!(st["inbox"][0]["summary"].as_str().unwrap().contains("done: fixed it") && st["inbox"][0]["files"][0].as_str().unwrap().ends_with("a.txt"), "{st}");
+            assert_eq!(reports(&ev), 1, "the report reached the manager");
+            assert!(ev.lock().unwrap().iter().any(|(s, x)| s == "m1" && matches!(x, SessEv::Line(l) if l.contains("Tern's checks: none set"))), "the report says no checks ran");
+            // 2. checks that fail, with one fix round: the work goes back to the worker, then the report says they fail
+            let r = super::host::ask_guest("m1", "tern_project_checks", &serde_json::json!({ "checks": ["exit 1"], "fix_tries": 1 }), 10).await.unwrap();
+            assert!(r.contains("exit 1") && r.contains("fix rounds 1"), "{r}");
+            a.call(Op::Call { f: "team_send".into(), args: serde_json::json!({ "root": root, "from": "m1", "to": "w1", "title": "Again", "brief": "Do it again" }) }).await.unwrap();
+            for _ in 0..300 { if reports(&ev) >= 2 { break } tokio::time::sleep(Duration::from_millis(50)).await; }
+            let st = state(&a).await;
+            let titles: Vec<String> = st["tasks"].as_array().unwrap().iter().map(|t| t["title"].as_str().unwrap().to_string()).collect();
+            assert!(titles.contains(&"Fix the checks (1/1)".to_string()), "a fix round went to the worker: {titles:?}");
+            assert!(ev.lock().unwrap().iter().any(|(s, x)| s == "m1" && matches!(x, SessEv::Line(l) if l.contains("1 of 1 fail"))), "the report says the checks fail");
+            // 3. the laptop closes: the manager's Claude still hands out work, the worker does it, the report comes back
+            a.close(); drop(a);
+            for _ in 0..100 { if p.host.watched("m1") == Some(false) { break } tokio::time::sleep(Duration::from_millis(30)).await; }
+            let _ = super::host::ask_guest("m1", "tern_project_checks", &serde_json::json!({ "checks": [] }), 10).await;
+            let r = super::host::ask_guest("m1", "tern_send", &serde_json::json!({ "to": "Worker", "title": "Third", "task": "One more", "wait_seconds": 20 }), 60).await.unwrap();
+            assert!(r.contains("done") && r.contains("done: fixed it"), "with no device, a waited task's report is the answer: {r}");
+            let s = super::host::ask_guest("m1", "tern_sessions", &serde_json::json!({}), 10).await.unwrap();
+            assert!(s.contains("Worker") && s.contains("Manager"), "{s}");
+            let ib = super::host::ask_guest("m1", "tern_inbox", &serde_json::json!({}), 10).await.unwrap();
+            assert!(ib.contains("Third") && ib.contains("Again"), "{ib}");
+            // usage per person is kept (Claude Code's cost per turn)
+            let u: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(p.hdir.join("usage.json")).unwrap()).unwrap();
+            let total: f64 = u.as_object().unwrap().values().flat_map(|m| m.as_object().unwrap().values()).map(|e| e["cost"].as_f64().unwrap()).sum();
+            // (Claude Code's cost is a running total per Claude; each turn adds what it grew by)
+            assert!(total >= 0.03 - 1e-9, "{u}");
+            let _ = (std::fs::remove_dir_all(&p.hdir), std::fs::remove_dir_all(&p.gdir));
+        });
+        let _ = std::fs::remove_dir_all(bin.parent().unwrap());
+    }
+
+    #[test]
+    fn a_member_never_runs_on_the_owners_login() {
+        let bin = tmp("claude-cred").join("claude");
+        // a stand-in Claude that says which key it got (the last 4 characters) and whether commands are scrubbed
+        std::fs::write(&bin, "#!/bin/sh\nk=$(printf %s \"$ANTHROPIC_API_KEY\" | tail -c 4)\necho \"{\\\"type\\\":\\\"system\\\",\\\"subtype\\\":\\\"init\\\",\\\"session_id\\\":\\\"c\\\",\\\"key\\\":\\\"[$k]\\\",\\\"scrub\\\":\\\"$CLAUDE_CODE_SUBPROCESS_ENV_SCRUB\\\"}\"\nwhile read l; do :; done\n").unwrap();
+        use std::os::unix::fs::PermissionsExt; std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        super::rt().block_on(async {
+            let p = pair("cred", &bin.to_string_lossy(), Some(true)).await;
+            let root = p.hdir.to_string_lossy().to_string();
+            // a Tern Server with an owner (another device) and this device as a member
+            let me = p.gep.id().to_string();
+            p.host.update(|c| { c.server = true; c.trusted = vec![super::auth::Trusted { id: "owner-device".into(), name: "Owner".into(), added_ms: 1, last_ms: 1, role: "owner".into() }, super::auth::Trusted { id: me.clone(), name: "Ann".into(), added_ms: 2, last_ms: 2, role: "member".into() }]; });
+            let ev: Arc<Mutex<Vec<(String, SessEv)>>> = Default::default();
+            let a = link(&p, None, ev.clone());
+            until(&a, |s| s.online()).await;
+            // no key of her own, no company key: refused, with what to do
+            let e = a.start("k1", vec![], root.clone(), String::new()).await.unwrap_err();
+            assert!(e.contains("owner") && e.contains("API key"), "{e}");
+            // her own key: used, alone, and Claude's commands do not see it
+            a.call(Op::Call { f: "my_key".into(), args: serde_json::json!({ "key": "sk-ant-test-ANN1" }) }).await.unwrap();
+            a.start("k2", vec![], root.clone(), String::new()).await.unwrap();
+            for _ in 0..100 { if ev.lock().unwrap().iter().any(|(s, _)| s == "k2") { break } tokio::time::sleep(Duration::from_millis(30)).await; }
+            let init = ev.lock().unwrap().iter().find_map(|(s, x)| if let (true, SessEv::Line(l)) = (s == "k2", x) { Some(l.clone()) } else { None }).unwrap_or_default();
+            assert!(init.contains("[ANN1]") && init.contains("\"scrub\":\"1\""), "{init}");
+            let list = a.call(Op::Call { f: "sessions".into(), args: serde_json::json!({ "root": root }) }).await.unwrap();
+            assert!(list.as_array().unwrap().iter().any(|e| e["sid"] == "k2" && e["account"] == "Laptop's key"), "the session says whose account: {list}");
+            a.stop("k2").await; a.close();
             let _ = (std::fs::remove_dir_all(&p.hdir), std::fs::remove_dir_all(&p.gdir));
         });
         let _ = std::fs::remove_dir_all(bin.parent().unwrap());
@@ -3412,6 +3512,998 @@ done
                     let home_file = a.call(Op::Call { f: "text_get".into(), args: serde_json::json!({"path": format!("{home}/.claude/settings.json")}) }).await;
                     println!("OBS text_put: {put:?}; text_get: {get:?}; the home's settings: {home_file:?}; on the server: {:?}", sh("cat proj/.claude/settings.json 2>&1").await);
                     assert!(put.is_ok() && get == Ok(serde_json::json!("{\n  \"model\": \"opus\"\n}\n")), "a settings write from a device: {put:?}, read back {get:?}");
+                }
+                p => panic!("no phase {p}"),
+            }
+            a.close();
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        });
+    }
+
+    // ------------------------------------------------------------------ review 0.6.5 (tests only; all ignored)
+    /// A stand-in Claude for the team tests of the 0.6.5 review. A word in the task's brief says what it does: SILENT
+    /// (the turn fails with no answer text), STOPME (it edits a file, then the turn is stopped, as by Esc), DIE (Claude
+    /// exits), SLOW (it answers after 4 s), SHELL (it changes a file with a shell command only). Any other task: it
+    /// writes a.txt and reports "done: fixed it". Beside it, starts.log gets a line for every start (the last 4
+    /// characters of its API key) and in.log every line it read.
+    fn rv65_claude(name: &str) -> std::path::PathBuf {
+        let bin = tmp(name).join("claude");
+        std::fs::write(&bin, r#"#!/bin/sh
+d=$(dirname "$0")
+k=$(printf %s "$ANTHROPIC_API_KEY" | tail -c 4)
+echo "start [$k]" >> "$d/starts.log"
+echo "{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"cid-$$\",\"key\":\"[$k]\"}"
+say() { echo "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"$1\"}]}}"; }
+edit() { echo "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"tool_use\",\"id\":\"w1\",\"name\":\"Write\",\"input\":{\"file_path\":\"$PWD/a.txt\",\"content\":\"x\"}},{\"type\":\"text\",\"text\":\"$1\"}]}}"; }
+ok() { echo '{"type":"result","subtype":"success","total_cost_usd":0.01}'; }
+while read l; do
+  echo "$l" >> "$d/in.log"
+  case "$l" in
+    *"Report from"*) say "thanks"; ok;;
+    *control_request*) :;;
+    *SILENT*) echo '{"type":"result","subtype":"error_during_execution","is_error":true,"result":""}';;
+    *STOPME*) sleep 1; edit "half way there"; echo '{"type":"result","subtype":"error_during_execution","is_error":true,"terminal_reason":"aborted_tools","result":""}';;
+    *DIE*) exit 3;;
+    *SLOW*) sleep 4; say "slow work done"; ok;;
+    *SHELL*) echo changed > b.txt; echo '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"b1","name":"Bash","input":{"command":"echo changed > b.txt"}},{"type":"text","text":"done by a shell command"}]}}'; ok;;
+    *"Task from"*) edit "done: fixed it"; ok;;
+    *) say "ok"; ok;;
+  esac
+done
+"#).unwrap();
+        use std::os::unix::fs::PermissionsExt; std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        bin
+    }
+    fn rv65_log(bin: &std::path::Path, file: &str) -> String { std::fs::read_to_string(bin.parent().unwrap().join(file)).unwrap_or_default() }
+    /// A machine with a project "app", two sessions there (m1 "Manager", w1 "Worker") and a device connected.
+    async fn rv65(name: &str) -> (Pair, Link, RvEvs, String, std::path::PathBuf) {
+        let bin = rv65_claude(&format!("{name}-bin"));
+        let p = pair(name, &bin.to_string_lossy(), Some(true)).await;
+        let proj = p.hdir.join("app"); std::fs::create_dir_all(&proj).unwrap();
+        let root = proj.to_string_lossy().to_string();
+        let ev: RvEvs = Default::default();
+        let a = link(&p, None, ev.clone());
+        until(&a, |s| s.online()).await;
+        for (sid, title) in [("m1", "Manager"), ("w1", "Worker")] {
+            a.start(sid, vec![], root.clone(), String::new()).await.unwrap();
+            a.call(Op::Call { f: "sess_note".into(), args: serde_json::json!({ "sid": sid, "title": title, "project": root }) }).await.unwrap();
+        }
+        (p, a, ev, root, bin)
+    }
+    fn rv65_end(p: &Pair, a: &Link, bin: &std::path::Path) { a.close(); let _ = (std::fs::remove_dir_all(&p.hdir), std::fs::remove_dir_all(&p.gdir), std::fs::remove_dir_all(bin.parent().unwrap())); }
+    async fn rv65_state(a: &Link, root: &str) -> serde_json::Value { a.call(Op::Call { f: "team_state".into(), args: serde_json::json!({ "root": root }) }).await.unwrap() }
+    async fn rv65_send(a: &Link, root: &str, from: &str, to: &str, title: &str, brief: &str) -> String {
+        a.call(Op::Call { f: "team_send".into(), args: serde_json::json!({ "root": root, "from": from, "to": to, "title": title, "brief": brief }) }).await.unwrap()["id"].as_str().unwrap().to_string()
+    }
+    /// Wait until the task has one of these states (or `secs` are over): the task as it is then.
+    async fn rv65_task(a: &Link, root: &str, tid: &str, states: &[&str], secs: u64) -> serde_json::Value {
+        let t0 = std::time::Instant::now();
+        loop {
+            let st = rv65_state(a, root).await;
+            let t = st["tasks"].as_array().and_then(|v| v.iter().find(|t| t["id"] == tid).cloned()).unwrap_or_default();
+            if states.contains(&t["status"].as_str().unwrap_or("")) || t0.elapsed().as_secs() >= secs { return t }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+    /// What the machine wrote into a session (tasks, reports), as the devices showing it see it.
+    fn rv65_said(e: &RvEvs, sid: &str, what: &str) -> Vec<String> { e.lock().unwrap().iter().filter_map(|(s, x)| if let (true, SessEv::Line(l)) = (s == sid, x) { Some(l.clone()) } else { None }).filter(|l| l.contains("tern_echo") && l.contains(what)).collect() }
+    const END: &[&str] = &["done", "failed", "stopped", "cancelled"];
+
+    /// The machine's copy of a conversation never gets the messages sent to Claude (they are echoed to the devices, not
+    /// reduced), so "the answer of the last turn" is the last text Claude ever wrote. A turn that ends with no text (an
+    /// API error, a stop) reports the answer of the turn before as its own.
+    #[test]
+    fn review_065_a_turn_with_no_answer_does_not_report_the_turn_before() {
+        let _one = RV64_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        super::rt().block_on(async {
+            let (p, a, ev, root, bin) = rv65("rv65-stale").await;
+            let t1 = rv65_send(&a, &root, "m1", "w1", "First", "Fix the thing").await;
+            let d1 = rv65_task(&a, &root, &t1, END, 8).await;
+            assert_eq!(d1["report"], "done: fixed it", "{d1}");
+            let t2 = rv65_send(&a, &root, "m1", "w1", "Second", "SILENT").await;
+            let d2 = rv65_task(&a, &root, &t2, END, 8).await;
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let told = rv65_said(&ev, "m1", "Second");
+            rv65_end(&p, &a, &bin);
+            println!("OBS the second task: {d2}\nOBS the manager was told: {told:?}");
+            assert_eq!(d2["status"], "failed", "{d2}");
+            assert!(!d2["report"].as_str().unwrap_or("").contains("done: fixed it"), "the second task's report is the first task's answer: {}", d2["report"]);
+        });
+    }
+
+    /// The user stops a worker (Esc): Claude Code ends the turn with terminal_reason "aborted_…". The window's team
+    /// ends such a task as stopped: no checks, no fix round, the next task not started. Here it is "done": its half
+    /// work goes to the Inbox as finished, is checked, and is sent back to be fixed.
+    #[test]
+    fn review_065_a_worker_the_user_stopped_is_not_done() {
+        let _one = RV64_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        super::rt().block_on(async {
+            let (p, a, ev, root, bin) = rv65("rv65-stop").await;
+            super::host::ask_guest("m1", "tern_project_checks", &serde_json::json!({ "checks": ["exit 1"], "fix_tries": 1 }), 10).await.unwrap();
+            let t1 = rv65_send(&a, &root, "m1", "w1", "Half", "STOPME").await;
+            let t2 = rv65_send(&a, &root, "m1", "w1", "Next", "Do the next thing").await;
+            let d1 = rv65_task(&a, &root, &t1, END, 8).await;
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            let st = rv65_state(&a, &root).await;
+            let titles: Vec<String> = st["tasks"].as_array().unwrap().iter().map(|t| format!("{} ({})", t["title"].as_str().unwrap_or(""), t["status"].as_str().unwrap_or(""))).collect();
+            let d2 = st["tasks"].as_array().unwrap().iter().find(|t| t["id"] == t2.as_str()).cloned().unwrap_or_default();
+            let told = rv65_said(&ev, "m1", "Half");
+            rv65_end(&p, &a, &bin);
+            println!("OBS tasks after the stop: {titles:?}\nOBS the manager was told: {told:?}");
+            assert_ne!(d1["status"], "done", "a stopped turn is finished work: {d1}");
+            assert!(!titles.iter().any(|t| t.starts_with("Fix the checks")), "a fix round went to the worker the user stopped: {titles:?}");
+            assert_eq!(d2["status"], "sent", "the next task started though the user stopped this worker: {d2}");
+        });
+    }
+
+    /// A worker's Claude exits in the middle of its task (a crash, killed for memory, a device's Stop of the session,
+    /// a restart): no result line comes, so nothing ends the task. It stays "working" for good, nobody hears of it,
+    /// and no later task of that session is ever handed out (a session with a working task gets no other).
+    #[test]
+    fn review_065_a_worker_whose_claude_exits_does_not_keep_its_task_for_good() {
+        let _one = RV64_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        super::rt().block_on(async {
+            let (p, a, ev, root, bin) = rv65("rv65-die").await;
+            let t1 = rv65_send(&a, &root, "m1", "w1", "Dies", "DIE").await;
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            let t2 = rv65_send(&a, &root, "m1", "w1", "After", "Do the next thing").await;
+            // (the window's sweep ends such a task within 40 s; 45 s are given here)
+            let d1 = rv65_task(&a, &root, &t1, END, 45).await;
+            let d2 = rv65_task(&a, &root, &t2, END, 5).await;
+            let told = rv65_said(&ev, "m1", "Report from");
+            let st = rv65_state(&a, &root).await;
+            rv65_end(&p, &a, &bin);
+            println!("OBS after 45 s: first {} second {}; Inbox items {}; the manager was told {} time(s)", d1["status"], d2["status"], st["inbox"].as_array().map(|v| v.len()).unwrap_or(0), told.len());
+            assert_ne!(d1["status"], "working", "the task of a Claude that exited is still working: {d1}");
+            assert_eq!(d2["status"], "done", "the session's next task was never handed out: {d2}");
+        });
+    }
+
+    /// tern_task_cancel says "a running one stops its session's turn" (and the window does). Here the task is marked
+    /// cancelled and the worker goes on with it.
+    #[test]
+    fn review_065_cancelling_a_running_task_stops_the_worker() {
+        let _one = RV64_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        super::rt().block_on(async {
+            let (p, a, _ev, root, bin) = rv65("rv65-cancel").await;
+            let t1 = rv65_send(&a, &root, "m1", "w1", "Long", "SLOW").await;
+            rv65_task(&a, &root, &t1, &["working"], 5).await;
+            let r = super::host::ask_guest("m1", "tern_task_cancel", &serde_json::json!({ "task": t1 }), 10).await;
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            let busy = a.call(Op::Call { f: "sessions".into(), args: serde_json::json!({ "root": root }) }).await.unwrap().as_array().unwrap().iter().find(|e| e["sid"] == "w1").map(|e| e["busy"] == true).unwrap_or(false);
+            // (the stand-in reads its input only after its 4 s sleep; a real Claude reads an interrupt at once)
+            tokio::time::sleep(Duration::from_secs(4)).await;
+            let got = rv65_log(&bin, "in.log");
+            let after = rv65_task(&a, &root, &t1, END, 1).await;
+            rv65_end(&p, &a, &bin);
+            println!("OBS the cancel answered {r:?}; 1.5 s later the worker is busy: {busy}; the task: {}", after["status"]);
+            assert!(got.contains("interrupt") || !busy, "the worker was not told to stop (no interrupt reached its Claude) and is still working on the cancelled task");
+        });
+    }
+
+    /// tern_send with wait_seconds: "its report comes after Tern ran [the checks], with their result (fix rounds first,
+    /// when on)". Here the waiting call is answered when the worker's turn ends, before the checks, with no word of them.
+    #[test]
+    fn review_065_a_waiting_tern_send_gets_the_checks_result() {
+        let _one = RV64_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        super::rt().block_on(async {
+            let (p, a, _ev, root, bin) = rv65("rv65-wait").await;
+            super::host::ask_guest("m1", "tern_project_checks", &serde_json::json!({ "checks": ["sleep 2; exit 1"], "fix_tries": 0 }), 10).await.unwrap();
+            let t0 = std::time::Instant::now();
+            let r = super::host::ask_guest("m1", "tern_send", &serde_json::json!({ "to": "Worker", "title": "Checked", "task": "Fix the thing", "wait_seconds": 30 }), 60).await.unwrap();
+            let secs = t0.elapsed().as_secs_f32();
+            // and a task sent with no title (the window names it after the brief's first line)
+            let r2 = super::host::ask_guest("m1", "tern_send", &serde_json::json!({ "to": "Worker", "task": "Tidy the folder\nand more" }), 10).await;
+            let st = rv65_state(&a, &root).await;
+            let untitled = st["tasks"].as_array().unwrap().iter().filter(|t| t["title"] == "").count();
+            rv65_end(&p, &a, &bin);
+            println!("OBS answered after {secs:.1} s: {r}\nOBS a send with no title: {r2:?}; tasks with an empty title: {untitled}");
+            assert!(r.contains("checks") || r.contains("FAILED"), "the answer to a waiting tern_send says nothing of the checks (which fail): {r}");
+        });
+    }
+
+    /// A check whose command leaves a child holding its output (a dev server, a watcher, `docker compose up -d` with a
+    /// log tail): the window's run_check reads the output on the side and waits 2 s at most. The machine's joins the
+    /// readers, so it waits for as long as that child lives, with the folder's checks locked and the report held.
+    #[test]
+    fn review_065_a_check_that_leaves_a_child_running_does_not_hold_the_report() {
+        let d = tmp("rv65-check");
+        let t0 = std::time::Instant::now();
+        let (ok, out) = super::serverteam::run_check("sleep 12 & echo started", &d.to_string_lossy(), Duration::from_secs(60));
+        let ended = t0.elapsed().as_secs_f32();
+        // past the time limit: the group is killed, but a child in a session of its own keeps the pipes
+        let t1 = std::time::Instant::now();
+        let script = d.join("own.py"); std::fs::write(&script, "import os,time\nif os.fork()==0:\n    os.setsid(); time.sleep(10)\nelse:\n    time.sleep(30)\n").unwrap();
+        let (ok2, out2) = super::serverteam::run_check(&format!("python3 {}", script.to_string_lossy()), &d.to_string_lossy(), Duration::from_secs(2));
+        let ended2 = t1.elapsed().as_secs_f32();
+        let _ = std::fs::remove_dir_all(&d);
+        println!("OBS `sleep 12 & echo started`: {ok} {out:?} after {ended:.1} s\nOBS a check over its 2 s limit with a child in its own session: {ok2} {out2:?} after {ended2:.1} s");
+        assert!(ended < 5.0, "the check's shell ended at once; Tern waited {ended:.1} s for the child it left");
+        assert!(ended2 < 6.0, "the check was stopped at its limit (2 s); Tern waited {ended2:.1} s");
+    }
+
+    /// Files a turn changed are read from Claude's Write / Edit calls only. Work done with shell commands (sed, a code
+    /// generator, git mv, a formatter) "changed no files": the checks do not run and the Inbox shows no files. The
+    /// window reads them from the turn's checkpoint ("also by shell commands").
+    #[test]
+    fn review_065_work_done_with_shell_commands_is_checked() {
+        let _one = RV64_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        super::rt().block_on(async {
+            let (p, a, ev, root, bin) = rv65("rv65-shell").await;
+            let _ = std::process::Command::new("git").args(["init", "-q", "."]).current_dir(&root).status();
+            super::host::ask_guest("m1", "tern_project_checks", &serde_json::json!({ "checks": ["true"] }), 10).await.unwrap();
+            let t1 = rv65_send(&a, &root, "m1", "w1", "Generated", "SHELL").await;
+            rv65_task(&a, &root, &t1, END, 8).await;
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            let st = rv65_state(&a, &root).await;
+            let told = rv65_said(&ev, "m1", "Generated");
+            let made = std::path::Path::new(&root).join("b.txt").exists();
+            rv65_end(&p, &a, &bin);
+            println!("OBS b.txt made: {made}; the item: files {} checks {}; the manager was told: {told:?}", st["inbox"][0]["files"], st["inbox"][0]["checks"]);
+            assert!(made && st["inbox"][0]["checks"].as_array().is_some_and(|c| !c.is_empty()), "the work changed b.txt with a shell command; the checks did not run: {}", st["inbox"][0]);
+        });
+    }
+
+    /// A team's file is named after its project's path with every character that is not a letter or a digit made "-":
+    /// /srv/my-app and /srv/my/app (or app.web and app-web) are one file, so one project's tasks, Inbox and checks show
+    /// in the other, and each read says the root that asked.
+    #[test]
+    fn review_065_two_projects_never_share_a_team_file() {
+        super::rt().block_on(async {
+            let p = pair("rv65-name", "/bin/false", Some(true)).await;
+            super::serverteam::edit(&p.host.inner, "/srv/my-app", |st| st.checks = vec!["npm test".into()]);
+            let other = super::serverteam::load(&p.host.inner, "/srv/my/app");
+            let _ = (std::fs::remove_dir_all(&p.hdir), std::fs::remove_dir_all(&p.gdir));
+            assert!(other.checks.is_empty(), "/srv/my/app reads the checks of /srv/my-app: {:?} (root {})", other.checks, other.root);
+        });
+    }
+
+    /// A server with an owner and a member. "A member never runs on the owner's login" holds for a session the member
+    /// starts. It does not hold for (1) a message the member writes into a session the owner started (sessions belong
+    /// to the machine: any device sends), nor (2) a task the member's session hands a session the owner started: the
+    /// machine starts it with the credential of the device that started it first, the server's own login.
+    #[test]
+    fn review_065_a_member_does_not_work_on_the_owners_login_in_the_owners_sessions() {
+        let _one = RV64_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        super::rt().block_on(async {
+            let bin = rv65_claude("rv65-own-bin");
+            let p = pair("rv65-own", &bin.to_string_lossy(), Some(true)).await;
+            let proj = p.hdir.join("app"); std::fs::create_dir_all(&proj).unwrap(); let root = proj.to_string_lossy().to_string();
+            let odir = tmp("rv65-own-o"); let oep = endpoint(&odir).await;
+            let (owner, member) = (oep.id().to_string(), p.gep.id().to_string());
+            p.host.update(|c| { c.server = true; c.trusted = vec![super::auth::Trusted { id: owner.clone(), name: "Owner".into(), added_ms: 1, last_ms: 1, role: "owner".into() }, super::auth::Trusted { id: member.clone(), name: "Ann".into(), added_ms: 2, last_ms: 2, role: "member".into() }]; });
+            let (eo, ea): (RvEvs, RvEvs) = Default::default();
+            let e2 = eo.clone();
+            let o = Link::open(oep.clone(), local(&p.hep), "Owner".into(), None, move |s, e| e2.lock().unwrap().push((s, e)));
+            until(&o, |s| s.online()).await;
+            let a = link(&p, None, ea.clone());
+            until(&a, |s| s.online()).await;
+            let note = |l: &Link, sid: &str, title: &str| { let (l, sid, title, root) = (l.clone(), sid.to_string(), title.to_string(), root.clone()); async move { l.call(Op::Call { f: "sess_note".into(), args: serde_json::json!({ "sid": sid, "title": title, "project": root }) }).await.unwrap(); } };
+            // the owner's session: the server's own login (no key)
+            o.start("s-own", vec![], root.clone(), String::new()).await.unwrap(); note(&o, "s-own", "Owners").await;
+            // (1) the member, with no key at all, writes into it
+            let joined = a.start("s-own", vec![], root.clone(), String::new()).await;
+            let wrote = a.send("s-own", serde_json::json!({"type":"user","message":{"role":"user","content":[{"type":"text","text":"hello from the member"}]}}).to_string()).await;
+            let mut answered = false;
+            for _ in 0..60 { answered = rv_lines(&ea).iter().chain(rv_lines(&eo).iter()).any(|l| l.contains("\"type\":\"result\"")); if answered { break } tokio::time::sleep(Duration::from_millis(50)).await; }
+            // (2) the member's own session (her key) hands the owner's session a task, after it stopped
+            a.call(Op::Call { f: "my_key".into(), args: serde_json::json!({ "key": "sk-ant-test-ANN1" }) }).await.unwrap();
+            a.start("s-mem", vec![], root.clone(), String::new()).await.unwrap(); note(&a, "s-mem", "Anns").await;
+            o.stop("s-own").await; a.stop("s-own").await;
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let before = rv65_log(&bin, "starts.log").lines().count();
+            // (since the fix: refused outright — a session on the owner's login takes work only from the owner)
+            let sent = a.call(Op::Call { f: "team_send".into(), args: serde_json::json!({ "root": root, "from": "s-mem", "to": "s-own", "title": "For Ann", "brief": "Fix the thing" }) }).await;
+            let refused = sent.as_ref().is_err_and(|e| e.contains("owner"));
+            let d = match &sent { Ok(v) => rv65_task(&a, &root, v["id"].as_str().unwrap_or(""), END, 8).await, Err(_) => serde_json::json!({"status": "refused"}) };
+            let starts: Vec<String> = rv65_log(&bin, "starts.log").lines().map(String::from).collect();
+            let usage = std::fs::read_to_string(p.hdir.join("usage.json")).unwrap_or_default();
+            o.close(); a.close();
+            let _ = (std::fs::remove_dir_all(&p.hdir), std::fs::remove_dir_all(&p.gdir), std::fs::remove_dir_all(&odir), std::fs::remove_dir_all(bin.parent().unwrap()));
+            println!("OBS (1) the member joined {joined:?}, wrote {wrote:?}, Claude answered: {answered}\nOBS (2) the member's task: {}; Claude's starts: {starts:?} ({before} before the task)\nOBS usage: {usage}", d["status"]);
+            assert!(!(wrote.is_ok() && answered), "(1) a member with no key wrote into the owner's session and Claude answered on the server's own login");
+            assert!(refused || (starts.len() > before && starts[before..].iter().all(|s| s != "start []")), "(2) the member's task started the owner's session on the server's own login: {starts:?}");
+        });
+    }
+
+    /// `tern-server remove` takes a device's access away. Its API key stays in the server's memory, and the machine
+    /// goes on starting that person's sessions with it (a task handed to one of them).
+    #[test]
+    fn review_065_the_key_of_a_removed_device_is_forgotten() {
+        let _one = RV64_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        super::rt().block_on(async {
+            let bin = rv65_claude("rv65-gone-bin");
+            let p = pair("rv65-gone", &bin.to_string_lossy(), Some(true)).await;
+            let proj = p.hdir.join("app"); std::fs::create_dir_all(&proj).unwrap(); let root = proj.to_string_lossy().to_string();
+            let odir = tmp("rv65-gone-o"); let oep = endpoint(&odir).await;
+            let (owner, member) = (oep.id().to_string(), p.gep.id().to_string());
+            p.host.update(|c| { c.server = true; c.trusted = vec![super::auth::Trusted { id: owner.clone(), name: "Owner".into(), added_ms: 1, last_ms: 1, role: "owner".into() }, super::auth::Trusted { id: member.clone(), name: "Ann".into(), added_ms: 2, last_ms: 2, role: "member".into() }]; });
+            let o = Link::open(oep.clone(), local(&p.hep), "Owner".into(), None, |_, _| {});
+            until(&o, |s| s.online()).await;
+            let a = link(&p, None, Default::default());
+            until(&a, |s| s.online()).await;
+            a.call(Op::Call { f: "my_key".into(), args: serde_json::json!({ "key": "sk-ant-test-ANN1" }) }).await.unwrap();
+            for (l, sid, title) in [(&o, "s-own", "Owners"), (&a, "s-mem", "Anns")] {
+                l.start(sid, vec![], root.clone(), String::new()).await.unwrap();
+                l.call(Op::Call { f: "sess_note".into(), args: serde_json::json!({ "sid": sid, "title": title, "project": root }) }).await.unwrap();
+            }
+            a.stop("s-mem").await;
+            // the owner removes Ann's device
+            p.host.remove(&member);
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let before = rv65_log(&bin, "starts.log").lines().count();
+            let t = rv65_send(&o, &root, "s-own", "s-mem", "After she left", "Fix the thing").await;
+            let d = rv65_task(&o, &root, &t, END, 8).await;
+            let starts: Vec<String> = rv65_log(&bin, "starts.log").lines().map(String::from).collect();
+            o.close(); a.close();
+            let _ = (std::fs::remove_dir_all(&p.hdir), std::fs::remove_dir_all(&p.gdir), std::fs::remove_dir_all(&odir), std::fs::remove_dir_all(bin.parent().unwrap()));
+            println!("OBS the task: {} ({}); Claude's starts: {starts:?} ({before} before the task)", d["status"], d["report"]);
+            assert!(!starts[before.min(starts.len())..].iter().any(|s| s.contains("ANN1")), "after her device was removed, a Claude was started with Ann's key: {starts:?}");
+        });
+    }
+
+    /// A task for a session whose Claude cannot be started (a member's key is gone after the server restarted, and
+    /// there is no company key): the task is set to failed in the file, and nobody is told: no report to the session
+    /// that asked, no Inbox item, no notice. A manager that does not wait for it waits for good.
+    #[test]
+    fn review_065_a_task_that_cannot_start_is_told_to_whoever_asked() {
+        let _one = RV64_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        super::rt().block_on(async {
+            let bin = rv65_claude("rv65-nokey-bin");
+            let p = pair("rv65-nokey", &bin.to_string_lossy(), Some(true)).await;
+            let proj = p.hdir.join("app"); std::fs::create_dir_all(&proj).unwrap(); let root = proj.to_string_lossy().to_string();
+            let odir = tmp("rv65-nokey-o"); let oep = endpoint(&odir).await;
+            let (owner, member) = (oep.id().to_string(), p.gep.id().to_string());
+            p.host.update(|c| { c.server = true; c.trusted = vec![super::auth::Trusted { id: owner.clone(), name: "Owner".into(), added_ms: 1, last_ms: 1, role: "owner".into() }, super::auth::Trusted { id: member.clone(), name: "Ann".into(), added_ms: 2, last_ms: 2, role: "member".into() }]; });
+            let eo: RvEvs = Default::default(); let e2 = eo.clone();
+            let o = Link::open(oep.clone(), local(&p.hep), "Owner".into(), None, move |s, e| e2.lock().unwrap().push((s, e)));
+            until(&o, |s| s.online()).await;
+            let a = link(&p, None, Default::default());
+            until(&a, |s| s.online()).await;
+            a.call(Op::Call { f: "my_key".into(), args: serde_json::json!({ "key": "sk-ant-test-ANN1" }) }).await.unwrap();
+            for (l, sid, title) in [(&o, "s-own", "Owners"), (&a, "s-mem", "Anns")] {
+                l.start(sid, vec![], root.clone(), String::new()).await.unwrap();
+                l.call(Op::Call { f: "sess_note".into(), args: serde_json::json!({ "sid": sid, "title": title, "project": root }) }).await.unwrap();
+            }
+            // as after a restart of the server: her session is not running and her key is not in memory; her laptop is closed
+            a.stop("s-mem").await;
+            a.call(Op::Call { f: "my_key".into(), args: serde_json::json!({ "key": "" }) }).await.unwrap();
+            a.close();
+            let t = rv65_send(&o, &root, "s-own", "s-mem", "Overnight", "Fix the thing").await;
+            let d = rv65_task(&o, &root, &t, END, 8).await;
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let st = rv65_state(&o, &root).await;
+            let told = rv65_said(&eo, "s-own", "Overnight");
+            o.close();
+            let _ = (std::fs::remove_dir_all(&p.hdir), std::fs::remove_dir_all(&p.gdir), std::fs::remove_dir_all(&odir), std::fs::remove_dir_all(bin.parent().unwrap()));
+            println!("OBS the task: {} ({}); Inbox items {}, notices {}; the asking session was told: {told:?}", d["status"], d["report"], st["inbox"].as_array().map(|v| v.len()).unwrap_or(0), st["notices"].as_array().map(|v| v.len()).unwrap_or(0));
+            // (since the re-check, N2: it waits for her key instead of failing; whoever opens the project is told why)
+            assert_eq!(d["status"], "sent", "{d}");
+            assert!(!told.is_empty() || st["inbox"].as_array().is_some_and(|v| !v.is_empty()) || st["notices"].as_array().is_some_and(|v| !v.is_empty()), "the task failed to start and nobody was told (no report, no Inbox item, no notice)");
+        });
+    }
+
+    /// The server restarts (an update "when nothing runs here": a check running or a task waiting does not count as
+    /// running; a reboot; a crash). Nothing reads the team files when it starts: a task that waited is never handed
+    /// out, one that was working stays working (and holds every later task of its session), and a report held for
+    /// checks is never sent.
+    #[test]
+    fn review_065_the_team_goes_on_after_the_server_restarts() {
+        let _one = RV64_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        super::rt().block_on(async {
+            let (p, a, _ev, root, bin) = rv65("rv65-restart").await;
+            a.stop("m1").await; a.stop("w1").await; a.close();
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            // what a server that stopped in the middle leaves in the project's team file
+            use crate::core::team::{InboxItem, TeamTask};
+            super::serverteam::edit(&p.host.inner, &root, |st| {
+                st.tasks.push(TeamTask { id: "t-wait".into(), from: "m1".into(), to: "w1".into(), title: "Waited".into(), brief: "Fix the thing".into(), status: "sent".into(), created: 1, ..Default::default() });
+                st.inbox.push(InboxItem { id: "i-held".into(), kind: "task".into(), title: "Worker · Earlier".into(), summary: "done".into(), sid: Some("w1".into()), files: vec![format!("{root}/a.txt")], state: "new".into(), created: 1, hold: Some(("m1".into(), "📬 Report from Worker · Earlier (task t0)\n\ndone".into())), ..Default::default() });
+                st.checks = vec!["true".into()];
+            });
+            // the same folder served again: a restart
+            let d2 = tmp("rv65-restart-2");
+            let ep2 = endpoint(&d2).await;
+            let host2 = Host::start(ep2, p.hdir.clone(), bin.to_string_lossy().to_string(), "Home Mac".into(), |_| {});
+            host2.update(|c| c.enabled = true);
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            let st = super::serverteam::load(&host2.inner, &root);
+            let (task, held) = (st.tasks.iter().find(|t| t.id == "t-wait").map(|t| t.status.clone()).unwrap_or_default(), st.inbox.iter().find(|i| i.id == "i-held").is_some_and(|i| i.hold.is_some()));
+            rv65_end(&p, &a, &bin); let _ = std::fs::remove_dir_all(&d2);
+            println!("OBS 5 s after the restart: the waiting task is {task:?}; the report is still held: {held}");
+            assert!(task != "sent" && !held, "5 s after the restart the waiting task is {task:?} and the held report is still held ({held})");
+        });
+    }
+
+    /// A machine whose Claude Code is signed in through its environment (ANTHROPIC_API_KEY or ANTHROPIC_AUTH_TOKEN in
+    /// the service's environment, CLAUDE_CODE_OAUTH_TOKEN from `claude setup-token`: the usual ways on a server with no
+    /// browser; Tern's health check counts them as signed in). Since 0.6.5 every Claude started for a device with "the
+    /// machine's own login" has these three taken out of its environment: health says ready, and Claude is not signed in.
+    #[test]
+    fn review_065_a_machine_signed_in_by_its_environment_still_runs_claude() {
+        let _one = RV64_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let bin = tmp("rv65-env-bin").join("claude");
+        std::fs::write(&bin, "#!/bin/sh\nk=$(printf %s \"$ANTHROPIC_API_KEY\" | tail -c 4); t=$(printf %s \"$CLAUDE_CODE_OAUTH_TOKEN\" | tail -c 4)\necho \"{\\\"type\\\":\\\"system\\\",\\\"subtype\\\":\\\"init\\\",\\\"session_id\\\":\\\"c\\\",\\\"key\\\":\\\"[$k]\\\",\\\"token\\\":\\\"[$t]\\\"}\"\nwhile read l; do :; done\n").unwrap();
+        use std::os::unix::fs::PermissionsExt; std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let before = (std::env::var("ANTHROPIC_API_KEY").ok(), std::env::var("CLAUDE_CODE_OAUTH_TOKEN").ok());
+        unsafe { std::env::set_var("ANTHROPIC_API_KEY", "sk-ant-of-this-machine-ENV1"); std::env::set_var("CLAUDE_CODE_OAUTH_TOKEN", "token-of-this-machine-TOK1"); }
+        let init = super::rt().block_on(async {
+            let p = pair("rv65-env", &bin.to_string_lossy(), Some(true)).await;
+            let root = p.hdir.to_string_lossy().to_string();
+            let ev: RvEvs = Default::default();
+            let a = link(&p, None, ev.clone());
+            until(&a, |s| s.online()).await;
+            a.start("e1", vec![], root.clone(), String::new()).await.unwrap();
+            for _ in 0..100 { if ev.lock().unwrap().iter().any(|(s, _)| s == "e1") { break } tokio::time::sleep(Duration::from_millis(30)).await; }
+            let init = rv_lines(&ev).into_iter().find(|l| l.contains("\"init\"")).unwrap_or_default();
+            a.stop("e1").await; a.close();
+            let _ = (std::fs::remove_dir_all(&p.hdir), std::fs::remove_dir_all(&p.gdir));
+            init
+        });
+        unsafe { match before.0 { Some(v) => std::env::set_var("ANTHROPIC_API_KEY", v), None => std::env::remove_var("ANTHROPIC_API_KEY") } match before.1 { Some(v) => std::env::set_var("CLAUDE_CODE_OAUTH_TOKEN", v), None => std::env::remove_var("CLAUDE_CODE_OAUTH_TOKEN") } }
+        let _ = std::fs::remove_dir_all(bin.parent().unwrap());
+        assert!(init.contains("[ENV1]") || init.contains("[TOK1]"), "Claude was started with neither of the machine's own credentials: {init}");
+    }
+
+    // ------------------------------------------------------------------ re-check of 0.6.5 (tests only; all ignored)
+    /// B1 again: a device ends a session's Claude (the window's Stop when the turn does not end within 3 s, a change
+    /// of model or mode, closing the tab: Op::Stop). The machine takes the session out of its list first, so the exit
+    /// is never seen: the task stays "working" and the session gets no other until the server restarts.
+    #[test]
+    fn recheck_065_a_session_a_device_ends_does_not_keep_its_task() {
+        let _one = RV64_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        super::rt().block_on(async {
+            let (p, a, ev, root, bin) = rv65("rc65-stop").await;
+            let t1 = rv65_send(&a, &root, "m1", "w1", "Long", "SLOW work").await;
+            rv65_task(&a, &root, &t1, &["working"], 5).await;
+            let t2 = rv65_send(&a, &root, "m1", "w1", "Next", "Fix the thing").await;
+            a.stop("w1").await;
+            tokio::time::sleep(Duration::from_secs(6)).await;
+            let st = rv65_state(&a, &root).await;
+            let s = |id: &str| st["tasks"].as_array().and_then(|v| v.iter().find(|t| t["id"] == id)).map(|t| t["status"].as_str().unwrap_or("").to_string()).unwrap_or_default();
+            let (s1, s2, told, busy) = (s(&t1), s(&t2), rv65_said(&ev, "m1", "Long").len(), p.host.busy());
+            rv65_end(&p, &a, &bin);
+            println!("OBS 6 s after the device ended the worker's Claude: the first task is {s1:?}, the second {s2:?}; the manager was told {told} time(s); the host says busy (no update): {busy}");
+            assert!(s1 != "working", "the task of a session a device ended is still \"working\" (the next is {s2:?}, the manager was told {told} times, busy {busy})");
+        });
+    }
+
+    /// After a restart the server has no member's key (they are kept in memory and come again when her device
+    /// connects). reconcile hands out every waiting task at once: a member's tasks cannot start and all fail, before
+    /// her device had a chance to send the key again.
+    #[test]
+    fn recheck_065_after_a_restart_a_members_waiting_tasks_wait_for_her_key() {
+        let _one = RV64_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        super::rt().block_on(async {
+            let bin = rv65_claude("rc65-rkey-bin");
+            let p = pair("rc65-rkey", &bin.to_string_lossy(), Some(true)).await;
+            let proj = p.hdir.join("app"); std::fs::create_dir_all(&proj).unwrap(); let root = proj.to_string_lossy().to_string();
+            let odir = tmp("rc65-rkey-o"); let oep = endpoint(&odir).await;
+            let (owner, member) = (oep.id().to_string(), p.gep.id().to_string());
+            p.host.update(|c| { c.server = true; c.trusted = vec![super::auth::Trusted { id: owner.clone(), name: "Owner".into(), added_ms: 1, last_ms: 1, role: "owner".into() }, super::auth::Trusted { id: member.clone(), name: "Ann".into(), added_ms: 2, last_ms: 2, role: "member".into() }]; });
+            let o = Link::open(oep.clone(), local(&p.hep), "Owner".into(), None, |_, _| {});
+            until(&o, |s| s.online()).await;
+            let a = link(&p, None, Default::default());
+            until(&a, |s| s.online()).await;
+            a.call(Op::Call { f: "my_key".into(), args: serde_json::json!({ "key": "sk-ant-test-ANN1" }) }).await.unwrap();
+            for (l, sid, title) in [(&a, "s-mgr", "Anns manager"), (&a, "s-mem", "Anns worker")] {
+                l.start(sid, vec![], root.clone(), String::new()).await.unwrap();
+                l.call(Op::Call { f: "sess_note".into(), args: serde_json::json!({ "sid": sid, "title": title, "project": root }) }).await.unwrap();
+            }
+            a.stop("s-mgr").await; a.stop("s-mem").await; a.close(); o.close();
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            use crate::core::team::TeamTask;
+            super::serverteam::edit(&p.host.inner, &root, |st| for n in 1..=3 { st.tasks.push(TeamTask { id: format!("t-q{n}"), from: "s-mgr".into(), to: "s-mem".into(), title: format!("Queued {n}"), brief: "Fix the thing".into(), status: "sent".into(), created: n, ..Default::default() }); });
+            let before = rv65_log(&bin, "starts.log").lines().count();
+            let d2 = tmp("rc65-rkey-2");
+            let ep2 = endpoint(&d2).await;
+            let host2 = Host::start(ep2, p.hdir.clone(), bin.to_string_lossy().to_string(), "Home Mac".into(), |_| {});
+            host2.update(|c| c.enabled = true);
+            tokio::time::sleep(Duration::from_secs(4)).await;
+            let st = super::serverteam::load(&host2.inner, &root);
+            let tasks: Vec<String> = st.tasks.iter().map(|t| format!("{} {}: {}", t.title, t.status, t.report.clone().unwrap_or_default().chars().take(70).collect::<String>())).collect();
+            let starts: Vec<String> = rv65_log(&bin, "starts.log").lines().skip(before).map(String::from).collect();
+            let notices: Vec<String> = st.notices.iter().map(|n| format!("{}: {}", n.title, n.text.chars().take(60).collect::<String>())).collect();
+            let _ = (std::fs::remove_dir_all(&p.hdir), std::fs::remove_dir_all(&p.gdir), std::fs::remove_dir_all(&odir), std::fs::remove_dir_all(&d2), std::fs::remove_dir_all(bin.parent().unwrap()));
+            println!("OBS 4 s after the restart (her device not back yet): {tasks:?}\nOBS Claude's starts since: {starts:?}; notices: {notices:?}");
+            assert!(st.tasks.iter().all(|t| t.status != "failed"), "a member's waiting tasks failed at the restart, before her device could send her key again: {tasks:?}");
+        });
+    }
+
+    /// may_drive asks whether the asking session runs on the server's own login, not whose session it is. The owner
+    /// with a key of their own (or after `tern-server key set`): a manager started now runs on the key, a worker that
+    /// was started before still runs on the login, and the manager is refused: "only the owner's sessions may hand it
+    /// work".
+    #[test]
+    fn recheck_065_the_owners_sessions_hand_each_other_work_whatever_account_each_runs_on() {
+        let _one = RV64_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        super::rt().block_on(async {
+            let (p, a, _ev, root, bin) = rv65("rc65-ownkey").await;
+            let me = p.gep.id().to_string();
+            // a Tern Server whose only device is its owner; w1 and m1 run on the server's own login
+            p.host.update(|c| { c.server = true; c.trusted = vec![super::auth::Trusted { id: me.clone(), name: "Owner".into(), added_ms: 1, last_ms: 1, role: "owner".into() }]; });
+            // the owner adds a key of their own, and starts a new manager (on that key)
+            a.call(Op::Call { f: "my_key".into(), args: serde_json::json!({ "key": "sk-ant-test-OWN1" }) }).await.unwrap();
+            a.start("m2", vec![], root.clone(), String::new()).await.unwrap();
+            a.call(Op::Call { f: "sess_note".into(), args: serde_json::json!({ "sid": "m2", "title": "Manager two", "project": root }) }).await.unwrap();
+            let by_call = a.call(Op::Call { f: "team_send".into(), args: serde_json::json!({ "root": root, "from": "m2", "to": "w1", "title": "From my manager", "brief": "Fix the thing" }) }).await.map(|v| v["id"].as_str().unwrap_or("").to_string());
+            let by_tool = super::host::ask_guest("m2", "tern_send", &serde_json::json!({ "to": "Worker", "title": "By tool", "task": "Fix the thing" }), 10).await;
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let starts = rv65_log(&bin, "starts.log");
+            rv65_end(&p, &a, &bin);
+            println!("OBS the owner's manager (on the owner's key) hands the owner's worker (on the server's login) a task: by the device's call {by_call:?}; by Claude's tern_send {by_tool:?}; starts {:?}", starts.lines().collect::<Vec<_>>());
+            assert!(by_call.is_ok() && by_tool.is_ok(), "the owner's own manager was refused: {by_call:?} / {by_tool:?}");
+        });
+    }
+
+    /// B5 again: "a session on the server's own login takes work only from the owner". The Inbox's "Send back…" (call
+    /// inbox_act send_back) has no such check, and team_send believes the `from` a device gives: a member's comment
+    /// becomes a task of the owner's session, done on the owner's account.
+    #[test]
+    fn recheck_065_a_member_does_not_send_work_back_into_a_session_on_the_owners_login() {
+        let _one = RV64_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        super::rt().block_on(async {
+            let bin = rv65_claude("rc65-back-bin");
+            let p = pair("rc65-back", &bin.to_string_lossy(), Some(true)).await;
+            let proj = p.hdir.join("app"); std::fs::create_dir_all(&proj).unwrap(); let root = proj.to_string_lossy().to_string();
+            let odir = tmp("rc65-back-o"); let oep = endpoint(&odir).await;
+            let (owner, member) = (oep.id().to_string(), p.gep.id().to_string());
+            p.host.update(|c| { c.server = true; c.trusted = vec![super::auth::Trusted { id: owner.clone(), name: "Owner".into(), added_ms: 1, last_ms: 1, role: "owner".into() }, super::auth::Trusted { id: member.clone(), name: "Ann".into(), added_ms: 2, last_ms: 2, role: "member".into() }]; });
+            let o = Link::open(oep.clone(), local(&p.hep), "Owner".into(), None, |_, _| {});
+            until(&o, |s| s.online()).await;
+            let a = link(&p, None, Default::default());
+            until(&a, |s| s.online()).await;
+            for (sid, title) in [("s-own", "Owners worker"), ("s-own2", "Owners manager")] {
+                o.start(sid, vec![], root.clone(), String::new()).await.unwrap();
+                o.call(Op::Call { f: "sess_note".into(), args: serde_json::json!({ "sid": sid, "title": title, "project": root }) }).await.unwrap();
+            }
+            // the owner's worker did a task: an item in the Inbox
+            let t = rv65_send(&o, &root, "", "s-own", "Owners task", "Fix the thing").await;
+            rv65_task(&o, &root, &t, END, 8).await;
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let iid = rv65_state(&o, &root).await["inbox"].as_array().and_then(|v| v.first()).map(|i| i["id"].as_str().unwrap_or("").to_string()).unwrap_or_default();
+            // the member (no key at all): the plain way is refused …
+            let plain = a.call(Op::Call { f: "team_send".into(), args: serde_json::json!({ "root": root, "from": "", "to": "s-own", "title": "Plain", "brief": "PLAINWORK for the member" }) }).await.map(|_| "sent".to_string());
+            // … Send back… and a sender's name are not
+            let back = a.call(Op::Call { f: "inbox_act".into(), args: serde_json::json!({ "root": root, "id": iid, "op": "send_back", "comment": "BACKWORK for the member" }) }).await.map(|v| v.to_string());
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            let named = a.call(Op::Call { f: "team_send".into(), args: serde_json::json!({ "root": root, "from": "s-own2", "to": "s-own", "title": "Named", "brief": "NAMEDWORK for the member" }) }).await.map(|_| "sent".to_string());
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            let got = rv65_log(&bin, "in.log");
+            let starts = rv65_log(&bin, "starts.log");
+            o.close(); a.close();
+            let _ = (std::fs::remove_dir_all(&p.hdir), std::fs::remove_dir_all(&p.gdir), std::fs::remove_dir_all(&odir), std::fs::remove_dir_all(bin.parent().unwrap()));
+            println!("OBS a member with no key, to the owner's session on the server's login: a plain task {plain:?}; Send back {back:?} (reached Claude: {}); a task that names the owner's other session as its sender {named:?} (reached Claude: {}); starts {:?}", got.contains("BACKWORK"), got.contains("NAMEDWORK"), starts.lines().collect::<Vec<_>>());
+            assert!(plain.is_err() && !got.contains("PLAINWORK"), "the plain task was not refused: {plain:?}");
+            assert!(!got.contains("BACKWORK") && !got.contains("NAMEDWORK"), "a member's work ran on the owner's login: Send back reached Claude: {}, the named sender's task: {}", got.contains("BACKWORK"), got.contains("NAMEDWORK"));
+        });
+    }
+
+    /// G2's fix reads git before and after a task. Workers share the project folder on a machine (no worktrees there
+    /// yet), so whatever anybody changed in the folder during the task counts as that task's files: the Inbox item
+    /// lists another worker's files, and "Approve and commit" would commit them under this task's title.
+    #[test]
+    fn recheck_065_a_tasks_files_are_its_own_not_another_workers() {
+        let _one = RV64_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        super::rt().block_on(async {
+            let (p, a, _ev, root, bin) = rv65("rc65-git").await;
+            let git = |args: &[&str]| std::process::Command::new("git").args(args).current_dir(&root).output().map(|o| o.status.success()).unwrap_or(false);
+            let repo = git(&["init", "-q"]);
+            a.start("w2", vec![], root.clone(), String::new()).await.unwrap();
+            a.call(Op::Call { f: "sess_note".into(), args: serde_json::json!({ "sid": "w2", "title": "Second", "project": root }) }).await.unwrap();
+            // the first worker thinks for 4 s and changes nothing; the second changes b.txt with a shell command meanwhile
+            let t1 = rv65_send(&a, &root, "m1", "w1", "Think", "SLOW thinking, no files").await;
+            rv65_task(&a, &root, &t1, &["working"], 5).await;
+            let t2 = rv65_send(&a, &root, "m1", "w2", "Write b", "SHELL work").await;
+            let d2 = rv65_task(&a, &root, &t2, END, 8).await;
+            let d1 = rv65_task(&a, &root, &t1, END, 10).await;
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let st = rv65_state(&a, &root).await;
+            let files = |tid: &str| st["inbox"].as_array().and_then(|v| v.iter().find(|i| i["task"] == tid)).map(|i| i["files"].to_string()).unwrap_or_default();
+            let (f1, f2) = (files(&t1), files(&t2));
+            a.stop("w2").await;
+            rv65_end(&p, &a, &bin);
+            println!("OBS a git folder: {repo}; the first worker's task ({}) changed nothing itself, its Inbox item's files: {f1}; the second's ({}): {f2}", d1["status"], d2["status"]);
+            assert!(repo && f2.contains("b.txt"), "the set-up: git {repo}, the second worker's files {f2}");
+            assert!(!f1.contains("b.txt"), "the first worker's item lists the second worker's file: {f1}");
+        });
+    }
+
+    /// tern_answer on the machine takes the last card that is "pending" in the machine's copy of the conversation. A
+    /// card a device answered (or an Auto rule) stays pending there until the turn ends, so with nothing waiting
+    /// tern_answer answers it a second time and says "Allowed".
+    #[test]
+    fn recheck_065_tern_answer_says_nothing_waits_after_a_device_answered() {
+        let _one = RV64_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        super::rt().block_on(async {
+            let bin = tmp("rc65-ans-bin").join("claude");
+            std::fs::write(&bin, r#"#!/bin/sh
+d=$(dirname "$0")
+echo "{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"cid-$$\"}"
+while read l; do
+  echo "$l" >> "$d/in.log"
+  case "$l" in
+    *control_response*) echo '{"type":"assistant","message":{"content":[{"type":"text","text":"going on"}]}}';;
+    *ASKME*) echo '{"type":"control_request","request_id":"req-1","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"ls"}}}';;
+    *) echo '{"type":"assistant","message":{"content":[{"type":"text","text":"ok"}]}}'; echo '{"type":"result","subtype":"success"}';;
+  esac
+done
+"#).unwrap();
+            use std::os::unix::fs::PermissionsExt; std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let p = pair("rc65-ans", &bin.to_string_lossy(), Some(true)).await;
+            let proj = p.hdir.join("app"); std::fs::create_dir_all(&proj).unwrap(); let root = proj.to_string_lossy().to_string();
+            let a = link(&p, None, Default::default());
+            until(&a, |s| s.online()).await;
+            for (sid, title) in [("m1", "Manager"), ("w1", "Worker")] {
+                a.start(sid, vec![], root.clone(), String::new()).await.unwrap();
+                a.call(Op::Call { f: "sess_note".into(), args: serde_json::json!({ "sid": sid, "title": title, "project": root }) }).await.unwrap();
+            }
+            let waiting = || { let (a, root) = (a.clone(), root.clone()); async move { a.call(Op::Call { f: "sessions".into(), args: serde_json::json!({ "root": root }) }).await.unwrap().as_array().unwrap().iter().find(|e| e["sid"] == "w1").map(|e| e["waiting"] == true).unwrap_or(false) } };
+            a.send("w1", serde_json::json!({"type":"user","message":{"role":"user","content":[{"type":"text","text":"ASKME please"}]}}).to_string()).await.unwrap();
+            for _ in 0..60 { if waiting().await { break } tokio::time::sleep(Duration::from_millis(50)).await; }
+            let asked = waiting().await;
+            // the device answers it
+            a.send("w1", serde_json::json!({"type":"control_response","response":{"subtype":"success","request_id":"req-1","response":{"behavior":"allow","updatedInput":{"command":"ls"}}}}).to_string()).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let still = waiting().await;
+            // the manager's Claude then answers "what waits" in the worker
+            let r = super::host::ask_guest("m1", "tern_answer", &serde_json::json!({ "session": "Worker", "allow": true }), 10).await;
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let n = std::fs::read_to_string(bin.parent().unwrap().join("in.log")).unwrap_or_default().lines().filter(|l| l.contains("control_response") && l.contains("req-1")).count();
+            a.stop("m1").await; a.stop("w1").await;
+            rv65_end(&p, &a, &bin);
+            println!("OBS the worker asked: {asked}; after the device's answer it still waits: {still}; tern_answer then said {r:?}; Claude got {n} answer(s) to the one question");
+            assert!(asked && !still, "the set-up: asked {asked}, still waiting {still}");
+            assert!(r.is_err() && n == 1, "nothing waited, and tern_answer said {r:?}; Claude got {n} answers to one question");
+        });
+    }
+
+    /// B7 again: with fix rounds on, the checks fail, the item's held report is dropped for the fix round, and the
+    /// waiting tern_send is answered at once with the first report: "done", no word that the checks failed or that the
+    /// work went back. (The fix round's report comes later as a message.) The tool says "fix rounds first, when on".
+    #[test]
+    fn recheck_065_a_waiting_tern_send_waits_for_the_fix_round() {
+        let _one = RV64_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        super::rt().block_on(async {
+            let (p, a, ev, root, bin) = rv65("rc65-waitfix").await;
+            super::host::ask_guest("m1", "tern_project_checks", &serde_json::json!({ "checks": ["sleep 1; exit 1"], "fix_tries": 1 }), 10).await.unwrap();
+            let t0 = std::time::Instant::now();
+            let r = super::host::ask_guest("m1", "tern_send", &serde_json::json!({ "to": "Worker", "title": "Checked", "task": "Fix the thing", "wait_seconds": 30 }), 60).await.unwrap();
+            let secs = t0.elapsed().as_secs_f32();
+            let st = rv65_state(&a, &root).await;
+            let tasks: Vec<String> = st["tasks"].as_array().unwrap().iter().map(|t| format!("{} ({})", t["title"].as_str().unwrap_or(""), t["status"].as_str().unwrap_or(""))).collect();
+            tokio::time::sleep(Duration::from_secs(6)).await;
+            let later = rv65_said(&ev, "m1", "Tern's checks").len();
+            rv65_end(&p, &a, &bin);
+            println!("OBS answered after {secs:.1} s: {r:?}\nOBS the tasks then: {tasks:?}; reports with the checks' result that reached the manager as a message in the 6 s after: {later}");
+            assert!(r.contains("checks") || r.contains("FAILED"), "the checks failed and a fix round started; the waiting tern_send was answered {r:?} (tasks then: {tasks:?})");
+        });
+    }
+
+    // ------------------------------------------------------------------ final check of 0.6.5 (tests only; all ignored)
+    /// N4 again, by Claude's tool: a member's own session (on her key) calls tern_inbox send_back on an item of the
+    /// owner's worker. inbox_act asks may_drive about the first task's sender, not about the session that calls.
+    #[test]
+    fn final_065_a_members_claude_does_not_send_work_back_into_the_owners_login() {
+        let _one = RV64_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        super::rt().block_on(async {
+            let bin = rv65_claude("fc65-toolback-bin");
+            let p = pair("fc65-toolback", &bin.to_string_lossy(), Some(true)).await;
+            let proj = p.hdir.join("app"); std::fs::create_dir_all(&proj).unwrap(); let root = proj.to_string_lossy().to_string();
+            let odir = tmp("fc65-toolback-o"); let oep = endpoint(&odir).await;
+            let (owner, member) = (oep.id().to_string(), p.gep.id().to_string());
+            p.host.update(|c| { c.server = true; c.trusted = vec![super::auth::Trusted { id: owner.clone(), name: "Owner".into(), added_ms: 1, last_ms: 1, role: "owner".into() }, super::auth::Trusted { id: member.clone(), name: "Ann".into(), added_ms: 2, last_ms: 2, role: "member".into() }]; });
+            let o = Link::open(oep.clone(), local(&p.hep), "Owner".into(), None, |_, _| {});
+            until(&o, |s| s.online()).await;
+            let a = link(&p, None, Default::default());
+            until(&a, |s| s.online()).await;
+            for (sid, title) in [("s-own", "Owners worker"), ("s-own2", "Owners manager")] {
+                o.start(sid, vec![], root.clone(), String::new()).await.unwrap();
+                o.call(Op::Call { f: "sess_note".into(), args: serde_json::json!({ "sid": sid, "title": title, "project": root }) }).await.unwrap();
+            }
+            a.call(Op::Call { f: "my_key".into(), args: serde_json::json!({ "key": "sk-ant-test-ANN1" }) }).await.unwrap();
+            a.start("s-mem", vec![], root.clone(), String::new()).await.unwrap();
+            a.call(Op::Call { f: "sess_note".into(), args: serde_json::json!({ "sid": "s-mem", "title": "Anns session", "project": root }) }).await.unwrap();
+            // the owner's worker did a task of the owner: an item in the Inbox
+            let t = rv65_send(&o, &root, "", "s-own", "Owners task", "Fix the thing").await;
+            rv65_task(&o, &root, &t, END, 8).await;
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let iid = rv65_state(&o, &root).await["inbox"].as_array().and_then(|v| v.first()).map(|i| i["id"].as_str().unwrap_or("").to_string()).unwrap_or_default();
+            // her Claude's tern_send is refused (the rule) …
+            let send = super::host::ask_guest("s-mem", "tern_send", &serde_json::json!({ "to": "Owners worker", "title": "By tool", "task": "TOOLSEND for the member" }), 10).await;
+            // … her Claude's tern_inbox send_back is the same work
+            let back = super::host::ask_guest("s-mem", "tern_inbox", &serde_json::json!({ "op": "send_back", "id": iid, "comment": "TOOLBACK for the member" }), 10).await;
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            let got = rv65_log(&bin, "in.log");
+            let st = rv65_state(&o, &root).await;
+            let tasks: Vec<String> = st["tasks"].as_array().unwrap().iter().map(|t| format!("{} → {} ({})", t["title"].as_str().unwrap_or(""), t["to"].as_str().unwrap_or(""), t["status"].as_str().unwrap_or(""))).collect();
+            let acct = o.call(Op::Call { f: "sessions".into(), args: serde_json::json!({ "root": root }) }).await.unwrap().as_array().unwrap().iter().map(|e| format!("{}: {}", e["sid"].as_str().unwrap_or(""), e["account"].as_str().unwrap_or("?"))).collect::<Vec<_>>();
+            o.close(); a.close();
+            let _ = (std::fs::remove_dir_all(&p.hdir), std::fs::remove_dir_all(&p.gdir), std::fs::remove_dir_all(&odir), std::fs::remove_dir_all(bin.parent().unwrap()));
+            println!("OBS a member's session on her key, to the owner's worker on the server's login: tern_send {send:?} (reached Claude: {}); tern_inbox send_back {back:?} (reached Claude: {}); tasks {tasks:?}; accounts {acct:?}", got.contains("TOOLSEND"), got.contains("TOOLBACK"));
+            assert!(send.is_err() && !got.contains("TOOLSEND"), "the set-up: her tern_send was not refused: {send:?}");
+            assert!(!got.contains("TOOLBACK"), "a member's comment ran as a task on the owner's login: tern_inbox send_back said {back:?}");
+        });
+    }
+
+    /// A member's device hands her own worker a task and names the owner's manager as its sender: the device decides
+    /// for the target only, so the worker's report is written into the owner's session on the server's login.
+    #[test]
+    fn final_065_a_members_task_does_not_report_into_the_owners_session() {
+        let _one = RV64_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        super::rt().block_on(async {
+            let bin = rv65_claude("fc65-named-bin");
+            let p = pair("fc65-named", &bin.to_string_lossy(), Some(true)).await;
+            let proj = p.hdir.join("app"); std::fs::create_dir_all(&proj).unwrap(); let root = proj.to_string_lossy().to_string();
+            let odir = tmp("fc65-named-o"); let oep = endpoint(&odir).await;
+            let (owner, member) = (oep.id().to_string(), p.gep.id().to_string());
+            p.host.update(|c| { c.server = true; c.trusted = vec![super::auth::Trusted { id: owner.clone(), name: "Owner".into(), added_ms: 1, last_ms: 1, role: "owner".into() }, super::auth::Trusted { id: member.clone(), name: "Ann".into(), added_ms: 2, last_ms: 2, role: "member".into() }]; });
+            let o = Link::open(oep.clone(), local(&p.hep), "Owner".into(), None, |_, _| {});
+            until(&o, |s| s.online()).await;
+            let a = link(&p, None, Default::default());
+            until(&a, |s| s.online()).await;
+            o.start("s-own2", vec![], root.clone(), String::new()).await.unwrap();
+            o.call(Op::Call { f: "sess_note".into(), args: serde_json::json!({ "sid": "s-own2", "title": "Owners manager", "project": root }) }).await.unwrap();
+            a.call(Op::Call { f: "my_key".into(), args: serde_json::json!({ "key": "sk-ant-test-ANN1" }) }).await.unwrap();
+            a.start("s-mem", vec![], root.clone(), String::new()).await.unwrap();
+            a.call(Op::Call { f: "sess_note".into(), args: serde_json::json!({ "sid": "s-mem", "title": "Anns worker", "project": root }) }).await.unwrap();
+            let sent = a.call(Op::Call { f: "team_send".into(), args: serde_json::json!({ "root": root, "from": "s-own2", "to": "s-mem", "title": "MEMTITLE", "brief": "Fix the thing" }) }).await.map(|v| v["id"].as_str().unwrap_or("").to_string());
+            if let Ok(t) = &sent { rv65_task(&a, &root, t, END, 8).await; }
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            let got = rv65_log(&bin, "in.log");
+            let reports = got.lines().filter(|l| l.contains("Report from") && l.contains("MEMTITLE")).count();
+            o.close(); a.close();
+            let _ = (std::fs::remove_dir_all(&p.hdir), std::fs::remove_dir_all(&p.gdir), std::fs::remove_dir_all(&odir), std::fs::remove_dir_all(bin.parent().unwrap()));
+            println!("OBS a member's device hands her own worker a task that names the owner's manager (on the server's login) as the sender: {sent:?}; reports written into the owner's manager: {reports}");
+            assert!(reports == 0, "the report of a member's task was written into the owner's session on the server's login ({reports} time(s)); team_send said {sent:?}");
+        });
+    }
+
+    /// N8's fix: fix rounds keep "waiter". A tern_send that stops waiting while a fix round works clears it only on
+    /// the first task, so the fix round's report is held for a waiter that is gone: the asking session was told "its
+    /// report comes back to you as a message" and never gets one.
+    #[test]
+    fn final_065_a_tern_send_that_stopped_waiting_still_gets_the_fix_rounds_report() {
+        let _one = RV64_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        super::rt().block_on(async {
+            let (p, a, ev, root, bin) = rv65("fc65-waitout").await;
+            // the check prints SLOW: the fix round's brief has it, and the stand-in works 4 s on it
+            super::host::ask_guest("m1", "tern_project_checks", &serde_json::json!({ "checks": ["echo SLOW; exit 1"], "fix_tries": 1 }), 10).await.unwrap();
+            let t0 = std::time::Instant::now();
+            let r = super::host::ask_guest("m1", "tern_send", &serde_json::json!({ "to": "Worker", "title": "Checked", "task": "Fix the thing", "wait_seconds": 3 }), 60).await;
+            let secs = t0.elapsed().as_secs_f32();
+            tokio::time::sleep(Duration::from_secs(9)).await;
+            let st = rv65_state(&a, &root).await;
+            let tasks: Vec<String> = st["tasks"].as_array().unwrap().iter().map(|t| format!("{} ({}, waiter {})", t["title"].as_str().unwrap_or(""), t["status"].as_str().unwrap_or(""), t["waiter"])).collect();
+            let held = st["inbox"].as_array().unwrap().iter().filter(|i| !i["hold"].is_null()).count();
+            let reports = rv65_said(&ev, "m1", "Report from").len();
+            rv65_end(&p, &a, &bin);
+            println!("OBS tern_send (wait 3 s) answered after {secs:.1} s: {r:?}\nOBS 9 s later the tasks: {tasks:?}; items still held: {held}; reports that reached the manager as a message: {reports}");
+            assert!(r.as_ref().is_ok_and(|x| x.contains("not finished")), "the set-up: the wait did not run out during the fix round: {r:?}");
+            assert!(reports >= 1, "the manager was told the report comes as a message, and none came (tasks {tasks:?})");
+        });
+    }
+
+    /// Closing a worker's tab sends Op::Stop and sess_forget one after the other: session_stopped and cancel both
+    /// look for the working task, and neither ends it only if it still works. Counted over 12 closes.
+    #[test]
+    fn final_065_closing_a_working_session_reports_its_task_once() {
+        let _one = RV64_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        super::rt().block_on(async {
+            let (p, a, ev, root, bin) = rv65("fc65-close").await;
+            let mut seen: Vec<(String, usize, usize)> = vec![];
+            for n in 0..12 {
+                let sid = format!("wc{n}");
+                a.start(&sid, vec![], root.clone(), String::new()).await.unwrap();
+                a.call(Op::Call { f: "sess_note".into(), args: serde_json::json!({ "sid": sid, "title": format!("Closer {n}"), "project": root }) }).await.unwrap();
+                let t = rv65_send(&a, &root, "m1", &sid, &format!("Long {n}"), "SLOW work").await;
+                rv65_task(&a, &root, &t, &["working"], 5).await;
+                let forget = a.call(Op::Call { f: "sess_forget".into(), args: serde_json::json!({ "sid": sid }) });
+                if n % 2 == 0 { let _ = tokio::join!(a.stop(&sid), forget); } else { let _ = tokio::join!(forget, a.stop(&sid)); }
+                tokio::time::sleep(Duration::from_millis(700)).await;
+                let st = rv65_state(&a, &root).await;
+                let status = st["tasks"].as_array().and_then(|v| v.iter().find(|x| x["id"] == t.as_str())).map(|x| x["status"].as_str().unwrap_or("").to_string()).unwrap_or_default();
+                let items = st["inbox"].as_array().map(|v| v.iter().filter(|i| i["task"] == t.as_str()).count()).unwrap_or(0);
+                seen.push((status, rv65_said(&ev, "m1", &format!("(task {t},")).len(), items));
+            }
+            let busy = p.host.busy();
+            rv65_end(&p, &a, &bin);
+            println!("OBS 12 workers closed while working (status, reports to the manager, Inbox items): {seen:?}; busy after: {busy}");
+            assert!(seen.iter().all(|s| s.0 != "working" && s.0 != "sent"), "a closed worker kept its task: {seen:?}");
+            assert!(seen.iter().all(|s| s.1 == 1), "a closed worker's task was reported to the manager other than once: {seen:?}");
+        });
+    }
+
+    /// N5's fix, in a folder two working sessions share: a file git sees changed counts for a task when one of its own
+    /// shell commands names the file's name. A command that only reads a file another worker changed names it too, and
+    /// a command that makes files without naming them (a build, a formatter) names none.
+    #[test]
+    fn final_065_in_a_shared_folder_a_read_is_not_a_change_and_a_build_is() {
+        let _one = RV64_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        super::rt().block_on(async {
+            let (p, a, _ev, root, bin) = rv65("fc65-names").await;
+            // the stand-in learns two more words (sessions started from here on)
+            let script = std::fs::read_to_string(&bin).unwrap().replace("    *SLOW*)", concat!(
+                "    *READS*) echo '{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"tool_use\",\"id\":\"b2\",\"name\":\"Bash\",\"input\":{\"command\":\"cat b.txt; ls\"}}]}}'; sleep 4; say \"only read it\"; ok;;\n",
+                "    *GENS*) echo made > out.gen; echo '{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"tool_use\",\"id\":\"b3\",\"name\":\"Bash\",\"input\":{\"command\":\"npm run build\"}},{\"type\":\"text\",\"text\":\"built it\"}]}}'; ok;;\n",
+                "    *SLOW*)"));
+            let new = bin.with_extension("new"); std::fs::write(&new, script).unwrap();
+            use std::os::unix::fs::PermissionsExt; std::fs::set_permissions(&new, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::rename(&new, &bin).unwrap();
+            let git = |args: &[&str]| std::process::Command::new("git").args(args).current_dir(&root).output().map(|o| o.status.success()).unwrap_or(false);
+            let repo = git(&["init", "-q"]);
+            super::host::ask_guest("m1", "tern_project_checks", &serde_json::json!({ "checks": ["true"], "fix_tries": 0 }), 10).await.unwrap();
+            for (sid, title) in [("w2", "Reader"), ("w3", "Writer")] {
+                a.start(sid, vec![], root.clone(), String::new()).await.unwrap();
+                a.call(Op::Call { f: "sess_note".into(), args: serde_json::json!({ "sid": sid, "title": title, "project": root }) }).await.unwrap();
+            }
+            let t1 = rv65_send(&a, &root, "m1", "w2", "Read b", "READS the file, changes nothing").await;
+            rv65_task(&a, &root, &t1, &["working"], 5).await;
+            let t2 = rv65_send(&a, &root, "m1", "w3", "Write b", "SHELL work").await;
+            let t3 = rv65_send(&a, &root, "m1", "w3", "Build", "GENS the output").await;
+            rv65_task(&a, &root, &t2, END, 8).await; rv65_task(&a, &root, &t3, END, 8).await;
+            let d1 = rv65_task(&a, &root, &t1, END, 10).await;
+            tokio::time::sleep(Duration::from_millis(1200)).await;
+            let st = rv65_state(&a, &root).await;
+            let item = |tid: &str| st["inbox"].as_array().and_then(|v| v.iter().find(|i| i["task"] == tid)).map(|i| format!("files {} checks {}", i["files"], i["checks"])).unwrap_or_default();
+            let (f1, f2, f3) = (item(&t1), item(&t2), item(&t3));
+            let made = std::path::Path::new(&root).join("out.gen").exists();
+            a.stop("w2").await; a.stop("w3").await;
+            rv65_end(&p, &a, &bin);
+            println!("OBS a git folder: {repo}; the reader ({}) ran `cat b.txt; ls` and changed nothing: {f1}\nOBS the writer's shell task: {f2}\nOBS the writer's build (`npm run build` made out.gen: {made}): {f3}", d1["status"]);
+            assert!(repo && f2.contains("b.txt") && made, "the set-up: git {repo}, the writer's item {f2}, out.gen {made}");
+            assert!(!f1.contains("b.txt"), "the reader's item lists the file the writer changed: {f1}");
+            assert!(f3.contains("out.gen"), "the build's file is not in its item (so it is not checked, not committed): {f3}");
+        });
+    }
+
+    /// The same rule in the main scenario: the manager's Claude hands out a task in the middle of its own turn, so it
+    /// is "another working session in this folder" and the worker is never alone: what a build or a formatter made is
+    /// not in the item, and the checks do not run. With the manager idle (the task sent from a device) it is.
+    #[test]
+    fn final_065_a_build_is_checked_also_while_the_manager_is_in_its_turn() {
+        let _one = RV64_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        super::rt().block_on(async {
+            let (p, a, _ev, root, bin) = rv65("fc65-mgr").await;
+            let script = std::fs::read_to_string(&bin).unwrap().replace("    *SLOW*)", concat!(
+                "    *GENS*) g=$((g+1)); echo made$$ >> out.gen; echo '{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"tool_use\",\"id\":\"b3'$g'\",\"name\":\"Bash\",\"input\":{\"command\":\"npm run build\"}},{\"type\":\"text\",\"text\":\"built it\"}]}}'; ok;;\n",
+                "    *SLOW*)"));
+            let new = bin.with_extension("new"); std::fs::write(&new, script).unwrap();
+            use std::os::unix::fs::PermissionsExt; std::fs::set_permissions(&new, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::rename(&new, &bin).unwrap();
+            let git = |args: &[&str]| std::process::Command::new("git").args(args).current_dir(&root).output().map(|o| o.status.success()).unwrap_or(false);
+            let repo = git(&["init", "-q"]);
+            super::host::ask_guest("m1", "tern_project_checks", &serde_json::json!({ "checks": ["true"], "fix_tries": 0 }), 10).await.unwrap();
+            a.start("w3", vec![], root.clone(), String::new()).await.unwrap();
+            a.call(Op::Call { f: "sess_note".into(), args: serde_json::json!({ "sid": "w3", "title": "Builder", "project": root }) }).await.unwrap();
+            // the manager idle
+            let t1 = rv65_send(&a, &root, "m1", "w3", "Build one", "GENS the output").await;
+            rv65_task(&a, &root, &t1, END, 8).await;
+            tokio::time::sleep(Duration::from_millis(1200)).await;
+            // the manager in a turn of its own (4 s), handing the same task out by its tool
+            a.send("m1", serde_json::json!({"type":"user","message":{"role":"user","content":[{"type":"text","text":"SLOW please"}]}}).to_string()).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let r = super::host::ask_guest("m1", "tern_send", &serde_json::json!({ "to": "Builder", "title": "Build two", "task": "GENS the output" }), 10).await;
+            tokio::time::sleep(Duration::from_millis(2500)).await;
+            let st = rv65_state(&a, &root).await;
+            let item = |title: &str| st["inbox"].as_array().and_then(|v| v.iter().find(|i| i["title"].as_str().is_some_and(|x| x.contains(title)))).map(|i| format!("files {} checks {}", i["files"], i["checks"])).unwrap_or_default();
+            let (f1, f2) = (item("Build one"), item("Build two"));
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            a.stop("w3").await;
+            rv65_end(&p, &a, &bin);
+            println!("OBS git {repo}; the build with the manager idle: {f1}\nOBS the same build handed out by the manager's Claude in its turn ({r:?}): {f2}");
+            assert!(repo && f1.contains("out.gen"), "the set-up: git {repo}, the first build's item {f1}");
+            assert!(f2.contains("out.gen"), "the build's file is not in its item when the manager is in a turn: {f2}");
+        });
+    }
+
+    /// Review 0.6.5, live: devices against a real `tern-server` (release build) in another container, whose `claude` is
+    /// a stand-in that calls Tern's tools the way Claude Code does and does a task when handed one
+    /// (native/target/rv065/claude, not in git).
+    ///   TERN_LIVE_PAIRING=… TERN_LIVE_KEYS=/keys/owner TERN_LIVE_NAME="Owner laptop" TERN_LIVE_PHASE=pair|setup|back|start|write|sh|health \
+    ///     cargo test --no-default-features review_065_live -- --ignored --nocapture
+    /// Each phase is one run of the test (the device is gone between them). It prints what it sees ("OBS …").
+    #[test]
+    #[ignore = "review 0.6.5 live: needs a running Tern Server (TERN_LIVE_PAIRING, TERN_LIVE_KEYS, TERN_LIVE_PHASE)"]
+    fn review_065_live_a_team_on_a_server_with_an_owner_and_a_member() {
+        let env = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
+        let phase = env("TERN_LIVE_PHASE").unwrap_or_else(|| "pair".into());
+        let (id, code, addr) = crate::core::server::parse_pairing(&env("TERN_LIVE_PAIRING").expect("TERN_LIVE_PAIRING")).expect("a pairing string");
+        let keys = std::path::PathBuf::from(env("TERN_LIVE_KEYS").expect("TERN_LIVE_KEYS"));
+        let who = env("TERN_LIVE_NAME").unwrap_or_else(|| "Laptop".into());
+        let sa: std::net::SocketAddr = addr.expect("an address in the pairing string").parse().expect("ip:port");
+        let target = iroh::EndpointAddr::from_parts(id.parse::<iroh::EndpointId>().unwrap(), [iroh::TransportAddr::Ip(sa)]);
+        let steps = |v: serde_json::Value| serde_json::json!({"type":"user","message":{"role":"user","content":v.to_string()}}).to_string();
+        let text = |t: &str| serde_json::json!({"type":"user","message":{"role":"user","content":[{"type":"text","text":t}]}}).to_string();
+        super::rt().block_on(async {
+            std::fs::create_dir_all(&keys).unwrap();
+            let ep = endpoint(&keys).await;
+            let ea: RvEvs = Default::default();
+            let e2 = ea.clone();
+            let a = Link::open(ep.clone(), target.clone(), who.clone(), Some(code.clone()), move |s, e| e2.lock().unwrap().push((s, e)));
+            let mut st = a.state();
+            for _ in 0..300 { st = a.state(); if st.online() { break } if let LinkState::Denied(w) = &st { println!("OBS phase {phase}: {who} was not let in: {w}"); return } tokio::time::sleep(Duration::from_millis(100)).await; }
+            let LinkState::Online { home, version, host, .. } = st else { panic!("not connected: {:?}", a.state()) };
+            println!("OBS phase {phase}: {who} ({}) connected to {host} (Tern {version}); server_team: {}", &ep.id().to_string()[..10], a.has("server_team"));
+            let proj = format!("{home}/proj");
+            let sh = |cmd: &str| { let (a, home, cmd) = (a.clone(), home.clone(), cmd.to_string()); async move { a.call(Op::Call { f: "shell".into(), args: serde_json::json!({ "cwd": home, "cmd": cmd }) }).await } };
+            let call = |f: &str, args: serde_json::Value| { let (a, f) = (a.clone(), f.to_string()); async move { a.call(Op::Call { f, args }).await } };
+            let args = |sid: &str| crate::core::db::mcp::session_args(super::host::MAC_APP_EXE, false, sid);
+            let result_for = |evs: &RvEvs, sid: &str| evs.lock().unwrap().iter().filter(|(s, e)| s == sid && matches!(e, SessEv::Line(l) if l.contains("\"type\":\"result\""))).count();
+            let sid = env("TERN_LIVE_SID").unwrap_or_else(|| "mem1".into());
+            match phase.as_str() {
+                "pair" => {}
+                // the owner: a project, a manager and two workers; the manager's Claude sets the checks and hands out
+                // two tasks (and tries the tools the machine does not answer); the lid closes at once
+                "setup" => {
+                    println!("OBS project: {:?}", sh("mkdir -p proj && cd proj && git init -q . && git config user.email r@r && git config user.name r && echo base > base.txt && git add -A && git commit -qm base && git log --oneline | head -1").await);
+                    for (s, title) in [("mgr", "Manager"), ("wrk1", "Worker 1"), ("wrk2", "Worker 2")] {
+                        a.start(s, args(s), proj.clone(), String::new()).await.unwrap();
+                        call("sess_note", serde_json::json!({ "sid": s, "title": title, "project": proj })).await.unwrap();
+                    }
+                    a.send("mgr", steps(serde_json::json!({"delay": 4, "out": format!("{proj}/.rv065-setup.json"), "steps": [
+                        {"tool": "tern_project_checks", "args": {"checks": ["test -f fixed.txt"], "fix_tries": 2, "time_limit_min": 1}},
+                        {"tool": "tern_sessions", "args": {}},
+                        {"tool": "tern_send", "args": {"to": "Worker 1", "title": "Part one", "task": "Do part one"}},
+                        {"tool": "tern_send", "args": {"to": "Worker 2", "title": "Part two", "task": "Do part two SLEEP 15"}},
+                        {"tool": "tern_send", "args": {"to": "Worker 1", "title": "Part three", "task": "Do part three", "wait_seconds": 60}},
+                        {"tool": "tern_new_session", "args": {"title": "Worker 3", "task": "Do part four"}},
+                        {"tool": "tern_answer", "args": {"session": "Worker 1", "allow": true}},
+                        {"tool": "tern_inbox", "args": {}},
+                        {"tool": "tern_inbox", "args": {"op": "review", "id": "none"}},
+                        {"tool": "tern_sessions", "args": {}}]}))).await.unwrap();
+                    println!("OBS sent; the lid closes");
+                }
+                // the lid opens again (any device)
+                "back" => {
+                    let st = call("team_state", serde_json::json!({ "root": proj })).await.unwrap();
+                    for t in st["tasks"].as_array().into_iter().flatten() { println!("OBS task {} → {} · {} · {} · round {} · report {:?}", t["from"], t["to"], t["title"], t["status"], t["fix_round"], t["report"].as_str().unwrap_or("").chars().take(60).collect::<String>()); }
+                    for i in st["inbox"].as_array().into_iter().flatten() { println!("OBS inbox {} · {} · files {} · checks {} · held {}", i["title"], i["state"], i["files"], i["checks"].as_array().map(|c| c.iter().map(|x| format!("{} {}", x[0], x[1])).collect::<Vec<_>>().join("; ")).unwrap_or("none".into()), !i["hold"].is_null()); }
+                    for n in st["notices"].as_array().into_iter().flatten() { println!("OBS notice {} · {}", n["title"], n["text"]); }
+                    println!("OBS checks {} · fix rounds {} · limit {}", st["checks"], st["checks_fix"], st["checks_limit"]);
+                    for e in call("sessions", serde_json::json!({ "root": proj })).await.unwrap().as_array().into_iter().flatten() { println!("OBS session {} · {} · running {} busy {} · account {:?} · by {}", e["sid"], e["title"], e["running"], e["busy"], e["account"], e["by"]); }
+                    println!("OBS what the manager's Claude got with no device:\n{}", a.call(Op::Read { path: format!("{proj}/.rv065-setup.json") }).await.map(|v| v.as_str().unwrap_or("").to_string()).unwrap_or_else(|e| e));
+                    println!("OBS usage: {:?}", call("usage", serde_json::json!({})).await);
+                    println!("OBS what each session was sent: {:?}", sh("for f in ~/rv065-in-*.log; do echo \"== $f\"; cat $f; done; echo; ls proj; cat ~/rv065-keys.log").await);
+                    let checked = st["inbox"].as_array().map(|v| v.iter().filter(|i| i["checks"].as_array().is_some_and(|c| !c.is_empty())).count()).unwrap_or(0);
+                    assert!(checked >= 2, "the acceptance: Inbox items with check results after the lid was closed ({checked})");
+                }
+                // a device starts a session (TERN_LIVE_SID), with its own key when TERN_LIVE_MYKEY is set ("-": forget it)
+                "start" => {
+                    if let Some(k) = env("TERN_LIVE_MYKEY") { println!("OBS my_key: {:?}", call("my_key", serde_json::json!({ "key": if k == "-" { "" } else { k.as_str() } })).await); }
+                    let r = a.start(&sid, args(&sid), proj.clone(), String::new()).await;
+                    println!("OBS start {sid}: {r:?}");
+                    if r.is_ok() {
+                        let _ = call("sess_note", serde_json::json!({ "sid": sid, "title": format!("{who}'s {sid}"), "project": proj })).await;
+                        a.send(&sid, text("hello")).await.unwrap();
+                        for _ in 0..100 { if result_for(&ea, &sid) > 0 { break } tokio::time::sleep(Duration::from_millis(100)).await; }
+                        let l = call("sessions", serde_json::json!({ "root": proj })).await.unwrap();
+                        println!("OBS answered: {}; the list says: {:?}", result_for(&ea, &sid) > 0, l.as_array().and_then(|v| v.iter().find(|e| e["sid"] == sid.as_str())).map(|e| format!("account {} by {}", e["account"], e["by"])));
+                        if env("TERN_LIVE_STOP").is_some() { a.stop(&sid).await; }
+                    }
+                    println!("OBS Claude's starts: {:?}", sh("tail -4 ~/rv065-keys.log").await);
+                }
+                // a device writes into a session another device started (TERN_LIVE_SID)
+                "write" => {
+                    let j = a.start(&sid, args(&sid), proj.clone(), String::new()).await;
+                    let w = a.send(&sid, text("hello from another device")).await;
+                    for _ in 0..100 { if result_for(&ea, &sid) > 0 { break } tokio::time::sleep(Duration::from_millis(100)).await; }
+                    println!("OBS joined {sid}: {j:?}; wrote: {w:?}; Claude answered: {}", result_for(&ea, &sid) > 0);
+                    println!("OBS that session's Claude: {:?}", sh(&format!("grep '^{sid} ' ~/rv065-keys.log | tail -1")).await);
+                }
+                // a command on the server as this device (TERN_LIVE_CMD)
+                "sh" => println!("OBS $ {}\n{}", env("TERN_LIVE_CMD").unwrap_or_default(), sh(&env("TERN_LIVE_CMD").unwrap_or_default()).await.map(|v| v.as_str().map(String::from).unwrap_or(v.to_string())).unwrap_or_else(|e| format!("error: {e}"))),
+                "health" => println!("OBS health: {:?}", call("health", serde_json::json!({})).await),
+                // a task from this device's session (TERN_LIVE_SID) to another (TERN_LIVE_TO)
+                "task" => {
+                    let to = env("TERN_LIVE_TO").unwrap_or_default();
+                    let t = call("team_send", serde_json::json!({ "root": proj, "from": sid, "to": to, "title": env("TERN_LIVE_TITLE").unwrap_or_else(|| "Live task".into()), "brief": env("TERN_LIVE_BRIEF").unwrap_or_else(|| "Do the live task".into()) })).await;
+                    println!("OBS team_send {sid} → {to}: {:?}", t.as_ref().map(|v| v["id"].clone()));
+                    tokio::time::sleep(Duration::from_secs(env("TERN_LIVE_WAIT").and_then(|w| w.parse().ok()).unwrap_or(6))).await;
+                    let st = call("team_state", serde_json::json!({ "root": proj })).await.unwrap();
+                    let id = t.ok().and_then(|v| v["id"].as_str().map(String::from)).unwrap_or_default();
+                    println!("OBS the task then: {:?}", st["tasks"].as_array().and_then(|v| v.iter().find(|x| x["id"] == id.as_str())).map(|x| format!("{} {:?}", x["status"], x["report"].as_str().unwrap_or("").chars().take(200).collect::<String>())));
+                    println!("OBS Claude's starts: {:?}", sh("tail -3 ~/rv065-keys.log").await);
                 }
                 p => panic!("no phase {p}"),
             }

@@ -29,6 +29,8 @@ pub struct RemoteState {
     pub dlg: Option<Dlg>,
     /// the password field in Settings
     pub pw_input: Option<Entity<InputState>>,
+    /// Settings: this person's own Claude API key for Tern Servers
+    pub key_input: Option<Entity<InputState>>,
     /// New ID… was clicked: asked once more
     pub confirm_new: bool,
     /// a Mac is connected to this one: kept awake meanwhile (unless you turned it off then)
@@ -40,6 +42,8 @@ pub struct RemoteState {
     pub updating: HashSet<String>,
     /// sessions of projects on other machines: when each project's list was last read (root → ms), and those being read
     pub synced: HashMap<String, u64>,
+    /// the newest team notice seen per server project (newer ones are said once)
+    pub team_seen: HashMap<String, String>,
     pub syncing: HashSet<String>,
     /// the globe's menu is open (your Macs, Connect to a new Mac…), and where
     pub menu: bool,
@@ -251,6 +255,8 @@ impl Workspace {
                 self.remote.states.insert(id.clone(), state.clone());
                 // back: the sessions of every project on that machine (running ones are joined again, ones that went on
                 // meanwhile are read again)
+                // this person's own Claude key, for the server's sessions started from here
+                if back { send_my_key(vec![id.clone()]); }
                 if back { for r in self.saved.projects.iter().filter(|p| remote::split(&p.root).is_some_and(|(i, _)| i == id)).map(|p| p.root.clone()).collect::<Vec<_>>() { self.remote_sessions_sync(&r, cx); } }
                 // the dialog: in → show the other Mac's folders
                 if let (LinkState::Online { home, .. }, Some(d)) = (&state, self.remote.dlg.as_ref()) { if d.target.as_deref() == Some(&id) && d.browse.is_none() { let h = remote::join(&id, home); self.remote_browse(&h, cx); } }
@@ -279,6 +285,7 @@ impl Workspace {
                 HostEv::AskEnded { ask, timed_out } => { if self.remote.ask.as_ref().is_some_and(|a| a.0 == ask) { self.remote.ask = None; if timed_out { self.flash("Nobody answered in 2 minutes: the other Mac stopped waiting", cx); } } }
                 // only a Tern Server (no window) pairs or refuses without asking
                 HostEv::Paired { .. } | HostEv::Refused { .. } => {}
+                HostEv::Notice { title, text } => { if !self.window_active { crate::core::files::notify(&title, &text); } }
                 HostEv::Joined { name, .. } => {
                     // someone works on this Mac now: it does not sleep meanwhile (☕ turns it off)
                     if self.saved.settings.keep_awake == "off" && !self.remote.awake_declined && !self.remote.awake_auto { self.remote.awake_auto = true; self.apply_awake(); }
@@ -389,6 +396,20 @@ impl Workspace {
                 .child(b("rm-setpw", if cfg.pw.is_some() { "Change" } else { "Set" }).on_click(cx.listener(move |w, _, window, cx| { let v = pw.read(cx).value().to_string(); if v.chars().count() < 6 { w.flash("Use at least 6 characters", cx); return } remote::update_host(|c| c.set_password(Some(&v))); pw.update(cx, |s, cx| s.set_value("", window, cx)); w.flash("Password set", cx); cx.notify(); })))
                 .when(cfg.pw.is_some(), |d| d.child(b("rm-nopw", "Remove").on_click(cx.listener(|w, _, _, cx| { remote::update_host(|c| c.set_password(None)); w.flash("No password: new Macs are asked about", cx); cx.notify(); })))).into_any_element()).into_any_element(),
         ];
+        // this person's own Claude API key for servers they work on with others (their own account, not the owner's)
+        let has_key = crate::core::db::keychain::get(MY_KEY).is_some_and(|k| !k.is_empty());
+        let ki = self.remote.key_input.get_or_insert_with(|| cx.new(|cx| InputState::new(window, cx).placeholder("sk-ant-…").masked(true))).clone();
+        out.push(row("Your Claude API key for servers", if has_key { "Set: on a Tern Server you share with others, your sessions run on this key (your own account and usage). Kept in this Mac's Keychain, sent only to servers you are paired with, never stored there." } else { "None: on a server you own, your sessions use its own Claude login; on one you share as a member, they use the company key if the owner set one. Make a key at console.anthropic.com." },
+            div().flex().items_center().gap(px(6.)).child(div().w(px(180.)).child(Input::new(&ki).small()))
+                .child(b("rm-setkey", if has_key { "Change" } else { "Set" }).on_click(cx.listener(move |w, _, window, cx| {
+                    let v = ki.read(cx).value().trim().to_string();
+                    if !v.starts_with("sk-") { w.flash("That does not look like a Claude API key (they start with sk-)", cx); return }
+                    if let Err(e) = crate::core::db::keychain::set(MY_KEY, &v) { w.flash(&e, cx); return }
+                    ki.update(cx, |s, cx| s.set_value("", window, cx));
+                    send_my_key(w.remote.states.iter().filter(|(_, s)| s.online()).map(|(i, _)| i.clone()).collect());
+                    w.flash("Your key is set: servers you are connected to use it for your new sessions", cx); cx.notify();
+                })))
+                .when(has_key, |d| d.child(b("rm-nokey", "Remove").on_click(cx.listener(|w, _, _, cx| { let _ = crate::core::db::keychain::set(MY_KEY, ""); send_my_key(w.remote.states.iter().filter(|(_, s)| s.online()).map(|(i, _)| i.clone()).collect()); w.flash("Removed", cx); cx.notify(); })))).into_any_element()).into_any_element());
         let servers = self.saved.settings.remote_servers;
         let started = self.remote.servers_at_start.get_or_insert(servers).to_owned();
         out.push(row("Use n0's servers", &format!("For Macs outside this network: n0's free service finds the other Mac by its ID, and passes the encrypted connection along until the two Macs connect directly. n0 sees which Macs are online, never the content. Off: only Macs on this network can be reached, and Tern never contacts n0.{}", if started != servers { " Applies when Tern restarts." } else { "" }),
@@ -512,15 +533,45 @@ impl Workspace {
                 }
                 // sessions closed here while the machine was away: closed there now
                 for sid in &closed { if remote::call(&r2, "sess_forget", serde_json::json!({ "sid": sid })).is_ok() { forgot.push(sid.clone()); } }
+                // the project's team, when the machine runs it (0.6.5)
+                let team: Option<crate::core::remote::serverteam::TeamState> = remote::link(&mid).ok().filter(|l| l.has("server_team")).and_then(|_| remote::call(&r2, "team_state", serde_json::json!({ "root": r2 })).ok()).and_then(|v| serde_json::from_value(v).ok());
                 // terminal tabs the machine opened itself (Claude's tern_run while no window showed the session)
                 let tabs: Vec<serde_json::Value> = remote::call(&r2, "srv_tabs", serde_json::json!({ "root": r2 })).ok().and_then(|v| v.as_array().cloned()).unwrap_or_default();
-                Ok::<_, String>((list, msgs, forgot, tabs))
+                Ok::<_, String>((list, msgs, forgot, tabs, team))
             }).await;
             let _ = w.update(cx, |w, cx| {
                 w.remote.syncing.remove(&root);
-                if let Ok((list, msgs, forgot, tabs)) = got { for f in forgot { w.chat.remote_closed.remove(&f); } w.apply_remote_sessions(&root, list, msgs, cx); w.apply_server_tabs(&root, tabs, cx); }
+                if let Ok((list, msgs, forgot, tabs, team)) = got { for f in forgot { w.chat.remote_closed.remove(&f); } w.apply_remote_sessions(&root, list, msgs, cx); w.apply_server_tabs(&root, tabs, cx); if let Some(t) = team { w.apply_server_team(&root, t, cx); } }
             });
         }).detach();
+    }
+    /// The machine runs this project's team: its tasks, Inbox and checks show here as they are there; what is new
+    /// since this window last looked is said (a notification when Tern is not in front).
+    fn apply_server_team(&mut self, root: &str, t: crate::core::remote::serverteam::TeamState, cx: &mut Context<Self>) {
+        let seen = self.remote.team_seen.get(root).cloned();
+        let mid = remote::split(root).map(|x| x.0.to_string()).unwrap_or_default();
+        let mut t = t;
+        for i in t.inbox.iter_mut() { i.files = i.files.iter().map(|f| if f.starts_with('/') { remote::join(&mid, f) } else { f.clone() }).collect(); }
+        let Some(p) = self.saved.projects.iter_mut().find(|p| p.root == root) else { return };
+        // items this window made (an automation's run, a review) stay: the machine's list is the team's part
+        let mine: Vec<crate::core::team::InboxItem> = p.inbox.iter().filter(|i| i.kind != "task" && !t.inbox.iter().any(|x| x.id == i.id)).cloned().collect();
+        let mut inbox = t.inbox.clone(); inbox.extend(mine); inbox.sort_by(|a, b| b.created.cmp(&a.created));
+        // tasks an automation of this window waits on that finished there: the run goes on with the report
+        let runs: Vec<(String, String, bool)> = t.tasks.iter().filter(|x| x.run.is_some() && ["done", "failed", "stopped", "cancelled"].contains(&x.status.as_str()) && p.team.iter().any(|o| o.id == x.id && o.status != x.status)).map(|x| (x.run.clone().unwrap(), x.report.clone().unwrap_or_default(), x.status != "done")).collect();
+        let changed = p.team != t.tasks || p.inbox != inbox || p.checks != t.checks || p.checks_fix != t.checks_fix || p.checks_limit != t.checks_limit;
+        p.team = t.tasks.clone(); p.inbox = inbox; p.checks = t.checks.clone(); p.checks_fix = t.checks_fix; p.checks_limit = t.checks_limit;
+        let pname = p.name.clone();
+        for (run, report, failed) in runs { self.auto_report(&run, &report, failed, cx); }
+        if let Some(n) = t.notices.first() {
+            if seen.is_some() && seen.as_deref() != Some(n.id.as_str()) {
+                let fresh: Vec<_> = t.notices.iter().take_while(|x| Some(x.id.as_str()) != seen.as_deref()).take(5).cloned().collect();
+                // one line for all that is new (never only the last of several)
+                let line = if fresh.len() == 1 { format!("{}: {}", fresh[0].title, fresh[0].text) } else { fresh.iter().map(|x| x.title.clone()).collect::<Vec<_>>().join(" · ") };
+                if !fresh.is_empty() { if !self.window_active { crate::core::files::notify(&pname, &line); } else { self.flash(&line, cx); } }
+            }
+            self.remote.team_seen.insert(root.to_string(), n.id.clone());
+        } else if seen.is_none() { self.remote.team_seen.insert(root.to_string(), String::new()); }
+        if changed { self.chat.dirty = true; cx.notify(); }
     }
     /// The machine's own terminal tabs show here as tabs of the project, with their output so far (running or ended).
     fn apply_server_tabs(&mut self, root: &str, tabs: Vec<serde_json::Value>, cx: &mut Context<Self>) {
@@ -585,6 +636,8 @@ impl Workspace {
                 }
             }
             if let Some(t) = tell { let (r, sid) = (root.to_string(), e.sid.clone()); std::thread::spawn(move || { let _ = remote::call(&r, "sess_note", serde_json::json!({ "sid": sid, "title": t })); }); }
+            // which project it belongs to (a worktree session runs in another folder): the machine's team needs it
+            if e.project.is_empty() { let (r, sid, pr) = (root.to_string(), e.sid.clone(), host_root.clone()); std::thread::spawn(move || { let _ = remote::call(&r, "sess_note", serde_json::json!({ "sid": sid, "project": pr })); }); }
             if e.running && !live { join.push((e.sid.clone(), cwd_full)); }
         }
         for (sid, cwd) in join {
@@ -593,4 +646,18 @@ impl Workspace {
         }
         if changed { self.chat.dirty = true; cx.notify(); }
     }
+}
+
+/// The Keychain item of this person's own Claude API key for servers.
+pub const MY_KEY: &str = "tern-my-claude-api-key";
+/// Tell these machines this person's key ("" when removed); in the background, quietly (an older Tern does not know it).
+pub fn send_my_key(ids: Vec<String>) {
+    if ids.is_empty() { return }
+    let key = crate::core::db::keychain::get(MY_KEY).unwrap_or_default();
+    std::thread::spawn(move || { for id in ids {
+        // only to a Tern Server (another person's Mac never gets it), one that uses keys (0.6.5 and newer)
+        let Ok(l) = remote::link(&id) else { continue };
+        if !l.has("server_team") || !crate::core::store::load_quiet().is_some_and(|s| s.settings.remote_macs.iter().any(|m| m.id == id && m.server)) { continue }
+        let root = remote::join(&id, "/"); let _ = remote::call(&root, "my_key", serde_json::json!({ "key": key }));
+    } });
 }

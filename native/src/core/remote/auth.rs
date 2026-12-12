@@ -43,7 +43,9 @@ pub fn check(hash: &[u8; 32], nonce: &str, guest: &str, host: &str, given: &str)
 pub fn random_hex(n: usize) -> String { use rand::RngCore; let mut b = vec![0u8; n]; rand::thread_rng().fill_bytes(&mut b); hex::encode(b) }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
-pub struct Trusted { pub id: String, pub name: String, pub added_ms: u64, #[serde(default)] pub last_ms: u64 }
+pub struct Trusted { pub id: String, pub name: String, pub added_ms: u64, #[serde(default)] pub last_ms: u64,
+    /// "owner" (changes the machine: its Claude login, keys, devices) or "member"; "" from before 0.6.5 counts as owner
+    #[serde(default, skip_serializing_if = "String::is_empty")] pub role: String }
 
 /// The host's settings, kept in remote/host.json.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -130,8 +132,15 @@ impl HostCfg {
         let (salt, h) = self.pw.as_ref()?; let b = hex::decode(h).ok()?; Some((salt.clone(), <[u8; 32]>::try_from(b.as_slice()).ok()?))
     }
     pub fn is_trusted(&self, id: &str) -> bool { self.trusted.iter().any(|t| t.id == id) }
+    /// May change the machine itself (its Claude login is theirs to use; keys, devices).
+    pub fn is_owner(&self, id: &str) -> bool { self.trusted.iter().find(|t| t.id == id).is_some_and(|t| t.role != "member") }
     pub fn trust(&mut self, id: &str, name: &str, now: u64) {
-        if let Some(t) = self.trusted.iter_mut().find(|t| t.id == id) { t.name = name.into(); t.last_ms = now; } else { self.trusted.push(Trusted { id: id.into(), name: name.into(), added_ms: now, last_ms: now }); }
+        if let Some(t) = self.trusted.iter_mut().find(|t| t.id == id) { t.name = name.into(); t.last_ms = now; } else {
+            // the first device is the owner; later ones are members (the owner makes another one owner if wanted)
+            let role = if self.trusted.is_empty() { "owner" } else { "member" };
+            for t in self.trusted.iter_mut() { if t.role.is_empty() { t.role = "owner".into(); } }
+            self.trusted.push(Trusted { id: id.into(), name: name.into(), added_ms: now, last_ms: now, role: role.into() });
+        }
     }
 }
 
