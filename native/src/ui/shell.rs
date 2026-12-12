@@ -405,6 +405,14 @@ impl Workspace {
             Err(e) => Err(e),
         }
     }
+    /// This window's files of another machine that are not written there yet: open ones with edits not confirmed or a
+    /// question open, and waiting saves of its projects (Tern quitting says so).
+    pub fn remote_unsaved(&self, cx: &gpui_kit::App) -> usize {
+        let mut paths: std::collections::HashSet<String> = self.editors.docs.keys().filter(|p| crate::core::remote::is_remote(p) && (self.editors.is_dirty(p, cx) || self.editors.changed.contains(*p))).cloned().collect();
+        let roots: Vec<String> = self.saved.projects.iter().map(|p| format!("{}/", p.root.trim_end_matches('/'))).collect();
+        for p in crate::core::remote::pending_paths() { if roots.iter().any(|r| p.starts_with(r)) { paths.insert(p); } }
+        paths.len()
+    }
     pub fn schedule_save_pub(&mut self, path: String, cx: &mut Context<Self>) { self.schedule_save(path, cx) }
     pub fn schedule_save(&mut self, path: String, cx: &mut Context<Self>) {
         cx.spawn(async move |w, cx| { cx.background_executor().timer(std::time::Duration::from_millis(900)).await; let _ = w.update(cx, |w, cx| { if w.editors.is_dirty(&path, cx) { let _ = w.editors.save(&path, cx); w.saved_file(&path, false, cx); w.refresh_git(); cx.notify(); } }); }).detach();
@@ -460,7 +468,7 @@ impl Workspace {
         let mut lines = vec![];
         if working > 0 { lines.push(format!("Claude is working in {working} session{}: it stops, and you can continue later.", if working == 1 { "" } else { "s" })); }
         if pending > 0 { lines.push(format!("{pending} database change{} not committed: rolled back.", if pending == 1 { " is" } else { "s are" })); }
-        let remote = crate::core::remote::unsaved_remote() + self.editors.changed.iter().filter(|p| crate::core::remote::is_remote(p)).count();
+        let remote = self.remote_unsaved(cx);
         if remote > 0 { lines.push(format!("{remote} file{} not saved on the other machine yet: {} lost if you quit now.", if remote == 1 { " is" } else { "s are" }, if remote == 1 { "it is" } else { "they are" })); }
         if lines.is_empty() { lines.push("Your sessions, files and layout are kept for next time.".into()); }
         let danger = working > 0 || pending > 0 || remote > 0;
