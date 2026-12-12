@@ -164,11 +164,23 @@ impl Workspace {
             RemoteUi::File { path, text } => {
                 if self.remote.opening.remove(&path) {
                     match text {
-                        Ok(t) => { remote::seen(&path, &t); self.editors.open_text(&path, t, window, cx, |w: &mut Workspace, p: &str, cx| { if w.saved.settings.auto_save { w.schedule_save(p.to_string(), cx); } w.lsp_changed(p, cx); cx.notify(); });
+                        Ok(t) => { remote::seen(&path, &t); self.editors.views.remove(&path); self.editors.open_text(&path, t, window, cx, |w: &mut Workspace, p: &str, cx| { if w.saved.settings.auto_save { w.schedule_save(p.to_string(), cx); } w.lsp_changed(p, cx); cx.notify(); });
                             // a refused save of this file: the user's text comes back as unsaved edits, with the question
                             if let Some(mine) = self.remote.refused.remove(&path) { self.editors.set_unsaved(&path, mine, window, cx); self.editors.changed.insert(path.clone()); }
                             if let Some(st) = self.editors.docs.get(&path).map(|d| d.state.clone()) { self.attach_lsp(&path, &st, cx); }
                             self.open_file(&path, window, cx); }
+                        // a refused save of a file that cannot be read there (removed): the user's text still gets an
+                        // editor, unsaved, with the question (Keep Mine puts the file back)
+                        Err(e) if self.remote.refused.contains_key(&path) => {
+                            let mine = self.remote.refused.remove(&path).unwrap_or_default();
+                            self.editors.open_text(&path, String::new(), window, cx, |w: &mut Workspace, p: &str, cx| { if w.saved.settings.auto_save { w.schedule_save(p.to_string(), cx); } cx.notify(); });
+                            self.editors.set_unsaved(&path, mine, window, cx); self.editors.changed.insert(path.clone());
+                            if let Some(p) = self.project_mut() { if !p.tabs.iter().any(|t| t.path == path) { p.tabs.push(crate::core::store::Tab { path: path.clone(), dirty: false }); } p.active = Some(path.clone()); }
+                            self.center = crate::ui::shell::Center::Editor;
+                            self.flash(&format!("{} is not on the other machine any more ({e}): your text is kept here; Keep Mine puts it back", path.rsplit('/').next().unwrap_or("")), cx); cx.notify();
+                        }
+                        // "Open as Text Anyway" of a card: the card stays, with why
+                        Err(e) if self.editors.views.contains_key(&path) => self.flash(&format!("Not text there: {e}"), cx),
                         Err(e) => self.flash(&format!("Could not open it: {e}"), cx),
                     }
                 } else {
@@ -181,7 +193,17 @@ impl Workspace {
                 }
             }
             // written there: the editor's saved text is what was written (edits made since stay unsaved)
-            RemoteUi::Saved { path, err: None, text } => { self.editors.confirm(&path, &text); self.refresh_git(); cx.notify(); }
+            // written there: an editor showing that text (or edited since) counts it as saved; one with no edits that
+            // shows something else takes what was written (another writer here, e.g. /export, wrote the file)
+            RemoteUi::Saved { path, err: None, text } => {
+                let state = self.editors.docs.get(&path).map(|d| (d.state.read(cx).value().to_string(), d.saved.clone()));
+                match state {
+                    Some((now, saved)) if now != text && now == saved => { self.editors.set_text(&path, text.clone(), window, cx); remote::seen(&path, &text); }
+                    Some(_) => self.editors.confirm(&path, &text),
+                    None => {}
+                }
+                self.refresh_git(); cx.notify();
+            }
             // the other machine is away: kept and written when it is back; the editor stays unsaved until then
             RemoteUi::Saved { err: Some(e), .. } if e == "waiting" => { cx.notify(); }
             // changed (or removed) there since this Tern saw it: nothing overwritten; the user's text stays theirs to keep

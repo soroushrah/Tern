@@ -16,6 +16,9 @@ fn run(args: &[&str]) -> Option<std::process::Child> {
     if std::env::var("TERN_NO_ENGINE").is_ok() { RAN.lock().unwrap().push(args.join(" ")); return None }
     std::process::Command::new(args[0]).args(&args[1..]).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().ok()
 }
+/// A file's size and change time (a view is read again only when they change).
+pub fn stamp(path: &str) -> Option<(u64, u128)> { let m = std::fs::metadata(path).ok()?; Some((m.len(), m.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos())) }
+fn head(path: &str) -> Option<Vec<u8>> { use std::io::Read; let mut b = vec![0u8; 8192]; let n = std::fs::File::open(path).ok()?.read(&mut b).ok()?; b.truncate(n); Some(b) }
 /// Close Quick Look (Tern quits).
 pub fn close_quick_look() { if let Some((_, mut c)) = QUICK_LOOK.lock().unwrap().take() { let _ = c.kill(); let _ = c.wait(); } }
 /// Drop a picture from the drawing cache (it changed on disk, or its tab closed: its memory is given back).
@@ -30,9 +33,9 @@ impl Workspace {
         let kind = filetypes::kind_of_file(path);
         if kind.is_text() { return false }
         let size = std::fs::metadata(path).ok().filter(|m| m.is_file()).map(|m| m.len());
-        // a known non-text name whose content is text after all (a .dat of numbers): offered as text too
-        let text_ok = size.is_some_and(|n| n <= 5 * 1024 * 1024) && std::fs::read(path).ok().is_some_and(|b| !filetypes::looks_binary(&b) && std::str::from_utf8(&b).is_ok());
-        self.editors.views.insert(path.to_string(), View { kind, size, text_ok });
+        // a known non-text name whose content is text after all (a .dat of numbers): offered as text too (its first 8 KB)
+        let text_ok = size.is_some_and(|n| n <= 5 * 1024 * 1024) && head(path).is_some_and(|b| !filetypes::looks_binary(&b));
+        self.editors.views.insert(path.to_string(), View { kind, size, text_ok, why: None, stamp: stamp(path) });
         true
     }
     /// Quick Look, as Space does in Finder: a second Space (or Quick Look of the same file) closes it.
@@ -58,15 +61,20 @@ impl Workspace {
     pub fn reveal_in_finder(&mut self, path: &str) { if let Some(mut c) = run(&["open", "-R", path]) { std::thread::spawn(move || { let _ = c.wait(); }); } }
     /// "Open as Text Anyway" for a file of another machine: asked for as text (the editor says why if it is not).
     pub fn remote_open_text(&mut self, path: &str, cx: &mut Context<Self>) {
-        self.editors.views.remove(path);
+        // the card stays until the text is there (ui/remote.rs: File); if it is not text, it stays with the reason
         if self.remote.opening.insert(path.to_string()) { crate::core::remote::read_async(path); }
+        self.flash("Asking the other machine for its text…", cx);
         cx.notify();
     }
-    /// A view's file changed or went away on disk: its kind, size and picture are read again.
+    /// A view's file changed or went away on disk: its kind, size and picture are read again (only when its size or
+    /// change time differ). Files of another machine are not looked for on this Mac.
     pub fn view_changed(&mut self, path: &str, cx: &mut Context<Self>) {
-        if !self.editors.views.contains_key(path) { return }
+        if crate::core::remote::is_remote(path) { return }
+        let Some(v) = self.editors.views.get(path) else { return };
+        let now = stamp(path);
+        if now.is_some() && now == v.stamp { return }
         forget_picture(path, cx);
-        if std::path::Path::new(path).exists() { self.editors.gone.remove(path); self.open_view(path); } else { self.editors.gone.insert(path.to_string()); }
+        if now.is_some() { self.editors.gone.remove(path); let why = v.why.clone(); if why.is_some() { if let Some(x) = self.editors.views.get_mut(path) { x.stamp = now; x.size = now.map(|s| s.0); } } else { self.open_view(path); } } else { self.editors.gone.insert(path.to_string()); }
     }
     /// "Open as Text Anyway": the editor, for a file whose content is text.
     pub fn open_as_text(&mut self, path: &str, window: &mut gpui_kit::Window, cx: &mut Context<Self>) {
@@ -81,7 +89,7 @@ impl Workspace {
         let remote = crate::core::remote::is_remote(path);
         let col: Hsla = rgb(v.kind.colour()).into();
         let label = filetypes::of(path).map(|x| x.0).unwrap_or("BIN".into());
-        let about = format!("{}{}", v.kind.word(), v.size.map(|n| format!(" · {}", filetypes::size_words(n))).unwrap_or_default());
+        let about = format!("{}{}", v.why.clone().unwrap_or(v.kind.word().to_string()), v.size.map(|n| format!(" · {}", filetypes::size_words(n))).unwrap_or_default());
         let (p1, p2, p3, p4, p5) = (path.to_string(), path.to_string(), path.to_string(), path.to_string(), path.to_string());
         let buttons = div().flex().flex_wrap().justify_center().gap(px(8.))
             .when(!remote, |d| d.child(primary(t).id("fv-ql").relative().child(probe("fv-ql")).child("Quick Look").on_click(cx.listener(move |w, _, _, cx| w.quick_look(&p1, cx))))
@@ -113,6 +121,7 @@ impl Workspace {
                 Kind::Audio | Kind::Video => "Tern does not play media: Quick Look plays it here, or open it in its app.",
                 Kind::Archive => "An archive: Quick Look lists what is inside; Open with Default App unpacks it.",
                 _ if remote => "This file is on the other machine and is not text by its name: download it to look at it here, or open it as text if it is.",
+                _ if v.why.is_some() => "Its name says text, but the editor cannot open it: Quick Look or another app can.",
                 _ => "This file is not text, so the editor does not open it.",
             }))
             .child(buttons)

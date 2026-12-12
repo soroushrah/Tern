@@ -51,7 +51,7 @@ impl Engines {
         let o = StartOpts { sid: id.to_string(), ..o };
         // UI tests never reach a real Claude on this Mac (a session on another machine runs that machine's claude:
         // in tests the stand-in of remote::testkit)
-        if std::env::var("TERN_NO_ENGINE").is_ok() && !super::remote::is_remote(&o.cwd) { return Err("Claude is off (UI test)".into()) }
+        if std::env::var("TERN_NO_ENGINE").is_ok() && !(super::remote::is_remote(&o.cwd) && super::remote::split(&o.cwd).is_some_and(|(id, _)| super::remote::TEST_ADDRS.lock().unwrap().as_ref().is_some_and(|m| m.contains_key(id)))) { return Err("Claude is off (UI test)".into()) }
         // a folder on another Mac: Claude runs there (Stream engine), its lines come back on the same channel
         if super::remote::is_remote(&o.cwd) {
             let mut o2 = StartOpts { add_dirs: o.add_dirs.iter().map(|d| super::remote::split(d).map(|(_, p)| p.to_string()).unwrap_or(d.clone())).collect(), ..o };

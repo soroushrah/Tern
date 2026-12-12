@@ -67,7 +67,7 @@ impl Workspace {
                     let full = Self::tool_path(&root, path);
                     self.open_file(&full, window, cx);
                     // not text: shown on its card or as a picture (no line to go to)
-                    if let Some(v) = self.editors.views.get(&full) { return reply(Ok(format!("Shown {} ({}{}): it is not text, so Tern shows it as {} with Quick Look, Open with Default App and Reveal in Finder; it is not opened in the editor", Self::claude_path(&full), v.kind.word(), v.size.map(|n| format!(", {}", crate::core::filetypes::size_words(n))).unwrap_or_default(), if v.kind == crate::core::filetypes::Kind::Image { "a picture" } else { "a card" }))) }
+                    if let Some(v) = self.editors.views.get(&full) { return reply(Ok(format!("Shown {} ({}{}): {}, so Tern shows it as {}; it is not opened in the editor", Self::claude_path(&full), v.kind.word(), v.size.map(|n| format!(", {}", crate::core::filetypes::size_words(n))).unwrap_or_default(), v.why.clone().unwrap_or("it is not text".into()), if crate::core::remote::is_remote(&full) { "a card with Download to this Mac and Open as Text Anyway (the file is on the other machine)" } else if v.kind == crate::core::filetypes::Kind::Image && v.why.is_none() { "a picture" } else { "a card" }))) }
                     if let Some(l) = a["line"].as_u64().filter(|l| *l > 0) { self.goto_line(&full, l as usize, window, cx); }
                     return reply(Ok(format!("Opened {}{}", Self::claude_path(&full), a["line"].as_u64().map(|l| format!(" at line {l}")).unwrap_or_default())))
                 }

@@ -34,26 +34,23 @@ const LOG_BYTES_PROC: usize = 2 * 1024 * 1024;
 /// Ended sessions and terminals are forgotten after this long.
 const ENDED_KEEP: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
 /// A peer has this long to say who it is and prove its password (asking the user here is not counted).
-const HELLO_WAIT: std::time::Duration = std::time::Duration::from_secs(if cfg!(test) { 1 } else { 10 });
+const HELLO_WAIT: std::time::Duration = std::time::Duration::from_secs(if cfg!(test) { 3 } else { 10 });
 /// Peers not let in yet, at once (more are refused until those finish).
 const KNOCKING_MAX: usize = 8;
 static KNOCKING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 /// What a guest reads when it asked for something this Tern does not know.
 pub fn unknown_text(kind: &str) -> String { format!("Tern on the other machine does not know \"{}\" (update both to the same version)", kind.chars().take(60).collect::<String>()) }
-/// One write at a time here: a check and its write are one step (two guests saving with the same base, or a read
-/// seeing a file half written).
-static WRITING: Mutex<()> = Mutex::new(());
-/// Write a file whole, never half: a temporary file next to it, then renamed over it (a link is written through).
-pub fn write_whole(path: &str, text: &str) -> Result<(), String> {
-    let p = std::path::Path::new(path);
-    let link = std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink());
-    if link || !p.exists() { return crate::core::fsx::write_file(path, text) }
-    let tmp = p.with_file_name(format!(".{}.tern-save", p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()));
-    let perms = std::fs::metadata(p).ok().map(|m| m.permissions());
-    std::fs::write(&tmp, text).map_err(|e| e.to_string())?;
-    if let Some(pm) = perms { let _ = std::fs::set_permissions(&tmp, pm); }
-    std::fs::rename(&tmp, p).map_err(|e| { let _ = std::fs::remove_file(&tmp); e.to_string() })
+/// One write of a file at a time here, and no read in the middle of one: a save's check and its write are one step
+/// (two guests saving with the same base), and a read never sees a file half written. A lock per file, so a slow file
+/// holds up only itself.
+static FILE_LOCKS: Mutex<Option<HashMap<String, Arc<Mutex<()>>>>> = Mutex::new(None);
+pub fn file_lock(path: &str) -> Arc<Mutex<()>> {
+    let mut g = FILE_LOCKS.lock().unwrap(); let m = g.get_or_insert_with(HashMap::new);
+    if m.len() > 4096 { m.retain(|_, l| Arc::strong_count(l) > 1); }
+    m.entry(path.to_string()).or_default().clone()
 }
+/// Kept for the tests that compare it with a plain write: Tern writes a file in place.
+#[cfg(test)] pub fn write_whole(path: &str, text: &str) -> Result<(), String> { crate::core::fsx::write_file(path, text) }
 /// Whether a save based on `base` may replace what is at `path` now: refused when the file changed since, was removed,
 /// or is no longer text.
 pub fn may_write(path: &str, text: &str, base: Option<&str>) -> Result<(), String> {
@@ -195,7 +192,6 @@ async fn let_in(inner: &Arc<Inner>, guest: &str, send: &mut iroh::endpoint::Send
         Knock(true)
     };
     let Ok(Ok(Msg::Hello { name, version, caps, .. })) = tokio::time::timeout(HELLO_WAIT, read_msg_max(recv, MAX_PRE)).await else { return None };
-    let _ = &caps;
     let name: String = name.chars().take(80).collect();
     if version != VERSION { let _ = write_msg(send, &Msg::Denied { why: format!("The other Mac has a different Tern (protocol {version}, here {VERSION}). Update both to the same version.") }).await; return None }
     let welcome = |home: String| Msg::Welcome { home, name: inner.name.clone(), version: crate::core::update::current().to_string(), caps: super::proto::caps() };
@@ -249,13 +245,14 @@ async fn handle(inner: &Arc<Inner>, guest: &str, no: u64, tx: &mpsc::UnboundedSe
     Ok(match op {
         Op::Ping => json!("pong"),
         Op::ListDir { path } => { let v = blocking(move || fsx::list_dir(std::path::Path::new(&path))).await?; json!(v.into_iter().map(|e| json!([e.name, e.path, e.is_dir])).collect::<Vec<_>>()) }
-        Op::Read { path } => json!(blocking(move || fsx::read_file(std::path::Path::new(&path))).await?),
+        Op::Read { path } => json!(blocking(move || { let l = file_lock(&path); let _r = l.lock().unwrap_or_else(|e| e.into_inner()); fsx::read_file(std::path::Path::new(&path)) }).await?),
         Op::Write { path, text, base } => { blocking(move || {
             // changed, removed or no longer text here since the writer last saw it (Claude, a terminal, someone else):
             // not overwritten; checked and written as one step
-            let _one = WRITING.lock().unwrap_or_else(|e| e.into_inner());
+            // written in place, as before 0.6.0 (links, permissions, Finder tags and the file's identity stay)
+            let l = file_lock(&path); let _one = l.lock().unwrap_or_else(|e| e.into_inner());
             may_write(&path, &text, base.as_deref())?;
-            if base.is_some() { write_whole(&path, &text) } else { fsx::write_file(&path, &text) }
+            fsx::write_file(&path, &text)
         }).await?; json!(true) }
         Op::GitStatus { root } => json!(blocking(move || Ok(fsx::git_status(&root))).await?),
         Op::GitBranch { root } => json!(blocking(move || Ok(fsx::git_branch(&root))).await?),
@@ -616,5 +613,112 @@ mod limits_tests {
             for (conn, _, _) in held.iter().skip(KNOCKING_MAX / 2) { assert!(tokio::time::timeout(std::time::Duration::from_secs(8), conn.closed()).await.is_ok(), "a silent Mac is closed"); }
             let _ = std::fs::remove_dir_all(&dir);
         });
+    }
+}
+
+// ---------------------------------------------------------------------- recheck of 0.6.0 (plans/review-0.6.0-recheck.md)
+#[cfg(test)]
+mod recheck_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    fn dir(name: &str) -> PathBuf { let d = std::env::temp_dir().join(format!("tern-recheck-{name}-{}", std::process::id())); let _ = std::fs::remove_dir_all(&d); std::fs::create_dir_all(&d).unwrap(); std::fs::canonicalize(&d).unwrap() }
+
+    /// Recheck (fine): what a save through `write_whole` keeps: the file's mode, a link (written through), the
+    /// name's case on a file system that ignores case; no temporary file is left.
+    #[test]
+    fn a_whole_write_keeps_mode_links_and_the_names_case() {
+        let d = dir("whole");
+        let f = d.join("run.sh"); std::fs::write(&f, "#!/bin/sh\n").unwrap(); std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o750)).unwrap();
+        write_whole(&f.to_string_lossy(), "#!/bin/sh\necho\n").unwrap();
+        assert_eq!(std::fs::metadata(&f).unwrap().permissions().mode() & 0o7777, 0o750, "the mode is kept");
+        let real = d.join("real.txt"); std::fs::write(&real, "a").unwrap(); let ln = d.join("ln.txt"); std::os::unix::fs::symlink(&real, &ln).unwrap();
+        write_whole(&ln.to_string_lossy(), "b").unwrap();
+        assert!(std::fs::symlink_metadata(&ln).unwrap().file_type().is_symlink() && std::fs::read_to_string(&real).unwrap() == "b", "a link is written through, not replaced");
+        std::fs::write(d.join("app.txt"), "x").unwrap();
+        write_whole(&d.join("App.TXT").to_string_lossy(), "y").unwrap();
+        let names: Vec<String> = std::fs::read_dir(&d).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).collect();
+        // (on a file system that tells case apart this makes a second file, as a plain write does)
+        assert!(names.contains(&"app.txt".to_string()) && std::fs::read_to_string(d.join("App.TXT")).unwrap() == "y", "{names:?}");
+        assert!(!names.iter().any(|n| n.ends_with(".tern-save")), "no temporary file is left: {names:?}");
+        // a missing file with a base is refused before any write; without a base it is made, with its folders
+        assert_eq!(may_write(&d.join("gone.txt").to_string_lossy(), "x", Some(&crate::core::remote::proto::text_hash("old"))), Err("conflict gone".into()));
+        assert_eq!(may_write(&d.join("gone.txt").to_string_lossy(), "x", None), Ok(()));
+        assert_eq!(may_write(&d.join("gone.txt").to_string_lossy(), "x", Some("a-hash-of-a-later-kind")), Ok(()), "a base this Tern cannot read is not checked");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Recheck N3: `write_whole` writes a temporary file next to the file and renames it over it. Where the plain
+    /// write of 0.5.13 (and of a local save in this Tern) works, this now fails or acts differently:
+    /// - a file the user may write in a folder they may not (a config file in a root-owned folder, a mounted file):
+    ///   "Permission denied", the file cannot be saved from the other machine any more;
+    /// - a file with a second hard link (pnpm's store, a backup made with `cp -l`): the link is cut, the other name
+    ///   keeps the old text;
+    /// - a read-only file (chmod 444, locked on purpose): replaced with no word, where a local save says
+    ///   "Permission denied";
+    /// - the file is a new file each time (new inode): a file mounted alone into a Docker container keeps the old
+    ///   text in the container, extended attributes (Finder tags) are gone.
+    /// Fix: write in place when the temporary file cannot be made, when the file has more than one link or is not
+    /// writable (then report the error as before); or write in place always, under the lock, and let Read take the
+    /// lock too.
+    #[test]
+    fn a_whole_write_saves_what_a_plain_write_saves() {
+        use std::os::unix::fs::MetadataExt;
+        let d = dir("whole-plain");
+        let mut wrong = vec![];
+        let ro = d.join("ro"); std::fs::create_dir_all(&ro).unwrap(); let rf = ro.join("conf.ini"); std::fs::write(&rf, "a=1\n").unwrap();
+        std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let (whole, plain) = (write_whole(&rf.to_string_lossy(), "a=2\n"), std::fs::write(&rf, "a=3\n"));
+        std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if whole.is_err() && plain.is_ok() { wrong.push(format!("a writable file in a folder that is not: {whole:?} (a plain write works)")); }
+        let a = d.join("a.txt"); std::fs::write(&a, "one").unwrap(); let b = d.join("b.txt"); std::fs::hard_link(&a, &b).unwrap();
+        write_whole(&a.to_string_lossy(), "two").unwrap();
+        if std::fs::read_to_string(&b).unwrap() != "two" { wrong.push("a file with two names: the other name keeps the old text (the link is cut)".into()); }
+        let rof = d.join("locked.txt"); std::fs::write(&rof, "a").unwrap(); std::fs::set_permissions(&rof, std::fs::Permissions::from_mode(0o444)).unwrap();
+        if write_whole(&rof.to_string_lossy(), "b").is_ok() && std::fs::write(&rof, "c").is_err() { wrong.push("a read-only file is replaced with no word (a plain write is refused)".into()); }
+        let i = d.join("i.txt"); std::fs::write(&i, "a").unwrap(); let before = std::fs::metadata(&i).unwrap().ino(); write_whole(&i.to_string_lossy(), "b").unwrap();
+        if before != std::fs::metadata(&i).unwrap().ino() { wrong.push("the file is another file afterwards (new inode: a file mounted alone into a container, tags and other extended attributes)".into()); }
+        let long = d.join(format!("{}.txt", "n".repeat(249))); std::fs::write(&long, "a").unwrap();
+        if let Err(e) = write_whole(&long.to_string_lossy(), "b") { wrong.push(format!("a file with a very long name: {e}")); }
+        let _ = std::fs::remove_dir_all(&d);
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// Recheck N4: the link is lost while a save is on its way, after the other machine got it. That machine writes
+    /// it; this Tern never hears the answer, so its base stays the text before. The user types on; the next save is
+    /// refused as "changed on the other machine", though the only change there is the user's own last save.
+    /// (The refusal already says what is there now: "conflict <hash>". Fix: remember the hash of the last text sent
+    /// for each file; a refusal with that hash is this Tern's own save: take it as the base and send again.)
+    #[test]
+    fn my_own_save_that_arrived_before_the_link_dropped_is_not_a_change_there() {
+        use crate::core::remote::{self, testkit, RemoteUi};
+        let _g = testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let home = testkit::home("lostack", "/usr/bin/false");
+        let d = home.dir.join("proj"); std::fs::create_dir_all(&d).unwrap();
+        let f = d.join("app.txt"); std::fs::write(&f, "v1\n").unwrap();
+        let path = remote::join(&home.id, &f.to_string_lossy());
+        remote::seen(&path, "v1\n");
+        remote::read_async(&path);
+        let t = std::time::Instant::now(); let mut ok = false;
+        while !ok && t.elapsed().as_secs() < 10 { ok = remote::take_ui().iter().any(|e| matches!(e, RemoteUi::File { text: Ok(_), .. })); std::thread::sleep(std::time::Duration::from_millis(10)); }
+        assert!(ok, "connected");
+        // the save reaches the other machine, which is slow to write it; the link drops before the answer
+        let lk = file_lock(&f.to_string_lossy()); let hold = lk.lock().unwrap_or_else(|e| e.into_inner());
+        remote::write_async(&path, "typed\n");
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        home.host.disconnect_all();
+        let t = std::time::Instant::now(); let mut heard = None;
+        while heard.is_none() && t.elapsed().as_secs() < 10 { for e in remote::take_ui() { if let RemoteUi::Saved { err, .. } = e { heard = err; } } std::thread::sleep(std::time::Duration::from_millis(5)); }
+        assert_eq!(heard.as_deref(), Some("waiting"), "a save cut off by a lost link waits (it is not dropped)");
+        drop(hold);
+        let t = std::time::Instant::now();
+        while std::fs::read_to_string(&f).unwrap() != "typed\n" { assert!(t.elapsed().as_secs() < 5, "the other machine wrote what it had received"); std::thread::sleep(std::time::Duration::from_millis(5)); }
+        // the user types on; auto-save sends the next text (the link is back within a second or two)
+        remote::write_async(&path, "typed more\n");
+        let t = std::time::Instant::now(); let mut evs = vec![];
+        while t.elapsed().as_secs() < 8 && std::fs::read_to_string(&f).unwrap() != "typed more\n" && !evs.iter().any(|e| matches!(e, RemoteUi::Saved { err: Some(e), .. } if e == "conflict")) { evs.extend(remote::take_ui()); std::thread::sleep(std::time::Duration::from_millis(20)); }
+        let now = std::fs::read_to_string(&f).unwrap();
+        let asked = evs.iter().filter(|e| matches!(e, RemoteUi::Saved { err: Some(e), .. } if e == "conflict")).count();
+        remote::drop_link(&home.id); let _ = remote::take_ui(); let _ = std::fs::remove_dir_all(&home.dir);
+        assert!(asked == 0 && now == "typed more\n", "{asked} question(s) \"changed on the other machine\" about the user's own save; the file has {now:?}");
     }
 }

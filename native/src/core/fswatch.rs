@@ -73,8 +73,14 @@ fn watch_ex(root: &str, guest: bool) -> Result<(), String> {
     Ok(())
 }
 
-/// This Mac's window no longer shows it (a guest still asking keeps it, as a guest's).
-pub fn unwatch(root: &str) { if let Some(h) = HUB.lock().unwrap().as_mut() { if let Some(e) = h.get_mut(root.trim_end_matches('/')) { e.guest = true; e.used = std::time::Instant::now() - std::time::Duration::from_secs(3600); } h.retain(|_, e| !e.guest || e.used.elapsed() < std::time::Duration::from_secs(300)); } }
+/// This Mac's window no longer shows it (a guest still asking starts its own watcher again: it reads everything once).
+pub fn unwatch(root: &str) {
+    let gone = { let mut g = HUB.lock().unwrap(); match g.as_mut() { Some(h) => h.remove(root.trim_end_matches('/')).into_iter().collect::<Vec<_>>(), None => vec![] } };
+    release(gone);
+}
+/// Watchers are stopped with no lock held, on a thread of their own: stopping one waits for its thread, which may be
+/// waiting for the lock to note a change (the window froze when a project was left while files changed).
+fn release(gone: Vec<Entry>) { if !gone.is_empty() { std::thread::spawn(move || drop(gone)); } }
 pub fn watching(root: &str) -> bool { HUB.lock().unwrap().as_ref().is_some_and(|h| h.contains_key(root.trim_end_matches('/'))) }
 
 /// The changes after `after` (paths once each, in order); `all` when some were lost or the system asked for a rescan.
@@ -91,7 +97,12 @@ pub fn changes(root: &str, after: u64) -> Changes {
 }
 
 /// Watchers no one asked about for `idle` (a project closed, a guest gone).
-pub fn drop_idle(idle: std::time::Duration) { if let Some(h) = HUB.lock().unwrap().as_mut() { h.retain(|_, e| !e.guest || e.used.elapsed() < idle); } }
+pub fn drop_idle(idle: std::time::Duration) {
+    let gone = { let mut g = HUB.lock().unwrap(); match g.as_mut() {
+        Some(h) => { let old: Vec<String> = h.iter().filter(|(_, e)| e.guest && e.used.elapsed() >= idle).map(|(k, _)| k.clone()).collect(); old.into_iter().filter_map(|k| h.remove(&k)).collect::<Vec<_>>() }
+        None => vec![] } };
+    release(gone);
+}
 
 /// The folders to reload for these changed paths: each one's folder, and the path itself (a folder made or removed).
 pub fn dirs_of(paths: &[String]) -> Vec<String> {
@@ -155,5 +166,42 @@ mod host_tests {
         assert!(got["seq"].as_u64().unwrap() > s0);
         super::unwatch(&root);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+// ---------------------------------------------------------------------- recheck of 0.6.0 (plans/review-0.6.0-recheck.md)
+#[cfg(test)]
+mod recheck_tests {
+    /// Recheck N0 (found when a full test run hung; in the app since 0.5.11): `unwatch` and `drop_idle` drop a watcher
+    /// while they hold HUB. Dropping it waits for the watcher's own thread to end (notify: FsEventWatcher::stop joins
+    /// it). When that thread is delivering a change at that moment, it is in `note`, waiting for HUB: each waits for
+    /// the other, for ever. `unwatch` runs on the window's thread (switching or closing a project: ui/fswatch.rs:28),
+    /// so Tern freezes for good; the chance is highest while files change in the project being left (Claude working,
+    /// npm install, git checkout). On a Mac others work on, `drop_idle` does the same to the thread that serves them,
+    /// and the window freezes at its next look at the changes.
+    /// Fix: take the entries out of the map while holding HUB, and drop them after the lock is released (on a
+    /// background thread, so the window never waits for a watcher to stop).
+    /// Run alone (when it hangs, HUB stays locked for the rest of the test program):
+    /// cargo test a_watcher_is_dropped_without_waiting -- --ignored
+    #[test]
+    fn a_watcher_is_dropped_without_waiting_for_its_own_thread() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::Arc;
+        let dir = std::env::temp_dir().join(format!("tern-recheck-fswatch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir); std::fs::create_dir_all(&dir).unwrap();
+        let root = std::fs::canonicalize(&dir).unwrap().to_string_lossy().to_string();
+        // files change in the folder all the time (Claude working there)
+        let stop = Arc::new(AtomicBool::new(false));
+        let (s2, r2) = (stop.clone(), root.clone());
+        let writer = std::thread::spawn(move || { let mut i = 0u64; while !s2.load(Ordering::Relaxed) { let _ = std::fs::write(format!("{r2}/f{}.txt", i % 50), i.to_string()); i += 1; if i % 20 == 0 { std::thread::sleep(std::time::Duration::from_millis(1)); } } });
+        // the user switches away from the project and back, again and again
+        let rounds = Arc::new(AtomicUsize::new(0));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (n2, r3) = (rounds.clone(), root.clone());
+        std::thread::spawn(move || { for _ in 0..400 { super::watch(&r3).unwrap(); std::thread::sleep(std::time::Duration::from_millis(15)); super::unwatch(&r3); n2.fetch_add(1, Ordering::Relaxed); } let _ = tx.send(()); });
+        let done = rx.recv_timeout(std::time::Duration::from_secs(90)).is_ok();
+        stop.store(true, Ordering::Relaxed); let _ = writer.join();
+        if done { let _ = std::fs::remove_dir_all(&dir); }
+        assert!(done, "switching away from a project froze at the {}th time: unwatch holds the watchers' lock and waits for a watcher thread that waits for that lock", rounds.load(Ordering::Relaxed) + 1);
     }
 }

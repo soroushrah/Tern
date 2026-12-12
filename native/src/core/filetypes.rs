@@ -3,8 +3,8 @@
 //! card with Quick Look, Open with Default App and Reveal in Finder. A name Tern does not know is told by its first
 //! bytes (a zero byte or bytes that are not UTF-8 text: not text), as VS Code does. A lookup only: no memory to speak of.
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Kind { Code, Markup, Data, Text, Image, Audio, Video, Archive, Font, Document, Binary }
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Kind { Code, Markup, Data, Text, Image, Audio, Video, Archive, Font, Document, #[default] Binary }
 
 impl Kind {
     /// Opened in the editor.

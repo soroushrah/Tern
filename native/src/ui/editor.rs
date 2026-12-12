@@ -27,11 +27,15 @@ pub struct Editors { pub docs: HashMap<String, Doc>,
     /// open files deleted on disk (the tab says so; saving puts the file back)
     pub gone: std::collections::HashSet<String>,
     /// files open in a tab that are not text: a picture, or a card (Quick Look, Open with Default App…)
-    pub views: HashMap<String, View> }
+    pub views: HashMap<String, View>,
+    /// tabs whose file could not be shown (not there, not readable): not tried again every frame
+    pub failed: std::collections::HashSet<String> }
 
 /// A tab for a file that is not text.
-#[derive(Clone, Debug)]
-pub struct View { pub kind: crate::core::filetypes::Kind, pub size: Option<u64>, /** its content is UTF-8 text after all */ pub text_ok: bool }
+#[derive(Clone, Debug, Default)]
+pub struct View { pub kind: crate::core::filetypes::Kind, pub size: Option<u64>, /** its content is UTF-8 text after all */ pub text_ok: bool,
+    /** why the editor cannot take it, when its name says text ("Larger than 5 MB…", "Not UTF-8 text") */ pub why: Option<String>,
+    /** the file's size and change time when it was read (it is read again only when they change) */ pub stamp: Option<(u64, u128)> }
 
 impl Editors {
     /// The document for a file, opened (read from disk) the first time.
@@ -83,10 +87,16 @@ impl Editors {
         let text = d.state.read(cx).value().to_string();
         // a file of another machine counts as saved when that machine wrote it (RemoteUi::Saved → confirm); while a
         // question about it is open (it changed there) nothing is sent: the user chooses first
-        if crate::core::remote::is_remote(path) { if self.changed.contains(path) { return Ok(()) } return fsx::write_file(path, &text) }
+        if crate::core::remote::is_remote(path) { if self.changed.contains(path) { return Err("Choose which version to keep first: Load Their Version or Keep Mine".into()) } return fsx::write_file(path, &text) }
         fsx::write_file(path, &text)?; d.saved = text; self.changed.remove(path); self.gone.remove(path); Ok(())
     }
-    pub fn close(&mut self, path: &str) { self.docs.remove(path); self.changed.remove(path); self.gone.remove(path); self.views.remove(path); if crate::core::remote::is_remote(path) { crate::core::remote::forget(path); } }
+    /// A file was renamed or moved: its open editor (with unsaved edits) and its view follow it.
+    pub fn rename(&mut self, from: &str, to: &str) {
+        if let Some(d) = self.docs.remove(from) { self.docs.insert(to.to_string(), d); }
+        if let Some(v) = self.views.remove(from) { self.views.insert(to.to_string(), v); }
+        for set in [&mut self.changed, &mut self.gone, &mut self.failed] { if set.remove(from) { set.insert(to.to_string()); } }
+    }
+    pub fn close(&mut self, path: &str) { self.docs.remove(path); self.changed.remove(path); self.gone.remove(path); self.views.remove(path); self.failed.remove(path); if crate::core::remote::is_remote(path) { crate::core::remote::forget(path); } }
     /// The bar's choice for a file changed on disk while it had unsaved edits: the disk's text, or keep the edits
     /// (the next save writes them over the disk's).
     pub fn take_disk<V: 'static>(&mut self, path: &str, disk: bool, window: &mut Window, cx: &mut Context<V>) {

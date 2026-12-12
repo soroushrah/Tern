@@ -240,27 +240,43 @@ pub fn read_async(path: &str) {
 /// when the file there changed since: Claude or someone else worked on it meanwhile).
 static BASES: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
 /// An editor shows this text of the file now (opened, reloaded, or the other machine's version chosen).
-pub fn seen(path: &str, text: &str) { BASES.lock().unwrap().get_or_insert_with(HashMap::new).insert(path.to_string(), proto::text_hash(text)); }
-/// The file's tab closed: its base is forgotten (a later save from elsewhere is not checked against an old view).
-pub fn forget(path: &str) { if let Some(m) = BASES.lock().unwrap().as_mut() { m.remove(path); } }
+pub fn seen(path: &str, text: &str) { seen_hash(path, proto::text_hash(text)); }
+fn seen_hash(path: &str, h: String) { BASES.lock().unwrap().get_or_insert_with(HashMap::new).insert(path.to_string(), h); }
+/// The file's tab closed: its base is forgotten, unless a save of it is still on its way or waiting (it is checked
+/// against what the user saw when it was made).
+pub fn forget(path: &str) {
+    if INFLIGHT.lock().unwrap().as_ref().is_some_and(|m| m.contains_key(path)) || PENDING.lock().unwrap().as_ref().is_some_and(|m| m.contains_key(path)) { return }
+    if let Some(m) = BASES.lock().unwrap().as_mut() { m.remove(path); }
+}
 fn base_of(path: &str) -> Option<String> { BASES.lock().unwrap().as_ref().and_then(|m| m.get(path).cloned()) }
 /// Write over whatever is there now (the user chose "Keep Mine" after a conflict).
 pub fn write_over(path: &str, text: &str) { write_ex(path, text, true) }
-/// Saves made while the other machine was away: the newest text of each file (and whether it overwrites), written
-/// when it is back, checked like any save.
-static PENDING: Mutex<Option<HashMap<String, (String, bool)>>> = Mutex::new(None);
+/// A save that is waiting for the other machine: its text, whether it overwrites, and the base it was made on.
+#[derive(Clone)]
+struct Waiting { text: String, force: bool, base: Option<String> }
+/// Saves made while the other machine was away: the newest of each file, written when it is back, checked against
+/// the version the user saw when it was made.
+static PENDING: Mutex<Option<HashMap<String, Waiting>>> = Mutex::new(None);
 /// One save per file on its way: a newer one waits here (only the newest) and goes when the answer is back, based on
 /// what the one before wrote. path → the waiting save.
 static INFLIGHT: Mutex<Option<HashMap<String, Option<(String, bool)>>>> = Mutex::new(None);
+/// Saves whose answer was lost (the link dropped): the hash of their text, so a refusal that names exactly that text
+/// is known as this Tern's own save, not someone else's change.
+static UNANSWERED: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
 pub fn pending_saves(id: &str) -> usize { let pre = join(id, ""); PENDING.lock().unwrap().as_ref().map(|m| m.keys().filter(|k| k.starts_with(&pre)).count()).unwrap_or(0) }
+/// Files of another machine with a save on its way or waiting (Tern quitting says so).
+pub fn unsaved_remote() -> usize { let a = INFLIGHT.lock().unwrap().as_ref().map(|m| m.len()).unwrap_or(0); let b = PENDING.lock().unwrap().as_ref().map(|m| m.keys().filter(|k| !INFLIGHT.lock().unwrap().as_ref().is_some_and(|i| i.contains_key(*k))).count()).unwrap_or(0); a + b }
 pub fn write_async(path: &str, text: &str) { write_ex(path, text, false) }
 fn write_ex(path: &str, text: &str, force: bool) {
+    // a newer save replaces a waiting one of the same file (never the other way round)
+    let waiting_base = PENDING.lock().unwrap().as_mut().and_then(|m| m.remove(path)).and_then(|w| w.base);
     {
         let mut g = INFLIGHT.lock().unwrap(); let m = g.get_or_insert_with(HashMap::new);
         if let Some(q) = m.get_mut(path) { *q = Some((text.to_string(), force)); return }
         m.insert(path.to_string(), None);
     }
-    send_write(path.to_string(), text.to_string(), force);
+    let base = if force { None } else { base_of(path).or(waiting_base) };
+    send_write(path.to_string(), text.to_string(), force, base);
 }
 /// The waiting save of a file, if any (its turn now); else the file has none on its way any more.
 fn next_write(p: &str) -> Option<(String, bool)> {
@@ -269,40 +285,55 @@ fn next_write(p: &str) -> Option<(String, bool)> {
     if q.is_none() { m.remove(p); }
     q
 }
-fn send_write(p: String, t: String, force: bool) {
-    let base = if force { None } else { base_of(&p) };
-    let path = p.clone(); let t2 = t.clone();
+/// An error that means the link went away (not the other machine saying no).
+fn link_lost(e: &str) -> bool { let e = e.to_lowercase(); ["connection", "not connected", "did not answer", "lost", "timed out", "time out", "offline", "away", "closed"].iter().any(|w| e.contains(w)) }
+fn send_write(p: String, t: String, force: bool, base: Option<String>) {
+    let path = p.clone(); let t2 = t.clone(); let b2 = base.clone();
     ask(&path, move |hp| Op::Write { path: hp.into(), text: t, base }, move |id, r| {
         let away = link_state_of(id).is_none_or(|s| !s.online());
+        let go_on = |p: String| { if let Some((t, f)) = next_write(&p) { let b = if f { None } else { base_of(&p) }; send_write(p, t, f, b); } };
         match r {
             Ok(_) => {
-                if let Some(m) = PENDING.lock().unwrap().as_mut() { if m.get(&p).is_some_and(|x| x.0 == t2) { m.remove(&p); } }
+                if let Some(m) = UNANSWERED.lock().unwrap().as_mut() { m.remove(&p); }
                 seen(&p, &t2);
                 emit(RemoteUi::Saved { path: p.clone(), err: None, text: t2 });
-                if let Some((t, f)) = next_write(&p) { send_write(p, t, f); }
+                go_on(p);
+            }
+            // refused because the file there is exactly a save of ours whose answer was lost: it was written; go on from it
+            Err(e) if e.starts_with("conflict ") && UNANSWERED.lock().unwrap().as_ref().and_then(|m| m.get(&p)).is_some_and(|h| e == format!("conflict {h}")) => {
+                let h = UNANSWERED.lock().unwrap().as_mut().and_then(|m| m.remove(&p)).unwrap_or_default();
+                seen_hash(&p, h.clone());
+                send_write(p, t2, force, Some(h));
             }
             // changed there since this Tern saw it: nothing is overwritten; the editor keeps the text and asks
             Err(e) if e.starts_with("conflict") => {
-                if let Some(m) = PENDING.lock().unwrap().as_mut() { m.remove(&p); }
                 let newest = INFLIGHT.lock().unwrap().as_mut().and_then(|m| m.remove(&p)).flatten().map(|x| x.0).unwrap_or(t2);
                 emit(RemoteUi::Saved { path: p, err: Some("conflict".into()), text: newest });
             }
-            // not connected: the newest text is kept, and written when it is back
-            Err(_) if away => {
+            // the link went away: the newest text waits (with the base it was made on), written when it is back
+            Err(e) if away || link_lost(&e) => {
+                UNANSWERED.lock().unwrap().get_or_insert_with(HashMap::new).insert(p.clone(), proto::text_hash(&t2));
                 let newest = INFLIGHT.lock().unwrap().as_mut().and_then(|m| m.remove(&p)).flatten().unwrap_or((t2, force));
-                PENDING.lock().unwrap().get_or_insert_with(HashMap::new).insert(p.clone(), newest.clone());
+                PENDING.lock().unwrap().get_or_insert_with(HashMap::new).insert(p.clone(), Waiting { text: newest.0.clone(), force: newest.1, base: b2 });
                 emit(RemoteUi::Saved { path: p, err: Some("waiting".into()), text: newest.0 });
             }
-            Err(e) => { if let Some(m) = INFLIGHT.lock().unwrap().as_mut() { m.remove(&p); } emit(RemoteUi::Saved { path: p, err: Some(e), text: t2 }) }
+            // the other machine could not write it: said, and a newer save of the file still goes
+            Err(e) => { emit(RemoteUi::Saved { path: p.clone(), err: Some(e), text: t2 }); go_on(p); }
         }
     });
 }
 fn link_state_of(id: &str) -> Option<LinkState> { SVC.lock().unwrap().clone()?.links.lock().unwrap().get(id).map(|l| l.state()) }
-/// Back online: write what was saved meanwhile (checked against what each file was when this Tern saw it).
+/// Back online: write what was saved meanwhile (checked against what each file was when the save was made); a file
+/// with a newer save on its way already keeps that one.
 fn flush_pending(id: &str) {
     let pre = join(id, "");
-    let todo: Vec<(String, (String, bool))> = PENDING.lock().unwrap().as_ref().map(|m| m.iter().filter(|(k, _)| k.starts_with(&pre)).map(|(k, v)| (k.clone(), v.clone())).collect()).unwrap_or_default();
-    for (p, (t, f)) in todo { write_ex(&p, &t, f); }
+    let todo: Vec<(String, Waiting)> = PENDING.lock().unwrap().as_mut().map(|m| { let keys: Vec<String> = m.keys().filter(|k| k.starts_with(&pre)).cloned().collect(); keys.into_iter().filter_map(|k| m.remove(&k).map(|w| (k, w))).collect() }).unwrap_or_default();
+    for (p, w) in todo {
+        let busy = { let mut g = INFLIGHT.lock().unwrap(); let m = g.get_or_insert_with(HashMap::new); if m.contains_key(&p) { true } else { m.insert(p.clone(), None); false } };
+        if busy { continue }
+        let base = if w.force { None } else { w.base.or(base_of(&p)) };
+        send_write(p, w.text, w.force, base);
+    }
 }
 /// Review's diff of a project on another Mac; it comes back as RemoteUi::Patch under `key`.
 pub fn patch_async(root: &str, a: Option<String>, b: Option<String>, key: String) {
@@ -1492,5 +1523,90 @@ mod base_tests {
         let now = std::fs::read_to_string(&f).unwrap();
         drop_link(&home.id); let _ = std::fs::remove_dir_all(&home.dir);
         assert!(now == "Claude's change\n" && conflicts(&evs, &path) == 1, "the save replaced a version the user never saw: the file has {now:?}");
+    }
+
+    // ------------------------------------------------------------------ recheck of 0.6.0 (plans/review-0.6.0-recheck.md)
+    /// Recheck N1: the link was away for a while and the user kept typing. An older save waits (PENDING); a newer one
+    /// is on its way (it waits up to 20 s for the link). The link comes back: `flush_pending` hands the older text to
+    /// `write_ex`, which queues it BEHIND the newer one as "the newest". The other machine gets the newer text and then
+    /// the older one over it; the editor is left unsaved with nothing on its way.
+    /// Fix: `flush_pending` skips (and drops) a waiting save whose file has a save on its way, or `write_ex` removes
+    /// the file's PENDING entry whenever a new save starts.
+    #[test]
+    fn a_waiting_save_never_goes_after_a_newer_one() {
+        let _g = testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (home, f, path) = opened("order", "v1\n");
+        let _ = take_ui();
+        // as it is after a save made while away gave up waiting (write_ex's "away" branch)
+        PENDING.lock().unwrap().get_or_insert_with(HashMap::new).insert(path.clone(), Waiting { text: "typed first\n".into(), force: false, base: base_of(&path) });
+        // the next save (auto-save, 0.9 s after the next key) starts, and the link's "back online" flush runs
+        write_async(&path, "typed first and more\n");
+        flush_pending(&home.id);
+        let t = std::time::Instant::now();
+        let mut saved = vec![];
+        while t.elapsed().as_millis() < 1500 { for e in take_ui() { if let RemoteUi::Saved { err: None, text, .. } = e { saved.push(text); } } std::thread::sleep(std::time::Duration::from_millis(20)); }
+        let now = std::fs::read_to_string(&f).unwrap();
+        drop_link(&home.id); let _ = std::fs::remove_dir_all(&home.dir);
+        if let Some(m) = PENDING.lock().unwrap().as_mut() { m.remove(&path); }
+        assert_eq!(now, "typed first and more\n", "the other machine has an older text than the editor; written in this order: {saved:?}");
+    }
+
+    /// Recheck N2: a save waits for the other machine and its tab is closed (⌘W saves a changed file, then closes it;
+    /// closing forgets the file's base). Claude changes the file there; the link comes back. The waiting save now has
+    /// no base, so it is written over Claude's version with no question: the overwrite 0.6.0 exists to prevent.
+    /// Fix: keep the base with the waiting save (PENDING: text, force, base), or do not forget a base while a save of
+    /// that file waits or is on its way.
+    #[test]
+    fn a_waiting_save_whose_tab_was_closed_is_still_checked() {
+        let _g = testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (home, f, path) = opened("closedtab", "v1\n");
+        let _ = take_ui();
+        disconnect(&home.id);
+        // Workspace::close_tab: editors.save (the save waits), then editors.close → remote::forget
+        write_async(&path, "mine, then I closed the tab\n");
+        assert_eq!(pending_saves(&home.id), 1, "the save waits");
+        forget(&path);
+        std::fs::write(&f, "Claude's, written overnight\n").unwrap();
+        reconnect(&home.id);
+        wait("the waiting save was sent", || pending_saves(&home.id) == 0);
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let (now, evs) = (std::fs::read_to_string(&f).unwrap(), take_ui());
+        drop_link(&home.id); let _ = std::fs::remove_dir_all(&home.dir);
+        assert!(now == "Claude's, written overnight\n" && conflicts(&evs, &path) == 1, "the waiting save of a closed tab replaced what changed there with no question: the file has {now:?}");
+    }
+
+    /// Recheck (fine): a save answered after its tab closed puts the base back, and the next save from anywhere is
+    /// checked against it; a save of a file this Tern never read (New File, a first save) is written without a check;
+    /// one save per file is on its way and INFLIGHT is empty again afterwards, also after a refusal.
+    #[test]
+    fn saves_of_new_files_go_through_and_nothing_stays_on_its_way() {
+        let _g = testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (home, f, path) = opened("newfile", "v1\n");
+        let _ = take_ui();
+        let inflight = |p: &str| INFLIGHT.lock().unwrap().as_ref().is_some_and(|m| m.contains_key(p));
+        // a brand-new file (never read here: no base): written, with its folders
+        let fresh = join(&home.id, &home.dir.join("proj/new/dir/fresh.txt").to_string_lossy());
+        write_async(&fresh, "");
+        wait("the new file is there", || home.dir.join("proj/new/dir/fresh.txt").exists());
+        wait("its save is done", || !inflight(&fresh));
+        // its first real save is based on what the first one wrote
+        write_async(&fresh, "first lines\n");
+        wait("the first save of a new file", || std::fs::read_to_string(home.dir.join("proj/new/dir/fresh.txt")).unwrap() == "first lines\n");
+        // three saves at once: the first goes, only the newest of the rest follows
+        write_async(&path, "a\n"); write_async(&path, "ab\n"); write_async(&path, "abc\n");
+        wait("the newest is written", || std::fs::read_to_string(&f).unwrap() == "abc\n");
+        wait("nothing is on its way", || !inflight(&path));
+        // a refusal (the file changed there) clears the way too, and Keep Mine while it is open goes through
+        std::fs::write(&f, "someone else\n").unwrap();
+        write_async(&path, "abcd\n");
+        let t = std::time::Instant::now(); let mut evs = vec![];
+        while conflicts(&evs, &path) == 0 && t.elapsed().as_secs() < 5 { evs.extend(take_ui()); std::thread::sleep(std::time::Duration::from_millis(20)); }
+        assert_eq!(conflicts(&evs, &path), 1); assert!(!inflight(&path), "a refused save is not on its way any more");
+        assert!(evs.iter().any(|e| matches!(e, RemoteUi::Saved { err: Some(e), text, .. } if e == "conflict" && text == "abcd\n")), "the refusal carries the text that was refused");
+        write_over(&path, "abcd\n");
+        wait("Keep Mine wrote", || std::fs::read_to_string(&f).unwrap() == "abcd\n");
+        wait("nothing is on its way", || !inflight(&path));
+        let n = take_ui().len(); let _ = n;
+        drop_link(&home.id); let _ = std::fs::remove_dir_all(&home.dir);
     }
 }
