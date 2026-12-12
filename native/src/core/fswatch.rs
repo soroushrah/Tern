@@ -1,0 +1,159 @@
+//! Files changed outside Tern (Finder, a terminal, git, Claude's shell commands, the other Mac): one macOS file watcher
+//! (FSEvents) per project folder. Changes are kept with a number; a reader asks for those after the number it last saw,
+//! so the tree reloads only the folders it shows, in one batch, and a storm (git checkout, npm install) is one reload.
+//! The same watcher serves a project worked on from another Mac (its Tern asks with `changes`).
+use notify::{RecursiveMode, Watcher};
+use std::collections::{HashMap, VecDeque};
+use std::sync::Mutex;
+
+/// The most changes kept per folder; past that, a reader reloads everything it shows.
+const KEEP: usize = 4000;
+
+struct Entry { _w: notify::RecommendedWatcher, guest: bool, real: String, seq: u64, paths: VecDeque<(u64, String)>, git: u64, lost: u64, woken: bool, used: std::time::Instant }
+static HUB: Mutex<Option<HashMap<String, Entry>>> = Mutex::new(None);
+/// Called (on the watcher's thread) when a folder has new changes no reader has seen: the app wakes once per batch.
+static WAKE: Mutex<Option<Box<dyn Fn(&str) + Send>>> = Mutex::new(None);
+
+pub fn on_wake(f: impl Fn(&str) + Send + 'static) { *WAKE.lock().unwrap() = Some(Box::new(f)); }
+
+/// What changed since `after`.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct Changes { pub seq: u64, pub paths: Vec<String>, pub git: bool, pub all: bool }
+
+/// How a changed path counts: inside .git only what moves git's status (index, HEAD, branches); else the path.
+fn classify(root: &str, p: &str) -> Option<bool> {
+    let rel = p.strip_prefix(root)?.trim_start_matches('/');
+    if rel == ".git" || rel.starts_with(".git/") {
+        let r = rel.trim_start_matches(".git").trim_start_matches('/');
+        return if r == "index" || r == "HEAD" || r.starts_with("refs/") || r == "packed-refs" || r == "MERGE_HEAD" { Some(true) } else { None };
+    }
+    Some(false)
+}
+
+fn note(root: &str, paths: Vec<std::path::PathBuf>, rescan: bool) {
+    let mut wake = false;
+    {
+        let mut g = HUB.lock().unwrap();
+        let Some(e) = g.as_mut().and_then(|h| h.get_mut(root)) else { return };
+        if rescan { e.seq += 1; e.lost = e.seq; }
+        for p in paths {
+            let mut p = p.to_string_lossy().to_string();
+            // macOS reports the real path (/private/var… for /var…): back to the folder as Tern names it
+            if e.real != root { if let Some(rest) = p.strip_prefix(&e.real) { p = format!("{root}{rest}"); } }
+            match classify(root, &p) {
+                Some(true) => { e.seq += 1; e.git = e.seq; }
+                Some(false) => { e.seq += 1; let s = e.seq; e.paths.push_back((s, p)); if e.paths.len() > KEEP { if let Some((s, _)) = e.paths.pop_front() { e.lost = e.lost.max(s); } } }
+                None => {}
+            }
+        }
+        if !e.woken && (e.git > 0 || !e.paths.is_empty() || e.lost > 0) { e.woken = true; wake = true; }
+    }
+    if wake { if let Some(f) = WAKE.lock().unwrap().as_ref() { f(root); } }
+}
+
+/// Watch a project folder (again: nothing new). A folder that does not exist is refused.
+pub fn watch(root: &str) -> Result<(), String> { watch_ex(root, false) }
+/// For another Mac's Tern: dropped when it stops asking (unless this Mac's own window shows the folder too).
+pub fn watch_guest(root: &str) -> Result<(), String> { watch_ex(root, true) }
+fn watch_ex(root: &str, guest: bool) -> Result<(), String> {
+    let root = root.trim_end_matches('/').to_string();
+    {
+        let mut g = HUB.lock().unwrap();
+        if let Some(e) = g.get_or_insert_with(HashMap::new).get_mut(&root) { e.used = std::time::Instant::now(); if !guest { e.guest = false; } return Ok(()) }
+    }
+    if !std::path::Path::new(&root).is_dir() { return Err(format!("{root} is not a folder")) }
+    let r2 = root.clone();
+    let mut w = notify::recommended_watcher(move |ev: notify::Result<notify::Event>| match ev {
+        Ok(ev) => { let rescan = ev.need_rescan(); if !matches!(ev.kind, notify::EventKind::Access(_)) || rescan { note(&r2, ev.paths, rescan); } }
+        Err(_) => note(&r2, vec![], true),
+    }).map_err(|e| e.to_string())?;
+    w.watch(std::path::Path::new(&root), RecursiveMode::Recursive).map_err(|e| e.to_string())?;
+    let mut g = HUB.lock().unwrap();
+    g.get_or_insert_with(HashMap::new).insert(root.clone(), Entry { _w: w, guest, real: std::fs::canonicalize(&root).map(|p| p.to_string_lossy().to_string()).unwrap_or(root.clone()), seq: 0, paths: VecDeque::new(), git: 0, lost: 0, woken: false, used: std::time::Instant::now() });
+    Ok(())
+}
+
+/// This Mac's window no longer shows it (a guest still asking keeps it, as a guest's).
+pub fn unwatch(root: &str) { if let Some(h) = HUB.lock().unwrap().as_mut() { if let Some(e) = h.get_mut(root.trim_end_matches('/')) { e.guest = true; e.used = std::time::Instant::now() - std::time::Duration::from_secs(3600); } h.retain(|_, e| !e.guest || e.used.elapsed() < std::time::Duration::from_secs(300)); } }
+pub fn watching(root: &str) -> bool { HUB.lock().unwrap().as_ref().is_some_and(|h| h.contains_key(root.trim_end_matches('/'))) }
+
+/// The changes after `after` (paths once each, in order); `all` when some were lost or the system asked for a rescan.
+/// The folder's reader is woken again by the next change.
+pub fn changes(root: &str, after: u64) -> Changes {
+    let mut g = HUB.lock().unwrap();
+    let Some(e) = g.as_mut().and_then(|h| h.get_mut(root.trim_end_matches('/'))) else { return Changes::default() };
+    e.woken = false; e.used = std::time::Instant::now();
+    let mut paths: Vec<String> = vec![];
+    for (s, p) in &e.paths { if *s > after && !paths.contains(p) { paths.push(p.clone()); } }
+    // what every reader has seen long ago is dropped (a reader asks at least every few seconds)
+    while e.paths.len() > KEEP / 2 && e.paths.front().is_some_and(|x| x.0 <= after) { e.paths.pop_front(); }
+    Changes { seq: e.seq, paths, git: e.git > after, all: e.lost > after }
+}
+
+/// Watchers no one asked about for `idle` (a project closed, a guest gone).
+pub fn drop_idle(idle: std::time::Duration) { if let Some(h) = HUB.lock().unwrap().as_mut() { h.retain(|_, e| !e.guest || e.used.elapsed() < idle); } }
+
+/// The folders to reload for these changed paths: each one's folder, and the path itself (a folder made or removed).
+pub fn dirs_of(paths: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = vec![];
+    for p in paths { for d in [p.rsplit_once('/').map(|x| x.0.to_string()).unwrap_or_default(), p.clone()] { if !d.is_empty() && !out.contains(&d) { out.push(d); } } }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn wait(root: &str, after: u64, f: impl Fn(&Changes) -> bool) -> Changes {
+        for _ in 0..100 { let c = changes(root, after); if f(&c) { return c } std::thread::sleep(std::time::Duration::from_millis(50)); }
+        changes(root, after)
+    }
+    #[test]
+    fn sees_files_made_renamed_and_removed_outside_tern() {
+        let dir = std::env::temp_dir().join(format!("tern-fsw-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir); std::fs::create_dir_all(dir.join("sub")).unwrap(); std::fs::create_dir_all(dir.join(".git/objects")).unwrap();
+        // macOS gives /private/var for /var: watch the real path
+        let root = std::fs::canonicalize(&dir).unwrap().to_string_lossy().to_string();
+        watch(&root).unwrap(); watch(&root).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let s0 = changes(&root, 0).seq;
+        std::fs::write(format!("{root}/sub/a.txt"), "x").unwrap();
+        let c = wait(&root, s0, |c| c.paths.iter().any(|p| p.ends_with("/sub/a.txt")));
+        assert!(c.paths.iter().any(|p| p.ends_with("/sub/a.txt")), "{c:?}");
+        assert!(dirs_of(&c.paths).contains(&format!("{root}/sub")));
+        // git's own objects are not changes; its index is (git status moves)
+        std::fs::write(format!("{root}/.git/objects/zz"), "x").unwrap();
+        std::fs::write(format!("{root}/.git/index"), "x").unwrap();
+        let c2 = wait(&root, c.seq, |c| c.git);
+        assert!(c2.git && !c2.paths.iter().any(|p| p.contains("/.git/")), "{c2:?}");
+        std::fs::rename(format!("{root}/sub/a.txt"), format!("{root}/b.txt")).unwrap();
+        let c3 = wait(&root, c2.seq, |c| c.paths.iter().any(|p| p.ends_with("/b.txt")));
+        assert!(c3.paths.iter().any(|p| p.ends_with("/b.txt")) && c3.paths.iter().any(|p| p.ends_with("/sub/a.txt")), "{c3:?}");
+        std::fs::remove_file(format!("{root}/b.txt")).unwrap();
+        let c4 = wait(&root, c3.seq, |c| !c.paths.is_empty());
+        assert!(c4.paths.iter().any(|p| p.ends_with("/b.txt")), "{c4:?}");
+        unwatch(&root); assert!(!watching(&root));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod host_tests {
+    /// The other Mac's Tern asks what changed in a folder it shows: the first answer marks where to start, the next
+    /// gives what was made, renamed or removed meanwhile (by anyone on this Mac).
+    #[test]
+    fn another_mac_is_told_what_changed() {
+        let dir = std::env::temp_dir().join(format!("tern-fsw-host-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir); std::fs::create_dir_all(&dir).unwrap();
+        let root = std::fs::canonicalize(&dir).unwrap().to_string_lossy().to_string();
+        let ask = |after: u64| crate::core::remote::host::call("fs_changes", &serde_json::json!({"root": root, "after": after})).unwrap();
+        let first = ask(0); let s0 = first["seq"].as_u64().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        std::fs::write(format!("{root}/made-there.txt"), "x").unwrap();
+        let mut got = serde_json::Value::Null;
+        for _ in 0..100 { got = ask(s0); if got["paths"].as_array().is_some_and(|a| a.iter().any(|p| p.as_str().is_some_and(|p| p.ends_with("/made-there.txt")))) { break } std::thread::sleep(std::time::Duration::from_millis(50)); }
+        assert!(got["paths"].to_string().contains("made-there.txt"), "{got}");
+        assert!(got["seq"].as_u64().unwrap() > s0);
+        super::unwatch(&root);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

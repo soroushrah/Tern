@@ -27,3 +27,4 @@ pub mod webtrust;
 pub mod team;
 pub mod automation;
 pub mod pasteboard;
+pub mod fswatch;

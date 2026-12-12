@@ -28,7 +28,7 @@ Highlighted: PHP, HTML (also Blade, XML and Vue files), Java, Kotlin, JavaScript
 - "Save" (⌘S; ⌘S always saves, even if the user rebinds the action) saves the active file only (despite its id SaveAll), shows "Saved", tells the language server and refreshes git. If "Reformat on save" is on (Settings → Editor) an explicit ⌘S also reformats.
 - Auto-save (Settings → General → Auto-save, on by default) writes a file 0.9 s after typing stops, and also saves every unsaved file when Tern's window loses focus, before a message is sent to Claude, and on quit.
 - With auto-save off none of that happens: files are written only by ⌘S or when their tab closes, and Claude (which reads the disk) does not see unsaved edits. Before an update installs, Tern saves every file regardless.
-- Files changed on disk by someone else (Claude, git, a checkpoint restore, the formatter, a rename) reload in the editor unless they have unsaved edits there; then the editor keeps the user's version.
+- Files changed on disk by someone else (Claude, git, a checkpoint restore, the formatter, a rename) reload in the editor unless they have unsaved edits there; then the editor keeps the user's version and shows a bar "This file changed on disk, and you have unsaved edits." with "Load Disk Version" and "Keep Mine". A file deleted on disk while open has its tab name struck through and a bar "This file was deleted on disk. Saving (⌘S) puts it back." (topic files: changes made outside Tern, Reload All from Disk ⌥⌘Y).
 
 ## Back and Forward
 

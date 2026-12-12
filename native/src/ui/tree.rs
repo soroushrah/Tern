@@ -18,9 +18,18 @@ pub fn file_badge(path: &str, w: f32) -> AnyElement {
 }
 
 #[derive(Default)]
-pub struct TreeState { pub dirs: HashMap<String, Vec<Entry>>, pub scroll: gpui_kit::UniformListScrollHandle }
+pub struct TreeState { pub dirs: HashMap<String, Vec<Entry>>, pub scroll: gpui_kit::UniformListScrollHandle,
+    /// the project folder watched for changes made outside Tern, and the last change read (see ui/fswatch.rs)
+    pub watched: Option<String>, pub seq: u64,
+    /// a batch of changes is due (read once, a moment after the first change)
+    pub due: bool,
+    /// when git's status was last read for changes (at most once a second)
+    pub git_at: u64,
+    /// a project on another Mac: the last change read there, and whether its Tern can tell (older ones cannot)
+    pub rseq: HashMap<String, u64>, pub rpoll: bool, pub rold: std::collections::HashSet<String> }
 impl TreeState {
-    pub fn load(&mut self, dir: &str) { if crate::core::remote::is_remote(dir) { crate::core::remote::list_dir_async(dir); return } if let Ok(v) = fsx::list_dir(std::path::Path::new(dir)) { self.dirs.insert(dir.to_string(), v); } }
+    /// Read a folder again; one that is gone leaves the tree.
+    pub fn load(&mut self, dir: &str) { if crate::core::remote::is_remote(dir) { crate::core::remote::list_dir_async(dir); return } match fsx::list_dir(std::path::Path::new(dir)) { Ok(v) => { self.dirs.insert(dir.to_string(), v); } Err(_) => { if !std::path::Path::new(dir).exists() { self.dirs.remove(dir); } } } }
 }
 
 pub struct RowInfo { pub path: String, pub is_dir: bool, pub name: String, pub depth: usize, pub open: bool }

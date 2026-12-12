@@ -2931,3 +2931,60 @@ fn every_turn_end_finishes_its_task(cx: &mut TestAppContext) {
     assert!(fb.iter().any(|f| f.ends_with("/b.txt")) && !fb.iter().any(|f| f.ends_with("/a.txt")), "{fb:?}");
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// 0.5.11: files made, changed, renamed or removed outside Tern (Finder, a terminal, git) show by themselves: the tree,
+/// open files (unsaved edits are kept and the file says it changed on disk; a deleted one says so), and Reload All from
+/// Disk reads everything again.
+#[gpui_kit::test]
+fn the_tree_and_open_files_follow_changes_made_outside_tern(cx: &mut TestAppContext) {
+    let dir = std::env::temp_dir().join(format!("tern-uitest-fs-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir); std::fs::create_dir_all(dir.join("sub")).unwrap();
+    let root = std::fs::canonicalize(&dir).unwrap().to_string_lossy().to_string();
+    std::fs::write(format!("{root}/a.ts"), "one\n").unwrap(); std::fs::write(format!("{root}/b.ts"), "bee\n").unwrap();
+    let mut st = state(json!([]), json!({}));
+    st["projects"][0]["root"] = json!(root); st["projects"][0]["expanded"] = json!({format!("{root}/sub"): true});
+    st["projects"][0]["tabs"] = json!([{"path": format!("{root}/a.ts")}, {"path": format!("{root}/b.ts")}]); st["projects"][0]["active"] = json!(format!("{root}/a.ts"));
+    st["layout"]["claudeOpen"] = json!(false);
+    let (h, ws) = open(cx, st); frame(cx, h); frame(cx, h);
+    assert!(cx.read(|cx| ws.read(cx).tree.watched.clone()) == Some(root.clone()), "the project is watched");
+    let shows = |cx: &mut TestAppContext, p: &str| cx.read(|cx| ws.read(cx).files_rows().iter().any(|r| r.path == p));
+    let flush = |cx: &mut TestAppContext| { cx.update(|cx| ws.update(cx, |w, cx| w.fs_flush(cx))); frame(cx, h); };
+    // made in Finder or a terminal: in the tree, in the root and in an open folder
+    std::fs::write(format!("{root}/new.ts"), "x").unwrap(); std::fs::write(format!("{root}/sub/inner.ts"), "x").unwrap();
+    wait_for(cx, h, "new files in the tree", |cx| { flush(cx); shows(cx, &format!("{root}/new.ts")) && shows(cx, &format!("{root}/sub/inner.ts")) });
+    // renamed and removed
+    std::fs::rename(format!("{root}/new.ts"), format!("{root}/renamed.ts")).unwrap(); std::fs::remove_file(format!("{root}/sub/inner.ts")).unwrap();
+    wait_for(cx, h, "the rename and the removal", |cx| { flush(cx); shows(cx, &format!("{root}/renamed.ts")) && !shows(cx, &format!("{root}/new.ts")) && !shows(cx, &format!("{root}/sub/inner.ts")) });
+    // a folder removed: it leaves the tree
+    std::fs::remove_dir_all(format!("{root}/sub")).unwrap();
+    wait_for(cx, h, "the folder gone", |cx| { flush(cx); !shows(cx, &format!("{root}/sub")) && !cx.read(|cx| ws.read(cx).tree.dirs.contains_key(&format!("{root}/sub"))) });
+    // an open file with no edits reloads; one with unsaved edits keeps them and says it changed on disk
+    let (b, a0) = (format!("{root}/b.ts"), format!("{root}/a.ts"));
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { w.open_file(&b, window, cx); w.open_file(&a0, window, cx); })).unwrap(); frame(cx, h);
+    std::fs::write(format!("{root}/b.ts"), "bee two\n").unwrap();
+    wait_for(cx, h, "the clean file reloaded", |cx| { flush(cx); ed(cx, &ws, &format!("{root}/b.ts")) == "bee two\n" });
+    let a = format!("{root}/a.ts");
+    cx.update_window(h, |_, window, cx| { let s = ws.read(cx).editors.docs[&a].state.clone(); s.update(cx, |x, cx| x.set_value("mine\n".to_string(), window, cx)); }).unwrap();
+    std::fs::write(&a, "theirs\n").unwrap();
+    wait_for(cx, h, "the changed-on-disk bar", |cx| { flush(cx); cx.read(|cx| ws.read(cx).editors.changed.contains(&a)) });
+    assert_eq!(ed(cx, &ws, &a), "mine\n", "unsaved edits are kept");
+    click(cx, h, "disk-load");
+    assert_eq!(ed(cx, &ws, &a), "theirs\n", "Load Disk Version");
+    assert!(!cx.read(|cx| ws.read(cx).editors.changed.contains(&a)));
+    // deleted while open: the tab says so; saving puts it back
+    std::fs::remove_file(&a).unwrap();
+    wait_for(cx, h, "the deleted bar", |cx| { flush(cx); cx.read(|cx| ws.read(cx).editors.gone.contains(&a)) });
+    cx.update(|cx| ws.update(cx, |w, cx| { let _ = w.editors.save(&a, cx); }));
+    assert!(std::path::Path::new(&a).exists() && !cx.read(|cx| ws.read(cx).editors.gone.contains(&a)), "saved back");
+    // not watched (as on an older Mac): Reload All from Disk (⌥⌘Y) and coming back to Tern read it all again
+    cx.update(|cx| ws.update(cx, |w, _| { if let Some(r) = w.tree.watched.take() { crate::core::fswatch::unwatch(&r); } }));
+    std::fs::write(format!("{root}/later.ts"), "x").unwrap();
+    frame(cx, h);
+    assert!(!shows(cx, &format!("{root}/later.ts")));
+    press(cx, h, "cmd-alt-y");
+    assert!(shows(cx, &format!("{root}/later.ts")), "Reload All from Disk");
+    std::fs::write(format!("{root}/again.ts"), "x").unwrap();
+    click(cx, h, "tree-reload");
+    assert!(shows(cx, &format!("{root}/again.ts")), "the tree's reload button");
+    let _ = std::fs::remove_dir_all(&dir);
+}

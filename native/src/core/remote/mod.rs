@@ -843,6 +843,20 @@ mod engine_tests {
 #[cfg(test)]
 mod helper_tests {
     #[test]
+    fn files_made_on_the_other_mac_are_told() {
+        let _g = super::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let home = super::testkit::home("fsw", "/usr/bin/false");
+        let d = home.dir.join("proj"); std::fs::create_dir_all(&d).unwrap();
+        let root = super::join(&home.id, &d.to_string_lossy());
+        let ask = |after: u64| super::call(&root, "fs_changes", serde_json::json!({"root": root, "after": after})).unwrap();
+        let s0 = ask(0)["seq"].as_u64().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        std::fs::write(d.join("from-finder.txt"), "x").unwrap();
+        let mut got = serde_json::Value::Null;
+        for _ in 0..100 { got = ask(s0); if got["paths"].to_string().contains("from-finder.txt") { break } std::thread::sleep(std::time::Duration::from_millis(50)); }
+        assert!(got["paths"].to_string().contains("from-finder.txt"), "{got}");
+    }
+    #[test]
     fn tern_helpers_run_on_the_other_mac() {
         let _g = super::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let home = super::testkit::home("calls", "/usr/bin/false");

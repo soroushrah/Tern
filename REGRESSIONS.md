@@ -80,3 +80,7 @@ When a new bug is reported and fixed, add it here in the same change.
 26. **Background checks only run when their feature is on** (git sounds off → no watcher, 0.1.16), and they find nested
     repositories (0.1.18).
 27. **New shortcuts** show in Settings → Shortcuts and can be changed and reset (0.1.21).
+31. **Files changed outside Tern show by themselves** (Finder, a terminal, git, Claude's shell commands, the other Mac of a
+    remote project): new, renamed and removed files and folders appear in the tree without reopening Tern, and open
+    files follow (unsaved edits are never overwritten). Reload All from Disk (⌥⌘Y) and the tree's ↻ always work
+    (0.5.11: a file put in the project folder was not seen until Tern was reopened).
