@@ -891,6 +891,179 @@ mod link_tests {
             let _ = (std::fs::remove_dir_all(&p.hdir), std::fs::remove_dir_all(&p.gdir), std::fs::remove_dir_all(&d2));
         });
     }
+    // ---- added by the final review of 0.6.2 ----
+    /// FINAL REVIEW 0.6.2: the removed device itself comes back before the server looked at host.json (2 s, longer while
+    /// an update downloads). The server still holds it as trusted in memory, lets it in, and `trust` under the new lock
+    /// adds it to the list read from disk again: the removal is undone.
+    #[test]
+    fn a_removed_device_stays_removed_when_it_connects_itself_before_the_server_looked() {
+        super::rt().block_on(async {
+            let p = pair("srv-rm-self", "/usr/bin/false", None).await;
+            p.host.update(|c| c.server = true);
+            let l = link(&p, Some(&super::auth::new_pair_code(&p.hdir, now_ms())), Default::default());
+            until(&l, |s| s.online()).await;
+            l.close(); tokio::time::sleep(Duration::from_millis(300)).await;
+            let laptop = p.gep.id().to_string();
+            // tern-server remove Laptop (another process, under the lock)
+            super::auth::HostCfg::edit_in(&p.hdir, |c| c.trusted.retain(|t| t.id != laptop));
+            assert!(!super::auth::HostCfg::load_in(&p.hdir).is_trusted(&laptop));
+            // the laptop knocks again before the server looked at the file
+            let l2 = link(&p, None, Default::default());
+            let st = until(&l2, |s| s.online() || matches!(s, LinkState::Denied(_))).await;
+            p.host.reload();
+            let kept = super::auth::HostCfg::load_in(&p.hdir).is_trusted(&laptop);
+            l2.close();
+            let _ = (std::fs::remove_dir_all(&p.hdir), std::fs::remove_dir_all(&p.gdir));
+            assert!(!kept, "the removed device is in host.json again (it was let in: {})", st.online());
+        });
+    }
+    /// FINAL REVIEW 0.6.2: a device is removed while it is connected, and another device connects before the server
+    /// looked. That connect now replaces the server's list in memory with the one on disk, so the look that follows
+    /// finds nobody "gone" and the removed device keeps its connection (`remove` said "disconnected at once").
+    #[test]
+    fn a_removed_device_is_disconnected_when_another_connects_before_the_server_looked() {
+        super::rt().block_on(async {
+            let p = pair("srv-rm-on", "/usr/bin/false", None).await;
+            p.host.update(|c| c.server = true);
+            let l = link(&p, Some(&super::auth::new_pair_code(&p.hdir, now_ms())), Default::default());
+            until(&l, |s| s.online()).await;
+            let d2 = tmp("srv-rm-on-2"); let ep2 = endpoint(&d2).await;
+            let l2 = Link::open(ep2.clone(), local(&p.hep), "Phone".into(), Some(super::auth::new_pair_code(&p.hdir, now_ms())), |_, _| {});
+            until(&l2, |s| s.online()).await;
+            l2.close(); tokio::time::sleep(Duration::from_millis(300)).await;
+            let laptop = p.gep.id().to_string();
+            super::auth::HostCfg::edit_in(&p.hdir, |c| c.trusted.retain(|t| t.id != laptop));
+            let l3 = Link::open(ep2.clone(), local(&p.hep), "Phone".into(), None, |_, _| {});
+            until(&l3, |s| s.online()).await;
+            p.host.reload();
+            // disconnected at once; its own retry a second later is refused
+            let mut on = true;
+            for _ in 0..60 { if !l.state().online() { on = false; break } tokio::time::sleep(Duration::from_millis(50)).await; }
+            let works = l.call(Op::ListDir { path: "/".into() }).await.is_ok();
+            l.close(); l3.close();
+            let _ = (std::fs::remove_dir_all(&p.hdir), std::fs::remove_dir_all(&p.gdir), std::fs::remove_dir_all(&d2));
+            assert!(!on && !works, "the removed device is still connected 3 s after the server looked (still works: {works})");
+        });
+    }
+    /// FINAL REVIEW 0.6.2: a knock takes the code away for its own time at the door. When it then hangs up without an
+    /// answer (anyone who has the server's ID can; a connection that drops does the same), the code is not put back:
+    /// the device it was made for is told to pair first. Before, only five wrong answers ended a code.
+    #[test]
+    fn a_pairing_code_survives_a_knock_that_never_answers() {
+        super::rt().block_on(async {
+            use super::proto::{read_any, write_msg, Got, Msg, MAX_MSG, VERSION};
+            let p = pair("srv-eaten", "/usr/bin/false", None).await;
+            p.host.update(|c| c.server = true);
+            let code = super::auth::new_pair_code(&p.hdir, now_ms());
+            // a stranger says hello, gets the challenge and hangs up
+            let d2 = tmp("srv-eaten-2"); let ep2 = endpoint(&d2).await;
+            let conn = ep2.connect(local(&p.hep), super::ALPN).await.unwrap();
+            let (mut s, mut r) = conn.open_bi().await.unwrap();
+            write_msg(&mut s, &Msg::Hello { name: "Stranger".into(), version: VERSION, proof: None, caps: vec![], app: "0.6.2".into() }).await.unwrap();
+            assert!(matches!(read_any(&mut r, MAX_MSG).await, Ok(Got::Msg(Msg::Challenge { .. }))), "challenged");
+            conn.close(0u32.into(), b"bye");
+            tokio::time::sleep(Duration::from_millis(700)).await;
+            let there = p.hdir.join("pair.json").exists();
+            // the device the code was made for
+            let l = link(&p, Some(&code), Default::default());
+            let st = until(&l, |s| s.online() || matches!(s, LinkState::Denied(_))).await;
+            l.close();
+            let _ = (std::fs::remove_dir_all(&p.hdir), std::fs::remove_dir_all(&p.gdir), std::fs::remove_dir_all(&d2));
+            assert!(there && st.online(), "the code is gone after one knock without an answer (pair.json there: {there}); the right device: {st:?}");
+        });
+    }
+    /// FINAL REVIEW 0.6.2: an https page on the other machine's localhost (https://localhost:3000 becomes
+    /// https://localhost.tern:3000 in the Web panel). The tunnel to localhost.tern now reads until a blank line before
+    /// it sends anything on. A TLS hello has none, and the browser waits for the server's answer: nothing moves.
+    #[test]
+    fn a_tls_hello_in_the_web_panels_tunnel_is_passed_on() {
+        super::rt().block_on(async {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let p = pair("socks-tls", "/usr/bin/false", Some(true)).await;
+            let l = link(&p, None, Default::default());
+            until(&l, |s| s.online()).await;
+            // a server that answers the first bytes it gets, as a TLS server answers a hello
+            let web = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap(); let wport = web.local_addr().unwrap().port();
+            tokio::spawn(async move { while let Ok((mut s, _)) = web.accept().await { tokio::spawn(async move {
+                let mut b = [0u8; 4096]; if let Ok(n) = s.read(&mut b).await { if n > 0 { let _ = s.write_all(format!("got {n} bytes, the first is {}", b[0]).as_bytes()).await; } }
+            }); } });
+            let port = super::socks::start(l.clone()).await.unwrap();
+            let mut got = vec![];
+            // first as before 0.6.2's change (a tunnel to another name is passed as it is), then to localhost.tern
+            for name in ["127.0.0.1", "localhost.tern"] {
+                let mut c = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+                c.write_all(format!("CONNECT {name}:{wport} HTTP/1.1\r\nHost: {name}:{wport}\r\n\r\n").as_bytes()).await.unwrap();
+                let mut b = [0u8; 4096];
+                let n = tokio::time::timeout(Duration::from_secs(5), c.read(&mut b)).await.unwrap().unwrap();
+                assert!(String::from_utf8_lossy(&b[..n]).starts_with("HTTP/1.1 200"), "the tunnel is open");
+                // a TLS ClientHello: record type 22, version, length, then 512 bytes with no blank line among them
+                let mut hello = vec![0x16u8, 0x03, 0x01, 0x02, 0x00]; hello.resize(517, 0xab);
+                c.write_all(&hello).await.unwrap();
+                got.push(match tokio::time::timeout(Duration::from_secs(5), c.read(&mut b)).await { Ok(Ok(n)) => String::from_utf8_lossy(&b[..n]).to_string(), _ => "nothing in 5 s".into() });
+            }
+            l.close();
+            let _ = (std::fs::remove_dir_all(&p.hdir), std::fs::remove_dir_all(&p.gdir));
+            assert_eq!(got[0], "got 517 bytes, the first is 22", "a tunnel passed as it is");
+            assert_eq!(got[1], "got 517 bytes, the first is 22", "to localhost.tern: the hello reaches the server and its answer comes back");
+        });
+    }
+    /// FINAL REVIEW 0.6.2 (passes): a form sent in the Web panel's tunnel arrives whole (the request and its body in
+    /// two writes), as a request to localhost, and a live-reload socket (Upgrade) keeps its connection both ways.
+    #[test]
+    fn a_form_and_a_live_reload_socket_in_the_web_panels_tunnel_arrive_whole() {
+        super::rt().block_on(async {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let p = pair("socks-post", "/usr/bin/false", Some(true)).await;
+            let l = link(&p, None, Default::default());
+            until(&l, |s| s.online()).await;
+            // a server that sends back everything it was sent, once it has the body (or at once for an Upgrade, then echoes)
+            let web = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap(); let wport = web.local_addr().unwrap().port();
+            tokio::spawn(async move { while let Ok((mut s, _)) = web.accept().await { tokio::spawn(async move {
+                let mut all = Vec::new(); let mut b = [0u8; 4096];
+                loop {
+                    let text = String::from_utf8_lossy(&all).to_string();
+                    if let Some(i) = text.find("\r\n\r\n") {
+                        if text.to_ascii_lowercase().contains("upgrade: websocket") {
+                            let _ = s.write_all(format!("HTTP/1.1 101 Switching Protocols\r\n\r\n{}", text[..i].replace("\r\n", "|")).as_bytes()).await;
+                            while let Ok(n) = s.read(&mut b).await { if n == 0 { break } let _ = s.write_all(&b[..n]).await; }
+                            return
+                        }
+                        let want: usize = text.lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse().unwrap_or(0))).unwrap_or(0);
+                        if all.len() >= i + 4 + want { let body = text.replace("\r\n", "|"); let _ = s.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await; return }
+                    }
+                    match s.read(&mut b).await { Ok(n) if n > 0 => all.extend_from_slice(&b[..n]), _ => return }
+                }
+            }); } });
+            let port = super::socks::start(l.clone()).await.unwrap();
+            let open = || async move {
+                let mut c = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+                c.write_all(format!("CONNECT localhost.tern:{wport} HTTP/1.1\r\nHost: localhost.tern:{wport}\r\n\r\n").as_bytes()).await.unwrap();
+                let mut b = [0u8; 256]; let n = c.read(&mut b).await.unwrap();
+                assert!(String::from_utf8_lossy(&b[..n]).starts_with("HTTP/1.1 200"));
+                c
+            };
+            // the form: its head first, its body a moment later
+            let mut c = open().await;
+            c.write_all(format!("POST /login?next=http://localhost.tern:{wport}/a HTTP/1.1\r\nHost: localhost.tern:{wport}\r\nOrigin: http://localhost.tern:{wport}\r\nContent-Length: 11\r\n\r\n").as_bytes()).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            c.write_all(b"name=Zo%C3%AB"[..11].as_ref()).await.unwrap();
+            let mut out = Vec::new(); let _ = tokio::time::timeout(Duration::from_secs(5), c.read_to_end(&mut out)).await;
+            let out = String::from_utf8_lossy(&out).to_string();
+            assert!(out.contains(&format!("POST /login?next=http://localhost.tern:{wport}/a HTTP/1.1|Host: localhost:{wport}|Origin: http://localhost:{wport}|Content-Length: 11|Connection: close||name=Zo%C3")), "{out}");
+            // the socket: upgraded, then bytes both ways
+            let mut c = open().await;
+            c.write_all(format!("GET /ws HTTP/1.1\r\nHost: localhost.tern:{wport}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n").as_bytes()).await.unwrap();
+            let mut b = [0u8; 1024];
+            let n = tokio::time::timeout(Duration::from_secs(5), c.read(&mut b)).await.unwrap().unwrap();
+            let head = String::from_utf8_lossy(&b[..n]).to_string();
+            assert!(head.starts_with("HTTP/1.1 101") && head.contains(&format!("Host: localhost:{wport}|Connection: Upgrade|Upgrade: websocket")), "{head}");
+            c.write_all(&[0x81, 0x02, b'h', b'i']).await.unwrap();
+            let n = tokio::time::timeout(Duration::from_secs(5), c.read(&mut b)).await.unwrap().unwrap();
+            assert_eq!(&b[..n], &[0x81, 0x02, b'h', b'i']);
+            l.close();
+            let _ = (std::fs::remove_dir_all(&p.hdir), std::fs::remove_dir_all(&p.gdir));
+        });
+    }
     /// A dev server that answers with the Host it was asked for (Vite, Rails and Django refuse a Host they do not know).
     async fn host_echo() -> u16 {
         let web = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap(); let port = web.local_addr().unwrap().port();

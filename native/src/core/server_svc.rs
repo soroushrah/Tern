@@ -125,6 +125,7 @@ fn uninstall() -> Result<(), String> {
 /// start it again); without one it starts the new program first (the serving lock is let go as this one ends).
 pub fn restart_self() -> ! {
     crate::core::server::log("restarting into the new version");
+    if let Some(f) = crate::core::server::BEFORE_RESTART.lock().unwrap().as_ref() { f(); }
     let _ = std::fs::remove_file(crate::core::server::dir().join("server.pid"));
     let managed = cfg!(target_os = "macos") || unit_path().exists();
     if !managed { if let Ok(exe) = exe() { let log = crate::core::server::dir().join("service.out"); let _ = Command::new("sh").args(["-c", &format!("sleep 1; exec setsid \"$0\" run >> \"$1\" 2>&1 < /dev/null &"), &exe.to_string_lossy(), &log.to_string_lossy()]).spawn(); } }

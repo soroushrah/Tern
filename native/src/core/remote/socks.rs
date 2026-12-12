@@ -120,7 +120,9 @@ async fn serve_http(mut s: tokio::net::TcpStream, link: super::client::Link) -> 
         s.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n").await?;
         let end = head.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
         let mut inner = head[end..].to_vec();
-        while !inner.windows(4).any(|w| w == b"\r\n\r\n") && inner.len() < 64 * 1024 {
+        // the browser speaks first: an HTTP request starts with a capital letter (GET, POST…); TLS (https) does not
+        if inner.is_empty() { let n = s.read(&mut buf).await?; inner.extend_from_slice(&buf[..n]); }
+        while inner.first().is_some_and(|b| b.is_ascii_uppercase()) && !inner.windows(4).any(|w| w == b"\r\n\r\n") && inner.len() < 64 * 1024 {
             let n = s.read(&mut buf).await?; if n == 0 { break }
             inner.extend_from_slice(&buf[..n]);
         }

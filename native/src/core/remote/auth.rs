@@ -111,7 +111,7 @@ impl HostCfg {
     pub fn edit_in(dir: &Path, f: impl FnOnce(&mut HostCfg)) -> HostCfg {
         use std::os::unix::io::AsRawFd;
         let _ = std::fs::create_dir_all(dir);
-        let lock = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(dir.join("host.lock")).ok();
+        let lock = { use std::os::unix::fs::OpenOptionsExt; std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).mode(0o600).open(dir.join("host.lock")).ok() };
         if let Some(l) = &lock { unsafe { libc::flock(l.as_raw_fd(), libc::LOCK_EX); } }
         let mut c = HostCfg::load_in(dir); f(&mut c); c.save_in(dir);
         if let Some(l) = &lock { unsafe { libc::flock(l.as_raw_fd(), libc::LOCK_UN); } }

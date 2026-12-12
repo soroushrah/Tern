@@ -68,7 +68,7 @@ fn lock_file() -> PathBuf { dir().join("server.lock") }
 /// file left by a server that was killed, then given to another program after a reboot, never counts).
 pub fn running_pid() -> Option<u32> {
     use std::os::unix::io::AsRawFd;
-    let f = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(lock_file()).ok()?;
+    let f = { use std::os::unix::fs::OpenOptionsExt; std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).mode(0o600).open(lock_file()).ok()? };
     let held = unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0;
     if !held { unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_UN); } return None }
     std::fs::read_to_string(pid_file()).ok().and_then(|t| t.trim().parse().ok()).filter(|p| alive(*p))
@@ -76,7 +76,7 @@ pub fn running_pid() -> Option<u32> {
 /// Take the serving lock for this process (kept until it exits); false when another server holds it.
 fn take_lock() -> bool {
     use std::os::unix::io::AsRawFd;
-    let Ok(f) = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(lock_file()) else { return false };
+    let Ok(f) = ({ use std::os::unix::fs::OpenOptionsExt; std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).mode(0o600).open(lock_file()) }) else { return false };
     if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 { return false }
     std::mem::forget(f); // held for as long as this process runs
     true
@@ -136,6 +136,7 @@ const HELP: &str = "Tern Server: your projects, terminals and Claude Code on thi
 /// Serve until stopped.
 fn run() -> Result<(), String> {
     std::fs::create_dir_all(dir()).map_err(|e| e.to_string())?;
+    { use std::os::unix::fs::PermissionsExt; let _ = std::fs::set_permissions(dir(), std::fs::Permissions::from_mode(0o700)); }
     if !take_lock() { return Err(format!("Tern Server runs already{}. tern-server status tells more.", running_pid().map(|p| format!(" (pid {p})")).unwrap_or_default())) }
     unsafe { libc::signal(libc::SIGTERM, on_stop as usize); libc::signal(libc::SIGINT, on_stop as usize); }
     if unsafe { libc::geteuid() } == 0 { log("warning: running as root — every paired device can do anything on this machine. Run it as a normal user (the projects' owner)."); }
@@ -156,6 +157,7 @@ fn run() -> Result<(), String> {
     })?;
     std::fs::create_dir_all(dir()).map_err(|e| e.to_string())?;
     std::fs::write(pid_file(), std::process::id().to_string()).map_err(|e| e.to_string())?;
+    { let h = host.clone(); *BEFORE_RESTART.lock().unwrap() = Some(Box::new(move || { h.disconnect_all(); std::thread::sleep(std::time::Duration::from_millis(300)); })); }
     let addrs: Vec<String> = crate::core::remote::bound_addrs().iter().map(|a| a.to_string()).collect();
     log(&format!("Tern Server {} serving as \"{name}\" · ID {} · UDP {} ({}) · n0 relays {}", crate::core::update::current(), crate::core::remote::my_id(), cfg.port, addrs.join(", "), if cfg.relays { "on" } else { "off" }));
     let health = crate::core::claude_health::check();
@@ -177,6 +179,8 @@ fn run() -> Result<(), String> {
         if STOP.load(std::sync::atomic::Ordering::SeqCst) { log("stopping"); host.disconnect_all(); std::thread::sleep(std::time::Duration::from_millis(300)); let _ = std::fs::remove_file(pid_file()); return Ok(()) }
     }
 }
+/// What the server does before it restarts into an update (tell the devices, as on a stop).
+pub static BEFORE_RESTART: std::sync::Mutex<Option<Box<dyn Fn() + Send>>> = std::sync::Mutex::new(None);
 static UPDATE_WANTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 fn short(id: &str) -> String { id.chars().take(10).collect() }
 pub fn health_words(h: &crate::core::claude_health::Health) -> String {
