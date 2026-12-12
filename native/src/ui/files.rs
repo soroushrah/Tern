@@ -65,7 +65,17 @@ impl Workspace {
     pub(crate) fn files_moved(&mut self, from: &str, to: &str, cx: &mut Context<Self>) {
         let pre = format!("{from}/");
         let tabs: Vec<String> = self.project().map(|p| p.tabs.iter().map(|t| t.path.clone()).filter(|t| t == from || t.starts_with(&pre)).collect()).unwrap_or_default();
-        for t in &tabs { if self.editors.is_dirty(t, cx) { let _ = self.editors.save(t, cx); } self.editors.close(t); }
+        // open editors (unsaved edits included) and views follow the file to its new name
+        let fix0 = |p: &str| if p == from { to.to_string() } else if let Some(r) = p.strip_prefix(&pre) { format!("{to}/{r}") } else { p.to_string() };
+        // each editor opens again under its new name (its saving, language server and colours follow the name); unsaved
+        // edits are carried over to it, never written to the old name
+        for t in &tabs {
+            let unsaved = self.editors.docs.get(t).map(|d| (d.state.read(cx).value().to_string(), d.saved.clone())).filter(|(now, saved)| now != saved).map(|x| x.0);
+            if let Some(text) = unsaved { self.editors.carry.insert(fix0(t), text); }
+            if self.editors.views.contains_key(t) { crate::ui::viewer::forget_picture(t, cx); }
+            if crate::core::remote::is_remote(t) { crate::core::remote::moved(t, &fix0(t)); }
+            self.editors.changed.remove(t); self.editors.close(t);
+        }
         let fix = |p: &str| if p == from { to.to_string() } else if let Some(r) = p.strip_prefix(&pre) { format!("{to}/{r}") } else { p.to_string() };
         if let Some(p) = self.project_mut() {
             for t in p.tabs.iter_mut() { t.path = fix(&t.path); }
@@ -118,6 +128,8 @@ impl Workspace {
             (false, false, "right") | (false, false, "left") => if let Some(r) = at.and_then(|i| rows.get(i)) { if r.is_dir && (r.open != (k == "right")) { self.toggle_dir(&r.path.clone()); } else if k == "left" && !r.is_dir { let pd = parent(&r.path); if rows.iter().any(|x| x.path == pd) { self.files.sel = vec![pd]; } } },
             (false, false, "enter") => if let [one] = self.files.sel.as_slice() { let p = one.clone(); self.files_start_rename(&p, window, cx); },
             (false, false, "escape") => { self.files.sel.clear(); }
+            // Quick Look, as in Finder
+            (false, false, "space") => if let Some(p) = self.files.sel.last().cloned().filter(|p| !self.is_dir(p)) { self.quick_look(&p, cx); },
             (true, false, "c") => self.files_copy(false, cx),
             (true, false, "x") => self.files_copy(true, cx),
             (true, false, "v") => { let d = self.files_dir_for(&self.files.sel.clone()); self.files_paste(&d, cx); }
@@ -221,7 +233,7 @@ impl Workspace {
         self.files_place(paths, dir.to_string(), true, cx);
     }
     /// Put things into a folder: names taken there are asked about first (replace / keep both / skip).
-    fn files_place(&mut self, srcs: Vec<String>, dir: String, mv: bool, cx: &mut Context<Self>) {
+    pub(crate) fn files_place(&mut self, srcs: Vec<String>, dir: String, mv: bool, cx: &mut Context<Self>) {
         let names: Vec<String> = srcs.iter().map(|s| xfer::base(s)).collect();
         // moving within the same folder means nothing; a copy of a file onto itself keeps both
         let taken = match xfer::taken(&dir, &names) { Ok(t) => t, Err(e) => { self.flash(&e, cx); return } };

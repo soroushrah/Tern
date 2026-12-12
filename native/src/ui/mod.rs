@@ -24,3 +24,4 @@ pub mod agents;
 pub mod agenttools;
 pub mod webpanel;
 pub mod fswatch;
+pub mod viewer;

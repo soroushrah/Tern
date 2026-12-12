@@ -49,9 +49,12 @@ impl Workspace {
     pub fn fs_apply(&mut self, root: &str, paths: &[String], git: bool, all: bool, cx: &mut Context<Self>) {
         if all { self.fs_resync(cx); return }
         if paths.is_empty() && !git { return }
+        // a tab whose file could not be shown is tried again once its file changed (it may be there now)
+        for p in paths { self.editors.failed.remove(p); }
         let dirs: Vec<String> = fswatch::dirs_of(paths).into_iter().filter(|d| self.tree.dirs.contains_key(d)).collect();
         for d in &dirs { self.tree.load(d); }
         if paths.iter().any(|p| self.editors.docs.contains_key(p)) { self.reload_clean(cx); }
+        for p in paths.iter().filter(|p| self.editors.views.contains_key(*p)).cloned().collect::<Vec<_>>() { self.view_changed(&p, cx); }
         let quiet = |p: &str| p.strip_prefix(root).unwrap_or(p).split('/').any(|seg| NOISY.contains(&seg));
         if git || !dirs.is_empty() || paths.iter().any(|p| !quiet(p)) { self.fs_git(cx); }
         cx.notify();
@@ -72,6 +75,8 @@ impl Workspace {
         for d in &dirs { self.tree.load(d); }
         if !self.tree.dirs.contains_key(&root) { self.tree.load(&root); }
         if self.tree.watched.as_deref() == Some(root.as_str()) { self.tree.seq = fswatch::changes(&root, u64::MAX).seq; }
+        for p in self.editors.views.keys().cloned().collect::<Vec<_>>() { self.view_changed(&p, cx); }
+        self.editors.failed.clear();
         self.refresh_git(); self.reload_clean(cx); cx.notify();
     }
     /// A project on another Mac: what changed there since the last look (its Tern watches the folder). A Tern too old
@@ -109,6 +114,18 @@ impl Workspace {
             let p = path.to_string();
             return Some(bar().bg(t.red.opacity(0.08)).child(div().flex_1().min_w(px(160.)).text_color(t.tx).child("This file was deleted on disk. Saving (⌘S) puts it back."))
                 .child(ghost(t).id("disk-close").relative().child(probe("disk-close")).child("Close Tab").on_click(cx.listener(move |w, _, _, cx| w.close_tab(&p, cx)))).into_any_element())
+        }
+        if self.editors.changed.contains(path) && remote::is_remote(path) {
+            let (p1, p2) = (path.to_string(), path.to_string());
+            return Some(bar().bg(t.amber.opacity(0.10)).child(div().flex_1().min_w(px(160.)).text_color(t.tx).font_weight(FontWeight::MEDIUM).child("This file changed on the other machine since you last saw it. Your save did not overwrite it."))
+                .child(ghost(t).id("disk-load").relative().child(probe("disk-load")).child("Load Their Version").on_click(cx.listener(move |w, _, _, cx| { w.remote.take_theirs.insert(p1.clone()); remote::read_async(&p1); cx.notify(); })))
+                .child(ghost(t).id("disk-keep").relative().child(probe("disk-keep")).child("Keep Mine").on_click(cx.listener(move |w, _, _, cx| { let text = w.editors.docs.get(&p2).map(|d| d.state.read(cx).value().to_string()); if let Some(text) = text { w.editors.sent.entry(p2.clone()).or_default().push(text.clone()); remote::write_over(&p2, &text); } w.editors.changed.remove(&p2); cx.notify(); })))
+                .child({ let p3 = path.to_string(); ghost(t).id("disk-discard").relative().child(probe("disk-discard")).child("Discard Mine").on_click(cx.listener(move |w, _, window, cx| {
+                    // the user's edits go; the editor shows the last text it had from the other machine (the tab can close)
+                    let saved = w.editors.docs.get(&p3).map(|d| d.saved.clone()).unwrap_or_default();
+                    w.editors.set_text(&p3, saved, window, cx); w.editors.changed.remove(&p3); w.editors.sent.remove(&p3);
+                    w.remote.take_theirs.insert(p3.clone()); remote::read_async(&p3); cx.notify(); })) })
+                .into_any_element())
         }
         if self.editors.changed.contains(path) {
             let (p1, p2) = (path.to_string(), path.to_string());

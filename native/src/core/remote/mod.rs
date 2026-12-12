@@ -32,6 +32,8 @@ pub fn dir() -> PathBuf {
     let n = super::instance::n();
     // another window has its own ID for connecting (the first window serves remote access)
     let name = if n > 1 { format!("remote-{n}") } else { "remote".to_string() };
+    // tests never use this Mac's own remote ID key
+    if cfg!(test) { return std::env::temp_dir().join("tern-test-remote").join(name) }
     super::store::state_path().parent().map(|p| p.join(&name)).unwrap_or_else(|| PathBuf::from(name))
 }
 
@@ -68,7 +70,9 @@ pub enum RemoteUi {
     Dir { path: String, entries: Vec<crate::core::fsx::Entry> },
     Git { root: String, status: Vec<(String, String)>, branch: Option<String> },
     File { path: String, text: Result<String, String> },
-    Saved { path: String, err: Option<String> },
+    /// a save's answer: `text` is what was sent. err None: written; "waiting": kept until the other machine is back;
+    /// "conflict": refused, the file changed there since this Tern saw it (nothing written); else why it failed.
+    Saved { path: String, err: Option<String>, text: String },
     State { id: String, state: LinkState },
     Host(HostEv),
     /// Review's diff for this key
@@ -110,7 +114,7 @@ pub struct Service { pub ep: iroh::Endpoint, host: Mutex<Option<Host>>, links: M
 
 /// Settings → Remote access: n0's servers (lookup and relay) are used for Macs outside this network. Off: Tern never
 /// contacts them, and only Macs on the same network can be reached (read when the network side starts).
-pub fn servers_on() -> bool { super::store::load_quiet().map(|s| s.settings.remote_servers).unwrap_or(true) }
+pub fn servers_on() -> bool { if cfg!(test) { return false } super::store::load_quiet().map(|s| s.settings.remote_servers).unwrap_or(true) } // tests: this Mac only, never n0's servers
 static SVC: Mutex<Option<Arc<Service>>> = Mutex::new(None);
 /// Tests: reach a Mac at this address instead of looking its ID up on the internet.
 pub static TEST_ADDRS: Mutex<Option<HashMap<String, iroh::EndpointAddr>>> = Mutex::new(None);
@@ -229,30 +233,115 @@ pub fn browse(path: &str) {
 }
 pub fn read_async(path: &str) {
     let p = path.to_string();
+    // the base moves only when an editor takes this text (ui: remote::seen), never for a read nobody used
     ask(path, |hp| Op::Read { path: hp.into() }, move |_, r| emit(RemoteUi::File { path: p, text: r.and_then(|v| v.as_str().map(str::to_string).ok_or_else(|| "not text".to_string())) }));
 }
-/// Saves made while the other Mac was away: kept (the newest text of each file) and written when it is back.
-static PENDING: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
+/// The text each open file of another machine had there when this Tern last showed or wrote it (a write is refused
+/// when the file there changed since: Claude or someone else worked on it meanwhile).
+static BASES: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
+/// An editor shows this text of the file now (opened, reloaded, or the other machine's version chosen).
+pub fn seen(path: &str, text: &str) { seen_hash(path, proto::text_hash(text)); }
+fn seen_hash(path: &str, h: String) { if let Some(m) = UNANSWERED.lock().unwrap().as_mut() { m.remove(path); } BASES.lock().unwrap().get_or_insert_with(HashMap::new).insert(path.to_string(), h); }
+/// A file was renamed or moved: its base and a waiting save follow it.
+pub fn moved(from: &str, to: &str) {
+    if let Some(m) = BASES.lock().unwrap().as_mut() { if let Some(b) = m.remove(from) { m.insert(to.to_string(), b); } }
+    if let Some(m) = PENDING.lock().unwrap().as_mut() { if let Some(w) = m.remove(from) { m.insert(to.to_string(), w); } }
+}
+/// The file's tab closed: its base is forgotten, unless a save of it is still on its way or waiting (it is checked
+/// against what the user saw when it was made).
+pub fn forget(path: &str) {
+    if INFLIGHT.lock().unwrap().as_ref().is_some_and(|m| m.contains_key(path)) || PENDING.lock().unwrap().as_ref().is_some_and(|m| m.contains_key(path)) { return }
+    if let Some(m) = BASES.lock().unwrap().as_mut() { m.remove(path); }
+}
+fn base_of(path: &str) -> Option<String> { BASES.lock().unwrap().as_ref().and_then(|m| m.get(path).cloned()) }
+/// Write over whatever is there now (the user chose "Keep Mine" after a conflict).
+pub fn write_over(path: &str, text: &str) { write_ex(path, text, true) }
+/// A save that is waiting for the other machine: its text, whether it overwrites, and the base it was made on.
+#[derive(Clone)]
+struct Waiting { text: String, force: bool, base: Option<String> }
+/// Saves made while the other machine was away: the newest of each file, written when it is back, checked against
+/// the version the user saw when it was made.
+static PENDING: Mutex<Option<HashMap<String, Waiting>>> = Mutex::new(None);
+/// One save per file on its way: a newer one waits here (only the newest) and goes when the answer is back, based on
+/// what the one before wrote. path → the waiting save.
+static INFLIGHT: Mutex<Option<HashMap<String, Option<(String, bool)>>>> = Mutex::new(None);
+/// Saves whose answer was lost (the link dropped): the hash of their text, so a refusal that names exactly that text
+/// is known as this Tern's own save, not someone else's change.
+static UNANSWERED: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
 pub fn pending_saves(id: &str) -> usize { let pre = join(id, ""); PENDING.lock().unwrap().as_ref().map(|m| m.keys().filter(|k| k.starts_with(&pre)).count()).unwrap_or(0) }
-pub fn write_async(path: &str, text: &str) {
-    let (p, t) = (path.to_string(), text.to_string());
-    let t2 = t.clone();
-    ask(path, move |hp| Op::Write { path: hp.into(), text: t }, move |id, r| {
+/// Files of another machine whose save is waiting for it to come back.
+pub fn pending_paths() -> Vec<String> { PENDING.lock().unwrap().as_ref().map(|m| m.keys().cloned().collect()).unwrap_or_default() }
+pub fn write_async(path: &str, text: &str) { write_ex(path, text, false) }
+fn write_ex(path: &str, text: &str, force: bool) {
+    // a newer save replaces a waiting one of the same file (never the other way round)
+    let waiting_base = PENDING.lock().unwrap().as_mut().and_then(|m| m.remove(path)).and_then(|w| w.base);
+    {
+        let mut g = INFLIGHT.lock().unwrap(); let m = g.get_or_insert_with(HashMap::new);
+        if let Some(q) = m.get_mut(path) { *q = Some((text.to_string(), force)); return }
+        m.insert(path.to_string(), None);
+    }
+    let base = if force { None } else { base_of(path).or(waiting_base) };
+    send_write(path.to_string(), text.to_string(), force, base);
+}
+/// The waiting save of a file, if any (its turn now); else the file has none on its way any more.
+fn next_write(p: &str) -> Option<(String, bool)> {
+    let mut g = INFLIGHT.lock().unwrap(); let m = g.get_or_insert_with(HashMap::new);
+    let q = m.get_mut(p).and_then(|q| q.take());
+    if q.is_none() { m.remove(p); }
+    q
+}
+/// An error that means the link went away (not the other machine saying no).
+/// Only this Tern's own words for a link that went away (client.rs): an error of the other machine's disk with similar
+/// words ("Operation timed out", "Socket is not connected") is said, never silently kept waiting.
+fn link_lost(e: &str) -> bool { e == "The connection to the other Mac was lost" || e.starts_with("The other Mac is not connected") || e == "not connected to the other Mac" || e == "closed" || e.starts_with("Waiting for the other Mac") || e.starts_with("Connecting to the other Mac") }
+fn send_write(p: String, t: String, force: bool, base: Option<String>) {
+    let path = p.clone(); let t2 = t.clone(); let b2 = base.clone();
+    ask(&path, move |hp| Op::Write { path: hp.into(), text: t, base }, move |id, r| {
         let away = link_state_of(id).is_none_or(|s| !s.online());
+        let go_on = |p: String| { if let Some((t, f)) = next_write(&p) { let b = if f { None } else { base_of(&p) }; send_write(p, t, f, b); } };
         match r {
-            Ok(_) => { if let Some(m) = PENDING.lock().unwrap().as_mut() { if m.get(&p) == Some(&t2) { m.remove(&p); } } emit(RemoteUi::Saved { path: p, err: None }) }
-            // not connected: kept, and written when it is back (no error each time)
-            Err(_) if away => { PENDING.lock().unwrap().get_or_insert_with(HashMap::new).insert(p.clone(), t2); emit(RemoteUi::Saved { path: p, err: None }); }
-            Err(e) => emit(RemoteUi::Saved { path: p, err: Some(e) }),
+            Ok(_) => {
+                if let Some(m) = UNANSWERED.lock().unwrap().as_mut() { m.remove(&p); }
+                seen(&p, &t2);
+                emit(RemoteUi::Saved { path: p.clone(), err: None, text: t2 });
+                go_on(p);
+            }
+            // refused because the file there is exactly a save of ours whose answer was lost: it was written; go on from it
+            Err(e) if e.starts_with("conflict ") && UNANSWERED.lock().unwrap().as_ref().and_then(|m| m.get(&p)).is_some_and(|h| e == format!("conflict {h}")) => {
+                let h = UNANSWERED.lock().unwrap().as_mut().and_then(|m| m.remove(&p)).unwrap_or_default();
+                seen_hash(&p, h.clone());
+                send_write(p, t2, force, Some(h));
+            }
+            // changed there since this Tern saw it: nothing is overwritten; the editor keeps the text and asks
+            Err(e) if e.starts_with("conflict") => {
+                if let Some(m) = UNANSWERED.lock().unwrap().as_mut() { m.remove(&p); }
+                let newest = INFLIGHT.lock().unwrap().as_mut().and_then(|m| m.remove(&p)).flatten().map(|x| x.0).unwrap_or(t2);
+                emit(RemoteUi::Saved { path: p, err: Some("conflict".into()), text: newest });
+            }
+            // the link went away: the newest text waits (with the base it was made on), written when it is back
+            Err(e) if away || link_lost(&e) => {
+                UNANSWERED.lock().unwrap().get_or_insert_with(HashMap::new).insert(p.clone(), proto::text_hash(&t2));
+                let newest = INFLIGHT.lock().unwrap().as_mut().and_then(|m| m.remove(&p)).flatten().unwrap_or((t2, force));
+                PENDING.lock().unwrap().get_or_insert_with(HashMap::new).insert(p.clone(), Waiting { text: newest.0.clone(), force: newest.1, base: b2 });
+                emit(RemoteUi::Saved { path: p, err: Some("waiting".into()), text: newest.0 });
+            }
+            // the other machine could not write it: said, and a newer save of the file still goes
+            Err(e) => { emit(RemoteUi::Saved { path: p.clone(), err: Some(e), text: t2 }); go_on(p); }
         }
     });
 }
 fn link_state_of(id: &str) -> Option<LinkState> { SVC.lock().unwrap().clone()?.links.lock().unwrap().get(id).map(|l| l.state()) }
-/// Back online: write what was saved meanwhile.
+/// Back online: write what was saved meanwhile (checked against what each file was when the save was made); a file
+/// with a newer save on its way already keeps that one.
 fn flush_pending(id: &str) {
     let pre = join(id, "");
-    let todo: Vec<(String, String)> = PENDING.lock().unwrap().as_ref().map(|m| m.iter().filter(|(k, _)| k.starts_with(&pre)).map(|(k, v)| (k.clone(), v.clone())).collect()).unwrap_or_default();
-    for (p, t) in todo { write_async(&p, &t); }
+    let todo: Vec<(String, Waiting)> = PENDING.lock().unwrap().as_mut().map(|m| { let keys: Vec<String> = m.keys().filter(|k| k.starts_with(&pre)).cloned().collect(); keys.into_iter().filter_map(|k| m.remove(&k).map(|w| (k, w))).collect() }).unwrap_or_default();
+    for (p, w) in todo {
+        let busy = { let mut g = INFLIGHT.lock().unwrap(); let m = g.get_or_insert_with(HashMap::new); if m.contains_key(&p) { true } else { m.insert(p.clone(), None); false } };
+        if busy { continue }
+        let base = if w.force { None } else { w.base.or(base_of(&p)) };
+        send_write(p, w.text, w.force, base);
+    }
 }
 /// Review's diff of a project on another Mac; it comes back as RemoteUi::Patch under `key`.
 pub fn patch_async(root: &str, a: Option<String>, b: Option<String>, key: String) {
@@ -532,6 +621,265 @@ mod link_tests {
     }
     fn asked(p: &Pair) -> usize { p.asks.lock().unwrap().iter().filter(|e| matches!(e, HostEv::Ask { .. })).count() }
 
+    /// 0.6.0: a newer Tern's request this one does not know is answered and the link stays up; both sides say what
+    /// they can do; a peer not let in yet gets a short time and small messages; a save never overwrites a file that
+    /// changed there since it was read.
+    #[test]
+    fn newer_requests_do_not_drop_the_link_and_saves_never_overwrite() {
+        super::rt().block_on(async {
+            use super::proto::{read_any, write_msg, Got, Msg, MAX_MSG, VERSION};
+            let p = pair("tolerant", "/usr/bin/false", Some(true)).await;
+            // a raw guest: says hello with caps, is let in, then sends a request from the future
+            let conn = p.gep.connect(local(&p.hep), super::ALPN).await.unwrap();
+            let (mut s, mut r) = conn.open_bi().await.unwrap();
+            let hello = Msg::Hello { name: "Future Mac".into(), version: VERSION, proof: None, caps: vec!["tolerant".into(), "teleport".into()], app: "9.9.9".into() };
+            write_msg(&mut s, &hello).await.unwrap();
+            let caps = loop { match read_any(&mut r, MAX_MSG).await.unwrap() {
+                Got::Msg(Msg::Challenge { .. }) => write_msg(&mut s, &hello).await.unwrap(),
+                Got::Msg(Msg::Welcome { caps, .. }) => break caps,
+                _ => {}
+            } };
+            assert!(caps.iter().any(|c| c == "tolerant") && caps.iter().any(|c| c == "write_base"), "{caps:?}");
+            let raw = |v: serde_json::Value| { let b = serde_json::to_vec(&v).unwrap(); let mut f = (b.len() as u32).to_be_bytes().to_vec(); f.extend(b); f };
+            use tokio::io::AsyncWriteExt;
+            s.write_all(&raw(serde_json::json!({"t": "Req", "id": 41, "op": {"op": "Teleport", "to": "mars"}}))).await.unwrap();
+            s.write_all(&raw(serde_json::json!({"t": "Hologram", "x": 1}))).await.unwrap();
+            let dir = p.hdir.join("w"); std::fs::create_dir_all(&dir).unwrap();
+            write_msg(&mut s, &Msg::Req { id: 42, op: Op::ListDir { path: dir.to_string_lossy().into() } }).await.unwrap();
+            let (mut unknown, mut listed) = (None, false);
+            while unknown.is_none() || !listed {
+                match tokio::time::timeout(Duration::from_secs(5), read_any(&mut r, MAX_MSG)).await.expect("the link stayed up").unwrap() {
+                    Got::Msg(Msg::Resp { id: 41, err, .. }) => unknown = err,
+                    Got::Msg(Msg::Resp { id: 42, ok, .. }) => listed = ok.is_some(),
+                    _ => {}
+                }
+            }
+            assert!(unknown.unwrap().contains("Teleport"), "answered with what it does not know");
+            // a peer not let in yet: a huge first message is refused, and silence ends after the time limit
+            let c2 = p.gep.connect(local(&p.hep), super::ALPN).await.unwrap();
+            let (mut s2, mut r2) = c2.open_bi().await.unwrap();
+            s2.write_all(&raw(serde_json::json!({"t": "Hello", "name": "x".repeat(100_000), "version": VERSION, "proof": null}))).await.unwrap();
+            assert!(tokio::time::timeout(Duration::from_secs(5), read_any(&mut r2, MAX_MSG)).await.expect("closed at once").is_err(), "a 100 KB hello is not read");
+            let c3 = p.gep.connect(local(&p.hep), super::ALPN).await.unwrap();
+            let (_s3, _r3) = c3.open_bi().await.unwrap();
+            assert!(tokio::time::timeout(Duration::from_secs(5), c3.closed()).await.is_ok(), "silence is not waited for");
+            // a save based on an old version is refused; based on what is there, it goes through
+            let f = p.hdir.join("w/app.txt"); std::fs::write(&f, "mine\n").unwrap();
+            let l = link(&p, None, Default::default());
+            until(&l, |s| s.online()).await;
+            assert!(l.has("write_base") && l.has("tolerant"), "the host said what it can do");
+            let old = super::proto::text_hash("mine\n");
+            std::fs::write(&f, "changed by Claude overnight\n").unwrap();
+            let r = l.call(Op::Write { path: f.to_string_lossy().into(), text: "my offline save\n".into(), base: Some(old.clone()) }).await;
+            assert!(r.unwrap_err().starts_with("conflict"));
+            assert_eq!(std::fs::read_to_string(&f).unwrap(), "changed by Claude overnight\n", "nothing overwritten");
+            let now = super::proto::text_hash("changed by Claude overnight\n");
+            l.call(Op::Write { path: f.to_string_lossy().into(), text: "both\n".into(), base: Some(now) }).await.unwrap();
+            l.call(Op::Write { path: f.to_string_lossy().into(), text: "forced\n".into(), base: None }).await.unwrap();
+            assert_eq!(std::fs::read_to_string(&f).unwrap(), "forced\n");
+            l.close();
+        });
+    }
+
+    // ------------------------------------------------------------------ 0.6.0 review
+    /// A stand-in for a host newer than this Tern: it lets everyone in, and says things this Tern does not know
+    /// (`greeting`: before its Welcome; always: two requests to the guest after it). What the guest sends comes back.
+    async fn newer_host(dir: &std::path::Path, greeting: bool) -> (iroh::Endpoint, tokio::sync::mpsc::UnboundedReceiver<super::proto::Got>) {
+        use super::proto::{read_any, write_msg, Msg, MAX_MSG};
+        let ep = endpoint(dir).await; let ep2 = ep.clone();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move { while let Some(inc) = ep2.accept().await { let tx = tx.clone(); tokio::spawn(async move {
+            let raw = |v: serde_json::Value| { let b = serde_json::to_vec(&v).unwrap(); let mut f = (b.len() as u32).to_be_bytes().to_vec(); f.extend(b); f };
+            let Ok(conn) = inc.await else { return };
+            let Ok((mut s, mut r)) = conn.accept_bi().await else { return };
+            let _ = read_any(&mut r, MAX_MSG).await;
+            if greeting { let _ = s.write_all(&raw(serde_json::json!({"t": "Notice", "text": "This server restarts at 02:00"}))).await; }
+            let _ = write_msg(&mut s, &Msg::Welcome { home: "/".into(), name: "Newer".into(), version: "9.9.9".into(), caps: vec!["tolerant".into()] }).await;
+            let _ = s.write_all(&raw(serde_json::json!({"t": "Req", "id": 5, "op": {"op": "Hologram"}}))).await;
+            let _ = s.write_all(&raw(serde_json::json!({"t": "Req", "id": 6, "op": {"op": "Ping"}}))).await;
+            while let Ok(g) = read_any(&mut r, MAX_MSG).await { let _ = tx.send(g); }
+        }); } });
+        (ep, rx)
+    }
+
+    /// Review finding (the guest's half of "a newer Tern must not drop the link"): after the Welcome an unknown message
+    /// is skipped, but while connecting `client::once` still reads with `read_msg`, so one message it does not know
+    /// before the Welcome (a notice, a pairing step, a health report of a later server) ends the connection, and the
+    /// link tries again for ever. 0.6.0 is the release that must already be tolerant when such a server appears.
+    #[test]
+    fn a_newer_hosts_words_before_the_welcome_are_skipped() {
+        super::rt().block_on(async {
+            let (hdir, gdir) = (tmp("greet-h"), tmp("greet-g"));
+            let (hep, _rx) = newer_host(&hdir, true).await;
+            let l = Link::open(endpoint(&gdir).await, local(&hep), "Laptop".into(), None, |_, _| {});
+            let t = std::time::Instant::now();
+            while !l.state().online() { assert!(t.elapsed() < Duration::from_secs(5), "never online: {:?}", l.state()); tokio::time::sleep(Duration::from_millis(50)).await; }
+            l.close();
+        });
+    }
+
+    /// Review finding: "requests get Resp{err}" holds on the host only. A request from the host to the guest (none
+    /// exists today; a server that asks its clients something is the plan) gets no answer from this Tern, known or
+    /// not: the newer side would wait for its time limit on every one. An answer "does not know" costs one line now.
+    #[test]
+    fn a_request_from_the_host_gets_an_answer() {
+        super::rt().block_on(async {
+            use super::proto::{Got, Msg};
+            let (hdir, gdir) = (tmp("hreq-h"), tmp("hreq-g"));
+            let (hep, mut rx) = newer_host(&hdir, false).await;
+            let l = Link::open(endpoint(&gdir).await, local(&hep), "Laptop".into(), None, |_, _| {});
+            until(&l, |s| s.online()).await;
+            let mut answered = vec![];
+            while answered.len() < 2 {
+                match tokio::time::timeout(Duration::from_secs(3), rx.recv()).await {
+                    Ok(Some(Got::Msg(Msg::Resp { id, err: Some(_), .. }))) => answered.push(id),
+                    Ok(Some(_)) => {}
+                    _ => break,
+                }
+            }
+            assert!(l.state().online(), "the link stayed up");
+            l.close();
+            answered.sort();
+            assert_eq!(answered, vec![5, 6], "both requests of the host were answered (with an error: this Tern does not serve them)");
+        });
+    }
+
+    /// A save's base against real files: Windows line ends, a file that is not text any more, a file that is gone.
+    #[test]
+    fn a_saves_base_is_the_file_as_it_is_there() {
+        super::rt().block_on(async {
+            use super::proto::text_hash;
+            let p = pair("bases", "/usr/bin/false", Some(true)).await;
+            let l = link(&p, None, Default::default());
+            until(&l, |s| s.online()).await;
+            let at = |n: &str| p.hdir.join(n).to_string_lossy().to_string();
+            // CRLF and non-ASCII text: what Read gave is what the host compares with (nothing is normalised on the way)
+            std::fs::write(at("win.txt"), "one\r\ntwo é\r\n").unwrap();
+            let read = l.call(Op::Read { path: at("win.txt") }).await.unwrap();
+            assert_eq!(read, "one\r\ntwo é\r\n");
+            l.call(Op::Write { path: at("win.txt"), text: "one\r\ntwo é\r\nthree\r\n".into(), base: Some(text_hash(read.as_str().unwrap())) }).await.unwrap();
+            // the same text saved again after it got there (an answer that was lost, a second ⌘S): not a conflict
+            l.call(Op::Write { path: at("win.txt"), text: "one\r\ntwo é\r\nthree\r\n".into(), base: Some(text_hash(read.as_str().unwrap())) }).await.unwrap();
+            // only the line ends changed there (git, an editor setting): that is a change
+            std::fs::write(at("win.txt"), "one\ntwo é\nthree\n").unwrap();
+            assert!(l.call(Op::Write { path: at("win.txt"), text: "mine".into(), base: Some(text_hash("one\r\ntwo é\r\nthree\r\n")) }).await.unwrap_err().starts_with("conflict"));
+            // a file of 4 MB (the editor opens up to 5 MB)
+            let big = "0123456789abcdef\n".repeat(4 * 1024 * 1024 / 17);
+            std::fs::write(at("big.txt"), &big).unwrap();
+            let read = l.call(Op::Read { path: at("big.txt") }).await.unwrap();
+            l.call(Op::Write { path: at("big.txt"), text: format!("{big}more\n"), base: Some(text_hash(read.as_str().unwrap())) }).await.unwrap();
+            assert!(l.call(Op::Write { path: at("big.txt"), text: "small".into(), base: Some(text_hash(&big)) }).await.unwrap_err().starts_with("conflict"));
+            assert_eq!(std::fs::metadata(at("big.txt")).unwrap().len() as usize, big.len() + 5);
+            // a new file (nothing there, nothing seen): written
+            l.call(Op::Write { path: at("sub/new.txt"), text: "new".into(), base: None }).await.unwrap();
+            assert_eq!(std::fs::read_to_string(at("sub/new.txt")).unwrap(), "new");
+            l.close();
+        });
+    }
+
+    /// Review finding: the base is only checked when the file there can be read as text. A file that was deleted or
+    /// renamed there (Claude moved app.txt to main.txt overnight), or replaced by something that is not UTF-8, is
+    /// "changed since you last saw it" too, but the save goes through: the old file comes back next to the renamed
+    /// one, or the new content is overwritten, with no question. (A local file shows "This file was deleted on disk"
+    /// before the save; a file of another machine has no such bar.)
+    #[test]
+    fn a_file_deleted_or_made_binary_there_is_a_change_too() {
+        super::rt().block_on(async {
+            use super::proto::text_hash;
+            let p = pair("gone", "/usr/bin/false", Some(true)).await;
+            let l = link(&p, None, Default::default());
+            until(&l, |s| s.online()).await;
+            let at = |n: &str| p.hdir.join(n).to_string_lossy().to_string();
+            std::fs::write(at("app.txt"), "v1\n").unwrap(); std::fs::write(at("data.txt"), "v1\n").unwrap();
+            let base = Some(text_hash("v1\n"));
+            std::fs::rename(at("app.txt"), at("main.txt")).unwrap();
+            std::fs::write(at("data.txt"), [0xff, 0xfe, 0x00, 0x01]).unwrap();
+            let gone = l.call(Op::Write { path: at("app.txt"), text: "mine\n".into(), base: base.clone() }).await;
+            let bin = l.call(Op::Write { path: at("data.txt"), text: "mine\n".into(), base }).await;
+            l.close();
+            assert!(bin.is_err_and(|e| e.starts_with("conflict")) && std::fs::read(at("data.txt")).unwrap() == [0xff, 0xfe, 0x00, 0x01], "the file that is not text any more was overwritten");
+            assert!(gone.is_err_and(|e| e.starts_with("conflict")) && !std::path::Path::new(&at("app.txt")).exists(), "the renamed file came back");
+        });
+    }
+
+    // Two Tern versions against each other for real: two processes, one from each version's tree (the same two tests
+    // exist for 0.5.13 in plans/review-0.6.0.md). One serves, the other connects:
+    //   TERN_COMPAT_DIR=/tmp/c cargo test compat_host  -- --ignored --nocapture     (tree of version A; it serves until /tmp/c/stop exists)
+    //   TERN_COMPAT_DIR=/tmp/c cargo test compat_guest -- --ignored --nocapture     (tree of version B)
+    fn compat_dir() -> std::path::PathBuf { std::env::var("TERN_COMPAT_DIR").expect("set TERN_COMPAT_DIR to a folder both sides use").into() }
+    #[test]
+    #[ignore = "half of a two-process test between two Tern versions (see the comment above)"]
+    fn compat_host() {
+        super::rt().block_on(async {
+            let dir = compat_dir(); std::fs::create_dir_all(&dir).unwrap();
+            let bin = super::testkit::fake_claude("compat");
+            let p = pair("compat", &bin.to_string_lossy(), Some(true)).await;
+            p.host.update(|c| c.set_password(Some("open sesame")));
+            std::fs::write(p.hdir.join("hello.txt"), "hi from the host").unwrap();
+            let port = p.hep.bound_sockets().into_iter().find(|a| a.is_ipv4()).unwrap().port();
+            std::fs::write(dir.join("host.addr"), format!("{}\n{}\n{}", p.hep.id(), port, p.hdir.display())).unwrap();
+            for _ in 0..1800 { if dir.join("stop").exists() { break } tokio::time::sleep(Duration::from_millis(100)).await; }
+            println!("COMPAT HOST saw: {:?}", p.asks.lock().unwrap());
+        });
+    }
+    #[test]
+    #[ignore = "half of a two-process test between two Tern versions (see the comment above)"]
+    fn compat_guest() {
+        super::rt().block_on(async {
+            let dir = compat_dir();
+            let a = std::fs::read_to_string(dir.join("host.addr")).expect("compat_host is serving"); let mut a = a.lines();
+            let (id, port, hdir) = (a.next().unwrap().parse::<iroh::EndpointId>().unwrap(), a.next().unwrap().parse::<u16>().unwrap(), a.next().unwrap().to_string());
+            let addr = iroh::EndpointAddr::from_parts(id, [iroh::TransportAddr::Ip(std::net::SocketAddr::from(([127, 0, 0, 1], port)))]);
+            // a Mac the host's user allows when asked (it has no password)
+            let evs: Arc<Mutex<Vec<(String, SessEv)>>> = Default::default();
+            let l = link_to(&tmp("compat-g1"), addr.clone(), None, evs.clone()).await;
+            let st = until(&l, |s| s.online()).await;
+            println!("COMPAT online: {st:?}; the host says it can: write_base={} tolerant={}", l.has("write_base"), l.has("tolerant"));
+            assert_eq!(l.call(Op::Ping).await.unwrap(), "pong");
+            assert_eq!(l.call(Op::Read { path: format!("{hdir}/hello.txt") }).await.unwrap(), "hi from the host");
+            assert!(l.call(Op::ListDir { path: hdir.clone() }).await.unwrap().as_array().unwrap().iter().any(|e| e[0] == "hello.txt"));
+            l.call(Op::Write { path: format!("{hdir}/new.txt"), text: "from the guest\r\n".into(), base: None }).await.unwrap();
+            assert_eq!(std::fs::read_to_string(format!("{hdir}/new.txt")).unwrap(), "from the guest\r\n");
+            // a save with a base: right → written by both; stale → refused by a host that knows bases, written by an older one
+            l.call(Op::Write { path: format!("{hdir}/new.txt"), text: "second\n".into(), base: Some(super::proto::text_hash("from the guest\r\n")) }).await.unwrap();
+            let stale = l.call(Op::Write { path: format!("{hdir}/new.txt"), text: "third\n".into(), base: Some(super::proto::text_hash("something else")) }).await;
+            if l.has("write_base") { assert!(stale.unwrap_err().starts_with("conflict")); assert_eq!(std::fs::read_to_string(format!("{hdir}/new.txt")).unwrap(), "second\n"); }
+            else { stale.unwrap(); assert_eq!(std::fs::read_to_string(format!("{hdir}/new.txt")).unwrap(), "third\n"); }
+            // a helper, a terminal, a Claude session
+            let sh = l.call(Op::Call { f: "shell".into(), args: serde_json::json!({"cwd": hdir, "cmd": "echo helper-ok"}) }).await.unwrap();
+            assert!(sh.to_string().contains("helper-ok"), "{sh}");
+            assert!(l.call(Op::Call { f: "no_such_helper".into(), args: serde_json::json!({}) }).await.is_err() && l.state().online(), "an unknown helper is an error, not a dropped link");
+            l.open_pty("ct1", hdir.clone(), Some("echo TERM-OK".into()), 10, 40, None).await.unwrap();
+            l.start("cs1", vec![], hdir.clone(), String::new()).await.unwrap();
+            l.send("cs1", r#"{"type":"user","n":1}"#.into()).await.unwrap();
+            let t = std::time::Instant::now();
+            loop {
+                let (mut term, mut claude) = (String::new(), false);
+                for (sid, e) in evs.lock().unwrap().iter() { match e {
+                    SessEv::Bytes(b) if sid == "ct1" => { use base64::Engine; term.push_str(&String::from_utf8_lossy(&base64::engine::general_purpose::STANDARD.decode(b).unwrap_or_default())); }
+                    SessEv::Line(x) if sid == "cs1" && x.contains(r#""n":1"#) => claude = true,
+                    _ => {}
+                } }
+                if term.contains("TERM-OK") && claude { break }
+                assert!(t.elapsed() < Duration::from_secs(15), "terminal: {term:?}, Claude answered: {claude}, events: {:?}", evs.lock().unwrap());
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            l.stop("cs1").await;
+            l.close();
+            // a new Mac that knows the password, and one that does not
+            let l2 = link_to(&tmp("compat-g2"), addr.clone(), Some("open sesame"), Default::default()).await;
+            until(&l2, |s| s.online()).await;
+            assert_eq!(l2.call(Op::Ping).await.unwrap(), "pong"); l2.close();
+            let l3 = link_to(&tmp("compat-g3"), addr, Some("wrong"), Default::default()).await;
+            let st = until(&l3, |s| matches!(s, LinkState::Denied(_))).await;
+            assert!(matches!(&st, LinkState::Denied(w) if w.contains("Wrong password")), "{st:?}");
+            println!("COMPAT GUEST OK");
+        });
+    }
+    async fn link_to(dir: &std::path::Path, addr: iroh::EndpointAddr, pw: Option<&str>, evs: Arc<Mutex<Vec<(String, SessEv)>>>) -> Link {
+        Link::open(endpoint(dir).await, addr, "Guest".into(), pw.map(str::to_string), move |s, e| evs.lock().unwrap().push((s, e)))
+    }
+
     /// Same network, no server: the Mac is found by asking the network for its ID, and the connection says it is
     /// direct on this network. Manual (it uses the real network port): cargo test found_on_this_network -- --ignored
     #[test]
@@ -642,7 +990,7 @@ mod link_tests {
             let v = l.call(Op::ListDir { path: p.hdir.to_string_lossy().into() }).await.unwrap();
             assert!(v.as_array().unwrap().iter().any(|e| e[0] == "hello.txt"), "files of the other Mac: {v}");
             assert_eq!(l.call(Op::Read { path: p.hdir.join("hello.txt").to_string_lossy().into() }).await.unwrap(), "hi there");
-            l.call(Op::Write { path: p.hdir.join("new.txt").to_string_lossy().into(), text: "written from the laptop".into() }).await.unwrap();
+            l.call(Op::Write { path: p.hdir.join("new.txt").to_string_lossy().into(), text: "written from the laptop".into(), base: None }).await.unwrap();
             assert_eq!(std::fs::read_to_string(p.hdir.join("new.txt")).unwrap(), "written from the laptop");
             assert_eq!(p.host.guests().len(), 1);
             l.close();
@@ -1078,5 +1426,233 @@ mod ask_tests {
         assert_eq!(r, Ok(format!("tern_help for {cwd} (run)")), "the window's answer came back to the other Mac");
         session_stop("s-ask");
         let _ = std::fs::remove_dir_all(&home.dir); let _ = std::fs::remove_file(&bin);
+    }
+}
+
+/// 0.6.0 review: the whole way of a save to another machine (remote::read_async, write_async, the saves kept while
+/// away, write_over), against a real host. The window's side of the question is tested in uitests.rs.
+#[cfg(test)]
+mod base_tests {
+    use super::*;
+    fn wait(what: &str, f: impl Fn() -> bool) { let t = std::time::Instant::now(); while !f() { assert!(t.elapsed().as_secs() < 10, "never happened: {what}"); std::thread::sleep(std::time::Duration::from_millis(20)); } }
+    /// A file on a home Mac that this Tern has open (read once, so its base is known).
+    fn opened(name: &str, text: &str) -> (testkit::Home, std::path::PathBuf, String) {
+        let home = testkit::home(name, "/usr/bin/false");
+        let d = home.dir.join("proj"); std::fs::create_dir_all(&d).unwrap();
+        let f = d.join("app.txt"); std::fs::write(&f, text).unwrap();
+        let path = join(&home.id, &f.to_string_lossy());
+        // the editor opened it with this text (ui/remote.rs: remote::seen when an editor takes a read)
+        seen(&path, text);
+        (home, f, path)
+    }
+    fn conflicts(evs: &[RemoteUi], path: &str) -> usize { evs.iter().filter(|e| matches!(e, RemoteUi::Saved { path: p, err: Some(e), .. } if p == path && e == "conflict")).count() }
+
+    /// The sequence of the plan (review 2.3), end to end: the file is open, the lid closes, ⌘S while away (the save
+    /// waits), Claude changes the file on the other machine, the lid opens. The waiting save must not replace Claude's
+    /// version; "Keep Mine" then does, and "Load Their Version" makes theirs the new base.
+    #[test]
+    fn a_save_made_while_away_does_not_replace_what_changed_there() {
+        let _g = testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (home, f, path) = opened("offsave", "v1\n");
+        disconnect(&home.id);
+        write_async(&path, "mine, written on the train\n");
+        assert_eq!(pending_saves(&home.id), 1, "the save waits for the other machine");
+        std::fs::write(&f, "Claude's, written overnight\n").unwrap();
+        reconnect(&home.id);
+        wait("the waiting save was sent and refused", || pending_saves(&home.id) == 0);
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "Claude's, written overnight\n", "nothing was overwritten");
+        assert_eq!(base_of(&path), Some(proto::text_hash("v1\n")), "and the save does not count as made");
+        // a second ⌘S of the same text while the question is open is refused again (not written by wearing it down)
+        write_async(&path, "mine, written on the train\n");
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "Claude's, written overnight\n");
+        // Load Their Version: the editor takes their text (seen), from then on saves are based on theirs
+        seen(&path, "Claude's, written overnight\n");
+        write_async(&path, "theirs plus mine\n");
+        wait("a save based on their version goes through", || std::fs::read_to_string(&f).unwrap() == "theirs plus mine\n");
+        // Keep Mine writes over whatever is there
+        std::fs::write(&f, "changed again\n").unwrap();
+        write_over(&path, "mine, kept\n");
+        wait("Keep Mine wrote", || std::fs::read_to_string(&f).unwrap() == "mine, kept\n");
+        let mine = proto::text_hash("mine, kept\n");
+        wait("and what was written is the new base", || base_of(&path).as_deref() == Some(mine.as_str()));
+        let _ = take_ui(); drop_link(&home.id); let _ = std::fs::remove_dir_all(&home.dir);
+    }
+
+    /// Review finding 1 (the one users will meet): two saves of one file close together. Auto-save is on by default
+    /// and saves 0.9 s after every keystroke, so while someone types, a save is sent before the answer to the one
+    /// before is back whenever the round trip is longer than the pause between two keys (any relay; a busy host).
+    /// Both carry the base from before the first: the host writes one and refuses the other as "changed on the other
+    /// machine", and the editor asks which version to keep, though nobody else touched the file. (The two are also
+    /// sent by two tasks and handled by two tasks on the host, so which one wins is not even fixed.)
+    /// Fix: one save per file in flight (the newest text waits for the answer), and its base is what the save before
+    /// it wrote.
+    #[test]
+    fn two_saves_close_together_are_not_a_conflict() {
+        let _g = testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (home, f, path) = opened("twosaves", "v1\n");
+        let _ = take_ui();
+        let mut evs = vec![];
+        for round in 0..5 {
+            let (a, b) = (format!("typed {round}a\n"), format!("typed {round}ab\n"));
+            write_async(&path, &a); write_async(&path, &b);
+            let t = std::time::Instant::now();
+            while t.elapsed().as_millis() < 600 { evs.extend(take_ui()); std::thread::sleep(std::time::Duration::from_millis(20)); }
+            let (now, n) = (std::fs::read_to_string(&f).unwrap(), conflicts(&evs, &path));
+            assert!(n == 0 && now == b, "round {round}: {n} conflict question(s) for the user's own two saves; the file has {now:?}, the last save was {b:?}");
+        }
+        drop_link(&home.id); let _ = std::fs::remove_dir_all(&home.dir);
+    }
+
+    /// Review finding 3: the base moves whenever the file is read, also when the editor does not take what was read.
+    /// Open files are read again in the background (every change the other machine reports, coming back to Tern); the
+    /// window asks only for files without unsaved edits, but the answer comes later: type one key in between and the
+    /// editor keeps your text (rightly), while `read_async` has already recorded the other machine's new version as
+    /// "seen". The next save then goes through and replaces a change the user never saw. Here: the read below is that
+    /// background read, and the editor's text is "mine".
+    /// Fix: record the base where the text is taken (open, reload_text that replaced, Load Their Version), not in
+    /// read_async.
+    #[test]
+    fn a_background_read_the_editor_did_not_take_is_not_seen() {
+        let _g = testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (home, f, path) = opened("bgread", "v1\n");
+        let _ = take_ui();
+        std::fs::write(&f, "Claude's change\n").unwrap();
+        // the background read; its answer reaches the window, whose editor has unsaved edits by now and keeps them
+        read_async(&path);
+        let t = std::time::Instant::now();
+        let mut read = false;
+        while !read && t.elapsed().as_secs() < 5 { read = take_ui().iter().any(|e| matches!(e, RemoteUi::File { path: p, text: Ok(_) } if *p == path)); std::thread::sleep(std::time::Duration::from_millis(20)); }
+        assert!(read, "the background read came back");
+        write_async(&path, "mine, typed meanwhile\n");
+        let t = std::time::Instant::now();
+        let mut evs = vec![];
+        while t.elapsed().as_millis() < 800 { evs.extend(take_ui()); std::thread::sleep(std::time::Duration::from_millis(20)); }
+        let now = std::fs::read_to_string(&f).unwrap();
+        drop_link(&home.id); let _ = std::fs::remove_dir_all(&home.dir);
+        assert!(now == "Claude's change\n" && conflicts(&evs, &path) == 1, "the save replaced a version the user never saw: the file has {now:?}");
+    }
+
+    // ------------------------------------------------------------------ recheck of 0.6.0 (plans/review-0.6.0-recheck.md)
+    /// Recheck N1: the link was away for a while and the user kept typing. An older save waits (PENDING); a newer one
+    /// is on its way (it waits up to 20 s for the link). The link comes back: `flush_pending` hands the older text to
+    /// `write_ex`, which queues it BEHIND the newer one as "the newest". The other machine gets the newer text and then
+    /// the older one over it; the editor is left unsaved with nothing on its way.
+    /// Fix: `flush_pending` skips (and drops) a waiting save whose file has a save on its way, or `write_ex` removes
+    /// the file's PENDING entry whenever a new save starts.
+    #[test]
+    fn a_waiting_save_never_goes_after_a_newer_one() {
+        let _g = testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (home, f, path) = opened("order", "v1\n");
+        let _ = take_ui();
+        // as it is after a save made while away gave up waiting (write_ex's "away" branch)
+        PENDING.lock().unwrap().get_or_insert_with(HashMap::new).insert(path.clone(), Waiting { text: "typed first\n".into(), force: false, base: base_of(&path) });
+        // the next save (auto-save, 0.9 s after the next key) starts, and the link's "back online" flush runs
+        write_async(&path, "typed first and more\n");
+        flush_pending(&home.id);
+        let t = std::time::Instant::now();
+        let mut saved = vec![];
+        while t.elapsed().as_millis() < 1500 { for e in take_ui() { if let RemoteUi::Saved { err: None, text, .. } = e { saved.push(text); } } std::thread::sleep(std::time::Duration::from_millis(20)); }
+        let now = std::fs::read_to_string(&f).unwrap();
+        drop_link(&home.id); let _ = std::fs::remove_dir_all(&home.dir);
+        if let Some(m) = PENDING.lock().unwrap().as_mut() { m.remove(&path); }
+        assert_eq!(now, "typed first and more\n", "the other machine has an older text than the editor; written in this order: {saved:?}");
+    }
+
+    /// Recheck N2: a save waits for the other machine and its tab is closed (⌘W saves a changed file, then closes it;
+    /// closing forgets the file's base). Claude changes the file there; the link comes back. The waiting save now has
+    /// no base, so it is written over Claude's version with no question: the overwrite 0.6.0 exists to prevent.
+    /// Fix: keep the base with the waiting save (PENDING: text, force, base), or do not forget a base while a save of
+    /// that file waits or is on its way.
+    #[test]
+    fn a_waiting_save_whose_tab_was_closed_is_still_checked() {
+        let _g = testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (home, f, path) = opened("closedtab", "v1\n");
+        let _ = take_ui();
+        disconnect(&home.id);
+        // Workspace::close_tab: editors.save (the save waits), then editors.close → remote::forget
+        write_async(&path, "mine, then I closed the tab\n");
+        assert_eq!(pending_saves(&home.id), 1, "the save waits");
+        forget(&path);
+        std::fs::write(&f, "Claude's, written overnight\n").unwrap();
+        reconnect(&home.id);
+        wait("the waiting save was sent", || pending_saves(&home.id) == 0);
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let (now, evs) = (std::fs::read_to_string(&f).unwrap(), take_ui());
+        drop_link(&home.id); let _ = std::fs::remove_dir_all(&home.dir);
+        assert!(now == "Claude's, written overnight\n" && conflicts(&evs, &path) == 1, "the waiting save of a closed tab replaced what changed there with no question: the file has {now:?}");
+    }
+
+    /// Recheck (fine): a save answered after its tab closed puts the base back, and the next save from anywhere is
+    /// checked against it; a save of a file this Tern never read (New File, a first save) is written without a check;
+    /// one save per file is on its way and INFLIGHT is empty again afterwards, also after a refusal.
+    #[test]
+    fn saves_of_new_files_go_through_and_nothing_stays_on_its_way() {
+        let _g = testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (home, f, path) = opened("newfile", "v1\n");
+        let _ = take_ui();
+        let inflight = |p: &str| INFLIGHT.lock().unwrap().as_ref().is_some_and(|m| m.contains_key(p));
+        // a brand-new file (never read here: no base): written, with its folders
+        let fresh = join(&home.id, &home.dir.join("proj/new/dir/fresh.txt").to_string_lossy());
+        write_async(&fresh, "");
+        wait("the new file is there", || home.dir.join("proj/new/dir/fresh.txt").exists());
+        wait("its save is done", || !inflight(&fresh));
+        // its first real save is based on what the first one wrote
+        write_async(&fresh, "first lines\n");
+        wait("the first save of a new file", || std::fs::read_to_string(home.dir.join("proj/new/dir/fresh.txt")).unwrap() == "first lines\n");
+        // three saves at once: the first goes, only the newest of the rest follows
+        write_async(&path, "a\n"); write_async(&path, "ab\n"); write_async(&path, "abc\n");
+        wait("the newest is written", || std::fs::read_to_string(&f).unwrap() == "abc\n");
+        wait("nothing is on its way", || !inflight(&path));
+        // a refusal (the file changed there) clears the way too, and Keep Mine while it is open goes through
+        std::fs::write(&f, "someone else\n").unwrap();
+        write_async(&path, "abcd\n");
+        let t = std::time::Instant::now(); let mut evs = vec![];
+        while conflicts(&evs, &path) == 0 && t.elapsed().as_secs() < 5 { evs.extend(take_ui()); std::thread::sleep(std::time::Duration::from_millis(20)); }
+        assert_eq!(conflicts(&evs, &path), 1); assert!(!inflight(&path), "a refused save is not on its way any more");
+        assert!(evs.iter().any(|e| matches!(e, RemoteUi::Saved { err: Some(e), text, .. } if e == "conflict" && text == "abcd\n")), "the refusal carries the text that was refused");
+        write_over(&path, "abcd\n");
+        wait("Keep Mine wrote", || std::fs::read_to_string(&f).unwrap() == "abcd\n");
+        wait("nothing is on its way", || !inflight(&path));
+        let n = take_ui().len(); let _ = n;
+        drop_link(&home.id); let _ = std::fs::remove_dir_all(&home.dir);
+    }
+
+    // ------------------------------------------------------------------ final check of 0.6.0 (plans/review-0.6.0-final.md)
+    /// Final check X4 (new in 43668b7): the hash kept for a save whose answer was lost (UNANSWERED) is taken out only
+    /// when a later save of the file is written, or when a refusal names exactly that hash. A refusal that names
+    /// another text leaves it there, and so does "Load Their Version". From then on a change made there by someone
+    /// else that happens to leave the file with the text of that old save (git checkout or a revert there, Claude
+    /// putting a line back) is taken for this Tern's own save: the next save is written over it with no question.
+    /// What is replaced has the text the user once typed, so the loss is small; the rule "never without a question"
+    /// is broken all the same.
+    /// Fix: forget the file's UNANSWERED entry when a refusal with another text arrives, and when an editor takes a
+    /// text (`seen`).
+    #[test]
+    fn a_change_there_is_not_taken_for_an_old_save_of_mine() {
+        let _g = testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (home, f, path) = opened("stalehash", "v1\n");
+        let _ = take_ui();
+        // away: my save waits (it never reached the other machine)
+        disconnect(&home.id);
+        write_async(&path, "mine\n");
+        assert_eq!(pending_saves(&home.id), 1, "the save waits");
+        // Claude changes the file there; back online my save is refused, and I take their version
+        std::fs::write(&f, "Claude's\n").unwrap();
+        reconnect(&home.id);
+        let t = std::time::Instant::now(); let mut evs = vec![];
+        while conflicts(&evs, &path) == 0 && t.elapsed().as_secs() < 10 { evs.extend(take_ui()); std::thread::sleep(std::time::Duration::from_millis(20)); }
+        assert_eq!(conflicts(&evs, &path), 1, "the waiting save is refused");
+        seen(&path, "Claude's\n"); // Load Their Version
+        // later, someone there leaves the file with the text my refused save had (a revert, git checkout); I am typing
+        std::fs::write(&f, "mine\n").unwrap();
+        write_async(&path, "Claude's, and a line of mine\n");
+        let t = std::time::Instant::now(); let mut evs = vec![];
+        while t.elapsed().as_secs() < 5 && conflicts(&evs, &path) == 0 && std::fs::read_to_string(&f).unwrap() == "mine\n" { evs.extend(take_ui()); std::thread::sleep(std::time::Duration::from_millis(20)); }
+        std::thread::sleep(std::time::Duration::from_millis(200)); evs.extend(take_ui());
+        let (now, asked) = (std::fs::read_to_string(&f).unwrap(), conflicts(&evs, &path));
+        drop_link(&home.id); let _ = take_ui(); let _ = std::fs::remove_dir_all(&home.dir);
+        if let Some(m) = UNANSWERED.lock().unwrap().as_mut() { m.remove(&path); }
+        assert!(asked == 1 && now == "mine\n", "the file changed there since I last saw it and my save went over it with no question: {asked} question(s), the file has {now:?}");
     }
 }

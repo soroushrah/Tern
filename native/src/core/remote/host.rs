@@ -2,7 +2,7 @@
 //! Claude sessions. A session keeps running when the guest goes away; its output is kept (numbered) and sent when the
 //! guest comes back.
 use super::auth::{self, HostCfg};
-use super::proto::{read_msg, write_msg, Msg, Op, SessEv, VERSION};
+use super::proto::{read_any, read_msg, read_msg_max, write_msg, Got, Msg, Op, SessEv, MAX_MSG, MAX_PRE, VERSION};
 use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
@@ -26,8 +26,64 @@ pub enum HostEv {
 
 /// How long a question waits for an answer.
 const ASK_WAIT: std::time::Duration = std::time::Duration::from_secs(if cfg!(test) { 2 } else { 120 });
-/// Output kept per session for a guest that is away (the oldest goes first).
+/// Output kept per session for a guest that is away (the oldest goes first): at most this many events and bytes.
 const LOG_MAX: usize = 50_000;
+const LOG_BYTES: usize = 64 * 1024 * 1024;
+/// A program's output with no one to replay it to for long (a language server): a small tail only.
+const LOG_BYTES_PROC: usize = 2 * 1024 * 1024;
+/// Ended sessions and terminals are forgotten after this long.
+const ENDED_KEEP: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
+/// A peer has this long to say who it is and prove its password (asking the user here is not counted).
+const HELLO_WAIT: std::time::Duration = std::time::Duration::from_secs(if cfg!(test) { 3 } else { 10 });
+/// Peers not let in yet, at once (more are refused until those finish).
+const KNOCKING_MAX: usize = 8;
+static KNOCKING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// What a guest reads when it asked for something this Tern does not know.
+pub fn unknown_text(kind: &str) -> String { format!("Tern on the other machine does not know \"{}\" (update both to the same version)", kind.chars().take(60).collect::<String>()) }
+/// One write of a file at a time here, and no read in the middle of one: a save's check and its write are one step
+/// (two guests saving with the same base), and a read never sees a file half written. A lock per file, so a slow file
+/// holds up only itself.
+static FILE_LOCKS: Mutex<Option<HashMap<String, Arc<Mutex<()>>>>> = Mutex::new(None);
+pub fn file_lock(path: &str) -> Arc<Mutex<()>> {
+    let mut g = FILE_LOCKS.lock().unwrap(); let m = g.get_or_insert_with(HashMap::new);
+    if m.len() > 4096 { m.retain(|_, l| Arc::strong_count(l) > 1); }
+    m.entry(path.to_string()).or_default().clone()
+}
+/// Kept for the tests that compare it with a plain write: Tern writes a file in place.
+#[cfg(test)] pub fn write_whole(path: &str, text: &str) -> Result<(), String> { crate::core::fsx::write_file(path, text) }
+/// Whether a save based on `base` may replace what is at `path` now: refused when the file changed since, was removed,
+/// or is no longer text.
+pub fn may_write(path: &str, text: &str, base: Option<&str>) -> Result<(), String> {
+    let Some(b) = base.filter(|b| b.starts_with("s1:")) else { return Ok(()) };
+    match std::fs::read(path) {
+        Err(_) => Err("conflict gone".into()),
+        Ok(bytes) => match String::from_utf8(bytes) {
+            Err(_) => Err("conflict not-text".into()),
+            Ok(now) => { let h = super::proto::text_hash(&now); if h != b && h != super::proto::text_hash(text) { Err(format!("conflict {h}")) } else { Ok(()) } }
+        },
+    }
+}
+fn ev_size(ev: &SessEv) -> usize { match ev { SessEv::Line(l) | SessEv::Stderr(l) | SessEv::Bytes(l) => l.len() + 16, SessEv::Exited(_) => 16 } }
+/// Keep an event for a guest that comes back, within the session's limits.
+fn keep(s: &mut HostSess, seq: u64, ev: SessEv) {
+    s.bytes += ev_size(&ev);
+    if matches!(ev, SessEv::Exited(_)) { s.ended = Some(std::time::SystemTime::now()); }
+    s.log.push_back((seq, ev));
+    let cap = if s.small_log { LOG_BYTES_PROC } else { LOG_BYTES };
+    while s.log.len() > LOG_MAX || (s.bytes > cap && s.log.len() > 1) { if let Some((_, e)) = s.log.pop_front() { s.bytes = s.bytes.saturating_sub(ev_size(&e)); } }
+}
+/// Forget sessions and terminals that ended long ago.
+fn forget_ended(inner: &Inner) { inner.sess.lock().unwrap().retain(|_, s| !s.done || s.ended.is_none_or(|t| t.elapsed().is_ok_and(|e| e < ENDED_KEEP))); }
+/// This Tern's own program, for Claude's Tern tools started here (a guest names the Mac app's usual place).
+fn own_exe() -> String { std::env::var("TERN_DB_MCP_BIN").unwrap_or_else(|_| std::env::current_exe().map(|p| p.to_string_lossy().to_string()).unwrap_or_default()) }
+pub const MAC_APP_EXE: &str = "/Applications/Tern.app/Contents/MacOS/Tern";
+/// The guest's arguments with Tern's program as it is on this machine (Linux, a Mac with Tern elsewhere, a test).
+fn with_own_exe(args: &[String]) -> Vec<String> { with_exe(args, &own_exe()) }
+fn with_exe(args: &[String], me: &str) -> Vec<String> {
+    if me.is_empty() || me == MAC_APP_EXE { return args.to_vec() }
+    let quoted = serde_json::to_string(me).unwrap_or_default(); let quoted = quoted.trim_matches('"');
+    args.iter().map(|a| a.replace(MAC_APP_EXE, quoted)).collect()
+}
 
 /// Input for a program, written by a thread of its own: a program that is busy and not reading (a language server
 /// indexing) must never hold up anything else here (it used to block the lock every session and terminal needs).
@@ -36,7 +92,7 @@ fn input(mut w: Box<dyn Write + Send>) -> std::sync::mpsc::Sender<Vec<u8>> {
     std::thread::spawn(move || { while let Ok(b) = rx.recv() { if w.write_all(&b).and_then(|_| w.flush()).is_err() { break } } });
     tx
 }
-struct HostSess { /** a guest's Claude is in a turn (a message sent, no result yet) */ busy: bool, pid: u32, stdin: Option<std::sync::mpsc::Sender<Vec<u8>>>, pty: Option<Box<dyn portable_pty::MasterPty + Send>>, log: VecDeque<(u64, SessEv)>, next: u64, sink: Option<(u64, mpsc::UnboundedSender<Msg>)>, done: bool }
+struct HostSess { /** a guest's Claude is in a turn (a message sent, no result yet) */ busy: bool, pid: u32, stdin: Option<std::sync::mpsc::Sender<Vec<u8>>>, pty: Option<Box<dyn portable_pty::MasterPty + Send>>, log: VecDeque<(u64, SessEv)>, next: u64, sink: Option<(u64, mpsc::UnboundedSender<Msg>)>, done: bool, /** bytes kept in `log` */ bytes: usize, /** keep only a small tail (language servers) */ small_log: bool, ended: Option<std::time::SystemTime> }
 
 pub struct Inner {
     dir: PathBuf,
@@ -50,6 +106,8 @@ pub struct Inner {
     me: String,
     /// connection number → (guest name, guest ID, closer)
     guests: Mutex<HashMap<u64, (String, String, iroh::endpoint::Connection)>>,
+    /// what each connected guest's Tern can do (its Hello's caps; empty from older Terns), by connection number
+    peer_caps: Mutex<HashMap<u64, Vec<String>>>,
 }
 
 #[derive(Clone)]
@@ -61,7 +119,7 @@ impl Host {
     /// Serve on this endpoint (its ALPN list must include ALPN while access is on).
     pub fn start(ep: iroh::Endpoint, dir: PathBuf, claude: String, name: String, ui: impl Fn(HostEv) + Send + Sync + 'static) -> Host {
         let cfg = HostCfg::load_in(&dir);
-        let inner = Arc::new(Inner { dir, cfg: Mutex::new(cfg), ui: Box::new(ui), asks: Default::default(), next: AtomicU64::new(1), sess: Default::default(), claude, name, me: ep.id().to_string(), guests: Default::default() });
+        let inner = Arc::new(Inner { dir, cfg: Mutex::new(cfg), ui: Box::new(ui), asks: Default::default(), next: AtomicU64::new(1), sess: Default::default(), claude, name, me: ep.id().to_string(), guests: Default::default(), peer_caps: Default::default() });
         let h = Host { inner, ep };
         let h2 = h.clone();
         super::rt().spawn(async move {
@@ -92,10 +150,12 @@ impl Host {
 
 async fn serve(inner: Arc<Inner>, conn: iroh::endpoint::Connection) {
     let guest = conn.remote_id().to_string();
-    let Ok((mut send, mut recv)) = conn.accept_bi().await else { return };
-    let name = match let_in(&inner, &guest, &mut send, &mut recv).await { Some(n) => n, None => { let _ = send.finish(); conn.closed().await; return } };
+    // a peer that opens no stream (or says nothing) is closed after the hello time
+    let Ok(Ok((mut send, mut recv))) = tokio::time::timeout(HELLO_WAIT, conn.accept_bi()).await else { conn.close(3u32.into(), b"no hello"); return };
+    let (name, caps) = match let_in(&inner, &guest, &mut send, &mut recv).await { Some(n) => n, None => { let _ = send.finish(); let _ = tokio::time::timeout(std::time::Duration::from_secs(5), conn.closed()).await; conn.close(4u32.into(), b"not let in"); return } };
     let no = inner.next.fetch_add(1, Ordering::Relaxed);
     inner.guests.lock().unwrap().insert(no, (name.clone(), guest.clone(), conn.clone()));
+    inner.peer_caps.lock().unwrap().insert(no, caps);
     (inner.ui)(HostEv::Joined { name: name.clone(), id: guest.clone() });
     // extra streams: pages loaded through this Mac (only for a Mac that was let in, like everything else here)
     let c2 = conn.clone();
@@ -103,7 +163,9 @@ async fn serve(inner: Arc<Inner>, conn: iroh::endpoint::Connection) {
     // one writer: replies and session output go out in order
     let (tx, mut rx) = mpsc::unbounded_channel::<Msg>();
     let writer = tokio::spawn(async move { while let Some(m) = rx.recv().await { if write_msg(&mut send, &m).await.is_err() { break } } });
-    while let Ok(m) = read_msg(&mut recv).await {
+    while let Ok(got) = read_any(&mut recv, MAX_MSG).await {
+        // a request from a newer Tern: answered, and the link stays up
+        let m = match got { Got::Msg(m) => m, Got::Unknown { kind, id } => { if let Some(id) = id { let _ = tx.send(Msg::Resp { id, ok: None, err: Some(unknown_text(&kind)) }); } continue } };
         let Msg::Req { id, op } = m else { continue };
         let (inner, tx, guest) = (inner.clone(), tx.clone(), guest.clone());
         tokio::spawn(async move {
@@ -114,32 +176,41 @@ async fn serve(inner: Arc<Inner>, conn: iroh::endpoint::Connection) {
     // gone: its sessions keep running, their output is kept for when it comes back
     for s in inner.sess.lock().unwrap().values_mut() { if s.sink.as_ref().is_some_and(|(n, _)| *n == no) { s.sink = None; } }
     inner.guests.lock().unwrap().remove(&no);
+    inner.peer_caps.lock().unwrap().remove(&no);
     writer.abort(); tunnels.abort();
     (inner.ui)(HostEv::Left { name, id: guest });
 }
 
 /// The door: trusted Macs come in, a right password comes in (and is trusted from then on), anyone else is asked about.
-async fn let_in(inner: &Arc<Inner>, guest: &str, send: &mut iroh::endpoint::SendStream, recv: &mut iroh::endpoint::RecvStream) -> Option<String> {
-    let Ok(Msg::Hello { name, version, .. }) = read_msg(recv).await else { return None };
+async fn let_in(inner: &Arc<Inner>, guest: &str, send: &mut iroh::endpoint::SendStream, recv: &mut iroh::endpoint::RecvStream) -> Option<(String, Vec<String>)> {
+    // a peer that is not trusted yet: a few at once, a short time, small messages
+    let trusted = inner.cfg.lock().unwrap().is_trusted(guest);
+    struct Knock(bool);
+    impl Drop for Knock { fn drop(&mut self) { if self.0 { KNOCKING.fetch_sub(1, Ordering::Relaxed); } } }
+    let _k = if trusted { Knock(false) } else {
+        if KNOCKING.fetch_add(1, Ordering::Relaxed) >= KNOCKING_MAX { KNOCKING.fetch_sub(1, Ordering::Relaxed); let _ = write_msg(send, &Msg::Denied { why: "Busy with other connections. Try again in a moment.".into() }).await; return None }
+        Knock(true)
+    };
+    let Ok(Ok(Msg::Hello { name, version, caps, .. })) = tokio::time::timeout(HELLO_WAIT, read_msg_max(recv, MAX_PRE)).await else { return None };
     let name: String = name.chars().take(80).collect();
     if version != VERSION { let _ = write_msg(send, &Msg::Denied { why: format!("The other Mac has a different Tern (protocol {version}, here {VERSION}). Update both to the same version.") }).await; return None }
-    let welcome = |home: String| Msg::Welcome { home, name: inner.name.clone(), version: crate::core::update::current().to_string() };
+    let welcome = |home: String| Msg::Welcome { home, name: inner.name.clone(), version: crate::core::update::current().to_string(), caps: super::proto::caps() };
     let home = std::env::var("HOME").unwrap_or_else(|_| "/".into());
     if inner.cfg.lock().unwrap().is_trusted(guest) {
         inner.cfg.lock().unwrap().trust(guest, &name, now_ms()); inner.cfg.lock().unwrap().save_in(&inner.dir);
-        write_msg(send, &welcome(home)).await.ok()?; return Some(name)
+        write_msg(send, &welcome(home)).await.ok()?; return Some((name, caps))
     }
     let nonce = auth::random_hex(16);
     let pw = inner.cfg.lock().unwrap().pw_hash();
     write_msg(send, &Msg::Challenge { host: inner.name.clone(), nonce: nonce.clone(), salt: pw.as_ref().map(|p| p.0.clone()), version: VERSION }).await.ok()?;
-    let Ok(Msg::Hello { proof, .. }) = read_msg(recv).await else { return None };
+    let Ok(Ok(Msg::Hello { proof, .. })) = tokio::time::timeout(HELLO_WAIT, read_msg_max(recv, MAX_PRE)).await else { return None };
     if let (Some(proof), Some((_, hash))) = (proof, pw) {
         let now = now_ms();
         let locked = inner.cfg.lock().unwrap().guard.locked(now);
         if let Some(ms) = locked { let _ = write_msg(send, &Msg::Denied { why: format!("Too many wrong passwords: the password works again in {} min. You can connect without it and be let in on the other Mac.", ms.div_ceil(60_000)) }).await; return None }
         if auth::check(&hash, &nonce, guest, &inner.me, &proof) {
             { let mut c = inner.cfg.lock().unwrap(); c.guard.ok(); c.trust(guest, &name, now); c.save_in(&inner.dir); }
-            write_msg(send, &welcome(home)).await.ok()?; return Some(name)
+            write_msg(send, &welcome(home)).await.ok()?; return Some((name, caps))
         }
         let lock = { let mut c = inner.cfg.lock().unwrap(); let l = c.guard.fail(now); c.save_in(&inner.dir); l };
         (inner.ui)(HostEv::WrongPassword { name: name.clone(), locked_min: lock.map(|ms| ms / 60_000) });
@@ -160,7 +231,7 @@ async fn let_in(inner: &Arc<Inner>, guest: &str, send: &mut iroh::endpoint::Send
     (inner.ui)(HostEv::AskEnded { ask, timed_out });
     if allowed {
         { let mut c = inner.cfg.lock().unwrap(); c.trust(guest, &name, now_ms()); c.save_in(&inner.dir); }
-        write_msg(send, &welcome(home)).await.ok()?; Some(name)
+        write_msg(send, &welcome(home)).await.ok()?; Some((name, caps))
     } else { let _ = write_msg(send, &Msg::Denied { why: if timed_out { "Nobody clicked Allow on the other Mac within 2 minutes. Try again, or connect with its password.".into() } else { "Not allowed on the other Mac.".into() } }).await; None }
 }
 
@@ -174,8 +245,15 @@ async fn handle(inner: &Arc<Inner>, guest: &str, no: u64, tx: &mpsc::UnboundedSe
     Ok(match op {
         Op::Ping => json!("pong"),
         Op::ListDir { path } => { let v = blocking(move || fsx::list_dir(std::path::Path::new(&path))).await?; json!(v.into_iter().map(|e| json!([e.name, e.path, e.is_dir])).collect::<Vec<_>>()) }
-        Op::Read { path } => json!(blocking(move || fsx::read_file(std::path::Path::new(&path))).await?),
-        Op::Write { path, text } => { blocking(move || fsx::write_file(&path, &text)).await?; json!(true) }
+        Op::Read { path } => json!(blocking(move || { let l = file_lock(&path); let _r = l.lock().unwrap_or_else(|e| e.into_inner()); fsx::read_file(std::path::Path::new(&path)) }).await?),
+        Op::Write { path, text, base } => { blocking(move || {
+            // changed, removed or no longer text here since the writer last saw it (Claude, a terminal, someone else):
+            // not overwritten; checked and written as one step
+            // written in place, as before 0.6.0 (links, permissions, Finder tags and the file's identity stay)
+            let l = file_lock(&path); let _one = l.lock().unwrap_or_else(|e| e.into_inner());
+            may_write(&path, &text, base.as_deref())?;
+            fsx::write_file(&path, &text)
+        }).await?; json!(true) }
         Op::GitStatus { root } => json!(blocking(move || Ok(fsx::git_status(&root))).await?),
         Op::GitBranch { root } => json!(blocking(move || Ok(fsx::git_branch(&root))).await?),
         Op::GitShowHead { root, path } => json!(blocking(move || Ok(fsx::git_show_head(&root, &path))).await?),
@@ -205,6 +283,7 @@ async fn handle(inner: &Arc<Inner>, guest: &str, no: u64, tx: &mpsc::UnboundedSe
         }
         Op::Call { f, args } => { let g = guest.to_string(); let _ = g; blocking(move || call(&f, &args)).await? }
         Op::PtyOpen { tid, cwd, cmd, rows, cols, task_env, java_home, android_home } => {
+            forget_ended(inner);
             let key = format!("{guest}/{tid}");
             let running = inner.sess.lock().unwrap().get(&key).is_some_and(|s| !s.done);
             if running { if let Some(s) = inner.sess.lock().unwrap().get_mut(&key) { s.sink = Some((no, tx.clone())); } return Ok(json!("attached")) }
@@ -212,8 +291,10 @@ async fn handle(inner: &Arc<Inner>, guest: &str, no: u64, tx: &mpsc::UnboundedSe
             json!("started")
         }
         Op::ProcOpen { tid, bin, args, cwd } => {
+            forget_ended(inner);
             let key = format!("{guest}/{tid}");
             spawn_proc(inner, &key, &tid, &bin, &args, &cwd, no, tx)?;
+            if let Some(x) = inner.sess.lock().unwrap().get_mut(&key) { x.small_log = true; }
             json!("started")
         }
         Op::PtyIn { tid, data } => {
@@ -278,11 +359,13 @@ fn tool_reply(a: &serde_json::Value) {
 fn spawn_claude(inner: &Arc<Inner>, key: &str, sid: &str, args: &[String], cwd: &str, model: &str, no: u64, tx: &mpsc::UnboundedSender<Msg>) -> Result<(), String> {
     use std::process::{Command, Stdio};
     let path = format!("{}:/opt/homebrew/bin:/usr/local/bin", std::env::var("PATH").unwrap_or_default());
-    let mut child = Command::new(&inner.claude).args(args).current_dir(cwd).env("PATH", path).env("TERN_SESSION_MODEL", model).envs(crate::core::engine::STREAM_ENV)
+    let args = with_own_exe(args);
+    forget_ended(inner);
+    let mut child = Command::new(&inner.claude).args(&args).current_dir(cwd).env("PATH", path).env("TERN_SESSION_MODEL", model).envs(crate::core::engine::STREAM_ENV)
         .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| format!("Could not start claude on the other Mac: {e}"))?;
     let pid = child.id();
     let (stdout, stderr) = (child.stdout.take().unwrap(), child.stderr.take().unwrap());
-    inner.sess.lock().unwrap().insert(key.to_string(), HostSess { busy: false, pid, stdin: child.stdin.take().map(|s| input(Box::new(s))), pty: None, log: VecDeque::new(), next: 0, sink: Some((no, tx.clone())), done: false });
+    inner.sess.lock().unwrap().insert(key.to_string(), HostSess { busy: false, pid, stdin: child.stdin.take().map(|s| input(Box::new(s))), pty: None, log: VecDeque::new(), next: 0, sink: Some((no, tx.clone())), done: false, bytes: 0, small_log: false, ended: None });
     let push = { let inner = inner.clone(); let (key, sid) = (key.to_string(), sid.to_string()); move |ev: SessEv| {
         let mut m = inner.sess.lock().unwrap();
         let Some(s) = m.get_mut(&key).filter(|s| s.pid == pid) else { return };
@@ -290,7 +373,7 @@ fn spawn_claude(inner: &Arc<Inner>, key: &str, sid: &str, args: &[String], cwd: 
         if matches!(ev, SessEv::Exited(_)) { s.done = true; s.stdin = None; s.busy = false; }
         if let SessEv::Line(l) = &ev { if l.contains("\"type\":\"result\"") { s.busy = false; } }
         if let Some((_, tx)) = &s.sink { if tx.send(Msg::Ev { sid: sid.clone(), seq, ev: ev.clone() }).is_err() { s.sink = None; } }
-        s.log.push_back((seq, ev)); while s.log.len() > LOG_MAX { s.log.pop_front(); }
+        keep(s, seq, ev);
     } };
     let push = Arc::new(push);
     // Tern's tools in this session ask the window of the Mac that started it (ask_guest)
@@ -324,7 +407,7 @@ fn spawn_pty(inner: &Arc<Inner>, key: &str, tid: &str, cwd: &str, cmd: Option<&s
     let pid = child.process_id().unwrap_or(0);
     let mut reader = pair.master.try_clone_reader().map_err(|e| e.to_string())?;
     let writer = pair.master.take_writer().map_err(|e| e.to_string())?;
-    inner.sess.lock().unwrap().insert(key.to_string(), HostSess { busy: false, pid, stdin: Some(input(writer)), pty: Some(pair.master), log: VecDeque::new(), next: 0, sink: Some((no, tx.clone())), done: false });
+    inner.sess.lock().unwrap().insert(key.to_string(), HostSess { busy: false, pid, stdin: Some(input(writer)), pty: Some(pair.master), log: VecDeque::new(), next: 0, sink: Some((no, tx.clone())), done: false, bytes: 0, small_log: false, ended: None });
     let (inner2, key2, tid2) = (inner.clone(), key.to_string(), tid.to_string());
     let push = move |ev: SessEv| {
         let mut m = inner2.sess.lock().unwrap();
@@ -332,7 +415,7 @@ fn spawn_pty(inner: &Arc<Inner>, key: &str, tid: &str, cwd: &str, cmd: Option<&s
         s.next += 1; let seq = s.next;
         if matches!(ev, SessEv::Exited(_)) { s.done = true; s.stdin = None; s.pty = None; }
         if let Some((_, tx)) = &s.sink { if tx.send(Msg::Ev { sid: tid2.clone(), seq, ev: ev.clone() }).is_err() { s.sink = None; } }
-        s.log.push_back((seq, ev)); while s.log.len() > LOG_MAX { s.log.pop_front(); }
+        keep(s, seq, ev);
     };
     std::thread::spawn(move || {
         use base64::Engine;
@@ -394,7 +477,7 @@ fn spawn_proc(inner: &Arc<Inner>, key: &str, tid: &str, bin: &str, args: &[Strin
     let mut child = Command::new(bin).args(args).current_dir(cwd).env("PATH", crate::backend::extras::full_path()).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|e| e.to_string())?;
     let pid = child.id();
     let mut out = child.stdout.take().ok_or("no output")?;
-    inner.sess.lock().unwrap().insert(key.to_string(), HostSess { busy: false, pid, stdin: child.stdin.take().map(|s| input(Box::new(s))), pty: None, log: VecDeque::new(), next: 0, sink: Some((no, tx.clone())), done: false });
+    inner.sess.lock().unwrap().insert(key.to_string(), HostSess { busy: false, pid, stdin: child.stdin.take().map(|s| input(Box::new(s))), pty: None, log: VecDeque::new(), next: 0, sink: Some((no, tx.clone())), done: false, bytes: 0, small_log: false, ended: None });
     let (inner2, key2, tid2) = (inner.clone(), key.to_string(), tid.to_string());
     let push = move |ev: SessEv| {
         let mut m = inner2.sess.lock().unwrap();
@@ -402,7 +485,7 @@ fn spawn_proc(inner: &Arc<Inner>, key: &str, tid: &str, bin: &str, args: &[Strin
         s.next += 1; let seq = s.next;
         if matches!(ev, SessEv::Exited(_)) { s.done = true; s.stdin = None; }
         if let Some((_, tx)) = &s.sink { if tx.send(Msg::Ev { sid: tid2.clone(), seq, ev: ev.clone() }).is_err() { s.sink = None; } }
-        s.log.push_back((seq, ev)); while s.log.len() > LOG_MAX { s.log.pop_front(); }
+        keep(s, seq, ev);
     };
     std::thread::spawn(move || {
         use base64::Engine;
@@ -427,4 +510,215 @@ async fn tunnel_in(mut send: iroh::endpoint::SendStream, mut recv: iroh::endpoin
     let up = async { let _ = tokio::io::copy(&mut recv, &mut tw).await; let _ = tokio::io::AsyncWriteExt::shutdown(&mut tw).await; };
     let down = async { let _ = tokio::io::copy(&mut tr, &mut send).await; let _ = send.finish(); };
     tokio::join!(up, down);
+}
+
+#[cfg(test)]
+mod limits_tests {
+    use super::*;
+    fn sess(small: bool) -> HostSess { HostSess { busy: false, pid: 0, stdin: None, pty: None, log: VecDeque::new(), next: 0, sink: None, done: false, bytes: 0, small_log: small, ended: None } }
+    #[test]
+    fn logs_stay_within_their_bytes_and_tools_find_this_tern() {
+        // one busy terminal: 200 MB of output keeps at most 64 MB (the newest), a language server 2 MB
+        let mut s = sess(false);
+        let chunk = "x".repeat(1024 * 1024);
+        for i in 0..200 { keep(&mut s, i + 1, SessEv::Bytes(chunk.clone())); }
+        assert!(s.bytes <= LOG_BYTES && s.bytes > LOG_BYTES / 2, "{}", s.bytes);
+        assert_eq!(s.log.back().unwrap().0, 200, "the newest is kept");
+        let mut l = sess(true);
+        for i in 0..20 { keep(&mut l, i + 1, SessEv::Line(chunk.clone())); }
+        assert!(l.bytes <= LOG_BYTES_PROC, "{}", l.bytes);
+        keep(&mut l, 21, SessEv::Exited(0));
+        assert!(l.ended.is_some());
+        // the guest names the Mac app's place; this Tern puts its own program there (Linux, a test, Tern elsewhere)
+        let args = vec!["--mcp-config".to_string(), format!("{{\"mcpServers\":{{\"tern-db\":{{\"command\":\"{MAC_APP_EXE}\",\"args\":[\"--db-mcp\"]}}}}}}"), "-p".into()];
+        let out = with_exe(&args, "/opt/tern/bin/tern-server");
+        assert!(out[1].contains("\"command\":\"/opt/tern/bin/tern-server\"") && !out[1].contains("/Applications"), "{}", out[1]);
+        assert_eq!(out[2], "-p");
+    }
+    // ------------------------------------------------------------------ 0.6.0 review: Macs that are not let in
+    async fn endpoint() -> iroh::Endpoint {
+        iroh::Endpoint::builder(iroh::endpoint::presets::Minimal).secret_key(iroh::SecretKey::generate()).relay_mode(iroh::RelayMode::Disabled).alpns(vec![crate::core::remote::ALPN.to_vec()]).bind().await.unwrap()
+    }
+    fn local(ep: &iroh::Endpoint) -> iroh::EndpointAddr {
+        let port = ep.bound_sockets().into_iter().find(|a| a.is_ipv4()).unwrap().port();
+        iroh::EndpointAddr::from_parts(ep.id(), [iroh::TransportAddr::Ip(std::net::SocketAddr::from(([127, 0, 0, 1], port)))])
+    }
+    fn frame(v: serde_json::Value) -> Vec<u8> { let b = serde_json::to_vec(&v).unwrap(); let mut f = (b.len() as u32).to_be_bytes().to_vec(); f.extend(b); f }
+    async fn a_host(name: &str) -> (Host, iroh::Endpoint, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("tern-host-{name}-{}", std::process::id())); let _ = std::fs::remove_dir_all(&dir); std::fs::create_dir_all(&dir).unwrap();
+        let hep = endpoint().await;
+        let host = Host::start(hep.clone(), dir.clone(), "/usr/bin/false".into(), "Home Mac".into(), |_| {});
+        host.update(|c| c.enabled = true);
+        (host, hep, dir)
+    }
+
+    /// Review finding (memory, before trust): anyone who has the ID can connect with a new key each time. Such a Mac is
+    /// refused, and must leave nothing behind on this one. Today each one leaves its Hello's `caps` (up to 16 KB of
+    /// words) in `peer_caps`, which is never read and never emptied: memory grows with every knock, for as long as
+    /// Tern runs. Fix: keep a guest's caps only once it is let in (with its connection, removed when it leaves).
+    #[test]
+    fn a_mac_that_is_not_let_in_leaves_nothing_behind() {
+        crate::core::remote::rt().block_on(async {
+            let (host, hep, dir) = a_host("strangers").await;
+            for _ in 0..20 {
+                let g = endpoint().await;
+                let conn = g.connect(local(&hep), crate::core::remote::ALPN).await.unwrap();
+                let (mut s, mut r) = conn.open_bi().await.unwrap();
+                // refused at once (another protocol version); the same happens after a wrong password or "Not allowed"
+                s.write_all(&frame(serde_json::json!({"t": "Hello", "name": "x", "version": 99, "proof": null, "caps": vec!["c"; 3000]}))).await.unwrap();
+                assert!(matches!(read_msg(&mut r).await, Ok(Msg::Denied { .. })));
+                conn.close(0u32.into(), b"bye"); g.close().await;
+            }
+            let kept = host.inner.peer_caps.lock().unwrap().len();
+            let _ = std::fs::remove_dir_all(&dir);
+            assert_eq!(kept, 0, "{kept} Macs that were refused are still remembered (about 100 KB each here)");
+        });
+    }
+
+    /// The door: 8 Macs that are not trusted may knock at once, the next is told to try again, and when the 8 run out
+    /// of time (they said nothing) the door is free again: no place is lost to a Mac that went silent or away.
+    /// Run alone (the count is one for the whole program, so it would turn away other tests' Macs):
+    /// cargo test only_a_few_strangers_knock_at_once -- --ignored
+    #[test]
+    #[ignore = "run alone: fills the door for a second, which other remote tests in the same run would feel"]
+    fn only_a_few_strangers_knock_at_once_and_the_door_frees_up() {
+        crate::core::remote::rt().block_on(async {
+            let (_host, hep, dir) = a_host("door").await;
+            let hello = frame(serde_json::json!({"t": "Hello", "name": "Late Mac", "version": VERSION, "proof": null}));
+            let mut eps = vec![]; for _ in 0..KNOCKING_MAX + 2 { eps.push(endpoint().await); }
+            let at = local(&hep);
+            // 8 that start a message and never finish it
+            let held: Vec<_> = futures::future::join_all(eps[..KNOCKING_MAX].iter().map(|g| { let at = at.clone(); async move {
+                let conn = g.connect(at, crate::core::remote::ALPN).await.unwrap();
+                let (mut s, r) = conn.open_bi().await.unwrap(); s.write_all(&[0, 0]).await.unwrap(); (conn, s, r)
+            } })).await;
+            let t = std::time::Instant::now();
+            while KNOCKING.load(Ordering::Relaxed) < KNOCKING_MAX { assert!(t.elapsed() < HELLO_WAIT, "all 8 are at the door: {}", KNOCKING.load(Ordering::Relaxed)); tokio::time::sleep(std::time::Duration::from_millis(5)).await; }
+            // the ninth
+            let c9 = eps[KNOCKING_MAX].connect(at.clone(), crate::core::remote::ALPN).await.unwrap();
+            let (mut s9, mut r9) = c9.open_bi().await.unwrap(); s9.write_all(&hello).await.unwrap();
+            match read_msg(&mut r9).await { Ok(Msg::Denied { why }) => assert!(why.starts_with("Busy"), "{why}"), o => panic!("the ninth was not turned away: {o:?}") }
+            assert_eq!(KNOCKING.load(Ordering::Relaxed), KNOCKING_MAX, "the one turned away takes no place");
+            // half of them go away without a word: their places are free at once, not after the time limit
+            let t = std::time::Instant::now();
+            for (conn, _, _) in held.iter().take(KNOCKING_MAX / 2) { conn.close(0u32.into(), b"gone"); }
+            while KNOCKING.load(Ordering::Relaxed) > KNOCKING_MAX / 2 { assert!(t.elapsed() < HELLO_WAIT / 2, "a Mac that left still holds its place: {}", KNOCKING.load(Ordering::Relaxed)); tokio::time::sleep(std::time::Duration::from_millis(5)).await; }
+            // the others run out of time: every place is free again
+            let t = std::time::Instant::now();
+            while KNOCKING.load(Ordering::Relaxed) > 0 { assert!(t.elapsed() < HELLO_WAIT * 3, "places never came back: {}", KNOCKING.load(Ordering::Relaxed)); tokio::time::sleep(std::time::Duration::from_millis(20)).await; }
+            let c10 = eps[KNOCKING_MAX + 1].connect(at, crate::core::remote::ALPN).await.unwrap();
+            let (mut s10, mut r10) = c10.open_bi().await.unwrap(); s10.write_all(&hello).await.unwrap();
+            assert!(matches!(read_msg(&mut r10).await, Ok(Msg::Challenge { .. })), "the next Mac is heard");
+            // the silent ones were closed by this Mac, not kept
+            for (conn, _, _) in held.iter().skip(KNOCKING_MAX / 2) { assert!(tokio::time::timeout(std::time::Duration::from_secs(8), conn.closed()).await.is_ok(), "a silent Mac is closed"); }
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+}
+
+// ---------------------------------------------------------------------- recheck of 0.6.0 (plans/review-0.6.0-recheck.md)
+#[cfg(test)]
+mod recheck_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    fn dir(name: &str) -> PathBuf { let d = std::env::temp_dir().join(format!("tern-recheck-{name}-{}", std::process::id())); let _ = std::fs::remove_dir_all(&d); std::fs::create_dir_all(&d).unwrap(); std::fs::canonicalize(&d).unwrap() }
+
+    /// Recheck (fine): what a save through `write_whole` keeps: the file's mode, a link (written through), the
+    /// name's case on a file system that ignores case; no temporary file is left.
+    #[test]
+    fn a_whole_write_keeps_mode_links_and_the_names_case() {
+        let d = dir("whole");
+        let f = d.join("run.sh"); std::fs::write(&f, "#!/bin/sh\n").unwrap(); std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o750)).unwrap();
+        write_whole(&f.to_string_lossy(), "#!/bin/sh\necho\n").unwrap();
+        assert_eq!(std::fs::metadata(&f).unwrap().permissions().mode() & 0o7777, 0o750, "the mode is kept");
+        let real = d.join("real.txt"); std::fs::write(&real, "a").unwrap(); let ln = d.join("ln.txt"); std::os::unix::fs::symlink(&real, &ln).unwrap();
+        write_whole(&ln.to_string_lossy(), "b").unwrap();
+        assert!(std::fs::symlink_metadata(&ln).unwrap().file_type().is_symlink() && std::fs::read_to_string(&real).unwrap() == "b", "a link is written through, not replaced");
+        std::fs::write(d.join("app.txt"), "x").unwrap();
+        write_whole(&d.join("App.TXT").to_string_lossy(), "y").unwrap();
+        let names: Vec<String> = std::fs::read_dir(&d).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).collect();
+        // (on a file system that tells case apart this makes a second file, as a plain write does)
+        assert!(names.contains(&"app.txt".to_string()) && std::fs::read_to_string(d.join("App.TXT")).unwrap() == "y", "{names:?}");
+        assert!(!names.iter().any(|n| n.ends_with(".tern-save")), "no temporary file is left: {names:?}");
+        // a missing file with a base is refused before any write; without a base it is made, with its folders
+        assert_eq!(may_write(&d.join("gone.txt").to_string_lossy(), "x", Some(&crate::core::remote::proto::text_hash("old"))), Err("conflict gone".into()));
+        assert_eq!(may_write(&d.join("gone.txt").to_string_lossy(), "x", None), Ok(()));
+        assert_eq!(may_write(&d.join("gone.txt").to_string_lossy(), "x", Some("a-hash-of-a-later-kind")), Ok(()), "a base this Tern cannot read is not checked");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Recheck N3: `write_whole` writes a temporary file next to the file and renames it over it. Where the plain
+    /// write of 0.5.13 (and of a local save in this Tern) works, this now fails or acts differently:
+    /// - a file the user may write in a folder they may not (a config file in a root-owned folder, a mounted file):
+    ///   "Permission denied", the file cannot be saved from the other machine any more;
+    /// - a file with a second hard link (pnpm's store, a backup made with `cp -l`): the link is cut, the other name
+    ///   keeps the old text;
+    /// - a read-only file (chmod 444, locked on purpose): replaced with no word, where a local save says
+    ///   "Permission denied";
+    /// - the file is a new file each time (new inode): a file mounted alone into a Docker container keeps the old
+    ///   text in the container, extended attributes (Finder tags) are gone.
+    /// Fix: write in place when the temporary file cannot be made, when the file has more than one link or is not
+    /// writable (then report the error as before); or write in place always, under the lock, and let Read take the
+    /// lock too.
+    #[test]
+    fn a_whole_write_saves_what_a_plain_write_saves() {
+        use std::os::unix::fs::MetadataExt;
+        let d = dir("whole-plain");
+        let mut wrong = vec![];
+        let ro = d.join("ro"); std::fs::create_dir_all(&ro).unwrap(); let rf = ro.join("conf.ini"); std::fs::write(&rf, "a=1\n").unwrap();
+        std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let (whole, plain) = (write_whole(&rf.to_string_lossy(), "a=2\n"), std::fs::write(&rf, "a=3\n"));
+        std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if whole.is_err() && plain.is_ok() { wrong.push(format!("a writable file in a folder that is not: {whole:?} (a plain write works)")); }
+        let a = d.join("a.txt"); std::fs::write(&a, "one").unwrap(); let b = d.join("b.txt"); std::fs::hard_link(&a, &b).unwrap();
+        write_whole(&a.to_string_lossy(), "two").unwrap();
+        if std::fs::read_to_string(&b).unwrap() != "two" { wrong.push("a file with two names: the other name keeps the old text (the link is cut)".into()); }
+        let rof = d.join("locked.txt"); std::fs::write(&rof, "a").unwrap(); std::fs::set_permissions(&rof, std::fs::Permissions::from_mode(0o444)).unwrap();
+        if write_whole(&rof.to_string_lossy(), "b").is_ok() && std::fs::write(&rof, "c").is_err() { wrong.push("a read-only file is replaced with no word (a plain write is refused)".into()); }
+        let i = d.join("i.txt"); std::fs::write(&i, "a").unwrap(); let before = std::fs::metadata(&i).unwrap().ino(); write_whole(&i.to_string_lossy(), "b").unwrap();
+        if before != std::fs::metadata(&i).unwrap().ino() { wrong.push("the file is another file afterwards (new inode: a file mounted alone into a container, tags and other extended attributes)".into()); }
+        let long = d.join(format!("{}.txt", "n".repeat(249))); std::fs::write(&long, "a").unwrap();
+        if let Err(e) = write_whole(&long.to_string_lossy(), "b") { wrong.push(format!("a file with a very long name: {e}")); }
+        let _ = std::fs::remove_dir_all(&d);
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// Recheck N4: the link is lost while a save is on its way, after the other machine got it. That machine writes
+    /// it; this Tern never hears the answer, so its base stays the text before. The user types on; the next save is
+    /// refused as "changed on the other machine", though the only change there is the user's own last save.
+    /// (The refusal already says what is there now: "conflict <hash>". Fix: remember the hash of the last text sent
+    /// for each file; a refusal with that hash is this Tern's own save: take it as the base and send again.)
+    #[test]
+    fn my_own_save_that_arrived_before_the_link_dropped_is_not_a_change_there() {
+        use crate::core::remote::{self, testkit, RemoteUi};
+        let _g = testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let home = testkit::home("lostack", "/usr/bin/false");
+        let d = home.dir.join("proj"); std::fs::create_dir_all(&d).unwrap();
+        let f = d.join("app.txt"); std::fs::write(&f, "v1\n").unwrap();
+        let path = remote::join(&home.id, &f.to_string_lossy());
+        remote::seen(&path, "v1\n");
+        remote::read_async(&path);
+        let t = std::time::Instant::now(); let mut ok = false;
+        while !ok && t.elapsed().as_secs() < 10 { ok = remote::take_ui().iter().any(|e| matches!(e, RemoteUi::File { text: Ok(_), .. })); std::thread::sleep(std::time::Duration::from_millis(10)); }
+        assert!(ok, "connected");
+        // the save reaches the other machine, which is slow to write it; the link drops before the answer
+        let lk = file_lock(&f.to_string_lossy()); let hold = lk.lock().unwrap_or_else(|e| e.into_inner());
+        remote::write_async(&path, "typed\n");
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        home.host.disconnect_all();
+        let t = std::time::Instant::now(); let mut heard = None;
+        while heard.is_none() && t.elapsed().as_secs() < 10 { for e in remote::take_ui() { if let RemoteUi::Saved { err, .. } = e { heard = err; } } std::thread::sleep(std::time::Duration::from_millis(5)); }
+        assert_eq!(heard.as_deref(), Some("waiting"), "a save cut off by a lost link waits (it is not dropped)");
+        drop(hold);
+        let t = std::time::Instant::now();
+        while std::fs::read_to_string(&f).unwrap() != "typed\n" { assert!(t.elapsed().as_secs() < 5, "the other machine wrote what it had received"); std::thread::sleep(std::time::Duration::from_millis(5)); }
+        // the user types on; auto-save sends the next text (the link is back within a second or two)
+        remote::write_async(&path, "typed more\n");
+        let t = std::time::Instant::now(); let mut evs = vec![];
+        while t.elapsed().as_secs() < 8 && std::fs::read_to_string(&f).unwrap() != "typed more\n" && !evs.iter().any(|e| matches!(e, RemoteUi::Saved { err: Some(e), .. } if e == "conflict")) { evs.extend(remote::take_ui()); std::thread::sleep(std::time::Duration::from_millis(20)); }
+        let now = std::fs::read_to_string(&f).unwrap();
+        let asked = evs.iter().filter(|e| matches!(e, RemoteUi::Saved { err: Some(e), .. } if e == "conflict")).count();
+        remote::drop_link(&home.id); let _ = remote::take_ui(); let _ = std::fs::remove_dir_all(&home.dir);
+        assert!(asked == 0 && now == "typed more\n", "{asked} question(s) \"changed on the other machine\" about the user's own save; the file has {now:?}");
+    }
 }

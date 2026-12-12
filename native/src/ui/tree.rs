@@ -11,7 +11,12 @@ pub fn git_color(t: &Theme, code: &str) -> Hsla { match code { "M" => t.amber, "
 
 /// The badge in front of a file name (.badge): its label on a 15%-tinted pill in the kind's colour.
 pub fn file_badge(path: &str, w: f32) -> AnyElement {
-    let (l, c) = fsx::badge(fsx::kind_of(path));
+    // Tern's own colours for the languages it knew first; every other known kind by its kind's colour
+    let (l, c) = match (fsx::kind_of(path), crate::core::filetypes::of(path)) {
+        (k, _) if k != "file" => { let (l, c) = fsx::badge(k); (l.to_string(), c) }
+        (_, Some((l, k))) => (l, k.colour()),
+        _ => ("TXT".to_string(), 0x7f8796),
+    };
     let col: Hsla = rgb(c).into();
     div().w(px(w)).h(px(16.)).flex_none().rounded(px(5.)).bg(col.opacity(0.15)).text_color(col).text_size(px(11.)).font_weight(FontWeight::BOLD)
         .flex().items_center().justify_center().child(l).into_any_element()

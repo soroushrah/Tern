@@ -22,6 +22,10 @@ pub struct RemoteState {
     pub ask: Option<(u64, String, String)>,
     /// remote files being fetched to open
     pub opening: HashSet<String>,
+    /// files whose other machine's version is to replace the editor's (Load Their Version after a conflict)
+    pub take_theirs: HashSet<String>,
+    /// saves refused (the file changed there) for files with no open editor: shown as unsaved edits once it opens
+    pub refused: HashMap<String, String>,
     pub dlg: Option<Dlg>,
     /// the password field in Settings
     pub pw_input: Option<Entity<InputState>>,
@@ -160,14 +164,62 @@ impl Workspace {
             RemoteUi::File { path, text } => {
                 if self.remote.opening.remove(&path) {
                     match text {
-                        Ok(t) => { self.editors.open_text(&path, t, window, cx, |w: &mut Workspace, p: &str, cx| { if w.saved.settings.auto_save { w.schedule_save(p.to_string(), cx); } w.lsp_changed(p, cx); cx.notify(); });
+                        Ok(t) => { remote::seen(&path, &t); self.editors.views.remove(&path); let carried = self.editors.carry.remove(&path); self.editors.open_text(&path, t, window, cx, |w: &mut Workspace, p: &str, cx| { if w.saved.settings.auto_save { w.schedule_save(p.to_string(), cx); } w.lsp_changed(p, cx); cx.notify(); });
+                            // a refused save of this file: the user's text comes back as unsaved edits, with the question
+                            if let Some(mine) = self.remote.refused.remove(&path) { self.editors.set_unsaved(&path, mine, window, cx); self.editors.changed.insert(path.clone()); }
+                            else if let Some(mine) = carried { self.editors.set_unsaved(&path, mine, window, cx); }
                             if let Some(st) = self.editors.docs.get(&path).map(|d| d.state.clone()) { self.attach_lsp(&path, &st, cx); }
                             self.open_file(&path, window, cx); }
+                        // a refused save of a file that cannot be read there (removed): the user's text still gets an
+                        // editor, unsaved, with the question (Keep Mine puts the file back)
+                        Err(e) if self.remote.refused.contains_key(&path) => {
+                            let mine = self.remote.refused.remove(&path).unwrap_or_default();
+                            self.editors.open_text(&path, String::new(), window, cx, |w: &mut Workspace, p: &str, cx| { if w.saved.settings.auto_save { w.schedule_save(p.to_string(), cx); } cx.notify(); });
+                            self.editors.set_unsaved(&path, mine, window, cx); self.editors.changed.insert(path.clone());
+                            if let Some(p) = self.project_mut() { if !p.tabs.iter().any(|t| t.path == path) { p.tabs.push(crate::core::store::Tab { path: path.clone(), dirty: false }); } p.active = Some(path.clone()); }
+                            self.center = crate::ui::shell::Center::Editor;
+                            self.flash(&format!("{} is not on the other machine any more ({e}): your text is kept here; Keep Mine puts it back", path.rsplit('/').next().unwrap_or("")), cx); cx.notify();
+                        }
+                        // "Open as Text Anyway" of a card: the card stays, with why
+                        Err(e) if self.editors.views.contains_key(&path) => self.flash(&format!("Not text there: {e}"), cx),
                         Err(e) => self.flash(&format!("Could not open it: {e}"), cx),
                     }
-                } else if let Ok(t) = text { self.editors.reload_text(&path, t, window, cx); }
+                } else {
+                    match text {
+                        Ok(t) if self.remote.take_theirs.remove(&path) => { remote::seen(&path, &t); self.editors.set_text(&path, t, window, cx); self.editors.changed.remove(&path); cx.notify(); }
+                        Ok(t) => { let t2 = t.clone(); if self.editors.reload_text(&path, t, window, cx) { remote::seen(&path, &t2); } }
+                        Err(e) if self.remote.take_theirs.remove(&path) => self.flash(&format!("Could not load their version: {e}"), cx),
+                        Err(_) => {}
+                    }
+                }
             }
-            RemoteUi::Saved { path, err } => { if let Some(e) = err { self.flash(&format!("Not saved on the other Mac ({}): {e}", path.rsplit('/').next().unwrap_or(""), ), cx); } else { self.refresh_git(); } }
+            // written there: the editor's saved text is what was written (edits made since stay unsaved)
+            // written there: an editor showing that text (or edited since) counts it as saved; one with no edits that
+            // shows something else takes what was written (another writer here, e.g. /export, wrote the file)
+            RemoteUi::Saved { path, err: None, text } => {
+                // one of this editor's own saves: it and the ones sent before it are answered
+                let mine = match self.editors.sent.get_mut(&path).and_then(|v| v.iter().position(|t| *t == text).map(|i| (v, i))) { Some((v, i)) => { v.drain(..=i); true } None => false };
+                let state = self.editors.docs.get(&path).map(|d| (d.state.read(cx).value().to_string(), d.saved.clone()));
+                match state {
+                    // this editor's own save: what it sent is saved now (edits or an undo made since stay as they are)
+                    Some(_) if mine => self.editors.confirm(&path, &text),
+                    // another writer here (e.g. /export): an editor with no edits shows it; one with edits asks
+                    Some((now, saved)) if now == saved => { if now != text { self.editors.set_text(&path, text.clone(), window, cx); remote::seen(&path, &text); } }
+                    Some((now, _)) if now != text => { self.editors.changed.insert(path.clone()); }
+                    Some(_) => self.editors.confirm(&path, &text),
+                    None => {}
+                }
+                self.refresh_git(); cx.notify();
+            }
+            // the other machine is away: kept and written when it is back; the editor stays unsaved until then
+            RemoteUi::Saved { err: Some(e), .. } if e == "waiting" => { cx.notify(); }
+            // changed (or removed) there since this Tern saw it: nothing overwritten; the user's text stays theirs to keep
+            RemoteUi::Saved { path, err: Some(e), text } if e == "conflict" => {
+                self.editors.changed.insert(path.clone());
+                if !self.editors.docs.contains_key(&path) { self.remote.refused.insert(path.clone(), text); self.open_file(&path, window, cx); }
+                self.flash(&format!("{} changed on the other machine since you last saw it: nothing was overwritten. Choose which version to keep.", path.rsplit('/').next().unwrap_or("")), cx); cx.notify();
+            }
+            RemoteUi::Saved { path, err: Some(e), .. } => { self.flash(&format!("Not saved on the other machine ({}): {e}", path.rsplit('/').next().unwrap_or("")), cx); }
             RemoteUi::State { id, state } => {
                 // remembered for the globe's menu (named as that Mac calls itself)
                 if let LinkState::Online { host, .. } = &state {

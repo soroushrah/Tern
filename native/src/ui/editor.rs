@@ -25,7 +25,22 @@ pub struct Editors { pub docs: HashMap<String, Doc>,
     /// open files with unsaved edits whose file changed on disk since (the bar: Load the disk version / Keep mine)
     pub changed: std::collections::HashSet<String>,
     /// open files deleted on disk (the tab says so; saving puts the file back)
-    pub gone: std::collections::HashSet<String> }
+    pub gone: std::collections::HashSet<String>,
+    /// files open in a tab that are not text: a picture, or a card (Quick Look, Open with Default App…)
+    pub views: HashMap<String, View>,
+    /// tabs whose file could not be shown (not there, not readable): not tried again every frame
+    pub failed: std::collections::HashSet<String>,
+    /// unsaved edits of a file that was renamed or moved: put back in its editor when it opens under the new name
+    pub carry: HashMap<String, String>,
+    /// the texts sent to another machine for each file and not answered yet, oldest first (an answer with one of them
+    /// is this editor's own save, not another writer)
+    pub sent: HashMap<String, Vec<String>> }
+
+/// A tab for a file that is not text.
+#[derive(Clone, Debug, Default)]
+pub struct View { pub kind: crate::core::filetypes::Kind, pub size: Option<u64>, /** its content is UTF-8 text after all */ pub text_ok: bool,
+    /** why the editor cannot take it, when its name says text ("Larger than 5 MB…", "Not UTF-8 text") */ pub why: Option<String>,
+    /** the file's size and change time when it was read (it is read again only when they change) */ pub stamp: Option<(u64, u128)> }
 
 impl Editors {
     /// The document for a file, opened (read from disk) the first time.
@@ -51,18 +66,36 @@ impl Editors {
         self.docs.insert(path.to_string(), Doc { state, saved: text, _sub: sub });
     }
     /// New text of a file from another Mac: shown unless you have unsaved edits in it.
-    pub fn reload_text<V: 'static>(&mut self, path: &str, text: String, window: &mut Window, cx: &mut Context<V>) {
-        let Some(d) = self.docs.get_mut(path) else { return };
-        if d.state.read(cx).value().as_ref() != d.saved || text == d.saved { return }
+    /// The file's text from disk or the other machine, for an editor with no unsaved edits and no open question.
+    /// True when the editor took it.
+    pub fn reload_text<V: 'static>(&mut self, path: &str, text: String, window: &mut Window, cx: &mut Context<V>) -> bool {
+        if self.changed.contains(path) { return false }
+        let Some(d) = self.docs.get_mut(path) else { return false };
+        if d.state.read(cx).value().as_ref() != d.saved || text == d.saved { return false }
         d.state.update(cx, |s, cx| s.set_value(text.clone(), window, cx)); d.saved = d.state.read(cx).value().to_string();
+        true
+    }
+    /// The other machine wrote this text: it is the file's saved text now (edits made since stay unsaved).
+    pub fn confirm(&mut self, path: &str, text: &str) { if let Some(d) = self.docs.get_mut(path) { d.saved = text.to_string(); } }
+    /// Put this text in the editor as unsaved edits (a save that was refused: still the user's to keep).
+    pub fn set_unsaved<V: 'static>(&mut self, path: &str, text: String, window: &mut Window, cx: &mut Context<V>) {
+        if let Some(d) = self.docs.get_mut(path) { d.state.update(cx, |s, cx| s.set_value(text, window, cx)); }
+    }
+    /// Put this text in the editor as the file's saved text (the user chose the other machine's version).
+    pub fn set_text<V: 'static>(&mut self, path: &str, text: String, window: &mut Window, cx: &mut Context<V>) {
+        let Some(d) = self.docs.get_mut(path) else { return };
+        d.state.update(cx, |s, cx| s.set_value(text, window, cx)); d.saved = d.state.read(cx).value().to_string();
     }
     pub fn is_dirty(&self, path: &str, cx: &App) -> bool { self.docs.get(path).is_some_and(|d| d.state.read(cx).value().as_ref() != d.saved) }
     pub fn save(&mut self, path: &str, cx: &App) -> Result<(), String> {
         let Some(d) = self.docs.get_mut(path) else { return Ok(()) };
         let text = d.state.read(cx).value().to_string();
+        // a file of another machine counts as saved when that machine wrote it (RemoteUi::Saved → confirm); while a
+        // question about it is open (it changed there) nothing is sent: the user chooses first
+        if crate::core::remote::is_remote(path) { if self.changed.contains(path) { return Err("Choose which version to keep first: Load Their Version, Keep Mine or Discard Mine".into()) } { let v = self.sent.entry(path.to_string()).or_default(); v.push(text.clone()); if v.len() > 16 { v.remove(0); } } return fsx::write_file(path, &text) }
         fsx::write_file(path, &text)?; d.saved = text; self.changed.remove(path); self.gone.remove(path); Ok(())
     }
-    pub fn close(&mut self, path: &str) { self.docs.remove(path); self.changed.remove(path); self.gone.remove(path); }
+    pub fn close(&mut self, path: &str) { self.docs.remove(path); self.changed.remove(path); self.gone.remove(path); self.views.remove(path); self.failed.remove(path); self.sent.remove(path); if crate::core::remote::is_remote(path) { crate::core::remote::forget(path); } }
     /// The bar's choice for a file changed on disk while it had unsaved edits: the disk's text, or keep the edits
     /// (the next save writes them over the disk's).
     pub fn take_disk<V: 'static>(&mut self, path: &str, disk: bool, window: &mut Window, cx: &mut Context<V>) {
