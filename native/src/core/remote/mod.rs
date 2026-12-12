@@ -530,8 +530,8 @@ fn deliver(sid: String, ev: SessEv) {
                 let mut a = serde_json::json!({"n": v["n"]}); match r { Ok(t) => a["ok"] = serde_json::json!(t), Err(e) => a["err"] = serde_json::json!(e) }
                 let _ = call(&cwd, "tool_reply", a);
             });
+            return
         }
-        return
     } }
     let e = match ev { SessEv::Line(l) => EngineEv::Line(l), SessEv::Stderr(e) => EngineEv::Stderr(e), SessEv::Exited(c) => EngineEv::Exited(c), SessEv::Bytes(_) => return };
     if let Some(tx) = ENGINE_TX.lock().unwrap().as_ref() { let _ = tx.unbounded_send((sid, e)); }
@@ -1659,5 +1659,44 @@ mod base_tests {
         drop_link(&home.id); let _ = take_ui(); let _ = std::fs::remove_dir_all(&home.dir);
         if let Some(m) = UNANSWERED.lock().unwrap().as_mut() { m.remove(&path); }
         assert!(asked == 1 && now == "mine\n", "the file changed there since I last saw it and my save went over it with no question: {asked} question(s), the file has {now:?}");
+    }
+}
+
+#[cfg(test)]
+mod name_tests {
+    /// The name the other side sees for this machine: one line, never empty (on Linux its host name).
+    #[test]
+    fn this_machine_has_a_name() {
+        let n = super::computer_name();
+        assert!(!n.is_empty() && n == n.trim() && !n.contains('\n'), "{n:?}");
+        // Linux: the name in /etc/hostname when there is one (what `hostnamectl` sets)
+        #[cfg(not(target_os = "macos"))]
+        if let Some(h) = std::fs::read_to_string("/etc/hostname").ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) { assert_eq!(n, h); }
+    }
+}
+
+#[cfg(test)]
+mod ask_line_tests {
+    use super::*;
+    /// Review 0.6.1, finding M2: a line of the session that is not a question for the window, but has "tern_ask" in it
+    /// as a value (Claude searching Tern's own code: Grep with the pattern tern_ask), is part of the conversation.
+    #[test]
+    fn a_line_that_only_mentions_tern_ask_still_reaches_the_chat() {
+        use crate::core::engine::EngineEv;
+        let sid = format!("review-ask-{}", std::process::id());
+        let grep = r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t1","name":"Grep","input":{"pattern":"tern_ask"}}]}}"#;
+        for _ in 0..50 {
+            let (tx, mut rx) = futures::channel::mpsc::unbounded();
+            let old = ENGINE_TX.lock().unwrap().replace(tx);
+            for l in ["first", grep, "last"] { deliver(sid.clone(), SessEv::Line(l.to_string())); }
+            *ENGINE_TX.lock().unwrap() = old;
+            let mut got = vec![];
+            while let Ok(Some((s, ev))) = rx.try_next() { if let EngineEv::Line(l) = ev { if s == sid { got.push(l); } } }
+            // (another test started a session meanwhile and took the channel: once more)
+            if got.first().map(String::as_str) != Some("first") || got.last().map(String::as_str) != Some("last") { continue }
+            assert_eq!(got, vec!["first", grep, "last"], "the line with Claude's tool call was dropped");
+            return
+        }
+        panic!("the channel was never this test's");
     }
 }

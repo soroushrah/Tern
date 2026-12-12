@@ -107,22 +107,44 @@ fn trash_os(paths: &[String]) -> Result<Vec<(String, String)>, String> {
     }
     Ok(out)
 }
-/// Linux: the freedesktop.org Trash (~/.local/share/Trash: files/ and info/*.trashinfo), as GNOME's and KDE's file
-/// managers use it, so their Restore works too. Put back (⌘Z) renames the item back.
+/// Linux: the freedesktop.org Trash, as GNOME's and KDE's file managers use it (so their Restore works too): the home
+/// Trash (~/.local/share/Trash: files/ and info/*.trashinfo) for files on the home folder's disk, and on another disk
+/// that disk's own ($topdir/.Trash/$uid when an admin made a shared one, else $topdir/.Trash-$uid), never a copy
+/// across disks. Put back (⌘Z) renames the item back.
 #[cfg(not(target_os = "macos"))]
 fn trash_os(paths: &[String]) -> Result<Vec<(String, String)>, String> {
-    let home = std::env::var("XDG_DATA_HOME").map(std::path::PathBuf::from).unwrap_or_else(|_| Path::new(&std::env::var("HOME").unwrap_or_default()).join(".local/share"));
-    let (files, info) = (home.join("Trash/files"), home.join("Trash/info"));
-    std::fs::create_dir_all(&files).map_err(|e| e.to_string())?; std::fs::create_dir_all(&info).map_err(|e| e.to_string())?;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let home_data = std::env::var("XDG_DATA_HOME").map(std::path::PathBuf::from).unwrap_or_else(|_| Path::new(&std::env::var("HOME").unwrap_or_default()).join(".local/share"));
+    let uid = std::fs::metadata(std::env::var("HOME").unwrap_or("/".into())).map(|m| m.uid()).unwrap_or(0);
+    let dev_of = |p: &Path| std::fs::symlink_metadata(p).map(|m| m.dev()).ok();
     let mut out = vec![];
     for p in paths {
+        let path = Path::new(p);
+        // its own place (a link is trashed as itself: its folder's real path plus its own name)
+        let parent = path.parent().and_then(|d| std::fs::canonicalize(if d.as_os_str().is_empty() { Path::new(".") } else { d }).ok());
+        let abs = match (&parent, path.file_name()) { (Some(d), Some(n)) => d.join(n), _ => path.to_path_buf() };
+        let dev = dev_of(&abs).ok_or_else(|| format!("{}: not found", base(p)))?;
+        let home_dev = { let _ = std::fs::create_dir_all(&home_data); dev_of(&home_data) };
+        // which Trash: the home one on the same disk; else the top folder of the item's disk
+        let (trash, rel_to) = if home_dev == Some(dev) { (home_data.join("Trash"), None) } else {
+            let mut top = abs.parent().map(|x| x.to_path_buf()).unwrap_or_else(|| "/".into());
+            while let Some(up) = top.parent() { if dev_of(up) != Some(dev) { break } top = up.to_path_buf(); }
+            let shared = top.join(".Trash");
+            let sticky = std::fs::symlink_metadata(&shared).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink() && m.permissions().mode() & 0o1000 != 0);
+            let t = if sticky { shared.join(uid.to_string()) } else { top.join(format!(".Trash-{uid}")) };
+            if !t.exists() { std::fs::create_dir_all(&t).map_err(|e| format!("{}: there is no Trash on this disk and Tern cannot make one ({e})", base(p)))?; let _ = std::fs::set_permissions(&t, std::fs::Permissions::from_mode(0o700)); }
+            (t, Some(top))
+        };
+        let (files, info) = (trash.join("files"), trash.join("info"));
+        std::fs::create_dir_all(&files).map_err(|e| e.to_string())?; std::fs::create_dir_all(&info).map_err(|e| e.to_string())?;
         let name = free_name(|n| files.join(n).exists() || info.join(format!("{n}.trashinfo")).exists(), &base(p));
-        let abs = std::fs::canonicalize(p).map(|x| x.to_string_lossy().to_string()).unwrap_or(p.clone());
-        let enc: String = abs.bytes().map(|b| if b.is_ascii_alphanumeric() || b"/-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect();
+        // Path: absolute in the home Trash, relative to the disk's top folder in that disk's own
+        let shown = match &rel_to { Some(top) => abs.strip_prefix(top).map(|x| x.to_path_buf()).unwrap_or(abs.clone()), None => abs.clone() };
+        let enc: String = shown.to_string_lossy().bytes().map(|b| if b.is_ascii_alphanumeric() || b"/-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect();
         let when = std::process::Command::new("date").arg("+%Y-%m-%dT%H:%M:%S").output().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
         std::fs::write(info.join(format!("{name}.trashinfo")), format!("[Trash Info]\nPath={enc}\nDeletionDate={when}\n")).map_err(|e| e.to_string())?;
         let to = files.join(&name);
-        if let Err(e) = std::fs::rename(p, &to) { let _ = std::fs::remove_file(info.join(format!("{name}.trashinfo"))); return Err(format!("{}: {e}", base(p))) }
+        if let Err(e) = std::fs::rename(&abs, &to) { let _ = std::fs::remove_file(info.join(format!("{name}.trashinfo"))); return Err(format!("{}: {e}", base(p))) }
         out.push((p.clone(), to.to_string_lossy().to_string()));
     }
     Ok(out)
@@ -420,5 +442,137 @@ mod remote_tests {
         let dirs: Vec<String> = serde_json::from_value(op(&rdir, json!({"op": "dirs", "root": rdir})).unwrap()).unwrap();
         assert!(dirs.iter().any(|d| d.ends_with("/pkg/assets") && d.starts_with("tern://")), "{dirs:?}");
         let _ = std::fs::remove_dir_all(&here); let _ = std::fs::remove_dir_all(&home.dir);
+    }
+}
+
+/// Linux's Trash (freedesktop.org Trash specification 1.0): what file managers read (files/, info/*.trashinfo with
+/// Path and DeletionDate), a name that is taken, put back. A Trash of the test's own (XDG_DATA_HOME), never yours.
+#[cfg(all(test, not(target_os = "macos")))]
+mod linux_trash_tests {
+    use super::*;
+    /// One at a time: each points XDG_DATA_HOME at its own folder.
+    static XDG: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    /// `f(project folder, Trash folder)`, both new and on the same file system.
+    fn with_trash<T>(name: &str, f: impl FnOnce(&Path, &Path) -> T) -> T {
+        let _g = XDG.lock().unwrap_or_else(|e| e.into_inner());
+        let d = std::env::temp_dir().join(format!("tern-ltrash-{name}-{}", std::process::id())); let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("data")).unwrap(); std::fs::create_dir_all(d.join("proj")).unwrap();
+        let d = d.canonicalize().unwrap();
+        let old = std::env::var("XDG_DATA_HOME").ok();
+        unsafe { std::env::set_var("XDG_DATA_HOME", d.join("data")); }
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&d.join("proj"), &d.join("data/Trash"))));
+        unsafe { match old { Some(v) => std::env::set_var("XDG_DATA_HOME", v), None => std::env::remove_var("XDG_DATA_HOME") } }
+        let _ = std::fs::remove_dir_all(&d);
+        match r { Ok(v) => v, Err(e) => std::panic::resume_unwind(e) }
+    }
+    fn s(p: &Path) -> String { p.to_string_lossy().to_string() }
+    /// %41 → A (the Path key is written as in a URL).
+    fn unescape(t: &str) -> String {
+        let b = t.as_bytes(); let mut out = vec![]; let mut i = 0;
+        while i < b.len() { if b[i] == b'%' && i + 2 < b.len() { out.push(u8::from_str_radix(&t[i + 1..i + 3], 16).unwrap()); i += 3; } else { out.push(b[i]); i += 1; } }
+        String::from_utf8(out).unwrap()
+    }
+    /// A .trashinfo file's (Path as written, DeletionDate).
+    fn info(trash: &Path, name: &str) -> (String, String) {
+        let t = std::fs::read_to_string(trash.join("info").join(format!("{name}.trashinfo"))).unwrap_or_else(|e| panic!("{name}.trashinfo: {e}"));
+        assert_eq!(t.lines().next(), Some("[Trash Info]"), "the first line: {t:?}");
+        let key = |k: &str| t.lines().find_map(|l| l.strip_prefix(k)).unwrap_or_else(|| panic!("no {k} in {t:?}")).to_string();
+        (key("Path="), key("DeletionDate="))
+    }
+    fn names(d: &Path) -> Vec<String> { let mut v: Vec<String> = std::fs::read_dir(d).map(|rd| rd.flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect()).unwrap_or_default(); v.sort(); v }
+
+    #[test]
+    fn a_trashed_file_is_where_file_managers_look_and_comes_back() {
+        with_trash("layout", |proj, trash| {
+            let name = "my ünï file #1 100%.txt";
+            let f = proj.join(name); std::fs::write(&f, "kept").unwrap();
+            std::fs::create_dir_all(proj.join("pkg/inner")).unwrap(); std::fs::write(proj.join("pkg/inner/a.rs"), "fn a() {}").unwrap();
+            let t = trash_os(&[s(&f), s(&proj.join("pkg"))]).unwrap();
+            assert_eq!(t.len(), 2);
+            assert_eq!((t[0].0.as_str(), t[0].1.as_str()), (s(&f).as_str(), s(&trash.join("files").join(name)).as_str()), "where it was, where it is now");
+            assert!(!f.exists() && !proj.join("pkg").exists() && trash.join("files").join(name).exists() && trash.join("files/pkg/inner/a.rs").exists(), "moved, a folder whole");
+            let (path, date) = info(trash, name);
+            assert!(path.starts_with('/') && path.bytes().all(|b| b.is_ascii_alphanumeric() || b"/-_.~%".contains(&b)), "an absolute path, escaped as in a URL: {path}");
+            assert_eq!(unescape(&path), s(&f), "the place it was in");
+            assert!(regex::Regex::new(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d$").unwrap().is_match(&date), "YYYY-MM-DDThh:mm:ss, local time: {date:?}");
+            assert_eq!(unescape(&info(trash, "pkg").0), s(&proj.join("pkg")));
+            assert_eq!(names(&trash.join("info")), vec![format!("{name}.trashinfo"), "pkg.trashinfo".to_string()], "one .trashinfo for each, nothing else");
+            // put back (⌘Z): the items and nothing left in the Trash
+            untrash(&t).unwrap();
+            assert_eq!(std::fs::read_to_string(&f).unwrap(), "kept");
+            assert!(proj.join("pkg/inner/a.rs").exists(), "the folder is back");
+            assert!(names(&trash.join("files")).is_empty() && names(&trash.join("info")).is_empty(), "the Trash is empty again: {:?} {:?}", names(&trash.join("files")), names(&trash.join("info")));
+        });
+    }
+
+    #[test]
+    fn the_same_name_twice_keeps_both_and_each_goes_back_to_its_own_place() {
+        with_trash("clash", |proj, trash| {
+            for d in ["a", "b", "c"] { std::fs::create_dir_all(proj.join(d)).unwrap(); std::fs::write(proj.join(d).join("notes.txt"), d).unwrap(); }
+            let t = trash_os(&[s(&proj.join("a/notes.txt")), s(&proj.join("b/notes.txt")), s(&proj.join("c/notes.txt"))]).unwrap();
+            let in_trash = names(&trash.join("files"));
+            assert_eq!(in_trash.len(), 3, "none replaced another: {in_trash:?}");
+            for (was, now) in &t {
+                let n = base(now);
+                assert_eq!(unescape(&info(trash, &n).0), *was, "{n} remembers its own place");
+                assert_eq!(std::fs::read_to_string(now).unwrap(), base(&was[..was.len() - "/notes.txt".len()]), "and holds its own text");
+            }
+            // one more with that name gets one more name
+            std::fs::write(proj.join("a/notes.txt"), "second").unwrap();
+            let t2 = trash_os(&[s(&proj.join("a/notes.txt"))]).unwrap();
+            assert!(!in_trash.contains(&base(&t2[0].1)), "a new name: {}", t2[0].1);
+            untrash(&t2).unwrap(); std::fs::remove_file(proj.join("a/notes.txt")).unwrap();
+            untrash(&t).unwrap();
+            for d in ["a", "b", "c"] { assert_eq!(std::fs::read_to_string(proj.join(d).join("notes.txt")).unwrap(), d, "back in {d}"); }
+            assert!(names(&trash.join("files")).is_empty() && names(&trash.join("info")).is_empty());
+        });
+    }
+
+    #[test]
+    fn what_cannot_be_trashed_leaves_nothing_behind_in_the_trash() {
+        with_trash("fail", |proj, trash| {
+            let e = trash_os(&[s(&proj.join("not there.txt"))]).unwrap_err();
+            assert!(e.starts_with("not there.txt: "), "{e}");
+            assert!(names(&trash.join("files")).is_empty() && names(&trash.join("info")).is_empty(), "no .trashinfo without its file");
+            // put back does not overwrite a file made in the meantime
+            let f = proj.join("a.txt"); std::fs::write(&f, "old").unwrap();
+            let t = trash_os(&[s(&f)]).unwrap();
+            std::fs::write(&f, "new").unwrap();
+            assert!(untrash(&t).is_err(), "the name is taken");
+            assert_eq!(std::fs::read_to_string(&f).unwrap(), "new");
+            assert_eq!(std::fs::read_to_string(&t[0].1).unwrap(), "old", "still in the Trash");
+            assert_eq!(names(&trash.join("info")), vec!["a.txt.trashinfo".to_string()], "with its .trashinfo");
+        });
+    }
+
+    /// Review 0.6.1, finding L1: the home Trash is on one file system, a project is often on another (/srv, /mnt, a
+    /// Docker volume, /workspaces in a codespace). A rename cannot cross them, so nothing there can be deleted.
+    /// Run it with a folder on another file system: `TERN_TEST_OTHER_FS=/mnt/other cargo test other_file_system -- --ignored`.
+    #[test]
+    fn a_file_on_another_file_system_can_be_trashed_and_put_back() {
+        let other = std::env::var("TERN_TEST_OTHER_FS").expect("TERN_TEST_OTHER_FS: a folder on another file system than the temporary folder");
+        with_trash("xdev", |_, trash| {
+            let f = Path::new(&other).join(format!("tern-xdev-{}.txt", std::process::id())); std::fs::write(&f, "far").unwrap();
+            let t = trash_os(&[s(&f)]);
+            let _ = std::fs::remove_file(&f);
+            let t = t.expect("trashed");
+            assert!(!t[0].1.is_empty() && Path::new(&t[0].1).exists(), "in a Trash: {t:?}");
+            untrash(&t).expect("put back");
+            assert_eq!(std::fs::read_to_string(&f).unwrap(), "far");
+            let _ = std::fs::remove_file(&f); let _ = trash;
+        });
+    }
+
+    /// Review 0.6.1, finding L4: the Path of a trashed link must be the link's own place, not what it points to
+    /// (a file manager's Restore would put the link where the real file is).
+    #[test]
+    fn a_trashed_link_remembers_its_own_place() {
+        with_trash("link", |proj, trash| {
+            std::fs::create_dir_all(proj.join("real")).unwrap(); std::fs::write(proj.join("real/config.yml"), "x").unwrap();
+            std::os::unix::fs::symlink(proj.join("real/config.yml"), proj.join("current.yml")).unwrap();
+            let t = trash_os(&[s(&proj.join("current.yml"))]).unwrap();
+            assert!(proj.join("real/config.yml").exists(), "the real file stays");
+            assert_eq!(unescape(&info(trash, &base(&t[0].1)).0), s(&proj.join("current.yml")));
+        });
     }
 }

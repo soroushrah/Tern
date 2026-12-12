@@ -101,8 +101,73 @@ mod tests {
     }
 }
 
-/// The user's login shell (its PATH, version managers, aliases): $SHELL, else zsh on a Mac and bash elsewhere.
+/// The shell Tern runs its own commands with (`<shell> -lc <command>`: Doctor, `!command`, the status line, finding
+/// claude): zsh on a Mac, as always; on Linux the user's when it speaks sh (bash, zsh, sh, dash, ksh), else bash, else
+/// sh (fish, tcsh or nushell do not run these commands; a service account's nologin runs nothing).
 pub fn login_shell() -> String {
-    std::env::var("SHELL").ok().filter(|s| !s.is_empty() && std::path::Path::new(s).exists())
-        .unwrap_or_else(|| if cfg!(target_os = "macos") { "/bin/zsh".into() } else if std::path::Path::new("/bin/bash").exists() { "/bin/bash".into() } else { "/bin/sh".into() })
+    if cfg!(target_os = "macos") { return "/bin/zsh".into() }
+    let sh_like = |p: &str| matches!(std::path::Path::new(p).file_name().and_then(|n| n.to_str()), Some("bash" | "zsh" | "sh" | "dash" | "ksh" | "mksh"));
+    std::env::var("SHELL").ok().filter(|s| sh_like(s) && std::path::Path::new(s).exists())
+        .unwrap_or_else(|| if std::path::Path::new("/bin/bash").exists() { "/bin/bash".into() } else { "/bin/sh".into() })
+}
+/// The user's own shell for a terminal (any shell they chose, fish included); a service account's nologin or false
+/// gets login_shell's.
+pub fn user_shell() -> String {
+    std::env::var("SHELL").ok().filter(|s| !s.is_empty() && std::path::Path::new(s).exists() && !s.ends_with("nologin") && !s.ends_with("/false"))
+        .unwrap_or_else(login_shell)
+}
+
+/// The shell Tern runs commands with on Linux (`<shell> -lc <command>`): the user's when it can be used, else bash,
+/// else sh — a new server often has no zsh, and a service has no $SHELL.
+#[cfg(all(test, not(target_os = "macos")))]
+mod linux_shell_tests {
+    use super::login_shell;
+    /// One at a time: they change $SHELL.
+    static SHELL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    fn with_shell<T>(v: Option<&str>, f: impl FnOnce() -> T) -> T {
+        let _g = SHELL.lock().unwrap_or_else(|e| e.into_inner());
+        let old = std::env::var("SHELL").ok();
+        unsafe { match v { Some(v) => std::env::set_var("SHELL", v), None => std::env::remove_var("SHELL") } }
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+        unsafe { match old { Some(v) => std::env::set_var("SHELL", v), None => std::env::remove_var("SHELL") } }
+        match r { Ok(v) => v, Err(e) => std::panic::resume_unwind(e) }
+    }
+    fn says_hi(shell: &str) -> bool { std::process::Command::new(shell).args(["-lc", "echo hi"]).output().is_ok_and(|o| String::from_utf8_lossy(&o.stdout).trim() == "hi") }
+
+    #[test]
+    fn without_a_shell_of_the_users_it_is_bash_or_sh() {
+        for v in [None, Some("/no/such/shell")] {
+            let s = with_shell(v, login_shell);
+            assert!(s == "/bin/bash" || s == "/bin/sh", "$SHELL = {v:?}: {s}");
+            assert!(std::path::Path::new(&s).exists() && says_hi(&s), "{s} runs a command");
+        }
+        // the user's own shell when there is one
+        assert_eq!(with_shell(Some("/bin/sh"), login_shell), "/bin/sh");
+    }
+
+    /// Review 0.6.1, finding L2: an account made for a service has /usr/sbin/nologin (or /bin/false) as its shell;
+    /// it exists, so it is taken, and every command "runs" it instead.
+    #[test]
+    fn an_account_without_a_login_shell_still_runs_commands() {
+        let no = ["/usr/sbin/nologin", "/sbin/nologin", "/bin/false", "/usr/bin/false"].into_iter().find(|p| std::path::Path::new(p).exists()).expect("nologin or false");
+        let s = with_shell(Some(no), login_shell);
+        assert!(says_hi(&s), "$SHELL = {no}: `{s} -lc 'echo hi'` does not run the command");
+    }
+}
+
+/// Review 0.6.1, finding M1: Tern's own commands (Doctor, the formatter's set-up, the status line, finding claude) are
+/// written for sh / zsh / bash. Up to 0.6.0 a Mac ran them with /bin/zsh; now they go to $SHELL, whatever it is.
+#[cfg(test)]
+mod own_commands_tests {
+    #[test]
+    fn terns_own_commands_run_whatever_the_users_shell_is() {
+        // tcsh is on every Mac; fish where it is installed
+        let Some(sh) = ["/bin/tcsh", "/usr/bin/tcsh", "/opt/homebrew/bin/fish", "/usr/local/bin/fish", "/usr/bin/fish"].into_iter().find(|p| std::path::Path::new(p).exists()) else { eprintln!("no tcsh or fish here to try with: skipped"); return };
+        let old = std::env::var("SHELL").ok();
+        unsafe { std::env::set_var("SHELL", sh); }
+        // the formatter's set-up for Python (src-tauri/src/extras.rs formatter_install_script), without the install
+        let out = crate::core::files::shell_exec("/", "if command -v sh >/dev/null 2>&1; then echo found; else echo missing; fi");
+        unsafe { match old { Some(v) => std::env::set_var("SHELL", v), None => std::env::remove_var("SHELL") } }
+        assert_eq!(out.as_deref().map(str::trim), Ok("found"), "with $SHELL = {sh}");
+    }
 }

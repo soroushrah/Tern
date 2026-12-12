@@ -396,7 +396,7 @@ fn spawn_pty(inner: &Arc<Inner>, key: &str, tid: &str, cwd: &str, cmd: Option<&s
     use portable_pty::{native_pty_system, CommandBuilder, PtySize};
     use std::io::Read;
     let pair = native_pty_system().openpty(PtySize { rows: rows.max(2), cols: cols.max(10), pixel_width: 0, pixel_height: 0 }).map_err(|e| e.to_string())?;
-    let mut c = CommandBuilder::new(crate::core::fsx::login_shell());
+    let mut c = CommandBuilder::new(crate::core::fsx::user_shell());
     c.arg("-l"); if let Some(x) = cmd { c.arg("-i"); c.arg("-c"); c.arg(x); }
     c.cwd(cwd); c.env("TERM", "xterm-256color"); c.env("PATH", crate::backend::extras::full_path());
     // builds (Gradle, Xcode) need this Mac's JDK and SDK

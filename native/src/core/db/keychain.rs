@@ -28,19 +28,49 @@ pub fn get(id: &str) -> Option<String> {
 pub fn remove(id: &str) { if mem() { if let Some(m) = MEM.lock().unwrap().as_mut() { m.remove(id); } return } #[cfg(not(target_os = "macos"))] { let _ = file_set(id, None); return } #[allow(unreachable_code)] let _ = Command::new("/usr/bin/security").args(["delete-generic-password", "-s", SERVICE, "-a", id]).stdout(Stdio::null()).stderr(Stdio::null()).status(); }
 
 /// Linux has no Keychain: passwords are kept in one file only this user can read (~/.tern/native/secrets.json,
-/// mode 600; its folder 700), never in Tern's state or a project.
+/// mode 600; a folder Tern makes for it, 700), never in Tern's state or a project. Saves take turns (a lock in this
+/// program and a file lock for others: a second window, a server's guests), each writes a temporary file of its own
+/// and renames it into place; a file that cannot be read is kept aside, never replaced by an empty one.
 #[cfg(not(target_os = "macos"))]
 fn secrets_path() -> std::path::PathBuf { crate::core::store::state_path().parent().map(|p| p.join("secrets.json")).unwrap_or_else(|| "secrets.json".into()) }
 #[cfg(not(target_os = "macos"))]
-fn file_all() -> std::collections::HashMap<String, String> { std::fs::read_to_string(secrets_path()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default() }
+fn file_all() -> std::collections::HashMap<String, String> { read_all().unwrap_or_default() }
+/// The passwords, or why they cannot be read (a missing file is none).
+#[cfg(not(target_os = "macos"))]
+fn read_all() -> Result<std::collections::HashMap<String, String>, String> {
+    match std::fs::read_to_string(secrets_path()) {
+        Ok(t) => serde_json::from_str(&t).map_err(|e| format!("the passwords file cannot be read ({e})")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Default::default()),
+        Err(e) => Err(format!("the passwords file cannot be read ({e})")),
+    }
+}
+#[cfg(not(target_os = "macos"))]
+static SAVING: std::sync::Mutex<()> = std::sync::Mutex::new(());
 #[cfg(not(target_os = "macos"))]
 fn file_set(id: &str, password: Option<&str>) -> Result<(), String> {
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-    let mut all = file_all();
-    match password { Some(p) => { all.insert(id.to_string(), p.to_string()); } None => { all.remove(id); } }
+    let _turn = SAVING.lock().unwrap_or_else(|e| e.into_inner());
     let path = secrets_path();
-    if let Some(d) = path.parent() { std::fs::create_dir_all(d).map_err(|e| e.to_string())?; let _ = std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o700)); }
-    let tmp = path.with_extension("tmp");
-    { use std::io::Write; let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp).map_err(|e| e.to_string())?; f.write_all(serde_json::to_string(&all).unwrap_or_default().as_bytes()).map_err(|e| e.to_string())?; }
-    std::fs::rename(&tmp, &path).map_err(|e| format!("Could not save the password: {e}"))
+    if let Some(d) = path.parent() { if !d.exists() { std::fs::create_dir_all(d).map_err(|e| e.to_string())?; let _ = std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o700)); } }
+    // other programs (a second window, a server) take turns through a lock file beside it
+    let lock = std::fs::OpenOptions::new().write(true).create(true).truncate(false).mode(0o600).open(path.with_extension("lock")).map_err(|e| e.to_string())?;
+    lock.lock().map_err(|e| e.to_string())?;
+    let mut all = match read_all() {
+        Ok(m) => m,
+        // unreadable: kept aside as it is (its passwords may still be recovered), then a new file
+        Err(_) => { let aside = path.with_extension("json.unreadable"); let _ = std::fs::rename(&path, &aside); Default::default() }
+    };
+    match password { Some(p) => { all.insert(id.to_string(), p.to_string()); } None => { all.remove(id); } }
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let tmp = path.with_extension(format!("tmp-{}-{}", std::process::id(), N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+    let r = (|| {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp).map_err(|e| e.to_string())?;
+        f.write_all(serde_json::to_string(&all).unwrap_or_default().as_bytes()).map_err(|e| e.to_string())?;
+        f.sync_all().map_err(|e| e.to_string())?;
+        std::fs::rename(&tmp, &path).map_err(|e| e.to_string())
+    })();
+    if r.is_err() { let _ = std::fs::remove_file(&tmp); }
+    let _ = lock.unlock();
+    r.map_err(|e| format!("Could not save the password: {e}"))
 }
