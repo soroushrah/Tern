@@ -1571,6 +1571,43 @@ fn wait_live(cx: &mut TestAppContext, h: AnyWindowHandle, what: &str, f: impl Fn
     }
     panic!("never happened: {what}");
 }
+/// Automations of a server project (0.6.6): saved there, shown here, Run now runs there; one this window had for that
+/// project before moves there by itself.
+#[gpui_kit::test]
+fn a_server_projects_automations_live_on_the_server(cx: &mut TestAppContext) {
+    let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let home = crate::core::remote::testkit::home("auto-ui", "/usr/bin/false");
+    let shop = home.dir.join("shop"); std::fs::create_dir_all(&shop).unwrap();
+    let root_h = shop.to_string_lossy().to_string();
+    let (h, ws) = open(cx, state(json!([{"kind":"user","text":"hi"}]), json!({})));
+    frame(cx, h);
+    let _ = crate::core::remote::link(&home.id);
+    wait_for(cx, h, "connected", |cx| cx.read(|cx| ws.read(cx).remote.states.get(&home.id).is_some_and(|s| s.online())));
+    let root = crate::core::remote::join(&home.id, &root_h);
+    cx.update(|cx| ws.update(cx, |w, cx| w.remote_open_folder(&root, cx)));
+    frame(cx, h);
+    // one made in this window before 0.6.6 for that project
+    let old: crate::core::automation::Automation = serde_json::from_value(json!({ "id": "au-old", "name": "Old one", "enabled": false, "project": root, "trigger": { "kind": "manual" }, "steps": [{ "kind": "notify", "text": "hi" }] })).unwrap();
+    cx.update(|cx| ws.update(cx, |w, _| w.saved.automations.push(old)));
+    let sync = |cx: &mut TestAppContext| { cx.update(|cx| ws.update(cx, |w, cx| { w.remote.synced.clear(); w.remote_sessions_sync(&root, cx); })); wait_for(cx, h, "read", |cx| cx.read(|cx| !ws.read(cx).remote.syncing.contains(&root))); };
+    sync(cx);
+    let there = || crate::core::remote::serverauto::load(&home.host.inner_arc(), &root_h);
+    for _ in 0..50 { if !there().automations.is_empty() { break } std::thread::sleep(std::time::Duration::from_millis(50)); }
+    assert!(there().automations.iter().any(|a| a.id == "au-old" && a.project.as_deref() == Some(root_h.as_str())), "moved to the machine: {:?}", there().automations);
+    // a new one saved from here: on the machine, with this Mac's time zone
+    let new: crate::core::automation::Automation = serde_json::from_value(json!({ "id": "", "name": "Nightly", "enabled": false, "project": root, "trigger": { "kind": "manual" }, "steps": [{ "kind": "notify", "text": "done" }] })).unwrap();
+    let id = cx.update(|cx| ws.update(cx, |w, cx| w.auto_save(new, cx)));
+    let a = there().automations.into_iter().find(|a| a.id == id).expect("saved on the machine");
+    assert!(!a.tz.is_empty(), "its time zone kept");
+    // shown here as it is there, and Run now runs there
+    sync(cx);
+    assert!(cx.read(|cx| ws.read(cx).saved.automations.iter().any(|a| a.id == id && a.project.as_deref() == Some(root.as_str()))));
+    let rid = cx.update(|cx| ws.update(cx, |w, cx| w.auto_start(&id, crate::core::automation::Item { id: "x".into(), title: "Now".into(), ..Default::default() }, false, cx))).expect("started there");
+    for _ in 0..100 { if there().automations.iter().find(|a| a.id == id).is_some_and(|a| a.runs.iter().any(|r| r.id == rid && r.status == "done")) { break } std::thread::sleep(std::time::Duration::from_millis(50)); }
+    assert!(there().automations.iter().find(|a| a.id == id).is_some_and(|a| a.runs.iter().any(|r| r.id == rid && r.status == "done")), "the run ran on the machine");
+    crate::core::remote::drop_link(&home.id); let _ = crate::core::remote::take_ui();
+}
+
 /// The machine runs the team (0.6.5): a task handed out there shows on the laptop as it goes, with its Inbox item;
 /// approving it on the laptop approves it there.
 #[gpui_kit::test]
