@@ -4444,7 +4444,6 @@ fn rv65_done(home: &crate::core::remote::testkit::Home, phone: &crate::core::rem
 /// project". tern_new_session with a task answers "The task was not sent", the fresh review says it is reviewing and
 /// nothing runs, and a manager cannot add workers by itself.
 #[gpui_kit::test]
-#[ignore = "review 0.6.5: B10 a session added from the laptop cannot be handed a task on the machine"]
 fn review_065_a_worker_added_on_the_laptop_can_be_handed_a_task(cx: &mut TestAppContext) {
     let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let (home, _h, ws, _root, _root_h, phone, _evs, bin, _pump) = rv65_team_window(cx, "rv65-new");
@@ -4462,7 +4461,6 @@ fn review_065_a_worker_added_on_the_laptop_can_be_handed_a_task(cx: &mut TestApp
 /// sent to the manager by the laptop ("Tern's checks: not run (the project is on another Mac)"), and a task that is
 /// working there is failed here with an Inbox item "Interrupted: Tern was closed while this was working".
 #[gpui_kit::test]
-#[ignore = "review 0.6.5: B11 on start the laptop sends the machine's held reports itself and fails its working tasks"]
 fn review_065_starting_tern_leaves_the_machines_team_alone(cx: &mut TestAppContext) {
     use crate::core::team::{InboxItem, TeamTask};
     let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -4496,7 +4494,6 @@ fn review_065_starting_tern_leaves_the_machines_team_alone(cx: &mut TestAppConte
 /// result, "… asks you") is in the window's list only, and the next read of the machine's team (every 30 s) replaces
 /// the whole list: the item is gone.
 #[gpui_kit::test]
-#[ignore = "review 0.6.5: B12 the mirror of the machine's Inbox removes what the window's automations put there"]
 fn review_065_an_automations_inbox_item_stays_in_a_server_project(cx: &mut TestAppContext) {
     use crate::core::team::InboxItem;
     let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -4513,7 +4510,6 @@ fn review_065_an_automations_inbox_item_stays_in_a_server_project(cx: &mut TestA
 /// server project's files as tern://<machine>/…: the chip shows the whole path and a click opens a file of that name
 /// on the laptop (none).
 #[gpui_kit::test]
-#[ignore = "review 0.6.5: B13 an Inbox item's files of a server project are the machine's own paths: the chips open nothing"]
 fn review_065_the_files_of_an_inbox_item_open_on_the_machine(cx: &mut TestAppContext) {
     let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let (home, _h, ws, root, _root_h, phone, _evs, bin, _pump) = rv65_team_window(cx, "rv65-files");

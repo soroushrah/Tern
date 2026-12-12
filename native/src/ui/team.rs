@@ -65,6 +65,21 @@ impl Workspace {
     /// and, when asked, its own git worktree (so it never edits the same files as the others).
     pub fn team_new_session(&mut self, pid: &str, title: &str, model: Option<String>, effort: Option<String>, mode: Option<String>, worktree: bool, cx: &mut Context<Self>) -> Result<String, String> {
         let p = self.project_by_id(pid).cloned().ok_or("No such project")?;
+        // the machine runs this project's team: the session is made there (tasks can go to it at once), shown here
+        if let Some(root) = self.server_team(pid) {
+            let host_root = crate::core::remote::split(&root).map(|x| x.1.to_string()).unwrap_or_default();
+            let sid = crate::core::remote::call(&root, "team_new_session", serde_json::json!({ "root": host_root, "title": title, "model": model.clone().unwrap_or_default(), "effort": effort.clone().unwrap_or_default(), "mode": mode.clone().unwrap_or_default() }))?.as_str().unwrap_or("").to_string();
+            if sid.is_empty() { return Err("The other machine did not add it".into()) }
+            let mut s: Session = crate::ui::chat::logic::blank_session(self, if title.trim().is_empty() { format!("Worker {}", p.sessions.len() + 1) } else { title.trim().chars().take(40).collect() });
+            s.id = sid.clone(); s.named = true; s.remote_title = s.title.clone();
+            if let Some(m) = model.filter(|m| !m.is_empty()) { s.model_pref = Some(m); }
+            if let Some(e) = effort.filter(|e| !e.is_empty()) { s.effort = Some(e); }
+            if let Some(m) = mode.filter(|m| !m.is_empty()) { s.mode = m; }
+            let _ = worktree;
+            if let Some(q) = self.project_by_id_mut(pid) { q.sessions.push(s); }
+            self.chat.dirty = true; cx.notify();
+            return Ok(sid)
+        }
         let n = p.sessions.len();
         let mut s: Session = crate::ui::chat::logic::blank_session(self, if title.trim().is_empty() { format!("Worker {}", n + 1) } else { title.trim().chars().take(40).collect() });
         s.named = true;
@@ -90,13 +105,21 @@ impl Workspace {
         let (id, _) = crate::core::remote::split(&root)?;
         crate::core::remote::link(id).ok().filter(|l| l.has("server_team")).map(|_| root)
     }
+    /// The team of this project may live on another machine (it does, or the connection has not said yet): this window
+    /// never acts on its copy (it would send reports or fail tasks the machine handles).
+    pub fn team_elsewhere(&self, pid: &str) -> bool {
+        let Some(root) = self.project_by_id(pid).map(|p| p.root.clone()) else { return false };
+        let Some((id, _)) = crate::core::remote::split(&root) else { return false };
+        match crate::core::remote::link(id) { Ok(l) => !l.state().online() || l.has("server_team"), Err(_) => true }
+    }
     pub fn team_send(&mut self, pid: &str, from: Option<&str>, to: &str, title: &str, brief: &str, run: Option<String>, cx: &mut Context<Self>) -> Result<TeamTask, String> {
         // the machine runs this project's team: the task is handed there (the mirror shows it at once)
         if let Some(root) = self.server_team(pid) {
-            let v = crate::core::remote::call(&root, "team_send", serde_json::json!({ "root": root, "from": from.unwrap_or(""), "to": to, "title": title, "brief": brief }))?;
+            let v = crate::core::remote::call(&root, "team_send", serde_json::json!({ "root": root, "from": from.unwrap_or(""), "to": to, "title": title, "brief": brief, "run": run }))?;
             let t: TeamTask = serde_json::from_value(v).map_err(|e| e.to_string())?;
+            let mut t = t; t.run = run;
             if let Some(q) = self.project_by_id_mut(pid) { q.team.push(t.clone()); }
-            let _ = run; cx.notify();
+            cx.notify();
             return Ok(t)
         }
         if from == Some(to) { return Err("A session cannot hand a task to itself".into()) }
@@ -111,7 +134,7 @@ impl Workspace {
     pub fn team_deliver(&mut self, sid: &str, cx: &mut Context<Self>) {
         let Some(s) = self.sess(sid).cloned() else { return };
         // (the machine runs this project's team itself)
-        if self.proj_of(sid).is_some_and(|p| self.server_team(&p.id.clone()).is_some()) { return }
+        if self.proj_of(sid).is_some_and(|p| self.team_elsewhere(&p.id.clone())) { return }
         if matches!(s.convo.status, Status::Working | Status::Waiting) { return }
         let Some(pid) = self.proj_of(sid).map(|p| p.id.clone()) else { return };
         let working = self.project_by_id(&pid).is_some_and(|p| p.team.iter().any(|t| t.to == sid && t.status == "working"));
@@ -134,7 +157,7 @@ impl Workspace {
     pub fn team_turn_end_ex(&mut self, sid: &str, failed: bool, stopped: bool, cx: &mut Context<Self>) {
         let Some(p) = self.proj_of(sid).cloned() else { return };
         // the machine runs this project's team: its tasks, reports and checks happen there (the mirror shows them)
-        if self.server_team(&p.id).is_some() { self.auto_session_done(&p.id, sid, cx); let _ = (failed, stopped); return }
+        if self.team_elsewhere(&p.id) { self.auto_session_done(&p.id, sid, cx); let _ = (failed, stopped); return }
         let Some(s) = self.sess(sid).cloned() else { return };
         if stopped {
             // a task stopped by the user stays its task for a moment: a correction sent now (Esc, then a new message) goes
@@ -232,7 +255,7 @@ impl Workspace {
     /// whoever handed it out hears it, its run ends; nothing is checked or sent back.
     pub fn team_task_died(&mut self, sid: &str, why: &str, cx: &mut Context<Self>) {
         let Some(p) = self.proj_of(sid).cloned() else { return };
-        if self.server_team(&p.id).is_some() { return }
+        if self.team_elsewhere(&p.id) { return }
         let Some(t) = p.team.iter().find(|t| t.to == sid && t.status == "working").cloned() else { return };
         let so_far = self.sess(sid).map(|s| team::last_answer(&s.convo.msgs)).unwrap_or_default();
         let report = if so_far.trim().is_empty() { why.to_string() } else { format!("{why}\n\nWhat it had said so far:\n{so_far}") };

@@ -72,7 +72,7 @@ impl Workspace {
         // the team's own upkeep (no Claude calls): what a quit left, tasks whose session died
         if !self.auto.reconciled { self.auto.reconciled = true; self.team_reconcile(cx); }
         let busy = |w: &Self, sid: &str| w.sess(sid).is_some_and(|s| matches!(s.convo.status, crate::core::session::Status::Working | crate::core::session::Status::Waiting));
-        let idle: Vec<(String, String)> = self.saved.projects.iter().flat_map(|p| p.team.iter()).filter(|t| t.status == "working").filter(|t| !busy(self, &t.to) && !self.checkpoint_pending(&t.to)).map(|t| (t.id.clone(), t.to.clone())).collect();
+        let idle: Vec<(String, String)> = self.saved.projects.iter().filter(|p| !self.team_elsewhere(&p.id)).flat_map(|p| p.team.iter()).filter(|t| t.status == "working").filter(|t| !busy(self, &t.to) && !self.checkpoint_pending(&t.to)).map(|t| (t.id.clone(), t.to.clone())).collect();
         // looks in a row: 2 (20–40 s), or 4 after the user's Stop (time to type a correction)
         let counts: std::collections::HashMap<String, u32> = idle.iter().map(|(id, _)| (id.clone(), self.auto.suspect.get(id).copied().unwrap_or(0) + 1)).collect();
         let dead: Vec<String> = idle.iter().filter(|(id, s)| counts[id] >= if self.chat.user_stopped.contains(s) { 4 } else { 2 }).map(|(_, s)| s.clone()).collect();
@@ -208,7 +208,8 @@ impl Workspace {
         let boot = if self.auto.boot == 0 { au::now() } else { self.auto.boot };
         let busy = |w: &Self, sid: &str| w.sess(sid).is_some_and(|s| matches!(s.convo.status, crate::core::session::Status::Working | crate::core::session::Status::Waiting));
         let mut cut: Vec<(String, crate::core::team::TeamTask)> = vec![];
-        for p in &self.saved.projects { for t in p.team.iter().filter(|t| t.status == "working" && t.created < boot) { if !busy(self, &t.to) { cut.push((p.id.clone(), t.clone())); } } }
+        // (a project whose team lives on another machine is left to it)
+        for p in &self.saved.projects { if self.team_elsewhere(&p.id) { continue } for t in p.team.iter().filter(|t| t.status == "working" && t.created < boot) { if !busy(self, &t.to) { cut.push((p.id.clone(), t.clone())); } } }
         for p in self.saved.projects.iter_mut() { for t in p.team.iter_mut() { t.waiter = false; } }
         const WHY: &str = "Interrupted: Tern was closed while this was working. Send it again to redo it.";
         for (pid, t) in &cut {
@@ -219,9 +220,9 @@ impl Workspace {
         let queued = |rid: &str| self.saved.projects.iter().flat_map(|p| p.team.iter()).any(|t| t.run.as_deref() == Some(rid) && t.status == "sent");
         let runs: Vec<(String, String, bool)> = self.saved.automations.iter().flat_map(|a| a.runs.iter().filter(|r| r.started < boot && (r.status == "running" || (r.status == "waiting" && !matches!(a.steps.get(r.at), Some(Step::AskMe { .. })) && !queued(&r.id)))).map(|r| (a.id.clone(), r.id.clone(), r.dry)).collect::<Vec<_>>()).collect();
         for (aid, rid, _) in runs { self.auto_finish(&aid, &rid, "failed", "Interrupted: Tern was closed while this ran. Run again with this item to redo it.", cx); }
-        let held: Vec<(String, String)> = self.saved.projects.iter().flat_map(|p| p.inbox.iter().filter(|i| i.hold.is_some()).map(|i| (p.id.clone(), i.id.clone()))).collect();
+        let held: Vec<(String, String)> = self.saved.projects.iter().filter(|p| !self.team_elsewhere(&p.id)).flat_map(|p| p.inbox.iter().filter(|i| i.hold.is_some()).map(|i| (p.id.clone(), i.id.clone()))).collect();
         for (pid, iid) in held { self.team_verify(&pid, &iid, cx); }
-        let waiting: Vec<String> = self.saved.projects.iter().flat_map(|p| p.team.iter().filter(|t| t.status == "sent").map(|t| t.to.clone())).collect::<std::collections::BTreeSet<_>>().into_iter().collect();
+        let waiting: Vec<String> = self.saved.projects.iter().filter(|p| !self.team_elsewhere(&p.id)).flat_map(|p| p.team.iter().filter(|t| t.status == "sent").map(|t| t.to.clone())).collect::<std::collections::BTreeSet<_>>().into_iter().collect();
         for sid in waiting { if !busy(self, &sid) { self.team_deliver(&sid, cx); } }
         self.persist(); cx.notify();
     }

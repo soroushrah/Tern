@@ -3542,7 +3542,7 @@ while read l; do
     *"Report from"*) say "thanks"; ok;;
     *control_request*) :;;
     *SILENT*) echo '{"type":"result","subtype":"error_during_execution","is_error":true,"result":""}';;
-    *STOPME*) edit "half way there"; echo '{"type":"result","subtype":"error_during_execution","is_error":true,"terminal_reason":"aborted_tools","result":""}';;
+    *STOPME*) sleep 1; edit "half way there"; echo '{"type":"result","subtype":"error_during_execution","is_error":true,"terminal_reason":"aborted_tools","result":""}';;
     *DIE*) exit 3;;
     *SLOW*) sleep 4; say "slow work done"; ok;;
     *SHELL*) echo changed > b.txt; echo '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"b1","name":"Bash","input":{"command":"echo changed > b.txt"}},{"type":"text","text":"done by a shell command"}]}}'; ok;;
@@ -3593,7 +3593,6 @@ done
     /// reduced), so "the answer of the last turn" is the last text Claude ever wrote. A turn that ends with no text (an
     /// API error, a stop) reports the answer of the turn before as its own.
     #[test]
-    #[ignore = "review 0.6.5: B3 a task that ends with no answer text reports the answer of the turn before"]
     fn review_065_a_turn_with_no_answer_does_not_report_the_turn_before() {
         let _one = RV64_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         super::rt().block_on(async {
@@ -3616,7 +3615,6 @@ done
     /// ends such a task as stopped: no checks, no fix round, the next task not started. Here it is "done": its half
     /// work goes to the Inbox as finished, is checked, and is sent back to be fixed.
     #[test]
-    #[ignore = "review 0.6.5: B4 a worker the user stopped is reported as done, checked and sent back to be fixed"]
     fn review_065_a_worker_the_user_stopped_is_not_done() {
         let _one = RV64_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         super::rt().block_on(async {
@@ -3642,7 +3640,6 @@ done
     /// a restart): no result line comes, so nothing ends the task. It stays "working" for good, nobody hears of it,
     /// and no later task of that session is ever handed out (a session with a working task gets no other).
     #[test]
-    #[ignore = "review 0.6.5: B1 a worker whose Claude exits mid-task keeps its task for good and gets no other"]
     fn review_065_a_worker_whose_claude_exits_does_not_keep_its_task_for_good() {
         let _one = RV64_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         super::rt().block_on(async {
@@ -3665,7 +3662,6 @@ done
     /// tern_task_cancel says "a running one stops its session's turn" (and the window does). Here the task is marked
     /// cancelled and the worker goes on with it.
     #[test]
-    #[ignore = "review 0.6.5: B6 cancelling a running task marks it cancelled and leaves the worker working on it"]
     fn review_065_cancelling_a_running_task_stops_the_worker() {
         let _one = RV64_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         super::rt().block_on(async {
@@ -3675,8 +3671,9 @@ done
             let r = super::host::ask_guest("m1", "tern_task_cancel", &serde_json::json!({ "task": t1 }), 10).await;
             tokio::time::sleep(Duration::from_millis(1500)).await;
             let busy = a.call(Op::Call { f: "sessions".into(), args: serde_json::json!({ "root": root }) }).await.unwrap().as_array().unwrap().iter().find(|e| e["sid"] == "w1").map(|e| e["busy"] == true).unwrap_or(false);
-            let got = rv65_log(&bin, "in.log");
+            // (the stand-in reads its input only after its 4 s sleep; a real Claude reads an interrupt at once)
             tokio::time::sleep(Duration::from_secs(4)).await;
+            let got = rv65_log(&bin, "in.log");
             let after = rv65_task(&a, &root, &t1, END, 1).await;
             rv65_end(&p, &a, &bin);
             println!("OBS the cancel answered {r:?}; 1.5 s later the worker is busy: {busy}; the task: {}", after["status"]);
@@ -3687,7 +3684,6 @@ done
     /// tern_send with wait_seconds: "its report comes after Tern ran [the checks], with their result (fix rounds first,
     /// when on)". Here the waiting call is answered when the worker's turn ends, before the checks, with no word of them.
     #[test]
-    #[ignore = "review 0.6.5: B7 a waiting tern_send is answered before the checks ran, without their result"]
     fn review_065_a_waiting_tern_send_gets_the_checks_result() {
         let _one = RV64_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         super::rt().block_on(async {
@@ -3710,7 +3706,6 @@ done
     /// log tail): the window's run_check reads the output on the side and waits 2 s at most. The machine's joins the
     /// readers, so it waits for as long as that child lives, with the folder's checks locked and the report held.
     #[test]
-    #[ignore = "review 0.6.5: B2 a check that leaves a child running holds the report (and the folder's checks) for as long as the child lives"]
     fn review_065_a_check_that_leaves_a_child_running_does_not_hold_the_report() {
         let d = tmp("rv65-check");
         let t0 = std::time::Instant::now();
@@ -3731,7 +3726,6 @@ done
     /// generator, git mv, a formatter) "changed no files": the checks do not run and the Inbox shows no files. The
     /// window reads them from the turn's checkpoint ("also by shell commands").
     #[test]
-    #[ignore = "review 0.6.5: G2 work done with shell commands is not checked (no files recorded)"]
     fn review_065_work_done_with_shell_commands_is_checked() {
         let _one = RV64_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         super::rt().block_on(async {
@@ -3754,7 +3748,6 @@ done
     /// /srv/my-app and /srv/my/app (or app.web and app-web) are one file, so one project's tasks, Inbox and checks show
     /// in the other, and each read says the root that asked.
     #[test]
-    #[ignore = "review 0.6.5: R4 two projects whose paths differ only in punctuation share one team file"]
     fn review_065_two_projects_never_share_a_team_file() {
         super::rt().block_on(async {
             let p = pair("rv65-name", "/bin/false", Some(true)).await;
@@ -3770,7 +3763,6 @@ done
     /// to the machine: any device sends), nor (2) a task the member's session hands a session the owner started: the
     /// machine starts it with the credential of the device that started it first, the server's own login.
     #[test]
-    #[ignore = "review 0.6.5: B5 a member's messages and tasks run on the owner's login in any session the owner started"]
     fn review_065_a_member_does_not_work_on_the_owners_login_in_the_owners_sessions() {
         let _one = RV64_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         super::rt().block_on(async {
@@ -3800,22 +3792,23 @@ done
             o.stop("s-own").await; a.stop("s-own").await;
             tokio::time::sleep(Duration::from_millis(300)).await;
             let before = rv65_log(&bin, "starts.log").lines().count();
-            let t = rv65_send(&a, &root, "s-mem", "s-own", "For Ann", "Fix the thing").await;
-            let d = rv65_task(&a, &root, &t, END, 8).await;
+            // (since the fix: refused outright — a session on the owner's login takes work only from the owner)
+            let sent = a.call(Op::Call { f: "team_send".into(), args: serde_json::json!({ "root": root, "from": "s-mem", "to": "s-own", "title": "For Ann", "brief": "Fix the thing" }) }).await;
+            let refused = sent.as_ref().is_err_and(|e| e.contains("owner"));
+            let d = match &sent { Ok(v) => rv65_task(&a, &root, v["id"].as_str().unwrap_or(""), END, 8).await, Err(_) => serde_json::json!({"status": "refused"}) };
             let starts: Vec<String> = rv65_log(&bin, "starts.log").lines().map(String::from).collect();
             let usage = std::fs::read_to_string(p.hdir.join("usage.json")).unwrap_or_default();
             o.close(); a.close();
             let _ = (std::fs::remove_dir_all(&p.hdir), std::fs::remove_dir_all(&p.gdir), std::fs::remove_dir_all(&odir), std::fs::remove_dir_all(bin.parent().unwrap()));
             println!("OBS (1) the member joined {joined:?}, wrote {wrote:?}, Claude answered: {answered}\nOBS (2) the member's task: {}; Claude's starts: {starts:?} ({before} before the task)\nOBS usage: {usage}", d["status"]);
             assert!(!(wrote.is_ok() && answered), "(1) a member with no key wrote into the owner's session and Claude answered on the server's own login");
-            assert!(starts.len() > before && starts[before..].iter().all(|s| s != "start []"), "(2) the member's task started the owner's session on the server's own login: {starts:?}");
+            assert!(refused || (starts.len() > before && starts[before..].iter().all(|s| s != "start []")), "(2) the member's task started the owner's session on the server's own login: {starts:?}");
         });
     }
 
     /// `tern-server remove` takes a device's access away. Its API key stays in the server's memory, and the machine
     /// goes on starting that person's sessions with it (a task handed to one of them).
     #[test]
-    #[ignore = "review 0.6.5: B8 the API key of a device that was removed is still used"]
     fn review_065_the_key_of_a_removed_device_is_forgotten() {
         let _one = RV64_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         super::rt().block_on(async {
@@ -3853,7 +3846,6 @@ done
     /// there is no company key): the task is set to failed in the file, and nobody is told: no report to the session
     /// that asked, no Inbox item, no notice. A manager that does not wait for it waits for good.
     #[test]
-    #[ignore = "review 0.6.5: B9 a task that cannot start fails without a word to whoever asked"]
     fn review_065_a_task_that_cannot_start_is_told_to_whoever_asked() {
         let _one = RV64_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         super::rt().block_on(async {
@@ -3895,7 +3887,6 @@ done
     /// out, one that was working stays working (and holds every later task of its session), and a report held for
     /// checks is never sent.
     #[test]
-    #[ignore = "review 0.6.5: B1 after a restart of the server, waiting tasks are never handed out and held reports never sent"]
     fn review_065_the_team_goes_on_after_the_server_restarts() {
         let _one = RV64_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         super::rt().block_on(async {
@@ -3928,7 +3919,6 @@ done
     /// browser; Tern's health check counts them as signed in). Since 0.6.5 every Claude started for a device with "the
     /// machine's own login" has these three taken out of its environment: health says ready, and Claude is not signed in.
     #[test]
-    #[ignore = "review 0.6.5: B14 a machine signed in through its environment starts Claude without that sign-in"]
     fn review_065_a_machine_signed_in_by_its_environment_still_runs_claude() {
         let _one = RV64_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let bin = tmp("rv65-env-bin").join("claude");

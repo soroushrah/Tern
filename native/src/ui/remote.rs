@@ -549,14 +549,25 @@ impl Workspace {
     /// since this window last looked is said (a notification when Tern is not in front).
     fn apply_server_team(&mut self, root: &str, t: crate::core::remote::serverteam::TeamState, cx: &mut Context<Self>) {
         let seen = self.remote.team_seen.get(root).cloned();
+        let mid = remote::split(root).map(|x| x.0.to_string()).unwrap_or_default();
+        let mut t = t;
+        for i in t.inbox.iter_mut() { i.files = i.files.iter().map(|f| if f.starts_with('/') { remote::join(&mid, f) } else { f.clone() }).collect(); }
         let Some(p) = self.saved.projects.iter_mut().find(|p| p.root == root) else { return };
-        let changed = p.team != t.tasks || p.inbox != t.inbox || p.checks != t.checks || p.checks_fix != t.checks_fix || p.checks_limit != t.checks_limit;
-        p.team = t.tasks; p.inbox = t.inbox; p.checks = t.checks; p.checks_fix = t.checks_fix; p.checks_limit = t.checks_limit;
+        // items this window made (an automation's run, a review) stay: the machine's list is the team's part
+        let mine: Vec<crate::core::team::InboxItem> = p.inbox.iter().filter(|i| i.kind != "task" && !t.inbox.iter().any(|x| x.id == i.id)).cloned().collect();
+        let mut inbox = t.inbox.clone(); inbox.extend(mine); inbox.sort_by(|a, b| b.created.cmp(&a.created));
+        // tasks an automation of this window waits on that finished there: the run goes on with the report
+        let runs: Vec<(String, String, bool)> = t.tasks.iter().filter(|x| x.run.is_some() && ["done", "failed", "stopped", "cancelled"].contains(&x.status.as_str()) && p.team.iter().any(|o| o.id == x.id && o.status != x.status)).map(|x| (x.run.clone().unwrap(), x.report.clone().unwrap_or_default(), x.status != "done")).collect();
+        let changed = p.team != t.tasks || p.inbox != inbox || p.checks != t.checks || p.checks_fix != t.checks_fix || p.checks_limit != t.checks_limit;
+        p.team = t.tasks.clone(); p.inbox = inbox; p.checks = t.checks.clone(); p.checks_fix = t.checks_fix; p.checks_limit = t.checks_limit;
         let pname = p.name.clone();
+        for (run, report, failed) in runs { self.auto_report(&run, &report, failed, cx); }
         if let Some(n) = t.notices.first() {
             if seen.is_some() && seen.as_deref() != Some(n.id.as_str()) {
-                let fresh: Vec<_> = t.notices.iter().take_while(|x| Some(x.id.as_str()) != seen.as_deref()).take(3).cloned().collect();
-                for x in fresh.iter().rev() { if !self.window_active { crate::core::files::notify(&format!("{pname}: {}", x.title), &x.text); } else { self.flash(&format!("{}: {}", x.title, x.text), cx); } }
+                let fresh: Vec<_> = t.notices.iter().take_while(|x| Some(x.id.as_str()) != seen.as_deref()).take(5).cloned().collect();
+                // one line for all that is new (never only the last of several)
+                let line = if fresh.len() == 1 { format!("{}: {}", fresh[0].title, fresh[0].text) } else { fresh.iter().map(|x| x.title.clone()).collect::<Vec<_>>().join(" · ") };
+                if !fresh.is_empty() { if !self.window_active { crate::core::files::notify(&pname, &line); } else { self.flash(&line, cx); } }
             }
             self.remote.team_seen.insert(root.to_string(), n.id.clone());
         } else if seen.is_none() { self.remote.team_seen.insert(root.to_string(), String::new()); }
@@ -643,5 +654,10 @@ pub const MY_KEY: &str = "tern-my-claude-api-key";
 pub fn send_my_key(ids: Vec<String>) {
     if ids.is_empty() { return }
     let key = crate::core::db::keychain::get(MY_KEY).unwrap_or_default();
-    std::thread::spawn(move || { for id in ids { let root = remote::join(&id, "/"); let _ = remote::call(&root, "my_key", serde_json::json!({ "key": key })); } });
+    std::thread::spawn(move || { for id in ids {
+        // only to a Tern Server (another person's Mac never gets it), one that uses keys (0.6.5 and newer)
+        let Ok(l) = remote::link(&id) else { continue };
+        if !l.has("server_team") || !crate::core::store::load_quiet().is_some_and(|s| s.settings.remote_macs.iter().any(|m| m.id == id && m.server)) { continue }
+        let root = remote::join(&id, "/"); let _ = remote::call(&root, "my_key", serde_json::json!({ "key": key }));
+    } });
 }

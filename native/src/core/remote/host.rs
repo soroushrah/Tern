@@ -50,6 +50,8 @@ pub fn unknown_text(kind: &str) -> String { format!("Tern on the other machine d
 /// removed by `tern-server remove`, whoever read the list first).
 fn apply_cfg(inner: &Inner, fresh: HostCfg) {
     *inner.cfg.lock().unwrap() = fresh.clone();
+    // a device no longer let in: its key is forgotten too
+    inner.keys.lock().unwrap().retain(|id, _| fresh.is_trusted(id));
     if !fresh.server { return }
     for (_, (_, gid, conn)) in inner.guests.lock().unwrap().iter() { if !fresh.is_trusted(gid) { conn.close(1u32.into(), b"removed"); } }
 }
@@ -236,6 +238,8 @@ impl Host {
         let cfg = HostCfg::load_in(&dir);
         let inner = Arc::new(Inner { dir, cfg: Mutex::new(cfg), ui: Box::new(ui), asks: Default::default(), next: AtomicU64::new(1), sess: Default::default(), tabs: Default::default(), keys: Default::default(), claude, name, me: ep.id().to_string(), guests: Default::default(), peer_caps: Default::default() });
         let h = Host { inner, ep };
+        // the team's work a stop cut off (any host: the tasks of the sessions it runs)
+        h.reconcile_team();
         let h2 = h.clone();
         super::rt().spawn(async move {
             while let Some(inc) = h2.ep.accept().await {
@@ -265,7 +269,9 @@ impl Host {
         for (_, (_, gid, conn)) in self.inner.guests.lock().unwrap().iter() { if gid == id { conn.close(1u32.into(), b"removed"); } }
     }
     /// A guest's Claude is in a turn here (an update waits for it).
-    pub fn busy(&self) -> bool { self.inner.sess.lock().unwrap().iter().any(|(k, s)| !s.done && (s.busy || k.starts_with("srv/"))) }
+    pub fn busy(&self) -> bool { self.inner.sess.lock().unwrap().iter().any(|(k, s)| !s.done && (s.busy || k.starts_with("srv/"))) || super::serverteam::busy(&self.inner) }
+    /// When the server starts: the team's unfinished work (see serverteam::reconcile).
+    pub fn reconcile_team(&self) { let i = self.inner.clone(); std::thread::spawn(move || super::serverteam::reconcile(&i)); }
     /// Disconnect everyone (access turned off, or a new ID).
     pub fn disconnect_all(&self) { for (_, (_, _, conn)) in self.inner.guests.lock().unwrap().iter() { conn.close(2u32.into(), b"off"); } }
 }
@@ -450,11 +456,15 @@ async fn handle(inner: &Arc<Inner>, guest: &str, no: u64, tx: &mpsc::UnboundedSe
         }
         Op::Send { sid, line } => {
             let key = skey(inner, guest, &sid);
+            if key == sid && line.contains("\"type\":\"user\"") && !is_owner(inner, guest) && uses_owner_login(inner, &sid) { return Err("This session runs on the server owner's Claude login: as a member you can watch it, not write to it. Start a session of your own (it runs on your key or the company key).".into()) }
             let mut m = inner.sess.lock().unwrap();
             let s = m.get_mut(&key).filter(|s| !s.done).ok_or("not-running")?;
             if line.contains("\"type\":\"user\"") { s.busy = true; }
             let echo = if key == sid { super::proto::echo_line(guest, &line) } else { None };
-            if line.contains("\"type\":\"user\"") { s.last_writer = Some(no); s.touched.clear(); }
+            if line.contains("\"type\":\"user\"") { s.last_writer = Some(no); s.touched.clear();
+                // the machine's copy of the conversation has it (a turn's answer is what came after it)
+                if let Ok(j) = serde_json::from_str::<serde_json::Value>(&line) { if j["type"] == "user" { let c = &j["message"]["content"]; let t = c.as_str().map(String::from).unwrap_or_else(|| c.as_array().map(|a| a.iter().filter_map(|b| b["text"].as_str()).collect::<Vec<_>>().join("\n")).unwrap_or_default());
+                    s.convo.get_or_insert_with(Default::default).msgs.push(crate::core::claude::Msg::User { text: t, images: vec![] }); } } }
             // an answer to a question: it no longer waits (a device that joins later is not asked again)
             if line.contains("\"control_response\"") { if let Ok(j) = serde_json::from_str::<serde_json::Value>(&line) { let rid = j["response"]["request_id"].as_str().unwrap_or(""); s.waiting.retain(|(r, _)| r != rid); } }
             let mut b = line.into_bytes(); b.push(b'\n');
@@ -476,8 +486,13 @@ async fn handle(inner: &Arc<Inner>, guest: &str, no: u64, tx: &mpsc::UnboundedSe
         Op::Call { f, args } if f == "team_state" => json!(super::serverteam::load(inner, args["root"].as_str().unwrap_or(""))),
         Op::Call { f, args } if f == "team_send" => {
             let (i2, a2) = (inner.clone(), args.clone());
-            let t = blocking(move || super::serverteam::send(&i2, a2["root"].as_str().unwrap_or(""), a2["from"].as_str().unwrap_or(""), a2["to"].as_str().unwrap_or(""), a2["title"].as_str().unwrap_or(""), a2["brief"].as_str().unwrap_or(""))).await?;
+            let dev = guest.to_string();
+            let t = blocking(move || super::serverteam::send_by(&i2, a2["root"].as_str().unwrap_or(""), a2["from"].as_str().unwrap_or(""), a2["to"].as_str().unwrap_or(""), a2["title"].as_str().unwrap_or(""), a2["brief"].as_str().unwrap_or(""), if a2["from"].as_str().unwrap_or("").is_empty() { Some(dev.as_str()) } else { None })).await?;
             json!(t)
+        }
+        Op::Call { f, args } if f == "team_new_session" => {
+            let s = |k: &str| args[k].as_str().unwrap_or("").to_string();
+            json!(super::serverteam::new_session(inner, &s("root"), &s("title"), &s("model"), &s("effort"), &s("mode"), &s("role"), guest, args["sid"].as_str())?)
         }
         Op::Call { f, args } if f == "inbox_act" => {
             let (i2, a2) = (inner.clone(), args.clone());
@@ -688,8 +703,47 @@ fn cred_for(inner: &Inner, device: &str) -> Result<Cred, String> {
 }
 /// Claude's environment for that credential: exactly one, and none of them for the commands Claude runs.
 fn cred_env(cmd: &mut std::process::Command, c: &Cred) {
-    cmd.env("CLAUDE_CODE_SUBPROCESS_ENV_SCRUB", "1").env_remove("ANTHROPIC_AUTH_TOKEN").env_remove("CLAUDE_CODE_OAUTH_TOKEN");
-    match c { Cred::Key(k, _) => { cmd.env("ANTHROPIC_API_KEY", k); } Cred::Login => { cmd.env_remove("ANTHROPIC_API_KEY"); } }
+    match c {
+        // a person's key or the company key: the only credential, and the commands Claude runs never see it
+        Cred::Key(k, _) => { cmd.env("CLAUDE_CODE_SUBPROCESS_ENV_SCRUB", "1").env_remove("ANTHROPIC_AUTH_TOKEN").env_remove("CLAUDE_CODE_OAUTH_TOKEN").env("ANTHROPIC_API_KEY", k); }
+        // the machine's own login, however it is signed in (its sign-in, or a token or key in its environment)
+        Cred::Login => {}
+    }
+}
+/// Whether a session runs (or would start) on the machine's own Claude login: its owner's account.
+pub(crate) fn uses_owner_login(inner: &Inner, sid: &str) -> bool {
+    if !inner.cfg.lock().unwrap().server { return false }
+    let Some(e) = reg_load(&inner.dir).into_iter().find(|e| e.sid == sid) else { return false };
+    if !e.account.is_empty() && inner.sess.lock().unwrap().get(sid).is_some_and(|s| !s.done) { return e.account == "the server's login" }
+    matches!(cred_for(inner, &e.by_id), Ok(Cred::Login))
+}
+pub(crate) fn is_owner(inner: &Inner, device: &str) -> bool { let c = inner.cfg.lock().unwrap(); !c.server || c.is_owner(device) }
+/// Interrupt a session's turn (as Esc does).
+pub(crate) fn interrupt(inner: &Inner, sid: &str) {
+    let line = serde_json::json!({"type": "control_request", "request_id": format!("tern-int-{}", now_ms()), "request": {"subtype": "interrupt"}}).to_string();
+    if let Some(s) = inner.sess.lock().unwrap().get(sid).filter(|s| !s.done) { if let Some(w) = s.stdin.as_ref() { let mut b = line.into_bytes(); b.push(b'\n'); let _ = w.send(b); } }
+}
+/// A new session in the machine's list (not started: its first task or message starts it).
+pub(crate) fn reg_add(inner: &Inner, e: RegEntry) { reg_edit(inner, |v| v.push(e)); }
+/// Answer what a session waits on, as a device would (a permission, a plan, a question): tern_answer.
+pub(crate) fn answer_waiting(inner: &Inner, sid: &str, allow: bool, answers: &serde_json::Value, feedback: Option<&str>) -> Result<String, String> {
+    use crate::core::claude::{Msg as M, PermState, AskState, PlanState};
+    let mut m = inner.sess.lock().unwrap();
+    let s = m.get_mut(sid).filter(|s| !s.done).ok_or("That session is not running")?;
+    let card = s.convo.as_ref().and_then(|c| c.msgs.iter().rev().find(|x| matches!(x, M::Perm { state: PermState::Pending, .. } | M::Ask { state: AskState::Pending, .. } | M::Plan { state: PlanState::Pending, .. })).cloned()).ok_or("Nothing is waiting in that session")?;
+    let (rid, resp, what) = match &card {
+        M::Perm { id, input, .. } => (id.clone(), if allow { serde_json::json!({"behavior": "allow", "updatedInput": input}) } else { serde_json::json!({"behavior": "deny", "message": feedback.unwrap_or("Denied")}) }, if allow { "Allowed" } else { "Denied" }),
+        M::Plan { id, plan, .. } => (id.clone(), if allow { serde_json::json!({"behavior": "allow", "updatedInput": {"plan": plan}}) } else { serde_json::json!({"behavior": "deny", "message": feedback.unwrap_or("Keep planning.")}) }, if allow { "Approved the plan" } else { "Sent the plan back" }),
+        M::Ask { id, input, .. } => { if !answers.is_object() { return Err("Give answers: {\"<question>\": \"<option label or text>\"}".into()) } let mut i = input.clone(); i["answers"] = answers.clone(); (id.clone(), serde_json::json!({"behavior": "allow", "updatedInput": i}), "Answered") }
+        _ => unreachable!(),
+    };
+    let line = serde_json::json!({"type": "control_response", "response": {"subtype": "success", "request_id": rid, "response": resp}}).to_string();
+    let mut b = line.clone().into_bytes(); b.push(b'\n');
+    s.stdin.as_ref().ok_or("not-running")?.send(b).map_err(|_| "not-running".to_string())?;
+    s.waiting.retain(|(r, _)| *r != rid);
+    if let Some(c) = s.convo.as_mut() { for x in c.msgs.iter_mut() { match x { M::Perm { id, state, .. } if *id == rid => *state = if allow { PermState::Allowed } else { PermState::Denied }, M::Plan { id, state, .. } if *id == rid => *state = if allow { PlanState::Approved } else { PlanState::Rejected }, M::Ask { id, state, .. } if *id == rid => *state = AskState::Answered, _ => {} } } }
+    if let Some(e) = super::proto::echo_line("this machine", &line) { s.next += 1; let seq = s.next; let ev = SessEv::Line(e); fan_out(s, sid, seq, &ev, None); keep(s, seq, ev); }
+    Ok(what.into())
 }
 /// Usage per person: what each device's sessions cost (Claude Code's own estimate, per turn).
 fn add_usage(inner: &Inner, device: &str, account: &str, cost: f64) {
@@ -700,9 +754,10 @@ fn add_usage(inner: &Inner, device: &str, account: &str, cost: f64) {
     let mut v: serde_json::Value = std::fs::read_to_string(&p).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(serde_json::json!({}));
     let name = inner.cfg.lock().unwrap().trusted.iter().find(|t| t.id == device).map(|t| t.name.clone()).unwrap_or(if device.is_empty() { "this machine".into() } else { device.chars().take(10).collect() });
     let month = chrono_month();
-    let e = &mut v[month][if device.is_empty() { "machine" } else { device }];
+    // one row per person and account (the same person on their own key and on the company key are two rows)
+    let e = &mut v[month][format!("{}|{account}", if device.is_empty() { "machine" } else { device })];
     e["name"] = name.into(); e["account"] = account.into();
-    e["cost"] = (e["cost"].as_f64().unwrap_or(0.0) + cost).into(); e["turns"] = (e["turns"].as_u64().unwrap_or(0) + 1).into();
+    e["cost"] = (((e["cost"].as_f64().unwrap_or(0.0) + cost) * 10_000.0).round() / 10_000.0).into(); e["turns"] = (e["turns"].as_u64().unwrap_or(0) + 1).into();
     super::auth::write_private(&p, &v.to_string());
 }
 fn chrono_month() -> String { let d = now_ms() / 86_400_000; let (y, m, _) = civil(d as i64); format!("{y:04}-{m:02}") }
@@ -716,7 +771,7 @@ pub(crate) fn start_session(inner: &Arc<Inner>, sid: &str) -> Result<(), String>
     let _one = START_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if inner.sess.lock().unwrap().get(sid).is_some_and(|s| !s.done) { return Ok(()) }
     let e = reg_load(&inner.dir).into_iter().find(|e| e.sid == sid).ok_or("No such session on this machine")?;
-    let o = crate::core::engine::StartOpts { db_tools: true, cwd: e.cwd.clone(), resume: Some(e.claude_id.clone()).filter(|c| !c.is_empty()), mode: e.mode.clone(),
+    let o = crate::core::engine::StartOpts { db_tools: false, cwd: e.cwd.clone(), resume: Some(e.claude_id.clone()).filter(|c| !c.is_empty()), mode: e.mode.clone(),
         model: Some(e.model.clone()).filter(|m| !m.is_empty()), effort: Some(e.effort.clone()).filter(|x| !x.is_empty()), sid: sid.to_string(), ..Default::default() };
     let mut args = crate::core::engine::live_args(&o);
     args.extend(crate::core::db::mcp::session_args(&own_exe(), false, sid));
@@ -736,6 +791,7 @@ pub(crate) fn send_text(inner: &Arc<Inner>, sid: &str, text: &str) -> Result<(),
     let mut b = line.clone().into_bytes(); b.push(b'\n');
     s.stdin.as_ref().ok_or("not-running")?.send(b).map_err(|_| "not-running".to_string())?;
     s.busy = true; s.touched.clear();
+    if let Some(c) = s.convo.as_mut() { c.msgs.push(crate::core::claude::Msg::User { text: text.to_string(), images: vec![] }); }
     if let Some(e) = super::proto::echo_line("this machine", &line) { s.next += 1; let seq = s.next; let ev = SessEv::Line(e); fan_out(s, sid, seq, &ev, None); keep(s, seq, ev); }
     Ok(())
 }
@@ -920,7 +976,9 @@ fn spawn_claude(inner: &Arc<Inner>, key: &str, sid: &str, args: &[String], cwd: 
         if matches!(ev, SessEv::Exited(_)) { s.done = true; s.stdin = None; s.busy = false; s.waiting.clear(); }
         let mut note: Option<(u64, String, bool)> = None;
         let mut answered_here = false;
-        let mut turn_end: Option<bool> = None;
+        let mut turn_end: Option<(bool, bool)> = None;
+        let ended = matches!(ev, SessEv::Exited(_));
+        let mut waiting_alone: Option<String> = None;
         let mut cost_now = 0.0f64;
         if let SessEv::Line(l) = &ev {
             let ours = !l.starts_with("{\"type\":\"tern");
@@ -929,7 +987,7 @@ fn spawn_claude(inner: &Arc<Inner>, key: &str, sid: &str, args: &[String], cwd: 
                 let cwd = s.cwd.clone(); let now = now_ms();
                 for e in crate::core::claude::parse(l, &cwd) {
                     if let crate::core::claude::Ev::Blocks { touched, .. } = &e { for f in touched { if !s.touched.contains(f) { s.touched.push(f.clone()); } } }
-                    if let crate::core::claude::Ev::Result { error, .. } = &e { turn_end = Some(*error); }
+                    if let crate::core::claude::Ev::Result { error, interrupted, .. } = &e { turn_end = Some((*error, *interrupted)); }
                     let c = s.convo.get_or_insert_with(Default::default);
                     let before = c.cost;
                     crate::core::session::reduce(c, e, now);
@@ -947,7 +1005,7 @@ fn spawn_claude(inner: &Arc<Inner>, key: &str, sid: &str, args: &[String], cwd: 
                 let auto = crate::core::db::mcp::auto_answer(&s.cwd, &j);
                 match (auto, s.stdin.as_ref()) {
                     (Some(a), Some(w)) => { let mut b = a.clone().into_bytes(); b.push(b'\n'); let _ = w.send(b); answered_here = true; }
-                    _ => s.waiting.push((j["request_id"].as_str().unwrap_or("").to_string(), seq)),
+                    _ => { s.waiting.push((j["request_id"].as_str().unwrap_or("").to_string(), seq)); if s.sinks.is_empty() { waiting_alone = Some(format!("May it use {}?", j["request"]["tool_name"].as_str().unwrap_or("a tool"))); } }
                 }
             } } }
             if ours && l.contains("\"control_cancel_request\"") { if let Ok(j) = serde_json::from_str::<serde_json::Value>(l) { let rid = j["request_id"].as_str().unwrap_or(""); s.waiting.retain(|(r, _)| r != rid); } }
@@ -957,7 +1015,10 @@ fn spawn_claude(inner: &Arc<Inner>, key: &str, sid: &str, args: &[String], cwd: 
         drop(m);
         // a turn ended: the machine's team goes on (its task's report, checks, the next task), with or without a window
         if cost_now > 0.0 && key == sid { let e = reg_load(&inner.dir).into_iter().find(|e| e.sid == sid); if let Some(e) = e { add_usage(&inner, &e.by_id, &e.account, cost_now); } }
-        if let Some(failed) = turn_end { if key == sid { let (i, s2) = (inner.clone(), sid.clone()); std::thread::spawn(move || super::serverteam::turn_end(&i, &s2, failed)); } }
+        if let Some((failed, stopped)) = turn_end { if key == sid { let (i, s2) = (inner.clone(), sid.clone()); std::thread::spawn(move || super::serverteam::turn_end(&i, &s2, failed, stopped)); } }
+        // B1: its Claude ended (with a task working it ends as failed); a question nobody can answer now is announced
+        if ended && key == sid { let (i, s2) = (inner.clone(), sid.clone()); std::thread::spawn(move || super::serverteam::claude_ended(&i, &s2)); }
+        if let Some(w) = waiting_alone { if key == sid { let (i, s2) = (inner.clone(), sid.clone()); std::thread::spawn(move || super::serverteam::notice_waiting(&i, &s2, &w)); } }
         // the list on disk: what happened (written at the end of a turn and when Claude names its session)
         if let Some((rev, id, _)) = note { if key == sid && !sid.contains('~') { let now = now_ms(); reg_touch(&inner, &sid, |e| { e.rev = rev; e.last = now; if !id.is_empty() { e.claude_id = id; } }); } }
     } };

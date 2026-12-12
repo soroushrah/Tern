@@ -264,7 +264,7 @@ fn company_key(op: &str) -> Result<(), String> {
             // asked for, not typed on the command line (it would stay in the shell's history)
             eprint!("The company's Claude API key (from console.anthropic.com; input hidden): ");
             let k = read_hidden()?;
-            if !k.trim().starts_with("sk-") { return Err("That does not look like a Claude API key (they start with sk-)".into()) }
+            if !k.trim().starts_with("sk-ant-") || k.trim().len() < 30 { return Err("That does not look like a Claude API key (they start with sk-ant-, from console.anthropic.com)".into()) }
             crate::core::db::keychain::set(COMPANY_KEY, k.trim())?;
             println!("\nSet. Sessions of devices without their own key use it (a running Claude keeps what it started with).");
             Ok(())
