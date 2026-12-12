@@ -1789,6 +1789,8 @@ fn review_063_a_session_of_a_project_inside_another_shows_once(cx: &mut TestAppC
     phone.close();
     let _ = std::fs::remove_dir_all(claude.parent().unwrap());
     assert_eq!(places.len(), 1, "the session is in one project of this window, the one whose folder it runs in: {places:?}");
+}
+
 /// Work with no window: Claude ran a command on the machine while no window showed its session; when the laptop
 /// opens the project, the machine's tab is there with the output, ended with its exit code.
 #[gpui_kit::test]
