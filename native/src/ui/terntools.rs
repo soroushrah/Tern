@@ -50,6 +50,57 @@ impl Workspace {
     /// A path as Claude knows it (the other Mac's own path for a remote project).
     fn claude_path(p: &str) -> String { crate::core::remote::split(p).map(|x| x.1.to_string()).unwrap_or(p.to_string()) }
 
+    /// tern_remote: the machines Tern works on (list, connect with a pairing string, status, open a folder there).
+    fn tool_remote(&mut self, n: u64, a: &Value, cx: &mut Context<Self>) {
+        use crate::core::remote::{self, client::LinkState};
+        let reply = move |r: Result<String, String>| crate::core::db::mcp::web_reply(n, r);
+        let find = |w: &Self, m: &str| -> Option<String> { let m = m.trim().to_lowercase(); if m.len() == 64 { return Some(m) } w.saved.settings.remote_macs.iter().find(|x| x.name.to_lowercase() == m || x.id.starts_with(&m)).map(|x| x.id.clone()) };
+        match a["op"].as_str().unwrap_or("list") {
+            "list" => {
+                let macs = &self.saved.settings.remote_macs;
+                if macs.is_empty() { return reply(Ok("No other machine yet. A Tern Server: install it on the server, run  tern-server pair  there and give me the pairing string. Another Mac: Settings → Remote access there, then its ID.".into())) }
+                reply(Ok(macs.iter().map(|m| { let st = self.remote.states.get(&m.id).map(|s| if s.online() { "connected".to_string() } else { format!("{s:?}") }).unwrap_or("not connected".into()); format!("- {} ({}){} · ID {} · {st}", m.name, if m.server { "Tern Server" } else { "Mac" }, if m.addr.is_empty() { String::new() } else { format!(" at {}", m.addr) }, m.id) }).collect::<Vec<_>>().join("\n")))
+            }
+            "connect" => {
+                let (id, pw) = match a["pairing"].as_str().and_then(crate::core::server::parse_pairing) {
+                    Some((id, code, addr)) => {
+                        if let Some(ad) = &addr { remote::set_addr(&id, ad); }
+                        let macs = &mut self.saved.settings.remote_macs;
+                        match macs.iter_mut().find(|m| m.id == id) { Some(m) => { m.server = true; if let Some(ad) = &addr { m.addr = ad.clone(); } } None => macs.push(crate::core::store::RemoteMac { id: id.clone(), name: "Tern Server".into(), last_ms: 0, addr: addr.unwrap_or_default(), server: true }) }
+                        self.persist(); (id, Some(code))
+                    }
+                    None => match a["id"].as_str().map(|x| x.trim().to_lowercase()) { Some(id) if id.len() == 64 => (id, a["password"].as_str().map(str::to_string).filter(|p| !p.is_empty())), _ => return reply(Err("Give `pairing` (tern-pair:… from  tern-server pair  on the server) or a 64-character `id`".into())) },
+                };
+                let l = match remote::link_with(&id, pw.clone()) { Ok(l) => l, Err(e) => return reply(Err(e)) };
+                if pw.is_none() { l.retry(None); }
+                // answer when connected, refused or after 30 s (waited on the network's own runtime)
+                let _ = cx;
+                remote::rt().spawn(async move {
+                    let mut rx = l.watch();
+                    let end = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+                    let st = loop { let s = rx.borrow_and_update().clone(); if s.online() || matches!(s, LinkState::Denied(_)) { break s } if tokio::time::timeout_at(end, rx.changed()).await.is_err() { break l.state() } };
+                    reply(match st { LinkState::Online { host, home, version, .. } => Ok(format!("Connected to {host} (Tern {version}); its home folder is {home}. Open a folder there with op open.")), LinkState::Denied(w) => Err(format!("Not let in: {w}")), s => Err(format!("Not connected yet: {s:?}")) });
+                });
+            }
+            "status" => {
+                let Some(id) = a["machine"].as_str().and_then(|m| find(self, m)) else { return reply(Err("No such machine (op list shows them)".into())) };
+                let st = remote::link(&id).map(|l| l.state());
+                let root = remote::join(&id, "/");
+                cx.spawn(async move |_w, cx| {
+                    let h = cx.background_executor().spawn(async move { remote::call(&root, "health", serde_json::json!({})).ok().and_then(|v| crate::core::claude_health::Health::from_json(&v)) }).await;
+                    reply(Ok(format!("{}\nClaude Code there: {}", match st { Ok(LinkState::Online { host, version, via, .. }) => format!("{host}: connected (Tern {version}{})", if via.is_empty() { String::new() } else { format!(", {via}") }), Ok(s) => format!("not connected: {s:?}"), Err(e) => e }, h.map(|h| crate::core::server::health_words(&h)).unwrap_or("unknown (not connected, or an older Tern there)".into()))));
+                }).detach();
+            }
+            "open" => {
+                let Some(id) = a["machine"].as_str().and_then(|m| find(self, m)) else { return reply(Err("No such machine (op list shows them)".into())) };
+                let Some(f) = a["folder"].as_str().filter(|f| f.starts_with('/')) else { return reply(Err("Give `folder`: an absolute path on that machine".into())) };
+                let path = remote::join(&id, f.trim_end_matches('/'));
+                self.remote_open_folder(&path, cx);
+                reply(Ok(format!("Opened {f} on {} as a project: its files, terminals and Claude sessions run there", self.machine_name(&path))))
+            }
+            o => reply(Err(format!("Unknown op {o}"))),
+        }
+    }
     pub fn tern_request(&mut self, n: u64, req: Value, window: &mut Window, cx: &mut Context<Self>) {
         let reply = move |r: Result<String, String>| crate::core::db::mcp::web_reply(n, r);
         let tool = req["tool"].as_str().unwrap_or("").to_string();
@@ -59,6 +110,7 @@ impl Workspace {
         let root = p.root.clone();
         match tool.as_str() {
             t if crate::ui::agenttools::TOOLS.contains(&t) => self.agent_tool(n, t, &a, &p, window, cx),
+            "tern_remote" => self.tool_remote(n, &a, cx),
             "tern_help" => reply(Ok(crate::core::manual::help(a["topic"].as_str().unwrap_or(""), a["search"].as_str().unwrap_or(""), &self.keymap))),
             "tern_view" => reply(Ok(self.tool_view(&p, cx))),
             "tern_open" => {

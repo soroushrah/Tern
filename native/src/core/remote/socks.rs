@@ -34,6 +34,37 @@ async fn start_with(link: impl Fn() -> Option<super::client::Link> + Send + 'sta
 pub const LOCAL_ALIAS: &str = "localhost.tern";
 fn real_host(h: &str) -> String { if h.eq_ignore_ascii_case(LOCAL_ALIAS) { "localhost".into() } else { h.to_string() } }
 
+/// A plain request for `localhost.tern:<port>`, as the dev server expects one from its own machine: the path alone in
+/// the request line, `Host: localhost:<port>`, Origin and Referer on localhost; the connection ends after it (each
+/// request of the page comes this way), unless it is an Upgrade (a live-reload socket).
+pub fn as_local(head: &[u8], port: u16) -> Vec<u8> {
+    let end = head.windows(4).position(|w| w == b"\r\n\r\n").map(|i| i + 4).unwrap_or(head.len());
+    let (h, body) = head.split_at(end);
+    let text = String::from_utf8_lossy(h);
+    let alias = format!("http://{LOCAL_ALIAS}:{port}");
+    let local = format!("http://localhost:{port}");
+    let upgrade = text.lines().any(|l| l.to_ascii_lowercase().starts_with("upgrade:"));
+    let mut out = String::new();
+    for (i, l) in text.split("\r\n").enumerate() {
+        if l.is_empty() { continue }
+        if i == 0 {
+            let mut p = l.splitn(3, ' ');
+            let (m, t, v) = (p.next().unwrap_or(""), p.next().unwrap_or(""), p.next().unwrap_or("HTTP/1.1"));
+            let path = match t.strip_prefix("http://").or_else(|| t.strip_prefix("https://")) { Some(r) => r.find('/').map(|i| &r[i..]).unwrap_or("/"), None => t };
+            out.push_str(&format!("{m} {path} {v}\r\n"));
+            continue
+        }
+        let low = l.to_ascii_lowercase();
+        if low.starts_with("host:") { out.push_str(&format!("Host: localhost:{port}\r\n")); }
+        else if low.starts_with("origin:") || low.starts_with("referer:") { out.push_str(&l.replace(&alias, &local)); out.push_str("\r\n"); }
+        else if (low.starts_with("connection:") || low.starts_with("proxy-connection:")) && !upgrade { }
+        else { out.push_str(l); out.push_str("\r\n"); }
+    }
+    if !upgrade { out.push_str("Connection: close\r\n"); }
+    out.push_str("\r\n");
+    let mut v = out.into_bytes(); v.extend_from_slice(body); v
+}
+
 /// One browser connection: HTTP (CONNECT host:port, or a plain request with a full URL) or SOCKS5, then a stream
 /// through the other Mac.
 async fn serve(mut s: tokio::net::TcpStream, link: super::client::Link) -> std::io::Result<()> {
@@ -83,10 +114,29 @@ async fn serve_http(mut s: tokio::net::TcpStream, link: super::client::Link) -> 
         Ok(x) => x,
         Err(e) => { s.write_all(format!("HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nThe other Mac could not reach {host}:{port} ({e})\n").as_bytes()).await?; return Ok(()) }
     };
-    if connect {
+    if connect && host.eq_ignore_ascii_case(LOCAL_ALIAS) {
+        // the Web panel tunnels every page (plain http too): the request inside, read here, reaches the dev server as
+        // one from its own browser; the tunnel then ends with that answer (the next request comes in a new one)
+        s.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n").await?;
+        let end = head.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+        let mut inner = head[end..].to_vec();
+        // the browser speaks first: an HTTP request starts with a capital letter (GET, POST…); TLS (https) does not
+        if inner.is_empty() { let n = s.read(&mut buf).await?; inner.extend_from_slice(&buf[..n]); }
+        while inner.first().is_some_and(|b| b.is_ascii_uppercase()) && !inner.windows(4).any(|w| w == b"\r\n\r\n") && inner.len() < 64 * 1024 {
+            let n = s.read(&mut buf).await?; if n == 0 { break }
+            inner.extend_from_slice(&buf[..n]);
+        }
+        // TLS (https) or anything not HTTP passes as it is
+        let http = inner.first().is_some_and(|b| b.is_ascii_uppercase()) && inner.windows(4).any(|w| w == b"\r\n\r\n");
+        send.write_all(&if http { as_local(&inner, port) } else { inner }).await.map_err(std::io::Error::other)?;
+    } else if connect {
         s.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n").await?;
         let end = head.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
         if head.len() > end { send.write_all(&head[end..]).await.map_err(std::io::Error::other)?; }
+    } else if host.eq_ignore_ascii_case(LOCAL_ALIAS) {
+        // the other machine's localhost: the dev server sees "localhost", as in its own browser (Vite, Rails, Django
+        // refuse hosts they do not know)
+        send.write_all(&as_local(&head, port)).await.map_err(std::io::Error::other)?;
     } else {
         send.write_all(&head).await.map_err(std::io::Error::other)?;
     }
@@ -95,4 +145,43 @@ async fn serve_http(mut s: tokio::net::TcpStream, link: super::client::Link) -> 
     let down = async { let _ = tokio::io::copy(&mut recv, &mut sw).await; let _ = sw.shutdown().await; };
     tokio::join!(up, down);
     Ok(())
+}
+
+#[cfg(test)]
+mod local_tests {
+    #[test]
+    fn a_dev_server_sees_localhost_as_from_its_own_browser() {
+        let req = b"GET http://localhost.tern:5173/src/main.ts?t=1 HTTP/1.1\r\nHost: localhost.tern:5173\r\nOrigin: http://localhost.tern:5173\r\nReferer: http://localhost.tern:5173/\r\nProxy-Connection: keep-alive\r\nAccept: */*\r\n\r\n";
+        let out = String::from_utf8(super::as_local(req, 5173)).unwrap();
+        assert!(out.starts_with("GET /src/main.ts?t=1 HTTP/1.1\r\n"), "{out}");
+        assert!(out.contains("Host: localhost:5173\r\n") && out.contains("Origin: http://localhost:5173\r\n") && out.contains("Referer: http://localhost:5173/\r\n"), "{out}");
+        assert!(!out.contains("localhost.tern") && !out.to_lowercase().contains("proxy-connection") && out.contains("Connection: close\r\n") && out.ends_with("\r\n\r\n"), "{out}");
+        // a body that came with the head stays; a live-reload socket keeps its Upgrade
+        let post = b"POST http://localhost.tern:3000/api HTTP/1.1\r\nHost: localhost.tern:3000\r\nContent-Length: 2\r\n\r\nhi";
+        assert!(String::from_utf8(super::as_local(post, 3000)).unwrap().ends_with("\r\n\r\nhi"));
+        let ws = b"GET http://localhost.tern:5173/ HTTP/1.1\r\nHost: localhost.tern:5173\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n";
+        let w = String::from_utf8(super::as_local(ws, 5173)).unwrap();
+        assert!(w.contains("Connection: Upgrade") && !w.contains("Connection: close"), "{w}");
+    }
+
+    // ---- added by the 0.6.2 review ----
+    /// Headers in any case, a request for the root with no path, and headers that only mention the stand-in name in
+    /// passing stay as they are.
+    #[test]
+    fn headers_in_any_case_and_a_url_without_a_path() {
+        let req = b"GET http://LOCALHOST.TERN:8000 HTTP/1.1\r\nhost: LOCALHOST.TERN:8000\r\nCONNECTION: keep-alive\r\nCookie: a=b\r\nX-Note: seen at http://localhost.tern:8000\r\n\r\n";
+        let out = String::from_utf8(super::as_local(req, 8000)).unwrap();
+        assert!(out.starts_with("GET / HTTP/1.1\r\n"), "{out}");
+        assert!(out.contains("Host: localhost:8000\r\n") && out.contains("Cookie: a=b\r\n") && out.contains("X-Note: seen at http://localhost.tern:8000\r\n"), "{out}");
+        assert_eq!(out.to_lowercase().matches("connection:").count(), 1, "{out}");
+        assert_eq!(out.lines().filter(|l| l.to_lowercase().starts_with("host:")).count(), 1, "{out}");
+    }
+    /// REVIEW 0.6.2, bug: the path is taken with `split("://").nth(1)`, which stops at the next "://": an address
+    /// inside the query (a sign-in redirect, an image proxy: `?next=http://…`) is cut off.
+    #[test]
+    fn an_address_inside_the_query_stays_whole() {
+        let req = b"GET http://localhost.tern:3000/login?next=http://localhost.tern:3000/admin/users HTTP/1.1\r\nHost: localhost.tern:3000\r\n\r\n";
+        let out = String::from_utf8(super::as_local(req, 3000)).unwrap();
+        assert!(out.starts_with("GET /login?next=http://localhost.tern:3000/admin/users HTTP/1.1\r\n") || out.starts_with("GET /login?next=http://localhost:3000/admin/users HTTP/1.1\r\n"), "{out}");
+    }
 }

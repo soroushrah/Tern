@@ -30,3 +30,5 @@ pub mod automation;
 pub mod fswatch;
 pub mod filetypes;
 pub mod review;
+pub mod server;
+pub mod server_svc;

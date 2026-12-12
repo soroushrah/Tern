@@ -2315,6 +2315,43 @@ fn tree_shortcuts_act_on_files_not_the_open_file(cx: &mut TestAppContext) {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// REVIEW 0.6.2, bug: `tern_remote` op connect waits for the connection with
+/// `futures::executor::block_on(async { tokio::time::timeout(…, rx.changed()).await })` on GPUI's background executor.
+/// `tokio::time::timeout` needs a tokio runtime on the thread it is made on; there is none there, so it panics
+/// ("there is no reactor running") as soon as the link is not connected or refused at the first look, which is every
+/// new connection. Claude's tool call then gets no answer.
+/// Expected: list → nothing yet; connect to a machine that lets this one in → "Connected to …"; list → that machine.
+#[gpui_kit::test]
+fn claudes_tern_remote_tool_connects_and_lists(cx: &mut TestAppContext) {
+    let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let home = crate::core::remote::testkit::home("tool-remote", "/usr/bin/false");
+    let (st, root) = files_state("tool-remote");
+    let (h, ws) = open(cx, st);
+    frame(cx, h);
+    let _ = crate::core::remote::take_ui();
+    let ask = |cx: &mut TestAppContext, tool: &str, args: serde_json::Value| -> Result<String, String> {
+        let mut a = args; a["_cwd"] = json!(root.clone());
+        let t = tool.to_string();
+        let th = std::thread::spawn(move || crate::core::remote::rt().block_on(crate::core::db::mcp::ask_window(&t, &a, 40)));
+        for _ in 0..1500 {
+            cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.pump_remote(window, cx))).unwrap();
+            cx.executor().advance_clock(std::time::Duration::from_millis(250));
+            cx.run_until_parked();
+            if th.is_finished() { break }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        th.join().unwrap()
+    };
+    assert!(ask(cx, "tern_remote", json!({"op": "list"})).unwrap().contains("No other machine yet"));
+    assert!(ask(cx, "tern_remote", json!({"op": "connect"})).is_err(), "neither a pairing string nor an ID");
+    assert!(ask(cx, "tern_remote", json!({"op": "status", "machine": "nobody"})).is_err());
+    let r = ask(cx, "tern_remote", json!({"op": "connect", "pairing": format!("tern-pair:{}:ABCD-EFGH-JKMN:127.0.0.1:9", home.id)}));
+    assert!(r.as_ref().is_ok_and(|t| t.contains("Connected to Home Mac")), "{r:?}");
+    let l = ask(cx, "tern_remote", json!({"op": "list"})).unwrap();
+    assert!(l.contains("Tern Server") && l.contains(&home.id) && l.contains("connected"), "{l}");
+    crate::core::remote::drop_link(&home.id);
+}
+
 /// Claude's Tern tools answered by the window: the manual, what is open, opening a file, the Run tasks, running a
 /// command in a terminal tab and reading it, moving / trashing files (tabs follow, ⌘Z puts back), Tern's own commands.
 #[gpui_kit::test]

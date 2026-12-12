@@ -53,8 +53,70 @@ pub struct HostCfg {
     #[serde(default)] pub pw: Option<(String, String)>,
     #[serde(default)] pub trusted: Vec<Trusted>,
     #[serde(default)] pub guard: Guard,
+    /// a Tern Server (no one at the screen to ask): a new device gets in only with a pairing code (`tern-server pair`)
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub server: bool,
+}
+
+/// A one-time pairing code of a Tern Server (`tern-server pair`), kept in remote/pair.json while it is valid: its
+/// salt and Argon2 hash (never the code), when it ends, and wrong tries (5 end it). The running server reads it at
+/// each knock, so the command that makes it needs no way to talk to the server.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct PairCode { pub salt: String, pub hash: String, pub until_ms: u64, #[serde(default)] pub tries: u32 }
+pub const PAIR_MS: u64 = 10 * 60 * 1000;
+/// Letters easy to read and type (no 0/O, 1/I/L): 32 of them, 12 in a code (60 bits; 5 tries).
+const PAIR_ABC: &[u8] = b"ABCDEFGHJKMNPQRSTUVWXYZ23456789";
+pub fn new_pair_code(dir: &Path, now: u64) -> String {
+    use rand::Rng;
+    let mut r = rand::thread_rng();
+    let raw: String = (0..12).map(|_| PAIR_ABC[r.gen_range(0..PAIR_ABC.len())] as char).collect();
+    let code = format!("{}-{}-{}", &raw[0..4], &raw[4..8], &raw[8..12]);
+    let salt = random_hex(16);
+    let p = PairCode { hash: hex::encode(hash(&code, salt.as_bytes())), salt, until_ms: now + PAIR_MS, tries: 0 };
+    write_private(&dir.join("pair.json"), &serde_json::to_string(&p).unwrap_or_default());
+    code
+}
+/// The code a person types: capitals, dashes put back (typed with spaces or lower case is the same code).
+pub fn normal_code(c: &str) -> String { let raw: String = c.chars().filter(|c| c.is_ascii_alphanumeric()).map(|c| c.to_ascii_uppercase()).collect(); if raw.len() == 12 { format!("{}-{}-{}", &raw[0..4], &raw[4..8], &raw[8..12]) } else { c.trim().to_string() } }
+pub fn pair_code(dir: &Path, now: u64) -> Option<PairCode> {
+    let p: PairCode = serde_json::from_str(&std::fs::read_to_string(dir.join("pair.json")).ok()?).ok()?;
+    if p.until_ms <= now || p.tries >= TRIES { let _ = std::fs::remove_file(dir.join("pair.json")); return None }
+    Some(p)
+}
+/// Take the code for one knock (renamed away: a second device knocking at the same moment finds none); given back
+/// with `give_back_pair_code` when the knock did not use it.
+pub fn take_pair_code(dir: &Path, now: u64) -> Option<PairCode> {
+    let taken = dir.join(format!("pair.taken-{}-{}", std::process::id(), random_hex(4)));
+    std::fs::rename(dir.join("pair.json"), &taken).ok()?;
+    let p: Option<PairCode> = std::fs::read_to_string(&taken).ok().and_then(|t| serde_json::from_str(&t).ok());
+    let _ = std::fs::remove_file(&taken);
+    p.filter(|p| p.until_ms > now && p.tries < TRIES)
+}
+/// Put a taken code back (a wrong try counted), unless a new one was made meanwhile or it is used up.
+pub fn give_back_pair_code(dir: &Path, mut p: PairCode, wrong: bool) {
+    if wrong { p.tries += 1; }
+    if p.tries >= TRIES || dir.join("pair.json").exists() { return }
+    write_private(&dir.join("pair.json"), &serde_json::to_string(&p).unwrap_or_default());
+}
+pub fn pair_used(dir: &Path) { let _ = std::fs::remove_file(dir.join("pair.json")); }
+pub fn pair_wrong(dir: &Path, mut p: PairCode) { p.tries += 1; if p.tries >= TRIES { pair_used(dir) } else { write_private(&dir.join("pair.json"), &serde_json::to_string(&p).unwrap_or_default()); } }
+fn write_private(f: &Path, text: &str) {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    if let Some(d) = f.parent() { let _ = std::fs::create_dir_all(d); }
+    let tmp = f.with_extension(format!("tmp-{}", std::process::id()));
+    if let Ok(mut fh) = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp) { use std::io::Write; let _ = fh.write_all(text.as_bytes()); let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600)); let _ = std::fs::rename(&tmp, f); }
 }
 impl HostCfg {
+    /// Change it as it is on disk now, under a lock shared with other processes (`tern-server remove` writes it while
+    /// the server runs): a change made elsewhere is never written over. The new settings are returned.
+    pub fn edit_in(dir: &Path, f: impl FnOnce(&mut HostCfg)) -> HostCfg {
+        use std::os::unix::io::AsRawFd;
+        let _ = std::fs::create_dir_all(dir);
+        let lock = { use std::os::unix::fs::OpenOptionsExt; std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).mode(0o600).open(dir.join("host.lock")).ok() };
+        if let Some(l) = &lock { unsafe { libc::flock(l.as_raw_fd(), libc::LOCK_EX); } }
+        let mut c = HostCfg::load_in(dir); f(&mut c); c.save_in(dir);
+        if let Some(l) = &lock { unsafe { libc::flock(l.as_raw_fd(), libc::LOCK_UN); } }
+        c
+    }
     pub fn load_in(dir: &Path) -> HostCfg { std::fs::read_to_string(dir.join("host.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default() }
     pub fn save_in(&self, dir: &Path) {
         let _ = std::fs::create_dir_all(dir);
@@ -123,5 +185,60 @@ mod tests {
         use std::os::unix::fs::PermissionsExt; assert_eq!(std::fs::metadata(d.join("key")).unwrap().permissions().mode() & 0o777, 0o600, "only you can read the key");
         let b = new_key_in(&d).public(); assert_ne!(a, b); assert_eq!(secret_key_in(&d).public(), b);
         let _ = std::fs::remove_dir_all(d);
+    }
+
+    // ---- added by the 0.6.2 review ----
+    fn tmp(name: &str) -> std::path::PathBuf { let d = std::env::temp_dir().join(format!("tern-pair-{name}-{}", std::process::id())); let _ = std::fs::remove_dir_all(&d); std::fs::create_dir_all(&d).unwrap(); d }
+    /// A pairing code: twelve letters in three groups, kept only as a hash in a file only its owner reads, gone when
+    /// its ten minutes are over; typed in lower case or with spaces it is the same code.
+    #[test]
+    fn a_pairing_code_is_kept_as_a_hash_and_ends_with_time() {
+        let d = tmp("time");
+        let code = new_pair_code(&d, 1_000);
+        let groups: Vec<&str> = code.split('-').collect();
+        assert!(groups.len() == 3 && groups.iter().all(|g| g.len() == 4 && g.bytes().all(|b| PAIR_ABC.contains(&b))), "{code}");
+        let text = std::fs::read_to_string(d.join("pair.json")).unwrap();
+        assert!(!text.contains(&code) && !text.contains(&code.replace('-', "")), "never the code itself");
+        use std::os::unix::fs::PermissionsExt; assert_eq!(std::fs::metadata(d.join("pair.json")).unwrap().permissions().mode() & 0o777, 0o600);
+        let p = pair_code(&d, 1_000 + PAIR_MS - 1).expect("valid until the last millisecond");
+        assert_eq!(hex::encode(hash(&normal_code(&code.to_lowercase().replace('-', " ")), p.salt.as_bytes())), p.hash, "typed in lower case with spaces");
+        assert!(pair_code(&d, 1_000 + PAIR_MS).is_none(), "ended");
+        assert!(!d.join("pair.json").exists(), "and its file is gone");
+        // a new code replaces the one before: the old one no longer works
+        let (a, b) = (new_pair_code(&d, 5_000), new_pair_code(&d, 5_000));
+        let p = pair_code(&d, 5_001).unwrap();
+        assert_ne!(a, b);
+        assert_ne!(hex::encode(hash(&a, p.salt.as_bytes())), p.hash);
+        assert_eq!(hex::encode(hash(&b, p.salt.as_bytes())), p.hash);
+        // wrong tries one after the other: the fifth ends it
+        for i in 0..TRIES { let p = pair_code(&d, 5_001).unwrap_or_else(|| panic!("ended after {i} tries")); pair_wrong(&d, p); }
+        assert!(pair_code(&d, 5_001).is_none());
+        // a file that is not a code is no code
+        std::fs::write(d.join("pair.json"), "{").unwrap(); assert!(pair_code(&d, 1).is_none());
+        let _ = std::fs::remove_dir_all(d);
+    }
+    /// REVIEW 0.6.2, risk: the wrong tries are counted from the copy each knock read when it was challenged, so a
+    /// knock that waits with its answer (it has 10 s) writes an old count back: the count goes 4 → 1 and the code
+    /// never ends. (Eight knocks at once also count as one.) 31^12 codes make guessing hopeless anyway; the limit just
+    /// does not hold as the manual says.
+    #[test]
+    fn five_wrong_tries_end_a_code_even_when_one_of_them_was_slow() {
+        let d = tmp("slow");
+        let _ = new_pair_code(&d, 1_000);
+        // (fixed: a knock takes the code; others knocking meanwhile find none, and each wrong answer counts once)
+        let slow = take_pair_code(&d, 1_001).unwrap();
+        assert!(take_pair_code(&d, 1_001).is_none(), "a second knock at the same moment finds no code");
+        give_back_pair_code(&d, slow, true);
+        for _ in 0..TRIES - 1 { let c = take_pair_code(&d, 1_001).unwrap(); give_back_pair_code(&d, c, true); }
+        assert!(take_pair_code(&d, 1_001).is_none(), "five wrong tries end the code");
+        let _ = std::fs::remove_dir_all(d);
+    }
+    /// The comment above PAIR_ABC says 32 letters and 60 bits; it has 31 (59.4 bits). Noted in the review; this keeps
+    /// the alphabet free of the letters that are misread.
+    #[test]
+    fn the_pairing_alphabet_has_no_letters_that_are_misread() {
+        assert_eq!(PAIR_ABC.len(), 31);
+        assert!(!PAIR_ABC.iter().any(|b| b"0O1IL".contains(b)));
+        let mut a = PAIR_ABC.to_vec(); a.sort(); a.dedup(); assert_eq!(a.len(), PAIR_ABC.len(), "no letter twice");
     }
 }

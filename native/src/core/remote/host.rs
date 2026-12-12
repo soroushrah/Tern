@@ -22,6 +22,10 @@ pub enum HostEv {
     UpdateWanted { name: String },
     /// the question is over (answered, or nobody answered in time): its card goes away
     AskEnded { ask: u64, timed_out: bool },
+    /// a Tern Server: a device came in with the pairing code (it is trusted from now on)
+    Paired { name: String, id: String },
+    /// a Tern Server: a device was not let in, and why (for the server's log)
+    Refused { name: String, id: String, why: String },
 }
 
 /// How long a question waits for an answer.
@@ -40,6 +44,15 @@ const KNOCKING_MAX: usize = 8;
 static KNOCKING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 /// What a guest reads when it asked for something this Tern does not know.
 pub fn unknown_text(kind: &str) -> String { format!("Tern on the other machine does not know \"{}\" (update both to the same version)", kind.chars().take(60).collect::<String>()) }
+/// The settings as they are on disk now: kept, and any connected device no longer on the list is disconnected (it was
+/// removed by `tern-server remove`, whoever read the list first).
+fn apply_cfg(inner: &Inner, fresh: HostCfg) {
+    *inner.cfg.lock().unwrap() = fresh.clone();
+    if !fresh.server { return }
+    for (_, (_, gid, conn)) in inner.guests.lock().unwrap().iter() { if !fresh.is_trusted(gid) { conn.close(1u32.into(), b"removed"); } }
+}
+/// What a device that is not paired reads, from a Tern Server.
+pub const PAIR_HOW: &str = "This is a Tern Server: pair this device first. On the server run  tern-server pair  and enter the pairing string it shows in Tern (Connect to a server…).";
 /// One write of a file at a time here, and no read in the middle of one: a save's check and its write are one step
 /// (two guests saving with the same base), and a read never sees a file half written. A lock per file, so a slow file
 /// holds up only itself.
@@ -132,7 +145,12 @@ impl Host {
         h
     }
     #[allow(dead_code)] pub fn cfg(&self) -> HostCfg { self.inner.cfg.lock().unwrap().clone() }
-    pub fn update(&self, f: impl FnOnce(&mut HostCfg)) { let mut c = self.inner.cfg.lock().unwrap(); f(&mut c); c.save_in(&self.inner.dir); }
+    /// Read host.json again (changed by `tern-server remove` from another process): a device no longer trusted is
+    /// disconnected at once.
+    pub fn reload(&self) { apply_cfg(&self.inner, HostCfg::load_in(&self.inner.dir)); }
+    /// Who is connected and since when, for `tern-server status`: (name, ID).
+    pub fn connected(&self) -> Vec<(String, String)> { self.guests() }
+    pub fn update(&self, f: impl FnOnce(&mut HostCfg)) { let fresh = HostCfg::edit_in(&self.inner.dir, f); apply_cfg(&self.inner, fresh); }
     /// Answer a Mac that asked to come in.
     pub fn answer(&self, ask: u64, allow: bool) { if let Some(tx) = self.inner.asks.lock().unwrap().remove(&ask) { let _ = tx.send(allow); } }
     /// Who is connected now: (name, ID).
@@ -184,7 +202,8 @@ async fn serve(inner: Arc<Inner>, conn: iroh::endpoint::Connection) {
 /// The door: trusted Macs come in, a right password comes in (and is trusted from then on), anyone else is asked about.
 async fn let_in(inner: &Arc<Inner>, guest: &str, send: &mut iroh::endpoint::SendStream, recv: &mut iroh::endpoint::RecvStream) -> Option<(String, Vec<String>)> {
     // a peer that is not trusted yet: a few at once, a short time, small messages
-    let trusted = inner.cfg.lock().unwrap().is_trusted(guest);
+    // the list on disk decides (a device removed a moment ago by another process is not trusted any more)
+    let trusted = if inner.cfg.lock().unwrap().server { HostCfg::load_in(&inner.dir).is_trusted(guest) } else { inner.cfg.lock().unwrap().is_trusted(guest) };
     struct Knock(bool);
     impl Drop for Knock { fn drop(&mut self) { if self.0 { KNOCKING.fetch_sub(1, Ordering::Relaxed); } } }
     let _k = if trusted { Knock(false) } else {
@@ -192,15 +211,42 @@ async fn let_in(inner: &Arc<Inner>, guest: &str, send: &mut iroh::endpoint::Send
         Knock(true)
     };
     let Ok(Ok(Msg::Hello { name, version, caps, .. })) = tokio::time::timeout(HELLO_WAIT, read_msg_max(recv, MAX_PRE)).await else { return None };
-    let name: String = name.chars().take(80).collect();
+    // as a device calls itself, without anything that could forge a line in a log
+    let name: String = name.chars().filter(|c| !c.is_control()).take(80).collect();
     if version != VERSION { let _ = write_msg(send, &Msg::Denied { why: format!("The other Mac has a different Tern (protocol {version}, here {VERSION}). Update both to the same version.") }).await; return None }
     let welcome = |home: String| Msg::Welcome { home, name: inner.name.clone(), version: crate::core::update::current().to_string(), caps: super::proto::caps() };
     let home = std::env::var("HOME").unwrap_or_else(|_| "/".into());
     if inner.cfg.lock().unwrap().is_trusted(guest) {
-        inner.cfg.lock().unwrap().trust(guest, &name, now_ms()); inner.cfg.lock().unwrap().save_in(&inner.dir);
+        // seen again (not let in again if it was removed meanwhile)
+        let mut still = false;
+        let fresh = HostCfg::edit_in(&inner.dir, |c| { if c.is_trusted(guest) { c.trust(guest, &name, now_ms()); still = true; } });
+        apply_cfg(inner, fresh);
+        if !still { let _ = write_msg(send, &Msg::Denied { why: PAIR_HOW.into() }).await; return None }
         write_msg(send, &welcome(home)).await.ok()?; return Some((name, caps))
     }
     let nonce = auth::random_hex(16);
+    // a Tern Server: a pairing code or nothing (no one is there to ask; a password is not used)
+    if inner.cfg.lock().unwrap().server {
+        let Some(pc) = auth::take_pair_code(&inner.dir, now_ms()) else { let _ = write_msg(send, &Msg::Denied { why: PAIR_HOW.into() }).await; (inner.ui)(HostEv::Refused { name: name.clone(), id: guest.to_string(), why: "no pairing code on the server".into() }); return None };
+        if write_msg(send, &Msg::Challenge { host: inner.name.clone(), nonce: nonce.clone(), salt: Some(pc.salt.clone()), version: VERSION }).await.is_err() { auth::give_back_pair_code(&inner.dir, pc, false); return None }
+        let Ok(Ok(Msg::Hello { proof, .. })) = tokio::time::timeout(HELLO_WAIT, read_msg_max(recv, MAX_PRE)).await else { auth::give_back_pair_code(&inner.dir, pc, false); return None };
+        let hash = hex::decode(&pc.hash).ok().and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok());
+        if let (Some(proof), Some(hash)) = (proof, hash) {
+            if auth::check(&hash, &nonce, guest, &inner.me, &proof) {
+                { let fresh = HostCfg::edit_in(&inner.dir, |c| c.trust(guest, &name, now_ms())); apply_cfg(inner, fresh); }
+                (inner.ui)(HostEv::Paired { name: name.clone(), id: guest.to_string() });
+                write_msg(send, &welcome(home)).await.ok()?; return Some((name, caps))
+            }
+            auth::give_back_pair_code(&inner.dir, pc, true);
+            (inner.ui)(HostEv::Refused { name: name.clone(), id: guest.to_string(), why: "wrong pairing code".into() });
+            let _ = write_msg(send, &Msg::Denied { why: "Wrong pairing code (or it has ended). On the server, run  tern-server pair  for a new one.".into() }).await;
+            return None
+        }
+        // no answer with a code: the code stays for the device it is meant for
+        auth::give_back_pair_code(&inner.dir, pc, false);
+        let _ = write_msg(send, &Msg::Denied { why: PAIR_HOW.into() }).await;
+        return None
+    }
     let pw = inner.cfg.lock().unwrap().pw_hash();
     write_msg(send, &Msg::Challenge { host: inner.name.clone(), nonce: nonce.clone(), salt: pw.as_ref().map(|p| p.0.clone()), version: VERSION }).await.ok()?;
     let Ok(Ok(Msg::Hello { proof, .. })) = tokio::time::timeout(HELLO_WAIT, read_msg_max(recv, MAX_PRE)).await else { return None };
@@ -209,10 +255,10 @@ async fn let_in(inner: &Arc<Inner>, guest: &str, send: &mut iroh::endpoint::Send
         let locked = inner.cfg.lock().unwrap().guard.locked(now);
         if let Some(ms) = locked { let _ = write_msg(send, &Msg::Denied { why: format!("Too many wrong passwords: the password works again in {} min. You can connect without it and be let in on the other Mac.", ms.div_ceil(60_000)) }).await; return None }
         if auth::check(&hash, &nonce, guest, &inner.me, &proof) {
-            { let mut c = inner.cfg.lock().unwrap(); c.guard.ok(); c.trust(guest, &name, now); c.save_in(&inner.dir); }
+            { let fresh = HostCfg::edit_in(&inner.dir, |c| { c.guard.ok(); c.trust(guest, &name, now); }); apply_cfg(inner, fresh); }
             write_msg(send, &welcome(home)).await.ok()?; return Some((name, caps))
         }
-        let lock = { let mut c = inner.cfg.lock().unwrap(); let l = c.guard.fail(now); c.save_in(&inner.dir); l };
+        let lock = { let mut l = None; let fresh = HostCfg::edit_in(&inner.dir, |c| { l = c.guard.fail(now); }); apply_cfg(inner, fresh); l };
         (inner.ui)(HostEv::WrongPassword { name: name.clone(), locked_min: lock.map(|ms| ms / 60_000) });
         let _ = write_msg(send, &Msg::Denied { why: match lock { Some(ms) => format!("Wrong password. Too many tries: the password works again in {} min.", ms / 60_000), None => "Wrong password.".into() } }).await;
         return None
@@ -230,7 +276,7 @@ async fn let_in(inner: &Arc<Inner>, guest: &str, send: &mut iroh::endpoint::Send
     inner.asks.lock().unwrap().remove(&ask);
     (inner.ui)(HostEv::AskEnded { ask, timed_out });
     if allowed {
-        { let mut c = inner.cfg.lock().unwrap(); c.trust(guest, &name, now_ms()); c.save_in(&inner.dir); }
+        { let fresh = HostCfg::edit_in(&inner.dir, |c| c.trust(guest, &name, now_ms())); apply_cfg(inner, fresh); }
         write_msg(send, &welcome(home)).await.ok()?; Some((name, caps))
     } else { let _ = write_msg(send, &Msg::Denied { why: if timed_out { "Nobody clicked Allow on the other Mac within 2 minutes. Try again, or connect with its password.".into() } else { "Not allowed on the other Mac.".into() } }).await; None }
 }
@@ -277,7 +323,8 @@ async fn handle(inner: &Arc<Inner>, guest: &str, no: u64, tx: &mpsc::UnboundedSe
         }
         // update this Tern (asked from the other Mac): the window does it, after Claude is done here
         Op::Call { f, .. } if f == "update" => {
-            if crate::core::update::running_app().is_none() { return Err("The other Mac runs a development build of Tern: it cannot update itself".into()) }
+            // a Tern Server updates itself (tern-server update); a Mac's window updates its app
+            if !inner.cfg.lock().unwrap().server && crate::core::update::running_app().is_none() { return Err("The other Mac runs a development build of Tern: it cannot update itself".into()) }
             let name = inner.guests.lock().unwrap().get(&no).map(|g| g.0.clone()).unwrap_or_default();
             (inner.ui)(HostEv::UpdateWanted { name }); json!("started")
         }
@@ -361,7 +408,8 @@ fn spawn_claude(inner: &Arc<Inner>, key: &str, sid: &str, args: &[String], cwd: 
     let path = format!("{}:/opt/homebrew/bin:/usr/local/bin", std::env::var("PATH").unwrap_or_default());
     let args = with_own_exe(args);
     forget_ended(inner);
-    let mut child = Command::new(&inner.claude).args(&args).current_dir(cwd).env("PATH", path).env("TERN_SESSION_MODEL", model).envs(crate::core::engine::STREAM_ENV)
+    let claude = if std::path::Path::new(&inner.claude).exists() { inner.claude.clone() } else { crate::backend::claude_bin() };
+    let mut child = Command::new(&claude).args(&args).current_dir(cwd).env("PATH", path).env("TERN_SESSION_MODEL", model).envs(crate::core::engine::STREAM_ENV)
         .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| format!("Could not start claude on the other Mac: {e}"))?;
     let pid = child.id();
     let (stdout, stderr) = (child.stdout.take().unwrap(), child.stderr.take().unwrap());
@@ -462,6 +510,8 @@ pub fn call(f: &str, a: &serde_json::Value) -> Result<serde_json::Value, String>
         // files copied to, from and on this Mac for a project worked on from another Mac
         "fs" => crate::core::xfer::host_call(a)?,
         "tool_reply" => { tool_reply(a); json!(true) }
+        // Claude Code on this machine (installed, version, signed in): the window's card for a project here
+        "health" => crate::core::claude_health::check().to_json(),
         // what changed in a folder the other Mac shows (made, removed, renamed, written here — by anyone), after its last look
         "fs_changes" => { let root = s("root"); crate::core::fswatch::watch_guest(&root)?; crate::core::fswatch::drop_idle(std::time::Duration::from_secs(300)); let c = crate::core::fswatch::changes(&root, a["after"].as_u64().unwrap_or(0)); json!({"seq": c.seq, "paths": c.paths, "git": c.git, "all": c.all}) }
         "commit" => { let root = s("root"); crate::core::fsx::git(&root, &["add", "-A"])?; crate::core::fsx::git(&root, &["commit", "-m", &s("msg")])?; json!(true) }

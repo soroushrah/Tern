@@ -21,7 +21,9 @@ fn main() {
     // Claude's database tools, started by Claude Code for a session (MCP on stdin/stdout, answered by the running Tern)
     if std::env::args().any(|a| a == core::db::mcp::FLAG) { std::process::exit(core::db::mcp::serve_stdio()) }
     if std::env::args().any(|a| a == core::cli_check::FLAG) { std::process::exit(core::cli_check::main(std::env::args().any(|a| a == "--update"))) }
-    // the window (the Mac app); built without it, this is Tern's engine only (Tern Server: 0.6.2)
+    // Tern Server: the app with --server (a Mac), or the program built without the window (Linux: tern-server)
+    let args: Vec<String> = std::env::args().collect();
+    if !cfg!(feature = "ui") || args.iter().any(|a| a == core::server::FLAG) { std::process::exit(core::server::main(&args)) }
+    // the window (the Mac app)
     #[cfg(feature = "ui")] app::run();
-    #[cfg(not(feature = "ui"))] { eprintln!("Tern {} without its window: the server mode comes in 0.6.2.", core::update::current()); std::process::exit(2) }
 }

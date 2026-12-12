@@ -118,8 +118,21 @@ pub struct Service { pub ep: iroh::Endpoint, host: Mutex<Option<Host>>, links: M
 /// contacts them, and only Macs on the same network can be reached (read when the network side starts).
 pub fn servers_on() -> bool { if cfg!(test) { return false } super::store::load_quiet().map(|s| s.settings.remote_servers).unwrap_or(true) } // tests: this Mac only, never n0's servers
 static SVC: Mutex<Option<Arc<Service>>> = Mutex::new(None);
+/// Tern Servers' addresses (from their pairing strings, kept with the known machines): reached there directly.
+static ADDRS: Mutex<Option<HashMap<String, std::net::SocketAddr>>> = Mutex::new(None);
+/// Remember where a server is (an address that does not parse is ignored; a name is looked up).
+pub fn set_addr(id: &str, addr: &str) {
+    use std::net::ToSocketAddrs;
+    if let Some(a) = addr.parse::<std::net::SocketAddr>().ok().or_else(|| addr.to_socket_addrs().ok().and_then(|mut i| i.next())) { ADDRS.lock().unwrap().get_or_insert_with(HashMap::new).insert(id.to_string(), a); }
+}
 /// Tests: reach a Mac at this address instead of looking its ID up on the internet.
 pub static TEST_ADDRS: Mutex<Option<HashMap<String, iroh::EndpointAddr>>> = Mutex::new(None);
+
+/// A Tern Server's network: a fixed UDP port (so a device can reach it at host:port without any lookup) and whether
+/// n0's lookup and relays are used too (set before the first svc()).
+#[derive(Clone, Debug)]
+pub struct ServerNet { pub port: u16, pub relays: bool }
+pub static SERVER_NET: Mutex<Option<ServerNet>> = Mutex::new(None);
 
 /// The endpoint, made the first time it is needed (it publishes where this Mac can be reached).
 pub fn svc() -> Result<Arc<Service>, String> {
@@ -127,9 +140,19 @@ pub fn svc() -> Result<Arc<Service>, String> {
     if let Some(s) = g.as_ref() { return Ok(s.clone()) }
     let key = auth::secret_key();
     let local = std::env::var("TERN_REMOTE_LOCAL").is_ok();
+    let net = SERVER_NET.lock().unwrap().clone();
     let ep = rt().block_on(async move {
-        let b = if local || !servers_on() { iroh::Endpoint::builder(iroh::endpoint::presets::Minimal).relay_mode(iroh::RelayMode::Disabled) } else { iroh::Endpoint::builder(iroh::endpoint::presets::N0) };
-        tokio::time::timeout(std::time::Duration::from_secs(15), b.secret_key(key).bind()).await
+        let relays = match &net { Some(n) => n.relays && !local, None => !local && servers_on() };
+        let b = || if relays { iroh::Endpoint::builder(iroh::endpoint::presets::N0) } else { iroh::Endpoint::builder(iroh::endpoint::presets::Minimal).relay_mode(iroh::RelayMode::Disabled) };
+        match &net {
+            // a server: its fixed port, on IPv4 and IPv6 (IPv4 only where the machine has no IPv6)
+            Some(n) => {
+                let both = b().clear_ip_transports().bind_addr(format!("0.0.0.0:{}", n.port)).and_then(|x| x.bind_addr(format!("[::]:{}", n.port)));
+                let first = match both { Ok(x) => tokio::time::timeout(std::time::Duration::from_secs(15), x.secret_key(key.clone()).bind()).await.ok().and_then(|r| r.ok()), Err(_) => None };
+                match first { Some(ep) => Ok(Ok(ep)), None => { let v4 = b().clear_ip_transports().bind_addr(format!("0.0.0.0:{}", n.port)).map_err(|e| e.to_string()); match v4 { Ok(x) => tokio::time::timeout(std::time::Duration::from_secs(15), x.secret_key(key).bind()).await.map(|r| r.map_err(|e| e.to_string())), Err(e) => Ok(Err(e)) } } }
+            }
+            None => tokio::time::timeout(std::time::Duration::from_secs(15), b().secret_key(key).bind()).await.map(|r| r.map_err(|e| e.to_string())),
+        }
     }).map_err(|_| "Could not start the network side (timed out)".to_string())?.map_err(|e| format!("Could not start the network side: {e}"))?;
     let s = Arc::new(Service { ep, host: Mutex::new(None), links: Mutex::new(HashMap::new()), lan: Mutex::new(None) });
     *g = Some(s.clone());
@@ -157,6 +180,18 @@ pub fn set_access(on: bool) -> Result<(), String> {
     }
     Ok(())
 }
+/// A Tern Server: serve with no window (a device gets in only with a pairing code), `events` its log.
+pub fn serve_as_server(name: String, lan_too: bool, events: impl Fn(HostEv) + Send + Sync + 'static) -> Result<Host, String> {
+    let s = svc()?;
+    let mut h = s.host.lock().unwrap();
+    let host = match h.as_ref() { Some(x) => x.clone(), None => { let x = Host::start(s.ep.clone(), dir(), crate::backend::claude_bin(), name, events); *h = Some(x.clone()); x } };
+    host.update(|c| { c.enabled = true; c.server = true; });
+    s.ep.set_alpns(vec![ALPN.to_vec()]);
+    if lan_too { let mut l = s.lan.lock().unwrap(); if l.is_none() { *l = Some(lan::serve(s.ep.clone(), lan::PORT)); } }
+    Ok(host)
+}
+/// Where this machine can be reached directly (its bound addresses), for the pairing string.
+pub fn bound_addrs() -> Vec<std::net::SocketAddr> { svc().map(|s| s.ep.bound_sockets()).unwrap_or_default() }
 /// At start-up: serve again if access was on.
 pub fn resume_access() { if host_cfg().enabled { let _ = set_access(true); } }
 pub fn with_host<T>(f: impl FnOnce(&Host) -> T) -> Option<T> { let s = SVC.lock().unwrap().clone()?; let h = s.host.lock().unwrap().clone()?; Some(f(&h)) }
@@ -197,7 +232,11 @@ pub fn link_with(id: &str, password: Option<String>) -> Result<Link, String> {
     if let Some(l) = s.links.lock().unwrap().get(id).cloned() { if password.is_some() { l.retry(password); } return Ok(l) }
     let target: iroh::EndpointAddr = match TEST_ADDRS.lock().unwrap().as_ref().and_then(|m| m.get(id).cloned()) {
         Some(a) => a,
-        None => id.parse::<iroh::EndpointId>().map_err(|_| "That is not a Tern ID (64 letters and digits, from Settings → Remote access on the other Mac)".to_string())?.into(),
+        None => {
+            let eid = id.parse::<iroh::EndpointId>().map_err(|_| "That is not a Tern ID (64 letters and digits, from Settings → Remote access on the other Mac)".to_string())?;
+            // a server with a known address: straight there (the lookup still finds other paths when it is on)
+            match ADDRS.lock().unwrap().as_ref().and_then(|m| m.get(id).cloned()) { Some(a) => iroh::EndpointAddr::from_parts(eid, [iroh::TransportAddr::Ip(a)]), None => eid.into() }
+        }
     };
     let l = Link::open(s.ep.clone(), target, computer_name(), password, deliver);
     let (id2, mut rx) = (id.to_string(), l.watch());
@@ -623,6 +662,457 @@ mod link_tests {
         iroh::EndpointAddr::from_parts(ep.id(), [iroh::TransportAddr::Ip(std::net::SocketAddr::from(([127, 0, 0, 1], port)))])
     }
     fn asked(p: &Pair) -> usize { p.asks.lock().unwrap().iter().filter(|e| matches!(e, HostEv::Ask { .. })).count() }
+
+    /// Live (0.6.2): a real Tern Server on a Linux machine, with the pairing string `tern-server pair` printed there:
+    ///   TERN_LIVE_PAIRING='tern-pair:<ID>:<CODE>:127.0.0.1:47490' cargo test a_real_tern_server -- --ignored --nocapture
+    /// Pairs, then works there: its home folder, a file written and read back, a terminal, a command, git.
+    #[test]
+    #[ignore]
+    fn a_real_tern_server_pairs_and_works() {
+        let s = std::env::var("TERN_LIVE_PAIRING").expect("TERN_LIVE_PAIRING");
+        let (id, code, addr) = crate::core::server::parse_pairing(&s).expect("a pairing string");
+        if let Some(a) = &addr { super::set_addr(&id, a); }
+        let l = super::link_with(&id, Some(code)).unwrap();
+        let st = super::rt().block_on(async { for _ in 0..450 { let s = l.state(); if s.online() || matches!(s, LinkState::Denied(_)) { return s } tokio::time::sleep(Duration::from_millis(100)).await; } l.state() });
+        let LinkState::Online { host, home, version, .. } = st else { panic!("not connected: {st:?}") };
+        println!("connected to {host} (Tern {version}), home {home}");
+        let root = super::join(&id, &home);
+        let f = format!("{root}/tern-live.txt");
+        super::rt().block_on(async { l.call(Op::Write { path: super::split(&f).unwrap().1.into(), text: "written from the Mac\n".into(), base: None }).await }).unwrap();
+        let back = super::rt().block_on(async { l.call(Op::Read { path: super::split(&f).unwrap().1.into() }).await }).unwrap();
+        assert_eq!(back, serde_json::json!("written from the Mac\n"));
+        let out = crate::core::files::shell_exec(&root, "uname -sm; whoami; echo $0; git --version 2>&1 | head -1").unwrap();
+        println!("shell there:\n{out}");
+        assert!(out.contains("Linux"), "{out}");
+        let h = super::call(&root, "health", serde_json::json!({})).unwrap();
+        println!("Claude Code there: {h}");
+        let ls = super::rt().block_on(async { l.call(Op::ListDir { path: home.clone() }).await }).unwrap();
+        assert!(ls.to_string().contains("tern-live.txt"), "{ls}");
+        println!("LIVE SERVER OK");
+    }
+    /// 0.6.2: a Tern Server lets a new device in only with its one-time pairing code (never asks: no one is there);
+    /// the code works once, five wrong tries end it, and a device removed with `tern-server remove` is disconnected.
+    #[test]
+    fn a_server_lets_in_only_with_its_pairing_code() {
+        super::rt().block_on(async {
+            let p = pair("srv", "/usr/bin/false", None).await;
+            p.host.update(|c| c.server = true);
+            // no code: refused at once, told how to pair, nobody asked
+            let l = link(&p, None, Default::default());
+            let s = until(&l, |s| matches!(s, LinkState::Denied(_))).await;
+            assert!(matches!(&s, LinkState::Denied(w) if w.contains("tern-server pair")), "{s:?}");
+            assert_eq!(asked(&p), 0, "a server never asks");
+            // the code: in, and trusted from then on
+            let code = super::auth::new_pair_code(&p.hdir, now_ms());
+            l.retry(Some(super::auth::normal_code(&code.to_lowercase().replace('-', " "))));
+            until(&l, |s| s.online()).await;
+            assert!(p.host.cfg().is_trusted(&p.gep.id().to_string()));
+            assert!(!p.hdir.join("pair.json").exists(), "used once");
+            // a second device with the same code: refused
+            let d2 = tmp("srv-2"); let ep2 = endpoint(&d2).await;
+            let l2 = Link::open(ep2.clone(), local(&p.hep), "Phone".into(), Some(code.clone()), |_, _| {});
+            assert!(matches!(until(&l2, |s| matches!(s, LinkState::Denied(_))).await, LinkState::Denied(_)));
+            // five wrong tries end a new code
+            let c3 = super::auth::new_pair_code(&p.hdir, now_ms());
+            // each wrong try answered before the next (a slow machine must not run them together)
+            let wrong = |p: &Pair| p.asks.lock().unwrap().iter().filter(|e| matches!(e, HostEv::Refused { why, .. } if why == "wrong pairing code")).count();
+            for i in 0..5 { l2.retry(Some("WRNG-WRNG-WRNG".into())); for _ in 0..200 { if wrong(&p) > i { break } tokio::time::sleep(Duration::from_millis(50)).await; } }
+            l2.retry(Some(c3)); tokio::time::sleep(Duration::from_millis(600)).await;
+            assert!(!l2.state().online(), "the code ended after five wrong tries");
+            l2.close();
+            // removed by `tern-server remove` (another process writes host.json): disconnected at once
+            let mut c = super::auth::HostCfg::load_in(&p.hdir); c.trusted.clear(); c.save_in(&p.hdir);
+            p.host.reload();
+            until(&l, |s| !s.online()).await;
+            l.close();
+        });
+    }
+    fn now_ms() -> u64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64 }
+
+    // ---- added by the 0.6.2 review ----
+    /// Live (review of 0.6.2): steps against a real Tern Server, as this device (its key is in the temporary folder, so
+    /// the same machine or container is the same device every time):
+    ///   TERN_LIVE_PAIRING='tern-pair:<ID>:<CODE>:<ip>:47490' TERN_LIVE_STEPS='connect,write,hold:20,update,health' \
+    ///     cargo test a_real_tern_server_step_by_step -- --ignored --nocapture
+    /// connect: waits to be let in or refused and prints which · retry:<code>: knocks again with that code ·
+    /// write: a file written and read back · hold:<seconds>: prints every change of the connection meanwhile (run
+    /// `tern-server remove` or a restart on the server then) · claude: starts Claude Code there · update: asks the server to update itself · health: its
+    /// Claude Code. It never fails by itself: its output is read.
+    #[test]
+    #[ignore]
+    fn a_real_tern_server_step_by_step() {
+        let s = std::env::var("TERN_LIVE_PAIRING").expect("TERN_LIVE_PAIRING");
+        let (id, code, addr) = crate::core::server::parse_pairing(&s).expect("a pairing string");
+        if let Some(a) = &addr { super::set_addr(&id, a); }
+        let steps = std::env::var("TERN_LIVE_STEPS").unwrap_or_else(|_| "connect".into());
+        let t0 = std::time::Instant::now();
+        let say = |what: String| println!("[{:>6.1}s] {what}", t0.elapsed().as_secs_f32());
+        let l = super::link_with(&id, Some(code)).unwrap();
+        let settle = |l: &Link, secs: u64| super::rt().block_on(async { for _ in 0..secs * 10 { let s = l.state(); if s.online() || matches!(s, LinkState::Denied(_)) { return s } tokio::time::sleep(Duration::from_millis(100)).await; } l.state() });
+        let root = |l: &Link| match l.state() { LinkState::Online { home, .. } => Some(super::join(&id, &home)), _ => None };
+        for step in steps.split(',') {
+            let (what, arg) = step.split_once(':').unwrap_or((step, ""));
+            match what {
+                "connect" => say(format!("connect → {:?}", settle(&l, 45))),
+                "retry" => { l.retry(Some(crate::core::remote::auth::normal_code(arg))); std::thread::sleep(Duration::from_millis(300)); say(format!("retry {arg} → {:?}", settle(&l, 45))) }
+                "write" => match root(&l) { Some(r) => { let f = format!("{r}/tern-live-{}.txt", std::process::id()); let w = super::rt().block_on(async { l.call(Op::Write { path: super::split(&f).unwrap().1.into(), text: "live\n".into(), base: None }).await }); let b = super::rt().block_on(async { l.call(Op::Read { path: super::split(&f).unwrap().1.into() }).await }); say(format!("write → {w:?}, read back → {b:?}")) } None => say(format!("write: not connected ({:?})", l.state())) },
+                "hold" => { let mut last = format!("{:?}", l.state()); say(format!("hold {arg} s, now {last}")); let end = std::time::Instant::now() + Duration::from_secs(arg.parse().unwrap_or(10)); while std::time::Instant::now() < end { let now = format!("{:?}", l.state()); let (a, b) = (now.split(['{', '(']).next().unwrap_or("").to_string(), last.split(['{', '(']).next().unwrap_or("").to_string()); if a != b || (now != last && !now.starts_with("Online")) { say(format!("changed → {now}")); } last = now; std::thread::sleep(Duration::from_millis(100)); } say(format!("hold over, now {last}")) }
+                "update" => match root(&l) { Some(r) => say(format!("update → {:?}", super::update_other(&r))), None => say("update: not connected".into()) },
+                "health" => match root(&l) { Some(r) => say(format!("health → {:?}", super::call(&r, "health", serde_json::json!({})))), None => say("health: not connected".into()) },
+                // a Claude session started there (its `claude --version`): "started", or why the server could not start it
+                "claude" => match l.state() { LinkState::Online { home, .. } => say(format!("claude → {:?}", super::rt().block_on(async { l.call(Op::Start { sid: format!("live-{}", std::process::id()), args: vec!["--version".into()], cwd: home, model: String::new() }).await }))), s => say(format!("claude: not connected ({s:?})")) },
+                "sh" => match root(&l) { Some(r) => say(format!("sh → {:?}", crate::core::files::shell_exec(&r, arg))), None => say("sh: not connected".into()) },
+                other => say(format!("unknown step {other}")),
+            }
+        }
+        println!("STEPS DONE");
+    }
+    /// Live (review of 0.6.2): a real Tern Server found by its ID alone, through n0's lookup and relays (the server has
+    /// relays on; this device has no address for it, as on a network that blocks UDP or from another network):
+    ///   TERN_LIVE_PAIRING='tern-pair:<ID>:<CODE>' cargo test a_real_tern_server_is_found_by_its_id_alone -- --ignored --nocapture
+    /// Prints how the connection goes (relay, direct) for 25 s and lists the server's home folder through it.
+    #[test]
+    #[ignore]
+    fn a_real_tern_server_is_found_by_its_id_alone() {
+        let s = std::env::var("TERN_LIVE_PAIRING").expect("TERN_LIVE_PAIRING");
+        let (id, code, _) = crate::core::server::parse_pairing(&s).expect("a pairing string");
+        super::rt().block_on(async {
+            // the same device key as the other live tests; n0's servers on (the tests' own endpoint never uses them)
+            let ep = iroh::Endpoint::builder(iroh::endpoint::presets::N0).secret_key(super::auth::secret_key_in(&super::dir())).alpns(vec![super::ALPN.to_vec()]).bind().await.unwrap();
+            let l = Link::open(ep.clone(), iroh::EndpointAddr::from_parts(id.parse::<iroh::EndpointId>().unwrap(), []), super::computer_name(), Some(code), |_, _| {});
+            let (t0, mut last, mut listed) = (std::time::Instant::now(), String::new(), false);
+            for _ in 0..250 {
+                let st = l.state();
+                let now = match &st { LinkState::Online { host, via, .. } => format!("online at {host} via {via}"), s => format!("{s:?}") };
+                if now != last { println!("[{:>5.1}s] {now}", t0.elapsed().as_secs_f32()); last = now; }
+                if let (LinkState::Online { home, .. }, false) = (&st, listed) { listed = true; println!("[{:>5.1}s] its home folder through this path: {:?}", t0.elapsed().as_secs_f32(), l.call(Op::ListDir { path: home.clone() }).await.map(|v| v.as_array().map(|a| a.len()))); }
+                if matches!(st, LinkState::Denied(_)) { break }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            l.close();
+            println!("BY ID DONE");
+        });
+    }
+    /// A Tern Server with a code that has ended, and with none: refused with the words that say how to pair, never
+    /// asked about; a device let in before still comes in with no code on the server.
+    #[test]
+    fn a_server_refuses_an_ended_code_and_keeps_its_devices() {
+        super::rt().block_on(async {
+            let p = pair("srv-end", "/usr/bin/false", None).await;
+            p.host.update(|c| c.server = true);
+            // a code made eleven minutes ago
+            let old = super::auth::new_pair_code(&p.hdir, now_ms() - super::auth::PAIR_MS - 60_000);
+            let l = link(&p, Some(&old), Default::default());
+            let s = until(&l, |s| matches!(s, LinkState::Denied(_))).await;
+            assert!(matches!(&s, LinkState::Denied(w) if w.contains("tern-server pair")), "{s:?}");
+            assert!(!p.hdir.join("pair.json").exists(), "an ended code's file is removed");
+            assert!(p.host.cfg().trusted.is_empty() && asked(&p) == 0);
+            // a wrong code leaves the right one valid (four more tries), and the right one still pairs
+            let code = super::auth::new_pair_code(&p.hdir, now_ms());
+            l.retry(Some("AAAA-AAAA-AAAA".into()));
+            until(&l, |s| matches!(s, LinkState::Denied(w) if w.contains("Wrong pairing code"))).await;
+            assert_eq!(super::auth::pair_code(&p.hdir, now_ms()).map(|c| c.tries), Some(1));
+            l.retry(Some(code));
+            until(&l, |s| s.online()).await;
+            // the server is restarted (host.json read again): the device comes in with no code there
+            l.close();
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            p.host.reload();
+            assert!(p.host.cfg().server && p.host.cfg().enabled, "still a server after reading its file again");
+            let l2 = link(&p, None, Default::default());
+            until(&l2, |s| s.online()).await;
+            assert!(p.asks.lock().unwrap().iter().any(|e| matches!(e, HostEv::Paired { name, .. } if name == "Laptop")), "its log has the pairing");
+            assert!(p.asks.lock().unwrap().iter().any(|e| matches!(e, HostEv::Refused { .. })), "and the refusals");
+            l2.close();
+            let _ = (std::fs::remove_dir_all(&p.hdir), std::fs::remove_dir_all(&p.gdir));
+        });
+    }
+    /// A server whose host.json is gone or unreadable (removed by hand, a full disk) lets nobody in and asks nobody:
+    /// it never turns into a Mac that asks or takes a password.
+    #[test]
+    fn a_server_whose_device_file_is_gone_lets_nobody_in() {
+        super::rt().block_on(async {
+            let p = pair("srv-gone", "/usr/bin/false", None).await;
+            p.host.update(|c| { c.server = true; c.set_password(Some("a password from before")); });
+            std::fs::write(p.hdir.join("host.json"), "{ not json").unwrap();
+            p.host.reload();
+            let l = link(&p, Some("a password from before"), Default::default());
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            assert!(!l.state().online(), "{:?}", l.state());
+            assert_eq!(asked(&p), 0, "nobody is asked");
+            assert!(p.host.cfg().trusted.is_empty());
+            l.close();
+            let _ = (std::fs::remove_dir_all(&p.hdir), std::fs::remove_dir_all(&p.gdir));
+        });
+    }
+    /// REVIEW 0.6.2, bug: "works for one device". Two devices that knock in the same moment both read pair.json
+    /// before either answered; both answers are checked against the copy each read, so both are let in for good.
+    #[test]
+    fn one_pairing_code_lets_in_one_device_when_two_come_at_once() {
+        super::rt().block_on(async {
+            let p = pair("srv-race", "/usr/bin/false", None).await;
+            p.host.update(|c| c.server = true);
+            let code = super::auth::new_pair_code(&p.hdir, now_ms());
+            let d2 = tmp("srv-race-2"); let ep2 = endpoint(&d2).await;
+            let l1 = link(&p, Some(&code), Default::default());
+            let l2 = Link::open(ep2.clone(), local(&p.hep), "Phone".into(), Some(code.clone()), |_, _| {});
+            let done = |s: &LinkState| s.online() || matches!(s, LinkState::Denied(_));
+            let (s1, s2) = (until(&l1, done).await, until(&l2, done).await);
+            let names: Vec<String> = p.host.cfg().trusted.iter().map(|t| t.name.clone()).collect();
+            l1.close(); l2.close();
+            assert_eq!(names.len(), 1, "one code, one device: {names:?} ({s1:?} / {s2:?})");
+            let _ = (std::fs::remove_dir_all(&p.hdir), std::fs::remove_dir_all(&p.gdir), std::fs::remove_dir_all(&d2));
+        });
+    }
+    /// REVIEW 0.6.2, bug: `tern-server remove` writes host.json from another process and the server reads it up to
+    /// 2 s later. A device that connects in between makes the server save its own list ("last seen"), which still has
+    /// the removed device: the removal is undone, and `remove` had answered "Removed 1 device".
+    #[test]
+    fn a_removed_device_stays_removed_when_another_connects_before_the_server_looked() {
+        super::rt().block_on(async {
+            let p = pair("srv-rm", "/usr/bin/false", None).await;
+            p.host.update(|c| c.server = true);
+            let l = link(&p, Some(&super::auth::new_pair_code(&p.hdir, now_ms())), Default::default());
+            until(&l, |s| s.online()).await;
+            let d2 = tmp("srv-rm-2"); let ep2 = endpoint(&d2).await;
+            let l2 = Link::open(ep2.clone(), local(&p.hep), "Phone".into(), Some(super::auth::new_pair_code(&p.hdir, now_ms())), |_, _| {});
+            until(&l2, |s| s.online()).await;
+            l2.close(); tokio::time::sleep(Duration::from_millis(300)).await;
+            let laptop = p.gep.id().to_string();
+            // tern-server remove Laptop
+            let mut c = super::auth::HostCfg::load_in(&p.hdir); c.trusted.retain(|t| t.id != laptop); c.save_in(&p.hdir);
+            // the phone comes back before the server looked at the file
+            let l3 = Link::open(ep2.clone(), local(&p.hep), "Phone".into(), None, |_, _| {});
+            until(&l3, |s| s.online()).await;
+            p.host.reload();
+            let kept = super::auth::HostCfg::load_in(&p.hdir).is_trusted(&laptop);
+            l.close(); l3.close();
+            assert!(!kept, "the removed device is in host.json again");
+            let _ = (std::fs::remove_dir_all(&p.hdir), std::fs::remove_dir_all(&p.gdir), std::fs::remove_dir_all(&d2));
+        });
+    }
+    // ---- added by the final review of 0.6.2 ----
+    /// FINAL REVIEW 0.6.2: the removed device itself comes back before the server looked at host.json (2 s, longer while
+    /// an update downloads). The server still holds it as trusted in memory, lets it in, and `trust` under the new lock
+    /// adds it to the list read from disk again: the removal is undone.
+    #[test]
+    fn a_removed_device_stays_removed_when_it_connects_itself_before_the_server_looked() {
+        super::rt().block_on(async {
+            let p = pair("srv-rm-self", "/usr/bin/false", None).await;
+            p.host.update(|c| c.server = true);
+            let l = link(&p, Some(&super::auth::new_pair_code(&p.hdir, now_ms())), Default::default());
+            until(&l, |s| s.online()).await;
+            l.close(); tokio::time::sleep(Duration::from_millis(300)).await;
+            let laptop = p.gep.id().to_string();
+            // tern-server remove Laptop (another process, under the lock)
+            super::auth::HostCfg::edit_in(&p.hdir, |c| c.trusted.retain(|t| t.id != laptop));
+            assert!(!super::auth::HostCfg::load_in(&p.hdir).is_trusted(&laptop));
+            // the laptop knocks again before the server looked at the file
+            let l2 = link(&p, None, Default::default());
+            let st = until(&l2, |s| s.online() || matches!(s, LinkState::Denied(_))).await;
+            p.host.reload();
+            let kept = super::auth::HostCfg::load_in(&p.hdir).is_trusted(&laptop);
+            l2.close();
+            let _ = (std::fs::remove_dir_all(&p.hdir), std::fs::remove_dir_all(&p.gdir));
+            assert!(!kept, "the removed device is in host.json again (it was let in: {})", st.online());
+        });
+    }
+    /// FINAL REVIEW 0.6.2: a device is removed while it is connected, and another device connects before the server
+    /// looked. That connect now replaces the server's list in memory with the one on disk, so the look that follows
+    /// finds nobody "gone" and the removed device keeps its connection (`remove` said "disconnected at once").
+    #[test]
+    fn a_removed_device_is_disconnected_when_another_connects_before_the_server_looked() {
+        super::rt().block_on(async {
+            let p = pair("srv-rm-on", "/usr/bin/false", None).await;
+            p.host.update(|c| c.server = true);
+            let l = link(&p, Some(&super::auth::new_pair_code(&p.hdir, now_ms())), Default::default());
+            until(&l, |s| s.online()).await;
+            let d2 = tmp("srv-rm-on-2"); let ep2 = endpoint(&d2).await;
+            let l2 = Link::open(ep2.clone(), local(&p.hep), "Phone".into(), Some(super::auth::new_pair_code(&p.hdir, now_ms())), |_, _| {});
+            until(&l2, |s| s.online()).await;
+            l2.close(); tokio::time::sleep(Duration::from_millis(300)).await;
+            let laptop = p.gep.id().to_string();
+            super::auth::HostCfg::edit_in(&p.hdir, |c| c.trusted.retain(|t| t.id != laptop));
+            let l3 = Link::open(ep2.clone(), local(&p.hep), "Phone".into(), None, |_, _| {});
+            until(&l3, |s| s.online()).await;
+            p.host.reload();
+            // disconnected at once; its own retry a second later is refused
+            let mut on = true;
+            for _ in 0..60 { if !l.state().online() { on = false; break } tokio::time::sleep(Duration::from_millis(50)).await; }
+            let works = l.call(Op::ListDir { path: "/".into() }).await.is_ok();
+            l.close(); l3.close();
+            let _ = (std::fs::remove_dir_all(&p.hdir), std::fs::remove_dir_all(&p.gdir), std::fs::remove_dir_all(&d2));
+            assert!(!on && !works, "the removed device is still connected 3 s after the server looked (still works: {works})");
+        });
+    }
+    /// FINAL REVIEW 0.6.2: a knock takes the code away for its own time at the door. When it then hangs up without an
+    /// answer (anyone who has the server's ID can; a connection that drops does the same), the code is not put back:
+    /// the device it was made for is told to pair first. Before, only five wrong answers ended a code.
+    #[test]
+    fn a_pairing_code_survives_a_knock_that_never_answers() {
+        super::rt().block_on(async {
+            use super::proto::{read_any, write_msg, Got, Msg, MAX_MSG, VERSION};
+            let p = pair("srv-eaten", "/usr/bin/false", None).await;
+            p.host.update(|c| c.server = true);
+            let code = super::auth::new_pair_code(&p.hdir, now_ms());
+            // a stranger says hello, gets the challenge and hangs up
+            let d2 = tmp("srv-eaten-2"); let ep2 = endpoint(&d2).await;
+            let conn = ep2.connect(local(&p.hep), super::ALPN).await.unwrap();
+            let (mut s, mut r) = conn.open_bi().await.unwrap();
+            write_msg(&mut s, &Msg::Hello { name: "Stranger".into(), version: VERSION, proof: None, caps: vec![], app: "0.6.2".into() }).await.unwrap();
+            assert!(matches!(read_any(&mut r, MAX_MSG).await, Ok(Got::Msg(Msg::Challenge { .. }))), "challenged");
+            conn.close(0u32.into(), b"bye");
+            tokio::time::sleep(Duration::from_millis(700)).await;
+            let there = p.hdir.join("pair.json").exists();
+            // the device the code was made for
+            let l = link(&p, Some(&code), Default::default());
+            let st = until(&l, |s| s.online() || matches!(s, LinkState::Denied(_))).await;
+            l.close();
+            let _ = (std::fs::remove_dir_all(&p.hdir), std::fs::remove_dir_all(&p.gdir), std::fs::remove_dir_all(&d2));
+            assert!(there && st.online(), "the code is gone after one knock without an answer (pair.json there: {there}); the right device: {st:?}");
+        });
+    }
+    /// FINAL REVIEW 0.6.2: an https page on the other machine's localhost (https://localhost:3000 becomes
+    /// https://localhost.tern:3000 in the Web panel). The tunnel to localhost.tern now reads until a blank line before
+    /// it sends anything on. A TLS hello has none, and the browser waits for the server's answer: nothing moves.
+    #[test]
+    fn a_tls_hello_in_the_web_panels_tunnel_is_passed_on() {
+        super::rt().block_on(async {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let p = pair("socks-tls", "/usr/bin/false", Some(true)).await;
+            let l = link(&p, None, Default::default());
+            until(&l, |s| s.online()).await;
+            // a server that answers the first bytes it gets, as a TLS server answers a hello
+            let web = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap(); let wport = web.local_addr().unwrap().port();
+            tokio::spawn(async move { while let Ok((mut s, _)) = web.accept().await { tokio::spawn(async move {
+                let mut b = [0u8; 4096]; if let Ok(n) = s.read(&mut b).await { if n > 0 { let _ = s.write_all(format!("got {n} bytes, the first is {}", b[0]).as_bytes()).await; } }
+            }); } });
+            let port = super::socks::start(l.clone()).await.unwrap();
+            let mut got = vec![];
+            // first as before 0.6.2's change (a tunnel to another name is passed as it is), then to localhost.tern
+            for name in ["127.0.0.1", "localhost.tern"] {
+                let mut c = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+                c.write_all(format!("CONNECT {name}:{wport} HTTP/1.1\r\nHost: {name}:{wport}\r\n\r\n").as_bytes()).await.unwrap();
+                let mut b = [0u8; 4096];
+                let n = tokio::time::timeout(Duration::from_secs(5), c.read(&mut b)).await.unwrap().unwrap();
+                assert!(String::from_utf8_lossy(&b[..n]).starts_with("HTTP/1.1 200"), "the tunnel is open");
+                // a TLS ClientHello: record type 22, version, length, then 512 bytes with no blank line among them
+                let mut hello = vec![0x16u8, 0x03, 0x01, 0x02, 0x00]; hello.resize(517, 0xab);
+                c.write_all(&hello).await.unwrap();
+                got.push(match tokio::time::timeout(Duration::from_secs(5), c.read(&mut b)).await { Ok(Ok(n)) => String::from_utf8_lossy(&b[..n]).to_string(), _ => "nothing in 5 s".into() });
+            }
+            l.close();
+            let _ = (std::fs::remove_dir_all(&p.hdir), std::fs::remove_dir_all(&p.gdir));
+            assert_eq!(got[0], "got 517 bytes, the first is 22", "a tunnel passed as it is");
+            assert_eq!(got[1], "got 517 bytes, the first is 22", "to localhost.tern: the hello reaches the server and its answer comes back");
+        });
+    }
+    /// FINAL REVIEW 0.6.2 (passes): a form sent in the Web panel's tunnel arrives whole (the request and its body in
+    /// two writes), as a request to localhost, and a live-reload socket (Upgrade) keeps its connection both ways.
+    #[test]
+    fn a_form_and_a_live_reload_socket_in_the_web_panels_tunnel_arrive_whole() {
+        super::rt().block_on(async {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let p = pair("socks-post", "/usr/bin/false", Some(true)).await;
+            let l = link(&p, None, Default::default());
+            until(&l, |s| s.online()).await;
+            // a server that sends back everything it was sent, once it has the body (or at once for an Upgrade, then echoes)
+            let web = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap(); let wport = web.local_addr().unwrap().port();
+            tokio::spawn(async move { while let Ok((mut s, _)) = web.accept().await { tokio::spawn(async move {
+                let mut all = Vec::new(); let mut b = [0u8; 4096];
+                loop {
+                    let text = String::from_utf8_lossy(&all).to_string();
+                    if let Some(i) = text.find("\r\n\r\n") {
+                        if text.to_ascii_lowercase().contains("upgrade: websocket") {
+                            let _ = s.write_all(format!("HTTP/1.1 101 Switching Protocols\r\n\r\n{}", text[..i].replace("\r\n", "|")).as_bytes()).await;
+                            while let Ok(n) = s.read(&mut b).await { if n == 0 { break } let _ = s.write_all(&b[..n]).await; }
+                            return
+                        }
+                        let want: usize = text.lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse().unwrap_or(0))).unwrap_or(0);
+                        if all.len() >= i + 4 + want { let body = text.replace("\r\n", "|"); let _ = s.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await; return }
+                    }
+                    match s.read(&mut b).await { Ok(n) if n > 0 => all.extend_from_slice(&b[..n]), _ => return }
+                }
+            }); } });
+            let port = super::socks::start(l.clone()).await.unwrap();
+            let open = || async move {
+                let mut c = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+                c.write_all(format!("CONNECT localhost.tern:{wport} HTTP/1.1\r\nHost: localhost.tern:{wport}\r\n\r\n").as_bytes()).await.unwrap();
+                let mut b = [0u8; 256]; let n = c.read(&mut b).await.unwrap();
+                assert!(String::from_utf8_lossy(&b[..n]).starts_with("HTTP/1.1 200"));
+                c
+            };
+            // the form: its head first, its body a moment later
+            let mut c = open().await;
+            c.write_all(format!("POST /login?next=http://localhost.tern:{wport}/a HTTP/1.1\r\nHost: localhost.tern:{wport}\r\nOrigin: http://localhost.tern:{wport}\r\nContent-Length: 11\r\n\r\n").as_bytes()).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            c.write_all(b"name=Zo%C3%AB"[..11].as_ref()).await.unwrap();
+            let mut out = Vec::new(); let _ = tokio::time::timeout(Duration::from_secs(5), c.read_to_end(&mut out)).await;
+            let out = String::from_utf8_lossy(&out).to_string();
+            assert!(out.contains(&format!("POST /login?next=http://localhost.tern:{wport}/a HTTP/1.1|Host: localhost:{wport}|Origin: http://localhost:{wport}|Content-Length: 11|Connection: close||name=Zo%C3")), "{out}");
+            // the socket: upgraded, then bytes both ways
+            let mut c = open().await;
+            c.write_all(format!("GET /ws HTTP/1.1\r\nHost: localhost.tern:{wport}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n").as_bytes()).await.unwrap();
+            let mut b = [0u8; 1024];
+            let n = tokio::time::timeout(Duration::from_secs(5), c.read(&mut b)).await.unwrap().unwrap();
+            let head = String::from_utf8_lossy(&b[..n]).to_string();
+            assert!(head.starts_with("HTTP/1.1 101") && head.contains(&format!("Host: localhost:{wport}|Connection: Upgrade|Upgrade: websocket")), "{head}");
+            c.write_all(&[0x81, 0x02, b'h', b'i']).await.unwrap();
+            let n = tokio::time::timeout(Duration::from_secs(5), c.read(&mut b)).await.unwrap().unwrap();
+            assert_eq!(&b[..n], &[0x81, 0x02, b'h', b'i']);
+            l.close();
+            let _ = (std::fs::remove_dir_all(&p.hdir), std::fs::remove_dir_all(&p.gdir));
+        });
+    }
+    /// A dev server that answers with the Host it was asked for (Vite, Rails and Django refuse a Host they do not know).
+    async fn host_echo() -> u16 {
+        let web = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap(); let port = web.local_addr().unwrap().port();
+        tokio::spawn(async move { while let Ok((mut s, _)) = web.accept().await { tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let mut head = Vec::new(); let mut b = [0u8; 2048];
+            while !head.windows(4).any(|w| w == b"\r\n\r\n") { match s.read(&mut b).await { Ok(n) if n > 0 => head.extend_from_slice(&b[..n]), _ => return } }
+            let text = String::from_utf8_lossy(&head).to_string();
+            let host = text.lines().find(|l| l.to_ascii_lowercase().starts_with("host:")).map(|l| l[5..].trim().to_string()).unwrap_or_default();
+            let line = text.lines().next().unwrap_or("").to_string();
+            let body = format!("{host}|{line}");
+            let _ = s.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await;
+        }); } });
+        port
+    }
+    /// A plain proxied request for the other machine's localhost arrives there as a request to `localhost`, through
+    /// the whole link (3.9 of the server review).
+    #[test]
+    fn a_plain_proxied_request_reaches_the_dev_server_as_localhost() {
+        super::rt().block_on(async {
+            let p = pair("socks-host", "/usr/bin/false", Some(true)).await;
+            let l = link(&p, None, Default::default());
+            until(&l, |s| s.online()).await;
+            let wport = host_echo().await;
+            let port = super::socks::start(l.clone()).await.unwrap();
+            let out = tokio::task::spawn_blocking(move || std::process::Command::new("curl").args(["-s", "--max-time", "10", "-x", &format!("http://127.0.0.1:{port}"), &format!("http://localhost.tern:{wport}/src/main.ts?t=1")]).output().unwrap()).await.unwrap();
+            assert_eq!(String::from_utf8_lossy(&out.stdout), format!("localhost:{wport}|GET /src/main.ts?t=1 HTTP/1.1"));
+            l.close();
+            let _ = (std::fs::remove_dir_all(&p.hdir), std::fs::remove_dir_all(&p.gdir));
+        });
+    }
+    /// REVIEW 0.6.2, bug: Tern's web panel does not send plain requests to its proxy. wry sets the proxy with
+    /// `nw_proxy_config_create_http_connect`, so WebKit opens a CONNECT tunnel for every page, plain http too (the
+    /// test `a_page_loads_through_the_other_mac` says the same). `serve_http` rewrites only requests that are not
+    /// CONNECT: the page's request still arrives as `Host: localhost.tern:<port>` and Vite answers "Blocked request".
+    #[test]
+    fn a_page_in_the_web_panels_tunnel_reaches_the_dev_server_as_localhost() {
+        super::rt().block_on(async {
+            let p = pair("socks-tun", "/usr/bin/false", Some(true)).await;
+            let l = link(&p, None, Default::default());
+            until(&l, |s| s.online()).await;
+            let wport = host_echo().await;
+            let port = super::socks::start(l.clone()).await.unwrap();
+            let out = tokio::task::spawn_blocking(move || std::process::Command::new("curl").args(["-s", "--max-time", "10", "--proxytunnel", "-x", &format!("http://127.0.0.1:{port}"), &format!("http://localhost.tern:{wport}/")]).output().unwrap()).await.unwrap();
+            l.close();
+            let _ = (std::fs::remove_dir_all(&p.hdir), std::fs::remove_dir_all(&p.gdir));
+            assert_eq!(String::from_utf8_lossy(&out.stdout), format!("localhost:{wport}|GET / HTTP/1.1"), "as WebKit sends it (CONNECT, then the request)");
+        });
+    }
 
     /// 0.6.0: a newer Tern's request this one does not know is answered and the link stays up; both sides say what
     /// they can do; a peer not let in yet gets a short time and small messages; a save never overwrites a file that

@@ -14,11 +14,16 @@ pub const DOCS: &str = "https://docs.claude.com/en/docs/claude-code/setup";
 impl Workspace {
     /// At start-up, when Tern comes back to the front while something is wrong, and after a session failed to start.
     pub fn check_claude_health(&mut self, cx: &mut Context<Self>) {
-        if std::env::var("TERN_NO_ENGINE").is_ok() || self.chat.health_checking { return } // tests set the state themselves
+        if std::env::var("TERN_NO_ENGINE").is_ok() { return } // tests set the state themselves
+        // each check is numbered: an answer that comes after a newer check started (another project) is dropped
+        self.chat.health_gen += 1; let nth = self.chat.health_gen;
         self.chat.health_checking = true;
+        // the machine the shown project is on: this Mac, or a server / another Mac (its Claude Code runs the sessions)
+        let root = self.project().map(|p| p.root.clone()).filter(|r| crate::core::remote::is_remote(r));
+        self.chat.health_on = root.as_ref().map(|r| self.machine_name(r));
         cx.spawn(async move |w, cx| {
-            let h = cx.background_executor().spawn(async { claude_health::check() }).await;
-            let _ = w.update(cx, |w, cx| { w.chat.health_checking = false; w.set_health(h, cx); });
+            let h = cx.background_executor().spawn(async move { match root { Some(r) => crate::core::remote::call(&r, "health", serde_json::json!({})).ok().and_then(|v| Health::from_json(&v)).unwrap_or(Health::Ok { version: String::new() }), None => claude_health::check() } }).await;
+            let _ = w.update(cx, |w, cx| { if w.chat.health_gen != nth { return } w.chat.health_checking = false; w.set_health(h, cx); });
         }).detach();
     }
     pub fn set_health(&mut self, h: Health, cx: &mut Context<Self>) {
@@ -30,7 +35,9 @@ impl Workspace {
 
     /// Install / update / sign in: run it in the terminal panel, then check every few seconds until Claude Code is ready.
     pub fn fix_claude(&mut self, what: &str, cx: &mut Context<Self>) {
-        let claude = crate::backend::claude_bin();
+        // on another machine: its own claude, run in a terminal there (the project's terminal runs on it)
+        let remote = self.project().is_some_and(|p| crate::core::remote::is_remote(&p.root));
+        let claude = if remote { "claude".to_string() } else { crate::backend::claude_bin() };
         let q = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
         let (title, cmd) = match what {
             "install" => ("Install Claude Code", claude_health::INSTALL.to_string()),
@@ -45,7 +52,8 @@ impl Workspace {
         cx.spawn(async move |w, cx| {
             for _ in 0..200 { // up to 10 minutes
                 cx.background_executor().timer(Duration::from_secs(3)).await;
-                let h = cx.background_executor().spawn(async { claude_health::check() }).await;
+                let root = w.update(cx, |w, _| w.project().map(|p| p.root.clone()).filter(|r| crate::core::remote::is_remote(r))).ok().flatten();
+                let h = cx.background_executor().spawn(async move { match root { Some(r) => crate::core::remote::call(&r, "health", serde_json::json!({})).ok().and_then(|v| Health::from_json(&v)).unwrap_or(Health::Missing), None => claude_health::check() } }).await;
                 let done = h.ok();
                 if w.update(cx, |w, cx| { if done || w.chat.health.as_ref() != Some(&h) { w.set_health(h, cx); } }).is_err() { return }
                 if done { break }
@@ -61,15 +69,18 @@ impl Workspace {
         let btn = |id: &str, label: &str, main: bool| div().id(SharedString::from(id.to_string())).relative().child(probe(id.to_string())).h(px(30.)).px(px(13.)).flex().items_center().rounded(px(8.)).text_size(px(13.)).font_weight(FontWeight::SEMIBOLD)
             .when(main, |d| d.bg(t.clay).text_color(t.on_clay)).when(!main, |d| d.bg(t.chip).text_color(t.tx).hover(|s| s.bg(t.hover))).child(label.to_string());
         let again = btn("hc-again", if self.chat.health_checking { "Checking…" } else { "Check again" }, false).on_click(cx.listener(|w, _, _, cx| w.check_claude_health(cx)));
+        // on a server or another Mac: said so (its Claude Code runs the sessions of projects there)
+        let on = self.chat.health_on.clone();
+        let at = |t: &str| match &on { Some(m) => format!("{t} on {m}"), None => t.to_string() };
         let (title, body, main): (String, String, AnyElement) = match h {
-            Health::Missing => ("Claude Code isn't installed".into(),
+            Health::Missing => (at("Claude Code isn't installed"),
                 "Tern's chat runs Claude Code, Anthropic's coding agent, on this Mac. Install it once (about a minute); Tern notices when it's ready.".into(),
                 btn("hc-install", "Install Claude Code", true).on_click(cx.listener(|w, _, _, cx| w.fix_claude("install", cx))).into_any_element()),
-            Health::Old { version } => (format!("Claude Code {version} is too old for Tern"),
+            Health::Old { version } => (at(&format!("Claude Code {version} is too old for Tern")),
                 format!("Tern needs Claude Code {} or newer. Updating keeps your sessions and settings.", claude_health::MIN_VERSION),
                 btn("hc-update", "Update Claude Code", true).on_click(cx.listener(|w, _, _, cx| w.fix_claude("update", cx))).into_any_element()),
-            Health::SignedOut { .. } => ("Sign in to Claude Code".into(),
-                "Claude Code is installed but not signed in, so Claude can't answer yet. Signing in opens your browser.".into(),
+            Health::SignedOut { .. } => (at("Sign in to Claude Code"),
+                if on.is_some() { "Claude Code is installed there but not signed in, so sessions there can't answer yet. Sign in runs its sign-in in a terminal of that machine: open the link it shows here, approve, and paste the code back.".into() } else { "Claude Code is installed but not signed in, so Claude can't answer yet. Signing in opens your browser.".into() },
                 btn("hc-signin", "Sign in", true).on_click(cx.listener(|w, _, _, cx| w.fix_claude("signin", cx))).into_any_element()),
             Health::Ok { .. } => return None,
         };

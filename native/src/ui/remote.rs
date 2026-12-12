@@ -58,18 +58,32 @@ pub struct Dlg {
 }
 
 impl Workspace {
+    /// What a machine of a remote path is called: its name as it said (a server or a Mac), else a short ID.
+    pub fn machine_name(&self, path: &str) -> String {
+        let Some((id, _)) = remote::split(path) else { return "this Mac".into() };
+        match self.saved.settings.remote_macs.iter().find(|m| m.id == id) { Some(m) if !m.name.is_empty() => m.name.clone(), _ => remote::short(id) }
+    }
     /// Connect to a Mac…: paste its ID (and its password if it has one), then pick a folder on it.
     pub fn open_remote(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let id = cx.new(|cx| InputState::new(window, cx).placeholder("The other Mac's ID (Settings → Remote access there)"));
-        let pw = cx.new(|cx| InputState::new(window, cx).placeholder("Password (only if it has one)").masked(true));
+        let id = cx.new(|cx| InputState::new(window, cx).placeholder("The other Mac's ID, or a server's pairing string (tern-pair:…)"));
+        let pw = cx.new(|cx| InputState::new(window, cx).placeholder("Password or pairing code (only if needed)").masked(true));
         id.update(cx, |s, cx| s.focus(window, cx));
         self.remote.dlg = Some(Dlg { id, pw, target: None, browse: None, err: None });
         self.open_overlay("remote", window, cx);
     }
     pub fn remote_connect(&mut self, cx: &mut Context<Self>) {
         let Some(d) = self.remote.dlg.as_mut() else { return };
-        let id = d.id.read(cx).value().trim().to_lowercase();
-        let pw = d.pw.read(cx).value().to_string();
+        let typed = d.id.read(cx).value().trim().to_string();
+        let mut pw = d.pw.read(cx).value().to_string();
+        // a Tern Server's pairing string: its ID, its one-time code and where it is
+        let pairing = crate::core::server::parse_pairing(&typed);
+        let id = match &pairing { Some((id, code, addr)) => { pw = code.clone(); if let Some(a) = addr { remote::set_addr(id, a); } id.clone() } None => typed.to_lowercase() };
+        if let Some((pid, _, addr)) = &pairing {
+            let macs = &mut self.saved.settings.remote_macs;
+            match macs.iter_mut().find(|m| &m.id == pid) { Some(m) => { m.server = true; if let Some(a) = addr { m.addr = a.clone(); } } None => macs.push(crate::core::store::RemoteMac { id: pid.clone(), name: "Tern Server".into(), last_ms: 0, addr: addr.clone().unwrap_or_default(), server: true }) }
+            self.persist();
+        }
+        let Some(d) = self.remote.dlg.as_mut() else { return };
         if id.is_empty() { d.err = Some("Paste the other Mac's ID first".into()); cx.notify(); return }
         if id == remote::my_id() { d.err = Some("That is this Mac's own ID. Paste the ID of the other Mac.".into()); cx.notify(); return }
         d.err = None; d.target = Some(id.clone()); d.browse = None;
@@ -102,7 +116,7 @@ impl Workspace {
         let at = self.remote.menu_at.unwrap_or(gpui_kit::point(px(200.), px(12.)));
         let mut col = div().absolute().occlude().left((at.x - px(16.)).max(px(8.))).top(px(46.)).w(px(320.)).max_w(gpui_kit::relative(0.9)).p(px(4.)).flex().flex_col().rounded(px(10.)).bg(t.modal).border_1().border_color(t.bd2).shadow_lg()
             .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| cx.stop_propagation());
-        if !macs.is_empty() { col = col.child(div().px(px(10.)).pt(px(6.)).pb(px(4.)).text_size(px(11.5)).font_weight(FontWeight::SEMIBOLD).text_color(t.fa).child("YOUR MACS")); }
+        if !macs.is_empty() { col = col.child(div().px(px(10.)).pt(px(6.)).pb(px(4.)).text_size(px(11.5)).font_weight(FontWeight::SEMIBOLD).text_color(t.fa).child("MACS AND SERVERS")); }
         for (i, m) in macs.iter().enumerate() {
             let st = self.remote.states.get(&m.id).cloned();
             let online = st.as_ref().is_some_and(|s| s.online());
@@ -116,7 +130,7 @@ impl Workspace {
                 .on_click(cx.listener(move |w, _, window, cx| w.remote_quick(&id1, window, cx))));
         }
         if !macs.is_empty() { col = col.child(div().h(px(1.)).my(px(4.)).bg(t.bd)); }
-        col = col.child(item("rmac-new".into()).child(icon("plus", 13., t.mu)).child(div().text_color(t.tx).child("Connect to a new Mac…")).on_click(cx.listener(|w, _, window, cx| { w.remote.menu = false; w.open_remote(window, cx); })));
+        col = col.child(item("rmac-new".into()).child(icon("plus", 13., t.mu)).child(div().text_color(t.tx).child("Connect to a Mac or server…")).on_click(cx.listener(|w, _, window, cx| { w.remote.menu = false; w.open_remote(window, cx); })));
         Some(col.into_any_element())
     }
     /// The Mac being worked on: who is connected now, and Disconnect (it must be let in again).
@@ -222,10 +236,12 @@ impl Workspace {
             RemoteUi::Saved { path, err: Some(e), .. } => { self.flash(&format!("Not saved on the other machine ({}): {e}", path.rsplit('/').next().unwrap_or("")), cx); }
             RemoteUi::State { id, state } => {
                 // remembered for the globe's menu (named as that Mac calls itself)
+                // the shown project is on this machine: its Claude Code is checked (the card says what is missing there)
+                if state.online() && self.project().is_some_and(|p| remote::split(&p.root).is_some_and(|(i, _)| i == id)) { self.check_claude_health(cx); }
                 if let LinkState::Online { host, .. } = &state {
                     let now = crate::core::claude::now_ms();
                     let macs = &mut self.saved.settings.remote_macs;
-                    match macs.iter_mut().find(|m| m.id == id) { Some(m) => { m.name = host.clone(); m.last_ms = now; } None => macs.push(crate::core::store::RemoteMac { id: id.clone(), name: host.clone(), last_ms: now }) }
+                    match macs.iter_mut().find(|m| m.id == id) { Some(m) => { m.name = host.clone(); m.last_ms = now; } None => macs.push(crate::core::store::RemoteMac { addr: String::new(), server: false, id: id.clone(), name: host.clone(), last_ms: now }) }
                     macs.sort_by(|a, b| b.last_ms.cmp(&a.last_ms)); self.persist();
                 }
                 let back = state.online() && !self.remote.states.get(&id).is_some_and(|s| s.online());
@@ -254,6 +270,8 @@ impl Workspace {
                 }
                 HostEv::UpdateWanted { name } => { self.upd.auto = true; self.flash(&format!("{name} asked to update Tern here: it updates when Claude is done"), cx); self.check_updates(false, cx); }
                 HostEv::AskEnded { ask, timed_out } => { if self.remote.ask.as_ref().is_some_and(|a| a.0 == ask) { self.remote.ask = None; if timed_out { self.flash("Nobody answered in 2 minutes: the other Mac stopped waiting", cx); } } }
+                // only a Tern Server (no window) pairs or refuses without asking
+                HostEv::Paired { .. } | HostEv::Refused { .. } => {}
                 HostEv::Joined { name, .. } => {
                     // someone works on this Mac now: it does not sleep meanwhile (☕ turns it off)
                     if self.saved.settings.keep_awake == "off" && !self.remote.awake_declined && !self.remote.awake_auto { self.remote.awake_auto = true; self.apply_awake(); }
@@ -309,9 +327,9 @@ impl Workspace {
         let status: Option<(String, gpui_kit::Hsla)> = if let Some(e) = &d.err { Some((e.clone(), t.red)) } else if no_pw { Some(("The other Mac has no password set, so the password is not used: waiting for someone there to click Allow. (Set a password there in Settings → Remote access.)".into(), t.amber)) }
             else if waiting { Some(("Waiting for the other Mac to let you in. Someone there must click Allow.".into(), t.amber)) }
             else if let Some(LinkState::Offline(w)) = &st { Some((format!("Still trying… {w}"), t.amber)) } else if busy { Some(("Connecting…".into(), t.mu)) } else { None };
-        modal.child(head("Connect to a Mac"))
+        modal.child(head("Connect to a Mac or server"))
             .child(div().p(px(16.)).flex().flex_col().gap(px(10.))
-                .child(div().text_size(px(13.)).text_color(t.mu).child("Work on another Mac from here: its files, git and Claude sessions. On the other Mac, open Tern → Settings → Remote access, turn it on and copy its ID."))
+                .child(div().text_size(px(13.)).text_color(t.mu).child("Work on another Mac or a server from here: its files, terminals, git and Claude sessions. Another Mac: open Tern → Settings → Remote access there, turn it on and copy its ID. A Linux server or a Mac without Tern's window: install Tern Server there, run  tern-server pair  and paste the pairing string here."))
                 .child(Input::new(&idi)).child(Input::new(&pwi))
                 .when_some(status, |d, (s, c)| d.child(div().relative().child(probe("rc-status")).text_size(px(13.)).text_color(c).child(s)))
                 .child(div().flex().justify_end().gap(px(8.))

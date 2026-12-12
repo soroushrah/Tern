@@ -14,6 +14,9 @@ serde = { version = "1", features = ["derive"] }
 # keys in the order they were written, on every build (the Mac app got it through GPUI; the engine alone did not)
 serde_json = { version = "1", features = ["preserve_order"] }
 notify = "9"
+libc = "0.2"
+# the pairing string as a QR code in the server's terminal
+qrcode = { version = "0.14", default-features = false }
 anyhow = "1"
 regex = "1"
 futures = "0.3"
