@@ -6985,3 +6985,19 @@ fn final_074_long_chips_stay_inside_a_chat_beside_another_in_the_smallest_window
     assert!(sh.size.height < px(34.) && ag.size.height < px(34.), "one line high: {:?} {:?}", sh.size, ag.size);
     assert!(right(sh) <= right(send) + px(24.) && right(ag) <= right(send) + px(24.), "a chip reaches out of its chat: the command's ends at {:?}, the agent's at {:?}, the chat's message box at {:?}", right(sh), right(ag), right(send));
 }
+
+/// Every view's button on the left rail shows its view and, clicked again, hides it (reported: Agents stayed open on
+/// a second click, unlike the folder, Review, Docker, Web and Databases).
+#[gpui_kit::test]
+fn every_rail_button_hides_its_view_on_a_second_click(cx: &mut TestAppContext) {
+    use crate::ui::shell::Center;
+    let (h, ws) = open(cx, state(json!([{"kind":"user","text":"hi"}]), json!({})));
+    frame(cx, h);
+    let center = |cx: &mut TestAppContext| cx.read(|cx| ws.read(cx).center);
+    for (b, view) in [("rail-agents", Center::Agents), ("rail-review", Center::Review), ("rail-docker", Center::Docker), ("rail-web", Center::Web), ("rail-db", Center::Database)] {
+        click(cx, h, b); frame(cx, h);
+        assert!(center(cx) == view, "{b} shows its view");
+        click(cx, h, b); frame(cx, h);
+        assert!(center(cx) == Center::Editor, "{b} clicked again hides its view");
+    }
+}
