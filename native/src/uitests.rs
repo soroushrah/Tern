@@ -1047,14 +1047,15 @@ fn shift_click_beside_the_text_still_extends_the_selection(cx: &mut TestAppConte
         cx.run_until_parked(); frame(cx, h);
     };
     let q = |i: usize| get(&format!("s:{}:u", i * 2));
-    let a = q(2);
+    // (two questions both on screen at the bottom of the chat)
+    let a = q(5);
     cx.update_window(h, |_, window, cx| window.drag(point(a.origin.x + px(2.), a.origin.y + px(8.)), point(a.origin.x + px(40.), a.origin.y + px(8.)), cx)).unwrap();
     cx.run_until_parked(); frame(cx, h);
     assert!(!sel(cx).is_empty());
     // the empty space left of a later question (questions sit on the right)
-    let b = q(4);
+    let b = q(7);
     shift_click(cx, point(b.origin.x - px(200.), b.origin.y + px(8.)));
-    assert!(sel(cx).contains("Answer 3 is short."), "beside question 4: {:?}", sel(cx));
+    assert!(sel(cx).contains("Answer 6 is short."), "beside question 7: {:?}", sel(cx));
 }
 
 /// Scrolling up past a very long message (a big paste) moves the view by exactly what was scrolled: the message never
