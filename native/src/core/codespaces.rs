@@ -26,6 +26,10 @@ pub struct Codespace {
     #[serde(default)] pub last_used: String,
     /// the dev container configuration it was made from (Tern's: github::DEVCONTAINER)
     #[serde(default)] pub config: String,
+    /// when it was made (GitHub's time)
+    #[serde(default)] pub created: String,
+    /// it has work not pushed to GitHub (changes not committed, or commits not pushed)
+    #[serde(default)] pub unpushed: bool,
 }
 
 /// When GitHub stops it, in words: its idle time counts from the last use GitHub sees, and work through Tern is not

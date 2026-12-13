@@ -60,6 +60,10 @@ pub struct HostCfg {
     /// (0.7.4) in a codespace: the devices let in because GitHub named them (TERN_TRUST_ secrets); one GitHub no longer
     /// names (forgotten in Tern) is taken out at the next start
     #[serde(default, skip_serializing_if = "Vec::is_empty")] pub via_github: Vec<String>,
+    /// ... and kept since a start given GitHub's secrets (before 0.7.4 there was no such list)
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub gh_listed: bool,
+    /// devices GitHub let in that were taken out here since: not let in again by GitHub, only by pairing by hand
+    #[serde(default, skip_serializing_if = "Vec::is_empty")] pub gh_removed: Vec<String>,
 }
 
 /// A one-time pairing code of a Tern Server (`tern-server pair`), kept in remote/pair.json while it is valid: its
@@ -143,6 +147,8 @@ impl HostCfg {
     /// May change the machine itself (its Claude login is theirs to use; keys, devices).
     pub fn is_owner(&self, id: &str) -> bool { self.trusted.iter().find(|t| t.id == id).is_some_and(|t| t.role != "member") }
     pub fn trust(&mut self, id: &str, name: &str, now: u64) {
+        // let in again by hand (pairing): GitHub may let it in again too
+        self.gh_removed.retain(|x| x != id);
         if let Some(t) = self.trusted.iter_mut().find(|t| t.id == id) { t.name = name.into(); t.last_ms = now; } else {
             // the first device is the owner; later ones are members (the owner makes another one owner if wanted)
             let role = if self.trusted.is_empty() { "owner" } else { "member" };

@@ -92,8 +92,11 @@ is the Tern app started as `Tern --server`.
     program names the server's folder when it is not `~/.tern/server` (a codespace keeps it in `/workspaces/.tern-server`),
     so every `tern-server` command typed later finds the same server. In a codespace the install prints no pairing
     code (Tern connects by itself; `tern-server pair` there still makes one). The server keeps the key it got at its
-    first start (0.7.4), and at each start lets in the devices GitHub names (`TERN_TRUST_…` secrets) and drops the ones
-    it let in that way that GitHub no longer names (forgotten in Tern); devices paired by hand stay.
+    first start (0.7.4), and at each start that is given GitHub's secrets lets in the devices GitHub names
+    (`TERN_TRUST_…` secrets) and drops the ones it let in that way that GitHub no longer names (forgotten in Tern; at
+    the first start with 0.7.4, every owner GitHub does not name). A restart by itself (an update) changes nobody.
+    Devices paired by hand as members stay; a device taken out with `tern-server remove` is not let in again by
+    GitHub, only by pairing it by hand.
   - macOS: the LaunchAgent above.
 - `tern-server service status | restart | uninstall`; `tern-server run` serves in the terminal (what the service runs).
   On a stop (systemd, launchd, Ctrl-C) it tells connected devices first, so they reconnect within a second.
