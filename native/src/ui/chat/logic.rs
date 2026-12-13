@@ -713,8 +713,32 @@ impl Workspace {
     }
     pub fn new_worktree_session(&mut self, cx: &mut Context<Self>) {
         let Some(p) = self.project().cloned() else { return };
-        if crate::core::remote::is_remote(&p.root) { self.flash("Worktree sessions are not available for a project on another Mac yet", cx); return }
-        match files::agents::wt_create(p.root.clone(), format!("session {}", p.sessions.len() + 1)) {
+        // on another machine: the session shows at once, its worktree is made there (off this window's thread) and
+        // kept with the session there
+        if crate::core::remote::is_remote(&p.root) {
+            // the session appears once its worktree is there (nothing can be sent to it in the main checkout first)
+            let sid = crate::core::store::uid();
+            let (root, name, s2) = (p.root.clone(), format!("session {}", p.sessions.len() + 1), sid.clone());
+            self.flash("Making its worktree on the other machine…", cx);
+            cx.spawn(async move |w, cx| {
+                let r = cx.background_executor().spawn(async move { crate::core::remote::wt::create_for(&root, &name, &s2) }).await;
+                let _ = w.update(cx, |w, cx| match r {
+                    Ok(wt) => {
+                        let id = w.new_session(cx);
+                        // it takes the id its worktree is kept under on the machine
+                        if let Some(q) = w.project_mut() {
+                            for s in q.sessions.iter_mut().filter(|s| s.id == id) { s.id = sid.clone(); s.title = wt.branch.trim_start_matches("tern/").chars().take(24).collect(); s.wt = Some(wt.clone()); }
+                            for x in q.panes.iter_mut().filter(|x| **x == id) { *x = sid.clone(); }
+                            if q.active_session.as_deref() == Some(id.as_str()) { q.active_session = Some(sid.clone()); }
+                        }
+                        w.chat.dirty = true; cx.notify();
+                    }
+                    Err(e) => { w.flash(&e.trim_start_matches("fatal: ").chars().take(160).collect::<String>(), cx); }
+                });
+            }).detach();
+            return
+        }
+        match crate::core::remote::wt::create(&p.root, &format!("session {}", p.sessions.len() + 1)) {
             Ok(w) => { let id = self.new_session(cx); if let Some(s) = self.sess_mut(&id) { s.title = w.branch.trim_start_matches("tern/").chars().take(24).collect(); s.wt = Some(store::Worktree { path: w.path, branch: w.branch, base: w.base, base_sha: w.base_sha, merged: false }); } }
             Err(e) => self.flash(&e.trim_start_matches("fatal: ").chars().take(160).collect::<String>(), cx),
         }
@@ -728,7 +752,7 @@ impl Workspace {
         self.flash(&format!("Merging into {}…", wt.base), cx);
         let sid = sid.to_string(); let (path, branch, msg) = (wt.path.clone(), wt.branch.clone(), format!("Tern: {}", s.title));
         cx.spawn(async move |w, cx| {
-            let r = cx.background_executor().spawn(async move { files::agents::wt_merge(root, path, branch, msg) }).await;
+            let r = cx.background_executor().spawn(async move { crate::core::remote::wt::merge(&root, &path, &branch, &msg) }).await;
             let _ = w.update(cx, |w, cx| {
                 w.agents.busy.remove(&format!("merge-{sid}"));
                 let r = match r {
@@ -741,7 +765,8 @@ impl Workspace {
     }
     pub fn wt_discard(&mut self, sid: &str, cx: &mut Context<Self>) {
         let Some((root, wt)) = self.proj_of(sid).map(|p| p.root.clone()).zip(self.sess(sid).and_then(|s| s.wt.clone())) else { return };
-        let _ = files::agents::wt_remove(root, wt.path, wt.branch);
+        // (off this window's thread: on another machine it is a call there)
+        cx.background_executor().spawn(async move { let _ = crate::core::remote::wt::remove(&root, &wt.path, &wt.branch); }).detach();
         self.close_session(sid, cx); self.flash("Worktree discarded", cx);
     }
     pub fn set_session_cwd(&mut self, sid: &str, cwd: Option<String>, cx: &mut Context<Self>) {

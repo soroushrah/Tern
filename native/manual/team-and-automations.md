@@ -57,7 +57,7 @@ steps) in their own words. Text read from apps is passed to Claude as data, mark
 - `tern_answer` {session, allow | answers, feedback}: answer what another session waits on for the user (its
   permission request, its plan, or its question card) — only when the user asked this session to look after the team.
 - `tern_new_session` {title, model, effort, mode, worktree, role, task}: add a worker as a new tab (the session shown
-  does not change). `worktree: true` gives it its own git worktree and branch (only for projects on this Mac): its
+  does not change). `worktree: true` gives it its own git worktree and branch (on the machine of the project, 0.6.7): its
   edits never mix with the others'; the Inbox then offers "Approve and merge".
 - `tern_session_update` {session, title, model, effort, mode, role}: change one (a model, mode or effort change restarts it
   at once when it is free, and when its turn ends when it is working; role "manager" moves the badge).
@@ -95,8 +95,9 @@ steps) in their own words. Text read from apps is passed to Claude as data, mark
   whose Claude stops mid-task, or a server restart, ends that task as failed and tells whoever asked; a turn the user
   stopped ends its task as stopped (no checks, the next task waits); a check that leaves a program running is not
   waited for; cancelling a working task interrupts its turn.
-- Not on another machine yet: worktree sessions (workers share the project folder, so give them different files),
-  merge and pull requests from the Inbox (Claude can run git and gh there itself), CI watching, and "Show changes" for
+- Worktree sessions work on another machine too (0.6.7): made there, merged there ("Approve and merge"), pull requests
+  opened there with its gh; every device sees them. Not on another machine yet: the Inbox's merge and pull request for
+  a team the machine runs with no window open (Claude can run git and gh there itself), CI watching, and "Show changes" for
   work done with no device connected.
 
 ## Inbox

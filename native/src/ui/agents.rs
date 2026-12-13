@@ -645,7 +645,7 @@ impl Workspace {
     pub fn inbox_pr(&mut self, iid: &str, cx: &mut Context<Self>) { self.inbox_pr_then(iid, None, cx) }
     pub fn inbox_pr_then(&mut self, iid: &str, answer: Option<u64>, cx: &mut Context<Self>) {
         let reply = |m: Result<String, String>| if let Some(a) = answer { crate::core::db::mcp::web_reply(a, m) };
-        let Some((_, item)) = self.saved.projects.iter().find_map(|p| p.inbox.iter().find(|x| x.id == iid).map(|x| (p.root.clone(), x.clone()))) else { reply(Err("No such item".into())); return };
+        let Some((root, item)) = self.saved.projects.iter().find_map(|p| p.inbox.iter().find(|x| x.id == iid).map(|x| (p.root.clone(), x.clone()))) else { reply(Err("No such item".into())); return };
         let Some(wt) = item.sid.as_ref().and_then(|s| self.sess(s)).and_then(|s| s.wt.clone()) else { self.flash("Only work done in a worktree becomes a pull request", cx); reply(Err("Only work done in a worktree becomes a pull request".into())); return };
         if !self.agents.busy.insert(format!("pr-{iid}")) { reply(Err("A pull request is being opened for it already".into())); return }
         let title = item.title.split_once(" · ").map(|x| x.1.to_string()).unwrap_or(item.title.clone());
@@ -653,21 +653,7 @@ impl Workspace {
         let iid = iid.to_string();
         self.flash("Opening a pull request…", cx);
         cx.spawn(async move |w, cx| {
-            let r = cx.background_executor().spawn(async move {
-                let run = |cmd: &str, args: &[&str]| std::process::Command::new(cmd).args(args).current_dir(&wt.path).env("PATH", crate::backend::extras::full_path()).output().map_err(|e| e.to_string());
-                let out = |o: &std::process::Output| format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)).trim().to_string();
-                let _ = run("git", &["add", "-A"]);
-                let c = run("git", &["commit", "-q", "-m", &title])?; if !c.status.success() && !out(&c).contains("nothing to commit") && !out(&c).is_empty() { return Err(out(&c)) }
-                // its remote: the one its base branch follows, else the first one
-                let remote = run("git", &["config", &format!("branch.{}.remote", wt.base)]).ok().map(|o| out(&o)).filter(|r| !r.is_empty() && r != ".")
-                    .or_else(|| run("git", &["remote"]).ok().and_then(|o| out(&o).lines().next().map(str::to_string))).ok_or("This project has no remote to push to")?;
-                let p = run("git", &["push", "-u", &remote, &wt.branch])?; if !p.status.success() { return Err(out(&p)) }
-                // a pull request for this branch already: the push updated it
-                if let Ok(v) = run("gh", &["pr", "view", &wt.branch, "--json", "url,state", "-q", "select(.state == \"OPEN\") | .url"]) { let u = out(&v); if v.status.success() && u.starts_with("http") { return Ok((u, true)) } }
-                let g = run("gh", &["pr", "create", "--base", &wt.base, "--head", &wt.branch, "--title", &title, "--body", &body])?;
-                if !g.status.success() { return Err(out(&g)) }
-                let o = out(&g); Ok((o.lines().rev().find(|l| l.starts_with("http")).unwrap_or(&o).to_string(), false))
-            }).await;
+            let r = cx.background_executor().spawn(async move { crate::core::remote::wt::pr(&root, &wt.path, &wt.base, &wt.branch, &title, &body) }).await;
             let _ = w.update(cx, |w, cx| { w.agents.busy.remove(&format!("pr-{iid}")); match r {
                 Ok((url, again)) => { for p in w.saved.projects.iter_mut() { if let Some(x) = p.inbox.iter_mut().find(|x| x.id == iid) { x.pr = Some(url.clone()); x.state = "pull request".into(); x.pr_ci = "running".into(); x.pr_note.clear(); } } w.auto.pr_seen = crate::core::team::now().saturating_sub(90_000); w.persist(); let m = if again { format!("Pushed to its pull request: {url}") } else { format!("Pull request opened: {url}") }; w.flash(&m, cx); if let Some(a) = answer { crate::core::db::mcp::web_reply(a, Ok(m)); } cx.notify(); }
                 Err(e) => { let m = format!("No pull request: {}", e.chars().take(300).collect::<String>()); w.flash(&m, cx); if let Some(a) = answer { crate::core::db::mcp::web_reply(a, Err(m)); } }

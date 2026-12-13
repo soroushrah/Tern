@@ -48,7 +48,7 @@ impl Workspace {
                     Some((id, code, addr)) => {
                         if let Some(ad) = &addr { remote::set_addr(&id, ad); }
                         let macs = &mut self.saved.settings.remote_macs;
-                        match macs.iter_mut().find(|m| m.id == id) { Some(m) => { m.server = true; if let Some(ad) = &addr { m.addr = ad.clone(); } } None => macs.push(crate::core::store::RemoteMac { id: id.clone(), name: "Tern Server".into(), last_ms: 0, addr: addr.unwrap_or_default(), server: true }) }
+                        match macs.iter_mut().find(|m| m.id == id) { Some(m) => { m.server = true; if let Some(ad) = &addr { m.addr = ad.clone(); } } None => macs.push(crate::core::store::RemoteMac { id: id.clone(), name: "Tern Server".into(), last_ms: 0, addr: addr.unwrap_or_default(), server: true, ..Default::default() }) }
                         self.persist(); (id, Some(code))
                     }
                     None => match a["id"].as_str().map(|x| x.trim().to_lowercase()) { Some(id) if id.len() == 64 => (id, a["password"].as_str().map(str::to_string).filter(|p| !p.is_empty())), _ => return reply(Err("Give `pairing` (tern-pair:… from  tern-server pair  on the server) or a 64-character `id`".into())) },
@@ -72,6 +72,40 @@ impl Workspace {
                     let h = cx.background_executor().spawn(async move { remote::call(&root, "health", serde_json::json!({})).ok().and_then(|v| crate::core::claude_health::Health::from_json(&v)) }).await;
                     reply(Ok(format!("{}\nClaude Code there: {}", match st { Ok(LinkState::Online { host, version, via, .. }) => format!("{host}: connected (Tern {version}{})", if via.is_empty() { String::new() } else { format!(", {via}") }), Ok(s) => format!("not connected: {s:?}"), Err(e) => e }, h.map(|h| crate::core::server::health_words(&h)).unwrap_or("unknown (not connected, or an older Tern there)".into()))));
                 }).detach();
+            }
+            // install Tern Server over SSH with this Mac's keys (no password through Claude), then connect to it
+            "install" => {
+                let target = a["target"].as_str().unwrap_or("").to_string();
+                if let Err(e) = crate::core::serversetup::ssh_args(&target) { return reply(Err(e)) }
+                cx.spawn(async move |w, cx| {
+                    let r = cx.background_executor().spawn({ let t = target.clone(); async move { crate::core::serversetup::ssh_install(&t, None, |_| {}) } }).await;
+                    match r {
+                        Ok(p) => { let _ = w.update(cx, |w, cx| w.tool_remote(n, &serde_json::json!({ "op": "connect", "pairing": p }), cx)); }
+                        Err(e) if e == "password" => reply(Err(format!("{target} asks for a password: the user installs it in Connect to a Mac or server… → Install it over SSH (the password is typed there), or sets up an SSH key"))),
+                        Err(e) => reply(Err(e)),
+                    }
+                }).detach();
+            }
+            // GitHub codespaces with the user's gh: list, connect (starts it and its Tern Server), stop, create
+            "codespaces" | "codespace" | "codespace_stop" | "codespace_create" if !crate::core::codespaces::enabled() => reply(Err("Codespaces are not available in this version of Tern yet".into())),
+            "codespaces" => { cx.spawn(async move |_w, cx| { let r = cx.background_executor().spawn(async move { crate::core::codespaces::list() }).await;
+                reply(r.map(|v| if v.is_empty() { "No codespaces".into() } else { v.iter().map(|c| format!("- {} · {} · {} · {} · stops after {} min idle", c.name, c.repo, c.branch, c.state, c.idle_min)).collect::<Vec<_>>().join("\n") })); }).detach(); }
+            "codespace_stop" => { let n = a["codespace"].as_str().unwrap_or("").to_string(); cx.spawn(async move |_w, cx| { let r = cx.background_executor().spawn(async move { crate::core::codespaces::stop(&n) }).await; reply(r.map(|_| "Stopped (its hours are no longer billed; its storage stays)".to_string())); }).detach(); }
+            "codespace" | "codespace_create" => {
+                let (name, repo, branch, machine) = (a["codespace"].as_str().unwrap_or("").to_string(), a["repo"].as_str().unwrap_or("").to_string(), a["branch"].as_str().unwrap_or("").to_string(), a["size"].as_str().unwrap_or("").to_string());
+                let create = a["op"] == "codespace_create";
+                cx.spawn(async move |w, cx| {
+                    let r = cx.background_executor().spawn(async move {
+                        let name = if create { crate::core::codespaces::create(&repo, &branch, &machine)? } else { name };
+                        let idle = crate::core::codespaces::list().ok().and_then(|v| v.into_iter().find(|c| c.name == name)).map(|c| c.idle_min).unwrap_or(30);
+                        crate::core::codespaces::ensure_server(&name, |_| {}).map(|p| (p, name, idle))
+                    }).await;
+                    match r { Ok((p, name, idle)) => { let _ = w.update(cx, |w, cx| { w.cs_remember(&p, &name, idle); w.tool_remote(n, &serde_json::json!({ "op": "connect", "pairing": p }), cx) }); } Err(e) => reply(Err(e)) }
+                }).detach();
+            }
+            "copy_setup" => {
+                let Some(id) = a["machine"].as_str().and_then(|m| find(self, m)) else { return reply(Err("No such machine (op list shows them)".into())) };
+                cx.spawn(async move |_w, cx| { let r = cx.background_executor().spawn(async move { remote::copy_setup(&id) }).await; reply(r); }).detach();
             }
             "open" => {
                 let Some(id) = a["machine"].as_str().and_then(|m| find(self, m)) else { return reply(Err("No such machine (op list shows them)".into())) };
