@@ -213,7 +213,7 @@ fn advance_steps(inner: &Arc<Inner>, root: &str, aid: &str, rid: &str) {
                 let free = mine.iter().find(|s| !host::sess_state(inner, s).1).cloned();
                 let sid = if reuse { exact } else if mine.len() >= a.max_sessions.unwrap_or(3).max(1) as usize { free.or_else(|| mine.first().cloned()) } else { None };
                 let sid = match sid { Some(s) => Ok(s), None => serverteam::new_session(inner, root, &name, model.as_deref().unwrap_or(""), effort.as_deref().unwrap_or(""), mode.as_deref().unwrap_or(""), "automation", &acting(inner, &a), None, worktree) };
-                match sid { Ok(s) => { run_mut(inner, root, aid, rid, |r| r.session = Some(s.clone())); step_done(inner, root, aid, rid, at, &format!("Session: {name}")); }
+                match sid { Ok(s) => { host::reg_take_over(inner, &s, &acting(inner, &a)); run_mut(inner, root, aid, rid, |r| r.session = Some(s.clone())); step_done(inner, root, aid, rid, at, &format!("Session: {name}")); }
                     Err(e) => { finish(inner, root, aid, rid, "failed", &e); return } }
             }
             Step::Send { text } => {
@@ -221,6 +221,7 @@ fn advance_steps(inner: &Arc<Inner>, root: &str, aid: &str, rid: &str) {
                 let brief = au::fill(&text, &run.item, report.as_deref());
                 let title = format!("{} · {}", a.name, if run.item.title.is_empty() { "task".into() } else { run.item.title.clone() });
                 let by = acting(inner, &a);
+                host::reg_take_over(inner, &sid, &by);
                 let sent = if by.is_empty() { serverteam::send_run(inner, root, &sid, &title, &brief, rid) } else { serverteam::send_dev(inner, root, "", &sid, &title, &brief, &by, Some(rid.to_string())) };
                 match sent { Ok(t) => step_done(inner, root, aid, rid, at, &format!("Handed over as task {}", t.id)), Err(e) => { finish(inner, root, aid, rid, "failed", &e); return } }
             }
@@ -360,7 +361,11 @@ pub fn tick(inner: &Arc<Inner>) {
 fn watch_found(inner: &Arc<Inner>, root: &str, aid: &str, res: Result<String, String>, peek: bool) {
     let res = res.and_then(|t| au::watch_items(&t));
     match res {
-        Err(e) => { edit(inner, root, |st| if let Some(x) = st.automations.iter_mut().find(|x| x.id == aid) { x.last_error = Some(e.chars().take(400).collect()); x.last_found = None; }); }
+        Err(e) => {
+            // said once when it starts failing (not at every check)
+            let first = edit(inner, root, |st| st.automations.iter_mut().find(|x| x.id == aid).map(|x| { let was = x.last_error.clone(); x.last_error = Some(e.chars().take(400).collect()); x.last_found = None; (was.is_none(), x.name.clone()) }));
+            if let Some((true, name)) = first { if !peek { serverteam::notice_root(inner, root, &format!("{name} cannot check"), &e.chars().take(300).collect::<String>(), ""); } }
+        }
         Ok(items) if peek => { edit(inner, root, |st| if let Some(x) = st.automations.iter_mut().find(|x| x.id == aid) { x.last_error = None; x.last_found = Some((items.len() as u32, items.iter().filter(|i| !x.seen.contains(&i.id)).count() as u32)); x.peek = items.clone(); }); }
         Ok(items) => {
             let now = au::now();

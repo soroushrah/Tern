@@ -4845,6 +4845,37 @@ done
         });
     }
 
+    /// B4 (re-check). The session an owner's automation already has (made on the laptop that is removed since, its
+    /// Claude not running) is reused for the next run: it goes on with the owner's other device, never waits for the
+    /// removed one's key.
+    #[test]
+    fn review_066_an_owners_reused_session_goes_on_after_their_old_laptop_is_removed() {
+        let _one = RV64_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        super::rt().block_on(async {
+            let (p, a, root, bin) = rv66("rv66-reuse").await;
+            let ndir = tmp("rv66-reuse-n"); let nep = endpoint(&ndir).await;
+            let (old, new) = (p.gep.id().to_string(), nep.id().to_string());
+            p.host.update(|c| { c.server = true; c.trusted = vec![super::auth::Trusted { id: old.clone(), name: "Old laptop".into(), added_ms: 1, last_ms: 1, role: "owner".into() }, super::auth::Trusted { id: new.clone(), name: "New laptop".into(), added_ms: 2, last_ms: 2, role: "owner".into() }]; });
+            let id = rv66_save(&a, &root, serde_json::json!({ "id": "", "name": "Triage", "enabled": false, "trigger": { "kind": "manual" }, "steps": [{ "kind": "session", "title": "Triage bot", "reuse": true }, { "kind": "send", "text": "Look at {{item.title}}" }, { "kind": "wait_report", "minutes": 5 }] })).await;
+            // a first run from the old laptop makes the session (on its account)
+            rv66_act(&a, &root, &id, "run", serde_json::json!({ "item": { "title": "Bug 1" } })).await.unwrap();
+            let r1 = rv66_run(&p, &root, &id, RV66_END, 20).await;
+            assert_eq!(r1.status, "done", "{:?}", r1.log);
+            let sid = r1.session.clone().unwrap();
+            // the old laptop is removed; that session's Claude is not running any more
+            p.host.remove(&old);
+            super::host::reg_load(&p.hdir).into_iter().find(|e| e.sid == sid).expect("its session");
+            assert!(super::host::can_start(&p.host.inner, &sid).is_err(), "as made: the removed laptop's account");
+            let n = Link::open(nep.clone(), local(&p.hep), "New laptop".into(), None, |_, _| {});
+            until(&n, |s| s.online()).await;
+            rv66_act(&n, &root, &id, "run", serde_json::json!({ "item": { "title": "Bug 2" } })).await.unwrap();
+            let t0 = std::time::Instant::now();
+            let r2 = loop { let r = rv66_auto(&p, &root, &id).runs.first().cloned().unwrap(); if r.item.title == "Bug 2" && RV66_END.contains(&r.status.as_str()) || t0.elapsed().as_secs() > 20 { break r } tokio::time::sleep(Duration::from_millis(50)).await; };
+            n.close(); rv65_end(&p, &a, &bin); let _ = std::fs::remove_dir_all(&ndir);
+            assert_eq!((r2.item.title.as_str(), r2.status.as_str(), r2.session.as_deref()), ("Bug 2", "done", Some(sid.as_str())), "the same session, on the owner's other device: {:?}", r2.log);
+        });
+    }
+
     /// B5. Whose account an automation uses is whatever its `by_id` says, and a device may send any `by_id`: the
     /// machine keeps it (`save`: only an empty one is filled in). A member with no key names the owner's device there,
     /// and her automation's session starts on the server's own Claude login (so do its Decide, Act and watch calls).
@@ -4909,6 +4940,98 @@ done
             println!("OBS GET → {get:?}, runs started: {after_get}\nOBS paused, POST → {post:?}, runs started: {after_post}");
             assert_eq!(after_post, 0, "the project's automations are paused, and the webhook started a run ({post})");
             assert_eq!(after_get, 0, "a GET of the webhook's URL started a run ({get})");
+        });
+    }
+    /// Live (0.6.6): automations on a real Tern Server, the device gone between the phases.
+    ///   TERN_LIVE_PAIRING='tern-pair:<ID>:<CODE>:<ip>:47490' TERN_LIVE_KEYS=/keys TERN_LIVE_PHASE=pair|save|state|answer|slow|again \
+    ///     cargo test --no-default-features review_066_live -- --ignored --nocapture
+    /// Each phase is one run of the test. It prints what it sees ("OBS …").
+    #[test]
+    #[ignore = "review 0.6.6 live: needs a running Tern Server (TERN_LIVE_PAIRING, TERN_LIVE_KEYS, TERN_LIVE_PHASE)"]
+    fn review_066_live_automations_on_a_server() {
+        let phase = std::env::var("TERN_LIVE_PHASE").unwrap_or_else(|_| "state".into());
+        let (id, code, addr) = crate::core::server::parse_pairing(&std::env::var("TERN_LIVE_PAIRING").expect("TERN_LIVE_PAIRING")).expect("a pairing string");
+        let keys = std::path::PathBuf::from(std::env::var("TERN_LIVE_KEYS").expect("TERN_LIVE_KEYS"));
+        let sa: std::net::SocketAddr = addr.expect("an address in the pairing string").parse().expect("ip:port");
+        let target = iroh::EndpointAddr::from_parts(id.parse::<iroh::EndpointId>().unwrap(), [iroh::TransportAddr::Ip(sa)]);
+        super::rt().block_on(async {
+            let da = keys.join("a"); std::fs::create_dir_all(&da).unwrap();
+            let ep = endpoint(&da).await;
+            let a = Link::open(ep.clone(), target.clone(), "Laptop".into(), Some(code.clone()), |_, _| {});
+            let mut st = a.state();
+            for _ in 0..300 { st = a.state(); if st.online() { break } if let LinkState::Denied(w) = &st { panic!("not let in: {w}") } tokio::time::sleep(Duration::from_millis(100)).await; }
+            let LinkState::Online { home, version, host, .. } = st else { panic!("not connected: {:?}", a.state()) };
+            println!("OBS phase {phase}: connected to {host} (Tern {version}), home {home}, server_auto: {}", a.has("server_auto"));
+            if phase == "pair" { a.close(); return }
+            let root = format!("{home}/proj");
+            let call = |f: &str, args: serde_json::Value| { let (a, f) = (a.clone(), f.to_string()); async move { a.call(Op::Call { f, args }).await } };
+            let autos = || { let (a, root) = (a.clone(), root.clone()); async move { a.call(Op::Call { f: "auto_state".into(), args: serde_json::json!({ "root": root }) }).await.unwrap() } };
+            let find = |st: &serde_json::Value, name: &str| st["automations"].as_array().and_then(|v| v.iter().find(|x| x["name"] == name).cloned()).unwrap_or_default();
+            let show = |st: &serde_json::Value, team: &serde_json::Value| {
+                println!("OBS paused: {}", st["paused"]);
+                for x in st["automations"].as_array().cloned().unwrap_or_default() {
+                    println!("OBS automation {} · on {} · tz {} · by_owner {} · machine {} · cost {} · day {} · trigger {} · last_error {}", x["name"], x["enabled"], x["tz"], x["by_owner"], x["machine"], x["cost"], x["day_cost"], x["trigger"], x["last_error"]);
+                    for r in x["runs"].as_array().cloned().unwrap_or_default().iter().take(8) { println!("OBS   run {} · {} · at {} · item {} · started {} · cost {} · steps {} · log {}", r["id"], r["status"], r["at"], r["item"]["title"], r["started"], r["cost"], r["steps"], r["log"]); }
+                }
+                for t in team["tasks"].as_array().cloned().unwrap_or_default() { println!("OBS task {} · {} · to {} · run {}", t["title"], t["status"], t["to"], t["run"]); }
+                for i in team["inbox"].as_array().cloned().unwrap_or_default() { println!("OBS inbox {} · {} · {} · failed {} · {}", i["kind"], i["title"], i["state"], i["failed"], i["summary"].as_str().unwrap_or("").chars().take(120).collect::<String>().replace('\n', " ")); }
+                for n in team["notices"].as_array().cloned().unwrap_or_default() { println!("OBS notice {} · {}", n["title"], n["text"]); }
+            };
+            let team = || { let (a, root) = (a.clone(), root.clone()); async move { a.call(Op::Call { f: "team_state".into(), args: serde_json::json!({ "root": root }) }).await.unwrap() } };
+            match phase.as_str() {
+                "save" => {
+                    println!("OBS my_zone: {:?}", call("my_zone", serde_json::json!({ "tz": "Asia/Kuala_Lumpur" })).await);
+                    println!("OBS project: {:?}", call("shell", serde_json::json!({ "cwd": home, "cmd": "mkdir -p proj && cd proj && echo x > old.txt && (git init -q . 2>/dev/null; true) && pwd" })).await);
+                    let save = |v: serde_json::Value| { let (a, root) = (a.clone(), root.clone()); async move { a.call(Op::Call { f: "auto_save".into(), args: serde_json::json!({ "root": root, "automation": v }) }).await } };
+                    // the user's zone, a time two minutes from now there
+                    let kl = jiff::Timestamp::now().to_zoned(jiff::tz::TimeZone::get("Asia/Kuala_Lumpur").unwrap()).checked_add(jiff::Span::new().minutes(2)).unwrap();
+                    let at = format!("{:02}:{:02}", kl.hour(), kl.minute());
+                    println!("OBS the user's time in two minutes (Asia/Kuala_Lumpur): {at}");
+                    for v in [
+                        serde_json::json!({ "id": "", "name": "Ticker", "enabled": true, "trigger": { "kind": "schedule", "every_min": 1 }, "steps": [{ "kind": "notify", "text": "tick" }] }),
+                        serde_json::json!({ "id": "", "name": "Minute", "enabled": true, "trigger": { "kind": "schedule", "every_min": 1 }, "steps": [{ "kind": "session", "title": "Minute bot", "reuse": true }, { "kind": "send", "text": "Minute job {{item.title}}" }, { "kind": "wait_report", "minutes": 5 }] }),
+                        serde_json::json!({ "id": "", "name": "Daily", "enabled": true, "tz": "Asia/Kuala_Lumpur", "trigger": { "kind": "schedule", "at": at }, "steps": [{ "kind": "notify", "text": "daily fired" }] }),
+                        serde_json::json!({ "id": "", "name": "Hooked", "enabled": true, "trigger": { "kind": "webhook", "token": "", "secret": "s3cret" }, "steps": [{ "kind": "session", "title": "Hook bot" }, { "kind": "send", "text": "Look at {{item.title}}" }, { "kind": "wait_report", "minutes": 5 }, { "kind": "ask_me", "text": "Ship {{item.title}}? {{report}}" }, { "kind": "notify", "text": "shipped {{item.title}}" }] }),
+                        serde_json::json!({ "id": "", "name": "Open", "enabled": true, "max_cost_day": 0.03, "trigger": { "kind": "webhook", "token": "deploy" }, "steps": [{ "kind": "act", "prompt": "Post {{item.title}}" }] }),
+                        serde_json::json!({ "id": "", "name": "Slow", "enabled": true, "trigger": { "kind": "manual" }, "steps": [{ "kind": "session", "title": "Slow bot" }, { "kind": "send", "text": "SLOW job {{item.title}}" }, { "kind": "wait_report", "minutes": 10 }, { "kind": "notify", "text": "slow done" }] }),
+                        serde_json::json!({ "id": "", "name": "Decide", "enabled": true, "trigger": { "kind": "manual" }, "steps": [{ "kind": "filter", "prompt": "Is it urgent?" }, { "kind": "notify", "text": "urgent {{item.title}}" }] }),
+                        serde_json::json!({ "id": "", "name": "Watcher", "enabled": true, "trigger": { "kind": "watch", "prompt": "New ClickUp cards assigned to me", "every_min": 1 }, "steps": [{ "kind": "notify", "text": "card {{item.title}}" }] }),
+                        serde_json::json!({ "id": "", "name": "Bad time", "enabled": true, "trigger": { "kind": "schedule", "at": "09:60" }, "steps": [{ "kind": "notify", "text": "never" }] }),
+                        serde_json::json!({ "id": "", "name": "Bad zone", "enabled": true, "tz": "Mars/Olympus", "trigger": { "kind": "schedule", "at": "09:00" }, "steps": [{ "kind": "notify", "text": "never" }] }),
+                    ] { let name = v["name"].clone(); println!("OBS save {name}: {:?}", save(v).await); }
+                    let st = autos().await;
+                    let d = find(&st, "Decide")["id"].as_str().unwrap_or("").to_string();
+                    println!("OBS run Decide: {:?}", call("auto_act", serde_json::json!({ "root": root, "id": d, "op": "run", "item": { "title": "Outage" } })).await);
+                    tokio::time::sleep(Duration::from_secs(4)).await;
+                    show(&autos().await, &team().await);
+                }
+                "state" => show(&autos().await, &team().await),
+                "answer" => {
+                    let st = autos().await; let h = find(&st, "Hooked");
+                    let (hid, rid) = (h["id"].as_str().unwrap_or("").to_string(), h["runs"].as_array().and_then(|v| v.iter().find(|r| r["status"] == "waiting")).map(|r| r["id"].as_str().unwrap_or("").to_string()).unwrap_or_default());
+                    println!("OBS answering run {rid}: {:?}", call("auto_act", serde_json::json!({ "root": root, "id": hid, "op": "answer", "run": rid, "go": true })).await);
+                    println!("OBS answering it again: {:?}", call("auto_act", serde_json::json!({ "root": root, "id": hid, "op": "answer", "run": rid, "go": true })).await);
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    show(&autos().await, &team().await);
+                }
+                "slow" => {
+                    let st = autos().await; let s = find(&st, "Slow")["id"].as_str().unwrap_or("").to_string();
+                    println!("OBS run Slow: {:?}", call("auto_act", serde_json::json!({ "root": root, "id": s, "op": "run", "item": { "title": "Restart me" } })).await);
+                    tokio::time::sleep(Duration::from_secs(6)).await;
+                    show(&autos().await, &team().await);
+                }
+                "again" => {
+                    let st = autos().await; let s = find(&st, "Slow");
+                    let (sid, rid) = (s["id"].as_str().unwrap_or("").to_string(), s["runs"][0]["id"].as_str().unwrap_or("").to_string());
+                    println!("OBS run Slow again from step 2 of {rid}: {:?}", call("auto_act", serde_json::json!({ "root": root, "id": sid, "op": "run_from", "run": rid, "step": 2 })).await);
+                    println!("OBS pause: {:?}", call("auto_act", serde_json::json!({ "root": root, "id": "", "op": "pause", "paused": true })).await);
+                    tokio::time::sleep(Duration::from_secs(4)).await;
+                    show(&autos().await, &team().await);
+                }
+                "resume" => { println!("OBS resume: {:?}", call("auto_act", serde_json::json!({ "root": root, "id": "", "op": "pause", "paused": false })).await); }
+                p => panic!("no phase {p}"),
+            }
+            a.close();
         });
     }
 }
