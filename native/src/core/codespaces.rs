@@ -6,6 +6,9 @@
 
 use serde::{Deserialize, Serialize};
 
+/// Codespaces are shown only once they have run against GitHub itself (idle stop, reaching the server inside):
+/// until then they are there for testing (TERN_CODESPACES=1).
+pub fn enabled() -> bool { cfg!(test) || std::env::var("TERN_CODESPACES").is_ok_and(|v| v == "1") }
 /// Where Tern Server keeps everything inside a codespace: /workspaces survives a stop and a start (not a delete).
 pub const STATE_DIR: &str = "/workspaces/.tern-server";
 
@@ -26,6 +29,8 @@ pub struct Codespace {
 
 /// The gh program (tests: a stand-in).
 #[cfg(test)] pub static TEST_GH: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+/// Held by every test that puts a stand-in gh in place.
+#[cfg(test)] pub static GH_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 fn gh_bin() -> String {
     #[cfg(test)] { if let Some(b) = TEST_GH.lock().unwrap().clone() { return b } }
     "gh".into()
@@ -35,10 +40,13 @@ fn gh() -> std::process::Command {
     c.env("PATH", crate::backend::extras::full_path()).env("GH_PROMPT_DISABLED", "1").env("NO_COLOR", "1");
     c
 }
+/// gh could not be started on this Mac.
+fn gh_missing(e: std::io::Error) -> String {
+    if e.kind() == std::io::ErrorKind::NotFound { "GitHub's command line (gh) is not installed: brew install gh, then gh auth login".into() } else { e.to_string() }
+}
 /// What a failed gh call means, in plain words (and the fix).
 fn why(err: &str) -> String {
     let e = err.trim();
-    if e.contains("not found") && e.contains("gh") || e.contains("No such file") { return "GitHub's command line (gh) is not installed: brew install gh, then gh auth login".into() }
     if e.contains("auth login") || e.contains("not logged") { return "Sign in to GitHub first: run  gh auth login  in Tern's terminal".into() }
     if e.contains("codespace") && (e.contains("scope") || e.contains("403") || e.contains("must have admin rights") || e.contains("Resource not accessible")) {
         return "Tern needs GitHub's codespace permission: run  gh auth refresh -h github.com -s codespace  in Tern's terminal, then try again".into()
@@ -46,7 +54,7 @@ fn why(err: &str) -> String {
     e.lines().filter(|l| !l.trim().is_empty()).last().unwrap_or("gh did not answer").trim().chars().take(300).collect()
 }
 fn run(args: &[&str]) -> Result<String, String> {
-    let o = gh().args(args).stdin(std::process::Stdio::null()).output().map_err(|e| why(&e.to_string()))?;
+    let o = gh().args(args).stdin(std::process::Stdio::null()).output().map_err(gh_missing)?;
     if !o.status.success() { return Err(why(&format!("{}{}", String::from_utf8_lossy(&o.stderr), String::from_utf8_lossy(&o.stdout)))) }
     Ok(String::from_utf8_lossy(&o.stdout).to_string())
 }
@@ -82,6 +90,12 @@ fn name_ok(name: &str) -> Result<(), String> {
 /// A new codespace (billed by GitHub: the UI asks first). Its name.
 pub fn create(repo: &str, branch: &str, machine: &str) -> Result<String, String> {
     repo_ok(repo)?;
+    // one at a time per repository: a retry while GitHub is still making it never makes (and bills) a second one
+    static CREATING: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    { let mut c = CREATING.lock().unwrap_or_else(|e| e.into_inner()); if c.iter().any(|r| r == repo) { return Err(format!("A codespace for {repo} is being created already: wait for it")) } c.push(repo.to_string()); }
+    struct Done(String);
+    impl Drop for Done { fn drop(&mut self) { CREATING.lock().unwrap_or_else(|e| e.into_inner()).retain(|r| r != &self.0); } }
+    let _done = Done(repo.to_string());
     let mut a: Vec<String> = vec!["codespace".into(), "create".into(), "-R".into(), repo.into()];
     if !branch.trim().is_empty() { if branch.starts_with('-') { return Err("Not a branch".into()) } a.extend(["-b".into(), branch.trim().into()]); }
     if !machine.trim().is_empty() { if machine.starts_with('-') { return Err("Not a machine".into()) } a.extend(["-m".into(), machine.trim().into()]); }
@@ -103,7 +117,7 @@ pub fn ensure_server(name: &str, on_line: impl Fn(String)) -> Result<String, Str
     name_ok(name)?;
     let mut c = gh();
     c.args(["codespace", "ssh", "-c", name, "--", &setup_command()]);
-    let (pairing, err, code) = crate::core::serversetup::run_install(c, on_line).map_err(|e| why(&e))?;
+    let (pairing, err, code) = crate::core::serversetup::run_install(c, on_line).map_err(|e| if e.contains("No such file") || e.contains("not found") { "GitHub's command line (gh) is not installed: brew install gh, then gh auth login".to_string() } else { e })?;
     pairing.ok_or_else(|| { let w = why(&err); if w.is_empty() || w == "gh did not answer" { format!("Tern Server did not start in the codespace (exit {code})") } else { w } })
 }
 /// How long until it stops by itself, said to people.
@@ -114,7 +128,7 @@ pub fn idle_words(c: &Codespace) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    use super::GH_LOCK as LOCK;
     fn stand_in(name: &str, script: &str) -> std::path::PathBuf {
         let d = std::env::temp_dir().join(format!("tern-gh-{name}-{}", std::process::id())); std::fs::create_dir_all(&d).unwrap();
         let f = d.join("gh"); std::fs::write(&f, format!("#!/bin/sh\n{script}\n")).unwrap();
@@ -152,5 +166,34 @@ esac"#);
         let e = list().unwrap_err();
         *TEST_GH.lock().unwrap() = None; let _ = std::fs::remove_dir_all(&d);
         assert!(e.contains("gh auth refresh -h github.com -s codespace"), "{e}");
+    }
+}
+
+/// Review of 0.6.7 (plans/review-0.6.7.md). Stand-ins only: no real gh codespace command is run.
+#[cfg(test)]
+mod review_067 {
+    /// B10. Claude's `tern_remote` waits 45 seconds for the window's answer, whatever the op. Starting a stopped
+    /// codespace "takes a minute" (the dialog's own words), creating one takes longer, and an install over SSH
+    /// downloads and starts a server. After 45 s Claude is told "Tern's window did not answer (is it open?)" while the
+    /// work goes on: asked again, codespace_create makes a second codespace (billed).
+    #[test]
+    fn review_067_claudes_slow_remote_ops_are_waited_for() {
+        let w = |op: &str| crate::core::db::mcp::wait_secs("tern_remote", &serde_json::json!({ "op": op }));
+        assert!(w("codespace") >= 180, "starting a stopped codespace and Tern Server in it: waited {} s", w("codespace"));
+        assert!(w("codespace_create") >= 300, "creating a codespace: waited {} s", w("codespace_create"));
+        assert!(w("install") >= 180, "an install over SSH (download, start, pair): waited {} s", w("install"));
+    }
+    /// R (read as a test): what a failure inside the codespace says. The text comes from the codespace, but is read as
+    /// if this Mac's gh had said it.
+    #[test]
+    fn review_067_a_failure_inside_the_codespace_is_not_blamed_on_gh() {
+        let d = std::env::temp_dir().join(format!("tern-rv067-gh-{}", std::process::id())); let _ = std::fs::remove_dir_all(&d); std::fs::create_dir_all(&d).unwrap();
+        let f = d.join("gh"); std::fs::write(&f, "#!/bin/sh\necho 'bash: line 1: curl: command not found' >&2\necho 'sh: 0: cannot open install-server.sh: No such file' >&2\nexit 127\n").unwrap();
+        { use std::os::unix::fs::PermissionsExt; std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o755)).unwrap(); }
+        let _g = super::GH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        *super::TEST_GH.lock().unwrap() = Some(f.to_string_lossy().to_string());
+        let e = super::ensure_server("shop-x1", |_| {}).unwrap_err();
+        *super::TEST_GH.lock().unwrap() = None; let _ = std::fs::remove_dir_all(&d);
+        assert!(!e.contains("brew install gh"), "the codespace has no curl; the user is told: {e}");
     }
 }

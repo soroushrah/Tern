@@ -28,29 +28,16 @@ is the Tern app started as `Tern --server`.
 - Claude can do it too: `tern_remote` op install with `target` (keys only; a server that wants a password is left to
   the dialog), then it connects by itself.
 
-## GitHub codespaces (0.6.7)
-
-- Globe → "Connect to a Mac or server…" → "Work in a GitHub codespace…": your codespaces (name, repository, branch,
-  size, state, when GitHub stops it), read with your own `gh` sign-in. "Connect" starts a stopped one (a minute),
-  installs Tern Server in it (or starts it) with its state in `/workspaces/.tern-server`, and connects; then pick a
-  folder under `/workspaces`. "Stop" stops it (GitHub no longer bills its hours; its storage stays).
-- New codespace: type `owner/repository` (and a branch), "Next…" shows the sizes GitHub offers and says what it costs
-  (GitHub bills every hour it runs plus storage; your plan's free hours first); "Create and connect" makes it.
-- It keeps its ID across a stop and a start (its state is in /workspaces); a rebuild or a delete gives a new one.
-  The globe's menu lists it as a codespace ("stops after N min idle"); tapping it when it is stopped starts it again.
-- GitHub stops a codespace after its idle time (30 minutes by default, up to 4 hours in GitHub's settings): Claude,
-  terminals and automations there stop with it. For work that must go on with the laptop closed, use a Tern Server.
-- Needs gh with the codespace permission: Tern says when it is missing, with the command
-  (`gh auth refresh -h github.com -s codespace`). Claude Code is installed in it like on any server (`tern-server
-  doctor` says how); your API key for servers is used there (Settings → Remote).
-- Claude: `tern_remote` ops codespaces, codespace, codespace_stop, codespace_create (creates only when you asked).
-
 ## Your Claude setup on the server (0.6.7)
 
 - "Copy my Claude setup" (in the folder picker after connecting; or ask Claude: `tern_remote` op copy_setup) copies from
-  this Mac's `~/.claude`: settings.json, CLAUDE.md, and the agents, skills, commands and output-styles folders. Never a
-  login, credentials, history or transcripts. Only what the server lacks is added: its own files stay, and settings get
-  only the keys they do not have. Says what was added and kept. On a shared server only its owner can do it.
+  this Mac's `~/.claude`: settings.json, CLAUDE.md, and the agents, skills, commands and output-styles folders (files
+  as they are, scripts stay runnable; a folder that is a link is followed). Never a login, credentials, history or
+  transcripts. From settings.json it leaves out `env` (keys and tokens live there), key helpers (`apiKeyHelper`,
+  `awsAuthRefresh`…), `hooks` and `statusLine` (commands with this Mac's paths) and `permissions.allow` /
+  `defaultMode` (what Claude may do without asking, for everyone there). Only what the server lacks is added: its own
+  files stay, and settings get only the keys they do not have. Says what was added, kept and not copied. On a shared
+  server only its owner can do it.
 
 ## A Mac without the window
 

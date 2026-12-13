@@ -423,8 +423,10 @@ pub mod wt {
     use crate::core::store::Worktree;
     fn host(p: &str) -> String { split(p).map(|x| x.1.to_string()).unwrap_or_else(|| p.to_string()) }
     fn back(root: &str, w: Worktree) -> Worktree { match split(root) { Some((id, _)) => Worktree { path: join(id, &w.path), ..w }, None => w } }
-    pub fn create(root: &str, name: &str) -> Result<Worktree, String> {
-        if is_remote(root) { let v = call(root, "wt", serde_json::json!({ "op": "create", "root": host(root), "name": name }))?; return serde_json::from_value(v).map(|w| back(root, w)).map_err(|e| e.to_string()) }
+    pub fn create(root: &str, name: &str) -> Result<Worktree, String> { create_for(root, name, "") }
+    /// Made for a session (`sid`): on another machine it keeps the session's worktree, so every device has it.
+    pub fn create_for(root: &str, name: &str, sid: &str) -> Result<Worktree, String> {
+        if is_remote(root) { let v = call(root, "wt", serde_json::json!({ "op": "create", "root": host(root), "name": name, "sid": sid }))?; return serde_json::from_value(v).map(|w| back(root, w)).map_err(|e| e.to_string()) }
         local_create(root, name)
     }
     pub fn local_create(root: &str, name: &str) -> Result<Worktree, String> {
@@ -467,15 +469,16 @@ pub mod wt {
 /// machine: what it lacks is added, its own kept. A line that says what happened.
 pub fn copy_setup(id: &str) -> Result<String, String> {
     let home = crate::core::serversetup::home().ok_or("No home folder")?;
-    let files = crate::core::serversetup::setup_files(&home);
+    let (files, skipped) = crate::core::serversetup::setup_files_ex(&home);
     if files.is_empty() { return Ok("This Mac has no Claude setup to copy (~/.claude has no settings, CLAUDE.md, agents, skills or commands)".into()) }
     let r = call(&join(id, "/"), "claude_setup_put", serde_json::json!({ "files": files }))?;
     let n = |k: &str| r[k].as_array().map(|a| a.len()).unwrap_or(0);
-    Ok(match (n("added"), n("kept")) {
+    let said = match (n("added"), n("kept")) {
         (0, k) => format!("It already had your Claude setup ({k} kept as it is there)"),
         (a, 0) => format!("Your Claude setup is there: {a} added"),
         (a, k) => format!("Your Claude setup is there: {a} added, {k} it had already kept as they were"),
-    })
+    };
+    Ok(if skipped.is_empty() { said } else { format!("{said}. Not copied: {}", skipped.join("; ")) })
 }
 pub fn call(path: &str, f: &str, mut args: serde_json::Value) -> Result<serde_json::Value, String> {
     let (id, _) = split(path).ok_or("not a folder of another Mac")?;
@@ -2067,15 +2070,200 @@ done
             let srv = p.hdir.join("home"); std::fs::create_dir_all(srv.join(".claude")).unwrap();
             std::fs::write(srv.join(".claude/CLAUDE.md"), "server's own").unwrap();
             *crate::core::serversetup::TEST_HOME.lock().unwrap() = Some(srv.clone());
-            let files = vec![("CLAUDE.md", "mine"), ("agents/rev.md", "a reviewer")];
+            let files = vec![("CLAUDE.md", "mine", 0o644, false), ("agents/rev.md", "a reviewer", 0o644, false)];
             let r = a.call(Op::Call { f: "claude_setup_put".into(), args: serde_json::json!({ "files": files }) }).await.unwrap();
             assert_eq!((r["added"].as_array().unwrap().len(), r["kept"].as_array().unwrap().len()), (1, 1), "{r}");
             assert_eq!(std::fs::read_to_string(srv.join(".claude/CLAUDE.md")).unwrap(), "server's own");
-            assert!(a.call(Op::Call { f: "claude_setup_put".into(), args: serde_json::json!({ "files": [[".credentials.json", "x"]] }) }).await.is_err());
+            assert!(a.call(Op::Call { f: "claude_setup_put".into(), args: serde_json::json!({ "files": [[".credentials.json", "x", 420, false]] }) }).await.is_err());
             *crate::core::serversetup::TEST_HOME.lock().unwrap() = None;
             a.close();
             let _ = (std::fs::remove_dir_all(&p.hdir), std::fs::remove_dir_all(&p.gdir));
         });
+    }
+
+    // ---- Review of 0.6.7 (plans/review-0.6.7.md): each fails today for the reason in its name.
+    // Run one at a time: cargo test review_067_<name> -- --ignored --nocapture
+    fn rv67_repo(dir: &std::path::Path) -> String {
+        std::fs::create_dir_all(dir).unwrap();
+        let git = |args: &[&str]| { let o = std::process::Command::new("git").args(args).current_dir(dir).output().unwrap(); assert!(o.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&o.stderr)); };
+        git(&["init", "-q", "-b", "main"]); git(&["config", "user.email", "t@t"]); git(&["config", "user.name", "t"]);
+        std::fs::write(dir.join("a.txt"), "one\n").unwrap(); git(&["add", "-A"]); git(&["commit", "-q", "-m", "first"]);
+        dir.to_string_lossy().to_string()
+    }
+    /// B1. The machine lists a project's sessions by their folder being inside the project (`host::sessions_of`). A
+    /// worktree is in ~/.tern/worktrees, so a worktree session is in no project's list: no other device shows it, and
+    /// the window that made it never joins it again after a restart.
+    #[test]
+    fn review_067_a_worktree_session_is_in_its_projects_session_list() {
+        let _one = RV64_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        super::rt().block_on(async {
+            let p = pair("rv67-list", "/usr/bin/false", Some(true)).await;
+            let root = rv67_repo(&p.hdir.join("app"));
+            let a = link(&p, None, Default::default());
+            until(&a, |s| s.online()).await;
+            let r = a.call(Op::Call { f: "team_new_session".into(), args: serde_json::json!({ "root": root, "title": "Fixer", "worktree": true }) }).await.unwrap();
+            let sid = r["sid"].as_str().unwrap_or("").to_string();
+            let wt: crate::core::store::Worktree = serde_json::from_value(r["wt"].clone()).unwrap();
+            let plain = a.call(Op::Call { f: "team_new_session".into(), args: serde_json::json!({ "root": root, "title": "Plain" }) }).await.unwrap();
+            let list = a.call(Op::Call { f: "sessions".into(), args: serde_json::json!({ "root": root }) }).await.unwrap();
+            let has = |s: &str| list.as_array().is_some_and(|l| l.iter().any(|e| e["sid"] == s));
+            let with_wt = list.as_array().and_then(|l| l.iter().find(|e| e["sid"] == sid.as_str())).is_some_and(|e| e["wt"]["branch"] == wt.branch.as_str());
+            a.call(Op::Call { f: "wt".into(), args: serde_json::json!({ "op": "remove", "root": root, "path": wt.path, "branch": wt.branch }) }).await.unwrap();
+            a.close();
+            let _ = (std::fs::remove_dir_all(&p.hdir), std::fs::remove_dir_all(&p.gdir));
+            assert!(has(plain.as_str().unwrap_or("?")), "the worker without a worktree is listed: {list}");
+            assert!(has(&sid), "the worker with its own worktree ({}) is not in the project's sessions: a second device never shows it: {list}", wt.path);
+            assert!(with_wt, "…and with its worktree, so every device offers Review & merge: {list}");
+        });
+    }
+    /// B3. ⎇ in a project on another machine: the window makes the worktree there ("wt" create) and starts Claude in
+    /// it. The machine's own list knows nothing of the worktree (Start has no place for it), so only the window that
+    /// made it can review, merge or discard it, and a merge is not "merged for every device".
+    #[test]
+    fn review_067_a_windows_worktree_session_is_a_worktree_on_the_machine() {
+        let _one = RV64_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let bin = rv_claude("rv67w");
+        super::rt().block_on(async {
+            let p = pair("rv67-win", &bin.to_string_lossy(), Some(true)).await;
+            let root = rv67_repo(&p.hdir.join("app"));
+            let ea: RvEvs = Default::default();
+            let a = link(&p, None, ea.clone());
+            until(&a, |s| s.online()).await;
+            // what new_worktree_session does: the worktree there, then a session whose folder it is
+            let w: crate::core::store::Worktree = serde_json::from_value(a.call(Op::Call { f: "wt".into(), args: serde_json::json!({ "op": "create", "root": root, "name": "session 1", "sid": "rv67w" }) }).await.unwrap()).unwrap();
+            a.start("rv67w", vec![], w.path.clone(), String::new()).await.unwrap();
+            a.send("rv67w", RV_USER.into()).await.unwrap();
+            rv_wait(&ea, "\"result\"", 1).await;
+            a.call(Op::Call { f: "sess_note".into(), args: serde_json::json!({ "sid": "rv67w", "project": root }) }).await.ok();
+            let before = super::host::reg_load(&p.hdir).into_iter().find(|e| e.sid == "rv67w");
+            a.call(Op::Call { f: "wt".into(), args: serde_json::json!({ "op": "merge", "root": root, "path": w.path, "branch": w.branch, "message": "Tern: session 1" }) }).await.unwrap();
+            let after = super::host::reg_load(&p.hdir).into_iter().find(|e| e.sid == "rv67w");
+            a.stop("rv67w").await;
+            a.call(Op::Call { f: "wt".into(), args: serde_json::json!({ "op": "remove", "root": root, "path": w.path, "branch": w.branch }) }).await.unwrap();
+            a.close();
+            let _ = (std::fs::remove_dir_all(&p.hdir), std::fs::remove_dir_all(&p.gdir));
+            let before = before.expect("the session is in the machine's list");
+            assert_eq!(before.cwd, w.path, "it works in its worktree");
+            assert!(before.wt.is_some(), "the machine does not know this session has a worktree (branch {}): another device shows a plain session in a strange folder, with no Review & merge", w.branch);
+            assert!(after.and_then(|e| e.wt).is_some_and(|x| x.merged), "merged there, but no device hears it");
+        });
+        let _ = std::fs::remove_dir_all(bin.parent().unwrap());
+    }
+    /// R1. "wt" remove takes any folder: git refuses (it is no worktree), then the folder is deleted anyway
+    /// (`agents::wt_remove`: remove_dir_all when the path still exists). The comment above the call says "only inside
+    /// projects this machine has"; the check only looks for "/../".
+    #[test]
+    fn review_067_wt_remove_takes_only_a_worktree() {
+        let _one = RV64_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        super::rt().block_on(async {
+            let p = pair("rv67-rm", "/usr/bin/false", Some(true)).await;
+            let root = rv67_repo(&p.hdir.join("app"));
+            let precious = p.hdir.join("photos"); std::fs::create_dir_all(&precious).unwrap(); std::fs::write(precious.join("one.jpg"), "x").unwrap();
+            let a = link(&p, None, Default::default());
+            until(&a, |s| s.online()).await;
+            let r = a.call(Op::Call { f: "wt".into(), args: serde_json::json!({ "op": "remove", "root": root, "path": precious.to_string_lossy(), "branch": "tern/none" }) }).await;
+            // a path that ends in /.. passes the "/../" check too
+            let up = a.call(Op::Call { f: "wt".into(), args: serde_json::json!({ "op": "merge", "root": format!("{root}/.."), "path": format!("{root}/.."), "branch": "x", "message": "m" }) }).await;
+            let still = precious.join("one.jpg").exists();
+            a.close();
+            let _ = (std::fs::remove_dir_all(&p.hdir), std::fs::remove_dir_all(&p.gdir));
+            assert!(still, "a folder that is no worktree was deleted (the call answered {r:?})");
+            assert!(up.as_ref().is_err_and(|e| e.contains("Not a project folder")), "…/.. is not a project folder: {up:?}");
+        });
+    }
+    /// Check (passes): a member cannot change the server's Claude setup; an owner can.
+    #[test]
+    fn review_067_check_a_member_cannot_put_a_claude_setup() {
+        let _one = RV64_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        super::rt().block_on(async {
+            let p = pair("rv67-mem", "/usr/bin/false", Some(true)).await;
+            let me = p.gep.id().to_string();
+            let srv = p.hdir.join("home"); std::fs::create_dir_all(srv.join(".claude")).unwrap();
+            *crate::core::serversetup::TEST_HOME.lock().unwrap() = Some(srv.clone());
+            p.host.update(|c| { c.server = true; c.trusted = vec![super::auth::Trusted { id: "owner-device".into(), name: "Owner".into(), added_ms: 1, last_ms: 1, role: "owner".into() }, super::auth::Trusted { id: me.clone(), name: "Ann".into(), added_ms: 2, last_ms: 2, role: "member".into() }]; });
+            let a = link(&p, None, Default::default());
+            until(&a, |s| s.online()).await;
+            let as_member = a.call(Op::Call { f: "claude_setup_put".into(), args: serde_json::json!({ "files": [["CLAUDE.md", "mine", 420, false]] }) }).await;
+            let wrote = srv.join(".claude/CLAUDE.md").exists();
+            p.host.update(|c| { for t in c.trusted.iter_mut() { if t.id == me { t.role = "owner".into(); } } });
+            let as_owner = a.call(Op::Call { f: "claude_setup_put".into(), args: serde_json::json!({ "files": [["CLAUDE.md", "mine", 420, false]] }) }).await;
+            *crate::core::serversetup::TEST_HOME.lock().unwrap() = None;
+            a.close();
+            let _ = (std::fs::remove_dir_all(&p.hdir), std::fs::remove_dir_all(&p.gdir));
+            assert!(as_member.is_err() && !wrote, "a member: {as_member:?}");
+            assert!(as_owner.is_ok(), "an owner: {as_owner:?}");
+        });
+    }
+
+    /// Live (review 0.6.7): install Tern Server over SSH on a real Linux machine (a container with sshd), with the real
+    /// ssh behind a wrapper that keeps to its own key and known_hosts, then connect and work there:
+    ///   TERN_DL=http://127.0.0.1:8000 TERN_RV067_SSH=<wrapper> TERN_RV067_TARGET=dev@127.0.0.1:2222 [TERN_RV067_PW=…]
+    ///   TERN_RV067_ADDR=127.0.0.1:47590 cargo test review_067_live -- --ignored --nocapture
+    /// TERN_RV067_ONLY=install: stop after the install (prints what ssh_install answered).
+    /// TERN_RV067_PAIRING=tern-pair:…: no install, the device half only (connect, worktrees, Claude setup).
+    #[test]
+    #[ignore = "review 0.6.7 live: needs an sshd container and the release downloads (TERN_RV067_TARGET, TERN_DL)"]
+    fn review_067_live_install_over_ssh_then_work_there() {
+        let env = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
+        // TERN_RV067_PAIRING: the pairing string an install already gave (the device half alone, e.g. from a second
+        // container when Docker does not forward UDP to the Mac)
+        let pairing = match env("TERN_RV067_PAIRING") { Some(p) => p, None => {
+            let target = env("TERN_RV067_TARGET").expect("TERN_RV067_TARGET");
+            *crate::core::serversetup::TEST_SSH.lock().unwrap() = env("TERN_RV067_SSH");
+            let t0 = std::time::Instant::now();
+            let r = crate::core::serversetup::ssh_install(&target, env("TERN_RV067_PW").as_deref(), |l| println!("  | {l}"));
+            *crate::core::serversetup::TEST_SSH.lock().unwrap() = None;
+            println!("ssh_install → {r:?} ({:.1} s)", t0.elapsed().as_secs_f32());
+            if env("TERN_RV067_ONLY").as_deref() == Some("install") { return }
+            r.expect("installed")
+        } };
+        let (id, code, addr) = crate::core::server::parse_pairing(&pairing).expect("a pairing string");
+        println!("the server says it is at {addr:?}");
+        // what the dialog does with a private address: the host ssh reached (here the port Docker publishes)
+        super::set_addr(&id, &env("TERN_RV067_ADDR").or(addr.clone()).expect("TERN_RV067_ADDR"));
+        let l = super::link_with(&id, Some(code)).unwrap();
+        let st = super::rt().block_on(async { for _ in 0..450 { let s = l.state(); if s.online() || matches!(s, LinkState::Denied(_)) { return s } tokio::time::sleep(Duration::from_millis(100)).await; } l.state() });
+        let LinkState::Online { host, home, version, .. } = st else { panic!("not connected: {st:?}") };
+        println!("connected to {host} (Tern {version}), home {home}");
+        let hroot = format!("{home}/app-{}", std::process::id());
+        let root = super::join(&id, &hroot);
+        let out = crate::core::files::shell_exec(&super::join(&id, &home), &format!("mkdir -p {hroot} && cd {hroot} && git init -q -b main && git config user.email t@t && git config user.name t && echo one > a.txt && git add -A && git commit -q -m first && git log --oneline | head -1; uname -sm")).unwrap();
+        println!("shell there:\n{out}");
+        let call = |f: &str, args: serde_json::Value| super::rt().block_on(async { l.call(Op::Call { f: f.into(), args }).await });
+        // a worker with its own worktree, made there by the host call
+        let r = call("team_new_session", serde_json::json!({ "root": hroot, "title": "Fixer", "worktree": true })).unwrap();
+        println!("team_new_session → {r}");
+        let sid = r["sid"].as_str().expect("sid and its worktree").to_string();
+        let wt: crate::core::store::Worktree = serde_json::from_value(r["wt"].clone()).unwrap();
+        assert!(wt.path.contains("/.tern/worktrees/") && wt.base == "main", "{wt:?}");
+        // the window's own ⎇: the same call the window makes
+        let w2 = super::wt::create(&root, "session 1").unwrap();
+        println!("wt::create → {w2:?}");
+        // work in the worktree, merged there
+        super::rt().block_on(async { l.call(Op::Write { path: format!("{}/b.txt", wt.path), text: "two\n".into(), base: None }).await }).unwrap();
+        let merged = super::wt::merge(&root, &super::join(&id, &wt.path), &wt.branch, "Tern: Fixer").unwrap();
+        println!("wt::merge → {}", merged.trim());
+        let back = super::rt().block_on(async { l.call(Op::Read { path: format!("{hroot}/b.txt") }).await }).unwrap();
+        assert_eq!(back, serde_json::json!("two\n"), "the work is in the project's main checkout there");
+        let log = crate::core::files::shell_exec(&root, "git log --oneline | head -3; git worktree list").unwrap();
+        println!("git there:\n{log}");
+        assert!(log.contains("Merge tern/fixer"), "{log}");
+        // B1 on a real server: is the worker in the project's session list?
+        let list = call("sessions", serde_json::json!({ "root": hroot })).unwrap();
+        println!("sessions of the project → {} listed; the worktree worker {}", list.as_array().map(|a| a.len()).unwrap_or(0), if list.as_array().is_some_and(|a| a.iter().any(|e| e["sid"] == sid.as_str())) { "is listed" } else { "is NOT listed (B1)" });
+        // a pull request with no remote: said plainly
+        println!("wt::pr with no remote → {:?}", super::wt::pr(&root, &w2.path, &w2.base, &w2.branch, "A title", "A body"));
+        super::wt::remove(&root, &w2.path, &w2.branch).unwrap();
+        // the Claude setup: only what is missing
+        let put = call("claude_setup_put", serde_json::json!({ "files": [["CLAUDE.md", "from the review"], ["agents/rev.md", "a reviewer"]] }));
+        println!("claude_setup_put → {put:?}");
+        let again = call("claude_setup_put", serde_json::json!({ "files": [["CLAUDE.md", "changed"], [".credentials.json", "x"]] }));
+        println!("claude_setup_put with a login in it → {again:?}");
+        assert!(again.is_err());
+        let st = crate::core::files::shell_exec(&root, "cat ~/.claude/CLAUDE.md; echo; ls ~/.claude ~/.claude/agents; ~/.local/bin/tern-server status | head -3").unwrap();
+        println!("there:\n{st}");
+        assert!(st.contains("from the review"), "{st}");
+        println!("LIVE 0.6.7 OK");
     }
 
     #[test]

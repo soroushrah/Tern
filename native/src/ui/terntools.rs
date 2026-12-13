@@ -87,6 +87,7 @@ impl Workspace {
                 }).detach();
             }
             // GitHub codespaces with the user's gh: list, connect (starts it and its Tern Server), stop, create
+            "codespaces" | "codespace" | "codespace_stop" | "codespace_create" if !crate::core::codespaces::enabled() => reply(Err("Codespaces are not available in this version of Tern yet".into())),
             "codespaces" => { cx.spawn(async move |_w, cx| { let r = cx.background_executor().spawn(async move { crate::core::codespaces::list() }).await;
                 reply(r.map(|v| if v.is_empty() { "No codespaces".into() } else { v.iter().map(|c| format!("- {} · {} · {} · {} · stops after {} min idle", c.name, c.repo, c.branch, c.state, c.idle_min)).collect::<Vec<_>>().join("\n") })); }).detach(); }
             "codespace_stop" => { let n = a["codespace"].as_str().unwrap_or("").to_string(); cx.spawn(async move |_w, cx| { let r = cx.background_executor().spawn(async move { crate::core::codespaces::stop(&n) }).await; reply(r.map(|_| "Stopped (its hours are no longer billed; its storage stays)".to_string())); }).detach(); }

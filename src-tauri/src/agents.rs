@@ -31,6 +31,11 @@ fn nanos() -> u128 {
     let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
     t.wrapping_mul(1000) + (N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 1000) as u128
 }
+/// Where worktrees are made (~/.tern/worktrees; tests: a folder of their own, never the user's).
+pub fn wt_dir() -> PathBuf {
+    if cfg!(test) { return std::env::temp_dir().join(format!("tern-test-worktrees-{}", std::process::id())) }
+    home().join(".tern/worktrees")
+}
 fn home() -> PathBuf {
     PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/tmp".into()))
 }
@@ -59,7 +64,7 @@ pub fn wt_create(root: String, name: String) -> Result<Worktree, String> {
     let slug: String = name.to_lowercase().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect::<String>().split('-').filter(|s| !s.is_empty()).collect::<Vec<_>>().join("-");
     let slug = format!("{}-{:x}", if slug.is_empty() { "session".into() } else { slug.chars().take(28).collect::<String>() }, nanos() % 0xffff);
     let repo = Path::new(&top).file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "repo".into());
-    let dir = home().join(".tern/worktrees");
+    let dir = wt_dir();
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let path = dir.join(format!("{repo}-{slug}"));
     let branch = format!("tern/{slug}");

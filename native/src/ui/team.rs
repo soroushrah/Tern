@@ -89,7 +89,7 @@ impl Workspace {
         if let Some(e) = effort.filter(|e| !e.is_empty()) { s.effort = Some(e); }
         if let Some(m) = mode.filter(|m| !m.is_empty()) { s.mode = m; }
         if worktree {
-            let w = crate::core::remote::wt::create(&p.root, &s.title).map_err(|e| e.trim_start_matches("fatal: ").chars().take(200).collect::<String>())?;
+            let w = crate::core::remote::wt::create_for(&p.root, &s.title, &s.id).map_err(|e| e.trim_start_matches("fatal: ").chars().take(200).collect::<String>())?;
             s.wt = Some(w);
         }
         let id = s.id.clone();

@@ -2195,6 +2195,7 @@ fn a_server_is_installed_over_ssh_and_connected(cx: &mut TestAppContext) {
     let ssh = d.join("ssh");
     std::fs::write(&ssh, format!("#!/bin/sh\necho 'Installed: tern-server 0.6.7'\necho 'tern-pair:{}:ABCD-EFGH-JKMN'\n", home.id)).unwrap();
     { use std::os::unix::fs::PermissionsExt; std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap(); }
+    let _sg = crate::core::serversetup::SSH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     *crate::core::serversetup::TEST_SSH.lock().unwrap() = Some(ssh.to_string_lossy().to_string());
     let (h, ws) = open(cx, state(json!([{"kind":"user","text":"hi"}]), json!({})));
     frame(cx, h);
@@ -2204,6 +2205,7 @@ fn a_server_is_installed_over_ssh_and_connected(cx: &mut TestAppContext) {
     let si = cx.read(|cx| ws.read(cx).remote.dlg.as_ref().unwrap().ssh.clone());
     cx.update_window(h, |_, window, cx| si.update(cx, |s, cx| s.set_value("dev@localhost", window, cx))).unwrap();
     frame(cx, h);
+    rc_into_view(cx, h, "rc-ssh-go");
     click(cx, h, "rc-ssh-go");
     wait_for(cx, h, "connected to the server it installed", |cx| cx.read(|cx| ws.read(cx).remote.states.get(&home.id).is_some_and(|s| s.online())));
     let lines = cx.read(|cx| ws.read(cx).remote.dlg.as_ref().map(|d| d.ssh_lines.clone()).unwrap_or_default());
@@ -2229,6 +2231,7 @@ case "$1 $2" in
 esac
 "#, calls = d.join("calls").to_string_lossy(), id = home.id)).unwrap();
     { use std::os::unix::fs::PermissionsExt; std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap(); }
+    let _gg = crate::core::codespaces::GH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     *crate::core::codespaces::TEST_GH.lock().unwrap() = Some(gh.to_string_lossy().to_string());
     let (h, ws) = open(cx, state(json!([{"kind":"user","text":"hi"}]), json!({})));
     frame(cx, h);
@@ -2237,6 +2240,7 @@ esac
     click(cx, h, "rc-cs");
     wait_for(cx, h, "the codespaces", |cx| cx.read(|cx| ws.read(cx).remote.dlg.as_ref().and_then(|d| d.cs.as_ref()).is_some_and(|c| c.list.as_ref().is_some_and(|l| l.as_ref().is_ok_and(|v| v.len() == 1)))));
     frame(cx, h);
+    rc_into_view(cx, h, "rc-cs-go-0");
     click(cx, h, "rc-cs-go-0");
     wait_for(cx, h, "the codespace answered", |cx| cx.read(|cx| { let w = ws.read(cx); w.remote.states.get(&home.id).is_some_and(|s| s.online()) || w.remote.dlg.as_ref().is_some_and(|d| d.err.is_some() || d.target.is_some()) }));
     let (err, lines, target) = cx.read(|cx| { let d = ws.read(cx).remote.dlg.as_ref().map(|d| (d.err.clone(), d.ssh_lines.clone(), d.target.clone())); d.unwrap_or_default() });
@@ -4744,4 +4748,190 @@ fn review_065_the_files_of_an_inbox_item_open_on_the_machine(cx: &mut TestAppCon
     let files = cx.read(|cx| ws.read(cx).project().unwrap().inbox.iter().find(|i| i.title.contains("Tidy up")).map(|i| i.files.clone()).unwrap_or_default());
     rv65_done(&home, &phone, &bin);
     let _ = root; assert!(!files.is_empty() && files.iter().all(|f| f.starts_with("tern://")), "the item's files are the machine's own paths: {files:?}");
+}
+
+// ---- Review of 0.6.7 (plans/review-0.6.7.md): each fails today for the reason in its name.
+// Run one at a time: cargo test review_067_<name> -- --ignored --nocapture
+
+/// B7. A wrong SSH password is answered with the first question again ("This server asks for a password: type it
+/// below"), in the same words, with the box emptied: the "Wrong password" text is only shown when the install had
+/// printed something, which a refused sign-in never has.
+#[gpui_kit::test]
+fn review_067_a_wrong_ssh_password_is_said_to_be_wrong(cx: &mut TestAppContext) {
+    let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let home = crate::core::remote::testkit::home("rv67-pw", "/usr/bin/false");
+    let d = home.dir.join("ssh-bin"); std::fs::create_dir_all(&d).unwrap();
+    let ssh = d.join("ssh");
+    std::fs::write(&ssh, format!("#!/bin/sh\n[ -n \"$SSH_ASKPASS\" ] || {{ echo 'dev@box: Permission denied (publickey,password).' >&2; exit 255; }}\npw=$(\"$SSH_ASKPASS\" 'password:')\n[ \"$pw\" = hunter22 ] || {{ echo 'Permission denied, please try again.' >&2; echo 'dev@box: Permission denied (publickey,password).' >&2; exit 255; }}\necho 'tern-pair:{}:ABCD-EFGH-JKMN'\n", home.id)).unwrap();
+    { use std::os::unix::fs::PermissionsExt; std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap(); }
+    let _sg = crate::core::serversetup::SSH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    *crate::core::serversetup::TEST_SSH.lock().unwrap() = Some(ssh.to_string_lossy().to_string());
+    let (h, ws) = open(cx, state(json!([{"kind":"user","text":"hi"}]), json!({})));
+    frame(cx, h);
+    click(cx, h, "connect-mac");
+    frame(cx, h);
+    click(cx, h, "rc-ssh");
+    let (si, pi) = cx.read(|cx| { let d = ws.read(cx).remote.dlg.as_ref().unwrap(); (d.ssh.clone(), d.ssh_pw.clone()) });
+    cx.update_window(h, |_, window, cx| si.update(cx, |s, cx| s.set_value("dev@localhost", window, cx))).unwrap();
+    frame(cx, h);
+    rc_into_view(cx, h, "rc-ssh-go");
+    click(cx, h, "rc-ssh-go");
+    wait_for(cx, h, "the password is asked for", |cx| cx.read(|cx| ws.read(cx).remote.dlg.as_ref().is_some_and(|d| d.ssh_need_pw && !d.ssh_busy)));
+    let first = cx.read(|cx| ws.read(cx).remote.dlg.as_ref().and_then(|d| d.err.clone())).unwrap_or_default();
+    cx.update_window(h, |_, window, cx| pi.update(cx, |s, cx| s.set_value("not-the-password", window, cx))).unwrap();
+    frame(cx, h);
+    rc_into_view(cx, h, "rc-ssh-go");
+    click(cx, h, "rc-ssh-go");
+    wait_for(cx, h, "ssh answered the wrong password", |cx| cx.read(|cx| ws.read(cx).remote.dlg.as_ref().is_some_and(|d| !d.ssh_busy && d.err.is_some())));
+    let second = cx.read(|cx| ws.read(cx).remote.dlg.as_ref().and_then(|d| d.err.clone())).unwrap_or_default();
+    *crate::core::serversetup::TEST_SSH.lock().unwrap() = None;
+    let _ = crate::core::remote::take_ui();
+    assert!(first.contains("asks for a password"), "first: {first}");
+    assert!(second.contains("Wrong password"), "after a wrong password the dialog says the same as before it was typed: {second:?}");
+}
+
+/// B8. A codespace made in the dialog is remembered with 30 minutes whatever GitHub says (`cs_create` passes 30), so
+/// the globe's menu says "stops after 30 min idle" for one that stops after 4 hours (or after 5 minutes).
+/// Check (passes): nothing is created before "Create and connect".
+#[gpui_kit::test]
+fn review_067_a_new_codespace_is_remembered_with_its_own_idle_time(cx: &mut TestAppContext) {
+    let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let home = crate::core::remote::testkit::home("rv67-cs", "/usr/bin/false");
+    let d = home.dir.join("gh-bin"); std::fs::create_dir_all(&d).unwrap();
+    let gh = d.join("gh");
+    std::fs::write(&gh, format!(r#"#!/bin/sh
+echo "$@" >> "{calls}"
+case "$1 $2" in
+  "api /user/codespaces?per_page=100") if [ -f "{made}" ]; then echo '{{"codespaces":[{{"name":"shop-y2","display_name":"shop","repository":{{"full_name":"octo/shop"}},"git_status":{{"ref":"main"}},"state":"Available","machine":{{"display_name":"2 cores"}},"idle_timeout_minutes":240}}]}}'; else echo '{{"codespaces":[]}}'; fi ;;
+  "api /repos/octo/shop/codespaces/machines") echo '{{"machines":[{{"name":"basicLinux32gb","display_name":"2 cores, 8 GB RAM, 32 GB storage"}}]}}' ;;
+  "codespace create") touch "{made}"; echo "shop-y2" ;;
+  "codespace ssh") echo "tern-pair:{id}:ABCD-EFGH-JKMN" ;;
+  *) exit 1 ;;
+esac
+"#, calls = d.join("calls").to_string_lossy(), made = d.join("made").to_string_lossy(), id = home.id)).unwrap();
+    { use std::os::unix::fs::PermissionsExt; std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap(); }
+    let _gg = crate::core::codespaces::GH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    *crate::core::codespaces::TEST_GH.lock().unwrap() = Some(gh.to_string_lossy().to_string());
+    let (h, ws) = open(cx, state(json!([{"kind":"user","text":"hi"}]), json!({})));
+    frame(cx, h);
+    click(cx, h, "connect-mac");
+    frame(cx, h);
+    click(cx, h, "rc-cs");
+    wait_for(cx, h, "the codespaces", |cx| cx.read(|cx| ws.read(cx).remote.dlg.as_ref().and_then(|d| d.cs.as_ref()).is_some_and(|c| c.list.is_some())));
+    let repo = cx.read(|cx| ws.read(cx).remote.dlg.as_ref().unwrap().cs.as_ref().unwrap().repo.clone());
+    cx.update_window(h, |_, window, cx| repo.update(cx, |s, cx| s.set_value("octo/shop", window, cx))).unwrap();
+    frame(cx, h);
+    rc_into_view(cx, h, "rc-cs-new");
+    click(cx, h, "rc-cs-new");
+    wait_for(cx, h, "the sizes and the cost", |cx| cx.read(|cx| ws.read(cx).remote.dlg.as_ref().and_then(|d| d.cs.as_ref()).is_some_and(|c| c.machines.as_ref().is_some_and(|m| m.is_ok()))));
+    let asked_first = !std::fs::read_to_string(d.join("calls")).unwrap_or_default().contains("codespace create");
+    frame(cx, h);
+    rc_into_view(cx, h, "rc-cs-create");
+    click(cx, h, "rc-cs-create");
+    wait_for(cx, h, "connected to the new codespace", |cx| cx.read(|cx| { let w = ws.read(cx); w.remote.states.get(&home.id).is_some_and(|s| s.online()) || w.remote.dlg.as_ref().is_some_and(|d| d.err.is_some()) }));
+    let m = cx.read(|cx| ws.read(cx).saved.settings.remote_macs.iter().find(|m| m.id == home.id).cloned());
+    let err = cx.read(|cx| ws.read(cx).remote.dlg.as_ref().and_then(|d| d.err.clone()));
+    *crate::core::codespaces::TEST_GH.lock().unwrap() = None;
+    let calls = std::fs::read_to_string(d.join("calls")).unwrap_or_default();
+    crate::core::remote::drop_link(&home.id); let _ = crate::core::remote::take_ui();
+    assert!(asked_first, "nothing is created before the question");
+    assert!(calls.contains("codespace create -R octo/shop -m basicLinux32gb --default-permissions"), "{calls} {err:?}");
+    let m = m.unwrap_or_else(|| panic!("remembered ({err:?})"));
+    assert_eq!((m.codespace.as_str(), m.idle_min), ("shop-y2", 240), "GitHub stops this one after 4 hours; the globe's menu says {} min", m.idle_min);
+}
+
+/// B9. The Connect dialog is at most 600 points high and does not scroll. With "Work in a GitHub codespace…" open its
+/// own buttons (Cancel, Connect) and "Install it over SSH…" are below its edge: half cut with no codespace, gone
+/// with one or more. TERN_RV067_N (codespaces, default 8) and TERN_RV067_H (window height, default 720) try others.
+#[gpui_kit::test]
+fn review_067_the_connect_dialog_keeps_its_buttons_in_reach(cx: &mut TestAppContext) {
+    let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let home = crate::core::remote::testkit::home("rv67-fit", "/usr/bin/false");
+    let d = home.dir.join("gh-bin"); std::fs::create_dir_all(&d).unwrap();
+    let gh = d.join("gh");
+    let n: usize = std::env::var("TERN_RV067_N").ok().and_then(|x| x.parse().ok()).unwrap_or(8);
+    let win_h: f32 = std::env::var("TERN_RV067_H").ok().and_then(|x| x.parse().ok()).unwrap_or(720.);
+    let list: Vec<serde_json::Value> = (0..n).map(|i| json!({"name": format!("shop-x{i}"), "display_name": format!("shop {i}"), "repository": {"full_name": "octo/shop"}, "git_status": {"ref": "main"}, "state": "Shutdown", "machine": {"display_name": "2 cores"}, "idle_timeout_minutes": 30})).collect();
+    std::fs::write(&gh, format!("#!/bin/sh\ncat <<'JSON'\n{}\nJSON\n", json!({ "codespaces": list }))).unwrap();
+    { use std::os::unix::fs::PermissionsExt; std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap(); }
+    let _gg = crate::core::codespaces::GH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    *crate::core::codespaces::TEST_GH.lock().unwrap() = Some(gh.to_string_lossy().to_string());
+    // a laptop-sized window
+    let (h, ws) = open_sized(cx, state(json!([{"kind":"user","text":"hi"}]), json!({})), 1280., win_h);
+    frame(cx, h);
+    click(cx, h, "connect-mac");
+    frame(cx, h);
+    click(cx, h, "rc-cs");
+    wait_for(cx, h, "the codespaces", |cx| cx.read(|cx| ws.read(cx).remote.dlg.as_ref().and_then(|d| d.cs.as_ref()).is_some_and(|c| c.list.as_ref().is_some_and(|l| l.as_ref().is_ok_and(|v| v.len() == n)))));
+    frame(cx, h);
+    *crate::core::codespaces::TEST_GH.lock().unwrap() = None;
+    let get = |k: &str| crate::ui::kit::PROBES.with(|p| p.borrow().get(k).copied());
+    let (first, last, new, ssh, cancel, go) = (get("rc-cs-go-0"), get(&format!("rc-cs-go-{}", n.saturating_sub(1))), get("rc-cs-new"), get("rc-ssh"), get("rc-cancel"), get("rc-go"));
+    let _ = crate::core::remote::take_ui();
+    let bottom = |b: Option<gpui_kit::Bounds<gpui_kit::Pixels>>| b.map(|b| b.origin.y + b.size.height);
+    eprintln!("rc-cs-go-0 {first:?}\nrc-cs-go-7 {last:?}\nrc-cs-new {new:?}\nrc-ssh {ssh:?}\nrc-cancel {cancel:?}\nrc-go {go:?}");
+    // the dialog starts at min(90, a tenth of the window) and is at most 600 high (ui/overlays.rs overlay_view, ov_max)
+    // the dialog as drawn: wholly inside the window
+    let dlg = get("rc-dlg").expect("the dialog is drawn");
+    let (top, edge) = (f32::from(dlg.origin.y), f32::from(dlg.origin.y + dlg.size.height));
+    assert!(edge <= win_h, "the dialog ends at {edge}, below the {win_h}-point window");
+    // Cancel and Connect: in reach as it is drawn
+    for (name, b) in [("Cancel", cancel), ("Connect", go)] {
+        let y = bottom(b).unwrap_or_else(|| panic!("{name} is not drawn at all"));
+        assert!(y <= px(edge + 1.), "{name} ends at y {y:?} with {n} codespaces in a {win_h}-point window: the dialog ends at {edge}");
+    }
+    // the rest: in reach once the dialog's body is scrolled to it
+    let _ = (new, ssh);
+    rv067_reach(cx, h, top, edge, &[("the last codespace's Connect", format!("rc-cs-go-{}", n.saturating_sub(1))), ("Next… (new codespace)", "rc-cs-new".into()), ("Install it over SSH…", "rc-ssh".into())]);
+    // and a row keeps its height (rows squeezed into each other are no better)
+    assert!(n == 0 || first.zip(last).is_some_and(|(a, b)| a.size.height >= px(27.) && b.size.height >= px(27.)), "the rows are squeezed: {first:?} {last:?}");
+}
+
+/// B9, the SSH part alone: while an install runs (eight lines of its output) on a server that asked for a password.
+#[gpui_kit::test]
+fn review_067_the_connect_dialog_keeps_its_buttons_in_reach_during_an_install(cx: &mut TestAppContext) {
+    let win_h: f32 = std::env::var("TERN_RV067_H").ok().and_then(|x| x.parse().ok()).unwrap_or(720.);
+    let (h, ws) = open_sized(cx, state(json!([{"kind":"user","text":"hi"}]), json!({})), 1280., win_h);
+    frame(cx, h);
+    click(cx, h, "connect-mac");
+    frame(cx, h);
+    click(cx, h, "rc-ssh");
+    // TERN_RV067_PLAIN=1: the SSH part as it opens (no password box, no output yet)
+    if std::env::var("TERN_RV067_PLAIN").is_err() { cx.update_window(h, |_, _, cx| ws.update(cx, |w, cx| { if let Some(d) = w.remote.dlg.as_mut() { d.ssh_need_pw = true; d.ssh_lines = (0..std::env::var("TERN_RV067_LINES").ok().and_then(|x| x.parse().ok()).unwrap_or(8)).map(|i| format!("line {i} of the install")).collect(); d.err = Some("Wrong password, or this server does not take passwords: try again, or set up an SSH key".into()); } cx.notify(); })).unwrap(); }
+    frame(cx, h);
+    let get = |k: &str| crate::ui::kit::PROBES.with(|p| p.borrow().get(k).copied());
+    let (install, cancel, go) = (get("rc-ssh-go"), get("rc-cancel"), get("rc-go"));
+    eprintln!("rc-ssh-go {install:?}\nrc-cancel {cancel:?}\nrc-go {go:?}");
+    // the dialog as drawn: wholly inside the window
+    let dlg = get("rc-dlg").expect("the dialog is drawn");
+    let (top, edge) = (f32::from(dlg.origin.y), f32::from(dlg.origin.y + dlg.size.height));
+    assert!(edge <= win_h, "the dialog ends at {edge}, below the {win_h}-point window");
+    for (name, b) in [("Cancel", cancel), ("Connect", go)] {
+        let y = b.map(|b| b.origin.y + b.size.height).unwrap_or_else(|| panic!("{name} is not drawn at all"));
+        assert!(y <= px(edge + 1.), "{name} ends at y {y:?} in a {win_h}-point window: the dialog ends at {edge}");
+    }
+    let _ = install;
+    rv067_reach(cx, h, top, edge, &[("Install and connect", "rc-ssh-go".into())]);
+}
+/// Scroll the Connect dialog's body until this button is in view (above its footer), as a person would.
+fn rc_into_view(cx: &mut TestAppContext, h: AnyWindowHandle, name: &str) {
+    for _ in 0..60 {
+        crate::ui::kit::PROBES.with(|p| p.borrow_mut().clear()); frame(cx, h);
+        let get = |k: &str| crate::ui::kit::PROBES.with(|p| p.borrow().get(k).copied());
+        let (Some(b), Some(dlg), Some(foot)) = (get(name), get("rc-dlg"), get("rc-foot")) else { return };
+        if b.origin.y >= dlg.origin.y + px(52.) && b.origin.y + b.size.height <= foot.origin.y { return }
+        wheel(cx, h, point(dlg.origin.x + px(40.), dlg.origin.y + px(120.)), if b.origin.y + b.size.height > foot.origin.y { -60. } else { 60. });
+    }
+}
+/// Each of these is wholly inside the dialog (between `top` and `edge`) at some point while its body is scrolled down.
+fn rv067_reach(cx: &mut TestAppContext, h: AnyWindowHandle, top: f32, edge: f32, want: &[(&str, String)]) {
+    let mut seen: std::collections::HashSet<String> = Default::default();
+    let inside = |b: gpui_kit::Bounds<gpui_kit::Pixels>| b.origin.y >= px(top) && b.origin.y + b.size.height <= px(edge + 1.);
+    for _ in 0..60 {
+        crate::ui::kit::PROBES.with(|p| p.borrow_mut().clear()); frame(cx, h);
+        for (_, k) in want { if crate::ui::kit::PROBES.with(|p| p.borrow().get(k).copied()).is_some_and(inside) { seen.insert(k.clone()); } }
+        if want.iter().all(|(_, k)| seen.contains(k)) { return }
+        wheel(cx, h, point(px(640.), px(top + 120.)), -80.);
+    }
+    for (name, k) in want { assert!(seen.contains(k), "{name} ({k}) never came into reach, also with the dialog scrolled"); }
 }

@@ -152,13 +152,25 @@ fn arg_after(args: &[String], flag: &str) -> String { args.iter().position(|a| a
 fn reg_touch(inner: &Inner, sid: &str, f: impl FnOnce(&mut RegEntry)) {
     reg_edit(inner, |v| { if let Some(e) = v.iter_mut().find(|e| e.sid == sid) { f(e); } });
 }
-/// The sessions of a folder (and its subfolders: worktrees), newest first, with what each is doing now.
+/// Whether a worktree's work is in its base now (git says: its branch is merged and nothing is left uncommitted);
+/// None when git cannot tell (the folder is gone).
+fn wt_merged(root: &str, w: &crate::core::store::Worktree) -> Option<bool> {
+    let git = |dir: &str, a: &[&str]| std::process::Command::new("git").arg("-C").arg(dir).args(a).stdin(std::process::Stdio::null()).output().ok();
+    if !std::path::Path::new(&w.path).is_dir() { return None }
+    let clean = git(&w.path, &["status", "--porcelain"]).filter(|o| o.status.success()).map(|o| o.stdout.is_empty())?;
+    let ahead = git(root, &["rev-list", "--count", &format!("{}..{}", w.base, w.branch)]).filter(|o| o.status.success()).and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse::<u64>().ok())?;
+    Some(clean && ahead == 0 && w.merged)
+}
+/// The sessions of a project (in its folder, its subfolders, or its worktrees), newest first, with what each is doing
+/// now.
 fn sessions_of(inner: &Inner, root: &str) -> serde_json::Value {
     let root = root.trim_end_matches('/');
     let under = |c: &str| !root.is_empty() && (c == root || c.starts_with(&format!("{root}/")));
-    let reg = reg_load(&inner.dir);
+    let mut reg: Vec<RegEntry> = reg_load(&inner.dir).into_iter().filter(|e| under(&e.cwd) || (!e.project.is_empty() && e.project.trim_end_matches('/') == root)).collect();
+    // a worktree's "merged" as git has it now (work after a merge makes it unmerged again, for every device)
+    for e in reg.iter_mut() { let p = if e.project.is_empty() { root.to_string() } else { e.project.clone() }; if let Some(w) = e.wt.as_mut() { if let Some(m) = wt_merged(&p, w) { w.merged = m; } } }
     let m = inner.sess.lock().unwrap();
-    serde_json::Value::Array(reg.into_iter().filter(|e| under(&e.cwd)).map(|e| {
+    serde_json::Value::Array(reg.into_iter().map(|e| {
         let s = m.get(&e.sid).filter(|s| !s.done);
         let mut j = serde_json::to_value(&e).unwrap_or_default();
         if let Some(s) = s { j["rev"] = s.rev.max(e.rev).into(); }
@@ -504,11 +516,31 @@ async fn handle(inner: &Arc<Inner>, guest: &str, no: u64, tx: &mpsc::UnboundedSe
         Op::Call { f, args } if f == "wt" => {
             let a = args.clone();
             let s = move |k: &str| a[k].as_str().unwrap_or("").to_string();
-            let (root, path) = (s("root"), s("path"));
-            let i3 = inner.clone();
-            if root.is_empty() || root.contains("/../") || (!path.is_empty() && (path.contains("/../") || !path.starts_with('/'))) { return Err("Not a project folder".into()) }
+            let (root, path, branch) = (s("root"), s("path"), s("branch"));
+            let (i3, g3) = (inner.clone(), guest.to_string());
+            // only a project folder, only a worktree Tern made, only its own branch (a wrong path from any device never
+            // removes or commits a folder that is not one)
+            let bad = |p: &str| p.is_empty() || !p.starts_with('/') || p.split('/').any(|c| c == "..");
+            if bad(&root) || !std::path::Path::new(&root).join(".git").exists() && !std::path::Path::new(&root).is_dir() { return Err("Not a project folder".into()) }
+            if s("op") != "create" {
+                let wd = crate::core::files::agents::wt_dir();
+                if bad(&path) || !std::path::Path::new(&path).starts_with(&wd) || path.trim_end_matches('/') == wd.to_string_lossy().trim_end_matches('/') { return Err("Not a worktree Tern made".into()) }
+                if !branch.starts_with("tern/") || branch.contains("..") || branch.contains(':') || branch.chars().any(|c| c.is_whitespace()) { return Err("Not a branch Tern made".into()) }
+            }
             blocking(move || Ok(match s("op").as_str() {
-                "create" => json!(super::wt::local_create(&root, &s("name"))?),
+                "create" => {
+                    let w = super::wt::local_create(&root, &s("name"))?;
+                    // the session it is for (a window's ⎇): the machine keeps its worktree, so every device has it
+                    let sid = s("sid");
+                    if !sid.is_empty() && !sid.contains('/') && !sid.contains('~') {
+                        let w2 = w.clone();
+                        reg_edit(&i3, |v| match v.iter_mut().find(|e| e.sid == sid) {
+                            Some(e) => { e.cwd = w2.path.clone(); e.project = root.clone(); e.wt = Some(w2); }
+                            None => v.push(RegEntry { sid: sid.clone(), cwd: w2.path.clone(), project: root.clone(), title: s("name"), by_id: g3.clone(), last: now_ms(), wt: Some(w2), ..Default::default() }),
+                        });
+                    }
+                    json!(w)
+                }
                 "merge" => { let r = crate::core::files::agents::wt_merge(root, path.clone(), s("branch"), s("message"))?;
                     // every device sees it merged
                     reg_edit(&i3, |v| for e in v.iter_mut() { if let Some(w) = e.wt.as_mut().filter(|w| w.path == path) { w.merged = true; } });
@@ -522,7 +554,7 @@ async fn handle(inner: &Arc<Inner>, guest: &str, no: u64, tx: &mpsc::UnboundedSe
         // only what is missing; never a login. On a shared server only its owners change its Claude.
         Op::Call { f, args } if f == "claude_setup_put" => {
             if !is_owner(inner, guest) { return Err("Only the server's owner can change its Claude setup".into()) }
-            let files: Vec<(String, String)> = serde_json::from_value(args["files"].clone()).map_err(|_| "No files".to_string())?;
+            let files: Vec<crate::core::serversetup::SetupFile> = serde_json::from_value(args["files"].clone()).map_err(|_| "No files (update Tern on this Mac)".to_string())?;
             let home = crate::core::serversetup::home().ok_or("No home folder here")?;
             let (added, kept) = blocking(move || crate::core::serversetup::apply_setup(&home, &files)).await?;
             json!({ "added": added, "kept": kept })
