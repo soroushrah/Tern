@@ -280,7 +280,7 @@ impl Workspace {
                 self.auto_answer(&id, &rid, go, cx);
                 Ok(if go { "It goes on".into() } else { "Stopped".into() })
             }
-            "pause_all" | "resume_all" => { self.saved.automations_paused = op == "pause_all"; self.persist(); cx.notify(); Ok(if op == "pause_all" { "Every automation is paused".into() } else { "Automations run again".into() }) }
+            "pause_all" | "resume_all" => { self.auto_pause_all(op == "pause_all", cx); Ok(if op == "pause_all" { "Every automation is paused".into() } else { "Automations run again".into() }) }
             "check" => {
                 let id = find(self, a["id"].as_str().unwrap_or("")).ok_or("No such automation")?;
                 self.auto_check_now(&id, cx);

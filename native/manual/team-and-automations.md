@@ -183,16 +183,32 @@ steps) in their own words. Text read from apps is passed to Claude as data, mark
 - They run on that machine, with or without a Tern window open: schedules, watchers (Claude checks an app with the
   connectors of Claude Code there), webhooks, files changing, "when a session finishes", and every step (decide,
   session, send, wait for the report, ask me, act, notify, run a task). Agents shows them and their runs as they are
-  there; Run now, Test, On / Off, Stop, Go on and Delete act there. Ones made in this window before 0.6.6 move there
-  by themselves when the machine is connected (said once).
-- A schedule is kept with the time zone of the Mac that made it, so "every weekday at 09:00" is your 09:00 wherever the
-  server is. On a day the clocks change, a time that does not exist runs at the next valid time and a time that
-  happens twice runs once. A run missed while the server was off runs once when it is back (the latest only).
-- Ask me: the question goes to the Inbox and is announced; Go on from any device continues the run there.
-- Its Claude calls (watchers, Decide, Act) and its sessions use the account of the person who made it (topic server).
-  Cost cap: `max_cost_day` (USD) pauses it for the day when reached and says so.
-- Webhook URL on a server: `http://<the server's address>:47491/hook/<token>` (topic server, Network); with a `secret`
-  in its trigger, GitHub's signature is checked and a delivery sent again runs once.
+  there; Run now, Test, Check now, Run again from a step, On / Off, Stop, Go on, Delete and Pause act there. The
+  machine decides what exists: one deleted there stays deleted on every device. Ones made in this window before 0.6.6
+  move there once when the machine is connected (said once); one the machine does not take stays here with why.
+- Time zone: a schedule keeps the zone of the person who made it (a Mac tells the machine its zone when it connects;
+  one Claude makes there for you uses yours; `tz` sets another, an IANA name such as Europe/Berlin; a name the machine
+  does not know is refused). "Every weekday at 09:00" is your 09:00 wherever the server is. On a day the clocks change,
+  a time that does not exist runs at the next valid time and a time that happens twice runs once. A run missed while
+  the server was off runs once when it is back, the same day. A time that is not one of the day ("09:60") is refused.
+- Ask me: the question goes to the Inbox and is announced; Go on from any device continues the run there (the same
+  answer from two devices goes on once).
+- A run the machine's stop (a restart, an update, a crash) cut off in the middle of a step ends as "Interrupted";
+  Run again from its step goes on. A run waiting at Ask me or for a report goes on waiting. The machine does not
+  restart for an update while an automation's Claude call is going.
+- Whose account: the person who saved it (the machine records it; a device cannot name someone else). An owner's
+  automation goes on with another owner device when the one it was made on is removed. A member's runs on their own
+  Claude API key or the company key: a member's own key is held in memory only, so after a server restart their
+  automations wait until their device connects again (the company key does not wait). Topic server.
+- Cost cap: `max_cost_day` (USD) counts its Claude calls and its sessions' turns; reached, it starts no new runs until
+  the next day (in its zone), says so once, and webhooks get 503. Agents shows the total.
+- A watcher whose Claude cannot reach what it watches (no connector or tool for it there, not signed in) shows
+  "Claude cannot reach what this watches…" instead of "found 0". Over its runs-per-check limit the rest run at the
+  next check.
+- Webhook URL: `http://<the machine's address>:47491/hook/<token>` (topic server, Network). Only a POST runs it (405
+  otherwise); off, paused or over the cap: 503. With a `secret` in its trigger GitHub's signature is checked and a
+  delivery sent again runs once. Without a secret the URL is the only key: on a server open to the internet set one,
+  and put TLS in front (a tunnel or a reverse proxy).
 
 An automation = **When** (its trigger) + **steps** run in order for each item the trigger finds. Each run shows live:
 in Agents → Now (a line of step marks: ✓ done, spinner running, pulsing waiting, ✗ failed, the current step named) and
