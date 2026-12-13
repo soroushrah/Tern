@@ -52,6 +52,7 @@ fn apply_cfg(inner: &Inner, fresh: HostCfg) {
     *inner.cfg.lock().unwrap() = fresh.clone();
     // a device no longer let in: its key is forgotten too
     inner.keys.lock().unwrap().retain(|id, _| fresh.is_trusted(id));
+    inner.key_names.lock().unwrap().retain(|id, _| fresh.is_trusted(id));
     if !fresh.server { return }
     for (_, (_, gid, conn)) in inner.guests.lock().unwrap().iter() { if !fresh.is_trusted(gid) { conn.close(1u32.into(), b"removed"); } }
 }
@@ -232,6 +233,8 @@ pub struct Inner {
     tabs: Mutex<Vec<SrvTab>>,
     /// each device's own Claude API key, as its Tern sent it (in memory only: sent again after a restart)
     keys: Mutex<HashMap<String, String>>,
+    /// (0.7.5) the name each device gave its key ("Work client"): said with the session's account
+    key_names: Mutex<HashMap<String, String>>,
     claude: String,
     name: String,
     me: String,
@@ -250,7 +253,7 @@ impl Host {
     /// Serve on this endpoint (its ALPN list must include ALPN while access is on).
     pub fn start(ep: iroh::Endpoint, dir: PathBuf, claude: String, name: String, ui: impl Fn(HostEv) + Send + Sync + 'static) -> Host {
         let cfg = HostCfg::load_in(&dir);
-        let inner = Arc::new(Inner { dir, cfg: Mutex::new(cfg), ui: Box::new(ui), asks: Default::default(), next: AtomicU64::new(1), sess: Default::default(), tabs: Default::default(), keys: Default::default(), claude, name, me: ep.id().to_string(), guests: Default::default(), peer_caps: Default::default() });
+        let inner = Arc::new(Inner { dir, cfg: Mutex::new(cfg), ui: Box::new(ui), asks: Default::default(), next: AtomicU64::new(1), sess: Default::default(), tabs: Default::default(), keys: Default::default(), key_names: Default::default(), claude, name, me: ep.id().to_string(), guests: Default::default(), peer_caps: Default::default() });
         let h = Host { inner, ep };
         // the team's work a stop cut off (any host: the tasks of the sessions it runs), and runs of automations
         h.reconcile_team();
@@ -541,10 +544,13 @@ async fn handle(inner: &Arc<Inner>, guest: &str, no: u64, tx: &mpsc::UnboundedSe
         Op::Call { f, args } if f == "my_zone" => { set_zone(inner, guest, args["tz"].as_str().unwrap_or("")); json!(true) }
         Op::Call { f, args } if f == "my_key" => {
             let k = args["key"].as_str().unwrap_or("").trim().to_string();
-            if k.is_empty() { inner.keys.lock().unwrap().remove(guest); } else { inner.keys.lock().unwrap().insert(guest.to_string(), k); }
+            let label: String = args["label"].as_str().unwrap_or("").trim().chars().filter(|c| !c.is_control()).take(40).collect();
+            if k.is_empty() { inner.keys.lock().unwrap().remove(guest); inner.key_names.lock().unwrap().remove(guest); } else { inner.keys.lock().unwrap().insert(guest.to_string(), k); inner.key_names.lock().unwrap().insert(guest.to_string(), label); }
             // tasks that waited for this person's key start now
             let i2 = inner.clone(); std::thread::spawn(move || super::serverteam::reconcile_waiting(&i2));
-            json!(true)
+            // (0.7.5) what the device's Settings need to know: whether this device owns the server (its own login may
+            // be used) and whether a company key is set (what "off" means for a member)
+            json!({ "owner": is_owner(inner, guest), "company": company_key().is_some() })
         }
         // who used how much, this month and before (an estimate from Claude Code: the Console has the real figures)
         Op::Call { f, .. } if f == "usage" => std::fs::read_to_string(inner.dir.join("usage.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(json!({})),
@@ -843,11 +849,14 @@ pub const COMPANY_KEY: &str = "tern-server-company-claude-key";
 pub fn company_key() -> Option<String> { crate::core::db::keychain::get(COMPANY_KEY).filter(|k| !k.trim().is_empty()) }
 fn cred_for(inner: &Inner, device: &str) -> Result<Cred, String> {
     let name = inner.cfg.lock().unwrap().trusted.iter().find(|t| t.id == device).map(|t| t.name.clone()).unwrap_or_default();
-    if let Some(k) = inner.keys.lock().unwrap().get(device).cloned() { return Ok(Cred::Key(k, format!("{name}'s key"))) }
+    if let Some(k) = inner.keys.lock().unwrap().get(device).cloned() {
+        let label = inner.key_names.lock().unwrap().get(device).cloned().unwrap_or_default();
+        return Ok(Cred::Key(k, if label.is_empty() { format!("{name}'s key") } else { format!("{name}'s key ({label})") }))
+    }
     if let Some(k) = company_key() { return Ok(Cred::Key(k, "the company key".into())) }
     let cfg = inner.cfg.lock().unwrap();
     if device.is_empty() || !cfg.server || cfg.is_owner(device) { return Ok(Cred::Login) }
-    Err("This server's Claude login is its owner's (one person's account is not shared). Add your own Claude API key in Tern (Settings → Remote → Your Claude API key for servers), or ask the owner for a company key (tern-server key set).".into())
+    Err("This server's Claude login is its owner's (one person's account is not shared). Choose one of your Claude API keys for this server in Tern (Settings → Remote → Claude account on servers), or ask the owner for a company key (tern-server key set).".into())
 }
 /// Claude's environment for that credential: exactly one, and none of them for the commands Claude runs.
 fn cred_env(cmd: &mut std::process::Command, c: &Cred) {

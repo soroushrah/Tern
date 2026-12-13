@@ -2057,6 +2057,15 @@ done
             assert!(init.contains("[ANN1]") && init.contains("\"scrub\":\"1\""), "{init}");
             let list = a.call(Op::Call { f: "sessions".into(), args: serde_json::json!({ "root": root }) }).await.unwrap();
             assert!(list.as_array().unwrap().iter().any(|e| e["sid"] == "k2" && e["account"] == "Laptop's key"), "the session says whose account: {list}");
+            // (0.7.5) a key with its name: said with the account; the server tells the device it is a member, with no
+            // company key (its Settings then offer no "off" for this server)
+            let said = a.call(Op::Call { f: "my_key".into(), args: serde_json::json!({ "key": "sk-ant-test-WRK1", "label": "Work client" }) }).await.unwrap();
+            assert_eq!((said["owner"].clone(), said["company"].clone()), (serde_json::json!(false), serde_json::json!(false)), "{said}");
+            a.start("k3", vec![], root.clone(), String::new()).await.unwrap();
+            for _ in 0..100 { if ev.lock().unwrap().iter().any(|(s, _)| s == "k3") { break } tokio::time::sleep(Duration::from_millis(30)).await; }
+            let list = a.call(Op::Call { f: "sessions".into(), args: serde_json::json!({ "root": root }) }).await.unwrap();
+            assert!(list.as_array().unwrap().iter().any(|e| e["sid"] == "k3" && e["account"] == "Laptop's key (Work client)"), "the session says which key: {list}");
+            a.stop("k3").await;
             a.stop("k2").await; a.close();
             let _ = (std::fs::remove_dir_all(&p.hdir), std::fs::remove_dir_all(&p.gdir));
         });

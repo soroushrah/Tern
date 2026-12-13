@@ -7021,3 +7021,58 @@ fn a_long_note_stays_inside_the_chat(cx: &mut TestAppContext) {
     let short = probe_at("s:1:note").expect("the short note");
     assert!(note.size.width <= short.size.width + px(1.), "no wider than the chat's column: {:?} (a short note's row: {:?})", note.size, short.size);
 }
+
+/// Claude account on servers (0.7.5): two named keys, the default on, one server off, one with the other key; then the
+/// default off, and a server that follows it. Each server would be sent the key chosen for it.
+#[gpui_kit::test]
+fn each_server_gets_the_claude_key_chosen_for_it(cx: &mut TestAppContext) {
+    let mut st = state(json!([{"kind":"user","text":"hi"}]), json!({}));
+    st["settings"]["remoteMacs"] = json!([
+        {"id": "a".repeat(64), "name": "Home server", "server": true},
+        {"id": "b".repeat(64), "name": "Work server", "server": true},
+        {"id": "c".repeat(64), "name": "Client server", "server": true},
+        {"id": "d".repeat(64), "name": "A Mac", "server": false}]);
+    let (h, ws) = open(cx, st);
+    frame(cx, h);
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.open_overlay("settings", window, cx))).unwrap();
+    frame(cx, h); click(cx, h, "set-tab-remote"); frame(cx, h);
+    // the server rows are far down Settings → Remote: scrolled to before each tap
+    let tap = |cx: &mut TestAppContext, name: &str| {
+        let win = cx.update_window(h, |_, window, _| window.viewport_size()).unwrap();
+        for _ in 0..80 {
+            crate::ui::kit::PROBES.with(|p| p.borrow_mut().clear()); frame(cx, h);
+            let Some(b) = probe_at(name) else { break };
+            // (inside the Settings panel, which ends above the window's bottom)
+            if b.origin.y > px(160.) && b.origin.y + b.size.height < win.height * 0.7 { break }
+            wheel(cx, h, point(b.origin.x.max(px(300.)), win.height / 2.), if b.origin.y + b.size.height >= win.height * 0.7 { -80. } else { 80. });
+        }
+        click(cx, h, name);
+    };
+    let add = |cx: &mut TestAppContext, name: &str, key: &str| {
+        let (kn, ki) = cx.read(|cx| { let r = &ws.read(cx).remote; (r.key_name_input.clone().unwrap(), r.key_input.clone().unwrap()) });
+        cx.update_window(h, |_, window, cx| { kn.update(cx, |s, cx| s.set_value(name.to_string(), window, cx)); ki.update(cx, |s, cx| s.set_value(key.to_string(), window, cx)); }).unwrap();
+        frame(cx, h); tap(cx, "rm-setkey"); frame(cx, h);
+    };
+    add(cx, "Personal UI", "sk-ant-ui-personal");
+    add(cx, "Work client UI", "sk-ant-ui-work");
+    let eff = |cx: &mut TestAppContext| cx.read(|cx| { let s = &ws.read(cx).saved.settings; s.remote_macs.iter().filter(|m| m.server).map(|m| (m.name.clone(), crate::core::claude_keys::effective(s, m).map(|x| x.0))).collect::<Vec<_>>() });
+    // the first key is the default: every server uses it; "A Mac" (not a Tern Server) is never offered a choice
+    assert_eq!(eff(cx), vec![("Home server".into(), Some("Personal UI".into())), ("Work server".into(), Some("Personal UI".into())), ("Client server".into(), Some("Personal UI".into()))]);
+    assert!(!drawn("rm-srv-3-def"), "only Tern Servers are listed");
+    // Work server off; Client server on the other key
+    tap(cx, "rm-srv-1-off"); frame(cx, h);
+    tap(cx, "rm-srv-2-k-1"); frame(cx, h);
+    assert_eq!(eff(cx), vec![("Home server".into(), Some("Personal UI".into())), ("Work server".into(), None), ("Client server".into(), Some("Work client UI".into()))]);
+    // the default off: Home follows it, the others keep their choice; Home turned on alone
+    tap(cx, "rm-kdef-off"); frame(cx, h);
+    assert_eq!(eff(cx), vec![("Home server".into(), None), ("Work server".into(), None), ("Client server".into(), Some("Work client UI".into()))]);
+    tap(cx, "rm-srv-0-k-0"); frame(cx, h);
+    assert_eq!(eff(cx)[0], ("Home server".into(), Some("Personal UI".into())));
+    // a key removed: its server goes back to the default (off)
+    tap(cx, "rm-key-del-1"); frame(cx, h);
+    assert_eq!(eff(cx)[2], ("Client server".into(), None));
+    // kept across a restart
+    let saved = cx.read(|cx| serde_json::to_value(&ws.read(cx).saved.settings).unwrap());
+    assert_eq!(saved["claudeKeys"], json!(["Personal UI"]));
+    cx.update(|cx| ws.update(cx, |w, _| { crate::core::claude_keys::remove(&mut w.saved.settings, "Personal UI"); }));
+}

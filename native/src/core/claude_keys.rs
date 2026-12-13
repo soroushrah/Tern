@@ -1,0 +1,102 @@
+//! This person's Claude API keys for servers (0.7.5): named keys kept in the Keychain, the one servers use by default
+//! (or off: each server's own account), and a choice per server (as the default, off, or one of the keys). A server is
+//! sent only the key chosen for it, with its name (the session list says "Mac's key (Work client)").
+
+use super::store::{RemoteMac, Settings};
+
+/// The Keychain item of one key (before 0.7.5 there was one: `OLD`).
+pub fn item(name: &str) -> String { format!("tern-claude-key:{name}") }
+pub const OLD: &str = "tern-my-claude-api-key";
+/// The name the key of before 0.7.5 gets.
+pub const OLD_NAME: &str = "My key";
+
+pub fn get(name: &str) -> Option<String> { super::db::keychain::get(&item(name)).filter(|k| !k.trim().is_empty()) }
+/// Add (or replace) a key; the first one becomes the default.
+pub fn add(s: &mut Settings, name: &str, key: &str) -> Result<(), String> {
+    let name = name.trim();
+    if name.is_empty() { return Err("Give the key a name (for example Personal, or the client's name)".into()) }
+    if name.chars().count() > 40 { return Err("A shorter name, please (40 letters at most)".into()) }
+    if name == "off" { return Err("Choose another name".into()) }
+    let key = key.trim();
+    if !key.starts_with("sk-") { return Err("That does not look like a Claude API key (they start with sk-)".into()) }
+    super::db::keychain::set(&item(name), key)?;
+    if !s.claude_keys.iter().any(|n| n == name) { s.claude_keys.push(name.to_string()); }
+    if s.claude_keys.len() == 1 && s.claude_default.is_empty() { s.claude_default = name.to_string(); }
+    Ok(())
+}
+/// Remove a key: servers that used it go back to the default; a default that used it goes off.
+pub fn remove(s: &mut Settings, name: &str) {
+    let _ = super::db::keychain::set(&item(name), "");
+    s.claude_keys.retain(|n| n != name);
+    if s.claude_default == name { s.claude_default.clear(); }
+    for m in s.remote_macs.iter_mut() { if m.claude == name { m.claude.clear(); } }
+}
+/// The key of before 0.7.5 (one, used on every server) becomes "My key", the default: nothing changes for anyone.
+pub fn move_old(s: &mut Settings) -> bool {
+    if s.claude_keys_moved { return false }
+    s.claude_keys_moved = true;
+    if let Some(k) = super::db::keychain::get(OLD).filter(|k| !k.trim().is_empty()) {
+        if super::db::keychain::set(&item(OLD_NAME), &k).is_ok() {
+            if !s.claude_keys.iter().any(|n| n == OLD_NAME) { s.claude_keys.push(OLD_NAME.into()); }
+            if s.claude_default.is_empty() { s.claude_default = OLD_NAME.into(); }
+            let _ = super::db::keychain::set(OLD, "");
+        }
+    }
+    true
+}
+/// What a server's choice is, in words ("As the default (Personal)", "Off", "Work client").
+pub fn choice(m: &RemoteMac) -> &'static str { match m.claude.as_str() { "" => "default", "off" => "off", _ => "key" } }
+/// The key sessions on this server use: (its name, the key), or None for the server's own account. A key that is gone
+/// counts as the default.
+pub fn effective(s: &Settings, m: &RemoteMac) -> Option<(String, String)> {
+    let name = match m.claude.as_str() {
+        "off" => return None,
+        "" => s.claude_default.clone(),
+        n if s.claude_keys.iter().any(|k| k == n) => n.to_string(),
+        _ => s.claude_default.clone(),
+    };
+    if name.is_empty() { return None }
+    get(&name).map(|k| (name, k))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn mac(id: &str, claude: &str) -> RemoteMac { RemoteMac { id: id.into(), server: true, claude: claude.into(), ..Default::default() } }
+    /// Every combination the person asked for: the default on or off; each server as the default, off, or its own key.
+    #[test]
+    fn each_server_follows_the_default_or_its_own_choice() {
+        let mut s = Settings::default();
+        add(&mut s, "Personal T", "sk-ant-personal").unwrap();
+        add(&mut s, "Work client T", "sk-ant-work").unwrap();
+        assert_eq!(s.claude_default, "Personal T", "the first key is the default");
+        let (a, b, c) = (mac("a", ""), mac("b", "off"), mac("c", "Work client T"));
+        let k = |m: &RemoteMac, s: &Settings| effective(s, m).map(|x| x.0);
+        assert_eq!((k(&a, &s), k(&b, &s), k(&c, &s)), (Some("Personal T".into()), None, Some("Work client T".into())));
+        // the default off: A follows it; B stays off; C keeps its key; one turned on alone
+        s.claude_default.clear();
+        let d = mac("d", "Personal T");
+        assert_eq!((k(&a, &s), k(&b, &s), k(&c, &s), k(&d, &s)), (None, None, Some("Work client T".into()), Some("Personal T".into())));
+        // a key removed: its servers go back to the default
+        s.claude_default = "Personal T".into();
+        s.remote_macs = vec![c.clone()];
+        remove(&mut s, "Work client T");
+        assert_eq!(s.remote_macs[0].claude, "");
+        assert_eq!(k(&s.remote_macs[0].clone(), &s), Some("Personal T".into()));
+        remove(&mut s, "Personal T");
+        assert!(s.claude_default.is_empty() && k(&a, &s).is_none());
+        assert!(add(&mut s, "", "sk-x").is_err() && add(&mut s, "x", "nope").is_err() && add(&mut s, "off", "sk-x").is_err());
+    }
+    /// The one key of before 0.7.5 becomes "My key", the default: every server goes on using it, as before.
+    #[test]
+    fn the_key_of_before_becomes_my_key_and_the_default() {
+        let mut s = Settings::default();
+        super::super::db::keychain::set(OLD, "sk-ant-old").unwrap();
+        assert!(move_old(&mut s));
+        assert!(!move_old(&mut s), "once");
+        assert_eq!((s.claude_keys.clone(), s.claude_default.clone()), (vec![OLD_NAME.to_string()], OLD_NAME.to_string()));
+        assert_eq!(effective(&s, &mac("a", "")).map(|x| x.1), Some("sk-ant-old".into()));
+        assert!(super::super::db::keychain::get(OLD).is_none_or(|k| k.is_empty()));
+        remove(&mut s, OLD_NAME);
+    }
+}
