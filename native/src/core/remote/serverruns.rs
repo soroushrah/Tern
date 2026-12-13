@@ -1,0 +1,280 @@
+//! Runs (0.8.1, Agents v2 phase 2): work that goes through one fixed path on the machine that does it, with no device
+//! needed. A run is a card (a task typed in New task, later one from a connector or a schedule) and one Claude session
+//! in its own worktree:
+//!   Take → Plan → Work → Check → Review → Result
+//! Take: queued until the limits have room (3 at once on this machine, 2 per person, by default). Plan and Work: the
+//! session writes a short plan first, then does it, on its own branch (the team's task: its report and the files it
+//! changed become a To review item). Check: the project's own checks, with the team's fix rounds. Review: a second,
+//! fresh Claude (read-only, another model) looks at the card, the report and the diff and answers READY or NEEDS
+//! CHANGES; needing changes goes back to the worker once. Result: the reviewer's verdict joins the item's proof, and the
+//! run is To review. A person decides at the end: nothing merges by itself.
+//! Each run is one small file, `agents/runs/<YYYY-MM>/<id>.json`, under the server's folder; the limits are in
+//! `agents/limits.json`. The engine moves runs on a 3-second beat (and when asked), so a restart just goes on.
+
+use super::host::{self, Inner};
+use super::serverteam as team;
+use serde::{Deserialize, Serialize};
+use std::sync::Arc;
+
+pub const STAGES: [&str; 6] = ["take", "plan", "work", "check", "review", "result"];
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct RunRec {
+    pub id: String,
+    /// the project (its root on this machine)
+    pub root: String,
+    pub title: String,
+    /// what to do (the person's words, or the card's own text: data, fenced when it is a card)
+    pub text: String,
+    /// the device that asked (its Claude account is used)
+    #[serde(default)] pub by: String,
+    /// one of STAGES; status: queued, working, needs (a person), review (To review), done, failed, stopped
+    pub stage: String,
+    pub status: String,
+    #[serde(default)] pub created: u64,
+    #[serde(default)] pub started: u64,
+    #[serde(default)] pub ended: u64,
+    /// the run's session, its reviewer, its team task and its To review item
+    #[serde(default)] pub sid: String,
+    #[serde(default)] pub reviewer: String,
+    #[serde(default)] pub task: String,
+    #[serde(default)] pub item: String,
+    #[serde(default = "yes")] pub worktree: bool,
+    #[serde(default)] pub model: String,
+    /// the reviewer's verdict (READY / NEEDS CHANGES and what), and how many times the work went back
+    #[serde(default)] pub verdict: String,
+    #[serde(default)] pub sendbacks: u32,
+    #[serde(default)] pub cost: f64,
+    /// in words: what it is doing, why it stopped
+    #[serde(default)] pub note: String,
+}
+fn yes() -> bool { true }
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct Limits {
+    /// runs working at once on this machine (a warning above 5; at most 8)
+    #[serde(default = "three")] pub at_once: u32,
+    /// runs working at once per person
+    #[serde(default = "two")] pub per_person: u32,
+    /// minutes a run may work before it is stopped
+    #[serde(default = "sixty")] pub minutes: u32,
+    /// the fresh reviewer on or off, and its model
+    #[serde(default = "yes")] pub reviewer: bool,
+    #[serde(default = "sonnet")] pub reviewer_model: String,
+}
+fn three() -> u32 { 3 } fn two() -> u32 { 2 } fn sixty() -> u32 { 60 } fn sonnet() -> String { "sonnet".into() }
+impl Default for Limits { fn default() -> Self { Limits { at_once: 3, per_person: 2, minutes: 60, reviewer: true, reviewer_model: "sonnet".into() } } }
+
+fn dir(inner: &Inner) -> std::path::PathBuf { host::dir_of(inner).join("agents") }
+fn month(ms: u64) -> String { jiff::Timestamp::from_millisecond(ms as i64).map(|t| t.strftime("%Y-%m").to_string()).unwrap_or_else(|_| "0000-00".into()) }
+fn path(inner: &Inner, r: &RunRec) -> std::path::PathBuf { dir(inner).join("runs").join(month(r.created)).join(format!("{}.json", r.id)) }
+static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+pub fn save(inner: &Inner, r: &RunRec) {
+    let p = path(inner, r);
+    if let Some(d) = p.parent() { let _ = std::fs::create_dir_all(d); }
+    let tmp = p.with_extension("tmp");
+    if std::fs::write(&tmp, serde_json::to_vec_pretty(r).unwrap_or_default()).is_ok() { let _ = std::fs::rename(tmp, p); }
+}
+/// Every run kept here (newest first; this month and the one before).
+pub fn all(inner: &Inner) -> Vec<RunRec> {
+    let mut v: Vec<RunRec> = vec![];
+    let Ok(months) = std::fs::read_dir(dir(inner).join("runs")) else { return v };
+    let mut ms: Vec<std::path::PathBuf> = months.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
+    ms.sort(); ms.reverse();
+    for m in ms.into_iter().take(2) { for f in std::fs::read_dir(m).into_iter().flatten().flatten() { if f.path().extension().is_some_and(|e| e == "json") { if let Some(r) = std::fs::read(f.path()).ok().and_then(|b| serde_json::from_slice::<RunRec>(&b).ok()) { v.push(r); } } } }
+    v.sort_by(|a, b| b.created.cmp(&a.created));
+    v
+}
+pub fn get(inner: &Inner, id: &str) -> Option<RunRec> { all(inner).into_iter().find(|r| r.id == id) }
+fn edit(inner: &Inner, id: &str, f: impl FnOnce(&mut RunRec)) -> Option<RunRec> {
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut r = get(inner, id)?; f(&mut r); save(inner, &r); Some(r)
+}
+pub fn limits(inner: &Inner) -> Limits { std::fs::read(dir(inner).join("limits.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default() }
+pub fn set_limits(inner: &Inner, mut l: Limits) -> Limits {
+    l.at_once = l.at_once.clamp(1, 8); l.per_person = l.per_person.clamp(1, 8); l.minutes = l.minutes.clamp(5, 24 * 60);
+    let _ = std::fs::create_dir_all(dir(inner));
+    let _ = std::fs::write(dir(inner).join("limits.json"), serde_json::to_vec_pretty(&l).unwrap_or_default());
+    l
+}
+
+/// A new run (Take): queued until there is room, then the engine starts it.
+pub fn task(inner: &Arc<Inner>, root: &str, title: &str, text: &str, by: &str, worktree: bool, model: &str) -> Result<RunRec, String> {
+    if text.trim().is_empty() { return Err("Say what Claude should do".into()) }
+    if !std::path::Path::new(root).is_dir() { return Err(format!("No project folder {root} on this machine")) }
+    let title: String = if title.trim().is_empty() { text.split_whitespace().take(6).collect::<Vec<_>>().join(" ") } else { title.trim().to_string() }.chars().take(60).collect();
+    let r = RunRec { id: format!("r2-{}", crate::core::store::uid()), root: root.into(), title, text: text.into(), by: by.into(), stage: "take".into(), status: "queued".into(), created: team_now(), worktree, model: model.into(), note: "Waiting its turn".into(), ..Default::default() };
+    { let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner()); save(inner, &r); }
+    let i = inner.clone(); std::thread::spawn(move || step(&i));
+    Ok(r)
+}
+fn team_now() -> u64 { crate::core::team::now() }
+/// What a run's session is told: plan first, then the work, on its own branch; the checks and a reviewer follow.
+pub fn brief(r: &RunRec) -> String {
+    format!("{}\n\nWork in this order:\n1. Plan: read what is asked and the code it touches. Write a short plan first: what you will change, how you will know it works, what you will not touch.\n2. Work: do the plan. Keep to what is asked. Run the tests or a build that shows it works.\n3. End with a short report: what you changed and how you checked it.\nTern then runs the project's own checks and a second Claude reviews your changes; a person decides at the end (nothing is merged by itself).", r.text.trim())
+}
+/// The reviewer's brief: the request, the worker's report, the diff; a fixed answer.
+pub fn review_brief(r: &RunRec, report: &str, diff: &str) -> String {
+    format!("You review another Claude's finished work. Read only: change nothing.\n\nWhat was asked:\n{}\n\nIts report:\n{}\n\nThe changes (git diff):\n```diff\n{}\n```\n\nCheck that it does what was asked, that nothing is broken or left half done, and that tests were not weakened. Skip style. Answer on the first line with exactly READY or NEEDS CHANGES, then at most 8 short lines: each problem with its file and line.",
+        r.text.trim().chars().take(4000).collect::<String>(), report.trim().chars().take(4000).collect::<String>(), diff.chars().take(40_000).collect::<String>())
+}
+/// READY or NEEDS CHANGES (with what) from the reviewer's answer; None when it said neither.
+pub fn verdict(answer: &str) -> Option<(bool, String)> {
+    let a = answer.trim();
+    let first = a.lines().next().unwrap_or("").trim().trim_matches(['*', '#', ' ', '`']).to_uppercase();
+    if first.starts_with("READY") { return Some((true, a.to_string())) }
+    if first.starts_with("NEEDS CHANGES") || first.starts_with("NEEDS CHANGE") { return Some((false, a.to_string())) }
+    None
+}
+fn sess_cost(inner: &Inner, sid: &str) -> f64 { host::sess_cost(inner, sid) }
+fn cwd_of(inner: &Inner, sid: &str) -> Option<String> { host::reg_load(host::dir_of(inner)).into_iter().find(|e| e.sid == sid).map(|e| e.cwd) }
+/// The run's changes in its folder: what its branch changed (and what is not committed yet).
+fn diff_of(dir: &str) -> String {
+    let git = |a: &[&str]| std::process::Command::new("git").args(a).current_dir(dir).output().ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).to_string()).unwrap_or_default();
+    let base = git(&["merge-base", "HEAD", "@{upstream}"]).trim().to_string();
+    let committed = if base.is_empty() { String::new() } else { git(&["diff", &format!("{base}..HEAD")]) };
+    format!("{committed}{}", git(&["diff", "HEAD"]))
+}
+
+/// Move every run one step on (the 3-second beat; also right after a change).
+pub fn step(inner: &Arc<Inner>) {
+    let l = limits(inner);
+    let runs = all(inner);
+    let now = team_now();
+    let busy = |r: &RunRec| r.status == "working" || r.status == "needs";
+    let mut working = runs.iter().filter(|r| busy(r) && host::sess_state(inner, &r.sid).2 == false).count();
+    for r in runs.iter().rev() {
+        match (r.status.as_str(), r.stage.as_str()) {
+            // Take: room on this machine and for this person (a run that waits for a person gives its place back)
+            ("queued", _) => {
+                let mine = runs.iter().filter(|x| busy(x) && x.by == r.by).count();
+                if working >= l.at_once as usize || mine >= l.per_person as usize { continue }
+                working += 1;
+                let model = if r.model.is_empty() { String::new() } else { r.model.clone() };
+                match team::new_session(inner, &r.root, &r.title, &model, "", "acceptEdits", "run", &r.by, None, r.worktree) {
+                    Ok(sid) => match team::send_dev(inner, &r.root, "", &sid, &r.title, &brief(r), &r.by, Some(r.id.clone())) {
+                        Ok(t) => { edit(inner, &r.id, |x| { x.sid = sid.clone(); x.task = t.id.clone(); x.status = "working".into(); x.stage = "plan".into(); x.started = now; x.note = "Planning, then working".into(); }); }
+                        Err(e) => { edit(inner, &r.id, |x| { x.status = "failed".into(); x.ended = now; x.note = e.clone(); }); }
+                    },
+                    Err(e) => { edit(inner, &r.id, |x| { x.status = "failed".into(); x.ended = now; x.note = e.clone(); }); }
+                }
+            }
+            // Plan and Work: the session's turn; waiting for a person shows as Needs you
+            ("working" | "needs", "plan" | "work") => {
+                let (_, sbusy, waiting) = host::sess_state(inner, &r.sid);
+                let st = team::load(inner, &r.root);
+                let t = st.tasks.iter().find(|t| t.id == r.task);
+                let status = if waiting { "needs" } else { "working" };
+                if r.minutes_over(&l, now) { stop_run(inner, &r.id, &format!("Stopped after {} minutes (the time limit)", l.minutes)); continue }
+                match t.map(|t| t.status.as_str()) {
+                    Some("done") | Some("failed") => {
+                        let item = st.inbox.iter().find(|i| i.task.as_deref() == Some(r.task.as_str())).map(|i| i.id.clone()).unwrap_or_default();
+                        let failed = t.is_some_and(|t| t.status == "failed");
+                        edit(inner, &r.id, |x| { x.status = "working".into(); x.stage = "check".into(); x.item = item; x.cost = sess_cost(inner, &x.sid); x.note = if failed { "It stopped with an error".into() } else { "Tern is checking its work".into() }; });
+                    }
+                    Some("stopped") => { edit(inner, &r.id, |x| { x.status = "stopped".into(); x.ended = now; x.note = "Stopped".into(); }); }
+                    _ => { if r.status != status || (sbusy && r.stage == "plan") { edit(inner, &r.id, |x| { x.status = status.into(); if sbusy { x.stage = "work".into(); } x.note = if waiting { "Waiting for your answer".into() } else { "Working".into() }; x.cost = sess_cost(inner, &x.sid); }); } }
+                }
+            }
+            // Check: Tern's checks (and their fix rounds) end when no task of this session works and the item has its result
+            ("working", "check") => {
+                let st = team::load(inner, &r.root);
+                let open_task = st.tasks.iter().any(|t| t.to == r.sid && (t.status == "working" || t.status == "sent"));
+                let (_, sbusy, _) = host::sess_state(inner, &r.sid);
+                // its item (made a moment after its task ended)
+                let item = st.inbox.iter().find(|i| (!r.item.is_empty() && i.id == r.item) || (r.item.is_empty() && i.task.as_deref() == Some(r.task.as_str())));
+                if r.item.is_empty() { if let Some(i) = item { let iid = i.id.clone(); edit(inner, &r.id, |x| x.item = iid); } else if !open_task && !sbusy { continue } }
+                let checked = item.is_some_and(|i| !i.checks.is_empty() || i.hold.is_none() || i.files.is_empty() || st.checks.is_empty());
+                if open_task || sbusy || !checked { continue }
+                if !l.reviewer || item.is_none_or(|i| i.files.is_empty() || i.failed) { finish(inner, &r.id, "Tern did not review it: nothing changed"); continue }
+                // Review: a second, fresh Claude, read-only, another model
+                let dir = cwd_of(inner, &r.sid).unwrap_or(r.root.clone());
+                let report = item.map(|i| i.summary.clone()).unwrap_or_default();
+                let rb = review_brief(r, &report, &diff_of(&dir));
+                match team::new_session(inner, &r.root, &format!("Review: {}", r.title.chars().take(40).collect::<String>()), &l.reviewer_model, "", "plan", "helper", &r.by, None, false) {
+                    Ok(rsid) => {
+                        // the reviewer reads where the work is (its worktree), not the project's main folder
+                        host::reg_set_cwd(inner, &rsid, &dir);
+                        match host::start_session(inner, &rsid).and_then(|_| host::send_text(inner, &rsid, &rb)) {
+                            Ok(()) => { edit(inner, &r.id, |x| { x.reviewer = rsid.clone(); x.stage = "review".into(); x.note = "A second Claude reviews it".into(); }); }
+                            Err(e) => finish(inner, &r.id, &format!("Not reviewed: {e}")),
+                        }
+                    }
+                    Err(e) => finish(inner, &r.id, &format!("Not reviewed: {e}")),
+                }
+            }
+            // Review: its answer READY / NEEDS CHANGES; needing changes goes back to the worker once
+            ("working", "review") => {
+                let (alive, rbusy, _) = host::sess_state(inner, &r.reviewer);
+                if rbusy || (!alive && host::last_turn(inner, &r.reviewer).0.is_empty() && now.saturating_sub(r.started) < 5 * 60_000) { continue }
+                let answer = host::last_turn(inner, &r.reviewer).0;
+                let v = verdict(&answer);
+                let cost = sess_cost(inner, &r.sid) + sess_cost(inner, &r.reviewer);
+                match v {
+                    Some((false, what)) if r.sendbacks == 0 => {
+                        let item = r.item.clone();
+                        match team::inbox_act_by(inner, &r.root, &item, "send_back", &format!("A reviewer (a second Claude) found problems. Fix them, then report again:\n{what}"), Some(&r.by)) {
+                            Ok(_) => { let tid = team::load(inner, &r.root).tasks.iter().rev().find(|t| t.to == r.sid && (t.status == "sent" || t.status == "working")).map(|t| t.id.clone()).unwrap_or_default(); edit(inner, &r.id, |x| { x.sendbacks += 1; x.verdict = what.clone(); x.stage = "work".into(); x.task = tid; x.cost = cost; x.note = "Sent back by the reviewer: fixing".into(); }); }
+                            Err(e) => { edit(inner, &r.id, |x| x.verdict = what.clone()); finish(inner, &r.id, &format!("The reviewer asked for changes; they could not be sent back ({e})")); }
+                        }
+                    }
+                    Some((ok, what)) => { edit(inner, &r.id, |x| { x.verdict = what.clone(); x.cost = cost; }); finish(inner, &r.id, if ok { "Ready (reviewed)" } else { "The reviewer still asks for changes" }); }
+                    None => { edit(inner, &r.id, |x| { x.verdict = answer.chars().take(1500).collect(); x.cost = cost; }); finish(inner, &r.id, "The reviewer did not give a clear verdict"); }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+impl RunRec { fn minutes_over(&self, l: &Limits, now: u64) -> bool { self.started > 0 && self.status == "working" && now.saturating_sub(self.started) > l.minutes as u64 * 60_000 } }
+/// Result: the verdict joins the item's proof; the run is To review (a person decides).
+fn finish(inner: &Arc<Inner>, id: &str, note: &str) {
+    let Some(r) = edit(inner, id, |x| { x.stage = "result".into(); x.status = "review".into(); x.ended = team_now(); x.note = note.into(); }) else { return };
+    if !r.item.is_empty() {
+        let v = r.verdict.trim().to_string();
+        team::edit(inner, &r.root, |st| if let Some(i) = st.inbox.iter_mut().find(|i| i.id == r.item) {
+            if !v.is_empty() && !i.summary.contains("Reviewer (a second Claude):") { i.summary = format!("{}\n\n**Reviewer (a second Claude):** {}", i.summary, v.chars().take(1500).collect::<String>()); }
+            i.kind = "run".into();
+        });
+    }
+}
+fn stop_run(inner: &Arc<Inner>, id: &str, why: &str) {
+    let Some(r) = edit(inner, id, |x| { x.status = "stopped".into(); x.ended = team_now(); x.note = why.into(); }) else { return };
+    if !r.sid.is_empty() { host::end_session(inner, &r.sid, &r.sid, None); }
+    if !r.reviewer.is_empty() { host::end_session(inner, &r.reviewer, &r.reviewer, None); }
+}
+/// A person's word on a run: done (it leaves To review), stop (it ends now), discard (ends and its worktree goes).
+pub fn act(inner: &Arc<Inner>, id: &str, op: &str, by: &str) -> Result<String, String> {
+    let r = get(inner, id).ok_or("No such run")?;
+    if r.by != by && !host::is_owner(inner, by) { return Err("Only who started it (or the machine's owner) can do that".into()) }
+    match op {
+        "done" => { edit(inner, id, |x| { x.status = "done".into(); if x.ended == 0 { x.ended = team_now(); } }); if !r.item.is_empty() { let _ = team::inbox_act_by(inner, &r.root, &r.item, "approve", "", Some(by)); } Ok("Done".into()) }
+        "stop" => { stop_run(inner, id, "Stopped by you"); Ok("Stopped".into()) }
+        "discard" => { stop_run(inner, id, "Discarded"); if r.worktree && !r.sid.is_empty() { let _ = host::wt_remove_of(inner, &r.sid); } edit(inner, id, |x| x.status = "done".into()); Ok("Discarded: its session ended and its worktree was removed".into()) }
+        _ => Err(format!("Unknown action {op}")),
+    }
+}
+/// The beat: runs move on with no device connected.
+pub fn start_beat(inner: Arc<Inner>) {
+    static ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if ON.swap(true, std::sync::atomic::Ordering::SeqCst) { return }
+    std::thread::spawn(move || loop { step(&inner); std::thread::sleep(std::time::Duration::from_secs(3)); });
+}
+/// Runs going on (the server does not update itself meanwhile).
+pub fn busy(inner: &Inner) -> bool { all(inner).iter().any(|r| matches!(r.status.as_str(), "working" | "needs" | "queued")) }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn the_reviewers_verdict_is_read() {
+        assert_eq!(verdict("READY\nAll good").map(|x| x.0), Some(true));
+        assert_eq!(verdict("**NEEDS CHANGES**\n- a.rs:3 off by one").map(|x| x.0), Some(false));
+        assert_eq!(verdict("Looks fine to me"), None);
+        let r = RunRec { text: "Fix the login".into(), ..Default::default() };
+        assert!(review_brief(&r, "done", "+x").contains("READY or NEEDS CHANGES") && brief(&r).starts_with("Fix the login"));
+        let l = set_limits_for_test(Limits { at_once: 40, per_person: 0, minutes: 1, reviewer: true, reviewer_model: "opus".into() });
+        assert_eq!((l.at_once, l.per_person, l.minutes), (8, 1, 5));
+    }
+    fn set_limits_for_test(mut l: Limits) -> Limits { l.at_once = l.at_once.clamp(1, 8); l.per_person = l.per_person.clamp(1, 8); l.minutes = l.minutes.clamp(5, 24 * 60); l }
+}

@@ -57,6 +57,8 @@ pub struct RemoteState {
     pub menu_at: Option<gpui_kit::Point<gpui_kit::Pixels>>,
     /// codespaces whose stop was said (codespace:stop time): once each
     pub cs_warned: HashSet<String>,
+    /// (0.8.1) each connected machine's runs (Agents → Runs), read every few seconds while the Agents view is shown
+    pub runs: HashMap<String, Vec<crate::core::remote::serverruns::RunRec>>,
     /// when GitHub was last asked when a codespace stops (its time not known here)
     pub cs_asked: HashMap<String, u64>,
     /// the newest Connect's watch (an older one ends)

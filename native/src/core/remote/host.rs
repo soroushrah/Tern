@@ -291,7 +291,7 @@ impl Host {
         for (_, (_, gid, conn)) in self.inner.guests.lock().unwrap().iter() { if gid == id { conn.close(1u32.into(), b"removed"); } }
     }
     /// A guest's Claude is in a turn here (an update waits for it).
-    pub fn busy(&self) -> bool { self.inner.sess.lock().unwrap().iter().any(|(k, s)| !s.done && (s.busy || k.starts_with("srv/"))) || super::serverteam::busy(&self.inner) || super::serverauto::busy() }
+    pub fn busy(&self) -> bool { self.inner.sess.lock().unwrap().iter().any(|(k, s)| !s.done && (s.busy || k.starts_with("srv/"))) || super::serverteam::busy(&self.inner) || super::serverauto::busy() || super::serverruns::busy(&self.inner) }
     /// When the server starts: the team's unfinished work (see serverteam::reconcile).
     pub fn reconcile_team(&self) { let i = self.inner.clone(); std::thread::spawn(move || super::serverteam::reconcile(&i)); }
     /// Disconnect everyone (access turned off, or a new ID).
@@ -540,6 +540,20 @@ async fn handle(inner: &Arc<Inner>, guest: &str, no: u64, tx: &mpsc::UnboundedSe
                 });
                 json!("Installing Chromium for Claude there (a minute or two): you get a notice when the browser is ready")
             } else { json!(blocking(move || crate::core::server::set_browser(on, |_| {})).await?) }
+        }
+        // (0.8.1) runs: the machine's queue and path (Agents → Runs); each device sees every run here
+        Op::Call { f, .. } if f == "agents_list" => json!({ "runs": super::serverruns::all(inner).into_iter().take(200).collect::<Vec<_>>(), "limits": super::serverruns::limits(inner) }),
+        Op::Call { f, args } if f == "agents_task" => {
+            let s = |k: &str| args[k].as_str().unwrap_or("").to_string();
+            json!(super::serverruns::task(inner, &s("root"), &s("title"), &s("text"), guest, args["worktree"] != false, &s("model"))?)
+        }
+        Op::Call { f, args } if f == "agents_act" => json!(super::serverruns::act(inner, args["id"].as_str().unwrap_or(""), args["op"].as_str().unwrap_or(""), guest)?),
+        Op::Call { f, args } if f == "agents_limits" => {
+            if args["limits"].is_object() {
+                if !is_owner(inner, guest) { return Err("Only the machine's owner changes its limits".into()) }
+                let l: super::serverruns::Limits = serde_json::from_value(args["limits"].clone()).map_err(|e| e.to_string())?;
+                json!(super::serverruns::set_limits(inner, l))
+            } else { json!(super::serverruns::limits(inner)) }
         }
         // (0.7.5) this device's running sessions on another account than the one it chose now: listed (dry), or their
         // Claude ended so the next message starts it on the new one (the conversation goes on; what runs now stops)
@@ -845,7 +859,7 @@ fn tool_reply(a: &serde_json::Value) {
 // ---------------------------------------------------------------- whose Claude account a session uses (0.6.5)
 /// End a session's Claude (or a terminal): every device showing it hears that it ended; it starts again, resuming, at
 /// the next message.
-fn end_session(inner: &Arc<Inner>, key: &str, sid: &str, skip: Option<u64>) {
+pub(crate) fn end_session(inner: &Arc<Inner>, key: &str, sid: &str, skip: Option<u64>) {
     // a tab this machine opened, closed on a device: gone for every device
     if let Some(t) = key.strip_prefix("srv/") { inner.tabs.lock().unwrap().retain(|x| x.tid != t); }
     if let Some(mut s) = inner.sess.lock().unwrap().remove(key) { s.stdin.take();
@@ -1020,6 +1034,16 @@ pub(crate) fn sess_state(inner: &Inner, sid: &str) -> (bool, bool, bool) { inner
 /// The answer of its last turn, and the files that turn changed.
 pub(crate) fn last_turn(inner: &Inner, sid: &str) -> (String, Vec<String>) { inner.sess.lock().unwrap().get(sid).map(|s| (s.convo.as_ref().map(|c| crate::core::team::last_answer(&c.msgs)).unwrap_or_default(), s.touched.clone())).unwrap_or_default() }
 pub(crate) fn dir_of(inner: &Inner) -> &std::path::Path { &inner.dir }
+/// What a session's Claude cost so far (Claude Code's own estimate).
+pub(crate) fn sess_cost(inner: &Inner, sid: &str) -> f64 { inner.sess.lock().unwrap().get(sid).and_then(|s| s.convo.as_ref().map(|c| c.cost)).unwrap_or(0.0) }
+/// A session works in this folder from now on (a run's reviewer reads where the run's work is).
+pub(crate) fn reg_set_cwd(inner: &Inner, sid: &str, cwd: &str) { reg_touch(inner, sid, |e| e.cwd = cwd.to_string()); }
+/// Remove a session's own worktree (and its branch), only one Tern made.
+pub(crate) fn wt_remove_of(inner: &Inner, sid: &str) -> Result<(), String> {
+    let e = reg_load(&inner.dir).into_iter().find(|e| e.sid == sid).ok_or("No such session")?;
+    let w = e.wt.ok_or("It has no worktree")?;
+    crate::core::files::agents::wt_remove(e.project.clone(), w.path.clone(), w.branch.clone()).map(|_| ())
+}
 /// The shell commands its last turn ran (Claude's Bash calls after the last message it was sent).
 pub(crate) fn turn_commands(inner: &Inner, sid: &str) -> Vec<String> {
     use crate::core::claude::Msg as M;

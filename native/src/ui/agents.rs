@@ -50,6 +50,17 @@ pub struct AgentsState {
     pub busy: std::collections::HashSet<String>,
 }
 
+/// A run's six stages as marks, the current one named (Take, Plan, Work, Check, Review, Result).
+fn stage_strip(t: &Theme, r: &crate::core::remote::serverruns::RunRec) -> gpui_kit::Div {
+    let names = ["Take", "Plan", "Work", "Check", "Review", "Result"];
+    let at = crate::core::remote::serverruns::STAGES.iter().position(|s| *s == r.stage).unwrap_or(0);
+    let mut d = div().relative().child(probe(format!("ag-strip-{}", r.id))).flex().flex_wrap().items_center().gap(px(4.)).text_size(px(11.));
+    for (i, n) in names.iter().enumerate() {
+        let (c, w) = if i < at || r.status == "review" || r.status == "done" { (t.green, FontWeight::NORMAL) } else if i == at { (t.clay, FontWeight::SEMIBOLD) } else { (t.fa, FontWeight::NORMAL) };
+        d = d.child(div().px(px(5.)).rounded(px(5.)).bg(c.opacity(0.12)).text_color(c).font_weight(w).child(n.to_string()));
+    }
+    d
+}
 /// "2 min ago"
 pub fn ago(ms: u64) -> String {
     let s = crate::core::team::now().saturating_sub(ms) / 1000;
@@ -287,6 +298,7 @@ impl Workspace {
             now.push(self.card(t, format!("ag-work-{}", s.id)).cursor_pointer().hover(|x| x.border_color(t.bd2))
                 .child(div().flex().items_center().gap(px(8.)).child(pulse(t.clay)).child(div().font_weight(FontWeight::SEMIBOLD).overflow_hidden().whitespace_nowrap().text_ellipsis().child(s.title.clone())).child(div().flex_1().min_w_0().text_size(px(12.)).text_color(t.fa).overflow_hidden().whitespace_nowrap().text_ellipsis().child(match parent { Some(x) => format!("{} · for {x}", self.where_of(p)), None => self.where_of(p) })).child(div().flex_none().text_size(px(12.)).text_color(t.fa).child(format!("{} · ${:.2}", took(crate::core::team::now().saturating_sub(t0)), s.convo.cost))))
                 .when_some(doing.or(task), |d, x| d.child(div().text_size(px(12.5)).text_color(t.clay).overflow_hidden().whitespace_nowrap().text_ellipsis().child(x)))
+                .when_some(self.run_of(&s.id), |d, r| d.child(stage_strip(t, &r)))
                 .on_click(cx.listener(move |w, _, _, cx| w.agents_pick_session(&sid, cx))).into_any_element());
         } }
         // Tern checking finished work (its report waits for it)
@@ -297,6 +309,18 @@ impl Workspace {
                 .child(div().text_size(px(12.)).text_color(t.fa).child(format!("{}{}", p.checks.join(" · "), if i.hold.is_some() { " — its report goes out when they finish" } else { "" })))
                 .on_click(cx.listener(move |w, _, _, cx| { w.agents.page = Page::Inbox(Some(id.clone())); cx.notify(); })).into_any_element());
         } }
+        // runs of the machines: checked or reviewed now (their session is quiet), and those waiting their turn
+        let shown: Vec<String> = self.saved.projects.iter().flat_map(|p| p.sessions.iter().filter(|s| s.convo.status == Status::Working).map(|s| s.id.clone())).collect();
+        for r in self.remote.runs.values().flatten().filter(|r| r.status == "working" && !shown.contains(&r.sid)) {
+            let (mid, sid) = (self.remote.runs.iter().find(|(_, v)| v.iter().any(|x| x.id == r.id)).map(|x| x.0.clone()).unwrap_or_default(), r.sid.clone());
+            now.push(self.card(t, format!("ag-run2-{}", r.id)).cursor_pointer().hover(|x| x.border_color(t.bd2))
+                .child(div().flex().items_center().gap(px(8.)).child(spin(12., t.clay)).child(div().font_weight(FontWeight::SEMIBOLD).overflow_hidden().whitespace_nowrap().text_ellipsis().child(r.title.clone())).child(div().flex_1().min_w_0().text_size(px(12.)).text_color(t.fa).overflow_hidden().whitespace_nowrap().text_ellipsis().child(format!("{} · {}", r.root.rsplit('/').next().unwrap_or(""), self.machine_name(&crate::core::remote::join(&mid, "/"))))).child(div().flex_none().text_size(px(12.)).text_color(t.fa).child(format!("{} · ${:.2}", took(crate::core::team::now().saturating_sub(r.started)), r.cost))))
+                .child(div().text_size(px(12.5)).text_color(t.clay).child(r.note.clone()))
+                .child(stage_strip(t, r))
+                .on_click(cx.listener(move |w, _, _, cx| { if !sid.is_empty() { w.agents_pick_session(&sid, cx); } })).into_any_element());
+        }
+        let queued: Vec<&crate::core::remote::serverruns::RunRec> = self.remote.runs.values().flatten().filter(|r| r.status == "queued").collect();
+        if !queued.is_empty() { now.push(div().relative().child(probe("ag-queued")).px(px(12.)).text_size(px(12.5)).text_color(t.fa).child(format!("{} waiting their turn: {}", queued.len(), queued.iter().map(|r| r.title.clone()).take(4).collect::<Vec<_>>().join(" · "))).into_any_element()); }
         col = col.child(div().flex().flex_col().gap(px(8.)).child(self.section(t, "Working", Some(now.len())))
             .when(now.is_empty(), |d| d.child(div().text_size(px(12.5)).text_color(t.fa).child("Nothing is working now.")))
             .children(now));
@@ -339,14 +363,40 @@ impl Workspace {
         }
         col.into_any_element()
     }
+    /// (0.8.1) While Agents is shown: each connected machine that runs runs says what they are doing.
+    pub fn agents_runs_tick(&mut self, cx: &mut Context<Self>) {
+        if self.center != Center::Agents { return }
+        let ids: Vec<String> = self.remote.states.iter().filter(|(_, s)| s.online()).map(|(i, _)| i.clone()).filter(|i| crate::core::remote::link(i).ok().is_some_and(|l| l.has("agents2"))).collect();
+        for id in ids {
+            cx.spawn(async move |w, cx| {
+                let i2 = id.clone();
+                let r = cx.background_executor().spawn(async move { crate::core::remote::call(&crate::core::remote::join(&i2, "/"), "agents_list", serde_json::json!({})) }).await;
+                if let Ok(v) = r { let runs: Vec<crate::core::remote::serverruns::RunRec> = serde_json::from_value(v["runs"].clone()).unwrap_or_default(); let _ = w.update(cx, |w, cx| { w.remote.runs.insert(id, runs); cx.notify(); }); }
+            }).detach();
+        }
+    }
+    /// The run a session of a remote project belongs to (its stage strip on the row).
+    fn run_of(&self, sid: &str) -> Option<crate::core::remote::serverruns::RunRec> { self.remote.runs.values().flatten().find(|r| r.sid == sid || r.reviewer == sid).cloned() }
     /// Start the New task: a new session in the chosen project (its own worktree when asked), the words its first
-    /// message; it works in the background and shows in the list.
+    /// message; it works in the background and shows in the list. On a machine that runs runs (0.8.1) it goes to its
+    /// queue there: planned, worked, checked and reviewed with no device connected.
     pub fn agents_start_task(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(inp) = self.agents.task.clone() else { return };
         let text = inp.read(cx).value().trim().to_string();
         if text.is_empty() { self.flash("Say what Claude should do first", cx); return }
         let Some(pid) = self.agents.task_project.clone().filter(|id| self.saved.projects.iter().any(|p| &p.id == id)).or_else(|| self.project().map(|p| p.id.clone())) else { self.flash("Open a project first", cx); return };
         let title: String = text.split_whitespace().take(6).collect::<Vec<_>>().join(" ").chars().take(40).collect();
+        if let Some(root) = self.saved.projects.iter().find(|p| p.id == pid).map(|p| p.root.clone()).filter(|r| crate::core::remote::split(r).and_then(|(i, _)| crate::core::remote::link(i).ok()).is_some_and(|l| l.has("agents2"))) {
+            let (mid, host_root) = crate::core::remote::split(&root).map(|(a, b)| (a.to_string(), b.to_string())).unwrap_or_default();
+            let wt = self.agents.task_wt;
+            inp.update(cx, |s, cx| s.set_value("", window, cx));
+            let (t2, x2) = (title.clone(), text.clone());
+            cx.spawn(async move |w, cx| {
+                let r = cx.background_executor().spawn(async move { crate::core::remote::call(&crate::core::remote::join(&mid, "/"), "agents_task", serde_json::json!({ "root": host_root, "title": t2, "text": x2, "worktree": wt })) }).await;
+                let _ = w.update(cx, |w, cx| { match r { Ok(_) => w.flash(&format!("Started \"{title}\" on the server: it plans, works, is checked and reviewed there; it shows under Working"), cx), Err(e) => w.flash(&e, cx) } w.agents_runs_tick(cx); });
+            }).detach();
+            return
+        }
         match self.team_new_session(&pid, &title, None, None, None, self.agents.task_wt, cx) {
             Ok(sid) => { inp.update(cx, |s, cx| s.set_value("", window, cx)); self.send(text, Some(sid), vec![], cx); self.flash(&format!("Started \"{title}\": it shows under Working"), cx); }
             Err(e) => self.flash(&e, cx),

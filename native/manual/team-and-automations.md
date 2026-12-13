@@ -328,6 +328,20 @@ step ended do not). Every automation's Claude calls (checks, Decide, Act) are co
     Run the checks again, Dismiss). Keys j / k, ↩, a, r, e, c work there.
   - **Done**: "today N" and Show / Hide (approved, merged, committed and sent work).
   - **Coming up**: each scheduled automation's next run and one "Watching: …" line.
+- **Runs on a machine that runs them** (0.8.1: a Tern Server, or a Mac with Tern, updated): New task in a project there
+  does not just open a session: it becomes a **run** in that machine's queue, which goes through one fixed path with
+  no device connected — **Take** (it waits its turn: 3 runs at once on the machine and 2 per person by default; "N
+  waiting their turn: …" under Working), **Plan** and **Work** (one session in its own worktree writes a short plan,
+  then does it and reports), **Check** (the project's own checks, with fix rounds), **Review** (a second, fresh Claude,
+  read only, another model — Sonnet by default — answers READY or NEEDS CHANGES with file and line; needing changes
+  goes back to the worker once), **Result** (the verdict joins the proof under "Reviewer (a second Claude):" and the
+  run is To review). A working run's row shows the six stages with the current one lit and its cost; a run longer
+  than its time limit (60 min) is stopped. Nothing merges by itself: a person approves at the end. Claude: the
+  machine's calls `agents_list`, `agents_task` {root, title, text, worktree}, `agents_act` {id, op: done | stop |
+  discard (its worktree removed)}, `agents_limits` {limits: {at_once, per_person, minutes, reviewer, reviewer_model}}
+  (the owner changes them). Runs are kept in `agents/runs/<YYYY-MM>/<id>.json` under the server's folder.
+- **Proof for all work** (0.8.1, on such a machine): a chat turn that changed files, in a project with checks set, gets
+  Tern's checks and a To review row ("<session> · changed N files"), as a task's work does.
 - The rail's Agents button shows one number: what needs you and what is to review, over every project (amber when
   something needs you). ⌥⌘I and `tern_open` "agents:inbox" open the list; "agents:session:<title>" opens that
   session's chat beside it.

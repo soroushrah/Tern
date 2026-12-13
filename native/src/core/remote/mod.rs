@@ -10,6 +10,7 @@
 //! A remote project's paths are `tern://<ID><path on that Mac>`.
 pub mod proto;
 pub mod serverteam;
+pub mod serverruns;
 pub mod serverauto;
 pub mod auth;
 pub mod host;
@@ -1959,6 +1960,67 @@ done
             let tabs = b.call(Op::Call { f: "srv_tabs".into(), args: serde_json::json!({"root": root}) }).await.unwrap();
             assert_eq!(tabs, serde_json::json!([]));
             b.close();
+            let _ = (std::fs::remove_dir_all(&p.hdir), std::fs::remove_dir_all(&p.gdir));
+        });
+        let _ = std::fs::remove_dir_all(bin.parent().unwrap());
+    }
+
+    /// Agents → Runs (0.8.1): a task goes through the fixed path on the machine with no device needed: it waits its
+    /// turn (limits), the session plans and works, Tern checks, a second Claude reviews (here it first asks for
+    /// changes: the work goes back once, then it is ready), and the run ends To review with the verdict in its proof.
+    #[test]
+    fn a_run_goes_through_the_path_on_the_server() {
+        let _one = RV64_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let bin = tmp("claude-runs").join("claude");
+        std::fs::write(&bin, r#"#!/bin/sh
+echo '{"type":"system","subtype":"init","session_id":"cid-run"}'
+while read l; do
+  case "$l" in
+    *"You review another Claude"*) if [ -f "$PWD/.reviewed" ]; then v='READY'; else touch "$PWD/.reviewed"; v='NEEDS CHANGES\\n- a.txt:1 says x, should say y'; fi; printf '{"type":"assistant","message":{"content":[{"type":"text","text":"%s"}]}}\n' "$v"; echo '{"type":"result","subtype":"success","total_cost_usd":0.01}';;
+    *"Task from"*) echo "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"tool_use\",\"id\":\"w1\",\"name\":\"Write\",\"input\":{\"file_path\":\"$PWD/a.txt\",\"content\":\"x\"}},{\"type\":\"text\",\"text\":\"Plan: change a.txt. Done: changed it, checked it.\"}]}}"; echo '{"type":"result","subtype":"success","total_cost_usd":0.02}';;
+    *) echo '{"type":"assistant","message":{"content":[{"type":"text","text":"ok"}]}}'; echo '{"type":"result","subtype":"success"}';;
+  esac
+done
+"#).unwrap();
+        use std::os::unix::fs::PermissionsExt; std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        super::rt().block_on(async {
+            let p = pair("runs", &bin.to_string_lossy(), Some(true)).await;
+            let proj = p.hdir.join("shop"); std::fs::create_dir_all(&proj).unwrap();
+            let root = proj.to_string_lossy().to_string();
+            let ev: Arc<Mutex<Vec<(String, SessEv)>>> = Default::default();
+            let a = link(&p, None, ev.clone());
+            until(&a, |s| s.online()).await;
+            assert!(a.has("agents2"), "the machine says it runs runs");
+            // one at a time on this machine: the second waits its turn
+            a.call(Op::Call { f: "agents_limits".into(), args: serde_json::json!({ "limits": { "at_once": 1 } }) }).await.unwrap();
+            let r1 = a.call(Op::Call { f: "agents_task".into(), args: serde_json::json!({ "root": root, "text": "Fix the thing in a.txt", "worktree": false }) }).await.unwrap();
+            let r2 = a.call(Op::Call { f: "agents_task".into(), args: serde_json::json!({ "root": root, "text": "Second thing", "worktree": false }) }).await.unwrap();
+            let id1 = r1["id"].as_str().unwrap().to_string(); let id2 = r2["id"].as_str().unwrap().to_string();
+            let inner = p.host.inner_arc();
+            let run = |id: &str| { let (a, id) = (a.clone(), id.to_string()); async move { a.call(Op::Call { f: "agents_list".into(), args: serde_json::json!({}) }).await.unwrap()["runs"].as_array().unwrap().iter().find(|r| r["id"] == id.as_str()).cloned().unwrap() } };
+            let mut saw_queued = false;
+            for _ in 0..400 {
+                super::serverruns::step(&inner);
+                let (x1, x2) = (run(&id1).await, run(&id2).await);
+                if x1["status"] == "working" && x2["status"] == "queued" { saw_queued = true; }
+                if x1["status"] == "review" { break }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            let x1 = run(&id1).await;
+            assert!(saw_queued, "the second run waited its turn while the first worked");
+            assert_eq!((x1["status"].as_str(), x1["stage"].as_str()), (Some("review"), Some("result")), "{x1}");
+            assert_eq!(x1["sendbacks"], 1, "the reviewer's changes went back to the worker once: {x1}");
+            assert!(x1["verdict"].as_str().unwrap().starts_with("READY"), "{x1}");
+            let st = a.call(Op::Call { f: "team_state".into(), args: serde_json::json!({ "root": root }) }).await.unwrap();
+            let item = st["inbox"].as_array().unwrap().iter().find(|i| i["id"] == x1["item"]).cloned().unwrap();
+            assert!(item["summary"].as_str().unwrap().contains("Reviewer (a second Claude):") && item["files"][0].as_str().unwrap().ends_with("a.txt"), "the verdict joins the proof: {item}");
+            // the second goes once the first is not working any more; Done ends the first
+            for _ in 0..200 { super::serverruns::step(&inner); if run(&id2).await["status"] != "queued" { break } tokio::time::sleep(Duration::from_millis(50)).await; }
+            assert_ne!(run(&id2).await["status"], "queued", "the second started after the first");
+            assert_eq!(a.call(Op::Call { f: "agents_act".into(), args: serde_json::json!({ "id": id1, "op": "done" }) }).await.unwrap(), "Done");
+            assert_eq!(run(&id1).await["status"], "done");
+            let _ = a.call(Op::Call { f: "agents_act".into(), args: serde_json::json!({ "id": id2, "op": "stop" }) }).await;
+            a.close();
             let _ = (std::fs::remove_dir_all(&p.hdir), std::fs::remove_dir_all(&p.gdir));
         });
         let _ = std::fs::remove_dir_all(bin.parent().unwrap());

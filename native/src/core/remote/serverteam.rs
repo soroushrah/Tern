@@ -87,7 +87,9 @@ pub fn send_run(inner: &Arc<Inner>, root: &str, to: &str, title: &str, brief: &s
 }
 /// A task an automation waits on ended: its run goes on (or fails).
 fn tell_run(inner: &Arc<Inner>, root: &str, t: &TeamTask, report: &str, failed: bool) {
-    if let Some(rid) = t.run.clone() { let (i, r, rep, f) = (inner.clone(), root.to_string(), report.to_string(), failed); std::thread::spawn(move || super::serverauto::report(&i, &r, &rid, &rep, f)); }
+    // a run of Agents → Runs (0.8.1) moves on by itself (its beat looks at the task); an automation's run hears it
+    if let Some(rid) = t.run.clone().filter(|r| !r.starts_with("r2-")) { let (i, r, rep, f) = (inner.clone(), root.to_string(), report.to_string(), failed); std::thread::spawn(move || super::serverauto::report(&i, &r, &rid, &rep, f)); }
+    if t.run.as_deref().is_some_and(|r| r.starts_with("r2-")) { let i = inner.clone(); std::thread::spawn(move || super::serverruns::step(&i)); }
 }
 /// A question waits in a session and no device shows it: whoever opens the project next hears it.
 pub fn notice_waiting(inner: &Arc<Inner>, sid: &str, what: &str) {
@@ -247,6 +249,20 @@ pub fn turn_end(inner: &Arc<Inner>, sid: &str, failed: bool, stopped: bool) {
     let st = load(inner, &root);
     let Some(t) = st.tasks.iter().find(|t| t.to == sid && t.status == "working").cloned() else {
         // not a task: a turn the user started; when it was a long one and nobody watches, they hear it ended
+        // (0.8.1) proof for all work: a turn that changed files, in a project with checks, gets them and a To review row
+        let (report, files) = host::last_turn(inner, sid);
+        let run_session = host::reg_load(host::dir_of(inner)).iter().any(|e| e.sid == sid && matches!(e.role.as_str(), "run" | "helper" | "automation"));
+        if !failed && !stopped && !files.is_empty() && !st.checks.is_empty() && !run_session {
+            let me = title_of(inner, sid);
+            let item = InboxItem { id: format!("i{}", crate::core::store::uid()), kind: "turn".into(), title: format!("{me} · changed {} file{}", files.len(), if files.len() == 1 { "" } else { "s" }), summary: report.chars().take(4000).collect(), sid: Some(sid.into()),
+                files: files.clone(), state: "new".into(), created: team::now(), ..Default::default() };
+            let iid = item.id.clone();
+            edit(inner, &root, |st| st.inbox.insert(0, item));
+            let cwd = host::reg_load(host::dir_of(inner)).into_iter().find(|e| e.sid == sid).map(|e| e.cwd).unwrap_or(root.clone());
+            let (i2, r2, id2) = (inner.clone(), root.clone(), iid);
+            let (cmds, limit) = (st.checks.clone(), std::time::Duration::from_secs(if st.checks_limit == 0 { 600 } else { st.checks_limit as u64 * 60 }));
+            std::thread::spawn(move || run_checks(&i2, &r2, &id2, &cwd, &cmds, limit));
+        }
         deliver(inner, &root, sid); return
     };
     // stopped by the user (or for them): no checks, no fix round, the next task waits for them
@@ -279,7 +295,7 @@ pub fn turn_end(inner: &Arc<Inner>, sid: &str, failed: bool, stopped: bool) {
     let msg = team::report_message(&me, &t.id, &t.title, !failed, &report);
     tell_run(inner, &root, &t, &report, failed);
     // a run's task: the run puts its work in the Inbox and runs the checks once, when it ends
-    if t.run.is_some() { deliver(inner, &root, sid); return }
+    if t.run.as_deref().is_some_and(|r| !r.starts_with("r2-")) { deliver(inner, &root, sid); return }
     // a follow-up (fix round, send back) carries on its first item
     let first = t.parent.as_ref().and_then(|pt| st.inbox.iter().find(|i| i.task.as_deref() == Some(pt.as_str())).cloned());
     let mut all_files = files.clone();
