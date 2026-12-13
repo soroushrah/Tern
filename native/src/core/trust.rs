@@ -33,7 +33,7 @@ pub fn yes_selected(f: &str) -> bool { f.rfind("❯yes,itrust").is_some_and(|y| 
 
 /// Whether Claude Code has this folder (or a folder above it) as trusted, read from its config (never written here).
 pub fn is_trusted(cwd: &str) -> bool {
-    let Ok(t) = std::fs::read_to_string(std::path::Path::new(&std::env::var("HOME").unwrap_or_default()).join(".claude.json")) else { return false };
+    let Ok(t) = std::fs::read_to_string(std::path::Path::new(&crate::backend::extras::claude_home()).join(".claude.json")) else { return false };
     let Ok(v) = serde_json::from_str::<serde_json::Value>(&t) else { return false };
     let real = std::fs::canonicalize(cwd).map(|p| p.to_string_lossy().to_string()).unwrap_or(cwd.to_string());
     let mut p = Some(std::path::Path::new(&real));

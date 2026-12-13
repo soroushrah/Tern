@@ -65,7 +65,7 @@ pub struct HostCfg {
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct PairCode { pub salt: String, pub hash: String, pub until_ms: u64, #[serde(default)] pub tries: u32 }
 pub const PAIR_MS: u64 = 10 * 60 * 1000;
-/// Letters easy to read and type (no 0/O, 1/I/L): 32 of them, 12 in a code (60 bits; 5 tries).
+/// Letters easy to read and type (no 0/O, 1/I/L): 31 of them, 12 in a code (60 bits; 5 tries).
 const PAIR_ABC: &[u8] = b"ABCDEFGHJKMNPQRSTUVWXYZ23456789";
 pub fn new_pair_code(dir: &Path, now: u64) -> String {
     use rand::Rng;

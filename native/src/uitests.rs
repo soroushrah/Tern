@@ -369,6 +369,27 @@ fn review_reverts_only_the_selected_change(cx: &mut TestAppContext) {
     assert_eq!(std::fs::read_to_string(root.join("f.txt")).unwrap(), "ONE\ntwo\nthree\nfour\nfive\nsix\nseven\n");
 }
 
+/// Touch (0.7.2): each change in Review has ↶ in the gutter; a tap reverts that change only.
+#[gpui_kit::test]
+fn a_tap_on_a_changes_revert_mark_reverts_it(cx: &mut TestAppContext) {
+    let root = std::env::temp_dir().join(format!("tern-uitest-hunk-{}", std::process::id())); let _ = std::fs::remove_dir_all(&root); std::fs::create_dir_all(&root).unwrap();
+    let r = root.to_string_lossy().to_string();
+    let git = |a: &[&str]| { std::process::Command::new("git").arg("-C").arg(&r).args(a).output().unwrap(); };
+    let body: String = (1..=30).map(|i| format!("line {i}\n")).collect();
+    std::fs::write(root.join("f.txt"), &body).unwrap();
+    git(&["init", "-q"]); git(&["-c", "user.email=t@t", "-c", "user.name=t", "add", "."]); git(&["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "init"]);
+    std::fs::write(root.join("f.txt"), body.replace("line 2\n", "LINE TWO\n").replace("line 28\n", "LINE 28\n")).unwrap();
+    let mut st = state(json!([]), json!({})); st["projects"][0]["root"] = json!(r);
+    let (h, ws) = open(cx, st);
+    cx.update(|cx| ws.update(cx, |w, cx| { w.refresh_git(); w.center = crate::ui::shell::Center::Review; cx.notify(); }));
+    frame(cx, h); frame(cx, h);
+    assert_eq!(cx.read(|cx| ws.read(cx).review_ui.as_ref().map(|u| u.hunks.len()).unwrap_or(0)), 2, "two changes");
+    click(cx, h, "rvh-0");
+    let now = std::fs::read_to_string(root.join("f.txt")).unwrap();
+    let _ = std::fs::remove_dir_all(&root);
+    assert!(now.contains("line 2\n") && now.contains("LINE 28\n"), "only the first change was reverted: {now}");
+}
+
 fn open_editor_with(cx: &mut TestAppContext, text: &str) -> (AnyWindowHandle, Entity<Workspace>, String) {
     let f = std::env::temp_dir().join(format!("tern-uitest-ed-{:?}.ts", std::thread::current().id())); std::fs::write(&f, text).unwrap();
     let path = f.to_string_lossy().to_string();
@@ -2256,6 +2277,16 @@ esac
     assert!(calls.contains("codespace ssh -c shop-x1 -- export TERN_SERVER_DIR=/workspaces/.tern-server"), "{calls}");
 }
 
+/// How a machine is doing, in plain words (0.7.2): busy or not, the memory left, the disk's free space; "almost full"
+/// is the machine's own word.
+#[gpui_kit::test]
+fn a_machines_load_is_said_in_plain_words(_cx: &mut TestAppContext) {
+    let w = |v: serde_json::Value| crate::ui::shell::Workspace::load_words(&v);
+    assert_eq!(w(json!({"load": 0.2, "cpus": 8, "mem_free_gb": 12.4, "disk_free_gb": 120.0, "disk_low": false})).0, "idle · 12 GB memory free · 120 GB disk free");
+    assert_eq!(w(json!({"load": 7.9, "cpus": 8, "mem_free_gb": 0.6, "disk_free_gb": 0.4, "disk_low": true})), ("busy · 0.6 GB memory free · 0.4 GB disk free (almost full)".to_string(), true));
+    assert_eq!(w(json!({"disk_free_gb": 3.0})).0, "3.0 GB disk free", "an older machine: what it says");
+}
+
 /// Touch (0.7.0): your last message shows Rewind and Edit without a mouse over it; a tap on an older one shows its own.
 #[gpui_kit::test]
 fn a_messages_buttons_show_by_touch(cx: &mut TestAppContext) {
@@ -2919,6 +2950,84 @@ fn edit_value(cx: &mut TestAppContext, h: AnyWindowHandle, ws: &Entity<Workspace
     let v = v.to_string();
     cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { let i = match w.files.edit.as_ref().unwrap() { crate::ui::files::Edit::New { input, .. } | crate::ui::files::Edit::Rename { input, .. } => input.clone() }; i.update(cx, |s, cx| s.set_value(v, window, cx)); w.files_commit(window, cx); })).unwrap();
     frame(cx, h);
+}
+
+/// Touch (0.7.2): the tree's actions without a right-click or keys: ⋯ on the selected row, ✓ / ✕ in the name box, and
+/// Undo in the message after a trash.
+#[gpui_kit::test]
+fn the_trees_actions_are_reached_by_touch(cx: &mut TestAppContext) {
+    let (st, root) = files_state("touch");
+    let (h, ws) = open(cx, st);
+    frame(cx, h);
+    let notes = format!("{root}/notes.txt");
+    cx.update(|cx| ws.update(cx, |w, cx| { w.files.sel = vec![notes.clone()]; cx.notify(); }));
+    frame(cx, h);
+    click(cx, h, &format!("t:more:{notes}"));
+    assert!(cx.read(|cx| ws.read(cx).files.menu.as_ref().is_some_and(|m| m.0 == vec![notes.clone()])), "⋯ opens the row's menu");
+    cx.update(|cx| ws.update(cx, |w, cx| { w.files.menu = None; cx.notify(); }));
+    // the name box: ✕ throws it away
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.files_start_new(&root, false, window, cx))).unwrap();
+    frame(cx, h);
+    click(cx, h, "t:no");
+    assert!(cx.read(|cx| ws.read(cx).files.edit.is_none()), "✕ leaves the name box");
+    // a trash, then Undo in its message
+    cx.update(|cx| ws.update(cx, |w, cx| w.files_delete(vec![notes.clone()], false, cx)));
+    frame(cx, h);
+    assert!(!std::path::Path::new(&notes).exists());
+    click(cx, h, "toast-undo");
+    assert!(std::path::Path::new(&notes).exists(), "Undo in the message put it back");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Touch (0.7.2): a terminal's row of keys (⌨): Esc, Tab, ^C, arrows, Paste, Copy, page back; a key reaches the shell.
+#[gpui_kit::test]
+fn a_terminal_has_keys_for_a_screen_without_a_keyboard(cx: &mut TestAppContext) {
+    let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let home = crate::core::remote::testkit::home("termkeys", "/usr/bin/false");
+    let d = home.dir.join("site"); std::fs::create_dir_all(&d).unwrap();
+    let mut st = state(json!([{"kind":"user","text":"hi"}]), json!({}));
+    st["projects"][0]["root"] = json!(crate::core::remote::join(&home.id, &d.to_string_lossy()));
+    let (h, ws) = open(cx, st);
+    frame(cx, h);
+    cx.update(|cx| ws.update(cx, |w, cx| w.open_term(cx)));
+    frame(cx, h);
+    wait_for(cx, h, "the shell", |cx| cx.read(|cx| ws.read(cx).terms[0].pty.as_ref().is_some_and(|p| p.remote.is_some())));
+    click(cx, h, "term-keys");
+    crate::ui::kit::PROBES.with(|p| p.borrow_mut().clear()); frame(cx, h);
+    let has = |k: &str| crate::ui::kit::PROBES.with(|p| p.borrow().contains_key(k));
+    assert!(has("tk-esc") && has("tk-tab") && has("tk-ctrlc") && has("tk-up") && has("tk-paste") && has("tk-copy") && has("tk-pgup"), "the row of keys shows");
+    // a typed command and ⏎ from the row run in the shell there
+    cx.update(|cx| ws.update(cx, |w, _| { if let Some(p) = w.terms[0].pty.as_mut() { let _ = p.writer.write_all(b"echo KEYS-$((40+2))"); } }));
+    click(cx, h, "tk-enter");
+    let tid = cx.read(|cx| ws.read(cx).terms[0].id.clone());
+    wait_for(cx, h, "the command ran", |cx| cx.read(|cx| ws.read(cx).terms.iter().find(|t| t.id == tid).is_some_and(|t| t.surf.parser.screen().contents().contains("KEYS-42"))));
+    crate::core::remote::drop_link(&home.id); let _ = crate::core::remote::take_ui();
+}
+
+/// Touch (0.7.2): a terminal's keys (⌨), the session tab's ⋯, Copy under a message, Paste in the Connect dialog.
+#[gpui_kit::test]
+fn terminal_keys_tab_menu_copy_and_paste_are_buttons(cx: &mut TestAppContext) {
+    let (h, ws) = open(cx, state(json!([{"kind":"user","text":"copy me please"},{"kind":"text","text":"ok"}]), json!({})));
+    frame(cx, h);
+    let has = |k: &str| crate::ui::kit::PROBES.with(|p| p.borrow().contains_key(k));
+    // the session tab's ⋯
+    click(cx, h, "smore-s");
+    assert!(cx.read(|cx| ws.read(cx).chat.sess_menu.is_some()), "⋯ opens the session's menu");
+    cx.update(|cx| ws.update(cx, |w, cx| { w.chat.sess_menu = None; cx.notify(); }));
+    // Copy under a message (tapped)
+    frame(cx, h);
+    click(cx, h, "ub-0");
+    crate::ui::kit::PROBES.with(|p| p.borrow_mut().clear()); frame(cx, h);
+    click(cx, h, "ua-copy-0");
+    assert_eq!(cx.read_from_clipboard().and_then(|c| c.text()).as_deref(), Some("copy me please"));
+    let _ = has;
+    // Paste in the Connect dialog
+    cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("  tern-pair:abc:CODE-1  ".into()));
+    click(cx, h, "connect-mac");
+    frame(cx, h);
+    click(cx, h, "rc-paste");
+    let v = cx.read(|cx| ws.read(cx).remote.dlg.as_ref().map(|d| d.id.read(cx).value().to_string()).unwrap_or_default());
+    assert_eq!(v, "tern-pair:abc:CODE-1");
 }
 
 #[gpui_kit::test]

@@ -199,7 +199,8 @@ pub fn parse_items(answer: &str) -> Vec<Item> {
 /// answered with something else than the list).
 pub fn watch_items(answer: &str) -> Result<Vec<Item>, String> {
     let s = answer.trim();
-    if let Some(i) = s.find("NO_ACCESS") { let why = s[i + 9..].trim_start_matches([':', ' ']).lines().next().unwrap_or("").trim(); return Err(format!("Claude cannot reach what this watches{}: give its Claude Code the connector or tool (and sign it in), then Check now", if why.is_empty() { String::new() } else { format!(" ({})", why.chars().take(200).collect::<String>()) })) }
+    // only an answer that is itself NO_ACCESS (a card titled "Fix NO_ACCESS error" is an item, not a refusal)
+    if let Some(i) = s.starts_with("NO_ACCESS").then_some(0) { let why = s[i + 9..].trim_start_matches([':', ' ']).lines().next().unwrap_or("").trim(); return Err(format!("Claude cannot reach what this watches{}: give its Claude Code the connector or tool (and sign it in), then Check now", if why.is_empty() { String::new() } else { format!(" ({})", why.chars().take(200).collect::<String>()) })) }
     if !(s.contains('[') && s.contains(']')) { return Err(format!("Claude did not answer with a list: {}", s.chars().take(200).collect::<String>())) }
     Ok(parse_items(s))
 }

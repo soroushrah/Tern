@@ -102,3 +102,8 @@ Tools of Tern's MCP server (`mcp__tern-db__web_…`), all on Claude Code's allow
 - Claude runs on the other Mac, but its web_* calls go back over the link to the Tern window of the Mac the user sits at, which shows the page. They work as above and return within 30 s; if that window is closed or the link is down: "The Tern window that started this session did not answer (is it open and connected?)".
 - A page opened by web_open in a remote project loads through the other Mac, so `http://localhost:3000` is the dev server on the Mac where Claude runs.
 - web_screenshot in a remote project: the picture is taken on the Mac the user sits at, then copied to the other Mac into `<project>/.tern/screenshots/<tab id>.png`; the reply names that path on the other Mac, so Claude there reads it with its file tools as usual. There Tern does not add `.tern/screenshots/` to `.git/info/exclude`, so the files can show as untracked changes.
+
+## By touch (0.7.2)
+
+- The toolbar has a search button: Find in page (as ⌘F).
+- The red "N errors" chip opens the list of the page's console errors (a tap again closes it).

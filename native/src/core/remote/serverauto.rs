@@ -322,7 +322,8 @@ pub fn tick(inner: &Arc<Inner>) {
         for a in &st.automations {
             for r in a.runs.iter().filter(|r| r.status == "waiting") {
                 if matches!(a.steps.get(r.at), Some(Step::AskMe { .. })) { continue }
-                if let Some(t) = task_of_run(inner, &root, &r.id).filter(|t| t.status != "sent" && t.status != "working") { report(inner, &root, &r.id, t.report.as_deref().unwrap_or(""), t.status != "done"); continue }
+                // (in a thread of its own: the run's next step may be a Claude call, and the clock must go on for the rest)
+                if let Some(t) = task_of_run(inner, &root, &r.id).filter(|t| t.status != "sent" && t.status != "working") { let (i, ro, rid) = (inner.clone(), root.clone(), r.id.clone()); std::thread::spawn(move || report(&i, &ro, &rid, t.report.as_deref().unwrap_or(""), t.status != "done")); continue }
                 if let Some(Step::WaitReport { minutes }) = a.steps.get(r.at) { if r.wait_since > 0 && *minutes > 0 && now.saturating_sub(r.wait_since) > *minutes as u64 * 60_000 { finish(inner, &root, &a.id, &r.id, "failed", &format!("No report within {minutes} min")); } }
             }
         }

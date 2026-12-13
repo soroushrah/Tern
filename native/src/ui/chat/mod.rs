@@ -294,6 +294,11 @@ impl Workspace {
     pub fn open_mention(&mut self, m: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(root) = self.project().map(|p| p.root.clone()) else { return };
         let path = m.trim_start_matches('@').split(':').next().unwrap_or("");
+        // a project on another machine: its own paths (absolute there, or relative to the project), opened there
+        if let Some((id, _)) = crate::core::remote::split(&root) {
+            let full = if path.starts_with('/') { crate::core::remote::join(id, path) } else { format!("{root}/{path}") };
+            self.open_file(&full, window, cx); return
+        }
         let full = if path.starts_with('/') { path.to_string() } else { format!("{root}/{path}") };
         if std::path::Path::new(&full).is_file() { self.open_file(&full, window, cx); } else { self.flash(&format!("{path} was not found"), cx); }
     }
@@ -565,6 +570,9 @@ impl Workspace {
                 .when(renaming.is_none(), |d| d.child(div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(x.title.clone())))
                 .when_some(renaming.clone(), |d, inp| d.max_w(px(240.)).child(div().w(px(170.)).child(gpui_component::input::Input::new(&inp).xsmall().appearance(false))))
                 .when(x.unread, |d| d.child(div().text_color(t.clay).child("•")))
+                // the active tab's ⋯: the same menu as a right-click (Rename…, Fork, Close, Close other sessions), by a tap
+                .when(on && renaming.is_none(), |d| { let m2 = x.id.clone(); d.child(div().id(SharedString::from(format!("smore-{}", x.id))).relative().child(probe(format!("smore-{}", x.id))).rounded(px(4.)).px(px(2.)).text_color(t.fa).hover(|s| s.bg(t.bd2)).child("⋯")
+                    .on_click(cx.listener(move |w, e: &gpui_kit::ClickEvent, _, cx| { cx.stop_propagation(); w.chat.sess_menu = Some((m2.clone(), e.position())); cx.notify(); }))) })
                 .child(div().id(SharedString::from(format!("sx-{}", x.id))).relative().child(probe(format!("sx-{}", x.id))).rounded(px(4.)).flex().text_color(t.fa).when(!on, |d| d.invisible().group_hover(SharedString::from(format!("stab-{}", x.id)), |s| s.visible())).hover(|s| s.bg(t.bd2))
                     .child(icon("x", 12., t.fa)).on_click(cx.listener(move |w, _, _, cx| { cx.stop_propagation(); w.close_session(&close, cx); })))
                 .on_click(cx.listener(move |w, e: &gpui_kit::ClickEvent, window, cx| { if w.chat.sess_rename.as_ref().is_some_and(|(s, _)| *s == ren) { return } if e.click_count() >= 2 { w.start_rename(&ren, window, cx); } else { w.set_session(&id, cx); } }))
@@ -825,7 +833,7 @@ impl Workspace {
         let key = (s.convo.turns, s.convo.status);
         if is_busy(s) || self.panes_ui.get(sid).is_some_and(|u| u.status_key == key) { return }
         if let Some(u) = self.ui(sid) { u.status_key = key; }
-        let home = crate::backend::extras::home(); let root = self.proj_of(sid).map(|p| p.root.clone()).unwrap_or_default(); let cwd = self.cwd_for(sid);
+        let home = crate::backend::extras::claude_home(); let root = self.proj_of(sid).map(|p| p.root.clone()).unwrap_or_default(); let cwd = self.cwd_for(sid);
         let j = serde_json::json!({ "session_id": s.convo.cli_id, "model": { "id": s.convo.model, "display_name": s.convo.model }, "workspace": { "current_dir": cwd, "project_dir": root }, "cost": { "total_cost_usd": s.convo.cost }, "version": s.convo.info.as_ref().and_then(|i| i.version.clone()) }).to_string();
         let sid = sid.to_string();
         cx.spawn(async move |w, cx| {
@@ -866,7 +874,8 @@ impl Workspace {
                     .on_mouse_move(cx.listener(move |w, _, _, cx| { if let Some(u) = w.ui(&s1) { if u.sel != i { u.sel = i; cx.notify(); } } }))
                     .on_click(cx.listener(move |w, _, window, cx| w.pick_command(&s2, &nm, window, cx)))
             }).collect::<Vec<_>>();
-            d = d.child(div().absolute().occlude().left(px(10.)).right(px(10.)).bottom(px(if multi { 60. } else { 130. })).max_h(px(360.)).flex().flex_col().bg(t.modal).border_1().border_color(t.bd2).rounded(px(14.)).shadow_lg().overflow_hidden()
+            let sd = sid.clone();
+            d = d.child(div().absolute().occlude().on_mouse_down_out(cx.listener(move |w, _, _, cx| { if let Some(u) = w.ui(&sd) { u.dismissed = true; } cx.notify(); })).left(px(10.)).right(px(10.)).bottom(px(if multi { 60. } else { 130. })).max_h(px(360.)).flex().flex_col().bg(t.modal).border_1().border_color(t.bd2).rounded(px(14.)).shadow_lg().overflow_hidden()
                 .child(div().id("smlist").flex().flex_col().p(px(6.)).overflow_y_scroll().child(div().flex_none().flex().flex_col().gap(px(2.)).children(list)))
                 .child(div().flex().items_center().gap(px(12.)).px(px(12.)).py(px(8.)).border_t_1().border_color(t.bd).text_size(px(12.5)).text_color(t.mu)
                     .child(div().flex().gap(px(3.)).child(kbd(t, "↑↓")).child("navigate")).child(div().flex().gap(px(3.)).child(kbd(t, "⏎")).child("select")).child(div().flex().gap(px(3.)).child(kbd(t, "esc")).child("close")).child(div().flex_1()).child(format!("{n} command{}", if n > 1 { "s" } else { "" }))));
@@ -879,7 +888,8 @@ impl Workspace {
                     .on_mouse_move(cx.listener(move |w, _, _, cx| { if let Some(u) = w.ui(&s1) { if u.sel != i { u.sel = i; cx.notify(); } } }))
                     .on_click(cx.listener(move |w, _, window, cx| { let t = regex::Regex::new(r"@([^\s@]*)$").unwrap().replace(&w.draft(&s2), format!("@{f2} ")).to_string(); w.set_text(&s2, &t, window, cx); }))
             }).collect::<Vec<_>>();
-            d = d.child(div().absolute().occlude().left(px(10.)).right(px(10.)).bottom(px(if multi { 60. } else { 130. })).flex().flex_col().p(px(6.)).bg(t.modal).border_1().border_color(t.bd2).rounded(px(14.)).shadow_lg().children(list));
+            let sd = sid.clone();
+            d = d.child(div().absolute().occlude().on_mouse_down_out(cx.listener(move |w, _, _, cx| { if let Some(u) = w.ui(&sd) { u.dismissed = true; } cx.notify(); })).left(px(10.)).right(px(10.)).bottom(px(if multi { 60. } else { 130. })).flex().flex_col().p(px(6.)).bg(t.modal).border_1().border_color(t.bd2).rounded(px(14.)).shadow_lg().children(list));
         }
         if !s.convo.tasks.is_empty() {
             d = d.child(wrap(div().flex().gap(px(6.)).flex_wrap().children(s.convo.tasks.iter().map(|tk| { let (s1, id) = (sid.clone(), tk.id.clone()); achip(t, SharedString::from(format!("task-{}", tk.id))).child(div().size(px(8.)).rounded(px(4.)).bg(t.clay)).child(if tk.description.is_empty() { tk.kind.clone() } else { tk.description.clone() }).on_click(cx.listener(move |w, _, _, cx| { if let Some(u) = w.ui(&s1) { u.task = Some(id.clone()); } w.open_screen(&s1, "task", cx); })) })).into_any_element()));
@@ -980,6 +990,12 @@ impl Workspace {
                 .tooltip({ let f = folder.clone(); move |window, cx| gpui_component::tooltip::Tooltip::new(format!("Working folder: {f}")).build(window, cx) }).on_click(on!(|w, s, _, cx| w.open_screen(s, "folder", cx))))
             .when(fit == Fit::Tiny, |d| d.child(chipb("more").when(more_open, |d| d.bg(t.sel_soft).text_color(t.tx)).child("⋯").tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Dictate, restart, improve, expand, search").build(window, cx))
                 .on_click(on!(|w, s, _, cx| { if let Some(u) = w.ui(s) { u.more_menu = !u.more_menu; } cx.notify(); }))))
+            // attach a picture or a file from anywhere (as a drop or a paste does): the standard file picker
+            .child(ghostb("attach", "Attach a picture or a file").child("📎").on_click(on!(|w, s, _, cx| {
+                let rx = cx.prompt_for_paths(gpui_kit::PathPromptOptions { files: true, directories: false, multiple: true, prompt: Some("Attach".into()) });
+                let s2 = s.to_string();
+                cx.spawn(async move |w, cx| { if let Ok(Ok(Some(paths))) = rx.await { let _ = w.update(cx, |w, cx| w.attach_paths(&s2, &paths, cx)); } }).detach();
+            })))
             .when(fit != Fit::Tiny, |d| d.child(ghostb("mic", "Dictate").child("🎙").on_click(on!(|w, s, window, cx| w.toggle_voice(s, window, cx)))))
             .when(fit != Fit::Tiny, |d| d.child(ghostb("restart", "Restart Claude (same conversation)").child("↻").on_click(on!(|w, s, _, cx| w.restart_session(s, cx)))))
             .when(s.convo.cli_id.is_some() && !cli, |d| d.child(ghostb("toterm", "Continue in a terminal").child(icon("term", 13., t.mu)).on_click(on!(|w, s, _, cx| w.continue_in_terminal(s, cx)))))
@@ -1024,7 +1040,9 @@ impl Workspace {
             .when(!imgs.is_empty(), |d| d.child(div().flex().gap(px(6.)).flex_wrap().px(px(8.)).pt(px(6.)).children(imgs.iter().enumerate().map(|(i, u)| { let s1 = sid.clone(); div().relative().h(px(48.)).rounded(px(7.)).bg(t.chip).flex().items_center().when_some(rows::image_of(u), |d, im| d.child(gpui_kit::img(gpui_kit::ImageSource::Image(im)).h(px(48.)).rounded(px(7.))))
                 .child(div().id(SharedString::from(format!("rmimg-{i}"))).absolute().top(px(-5.)).right(px(-5.)).size(px(16.)).rounded(px(8.)).bg(t.bg).flex().items_center().justify_center().text_size(px(11.)).child("✕").on_click(cx.listener(move |w, _, _, cx| { if let Some(u) = w.ui(&s1) { if i < u.imgs.len() { u.imgs.remove(i); } } cx.notify(); }))) }))))
             .child(div().relative().font_family(chat_font(&self.saved.settings.chat_font)).text_size(px(size)).line_height(px(size * 1.6))
-                .when_some(ghost, |d, g| d.child(div().absolute().top(px(2.)).left(px(4.)).right(px(4.)).pr(px(36.)).text_color(t.tx).opacity(0.5).max_h(px(size * 3.3)).overflow_hidden().child(g).child(div().absolute().right_0().top(px(3.)).child(kbd(t, "→")))))
+                .when_some(ghost, |d, g| d.child(div().absolute().top(px(2.)).left(px(4.)).right(px(4.)).pr(px(36.)).text_color(t.tx).opacity(0.5).max_h(px(size * 3.3)).overflow_hidden().child(g).child(div().id(SharedString::from(format!("take-sug-{sid}"))).relative().child(probe(format!("take-sug-{sid}"))).absolute().right_0().top(px(1.)).cursor_pointer().child(kbd(t, "→"))
+                    // a tap on → takes the suggestion (as → or Tab does)
+                    .on_click(on!(|w, s, window, cx| { if let Some(g) = w.sess(s).and_then(|x| x.convo.suggestion.clone()) { w.set_text(s, &g, window, cx); if let Some(x) = w.sess_mut(s) { x.convo.suggestion = None; } cx.notify(); } })))))
                 .child({ let (ws, s9) = (cx.weak_entity(), sid.clone()); Textarea::new(&input).appearance(false).aria_label("Ask Claude").text_size(px(size)).on_paste(move |item, _window, cx| {
                     let mut images = vec![]; let mut paths = vec![];
                     for e in item.entries() { match e { gpui_kit::ClipboardEntry::Image(im) => images.push(rows::data_url(im.format, &im.bytes)), gpui_kit::ClipboardEntry::ExternalPaths(p) => paths.extend(p.paths().iter().cloned()), _ => {} } }

@@ -229,7 +229,9 @@ pub fn msg_row(t: &Theme, m: &Msg, c: &RowCtx, cx: &mut App) -> Option<AnyElemen
             let small = |id: &str, label: &'static str| div().id(eid(&c.sid, idx, id)).relative().when(acts, |d| d.child(probe(format!("ua-{id}-{idx}")))).px(px(6.)).py(px(1.)).rounded(px(6.)).bg(t.bg).border_1().border_color(t.bd).text_color(t.mu).text_size(px(12.)).child(label);
             // its buttons under the bubble, never on its text: in the flow for the last message and the one tapped,
             // below it on hover for the others (as Claude's own apps do)
-            let row = div().flex().gap(px(4.)).child(small("rew", "Rewind").on_click(rew)).child(small("edit", "Edit").on_click(edit));
+            let t3 = text.clone();
+            let copy = act(&c.ws, move |w, _, cx| { cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(t3.clone())); w.flash("Copied", cx); });
+            let row = div().flex().gap(px(4.)).child(small("copy", "Copy").on_click(copy)).child(small("rew", "Rewind").on_click(rew)).child(small("edit", "Edit").on_click(edit));
             div().w_full().flex().flex_col().items_end().relative().group(group.clone())
                 .pb(px(2.))
                 .child(

@@ -83,7 +83,7 @@ later ones are members (`tern-server devices` lists them; `tern-server role <dev
 | `PtyOpen` | `tid`, `cwd`, `cmd`, `rows`, `cols`, `task_env`, … | a terminal; its output comes as `Ev` with `sid` = `tid`, `Bytes` |
 | `ProcOpen` | `tid`, `bin`, `args`, `cwd` | a program with pipes (a language server), same output |
 | `PtyIn` / `PtyResize` | `tid`, `data` / `rows`, `cols` | ok |
-| `Start` | `sid`, `cwd`, `opts` (what the session wants: `mode`, `model`, `effort`, `resume`, `fork`, `add_dirs`, `db_tools`, `chrome`, `suggest`); `args` and `model` only for machines before 0.7.0 | starts Claude Code (stream-json): `{"started": true, "epoch": n}`, or attaches to it if running: `{"attached": true, "next": seq, "epoch": n}` |
+| `Start` | `sid`, `cwd`, `opts` (what the session wants: `mode`, `model`, `effort`, `resume`, `fork`, `add_dirs`, `db_tools`, `chrome`, `suggest`, and what it belongs to: `project`, `title`, `role`); `args` and `model` only for machines before 0.7.0 | starts Claude Code (stream-json): `{"started": true, "epoch": n}`, or attaches to it if running: `{"attached": true, "next": seq, "epoch": n}` |
 | `Send` | `sid`, `line` | a stream-json line to that Claude |
 | `Stop` | `sid` | ok |
 | `Attach` | `sid`, `after`, `epoch` | the session's events after `after` again; `JOIN` (2^64−1) = as it is now; another process than `epoch`: `{"restarted": true}` |
@@ -119,7 +119,10 @@ Paths are the destination's own (absolute). `text_hash(t)` = `"s1:" + hex(SHA-25
 - **Showing a session:** `conversation` {sid}: its messages, as `core/claude.rs` `Msg` serializes them: objects with
   `kind` = user, text, thinking, tool, error, notice, perm, ask, plan, turn or checkpoint and that kind's fields. A
   client shows each message it knows and skips a kind it does not (a newer machine may add kinds).
-- **The machine's health:** `machine` (load, processors, memory, the home folder's disk, sessions running and working).
+- **The machine's health:** `machine` (load, processors, memory, the home folder's disk and `disk_low`, sessions
+  running and working; on a Tern Server also `server`, `browser` and `browser_missing`).
+- **Claude's browser (0.7.1):** `browser_set` {on} (a Tern Server's owners: Playwright MCP with headless Chromium for
+  every session started there; the install goes on in the background and is announced in the projects' notices).
 - **The person:** `my_key` (their Claude API key, held in memory only), `my_zone` (their time zone), `usage`.
 - **The machine:** `health` (Claude Code installed, version, signed in), `update`, `run_info`, `shell`, `trust`,
   `claude_setup_put` (owners), `checkpoint_create` / `checkpoint_restore` / `checkpoint_files`, `commit`,

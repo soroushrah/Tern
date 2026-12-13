@@ -11,7 +11,7 @@ use serde_json::json;
 #[action(namespace = tern, no_json)]
 pub struct RunAction { pub id: String }
 
-pub const EDITOR_IDS: [&str; 24] = ["Find", "Replace", "GotoLine", "CommentByLineComment", "EditorDuplicate", "EditorDeleteLine", "EditorSelectWord", "EditorUnSelectWord", "SelectNextOccurrence", "MoveLineUp", "MoveLineDown", "MoveStatementUp", "MoveStatementDown",
+pub const EDITOR_IDS: [&str; 31] = ["QuickJavaDoc", "EditCopy", "EditCut", "EditPaste", "EditUndo", "EditRedo", "EditSelectAll", "Find", "Replace", "GotoLine", "CommentByLineComment", "EditorDuplicate", "EditorDeleteLine", "EditorSelectWord", "EditorUnSelectWord", "SelectNextOccurrence", "MoveLineUp", "MoveLineDown", "MoveStatementUp", "MoveStatementDown",
     "GotoDeclaration", "GotoImplementation", "FindUsages", "RenameElement", "ParameterInfo", "CodeCompletion", "GotoNextError", "GotoPreviousError", "EditorJoinLines", "CollapseRegion", "ExpandRegion"];
 
 /// Bind the keymap: editor commands inside the code editor; the rest everywhere (and inside the editor too, so its
@@ -137,6 +137,9 @@ impl Workspace {
     }
 
     fn editor_cmd(&mut self, id: &str, path: &str, st: &Entity<EditorState>, window: &mut Window, cx: &mut Context<Self>) {
+        // the Edit menu's commands, also from Find Action (a tap: no menu bar or keys needed): sent to the file's editor
+        let edit: Option<Box<dyn gpui_kit::Action>> = match id { "EditCopy" => Some(Box::new(gpui_component::input::Copy)), "EditCut" => Some(Box::new(gpui_component::input::Cut)), "EditPaste" => Some(Box::new(gpui_component::input::Paste)), "EditUndo" => Some(Box::new(gpui_component::input::Undo)), "EditRedo" => Some(Box::new(gpui_component::input::Redo)), "EditSelectAll" => Some(Box::new(gpui_component::input::SelectAll)), _ => None };
+        if let Some(a) = edit { let f = gpui_kit::Focusable::focus_handle(st.read(cx), cx); window.focus(&f, cx); window.dispatch_action(a, cx); let _ = path; return }
         let text = st.read(cx).value().to_string(); let sel = st.read(cx).selected_range();
         let line_start = |o: usize| text[..o.min(text.len())].rfind('\n').map(|i| i + 1).unwrap_or(0);
         let line_end = |o: usize| text[o.min(text.len())..].find('\n').map(|i| o + i).unwrap_or(text.len());
@@ -196,7 +199,7 @@ impl Workspace {
                 let t = if id == "GotoNextError" { ranges.iter().copied().filter(|&o| o > sel.start).min().or(ranges.iter().copied().min()) } else { ranges.iter().copied().filter(|&o| o < sel.start).max().or(ranges.iter().copied().max()) };
                 match t { Some(o) => st.update(cx, |x, cx| x.set_selected_range(o..o, cx)), None => self.flash("No problems in this file", cx) }
             }
-            "GotoImplementation" | "FindUsages" | "RenameElement" | "ParameterInfo" => self.lsp_cmd(id, path, st, window, cx),
+            "GotoImplementation" | "FindUsages" | "RenameElement" | "ParameterInfo" | "QuickJavaDoc" => self.lsp_cmd(id, path, st, window, cx),
             _ => {}
         }
         st.update(cx, |s, cx| s.focus(window, cx));
@@ -227,7 +230,7 @@ impl Workspace {
         let pos = text.offset_to_position(off); let uri = crate::core::lsp::uri_of(path);
         let base = json!({"textDocument": {"uri": uri}, "position": {"line": pos.line, "character": pos.character}});
         if id == "RenameElement" { self.rename_at = Some((path.to_string(), pos.line, pos.character)); self.open_overlay("rename", window, cx); return }
-        let (method, params) = match id { "GotoImplementation" => ("textDocument/implementation", base), "FindUsages" => ("textDocument/references", { let mut b = base; b["context"] = json!({"includeDeclaration": true}); b }), _ => ("textDocument/signatureHelp", base) };
+        let (method, params) = match id { "GotoImplementation" => ("textDocument/implementation", base), "FindUsages" => ("textDocument/references", { let mut b = base; b["context"] = json!({"includeDeclaration": true}); b }), "QuickJavaDoc" => ("textDocument/hover", base), _ => ("textDocument/signatureHelp", base) };
         let rx = srv.request(method, params); let id = id.to_string();
         cx.spawn_in(window, async move |w, cx| {
             let r = rx.await;
@@ -235,6 +238,9 @@ impl Workspace {
                 let v = match r { Ok(Ok(v)) => v, Ok(Err(e)) => { w.flash(&e, cx); return } Err(_) => return };
                 let locs: Vec<(String, usize, String)> = v.as_array().cloned().unwrap_or_else(|| if v.is_object() { vec![v.clone()] } else { vec![] }).iter().filter_map(|l| { let uri = l["uri"].as_str().or(l["targetUri"].as_str())?; let r = if l["range"].is_object() { &l["range"] } else { &l["targetSelectionRange"] }; let p = crate::core::lsp::path_of(uri); let line = r["start"]["line"].as_u64()? as usize + 1; let t = std::fs::read_to_string(&p).ok().and_then(|t| t.lines().nth(line - 1).map(|s| s.trim().to_string())).unwrap_or_default(); Some((p, line, t)) }).collect();
                 match id.as_str() {
+                    // what a mouse hover shows, by a tap (Find Action) or ⌃J: the symbol's documentation
+                    "QuickJavaDoc" => { let c = &v["contents"]; let text = match c { serde_json::Value::String(s) => s.clone(), serde_json::Value::Array(a) => a.iter().map(|x| x.as_str().map(str::to_string).unwrap_or_else(|| x["value"].as_str().unwrap_or("").to_string())).collect::<Vec<_>>().join("\n\n"), _ => c["value"].as_str().unwrap_or("").to_string() };
+                        if text.trim().is_empty() { w.flash("No documentation here", cx); } else { w.param_info = Some(text.trim().chars().take(1500).collect()); cx.notify(); } }
                     "ParameterInfo" => { let sig = v["signatures"][v["activeSignature"].as_u64().unwrap_or(0) as usize]["label"].as_str().unwrap_or("").to_string(); if sig.is_empty() { w.flash("No parameter info here", cx); } else { w.param_info = Some(sig); cx.notify(); } }
                     _ if locs.is_empty() => w.flash(if id == "FindUsages" { "No usages found" } else { "No implementation found" }, cx),
                     _ if locs.len() == 1 && id == "GotoImplementation" => { let (p, l, _) = locs[0].clone(); w.open_file(&p, window, cx); w.goto_line(&p, l, window, cx); }

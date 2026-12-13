@@ -34,6 +34,10 @@ pub struct Workspace {
     pub show_term: bool,
     pub center: Center,
     pub toast: Option<SharedString>,
+    /// the message has an Undo button (a file moved to the Trash: put back by a tap, not only ⌘Z)
+    pub toast_undo: bool,
+    /// the terminal's row of keys (Esc, Tab, ^C, arrows, Paste…) is shown
+    pub term_keys: bool,
     pub tree: TreeState,
     pub editors: Editors,
     pub engines: std::sync::Arc<crate::core::engine::Engines>,
@@ -239,7 +243,7 @@ impl Workspace {
             // back from installing or signing in elsewhere: look again
             if w.window_active && w.chat.health.as_ref().is_some_and(|h| !h.ok()) { w.check_claude_health(cx); } if !w.window_active && w.saved.settings.auto_save { w.flush_saves(cx); } }).detach();
         let show_claude = saved.layout.claude_open;
-        let mut w = Workspace { saved, show_claude, show_term: false, center: Center::Editor, toast: None, tree: TreeState::default(), editors: Editors::default(),
+        let mut w = Workspace { saved, show_claude, show_term: false, center: Center::Editor, toast: None, toast_undo: false, term_keys: false, tree: TreeState::default(), editors: Editors::default(),
             engines: std::sync::Arc::new(crate::core::engine::Engines::default()), tx, chat: Default::default(), panes_ui: Default::default(), mode_gen: Default::default(), window_active: true,
             slash_cache: Default::default(), review: None, review_ui: None, review_nonce: 0, confirm_bypass: false, confirm_bypass_for: None, cli_surfaces: Default::default(), focus_later: None,
             terms: vec![], active_term: None, term_last: Default::default(), term_max: false, term_auto_full: false, term_rename: None, term_rename_sub: None, term_tx, reload_pending: false, remote: Default::default(), db: Default::default(), quit_ask: false, files: Default::default(), agents: Default::default(), auto: Default::default(), docker: Default::default(), web: Default::default(), overlay: None, retheme: false, last_shift: 0, resizing: None, lsp: Default::default(), lsp_tx, lsp_status: Default::default(), lsp_diag: Default::default(), keymap: vec![], keymap_source: String::new(), key_rec: None, sel_stack: Default::default(), rename_at: None, param_info: None, nav: vec![], nav_idx: 0, tree_focus: cx.focus_handle(), mem_used_pct: 0, mem_polling: false, ask_pop: None, ask_seen: None, term_just_selected: None, upd: Default::default(), choice: None, popup: None, run_info: Default::default() };
@@ -316,6 +320,7 @@ impl Workspace {
     }
     pub fn project_mut(&mut self) -> Option<&mut Project> { let id = self.saved.active_id.clone()?; self.saved.projects.iter_mut().find(|p| p.id == id) }
     pub fn flash(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.toast_undo = false;
         self.toast = Some(text.to_string().into()); cx.notify();
         let shown = self.toast.clone();
         cx.spawn(async move |w, cx| { cx.background_executor().timer(std::time::Duration::from_millis(2400)).await; let _ = w.update(cx, |w, cx| { if w.toast == shown { w.toast = None; cx.notify(); } }); }).detach();
@@ -615,6 +620,8 @@ impl Workspace {
             .child(div().flex_1())
             .when_some(lang, |d, l| d.child(format!("Ln {line}, Col {col}")).child("UTF-8").child(l))
             .when_some(self.toast.clone(), |d, x| d.child(div().text_color(t.green).child(x)))
+            .when(self.toast_undo && self.toast.is_some(), |d| d.child(div().id("toast-undo").relative().child(probe("toast-undo")).cursor_pointer().px(px(8.)).h(px(20.)).flex().items_center().rounded(px(5.)).bg(t.chip).text_size(px(12.)).child("Undo")
+                .on_click(cx.listener(|w, _, _, cx| { w.toast = None; w.toast_undo = false; w.files_undo(cx); }))))
             .into_any_element()
     }
 
@@ -688,7 +695,9 @@ impl Workspace {
         let on = self.resizing.is_some_and(|r| r.0 == which); let col = t.bd2;
         div().id(SharedString::from(format!("rz-{which}"))).relative().child(probe(format!("rz-{which}"))).flex_none().when(x, |d| d.w(px(8.)).h_full().cursor_col_resize()).when(!x, |d| d.h(px(8.)).w_full().cursor_row_resize())
             .flex().items_center().justify_center().group(SharedString::from(format!("rz-{which}")))
-            .child(div().rounded(px(2.)).when(x, |d| d.w(px(2.)).h(px(40.))).when(!x, |d| d.h(px(2.)).w(px(40.))).when(on, |d| d.bg(col)).group_hover(SharedString::from(format!("rz-{which}")), move |s| s.bg(col)))
+            // always a faint bar (it can be found without a mouse over it), and a grab area wider than the gap (a finger)
+            .child(div().rounded(px(2.)).when(x, |d| d.w(px(2.)).h(px(40.))).when(!x, |d| d.h(px(2.)).w(px(40.))).bg(t.bd).when(on, |d| d.bg(col)).group_hover(SharedString::from(format!("rz-{which}")), move |s| s.bg(col)))
+            .child(div().absolute().when(x, |d| d.top_0().bottom_0().left(px(-4.)).right(px(-4.))).when(!x, |d| d.left_0().right_0().top(px(-4.)).bottom(px(-4.))))
             .on_mouse_down(gpui_kit::MouseButton::Left, cx.listener(move |w, e: &gpui_kit::MouseDownEvent, _, cx| {
                 let l = &w.saved.layout; let size = match which { "tree" => l.tree, "db" => l.db, "claude" => l.claude, "term" => l.term, _ => l.claude_h };
                 w.resizing = Some((which, if x { f32::from(e.position.x) } else { f32::from(e.position.y) }, size)); cx.stop_propagation(); cx.notify(); }))

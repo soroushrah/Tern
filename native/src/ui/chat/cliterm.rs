@@ -308,6 +308,24 @@ impl Workspace {
         match key.strip_prefix("cli:") { Some(sid) => self.cli_surfaces.get_mut(sid), None => self.terms.iter_mut().find(|t| t.id == key).map(|t| &mut t.surf) }
     }
     /// Bytes to the program in a terminal surface.
+    /// Keys a screen without a keyboard needs (a tablet; the on-screen keyboard has no Esc, Tab, Ctrl or arrows), and
+    /// Paste, Copy and paging back: a row of buttons under a terminal (as tablet terminals do).
+    pub fn term_keys_row(&self, t: &Theme, key: String, cx: &mut Context<Self>) -> AnyElement {
+        let keys: [(&str, &str, &str); 9] = [("Esc", "\x1b", "esc"), ("Tab", "\t", "tab"), ("^C", "\x03", "ctrlc"), ("←", "\x1b[D", "left"), ("↑", "\x1b[A", "up"), ("↓", "\x1b[B", "down"), ("→", "\x1b[C", "right"), ("⏎", "\r", "enter"), ("^D", "\x04", "ctrld")];
+        let b = |id: String, label: &str| div().id(SharedString::from(id.clone())).relative().child(crate::ui::kit::probe(id)).cursor_pointer().h(px(26.)).min_w(px(30.)).px(px(8.)).flex().items_center().justify_center().rounded(px(6.)).bg(t.chip).text_size(px(12.5)).text_color(t.tx).child(label.to_string());
+        let mut row = div().flex_none().flex().flex_wrap().gap(px(4.)).px(px(8.)).py(px(5.)).border_t_1().border_color(t.bd);
+        for (label, bytes, id) in keys {
+            let (k, by) = (key.clone(), bytes.to_string());
+            row = row.child(b(format!("tk-{id}"), label).on_click(cx.listener(move |w, _, _, _| { if let Some(p) = w.term_parser(&k) { p.set_scrollback(0); } w.term_send(&k, &by); })));
+        }
+        let (k1, k2, k3, k4) = (key.clone(), key.clone(), key.clone(), key.clone());
+        row.child(div().w(px(8.)))
+            .child(b("tk-paste".into(), "Paste").on_click(cx.listener(move |w, _, _, cx| { let t = cx.read_from_clipboard().and_then(|c| c.text()).unwrap_or_default(); if t.is_empty() { return } let br = w.term_parser(&k1).is_some_and(|p| p.screen().bracketed_paste()); w.term_send(&k1, &if br { format!("\x1b[200~{t}\x1b[201~") } else { t }); })))
+            .child(b("tk-copy".into(), "Copy").on_click(cx.listener(move |w, _, _, cx| { let sel = w.term_surface(&k2).and_then(|s| s.sel); match (sel, w.term_parser(&k2)) { (Some(sel), Some(p)) => { let t = selected_text(p, sel); cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(t)); w.flash("Copied", cx); } _ => w.flash("Select text in the terminal first (drag over it)", cx) } })))
+            .child(b("tk-pgup".into(), "⇞").on_click(cx.listener(move |w, _, _, cx| { if let Some(p) = w.term_parser(&k3) { let rows = p.screen().size().0 as i64; scroll_view(p, rows - 2); } cx.notify(); })))
+            .child(b("tk-pgdn".into(), "⇟").on_click(cx.listener(move |w, _, _, cx| { if let Some(p) = w.term_parser(&k4) { let rows = p.screen().size().0 as i64; scroll_view(p, -(rows - 2)); } cx.notify(); })))
+            .into_any_element()
+    }
     pub fn term_send(&mut self, key: &str, b: &str) {
         match key.strip_prefix("cli:") {
             Some(sid) => { if std::env::var("TERN_NO_ENGINE").is_ok() { self.chat.test_sent.push(format!("keys:{b}")); } let _ = self.engines.keys(sid, b); }

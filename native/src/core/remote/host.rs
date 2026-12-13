@@ -476,9 +476,13 @@ async fn handle(inner: &Arc<Inner>, guest: &str, no: u64, tx: &mpsc::UnboundedSe
             let resume = arg_after(&args, "--resume");
             // Tern's hidden helpers are not sessions anyone shows
             if sid.contains('~') { return Ok(json!({ "started": true, "epoch": epoch })) }
+            // what the typed start says it belongs to (G2: no later note needed)
+            let (tp, tt, tr) = opts.as_ref().map(|o| (o.project.clone(), o.title.clone(), o.role.clone())).unwrap_or_default();
+            let tp = if tp.starts_with('/') && !tp.split('/').any(|c| c == "..") { tp } else { String::new() };
+            let tt: String = tt.chars().filter(|c| !c.is_control()).take(80).collect();
             reg_edit(inner, |v| match v.iter_mut().find(|e| e.sid == sid) {
-                Some(e) => { e.cwd = cwd.clone(); e.last = now; e.by_id = guest.to_string(); e.account = account.clone(); if !model.is_empty() { e.model = model.clone(); } if !effort.is_empty() { e.effort = effort.clone(); } if !mode.is_empty() { e.mode = mode.clone(); } if !resume.is_empty() { e.claude_id = resume.clone(); } }
-                None => v.push(RegEntry { sid: sid.clone(), cwd: cwd.clone(), model: model.clone(), effort, mode, claude_id: resume, last: now, by, by_id: guest.to_string(), account: account.clone(), ..Default::default() }),
+                Some(e) => { if !tp.is_empty() { e.project = tp.clone(); } if !tt.is_empty() { e.title = tt.clone(); } if !tr.is_empty() { e.role = tr.clone(); } e.cwd = cwd.clone(); e.last = now; e.by_id = guest.to_string(); e.account = account.clone(); if !model.is_empty() { e.model = model.clone(); } if !effort.is_empty() { e.effort = effort.clone(); } if !mode.is_empty() { e.mode = mode.clone(); } if !resume.is_empty() { e.claude_id = resume.clone(); } }
+                None => v.push(RegEntry { sid: sid.clone(), cwd: cwd.clone(), model: model.clone(), effort, mode, claude_id: resume, last: now, by, by_id: guest.to_string(), account: account.clone(), project: tp.clone(), title: tt.clone(), role: tr.clone(), ..Default::default() }),
             });
             json!({ "started": true, "epoch": epoch })
         }
@@ -1155,7 +1159,7 @@ fn spawn_claude(inner: &Arc<Inner>, key: &str, sid: &str, args: &[String], cwd: 
     let claude = if std::path::Path::new(&inner.claude).exists() { inner.claude.clone() } else { crate::backend::claude_bin() };
     let mut cmd = Command::new(&claude); cred_env(&mut cmd, cred);
     let mut child = cmd.args(&args).current_dir(cwd).env("PATH", path).env("TERN_SESSION_MODEL", model).envs(crate::core::engine::STREAM_ENV)
-        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| format!("Could not start claude on the other Mac: {e}"))?;
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| if !std::path::Path::new(cwd).is_dir() { format!("The folder {cwd} is not there on {} (moved or deleted?)", inner.name) } else { format!("Could not start claude on {}: {e}", inner.name) })?;
     let pid = child.id();
     let (stdout, stderr) = (child.stdout.take().unwrap(), child.stderr.take().unwrap());
     inner.sess.lock().unwrap().insert(key.to_string(), HostSess { cwd: String::new(), busy: false, pid, stdin: child.stdin.take().map(|s| input(Box::new(s))), pty: None, log: VecDeque::new(), next: 0, sinks: vec![(no, tx.clone())], done: false, rev: base_rev, mark: 0, waiting: vec![], last_writer: None, epoch: new_epoch(), convo: None, touched: vec![], bytes: 0, small_log: false, ended: None });
@@ -1274,8 +1278,6 @@ fn spawn_pty(inner: &Arc<Inner>, key: &str, tid: &str, cwd: &str, cmd: Option<&s
     Ok(())
 }
 
-/// A transcript small enough to send: very long texts in a line (pictures, huge tool results) left out, then the
-/// newest lines that fit in 12 MB.
 /// Load (1 minute), processors, memory (total and available, GB), the disk of the home folder (free and total, GB),
 /// and what Tern runs here now.
 pub fn machine_load(inner: &Inner) -> serde_json::Value {
@@ -1327,12 +1329,17 @@ pub(crate) fn watch_disk(inner: &Arc<Inner>) {
     if now.saturating_sub(LAST.load(std::sync::atomic::Ordering::SeqCst)) < 6 * 3600 * 1000 { return }
     let home = std::env::var("HOME").unwrap_or_else(|_| "/".into());
     let (free, total) = disk_of(&home);
-    if !disk_low(free, total) { return }
+    // the home folder's disk, and the server's own folder's when it is on another one (TERN_SERVER_DIR)
+    let sd = crate::core::server::dir();
+    let (free, total) = if disk_low(free, total) { (free, total) } else { match disk_of(&sd.to_string_lossy()) { (f, t) if disk_low(f, t) => (f, t), _ => return } };
     LAST.store(now, std::sync::atomic::Ordering::SeqCst);
     eprintln!("tern: the disk is almost full ({:.1} GB free of {:.0} GB)", free as f64 / 1_073_741_824.0, total as f64 / 1_073_741_824.0);
     let msg = format!("{:.1} GB free of {:.0} GB. Claude, git and builds fail when it is full: free some space there (old builds, logs, Docker images).", free as f64 / 1_073_741_824.0, total as f64 / 1_073_741_824.0);
     let roots: std::collections::BTreeSet<String> = reg_load(&inner.dir).into_iter().map(|e| if e.project.is_empty() { e.cwd } else { e.project }).collect();
-    for r in roots { super::serverteam::notice_root(inner, &r, &format!("{} is almost out of disk", inner.name), &msg, ""); }
+    // in every project's notices, one notification for the machine
+    let title = format!("{} is almost out of disk", inner.name);
+    for r in roots { super::serverteam::notice_quiet(inner, &r, &title, &msg); }
+    notify_ui(inner, &title, &msg);
 }
 /// A session's conversation from Claude's transcript here (fitted like the transcript: long outputs cut, the oldest
 /// messages left out when it is too large to send).
@@ -1341,6 +1348,8 @@ pub fn conversation_of(e: &RegEntry) -> Vec<crate::core::claude::Msg> {
     let lines = fit_transcript(crate::core::files::transcript(&e.cwd, &e.claude_id));
     crate::core::claude::msgs_from_transcript(&lines, &e.cwd)
 }
+/// A transcript small enough to send: very long texts in a line (pictures, huge tool results) left out, then the
+/// newest lines that fit in 12 MB.
 pub fn fit_transcript(lines: Vec<String>) -> Vec<String> {
     const LINE: usize = 256 * 1024; const PART: usize = 64 * 1024; const ALL: usize = 12 * 1024 * 1024;
     fn cut(v: &mut serde_json::Value) { match v { serde_json::Value::String(t) if t.len() > PART => *t = "[left out: too large to show]".into(), serde_json::Value::Array(a) => a.iter_mut().for_each(cut), serde_json::Value::Object(o) => o.values_mut().for_each(cut), _ => {} } }

@@ -151,7 +151,7 @@ pub type SetupFile = (String, String, u32, bool);
 /// Settings that are a login or point at this Mac, never copied: keys and tokens (`env`), helpers that print a key,
 /// hooks and a status line (commands with this Mac's paths, run for everyone there), and what lets Claude do more
 /// without asking (`permissions.allow`, `defaultMode`, `additionalDirectories`).
-const LEFT_OUT: &[&str] = &["env", "apiKeyHelper", "awsAuthRefresh", "awsCredentialExport", "gcpAuthRefresh", "otelHeadersHelper", "hooks", "statusLine", "forceLoginMethod", "forceLoginOrgUUID"];
+const LEFT_OUT: &[&str] = &["env", "apiKeyHelper", "awsAuthRefresh", "awsCredentialExport", "gcpAuthRefresh", "otelHeadersHelper", "hooks", "statusLine", "forceLoginMethod", "forceLoginOrgUUID", "enableAllProjectMcpServers", "skipDangerousModePermissionPrompt", "fileSuggestion"];
 /// Settings as they may go to a server, and the names left out.
 pub fn safe_settings(v: &serde_json::Value) -> (serde_json::Value, Vec<String>) {
     let mut v = v.clone(); let mut out = vec![];
@@ -181,6 +181,7 @@ pub fn setup_files_ex(home: &std::path::Path) -> (Vec<SetupFile>, Vec<String>) {
                 out.push((rel, serde_json::to_string_pretty(&v).unwrap_or_default(), mode, false));
             }
             Ok(t) => out.push((rel, t, mode, false)),
+            Err(_) if rel == "settings.json" => skipped.push("settings.json (not plain text)".into()),
             Err(e) => { use base64::Engine; out.push((rel, base64::engine::general_purpose::STANDARD.encode(e.into_bytes()), mode, true)); }
         }
     };

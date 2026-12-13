@@ -112,7 +112,7 @@ impl Workspace {
         let classes: Vec<Value> = o.syms.iter().filter(|s| CLASS_KINDS.contains(&s["kind"].as_str().unwrap_or(""))).cloned().collect();
         let others: Vec<Value> = o.syms.iter().filter(|s| !CLASS_KINDS.contains(&s["kind"].as_str().unwrap_or(""))).cloned().collect();
         match o.tab.as_str() {
-            "files" => file_items(&o.files, 50), "recent" => file_items(&recent, 50), "classes" => sym_items(&classes, 50), "symbols" => sym_items(&others, 50), "actions" => act_items(30),
+            "files" => file_items(&o.files, 50), "recent" => file_items(&recent, 50), "classes" => sym_items(&classes, 50), "symbols" => sym_items(&others, 50), "actions" => act_items(1000),
             "text" => o.hits.iter().map(|h| Item { kind: "text", title: h["text"].as_str().unwrap_or("").into(), sub: format!("{}:{}", rel(h["path"].as_str().unwrap_or("")), h["line"]), path: h["path"].as_str().map(String::from), line: h["line"].as_u64().map(|x| x as usize), action: None, keys: String::new(), sk: String::new() }).collect(),
             _ => if q.is_empty() { let mut v: Vec<Item> = file_items(&recent, 8).into_iter().map(|mut i| { i.sub = "Recent".into(); i }).collect(); v.extend(act_items(6)); v }
                  else { let mut v = sym_items(&classes, 8); v.extend(file_items(&o.files, 15)); v.extend(sym_items(&others, 6)); v.extend(act_items(6)); v },

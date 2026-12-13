@@ -351,7 +351,7 @@ impl Workspace {
         let st = &self.saved.settings;
         // Tern's tools (databases, Docker, web) are in every session
         let o = StartOpts { db_tools: true, cwd: cwd_of(p, Some(s)), resume: s.convo.cli_id.clone(), mode: s.mode.clone(), model: s.model_pref.clone(), effort: s.effort.clone(), fork: s.fork,
-            suggest: st.suggest_prompts, add_dirs: s.add_dirs.clone(), chrome: st.chrome, engine_cli: s.engine.as_deref() == Some("cli") && !crate::core::remote::is_remote(&p.root), tap: st.cli_live != Some(false), sid: String::new() };
+            suggest: st.suggest_prompts, add_dirs: s.add_dirs.clone(), chrome: st.chrome, engine_cli: s.engine.as_deref() == Some("cli") && !crate::core::remote::is_remote(&p.root), tap: st.cli_live != Some(false), sid: String::new(), project: p.root.clone(), title: if s.named { s.title.clone() } else { String::new() }, role: s.role.clone().unwrap_or_default() };
         let cli = o.engine_cli;
         self.engines.start(sid, o, self.tx.clone())?;
         self.chat.live.insert(sid.to_string());
@@ -379,7 +379,7 @@ impl Workspace {
         let started = if std::env::var("TERN_NO_ENGINE").is_ok() { Ok(()) } else if via_helper {
             if !self.engines.alive(&target) {
                 let Some(p) = self.proj_of(sid) else { let _ = tx.send(Err("session not found".into())); return rx };
-                let s = self.sess(sid); let o = StartOpts { db_tools: false, cwd: cwd_of(p, s), resume: None, mode: "default".into(), model: s.and_then(|s| s.model_pref.clone()), effort: None, fork: false, suggest: false, add_dirs: vec![], chrome: false, engine_cli: false, tap: false, sid: String::new() };
+                let s = self.sess(sid); let o = StartOpts { db_tools: false, cwd: cwd_of(p, s), resume: None, mode: "default".into(), model: s.and_then(|s| s.model_pref.clone()), effort: None, fork: false, suggest: false, add_dirs: vec![], chrome: false, engine_cli: false, tap: false, sid: String::new(), ..Default::default() };
                 self.engines.start(&target, o, self.tx.clone()).map(|_| { self.chat.helpers.insert(target.clone()); })
             } else { Ok(()) }
         } else { self.ensure_live(sid) };

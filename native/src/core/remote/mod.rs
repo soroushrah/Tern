@@ -744,7 +744,6 @@ fn deliver(sid: String, ev: SessEv) {
 pub fn session_alive(sid: &str) -> bool { RSESS.lock().unwrap().as_ref().is_some_and(|m| m.contains_key(sid)) }
 /// Start Claude for a session whose folder is on another Mac (`cwd` is a tern:// path).
 pub fn session_start(sid: &str, cwd: &str, args: Vec<String>, model: String, tx: crate::core::engine::Tx) -> Result<(), String> {
-    let (_, hp) = split(cwd).ok_or("not a remote folder")?;
     session_start_typed(sid, cwd, args, model, None, tx)
 }
 pub fn session_start_typed(sid: &str, cwd: &str, args: Vec<String>, model: String, opts: Option<proto::StartSpec>, tx: crate::core::engine::Tx) -> Result<(), String> {

@@ -278,7 +278,9 @@ impl Workspace {
                     if e.keystroke.key == "enter" { let cmd = w.docker.run.as_ref().map(|x| x.1.read(cx).value().to_string()).unwrap_or_default(); if cmd.trim().is_empty() { return }
                         let a = format!("exec -it '{}' sh -c '{}'", nr.replace('\'', ""), cmd.replace('\'', "'\\''")); w.docker.run = None; w.dk_terminal(&pr, &format!("{} · {}", nr, cmd.chars().take(24).collect::<String>()), &a, cx); }
                 })).child(Input::new(&inp).small()))
-                .child(div().text_size(px(11.5)).text_color(t.fa).child("opens in a terminal")) });
+                .child(div().text_size(px(11.5)).text_color(t.fa).child("opens in a terminal"))
+                // ✕ leaves it (Esc as well): by a tap too
+                .child(div().id("dk-run-no").relative().child(probe("dk-run-no")).cursor_pointer().px(px(6.)).h(px(22.)).flex().items_center().rounded(px(5.)).bg(t.chip).text_color(t.mu).child("✕").on_click(cx.listener(|w, _, _, cx| { w.docker.run = None; cx.notify(); }))) });
         let seg = |v: &'static str, l: &str| { let on = detail == v; div().id(SharedString::from(format!("dkd-{v}"))).relative().child(probe(format!("dkd-{v}"))).cursor_pointer().h(px(24.)).px(px(10.)).flex().items_center().rounded(px(6.)).text_size(px(12.5)).when(on, |d| d.bg(t.island).text_color(t.tx).shadow_sm()).when(!on, |d| d.text_color(t.mu)).child(l.to_string())
             .on_click(cx.listener(move |w, _, _, cx| { w.docker.detail = v; w.dk_refresh(true); if v == "inspect" { let (p, n) = (w.dk_place(), w.docker.sel.clone().unwrap_or_default()); w.dk_req(format!("inspect\u{1}{p}\u{1}{n}"), &p, DockerOp::Inspect { container: n.clone() }); } cx.notify(); })) };
         let tabs = div().flex_none().flex().items_center().gap(px(8.)).px(px(14.)).py(px(6.)).border_b_1().border_color(t.bd).child(div().flex().p(px(2.)).rounded(px(8.)).bg(t.island2).child(seg("overview", "Overview")).child(seg("logs", "Logs")).child(seg("inspect", "Inspect")));

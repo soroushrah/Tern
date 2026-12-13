@@ -24,6 +24,13 @@ The editor shows the project's open files as tabs with a code editor (syntax hig
 
 Highlighted: PHP, HTML (also Blade, XML and Vue files), Java, Kotlin, JavaScript, TypeScript, TSX, Python, Rust, JSON, Markdown, YAML, SQL, TOML, CSS, and shell syntax for sh / .env / .properties. Everything else is plain text. The status bar names the language (Java, Kotlin and .properties files show "Java", "Kotlin", "Properties"). Font size: Settings → General → "Editor font size" (12–18).
 
+## Edit commands and documentation by a tap (0.7.2)
+
+- Find Action (⌘⇧A) lists Undo, Redo, Cut, Copy, Paste and Select All (the Edit menu's commands) for the open file,
+  and shows every action (no longer only the first 30).
+- Quick Documentation (⌃J, or Find Action): what the language server says about the symbol at the cursor (what a
+  mouse hover shows), in a popup a tap closes.
+
 ## Saving and auto-save
 
 - "Save" (⌘S; ⌘S always saves, even if the user rebinds the action) saves the active file only (despite its id SaveAll), shows "Saved", tells the language server and refreshes git. If "Reformat on save" is on (Settings → Editor) an explicit ⌘S also reformats.

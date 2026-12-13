@@ -37,6 +37,8 @@ pub struct WebState {
     pub width: &'static str,
     /// console errors and warnings per tab (from the page)
     pub console: HashMap<String, Vec<String>>,
+    /// the list of the shown page's errors is open (a tap on the errors chip)
+    pub show_errs: bool,
     /// the page shown last frame (so hiding is only done when it changes)
     pub shown: Option<String>,
     pub renaming: Option<(String, Entity<InputState>)>,
@@ -506,8 +508,13 @@ impl Workspace {
                     .tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Reload this page whenever you save a file").build(window, cx))
                     .on_click(cx.listener(move |w, _, _, cx| { if let Some(t) = w.web.tabs.iter_mut().find(|t| t.id == i8) { t.on_save = !t.on_save; } cx.notify(); })) })
             .child(div().flex().flex_none().p(px(2.)).rounded(px(7.)).bg(t.island2).child(wseg("desktop", "Desktop")).child(wseg("tablet", "Tablet")).child(wseg("phone", "Phone")))
-            .when(errs > 0, |d| d.child(div().flex_none().h(px(24.)).px(px(8.)).flex().items_center().rounded(px(6.)).bg(t.red.opacity(0.15)).text_color(t.red).text_size(px(12.)).child(format!("{errs} error{}", if errs == 1 { "" } else { "s" }))
-                .id("web-errs").tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Errors in the page's console (Claude can read them)").build(window, cx))))
+            .when(errs > 0, |d| d.child(div().flex_none().h(px(24.)).px(px(8.)).flex().items_center().rounded(px(6.)).bg(t.red.opacity(0.15)).text_color(t.red).text_size(px(12.)).cursor_pointer().child(format!("{errs} error{}", if errs == 1 { "" } else { "s" }))
+                .id("web-errs").relative().child(probe("web-errs")).tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Errors in the page's console (Claude can read them): tap to see them").build(window, cx))
+                .on_click(cx.listener(|w, _, _, cx| { w.web.show_errs = !w.web.show_errs; cx.notify(); }))))
+            // find in the page (⌘F as well)
+            .child(div().id("web-find").relative().child(probe("web-find")).flex_none().cursor_pointer().size(px(28.)).flex().items_center().justify_center().rounded(px(7.)).hover(|s| s.bg(t.hover)).child(icon("search", 14., t.mu))
+                .tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Find in page (⌘F)").build(window, cx))
+                .on_click(cx.listener(|w, _, window, cx| w.web_open_find(window, cx))))
             .child({ let saved = !url.is_empty() && self.web_bookmarks().iter().any(|(b, _)| normalize(&b.url) == url);
                 div().id("web-star").relative().child(probe("web-star")).flex_none().cursor_pointer().size(px(28.)).flex().items_center().justify_center().rounded(px(7.)).hover(|s| s.bg(t.hover)).child(icon(if saved { "starfill" } else { "star" }, 15., if saved { t.amber } else { t.mu }))
                     .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(if saved { "Saved in the list: edit (⌘D)" } else { "Bookmark this page (⌘D)" }).build(window, cx))
@@ -554,7 +561,11 @@ impl Workspace {
                 .into_any_element()
         } else { page.into_any_element() };
         div().flex_1().min_w_0().min_h_0().flex().flex_col().rounded(px(14.)).bg(t.island).border_1().border_color(t.bd).overflow_hidden()
-            .child(tabs_bar).child(bar).children(findbar).child(page).into_any_element()
+            .child(tabs_bar).child(bar).children(findbar)
+            .when(self.web.show_errs && errs > 0, |d| { let lines: Vec<String> = self.web.console.get(&id).map(|l| l.iter().filter(|x| x.starts_with("error")).rev().take(20).cloned().collect()).unwrap_or_default();
+                d.child(div().id("web-errlist").relative().child(probe("web-errlist")).flex_none().max_h(px(180.)).overflow_y_scroll().px(px(10.)).py(px(6.)).border_b_1().border_color(t.bd).bg(t.red.opacity(0.06)).flex().flex_col().gap(px(3.)).font_family(crate::theme::MONO).text_size(px(12.)).text_color(t.red)
+                    .children(lines.into_iter().map(|l| div().child(l)))) })
+            .child(page).into_any_element()
     }
 }
 

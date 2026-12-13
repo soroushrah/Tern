@@ -298,9 +298,15 @@ impl Workspace {
             if paths.len() > 1 || paths.iter().any(|p| self.is_dir(p)) || !refs.is_empty() { self.files.ask = Some(Ask::Delete { paths, refs }); self.files.menu = None; cx.notify(); return }
         }
         match xfer::op(&paths[0], json!({"op": "trash", "paths": paths})).and_then(|v| serde_json::from_value::<Vec<(String, String)>>(v).map_err(|e| e.to_string())) {
-            Ok(done) => { let n = done.len(); self.files.undo.push(done); self.files_gone(&paths, cx); self.reload_dirs(&paths.iter().map(|p| parent(p)).collect::<Vec<_>>()); self.flash(&format!("Moved {n} item{} to the Trash · ⌘Z in the tree puts {} back", if n == 1 { "" } else { "s" }, if n == 1 { "it" } else { "them" }), cx); }
+            Ok(done) => { let n = done.len(); self.files.undo.push(done); self.files_gone(&paths, cx); self.reload_dirs(&paths.iter().map(|p| parent(p)).collect::<Vec<_>>()); self.flash_undo(&format!("Moved {n} item{} to the Trash · ⌘Z in the tree puts {} back", if n == 1 { "" } else { "s" }, if n == 1 { "it" } else { "them" }), cx); }
             Err(e) => self.flash(&e, cx),
         }
+    }
+    /// A message with an Undo button, shown a little longer (time to reach it).
+    pub fn flash_undo(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.toast = Some(text.to_string().into()); self.toast_undo = true; cx.notify();
+        let shown = self.toast.clone();
+        cx.spawn(async move |w, cx| { cx.background_executor().timer(std::time::Duration::from_millis(6000)).await; let _ = w.update(cx, |w, cx| { if w.toast == shown { w.toast = None; w.toast_undo = false; cx.notify(); } }); }).detach();
     }
     pub fn files_undo(&mut self, cx: &mut Context<Self>) {
         let Some(items) = self.files.undo.pop() else { self.flash("Nothing to put back", cx); return };
@@ -480,6 +486,9 @@ impl Workspace {
             return div().id(SharedString::from(format!("t:edit:{}", r.path))).h(px(30.)).w_full().flex().items_center().gap(px(7.)).pr(px(16.)).pl(px(16. + r.depth as f32 * 16. + 20.))
                 .child(ic)
                 .child(div().flex_1().on_key_down(cx.listener(|w, e: &gpui_kit::KeyDownEvent, window, cx| { if e.keystroke.key == "enter" { cx.stop_propagation(); w.files_commit(window, cx); } else if e.keystroke.key == "escape" { cx.stop_propagation(); w.files.edit = None; let f = w.tree_focus.clone(); window.focus(&f, cx); cx.notify(); } })).child(Input::new(&input).xsmall()))
+                // ✓ keeps the name, ✕ throws it away (Enter and Esc as well): by a tap too
+                .child(div().id("t:ok").relative().child(probe("t:ok")).cursor_pointer().px(px(6.)).h(px(22.)).flex().items_center().rounded(px(5.)).bg(t.chip).text_color(t.green).child("✓").on_click(cx.listener(|w, _, window, cx| w.files_commit(window, cx))))
+                .child(div().id("t:no").relative().child(probe("t:no")).cursor_pointer().px(px(6.)).h(px(22.)).flex().items_center().rounded(px(5.)).bg(t.chip).text_color(t.mu).child("✕").on_click(cx.listener(|w, _, window, cx| { w.files.edit = None; let f = w.tree_focus.clone(); window.focus(&f, cx); cx.notify(); })))
                 .into_any_element()
         }
         let sel = self.files.sel.contains(&r.path);
@@ -499,6 +508,11 @@ impl Workspace {
             .drag_over::<gpui_kit::ExternalPaths>(move |st, _, _, _| if is_dir { st.bg(tt.blue.opacity(0.18)) } else { st })
             .on_drop(cx.listener(move |w, d: &crate::ui::chat::TabDrag, _, cx| { if d.kind == "tree" { cx.stop_propagation(); w.files_drag_move(d.id.split('\n').map(str::to_string).collect(), &t1, cx); } }))
             .on_drop(cx.listener(move |w, p: &gpui_kit::ExternalPaths, _, cx| { cx.stop_propagation(); let v: Vec<String> = p.paths().iter().map(|x| x.to_string_lossy().to_string()).collect(); w.files_drop(v, &t2, cx); }));
-        div().w_full().px(px(6.)).child(row).into_any_element()
+        // the selected row's ⋯: the same menu as a right-click (New, Rename, Duplicate, Copy, Move, Trash, Copy Path…), by a tap
+        let p4 = path.clone();
+        div().w_full().px(px(6.)).relative().child(row)
+            .when(sel, |d| d.child(div().absolute().right(px(12.)).top(px(4.)).child(div().id(SharedString::from(format!("t:more:{path}"))).relative().child(probe(format!("t:more:{path}"))).cursor_pointer().px(px(6.)).h(px(22.)).flex().items_center().rounded(px(5.)).bg(tt.chip).text_color(tt.mu).child("⋯")
+                .on_click(cx.listener(move |w, e: &gpui_kit::ClickEvent, _, cx| { cx.stop_propagation(); if !w.files.sel.contains(&p4) { w.files.sel = vec![p4.clone()]; } w.files.menu = Some((w.files.sel.clone(), e.position())); cx.notify(); })))))
+            .into_any_element()
     }
 }

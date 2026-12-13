@@ -147,7 +147,7 @@ steps) in their own words. Text read from apps is passed to Claude as data, mark
   its task's turns), "Approve and merge" (a worktree session; the window stays usable while git works), "Open pull request" (a worktree
   session: pushes its branch, opens a pull request with the report as its text — needs a remote and the gh command;
   the item then reads "pull request" with its link; Tern then watches it — see "Pull requests and CI" below), "Approve and commit" (files changed outside a worktree: Tern commits just
-  those files, the task's title as the message) or "Approve", "Send back…" (a comment sent as a new task
+  those files, the task's title as the message) or "Approve", "Send back…" (its box has "Send back" and "Cancel" buttons as well as Enter and Esc; a comment sent as a new task
   to the session that did it: its report comes back to the Inbox and to its manager), "More…" (Review with a fresh
   Claude — a helper session with another model in plan mode, its verdict comes to the Inbox —, Open its session, Run
   the checks again, Dismiss). "Ask me" items have Go on / Stop. Claude: `tern_inbox` {op: list | get | approve | dismiss
