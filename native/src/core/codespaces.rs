@@ -73,7 +73,7 @@ pub fn machines(repo: &str) -> Result<Vec<(String, String)>, String> {
     Ok(v["machines"].as_array().into_iter().flatten().map(|m| (m["name"].as_str().unwrap_or("").to_string(), m["display_name"].as_str().unwrap_or("").to_string())).filter(|m| !m.0.is_empty()).collect())
 }
 fn repo_ok(repo: &str) -> Result<(), String> {
-    let ok = repo.split_once('/').is_some_and(|(o, r)| !o.is_empty() && !r.is_empty() && !r.contains('/')) && repo.chars().all(|c| c.is_ascii_alphanumeric() || "-_./".contains(c)) && !repo.contains("..");
+    let ok = repo.split_once('/').is_some_and(|(o, r)| !o.is_empty() && !r.is_empty() && !r.contains('/') && ![o, r].iter().any(|x| x.starts_with('-') || x.starts_with('.'))) && repo.chars().all(|c| c.is_ascii_alphanumeric() || "-_./".contains(c)) && !repo.contains("..");
     if ok { Ok(()) } else { Err("Type the repository as owner/name (e.g. octo-org/shop)".into()) }
 }
 fn name_ok(name: &str) -> Result<(), String> {

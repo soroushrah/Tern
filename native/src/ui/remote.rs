@@ -139,18 +139,8 @@ impl Workspace {
         d.ssh_pw.update(cx, |s, cx| s.set_value("", window, cx));
         let Some(d) = self.remote.dlg.as_mut() else { return };
         d.ssh_busy = true; d.err = None; d.ssh_lines = vec![format!("Connecting to {target}…")];
-        let (tx, rx) = std::sync::mpsc::channel::<String>();
         let t2 = target.clone();
-        let job = cx.background_executor().spawn(async move { crate::core::serversetup::ssh_install(&t2, Some(pw.as_str()).filter(|p| !p.is_empty()), move |l| { let _ = tx.send(l); }) });
-        cx.spawn(async move |w, cx| {
-            let mut job = std::pin::pin!(job);
-            let r = loop {
-                if let std::task::Poll::Ready(r) = futures::poll!(job.as_mut()) { break r }
-                let lines: Vec<String> = rx.try_iter().collect();
-                if !lines.is_empty() { let _ = w.update(cx, |w, cx| { if let Some(d) = w.remote.dlg.as_mut() { d.ssh_lines.extend(lines); let n = d.ssh_lines.len(); if n > 8 { d.ssh_lines.drain(..n - 8); } } cx.notify(); }); }
-                cx.background_executor().timer(std::time::Duration::from_millis(150)).await;
-            };
-            let _ = w.update(cx, |w, cx| {
+        self.with_progress(move |say| crate::core::serversetup::ssh_install(&t2, Some(pw.as_str()).filter(|p| !p.is_empty()), say), move |w, r, cx| {
                 let Some(d) = w.remote.dlg.as_mut() else { return };
                 d.ssh_busy = false;
                 match r {
@@ -169,9 +159,16 @@ impl Workspace {
                     Err(e) => { d.err = Some(e); }
                 }
                 cx.notify();
-            });
-        }).detach();
+        }, cx);
         cx.notify();
+    }
+    /// Long work off the window's thread (an install, a codespace starting): each line it says shows in the dialog,
+    /// then `done` gets its result.
+    fn with_progress<T: Send + 'static>(&mut self, job: impl FnOnce(Box<dyn Fn(String) + Send + Sync>) -> T + Send + 'static, done: impl FnOnce(&mut Self, T, &mut Context<Self>) + 'static, cx: &mut Context<Self>) {
+        let (tx, mut rx) = futures::channel::mpsc::unbounded::<String>();
+        cx.spawn(async move |w, cx| { use futures::StreamExt; while let Some(l) = rx.next().await { let _ = w.update(cx, |w, cx| { if let Some(d) = w.remote.dlg.as_mut() { d.ssh_lines.push(l); let n = d.ssh_lines.len(); if n > 8 { d.ssh_lines.drain(..n - 8); } } cx.notify(); }); } }).detach();
+        let task = cx.background_executor().spawn(async move { job(Box::new(move |l| { let _ = tx.unbounded_send(l); })) });
+        cx.spawn(async move |w, cx| { let r = task.await; let _ = w.update(cx, |w, cx| done(w, r, cx)); }).detach();
     }
     /// GitHub codespaces in the Connect dialog: listed with the user's own gh.
     pub fn cs_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -192,19 +189,9 @@ impl Workspace {
         let Some(d) = self.remote.dlg.as_mut() else { return };
         if let Some(c) = d.cs.as_mut() { if c.busy.is_some() { return } c.busy = Some(name.to_string()); }
         d.err = None; d.ssh_lines = vec![format!("Starting {name} and Tern Server in it (a stopped codespace takes a minute)…")];
-        let (tx, rx) = std::sync::mpsc::channel::<String>();
         let n2 = name.to_string();
-        let job = cx.background_executor().spawn(async move { crate::core::codespaces::ensure_server(&n2, move |l| { let _ = tx.send(l); }) });
         let name = name.to_string();
-        cx.spawn(async move |w, cx| {
-            let mut job = std::pin::pin!(job);
-            let r = loop {
-                if let std::task::Poll::Ready(r) = futures::poll!(job.as_mut()) { break r }
-                let lines: Vec<String> = rx.try_iter().collect();
-                if !lines.is_empty() { let _ = w.update(cx, |w, cx| { if let Some(d) = w.remote.dlg.as_mut() { d.ssh_lines.extend(lines); let n = d.ssh_lines.len(); if n > 8 { d.ssh_lines.drain(..n - 8); } } cx.notify(); }); }
-                cx.background_executor().timer(std::time::Duration::from_millis(150)).await;
-            };
-            let _ = w.update(cx, |w, cx| {
+        self.with_progress(move |say| crate::core::codespaces::ensure_server(&n2, say), move |w, r, cx| {
                 if let Some(c) = w.remote.dlg.as_mut().and_then(|d| d.cs.as_mut()) { c.busy = None; }
                 match r {
                     Ok(pairing) => {
@@ -215,8 +202,7 @@ impl Workspace {
                     Err(e) => { if let Some(d) = w.remote.dlg.as_mut() { d.err = Some(e); } }
                 }
                 cx.notify();
-            });
-        }).detach();
+        }, cx);
         cx.notify();
     }
     /// A codespace's Tern Server remembered as a codespace: the globe's menu starts it again later.

@@ -2185,6 +2185,72 @@ fn recheck_063_a_session_the_machine_has_no_name_for_is_not_given_a_placeholder(
     assert_eq!(there, "", "this window gave the machine no name for it (here it is called {here:?})");
 }
 
+/// Install on a server over SSH (0.6.7): type user@host, Install and connect; its progress shows, and Tern connects
+/// with the pairing string the install printed.
+#[gpui_kit::test]
+fn a_server_is_installed_over_ssh_and_connected(cx: &mut TestAppContext) {
+    let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let home = crate::core::remote::testkit::home("ssh-ui", "/usr/bin/false");
+    let d = home.dir.join("ssh-bin"); std::fs::create_dir_all(&d).unwrap();
+    let ssh = d.join("ssh");
+    std::fs::write(&ssh, format!("#!/bin/sh\necho 'Installed: tern-server 0.6.7'\necho 'tern-pair:{}:ABCD-EFGH-JKMN'\n", home.id)).unwrap();
+    { use std::os::unix::fs::PermissionsExt; std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap(); }
+    *crate::core::serversetup::TEST_SSH.lock().unwrap() = Some(ssh.to_string_lossy().to_string());
+    let (h, ws) = open(cx, state(json!([{"kind":"user","text":"hi"}]), json!({})));
+    frame(cx, h);
+    click(cx, h, "connect-mac");
+    frame(cx, h);
+    click(cx, h, "rc-ssh");
+    let si = cx.read(|cx| ws.read(cx).remote.dlg.as_ref().unwrap().ssh.clone());
+    cx.update_window(h, |_, window, cx| si.update(cx, |s, cx| s.set_value("dev@localhost", window, cx))).unwrap();
+    frame(cx, h);
+    click(cx, h, "rc-ssh-go");
+    wait_for(cx, h, "connected to the server it installed", |cx| cx.read(|cx| ws.read(cx).remote.states.get(&home.id).is_some_and(|s| s.online())));
+    let lines = cx.read(|cx| ws.read(cx).remote.dlg.as_ref().map(|d| d.ssh_lines.clone()).unwrap_or_default());
+    *crate::core::serversetup::TEST_SSH.lock().unwrap() = None;
+    crate::core::remote::drop_link(&home.id); let _ = crate::core::remote::take_ui();
+    assert!(lines.iter().any(|l| l.contains("Installed")), "its progress shows: {lines:?}");
+}
+
+/// Work in a GitHub codespace (0.6.7): the dialog lists your codespaces (your gh), one tap starts it, sets up Tern
+/// Server in it and connects; it is remembered as a codespace, and the globe's menu says when it stops.
+#[gpui_kit::test]
+fn a_codespace_is_started_set_up_and_connected_in_one_tap(cx: &mut TestAppContext) {
+    let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let home = crate::core::remote::testkit::home("cs-ui", "/usr/bin/false");
+    let d = home.dir.join("gh-bin"); std::fs::create_dir_all(&d).unwrap();
+    let gh = d.join("gh");
+    std::fs::write(&gh, format!(r#"#!/bin/sh
+echo "$@" >> "{calls}"
+case "$1 $2" in
+  "api /user/codespaces?per_page=100") echo '{{"codespaces":[{{"name":"shop-x1","display_name":"shop","repository":{{"full_name":"octo/shop"}},"git_status":{{"ref":"main"}},"state":"Shutdown","machine":{{"display_name":"2 cores"}},"idle_timeout_minutes":45}}]}}' ;;
+  "codespace ssh") echo "Starting codespace..."; echo "tern-pair:{id}:ABCD-EFGH-JKMN" ;;
+  *) exit 1 ;;
+esac
+"#, calls = d.join("calls").to_string_lossy(), id = home.id)).unwrap();
+    { use std::os::unix::fs::PermissionsExt; std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap(); }
+    *crate::core::codespaces::TEST_GH.lock().unwrap() = Some(gh.to_string_lossy().to_string());
+    let (h, ws) = open(cx, state(json!([{"kind":"user","text":"hi"}]), json!({})));
+    frame(cx, h);
+    click(cx, h, "connect-mac");
+    frame(cx, h);
+    click(cx, h, "rc-cs");
+    wait_for(cx, h, "the codespaces", |cx| cx.read(|cx| ws.read(cx).remote.dlg.as_ref().and_then(|d| d.cs.as_ref()).is_some_and(|c| c.list.as_ref().is_some_and(|l| l.as_ref().is_ok_and(|v| v.len() == 1)))));
+    frame(cx, h);
+    click(cx, h, "rc-cs-go-0");
+    wait_for(cx, h, "the codespace answered", |cx| cx.read(|cx| { let w = ws.read(cx); w.remote.states.get(&home.id).is_some_and(|s| s.online()) || w.remote.dlg.as_ref().is_some_and(|d| d.err.is_some() || d.target.is_some()) }));
+    let (err, lines, target) = cx.read(|cx| { let d = ws.read(cx).remote.dlg.as_ref().map(|d| (d.err.clone(), d.ssh_lines.clone(), d.target.clone())); d.unwrap_or_default() });
+    assert!(err.is_none(), "{err:?} {lines:?}");
+    assert_eq!(target.as_deref(), Some(home.id.as_str()), "{lines:?}");
+    wait_for(cx, h, "connected to the codespace's Tern Server", |cx| cx.read(|cx| ws.read(cx).remote.states.get(&home.id).is_some_and(|s| s.online())));
+    let m = cx.read(|cx| ws.read(cx).saved.settings.remote_macs.iter().find(|m| m.id == home.id).cloned()).expect("remembered");
+    *crate::core::codespaces::TEST_GH.lock().unwrap() = None;
+    let calls = std::fs::read_to_string(d.join("calls")).unwrap_or_default();
+    crate::core::remote::drop_link(&home.id); let _ = crate::core::remote::take_ui();
+    assert_eq!((m.codespace.as_str(), m.idle_min, m.server), ("shop-x1", 45, true), "{m:?}");
+    assert!(calls.contains("codespace ssh -c shop-x1 -- export TERN_SERVER_DIR=/workspaces/.tern-server"), "{calls}");
+}
+
 /// Connect to a Mac: paste its ID, it lets you in, pick a folder on it; its files show in the tree, open, and save
 /// back to the other Mac.
 #[gpui_kit::test]
