@@ -786,6 +786,14 @@ fn set_zone(inner: &Inner, device: &str, tz: &str) {
 /// A session the owner's side started (an owner's device, or the machine itself).
 pub(crate) fn session_of_owner(inner: &Inner, sid: &str) -> bool { reg_load(&inner.dir).into_iter().find(|e| e.sid == sid).is_none_or(|e| e.by_id.is_empty() || is_owner(inner, &e.by_id)) }
 /// Whether the machine can start this session's Claude now (a member's key arrives when their device connects).
+/// A session an automation uses works on that automation's account: an owner's session made on a device that was
+/// removed since goes on with the owner device the automation now acts for (B4).
+pub(crate) fn reg_take_over(inner: &Inner, sid: &str, by: &str) {
+    if by.is_empty() { return }
+    let Some(e) = reg_load(&inner.dir).into_iter().find(|e| e.sid == sid) else { return };
+    if e.by_id == by || (is_trusted(inner, &e.by_id) && !e.by_id.is_empty()) { return }
+    reg_touch(inner, sid, |e| e.by_id = by.to_string());
+}
 pub(crate) fn can_start(inner: &Inner, sid: &str) -> Result<(), String> { let by = reg_load(&inner.dir).into_iter().find(|e| e.sid == sid).map(|e| e.by_id).unwrap_or_default(); cred_for(inner, &by).map(|_| ()) }
 /// Interrupt a session's turn (as Esc does).
 pub(crate) fn interrupt(inner: &Inner, sid: &str) {
