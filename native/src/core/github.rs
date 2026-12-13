@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 
 /// Tern's OAuth App (device flow on; no client secret is used or needed). TERN_GITHUB_CLIENT_ID overrides it.
 pub const CLIENT_ID: &str = "";
-pub fn client_id() -> Option<String> { std::env::var("TERN_GITHUB_CLIENT_ID").ok().filter(|c| !c.is_empty()).or_else(|| Some(CLIENT_ID.to_string()).filter(|c| !c.is_empty())) }
+pub fn client_id() -> Option<String> { if cfg!(test) { return Some("Iv-tern-test".into()) } std::env::var("TERN_GITHUB_CLIENT_ID").ok().filter(|c| !c.is_empty()).or_else(|| Some(CLIENT_ID.to_string()).filter(|c| !c.is_empty())) }
 const TOKEN_KEY: &str = "tern-github-token";
 /// What Tern asks GitHub for: codespaces, and the repositories (to set one up and list them).
 const SCOPES: &str = "codespace repo";
@@ -21,8 +21,8 @@ pub const DEVCONTAINER: &str = ".devcontainer/tern/devcontainer.json";
 /// The token kept on this device (tests: none unless set).
 #[cfg(test)] pub static TEST_TOKEN: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 pub fn token() -> Option<String> {
-    #[cfg(test)] { return TEST_TOKEN.lock().unwrap().clone() }
-    #[allow(unreachable_code)]
+    // tests: the one a test set, else what a test's sign-in kept (the keychain is in memory under tests)
+    #[cfg(test)] { if let Some(t) = TEST_TOKEN.lock().unwrap().clone() { return Some(t) } }
     crate::core::db::keychain::get(TOKEN_KEY).filter(|t| !t.is_empty())
 }
 pub fn set_token(t: &str) -> Result<(), String> { crate::core::db::keychain::set(TOKEN_KEY, t) }
@@ -274,7 +274,8 @@ mod tests {
         set_up(&repo).unwrap(); say(format!("set up: {:?}", is_set_up(&repo)));
         let me = r::my_id();
         let existing = std::env::var("TERN_LIVE_CS").ok();
-        let (sid, cs) = open(&repo, existing.as_deref(), "", "", 30, &me, |l| say(l)).unwrap();
+        // TERN_LIVE_ID: a codespace opened before (its server started since): connect only
+        let (sid, cs) = match std::env::var("TERN_LIVE_ID") { Ok(id) => (id, get(existing.as_deref().expect("TERN_LIVE_CS")).unwrap()), Err(_) => open(&repo, existing.as_deref(), "", "", 30, &me, |l| say(l)).unwrap() };
         say(format!("codespace {} {} · server ID {}", cs.name, cs.state, &sid[..12]));
         if std::env::var("NOCONNECT").is_ok() { println!("CODESPACE {}", cs.name); return }
         let l = r::link_with(&sid, None).unwrap();
@@ -289,6 +290,19 @@ mod tests {
         match &online {
             Some(home) => { let f = r::join(&sid, &format!("{home}/tern-from-api.txt")); say(format!("write → {:?}", crate::core::fsx::write_file(&f, "made with no gh on the device"))); say(format!("sh → {:?}", crate::core::files::shell_exec(&r::join(&sid, home), "uname -sm; cat ~/tern-from-api.txt; which claude"))); }
             None => say("never connected".into()),
+        }
+        // HOLD_TERM=<seconds>: a Tern terminal there prints the time every minute; nothing else happens (does GitHub
+        // count it as activity, or stop the codespace after its idle time?)
+        if let (Some(home), Ok(secs)) = (&online, std::env::var("HOLD_TERM").map(|v| v.parse::<u64>().unwrap_or(2400))) {
+            r::pty_open("hold1", &r::join(&sid, home), Some("while :; do date; sleep 60; done".into()), 10, 60, None).unwrap();
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+            let mut last = String::new();
+            while std::time::Instant::now() < end {
+                std::thread::sleep(std::time::Duration::from_secs(60));
+                let n: usize = r::take_ui().iter().filter(|e| matches!(e, r::RemoteUi::Pty { data: Some(_), .. })).count();
+                let c = get(&cs.name).map(|c| format!("{} last_used={}", c.state, c.last_used)).unwrap_or_else(|e| e);
+                if c != last { say(format!("{c} · terminal output parts this minute: {n}")); last = c; }
+            }
         }
         if std::env::var("KEEP").is_err() { say(format!("delete → {:?}", delete(&cs.name))); }
         assert!(online.is_some(), "connected to the codespace's Tern Server by the ID Tern made");

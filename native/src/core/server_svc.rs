@@ -38,11 +38,13 @@ pub fn service_state() -> String {
         if !plist_path().exists() { return "not installed (tern-server service install)".into() }
         return if ok("launchctl", &["print", &format!("gui/{}/{LABEL}", out("id", &["-u"]))]) { "installed (launchd), loaded".into() } else { "installed (launchd), not loaded".into() }
     }
-    if unit_path().exists() {
+    // (a unit file left by an install where systemd only seemed to run, as in a codespace: not what starts it)
+    if unit_path().exists() && systemd_user() {
         let active = out("systemctl", &["--user", "is-active", UNIT]);
         let linger = out("loginctl", &["show-user", &user(), "-p", "Linger", "--value"]);
         return format!("systemd user service: {active}{}", if linger == "yes" { ", runs with nobody logged in" } else { " — stops when you log out: sudo loginctl enable-linger $USER" });
     }
+    if std::env::var("CODESPACES").is_ok_and(|c| c == "true") { return if crate::core::server::running_pid().is_some() { "running; the codespace starts it each time it starts (Tern's dev container setup)".into() } else { "not running: it starts when the codespace starts (Tern's setup), or now with  tern-server service install".into() } }
     if crate::core::server::running_pid().is_some() { "running in the background (no service: it does not start again after a reboot unless cron starts it)".into() } else { "not installed (tern-server service install)".into() }
 }
 

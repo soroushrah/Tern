@@ -85,6 +85,8 @@ pub struct CsUi {
     pub busy: Option<String>,
     /// the GitHub account Tern works as (None: not signed in yet, or not read yet)
     pub login: Option<String>,
+    /// signed in with GitHub (read once from the keychain when the list opens; never on every frame)
+    pub signed_in: bool,
     /// asking first: add Tern's dev container configuration to this repository (then: an existing codespace, or new)
     pub setup_ask: Option<(String, Option<String>)>,
 }
@@ -171,13 +173,14 @@ impl Workspace {
         let task = cx.background_executor().spawn(async move { job(Box::new(move |l| { let _ = tx.unbounded_send(l); })) });
         cx.spawn(async move |w, cx| { let r = task.await; let _ = w.update(cx, |w, cx| done(w, r, cx)); }).detach();
     }
-    /// GitHub codespaces in the Connect dialog: listed with the user's own gh.
+    /// GitHub codespaces in the Connect dialog: listed through GitHub's API with Tern's GitHub sign-in.
     pub fn cs_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let signed_in = crate::core::github::token().is_some();
         let Some(d) = self.remote.dlg.as_mut() else { return };
         let repo = cx.new(|cx| InputState::new(window, cx).placeholder("owner/repository for a new codespace"));
         let branch = cx.new(|cx| InputState::new(window, cx).placeholder("Branch (its default if empty)"));
-        d.cs = Some(CsUi { list: None, repo, branch, machines: None, machine: String::new(), busy: None, login: None, setup_ask: None });
-        if crate::core::github::token().is_some() { self.cs_refresh(cx); }
+        d.cs = Some(CsUi { list: None, repo, branch, machines: None, machine: String::new(), busy: None, login: None, setup_ask: None, signed_in });
+        if signed_in { self.cs_refresh(cx); }
     }
     fn cs_refresh(&mut self, cx: &mut Context<Self>) {
         cx.spawn(async move |w, cx| {
@@ -665,9 +668,9 @@ impl Workspace {
         let mut col = div().border_t_1().border_color(t.bd).pt(px(10.)).flex().flex_col().gap(px(6.))
             .child(div().flex().items_center().gap(px(8.)).child(div().flex_1().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).child("GitHub codespaces"))
                 .when_some(c.login.clone(), |r, l| r.child(div().text_size(px(12.)).text_color(t.fa).child(format!("as {l}")))
-                    .child(btn("rc-gh-out".into()).text_size(px(12.)).text_color(t.blue).child("Sign out").on_click(cx.listener(|w, _, _, cx| { crate::core::github::sign_out(); if let Some(c) = w.remote.dlg.as_mut().and_then(|d| d.cs.as_mut()) { c.login = None; c.list = None; } cx.notify(); })))))
+                    .child(btn("rc-gh-out".into()).text_size(px(12.)).text_color(t.blue).child("Sign out").on_click(cx.listener(|w, _, _, cx| { crate::core::github::sign_out(); if let Some(c) = w.remote.dlg.as_mut().and_then(|d| d.cs.as_mut()) { c.login = None; c.list = None; c.signed_in = false; } cx.notify(); })))))
             .child(div().text_size(px(12.5)).text_color(t.mu).child("Your repository's files stay on GitHub: Tern Server runs inside the codespace, and Claude, terminals and files work there. GitHub stops a codespace after its idle time (Tern asks for 4 hours, GitHub's longest) and after 12 hours at most."));
-        if crate::core::github::token().is_none() {
+        if !c.signed_in {
             return col.child(div().text_size(px(13.)).child("Sign in with GitHub once: Tern shows a code, you type it on GitHub's page, and Tern can list, start and make your codespaces. Nothing to install."))
                 .child(div().flex().justify_end().child(btn("rc-gh-in".into()).h(px(30.)).px(px(12.)).flex().items_center().rounded(px(7.)).bg(t.clay).text_color(t.on_clay).text_size(px(13.)).child("Sign in with GitHub")
                     .on_click(cx.listener(|w, _, window, cx| w.gh_sign_in(window, cx))))).into_any_element()

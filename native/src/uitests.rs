@@ -2242,19 +2242,22 @@ fn a_server_is_installed_over_ssh_and_connected(cx: &mut TestAppContext) {
 fn a_codespace_is_started_set_up_and_connected_in_one_tap(cx: &mut TestAppContext) {
     let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let home = crate::core::remote::testkit::home("cs-ui", "/usr/bin/false");
-    let d = home.dir.join("gh-bin"); std::fs::create_dir_all(&d).unwrap();
-    let gh = d.join("gh");
-    std::fs::write(&gh, format!(r#"#!/bin/sh
-echo "$@" >> "{calls}"
-case "$1 $2" in
-  "api /user/codespaces?per_page=100") echo '{{"codespaces":[{{"name":"shop-x1","display_name":"shop","repository":{{"full_name":"octo/shop"}},"git_status":{{"ref":"main"}},"state":"Shutdown","machine":{{"display_name":"2 cores"}},"idle_timeout_minutes":45}}]}}' ;;
-  "codespace ssh") echo "Starting codespace..."; echo "tern-pair:{id}:ABCD-EFGH-JKMN" ;;
-  *) exit 1 ;;
-esac
-"#, calls = d.join("calls").to_string_lossy(), id = home.id)).unwrap();
-    { use std::os::unix::fs::PermissionsExt; std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap(); }
+    // the identity Tern made for this repository's codespaces is the stand-in server's own (so it can connect to it)
+    crate::core::db::keychain::set("tern-codespace-key-42", &hex::encode(std::fs::read(home.dir.join(".remote/key")).unwrap())).unwrap();
+    let d = home.dir.join("gh-api");
+    let up = |st: &str| cs_json("shop-x1", st, 45, crate::core::github::DEVCONTAINER);
+    let gh = fake_github(&d, r#"
+  "GET https://api.github.com/user") r user 200 ;;
+  "GET https://api.github.com/user/codespaces?per_page=100") r list 200 ;;
+  "GET https://api.github.com/user/codespaces/shop-x1") if [ -f "$B/started" ]; then r up 200; else r down 200; fi ;;
+  "POST https://api.github.com/user/codespaces/shop-x1/start") touch "$B/started"; r empty 200 ;;
+  "GET https://api.github.com/repos/octo/shop/contents/.devcontainer/tern/devcontainer.json") r cfg 200 ;;
+  "GET https://api.github.com/repos/octo/shop") r repo 200 ;;
+  "GET https://api.github.com/user/codespaces/secrets/public-key") r pk 200 ;;
+  "PUT https://api.github.com/user/codespaces/secrets/"*) r empty 201 ;;
+"#, &[("user", json!({"login": "octo"})), ("list", json!({"codespaces": [up("Shutdown")]})), ("down", up("Shutdown")), ("up", up("Available")), ("cfg", tern_file(crate::core::github::CFG_VERSION)), ("repo", json!({"id": 42})), ("pk", github_pk())]);
     let _gg = crate::core::codespaces::GH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    *crate::core::codespaces::TEST_GH.lock().unwrap() = Some(gh.to_string_lossy().to_string());
+    gh_on(Some(&gh), true);
     let (h, ws) = open(cx, state(json!([{"kind":"user","text":"hi"}]), json!({})));
     frame(cx, h);
     click(cx, h, "connect-mac");
@@ -2270,11 +2273,92 @@ esac
     assert_eq!(target.as_deref(), Some(home.id.as_str()), "{lines:?}");
     wait_for(cx, h, "connected to the codespace's Tern Server", |cx| cx.read(|cx| ws.read(cx).remote.states.get(&home.id).is_some_and(|s| s.online())));
     let m = cx.read(|cx| ws.read(cx).saved.settings.remote_macs.iter().find(|m| m.id == home.id).cloned()).expect("remembered");
-    *crate::core::codespaces::TEST_GH.lock().unwrap() = None;
+    gh_on(None, false);
     let calls = std::fs::read_to_string(d.join("calls")).unwrap_or_default();
     crate::core::remote::drop_link(&home.id); let _ = crate::core::remote::take_ui();
     assert_eq!((m.codespace.as_str(), m.idle_min, m.server), ("shop-x1", 45, true), "{m:?}");
-    assert!(calls.contains("codespace ssh -c shop-x1 -- export TERN_SERVER_DIR=/workspaces/.tern-server"), "{calls}");
+    assert!(calls.contains("POST https://api.github.com/user/codespaces/shop-x1/start"), "started through GitHub's API: {calls}");
+    assert!(calls.contains("PUT https://api.github.com/user/codespaces/secrets/TERN_SERVER_KEY_42") && calls.contains("PUT https://api.github.com/user/codespaces/secrets/TERN_TRUST_"), "its identity and this device given as secrets: {calls}");
+}
+
+/// Sign in with GitHub (0.7.3), with nothing installed on the device: the button, then a card with the code (copied
+/// already) while GitHub's page opens in Tern's own browser; when GitHub says yes the token is kept and the codespaces
+/// show. The device flow's two requests go to github.com, never with a client secret.
+#[gpui_kit::test]
+fn signing_in_with_github_shows_the_code_and_keeps_the_token(cx: &mut TestAppContext) {
+    let _gg = crate::core::codespaces::GH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let d = std::env::temp_dir().join(format!("tern-gh-signin-{}", std::process::id()));
+    let gh = fake_github(&d, r#"
+  "POST https://github.com/login/device/code") r code 200 ;;
+  "POST https://github.com/login/oauth/access_token") r token 200 ;;
+  "GET https://api.github.com/user") r user 200 ;;
+  "GET https://api.github.com/user/codespaces?per_page=100") r list 200 ;;
+"#, &[("code", json!({"device_code": "dc-1", "user_code": "WDJB-MJHT", "verification_uri": "https://github.com/login/device", "interval": 5, "expires_in": 900})),
+        ("token", json!({"access_token": "gho_new", "token_type": "bearer", "scope": "codespace,repo"})), ("user", json!({"login": "octo"})), ("list", json!({"codespaces": []}))]);
+    crate::core::github::sign_out();
+    gh_on(Some(&gh), false);
+    let (h, ws) = open(cx, state(json!([{"kind":"user","text":"hi"}]), json!({})));
+    frame(cx, h);
+    click(cx, h, "connect-mac");
+    frame(cx, h);
+    click(cx, h, "rc-cs");
+    frame(cx, h);
+    rc_into_view(cx, h, "rc-gh-in");
+    click(cx, h, "rc-gh-in");
+    wait_for(cx, h, "the card with the code", |cx| cx.read(|cx| ws.read(cx).gh_signin.is_some()));
+    frame(cx, h);
+    let code_drawn = crate::ui::kit::PROBES.with(|p| p.borrow().get("gh-code").is_some());
+    let copied = cx.read_from_clipboard().and_then(|c| c.text());
+    for _ in 0..4 { cx.executor().advance_clock(std::time::Duration::from_secs(3)); cx.run_until_parked(); frame(cx, h); }
+    wait_for(cx, h, "signed in", |cx| cx.read(|cx| ws.read(cx).gh_signin.is_none()));
+    let tok = crate::core::github::token();
+    let calls = std::fs::read_to_string(d.join("calls")).unwrap_or_default();
+    crate::core::github::sign_out(); gh_on(None, false); let _ = std::fs::remove_dir_all(&d);
+    assert!(code_drawn, "the code is on screen");
+    assert_eq!(copied.as_deref(), Some("WDJB-MJHT"), "and copied already");
+    assert_eq!(tok.as_deref(), Some("gho_new"), "the token is kept: {calls}");
+    assert!(calls.contains("client_id=Iv-tern-test&scope=codespace%20repo") && !calls.contains("client_secret"), "{calls}");
+}
+
+/// A stand-in for GitHub's API (Tern's curl): `cases` are shell case arms on "METHOD URL", `r <name> <code>` answers
+/// with a body; every call is written to calls ("METHOD URL BODY").
+fn fake_github(d: &std::path::Path, cases: &str, bodies: &[(&str, serde_json::Value)]) -> std::path::PathBuf {
+    let _ = std::fs::remove_dir_all(d); std::fs::create_dir_all(d).unwrap();
+    for (n, b) in bodies { std::fs::write(d.join(n), b.to_string()).unwrap(); }
+    std::fs::write(d.join("empty"), "").unwrap();
+    let f = d.join("curl");
+    std::fs::write(&f, format!(r#"#!/bin/sh
+B="{dir}"
+cat > /dev/null
+M=GET; prev=""; U=""; D=""
+for a in "$@"; do [ "$prev" = "-X" ] && M="$a"; [ "$prev" = "--data-binary" ] && D="$a"; prev="$a"; U="$a"; done
+echo "$M $U $D" >> "$B/calls"
+r() {{ cat "$B/$1"; printf '
+%s' "$2"; }}
+case "$M $U" in
+{cases}
+  *) printf '{{"message":"Not Found"}}
+404' ;;
+esac
+"#, dir = d.to_string_lossy())).unwrap();
+    { use std::os::unix::fs::PermissionsExt; std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o755)).unwrap(); }
+    f
+}
+/// Tern talks to the stand-in, signed in (or not).
+fn gh_on(curl: Option<&std::path::Path>, signed_in: bool) {
+    *crate::core::github::TEST_CURL.lock().unwrap() = curl.map(|c| c.to_string_lossy().to_string());
+    *crate::core::github::TEST_TOKEN.lock().unwrap() = signed_in.then(|| "gho_test".to_string());
+}
+fn cs_json(name: &str, state: &str, idle: u32, config: &str) -> serde_json::Value {
+    json!({"name": name, "display_name": "shop", "repository": {"full_name": "octo/shop"}, "git_status": {"ref": "main"}, "state": state, "machine": {"display_name": "2 cores"}, "idle_timeout_minutes": idle, "devcontainer_path": config})
+}
+fn tern_file(version: u64) -> serde_json::Value {
+    use base64::Engine;
+    json!({"content": base64::engine::general_purpose::STANDARD.encode(json!({"name": "Tern", "customizations": {"tern": {"version": version}}}).to_string()), "sha": "abc"})
+}
+fn github_pk() -> serde_json::Value {
+    use base64::Engine;
+    json!({"key": base64::engine::general_purpose::STANDARD.encode([7u8; 32]), "key_id": "k1"})
 }
 
 /// How a machine is doing, in plain words (0.7.2): busy or not, the memory left, the disk's free space; "almost full"
@@ -4927,21 +5011,24 @@ fn review_067_a_wrong_ssh_password_is_said_to_be_wrong(cx: &mut TestAppContext) 
 fn review_067_a_new_codespace_is_remembered_with_its_own_idle_time(cx: &mut TestAppContext) {
     let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let home = crate::core::remote::testkit::home("rv67-cs", "/usr/bin/false");
-    let d = home.dir.join("gh-bin"); std::fs::create_dir_all(&d).unwrap();
-    let gh = d.join("gh");
-    std::fs::write(&gh, format!(r#"#!/bin/sh
-echo "$@" >> "{calls}"
-case "$1 $2" in
-  "api /user/codespaces?per_page=100") if [ -f "{made}" ]; then echo '{{"codespaces":[{{"name":"shop-y2","display_name":"shop","repository":{{"full_name":"octo/shop"}},"git_status":{{"ref":"main"}},"state":"Available","machine":{{"display_name":"2 cores"}},"idle_timeout_minutes":240}}]}}'; else echo '{{"codespaces":[]}}'; fi ;;
-  "api /repos/octo/shop/codespaces/machines") echo '{{"machines":[{{"name":"basicLinux32gb","display_name":"2 cores, 8 GB RAM, 32 GB storage"}}]}}' ;;
-  "codespace create") touch "{made}"; echo "shop-y2" ;;
-  "codespace ssh") echo "tern-pair:{id}:ABCD-EFGH-JKMN" ;;
-  *) exit 1 ;;
-esac
-"#, calls = d.join("calls").to_string_lossy(), made = d.join("made").to_string_lossy(), id = home.id)).unwrap();
-    { use std::os::unix::fs::PermissionsExt; std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap(); }
+    crate::core::db::keychain::set("tern-codespace-key-42", &hex::encode(std::fs::read(home.dir.join(".remote/key")).unwrap())).unwrap();
+    let d = home.dir.join("gh-api");
+    let y2 = cs_json("shop-y2", "Available", 240, crate::core::github::DEVCONTAINER);
+    let gh = fake_github(&d, r#"
+  "GET https://api.github.com/user") r user 200 ;;
+  "GET https://api.github.com/user/codespaces?per_page=100") if [ -f "$B/made" ]; then r list2 200; else r list0 200; fi ;;
+  "GET https://api.github.com/repos/octo/shop/codespaces/machines") r machines 200 ;;
+  "PUT https://api.github.com/repos/octo/shop/contents/.devcontainer/tern/devcontainer.json") touch "$B/setup"; r empty 201 ;;
+  "GET https://api.github.com/repos/octo/shop/contents/.devcontainer/tern/devcontainer.json") if [ -f "$B/setup" ]; then r cfg 200; else r none 404; fi ;;
+  "POST https://api.github.com/repos/octo/shop/codespaces") touch "$B/made"; r y2 201 ;;
+  "GET https://api.github.com/user/codespaces/shop-y2") r y2 200 ;;
+  "GET https://api.github.com/repos/octo/shop") r repo 200 ;;
+  "GET https://api.github.com/user/codespaces/secrets/public-key") r pk 200 ;;
+  "PUT https://api.github.com/user/codespaces/secrets/"*) r empty 201 ;;
+"#, &[("user", json!({"login": "octo"})), ("list0", json!({"codespaces": []})), ("list2", json!({"codespaces": [y2.clone()]})), ("y2", y2.clone()), ("none", json!({"message": "Not Found"})),
+        ("machines", json!({"machines": [{"name": "basicLinux32gb", "display_name": "2 cores, 8 GB RAM, 32 GB storage"}]})), ("cfg", tern_file(crate::core::github::CFG_VERSION)), ("repo", json!({"id": 42})), ("pk", github_pk())]);
     let _gg = crate::core::codespaces::GH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    *crate::core::codespaces::TEST_GH.lock().unwrap() = Some(gh.to_string_lossy().to_string());
+    gh_on(Some(&gh), true);
     let (h, ws) = open(cx, state(json!([{"kind":"user","text":"hi"}]), json!({})));
     frame(cx, h);
     click(cx, h, "connect-mac");
@@ -4954,18 +5041,26 @@ esac
     rc_into_view(cx, h, "rc-cs-new");
     click(cx, h, "rc-cs-new");
     wait_for(cx, h, "the sizes and the cost", |cx| cx.read(|cx| ws.read(cx).remote.dlg.as_ref().and_then(|d| d.cs.as_ref()).is_some_and(|c| c.machines.as_ref().is_some_and(|m| m.is_ok()))));
-    let asked_first = !std::fs::read_to_string(d.join("calls")).unwrap_or_default().contains("codespace create");
+    let made = || std::fs::read_to_string(d.join("calls")).unwrap_or_default().contains("POST https://api.github.com/repos/octo/shop/codespaces");
+    let asked_first = !made();
     frame(cx, h);
     rc_into_view(cx, h, "rc-cs-create");
     click(cx, h, "rc-cs-create");
+    // the repository is not set up for Tern yet: asked first (one commit), nothing made or written before the answer
+    wait_for(cx, h, "the question to set it up", |cx| cx.read(|cx| ws.read(cx).remote.dlg.as_ref().and_then(|d| d.cs.as_ref()).is_some_and(|c| c.setup_ask.is_some())));
+    frame(cx, h);
+    let asked_setup_first = !made() && !std::fs::read_to_string(d.join("calls")).unwrap_or_default().contains("PUT https://api.github.com/repos/octo/shop/contents");
+    rc_into_view(cx, h, "rc-cs-ask-yes");
+    click(cx, h, "rc-cs-ask-yes");
     wait_for(cx, h, "connected to the new codespace", |cx| cx.read(|cx| { let w = ws.read(cx); w.remote.states.get(&home.id).is_some_and(|s| s.online()) || w.remote.dlg.as_ref().is_some_and(|d| d.err.is_some()) }));
     let m = cx.read(|cx| ws.read(cx).saved.settings.remote_macs.iter().find(|m| m.id == home.id).cloned());
     let err = cx.read(|cx| ws.read(cx).remote.dlg.as_ref().and_then(|d| d.err.clone()));
-    *crate::core::codespaces::TEST_GH.lock().unwrap() = None;
+    gh_on(None, false);
     let calls = std::fs::read_to_string(d.join("calls")).unwrap_or_default();
     crate::core::remote::drop_link(&home.id); let _ = crate::core::remote::take_ui();
     assert!(asked_first, "nothing is created before the question");
-    assert!(calls.contains("codespace create -R octo/shop -m basicLinux32gb --default-permissions"), "{calls} {err:?}");
+    assert!(asked_setup_first, "the setup commit is asked first");
+    assert!(calls.contains(&format!("POST https://api.github.com/repos/octo/shop/codespaces {{\"devcontainer_path\":\"{}\",\"idle_timeout_minutes\":240,\"machine\":\"basicLinux32gb\"}}", crate::core::github::DEVCONTAINER)), "made from Tern's configuration, 4 hours idle: {calls} {err:?}");
     let m = m.unwrap_or_else(|| panic!("remembered ({err:?})"));
     assert_eq!((m.codespace.as_str(), m.idle_min), ("shop-y2", 240), "GitHub stops this one after 4 hours; the globe's menu says {} min", m.idle_min);
 }
@@ -4977,15 +5072,15 @@ esac
 fn review_067_the_connect_dialog_keeps_its_buttons_in_reach(cx: &mut TestAppContext) {
     let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let home = crate::core::remote::testkit::home("rv67-fit", "/usr/bin/false");
-    let d = home.dir.join("gh-bin"); std::fs::create_dir_all(&d).unwrap();
-    let gh = d.join("gh");
     let n: usize = std::env::var("TERN_RV067_N").ok().and_then(|x| x.parse().ok()).unwrap_or(8);
     let win_h: f32 = std::env::var("TERN_RV067_H").ok().and_then(|x| x.parse().ok()).unwrap_or(720.);
-    let list: Vec<serde_json::Value> = (0..n).map(|i| json!({"name": format!("shop-x{i}"), "display_name": format!("shop {i}"), "repository": {"full_name": "octo/shop"}, "git_status": {"ref": "main"}, "state": "Shutdown", "machine": {"display_name": "2 cores"}, "idle_timeout_minutes": 30})).collect();
-    std::fs::write(&gh, format!("#!/bin/sh\ncat <<'JSON'\n{}\nJSON\n", json!({ "codespaces": list }))).unwrap();
-    { use std::os::unix::fs::PermissionsExt; std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap(); }
+    let list: Vec<serde_json::Value> = (0..n).map(|i| cs_json(&format!("shop-x{i}"), "Shutdown", 30, crate::core::github::DEVCONTAINER)).collect();
+    let gh = fake_github(&home.dir.join("gh-api"), r#"
+  "GET https://api.github.com/user") r user 200 ;;
+  "GET https://api.github.com/user/codespaces?per_page=100") r list 200 ;;
+"#, &[("user", json!({"login": "octo"})), ("list", json!({"codespaces": list}))]);
     let _gg = crate::core::codespaces::GH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    *crate::core::codespaces::TEST_GH.lock().unwrap() = Some(gh.to_string_lossy().to_string());
+    gh_on(Some(&gh), true);
     // a laptop-sized window
     let (h, ws) = open_sized(cx, state(json!([{"kind":"user","text":"hi"}]), json!({})), 1280., win_h);
     frame(cx, h);
@@ -4994,7 +5089,6 @@ fn review_067_the_connect_dialog_keeps_its_buttons_in_reach(cx: &mut TestAppCont
     click(cx, h, "rc-cs");
     wait_for(cx, h, "the codespaces", |cx| cx.read(|cx| ws.read(cx).remote.dlg.as_ref().and_then(|d| d.cs.as_ref()).is_some_and(|c| c.list.as_ref().is_some_and(|l| l.as_ref().is_ok_and(|v| v.len() == n)))));
     frame(cx, h);
-    *crate::core::codespaces::TEST_GH.lock().unwrap() = None;
     let get = |k: &str| crate::ui::kit::PROBES.with(|p| p.borrow().get(k).copied());
     let (first, last, new, ssh, cancel, go) = (get("rc-cs-go-0"), get(&format!("rc-cs-go-{}", n.saturating_sub(1))), get("rc-cs-new"), get("rc-ssh"), get("rc-cancel"), get("rc-go"));
     let _ = crate::core::remote::take_ui();
@@ -5013,6 +5107,7 @@ fn review_067_the_connect_dialog_keeps_its_buttons_in_reach(cx: &mut TestAppCont
     // the rest: in reach once the dialog's body is scrolled to it
     let _ = (new, ssh);
     rv067_reach(cx, h, top, edge, &[("the last codespace's Connect", format!("rc-cs-go-{}", n.saturating_sub(1))), ("Next… (new codespace)", "rc-cs-new".into()), ("Install it over SSH…", "rc-ssh".into())]);
+    gh_on(None, false);
     // and a row keeps its height (rows squeezed into each other are no better)
     assert!(n == 0 || first.zip(last).is_some_and(|(a, b)| a.size.height >= px(27.) && b.size.height >= px(27.)), "the rows are squeezed: {first:?} {last:?}");
 }
@@ -5061,6 +5156,7 @@ fn rv067_reach(cx: &mut TestAppContext, h: AnyWindowHandle, top: f32, edge: f32,
         crate::ui::kit::PROBES.with(|p| p.borrow_mut().clear()); frame(cx, h);
         for (_, k) in want { if crate::ui::kit::PROBES.with(|p| p.borrow().get(k).copied()).is_some_and(inside) { seen.insert(k.clone()); } }
         if want.iter().all(|(_, k)| seen.contains(k)) { return }
+        if std::env::var("TERN_DBG_REACH").is_ok() { eprintln!("reach: {:?}", want.iter().map(|(_, k)| crate::ui::kit::PROBES.with(|p| p.borrow().get(k).map(|b| b.origin.y))).collect::<Vec<_>>()); }
         wheel(cx, h, point(px(640.), px(top + 120.)), -80.);
     }
     for (name, k) in want { assert!(seen.contains(k), "{name} ({k}) never came into reach, also with the dialog scrolled"); }

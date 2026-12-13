@@ -84,3 +84,8 @@ When a new bug is reported and fixed, add it here in the same change.
     remote project): new, renamed and removed files and folders appear in the tree without reopening Tern, and open
     files follow (unsaved edits are never overwritten). Reload All from Disk (⌥⌘Y) and the tree's ↻ always work
     (0.5.11: a file put in the project folder was not seen until Tern was reopened).
+32. **A remote terminal keeps up with typing** (another Mac, a Tern Server, a codespace; also through a relay): fast
+    typing, a held key, Tab and pastes show at once and in order, never in bursts after a pause. Keys typed while the
+    last ones are on their way go together in one message; language servers' input the same (0.7.3: each key waited
+    for the server's answer, 3 to 10 keys a second through a relay, and the terminal seemed to lag and freeze).
+    Test: `a_remote_terminal_keeps_up_with_typing_on_a_far_server`.
