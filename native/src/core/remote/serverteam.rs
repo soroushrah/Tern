@@ -115,13 +115,16 @@ pub fn may_drive(inner: &Inner, target: &str, from_sid: &str, device: Option<&st
 pub fn send(inner: &Arc<Inner>, root: &str, from: &str, to: &str, title: &str, brief: &str) -> Result<TeamTask, String> { send_by(inner, root, from, to, title, brief, None) }
 /// From a device (it is the device that decides, whichever session it names as the sender); `run`: an automation's
 /// run waiting for the report.
-pub fn send_dev(inner: &Arc<Inner>, root: &str, from: &str, to: &str, title: &str, brief: &str, device: &str, run: Option<String>) -> Result<TeamTask, String> {
+pub fn send_dev(inner: &Arc<Inner>, root: &str, from: &str, to: &str, title: &str, brief: &str, device: &str, run: Option<String>) -> Result<TeamTask, String> { send_dev_after(inner, root, from, to, title, brief, device, run, None) }
+/// As send_dev, going on with an earlier task's work (its item's files and title are carried on).
+#[allow(clippy::too_many_arguments)]
+pub fn send_dev_after(inner: &Arc<Inner>, root: &str, from: &str, to: &str, title: &str, brief: &str, device: &str, run: Option<String>, parent: Option<String>) -> Result<TeamTask, String> {
     if from == to { return Err("A session cannot hand a task to itself".into()) }
     if !host::reg_load(host::dir_of(inner)).iter().any(|e| e.sid == to) { return Err("No such session in this project".into()) }
     may_drive(inner, to, from, Some(device))?;
     // a member's device never names one of the owner's sessions as the sender (its report would land there)
     if !from.is_empty() && !host::is_owner(inner, device) && host::session_of_owner(inner, from) { return Err("Name one of your own sessions as the sender".into()) }
-    send_ex_checked(inner, root, from, to, title, brief, |x| x.run = run)
+    send_ex_checked(inner, root, from, to, title, brief, |x| { x.run = run; x.parent = parent; })
 }
 pub fn send_by(inner: &Arc<Inner>, root: &str, from: &str, to: &str, title: &str, brief: &str, device: Option<&str>) -> Result<TeamTask, String> {
     if from == to { return Err("A session cannot hand a task to itself".into()) }

@@ -464,8 +464,17 @@ async fn handle(inner: &Arc<Inner>, guest: &str, no: u64, tx: &mpsc::UnboundedSe
             if let Some(o) = opts.as_mut() {
                 o.mode = match o.mode.as_str() { "" | "default" | "manual" => "manual".into(), m @ ("acceptEdits" | "plan" | "auto" | "bypassPermissions" | "dontAsk") => m.to_string(), m => return Err(format!("Not a permission mode: {m} (manual, acceptEdits, plan, auto, bypassPermissions)")) };
             }
+            // (0.8.x) a run's or a reviewer's session, whoever starts it: never skips permissions, none of Tern's own tools,
+            // and its mode stays the machine's (a device cannot turn it to bypass for the machine's next start either)
+            let known = reg_load(&inner.dir).into_iter().find(|e| e.sid == sid);
+            let run_role = |r: &str| r == "run" || r == "review";
+            if known.as_ref().is_some_and(|e| run_role(&e.role)) || opts.as_ref().is_some_and(|o| run_role(&o.role)) {
+                let Some(o) = opts.as_mut() else { return Err("A run's session starts the machine's way".into()) };
+                o.db_tools = false;
+                if o.mode == "bypassPermissions" { o.mode = known.as_ref().map(|e| e.mode.clone()).filter(|m| !m.is_empty() && m != "bypassPermissions").unwrap_or_else(|| "manual".into()); }
+            }
             let model = match &opts { Some(o) if !o.model.is_empty() => o.model.clone(), _ => model };
-            let args = match &opts { Some(o) => crate::core::engine::spec_args(o, &sid, &own_exe()), None => args };
+            let args = match &opts { Some(o) => { let mut a = crate::core::engine::spec_args(o, &sid, &own_exe()); if !o.db_tools && (known.as_ref().is_some_and(|e| run_role(&e.role)) || run_role(&o.role)) { a.retain(|x| x != "--allow-dangerously-skip-permissions"); } a } None => args };
             // Claude's browser here (0.7.1), when this machine has it on
             let args = if crate::core::browser::enabled() && crate::core::browser::installed() && !sid.contains('~') { crate::core::browser::with_browser(args) } else { args };
             // one start at a time (two devices writing into a stopped session start one Claude)
@@ -549,11 +558,12 @@ async fn handle(inner: &Arc<Inner>, guest: &str, no: u64, tx: &mpsc::UnboundedSe
         // (0.8.2) connectors and automations: cards from anywhere become runs; results go back through the outbox
         Op::Call { f, .. } if f == "auto2_list" => {
             let owner = is_owner(inner, guest);
-            let autos: Vec<super::serverauto2::Auto2> = super::serverauto2::automations(inner).into_iter().map(|mut a| { a.when.secret.clear(); if a.by != guest && !owner { a.when.token.clear(); } a }).collect();
+            let autos: Vec<super::serverauto2::Auto2> = super::serverauto2::automations(inner).into_iter().filter(|a| owner || a.by == guest).map(|mut a| { a.when.secret.clear(); a }).collect();
+            let conns: Vec<super::serverauto2::Connector> = super::serverauto2::connectors(inner).into_iter().filter(|c| super::serverauto2::may_use(inner, c, guest)).collect();
             // what waits to go out: only the automation's maker (and the owner) see it and may send it
             let mine: Vec<String> = autos.iter().filter(|a| owner || a.by == guest).map(|a| a.id.clone()).collect();
             let outbox: Vec<super::serverauto2::Out> = super::serverauto2::outbox(inner).into_iter().filter(|o| mine.contains(&o.automation)).collect();
-            json!({ "automations": autos, "connectors": super::serverauto2::connectors(inner), "outbox": outbox, "paused": super::serverauto2::paused(inner), "hook_port": crate::core::server::hook_port(), "owner": owner })
+            json!({ "automations": autos, "connectors": conns, "outbox": outbox, "paused": super::serverauto2::paused(inner), "hook_port": crate::core::server::hook_port(), "owner": owner })
         }
         Op::Call { f, args } if f == "auto2_secret" => {
             let a = super::serverauto2::get(inner, args["id"].as_str().unwrap_or("")).ok_or("No such automation")?;
@@ -567,9 +577,9 @@ async fn handle(inner: &Arc<Inner>, guest: &str, no: u64, tx: &mpsc::UnboundedSe
             if a.by != guest && !is_owner(inner, guest) { return Err("Only who made it (or the machine's owner) starts it".into()) }
             if super::serverauto2::paused(inner) { return Err("Everything is paused on this machine".into()) }
             let mut c: super::serverauto2::Card = serde_json::from_value(args["card"].clone()).unwrap_or_else(|_| super::serverauto2::Card { id: format!("hand-{}", now_ms()), title: format!("{} (by hand)", a.name), ..Default::default() });
-            // its author is who started it (never what the device says): a card by hand is trusted as its maker's own
+            // started by its maker (or the owner): trusted, whatever author the card names
             c.author = super::serverauto2::BY_HAND.into();
-            json!(super::serverauto2::take(inner, &a, &c, false))
+            json!(super::serverauto2::take_by_hand(inner, &a, &c))
         }
         Op::Call { f, args } if f == "auto2_pause" => { if !is_owner(inner, guest) { return Err("Only the machine's owner stops every automation".into()) } super::serverauto2::pause(inner, args["on"] == true); json!(true) }
         Op::Call { f, args } if f == "conn_save" => { let c: super::serverauto2::Connector = serde_json::from_value(args["connector"].clone()).map_err(|e| format!("Not a connector: {e}"))?; json!(super::serverauto2::conn_save(inner, c, guest)?) }
@@ -591,7 +601,7 @@ async fn handle(inner: &Arc<Inner>, guest: &str, no: u64, tx: &mpsc::UnboundedSe
             // (0.8.4) how this person is told while away: through a connector that can send, with quiet hours
             if args["set"].is_object() { json!(super::serverauto2::notify_set(inner, guest, args["set"].clone())?) } else { json!(super::serverauto2::notify_of(inner, guest)) }
         }
-        Op::Call { f, args } if f == "agents_usage" => json!(super::serverruns::usage(inner)),
+        Op::Call { f, .. } if f == "agents_usage" => json!(super::serverruns::usage(inner, if is_owner(inner, guest) { None } else { Some(guest) })),
         Op::Call { f, args } if f == "agents_trail" => {
             let id = args["id"].as_str().unwrap_or("");
             if !is_owner(inner, guest) && super::serverruns::get(inner, id).is_some_and(|r| r.by != guest) { return Err("That run is someone else's".into()) }
@@ -728,7 +738,7 @@ async fn handle(inner: &Arc<Inner>, guest: &str, no: u64, tx: &mpsc::UnboundedSe
         Op::Call { f, args } if f == "sess_note" => {
             let sid = args["sid"].as_str().unwrap_or("").to_string();
             let txt = |k: &str| args[k].as_str().map(|t| t.chars().filter(|c| !c.is_control()).take(200).collect::<String>());
-            reg_touch(inner, &sid, |e| { if let Some(t) = txt("title") { e.title = t; } if let Some(t) = txt("mode") { if !((e.role == "run" || e.role == "review") && t == "bypassPermissions") { e.mode = t; } } if let Some(t) = txt("effort") { e.effort = t; } if let Some(t) = txt("role") { e.role = t; } if let Some(t) = args["project"].as_str() { e.project = t.trim_end_matches('/').to_string(); } if let Some(t) = txt("claude_id") { if !t.is_empty() { e.claude_id = t; } } });
+            reg_touch(inner, &sid, |e| { if let Some(t) = txt("title") { e.title = t; } if let Some(t) = txt("mode") { if !((e.role == "run" || e.role == "review") && t == "bypassPermissions") { e.mode = t; } } if let Some(t) = txt("effort") { e.effort = t; } if let Some(t) = txt("role").filter(|_| !(e.role == "run" || e.role == "review")) { e.role = t; } if let Some(t) = args["project"].as_str() { e.project = t.trim_end_matches('/').to_string(); } if let Some(t) = txt("claude_id") { if !t.is_empty() { e.claude_id = t; } } });
             json!(true)
         }
         Op::Call { f, args } if f == "sess_forget" => {

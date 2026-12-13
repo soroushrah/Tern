@@ -6333,6 +6333,228 @@ esac
             let _ = std::fs::remove_dir_all(dir);
         }
     }
+
+    // ---- Re-check of the Agents v2 fixes (plans/review-agents-v2.md, "Re-check"): each fails today for the reason in its doc.
+    mod recheck_v2 {
+        use super::*;
+        use super::super::{serverauto2 as a2, serverruns as runs, serverteam as team, host};
+        const SAY_READY: &str = r#"printf '{"type":"assistant","message":{"content":[{"type":"text","text":"READY"}]}}\n'; echo '{"type":"result","subtype":"success"}'"#;
+        const WRITE: &str = r#"echo "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"tool_use\",\"id\":\"w1\",\"name\":\"Write\",\"input\":{\"file_path\":\"$PWD/a.txt\",\"content\":\"x\"}},{\"type\":\"text\",\"text\":\"Done: changed a.txt.\"}]}}"; echo '{"type":"result","subtype":"success","total_cost_usd":0.02}'"#;
+        const OK: &str = r#"echo '{"type":"assistant","message":{"content":[{"type":"text","text":"ok"}]}}'; echo '{"type":"result","subtype":"success"}'"#;
+        /// A stand-in Claude that writes its arguments to `args.log` and answers a review, a task and anything else
+        /// (as review_v2's).
+        fn bin(dir: &std::path::Path, task: &str, review: &str, other: &str) -> String {
+            let (b, log) = (dir.join("claude"), dir.join("args.log"));
+            let s = "#!/bin/sh\necho \"$*\" >> \"@LOG@\"\necho '{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"cid-rc2\"}'\nwhile read l; do\n  case \"$l\" in\n    *\"You review another Claude\"*) @REVIEW@;;\n    *\"Task from\"*) @TASK@;;\n    *) @OTHER@;;\n  esac\ndone\n"
+                .replace("@LOG@", &log.to_string_lossy()).replace("@REVIEW@", review).replace("@TASK@", task).replace("@OTHER@", other);
+            exe(&b, &s);
+            b.to_string_lossy().to_string()
+        }
+        fn exe(p: &std::path::Path, body: &str) { std::fs::write(p, body).unwrap(); use std::os::unix::fs::PermissionsExt; std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap(); }
+        fn git_repo(d: &std::path::Path) {
+            std::fs::create_dir_all(d).unwrap();
+            let git = |args: &[&str]| { let o = std::process::Command::new("git").args(args).current_dir(d).output().unwrap(); assert!(o.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&o.stderr)); };
+            git(&["init", "-q", "-b", "main"]); git(&["config", "user.email", "t@t"]); git(&["config", "user.name", "t"]);
+            std::fs::write(d.join("README"), "one\n").unwrap(); git(&["add", "-A"]); git(&["commit", "-q", "-m", "first"]);
+        }
+        fn stop_all(inner: &std::sync::Arc<host::Inner>) { for r in runs::all(inner) { let _ = runs::act(inner, &r.id, "stop", &r.by); } }
+        async fn until_run(inner: &std::sync::Arc<host::Inner>, id: &str, n: usize, f: impl Fn(&runs::RunRec) -> bool) -> runs::RunRec {
+            let mut x = runs::RunRec::default();
+            for _ in 0..n { runs::step(inner); x = runs::get(inner, id).unwrap(); if f(&x) { break } tokio::time::sleep(Duration::from_millis(30)).await; }
+            x
+        }
+        fn lines(p: &std::path::Path) -> String { std::fs::read_to_string(p).unwrap_or_default() }
+
+        /// Defect (B1, partly fixed): a device's start of a run's session keeps the mode the device asks for. Op::Start
+        /// builds Claude's arguments from the device's StartSpec (bypassPermissions gives --dangerously-skip-permissions)
+        /// and writes that mode into the machine's list; start_session (Go on, a send back) then starts it with that
+        /// mode, since only --allow-dangerously-skip-permissions is taken out there. The window's tern_session_update and
+        /// its mode menu start a session this way.
+        /// Scenario: a run's session; a device starts it in bypass; it ends; the machine starts it again (as Go on does).
+        /// Assertion: no start of it skips permissions, and the machine's list does not keep bypass for it.
+        #[test]
+        fn recheck_v2_a_device_start_never_turns_a_run_to_bypass() {
+            let _one = RV64_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let dir = tmp("rc2-start");
+            let b = bin(&dir, OK, SAY_READY, OK);
+            super::super::rt().block_on(async {
+                let p = pair("rc2start", &b, Some(true)).await;
+                let proj = p.hdir.join("shop"); std::fs::create_dir_all(&proj).unwrap();
+                let root = proj.to_string_lossy().to_string();
+                let inner = p.host.inner_arc();
+                let sid = team::new_session(&inner, &root, "Fix login", "", "", "acceptEdits", "run", "dev-x", None, false).unwrap();
+                let a = link(&p, None, Default::default());
+                until(&a, |s| s.online()).await;
+                let log = dir.join("args.log");
+                let r = a.call(Op::Start { sid: sid.clone(), args: vec![], cwd: root.clone(), model: String::new(), opts: Some(super::super::proto::StartSpec { mode: "bypassPermissions".into(), ..Default::default() }) }).await;
+                for _ in 0..100 { if lines(&log).lines().count() >= 1 { break } tokio::time::sleep(Duration::from_millis(30)).await; }
+                host::end_session(&inner, &sid, &sid, None);
+                for _ in 0..100 { if !host::sess_state(&inner, &sid).0 { break } tokio::time::sleep(Duration::from_millis(30)).await; }
+                let again = host::start_session(&inner, &sid);
+                for _ in 0..100 { if lines(&log).lines().count() >= 2 { break } tokio::time::sleep(Duration::from_millis(30)).await; }
+                let mode = host::reg_load(&p.hdir).into_iter().find(|e| e.sid == sid).map(|e| e.mode).unwrap_or_default();
+                let all = lines(&log);
+                host::end_session(&inner, &sid, &sid, None);
+                a.close();
+                assert!(!all.contains("--dangerously-skip-permissions"), "a run's session skips permissions (device start {r:?}, machine start {again:?}):\n{all}");
+                assert_ne!(mode, "bypassPermissions", "the machine keeps bypass for a run's session");
+                let _ = (std::fs::remove_dir_all(&p.hdir), std::fs::remove_dir_all(&p.gdir));
+            });
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
+        /// Defect (B1, partly fixed): sess_note refuses bypass for a run's session only while its role is "run" or
+        /// "review", and a device may change that role in the same call or the one before: role "" first, then mode
+        /// bypassPermissions is taken, and the machine's next start of it gets Tern's own tools and skips permissions.
+        /// (Claude's tern_session_update may set a role to "" too.)
+        /// Scenario: a device notes role "" for a run's session, then mode bypassPermissions.
+        /// Assertion: the machine's list keeps its role "run" and no bypass.
+        #[test]
+        fn recheck_v2_a_runs_role_cannot_be_dropped_to_allow_bypass() {
+            let _one = RV64_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            super::super::rt().block_on(async {
+                let p = pair("rc2role", "/usr/bin/false", Some(true)).await;
+                let proj = p.hdir.join("shop"); std::fs::create_dir_all(&proj).unwrap();
+                let inner = p.host.inner_arc();
+                let sid = team::new_session(&inner, &proj.to_string_lossy(), "Fix login", "", "", "acceptEdits", "run", "dev-x", None, false).unwrap();
+                let a = link(&p, None, Default::default());
+                until(&a, |s| s.online()).await;
+                a.call(Op::Call { f: "sess_note".into(), args: serde_json::json!({ "sid": sid, "role": "" }) }).await.unwrap();
+                a.call(Op::Call { f: "sess_note".into(), args: serde_json::json!({ "sid": sid, "mode": "bypassPermissions" }) }).await.unwrap();
+                let e = host::reg_load(&p.hdir).into_iter().find(|e| e.sid == sid).unwrap();
+                a.close();
+                assert!(e.role == "run" && e.mode != "bypassPermissions", "a run's session is now role {:?}, mode {:?}: its next start has Tern's tools and skips permissions", e.role, e.mode);
+                let _ = (std::fs::remove_dir_all(&p.hdir), std::fs::remove_dir_all(&p.gdir));
+            });
+        }
+
+        /// Defect (B3, partly fixed): Check does not wait for a fix round's checks, and the run keeps the first item.
+        /// The fix round (fix_round in serverteam.rs) is a task without `run`; its turn makes a new Inbox item (the first
+        /// is "sent back"), whose checks run again. The run still follows the first item, which has its (failed) checks,
+        /// so `checked` is true as soon as the fix round's turn ends: the reviewer starts before the checks of the fixed
+        /// work have a result, reviews the first report, and its verdict is written on the "sent back" item that To
+        /// review does not show. Scenario: the project's check fails on the first work (no fixed.txt), passes after the
+        /// fix round (one round allowed). Assertion: when the run is To review, its item is the fixed work's, with
+        /// checks that pass.
+        #[test]
+        fn recheck_v2_check_waits_for_the_fix_rounds_checks() {
+            let _one = RV64_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let dir = tmp("rc2-fix");
+            let task = String::from(r#"case "$l" in *"Fix the checks"*) touch "$PWD/fixed.txt"; printf '{"type":"assistant","message":{"content":[{"type":"text","text":"Fixed it."}]}}\n'; echo '{"type":"result","subtype":"success"}';; *) "#) + WRITE + ";; esac";
+            let b = bin(&dir, &task, SAY_READY, OK);
+            super::super::rt().block_on(async {
+                let p = pair("rc2fix", &b, Some(true)).await;
+                let proj = p.hdir.join("shop"); std::fs::create_dir_all(&proj).unwrap();
+                let root = proj.to_string_lossy().to_string();
+                let inner = p.host.inner_arc();
+                team::edit(&inner, &root, |st| { st.checks = vec!["sleep 1; test -f fixed.txt".into()]; st.checks_fix = 1; });
+                let r = runs::task(&inner, &root, "", "Fix the login", "dev-x", false, "").unwrap();
+                let x = until_run(&inner, &r.id, 600, |x| matches!(x.status.as_str(), "review" | "failed" | "stopped" | "done")).await;
+                // the checks of the last work end a moment later in the buggy case: give them time, then look
+                tokio::time::sleep(Duration::from_millis(1500)).await;
+                let st = team::load(&inner, &root);
+                let item = st.inbox.iter().find(|i| i.id == x.item).cloned().unwrap_or_default();
+                let newest = st.inbox.iter().find(|i| i.sid.as_deref() == Some(x.sid.as_str())).map(|i| (i.id.clone(), i.summary.chars().take(60).collect::<String>(), i.state.clone())).unwrap_or_default();
+                stop_all(&inner);
+                assert_eq!(x.status, "review", "{} · {}", x.stage, x.note);
+                assert!(item.summary.contains("Fixed it.") && !item.checks.is_empty() && item.checks.iter().all(|c| c.1),
+                    "reviewed before the fix round's checks, on the first item: run item {} ({:?}, state {}, checks {:?}); newest item {:?}", item.id, item.summary.chars().take(60).collect::<String>(), item.state, item.checks.iter().map(|c| c.1).collect::<Vec<_>>(), newest);
+                let _ = (std::fs::remove_dir_all(&p.hdir), std::fs::remove_dir_all(&p.gdir));
+            });
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
+        /// Defect (B4, partly fixed): Go on sends a new task with no link to the first one (no `parent`), so its Inbox
+        /// item has only the files the Go-on turn itself changed. When the work was written before the budget stop and
+        /// the rest only finishes and reports, that item has no files: Check skips the checks ("no files changed") and
+        /// the run ends "Tern did not review it: nothing changed", although its folder has the whole change. The first
+        /// turn's item stays behind as a separate To review row.
+        /// Scenario: the first turn writes a.txt and costs $0.50 over a $0.10 budget; Go on; the rest only reports.
+        /// Assertion: the run is reviewed (READY).
+        #[test]
+        fn recheck_v2_go_on_reviews_the_work_done_before_the_budget() {
+            let _one = RV64_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let dir = tmp("rc2-goon");
+            let first = WRITE.replace("0.02", "0.5");
+            let task = format!(r#"case "$l" in *"Go on with the task"*) printf '{{"type":"assistant","message":{{"content":[{{"type":"text","text":"Finished: all done."}}]}}}}\n'; echo '{{"type":"result","subtype":"success"}}';; *) {first};; esac"#);
+            let b = bin(&dir, &task, SAY_READY, OK);
+            super::super::rt().block_on(async {
+                let p = pair("rc2goon", &b, Some(true)).await;
+                let proj = p.hdir.join("shop"); std::fs::create_dir_all(&proj).unwrap();
+                let root = proj.to_string_lossy().to_string();
+                let inner = p.host.inner_arc();
+                runs::set_limits(&inner, runs::Limits { run_usd: 0.1, ..Default::default() });
+                let r = runs::task(&inner, &root, "", "Big job", "dev-x", false, "").unwrap();
+                let x = until_run(&inner, &r.id, 200, |x| x.status == "needs" && x.note.starts_with("Reached $")).await;
+                assert!(x.note.starts_with("Reached $"), "the budget question came: {} · {} · {}", x.stage, x.status, x.note);
+                runs::act(&inner, &r.id, "go_on", "dev-x").unwrap();
+                let x = until_run(&inner, &r.id, 400, |x| matches!(x.status.as_str(), "review" | "stopped" | "failed" | "done")).await;
+                let st = team::load(&inner, &root);
+                let seen = format!("items {:?} · tasks {:?}", st.inbox.iter().map(|i| (i.task.clone(), i.files.clone(), i.state.clone())).collect::<Vec<_>>(), st.tasks.iter().map(|t| (t.id.clone(), t.status.clone(), t.parent.clone())).collect::<Vec<_>>());
+                stop_all(&inner);
+                assert!(x.status == "review" && x.verdict.starts_with("READY"), "the work done before the budget was not reviewed: {} · {} · {:?} · {seen}", x.status, x.note, x.verdict);
+                let _ = (std::fs::remove_dir_all(&p.hdir), std::fs::remove_dir_all(&p.gdir));
+            });
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
+        /// Defect (R9, partly fixed): an answer whose turn failed is sent by itself. The answer path takes the item of a
+        /// "failed" task as the answer ("The answer is ready"), and a listed room's answer goes out at once: what Claude
+        /// had written before it failed (half an answer), or nothing at all when it wrote nothing.
+        /// Scenario: an Answer automation, its room listed; Claude writes half a sentence, then its turn fails.
+        /// Assertion: nothing is replied on the card by itself.
+        #[test]
+        fn recheck_v2_a_failed_answer_is_not_sent_by_itself() {
+            let _one = RV64_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let dir = tmp("rc2-answer");
+            let task = r#"printf '{"type":"assistant","message":{"content":[{"type":"text","text":"Partial: to reset your pass"}]}}\n'; echo '{"type":"result","subtype":"error_during_execution","is_error":true}'"#;
+            let b = bin(&dir, task, SAY_READY, OK);
+            let sent = dir.join("sent.log");
+            let script = dir.join("chat.sh");
+            exe(&script, &format!("#!/bin/sh\nin=$(cat)\necho \"$1 $in\" >> \"{}\"\ncase \"$1\" in list) echo '{{\"mark\":\"m1\"}}';; *) echo '{{\"ok\":true}}';; esac\n", sent.to_string_lossy()));
+            super::super::rt().block_on(async {
+                let p = pair("rc2answer", &b, Some(true)).await;
+                let proj = p.hdir.join("shop"); std::fs::create_dir_all(&proj).unwrap();
+                let root = proj.to_string_lossy().to_string();
+                let inner = p.host.inner_arc();
+                let c = a2::conn_save(&inner, serde_json::from_value(serde_json::json!({ "name": "Chat", "kind": "command", "program": script.to_string_lossy() })).unwrap(), "dev-x").unwrap();
+                let au = a2::save(&inner, serde_json::from_value(serde_json::json!({ "name": "Answers", "on": true, "root": root, "what": "Answer the question.", "template": "answer", "rooms": ["general"], "when": { "kind": "connector", "connector": c.id } })).unwrap(), "dev-x", true).unwrap();
+                assert_eq!(a2::take(&inner, &au, &a2::Card { id: "m1".into(), title: "Password".into(), text: "How do I reset my password?".into(), fields: serde_json::json!({ "room": "general" }), ..Default::default() }, false), "run");
+                let rid = runs::all(&inner).into_iter().find(|r| r.automation == au.id).map(|r| r.id).expect("its run");
+                let x = until_run(&inner, &rid, 400, |x| matches!(x.status.as_str(), "review" | "stopped" | "failed" | "done")).await;
+                a2::results(&inner);
+                let out = lines(&sent);
+                stop_all(&inner);
+                assert!(!out.contains("reply"), "a failed answer went out by itself ({} · {}): {out}", x.status, x.note);
+                let _ = (std::fs::remove_dir_all(&p.hdir), std::fs::remove_dir_all(&p.gdir));
+            });
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
+        /// Defect (B15, partly fixed): new files are read from `git ls-files --others` without -z, which quotes a name
+        /// with non-ASCII letters ("gr\303\274\303\237e.txt"); `git diff --no-index /dev/null <that>` then finds no such
+        /// file, and the reviewer never sees it. Scenario: a worktree run adds grüße.txt; the stand-in reviewer says
+        /// READY only when the diff names it. Assertion: READY.
+        #[test]
+        fn recheck_v2_the_reviewer_sees_new_files_with_any_name() {
+            let _one = RV64_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let dir = tmp("rc2-diff");
+            let task = r#"echo new > "$PWD/grüße.txt"; printf '{"type":"assistant","message":{"content":[{"type":"text","text":"Done."}]}}\n'; echo '{"type":"result","subtype":"success"}'"#;
+            let review = r#"case "$l" in *"+new"*) v='READY';; *) v='NEEDS CHANGES\\n- nothing to review';; esac; printf '{"type":"assistant","message":{"content":[{"type":"text","text":"%s"}]}}\n' "$v"; echo '{"type":"result","subtype":"success"}'"#;
+            let b = bin(&dir, task, review, OK);
+            super::super::rt().block_on(async {
+                let p = pair("rc2diff", &b, Some(true)).await;
+                let proj = p.hdir.join("shop"); git_repo(&proj);
+                let inner = p.host.inner_arc();
+                let r = runs::task(&inner, &proj.to_string_lossy(), "", "Add the greeting file", "dev-x", true, "").unwrap();
+                let x = until_run(&inner, &r.id, 400, |x| matches!(x.status.as_str(), "review" | "failed" | "stopped")).await;
+                stop_all(&inner);
+                assert!(x.verdict.starts_with("READY"), "the reviewer was not shown the new file: {} · {}", x.note, x.verdict);
+                let _ = (std::fs::remove_dir_all(&p.hdir), std::fs::remove_dir_all(&p.gdir));
+            });
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
 }
 
 /// Tests that use this Tern's own endpoint (svc): a home Mac in the same process, reached on the loopback.

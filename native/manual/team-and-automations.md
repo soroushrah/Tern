@@ -332,18 +332,22 @@ step ended do not). Every automation's Claude calls (checks, Decide, Act) are co
   does not just open a session: it becomes a **run** in that machine's queue, which goes through one fixed path with
   no device connected — **Take** (it waits its turn: 3 runs at once on the machine and 2 per person by default; "N
   waiting their turn: …" under Working), **Plan** and **Work** (one session in its own worktree writes a short plan,
-  then does it and reports), **Check** (it waits for the project's own checks and their fix rounds; 30 minutes at
-  most), **Review** (a second, fresh Claude, 20 minutes at most,
+  then does it and reports), **Check** (it waits for the project's own checks and their fix rounds, and follows the
+  fixed work; at most the checks' own time limit for each round plus 10 minutes, 30 minutes or more), **Review** (a
+  second, fresh Claude, 20 minutes and $1 at most, with no MCP server,
   read only, another model — Sonnet by default — answers READY or NEEDS CHANGES with file and line; needing changes
   goes back to the worker once), **Result** (the verdict joins the proof under "Reviewer (a second Claude):" and the
   run is To review). A working run's row shows the six stages with the current one lit and its cost; a run that works
   (Plan, Work) longer than its time limit (60 min) is stopped, and a run whose Claude ends before it finishes (a crash,
   the machine restarting) ends as failed with the reason. Under **To review** each finished run of a machine has
-  **Done**, **Open** (its project and chat) and **Discard** (asks first; its worktree is removed); a run that waits for
-  a permission or a question is under **Needs you** with **Open** (Allow / Deny in its chat) and **Stop**. New task
+  **Done**, **Open** (its project and chat) and **Discard** (asks first; its worktree is removed); approving or
+  dismissing its row where the project is open marks the run Done too. A run that waits for a permission or a question
+  is under **Needs you** with **Open** (Allow / Deny in its chat) and **Stop**; after 24 hours without an answer it is
+  stopped. New task
   gives a server's run its **Own worktree** by default (the switch turns it off). A run's session gets none of Tern's
-  own tools and never skips permissions. Nothing merges by itself: a person approves at the end. A member of a shared
-  machine sees their own runs; its owner sees all. Claude: `tern_automate` op runs (the machine's runs) and task
+  own tools and never skips permissions, also when a device opens its chat (a device cannot switch it to bypass or
+  change its role). Nothing merges by itself: a person approves at the end. A member of a shared
+  machine sees their own runs, automations, usage and the connectors they may use; its owner sees all. Claude: `tern_automate` op runs (the machine's runs) and task
   {text, title} (starts one in the current project). Runs are kept in `agents/runs/<YYYY-MM>/<id>.json` under the
   server's folder.
 - **Proof for all work** (0.8.1, on such a machine): a chat turn that changed files, in a project with checks set, gets
@@ -420,8 +424,8 @@ goes out), a **card** (one piece of work, always the same shape: id, version, ti
   by itself · Ask me before replying · No reply; Open a draft pull request; set its status to …). Save: it is On.
 - An automation's page: what it does in words, **On/Off**, **Run now** (a card by hand), **Delete**, its last error;
   a web address automation shows its address (`http://<machine's address>:<webhook port>/hook/<token>`) and secret
-  with **Copy address** / **Copy secret** (to its maker and the machine's owner; the secret is fetched when asked,
-  never in the list). The caller sends the secret as `X-Tern-Secret`, signs the body as GitHub does
+  with **Copy address** / **Copy secret** (to its maker and the machine's owner: Copy secret asks the machine for it
+  when tapped; it is never in the list a device loads). The caller sends the secret as `X-Tern-Secret`, signs the body as GitHub does
   (`X-Hub-Signature-256`), or as Standard Webhooks does (`webhook-id`, `webhook-timestamp`, `webhook-signature` over
   id.timestamp.body). A call more than 5 minutes old is refused; a repeat of the same delivery (`X-GitHub-Delivery` or
   `webhook-id`, noted on disk) is not taken twice; a call with no delivery id and the same body within the same minute
@@ -429,7 +433,8 @@ goes out), a **card** (one piece of work, always the same shape: id, version, ti
   outside. **Delete** asks first (tap again). Its runs.
 - What it never does: take a card twice (each card id and version is noted once, kept across restarts); start a card
   that fails the rules (noted as skipped); start more than `per_hour` runs in an hour (10: the cards over it are kept and
-  taken first at the next look, never lost); run more than the
+  taken first at the next look, never lost, also while a look runs); start anything from a look that ended after the
+  automation was turned Off or deleted; run more than the
   machine's limits at once (the rest wait their turn); merge anything (a run ends at To review, or a draft pull
   request). The first look of a connector only notes the cards already there.
 - **What goes out** (the outbox): when a run is ready, its reply (the report and the reviewer's verdict), the card's
@@ -454,8 +459,8 @@ goes out), a **card** (one piece of work, always the same shape: id, version, ti
   rewritten).
 - **Budgets** (0.8.4): a run may cost $5 (the machine's setting `run_usd`; Claude Code gets `--max-budget-usd` and Tern
   watches the cost); then it stops and waits under Needs you: "Reached $5.00 for this run: go on, or stop" with **Go
-  on** (as much again: the run goes back to Work, its session goes on where it stopped, and that work is checked and
-  reviewed too) and **Stop**. A run's cost adds up over every Claude process it had. An automation may spend `day_usd`
+  on** (as much again: the run goes back to Work, its session goes on where it stopped; the work from before and after
+  is one row, checked and reviewed as one) and **Stop**. A run's cost adds up over every Claude process it had. An automation may spend `day_usd`
   a day ($20, its looks included): beyond that its cards wait for the next day. A person's month (`person_month_usd`,
   0 = none): their new runs wait and take no place from others'. Limits changed by the owner change only that value. `agents_usage`: this month's runs and cost per person and per automation (Claude Code's estimate).
 - **Tell me while I am away** (0.8.4, the Connectors page): to whom, quiet hours (22:00-07:00), and **Through:** a
@@ -464,7 +469,7 @@ goes out), a **card** (one piece of work, always the same shape: id, version, ti
   approves nothing: the link opens Tern.
 - **Answer a message** (0.8.4, the form's Kind): for chats and tickets. A run that only reads (no worktree, no checks,
   no reviewer) writes the answer; it waits under Needs you (**Send** / **Drop**) unless the card's room is listed in
-  **Rooms** (then it goes by itself). A card from a bot (`fields.bot` true, an author ending in [bot] or -bot) is
+  **Rooms** (then it goes by itself). An answer whose turn failed is never sent: the run ends as failed. A card from a bot (`fields.bot` true, an author ending in [bot] or -bot) is
   never answered.
 - **Keep my key on this server** (0.8.4, Settings → Remote → each server: **Keep it there**): the key is stored on
   that server (`agents/keys.json`, readable only by it), so its runs and automations go on after it restarts; without

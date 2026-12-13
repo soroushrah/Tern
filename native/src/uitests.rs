@@ -7172,7 +7172,7 @@ fn a_machines_automations_and_what_waits_are_shown(cx: &mut TestAppContext) {
     let c: crate::core::remote::serverauto2::Connector = serde_json::from_value(json!({"id": "c1", "name": "Our tracker", "kind": "command", "program": "/srv/tracker.sh", "secrets": ["TOKEN"]})).unwrap();
     let o: crate::core::remote::serverauto2::Out = serde_json::from_value(json!({"id": "o1", "automation": "a1", "verb": "send", "input": {"to": "#support", "text": "Login fix is ready"}, "state": "held", "created": 1})).unwrap();
     cx.update(|cx| ws.update(cx, |w, cx| {
-        w.agents.machines.insert(mid.clone(), crate::ui::agents2::Machine2 { automations: vec![a], connectors: vec![c], outbox: vec![o], paused: false, hook_port: 47491 });
+        w.agents.machines.insert(mid.clone(), crate::ui::agents2::Machine2 { automations: vec![a], connectors: vec![c], outbox: vec![o], paused: false, hook_port: 47491, member: false });
         w.agents.page = crate::ui::agents::Page::Overview; w.open_agents(cx);
     }));
     frame(cx, h); frame(cx, h);
@@ -7238,7 +7238,7 @@ fn review_v2_pause_everything_is_in_reach(cx: &mut TestAppContext) {
     let (h, ws) = open(cx, st);
     frame(cx, h);
     let a: crate::core::remote::serverauto2::Auto2 = serde_json::from_value(json!({"id": "a1", "name": "Tracker to Claude", "on": true, "root": "/srv/shop", "what": "Fix this card", "when": {"kind": "connector", "connector": "c1", "every_min": 5}})).unwrap();
-    cx.update(|cx| ws.update(cx, |w, cx| { w.saved.automations.clear(); w.agents.machines.insert("e".repeat(64), crate::ui::agents2::Machine2 { automations: vec![a], connectors: vec![], outbox: vec![], paused: false, hook_port: 47491 }); w.agents.page = crate::ui::agents::Page::Overview; w.open_agents(cx); }));
+    cx.update(|cx| ws.update(cx, |w, cx| { w.saved.automations.clear(); w.agents.machines.insert("e".repeat(64), crate::ui::agents2::Machine2 { automations: vec![a], connectors: vec![], outbox: vec![], paused: false, hook_port: 47491, member: false }); w.agents.page = crate::ui::agents::Page::Overview; w.open_agents(cx); }));
     frame(cx, h); frame(cx, h);
     assert!(drawn("ag2-a-0"), "the machine's automation is listed");
     assert!(rv2_any("pause"), "no way to stop every automation of the machine by a tap");
@@ -7253,8 +7253,46 @@ fn review_v2_a_long_connector_program_keeps_try_it_in_its_card(cx: &mut TestAppC
     frame(cx, h);
     let mid = "e".repeat(64);
     let c: crate::core::remote::serverauto2::Connector = serde_json::from_value(json!({"id": "c1", "name": "Our tracker", "kind": "command", "program": "/home/someone/.local/share/tern/connectors/our-company-issue-tracker-connector-for-the-sprint-board.sh", "args": ["--workspace=engineering-platform-and-infrastructure", "--board=sprint-planning-2027-q1"], "secrets": ["TOKEN"]})).unwrap();
-    cx.update(|cx| ws.update(cx, |w, cx| { w.agents.machines.insert(mid.clone(), crate::ui::agents2::Machine2 { automations: vec![], connectors: vec![c], outbox: vec![], paused: false, hook_port: 47491 }); w.agents.page = crate::ui::agents::Page::Conns(mid.clone()); w.open_agents(cx); }));
+    cx.update(|cx| ws.update(cx, |w, cx| { w.agents.machines.insert(mid.clone(), crate::ui::agents2::Machine2 { automations: vec![], connectors: vec![c], outbox: vec![], paused: false, hook_port: 47491, member: false }); w.agents.page = crate::ui::agents::Page::Conns(mid.clone()); w.open_agents(cx); }));
     frame(cx, h); frame(cx, h);
     let (card, tr) = (probe_at("ag2-c-0").expect("the connector's card"), probe_at("ag2-try-0").expect("Try it"));
     assert!(tr.origin.x + tr.size.width <= card.origin.x + card.size.width + px(1.), "Try it is pushed out of its card: {tr:?} (card {card:?})");
+}
+
+// ------------------------------------------------------------------ re-check of the Agents v2 fixes
+/// Defect (B5 fix): "Copy secret" on a web address automation's page copies the window's copy of the secret, which
+/// auto2_list no longer sends (always empty), and nothing asks the machine for it (auto2_secret is never called):
+/// the maker and the owner can no longer get the secret, so no caller can send or sign with it and every call to the
+/// address is refused. The manual says the secret "is fetched when asked". (The button has no probe yet; the fix adds
+/// `probe("ag2-copy-secret")` as the page's other buttons have.)
+/// Scenario: a machine with a web automation (this window is its owner); its page; tap Copy secret.
+/// Assertion: the clipboard gets the machine's secret.
+#[gpui_kit::test]
+fn recheck_v2_copy_secret_gives_the_webhooks_secret(cx: &mut TestAppContext) {
+    let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let home = crate::core::remote::testkit::home("rc2-secret", "/usr/bin/false");
+    let shop = home.dir.join("shop"); std::fs::create_dir_all(&shop).unwrap();
+    let au: crate::core::remote::serverauto2::Auto2 = serde_json::from_value(json!({"name": "CI", "on": true, "root": shop.to_string_lossy(), "what": "Look at it", "when": {"kind": "web"}})).unwrap();
+    let a = crate::core::remote::serverauto2::save(&home.host.inner_arc(), au, "owner-device", true).unwrap();
+    assert!(!a.when.secret.is_empty());
+    let (st, _root) = agents_state("rc2u1");
+    let (h, ws) = open(cx, st);
+    frame(cx, h);
+    let _ = crate::core::remote::link(&home.id);
+    wait_for(cx, h, "connected", |cx| cx.read(|cx| ws.read(cx).remote.states.get(&home.id).is_some_and(|s| s.online())));
+    cx.update(|cx| ws.update(cx, |w, cx| w.agents2_tick(cx)));
+    wait_for(cx, h, "the machine's automations", |cx| cx.read(|cx| ws.read(cx).agents.machines.get(&home.id).is_some_and(|m| !m.automations.is_empty())));
+    cx.update(|cx| ws.update(cx, |w, cx| { w.agents.page = crate::ui::agents::Page::Auto2(home.id.clone(), a.id.clone()); w.open_agents(cx); }));
+    frame(cx, h); frame(cx, h);
+    assert!(drawn("ag2-onoff"), "the automation's page is drawn");
+    let empty = cx.read(|cx| ws.read(cx).agents.machines.get(&home.id).and_then(|m| m.automations.iter().find(|x| x.id == a.id).map(|x| x.when.secret.is_empty())));
+    assert_eq!(empty, Some(true), "the list carries no secret (B5): the window must ask the machine for it");
+    cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("before".into()));
+    let tapped = crate::ui::kit::PROBES.with(|p| p.borrow().contains_key("ag2-copy-secret"));
+    if tapped { click(cx, h, "ag2-copy-secret"); }
+    let mut clip = String::new();
+    for _ in 0..100 { clip = cx.read_from_clipboard().and_then(|c| c.text()).unwrap_or_default(); if clip == a.when.secret { break } std::thread::sleep(std::time::Duration::from_millis(30)); frame(cx, h); }
+    crate::core::remote::drop_link(&home.id); let _ = crate::core::remote::take_ui();
+    assert!(tapped, "no Copy secret button to tap (probe ag2-copy-secret)");
+    assert_eq!(clip, a.when.secret, "Copy secret did not give the webhook's secret");
 }

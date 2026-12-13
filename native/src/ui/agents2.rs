@@ -14,7 +14,9 @@ use serde_json::json;
 
 /// What a machine said: its automations, connectors and outbox, and its webhook port.
 #[derive(Clone, Default)]
-pub struct Machine2 { pub automations: Vec<Auto2>, pub connectors: Vec<Connector>, pub outbox: Vec<Out>, pub paused: bool, pub hook_port: u16 }
+pub struct Machine2 { pub automations: Vec<Auto2>, pub connectors: Vec<Connector>, pub outbox: Vec<Out>, pub paused: bool, pub hook_port: u16,
+    /// this device is a member there, not its owner (the owner's switches are not shown)
+    pub member: bool }
 
 /// The form (a new automation or connector) being filled in.
 #[derive(Default)]
@@ -56,7 +58,7 @@ impl Workspace {
                 let i2 = id.clone();
                 let r = cx.background_executor().spawn(async move { crate::core::remote::call(&crate::core::remote::join(&i2, "/"), "auto2_list", json!({})) }).await;
                 if let Ok(v) = r {
-                    let m = Machine2 { automations: serde_json::from_value(v["automations"].clone()).unwrap_or_default(), connectors: serde_json::from_value(v["connectors"].clone()).unwrap_or_default(), outbox: serde_json::from_value(v["outbox"].clone()).unwrap_or_default(), paused: v["paused"] == true, hook_port: v["hook_port"].as_u64().unwrap_or(47491) as u16 };
+                    let m = Machine2 { automations: serde_json::from_value(v["automations"].clone()).unwrap_or_default(), connectors: serde_json::from_value(v["connectors"].clone()).unwrap_or_default(), outbox: serde_json::from_value(v["outbox"].clone()).unwrap_or_default(), paused: v["paused"] == true, hook_port: v["hook_port"].as_u64().unwrap_or(47491) as u16, member: v["owner"] == false };
                     let _ = w.update(cx, |w, cx| { w.agents.machines.insert(id.clone(), m); cx.notify(); });
                     let i3 = id.clone();
                     if let Ok(l) = cx.background_executor().spawn(async move { crate::core::remote::call(&crate::core::remote::join(&i3, "/"), "agents_limits", json!({})) }).await { if let Ok(l) = serde_json::from_value(l) { let _ = w.update(cx, |w, cx| { w.agents.limits.insert(id, l); cx.notify(); }); } }
@@ -92,8 +94,8 @@ impl Workspace {
             out.push(row(format!("ag2-conns-{mid}")).text_color(t.mu).child(icon("globe", 13., t.mu)).child(format!("Connectors ({})", m.connectors.len())).on_click(cx.listener(move |w, _, _, cx| { w.agents.page = crate::ui::agents::Page::Conns(m4.clone()); cx.notify(); })).into_any_element());
             // (0.8.x) the machine's stop switch: no automation looks, no queued run starts
             let (m5, on) = (mid.clone(), !m.paused);
-            out.push(row(format!("ag2-pause-{mid}")).text_color(if m.paused { t.amber } else { t.mu }).child(icon(if m.paused { "play" } else { "stop" }, 13., if m.paused { t.amber } else { t.mu })).child(if m.paused { "Resume everything" } else { "Pause everything" })
-                .on_click(cx.listener(move |w, _, _, cx| { if let Some(x) = w.agents.machines.get_mut(&m5) { x.paused = on; } w.agents2_call(&m5, "auto2_pause", json!({ "on": on }), if on { "Paused: nothing starts by itself on this machine" } else { "Resumed" }, cx); })).into_any_element());
+            if !m.member { out.push(row(format!("ag2-pause-{mid}")).text_color(if m.paused { t.amber } else { t.mu }).child(icon(if m.paused { "play" } else { "stop" }, 13., if m.paused { t.amber } else { t.mu })).child(if m.paused { "Resume everything" } else { "Pause everything" })
+                .on_click(cx.listener(move |w, _, _, cx| { if let Some(x) = w.agents.machines.get_mut(&m5) { x.paused = on; } w.agents2_call(&m5, "auto2_pause", json!({ "on": on }), if on { "Paused: nothing starts by itself on this machine" } else { "Resumed" }, cx); })).into_any_element()); }
         }
         out
     }
@@ -218,7 +220,7 @@ impl Workspace {
         let when = match a.when.kind.as_str() { "connector" => format!("Every {} min: cards from {conn}", a.when.every_min.max(1)), "web" => "When its web address is called".into(), "time" => if a.when.at.is_empty() { format!("Every {} min", a.when.every_min) } else { format!("Every day at {}", a.when.at) }, _ => "Only when started by hand".into() };
         let runs: Vec<crate::core::remote::serverruns::RunRec> = self.remote.runs.get(machine).map(|v| v.iter().filter(|r| r.automation == a.id).take(10).cloned().collect()).unwrap_or_default();
         let url = format!("http://<{host}'s address>:{}/hook/{}", m.hook_port, a.when.token);
-        let (u2, s2) = (url.clone(), a.when.secret.clone());
+        let (u2, ms, ids) = (url.clone(), machine.to_string(), a.id.clone());
         div().flex().flex_col().gap(px(14.))
             .child(div().flex().flex_wrap().items_center().gap(px(10.)).child(div().flex_1().text_size(px(18.)).font_weight(FontWeight::SEMIBOLD).child(a.name.clone()))
                 .child(div().id("ag2-onoff").relative().child(probe("ag2-onoff")).cursor_pointer().h(px(28.)).px(px(10.)).flex().items_center().rounded(px(8.)).bg(if a.on { t.green.opacity(0.18) } else { t.chip }).text_size(px(12.5)).child(if a.on { "On" } else { "Off" })
@@ -237,7 +239,14 @@ impl Workspace {
             .when(a.when.kind == "web", |d| d.child(div().flex().flex_col().gap(px(6.)).p(px(10.)).rounded(px(8.)).bg(t.island2)
                 .child(div().text_size(px(12.5)).child("Its web address (POST, with the secret as the header X-Tern-Secret):")).child(div().font_family(crate::theme::MONO).text_size(px(12.)).child(url))
                 .child(div().flex().gap(px(8.)).child(ghost(t).id("ag2-copy-url").child("Copy address").on_click(move |_, _, cx| cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(u2.clone()))))
-                    .child(ghost(t).id("ag2-copy-secret").child("Copy secret").on_click(move |_, _, cx| cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(s2.clone())))))))
+                    // the secret is never in the list: asked of the machine when tapped (its maker and the owner may)
+                    .child(ghost(t).id("ag2-copy-secret").relative().child(probe("ag2-copy-secret")).child("Copy secret").on_click(cx.listener(move |_, _, _, cx| {
+                        let (m2, id) = (ms.clone(), ids.clone());
+                        cx.spawn(async move |w, cx| {
+                            let r = cx.background_executor().spawn(async move { crate::core::remote::call(&crate::core::remote::join(&m2, "/"), "auto2_secret", json!({ "id": id })) }).await;
+                            let _ = w.update(cx, |w, cx| match r { Ok(v) => { cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(v.as_str().unwrap_or("").to_string())); w.flash("Secret copied", cx); } Err(e) => w.flash(&e, cx) });
+                        }).detach();
+                    }))))))
             .child(div().flex().flex_col().gap(px(4.)).child(div().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(t.fa).child(format!("RUNS ({})", runs.len())))
                 .children(runs.into_iter().map(|r| { let (m5, rid, open) = (machine.to_string(), r.id.clone(), self.agents.trail.as_ref().is_some_and(|x| x.0 == r.id));
                     div().flex().flex_col().child(div().id(SharedString::from(format!("ag2-r-{}", r.id))).relative().child(probe(format!("ag2-r-{}", r.id))).cursor_pointer().flex().items_center().gap(px(8.)).text_size(px(12.5)).child(sdot(match r.status.as_str() { "review" | "done" => t.green, "failed" | "stopped" => t.red, "needs" => t.amber, _ => t.clay })).child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(r.title.clone())).child(div().text_color(t.fa).child(r.note.clone()))

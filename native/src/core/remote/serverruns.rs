@@ -63,6 +63,8 @@ pub struct RunRec {
     #[serde(default)] pub spent_base: f64,
     /// when it entered its current stage (Check and Review have their own time limit)
     #[serde(default)] pub stage_at: u64,
+    /// since when it waits for a person (0: it does not)
+    #[serde(default)] pub needs_at: u64,
     /// people told about it already (once per state)
     #[serde(default, skip_serializing_if = "Vec::is_empty")] pub told: Vec<String>,
 }
@@ -122,7 +124,10 @@ pub fn all(inner: &Inner) -> Vec<RunRec> {
 pub fn get(inner: &Inner, id: &str) -> Option<RunRec> { all(inner).into_iter().find(|r| r.id == id) }
 fn edit(inner: &Inner, id: &str, f: impl FnOnce(&mut RunRec)) -> Option<RunRec> {
     let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let mut r = get(inner, id)?; let (st, sg) = (r.status.clone(), r.stage.clone()); f(&mut r); save(inner, &r);
+    let mut r = get(inner, id)?; let (st, sg) = (r.status.clone(), r.stage.clone()); f(&mut r);
+    // since when it waits for a person (a day without an answer stops it)
+    if r.status == "needs" { if st != "needs" || r.needs_at == 0 { r.needs_at = team_now(); } } else { r.needs_at = 0; }
+    save(inner, &r);
     // the trail: every change of stage or state, with its note
     if r.status != st || r.stage != sg { drop(_g); trail(inner, id, &format!("{} · {}{}", r.stage, r.status, if r.note.is_empty() { String::new() } else { format!(": {}", r.note) })); }
     Some(r)
@@ -199,7 +204,7 @@ fn diff_of(dir: &str, base: &str) -> String {
     let base = if base.is_empty() { "HEAD".to_string() } else { base.to_string() };
     let mut d = git(&["diff", &base]);
     // new files git does not know yet
-    for f in git(&["ls-files", "--others", "--exclude-standard"]).lines().take(50) { d.push_str(&git(&["diff", "--no-index", "/dev/null", f])); }
+    for f in git(&["-c", "core.quotepath=off", "ls-files", "-z", "--others", "--exclude-standard"]).split('\0').filter(|f| !f.is_empty()).take(50) { d.push_str(&git(&["diff", "--no-index", "--", "/dev/null", f])); }
     d
 }
 
@@ -214,7 +219,15 @@ pub fn step(inner: &Arc<Inner>) {
     let busy = |r: &RunRec| r.status == "working" || r.status == "needs";
     let mut working = runs.iter().filter(|r| busy(r) && host::sess_state(inner, &r.sid).2 == false).count();
     for r in runs.iter().rev() {
+        // (B20) waiting for a person a whole day: stopped (said in Needs you and the trail before)
+        if r.status == "needs" && r.needs_at > 0 && now.saturating_sub(r.needs_at) > 24 * 3_600_000 { stop_run(inner, &r.id, "Nobody answered for 24 hours: stopped"); continue }
         match (r.status.as_str(), r.stage.as_str()) {
+            // To review: approved or dismissed where its row was (a device with that project open): the run is Done
+            ("review", _) => {
+                if r.item.is_empty() { continue }
+                let st = team::load(inner, &r.root);
+                if st.inbox.iter().find(|i| i.id == r.item).is_some_and(|i| matches!(i.state.as_str(), "approved" | "committed" | "merged" | "dismissed")) { edit(inner, &r.id, |x| { x.status = "done".into(); if x.ended == 0 { x.ended = now; } x.note = "Done".into(); }); }
+            }
             // Take: room on this machine and for this person (a run that waits for a person gives its place back)
             ("queued", _) => {
                 // everything paused on this machine: queued runs wait (said once)
@@ -252,10 +265,14 @@ pub fn step(inner: &Arc<Inner>) {
                 // its budget: Claude stops there; Tern asks whether to go on (Needs you)
                 let budget = if r.budget > 0.0 { r.budget } else { l.run_usd };
                 let spent = r.cost_now(inner);
+                // a turn that finished over the budget: its row (its files) is made first, then Tern asks (Go on carries it on)
+                // (and a turn that just ended is closed by Tern first: its task done and its row made, else its files are lost)
+                if budget > 0.0 && spent >= budget && r.status != "needs" && (!sbusy && t.is_some_and(|t| t.status == "working" || t.status == "sent") || t.is_some_and(|t| t.status == "done" || t.status == "failed") && !st.inbox.iter().any(|i| i.task.as_deref() == Some(r.task.as_str()))) { continue }
                 if budget > 0.0 && spent >= budget && r.status != "needs" { host::end_session(inner, &r.sid, &r.sid, None); edit(inner, &r.id, |x| { x.status = "needs".into(); x.cost = spent; x.spent = spent; x.spent_base = sess_cost(inner, &x.sid); x.note = format!("Reached ${budget:.2} for this run: go on, or stop"); }); continue }
                 if r.note.starts_with("Reached $") { continue }
                 match t.map(|t| t.status.as_str()) {
-                    Some("done") | Some("failed") if r.template == "answer" => {
+                    Some("failed") if r.template == "answer" => { edit(inner, &r.id, |x| { x.status = "failed".into(); x.ended = now; x.cost = x.cost_now(inner); x.note = "It stopped with an error: no answer was sent".into(); }); end_processes(inner, r); }
+                    Some("done") if r.template == "answer" => {
                         // an answer: its text is the result (no checks, no reviewer)
                         // its text is the item made a moment after the task ended: wait for it (an empty answer never goes out)
                         let Some(item) = st.inbox.iter().find(|i| i.task.as_deref() == Some(r.task.as_str())).map(|i| i.id.clone()) else { if t.and_then(|t| t.done_at).is_some_and(|d| now.saturating_sub(d) < 10_000) { continue } stop_run(inner, &r.id, "It ended without an answer"); continue };
@@ -278,6 +295,11 @@ pub fn step(inner: &Arc<Inner>) {
                 let (_, sbusy, _) = host::sess_state(inner, &r.sid);
                 // its item (made a moment after its task ended)
                 let item = st.inbox.iter().find(|i| (!r.item.is_empty() && i.id == r.item) || (r.item.is_empty() && i.task.as_deref() == Some(r.task.as_str())));
+                // a fix round (Tern's checks failed) makes a newer item for the same work: the run follows it
+                if let Some(cur) = item.filter(|i| i.state == "sent back") {
+                    if let Some(n) = st.inbox.iter().filter(|i| i.sid.as_deref() == Some(r.sid.as_str()) && (i.state == "new" || i.state == "seen") && i.created >= cur.created && i.id != cur.id).max_by_key(|i| i.created) { let nid = n.id.clone(); edit(inner, &r.id, |x| x.item = nid); }
+                    continue
+                }
                 if r.item.is_empty() { if let Some(i) = item { let iid = i.id.clone(); edit(inner, &r.id, |x| x.item = iid); } else if !open_task && !sbusy {
                     // its task ended and no work came of it (Claude stopped, the machine restarted, it could not start)
                     let why = st.tasks.iter().find(|t| t.id == r.task).and_then(|t| t.report.clone()).unwrap_or_default();
@@ -286,7 +308,8 @@ pub fn step(inner: &Arc<Inner>) {
                 } }
                 let checked = item.is_some_and(|i| !i.checks.is_empty() || i.files.is_empty() || i.failed || st.checks.is_empty());
                 // (B20) Check has its own time limit
-                if r.stage_at > 0 && now.saturating_sub(r.stage_at) > 30 * 60_000 && !checked { finish(inner, &r.id, "Tern's checks took longer than 30 minutes: not reviewed"); continue }
+                let check_limit = (if st.checks_limit == 0 { 10 } else { st.checks_limit as u64 }) * 60_000 * (st.checks_fix as u64 + 1) + 10 * 60_000;
+                if r.stage_at > 0 && now.saturating_sub(r.stage_at) > check_limit.max(30 * 60_000) && !checked { finish(inner, &r.id, "Tern's checks took longer than 30 minutes: not reviewed"); continue }
                 if open_task || sbusy || !checked { continue }
                 if !l.reviewer || item.is_none_or(|i| i.files.is_empty() || i.failed) { finish(inner, &r.id, "Tern did not review it: nothing changed"); continue }
                 // Review: a second, fresh Claude, read-only, another model
@@ -298,6 +321,8 @@ pub fn step(inner: &Arc<Inner>) {
                     Ok(rsid) => {
                         // the reviewer reads where the work is (its worktree), not the project's main folder
                         host::reg_set_cwd(inner, &rsid, &dir);
+                        // read only, no MCP server of the machine, a small budget of its own
+                        host::reg_set_extra(inner, &rsid, &["--strict-mcp-config".to_string(), "--max-budget-usd".into(), "1.00".into()]);
                         match host::start_session(inner, &rsid).and_then(|_| host::send_text(inner, &rsid, &rb)) {
                             Ok(()) => { edit(inner, &r.id, |x| { x.reviewer = rsid.clone(); x.stage = "review".into(); x.stage_at = now; x.note = "A second Claude reviews it".into(); }); }
                             Err(e) => finish(inner, &r.id, &format!("Not reviewed: {e}")),
@@ -367,7 +392,10 @@ pub fn act(inner: &Arc<Inner>, id: &str, op: &str, by: &str) -> Result<String, S
             if let Some(i) = extra.iter().position(|x| x == "--max-budget-usd") { extra.drain(i..(i + 2).min(extra.len())); }
             extra.extend(["--max-budget-usd".to_string(), format!("{:.2}", (nb - r.spent).max(0.5))]);
             host::reg_set_extra(inner, &r.sid, &extra);
-            let t = team::send_dev(inner, &r.root, "", &r.sid, &r.title, "Go on with the task where you stopped, then report as before.", by, Some(r.id.clone()))?;
+            let t = team::send_dev_after(inner, &r.root, "", &r.sid, &r.title, "Go on with the task where you stopped, then report as before.", by, Some(r.id.clone()), Some(r.task.clone()))?;
+            // the first turn's row is carried on by this one (not a second row under To review)
+            let first = r.task.clone();
+            team::edit(inner, &r.root, |st| for i in st.inbox.iter_mut().filter(|i| i.task.as_deref() == Some(first.as_str()) && (i.state == "new" || i.state == "seen")) { i.state = "sent back".into(); });
             edit(inner, id, |x| { x.budget = nb; x.status = "working".into(); x.stage = "work".into(); x.task = t.id.clone(); x.item.clear(); x.note = format!("Going on (budget ${nb:.2})"); });
             Ok(format!("Going on, up to ${:.2}", now_budget * 2.0))
         }
@@ -381,8 +409,9 @@ pub fn act(inner: &Arc<Inner>, id: &str, op: &str, by: &str) -> Result<String, S
 fn month_cost(runs: &[RunRec], by: &str, now: u64) -> f64 { let m = month(now); runs.iter().filter(|r| r.by == by && month(r.created) == m).map(|r| r.cost).sum() }
 /// Usage: this month's runs and cost, per person and per automation (an estimate; the Anthropic Console has the real
 /// figures for keys).
-pub fn usage(inner: &Inner) -> serde_json::Value {
-    let (runs, m) = (all(inner), month(team_now()));
+pub fn usage(inner: &Inner, only: Option<&str>) -> serde_json::Value {
+    let (mut runs, m) = (all(inner), month(team_now()));
+    if let Some(who) = only { runs.retain(|r| r.by == who); }
     let mut per: std::collections::BTreeMap<String, (u32, f64)> = Default::default();
     let mut auto: std::collections::BTreeMap<String, (u32, f64)> = Default::default();
     for r in runs.iter().filter(|r| month(r.created) == m) { let e = per.entry(r.by.chars().take(8).collect()).or_default(); e.0 += 1; e.1 += r.cost; if !r.automation.is_empty() { let a = auto.entry(r.automation.clone()).or_default(); a.0 += 1; a.1 += r.cost; } }
