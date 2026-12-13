@@ -157,7 +157,7 @@ fn reg_touch(inner: &Inner, sid: &str, f: impl FnOnce(&mut RegEntry)) {
 fn wt_merged(root: &str, w: &crate::core::store::Worktree) -> Option<bool> {
     let git = |dir: &str, a: &[&str]| std::process::Command::new("git").arg("-C").arg(dir).args(a).stdin(std::process::Stdio::null()).output().ok();
     if !std::path::Path::new(&w.path).is_dir() { return None }
-    let clean = git(&w.path, &["status", "--porcelain"]).filter(|o| o.status.success()).map(|o| o.stdout.is_empty())?;
+    let clean = git(&w.path, &["--no-optional-locks", "status", "--porcelain"]).filter(|o| o.status.success()).map(|o| o.stdout.is_empty())?;
     let ahead = git(root, &["rev-list", "--count", &format!("{}..{}", w.base, w.branch)]).filter(|o| o.status.success()).and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse::<u64>().ok())?;
     Some(clean && ahead == 0 && w.merged)
 }

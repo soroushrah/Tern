@@ -199,7 +199,12 @@ pub fn setup_files_ex(home: &std::path::Path) -> (Vec<SetupFile>, Vec<String>) {
             }
         }
     }
-    (out, skipped)
+    // what did not fit, said in a few words (a folder of thousands of files is one line, not thousands)
+    let (big, mut rest): (Vec<String>, Vec<String>) = skipped.into_iter().partition(|x| x.ends_with(" (too large)"));
+    if !big.is_empty() { rest.push(format!("{} file{} over the size limit ({} MB in all, {} MB a file), e.g. {}", big.len(), if big.len() == 1 { "" } else { "s" }, MAX_ALL >> 20, MAX_FILE >> 20, big.iter().take(3).map(|b| b.trim_end_matches(" (too large)")).collect::<Vec<_>>().join(", "))); }
+    let more = rest.len().saturating_sub(10);
+    rest.truncate(10); if more > 0 { rest.push(format!("and {more} more")); }
+    (out, rest)
 }
 pub fn setup_files(home: &std::path::Path) -> Vec<SetupFile> { setup_files_ex(home).0 }
 fn merge(dst: &mut serde_json::Value, add: &serde_json::Value) {
@@ -407,5 +412,26 @@ mod review_067 {
         assert!(names.contains(&"skills/pdf/SKILL.md".to_string()), "{names:?}");
         assert!(mode != 0, "scripts/fill.sh is no longer runnable on the server (mode bits {mode:o}): the skill's own instructions fail there");
         assert!(bin, "template.pdf (not text) was left out without a word: sent {names:?}");
+    }
+}
+
+/// Re-check of 0.6.7 (plans/review-0.6.7.md, "Re-check").
+#[cfg(test)]
+mod recheck_067 {
+    use super::*;
+    /// N2. Linked folders are followed now. A skills folder linked to a repository brings every file of it: once the
+    /// 16 MB are full each further file is named in "Not copied" as "(too large)", one by one, and the whole list is
+    /// shown in one flash (and given to Claude as the tool's answer).
+    #[test]
+    fn recheck_067_what_was_not_copied_is_said_in_a_few_words() {
+        let h = std::env::temp_dir().join(format!("tern-rc067-big-{}", std::process::id())); let _ = std::fs::remove_dir_all(&h);
+        let repo = h.join("repo/node_modules"); std::fs::create_dir_all(&repo).unwrap(); std::fs::create_dir_all(h.join("mac/.claude/skills")).unwrap();
+        for i in 0..3000 { std::fs::write(repo.join(format!("module-{i:04}.js")), vec![b'x'; 8_000]).unwrap(); } // 24 MB
+        std::os::unix::fs::symlink(h.join("repo"), h.join("mac/.claude/skills/mine")).unwrap();
+        let (files, skipped) = setup_files_ex(&h.join("mac"));
+        let _ = std::fs::remove_dir_all(&h);
+        let said = skipped.join("; ");
+        assert!(files.len() < 2200, "{} files", files.len());
+        assert!(skipped.len() <= 20 && said.len() <= 1500, "{} things named as not copied, {} characters in one flash: {}…", skipped.len(), said.len(), said.chars().take(160).collect::<String>());
     }
 }

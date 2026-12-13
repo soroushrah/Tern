@@ -716,14 +716,24 @@ impl Workspace {
         // on another machine: the session shows at once, its worktree is made there (off this window's thread) and
         // kept with the session there
         if crate::core::remote::is_remote(&p.root) {
-            let id = self.new_session(cx);
-            let (root, name, sid) = (p.root.clone(), format!("session {}", p.sessions.len() + 1), id.clone());
+            // the session appears once its worktree is there (nothing can be sent to it in the main checkout first)
+            let sid = crate::core::store::uid();
+            let (root, name, s2) = (p.root.clone(), format!("session {}", p.sessions.len() + 1), sid.clone());
             self.flash("Making its worktree on the other machine…", cx);
             cx.spawn(async move |w, cx| {
-                let r = cx.background_executor().spawn(async move { crate::core::remote::wt::create_for(&root, &name, &sid) }).await;
+                let r = cx.background_executor().spawn(async move { crate::core::remote::wt::create_for(&root, &name, &s2) }).await;
                 let _ = w.update(cx, |w, cx| match r {
-                    Ok(wt) => { if let Some(s) = w.sess_mut(&id) { s.title = wt.branch.trim_start_matches("tern/").chars().take(24).collect(); s.wt = Some(wt); } w.chat.dirty = true; cx.notify(); }
-                    Err(e) => { w.close_session(&id, cx); w.flash(&e.trim_start_matches("fatal: ").chars().take(160).collect::<String>(), cx); }
+                    Ok(wt) => {
+                        let id = w.new_session(cx);
+                        // it takes the id its worktree is kept under on the machine
+                        if let Some(q) = w.project_mut() {
+                            for s in q.sessions.iter_mut().filter(|s| s.id == id) { s.id = sid.clone(); s.title = wt.branch.trim_start_matches("tern/").chars().take(24).collect(); s.wt = Some(wt.clone()); }
+                            for x in q.panes.iter_mut().filter(|x| **x == id) { *x = sid.clone(); }
+                            if q.active_session.as_deref() == Some(id.as_str()) { q.active_session = Some(sid.clone()); }
+                        }
+                        w.chat.dirty = true; cx.notify();
+                    }
+                    Err(e) => { w.flash(&e.trim_start_matches("fatal: ").chars().take(160).collect::<String>(), cx); }
                 });
             }).detach();
             return

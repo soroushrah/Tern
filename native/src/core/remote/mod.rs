@@ -2237,8 +2237,8 @@ done
         let wt: crate::core::store::Worktree = serde_json::from_value(r["wt"].clone()).unwrap();
         assert!(wt.path.contains("/.tern/worktrees/") && wt.base == "main", "{wt:?}");
         // the window's own ⎇: the same call the window makes
-        let w2 = super::wt::create(&root, "session 1").unwrap();
-        println!("wt::create → {w2:?}");
+        let w2 = super::wt::create_for(&root, "session 1", "rv67-window").unwrap();
+        println!("wt::create_for → {w2:?}");
         // work in the worktree, merged there
         super::rt().block_on(async { l.call(Op::Write { path: format!("{}/b.txt", wt.path), text: "two\n".into(), base: None }).await }).unwrap();
         let merged = super::wt::merge(&root, &super::join(&id, &wt.path), &wt.branch, "Tern: Fixer").unwrap();
@@ -2251,16 +2251,26 @@ done
         // B1 on a real server: is the worker in the project's session list?
         let list = call("sessions", serde_json::json!({ "root": hroot })).unwrap();
         println!("sessions of the project → {} listed; the worktree worker {}", list.as_array().map(|a| a.len()).unwrap_or(0), if list.as_array().is_some_and(|a| a.iter().any(|e| e["sid"] == sid.as_str())) { "is listed" } else { "is NOT listed (B1)" });
+        let wt_of = |list: &serde_json::Value, sid: &str| list.as_array().and_then(|a| a.iter().find(|e| e["sid"] == sid)).map(|e| e["wt"].clone());
+        println!("the window's session in the list → {:?}", wt_of(&list, "rv67-window"));
+        println!("the worker after its merge → merged {:?}", wt_of(&list, &sid).map(|w| w["merged"].clone()));
+        // more work after the merge: every device sees it is not merged any more
+        super::rt().block_on(async { l.call(Op::Write { path: format!("{}/c.txt", wt.path), text: "three\n".into(), base: None }).await }).unwrap();
+        let list = call("sessions", serde_json::json!({ "root": hroot })).unwrap();
+        println!("the worker after more work → merged {:?}", wt_of(&list, &sid).map(|w| w["merged"].clone()));
+        // the call takes only worktrees Tern made
+        println!("wt remove of the home folder → {:?}", call("wt", serde_json::json!({ "op": "remove", "root": hroot, "path": home, "branch": "tern/x" })));
+        println!("wt merge with another branch → {:?}", call("wt", serde_json::json!({ "op": "merge", "root": hroot, "path": wt.path, "branch": "main", "message": "m" })));
         // a pull request with no remote: said plainly
         println!("wt::pr with no remote → {:?}", super::wt::pr(&root, &w2.path, &w2.base, &w2.branch, "A title", "A body"));
         super::wt::remove(&root, &w2.path, &w2.branch).unwrap();
         // the Claude setup: only what is missing
-        let put = call("claude_setup_put", serde_json::json!({ "files": [["CLAUDE.md", "from the review"], ["agents/rev.md", "a reviewer"]] }));
+        let put = call("claude_setup_put", serde_json::json!({ "files": [["CLAUDE.md", "from the review", 420, false], ["agents/rev.md", "a reviewer", 420, false], ["skills/s/run.sh", "IyEvYmluL3NoCmVjaG8gb2sK", 493, true], ["settings.json", "{\"model\":\"opus\",\"env\":{\"ANTHROPIC_API_KEY\":\"sk-SECRET\"},\"hooks\":{}}", 420, false]] }));
         println!("claude_setup_put → {put:?}");
-        let again = call("claude_setup_put", serde_json::json!({ "files": [["CLAUDE.md", "changed"], [".credentials.json", "x"]] }));
+        let again = call("claude_setup_put", serde_json::json!({ "files": [["CLAUDE.md", "changed", 420, false], [".credentials.json", "x", 420, false]] }));
         println!("claude_setup_put with a login in it → {again:?}");
         assert!(again.is_err());
-        let st = crate::core::files::shell_exec(&root, "cat ~/.claude/CLAUDE.md; echo; ls ~/.claude ~/.claude/agents; ~/.local/bin/tern-server status | head -3").unwrap();
+        let st = crate::core::files::shell_exec(&root, "cat ~/.claude/CLAUDE.md; echo; ls ~/.claude ~/.claude/agents; ls -l ~/.claude/skills/s/run.sh | cut -c1-10; ~/.claude/skills/s/run.sh; cat ~/.claude/settings.json; ~/.local/bin/tern-server status | head -3").unwrap();
         println!("there:\n{st}");
         assert!(st.contains("from the review"), "{st}");
         println!("LIVE 0.6.7 OK");
