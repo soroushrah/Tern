@@ -28,6 +28,8 @@ pub fn dir() -> PathBuf {
 pub struct Cfg {
     /// the UDP port it listens on (devices reach it at host:port)
     #[serde(default = "default_port")] pub port: u16,
+    /// the TCP port webhooks of automations come in on (default 47491)
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub hook_port: Option<u16>,
     /// n0's lookup and relays too (reachable by its ID alone, through firewalls that block UDP)
     #[serde(default = "yes")] pub relays: bool,
     /// answer Macs on the same network that look for its ID
@@ -42,7 +44,7 @@ pub struct Cfg {
 }
 fn default_port() -> u16 { DEFAULT_PORT }
 fn yes() -> bool { true }
-impl Default for Cfg { fn default() -> Self { Cfg { port: DEFAULT_PORT, relays: true, lan: false, auto_update: false, name: None, address: None } } }
+impl Default for Cfg { fn default() -> Self { Cfg { port: DEFAULT_PORT, hook_port: None, relays: true, lan: false, auto_update: false, name: None, address: None } } }
 pub fn load_cfg() -> Cfg { std::fs::read_to_string(dir().join("server.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default() }
 fn save_cfg(c: &Cfg) -> Result<(), String> { std::fs::create_dir_all(dir()).map_err(|e| e.to_string())?; std::fs::write(dir().join("server.json"), serde_json::to_string_pretty(c).unwrap_or_default()).map_err(|e| e.to_string()) }
 
@@ -115,6 +117,7 @@ pub fn main(args: &[String]) -> i32 {
         "service" => crate::core::server_svc::service(a.get(1).copied().unwrap_or("status")),
         "update" => crate::core::server_svc::update(true),
         "port" => set_port(a.get(1).copied().unwrap_or("")),
+        "hooks" => set_hooks(a.get(1).copied().unwrap_or("")),
         "relays" => set_relays(a.get(1).copied().unwrap_or("")),
         "address" => set_address(a.get(1).copied().unwrap_or("")),
         "id" => { println!("{}", crate::core::remote::my_id()); Ok(()) }
@@ -137,6 +140,7 @@ const HELP: &str = "Tern Server: your projects, terminals and Claude Code on thi
   tern-server service install      start with the machine (uninstall | status)
   tern-server update               the newest version, checked and swapped in
   tern-server port <number>        the UDP port it listens on (default 47490)
+  tern-server hooks <number>       the TCP port webhooks of automations come in on (default 47491)
   tern-server relays on|off        n0's lookup and relays (reachable by ID alone, and through firewalls)
   tern-server address <host:port>  the address put in pairing strings (a server behind NAT: its public one; auto: its own)
   tern-server run                  serve now, in this terminal (what the service runs)";
@@ -166,6 +170,8 @@ fn run() -> Result<(), String> {
     })?;
     // Claude's Tern tools on this machine reach the server here (their own process asks over this socket)
     crate::core::db::mcp::listen();
+    // webhooks of the automations of its projects (/hook/<token>, on every address; behind NAT a tunnel brings them)
+    crate::core::remote::serverauto::listen_hooks(host.inner_arc(), cfg.hook_port.unwrap_or(47491));
     std::fs::create_dir_all(dir()).map_err(|e| e.to_string())?;
     std::fs::write(pid_file(), std::process::id().to_string()).map_err(|e| e.to_string())?;
     { let h = host.clone(); *BEFORE_RESTART.lock().unwrap() = Some(Box::new(move || { h.disconnect_all(); std::thread::sleep(std::time::Duration::from_millis(300)); })); }
@@ -339,6 +345,9 @@ fn doctor() -> Result<(), String> {
     Ok(())
 }
 fn set_port(p: &str) -> Result<(), String> { let n: u16 = p.parse().map_err(|_| "tern-server port <1024–65535>".to_string())?; if n < 1024 { return Err("Use a port of 1024 or more".into()) } let mut c = load_cfg(); c.port = n; save_cfg(&c)?; println!("Port {n} (UDP). Restart Tern Server to use it: tern-server service restart"); Ok(()) }
+/// The TCP port webhooks of automations come in on.
+pub fn hook_port() -> u16 { load_cfg().hook_port.unwrap_or(47491) }
+fn set_hooks(p: &str) -> Result<(), String> { let n: u16 = p.parse().map_err(|_| "tern-server hooks <1024–65535> (the TCP port webhooks of automations come in on)".to_string())?; if n < 1024 { return Err("Use a port of 1024 or more".into()) } let mut c = load_cfg(); c.hook_port = Some(n); save_cfg(&c)?; println!("Webhooks come in on TCP port {n} from the next start (tern-server service restart)"); Ok(()) }
 fn set_address(v: &str) -> Result<(), String> { let mut c = load_cfg(); c.address = if v.is_empty() || v == "auto" { None } else { Some(v.to_string()) }; save_cfg(&c)?; println!("{}", match &c.address { Some(a) => format!("Pairing strings now say {a} (the address devices reach this server at)."), None => "Pairing strings say this machine's own address again.".into() }); Ok(()) }
 fn set_relays(v: &str) -> Result<(), String> { let mut c = load_cfg(); c.relays = match v { "on" => true, "off" => false, _ => return Err("tern-server relays on|off".into()) }; save_cfg(&c)?; println!("n0 relays {v}. Restart Tern Server to use it: tern-server service restart"); Ok(()) }
 

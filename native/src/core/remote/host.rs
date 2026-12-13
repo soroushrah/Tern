@@ -238,8 +238,12 @@ impl Host {
         let cfg = HostCfg::load_in(&dir);
         let inner = Arc::new(Inner { dir, cfg: Mutex::new(cfg), ui: Box::new(ui), asks: Default::default(), next: AtomicU64::new(1), sess: Default::default(), tabs: Default::default(), keys: Default::default(), claude, name, me: ep.id().to_string(), guests: Default::default(), peer_caps: Default::default() });
         let h = Host { inner, ep };
-        // the team's work a stop cut off (any host: the tasks of the sessions it runs)
+        // the team's work a stop cut off (any host: the tasks of the sessions it runs), and runs of automations
         h.reconcile_team();
+        { let i = h.inner.clone(); std::thread::spawn(move || super::serverauto::reconcile(&i)); }
+        // the automations of its projects: every 20 s (schedules, watchers, files, waits); a panic in one round never
+        // stops the next
+        { let w = Arc::downgrade(&h.inner); std::thread::spawn(move || loop { std::thread::sleep(std::time::Duration::from_secs(if cfg!(test) { 2 } else { 20 })); let Some(i) = w.upgrade() else { break }; if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| super::serverauto::tick(&i))).is_err() { eprintln!("tern: an automation round failed; the next one goes on"); } }); }
         let h2 = h.clone();
         super::rt().spawn(async move {
             while let Some(inc) = h2.ep.accept().await {
@@ -253,6 +257,7 @@ impl Host {
     #[allow(dead_code)] pub fn cfg(&self) -> HostCfg { self.inner.cfg.lock().unwrap().clone() }
     /// Read host.json again (changed by `tern-server remove` from another process): a device no longer trusted is
     /// disconnected at once.
+    pub fn inner_arc(&self) -> Arc<Inner> { self.inner.clone() }
     /// Whether a device shows the session now (None: no such session).
     pub fn watched(&self, sid: &str) -> Option<bool> { self.inner.sess.lock().unwrap().get(sid).map(|s| !s.sinks.is_empty()) }
     pub fn reload(&self) { apply_cfg(&self.inner, HostCfg::load_in(&self.inner.dir)); }
@@ -269,7 +274,7 @@ impl Host {
         for (_, (_, gid, conn)) in self.inner.guests.lock().unwrap().iter() { if gid == id { conn.close(1u32.into(), b"removed"); } }
     }
     /// A guest's Claude is in a turn here (an update waits for it).
-    pub fn busy(&self) -> bool { self.inner.sess.lock().unwrap().iter().any(|(k, s)| !s.done && (s.busy || k.starts_with("srv/"))) || super::serverteam::busy(&self.inner) }
+    pub fn busy(&self) -> bool { self.inner.sess.lock().unwrap().iter().any(|(k, s)| !s.done && (s.busy || k.starts_with("srv/"))) || super::serverteam::busy(&self.inner) || super::serverauto::busy() }
     /// When the server starts: the team's unfinished work (see serverteam::reconcile).
     pub fn reconcile_team(&self) { let i = self.inner.clone(); std::thread::spawn(move || super::serverteam::reconcile(&i)); }
     /// Disconnect everyone (access turned off, or a new ID).
@@ -475,6 +480,7 @@ async fn handle(inner: &Arc<Inner>, guest: &str, no: u64, tx: &mpsc::UnboundedSe
         }
         Op::Call { f, args } if f == "sessions" => sessions_of(inner, args["root"].as_str().unwrap_or("")),
         // this device's own Claude API key (kept in memory only; "" forgets it)
+        Op::Call { f, args } if f == "my_zone" => { set_zone(inner, guest, args["tz"].as_str().unwrap_or("")); json!(true) }
         Op::Call { f, args } if f == "my_key" => {
             let k = args["key"].as_str().unwrap_or("").trim().to_string();
             if k.is_empty() { inner.keys.lock().unwrap().remove(guest); } else { inner.keys.lock().unwrap().insert(guest.to_string(), k); }
@@ -491,6 +497,28 @@ async fn handle(inner: &Arc<Inner>, guest: &str, no: u64, tx: &mpsc::UnboundedSe
             let dev = guest.to_string();
             let t = blocking(move || super::serverteam::send_dev(&i2, a2["root"].as_str().unwrap_or(""), a2["from"].as_str().unwrap_or(""), a2["to"].as_str().unwrap_or(""), a2["title"].as_str().unwrap_or(""), a2["brief"].as_str().unwrap_or(""), &dev, a2["run"].as_str().map(String::from))).await?;
             json!(t)
+        }
+        // the project's automations on this machine (0.6.6)
+        Op::Call { f, args } if f == "auto_state" => json!(super::serverauto::load(inner, args["root"].as_str().unwrap_or(""))),
+        Op::Call { f, args } if f == "auto_save" => {
+            let a: crate::core::automation::Automation = serde_json::from_value(args["automation"].clone()).map_err(|e| format!("Not a Tern automation: {e}"))?;
+            json!(super::serverauto::save(inner, args["root"].as_str().unwrap_or(""), a, guest)?)
+        }
+        Op::Call { f, args } if f == "auto_act" => {
+            let (i2, a2) = (inner.clone(), args.clone());
+            json!(blocking(move || { let (r, id, rid) = (a2["root"].as_str().unwrap_or(""), a2["id"].as_str().unwrap_or(""), a2["run"].as_str().unwrap_or(""));
+                match a2["op"].as_str().unwrap_or("") {
+                    "delete" => Ok(super::serverauto::delete(&i2, r, id).to_string()),
+                    "on" => Ok(super::serverauto::set_on(&i2, r, id, true).to_string()),
+                    "off" => Ok(super::serverauto::set_on(&i2, r, id, false).to_string()),
+                    "run" | "test" => { let it = &a2["item"]; let item = crate::core::automation::Item { id: format!("manual-{}", now_ms()), title: it["title"].as_str().unwrap_or("Run now").into(), text: it["text"].as_str().unwrap_or("").into(), url: it["url"].as_str().unwrap_or("").into() }; super::serverauto::start(&i2, r, id, item, a2["op"] == "test").ok_or("Could not start it".to_string()) }
+                    "answer" => super::serverauto::answer(&i2, r, id, rid, a2["go"].as_bool().unwrap_or(true)),
+                    "stop" => { super::serverauto::stop(&i2, r, id, rid); Ok("Stopped".into()) }
+                    "pause" => { super::serverauto::edit(&i2, r, |st| st.paused = a2["paused"].as_bool().unwrap_or(true)); Ok("ok".into()) }
+                    "run_from" => super::serverauto::run_from(&i2, r, id, rid, a2["step"].as_u64().unwrap_or(1).max(1) as usize - 1),
+                    "check" => super::serverauto::check_now(&i2, r, id).map(|_| "Checking now".to_string()),
+                    o => Err(format!("No automation action {o}")),
+                } }).await?)
         }
         Op::Call { f, args } if f == "team_new_session" => {
             let s = |k: &str| args[k].as_str().unwrap_or("").to_string();
@@ -634,7 +662,11 @@ pub fn hosted(sid: &str) -> bool { !sid.is_empty() && SINKS.lock().unwrap().as_r
 pub async fn ask_guest(sid: &str, tool: &str, args: &serde_json::Value, secs: u64) -> Result<String, String> {
     let (sink, inner) = SINKS.lock().unwrap().as_ref().and_then(|m| m.get(sid).map(|x| (x.1.clone(), x.2.clone()))).ok_or("This session is not connected to a Tern window")?;
     // the team of a project on this machine lives here: its tools are answered here, window or not
-    if let Some(i) = inner.upgrade() { if let Some(r) = super::serverteam::tool(&i, sid, tool, args).await { return r } }
+    if let Some(i) = inner.upgrade() {
+        if let Some(r) = super::serverteam::tool(&i, sid, tool, args).await { return r }
+        // the project's automations live here too
+        if tool == "tern_automation" { let (i2, s2, a2) = (i.clone(), sid.to_string(), args.clone()); if let Ok(Some(r)) = tokio::task::spawn_blocking(move || super::serverauto::tool(&i2, &s2, &a2)).await { return r } }
+    }
     let n = ASK_NEXT.fetch_add(1, Ordering::Relaxed);
     let (tx, rx) = oneshot::channel();
     ASKS.lock().unwrap().get_or_insert_with(HashMap::new).insert(n, tx);
@@ -724,10 +756,44 @@ pub(crate) fn uses_owner_login(inner: &Inner, sid: &str) -> bool {
     if !e.account.is_empty() && inner.sess.lock().unwrap().get(sid).is_some_and(|s| !s.done) { return e.account == "the server's login" }
     matches!(cred_for(inner, &e.by_id), Ok(Cred::Login))
 }
+/// A one-off Claude call's account (an automation's): the environment to set, and whether to take out the rest.
+pub(crate) fn cred_pairs(inner: &Inner, device: &str) -> Result<(Vec<(String, String)>, bool), String> {
+    match cred_for(inner, device)? { Cred::Key(k, _) => Ok((vec![("ANTHROPIC_API_KEY".into(), k)], true)), Cred::Login => Ok((vec![], false)) }
+}
+/// A command in a terminal tab of this machine (an automation's Run task step): its title.
+pub(crate) fn run_tab(inner: &Arc<Inner>, root: &str, title: &str, cmd: &str) -> Result<String, String> { srv_run(inner, root, title, cmd).map(|t| t.title) }
 pub(crate) fn is_owner(inner: &Inner, device: &str) -> bool { let c = inner.cfg.lock().unwrap(); !c.server || c.is_owner(device) }
+/// Whether a device is still let in here.
+/// The TCP port webhooks come in on (a Tern Server's setting; 47491).
+pub(crate) fn hook_port(_inner: &Inner) -> u16 { crate::core::server::hook_port() }
+pub(crate) fn is_trusted(inner: &Inner, device: &str) -> bool { inner.cfg.lock().unwrap().trusted.iter().any(|t| t.id == device) }
+/// An owner's device that is let in (the most recently seen), for an owner's automation whose device was removed.
+pub(crate) fn owner_device(inner: &Inner) -> Option<String> { inner.cfg.lock().unwrap().trusted.iter().filter(|t| t.role != "member").max_by_key(|t| t.last_ms).map(|t| t.id.clone()) }
+/// A device's time zone (it says it when it connects): where "every day at 09:00" means 09:00 for that person.
+pub(crate) fn zone_of(inner: &Inner, device: &str) -> Option<String> {
+    let v: serde_json::Value = std::fs::read_to_string(inner.dir.join("zones.json")).ok().and_then(|t| serde_json::from_str(&t).ok())?;
+    v[device].as_str().filter(|z| !z.is_empty()).map(str::to_string)
+}
+fn set_zone(inner: &Inner, device: &str, tz: &str) {
+    if device.is_empty() || tz.len() > 64 || jiff::tz::TimeZone::get(tz).is_err() { return }
+    static ZL: Mutex<()> = Mutex::new(());
+    let _g = ZL.lock().unwrap_or_else(|e| e.into_inner());
+    let p = inner.dir.join("zones.json");
+    let mut v: serde_json::Value = std::fs::read_to_string(&p).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(serde_json::json!({}));
+    if v[device].as_str() == Some(tz) { return }
+    v[device] = tz.into(); let _ = std::fs::write(&p, v.to_string());
+}
 /// A session the owner's side started (an owner's device, or the machine itself).
 pub(crate) fn session_of_owner(inner: &Inner, sid: &str) -> bool { reg_load(&inner.dir).into_iter().find(|e| e.sid == sid).is_none_or(|e| e.by_id.is_empty() || is_owner(inner, &e.by_id)) }
 /// Whether the machine can start this session's Claude now (a member's key arrives when their device connects).
+/// A session an automation uses works on that automation's account: an owner's session made on a device that was
+/// removed since goes on with the owner device the automation now acts for (B4).
+pub(crate) fn reg_take_over(inner: &Inner, sid: &str, by: &str) {
+    if by.is_empty() { return }
+    let Some(e) = reg_load(&inner.dir).into_iter().find(|e| e.sid == sid) else { return };
+    if e.by_id == by || (is_trusted(inner, &e.by_id) && !e.by_id.is_empty()) { return }
+    reg_touch(inner, sid, |e| e.by_id = by.to_string());
+}
 pub(crate) fn can_start(inner: &Inner, sid: &str) -> Result<(), String> { let by = reg_load(&inner.dir).into_iter().find(|e| e.sid == sid).map(|e| e.by_id).unwrap_or_default(); cred_for(inner, &by).map(|_| ()) }
 /// Interrupt a session's turn (as Esc does).
 pub(crate) fn interrupt(inner: &Inner, sid: &str) {
@@ -1038,7 +1104,9 @@ fn spawn_claude(inner: &Arc<Inner>, key: &str, sid: &str, args: &[String], cwd: 
         if !answered_here { fan_out(s, &sid, seq, &ev, None); keep(s, seq, ev); }
         drop(m);
         // a turn ended: the machine's team goes on (its task's report, checks, the next task), with or without a window
-        if cost_now > 0.0 && key == sid { let e = reg_load(&inner.dir).into_iter().find(|e| e.sid == sid); if let Some(e) = e { add_usage(&inner, &e.by_id, &e.account, cost_now); } }
+        if cost_now > 0.0 && key == sid { let e = reg_load(&inner.dir).into_iter().find(|e| e.sid == sid); if let Some(e) = e { add_usage(&inner, &e.by_id, &e.account, cost_now); }
+            // a turn an automation's run asked for counts toward that automation's day
+            let (i, s2) = (inner.clone(), sid.clone()); std::thread::spawn(move || super::serverauto::session_cost(&i, &s2, cost_now)); }
         if let Some((failed, stopped)) = turn_end { if key == sid { let (i, s2) = (inner.clone(), sid.clone()); std::thread::spawn(move || super::serverteam::turn_end(&i, &s2, failed, stopped)); } }
         // B1: its Claude ended (with a task working it ends as failed); a question nobody can answer now is announced
         if ended && key == sid { let (i, s2) = (inner.clone(), sid.clone()); std::thread::spawn(move || super::serverteam::claude_ended(&i, &s2)); }

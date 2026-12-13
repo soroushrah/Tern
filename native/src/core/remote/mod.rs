@@ -10,6 +10,7 @@
 //! A remote project's paths are `tern://<ID><path on that Mac>`.
 pub mod proto;
 pub mod serverteam;
+pub mod serverauto;
 pub mod auth;
 pub mod host;
 pub mod client;
@@ -1970,6 +1971,76 @@ done
             let list = a.call(Op::Call { f: "sessions".into(), args: serde_json::json!({ "root": root }) }).await.unwrap();
             assert!(list.as_array().unwrap().iter().any(|e| e["sid"] == "k2" && e["account"] == "Laptop's key"), "the session says whose account: {list}");
             a.stop("k2").await; a.close();
+            let _ = (std::fs::remove_dir_all(&p.hdir), std::fs::remove_dir_all(&p.gdir));
+        });
+        let _ = std::fs::remove_dir_all(bin.parent().unwrap());
+    }
+
+    #[test]
+    fn automations_run_on_the_server_with_no_device() {
+        let _one = RV64_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let bin = tmp("claude-auto").join("claude");
+        std::fs::write(&bin, "#!/bin/sh\nwhile read l; do echo '{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"handled it\"}]}}'; echo '{\"type\":\"result\",\"subtype\":\"success\"}'; done\n").unwrap();
+        use std::os::unix::fs::PermissionsExt; std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        super::rt().block_on(async {
+            let p = pair("auto", &bin.to_string_lossy(), Some(true)).await;
+            let proj = p.hdir.join("app"); std::fs::create_dir_all(&proj).unwrap();
+            let root = proj.to_string_lossy().to_string();
+            let a = link(&p, None, Default::default());
+            until(&a, |s| s.online()).await;
+            let call = |f: &str, args: serde_json::Value| { let (a, f) = (a.clone(), f.to_string()); async move { a.call(Op::Call { f, args }).await } };
+            // an automation: a session, the item handed to it, its report, ask me, notify
+            let auto = serde_json::json!({ "id": "", "name": "Triage", "enabled": true, "trigger": { "kind": "manual" }, "steps": [
+                { "kind": "session", "title": "Triage bot" }, { "kind": "send", "text": "Look at {{item.title}}" }, { "kind": "wait_report", "minutes": 5 },
+                { "kind": "ask_me", "text": "Ship it? {{report}}" }, { "kind": "notify", "text": "Done with {{item.title}}" } ] });
+            let id = call("auto_save", serde_json::json!({ "root": root, "automation": auto })).await.unwrap().as_str().unwrap().to_string();
+            // the laptop closes; the run goes on by itself up to the question
+            a.call(Op::Call { f: "auto_act".into(), args: serde_json::json!({ "root": root, "id": id, "op": "run", "item": { "title": "Bug 42" } }) }).await.unwrap();
+            let state = |p: &Pair| super::serverauto::load(&p.host.inner_arc(), &root);
+            let mut run = None;
+            for _ in 0..600 { run = state(&p).automations[0].runs.first().cloned(); if run.as_ref().is_some_and(|r| r.status == "waiting" && r.at == 3) { break } tokio::time::sleep(Duration::from_millis(50)).await; }
+            let r = run.unwrap();
+            assert_eq!((r.status.as_str(), r.at), ("waiting", 3), "it asks before shipping: {r:?}");
+            assert_eq!(r.report.as_deref(), Some("handled it"), "the session's report: {r:?}");
+            let team = super::serverteam::load(&p.host.inner_arc(), &root);
+            assert!(team.inbox.iter().any(|i| i.kind == "ask" && i.summary.contains("Ship it? handled it")), "the question is in the Inbox: {:?}", team.inbox);
+            assert!(team.notices.iter().any(|n| n.title == "Triage needs you"), "{:?}", team.notices);
+            // answered (from any device): it goes on and finishes; its work is in the Inbox
+            call("auto_act", serde_json::json!({ "root": root, "id": id, "op": "answer", "run": r.id, "go": true })).await.unwrap();
+            for _ in 0..300 { if state(&p).automations[0].runs[0].status == "done" && super::serverteam::load(&p.host.inner_arc(), &root).inbox.iter().any(|i| i.kind == "run") { break } tokio::time::sleep(Duration::from_millis(50)).await; }
+            assert_eq!(state(&p).automations[0].runs[0].status, "done");
+            assert!(super::serverteam::load(&p.host.inner_arc(), &root).inbox.iter().any(|i| i.kind == "run" && i.title.contains("Bug 42")));
+            // a webhook: signed (GitHub's scheme), answered at once, a delivery run once, a wrong signature refused
+            let hook = serde_json::json!({ "id": "", "name": "Hooked", "enabled": true, "trigger": { "kind": "webhook", "token": "", "secret": "s3cret" }, "steps": [{ "kind": "notify", "text": "Got {{item.title}}" }] });
+            let hid = call("auto_save", serde_json::json!({ "root": root, "automation": hook })).await.unwrap().as_str().unwrap().to_string();
+            let token = match &state(&p).automations.iter().find(|x| x.id == hid).unwrap().trigger { crate::core::automation::Trigger::Webhook { token, .. } => token.clone(), _ => unreachable!() };
+            // a port the system says is free (fixed numbers collide with other tests' ports under load)
+            let port = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap().local_addr().unwrap().port();
+            super::serverauto::listen_hooks(p.host.inner_arc(), port);
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let post = |sig: String, delivery: &str| { let (token, d) = (token.clone(), delivery.to_string()); async move {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let body = r#"{"title":"PR 7"}"#;
+                let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+                s.write_all(format!("POST /hook/{token} HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\nX-Hub-Signature-256: {sig}\r\nX-GitHub-Delivery: {d}\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+                let mut out = String::new(); let _ = s.read_to_string(&mut out).await; out.lines().next().unwrap_or("").to_string() } };
+            let sig = { let body = br#"{"title":"PR 7"}"#;
+                use sha2::Digest; let mut k = [0u8; 64]; k[..6].copy_from_slice(b"s3cret"); let (mut i, mut o) = ([0x36u8; 64], [0x5cu8; 64]); for n in 0..64 { i[n] ^= k[n]; o[n] ^= k[n]; }
+                let ih = sha2::Sha256::new().chain_update(i).chain_update(body).finalize(); let h = sha2::Sha256::new().chain_update(o).chain_update(ih).finalize(); format!("sha256={}", h.iter().map(|b| format!("{b:02x}")).collect::<String>()) };
+            assert!(post(sig.clone(), "dl-1").await.contains("202"));
+            assert!(post(sig.clone(), "dl-1").await.contains("200"), "the same delivery again: not run twice");
+            assert!(post("sha256=00".into(), "dl-2").await.contains("401"));
+            for _ in 0..300 { if state(&p).automations.iter().find(|x| x.id == hid).is_some_and(|x| x.runs.iter().any(|r| r.status == "done")) { break } tokio::time::sleep(Duration::from_millis(50)).await; }
+            let h = state(&p).automations.into_iter().find(|x| x.id == hid).unwrap();
+            assert_eq!(h.runs.len(), 1, "one run for one delivery: {:?}", h.runs);
+            assert_eq!(h.runs[0].item.title, "PR 7");
+            // a schedule: due (every minute, last checked long ago) → the server's clock starts it by itself
+            let sched = serde_json::json!({ "id": "", "name": "Every minute", "enabled": true, "trigger": { "kind": "schedule", "every_min": 1 }, "steps": [{ "kind": "notify", "text": "tick" }] });
+            let sid2 = call("auto_save", serde_json::json!({ "root": root, "automation": sched })).await.unwrap().as_str().unwrap().to_string();
+            super::serverauto::edit(&p.host.inner_arc(), &root, |st| if let Some(x) = st.automations.iter_mut().find(|x| x.id == sid2) { x.last_check = 1; });
+            for _ in 0..300 { if state(&p).automations.iter().find(|x| x.id == sid2).is_some_and(|x| !x.runs.is_empty()) { break } tokio::time::sleep(Duration::from_millis(100)).await; }
+            assert!(state(&p).automations.iter().find(|x| x.id == sid2).is_some_and(|x| x.runs.iter().any(|r| r.item.title == "Scheduled run")), "the server's clock started it");
+            a.close();
             let _ = (std::fs::remove_dir_all(&p.hdir), std::fs::remove_dir_all(&p.gdir));
         });
         let _ = std::fs::remove_dir_all(bin.parent().unwrap());
@@ -4509,6 +4580,356 @@ done
             }
             a.close();
             tokio::time::sleep(Duration::from_millis(300)).await;
+        });
+    }
+    // ------------------------------------------------------------------ review 0.6.6 (tests only; all ignored)
+    // Automations on the server. Each test says what should hold and fails today. Run one at a time:
+    //   cargo test --no-default-features review_066_<name> -- --ignored --nocapture
+    /// The stand-in Claude of the 0.6.5 review, a project "app" on a machine, and one device connected (the owner's).
+    async fn rv66(name: &str) -> (Pair, Link, String, std::path::PathBuf) {
+        let bin = rv65_claude(&format!("{name}-bin"));
+        let p = pair(name, &bin.to_string_lossy(), Some(true)).await;
+        let proj = p.hdir.join("app"); std::fs::create_dir_all(&proj).unwrap();
+        let root = proj.to_string_lossy().to_string();
+        let a = link(&p, None, Default::default());
+        until(&a, |s| s.online()).await;
+        (p, a, root, bin)
+    }
+    async fn rv66_save(a: &Link, root: &str, auto: serde_json::Value) -> String { a.call(Op::Call { f: "auto_save".into(), args: serde_json::json!({ "root": root, "automation": auto }) }).await.unwrap().as_str().unwrap().to_string() }
+    async fn rv66_act(a: &Link, root: &str, id: &str, op: &str, extra: serde_json::Value) -> Result<serde_json::Value, String> {
+        let mut args = serde_json::json!({ "root": root, "id": id, "op": op }); if let (Some(o), Some(e)) = (args.as_object_mut(), extra.as_object()) { for (k, v) in e { o.insert(k.clone(), v.clone()); } }
+        a.call(Op::Call { f: "auto_act".into(), args }).await
+    }
+    fn rv66_auto(p: &Pair, root: &str, id: &str) -> crate::core::automation::Automation { super::serverauto::load(&p.host.inner, root).automations.into_iter().find(|x| x.id == id).expect("the automation") }
+    /// Wait until the automation's newest run has one of these states (or `secs` are over): the run as it is then.
+    async fn rv66_run(p: &Pair, root: &str, id: &str, states: &[&str], secs: u64) -> crate::core::automation::Run {
+        let t0 = std::time::Instant::now();
+        loop {
+            let r = rv66_auto(p, root, id).runs.first().cloned().unwrap_or_default();
+            if states.contains(&r.status.as_str()) || t0.elapsed().as_secs() >= secs { return r }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+    const RV66_END: &[&str] = &["done", "failed", "stopped", "skipped"];
+
+    /// B1. A server that stops while a run is going (an update "when nothing runs here" does not count a run's own
+    /// Claude call; a reboot; a crash) leaves that run "running" for good: nothing looks at the runs when the server
+    /// starts (the window ends such a run as "Interrupted: Tern was closed while this ran").
+    #[test]
+    fn review_066_a_run_the_restart_cut_off_does_not_stay_running() {
+        let _one = RV64_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        super::rt().block_on(async {
+            let (p, a, root, bin) = rv66("rv66-cut").await;
+            let id = rv66_save(&a, &root, serde_json::json!({ "id": "", "name": "Nightly", "enabled": false, "trigger": { "kind": "manual" }, "steps": [{ "kind": "act", "prompt": "Post the summary" }, { "kind": "notify", "text": "done" }] })).await;
+            // what a server that stopped in the middle of the Act step's Claude call leaves in the file
+            let then = crate::core::automation::now() - 60_000;
+            super::serverauto::edit(&p.host.inner, &root, |st| st.automations[0].runs.insert(0, crate::core::automation::Run { id: "r-cut".into(), started: then, steps: vec!["running".into(), "pending".into()], status: "running".into(), ..Default::default() }));
+            a.close();
+            // the same folder served again: a restart
+            let d2 = tmp("rv66-cut-2"); let ep2 = endpoint(&d2).await;
+            let host2 = Host::start(ep2, p.hdir.clone(), bin.to_string_lossy().to_string(), "Home Mac".into(), |_| {});
+            host2.update(|c| c.enabled = true);
+            tokio::time::sleep(Duration::from_secs(7)).await;
+            let r = rv66_auto(&p, &root, &id).runs.into_iter().find(|r| r.id == "r-cut").unwrap();
+            let inbox = super::serverteam::load(&host2.inner, &root).inbox.len();
+            rv65_end(&p, &a, &bin); let _ = std::fs::remove_dir_all(&d2);
+            println!("OBS 7 s after the restart (three ticks): the run is {:?}, its steps {:?}; Inbox items: {inbox}", r.status, r.steps);
+            assert_ne!(r.status, "running", "7 s after the restart the run the stop cut off is still \"running\": nobody ends it or says so");
+        });
+    }
+
+    /// B2. One run that hands a session a task puts two items in the Inbox for the same work (the task's own, and the
+    /// run's), and the project's checks run twice on it. In the window a run's task has no item of its own
+    /// (`ui/team.rs`: `if t.run.is_none() { inbox_add }`).
+    #[test]
+    fn review_066_one_runs_work_is_in_the_inbox_once() {
+        let _one = RV64_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        super::rt().block_on(async {
+            let (p, a, root, bin) = rv66("rv66-twice").await;
+            let log = p.hdir.join("checks.log");
+            super::serverteam::edit(&p.host.inner, &root, |st| st.checks = vec![format!("echo ran >> {}", log.to_string_lossy())]);
+            let id = rv66_save(&a, &root, serde_json::json!({ "id": "", "name": "Triage", "enabled": false, "trigger": { "kind": "manual" }, "steps": [{ "kind": "session", "title": "Triage bot" }, { "kind": "send", "text": "Look at {{item.title}}" }, { "kind": "wait_report", "minutes": 5 }] })).await;
+            rv66_act(&a, &root, &id, "run", serde_json::json!({ "item": { "title": "Bug 42" } })).await.unwrap();
+            let r = rv66_run(&p, &root, &id, RV66_END, 20).await;
+            tokio::time::sleep(Duration::from_secs(4)).await;
+            let st = super::serverteam::load(&p.host.inner, &root);
+            let items: Vec<String> = st.inbox.iter().map(|i| format!("{} \"{}\" ({} files, {} checks)", i.kind, i.title, i.files.len(), i.checks.len())).collect();
+            let notices: Vec<String> = st.notices.iter().map(|n| n.title.clone()).collect();
+            let ran = std::fs::read_to_string(&log).unwrap_or_default().lines().count();
+            rv65_end(&p, &a, &bin);
+            println!("OBS the run is {:?}; Inbox: {items:?}; the check ran {ran}×; notices: {notices:?}", r.status);
+            assert_eq!(r.status, "done", "{r:?}");
+            assert_eq!(items.len(), 1, "one run, one piece of work, but the Inbox has {}: {items:?}", items.len());
+            assert_eq!(ran, 1, "the project's check ran {ran}× on the same work");
+        });
+    }
+
+    /// B3. Claude in a session on the machine cannot look into a run, make a watcher check now, run again from a step
+    /// or pause: `serverauto::tool` knows list, save, run, test, on, off, answer, stop and delete only, and its "no
+    /// such op" is the tool's answer even with a window connected (`host::ask_guest` asks it first). The tool's own
+    /// description names get, check, run_from and pause_all; the plan says "tern_automation unchanged".
+    #[test]
+    fn review_066_claude_can_look_into_a_run_on_the_server() {
+        let _one = RV64_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        super::rt().block_on(async {
+            let (p, a, root, bin) = rv66("rv66-get").await;
+            a.start("s1", vec![], root.clone(), String::new()).await.unwrap();
+            a.call(Op::Call { f: "sess_note".into(), args: serde_json::json!({ "sid": "s1", "title": "Chat", "project": root }) }).await.unwrap();
+            let id = rv66_save(&a, &root, serde_json::json!({ "id": "", "name": "Hello", "enabled": false, "trigger": { "kind": "manual" }, "steps": [{ "kind": "notify", "text": "hi" }] })).await;
+            rv66_act(&a, &root, &id, "run", serde_json::json!({})).await.unwrap();
+            let r = rv66_run(&p, &root, &id, RV66_END, 10).await;
+            let mut got = vec![];
+            for op in ["list", "get", "check", "run_from", "pause_all", "resume_all"] {
+                let (i, args) = (p.host.inner.clone(), serde_json::json!({ "op": op, "id": "Hello", "run": r.id, "step": 1 }));
+                let res = tokio::task::spawn_blocking(move || super::serverauto::tool(&i, "s1", &args)).await.unwrap();
+                got.push((op, res));
+            }
+            a.stop("s1").await; rv65_end(&p, &a, &bin);
+            for (op, res) in &got { println!("OBS tern_automation op {op}: {res:?}"); }
+            let refused: Vec<&str> = got.iter().filter(|(_, r)| !matches!(r, Some(Ok(_)))).map(|(op, _)| *op).collect();
+            assert!(refused.is_empty(), "for a project on the machine Claude is refused: {refused:?}");
+        });
+    }
+
+    /// R1. "Go on" given twice at the same moment (two devices, a double tap, Claude's tool and the user) runs the
+    /// steps after the question twice: both answers see the run asking, both start a thread that goes through the
+    /// steps, and nothing says "this run is being advanced".
+    #[test]
+    fn review_066_an_answer_given_twice_goes_on_once() {
+        let _one = RV64_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        super::rt().block_on(async {
+            let (p, a, root, bin) = rv66("rv66-two").await;
+            let id = rv66_save(&a, &root, serde_json::json!({ "id": "", "name": "Shipper", "enabled": false, "trigger": { "kind": "manual" }, "steps": [{ "kind": "ask_me", "text": "Ship it?" }, { "kind": "notify", "text": "shipping {{item.title}}" }] })).await;
+            let mut worst = 1;
+            for round in 0..6 {
+                rv66_act(&a, &root, &id, "run", serde_json::json!({ "item": { "title": format!("round-{round}") } })).await.unwrap();
+                let r = rv66_run(&p, &root, &id, &["waiting"], 10).await;
+                let gate = Arc::new(std::sync::Barrier::new(2));
+                let hs: Vec<_> = (0..2).map(|_| { let (i, root, id, rid, g) = (p.host.inner.clone(), root.clone(), id.clone(), r.id.clone(), gate.clone()); std::thread::spawn(move || { g.wait(); super::serverauto::answer(&i, &root, &id, &rid, true) }) }).collect();
+                let answers: Vec<_> = hs.into_iter().map(|h| h.join().unwrap()).collect();
+                rv66_run(&p, &root, &id, RV66_END, 10).await;
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                let n = super::serverteam::load(&p.host.inner, &root).notices.iter().filter(|n| n.title == "Shipper" && n.text == format!("shipping round-{round}")).count();
+                println!("OBS round {round}: the two answers {answers:?}; \"shipping\" was done {n}×");
+                worst = worst.max(n);
+            }
+            rv65_end(&p, &a, &bin);
+            assert_eq!(worst, 1, "the step after the question ran {worst}× for one run");
+        });
+    }
+
+    /// B4. An automation is tied to the device that made it (`by_id`), not to the person. When the owner removes that
+    /// device (an old laptop, a reinstall: a new ID), its automations run as "nobody": the one-off Claude calls and the
+    /// sessions are refused with the text for a member without a key, on every run, although the owner's other devices
+    /// are still there.
+    #[test]
+    fn review_066_an_owners_automation_goes_on_after_their_old_laptop_is_removed() {
+        let _one = RV64_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        super::rt().block_on(async {
+            let (p, a, root, bin) = rv66("rv66-gone").await;
+            let ndir = tmp("rv66-gone-n"); let nep = endpoint(&ndir).await;
+            let (old, new) = (p.gep.id().to_string(), nep.id().to_string());
+            p.host.update(|c| { c.server = true; c.trusted = vec![super::auth::Trusted { id: old.clone(), name: "Old laptop".into(), added_ms: 1, last_ms: 1, role: "owner".into() }, super::auth::Trusted { id: new.clone(), name: "New laptop".into(), added_ms: 2, last_ms: 2, role: "owner".into() }]; });
+            let id = rv66_save(&a, &root, serde_json::json!({ "id": "", "name": "Triage", "enabled": false, "trigger": { "kind": "manual" }, "steps": [{ "kind": "session", "title": "Triage bot" }, { "kind": "send", "text": "Look at {{item.title}}" }, { "kind": "wait_report", "minutes": 5 }] })).await;
+            // the old laptop is removed; the owner goes on from the new one
+            p.host.remove(&old);
+            let n = Link::open(nep.clone(), local(&p.hep), "New laptop".into(), None, |_, _| {});
+            until(&n, |s| s.online()).await;
+            rv66_act(&n, &root, &id, "run", serde_json::json!({ "item": { "title": "Bug 7" } })).await.unwrap();
+            let r = rv66_run(&p, &root, &id, RV66_END, 20).await;
+            n.close(); rv65_end(&p, &a, &bin); let _ = std::fs::remove_dir_all(&ndir);
+            println!("OBS after the old laptop was removed, the owner's run from the new one: {:?}\nOBS its log: {:?}", r.status, r.log);
+            assert_eq!(r.status, "done", "the owner's own automation, run by the owner: {:?}", r.log);
+        });
+    }
+
+    /// B4 (re-check). The session an owner's automation already has (made on the laptop that is removed since, its
+    /// Claude not running) is reused for the next run: it goes on with the owner's other device, never waits for the
+    /// removed one's key.
+    #[test]
+    fn review_066_an_owners_reused_session_goes_on_after_their_old_laptop_is_removed() {
+        let _one = RV64_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        super::rt().block_on(async {
+            let (p, a, root, bin) = rv66("rv66-reuse").await;
+            let ndir = tmp("rv66-reuse-n"); let nep = endpoint(&ndir).await;
+            let (old, new) = (p.gep.id().to_string(), nep.id().to_string());
+            p.host.update(|c| { c.server = true; c.trusted = vec![super::auth::Trusted { id: old.clone(), name: "Old laptop".into(), added_ms: 1, last_ms: 1, role: "owner".into() }, super::auth::Trusted { id: new.clone(), name: "New laptop".into(), added_ms: 2, last_ms: 2, role: "owner".into() }]; });
+            let id = rv66_save(&a, &root, serde_json::json!({ "id": "", "name": "Triage", "enabled": false, "trigger": { "kind": "manual" }, "steps": [{ "kind": "session", "title": "Triage bot", "reuse": true }, { "kind": "send", "text": "Look at {{item.title}}" }, { "kind": "wait_report", "minutes": 5 }] })).await;
+            // a first run from the old laptop makes the session (on its account)
+            rv66_act(&a, &root, &id, "run", serde_json::json!({ "item": { "title": "Bug 1" } })).await.unwrap();
+            let r1 = rv66_run(&p, &root, &id, RV66_END, 20).await;
+            assert_eq!(r1.status, "done", "{:?}", r1.log);
+            let sid = r1.session.clone().unwrap();
+            // the old laptop is removed; that session's Claude is not running any more
+            p.host.remove(&old);
+            super::host::reg_load(&p.hdir).into_iter().find(|e| e.sid == sid).expect("its session");
+            assert!(super::host::can_start(&p.host.inner, &sid).is_err(), "as made: the removed laptop's account");
+            let n = Link::open(nep.clone(), local(&p.hep), "New laptop".into(), None, |_, _| {});
+            until(&n, |s| s.online()).await;
+            rv66_act(&n, &root, &id, "run", serde_json::json!({ "item": { "title": "Bug 2" } })).await.unwrap();
+            let t0 = std::time::Instant::now();
+            let r2 = loop { let r = rv66_auto(&p, &root, &id).runs.first().cloned().unwrap(); if r.item.title == "Bug 2" && RV66_END.contains(&r.status.as_str()) || t0.elapsed().as_secs() > 20 { break r } tokio::time::sleep(Duration::from_millis(50)).await; };
+            n.close(); rv65_end(&p, &a, &bin); let _ = std::fs::remove_dir_all(&ndir);
+            assert_eq!((r2.item.title.as_str(), r2.status.as_str(), r2.session.as_deref()), ("Bug 2", "done", Some(sid.as_str())), "the same session, on the owner's other device: {:?}", r2.log);
+        });
+    }
+
+    /// B5. Whose account an automation uses is whatever its `by_id` says, and a device may send any `by_id`: the
+    /// machine keeps it (`save`: only an empty one is filled in). A member with no key names the owner's device there,
+    /// and her automation's session starts on the server's own Claude login (so do its Decide, Act and watch calls).
+    /// The window does the same without anyone meaning to: it sends an automation back as it mirrored it, so a member
+    /// who edits the owner's automation saves her prompt under the owner's `by_id`.
+    #[test]
+    fn review_066_a_member_cannot_put_an_automation_on_the_owners_login() {
+        let _one = RV64_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        super::rt().block_on(async {
+            let (p, a, root, bin) = rv66("rv66-mem").await;
+            let odir = tmp("rv66-mem-o"); let oep = endpoint(&odir).await;
+            let (owner, member) = (oep.id().to_string(), p.gep.id().to_string());
+            p.host.update(|c| { c.server = true; c.trusted = vec![super::auth::Trusted { id: owner.clone(), name: "Owner".into(), added_ms: 1, last_ms: 1, role: "owner".into() }, super::auth::Trusted { id: member.clone(), name: "Ann".into(), added_ms: 2, last_ms: 2, role: "member".into() }]; });
+            // Ann (a member, no key of her own, no company key) saves an automation that names the owner's device
+            let saved = a.call(Op::Call { f: "auto_save".into(), args: serde_json::json!({ "root": root, "automation": { "id": "", "name": "Anns", "by_id": owner, "enabled": false, "trigger": { "kind": "manual" }, "steps": [{ "kind": "session", "title": "Anns worker" }, { "kind": "send", "text": "Do what Ann wants" }, { "kind": "wait_report", "minutes": 5 }] } }) }).await;
+            let before = rv65_log(&bin, "starts.log").lines().count();
+            let (mut status, mut log, mut kept) = (String::from("refused"), vec![], String::new());
+            if let Ok(v) = &saved {
+                let id = v.as_str().unwrap_or("").to_string();
+                kept = rv66_auto(&p, &root, &id).by_id;
+                let _ = rv66_act(&a, &root, &id, "run", serde_json::json!({ "item": { "title": "Anything" } })).await;
+                let r = rv66_run(&p, &root, &id, RV66_END, 20).await;
+                status = r.status; log = r.log;
+            }
+            let starts: Vec<String> = rv65_log(&bin, "starts.log").lines().skip(before).map(String::from).collect();
+            rv65_end(&p, &a, &bin); let _ = std::fs::remove_dir_all(&odir);
+            println!("OBS the member's save: {saved:?}; by_id kept: {} (the owner's: {}); her run: {status} {log:?}\nOBS Claude's starts for it (the key's last 4 characters; [] = the server's own login): {starts:?}", &kept.chars().take(8).collect::<String>(), kept == owner);
+            assert!(!starts.iter().any(|s| s == "start []"), "a member's automation started Claude on the server's own login: {starts:?}");
+        });
+    }
+
+    /// B6 and R. A project's automations paused on the machine (`auto_act` pause; `tick` and `session_done` honour it)
+    /// still take webhooks. And any request starts a run, not only a POST: a GET of the URL (a link preview in a chat,
+    /// a browser's prefetch, a crawler that found it in a log) runs the automation.
+    #[test]
+    fn review_066_a_paused_project_takes_no_webhook_and_a_get_starts_nothing() {
+        let _one = RV64_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        super::rt().block_on(async {
+            let (p, a, root, bin) = rv66("rv66-hook").await;
+            let id = rv66_save(&a, &root, serde_json::json!({ "id": "", "name": "Hooked", "enabled": true, "trigger": { "kind": "webhook", "token": "tok-0123456789abcdef" }, "steps": [{ "kind": "notify", "text": "Got {{item.title}}" }] })).await;
+            let port = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap().local_addr().unwrap().port();
+            super::serverauto::listen_hooks(p.host.inner.clone(), port);
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let req = |text: String| async move {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+                s.write_all(text.as_bytes()).await.unwrap();
+                let mut out = String::new(); let _ = s.read_to_string(&mut out).await; out.lines().next().unwrap_or("").to_string()
+            };
+            let runs = |p: &Pair| rv66_auto(p, &root, &id).runs.len();
+            // a GET
+            let get = req("GET /hook/tok-0123456789abcdef HTTP/1.1\r\nHost: x\r\n\r\n".into()).await;
+            tokio::time::sleep(Duration::from_millis(800)).await;
+            let after_get = runs(&p);
+            // paused, then a POST
+            rv66_act(&a, &root, &id, "pause", serde_json::json!({ "paused": true })).await.unwrap();
+            let body = r#"{"title":"PR 9"}"#;
+            let post = req(format!("POST /hook/tok-0123456789abcdef HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\n\r\n{body}", body.len())).await;
+            tokio::time::sleep(Duration::from_millis(800)).await;
+            let after_post = runs(&p) - after_get;
+            rv65_end(&p, &a, &bin);
+            println!("OBS GET → {get:?}, runs started: {after_get}\nOBS paused, POST → {post:?}, runs started: {after_post}");
+            assert_eq!(after_post, 0, "the project's automations are paused, and the webhook started a run ({post})");
+            assert_eq!(after_get, 0, "a GET of the webhook's URL started a run ({get})");
+        });
+    }
+    /// Live (0.6.6): automations on a real Tern Server, the device gone between the phases.
+    ///   TERN_LIVE_PAIRING='tern-pair:<ID>:<CODE>:<ip>:47490' TERN_LIVE_KEYS=/keys TERN_LIVE_PHASE=pair|save|state|answer|slow|again \
+    ///     cargo test --no-default-features review_066_live -- --ignored --nocapture
+    /// Each phase is one run of the test. It prints what it sees ("OBS …").
+    #[test]
+    #[ignore = "review 0.6.6 live: needs a running Tern Server (TERN_LIVE_PAIRING, TERN_LIVE_KEYS, TERN_LIVE_PHASE)"]
+    fn review_066_live_automations_on_a_server() {
+        let phase = std::env::var("TERN_LIVE_PHASE").unwrap_or_else(|_| "state".into());
+        let (id, code, addr) = crate::core::server::parse_pairing(&std::env::var("TERN_LIVE_PAIRING").expect("TERN_LIVE_PAIRING")).expect("a pairing string");
+        let keys = std::path::PathBuf::from(std::env::var("TERN_LIVE_KEYS").expect("TERN_LIVE_KEYS"));
+        let sa: std::net::SocketAddr = addr.expect("an address in the pairing string").parse().expect("ip:port");
+        let target = iroh::EndpointAddr::from_parts(id.parse::<iroh::EndpointId>().unwrap(), [iroh::TransportAddr::Ip(sa)]);
+        super::rt().block_on(async {
+            let da = keys.join("a"); std::fs::create_dir_all(&da).unwrap();
+            let ep = endpoint(&da).await;
+            let a = Link::open(ep.clone(), target.clone(), "Laptop".into(), Some(code.clone()), |_, _| {});
+            let mut st = a.state();
+            for _ in 0..300 { st = a.state(); if st.online() { break } if let LinkState::Denied(w) = &st { panic!("not let in: {w}") } tokio::time::sleep(Duration::from_millis(100)).await; }
+            let LinkState::Online { home, version, host, .. } = st else { panic!("not connected: {:?}", a.state()) };
+            println!("OBS phase {phase}: connected to {host} (Tern {version}), home {home}, server_auto: {}", a.has("server_auto"));
+            if phase == "pair" { a.close(); return }
+            let root = format!("{home}/proj");
+            let call = |f: &str, args: serde_json::Value| { let (a, f) = (a.clone(), f.to_string()); async move { a.call(Op::Call { f, args }).await } };
+            let autos = || { let (a, root) = (a.clone(), root.clone()); async move { a.call(Op::Call { f: "auto_state".into(), args: serde_json::json!({ "root": root }) }).await.unwrap() } };
+            let find = |st: &serde_json::Value, name: &str| st["automations"].as_array().and_then(|v| v.iter().find(|x| x["name"] == name).cloned()).unwrap_or_default();
+            let show = |st: &serde_json::Value, team: &serde_json::Value| {
+                println!("OBS paused: {}", st["paused"]);
+                for x in st["automations"].as_array().cloned().unwrap_or_default() {
+                    println!("OBS automation {} · on {} · tz {} · by_owner {} · machine {} · cost {} · day {} · trigger {} · last_error {}", x["name"], x["enabled"], x["tz"], x["by_owner"], x["machine"], x["cost"], x["day_cost"], x["trigger"], x["last_error"]);
+                    for r in x["runs"].as_array().cloned().unwrap_or_default().iter().take(8) { println!("OBS   run {} · {} · at {} · item {} · started {} · cost {} · steps {} · log {}", r["id"], r["status"], r["at"], r["item"]["title"], r["started"], r["cost"], r["steps"], r["log"]); }
+                }
+                for t in team["tasks"].as_array().cloned().unwrap_or_default() { println!("OBS task {} · {} · to {} · run {}", t["title"], t["status"], t["to"], t["run"]); }
+                for i in team["inbox"].as_array().cloned().unwrap_or_default() { println!("OBS inbox {} · {} · {} · failed {} · {}", i["kind"], i["title"], i["state"], i["failed"], i["summary"].as_str().unwrap_or("").chars().take(120).collect::<String>().replace('\n', " ")); }
+                for n in team["notices"].as_array().cloned().unwrap_or_default() { println!("OBS notice {} · {}", n["title"], n["text"]); }
+            };
+            let team = || { let (a, root) = (a.clone(), root.clone()); async move { a.call(Op::Call { f: "team_state".into(), args: serde_json::json!({ "root": root }) }).await.unwrap() } };
+            match phase.as_str() {
+                "save" => {
+                    println!("OBS my_zone: {:?}", call("my_zone", serde_json::json!({ "tz": "Asia/Kuala_Lumpur" })).await);
+                    println!("OBS project: {:?}", call("shell", serde_json::json!({ "cwd": home, "cmd": "mkdir -p proj && cd proj && echo x > old.txt && (git init -q . 2>/dev/null; true) && pwd" })).await);
+                    let save = |v: serde_json::Value| { let (a, root) = (a.clone(), root.clone()); async move { a.call(Op::Call { f: "auto_save".into(), args: serde_json::json!({ "root": root, "automation": v }) }).await } };
+                    // the user's zone, a time two minutes from now there
+                    let kl = jiff::Timestamp::now().to_zoned(jiff::tz::TimeZone::get("Asia/Kuala_Lumpur").unwrap()).checked_add(jiff::Span::new().minutes(2)).unwrap();
+                    let at = format!("{:02}:{:02}", kl.hour(), kl.minute());
+                    println!("OBS the user's time in two minutes (Asia/Kuala_Lumpur): {at}");
+                    for v in [
+                        serde_json::json!({ "id": "", "name": "Ticker", "enabled": true, "trigger": { "kind": "schedule", "every_min": 1 }, "steps": [{ "kind": "notify", "text": "tick" }] }),
+                        serde_json::json!({ "id": "", "name": "Minute", "enabled": true, "trigger": { "kind": "schedule", "every_min": 1 }, "steps": [{ "kind": "session", "title": "Minute bot", "reuse": true }, { "kind": "send", "text": "Minute job {{item.title}}" }, { "kind": "wait_report", "minutes": 5 }] }),
+                        serde_json::json!({ "id": "", "name": "Daily", "enabled": true, "tz": "Asia/Kuala_Lumpur", "trigger": { "kind": "schedule", "at": at }, "steps": [{ "kind": "notify", "text": "daily fired" }] }),
+                        serde_json::json!({ "id": "", "name": "Hooked", "enabled": true, "trigger": { "kind": "webhook", "token": "", "secret": "s3cret" }, "steps": [{ "kind": "session", "title": "Hook bot" }, { "kind": "send", "text": "Look at {{item.title}}" }, { "kind": "wait_report", "minutes": 5 }, { "kind": "ask_me", "text": "Ship {{item.title}}? {{report}}" }, { "kind": "notify", "text": "shipped {{item.title}}" }] }),
+                        serde_json::json!({ "id": "", "name": "Open", "enabled": true, "max_cost_day": 0.03, "trigger": { "kind": "webhook", "token": "deploy" }, "steps": [{ "kind": "act", "prompt": "Post {{item.title}}" }] }),
+                        serde_json::json!({ "id": "", "name": "Slow", "enabled": true, "trigger": { "kind": "manual" }, "steps": [{ "kind": "session", "title": "Slow bot" }, { "kind": "send", "text": "SLOW job {{item.title}}" }, { "kind": "wait_report", "minutes": 10 }, { "kind": "notify", "text": "slow done" }] }),
+                        serde_json::json!({ "id": "", "name": "Decide", "enabled": true, "trigger": { "kind": "manual" }, "steps": [{ "kind": "filter", "prompt": "Is it urgent?" }, { "kind": "notify", "text": "urgent {{item.title}}" }] }),
+                        serde_json::json!({ "id": "", "name": "Watcher", "enabled": true, "trigger": { "kind": "watch", "prompt": "New ClickUp cards assigned to me", "every_min": 1 }, "steps": [{ "kind": "notify", "text": "card {{item.title}}" }] }),
+                        serde_json::json!({ "id": "", "name": "Bad time", "enabled": true, "trigger": { "kind": "schedule", "at": "09:60" }, "steps": [{ "kind": "notify", "text": "never" }] }),
+                        serde_json::json!({ "id": "", "name": "Bad zone", "enabled": true, "tz": "Mars/Olympus", "trigger": { "kind": "schedule", "at": "09:00" }, "steps": [{ "kind": "notify", "text": "never" }] }),
+                    ] { let name = v["name"].clone(); println!("OBS save {name}: {:?}", save(v).await); }
+                    let st = autos().await;
+                    let d = find(&st, "Decide")["id"].as_str().unwrap_or("").to_string();
+                    println!("OBS run Decide: {:?}", call("auto_act", serde_json::json!({ "root": root, "id": d, "op": "run", "item": { "title": "Outage" } })).await);
+                    tokio::time::sleep(Duration::from_secs(4)).await;
+                    show(&autos().await, &team().await);
+                }
+                "state" => show(&autos().await, &team().await),
+                "answer" => {
+                    let st = autos().await; let h = find(&st, "Hooked");
+                    let (hid, rid) = (h["id"].as_str().unwrap_or("").to_string(), h["runs"].as_array().and_then(|v| v.iter().find(|r| r["status"] == "waiting")).map(|r| r["id"].as_str().unwrap_or("").to_string()).unwrap_or_default());
+                    println!("OBS answering run {rid}: {:?}", call("auto_act", serde_json::json!({ "root": root, "id": hid, "op": "answer", "run": rid, "go": true })).await);
+                    println!("OBS answering it again: {:?}", call("auto_act", serde_json::json!({ "root": root, "id": hid, "op": "answer", "run": rid, "go": true })).await);
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    show(&autos().await, &team().await);
+                }
+                "slow" => {
+                    let st = autos().await; let s = find(&st, "Slow")["id"].as_str().unwrap_or("").to_string();
+                    println!("OBS run Slow: {:?}", call("auto_act", serde_json::json!({ "root": root, "id": s, "op": "run", "item": { "title": "Restart me" } })).await);
+                    tokio::time::sleep(Duration::from_secs(6)).await;
+                    show(&autos().await, &team().await);
+                }
+                "again" => {
+                    let st = autos().await; let s = find(&st, "Slow");
+                    let (sid, rid) = (s["id"].as_str().unwrap_or("").to_string(), s["runs"][0]["id"].as_str().unwrap_or("").to_string());
+                    println!("OBS run Slow again from step 2 of {rid}: {:?}", call("auto_act", serde_json::json!({ "root": root, "id": sid, "op": "run_from", "run": rid, "step": 2 })).await);
+                    println!("OBS pause: {:?}", call("auto_act", serde_json::json!({ "root": root, "id": "", "op": "pause", "paused": true })).await);
+                    tokio::time::sleep(Duration::from_secs(4)).await;
+                    show(&autos().await, &team().await);
+                }
+                "resume" => { println!("OBS resume: {:?}", call("auto_act", serde_json::json!({ "root": root, "id": "", "op": "pause", "paused": false })).await); }
+                p => panic!("no phase {p}"),
+            }
+            a.close();
         });
     }
 }

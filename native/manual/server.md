@@ -69,6 +69,12 @@ is the Tern app started as `Tern --server`.
 
 ## Network
 
+- Webhooks of automations come in on TCP port 47491 (`tern-server hooks <n>` changes it): an automation's webhook URL
+  is `http://<the server's address>:47491/hook/<its token>`. Open that port, or for a server behind NAT use a tunnel
+  (Cloudflare Tunnel, or a reverse proxy you run). A webhook with a secret checks GitHub's X-Hub-Signature-256; a
+  delivery GitHub sends again is run once. Only a POST runs one; the URL is plain http: on a server open to the
+  internet give every webhook a secret and put TLS in front.
+
 - It listens on UDP port 47490 (`tern-server port <n>` changes it; restart after). The pairing string carries its
   address, so the laptop goes straight there; open that UDP port in the server's firewall for a direct connection.
 - n0's lookup and relays are on by default (`tern-server relays on|off`): the server is then also reachable by its ID
@@ -123,14 +129,14 @@ is the Tern app started as `Tern --server`.
   Claude Code there), op open with `machine` and `folder` (opens a folder there as a project).
 - Claude can also tell the user the install line and the commands above; it never invents a pairing string.
 
-## Limits (0.6.5)
+## Limits (0.6.6)
 
 - A Mac used as a server keeps running the version it started with after the app updates itself: restart it
   (`Tern --server service restart`).
 - With the laptop closed, Claude sessions on the server keep running, and every paired device shows the same sessions
   (0.6.3; see "Sessions belong to the other machine" in the remote topic), and Claude's tern_run, tern_terminal,
-  tern_tasks, tern_files and tern_help work with no window (0.6.4; "Work with no window" in the remote topic). Teams
-  and the Inbox run on the server too (0.6.5); automations still need a window (coming in 0.6.6). Your own Claude setup
+  tern_tasks, tern_files and tern_help work with no window (0.6.4; "Work with no window" in the remote topic). Teams,
+  the Inbox (0.6.5) and automations (0.6.6) run on the server too. Your own Claude setup
   (skills, agents, settings) is not copied to the server: set it up there (Claude Code's own files in its home).
 - Pages through the server: requests to the server's localhost reach its dev servers as `localhost` (Vite, Rails and
   Django accept them), also inside the Web panel's tunnels; each request then has a connection of its own. Answers are

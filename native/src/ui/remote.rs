@@ -535,13 +535,14 @@ impl Workspace {
                 for sid in &closed { if remote::call(&r2, "sess_forget", serde_json::json!({ "sid": sid })).is_ok() { forgot.push(sid.clone()); } }
                 // the project's team, when the machine runs it (0.6.5)
                 let team: Option<crate::core::remote::serverteam::TeamState> = remote::link(&mid).ok().filter(|l| l.has("server_team")).and_then(|_| remote::call(&r2, "team_state", serde_json::json!({ "root": r2 })).ok()).and_then(|v| serde_json::from_value(v).ok());
+                let autos: Option<crate::core::remote::serverauto::AutoState> = remote::link(&mid).ok().filter(|l| l.has("server_auto")).and_then(|_| remote::call(&r2, "auto_state", serde_json::json!({ "root": r2 })).ok()).and_then(|v| serde_json::from_value(v).ok());
                 // terminal tabs the machine opened itself (Claude's tern_run while no window showed the session)
                 let tabs: Vec<serde_json::Value> = remote::call(&r2, "srv_tabs", serde_json::json!({ "root": r2 })).ok().and_then(|v| v.as_array().cloned()).unwrap_or_default();
-                Ok::<_, String>((list, msgs, forgot, tabs, team))
+                Ok::<_, String>((list, msgs, forgot, tabs, team, autos))
             }).await;
             let _ = w.update(cx, |w, cx| {
                 w.remote.syncing.remove(&root);
-                if let Ok((list, msgs, forgot, tabs, team)) = got { for f in forgot { w.chat.remote_closed.remove(&f); } w.apply_remote_sessions(&root, list, msgs, cx); w.apply_server_tabs(&root, tabs, cx); if let Some(t) = team { w.apply_server_team(&root, t, cx); } }
+                if let Ok((list, msgs, forgot, tabs, team, autos)) = got { for f in forgot { w.chat.remote_closed.remove(&f); } w.apply_remote_sessions(&root, list, msgs, cx); w.apply_server_tabs(&root, tabs, cx); if let Some(t) = team { w.apply_server_team(&root, t, cx); } if let Some(a) = autos { w.apply_server_autos(&root, a, cx); } }
             });
         }).detach();
     }
@@ -657,6 +658,8 @@ pub fn send_my_key(ids: Vec<String>) {
     std::thread::spawn(move || { for id in ids {
         // only to a Tern Server (another person's Mac never gets it), one that uses keys (0.6.5 and newer)
         let Ok(l) = remote::link(&id) else { continue };
+        // this Mac's time zone: automations Claude makes there for this person keep their hours (0.6.6)
+        if l.has("server_auto") { let _ = remote::call(&remote::join(&id, "/"), "my_zone", serde_json::json!({ "tz": crate::core::remote::serverauto::here_zone() })); }
         if !l.has("server_team") || !crate::core::store::load_quiet().is_some_and(|s| s.settings.remote_macs.iter().any(|m| m.id == id && m.server)) { continue }
         let root = remote::join(&id, "/"); let _ = remote::call(&root, "my_key", serde_json::json!({ "key": key }));
     } });
