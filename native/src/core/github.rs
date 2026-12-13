@@ -127,19 +127,34 @@ fn repo_ok(repo: &str) -> Result<(), String> {
 fn name_ok(name: &str) -> Result<(), String> { if !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') { Ok(()) } else { Err("Not a codespace name".into()) } }
 
 // ---------------------------------------------------------------- setting a repository up for Tern
-/// The start command: Tern Server installed (or updated) and started, its state in /workspaces (kept across a stop).
+/// The start command: Claude Code installed when missing (Anthropic's own installer), then Tern Server installed (or
+/// updated) and started, its state in /workspaces (kept across a stop and a rebuild).
 pub fn start_command() -> String {
-    format!("mkdir -p \"$HOME/.local/bin\" && echo {d} > \"$HOME/.local/bin/tern-server.dir\" && curl -fsSL {u} | TERN_SERVER_DIR={d} sh", d = crate::core::codespaces::STATE_DIR, u = crate::core::serversetup::INSTALL_URL)
+    format!("(command -v claude >/dev/null || curl -fsSL https://claude.ai/install.sh | bash) ; mkdir -p \"$HOME/.local/bin\" && echo {d} > \"$HOME/.local/bin/tern-server.dir\" && curl -fsSL {u} | TERN_SERVER_DIR={d} sh", d = crate::core::codespaces::STATE_DIR, u = crate::core::serversetup::INSTALL_URL)
 }
-/// A configuration with Tern in it: the repository's own (its image, features, commands), else GitHub's universal image,
-/// plus Claude Code (Anthropic's dev container feature) and Tern Server's start command.
+/// A configuration with Tern in it: the repository's own (its image, features, commands), else GitHub's default image
+/// (universal), plus Tern's start command. No feature is added: a feature makes GitHub build a new image from the
+/// repository's, and GitHub's big default image does not fit a small codespace's disk twice (seen live: "no space
+/// left on device", then GitHub's bare recovery container); its own default image is cached on GitHub's machines.
 pub fn tern_config(existing: Option<&str>) -> Value {
-    let mut v: Value = existing.map(strip_jsonc).and_then(|t| serde_json::from_str(&t).ok()).filter(|v: &Value| v.is_object()).unwrap_or_else(|| json!({ "image": "mcr.microsoft.com/devcontainers/universal:2" }));
+    let mut v: Value = existing.map(strip_jsonc).and_then(|t| serde_json::from_str(&t).ok()).filter(|v: &Value| v.is_object()).unwrap_or_else(|| json!({ "image": DEFAULT_IMAGE }));
+    // Tern's own older file: the image an older Tern chose (downloaded each time) becomes GitHub's cached one
+    if v["customizations"]["tern"].is_object() && v["image"] == "mcr.microsoft.com/devcontainers/universal:2" { v["image"] = DEFAULT_IMAGE.into(); }
     v["name"] = "Tern".into();
-    if !v["features"].is_object() { v["features"] = json!({}); }
-    v["features"]["ghcr.io/anthropics/devcontainer-features/claude-code:1.0"] = json!({});
+    // what Tern's own file is (Tern updates an older one of its own)
+    v["customizations"]["tern"] = json!({ "version": CFG_VERSION });
+    // an older Tern added Anthropic's feature (a build that does not fit): taken out again
+    let empty = v.get_mut("features").and_then(|f| f.as_object_mut()).map(|f| { f.remove("ghcr.io/anthropics/devcontainer-features/claude-code:1.0"); f.is_empty() });
+    if empty == Some(true) { v.as_object_mut().map(|o| o.remove("features")); }
     let tern = Value::String(start_command());
-    v["postStartCommand"] = match v["postStartCommand"].take() { Value::Null => tern, Value::Object(mut o) => { o.insert("tern".into(), tern); Value::Object(o) } other => json!({ "repository": other, "tern": tern }) };
+    // Tern's own command (an older one, when Tern's file is brought up to date) is replaced, never kept as the repository's
+    let is_terns = |x: &Value| x.as_str().is_some_and(|s| s.contains("install-server.sh"));
+    v["postStartCommand"] = match v["postStartCommand"].take() {
+        Value::Null => tern,
+        x if is_terns(&x) => tern,
+        Value::Object(mut o) => { o.retain(|_, c| !is_terns(c)); if o.is_empty() { tern } else { o.insert("tern".into(), tern); Value::Object(o) } }
+        other => json!({ "repository": other, "tern": tern }),
+    };
     v
 }
 /// JSON with comments (devcontainer.json allows // and /* */ and trailing commas) as plain JSON.
@@ -158,19 +173,36 @@ fn strip_jsonc(t: &str) -> String {
     let re = regex::Regex::new(r",(\s*[}\]])").unwrap();
     re.replace_all(&out, "$1").to_string()
 }
-/// Whether the repository has Tern's configuration.
-pub fn is_set_up(repo: &str) -> Result<bool, String> {
-    repo_ok(repo)?;
-    match api("GET", &format!("/repos/{repo}/contents/{DEVCONTAINER}"), None) { Ok(_) => Ok(true), Err(e) if e.contains("Not Found") => Ok(false), Err(e) => Err(e) }
+/// GitHub's own default image, named as GitHub names it (no tag): cached on its machines, so a codespace starts in
+/// seconds (seen live: 5 s, 12 GB free) where an older tag (`:2`) is downloaded into the codespace's disk (9 minutes,
+/// the disk full).
+pub const DEFAULT_IMAGE: &str = "mcr.microsoft.com/devcontainers/universal";
+/// The version of Tern's dev container file (2: no feature added; Claude Code from its own installer; 3: GitHub's
+/// default image as GitHub names it).
+pub const CFG_VERSION: u64 = 3;
+/// A file of the repository: (its text, its sha), None when there is none.
+fn repo_file(repo: &str, path: &str) -> Result<Option<(String, String)>, String> {
+    use base64::Engine;
+    match api("GET", &format!("/repos/{repo}/contents/{path}"), None) {
+        Ok(v) => Ok(v["content"].as_str().map(|c| c.replace('\n', "")).and_then(|c| base64::engine::general_purpose::STANDARD.decode(c).ok()).map(|b| (String::from_utf8_lossy(&b).to_string(), v["sha"].as_str().unwrap_or("").to_string()))),
+        Err(e) if e.contains("Not Found") => Ok(None), Err(e) => Err(e),
+    }
 }
-/// Add Tern's configuration to the repository (a commit on its default branch, the person asked first).
+fn version_of(text: &str) -> u64 { serde_json::from_str::<Value>(&strip_jsonc(text)).ok().and_then(|v| v["customizations"]["tern"]["version"].as_u64()).unwrap_or(1) }
+/// Whether the repository has Tern's configuration (this version of it).
+pub fn is_set_up(repo: &str) -> Result<bool, String> { repo_ok(repo)?; Ok(repo_file(repo, DEVCONTAINER)?.is_some_and(|(t, _)| version_of(&t) >= CFG_VERSION)) }
+/// Add Tern's configuration to the repository, or bring an older one of Tern's up to date (a commit on its default
+/// branch; the person asked first).
 pub fn set_up(repo: &str) -> Result<(), String> {
     use base64::Engine;
-    if is_set_up(repo)? { return Ok(()) }
-    let existing = [".devcontainer/devcontainer.json", ".devcontainer.json"].iter().find_map(|p| api("GET", &format!("/repos/{repo}/contents/{p}"), None).ok())
-        .and_then(|v| v["content"].as_str().map(|c| c.replace('\n', ""))).and_then(|c| base64::engine::general_purpose::STANDARD.decode(c).ok()).map(|b| String::from_utf8_lossy(&b).to_string());
-    let cfg = serde_json::to_string_pretty(&tern_config(existing.as_deref())).unwrap_or_default() + "\n";
-    api("PUT", &format!("/repos/{repo}/contents/{DEVCONTAINER}"), Some(json!({ "message": "Work on this repository from Tern: Tern Server starts in its codespaces", "content": base64::engine::general_purpose::STANDARD.encode(cfg) }))).map(|_| ())
+    repo_ok(repo)?;
+    let mine = repo_file(repo, DEVCONTAINER)?;
+    if mine.as_ref().is_some_and(|(t, _)| version_of(t) >= CFG_VERSION) { return Ok(()) }
+    let base = match &mine { Some((t, _)) => Some(t.clone()), None => [".devcontainer/devcontainer.json", ".devcontainer.json"].iter().find_map(|p| repo_file(repo, p).ok().flatten()).map(|x| x.0) };
+    let cfg = serde_json::to_string_pretty(&tern_config(base.as_deref())).unwrap_or_default() + "\n";
+    let mut body = json!({ "message": if mine.is_some() { "Tern's codespace setup brought up to date" } else { "Work on this repository from Tern: Tern Server starts in its codespaces" }, "content": base64::engine::general_purpose::STANDARD.encode(cfg) });
+    if let Some((_, sha)) = &mine { body["sha"] = sha.clone().into(); }
+    api("PUT", &format!("/repos/{repo}/contents/{DEVCONTAINER}"), Some(body)).map(|_| ())
 }
 
 // ---------------------------------------------------------------- the codespace server's identity and this device
@@ -244,6 +276,7 @@ mod tests {
         let existing = std::env::var("TERN_LIVE_CS").ok();
         let (sid, cs) = open(&repo, existing.as_deref(), "", "", 30, &me, |l| say(l)).unwrap();
         say(format!("codespace {} {} · server ID {}", cs.name, cs.state, &sid[..12]));
+        if std::env::var("NOCONNECT").is_ok() { println!("CODESPACE {}", cs.name); return }
         let l = r::link_with(&sid, None).unwrap();
         let mut last = String::new();
         let online = loop {
@@ -278,11 +311,25 @@ mod tests {
         }"#;
         let v = tern_config(Some(mine));
         assert_eq!(v["image"], "node:20", "{v}");
-        assert!(v["features"]["ghcr.io/devcontainers/features/docker-in-docker:2"].is_object() && v["features"]["ghcr.io/anthropics/devcontainer-features/claude-code:1.0"].is_object());
+        assert!(v["features"]["ghcr.io/devcontainers/features/docker-in-docker:2"].is_object());
+        assert!(tern_config(None).get("features").is_none(), "no feature added (a build GitHub's default image does not survive)");
         assert_eq!(v["postStartCommand"]["repository"], "npm ci");
-        assert!(v["postStartCommand"]["tern"].as_str().unwrap().contains("install-server.sh"));
+        assert!(v["postStartCommand"]["tern"].as_str().unwrap().contains("install-server.sh") && v["postStartCommand"]["tern"].as_str().unwrap().contains("claude.ai/install.sh"));
+        assert_eq!(version_of(&serde_json::to_string(&v).unwrap()), CFG_VERSION);
+        let old = r#"{"name":"Tern","image":"x","features":{"ghcr.io/anthropics/devcontainer-features/claude-code:1.0":{}},"postStartCommand":"old"}"#;
+        assert_eq!(version_of(old), 1);
+        assert!(tern_config(Some(old)).get("features").is_none(), "an older Tern's feature is taken out");
         let none = tern_config(None);
-        assert_eq!(none["image"], "mcr.microsoft.com/devcontainers/universal:2");
+        assert_eq!(none["image"], DEFAULT_IMAGE);
+        // Tern's file brought up to date: its old command replaced, the repository's kept
+        let old2 = r#"{"name":"Tern","image":"x","postStartCommand":{"repository":"npm ci","tern":"curl -fsSL https://x/install-server.sh | sh"}}"#;
+        let up = tern_config(Some(old2));
+        assert_eq!(up["postStartCommand"]["repository"], "npm ci");
+        assert!(up["postStartCommand"]["tern"].as_str().unwrap().contains("claude.ai/install.sh"));
+        assert_eq!(tern_config(Some(r#"{"image":"mcr.microsoft.com/devcontainers/universal:2","customizations":{"tern":{"version":2}}}"#))["image"], DEFAULT_IMAGE);
+        assert_eq!(tern_config(Some(r#"{"image":"mcr.microsoft.com/devcontainers/universal:2"}"#))["image"], "mcr.microsoft.com/devcontainers/universal:2", "a repository's own choice stays");
+        let old3 = r#"{"name":"Tern","image":"x","postStartCommand":"mkdir -p a && curl -fsSL https://x/install-server.sh | sh"}"#;
+        assert!(tern_config(Some(old3))["postStartCommand"].as_str().unwrap().contains("claude.ai/install.sh"), "an older Tern's command is not kept as the repository's");
         assert!(none["postStartCommand"].as_str().unwrap().contains("TERN_SERVER_DIR=/workspaces/.tern-server"));
         let url = "// a comment with \"quotes\" and http://x\n{\"a\": \"http://keep//this\"}";
         assert_eq!(serde_json::from_str::<Value>(&strip_jsonc(url)).unwrap()["a"], "http://keep//this");

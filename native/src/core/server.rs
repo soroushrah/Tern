@@ -154,8 +154,18 @@ const HELP: &str = "Tern Server: your projects, terminals and Claude Code on thi
 
 /// The identity a Tern window made for this codespace's server (TERN_SERVER_KEY_<repo id>, a Codespaces secret): kept
 /// as this server's key, so the window knows its ID before it starts.
+/// The environment, and in a codespace also its secrets file (a shell opened later, or a restart, may not have them).
+fn env_and_codespace() -> Vec<(String, String)> {
+    let mut v: Vec<(String, String)> = std::env::vars().collect();
+    if std::env::var("CODESPACES").is_ok_and(|c| c == "true") {
+        for l in std::fs::read_to_string("/workspaces/.codespaces/shared/.env").unwrap_or_default().lines() {
+            if let Some((k, x)) = l.split_once('=') { if k.starts_with("TERN_") && !v.iter().any(|(a, _)| a == k) { v.push((k.to_string(), x.trim_matches('"').to_string())); } }
+        }
+    }
+    v
+}
 fn adopt_codespace_identity(dir: &std::path::Path) {
-    let Some(hexkey) = std::env::vars().find(|(k, _)| k.starts_with("TERN_SERVER_KEY_")).map(|(_, v)| v.trim().to_string()) else { return };
+    let Some(hexkey) = env_and_codespace().into_iter().find(|(k, _)| k.starts_with("TERN_SERVER_KEY_")).map(|(_, v)| v.trim().to_string()) else { return };
     let Ok(b) = hex::decode(&hexkey) else { return }; if b.len() != 32 { return }
     let f = dir.join("key");
     if std::fs::read(&f).is_ok_and(|x| x == b) { return }
@@ -189,7 +199,7 @@ fn run() -> Result<(), String> {
         }
     })?;
     // and the devices it lets in without a pairing code (the person's own, named in Codespaces secrets): owners
-    let trust: Vec<String> = std::env::vars().filter(|(k, _)| k.starts_with("TERN_TRUST_")).map(|(_, v)| v.trim().to_lowercase()).filter(|v| v.len() == 64 && v.chars().all(|c| c.is_ascii_hexdigit())).collect();
+    let trust: Vec<String> = env_and_codespace().into_iter().filter(|(k, _)| k.starts_with("TERN_TRUST_")).map(|(_, v)| v.trim().to_lowercase()).filter(|v| v.len() == 64 && v.chars().all(|c| c.is_ascii_hexdigit())).collect();
     if !trust.is_empty() { host.update(|c| { let now = now_ms(); for id in &trust { c.trust(id, "Your device (GitHub)", now); if let Some(t) = c.trusted.iter_mut().find(|t| &t.id == id) { t.role = "owner".into(); } } }); log(&format!("{} device(s) of the codespace's owner let in", trust.len())); }
     // Claude's Tern tools on this machine reach the server here (their own process asks over this socket)
     crate::core::db::mcp::listen();
