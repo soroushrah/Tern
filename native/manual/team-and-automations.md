@@ -332,16 +332,23 @@ step ended do not). Every automation's Claude calls (checks, Decide, Act) are co
   does not just open a session: it becomes a **run** in that machine's queue, which goes through one fixed path with
   no device connected — **Take** (it waits its turn: 3 runs at once on the machine and 2 per person by default; "N
   waiting their turn: …" under Working), **Plan** and **Work** (one session in its own worktree writes a short plan,
-  then does it and reports), **Check** (the project's own checks, with fix rounds), **Review** (a second, fresh Claude,
+  then does it and reports), **Check** (it waits for the project's own checks and their fix rounds; 30 minutes at
+  most), **Review** (a second, fresh Claude, 20 minutes at most,
   read only, another model — Sonnet by default — answers READY or NEEDS CHANGES with file and line; needing changes
   goes back to the worker once), **Result** (the verdict joins the proof under "Reviewer (a second Claude):" and the
-  run is To review). A working run's row shows the six stages with the current one lit and its cost; a run longer
-  than its time limit (60 min) is stopped. Nothing merges by itself: a person approves at the end. Claude: the
-  machine's calls `agents_list`, `agents_task` {root, title, text, worktree}, `agents_act` {id, op: done | stop |
-  discard (its worktree removed)}, `agents_limits` {limits: {at_once, per_person, minutes, reviewer, reviewer_model}}
-  (the owner changes them). Runs are kept in `agents/runs/<YYYY-MM>/<id>.json` under the server's folder.
+  run is To review). A working run's row shows the six stages with the current one lit and its cost; a run that works
+  (Plan, Work) longer than its time limit (60 min) is stopped, and a run whose Claude ends before it finishes (a crash,
+  the machine restarting) ends as failed with the reason. Under **To review** each finished run of a machine has
+  **Done**, **Open** (its project and chat) and **Discard** (asks first; its worktree is removed); a run that waits for
+  a permission or a question is under **Needs you** with **Open** (Allow / Deny in its chat) and **Stop**. New task
+  gives a server's run its **Own worktree** by default (the switch turns it off). A run's session gets none of Tern's
+  own tools and never skips permissions. Nothing merges by itself: a person approves at the end. A member of a shared
+  machine sees their own runs; its owner sees all. Claude: `tern_automate` op runs (the machine's runs) and task
+  {text, title} (starts one in the current project). Runs are kept in `agents/runs/<YYYY-MM>/<id>.json` under the
+  server's folder.
 - **Proof for all work** (0.8.1, on such a machine): a chat turn that changed files, in a project with checks set, gets
-  Tern's checks and a To review row ("<session> · changed N files"), as a task's work does.
+  Tern's checks and a To review row ("<session> · changed N files"), as a task's work does; one row per session until
+  it is reviewed (a later turn updates it).
 - The rail's Agents button shows one number: what needs you and what is to review, over every project (amber when
   something needs you). ⌥⌘I and `tern_open` "agents:inbox" open the list; "agents:session:<title>" opens that
   session's chat beside it.
@@ -379,11 +386,19 @@ goes out), a **card** (one piece of work, always the same shape: id, version, ti
 
 - Where: Agents (left) → "AUTOMATIONS ON <machine>": each automation (green dot when on; "Every 5 min", "When its
   address is called", "At 09:00", "By hand", "Off", "Paused", or its error in red), **New automation**, **Connectors
-  (N)**. Claude: `tern_automate` (ops list, connector_save, connector_try, save, run, delete) on the project's machine;
-  what Claude saves is **Off** until the user turns it On.
+  (N)**, **Pause everything** (the machine's owner: no automation looks and no queued run starts until **Resume
+  everything**). Claude: `tern_automate` (ops list, connector_save, connector_try, save, run, delete, runs, task) on the
+  project's machine; what Claude saves is **Off** until the user turns it On (also when it changes one that was On).
+- Who may use what (a shared machine): a connector and an automation are their maker's; the machine's owner may use
+  and change all. Another member can neither try a connector, nor use it in an automation, nor start an automation by
+  hand, nor see a webhook's address and secret, nor see or send what waits in its outbox.
 - **Connectors** page: each with its program or address, **Try it** (the cards it gives now: nothing starts, nothing is
-  marked seen), and each secret's name with a hidden box and **Set** (the value stays on that machine, only that
-  connector's program gets it as an environment variable; never shown again, never sent to a device). **Add
+  marked seen), and each secret's name with a hidden box and **Set** (the value stays on that machine in
+  `agents/secrets.json`, readable only by its user; a command connector gets it as an environment variable, curl gets a
+  web connector's on its input, never on a command line; an MCP server gets its own secrets and a plain environment,
+  not Claude's; it is never shown again, never sent to a device, and written as ••• in the trail). Anyone who can run
+  commands as that machine's user can read it, as with any file there: keep "Sandbox for runs" on where runs work on
+  outside text. **Add
   connector** (name; a program with its arguments, or a web address; its secrets' names) and **Ask Claude to set one
   up** (Claude looks at what is installed there, writes a small script when needed, saves it, asks the user to set the
   secrets, then tries it). A connector is either:
@@ -393,7 +408,8 @@ goes out), a **card** (one piece of work, always the same shape: id, version, ti
     {id, text} → {"ok": true, "url": …}; `set` {id, fields} → {"ok": true}; `send` {to, text}; `publish` {dir, branch,
     base, title, body} → {"ok": true, "url": …} (a pull or merge request on any git host). A ten-line shell script
     around curl is a whole connector;
-  - a **web address**: Tern POSTs {verb, …} there (https, or this machine's own http://127.0.0.1), with the secret
+  - a **web address**: Tern POSTs {verb, …} there (https, or plain http only to this very machine: localhost,
+    127.0.0.1 or [::1]), with the secret
     TOKEN as `Authorization: Bearer` and SECRET as `X-Tern-Secret`.
 - **New automation** (one page): Name; **When** (A connector's cards — from which, every N minutes, 5 by default · A web
   address is called · A time — HH:MM every day, or every N minutes · Only when I start it); **Only when** (optional:
@@ -404,10 +420,16 @@ goes out), a **card** (one piece of work, always the same shape: id, version, ti
   by itself · Ask me before replying · No reply; Open a draft pull request; set its status to …). Save: it is On.
 - An automation's page: what it does in words, **On/Off**, **Run now** (a card by hand), **Delete**, its last error;
   a web address automation shows its address (`http://<machine's address>:<webhook port>/hook/<token>`) and secret
-  with **Copy address** / **Copy secret** (the caller sends the secret as `X-Tern-Secret`, or signs the body as GitHub
-  does; a call more than 5 minutes old (`X-Tern-Timestamp` / `webhook-timestamp`) or a repeat is refused); its runs.
+  with **Copy address** / **Copy secret** (to its maker and the machine's owner; the secret is fetched when asked,
+  never in the list). The caller sends the secret as `X-Tern-Secret`, signs the body as GitHub does
+  (`X-Hub-Signature-256`), or as Standard Webhooks does (`webhook-id`, `webhook-timestamp`, `webhook-signature` over
+  id.timestamp.body). A call more than 5 minutes old is refused; a repeat of the same delivery (`X-GitHub-Delivery` or
+  `webhook-id`, noted on disk) is not taken twice; a call with no delivery id and the same body within the same minute
+  counts as one. The address is plain http to the machine: reach it over a tunnel or the machine's https proxy from
+  outside. **Delete** asks first (tap again). Its runs.
 - What it never does: take a card twice (each card id and version is noted once, kept across restarts); start a card
-  that fails the rules (noted as skipped); start more than `per_hour` runs in an hour (10); run more than the
+  that fails the rules (noted as skipped); start more than `per_hour` runs in an hour (10: the cards over it are kept and
+  taken first at the next look, never lost); run more than the
   machine's limits at once (the rest wait their turn); merge anything (a run ends at To review, or a draft pull
   request). The first look of a connector only notes the cards already there.
 - **What goes out** (the outbox): when a run is ready, its reply (the report and the reviewer's verdict), the card's
@@ -422,7 +444,8 @@ goes out), a **card** (one piece of work, always the same shape: id, version, ti
   (`--strict-mcp-config`: no other MCP server of the machine, no claude.ai connector), their read tools allowed, their
   changing tools refused unless the automation allows them (`mcp_writes`). **Let Claude look** (When): a small Claude
   call with no built-in tools and only that MCP server's read tools looks for new cards every N minutes (10 by
-  default) and answers with a list; it costs a small model call per look. **A permission its runs ask**: Ask me (Needs
+  default) and answers with a list; it runs on the automation's maker's Claude account and its cost counts in the
+  automation's day. A tool's name is letters, digits, _ and - only. **A permission its runs ask**: Ask me (Needs
   you) or Deny it (answered no at once, said in the trail). On the Connectors page, **THIS MACHINE** (its owner):
   runs at once (1, 2, 3, 5, 8), "A second Claude reviews", "Sandbox for runs" (Claude Code's Bash sandbox: commands
   stay in the run's folder; a build that writes elsewhere may need its folders listed).
@@ -431,9 +454,10 @@ goes out), a **card** (one piece of work, always the same shape: id, version, ti
   rewritten).
 - **Budgets** (0.8.4): a run may cost $5 (the machine's setting `run_usd`; Claude Code gets `--max-budget-usd` and Tern
   watches the cost); then it stops and waits under Needs you: "Reached $5.00 for this run: go on, or stop" with **Go
-  on** (twice the budget; the session goes on where it stopped) and **Stop**. An automation may spend `day_usd` a day
-  ($20): beyond that its cards wait for the next day. A person's month (`person_month_usd`, 0 = none): their new runs
-  wait. `agents_usage`: this month's runs and cost per person and per automation (Claude Code's estimate).
+  on** (as much again: the run goes back to Work, its session goes on where it stopped, and that work is checked and
+  reviewed too) and **Stop**. A run's cost adds up over every Claude process it had. An automation may spend `day_usd`
+  a day ($20, its looks included): beyond that its cards wait for the next day. A person's month (`person_month_usd`,
+  0 = none): their new runs wait and take no place from others'. Limits changed by the owner change only that value. `agents_usage`: this month's runs and cost per person and per automation (Claude Code's estimate).
 - **Tell me while I am away** (0.8.4, the Connectors page): to whom, quiet hours (22:00-07:00), and **Through:** a
   connector that can send. When this device is not connected, a run that needs you, is ready to review or failed is
   said there once ("shop · Fix login: needs you — …"); quiet hours hold all but Needs you. A reply typed there
@@ -445,8 +469,12 @@ goes out), a **card** (one piece of work, always the same shape: id, version, ti
 - **Keep my key on this server** (0.8.4, Settings → Remote → each server: **Keep it there**): the key is stored on
   that server (`agents/keys.json`, readable only by it), so its runs and automations go on after it restarts; without
   it the key is in its memory only and they wait until a device of yours connects.
-- Everything stops at once: `auto2_pause` (the machine's owner). Files on the machine: `agents/connectors.json`,
-  `agents/secrets.json` (0600), `agents/automations/<id>.json`, `agents/seen/<automation>.log`, `agents/outbox/`.
+- Everything stops at once: **Pause everything** (`auto2_pause`, the machine's owner): no look, no webhook, no queued
+  run and no new task or Run now starts until Resume. Files on the machine, all under `agents/` (readable only by
+  the machine's user): `connectors.json`, `secrets.json`, `automations/<id>.json`, `seen/<automation>.log`,
+  `held/<automation>.jsonl` (cards over a limit), `outbox/`, `trail/`.
+- Watchers of before (flows on this Mac) read files with Read, Grep and Glob, but since 0.8.x not the web (WebFetch,
+  WebSearch): they read outside text, and the two together could send a file away.
 - The automations of before (flows of steps, on this Mac or a server) keep working as they are, under AUTOMATIONS.
 
 ## Limits

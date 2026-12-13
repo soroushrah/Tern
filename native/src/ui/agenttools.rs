@@ -126,7 +126,10 @@ impl Workspace {
                     "save" => { let mut au = a["automation"].clone(); if au["root"].as_str().is_none_or(|r| r.is_empty()) { au["root"] = Value::String(host_root.clone()); } ("auto2_save", serde_json::json!({ "automation": au, "person": false })) }
                     "run" => ("auto2_run", serde_json::json!({ "id": a["id"] })),
                     "delete" => ("auto2_delete", serde_json::json!({ "id": a["id"] })),
-                    o => return reply(Err(format!("Unknown op {o}: list, connector_save, connector_try, save, run, delete"))),
+                    // (0.8.x) runs: what works, waits or is ready there; a task on the path (plan, work, checks, review)
+                    "runs" => ("agents_list", serde_json::json!({})),
+                    "task" => { let text = a["text"].as_str().unwrap_or("").trim().to_string(); if text.is_empty() { return reply(Err("Say what the run should do (text)".into())) } ("agents_task", serde_json::json!({ "root": host_root.clone(), "title": a["title"].as_str().unwrap_or(""), "text": text, "worktree": true })) }
+                    o => return reply(Err(format!("Unknown op {o}: list, connector_save, connector_try, save, run, delete, runs, task"))),
                 };
                 let root = crate::core::remote::join(&mid, "/");
                 cx.spawn(async move |w, cx| {

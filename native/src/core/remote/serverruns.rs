@@ -57,6 +57,12 @@ pub struct RunRec {
     /// reviewer; the answer is its result); its budget (dollars; 0: the machine's)
     #[serde(default, skip_serializing_if = "String::is_empty")] pub template: String,
     #[serde(default)] pub budget: f64,
+    /// what earlier Claude processes of it cost (a Go on, a restart): the run's cost is this plus the current one
+    #[serde(default)] pub spent: f64,
+    /// what the session's conversation showed when `spent` was noted (a new process may start again from 0, or not)
+    #[serde(default)] pub spent_base: f64,
+    /// when it entered its current stage (Check and Review have their own time limit)
+    #[serde(default)] pub stage_at: u64,
     /// people told about it already (once per state)
     #[serde(default, skip_serializing_if = "Vec::is_empty")] pub told: Vec<String>,
 }
@@ -126,7 +132,9 @@ pub fn trail(inner: &Inner, id: &str, what: &str) {
     if !id.starts_with("r2-") || id.contains('/') { return }
     use std::io::Write;
     let p = dir(inner).join("trail").join(format!("{id}.jsonl")); if let Some(d) = p.parent() { let _ = std::fs::create_dir_all(d); }
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(p) { let _ = writeln!(f, "{}", serde_json::json!({ "t": team_now(), "what": what })); }
+    let what = super::serverauto2::mask(inner, what);
+    if let Some(d) = p.parent() { super::serverauto2::private_dir(d); }
+    if let Ok(mut f) = { use std::os::unix::fs::OpenOptionsExt; std::fs::OpenOptions::new().create(true).append(true).mode(0o600).open(p) } { let _ = writeln!(f, "{}", serde_json::json!({ "t": team_now(), "what": what })); }
 }
 pub fn trail_of(inner: &Inner, id: &str) -> Vec<serde_json::Value> {
     if !id.starts_with("r2-") || id.contains('/') { return vec![] }
@@ -175,17 +183,31 @@ pub fn verdict(answer: &str) -> Option<(bool, String)> {
     None
 }
 fn sess_cost(inner: &Inner, sid: &str) -> f64 { host::sess_cost(inner, sid) }
+impl RunRec {
+    /// What it cost so far: earlier processes (`spent`) plus what the current one added since.
+    fn cost_now(&self, inner: &Inner) -> f64 {
+        let c = sess_cost(inner, &self.sid);
+        let added = if c >= self.spent_base { c - self.spent_base } else { c };
+        (self.spent + added).max(self.cost)
+    }
+}
 fn cwd_of(inner: &Inner, sid: &str) -> Option<String> { host::reg_load(host::dir_of(inner)).into_iter().find(|e| e.sid == sid).map(|e| e.cwd) }
 /// The run's changes in its folder: what its branch changed (and what is not committed yet).
-fn diff_of(dir: &str) -> String {
-    let git = |a: &[&str]| std::process::Command::new("git").args(a).current_dir(dir).output().ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).to_string()).unwrap_or_default();
-    let base = git(&["merge-base", "HEAD", "@{upstream}"]).trim().to_string();
-    let committed = if base.is_empty() { String::new() } else { git(&["diff", &format!("{base}..HEAD")]) };
-    format!("{committed}{}", git(&["diff", "HEAD"]))
+fn diff_of(dir: &str, base: &str) -> String {
+    let git = |a: &[&str]| std::process::Command::new("git").args(a).current_dir(dir).output().ok().map(|o| String::from_utf8_lossy(&o.stdout).to_string()).unwrap_or_default();
+    // since where its branch started (its worktree's base), else its last commit: committed work and edits
+    let base = if base.is_empty() { "HEAD".to_string() } else { base.to_string() };
+    let mut d = git(&["diff", &base]);
+    // new files git does not know yet
+    for f in git(&["ls-files", "--others", "--exclude-standard"]).lines().take(50) { d.push_str(&git(&["diff", "--no-index", "/dev/null", f])); }
+    d
 }
 
 /// Move every run one step on (the 3-second beat; also right after a change).
 pub fn step(inner: &Arc<Inner>) {
+    // one step at a time (the beat and a turn's end both ask): two at once could start a run, or its reviewer, twice
+    static STEP: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = STEP.lock().unwrap_or_else(|e| e.into_inner());
     let l = limits(inner);
     let runs = all(inner);
     let now = team_now();
@@ -195,12 +217,14 @@ pub fn step(inner: &Arc<Inner>) {
         match (r.status.as_str(), r.stage.as_str()) {
             // Take: room on this machine and for this person (a run that waits for a person gives its place back)
             ("queued", _) => {
+                // everything paused on this machine: queued runs wait (said once)
+                if super::serverauto2::paused(inner) { if r.note != "Paused" { edit(inner, &r.id, |x| x.note = "Paused".into()); } continue }
+                // a person's monthly budget reached: their runs wait (said once) and take no place
+                if l.person_month_usd > 0.0 && month_cost(&runs, &r.by, now) >= l.person_month_usd { if r.note != "Waiting: this person's monthly budget is reached" { edit(inner, &r.id, |x| x.note = "Waiting: this person's monthly budget is reached".into()); } continue }
                 let mine = runs.iter().filter(|x| busy(x) && x.by == r.by).count();
                 if working >= l.at_once as usize || mine >= l.per_person as usize { continue }
                 working += 1;
                 let model = if r.model.is_empty() { String::new() } else { r.model.clone() };
-                // a person's monthly budget reached: their runs wait (said once)
-                if l.person_month_usd > 0.0 && month_cost(&runs, &r.by, now) >= l.person_month_usd { if r.note != "Waiting: this person's monthly budget is reached" { edit(inner, &r.id, |x| x.note = "Waiting: this person's monthly budget is reached".into()); } continue }
                 let mode = if r.template == "answer" { "plan" } else { "acceptEdits" };
                 match team::new_session(inner, &r.root, &r.title, &model, "", mode, "run", &r.by, None, r.worktree && r.template != "answer") {
                     Ok(sid) => { let mut extra = r.extra.clone();
@@ -227,20 +251,21 @@ pub fn step(inner: &Arc<Inner>) {
                 if r.minutes_over(&l, now) { stop_run(inner, &r.id, &format!("Stopped after {} minutes (the time limit)", l.minutes)); continue }
                 // its budget: Claude stops there; Tern asks whether to go on (Needs you)
                 let budget = if r.budget > 0.0 { r.budget } else { l.run_usd };
-                let spent = sess_cost(inner, &r.sid);
-                if budget > 0.0 && spent >= budget && r.status != "needs" { host::end_session(inner, &r.sid, &r.sid, None); edit(inner, &r.id, |x| { x.status = "needs".into(); x.cost = spent; x.note = format!("Reached ${budget:.2} for this run: go on, or stop"); }); continue }
+                let spent = r.cost_now(inner);
+                if budget > 0.0 && spent >= budget && r.status != "needs" { host::end_session(inner, &r.sid, &r.sid, None); edit(inner, &r.id, |x| { x.status = "needs".into(); x.cost = spent; x.spent = spent; x.spent_base = sess_cost(inner, &x.sid); x.note = format!("Reached ${budget:.2} for this run: go on, or stop"); }); continue }
                 if r.note.starts_with("Reached $") { continue }
                 match t.map(|t| t.status.as_str()) {
                     Some("done") | Some("failed") if r.template == "answer" => {
                         // an answer: its text is the result (no checks, no reviewer)
-                        let item = st.inbox.iter().find(|i| i.task.as_deref() == Some(r.task.as_str())).map(|i| i.id.clone()).unwrap_or_default();
-                        edit(inner, &r.id, |x| { x.item = item; x.cost = sess_cost(inner, &x.sid); });
+                        // its text is the item made a moment after the task ended: wait for it (an empty answer never goes out)
+                        let Some(item) = st.inbox.iter().find(|i| i.task.as_deref() == Some(r.task.as_str())).map(|i| i.id.clone()) else { if t.and_then(|t| t.done_at).is_some_and(|d| now.saturating_sub(d) < 10_000) { continue } stop_run(inner, &r.id, "It ended without an answer"); continue };
+                        edit(inner, &r.id, |x| { x.item = item; x.cost = x.cost_now(inner); });
                         finish(inner, &r.id, "The answer is ready");
                     }
                     Some("done") | Some("failed") => {
                         let item = st.inbox.iter().find(|i| i.task.as_deref() == Some(r.task.as_str())).map(|i| i.id.clone()).unwrap_or_default();
                         let failed = t.is_some_and(|t| t.status == "failed");
-                        edit(inner, &r.id, |x| { x.status = "working".into(); x.stage = "check".into(); x.item = item; x.cost = sess_cost(inner, &x.sid); x.note = if failed { "It stopped with an error".into() } else { "Tern is checking its work".into() }; });
+                        edit(inner, &r.id, |x| { x.status = "working".into(); x.stage = "check".into(); x.stage_at = now; x.item = item; x.cost = x.cost_now(inner); x.note = if failed { "It stopped with an error".into() } else { "Tern is checking its work".into() }; });
                     }
                     Some("stopped") => { edit(inner, &r.id, |x| { x.status = "stopped".into(); x.ended = now; x.note = "Stopped".into(); }); }
                     _ => { if r.status != status || (sbusy && r.stage == "plan") { edit(inner, &r.id, |x| { x.status = status.into(); if sbusy { x.stage = "work".into(); } x.note = if waiting { "Waiting for your answer".into() } else { "Working".into() }; x.cost = sess_cost(inner, &x.sid); }); } }
@@ -253,20 +278,28 @@ pub fn step(inner: &Arc<Inner>) {
                 let (_, sbusy, _) = host::sess_state(inner, &r.sid);
                 // its item (made a moment after its task ended)
                 let item = st.inbox.iter().find(|i| (!r.item.is_empty() && i.id == r.item) || (r.item.is_empty() && i.task.as_deref() == Some(r.task.as_str())));
-                if r.item.is_empty() { if let Some(i) = item { let iid = i.id.clone(); edit(inner, &r.id, |x| x.item = iid); } else if !open_task && !sbusy { continue } }
-                let checked = item.is_some_and(|i| !i.checks.is_empty() || i.hold.is_none() || i.files.is_empty() || st.checks.is_empty());
+                if r.item.is_empty() { if let Some(i) = item { let iid = i.id.clone(); edit(inner, &r.id, |x| x.item = iid); } else if !open_task && !sbusy {
+                    // its task ended and no work came of it (Claude stopped, the machine restarted, it could not start)
+                    let why = st.tasks.iter().find(|t| t.id == r.task).and_then(|t| t.report.clone()).unwrap_or_default();
+                    if now.saturating_sub(r.stage_at.max(r.started)) > 5_000 { edit(inner, &r.id, |x| { x.status = "failed".into(); x.ended = now; x.note = format!("It stopped before it finished{}", if why.is_empty() { String::new() } else { format!(": {}", why.chars().take(200).collect::<String>()) }); }); end_processes(inner, r); }
+                    continue
+                } }
+                let checked = item.is_some_and(|i| !i.checks.is_empty() || i.files.is_empty() || i.failed || st.checks.is_empty());
+                // (B20) Check has its own time limit
+                if r.stage_at > 0 && now.saturating_sub(r.stage_at) > 30 * 60_000 && !checked { finish(inner, &r.id, "Tern's checks took longer than 30 minutes: not reviewed"); continue }
                 if open_task || sbusy || !checked { continue }
                 if !l.reviewer || item.is_none_or(|i| i.files.is_empty() || i.failed) { finish(inner, &r.id, "Tern did not review it: nothing changed"); continue }
                 // Review: a second, fresh Claude, read-only, another model
                 let dir = cwd_of(inner, &r.sid).unwrap_or(r.root.clone());
                 let report = item.map(|i| i.summary.clone()).unwrap_or_default();
-                let rb = review_brief(r, &report, &diff_of(&dir));
-                match team::new_session(inner, &r.root, &format!("Review: {}", r.title.chars().take(40).collect::<String>()), &l.reviewer_model, "", "plan", "helper", &r.by, None, false) {
+                let base = host::reg_load(host::dir_of(inner)).into_iter().find(|e| e.sid == r.sid).and_then(|e| e.wt).map(|w| if w.base_sha.is_empty() { w.base } else { w.base_sha }).unwrap_or_default();
+                let rb = review_brief(r, &report, &diff_of(&dir, &base));
+                match team::new_session(inner, &r.root, &format!("Review: {}", r.title.chars().take(40).collect::<String>()), &l.reviewer_model, "", "plan", "review", &r.by, None, false) {
                     Ok(rsid) => {
                         // the reviewer reads where the work is (its worktree), not the project's main folder
                         host::reg_set_cwd(inner, &rsid, &dir);
                         match host::start_session(inner, &rsid).and_then(|_| host::send_text(inner, &rsid, &rb)) {
-                            Ok(()) => { edit(inner, &r.id, |x| { x.reviewer = rsid.clone(); x.stage = "review".into(); x.note = "A second Claude reviews it".into(); }); }
+                            Ok(()) => { edit(inner, &r.id, |x| { x.reviewer = rsid.clone(); x.stage = "review".into(); x.stage_at = now; x.note = "A second Claude reviews it".into(); }); }
                             Err(e) => finish(inner, &r.id, &format!("Not reviewed: {e}")),
                         }
                     }
@@ -276,6 +309,7 @@ pub fn step(inner: &Arc<Inner>) {
             // Review: its answer READY / NEEDS CHANGES; needing changes goes back to the worker once
             ("working", "review") => {
                 let (alive, rbusy, _) = host::sess_state(inner, &r.reviewer);
+                if r.stage_at > 0 && now.saturating_sub(r.stage_at) > 20 * 60_000 { host::end_session(inner, &r.reviewer, &r.reviewer, None); finish(inner, &r.id, "The reviewer took longer than 20 minutes: not reviewed"); continue }
                 if rbusy || (!alive && host::last_turn(inner, &r.reviewer).0.is_empty() && now.saturating_sub(r.started) < 5 * 60_000) { continue }
                 let answer = host::last_turn(inner, &r.reviewer).0;
                 let v = verdict(&answer);
@@ -284,7 +318,7 @@ pub fn step(inner: &Arc<Inner>) {
                     Some((false, what)) if r.sendbacks == 0 => {
                         let item = r.item.clone();
                         match team::inbox_act_by(inner, &r.root, &item, "send_back", &format!("A reviewer (a second Claude) found problems. Fix them, then report again:\n{what}"), Some(&r.by)) {
-                            Ok(_) => { let tid = team::load(inner, &r.root).tasks.iter().rev().find(|t| t.to == r.sid && (t.status == "sent" || t.status == "working")).map(|t| t.id.clone()).unwrap_or_default(); edit(inner, &r.id, |x| { x.sendbacks += 1; x.verdict = what.clone(); x.stage = "work".into(); x.task = tid; x.cost = cost; x.note = "Sent back by the reviewer: fixing".into(); }); }
+                            Ok(_) => { let tid = team::load(inner, &r.root).tasks.iter().rev().find(|t| t.to == r.sid && (t.status == "sent" || t.status == "working")).map(|t| t.id.clone()).unwrap_or_default(); edit(inner, &r.id, |x| { x.sendbacks += 1; x.verdict = what.clone(); x.stage = "work".into(); x.task = tid; x.item.clear(); x.cost = cost; x.note = "Sent back by the reviewer: fixing".into(); }); host::end_session(inner, &r.reviewer, &r.reviewer, None); }
                             Err(e) => { edit(inner, &r.id, |x| x.verdict = what.clone()); finish(inner, &r.id, &format!("The reviewer asked for changes; they could not be sent back ({e})")); }
                         }
                     }
@@ -298,8 +332,13 @@ pub fn step(inner: &Arc<Inner>) {
 }
 impl RunRec { fn minutes_over(&self, l: &Limits, now: u64) -> bool { self.started > 0 && self.status == "working" && now.saturating_sub(self.started) > l.minutes as u64 * 60_000 } }
 /// Result: the verdict joins the item's proof; the run is To review (a person decides).
+/// Its Claude processes end (the worker's conversation stays: a Send back resumes it).
+fn end_processes(inner: &Arc<Inner>, r: &RunRec) {
+    for s in [&r.sid, &r.reviewer] { if !s.is_empty() && !host::sess_state(inner, s).1 { host::end_session(inner, s, s, None); } }
+}
 fn finish(inner: &Arc<Inner>, id: &str, note: &str) {
-    let Some(r) = edit(inner, id, |x| { x.stage = "result".into(); x.status = "review".into(); x.ended = team_now(); x.note = note.into(); }) else { return };
+    let Some(r) = edit(inner, id, |x| { x.stage = "result".into(); x.status = "review".into(); x.ended = team_now(); x.note = note.into(); x.cost = x.cost_now(inner); }) else { return };
+    end_processes(inner, &r);
     if !r.item.is_empty() {
         let v = r.verdict.trim().to_string();
         team::edit(inner, &r.root, |st| if let Some(i) = st.inbox.iter_mut().find(|i| i.id == r.item) {
@@ -321,8 +360,15 @@ pub fn act(inner: &Arc<Inner>, id: &str, op: &str, by: &str) -> Result<String, S
         // its budget reached: twice as much, and it goes on where it stopped (Claude resumes its conversation)
         "go_on" if r.note.starts_with("Reached $") => {
             let l = limits(inner); let now_budget = if r.budget > 0.0 { r.budget } else { l.run_usd };
-            edit(inner, id, |x| { x.budget = now_budget * 2.0; x.status = "working".into(); x.note = format!("Going on (budget ${:.2})", now_budget * 2.0); });
-            host::send_text(inner, &r.sid, "Go on with the task where you stopped.")?;
+            // as much again as its budget, from what it has spent (a budget already passed is not "doubled" into nothing)
+            let nb = (now_budget * 2.0).max(r.cost.max(r.spent) + now_budget);
+            // its next process gets the new budget (the cost so far is kept in the run)
+            let mut extra: Vec<String> = host::reg_load(host::dir_of(inner)).into_iter().find(|e| e.sid == r.sid).map(|e| e.extra).unwrap_or_default();
+            if let Some(i) = extra.iter().position(|x| x == "--max-budget-usd") { extra.drain(i..(i + 2).min(extra.len())); }
+            extra.extend(["--max-budget-usd".to_string(), format!("{:.2}", (nb - r.spent).max(0.5))]);
+            host::reg_set_extra(inner, &r.sid, &extra);
+            let t = team::send_dev(inner, &r.root, "", &r.sid, &r.title, "Go on with the task where you stopped, then report as before.", by, Some(r.id.clone()))?;
+            edit(inner, id, |x| { x.budget = nb; x.status = "working".into(); x.stage = "work".into(); x.task = t.id.clone(); x.item.clear(); x.note = format!("Going on (budget ${nb:.2})"); });
             Ok(format!("Going on, up to ${:.2}", now_budget * 2.0))
         }
         "done" => { edit(inner, id, |x| { x.status = "done".into(); if x.ended == 0 { x.ended = team_now(); } }); if !r.item.is_empty() { let _ = team::inbox_act_by(inner, &r.root, &r.item, "approve", "", Some(by)); } Ok("Done".into()) }

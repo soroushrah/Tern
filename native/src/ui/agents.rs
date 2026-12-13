@@ -251,7 +251,8 @@ impl Workspace {
         let projects: Vec<(String, String)> = self.saved.projects.iter().map(|p| (p.id.clone(), self.where_of(p))).collect();
         let pick = self.agents.task_project.clone().filter(|id| projects.iter().any(|x| &x.0 == id)).or_else(|| self.project().map(|p| p.id.clone())).unwrap_or_default();
         let pick_words = projects.iter().find(|x| x.0 == pick).map(|x| x.1.clone()).unwrap_or("no project".into());
-        let wt = self.agents.task_wt;
+        // (0.8.x) a server's run gets its own worktree unless switched off (Discard can then take its work away)
+        let wt = self.task_wt_on(&pick);
         col = col.child(div().flex().flex_col().gap(px(6.))
             .child(div().flex().flex_wrap().items_center().gap(px(6.))
                 .child(div().flex_1().min_w(px(220.)).on_key_down(cx.listener(|w, e: &gpui_kit::KeyDownEvent, window, cx| { if e.keystroke.key == "enter" && !e.keystroke.modifiers.shift { w.agents_start_task(window, cx); } })).child(Input::new(&task)))
@@ -346,13 +347,15 @@ impl Workspace {
         // finished work, every project: To review (until you act), then Done
         let sel = match &self.agents.page { Page::Inbox(s) => s.clone(), _ => None };
         let open = |i: &crate::core::team::InboxItem| (i.state == "new" || i.state == "seen") && i.kind != "ask";
-        let review_n: usize = self.saved.projects.iter().map(|p| p.inbox.iter().filter(|i| open(i)).count()).sum();
+        let runs_review = self.agents2_review(t, cx);
+        let review_n: usize = self.saved.projects.iter().map(|p| p.inbox.iter().filter(|i| open(i)).count()).sum::<usize>() + runs_review.len();
         let mut review = div().flex().flex_col().gap(px(8.)).child(div().flex().flex_wrap().items_center().gap(px(10.)).child(div().flex_1().child(self.section(t, "To review", Some(review_n))))
             .when_some(self.project().cloned(), |d, p| d.child(div().flex().items_center().gap(px(8.)).text_size(px(12.)).text_color(t.fa)
                 .child(if p.checks.is_empty() { format!("{}: no checks yet", p.name) } else { format!("{}: Tern runs {}", p.name, p.checks.join(" · ")) })
                 .child(div().id("ag-checks").relative().child(probe("ag-checks")).cursor_pointer().text_color(t.clay).hover(|s| s.text_color(t.tx)).child(if p.checks.is_empty() { "Ask Claude to add checks".to_string() } else if p.checks_fix > 0 { format!("Change (fails go back to be fixed, up to {}×)", p.checks_fix) } else { "Change".to_string() })
                     .on_click(cx.listener(|w, _, _, cx| w.agents_ask_claude("Set the checks Tern runs on finished work in this project (look at how this project builds and tests, then use tern_project_checks).", cx)))))));
         if review_n == 0 { review = review.child(div().text_size(px(12.5)).text_color(t.fa).child("Nothing to review. Finished work shows here with the files it changed and the checks Tern ran.")); }
+        review = review.children(runs_review);
         for p in self.saved.projects.clone() {
             let items: Vec<crate::core::team::InboxItem> = p.inbox.iter().filter(|i| open(i)).take(80).cloned().collect();
             if items.is_empty() { continue }
@@ -400,6 +403,11 @@ impl Workspace {
     /// Start the New task: a new session in the chosen project (its own worktree when asked), the words its first
     /// message; it works in the background and shows in the list. On a machine that runs runs (0.8.1) it goes to its
     /// queue there: planned, worked, checked and reviewed with no device connected.
+    /// "Own worktree" for New task: on by default for a server's runs, off for this Mac's (the switch turns the default).
+    pub fn task_wt_on(&self, pid: &str) -> bool {
+        let server = self.saved.projects.iter().find(|p| p.id == pid).is_some_and(|p| crate::core::remote::split(&p.root).and_then(|(i, _)| crate::core::remote::link(i).ok()).is_some_and(|l| l.has("agents2")));
+        server != self.agents.task_wt
+    }
     pub fn agents_start_task(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(inp) = self.agents.task.clone() else { return };
         let text = inp.read(cx).value().trim().to_string();
@@ -408,7 +416,7 @@ impl Workspace {
         let title: String = text.split_whitespace().take(6).collect::<Vec<_>>().join(" ").chars().take(40).collect();
         if let Some(root) = self.saved.projects.iter().find(|p| p.id == pid).map(|p| p.root.clone()).filter(|r| crate::core::remote::split(r).and_then(|(i, _)| crate::core::remote::link(i).ok()).is_some_and(|l| l.has("agents2"))) {
             let (mid, host_root) = crate::core::remote::split(&root).map(|(a, b)| (a.to_string(), b.to_string())).unwrap_or_default();
-            let wt = self.agents.task_wt;
+            let wt = self.task_wt_on(&pid);
             inp.update(cx, |s, cx| s.set_value("", window, cx));
             let (t2, x2) = (title.clone(), text.clone());
             cx.spawn(async move |w, cx| {

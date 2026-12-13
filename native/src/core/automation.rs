@@ -188,7 +188,8 @@ pub fn fill(t: &str, item: &Item, report: Option<&str>) -> String {
     let one = |s: &str| s.replace(['\n', '\r'], " ").chars().take(200).collect::<String>();
     let mut out = t.replace("{{item.title}}", &format!("\"{}\"", one(&item.title))).replace("{{item.url}}", &one(&item.url)).replace("{{item.id}}", &one(&item.id))
         .replace("{{report}}", report.unwrap_or("")).replace("{{item.text}}", "(the card's text, in the card block below)").replace("{{item}}", "(the card in the block below)");
-    if t.contains("{{item") { out.push_str("\n\n"); out.push_str(&card_block(item)); }
+    // the card's text only when it is asked for (a notification naming the card's title gets no block)
+    if t.contains("{{item}}") || t.contains("{{item.text}}") { out.push_str("\n\n"); out.push_str(&card_block(item)); }
     out
 }
 /// The card as data: in a block whose fence is random (the card cannot close it and talk as the instructions), with
@@ -256,8 +257,9 @@ pub enum Tools {
     /// (0.8.3) "Let Claude look": no built-in tools, only this MCP config's servers and their read tools named
     Mcp { config: String, reads: Vec<String> },
 }
-/// The read-only built-in tools a watcher always has.
-pub const READ_TOOLS: [&str; 5] = ["Read", "Grep", "Glob", "WebFetch", "WebSearch"];
+/// The read-only built-in tools a watcher always has. (0.8.x) No WebFetch / WebSearch: a watcher reads outside text,
+/// and with files and the web together a card could have it send a file's contents to any address.
+pub const READ_TOOLS: [&str; 3] = ["Read", "Grep", "Glob"];
 /// Claude Code's arguments for that policy.
 pub fn tool_args(t: &Tools) -> Result<Vec<String>, String> {
     let ok = |n: &str| !n.is_empty() && !n.starts_with('-') && n.chars().all(|c| c.is_ascii_alphanumeric() || "_-*().:/ ".contains(c));
@@ -394,6 +396,17 @@ pub fn random_hex(bytes: usize) -> String { (0..bytes).map(|_| format!("{:02x}",
 pub fn hook_ok(secret: &str, headers: &str, body: &[u8], seen: &mut Vec<String>) -> Result<(), &'static str> {
     let h = |name: &str| headers.lines().find_map(|l| l.split_once(':').filter(|(k, _)| k.trim().eq_ignore_ascii_case(name)).map(|(_, v)| v.trim().to_string()));
     if !secret.is_empty() {
+        if let (Some(sig), Some(id), Some(ts)) = (h("webhook-signature"), h("webhook-id"), h("webhook-timestamp")) {
+            // Standard Webhooks: "v1,<base64 HMAC-SHA256 of id.timestamp.body>", the key a whsec_ secret (base64) or the secret itself
+            use base64::Engine;
+            let key = secret.strip_prefix("whsec_").and_then(|k| base64::engine::general_purpose::STANDARD.decode(k).ok()).unwrap_or_else(|| secret.as_bytes().to_vec());
+            let mut msg = format!("{id}.{ts}.").into_bytes(); msg.extend_from_slice(body);
+            let want = base64::engine::general_purpose::STANDARD.encode(hmac_sha256(&key, &msg));
+            if !sig.split_whitespace().any(|s| s.strip_prefix("v1,").is_some_and(|v| same(v.as_bytes(), want.as_bytes()))) { return Err("wrong signature") }
+            if seen.contains(&id) { return Err("delivered already") }
+            seen.push(id); let n = seen.len(); if n > 500 { seen.drain(..n - 500); }
+            return Ok(())
+        }
         match (h("x-hub-signature-256"), h("x-tern-secret")) {
             (Some(sig), _) => { let want = format!("sha256={}", hmac_sha256(secret.as_bytes(), body).iter().map(|b| format!("{b:02x}")).collect::<String>()); if !same(sig.as_bytes(), want.as_bytes()) { return Err("wrong signature") } }
             (None, Some(s)) => { if !same(s.as_bytes(), secret.as_bytes()) { return Err("wrong secret") } }
@@ -641,5 +654,32 @@ mod safety_080 {
         let sig = format!("sha256={}", hmac_sha256(secret.as_bytes(), b"{\"a\":1}").iter().map(|b| format!("{b:02x}")).collect::<String>());
         assert_eq!(hook_ok(secret, &format!("X-Hub-Signature-256: {sig}\nX-GitHub-Delivery: d1"), b"{\"a\":1}", &mut seen), Ok(()));
         assert_eq!(hook_ok(secret, &format!("X-Hub-Signature-256: {sig}\nX-GitHub-Delivery: d1"), b"{\"a\":1}", &mut seen), Err("delivered already"));
+    }
+}
+
+#[cfg(test)]
+mod review_v2_fixes {
+    use super::*;
+    /// Standard Webhooks: the signature over id.timestamp.body, with a whsec_ key; a wrong one and a repeat refused.
+    #[test]
+    fn standard_webhooks_are_checked_and_repeats_refused() {
+        use base64::Engine;
+        let key = b"0123456789abcdef0123";
+        let secret = format!("whsec_{}", base64::engine::general_purpose::STANDARD.encode(key));
+        let body = br#"{"id":"x1","title":"Deploy"}"#;
+        let mut msg = b"msg_1.1700000000.".to_vec(); msg.extend_from_slice(body);
+        let sig = base64::engine::general_purpose::STANDARD.encode(hmac_sha256(key, &msg));
+        let head = format!("webhook-id: msg_1\nwebhook-timestamp: 1700000000\nwebhook-signature: v1,{sig}\n");
+        let mut seen = vec![];
+        assert_eq!(hook_ok(&secret, &head, body, &mut seen), Ok(()));
+        assert_eq!(hook_ok(&secret, &head, body, &mut seen), Err("delivered already"));
+        let bad = head.replace(&sig, "AAAA");
+        assert_eq!(hook_ok(&secret, &bad.replace("msg_1", "msg_2"), body, &mut seen), Err("wrong signature"));
+    }
+    /// A watcher reads outside text: it may read files but never reach the web (no way to send them out).
+    #[test]
+    fn a_watcher_cannot_reach_the_web() {
+        let a = tool_args(&Tools::Read(vec![])).unwrap().join(" ");
+        assert!(a.contains("Read") && !a.contains("WebFetch") && !a.contains("WebSearch"), "{a}");
     }
 }

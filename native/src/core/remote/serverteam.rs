@@ -251,13 +251,22 @@ pub fn turn_end(inner: &Arc<Inner>, sid: &str, failed: bool, stopped: bool) {
         // not a task: a turn the user started; when it was a long one and nobody watches, they hear it ended
         // (0.8.1) proof for all work: a turn that changed files, in a project with checks, gets them and a To review row
         let (report, files) = host::last_turn(inner, sid);
-        let run_session = host::reg_load(host::dir_of(inner)).iter().any(|e| e.sid == sid && matches!(e.role.as_str(), "run" | "helper" | "automation"));
+        let run_session = host::reg_load(host::dir_of(inner)).iter().any(|e| e.sid == sid && matches!(e.role.as_str(), "run" | "helper" | "automation" | "review"));
         if !failed && !stopped && !files.is_empty() && !st.checks.is_empty() && !run_session {
             let me = title_of(inner, sid);
             let item = InboxItem { id: format!("i{}", crate::core::store::uid()), kind: "turn".into(), title: format!("{me} · changed {} file{}", files.len(), if files.len() == 1 { "" } else { "s" }), summary: report.chars().take(4000).collect(), sid: Some(sid.into()),
                 files: files.clone(), state: "new".into(), created: team::now(), ..Default::default() };
-            let iid = item.id.clone();
-            edit(inner, &root, |st| st.inbox.insert(0, item));
+            // (0.8.x) one row per session while it is open: a later turn updates it (files added, the newest report) instead
+            // of a new row each turn
+            let mut iid = item.id.clone();
+            edit(inner, &root, |st| {
+                if let Some(o) = st.inbox.iter_mut().find(|i| i.kind == "turn" && i.sid.as_deref() == Some(sid) && (i.state == "new" || i.state == "seen")) {
+                    for f in &item.files { if !o.files.contains(f) { o.files.push(f.clone()); } }
+                    o.title = format!("{me} · changed {} file{}", o.files.len(), if o.files.len() == 1 { "" } else { "s" });
+                    o.summary = item.summary.clone(); o.created = item.created; o.checks.clear(); o.failed = false;
+                    iid = o.id.clone();
+                } else { st.inbox.insert(0, item); }
+            });
             let cwd = host::reg_load(host::dir_of(inner)).into_iter().find(|e| e.sid == sid).map(|e| e.cwd).unwrap_or(root.clone());
             let (i2, r2, id2) = (inner.clone(), root.clone(), iid);
             let (cmds, limit) = (st.checks.clone(), std::time::Duration::from_secs(if st.checks_limit == 0 { 600 } else { st.checks_limit as u64 * 60 }));
