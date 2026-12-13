@@ -164,28 +164,42 @@ fn env_and_codespace() -> Vec<(String, String)> {
     }
     v
 }
-fn adopt_codespace_identity(dir: &std::path::Path) {
-    let env = env_and_codespace();
+fn adopt_codespace_identity(dir: &std::path::Path, env: &[(String, String)]) {
     let get = |p: &str| env.iter().find(|(k, _)| k.starts_with(p)).map(|(_, v)| v.trim().to_string());
-    // this codespace's own key: from the repository's seed (a Codespaces secret a Tern window gave) and its name
-    let (Some(seed), Some(name)) = (get("TERN_SEED_").and_then(|h| hex::decode(h).ok()).filter(|b| b.len() == 32), get("CODESPACE_NAME").filter(|n| !n.is_empty())) else { return };
+    let Some(name) = get("CODESPACE_NAME").filter(|n| !n.is_empty()) else { return };
+    // (0.7.4) the key this codespace got at its first start stays: Tern's devices find its ID on GitHub, and a new seed
+    // (another device made a codespace) is for codespaces made from then on
+    let (f, mark) = (dir.join("key"), dir.join("key.codespace"));
+    if f.exists() && std::fs::read_to_string(&mark).is_ok_and(|m| m.trim() == name) { return }
+    // its first start (or one from before 0.7.4): its own key from the repository's seed (a Codespaces secret a Tern
+    // window gave) and its name
+    let Some(seed) = get("TERN_SEED_").and_then(|h| hex::decode(h).ok()).filter(|b| b.len() == 32) else { return };
     let b = crate::core::github::codespace_key(&seed, &name).to_bytes();
-    let f = dir.join("key");
-    if std::fs::read(&f).is_ok_and(|x| x == b) { return }
     let _ = std::fs::create_dir_all(dir);
-    let tmp = dir.join("key.tmp");
-    if std::fs::write(&tmp, b).is_ok() { use std::os::unix::fs::PermissionsExt; let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600)); let _ = std::fs::rename(tmp, f); log("this codespace's identity is the one Tern made for it"); }
+    if !std::fs::read(&f).is_ok_and(|x| x == b) {
+        let tmp = dir.join("key.tmp");
+        if std::fs::write(&tmp, b).is_err() { return }
+        { use std::os::unix::fs::PermissionsExt; let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600)); }
+        if std::fs::rename(&tmp, &f).is_err() { return }
+        log("this codespace's identity is the one Tern made for it");
+    }
+    let _ = std::fs::write(&mark, &name);
 }
 /// The devices a Tern window named in Codespaces secrets (the person's own): owners, let in before the server listens
 /// (a device that knocks at once is never refused).
-fn trust_codespace_devices(dir: &std::path::Path) {
-    let trust: Vec<String> = env_and_codespace().into_iter().filter(|(k, _)| k.starts_with("TERN_TRUST_")).map(|(_, v)| v.trim().to_lowercase()).filter(|v| v.len() == 64 && v.chars().all(|c| c.is_ascii_hexdigit())).collect();
-    if trust.is_empty() { return }
+fn trust_codespace_devices(dir: &std::path::Path, env: &[(String, String)]) {
+    let trust: Vec<String> = env.iter().cloned().filter(|(k, _)| k.starts_with("TERN_TRUST_")).map(|(_, v)| v.trim().to_lowercase()).filter(|v| v.len() == 64 && v.chars().all(|c| c.is_ascii_hexdigit())).collect();
     let mut c = crate::core::remote::auth::HostCfg::load_in(dir);
+    // (0.7.4) a device let in this way and forgotten since (its secret deleted in Tern: Forget) is let in no more
+    let gone: Vec<String> = c.via_github.iter().filter(|id| !trust.contains(id)).cloned().collect();
+    if trust.is_empty() && gone.is_empty() { return }
+    c.trusted.retain(|t| !gone.contains(&t.id));
+    c.via_github = trust.clone();
     let now = now_ms();
     for id in &trust { c.trust(id, "Your device (GitHub)", now); if let Some(t) = c.trusted.iter_mut().find(|t| &t.id == id) { t.role = "owner".into(); } }
     c.save_in(dir);
-    log(&format!("{} device(s) of the codespace's owner let in", trust.len()));
+    if !trust.is_empty() { log(&format!("{} device(s) of the codespace's owner let in", trust.len())); }
+    if !gone.is_empty() { log(&format!("{} device(s) forgotten on GitHub no longer let in", gone.len())); }
 }
 /// Serve until stopped.
 fn run() -> Result<(), String> {
@@ -196,10 +210,11 @@ fn run() -> Result<(), String> {
     if unsafe { libc::geteuid() } == 0 { log("warning: running as root — every paired device can do anything on this machine. Run it as a normal user (the projects' owner)."); }
     let cfg = load_cfg();
     // in a codespace set up from Tern: the identity the device made for it (a Codespaces secret)
-    adopt_codespace_identity(&crate::core::remote::dir());
-    trust_codespace_devices(&crate::core::remote::dir());
+    let env = env_and_codespace();
+    adopt_codespace_identity(&crate::core::remote::dir(), &env);
+    trust_codespace_devices(&crate::core::remote::dir(), &env);
     // what the server starts (Claude, its shells) does not get them (the seed stands for this server)
-    for (k, _) in std::env::vars().filter(|(k, _)| k.starts_with("TERN_SEED_") || k.starts_with("TERN_TRUST_")).collect::<Vec<_>>() { unsafe { std::env::remove_var(k); } }
+    for (k, _) in std::env::vars().filter(|(k, _)| k.starts_with("TERN_SEED_") || k.starts_with("TERN_TRUST_") || k.starts_with("TERN_ID_")).collect::<Vec<_>>() { unsafe { std::env::remove_var(k); } }
     *crate::core::remote::SERVER_NET.lock().unwrap() = Some(crate::core::remote::ServerNet { port: cfg.port, relays: cfg.relays });
     let name = cfg.name.clone().unwrap_or_else(crate::core::remote::computer_name);
     let host = crate::core::remote::serve_as_server(name.clone(), cfg.lan, move |e| {
@@ -515,5 +530,52 @@ mod tests {
             assert!(take_lock());
             assert_eq!(running_pid(), Some(std::process::id()));
         });
+    }
+}
+
+#[cfg(test)]
+mod v074 {
+    use super::*;
+    fn env(v: &[(&str, String)]) -> Vec<(String, String)> { v.iter().map(|(k, x)| (k.to_string(), x.clone())).collect() }
+    /// 0.7.4: a codespace keeps the key it got at its first start. Another device's new seed (it made a codespace) is
+    /// for codespaces made from then on: the ID every device found on GitHub stays right.
+    #[test]
+    fn a_codespace_keeps_the_key_of_its_first_start() {
+        let d = std::env::temp_dir().join(format!("tern-v074-key-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let (s1, s2) = (hex::encode([1u8; 32]), hex::encode([2u8; 32]));
+        adopt_codespace_identity(&d, &env(&[("TERN_SEED_7", s1.clone()), ("CODESPACE_NAME", "shop-a".into())]));
+        let k1 = std::fs::read(d.join("key")).unwrap();
+        assert_eq!(k1, crate::core::github::codespace_key(&[1u8; 32], "shop-a").to_bytes().to_vec());
+        adopt_codespace_identity(&d, &env(&[("TERN_SEED_7", s2.clone()), ("CODESPACE_NAME", "shop-a".into())]));
+        assert_eq!(std::fs::read(d.join("key")).unwrap(), k1, "a new seed changed the key of a codespace that had one");
+        // one from before 0.7.4 (no mark): it takes the seed it finds, as then, and keeps it from now on
+        let _ = std::fs::remove_file(d.join("key.codespace"));
+        adopt_codespace_identity(&d, &env(&[("TERN_SEED_7", s2.clone()), ("CODESPACE_NAME", "shop-a".into())]));
+        let k2 = std::fs::read(d.join("key")).unwrap();
+        assert_eq!(k2, crate::core::github::codespace_key(&[2u8; 32], "shop-a").to_bytes().to_vec());
+        adopt_codespace_identity(&d, &env(&[("TERN_SEED_7", s1), ("CODESPACE_NAME", "shop-a".into())]));
+        assert_eq!(std::fs::read(d.join("key")).unwrap(), k2);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+    /// 0.7.4 (R7): a device forgotten in Tern (its TERN_TRUST secret deleted) is let in no more from the next start;
+    /// a device paired by hand stays.
+    #[test]
+    fn a_device_forgotten_on_github_is_let_in_no_more() {
+        let d = std::env::temp_dir().join(format!("tern-v074-trust-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d); std::fs::create_dir_all(&d).unwrap();
+        let (a, b, hand) = ("a".repeat(64), "b".repeat(64), "c".repeat(64));
+        crate::core::remote::auth::HostCfg::edit_in(&d, |c| c.trust(&hand, "Paired by hand", 1));
+        trust_codespace_devices(&d, &env(&[("TERN_TRUST_AAAA", a.clone()), ("TERN_TRUST_BBBB", b.clone())]));
+        let c = crate::core::remote::auth::HostCfg::load_in(&d);
+        assert!(c.trusted.iter().any(|t| t.id == a) && c.trusted.iter().any(|t| t.id == b) && c.trusted.iter().any(|t| t.id == hand));
+        trust_codespace_devices(&d, &env(&[("TERN_TRUST_AAAA", a.clone())]));
+        let c = crate::core::remote::auth::HostCfg::load_in(&d);
+        let ids: Vec<&str> = c.trusted.iter().map(|t| t.id.as_str()).collect();
+        assert!(ids.contains(&a.as_str()) && !ids.contains(&b.as_str()) && ids.contains(&hand.as_str()), "{ids:?}");
+        trust_codespace_devices(&d, &env(&[]));
+        let c = crate::core::remote::auth::HostCfg::load_in(&d);
+        assert!(!c.trusted.iter().any(|t| t.id == a) && c.trusted.iter().any(|t| t.id == hand) && c.via_github.is_empty());
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

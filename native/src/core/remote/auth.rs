@@ -57,6 +57,9 @@ pub struct HostCfg {
     #[serde(default)] pub guard: Guard,
     /// a Tern Server (no one at the screen to ask): a new device gets in only with a pairing code (`tern-server pair`)
     #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub server: bool,
+    /// (0.7.4) in a codespace: the devices let in because GitHub named them (TERN_TRUST_ secrets); one GitHub no longer
+    /// names (forgotten in Tern) is taken out at the next start
+    #[serde(default, skip_serializing_if = "Vec::is_empty")] pub via_github: Vec<String>,
 }
 
 /// A one-time pairing code of a Tern Server (`tern-server pair`), kept in remote/pair.json while it is valid: its

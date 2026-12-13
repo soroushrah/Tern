@@ -107,8 +107,11 @@ pub struct RemoteMac { pub id: String, pub name: String, #[serde(default)] pub l
     /// a GitHub codespace's name (0.6.8): connecting starts it again when it was stopped
     #[serde(default, skip_serializing_if = "String::is_empty")] pub codespace: String,
     /// minutes with nobody connected before GitHub stops it
-    #[serde(default, skip_serializing_if = "is_zero")] pub idle_min: u32 }
+    #[serde(default, skip_serializing_if = "is_zero")] pub idle_min: u32,
+    /// (0.7.4) when GitHub stops it (ms since the epoch; its last use as GitHub sees it plus its idle time); 0 unknown
+    #[serde(default, skip_serializing_if = "is_zero64")] pub stop_at_ms: u64 }
 fn is_zero(n: &u32) -> bool { *n == 0 }
+fn is_zero64(n: &u64) -> bool { *n == 0 }
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct Sounds { #[serde(default)] pub push: String, #[serde(default)] pub tag: String, #[serde(default)] pub mr: String }
 impl Sounds {

@@ -50,6 +50,8 @@ pub struct RemoteState {
     /// the globe's menu is open (your Macs, Connect to a new Mac…), and where
     pub menu: bool,
     pub menu_at: Option<gpui_kit::Point<gpui_kit::Pixels>>,
+    /// codespaces whose stop was said (codespace:stop time): once each
+    pub cs_warned: HashSet<String>,
     /// tasks found in the folders of remote projects (Run…), by project root
     pub tasks: HashMap<String, Vec<(String, String, String)>>,
     /// Review's diffs of remote projects, by review key (asked: None until it comes)
@@ -90,8 +92,16 @@ pub struct CsUi {
     /// asking first: add Tern's dev container configuration to this repository's branch (its default when empty), then a
     /// new codespace
     pub setup_ask: Option<(String, String)>,
-    /// asking first: the repository's codespaces were set up from another device (repo, existing, branch, machine)
-    pub takeover_ask: Option<(String, Option<String>, String, String)>,
+    /// asking first: a running codespace starts again to let this device in (repo, codespace)
+    pub restart_ask: Option<(String, String)>,
+    /// a codespace that runs but whose Tern Server did not answer, or refused this device: (codespace, repo, refused)
+    pub stuck: Option<(String, String, bool)>,
+    /// asking first: delete this codespace
+    pub delete_ask: Option<String>,
+    /// the devices let into the person's codespaces (shown when asked): (secret, when it was written)
+    pub devices: Option<Result<Vec<(String, String)>, String>>,
+    /// asking first: forget this device (its secret)
+    pub forget_ask: Option<String>,
 }
 
 impl Workspace {
@@ -182,12 +192,17 @@ impl Workspace {
         let Some(d) = self.remote.dlg.as_mut() else { return };
         let repo = cx.new(|cx| InputState::new(window, cx).placeholder("owner/repository for a new codespace"));
         let branch = cx.new(|cx| InputState::new(window, cx).placeholder("Branch (its default if empty)"));
-        d.cs = Some(CsUi { list: None, repo, branch, machines: None, machine: String::new(), busy: None, login: None, setup_ask: None, takeover_ask: None, signed_in });
+        d.cs = Some(CsUi { list: None, repo, branch, machines: None, machine: String::new(), busy: None, login: None, setup_ask: None, restart_ask: None, stuck: None, delete_ask: None, devices: None, forget_ask: None, signed_in });
         if signed_in { self.cs_refresh(cx); }
     }
     fn cs_refresh(&mut self, cx: &mut Context<Self>) {
         cx.spawn(async move |w, cx| {
-            let r = cx.background_executor().spawn(async move { let who = crate::core::github::who(); (who, crate::core::github::list()) }).await;
+            let r = cx.background_executor().spawn(async move {
+                let who = crate::core::github::who(); let list = crate::core::github::list();
+                // the IDs of codespaces deleted on github.com go too (all of them listed: fewer than one page)
+                if let Ok(l) = &list { if l.len() < 100 { let _ = crate::core::github::prune_ids(&l.iter().map(|c| c.name.clone()).collect::<Vec<_>>()); } }
+                (who, list)
+            }).await;
             let _ = w.update(cx, |w, cx| { if let Some(d) = w.remote.dlg.as_mut() { if let Some(c) = d.cs.as_mut() {
                 // the sign-in was refused (revoked on GitHub): forgotten, and the Sign in button shows again
                 if [r.0.as_ref().err(), r.1.as_ref().err()].iter().any(|e| e.is_some_and(|e| e == crate::core::github::SIGNED_OUT)) { c.signed_in = false; c.login = None; c.list = None; d.err = Some(crate::core::github::SIGNED_OUT.into()); }
@@ -255,7 +270,9 @@ impl Workspace {
     }
     /// Connect to a codespace made from Tern's setup (any version of it): its identity and this device given to it,
     /// started if stopped, then connected by the ID Tern made for it. One tap.
-    pub fn cs_connect(&mut self, name: &str, _idle_min: u32, cx: &mut Context<Self>) {
+    pub fn cs_connect(&mut self, name: &str, _idle_min: u32, cx: &mut Context<Self>) { self.cs_connect_r(name, false, cx) }
+    /// The same, started again first when it runs (asked first: the stop notice's "Start it again now").
+    fn cs_connect_r(&mut self, name: &str, restart: bool, cx: &mut Context<Self>) {
         if let Some(c) = self.remote.dlg.as_mut().and_then(|d| d.cs.as_mut()) { if c.busy.is_some() { return } c.busy = Some(name.to_string()); }
         if let Some(d) = self.remote.dlg.as_mut() { d.err = None; d.ssh_lines = vec![format!("Asking GitHub about {name}…")]; }
         let n2 = name.to_string();
@@ -265,7 +282,7 @@ impl Workspace {
                 if let Some(c) = w.remote.dlg.as_mut().and_then(|d| d.cs.as_mut()) { c.busy = None; }
                 match r {
                     Ok(c) if c.config != crate::core::github::DEVCONTAINER => w.cs_fail(format!("{} was made without Tern's setup, so Tern cannot connect to it: make a New codespace for {} (this one stays as it is)", c.name, c.repo), cx),
-                    Ok(c) => w.cs_go(c.repo.clone(), Some(c.name.clone()), String::new(), String::new(), false, cx),
+                    Ok(c) => w.cs_go(c.repo.clone(), Some(c.name.clone()), String::new(), String::new(), restart, cx),
                     Err(e) => w.cs_fail(e, cx),
                 }
             });
@@ -285,26 +302,64 @@ impl Workspace {
             });
         }).detach();
     }
-    /// The person chose "Use this device" for codespaces set up from another device.
-    fn cs_take_over(&mut self, cx: &mut Context<Self>) {
-        let Some((repo, existing, branch, machine)) = self.remote.dlg.as_mut().and_then(|d| d.cs.as_mut()).and_then(|c| c.takeover_ask.take()) else { return };
-        self.cs_go(repo, existing, branch, machine, true, cx);
+    /// The person said yes: the running codespace starts again (it lets this device in then).
+    fn cs_restart(&mut self, cx: &mut Context<Self>) {
+        let Some((repo, name)) = self.remote.dlg.as_mut().and_then(|d| d.cs.as_mut()).and_then(|c| c.restart_ask.take().or_else(|| c.stuck.take().map(|s| (s.1, s.0)))) else { return };
+        self.cs_go(repo, Some(name), String::new(), String::new(), true, cx);
+    }
+    /// Delete a codespace (the person said yes): gone on GitHub, from the globe's menu and its ID.
+    fn cs_delete(&mut self, cx: &mut Context<Self>) {
+        let Some(name) = self.remote.dlg.as_mut().and_then(|d| d.cs.as_mut()).and_then(|c| c.delete_ask.take()) else { return };
+        if let Some(d) = self.remote.dlg.as_mut() { d.err = None; d.ssh_lines = vec![format!("Deleting {name}…")]; }
+        let n2 = name.clone();
+        cx.spawn(async move |w, cx| {
+            let r = cx.background_executor().spawn(async move { crate::core::github::delete_codespace(&n2) }).await;
+            let _ = w.update(cx, |w, cx| match r {
+                Ok(()) => { w.cs_forget_entry(&name); if let Some(d) = w.remote.dlg.as_mut() { d.ssh_lines = vec![]; } w.flash(&format!("Deleted {name} on GitHub"), cx); w.cs_refresh(cx); }
+                Err(e) => w.cs_fail(e, cx),
+            });
+        }).detach();
+        cx.notify();
+    }
+    /// A deleted codespace leaves the globe's menu (disconnected first).
+    pub fn cs_forget_entry(&mut self, name: &str) {
+        for m in self.saved.settings.remote_macs.iter().filter(|m| m.codespace == name) { remote::disconnect(&m.id); }
+        self.saved.settings.remote_macs.retain(|m| m.codespace != name);
+        self.persist();
+    }
+    /// The devices let into the person's codespaces, read from GitHub.
+    fn cs_devices(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |w, cx| {
+            let r = cx.background_executor().spawn(async move { crate::core::github::devices() }).await;
+            let _ = w.update(cx, |w, cx| { if let Some(c) = w.remote.dlg.as_mut().and_then(|d| d.cs.as_mut()) { c.devices = Some(r); } cx.notify(); });
+        }).detach();
+    }
+    /// Forget a device (the person said yes): its secret goes; each codespace drops it at its next start.
+    fn cs_forget(&mut self, cx: &mut Context<Self>) {
+        let Some(sec) = self.remote.dlg.as_mut().and_then(|d| d.cs.as_mut()).and_then(|c| c.forget_ask.take()) else { return };
+        cx.spawn(async move |w, cx| {
+            let r = cx.background_executor().spawn(async move { crate::core::github::forget_device(&sec) }).await;
+            let _ = w.update(cx, |w, cx| match r {
+                Ok(()) => { w.flash("Forgotten: your codespaces no longer let that device in once they start again", cx); w.cs_devices(cx); }
+                Err(e) => w.cs_fail(e, cx),
+            });
+        }).detach();
     }
     /// Open the codespace (existing, or new) through GitHub's API, then connect to its Tern Server.
-    fn cs_go(&mut self, repo: String, existing: Option<String>, branch: String, machine: String, take_over: bool, cx: &mut Context<Self>) {
+    fn cs_go(&mut self, repo: String, existing: Option<String>, branch: String, machine: String, restart: bool, cx: &mut Context<Self>) {
         let Some(d) = self.remote.dlg.as_mut() else { return };
-        if let Some(c) = d.cs.as_mut() { if c.busy.is_some() { return } c.busy = Some(existing.clone().unwrap_or("new".into())); c.machines = None; }
+        if let Some(c) = d.cs.as_mut() { if c.busy.is_some() { return } c.busy = Some(existing.clone().unwrap_or("new".into())); c.machines = None; c.stuck = None; }
         d.err = None; d.ssh_lines = vec![];
         let me = remote::my_id();
-        let ask = (repo.clone(), existing.clone(), branch.clone(), machine.clone());
-        self.with_progress(move |say| crate::core::github::open(&repo, existing.as_deref(), &branch, &machine, 240, &me, take_over, say), move |w, r, cx| {
+        let ask = (repo.clone(), existing.clone().unwrap_or_default());
+        self.with_progress(move |say| crate::core::github::open(&repo, existing.as_deref(), &branch, &machine, 240, &me, restart, say), move |w, r, cx| {
             if let Some(c) = w.remote.dlg.as_mut().and_then(|d| d.cs.as_mut()) { c.busy = None; }
             match r {
                 Ok((sid, cs)) => {
-                    if let Some(d) = w.remote.dlg.as_mut() { d.ssh_lines.push("The codespace runs; Tern Server starts in it (a minute the first time). Connecting… If it does not connect in two minutes, the codespace's creation log on github.com/codespaces (… → View creation log) says why.".into()); }
+                    if let Some(d) = w.remote.dlg.as_mut() { d.ssh_lines.push("The codespace runs; Tern Server starts in it (a minute the first time). Connecting…".into()); }
                     w.cs_opened(&sid, &cs, cx);
                 }
-                Err(e) if e == crate::core::github::OTHER_DEVICE => { if let Some(c) = w.remote.dlg.as_mut().and_then(|d| d.cs.as_mut()) { c.takeover_ask = Some(ask.clone()); } }
+                Err(e) if e == crate::core::github::RESTART => { if let Some(c) = w.remote.dlg.as_mut().and_then(|d| d.cs.as_mut()) { c.restart_ask = Some(ask.clone()); } }
                 Err(e) => w.cs_fail(e, cx),
             }
             cx.notify();
@@ -320,9 +375,11 @@ impl Workspace {
         let macs = &mut self.saved.settings.remote_macs;
         // the same codespace under an ID it no longer has (a new seed after "Use this device"): one entry
         macs.retain(|m| m.id == sid || m.codespace != cs.name);
-        match macs.iter_mut().find(|m| m.id == sid) { Some(m) => { m.codespace = cs.name.clone(); m.idle_min = cs.idle_min; m.server = true; }
-            None => macs.push(crate::core::store::RemoteMac { id: sid.to_string(), name: name.clone(), last_ms: crate::core::claude::now_ms(), server: true, codespace: cs.name.clone(), idle_min: cs.idle_min, ..Default::default() }) }
+        let stop_at = crate::core::codespaces::stop_at_ms(cs);
+        match macs.iter_mut().find(|m| m.id == sid) { Some(m) => { m.codespace = cs.name.clone(); m.idle_min = cs.idle_min; m.server = true; m.stop_at_ms = stop_at; }
+            None => macs.push(crate::core::store::RemoteMac { id: sid.to_string(), name: name.clone(), last_ms: crate::core::claude::now_ms(), server: true, codespace: cs.name.clone(), idle_min: cs.idle_min, stop_at_ms: stop_at, ..Default::default() }) }
         self.persist();
+        self.cs_watch(sid, cs, cx);
         if self.remote.dlg.is_some() { return self.remote_connect_as(sid.to_string(), String::new(), cx) }
         remote::reconnect(sid);
         match remote::link_with(sid, None) {
@@ -330,6 +387,70 @@ impl Workspace {
             Err(e) => self.flash(&e, cx),
         }
         cx.notify();
+    }
+    /// Two minutes after a codespace runs (its Tern Server starts in a minute), still not connected with the Connect
+    /// dialog open on it: the dialog says what to look at (its creation log on GitHub) and offers to start it again;
+    /// refused (it does not know this device yet): it offers to start it again, which lets it in.
+    fn cs_watch(&mut self, sid: &str, cs: &crate::core::codespaces::Codespace, cx: &mut Context<Self>) {
+        let secs = std::env::var("TERN_TEST_CS_STUCK_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(120u64);
+        let (sid, name, repo) = (sid.to_string(), cs.name.clone(), cs.repo.clone());
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+        cx.spawn(async move |w, cx| loop {
+            cx.background_executor().timer(std::time::Duration::from_millis(if cfg!(test) { 200 } else { 2000 })).await;
+            let Ok(go_on) = w.update(cx, |w, cx| {
+                let st = w.remote.states.get(&sid).cloned();
+                if st.as_ref().is_some_and(|s| s.online()) { return false }
+                let Some(d) = w.remote.dlg.as_mut() else { return false };
+                // refused: said at once (the dialog lets go of a refused target); no answer: after the wait
+                let refused = matches!(st, Some(LinkState::Denied(_)));
+                if !refused && d.target.as_deref() != Some(sid.as_str()) { return false }
+                if !refused && std::time::Instant::now() < until { return true }
+                if let Some(c) = d.cs.as_mut() { if c.busy.is_none() { c.stuck = Some((name.clone(), repo.clone(), refused)); } }
+                cx.notify(); false
+            }) else { return };
+            if !go_on { return }
+        }).detach();
+    }
+    /// Every half minute: a connected codespace GitHub stops within ten minutes (its last use as GitHub sees it plus its
+    /// idle time; work through Tern is not seen) is said once, with GitHub asked first (a use GitHub saw since moves it).
+    pub fn cs_stop_tick(&mut self, cx: &mut Context<Self>) {
+        let now = crate::core::claude::now_ms();
+        for m in self.saved.settings.remote_macs.clone() {
+            if m.codespace.is_empty() || m.stop_at_ms == 0 || !self.remote.states.get(&m.id).is_some_and(|s| s.online()) { continue }
+            if now + 10 * 60_000 < m.stop_at_ms || now > m.stop_at_ms + 5 * 60_000 { continue }
+            if !self.remote.cs_warned.insert(format!("{}:{}", m.codespace, m.stop_at_ms)) { continue }
+            let n2 = m.codespace.clone();
+            cx.spawn(async move |w, cx| {
+                let r = cx.background_executor().spawn(async move { crate::core::github::get(&n2) }).await;
+                let _ = w.update(cx, |w, cx| {
+                    let mut at = m.stop_at_ms;
+                    if let Ok(c) = &r {
+                        if c.state != "Available" { return }
+                        let s = crate::core::codespaces::stop_at_ms(c);
+                        // GitHub saw a use since (its own editor): later, said then
+                        if s > at + 60_000 { if let Some(x) = w.saved.settings.remote_macs.iter_mut().find(|x| x.id == m.id) { x.stop_at_ms = s; } w.persist(); return }
+                        if s > 0 { at = s; }
+                    }
+                    let clock = crate::core::codespaces::clock(at);
+                    if !cfg!(test) { crate::core::files::notify(&format!("GitHub stops {} at {clock}", m.name), "Its files are kept; Claude sessions and terminals there stop. Start it again from Tern's globe."); }
+                    w.cs_stop_note = Some((m.codespace.clone(), m.name.clone(), at));
+                    cx.notify();
+                });
+            }).detach();
+        }
+    }
+    /// The notice: GitHub stops a codespace soon. Start it again now (a fresh idle time; what runs there stops), or OK.
+    pub fn cs_stop_card(&self, t: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (cs, name, at) = self.cs_stop_note.clone()?;
+        let clock = crate::core::codespaces::clock(at);
+        Some(div().absolute().occlude().top(px(56.)).left_0().right_0().flex().justify_center().px(px(12.))
+            .child(div().w_full().max_w(px(460.)).p(px(16.)).rounded(px(14.)).bg(t.modal).border_1().border_color(t.amber).shadow_lg().flex().flex_col().gap(px(8.))
+                .child(div().relative().child(probe("cs-stop-note")).font_weight(FontWeight::SEMIBOLD).child(format!("GitHub stops {name} at {clock}")))
+                .child(div().text_size(px(13.)).text_color(t.mu).child("GitHub does not count work through Tern as use, so it stops the codespace after its idle time. Its files are kept; Claude sessions and terminals running there stop. Starting it again now gives it a fresh idle time (what runs there stops now instead)."))
+                .child(div().flex().flex_wrap().justify_end().gap(px(8.))
+                    .child(div().id("cs-stop-again").relative().child(probe("cs-stop-again")).child(ghost(t).child("Start it again now")).on_click(cx.listener(move |w, _, window, cx| { w.cs_stop_note = None; w.open_remote(window, cx); w.cs_open(window, cx); w.cs_connect_r(&cs, true, cx); })))
+                    .child(div().id("cs-stop-ok").relative().child(probe("cs-stop-ok")).child(primary(t).child("OK")).on_click(cx.listener(|w, _, _, cx| { w.cs_stop_note = None; cx.notify(); })))))
+            .into_any_element())
     }
     /// A codespace's Tern Server remembered as a codespace: the globe's menu starts it again later.
     pub fn cs_remember(&mut self, pairing: &str, name: &str, idle_min: u32) {
@@ -457,7 +578,7 @@ impl Workspace {
             let id4 = m.id.clone();
             let (id1, id2, id3) = (m.id.clone(), m.id.clone(), m.id.clone());
             col = col.child(item(format!("rmac-{i}")).child(div().size(px(8.)).flex_none().rounded(px(4.)).bg(if online { t.green } else { t.fa }))
-                .child(div().flex_1().min_w_0().flex().flex_col().child(div().overflow_hidden().whitespace_nowrap().text_ellipsis().text_color(t.tx).child(m.name.clone())).child(div().text_size(px(11.5)).text_color(t.fa).child(format!("{} · {}", if m.codespace.is_empty() { remote::short(&m.id) } else { format!("codespace · {}", crate::core::codespaces::stop_short(m.idle_min)) }, match &st { Some(LinkState::Online { via, rtt, .. }) => match via_words(via, *rtt) { w if w.is_empty() => "connected".to_string(), w => format!("connected · {w}") }, _ if !m.codespace.is_empty() => "tap to start and connect".to_string(), _ => "click to connect".to_string() })))
+                .child(div().flex_1().min_w_0().flex().flex_col().child(div().overflow_hidden().whitespace_nowrap().text_ellipsis().text_color(t.tx).child(m.name.clone())).child(div().text_size(px(11.5)).text_color(t.fa).child(format!("{} · {}", if m.codespace.is_empty() { remote::short(&m.id) } else { if online && m.stop_at_ms > crate::core::claude::now_ms() { format!("codespace · GitHub stops it at {}", crate::core::codespaces::clock(m.stop_at_ms)) } else { format!("codespace · {}", crate::core::codespaces::stop_short(m.idle_min)) } }, match &st { Some(LinkState::Online { via, rtt, .. }) => match via_words(via, *rtt) { w if w.is_empty() => "connected".to_string(), w => format!("connected · {w}") }, _ if !m.codespace.is_empty() => "tap to start and connect".to_string(), _ => "click to connect".to_string() })))
                     .when_some(lw, |d, (w, low)| d.child(div().relative().child(probe(format!("rmac-load-{i}"))).text_size(px(11.5)).text_color(if low { t.amber } else { t.fa }).child(w))))
                 .when_some(br, |d, on| d.child(div().id(SharedString::from(format!("rmac-br-{i}"))).relative().child(probe(format!("rmac-br-{i}"))).cursor_pointer().px(px(8.)).h(px(24.)).flex().items_center().rounded(px(6.)).bg(if on { t.sel_soft } else { t.chip }).text_size(px(12.)).child(if on { "Browser on" } else { "Browser off" })
                     .on_click(cx.listener(move |w, _, _, cx| { cx.stop_propagation(); w.remote_browser(&id4, !on, cx); }))))
@@ -734,21 +855,29 @@ impl Workspace {
         let mut col = div().border_t_1().border_color(t.bd).pt(px(10.)).flex().flex_col().gap(px(6.))
             .child(div().flex().items_center().gap(px(8.)).child(div().flex_1().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).child("GitHub codespaces"))
                 .when_some(c.login.clone(), |r, l| r.child(div().text_size(px(12.)).text_color(t.fa).child(format!("as {l}")))
-                    .child(btn("rc-gh-out".into()).h(px(28.)).px(px(8.)).flex().items_center().text_size(px(12.5)).text_color(t.blue).child("Sign out").on_click(cx.listener(|w, _, _, cx| { crate::core::github::sign_out(); if let Some(c) = w.remote.dlg.as_mut().and_then(|d| d.cs.as_mut()) { c.login = None; c.list = None; c.signed_in = false; } cx.notify(); })))))
+                    .child(btn("rc-gh-out".into()).h(px(28.)).px(px(8.)).flex().items_center().text_size(px(12.5)).text_color(t.blue).child("Sign out").on_click(cx.listener(|w, _, _, cx| { crate::core::github::sign_out(); if let Some(c) = w.remote.dlg.as_mut().and_then(|d| d.cs.as_mut()) { c.login = None; c.list = None; c.signed_in = false; c.devices = None; } w.flash("Signed out on this device. To end Tern's access to your GitHub account everywhere, revoke Tern at github.com/settings/applications", cx); cx.notify(); })))))
             .child(div().text_size(px(12.5)).text_color(t.mu).child("Your repository's files stay on GitHub: Tern Server runs inside the codespace, and Claude, terminals and files work there. GitHub stops a codespace when it sees no use for its idle time; work through Tern is not seen, so with only Tern connected it stops 4 hours after it starts (GitHub's longest; everything in it is kept, Connect starts it again). Long work for Claude belongs on a Tern Server."));
         if !c.signed_in {
             return col.child(div().text_size(px(13.)).child("Sign in with GitHub once: Tern shows a code, you type it on GitHub's page, and Tern can list, start and make your codespaces. Nothing to install."))
                 .child(div().flex().justify_end().child(btn("rc-gh-in".into()).h(px(30.)).px(px(12.)).flex().items_center().rounded(px(7.)).bg(t.clay).text_color(t.on_clay).text_size(px(13.)).child("Sign in with GitHub")
                     .on_click(cx.listener(|w, _, window, cx| w.gh_sign_in(window, cx))))).into_any_element()
         }
-        if let Some((repo, existing, _, _)) = c.takeover_ask.clone() {
-            let what = existing.unwrap_or_else(|| format!("a new codespace for {repo}"));
-            return col.child(div().relative().child(probe("rc-cs-other")).p(px(10.)).rounded(px(8.)).bg(t.island2).flex().flex_col().gap(px(6.))
-                .child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).child(format!("{repo}'s codespaces were set up from another device")))
-                .child(div().text_size(px(12.5)).text_color(t.mu).child(format!("That device holds their key, so this one cannot reach {what} yet. Use this device: its codespaces get a new key (a running one is started again for it, and what runs there stops), and the other device is asked the same when it connects next. Or use the other device.")))
+        let small = |id: String, label: &str, primary: bool| btn(id).h(px(28.)).px(px(10.)).flex().items_center().rounded(px(7.)).text_size(px(12.5)).when(primary, |b| b.bg(t.clay).text_color(t.on_clay)).when(!primary, |b| b.bg(t.chip)).child(label.to_string());
+        if let Some((_, name)) = c.restart_ask.clone() {
+            return col.child(div().relative().child(probe("rc-cs-restart")).p(px(10.)).rounded(px(8.)).bg(t.island2).flex().flex_col().gap(px(6.))
+                .child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).child(format!("Start {name} again for this device?")))
+                .child(div().text_size(px(12.5)).text_color(t.mu).child("It runs, and it learns which devices it lets in only when it starts. Starting it again lets this device in; Claude sessions and terminals running there now stop (its files are kept). Your other devices keep working with it."))
                 .child(div().flex().justify_end().gap(px(8.))
-                    .child(btn("rc-cs-other-no".into()).h(px(28.)).px(px(10.)).flex().items_center().rounded(px(7.)).bg(t.chip).text_size(px(12.5)).child("Cancel").on_click(cx.listener(|w, _, _, cx| { if let Some(c) = w.remote.dlg.as_mut().and_then(|d| d.cs.as_mut()) { c.takeover_ask = None; } cx.notify(); })))
-                    .child(btn("rc-cs-other-yes".into()).h(px(28.)).px(px(10.)).flex().items_center().rounded(px(7.)).bg(t.clay).text_color(t.on_clay).text_size(px(12.5)).child("Use this device").on_click(cx.listener(|w, _, _, cx| w.cs_take_over(cx)))))).into_any_element()
+                    .child(small("rc-cs-restart-no".into(), "Not now", false).on_click(cx.listener(|w, _, _, cx| { if let Some(c) = w.remote.dlg.as_mut().and_then(|d| d.cs.as_mut()) { c.restart_ask = None; } cx.notify(); })))
+                    .child(small("rc-cs-restart-yes".into(), "Start it again", true).on_click(cx.listener(|w, _, _, cx| w.cs_restart(cx)))))).into_any_element()
+        }
+        if let Some(name) = c.delete_ask.clone() {
+            return col.child(div().relative().child(probe("rc-cs-del-ask")).p(px(10.)).rounded(px(8.)).bg(t.island2).flex().flex_col().gap(px(6.))
+                .child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).child(format!("Delete {name}?")))
+                .child(div().text_size(px(12.5)).text_color(t.amber).child("Its files and anything not pushed to GitHub are gone for good, Claude's sessions there too. GitHub stops billing its storage."))
+                .child(div().flex().justify_end().gap(px(8.))
+                    .child(small("rc-cs-del-no".into(), "Cancel", false).on_click(cx.listener(|w, _, _, cx| { if let Some(c) = w.remote.dlg.as_mut().and_then(|d| d.cs.as_mut()) { c.delete_ask = None; } cx.notify(); })))
+                    .child(btn("rc-cs-del-yes".into()).h(px(28.)).px(px(10.)).flex().items_center().rounded(px(7.)).bg(t.red).text_color(gpui_kit::white()).text_size(px(12.5)).child("Delete").on_click(cx.listener(|w, _, _, cx| w.cs_delete(cx)))))).into_any_element()
         }
         if let Some((repo, branch)) = c.setup_ask.clone() {
             let on = if branch.is_empty() { "its default branch".to_string() } else { format!("the branch {branch}") };
@@ -763,12 +892,22 @@ impl Workspace {
         let mut col = col
             .when(!d.ssh_open && !d.ssh_lines.is_empty(), |x| x.child(div().relative().child(probe("rc-cs-log")).p(px(8.)).rounded(px(8.)).bg(t.island2).font_family(MONO).text_size(px(11.5)).text_color(t.mu).flex().flex_col()
                 .children(d.ssh_lines.iter().map(|l| div().overflow_hidden().whitespace_nowrap().text_ellipsis().child(l.clone())))));
+        // runs on GitHub, and Tern Server there did not answer (or refused this device): what to look at, a way on
+        let stuck = c.stuck.clone().filter(|_| busy.is_none());
+        if let Some((name, _, refused)) = stuck {
+            col = col.child(div().relative().child(probe("rc-cs-stuck")).p(px(10.)).rounded(px(8.)).bg(t.island2).flex().flex_col().gap(px(6.))
+                .child(div().text_size(px(13.)).text_color(t.amber).child(if refused { format!("{name} did not let this device in. A codespace learns which devices it lets in when it starts: start it again (Claude sessions and terminals there stop; its files are kept).") }
+                    else { format!("Tern Server in {name} has not answered for two minutes. If the codespace is still starting, wait a little. If not, its creation log says why: on github.com/codespaces, its … menu → View creation log. Starting it again often helps (what runs there stops; its files are kept).") }))
+                .child(div().flex().flex_wrap().justify_end().gap(px(8.))
+                    .when(!refused, |r| r.child(small("rc-cs-stuck-log".into(), "Open on GitHub", false).on_click(|_, _, cx| cx.open_url("https://github.com/codespaces"))))
+                    .child(small("rc-cs-stuck-again".into(), "Start it again", true).on_click(cx.listener(|w, _, _, cx| w.cs_restart(cx))))));
+        }
         match &c.list {
             None => { col = col.child(div().text_size(px(13.)).text_color(t.mu).child("Reading your codespaces…")); }
             Some(Err(e)) => { col = col.child(div().relative().child(probe("rc-cs-err")).text_size(px(13.)).text_color(t.red).child(e.clone())); }
             Some(Ok(v)) if v.is_empty() => { col = col.child(div().text_size(px(13.)).text_color(t.mu).child("You have no codespaces yet: make one below.")); }
             Some(Ok(v)) => for (i, x) in v.iter().enumerate() {
-                let (n1, n2, idle) = (x.name.clone(), x.name.clone(), x.idle_min);
+                let (n1, n2, n3, idle) = (x.name.clone(), x.name.clone(), x.name.clone(), x.idle_min);
                 let running = x.state == "Available";
                 col = col.child(div().flex().items_center().gap(px(8.)).p(px(8.)).rounded(px(8.)).bg(t.island2)
                     .child(div().size(px(8.)).flex_none().rounded(px(4.)).bg(if running { t.green } else { t.fa }))
@@ -777,6 +916,8 @@ impl Workspace {
                         .child(div().text_size(px(11.5)).text_color(t.fa).child(format!("{}{} · {} · {}", x.branch, if x.machine.is_empty() { String::new() } else { format!(" · {}", x.machine) }, x.state, format!("GitHub stops it {}", crate::core::codespaces::stop_words(x.idle_min))))))
                     .when(running, |r| r.child(btn(format!("rc-cs-stop-{i}")).h(px(28.)).px(px(10.)).flex().items_center().rounded(px(7.)).bg(t.chip).text_size(px(12.5)).child("Stop")
                         .on_click(cx.listener(move |w, _, _, cx| w.cs_stop(&n2, cx)))))
+                    .child(btn(format!("rc-cs-del-{i}")).h(px(28.)).px(px(8.)).flex().items_center().rounded(px(7.)).text_size(px(12.5)).text_color(t.red).child("Delete")
+                        .on_click(cx.listener(move |w, _, _, cx| { if let Some(c) = w.remote.dlg.as_mut().and_then(|d| d.cs.as_mut()) { c.delete_ask = Some(n3.clone()); } cx.notify(); })))
                     .when(x.config != crate::core::github::DEVCONTAINER, |r| r.child(div().text_size(px(11.5)).text_color(t.fa).child("made without Tern's setup")))
                     .when(x.config == crate::core::github::DEVCONTAINER, |r| r.child(btn(format!("rc-cs-go-{i}")).h(px(28.)).px(px(10.)).flex().items_center().rounded(px(7.)).bg(t.clay).text_color(t.on_clay).text_size(px(12.5))
                         .child(if busy.as_deref() == Some(n1.as_str()) { "Starting…" } else { "Connect" })
@@ -802,6 +943,30 @@ impl Workspace {
                         .child(btn("rc-cs-create".into()).h(px(28.)).px(px(10.)).flex().items_center().rounded(px(7.)).bg(t.clay).text_color(t.on_clay).text_size(px(12.5)).child("Create and connect").on_click(cx.listener(|w, _, _, cx| w.cs_create(cx)))));
             }
         }
+        // the devices that can open the person's codespaces: one lost or given away is forgotten here
+        col = match &c.devices {
+            None => col.child(btn("rc-cs-devs".into()).pt(px(6.)).text_size(px(12.5)).text_color(t.blue).child("Devices that can open your codespaces…").on_click(cx.listener(|w, _, _, cx| w.cs_devices(cx)))),
+            Some(Err(e)) => col.child(div().pt(px(6.)).text_size(px(12.5)).text_color(t.red).child(e.clone())),
+            Some(Ok(v)) => {
+                let me = crate::core::github::trust_secret(&remote::my_id());
+                let mut box_ = div().relative().child(probe("rc-cs-devlist")).mt(px(6.)).p(px(10.)).rounded(px(8.)).bg(t.island2).flex().flex_col().gap(px(6.))
+                    .child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).child("Devices that can open your codespaces"))
+                    .child(div().text_size(px(12.5)).text_color(t.mu).child("Each Tern you connected with. Forget one you lost or gave away: your codespaces no longer let it in once they start again. To end Tern's access to your GitHub account everywhere, revoke Tern at github.com/settings/applications."));
+                if v.is_empty() { box_ = box_.child(div().text_size(px(12.5)).text_color(t.fa).child("None yet")); }
+                for (i, (sec, at)) in v.iter().enumerate() {
+                    let this = *sec == me;
+                    let (s1, asking) = (sec.clone(), c.forget_ask.as_deref() == Some(sec.as_str()));
+                    let what = if this { "This device".to_string() } else { format!("Another device · {}", sec.trim_start_matches("TERN_TRUST_").chars().take(8).collect::<String>().to_lowercase()) };
+                    box_ = box_.child(div().flex().flex_wrap().items_center().gap(px(8.))
+                        .child(div().flex_1().min_w(px(160.)).text_size(px(12.5)).child(format!("{what}{}", at.get(..10).map(|d| format!(" · since {d}")).unwrap_or_default())))
+                        .when(!asking, |r| r.child(small(format!("rc-cs-forget-{i}"), "Forget", false).on_click(cx.listener(move |w, _, _, cx| { if let Some(c) = w.remote.dlg.as_mut().and_then(|d| d.cs.as_mut()) { c.forget_ask = Some(s1.clone()); } cx.notify(); }))))
+                        .when(asking, |r| r.child(div().text_size(px(12.)).text_color(t.amber).child(if this { "Forget this device?" } else { "Forget it?" }))
+                            .child(small("rc-cs-forget-no".into(), "Cancel", false).on_click(cx.listener(|w, _, _, cx| { if let Some(c) = w.remote.dlg.as_mut().and_then(|d| d.cs.as_mut()) { c.forget_ask = None; } cx.notify(); })))
+                            .child(small("rc-cs-forget-yes".into(), "Forget", true).on_click(cx.listener(|w, _, _, cx| w.cs_forget(cx))))));
+                }
+                col.child(box_)
+            }
+        };
         col.into_any_element()
     }
     /// Claude's codespace ops (tern_remote): start and connect one, or (after the person allowed it) make one and add
@@ -810,6 +975,16 @@ impl Workspace {
         let reply = move |r: Result<String, String>| crate::core::db::mcp::web_reply(n, r);
         let (name, repo, branch, machine) = (a["codespace"].as_str().unwrap_or("").to_string(), a["repo"].as_str().unwrap_or("").to_string(), a["branch"].as_str().unwrap_or("").to_string(), a["size"].as_str().unwrap_or("").to_string());
         let create = a["op"] == "codespace_create";
+        // deleting one (the person allowed it): gone on GitHub and from the globe's menu
+        if a["op"] == "codespace_delete" {
+            let n2 = name.clone();
+            cx.spawn(async move |w, cx| {
+                let r = cx.background_executor().spawn(async move { crate::core::github::delete_codespace(&n2) }).await;
+                if r.is_ok() { let _ = w.update(cx, |w, _| w.cs_forget_entry(&name)); }
+                reply(r.map(|_| format!("Deleted {name} on GitHub")));
+            }).detach();
+            return
+        }
         let me = remote::my_id();
         cx.spawn(async move |w, cx| {
             let r = cx.background_executor().spawn(async move {
@@ -820,7 +995,7 @@ impl Workspace {
             }).await;
             match r {
                 Ok((sid, cs)) => { let _ = w.update(cx, |w, cx| w.cs_opened(&sid, &cs, cx)); reply(Ok(format!("{} runs on GitHub; Tern is connecting to its Tern Server (a minute the first time). Its machine ID is {sid}: op list shows when it is connected, then op open with a folder under /workspaces.", cs.name))) }
-                Err(e) if e == crate::core::github::OTHER_DEVICE => reply(Err("This repository's codespaces were set up from another of the user's devices, which holds their key. Ask the user to open Connect to a Mac or server… → Work in a GitHub codespace… here and press Connect: Tern asks there whether to use this device instead.".into())),
+                Err(e) if e == crate::core::github::RESTART => reply(Err("This codespace runs but does not know this device yet: it must start again to let it in, which stops what runs there. Ask the user to press Connect on it in Connect to a Mac or server… → Work in a GitHub codespace… (Tern asks them first).".into())),
                 Err(e) => reply(Err(e)),
             }
         }).detach();
@@ -846,15 +1021,17 @@ impl Workspace {
     /// Allow / Deny, on top of everything, answerable by touch.
     pub fn cs_claude_card(&self, t: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
         let (_, a, _) = self.cs_claude_ask.clone()?;
+        let del = a["op"] == "codespace_delete";
+        let cs = a["codespace"].as_str().unwrap_or("").to_string();
         let repo = a["repo"].as_str().unwrap_or("").to_string();
         let branch = a["branch"].as_str().unwrap_or("").to_string();
         let on = if branch.is_empty() { "its default branch".to_string() } else { format!("the branch {branch}") };
         Some(div().absolute().occlude().top(px(56.)).left_0().right_0().flex().justify_center().px(px(12.))
             .child(div().w_full().max_w(px(460.)).p(px(16.)).rounded(px(14.)).bg(t.modal).border_1().border_color(t.amber).shadow_lg().flex().flex_col().gap(px(8.))
-                .child(div().font_weight(FontWeight::SEMIBOLD).child(format!("Claude wants to make a codespace for {repo}")))
-                .child(div().text_size(px(13.)).text_color(t.mu).child(format!("GitHub bills it for every hour it runs, plus its storage. If {repo} is not set up for Tern yet, Tern also adds {} to it (a commit on {on}).", crate::core::github::DEVCONTAINER)))
+                .child(div().font_weight(FontWeight::SEMIBOLD).child(if del { format!("Claude wants to delete the codespace {cs}") } else { format!("Claude wants to make a codespace for {repo}") }))
+                .child(div().text_size(px(13.)).text_color(t.mu).child(if del { "Its files and anything not pushed to GitHub are gone for good, Claude's sessions there too.".to_string() } else { format!("GitHub bills it for every hour it runs, plus its storage. If {repo} is not set up for Tern yet, Tern also adds {} to it (a commit on {on}).", crate::core::github::DEVCONTAINER) }))
                 .child(div().flex().justify_end().gap(px(8.))
-                    .child(div().id("cs-claude-deny").relative().child(probe("cs-claude-deny")).child(ghost(t).child("Deny")).on_click(cx.listener(|w, _, _, cx| { if let Some((n, _, _)) = w.cs_claude_ask.take() { crate::core::db::mcp::web_reply(n, Err("The user said no: no codespace was made, nothing was committed".into())); } cx.notify(); })))
+                    .child(div().id("cs-claude-deny").relative().child(probe("cs-claude-deny")).child(ghost(t).child("Deny")).on_click(cx.listener(|w, _, _, cx| { if let Some((n, a, _)) = w.cs_claude_ask.take() { crate::core::db::mcp::web_reply(n, Err(if a["op"] == "codespace_delete" { "The user said no: the codespace stays".into() } else { "The user said no: no codespace was made, nothing was committed".into() })); } cx.notify(); })))
                     .child(div().id("cs-claude-allow").relative().child(probe("cs-claude-allow")).child(primary(t).child("Allow")).on_click(cx.listener(|w, _, _, cx| { if let Some((n, a, _)) = w.cs_claude_ask.take() { if crate::core::db::mcp::web_waiting(n) { w.cs_tool_run(n, a, cx); } else { w.flash("Claude no longer waits for this: nothing was made", cx); } } cx.notify(); })))))
             .into_any_element())
     }

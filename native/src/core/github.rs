@@ -297,80 +297,150 @@ pub fn codespace_key(seed: &[u8], codespace: &str) -> iroh::SecretKey {
     let mut h = sha2::Sha256::new(); h.update(b"tern-codespace\0"); h.update(seed); h.update(b"\0"); h.update(codespace.as_bytes());
     iroh::SecretKey::from_bytes(&h.finalize().into())
 }
-/// What a device answers when another device set the repository's codespaces up (its seed is there, not here).
-pub const OTHER_DEVICE: &str = "other-device";
-/// The repository's seed (made on this device, kept in its keychain, given to its codespaces as a secret) and this
-/// device's ID (a secret too): its codespaces then let this device in with no pairing code. Another device's seed is
-/// never replaced (its saved codespaces would lead nowhere) unless `take_over` (the person chose "Use this device"):
-/// this device knows when it last wrote the seed, so a seed another device wrote since is seen, also by the first
-/// device after a take-over. (the seed, whether a codespace that runs must start again to know this device)
-pub fn give_identity(repo: &str, device_id: &str, take_over: bool) -> Result<(Vec<u8>, bool), String> {
-    use sha2::Digest;
-    let rid = repo_id(repo)?;
-    let kname = format!("tern-codespace-seed-{rid}");
-    let sname = format!("TERN_SEED_{rid}");
-    // when this device last wrote that seed: "<the seed's hash>:<GitHub's updated_at>"
-    let aname = format!("tern-codespace-seed-at-{rid}");
-    let tag = |seed: &[u8]| hex::encode(&sha2::Sha256::digest(seed)[..8]);
-    let mine = crate::core::db::keychain::get(&kname).and_then(|h| hex::decode(h).ok()).filter(|b| b.len() == 32);
-    let written = secret_written(&sname)?;
-    if !take_over {
-        if let Some(at) = &written {
-            let known = mine.as_ref().and_then(|m| crate::core::db::keychain::get(&aname).and_then(|v| v.strip_prefix(&format!("{}:", tag(m))).map(str::to_string)));
-            if known.as_deref() != Some(at.as_str()) { return Err(OTHER_DEVICE.into()) }
-        }
-    }
-    let seed = match mine.filter(|_| !take_over || written.is_none()) {
-        Some(b) => b,
-        None => { let b: [u8; 32] = rand::random(); crate::core::db::keychain::set(&kname, &hex::encode(b))?; b.to_vec() }
-    };
-    set_secret(&sname, &hex::encode(&seed), rid)?;
-    if let Some(at) = secret_written(&sname)? { crate::core::db::keychain::set(&aname, &format!("{}:{at}", tag(&seed)))?; }
-    let trust_new = set_secret(&format!("TERN_TRUST_{}", &device_id[..device_id.len().min(16)].to_uppercase()), device_id, rid)?;
-    Ok((seed, take_over || trust_new))
+/// What `open` answers when a running codespace must start again to let this device in (it reads its secrets only
+/// when it starts): the window asks the person first, since what runs there stops.
+pub const RESTART: &str = "restart";
+
+// ---------------------------------------------------------------- each codespace's ID, for every device of the person
+// (0.7.4) A codespace's Tern Server key comes from the repository's seed once, at its first start, and stays (kept in
+// /workspaces). Its public ID is kept on GitHub where every device signed in to the same account can read it: in the
+// NAME of a Codespaces secret of the account (names can be listed with Tern's sign-in; values never can). Only the
+// account itself can write those (a repository's collaborators cannot), and they are given to no repository, so no
+// codespace reads them. A second device then needs no seed: it reads the ID and adds only its own TERN_TRUST secret.
+fn id_prefix(codespace: &str) -> String { use sha2::Digest; format!("TERN_ID_{}_", hex::encode_upper(&sha2::Sha256::digest(codespace.as_bytes())[..4])) }
+/// The secret whose name keeps this codespace's ID.
+pub fn id_secret(codespace: &str, id: &str) -> String { format!("{}{}", id_prefix(codespace), id.to_uppercase()) }
+/// The account's Codespaces secrets whose name starts with `prefix`: (name, when it was written).
+fn secrets_named(prefix: &str) -> Result<Vec<(String, String)>, String> {
+    // a user has at most 100 Codespaces secrets (GitHub's limit): one page
+    let v = match api("GET", "/user/codespaces/secrets?per_page=100", None) { Ok(v) => v, Err(e) if e.contains("Not Found") => Value::Null, Err(e) => return Err(e) };
+    Ok(v["secrets"].as_array().into_iter().flatten()
+        .filter_map(|s| Some((s["name"].as_str()?.to_string(), s["updated_at"].as_str().unwrap_or("").to_string()))).filter(|(n, _)| n.starts_with(prefix)).collect())
 }
+fn secret_name_ok(n: &str) -> bool { !n.is_empty() && n.starts_with("TERN_") && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') }
+fn delete_secret(name: &str) -> Result<(), String> {
+    if !secret_name_ok(name) { return Err("Not one of Tern's secrets".into()) }
+    match api("DELETE", &format!("/user/codespaces/secrets/{name}"), None) { Ok(_) => Ok(()), Err(e) if e.contains("Not Found") => Ok(()), Err(e) => Err(e) }
+}
+/// The ID a device published for this codespace (the newest, when there are two), None when none did.
+pub fn published_id(codespace: &str) -> Result<Option<String>, String> {
+    let p = id_prefix(codespace);
+    let mut v: Vec<(String, String)> = secrets_named(&p)?.into_iter().filter_map(|(n, at)| { let id = n[p.len()..].to_lowercase(); (id.len() == 64 && id.chars().all(|c| c.is_ascii_hexdigit())).then_some((at, id)) }).collect();
+    v.sort();
+    Ok(v.pop().map(|(_, id)| id))
+}
+/// Keep the codespace's ID for the person's other devices (an older one of it goes).
+pub fn publish_id(codespace: &str, id: &str) -> Result<(), String> {
+    let (p, name) = (id_prefix(codespace), id_secret(codespace, id));
+    let have = secrets_named(&p)?;
+    if !have.iter().any(|(n, _)| n == &name) {
+        let pk = api("GET", "/user/codespaces/secrets/public-key", None)?;
+        // given to no repository: only its name matters, and no codespace reads it
+        api("PUT", &format!("/user/codespaces/secrets/{name}"), Some(json!({ "encrypted_value": seal(pk["key"].as_str().unwrap_or(""), codespace.as_bytes())?, "key_id": pk["key_id"] })))?;
+    }
+    for (n, _) in have.iter().filter(|(n, _)| n != &name) { let _ = delete_secret(n); }
+    Ok(())
+}
+/// The codespace's ID taken away (it was deleted).
+pub fn unpublish(codespace: &str) -> Result<(), String> { for (n, _) in secrets_named(&id_prefix(codespace))? { delete_secret(&n)?; } Ok(()) }
+/// IDs of codespaces that are gone (deleted on github.com) taken away; `names`: all the account's codespaces.
+pub fn prune_ids(names: &[String]) -> Result<usize, String> {
+    let keep: Vec<String> = names.iter().map(|n| id_prefix(n)).collect();
+    let gone: Vec<String> = secrets_named("TERN_ID_")?.into_iter().map(|(n, _)| n).filter(|n| !keep.iter().any(|k| n.starts_with(k.as_str()))).collect();
+    for n in &gone { delete_secret(n)?; }
+    Ok(gone.len())
+}
+/// Delete a codespace (its files and anything not pushed are gone; the person asked first), and its ID.
+pub fn delete_codespace(name: &str) -> Result<(), String> { delete(name)?; let _ = unpublish(name); Ok(()) }
+
+// ---------------------------------------------------------------- the devices let into the person's codespaces
+/// The Codespaces secret that lets a device in (its value is the device's ID).
+pub fn trust_secret(device_id: &str) -> String { format!("TERN_TRUST_{}", device_id[..device_id.len().min(16)].to_uppercase()) }
+/// Let this device into the repository's codespaces: whether the repository is new to it (a codespace that runs then
+/// starts again to know it).
+fn trust_device(rid: u64, device_id: &str) -> Result<bool, String> { set_secret(&trust_secret(device_id), device_id, rid) }
+/// The devices let into the account's codespaces: (the secret's name, when it was written).
+pub fn devices() -> Result<Vec<(String, String)>, String> { secrets_named("TERN_TRUST_") }
+/// Forget a device: its secret goes, and each codespace no longer lets it in from its next start (Tern Server drops
+/// the devices GitHub no longer names).
+pub fn forget_device(secret: &str) -> Result<(), String> { if !secret.starts_with("TERN_TRUST_") { return Err("Not a device of Tern".into()) } delete_secret(secret) }
+
+// ---------------------------------------------------------------- the repository's seed
+enum Seed { Mine(Vec<u8>), Other, Missing(Option<Vec<u8>>) }
+/// The repository's seed as this device knows it: the one on GitHub is the one this device wrote last (Mine), another
+/// device wrote one since (Other), or there is none on GitHub (this device's own, if it has one).
+fn seed_state(rid: u64) -> Result<Seed, String> {
+    use sha2::Digest;
+    let mine = crate::core::db::keychain::get(&format!("tern-codespace-seed-{rid}")).and_then(|h| hex::decode(h).ok()).filter(|b| b.len() == 32);
+    let Some(at) = secret_written(&format!("TERN_SEED_{rid}"))? else { return Ok(Seed::Missing(mine)) };
+    let Some(m) = mine else { return Ok(Seed::Other) };
+    let known = crate::core::db::keychain::get(&format!("tern-codespace-seed-at-{rid}"));
+    Ok(if known.as_deref() == Some(format!("{}:{at}", hex::encode(&sha2::Sha256::digest(&m)[..8])).as_str()) { Seed::Mine(m) } else { Seed::Other })
+}
+/// The seed for the repository's codespaces made from now on, written to GitHub: this device's own (a new one when it
+/// has none). Those made before keep their key: Tern Server keeps the one it got at its first start.
+fn new_seed(rid: u64) -> Result<Vec<u8>, String> {
+    use sha2::Digest;
+    let b: [u8; 32] = match crate::core::db::keychain::get(&format!("tern-codespace-seed-{rid}")).and_then(|h| hex::decode(h).ok()).and_then(|b| b.try_into().ok()) { Some(b) => b, None => rand::random() };
+    crate::core::db::keychain::set(&format!("tern-codespace-seed-{rid}"), &hex::encode(b))?;
+    set_secret(&format!("TERN_SEED_{rid}"), &hex::encode(b), rid)?;
+    if let Some(at) = secret_written(&format!("TERN_SEED_{rid}"))? { crate::core::db::keychain::set(&format!("tern-codespace-seed-at-{rid}"), &format!("{}:{at}", hex::encode(&sha2::Sha256::digest(b)[..8])))?; }
+    Ok(b.to_vec())
+}
+/// A codespace made by Tern 0.7.3 on another device, whose ID only that device can work out.
+fn no_id(n: &str) -> String { format!("{n} was made by an older Tern on another device, which alone can work out how to reach it. Connect to it once from that device with Tern 0.7.4 or later (then every device can), or make a new codespace here.") }
 
 /// Repositories with a codespace being made from this device: one at a time (a second tap, Claude asking again, or
 /// another window never makes a second, billed one).
 static CREATING: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 struct Creating(String);
 impl Drop for Creating { fn drop(&mut self) { CREATING.lock().unwrap().retain(|r| r != &self.0) } }
-/// Open a codespace for Tern (the branch set up already): its identity and this device given to it, an existing
-/// codespace made from Tern's configuration started, else a new one made; back when GitHub says it runs. (the Tern
-/// Server's ID there, the codespace). The device then connects to that ID: no pairing code.
-pub fn open(repo: &str, existing: Option<&str>, branch: &str, machine: &str, idle_min: u32, device_id: &str, take_over: bool, say: impl Fn(String)) -> Result<(String, Codespace), String> {
-    say(format!("Giving {repo}'s codespaces this device's key…"));
-    let (seed, fresh) = give_identity(repo, device_id, take_over)?;
-    let cs = match existing {
+/// Open a codespace for Tern (the branch set up already): this device let in, an existing codespace made from Tern's
+/// configuration started, else a new one made; back when GitHub says it runs. (the Tern Server's ID there, the
+/// codespace). The device then connects to that ID: no pairing code. Any device of the person does the same: the ID
+/// is read from GitHub. A running codespace that does not know this device yet starts again for it only with
+/// `restart` (else `RESTART`: the window asks first); `restart` also starts again one that knows it.
+pub fn open(repo: &str, existing: Option<&str>, branch: &str, machine: &str, idle_min: u32, device_id: &str, restart: bool, say: impl Fn(String)) -> Result<(String, Codespace), String> {
+    say(format!("Letting this device into {repo}'s codespaces…"));
+    let rid = repo_id(repo)?;
+    let seed = seed_state(rid)?;
+    match existing {
         Some(n) => {
             let c = get(n)?;
             if c.config != DEVCONTAINER { return Err("This codespace was made without Tern's setup: make a new one".into()) }
-            // a running codespace reads its secrets only when it starts: the person chose this device for it, so it starts
-            // again; a device new to it (another Tern window) is told how (what runs there would stop)
-            if c.state == "Available" && fresh {
-                if !take_over { return Err(format!("{n} runs and does not know this device yet: it lets it in when it starts again. Stop it (Stop in the list; what runs there stops), then Connect.")) }
-                say(format!("Starting {n} again so it takes this device's key…"));
+            let id = match published_id(n)? {
+                Some(id) => id,
+                None => match &seed { Seed::Mine(s) | Seed::Missing(Some(s)) => { let id = codespace_key(s, n).public().to_string(); publish_id(n, &id)?; id } _ => return Err(no_id(n)) },
+            };
+            let fresh = trust_device(rid, device_id)?;
+            // a running codespace reads its secrets only when it starts
+            if c.state == "Available" && (fresh || restart) {
+                if !restart { return Err(RESTART.into()) }
+                say(format!("Starting {n} again so it lets this device in…"));
                 stop(n)?;
                 let mut down = false;
                 for _ in 0..60 { if get(n).is_ok_and(|c| c.state == "Shutdown") { down = true; break } std::thread::sleep(std::time::Duration::from_secs(if cfg!(test) { 0 } else { 3 })); }
                 if !down { return Err(format!("{n} did not stop in 3 minutes: Connect again in a moment")) }
                 start(n)?;
             } else if c.state != "Available" { say(format!("Starting {n} (a minute)…")); start(n)?; }
-            c
+            wait_running(c, id, say)
         }
         None => {
             let _guard = { let mut g = CREATING.lock().unwrap(); if g.contains(&repo.to_string()) { return Err(format!("A codespace for {repo} is being made already: it shows in the list when it is ready")) } g.push(repo.to_string()); Creating(repo.to_string()) };
+            // another device's seed is not known here: a new one for the codespaces made from now on (the others keep theirs)
+            let seed = match seed { Seed::Mine(s) => s, _ => new_seed(rid)? };
+            trust_device(rid, device_id)?;
             say(format!("Creating a codespace for {repo} (a few minutes the first time)…"));
             let c = create(repo, branch, machine, idle_min)?;
-            return wait_running(c, &seed, say)
+            let id = codespace_key(&seed, &c.name).public().to_string();
+            if let Err(e) = publish_id(&c.name, &id) { say(format!("(Your other devices cannot find it yet: {e})")); }
+            wait_running(c, id, say)
         }
-    };
-    wait_running(cs, &seed, say)
+    }
 }
 /// Until GitHub says the codespace runs (12 minutes at most). A look that fails (a train, a phone's network) is
 /// tried again; ten in a row end it.
-fn wait_running(cs: Codespace, seed: &[u8], say: impl Fn(String)) -> Result<(String, Codespace), String> {
-    let id = codespace_key(seed, &cs.name).public().to_string();
+fn wait_running(cs: Codespace, id: String, say: impl Fn(String)) -> Result<(String, Codespace), String> {
     let (mut last, mut failed) = (String::new(), 0);
     for _ in 0..240 {
         match get(&cs.name) {
@@ -436,8 +506,29 @@ mod tests {
                 if c != last { say(format!("{c} · terminal output parts this minute: {n}")); last = c; }
             }
         }
-        if std::env::var("KEEP").is_err() { say(format!("delete → {:?}", delete(&cs.name))); }
+        // 0.7.4: the ID is on GitHub for the person's other devices; a second device new to the running codespace is
+        // asked before it starts again; the devices are listed and one is forgotten; Delete takes the ID too
+        let mut v074 = vec![];
+        if std::env::var("V074").is_ok() {
+            let pid = published_id(&cs.name); say(format!("published ID → {:?} (same: {})", pid.as_ref().map(|x| x.as_ref().map(|i| i[..12].to_string())), pid.as_ref().is_ok_and(|x| x.as_deref() == Some(sid.as_str()))));
+            v074.push(pid.as_ref().is_ok_and(|x| x.as_deref() == Some(sid.as_str())));
+            let idsec = id_secret(&cs.name, &sid);
+            let repos = api("GET", &format!("/user/codespaces/secrets/{idsec}/repositories"), None); say(format!("ID secret's repositories → {repos:?}"));
+            v074.push(repos.as_ref().is_ok_and(|v| v["total_count"] == 0));
+            let dev2 = "0123456789abcdef".repeat(4);
+            let second = open(&repo, Some(&cs.name), "", "", 30, &dev2, false, |l| say(l)); say(format!("second device on the running codespace → {:?}", second.as_ref().map(|x| &x.0[..12])));
+            v074.push(second.as_ref().err().map(String::as_str) == Some(RESTART));
+            let devs = devices(); say(format!("devices → {devs:?}"));
+            v074.push(devs.as_ref().is_ok_and(|d| d.iter().any(|x| x.0 == trust_secret(&dev2)) && d.iter().any(|x| x.0 == trust_secret(&me))));
+            say(format!("forget the second → {:?}", forget_device(&trust_secret(&dev2))));
+            v074.push(devices().is_ok_and(|d| !d.iter().any(|x| x.0 == trust_secret(&dev2))));
+        }
+        if std::env::var("KEEP").is_err() {
+            say(format!("delete → {:?}", delete_codespace(&cs.name)));
+            if std::env::var("V074").is_ok() { let p = published_id(&cs.name); say(format!("ID after delete → {p:?}")); v074.push(p == Ok(None)); }
+        }
         assert!(online.is_some(), "connected to the codespace's Tern Server by the ID Tern made");
+        assert!(v074.iter().all(|x| *x), "0.7.4 checks: {v074:?}");
     }
     #[test]
     fn a_secret_is_sealed_as_github_opens_it() {
@@ -558,32 +649,8 @@ mod review_073 {
         assert_ne!(a.0, b.0, "two codespaces that can run at the same time answer to one ID");
     }
 
-    /// REVIEW 0.7.3 (B3): a second device (a tablet beside the Mac; or the same Mac after its keychain item is gone).
-    /// It has no key for the repository, makes a new one and writes it over the secret. The codespace that runs keeps
-    /// the old key until it starts again, so the ID the second device now connects to does not exist; after the next
-    /// start the server has the new key and the first device's saved ID leads nowhere. Each device then undoes the
-    /// other's.
-    #[test]
-    fn review_073_a_second_device_does_not_replace_the_codespaces_identity() {
-        let _g = crate::core::codespaces::GH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let d = fake("second", r#"
-  "PUT https://api.github.com/user/codespaces/secrets/TERN_SEED_7303") touch "$B/seeded"; r empty 201 ;;
-  "GET https://api.github.com/user/codespaces/secrets/TERN_SEED_7303") if [ -f "$B/seeded" ]; then r empty 200; else r nf 404; fi ;;
-  "GET https://api.github.com/repos/octo/shop") r repo 200 ;;"#, &[("repo", json!({"id": 7303}))]);
-        let first = give_identity("octo/shop", DEV1, false);
-        // the other device: signed in to the same GitHub account, its own keychain (nothing for this repository)
-        crate::core::db::keychain::remove("tern-codespace-seed-7303");
-        let second = give_identity("octo/shop", DEV2, false);
-        // the person chose "Use this device": then it is replaced
-        let taken = give_identity("octo/shop", DEV2, true);
-        let calls = off(&d);
-        crate::core::db::keychain::remove("tern-codespace-seed-7303");
-        let n = calls.matches("PUT https://api.github.com/user/codespaces/secrets/TERN_SEED_7303").count();
-        println!("OBS first {:?} · second {second:?} · the seed was written to GitHub {n} times", first.is_ok());
-        assert!(first.is_ok());
-        assert_eq!(second, Err(OTHER_DEVICE.to_string()), "never another key over the first device's without asking");
-        assert!(taken.is_ok() && n == 2, "written again only when the person chose this device: {n}");
-    }
+    // REVIEW 0.7.3 (B3): a second device replaced the codespaces' identity. Closed whole in 0.7.4: see
+    // v074::a_second_device_finds_the_id_and_keeps_the_first_devices_working.
 
     /// REVIEW 0.7.3 (B4): one request that does not get through while Tern waits for the codespace (up to 12 minutes
     /// of polling, on a train, on a phone's network) ends the whole thing with "Could not reach GitHub". The codespace
@@ -749,7 +816,7 @@ mod review_073 {
   "GET https://api.github.com/repos/octo/shop") r repo 200 ;;
   "GET https://api.github.com/user") r bad 401 ;;"#, &[("list", json!({"codespaces": [cs("shop-a", "Available"), {"name": "bad name; rm -rf /"}]})), ("repo", json!({"id": 7399})), ("bad", json!({"message": "Bad credentials"}))]);
         let l = list().unwrap();
-        let id = give_identity("octo/shop", DEV1, false);
+        let id = trust_device(7399, DEV1);
         for bad in ["octo", "../x/y", "-R/x", "a/b/c", "a/b?x=1", "a/b#c", "a/b c", "a/..", "a/b\n"] { assert!(repo_id(bad).is_err() && is_set_up(bad, "").is_err() && machines(bad).is_err() && create(bad, "", "", 30).is_err(), "{bad}"); }
         for bad in ["", "x; rm -rf /", "a/b", "../x", "a?b", "a b"] { assert!(get(bad).is_err() && start(bad).is_err() && stop(bad).is_err() && delete(bad).is_err(), "{bad}"); }
         crate::core::db::keychain::set(TOKEN_KEY, "gho_kept").unwrap();
@@ -801,69 +868,8 @@ mod recheck_073 {
     }
     fn cs(name: &str, state: &str) -> Value { json!({"name": name, "display_name": name, "repository": {"full_name": "octo/shop"}, "git_status": {"ref": "main"}, "state": state, "machine": {"display_name": "2 cores"}, "idle_timeout_minutes": 30, "devcontainer_path": DEVCONTAINER}) }
 
-    /// RE-CHECK 0.7.3 (N1; B3 is only half closed): the dialog (and the manual) say of "Use this device": "the other
-    /// device asks the same when it connects next". It does not. The first device still has its own seed in its
-    /// keychain, and `give_identity` looks at GitHub only when the keychain has none: on its next Connect it writes
-    /// its old seed back over the second device's, without a word. That is B3's own failure again, one step later:
-    /// the codespaces that run keep the second device's key until they start again (the first device connects to an
-    /// ID nobody has: "Still trying…"), and after their next start the second device's saved IDs lead nowhere.
-    /// GitHub says when a secret was last written (`updated_at`): the stand-in gives a new one at every write, so a
-    /// device can see that the seed on GitHub is no longer the one it wrote.
-    #[test]
-    fn recheck_073_the_first_device_is_asked_too_after_another_took_over() {
-        let _g = crate::core::codespaces::GH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let d = fake("back", r#"
-  "PUT https://api.github.com/user/codespaces/secrets/TERN_SEED_7401") n=$(cat "$B/n" 2>/dev/null || echo 0); echo $((n+1)) > "$B/n"; r empty 201 ;;
-  "GET https://api.github.com/user/codespaces/secrets/TERN_SEED_7401") if [ -f "$B/n" ]; then printf '{"name":"TERN_SEED_7401","visibility":"selected","updated_at":"2026-12-13T10:00:0%sZ"}\n200' "$(cat "$B/n")"; else r nf 404; fi ;;
-  "GET https://api.github.com/repos/octo/shop") r repo 200 ;;"#, &[("repo", json!({"id": 7401}))]);
-        keychain::remove("tern-codespace-seed-7401");
-        // the first device sets the repository's codespaces up
-        let first = give_identity("octo/shop", DEV1, false);
-        let seed1 = keychain::get("tern-codespace-seed-7401");
-        // the second device (its own keychain): it is asked, and the person chooses "Use this device"
-        keychain::remove("tern-codespace-seed-7401");
-        let asked = give_identity("octo/shop", DEV2, false);
-        let second = give_identity("octo/shop", DEV2, true);
-        let seed2 = keychain::get("tern-codespace-seed-7401");
-        // back on the first device (its keychain has its own seed, as it always had): Connect
-        keychain::set("tern-codespace-seed-7401", seed1.as_deref().unwrap_or("")).unwrap();
-        let back = give_identity("octo/shop", DEV1, false);
-        let calls = off(&d);
-        keychain::remove("tern-codespace-seed-7401");
-        let n = calls.matches("PUT https://api.github.com/user/codespaces/secrets/TERN_SEED_7401").count();
-        println!("OBS first {:?} · second asked {:?}, took over {:?} · the first device again: {:?} · the seed was written to GitHub {n} times", first.is_ok(), asked.as_ref().err(), second.is_ok(), back.as_ref().map(|_| "written, not asked"));
-        assert!(first.is_ok() && asked == Err(OTHER_DEVICE.to_string()) && second.is_ok() && seed1.is_some() && seed1 != seed2, "the set-up of the test");
-        assert!(back == Err(OTHER_DEVICE.to_string()) && n == 2, "the first device wrote its old seed over the second device's and was not asked (the seed written {n} times): each device undoes the other's again");
-    }
-
-    /// RE-CHECK 0.7.3 (N2): "Use this device" on a codespace that runs. Its Tern Server got its key from the first
-    /// device's seed when it started, and reads its secrets only at a start. `open` sees "Available", does not start
-    /// it again, and answers with the ID made from the new seed: the window says "The codespace runs… Connecting…",
-    /// remembers that ID in the globe's menu, and tries for ever an ID no server has (until GitHub stops the codespace,
-    /// up to 4 hours later, and it is started again). The same for a device whose TERN_TRUST secret is new to a
-    /// running codespace (a second Tern window has its own ID): it is refused until the codespace starts again.
-    /// The dialog's own text says "a running one picks it up when it starts again", and then goes on as if it had.
-    #[test]
-    fn recheck_073_taking_over_a_running_codespace_starts_it_again_or_says_so() {
-        let _g = crate::core::codespaces::GH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let d = fake("running", r#"
-  "GET https://api.github.com/user/codespaces/secrets/TERN_SEED_7402") r seed 200 ;;
-  "GET https://api.github.com/user/codespaces/shop-a") r up 200 ;;
-  "POST https://api.github.com/user/codespaces/shop-a/stop") r empty 200 ;;
-  "POST https://api.github.com/user/codespaces/shop-a/start") r empty 200 ;;
-  "GET https://api.github.com/repos/octo/shop") r repo 200 ;;"#, &[("up", cs("shop-a", "Available")), ("repo", json!({"id": 7402})), ("seed", json!({"name": "TERN_SEED_7402", "updated_at": "2026-12-13T10:00:00Z"}))]);
-        // this device has no seed for the repository: another device set its codespaces up, and shop-a runs
-        keychain::remove("tern-codespace-seed-7402");
-        let asked = open("octo/shop", Some("shop-a"), "", "", 30, DEV2, false, |_| {});
-        let said = std::sync::Mutex::new(Vec::<String>::new());
-        let taken = open("octo/shop", Some("shop-a"), "", "", 30, DEV2, true, |l| said.lock().unwrap().push(l));
-        let calls = off(&d);
-        keychain::remove("tern-codespace-seed-7402");
-        let restarted = calls.contains("POST https://api.github.com/user/codespaces/shop-a/stop") || calls.contains("POST https://api.github.com/user/codespaces/shop-a/start");
-        println!("OBS asked first: {:?} · after \"Use this device\": {:?} · started again through GitHub: {restarted} · said: {:?}", asked.as_ref().err(), taken.as_ref().map(|x| format!("Ok, ID {}…, {}", &x.0[..12], x.1.state)), said.lock().unwrap());
-        assert_eq!(asked.err(), Some(OTHER_DEVICE.to_string()), "the set-up of the test");
-        assert!(restarted || taken.is_err(), "shop-a runs with the key from the other device's seed until it starts again; Tern neither started it again nor said so, and answered with an ID no server has: {:?}", taken.map(|x| x.0));
-    }
+    // RE-CHECK 0.7.3 (N1, N2): "Use this device" is gone in 0.7.4 (a second device reads the ID; no seed is taken
+    // over). See v074 for both: the first device keeps working, and a running codespace starts again or says so.
 
     /// RE-CHECK 0.7.3 (check, B1): the paths of a repository's own dev container, read from `.devcontainer/tern/`.
     /// Absolute paths, ${localWorkspaceFolder}, URLs and registry features stay; relative ones (also "." and "..",
@@ -895,5 +901,176 @@ mod recheck_073 {
         // whose paths were relative, still names .devcontainer/tern/Dockerfile after it is "brought up to date"
         let old = tern_config(Some(r#"{"name": "Tern", "build": {"dockerfile": "Dockerfile"}, "customizations": {"tern": {"version": 3}}}"#));
         println!("OBS Tern's own version 3 file with the repository's unmoved path, brought up to date: {} (version {})", old["build"], old["customizations"]["tern"]["version"]);
+    }
+}
+
+// ---------------------------------------------------------------- 0.7.4: every device of the person, Delete, Forget
+#[cfg(test)]
+mod v074 {
+    use super::*;
+    use crate::core::db::keychain;
+    const DEV1: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const DEV2: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const DEV3: &str = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+    /// A stand-in for GitHub that keeps the account's Codespaces secrets as GitHub does (names listed, values never
+    /// read back, the repositories each is given to, when it was written) and the codespaces' states (st-<name>).
+    fn fake(name: &str, rid: u64) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("tern-v074-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d); std::fs::create_dir_all(d.join("sec")).unwrap();
+        use base64::Engine;
+        std::fs::write(d.join("pk"), json!({"key": base64::engine::general_purpose::STANDARD.encode([7u8; 32]), "key_id": "k1"}).to_string()).unwrap();
+        std::fs::write(d.join("repo"), json!({"id": rid}).to_string()).unwrap();
+        for n in ["shop-a", "shop-b"] { for st in ["Available", "Shutdown"] { std::fs::write(d.join(format!("{n}-{st}")), json!({"name": n, "display_name": n, "repository": {"full_name": "octo/shop"}, "git_status": {"ref": "main"}, "state": st, "machine": {"display_name": "2 cores"}, "idle_timeout_minutes": 30, "devcontainer_path": DEVCONTAINER, "last_used_at": "2026-12-13T10:00:00Z"}).to_string()).unwrap(); } }
+        let f = d.join("curl");
+        std::fs::write(&f, format!(r#"#!/bin/sh
+B="{dir}"
+IN=$(cat)
+D=$(printf '%s\n' "$IN" | sed -n 's/^data-raw = "\(.*\)"$/\1/p' | sed 's/\\"/"/g')
+M=GET; prev=""; U=""
+for a in "$@"; do [ "$prev" = "-X" ] && M="$a"; prev="$a"; U="$a"; done
+echo "$M $U $D" >> "$B/calls"
+r() {{ cat "$B/$1"; printf '\n%s' "$2"; }}
+N=${{U#https://api.github.com/user/codespaces/secrets/}}
+case "$M $U" in
+  "GET https://api.github.com/user/codespaces/secrets/public-key") r pk 200 ;;
+  "GET https://api.github.com/user/codespaces/secrets?per_page=100")
+    printf '{{"secrets":['; first=1
+    for f in "$B"/sec/*; do case "$f" in *.repos) continue ;; esac; [ -f "$f" ] || continue; [ $first = 1 ] || printf ','; first=0; printf '{{"name":"%s","updated_at":"%s"}}' "$(basename "$f")" "$(cat "$f")"; done
+    printf ']}}\n200' ;;
+  "GET https://api.github.com/user/codespaces/secrets/"*/repositories*) n=${{N%%/*}}; if [ -f "$B/sec/$n.repos" ]; then printf '{{"repositories":[%s]}}\n200' "$(sed 's/\([0-9][0-9]*\)/{{"id":\1}}/g' "$B/sec/$n.repos")"; else printf '{{"message":"Not Found"}}\n404'; fi ;;
+  "GET https://api.github.com/user/codespaces/secrets/"*) if [ -f "$B/sec/$N" ]; then printf '{{"name":"%s","updated_at":"%s"}}\n200' "$N" "$(cat "$B/sec/$N")"; else printf '{{"message":"Not Found"}}\n404'; fi ;;
+  "PUT https://api.github.com/user/codespaces/secrets/"*) c=$(cat "$B/clock" 2>/dev/null || echo 0); c=$((c+1)); echo $c > "$B/clock"; echo "2026-12-13T10:00:$(printf %02d $c)Z" > "$B/sec/$N"; printf '%s' "$D" | sed -n 's/.*"selected_repository_ids":\[\([0-9,]*\)\].*/\1/p' > "$B/sec/$N.repos"; printf '\n201' ;;
+  "DELETE https://api.github.com/user/codespaces/secrets/"*) rm -f "$B/sec/$N" "$B/sec/$N.repos"; printf '\n204' ;;
+  "GET https://api.github.com/repos/octo/shop") r repo 200 ;;
+  "POST https://api.github.com/repos/octo/shop/codespaces") if [ -f "$B/made-a" ]; then n=shop-b; else n=shop-a; touch "$B/made-a"; fi; echo Available > "$B/st-$n"; r "$n-Available" 201 ;;
+  "GET https://api.github.com/user/codespaces/shop-"*) n=${{U##*/}}; r "$n-$(cat "$B/st-$n" 2>/dev/null || echo Available)" 200 ;;
+  "POST https://api.github.com/user/codespaces/shop-"*/start) n=${{U%/start}}; n=${{n##*/}}; echo Available > "$B/st-$n"; printf '{{}}\n200' ;;
+  "POST https://api.github.com/user/codespaces/shop-"*/stop) n=${{U%/stop}}; n=${{n##*/}}; echo Shutdown > "$B/st-$n"; printf '{{}}\n200' ;;
+  "DELETE https://api.github.com/user/codespaces/shop-"*) n=${{U##*/}}; rm -f "$B/st-$n"; printf '\n202' ;;
+  *) printf '{{"message":"Not Found"}}\n404' ;;
+esac
+"#, dir = d.to_string_lossy())).unwrap();
+        { use std::os::unix::fs::PermissionsExt; std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o755)).unwrap(); }
+        *TEST_CURL.lock().unwrap() = Some(f.to_string_lossy().to_string());
+        *TEST_TOKEN.lock().unwrap() = Some("gho_v074".into());
+        d
+    }
+    fn off(d: &std::path::Path) -> String {
+        *TEST_CURL.lock().unwrap() = None; *TEST_TOKEN.lock().unwrap() = None;
+        let calls = std::fs::read_to_string(d.join("calls")).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(d);
+        calls
+    }
+    fn forget_seed(rid: u64) { keychain::remove(&format!("tern-codespace-seed-{rid}")); keychain::remove(&format!("tern-codespace-seed-at-{rid}")); }
+
+    /// B3 whole: a second device of the person (a tablet beside the Mac) opens a codespace the first one made: it reads
+    /// the codespace's ID on GitHub and never writes over the repository's seed. A codespace the second device makes
+    /// gets a new seed, which changes nothing for the first device: it finds every ID on GitHub too.
+    #[test]
+    fn a_second_device_finds_the_id_and_keeps_the_first_devices_working() {
+        let _g = crate::core::codespaces::GH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let d = fake("second", 7501);
+        forget_seed(7501);
+        let a = open("octo/shop", None, "", "", 30, DEV1, false, |_| {}).unwrap();
+        let (seed1, at1) = (keychain::get("tern-codespace-seed-7501"), keychain::get("tern-codespace-seed-at-7501"));
+        assert!(a.0.len() == 64 && a.0.chars().all(|c| c.is_ascii_hexdigit()), "an ID: {}", a.0);
+        // the second device: its own keychain; shop-a stopped meanwhile
+        forget_seed(7501);
+        std::fs::write(d.join("st-shop-a"), "Shutdown").unwrap();
+        let a_on2 = open("octo/shop", Some("shop-a"), "", "", 30, DEV2, false, |_| {});
+        let seeds_after_join = std::fs::read_to_string(d.join("calls")).unwrap_or_default().matches("PUT https://api.github.com/user/codespaces/secrets/TERN_SEED_7501").count();
+        // it makes a codespace: a new seed, for new codespaces only
+        let b = open("octo/shop", None, "", "", 30, DEV2, false, |_| {}).unwrap();
+        // the first device again, its own keychain: both codespaces, no question, nothing written over
+        keychain::set("tern-codespace-seed-7501", seed1.as_deref().unwrap()).unwrap(); keychain::set("tern-codespace-seed-at-7501", at1.as_deref().unwrap()).unwrap();
+        let a_on1 = open("octo/shop", Some("shop-a"), "", "", 30, DEV1, false, |_| {});
+        let b_on1 = open("octo/shop", Some("shop-b"), "", "", 30, DEV1, false, |_| {});
+        let (pa, pb) = (published_id("shop-a"), published_id("shop-b"));
+        let calls = off(&d);
+        forget_seed(7501);
+        let seeds = calls.matches("PUT https://api.github.com/user/codespaces/secrets/TERN_SEED_7501").count();
+        assert_eq!(a_on2.as_ref().map(|x| x.0.clone()), Ok(a.0.clone()), "the second device reached shop-a by the ID the first one made");
+        assert_eq!(seeds_after_join, 1, "joining wrote over the seed");
+        assert_ne!(b.0, a.0);
+        assert_eq!(a_on1.map(|x| x.0), Ok(a.0.clone()), "the first device still reaches shop-a");
+        assert_eq!(b_on1.map(|x| x.0), Ok(b.0.clone()), "and the second device's shop-b");
+        assert_eq!((pa, pb), (Ok(Some(a.0.clone())), Ok(Some(b.0.clone()))));
+        assert_eq!(seeds, 2, "the seed was written when the first device set up and when the second made a codespace; never back");
+        assert!(calls.contains("PUT https://api.github.com/user/codespaces/secrets/TERN_TRUST_BBBBBBBBBBBBBBBB"), "the second device is let in by its own secret");
+        // an ID's secret is given to no repository: no codespace reads it
+        assert!(calls.lines().filter(|l| l.starts_with("PUT https://api.github.com/user/codespaces/secrets/TERN_ID_")).all(|l| !l.contains("selected_repository_ids")), "{calls}");
+    }
+
+    /// A running codespace that does not know this device yet: Tern asks first (RESTART); then it starts again, and
+    /// the device is let in. "Start it again" also restarts one that knows it (the dialog's help when it is stuck).
+    #[test]
+    fn a_running_codespace_starts_again_for_a_new_device_only_when_asked() {
+        let _g = crate::core::codespaces::GH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let d = fake("restart", 7502);
+        forget_seed(7502);
+        let a = open("octo/shop", None, "", "", 30, DEV1, false, |_| {}).unwrap();
+        let asked = open("octo/shop", Some("shop-a"), "", "", 30, DEV3, false, |_| {});
+        let stops_before = std::fs::read_to_string(d.join("calls")).unwrap_or_default().matches("/shop-a/stop").count();
+        let yes = open("octo/shop", Some("shop-a"), "", "", 30, DEV3, true, |_| {});
+        let known = open("octo/shop", Some("shop-a"), "", "", 30, DEV1, false, |_| {});
+        let again = open("octo/shop", Some("shop-a"), "", "", 30, DEV1, true, |_| {});
+        let calls = off(&d);
+        forget_seed(7502);
+        assert_eq!(asked.err(), Some(RESTART.to_string()));
+        assert_eq!(stops_before, 0, "nothing stopped before the person said yes");
+        assert_eq!(yes.map(|x| x.0), Ok(a.0.clone()));
+        assert!(known.is_ok() && again.is_ok());
+        assert_eq!(calls.matches("/shop-a/stop").count(), 2, "started again for the new device, and when asked: {calls}");
+    }
+
+    /// A codespace an older Tern made on another device has no ID on GitHub: said in plain words, nothing written.
+    #[test]
+    fn a_codespace_without_an_id_on_github_is_said_plainly() {
+        let _g = crate::core::codespaces::GH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let d = fake("noid", 7503);
+        forget_seed(7503);
+        std::fs::write(d.join("sec/TERN_SEED_7503"), "2026-12-13T09:00:00Z").unwrap();
+        let r = open("octo/shop", Some("shop-a"), "", "", 30, DEV2, false, |_| {});
+        let calls = off(&d);
+        assert!(r.as_ref().is_err_and(|e| e.contains("older Tern") && e.contains("make a new codespace")), "{r:?}");
+        assert!(!calls.contains("PUT https://api.github.com/user/codespaces/secrets/TERN_SEED"), "{calls}");
+    }
+
+    /// R14 and R7: Delete takes the codespace and its ID; IDs of codespaces deleted on github.com go at the next list;
+    /// Forget deletes only a device's secret, never another of Tern's (or anything else).
+    #[test]
+    fn delete_and_forget_take_only_what_they_name() {
+        let _g = crate::core::codespaces::GH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let d = fake("delete", 7504);
+        forget_seed(7504);
+        open("octo/shop", None, "", "", 30, DEV1, false, |_| {}).unwrap();
+        open("octo/shop", None, "", "", 30, DEV1, false, |_| {}).unwrap();
+        let del = delete_codespace("shop-a");
+        let after_del = (published_id("shop-a"), published_id("shop-b").map(|x| x.is_some()));
+        // shop-b deleted on github.com: its ID goes when the list no longer has it
+        let pruned = prune_ids(&["shop-c".to_string()]);
+        let devs = devices();
+        let wrong = forget_device("TERN_SEED_7504");
+        let forgot = forget_device(&trust_secret(DEV1));
+        let devs_after = devices();
+        let calls = off(&d);
+        forget_seed(7504);
+        assert!(del.is_ok() && calls.contains("DELETE https://api.github.com/user/codespaces/shop-a"), "{calls}");
+        assert_eq!(after_del, (Ok(None), Ok(true)));
+        assert_eq!(pruned, Ok(1));
+        assert_eq!(devs.map(|v| v.into_iter().map(|x| x.0).collect::<Vec<_>>()), Ok(vec![trust_secret(DEV1)]));
+        assert!(wrong.is_err() && !calls.contains("DELETE https://api.github.com/user/codespaces/secrets/TERN_SEED"), "{calls}");
+        assert!(forgot.is_ok() && devs_after == Ok(vec![]));
+        assert!(delete_secret("GITHUB_TOKEN").is_err() && delete_secret("TERN_X/../y").is_err());
+    }
+
+    /// R12: when GitHub stops a codespace: its last use as GitHub sees it plus its idle time.
+    #[test]
+    fn the_stop_time_is_the_last_use_plus_the_idle_time() {
+        let c = crate::core::codespaces::Codespace { last_used: "2026-12-13T10:00:00Z".into(), idle_min: 240, ..Default::default() };
+        let t0 = "2026-12-13T10:00:00Z".parse::<jiff::Timestamp>().unwrap().as_millisecond() as u64;
+        assert_eq!(crate::core::codespaces::stop_at_ms(&c), t0 + 4 * 3_600_000);
+        assert_eq!(crate::core::codespaces::stop_at_ms(&crate::core::codespaces::Codespace::default()), 0);
+        assert_eq!(crate::core::codespaces::clock(t0).len(), 5);
     }
 }
