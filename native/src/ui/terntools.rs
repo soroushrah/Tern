@@ -103,6 +103,12 @@ impl Workspace {
                     match r { Ok((p, name, idle)) => { let _ = w.update(cx, |w, cx| { w.cs_remember(&p, &name, idle); w.tool_remote(n, &serde_json::json!({ "op": "connect", "pairing": p }), cx) }); } Err(e) => reply(Err(e)) }
                 }).detach();
             }
+            // Claude's browser on a server: on or off (owners; it installs Chromium there first)
+            "browser" => {
+                let Some(id) = a["machine"].as_str().and_then(|m| find(self, m)) else { return reply(Err("No such machine (op list shows them)".into())) };
+                let on = a["on"].as_bool().unwrap_or(true);
+                cx.spawn(async move |_w, cx| { let r = cx.background_executor().spawn(async move { remote::call(&remote::join(&id, "/"), "browser_set", serde_json::json!({ "on": on })) }).await; reply(r.map(|v| v.as_str().unwrap_or("Done").to_string())); }).detach();
+            }
             "copy_setup" => {
                 let Some(id) = a["machine"].as_str().and_then(|m| find(self, m)) else { return reply(Err("No such machine (op list shows them)".into())) };
                 cx.spawn(async move |_w, cx| { let r = cx.background_executor().spawn(async move { remote::copy_setup(&id) }).await; reply(r); }).detach();

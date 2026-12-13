@@ -100,9 +100,12 @@ impl Link {
         match r { Ok(x) => x, Err(_) => Err(offline_text(&self.state())) }
     }
     /// Start Claude on the other Mac; its output comes to `events` from now on, also after reconnects.
-    pub async fn start(&self, sid: &str, args: Vec<String>, cwd: String, model: String) -> Result<(), String> {
+    pub async fn start(&self, sid: &str, args: Vec<String>, cwd: String, model: String) -> Result<(), String> { self.start_typed(sid, args, cwd, model, None).await }
+    /// The same with what the session wants, typed (a machine with "typed_start" builds Claude's arguments from it).
+    pub async fn start_typed(&self, sid: &str, args: Vec<String>, cwd: String, model: String, opts: Option<super::proto::StartSpec>) -> Result<(), String> {
         self.inner.sess.lock().unwrap().entry(sid.to_string()).or_insert(0);
-        let r = call(&self.inner, Op::Start { sid: sid.into(), args, cwd, model }).await;
+        let opts = opts.filter(|_| self.has("typed_start"));
+        let r = call(&self.inner, Op::Start { sid: sid.into(), args, cwd, model, opts }).await;
         if r.is_err() { self.inner.sess.lock().unwrap().remove(sid); }
         // it ran already (another device): what came before is not this device's to receive again at a reconnect
         if let Ok(v) = &r {

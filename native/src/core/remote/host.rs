@@ -257,7 +257,7 @@ impl Host {
         { let i = h.inner.clone(); std::thread::spawn(move || super::serverauto::reconcile(&i)); }
         // the automations of its projects: every 20 s (schedules, watchers, files, waits); a panic in one round never
         // stops the next
-        { let w = Arc::downgrade(&h.inner); std::thread::spawn(move || loop { std::thread::sleep(std::time::Duration::from_secs(if cfg!(test) { 2 } else { 20 })); let Some(i) = w.upgrade() else { break }; if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| super::serverauto::tick(&i))).is_err() { eprintln!("tern: an automation round failed; the next one goes on"); } }); }
+        { let w = Arc::downgrade(&h.inner); std::thread::spawn(move || loop { std::thread::sleep(std::time::Duration::from_secs(if cfg!(test) { 2 } else { 20 })); let Some(i) = w.upgrade() else { break }; let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| watch_disk(&i))); if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| super::serverauto::tick(&i))).is_err() { eprintln!("tern: an automation round failed; the next one goes on"); } }); }
         let h2 = h.clone();
         super::rt().spawn(async move {
             while let Some(inc) = h2.ep.accept().await {
@@ -448,7 +448,16 @@ async fn handle(inner: &Arc<Inner>, guest: &str, no: u64, tx: &mpsc::UnboundedSe
         Op::GitShowHead { root, path } => json!(blocking(move || Ok(fsx::git_show_head(&root, &path))).await?),
         Op::Patch { root, a, b } => json!(blocking(move || Ok(match a { Some(a) => crate::core::review::patch_for(&root, Some(&crate::core::review::ReviewReq { title: String::new(), cwd: root.clone(), a, b, files: vec![], wt_sid: None })), None => crate::core::review::patch_for(&root, None) })).await?),
         Op::Review { root, act, file, a, b, modified } => json!(blocking(move || if act == "revert" { crate::core::review::revert_lines(&root, &file, a, b, modified).map(|n| format!("Reverted {n} change{}", if n == 1 { "" } else { "s" })) } else { crate::core::review::file_act(&root, &file, &act) }).await?),
-        Op::Start { sid, args, cwd, model } => {
+        Op::Start { sid, args, cwd, model, opts } => {
+            // typed (0.7.0): this machine builds Claude's arguments from what the session wants, and keeps that
+            let mut opts = opts;
+            if let Some(o) = opts.as_mut() {
+                o.mode = match o.mode.as_str() { "" | "default" | "manual" => "manual".into(), m @ ("acceptEdits" | "plan" | "auto" | "bypassPermissions" | "dontAsk") => m.to_string(), m => return Err(format!("Not a permission mode: {m} (manual, acceptEdits, plan, auto, bypassPermissions)")) };
+            }
+            let model = match &opts { Some(o) if !o.model.is_empty() => o.model.clone(), _ => model };
+            let args = match &opts { Some(o) => crate::core::engine::spec_args(o, &sid, &own_exe()), None => args };
+            // Claude's browser here (0.7.1), when this machine has it on
+            let args = if crate::core::browser::enabled() && crate::core::browser::installed() && !sid.contains('~') { crate::core::browser::with_browser(args) } else { args };
             // one start at a time (two devices writing into a stopped session start one Claude)
             let _one = START_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             let key = skey(inner, guest, &sid);
@@ -463,7 +472,7 @@ async fn handle(inner: &Arc<Inner>, guest: &str, no: u64, tx: &mpsc::UnboundedSe
             spawn_claude(inner, &sid, &sid, &args, &cwd, &model, no, tx, base, &cred)?;
             let epoch = inner.sess.lock().unwrap().get_mut(&sid).map(|s| { s.last_writer = Some(no); s.epoch }).unwrap_or(0);
             let by = inner.guests.lock().unwrap().get(&no).map(|g| g.0.clone()).unwrap_or_default();
-            let (now, effort, mode) = (now_ms(), arg_after(&args, "--effort"), arg_after(&args, "--permission-mode"));
+            let (now, effort, mode) = match &opts { Some(o) => (now_ms(), o.effort.clone(), o.mode.clone()), None => (now_ms(), arg_after(&args, "--effort"), if args.iter().any(|a| a == "--dangerously-skip-permissions") { "bypassPermissions".into() } else { arg_after(&args, "--permission-mode") }) };
             let resume = arg_after(&args, "--resume");
             // Tern's hidden helpers are not sessions anyone shows
             if sid.contains('~') { return Ok(json!({ "started": true, "epoch": epoch })) }
@@ -494,6 +503,33 @@ async fn handle(inner: &Arc<Inner>, guest: &str, no: u64, tx: &mpsc::UnboundedSe
         }
         Op::Call { f, args } if f == "sessions" => sessions_of(inner, args["root"].as_str().unwrap_or("")),
         // this device's own Claude API key (kept in memory only; "" forgets it)
+        // a session's conversation as this machine has it (0.7.0): any client shows it as it is, nothing to rebuild
+        Op::Call { f, args } if f == "conversation" => {
+            let sid = args["sid"].as_str().unwrap_or("").to_string();
+            let e = reg_load(&inner.dir).into_iter().find(|e| e.sid == sid).ok_or("No such session here")?;
+            json!(blocking(move || Ok(conversation_of(&e))).await?)
+        }
+        // how this machine is doing (0.7.0): load, memory, disk; devices show it, and warn before the disk is full
+        Op::Call { f, .. } if f == "machine" => { let i2 = inner.clone(); json!(blocking(move || Ok(machine_load(&i2))).await?) }
+        // Claude's browser on this server (0.7.1): owners turn it on or off from a device; the install runs here
+        Op::Call { f, args } if f == "browser_set" => {
+            if !inner.cfg.lock().unwrap().server { return Err("Claude's browser is a Tern Server's setting".into()) }
+            if !is_owner(inner, guest) { return Err("Only the server's owner can change Claude's browser".into()) }
+            let on = args["on"].as_bool().unwrap_or(true);
+            // installing takes a minute or more: it goes on here, and every project's people hear when it is ready
+            if on && !crate::core::browser::installed() {
+                if !crate::core::browser::have_npx() { return Err("Node.js (npx) is not installed on this server: install Node.js 18 or newer there, then try again".into()) }
+                let i2 = inner.clone();
+                std::thread::spawn(move || {
+                    let r = crate::core::server::set_browser(true, |_| {});
+                    let (title, text) = match r { Ok(m) => (format!("Claude's browser is ready on {}", i2.name), m), Err(e) => (format!("Claude's browser could not be installed on {}", i2.name), e) };
+                    let roots: std::collections::BTreeSet<String> = reg_load(&i2.dir).into_iter().map(|e| if e.project.is_empty() { e.cwd } else { e.project }).collect();
+                    if roots.is_empty() { notify_ui(&i2, &title, &text); }
+                    for r in roots { super::serverteam::notice_root(&i2, &r, &title, &text, ""); }
+                });
+                json!("Installing Chromium for Claude there (a minute or two): you get a notice when the browser is ready")
+            } else { json!(blocking(move || crate::core::server::set_browser(on, |_| {})).await?) }
+        }
         Op::Call { f, args } if f == "my_zone" => { set_zone(inner, guest, args["tz"].as_str().unwrap_or("")); json!(true) }
         Op::Call { f, args } if f == "my_key" => {
             let k = args["key"].as_str().unwrap_or("").trim().to_string();
@@ -917,6 +953,8 @@ pub(crate) fn start_session(inner: &Arc<Inner>, sid: &str) -> Result<(), String>
         model: Some(e.model.clone()).filter(|m| !m.is_empty()), effort: Some(e.effort.clone()).filter(|x| !x.is_empty()), sid: sid.to_string(), ..Default::default() };
     let mut args = crate::core::engine::live_args(&o);
     args.extend(crate::core::db::mcp::session_args(&own_exe(), false, sid));
+    // Claude's browser here also for sessions the machine starts itself (automations, team tasks): no laptop needed
+    if crate::core::browser::enabled() && crate::core::browser::installed() { args = crate::core::browser::with_browser(args); }
     let (tx, _) = mpsc::unbounded_channel::<Msg>();
     let cred = cred_for(inner, &e.by_id)?;
     let account = match &cred { Cred::Key(_, who) => who.clone(), Cred::Login => "the server's login".to_string() };
@@ -1238,6 +1276,71 @@ fn spawn_pty(inner: &Arc<Inner>, key: &str, tid: &str, cwd: &str, cmd: Option<&s
 
 /// A transcript small enough to send: very long texts in a line (pictures, huge tool results) left out, then the
 /// newest lines that fit in 12 MB.
+/// Load (1 minute), processors, memory (total and available, GB), the disk of the home folder (free and total, GB),
+/// and what Tern runs here now.
+pub fn machine_load(inner: &Inner) -> serde_json::Value {
+    let load = { let mut l = [0f64; 3]; if unsafe { libc::getloadavg(l.as_mut_ptr(), 3) } >= 1 { l[0] } else { -1.0 } };
+    let cpus = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+    let gb = |b: u64| (b as f64 / 1_073_741_824.0 * 10.0).round() / 10.0;
+    let (mem_total, mem_avail) = mem_now();
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/".into());
+    let (disk_free, disk_total) = disk_of(&home);
+    let states: Vec<(bool, bool)> = reg_load(&inner.dir).iter().map(|e| { let (r, b, _) = sess_state(inner, &e.sid); (r, b) }).collect();
+    let (claude, busy) = (states.iter().filter(|s| s.0).count(), states.iter().filter(|s| s.1).count());
+    serde_json::json!({ "load": (load * 100.0).round() / 100.0, "cpus": cpus, "mem_total_gb": gb(mem_total), "mem_free_gb": gb(mem_avail), "disk_free_gb": gb(disk_free), "disk_total_gb": gb(disk_total), "disk_low": disk_low(disk_free, disk_total), "server": inner.cfg.lock().unwrap().server, "browser": crate::core::browser::enabled(), "browser_missing": crate::core::browser::missing(), "disk_path": home, "sessions": claude, "working": busy, "tabs": inner.tabs.lock().unwrap().len() })
+}
+/// Whether a disk is almost full: under 1 GB, under 5%, or under 5 GB when that is also under 15% (a small disk
+/// half empty is not almost full). One rule: the machine says it, the window shows it.
+pub fn disk_low(free: u64, total: u64) -> bool { total > 0 && (free < 1 << 30 || free * 20 < total || (free < 5 << 30 && free * 100 < total * 15)) }
+/// Free and total bytes of the disk a folder is on.
+pub fn disk_of(path: &str) -> (u64, u64) {
+    let Ok(c) = std::ffi::CString::new(path) else { return (0, 0) };
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(c.as_ptr(), &mut st) } != 0 { return (0, 0) }
+    let f = st.f_frsize as u64;
+    (st.f_bavail as u64 * f, st.f_blocks as u64 * f)
+}
+/// Total and available memory, bytes.
+fn mem_now() -> (u64, u64) {
+    #[cfg(target_os = "linux")] {
+        let t = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
+        let kb = |k: &str| t.lines().find(|l| l.starts_with(k)).and_then(|l| l.split_whitespace().nth(1)).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0) * 1024;
+        return (kb("MemTotal:"), kb("MemAvailable:"))
+    }
+    #[allow(unreachable_code)]
+    {
+        let total = (crate::core::files::run::mem_gb() * 1_073_741_824.0) as u64;
+        // macOS: free + inactive + purgeable pages (what vm_stat calls available)
+        let o = std::process::Command::new("vm_stat").output().map(|o| String::from_utf8_lossy(&o.stdout).to_string()).unwrap_or_default();
+        let page = o.lines().next().and_then(|l| l.split("page size of ").nth(1)).and_then(|x| x.split_whitespace().next()).and_then(|x| x.parse::<u64>().ok()).unwrap_or(16384);
+        let n = |k: &str| o.lines().find(|l| l.starts_with(k)).and_then(|l| l.split(':').nth(1)).and_then(|v| v.trim().trim_end_matches('.').parse::<u64>().ok()).unwrap_or(0);
+        (total, (n("Pages free") + n("Pages inactive") + n("Pages purgeable")) * page)
+    }
+}
+/// Every few minutes: a disk that is almost full is said to the people of every project here (before Claude, git or a
+/// build fail on it), once every 6 hours while it stays so.
+pub(crate) fn watch_disk(inner: &Arc<Inner>) {
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    // (tests: never this Mac's own disk)
+    if cfg!(test) { return }
+    let now = now_ms();
+    if now.saturating_sub(LAST.load(std::sync::atomic::Ordering::SeqCst)) < 6 * 3600 * 1000 { return }
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/".into());
+    let (free, total) = disk_of(&home);
+    if !disk_low(free, total) { return }
+    LAST.store(now, std::sync::atomic::Ordering::SeqCst);
+    eprintln!("tern: the disk is almost full ({:.1} GB free of {:.0} GB)", free as f64 / 1_073_741_824.0, total as f64 / 1_073_741_824.0);
+    let msg = format!("{:.1} GB free of {:.0} GB. Claude, git and builds fail when it is full: free some space there (old builds, logs, Docker images).", free as f64 / 1_073_741_824.0, total as f64 / 1_073_741_824.0);
+    let roots: std::collections::BTreeSet<String> = reg_load(&inner.dir).into_iter().map(|e| if e.project.is_empty() { e.cwd } else { e.project }).collect();
+    for r in roots { super::serverteam::notice_root(inner, &r, &format!("{} is almost out of disk", inner.name), &msg, ""); }
+}
+/// A session's conversation from Claude's transcript here (fitted like the transcript: long outputs cut, the oldest
+/// messages left out when it is too large to send).
+pub fn conversation_of(e: &RegEntry) -> Vec<crate::core::claude::Msg> {
+    if e.claude_id.is_empty() { return vec![] }
+    let lines = fit_transcript(crate::core::files::transcript(&e.cwd, &e.claude_id));
+    crate::core::claude::msgs_from_transcript(&lines, &e.cwd)
+}
 pub fn fit_transcript(lines: Vec<String>) -> Vec<String> {
     const LINE: usize = 256 * 1024; const PART: usize = 64 * 1024; const ALL: usize = 12 * 1024 * 1024;
     fn cut(v: &mut serde_json::Value) { match v { serde_json::Value::String(t) if t.len() > PART => *t = "[left out: too large to show]".into(), serde_json::Value::Array(a) => a.iter_mut().for_each(cut), serde_json::Value::Object(o) => o.values_mut().for_each(cut), _ => {} } }

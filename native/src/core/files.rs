@@ -21,10 +21,10 @@ pub fn search_files(root: &str, limit: usize) -> Vec<String> {
     for e in walk(root, false) { if e.file_type().map(|t| t.is_file()).unwrap_or(false) { out.push(e.path().to_string_lossy().to_string()); if out.len() >= limit { break; } } }
     out
 }
-pub fn slash(root: &str) -> Vec<Slash> { if super::remote::is_remote(root) { return super::remote::call_as(root, "slash", serde_json::json!({"root": root})).unwrap_or_default() } claude_files::slash_commands_impl(root, &crate::backend::extras::home()) }
-pub fn history(root: &str) -> Vec<Hist> { if super::remote::is_remote(root) { return super::remote::call_as(root, "history", serde_json::json!({"root": root})).unwrap_or_default() } claude_files::history_impl(root, &crate::backend::extras::home()) }
+pub fn slash(root: &str) -> Vec<Slash> { if super::remote::is_remote(root) { return super::remote::call_as(root, "slash", serde_json::json!({"root": root})).unwrap_or_default() } claude_files::slash_commands_impl(root, &crate::backend::extras::claude_home()) }
+pub fn history(root: &str) -> Vec<Hist> { if super::remote::is_remote(root) { return super::remote::call_as(root, "history", serde_json::json!({"root": root})).unwrap_or_default() } claude_files::history_impl(root, &crate::backend::extras::claude_home()) }
 pub fn transcript(root: &str, id: &str) -> Vec<String> { if super::remote::is_remote(root) { return super::remote::call_as(root, "transcript", serde_json::json!({"root": root, "id": id})).unwrap_or_default() } claude_files::claude_transcript(root.into(), id.into()) }
-pub fn rewind(root: &str, id: &str, keep: usize) -> Result<String, String> { if super::remote::is_remote(root) { return super::remote::call_as(root, "rewind", serde_json::json!({"root": root, "id": id, "keep": keep})) } claude_files::rewind_impl(root, &crate::backend::extras::home(), id, keep) }
+pub fn rewind(root: &str, id: &str, keep: usize) -> Result<String, String> { if super::remote::is_remote(root) { return super::remote::call_as(root, "rewind", serde_json::json!({"root": root, "id": id, "keep": keep})) } claude_files::rewind_impl(root, &crate::backend::extras::claude_home(), id, keep) }
 
 /// The chat's `!command`: run it in a folder, output capped, killed after 60 s (extras.rs shell_exec).
 pub fn shell_exec(cwd: &str, cmd: &str) -> Result<String, String> {

@@ -41,10 +41,12 @@ pub struct Cfg {
     /// the address devices reach it at (host or IP, with :port), for a server behind NAT (most cloud machines): put in
     /// pairing strings instead of the address of its own network card
     #[serde(default)] pub address: Option<String>,
+    /// a browser for Claude (Playwright MCP, headless): every Claude session started here gets it (0.7.1)
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub browser: bool,
 }
 fn default_port() -> u16 { DEFAULT_PORT }
 fn yes() -> bool { true }
-impl Default for Cfg { fn default() -> Self { Cfg { port: DEFAULT_PORT, hook_port: None, relays: true, lan: false, auto_update: false, name: None, address: None } } }
+impl Default for Cfg { fn default() -> Self { Cfg { browser: false, port: DEFAULT_PORT, hook_port: None, relays: true, lan: false, auto_update: false, name: None, address: None } } }
 pub fn load_cfg() -> Cfg { std::fs::read_to_string(dir().join("server.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default() }
 fn save_cfg(c: &Cfg) -> Result<(), String> { std::fs::create_dir_all(dir()).map_err(|e| e.to_string())?; std::fs::write(dir().join("server.json"), serde_json::to_string_pretty(c).unwrap_or_default()).map_err(|e| e.to_string()) }
 
@@ -118,6 +120,7 @@ pub fn main(args: &[String]) -> i32 {
         "update" => crate::core::server_svc::update(true),
         "port" => set_port(a.get(1).copied().unwrap_or("")),
         "hooks" => set_hooks(a.get(1).copied().unwrap_or("")),
+        "browser" => browser_cmd(a.get(1).copied().unwrap_or("status")),
         "relays" => set_relays(a.get(1).copied().unwrap_or("")),
         "address" => set_address(a.get(1).copied().unwrap_or("")),
         "id" => { println!("{}", crate::core::remote::my_id()); Ok(()) }
@@ -141,6 +144,7 @@ const HELP: &str = "Tern Server: your projects, terminals and Claude Code on thi
   tern-server update               the newest version, checked and swapped in
   tern-server port <number>        the UDP port it listens on (default 47490)
   tern-server hooks <number>       the TCP port webhooks of automations come in on (default 47491)
+  tern-server browser on|off       a browser for Claude here (Playwright, headless): Claude opens and checks pages
   tern-server relays on|off        n0's lookup and relays (reachable by ID alone, and through firewalls)
   tern-server address <host:port>  the address put in pairing strings (a server behind NAT: its public one; auto: its own)
   tern-server run                  serve now, in this terminal (what the service runs)";
@@ -172,6 +176,10 @@ fn run() -> Result<(), String> {
     crate::core::db::mcp::listen();
     // webhooks of the automations of its projects (/hook/<token>, on every address; behind NAT a tunnel brings them)
     crate::core::remote::serverauto::listen_hooks(host.inner_arc(), cfg.hook_port.unwrap_or(47491));
+    // Claude's browser on, but its Chromium is for another Playwright version (Tern updated): installed again
+    if cfg.browser && !crate::core::browser::installed() && crate::core::browser::have_npx() {
+        std::thread::spawn(|| { eprintln!("tern: installing Chromium for Claude's browser (Playwright {})", crate::core::browser::PLAYWRIGHT_VERSION); match crate::core::browser::install(|_| {}) { Ok(()) => eprintln!("tern: Claude's browser is ready"), Err(e) => eprintln!("tern: Claude's browser could not be installed: {e}") } });
+    }
     std::fs::create_dir_all(dir()).map_err(|e| e.to_string())?;
     std::fs::write(pid_file(), std::process::id().to_string()).map_err(|e| e.to_string())?;
     { let h = host.clone(); *BEFORE_RESTART.lock().unwrap() = Some(Box::new(move || { h.disconnect_all(); std::thread::sleep(std::time::Duration::from_millis(300)); })); }
@@ -336,6 +344,11 @@ fn doctor() -> Result<(), String> {
     // programs some projects use: there or not, neither is wrong
     for (c, why) in [("docker", "the Docker view"), ("node", "JavaScript projects, Claude Code by npm")] { match have(c) { Some(p) => line(true, c, p), None => println!("– {c:<14} not found ({why})") } }
     line(true, "service", crate::core::server_svc::service_state());
+    match (cfg.browser, crate::core::browser::missing()) {
+        (false, _) => println!("– {:<14} off (tern-server browser on: Claude opens and checks pages here)", "browser"),
+        (true, None) => line(true, "browser", "on: Playwright MCP with headless Chromium for every session".into()),
+        (true, Some(m)) => line(false, "browser", format!("on, but {m}")),
+    }
     // Claude's Tern tools (tern_run, databases, Docker…) reach the server through this socket
     if running_pid().is_some() {
         let sock = crate::core::db::mcp::socket_path();
@@ -345,6 +358,19 @@ fn doctor() -> Result<(), String> {
     Ok(())
 }
 fn set_port(p: &str) -> Result<(), String> { let n: u16 = p.parse().map_err(|_| "tern-server port <1024–65535>".to_string())?; if n < 1024 { return Err("Use a port of 1024 or more".into()) } let mut c = load_cfg(); c.port = n; save_cfg(&c)?; println!("Port {n} (UDP). Restart Tern Server to use it: tern-server service restart"); Ok(()) }
+/// Turn Claude's browser on (Playwright's Chromium installed first) or off. New sessions get it.
+pub fn set_browser(on: bool, on_line: impl Fn(String)) -> Result<String, String> {
+    if on && !crate::core::browser::installed() { crate::core::browser::install(on_line)?; }
+    let mut c = load_cfg(); c.browser = on; save_cfg(&c)?;
+    Ok(if on { format!("Claude has a browser here: sessions started from now on get it (headless Chromium, nothing kept). {}", if cfg!(target_os = "linux") { crate::core::browser::DEPS_HINT } else { "" }) } else { "Claude's browser is off here (from the next session on)".into() })
+}
+fn browser_cmd(v: &str) -> Result<(), String> {
+    match v {
+        "on" => { println!("Installing Playwright's Chromium for Claude (as this user)…"); println!("{}", set_browser(true, |l| println!("  {l}"))?); Ok(()) }
+        "off" => { println!("{}", set_browser(false, |_| {})?); Ok(()) }
+        _ => { let on = load_cfg().browser; println!("Claude's browser: {}{}", if on { "on" } else { "off" }, crate::core::browser::missing().map(|m| format!(" ({m})")).unwrap_or_default()); Ok(()) }
+    }
+}
 /// The TCP port webhooks of automations come in on.
 pub fn hook_port() -> u16 { load_cfg().hook_port.unwrap_or(47491) }
 fn set_hooks(p: &str) -> Result<(), String> { let n: u16 = p.parse().map_err(|_| "tern-server hooks <1024–65535> (the TCP port webhooks of automations come in on)".to_string())?; if n < 1024 { return Err("Use a port of 1024 or more".into()) } let mut c = load_cfg(); c.hook_port = Some(n); save_cfg(&c)?; println!("Webhooks come in on TCP port {n} from the next start (tern-server service restart)"); Ok(()) }

@@ -689,7 +689,7 @@ pub fn run_info_async(root: &str, java_home: &str, android_home: &str) {
 }
 
 // Claude sessions on another Mac: the engine hands them here; each has an ordered queue (start, then its lines).
-enum Cmd { Start { args: Vec<String>, cwd: String, model: String }, Join, Send(String), Stop }
+enum Cmd { Start { args: Vec<String>, cwd: String, model: String, opts: Option<proto::StartSpec> }, Join, Send(String), Stop }
 static RSESS: Mutex<Option<HashMap<String, tokio::sync::mpsc::UnboundedSender<Cmd>>>> = Mutex::new(None);
 /// each remote session's folder (tern://…): Tern's tools in it act on that project in this window
 static RSESS_CWD: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
@@ -745,7 +745,11 @@ pub fn session_alive(sid: &str) -> bool { RSESS.lock().unwrap().as_ref().is_some
 /// Start Claude for a session whose folder is on another Mac (`cwd` is a tern:// path).
 pub fn session_start(sid: &str, cwd: &str, args: Vec<String>, model: String, tx: crate::core::engine::Tx) -> Result<(), String> {
     let (_, hp) = split(cwd).ok_or("not a remote folder")?;
-    session_open(sid, cwd, Cmd::Start { args, cwd: hp.to_string(), model }, tx)
+    session_start_typed(sid, cwd, args, model, None, tx)
+}
+pub fn session_start_typed(sid: &str, cwd: &str, args: Vec<String>, model: String, opts: Option<proto::StartSpec>, tx: crate::core::engine::Tx) -> Result<(), String> {
+    let (_, hp) = split(cwd).ok_or("not a remote folder")?;
+    session_open(sid, cwd, Cmd::Start { args, cwd: hp.to_string(), model, opts }, tx)
 }
 /// Show a session that already runs on the other machine (started by another device, or by this Tern before it was
 /// quit): it ends here at once if it no longer runs there.
@@ -770,7 +774,7 @@ fn session_open(sid: &str, cwd: &str, first: Cmd, tx: crate::core::engine::Tx) -
             // (a message written while the other Mac is away waits for it, in order: up to 15 minutes)
             if !matches!(c, Cmd::Stop) { if let Err(e) = l.online(std::time::Duration::from_secs(900)).await { deliver(sid.clone(), SessEv::Stderr(e)); if matches!(c, Cmd::Start { .. } | Cmd::Join) { forget_rsess(&sid); deliver(sid.clone(), SessEv::Exited(-1)); return } continue } }
             match c {
-                Cmd::Start { args, cwd, model } => if let Err(e) = l.start(&sid, args, cwd, model).await { deliver(sid.clone(), SessEv::Stderr(e)); deliver(sid.clone(), SessEv::Exited(-1)); return },
+                Cmd::Start { args, cwd, model, opts } => if let Err(e) = l.start_typed(&sid, args, cwd, model, opts).await { deliver(sid.clone(), SessEv::Stderr(e)); deliver(sid.clone(), SessEv::Exited(-1)); return },
                 // no longer running there: it ends here quietly (the next message starts it again, resuming the conversation)
                 Cmd::Join => {
                     // a paragraph this window kept half-written goes: the message being written comes again whole
@@ -970,7 +974,7 @@ mod link_tests {
                 "update" => match root(&l) { Some(r) => say(format!("update → {:?}", super::update_other(&r))), None => say("update: not connected".into()) },
                 "health" => match root(&l) { Some(r) => say(format!("health → {:?}", super::call(&r, "health", serde_json::json!({})))), None => say("health: not connected".into()) },
                 // a Claude session started there (its `claude --version`): "started", or why the server could not start it
-                "claude" => match l.state() { LinkState::Online { home, .. } => say(format!("claude → {:?}", super::rt().block_on(async { l.call(Op::Start { sid: format!("live-{}", std::process::id()), args: vec!["--version".into()], cwd: home, model: String::new() }).await }))), s => say(format!("claude: not connected ({s:?})")) },
+                "claude" => match l.state() { LinkState::Online { home, .. } => say(format!("claude → {:?}", super::rt().block_on(async { l.call(Op::Start { sid: format!("live-{}", std::process::id()), args: vec!["--version".into()], cwd: home, model: String::new(), opts: None }).await }))), s => say(format!("claude: not connected ({s:?})")) },
                 "sh" => match root(&l) { Some(r) => say(format!("sh → {:?}", crate::core::files::shell_exec(&r, arg))), None => say("sh: not connected".into()) },
                 other => say(format!("unknown step {other}")),
             }
@@ -2277,6 +2281,423 @@ done
     }
 
     #[test]
+    fn the_machine_builds_claudes_start_and_serves_conversations_and_its_load() {
+        let _one = RV64_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let bin = tmp("claude-typed").join("claude");
+        let log = bin.with_file_name("args.log");
+        std::fs::write(&bin, format!("#!/bin/sh\necho \"$@\" >> {}\nwhile read l; do :; done\n", log.to_string_lossy())).unwrap();
+        use std::os::unix::fs::PermissionsExt; std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        super::rt().block_on(async {
+            let p = pair("typed", &bin.to_string_lossy(), Some(true)).await;
+            let proj = p.hdir.join("app"); std::fs::create_dir_all(&proj).unwrap();
+            let root = proj.to_string_lossy().to_string();
+            let a = link(&p, None, Default::default());
+            until(&a, |s| s.online()).await;
+            assert!(a.has("typed_start") && a.has("conversations") && a.has("machine_load"));
+            // typed: what the session wants; the old-style arguments are ignored by a machine that builds its own
+            let spec = super::proto::StartSpec { mode: "plan".into(), model: "opus".into(), effort: "high".into(), add_dirs: vec!["/srv/shared".into()], ..Default::default() };
+            a.start_typed("ty1", vec!["--OLD-STYLE".into()], root.clone(), "opus".into(), Some(spec)).await.unwrap();
+            let mut args = String::new();
+            for _ in 0..100 { args = std::fs::read_to_string(&log).unwrap_or_default(); if !args.is_empty() { break } tokio::time::sleep(Duration::from_millis(50)).await; }
+            assert!(args.contains("--permission-mode plan") && args.contains("--model opus") && args.contains("--effort high") && args.contains("--add-dir /srv/shared") && args.contains("stream-json"), "{args}");
+            assert!(!args.contains("--OLD-STYLE"), "{args}");
+            a.stop("ty1").await;
+            // Claude's browser on this machine (0.7.1): the next start gets Playwright's server in its one config
+            crate::core::browser::TEST_ON.store(true, std::sync::atomic::Ordering::SeqCst);
+            let _ = std::fs::remove_file(&log);
+            a.start_typed("ty2", vec![], root.clone(), String::new(), Some(super::proto::StartSpec { db_tools: true, ..Default::default() })).await.unwrap();
+            let mut args2 = String::new();
+            for _ in 0..100 { args2 = std::fs::read_to_string(&log).unwrap_or_default(); if !args2.is_empty() { break } tokio::time::sleep(Duration::from_millis(50)).await; }
+            crate::core::browser::TEST_ON.store(false, std::sync::atomic::Ordering::SeqCst);
+            assert!(args2.contains(&format!("@playwright/mcp@{}", crate::core::browser::MCP_VERSION)) && args2.contains("tern-db") && args2.matches("--mcp-config").count() == 1, "{args2}");
+            a.stop("ty2").await;
+            // its conversation, served by the machine from Claude's transcript there
+            let ch = std::path::PathBuf::from(crate::backend::extras::claude_home());
+            let pd = crate::backend::extras::project_dir(&root, &ch.to_string_lossy());
+            std::fs::create_dir_all(&pd).unwrap();
+            std::fs::write(pd.join("abc-123.jsonl"), concat!("{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"fix the login\"}}\n", "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Fixed it in auth.rs\"}]}}\n")).unwrap();
+            super::host::reg_add(&p.host.inner, super::host::RegEntry { sid: "conv1".into(), cwd: root.clone(), project: root.clone(), claude_id: "abc-123".into(), ..Default::default() });
+            let v = a.call(Op::Call { f: "conversation".into(), args: serde_json::json!({ "sid": "conv1" }) }).await.unwrap();
+            let msgs: Vec<crate::core::claude::Msg> = serde_json::from_value(v).unwrap();
+            let all = serde_json::to_string(&msgs).unwrap();
+            assert!(all.contains("fix the login") && all.contains("Fixed it in auth.rs"), "{all}");
+            assert!(a.call(Op::Call { f: "conversation".into(), args: serde_json::json!({ "sid": "nope" }) }).await.is_err());
+            // how the machine is doing
+            let m = a.call(Op::Call { f: "machine".into(), args: serde_json::json!({}) }).await.unwrap();
+            assert!(m["cpus"].as_u64().unwrap() >= 1 && m["disk_total_gb"].as_f64().unwrap() > 0.0 && m["mem_total_gb"].as_f64().unwrap() > 0.0, "{m}");
+            a.close();
+            let _ = (std::fs::remove_dir_all(&p.hdir), std::fs::remove_dir_all(&p.gdir), std::fs::remove_dir_all(&ch));
+        });
+        let _ = std::fs::remove_dir_all(bin.parent().unwrap());
+    }
+
+    // ---- added by the 0.7.0 review ----
+    /// A stand-in claude that writes each argument on its own line (and the model Tern's tools are told), then reads
+    /// what it is sent.
+    fn rv070_claude(name: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+        let bin = tmp(name).join("claude");
+        let log = bin.with_file_name("args.log");
+        std::fs::write(&bin, format!("#!/bin/sh\nfor a in \"$@\"; do printf '%s\\n' \"$a\" >> {l}; done\necho \"MODEL=$TERN_SESSION_MODEL\" >> {l}\necho ---- >> {l}\nwhile read l; do :; done\n", l = log.to_string_lossy())).unwrap();
+        use std::os::unix::fs::PermissionsExt; std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        (bin, log)
+    }
+    async fn rv070_args(log: &std::path::Path, starts: usize) -> String {
+        let mut t = String::new();
+        for _ in 0..100 { t = std::fs::read_to_string(log).unwrap_or_default(); if t.matches("----").count() >= starts { break } tokio::time::sleep(Duration::from_millis(50)).await; }
+        t
+    }
+
+    /// REVIEW 0.7.0 (B1): docs/PROTOCOL.md says a Start carries `sid`, `cwd` and `opts`, and "`args` and `model` only
+    /// for machines before 0.7.0". In proto.rs `args` and `model` have no default: a client written from the document
+    /// sends a Start the machine cannot read ("does not know Start").
+    #[test]
+    fn review_070_a_start_as_the_protocol_document_describes_it_is_understood() {
+        let r = serde_json::from_value::<super::proto::Msg>(serde_json::json!({ "t": "Req", "id": 7, "op": { "op": "Start", "sid": "s1", "cwd": "/srv/app", "opts": { "mode": "plan", "model": "opus" } } }));
+        println!("OBS {:?}", r.as_ref().err().map(|e| e.to_string()));
+        assert!(r.is_ok(), "a new client's Start is refused: {:?}", r.err());
+    }
+
+    /// REVIEW 0.7.0 (B4): the machine builds the arguments from `opts`, but what it keeps about the session (the list
+    /// every device reads, and what it restarts the session with) still comes from the old fields and from reading the
+    /// arguments back: the model only from the Start's own `model`, the mode only from "--permission-mode" (which a
+    /// skip-permissions start does not have). So a client that says everything in `opts` gets a session with no model
+    /// in the list, and a session that skips permissions is listed with no mode: another device shows its own default
+    /// ("Auto-edit") for a Claude that asks nothing.
+    #[test]
+    fn review_070_a_typed_start_is_what_the_machines_list_says() {
+        let _one = RV64_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (bin, log) = rv070_claude("rv070-typed");
+        super::rt().block_on(async {
+            let p = pair("rv070a", &bin.to_string_lossy(), Some(true)).await;
+            let proj = p.hdir.join("app"); std::fs::create_dir_all(&proj).unwrap();
+            let root = proj.to_string_lossy().to_string();
+            let a = link(&p, None, Default::default());
+            until(&a, |s| s.online()).await;
+            // what a new client sends: everything in opts
+            let spec = super::proto::StartSpec { mode: "bypassPermissions".into(), model: "opus".into(), effort: "high".into(), db_tools: true, ..Default::default() };
+            a.start_typed("rv70a", vec![], root.clone(), String::new(), Some(spec)).await.unwrap();
+            let args = rv070_args(&log, 1).await;
+            println!("OBS arguments: {}", args.replace('\n', " "));
+            assert!(args.contains("--dangerously-skip-permissions") && args.contains("--model\nopus") && args.contains("--effort\nhigh") && args.contains("--mcp-config"), "{args}");
+            let list = a.call(Op::Call { f: "sessions".into(), args: serde_json::json!({ "root": root }) }).await.unwrap();
+            let e = list.as_array().and_then(|l| l.iter().find(|e| e["sid"] == "rv70a").cloned()).unwrap_or_default();
+            println!("OBS the list's entry: model {} · mode {} · effort {}", e["model"], e["mode"], e["effort"]);
+            let mut wrong: Vec<String> = vec![];
+            if e["model"] != "opus" { wrong.push(format!("the list's model is {}", e["model"])); }
+            if e["mode"] != "bypassPermissions" { wrong.push(format!("the list's mode is {}", e["mode"])); }
+            if !args.contains("MODEL=opus") { wrong.push("Tern's tools are not told the model (TERN_SESSION_MODEL is empty)".into()); }
+            a.stop("rv70a").await; a.close();
+            let _ = (std::fs::remove_dir_all(&p.hdir), std::fs::remove_dir_all(&p.gdir));
+            assert!(wrong.is_empty(), "{wrong:?}");
+        });
+        let _ = std::fs::remove_dir_all(bin.parent().unwrap());
+    }
+
+    /// REVIEW 0.7.0 (B5): facts in docs/PROTOCOL.md that the machine does not do. The echo of what another device
+    /// wrote carries that device's ID in `by` (the document says its name). `trash` and Claude's tools (`tern_help`,
+    /// `tern_run`, …) are listed under "Calls", but no call has those names.
+    #[test]
+    fn review_070_the_protocol_document_matches_the_machine() {
+        let _one = RV64_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (bin, _log) = rv070_claude("rv070-doc");
+        super::rt().block_on(async {
+            let p = pair("rv070d", &bin.to_string_lossy(), Some(true)).await;
+            let proj = p.hdir.join("app"); std::fs::create_dir_all(&proj).unwrap();
+            let root = proj.to_string_lossy().to_string();
+            let ea: Arc<Mutex<Vec<(String, SessEv)>>> = Default::default();
+            let a = link(&p, None, ea.clone());
+            until(&a, |s| s.online()).await;
+            let d2 = tmp("rv070d-2"); let ep2 = endpoint(&d2).await;
+            let b = Link::open(ep2.clone(), local(&p.hep), "Phone".into(), None, |_, _| {});
+            until(&b, |s| s.online()).await;
+            a.start_typed("rv70d", vec![], root.clone(), String::new(), Some(Default::default())).await.unwrap();
+            b.send("rv70d", RV_USER.into()).await.unwrap();
+            let mut echo = serde_json::Value::Null;
+            for _ in 0..100 { if let Some(l) = ea.lock().unwrap().iter().find_map(|(_, e)| match e { SessEv::Line(l) if l.contains("tern_echo") => Some(l.clone()), _ => None }) { echo = serde_json::from_str(&l).unwrap_or_default(); break } tokio::time::sleep(Duration::from_millis(50)).await; }
+            println!("OBS the echo: by {} · line is {}", echo["by"], if echo["line"].is_object() { "an object" } else if echo["line"].is_string() { "a string" } else { "missing" });
+            // (fixed in the document) the document says what the machine does
+            let doc = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../docs/PROTOCOL.md")).unwrap();
+            let mut wrong: Vec<String> = vec![];
+            if echo["by"] != ep2.id().to_string() || !doc.contains("the writing device's ID") { wrong.push(format!("the echo's `by` is {} and the document says {}", echo["by"], if doc.contains("the writing device's ID") { "its ID" } else { "something else" })); }
+            if !echo["line"].is_object() || !doc.contains("the JSON object it wrote") { wrong.push("the echo's line".into()); }
+            for f in ["trash", "tern_help", "tern_run", "tern_terminal", "tern_tasks", "tern_files", "tern_sessions"] {
+                let r = a.call(Op::Call { f: f.into(), args: serde_json::json!({ "root": root, "cwd": root, "paths": [] }) }).await;
+                let named_as_call = doc.lines().filter(|l| l.contains("**") && l.contains(":**")).any(|l| l.contains(&format!("`{f}`")) && !l.contains("not calls"));
+                if r.as_ref().err().is_some_and(|e| e.contains("does not know")) && named_as_call { wrong.push(format!("the document lists {f} as a call; the machine has none")); }
+            }
+            a.stop("rv70d").await; a.close(); b.close();
+            let _ = (std::fs::remove_dir_all(&p.hdir), std::fs::remove_dir_all(&p.gdir), std::fs::remove_dir_all(&d2));
+            assert!(wrong.is_empty(), "{wrong:?}");
+        });
+        let _ = std::fs::remove_dir_all(bin.parent().unwrap());
+    }
+
+    /// REVIEW 0.7.0 (check): a conversation as the machine serves it against the largest answer the link carries. A
+    /// transcript of large edits is cut to 12 MB of lines, but each edit is in the conversation twice (the tool's
+    /// input and its diff). Prints the sizes and the time.
+    #[test]
+    #[ignore = "review 0.7.0: measures a served conversation of large edits against the 32 MiB message limit"]
+    fn review_070_a_large_conversation_still_fits_in_a_message() {
+        let _one = RV64_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        super::rt().block_on(async {
+            let p = pair("rv070s", "/usr/bin/false", Some(true)).await;
+            let proj = p.hdir.join("app"); std::fs::create_dir_all(&proj).unwrap();
+            let root = proj.to_string_lossy().to_string();
+            let a = link(&p, None, Default::default());
+            until(&a, |s| s.online()).await;
+            let ch = std::path::PathBuf::from(crate::backend::extras::claude_home());
+            let pd = crate::backend::extras::project_dir(&root, &ch.to_string_lossy());
+            std::fs::create_dir_all(&pd).unwrap();
+            // 300 edits of two 60 KB texts each (as JSON a line is about 215 KB: under the 256 KB above which long texts
+            // are left out)
+            let (old, new) = ("a\"\\\n".repeat(15_000), "b\"\\\n".repeat(15_000));
+            let mut t = String::from("{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"rewrite it\"}}\n");
+            for i in 0..300 { t.push_str(&serde_json::json!({ "type": "assistant", "message": { "role": "assistant", "content": [{ "type": "tool_use", "id": format!("t{i}"), "name": "Edit", "input": { "file_path": format!("{root}/big.txt"), "old_string": old, "new_string": new } }] } }).to_string()); t.push('\n'); }
+            std::fs::write(pd.join("big-1.jsonl"), &t).unwrap();
+            super::host::reg_add(&p.host.inner, super::host::RegEntry { sid: "rv70s".into(), cwd: root.clone(), project: root.clone(), claude_id: "big-1".into(), ..Default::default() });
+            let t0 = std::time::Instant::now();
+            let r = a.call(Op::Call { f: "conversation".into(), args: serde_json::json!({ "sid": "rv70s" }) }).await;
+            let took = t0.elapsed();
+            let old_way = a.call(Op::Call { f: "transcript".into(), args: serde_json::json!({ "root": root, "id": "big-1" }) }).await;
+            println!("OBS transcript on disk {} MB · the transcript call answers {} MB · the conversation call answers {} in {:?}", t.len() / 1_048_576, old_way.as_ref().map(|v| v.to_string().len() / 1_048_576).unwrap_or(0),
+                match &r { Ok(v) => format!("{} MB, {} messages", v.to_string().len() / 1_048_576, v.as_array().map(|a| a.len()).unwrap_or(0)), Err(e) => format!("an error: {e}") }, took);
+            a.close();
+            let _ = (std::fs::remove_dir_all(&p.hdir), std::fs::remove_dir_all(&p.gdir), std::fs::remove_dir_all(&ch));
+            let v = r.expect("the conversation is served");
+            assert!(v.to_string().len() < 28 * 1024 * 1024, "within 4 MiB of the limit: {} bytes", v.to_string().len());
+        });
+    }
+
+    /// REVIEW 0.7.0 (R1): the window reads a served conversation as a whole list of its own kinds of message
+    /// (ui/remote.rs: `serde_json::from_value::<Vec<Msg>>`, and on an error the session is skipped without a word).
+    /// One message of a kind a newer machine adds, and no conversation of that machine shows on this device any more.
+    /// Before 0.7.0 the device built the messages itself, so a newer machine could not break it.
+    #[test]
+    fn review_070_a_conversation_with_a_newer_kind_of_message_still_shows() {
+        let v = serde_json::json!([{ "kind": "user", "text": "hi" }, { "kind": "hologram", "text": "from a newer Tern" }, { "kind": "text", "text": "ok" }]);
+        // (fixed: the window reads it message by message)
+        let m = crate::core::claude::msgs_lenient(&v);
+        assert_eq!(m.len(), 2, "the messages this Tern knows are lost with the one it does not");
+    }
+
+    /// REVIEW 0.7.0 (R, Linux): auth::write_private (sessions.json, the devices, each project's team file with its
+    /// notices) writes a temporary file and renames it over the real one without looking at whether the write worked.
+    /// On a full disk the write fails and the real file is replaced by an empty one. host::watch_disk is there for
+    /// exactly that moment, and itself writes a notice into every project's team file every 6 hours while the disk
+    /// stays full. Run it with TERN_RV070_FULL_DIR=<a folder on a very small file system> (a Docker --tmpfs).
+    #[test]
+    #[ignore = "review 0.7.0: on a full disk a save replaces the file with an empty one (needs TERN_RV070_FULL_DIR on a tiny file system)"]
+    fn review_070_a_save_on_a_full_disk_keeps_the_file_it_had() {
+        let Ok(dir) = std::env::var("TERN_RV070_FULL_DIR") else { println!("OBS skipped: TERN_RV070_FULL_DIR is not set"); return };
+        let dir = std::path::PathBuf::from(dir);
+        let f = dir.join("sessions.json");
+        let before = "[{\"sid\":\"keep-me\",\"cwd\":\"/srv/app\"}]";
+        std::fs::write(&f, before).unwrap();
+        // fill what is left
+        { use std::io::Write; let mut fill = std::fs::File::create(dir.join("fill")).unwrap(); let block = vec![0u8; 4096]; while fill.write_all(&block).is_ok() {} let one = [0u8; 1]; while fill.write_all(&one).is_ok() {} }
+        let (free, total) = super::host::disk_of(&dir.to_string_lossy());
+        println!("OBS the disk: {free} bytes free of {total}");
+        let bigger = format!("[{{\"sid\":\"keep-me\",\"cwd\":\"/srv/app\"}},{{\"sid\":\"new\",\"cwd\":\"/srv/app\",\"title\":\"{}\"}}]", "x".repeat(20_000));
+        super::auth::write_private(&f, &bigger);
+        let after = std::fs::read_to_string(&f).unwrap_or_default();
+        println!("OBS the file after a save on the full disk: {} bytes (was {})", after.len(), before.len());
+        let _ = std::fs::remove_file(dir.join("fill"));
+        assert!(after == before || after == bigger, "the file is neither what it was nor what was saved: {} bytes", after.len());
+    }
+
+    /// Live (review of 0.7.0): a release Tern Server on Linux, this test as the device from another container.
+    ///   TERN_LIVE_PAIRING='tern-pair:<ID>:<CODE>:<ip>:47490' TERN_LIVE_KEYS=/keys TERN_LIVE_PHASE=pair|start|convo|machine|disk \
+    ///     cargo test --no-default-features review_070_live -- --ignored --nocapture
+    /// The server's `claude` is a stand-in that writes its arguments to ~/args.log. It prints what it sees ("OBS …").
+    #[test]
+    #[ignore = "review 0.7.0 live: needs a running Tern Server (TERN_LIVE_PAIRING, TERN_LIVE_KEYS, TERN_LIVE_PHASE)"]
+    fn review_070_live_typed_start_conversations_and_load_on_a_server() {
+        let phase = std::env::var("TERN_LIVE_PHASE").unwrap_or_else(|_| "pair".into());
+        let (id, code, addr) = crate::core::server::parse_pairing(&std::env::var("TERN_LIVE_PAIRING").expect("TERN_LIVE_PAIRING")).expect("a pairing string");
+        let keys = std::path::PathBuf::from(std::env::var("TERN_LIVE_KEYS").expect("TERN_LIVE_KEYS"));
+        let sa: std::net::SocketAddr = addr.expect("an address in the pairing string").parse().expect("ip:port");
+        let target = iroh::EndpointAddr::from_parts(id.parse::<iroh::EndpointId>().unwrap(), [iroh::TransportAddr::Ip(sa)]);
+        super::rt().block_on(async {
+            let da = keys.join("a"); std::fs::create_dir_all(&da).unwrap();
+            let ep = endpoint(&da).await;
+            let a = Link::open(ep.clone(), target.clone(), "Laptop".into(), Some(code.clone()), |_, _| {});
+            let mut st = a.state();
+            for _ in 0..300 { st = a.state(); if st.online() { break } if let LinkState::Denied(w) = &st { panic!("not let in: {w}") } tokio::time::sleep(Duration::from_millis(100)).await; }
+            let LinkState::Online { home, version, host, .. } = st else { panic!("not connected: {:?}", a.state()) };
+            println!("OBS phase {phase}: connected to {host} (Tern {version}), home {home}; typed_start {} · conversations {} · machine_load {}", a.has("typed_start"), a.has("conversations"), a.has("machine_load"));
+            let root = format!("{home}/proj");
+            let call = |f: &str, args: serde_json::Value| { let (a, f) = (a.clone(), f.to_string()); async move { a.call(Op::Call { f, args }).await } };
+            let sh = |cmd: &str| { let (a, home, cmd) = (a.clone(), home.clone(), cmd.to_string()); async move { a.call(Op::Call { f: "shell".into(), args: serde_json::json!({ "cwd": home, "cmd": cmd }) }).await.map(|v| v.as_str().unwrap_or("").to_string()).unwrap_or_else(|e| format!("ERR {e}")) } };
+            match phase.as_str() {
+                "pair" => {}
+                "start" => {
+                    println!("OBS project: {}", sh("mkdir -p proj && rm -f args.log && uname -sm && id -un").await.replace('\n', " · "));
+                    // 1. typed: the machine builds the arguments; the old-style ones are not used
+                    let spec = super::proto::StartSpec { mode: "plan".into(), model: "opus".into(), effort: "high".into(), add_dirs: vec!["/srv/shared".into()], db_tools: true, suggest: true, ..Default::default() };
+                    println!("OBS typed start: {:?}", a.start_typed("live70a", vec!["--OLD-STYLE".into()], root.clone(), "opus".into(), Some(spec)).await);
+                    tokio::time::sleep(Duration::from_millis(1500)).await;
+                    println!("OBS its arguments: {}", sh("cat args.log; rm -f args.log").await.replace('\n', " "));
+                    // 2. resume and fork, chrome, skip permissions; everything in opts (model not repeated outside)
+                    let spec = super::proto::StartSpec { mode: "bypassPermissions".into(), model: "sonnet".into(), resume: "abc-123".into(), fork: true, chrome: true, ..Default::default() };
+                    println!("OBS typed start 2: {:?}", a.start_typed("live70b", vec![], root.clone(), String::new(), Some(spec)).await);
+                    tokio::time::sleep(Duration::from_millis(1500)).await;
+                    println!("OBS its arguments: {}", sh("cat args.log; rm -f args.log").await.replace('\n', " "));
+                    // 3. as a Tern before 0.7.0 starts one: its own arguments, with the Mac app's place for Tern's tools
+                    let old = crate::core::engine::live_args(&crate::core::engine::StartOpts { mode: "acceptEdits".into(), model: Some("haiku".into()), ..Default::default() });
+                    let mut old = old; old.extend(crate::core::db::mcp::session_args(super::host::MAC_APP_EXE, false, "live70c"));
+                    println!("OBS old-style start: {:?}", a.call(Op::Start { sid: "live70c".into(), args: old, cwd: root.clone(), model: "haiku".into(), opts: None }).await);
+                    tokio::time::sleep(Duration::from_millis(1500)).await;
+                    println!("OBS its arguments: {}", sh("cat args.log; rm -f args.log").await.replace('\n', " "));
+                    // 4. a mode that is no mode, and a folder that is not there
+                    let spec = super::proto::StartSpec { mode: "--dangerously-skip-permissions".into(), ..Default::default() };
+                    println!("OBS typed start with a mode that is an option: {:?}", a.start_typed("live70d", vec![], root.clone(), String::new(), Some(spec)).await);
+                    tokio::time::sleep(Duration::from_millis(1500)).await;
+                    println!("OBS its arguments: {}", sh("cat args.log; rm -f args.log").await.replace('\n', " "));
+                    println!("OBS typed start in a folder that is not there: {:?}", a.start_typed("live70e", vec![], format!("{home}/nowhere"), String::new(), Some(Default::default())).await);
+                    let list = call("sessions", serde_json::json!({ "root": root })).await.unwrap();
+                    for e in list.as_array().cloned().unwrap_or_default() { println!("OBS list: {} · mode {} · model {} · effort {} · claude_id {} · running {} · account {}", e["sid"], e["mode"], e["model"], e["effort"], e["claude_id"], e["running"], e["account"]); }
+                    for s in ["live70a", "live70b", "live70c", "live70d"] { a.stop(s).await; }
+                }
+                "convo" => {
+                    // Claude's transcript of live70b's conversation, as Claude Code writes it there
+                    let enc: String = root.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
+                    let dir = format!("{home}/.claude/projects/{enc}");
+                    let lines = concat!("{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"fix the login\"}}\n",
+                        "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"look at auth\"},{\"type\":\"text\",\"text\":\"Reading it.\"},{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"Edit\",\"input\":{\"file_path\":\"__ROOT__/src/auth.rs\",\"old_string\":\"a\",\"new_string\":\"b\"}}]}}\n",
+                        "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"t1\",\"content\":\"ok\"}]}}\n",
+                        "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Fixed it in auth.rs\"}]}}\n").replace("__ROOT__", &root);
+                    a.call(Op::Call { f: "shell".into(), args: serde_json::json!({ "cwd": home, "cmd": format!("mkdir -p '{dir}'") }) }).await.unwrap();
+                    a.call(Op::Write { path: format!("{dir}/abc-123.jsonl"), text: lines, base: None }).await.unwrap();
+                    let v = call("conversation", serde_json::json!({ "sid": "live70b" })).await;
+                    println!("OBS conversation of live70b: {}", v.as_ref().map(|v| v.to_string()).unwrap_or_else(|e| format!("ERR {e}")));
+                    println!("OBS conversation of a session that is not there: {:?}", call("conversation", serde_json::json!({ "sid": "nope" })).await);
+                    println!("OBS conversation of a session with no transcript yet (live70a): {:?}", call("conversation", serde_json::json!({ "sid": "live70a" })).await);
+                    // a long one: 800 lines of 40 KB
+                    let big: String = (0..800).map(|i| serde_json::json!({ "type": "assistant", "message": { "role": "assistant", "content": [{ "type": "text", "text": format!("part {i} {}", "word ".repeat(8000)) }] } }).to_string() + "\n").collect();
+                    println!("OBS writing a transcript of {} MB in 5 MB parts", big.len() / 1_048_576);
+                    let mut part = String::new(); let mut n = 0;
+                    for l in big.lines() { part.push_str(l); part.push('\n'); if part.len() > 3_000_000 { a.call(Op::Write { path: format!("{dir}/part{n}"), text: std::mem::take(&mut part), base: None }).await.unwrap(); n += 1; } }
+                    if !part.is_empty() { a.call(Op::Write { path: format!("{dir}/part{n}"), text: part, base: None }).await.unwrap(); }
+                    println!("OBS joined: {}", sh(&format!("cd '{dir}' && cat part* > big-1.jsonl && rm part* && ls -la big-1.jsonl | awk '{{print $5}}'")).await.trim());
+                    println!("OBS start with resume big-1: {:?}", a.start_typed("live70big", vec![], root.clone(), String::new(), Some(super::proto::StartSpec { resume: "big-1".into(), ..Default::default() })).await);
+                    let t0 = std::time::Instant::now();
+                    let v = call("conversation", serde_json::json!({ "sid": "live70big" })).await;
+                    println!("OBS the long conversation: {} in {:?}", match &v { Ok(v) => format!("{} messages, {} MB", v.as_array().map(|a| a.len()).unwrap_or(0), v.to_string().len() / 1_048_576), Err(e) => format!("ERR {e}") }, t0.elapsed());
+                    a.stop("live70big").await;
+                }
+                "machine" => {
+                    let t0 = std::time::Instant::now();
+                    let m = call("machine", serde_json::json!({})).await;
+                    println!("OBS machine ({:?}): {}", t0.elapsed(), m.as_ref().map(|v| v.to_string()).unwrap_or_else(|e| format!("ERR {e}")));
+                    println!("OBS the machine itself says: {}", sh("echo nproc $(nproc); echo loadavg $(cat /proc/loadavg); grep -E 'MemTotal|MemAvailable' /proc/meminfo | tr -s ' ' | tr '\\n' ' '; echo; df -k \"$HOME\" | tail -1").await.replace('\n', " · "));
+                    // ten at once, while a session works
+                    let t0 = std::time::Instant::now();
+                    let all = futures::future::join_all((0..10).map(|_| call("machine", serde_json::json!({})))).await;
+                    println!("OBS ten machine calls at once: {} answered in {:?}", all.iter().filter(|r| r.is_ok()).count(), t0.elapsed());
+                }
+                "disk" => {
+                    let m = call("machine", serde_json::json!({})).await;
+                    println!("OBS machine: {}", m.as_ref().map(|v| v.to_string()).unwrap_or_else(|e| format!("ERR {e}")));
+                    let list = call("sessions", serde_json::json!({ "root": root })).await.unwrap();
+                    println!("OBS sessions in the list: {}", list.as_array().map(|a| a.len()).unwrap_or(0));
+                    for r in [root.clone(), format!("{home}/other")] {
+                        let t = call("team_state", serde_json::json!({ "root": r })).await.unwrap_or_default();
+                        for n in t["notices"].as_array().cloned().unwrap_or_default() { println!("OBS notice in {r}: {} · {}", n["title"], n["text"]); }
+                        if t["notices"].as_array().is_none_or(|a| a.is_empty()) { println!("OBS no notice in {r}"); }
+                    }
+                    println!("OBS team files: {}", sh("ls ${TERN_SERVER_DIR:-$HOME/.tern/server}/team 2>/dev/null | wc -l").await.trim());
+                }
+                other => println!("OBS unknown phase {other}"),
+            }
+            a.close();
+        });
+    }
+
+    // ---- added by the re-check of 0.7.0 + 0.7.1 ----
+    /// RE-CHECK 0.7.1 (N1): the browser is added in Op::Start only, which is a device starting a session. The sessions
+    /// the machine starts itself (`host::start_session`: an automation's session, a task handed to a session that is
+    /// not running, a session woken after a restart) are the ones that run "with no laptop connected", and they get
+    /// no browser.
+    #[test]
+    fn recheck_071_a_session_the_machine_starts_itself_has_the_browser() {
+        let _one = RV64_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (bin, log) = rv070_claude("rc071-self");
+        super::rt().block_on(async {
+            let p = pair("rc071a", &bin.to_string_lossy(), Some(true)).await;
+            let proj = p.hdir.join("app"); std::fs::create_dir_all(&proj).unwrap();
+            let root = proj.to_string_lossy().to_string();
+            super::host::reg_add(&p.host.inner, super::host::RegEntry { sid: "rc71a".into(), cwd: root.clone(), project: root.clone(), mode: "acceptEdits".into(), ..Default::default() });
+            crate::core::browser::TEST_ON.store(true, std::sync::atomic::Ordering::SeqCst);
+            let r = super::host::start_session(&p.host.inner_arc(), "rc71a");
+            let args = rv070_args(&log, 1).await;
+            crate::core::browser::TEST_ON.store(false, std::sync::atomic::Ordering::SeqCst);
+            println!("OBS start_session: {r:?}; playwright in its arguments: {}; Tern's tools: {}", args.contains("@playwright/mcp"), args.contains("tern-db"));
+            let _ = (std::fs::remove_dir_all(&p.hdir), std::fs::remove_dir_all(&p.gdir));
+            assert!(r.is_ok() && args.contains("tern-db"), "it started: {r:?} {args}");
+            assert!(args.contains("@playwright/mcp"), "no browser for the machine's own start");
+        });
+        let _ = std::fs::remove_dir_all(bin.parent().unwrap());
+    }
+
+    /// Live (re-check of 0.7.1): Claude's browser on a release Tern Server on Linux, this test as a device.
+    ///   TERN_LIVE_PAIRING=… TERN_LIVE_KEYS=/keys TERN_LIVE_DEVICE=a|b TERN_LIVE_PHASE=pair|start|machine|off|on \
+    ///     cargo test --no-default-features recheck_071_live -- --ignored --nocapture
+    #[test]
+    #[ignore = "re-check 0.7.1 live: needs a running Tern Server (TERN_LIVE_PAIRING, TERN_LIVE_KEYS, TERN_LIVE_PHASE)"]
+    fn recheck_071_live_claudes_browser_on_a_server() {
+        let phase = std::env::var("TERN_LIVE_PHASE").unwrap_or_else(|_| "pair".into());
+        let dev = std::env::var("TERN_LIVE_DEVICE").unwrap_or_else(|_| "a".into());
+        let (id, code, addr) = crate::core::server::parse_pairing(&std::env::var("TERN_LIVE_PAIRING").expect("TERN_LIVE_PAIRING")).expect("a pairing string");
+        let keys = std::path::PathBuf::from(std::env::var("TERN_LIVE_KEYS").expect("TERN_LIVE_KEYS"));
+        let sa: std::net::SocketAddr = addr.expect("an address in the pairing string").parse().expect("ip:port");
+        let target = iroh::EndpointAddr::from_parts(id.parse::<iroh::EndpointId>().unwrap(), [iroh::TransportAddr::Ip(sa)]);
+        super::rt().block_on(async {
+            let da = keys.join(&dev); std::fs::create_dir_all(&da).unwrap();
+            let ep = endpoint(&da).await;
+            let a = Link::open(ep.clone(), target.clone(), format!("Device {dev}"), Some(code.clone()), |_, _| {});
+            let mut st = a.state();
+            for _ in 0..300 { st = a.state(); if st.online() { break } if let LinkState::Denied(w) = &st { panic!("not let in: {w}") } tokio::time::sleep(Duration::from_millis(100)).await; }
+            let LinkState::Online { home, version, host, .. } = st else { panic!("not connected: {:?}", a.state()) };
+            println!("OBS device {dev}, phase {phase}: connected to {host} (Tern {version}), home {home}");
+            let root = format!("{home}/proj");
+            let call = |f: &str, args: serde_json::Value| { let (a, f) = (a.clone(), f.to_string()); async move { a.call(Op::Call { f, args }).await } };
+            let sh = |cmd: &str| { let (a, home, cmd) = (a.clone(), home.clone(), cmd.to_string()); async move { a.call(Op::Call { f: "shell".into(), args: serde_json::json!({ "cwd": home, "cmd": cmd }) }).await.map(|v| v.as_str().unwrap_or("").to_string()).unwrap_or_else(|e| format!("ERR {e}")) } };
+            let has = |t: &str| format!("playwright {} · --mcp-config ×{} · Tern's tools {} · allowedTools has playwright {}", t.contains("@playwright/mcp@latest"), t.matches("--mcp-config").count(), t.contains("tern-db"), t.lines().any(|l| l.starts_with("mcp__tern-db__") && l.contains("playwright")));
+            match phase.as_str() {
+                "pair" => {}
+                "start" => {
+                    let _ = sh("mkdir -p proj; rm -f args.log").await;
+                    println!("OBS typed start (Tern's tools): {:?}", a.start_typed(&format!("rc71-{dev}-1"), vec![], root.clone(), String::new(), Some(super::proto::StartSpec { mode: "acceptEdits".into(), db_tools: true, ..Default::default() })).await);
+                    tokio::time::sleep(Duration::from_millis(1500)).await;
+                    let t = sh("cat args.log; rm -f args.log").await;
+                    println!("OBS its arguments: {}", has(&t));
+                    if let Some(i) = t.lines().position(|l| l == "--mcp-config") { println!("OBS the config: {}", t.lines().nth(i + 1).unwrap_or("")); }
+                    println!("OBS typed start (no Tern tools): {:?}", a.start_typed(&format!("rc71-{dev}-2"), vec![], root.clone(), String::new(), Some(Default::default())).await);
+                    tokio::time::sleep(Duration::from_millis(1500)).await;
+                    println!("OBS its arguments: {}", has(&sh("cat args.log; rm -f args.log").await));
+                    let old = crate::core::engine::live_args(&crate::core::engine::StartOpts { mode: "acceptEdits".into(), ..Default::default() });
+                    println!("OBS old-style start: {:?}", a.call(Op::Start { sid: format!("rc71-{dev}-3"), args: old, cwd: root.clone(), model: String::new(), opts: None }).await.is_ok());
+                    tokio::time::sleep(Duration::from_millis(1500)).await;
+                    println!("OBS its arguments: {}", has(&sh("cat args.log; rm -f args.log").await));
+                    println!("OBS a mode that is none: {:?}", a.start_typed(&format!("rc71-{dev}-4"), vec![], root.clone(), String::new(), Some(super::proto::StartSpec { mode: "--dangerously-skip-permissions".into(), ..Default::default() })).await);
+                    println!("OBS skip permissions, the model in opts: {:?}", a.start_typed(&format!("rc71-{dev}-5"), vec![], root.clone(), String::new(), Some(super::proto::StartSpec { mode: "bypassPermissions".into(), model: "sonnet".into(), ..Default::default() })).await);
+                    tokio::time::sleep(Duration::from_millis(1000)).await;
+                    let list = call("sessions", serde_json::json!({ "root": root })).await.unwrap();
+                    for e in list.as_array().cloned().unwrap_or_default() { println!("OBS list: {} · mode {} · model {}", e["sid"], e["mode"], e["model"]); }
+                    for n in 1..=5 { a.stop(&format!("rc71-{dev}-{n}")).await; }
+                }
+                "machine" => {
+                    for _ in 0..3 { let t0 = std::time::Instant::now(); let m = call("machine", serde_json::json!({})).await; println!("OBS machine ({:?}): {}", t0.elapsed(), m.as_ref().map(|v| v.to_string()).unwrap_or_else(|e| format!("ERR {e}"))); }
+                }
+                "off" => println!("OBS browser_set off: {:?}", call("browser_set", serde_json::json!({ "on": false })).await),
+                "on" => println!("OBS browser_set on: {:?}", call("browser_set", serde_json::json!({ "on": true })).await),
+                other => println!("OBS unknown phase {other}"),
+            }
+            a.close();
+        });
+    }
+
+    #[test]
     fn automations_run_on_the_server_with_no_device() {
         let _one = RV64_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let bin = tmp("claude-auto").join("claude");
@@ -2628,7 +3049,7 @@ done
             // it still runs: the laptop writes into it and Claude answers; starting it again only attaches
             let still = a.send("rvr3", RV_USER.into()).await.is_ok();
             if still { rv_wait(&ea, "\"result\"", 2).await; }
-            let again = a.call(Op::Start { sid: "rvr3".into(), args: vec![], cwd: root.clone(), model: String::new() }).await.unwrap();
+            let again = a.call(Op::Start { sid: "rvr3".into(), args: vec![], cwd: root.clone(), model: String::new(), opts: None }).await.unwrap();
             let list = b.call(Op::Call { f: "sessions".into(), args: serde_json::json!({ "root": root }) }).await.unwrap();
             let listed = list.as_array().is_some_and(|l| l.iter().any(|e| e["sid"] == "rvr3"));
             assert!(!still || listed, "Claude still runs there (start answered {again}) but no device finds it in the list: {list}");

@@ -14,7 +14,10 @@ pub const MAX_PRE: u32 = 16 * 1024;
 /// "text_files": the machine reads and writes Claude's settings and memory files for a device (text_get / text_put).
 /// "server_team": the machine runs its projects' teams itself (tasks, reports, the Inbox, checks); devices show them.
 /// "server_auto": the machine runs its projects' automations itself (schedules, watchers, webhooks, files).
-pub const CAPS: &[&str] = &["tolerant", "caps", "fs_changes", "write_base", "host_exe", "auto_answers", "text_files", "server_team", "server_auto"];
+/// "typed_start": the machine builds Claude's start arguments itself from a Start's `opts` (any client sends what it
+/// wants, not Claude Code's command line). "conversations": the machine serves a session's conversation (Call
+/// conversation). "machine_load": the machine says its load, memory and disk (Call machine).
+pub const CAPS: &[&str] = &["tolerant", "caps", "fs_changes", "write_base", "host_exe", "auto_answers", "text_files", "server_team", "server_auto", "typed_start", "conversations", "machine_load"];
 pub fn caps() -> Vec<String> { CAPS.iter().map(|c| c.to_string()).collect() }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -64,8 +67,10 @@ pub enum Op {
     ProcOpen { tid: String, bin: String, args: Vec<String>, cwd: String },
     PtyIn { tid: String, data: String },
     PtyResize { tid: String, rows: u16, cols: u16 },
-    /// start Claude (stream engine) with these arguments in this folder; if it is still running, attach to it
-    Start { sid: String, args: Vec<String>, cwd: String, model: String },
+    /// start Claude (stream engine) in this folder; if it is still running, attach to it. `opts` (0.7.0, machines with
+    /// "typed_start"): what the session wants, and the machine builds Claude's arguments itself (`args` is then only
+    /// for machines before 0.7.0)
+    Start { sid: String, #[serde(default)] args: Vec<String>, cwd: String, #[serde(default)] model: String, #[serde(default, skip_serializing_if = "Option::is_none")] opts: Option<StartSpec> },
     /// a stream-json line to the session
     Send { sid: String, line: String },
     Stop { sid: String },
@@ -73,6 +78,27 @@ pub enum Op {
     /// output numbers begin again with each process); another one answers {"restarted": true} and sends nothing
     Attach { sid: String, after: u64, #[serde(default, skip_serializing_if = "Option::is_none")] epoch: Option<u32> },
     Ping,
+}
+
+/// What a session wants from its Claude, as any client says it (the machine turns it into Claude Code's arguments).
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct StartSpec {
+    /// permission mode: manual (ask), acceptEdits, plan, auto, bypassPermissions
+    #[serde(default)] pub mode: String,
+    #[serde(default)] pub model: String,
+    #[serde(default)] pub effort: String,
+    /// Claude Code's own session id to go on with
+    #[serde(default)] pub resume: String,
+    /// with `resume`: a copy of it, the original left as it is
+    #[serde(default)] pub fork: bool,
+    /// more folders Claude may work in (this machine's paths)
+    #[serde(default)] pub add_dirs: Vec<String>,
+    /// Tern's database tools (the project has connections)
+    #[serde(default)] pub db_tools: bool,
+    /// Claude in Chrome
+    #[serde(default)] pub chrome: bool,
+    /// Claude Code's own suggestions for the next message
+    #[serde(default)] pub suggest: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]

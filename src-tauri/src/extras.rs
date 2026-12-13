@@ -14,6 +14,11 @@ use tauri::{AppHandle, Emitter, Manager, State};
 pub fn home() -> String {
     std::env::var("HOME").unwrap_or_default()
 }
+/// The home whose ~/.claude holds Claude Code's sessions and commands (tests: their own folder, never the user's).
+pub fn claude_home() -> String {
+    if cfg!(test) { return std::env::var("TERN_TEST_CLAUDE_HOME").unwrap_or_else(|_| std::env::temp_dir().join(format!("tern-test-claude-home-{}", std::process::id())).to_string_lossy().to_string()) }
+    home()
+}
 pub fn full_path() -> String {
     format!("{}/.cargo/bin:/opt/homebrew/bin:/opt/homebrew/opt/rustup/bin:/usr/local/bin:{}", home(), std::env::var("PATH").unwrap_or_default())
 }
@@ -634,13 +639,13 @@ pub fn rewind_impl(root: &str, home: &str, id: &str, keep: usize) -> Result<Stri
     Ok(new)
 }
 #[tauri::command]
-pub fn claude_rewind(root: String, id: String, keep: usize) -> Result<String, String> { rewind_impl(&root, &home(), &id, keep) }
+pub fn claude_rewind(root: String, id: String, keep: usize) -> Result<String, String> { rewind_impl(&root, &claude_home(), &id, keep) }
 
 #[tauri::command]
 pub fn home_dir() -> String { home() }
 
 #[tauri::command]
-pub fn claude_slash(root: String) -> Vec<Slash> { slash_commands_impl(&root, &home()) }
+pub fn claude_slash(root: String) -> Vec<Slash> { slash_commands_impl(&root, &claude_home()) }
 
 /// Claude Code stores a project's transcripts in ~/.claude/projects/<cwd with every non-alphanumeric char as '-'>/.
 /// The process's cwd is the *physical* path (/tmp is /private/tmp) without a trailing slash, so look there first,
@@ -692,11 +697,11 @@ pub fn history_impl(root: &str, home: &str) -> Vec<Hist> {
     v
 }
 #[tauri::command]
-pub fn claude_history(root: String) -> Vec<Hist> { history_impl(&root, &home()) }
+pub fn claude_history(root: String) -> Vec<Hist> { history_impl(&root, &claude_home()) }
 #[tauri::command]
 pub fn claude_transcript(root: String, id: String) -> Vec<String> {
     if !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') { return vec![]; }
-    let path = project_dir(&root, &home()).join(format!("{id}.jsonl"));
+    let path = project_dir(&root, &claude_home()).join(format!("{id}.jsonl"));
     let Ok(t) = std::fs::read_to_string(path) else { return vec![] };
     let mut v: Vec<String> = t.lines().filter(|l| l.contains("\"type\":\"user\"") || l.contains("\"type\":\"assistant\"")).map(String::from).collect();
     if v.len() > 800 { v.drain(..v.len() - 800); }
