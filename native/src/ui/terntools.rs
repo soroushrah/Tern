@@ -94,7 +94,8 @@ impl Workspace {
             // starting one of the person's codespaces: done; making one (billed) or committing Tern's file: asked first
             "codespace" => self.cs_tool_run(n, a.clone(), cx),
             // stopping one stops what runs there (Claude and terminals, also other devices'): asked too
-            "codespace_create" | "codespace_delete" | "codespace_stop" => self.cs_claude_asks(n, a.clone(), cx),
+            // (what the card shows comes from GitHub, never from Claude's own arguments)
+            "codespace_create" | "codespace_delete" | "codespace_stop" => { let mut a = a.clone(); if let Some(o) = a.as_object_mut() { o.remove("_cs"); } self.cs_claude_asks(n, a, cx) }
             // Claude's browser on a server: on or off (owners; it installs Chromium there first)
             "browser" => {
                 let Some(id) = a["machine"].as_str().and_then(|m| find(self, m)) else { return reply(Err("No such machine (op list shows them)".into())) };

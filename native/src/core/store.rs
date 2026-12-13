@@ -109,7 +109,11 @@ pub struct RemoteMac { pub id: String, pub name: String, #[serde(default)] pub l
     /// minutes with nobody connected before GitHub stops it
     #[serde(default, skip_serializing_if = "is_zero")] pub idle_min: u32,
     /// (0.7.4) when GitHub stops it (ms since the epoch; its last use as GitHub sees it plus its idle time); 0 unknown
-    #[serde(default, skip_serializing_if = "is_zero64")] pub stop_at_ms: u64 }
+    #[serde(default, skip_serializing_if = "is_zero64")] pub stop_at_ms: u64,
+    /// (0.7.4) a codespace's server let this device in under this ID (not only worked out): the ID is known
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub reached: bool,
+    /// the GitHub account a codespace belongs to (its entry is taken out only by that account's list)
+    #[serde(default, skip_serializing_if = "String::is_empty")] pub gh_login: String }
 fn is_zero(n: &u32) -> bool { *n == 0 }
 fn is_zero64(n: &u64) -> bool { *n == 0 }
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]

@@ -138,7 +138,7 @@ databases panel work there. Nothing to install on the device (no `gh`): the same
   are gone for good, Claude's sessions there too. GitHub stops billing its storage." (with "It has work that is not
   pushed to GitHub." first when GitHub says so) and **Cancel** / **Delete**. It also leaves the globe's menu. One
   deleted elsewhere already counts as deleted; codespaces deleted on github.com leave the globe's menu when the list
-  is read.
+  is read (not one that is connected, and not one of another GitHub account).
 - **New codespace**: type owner/repository (and a branch, or its default), **Next…**, pick a size, then **Create and
   connect** (GitHub bills its hours and storage; the dialog says so before). One at a time per repository.
 - The first time for a repository (or a branch without it) Tern asks **Set <repo> up for Tern?**: it adds one file,
@@ -164,8 +164,10 @@ databases panel work there. Nothing to install on the device (no `gh`): the same
   with **Not now** and **Start it again**. A new codespace made from the second device works on the first one too
   (it writes a new seed for the codespaces made from then on; those made before keep their key). A codespace an older
   Tern made has no ID on GitHub until a device with 0.7.4 connects to it once (through Connect or the globe's menu):
-  until then another device is told so, and to make a new one if that device is gone. A codespace made by 0.7.3 that
-  starts after another device wrote a new seed takes that seed: then only that device can reach it first.
+  until then another device is told so, and to make a new one if that device is gone. A codespace made by 0.7.3 that a
+  device already reached keeps its key at its first start with 0.7.4, whatever seed another device wrote since. An ID
+  Tern only worked out (from this device's seed) counts as known only after the codespace let this device in under it;
+  when GitHub's list of IDs cannot be read and none is known here, Connect says so instead of guessing.
 - **When Tern Server does not answer** (0.7.4): the codespace runs on GitHub but connecting gets no answer for two
   minutes: the dialog says so, where its creation log is (github.com/codespaces → its … menu → View creation log;
   **Open on GitHub**) and offers **Start it again**. If the codespace refused this device, the dialog says so at once

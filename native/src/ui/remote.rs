@@ -210,7 +210,10 @@ impl Workspace {
                 (who, list)
             }).await;
             // codespaces gone on GitHub leave the globe's menu (only from a whole list)
-            let gone: Vec<String> = match &r.1 { Ok((l, true)) => w.update(cx, |w, _| w.saved.settings.remote_macs.iter().filter(|m| !m.codespace.is_empty() && !l.iter().any(|c| c.name == m.codespace)).map(|m| m.codespace.clone()).collect()).unwrap_or_default(), _ => vec![] };
+            let login = r.0.as_ref().ok().cloned().unwrap_or_default();
+            let gone: Vec<String> = match &r.1 { Ok((l, true)) if !login.is_empty() => w.update(cx, |w, _| w.saved.settings.remote_macs.iter()
+                .filter(|m| !m.codespace.is_empty() && (m.gh_login.is_empty() || m.gh_login == login) && !w.remote.states.get(&m.id).is_some_and(|s| s.online()) && !l.iter().any(|c| c.name == m.codespace))
+                .map(|m| m.codespace.clone()).collect()).unwrap_or_default(), _ => vec![] };
             let _ = w.update(cx, |w, _| for n in &gone { w.cs_forget_entry(n); });
             let r = (r.0, r.1.map(|x| x.0));
             let _ = w.update(cx, |w, cx| { if let Some(d) = w.remote.dlg.as_mut() { if let Some(c) = d.cs.as_mut() {
@@ -335,6 +338,7 @@ impl Workspace {
     pub fn cs_forget_entry(&mut self, name: &str) {
         for m in self.saved.settings.remote_macs.iter().filter(|m| m.codespace == name) { remote::disconnect(&m.id); }
         self.saved.settings.remote_macs.retain(|m| m.codespace != name);
+        crate::core::github::forget_id(name);
         self.persist();
     }
     /// The devices let into the person's codespaces, read from GitHub.
@@ -362,8 +366,9 @@ impl Workspace {
         d.err = None; d.ssh_lines = vec![];
         let me = remote::my_id();
         let ask = (repo.clone(), existing.clone().unwrap_or_default());
-        // the ID this device saved for it (the globe's menu) is the one it knows
-        if let Some(n) = existing.as_deref() { if crate::core::github::known_id(n).is_none() { if let Some(m) = self.saved.settings.remote_macs.iter().find(|m| m.codespace == n) { crate::core::github::remember_id(n, &m.id); } } }
+        // the ID this device saved for it (the globe's menu) is the one it knows, once its server let this device in
+        // under it (an ID only worked out never counts)
+        if let Some(n) = existing.as_deref() { if crate::core::github::known_id(n).is_none() { if let Some(m) = self.saved.settings.remote_macs.iter().find(|m| m.codespace == n && m.reached) { crate::core::github::remember_id(n, &m.id); } } }
         self.with_progress(move |say| crate::core::github::open(&repo, existing.as_deref(), &branch, &machine, 240, &me, restart, say), move |w, r, cx| {
             if let Some(c) = w.remote.dlg.as_mut().and_then(|d| d.cs.as_mut()) { c.busy = None; }
             match r {
@@ -388,8 +393,9 @@ impl Workspace {
         // the same codespace under an ID it no longer has (a new seed after "Use this device"): one entry
         macs.retain(|m| m.id == sid || m.codespace != cs.name);
         let stop_at = crate::core::codespaces::stop_at_ms(cs);
-        match macs.iter_mut().find(|m| m.id == sid) { Some(m) => { m.codespace = cs.name.clone(); m.idle_min = cs.idle_min; m.server = true; m.stop_at_ms = stop_at; }
-            None => macs.push(crate::core::store::RemoteMac { id: sid.to_string(), name: name.clone(), last_ms: crate::core::claude::now_ms(), server: true, codespace: cs.name.clone(), idle_min: cs.idle_min, stop_at_ms: stop_at, ..Default::default() }) }
+        let login = self.remote.dlg.as_ref().and_then(|d| d.cs.as_ref()).and_then(|c| c.login.clone()).unwrap_or_default();
+        match macs.iter_mut().find(|m| m.id == sid) { Some(m) => { m.codespace = cs.name.clone(); m.idle_min = cs.idle_min; m.server = true; m.stop_at_ms = stop_at; if !login.is_empty() { m.gh_login = login.clone(); } }
+            None => macs.push(crate::core::store::RemoteMac { id: sid.to_string(), name: name.clone(), last_ms: crate::core::claude::now_ms(), server: true, codespace: cs.name.clone(), idle_min: cs.idle_min, stop_at_ms: stop_at, gh_login: login.clone(), ..Default::default() }) }
         self.persist();
         self.cs_watch(sid, cs, cx);
         if self.remote.dlg.is_some() { return self.remote_connect_as(sid.to_string(), String::new(), cx) }
@@ -430,6 +436,7 @@ impl Workspace {
     /// time read from GitHub.
     fn cs_came_online(&mut self, id: &str, cx: &mut Context<Self>) {
         let Some(m) = self.saved.settings.remote_macs.iter().find(|m| m.id == id && !m.codespace.is_empty()).cloned() else { return };
+        if let Some(x) = self.saved.settings.remote_macs.iter_mut().find(|x| x.id == id) { if !x.reached { x.reached = true; self.persist(); } }
         if crate::core::github::token().is_none() { return }
         cx.spawn(async move |w, cx| {
             let (n2, i2) = (m.codespace.clone(), m.id.clone());
@@ -838,8 +845,7 @@ impl Workspace {
         let no_pw = matches!(st, Some(LinkState::Waiting { no_pw: true }));
         let status: Option<(String, gpui_kit::Hsla)> = if let Some(e) = d.err.as_ref().filter(|_| !d.ssh_open) { Some((e.clone(), t.red)) } else if no_pw { Some(("The other Mac has no password set, so the password is not used: waiting for someone there to click Allow. (Set a password there in Settings → Remote access.)".into(), t.amber)) }
             else if waiting { Some(("Waiting for the other Mac to let you in. Someone there must click Allow.".into(), t.amber)) }
-            else if let Some(n) = d.note.clone() { Some((n, t.mu)) }
-            else if let Some(LinkState::Offline(w)) = &st { Some((format!("Still trying… {w}"), t.amber)) } else if busy { Some(("Connecting…".into(), t.mu)) } else { None };
+            else if let Some(LinkState::Offline(w)) = &st { Some((format!("Still trying… {w}"), t.amber)) } else if busy { Some(("Connecting…".into(), t.mu)) } else if let Some(n) = d.note.clone().filter(|_| d.target.is_none()) { Some((n, t.mu)) } else { None };
         let sect_err = d.err.clone();
         modal.relative().child(probe("rc-dlg")).child(head("Connect to a Mac or server"))
             // its body scrolls (codespaces, an install's output, a password): every button stays in reach

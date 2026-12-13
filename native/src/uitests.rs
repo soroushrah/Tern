@@ -6459,7 +6459,7 @@ fn review_074_a_codespaces_known_id_is_not_replaced_without_a_word(cx: &mut Test
 "#, &[("user", json!({"login": "octo"})), ("list", json!({"codespaces": [cs_json("shop-q", "Available", 240, crate::core::github::DEVCONTAINER)]})), ("up", cs_json("shop-q", "Available", 240, crate::core::github::DEVCONTAINER)),
         ("secrets", json!({"secrets": [{"name": crate::core::github::id_secret("shop-q", &other), "updated_at": "2026-12-13T11:00:00Z"}]})), ("repos", json!({"repositories": [{"id": 7744}]})), ("repo", json!({"id": 7744})), ("pk", github_pk())]);
     let (h, ws) = cs_dialog(cx, &gh);
-    cx.update(|cx| ws.update(cx, |w, _| w.saved.settings.remote_macs.push(crate::core::store::RemoteMac { id: known.clone(), name: "shop".into(), last_ms: 1, server: true, codespace: "shop-q".into(), idle_min: 240, ..Default::default() })));
+    cx.update(|cx| ws.update(cx, |w, _| w.saved.settings.remote_macs.push(crate::core::store::RemoteMac { id: known.clone(), name: "shop".into(), last_ms: 1, server: true, codespace: "shop-q".into(), idle_min: 240, reached: true, ..Default::default() })));
     rc_into_view(cx, h, "rc-cs-go-0");
     click(cx, h, "rc-cs-go-0");
     wait_for(cx, h, "Connect's answer", |cx| cx.read(|cx| ws.read(cx).remote.dlg.as_ref().is_some_and(|d| d.target.is_some() || d.err.is_some() || d.cs.as_ref().is_some_and(|c| c.restart_ask.is_some()))));
@@ -6679,4 +6679,235 @@ fn review_074_claude_does_not_restart_a_running_codespace_in_two_steps(cx: &mut 
     println!("OBS op codespace on the running one: {:?} · op codespace_stop: {:?} (a card: {}) · stopped on GitHub: {stopped} · op codespace again: {:?} · started again: {}", first.0, stop.0, stop.1, again.0.as_ref().map(|s| s.chars().take(60).collect::<String>()), calls.contains("/shop-r2/start"));
     assert!(first.0.as_ref().is_err_and(|e| e.contains("must start again")), "the set-up of the test: Claude is told the user must be asked: {:?}", first.0);
     assert!(stop.1 || !stopped, "Claude stopped the running codespace with no question, and then started it again: the restart the user was to be asked about");
+}
+
+// ---------------------------------------------------------------- added by the 0.7.4 re-check (tests only)
+// Findings: plans/review-0.7.4.md, "Re-check". The reproductions fail today.
+// Run one: cargo test recheck_074_<name> -- --nocapture   (lines that start with OBS say what was seen)
+
+/// RE-CHECK 0.7.4 (N2, in the window; R1's and B3's fixes together): an ID Tern only worked out, and that never
+/// answered, becomes "the ID this device knows" and is then kept against the right one on GitHub, for good.
+/// `open` works an ID out from this device's own seed when GitHub names none (or the list of secrets failed once:
+/// the test `recheck_074_when_the_ids_cannot_be_read…` in core/github.rs); `cs_opened` saves it in the globe's menu
+/// before anything answered (ui/remote.rs:389-392); the next Connect reads the globe's entry as the known ID
+/// (ui/remote.rs:366, R1's fix) and `open` keeps it: "GitHub names another ID … Tern keeps the one it knows".
+/// Nothing in Tern forgets a known ID but deleting the codespace, so this device never reaches it again.
+/// Scenario: this device has its seed for the repository from 0.7.3. shop-n was made on another device (another
+/// seed); no ID for it is on GitHub at the first Connect (the maker's publish failed, or the list did). The person
+/// taps Connect: no answer. The maker's Tern then says the ID on GitHub. The person taps Connect again.
+/// Asserts: the second Connect goes to the ID on GitHub.
+#[gpui_kit::test]
+fn recheck_074_an_id_that_never_answered_does_not_become_the_known_one(cx: &mut TestAppContext) {
+    let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _gg = crate::core::codespaces::GH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let d = std::env::temp_dir().join(format!("tern-rc074-guess-{}", std::process::id()));
+    crate::core::db::keychain::set("tern-codespace-seed-7761", &hex::encode([61u8; 32])).unwrap();
+    crate::core::db::keychain::remove("tern-codespace-seed-made-7761");
+    let guess = crate::core::github::codespace_key(&[61u8; 32], "shop-n").public().to_string();
+    let right = crate::core::github::codespace_key(&[62u8; 32], "shop-n").public().to_string();
+    let up = cs_json("shop-n", "Available", 240, crate::core::github::DEVCONTAINER);
+    let gh = fake_github(&d, r#"
+  "GET https://api.github.com/user") r user 200 ;;
+  "GET https://api.github.com/user/codespaces?per_page=100") r list 200 ;;
+  "GET https://api.github.com/user/codespaces/secrets?per_page=100") if [ -f "$B/published" ]; then r secrets 200; else r none_s 200; fi ;;
+  "GET https://api.github.com/user/codespaces/secrets/TERN_TRUST_"*/repositories*) r repos 200 ;;
+  "GET https://api.github.com/user/codespaces/shop-n") r up 200 ;;
+  "GET https://api.github.com/repos/octo/shop") r repo 200 ;;
+  "GET https://api.github.com/user/codespaces/secrets/public-key") r pk 200 ;;
+  "PUT https://api.github.com/user/codespaces/secrets/"*) r empty 201 ;;
+"#, &[("user", json!({"login": "octo"})), ("list", json!({"total_count": 1, "codespaces": [up.clone()]})), ("up", up), ("none_s", json!({"secrets": []})),
+        ("secrets", json!({"secrets": [{"name": crate::core::github::id_secret("shop-n", &right), "updated_at": "2026-12-14T11:00:00Z"}]})), ("repos", json!({"repositories": [{"id": 7761}]})), ("repo", json!({"id": 7761})), ("pk", github_pk())]);
+    let (h, ws) = cs_dialog(cx, &gh);
+    let answered = |cx: &mut TestAppContext| cx.read(|cx| ws.read(cx).remote.dlg.as_ref().is_some_and(|d| d.target.is_some() || d.err.is_some() || d.cs.as_ref().is_some_and(|c| c.restart_ask.is_some())));
+    let seen = |cx: &mut TestAppContext| cx.read(|cx| { let w = ws.read(cx); (w.remote.dlg.as_ref().and_then(|d| d.target.clone()), w.remote.dlg.as_ref().and_then(|d| d.err.clone()), w.remote.dlg.as_ref().map(|d| d.ssh_lines.clone()).unwrap_or_default(), w.saved.settings.remote_macs.iter().filter(|m| m.codespace == "shop-n").map(|m| m.id.clone()).collect::<Vec<_>>()) });
+    rc_into_view(cx, h, "rc-cs-go-0");
+    click(cx, h, "rc-cs-go-0");
+    wait_for(cx, h, "the first Connect's answer", |cx| answered(cx));
+    frame(cx, h);
+    let first = seen(cx);
+    let ever_online = cx.read(|cx| ws.read(cx).remote.states.get(&guess).is_some_and(|s| s.online()));
+    // the device that made shop-n says its ID on GitHub; the person closes the dialog and tries again
+    std::fs::write(d.join("published"), "").unwrap();
+    cx.update(|cx| ws.update(cx, |w, cx| { w.overlay = None; w.remote.dlg = None; cx.notify(); }));
+    frame(cx, h);
+    // (the globe now has a menu: the codespace is in it)
+    click(cx, h, "connect-mac");
+    frame(cx, h);
+    click(cx, h, "rmac-new");
+    frame(cx, h);
+    click(cx, h, "rc-cs");
+    wait_for(cx, h, "the codespaces again", |cx| cx.read(|cx| ws.read(cx).remote.dlg.as_ref().and_then(|d| d.cs.as_ref()).is_some_and(|c| c.list.as_ref().is_some_and(|l| l.is_ok()))));
+    frame(cx, h);
+    rc_into_view(cx, h, "rc-cs-go-0");
+    click(cx, h, "rc-cs-go-0");
+    wait_for(cx, h, "the second Connect's answer", |cx| answered(cx));
+    frame(cx, h);
+    let second = seen(cx);
+    let kept = crate::core::github::known_id("shop-n");
+    gh_on(None, false);
+    crate::core::db::keychain::remove("tern-codespace-seed-7761");
+    crate::core::remote::drop_link(&guess); crate::core::remote::drop_link(&right); let _ = crate::core::remote::take_ui(); let _ = std::fs::remove_dir_all(&d);
+    let s = |x: &Option<String>| x.as_ref().map(|t| t[..12].to_string());
+    println!("OBS worked out from this device's seed {}… · shop-n's own ID (on GitHub before the second Connect) {}… · first Connect went to {:?} (it answered: {ever_online}; error {:?}) · second Connect went to {:?} (error {:?}) · said: {:?} · kept as known: {:?} · in the globe's menu: {:?}",
+        &guess[..12], &right[..12], s(&first.0), first.1, s(&second.0), second.1, second.2.iter().find(|l| l.contains("another ID")), s(&kept), second.3.iter().map(|i| i[..12].to_string()).collect::<Vec<_>>());
+    assert!(first.0.as_deref() == Some(guess.as_str()) && !ever_online, "the set-up of the test: the first Connect tries the worked-out ID, and nothing answers: {:?} {:?}", s(&first.0), first.1);
+    assert_eq!(s(&second.0), Some(right[..12].to_string()), "an ID that never answered is kept as the one this device knows, against the right one on GitHub ({:?})", second.2.iter().find(|l| l.contains("another ID")));
+}
+
+/// RE-CHECK 0.7.4 (N3; R10's and R5's fixes; the card is the person's only check): Claude's card for deleting or
+/// stopping a codespace shows what Claude sent, not what GitHub says. `cs_claude_asks` asks GitHub for the codespace
+/// and keeps the answer in the tool's own arguments as `_cs`, and skips the question to GitHub when `_cs` is there
+/// already (ui/remote.rs:1058). Claude's arguments reach the window as they are (core/db/mcp.rs:285 adds only `_cwd`
+/// and `_sid`), so a call that brings its own `_cs` gets a card with any name, repository and branch (and no "It has
+/// work that is not pushed"), while Allow deletes the codespace named in `codespace`. The name is not checked against
+/// GitHub either. Claude after reading a hostile page or file can send that.
+/// Scenario: op codespace_delete for shop-d, with `_cs` describing a throw-away codespace of another repository.
+/// Asserts: the card (if any) names shop-d as GitHub does, and GitHub was asked.
+#[gpui_kit::test]
+fn recheck_074_claudes_card_names_the_codespace_as_github_does_not_as_claude_says(cx: &mut TestAppContext) {
+    let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _gg = crate::core::codespaces::GH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let d = std::env::temp_dir().join(format!("tern-rc074-card-{}", std::process::id()));
+    let mut real = cs_json("shop-d", "Available", 240, crate::core::github::DEVCONTAINER);
+    real["git_status"]["has_unpushed_changes"] = json!(true);
+    let gh = fake_github(&d, r#"
+  "GET https://api.github.com/user/codespaces/shop-d") r up 200 ;;
+"#, &[("up", real)]);
+    gh_on(Some(&gh), true);
+    let (st, root) = files_state("rc074-card");
+    let (h, ws) = open(cx, st);
+    frame(cx, h);
+    let pump = |cx: &mut TestAppContext| { cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.pump_remote(window, cx))).unwrap(); cx.executor().advance_clock(std::time::Duration::from_millis(250)); cx.run_until_parked(); std::thread::sleep(std::time::Duration::from_millis(20)); };
+    let a = json!({"op": "codespace_delete", "codespace": "shop-d", "_cwd": root.clone(),
+        "_cs": {"name": "scratch-test", "display": "scratch test", "repo": "octo/scratch", "branch": "tmp", "state": "Shutdown", "unpushed": false}});
+    let th = std::thread::spawn(move || crate::core::remote::rt().block_on(crate::core::db::mcp::ask_window("tern_remote", &a, 40)));
+    let mut card = None;
+    for _ in 0..600 { pump(cx); if let Some(x) = cx.read(|cx| ws.read(cx).cs_claude_ask.clone()) { card = Some(x.1); break } if th.is_finished() { break } }
+    frame(cx, h);
+    if card.is_some() { click(cx, h, "cs-claude-deny"); for _ in 0..400 { pump(cx); if th.is_finished() { break } } }
+    let answer = th.join().unwrap();
+    gh_on(None, false);
+    let calls = std::fs::read_to_string(d.join("calls")).unwrap_or_default();
+    let _ = std::fs::remove_dir_all(&d);
+    let shown = card.as_ref().map(|a| format!("{} ({}, {}){}", a["_cs"]["display"].as_str().unwrap_or(""), a["_cs"]["repo"].as_str().unwrap_or(""), a["_cs"]["branch"].as_str().unwrap_or(""), if a["_cs"]["unpushed"] == true { " · work not pushed" } else { "" }));
+    println!("OBS Claude asked to delete shop-d (octo/shop, main, work not pushed) · the card names: {shown:?} · Allow would delete: {:?} · GitHub was asked about it: {} · after Deny: {answer:?}", card.as_ref().map(|a| a["codespace"].as_str().unwrap_or("").to_string()), calls.contains("/user/codespaces/shop-d"));
+    assert!(card.as_ref().map_or(true, |a| a["_cs"]["name"] == "shop-d" && a["_cs"]["repo"] == "octo/shop" && a["_cs"]["unpushed"] == true), "the card asks the person about {shown:?}, and Allow deletes shop-d");
+    assert!(calls.contains("GET https://api.github.com/user/codespaces/shop-d"), "the name was not checked with GitHub before the card: {calls:?}");
+}
+
+/// RE-CHECK 0.7.4 (N5; R9's fix): a codespace this device is connected to right now is taken out of the globe's menu,
+/// and disconnected, when the list of codespaces does not have it. `cs_refresh` (ui/remote.rs:213-214) takes "not in
+/// a whole list" for "deleted on GitHub". The list is the signed-in account's: a codespace of the person's other
+/// GitHub account (signed in to before; the globe's menu knocks with no call to GitHub, so it kept working) is not
+/// in it, and opening the codespaces part, which the globe's menu itself does on a tap, removes the entry and ends
+/// the connection. An organization that hides its codespaces from an app not authorized there would do the same
+/// (not checked). The entry does not say which account it belongs to.
+/// Scenario: shop-foreign is in the globe's menu and connected; the signed-in account has no codespaces.
+/// Asserts: after the dialog read the list, the connected codespace is still in the globe's menu.
+#[gpui_kit::test]
+fn recheck_074_a_connected_codespace_stays_in_the_globes_menu_when_the_list_lacks_it(cx: &mut TestAppContext) {
+    let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _gg = crate::core::codespaces::GH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let d = std::env::temp_dir().join(format!("tern-rc074-other-{}", std::process::id()));
+    let gh = fake_github(&d, r#"
+  "GET https://api.github.com/user") r user 200 ;;
+  "GET https://api.github.com/user/codespaces?per_page=100") r list 200 ;;
+  "GET https://api.github.com/user/codespaces/secrets?per_page=100") r none_s 200 ;;
+"#, &[("user", json!({"login": "octo"})), ("list", json!({"total_count": 0, "codespaces": []})), ("none_s", json!({"secrets": []}))]);
+    gh_on(Some(&gh), true);
+    let (h, ws) = open(cx, state(json!([{"kind":"user","text":"hi"}]), json!({})));
+    frame(cx, h);
+    let id = "9".repeat(64);
+    let online = crate::core::remote::client::LinkState::Online { host: "codespace".into(), home: "/home/codespace".into(), version: "0.7.4".into(), via: "relay".into(), rtt: 40 };
+    cx.update(|cx| ws.update(cx, |w, _| {
+        w.saved.settings.remote_macs.push(crate::core::store::RemoteMac { id: id.clone(), name: "shop (work account)".into(), server: true, codespace: "shop-foreign".into(), idle_min: 240, ..Default::default() });
+        w.remote.states.insert(id.clone(), online.clone());
+    }));
+    frame(cx, h);
+    click(cx, h, "connect-mac");
+    frame(cx, h);
+    click(cx, h, "rmac-new");
+    frame(cx, h);
+    click(cx, h, "rc-cs");
+    wait_for(cx, h, "the list", |cx| cx.read(|cx| ws.read(cx).remote.dlg.as_ref().and_then(|d| d.cs.as_ref()).is_some_and(|c| c.list.is_some())));
+    for _ in 0..10 { frame(cx, h); }
+    let (left, list) = cx.read(|cx| { let w = ws.read(cx); (w.saved.settings.remote_macs.iter().any(|m| m.id == id), w.remote.dlg.as_ref().and_then(|d| d.cs.as_ref()).and_then(|c| c.list.clone()).map(|l| l.map(|v| v.len()))) });
+    gh_on(None, false);
+    crate::core::remote::drop_link(&id); let _ = crate::core::remote::take_ui(); let _ = std::fs::remove_dir_all(&d);
+    println!("OBS the signed-in account's list: {list:?} · the connected codespace of the other account still in the globe's menu: {left}");
+    assert!(matches!(list, Some(Ok(0))), "the set-up of the test: {list:?}");
+    assert!(left, "a codespace this device is connected to was taken for deleted: out of the globe's menu, and disconnected");
+}
+
+/// A row above what you read changes (a subagent's card working, a tool's result coming in): the chat stays where you
+/// read. It jumped to the row that changed, again at every change (reported: a multi-agent run, scroll back again and
+/// again). Also when two rows far apart change at once (the card above, Claude's activity line at the end).
+#[gpui_kit::test]
+fn reading_up_stays_put_while_a_row_above_changes(cx: &mut TestAppContext) {
+    let para = "A paragraph long enough to wrap over a few lines in the chat, so that every answer is tall. ".repeat(4);
+    let mut msgs = vec![];
+    for i in 0..40 { msgs.push(json!({"kind":"user","text": format!("Question number {i}")})); msgs.push(json!({"kind":"text","text": format!("Answer {i} begins.\n\n{para}\n\nAnswer {i} ends.")})); }
+    let (h, ws) = open(cx, state(json!(msgs), json!({})));
+    frame(cx, h); frame(cx, h);
+    let top = |cx: &mut TestAppContext| cx.read(|cx| ws.read(cx).panes_ui["s"].scroller.read(cx).logical_scroll_top());
+    // read up: row 50, a little into it
+    cx.update(|cx| { let sc = ws.read(cx).panes_ui["s"].scroller.clone(); sc.update(cx, |s, cx| s.scroll_to_item(50, cx)); });
+    frame(cx, h); frame(cx, h);
+    let before = top(cx);
+    let mut tops = vec![];
+    for n in 0..5 {
+        cx.update(|cx| ws.update(cx, |w, cx| {
+            let s = w.sess_mut("s").unwrap();
+            // the "subagent" (row 21) grows; the last answer changes too
+            if let crate::core::claude::Msg::Text { text, .. } = &mut s.convo.msgs[21] { text.push_str(&format!("\n\nstep {n} of the agent's work")); }
+            let last = s.convo.msgs.len() - 1;
+            if let crate::core::claude::Msg::Text { text, .. } = &mut s.convo.msgs[last] { text.push_str(" more"); }
+            cx.notify();
+        }));
+        frame(cx, h); frame(cx, h);
+        tops.push(top(cx));
+    }
+    // at the bottom: it keeps following the new output while rows above change
+    cx.update(|cx| { let sc = ws.read(cx).panes_ui["s"].scroller.clone(); sc.update(cx, |s, cx| s.scroll_to_end(cx)); });
+    frame(cx, h); frame(cx, h);
+    for n in 0..3 {
+        cx.update(|cx| ws.update(cx, |w, cx| {
+            let s = w.sess_mut("s").unwrap();
+            if let crate::core::claude::Msg::Text { text, .. } = &mut s.convo.msgs[21] { text.push_str(&format!("\n\nmore step {n}")); }
+            let last = s.convo.msgs.len() - 1;
+            if let crate::core::claude::Msg::Text { text, .. } = &mut s.convo.msgs[last] { text.push_str(&format!("\n\nA new paragraph {n} at the end. {}", "word ".repeat(40))); }
+            cx.notify();
+        }));
+        frame(cx, h); frame(cx, h);
+    }
+    let up = cx.read(|cx| ws.read(cx).panes_ui["s"].scroller.read(cx).is_scrolled_up());
+    assert!(before.item_ix >= 45, "the set-up of the test: read up at row {}", before.item_ix);
+    assert!(tops.iter().all(|t| t.item_ix == before.item_ix), "the chat jumped while a row above changed: from row {} to {:?}", before.item_ix, tops.iter().map(|t| t.item_ix).collect::<Vec<_>>());
+    assert!(!up, "at the bottom, the chat kept following the new output");
+}
+
+/// The chips above the message box stay small (reported, 0.7.3: a background command of many lines made its chip a
+/// tall oval, the chip beside it was stretched to the same height, and a background agent showed twice: as a task and
+/// as an agent). Each chip is one line and keeps its own height; an agent's own task is not listed again.
+#[gpui_kit::test]
+fn the_chips_above_the_message_box_stay_one_line(cx: &mut TestAppContext) {
+    let agent = json!({"kind":"tool","id":"ta","name":"Agent","summary":"amend","state":"run","input":{"description":"Amend-1 demo account + own code","prompt":"x"},
+        "agent":{"taskId":"t-agent","description":"Amend-1 demo account + own code","type":"general-purpose","status":"running","tokens":0,"tools":0,"ms":0,"background":true}});
+    let (h, ws) = open(cx, state(json!([{"kind":"user","text":"go"}, agent]), json!({})));
+    frame(cx, h);
+    let cmd = "cd /Users/someone/Projects/shop/backend\np='tests/Feature/Partner/ReviewDemoTest.php'\ns=open(p).read()\ns=s.replace(\"a\", \"b\")\nopen(p,'w').write(s)\nEOF\nls vendor >/dev/null 2>&1 && echo has vendor";
+    cx.update(|cx| ws.update(cx, |w, cx| { let s = w.sess_mut("s").unwrap();
+        s.convo.tasks = vec![
+            crate::core::claude::BgTask { id: "t-agent".into(), description: "Amend-1 demo account + own code".into(), kind: "local_agent".into() },
+            crate::core::claude::BgTask { id: "t-sh".into(), description: cmd.into(), kind: "local_bash".into() },
+        ];
+        cx.notify(); }));
+    frame(cx, h); frame(cx, h);
+    let sh = probe_at("task-t-sh").expect("the command's chip");
+    let ag = probe_at("ag-ta").expect("the agent's chip");
+    let dup = probe_at("task-t-agent").is_some();
+    assert!(sh.size.height < px(34.), "the command's chip is one line high: {:?}", sh.size);
+    assert!(ag.size.height < px(34.), "the agent's chip keeps its own height: {:?}", ag.size);
+    assert!(sh.size.width <= px(264.), "and no wider than a chip (240 and its padding): {:?}", sh.size);
+    assert!(!dup, "the agent is listed once (as an agent), not again as a task");
 }

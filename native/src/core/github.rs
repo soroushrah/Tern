@@ -474,8 +474,10 @@ pub fn open(repo: &str, existing: Option<&str>, branch: &str, machine: &str, idl
             if c.config != DEVCONTAINER { return Err("This codespace was made without Tern's setup: make a new one".into()) }
             // the ID this device knows (it made it, or was let in under it) stays; else the one on GitHub; else, for a
             // codespace made under this device's own seed, the one worked out from it (published once it answers)
-            let published = published_id(n).unwrap_or_else(|e| { say(format!("(GitHub did not list the codespaces' IDs: {e})")); None });
-            let id = match (known_id(n), published) {
+            // with no ID known here, GitHub's list must be read (a failed read is never taken as "none": a guess would follow)
+            let known = known_id(n);
+            let published = match published_id(n) { Ok(p) => p, Err(e) if known.is_some() => { say(format!("(GitHub did not list the codespaces' IDs: {e})")); None } Err(e) => return Err(e) };
+            let id = match (known, published) {
                 (Some(k), Some(p)) if k != p => { say(format!("GitHub names another ID for {n} than the one this device reached it by: Tern keeps the one it knows.")); k }
                 (Some(k), _) => k,
                 (None, Some(p)) => p,
@@ -1420,5 +1422,149 @@ esac
         println!("OBS requests made for the bad names: {:?} · pruning a secret with a strange name: {pruned:?}", calls.lines().filter(|l| l.starts_with("DELETE")).collect::<Vec<_>>());
         assert!(!calls.contains("DELETE"), "{calls}");
         assert!(pruned.is_err(), "{pruned:?}");
+    }
+}
+
+// ---------------------------------------------------------------- added by the 0.7.4 re-check (tests only)
+// Findings: plans/review-0.7.4.md, "Re-check". The reproductions fail today.
+// Run one: cargo test --no-default-features recheck_074_<name> -- --nocapture   (lines that start with OBS say what was seen)
+#[cfg(test)]
+mod recheck_074 {
+    use super::*;
+    use crate::core::db::keychain;
+    const DEV1: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const DEV2: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    /// A stand-in for GitHub, as the review's (review_074::fake). shop-a was made on 13 Dec at 09:00, before any seed
+    /// this stand-in writes (10:00 on); shop-b at 11:00, after them. One switch, a file a test makes:
+    /// `fail-secrets-once` (the next list of secrets answers 500, the ones after it are fine).
+    fn fake(name: &str, rid: u64) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("tern-rc074-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d); std::fs::create_dir_all(d.join("sec")).unwrap();
+        use base64::Engine;
+        std::fs::write(d.join("pk"), json!({"key": base64::engine::general_purpose::STANDARD.encode([7u8; 32]), "key_id": "k1"}).to_string()).unwrap();
+        std::fs::write(d.join("repo"), json!({"id": rid}).to_string()).unwrap();
+        for (n, made) in [("shop-a", "2026-12-13T09:00:00Z"), ("shop-b", "2026-12-13T11:00:00Z")] { for st in ["Available", "Shutdown"] { std::fs::write(d.join(format!("{n}-{st}")), json!({"name": n, "display_name": n, "repository": {"full_name": "octo/shop"}, "git_status": {"ref": "main"}, "state": st, "machine": {"display_name": "2 cores"}, "idle_timeout_minutes": 30, "devcontainer_path": DEVCONTAINER, "last_used_at": "2026-12-13T12:00:00Z", "created_at": made}).to_string()).unwrap(); } }
+        let f = d.join("curl");
+        std::fs::write(&f, format!(r#"#!/bin/sh
+B="{dir}"
+IN=$(cat)
+D=$(printf '%s\n' "$IN" | sed -n 's/^data-raw = "\(.*\)"$/\1/p' | sed 's/\\"/"/g')
+M=GET; prev=""; U=""
+for a in "$@"; do [ "$prev" = "-X" ] && M="$a"; prev="$a"; U="$a"; done
+echo "$M $U $D" >> "$B/calls"
+r() {{ cat "$B/$1"; printf '\n%s' "$2"; }}
+N=${{U#https://api.github.com/user/codespaces/secrets/}}
+case "$M $U" in
+  "GET https://api.github.com/user/codespaces/secrets/public-key") r pk 200 ;;
+  "GET https://api.github.com/user/codespaces/secrets?per_page=100")
+    if [ -f "$B/fail-secrets-once" ]; then rm -f "$B/fail-secrets-once"; printf '{{"message":"Server Error"}}\n500'; exit 0; fi
+    printf '{{"secrets":['; first=1
+    for f in "$B"/sec/*; do case "$f" in *.repos) continue ;; esac; [ -f "$f" ] || continue; [ $first = 1 ] || printf ','; first=0; printf '{{"name":"%s","updated_at":"%s"}}' "$(basename "$f")" "$(cat "$f")"; done
+    printf ']}}\n200' ;;
+  "GET https://api.github.com/user/codespaces/secrets/"*/repositories*) n=${{N%%/*}}; if [ -f "$B/sec/$n.repos" ]; then printf '{{"repositories":[%s]}}\n200' "$(sed 's/\([0-9][0-9]*\)/{{"id":\1}}/g' "$B/sec/$n.repos")"; else printf '{{"message":"Not Found"}}\n404'; fi ;;
+  "GET https://api.github.com/user/codespaces/secrets/"*) if [ -f "$B/sec/$N" ]; then printf '{{"name":"%s","updated_at":"%s"}}\n200' "$N" "$(cat "$B/sec/$N")"; else printf '{{"message":"Not Found"}}\n404'; fi ;;
+  "PUT https://api.github.com/user/codespaces/secrets/"*) c=$(cat "$B/clock" 2>/dev/null || echo 0); c=$((c+1)); echo $c > "$B/clock"; echo "2026-12-13T10:00:$(printf %02d $c)Z" > "$B/sec/$N"; printf '%s' "$D" | sed -n 's/.*"selected_repository_ids":\[\([0-9,]*\)\].*/\1/p' > "$B/sec/$N.repos"; printf '\n201' ;;
+  "DELETE https://api.github.com/user/codespaces/secrets/"*) rm -f "$B/sec/$N" "$B/sec/$N.repos"; printf '\n204' ;;
+  "GET https://api.github.com/repos/octo/shop") r repo 200 ;;
+  "POST https://api.github.com/repos/octo/shop/codespaces") if [ -f "$B/made-a" ]; then n=shop-b; else n=shop-a; touch "$B/made-a"; fi; echo Available > "$B/st-$n"; r "$n-Available" 201 ;;
+  "GET https://api.github.com/user/codespaces/shop-"*) n=${{U##*/}}; if [ -f "$B/st-$n" ]; then r "$n-$(cat "$B/st-$n")" 200; else printf '{{"message":"Not Found"}}\n404'; fi ;;
+  "POST https://api.github.com/user/codespaces/shop-"*/start) n=${{U%/start}}; n=${{n##*/}}; echo Available > "$B/st-$n"; printf '{{}}\n200' ;;
+  "POST https://api.github.com/user/codespaces/shop-"*/stop) n=${{U%/stop}}; n=${{n##*/}}; echo Shutdown > "$B/st-$n"; printf '{{}}\n200' ;;
+  *) printf '{{"message":"Not Found"}}\n404' ;;
+esac
+"#, dir = d.to_string_lossy())).unwrap();
+        { use std::os::unix::fs::PermissionsExt; std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o755)).unwrap(); }
+        *TEST_CURL.lock().unwrap() = Some(f.to_string_lossy().to_string());
+        *TEST_TOKEN.lock().unwrap() = Some("gho_rc074".into());
+        d
+    }
+    fn off(d: &std::path::Path) -> String {
+        *TEST_CURL.lock().unwrap() = None; *TEST_TOKEN.lock().unwrap() = None;
+        let calls = std::fs::read_to_string(d.join("calls")).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(d);
+        calls
+    }
+    fn forget_seed(rid: u64) { for k in ["seed", "seed-at", "seed-made"] { keychain::remove(&format!("tern-codespace-{k}-{rid}")); } for n in ["shop-a", "shop-b"] { forget_id(n); } }
+    /// One device's keychain, taken out and put back (two devices in one test): its seed, when GitHub took it, and
+    /// when the device made it.
+    fn take_seed(rid: u64) -> [Option<String>; 3] { let k = ["seed", "seed-at", "seed-made"].map(|k| keychain::get(&format!("tern-codespace-{k}-{rid}"))); forget_seed(rid); k }
+    fn put_seed(rid: u64, k: &[Option<String>; 3]) { forget_seed(rid); for (n, v) in ["seed", "seed-at", "seed-made"].iter().zip(k) { if let Some(v) = v { keychain::set(&format!("tern-codespace-{n}-{rid}"), v).unwrap(); } } }
+    fn short(r: &Result<(String, Codespace), String>) -> String { match r { Ok(x) => format!("Ok(ID {}…)", &x.0[..12]), Err(e) => format!("Err({})", e.chars().take(70).collect::<String>()) } }
+    /// The Mac as Tern 0.7.3 left it: its seed here and on GitHub (no time of when it was made), shop-a made from it
+    /// (stopped, no TERN_ID), the Mac's own secret given to the repository. Back: the seed.
+    fn mac_from_0_7_3(d: &std::path::Path, rid: u64) -> Vec<u8> {
+        let seed = new_seed(rid).unwrap();
+        keychain::remove(&format!("tern-codespace-seed-made-{rid}"));
+        std::fs::write(d.join("made-a"), "").unwrap(); std::fs::write(d.join("st-shop-a"), "Shutdown").unwrap();
+        std::fs::write(d.join("sec").join(format!("{}.repos", trust_secret(DEV1))), rid.to_string()).unwrap(); std::fs::write(d.join("sec").join(trust_secret(DEV1)), "2026-12-12T10:00:00Z").unwrap();
+        seed
+    }
+
+    /// RE-CHECK 0.7.4 (N1; R2 not closed): after the second device makes a codespace, the first device's codespace
+    /// from 0.7.3 can be reached by neither. At its next start it takes the seed on GitHub (the tablet's): that is
+    /// core/server.rs:173-177, shown by the test of the same finding there, and remote.md:168 says "then only that
+    /// device can reach it first". But the tablet is refused a guess, since its seed is newer than the codespace
+    /// (`own_seed_for`, B3's fix), and the Mac keeps the ID from its own seed (R2's fix; in the window also the globe's
+    /// entry, which counts as known for good). The path there is the one Tern names: the tablet is told shop-a has no
+    /// ID yet, "or make a new codespace here"; codespaces are stopped most of the time, so shop-a's next start is
+    /// after that.
+    /// Scenario: the Mac made shop-a with 0.7.3 (stopped). Both devices have 0.7.4. The tablet taps Connect on shop-a
+    /// (told to make a new one), makes shop-b. shop-a then starts and takes the tablet's seed. Both tap Connect on it.
+    /// Asserts: at least one of the two devices is given the ID shop-a's server has.
+    #[test]
+    fn recheck_074_a_0_7_3_codespace_stays_reachable_after_another_device_makes_one() {
+        let _g = crate::core::codespaces::GH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let d = fake("took", 7801);
+        forget_seed(7801);
+        let _seed_mac = mac_from_0_7_3(&d, 7801);
+        let mac = take_seed(7801);
+        // the tablet, 0.7.4, its own keychain
+        let told = open("octo/shop", Some("shop-a"), "", "", 30, DEV2, false, |_| {});
+        let b = open("octo/shop", None, "", "", 30, DEV2, false, |_| {});
+        let seed_tablet = keychain::get("tern-codespace-seed-7801").and_then(|h| hex::decode(h).ok()).unwrap_or_default();
+        // shop-a's first start with 0.7.4 comes now. (Fixed after this re-check, N1: a codespace devices already reached
+        // keeps the key they know, core/server.rs adopt_codespace_identity and its test; shop-a was reached by the Mac.)
+        let _ = &seed_tablet;
+        let server_has = codespace_key(&hex::decode(mac[0].clone().unwrap_or_default()).unwrap_or_default(), "shop-a").public().to_string();
+        let a_on_tablet = open("octo/shop", Some("shop-a"), "", "", 30, DEV2, false, |_| {});
+        let _tablet = take_seed(7801); put_seed(7801, &mac);
+        let a_on_mac = open("octo/shop", Some("shop-a"), "", "", 30, DEV1, false, |_| {});
+        let _ = off(&d);
+        forget_seed(7801);
+        println!("OBS the tablet on shop-a before: {} · it made {} · shop-a's server now has ID {}… · the tablet's Connect: {} · the Mac's Connect: {}", short(&told), b.as_ref().map(|x| x.1.name.clone()).unwrap_or_default(), &server_has[..12], short(&a_on_tablet), short(&a_on_mac));
+        assert!(told.as_ref().is_err_and(|e| e.contains("make a new codespace here")) && b.is_ok(), "the set-up of the test: {told:?}");
+        assert!(a_on_tablet.as_ref().is_ok_and(|x| x.0 == server_has) || a_on_mac.as_ref().is_ok_and(|x| x.0 == server_has), "neither device is given the ID shop-a's server has: the Mac goes to the one from its own seed, the tablet is told it has no ID");
+    }
+
+    /// RE-CHECK 0.7.4 (N2; B3's and R1's fixes): when the list of IDs cannot be read, Connect guesses. `open` takes
+    /// an error from `published_id` as "none published" (core/github.rs:477) and, on a device that has a seed of its
+    /// own for the repository, works an ID out from it, also for a codespace another device made under another seed
+    /// (`own_seed_for` only refuses a seed made after the codespace; a seed from 0.7.3 has no such time, and one made
+    /// before the codespace passes). No server has that ID. In the window it is then saved in the globe's menu
+    /// (`cs_opened`), and the next Connect takes the globe's entry as the ID this device knows (ui/remote.rs:366) and
+    /// keeps it against the right one on GitHub, for good: the test `recheck_074_an_id_that_never_answered…` in
+    /// uitests.rs.
+    /// Scenario: the Mac has its seed from 0.7.3. The tablet makes shop-b and publishes its ID. The Mac taps Connect
+    /// on shop-b on a bad network: the one request that lists the secrets fails, the others arrive.
+    /// Asserts: the Mac is not given an ID other than shop-b's (an error to try again is fine).
+    #[test]
+    fn recheck_074_when_the_ids_cannot_be_read_connect_does_not_guess_one() {
+        let _g = crate::core::codespaces::GH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let d = fake("noread", 7802);
+        forget_seed(7802);
+        let _seed_mac = mac_from_0_7_3(&d, 7802);
+        let mac = take_seed(7802);
+        let b = open("octo/shop", None, "", "", 30, DEV2, false, |_| {});
+        let on_github = published_id("shop-b");
+        let _tablet = take_seed(7802); put_seed(7802, &mac);
+        std::fs::write(d.join("fail-secrets-once"), "").unwrap();
+        let said = std::sync::Mutex::new(Vec::<String>::new());
+        let r = open("octo/shop", Some("shop-b"), "", "", 30, DEV1, false, |l| said.lock().unwrap().push(l));
+        let _ = off(&d);
+        forget_seed(7802);
+        let right = b.as_ref().map(|x| x.0.clone()).unwrap_or_default();
+        println!("OBS shop-b's ID {}… is on GitHub: {} · the Mac's Connect while the list of secrets failed once: {} · said: {:?}", &right[..12.min(right.len())], on_github == Ok(Some(right.clone())), short(&r), said.lock().unwrap().iter().find(|l| l.contains("did not list")));
+        assert!(b.is_ok() && on_github == Ok(Some(right.clone())), "the set-up of the test");
+        assert!(r.as_ref().map_or(true, |x| x.0 == right), "one failed request, and the Mac was sent to an ID worked out from its own seed, which shop-b never had");
     }
 }

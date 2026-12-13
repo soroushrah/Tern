@@ -89,3 +89,10 @@ When a new bug is reported and fixed, add it here in the same change.
     last ones are on their way go together in one message; language servers' input the same (0.7.3: each key waited
     for the server's answer, 3 to 10 keys a second through a relay, and the terminal seemed to lag and freeze).
     Test: `a_remote_terminal_keeps_up_with_typing_on_a_far_server`.
+33. **The chat stays where you read.** A row above what you read changing (a subagent's card working in a multi-agent
+    run, a tool's result, Claude's activity line) never moves the chat; at the bottom it keeps following new output
+    (it jumped to the changing row at every change, 0.7.3). Test: `reading_up_stays_put_while_a_row_above_changes`.
+34. **The chips above the message box stay small.** Agents and background tasks are one-line chips of their own
+    height, cut with "…"; a background command of many lines shows its first line; an agent shows once (a background
+    command made its chip a tall oval and stretched the one beside it, and an agent showed twice, 0.7.3). Test:
+    `the_chips_above_the_message_box_stay_one_line`.
