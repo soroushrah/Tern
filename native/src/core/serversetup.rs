@@ -57,7 +57,6 @@ pub fn pairing_in(line: &str) -> Option<String> {
 /// Install (or update) Tern Server over SSH with the user's keys, each line of output to `on_line`; the pairing string.
 /// Err("password") when the server wants a password and none was given (or it was wrong).
 pub fn ssh_install(target: &str, password: Option<&str>, on_line: impl Fn(String)) -> Result<String, String> {
-    use std::io::BufRead;
     let mut args = vec!["-o".to_string(), "ConnectTimeout=15".into(), "-o".into(), "StrictHostKeyChecking=accept-new".into()];
     let mut cmd = std::process::Command::new(ssh_bin());
     // the password through ssh's own askpass: a script that reads it from its environment, deleted when ssh is done
@@ -78,25 +77,29 @@ pub fn ssh_install(target: &str, password: Option<&str>, on_line: impl Fn(String
     }
     args.extend(ssh_args(target)?);
     args.push(install_command());
-    let spawned = cmd.args(&args).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn();
-    let clean = |d: &Option<std::path::PathBuf>| if let Some(d) = d { let _ = std::fs::remove_dir_all(d); };
-    let mut child = match spawned { Ok(c) => c, Err(e) => { clean(&askpass); return Err(format!("Could not run ssh: {e}")) } };
-    let err = child.stderr.take().map(|e| std::thread::spawn(move || { let mut s = String::new(); for l in std::io::BufReader::new(e).lines().map_while(Result::ok) { s.push_str(&l); s.push('\n'); } s }));
-    let mut pairing = None;
-    for l in std::io::BufReader::new(child.stdout.take().unwrap()).lines().map_while(Result::ok) {
-        if let Some(p) = pairing_in(&l) { pairing = Some(p); }
-        // (the QR code's lines are left out of the progress)
-        if !l.contains('█') && !l.contains('▀') && !l.contains('▄') && !l.trim().is_empty() { on_line(l); }
-    }
-    let st = child.wait();
-    clean(&askpass);
-    let st = st.map_err(|e| e.to_string())?;
-    let err = err.and_then(|t| t.join().ok()).unwrap_or_default();
+    cmd.args(&args);
+    let r = run_install(cmd, on_line);
+    if let Some(d) = &askpass { let _ = std::fs::remove_dir_all(d); }
+    let (pairing, err, code) = r.map_err(|e| format!("Could not run ssh: {e}"))?;
     if let Some(p) = pairing { return Ok(p) }
     if err.contains("Permission denied") || err.contains("password") { return Err("password".into()) }
     if err.contains("Host key verification failed") { return Err("The server's host key changed since you last connected (ssh refuses it). Check it, then remove the old one with: ssh-keygen -R <host>".into()) }
     let msg = err.lines().filter(|l| !l.trim().is_empty()).last().unwrap_or("").trim().to_string();
-    Err(if msg.is_empty() { format!("The install did not finish (ssh exit {})", st.code().unwrap_or(-1)) } else { msg })
+    Err(if msg.is_empty() { format!("The install did not finish (ssh exit {code})") } else { msg })
+}
+/// Run an install command (ssh, gh codespace ssh): each line of its output to `on_line` (not the QR code), and the
+/// pairing string it printed, what it said on stderr, its exit code.
+pub fn run_install(mut cmd: std::process::Command, on_line: impl Fn(String)) -> Result<(Option<String>, String, i32), String> {
+    use std::io::BufRead;
+    let mut child = cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().map_err(|e| e.to_string())?;
+    let err = child.stderr.take().map(|e| std::thread::spawn(move || { let mut s = String::new(); for l in std::io::BufReader::new(e).lines().map_while(Result::ok) { s.push_str(&l); s.push('\n'); } s }));
+    let mut pairing = None;
+    for l in std::io::BufReader::new(child.stdout.take().unwrap()).lines().map_while(Result::ok) {
+        if let Some(p) = pairing_in(&l) { pairing = Some(p); }
+        if !l.contains('█') && !l.contains('▀') && !l.contains('▄') && !l.trim().is_empty() { on_line(l); }
+    }
+    let code = child.wait().map(|s| s.code().unwrap_or(-1)).unwrap_or(-1);
+    Ok((pairing, err.and_then(|t| t.join().ok()).unwrap_or_default(), code))
 }
 
 // ---------------------------------------------------------------- your Claude setup

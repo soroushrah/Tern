@@ -103,7 +103,12 @@ pub struct RemoteMac { pub id: String, pub name: String, #[serde(default)] pub l
     /// a Tern Server's address (host:port, from its pairing string): reached there directly, without any lookup
     #[serde(default, skip_serializing_if = "String::is_empty")] pub addr: String,
     /// a Tern Server (not a Mac with Tern's window): says "server" in Tern
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub server: bool }
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub server: bool,
+    /// a GitHub codespace's name (0.6.8): connecting starts it again when it was stopped
+    #[serde(default, skip_serializing_if = "String::is_empty")] pub codespace: String,
+    /// minutes with nobody connected before GitHub stops it
+    #[serde(default, skip_serializing_if = "is_zero")] pub idle_min: u32 }
+fn is_zero(n: &u32) -> bool { *n == 0 }
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct Sounds { #[serde(default)] pub push: String, #[serde(default)] pub tag: String, #[serde(default)] pub mr: String }
 impl Sounds {
