@@ -124,7 +124,7 @@ pub struct Service { pub ep: iroh::Endpoint, host: Mutex<Option<Host>>, links: M
 
 /// Settings → Remote access: n0's servers (lookup and relay) are used for Macs outside this network. Off: Tern never
 /// contacts them, and only Macs on the same network can be reached (read when the network side starts).
-pub fn servers_on() -> bool { if cfg!(test) { return false } super::store::load_quiet().map(|s| s.settings.remote_servers).unwrap_or(true) } // tests: this Mac only, never n0's servers
+pub fn servers_on() -> bool { if cfg!(test) { return std::env::var("TERN_LIVE_RELAYS").is_ok_and(|v| v == "1") } super::store::load_quiet().map(|s| s.settings.remote_servers).unwrap_or(true) } // tests: this Mac only, never n0's servers
 static SVC: Mutex<Option<Arc<Service>>> = Mutex::new(None);
 /// Tern Servers' addresses (from their pairing strings, kept with the known machines): reached there directly.
 static ADDRS: Mutex<Option<HashMap<String, std::net::SocketAddr>>> = Mutex::new(None);

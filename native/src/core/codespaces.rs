@@ -25,6 +25,8 @@ pub struct Codespace {
     /// minutes with nobody connected before GitHub stops it
     #[serde(default)] pub idle_min: u32,
     #[serde(default)] pub last_used: String,
+    /// the dev container configuration it was made from (Tern's: github::DEVCONTAINER)
+    #[serde(default)] pub config: String,
 }
 
 /// The gh program (tests: a stand-in).
@@ -70,7 +72,7 @@ pub fn list() -> Result<Vec<Codespace>, String> {
         state: c["state"].as_str().unwrap_or("").into(),
         machine: c["machine"]["display_name"].as_str().unwrap_or("").into(),
         idle_min: c["idle_timeout_minutes"].as_u64().unwrap_or(30) as u32,
-        last_used: c["last_used_at"].as_str().unwrap_or("").into(),
+        last_used: c["last_used_at"].as_str().unwrap_or("").into(), config: c["devcontainer_path"].as_str().unwrap_or("").into(),
     }).filter(|c| !c.name.is_empty()).collect())
 }
 /// The machine sizes a repository may use: (name, what it is, e.g. "4 cores, 16 GB RAM, 32 GB storage").
@@ -108,7 +110,7 @@ pub fn stop(name: &str) -> Result<(), String> { name_ok(name)?; run(&["codespace
 /// already there: started if it is not running (a codespace that was stopped), and a pairing string.
 pub fn setup_command() -> String {
     let install = crate::core::serversetup::install_command();
-    format!("export TERN_SERVER_DIR={STATE_DIR}; mkdir -p {STATE_DIR}; TS=\"$HOME/.local/bin/tern-server\"; \
+    format!("export TERN_SERVER_DIR={STATE_DIR}; mkdir -p {STATE_DIR} \"$HOME/.local/bin\"; echo {STATE_DIR} > \"$HOME/.local/bin/tern-server.dir\"; TS=\"$HOME/.local/bin/tern-server\"; \
         if [ -x \"$TS\" ]; then \"$TS\" status 2>/dev/null | grep -q '^Running' || \"$TS\" service install; \"$TS\" pair; else {install}; fi")
 }
 /// Install or start Tern Server in a codespace (it starts the codespace if it is stopped; takes a minute then): the

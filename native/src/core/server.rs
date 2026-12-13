@@ -21,6 +21,9 @@ pub const DEFAULT_PORT: u16 = 47490;
 /// Where a Tern Server keeps everything (TERN_SERVER_DIR, else ~/.tern/server).
 pub fn dir() -> PathBuf {
     if let Ok(d) = std::env::var("TERN_SERVER_DIR") { return PathBuf::from(d) }
+    // set up with its folder elsewhere (a codespace keeps it in /workspaces): a file next to the program says where,
+    // so every tern-server command typed later finds the same server
+    if let Some(d) = std::env::current_exe().ok().and_then(|e| std::fs::read_to_string(e.with_file_name("tern-server.dir")).ok()).map(|d| d.trim().to_string()).filter(|d| d.starts_with('/')) { return PathBuf::from(d) }
     Path::new(&std::env::var("HOME").unwrap_or_else(|_| "/".into())).join(".tern/server")
 }
 /// Its settings (server.json).
@@ -149,6 +152,17 @@ const HELP: &str = "Tern Server: your projects, terminals and Claude Code on thi
   tern-server address <host:port>  the address put in pairing strings (a server behind NAT: its public one; auto: its own)
   tern-server run                  serve now, in this terminal (what the service runs)";
 
+/// The identity a Tern window made for this codespace's server (TERN_SERVER_KEY_<repo id>, a Codespaces secret): kept
+/// as this server's key, so the window knows its ID before it starts.
+fn adopt_codespace_identity(dir: &std::path::Path) {
+    let Some(hexkey) = std::env::vars().find(|(k, _)| k.starts_with("TERN_SERVER_KEY_")).map(|(_, v)| v.trim().to_string()) else { return };
+    let Ok(b) = hex::decode(&hexkey) else { return }; if b.len() != 32 { return }
+    let f = dir.join("key");
+    if std::fs::read(&f).is_ok_and(|x| x == b) { return }
+    let _ = std::fs::create_dir_all(dir);
+    let tmp = dir.join("key.tmp");
+    if std::fs::write(&tmp, &b).is_ok() { use std::os::unix::fs::PermissionsExt; let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600)); let _ = std::fs::rename(tmp, f); log("this codespace's identity is the one Tern made for it"); }
+}
 /// Serve until stopped.
 fn run() -> Result<(), String> {
     std::fs::create_dir_all(dir()).map_err(|e| e.to_string())?;
@@ -157,6 +171,8 @@ fn run() -> Result<(), String> {
     unsafe { libc::signal(libc::SIGTERM, on_stop as usize); libc::signal(libc::SIGINT, on_stop as usize); }
     if unsafe { libc::geteuid() } == 0 { log("warning: running as root — every paired device can do anything on this machine. Run it as a normal user (the projects' owner)."); }
     let cfg = load_cfg();
+    // in a codespace set up from Tern: the identity the device made for it (a Codespaces secret)
+    adopt_codespace_identity(&crate::core::remote::dir());
     *crate::core::remote::SERVER_NET.lock().unwrap() = Some(crate::core::remote::ServerNet { port: cfg.port, relays: cfg.relays });
     let name = cfg.name.clone().unwrap_or_else(crate::core::remote::computer_name);
     let host = crate::core::remote::serve_as_server(name.clone(), cfg.lan, move |e| {
@@ -172,6 +188,9 @@ fn run() -> Result<(), String> {
             HostEv::Ask { .. } | HostEv::AskEnded { .. } => {}
         }
     })?;
+    // and the devices it lets in without a pairing code (the person's own, named in Codespaces secrets): owners
+    let trust: Vec<String> = std::env::vars().filter(|(k, _)| k.starts_with("TERN_TRUST_")).map(|(_, v)| v.trim().to_lowercase()).filter(|v| v.len() == 64 && v.chars().all(|c| c.is_ascii_hexdigit())).collect();
+    if !trust.is_empty() { host.update(|c| { let now = now_ms(); for id in &trust { c.trust(id, "Your device (GitHub)", now); if let Some(t) = c.trusted.iter_mut().find(|t| &t.id == id) { t.role = "owner".into(); } } }); log(&format!("{} device(s) of the codespace's owner let in", trust.len())); }
     // Claude's Tern tools on this machine reach the server here (their own process asks over this socket)
     crate::core::db::mcp::listen();
     // webhooks of the automations of its projects (/hook/<token>, on every address; behind NAT a tunnel brings them)

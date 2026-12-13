@@ -83,6 +83,10 @@ pub struct CsUi {
     pub machine: String,
     /// the codespace being created, started or set up
     pub busy: Option<String>,
+    /// the GitHub account Tern works as (None: not signed in yet, or not read yet)
+    pub login: Option<String>,
+    /// asking first: add Tern's dev container configuration to this repository (then: an existing codespace, or new)
+    pub setup_ask: Option<(String, Option<String>)>,
 }
 
 impl Workspace {
@@ -172,38 +176,115 @@ impl Workspace {
         let Some(d) = self.remote.dlg.as_mut() else { return };
         let repo = cx.new(|cx| InputState::new(window, cx).placeholder("owner/repository for a new codespace"));
         let branch = cx.new(|cx| InputState::new(window, cx).placeholder("Branch (its default if empty)"));
-        d.cs = Some(CsUi { list: None, repo, branch, machines: None, machine: String::new(), busy: None });
-        self.cs_refresh(cx);
+        d.cs = Some(CsUi { list: None, repo, branch, machines: None, machine: String::new(), busy: None, login: None, setup_ask: None });
+        if crate::core::github::token().is_some() { self.cs_refresh(cx); }
     }
     fn cs_refresh(&mut self, cx: &mut Context<Self>) {
         cx.spawn(async move |w, cx| {
-            let r = cx.background_executor().spawn(async move { crate::core::codespaces::list() }).await;
-            let _ = w.update(cx, |w, cx| { if let Some(c) = w.remote.dlg.as_mut().and_then(|d| d.cs.as_mut()) { c.list = Some(r); } cx.notify(); });
+            let r = cx.background_executor().spawn(async move { let who = crate::core::github::who(); (who, crate::core::github::list()) }).await;
+            let _ = w.update(cx, |w, cx| { if let Some(c) = w.remote.dlg.as_mut().and_then(|d| d.cs.as_mut()) { c.login = r.0.ok(); c.list = Some(r.1); } cx.notify(); });
         }).detach();
     }
-    /// Start (if stopped), install or start Tern Server there, then connect: one tap.
-    pub fn cs_connect(&mut self, name: &str, idle_min: u32, cx: &mut Context<Self>) {
-        let Some(d) = self.remote.dlg.as_mut() else { return };
-        if let Some(c) = d.cs.as_mut() { if c.busy.is_some() { return } c.busy = Some(name.to_string()); }
-        d.err = None; d.ssh_lines = vec![format!("Starting {name} and Tern Server in it (a stopped codespace takes a minute)…")];
-        let n2 = name.to_string();
-        let name = name.to_string();
-        self.with_progress(move |say| crate::core::codespaces::ensure_server(&n2, say).map(|p| {
-                // a new one: its idle time as GitHub set it
-                let idle = if idle_min > 0 { idle_min } else { crate::core::codespaces::list().ok().and_then(|v| v.into_iter().find(|c| c.name == n2)).map(|c| c.idle_min).unwrap_or(30) };
-                (p, idle) }), move |w, r, cx| {
-                if let Some(c) = w.remote.dlg.as_mut().and_then(|d| d.cs.as_mut()) { c.busy = None; }
-                match r {
-                    Ok((pairing, idle_min)) => {
-                        w.cs_remember(&pairing, &name, idle_min);
-                        if let Some(d) = w.remote.dlg.as_mut() { d.ssh_lines.push("Tern Server is running there. Connecting…".into()); }
-                        w.remote_connect_with(&pairing, cx);
-                    }
-                    Err(e) => { if let Some(d) = w.remote.dlg.as_mut() { d.err = Some(e); } }
-                }
+    /// Sign in with GitHub (device flow): the code copied, GitHub's page in Tern's own browser, a card with the code
+    /// until GitHub says yes; then the codespaces.
+    pub fn gh_sign_in(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        cx.spawn_in(window, async move |w, cx| {
+            let dc = match cx.background_executor().spawn(async move { crate::core::github::device_start() }).await { Ok(d) => d, Err(e) => { let _ = w.update(cx, |w, cx| w.flash(&e, cx)); return } };
+            let _ = w.update(cx, |w, cx| {
+                cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(dc.user_code.clone()));
+                w.gh_signin = Some((dc.user_code.clone(), dc.verification_uri.clone()));
+                w.overlay = None; w.remote.dlg = None;
+                w.web_open(&dc.verification_uri, cx);
                 cx.notify();
+            });
+            let mut every = dc.interval.max(5);
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(dc.expires_in);
+            loop {
+                cx.background_executor().timer(std::time::Duration::from_secs(every)).await;
+                if w.update(cx, |w, _| w.gh_signin.is_none()).unwrap_or(true) { return } // cancelled
+                if std::time::Instant::now() > until { let _ = w.update(cx, |w, cx| { w.gh_signin = None; w.flash("The GitHub code ran out: sign in again", cx); }); return }
+                let code = dc.device_code.clone();
+                match cx.background_executor().spawn(async move { crate::core::github::device_poll(&code) }).await {
+                    crate::core::github::Poll::Waiting => {}
+                    crate::core::github::Poll::SlowDown => every += 5,
+                    crate::core::github::Poll::Failed(e) => { let _ = w.update(cx, |w, cx| { w.gh_signin = None; w.flash(&e, cx); }); return }
+                    crate::core::github::Poll::Done => { let _ = w.update_in(cx, |w, window, cx| { w.gh_signin = None; w.flash("Signed in to GitHub", cx); w.open_remote(window, cx); w.cs_open(window, cx); }); return }
+                }
+            }
+        }).detach();
+    }
+    /// The card while signing in with GitHub: the code (copied already), Copy, Open in Safari instead, Cancel.
+    pub fn gh_signin_card(&self, t: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (code, uri) = self.gh_signin.clone()?;
+        let b = |id: &str, label: &str| div().id(SharedString::from(id.to_string())).relative().child(probe(id.to_string())).cursor_pointer().px(px(10.)).h(px(28.)).flex().items_center().rounded(px(7.)).bg(t.chip).text_size(px(13.)).child(label.to_string());
+        let (c2, u2) = (code.clone(), uri.clone());
+        Some(div().absolute().occlude().top(px(56.)).left_0().right_0().flex().justify_center()
+            .child(div().w(px(460.)).p(px(16.)).rounded(px(14.)).bg(t.modal).border_1().border_color(t.blue).shadow_lg().flex().flex_col().gap(px(8.))
+                .child(div().font_weight(FontWeight::SEMIBOLD).child("Sign in with GitHub"))
+                .child(div().text_size(px(13.)).text_color(t.mu).child("On GitHub's page (open in Tern's browser), type this code, then Authorize Tern. It is copied already."))
+                .child(div().relative().child(probe("gh-code")).font_family(MONO).text_size(px(22.)).font_weight(FontWeight::SEMIBOLD).child(code))
+                .child(div().flex().gap(px(8.))
+                    .child(b("gh-copy", "Copy").on_click(cx.listener(move |w, _, _, cx| { cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(c2.clone())); w.flash("Copied", cx); })))
+                    .child(b("gh-safari", "Open in Safari instead").on_click(cx.listener(move |_, _, _, cx| { cx.open_url(&u2); })))
+                    .child(div().flex_1())
+                    .child(b("gh-cancel", "Cancel").on_click(cx.listener(|w, _, _, cx| { w.gh_signin = None; cx.notify(); })))))
+            .into_any_element())
+    }
+    /// Connect to a codespace: its repository set up for Tern (asked first), its identity and this device given to it,
+    /// started (or a new one made), then connected by the ID Tern made for it. One tap after the first time.
+    pub fn cs_connect(&mut self, name: &str, _idle_min: u32, cx: &mut Context<Self>) {
+        let n2 = name.to_string();
+        cx.spawn(async move |w, cx| {
+            let r = cx.background_executor().spawn(async move { let c = crate::core::github::get(&n2)?; let up = crate::core::github::is_set_up(&c.repo)?; Ok::<_, String>((c, up)) }).await;
+            let _ = w.update(cx, |w, cx| match r {
+                Ok((c, false)) => { if let Some(x) = w.remote.dlg.as_mut().and_then(|d| d.cs.as_mut()) { x.setup_ask = Some((c.repo.clone(), Some(c.name.clone()))); } cx.notify(); }
+                Ok((c, true)) if c.config != crate::core::github::DEVCONTAINER => { if let Some(d) = w.remote.dlg.as_mut() { d.err = Some(format!("{} was made without Tern's setup: make a New codespace for {} (this one stays as it is)", c.name, c.repo)); } cx.notify(); }
+                Ok((c, true)) => w.cs_go(c.repo.clone(), Some(c.name.clone()), String::new(), String::new(), cx),
+                Err(e) => { if let Some(d) = w.remote.dlg.as_mut() { d.err = Some(e); } cx.notify(); }
+            });
+        }).detach();
+    }
+    /// The repository set up (the person said yes), then on to the codespace.
+    fn cs_setup_then(&mut self, cx: &mut Context<Self>) {
+        let Some((repo, existing)) = self.remote.dlg.as_mut().and_then(|d| d.cs.as_mut()).and_then(|c| c.setup_ask.take()) else { return };
+        if let Some(d) = self.remote.dlg.as_mut() { d.err = None; d.ssh_lines = vec![format!("Setting {repo} up for Tern…")]; }
+        let r2 = repo.clone();
+        cx.spawn(async move |w, cx| {
+            let r = cx.background_executor().spawn(async move { crate::core::github::set_up(&r2) }).await;
+            let _ = w.update(cx, |w, cx| match r {
+                // a codespace made before the setup has no Tern in it: a new one
+                Ok(()) => { let (b, m) = w.remote.dlg.as_ref().and_then(|d| d.cs.as_ref()).map(|c| (c.branch.read(cx).value().to_string(), c.machine.clone())).unwrap_or_default(); let _ = existing; w.cs_go(repo.clone(), None, b, m, cx) }
+                Err(e) => { if let Some(d) = w.remote.dlg.as_mut() { d.err = Some(e); } cx.notify(); }
+            });
+        }).detach();
+    }
+    /// Open the codespace (existing, or new) through GitHub's API, then connect to its Tern Server.
+    fn cs_go(&mut self, repo: String, existing: Option<String>, branch: String, machine: String, cx: &mut Context<Self>) {
+        let Some(d) = self.remote.dlg.as_mut() else { return };
+        if let Some(c) = d.cs.as_mut() { if c.busy.is_some() { return } c.busy = Some(existing.clone().unwrap_or("new".into())); c.machines = None; }
+        d.err = None; d.ssh_lines = vec![];
+        let me = remote::my_id();
+        self.with_progress(move |say| crate::core::github::open(&repo, existing.as_deref(), &branch, &machine, 240, &me, say), move |w, r, cx| {
+            if let Some(c) = w.remote.dlg.as_mut().and_then(|d| d.cs.as_mut()) { c.busy = None; }
+            match r {
+                Ok((sid, cs)) => {
+                    if let Some(d) = w.remote.dlg.as_mut() { d.ssh_lines.push("The codespace runs; Tern Server starts in it (a minute the first time). Connecting…".into()); }
+                    w.cs_opened(&sid, &cs, cx);
+                }
+                Err(e) => { if let Some(d) = w.remote.dlg.as_mut() { d.err = Some(e); } }
+            }
+            cx.notify();
         }, cx);
         cx.notify();
+    }
+    /// A codespace runs (Tern's setup in it): remembered under its server's ID, then connected with no pairing code
+    /// (the codespace knows this device already; its Tern Server may take a minute to start: connecting retries).
+    pub fn cs_opened(&mut self, sid: &str, cs: &crate::core::codespaces::Codespace, cx: &mut Context<Self>) {
+        let macs = &mut self.saved.settings.remote_macs;
+        match macs.iter_mut().find(|m| m.id == sid) { Some(m) => { m.codespace = cs.name.clone(); m.idle_min = cs.idle_min; m.server = true; }
+            None => macs.push(crate::core::store::RemoteMac { id: sid.to_string(), name: if cs.display.is_empty() { cs.name.clone() } else { cs.display.clone() }, last_ms: crate::core::claude::now_ms(), server: true, codespace: cs.name.clone(), idle_min: cs.idle_min, ..Default::default() }) }
+        self.persist();
+        self.remote_connect_as(sid.to_string(), String::new(), cx);
     }
     /// A codespace's Tern Server remembered as a codespace: the globe's menu starts it again later.
     pub fn cs_remember(&mut self, pairing: &str, name: &str, idle_min: u32) {
@@ -219,7 +300,7 @@ impl Workspace {
         let repo = c.repo.read(cx).value().trim().to_string();
         c.machines = None; c.machine.clear();
         cx.spawn(async move |w, cx| {
-            let r = cx.background_executor().spawn(async move { crate::core::codespaces::machines(&repo) }).await;
+            let r = cx.background_executor().spawn(async move { crate::core::github::machines(&repo) }).await;
             let _ = w.update(cx, |w, cx| { if let Some(c) = w.remote.dlg.as_mut().and_then(|d| d.cs.as_mut()) { if let Ok(m) = &r { c.machine = m.first().map(|x| x.0.clone()).unwrap_or_default(); } c.machines = Some(r); } cx.notify(); });
         }).detach();
         cx.notify();
@@ -227,15 +308,15 @@ impl Workspace {
     fn cs_create(&mut self, cx: &mut Context<Self>) {
         let Some(c) = self.remote.dlg.as_mut().and_then(|d| d.cs.as_mut()) else { return };
         if c.busy.is_some() { return }
-        let (repo, branch, machine) = (c.repo.read(cx).value().trim().to_string(), c.branch.read(cx).value().trim().to_string(), c.machine.clone());
-        c.busy = Some("new".into()); c.machines = None;
-        if let Some(d) = self.remote.dlg.as_mut() { d.err = None; d.ssh_lines = vec![format!("Creating a codespace for {repo}…")]; }
+        let repo = c.repo.read(cx).value().trim().to_string();
+        let r2 = repo.clone();
+        // set up first (asked) when it is not yet; then the new codespace
         cx.spawn(async move |w, cx| {
-            let r = cx.background_executor().spawn(async move { crate::core::codespaces::create(&repo, &branch, &machine) }).await;
-            let _ = w.update(cx, |w, cx| {
-                if let Some(c) = w.remote.dlg.as_mut().and_then(|d| d.cs.as_mut()) { c.busy = None; }
-                match r { Ok(name) => { w.cs_refresh(cx); w.cs_connect(&name, 0, cx); } Err(e) => { if let Some(d) = w.remote.dlg.as_mut() { d.err = Some(e); } } }
-                cx.notify();
+            let up = cx.background_executor().spawn(async move { crate::core::github::is_set_up(&r2) }).await;
+            let _ = w.update(cx, |w, cx| match up {
+                Ok(true) => { let (b, m) = w.remote.dlg.as_ref().and_then(|d| d.cs.as_ref()).map(|c| (c.branch.read(cx).value().to_string(), c.machine.clone())).unwrap_or_default(); w.cs_go(repo.clone(), None, b, m, cx) }
+                Ok(false) => { if let Some(x) = w.remote.dlg.as_mut().and_then(|d| d.cs.as_mut()) { x.setup_ask = Some((repo.clone(), None)); x.machines = None; } cx.notify(); }
+                Err(e) => { if let Some(d) = w.remote.dlg.as_mut() { d.err = Some(e); } cx.notify(); }
             });
         }).detach();
         cx.notify();
@@ -243,7 +324,7 @@ impl Workspace {
     fn cs_stop(&mut self, name: &str, cx: &mut Context<Self>) {
         let n = name.to_string();
         cx.spawn(async move |w, cx| {
-            let r = cx.background_executor().spawn(async move { crate::core::codespaces::stop(&n) }).await;
+            let r = cx.background_executor().spawn(async move { crate::core::github::stop(&n) }).await;
             let _ = w.update(cx, |w, cx| { match r { Ok(()) => { w.flash("Stopped: GitHub no longer bills its hours (its storage stays). Connect starts it again.", cx); w.cs_refresh(cx); } Err(e) => w.flash(&e, cx) } });
         }).detach();
     }
@@ -582,8 +663,24 @@ impl Workspace {
         };
         let busy = c.busy.clone();
         let mut col = div().border_t_1().border_color(t.bd).pt(px(10.)).flex().flex_col().gap(px(6.))
-            .child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).child("GitHub codespaces"))
-            .child(div().text_size(px(12.5)).text_color(t.mu).child("Tern Server runs inside the codespace (with your gh sign-in); Claude, terminals and files work there. GitHub stops a codespace after its idle time: what runs there stops with it."))
+            .child(div().flex().items_center().gap(px(8.)).child(div().flex_1().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).child("GitHub codespaces"))
+                .when_some(c.login.clone(), |r, l| r.child(div().text_size(px(12.)).text_color(t.fa).child(format!("as {l}")))
+                    .child(btn("rc-gh-out".into()).text_size(px(12.)).text_color(t.blue).child("Sign out").on_click(cx.listener(|w, _, _, cx| { crate::core::github::sign_out(); if let Some(c) = w.remote.dlg.as_mut().and_then(|d| d.cs.as_mut()) { c.login = None; c.list = None; } cx.notify(); })))))
+            .child(div().text_size(px(12.5)).text_color(t.mu).child("Your repository's files stay on GitHub: Tern Server runs inside the codespace, and Claude, terminals and files work there. GitHub stops a codespace after its idle time (Tern asks for 4 hours, GitHub's longest) and after 12 hours at most."));
+        if crate::core::github::token().is_none() {
+            return col.child(div().text_size(px(13.)).child("Sign in with GitHub once: Tern shows a code, you type it on GitHub's page, and Tern can list, start and make your codespaces. Nothing to install."))
+                .child(div().flex().justify_end().child(btn("rc-gh-in".into()).h(px(30.)).px(px(12.)).flex().items_center().rounded(px(7.)).bg(t.clay).text_color(t.on_clay).text_size(px(13.)).child("Sign in with GitHub")
+                    .on_click(cx.listener(|w, _, window, cx| w.gh_sign_in(window, cx))))).into_any_element()
+        }
+        if let Some((repo, _)) = c.setup_ask.clone() {
+            return col.child(div().relative().child(probe("rc-cs-ask")).p(px(10.)).rounded(px(8.)).bg(t.island2).flex().flex_col().gap(px(6.))
+                .child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).child(format!("Set {repo} up for Tern?")))
+                .child(div().text_size(px(12.5)).text_color(t.mu).child(format!("Tern adds one file to the repository, {} (a commit on its default branch). It keeps the repository's own dev container settings and adds Claude Code and Tern Server, which then start in every codespace made from it. Codespaces made before stay as they are.", crate::core::github::DEVCONTAINER)))
+                .child(div().flex().justify_end().gap(px(8.))
+                    .child(btn("rc-cs-ask-no".into()).h(px(28.)).px(px(10.)).flex().items_center().rounded(px(7.)).bg(t.chip).text_size(px(12.5)).child("Cancel").on_click(cx.listener(|w, _, _, cx| { if let Some(c) = w.remote.dlg.as_mut().and_then(|d| d.cs.as_mut()) { c.setup_ask = None; } cx.notify(); })))
+                    .child(btn("rc-cs-ask-yes".into()).h(px(28.)).px(px(10.)).flex().items_center().rounded(px(7.)).bg(t.clay).text_color(t.on_clay).text_size(px(12.5)).child("Set up and make a codespace").on_click(cx.listener(|w, _, _, cx| w.cs_setup_then(cx)))))).into_any_element()
+        }
+        let mut col = col
             .when(!d.ssh_open && !d.ssh_lines.is_empty(), |x| x.child(div().relative().child(probe("rc-cs-log")).p(px(8.)).rounded(px(8.)).bg(t.island2).font_family(MONO).text_size(px(11.5)).text_color(t.mu).flex().flex_col()
                 .children(d.ssh_lines.iter().map(|l| div().overflow_hidden().whitespace_nowrap().text_ellipsis().child(l.clone())))));
         match &c.list {

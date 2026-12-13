@@ -86,21 +86,29 @@ impl Workspace {
                     }
                 }).detach();
             }
-            // GitHub codespaces with the user's gh: list, connect (starts it and its Tern Server), stop, create
+            // GitHub codespaces through GitHub's API (signed in with GitHub in Tern): list, connect (starts it), stop, create
             "codespaces" | "codespace" | "codespace_stop" | "codespace_create" if !crate::core::codespaces::enabled() => reply(Err("Codespaces are not available in this version of Tern yet".into())),
-            "codespaces" => { cx.spawn(async move |_w, cx| { let r = cx.background_executor().spawn(async move { crate::core::codespaces::list() }).await;
-                reply(r.map(|v| if v.is_empty() { "No codespaces".into() } else { v.iter().map(|c| format!("- {} · {} · {} · {} · stops after {} min idle", c.name, c.repo, c.branch, c.state, c.idle_min)).collect::<Vec<_>>().join("\n") })); }).detach(); }
-            "codespace_stop" => { let n = a["codespace"].as_str().unwrap_or("").to_string(); cx.spawn(async move |_w, cx| { let r = cx.background_executor().spawn(async move { crate::core::codespaces::stop(&n) }).await; reply(r.map(|_| "Stopped (its hours are no longer billed; its storage stays)".to_string())); }).detach(); }
+            "codespaces" | "codespace" | "codespace_stop" | "codespace_create" if crate::core::github::token().is_none() => reply(Err("Not signed in with GitHub: ask the user to open Connect to a Mac or server… → Work in a GitHub codespace… → Sign in with GitHub".into())),
+            "codespaces" => { cx.spawn(async move |_w, cx| { let r = cx.background_executor().spawn(async move { crate::core::github::list() }).await;
+                reply(r.map(|v| if v.is_empty() { "No codespaces".into() } else { v.iter().map(|c| format!("- {} · {} · {} · {} · stops after {} min idle{}", c.name, c.repo, c.branch, c.state, c.idle_min, if c.config == crate::core::github::DEVCONTAINER { "" } else { " · made without Tern's setup (Tern cannot connect to it)" })).collect::<Vec<_>>().join("\n") })); }).detach(); }
+            "codespace_stop" => { let n = a["codespace"].as_str().unwrap_or("").to_string(); cx.spawn(async move |_w, cx| { let r = cx.background_executor().spawn(async move { crate::core::github::stop(&n) }).await; reply(r.map(|_| "Stopped (its hours are no longer billed; its storage stays)".to_string())); }).detach(); }
             "codespace" | "codespace_create" => {
                 let (name, repo, branch, machine) = (a["codespace"].as_str().unwrap_or("").to_string(), a["repo"].as_str().unwrap_or("").to_string(), a["branch"].as_str().unwrap_or("").to_string(), a["size"].as_str().unwrap_or("").to_string());
-                let create = a["op"] == "codespace_create";
+                let (create, set_up) = (a["op"] == "codespace_create", a["set_up"].as_bool().unwrap_or(false));
+                let me = remote::my_id();
                 cx.spawn(async move |w, cx| {
                     let r = cx.background_executor().spawn(async move {
-                        let name = if create { crate::core::codespaces::create(&repo, &branch, &machine)? } else { name };
-                        let idle = crate::core::codespaces::list().ok().and_then(|v| v.into_iter().find(|c| c.name == name)).map(|c| c.idle_min).unwrap_or(30);
-                        crate::core::codespaces::ensure_server(&name, |_| {}).map(|p| (p, name, idle))
+                        let (repo, existing) = if create { (repo, None) } else { let c = crate::core::github::get(&name)?; (c.repo, Some(name)) };
+                        if !crate::core::github::is_set_up(&repo)? {
+                            if !set_up { return Err(format!("{repo} is not set up for Tern yet. Ask the user whether Tern may add {} to it (one commit on its default branch; it keeps the repository's dev container settings and adds Claude Code and Tern Server), then call codespace_create with set_up true", crate::core::github::DEVCONTAINER)) }
+                            crate::core::github::set_up(&repo)?;
+                        }
+                        // a codespace made before the setup has no Tern Server: a new one
+                        let existing = existing.filter(|n| crate::core::github::get(n).is_ok_and(|c| c.config == crate::core::github::DEVCONTAINER));
+                        if !create && existing.is_none() { return Err("That codespace was made without Tern's setup: use codespace_create for its repository (a new codespace; billed)".into()) }
+                        crate::core::github::open(&repo, existing.as_deref(), &branch, &machine, 240, &me, |_| {})
                     }).await;
-                    match r { Ok((p, name, idle)) => { let _ = w.update(cx, |w, cx| { w.cs_remember(&p, &name, idle); w.tool_remote(n, &serde_json::json!({ "op": "connect", "pairing": p }), cx) }); } Err(e) => reply(Err(e)) }
+                    match r { Ok((sid, cs)) => { let _ = w.update(cx, |w, cx| w.cs_opened(&sid, &cs, cx)); reply(Ok(format!("{} runs; Tern connects to its Tern Server (a minute the first time). Its machine ID is {sid}: op list shows when it is connected, then op open with a folder under /workspaces.", cs.name))) } Err(e) => reply(Err(e)) }
                 }).detach();
             }
             // Claude's browser on a server: on or off (owners; it installs Chromium there first)

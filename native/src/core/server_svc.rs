@@ -27,7 +27,9 @@ fn login_path() -> String {
     let base = if p.is_empty() { std::env::var("PATH").unwrap_or_default() } else { p };
     format!("{}/.local/bin:{base}", home())
 }
-fn systemd_user() -> bool { !cfg!(target_os = "macos") && ok("systemctl", &["--user", "show-environment"]) }
+/// systemd runs this machine (systemd's own test, sd_booted: /run/systemd/system exists) and has a user manager.
+/// A container (a codespace) may have systemctl and answer it while systemd itself is not running.
+fn systemd_user() -> bool { !cfg!(target_os = "macos") && std::path::Path::new("/run/systemd/system").is_dir() && ok("systemctl", &["--user", "show-environment"]) }
 fn unit_path() -> PathBuf { PathBuf::from(home()).join(".config/systemd/user").join(format!("{UNIT}.service")) }
 fn plist_path() -> PathBuf { PathBuf::from(home()).join("Library/LaunchAgents").join(format!("{LABEL}.plist")) }
 /// How the server is started now, in words.
@@ -86,7 +88,10 @@ fn install() -> Result<(), String> {
         let p = unit_path();
         std::fs::create_dir_all(p.parent().unwrap()).map_err(|e| e.to_string())?;
         std::fs::write(&p, unit).map_err(|e| e.to_string())?;
-        if !ok("systemctl", &["--user", "daemon-reload"]) || !ok("systemctl", &["--user", "enable", "--now", UNIT]) { return Err("systemctl could not start the service (journalctl --user -u tern-server tells why)".into()) }
+        let started = ok("systemctl", &["--user", "daemon-reload"]) && ok("systemctl", &["--user", "enable", "--now", UNIT]);
+        // it says it started, but is it running? (else: started in the background, as without systemd)
+        if started && !ok("systemctl", &["--user", "is-active", "--quiet", UNIT]) { start_background(&exe_s, &log)?; println!("Started in the background (systemd did not start it)."); return Ok(()) }
+        if !started { return Err("systemctl could not start the service (journalctl --user -u tern-server tells why)".into()) }
         // with nobody logged in, a user's services stop unless lingering is on
         let lingers = out("loginctl", &["show-user", &user(), "-p", "Linger", "--value"]) == "yes" || ok("loginctl", &["enable-linger", &user()]);
         println!("Installed: a systemd user service ({UNIT}); it restarts by itself.");
