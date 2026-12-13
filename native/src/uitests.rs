@@ -5642,3 +5642,59 @@ fn review_072_find_from_find_action_opens_the_files_search(cx: &mut TestAppConte
     assert_eq!(by_key, "const a = 1;\n", "the control: ⌘F opens the search bar, typing goes there");
     assert_eq!(by_action, "const a = 1;\n", "Find from Find Action did not open the search bar: the typed letters went into the file");
 }
+
+/// RE-CHECK 0.7.2 (N1): a change that only deletes lines (not the file's last ones). Its ↶ covers the line after the
+/// deleted ones; git's own hunk (-U0) sits on the line before them (`@@ -10 +9,0 @@`), so nothing is found:
+/// "No change in the selected lines".
+#[test]
+fn recheck_072_a_revert_mark_on_deleted_lines_reverts_them() {
+    let (root, r) = rv072_repo("rcdel");
+    std::fs::write(root.join("f.txt"), rv072_lines(30)).unwrap();
+    rv072_git(&r, &["init", "-q"]); rv072_git(&r, &["add", "."]); rv072_git(&r, &["commit", "-qm", "first"]);
+    std::fs::write(root.join("f.txt"), rv072_lines(30).replace("line 10\n", "")).unwrap();
+    let hunks = crate::ui::review::patch_hunks(&crate::core::review::patch_for(&r, None));
+    let header = rv072_git(&r, &["diff", "--no-color", "-U0", "HEAD", "--", "f.txt"]).lines().find(|l| l.starts_with("@@")).map(str::to_string);
+    println!("OBS the marks: {hunks:?}; git's own header: {header:?}");
+    let h = hunks.first().cloned().expect("a mark for the deleted line");
+    let res = crate::core::review::revert_lines(&r, &h.0, h.2, h.3, true);
+    let text = std::fs::read_to_string(root.join("f.txt")).unwrap_or_default();
+    let _ = std::fs::remove_dir_all(&root);
+    assert!(res.is_ok() && text.contains("line 10\n"), "a tap on the ↶ of a change that only deletes a line: {res:?}");
+}
+
+/// RE-CHECK 0.7.2 (N2): a tap as the library makes one from a touch: a press and a release with no pointer move
+/// before them (gpui-pre window.rs, dispatch_recognized_touch_gesture). Your last message shows Copy, Rewind and
+/// Edit always; they must act on that tap.
+#[gpui_kit::test]
+fn recheck_072_a_tap_with_no_pointer_before_it_presses_the_last_messages_copy(cx: &mut TestAppContext) {
+    use gpui_kit::{Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, PlatformInput};
+    let (h, _ws) = open(cx, state(json!([{"kind":"user","text":"first question"},{"kind":"text","text":"an answer"},{"kind":"user","text":"second question"},{"kind":"text","text":"another"}]), json!({})));
+    frame(cx, h); frame(cx, h);
+    // (its buttons show when it is tapped; then a tap with no pointer move before it presses Copy)
+    click(cx, h, "ub-2"); clear_probes(); frame(cx, h);
+    let c = rv070_probe("ua-copy-2");
+    let at = point(c.origin.x + c.size.width / 2., c.origin.y + c.size.height / 2.);
+    cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("before".into()));
+    let ev = |cx: &mut TestAppContext, e: PlatformInput| { cx.update_window(h, |_, window, cx| { window.dispatch_event(e, cx); }).unwrap(); cx.run_until_parked(); };
+    ev(cx, PlatformInput::MouseDown(MouseDownEvent { button: MouseButton::Left, position: at, modifiers: Modifiers::default(), click_count: 1, first_mouse: false }));
+    ev(cx, PlatformInput::MouseUp(MouseUpEvent { button: MouseButton::Left, position: at, modifiers: Modifiers::default(), click_count: 1 }));
+    frame(cx, h);
+    let clip = cx.read_from_clipboard().and_then(|c| c.text()).unwrap_or_default();
+    println!("OBS Copy under the last message, tapped with no pointer move before: the clipboard has {clip:?}");
+    assert_eq!(clip, "second question", "Copy is drawn under the last message and did nothing on a tap");
+}
+
+/// RE-CHECK 0.7.2 (R6): the tree's header got "Select" and "⋯" beside the branch and ↻. In the narrowest tree (160)
+/// with a longer branch name, every button must still be inside the panel.
+#[gpui_kit::test]
+fn recheck_072_the_trees_header_keeps_its_buttons_in_a_narrow_tree(cx: &mut TestAppContext) {
+    let (mut st, root) = files_state("rchead"); st["layout"]["tree"] = json!(160);
+    let (h, ws) = open(cx, st);
+    cx.update(|cx| ws.update(cx, |w, cx| { if let Some(p) = w.project_mut() { p.branch = Some("feature/login-form-errors".into()); } w.files.multi = true; cx.notify(); }));
+    clear_probes(); frame(cx, h);
+    let (grip, multi, more, reload) = (rv070_probe("rz-tree"), rv070_probe("tree-multi"), rv070_probe("tree-more"), rv070_probe("tree-reload"));
+    println!("OBS the tree ends at x {:?}; Select {multi:?}; ⋯ {more:?}; ↻ {reload:?}", grip.origin.x);
+    let _ = std::fs::remove_dir_all(&root);
+    for (name, b) in [("Done", multi), ("⋯", more), ("↻", reload)] { assert!(b.origin.x + b.size.width <= grip.origin.x + px(1.) && b.size.width > px(8.), "{name} is not wholly inside the tree's header: {b:?}"); }
+}
+

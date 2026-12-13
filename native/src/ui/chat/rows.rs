@@ -216,11 +216,11 @@ pub fn msg_row(t: &Theme, m: &Msg, c: &RowCtx, cx: &mut App) -> Option<AnyElemen
     Some(match m {
         Msg::User { text, images } => {
             let (sid, idx, t2) = (c.sid.clone(), c.idx, text.clone()); let group = SharedString::from(format!("u{}{}", c.sid, c.idx));
-            // what was in the box comes back with the message's Undo
-            let edit = act(&c.ws, move |w, _, cx| { if !w.msg_acts(&sid, idx) { return } let old = w.panes_ui.get(&sid).map(|u| u.input.read(cx).value().to_string()).filter(|v| !v.is_empty()).unwrap_or_else(|| w.draft(&sid)); w.set_draft(&sid, t2.clone(), cx); if !old.trim().is_empty() && old != t2 { w.flash_with_undo("Your message is in the box; what you were writing is kept: Undo", crate::ui::shell::Undo::Draft(sid.clone(), old), cx); } });
-            let sid2 = c.sid.clone();
-            let rew = act(&c.ws, move |w, _, cx| { if !w.msg_acts(&sid2, idx) { return } w.open_screen(&sid2, "rewind", cx); });
             let acts = c.acts;
+            // what was in the box comes back with the message's Undo
+            let edit = act(&c.ws, move |w, _, cx| { if !acts && !w.msg_acts(&sid, idx) { return } let old = w.panes_ui.get(&sid).map(|u| u.input.read(cx).value().to_string()).filter(|v| !v.is_empty()).unwrap_or_else(|| w.draft(&sid)); w.set_draft(&sid, t2.clone(), cx); if !old.trim().is_empty() && old != t2 { w.flash_with_undo("Your message is in the box; what you were writing is kept: Undo", crate::ui::shell::Undo::Draft(sid.clone(), old), cx); } });
+            let sid2 = c.sid.clone();
+            let rew = act(&c.ws, move |w, _, cx| { if !acts && !w.msg_acts(&sid2, idx) { return } w.open_screen(&sid2, "rewind", cx); });
             // a tap on the message shows its buttons (no hover on a tablet)
             let sid3 = c.sid.clone();
             let ws3 = c.ws.clone();
@@ -232,7 +232,7 @@ pub fn msg_row(t: &Theme, m: &Msg, c: &RowCtx, cx: &mut App) -> Option<AnyElemen
             // below it on hover for the others (as Claude's own apps do)
             let t3 = text.clone();
             let sid4 = c.sid.clone();
-            let copy = act(&c.ws, move |w, _, cx| { if !w.msg_acts(&sid4, idx) { return } cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(t3.clone())); w.flash("Copied", cx); });
+            let copy = act(&c.ws, move |w, _, cx| { if !acts && !w.msg_acts(&sid4, idx) { return } cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(t3.clone())); w.flash("Copied", cx); });
             let row = div().flex().gap(px(4.)).child(small("copy", "Copy").on_click(copy)).child(small("rew", "Rewind").on_click(rew)).child(small("edit", "Edit").on_click(edit));
             let (ws5, sid5) = (c.ws.clone(), c.sid.clone());
             div().id(eid(&c.sid, idx, "urow")).w_full().flex().flex_col().items_end().relative().group(group.clone())

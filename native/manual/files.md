@@ -35,7 +35,8 @@ These act on the selected files while the tree has keyboard focus:
 
 - The selected row has a "⋯" button: the same menu as a right-click (every action of the menu below). The tree's
   header has "⋯" too: the project's own menu (New File…, New Folder…, Add Files…), as a right-click on empty space.
-- "Select" in the header: each tap adds a file to the selection or takes it out (as ⌘-click); "Done" ends it.
+- "Select Several" in the menu: each tap adds a file to the selection or takes it out (as ⌘-click); "Done" in the
+  tree's header ends it.
 - "Add Files…" in the menu copies files or folders from anywhere into that folder (the file picker; as a drop from
   Finder).
 - The name box (New File…, New Folder…, Rename…) has ✓ (keep, as Enter) and ✕ (throw away, as Esc).

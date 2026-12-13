@@ -308,9 +308,9 @@ impl Workspace {
     /// A message with an Undo button, shown a little longer (time to reach it).
     pub fn flash_undo(&mut self, text: &str, cx: &mut Context<Self>) { self.flash_with_undo(text, crate::ui::shell::Undo::Trash, cx) }
     pub fn flash_with_undo(&mut self, text: &str, undo: crate::ui::shell::Undo, cx: &mut Context<Self>) {
-        self.toast = Some(text.to_string().into()); self.toast_undo = Some(undo); cx.notify();
-        let shown = self.toast.clone();
-        cx.spawn(async move |w, cx| { cx.background_executor().timer(std::time::Duration::from_millis(6000)).await; let _ = w.update(cx, |w, cx| { if w.toast == shown { w.toast = None; w.toast_undo = None; cx.notify(); } }); }).detach();
+        self.toast = Some(text.to_string().into()); self.toast_undo = Some(undo); self.toast_gen += 1; cx.notify();
+        let shown_gen = self.toast_gen;
+        cx.spawn(async move |w, cx| { cx.background_executor().timer(std::time::Duration::from_millis(6000)).await; let _ = w.update(cx, |w, cx| { if w.toast_gen == shown_gen { w.toast = None; w.toast_undo = None; cx.notify(); } }); }).detach();
     }
     pub fn files_undo(&mut self, cx: &mut Context<Self>) {
         let Some(items) = self.files.undo.pop() else { self.flash("Nothing to put back", cx); return };
@@ -376,6 +376,8 @@ impl Workspace {
                 .child(act!("fm-newfile", "New File…", "", move |w, _, window, cx| w.files_start_new(&d1, false, window, cx)))
                 .child(act!("fm-newdir", "New Folder…", "", move |w, _, window, cx| w.files_start_new(&d2, true, window, cx)))
                 .child(it("fm-ainew", "New file with Claude…", "").child(icon("spark", 12., t.clay)).on_click(cx.listener(move |w, _, window, cx| w.files_ai_new(&d3, window, cx))))
+                // several files by taps (as ⌘-click): Done in the tree's header ends it
+                .child(act!("fm-multi", if self.files.multi { "Stop Selecting Several" } else { "Select Several" }, "⌘-click", move |w, _, _, cx| { w.files.multi = !w.files.multi; w.files.menu = None; cx.notify(); }))
                 // files from anywhere into this folder (as a drop from Finder or a paste does): the standard file picker
                 .child({ let d7 = dir.clone(); act!("fm-addfiles", "Add Files…", "", move |w, _, _, cx| { w.files.menu = None; let d8 = d7.clone();
                     let rx = cx.prompt_for_paths(gpui_kit::PathPromptOptions { files: true, directories: true, multiple: true, prompt: Some("Add".into()) });

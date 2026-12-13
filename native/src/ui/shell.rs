@@ -39,6 +39,8 @@ pub struct Workspace {
     pub toast: Option<SharedString>,
     /// the message has an Undo button: what it puts back (a trashed file, a reverted file, the message box's text)
     pub toast_undo: Option<Undo>,
+    /// which message is shown (its own timer hides it, never a later one with the same words)
+    pub toast_gen: u64,
     /// what had the keyboard when Find Action opened (its Edit commands go there)
     pub focus_before: Option<gpui_kit::FocusHandle>,
     /// the terminal's row of keys (Esc, Tab, ^C, arrows, Paste…) is shown
@@ -248,7 +250,7 @@ impl Workspace {
             // back from installing or signing in elsewhere: look again
             if w.window_active && w.chat.health.as_ref().is_some_and(|h| !h.ok()) { w.check_claude_health(cx); } if !w.window_active && w.saved.settings.auto_save { w.flush_saves(cx); } }).detach();
         let show_claude = saved.layout.claude_open;
-        let mut w = Workspace { saved, show_claude, show_term: false, center: Center::Editor, toast: None, toast_undo: None, focus_before: None, term_keys: false, tree: TreeState::default(), editors: Editors::default(),
+        let mut w = Workspace { saved, show_claude, show_term: false, center: Center::Editor, toast: None, toast_undo: None, toast_gen: 0, focus_before: None, term_keys: false, tree: TreeState::default(), editors: Editors::default(),
             engines: std::sync::Arc::new(crate::core::engine::Engines::default()), tx, chat: Default::default(), panes_ui: Default::default(), mode_gen: Default::default(), window_active: true,
             slash_cache: Default::default(), review: None, review_ui: None, review_nonce: 0, confirm_bypass: false, confirm_bypass_for: None, cli_surfaces: Default::default(), focus_later: None,
             terms: vec![], active_term: None, term_last: Default::default(), term_max: false, term_auto_full: false, term_rename: None, term_rename_sub: None, term_tx, reload_pending: false, remote: Default::default(), db: Default::default(), quit_ask: false, files: Default::default(), agents: Default::default(), auto: Default::default(), docker: Default::default(), web: Default::default(), overlay: None, retheme: false, last_shift: 0, resizing: None, lsp: Default::default(), lsp_tx, lsp_status: Default::default(), lsp_diag: Default::default(), keymap: vec![], keymap_source: String::new(), key_rec: None, sel_stack: Default::default(), rename_at: None, param_info: None, nav: vec![], nav_idx: 0, tree_focus: cx.focus_handle(), mem_used_pct: 0, mem_polling: false, ask_pop: None, ask_seen: None, term_just_selected: None, upd: Default::default(), choice: None, popup: None, run_info: Default::default() };
@@ -326,9 +328,9 @@ impl Workspace {
     pub fn project_mut(&mut self) -> Option<&mut Project> { let id = self.saved.active_id.clone()?; self.saved.projects.iter_mut().find(|p| p.id == id) }
     pub fn flash(&mut self, text: &str, cx: &mut Context<Self>) {
         self.toast_undo = None;
-        self.toast = Some(text.to_string().into()); cx.notify();
-        let shown = self.toast.clone();
-        cx.spawn(async move |w, cx| { cx.background_executor().timer(std::time::Duration::from_millis(2400)).await; let _ = w.update(cx, |w, cx| { if w.toast == shown { w.toast = None; cx.notify(); } }); }).detach();
+        self.toast = Some(text.to_string().into()); self.toast_gen += 1; cx.notify();
+        let shown_gen = self.toast_gen;
+        cx.spawn(async move |w, cx| { cx.background_executor().timer(std::time::Duration::from_millis(2400)).await; let _ = w.update(cx, |w, cx| { if w.toast_gen == shown_gen { w.toast = None; w.toast_undo = None; cx.notify(); } }); }).detach();
     }
     pub fn toggle_dir(&mut self, path: &str) {
         let Some(p) = self.project_mut() else { return };
@@ -649,10 +651,12 @@ impl Workspace {
         let rows = self.files_rows();
         let header = div().h(px(44.)).flex_none().flex().items_center().gap(px(8.)).px(px(14.)).border_b_1().border_color(t.bd).font_weight(FontWeight::SEMIBOLD)
             .child(div().size(px(8.)).rounded(px(4.)).bg(hex(&p.color))).child(div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(p.name.clone())).child(div().flex_1())
-            .when_some(p.branch.clone(), |d, b| d.child(div().flex().items_center().gap(px(5.)).text_size(px(13.)).font_weight(FontWeight::MEDIUM).text_color(t.mu).child(icon("branch", 12., t.mu)).child(b)))
+            // the branch gives way too in a narrow tree (its end cut, the whole name in the tooltip)
+            .when_some(p.branch.clone(), |d, b| d.child(div().min_w_0().flex_shrink(1.).flex().items_center().gap(px(5.)).text_size(px(13.)).font_weight(FontWeight::MEDIUM).text_color(t.mu).child(icon("branch", 12., t.mu)).child(div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(b))))
             // touch: Select (each tap adds or removes a file, as ⌘-click), and the project's own menu (New File…, Add Files…)
-            .child(div().id("tree-multi").relative().child(probe("tree-multi")).flex_none().px(px(6.)).h(px(22.)).flex().items_center().rounded(px(6.)).cursor_pointer().text_size(px(12.)).font_weight(FontWeight::NORMAL).bg(if self.files.multi { t.sel_soft } else { t.chip }).text_color(t.mu).child(if self.files.multi { "Done" } else { "Select" })
-                .on_click(cx.listener(|w, _, _, cx| { w.files.multi = !w.files.multi; cx.notify(); })))
+            // (Select Several is in the ⋯ menu; while it is on, Done ends it)
+            .when(self.files.multi, |d| d.child(div().id("tree-multi").relative().child(probe("tree-multi")).flex_none().px(px(6.)).h(px(22.)).flex().items_center().rounded(px(6.)).cursor_pointer().text_size(px(12.)).font_weight(FontWeight::NORMAL).bg(t.sel_soft).text_color(t.tx).child("Done")
+                .on_click(cx.listener(|w, _, _, cx| { w.files.multi = false; cx.notify(); }))))
             .child(div().id("tree-more").relative().child(probe("tree-more")).flex_none().px(px(6.)).h(px(22.)).flex().items_center().rounded(px(6.)).cursor_pointer().text_color(t.mu).hover(|s| s.bg(t.hover)).child("⋯")
                 .on_click(cx.listener(|w, e: &gpui_kit::ClickEvent, _, cx| { w.files.menu = Some((vec![], e.position())); cx.notify(); })))
             .child(div().id("tree-reload").relative().child(probe("tree-reload")).flex_none().p(px(4.)).rounded(px(6.)).cursor_pointer().hover(|s| s.bg(t.hover)).child(icon("reload", 12., t.fa))
