@@ -2346,6 +2346,8 @@ fn a_revoked_github_sign_in_offers_signing_in_again(cx: &mut TestAppContext) {
     assert_eq!(tok, None, "the refused token is forgotten");
 }
 
+// (each test's stand-in codespace has its own seed: a stand-in server left from an earlier test keeps answering for
+// its identity after its folder is gone, so two tests must never share one)
 /// A stand-in for GitHub's API (Tern's curl): `cases` are shell case arms on "METHOD URL", `r <name> <code>` answers
 /// with a body; every call is written to calls ("METHOD URL BODY").
 fn fake_github(d: &std::path::Path, cases: &str, bodies: &[(&str, serde_json::Value)]) -> std::path::PathBuf {
@@ -5038,8 +5040,8 @@ fn review_067_a_wrong_ssh_password_is_said_to_be_wrong(cx: &mut TestAppContext) 
 fn review_067_a_new_codespace_is_remembered_with_its_own_idle_time(cx: &mut TestAppContext) {
     let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
     // the repository's seed on this device; the stand-in server has the key a codespace of that name gets from it
-    crate::core::db::keychain::set("tern-codespace-seed-42", &hex::encode([9u8; 32])).unwrap();
-    let home = crate::core::remote::testkit::home_keyed("rv67-cs", "/usr/bin/false", Some(crate::core::github::codespace_key(&[9u8; 32], "shop-y2").to_bytes()));
+    crate::core::db::keychain::set("tern-codespace-seed-42", &hex::encode([11u8; 32])).unwrap();
+    let home = crate::core::remote::testkit::home_keyed("rv67-cs", "/usr/bin/false", Some(crate::core::github::codespace_key(&[11u8; 32], "shop-y2").to_bytes()));
     let d = home.dir.join("gh-api");
     let y2 = cs_json("shop-y2", "Available", 240, crate::core::github::DEVCONTAINER);
     let gh = fake_github(&d, r#"
@@ -5884,8 +5886,8 @@ fn review_073_the_sign_in_card_is_not_under_the_page(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn review_073_a_codespace_claude_opens_is_connected(cx: &mut TestAppContext) {
     let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    crate::core::db::keychain::set("tern-codespace-seed-42", &hex::encode([9u8; 32])).unwrap();
-    let home = crate::core::remote::testkit::home_keyed("rv073-tool", "/usr/bin/false", Some(crate::core::github::codespace_key(&[9u8; 32], "shop-x1").to_bytes()));
+    crate::core::db::keychain::set("tern-codespace-seed-42", &hex::encode([12u8; 32])).unwrap();
+    let home = crate::core::remote::testkit::home_keyed("rv073-tool", "/usr/bin/false", Some(crate::core::github::codespace_key(&[12u8; 32], "shop-x1").to_bytes()));
     let d = home.dir.join("gh-api");
     let up = cs_json("shop-x1", "Available", 45, crate::core::github::DEVCONTAINER);
     let gh = fake_github(&d, r#"
@@ -6132,9 +6134,9 @@ fn recheck_073_a_codespace_with_a_new_id_is_one_entry_in_the_globes_menu(cx: &mu
 #[gpui_kit::test]
 fn recheck_073_the_globes_menu_knocks_first(cx: &mut TestAppContext) {
     let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    crate::core::db::keychain::set("tern-codespace-seed-42", &hex::encode([9u8; 32])).unwrap();
-    let home = crate::core::remote::testkit::home_keyed("rc073-knock", "/usr/bin/false", Some(crate::core::github::codespace_key(&[9u8; 32], "shop-x1").to_bytes()));
-    let gone = crate::core::github::codespace_key(&[9u8; 32], "shop-gone").public().to_string();
+    crate::core::db::keychain::set("tern-codespace-seed-42", &hex::encode([13u8; 32])).unwrap();
+    let home = crate::core::remote::testkit::home_keyed("rc073-knock", "/usr/bin/false", Some(crate::core::github::codespace_key(&[13u8; 32], "shop-x1").to_bytes()));
+    let gone = crate::core::github::codespace_key(&[13u8; 32], "shop-gone").public().to_string();
     let d = home.dir.join("gh-api");
     let gh = fake_github(&d, r#"
   "GET https://api.github.com/user") r user 200 ;;
