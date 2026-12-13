@@ -67,6 +67,8 @@ pub struct PaneUi {
     pub ui_ver: u64, pub seen_ver: u64,
     /// the message tapped last (its Rewind / Edit show without a mouse hovering it: touch)
     pub tapped: Option<usize>,
+    /// where the last press went down (a tap is a press that comes up there; a drag selects text and changes nothing)
+    pub press: Option<gpui_kit::Point<gpui_kit::Pixels>>,
     pub pending_text: RefCell<Option<String>>,
     pub open: HashMap<String, bool>,
     pub expand_all: bool, pub focus_mode: bool,
@@ -144,8 +146,8 @@ impl Render for ChatList {
                 Row::Msg(k) => {
                     let Some(m) = s.convo.msgs.get(k) else { return div().into_any_element() };
                     let card_id = match m { Msg::Ask { id, .. } | Msg::Plan { id, .. } => Some(id.clone()), _ => None };
-                    // its actions show without hovering: the message tapped, and the last one you wrote
-                    let acts = matches!(m, Msg::User { .. }) && (sn.tapped == Some(k) || s.convo.msgs.iter().rposition(|x| matches!(x, Msg::User { .. })) == Some(k));
+                    // its actions show without hovering when it was tapped (touch); with a mouse, when it is pointed at
+                    let acts = matches!(m, Msg::User { .. }) && sn.tapped == Some(k);
                     let ctx = RowCtx { acts, sid: sn.sid.clone(), idx: k, ws: sn.ws.clone(), live: is_busy(s), expand: sn.expand, open: sn.open.clone(), show_thinking: sn.show_thinking, chat_size: sn.chat_size,
                         ask: card_id.as_ref().and_then(|c| sn.ask.get(c).cloned()), plan_rev: card_id.as_ref().is_some_and(|c| sn.plan_fb.contains_key(c)), plan_fb: card_id.as_ref().and_then(|c| sn.plan_fb.get(c).cloned()), hide_raw_tool: false,
                         ask_inputs: card_id.as_ref().and_then(|c| sn.ask_inputs.get(c)).map(|x| x.0.clone()).unwrap_or_default(), ask_focus: card_id.as_ref().and_then(|c| sn.ask_inputs.get(c)).map(|x| x.1.clone()),
@@ -199,7 +201,7 @@ impl Workspace {
             InputEvent::Focus => { if w.sess(&s2).is_some_and(|s| !is_busy(s)) { w.warm(&s2); } }
             _ => {}
         });
-        self.panes_ui.insert(sid.to_string(), PaneUi { input, scroller, list: cx.new(|_| ChatList::default()), rows: Rc::new(vec![]), fps: vec![], ui_ver: 0, seen_ver: 0, tapped: None, pending_text: RefCell::new(None), open: HashMap::new(), expand_all: false, focus_mode: false,
+        self.panes_ui.insert(sid.to_string(), PaneUi { input, scroller, list: cx.new(|_| ChatList::default()), rows: Rc::new(vec![]), fps: vec![], ui_ver: 0, seen_ver: 0, tapped: None, press: None, pending_text: RefCell::new(None), open: HashMap::new(), expand_all: false, focus_mode: false,
             find: None, find_only: false, find_cur: 0, agent: None, task: None, sel: 0, dismissed: false, menu_key: String::new(), hist_idx: -1, hist_draft: String::new(), imgs: vec![], improving: false, undo_text: None,
             hide_changed: 0, show_done: false, screen: None, picker: None, ask: HashMap::new(), ask_inputs: HashMap::new(), plan_fb: HashMap::new(), chord_x: 0, vim_normal: false, vim_pending: false, files: None, folder_menu: false, status_line: String::new(), status_key: (u64::MAX, Status::Idle),
             screen_input: None, admin: Default::default(), screen_data: None, placeholder: "Ask Claude…", _subs: vec![sub], comp_w: Rc::new(std::cell::Cell::new(0.)), more_menu: false, sel_scope: gpui_base::TextSelectionScopeId::new() });
@@ -705,12 +707,13 @@ impl Workspace {
         let scope = self.panes_ui.get(&sid).map(|u| u.sel_scope).unwrap_or_default();
         let owner = self.chat.sel_pane.clone().or_else(|| p.active_session.clone());
         let inert = multi && owner.as_deref() != Some(sid.as_str());
-        let sid5 = sid.clone(); let sid6 = sid.clone();
+        let sid5 = sid.clone(); let sid6 = sid.clone(); let sid7 = sid.clone();
         use gpui_base::ElementExt as _;
         let el = div().id(SharedString::from(format!("pane-{sid}"))).key_context("Pane")
             // a press anywhere in the chat puts away an older message's buttons (a press on a message shows its own:
             // its own handler comes after this one)
-            .capture_any_mouse_down(cx.listener(move |w, _, _, cx| { if let Some(u) = w.ui(&sid6) { if u.tapped.take().is_some() { u.ui_ver += 1; cx.notify(); } } }))
+            .capture_any_mouse_down(cx.listener(move |w, e: &gpui_kit::MouseDownEvent, _, _| { if let Some(u) = w.ui(&sid6) { u.press = Some(e.position); } }))
+            .capture_any_mouse_up(cx.listener(move |w, e: &gpui_kit::MouseUpEvent, _, cx| { if let Some(u) = w.ui(&sid7) { let tap = u.press.take().is_some_and(|p| (p.x - e.position.x).abs() < gpui_kit::px(5.) && (p.y - e.position.y).abs() < gpui_kit::px(5.)); u.press = tap.then_some(e.position); if tap && u.tapped.take().is_some() { u.ui_ver += 1; cx.notify(); } } }))
             .on_mouse_move(cx.listener(move |w, e: &gpui_kit::MouseMoveEvent, _, cx| { if e.pressed_button.is_none() && w.chat.sel_pane.as_deref() != Some(sid5.as_str()) { w.select_in_pane(&sid5, cx); } }))
             .when(multi, |d| d.drag_over::<PaneDrag>(move |st, dr: &PaneDrag, _, _| if dr.from != pane_ix { st.border_color(tdrop.clay).bg(tdrop.clay.opacity(0.06)) } else { st })
                 .on_drop(cx.listener(move |w, dr: &PaneDrag, _, cx| { if dr.from != pane_ix { w.swap_panes(dr.from, pane_ix, cx); } }))).relative().flex_1().min_w_0().min_h_0().flex().flex_col().rounded(px(14.))

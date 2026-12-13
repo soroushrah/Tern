@@ -42,7 +42,7 @@ Default keys; the user can change every one in Settings → Shortcuts (the topic
 
 - `/resume` opens the picker "Resume a conversation…": Claude Code's conversations of this working folder (`~/.claude/projects/…`, newest 60), grouped Today / Yesterday / Previous 7 days / Older, each with "N messages · ⎇ branch" and its age. Type to filter, ↑/↓, Enter, Esc. An open conversation is switched to; otherwise a new session rebuilds the last 800 transcript lines (text, thinking, tool cards; not images) and continues it. Conversations without a real prompt are not listed.
 - Fork: the turn footer's "Fork" or the tab menu's "Fork conversation" ("Nothing to fork yet" without a conversation). The new session "↳ <title>" gets a copy of the conversation (`--fork-session`), the same mode, model, effort, folder, worktree and engine, and Tern switches to it. Both continue separately.
-- Rewind: "Rewind" under your message (always under your last one; under an older one when you tap it or the mouse is over it), or `/rewind`. The "Rewind" screen lists your messages newest first, each with "Conversation" (go back to just before it) and "Conversation + files" (also restore files from the checkpoints). The message text goes back into the box; the old transcript is kept, a new conversation id continues. With the CLI engine `/rewind` opens the CLI's own rewind.
+- Rewind: "Rewind" under your message (it shows when you tap the message, or point at it with the mouse), or `/rewind`. The "Rewind" screen lists your messages newest first, each with "Conversation" (go back to just before it) and "Conversation + files" (also restore files from the checkpoints). The message text goes back into the box; the old transcript is kept, a new conversation id continues. With the CLI engine `/rewind` opens the CLI's own rewind.
 - Edit: "Edit" under your message (shown the same way) puts its text in the box (nothing is truncated; it is a new message).
 - Retry: the turn footer's "Retry" re-sends your last message. "Copy" copies Claude's last reply.
 
@@ -127,7 +127,7 @@ Default keys; the user can change every one in Settings → Shortcuts (the topic
 
 ## Conversation view
 
-- Your messages: right-aligned bubbles, text shown literally, images as thumbnails; "Rewind" and "Edit" are under your last message, and under an older one when you tap it or point at it.
+- Your messages: right-aligned bubbles, text shown literally, images as thumbnails; "Rewind" and "Edit" show under a message when you tap it or point at it.
 - Claude's replies: selectable Markdown with tables and code ("Copy" on code blocks). File paths become links that open in the editor (`:line` kept); other links open in the browser. Closed ```mermaid, ```svg and ```html blocks render as pictures ("Open larger", "Copy", "Code"/"Hide code").
 - Thinking: "Thinking…" live (Settings → Claude "Show thinking live"), then "Thought for 4.2s", click to expand.
 - Tool cards: status (spinner, ✓, ✗, ■ stopped), name and summary (a file link for Read/Write/Edit, the description or command for Bash, the pattern, URL or query, "N items" for TodoWrite, "Database · query: …", "Docker · logs of X", "Web · screenshot", "server · tool" for other MCP tools), timer, chevron. Collapsed: a one-line −/+ diff with "+N lines −N lines", "Read N lines", or the first result lines. Expanded: "$ command" or the input, the diff (removed lines, then added), the result (4,000 characters shown). "Preview" on finished file tools for html, svg, images and Markdown. "Background" on a running Bash (same as ⌃B).

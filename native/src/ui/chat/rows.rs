@@ -223,8 +223,9 @@ pub fn msg_row(t: &Theme, m: &Msg, c: &RowCtx, cx: &mut App) -> Option<AnyElemen
             // a tap on the message shows its buttons (no hover on a tablet)
             let sid3 = c.sid.clone();
             let ws3 = c.ws.clone();
-            // (on the way down, before the message's text takes the press for selecting)
-            let tap = move |_: &gpui_kit::MouseDownEvent, _: &mut Window, cx: &mut App| { let _ = ws3.update(cx, |w, cx| { if let Some(u) = w.ui(&sid3) { if u.tapped != Some(idx) { u.tapped = Some(idx); u.ui_ver += 1; cx.notify(); } } }); };
+            // a tap (it came up where it went down: the pane said so just before this) marks this message; seen on the
+            // way up, before the message's text takes it for selecting
+            let tap = move |_: &gpui_kit::MouseUpEvent, _: &mut Window, cx: &mut App| { let _ = ws3.update(cx, |w, cx| { if let Some(u) = w.ui(&sid3) { if u.press.take().is_some() && u.tapped != Some(idx) { u.tapped = Some(idx); u.ui_ver += 1; cx.notify(); } } }); };
             let small = |id: &str, label: &'static str| div().id(eid(&c.sid, idx, id)).relative().when(acts, |d| d.child(probe(format!("ua-{id}-{idx}")))).px(px(6.)).py(px(1.)).rounded(px(6.)).bg(t.bg).border_1().border_color(t.bd).text_color(t.mu).text_size(px(12.)).child(label);
             // its buttons under the bubble, never on its text: in the flow for the last message and the one tapped,
             // below it on hover for the others (as Claude's own apps do)
@@ -232,7 +233,7 @@ pub fn msg_row(t: &Theme, m: &Msg, c: &RowCtx, cx: &mut App) -> Option<AnyElemen
             div().w_full().flex().flex_col().items_end().relative().group(group.clone())
                 .when(acts, |d| d.pb(px(2.)))
                 .child(
-                div().id(eid(&c.sid, idx, "bubble")).capture_any_mouse_down(tap).relative().child(probe(format!("ub-{idx}"))).max_w(gpui_kit::relative(0.88)).px(px(14.)).py(px(10.)).bg(t.bubble).rounded_tl(px(14.)).rounded_tr(px(14.)).rounded_bl(px(14.)).rounded_br(px(4.))
+                div().id(eid(&c.sid, idx, "bubble")).capture_any_mouse_up(tap).relative().child(probe(format!("ub-{idx}"))).max_w(gpui_kit::relative(0.88)).px(px(14.)).py(px(10.)).bg(t.bubble).rounded_tl(px(14.)).rounded_tr(px(14.)).rounded_bl(px(14.)).rounded_br(px(4.))
                     .text_size(px(size)).line_height(px(size * 1.6)).text_color(t.tx)
                     .children(images.iter().filter_map(|u| image_of(u)).map(|im| gpui_kit::img(gpui_kit::ImageSource::Image(im)).max_w(px(180.)).max_h(px(120.)).rounded(px(8.)).mb(px(6.))))
                     .child(div().relative().child(probe(format!("{}:{}:u", c.sid, idx))).child(TextView::new(&md_state(&format!("{}:{}:u", c.sid, idx), &literal_md(text), &FIND_Q.with(|f| f.borrow().clone()), t, cx)).selectable(true)))

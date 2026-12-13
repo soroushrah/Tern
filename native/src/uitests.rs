@@ -2263,13 +2263,16 @@ fn a_messages_buttons_show_by_touch(cx: &mut TestAppContext) {
     let has = |k: &str| crate::ui::kit::PROBES.with(|p| p.borrow().contains_key(k));
     let shown = |cx: &mut TestAppContext| { crate::ui::kit::PROBES.with(|p| p.borrow_mut().clear()); frame(cx, h); };
     shown(cx);
-    assert!(has("ua-edit-2") && has("ua-rew-2"), "the last message's buttons show without hovering");
-    assert!(!has("ua-edit-0"), "an older one's stay out of the way");
+    assert!(!has("ua-edit-2") && !has("ua-edit-0"), "out of the way until a message is tapped (or pointed at)");
+    click(cx, h, "ub-2");
+    shown(cx);
+    assert!(has("ua-edit-2") && has("ua-rew-2"), "a tap on the last message shows its buttons");
     // a tap on the older message
     click(cx, h, "ub-0");
     assert!(cx.read(|cx| ws.read(cx).panes_ui.values().any(|u| u.tapped == Some(0))), "the tap reached the message");
     shown(cx);
     assert!(has("ua-edit-0") && has("ua-rew-0"), "after a tap its buttons show");
+    assert!(!has("ua-edit-2"), "and the other message's go away");
 }
 
 /// Connect to a Mac: paste its ID, it lets you in, pick a folder on it; its files show in the tree, open, and save
@@ -4968,6 +4971,9 @@ fn rv070_cover(a: gpui_kit::Bounds<gpui_kit::Pixels>, b: gpui_kit::Bounds<gpui_k
 fn rv070_buttons_on_text(cx: &mut TestAppContext, name: &str, text: &str) {
     let (h, _ws) = open(cx, state(json!([{"kind":"user","text":"first question"},{"kind":"text","text":"an answer"},{"kind":"user","text":text},{"kind":"text","text":"another"}]), json!({})));
     frame(cx, h); frame(cx, h);
+    // (its buttons show when it is tapped: then they must not lie on its text)
+    click(cx, h, "ub-2");
+    crate::ui::kit::PROBES.with(|p| p.borrow_mut().clear()); frame(cx, h);
     let (txt, bubble, rew, edit) = (rv070_probe("s:2:u"), rv070_probe("ub-2"), rv070_probe("ua-rew-2"), rv070_probe("ua-edit-2"));
     println!("OBS {name}: bubble {bubble:?}\n  text {txt:?}\n  Rewind {rew:?}\n  Edit {edit:?}");
     // the first line of the text: from the text's top, one line high
