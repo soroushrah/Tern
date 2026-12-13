@@ -185,7 +185,10 @@ impl Workspace {
     fn cs_refresh(&mut self, cx: &mut Context<Self>) {
         cx.spawn(async move |w, cx| {
             let r = cx.background_executor().spawn(async move { let who = crate::core::github::who(); (who, crate::core::github::list()) }).await;
-            let _ = w.update(cx, |w, cx| { if let Some(c) = w.remote.dlg.as_mut().and_then(|d| d.cs.as_mut()) { c.login = r.0.ok(); c.list = Some(r.1); } cx.notify(); });
+            let _ = w.update(cx, |w, cx| { if let Some(d) = w.remote.dlg.as_mut() { if let Some(c) = d.cs.as_mut() {
+                // the sign-in was refused (revoked on GitHub): forgotten, and the Sign in button shows again
+                if [r.0.as_ref().err(), r.1.as_ref().err()].iter().any(|e| e.is_some_and(|e| e == crate::core::github::SIGNED_OUT)) { c.signed_in = false; c.login = None; c.list = None; d.err = Some(crate::core::github::SIGNED_OUT.into()); }
+                else { c.login = r.0.ok(); c.list = Some(r.1); } } } cx.notify(); });
         }).detach();
     }
     /// Sign in with GitHub (device flow): the code copied, GitHub's page in Tern's own browser, a card with the code

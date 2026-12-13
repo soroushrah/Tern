@@ -2320,6 +2320,32 @@ fn signing_in_with_github_shows_the_code_and_keeps_the_token(cx: &mut TestAppCon
     assert!(calls.contains("client_id=Iv-tern-test&scope=codespace%20repo") && !calls.contains("client_secret"), "{calls}");
 }
 
+/// A sign-in GitHub no longer accepts (revoked on github.com/settings/applications): forgotten on the device, and
+/// "Sign in with GitHub" shows again, never an error with no way out.
+#[gpui_kit::test]
+fn a_revoked_github_sign_in_offers_signing_in_again(cx: &mut TestAppContext) {
+    let _gg = crate::core::codespaces::GH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let d = std::env::temp_dir().join(format!("tern-gh-revoked-{}", std::process::id()));
+    let gh = fake_github(&d, r#"
+  "GET https://api.github.com/user"*) r bad 401 ;;
+"#, &[("bad", json!({"message": "Bad credentials"}))]);
+    crate::core::github::sign_out();
+    crate::core::db::keychain::set("tern-github-token", "gho_revoked").unwrap();
+    gh_on(Some(&gh), false);
+    let (h, ws) = open(cx, state(json!([{"kind":"user","text":"hi"}]), json!({})));
+    frame(cx, h);
+    click(cx, h, "connect-mac");
+    frame(cx, h);
+    click(cx, h, "rc-cs");
+    wait_for(cx, h, "the refusal", |cx| cx.read(|cx| ws.read(cx).remote.dlg.as_ref().and_then(|d| d.cs.as_ref()).is_some_and(|c| !c.signed_in)));
+    frame(cx, h);
+    let button = crate::ui::kit::PROBES.with(|p| p.borrow().get("rc-gh-in").is_some());
+    let tok = crate::core::github::token();
+    gh_on(None, false); let _ = std::fs::remove_dir_all(&d);
+    assert!(button, "Sign in with GitHub shows again");
+    assert_eq!(tok, None, "the refused token is forgotten");
+}
+
 /// A stand-in for GitHub's API (Tern's curl): `cases` are shell case arms on "METHOD URL", `r <name> <code>` answers
 /// with a body; every call is written to calls ("METHOD URL BODY").
 fn fake_github(d: &std::path::Path, cases: &str, bodies: &[(&str, serde_json::Value)]) -> std::path::PathBuf {

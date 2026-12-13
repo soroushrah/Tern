@@ -9,10 +9,14 @@
 
 use serde_json::{json, Value};
 
-/// Tern's OAuth App (device flow on; no client secret is used or needed). TERN_GITHUB_CLIENT_ID overrides it.
-pub const CLIENT_ID: &str = "";
+/// Tern's OAuth App (registered by the maintainer; device flow on; tokens do not expire; no client secret is used
+/// or needed: an app on people's devices cannot keep one). The client ID is public, as in GitHub's own CLI.
+/// TERN_GITHUB_CLIENT_ID overrides it.
+pub const CLIENT_ID: &str = "Ov23liEC8IiXadtFHw7r";
 pub fn client_id() -> Option<String> { if cfg!(test) { return Some("Iv-tern-test".into()) } std::env::var("TERN_GITHUB_CLIENT_ID").ok().filter(|c| !c.is_empty()).or_else(|| Some(CLIENT_ID.to_string()).filter(|c| !c.is_empty())) }
 const TOKEN_KEY: &str = "tern-github-token";
+/// What a refused sign-in says (the window then offers Sign in with GitHub again).
+pub const SIGNED_OUT: &str = "GitHub no longer accepts Tern's sign-in: sign in with GitHub again";
 /// What Tern asks GitHub for: codespaces, and the repositories (to set one up and list them).
 const SCOPES: &str = "codespace repo";
 /// The dev container configuration Tern adds to a repository.
@@ -58,7 +62,8 @@ pub fn api(method: &str, path: &str, body: Option<Value>) -> Result<Value, Strin
     let v: Value = if text.trim().is_empty() { Value::Null } else { serde_json::from_str(&text).unwrap_or(Value::String(text.clone())) };
     match code {
         200..=299 => Ok(v),
-        401 => { Err("GitHub no longer accepts Tern's sign-in: sign in with GitHub again".into()) }
+        // revoked (github.com/settings/applications) or gone: forgotten here, so "Sign in with GitHub" shows again
+        401 => { sign_out(); Err(SIGNED_OUT.into()) }
         403 | 404 if v["message"].as_str().is_some_and(|m| m.contains("scope") || m.contains("Resource not accessible")) => Err(format!("GitHub says Tern may not do this ({}): sign in with GitHub again and allow it", v["message"].as_str().unwrap_or(""))),
         _ => Err(v["message"].as_str().map(|m| format!("GitHub: {m}")).unwrap_or_else(|| format!("GitHub answered {code}"))),
     }
