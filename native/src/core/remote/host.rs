@@ -541,6 +541,20 @@ async fn handle(inner: &Arc<Inner>, guest: &str, no: u64, tx: &mpsc::UnboundedSe
                 json!("Installing Chromium for Claude there (a minute or two): you get a notice when the browser is ready")
             } else { json!(blocking(move || crate::core::server::set_browser(on, |_| {})).await?) }
         }
+        // (0.8.2) connectors and automations: cards from anywhere become runs; results go back through the outbox
+        Op::Call { f, .. } if f == "auto2_list" => json!({ "automations": super::serverauto2::automations(inner), "connectors": super::serverauto2::connectors(inner), "outbox": super::serverauto2::outbox(inner), "paused": super::serverauto2::paused(inner), "hook_port": crate::core::server::hook_port() }),
+        Op::Call { f, args } if f == "auto2_save" => { let a: super::serverauto2::Auto2 = serde_json::from_value(args["automation"].clone()).map_err(|e| format!("Not an automation: {e}"))?; json!(super::serverauto2::save(inner, a, guest, args["person"] == true)?) }
+        Op::Call { f, args } if f == "auto2_delete" => { super::serverauto2::delete(inner, args["id"].as_str().unwrap_or(""), guest)?; json!(true) }
+        Op::Call { f, args } if f == "auto2_run" => {
+            let a = super::serverauto2::get(inner, args["id"].as_str().unwrap_or("")).ok_or("No such automation")?;
+            let c: super::serverauto2::Card = serde_json::from_value(args["card"].clone()).unwrap_or_else(|_| super::serverauto2::Card { id: format!("hand-{}", now_ms()), title: format!("{} (by hand)", a.name), ..Default::default() });
+            json!(super::serverauto2::take(inner, &a, &c, false))
+        }
+        Op::Call { f, args } if f == "auto2_pause" => { if !is_owner(inner, guest) { return Err("Only the machine's owner stops every automation".into()) } super::serverauto2::pause(inner, args["on"] == true); json!(true) }
+        Op::Call { f, args } if f == "conn_save" => { let c: super::serverauto2::Connector = serde_json::from_value(args["connector"].clone()).map_err(|e| format!("Not a connector: {e}"))?; json!(super::serverauto2::conn_save(inner, c, guest)?) }
+        Op::Call { f, args } if f == "conn_secret_set" => { super::serverauto2::secret_set(inner, args["id"].as_str().unwrap_or(""), args["name"].as_str().unwrap_or(""), args["value"].as_str().unwrap_or(""), guest)?; json!(true) }
+        Op::Call { f, args } if f == "conn_try" => { let i2 = inner.clone(); let id = args["id"].as_str().unwrap_or("").to_string(); json!(blocking(move || super::serverauto2::try_conn(&i2, &id)).await?) }
+        Op::Call { f, args } if f == "outbox_act" => json!(super::serverauto2::out_act(inner, args["id"].as_str().unwrap_or(""), args["op"].as_str().unwrap_or(""), guest)?),
         // (0.8.1) runs: the machine's queue and path (Agents → Runs); each device sees every run here
         Op::Call { f, .. } if f == "agents_list" => json!({ "runs": super::serverruns::all(inner).into_iter().take(200).collect::<Vec<_>>(), "limits": super::serverruns::limits(inner) }),
         Op::Call { f, args } if f == "agents_task" => {

@@ -451,6 +451,8 @@ pub fn listen_hooks(inner: Arc<Inner>, port: u16) {
                 if head.lines().next().and_then(|l| l.split_whitespace().next()) != Some("POST") { let _ = s.write_all(format!("HTTP/1.1 405 Method Not Allowed\r\nAllow: POST\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes()).await; return }
                 let path = head.lines().next().and_then(|l| l.split_whitespace().nth(1)).unwrap_or("").to_string();
                 let token = path.strip_prefix("/hook/").map(|t| t.split('?').next().unwrap_or("").to_string()).filter(|t| t.len() >= 16);
+                // (0.8.2) an automation of Agents v2: its own checks, and its card goes to the queue
+                if let Some(t) = token.as_deref() { let r = { let mut sn = seen.lock().unwrap_or_else(|e| e.into_inner()); super::serverauto2::hook(&inner, t, &head, &body, &mut sn) }; if let Some((code, word)) = r { let _ = s.write_all(format!("HTTP/1.1 {code} {word}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes()).await; return } }
                 let found = token.and_then(|t| roots(&inner).into_iter().find_map(|r| { let st = load(&inner, &r); let paused = st.paused; st.automations.into_iter().find(|a| matches!(&a.trigger, Trigger::Webhook { token, .. } if same(token.as_bytes(), t.as_bytes()))).map(|a| (r, a, paused)) }));
                 let Some((root, a, paused)) = found else { let _ = s.write_all(reply("404 Not Found").as_bytes()).await; return };
                 // off, paused, or over its cap today: taken, not run (said in the answer)

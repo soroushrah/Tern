@@ -7154,3 +7154,30 @@ fn a_new_task_starts_a_session_in_the_chosen_project(cx: &mut TestAppContext) {
     assert!(s.convo.msgs.iter().any(|m| matches!(m, crate::core::claude::Msg::User { text, .. } if text.contains("dark mode toggle"))), "the words are its first message");
     assert!(cx.read(|cx| ws.read(cx).agents.task.as_ref().unwrap().read(cx).value().is_empty()), "the box is cleared");
 }
+
+/// Agents v2 in the window (0.8.2): a machine's automations and connectors are listed with New automation; its page
+/// says what it does and has On/Off and Run now; a message waiting for a person is under Needs you with Send / Drop;
+/// the form opens with When, Where, What to do and Then.
+#[gpui_kit::test]
+fn a_machines_automations_and_what_waits_are_shown(cx: &mut TestAppContext) {
+    let (st, _root) = agents_state("auto2ui");
+    let (h, ws) = open(cx, st);
+    frame(cx, h);
+    let mid = "f".repeat(64);
+    let a: crate::core::remote::serverauto2::Auto2 = serde_json::from_value(json!({"id": "a1", "name": "Tracker to Claude", "on": true, "root": "/srv/shop", "what": "Fix this card", "when": {"kind": "connector", "connector": "c1", "every_min": 5}, "people": ["ann@x.io"], "then": {"reply": "send", "set": {"status": "In review"}}})).unwrap();
+    let c: crate::core::remote::serverauto2::Connector = serde_json::from_value(json!({"id": "c1", "name": "Our tracker", "kind": "command", "program": "/srv/tracker.sh", "secrets": ["TOKEN"]})).unwrap();
+    let o: crate::core::remote::serverauto2::Out = serde_json::from_value(json!({"id": "o1", "automation": "a1", "verb": "send", "input": {"to": "#support", "text": "Login fix is ready"}, "state": "held", "created": 1})).unwrap();
+    cx.update(|cx| ws.update(cx, |w, cx| {
+        w.agents.machines.insert(mid.clone(), crate::ui::agents2::Machine2 { automations: vec![a], connectors: vec![c], outbox: vec![o], paused: false, hook_port: 47491 });
+        w.agents.page = crate::ui::agents::Page::Overview; w.open_agents(cx);
+    }));
+    frame(cx, h); frame(cx, h);
+    assert!(drawn("ag2-a-0") && drawn(&format!("ag2-new-{mid}")) && drawn(&format!("ag2-conns-{mid}")), "the machine's automation, New automation and Connectors are listed");
+    assert!(drawn("ag2-out-o1") && drawn("ag2-send-o1"), "the held message waits under Needs you with Send");
+    click(cx, h, "ag2-a-0"); frame(cx, h);
+    assert!(drawn("ag2-onoff") && drawn("ag2-run"), "its page: On/Off and Run now");
+    click(cx, h, &format!("ag2-conns-{mid}")); frame(cx, h);
+    assert!(drawn("ag2-c-0") && drawn("ag2-try-0"), "the connector with Try it");
+    click(cx, h, &format!("ag2-new-{mid}")); frame(cx, h);
+    assert!(drawn("ag2-when-connector") && drawn("ag2-conn-c1") && drawn("ag2-reply-send") && drawn("ag2-save"), "the form");
+}

@@ -17,7 +17,9 @@ use gpui_kit::{div, AnyElement, Context, Entity, FontWeight, Hsla, SharedString,
 use crate::ui::kit::px;
 
 #[derive(Clone, PartialEq, Debug, Default)]
-pub enum Page { #[default] Overview, Inbox(Option<String>), Automation(String), Team(String), New }
+pub enum Page { #[default] Overview, Inbox(Option<String>), Automation(String), Team(String), New,
+    /// (0.8.2) a machine's automation (machine, id), the form, a machine's connectors
+    Auto2(String, String), Form2, Conns(String) }
 
 #[derive(Default)]
 pub struct AgentsState {
@@ -38,6 +40,11 @@ pub struct AgentsState {
     pub task: Option<Entity<InputState>>,
     pub task_project: Option<String>,
     pub task_wt: bool,
+    /// (0.8.2) each connected machine's automations, connectors and outbox; the form; a secret being typed; Try it's cards
+    pub machines: std::collections::HashMap<String, crate::ui::agents2::Machine2>,
+    pub form: Option<crate::ui::agents2::Form2>,
+    pub secret_input: Option<Entity<InputState>>,
+    pub tried: Option<Result<Vec<String>, String>>,
     pub building: bool,
     /// the Inbox shows its done items too
     pub show_done: bool,
@@ -175,6 +182,8 @@ impl Workspace {
                 .on_click(cx.listener(move |w, _, _, cx| { w.agents.page = Page::Automation(aid.clone()); w.agents.sel_run = None; w.agents.confirm_delete = None; cx.notify(); })));
         }
         list = list.child(row("ag-new".into(), page == Page::New).text_color(t.mu).child(icon("plus", 13., t.mu)).child("New automation").on_click(cx.listener(|w, _, _, cx| { w.agents.page = Page::New; cx.notify(); })));
+        // (0.8.2) automations and connectors of each machine that runs them
+        for e in self.agents2_list(t, cx) { list = list.child(e); }
         island(t).w(px(self.saved.layout.db)).flex_none().min_h_0().overflow_hidden()
             .child(div().h(px(44.)).flex_none().flex().items_center().gap(px(8.)).px(px(14.)).border_b_1().border_color(t.bd).child(icon("spark", 15., t.clay)).child(div().flex_1().font_weight(FontWeight::SEMIBOLD).child("Agents")))
             // the way to set anything up: ask Claude
@@ -195,6 +204,9 @@ impl Workspace {
             Page::Overview | Page::Inbox(_) | Page::Team(_) => self.agents_overview(t, window, cx),
             Page::Automation(id) => self.agents_automation(t, &id, cx),
             Page::New => self.agents_new(t, window, cx),
+            Page::Auto2(m, id) => self.agents2_auto_view(t, &m, &id, cx),
+            Page::Form2 => self.agents2_form_view(t, cx),
+            Page::Conns(m) => self.agents2_conns_view(t, &m, window, cx),
         };
         let fh = self.agents.focus.get_or_insert_with(|| cx.focus_handle()).clone();
         if std::mem::take(&mut self.agents.want_focus) { window.focus(&fh, cx); }
@@ -275,6 +287,7 @@ impl Workspace {
                 .child(div().flex().gap(px(8.)).child(primary(t).id(SharedString::from(format!("ag-go-{}", r.id))).relative().child(probe(format!("ag-go-{}", r.id))).child("Go on").on_click(cx.listener(move |w, _, _, cx| w.auto_answer(&aid, &rid, true, cx))))
                     .child(ghost(t).id(SharedString::from(format!("ag-stop-{}", r.id))).child("Stop").on_click(cx.listener(move |w, _, _, cx| w.auto_answer(&aid2, &rid2, false, cx))))).into_any_element());
         } }
+        needs_el.extend(self.agents2_needs(t, cx));
         col = col.child(div().flex().flex_col().gap(px(8.)).child(self.section(t, "Needs you", Some(needs_el.len())))
             .when(needs_el.is_empty(), |d| d.child(div().text_size(px(12.5)).text_color(t.fa).child("Nothing waits for you.")))
             .children(needs_el));
@@ -366,6 +379,7 @@ impl Workspace {
     /// (0.8.1) While Agents is shown: each connected machine that runs runs says what they are doing.
     pub fn agents_runs_tick(&mut self, cx: &mut Context<Self>) {
         if self.center != Center::Agents { return }
+        self.agents2_tick(cx);
         let ids: Vec<String> = self.remote.states.iter().filter(|(_, s)| s.online()).map(|(i, _)| i.clone()).filter(|i| crate::core::remote::link(i).ok().is_some_and(|l| l.has("agents2"))).collect();
         for id in ids {
             cx.spawn(async move |w, cx| {

@@ -47,7 +47,12 @@ pub struct RunRec {
     #[serde(default)] pub cost: f64,
     /// in words: what it is doing, why it stopped
     #[serde(default)] pub note: String,
+    /// (0.8.2) the automation that started it, the card it works on, and whether its results went out
+    #[serde(default, skip_serializing_if = "String::is_empty")] pub automation: String,
+    #[serde(default, skip_serializing_if = "Value::is_null")] pub card: serde_json::Value,
+    #[serde(default)] pub out_done: bool,
 }
+use serde_json::Value;
 fn yes() -> bool { true }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -75,6 +80,10 @@ pub fn save(inner: &Inner, r: &RunRec) {
     let tmp = p.with_extension("tmp");
     if std::fs::write(&tmp, serde_json::to_vec_pretty(r).unwrap_or_default()).is_ok() { let _ = std::fs::rename(tmp, p); }
 }
+/// A run started by an automation: which, and its card.
+pub fn link(inner: &Inner, id: &str, automation: &str, card: &impl Serialize) { edit(inner, id, |x| { x.automation = automation.into(); x.card = serde_json::to_value(card).unwrap_or_default(); }); }
+/// Its results went out (once).
+pub fn mark_out(inner: &Inner, id: &str) { edit(inner, id, |x| x.out_done = true); }
 /// Every run kept here (newest first; this month and the one before).
 pub fn all(inner: &Inner) -> Vec<RunRec> {
     let mut v: Vec<RunRec> = vec![];
@@ -102,6 +111,8 @@ pub fn set_limits(inner: &Inner, mut l: Limits) -> Limits {
 pub fn task(inner: &Arc<Inner>, root: &str, title: &str, text: &str, by: &str, worktree: bool, model: &str) -> Result<RunRec, String> {
     if text.trim().is_empty() { return Err("Say what Claude should do".into()) }
     if !std::path::Path::new(root).is_dir() { return Err(format!("No project folder {root} on this machine")) }
+    // its own worktree needs a git repository: a folder without one works in place
+    let worktree = worktree && std::path::Path::new(root).join(".git").exists();
     let title: String = if title.trim().is_empty() { text.split_whitespace().take(6).collect::<Vec<_>>().join(" ") } else { title.trim().to_string() }.chars().take(60).collect();
     let r = RunRec { id: format!("r2-{}", crate::core::store::uid()), root: root.into(), title, text: text.into(), by: by.into(), stage: "take".into(), status: "queued".into(), created: team_now(), worktree, model: model.into(), note: "Waiting its turn".into(), ..Default::default() };
     { let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner()); save(inner, &r); }

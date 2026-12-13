@@ -369,6 +369,56 @@ step ended do not). Every automation's Claude calls (checks, Decide, Act) are co
 - Quitting while automations are on offers "Keep running in the background" (Tern hides; automations keep going).
 - The chat's own "/agents" screen (Claude Code's sub-agents) is titled "Sub-agents"; it is a different thing.
 
+## Connectors and automations on a machine that stays on (0.8.2, Agents v2)
+
+Work from anywhere — a tracker's cards, a chat, CI, a schedule, a web call — becomes **runs** on a Tern Server (or
+another Mac with Tern), with no device connected, and the result goes back where the card came from. Four words: a
+**connector** (how the machine reaches something outside), an **automation** (which cards, where, what to do, then what
+goes out), a **card** (one piece of work, always the same shape: id, version, title, text, url, author, fields), a
+**run** (one card going through Take → Plan → Work → Check → Review → Result, see Runs above).
+
+- Where: Agents (left) → "AUTOMATIONS ON <machine>": each automation (green dot when on; "Every 5 min", "When its
+  address is called", "At 09:00", "By hand", "Off", "Paused", or its error in red), **New automation**, **Connectors
+  (N)**. Claude: `tern_automate` (ops list, connector_save, connector_try, save, run, delete) on the project's machine;
+  what Claude saves is **Off** until the user turns it On.
+- **Connectors** page: each with its program or address, **Try it** (the cards it gives now: nothing starts, nothing is
+  marked seen), and each secret's name with a hidden box and **Set** (the value stays on that machine, only that
+  connector's program gets it as an environment variable; never shown again, never sent to a device). **Add
+  connector** (name; a program with its arguments, or a web address; its secrets' names) and **Ask Claude to set one
+  up** (Claude looks at what is installed there, writes a small script when needed, saves it, asks the user to set the
+  secrets, then tries it). A connector is either:
+  - a **command**: Tern runs `<program> <args> <verb>`, writes JSON to its stdin and reads JSON lines from its stdout
+    (a minute and 2 MB at most; exit 0; stderr is the error shown). Verbs (it does only the ones it can): `list`
+    {since} → one card per line, then {"mark": "…"} (kept, sent as `since` next time); `get` {id} → the card; `reply`
+    {id, text} → {"ok": true, "url": …}; `set` {id, fields} → {"ok": true}; `send` {to, text}; `publish` {dir, branch,
+    base, title, body} → {"ok": true, "url": …} (a pull or merge request on any git host). A ten-line shell script
+    around curl is a whole connector;
+  - a **web address**: Tern POSTs {verb, …} there (https, or this machine's own http://127.0.0.1), with the secret
+    TOKEN as `Authorization: Bearer` and SECRET as `X-Tern-Secret`.
+- **New automation** (one page): Name; **When** (A connector's cards — from which, every N minutes, 5 by default · A web
+  address is called · A time — HH:MM every day, or every N minutes · Only when I start it); **Only when** (optional:
+  "status is To do", "labels has bug": rules on the card's fields, no model); **People** (optional: authors whose cards
+  start work by themselves; a card from anyone else waits under Needs you: "From ben@…: start this?" with **Start** /
+  **Skip**); **Where** (a project on that machine); **What to do** (the user's own instructions: the only text taken as
+  instructions; the card is attached after them in a fenced block marked as outside text); **Then** (Reply on the card
+  by itself · Ask me before replying · No reply; Open a draft pull request; set its status to …). Save: it is On.
+- An automation's page: what it does in words, **On/Off**, **Run now** (a card by hand), **Delete**, its last error;
+  a web address automation shows its address (`http://<machine's address>:<webhook port>/hook/<token>`) and secret
+  with **Copy address** / **Copy secret** (the caller sends the secret as `X-Tern-Secret`, or signs the body as GitHub
+  does; a call more than 5 minutes old (`X-Tern-Timestamp` / `webhook-timestamp`) or a repeat is refused); its runs.
+- What it never does: take a card twice (each card id and version is noted once, kept across restarts); start a card
+  that fails the rules (noted as skipped); start more than `per_hour` runs in an hour (10); run more than the
+  machine's limits at once (the rest wait their turn); merge anything (a run ends at To review, or a draft pull
+  request). The first look of a connector only notes the cards already there.
+- **What goes out** (the outbox): when a run is ready, its reply (the report and the reviewer's verdict), the card's
+  fields, the pull request and a message go through the automation's connector, each by its rule: **send** by itself
+  (a reply on the card that started the run, by default), **ask** (it waits under Needs you with the exact text:
+  **Send** / **Drop**; a message to a room or person asks by default), **never**. An answer typed in a chat app
+  approves nothing.
+- Everything stops at once: `auto2_pause` (the machine's owner). Files on the machine: `agents/connectors.json`,
+  `agents/secrets.json` (0600), `agents/automations/<id>.json`, `agents/seen/<automation>.log`, `agents/outbox/`.
+- The automations of before (flows of steps, on this Mac or a server) keep working as they are, under AUTOMATIONS.
+
 ## Limits
 
 - Automations run only while Tern is open (its window may be closed to the Dock / in the background, not quit).

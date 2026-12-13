@@ -1,0 +1,410 @@
+//! Connectors and Automations (0.8.2, Agents v2 phase 3): cards from anywhere become runs; results go back. The engine
+//! knows no product: a **connector** is a command (a script or a CLI that speaks a small JSON contract) or a web
+//! address; an **automation** says when (a connector's cards, a call to its web address, a time, or by hand), which
+//! cards (rules on the card's fields, people whose cards may start work), where (a project here), what to do (the
+//! person's own instructions: the card is data, fenced), and then what goes out (a reply on the card, its fields set, a
+//! pull request opened, a message): each outgoing action is sent by itself, waits for a person (Needs you), or never.
+//!
+//! The command contract: `<program> <args…> <verb>`, JSON on stdin, JSON lines on stdout, exit 0 on success, stderr
+//! the error. Verbs: list {since} → cards then {"mark"}; get {id} → the card; reply {id, text} → {ok, url}; set {id,
+//! fields} → {ok}; send {to, text} → {ok}; publish {dir, branch, base, title, body} → {ok, url}. A connector does only
+//! the verbs it can. Its secrets (kept here, never sent to a device) are its only environment besides PATH and HOME.
+//! Files: `agents/connectors.json`, `agents/secrets.json` (0600), `agents/automations/<id>.json`,
+//! `agents/seen/<automation>.log` (append-only), `agents/outbox/<id>.json`, `agents/paused` (the kill switch).
+
+use super::host::{self, Inner};
+use super::serverruns as runs;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::sync::Arc;
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct Connector {
+    #[serde(default)] pub id: String,
+    pub name: String,
+    /// "command" or "web"
+    pub kind: String,
+    /// a command: the program and its arguments (the verb is added last)
+    #[serde(default)] pub program: String,
+    #[serde(default)] pub args: Vec<String>,
+    /// a web address: where reply / set / send / publish are POSTed ({"verb", …})
+    #[serde(default)] pub url: String,
+    /// the names of its secrets (their values stay in the secret store)
+    #[serde(default)] pub secrets: Vec<String>,
+    #[serde(default)] pub by: String,
+}
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct Card {
+    pub id: String,
+    #[serde(default)] pub version: String,
+    #[serde(default)] pub title: String,
+    #[serde(default)] pub text: String,
+    #[serde(default)] pub url: String,
+    #[serde(default)] pub author: String,
+    #[serde(default)] pub fields: Value,
+}
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct When {
+    /// "connector", "web", "time" or "hand"
+    pub kind: String,
+    #[serde(default)] pub connector: String,
+    #[serde(default)] pub every_min: u32,
+    /// a time: "HH:MM" (this machine's zone) and days ("mon"…); empty days: every day
+    #[serde(default)] pub at: String,
+    #[serde(default)] pub days: Vec<String>,
+    /// a web address: its token (the URL /hook/<token>) and its secret (X-Tern-Secret, or a signature)
+    #[serde(default)] pub token: String,
+    #[serde(default)] pub secret: String,
+    /// a web call's body to a card: JSON paths ("issue.title") for id, title, text, url, author
+    #[serde(default)] pub map: std::collections::BTreeMap<String, String>,
+}
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct Rule { pub field: String, #[serde(default)] pub op: String, #[serde(default)] pub value: String }
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct Then {
+    /// a reply on the card with the result: "send" (by itself), "ask" (waits for a person), "never"
+    #[serde(default = "send")] pub reply: String,
+    /// fields set on the card when the work is ready ({"status": "In review"}), and their rule
+    #[serde(default)] pub set: Value,
+    #[serde(default = "send")] pub set_rule: String,
+    /// open a draft pull request through the connector's publish
+    #[serde(default)] pub publish: bool,
+    /// a message to a room or a person, and its rule (default: ask first)
+    #[serde(default)] pub send_to: String,
+    #[serde(default = "ask")] pub send_rule: String,
+}
+fn send() -> String { "send".into() } fn ask() -> String { "ask".into() }
+impl Default for Then { fn default() -> Self { Then { reply: send(), set: Value::Null, set_rule: send(), publish: false, send_to: String::new(), send_rule: ask() } } }
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct Auto2 {
+    #[serde(default)] pub id: String,
+    pub name: String,
+    #[serde(default)] pub on: bool,
+    /// the device that made it (its Claude account runs it)
+    #[serde(default)] pub by: String,
+    /// the project (its root here)
+    pub root: String,
+    pub when: When,
+    #[serde(default)] pub only: Vec<Rule>,
+    /// the instructions (the only text taken as instructions)
+    pub what: String,
+    #[serde(default)] pub then: Then,
+    /// authors whose cards may start work by themselves (empty: anyone); others wait under Needs you
+    #[serde(default)] pub people: Vec<String>,
+    /// new runs per hour at most
+    #[serde(default = "ten")] pub per_hour: u32,
+    #[serde(default)] pub last_check: u64,
+    #[serde(default)] pub mark: String,
+    #[serde(default)] pub last_error: String,
+    #[serde(default)] pub created: u64,
+}
+fn ten() -> u32 { 10 }
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct Out {
+    pub id: String,
+    pub automation: String,
+    #[serde(default)] pub run: String,
+    pub verb: String,
+    pub input: Value,
+    /// held (waits for a person), sent, dropped, failed, waiting (a card from someone not on the list: start it?)
+    pub state: String,
+    #[serde(default)] pub note: String,
+    pub created: u64,
+}
+
+fn base(inner: &Inner) -> std::path::PathBuf { host::dir_of(inner).join("agents") }
+fn now() -> u64 { crate::core::team::now() }
+fn read<T: for<'a> Deserialize<'a>>(p: &std::path::Path) -> Option<T> { std::fs::read(p).ok().and_then(|b| serde_json::from_slice(&b).ok()) }
+fn write(p: &std::path::Path, v: &impl Serialize) { if let Some(d) = p.parent() { let _ = std::fs::create_dir_all(d); } let t = p.with_extension("tmp"); if std::fs::write(&t, serde_json::to_vec_pretty(v).unwrap_or_default()).is_ok() { let _ = std::fs::rename(t, p); } }
+fn ok_id(s: &str) -> bool { !s.is_empty() && s.len() <= 64 && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') }
+static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+pub fn connectors(inner: &Inner) -> Vec<Connector> { read(&base(inner).join("connectors.json")).unwrap_or_default() }
+pub fn conn_save(inner: &Inner, mut c: Connector, by: &str) -> Result<Connector, String> {
+    if c.name.trim().is_empty() { return Err("Give the connector a name".into()) }
+    match c.kind.as_str() {
+        "command" => { if c.program.trim().is_empty() { return Err("Say which program it runs (a script or a CLI on this machine)".into()) } }
+        "web" => { if !(c.url.starts_with("https://") || c.url.starts_with("http://127.0.0.1") || c.url.starts_with("http://localhost")) { return Err("A web address must be https:// (or this machine's own http://127.0.0.1)".into()) } }
+        k => return Err(format!("A connector is a command or a web address, not \"{k}\"")),
+    }
+    for s in &c.secrets { if !s.chars().all(|x| x.is_ascii_uppercase() || x.is_ascii_digit() || x == '_') || s.is_empty() { return Err(format!("\"{s}\" is not a secret's name (CAPITALS_AND_DIGITS)")) } }
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut all = connectors(inner);
+    if c.id.is_empty() { c.id = format!("c{}", crate::core::store::uid()); }
+    if !ok_id(&c.id) { return Err("Not a connector id".into()) }
+    if let Some(old) = all.iter().find(|x| x.id == c.id) { if old.by != by && !host::is_owner(inner, by) { return Err("Only who made it (or the machine's owner) changes it".into()) } c.by = old.by.clone(); } else { c.by = by.into(); }
+    all.retain(|x| x.id != c.id); all.push(c.clone());
+    write(&base(inner).join("connectors.json"), &all);
+    Ok(c)
+}
+/// A connector's secret, set by a device (never read back by one).
+pub fn secret_set(inner: &Inner, conn: &str, name: &str, value: &str, by: &str) -> Result<(), String> {
+    let c = connectors(inner).into_iter().find(|x| x.id == conn).ok_or("No such connector")?;
+    if c.by != by && !host::is_owner(inner, by) { return Err("Only who made it (or the machine's owner) sets its secrets".into()) }
+    if !c.secrets.iter().any(|s| s == name) { return Err(format!("{} has no secret named {name}", c.name)) }
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let p = base(inner).join("secrets.json");
+    let mut m: Value = read(&p).unwrap_or(json!({}));
+    m[conn][name] = json!(value);
+    write(&p, &m);
+    { use std::os::unix::fs::PermissionsExt; let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)); }
+    Ok(())
+}
+fn secrets_of(inner: &Inner, conn: &str) -> Vec<(String, String)> {
+    let m: Value = read(&base(inner).join("secrets.json")).unwrap_or(json!({}));
+    m[conn].as_object().map(|o| o.iter().filter_map(|(k, v)| v.as_str().map(|v| (k.clone(), v.to_string()))).collect()).unwrap_or_default()
+}
+/// Call a connector: its answer as JSON lines (a minute at most, 2 MB at most).
+pub fn call(inner: &Inner, c: &Connector, verb: &str, input: &Value) -> Result<Vec<Value>, String> {
+    let sec = secrets_of(inner, &c.id);
+    match c.kind.as_str() {
+        "command" => {
+            use std::io::{Read, Write};
+            let mut cmd = std::process::Command::new(&c.program);
+            cmd.args(&c.args).arg(verb).env_clear().env("PATH", std::env::var("PATH").unwrap_or("/usr/bin:/bin".into())).env("HOME", std::env::var("HOME").unwrap_or("/".into()));
+            for (k, v) in &sec { cmd.env(k, v); }
+            let mut ch = cmd.stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().map_err(|e| format!("{} could not start: {e}", c.name))?;
+            if let Some(mut i) = ch.stdin.take() { let _ = i.write_all(input.to_string().as_bytes()); }
+            let (mut so, mut se) = (ch.stdout.take().unwrap(), ch.stderr.take().unwrap());
+            let ot = std::thread::spawn(move || { let mut b = vec![]; let _ = so.by_ref().take(2 * 1024 * 1024).read_to_end(&mut b); b });
+            let et = std::thread::spawn(move || { let mut b = vec![]; let _ = se.by_ref().take(64 * 1024).read_to_end(&mut b); b });
+            let t0 = std::time::Instant::now();
+            let code = loop { if let Ok(Some(s)) = ch.try_wait() { break s } if t0.elapsed().as_secs() > 60 { let _ = ch.kill(); let _ = ch.wait(); return Err(format!("{} took longer than a minute: stopped", c.name)) } std::thread::sleep(std::time::Duration::from_millis(50)); };
+            let (out, err) = (ot.join().unwrap_or_default(), et.join().unwrap_or_default());
+            if !code.success() { let e = String::from_utf8_lossy(&err).trim().chars().take(400).collect::<String>(); return Err(format!("{} failed{}", c.name, if e.is_empty() { String::new() } else { format!(": {e}") })) }
+            Ok(String::from_utf8_lossy(&out).lines().filter(|l| !l.trim().is_empty()).filter_map(|l| serde_json::from_str::<Value>(l).ok()).collect())
+        }
+        "web" => {
+            if verb == "list" || verb == "get" { return Err("A web address brings cards in by calling Tern; it is not asked for them".into()) }
+            let mut body = input.clone(); body["verb"] = json!(verb);
+            let mut args = vec!["-sS".to_string(), "--max-time".into(), "30".into(), "-X".into(), "POST".into(), "-H".into(), "Content-Type: application/json".into()];
+            for (k, v) in &sec { if k == "TOKEN" { args.push("-H".into()); args.push(format!("Authorization: Bearer {v}")); } else if k == "SECRET" { args.push("-H".into()); args.push(format!("X-Tern-Secret: {v}")); } }
+            args.extend(["--data-binary".into(), "@-".into(), "-w".into(), "\n%{http_code}".into(), c.url.clone()]);
+            use std::io::Write;
+            let mut ch = std::process::Command::new("curl").args(&args).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().map_err(|e| e.to_string())?;
+            if let Some(mut i) = ch.stdin.take() { let _ = i.write_all(body.to_string().as_bytes()); }
+            let o = ch.wait_with_output().map_err(|e| e.to_string())?;
+            let s = String::from_utf8_lossy(&o.stdout).to_string();
+            let (b, code) = s.rsplit_once('\n').unwrap_or((&s, "0"));
+            if !code.trim().starts_with('2') { return Err(format!("{} answered {}", c.name, code.trim())) }
+            Ok(vec![serde_json::from_str(b).unwrap_or(json!({"ok": true}))])
+        }
+        _ => Err("Not a connector".into()),
+    }
+}
+/// The cards in a connector's answer (lines with an id), and its new mark.
+pub fn cards_of(lines: &[Value]) -> (Vec<Card>, Option<String>) {
+    let mut mark = None; let mut v = vec![];
+    for l in lines {
+        if let Some(m) = l["mark"].as_str() { mark = Some(m.to_string()); continue }
+        let id = l["id"].as_str().map(str::to_string).or_else(|| l["id"].as_i64().map(|n| n.to_string()));
+        if let Some(id) = id.filter(|i| !i.is_empty()) { let mut c: Card = serde_json::from_value(l.clone()).unwrap_or_default(); c.id = id; c.text = c.text.chars().take(20_000).collect(); v.push(c); }
+    }
+    (v, mark)
+}
+
+// ---------------------------------------------------------------- automations
+fn apath(inner: &Inner, id: &str) -> std::path::PathBuf { base(inner).join("automations").join(format!("{id}.json")) }
+pub fn automations(inner: &Inner) -> Vec<Auto2> {
+    let mut v: Vec<Auto2> = std::fs::read_dir(base(inner).join("automations")).into_iter().flatten().flatten().filter_map(|e| read(&e.path())).collect();
+    v.sort_by(|a, b| a.created.cmp(&b.created)); v
+}
+pub fn get(inner: &Inner, id: &str) -> Option<Auto2> { if !ok_id(id) { return None } read(&apath(inner, id)) }
+fn put(inner: &Inner, a: &Auto2) { write(&apath(inner, &a.id), a); }
+/// Save an automation. `person`: a person made it in the form (it may be On); Claude's go in Off (a person turns them On).
+pub fn save(inner: &Inner, mut a: Auto2, by: &str, person: bool) -> Result<Auto2, String> {
+    if a.name.trim().is_empty() { return Err("Give it a name".into()) }
+    if a.what.trim().is_empty() { return Err("Say what to do with each card".into()) }
+    if !std::path::Path::new(&a.root).is_dir() { return Err(format!("No project folder {} on this machine", a.root)) }
+    match a.when.kind.as_str() {
+        "connector" => { if !connectors(inner).iter().any(|c| c.id == a.when.connector) { return Err("Pick one of the connectors".into()) } if a.when.every_min == 0 { a.when.every_min = 5; } a.when.every_min = a.when.every_min.max(1); }
+        "web" => { if a.when.token.len() < 16 { a.when.token = crate::core::automation::random_hex(16); } if a.when.secret.is_empty() { a.when.secret = crate::core::automation::random_hex(24); } }
+        "time" => { if !a.when.at.is_empty() && !crate::core::automation::valid_at(&a.when.at) { return Err(format!("\"{}\" is not a time of the day (HH:MM)", a.when.at)) } if a.when.at.is_empty() && a.when.every_min == 0 { return Err("Say when: a time (HH:MM) or every N minutes".into()) } }
+        "hand" => {}
+        k => return Err(format!("When is a connector's cards, a web address, a time or by hand, not \"{k}\"")),
+    }
+    for r in &a.then_rules() { if !matches!(r.as_str(), "send" | "ask" | "never") { return Err(format!("\"{r}\" is not send, ask or never")) } }
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if a.id.is_empty() { a.id = format!("a{}", crate::core::store::uid()); a.created = now(); }
+    if !ok_id(&a.id) { return Err("Not an automation id".into()) }
+    match get(inner, &a.id) {
+        Some(old) => { if old.by != by && !host::is_owner(inner, by) { return Err("Only who made it (or the machine's owner) changes it".into()) } a.by = old.by; if !person && !old.on { a.on = false; } a.last_check = old.last_check; a.mark = old.mark; a.created = old.created; }
+        None => { a.by = by.into(); if !person { a.on = false; } }
+    }
+    a.per_hour = a.per_hour.clamp(1, 120);
+    put(inner, &a);
+    Ok(a)
+}
+impl Auto2 { fn then_rules(&self) -> Vec<String> { vec![self.then.reply.clone(), self.then.set_rule.clone(), self.then.send_rule.clone()] } }
+pub fn delete(inner: &Inner, id: &str, by: &str) -> Result<(), String> {
+    let a = get(inner, id).ok_or("No such automation")?;
+    if a.by != by && !host::is_owner(inner, by) { return Err("Only who made it (or the machine's owner) deletes it".into()) }
+    std::fs::remove_file(apath(inner, id)).map_err(|e| e.to_string())
+}
+pub fn paused(inner: &Inner) -> bool { base(inner).join("paused").exists() }
+pub fn pause(inner: &Inner, on: bool) { let p = base(inner).join("paused"); if on { let _ = std::fs::create_dir_all(base(inner)); let _ = std::fs::write(p, b"1"); } else { let _ = std::fs::remove_file(p); } }
+
+/// Whether a card passes the automation's rules (its fields; no model call).
+pub fn passes(rules: &[Rule], c: &Card) -> bool {
+    rules.iter().all(|r| {
+        let v = match r.field.as_str() { "title" => json!(c.title), "text" => json!(c.text), "author" => json!(c.author), f => f.split('.').fold(c.fields.clone(), |v, k| v[k].clone()) };
+        let s = match &v { Value::String(s) => s.clone(), Value::Null => String::new(), x => x.to_string() };
+        let (a, b) = (s.to_lowercase(), r.value.to_lowercase());
+        match r.op.as_str() { "is" | "" => a == b, "not" => a != b, "contains" | "has" => a.contains(&b) || v.as_array().is_some_and(|x| x.iter().any(|y| y.as_str().is_some_and(|y| y.eq_ignore_ascii_case(&r.value)))), "empty" => a.is_empty(), _ => false }
+    })
+}
+fn seen_path(inner: &Inner, aid: &str) -> std::path::PathBuf { base(inner).join("seen").join(format!("{aid}.log")) }
+fn seen(inner: &Inner, aid: &str) -> std::collections::HashSet<String> { std::fs::read_to_string(seen_path(inner, aid)).unwrap_or_default().lines().filter_map(|l| l.split('\t').next().map(str::to_string)).collect() }
+fn note_seen(inner: &Inner, aid: &str, key: &str, outcome: &str) {
+    use std::io::Write;
+    let p = seen_path(inner, aid); if let Some(d) = p.parent() { let _ = std::fs::create_dir_all(d); }
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(p) { let _ = writeln!(f, "{key}\t{}\t{outcome}", now()); }
+}
+/// A card comes in: taken once (its id and version), by the rules, from someone on the list (else asked), within the
+/// hour's limit; then a run with the automation's instructions and the card fenced as data.
+pub fn take(inner: &Arc<Inner>, a: &Auto2, c: &Card, first_look: bool) -> &'static str {
+    let key = format!("{}@{}", c.id, c.version);
+    if seen(inner, &a.id).contains(&key) { return "seen" }
+    if first_look { note_seen(inner, &a.id, &key, "there before"); return "noted" }
+    if !passes(&a.only, c) { note_seen(inner, &a.id, &key, "skipped: rules"); return "skipped" }
+    if !a.people.is_empty() && !a.people.iter().any(|p| p.eq_ignore_ascii_case(&c.author)) {
+        note_seen(inner, &a.id, &key, "asked: not on the list");
+        let o = Out { id: format!("o{}", crate::core::store::uid()), automation: a.id.clone(), run: String::new(), verb: "start".into(), input: serde_json::to_value(c).unwrap_or_default(), state: "waiting".into(), note: format!("From {}: start this?", if c.author.is_empty() { "someone not on the list".into() } else { c.author.clone() }), created: now() };
+        write(&base(inner).join("outbox").join(format!("{}.json", o.id)), &o);
+        return "asked"
+    }
+    let hour_ago = now().saturating_sub(3_600_000);
+    if runs::all(inner).iter().filter(|r| r.automation == a.id && r.created > hour_ago).count() >= a.per_hour as usize { return "limit" }
+    note_seen(inner, &a.id, &key, "run");
+    start_run(inner, a, c);
+    "run"
+}
+fn start_run(inner: &Arc<Inner>, a: &Auto2, c: &Card) {
+    let item = crate::core::automation::Item { id: c.id.clone(), title: c.title.clone(), text: c.text.clone(), url: c.url.clone() };
+    let text = format!("{}\n\n{}", a.what.trim(), crate::core::automation::card_block(&item));
+    let title = if c.title.is_empty() { a.name.clone() } else { c.title.clone() };
+    if let Ok(r) = runs::task(inner, &a.root, &title, &text, &a.by, true, "") { runs::link(inner, &r.id, &a.id, c); }
+}
+/// What goes out for a run that is ready: the reply, the fields, the pull request, the message, by each rule.
+pub fn results(inner: &Arc<Inner>) {
+    for r in runs::all(inner).into_iter().filter(|r| !r.automation.is_empty() && r.status == "review" && !r.out_done) {
+        let Some(a) = get(inner, &r.automation) else { continue };
+        let card: Card = serde_json::from_value(r.card.clone()).unwrap_or_default();
+        let report = super::serverteam::load(inner, &r.root).inbox.iter().find(|i| i.id == r.item).map(|i| i.summary.clone()).unwrap_or_default();
+        let mut acts: Vec<(String, Value, String)> = vec![];
+        if a.when.kind == "connector" && !card.id.is_empty() {
+            if a.then.reply != "never" { acts.push(("reply".into(), json!({ "id": card.id, "text": format!("{}\n\n— Tern ran this ({}): {}", report.trim().chars().take(6000).collect::<String>(), r.title, r.note) }), a.then.reply.clone())); }
+            if a.then.set.as_object().is_some_and(|o| !o.is_empty()) && a.then.set_rule != "never" { acts.push(("set".into(), json!({ "id": card.id, "fields": a.then.set }), a.then.set_rule.clone())); }
+            if a.then.publish { let dir = host::reg_load(host::dir_of(inner)).into_iter().find(|e| e.sid == r.sid).and_then(|e| e.wt.map(|w| (w.path, w.branch))); if let Some((d, b)) = dir { acts.push(("publish".into(), json!({ "dir": d, "branch": b, "base": "", "title": r.title, "body": report.chars().take(8000).collect::<String>() }), "send".into())); } }
+        }
+        if !a.then.send_to.is_empty() && a.then.send_rule != "never" { acts.push(("send".into(), json!({ "to": a.then.send_to, "text": format!("{} is ready to review: {}", r.title, r.note) }), a.then.send_rule.clone())); }
+        for (verb, input, rule) in acts {
+            let mut o = Out { id: format!("o{}", crate::core::store::uid()), automation: a.id.clone(), run: r.id.clone(), verb: verb.clone(), input, state: "held".into(), note: String::new(), created: now() };
+            if rule == "send" { deliver(inner, &a, &mut o); }
+            write(&base(inner).join("outbox").join(format!("{}.json", o.id)), &o);
+        }
+        runs::mark_out(inner, &r.id);
+    }
+}
+fn deliver(inner: &Inner, a: &Auto2, o: &mut Out) {
+    let Some(c) = connectors(inner).into_iter().find(|c| c.id == a.when.connector || (a.when.kind != "connector" && !a.when.connector.is_empty() && c.id == a.when.connector)) else { o.state = "failed".into(); o.note = "No connector to send it through".into(); return };
+    match call(inner, &c, &o.verb, &o.input) { Ok(v) => { o.state = "sent".into(); o.note = v.first().and_then(|x| x["url"].as_str()).unwrap_or("").to_string(); } Err(e) => { o.state = "failed".into(); o.note = e; } }
+}
+pub fn outbox(inner: &Inner) -> Vec<Out> {
+    let mut v: Vec<Out> = std::fs::read_dir(base(inner).join("outbox")).into_iter().flatten().flatten().filter_map(|e| read(&e.path())).collect();
+    v.sort_by(|a, b| b.created.cmp(&a.created)); v.truncate(300); v
+}
+/// A person's word on what waits: send (or start, for a card from someone not on the list) or drop. Once.
+pub fn out_act(inner: &Arc<Inner>, id: &str, op: &str, by: &str) -> Result<String, String> {
+    if !ok_id(id) { return Err("Not an outbox id".into()) }
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let p = base(inner).join("outbox").join(format!("{id}.json"));
+    let mut o: Out = read(&p).ok_or("No such item")?;
+    if !matches!(o.state.as_str(), "held" | "waiting") { return Ok(format!("Already {}", o.state)) }
+    let a = get(inner, &o.automation).ok_or("Its automation is gone")?;
+    if a.by != by && !host::is_owner(inner, by) { return Err("Only who made the automation (or the machine's owner) decides".into()) }
+    match (op, o.state.as_str()) {
+        ("send", "held") => deliver(inner, &a, &mut o),
+        ("send" | "start", "waiting") => { let c: Card = serde_json::from_value(o.input.clone()).unwrap_or_default(); o.state = "sent".into(); o.note = "Started".into(); write(&p, &o); drop(_g); start_run(inner, &a, &c); return Ok("Started".into()) }
+        ("drop", _) => { o.state = "dropped".into(); }
+        _ => return Err(format!("Unknown action {op}")),
+    }
+    write(&p, &o);
+    Ok(o.state.clone())
+}
+/// Look at a connector once: the cards it gives now (nothing starts, nothing is marked seen).
+pub fn try_conn(inner: &Inner, conn: &str) -> Result<Vec<Card>, String> {
+    let c = connectors(inner).into_iter().find(|x| x.id == conn).ok_or("No such connector")?;
+    Ok(cards_of(&call(inner, &c, "list", &json!({ "since": "" }))?).0)
+}
+
+/// The beat: due automations look for cards, times make theirs, ready runs send their results.
+pub fn tick(inner: &Arc<Inner>) {
+    if paused(inner) { return }
+    let t = now();
+    for mut a in automations(inner).into_iter().filter(|a| a.on) {
+        match a.when.kind.as_str() {
+            "connector" if t.saturating_sub(a.last_check) >= a.when.every_min.max(1) as u64 * 60_000 => {
+                let first = a.last_check == 0;
+                a.last_check = t; put(inner, &a);
+                let Some(c) = connectors(inner).into_iter().find(|x| x.id == a.when.connector) else { a.last_error = "Its connector is gone".into(); put(inner, &a); continue };
+                match call(inner, &c, "list", &json!({ "since": a.mark })) {
+                    Ok(lines) => { let (cards, mark) = cards_of(&lines); for c in &cards { take(inner, &a, c, first); } if let Some(m) = mark { a.mark = m; } a.last_error.clear(); put(inner, &a); }
+                    Err(e) => { a.last_error = e; put(inner, &a); }
+                }
+            }
+            "time" => {
+                let due = if a.when.at.is_empty() { t.saturating_sub(a.last_check) >= a.when.every_min.max(1) as u64 * 60_000 } else {
+                    let z = jiff::tz::TimeZone::system(); let now_z = jiff::Timestamp::from_millisecond(t as i64).map(|x| x.to_zoned(z)).ok();
+                    now_z.is_some_and(|n| { let hm = format!("{:02}:{:02}", n.hour(), n.minute()); let day = n.strftime("%a").to_string().to_lowercase(); let today = n.strftime("%Y-%m-%d").to_string();
+                        hm >= a.when.at && (a.when.days.is_empty() || a.when.days.iter().any(|d| day.starts_with(&d.to_lowercase()))) && a.mark != today })
+                };
+                if due {
+                    let today = jiff::Timestamp::from_millisecond(t as i64).map(|x| x.to_zoned(jiff::tz::TimeZone::system()).strftime("%Y-%m-%d %H:%M").to_string()).unwrap_or_default();
+                    a.last_check = t; if !a.when.at.is_empty() { a.mark = today.chars().take(10).collect(); } put(inner, &a);
+                    let c = Card { id: format!("time-{t}"), version: String::new(), title: format!("{} · {today}", a.name), ..Default::default() };
+                    take(inner, &a, &c, false);
+                }
+            }
+            _ => {}
+        }
+    }
+    results(inner);
+}
+/// A web address was called: the automation whose token it is, its secret checked, a repeat or an old one refused; the
+/// body made a card by the automation's map. (status, a word)
+pub fn hook(inner: &Arc<Inner>, token: &str, head: &str, body: &[u8], seen_ids: &mut Vec<String>) -> Option<(u16, &'static str)> {
+    let a = automations(inner).into_iter().find(|a| a.when.kind == "web" && crate::core::automation::same(a.when.token.as_bytes(), token.as_bytes()))?;
+    if !a.on || paused(inner) { return Some((503, "off")) }
+    if let Err(e) = crate::core::automation::hook_ok(&a.when.secret, head, body, seen_ids) { return Some(if e == "delivered already" { (200, "repeat") } else { (401, "refused") }) }
+    // a time it was sent, when the sender says it: more than 5 minutes off is refused (an old delivery played again)
+    let h = |name: &str| head.lines().find_map(|l| l.split_once(':').filter(|(k, _)| k.trim().eq_ignore_ascii_case(name)).map(|(_, v)| v.trim().to_string()));
+    if let Some(ts) = h("x-tern-timestamp").or(h("webhook-timestamp")).and_then(|v| v.parse::<i64>().ok()) { if (ts * 1000 - now() as i64).abs() > 5 * 60_000 { return Some((401, "too old")) } }
+    let v: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+    let at = |k: &str, dflt: &str| -> String { let path = a.when.map.get(k).cloned().unwrap_or(dflt.to_string()); let x = path.split('.').fold(v.clone(), |v, p| v[p].clone()); match x { Value::String(s) => s, Value::Null => String::new(), x => x.to_string() } };
+    let mut c = Card { id: at("id", "id"), version: String::new(), title: at("title", "title"), text: at("text", "text"), url: at("url", "url"), author: at("author", "author"), fields: v.clone() };
+    if c.id.is_empty() { c.id = format!("call-{}", now()); }
+    if c.text.is_empty() && c.title.is_empty() { c.text = String::from_utf8_lossy(body).chars().take(8000).collect(); }
+    let (i, a2) = (inner.clone(), a.clone());
+    std::thread::spawn(move || { take(&i, &a2, &c, false); });
+    Some((202, "accepted"))
+}
+pub fn start_beat(inner: Arc<Inner>) {
+    static ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if ON.swap(true, std::sync::atomic::Ordering::SeqCst) { return }
+    std::thread::spawn(move || loop { tick(&inner); std::thread::sleep(std::time::Duration::from_secs(15)); });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn rules_read_the_cards_fields() {
+        let c = Card { id: "1".into(), title: "Login fails".into(), author: "ann@x.io".into(), fields: json!({"status": "To do", "labels": ["bug", "web"], "assignee": {"name": "Ann"}}), ..Default::default() };
+        assert!(passes(&[Rule { field: "status".into(), op: "is".into(), value: "to do".into() }], &c));
+        assert!(passes(&[Rule { field: "labels".into(), op: "has".into(), value: "bug".into() }, Rule { field: "assignee.name".into(), op: "is".into(), value: "ann".into() }], &c));
+        assert!(!passes(&[Rule { field: "status".into(), op: "is".into(), value: "Done".into() }], &c));
+        let (cards, mark) = cards_of(&[json!({"id": "a", "title": "A"}), json!({"id": 7, "title": "B"}), json!({"junk": true}), json!({"mark": "m2"})]);
+        assert_eq!((cards.len(), cards[1].id.as_str(), mark.as_deref()), (2, "7", Some("m2")));
+    }
+}
