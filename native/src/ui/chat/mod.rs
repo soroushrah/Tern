@@ -677,8 +677,20 @@ impl Workspace {
             let old = std::mem::replace(&mut u.fps, fps.clone()); u.rows = Rc::new(rows);
             sc.update(cx, |st, cx| {
                 if st.item_count() != old.len() { st.reset(fps.len(), cx); return }
+                // only the rows that changed are replaced: replacing a run of rows that holds the one being read
+                // sends the list there (a subagent's card working above made the chat jump to it at every change)
                 let k = old.iter().zip(fps.iter()).position(|(a, b)| a != b).unwrap_or(old.len().min(fps.len()));
-                if k < old.len() || fps.len() != old.len() { st.splice(k..old.len(), fps.len() - k, cx); }
+                let tail = old[k..].iter().rev().zip(fps[k..].iter().rev()).take_while(|(a, b)| a == b).count();
+                let n = old.len().min(fps.len());
+                if fps.len() != old.len() && k + tail >= n {
+                    // one run put in or taken out (rows added at the end, a row in the middle): that run only
+                    st.splice(k..old.len() - tail, fps.len() - tail - k, cx);
+                } else {
+                    // rows changed in place (a subagent's card working above), with rows added or gone at the end in the
+                    // same drawing: the changed ones one by one, then the end
+                    for i in (0..n).filter(|&i| old[i] != fps[i]) { st.splice(i..i + 1, 1, cx); }
+                    if fps.len() != old.len() { st.splice(n..old.len(), fps.len() - n, cx); }
+                }
                 if all && !fps.is_empty() { st.remeasure(cx); }
             });
         }
@@ -896,15 +908,19 @@ impl Workspace {
             let sd = sid.clone();
             d = d.child(div().absolute().occlude().on_mouse_down_out(cx.listener(move |w, _, _, cx| { if let Some(u) = w.ui(&sd) { u.dismissed = true; } cx.notify(); })).left(px(10.)).right(px(10.)).bottom(px(if multi { 60. } else { 130. })).flex().flex_col().p(px(6.)).bg(t.modal).border_1().border_color(t.bd2).rounded(px(14.)).shadow_lg().children(list));
         }
-        if !s.convo.tasks.is_empty() {
-            d = d.child(wrap(div().flex().gap(px(6.)).flex_wrap().children(s.convo.tasks.iter().map(|tk| { let (s1, id) = (sid.clone(), tk.id.clone()); achip(t, SharedString::from(format!("task-{}", tk.id))).child(div().size(px(8.)).rounded(px(4.)).bg(t.clay)).child(if tk.description.is_empty() { tk.kind.clone() } else { tk.description.clone() }).on_click(cx.listener(move |w, _, _, cx| { if let Some(u) = w.ui(&s1) { u.task = Some(id.clone()); } w.open_screen(&s1, "task", cx); })) })).into_any_element()));
+        // background tasks; an agent's own task shows once, as the agent (below)
+        let agent_tasks: std::collections::HashSet<String> = collect_agents(&s.convo.msgs).iter().filter_map(|a| a.agent.as_ref().and_then(|x| x.task_id.clone())).collect();
+        let agent_names: std::collections::HashSet<String> = agents.iter().filter_map(|a| a.agent.as_ref().map(|x| x.description.clone())).filter(|d| !d.is_empty()).collect();
+        let tasks: Vec<&crate::core::claude::BgTask> = s.convo.tasks.iter().filter(|tk| !agent_tasks.contains(&tk.id) && !(tk.kind.contains("agent") && agent_names.contains(&tk.description))).collect();
+        if !tasks.is_empty() {
+            d = d.child(wrap(div().flex().items_center().gap(px(6.)).flex_wrap().children(tasks.into_iter().map(|tk| { let (s1, id) = (sid.clone(), tk.id.clone()); achip(t, SharedString::from(format!("task-{}", tk.id))).child(div().size(px(8.)).flex_none().rounded(px(4.)).bg(t.clay)).child(chip_text(if tk.description.is_empty() { &tk.kind } else { &tk.description })).on_click(cx.listener(move |w, _, _, cx| { if let Some(u) = w.ui(&s1) { u.task = Some(id.clone()); } w.open_screen(&s1, "task", cx); })) })).into_any_element()));
         }
         if !agents.is_empty() {
             let fin = agents.iter().filter(|a| a.agent.as_ref().is_some_and(|x| x.status != AgentStatus::Running)).count();
             let s5 = sid.clone();
-            d = d.child(wrap(div().flex().gap(px(6.)).flex_wrap()
+            d = d.child(wrap(div().flex().items_center().gap(px(6.)).flex_wrap()
                 .children(agents.iter().filter(|a| show_done || a.agent.as_ref().is_some_and(|x| x.status == AgentStatus::Running)).map(|a| { let ag = a.agent.clone().unwrap(); let (s1, id) = (sid.clone(), a.id.clone());
-                    achip(t, SharedString::from(format!("ag-{}", a.id))).child(div().size(px(8.)).rounded(px(4.)).bg(match ag.status { AgentStatus::Running => t.clay, AgentStatus::Done => t.green, AgentStatus::Failed => t.red, AgentStatus::Stopped => t.fa })).child(if ag.description.is_empty() { ag.kind.clone() } else { ag.description.clone() }).child(div().text_color(t.fa).text_size(px(11.5)).child(fmt_k(ag.tokens)))
+                    achip(t, SharedString::from(format!("ag-{}", a.id))).child(div().size(px(8.)).flex_none().rounded(px(4.)).bg(match ag.status { AgentStatus::Running => t.clay, AgentStatus::Done => t.green, AgentStatus::Failed => t.red, AgentStatus::Stopped => t.fa })).child(chip_text(if ag.description.is_empty() { &ag.kind } else { &ag.description })).child(div().flex_none().text_color(t.fa).text_size(px(11.5)).child(fmt_k(ag.tokens)))
                         .on_click(cx.listener(move |w, _, _, cx| w.open_agent(&s1, Some(id.clone()), cx))) }))
                 .when(fin > 0, |d| d.child(achip(t, "ag-fin".into()).opacity(0.7).child(format!("{} {fin} finished agent{}", if show_done { "Hide" } else { "Show" }, if fin == 1 { "" } else { "s" })).on_click(cx.listener(move |w, _, _, cx| { if let Some(u) = w.ui(&s5) { u.show_done = !u.show_done; } cx.notify(); })))).into_any_element()));
         }
@@ -1107,6 +1123,13 @@ impl Workspace {
 }
 
 fn menu_key(v: &str) -> String { if let Some(q) = v.strip_prefix('/') { if !q.contains(char::is_whitespace) { return format!("/{q}") } } regex::Regex::new(r"(?:^|\s)@([^\s@]*)$").unwrap().captures(v).map(|c| format!("@{}", &c[1])).unwrap_or_default() }
+/// A chip's words: one line (a command of many lines shows its first one), cut with "…" where the chip ends.
+fn chip_text(s: &str) -> gpui_kit::Div {
+    let line = s.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
+    let more = s.lines().filter(|l| !l.trim().is_empty()).count() > 1;
+    let words: String = format!("{line}{}", if more { " …" } else { "" }).chars().take(200).collect();
+    div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(words)
+}
 fn achip(t: &Theme, id: SharedString) -> gpui_kit::Stateful<gpui_kit::Div> {
     div().id(id.clone()).relative().child(probe(id.to_string())).flex().items_center().gap(px(6.)).bg(t.chip).border_1().border_color(t.bd).rounded(px(999.)).px(px(10.)).py(px(3.)).text_color(t.tx).text_size(px(12.5)).max_w(px(240.)).overflow_hidden().whitespace_nowrap().hover(|s| s.border_color(t.clay))
 }

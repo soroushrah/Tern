@@ -26,6 +26,10 @@ pub struct Codespace {
     #[serde(default)] pub last_used: String,
     /// the dev container configuration it was made from (Tern's: github::DEVCONTAINER)
     #[serde(default)] pub config: String,
+    /// when it was made (GitHub's time)
+    #[serde(default)] pub created: String,
+    /// it has work not pushed to GitHub (changes not committed, or commits not pushed)
+    #[serde(default)] pub unpushed: bool,
 }
 
 /// When GitHub stops it, in words: its idle time counts from the last use GitHub sees, and work through Tern is not
@@ -40,6 +44,14 @@ pub fn stop_short(idle_min: u32) -> String {
     let m = if idle_min == 0 { 30 } else { idle_min };
     if m >= 60 && m % 60 == 0 { format!("stops {} h after it starts", m / 60) } else { format!("stops {m} min after it starts") }
 }
+/// When GitHub stops it (ms since the epoch): its last use as GitHub sees it (work through Tern is not seen) plus its
+/// idle time; 0 when GitHub did not say.
+pub fn stop_at_ms(c: &Codespace) -> u64 {
+    let Ok(t) = c.last_used.parse::<jiff::Timestamp>() else { return 0 };
+    (t.as_millisecond().max(0) as u64) + (if c.idle_min == 0 { 30 } else { c.idle_min } as u64) * 60_000
+}
+/// A time of day on this device's clock ("14:05").
+pub fn clock(ms: u64) -> String { jiff::Timestamp::from_millisecond(ms as i64).map(|t| t.to_zoned(jiff::tz::TimeZone::system()).strftime("%H:%M").to_string()).unwrap_or_default() }
 /// Tests that stand in for GitHub (its API through a stand-in curl): one at a time.
 #[cfg(test)] pub static GH_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 

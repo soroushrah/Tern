@@ -1578,9 +1578,11 @@ fn switching_projects_shows_the_other_projects_files(cx: &mut TestAppContext) {
     let _ = std::fs::remove_dir_all(other);
 }
 
-/// Wait for something that comes from the network (real threads), drawing meanwhile.
+/// Wait for something that comes from the network (real threads), drawing meanwhile. Up to 30 seconds by the clock
+/// (a busy CI machine draws frames slowly: counting frames gave up too early there).
 fn wait_for(cx: &mut TestAppContext, h: AnyWindowHandle, what: &str, f: impl Fn(&mut TestAppContext) -> bool) {
-    for _ in 0..300 { cx.update_window(h, |root, window, cx| { if let Ok(ws) = root.downcast::<gpui_component::Root>() { let v = ws.read(cx).view().clone(); if let Ok(w) = v.downcast::<Workspace>() { w.update(cx, |w, cx| w.pump_remote(window, cx)); } } }).unwrap(); frame(cx, h); if f(cx) { return } std::thread::sleep(std::time::Duration::from_millis(30)); }
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while std::time::Instant::now() < until { cx.update_window(h, |root, window, cx| { if let Ok(ws) = root.downcast::<gpui_component::Root>() { let v = ws.read(cx).view().clone(); if let Ok(w) = v.downcast::<Workspace>() { w.update(cx, |w, cx| w.pump_remote(window, cx)); } } }).unwrap(); frame(cx, h); if f(cx) { return } std::thread::sleep(std::time::Duration::from_millis(30)); }
     panic!("never happened: {what}");
 }
 
@@ -2278,7 +2280,8 @@ fn a_codespace_is_started_set_up_and_connected_in_one_tap(cx: &mut TestAppContex
     crate::core::remote::drop_link(&home.id); let _ = crate::core::remote::take_ui();
     assert_eq!((m.codespace.as_str(), m.idle_min, m.server), ("shop-x1", 45, true), "{m:?}");
     assert!(calls.contains("POST https://api.github.com/user/codespaces/shop-x1/start"), "started through GitHub's API: {calls}");
-    assert!(calls.contains("PUT https://api.github.com/user/codespaces/secrets/TERN_SEED_42") && calls.contains("PUT https://api.github.com/user/codespaces/secrets/TERN_TRUST_"), "its identity and this device given as secrets: {calls}");
+    assert!(calls.contains("PUT https://api.github.com/user/codespaces/secrets/TERN_TRUST_") && calls.contains("PUT https://api.github.com/user/codespaces/secrets/TERN_ID_"), "this device given as a secret, the codespace's ID kept for the person's other devices: {calls}");
+    assert!(!calls.contains("PUT https://api.github.com/user/codespaces/secrets/TERN_SEED_42"), "connecting never writes the repository's seed (0.7.4): {calls}");
 }
 
 /// Sign in with GitHub (0.7.3), with nothing installed on the device: the button, then a card with the code (copied
@@ -2375,6 +2378,8 @@ esac
 }
 /// Tern talks to the stand-in, signed in (or not).
 fn gh_on(curl: Option<&std::path::Path>, signed_in: bool) {
+    // the IDs a test's codespaces were reached by (the keychain is one for all tests): never another test's
+    for n in ["shop", "shop-x1", "shop-y2", "shop-r", "shop-d", "shop-s", "shop-q", "shop-r2", "shop-o", "shop-z", "shop-n", "shop-m", "shop-gone", "shop-a", "shop-b", "shop-foreign", "shop-k", "shop-x4"] { crate::core::github::forget_id(n); }
     *crate::core::github::TEST_CURL.lock().unwrap() = curl.map(|c| c.to_string_lossy().to_string());
     *crate::core::github::TEST_TOKEN.lock().unwrap() = signed_in.then(|| "gho_test".to_string());
 }
@@ -6173,7 +6178,810 @@ fn recheck_073_the_globes_menu_knocks_first(cx: &mut TestAppContext) {
     let _ = std::fs::remove_dir_all(&home.dir);
     println!("OBS running: connected {online_a}, error {err_a:?}, GitHub was asked: {:?} · not answering: {err_b:?}", calls_a.lines().collect::<Vec<_>>());
     assert!(online_a && err_a.is_none(), "the running codespace connects from the menu: {err_a:?}");
-    assert!(!calls_a.contains("/user/codespaces/shop-x1") && !calls_a.contains("secrets") && !calls_a.contains("/repos/"), "GitHub was not needed for a codespace that runs: {calls_a}");
+    // (once it let this device in, Tern says its ID on GitHub for the other devices and reads its stop time: 0.7.4)
+    assert!(!calls_a.contains("POST https://api.github.com/user/codespaces/shop-x1") && !calls_a.contains("secrets/TERN_SEED") && !calls_a.contains("secrets/TERN_TRUST") && !calls_a.contains("/repos/"), "GitHub was not needed for a codespace that runs: {calls_a}");
     assert!(calls_b.contains("GET https://api.github.com/user/codespaces/shop-gone"), "GitHub is asked when it does not answer: {calls_b}");
     assert!(err_b.as_deref().is_some_and(|e| e.contains("made without Tern's setup")), "{err_b:?}");
+}
+
+// ---------------------------------------------------------------- 0.7.4: codespaces from every device, Delete, Forget,
+// the stop notice, help when Tern Server does not answer
+/// The dialog with the codespaces listed, signed in, talking to a stand-in GitHub.
+fn cs_dialog(cx: &mut TestAppContext, gh: &std::path::Path) -> (AnyWindowHandle, Entity<Workspace>) {
+    gh_on(Some(gh), true);
+    let (h, ws) = open(cx, state(json!([{"kind":"user","text":"hi"}]), json!({})));
+    frame(cx, h);
+    click(cx, h, "connect-mac");
+    frame(cx, h);
+    click(cx, h, "rc-cs");
+    wait_for(cx, h, "the codespaces", |cx| cx.read(|cx| ws.read(cx).remote.dlg.as_ref().and_then(|d| d.cs.as_ref()).is_some_and(|c| c.list.as_ref().is_some_and(|l| l.is_ok()))));
+    frame(cx, h);
+    (h, ws)
+}
+/// A running codespace that does not know this device yet: Tern asks before starting it again (what runs there
+/// stops); nothing is stopped before the answer, and after Start it again it is.
+#[gpui_kit::test]
+fn a_running_codespace_is_started_again_for_this_device_only_when_asked(cx: &mut TestAppContext) {
+    let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _gg = crate::core::codespaces::GH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let d = std::env::temp_dir().join(format!("tern-v074-restart-{}", std::process::id()));
+    let id = crate::core::github::codespace_key(&[22u8; 32], "shop-r").public().to_string();
+    let gh = fake_github(&d, r#"
+  "GET https://api.github.com/user") r user 200 ;;
+  "GET https://api.github.com/user/codespaces?per_page=100") r list 200 ;;
+  "GET https://api.github.com/user/codespaces/secrets?per_page=100") r secrets 200 ;;
+  "GET https://api.github.com/user/codespaces/shop-r") if [ -f "$B/stopped" ] && [ ! -f "$B/started" ]; then r down 200; else r up 200; fi ;;
+  "POST https://api.github.com/user/codespaces/shop-r/stop") touch "$B/stopped"; r empty 200 ;;
+  "POST https://api.github.com/user/codespaces/shop-r/start") touch "$B/started"; r empty 200 ;;
+  "GET https://api.github.com/repos/octo/shop") r repo 200 ;;
+  "GET https://api.github.com/user/codespaces/secrets/public-key") r pk 200 ;;
+  "PUT https://api.github.com/user/codespaces/secrets/"*) r empty 201 ;;
+"#, &[("user", json!({"login": "octo"})), ("list", json!({"codespaces": [cs_json("shop-r", "Available", 240, crate::core::github::DEVCONTAINER)]})), ("up", cs_json("shop-r", "Available", 240, crate::core::github::DEVCONTAINER)), ("down", cs_json("shop-r", "Shutdown", 240, crate::core::github::DEVCONTAINER)),
+        ("secrets", json!({"secrets": [{"name": crate::core::github::id_secret("shop-r", &id), "updated_at": "2026-12-13T10:00:00Z"}]})), ("repo", json!({"id": 7601})), ("pk", github_pk())]);
+    let (h, ws) = cs_dialog(cx, &gh);
+    rc_into_view(cx, h, "rc-cs-go-0");
+    click(cx, h, "rc-cs-go-0");
+    wait_for(cx, h, "the question", |cx| cx.read(|cx| ws.read(cx).remote.dlg.as_ref().and_then(|d| d.cs.as_ref()).is_some_and(|c| c.restart_ask.is_some())));
+    frame(cx, h);
+    let asked = drawn("rc-cs-restart");
+    let stopped_before = std::fs::read_to_string(d.join("calls")).unwrap_or_default().contains("/shop-r/stop");
+    rc_into_view(cx, h, "rc-cs-restart-yes");
+    click(cx, h, "rc-cs-restart-yes");
+    wait_for(cx, h, "started again", |cx| { let _ = cx; std::fs::read_to_string(d.join("calls")).unwrap_or_default().contains("/shop-r/start") });
+    wait_for(cx, h, "connecting to its ID", |cx| cx.read(|cx| ws.read(cx).remote.dlg.as_ref().is_some_and(|d| d.target.as_deref() == Some(id.as_str()))));
+    gh_on(None, false);
+    let calls = std::fs::read_to_string(d.join("calls")).unwrap_or_default();
+    crate::core::remote::drop_link(&id); let _ = crate::core::remote::take_ui(); let _ = std::fs::remove_dir_all(&d);
+    assert!(asked, "Tern asks first");
+    assert!(!stopped_before, "nothing was stopped before the answer");
+    assert!(calls.contains("POST https://api.github.com/user/codespaces/shop-r/stop") && calls.contains("POST https://api.github.com/user/codespaces/shop-r/start"), "{calls}");
+    assert!(!calls.contains("PUT https://api.github.com/user/codespaces/secrets/TERN_SEED"), "the seed is not written: {calls}");
+}
+
+/// Delete (R14): asked first, then gone on GitHub, with its ID and its entry in the globe's menu.
+#[gpui_kit::test]
+fn a_codespace_is_deleted_from_tern_after_asking(cx: &mut TestAppContext) {
+    let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _gg = crate::core::codespaces::GH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let d = std::env::temp_dir().join(format!("tern-v074-delete-{}", std::process::id()));
+    let id = crate::core::github::codespace_key(&[23u8; 32], "shop-d").public().to_string();
+    let sec = crate::core::github::id_secret("shop-d", &id);
+    let gh = fake_github(&d, &format!(r#"
+  "GET https://api.github.com/user") r user 200 ;;
+  "GET https://api.github.com/user/codespaces?per_page=100") if [ -f "$B/gone" ]; then r none 200; else r list 200; fi ;;
+  "GET https://api.github.com/user/codespaces/secrets?per_page=100") if [ -f "$B/sec_gone" ]; then r none_s 200; else r secrets 200; fi ;;
+  "DELETE https://api.github.com/user/codespaces/shop-d") touch "$B/gone"; printf '\n202' ;;
+  "DELETE https://api.github.com/user/codespaces/secrets/{sec}") touch "$B/sec_gone"; printf '\n204' ;;
+"#), &[("user", json!({"login": "octo"})), ("list", json!({"codespaces": [cs_json("shop-d", "Shutdown", 240, crate::core::github::DEVCONTAINER)]})), ("none", json!({"codespaces": []})),
+        ("secrets", json!({"secrets": [{"name": sec, "updated_at": "2026-12-13T10:00:00Z"}]})), ("none_s", json!({"secrets": []}))]);
+    let (h, ws) = cs_dialog(cx, &gh);
+    cx.update(|cx| ws.update(cx, |w, _| w.saved.settings.remote_macs.push(crate::core::store::RemoteMac { id: id.clone(), name: "shop".into(), server: true, codespace: "shop-d".into(), idle_min: 240, ..Default::default() })));
+    rc_into_view(cx, h, "rc-cs-del-0");
+    click(cx, h, "rc-cs-del-0");
+    frame(cx, h);
+    let asked = drawn("rc-cs-del-ask");
+    let deleted_before = std::fs::read_to_string(d.join("calls")).unwrap_or_default().contains("DELETE https://api.github.com/user/codespaces/shop-d");
+    rc_into_view(cx, h, "rc-cs-del-yes");
+    click(cx, h, "rc-cs-del-yes");
+    wait_for(cx, h, "the list without it", |cx| cx.read(|cx| ws.read(cx).remote.dlg.as_ref().and_then(|d| d.cs.as_ref()).is_some_and(|c| c.list.as_ref().is_some_and(|l| l.as_ref().is_ok_and(|v| v.is_empty())))));
+    let left = cx.read(|cx| ws.read(cx).saved.settings.remote_macs.iter().any(|m| m.codespace == "shop-d"));
+    gh_on(None, false);
+    let calls = std::fs::read_to_string(d.join("calls")).unwrap_or_default();
+    let _ = std::fs::remove_dir_all(&d);
+    assert!(asked && !deleted_before, "asked first, nothing deleted before the answer");
+    assert!(calls.contains("DELETE https://api.github.com/user/codespaces/shop-d"), "{calls}");
+    assert!(calls.contains(&format!("DELETE https://api.github.com/user/codespaces/secrets/{sec}")), "its ID goes too: {calls}");
+    assert!(!left, "and its entry in the globe's menu");
+}
+
+/// Forget a device (R7): the devices let into the person's codespaces are listed (this one named), Forget asks
+/// first, then only that device's secret is deleted.
+#[gpui_kit::test]
+fn a_device_is_forgotten_from_the_codespaces_dialog(cx: &mut TestAppContext) {
+    let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _gg = crate::core::codespaces::GH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let d = std::env::temp_dir().join(format!("tern-v074-forget-{}", std::process::id()));
+    let mine = crate::core::github::trust_secret(&crate::core::remote::my_id());
+    let gh = fake_github(&d, r#"
+  "GET https://api.github.com/user") r user 200 ;;
+  "GET https://api.github.com/user/codespaces?per_page=100") r list 200 ;;
+  "GET https://api.github.com/user/codespaces/secrets?per_page=100") if [ -f "$B/forgot" ]; then r one 200; else r two 200; fi ;;
+  "DELETE https://api.github.com/user/codespaces/secrets/TERN_TRUST_0123456789ABCDEF") touch "$B/forgot"; printf '\n204' ;;
+"#, &[("user", json!({"login": "octo"})), ("list", json!({"codespaces": []})),
+        ("two", json!({"secrets": [{"name": mine.clone(), "updated_at": "2026-12-01T10:00:00Z"}, {"name": "TERN_TRUST_0123456789ABCDEF", "updated_at": "2026-11-02T10:00:00Z"}, {"name": "TERN_SEED_1", "updated_at": "2026-11-02T10:00:00Z"}]})),
+        ("one", json!({"secrets": [{"name": mine.clone(), "updated_at": "2026-12-01T10:00:00Z"}]}))]);
+    let (h, ws) = cs_dialog(cx, &gh);
+    rc_into_view(cx, h, "rc-cs-devs");
+    click(cx, h, "rc-cs-devs");
+    wait_for(cx, h, "the devices", |cx| cx.read(|cx| ws.read(cx).remote.dlg.as_ref().and_then(|d| d.cs.as_ref()).is_some_and(|c| c.devices.is_some())));
+    frame(cx, h);
+    let devs = cx.read(|cx| ws.read(cx).remote.dlg.as_ref().and_then(|d| d.cs.as_ref()).and_then(|c| c.devices.clone())).unwrap().unwrap();
+    let i = devs.iter().position(|x| x.0 == "TERN_TRUST_0123456789ABCDEF").unwrap();
+    rc_into_view(cx, h, &format!("rc-cs-forget-{i}"));
+    click(cx, h, &format!("rc-cs-forget-{i}"));
+    frame(cx, h);
+    let deleted_before = std::fs::read_to_string(d.join("calls")).unwrap_or_default().contains("DELETE");
+    rc_into_view(cx, h, "rc-cs-forget-yes");
+    click(cx, h, "rc-cs-forget-yes");
+    wait_for(cx, h, "one device left", |cx| cx.read(|cx| ws.read(cx).remote.dlg.as_ref().and_then(|d| d.cs.as_ref()).is_some_and(|c| c.devices.as_ref().is_some_and(|v| v.as_ref().is_ok_and(|v| v.len() == 1)))));
+    gh_on(None, false);
+    let calls = std::fs::read_to_string(d.join("calls")).unwrap_or_default();
+    let _ = std::fs::remove_dir_all(&d);
+    assert_eq!(devs.len(), 2, "only the devices (no seed): {devs:?}");
+    assert!(!deleted_before, "asked first");
+    assert_eq!(calls.matches("DELETE").count(), 1, "{calls}");
+    assert!(calls.contains("DELETE https://api.github.com/user/codespaces/secrets/TERN_TRUST_0123456789ABCDEF"), "{calls}");
+}
+
+/// The stop notice (R12): a connected codespace GitHub stops within ten minutes is said once, with its time, after
+/// GitHub is asked; a use GitHub saw since (its own editor) moves the time and nothing is said.
+#[gpui_kit::test]
+fn the_codespaces_stop_is_said_ten_minutes_before(cx: &mut TestAppContext) {
+    let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _gg = crate::core::codespaces::GH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let d = std::env::temp_dir().join(format!("tern-v074-stop-{}", std::process::id()));
+    let now = crate::core::claude::now_ms();
+    let at = |ms: u64| jiff::Timestamp::from_millisecond(ms as i64).unwrap().to_string();
+    // shop-n: last used 235 minutes ago (stops in 5); shop-m: used again on GitHub since (stops in 3 hours)
+    let n = json!({"name": "shop-n", "display_name": "shop", "repository": {"full_name": "octo/shop"}, "state": "Available", "idle_timeout_minutes": 240, "devcontainer_path": crate::core::github::DEVCONTAINER, "last_used_at": at(now - 235 * 60_000)});
+    let m = json!({"name": "shop-m", "display_name": "shop", "repository": {"full_name": "octo/shop"}, "state": "Available", "idle_timeout_minutes": 240, "devcontainer_path": crate::core::github::DEVCONTAINER, "last_used_at": at(now - 60 * 60_000)});
+    let gh = fake_github(&d, r#"
+  "GET https://api.github.com/user/codespaces/shop-n") r n 200 ;;
+  "GET https://api.github.com/user/codespaces/shop-m") r m 200 ;;
+"#, &[("n", n), ("m", m)]);
+    gh_on(Some(&gh), true);
+    let (h, ws) = open(cx, state(json!([{"kind":"user","text":"hi"}]), json!({})));
+    frame(cx, h);
+    let (idn, idm) = ("f".repeat(64), "9".repeat(64));
+    let online = crate::core::remote::client::LinkState::Online { host: "codespace".into(), home: "/home/codespace".into(), version: "0.7.4".into(), via: "relay".into(), rtt: 40 };
+    cx.update(|cx| ws.update(cx, |w, cx| {
+        w.saved.settings.remote_macs.push(crate::core::store::RemoteMac { id: idn.clone(), name: "shop".into(), server: true, codespace: "shop-n".into(), idle_min: 240, stop_at_ms: now + 5 * 60_000, ..Default::default() });
+        w.saved.settings.remote_macs.push(crate::core::store::RemoteMac { id: idm.clone(), name: "shop 2".into(), server: true, codespace: "shop-m".into(), idle_min: 240, stop_at_ms: now + 4 * 60_000, ..Default::default() });
+        w.remote.states.insert(idn.clone(), online.clone()); w.remote.states.insert(idm.clone(), online.clone());
+        w.cs_stop_tick(cx);
+    }));
+    wait_for(cx, h, "the notice", |cx| cx.read(|cx| ws.read(cx).cs_stop_note.is_some()));
+    frame(cx, h);
+    let note = cx.read(|cx| ws.read(cx).cs_stop_note.clone()).unwrap();
+    let card = drawn("cs-stop-note") && drawn("cs-stop-again") && drawn("cs-stop-ok");
+    // said once: the next tick says nothing more
+    click(cx, h, "cs-stop-ok");
+    cx.update(|cx| ws.update(cx, |w, cx| w.cs_stop_tick(cx)));
+    for _ in 0..10 { frame(cx, h); std::thread::sleep(std::time::Duration::from_millis(30)); }
+    let again = cx.read(|cx| ws.read(cx).cs_stop_note.is_some());
+    let moved = cx.read(|cx| ws.read(cx).saved.settings.remote_macs.iter().find(|x| x.codespace == "shop-m").map(|x| x.stop_at_ms)).unwrap();
+    gh_on(None, false); let _ = std::fs::remove_dir_all(&d);
+    assert_eq!(note.0, "shop-n", "{note:?}");
+    assert!(note.2.abs_diff(now + 5 * 60_000) < 120_000, "its time comes from GitHub's last use: {note:?}");
+    assert!(card, "the card with Start it again now and OK");
+    assert!(!again, "said once");
+    assert!(moved > now + 3 * 3_600_000 - 120_000, "a use GitHub saw moved shop-m's stop: {moved}");
+}
+
+/// R10: a codespace runs but its Tern Server does not answer: after the wait the dialog says where to look (its
+/// creation log on GitHub) and offers Start it again.
+#[gpui_kit::test]
+fn a_codespace_whose_server_does_not_answer_says_what_to_do(cx: &mut TestAppContext) {
+    let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _gg = crate::core::codespaces::GH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let d = std::env::temp_dir().join(format!("tern-v074-stuck-{}", std::process::id()));
+    // the ID of a server nobody runs
+    let id = crate::core::github::codespace_key(&[21u8; 32], "shop-s").public().to_string();
+    let gh = fake_github(&d, r#"
+  "GET https://api.github.com/user") r user 200 ;;
+  "GET https://api.github.com/user/codespaces?per_page=100") r list 200 ;;
+  "GET https://api.github.com/user/codespaces/secrets?per_page=100") r secrets 200 ;;
+  "GET https://api.github.com/user/codespaces/secrets/TERN_TRUST_"*/repositories*) r repos 200 ;;
+  "GET https://api.github.com/user/codespaces/shop-s") r up 200 ;;
+  "GET https://api.github.com/repos/octo/shop") r repo 200 ;;
+  "GET https://api.github.com/user/codespaces/secrets/public-key") r pk 200 ;;
+  "PUT https://api.github.com/user/codespaces/secrets/"*) r empty 201 ;;
+"#, &[("user", json!({"login": "octo"})), ("list", json!({"codespaces": [cs_json("shop-s", "Available", 240, crate::core::github::DEVCONTAINER)]})), ("up", cs_json("shop-s", "Available", 240, crate::core::github::DEVCONTAINER)),
+        ("secrets", json!({"secrets": [{"name": crate::core::github::id_secret("shop-s", &id), "updated_at": "2026-12-13T10:00:00Z"}]})), ("repos", json!({"repositories": [{"id": 7605}]})), ("repo", json!({"id": 7605})), ("pk", github_pk())]);
+    unsafe { std::env::set_var("TERN_TEST_CS_STUCK_SECS", "1"); }
+    let (h, ws) = cs_dialog(cx, &gh);
+    rc_into_view(cx, h, "rc-cs-go-0");
+    click(cx, h, "rc-cs-go-0");
+    wait_for(cx, h, "connecting to its ID", |cx| cx.read(|cx| ws.read(cx).remote.dlg.as_ref().is_some_and(|d| d.target.is_some() || d.err.is_some())));
+    // the dialog's watch runs on the window's clock: moved on while real time passes
+    for _ in 0..40 { cx.executor().advance_clock(std::time::Duration::from_millis(300)); cx.run_until_parked(); frame(cx, h); if cx.read(|cx| ws.read(cx).remote.dlg.as_ref().and_then(|d| d.cs.as_ref()).is_some_and(|c| c.stuck.is_some())) { break } std::thread::sleep(std::time::Duration::from_millis(60)); }
+    frame(cx, h);
+    let stuck = cx.read(|cx| ws.read(cx).remote.dlg.as_ref().and_then(|d| d.cs.as_ref()).and_then(|c| c.stuck.clone()));
+    let shown = drawn("rc-cs-stuck") && drawn("rc-cs-stuck-again");
+    unsafe { std::env::remove_var("TERN_TEST_CS_STUCK_SECS"); }
+    gh_on(None, false);
+    crate::core::remote::drop_link(&id); let _ = crate::core::remote::take_ui(); let _ = std::fs::remove_dir_all(&d);
+    assert_eq!(stuck.as_ref().map(|s| (s.0.as_str(), s.1.as_str())), Some(("shop-s", "octo/shop")), "{stuck:?}");
+    assert!(shown, "the help and Start it again are on screen");
+}
+
+// ---------------------------------------------------------------- added by the 0.7.4 review (tests only)
+// Findings: plans/review-0.7.4.md. The reproductions fail today; the one marked "check" passes.
+// Run one: cargo test review_074_<name> -- --nocapture   (lines that start with OBS say what was seen)
+
+/// REVIEW 0.7.4 (B1, in the window): opening the Connect dialog on a bad network deletes every codespace's ID on
+/// GitHub. The list of codespaces comes back cut off (half a body, status 200); Tern reads that as "no codespaces",
+/// shows "You have no codespaces yet", and `cs_refresh` (ui/remote.rs:203) prunes the IDs of "codespaces that are
+/// gone": all of them, for every device of the person.
+/// Asserts: no TERN_ID secret is deleted, and the dialog says the list could not be read.
+#[gpui_kit::test]
+fn review_074_a_cut_off_list_does_not_delete_the_codespaces_ids(cx: &mut TestAppContext) {
+    let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _gg = crate::core::codespaces::GH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let d = std::env::temp_dir().join(format!("tern-rv074-cutlist-{}", std::process::id()));
+    let id = crate::core::github::codespace_key(&[46u8; 32], "shop-k").public().to_string();
+    let sec = crate::core::github::id_secret("shop-k", &id);
+    let gh = fake_github(&d, &format!(r#"
+  "GET https://api.github.com/user") r user 200 ;;
+  "GET https://api.github.com/user/codespaces?per_page=100") printf '{{"total_count":1,"codespaces":[{{"name":"shop-k","display_name":"sho\n200'; exit 18 ;;
+  "GET https://api.github.com/user/codespaces/secrets?per_page=100") if [ -f "$B/id_gone" ]; then r none_s 200; else r secrets 200; fi ;;
+  "DELETE https://api.github.com/user/codespaces/secrets/{sec}") touch "$B/id_gone"; printf '\n204' ;;
+"#), &[("user", json!({"login": "octo"})), ("secrets", json!({"secrets": [{"name": sec, "updated_at": "2026-12-13T10:00:00Z"}]})), ("none_s", json!({"secrets": []}))]);
+    gh_on(Some(&gh), true);
+    let (h, ws) = open(cx, state(json!([{"kind":"user","text":"hi"}]), json!({})));
+    frame(cx, h);
+    click(cx, h, "connect-mac");
+    frame(cx, h);
+    click(cx, h, "rc-cs");
+    wait_for(cx, h, "the dialog's answer", |cx| cx.read(|cx| ws.read(cx).remote.dlg.as_ref().and_then(|d| d.cs.as_ref()).is_some_and(|c| c.list.is_some())));
+    frame(cx, h);
+    let list = cx.read(|cx| ws.read(cx).remote.dlg.as_ref().and_then(|d| d.cs.as_ref()).and_then(|c| c.list.clone())).map(|l| l.map(|v| v.len()));
+    gh_on(None, false);
+    let calls = std::fs::read_to_string(d.join("calls")).unwrap_or_default();
+    let _ = std::fs::remove_dir_all(&d);
+    println!("OBS the dialog read the cut-off list as: {list:?} · requests: {:?}", calls.lines().collect::<Vec<_>>());
+    assert!(!calls.contains("DELETE https://api.github.com/user/codespaces/secrets/TERN_ID_"), "the ID of a codespace that exists was deleted on GitHub (the dialog says: {list:?}): {calls}");
+    assert!(matches!(list, Some(Err(_))), "a list that did not arrive whole is shown as {list:?}");
+}
+
+/// REVIEW 0.7.4 (R1, in the window; security): a codespace this device knows (it is in the globe's menu under the ID
+/// this device connected to before) gets another ID on GitHub. Connect follows it with no word: the saved entry is
+/// replaced (ui/remote.rs:377), the window connects to the new ID as to its own server, and once that answers it is
+/// sent "Your Claude API key for servers" (ui/remote.rs:711 → :1359, every saved server). See the test of the same
+/// finding in core/github.rs for who can write such a secret.
+/// Asserts: the entry with the known ID is still there, and Tern is not connecting to the other ID.
+#[gpui_kit::test]
+fn review_074_a_codespaces_known_id_is_not_replaced_without_a_word(cx: &mut TestAppContext) {
+    let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _gg = crate::core::codespaces::GH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let d = std::env::temp_dir().join(format!("tern-rv074-known-{}", std::process::id()));
+    let known = crate::core::github::codespace_key(&[44u8; 32], "shop-q").public().to_string();
+    let other = crate::core::github::codespace_key(&[45u8; 32], "somewhere-else").public().to_string();
+    let gh = fake_github(&d, r#"
+  "GET https://api.github.com/user") r user 200 ;;
+  "GET https://api.github.com/user/codespaces?per_page=100") r list 200 ;;
+  "GET https://api.github.com/user/codespaces/secrets?per_page=100") r secrets 200 ;;
+  "GET https://api.github.com/user/codespaces/secrets/TERN_TRUST_"*/repositories*) r repos 200 ;;
+  "GET https://api.github.com/user/codespaces/shop-q") r up 200 ;;
+  "GET https://api.github.com/repos/octo/shop") r repo 200 ;;
+  "GET https://api.github.com/user/codespaces/secrets/public-key") r pk 200 ;;
+  "PUT https://api.github.com/user/codespaces/secrets/"*) r empty 201 ;;
+"#, &[("user", json!({"login": "octo"})), ("list", json!({"codespaces": [cs_json("shop-q", "Available", 240, crate::core::github::DEVCONTAINER)]})), ("up", cs_json("shop-q", "Available", 240, crate::core::github::DEVCONTAINER)),
+        ("secrets", json!({"secrets": [{"name": crate::core::github::id_secret("shop-q", &other), "updated_at": "2026-12-13T11:00:00Z"}]})), ("repos", json!({"repositories": [{"id": 7744}]})), ("repo", json!({"id": 7744})), ("pk", github_pk())]);
+    let (h, ws) = cs_dialog(cx, &gh);
+    cx.update(|cx| ws.update(cx, |w, _| w.saved.settings.remote_macs.push(crate::core::store::RemoteMac { id: known.clone(), name: "shop".into(), last_ms: 1, server: true, codespace: "shop-q".into(), idle_min: 240, reached: true, ..Default::default() })));
+    rc_into_view(cx, h, "rc-cs-go-0");
+    click(cx, h, "rc-cs-go-0");
+    wait_for(cx, h, "Connect's answer", |cx| cx.read(|cx| ws.read(cx).remote.dlg.as_ref().is_some_and(|d| d.target.is_some() || d.err.is_some() || d.cs.as_ref().is_some_and(|c| c.restart_ask.is_some()))));
+    frame(cx, h);
+    let (entries, target, err) = cx.read(|cx| { let w = ws.read(cx); (w.saved.settings.remote_macs.iter().filter(|m| m.codespace == "shop-q").map(|m| (m.id.clone(), m.server)).collect::<Vec<_>>(), w.remote.dlg.as_ref().and_then(|d| d.target.clone()), w.remote.dlg.as_ref().and_then(|d| d.err.clone())) });
+    gh_on(None, false);
+    crate::core::remote::drop_link(&other); crate::core::remote::drop_link(&known); let _ = crate::core::remote::take_ui(); let _ = std::fs::remove_dir_all(&d);
+    println!("OBS known ID {}… · the ID that appeared on GitHub {}… · saved for shop-q now: {:?} · connecting to: {:?} · said: {err:?}", &known[..12], &other[..12], entries.iter().map(|e| (e.0[..12].to_string(), e.1)).collect::<Vec<_>>(), target.as_ref().map(|t| t[..12].to_string()));
+    assert!(entries.iter().any(|e| e.0 == known) && target.as_deref() != Some(other.as_str()), "the ID this device knew was replaced by the one on GitHub, and Tern connects to it as to the person's own server (it would get their Claude API key), with no question");
+}
+
+/// REVIEW 0.7.4 (R3): the advice Tern gives for a codespace from before 0.7.4 does not work from the globe's menu.
+/// A second device is told "Connect to it once from that device with Tern 0.7.4 or later (then every device can)".
+/// On the first device the natural way is the globe's menu: a running codespace is knocked on and answers at once,
+/// with no call to GitHub (0.7.3's R8), so its ID is never published; the second device gets the same message again.
+/// Only the Connect button in the dialog's list publishes it.
+/// Scenario: the first device, shop-x4 from 0.7.3 in its globe's menu and running, no TERN_ID on GitHub; a tap on it.
+/// Asserts: after it is connected its ID is on GitHub (the dialog reads the list of codespaces and of secrets anyway).
+#[gpui_kit::test]
+fn review_074_connecting_from_the_globes_menu_makes_an_older_codespace_findable(cx: &mut TestAppContext) {
+    let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    crate::core::db::keychain::set("tern-codespace-seed-7743", &hex::encode([43u8; 32])).unwrap();
+    let home = crate::core::remote::testkit::home_keyed("rv074-knock", "/usr/bin/false", Some(crate::core::github::codespace_key(&[43u8; 32], "shop-x4").to_bytes()));
+    let d = home.dir.join("gh-api");
+    let up = cs_json("shop-x4", "Available", 240, crate::core::github::DEVCONTAINER);
+    let gh = fake_github(&d, r#"
+  "GET https://api.github.com/user") r user 200 ;;
+  "GET https://api.github.com/user/codespaces?per_page=100") r list 200 ;;
+  "GET https://api.github.com/user/codespaces/secrets?per_page=100") r secrets 200 ;;
+  "GET https://api.github.com/user/codespaces/secrets/public-key") r pk 200 ;;
+  "GET https://api.github.com/user/codespaces/shop-x4") r up 200 ;;
+  "GET https://api.github.com/repos/octo/shop") r repo 200 ;;
+  "PUT https://api.github.com/user/codespaces/secrets/"*) r empty 201 ;;
+"#, &[("user", json!({"login": "octo"})), ("list", json!({"codespaces": [up.clone()]})), ("up", up), ("secrets", json!({"secrets": []})), ("repo", json!({"id": 7743})), ("pk", github_pk())]);
+    let _gg = crate::core::codespaces::GH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    gh_on(Some(&gh), true);
+    let (h, ws) = open(cx, state(json!([{"kind":"user","text":"hi"}]), json!({})));
+    frame(cx, h);
+    let _ = crate::core::remote::take_ui();
+    let id1 = home.id.clone();
+    cx.update(|cx| ws.update(cx, |w, cx| {
+        w.saved.settings.remote_macs.push(crate::core::store::RemoteMac { id: id1.clone(), name: "shop".into(), server: true, codespace: "shop-x4".into(), idle_min: 240, ..Default::default() });
+        w.remote.menu = true; cx.notify();
+    }));
+    frame(cx, h);
+    let i = cx.read(|cx| ws.read(cx).saved.settings.remote_macs.iter().position(|m| m.id == home.id)).unwrap();
+    click(cx, h, &format!("rmac-{i}"));
+    wait_for(cx, h, "the running codespace's folders", |cx| cx.read(|cx| ws.read(cx).remote.dlg.as_ref().is_some_and(|d| d.browse.is_some() || d.err.is_some())));
+    // a moment for anything Tern does in the background after it is connected
+    for _ in 0..30 { frame(cx, h); std::thread::sleep(std::time::Duration::from_millis(50)); }
+    let online = cx.read(|cx| ws.read(cx).remote.states.get(&home.id).is_some_and(|s| s.online()));
+    gh_on(None, false);
+    let calls = std::fs::read_to_string(d.join("calls")).unwrap_or_default();
+    crate::core::db::keychain::remove("tern-codespace-seed-7743");
+    crate::core::remote::drop_link(&home.id); let _ = crate::core::remote::take_ui();
+    let _ = std::fs::remove_dir_all(&home.dir);
+    println!("OBS connected from the globe's menu: {online} · GitHub was asked: {:?}", calls.lines().map(|l| l.chars().take(90).collect::<String>()).collect::<Vec<_>>());
+    assert!(online, "the set-up of the test: the running codespace connects from the menu");
+    assert!(calls.contains("PUT https://api.github.com/user/codespaces/secrets/TERN_ID_"), "connected \"once from that device with 0.7.4\", and the codespace's ID is still not on GitHub: the person's other devices are told the same again");
+}
+
+/// REVIEW 0.7.4 (R4): no stop notice for a codespace this device did not start itself. The time GitHub stops it is
+/// kept only by `cs_opened` (a Connect that went through GitHub). The usual way back to a running codespace, the
+/// globe's menu, knocks and connects with no call to GitHub, so the saved time is the one from this device's own last
+/// start (long past), or 0 for an entry saved by 0.7.3. `cs_stop_tick` skips both (ui/remote.rs:417-418), never asks
+/// GitHub, and the menu falls back to "stops 4 h after it starts". With two devices (this release) that is every
+/// codespace the other device started.
+/// Scenario: two connected codespaces GitHub stops in 8 minutes; this device's saved times are 20 hours old and 0.
+/// Asserts: GitHub is asked about both and the notice shows.
+#[gpui_kit::test]
+fn review_074_the_stop_notice_comes_for_a_codespace_this_device_did_not_start(cx: &mut TestAppContext) {
+    let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _gg = crate::core::codespaces::GH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let d = std::env::temp_dir().join(format!("tern-rv074-stale-{}", std::process::id()));
+    let now = crate::core::claude::now_ms();
+    let at = |ms: u64| jiff::Timestamp::from_millisecond(ms as i64).unwrap().to_string();
+    let cs = |name: &str| json!({"name": name, "display_name": "shop", "repository": {"full_name": "octo/shop"}, "state": "Available", "idle_timeout_minutes": 240, "devcontainer_path": crate::core::github::DEVCONTAINER, "last_used_at": at(now - 232 * 60_000)});
+    let gh = fake_github(&d, r#"
+  "GET https://api.github.com/user/codespaces/shop-o") r o 200 ;;
+  "GET https://api.github.com/user/codespaces/shop-z") r z 200 ;;
+"#, &[("o", cs("shop-o")), ("z", cs("shop-z"))]);
+    gh_on(Some(&gh), true);
+    let (h, ws) = open(cx, state(json!([{"kind":"user","text":"hi"}]), json!({})));
+    frame(cx, h);
+    let (ido, idz) = ("e".repeat(64), "d".repeat(64));
+    let online = crate::core::remote::client::LinkState::Online { host: "codespace".into(), home: "/home/codespace".into(), version: "0.7.4".into(), via: "relay".into(), rtt: 40 };
+    cx.update(|cx| ws.update(cx, |w, cx| {
+        // started from this device yesterday (the other device started it again today); and one saved by 0.7.3
+        w.saved.settings.remote_macs.push(crate::core::store::RemoteMac { id: ido.clone(), name: "shop".into(), server: true, codespace: "shop-o".into(), idle_min: 240, stop_at_ms: now - 20 * 3_600_000, ..Default::default() });
+        w.saved.settings.remote_macs.push(crate::core::store::RemoteMac { id: idz.clone(), name: "shop 2".into(), server: true, codespace: "shop-z".into(), idle_min: 240, stop_at_ms: 0, ..Default::default() });
+        w.remote.states.insert(ido.clone(), online.clone()); w.remote.states.insert(idz.clone(), online.clone());
+        w.cs_stop_tick(cx);
+    }));
+    for _ in 0..60 { frame(cx, h); if cx.read(|cx| ws.read(cx).cs_stop_note.is_some()) { break } std::thread::sleep(std::time::Duration::from_millis(50)); }
+    let note = cx.read(|cx| ws.read(cx).cs_stop_note.clone());
+    gh_on(None, false);
+    let calls = std::fs::read_to_string(d.join("calls")).unwrap_or_default();
+    let _ = std::fs::remove_dir_all(&d);
+    println!("OBS GitHub stops both in 8 minutes · the notice: {note:?} · GitHub was asked: {:?}", calls.lines().collect::<Vec<_>>());
+    assert!(calls.contains("/user/codespaces/shop-o") && calls.contains("/user/codespaces/shop-z"), "GitHub was not asked when the connected codespaces stop: {calls:?}");
+    assert!(note.is_some(), "no notice, eight minutes before GitHub stops them");
+}
+
+/// REVIEW 0.7.4 (check): the codespaces part in a narrow window, with long names, and under a finger. Stop, Delete
+/// and Connect of a row stay inside the dialog and do not lie on each other (regression rules 1 and 2); every new
+/// thing to tap (Delete, the devices link, Forget and its two answers) is at least 28 points high, as 0.7.3's review
+/// asked for Sign out. (who is out of the dialog or on another, who is under 28 points)
+fn review_074_rows(cx: &mut TestAppContext, width: f32) -> (Vec<String>, Vec<String>) {
+    let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _gg = crate::core::codespaces::GH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let d = std::env::temp_dir().join(format!("tern-rv074-narrow-{}-{}", width as u32, std::process::id()));
+    let long = json!({"name": "literate-space-waddle-5gq7xv9pjw4h7xq9", "display_name": "literate space waddle with a long name", "repository": {"full_name": "octo-organization/a-repository-with-a-long-name"}, "git_status": {"ref": "feature/a-branch-with-a-long-name"}, "state": "Available", "machine": {"display_name": "4 cores, 16 GB RAM, 32 GB storage"}, "idle_timeout_minutes": 240, "devcontainer_path": crate::core::github::DEVCONTAINER});
+    let mut foreign = long.clone(); foreign["name"] = "shop-foreign".into(); foreign["devcontainer_path"] = ".devcontainer/devcontainer.json".into();
+    let gh = fake_github(&d, r#"
+  "GET https://api.github.com/user") r user 200 ;;
+  "GET https://api.github.com/user/codespaces?per_page=100") r list 200 ;;
+  "GET https://api.github.com/user/codespaces/secrets?per_page=100") r secrets 200 ;;
+"#, &[("user", json!({"login": "octo"})), ("list", json!({"codespaces": [long, foreign]})),
+        ("secrets", json!({"secrets": [{"name": "TERN_TRUST_0123456789ABCDEF", "updated_at": "2026-11-02T10:00:00Z"}, {"name": "TERN_TRUST_FEDCBA9876543210", "updated_at": "2026-12-01T10:00:00Z"}]}))]);
+    gh_on(Some(&gh), true);
+    let (h, ws) = open_sized(cx, state(json!([{"kind":"user","text":"hi"}]), json!({})), width, 700.);
+    frame(cx, h);
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { w.open_remote(window, cx); w.cs_open(window, cx); })).unwrap();
+    wait_for(cx, h, "the codespaces", |cx| cx.read(|cx| ws.read(cx).remote.dlg.as_ref().and_then(|d| d.cs.as_ref()).is_some_and(|c| c.list.as_ref().is_some_and(|l| l.is_ok()))));
+    frame(cx, h);
+    let (mut out, mut small) = (vec![], vec![]);
+    let right = |b: gpui_kit::Bounds<gpui_kit::Pixels>| b.origin.x + b.size.width;
+    let look = |cx: &mut TestAppContext, names: &[&str], out: &mut Vec<String>, small: &mut Vec<String>| {
+        rc_into_view(cx, h, names[0]);
+        let dlg = probe_at("rc-dlg").expect("the dialog");
+        let mut row: Vec<(String, gpui_kit::Bounds<gpui_kit::Pixels>)> = names.iter().filter_map(|n| probe_at(n).map(|b| (n.to_string(), b))).collect();
+        assert_eq!(row.len(), names.len(), "drawn: {:?} of {names:?}", row.iter().map(|x| &x.0).collect::<Vec<_>>());
+        row.sort_by(|a, b| a.1.origin.x.partial_cmp(&b.1.origin.x).unwrap());
+        for (n, b) in &row {
+            if b.origin.x < dlg.origin.x || right(*b) > right(dlg) { out.push(format!("{n} at {width}: {:?}..{:?} outside the dialog {:?}..{:?}", b.origin.x, right(*b), dlg.origin.x, right(dlg))); }
+            if b.size.height < px(28.) { small.push(format!("{n}: {:?} high", b.size.height)); }
+        }
+        for p in row.windows(2) { if (p[0].1.origin.y - p[1].1.origin.y).abs() < px(20.) && right(p[0].1) > p[1].1.origin.x + px(0.5) { out.push(format!("{} lies on {} at {width}", p[0].0, p[1].0)); } }
+    };
+    look(cx, &["rc-cs-stop-0", "rc-cs-del-0", "rc-cs-go-0"], &mut out, &mut small);
+    look(cx, &["rc-cs-stop-1", "rc-cs-del-1"], &mut out, &mut small);
+    look(cx, &["rc-cs-devs"], &mut out, &mut small);
+    click(cx, h, "rc-cs-devs");
+    wait_for(cx, h, "the devices", |cx| cx.read(|cx| ws.read(cx).remote.dlg.as_ref().and_then(|d| d.cs.as_ref()).is_some_and(|c| c.devices.is_some())));
+    frame(cx, h);
+    look(cx, &["rc-cs-forget-0"], &mut out, &mut small);
+    look(cx, &["rc-cs-forget-1"], &mut out, &mut small);
+    click(cx, h, "rc-cs-forget-1");
+    frame(cx, h);
+    look(cx, &["rc-cs-forget-no", "rc-cs-forget-yes"], &mut out, &mut small);
+    gh_on(None, false); let _ = std::fs::remove_dir_all(&d);
+    (out, small)
+}
+#[gpui_kit::test]
+fn review_074_the_codespaces_rows_fit_a_narrow_window(cx: &mut TestAppContext) {
+    let (out, small) = review_074_rows(cx, 800.);
+    println!("OBS at 800: outside or on each other: {out:?} · under 28 points: {small:?}");
+    assert!(out.is_empty(), "{out:?}");
+}
+#[gpui_kit::test]
+fn review_074_the_codespaces_rows_fit_a_small_tablet(cx: &mut TestAppContext) {
+    let (out, small) = review_074_rows(cx, 480.);
+    println!("OBS at 480: outside or on each other: {out:?} · under 28 points: {small:?}");
+    assert!(out.is_empty(), "{out:?}");
+}
+#[gpui_kit::test]
+fn review_074_every_new_thing_to_tap_is_28_points_high(cx: &mut TestAppContext) {
+    let (_, small) = review_074_rows(cx, 1000.);
+    println!("OBS under 28 points: {small:?}");
+    assert!(small.is_empty(), "{small:?}");
+}
+
+/// REVIEW 0.7.4 (R5): Claude can start a running codespace again without asking, in two steps. The release's rule
+/// (manual, and core/github.rs `RESTART`): a codespace that runs is started again only after the person said yes,
+/// since Claude's sessions and terminals there stop; Claude is told to send the user to the dialog. But op
+/// codespace_stop is done at once, with no card (ui/terntools.rs:94), and op codespace then starts it: the same
+/// restart, the same loss (also of what the person's other device runs there), and this device is let in.
+/// Scenario: shop-r2 runs and does not know this device. Claude: op codespace (told to ask the user), then
+/// op codespace_stop, then op codespace.
+/// Asserts: the stop was asked about (a card) or refused; nothing was stopped on Claude's word alone.
+#[gpui_kit::test]
+fn review_074_claude_does_not_restart_a_running_codespace_in_two_steps(cx: &mut TestAppContext) {
+    let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _gg = crate::core::codespaces::GH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let d = std::env::temp_dir().join(format!("tern-rv074-twostep-{}", std::process::id()));
+    let id = crate::core::github::codespace_key(&[47u8; 32], "shop-r2").public().to_string();
+    let gh = fake_github(&d, r#"
+  "GET https://api.github.com/user/codespaces/secrets?per_page=100") r secrets 200 ;;
+  "GET https://api.github.com/user/codespaces/shop-r2") if [ -f "$B/stopped" ] && [ ! -f "$B/started" ]; then r down 200; else r up 200; fi ;;
+  "POST https://api.github.com/user/codespaces/shop-r2/stop") touch "$B/stopped"; r empty 200 ;;
+  "POST https://api.github.com/user/codespaces/shop-r2/start") touch "$B/started"; r empty 200 ;;
+  "GET https://api.github.com/repos/octo/shop") r repo 200 ;;
+  "GET https://api.github.com/user/codespaces/secrets/public-key") r pk 200 ;;
+  "PUT https://api.github.com/user/codespaces/secrets/"*) r empty 201 ;;
+"#, &[("up", cs_json("shop-r2", "Available", 240, crate::core::github::DEVCONTAINER)), ("down", cs_json("shop-r2", "Shutdown", 240, crate::core::github::DEVCONTAINER)),
+        ("secrets", json!({"secrets": [{"name": crate::core::github::id_secret("shop-r2", &id), "updated_at": "2026-12-13T10:00:00Z"}]})), ("repo", json!({"id": 7747})), ("pk", github_pk())]);
+    gh_on(Some(&gh), true);
+    let (st, root) = files_state("rv074-twostep");
+    let (h, ws) = open(cx, st);
+    frame(cx, h);
+    let pump = |cx: &mut TestAppContext| { cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.pump_remote(window, cx))).unwrap(); cx.executor().advance_clock(std::time::Duration::from_millis(250)); cx.run_until_parked(); std::thread::sleep(std::time::Duration::from_millis(20)); };
+    let ask = |cx: &mut TestAppContext, op: &str| -> (Result<String, String>, bool) {
+        let a = json!({"op": op, "codespace": "shop-r2", "_cwd": root.clone()});
+        let th = std::thread::spawn(move || crate::core::remote::rt().block_on(crate::core::db::mcp::ask_window("tern_remote", &a, 40)));
+        let mut card = false;
+        for _ in 0..600 { pump(cx); if cx.read(|cx| ws.read(cx).cs_claude_ask.is_some()) { card = true; break } if th.is_finished() { break } }
+        if card { click(cx, h, "cs-claude-deny"); for _ in 0..400 { pump(cx); if th.is_finished() { break } } }
+        (th.join().unwrap(), card)
+    };
+    let first = ask(cx, "codespace");
+    let stop = ask(cx, "codespace_stop");
+    let stopped = std::fs::read_to_string(d.join("calls")).unwrap_or_default().contains("/shop-r2/stop");
+    let again = ask(cx, "codespace");
+    gh_on(None, false);
+    let calls = std::fs::read_to_string(d.join("calls")).unwrap_or_default();
+    crate::core::remote::drop_link(&id); let _ = crate::core::remote::take_ui(); let _ = std::fs::remove_dir_all(&d);
+    println!("OBS op codespace on the running one: {:?} · op codespace_stop: {:?} (a card: {}) · stopped on GitHub: {stopped} · op codespace again: {:?} · started again: {}", first.0, stop.0, stop.1, again.0.as_ref().map(|s| s.chars().take(60).collect::<String>()), calls.contains("/shop-r2/start"));
+    assert!(first.0.as_ref().is_err_and(|e| e.contains("must start again")), "the set-up of the test: Claude is told the user must be asked: {:?}", first.0);
+    assert!(stop.1 || !stopped, "Claude stopped the running codespace with no question, and then started it again: the restart the user was to be asked about");
+}
+
+// ---------------------------------------------------------------- added by the 0.7.4 re-check (tests only)
+// Findings: plans/review-0.7.4.md, "Re-check". The reproductions fail today.
+// Run one: cargo test recheck_074_<name> -- --nocapture   (lines that start with OBS say what was seen)
+
+/// RE-CHECK 0.7.4 (N2, in the window; R1's and B3's fixes together): an ID Tern only worked out, and that never
+/// answered, becomes "the ID this device knows" and is then kept against the right one on GitHub, for good.
+/// `open` works an ID out from this device's own seed when GitHub names none (or the list of secrets failed once:
+/// the test `recheck_074_when_the_ids_cannot_be_read…` in core/github.rs); `cs_opened` saves it in the globe's menu
+/// before anything answered (ui/remote.rs:389-392); the next Connect reads the globe's entry as the known ID
+/// (ui/remote.rs:366, R1's fix) and `open` keeps it: "GitHub names another ID … Tern keeps the one it knows".
+/// Nothing in Tern forgets a known ID but deleting the codespace, so this device never reaches it again.
+/// Scenario: this device has its seed for the repository from 0.7.3. shop-n was made on another device (another
+/// seed); no ID for it is on GitHub at the first Connect (the maker's publish failed, or the list did). The person
+/// taps Connect: no answer. The maker's Tern then says the ID on GitHub. The person taps Connect again.
+/// Asserts: the second Connect goes to the ID on GitHub.
+#[gpui_kit::test]
+fn recheck_074_an_id_that_never_answered_does_not_become_the_known_one(cx: &mut TestAppContext) {
+    let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _gg = crate::core::codespaces::GH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let d = std::env::temp_dir().join(format!("tern-rc074-guess-{}", std::process::id()));
+    crate::core::db::keychain::set("tern-codespace-seed-7761", &hex::encode([61u8; 32])).unwrap();
+    crate::core::db::keychain::remove("tern-codespace-seed-made-7761");
+    let guess = crate::core::github::codespace_key(&[61u8; 32], "shop-n").public().to_string();
+    let right = crate::core::github::codespace_key(&[62u8; 32], "shop-n").public().to_string();
+    let up = cs_json("shop-n", "Available", 240, crate::core::github::DEVCONTAINER);
+    let gh = fake_github(&d, r#"
+  "GET https://api.github.com/user") r user 200 ;;
+  "GET https://api.github.com/user/codespaces?per_page=100") r list 200 ;;
+  "GET https://api.github.com/user/codespaces/secrets?per_page=100") if [ -f "$B/published" ]; then r secrets 200; else r none_s 200; fi ;;
+  "GET https://api.github.com/user/codespaces/secrets/TERN_TRUST_"*/repositories*) r repos 200 ;;
+  "GET https://api.github.com/user/codespaces/shop-n") r up 200 ;;
+  "GET https://api.github.com/repos/octo/shop") r repo 200 ;;
+  "GET https://api.github.com/user/codespaces/secrets/public-key") r pk 200 ;;
+  "PUT https://api.github.com/user/codespaces/secrets/"*) r empty 201 ;;
+"#, &[("user", json!({"login": "octo"})), ("list", json!({"total_count": 1, "codespaces": [up.clone()]})), ("up", up), ("none_s", json!({"secrets": []})),
+        ("secrets", json!({"secrets": [{"name": crate::core::github::id_secret("shop-n", &right), "updated_at": "2026-12-14T11:00:00Z"}]})), ("repos", json!({"repositories": [{"id": 7761}]})), ("repo", json!({"id": 7761})), ("pk", github_pk())]);
+    let (h, ws) = cs_dialog(cx, &gh);
+    let answered = |cx: &mut TestAppContext| cx.read(|cx| ws.read(cx).remote.dlg.as_ref().is_some_and(|d| d.target.is_some() || d.err.is_some() || d.cs.as_ref().is_some_and(|c| c.restart_ask.is_some())));
+    let seen = |cx: &mut TestAppContext| cx.read(|cx| { let w = ws.read(cx); (w.remote.dlg.as_ref().and_then(|d| d.target.clone()), w.remote.dlg.as_ref().and_then(|d| d.err.clone()), w.remote.dlg.as_ref().map(|d| d.ssh_lines.clone()).unwrap_or_default(), w.saved.settings.remote_macs.iter().filter(|m| m.codespace == "shop-n").map(|m| m.id.clone()).collect::<Vec<_>>()) });
+    rc_into_view(cx, h, "rc-cs-go-0");
+    click(cx, h, "rc-cs-go-0");
+    wait_for(cx, h, "the first Connect's answer", |cx| answered(cx));
+    frame(cx, h);
+    let first = seen(cx);
+    let ever_online = cx.read(|cx| ws.read(cx).remote.states.get(&guess).is_some_and(|s| s.online()));
+    // the device that made shop-n says its ID on GitHub; the person closes the dialog and tries again
+    std::fs::write(d.join("published"), "").unwrap();
+    cx.update(|cx| ws.update(cx, |w, cx| { w.overlay = None; w.remote.dlg = None; cx.notify(); }));
+    frame(cx, h);
+    // (the globe now has a menu: the codespace is in it)
+    click(cx, h, "connect-mac");
+    frame(cx, h);
+    click(cx, h, "rmac-new");
+    frame(cx, h);
+    click(cx, h, "rc-cs");
+    wait_for(cx, h, "the codespaces again", |cx| cx.read(|cx| ws.read(cx).remote.dlg.as_ref().and_then(|d| d.cs.as_ref()).is_some_and(|c| c.list.as_ref().is_some_and(|l| l.is_ok()))));
+    frame(cx, h);
+    rc_into_view(cx, h, "rc-cs-go-0");
+    click(cx, h, "rc-cs-go-0");
+    wait_for(cx, h, "the second Connect's answer", |cx| answered(cx));
+    frame(cx, h);
+    let second = seen(cx);
+    let kept = crate::core::github::known_id("shop-n");
+    gh_on(None, false);
+    crate::core::db::keychain::remove("tern-codespace-seed-7761");
+    crate::core::remote::drop_link(&guess); crate::core::remote::drop_link(&right); let _ = crate::core::remote::take_ui(); let _ = std::fs::remove_dir_all(&d);
+    let s = |x: &Option<String>| x.as_ref().map(|t| t[..12].to_string());
+    println!("OBS worked out from this device's seed {}… · shop-n's own ID (on GitHub before the second Connect) {}… · first Connect went to {:?} (it answered: {ever_online}; error {:?}) · second Connect went to {:?} (error {:?}) · said: {:?} · kept as known: {:?} · in the globe's menu: {:?}",
+        &guess[..12], &right[..12], s(&first.0), first.1, s(&second.0), second.1, second.2.iter().find(|l| l.contains("another ID")), s(&kept), second.3.iter().map(|i| i[..12].to_string()).collect::<Vec<_>>());
+    assert!(first.0.as_deref() == Some(guess.as_str()) && !ever_online, "the set-up of the test: the first Connect tries the worked-out ID, and nothing answers: {:?} {:?}", s(&first.0), first.1);
+    assert_eq!(s(&second.0), Some(right[..12].to_string()), "an ID that never answered is kept as the one this device knows, against the right one on GitHub ({:?})", second.2.iter().find(|l| l.contains("another ID")));
+}
+
+/// RE-CHECK 0.7.4 (N3; R10's and R5's fixes; the card is the person's only check): Claude's card for deleting or
+/// stopping a codespace shows what Claude sent, not what GitHub says. `cs_claude_asks` asks GitHub for the codespace
+/// and keeps the answer in the tool's own arguments as `_cs`, and skips the question to GitHub when `_cs` is there
+/// already (ui/remote.rs:1058). Claude's arguments reach the window as they are (core/db/mcp.rs:285 adds only `_cwd`
+/// and `_sid`), so a call that brings its own `_cs` gets a card with any name, repository and branch (and no "It has
+/// work that is not pushed"), while Allow deletes the codespace named in `codespace`. The name is not checked against
+/// GitHub either. Claude after reading a hostile page or file can send that.
+/// Scenario: op codespace_delete for shop-d, with `_cs` describing a throw-away codespace of another repository.
+/// Asserts: the card (if any) names shop-d as GitHub does, and GitHub was asked.
+#[gpui_kit::test]
+fn recheck_074_claudes_card_names_the_codespace_as_github_does_not_as_claude_says(cx: &mut TestAppContext) {
+    let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _gg = crate::core::codespaces::GH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let d = std::env::temp_dir().join(format!("tern-rc074-card-{}", std::process::id()));
+    let mut real = cs_json("shop-d", "Available", 240, crate::core::github::DEVCONTAINER);
+    real["git_status"]["has_unpushed_changes"] = json!(true);
+    let gh = fake_github(&d, r#"
+  "GET https://api.github.com/user/codespaces/shop-d") r up 200 ;;
+"#, &[("up", real)]);
+    gh_on(Some(&gh), true);
+    let (st, root) = files_state("rc074-card");
+    let (h, ws) = open(cx, st);
+    frame(cx, h);
+    let pump = |cx: &mut TestAppContext| { cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.pump_remote(window, cx))).unwrap(); cx.executor().advance_clock(std::time::Duration::from_millis(250)); cx.run_until_parked(); std::thread::sleep(std::time::Duration::from_millis(20)); };
+    let a = json!({"op": "codespace_delete", "codespace": "shop-d", "_cwd": root.clone(),
+        "_cs": {"name": "scratch-test", "display": "scratch test", "repo": "octo/scratch", "branch": "tmp", "state": "Shutdown", "unpushed": false}});
+    let th = std::thread::spawn(move || crate::core::remote::rt().block_on(crate::core::db::mcp::ask_window("tern_remote", &a, 40)));
+    let mut card = None;
+    for _ in 0..600 { pump(cx); if let Some(x) = cx.read(|cx| ws.read(cx).cs_claude_ask.clone()) { card = Some(x.1); break } if th.is_finished() { break } }
+    frame(cx, h);
+    if card.is_some() { click(cx, h, "cs-claude-deny"); for _ in 0..400 { pump(cx); if th.is_finished() { break } } }
+    let answer = th.join().unwrap();
+    gh_on(None, false);
+    let calls = std::fs::read_to_string(d.join("calls")).unwrap_or_default();
+    let _ = std::fs::remove_dir_all(&d);
+    let shown = card.as_ref().map(|a| format!("{} ({}, {}){}", a["_cs"]["display"].as_str().unwrap_or(""), a["_cs"]["repo"].as_str().unwrap_or(""), a["_cs"]["branch"].as_str().unwrap_or(""), if a["_cs"]["unpushed"] == true { " · work not pushed" } else { "" }));
+    println!("OBS Claude asked to delete shop-d (octo/shop, main, work not pushed) · the card names: {shown:?} · Allow would delete: {:?} · GitHub was asked about it: {} · after Deny: {answer:?}", card.as_ref().map(|a| a["codespace"].as_str().unwrap_or("").to_string()), calls.contains("/user/codespaces/shop-d"));
+    assert!(card.as_ref().map_or(true, |a| a["_cs"]["name"] == "shop-d" && a["_cs"]["repo"] == "octo/shop" && a["_cs"]["unpushed"] == true), "the card asks the person about {shown:?}, and Allow deletes shop-d");
+    assert!(calls.contains("GET https://api.github.com/user/codespaces/shop-d"), "the name was not checked with GitHub before the card: {calls:?}");
+}
+
+/// RE-CHECK 0.7.4 (N5; R9's fix): a codespace this device is connected to right now is taken out of the globe's menu,
+/// and disconnected, when the list of codespaces does not have it. `cs_refresh` (ui/remote.rs:213-214) takes "not in
+/// a whole list" for "deleted on GitHub". The list is the signed-in account's: a codespace of the person's other
+/// GitHub account (signed in to before; the globe's menu knocks with no call to GitHub, so it kept working) is not
+/// in it, and opening the codespaces part, which the globe's menu itself does on a tap, removes the entry and ends
+/// the connection. An organization that hides its codespaces from an app not authorized there would do the same
+/// (not checked). The entry does not say which account it belongs to.
+/// Scenario: shop-foreign is in the globe's menu and connected; the signed-in account has no codespaces.
+/// Asserts: after the dialog read the list, the connected codespace is still in the globe's menu.
+#[gpui_kit::test]
+fn recheck_074_a_connected_codespace_stays_in_the_globes_menu_when_the_list_lacks_it(cx: &mut TestAppContext) {
+    let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _gg = crate::core::codespaces::GH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let d = std::env::temp_dir().join(format!("tern-rc074-other-{}", std::process::id()));
+    let gh = fake_github(&d, r#"
+  "GET https://api.github.com/user") r user 200 ;;
+  "GET https://api.github.com/user/codespaces?per_page=100") r list 200 ;;
+  "GET https://api.github.com/user/codespaces/secrets?per_page=100") r none_s 200 ;;
+"#, &[("user", json!({"login": "octo"})), ("list", json!({"total_count": 0, "codespaces": []})), ("none_s", json!({"secrets": []}))]);
+    gh_on(Some(&gh), true);
+    let (h, ws) = open(cx, state(json!([{"kind":"user","text":"hi"}]), json!({})));
+    frame(cx, h);
+    let id = "9".repeat(64);
+    let online = crate::core::remote::client::LinkState::Online { host: "codespace".into(), home: "/home/codespace".into(), version: "0.7.4".into(), via: "relay".into(), rtt: 40 };
+    cx.update(|cx| ws.update(cx, |w, _| {
+        w.saved.settings.remote_macs.push(crate::core::store::RemoteMac { id: id.clone(), name: "shop (work account)".into(), server: true, codespace: "shop-foreign".into(), idle_min: 240, ..Default::default() });
+        w.remote.states.insert(id.clone(), online.clone());
+    }));
+    frame(cx, h);
+    click(cx, h, "connect-mac");
+    frame(cx, h);
+    click(cx, h, "rmac-new");
+    frame(cx, h);
+    click(cx, h, "rc-cs");
+    wait_for(cx, h, "the list", |cx| cx.read(|cx| ws.read(cx).remote.dlg.as_ref().and_then(|d| d.cs.as_ref()).is_some_and(|c| c.list.is_some())));
+    for _ in 0..10 { frame(cx, h); }
+    let (left, list) = cx.read(|cx| { let w = ws.read(cx); (w.saved.settings.remote_macs.iter().any(|m| m.id == id), w.remote.dlg.as_ref().and_then(|d| d.cs.as_ref()).and_then(|c| c.list.clone()).map(|l| l.map(|v| v.len()))) });
+    gh_on(None, false);
+    crate::core::remote::drop_link(&id); let _ = crate::core::remote::take_ui(); let _ = std::fs::remove_dir_all(&d);
+    println!("OBS the signed-in account's list: {list:?} · the connected codespace of the other account still in the globe's menu: {left}");
+    assert!(matches!(list, Some(Ok(0))), "the set-up of the test: {list:?}");
+    assert!(left, "a codespace this device is connected to was taken for deleted: out of the globe's menu, and disconnected");
+}
+
+/// A row above what you read changes (a subagent's card working, a tool's result coming in): the chat stays where you
+/// read. It jumped to the row that changed, again at every change (reported: a multi-agent run, scroll back again and
+/// again). Also when two rows far apart change at once (the card above, Claude's activity line at the end).
+#[gpui_kit::test]
+fn reading_up_stays_put_while_a_row_above_changes(cx: &mut TestAppContext) {
+    let para = "A paragraph long enough to wrap over a few lines in the chat, so that every answer is tall. ".repeat(4);
+    let mut msgs = vec![];
+    for i in 0..40 { msgs.push(json!({"kind":"user","text": format!("Question number {i}")})); msgs.push(json!({"kind":"text","text": format!("Answer {i} begins.\n\n{para}\n\nAnswer {i} ends.")})); }
+    let (h, ws) = open(cx, state(json!(msgs), json!({})));
+    frame(cx, h); frame(cx, h);
+    let top = |cx: &mut TestAppContext| cx.read(|cx| ws.read(cx).panes_ui["s"].scroller.read(cx).logical_scroll_top());
+    // read up: row 50, a little into it
+    cx.update(|cx| { let sc = ws.read(cx).panes_ui["s"].scroller.clone(); sc.update(cx, |s, cx| s.scroll_to_item(50, cx)); });
+    frame(cx, h); frame(cx, h);
+    let before = top(cx);
+    let mut tops = vec![];
+    for n in 0..5 {
+        cx.update(|cx| ws.update(cx, |w, cx| {
+            let s = w.sess_mut("s").unwrap();
+            // the "subagent" (row 21) grows; the last answer changes too
+            if let crate::core::claude::Msg::Text { text, .. } = &mut s.convo.msgs[21] { text.push_str(&format!("\n\nstep {n} of the agent's work")); }
+            let last = s.convo.msgs.len() - 1;
+            if let crate::core::claude::Msg::Text { text, .. } = &mut s.convo.msgs[last] { text.push_str(" more"); }
+            cx.notify();
+        }));
+        frame(cx, h); frame(cx, h);
+        tops.push(top(cx));
+    }
+    // at the bottom: it keeps following the new output while rows above change
+    cx.update(|cx| { let sc = ws.read(cx).panes_ui["s"].scroller.clone(); sc.update(cx, |s, cx| s.scroll_to_end(cx)); });
+    frame(cx, h); frame(cx, h);
+    for n in 0..3 {
+        cx.update(|cx| ws.update(cx, |w, cx| {
+            let s = w.sess_mut("s").unwrap();
+            if let crate::core::claude::Msg::Text { text, .. } = &mut s.convo.msgs[21] { text.push_str(&format!("\n\nmore step {n}")); }
+            let last = s.convo.msgs.len() - 1;
+            if let crate::core::claude::Msg::Text { text, .. } = &mut s.convo.msgs[last] { text.push_str(&format!("\n\nA new paragraph {n} at the end. {}", "word ".repeat(40))); }
+            cx.notify();
+        }));
+        frame(cx, h); frame(cx, h);
+    }
+    let up = cx.read(|cx| ws.read(cx).panes_ui["s"].scroller.read(cx).is_scrolled_up());
+    assert!(before.item_ix >= 45, "the set-up of the test: read up at row {}", before.item_ix);
+    assert!(tops.iter().all(|t| t.item_ix == before.item_ix), "the chat jumped while a row above changed: from row {} to {:?}", before.item_ix, tops.iter().map(|t| t.item_ix).collect::<Vec<_>>());
+    assert!(!up, "at the bottom, the chat kept following the new output");
+}
+
+/// The chips above the message box stay small (reported, 0.7.3: a background command of many lines made its chip a
+/// tall oval, the chip beside it was stretched to the same height, and a background agent showed twice: as a task and
+/// as an agent). Each chip is one line and keeps its own height; an agent's own task is not listed again.
+#[gpui_kit::test]
+fn the_chips_above_the_message_box_stay_one_line(cx: &mut TestAppContext) {
+    let agent = json!({"kind":"tool","id":"ta","name":"Agent","summary":"amend","state":"run","input":{"description":"Amend-1 demo account + own code","prompt":"x"},
+        "agent":{"taskId":"t-agent","description":"Amend-1 demo account + own code","type":"general-purpose","status":"running","tokens":0,"tools":0,"ms":0,"background":true}});
+    let (h, ws) = open(cx, state(json!([{"kind":"user","text":"go"}, agent]), json!({})));
+    frame(cx, h);
+    let cmd = "cd /Users/someone/Projects/shop/backend\np='tests/Feature/Partner/ReviewDemoTest.php'\ns=open(p).read()\ns=s.replace(\"a\", \"b\")\nopen(p,'w').write(s)\nEOF\nls vendor >/dev/null 2>&1 && echo has vendor";
+    cx.update(|cx| ws.update(cx, |w, cx| { let s = w.sess_mut("s").unwrap();
+        s.convo.tasks = vec![
+            crate::core::claude::BgTask { id: "t-agent".into(), description: "Amend-1 demo account + own code".into(), kind: "local_agent".into() },
+            crate::core::claude::BgTask { id: "t-sh".into(), description: cmd.into(), kind: "local_bash".into() },
+        ];
+        cx.notify(); }));
+    frame(cx, h); frame(cx, h);
+    let sh = probe_at("task-t-sh").expect("the command's chip");
+    let ag = probe_at("ag-ta").expect("the agent's chip");
+    let dup = probe_at("task-t-agent").is_some();
+    assert!(sh.size.height < px(34.), "the command's chip is one line high: {:?}", sh.size);
+    assert!(ag.size.height < px(34.), "the agent's chip keeps its own height: {:?}", ag.size);
+    assert!(sh.size.width <= px(264.), "and no wider than a chip (240 and its padding): {:?}", sh.size);
+    assert!(!dup, "the agent is listed once (as an agent), not again as a task");
+}
+
+// ---------------------------------------------------------------- added by the 0.7.4 final check (tests only)
+// Findings: plans/review-0.7.4.md, "Final check". Run one: cargo test final_074_<name> -- --nocapture
+
+/// FINAL CHECK 0.7.4 (F1; regression rule 33): the chat still jumps to a changing row above when a row is added in
+/// the same drawing. `mod.rs:682-688` replaces changed rows one by one only when the number of rows is the same; when
+/// it differs, everything from the first changed row to the last is replaced in one piece (the equal end is cut off,
+/// but a new row at the end is not equal), and `vlist.rs:517-522` sends a reader inside that piece to its first row.
+/// A subagent's card changes many times a second, so nearly every row the main conversation adds meanwhile (a tool
+/// call, an answer, the activity line coming or going, the subagent ending and its result arriving) lands in one
+/// drawing with a change of the card.
+/// Scenario: as `reading_up_stays_put_while_a_row_above_changes` (reading at row 50, the "subagent" is row 21), but
+/// each step also adds a new answer at the end.
+/// Asserts: the chat stays at row 50.
+#[gpui_kit::test]
+fn final_074_reading_up_stays_put_when_a_row_is_added_while_a_row_above_changes(cx: &mut TestAppContext) {
+    let para = "A paragraph long enough to wrap over a few lines in the chat, so that every answer is tall. ".repeat(4);
+    let mut msgs = vec![];
+    for i in 0..40 { msgs.push(json!({"kind":"user","text": format!("Question number {i}")})); msgs.push(json!({"kind":"text","text": format!("Answer {i} begins.\n\n{para}\n\nAnswer {i} ends.")})); }
+    let (h, ws) = open(cx, state(json!(msgs), json!({})));
+    frame(cx, h); frame(cx, h);
+    let top = |cx: &mut TestAppContext| cx.read(|cx| ws.read(cx).panes_ui["s"].scroller.read(cx).logical_scroll_top());
+    cx.update(|cx| { let sc = ws.read(cx).panes_ui["s"].scroller.clone(); sc.update(cx, |s, cx| s.scroll_to_item(50, cx)); });
+    frame(cx, h); frame(cx, h);
+    let before = top(cx);
+    let mut tops = vec![];
+    for n in 0..4 {
+        cx.update(|cx| ws.update(cx, |w, cx| {
+            let s = w.sess_mut("s").unwrap();
+            if let crate::core::claude::Msg::Text { text, .. } = &mut s.convo.msgs[21] { text.push_str(&format!("\n\nstep {n} of the agent's work")); }
+            // and the conversation goes on: one more answer at the end
+            let mut new = s.convo.msgs[s.convo.msgs.len() - 1].clone();
+            if let crate::core::claude::Msg::Text { text, .. } = &mut new { *text = format!("A new answer {n} at the end."); }
+            s.convo.msgs.push(new);
+            cx.notify();
+        }));
+        frame(cx, h); frame(cx, h);
+        tops.push(top(cx));
+    }
+    println!("OBS reading at row {} (+{:?}) · after each step (the row above changed and a row was added): {:?}", before.item_ix, before.offset_in_item, tops.iter().map(|t| (t.item_ix, t.offset_in_item)).collect::<Vec<_>>());
+    assert!(before.item_ix >= 45, "the set-up of the test: read up at row {}", before.item_ix);
+    assert!(tops.iter().all(|t| t.item_ix == before.item_ix), "the chat jumped while a row above changed and a row was added: from row {} to {:?}", before.item_ix, tops.iter().map(|t| t.item_ix).collect::<Vec<_>>());
+}
+
+/// FINAL CHECK 0.7.4 (F2; regression rules 2 and 34): a chip with long words reaches out of a narrow chat. `achip`
+/// is now `flex_none` (mod.rs:1129), so a chip no longer shrinks: with long words it is always its full 240 points
+/// and their padding, also where the chat is narrower than that (two chats side by side in a small window, a wide
+/// file tree). Before, a chip alone on its line shrank to the chat's width.
+/// Scenario: Tern's smallest window (800 by 500, app.rs:105), two chats side by side, an agent and a background
+/// command with long words in the left one.
+/// Asserts: each chip ends inside its chat (no further right than its Send button's side of the message box).
+#[gpui_kit::test]
+fn final_074_long_chips_stay_inside_a_chat_beside_another_in_the_smallest_window(cx: &mut TestAppContext) {
+    let words = "Amend the demo account and its own code, then run every test of the partner area";
+    let agent = json!({"kind":"tool","id":"ta","name":"Agent","summary":"amend","state":"run","input":{"description":words,"prompt":"x"},
+        "agent":{"taskId":"t-agent","description":words,"type":"general-purpose","status":"running","tokens":123456,"tools":0,"ms":0,"background":true}});
+    let (h, ws) = open_sized(cx, state(json!([{"kind":"user","text":"go"}, agent]), json!({})), 800., 500.);
+    frame(cx, h);
+    click(cx, h, "sp-2c");
+    frame(cx, h);
+    cx.update(|cx| ws.update(cx, |w, cx| { let s = w.sess_mut("s").unwrap();
+        s.convo.tasks = vec![crate::core::claude::BgTask { id: "t-sh".into(), description: "php artisan test --filter=ReviewDemoTest --stop-on-failure --without-tty --parallel --processes=4".into(), kind: "local_bash".into() }];
+        cx.notify(); }));
+    crate::ui::kit::PROBES.with(|p| p.borrow_mut().clear());
+    frame(cx, h); frame(cx, h);
+    let right = |b: gpui_kit::Bounds<gpui_kit::Pixels>| b.origin.x + b.size.width;
+    let (sh, ag, send) = (probe_at("task-t-sh"), probe_at("ag-ta"), probe_at("send-s"));
+    let panes = cx.read(|cx| crate::ui::chat::logic::pane_ids(ws.read(cx).project().unwrap()).len());
+    println!("OBS window 800, {panes} chats side by side: the command's chip {:?} · the agent's chip {:?} · this chat's Send ends at {:?}", sh.map(|b| (b.origin.x, right(b), b.size.height)), ag.map(|b| (b.origin.x, right(b), b.size.height)), send.map(right));
+    let (sh, ag, send) = (sh.expect("the command's chip"), ag.expect("the agent's chip"), send.expect("Send"));
+    assert_eq!(panes, 2, "the set-up of the test");
+    assert!(sh.size.height < px(34.) && ag.size.height < px(34.), "one line high: {:?} {:?}", sh.size, ag.size);
+    assert!(right(sh) <= right(send) + px(24.) && right(ag) <= right(send) + px(24.), "a chip reaches out of its chat: the command's ends at {:?}, the agent's at {:?}, the chat's message box at {:?}", right(sh), right(ag), right(send));
 }

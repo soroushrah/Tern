@@ -511,7 +511,10 @@ impl ListState {
                 anchor.provisional = false;
                 anchor.pending = None;
             }
-            if old_range.contains(&anchor.position.item_ix) {
+            // (Tern) a row replaced by one row in its place: the one being read stays where it is
+            if old_range.contains(&anchor.position.item_ix) && spliced_count == old_range.len() {
+                anchor.pending = None;
+            } else if old_range.contains(&anchor.position.item_ix) {
                 anchor.position = ListOffset {
                     item_ix: old_range.start,
                     offset_in_item: px(0.),

@@ -32,4 +32,9 @@ fi
 say ""
 "$TS" doctor || true
 say ""
-"$TS" pair
+# a GitHub codespace set up from Tern: Tern connects by itself (no pairing code needed; none left in its log)
+if [ "${CODESPACES:-}" = true ] && [ -n "${TERN_SERVER_DIR:-}" ]; then
+  say "Tern connects to this codespace by itself: nothing to pair. (Another way in: run  tern-server pair  here.)"
+else
+  "$TS" pair
+fi
