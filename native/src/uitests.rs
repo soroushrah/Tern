@@ -6911,3 +6911,77 @@ fn the_chips_above_the_message_box_stay_one_line(cx: &mut TestAppContext) {
     assert!(sh.size.width <= px(264.), "and no wider than a chip (240 and its padding): {:?}", sh.size);
     assert!(!dup, "the agent is listed once (as an agent), not again as a task");
 }
+
+// ---------------------------------------------------------------- added by the 0.7.4 final check (tests only)
+// Findings: plans/review-0.7.4.md, "Final check". Run one: cargo test final_074_<name> -- --nocapture
+
+/// FINAL CHECK 0.7.4 (F1; regression rule 33): the chat still jumps to a changing row above when a row is added in
+/// the same drawing. `mod.rs:682-688` replaces changed rows one by one only when the number of rows is the same; when
+/// it differs, everything from the first changed row to the last is replaced in one piece (the equal end is cut off,
+/// but a new row at the end is not equal), and `vlist.rs:517-522` sends a reader inside that piece to its first row.
+/// A subagent's card changes many times a second, so nearly every row the main conversation adds meanwhile (a tool
+/// call, an answer, the activity line coming or going, the subagent ending and its result arriving) lands in one
+/// drawing with a change of the card.
+/// Scenario: as `reading_up_stays_put_while_a_row_above_changes` (reading at row 50, the "subagent" is row 21), but
+/// each step also adds a new answer at the end.
+/// Asserts: the chat stays at row 50.
+#[gpui_kit::test]
+fn final_074_reading_up_stays_put_when_a_row_is_added_while_a_row_above_changes(cx: &mut TestAppContext) {
+    let para = "A paragraph long enough to wrap over a few lines in the chat, so that every answer is tall. ".repeat(4);
+    let mut msgs = vec![];
+    for i in 0..40 { msgs.push(json!({"kind":"user","text": format!("Question number {i}")})); msgs.push(json!({"kind":"text","text": format!("Answer {i} begins.\n\n{para}\n\nAnswer {i} ends.")})); }
+    let (h, ws) = open(cx, state(json!(msgs), json!({})));
+    frame(cx, h); frame(cx, h);
+    let top = |cx: &mut TestAppContext| cx.read(|cx| ws.read(cx).panes_ui["s"].scroller.read(cx).logical_scroll_top());
+    cx.update(|cx| { let sc = ws.read(cx).panes_ui["s"].scroller.clone(); sc.update(cx, |s, cx| s.scroll_to_item(50, cx)); });
+    frame(cx, h); frame(cx, h);
+    let before = top(cx);
+    let mut tops = vec![];
+    for n in 0..4 {
+        cx.update(|cx| ws.update(cx, |w, cx| {
+            let s = w.sess_mut("s").unwrap();
+            if let crate::core::claude::Msg::Text { text, .. } = &mut s.convo.msgs[21] { text.push_str(&format!("\n\nstep {n} of the agent's work")); }
+            // and the conversation goes on: one more answer at the end
+            let mut new = s.convo.msgs[s.convo.msgs.len() - 1].clone();
+            if let crate::core::claude::Msg::Text { text, .. } = &mut new { *text = format!("A new answer {n} at the end."); }
+            s.convo.msgs.push(new);
+            cx.notify();
+        }));
+        frame(cx, h); frame(cx, h);
+        tops.push(top(cx));
+    }
+    println!("OBS reading at row {} (+{:?}) · after each step (the row above changed and a row was added): {:?}", before.item_ix, before.offset_in_item, tops.iter().map(|t| (t.item_ix, t.offset_in_item)).collect::<Vec<_>>());
+    assert!(before.item_ix >= 45, "the set-up of the test: read up at row {}", before.item_ix);
+    assert!(tops.iter().all(|t| t.item_ix == before.item_ix), "the chat jumped while a row above changed and a row was added: from row {} to {:?}", before.item_ix, tops.iter().map(|t| t.item_ix).collect::<Vec<_>>());
+}
+
+/// FINAL CHECK 0.7.4 (F2; regression rules 2 and 34): a chip with long words reaches out of a narrow chat. `achip`
+/// is now `flex_none` (mod.rs:1129), so a chip no longer shrinks: with long words it is always its full 240 points
+/// and their padding, also where the chat is narrower than that (two chats side by side in a small window, a wide
+/// file tree). Before, a chip alone on its line shrank to the chat's width.
+/// Scenario: Tern's smallest window (800 by 500, app.rs:105), two chats side by side, an agent and a background
+/// command with long words in the left one.
+/// Asserts: each chip ends inside its chat (no further right than its Send button's side of the message box).
+#[gpui_kit::test]
+fn final_074_long_chips_stay_inside_a_chat_beside_another_in_the_smallest_window(cx: &mut TestAppContext) {
+    let words = "Amend the demo account and its own code, then run every test of the partner area";
+    let agent = json!({"kind":"tool","id":"ta","name":"Agent","summary":"amend","state":"run","input":{"description":words,"prompt":"x"},
+        "agent":{"taskId":"t-agent","description":words,"type":"general-purpose","status":"running","tokens":123456,"tools":0,"ms":0,"background":true}});
+    let (h, ws) = open_sized(cx, state(json!([{"kind":"user","text":"go"}, agent]), json!({})), 800., 500.);
+    frame(cx, h);
+    click(cx, h, "sp-2c");
+    frame(cx, h);
+    cx.update(|cx| ws.update(cx, |w, cx| { let s = w.sess_mut("s").unwrap();
+        s.convo.tasks = vec![crate::core::claude::BgTask { id: "t-sh".into(), description: "php artisan test --filter=ReviewDemoTest --stop-on-failure --without-tty --parallel --processes=4".into(), kind: "local_bash".into() }];
+        cx.notify(); }));
+    crate::ui::kit::PROBES.with(|p| p.borrow_mut().clear());
+    frame(cx, h); frame(cx, h);
+    let right = |b: gpui_kit::Bounds<gpui_kit::Pixels>| b.origin.x + b.size.width;
+    let (sh, ag, send) = (probe_at("task-t-sh"), probe_at("ag-ta"), probe_at("send-s"));
+    let panes = cx.read(|cx| crate::ui::chat::logic::pane_ids(ws.read(cx).project().unwrap()).len());
+    println!("OBS window 800, {panes} chats side by side: the command's chip {:?} · the agent's chip {:?} · this chat's Send ends at {:?}", sh.map(|b| (b.origin.x, right(b), b.size.height)), ag.map(|b| (b.origin.x, right(b), b.size.height)), send.map(right));
+    let (sh, ag, send) = (sh.expect("the command's chip"), ag.expect("the agent's chip"), send.expect("Send"));
+    assert_eq!(panes, 2, "the set-up of the test");
+    assert!(sh.size.height < px(34.) && ag.size.height < px(34.), "one line high: {:?} {:?}", sh.size, ag.size);
+    assert!(right(sh) <= right(send) + px(24.) && right(ag) <= right(send) + px(24.), "a chip reaches out of its chat: the command's ends at {:?}, the agent's at {:?}, the chat's message box at {:?}", right(sh), right(ag), right(send));
+}

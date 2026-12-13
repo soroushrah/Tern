@@ -679,12 +679,17 @@ impl Workspace {
                 if st.item_count() != old.len() { st.reset(fps.len(), cx); return }
                 // only the rows that changed are replaced: replacing a run of rows that holds the one being read
                 // sends the list there (a subagent's card working above made the chat jump to it at every change)
-                if fps.len() == old.len() {
-                    for i in (0..old.len()).filter(|&i| old[i] != fps[i]) { st.splice(i..i + 1, 1, cx); }
-                } else {
-                    let k = old.iter().zip(fps.iter()).position(|(a, b)| a != b).unwrap_or(old.len().min(fps.len()));
-                    let tail = old[k..].iter().rev().zip(fps[k..].iter().rev()).take_while(|(a, b)| a == b).count();
+                let k = old.iter().zip(fps.iter()).position(|(a, b)| a != b).unwrap_or(old.len().min(fps.len()));
+                let tail = old[k..].iter().rev().zip(fps[k..].iter().rev()).take_while(|(a, b)| a == b).count();
+                let n = old.len().min(fps.len());
+                if fps.len() != old.len() && k + tail >= n {
+                    // one run put in or taken out (rows added at the end, a row in the middle): that run only
                     st.splice(k..old.len() - tail, fps.len() - tail - k, cx);
+                } else {
+                    // rows changed in place (a subagent's card working above), with rows added or gone at the end in the
+                    // same drawing: the changed ones one by one, then the end
+                    for i in (0..n).filter(|&i| old[i] != fps[i]) { st.splice(i..i + 1, 1, cx); }
+                    if fps.len() != old.len() { st.splice(n..old.len(), fps.len() - n, cx); }
                 }
                 if all && !fps.is_empty() { st.remeasure(cx); }
             });
@@ -1126,7 +1131,7 @@ fn chip_text(s: &str) -> gpui_kit::Div {
     div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(words)
 }
 fn achip(t: &Theme, id: SharedString) -> gpui_kit::Stateful<gpui_kit::Div> {
-    div().id(id.clone()).flex_none().relative().child(probe(id.to_string())).flex().items_center().gap(px(6.)).bg(t.chip).border_1().border_color(t.bd).rounded(px(999.)).px(px(10.)).py(px(3.)).text_color(t.tx).text_size(px(12.5)).max_w(px(240.)).overflow_hidden().whitespace_nowrap().hover(|s| s.border_color(t.clay))
+    div().id(id.clone()).relative().child(probe(id.to_string())).flex().items_center().gap(px(6.)).bg(t.chip).border_1().border_color(t.bd).rounded(px(999.)).px(px(10.)).py(px(3.)).text_color(t.tx).text_size(px(12.5)).max_w(px(240.)).overflow_hidden().whitespace_nowrap().hover(|s| s.border_color(t.clay))
 }
 /// What Claude is doing right now, exactly (the running command, the file being written, thinking).
 fn activity_line(t: &Theme, s: &Session) -> AnyElement {
