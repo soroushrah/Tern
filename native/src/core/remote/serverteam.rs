@@ -166,6 +166,8 @@ fn end_task(inner: &Arc<Inner>, root: &str, sid: &str, t: &TeamTask, status: &st
     let mine = edit(inner, root, |st| match st.tasks.iter_mut().find(|x| x.id == t.id && (x.status == "working" || x.status == "sent")) { Some(x) => { x.status = status.into(); x.done_at = Some(team::now()); x.report = Some(report.clone()); true } None => false });
     if !mine { return }
     tell_run(inner, root, t, &report, true);
+    // a run's task: the run says how it went (one Inbox item for one piece of work)
+    if t.run.is_some() { if next { deliver_soon(inner, root, sid); } return }
     let me = title_of(inner, sid);
     if !t.from.is_empty() && t.from != sid { if let Err(e) = host::send_text(inner, &t.from, &format!("{}{me} · {} (task {}, {status})\n\n{report}", team::REPORT_MARK, t.title, t.id)) { notice(inner, root, "A report could not be delivered", &format!("{me} · {}: {e}", t.title), &t.from); } }
     edit(inner, root, |st| st.inbox.insert(0, InboxItem { id: format!("i{}", crate::core::store::uid()), kind: "task".into(), title: format!("{me} · {}", t.title), summary: report.chars().take(4000).collect(), sid: Some(sid.into()), task: Some(t.id.clone()), state: "new".into(), created: team::now(), failed: true, asked: t.brief.clone(), ..Default::default() }));
@@ -271,6 +273,8 @@ pub fn turn_end(inner: &Arc<Inner>, sid: &str, failed: bool, stopped: bool) {
     edit(inner, &root, |st| if let Some(x) = st.tasks.iter_mut().find(|x| x.id == t.id) { x.status = if failed { "failed".into() } else { "done".into() }; x.done_at = Some(team::now()); x.report = Some(report.clone()); for f in &files { if !x.files.contains(f) { x.files.push(f.clone()); } } });
     let msg = team::report_message(&me, &t.id, &t.title, !failed, &report);
     tell_run(inner, &root, &t, &report, failed);
+    // a run's task: the run puts its work in the Inbox and runs the checks once, when it ends
+    if t.run.is_some() { deliver(inner, &root, sid); return }
     // a follow-up (fix round, send back) carries on its first item
     let first = t.parent.as_ref().and_then(|pt| st.inbox.iter().find(|i| i.task.as_deref() == Some(pt.as_str())).cloned());
     let mut all_files = files.clone();

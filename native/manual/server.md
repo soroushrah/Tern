@@ -91,7 +91,8 @@ is the Tern app started as `Tern --server`.
 - Webhooks of automations come in on TCP port 47491 (`tern-server hooks <n>` changes it): an automation's webhook URL
   is `http://<the server's address>:47491/hook/<its token>`. Open that port, or for a server behind NAT use a tunnel
   (Cloudflare Tunnel, or a reverse proxy you run). A webhook with a secret checks GitHub's X-Hub-Signature-256; a
-  delivery GitHub sends again is run once.
+  delivery GitHub sends again is run once. Only a POST runs one; the URL is plain http: on a server open to the
+  internet give every webhook a secret and put TLS in front.
 
 - It listens on UDP port 47490 (`tern-server port <n>` changes it; restart after). The pairing string carries its
   address, so the laptop goes straight there; open that UDP port in the server's firewall for a direct connection.

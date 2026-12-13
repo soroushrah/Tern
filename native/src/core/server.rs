@@ -345,6 +345,8 @@ fn doctor() -> Result<(), String> {
     Ok(())
 }
 fn set_port(p: &str) -> Result<(), String> { let n: u16 = p.parse().map_err(|_| "tern-server port <1024–65535>".to_string())?; if n < 1024 { return Err("Use a port of 1024 or more".into()) } let mut c = load_cfg(); c.port = n; save_cfg(&c)?; println!("Port {n} (UDP). Restart Tern Server to use it: tern-server service restart"); Ok(()) }
+/// The TCP port webhooks of automations come in on.
+pub fn hook_port() -> u16 { load_cfg().hook_port.unwrap_or(47491) }
 fn set_hooks(p: &str) -> Result<(), String> { let n: u16 = p.parse().map_err(|_| "tern-server hooks <1024–65535> (the TCP port webhooks of automations come in on)".to_string())?; if n < 1024 { return Err("Use a port of 1024 or more".into()) } let mut c = load_cfg(); c.hook_port = Some(n); save_cfg(&c)?; println!("Webhooks come in on TCP port {n} from the next start (tern-server service restart)"); Ok(()) }
 fn set_address(v: &str) -> Result<(), String> { let mut c = load_cfg(); c.address = if v.is_empty() || v == "auto" { None } else { Some(v.to_string()) }; save_cfg(&c)?; println!("{}", match &c.address { Some(a) => format!("Pairing strings now say {a} (the address devices reach this server at)."), None => "Pairing strings say this machine's own address again.".into() }); Ok(()) }
 fn set_relays(v: &str) -> Result<(), String> { let mut c = load_cfg(); c.relays = match v { "on" => true, "off" => false, _ => return Err("tern-server relays on|off".into()) }; save_cfg(&c)?; println!("n0 relays {v}. Restart Tern Server to use it: tern-server service restart"); Ok(()) }

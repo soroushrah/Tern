@@ -737,6 +737,8 @@ pub fn send_my_key(ids: Vec<String>) {
     std::thread::spawn(move || { for id in ids {
         // only to a Tern Server (another person's Mac never gets it), one that uses keys (0.6.5 and newer)
         let Ok(l) = remote::link(&id) else { continue };
+        // this Mac's time zone: automations Claude makes there for this person keep their hours (0.6.6)
+        if l.has("server_auto") { let _ = remote::call(&remote::join(&id, "/"), "my_zone", serde_json::json!({ "tz": crate::core::remote::serverauto::here_zone() })); }
         if !l.has("server_team") || !crate::core::store::load_quiet().is_some_and(|s| s.settings.remote_macs.iter().any(|m| m.id == id && m.server)) { continue }
         let root = remote::join(&id, "/"); let _ = remote::call(&root, "my_key", serde_json::json!({ "key": key }));
     } });
