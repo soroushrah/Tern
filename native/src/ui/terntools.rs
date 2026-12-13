@@ -86,23 +86,15 @@ impl Workspace {
                     }
                 }).detach();
             }
-            // GitHub codespaces with the user's gh: list, connect (starts it and its Tern Server), stop, create
+            // GitHub codespaces through GitHub's API (signed in with GitHub in Tern): list, connect (starts it), stop, create
             "codespaces" | "codespace" | "codespace_stop" | "codespace_create" if !crate::core::codespaces::enabled() => reply(Err("Codespaces are not available in this version of Tern yet".into())),
-            "codespaces" => { cx.spawn(async move |_w, cx| { let r = cx.background_executor().spawn(async move { crate::core::codespaces::list() }).await;
-                reply(r.map(|v| if v.is_empty() { "No codespaces".into() } else { v.iter().map(|c| format!("- {} · {} · {} · {} · stops after {} min idle", c.name, c.repo, c.branch, c.state, c.idle_min)).collect::<Vec<_>>().join("\n") })); }).detach(); }
-            "codespace_stop" => { let n = a["codespace"].as_str().unwrap_or("").to_string(); cx.spawn(async move |_w, cx| { let r = cx.background_executor().spawn(async move { crate::core::codespaces::stop(&n) }).await; reply(r.map(|_| "Stopped (its hours are no longer billed; its storage stays)".to_string())); }).detach(); }
-            "codespace" | "codespace_create" => {
-                let (name, repo, branch, machine) = (a["codespace"].as_str().unwrap_or("").to_string(), a["repo"].as_str().unwrap_or("").to_string(), a["branch"].as_str().unwrap_or("").to_string(), a["size"].as_str().unwrap_or("").to_string());
-                let create = a["op"] == "codespace_create";
-                cx.spawn(async move |w, cx| {
-                    let r = cx.background_executor().spawn(async move {
-                        let name = if create { crate::core::codespaces::create(&repo, &branch, &machine)? } else { name };
-                        let idle = crate::core::codespaces::list().ok().and_then(|v| v.into_iter().find(|c| c.name == name)).map(|c| c.idle_min).unwrap_or(30);
-                        crate::core::codespaces::ensure_server(&name, |_| {}).map(|p| (p, name, idle))
-                    }).await;
-                    match r { Ok((p, name, idle)) => { let _ = w.update(cx, |w, cx| { w.cs_remember(&p, &name, idle); w.tool_remote(n, &serde_json::json!({ "op": "connect", "pairing": p }), cx) }); } Err(e) => reply(Err(e)) }
-                }).detach();
-            }
+            "codespaces" | "codespace" | "codespace_stop" | "codespace_create" if crate::core::github::token().is_none() => reply(Err("Not signed in with GitHub: ask the user to open Connect to a Mac or server… → Work in a GitHub codespace… → Sign in with GitHub".into())),
+            "codespaces" => { cx.spawn(async move |_w, cx| { let r = cx.background_executor().spawn(async move { crate::core::github::list() }).await;
+                reply(r.map(|v| if v.is_empty() { "No codespaces".into() } else { v.iter().map(|c| format!("- {} · {} · {} · {} · GitHub stops it {}{}", c.name, c.repo, c.branch, c.state, crate::core::codespaces::stop_words(c.idle_min), if c.config == crate::core::github::DEVCONTAINER { "" } else { " · made without Tern's setup (Tern cannot connect to it)" })).collect::<Vec<_>>().join("\n") })); }).detach(); }
+            "codespace_stop" => { let n = a["codespace"].as_str().unwrap_or("").to_string(); cx.spawn(async move |_w, cx| { let r = cx.background_executor().spawn(async move { crate::core::github::stop(&n) }).await; reply(r.map(|_| "Stopped (its hours are no longer billed; its storage stays)".to_string())); }).detach(); }
+            // starting one of the person's codespaces: done; making one (billed) or committing Tern's file: asked first
+            "codespace" => self.cs_tool_run(n, a.clone(), cx),
+            "codespace_create" => self.cs_claude_asks(n, a.clone(), cx),
             // Claude's browser on a server: on or off (owners; it installs Chromium there first)
             "browser" => {
                 let Some(id) = a["machine"].as_str().and_then(|m| find(self, m)) else { return reply(Err("No such machine (op list shows them)".into())) };

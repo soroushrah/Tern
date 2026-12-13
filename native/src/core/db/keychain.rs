@@ -6,7 +6,7 @@ const SERVICE: &str = "Tern database";
 
 /// UI tests (TERN_NO_ENGINE): passwords kept in memory, never in the Mac's Keychain.
 static MEM: std::sync::Mutex<Option<std::collections::HashMap<String, String>>> = std::sync::Mutex::new(None);
-fn mem() -> bool { std::env::var("TERN_NO_ENGINE").is_ok() }
+fn mem() -> bool { cfg!(test) || std::env::var("TERN_NO_ENGINE").is_ok() }
 
 pub fn set(id: &str, password: &str) -> Result<(), String> {
     if password.is_empty() { remove(id); return Ok(()) }

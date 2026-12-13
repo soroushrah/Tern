@@ -116,6 +116,62 @@ Order of checks for each incoming connection:
   Without it, a server you own uses its own Claude login, and a shared one uses the company key if its owner set one
   (topic server).
 
+## GitHub codespaces (0.7.3)
+
+Work on a GitHub repository with nothing of it on this device: Tern Server runs inside a GitHub codespace (a Linux
+machine in GitHub's cloud, with sudo, Docker, git and Node), and files, terminals, Claude, the web panel and the
+databases panel work there. Nothing to install on the device (no `gh`): the same on a Mac and, later, a tablet.
+
+- Reach it: the globe → Connect to a Mac or server… → **Work in a GitHub codespace…**.
+- **Sign in with GitHub** (once per device, as GitHub's own CLI does it): Tern copies a short code and opens GitHub's
+  page in the browser (where you are signed in to GitHub already); type the code there and press Authorize. A card in
+  Tern shows the code with **Copy**, **Open GitHub's page again** and **Cancel**, and closes by itself when GitHub says
+  yes. Tern asks GitHub for `codespace` and `repo` access (`repo` reaches every repository your account can, with no
+  end date, as GitHub's CLI); the token stays in this device's keychain and goes only to GitHub. **Sign out** (next to
+  the account's name) forgets it on this device; to take Tern's access away everywhere, use
+  github.com/settings/applications. If GitHub stops accepting it (taken away there), Tern forgets it and shows Sign in
+  with GitHub again.
+- The list shows your codespaces (running ones with a green dot, Stop and Connect). One made without Tern's setup says
+  "made without Tern's setup" and has no Connect (Tern cannot reach a codespace with no Tern Server in it).
+- **New codespace**: type owner/repository (and a branch, or its default), **Next…**, pick a size, then **Create and
+  connect** (GitHub bills its hours and storage; the dialog says so before). One at a time per repository.
+- The first time for a repository (or a branch without it) Tern asks **Set <repo> up for Tern?**: it adds one file,
+  `.devcontainer/tern/devcontainer.json` (a commit on that branch, or the default branch; marked `[skip ci]`). It keeps
+  the repository's own dev container settings (image, Dockerfile, compose files, features, commands; their paths still
+  point at the same files) or uses GitHub's own default image, and adds a start command: Claude Code from Anthropic's
+  installer (claude.ai/install.sh) when it is missing, and Tern Server (installed or updated; if the download fails,
+  the one installed before starts). Every codespace made from it then starts Tern Server by itself. Codespaces made
+  before stay as they are. A protected branch refuses the commit: Tern says so; type another branch.
+- No pairing code: Tern makes a seed for the repository on this device (kept in its keychain) and gives it, with this
+  device's ID, to GitHub as two encrypted Codespaces secrets (only your own codespaces of that repository get them).
+  Each codespace's Tern Server makes its own ID from the seed and its name, so two codespaces of one repository are two
+  machines. The device is the server's owner. A new codespace takes a minute or two the first time; a stopped one
+  starts in about a minute. Connecting keeps trying until its Tern Server answers; if it does not in two minutes, the
+  codespace's creation log on github.com/codespaces (… → View creation log) says why.
+- **Another device** (a second Mac, later a tablet) on the same GitHub account: the seed is on the first device, so
+  Tern asks "<repo>'s codespaces were set up from another device" with **Use this device** (its codespaces get a new
+  seed; a running one picks it up when it starts again, and the other device is asked the same next time) or Cancel.
+- A company's repositories: if its organization has not allowed Tern, Tern says so and where an owner approves it
+  (github.com/settings/connections/applications/…); an organization with single sign-on needs Tern authorized there.
+- Later: the codespace stays in the globe's menu ("codespace · stops 4 h after it starts"); tapping it connects at
+  once if it runs, else starts it again through GitHub and connects.
+- When GitHub stops it: GitHub stops a codespace when it sees no use for its idle time, and it only sees use through
+  its own connections (VS Code, the codespace's web page, `gh codespace ssh`), not work through Tern (tested: a Tern
+  terminal printing every minute did not keep it running). So with only Tern connected a codespace stops its idle
+  time after it starts: Tern asks for 4 hours, GitHub's longest (an organization may allow less); the list says
+  "GitHub stops it 4 hours after it starts". Tern does not fake activity to keep it running. Stopping keeps
+  everything in it; tapping it in the globe's menu (or Connect) starts it again in about a minute. GitHub also stops
+  any codespace after 12 hours. A rebuild keeps only `/workspaces` (Tern keeps its server state in
+  `/workspaces/.tern-server`). What runs in a stopped codespace stops with it (Claude sessions too): long work,
+  automations and nightly jobs belong on a Tern Server.
+- Deleting a codespace (its storage is billed until then) is done on github.com/codespaces for now.
+- Claude Code in the codespace: installed by the setup; sign it in once with `claude` in Tern's terminal there, or set
+  **Your Claude API key for servers** (below) and sessions use it with no sign-in.
+- Claude can do the same with `tern_remote`: op codespaces (list), op codespace with `codespace` (start and connect),
+  op codespace_create with `repo` (and `branch`, `size`): Tern first shows "Claude wants to make a codespace for
+  <repo>" with **Allow** and **Deny** (it is billed, and the setup commit may come with it); op codespace_stop.
+  Without a GitHub sign-in it tells the user where to sign in.
+
 ## Sessions belong to the other machine (0.6.3)
 
 - A Claude session in a project on another Mac or a Tern Server belongs to that machine, not to the device that

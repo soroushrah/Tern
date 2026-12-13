@@ -428,6 +428,8 @@ fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T, String> + Send + 's
     async move { tokio::task::spawn_blocking(f).await.map_err(|e| e.to_string())? }
 }
 
+#[cfg(test)] pub static TEST_PTY_IN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(test)] pub static TEST_PTY_DELAY_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 async fn handle(inner: &Arc<Inner>, guest: &str, no: u64, tx: &mpsc::UnboundedSender<Msg>, op: Op) -> Result<serde_json::Value, String> {
     use crate::core::fsx;
     use serde_json::json;
@@ -691,6 +693,8 @@ async fn handle(inner: &Arc<Inner>, guest: &str, no: u64, tx: &mpsc::UnboundedSe
             json!("started")
         }
         Op::PtyIn { tid, data } => {
+            // tests: a far-away server (each answer late), and how many messages the keys took
+            #[cfg(test)] { TEST_PTY_IN.fetch_add(1, std::sync::atomic::Ordering::Relaxed); let ms = TEST_PTY_DELAY_MS.load(std::sync::atomic::Ordering::Relaxed); if ms > 0 { tokio::time::sleep(std::time::Duration::from_millis(ms)).await; } }
             use base64::Engine;
             let b = base64::engine::general_purpose::STANDARD.decode(data).map_err(|e| e.to_string())?;
             let key = skey(inner, guest, &tid);

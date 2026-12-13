@@ -27,7 +27,9 @@ fn login_path() -> String {
     let base = if p.is_empty() { std::env::var("PATH").unwrap_or_default() } else { p };
     format!("{}/.local/bin:{base}", home())
 }
-fn systemd_user() -> bool { !cfg!(target_os = "macos") && ok("systemctl", &["--user", "show-environment"]) }
+/// systemd runs this machine (systemd's own test, sd_booted: /run/systemd/system exists) and has a user manager.
+/// A container (a codespace) may have systemctl and answer it while systemd itself is not running.
+fn systemd_user() -> bool { !cfg!(target_os = "macos") && std::path::Path::new("/run/systemd/system").is_dir() && ok("systemctl", &["--user", "show-environment"]) }
 fn unit_path() -> PathBuf { PathBuf::from(home()).join(".config/systemd/user").join(format!("{UNIT}.service")) }
 fn plist_path() -> PathBuf { PathBuf::from(home()).join("Library/LaunchAgents").join(format!("{LABEL}.plist")) }
 /// How the server is started now, in words.
@@ -36,11 +38,13 @@ pub fn service_state() -> String {
         if !plist_path().exists() { return "not installed (tern-server service install)".into() }
         return if ok("launchctl", &["print", &format!("gui/{}/{LABEL}", out("id", &["-u"]))]) { "installed (launchd), loaded".into() } else { "installed (launchd), not loaded".into() }
     }
-    if unit_path().exists() {
+    // (a unit file left by an install where systemd only seemed to run, as in a codespace: not what starts it)
+    if unit_path().exists() && systemd_user() {
         let active = out("systemctl", &["--user", "is-active", UNIT]);
         let linger = out("loginctl", &["show-user", &user(), "-p", "Linger", "--value"]);
         return format!("systemd user service: {active}{}", if linger == "yes" { ", runs with nobody logged in" } else { " — stops when you log out: sudo loginctl enable-linger $USER" });
     }
+    if std::env::var("CODESPACES").is_ok_and(|c| c == "true") { return if crate::core::server::running_pid().is_some() { "running; the codespace starts it each time it starts (Tern's dev container setup)".into() } else { "not running: it starts when the codespace starts (Tern's setup), or now with  tern-server service install".into() } }
     if crate::core::server::running_pid().is_some() { "running in the background (no service: it does not start again after a reboot unless cron starts it)".into() } else { "not installed (tern-server service install)".into() }
 }
 
@@ -86,7 +90,10 @@ fn install() -> Result<(), String> {
         let p = unit_path();
         std::fs::create_dir_all(p.parent().unwrap()).map_err(|e| e.to_string())?;
         std::fs::write(&p, unit).map_err(|e| e.to_string())?;
-        if !ok("systemctl", &["--user", "daemon-reload"]) || !ok("systemctl", &["--user", "enable", "--now", UNIT]) { return Err("systemctl could not start the service (journalctl --user -u tern-server tells why)".into()) }
+        let started = ok("systemctl", &["--user", "daemon-reload"]) && ok("systemctl", &["--user", "enable", "--now", UNIT]);
+        // it says it started, but is it running? (else: started in the background, as without systemd)
+        if started && !ok("systemctl", &["--user", "is-active", "--quiet", UNIT]) { start_background(&exe_s, &log)?; println!("Started in the background (systemd did not start it)."); return Ok(()) }
+        if !started { return Err("systemctl could not start the service (journalctl --user -u tern-server tells why)".into()) }
         // with nobody logged in, a user's services stop unless lingering is on
         let lingers = out("loginctl", &["show-user", &user(), "-p", "Linger", "--value"]) == "yes" || ok("loginctl", &["enable-linger", &user()]);
         println!("Installed: a systemd user service ({UNIT}); it restarts by itself.");
@@ -113,7 +120,7 @@ fn start_background(exe: &str, log: &str) -> Result<(), String> {
 }
 fn uninstall() -> Result<(), String> {
     if cfg!(target_os = "macos") { let _ = ok("launchctl", &["bootout", &format!("gui/{}/{LABEL}", out("id", &["-u"]))]); let _ = std::fs::remove_file(plist_path()); println!("Removed: Tern Server no longer starts by itself."); return Ok(()) }
-    if unit_path().exists() { let _ = ok("systemctl", &["--user", "disable", "--now", UNIT]); let _ = std::fs::remove_file(unit_path()); let _ = ok("systemctl", &["--user", "daemon-reload"]); }
+    if unit_path().exists() { if systemd_user() { let _ = ok("systemctl", &["--user", "disable", "--now", UNIT]); } let _ = std::fs::remove_file(unit_path()); let _ = ok("systemctl", &["--user", "daemon-reload"]); }
     if let Some(pid) = crate::core::server::running_pid() { crate::core::server::stop(pid); }
     let _ = std::fs::remove_file(crate::core::server::dir().join("server.pid"));
     let now = out("sh", &["-c", "crontab -l 2>/dev/null"]);
@@ -127,13 +134,14 @@ pub fn restart_self() -> ! {
     crate::core::server::log("restarting into the new version");
     if let Some(f) = crate::core::server::BEFORE_RESTART.lock().unwrap().as_ref() { f(); }
     let _ = std::fs::remove_file(crate::core::server::dir().join("server.pid"));
-    let managed = cfg!(target_os = "macos") || unit_path().exists();
+    // (a unit file where systemd does not run, as in a codespace, starts nothing: the server starts itself again)
+    let managed = cfg!(target_os = "macos") || (unit_path().exists() && systemd_user());
     if !managed { if let Ok(exe) = exe() { let log = crate::core::server::dir().join("service.out"); let _ = Command::new("sh").args(["-c", &format!("sleep 1; exec setsid \"$0\" run >> \"$1\" 2>&1 < /dev/null &"), &exe.to_string_lossy(), &log.to_string_lossy()]).spawn(); } }
     std::process::exit(0)
 }
 fn restart() -> Result<(), String> {
     if cfg!(target_os = "macos") { return if ok("launchctl", &["kickstart", "-k", &format!("gui/{}/{LABEL}", out("id", &["-u"]))]) { Ok(()) } else { Err("Not installed as a service (tern-server service install)".into()) } }
-    if unit_path().exists() { return if ok("systemctl", &["--user", "restart", UNIT]) { Ok(()) } else { Err("systemctl could not restart it".into()) } }
+    if unit_path().exists() && systemd_user() { return if ok("systemctl", &["--user", "restart", UNIT]) { Ok(()) } else { Err("systemctl could not restart it".into()) } }
     if let Some(pid) = crate::core::server::running_pid() { crate::core::server::stop(pid); for _ in 0..40 { if !crate::core::server::alive(pid) { break } std::thread::sleep(std::time::Duration::from_millis(150)); } }
     let _ = std::fs::remove_file(crate::core::server::dir().join("server.pid"));
     let exe = exe()?; start_background(&exe.to_string_lossy(), &crate::core::server::dir().join("service.out").to_string_lossy())

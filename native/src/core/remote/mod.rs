@@ -124,7 +124,7 @@ pub struct Service { pub ep: iroh::Endpoint, host: Mutex<Option<Host>>, links: M
 
 /// Settings → Remote access: n0's servers (lookup and relay) are used for Macs outside this network. Off: Tern never
 /// contacts them, and only Macs on the same network can be reached (read when the network side starts).
-pub fn servers_on() -> bool { if cfg!(test) { return false } super::store::load_quiet().map(|s| s.settings.remote_servers).unwrap_or(true) } // tests: this Mac only, never n0's servers
+pub fn servers_on() -> bool { if cfg!(test) { return std::env::var("TERN_LIVE_RELAYS").is_ok_and(|v| v == "1") } super::store::load_quiet().map(|s| s.settings.remote_servers).unwrap_or(true) } // tests: this Mac only, never n0's servers
 static SVC: Mutex<Option<Arc<Service>>> = Mutex::new(None);
 /// Tern Servers' addresses (from their pairing strings, kept with the known machines): reached there directly.
 static ADDRS: Mutex<Option<HashMap<String, std::net::SocketAddr>>> = Mutex::new(None);
@@ -607,12 +607,22 @@ pub fn pty_open(tid: &str, cwd: &str, cmd: Option<String>, rows: u16, cols: u16,
     let tid2 = tid.to_string();
     rt().spawn(async move {
         let end = |msg: String| { emit(RemoteUi::Pty { tid: tid2.clone(), data: Some(format!("\r\n{msg}\r\n").into_bytes()), code: None }); emit(RemoteUi::Pty { tid: tid2.clone(), data: None, code: Some(-1) }); };
-        while let Some(c) = crx.recv().await {
+        // a command taken out of the queue while gathering keys, done next
+        let mut next: Option<PtyCmd> = None;
+        loop {
+            let c = match next.take() { Some(c) => c, None => match crx.recv().await { Some(c) => c, None => break } };
             if !matches!(c, PtyCmd::Kill) { if let Err(e) = l.online(std::time::Duration::from_secs(60)).await { if matches!(c, PtyCmd::Open { .. }) { end(e); return } continue } }
             use base64::Engine;
             match c {
                 PtyCmd::Open { cwd, cmd, rows, cols, task_env } => if let Err(e) = l.open_pty(&key, cwd, cmd, rows, cols, task_env).await { end(e); return },
-                PtyCmd::In(b) => { let _ = l.call(Op::PtyIn { tid: key.clone(), data: base64::engine::general_purpose::STANDARD.encode(b) }).await; }
+                // everything typed while the last keys were on their way goes in one message: one round trip for a
+                // burst (fast typing, a held key, a paste), never one per key (each waited for its answer: through a
+                // relay 3 to 10 keys a second, and the terminal seemed to lag and freeze). One message at a time,
+                // so the keys stay in order with every server, older ones too.
+                PtyCmd::In(mut b) => {
+                    while b.len() < 64 * 1024 { match crx.try_recv() { Ok(PtyCmd::In(more)) => b.extend(more), Ok(other) => { next = Some(other); break } Err(_) => break } }
+                    let _ = l.call(Op::PtyIn { tid: key.clone(), data: base64::engine::general_purpose::STANDARD.encode(b) }).await;
+                }
                 PtyCmd::Resize(r, c) => { let _ = l.call(Op::PtyResize { tid: key.clone(), rows: r, cols: c }).await; }
                 PtyCmd::Kill => { l.stop(&key).await; return }
             }
@@ -644,8 +654,17 @@ pub fn proc_open(tid: &str, cwd: &str, bin: &str, args: &[String]) -> Result<(Pr
     if let Err(e) = started { PROCS.lock().unwrap().as_mut().map(|m| m.remove(&tid2)); return Err(e) }
     rt().spawn(async move {
         use base64::Engine;
+        let mut ended = false;
         while let Some(c) = crx.recv().await {
-            match c { Some(b) => { let _ = l.call(Op::PtyIn { tid: key.clone(), data: base64::engine::general_purpose::STANDARD.encode(b) }).await; } None => { l.stop(&key).await; return } }
+            match c {
+                // what was written while the last part was on its way goes in one message (as typing in a terminal)
+                Some(mut b) => {
+                    while b.len() < 256 * 1024 { match crx.try_recv() { Ok(Some(more)) => b.extend(more), Ok(None) => { ended = true; break } Err(_) => break } }
+                    let _ = l.call(Op::PtyIn { tid: key.clone(), data: base64::engine::general_purpose::STANDARD.encode(b) }).await;
+                    if ended { l.stop(&key).await; return }
+                }
+                None => { l.stop(&key).await; return }
+            }
         }
     });
     Ok((ProcIn(tid.to_string()), r))
@@ -5717,9 +5736,12 @@ pub mod testkit {
     pub static LOCK: Mutex<()> = Mutex::new(());
     pub struct Home { pub host: Host, pub id: String, pub dir: std::path::PathBuf, pub evs: Arc<Mutex<Vec<HostEv>>> }
     /// A home Mac that lets every Mac in, with `claude` standing in for Claude.
-    pub fn home(name: &str, claude: &str) -> Home {
+    pub fn home(name: &str, claude: &str) -> Home { home_keyed(name, claude, None) }
+    /// The same, with this key (a codespace's Tern Server: its key comes from the repository's seed and its name).
+    pub fn home_keyed(name: &str, claude: &str, key: Option<[u8; 32]>) -> Home {
         unsafe { std::env::set_var("TERN_REMOTE_LOCAL", "1"); }
         let dir = std::env::temp_dir().join(format!("tern-home-{name}-{}", std::process::id())); let _ = std::fs::remove_dir_all(&dir); std::fs::create_dir_all(&dir).unwrap();
+        if let Some(k) = key { std::fs::create_dir_all(dir.join(".remote")).unwrap(); std::fs::write(dir.join(".remote/key"), k).unwrap(); }
         let ep = super::rt().block_on(async { iroh::Endpoint::builder(iroh::endpoint::presets::Minimal).secret_key(super::auth::secret_key_in(&dir.join(".remote"))).relay_mode(iroh::RelayMode::Disabled).alpns(vec![super::ALPN.to_vec()]).bind().await.unwrap() });
         let id = ep.id().to_string();
         let port = ep.bound_sockets().into_iter().find(|a| a.is_ipv4()).unwrap().port();
@@ -5954,6 +5976,37 @@ mod busy_tests {
         assert!(out.contains("TERM-OK"), "a terminal ran: {out:?}");
         super::proc_kill("busy1");
         let _ = std::fs::remove_dir_all(&home.dir);
+    }
+}
+
+#[cfg(test)]
+mod terminal_speed {
+    use std::sync::atomic::Ordering;
+    /// A remote terminal keeps up with typing on a far-away server (a user's report: it lagged and froze). Each key
+    /// used to wait for the server's answer before the next was sent: 40 keys at 250 ms an answer took 10 s. Keys
+    /// typed meanwhile now go together, in order, one message at a time.
+    #[test]
+    fn a_remote_terminal_keeps_up_with_typing_on_a_far_server() {
+        let _g = super::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let home = super::testkit::home("termspeed", "/usr/bin/false");
+        let root = super::join(&home.id, &home.dir.to_string_lossy());
+        super::pty_open("speed1", &root, Some("cat".into()), 10, 80, None).unwrap();
+        let read = |until: &str, secs: u64| { let t0 = std::time::Instant::now(); let mut out = String::new(); while t0.elapsed().as_secs() < secs && !out.contains(until) { for ev in super::take_ui() { if let super::RemoteUi::Pty { data: Some(d), .. } = ev { out.push_str(&String::from_utf8_lossy(&d)); } } std::thread::sleep(std::time::Duration::from_millis(20)); } out };
+        // the terminal is up (its first key answered) before the server becomes slow
+        super::pty_input("speed1", b"#"); let _ = read("#", 10);
+        super::host::TEST_PTY_DELAY_MS.store(250, Ordering::Relaxed); super::host::TEST_PTY_IN.store(0, Ordering::Relaxed);
+        let typed: String = (0..40).map(|i| char::from(b'a' + (i % 26) as u8)).collect();
+        let t = std::time::Instant::now();
+        for c in typed.bytes() { super::pty_input("speed1", &[c]); std::thread::sleep(std::time::Duration::from_millis(15)); } // about 65 keys a second
+        let out = read(&typed, 15);
+        let took = t.elapsed();
+        let msgs = super::host::TEST_PTY_IN.load(Ordering::Relaxed);
+        super::host::TEST_PTY_DELAY_MS.store(0, Ordering::Relaxed);
+        super::pty_kill("speed1"); super::drop_link(&home.id); let _ = super::take_ui(); let _ = std::fs::remove_dir_all(&home.dir);
+        assert!(out.contains(&typed), "every key arrived, in order: {out:?}");
+        // (a busy CI machine types slower: what matters is that keys go together, never one round trip each)
+        assert!(msgs <= 20, "keys typed meanwhile went together: {msgs} messages for 40 keys");
+        assert!(took.as_secs_f32() < 6.0, "40 keys took {took:?} ({msgs} messages; one per key at 250 ms each is 10 s)");
     }
 }
 
