@@ -105,7 +105,12 @@ pub(crate) fn write_private(f: &Path, text: &str) {
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     if let Some(d) = f.parent() { let _ = std::fs::create_dir_all(d); }
     let tmp = f.with_extension(format!("tmp-{}", std::process::id()));
-    if let Ok(mut fh) = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp) { use std::io::Write; let _ = fh.write_all(text.as_bytes()); let _ = fh.sync_all(); let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600)); let _ = std::fs::rename(&tmp, f); }
+    // the old file is replaced only by a whole new one (a full disk leaves the old one as it was, never an empty one)
+    if let Ok(mut fh) = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp) {
+        use std::io::Write;
+        if fh.write_all(text.as_bytes()).and_then(|_| fh.sync_all()).is_ok() { let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600)); if std::fs::rename(&tmp, f).is_ok() { return } }
+        let _ = std::fs::remove_file(&tmp);
+    }
 }
 impl HostCfg {
     /// Change it as it is on disk now, under a lock shared with other processes (`tern-server remove` writes it while

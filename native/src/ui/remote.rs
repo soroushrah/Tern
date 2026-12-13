@@ -276,8 +276,9 @@ impl Workspace {
     }
     /// A machine's load and disk in a few words, and whether its disk is almost full.
     pub fn load_words(v: &serde_json::Value) -> (String, bool) {
-        let free = v["disk_free_gb"].as_f64().unwrap_or(0.0); let total = v["disk_total_gb"].as_f64().unwrap_or(0.0);
-        let low = total > 0.0 && (free < 5.0 || free * 20.0 < total);
+        let free = v["disk_free_gb"].as_f64().unwrap_or(0.0);
+        // the machine's own word (one rule, there)
+        let low = v["disk_low"].as_bool().unwrap_or(false);
         let load = v["load"].as_f64().unwrap_or(-1.0); let cpus = v["cpus"].as_u64().unwrap_or(1).max(1) as f64;
         let busy = if load < 0.0 { String::new() } else if load / cpus > 0.9 { "busy".into() } else { format!("load {load:.1}") };
         (format!("{busy}{}{free:.0} GB free{}", if busy.is_empty() { "" } else { " · " }, if low { " (almost full)" } else { "" }), low)
@@ -780,7 +781,9 @@ impl Workspace {
                     let cwd = remote::join(&mid, &e.cwd);
                     // the machine serves it as it has it (0.7.0); an older one sends Claude's transcript to rebuild here
                     if remote::link(&mid).ok().is_some_and(|l| l.has("conversations")) {
-                        let Ok(m) = remote::call(&r2, "conversation", serde_json::json!({ "sid": e.sid })).and_then(|v| serde_json::from_value::<Vec<crate::core::claude::Msg>>(v).map_err(|x| x.to_string())) else { continue };
+                        // message by message: one of a kind this Tern does not know (a newer machine) is left out, the rest shows
+                        let Ok(v) = remote::call(&r2, "conversation", serde_json::json!({ "sid": e.sid })) else { continue };
+                        let m: Vec<crate::core::claude::Msg> = crate::core::claude::msgs_lenient(&v);
                         if m.is_empty() && k.is_some() { continue }
                         msgs.insert(e.sid.clone(), m); continue
                     }

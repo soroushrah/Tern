@@ -4952,3 +4952,84 @@ fn rv067_reach(cx: &mut TestAppContext, h: AnyWindowHandle, top: f32, edge: f32,
     }
     for (name, k) in want { assert!(seen.contains(k), "{name} ({k}) never came into reach, also with the dialog scrolled"); }
 }
+
+// ---------------------------------------------------------------- added by the 0.7.0 review (reproductions)
+#[cfg(test)]
+fn rv070_probe(k: &str) -> gpui_kit::Bounds<gpui_kit::Pixels> { crate::ui::kit::PROBES.with(|p| p.borrow().get(k).copied()).unwrap_or_else(|| panic!("{k} not drawn; drawn: {:?}", crate::ui::kit::PROBES.with(|p| p.borrow().keys().filter(|k| k.starts_with("u") || k.starts_with("s:")).cloned().collect::<Vec<_>>()))) }
+#[cfg(test)]
+fn rv070_cover(a: gpui_kit::Bounds<gpui_kit::Pixels>, b: gpui_kit::Bounds<gpui_kit::Pixels>) -> bool {
+    a.origin.x < b.origin.x + b.size.width && b.origin.x < a.origin.x + a.size.width && a.origin.y < b.origin.y + b.size.height && b.origin.y < a.origin.y + a.size.height
+}
+
+/// REVIEW 0.7.0 (B2): Rewind and Edit sit on top of the bubble's text (absolute, top right). They were drawn only under
+/// the mouse; now the last message you wrote always has them, so its text is covered for good: a short message
+/// ("yes, go on") lies wholly behind the two buttons, a long one loses the end of its first line.
+#[cfg(test)]
+fn rv070_buttons_on_text(cx: &mut TestAppContext, name: &str, text: &str) {
+    let (h, _ws) = open(cx, state(json!([{"kind":"user","text":"first question"},{"kind":"text","text":"an answer"},{"kind":"user","text":text},{"kind":"text","text":"another"}]), json!({})));
+    frame(cx, h); frame(cx, h);
+    let (txt, bubble, rew, edit) = (rv070_probe("s:2:u"), rv070_probe("ub-2"), rv070_probe("ua-rew-2"), rv070_probe("ua-edit-2"));
+    println!("OBS {name}: bubble {bubble:?}\n  text {txt:?}\n  Rewind {rew:?}\n  Edit {edit:?}");
+    // the first line of the text: from the text's top, one line high
+    let first = gpui_kit::Bounds { origin: txt.origin, size: size(txt.size.width, px(14. * 1.6)) };
+    let mut wrong: Vec<String> = vec![];
+    if rv070_cover(first, rew) || rv070_cover(first, edit) { wrong.push(format!("{name}: the buttons lie on the message's first line (text {txt:?}, Rewind {rew:?}, Edit {edit:?})")); }
+    if rew.origin.x < bubble.origin.x { wrong.push(format!("{name}: Rewind starts left of its bubble ({rew:?} in {bubble:?})")); }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+#[gpui_kit::test]
+fn review_070_the_last_messages_buttons_do_not_cover_a_short_message(cx: &mut TestAppContext) { rv070_buttons_on_text(cx, "short", "yes, go on"); }
+#[gpui_kit::test]
+fn review_070_the_last_messages_buttons_do_not_cover_a_long_messages_first_line(cx: &mut TestAppContext) {
+    rv070_buttons_on_text(cx, "long", "please look at the login form again and make the error under the password field easier to read on a small screen, then run the tests");
+}
+
+/// REVIEW 0.7.0 (check): a press inside an older message both shows its buttons (the list is drawn again on the way
+/// down) and still starts a selection there.
+#[gpui_kit::test]
+fn review_070_a_drag_inside_an_older_message_still_selects_its_text(cx: &mut TestAppContext) {
+    let (h, ws) = open(cx, state(json!([{"kind":"user","text":"first question about the login"},{"kind":"text","text":"an answer"},{"kind":"user","text":"second question"},{"kind":"text","text":"another"}]), json!({})));
+    frame(cx, h); frame(cx, h);
+    let a = rv070_probe("s:0:u");
+    cx.update_window(h, |_, window, cx| window.drag(point(a.origin.x + px(1.), a.origin.y + a.size.height / 2.), point(a.origin.x + a.size.width - px(1.), a.origin.y + a.size.height / 2.), cx)).unwrap();
+    cx.run_until_parked(); frame(cx, h);
+    let clip = cx.read_from_clipboard().and_then(|c| c.text()).unwrap_or_default();
+    println!("OBS copied by the drag: {clip:?}; tapped: {:?}", cx.read(|cx| ws.read(cx).panes_ui.values().map(|u| u.tapped).collect::<Vec<_>>()));
+    assert!(clip.contains("first question about the login"), "copied: {clip:?}");
+    // a double click on a word still picks the word
+    let b = rv070_probe("s:0:u");
+    let at = point(b.origin.x + px(12.), b.origin.y + b.size.height / 2.);
+    cx.update_window(h, |_, window, cx| { window.drag(at, at, cx); }).unwrap();
+    cx.run_until_parked();
+}
+
+/// REVIEW 0.7.0 (R): a press anywhere in an older message (to select its text with a mouse too) leaves its Rewind and
+/// Edit on top of its text until another message is pressed: nothing takes them away again.
+#[gpui_kit::test]
+fn review_070_a_press_elsewhere_hides_an_older_messages_buttons_again(cx: &mut TestAppContext) {
+    let (h, ws) = open(cx, state(json!([{"kind":"user","text":"first question"},{"kind":"text","text":"an answer"},{"kind":"user","text":"second question"},{"kind":"text","text":"another"}]), json!({})));
+    frame(cx, h); frame(cx, h);
+    click(cx, h, "ub-0");
+    crate::ui::kit::PROBES.with(|p| p.borrow_mut().clear()); frame(cx, h);
+    assert!(crate::ui::kit::PROBES.with(|p| p.borrow().contains_key("ua-edit-0")), "shown after the press");
+    // a press on Claude's answer below it
+    let m = crate::ui::kit::PROBES.with(|p| p.borrow().iter().find(|(n, _)| n.contains("s:1:md")).map(|(_, b)| *b)).expect("the answer");
+    let c = point(m.origin.x + px(4.), m.origin.y + m.size.height / 2.);
+    cx.update_window(h, |_, window, cx| window.drag(c, c, cx)).unwrap();
+    cx.run_until_parked();
+    crate::ui::kit::PROBES.with(|p| p.borrow_mut().clear()); frame(cx, h);
+    let still = crate::ui::kit::PROBES.with(|p| p.borrow().contains_key("ua-edit-0"));
+    println!("OBS tapped after a press elsewhere: {:?}", cx.read(|cx| ws.read(cx).panes_ui.values().map(|u| u.tapped).collect::<Vec<_>>()));
+    assert!(!still, "the older message's buttons are still on its text");
+}
+
+/// REVIEW 0.7.0 (B3): "almost full" is under 5 GB free or under 5%. A small server disk (10 GB, 20 GB: the usual small
+/// cloud machine or a container) is under 5 GB free while half empty: the globe menu says "(almost full)" in amber for
+/// ever, and the machine (the same rule in host::watch_disk) writes "almost out of disk" into every project's notices
+/// every 6 hours.
+#[test]
+fn review_070_a_small_disk_that_is_half_empty_is_not_almost_full() {
+    let (w, low) = Workspace::load_words(&json!({ "load": 0.2, "cpus": 2, "disk_free_gb": 4.9, "disk_total_gb": 10.0 }));
+    println!("OBS {w}");
+    assert!(!low, "half of a 10 GB disk is free: {w}");
+}

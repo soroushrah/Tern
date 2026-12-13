@@ -70,7 +70,7 @@ pub enum Op {
     /// start Claude (stream engine) in this folder; if it is still running, attach to it. `opts` (0.7.0, machines with
     /// "typed_start"): what the session wants, and the machine builds Claude's arguments itself (`args` is then only
     /// for machines before 0.7.0)
-    Start { sid: String, args: Vec<String>, cwd: String, model: String, #[serde(default, skip_serializing_if = "Option::is_none")] opts: Option<StartSpec> },
+    Start { sid: String, #[serde(default)] args: Vec<String>, cwd: String, #[serde(default)] model: String, #[serde(default, skip_serializing_if = "Option::is_none")] opts: Option<StartSpec> },
     /// a stream-json line to the session
     Send { sid: String, line: String },
     Stop { sid: String },

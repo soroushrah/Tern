@@ -705,9 +705,12 @@ impl Workspace {
         let scope = self.panes_ui.get(&sid).map(|u| u.sel_scope).unwrap_or_default();
         let owner = self.chat.sel_pane.clone().or_else(|| p.active_session.clone());
         let inert = multi && owner.as_deref() != Some(sid.as_str());
-        let sid5 = sid.clone();
+        let sid5 = sid.clone(); let sid6 = sid.clone();
         use gpui_base::ElementExt as _;
         let el = div().id(SharedString::from(format!("pane-{sid}"))).key_context("Pane")
+            // a press anywhere in the chat puts away an older message's buttons (a press on a message shows its own:
+            // its own handler comes after this one)
+            .capture_any_mouse_down(cx.listener(move |w, _, _, cx| { if let Some(u) = w.ui(&sid6) { if u.tapped.take().is_some() { u.ui_ver += 1; cx.notify(); } } }))
             .on_mouse_move(cx.listener(move |w, e: &gpui_kit::MouseMoveEvent, _, cx| { if e.pressed_button.is_none() && w.chat.sel_pane.as_deref() != Some(sid5.as_str()) { w.select_in_pane(&sid5, cx); } }))
             .when(multi, |d| d.drag_over::<PaneDrag>(move |st, dr: &PaneDrag, _, _| if dr.from != pane_ix { st.border_color(tdrop.clay).bg(tdrop.clay.opacity(0.06)) } else { st })
                 .on_drop(cx.listener(move |w, dr: &PaneDrag, _, cx| { if dr.from != pane_ix { w.swap_panes(dr.from, pane_ix, cx); } }))).relative().flex_1().min_w_0().min_h_0().flex().flex_col().rounded(px(14.))

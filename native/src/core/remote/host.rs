@@ -449,7 +449,12 @@ async fn handle(inner: &Arc<Inner>, guest: &str, no: u64, tx: &mpsc::UnboundedSe
         Op::Patch { root, a, b } => json!(blocking(move || Ok(match a { Some(a) => crate::core::review::patch_for(&root, Some(&crate::core::review::ReviewReq { title: String::new(), cwd: root.clone(), a, b, files: vec![], wt_sid: None })), None => crate::core::review::patch_for(&root, None) })).await?),
         Op::Review { root, act, file, a, b, modified } => json!(blocking(move || if act == "revert" { crate::core::review::revert_lines(&root, &file, a, b, modified).map(|n| format!("Reverted {n} change{}", if n == 1 { "" } else { "s" })) } else { crate::core::review::file_act(&root, &file, &act) }).await?),
         Op::Start { sid, args, cwd, model, opts } => {
-            // typed (0.7.0): this machine builds Claude's arguments from what the session wants
+            // typed (0.7.0): this machine builds Claude's arguments from what the session wants, and keeps that
+            let mut opts = opts;
+            if let Some(o) = opts.as_mut() {
+                o.mode = match o.mode.as_str() { "" | "default" | "manual" => "manual".into(), m @ ("acceptEdits" | "plan" | "auto" | "bypassPermissions" | "dontAsk") => m.to_string(), m => return Err(format!("Not a permission mode: {m} (manual, acceptEdits, plan, auto, bypassPermissions)")) };
+            }
+            let model = match &opts { Some(o) if !o.model.is_empty() => o.model.clone(), _ => model };
             let args = match &opts { Some(o) => crate::core::engine::spec_args(o, &sid, &own_exe()), None => args };
             // one start at a time (two devices writing into a stopped session start one Claude)
             let _one = START_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -465,7 +470,7 @@ async fn handle(inner: &Arc<Inner>, guest: &str, no: u64, tx: &mpsc::UnboundedSe
             spawn_claude(inner, &sid, &sid, &args, &cwd, &model, no, tx, base, &cred)?;
             let epoch = inner.sess.lock().unwrap().get_mut(&sid).map(|s| { s.last_writer = Some(no); s.epoch }).unwrap_or(0);
             let by = inner.guests.lock().unwrap().get(&no).map(|g| g.0.clone()).unwrap_or_default();
-            let (now, effort, mode) = (now_ms(), arg_after(&args, "--effort"), arg_after(&args, "--permission-mode"));
+            let (now, effort, mode) = match &opts { Some(o) => (now_ms(), o.effort.clone(), o.mode.clone()), None => (now_ms(), arg_after(&args, "--effort"), if args.iter().any(|a| a == "--dangerously-skip-permissions") { "bypassPermissions".into() } else { arg_after(&args, "--permission-mode") }) };
             let resume = arg_after(&args, "--resume");
             // Tern's hidden helpers are not sessions anyone shows
             if sid.contains('~') { return Ok(json!({ "started": true, "epoch": epoch })) }
@@ -1259,8 +1264,11 @@ pub fn machine_load(inner: &Inner) -> serde_json::Value {
     let (disk_free, disk_total) = disk_of(&home);
     let states: Vec<(bool, bool)> = reg_load(&inner.dir).iter().map(|e| { let (r, b, _) = sess_state(inner, &e.sid); (r, b) }).collect();
     let (claude, busy) = (states.iter().filter(|s| s.0).count(), states.iter().filter(|s| s.1).count());
-    serde_json::json!({ "load": (load * 100.0).round() / 100.0, "cpus": cpus, "mem_total_gb": gb(mem_total), "mem_free_gb": gb(mem_avail), "disk_free_gb": gb(disk_free), "disk_total_gb": gb(disk_total), "disk_path": home, "sessions": claude, "working": busy, "tabs": inner.tabs.lock().unwrap().len() })
+    serde_json::json!({ "load": (load * 100.0).round() / 100.0, "cpus": cpus, "mem_total_gb": gb(mem_total), "mem_free_gb": gb(mem_avail), "disk_free_gb": gb(disk_free), "disk_total_gb": gb(disk_total), "disk_low": disk_low(disk_free, disk_total), "disk_path": home, "sessions": claude, "working": busy, "tabs": inner.tabs.lock().unwrap().len() })
 }
+/// Whether a disk is almost full: under 1 GB, under 5%, or under 5 GB when that is also under 15% (a small disk
+/// half empty is not almost full). One rule: the machine says it, the window shows it.
+pub fn disk_low(free: u64, total: u64) -> bool { total > 0 && (free < 1 << 30 || free * 20 < total || (free < 5 << 30 && free * 100 < total * 15)) }
 /// Free and total bytes of the disk a folder is on.
 pub fn disk_of(path: &str) -> (u64, u64) {
     let Ok(c) = std::ffi::CString::new(path) else { return (0, 0) };
@@ -1290,12 +1298,15 @@ fn mem_now() -> (u64, u64) {
 /// build fail on it), once every 6 hours while it stays so.
 pub(crate) fn watch_disk(inner: &Arc<Inner>) {
     static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    // (tests: never this Mac's own disk)
+    if cfg!(test) { return }
     let now = now_ms();
+    if now.saturating_sub(LAST.load(std::sync::atomic::Ordering::SeqCst)) < 6 * 3600 * 1000 { return }
     let home = std::env::var("HOME").unwrap_or_else(|_| "/".into());
     let (free, total) = disk_of(&home);
-    if total == 0 || (free > 5 << 30 && free * 20 > total) { return }
-    if now.saturating_sub(LAST.load(std::sync::atomic::Ordering::SeqCst)) < 6 * 3600 * 1000 { return }
+    if !disk_low(free, total) { return }
     LAST.store(now, std::sync::atomic::Ordering::SeqCst);
+    eprintln!("tern: the disk is almost full ({:.1} GB free of {:.0} GB)", free as f64 / 1_073_741_824.0, total as f64 / 1_073_741_824.0);
     let msg = format!("{:.1} GB free of {:.0} GB. Claude, git and builds fail when it is full: free some space there (old builds, logs, Docker images).", free as f64 / 1_073_741_824.0, total as f64 / 1_073_741_824.0);
     let roots: std::collections::BTreeSet<String> = reg_load(&inner.dir).into_iter().map(|e| if e.project.is_empty() { e.cwd } else { e.project }).collect();
     for r in roots { super::serverteam::notice_root(inner, &r, &format!("{} is almost out of disk", inner.name), &msg, ""); }

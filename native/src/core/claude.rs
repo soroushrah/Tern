@@ -238,6 +238,9 @@ fn agent_for(name: &str, input: &Value) -> Option<AgentInfo> {
     is_agent_tool(name).then(|| AgentInfo { task_id: None, description: s(&input["description"]), kind: input["subagent_type"].as_str().unwrap_or("agent").to_string(), status: AgentStatus::Running, tokens: 0, tools: 0, ms: 0, last: None, background: false, done_at: None })
 }
 
+/// A served conversation, message by message: one of a kind this Tern does not know (from a newer machine) is left
+/// out and the rest kept.
+pub fn msgs_lenient(v: &Value) -> Vec<Msg> { v.as_array().map(|a| a.iter().filter_map(|x| serde_json::from_value(x.clone()).ok()).collect()).unwrap_or_default() }
 pub fn parse(line: &str, root: &str) -> Vec<Ev> {
     let Ok(j) = serde_json::from_str::<Value>(line) else { return vec![] };
     parse_value(&j, root)
