@@ -5039,3 +5039,52 @@ fn review_070_a_small_disk_that_is_half_empty_is_not_almost_full() {
     println!("OBS {w}");
     assert!(!low, "half of a 10 GB disk is free: {w}");
 }
+
+// ---------------------------------------------------------------- added by the re-check of 0.7.0 + 0.7.1
+/// RE-CHECK (B1): after a tap on a message, a tap on its Edit puts the message's text in the box.
+#[gpui_kit::test]
+fn recheck_071_edit_under_a_tapped_message_works(cx: &mut TestAppContext) {
+    let (h, ws) = open(cx, state(json!([{"kind":"user","text":"first question"},{"kind":"text","text":"an answer"},{"kind":"user","text":"second question"},{"kind":"text","text":"another"}]), json!({})));
+    frame(cx, h); frame(cx, h);
+    click(cx, h, "ub-0");
+    crate::ui::kit::PROBES.with(|p| p.borrow_mut().clear()); frame(cx, h);
+    println!("OBS bubble {:?}, Edit {:?}, the answer below {:?}", rv070_probe("ub-0"), rv070_probe("ua-edit-0"), crate::ui::kit::PROBES.with(|p| p.borrow().iter().find(|(n, _)| n.contains("s:1:md")).map(|(_, b)| *b)));
+    click(cx, h, "ua-edit-0");
+    frame(cx, h);
+    assert_eq!(draft(cx, &ws), "first question", "Edit put the message in the box");
+}
+
+/// RE-CHECK (B1, the mouse): Rewind and Edit show under a message while the mouse is over it, 24 points below the
+/// row. The mouse has to leave the message to reach them: they must still be there and take the click.
+#[gpui_kit::test]
+fn recheck_071_the_mouse_reaches_edit_under_a_message(cx: &mut TestAppContext) {
+    use gpui_kit::{Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput};
+    let (h, ws) = open(cx, state(json!([{"kind":"user","text":"first question"},{"kind":"text","text":"an answer"},{"kind":"user","text":"second question"},{"kind":"text","text":"another"}]), json!({})));
+    frame(cx, h); frame(cx, h);
+    let b = rv070_probe("ub-0");
+    let ev = |cx: &mut TestAppContext, e: PlatformInput| { cx.update_window(h, |_, window, cx| { window.dispatch_event(e, cx); }).unwrap(); cx.run_until_parked(); frame(cx, h); };
+    let mv = |cx: &mut TestAppContext, p: gpui_kit::Point<gpui_kit::Pixels>| ev(cx, PlatformInput::MouseMove(MouseMoveEvent { position: p, pressed_button: None, modifiers: Modifiers::default() }));
+    // over the message, then down onto Edit (the right button of the row under the bubble), a few points at a time
+    let over = point(b.origin.x + b.size.width - px(20.), b.origin.y + b.size.height / 2.);
+    mv(cx, over);
+    let edit = point(b.origin.x + b.size.width - px(20.), b.origin.y + b.size.height + px(10.));
+    let mut y = over.y;
+    while y < edit.y { y += px(3.); mv(cx, point(edit.x, y.min(edit.y))); }
+    ev(cx, PlatformInput::MouseDown(MouseDownEvent { button: MouseButton::Left, position: edit, modifiers: Modifiers::default(), click_count: 1, first_mouse: false }));
+    ev(cx, PlatformInput::MouseUp(MouseUpEvent { button: MouseButton::Left, position: edit, modifiers: Modifiers::default(), click_count: 1 }));
+    frame(cx, h);
+    let by_mouse = draft(cx, &ws);
+    println!("OBS bubble {b:?}; clicked at {edit:?}; the box has {by_mouse:?}; tapped {:?}", cx.read(|cx| ws.read(cx).panes_ui.values().map(|u| u.tapped).collect::<Vec<_>>()));
+    // the same press and release on Edit after a tap on the message (the control: these events do click a button)
+    click(cx, h, "ub-0");
+    crate::ui::kit::PROBES.with(|p| p.borrow_mut().clear()); frame(cx, h);
+    let e2 = rv070_probe("ua-edit-0");
+    let at = point(e2.origin.x + e2.size.width / 2., e2.origin.y + e2.size.height / 2.);
+    mv(cx, at);
+    ev(cx, PlatformInput::MouseDown(MouseDownEvent { button: MouseButton::Left, position: at, modifiers: Modifiers::default(), click_count: 1, first_mouse: false }));
+    ev(cx, PlatformInput::MouseUp(MouseUpEvent { button: MouseButton::Left, position: at, modifiers: Modifiers::default(), click_count: 1 }));
+    frame(cx, h);
+    println!("OBS after a tap, the same click on Edit at {at:?}: the box has {:?}", draft(cx, &ws));
+    assert_eq!(draft(cx, &ws), "first question", "the control: Edit after a tap");
+    assert_eq!(by_mouse, "first question", "the click on Edit under the message, reached with the mouse, did nothing");
+}

@@ -2309,7 +2309,7 @@ done
             let mut args2 = String::new();
             for _ in 0..100 { args2 = std::fs::read_to_string(&log).unwrap_or_default(); if !args2.is_empty() { break } tokio::time::sleep(Duration::from_millis(50)).await; }
             crate::core::browser::TEST_ON.store(false, std::sync::atomic::Ordering::SeqCst);
-            assert!(args2.contains("@playwright/mcp@latest") && args2.contains("tern-db") && args2.matches("--mcp-config").count() == 1, "{args2}");
+            assert!(args2.contains(&format!("@playwright/mcp@{}", crate::core::browser::MCP_VERSION)) && args2.contains("tern-db") && args2.matches("--mcp-config").count() == 1, "{args2}");
             a.stop("ty2").await;
             // its conversation, served by the machine from Claude's transcript there
             let ch = std::path::PathBuf::from(crate::backend::extras::claude_home());
@@ -2607,6 +2607,90 @@ done
                     }
                     println!("OBS team files: {}", sh("ls ${TERN_SERVER_DIR:-$HOME/.tern/server}/team 2>/dev/null | wc -l").await.trim());
                 }
+                other => println!("OBS unknown phase {other}"),
+            }
+            a.close();
+        });
+    }
+
+    // ---- added by the re-check of 0.7.0 + 0.7.1 ----
+    /// RE-CHECK 0.7.1 (N1): the browser is added in Op::Start only, which is a device starting a session. The sessions
+    /// the machine starts itself (`host::start_session`: an automation's session, a task handed to a session that is
+    /// not running, a session woken after a restart) are the ones that run "with no laptop connected", and they get
+    /// no browser.
+    #[test]
+    fn recheck_071_a_session_the_machine_starts_itself_has_the_browser() {
+        let _one = RV64_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (bin, log) = rv070_claude("rc071-self");
+        super::rt().block_on(async {
+            let p = pair("rc071a", &bin.to_string_lossy(), Some(true)).await;
+            let proj = p.hdir.join("app"); std::fs::create_dir_all(&proj).unwrap();
+            let root = proj.to_string_lossy().to_string();
+            super::host::reg_add(&p.host.inner, super::host::RegEntry { sid: "rc71a".into(), cwd: root.clone(), project: root.clone(), mode: "acceptEdits".into(), ..Default::default() });
+            crate::core::browser::TEST_ON.store(true, std::sync::atomic::Ordering::SeqCst);
+            let r = super::host::start_session(&p.host.inner_arc(), "rc71a");
+            let args = rv070_args(&log, 1).await;
+            crate::core::browser::TEST_ON.store(false, std::sync::atomic::Ordering::SeqCst);
+            println!("OBS start_session: {r:?}; playwright in its arguments: {}; Tern's tools: {}", args.contains("@playwright/mcp"), args.contains("tern-db"));
+            let _ = (std::fs::remove_dir_all(&p.hdir), std::fs::remove_dir_all(&p.gdir));
+            assert!(r.is_ok() && args.contains("tern-db"), "it started: {r:?} {args}");
+            assert!(args.contains("@playwright/mcp"), "no browser for the machine's own start");
+        });
+        let _ = std::fs::remove_dir_all(bin.parent().unwrap());
+    }
+
+    /// Live (re-check of 0.7.1): Claude's browser on a release Tern Server on Linux, this test as a device.
+    ///   TERN_LIVE_PAIRING=… TERN_LIVE_KEYS=/keys TERN_LIVE_DEVICE=a|b TERN_LIVE_PHASE=pair|start|machine|off|on \
+    ///     cargo test --no-default-features recheck_071_live -- --ignored --nocapture
+    #[test]
+    #[ignore = "re-check 0.7.1 live: needs a running Tern Server (TERN_LIVE_PAIRING, TERN_LIVE_KEYS, TERN_LIVE_PHASE)"]
+    fn recheck_071_live_claudes_browser_on_a_server() {
+        let phase = std::env::var("TERN_LIVE_PHASE").unwrap_or_else(|_| "pair".into());
+        let dev = std::env::var("TERN_LIVE_DEVICE").unwrap_or_else(|_| "a".into());
+        let (id, code, addr) = crate::core::server::parse_pairing(&std::env::var("TERN_LIVE_PAIRING").expect("TERN_LIVE_PAIRING")).expect("a pairing string");
+        let keys = std::path::PathBuf::from(std::env::var("TERN_LIVE_KEYS").expect("TERN_LIVE_KEYS"));
+        let sa: std::net::SocketAddr = addr.expect("an address in the pairing string").parse().expect("ip:port");
+        let target = iroh::EndpointAddr::from_parts(id.parse::<iroh::EndpointId>().unwrap(), [iroh::TransportAddr::Ip(sa)]);
+        super::rt().block_on(async {
+            let da = keys.join(&dev); std::fs::create_dir_all(&da).unwrap();
+            let ep = endpoint(&da).await;
+            let a = Link::open(ep.clone(), target.clone(), format!("Device {dev}"), Some(code.clone()), |_, _| {});
+            let mut st = a.state();
+            for _ in 0..300 { st = a.state(); if st.online() { break } if let LinkState::Denied(w) = &st { panic!("not let in: {w}") } tokio::time::sleep(Duration::from_millis(100)).await; }
+            let LinkState::Online { home, version, host, .. } = st else { panic!("not connected: {:?}", a.state()) };
+            println!("OBS device {dev}, phase {phase}: connected to {host} (Tern {version}), home {home}");
+            let root = format!("{home}/proj");
+            let call = |f: &str, args: serde_json::Value| { let (a, f) = (a.clone(), f.to_string()); async move { a.call(Op::Call { f, args }).await } };
+            let sh = |cmd: &str| { let (a, home, cmd) = (a.clone(), home.clone(), cmd.to_string()); async move { a.call(Op::Call { f: "shell".into(), args: serde_json::json!({ "cwd": home, "cmd": cmd }) }).await.map(|v| v.as_str().unwrap_or("").to_string()).unwrap_or_else(|e| format!("ERR {e}")) } };
+            let has = |t: &str| format!("playwright {} · --mcp-config ×{} · Tern's tools {} · allowedTools has playwright {}", t.contains("@playwright/mcp@latest"), t.matches("--mcp-config").count(), t.contains("tern-db"), t.lines().any(|l| l.starts_with("mcp__tern-db__") && l.contains("playwright")));
+            match phase.as_str() {
+                "pair" => {}
+                "start" => {
+                    let _ = sh("mkdir -p proj; rm -f args.log").await;
+                    println!("OBS typed start (Tern's tools): {:?}", a.start_typed(&format!("rc71-{dev}-1"), vec![], root.clone(), String::new(), Some(super::proto::StartSpec { mode: "acceptEdits".into(), db_tools: true, ..Default::default() })).await);
+                    tokio::time::sleep(Duration::from_millis(1500)).await;
+                    let t = sh("cat args.log; rm -f args.log").await;
+                    println!("OBS its arguments: {}", has(&t));
+                    if let Some(i) = t.lines().position(|l| l == "--mcp-config") { println!("OBS the config: {}", t.lines().nth(i + 1).unwrap_or("")); }
+                    println!("OBS typed start (no Tern tools): {:?}", a.start_typed(&format!("rc71-{dev}-2"), vec![], root.clone(), String::new(), Some(Default::default())).await);
+                    tokio::time::sleep(Duration::from_millis(1500)).await;
+                    println!("OBS its arguments: {}", has(&sh("cat args.log; rm -f args.log").await));
+                    let old = crate::core::engine::live_args(&crate::core::engine::StartOpts { mode: "acceptEdits".into(), ..Default::default() });
+                    println!("OBS old-style start: {:?}", a.call(Op::Start { sid: format!("rc71-{dev}-3"), args: old, cwd: root.clone(), model: String::new(), opts: None }).await.is_ok());
+                    tokio::time::sleep(Duration::from_millis(1500)).await;
+                    println!("OBS its arguments: {}", has(&sh("cat args.log; rm -f args.log").await));
+                    println!("OBS a mode that is none: {:?}", a.start_typed(&format!("rc71-{dev}-4"), vec![], root.clone(), String::new(), Some(super::proto::StartSpec { mode: "--dangerously-skip-permissions".into(), ..Default::default() })).await);
+                    println!("OBS skip permissions, the model in opts: {:?}", a.start_typed(&format!("rc71-{dev}-5"), vec![], root.clone(), String::new(), Some(super::proto::StartSpec { mode: "bypassPermissions".into(), model: "sonnet".into(), ..Default::default() })).await);
+                    tokio::time::sleep(Duration::from_millis(1000)).await;
+                    let list = call("sessions", serde_json::json!({ "root": root })).await.unwrap();
+                    for e in list.as_array().cloned().unwrap_or_default() { println!("OBS list: {} · mode {} · model {}", e["sid"], e["mode"], e["model"]); }
+                    for n in 1..=5 { a.stop(&format!("rc71-{dev}-{n}")).await; }
+                }
+                "machine" => {
+                    for _ in 0..3 { let t0 = std::time::Instant::now(); let m = call("machine", serde_json::json!({})).await; println!("OBS machine ({:?}): {}", t0.elapsed(), m.as_ref().map(|v| v.to_string()).unwrap_or_else(|e| format!("ERR {e}"))); }
+                }
+                "off" => println!("OBS browser_set off: {:?}", call("browser_set", serde_json::json!({ "on": false })).await),
+                "on" => println!("OBS browser_set on: {:?}", call("browser_set", serde_json::json!({ "on": true })).await),
                 other => println!("OBS unknown phase {other}"),
             }
             a.close();

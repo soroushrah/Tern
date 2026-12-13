@@ -953,6 +953,8 @@ pub(crate) fn start_session(inner: &Arc<Inner>, sid: &str) -> Result<(), String>
         model: Some(e.model.clone()).filter(|m| !m.is_empty()), effort: Some(e.effort.clone()).filter(|x| !x.is_empty()), sid: sid.to_string(), ..Default::default() };
     let mut args = crate::core::engine::live_args(&o);
     args.extend(crate::core::db::mcp::session_args(&own_exe(), false, sid));
+    // Claude's browser here also for sessions the machine starts itself (automations, team tasks): no laptop needed
+    if crate::core::browser::enabled() && crate::core::browser::installed() { args = crate::core::browser::with_browser(args); }
     let (tx, _) = mpsc::unbounded_channel::<Msg>();
     let cred = cred_for(inner, &e.by_id)?;
     let account = match &cred { Cred::Key(_, who) => who.clone(), Cred::Login => "the server's login".to_string() };

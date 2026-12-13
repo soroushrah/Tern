@@ -231,14 +231,15 @@ pub fn msg_row(t: &Theme, m: &Msg, c: &RowCtx, cx: &mut App) -> Option<AnyElemen
             // below it on hover for the others (as Claude's own apps do)
             let row = div().flex().gap(px(4.)).child(small("rew", "Rewind").on_click(rew)).child(small("edit", "Edit").on_click(edit));
             div().w_full().flex().flex_col().items_end().relative().group(group.clone())
-                .when(acts, |d| d.pb(px(2.)))
+                .pb(px(2.))
                 .child(
                 div().id(eid(&c.sid, idx, "bubble")).capture_any_mouse_up(tap).relative().child(probe(format!("ub-{idx}"))).max_w(gpui_kit::relative(0.88)).px(px(14.)).py(px(10.)).bg(t.bubble).rounded_tl(px(14.)).rounded_tr(px(14.)).rounded_bl(px(14.)).rounded_br(px(4.))
                     .text_size(px(size)).line_height(px(size * 1.6)).text_color(t.tx)
                     .children(images.iter().filter_map(|u| image_of(u)).map(|im| gpui_kit::img(gpui_kit::ImageSource::Image(im)).max_w(px(180.)).max_h(px(120.)).rounded(px(8.)).mb(px(6.))))
                     .child(div().relative().child(probe(format!("{}:{}:u", c.sid, idx))).child(TextView::new(&md_state(&format!("{}:{}:u", c.sid, idx), &literal_md(text), &FIND_Q.with(|f| f.borrow().clone()), t, cx)).selectable(true)))
                     )
-                .child(if acts { row.mt(px(4.)).into_any_element() } else { div().absolute().bottom(px(-24.)).right(px(0.)).invisible().group_hover(group.clone(), |s| s.visible()).child(row).into_any_element() })
+                // always in the layout (the mouse reaches it without leaving the message), seen on hover or after a tap
+                .child(row.mt(px(4.)).when(!acts, |d| d.invisible().group_hover(group.clone(), |s| s.visible())))
                 .into_any_element()
         }
         Msg::Text { text, .. } => markdown(eid(&c.sid, c.idx, "md"), text, t, size, cx),
