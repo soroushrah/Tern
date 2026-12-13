@@ -126,7 +126,10 @@ pays). Settings → Remote → **Claude account on servers**:
 - A server gets only the key chosen for it, with its name, when this device connects (and at once after a change, if
   connected), and keeps it in memory only: after the server restarts, sessions that need it wait until a device of
   yours connects again. A change applies when a session's Claude starts next (a new session, or the next message after
-  it was ended); a running one keeps its account until then.
+  it was ended). When sessions you started on a connected server are running on the account used before, Settings
+  asks "<server> has N running sessions on the account used before. Restart them on <the new account>?" (what they
+  are doing now stops, subagents too; the conversations stay and your next message starts them on the new account)
+  with **Not now** and **Restart them**.
 - Each session says whose account it runs on in the session list: "Mac's key (Work client)", "the company key", or
   "the server's login".
 

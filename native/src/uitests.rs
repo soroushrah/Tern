@@ -7076,3 +7076,18 @@ fn each_server_gets_the_claude_key_chosen_for_it(cx: &mut TestAppContext) {
     assert_eq!(saved["claudeKeys"], json!(["Personal UI"]));
     cx.update(|cx| ws.update(cx, |w, _| { crate::core::claude_keys::remove(&mut w.saved.settings, "Personal UI"); }));
 }
+
+/// After a change of account, a server with sessions still running on the one before: Settings asks whether to
+/// restart them on the new one, says what stops, and Not now leaves them be.
+#[gpui_kit::test]
+fn settings_offer_to_restart_sessions_on_the_new_account(cx: &mut TestAppContext) {
+    let (h, ws) = open(cx, state(json!([{"kind":"user","text":"hi"}]), json!({})));
+    frame(cx, h);
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { w.remote.restart_asks = vec![("e".repeat(64), "Work server".into(), "your key \"Work client\"".into(), 2)]; w.open_overlay("settings", window, cx); })).unwrap();
+    frame(cx, h); click(cx, h, "set-tab-remote"); frame(cx, h);
+    assert!(drawn("rm-restart-0") && drawn("rm-restart-yes-0") && drawn("rm-restart-no-0"), "the question and its two answers");
+    click(cx, h, "rm-restart-no-0");
+    crate::ui::kit::PROBES.with(|p| p.borrow_mut().clear()); frame(cx, h);
+    assert!(cx.read(|cx| ws.read(cx).remote.restart_asks.is_empty()), "Not now: nothing restarted, the question is answered");
+    assert!(!drawn("rm-restart-0"), "and gone from Settings");
+}

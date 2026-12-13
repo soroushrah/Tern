@@ -541,6 +541,14 @@ async fn handle(inner: &Arc<Inner>, guest: &str, no: u64, tx: &mpsc::UnboundedSe
                 json!("Installing Chromium for Claude there (a minute or two): you get a notice when the browser is ready")
             } else { json!(blocking(move || crate::core::server::set_browser(on, |_| {})).await?) }
         }
+        // (0.7.5) this device's running sessions on another account than the one it chose now: listed (dry), or their
+        // Claude ended so the next message starts it on the new one (the conversation goes on; what runs now stops)
+        Op::Call { f, args } if f == "my_restart" => {
+            let stale = stale_sessions(inner, guest);
+            if args["dry"] != false { return Ok(json!({ "count": stale.len(), "titles": stale.iter().map(|x| x.1.clone()).collect::<Vec<_>>() })) }
+            for (sid, _) in &stale { end_session(inner, sid, sid, None); }
+            json!({ "count": stale.len() })
+        }
         Op::Call { f, args } if f == "my_zone" => { set_zone(inner, guest, args["tz"].as_str().unwrap_or("")); json!(true) }
         Op::Call { f, args } if f == "my_key" => {
             let k = args["key"].as_str().unwrap_or("").trim().to_string();
@@ -716,15 +724,8 @@ async fn handle(inner: &Arc<Inner>, guest: &str, no: u64, tx: &mpsc::UnboundedSe
         }
         Op::Stop { sid } => {
             let key = skey(inner, guest, &sid);
-            // a tab this machine opened, closed on a device: gone for every device
-            if let Some(t) = key.strip_prefix("srv/") { inner.tabs.lock().unwrap().retain(|x| x.tid != t); }
-            if let Some(mut s) = inner.sess.lock().unwrap().remove(&key) { s.stdin.take();
-                // every device showing it hears that it ended (it starts again, resuming, at the next message)
-                // (not to the device that asked: it knows, and may be starting it again already)
-                if !s.done { let seq = s.next + 1; fan_out(&mut s, &sid, seq, &SessEv::Exited(-1), Some(no)); }
-                if !s.done { if s.pty.is_some() { end_terminal(&mut s); } else { unsafe { libc::kill(s.pid as i32, libc::SIGTERM); } } } }
-            // a Claude a device ended (Stop, a restart, a rewind): its task ends as stopped
-            if key == sid { let (i, s2) = (inner.clone(), sid.clone()); std::thread::spawn(move || super::serverteam::session_stopped(&i, &s2)); }
+            // (not told to the device that asked: it knows, and may be starting it again already)
+            end_session(inner, &key, &sid, Some(no));
             json!(true)
         }
         Op::Attach { sid, after, epoch } => {
@@ -842,6 +843,24 @@ fn tool_reply(a: &serde_json::Value) {
 }
 
 // ---------------------------------------------------------------- whose Claude account a session uses (0.6.5)
+/// End a session's Claude (or a terminal): every device showing it hears that it ended; it starts again, resuming, at
+/// the next message.
+fn end_session(inner: &Arc<Inner>, key: &str, sid: &str, skip: Option<u64>) {
+    // a tab this machine opened, closed on a device: gone for every device
+    if let Some(t) = key.strip_prefix("srv/") { inner.tabs.lock().unwrap().retain(|x| x.tid != t); }
+    if let Some(mut s) = inner.sess.lock().unwrap().remove(key) { s.stdin.take();
+        if !s.done { let seq = s.next + 1; fan_out(&mut s, sid, seq, &SessEv::Exited(-1), skip); }
+        if !s.done { if s.pty.is_some() { end_terminal(&mut s); } else { unsafe { libc::kill(s.pid as i32, libc::SIGTERM); } } } }
+    // a Claude a device ended (Stop, a restart, a rewind, a new account): its task ends as stopped
+    if key == sid { let (i, s2) = (inner.clone(), sid.to_string()); std::thread::spawn(move || super::serverteam::session_stopped(&i, &s2)); }
+}
+/// This device's sessions whose Claude runs now on another account than the one it would start with: (sid, title).
+fn stale_sessions(inner: &Inner, device: &str) -> Vec<(String, String)> {
+    let want = match cred_for(inner, device) { Ok(Cred::Key(_, who)) => who, Ok(Cred::Login) => "the server's login".to_string(), Err(_) => return vec![] };
+    let reg = reg_load(&inner.dir);
+    let m = inner.sess.lock().unwrap();
+    reg.into_iter().filter(|e| e.by_id == device && !e.account.is_empty() && e.account != want && m.get(&e.sid).is_some_and(|s| !s.done && s.pty.is_none())).map(|e| (e.sid, if e.title.is_empty() { "a session".into() } else { e.title })).collect()
+}
 /// The credential Claude starts with: a device's own API key, the company key, or the machine's own login (only for
 /// its owner's devices: one person's subscription is not shared).
 pub(crate) enum Cred { Key(String, String), Login }

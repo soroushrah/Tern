@@ -2061,6 +2061,15 @@ done
             // company key (its Settings then offer no "off" for this server)
             let said = a.call(Op::Call { f: "my_key".into(), args: serde_json::json!({ "key": "sk-ant-test-WRK1", "label": "Work client" }) }).await.unwrap();
             assert_eq!((said["owner"].clone(), said["company"].clone()), (serde_json::json!(false), serde_json::json!(false)), "{said}");
+            // k2 still runs on the key before (no name): listed, then restarted on the new one when the person says so
+            let dry = a.call(Op::Call { f: "my_restart".into(), args: serde_json::json!({ "dry": true }) }).await.unwrap();
+            assert_eq!(dry["count"], 1, "{dry}");
+            let done = a.call(Op::Call { f: "my_restart".into(), args: serde_json::json!({ "dry": false }) }).await.unwrap();
+            assert_eq!(done["count"], 1, "{done}");
+            for _ in 0..100 { if ev.lock().unwrap().iter().any(|(s, x)| s == "k2" && matches!(x, SessEv::Exited(_))) { break } tokio::time::sleep(Duration::from_millis(30)).await; }
+            assert!(ev.lock().unwrap().iter().any(|(s, x)| s == "k2" && matches!(x, SessEv::Exited(_))), "k2's Claude ended (its next message starts it on the new key)");
+            let again = a.call(Op::Call { f: "my_restart".into(), args: serde_json::json!({ "dry": true }) }).await.unwrap();
+            assert_eq!(again["count"], 0, "nothing left on the old account: {again}");
             a.start("k3", vec![], root.clone(), String::new()).await.unwrap();
             for _ in 0..100 { if ev.lock().unwrap().iter().any(|(s, _)| s == "k3") { break } tokio::time::sleep(Duration::from_millis(30)).await; }
             let list = a.call(Op::Call { f: "sessions".into(), args: serde_json::json!({ "root": root }) }).await.unwrap();
