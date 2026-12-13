@@ -2100,6 +2100,21 @@ esac
             let mut a3 = super::serverauto2::get(&inner, &aid).unwrap(); a3.last_check = 1; let _ = std::fs::write(super::host::dir_of(&inner).join("agents/automations").join(format!("{aid}.json")), serde_json::to_vec(&a3).unwrap());
             super::serverauto2::tick(&inner);
             assert_eq!(super::serverruns::all(&inner).len(), 1, "never twice");
+            // (0.8.3) an MCP connector: a run gets only it, its reads allowed, its writes refused; no secret in a config
+            let m = call("conn_save", serde_json::json!({ "connector": { "name": "Tracker MCP", "kind": "mcp", "mcp": { "command": "tracker-mcp" }, "secrets": ["TOKEN"], "reads": ["list_tasks"], "writes": ["delete_task"] } })).await.unwrap();
+            let mid = m["id"].as_str().unwrap().to_string();
+            call("conn_secret_set", serde_json::json!({ "id": mid, "name": "TOKEN", "value": "m-s3cret" })).await.unwrap();
+            assert!(call("conn_save", serde_json::json!({ "connector": { "name": "Bad", "kind": "mcp", "mcp": { "command": "x", "env": { "TOKEN": "inline" } } } })).await.is_err(), "a secret in the MCP config is refused");
+            let am = super::serverauto2::save(&inner, serde_json::from_value(serde_json::json!({ "name": "With MCP", "root": root, "what": "x", "when": { "kind": "hand" }, "mcp": [mid] })).unwrap(), &a2.by, true).unwrap();
+            let ra = super::serverauto2::run_args(&inner, &am);
+            let cfg = std::fs::read_to_string(&ra[ra.iter().position(|x| x == "--mcp-config").unwrap() + 1]).unwrap();
+            assert!(ra.contains(&"--strict-mcp-config".to_string()) && ra.contains(&"mcp__tracker_mcp__list_tasks".to_string()) && ra.contains(&"mcp__tracker_mcp__delete_task".to_string()) && ra.iter().any(|x| x == "--disallowedTools"), "{ra:?}");
+            assert!(cfg.contains("--tern-connector") && !cfg.contains("m-s3cret"), "{cfg}");
+            // the trail of the first run
+            let first = super::serverruns::all(&inner).into_iter().find(|r| r.title == "Login fails").unwrap();
+            let tr = call("agents_trail", serde_json::json!({ "id": first.id })).await.unwrap();
+            let lines: Vec<String> = tr.as_array().unwrap().iter().map(|l| l["what"].as_str().unwrap_or("").to_string()).collect();
+            assert!(lines.iter().any(|l| l.starts_with("check")) && lines.iter().any(|l| l.starts_with("Sent reply")), "the trail says what happened and what went out: {lines:?}");
             // Claude's automation goes in Off
             let off = call("auto2_save", serde_json::json!({ "automation": { "name": "By Claude", "on": true, "root": root, "what": "x", "when": { "kind": "hand" } } })).await.unwrap();
             assert_eq!(off["on"], false, "made by Claude: saved Off");

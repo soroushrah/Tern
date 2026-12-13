@@ -253,6 +253,8 @@ pub enum Tools {
     Read(Vec<String>),
     /// exactly the tools named: an Act step
     Named(Vec<String>),
+    /// (0.8.3) "Let Claude look": no built-in tools, only this MCP config's servers and their read tools named
+    Mcp { config: String, reads: Vec<String> },
 }
 /// The read-only built-in tools a watcher always has.
 pub const READ_TOOLS: [&str; 5] = ["Read", "Grep", "Glob", "WebFetch", "WebSearch"];
@@ -263,6 +265,7 @@ pub fn tool_args(t: &Tools) -> Result<Vec<String>, String> {
     Ok(match t {
         Tools::None => vec!["--tools".into(), String::new(), "--strict-mcp-config".into(), "--permission-mode".into(), "dontAsk".into()],
         Tools::Read(extra) => { let mut a = vec!["--permission-mode".into(), "dontAsk".into(), "--allowedTools".into()]; a.extend(READ_TOOLS.iter().map(|x| x.to_string())); a.extend(named(extra)?); a }
+        Tools::Mcp { config, reads } => { let mut a = vec!["--tools".into(), String::new(), "--mcp-config".into(), config.clone(), "--strict-mcp-config".into(), "--permission-mode".into(), "dontAsk".into()]; let r = named(reads)?; if !r.is_empty() { a.push("--allowedTools".into()); a.extend(r); } a }
         Tools::Named(list) => {
             let list = named(list)?;
             if list.is_empty() { return Err("This step does not say which tools it may use, so it cannot act: name them (for example the MCP tool that adds a comment), or Fix with Claude".into()) }
@@ -595,6 +598,8 @@ mod safety_080 {
         assert_eq!(act, vec!["--permission-mode", "dontAsk", "--allowedTools", "mcp__tracker__add_comment"]);
         assert!(tool_args(&Tools::Named(vec![])).is_err(), "an Act step that names no tool does not run");
         assert!(tool_args(&Tools::Named(vec!["Bash; rm -rf /".into()])).is_err() && tool_args(&Tools::Read(vec!["--dangerously-skip-permissions\n".into()])).is_err(), "a tool name is a tool name");
+        let look = tool_args(&Tools::Mcp { config: "/a/look.json".into(), reads: vec!["mcp__tracker__list".into()] }).unwrap();
+        assert!(look.windows(2).any(|w| w[0] == "--tools" && w[1].is_empty()) && look.contains(&"--strict-mcp-config".to_string()) && look.contains(&"mcp__tracker__list".to_string()), "Let Claude look: no built-in tools, only that server's reads: {look:?}");
         for t in [Tools::None, Tools::Read(vec![]), Tools::Named(vec!["X".into()])] { assert!(!tool_args(&t).unwrap().iter().any(|a| a.contains("dangerously") || a == "bypassPermissions"), "{t:?}"); }
         // the arguments really reach Claude's command line (the call records them before it starts)
         let _ = claude_call("hi", None, "/", 10, &Tools::None);

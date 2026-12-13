@@ -7178,6 +7178,9 @@ fn a_machines_automations_and_what_waits_are_shown(cx: &mut TestAppContext) {
     assert!(drawn("ag2-onoff") && drawn("ag2-run"), "its page: On/Off and Run now");
     click(cx, h, &format!("ag2-conns-{mid}")); frame(cx, h);
     assert!(drawn("ag2-c-0") && drawn("ag2-try-0"), "the connector with Try it");
+    assert!(drawn("ag2-limits") && drawn("ag2-once-3") && drawn("ag2-sandbox"), "this machine's limits: runs at once, the reviewer, the sandbox");
+    click(cx, h, "ag2-conn-new"); frame(cx, h);
+    assert!(drawn("ag2-kind-command") && drawn("ag2-kind-mcp"), "a connector is a program or an MCP server");
     click(cx, h, &format!("ag2-new-{mid}")); frame(cx, h);
-    assert!(drawn("ag2-when-connector") && drawn("ag2-conn-c1") && drawn("ag2-reply-send") && drawn("ag2-save"), "the form");
+    assert!(drawn("ag2-when-connector") && drawn("ag2-when-look") && drawn("ag2-conn-c1") && drawn("ag2-reply-send") && drawn("ag2-ask-deny") && drawn("ag2-save"), "the form");
 }

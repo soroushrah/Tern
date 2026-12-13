@@ -51,6 +51,8 @@ pub struct RunRec {
     #[serde(default, skip_serializing_if = "String::is_empty")] pub automation: String,
     #[serde(default, skip_serializing_if = "Value::is_null")] pub card: serde_json::Value,
     #[serde(default)] pub out_done: bool,
+    /// (0.8.3) more arguments for its session's Claude (only its automation's MCP servers, the sandbox)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")] pub extra: Vec<String>,
 }
 use serde_json::Value;
 fn yes() -> bool { true }
@@ -66,9 +68,11 @@ pub struct Limits {
     /// the fresh reviewer on or off, and its model
     #[serde(default = "yes")] pub reviewer: bool,
     #[serde(default = "sonnet")] pub reviewer_model: String,
+    /// (0.8.3) Claude Code's Bash sandbox for runs (where this machine supports it)
+    #[serde(default)] pub sandbox: bool,
 }
 fn three() -> u32 { 3 } fn two() -> u32 { 2 } fn sixty() -> u32 { 60 } fn sonnet() -> String { "sonnet".into() }
-impl Default for Limits { fn default() -> Self { Limits { at_once: 3, per_person: 2, minutes: 60, reviewer: true, reviewer_model: "sonnet".into() } } }
+impl Default for Limits { fn default() -> Self { Limits { at_once: 3, per_person: 2, minutes: 60, reviewer: true, reviewer_model: "sonnet".into(), sandbox: false } } }
 
 fn dir(inner: &Inner) -> std::path::PathBuf { host::dir_of(inner).join("agents") }
 fn month(ms: u64) -> String { jiff::Timestamp::from_millisecond(ms as i64).map(|t| t.strftime("%Y-%m").to_string()).unwrap_or_else(|_| "0000-00".into()) }
@@ -97,7 +101,21 @@ pub fn all(inner: &Inner) -> Vec<RunRec> {
 pub fn get(inner: &Inner, id: &str) -> Option<RunRec> { all(inner).into_iter().find(|r| r.id == id) }
 fn edit(inner: &Inner, id: &str, f: impl FnOnce(&mut RunRec)) -> Option<RunRec> {
     let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let mut r = get(inner, id)?; f(&mut r); save(inner, &r); Some(r)
+    let mut r = get(inner, id)?; let (st, sg) = (r.status.clone(), r.stage.clone()); f(&mut r); save(inner, &r);
+    // the trail: every change of stage or state, with its note
+    if r.status != st || r.stage != sg { drop(_g); trail(inner, id, &format!("{} · {}{}", r.stage, r.status, if r.note.is_empty() { String::new() } else { format!(": {}", r.note) })); }
+    Some(r)
+}
+/// The run's trail (`agents/trail/<id>.jsonl`): what happened, when; never rewritten.
+pub fn trail(inner: &Inner, id: &str, what: &str) {
+    if !id.starts_with("r2-") || id.contains('/') { return }
+    use std::io::Write;
+    let p = dir(inner).join("trail").join(format!("{id}.jsonl")); if let Some(d) = p.parent() { let _ = std::fs::create_dir_all(d); }
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(p) { let _ = writeln!(f, "{}", serde_json::json!({ "t": team_now(), "what": what })); }
+}
+pub fn trail_of(inner: &Inner, id: &str) -> Vec<serde_json::Value> {
+    if !id.starts_with("r2-") || id.contains('/') { return vec![] }
+    std::fs::read_to_string(dir(inner).join("trail").join(format!("{id}.jsonl"))).unwrap_or_default().lines().filter_map(|l| serde_json::from_str(l).ok()).collect()
 }
 pub fn limits(inner: &Inner) -> Limits { std::fs::read(dir(inner).join("limits.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default() }
 pub fn set_limits(inner: &Inner, mut l: Limits) -> Limits {
@@ -108,13 +126,16 @@ pub fn set_limits(inner: &Inner, mut l: Limits) -> Limits {
 }
 
 /// A new run (Take): queued until there is room, then the engine starts it.
-pub fn task(inner: &Arc<Inner>, root: &str, title: &str, text: &str, by: &str, worktree: bool, model: &str) -> Result<RunRec, String> {
+pub fn task(inner: &Arc<Inner>, root: &str, title: &str, text: &str, by: &str, worktree: bool, model: &str) -> Result<RunRec, String> { task_with(inner, root, title, text, by, worktree, model, "", Value::Null, vec![]) }
+/// The same for an automation's card: which automation, the card, and its session's extra arguments.
+#[allow(clippy::too_many_arguments)]
+pub fn task_with(inner: &Arc<Inner>, root: &str, title: &str, text: &str, by: &str, worktree: bool, model: &str, automation: &str, card: Value, extra: Vec<String>) -> Result<RunRec, String> {
     if text.trim().is_empty() { return Err("Say what Claude should do".into()) }
     if !std::path::Path::new(root).is_dir() { return Err(format!("No project folder {root} on this machine")) }
     // its own worktree needs a git repository: a folder without one works in place
     let worktree = worktree && std::path::Path::new(root).join(".git").exists();
     let title: String = if title.trim().is_empty() { text.split_whitespace().take(6).collect::<Vec<_>>().join(" ") } else { title.trim().to_string() }.chars().take(60).collect();
-    let r = RunRec { id: format!("r2-{}", crate::core::store::uid()), root: root.into(), title, text: text.into(), by: by.into(), stage: "take".into(), status: "queued".into(), created: team_now(), worktree, model: model.into(), note: "Waiting its turn".into(), ..Default::default() };
+    let r = RunRec { id: format!("r2-{}", crate::core::store::uid()), root: root.into(), title, text: text.into(), by: by.into(), stage: "take".into(), status: "queued".into(), created: team_now(), worktree, model: model.into(), note: "Waiting its turn".into(), automation: automation.into(), card, extra, ..Default::default() };
     { let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner()); save(inner, &r); }
     let i = inner.clone(); std::thread::spawn(move || step(&i));
     Ok(r)
@@ -163,10 +184,10 @@ pub fn step(inner: &Arc<Inner>) {
                 working += 1;
                 let model = if r.model.is_empty() { String::new() } else { r.model.clone() };
                 match team::new_session(inner, &r.root, &r.title, &model, "", "acceptEdits", "run", &r.by, None, r.worktree) {
-                    Ok(sid) => match team::send_dev(inner, &r.root, "", &sid, &r.title, &brief(r), &r.by, Some(r.id.clone())) {
+                    Ok(sid) => { let mut extra = r.extra.clone(); if limits(inner).sandbox && !extra.iter().any(|x| x == "--settings") { extra.extend(["--settings".to_string(), serde_json::json!({ "sandbox": { "enabled": true } }).to_string()]); } host::reg_set_extra(inner, &sid, &extra); match team::send_dev(inner, &r.root, "", &sid, &r.title, &brief(r), &r.by, Some(r.id.clone())) {
                         Ok(t) => { edit(inner, &r.id, |x| { x.sid = sid.clone(); x.task = t.id.clone(); x.status = "working".into(); x.stage = "plan".into(); x.started = now; x.note = "Planning, then working".into(); }); }
                         Err(e) => { edit(inner, &r.id, |x| { x.status = "failed".into(); x.ended = now; x.note = e.clone(); }); }
-                    },
+                    } },
                     Err(e) => { edit(inner, &r.id, |x| { x.status = "failed".into(); x.ended = now; x.note = e.clone(); }); }
                 }
             }
@@ -176,6 +197,12 @@ pub fn step(inner: &Arc<Inner>) {
                 let st = team::load(inner, &r.root);
                 let t = st.tasks.iter().find(|t| t.id == r.task);
                 let status = if waiting { "needs" } else { "working" };
+                // (0.8.3) an automation set to deny what it was not allowed: answered no, and said in its trail
+                if waiting && !r.automation.is_empty() && super::serverauto2::get(inner, &r.automation).is_some_and(|a| a.on_ask == "deny") {
+                    let _ = host::answer_waiting(inner, &r.sid, false, &Value::Null, Some("Not allowed for this automation (it never asks): do without it, or say in your report what you could not do."));
+                    trail(inner, &r.id, "A permission was asked: denied (this automation never asks)");
+                    continue
+                }
                 if r.minutes_over(&l, now) { stop_run(inner, &r.id, &format!("Stopped after {} minutes (the time limit)", l.minutes)); continue }
                 match t.map(|t| t.status.as_str()) {
                     Some("done") | Some("failed") => {
@@ -284,7 +311,7 @@ mod tests {
         assert_eq!(verdict("Looks fine to me"), None);
         let r = RunRec { text: "Fix the login".into(), ..Default::default() };
         assert!(review_brief(&r, "done", "+x").contains("READY or NEEDS CHANGES") && brief(&r).starts_with("Fix the login"));
-        let l = set_limits_for_test(Limits { at_once: 40, per_person: 0, minutes: 1, reviewer: true, reviewer_model: "opus".into() });
+        let l = set_limits_for_test(Limits { at_once: 40, per_person: 0, minutes: 1, reviewer: true, reviewer_model: "opus".into(), sandbox: false });
         assert_eq!((l.at_once, l.per_person, l.minutes), (8, 1, 5));
     }
     fn set_limits_for_test(mut l: Limits) -> Limits { l.at_once = l.at_once.clamp(1, 8); l.per_person = l.per_person.clamp(1, 8); l.minutes = l.minutes.clamp(5, 24 * 60); l }

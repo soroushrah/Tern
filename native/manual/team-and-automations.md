@@ -415,6 +415,20 @@ goes out), a **card** (one piece of work, always the same shape: id, version, ti
   (a reply on the card that started the run, by default), **ask** (it waits under Needs you with the exact text:
   **Send** / **Drop**; a message to a room or person asks by default), **never**. An answer typed in a chat app
   approves nothing.
+- **MCP connectors** (0.8.3): Add connector → kind **An MCP server**: its command and arguments (`npx -y some-mcp`)
+  or its https address, its secrets' names (no secret in the config: Tern starts the server through its own wrapper,
+  `--tern-connector run <id>` / `headers <id>`, which adds them on the machine), its tools that only read and its tools
+  that change something. An automation lists **MCP servers its runs may use**: a run gets only those
+  (`--strict-mcp-config`: no other MCP server of the machine, no claude.ai connector), their read tools allowed, their
+  changing tools refused unless the automation allows them (`mcp_writes`). **Let Claude look** (When): a small Claude
+  call with no built-in tools and only that MCP server's read tools looks for new cards every N minutes (10 by
+  default) and answers with a list; it costs a small model call per look. **A permission its runs ask**: Ask me (Needs
+  you) or Deny it (answered no at once, said in the trail). On the Connectors page, **THIS MACHINE** (its owner):
+  runs at once (1, 2, 3, 5, 8), "A second Claude reviews", "Sandbox for runs" (Claude Code's Bash sandbox: commands
+  stay in the run's folder; a build that writes elsewhere may need its folders listed).
+- **The trail** (0.8.3): on an automation's page, tapping a run shows what happened, when: each stage, a permission
+  denied, what was sent or held and who decided (`agents_trail` {id}; kept in `agents/trail/<run>.jsonl`, never
+  rewritten).
 - Everything stops at once: `auto2_pause` (the machine's owner). Files on the machine: `agents/connectors.json`,
   `agents/secrets.json` (0600), `agents/automations/<id>.json`, `agents/seen/<automation>.log`, `agents/outbox/`.
 - The automations of before (flows of steps, on this Mac or a server) keep working as they are, under AUTOMATIONS.

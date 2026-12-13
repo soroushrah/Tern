@@ -123,6 +123,8 @@ pub struct RegEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")] pub wt: Option<crate::core::store::Worktree>,
     /// whose account it runs on, as said to people ("Ann's key", "the company key", "the server's login")
     #[serde(default)] pub account: String,
+    /// (0.8.3) more arguments for its Claude (a run: only its automation's MCP servers, the sandbox)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")] pub extra: Vec<String>,
 }
 const REG_MAX: usize = 500;
 fn reg_path(dir: &std::path::Path) -> PathBuf { dir.join("sessions.json") }
@@ -203,6 +205,8 @@ fn forget_ended(inner: &Inner) {
     inner.tabs.lock().unwrap().retain(|t| m.contains_key(&srv_key(&t.tid)));
 }
 /// This Tern's own program, for Claude's Tern tools started here (a guest names the Mac app's usual place).
+/// This program's path (a run's MCP servers are started through it, with their secrets).
+pub fn own_exe_pub() -> String { own_exe() }
 fn own_exe() -> String { std::env::var("TERN_DB_MCP_BIN").unwrap_or_else(|_| std::env::current_exe().map(|p| p.to_string_lossy().to_string()).unwrap_or_default()) }
 pub const MAC_APP_EXE: &str = "/Applications/Tern.app/Contents/MacOS/Tern";
 /// The guest's arguments with Tern's program as it is on this machine (Linux, a Mac with Tern elsewhere, a test).
@@ -561,6 +565,7 @@ async fn handle(inner: &Arc<Inner>, guest: &str, no: u64, tx: &mpsc::UnboundedSe
             let s = |k: &str| args[k].as_str().unwrap_or("").to_string();
             json!(super::serverruns::task(inner, &s("root"), &s("title"), &s("text"), guest, args["worktree"] != false, &s("model"))?)
         }
+        Op::Call { f, args } if f == "agents_trail" => json!(super::serverruns::trail_of(inner, args["id"].as_str().unwrap_or(""))),
         Op::Call { f, args } if f == "agents_act" => json!(super::serverruns::act(inner, args["id"].as_str().unwrap_or(""), args["op"].as_str().unwrap_or(""), guest)?),
         Op::Call { f, args } if f == "agents_limits" => {
             if args["limits"].is_object() {
@@ -1019,6 +1024,7 @@ pub(crate) fn start_session(inner: &Arc<Inner>, sid: &str) -> Result<(), String>
         model: Some(e.model.clone()).filter(|m| !m.is_empty()), effort: Some(e.effort.clone()).filter(|x| !x.is_empty()), sid: sid.to_string(), ..Default::default() };
     let mut args = crate::core::engine::live_args(&o);
     args.extend(crate::core::db::mcp::session_args(&own_exe(), false, sid));
+    args.extend(e.extra.iter().cloned());
     // Claude's browser here also for sessions the machine starts itself (automations, team tasks): no laptop needed
     if crate::core::browser::enabled() && crate::core::browser::installed() { args = crate::core::browser::with_browser(args); }
     let (tx, _) = mpsc::unbounded_channel::<Msg>();
@@ -1052,6 +1058,8 @@ pub(crate) fn dir_of(inner: &Inner) -> &std::path::Path { &inner.dir }
 pub(crate) fn sess_cost(inner: &Inner, sid: &str) -> f64 { inner.sess.lock().unwrap().get(sid).and_then(|s| s.convo.as_ref().map(|c| c.cost)).unwrap_or(0.0) }
 /// A session works in this folder from now on (a run's reviewer reads where the run's work is).
 pub(crate) fn reg_set_cwd(inner: &Inner, sid: &str, cwd: &str) { reg_touch(inner, sid, |e| e.cwd = cwd.to_string()); }
+/// A session's extra Claude arguments (set before it starts).
+pub(crate) fn reg_set_extra(inner: &Inner, sid: &str, extra: &[String]) { let x = extra.to_vec(); reg_touch(inner, sid, |e| e.extra = x); }
 /// Remove a session's own worktree (and its branch), only one Tern made.
 pub(crate) fn wt_remove_of(inner: &Inner, sid: &str) -> Result<(), String> {
     let e = reg_load(&inner.dir).into_iter().find(|e| e.sid == sid).ok_or("No such session")?;

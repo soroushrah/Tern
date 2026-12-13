@@ -45,6 +45,9 @@ pub struct AgentsState {
     pub form: Option<crate::ui::agents2::Form2>,
     pub secret_input: Option<Entity<InputState>>,
     pub tried: Option<Result<Vec<String>, String>>,
+    /// (0.8.3) a run's trail shown (run id, its lines); each machine's limits
+    pub trail: Option<(String, Vec<String>)>,
+    pub limits: std::collections::HashMap<String, crate::core::remote::serverruns::Limits>,
     pub building: bool,
     /// the Inbox shows its done items too
     pub show_done: bool,

@@ -31,6 +31,11 @@ pub struct Connector {
     #[serde(default)] pub url: String,
     /// the names of its secrets (their values stay in the secret store)
     #[serde(default)] pub secrets: Vec<String>,
+    /// (0.8.3) an MCP server: its config as in Claude Code's .mcp.json ({command, args} or {type: "http", url}); its
+    /// tools that only read (allowed for runs) and those that change something (off unless an automation turns them on)
+    #[serde(default, skip_serializing_if = "Value::is_null")] pub mcp: Value,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")] pub reads: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")] pub writes: Vec<String>,
     #[serde(default)] pub by: String,
 }
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -93,6 +98,13 @@ pub struct Auto2 {
     #[serde(default)] pub people: Vec<String>,
     /// new runs per hour at most
     #[serde(default = "ten")] pub per_hour: u32,
+    /// (0.8.3) MCP connectors its runs get (only these: no other MCP server of the machine), whether their tools that
+    /// change something are allowed, and what a permission its runs ask does: "ask" (Needs you) or "deny"
+    #[serde(default, skip_serializing_if = "Vec::is_empty")] pub mcp: Vec<String>,
+    #[serde(default)] pub mcp_writes: bool,
+    #[serde(default = "ask")] pub on_ask: String,
+    /// "Let Claude look" (when.kind "look"): what a small read-only Claude call checks with the MCP connector
+    #[serde(default, skip_serializing_if = "String::is_empty")] pub look: String,
     #[serde(default)] pub last_check: u64,
     #[serde(default)] pub mark: String,
     #[serde(default)] pub last_error: String,
@@ -125,7 +137,8 @@ pub fn conn_save(inner: &Inner, mut c: Connector, by: &str) -> Result<Connector,
     match c.kind.as_str() {
         "command" => { if c.program.trim().is_empty() { return Err("Say which program it runs (a script or a CLI on this machine)".into()) } }
         "web" => { if !(c.url.starts_with("https://") || c.url.starts_with("http://127.0.0.1") || c.url.starts_with("http://localhost")) { return Err("A web address must be https:// (or this machine's own http://127.0.0.1)".into()) } }
-        k => return Err(format!("A connector is a command or a web address, not \"{k}\"")),
+        "mcp" => { if !(c.mcp["command"].is_string() || c.mcp["url"].is_string()) { return Err("An MCP server needs its command (and args) or its url, as in .mcp.json".into()) } if c.mcp.to_string().contains("\"env\"") || c.mcp.to_string().contains("\"headers\"") { return Err("Put no secret in the MCP config: list the secrets' names, Tern gives them to the server when it starts".into()) } }
+        k => return Err(format!("A connector is a command, a web address or an MCP server, not \"{k}\"")),
     }
     for s in &c.secrets { if !s.chars().all(|x| x.is_ascii_uppercase() || x.is_ascii_digit() || x == '_') || s.is_empty() { return Err(format!("\"{s}\" is not a secret's name (CAPITALS_AND_DIGITS)")) } }
     let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -219,10 +232,13 @@ pub fn save(inner: &Inner, mut a: Auto2, by: &str, person: bool) -> Result<Auto2
     match a.when.kind.as_str() {
         "connector" => { if !connectors(inner).iter().any(|c| c.id == a.when.connector) { return Err("Pick one of the connectors".into()) } if a.when.every_min == 0 { a.when.every_min = 5; } a.when.every_min = a.when.every_min.max(1); }
         "web" => { if a.when.token.len() < 16 { a.when.token = crate::core::automation::random_hex(16); } if a.when.secret.is_empty() { a.when.secret = crate::core::automation::random_hex(24); } }
+        "look" => { if !connectors(inner).iter().any(|c| c.id == a.when.connector && c.kind == "mcp") { return Err("Let Claude look needs one of the MCP connectors".into()) } if a.look.trim().is_empty() { return Err("Say what Claude should look for".into()) } if a.when.every_min == 0 { a.when.every_min = 10; } }
         "time" => { if !a.when.at.is_empty() && !crate::core::automation::valid_at(&a.when.at) { return Err(format!("\"{}\" is not a time of the day (HH:MM)", a.when.at)) } if a.when.at.is_empty() && a.when.every_min == 0 { return Err("Say when: a time (HH:MM) or every N minutes".into()) } }
         "hand" => {}
-        k => return Err(format!("When is a connector's cards, a web address, a time or by hand, not \"{k}\"")),
+        k => return Err(format!("When is a connector's cards, Let Claude look, a web address, a time or by hand, not \"{k}\"")),
     }
+    if !matches!(a.on_ask.as_str(), "ask" | "deny") { a.on_ask = "ask".into(); }
+    for id in &a.mcp { if !connectors(inner).iter().any(|c| &c.id == id && c.kind == "mcp") { return Err(format!("{id} is not one of the MCP connectors")) } }
     for r in &a.then_rules() { if !matches!(r.as_str(), "send" | "ask" | "never") { return Err(format!("\"{r}\" is not send, ask or never")) } }
     let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if a.id.is_empty() { a.id = format!("a{}", crate::core::store::uid()); a.created = now(); }
@@ -283,7 +299,58 @@ fn start_run(inner: &Arc<Inner>, a: &Auto2, c: &Card) {
     let item = crate::core::automation::Item { id: c.id.clone(), title: c.title.clone(), text: c.text.clone(), url: c.url.clone() };
     let text = format!("{}\n\n{}", a.what.trim(), crate::core::automation::card_block(&item));
     let title = if c.title.is_empty() { a.name.clone() } else { c.title.clone() };
-    if let Ok(r) = runs::task(inner, &a.root, &title, &text, &a.by, true, "") { runs::link(inner, &r.id, &a.id, c); }
+    let extra = run_args(inner, a);
+    let _ = runs::task_with(inner, &a.root, &title, &text, &a.by, true, "", &a.id, serde_json::to_value(c).unwrap_or_default(), extra);
+}
+/// A server's name in Claude's tool names (mcp__<name>__<tool>).
+pub fn slug(name: &str) -> String { let s: String = name.to_lowercase().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect(); s.trim_matches('_').chars().take(30).collect() }
+/// The MCP config of these connectors: each started through Tern's wrapper (which adds its secrets), none written.
+pub fn mcp_config(exe: &str, conns: &[Connector]) -> Value {
+    let mut servers = serde_json::Map::new();
+    for c in conns.iter().filter(|c| c.kind == "mcp") {
+        let v = if c.mcp["url"].is_string() { json!({ "type": c.mcp["type"].as_str().unwrap_or("http"), "url": c.mcp["url"], "headersHelper": format!("{exe} --tern-connector headers {}", c.id) }) }
+            else { json!({ "command": exe, "args": ["--tern-connector", "run", c.id] }) };
+        servers.insert(slug(&c.name), v);
+    }
+    json!({ "mcpServers": servers })
+}
+/// The extra arguments of an automation's runs: only its MCP servers (`--strict-mcp-config`), their read tools allowed,
+/// their changing tools refused unless it allows them; the sandbox when the machine turns it on.
+pub fn run_args(inner: &Inner, a: &Auto2) -> Vec<String> {
+    let mut args = vec![];
+    let conns: Vec<Connector> = connectors(inner).into_iter().filter(|c| a.mcp.contains(&c.id) && c.kind == "mcp").collect();
+    if !conns.is_empty() {
+        let p = base(inner).join("mcp").join(format!("{}.json", a.id));
+        write(&p, &mcp_config(&host::own_exe_pub(), &conns));
+        args.extend(["--mcp-config".to_string(), p.to_string_lossy().to_string(), "--strict-mcp-config".into()]);
+        let reads: Vec<String> = conns.iter().flat_map(|c| c.reads.iter().map(move |t| format!("mcp__{}__{t}", slug(&c.name)))).collect();
+        if !reads.is_empty() { args.push("--allowedTools".into()); args.push(reads.join(",")); }
+        let writes: Vec<String> = conns.iter().flat_map(|c| c.writes.iter().map(move |t| format!("mcp__{}__{t}", slug(&c.name)))).collect();
+        if !writes.is_empty() && !a.mcp_writes { args.push("--disallowedTools".into()); args.push(writes.join(",")); }
+    } else { args.push("--strict-mcp-config".into()); }
+    if runs::limits(inner).sandbox { args.extend(["--settings".to_string(), json!({ "sandbox": { "enabled": true } }).to_string()]); }
+    args
+}
+/// `--tern-connector run <id>` / `headers <id>`: started by Claude Code for a run, in place of the MCP server; it reads
+/// the connector's secrets on this machine and starts the real server with them (or prints its headers).
+pub fn connector_main(dir: &std::path::Path, args: &[String]) -> i32 {
+    let (verb, id) = (args.first().map(String::as_str).unwrap_or(""), args.get(1).map(String::as_str).unwrap_or(""));
+    let conns: Vec<Connector> = read(&dir.join("agents").join("connectors.json")).unwrap_or_default();
+    let Some(c) = conns.into_iter().find(|c| c.id == id) else { eprintln!("no such connector"); return 2 };
+    let m: Value = read(&dir.join("agents").join("secrets.json")).unwrap_or(json!({}));
+    let sec: Vec<(String, String)> = m[id].as_object().map(|o| o.iter().filter_map(|(k, v)| v.as_str().map(|v| (k.clone(), v.to_string()))).collect()).unwrap_or_default();
+    match verb {
+        "headers" => { let mut h = serde_json::Map::new(); for (k, v) in &sec { if k == "TOKEN" { h.insert("Authorization".into(), json!(format!("Bearer {v}"))); } else { h.insert(k.replace('_', "-"), json!(v)); } } println!("{}", Value::Object(h)); 0 }
+        "run" => {
+            use std::os::unix::process::CommandExt;
+            let Some(cmd) = c.mcp["command"].as_str() else { eprintln!("not a command"); return 2 };
+            let args: Vec<String> = c.mcp["args"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default();
+            let mut p = std::process::Command::new(cmd); p.args(args);
+            for (k, v) in &sec { p.env(k, v); }
+            let e = p.exec(); eprintln!("{}: {e}", c.name); 1
+        }
+        _ => { eprintln!("usage: --tern-connector run|headers <id>"); 2 }
+    }
 }
 /// What goes out for a run that is ready: the reply, the fields, the pull request, the message, by each rule.
 pub fn results(inner: &Arc<Inner>) {
@@ -301,6 +368,7 @@ pub fn results(inner: &Arc<Inner>) {
         for (verb, input, rule) in acts {
             let mut o = Out { id: format!("o{}", crate::core::store::uid()), automation: a.id.clone(), run: r.id.clone(), verb: verb.clone(), input, state: "held".into(), note: String::new(), created: now() };
             if rule == "send" { deliver(inner, &a, &mut o); }
+            runs::trail(inner, &r.id, &format!("{} {}: {}{}", match o.state.as_str() { "sent" => "Sent", "held" => "Waiting for you:", "failed" => "Could not send", s => s }, o.verb, o.input["text"].as_str().or(o.input["to"].as_str()).unwrap_or("").chars().take(500).collect::<String>(), if o.note.is_empty() { String::new() } else { format!(" ({})", o.note) }));
             write(&base(inner).join("outbox").join(format!("{}.json", o.id)), &o);
         }
         runs::mark_out(inner, &r.id);
@@ -330,6 +398,7 @@ pub fn out_act(inner: &Arc<Inner>, id: &str, op: &str, by: &str) -> Result<Strin
         _ => return Err(format!("Unknown action {op}")),
     }
     write(&p, &o);
+    if !o.run.is_empty() { runs::trail(inner, &o.run, &format!("{} {} ({} by {})", if o.state == "sent" { "Sent" } else { "Dropped" }, o.verb, op, &by[..by.len().min(8)])); }
     Ok(o.state.clone())
 }
 /// Look at a connector once: the cards it gives now (nothing starts, nothing is marked seen).
@@ -350,6 +419,19 @@ pub fn tick(inner: &Arc<Inner>) {
                 let Some(c) = connectors(inner).into_iter().find(|x| x.id == a.when.connector) else { a.last_error = "Its connector is gone".into(); put(inner, &a); continue };
                 match call(inner, &c, "list", &json!({ "since": a.mark })) {
                     Ok(lines) => { let (cards, mark) = cards_of(&lines); for c in &cards { take(inner, &a, c, first); } if let Some(m) = mark { a.mark = m; } a.last_error.clear(); put(inner, &a); }
+                    Err(e) => { a.last_error = e; put(inner, &a); }
+                }
+            }
+            "look" if t.saturating_sub(a.last_check) >= a.when.every_min.max(1) as u64 * 60_000 => {
+                let first = a.last_check == 0;
+                a.last_check = t; put(inner, &a);
+                let Some(c) = connectors(inner).into_iter().find(|x| x.id == a.when.connector && x.kind == "mcp") else { a.last_error = "Its MCP connector is gone".into(); put(inner, &a); continue };
+                let p = base(inner).join("mcp").join(format!("look-{}.json", a.id));
+                write(&p, &mcp_config(&host::own_exe_pub(), std::slice::from_ref(&c)));
+                let reads: Vec<String> = c.reads.iter().map(|x| format!("mcp__{}__{x}", slug(&c.name))).collect();
+                let tools = crate::core::automation::Tools::Mcp { config: p.to_string_lossy().to_string(), reads };
+                match crate::core::automation::claude_call_with(&crate::core::automation::watch_prompt(&a.look), None, &a.root, 300, &[], false, &tools).and_then(|(text, _)| crate::core::automation::watch_items(&text)) {
+                    Ok(items) => { for i in items { let c = Card { id: i.id, title: i.title, text: i.text, url: i.url, ..Default::default() }; take(inner, &a, &c, first); } a.last_error.clear(); put(inner, &a); }
                     Err(e) => { a.last_error = e; put(inner, &a); }
                 }
             }
@@ -406,5 +488,23 @@ mod tests {
         assert!(!passes(&[Rule { field: "status".into(), op: "is".into(), value: "Done".into() }], &c));
         let (cards, mark) = cards_of(&[json!({"id": "a", "title": "A"}), json!({"id": 7, "title": "B"}), json!({"junk": true}), json!({"mark": "m2"})]);
         assert_eq!((cards.len(), cards[1].id.as_str(), mark.as_deref()), (2, "7", Some("m2")));
+    }
+    /// (0.8.3) An MCP connector's config names no secret: each server is started through Tern's wrapper, which reads
+    /// the secrets on the machine and gives them to the real server (or prints an http server's headers).
+    #[test]
+    fn mcp_servers_get_their_secrets_only_through_the_wrapper() {
+        let c = Connector { id: "c1".into(), name: "Our Tracker".into(), kind: "mcp".into(), mcp: json!({"command": "npx", "args": ["-y", "tracker-mcp"]}), secrets: vec!["TOKEN".into()], ..Default::default() };
+        let h = Connector { id: "c2".into(), name: "Docs".into(), kind: "mcp".into(), mcp: json!({"type": "http", "url": "https://docs.example/mcp"}), secrets: vec!["TOKEN".into()], ..Default::default() };
+        let cfg = mcp_config("/opt/tern/tern-server", &[c.clone(), h.clone()]);
+        assert_eq!(cfg["mcpServers"]["our_tracker"], json!({"command": "/opt/tern/tern-server", "args": ["--tern-connector", "run", "c1"]}));
+        assert_eq!(cfg["mcpServers"]["docs"]["headersHelper"], "/opt/tern/tern-server --tern-connector headers c2");
+        let dir = std::env::temp_dir().join(format!("tern-wrap-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(dir.join("agents"));
+        std::fs::write(dir.join("agents/connectors.json"), serde_json::to_vec(&vec![c, h]).unwrap()).unwrap();
+        std::fs::write(dir.join("agents/secrets.json"), json!({"c2": {"TOKEN": "tok-9"}}).to_string()).unwrap();
+        assert!(!cfg.to_string().contains("tok-9"), "no secret in the config Claude reads");
+        assert_eq!(connector_main(&dir, &["headers".into(), "nope".into()]), 2, "an unknown connector");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(slug("Our Tracker!"), "our_tracker");
     }
 }
