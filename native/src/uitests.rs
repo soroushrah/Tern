@@ -7001,3 +7001,23 @@ fn every_rail_button_hides_its_view_on_a_second_click(cx: &mut TestAppContext) {
         assert!(center(cx) == Center::Editor, "{b} clicked again hides its view");
     }
 }
+
+/// A note in the chat stays inside the chat (reported: a finished background command's note carried the whole command,
+/// many long lines, and ran past both sides of the chat, cut off at the left edge). It is one line, cut with "…".
+#[gpui_kit::test]
+fn a_long_note_stays_inside_the_chat(cx: &mut TestAppContext) {
+    let cmd = "cd repos/shop-api-T-20261213-04-play-partner-guide-api && git add -A && git commit -q -m \"T-20261213-04 amend-2: immutable partners.is_review_demo (never buyer-visible, cannot sign), dish by id 404 for not-orderable vendors\nspec + module doc.\" && git log --oneline | head -1; W=/Users/someone/Projects/shop/office/tasks/T-20261213-04-play-partner-guide/30-work; office/bin/gates repos/shop-cater --out $W/amend3 > /tmp/gates.out 2>&1; echo done";
+    let (h, ws) = open(cx, state(json!([{"kind":"user","text":"go"}, {"kind":"notice","text": format!("Background command \"{cmd}\" completed (exit code 0)")}, {"kind":"text","text":"Done."}]), json!({})));
+    frame(cx, h); frame(cx, h);
+    let note = probe_at("s:1:note").expect("the note");
+    let chat = cx.read(|cx| ws.read(cx).panes_ui["s"].scroller.clone());
+    let _ = chat;
+    let win = cx.update_window(h, |_, window, _| window.viewport_size()).unwrap();
+    assert!(note.size.height < px(30.), "one line: {:?}", note.size);
+    assert!(note.origin.x >= px(0.) && note.origin.x + note.size.width <= win.width, "inside the window: {:?} (window {:?})", note, win);
+    // as wide as a short note's row: the column, not the text
+    let (h2, _ws2) = open(cx, state(json!([{"kind":"user","text":"go"}, {"kind":"notice","text": "Interrupted"}, {"kind":"text","text":"Done."}]), json!({})));
+    frame(cx, h2); frame(cx, h2);
+    let short = probe_at("s:1:note").expect("the short note");
+    assert!(note.size.width <= short.size.width + px(1.), "no wider than the chat's column: {:?} (a short note's row: {:?})", note.size, short.size);
+}

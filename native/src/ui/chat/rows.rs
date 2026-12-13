@@ -325,7 +325,11 @@ pub fn msg_row(t: &Theme, m: &Msg, c: &RowCtx, cx: &mut App) -> Option<AnyElemen
                 .child(tact("fork", "Fork").on_click(act(&c.ws, move |w, _, cx| w.fork_session(&s3, cx))))
                 .into_any_element()
         }
-        Msg::Notice { text } => div().w_full().flex().justify_center().text_size(px(12.5)).text_color(t.fa).py(px(2.)).child(text.clone()).into_any_element(),
+        // one line inside the chat, cut with "…" (a finished background command's note carries the whole command:
+        // many long lines, which ran past both sides of the chat); the full command stays in its tool card
+        Msg::Notice { text } => { let one: String = text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(400).collect();
+            div().relative().child(crate::ui::kit::probe(format!("{}:{}:note", c.sid, c.idx))).w_full().min_w_0().flex().justify_center().text_size(px(12.5)).text_color(t.fa).py(px(2.))
+                .child(div().min_w_0().max_w_full().overflow_hidden().whitespace_nowrap().text_ellipsis().child(one)).into_any_element() }
         Msg::Error { text } => div().w_full().px(px(10.)).py(px(8.)).rounded(px(10.)).bg(t.del_bg).border_1().border_color(t.red).text_color(t.red).text_size(px(13.)).child(gpui_base::SelectableText::new(eid(&c.sid, c.idx, "err"), text.clone())).into_any_element(),
         Msg::Checkpoint { files, restored, .. } => {
             let (sid, idx) = (c.sid.clone(), c.idx); let s2 = sid.clone();
