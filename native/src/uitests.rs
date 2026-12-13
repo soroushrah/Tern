@@ -2255,6 +2255,23 @@ esac
     assert!(calls.contains("codespace ssh -c shop-x1 -- export TERN_SERVER_DIR=/workspaces/.tern-server"), "{calls}");
 }
 
+/// Touch (0.7.0): your last message shows Rewind and Edit without a mouse over it; a tap on an older one shows its own.
+#[gpui_kit::test]
+fn a_messages_buttons_show_by_touch(cx: &mut TestAppContext) {
+    let (h, ws) = open(cx, state(json!([{"kind":"user","text":"first question"},{"kind":"text","text":"an answer"},{"kind":"user","text":"second question"},{"kind":"text","text":"another"}]), json!({})));
+    frame(cx, h); frame(cx, h);
+    let has = |k: &str| crate::ui::kit::PROBES.with(|p| p.borrow().contains_key(k));
+    let shown = |cx: &mut TestAppContext| { crate::ui::kit::PROBES.with(|p| p.borrow_mut().clear()); frame(cx, h); };
+    shown(cx);
+    assert!(has("ua-edit-2") && has("ua-rew-2"), "the last message's buttons show without hovering");
+    assert!(!has("ua-edit-0"), "an older one's stay out of the way");
+    // a tap on the older message
+    click(cx, h, "ub-0");
+    assert!(cx.read(|cx| ws.read(cx).panes_ui.values().any(|u| u.tapped == Some(0))), "the tap reached the message");
+    shown(cx);
+    assert!(has("ua-edit-0") && has("ua-rew-0"), "after a tap its buttons show");
+}
+
 /// Connect to a Mac: paste its ID, it lets you in, pick a folder on it; its files show in the tree, open, and save
 /// back to the other Mac.
 #[gpui_kit::test]

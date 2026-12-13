@@ -24,7 +24,7 @@ impl AskUi {
 }
 
 /// What a row needs besides the message.
-pub struct RowCtx { pub sid: String, pub idx: usize, pub ws: WeakEntity<Workspace>, pub live: bool, pub expand: bool, pub open: HashMap<String, bool>, pub show_thinking: bool, pub chat_size: f32, pub ask: Option<AskUi>, pub plan_rev: bool, pub plan_fb: Option<gpui_kit::Entity<gpui_component::input::InputState>>, pub hide_raw_tool: bool, pub ask_inputs: Vec<gpui_kit::Entity<gpui_component::input::InputState>>, pub ask_focus: Option<gpui_kit::FocusHandle> , pub think_before: u64 }
+pub struct RowCtx { /** a message's own buttons show without a mouse hovering it (touch) */ pub acts: bool, pub sid: String, pub idx: usize, pub ws: WeakEntity<Workspace>, pub live: bool, pub expand: bool, pub open: HashMap<String, bool>, pub show_thinking: bool, pub chat_size: f32, pub ask: Option<AskUi>, pub plan_rev: bool, pub plan_fb: Option<gpui_kit::Entity<gpui_component::input::InputState>>, pub hide_raw_tool: bool, pub ask_inputs: Vec<gpui_kit::Entity<gpui_component::input::InputState>>, pub ask_focus: Option<gpui_kit::FocusHandle> , pub think_before: u64 }
 
 /// A click that runs on the workspace.
 pub fn act(ws: &WeakEntity<Workspace>, f: impl Fn(&mut Workspace, &mut Window, &mut Context<Workspace>) + 'static) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
@@ -219,9 +219,15 @@ pub fn msg_row(t: &Theme, m: &Msg, c: &RowCtx, cx: &mut App) -> Option<AnyElemen
             let edit = act(&c.ws, move |w, _, cx| { w.set_draft(&sid, t2.clone(), cx); });
             let sid2 = c.sid.clone();
             let rew = act(&c.ws, move |w, _, cx| { w.open_screen(&sid2, "rewind", cx); });
-            let small = |id: &str, label: &'static str| div().id(eid(&c.sid, idx, id)).px(px(6.)).py(px(1.)).rounded(px(6.)).bg(t.bg).border_1().border_color(t.bd).text_color(t.mu).text_size(px(12.)).child(label).invisible().group_hover(group.clone(), |s| s.visible());
+            let acts = c.acts;
+            // a tap on the message shows its buttons (no hover on a tablet)
+            let sid3 = c.sid.clone();
+            let ws3 = c.ws.clone();
+            // (on the way down, before the message's text takes the press for selecting)
+            let tap = move |_: &gpui_kit::MouseDownEvent, _: &mut Window, cx: &mut App| { let _ = ws3.update(cx, |w, cx| { if let Some(u) = w.ui(&sid3) { if u.tapped != Some(idx) { u.tapped = Some(idx); u.ui_ver += 1; cx.notify(); } } }); };
+            let small = |id: &str, label: &'static str| div().id(eid(&c.sid, idx, id)).relative().when(acts, |d| d.child(probe(format!("ua-{id}-{idx}")))).px(px(6.)).py(px(1.)).rounded(px(6.)).bg(t.bg).border_1().border_color(t.bd).text_color(t.mu).text_size(px(12.)).child(label).when(!acts, |d| d.invisible().group_hover(group.clone(), |s| s.visible()));
             div().w_full().flex().justify_end().child(
-                div().group(group.clone()).relative().max_w(gpui_kit::relative(0.88)).px(px(14.)).py(px(10.)).bg(t.bubble).rounded_tl(px(14.)).rounded_tr(px(14.)).rounded_bl(px(14.)).rounded_br(px(4.))
+                div().id(eid(&c.sid, idx, "bubble")).capture_any_mouse_down(tap).group(group.clone()).relative().child(probe(format!("ub-{idx}"))).max_w(gpui_kit::relative(0.88)).px(px(14.)).py(px(10.)).bg(t.bubble).rounded_tl(px(14.)).rounded_tr(px(14.)).rounded_bl(px(14.)).rounded_br(px(4.))
                     .text_size(px(size)).line_height(px(size * 1.6)).text_color(t.tx)
                     .children(images.iter().filter_map(|u| image_of(u)).map(|im| gpui_kit::img(gpui_kit::ImageSource::Image(im)).max_w(px(180.)).max_h(px(120.)).rounded(px(8.)).mb(px(6.))))
                     .child(div().relative().child(probe(format!("{}:{}:u", c.sid, idx))).child(TextView::new(&md_state(&format!("{}:{}:u", c.sid, idx), &literal_md(text), &FIND_Q.with(|f| f.borrow().clone()), t, cx)).selectable(true)))
