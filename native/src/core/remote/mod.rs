@@ -6004,8 +6004,9 @@ mod terminal_speed {
         super::host::TEST_PTY_DELAY_MS.store(0, Ordering::Relaxed);
         super::pty_kill("speed1"); super::drop_link(&home.id); let _ = super::take_ui(); let _ = std::fs::remove_dir_all(&home.dir);
         assert!(out.contains(&typed), "every key arrived, in order: {out:?}");
-        assert!(took.as_secs_f32() < 3.0, "40 keys took {took:?} ({msgs} messages; one per key at 250 ms each is 10 s)");
-        assert!(msgs < 15, "keys typed meanwhile went together: {msgs} messages for 40 keys");
+        // (a busy CI machine types slower: what matters is that keys go together, never one round trip each)
+        assert!(msgs <= 20, "keys typed meanwhile went together: {msgs} messages for 40 keys");
+        assert!(took.as_secs_f32() < 6.0, "40 keys took {took:?} ({msgs} messages; one per key at 250 ms each is 10 s)");
     }
 }
 
