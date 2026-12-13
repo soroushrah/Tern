@@ -121,7 +121,9 @@ pub struct RemoteMac { pub id: String, pub name: String, #[serde(default)] pub l
     #[serde(default, skip_serializing_if = "String::is_empty")] pub gh_login: String,
     /// (0.7.5) the Claude account sessions use on this server: "" as the default, "off" (the server's own account), or
     /// the name of one of this person's keys
-    #[serde(default, skip_serializing_if = "String::is_empty")] pub claude: String }
+    #[serde(default, skip_serializing_if = "String::is_empty")] pub claude: String,
+    /// (0.8.4) its key kept on that server (its runs go on after a restart), not only in its memory
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub keep_key: bool }
 fn is_zero(n: &u32) -> bool { *n == 0 }
 fn is_zero64(n: &u64) -> bool { *n == 0 }
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]

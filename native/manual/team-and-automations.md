@@ -429,6 +429,22 @@ goes out), a **card** (one piece of work, always the same shape: id, version, ti
 - **The trail** (0.8.3): on an automation's page, tapping a run shows what happened, when: each stage, a permission
   denied, what was sent or held and who decided (`agents_trail` {id}; kept in `agents/trail/<run>.jsonl`, never
   rewritten).
+- **Budgets** (0.8.4): a run may cost $5 (the machine's setting `run_usd`; Claude Code gets `--max-budget-usd` and Tern
+  watches the cost); then it stops and waits under Needs you: "Reached $5.00 for this run: go on, or stop" with **Go
+  on** (twice the budget; the session goes on where it stopped) and **Stop**. An automation may spend `day_usd` a day
+  ($20): beyond that its cards wait for the next day. A person's month (`person_month_usd`, 0 = none): their new runs
+  wait. `agents_usage`: this month's runs and cost per person and per automation (Claude Code's estimate).
+- **Tell me while I am away** (0.8.4, the Connectors page): to whom, quiet hours (22:00-07:00), and **Through:** a
+  connector that can send. When this device is not connected, a run that needs you, is ready to review or failed is
+  said there once ("shop · Fix login: needs you — …"); quiet hours hold all but Needs you. A reply typed there
+  approves nothing: the link opens Tern.
+- **Answer a message** (0.8.4, the form's Kind): for chats and tickets. A run that only reads (no worktree, no checks,
+  no reviewer) writes the answer; it waits under Needs you (**Send** / **Drop**) unless the card's room is listed in
+  **Rooms** (then it goes by itself). A card from a bot (`fields.bot` true, an author ending in [bot] or -bot) is
+  never answered.
+- **Keep my key on this server** (0.8.4, Settings → Remote → each server: **Keep it there**): the key is stored on
+  that server (`agents/keys.json`, readable only by it), so its runs and automations go on after it restarts; without
+  it the key is in its memory only and they wait until a device of yours connects.
 - Everything stops at once: `auto2_pause` (the machine's owner). Files on the machine: `agents/connectors.json`,
   `agents/secrets.json` (0600), `agents/automations/<id>.json`, `agents/seen/<automation>.log`, `agents/outbox/`.
 - The automations of before (flows of steps, on this Mac or a server) keep working as they are, under AUTOMATIONS.

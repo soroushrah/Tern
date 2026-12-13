@@ -47,6 +47,9 @@ pub struct AgentsState {
     pub tried: Option<Result<Vec<String>, String>>,
     /// (0.8.3) a run's trail shown (run id, its lines); each machine's limits
     pub trail: Option<(String, Vec<String>)>,
+    /// (0.8.4) "Tell me while I am away": to whom, quiet hours
+    pub notify_to: Option<Entity<InputState>>,
+    pub notify_quiet: Option<Entity<InputState>>,
     pub limits: std::collections::HashMap<String, crate::core::remote::serverruns::Limits>,
     pub building: bool,
     /// the Inbox shows its done items too

@@ -1220,6 +1220,8 @@ impl Workspace {
                 .child(chipb(format!("rm-srv-{j}-def"), if def.is_empty() { "As the default (off)".into() } else { format!("As the default ({def})") }, m.claude.is_empty()).on_click(cx.listener(move |w, _, _, cx| { if let Some(x) = w.saved.settings.remote_macs.iter_mut().find(|x| x.id == id1) { x.claude.clear(); } w.persist(); w.keys_changed(cx); cx.notify(); })));
             if off_ok { let id2 = m.id.clone(); ctl = ctl.child(chipb(format!("rm-srv-{j}-off"), "Off".into(), m.claude == "off").on_click(cx.listener(move |w, _, _, cx| { if let Some(x) = w.saved.settings.remote_macs.iter_mut().find(|x| x.id == id2) { x.claude = "off".into(); } w.persist(); w.keys_changed(cx); cx.notify(); }))); }
             for (i, name) in keys.iter().enumerate() { let (id3, n2) = (m.id.clone(), name.clone()); ctl = ctl.child(chipb(format!("rm-srv-{j}-k-{i}"), name.clone(), &m.claude == name).on_click(cx.listener(move |w, _, _, cx| { if let Some(x) = w.saved.settings.remote_macs.iter_mut().find(|x| x.id == id3) { x.claude = n2.clone(); } w.persist(); w.keys_changed(cx); cx.notify(); }))); }
+            // (0.8.4) kept there: its runs and automations go on after the server restarts
+            if crate::core::claude_keys::effective(&self.saved.settings, m).is_some() { let id4 = m.id.clone(); ctl = ctl.child(chipb(format!("rm-srv-{j}-keep"), "Keep it there".into(), m.keep_key).on_click(cx.listener(move |w, _, _, cx| { if let Some(x) = w.saved.settings.remote_macs.iter_mut().find(|x| x.id == id4) { x.keep_key = !x.keep_key; } w.persist(); w.keys_changed(cx); cx.notify(); }))); }
             out.push(row(&m.name, &now, ctl.into_any_element()).into_any_element());
         }
         let servers = self.saved.settings.remote_servers;
@@ -1477,16 +1479,17 @@ impl Workspace {
 pub static SERVER_ROLE: std::sync::LazyLock<std::sync::Mutex<HashMap<String, (bool, bool)>>> = std::sync::LazyLock::new(Default::default);
 /// Tell these servers the key chosen for each (None: none, the server's own account), with its name; in the
 /// background, quietly (an older Tern does not know it). Only Tern Servers get one (another person's Mac never does).
-pub fn send_my_key(list: Vec<(String, Option<(String, String)>)>) {
+pub fn send_my_key(list: Vec<(String, Option<(String, String)>)>) { send_my_key_keep(list.into_iter().map(|(i, k)| (i, k, false)).collect()) }
+pub fn send_my_key_keep(list: Vec<(String, Option<(String, String)>, bool)>) {
     if list.is_empty() { return }
-    std::thread::spawn(move || { for (id, key) in list {
+    std::thread::spawn(move || { for (id, key, keep) in list {
         let Ok(l) = remote::link(&id) else { continue };
         // this Mac's time zone: automations Claude makes there for this person keep their hours (0.6.6)
         if l.has("server_auto") { let _ = remote::call(&remote::join(&id, "/"), "my_zone", serde_json::json!({ "tz": crate::core::remote::serverauto::here_zone() })); }
         if !l.has("server_team") { continue }
         let (label, k) = key.unwrap_or_default();
         let root = remote::join(&id, "/");
-        if let Ok(v) = remote::call(&root, "my_key", serde_json::json!({ "key": k, "label": label })) {
+        if let Ok(v) = remote::call(&root, "my_key", serde_json::json!({ "key": k, "label": label, "keep": keep })) {
             if v.is_object() { SERVER_ROLE.lock().unwrap().insert(id.clone(), (v["owner"] == true, v["company"] == true)); }
         }
     } });
@@ -1496,8 +1499,8 @@ impl Workspace {
     pub fn send_keys(&mut self, ids: Vec<String>) {
         if crate::core::claude_keys::move_old(&mut self.saved.settings) { self.persist(); }
         let s = &self.saved.settings;
-        let list: Vec<(String, Option<(String, String)>)> = ids.into_iter().filter_map(|id| s.remote_macs.iter().find(|m| m.id == id && m.server).map(|m| (id.clone(), crate::core::claude_keys::effective(s, m)))).collect();
-        send_my_key(list);
+        let list: Vec<(String, Option<(String, String)>, bool)> = ids.into_iter().filter_map(|id| s.remote_macs.iter().find(|m| m.id == id && m.server).map(|m| (id.clone(), crate::core::claude_keys::effective(s, m), m.keep_key))).collect();
+        send_my_key_keep(list);
     }
     /// A key, the default or a server's choice changed: the connected servers get their key at once, and say whether
     /// sessions of this device run there on another account (then Settings offers to restart them on the new one).
@@ -1506,6 +1509,7 @@ impl Workspace {
         let s = &self.saved.settings;
         let list: Vec<(String, String, Option<(String, String)>)> = s.remote_macs.iter().filter(|m| m.server && self.remote.states.get(&m.id).is_some_and(|x| x.online())).map(|m| (m.id.clone(), m.name.clone(), crate::core::claude_keys::effective(s, m))).collect();
         if list.is_empty() { self.remote.restart_asks.clear(); return }
+        let keeps: HashMap<String, bool> = s.remote_macs.iter().map(|m| (m.id.clone(), m.keep_key)).collect();
         cx.spawn(async move |w, cx| {
             let asks = cx.background_executor().spawn(async move {
                 let mut asks = vec![];
@@ -1514,7 +1518,8 @@ impl Workspace {
                     if !l.has("server_team") { continue }
                     let (label, k) = key.unwrap_or_default();
                     let root = remote::join(&id, "/");
-                    if let Ok(v) = remote::call(&root, "my_key", serde_json::json!({ "key": k, "label": label })) { if v.is_object() { SERVER_ROLE.lock().unwrap().insert(id.clone(), (v["owner"] == true, v["company"] == true)); } }
+                    let keep = keeps.get(&id).copied().unwrap_or(false);
+                    if let Ok(v) = remote::call(&root, "my_key", serde_json::json!({ "key": k, "label": label, "keep": keep })) { if v.is_object() { SERVER_ROLE.lock().unwrap().insert(id.clone(), (v["owner"] == true, v["company"] == true)); } }
                     let n = remote::call(&root, "my_restart", serde_json::json!({ "dry": true })).ok().and_then(|v| v["count"].as_u64()).unwrap_or(0);
                     if n > 0 { asks.push((id, name, if label.is_empty() { "the server's own account".to_string() } else { format!("your key \"{label}\"") }, n)); }
                 }

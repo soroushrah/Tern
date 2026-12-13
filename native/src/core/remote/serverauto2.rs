@@ -105,12 +105,18 @@ pub struct Auto2 {
     #[serde(default = "ask")] pub on_ask: String,
     /// "Let Claude look" (when.kind "look"): what a small read-only Claude call checks with the MCP connector
     #[serde(default, skip_serializing_if = "String::is_empty")] pub look: String,
+    /// (0.8.4) "change" (default: the whole path) or "answer" (Answer a message: read only, the answer is the reply,
+    /// asked first unless its room is listed); rooms whose answers go by themselves; dollars a day
+    #[serde(default, skip_serializing_if = "String::is_empty")] pub template: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")] pub rooms: Vec<String>,
+    #[serde(default = "twenty")] pub day_usd: f64,
     #[serde(default)] pub last_check: u64,
     #[serde(default)] pub mark: String,
     #[serde(default)] pub last_error: String,
     #[serde(default)] pub created: u64,
 }
 fn ten() -> u32 { 10 }
+fn twenty() -> f64 { 20.0 }
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct Out {
     pub id: String,
@@ -283,6 +289,11 @@ pub fn take(inner: &Arc<Inner>, a: &Auto2, c: &Card, first_look: bool) -> &'stat
     if seen(inner, &a.id).contains(&key) { return "seen" }
     if first_look { note_seen(inner, &a.id, &key, "there before"); return "noted" }
     if !passes(&a.only, c) { note_seen(inner, &a.id, &key, "skipped: rules"); return "skipped" }
+    // a message from a bot is never answered (two automations would talk to each other for ever)
+    if c.fields["bot"] == true || c.author.to_lowercase().ends_with("[bot]") || c.author.to_lowercase().ends_with("-bot") { note_seen(inner, &a.id, &key, "skipped: a bot"); return "skipped" }
+    // today's budget of this automation reached: the card waits (it is taken when the day turns)
+    let day = now() - now() % 86_400_000;
+    if a.day_usd > 0.0 && runs::all(inner).iter().filter(|r| r.automation == a.id && r.created >= day).map(|r| r.cost).sum::<f64>() >= a.day_usd { return "budget" }
     if !a.people.is_empty() && !a.people.iter().any(|p| p.eq_ignore_ascii_case(&c.author)) {
         note_seen(inner, &a.id, &key, "asked: not on the list");
         let o = Out { id: format!("o{}", crate::core::store::uid()), automation: a.id.clone(), run: String::new(), verb: "start".into(), input: serde_json::to_value(c).unwrap_or_default(), state: "waiting".into(), note: format!("From {}: start this?", if c.author.is_empty() { "someone not on the list".into() } else { c.author.clone() }), created: now() };
@@ -300,7 +311,7 @@ fn start_run(inner: &Arc<Inner>, a: &Auto2, c: &Card) {
     let text = format!("{}\n\n{}", a.what.trim(), crate::core::automation::card_block(&item));
     let title = if c.title.is_empty() { a.name.clone() } else { c.title.clone() };
     let extra = run_args(inner, a);
-    let _ = runs::task_with(inner, &a.root, &title, &text, &a.by, true, "", &a.id, serde_json::to_value(c).unwrap_or_default(), extra);
+    if let Ok(r) = runs::task_with(inner, &a.root, &title, &text, &a.by, a.template != "answer", "", &a.id, serde_json::to_value(c).unwrap_or_default(), extra) { if a.template == "answer" { runs::set_template(inner, &r.id, "answer"); } }
 }
 /// A server's name in Claude's tool names (mcp__<name>__<tool>).
 pub fn slug(name: &str) -> String { let s: String = name.to_lowercase().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect(); s.trim_matches('_').chars().take(30).collect() }
@@ -359,8 +370,13 @@ pub fn results(inner: &Arc<Inner>) {
         let card: Card = serde_json::from_value(r.card.clone()).unwrap_or_default();
         let report = super::serverteam::load(inner, &r.root).inbox.iter().find(|i| i.id == r.item).map(|i| i.summary.clone()).unwrap_or_default();
         let mut acts: Vec<(String, Value, String)> = vec![];
-        if a.when.kind == "connector" && !card.id.is_empty() {
-            if a.then.reply != "never" { acts.push(("reply".into(), json!({ "id": card.id, "text": format!("{}\n\n— Tern ran this ({}): {}", report.trim().chars().take(6000).collect::<String>(), r.title, r.note) }), a.then.reply.clone())); }
+        // a reply needs the card and a connector to send it through (its source, or one named for it)
+        if (a.when.kind == "connector" || !a.when.connector.is_empty()) && !card.id.is_empty() {
+            if a.template == "answer" {
+                let room = card.fields["room"].as_str().or(card.fields["channel"].as_str()).unwrap_or("").to_string();
+                let rule = if a.rooms.iter().any(|x| x.eq_ignore_ascii_case(&room)) && !room.is_empty() { "send" } else { "ask" };
+                acts.push(("reply".into(), json!({ "id": card.id, "text": report.trim().chars().take(4000).collect::<String>() }), rule.into()));
+            } else if a.then.reply != "never" { acts.push(("reply".into(), json!({ "id": card.id, "text": format!("{}\n\n— Tern ran this ({}): {}", report.trim().chars().take(6000).collect::<String>(), r.title, r.note) }), a.then.reply.clone())); }
             if a.then.set.as_object().is_some_and(|o| !o.is_empty()) && a.then.set_rule != "never" { acts.push(("set".into(), json!({ "id": card.id, "fields": a.then.set }), a.then.set_rule.clone())); }
             if a.then.publish { let dir = host::reg_load(host::dir_of(inner)).into_iter().find(|e| e.sid == r.sid).and_then(|e| e.wt.map(|w| (w.path, w.branch))); if let Some((d, b)) = dir { acts.push(("publish".into(), json!({ "dir": d, "branch": b, "base": "", "title": r.title, "body": report.chars().take(8000).collect::<String>() }), "send".into())); } }
         }
@@ -407,6 +423,44 @@ pub fn try_conn(inner: &Inner, conn: &str) -> Result<Vec<Card>, String> {
     Ok(cards_of(&call(inner, &c, "list", &json!({ "since": "" }))?).0)
 }
 
+/// (0.8.4) How a person is told while away: through a connector that can send, to whom, quiet hours ("22:00-07:00",
+/// all but Needs you held), what ("needs", "review", "failed").
+pub fn notify_of(inner: &Inner, device: &str) -> Value { read::<Value>(&base(inner).join("notify.json")).unwrap_or(json!({}))[device].clone() }
+pub fn notify_set(inner: &Inner, device: &str, v: Value) -> Result<Value, String> {
+    let conn = v["connector"].as_str().unwrap_or("");
+    if !conn.is_empty() && !connectors(inner).iter().any(|c| c.id == conn) { return Err("Pick one of the connectors (one that can send)".into()) }
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let p = base(inner).join("notify.json");
+    let mut m: Value = read(&p).unwrap_or(json!({}));
+    m[device] = json!({ "connector": conn, "to": v["to"].as_str().unwrap_or(""), "quiet": v["quiet"].as_str().unwrap_or(""), "what": v["what"].as_array().cloned().unwrap_or_else(|| vec![json!("needs"), json!("review"), json!("failed")]) });
+    write(&p, &m);
+    Ok(m[device].clone())
+}
+fn quiet_now(q: &str) -> bool {
+    let Some((a, b)) = q.split_once('-') else { return false };
+    let z = jiff::Timestamp::from_millisecond(now() as i64).map(|t| t.to_zoned(jiff::tz::TimeZone::system())).ok();
+    let Some(n) = z else { return false };
+    let hm = format!("{:02}:{:02}", n.hour(), n.minute());
+    let (a, b) = (a.trim(), b.trim());
+    if a <= b { hm.as_str() >= a && hm.as_str() < b } else { hm.as_str() >= a || hm.as_str() < b }
+}
+/// Tell people who are away (not connected) about their runs: once per state, through their connector.
+pub fn tell(inner: &Arc<Inner>) {
+    for r in runs::all(inner).into_iter().filter(|r| matches!(r.status.as_str(), "needs" | "review" | "failed")) {
+        let what = match r.status.as_str() { "needs" => "needs", "review" => "review", _ => "failed" };
+        let key = format!("{}:{what}", r.by);
+        if r.told.contains(&key) || host::connected(inner, &r.by) { continue }
+        let n = notify_of(inner, &r.by);
+        let (Some(conn), to) = (n["connector"].as_str().filter(|c| !c.is_empty()), n["to"].as_str().unwrap_or("").to_string()) else { continue };
+        if !n["what"].as_array().is_some_and(|w| w.iter().any(|x| x == what)) { continue }
+        if what != "needs" && quiet_now(n["quiet"].as_str().unwrap_or("")) { continue }
+        let Some(c) = connectors(inner).into_iter().find(|c| c.id == conn) else { continue };
+        let project = r.root.rsplit('/').next().unwrap_or("").to_string();
+        let text = format!("{project} · {}: {}", r.title, match what { "needs" => format!("needs you — {}", r.note), "review" => "ready to review".to_string(), _ => format!("failed — {}", r.note) });
+        let ok = call(inner, &c, "send", &json!({ "to": to, "text": text })).is_ok();
+        runs::told(inner, &r.id, &key, ok);
+    }
+}
 /// The beat: due automations look for cards, times make theirs, ready runs send their results.
 pub fn tick(inner: &Arc<Inner>) {
     if paused(inner) { return }

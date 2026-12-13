@@ -258,6 +258,7 @@ impl Host {
     pub fn start(ep: iroh::Endpoint, dir: PathBuf, claude: String, name: String, ui: impl Fn(HostEv) + Send + Sync + 'static) -> Host {
         let cfg = HostCfg::load_in(&dir);
         let inner = Arc::new(Inner { dir, cfg: Mutex::new(cfg), ui: Box::new(ui), asks: Default::default(), next: AtomicU64::new(1), sess: Default::default(), tabs: Default::default(), keys: Default::default(), key_names: Default::default(), claude, name, me: ep.id().to_string(), guests: Default::default(), peer_caps: Default::default() });
+        load_kept_keys(&inner);
         let h = Host { inner, ep };
         // the team's work a stop cut off (any host: the tasks of the sessions it runs), and runs of automations
         h.reconcile_team();
@@ -565,6 +566,11 @@ async fn handle(inner: &Arc<Inner>, guest: &str, no: u64, tx: &mpsc::UnboundedSe
             let s = |k: &str| args[k].as_str().unwrap_or("").to_string();
             json!(super::serverruns::task(inner, &s("root"), &s("title"), &s("text"), guest, args["worktree"] != false, &s("model"))?)
         }
+        Op::Call { f, args } if f == "agents_notify" => {
+            // (0.8.4) how this person is told while away: through a connector that can send, with quiet hours
+            if args["set"].is_object() { json!(super::serverauto2::notify_set(inner, guest, args["set"].clone())?) } else { json!(super::serverauto2::notify_of(inner, guest)) }
+        }
+        Op::Call { f, args } if f == "agents_usage" => json!(super::serverruns::usage(inner)),
         Op::Call { f, args } if f == "agents_trail" => json!(super::serverruns::trail_of(inner, args["id"].as_str().unwrap_or(""))),
         Op::Call { f, args } if f == "agents_act" => json!(super::serverruns::act(inner, args["id"].as_str().unwrap_or(""), args["op"].as_str().unwrap_or(""), guest)?),
         Op::Call { f, args } if f == "agents_limits" => {
@@ -586,7 +592,9 @@ async fn handle(inner: &Arc<Inner>, guest: &str, no: u64, tx: &mpsc::UnboundedSe
         Op::Call { f, args } if f == "my_key" => {
             let k = args["key"].as_str().unwrap_or("").trim().to_string();
             let label: String = args["label"].as_str().unwrap_or("").trim().chars().filter(|c| !c.is_control()).take(40).collect();
-            if k.is_empty() { inner.keys.lock().unwrap().remove(guest); inner.key_names.lock().unwrap().remove(guest); } else { inner.keys.lock().unwrap().insert(guest.to_string(), k); inner.key_names.lock().unwrap().insert(guest.to_string(), label); }
+            if k.is_empty() { inner.keys.lock().unwrap().remove(guest); inner.key_names.lock().unwrap().remove(guest); } else { inner.keys.lock().unwrap().insert(guest.to_string(), k.clone()); inner.key_names.lock().unwrap().insert(guest.to_string(), label.clone()); }
+            // (0.8.4) kept here when the person chose so (their automations go on after a restart); else in memory only
+            if args["keep"] == true && !k.is_empty() { keep_key(inner, guest, Some((&k, &label))); } else { keep_key(inner, guest, None); }
             // tasks that waited for this person's key start now
             let i2 = inner.clone(); std::thread::spawn(move || super::serverteam::reconcile_waiting(&i2));
             // (0.7.5) what the device's Settings need to know: whether this device owns the server (its own login may
@@ -1055,6 +1063,22 @@ pub(crate) fn sess_state(inner: &Inner, sid: &str) -> (bool, bool, bool) { inner
 pub(crate) fn last_turn(inner: &Inner, sid: &str) -> (String, Vec<String>) { inner.sess.lock().unwrap().get(sid).map(|s| (s.convo.as_ref().map(|c| crate::core::team::last_answer(&c.msgs)).unwrap_or_default(), s.touched.clone())).unwrap_or_default() }
 pub(crate) fn dir_of(inner: &Inner) -> &std::path::Path { &inner.dir }
 /// What a session's Claude cost so far (Claude Code's own estimate).
+/// Whether a device is connected now.
+pub(crate) fn connected(inner: &Inner, device: &str) -> bool { inner.guests.lock().unwrap().values().any(|(_, i, _)| i == device) }
+/// (0.8.4) Keys a person chose to keep on this machine (their runs go on after a restart): `agents/keys.json`, 0600.
+fn kept_keys_path(inner: &Inner) -> PathBuf { inner.dir.join("agents").join("keys.json") }
+pub(crate) fn load_kept_keys(inner: &Inner) {
+    let v: serde_json::Value = std::fs::read(kept_keys_path(inner)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    if let Some(o) = v.as_object() { for (dev, x) in o { if let Some(k) = x["key"].as_str() { inner.keys.lock().unwrap().insert(dev.clone(), k.to_string()); inner.key_names.lock().unwrap().insert(dev.clone(), x["label"].as_str().unwrap_or("").to_string()); } } }
+}
+fn keep_key(inner: &Inner, device: &str, key: Option<(&str, &str)>) {
+    let p = kept_keys_path(inner);
+    let mut v: serde_json::Value = std::fs::read(&p).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(serde_json::json!({}));
+    match key { Some((k, l)) => { v[device] = serde_json::json!({ "key": k, "label": l }); } None => { if let Some(o) = v.as_object_mut() { o.remove(device); } } }
+    if let Some(d) = p.parent() { let _ = std::fs::create_dir_all(d); }
+    let _ = std::fs::write(&p, serde_json::to_vec(&v).unwrap_or_default());
+    { use std::os::unix::fs::PermissionsExt; let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)); }
+}
 pub(crate) fn sess_cost(inner: &Inner, sid: &str) -> f64 { inner.sess.lock().unwrap().get(sid).and_then(|s| s.convo.as_ref().map(|c| c.cost)).unwrap_or(0.0) }
 /// A session works in this folder from now on (a run's reviewer reads where the run's work is).
 pub(crate) fn reg_set_cwd(inner: &Inner, sid: &str, cwd: &str) { reg_touch(inner, sid, |e| e.cwd = cwd.to_string()); }

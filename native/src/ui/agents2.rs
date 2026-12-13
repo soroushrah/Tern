@@ -42,6 +42,9 @@ pub struct Form2 {
     pub writes: Option<Entity<InputState>>,
     pub mcp: Vec<String>,
     pub on_ask: String,
+    /// (0.8.4) "change" or "answer" (Answer a message), and the rooms whose answers go by themselves
+    pub template: String,
+    pub rooms: Option<Entity<InputState>>,
 }
 
 impl Workspace {
@@ -111,7 +114,7 @@ impl Workspace {
             look: mk("What Claude looks for (e.g. open tasks assigned to me in the list Sprint)", window, cx),
             reads: mk("Tools that only read (list_tasks, get_task), comma separated", window, cx),
             writes: mk("Tools that change something (add_comment, update_task), comma separated", window, cx),
-            mcp: vec![], on_ask: "ask".into() });
+            mcp: vec![], on_ask: "ask".into(), template: "change".into(), rooms: mk("Rooms whose answers go by themselves (empty: every answer asks you first)", window, cx) });
         self.agents.page = crate::ui::agents::Page::Form2; cx.notify();
     }
     /// Save the form.
@@ -120,7 +123,7 @@ impl Workspace {
         let v = |e: &Option<Entity<InputState>>| e.as_ref().map(|x| x.read(cx).value().trim().to_string()).unwrap_or_default();
         let (name, text, extra, rule, people, set_status) = (v(&f.name), v(&f.text), v(&f.extra), v(&f.rule), v(&f.people), v(&f.set_status));
         let m = f.machine.clone();
-        let (look, reads, writes) = (v(&f.look), v(&f.reads), v(&f.writes));
+        let (look, reads, writes, rooms) = (v(&f.look), v(&f.reads), v(&f.writes), v(&f.rooms));
         let list = |s: &str| s.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect::<Vec<_>>();
         if f.what == "conn" && f.conn_kind == "mcp" {
             let mcp = if text.starts_with("http://") || text.starts_with("https://") { json!({ "type": "http", "url": text }) } else { let mut p = text.split_whitespace().map(str::to_string); json!({ "command": p.next().unwrap_or_default(), "args": p.collect::<Vec<_>>() }) };
@@ -142,7 +145,7 @@ impl Workspace {
         let only: Vec<serde_json::Value> = rule.split_once(" is ").map(|(a, b)| vec![json!({ "field": a.trim(), "op": "is", "value": b.trim() })]).or_else(|| rule.split_once(" has ").map(|(a, b)| vec![json!({ "field": a.trim(), "op": "has", "value": b.trim() })])).unwrap_or_default();
         let then = json!({ "reply": f.reply, "set": if set_status.is_empty() { json!(null) } else { json!({ "status": set_status }) }, "publish": f.publish });
         if f.when == "look" { when["every_min"] = json!(extra.parse::<u32>().unwrap_or(10)); }
-        let a = json!({ "name": name, "on": true, "root": host_root, "what": text, "when": when, "only": only, "people": people.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()).collect::<Vec<_>>(), "then": then, "look": look, "mcp": f.mcp, "on_ask": f.on_ask });
+        let a = json!({ "name": name, "on": true, "root": host_root, "what": text, "when": when, "only": only, "people": people.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()).collect::<Vec<_>>(), "then": then, "look": look, "mcp": f.mcp, "on_ask": f.on_ask, "template": if f.template == "answer" { "answer" } else { "" }, "rooms": list(&rooms) });
         self.agents2_call(&m, "auto2_save", json!({ "automation": a, "person": true }), "Automation saved and on", cx);
         self.agents.form = None; self.agents.page = crate::ui::agents::Page::Overview; cx.notify();
     }
@@ -179,7 +182,10 @@ impl Workspace {
             for (k, l) in [("send", "Reply on the card by itself"), ("ask", "Ask me before replying"), ("never", "No reply")] { let k2 = k.to_string(); rrow = rrow.child(chip(format!("ag2-reply-{k}"), l.into(), f.reply == k).on_click(cx.listener(move |w, _, _, cx| { if let Some(f) = w.agents.form.as_mut() { f.reply = k2.clone(); } cx.notify(); }))); }
             let pubon = f.publish;
             rrow = rrow.child(chip("ag2-publish".into(), "Open a draft pull request".into(), pubon).on_click(cx.listener(|w, _, _, cx| { if let Some(f) = w.agents.form.as_mut() { f.publish = !f.publish; } cx.notify(); })));
-            col = col.child(field("Name", inp(&f.name))).child(field("When", wrow.into_any_element()))
+            let mut trow = div().flex().flex_wrap().gap(px(6.));
+            for (k, l) in [("change", "Change code (plan, work, checks, review)"), ("answer", "Answer a message (read only; the answer asks you first)")] { let k2 = k.to_string(); trow = trow.child(chip(format!("ag2-tpl-{k}"), l.into(), f.template == k).on_click(cx.listener(move |w, _, _, cx| { if let Some(f) = w.agents.form.as_mut() { f.template = k2.clone(); } cx.notify(); }))); }
+            let answer = f.template == "answer";
+            col = col.child(field("Name", inp(&f.name))).child(field("Kind", trow.into_any_element())).when(answer, |d| d.child(field("Rooms", inp(&f.rooms)))).child(field("When", wrow.into_any_element()))
                 .when(f.when == "connector" || f.when == "look", |d| d.child(field("From", crow.into_any_element())))
                 .when(f.when == "look", |d| d.child(field("What Claude looks for (a small read-only call with only that server)", inp(&f.look))))
                 .when(f.when == "connector" || f.when == "time" || f.when == "look", |d| d.child(field(if f.when == "time" { "At (HH:MM) or every N minutes" } else { "Look every N minutes" }, inp(&f.extra))))
@@ -236,6 +242,14 @@ impl Workspace {
             .child({ let need = "Connect this machine to my tracker (or chat, or CI) as a Tern connector: look at what is installed here (CLIs, MCP servers), write a small script for Tern's command contract if needed, save it with tern_automate op connector_save, ask me for each secret, then Try it."; let n = need.to_string(); ghost(t).id("ag2-conn-claude").child("Ask Claude to set one up").on_click(cx.listener(move |w, _, _, cx| w.agents_ask_claude(&n, cx))) }))
             .child(div().text_size(px(12.5)).text_color(t.mu).child("A program on that machine (a script or a CLI that answers list / get / reply / set / send / publish with JSON lines) or a web address. Its secrets stay on that machine and only it gets them."));
         if m.connectors.is_empty() { col = col.child(div().text_size(px(13.)).text_color(t.fa).child("None yet.")); }
+        // (0.8.4) how this person is told while away
+        let (to, quiet) = (self.agents.notify_to.get_or_insert_with(|| cx.new(|cx| InputState::new(window, cx).placeholder("To (a room, a person, an address)"))).clone(), self.agents.notify_quiet.get_or_insert_with(|| cx.new(|cx| InputState::new(window, cx).placeholder("Quiet hours (22:00-07:00)"))).clone());
+        let mut nrow = div().flex().flex_wrap().items_center().gap(px(6.)).child(div().text_size(px(12.5)).text_color(t.mu).child("Through:"));
+        for c in m.connectors.iter().filter(|c| c.kind != "mcp") { let (m1, id, to2, q2) = (machine.to_string(), c.id.clone(), to.clone(), quiet.clone()); nrow = nrow.child(div().id(SharedString::from(format!("ag2-tell-{}", c.id))).relative().child(probe(format!("ag2-tell-{}", c.id))).cursor_pointer().h(px(28.)).px(px(10.)).flex().items_center().rounded(px(8.)).bg(t.chip).text_size(px(12.5)).child(c.name.clone())
+            .on_click(cx.listener(move |w, _, _, cx| { let (t2, q) = (to2.read(cx).value().to_string(), q2.read(cx).value().to_string()); w.agents2_call(&m1, "agents_notify", json!({ "set": { "connector": id, "to": t2, "quiet": q } }), "You are told there while away", cx); }))); }
+        col = col.child(div().relative().child(probe("ag2-notify")).p(px(10.)).rounded(px(8.)).bg(t.island2).flex().flex_col().gap(px(6.)).child(div().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(t.fa).child("TELL ME WHILE I AM AWAY"))
+            .child(div().flex().flex_wrap().gap(px(6.)).child(div().w(px(220.)).child(Input::new(&to).small())).child(div().w(px(180.)).child(Input::new(&quiet).small()))).child(nrow)
+            .child(div().text_size(px(11.5)).text_color(t.fa).child("When this device is not connected: a run needs you, is ready to review, or failed — once each. Quiet hours hold all but what needs you. A reply typed there approves nothing.")));
         // this machine's limits (its owner changes them)
         let l = self.agents.limits.get(machine).cloned().unwrap_or_default();
         let chipl = |id: String, label: String, on: bool| div().id(SharedString::from(id.clone())).relative().child(probe(id)).cursor_pointer().h(px(28.)).px(px(10.)).flex().items_center().rounded(px(8.)).text_size(px(12.5)).when(on, |d| d.bg(t.sel_soft).text_color(t.tx)).when(!on, |d| d.bg(t.chip).text_color(t.mu)).child(label);
@@ -269,6 +283,15 @@ impl Workspace {
     /// Needs you: what waits for a person in the machines' outboxes (a message to send, a card to start).
     pub fn agents2_needs(&mut self, t: &Theme, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let mut v = vec![];
+        // (0.8.4) a run that reached its budget: go on (twice as much), or stop
+        for (mid, runs) in self.remote.runs.clone() { for r in runs.iter().filter(|r| r.status == "needs" && r.note.starts_with("Reached $")) {
+            let (m1, m2, i1, i2) = (mid.clone(), mid.clone(), r.id.clone(), r.id.clone());
+            v.push(div().id(SharedString::from(format!("ag2-budget-{}", r.id))).relative().child(probe(format!("ag2-budget-{}", r.id))).p(px(12.)).rounded(px(12.)).bg(t.island2).border_1().border_color(t.amber.opacity(0.6)).flex().flex_col().gap(px(6.))
+                .child(div().flex().items_center().gap(px(8.)).child(pulse(t.amber)).child(div().font_weight(FontWeight::SEMIBOLD).child(r.title.clone())))
+                .child(div().text_size(px(13.)).child(r.note.clone()))
+                .child(div().flex().gap(px(8.)).child(primary(t).id(SharedString::from(format!("ag2-goon-{}", r.id))).relative().child(probe(format!("ag2-goon-{}", r.id))).child("Go on").on_click(cx.listener(move |w, _, _, cx| w.agents2_call(&m1, "agents_act", json!({ "id": i1, "op": "go_on" }), "", cx))))
+                    .child(ghost(t).id(SharedString::from(format!("ag2-stoprun-{}", r.id))).child("Stop").on_click(cx.listener(move |w, _, _, cx| w.agents2_call(&m2, "agents_act", json!({ "id": i2, "op": "stop" }), "Stopped", cx))))).into_any_element());
+        } }
         for (mid, m) in self.agents.machines.clone() { for o in m.outbox.iter().filter(|o| o.state == "held" || o.state == "waiting") {
             let name = m.automations.iter().find(|a| a.id == o.automation).map(|a| a.name.clone()).unwrap_or_default();
             let what = if o.state == "waiting" { format!("{} · {}", o.note, o.input["title"].as_str().unwrap_or("")) } else { format!("{} → {}", match o.verb.as_str() { "reply" => "Reply on the card", "set" => "Set the card's fields", "send" => "Send a message", "publish" => "Open a pull request", v => v }, o.input["text"].as_str().or(o.input["to"].as_str()).unwrap_or("").chars().take(300).collect::<String>()) };

@@ -53,6 +53,12 @@ pub struct RunRec {
     #[serde(default)] pub out_done: bool,
     /// (0.8.3) more arguments for its session's Claude (only its automation's MCP servers, the sandbox)
     #[serde(default, skip_serializing_if = "Vec::is_empty")] pub extra: Vec<String>,
+    /// (0.8.4) "change" (the whole path) or "answer" (an answer to a message: read only, no worktree, no checks, no
+    /// reviewer; the answer is its result); its budget (dollars; 0: the machine's)
+    #[serde(default, skip_serializing_if = "String::is_empty")] pub template: String,
+    #[serde(default)] pub budget: f64,
+    /// people told about it already (once per state)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")] pub told: Vec<String>,
 }
 use serde_json::Value;
 fn yes() -> bool { true }
@@ -70,9 +76,14 @@ pub struct Limits {
     #[serde(default = "sonnet")] pub reviewer_model: String,
     /// (0.8.3) Claude Code's Bash sandbox for runs (where this machine supports it)
     #[serde(default)] pub sandbox: bool,
+    /// (0.8.4) dollars a run may cost (Claude Code's own estimate; it stops there and asks), and per person per month
+    /// (0: no limit; new runs of that person wait)
+    #[serde(default = "five")] pub run_usd: f64,
+    #[serde(default)] pub person_month_usd: f64,
 }
+fn five() -> f64 { 5.0 }
 fn three() -> u32 { 3 } fn two() -> u32 { 2 } fn sixty() -> u32 { 60 } fn sonnet() -> String { "sonnet".into() }
-impl Default for Limits { fn default() -> Self { Limits { at_once: 3, per_person: 2, minutes: 60, reviewer: true, reviewer_model: "sonnet".into(), sandbox: false } } }
+impl Default for Limits { fn default() -> Self { Limits { at_once: 3, per_person: 2, minutes: 60, reviewer: true, reviewer_model: "sonnet".into(), sandbox: false, run_usd: 5.0, person_month_usd: 0.0 } } }
 
 fn dir(inner: &Inner) -> std::path::PathBuf { host::dir_of(inner).join("agents") }
 fn month(ms: u64) -> String { jiff::Timestamp::from_millisecond(ms as i64).map(|t| t.strftime("%Y-%m").to_string()).unwrap_or_else(|_| "0000-00".into()) }
@@ -86,6 +97,10 @@ pub fn save(inner: &Inner, r: &RunRec) {
 }
 /// A run started by an automation: which, and its card.
 pub fn link(inner: &Inner, id: &str, automation: &str, card: &impl Serialize) { edit(inner, id, |x| { x.automation = automation.into(); x.card = serde_json::to_value(card).unwrap_or_default(); }); }
+/// An answer to a message (read only, no worktree, no checks, no reviewer).
+pub fn set_template(inner: &Inner, id: &str, t: &str) { edit(inner, id, |x| { x.template = t.into(); x.worktree = false; }); }
+/// A person was told about it (once per state).
+pub fn told(inner: &Inner, id: &str, key: &str, ok: bool) { edit(inner, id, |x| x.told.push(key.into())); trail(inner, id, &format!("{} the person away ({key})", if ok { "Told" } else { "Could not tell" })); }
 /// Its results went out (once).
 pub fn mark_out(inner: &Inner, id: &str) { edit(inner, id, |x| x.out_done = true); }
 /// Every run kept here (newest first; this month and the one before).
@@ -143,6 +158,7 @@ pub fn task_with(inner: &Arc<Inner>, root: &str, title: &str, text: &str, by: &s
 fn team_now() -> u64 { crate::core::team::now() }
 /// What a run's session is told: plan first, then the work, on its own branch; the checks and a reviewer follow.
 pub fn brief(r: &RunRec) -> String {
+    if r.template == "answer" { return format!("{}\n\nWrite only the answer to send, in the person's own language and tone, short. Change no files and run nothing that changes anything. If you cannot answer it, say so in one line.", r.text.trim()) }
     format!("{}\n\nWork in this order:\n1. Plan: read what is asked and the code it touches. Write a short plan first: what you will change, how you will know it works, what you will not touch.\n2. Work: do the plan. Keep to what is asked. Run the tests or a build that shows it works.\n3. End with a short report: what you changed and how you checked it.\nTern then runs the project's own checks and a second Claude reviews your changes; a person decides at the end (nothing is merged by itself).", r.text.trim())
 }
 /// The reviewer's brief: the request, the worker's report, the diff; a fixed answer.
@@ -183,8 +199,13 @@ pub fn step(inner: &Arc<Inner>) {
                 if working >= l.at_once as usize || mine >= l.per_person as usize { continue }
                 working += 1;
                 let model = if r.model.is_empty() { String::new() } else { r.model.clone() };
-                match team::new_session(inner, &r.root, &r.title, &model, "", "acceptEdits", "run", &r.by, None, r.worktree) {
-                    Ok(sid) => { let mut extra = r.extra.clone(); if limits(inner).sandbox && !extra.iter().any(|x| x == "--settings") { extra.extend(["--settings".to_string(), serde_json::json!({ "sandbox": { "enabled": true } }).to_string()]); } host::reg_set_extra(inner, &sid, &extra); match team::send_dev(inner, &r.root, "", &sid, &r.title, &brief(r), &r.by, Some(r.id.clone())) {
+                // a person's monthly budget reached: their runs wait (said once)
+                if l.person_month_usd > 0.0 && month_cost(&runs, &r.by, now) >= l.person_month_usd { if r.note != "Waiting: this person's monthly budget is reached" { edit(inner, &r.id, |x| x.note = "Waiting: this person's monthly budget is reached".into()); } continue }
+                let mode = if r.template == "answer" { "plan" } else { "acceptEdits" };
+                match team::new_session(inner, &r.root, &r.title, &model, "", mode, "run", &r.by, None, r.worktree && r.template != "answer") {
+                    Ok(sid) => { let mut extra = r.extra.clone();
+                        let budget = if r.budget > 0.0 { r.budget } else { l.run_usd };
+                        if budget > 0.0 { extra.extend(["--max-budget-usd".to_string(), format!("{budget:.2}")]); } if limits(inner).sandbox && !extra.iter().any(|x| x == "--settings") { extra.extend(["--settings".to_string(), serde_json::json!({ "sandbox": { "enabled": true } }).to_string()]); } host::reg_set_extra(inner, &sid, &extra); match team::send_dev(inner, &r.root, "", &sid, &r.title, &brief(r), &r.by, Some(r.id.clone())) {
                         Ok(t) => { edit(inner, &r.id, |x| { x.sid = sid.clone(); x.task = t.id.clone(); x.status = "working".into(); x.stage = "plan".into(); x.started = now; x.note = "Planning, then working".into(); }); }
                         Err(e) => { edit(inner, &r.id, |x| { x.status = "failed".into(); x.ended = now; x.note = e.clone(); }); }
                     } },
@@ -204,7 +225,18 @@ pub fn step(inner: &Arc<Inner>) {
                     continue
                 }
                 if r.minutes_over(&l, now) { stop_run(inner, &r.id, &format!("Stopped after {} minutes (the time limit)", l.minutes)); continue }
+                // its budget: Claude stops there; Tern asks whether to go on (Needs you)
+                let budget = if r.budget > 0.0 { r.budget } else { l.run_usd };
+                let spent = sess_cost(inner, &r.sid);
+                if budget > 0.0 && spent >= budget && r.status != "needs" { host::end_session(inner, &r.sid, &r.sid, None); edit(inner, &r.id, |x| { x.status = "needs".into(); x.cost = spent; x.note = format!("Reached ${budget:.2} for this run: go on, or stop"); }); continue }
+                if r.note.starts_with("Reached $") { continue }
                 match t.map(|t| t.status.as_str()) {
+                    Some("done") | Some("failed") if r.template == "answer" => {
+                        // an answer: its text is the result (no checks, no reviewer)
+                        let item = st.inbox.iter().find(|i| i.task.as_deref() == Some(r.task.as_str())).map(|i| i.id.clone()).unwrap_or_default();
+                        edit(inner, &r.id, |x| { x.item = item; x.cost = sess_cost(inner, &x.sid); });
+                        finish(inner, &r.id, "The answer is ready");
+                    }
                     Some("done") | Some("failed") => {
                         let item = st.inbox.iter().find(|i| i.task.as_deref() == Some(r.task.as_str())).map(|i| i.id.clone()).unwrap_or_default();
                         let failed = t.is_some_and(|t| t.status == "failed");
@@ -286,17 +318,35 @@ pub fn act(inner: &Arc<Inner>, id: &str, op: &str, by: &str) -> Result<String, S
     let r = get(inner, id).ok_or("No such run")?;
     if r.by != by && !host::is_owner(inner, by) { return Err("Only who started it (or the machine's owner) can do that".into()) }
     match op {
+        // its budget reached: twice as much, and it goes on where it stopped (Claude resumes its conversation)
+        "go_on" if r.note.starts_with("Reached $") => {
+            let l = limits(inner); let now_budget = if r.budget > 0.0 { r.budget } else { l.run_usd };
+            edit(inner, id, |x| { x.budget = now_budget * 2.0; x.status = "working".into(); x.note = format!("Going on (budget ${:.2})", now_budget * 2.0); });
+            host::send_text(inner, &r.sid, "Go on with the task where you stopped.")?;
+            Ok(format!("Going on, up to ${:.2}", now_budget * 2.0))
+        }
         "done" => { edit(inner, id, |x| { x.status = "done".into(); if x.ended == 0 { x.ended = team_now(); } }); if !r.item.is_empty() { let _ = team::inbox_act_by(inner, &r.root, &r.item, "approve", "", Some(by)); } Ok("Done".into()) }
         "stop" => { stop_run(inner, id, "Stopped by you"); Ok("Stopped".into()) }
         "discard" => { stop_run(inner, id, "Discarded"); if r.worktree && !r.sid.is_empty() { let _ = host::wt_remove_of(inner, &r.sid); } edit(inner, id, |x| x.status = "done".into()); Ok("Discarded: its session ended and its worktree was removed".into()) }
         _ => Err(format!("Unknown action {op}")),
     }
 }
+/// What a person's runs cost this month (Claude Code's estimate).
+fn month_cost(runs: &[RunRec], by: &str, now: u64) -> f64 { let m = month(now); runs.iter().filter(|r| r.by == by && month(r.created) == m).map(|r| r.cost).sum() }
+/// Usage: this month's runs and cost, per person and per automation (an estimate; the Anthropic Console has the real
+/// figures for keys).
+pub fn usage(inner: &Inner) -> serde_json::Value {
+    let (runs, m) = (all(inner), month(team_now()));
+    let mut per: std::collections::BTreeMap<String, (u32, f64)> = Default::default();
+    let mut auto: std::collections::BTreeMap<String, (u32, f64)> = Default::default();
+    for r in runs.iter().filter(|r| month(r.created) == m) { let e = per.entry(r.by.chars().take(8).collect()).or_default(); e.0 += 1; e.1 += r.cost; if !r.automation.is_empty() { let a = auto.entry(r.automation.clone()).or_default(); a.0 += 1; a.1 += r.cost; } }
+    serde_json::json!({ "month": m, "people": per.into_iter().map(|(k, v)| serde_json::json!({ "who": k, "runs": v.0, "usd": (v.1 * 100.0).round() / 100.0 })).collect::<Vec<_>>(), "automations": auto.into_iter().map(|(k, v)| serde_json::json!({ "id": k, "runs": v.0, "usd": (v.1 * 100.0).round() / 100.0 })).collect::<Vec<_>>() })
+}
 /// The beat: runs move on with no device connected.
 pub fn start_beat(inner: Arc<Inner>) {
     static ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if ON.swap(true, std::sync::atomic::Ordering::SeqCst) { return }
-    std::thread::spawn(move || loop { step(&inner); std::thread::sleep(std::time::Duration::from_secs(3)); });
+    std::thread::spawn(move || loop { step(&inner); super::serverauto2::tell(&inner); std::thread::sleep(std::time::Duration::from_secs(3)); });
 }
 /// Runs going on (the server does not update itself meanwhile).
 pub fn busy(inner: &Inner) -> bool { all(inner).iter().any(|r| matches!(r.status.as_str(), "working" | "needs" | "queued")) }
@@ -311,7 +361,7 @@ mod tests {
         assert_eq!(verdict("Looks fine to me"), None);
         let r = RunRec { text: "Fix the login".into(), ..Default::default() };
         assert!(review_brief(&r, "done", "+x").contains("READY or NEEDS CHANGES") && brief(&r).starts_with("Fix the login"));
-        let l = set_limits_for_test(Limits { at_once: 40, per_person: 0, minutes: 1, reviewer: true, reviewer_model: "opus".into(), sandbox: false });
+        let l = set_limits_for_test(Limits { at_once: 40, per_person: 0, minutes: 1, reviewer: true, reviewer_model: "opus".into(), sandbox: false, run_usd: 5.0, person_month_usd: 0.0 });
         assert_eq!((l.at_once, l.per_person, l.minutes), (8, 1, 5));
     }
     fn set_limits_for_test(mut l: Limits) -> Limits { l.at_once = l.at_once.clamp(1, 8); l.per_person = l.per_person.clamp(1, 8); l.minutes = l.minutes.clamp(5, 24 * 60); l }

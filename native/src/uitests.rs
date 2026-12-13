@@ -7179,8 +7179,15 @@ fn a_machines_automations_and_what_waits_are_shown(cx: &mut TestAppContext) {
     click(cx, h, &format!("ag2-conns-{mid}")); frame(cx, h);
     assert!(drawn("ag2-c-0") && drawn("ag2-try-0"), "the connector with Try it");
     assert!(drawn("ag2-limits") && drawn("ag2-once-3") && drawn("ag2-sandbox"), "this machine's limits: runs at once, the reviewer, the sandbox");
+    assert!(drawn("ag2-notify") && drawn("ag2-tell-c1"), "Tell me while I am away, through a connector");
     click(cx, h, "ag2-conn-new"); frame(cx, h);
     assert!(drawn("ag2-kind-command") && drawn("ag2-kind-mcp"), "a connector is a program or an MCP server");
     click(cx, h, &format!("ag2-new-{mid}")); frame(cx, h);
     assert!(drawn("ag2-when-connector") && drawn("ag2-when-look") && drawn("ag2-conn-c1") && drawn("ag2-reply-send") && drawn("ag2-ask-deny") && drawn("ag2-save"), "the form");
+    assert!(drawn("ag2-tpl-change") && drawn("ag2-tpl-answer"), "Change code or Answer a message");
+    // a run that reached its budget waits under Needs you with Go on and Stop
+    let r: crate::core::remote::serverruns::RunRec = serde_json::from_value(json!({"id": "r2-b", "root": "/srv/shop", "title": "Big refactor", "text": "x", "stage": "work", "status": "needs", "note": "Reached $5.00 for this run: go on, or stop"})).unwrap();
+    cx.update(|cx| ws.update(cx, |w, cx| { w.remote.runs.insert(mid.clone(), vec![r]); w.agents.page = crate::ui::agents::Page::Overview; cx.notify(); }));
+    frame(cx, h); frame(cx, h);
+    assert!(drawn("ag2-budget-r2-b") && drawn("ag2-goon-r2-b"), "the budget question");
 }
