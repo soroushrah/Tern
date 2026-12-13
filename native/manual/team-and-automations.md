@@ -249,31 +249,43 @@ Steps (`steps`), with `{{item}}`, `{{item.title}}`, `{{item.text}}`, `{{item.url
   Act, Notify…) stay in the run history; they go to the Inbox only when they fail.
 - `{"kind":"ask_me","text":"Send this reply?\n{{report}}"}` — Ask me: stops until the user clicks Go on or Stop (Agents
   → Needs you, a notification, an Inbox item).
-- `{"kind":"act","prompt":"With ClickUp, comment {{report}} on the task {{item.url}}"}` — Act in an app: a one-off
-  Claude call with the user's connectors (post a reply, create a card, send a Telegram alert…).
+- `{"kind":"act","prompt":"Comment {{report}} on the card {{item.url}}","tools":["mcp__tracker__add_comment"]}` — Act
+  in an app: a one-off Claude call with the user's connectors (post a reply, create a card, send an alert…). Since
+  0.8.0 it may use only the tools listed in `tools` (exact names, e.g. an MCP server's `mcp__<server>__<tool>`); with
+  none listed it does not run and says so.
 - `{"kind":"notify","text":"New bug: {{item.title}}"}` — a Mac notification.
 - `{"kind":"run_task","task":"Android: build debug APK"}` — one of the project's Run tasks, in a terminal tab of its
   project (the project shown does not change). The run goes on at once: it does not wait for the task to finish.
 
-The Watch, Decide and Act calls run Claude Code without permission prompts (they are unattended), in the project's
-folder, with the user's own settings and connectors; sessions started by a flow use the mode set in their step.
+Since 0.8.0 no call of an automation skips permissions (they run unattended, so nothing is asked: what is not allowed
+is refused). A Decide call has no tools and no MCP servers at all. A watcher (Watch) may read (Read, Grep, Glob,
+WebFetch, WebSearch) and use the tools listed in its trigger's `tools` (an MCP server's read tools, e.g.
+`"tools":["mcp__tracker__list_tasks"]`); an Act step may use only its own `tools`. A watcher that answers that it cannot
+reach its app needs its tools named (its page shows the error; "Edit with Claude" fixes it). A session a flow starts
+uses the mode set in its step, never "bypassPermissions": such an automation is refused when it is saved, and one saved
+before 0.8.0 stops at that step and says so. The card (the item: a tracker's task, a message, a webhook's body) is
+outside text: `{{item}}` and `{{item.text}}` point at it, and it comes after the instructions in a fenced block marked
+as data; `{{item.title}}`, `{{item.url}}` and `{{item.id}}` are filled in as one quoted line.
+A webhook on this Mac (`http://127.0.0.1:47811/hook/<token>`) needs its long token and its secret since 0.8.0: Tern
+makes both when it is saved, and a call carries the secret as the header `X-Tern-Secret: <secret>` (or signs the body
+as GitHub does, `X-Hub-Signature-256`); a call without it is refused and the automation's page says so.
 
 Example — ClickUp task → a worker → report back:
 ```json
 {"name":"ClickUp tasks to Claude","enabled":true,"project":"/Users/me/shop","describe":"…user's words…",
- "trigger":{"kind":"watch","prompt":"With ClickUp: open tasks assigned to me in the list Sprint","every_min":5},
+ "trigger":{"kind":"watch","prompt":"With ClickUp: open tasks assigned to me in the list Sprint","every_min":5,"tools":["mcp__clickup__get_tasks"]},
  "steps":[{"kind":"session","title":"ClickUp worker","model":"sonnet","worktree":true},
           {"kind":"send","text":"Do this ClickUp task, then report what you changed and how you checked it:\n{{item}}"},
           {"kind":"wait_report","minutes":0},
-          {"kind":"act","prompt":"With ClickUp, add this as a comment on {{item.url}}: {{report}}"}]}
+          {"kind":"act","prompt":"With ClickUp, add this as a comment on {{item.url}}: {{report}}","tools":["mcp__clickup__create_task_comment"]}]}
 ```
 Example — bug in a Teams group → card and Telegram alert:
 ```json
 {"name":"Bugs from Dev group","enabled":true,
  "trigger":{"kind":"watch","prompt":"With Microsoft Teams: new messages in the group Dev","every_min":5},
  "steps":[{"kind":"filter","prompt":"Go on only if the message reports a bug"},
-          {"kind":"act","prompt":"With ClickUp, create a task in the list Bugs from this message (title, steps, who reported it)"},
-          {"kind":"act","prompt":"With Telegram, send me: New bug from Dev group: {{item.title}}"}]}
+          {"kind":"act","prompt":"With ClickUp, create a task in the list Bugs from this message (title, steps, who reported it)","tools":["mcp__clickup__create_task"]},
+          {"kind":"act","prompt":"With Telegram, send me: New bug from Dev group: {{item.title}}","tools":["mcp__telegram__send_message"]}]}
 ```
 Example — answer chats while away, asking first, with the user's signature:
 ```json
@@ -284,7 +296,7 @@ Example — answer chats while away, asking first, with the user's signature:
           {"kind":"send","text":"Draft a short reply in my tone to:\n{{item}}\nEnd it with: — sent by my assistant"},
           {"kind":"wait_report","minutes":0},
           {"kind":"ask_me","text":"Send this reply? {{report}}"},
-          {"kind":"act","prompt":"With Microsoft Teams, reply in the same chat ({{item.url}}) with exactly: {{report}}"}]}
+          {"kind":"act","prompt":"With Microsoft Teams, reply in the same chat ({{item.url}}) with exactly: {{report}}","tools":["mcp__teams__send_chat_message"]}]}
 ```
 
 Runs that finish go to the Inbox with the project's checks run on their session's work (test runs and runs a Decide
@@ -292,28 +304,33 @@ step ended do not). Every automation's Claude calls (checks, Decide, Act) are co
 
 ## The Agents view (what the user sees)
 
+(0.8.0) One list of all the work, in every project and on every connected machine, by what it needs.
 - Left: "What should happen by itself? Ask Claude…" — anything typed there goes to the project's "Agents setup"
-  session (one, reused when free; a helper), where Claude asks, plans, builds, tests and shows it. Below:
-  - Now (with "N need you" and "N working"), Inbox (count of new items);
-  - TEAM · project, with the line "Your chats in this project. Any can hand another a task.": each session with a dot
-    (pulsing clay working, pulsing amber needs you, green "done · to review" when its work waits in the Inbox, grey
-    free, red error), its title, a "manager" badge, and in words what it does ("working 3m · Editing src/login.ts
-    (2/5)", "needs you", "free"; a manager whose tasks are out: "waiting for 2 reports"; tasks waiting their turn: "2 queued"); clicking one opens its page
-    and switches the chat on the right to it. Helper sessions (setup, reviews) and the sessions automations start are
-    grouped under "Helpers (n)". A session an automation run uses shows in that run's card on Now, not twice;
-  - AUTOMATIONS with "Pause all" / "Resume all": each with a dot (pulsing while a run goes, a spinner while checking,
-    green on, grey off) and in words its state ("Checking now…", the step it is on, "Done 3 min ago · next in 4 min",
-    "Check failed: …", "Off", "Paused"; an automation of another project has that project's name first); New
-    automation.
-- Now (the start page): a row of numbers (working now, need you, to review, done today, failed today, Claude cost),
-  "Needs you" (each waiting session with the question itself; a question with choices has them as buttons — "May it use Bash: npm test?", the plan, the question
-  card's question — answered right there: Allow / Deny / Approve, or Open; each Ask me step with Go on / Stop), "Now"
-  (each running run with its step line; each working session with its task, current action, time and cost), "To
-  review" (the newest Inbox items, one line each), "Coming up" (each scheduled automation's next run — another project's with its name — and one "Watching: …" line for the watchers, webhooks and other
-  triggers that are on). The numbers: working
-  now (this project's sessions and the automations' runs), need you (everywhere), to review (this project's Inbox),
-  done and failed today (finished today), and below them what Claude cost so far (this project's chats; the
-  automations' own calls). With nothing set up: ideas to click.
+  session (one, reused when free; a helper), where Claude asks, plans, builds, tests and shows it. Below: **Runs**
+  (with "N need you", "N to review" and how many work), then AUTOMATIONS with "Pause all" / "Resume all": each with a
+  dot (pulsing while a run goes, a spinner while checking, green on, grey off) and in words its state ("Checking
+  now…", the step it is on, "Done 3 min ago · next in 4 min", "Check failed: …", "Off", "Paused"; an automation of
+  another project has that project's name first); New automation. (The TEAM list, "manager" and "Helpers" are gone:
+  a session another one handed a task says "for <that session>" on its row.)
+- Runs (the start page), top to bottom:
+  - **New task**: a box "New task: what should Claude do?", where it starts (a tap moves to the next project, "shop ·
+    this Mac" or "shop · <server>"), "Own worktree", Start (↩). It becomes a new session there, its words the first
+    message, working in the background (on a server it goes on with the laptop closed).
+  - **Needs you**: each waiting session of every project with the question itself — "May it use Bash: npm test?",
+    the plan, the question card's question; a question with choices has them as buttons — answered right there:
+    Allow / Deny / Approve, or Open; each automation's Ask me step with Go on / Stop.
+  - **Working**: each running automation run with its step line; each working session of every project with where
+    it runs ("shop · this Mac"), its task, current action, time and cost; finished work Tern is checking.
+  - **To review**: finished work of every project (what the Inbox was), one row each with where it ran, the files and
+    Tern's checks (and the project's checks line with "Change"); tapping a row shows its project and opens it: what was
+    asked, the report, the files, "VERIFIED BY TERN", Show changes, Approve and merge / Approve and commit / Approve,
+    Open pull request / Push to pull request, Fix CI, Send back…, More… (Review with a fresh Claude, Open its session,
+    Run the checks again, Dismiss). Keys j / k, ↩, a, r, e, c work there.
+  - **Done**: "today N" and Show / Hide (approved, merged, committed and sent work).
+  - **Coming up**: each scheduled automation's next run and one "Watching: …" line.
+- The rail's Agents button shows one number: what needs you and what is to review, over every project (amber when
+  something needs you). ⌥⌘I and `tern_open` "agents:inbox" open the list; "agents:session:<title>" opens that
+  session's chat beside it.
 - An automation's page: its name, an On/Off switch, Run now, Check now (a watcher: checks its app once and lists what
   it found, no runs start), Test (a test run), "Save as idea" (keeps its words under My ideas, to make another like it), "Edit with Claude", "Delete…" (asks
   first); the user's words; its health ("Checked 3 min ago · 2 found, 0 new · next in 2 min · its Claude calls cost
@@ -335,8 +352,6 @@ step ended do not). Every automation's Claude calls (checks, Decide, Act) are co
   overview (nothing set up yet) shows four ideas and "Ideas for me". Ideas are kept with the user's settings, or with
   share true in the project's `.tern/automation-ideas.json` (commit it and the team sees them too). Claude:
   `tern_automation` op ideas, save_idea {title, words, share}, delete_idea {idea}, run_from {id, run, step}.
-- A session's page: its state in words, model, effort, cost, worktree, Make manager, Stop (while working), what it is
-  doing now, and its tasks (to and from it: "▸ What was asked", the report).
 - Quitting while automations are on offers "Keep running in the background" (Tern hides; automations keep going).
 - The chat's own "/agents" screen (Claude Code's sub-agents) is titled "Sub-agents"; it is a different thing.
 

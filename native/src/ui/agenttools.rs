@@ -226,6 +226,7 @@ impl Workspace {
                 if v["name"].is_null() { v["name"] = Value::String("Automation".into()); }
                 let mut auto: Automation = serde_json::from_value(v).map_err(|e| format!("Not a Tern automation: {e}"))?;
                 if auto.steps.is_empty() && !matches!(auto.trigger, au::Trigger::Manual) { return Err("An automation needs at least one step".into()) }
+                au::check(&auto)?;
                 let was_on = existing.as_ref().and_then(|e| self.saved.automations.iter().find(|x| &x.id == e)).is_some_and(|x| x.enabled);
                 if let au::Trigger::Files { pattern } = &auto.trigger { if !pattern.trim().is_empty() && !pattern.trim().ends_with('/') && au::glob_regex(pattern).is_none() { return Err(format!("The file pattern \"{pattern}\" cannot be read: use *, **, ? and {{a,b}}")) } }
                 if auto.enabled && !was_on { crate::ui::automations::mark_on(&mut auto); }

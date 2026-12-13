@@ -3552,7 +3552,7 @@ fn automations_test_runs_first_checks_and_ask_me(cx: &mut TestAppContext) {
     let _ = crate::core::remote::take_ui();
     let pump = |cx: &mut TestAppContext, done: &dyn Fn(&Workspace) -> bool| { for _ in 0..200 { cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.pump_remote(window, cx))).unwrap(); if cx.read(|cx| done(ws.read(cx))) { return } std::thread::sleep(std::time::Duration::from_millis(20)); } };
     let a: crate::core::automation::Automation = serde_json::from_value(json!({"id": "au2", "name": "Reply drafts", "enabled": true, "project": root.clone(), "trigger": {"kind": "manual"},
-        "steps": [{"kind": "filter", "prompt": "only questions"}, {"kind": "session", "title": "Drafts", "reuse": true}, {"kind": "send", "text": "Draft a reply to {{item}}"}, {"kind": "wait_report"}, {"kind": "ask_me", "text": "Send this? {{report}}"}, {"kind": "act", "prompt": "Send {{report}}"}]})).unwrap();
+        "steps": [{"kind": "filter", "prompt": "only questions"}, {"kind": "session", "title": "Drafts", "reuse": true}, {"kind": "send", "text": "Draft a reply to {{item}}"}, {"kind": "wait_report"}, {"kind": "ask_me", "text": "Send this? {{report}}"}, {"kind": "act", "prompt": "Send {{report}}", "tools": ["mcp__chat__send_message"]}]})).unwrap();
     cx.update(|cx| ws.update(cx, |w, cx| { w.auto_save(a, cx); }));
     let sessions_before = cx.read(|cx| ws.read(cx).project().unwrap().sessions.len());
     // a test run: every step only says what it would do
@@ -3570,9 +3570,10 @@ fn automations_test_runs_first_checks_and_ask_me(cx: &mut TestAppContext) {
     finish_turn(cx, h, &ws, &worker, "Sure, 3pm works.");
     let ask = cx.read(|cx| ws.read(cx).project().unwrap().inbox.iter().find(|i| i.kind == "ask").cloned()).expect("Ask me is in the Inbox");
     assert!(ask.summary.contains("3pm"));
-    cx.update(|cx| ws.update(cx, |w, cx| { w.agents.page = crate::ui::agents::Page::Inbox(Some(ask.id.clone())); w.open_agents(cx); }));
+    // (0.8.0) the question is under Needs you in the one list, answered on its row
+    cx.update(|cx| ws.update(cx, |w, cx| { w.agents.page = crate::ui::agents::Page::Overview; w.open_agents(cx); }));
     frame(cx, h);
-    click(cx, h, "ag-ask-go");
+    click(cx, h, &format!("ag-go-{rid}"));
     pump(cx, &|w| w.saved.automations[0].runs.iter().any(|r| r.id == rid && r.status == "done"));
     assert_eq!(cx.read(|cx| ws.read(cx).saved.automations[0].runs.iter().find(|r| r.id == rid).unwrap().status.clone()), "done");
     assert_eq!(cx.read(|cx| ws.read(cx).project().unwrap().inbox.iter().find(|i| i.id == ask.id).unwrap().state.clone()), "approved", "answered: not waiting any more");
@@ -7090,4 +7091,66 @@ fn settings_offer_to_restart_sessions_on_the_new_account(cx: &mut TestAppContext
     crate::ui::kit::PROBES.with(|p| p.borrow_mut().clear()); frame(cx, h);
     assert!(cx.read(|cx| ws.read(cx).remote.restart_asks.is_empty()), "Not now: nothing restarted, the question is answered");
     assert!(!drawn("rm-restart-0"), "and gone from Settings");
+}
+
+/// Agents → Runs (0.8.0): one list of every project's work by what it needs. A question waits in one project,
+/// something works in another, finished work of that other project waits to be reviewed: all in one place, answered
+/// and opened from there; the rail's number counts every project.
+#[gpui_kit::test]
+fn agents_runs_is_one_list_over_every_project(cx: &mut TestAppContext) {
+    let (st, _root) = agents_state("runs1");
+    let (h, ws) = open(cx, st);
+    frame(cx, h);
+    let item = |id: &str, title: &str, state: &str, sid: &str| -> crate::core::team::InboxItem { serde_json::from_value(json!({"id": id, "kind": "task", "title": title, "summary": "Done: tests pass", "sid": sid, "state": state, "created": crate::core::claude::now_ms(), "files": ["src/a.rs"]})).unwrap() };
+    cx.update(|cx| ws.update(cx, |w, cx| {
+        // project 1: Worker 1 asks to run a command
+        let s = w.sess_mut("s-w1").unwrap();
+        s.convo.status = crate::core::session::Status::Waiting;
+        s.convo.msgs.push(crate::core::claude::Msg::Perm { id: "p1".into(), tool: "Bash".into(), input: json!({"command": "npm test"}), suggestions: vec![], state: crate::core::claude::PermState::Pending, note: None });
+        // project 2 (another, not shown): one session working, one finished piece of work to review, one done
+        let mut p2 = w.saved.projects[0].clone();
+        p2.id = "p2".into(); p2.name = "shop".into(); p2.root = "/tmp/tern-runs1-shop".into(); p2.inbox.clear(); p2.team.clear();
+        p2.sessions.truncate(1); p2.sessions[0].id = "s-shop".into(); p2.sessions[0].title = "Fix checkout".into(); p2.sessions[0].convo.status = crate::core::session::Status::Working;
+        p2.inbox = vec![item("i-rev", "Speed up search", "new", "s-shop"), item("i-done", "Translate texts", "approved", "s-shop")];
+        w.saved.projects.push(p2);
+        w.agents.page = crate::ui::agents::Page::Overview; w.open_agents(cx);
+    }));
+    frame(cx, h); frame(cx, h);
+    assert!(drawn("ag-need-s-w1") && drawn("ag-quick-s-w1"), "the question waits under Needs you, with Allow on its row");
+    assert!(drawn("ag-work-s-shop"), "the other project's work is under Working");
+    assert!(drawn("ag-ih-i-rev"), "the other project's finished work is under To review");
+    assert!(!drawn("ag-ih-i-done") && drawn("ag-done"), "done work is folded under Done");
+    let (_, needs, review) = cx.read(|cx| ws.read(cx).agents_counts());
+    assert_eq!((needs, review), (1, 1), "the rail's number counts every project");
+    // opening the finished work shows its project and its actions
+    click(cx, h, "ag-ih-i-rev"); frame(cx, h);
+    assert_eq!(cx.read(|cx| ws.read(cx).project().map(|p| p.id.clone())), Some("p2".into()), "its project is shown");
+    assert!(drawn("ag-show") && drawn("ag-ok"), "Show changes and Approve on the open row");
+    click(cx, h, "ag-ok"); frame(cx, h);
+    assert_eq!(cx.read(|cx| ws.read(cx).saved.projects[1].inbox.iter().find(|i| i.id == "i-rev").map(|i| i.state.clone())), Some("approved".into()), "approved: done");
+    // Done shows it when asked
+    click(cx, h, "ag-done"); frame(cx, h);
+    assert!(drawn("ag-ih-i-done"));
+}
+
+/// New task (0.8.0): typed in the list, started as a new session of the chosen project, in the background; the list
+/// shows it.
+#[gpui_kit::test]
+fn a_new_task_starts_a_session_in_the_chosen_project(cx: &mut TestAppContext) {
+    let (st, _root) = agents_state("runs2");
+    let (h, ws) = open(cx, st);
+    frame(cx, h);
+    cx.update(|cx| ws.update(cx, |w, cx| { w.agents.page = crate::ui::agents::Page::Overview; w.open_agents(cx); }));
+    frame(cx, h);
+    let before = cx.read(|cx| ws.read(cx).saved.projects[0].sessions.len());
+    let inp = cx.read(|cx| ws.read(cx).agents.task.clone()).expect("the New task box");
+    cx.update_window(h, |_, window, cx| inp.update(cx, |s, cx| s.set_value("Add a dark mode toggle to settings", window, cx))).unwrap();
+    frame(cx, h);
+    click(cx, h, "ag-task-go"); frame(cx, h);
+    let after = cx.read(|cx| ws.read(cx).saved.projects[0].sessions.clone());
+    assert_eq!(after.len(), before + 1, "a new session");
+    let s = after.last().unwrap();
+    assert!(s.title.starts_with("Add a dark mode toggle"), "{}", s.title);
+    assert!(s.convo.msgs.iter().any(|m| matches!(m, crate::core::claude::Msg::User { text, .. } if text.contains("dark mode toggle"))), "the words are its first message");
+    assert!(cx.read(|cx| ws.read(cx).agents.task.as_ref().unwrap().read(cx).value().is_empty()), "the box is cleared");
 }
