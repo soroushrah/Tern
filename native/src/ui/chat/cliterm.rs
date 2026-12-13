@@ -249,11 +249,15 @@ impl Workspace {
                 .child(icon("term", 13., t.mu)).child(div().font_weight(gpui_kit::FontWeight::SEMIBOLD).text_color(t.tx).child("Claude CLI"))
                 .child(div().text_color(t.fa).overflow_hidden().whitespace_nowrap().text_ellipsis().child(match why { Some(w) => format!("{} — answer here; this closes by itself when Claude goes on", if w.is_empty() { "It is asking something the chat cannot show".to_string() } else { w }), None => "the real CLI behind this chat".into() }))
                 .child(div().flex_1())
+                // keys for a screen without a keyboard (Claude Code's own screen answers Esc, arrows, Tab, ⇧Tab, ^C…)
+                .child(div().id("cli-keys").relative().child(probe("cli-keys")).cursor_pointer().h(px(24.)).px(px(8.)).flex().items_center().rounded(px(7.)).bg(if self.term_keys { t.sel_soft } else { t.chip }).child("⌨")
+                    .on_click(cx.listener(|w, _, _, cx| { w.term_keys = !w.term_keys; cx.notify(); })))
                 .child(iconbtn(t).id("cli-x").hover(|s| s.bg(t.hover)).child(icon("x", 14., t.mu)).on_click(cx.listener(move |w, _, _, cx| { w.close_cli(&s2, cx); }))))
             .child(mouse_and_paste(div().id(SharedString::from(format!("cliterm-{sid}"))), format!("cli:{sid}"), cx).track_focus(&focus).flex_1().min_h_0().px(px(8.)).pt(px(2.)).pb(px(6.)).relative().overflow_hidden()
                 .on_key_down(cx.listener(move |w, e: &gpui_kit::KeyDownEvent, _, cx| { let k = format!("cli:{s3}"); if let Some(b) = w.term_key(&k, &e.keystroke, cx) { w.term_send(&k, &b); cx.stop_propagation(); } }))
                 .on_mouse_down(gpui_kit::MouseButton::Left, cx.listener(move |_, _, window, cx| { window.focus(&focus, cx); }))
                 .child(measure(bounds)).child(drag_follow(cx.weak_entity())).child(body))
+            .when(self.term_keys, |d| d.child(self.term_keys_row(t, format!("cli:{sid}"), cx)))
             .into_any_element()
     }
     /// The terminal surface a drag is selecting in, if any.
@@ -308,6 +312,26 @@ impl Workspace {
         match key.strip_prefix("cli:") { Some(sid) => self.cli_surfaces.get_mut(sid), None => self.terms.iter_mut().find(|t| t.id == key).map(|t| &mut t.surf) }
     }
     /// Bytes to the program in a terminal surface.
+    /// Keys a screen without a keyboard needs (a tablet; the on-screen keyboard has no Esc, Tab, Ctrl or arrows), and
+    /// Paste, Copy and paging back: a row of buttons under a terminal (as tablet terminals do).
+    pub fn term_keys_row(&self, t: &Theme, key: String, cx: &mut Context<Self>) -> AnyElement {
+        let keys: [(&str, &str, &str); 15] = [("Esc", "\x1b", "esc"), ("Tab", "\t", "tab"), ("⇧Tab", "\x1b[Z", "stab"), ("^C", "\x03", "ctrlc"), ("←", "\x1b[D", "left"), ("↑", "\x1b[A", "up"), ("↓", "\x1b[B", "down"), ("→", "\x1b[C", "right"), ("⏎", "\r", "enter"), ("Home", "\x1b[H", "home"), ("End", "\x1b[F", "end"), ("^R", "\x12", "ctrlr"), ("^Z", "\x1a", "ctrlz"), ("^L", "\x0c", "ctrll"), ("^D", "\x04", "ctrld")];
+        let b = |id: String, label: &str| div().id(SharedString::from(id.clone())).relative().child(crate::ui::kit::probe(id)).cursor_pointer().h(px(26.)).min_w(px(30.)).px(px(8.)).flex().items_center().justify_center().rounded(px(6.)).bg(t.chip).text_size(px(12.5)).text_color(t.tx).child(label.to_string());
+        let mut row = div().flex_none().flex().flex_wrap().gap(px(4.)).px(px(8.)).py(px(5.)).border_t_1().border_color(t.bd);
+        for (label, bytes, id) in keys {
+            let (k, by) = (key.clone(), bytes.to_string());
+            // (arrows, Home and End as the program asked: application cursor mode for vim, less, zsh's line editor)
+            row = row.child(b(format!("tk-{id}"), label).when(id == "ctrld", |d| d.ml(px(10.))).on_click(cx.listener(move |w, _, _, _| { let mut by = by.clone(); if let Some(p) = w.term_parser(&k) { p.set_scrollback(0); if p.screen().application_cursor() { by = app_cursor(&by); } } w.term_send(&k, &by); })));
+        }
+        let (k1, k2, k3, k4) = (key.clone(), key.clone(), key.clone(), key.clone());
+        row.child(div().w(px(8.)))
+            .child(b("tk-paste".into(), "Paste").on_click(cx.listener(move |w, _, _, cx| { let t = cx.read_from_clipboard().and_then(|c| c.text()).unwrap_or_default(); if t.is_empty() { return } let br = w.term_parser(&k1).is_some_and(|p| p.screen().bracketed_paste()); w.term_send(&k1, &if br { format!("\x1b[200~{t}\x1b[201~") } else { t }); })))
+            .child(b("tk-copy".into(), "Copy").on_click(cx.listener(move |w, _, _, cx| { let sel = w.term_surface(&k2).and_then(|s| s.sel); match (sel, w.term_parser(&k2)) { (Some(sel), Some(p)) => { let t = selected_text(p, sel); cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(t)); w.flash("Copied", cx); } _ => w.flash("Select text in the terminal first (drag over it)", cx) } })))
+            // a full-screen program (less, vim, man) gets Page Up / Page Down; the shell's own scrollback moves otherwise
+            .child(b("tk-pgup".into(), "⇞").on_click(cx.listener(move |w, _, _, cx| { let alt = w.term_parser(&k3).is_some_and(|p| p.screen().alternate_screen()); if alt { w.term_send(&k3, "\x1b[5~"); } else if let Some(p) = w.term_parser(&k3) { let rows = p.screen().size().0 as i64; scroll_view(p, rows - 2); } cx.notify(); })))
+            .child(b("tk-pgdn".into(), "⇟").on_click(cx.listener(move |w, _, _, cx| { let alt = w.term_parser(&k4).is_some_and(|p| p.screen().alternate_screen()); if alt { w.term_send(&k4, "\x1b[6~"); } else if let Some(p) = w.term_parser(&k4) { let rows = p.screen().size().0 as i64; scroll_view(p, -(rows - 2)); } cx.notify(); })))
+            .into_any_element()
+    }
     pub fn term_send(&mut self, key: &str, b: &str) {
         match key.strip_prefix("cli:") {
             Some(sid) => { if std::env::var("TERN_NO_ENGINE").is_ok() { self.chat.test_sent.push(format!("keys:{b}")); } let _ = self.engines.keys(sid, b); }

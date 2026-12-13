@@ -369,6 +369,27 @@ fn review_reverts_only_the_selected_change(cx: &mut TestAppContext) {
     assert_eq!(std::fs::read_to_string(root.join("f.txt")).unwrap(), "ONE\ntwo\nthree\nfour\nfive\nsix\nseven\n");
 }
 
+/// Touch (0.7.2): each change in Review has ↶ in the gutter; a tap reverts that change only.
+#[gpui_kit::test]
+fn a_tap_on_a_changes_revert_mark_reverts_it(cx: &mut TestAppContext) {
+    let root = std::env::temp_dir().join(format!("tern-uitest-hunk-{}", std::process::id())); let _ = std::fs::remove_dir_all(&root); std::fs::create_dir_all(&root).unwrap();
+    let r = root.to_string_lossy().to_string();
+    let git = |a: &[&str]| { std::process::Command::new("git").arg("-C").arg(&r).args(a).output().unwrap(); };
+    let body: String = (1..=30).map(|i| format!("line {i}\n")).collect();
+    std::fs::write(root.join("f.txt"), &body).unwrap();
+    git(&["init", "-q"]); git(&["-c", "user.email=t@t", "-c", "user.name=t", "add", "."]); git(&["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "init"]);
+    std::fs::write(root.join("f.txt"), body.replace("line 2\n", "LINE TWO\n").replace("line 28\n", "LINE 28\n")).unwrap();
+    let mut st = state(json!([]), json!({})); st["projects"][0]["root"] = json!(r);
+    let (h, ws) = open(cx, st);
+    cx.update(|cx| ws.update(cx, |w, cx| { w.refresh_git(); w.center = crate::ui::shell::Center::Review; cx.notify(); }));
+    frame(cx, h); frame(cx, h);
+    assert_eq!(cx.read(|cx| ws.read(cx).review_ui.as_ref().map(|u| u.hunks.len()).unwrap_or(0)), 2, "two changes");
+    click(cx, h, "rvh-0");
+    let now = std::fs::read_to_string(root.join("f.txt")).unwrap();
+    let _ = std::fs::remove_dir_all(&root);
+    assert!(now.contains("line 2\n") && now.contains("LINE 28\n"), "only the first change was reverted: {now}");
+}
+
 fn open_editor_with(cx: &mut TestAppContext, text: &str) -> (AnyWindowHandle, Entity<Workspace>, String) {
     let f = std::env::temp_dir().join(format!("tern-uitest-ed-{:?}.ts", std::thread::current().id())); std::fs::write(&f, text).unwrap();
     let path = f.to_string_lossy().to_string();
@@ -2256,6 +2277,16 @@ esac
     assert!(calls.contains("codespace ssh -c shop-x1 -- export TERN_SERVER_DIR=/workspaces/.tern-server"), "{calls}");
 }
 
+/// How a machine is doing, in plain words (0.7.2): busy or not, the memory left, the disk's free space; "almost full"
+/// is the machine's own word.
+#[gpui_kit::test]
+fn a_machines_load_is_said_in_plain_words(_cx: &mut TestAppContext) {
+    let w = |v: serde_json::Value| crate::ui::shell::Workspace::load_words(&v);
+    assert_eq!(w(json!({"load": 0.2, "cpus": 8, "mem_free_gb": 12.4, "disk_free_gb": 120.0, "disk_low": false})).0, "idle · 12 GB memory free · 120 GB disk free");
+    assert_eq!(w(json!({"load": 7.9, "cpus": 8, "mem_free_gb": 0.6, "disk_free_gb": 0.4, "disk_low": true})), ("busy · 0.6 GB memory free · 0.4 GB disk free (almost full)".to_string(), true));
+    assert_eq!(w(json!({"disk_free_gb": 3.0})).0, "3.0 GB disk free", "an older machine: what it says");
+}
+
 /// Touch (0.7.0): your last message shows Rewind and Edit without a mouse over it; a tap on an older one shows its own.
 #[gpui_kit::test]
 fn a_messages_buttons_show_by_touch(cx: &mut TestAppContext) {
@@ -2919,6 +2950,84 @@ fn edit_value(cx: &mut TestAppContext, h: AnyWindowHandle, ws: &Entity<Workspace
     let v = v.to_string();
     cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { let i = match w.files.edit.as_ref().unwrap() { crate::ui::files::Edit::New { input, .. } | crate::ui::files::Edit::Rename { input, .. } => input.clone() }; i.update(cx, |s, cx| s.set_value(v, window, cx)); w.files_commit(window, cx); })).unwrap();
     frame(cx, h);
+}
+
+/// Touch (0.7.2): the tree's actions without a right-click or keys: ⋯ on the selected row, ✓ / ✕ in the name box, and
+/// Undo in the message after a trash.
+#[gpui_kit::test]
+fn the_trees_actions_are_reached_by_touch(cx: &mut TestAppContext) {
+    let (st, root) = files_state("touch");
+    let (h, ws) = open(cx, st);
+    frame(cx, h);
+    let notes = format!("{root}/notes.txt");
+    cx.update(|cx| ws.update(cx, |w, cx| { w.files.sel = vec![notes.clone()]; cx.notify(); }));
+    frame(cx, h);
+    click(cx, h, &format!("t:more:{notes}"));
+    assert!(cx.read(|cx| ws.read(cx).files.menu.as_ref().is_some_and(|m| m.0 == vec![notes.clone()])), "⋯ opens the row's menu");
+    cx.update(|cx| ws.update(cx, |w, cx| { w.files.menu = None; cx.notify(); }));
+    // the name box: ✕ throws it away
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.files_start_new(&root, false, window, cx))).unwrap();
+    frame(cx, h);
+    click(cx, h, "t:no");
+    assert!(cx.read(|cx| ws.read(cx).files.edit.is_none()), "✕ leaves the name box");
+    // a trash, then Undo in its message
+    cx.update(|cx| ws.update(cx, |w, cx| w.files_delete(vec![notes.clone()], false, cx)));
+    frame(cx, h);
+    assert!(!std::path::Path::new(&notes).exists());
+    click(cx, h, "toast-undo");
+    assert!(std::path::Path::new(&notes).exists(), "Undo in the message put it back");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Touch (0.7.2): a terminal's row of keys (⌨): Esc, Tab, ^C, arrows, Paste, Copy, page back; a key reaches the shell.
+#[gpui_kit::test]
+fn a_terminal_has_keys_for_a_screen_without_a_keyboard(cx: &mut TestAppContext) {
+    let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let home = crate::core::remote::testkit::home("termkeys", "/usr/bin/false");
+    let d = home.dir.join("site"); std::fs::create_dir_all(&d).unwrap();
+    let mut st = state(json!([{"kind":"user","text":"hi"}]), json!({}));
+    st["projects"][0]["root"] = json!(crate::core::remote::join(&home.id, &d.to_string_lossy()));
+    let (h, ws) = open(cx, st);
+    frame(cx, h);
+    cx.update(|cx| ws.update(cx, |w, cx| w.open_term(cx)));
+    frame(cx, h);
+    wait_for(cx, h, "the shell", |cx| cx.read(|cx| ws.read(cx).terms[0].pty.as_ref().is_some_and(|p| p.remote.is_some())));
+    click(cx, h, "term-keys");
+    crate::ui::kit::PROBES.with(|p| p.borrow_mut().clear()); frame(cx, h);
+    let has = |k: &str| crate::ui::kit::PROBES.with(|p| p.borrow().contains_key(k));
+    assert!(has("tk-esc") && has("tk-tab") && has("tk-ctrlc") && has("tk-up") && has("tk-paste") && has("tk-copy") && has("tk-pgup"), "the row of keys shows");
+    // a typed command and ⏎ from the row run in the shell there
+    cx.update(|cx| ws.update(cx, |w, _| { if let Some(p) = w.terms[0].pty.as_mut() { let _ = p.writer.write_all(b"echo KEYS-$((40+2))"); } }));
+    click(cx, h, "tk-enter");
+    let tid = cx.read(|cx| ws.read(cx).terms[0].id.clone());
+    wait_for(cx, h, "the command ran", |cx| cx.read(|cx| ws.read(cx).terms.iter().find(|t| t.id == tid).is_some_and(|t| t.surf.parser.screen().contents().contains("KEYS-42"))));
+    crate::core::remote::drop_link(&home.id); let _ = crate::core::remote::take_ui();
+}
+
+/// Touch (0.7.2): a terminal's keys (⌨), the session tab's ⋯, Copy under a message, Paste in the Connect dialog.
+#[gpui_kit::test]
+fn terminal_keys_tab_menu_copy_and_paste_are_buttons(cx: &mut TestAppContext) {
+    let (h, ws) = open(cx, state(json!([{"kind":"user","text":"copy me please"},{"kind":"text","text":"ok"}]), json!({})));
+    frame(cx, h);
+    let has = |k: &str| crate::ui::kit::PROBES.with(|p| p.borrow().contains_key(k));
+    // the session tab's ⋯
+    click(cx, h, "smore-s");
+    assert!(cx.read(|cx| ws.read(cx).chat.sess_menu.is_some()), "⋯ opens the session's menu");
+    cx.update(|cx| ws.update(cx, |w, cx| { w.chat.sess_menu = None; cx.notify(); }));
+    // Copy under a message (tapped)
+    frame(cx, h);
+    click(cx, h, "ub-0");
+    crate::ui::kit::PROBES.with(|p| p.borrow_mut().clear()); frame(cx, h);
+    click(cx, h, "ua-copy-0");
+    assert_eq!(cx.read_from_clipboard().and_then(|c| c.text()).as_deref(), Some("copy me please"));
+    let _ = has;
+    // Paste in the Connect dialog
+    cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("  tern-pair:abc:CODE-1  ".into()));
+    click(cx, h, "connect-mac");
+    frame(cx, h);
+    click(cx, h, "rc-paste");
+    let v = cx.read(|cx| ws.read(cx).remote.dlg.as_ref().map(|d| d.id.read(cx).value().to_string()).unwrap_or_default());
+    assert_eq!(v, "tern-pair:abc:CODE-1");
 }
 
 #[gpui_kit::test]
@@ -5089,3 +5198,503 @@ fn recheck_071_the_mouse_reaches_edit_under_a_message(cx: &mut TestAppContext) {
     assert_eq!(draft(cx, &ws), "first question", "the control: Edit after a tap");
     assert_eq!(by_mouse, "first question", "the click on Edit under the message, reached with the mouse, did nothing");
 }
+
+// ---------------------------------------------------------------- review 0.7.2 (tests only; all ignored)
+// Run one at a time: cargo test review_072_<name> -- --ignored --nocapture
+#[cfg(test)]
+fn rv072_repo(name: &str) -> (std::path::PathBuf, String) {
+    let root = std::env::temp_dir().join(format!("tern-uitest-rv072-{name}-{}", std::process::id())); let _ = std::fs::remove_dir_all(&root); std::fs::create_dir_all(&root).unwrap();
+    let r = root.to_string_lossy().to_string();
+    (root, r)
+}
+#[cfg(test)]
+fn rv072_git(r: &str, a: &[&str]) -> String {
+    let o = std::process::Command::new("git").arg("-C").arg(r).args(["-c", "user.email=t@t", "-c", "user.name=t", "-c", "commit.gpgsign=false"]).args(a).output().unwrap();
+    format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr))
+}
+#[cfg(test)]
+fn rv072_lines(n: usize) -> String { (1..=n).map(|i| format!("line {i}\n")).collect() }
+
+/// REVIEW 0.7.2 (B1): Review of something else than "the working tree against HEAD" (a turn's changes, an Inbox
+/// item's, a worktree session's) shows the same ↶ marks, and a tap on one reverts by line number in the project's
+/// working tree against HEAD: another diff. Here the last commit changed line 2; line 3 has work that is not
+/// committed. A tap on the ↶ of the commit's change throws that work away (and leaves the commit's change).
+#[gpui_kit::test]
+fn review_072_a_revert_mark_in_a_review_of_a_turn_leaves_other_work_alone(cx: &mut TestAppContext) {
+    let (root, r) = rv072_repo("req");
+    std::fs::write(root.join("f.txt"), rv072_lines(30)).unwrap();
+    rv072_git(&r, &["init", "-q"]); rv072_git(&r, &["add", "."]); rv072_git(&r, &["commit", "-qm", "first"]);
+    std::fs::write(root.join("f.txt"), rv072_lines(30).replace("line 2\n", "LINE TWO (the turn)\n")).unwrap();
+    rv072_git(&r, &["commit", "-qam", "the turn"]);
+    // work of the user's own, not committed
+    std::fs::write(root.join("f.txt"), rv072_lines(30).replace("line 2\n", "LINE TWO (the turn)\n").replace("line 3\n", "MINE, NOT COMMITTED\n")).unwrap();
+    let mut st = state(json!([]), json!({})); st["projects"][0]["root"] = json!(r);
+    let (h, ws) = open(cx, st);
+    let req = crate::ui::review::ReviewReq { title: "This turn".into(), cwd: r.clone(), a: "HEAD~1".into(), b: Some("HEAD".into()), files: vec![], wt_sid: None };
+    cx.update(|cx| ws.update(cx, |w, cx| { w.refresh_git(); w.review = Some(req); w.center = crate::ui::shell::Center::Review; cx.notify(); }));
+    crate::ui::kit::PROBES.with(|p| p.borrow_mut().clear()); frame(cx, h); frame(cx, h);
+    let marks = cx.read(|cx| ws.read(cx).review_ui.as_ref().map(|u| u.hunks.clone()).unwrap_or_default());
+    let shown = crate::ui::kit::PROBES.with(|p| p.borrow().contains_key("rvh-0"));
+    println!("OBS the review's changes: {marks:?}; ↶ drawn: {shown}; \"Revert selection\" drawn: {}", crate::ui::kit::PROBES.with(|p| p.borrow().contains_key("rv-revsel")));
+    if shown { click(cx, h, "rvh-0"); }
+    let now = std::fs::read_to_string(root.join("f.txt")).unwrap();
+    let toast = cx.read(|cx| ws.read(cx).toast.clone());
+    println!("OBS after the tap: the message {toast:?}; lines 2 and 3: {:?}", now.lines().skip(1).take(2).collect::<Vec<_>>());
+    let _ = std::fs::remove_dir_all(&root);
+    assert!(now.contains("MINE, NOT COMMITTED"), "the tap on the turn's ↶ reverted work that is not part of the turn");
+    assert!(!shown, "a Review of commits has no \"Revert selection\" (it cannot revert them), but it has ↶");
+}
+
+/// REVIEW 0.7.2 (B2): the ↶ marks are read from the patch's text by its line prefixes; real git output has more in
+/// it. Checked against git itself: a name with a space, a folder called `b`, a name git quotes, a change that only
+/// deletes the file's last lines, a new (untracked) file, and a removed line that starts with "-- " (an SQL comment).
+#[test]
+fn review_072_the_revert_marks_match_what_git_says() {
+    let (root, r) = rv072_repo("hunks");
+    std::fs::create_dir_all(root.join("b")).unwrap();
+    for f in ["my file.txt", "b/inner.txt", "café.txt", "tail.txt", "q.sql"] { std::fs::write(root.join(f), rv072_lines(30)).unwrap(); }
+    std::fs::write(root.join("q.sql"), rv072_lines(30).replace("line 5\n", "-- an old note\n")).unwrap();
+    rv072_git(&r, &["init", "-q"]); rv072_git(&r, &["add", "."]); rv072_git(&r, &["commit", "-qm", "first"]);
+    for f in ["my file.txt", "b/inner.txt", "café.txt"] { std::fs::write(root.join(f), rv072_lines(30).replace("line 2\n", "LINE TWO\n")).unwrap(); }
+    std::fs::write(root.join("tail.txt"), rv072_lines(27)).unwrap();
+    std::fs::write(root.join("q.sql"), rv072_lines(30).replace("line 5\n", "")).unwrap();
+    std::fs::write(root.join("new.txt"), "a new file\nof two lines\n").unwrap();
+    let patch = crate::core::review::patch_for(&r, None);
+    let hunks = crate::ui::review::patch_hunks(&patch);
+    let files: Vec<String> = gpui_component::diff::DiffFile::parse(&patch).unwrap_or_default().iter().map(|f| f.path().to_string()).collect();
+    println!("OBS the files as the diff view names them: {files:?}\nOBS the marks: {hunks:?}");
+    let mut wrong: Vec<String> = vec![];
+    // (a new file has no ↶: Reject file is its way)
+    if hunks.iter().any(|h| h.0 == "new.txt") { wrong.push("new.txt: a ↶ on a new file".into()); }
+    for f in ["my file.txt", "b/inner.txt", "café.txt", "tail.txt", "q.sql"] {
+        if !files.iter().any(|x| x == f) { println!("OBS (the diff view itself names no file {f:?})"); }
+        if !hunks.iter().any(|h| h.0 == f) { wrong.push(format!("{f}: no mark carries this name; the marks' names: {:?}", hunks.iter().map(|h| h.0.clone()).collect::<Vec<_>>())); }
+    }
+    // a change that deletes the file's last lines: its mark needs a line of the file as it is now to sit on
+    if let Some(h) = hunks.iter().find(|h| h.0 == "tail.txt") { if h.1 > 27 { wrong.push(format!("tail.txt: the mark is on line {} of a file that now has 27 lines (never drawn)", h.1)); } }
+    // a removed line "-- an old note" reads "--- an old note" in the patch
+    if let Some(h) = hunks.iter().find(|h| h.0 == "q.sql") { if h.1 != 5 { wrong.push(format!("q.sql: the change is at line 5, its mark at line {}", h.1)); } }
+    // a new file: its mark is drawn, and a tap says…
+    if let Some(h) = hunks.iter().find(|h| h.0 == "new.txt") {
+        let res = crate::core::review::revert_lines(&r, "new.txt", h.2, h.3, true);
+        println!("OBS a tap on the new file's mark: {res:?}; the file is there: {}", root.join("new.txt").exists());
+        if res.is_err() { wrong.push(format!("new.txt: a mark is drawn on a new file and a tap answers {res:?}")); }
+    }
+    let _ = std::fs::remove_dir_all(&root);
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// REVIEW 0.7.2 (B3): a file that was renamed (git mv) and then changed in one line. Its ↶ asks git for the diff of
+/// the new name alone; there the file is all new, so "this change" is the whole file, and reverting it deletes it.
+#[test]
+fn review_072_a_revert_mark_in_a_renamed_file_keeps_the_file() {
+    let (root, r) = rv072_repo("rename");
+    std::fs::write(root.join("old.txt"), rv072_lines(30)).unwrap();
+    rv072_git(&r, &["init", "-q"]); rv072_git(&r, &["add", "."]); rv072_git(&r, &["commit", "-qm", "first"]);
+    rv072_git(&r, &["mv", "old.txt", "new.txt"]);
+    std::fs::write(root.join("new.txt"), rv072_lines(30).replace("line 2\n", "LINE TWO\n")).unwrap();
+    rv072_git(&r, &["add", "-A"]);
+    let patch = crate::core::review::patch_for(&r, None);
+    let hunks = crate::ui::review::patch_hunks(&patch);
+    println!("OBS the patch's head: {:?}\nOBS the marks: {hunks:?}", patch.lines().take(7).collect::<Vec<_>>());
+    // (fixed: a renamed file has no ↶ — Reject file is its way — and a revert of its lines is refused)
+    assert!(!hunks.iter().any(|h| h.0 == "new.txt"), "no ↶ on a renamed file: {hunks:?}");
+    let h = ("new.txt".to_string(), 2usize, 2usize, 2usize);
+    let res = crate::core::review::revert_lines(&r, &h.0, h.2, h.3, true);
+    assert!(res.as_ref().is_err_and(|e| e.contains("new or renamed")), "{res:?}");
+    let (there, old) = (root.join("new.txt").exists(), root.join("old.txt").exists());
+    let text = std::fs::read_to_string(root.join("new.txt")).unwrap_or_default();
+    println!("OBS the tap: {res:?}; new.txt is there: {there}; old.txt is there: {old}; git status: {:?}", rv072_git(&r, &["status", "--short"]));
+    let _ = std::fs::remove_dir_all(&root);
+    assert!(there, "one line was changed in new.txt; reverting that change deleted the file ({res:?})");
+    assert!(text.contains("LINE TWO\n") && text.lines().count() == 30, "the revert was refused and the file is as it was: {} lines", text.lines().count());
+}
+
+/// REVIEW 0.7.2 (B4): Paste (Cut, Undo…) from Find Action always goes to the open file, wherever the cursor was. With
+/// the cursor in the message box, the clipboard lands in the source file and the box stays empty.
+#[gpui_kit::test]
+fn review_072_paste_from_find_action_goes_where_the_cursor_was(cx: &mut TestAppContext) {
+    let (h, ws, path) = open_editor_with(cx, "const a = 1;\n");
+    cx.update_window(h, |_, window, cx| { window.activate_window(); let i = ws.read(cx).panes_ui["s"].input.clone(); i.update(cx, |s, cx| s.focus(window, cx)); }).unwrap();
+    frame(cx, h);
+    input(cx, h, "look at ");
+    assert_eq!(draft(cx, &ws), "look at ", "the control: the cursor is in the message box");
+    cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("THE-CLIPBOARD".into()));
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.run_keymap_action("GotoAction", window, cx))).unwrap();
+    frame(cx, h);
+    input(cx, h, "Paste"); frame(cx, h);
+    press(cx, h, "enter"); frame(cx, h); frame(cx, h);
+    let file = cx.read(|cx| ws.read(cx).editors.docs[&path].state.read(cx).value().to_string());
+    let boxed = draft(cx, &ws);
+    println!("OBS the message box: {boxed:?}; the file: {file:?}; overlay open: {}", cx.read(|cx| ws.read(cx).overlay.is_some()));
+    let _ = std::fs::remove_file(&path);
+    assert!(!file.contains("THE-CLIPBOARD"), "the clipboard went into the source file: {file:?}");
+    assert!(boxed.contains("THE-CLIPBOARD"), "the message box, where the cursor was, did not get it: {boxed:?}");
+}
+
+/// REVIEW 0.7.2 (check): with the cursor in the file, Paste, Select All, Cut and Undo from Find Action act on the file
+/// right after the list closes.
+#[gpui_kit::test]
+fn review_072_the_edit_commands_from_find_action_reach_the_file(cx: &mut TestAppContext) {
+    let (h, ws, path) = open_editor_with(cx, "const a = 1;\n");
+    let text = |cx: &mut TestAppContext| cx.read(|cx| ws.read(cx).editors.docs[&path].state.read(cx).value().to_string());
+    let run = |cx: &mut TestAppContext, what: &str| {
+        cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.run_keymap_action("GotoAction", window, cx))).unwrap();
+        frame(cx, h); input(cx, h, what); frame(cx, h); press(cx, h, "enter"); frame(cx, h); frame(cx, h);
+    };
+    cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("PASTED ".into()));
+    run(cx, "Paste");
+    let after_paste = text(cx);
+    run(cx, "Select All"); run(cx, "Cut");
+    let after_cut = text(cx);
+    let clip = cx.read_from_clipboard().and_then(|c| c.text()).unwrap_or_default();
+    run(cx, "Undo");
+    let after_undo = text(cx);
+    println!("OBS after Paste {after_paste:?}; after Select All + Cut {after_cut:?} (clipboard {clip:?}); after Undo {after_undo:?}");
+    let _ = std::fs::remove_file(&path);
+    assert_eq!(after_paste, "PASTED const a = 1;\n", "Paste");
+    assert_eq!(after_cut, "", "Select All, Cut");
+    assert_eq!(clip, "PASTED const a = 1;\n", "Cut filled the clipboard");
+    assert_eq!(after_undo, "PASTED const a = 1;\n", "Undo");
+}
+
+/// REVIEW 0.7.2 (B4): the six Edit commands are listed in Find Action everywhere, and do nothing without a word when
+/// no file's editor is in front (Review, a web page, Databases, the chat alone).
+#[gpui_kit::test]
+fn review_072_an_edit_command_that_cannot_act_says_so(cx: &mut TestAppContext) {
+    let (h, ws) = open(cx, state(json!([{"kind":"user","text":"hi"},{"kind":"text","text":"an answer to copy"}]), json!({})));
+    frame(cx, h);
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.run_keymap_action("GotoAction", window, cx))).unwrap();
+    frame(cx, h); input(cx, h, "Select All"); frame(cx, h); press(cx, h, "enter"); frame(cx, h);
+    let toast = cx.read(|cx| ws.read(cx).toast.clone());
+    println!("OBS no file open; Select All from Find Action: the message is {toast:?}");
+    assert!(toast.is_some(), "nothing happened and nothing was said");
+}
+
+/// REVIEW 0.7.2 (B5): "a 16-point grab area": the wider area is a child with no listener; the press is still taken
+/// only inside the 8-point gap. A press 3 points beside it does not start a resize.
+#[gpui_kit::test]
+fn review_072_a_press_just_beside_the_resize_grip_grabs_it(cx: &mut TestAppContext) {
+    let a = std::env::temp_dir().join("tern-uitest-proj/a.py").to_string_lossy().to_string();
+    let mut st = state(json!([]), json!({})); st["projects"][0]["tabs"] = json!([{"path": a}]); st["projects"][0]["active"] = json!(a);
+    let (h, ws) = open(cx, st);
+    frame(cx, h); frame(cx, h);
+    let r = rv070_probe("rz-claude");
+    let before = cx.read(|cx| ws.read(cx).saved.layout.claude);
+    // the control: a drag that starts inside the gap
+    let c = point(r.origin.x + r.size.width / 2., r.origin.y + px(100.));
+    cx.update_window(h, |_, window, cx| window.drag(c, point(c.x - px(55.), c.y), cx)).unwrap(); cx.run_until_parked(); frame(cx, h);
+    let mid = cx.read(|cx| ws.read(cx).saved.layout.claude);
+    // 3 points left of the gap (inside "16 points")
+    let r = rv070_probe("rz-claude");
+    let c = point(r.origin.x - px(3.), r.origin.y + px(100.));
+    cx.update_window(h, |_, window, cx| window.drag(c, point(c.x - px(55.), c.y), cx)).unwrap(); cx.run_until_parked(); frame(cx, h);
+    let after = cx.read(|cx| ws.read(cx).saved.layout.claude);
+    println!("OBS the grip is {:?} wide; the Claude panel: {before} → {mid} (a drag from inside the gap) → {after} (a drag from 3 points beside it)", r.size.width);
+    assert!((mid - before).abs() > 20., "the control: a drag from inside the gap resizes");
+    assert!((after - mid).abs() > 20., "a drag that starts 3 points beside the gap did not resize ({mid} → {after})");
+}
+
+/// REVIEW 0.7.2 (B6): the row's arrows always send ESC [ A. A program that asked for application cursor keys (the
+/// keyboard path sends ESC O A then: "zsh's line editor, vim, less") gets the other form from the row.
+#[gpui_kit::test]
+fn review_072_the_key_rows_arrows_follow_application_cursor_mode(cx: &mut TestAppContext) {
+    let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let home = crate::core::remote::testkit::home("rv072keys", "/usr/bin/false");
+    let d = home.dir.join("site"); std::fs::create_dir_all(&d).unwrap();
+    let mut st = state(json!([{"kind":"user","text":"hi"}]), json!({}));
+    st["projects"][0]["root"] = json!(crate::core::remote::join(&home.id, &d.to_string_lossy()));
+    let (h, ws) = open(cx, st);
+    frame(cx, h);
+    cx.update(|cx| ws.update(cx, |w, cx| w.open_term(cx)));
+    frame(cx, h);
+    wait_for(cx, h, "the shell", |cx| cx.read(|cx| ws.read(cx).terms[0].pty.as_ref().is_some_and(|p| p.remote.is_some())));
+    click(cx, h, "term-keys");
+    let tid = cx.read(|cx| ws.read(cx).terms[0].id.clone());
+    // a program that turns application cursor keys on and shows what it is sent
+    cx.update(|cx| ws.update(cx, |w, _| { if let Some(p) = w.terms[0].pty.as_mut() { let _ = p.writer.write_all(b"printf '\\033[?1h'; cat -v\r"); let _ = p.writer.flush(); } }));
+    wait_for(cx, h, "application cursor keys on", |cx| cx.read(|cx| ws.read(cx).terms[0].surf.parser.screen().application_cursor()));
+    let by_keyboard = cx.update(|cx| ws.update(cx, |w, cx| w.term_key(&tid, &gpui_kit::Keystroke::parse("up").unwrap(), cx)));
+    click(cx, h, "tk-up");
+    wait_for(cx, h, "the arrow arrived", |cx| cx.read(|cx| { let s = ws.read(cx).terms[0].surf.parser.screen().contents(); s.contains("^[[A") || s.contains("^[OA") }));
+    let screen = cx.read(|cx| ws.read(cx).terms[0].surf.parser.screen().contents());
+    // ⇞ on an alternate screen (less, vim, Claude Code's own screen): what it does
+    cx.update(|cx| ws.update(cx, |w, cx| { let p = &mut w.terms[0].surf.parser; p.process(b"\x1b[?1049h"); let before = p.screen().scrollback(); let _ = cx; println!("OBS alternate screen: {}, scrollback before ⇞: {before}", p.screen().alternate_screen()); }));
+    click(cx, h, "tk-pgup");
+    let sb = cx.read(|cx| ws.read(cx).terms[0].surf.parser.screen().scrollback());
+    println!("OBS the keyboard's ↑ in this mode sends {by_keyboard:?}; the row's ↑ arrived as {}; ⇞ on an alternate screen moved the view by {sb} lines and sent nothing", if screen.contains("^[OA") { "^[OA" } else { "^[[A" });
+    cx.update(|cx| ws.update(cx, |w, _| { if let Some(p) = w.terms[0].pty.as_mut() { let _ = p.writer.write_all(b"\x03\x04"); let _ = p.writer.flush(); } }));
+    crate::core::remote::drop_link(&home.id); let _ = crate::core::remote::take_ui();
+    assert_eq!(by_keyboard.as_deref(), Some("\x1bOA"), "the control: the keyboard's arrow in application cursor mode");
+    assert!(screen.contains("^[OA"), "the row's ↑ was sent as ESC [ A to a program in application cursor mode");
+}
+
+/// REVIEW 0.7.2 (check): ✓ in the tree's name box keeps the name (the tree's own test taps only ✕).
+#[gpui_kit::test]
+fn review_072_the_name_boxs_tick_keeps_the_name(cx: &mut TestAppContext) {
+    let (st, root) = files_state("rv072tick");
+    let (h, ws) = open(cx, st);
+    frame(cx, h);
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.files_start_new(&root, false, window, cx))).unwrap();
+    frame(cx, h);
+    input(cx, h, "made-by-a-tap.txt"); frame(cx, h);
+    click(cx, h, "t:ok");
+    let made = std::path::Path::new(&format!("{root}/made-by-a-tap.txt")).exists();
+    // the ⋯ of the selected row and what lies under it
+    crate::ui::kit::PROBES.with(|p| p.borrow_mut().clear()); frame(cx, h);
+    let more = crate::ui::kit::PROBES.with(|p| p.borrow().iter().find(|(k, _)| k.starts_with("t:more:")).map(|(k, b)| (k.clone(), *b)));
+    println!("OBS ✓ made the file: {made}; the selected row's ⋯: {more:?}");
+    let _ = std::fs::remove_dir_all(&root);
+    assert!(made, "✓ did not make the file");
+}
+
+/// REVIEW 0.7.2 (check): the / menu and a tap. A tap on one of its rows takes that command (the menu is not closed
+/// under the finger first); a tap outside it (on the conversation) closes it and keeps what was typed.
+#[gpui_kit::test]
+fn review_072_a_tap_in_the_slash_menu_takes_the_row_and_a_tap_outside_closes_it(cx: &mut TestAppContext) {
+    let (h, ws) = open(cx, state(json!([{"kind":"user","text":"an older prompt"},{"kind":"text","text":"ok"}]), json!({})));
+    frame(cx, h); focus_box(cx, h, &ws);
+    input(cx, h, "/mod"); frame(cx, h);
+    let n = cx.update(|cx| ws.update(cx, |w, _| w.slash_items_pub("s").len()));
+    assert!(n > 0, "the / menu is open");
+    // a tap outside: on Claude's answer
+    let m = crate::ui::kit::PROBES.with(|p| p.borrow().iter().find(|(k, _)| k.contains("s:1:md")).map(|(_, b)| *b)).expect("the answer");
+    let c = point(m.origin.x + px(4.), m.origin.y + m.size.height / 2.);
+    cx.update_window(h, |_, window, cx| window.drag(c, c, cx)).unwrap(); cx.run_until_parked(); frame(cx, h);
+    let closed = cx.update(|cx| ws.update(cx, |w, _| w.slash_items_pub("s").is_empty()));
+    let kept = draft(cx, &ws);
+    // typing on opens it again; a tap on one of its rows takes that command
+    focus_box(cx, h, &ws);
+    let after_box_tap = cx.update(|cx| ws.update(cx, |w, _| w.slash_items_pub("s").len()));
+    press(cx, h, "backspace"); press(cx, h, "backspace"); frame(cx, h);
+    let rows: Vec<String> = cx.update(|cx| ws.update(cx, |w, _| w.slash_items_pub("s").into_iter().map(|x| x.0).collect()));
+    assert!(rows.len() >= 2, "typing on opens the menu again: {rows:?}");
+    // the rows have no probe: go up from the message box until the pointer is on a row of the menu (the lowest one in view)
+    use gpui_kit::{Modifiers, MouseMoveEvent, PlatformInput};
+    let b = crate::ui::kit::PROBES.with(|p| p.borrow().iter().find(|(k, _)| k.contains("s:1:md")).map(|(_, b)| *b)).expect("the answer");
+    let (mut y, mut on) = (px(880.), None);
+    while y > px(200.) && on.is_none() {
+        y -= px(6.);
+        let at = point(b.origin.x + px(120.), y);
+        cx.update_window(h, |_, window, cx| { window.dispatch_event(PlatformInput::MouseMove(MouseMoveEvent { position: at, pressed_button: None, modifiers: Modifiers::default() }), cx); }).unwrap(); cx.run_until_parked(); frame(cx, h);
+        let sel = cx.read(|cx| ws.read(cx).panes_ui["s"].sel);
+        if sel != 0 { on = Some(at); println!("OBS the pointer is on row {sel} ({:?}) at {at:?}", rows.get(sel)); }
+    }
+    let at = on.expect("the pointer never came onto a row of the menu");
+    let at = point(at.x, at.y - px(10.));
+    let before = draft(cx, &ws);
+    cx.update_window(h, |_, window, cx| window.drag(at, at, cx)).unwrap(); cx.run_until_parked(); frame(cx, h);
+    let (after, choice, open_now) = (draft(cx, &ws), cx.read(|cx| ws.read(cx).choice.as_ref().map(|c| c.kind)), cx.update(|cx| ws.update(cx, |w, _| w.slash_items_pub("s").len())));
+    println!("OBS a tap outside closed it: {closed} (the box keeps {kept:?}); a tap in the box then: {after_box_tap} rows; after two backspaces the rows are {rows:?}; a tap on that row at {at:?}: the box {before:?} → {after:?}, a picker {choice:?}, rows now {open_now}");
+    assert!(closed, "a tap outside did not close the / menu");
+    assert_eq!(kept, "/mod", "what was typed stays");
+    assert!(after != before || choice.is_some(), "a tap on a row of the / menu took nothing (closed under the finger?)");
+}
+
+/// REVIEW 0.7.2 (check): a tap on the grey suggestion's → takes it.
+#[gpui_kit::test]
+fn review_072_a_tap_on_the_suggestions_arrow_takes_it(cx: &mut TestAppContext) {
+    let (h, ws) = open(cx, state(json!([{"kind":"user","text":"hi"},{"kind":"text","text":"ok"}]), json!({})));
+    frame(cx, h);
+    cx.update(|cx| ws.update(cx, |w, cx| { if let Some(s) = w.sess_mut("s") { s.convo.suggestion = Some("run the tests".into()); } cx.notify(); }));
+    crate::ui::kit::PROBES.with(|p| p.borrow_mut().clear()); frame(cx, h);
+    let drawn = crate::ui::kit::PROBES.with(|p| p.borrow().get("take-sug-s").copied());
+    println!("OBS the → of the suggestion: {drawn:?}");
+    click(cx, h, "take-sug-s");
+    let got = draft(cx, &ws);
+    println!("OBS the box after the tap: {got:?}");
+    assert_eq!(got, "run the tests");
+}
+
+/// REVIEW 0.7.2 (check): the databases' ⋯ on the selected cell opens the cell's menu and lies inside its column; ✕ of
+/// a cell being edited lies inside its column too and leaves the edit.
+#[gpui_kit::test]
+fn review_072_a_cells_menu_and_its_cancel_are_reached_by_a_tap(cx: &mut TestAppContext) {
+    let mut st = db_state(json!([db_conn("dbl", "local")]));
+    st["projects"][0]["dbConsoles"] = json!([{"conn": "dbl", "db": "shop", "title": "paid", "sql": "SELECT 1", "auto": false}]);
+    let (h, ws) = open(cx, st);
+    click(cx, h, "rail-db");
+    cx.update(|cx| ws.update(cx, |w, cx| { w.db.tabs[0].rows = Some(Ok(serde_json::from_value(json!({"cols": [{"name": "id", "ty": "long"}, {"name": "note", "ty": "string"}], "rows": [["10482", "a rather long note that fills the whole width of its column and more than that"], ["2", null]], "affected": 0, "more": false, "ms": 1, "last_id": 0})).unwrap())); w.db.tabs[0].sel = Some((0, 0)); cx.notify(); }));
+    clear_probes(); frame(cx, h); frame(cx, h);
+    let (col, more) = (rv070_probe("dbh-0"), rv070_probe("dbcell-more-0-0"));
+    println!("OBS column 0 is x {:?}..{:?}; the ⋯ of its selected cell (value \"10482\", text from x {:?}) is {more:?}", col.origin.x, col.origin.x + col.size.width, col.origin.x + px(8.));
+    click(cx, h, "dbcell-more-0-0");
+    let menu = cx.read(|cx| ws.read(cx).db.menu.is_some());
+    cx.update(|cx| ws.update(cx, |w, cx| { w.db.menu = None; cx.notify(); }));
+    // a cell edit and its ✕
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { let inp = cx.new(|cx| { let mut s = gpui_component::input::InputState::new(window, cx); s.set_value("10482", window, cx); s }); w.db.tabs[0].editing = Some((0, 0, inp)); cx.notify(); })).unwrap();
+    clear_probes(); frame(cx, h); frame(cx, h);
+    let no = crate::ui::kit::PROBES.with(|p| p.borrow().get("dbcell-no-0-0").copied());
+    println!("OBS the ✕ of the cell edit: {no:?}");
+    let inside = no.is_some_and(|b| b.origin.x >= col.origin.x && b.origin.x + b.size.width <= col.origin.x + col.size.width + px(1.) && b.size.width > px(4.));
+    if no.is_some() { click(cx, h, "dbcell-no-0-0"); }
+    let left = cx.read(|cx| ws.read(cx).db.tabs[0].editing.is_none());
+    assert!(menu, "⋯ did not open the cell's menu");
+    assert!(more.origin.x >= col.origin.x && more.origin.x + more.size.width <= col.origin.x + col.size.width + px(1.), "⋯ lies outside its column");
+    assert!(inside, "the ✕ of a cell edit is not inside its column (cut off): {no:?} in {col:?}");
+    assert!(left, "✕ did not leave the edit");
+}
+
+/// REVIEW 0.7.2 (R): the row of Copy, Rewind and Edit is always in the layout under every message of yours, hidden
+/// until the pointer is over the message. What that costs in height, whether a selection across messages copies the
+/// buttons' words, and what a tap does at the place of a hidden Edit (no hover on a tablet: the tap is the hover).
+#[gpui_kit::test]
+fn review_072_a_tap_where_a_hidden_button_is_does_nothing(cx: &mut TestAppContext) {
+    let (h, ws) = open(cx, state(json!([{"kind":"user","text":"first question"},{"kind":"text","text":"Alpha answer line."},{"kind":"user","text":"second question"},{"kind":"text","text":"Omega answer line."}]), json!({})));
+    frame(cx, h); frame(cx, h);
+    let pr = |k: &str| crate::ui::kit::PROBES.with(|p| p.borrow().iter().find(|(n, _)| n.contains(k)).map(|(_, b)| *b)).unwrap_or_else(|| panic!("{k} not drawn"));
+    let (bubble, answer) = (pr("ub-0"), pr("s:1:md"));
+    println!("OBS the first message's bubble ends at y {:?}; Claude's answer starts at y {:?}: {:?} between them", bubble.origin.y + bubble.size.height, answer.origin.y, answer.origin.y - (bubble.origin.y + bubble.size.height));
+    // a selection from the first answer to the second: what is copied
+    let (a, b) = (pr("s:1:md"), pr("s:3:md"));
+    cx.update_window(h, |_, window, cx| window.drag(point(a.origin.x + px(1.), a.origin.y + px(6.)), point(b.origin.x + b.size.width - px(2.), b.origin.y + b.size.height - px(4.)), cx)).unwrap();
+    cx.run_until_parked();
+    let clip = cx.read_from_clipboard().and_then(|c| c.text()).unwrap_or_default();
+    println!("OBS copied across the second message: {clip:?}");
+    assert!(!clip.contains("Rewind") && !clip.contains("Edit"), "the hidden buttons' words are in the copied text: {clip:?}");
+    // where the first message's Edit is: show it by a tap, note the place, hide it again by a tap elsewhere
+    click(cx, h, "ub-0");
+    clear_probes(); frame(cx, h);
+    let e = rv070_probe("ua-edit-0");
+    let at = point(e.origin.x + e.size.width / 2., e.origin.y + e.size.height / 2.);
+    let m = pr("s:3:md"); let c = point(m.origin.x + px(4.), m.origin.y + m.size.height / 2.);
+    cx.update_window(h, |_, window, cx| window.drag(c, c, cx)).unwrap(); cx.run_until_parked();
+    clear_probes(); frame(cx, h);
+    assert!(!drawn("ua-edit-0"), "the control: the first message's buttons are hidden again");
+    // something is being written
+    cx.update_window(h, |_, window, cx| { let i = ws.read(cx).panes_ui["s"].input.clone(); i.update(cx, |s, cx| s.set_value("a long message I am still writing", window, cx)); }).unwrap();
+    frame(cx, h);
+    // a tap there: nothing is shown at that place
+    cx.update_window(h, |_, window, cx| window.drag(at, at, cx)).unwrap(); cx.run_until_parked(); frame(cx, h);
+    let now = draft(cx, &ws);
+    println!("OBS a tap at {at:?} (nothing shown there): the message box now has {now:?}");
+    // (a pointer that moves there first counts as pointing at the message, as a mouse does; whether a real touch does
+    // is not known until a touch device runs it) — what was being written is never lost: Undo puts it back
+    if now != "a long message I am still writing" {
+        assert!(drawn("toast-undo") || { clear_probes(); frame(cx, h); drawn("toast-undo") }, "Undo is offered for the text that was in the box");
+        click(cx, h, "toast-undo");
+        assert_eq!(draft(cx, &ws), "a long message I am still writing", "Undo put back what was being written");
+    }
+}
+
+/// REVIEW 0.7.2 (check): the new buttons of Go to Line (Go, Cancel) and of the rename screen (Save) do what Enter does.
+#[gpui_kit::test]
+fn review_072_go_cancel_and_save_are_buttons(cx: &mut TestAppContext) {
+    let (h, ws, path) = open_editor_with(cx, "one\ntwo\nthree\nfour\n");
+    let cursor = |cx: &mut TestAppContext| cx.read(|cx| ws.read(cx).editors.docs[&path].state.read(cx).cursor());
+    let text = |cx: &mut TestAppContext| cx.read(|cx| ws.read(cx).editors.docs[&path].state.read(cx).value().to_string());
+    // by its key (⌘L): where does the typed number go?
+    press(cx, h, "cmd-l"); frame(cx, h);
+    let opened = cx.read(|cx| ws.read(cx).overlay.as_ref().map(|o| o.kind.clone()));
+    input(cx, h, "3"); frame(cx, h);
+    let (file_after_typing, boxed) = (text(cx), cx.read(|cx| ws.read(cx).overlay.as_ref().and_then(|o| o.input.as_ref()).map(|i| i.read(cx).value().to_string())));
+    println!("OBS ⌘L opened {opened:?}; after typing \"3\" its box has {boxed:?} and the file is {file_after_typing:?}");
+    // the number set in the box, then Go by a tap
+    cx.update_window(h, |_, window, cx| { let i = ws.read(cx).overlay.as_ref().and_then(|o| o.input.clone()).expect("the Go to Line box"); i.update(cx, |s, cx| s.set_value("3", window, cx)); }).unwrap();
+    frame(cx, h);
+    click(cx, h, "ov-ok");
+    let (at, open1) = (cursor(cx), cx.read(|cx| ws.read(cx).overlay.is_some()));
+    press(cx, h, "cmd-l"); frame(cx, h);
+    click(cx, h, "ov-cancel");
+    let (at2, open2) = (cursor(cx), cx.read(|cx| ws.read(cx).overlay.is_some()));
+    println!("OBS Go: the cursor is at {at}, the box is open: {open1}; Cancel: the cursor is at {at2}, open: {open2}; the file: {:?}", text(cx));
+    // the rename screen's Save
+    cx.update(|cx| ws.update(cx, |w, cx| w.open_screen("s", "rename", cx)));
+    frame(cx, h); frame(cx, h);
+    cx.update_window(h, |_, window, cx| { let i = ws.read(cx).panes_ui["s"].screen_input.clone().expect("the rename screen's box"); i.update(cx, |s, cx| s.set_value("A name by a tap", window, cx)); }).unwrap();
+    frame(cx, h);
+    click(cx, h, "sc-save");
+    let title = cx.read(|cx| ws.read(cx).sess("s").map(|s| s.title.clone()).unwrap_or_default());
+    println!("OBS Save: the session is called {title:?}");
+    let _ = std::fs::remove_file(&path);
+    assert!(!open1 && !open2, "Go and Cancel close the box");
+    assert_eq!(at, at2, "Cancel moves nothing");
+    assert_eq!(title, "A name by a tap", "Save");
+    assert_eq!(boxed.as_deref(), Some("3"), "the number typed after ⌘L did not go into the Go to Line box (the file: {file_after_typing:?})");
+    assert_eq!(file_after_typing, "one\ntwo\nthree\nfour\n", "the number typed after ⌘L went into the file");
+}
+
+/// REVIEW 0.7.2 (the 0.7.0 audit's "not known; test it"): Find Action is the way to every action without keys. Find
+/// (in the file) started from it is sent before the editor has the focus again; ⌘F is the control. Seen by where the
+/// next typed letters go: into the search bar, or into the file.
+#[gpui_kit::test]
+fn review_072_find_from_find_action_opens_the_files_search(cx: &mut TestAppContext) {
+    let (h, ws, path) = open_editor_with(cx, "const a = 1;\n");
+    let text = |cx: &mut TestAppContext| cx.read(|cx| ws.read(cx).editors.docs[&path].state.read(cx).value().to_string());
+    // the control: ⌘F, then typing
+    press(cx, h, "cmd-f"); frame(cx, h);
+    input(cx, h, "qq"); frame(cx, h);
+    let by_key = text(cx);
+    press(cx, h, "escape"); frame(cx, h);
+    cx.update_window(h, |_, window, cx| { let s = ws.read(cx).editors.docs[&path].state.clone(); s.update(cx, |x, cx| { x.focus(window, cx); x.set_selected_range(0..0, cx); }); }).unwrap();
+    frame(cx, h);
+    // the same from Find Action
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.run_keymap_action("GotoAction", window, cx))).unwrap();
+    frame(cx, h);
+    // (what a tap on its "Find" row does: the list closes, the action runs; overlays.rs run_item)
+    let first = cx.read(|cx| ws.read(cx).overlay.as_ref().map(|o| o.kind.clone()));
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { w.overlay = None; w.run_keymap_action("Find", window, cx); cx.notify(); })).unwrap();
+    cx.run_until_parked(); frame(cx, h); frame(cx, h);
+    input(cx, h, "zz"); frame(cx, h);
+    let by_action = text(cx);
+    println!("OBS after ⌘F and typing \"qq\" the file is {by_key:?}; after Find from Find Action (the list was {first:?}) and typing \"zz\" the file is {by_action:?}");
+    let _ = std::fs::remove_file(&path);
+    assert_eq!(by_key, "const a = 1;\n", "the control: ⌘F opens the search bar, typing goes there");
+    assert_eq!(by_action, "const a = 1;\n", "Find from Find Action did not open the search bar: the typed letters went into the file");
+}
+
+/// RE-CHECK 0.7.2 (N1): a change that only deletes lines (not the file's last ones). Its ↶ covers the line after the
+/// deleted ones; git's own hunk (-U0) sits on the line before them (`@@ -10 +9,0 @@`), so nothing is found:
+/// "No change in the selected lines".
+#[test]
+fn recheck_072_a_revert_mark_on_deleted_lines_reverts_them() {
+    let (root, r) = rv072_repo("rcdel");
+    std::fs::write(root.join("f.txt"), rv072_lines(30)).unwrap();
+    rv072_git(&r, &["init", "-q"]); rv072_git(&r, &["add", "."]); rv072_git(&r, &["commit", "-qm", "first"]);
+    std::fs::write(root.join("f.txt"), rv072_lines(30).replace("line 10\n", "")).unwrap();
+    let hunks = crate::ui::review::patch_hunks(&crate::core::review::patch_for(&r, None));
+    let header = rv072_git(&r, &["diff", "--no-color", "-U0", "HEAD", "--", "f.txt"]).lines().find(|l| l.starts_with("@@")).map(str::to_string);
+    println!("OBS the marks: {hunks:?}; git's own header: {header:?}");
+    let h = hunks.first().cloned().expect("a mark for the deleted line");
+    let res = crate::core::review::revert_lines(&r, &h.0, h.2, h.3, true);
+    let text = std::fs::read_to_string(root.join("f.txt")).unwrap_or_default();
+    let _ = std::fs::remove_dir_all(&root);
+    assert!(res.is_ok() && text.contains("line 10\n"), "a tap on the ↶ of a change that only deletes a line: {res:?}");
+}
+
+/// RE-CHECK 0.7.2 (N2): a tap as the library makes one from a touch: a press and a release with no pointer move
+/// before them (gpui-pre window.rs, dispatch_recognized_touch_gesture). Your last message shows Copy, Rewind and
+/// Edit always; they must act on that tap.
+#[gpui_kit::test]
+fn recheck_072_a_tap_with_no_pointer_before_it_presses_the_last_messages_copy(cx: &mut TestAppContext) {
+    use gpui_kit::{Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, PlatformInput};
+    let (h, _ws) = open(cx, state(json!([{"kind":"user","text":"first question"},{"kind":"text","text":"an answer"},{"kind":"user","text":"second question"},{"kind":"text","text":"another"}]), json!({})));
+    frame(cx, h); frame(cx, h);
+    // (its buttons show when it is tapped; then a tap with no pointer move before it presses Copy)
+    click(cx, h, "ub-2"); clear_probes(); frame(cx, h);
+    let c = rv070_probe("ua-copy-2");
+    let at = point(c.origin.x + c.size.width / 2., c.origin.y + c.size.height / 2.);
+    cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("before".into()));
+    let ev = |cx: &mut TestAppContext, e: PlatformInput| { cx.update_window(h, |_, window, cx| { window.dispatch_event(e, cx); }).unwrap(); cx.run_until_parked(); };
+    ev(cx, PlatformInput::MouseDown(MouseDownEvent { button: MouseButton::Left, position: at, modifiers: Modifiers::default(), click_count: 1, first_mouse: false }));
+    ev(cx, PlatformInput::MouseUp(MouseUpEvent { button: MouseButton::Left, position: at, modifiers: Modifiers::default(), click_count: 1 }));
+    frame(cx, h);
+    let clip = cx.read_from_clipboard().and_then(|c| c.text()).unwrap_or_default();
+    println!("OBS Copy under the last message, tapped with no pointer move before: the clipboard has {clip:?}");
+    assert_eq!(clip, "second question", "Copy is drawn under the last message and did nothing on a tap");
+}
+
+/// RE-CHECK 0.7.2 (R6): the tree's header got "Select" and "⋯" beside the branch and ↻. In the narrowest tree (160)
+/// with a longer branch name, every button must still be inside the panel.
+#[gpui_kit::test]
+fn recheck_072_the_trees_header_keeps_its_buttons_in_a_narrow_tree(cx: &mut TestAppContext) {
+    let (mut st, root) = files_state("rchead"); st["layout"]["tree"] = json!(160);
+    let (h, ws) = open(cx, st);
+    cx.update(|cx| ws.update(cx, |w, cx| { if let Some(p) = w.project_mut() { p.branch = Some("feature/login-form-errors".into()); } w.files.multi = true; cx.notify(); }));
+    clear_probes(); frame(cx, h);
+    let (grip, multi, more, reload) = (rv070_probe("rz-tree"), rv070_probe("tree-multi"), rv070_probe("tree-more"), rv070_probe("tree-reload"));
+    println!("OBS the tree ends at x {:?}; Select {multi:?}; ⋯ {more:?}; ↻ {reload:?}", grip.origin.x);
+    let _ = std::fs::remove_dir_all(&root);
+    for (name, b) in [("Done", multi), ("⋯", more), ("↻", reload)] { assert!(b.origin.x + b.size.width <= grip.origin.x + px(1.) && b.size.width > px(8.), "{name} is not wholly inside the tree's header: {b:?}"); }
+}
+

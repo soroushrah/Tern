@@ -290,8 +290,11 @@ impl Workspace {
         // the machine's own word (one rule, there)
         let low = v["disk_low"].as_bool().unwrap_or(false);
         let load = v["load"].as_f64().unwrap_or(-1.0); let cpus = v["cpus"].as_u64().unwrap_or(1).max(1) as f64;
-        let busy = if load < 0.0 { String::new() } else if load / cpus > 0.9 { "busy".into() } else { format!("load {load:.1}") };
-        (format!("{busy}{}{free:.0} GB free{}", if busy.is_empty() { "" } else { " · " }, if low { " (almost full)" } else { "" }), low)
+        // plain words: busy or not, the memory it has left, the disk's free space (small amounts with a decimal)
+        let busy = if load < 0.0 { "" } else if load / cpus > 0.9 { "busy" } else if load / cpus > 0.5 { "working" } else { "idle" };
+        let gb = |x: f64| if x < 10.0 { format!("{x:.1} GB") } else { format!("{x:.0} GB") };
+        let mem = v["mem_free_gb"].as_f64().filter(|m| *m > 0.0).map(|m| format!(" · {} memory free", gb(m))).unwrap_or_default();
+        (format!("{busy}{mem}{}{} disk free{}", if busy.is_empty() && mem.is_empty() { "" } else { " · " }, gb(free), if low { " (almost full)" } else { "" }), low)
     }
     /// The globe's menu: the Macs you connected to (one click to connect again), Disconnect, Connect to a new Mac….
     pub fn remote_menu(&self, t: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -539,7 +542,11 @@ impl Workspace {
             // its body scrolls (codespaces, an install's output, a password): every button stays in reach
             .child(div().id("rc-body").flex_1().min_h_0().overflow_y_scroll().child(div().flex_none().p(px(16.)).flex().flex_col().gap(px(10.))
                 .child(div().text_size(px(13.)).text_color(t.mu).child("Work on another Mac or a server from here: its files, terminals, git and Claude sessions. Another Mac: open Tern → Settings → Remote access there, turn it on and copy its ID. A Linux server or a Mac without Tern's window: install Tern Server there, run  tern-server pair  and paste the pairing string here."))
-                .child(Input::new(&idi)).child(Input::new(&pwi))
+                // Paste (⌘V as well): the ID or pairing string is what a tablet user pastes first
+                .child(div().flex().gap(px(6.)).child(div().flex_1().child(Input::new(&idi))).child({ let i2 = idi.clone(); btn("rc-paste", "").flex_none().h(px(32.)).px(px(10.)).flex().items_center().rounded(px(8.)).bg(t.chip).text_size(px(13.)).child("Paste")
+                    .on_click(cx.listener(move |_, _, window, cx| { if let Some(v) = cx.read_from_clipboard().and_then(|c| c.text()) { i2.update(cx, |s, cx| s.set_value(v.trim().to_string(), window, cx)); } })) }))
+                .child(div().flex().gap(px(6.)).child(div().flex_1().child(Input::new(&pwi))).child({ let p2 = pwi.clone(); btn("rc-pastepw", "").flex_none().h(px(32.)).px(px(10.)).flex().items_center().rounded(px(8.)).bg(t.chip).text_size(px(13.)).child("Paste")
+                    .on_click(cx.listener(move |_, _, window, cx| { if let Some(v) = cx.read_from_clipboard().and_then(|c| c.text()) { p2.update(cx, |s, cx| s.set_value(v.trim().to_string(), window, cx)); } })) }))
                 .when_some(status, |d, (s, c)| d.child(div().relative().child(probe("rc-status")).text_size(px(13.)).text_color(c).child(s)))
                 .child(self.cs_view(t, cx))
                 // no Tern Server yet: install it from here with your own ssh (keys, ~/.ssh/config), then it connects
@@ -668,6 +675,7 @@ impl Workspace {
         let ki = self.remote.key_input.get_or_insert_with(|| cx.new(|cx| InputState::new(window, cx).placeholder("sk-ant-…").masked(true))).clone();
         out.push(row("Your Claude API key for servers", if has_key { "Set: on a Tern Server you share with others, your sessions run on this key (your own account and usage). Kept in this Mac's Keychain, sent only to servers you are paired with, never stored there." } else { "None: on a server you own, your sessions use its own Claude login; on one you share as a member, they use the company key if the owner set one. Make a key at console.anthropic.com." },
             div().flex().items_center().gap(px(6.)).child(div().w(px(180.)).child(Input::new(&ki).small()))
+                .child({ let k2 = ki.clone(); b("rm-pastekey", "Paste").on_click(cx.listener(move |_, _, window, cx| { if let Some(v) = cx.read_from_clipboard().and_then(|c| c.text()) { k2.update(cx, |s, cx| s.set_value(v.trim().to_string(), window, cx)); } })) })
                 .child(b("rm-setkey", if has_key { "Change" } else { "Set" }).on_click(cx.listener(move |w, _, window, cx| {
                     let v = ki.read(cx).value().trim().to_string();
                     if !v.starts_with("sk-") { w.flash("That does not look like a Claude API key (they start with sk-)", cx); return }

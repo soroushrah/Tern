@@ -27,7 +27,7 @@ pub fn settings_path(scope: &str, root: &str) -> String {
 pub fn home_for(root: &str) -> String {
     match crate::core::remote::split(root) {
         Some((id, _)) => crate::core::remote::join(id, &crate::core::remote::home_of(id).unwrap_or_else(|| "/~".into())),
-        None => crate::backend::extras::home(),
+        None => crate::backend::extras::claude_home(),
     }
 }
 /// Whether the file is there (a file of another machine: as last read).
@@ -202,7 +202,7 @@ impl Workspace {
             "style" => {
                 let path = settings_path("user", &root); let (o, _, _) = read_settings(&path);
                 let mut names = vec!["Default".to_string(), "Explanatory".into(), "Learning".into()];
-                for d in [format!("{}/.claude/output-styles", crate::backend::extras::home()), format!("{root}/.claude/output-styles")] { for e in std::fs::read_dir(d).into_iter().flatten().flatten() { let n = e.file_name().to_string_lossy().to_string(); if let Some(x) = n.strip_suffix(".md") { if !names.iter().any(|y| y == x) { names.push(x.into()); } } } }
+                for d in [format!("{}/.claude/output-styles", crate::backend::extras::claude_home()), format!("{root}/.claude/output-styles")] { for e in std::fs::read_dir(d).into_iter().flatten().flatten() { let n = e.file_name().to_string_lossy().to_string(); if let Some(x) = n.strip_suffix(".md") { if !names.iter().any(|y| y == x) { names.push(x.into()); } } } }
                 let cur = o["outputStyle"].as_str().filter(|x| !x.is_empty()).unwrap_or("Default").to_string();
                 b.push(small("How Claude writes its answers. Applies when the session next starts (a new session, or ↻ Restart).".into()));
                 for n in names { let on = n == cur; let (p2, n2) = (path.clone(), n.clone());

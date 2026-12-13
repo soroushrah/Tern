@@ -258,6 +258,10 @@ impl Workspace {
         let head = div().h(px(44.)).flex_none().flex().items_center().gap(px(4.)).px(px(8.)).border_b_1().border_color(t.bd).children(tabs)
             .child(iconbtn(t).id("new-term").hover(|s| s.bg(t.hover)).child(icon("plus", 16., t.mu)).on_click(cx.listener(|w, _, _, cx| w.open_term(cx))))
             .child(div().flex_1())
+            // keys for a screen with no keyboard (Esc, Tab, ^C, arrows, Paste, paging back)
+            .child(div().id("term-keys").relative().child(probe("term-keys")).cursor_pointer().h(px(26.)).px(px(8.)).mr(px(4.)).flex().items_center().rounded(px(7.)).bg(if self.term_keys { t.sel_soft } else { t.chip }).text_size(px(13.)).child("⌨")
+                .tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Keys: Esc, Tab, ^C, arrows, Paste, Copy, page back").build(window, cx))
+                .on_click(cx.listener(|w, _, _, cx| { w.term_keys = !w.term_keys; cx.notify(); })))
             .when_some(devurl, |d, u| { let label = u.split("://").nth(1).unwrap_or(&u).trim_end_matches('/').to_string(); let u2 = u.clone();
                 d.child(div().id("term-open-web").relative().child(probe("term-open-web")).flex_none().cursor_pointer().h(px(26.)).px(px(9.)).mr(px(6.)).flex().items_center().gap(px(5.)).rounded(px(7.)).bg(t.chip).text_size(px(12.)).text_color(t.blue).hover(|s| s.bg(t.hover)).child(icon("web", 12., t.blue)).child(format!("Open {label}"))
                     .tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Open it in Tern's web panel").build(window, cx))
@@ -276,7 +280,8 @@ impl Workspace {
                     .child(cliterm::measure(bounds)).child(cliterm::drag_follow(cx.weak_entity())).child(cliterm::grid(t, &x.surf.parser, x.pty.is_some(), vsel)).into_any_element() }
             None => div().flex_1().into_any_element(),
         };
-        island(t).size_full().child(head).child(body).into_any_element()
+        let keys = (self.term_keys && cur.is_some()).then(|| cur.map(|x| x.id.clone()).unwrap_or_default());
+        island(t).size_full().child(head).child(body).when_some(keys, |d, k| d.child(self.term_keys_row(t, k, cx))).into_any_element()
     }
     /// A failed task: send its command and output to a new Claude session (askFix).
     pub fn ask_fix(&mut self, id: &str, cx: &mut Context<Self>) {

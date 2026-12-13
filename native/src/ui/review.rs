@@ -11,8 +11,50 @@ use crate::ui::kit::px;
 pub use crate::core::review::{file_act, patch_for, revert_lines, ReviewReq};
 #[allow(unused_imports)] use crate::core::review::git_out;
 
-pub struct ReviewUi { pub key: String, pub state: Entity<DiffState>, pub split: bool, pub files: Vec<(String, usize, usize)>, pub cur: Option<String>, pub edit: bool }
-
+pub struct ReviewUi { pub key: String, pub state: Entity<DiffState>, pub split: bool, pub files: Vec<(String, usize, usize)>, pub cur: Option<String>, pub edit: bool,
+    /// each change of each file: (file, its first changed line in the file as it is now, the lines it spans there)
+    pub hunks: Vec<(String, usize, usize, usize)> }
+/// The changes of a unified patch, one per run of changed lines: (file, the line its ↶ sits on, first and last line it
+/// covers in the file as it is now). File names come from the diff parser (spaces, other letters, folders named "b/"),
+/// lines are counted by each hunk's header; files that are new, deleted, renamed or copied have none (Reject file is
+/// their way).
+pub fn patch_hunks(patch: &str) -> Vec<(String, usize, usize, usize)> {
+    use gpui_component::diff::DiffFileStatus as St;
+    let files = DiffFile::parse(patch).unwrap_or_default();
+    // the patch's sections, in the order the parser gives the files
+    let mut sections: Vec<Vec<&str>> = vec![];
+    for l in patch.lines() { if l.starts_with("diff --git ") || sections.is_empty() { sections.push(vec![]); } sections.last_mut().unwrap().push(l); }
+    if sections.first().is_some_and(|s| !s.first().is_some_and(|l| l.starts_with("diff --git "))) { sections.remove(0); }
+    let mut out = vec![];
+    for (f, sec) in files.iter().zip(sections.iter()) {
+        if !matches!(f.status(), St::Modified) { continue }
+        let name = f.path().to_string();
+        let mut i = 0;
+        while i < sec.len() {
+            let Some(h) = sec[i].strip_prefix("@@ ") else { i += 1; continue };
+            let nums: Vec<&str> = h.split_whitespace().take(2).collect();
+            let range = |x: &str| { let mut it = x[1..].split(','); (it.next().and_then(|v| v.parse::<usize>().ok()).unwrap_or(1), it.next().and_then(|v| v.parse::<usize>().ok()).unwrap_or(1)) };
+            let ((_, mut old_left), (new_start, new_count)) = match nums.as_slice() { [o, n] if o.starts_with('-') && n.starts_with('+') => (range(o), range(n)), _ => { i += 1; continue } };
+            let mut new_left = new_count; let mut pos = new_start; i += 1;
+            let last_line = (new_start + new_count).saturating_sub(1).max(1);
+            let mut run: Option<(usize, usize)> = None; // (first new-side line, last new-side line) of the change being read
+            let close = |run: &mut Option<(usize, usize)>, out: &mut Vec<(String, usize, usize, usize)>| { if let Some((a, b)) = run.take() { let at = a.min(last_line).max(1); out.push((name.clone(), at, at, b.max(a).min(last_line.max(a)).max(1))); } };
+            while i < sec.len() && (old_left > 0 || new_left > 0) {
+                let l = sec[i];
+                match l.as_bytes().first() {
+                    Some(b' ') => { close(&mut run, &mut out); old_left = old_left.saturating_sub(1); new_left = new_left.saturating_sub(1); pos += 1; }
+                    Some(b'-') => { old_left = old_left.saturating_sub(1); if run.is_none() { run = Some((pos, pos)); } }
+                    Some(b'+') => { new_left = new_left.saturating_sub(1); match run.as_mut() { Some(r) => r.1 = pos, None => run = Some((pos, pos)) } pos += 1; }
+                    Some(b'\\') => {}
+                    _ => break,
+                }
+                i += 1;
+            }
+            close(&mut run, &mut out);
+        }
+    }
+    out
+}
 impl Workspace {
     pub fn review_view(&mut self, t: &Theme, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let _ = window;
@@ -32,13 +74,15 @@ impl Workspace {
         if self.review_ui.as_ref().is_none_or(|u| u.key != key) {
             let patch = remote_patch.unwrap_or_else(|| patch_for(&root, req.as_ref()));
             let files = DiffFile::parse(&patch).unwrap_or_default();
+            let patch = patch.clone();
             let list: Vec<(String, usize, usize)> = files.iter().map(|f| (f.path().to_string(), f.additions(), f.deletions())).collect();
             let split = self.review_ui.as_ref().map(|u| u.split).unwrap_or(false);
             let cur = self.review_ui.as_ref().and_then(|u| u.cur.clone()).filter(|c| list.iter().any(|x| &x.0 == c)).or(list.first().map(|x| x.0.clone()));
             let state = match self.review_ui.as_ref() { Some(u) => { let st = u.state.clone(); st.update(cx, |s, cx| s.set_files(files, cx)); st } None => cx.new(|cx| DiffState::new(files, cx)) };
             state.update(cx, |s, cx| s.set_mode(if split { DiffMode::Split } else { DiffMode::Unified }, cx));
             let edit = self.review_ui.as_ref().is_some_and(|u| u.edit);
-            self.review_ui = Some(ReviewUi { key, state, split, files: list, cur, edit });
+            let hunks = patch_hunks(&patch);
+            self.review_ui = Some(ReviewUi { key, state, split, files: list, cur, edit, hunks });
         }
         let u = self.review_ui.as_ref().unwrap();
         let (state, split, list, cur, edit) = (u.state.clone(), u.split, u.files.clone(), u.cur.clone(), u.edit);
@@ -69,11 +113,36 @@ impl Workspace {
                     .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(name)).child(div().text_size(px(12.)).text_color(t.green).child(format!("+{a}"))).child(div().text_size(px(12.)).text_color(t.red).child(format!("−{dl}")))
                     .on_click(cx.listener(move |w, _, _, cx| { if let Some(u) = w.review_ui.as_mut() { u.cur = Some(f2.clone()); let st = u.state.clone(); let p = f2.clone(); st.update(cx, |s, cx| { s.set_all_files_collapsed(true, cx); s.set_file_collapsed(&p, false, cx); }); } cx.notify(); })) }));
             let editor = if edit { cur_abs.as_ref().and_then(|f| self.editors.docs.get(f)).map(|d| d.state.clone()) } else { None };
-            div().flex_1().min_h_0().flex().child(files).child(div().flex_1().min_w_0().child(Diff::new(&state).size_full()))
+            // each change has ↶ in the gutter: a tap reverts that change (no line selection needed: touch)
+            // (only for the working tree against HEAD: what a revert changes; a turn's, an Inbox item's or a worktree's
+            // Review shows other changes)
+            let hunks: Vec<(String, usize, usize, usize)> = if req.is_none() { self.review_ui.as_ref().map(|u| u.hunks.clone()).unwrap_or_default() } else { vec![] };
+            let markers: Vec<gpui_component::diff::DiffGutterMarker> = hunks.iter().enumerate().map(|(i, (f, first, _, _))| gpui_component::diff::DiffGutterMarker::new(SharedString::from(format!("rvh-{i}")), gpui_component::diff::DiffLinePosition::new(f.clone(), gpui_component::diff::DiffSide::Modified, *first)).with_label("Revert this change")).collect();
+            let (ws, tt) = (cx.weak_entity(), *t);
+            let diff = Diff::new(&state).size_full().gutter_markers(markers).render_gutter_marker(move |m, _, _| {
+                let i: usize = m.id().to_string().trim_start_matches("rvh-").parse().unwrap_or(usize::MAX);
+                let h = hunks.get(i).cloned(); let ws = ws.clone();
+                div().id(m.id().clone()).relative().child(probe(m.id().to_string())).size_full().flex().items_center().justify_center().rounded(px(3.)).cursor_pointer().text_size(px(11.)).text_color(tt.mu).hover(|s| s.bg(tt.hover).text_color(tt.tx)).child("↶")
+                    .on_click(move |_, _, cx| { if let Some((f, _, a, b)) = h.clone() { let _ = ws.update(cx, |w, cx| w.revert_hunk(&f, a, b, cx)); } })
+            });
+            div().flex_1().min_h_0().flex().child(files).child(div().flex_1().min_w_0().child(diff))
                 .when_some(editor, |d, st| d.child(div().w(gpui_kit::relative(0.45)).flex_none().border_l_1().border_color(t.bd).flex().flex_col().child(crate::ui::editor::editor_view(&st, self.saved.settings.font_size))))
                 .into_any_element()
         };
         island(t).flex_1().child(head).child(body).into_any_element()
+    }
+    /// Undo one change (its ↶ in the gutter: a tap, no line selection needed).
+    pub fn revert_hunk(&mut self, file: &str, a: usize, b: usize, cx: &mut Context<Self>) {
+        let Some(root) = self.project().map(|p| p.root.clone()) else { return };
+        if crate::core::remote::is_remote(&root) { crate::core::remote::review_act(&root, "revert", file, a, b, true); return }
+        // the file as it was, so the message's Undo puts the change back
+        let full = format!("{}/{file}", root.trim_end_matches('/'));
+        let before = std::fs::read_to_string(&full).ok();
+        match revert_lines(&root, file, a, b, true) {
+            Ok(n) => { self.refresh_git(); self.reload_clean(cx); self.review_nonce += 1; let msg = format!("Reverted {n} change{}", if n == 1 { "" } else { "s" });
+                match before { Some(t) => self.flash_with_undo(&msg, crate::ui::shell::Undo::Restore(full, t), cx), None => self.flash(&msg, cx) } }
+            Err(e) => self.flash(&e, cx),
+        }
     }
     /// Undo the selected changed lines in the working tree: the hunks they touch are applied in reverse.
     pub fn revert_selection(&mut self, cx: &mut Context<Self>) {

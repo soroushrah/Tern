@@ -11,7 +11,9 @@ use serde_json::json;
 #[action(namespace = tern, no_json)]
 pub struct RunAction { pub id: String }
 
-pub const EDITOR_IDS: [&str; 24] = ["Find", "Replace", "GotoLine", "CommentByLineComment", "EditorDuplicate", "EditorDeleteLine", "EditorSelectWord", "EditorUnSelectWord", "SelectNextOccurrence", "MoveLineUp", "MoveLineDown", "MoveStatementUp", "MoveStatementDown",
+/// The Edit menu's command for an id of Find Action's list.
+fn edit_action(id: &str) -> Option<Box<dyn gpui_kit::Action>> { match id { "EditCopy" => Some(Box::new(gpui_component::input::Copy)), "EditCut" => Some(Box::new(gpui_component::input::Cut)), "EditPaste" => Some(Box::new(gpui_component::input::Paste)), "EditUndo" => Some(Box::new(gpui_component::input::Undo)), "EditRedo" => Some(Box::new(gpui_component::input::Redo)), "EditSelectAll" => Some(Box::new(gpui_component::input::SelectAll)), _ => None } }
+pub const EDITOR_IDS: [&str; 25] = ["QuickJavaDoc", "Find", "Replace", "GotoLine", "CommentByLineComment", "EditorDuplicate", "EditorDeleteLine", "EditorSelectWord", "EditorUnSelectWord", "SelectNextOccurrence", "MoveLineUp", "MoveLineDown", "MoveStatementUp", "MoveStatementDown",
     "GotoDeclaration", "GotoImplementation", "FindUsages", "RenameElement", "ParameterInfo", "CodeCompletion", "GotoNextError", "GotoPreviousError", "EditorJoinLines", "CollapseRegion", "ExpandRegion"];
 
 /// Bind the keymap: editor commands inside the code editor; the rest everywhere (and inside the editor too, so its
@@ -66,6 +68,12 @@ impl Workspace {
                 _ => {}
             }
         }
+        // the Edit menu's commands from Find Action: to whatever had the keyboard before it opened (the file, the message
+        // box, any text box), never to the file by default
+        if let Some(a) = edit_action(id) {
+            match self.focus_before.take() { Some(f) => { window.focus(&f, cx); window.dispatch_action(a, cx); } None => self.flash("Nothing to act on: tap in a file or a text box first", cx) }
+            return
+        }
         if EDITOR_IDS.contains(&id) { if self.center == Center::Editor { if let Some((path, st)) = self.active_editor() { self.editor_cmd(id, &path, &st, window, cx); } } return }
         // the web view: ⌘W closes the page's tab
         if id == "CloseContent" && self.center == Center::Web { if let Some(t) = self.web_shown() { self.web_close(&t, cx); return } }
@@ -78,6 +86,8 @@ impl Workspace {
                 self.open_overlay("text", window, cx); if let Some(o) = self.overlay.as_mut() { o.scope = scope; } if let (Some(s), Some(i)) = (sel, self.overlay.as_ref().and_then(|o| o.input.clone())) { i.update(cx, |st, cx| st.set_value(s, window, cx)); } }
             "SaveAll" => self.save_active(cx),
             "CloseContent" => { if let Some(a) = p.as_ref().and_then(|p| p.active.clone()) { self.close_tab(&a, cx); } }
+            // (⌥-click on a tab's ✕ as well): by a tap from Find Action
+            "CloseAllEditorsButActive" => { if let Some(a) = p.as_ref().and_then(|p| p.active.clone()) { self.close_other_tabs(&a, cx); } }
             "PreviousTab" | "NextTab" => if let Some(p) = p { if p.tabs.len() > 1 { let i = p.tabs.iter().position(|t| Some(&t.path) == p.active.as_ref()).unwrap_or(0) as isize; let n = p.tabs.len() as isize; let j = ((i + if id == "NextTab" { 1 } else { -1 }) % n + n) % n; let f = p.tabs[j as usize].path.clone(); self.open_file(&f, window, cx); } },
             "Back" | "Forward" => self.nav_back(if id == "Back" { -1 } else { 1 }, window, cx),
             "ActivateProjectToolWindow" => { self.saved.show_tree = !self.saved.show_tree; self.persist(); }
@@ -137,6 +147,7 @@ impl Workspace {
     }
 
     fn editor_cmd(&mut self, id: &str, path: &str, st: &Entity<EditorState>, window: &mut Window, cx: &mut Context<Self>) {
+
         let text = st.read(cx).value().to_string(); let sel = st.read(cx).selected_range();
         let line_start = |o: usize| text[..o.min(text.len())].rfind('\n').map(|i| i + 1).unwrap_or(0);
         let line_end = |o: usize| text[o.min(text.len())..].find('\n').map(|i| o + i).unwrap_or(text.len());
@@ -144,6 +155,8 @@ impl Workspace {
         let replace = |st: &Entity<EditorState>, range: std::ops::Range<usize>, new: String, after: std::ops::Range<usize>, window: &mut Window, cx: &mut Context<Workspace>| {
             st.update(cx, |s, cx| { s.set_selected_range(range, cx); s.replace(new, window, cx); s.set_selected_range(after, cx); });
         };
+        // commands the editor itself handles go to it (from Find Action the focus was still in Find Action's box)
+        if matches!(id, "Find" | "Replace" | "CodeCompletion" | "GotoDeclaration") { st.update(cx, |s, cx| s.focus(window, cx)); }
         match id {
             "Find" => window.dispatch_action(Box::new(gpui_component::input::Search), cx),
             "Replace" => window.dispatch_action(Box::new(gpui_component::input::Replace), cx),
@@ -196,9 +209,11 @@ impl Workspace {
                 let t = if id == "GotoNextError" { ranges.iter().copied().filter(|&o| o > sel.start).min().or(ranges.iter().copied().min()) } else { ranges.iter().copied().filter(|&o| o < sel.start).max().or(ranges.iter().copied().max()) };
                 match t { Some(o) => st.update(cx, |x, cx| x.set_selected_range(o..o, cx)), None => self.flash("No problems in this file", cx) }
             }
-            "GotoImplementation" | "FindUsages" | "RenameElement" | "ParameterInfo" => self.lsp_cmd(id, path, st, window, cx),
+            "GotoImplementation" | "FindUsages" | "RenameElement" | "ParameterInfo" | "QuickJavaDoc" => self.lsp_cmd(id, path, st, window, cx),
             _ => {}
         }
+        // a box that opened (Go to Line, Rename) keeps the keyboard
+        if self.overlay.is_some() { return }
         st.update(cx, |s, cx| s.focus(window, cx));
     }
     fn lsp_ready(&self, path: &str) -> bool {
@@ -227,7 +242,7 @@ impl Workspace {
         let pos = text.offset_to_position(off); let uri = crate::core::lsp::uri_of(path);
         let base = json!({"textDocument": {"uri": uri}, "position": {"line": pos.line, "character": pos.character}});
         if id == "RenameElement" { self.rename_at = Some((path.to_string(), pos.line, pos.character)); self.open_overlay("rename", window, cx); return }
-        let (method, params) = match id { "GotoImplementation" => ("textDocument/implementation", base), "FindUsages" => ("textDocument/references", { let mut b = base; b["context"] = json!({"includeDeclaration": true}); b }), _ => ("textDocument/signatureHelp", base) };
+        let (method, params) = match id { "GotoImplementation" => ("textDocument/implementation", base), "FindUsages" => ("textDocument/references", { let mut b = base; b["context"] = json!({"includeDeclaration": true}); b }), "QuickJavaDoc" => ("textDocument/hover", base), _ => ("textDocument/signatureHelp", base) };
         let rx = srv.request(method, params); let id = id.to_string();
         cx.spawn_in(window, async move |w, cx| {
             let r = rx.await;
@@ -235,6 +250,9 @@ impl Workspace {
                 let v = match r { Ok(Ok(v)) => v, Ok(Err(e)) => { w.flash(&e, cx); return } Err(_) => return };
                 let locs: Vec<(String, usize, String)> = v.as_array().cloned().unwrap_or_else(|| if v.is_object() { vec![v.clone()] } else { vec![] }).iter().filter_map(|l| { let uri = l["uri"].as_str().or(l["targetUri"].as_str())?; let r = if l["range"].is_object() { &l["range"] } else { &l["targetSelectionRange"] }; let p = crate::core::lsp::path_of(uri); let line = r["start"]["line"].as_u64()? as usize + 1; let t = std::fs::read_to_string(&p).ok().and_then(|t| t.lines().nth(line - 1).map(|s| s.trim().to_string())).unwrap_or_default(); Some((p, line, t)) }).collect();
                 match id.as_str() {
+                    // what a mouse hover shows, by a tap (Find Action) or ⌃J: the symbol's documentation
+                    "QuickJavaDoc" => { let c = &v["contents"]; let text = match c { serde_json::Value::String(s) => s.clone(), serde_json::Value::Array(a) => a.iter().map(|x| x.as_str().map(str::to_string).unwrap_or_else(|| x["value"].as_str().unwrap_or("").to_string())).collect::<Vec<_>>().join("\n\n"), _ => c["value"].as_str().unwrap_or("").to_string() };
+                        if text.trim().is_empty() { w.flash("No documentation here", cx); } else { w.param_info = Some(text.trim().chars().take(1500).collect()); cx.notify(); } }
                     "ParameterInfo" => { let sig = v["signatures"][v["activeSignature"].as_u64().unwrap_or(0) as usize]["label"].as_str().unwrap_or("").to_string(); if sig.is_empty() { w.flash("No parameter info here", cx); } else { w.param_info = Some(sig); cx.notify(); } }
                     _ if locs.is_empty() => w.flash(if id == "FindUsages" { "No usages found" } else { "No implementation found" }, cx),
                     _ if locs.len() == 1 && id == "GotoImplementation" => { let (p, l, _) = locs[0].clone(); w.open_file(&p, window, cx); w.goto_line(&p, l, window, cx); }

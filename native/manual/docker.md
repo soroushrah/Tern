@@ -85,3 +85,8 @@ All are tools of Tern's MCP server (`mcp__tern-db__docker_…`). `place`: "here"
 - In the chat the calls read "Docker · places", "Docker · containers", "Docker · logs of X", "Docker · inspect X", "Docker · run in X: cmd", "Docker · start X".
 - Remote project: Claude runs on the other Mac, so "here" is that Mac's Docker, and its server list and both switches come from the other Mac's databases.json. The footer switches in a remote project show and edit those same settings of the other Mac, and Tern's Auto answer to Claude Code's card reads them too. Claude cannot reach this Mac's Docker or this Mac's servers from a remote project.
 - For a container's web port, use web_open with `http://localhost:<host port>`; for anything long-running inside a container (a shell session, a follow of logs) tell the user about the "Shell" / "Logs" buttons, since docker_exec has no terminal and stops at 60 s.
+
+## By touch (0.7.2)
+
+- The "Run in it:" box has ✕ (leave it, as Esc).
+- Logs and Inspect have "Copy" (all of it).

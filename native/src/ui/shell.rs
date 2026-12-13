@@ -19,6 +19,9 @@ pub enum Center { Editor, Review, Database, Docker, Web, Agents }
 pub struct WsHandle(pub gpui_kit::WeakEntity<Workspace>);
 impl gpui_kit::Global for WsHandle {}
 /// Run `f` on the workspace from an app-level action (menu bar).
+/// What a message's Undo puts back.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Undo { Trash, Restore(String, String), Draft(String, String) }
 pub fn with_ws(cx: &mut App, f: impl FnOnce(&mut Workspace, &mut Window, &mut Context<Workspace>) + 'static) {
     // deferred: a menu action can arrive while the window is being updated (it cannot be updated again from inside)
     cx.defer(move |cx| {
@@ -34,6 +37,14 @@ pub struct Workspace {
     pub show_term: bool,
     pub center: Center,
     pub toast: Option<SharedString>,
+    /// the message has an Undo button: what it puts back (a trashed file, a reverted file, the message box's text)
+    pub toast_undo: Option<Undo>,
+    /// which message is shown (its own timer hides it, never a later one with the same words)
+    pub toast_gen: u64,
+    /// what had the keyboard when Find Action opened (its Edit commands go there)
+    pub focus_before: Option<gpui_kit::FocusHandle>,
+    /// the terminal's row of keys (Esc, Tab, ^C, arrows, Paste…) is shown
+    pub term_keys: bool,
     pub tree: TreeState,
     pub editors: Editors,
     pub engines: std::sync::Arc<crate::core::engine::Engines>,
@@ -239,7 +250,7 @@ impl Workspace {
             // back from installing or signing in elsewhere: look again
             if w.window_active && w.chat.health.as_ref().is_some_and(|h| !h.ok()) { w.check_claude_health(cx); } if !w.window_active && w.saved.settings.auto_save { w.flush_saves(cx); } }).detach();
         let show_claude = saved.layout.claude_open;
-        let mut w = Workspace { saved, show_claude, show_term: false, center: Center::Editor, toast: None, tree: TreeState::default(), editors: Editors::default(),
+        let mut w = Workspace { saved, show_claude, show_term: false, center: Center::Editor, toast: None, toast_undo: None, toast_gen: 0, focus_before: None, term_keys: false, tree: TreeState::default(), editors: Editors::default(),
             engines: std::sync::Arc::new(crate::core::engine::Engines::default()), tx, chat: Default::default(), panes_ui: Default::default(), mode_gen: Default::default(), window_active: true,
             slash_cache: Default::default(), review: None, review_ui: None, review_nonce: 0, confirm_bypass: false, confirm_bypass_for: None, cli_surfaces: Default::default(), focus_later: None,
             terms: vec![], active_term: None, term_last: Default::default(), term_max: false, term_auto_full: false, term_rename: None, term_rename_sub: None, term_tx, reload_pending: false, remote: Default::default(), db: Default::default(), quit_ask: false, files: Default::default(), agents: Default::default(), auto: Default::default(), docker: Default::default(), web: Default::default(), overlay: None, retheme: false, last_shift: 0, resizing: None, lsp: Default::default(), lsp_tx, lsp_status: Default::default(), lsp_diag: Default::default(), keymap: vec![], keymap_source: String::new(), key_rec: None, sel_stack: Default::default(), rename_at: None, param_info: None, nav: vec![], nav_idx: 0, tree_focus: cx.focus_handle(), mem_used_pct: 0, mem_polling: false, ask_pop: None, ask_seen: None, term_just_selected: None, upd: Default::default(), choice: None, popup: None, run_info: Default::default() };
@@ -316,9 +327,10 @@ impl Workspace {
     }
     pub fn project_mut(&mut self) -> Option<&mut Project> { let id = self.saved.active_id.clone()?; self.saved.projects.iter_mut().find(|p| p.id == id) }
     pub fn flash(&mut self, text: &str, cx: &mut Context<Self>) {
-        self.toast = Some(text.to_string().into()); cx.notify();
-        let shown = self.toast.clone();
-        cx.spawn(async move |w, cx| { cx.background_executor().timer(std::time::Duration::from_millis(2400)).await; let _ = w.update(cx, |w, cx| { if w.toast == shown { w.toast = None; cx.notify(); } }); }).detach();
+        self.toast_undo = None;
+        self.toast = Some(text.to_string().into()); self.toast_gen += 1; cx.notify();
+        let shown_gen = self.toast_gen;
+        cx.spawn(async move |w, cx| { cx.background_executor().timer(std::time::Duration::from_millis(2400)).await; let _ = w.update(cx, |w, cx| { if w.toast_gen == shown_gen { w.toast = None; w.toast_undo = None; cx.notify(); } }); }).detach();
     }
     pub fn toggle_dir(&mut self, path: &str) {
         let Some(p) = self.project_mut() else { return };
@@ -615,6 +627,13 @@ impl Workspace {
             .child(div().flex_1())
             .when_some(lang, |d, l| d.child(format!("Ln {line}, Col {col}")).child("UTF-8").child(l))
             .when_some(self.toast.clone(), |d, x| d.child(div().text_color(t.green).child(x)))
+            .when(self.toast_undo.is_some() && self.toast.is_some(), |d| d.child(div().id("toast-undo").relative().child(probe("toast-undo")).cursor_pointer().px(px(8.)).h(px(20.)).flex().items_center().rounded(px(5.)).bg(t.chip).text_size(px(12.)).child("Undo")
+                .on_click(cx.listener(|w, _, window, cx| { w.toast = None; match w.toast_undo.take() {
+                    Some(Undo::Trash) => w.files_undo(cx),
+                    Some(Undo::Restore(path, text)) => { match std::fs::write(&path, &text).map_err(|e| e.to_string()) { Ok(()) => { w.refresh_git(); w.reload_clean(cx); w.review_nonce += 1; w.flash("Put back", cx); } Err(e) => w.flash(&e, cx) } }
+                    Some(Undo::Draft(sid, text)) => { w.set_text(&sid, &text, window, cx); }
+                    None => {}
+                } }))))
             .into_any_element()
     }
 
@@ -632,7 +651,14 @@ impl Workspace {
         let rows = self.files_rows();
         let header = div().h(px(44.)).flex_none().flex().items_center().gap(px(8.)).px(px(14.)).border_b_1().border_color(t.bd).font_weight(FontWeight::SEMIBOLD)
             .child(div().size(px(8.)).rounded(px(4.)).bg(hex(&p.color))).child(div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(p.name.clone())).child(div().flex_1())
-            .when_some(p.branch.clone(), |d, b| d.child(div().flex().items_center().gap(px(5.)).text_size(px(13.)).font_weight(FontWeight::MEDIUM).text_color(t.mu).child(icon("branch", 12., t.mu)).child(b)))
+            // the branch gives way too in a narrow tree (its end cut, the whole name in the tooltip)
+            .when_some(p.branch.clone(), |d, b| d.child(div().min_w_0().flex_shrink(1.).flex().items_center().gap(px(5.)).text_size(px(13.)).font_weight(FontWeight::MEDIUM).text_color(t.mu).child(icon("branch", 12., t.mu)).child(div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(b))))
+            // touch: Select (each tap adds or removes a file, as ⌘-click), and the project's own menu (New File…, Add Files…)
+            // (Select Several is in the ⋯ menu; while it is on, Done ends it)
+            .when(self.files.multi, |d| d.child(div().id("tree-multi").relative().child(probe("tree-multi")).flex_none().px(px(6.)).h(px(22.)).flex().items_center().rounded(px(6.)).cursor_pointer().text_size(px(12.)).font_weight(FontWeight::NORMAL).bg(t.sel_soft).text_color(t.tx).child("Done")
+                .on_click(cx.listener(|w, _, _, cx| { w.files.multi = false; cx.notify(); }))))
+            .child(div().id("tree-more").relative().child(probe("tree-more")).flex_none().px(px(6.)).h(px(22.)).flex().items_center().rounded(px(6.)).cursor_pointer().text_color(t.mu).hover(|s| s.bg(t.hover)).child("⋯")
+                .on_click(cx.listener(|w, e: &gpui_kit::ClickEvent, _, cx| { w.files.menu = Some((vec![], e.position())); cx.notify(); })))
             .child(div().id("tree-reload").relative().child(probe("tree-reload")).flex_none().p(px(4.)).rounded(px(6.)).cursor_pointer().hover(|s| s.bg(t.hover)).child(icon("reload", 12., t.fa))
                 .tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Reload All from Disk (⌥⌘Y) — Tern also sees changes by itself").build(window, cx))
                 .on_click(cx.listener(|w, _, _, cx| { w.fs_resync(cx); w.flash("Reloaded from disk", cx); })));
@@ -688,7 +714,13 @@ impl Workspace {
         let on = self.resizing.is_some_and(|r| r.0 == which); let col = t.bd2;
         div().id(SharedString::from(format!("rz-{which}"))).relative().child(probe(format!("rz-{which}"))).flex_none().when(x, |d| d.w(px(8.)).h_full().cursor_col_resize()).when(!x, |d| d.h(px(8.)).w_full().cursor_row_resize())
             .flex().items_center().justify_center().group(SharedString::from(format!("rz-{which}")))
-            .child(div().rounded(px(2.)).when(x, |d| d.w(px(2.)).h(px(40.))).when(!x, |d| d.h(px(2.)).w(px(40.))).when(on, |d| d.bg(col)).group_hover(SharedString::from(format!("rz-{which}")), move |s| s.bg(col)))
+            // always a faint bar (it can be found without a mouse over it), and a grab area wider than the gap (a finger)
+            .child(div().rounded(px(2.)).when(x, |d| d.w(px(2.)).h(px(40.))).when(!x, |d| d.h(px(2.)).w(px(40.))).bg(t.bd).when(on, |d| d.bg(col)).group_hover(SharedString::from(format!("rz-{which}")), move |s| s.bg(col)))
+            .child(div().id(SharedString::from(format!("rz-wide-{which}"))).absolute().when(x, |d| d.top_0().bottom_0().left(px(-4.)).right(px(-4.)).cursor_col_resize()).when(!x, |d| d.left_0().right_0().top(px(-4.)).bottom(px(-4.)).cursor_row_resize())
+                // (the wide area takes the press itself: a child that sticks out does not widen its parent's)
+                .on_mouse_down(gpui_kit::MouseButton::Left, cx.listener(move |w, e: &gpui_kit::MouseDownEvent, _, cx| {
+                    let l = &w.saved.layout; let size = match which { "tree" => l.tree, "db" => l.db, "claude" => l.claude, "term" => l.term, _ => l.claude_h };
+                    w.resizing = Some((which, if x { f32::from(e.position.x) } else { f32::from(e.position.y) }, size)); cx.stop_propagation(); cx.notify(); })))
             .on_mouse_down(gpui_kit::MouseButton::Left, cx.listener(move |w, e: &gpui_kit::MouseDownEvent, _, cx| {
                 let l = &w.saved.layout; let size = match which { "tree" => l.tree, "db" => l.db, "claude" => l.claude, "term" => l.term, _ => l.claude_h };
                 w.resizing = Some((which, if x { f32::from(e.position.x) } else { f32::from(e.position.y) }, size)); cx.stop_propagation(); cx.notify(); }))

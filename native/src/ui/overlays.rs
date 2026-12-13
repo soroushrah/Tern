@@ -63,6 +63,8 @@ impl Workspace {
     pub fn open_overlay(&mut self, kind: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(root) = self.project().map(|p| p.root.clone()).or_else(|| (kind == "settings" || kind == "switcher" || kind == "remote" || kind == "dbconn" || kind == "dkserver" || kind == "webbm").then(String::new)) else { return };
         let (kind, tab) = match kind { "classes" | "files" | "symbols" | "text" | "actions" => ("search", kind), k => (k, "all") };
+        // (what had the keyboard: Find Action's Edit commands go there)
+        if kind == "search" { self.focus_before = window.focused(cx); }
         if kind == "run" { self.load_run_info(cx); }
         let input = if ["search", "commit", "gotoline", "rename", "run"].contains(&kind) { Some(cx.new(|cx| InputState::new(window, cx).placeholder(match kind { "commit" => "Commit message", "gotoline" => "Line[:column]", "rename" => "New name", "run" => "Run a script, sync Capacitor, build an APK…", _ => "Type to search files, classes, symbols, actions…" }))) } else { None };
         if kind == "rename" { if let (Some(i), Some((path, line, ch))) = (input.as_ref(), self.rename_at.clone()) { let word = std::fs::read_to_string(&path).ok().and_then(|t| t.lines().nth(line as usize).map(|l| { let c = (ch as usize).min(l.len()); let s = l[..c].rfind(|x: char| !(x.is_alphanumeric() || x == '_' || x == '$')).map(|i| i + 1).unwrap_or(0); let e = l[c..].find(|x: char| !(x.is_alphanumeric() || x == '_')).map(|i| c + i).unwrap_or(l.len()); l[s..e].to_string() })).unwrap_or_default(); i.update(cx, |st, cx| { st.set_value(word, window, cx); }); } }
@@ -112,7 +114,7 @@ impl Workspace {
         let classes: Vec<Value> = o.syms.iter().filter(|s| CLASS_KINDS.contains(&s["kind"].as_str().unwrap_or(""))).cloned().collect();
         let others: Vec<Value> = o.syms.iter().filter(|s| !CLASS_KINDS.contains(&s["kind"].as_str().unwrap_or(""))).cloned().collect();
         match o.tab.as_str() {
-            "files" => file_items(&o.files, 50), "recent" => file_items(&recent, 50), "classes" => sym_items(&classes, 50), "symbols" => sym_items(&others, 50), "actions" => act_items(30),
+            "files" => file_items(&o.files, 50), "recent" => file_items(&recent, 50), "classes" => sym_items(&classes, 50), "symbols" => sym_items(&others, 50), "actions" => act_items(1000),
             "text" => o.hits.iter().map(|h| Item { kind: "text", title: h["text"].as_str().unwrap_or("").into(), sub: format!("{}:{}", rel(h["path"].as_str().unwrap_or("")), h["line"]), path: h["path"].as_str().map(String::from), line: h["line"].as_u64().map(|x| x as usize), action: None, keys: String::new(), sk: String::new() }).collect(),
             _ => if q.is_empty() { let mut v: Vec<Item> = file_items(&recent, 8).into_iter().map(|mut i| { i.sub = "Recent".into(); i }).collect(); v.extend(act_items(6)); v }
                  else { let mut v = sym_items(&classes, 8); v.extend(file_items(&o.files, 15)); v.extend(sym_items(&others, 6)); v.extend(act_items(6)); v },
@@ -218,7 +220,10 @@ impl Workspace {
             "webbm" => self.web_dialog_view(t, cx),
             "gotoline" | "rename" => { let inp = o.input.clone().unwrap(); let title = if kind == "gotoline" { "Go to Line" } else { "Rename" };
                 modal(420.).child(div().h(px(48.)).flex().items_center().px(px(16.)).border_b_1().border_color(t.bd).font_weight(FontWeight::SEMIBOLD).child(title))
-                    .child(div().p(px(16.)).flex().flex_col().gap(px(10.)).child(Input::new(&inp)).child(div().text_size(px(12.5)).text_color(t.fa).child(if kind == "gotoline" { "Enter to go · Esc to close" } else { "Enter renames it everywhere (language server) · Esc to close" }))).into_any_element() }
+                    .child(div().p(px(16.)).flex().flex_col().gap(px(10.)).child(Input::new(&inp)).child(div().text_size(px(12.5)).text_color(t.fa).child(if kind == "gotoline" { "Enter to go · Esc to close" } else { "Enter renames it everywhere (language server) · Esc to close" }))
+                        // Cancel and OK (Esc and Enter as well): by a tap too
+                        .child(div().flex().justify_end().gap(px(8.)).child(ghost(t).id("ov-cancel").relative().child(probe("ov-cancel")).child("Cancel").on_click(cx.listener(|w, _, _, cx| { w.overlay = None; cx.notify(); })))
+                            .child(primary(t).id("ov-ok").relative().child(probe("ov-ok")).child(if kind == "gotoline" { "Go" } else { "Rename" }).on_click(cx.listener(|w, _, window, cx| w.ov_key("enter", window, cx)))))).into_any_element() }
             _ => return None,
         };
         let _ = window;

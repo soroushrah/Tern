@@ -69,7 +69,12 @@ fn walkdir_shallow(d: &std::path::Path) -> Vec<std::path::PathBuf> {
 }
 /// npx is there (Node.js): Playwright MCP runs with it.
 pub fn have_npx() -> bool {
-    std::process::Command::new(crate::core::fsx::login_shell()).args(["-lc", "command -v npx"]).output().is_ok_and(|o| o.status.success() && !o.stdout.is_empty())
+    // (asked at every open of a device's globe menu: a login shell each time is too much; kept for a minute)
+    static LAST: std::sync::Mutex<Option<(std::time::Instant, bool)>> = std::sync::Mutex::new(None);
+    if let Some((t, v)) = *LAST.lock().unwrap_or_else(|e| e.into_inner()) { if t.elapsed() < std::time::Duration::from_secs(60) { return v } }
+    let v = std::process::Command::new(crate::core::fsx::login_shell()).args(["-lc", "command -v npx"]).output().is_ok_and(|o| o.status.success() && !o.stdout.is_empty());
+    *LAST.lock().unwrap_or_else(|e| e.into_inner()) = Some((std::time::Instant::now(), v));
+    v
 }
 /// Install Playwright's Chromium as this user (each line of its output to `on_line`). Its system libraries need root
 /// once on Linux: said, never run with sudo here.

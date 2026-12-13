@@ -199,7 +199,11 @@ pub fn parse_items(answer: &str) -> Vec<Item> {
 /// answered with something else than the list).
 pub fn watch_items(answer: &str) -> Result<Vec<Item>, String> {
     let s = answer.trim();
-    if let Some(i) = s.find("NO_ACCESS") { let why = s[i + 9..].trim_start_matches([':', ' ']).lines().next().unwrap_or("").trim(); return Err(format!("Claude cannot reach what this watches{}: give its Claude Code the connector or tool (and sign it in), then Check now", if why.is_empty() { String::new() } else { format!(" ({})", why.chars().take(200).collect::<String>()) })) }
+    // only an answer that is itself NO_ACCESS (a card titled "Fix NO_ACCESS error" is an item, not a refusal)
+    // NO_ACCESS at the start of the answer or of a line (also after ` or *), and only when no list of items can be read
+    // (a card titled "Fix NO_ACCESS error" is an item, not a refusal)
+    let at = s.lines().scan(0usize, |off, l| { let o = *off; *off += l.len() + 1; Some((o, l)) }).find_map(|(o, l)| { let t = l.trim_start_matches(['`', '*', ' ']); t.starts_with("NO_ACCESS").then(|| o + (l.len() - t.len())) });
+    if let Some(i) = at.filter(|_| parse_items(s).is_empty()) { let why = s[i + 9..].trim_start_matches([':', ' ']).lines().next().unwrap_or("").trim(); return Err(format!("Claude cannot reach what this watches{}: give its Claude Code the connector or tool (and sign it in), then Check now", if why.is_empty() { String::new() } else { format!(" ({})", why.chars().take(200).collect::<String>()) })) }
     if !(s.contains('[') && s.contains(']')) { return Err(format!("Claude did not answer with a list: {}", s.chars().take(200).collect::<String>())) }
     Ok(parse_items(s))
 }
@@ -455,5 +459,29 @@ mod tests {
         assert!(parse_automation("sorry").is_err());
         let h = hook_item(r#"{"id":"d1","title":"Deployed","text":"v2 is live"}"#); assert_eq!((h.id.as_str(), h.title.as_str(), h.text.as_str()), ("d1", "Deployed", "v2 is live"));
         assert_eq!(hook_item("plain text").text, "plain text");
+    }
+}
+
+#[cfg(test)]
+mod review_072 {
+    use super::*;
+    /// REVIEW 0.7.2 (R1): NO_ACCESS now counts only as the first word of the answer. The watcher is told "answer only
+    /// NO_ACCESS: and what is missing"; Claude often says a sentence first. With a bracket anywhere in that answer
+    /// (a tool's name, "[Linear]") it is read as a list with nothing in it: the watcher says "nothing new" for ever.
+    #[test]
+    fn review_072_no_access_after_a_sentence_is_still_no_access() {
+        // the fixed case: a card whose title has the word is an item
+        let card = watch_items(r#"[{"id":"7","title":"Fix NO_ACCESS error on login"}]"#);
+        println!("OBS a card titled with the word: {:?}", card.as_ref().map(|v| v.len()));
+        assert_eq!(card.map(|v| v.len()), Ok(1), "the control: a card that names NO_ACCESS is an item");
+        // the plain refusal
+        assert!(watch_items("NO_ACCESS: no ClickUp connector").is_err(), "the control: the answer as asked for");
+        let mut wrong = vec![];
+        for a in ["I could not check it.\n\nNO_ACCESS: the [Linear] connector is not signed in", "`NO_ACCESS: no tool for ClickUp [mcp__clickup]`", "**NO_ACCESS**: the connector [ClickUp] is missing"] {
+            let r = watch_items(a);
+            println!("OBS {a:?} → {r:?}");
+            if r.is_ok() { wrong.push(format!("{a:?} was read as a list of {} items", r.map(|v| v.len()).unwrap_or(0))); }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 }

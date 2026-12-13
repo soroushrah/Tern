@@ -771,7 +771,10 @@ impl Workspace {
                     .child(b("db-explain".into(), "Explain").on_click(cx.listener(move |w, _, _, cx| { let Some(t) = w.db.tabs.iter().find(|t| t.id == i2) else { return }; let Some(ed) = t.editor.clone() else { return }; let sql = { let s = ed.read(cx); safety::statement_at(&s.value(), s.cursor()) }; let tab = i2.clone(); let _ = &c2; w.db_explain(&tab, &sql, cx); })))
                     .child({ let i = id.clone(); b("db-save".into(), "Save").on_click(cx.listener(move |w, _, window, cx| { let inp = cx.new(|cx| InputState::new(window, cx).placeholder("Name, then Enter")); inp.update(cx, |s, cx| s.focus(window, cx)); w.db.saving = Some((i.clone(), inp)); cx.notify(); })) })
                     .child({ let i = id.clone(); let on = self.db.show_history.contains(&id); b("db-history".into(), if on { "Result" } else { "History" }).on_click(cx.listener(move |w, _, _, cx| { if !w.db.show_history.remove(&i) { w.db.show_history.insert(i.clone()); } cx.notify(); })) })
-                    .when_some(self.db.saving.clone().filter(|(t, _)| *t == id), |d, (_, inp)| { let i = id.clone(); d.child(div().w(px(220.)).on_key_down(cx.listener(move |w, e: &gpui_kit::KeyDownEvent, _, cx| { if e.keystroke.key == "enter" { let n = w.db.saving.as_ref().map(|s| s.1.read(cx).value().to_string()).unwrap_or_default(); w.db_save_query(&i, &n, cx); } else if e.keystroke.key == "escape" { w.db.saving = None; cx.notify(); } })).child(Input::new(&inp).small())) })
+                    .when_some(self.db.saving.clone().filter(|(t, _)| *t == id), |d, (_, inp)| { let i = id.clone(); d.child(div().w(px(220.)).on_key_down(cx.listener(move |w, e: &gpui_kit::KeyDownEvent, _, cx| { if e.keystroke.key == "enter" { let n = w.db.saving.as_ref().map(|s| s.1.read(cx).value().to_string()).unwrap_or_default(); w.db_save_query(&i, &n, cx); } else if e.keystroke.key == "escape" { w.db.saving = None; cx.notify(); } })).child(Input::new(&inp).small()))
+                        // ✓ saves, ✕ leaves it (Enter and Esc as well): by a tap too
+                        .child({ let i2 = id.clone(); b("db-save-ok".into(), "✓").on_click(cx.listener(move |w, _, _, cx| { let n = w.db.saving.as_ref().map(|s| s.1.read(cx).value().to_string()).unwrap_or_default(); w.db_save_query(&i2, &n, cx); })) })
+                        .child(b("db-save-no".into(), "✕").on_click(cx.listener(|w, _, _, cx| { w.db.saving = None; cx.notify(); }))) })
                     ;
                 let _ = c3;
                 let ide = id.clone();
@@ -873,8 +876,13 @@ impl Workspace {
                                 let Some(t) = w.db.tabs.iter_mut().find(|t| t.id == tid4) else { return };
                                 if e.keystroke.key == "escape" { t.editing = None; cx.notify(); }
                                 else if e.keystroke.key == "enter" { if let Some((r, c, inp)) = t.editing.take() { let v = inp.read(cx).value().to_string(); let orig = t.rows.as_ref().and_then(|x| x.as_ref().ok()).and_then(|x| x.rows.get(r)).and_then(|x| x[c].clone()); if Some(v.clone()) != orig { t.edits.insert((r, c), Some(v)); } } cx.notify(); }
-                            })).child(Input::new(inp).xsmall().appearance(false))).into_any_element(),
-                            _ => match shown { None => cell.child(div().text_color(tt.fa).italic().child("NULL")).into_any_element(), Some(s) => cell.child(div().overflow_hidden().text_ellipsis().child(s.chars().take(300).collect::<String>())).into_any_element() },
+                            })).child(Input::new(inp).xsmall().appearance(false)))
+                                // ✕ leaves the edit without keeping it (Esc as well)
+                                .child({ let t6 = tid2.clone(); div().id(SharedString::from(format!("dbcell-no-{r}-{c}"))).relative().child(probe(format!("dbcell-no-{r}-{c}"))).cursor_pointer().px(px(4.)).text_color(tt.mu).child("✕").on_click(cx.listener(move |w, _, _, cx| { cx.stop_propagation(); if let Some(t) = w.db.tabs.iter_mut().find(|t| t.id == t6) { t.editing = None; } cx.notify(); })) }).into_any_element(),
+                            // the selected cell's ⋯: the same menu as a right-click (Copy value, Copy row, Copy all as CSV, Export CSV)
+                            _ => { let cell = if selected { let t7 = tid2.clone(); cell.relative().child(div().absolute().right(px(2.)).top(px(2.)).child(div().id(SharedString::from(format!("dbcell-more-{r}-{c}"))).relative().child(probe(format!("dbcell-more-{r}-{c}"))).cursor_pointer().px(px(4.)).rounded(px(4.)).bg(tt.chip).text_color(tt.mu).child("⋯")
+                                .on_click(cx.listener(move |w, e: &gpui_kit::ClickEvent, _, cx| { cx.stop_propagation(); w.db.menu = Some((t7.clone(), r, c, e.position())); cx.notify(); })))) } else { cell };
+                                match shown { None => cell.child(div().text_color(tt.fa).italic().child("NULL")).into_any_element(), Some(s) => cell.child(div().overflow_hidden().text_ellipsis().child(s.chars().take(300).collect::<String>())).into_any_element() } }
                         }
                     }))
             })).collect::<Vec<_>>()

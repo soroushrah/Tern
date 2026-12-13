@@ -13,12 +13,15 @@ pub const DEFAULTS: &[(&str, &str, &[&str])] = &[
     ("CollapseRegion", "Fold", &["meta+-"]), ("ExpandRegion", "Unfold", &["meta+="]), ("SaveAll", "Save", &["meta+s"]), ("CloseContent", "Close Tab", &["meta+w"]),
     ("PreviousTab", "Previous Tab", &["meta+shift+["]), ("NextTab", "Next Tab", &["meta+shift+]"]), ("Back", "Back", &["meta+alt+left"]), ("Forward", "Forward", &["meta+alt+right"]),
     ("GotoDeclaration", "Go to Declaration", &["meta+b"]), ("GotoImplementation", "Go to Implementation", &["meta+alt+b"]), ("FindUsages", "Find Usages", &["alt+f7"]), ("RenameElement", "Rename (symbol, or a file in the tree)", &["shift+f6"]),
-    ("ParameterInfo", "Parameter Info", &["meta+p"]), ("CodeCompletion", "Basic Completion", &["ctrl+space"]), ("ReformatCode", "Reformat Code", &["meta+alt+l"]), ("GotoNextError", "Next Error", &["f2"]),
+    ("ParameterInfo", "Parameter Info", &["meta+p"]), ("QuickJavaDoc", "Quick Documentation", &["ctrl+j"]), ("CodeCompletion", "Basic Completion", &["ctrl+space"]), ("ReformatCode", "Reformat Code", &["meta+alt+l"]), ("GotoNextError", "Next Error", &["f2"]),
     ("GotoPreviousError", "Previous Error", &["shift+f2"]), ("ActivateProjectToolWindow", "Toggle Project Panel", &["meta+1"]), ("ActivateTerminalToolWindow", "Toggle Terminal", &["alt+f12"]),
     ("Tern.SendToClaude", "Send Selection to Claude", &["meta+alt+k"]), ("Tern.AgentMode", "Agent Mode: hide the file tree, give Claude the room", &["meta+alt+a"]),
     ("Tern.NewWorktreeSession", "New Claude Session in a Git Worktree", &["meta+alt+w"]), ("Tern.Run", "Run Tasks (scripts, Capacitor, builds)…", &["ctrl+r"]),
     ("Tern.ToggleClaude", "Toggle Claude Panel", &["meta+`", "meta+2"]), ("Tern.Agents", "Show Agents", &["meta+3"]), ("Tern.Inbox", "Agents Inbox", &["meta+alt+i"]), ("Synchronize", "Reload All from Disk", &["meta+alt+y"]), ("Tern.NewSession", "New Claude Session", &["meta+alt+n"]), ("Tern.SwitchProject", "Switch Project", &["meta+alt+p"]),
     ("Tern.ReviewChanges", "Review Changes", &["meta+alt+d"]), ("Tern.OpenFolder", "Open Folder…", &[]), ("ShowSettings", "Settings", &["meta+,"]), ("Tern.ToggleTheme", "Toggle Light/Dark Theme", &[]),
+    // the Edit menu's commands, also in Find Action (a tap: no menu bar or keys needed); their keys are the menu's
+    ("CloseAllEditorsButActive", "Close Other Tabs", &[]),
+    ("EditUndo", "Undo", &[]), ("EditRedo", "Redo", &[]), ("EditCut", "Cut", &[]), ("EditCopy", "Copy", &[]), ("EditPaste", "Paste", &[]), ("EditSelectAll", "Select All", &[]),
 ];
 
 const MOD_ORDER: [&str; 4] = ["ctrl", "meta", "alt", "shift"];

@@ -19,6 +19,13 @@ The terminal panel (bottom of the middle column) holds the project's terminal ta
 - × on a tab closes it and kills what runs in it (no question asked).
 - Terminal tabs live as long as Tern runs; they are not restored after a restart.
 
+## Keys for a screen without a keyboard (0.7.2)
+
+- "⌨" in the terminal's header shows a row of keys under the terminal: Esc, Tab, ⇧Tab, ^C, ←, ↑, ↓, →, ⏎, Home, End,
+  ^R, ^Z, ^L, ^D, Paste, Copy (the selected text), ⇞ and ⇟. The arrows follow the program (vim, less); ⇞ and ⇟ page
+  through the shell's scrollback, and send Page Up / Page Down to a full-screen program. A tap on ⌨ hides the row.
+  Claude Code's own screen (the CLI engine) has the same "⌨".
+
 ## Shells
 
 - A login shell (`$SHELL -l`, /bin/zsh by default) started in the project root (or the chosen folder), with Homebrew and cargo folders added to PATH and `TERM=xterm-256color`. It starts at the panel's size the first time the tab is shown.

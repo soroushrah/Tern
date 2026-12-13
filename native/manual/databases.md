@@ -113,3 +113,8 @@ All six belong to Tern's MCP server (in Claude Code `mcp__tern-db__db_…`). The
 - Off / Ask / Auto for db_execute: Off: Tern refuses the call (Claude Code may still show its permission card first, because the tool is not on its allowed list). Ask: Claude Code's permission card in the chat. Auto: when the statement's kind is set to Auto, Tern answers the card itself; the chat shows "Allowed without asking: this connection is set to Auto for changes". The other five tools never ask.
 - In the chat the calls read "Database · connections", "Database · schema …", "Database · query: …", "Database · explain: …", "Database · show …", "Database · change: …".
 - Tips: check db_connections first (it tells what is allowed), use db_schema before writing SQL, always use a WHERE, and use db_show when the user wants to see rows rather than read them in the chat.
+
+## By touch (0.7.2)
+
+- The selected cell has a "⋯": its menu (Copy value, Copy row, Copy all rows as CSV, Export CSV), as a right-click.
+- A cell being edited has ✕ (leave it without keeping, as Esc); the Save box has ✓ (save, as Enter) and ✕.

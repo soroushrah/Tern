@@ -99,6 +99,10 @@ pub struct StartSpec {
     #[serde(default)] pub chrome: bool,
     /// Claude Code's own suggestions for the next message
     #[serde(default)] pub suggest: bool,
+    /// the project it belongs to (this machine's path), its title and its role in the team: kept with it from the start
+    #[serde(default, skip_serializing_if = "String::is_empty")] pub project: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")] pub title: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")] pub role: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]

@@ -744,7 +744,6 @@ fn deliver(sid: String, ev: SessEv) {
 pub fn session_alive(sid: &str) -> bool { RSESS.lock().unwrap().as_ref().is_some_and(|m| m.contains_key(sid)) }
 /// Start Claude for a session whose folder is on another Mac (`cwd` is a tern:// path).
 pub fn session_start(sid: &str, cwd: &str, args: Vec<String>, model: String, tx: crate::core::engine::Tx) -> Result<(), String> {
-    let (_, hp) = split(cwd).ok_or("not a remote folder")?;
     session_start_typed(sid, cwd, args, model, None, tx)
 }
 pub fn session_start_typed(sid: &str, cwd: &str, args: Vec<String>, model: String, opts: Option<proto::StartSpec>, tx: crate::core::engine::Tx) -> Result<(), String> {
@@ -2389,6 +2388,61 @@ done
             a.stop("rv70a").await; a.close();
             let _ = (std::fs::remove_dir_all(&p.hdir), std::fs::remove_dir_all(&p.gdir));
             assert!(wrong.is_empty(), "{wrong:?}");
+        });
+        let _ = std::fs::remove_dir_all(bin.parent().unwrap());
+    }
+
+    /// REVIEW 0.7.2 (check, G2): a typed start says its project, title and role, and the machine's list has them with no
+    /// later note. What the machine takes as a project: an absolute path with no "..". Seen here too: a path that ends
+    /// in "/", a title of 150 characters, a role of 5,000.
+    #[test]
+    fn review_072_a_typed_start_says_what_it_belongs_to() {
+        let _one = RV64_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (bin, _log) = rv070_claude("rv072-g2");
+        super::rt().block_on(async {
+            let p = pair("rv072a", &bin.to_string_lossy(), Some(true)).await;
+            let proj = p.hdir.join("app"); std::fs::create_dir_all(proj.join("pkg")).unwrap();
+            let root = proj.to_string_lossy().to_string();
+            let a = link(&p, None, Default::default());
+            until(&a, |s| s.online()).await;
+            let entry = |sid: &'static str| { let (a, root) = (a.clone(), root.clone()); async move { let list = a.call(Op::Call { f: "sessions".into(), args: serde_json::json!({ "root": root }) }).await.unwrap(); list.as_array().and_then(|l| l.iter().find(|e| e["sid"] == sid).cloned()).unwrap_or_default() } };
+            let mut wrong: Vec<String> = vec![];
+            // in a folder inside the project: only `project` says where it belongs
+            let spec = super::proto::StartSpec { project: root.clone(), title: "Fix the login".into(), role: "worker".into(), ..Default::default() };
+            a.start_typed("rv72a", vec![], format!("{root}/pkg"), String::new(), Some(spec)).await.unwrap();
+            let e = entry("rv72a").await;
+            println!("OBS the list's entry: project {} · title {} · role {}", e["project"], e["title"], e["role"]);
+            if e["project"] != root.as_str() || e["title"] != "Fix the login" || e["role"] != "worker" { wrong.push(format!("the entry is {e}")); }
+            // a project with ".." in it, and one that is not absolute, are not taken
+            for (sid, pr) in [("rv72b", format!("{root}/../../etc")), ("rv72c", "app".to_string())] {
+                let spec = super::proto::StartSpec { project: pr.clone(), ..Default::default() };
+                a.start_typed(sid, vec![], root.clone(), String::new(), Some(spec)).await.unwrap();
+                let list = a.call(Op::Call { f: "sessions".into(), args: serde_json::json!({ "root": root }) }).await.unwrap();
+                let e = list.as_array().and_then(|l| l.iter().find(|e| e["sid"] == sid).cloned()).unwrap_or_default();
+                println!("OBS project {pr:?} → kept as {}", e["project"]);
+                if e["project"].as_str().is_some_and(|x| !x.is_empty()) { wrong.push(format!("the project {pr:?} was kept as {}", e["project"])); }
+            }
+            // a trailing "/", a long title, a very long role
+            let spec = super::proto::StartSpec { project: format!("{root}/"), title: "t".repeat(150), role: "r".repeat(5000), ..Default::default() };
+            a.start_typed("rv72d", vec![], root.clone(), String::new(), Some(spec)).await.unwrap();
+            let e = entry("rv72d").await;
+            println!("OBS a project ending in \"/\" is kept as {}; a title of 150 is kept as {} characters (sess_note keeps 200); a role of 5000 as {}", e["project"], e["title"].as_str().unwrap_or("").len(), e["role"].as_str().unwrap_or("").len());
+            if e["project"].as_str().is_some_and(|x| x.ends_with('/')) { wrong.push("a project that ends in \"/\" is kept with it (sess_note takes it off; the team's files go by this text)".into()); }
+            if e["role"].as_str().unwrap_or("").len() > 200 { wrong.push(format!("a role of {} characters is kept whole (sess_note keeps 200)", e["role"].as_str().unwrap_or("").len())); }
+            // the same session started again by a device that has a folder inside the project open as its own project
+            // (until 0.7.1 a device told the machine the project only when the machine had none: remote.rs, sess_note)
+            a.stop("rv72a").await;
+            for _ in 0..100 { let e = entry("rv72a").await; if e["running"] == false { break } tokio::time::sleep(Duration::from_millis(50)).await; }
+            let spec = super::proto::StartSpec { project: format!("{root}/pkg"), title: "An old name".into(), ..Default::default() };
+            a.start_typed("rv72a", vec![], format!("{root}/pkg"), String::new(), Some(spec)).await.unwrap();
+            let e = entry("rv72a").await;
+            println!("OBS started again from a device with another project root and an older name: project {} · title {}", e["project"], e["title"]);
+            if e["project"] != root.as_str() { wrong.push(format!("a second start moved the session from its project to {}", e["project"])); }
+            if e["title"] != "Fix the login" { wrong.push(format!("a second start put the starting device's name on it: {}", e["title"])); }
+            for s in ["rv72a", "rv72b", "rv72c", "rv72d"] { a.stop(s).await; }
+            a.close();
+            let _ = (std::fs::remove_dir_all(&p.hdir), std::fs::remove_dir_all(&p.gdir));
+            assert!(wrong.is_empty(), "{wrong:#?}");
         });
         let _ = std::fs::remove_dir_all(bin.parent().unwrap());
     }

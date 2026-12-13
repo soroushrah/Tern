@@ -11,7 +11,7 @@ pub enum EngineEv { Line(String), Stderr(String), Exited(i32), Screen(Vec<u8>) }
 pub type Tx = UnboundedSender<(String, EngineEv)>;
 
 #[derive(Default)]
-pub struct StartOpts { /** the project has database connections: Claude gets Tern's database tools */ pub db_tools: bool, pub cwd: String, pub resume: Option<String>, pub mode: String, pub model: Option<String>, pub effort: Option<String>, pub fork: bool, pub suggest: bool, pub add_dirs: Vec<String>, pub chrome: bool, pub engine_cli: bool, pub tap: bool, /** Tern's session id (Tern's tools find the window it belongs to) */ pub sid: String }
+pub struct StartOpts { /** the project has database connections: Claude gets Tern's database tools */ pub db_tools: bool, pub cwd: String, pub resume: Option<String>, pub mode: String, pub model: Option<String>, pub effort: Option<String>, pub fork: bool, pub suggest: bool, pub add_dirs: Vec<String>, pub chrome: bool, pub engine_cli: bool, pub tap: bool, /** Tern's session id (Tern's tools find the window it belongs to) */ pub sid: String, /** its project (folder), title and team role: a typed start tells the machine */ pub project: String, pub title: String, pub role: String }
 
 /// What the stream engine adds to Claude Code's environment: Claude Code's own Artifact tools (claude-artifacts), which
 /// it otherwise loads only in its interactive CLI and in Anthropic's apps (VS Code, the desktop app). With it the stream
@@ -71,7 +71,7 @@ impl Engines {
             if db { args.extend(super::db::mcp::session_args(&tern_exe(&full), false, &o2.sid)); }
             let _ = &cwd;
             // what it wants, typed: a machine of 0.7.0 builds the arguments itself (the line above is for older ones)
-            let spec = super::remote::proto::StartSpec { mode: o2.mode.clone(), model: o2.model.clone().unwrap_or_default(), effort: o2.effort.clone().unwrap_or_default(), resume: o2.resume.clone().unwrap_or_default(), fork: o2.fork, add_dirs: o2.add_dirs.clone(), db_tools: db, chrome: o2.chrome, suggest: o2.suggest };
+            let spec = super::remote::proto::StartSpec { mode: o2.mode.clone(), model: o2.model.clone().unwrap_or_default(), effort: o2.effort.clone().unwrap_or_default(), resume: o2.resume.clone().unwrap_or_default(), fork: o2.fork, add_dirs: o2.add_dirs.clone(), db_tools: db, chrome: o2.chrome, suggest: o2.suggest, project: super::remote::split(&o2.project).map(|(_, p)| p.to_string()).unwrap_or_default(), title: o2.title.clone(), role: o2.role.clone() };
             return super::remote::session_start_typed(id, &full, args, o2.model.clone().unwrap_or_default(), Some(spec), tx)
         }
         if o.engine_cli { return self.start_cli(id, o, tx) }
