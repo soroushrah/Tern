@@ -91,7 +91,7 @@ pub struct Workspace {
     /// signing in with GitHub: the code to type and GitHub's page
     pub gh_signin: Option<(String, String)>,
     /// Claude asked to make a codespace (its tool call, its arguments): waiting for Allow / Deny
-    pub cs_claude_ask: Option<(u64, serde_json::Value)>,
+    pub cs_claude_ask: Option<(u64, serde_json::Value, std::time::Instant)>,
     pub retheme: bool,
     pub last_shift: u64,
     /// a panel edge being dragged: (which, mouse start, size start)

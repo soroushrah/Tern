@@ -197,6 +197,8 @@ async fn run_op(root: &str, cfg: &DbConn, op: DbOp) -> Result<Value, String> {
 static WEB_REQS: std::sync::Mutex<Option<std::collections::HashMap<u64, tokio::sync::oneshot::Sender<Result<String, String>>>>> = std::sync::Mutex::new(None);
 static WEB_NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 /// The window's answer to a web request.
+/// Whether Claude still waits for this request (its wait ends: it is gone).
+pub fn web_waiting(n: u64) -> bool { WEB_REQS.lock().unwrap().as_ref().is_some_and(|m| m.contains_key(&n)) }
 pub fn web_reply(n: u64, r: Result<String, String>) { if let Some(tx) = WEB_REQS.lock().unwrap().as_mut().and_then(|m| m.remove(&n)) { let _ = tx.send(r); } }
 /// How long a window tool may take: a run waits for its task (up to 10 minutes), the rest answer at once.
 pub fn wait_secs(tool: &str, args: &Value) -> u64 { match tool { "tern_remote" => if matches!(args["op"].as_str(), Some("install" | "copy_setup" | "codespace" | "codespace_create" | "browser")) { 900 } else { 45 }, "tern_run" => args["wait_seconds"].as_u64().unwrap_or(120).min(600) + 30, "tern_send" => args["wait_seconds"].as_u64().unwrap_or(0).min(1800) + 30, _ => 30 } }

@@ -318,6 +318,8 @@ impl Workspace {
     pub fn cs_opened(&mut self, sid: &str, cs: &crate::core::codespaces::Codespace, cx: &mut Context<Self>) {
         let name = if cs.display.is_empty() { cs.name.clone() } else { cs.display.clone() };
         let macs = &mut self.saved.settings.remote_macs;
+        // the same codespace under an ID it no longer has (a new seed after "Use this device"): one entry
+        macs.retain(|m| m.id == sid || m.codespace != cs.name);
         match macs.iter_mut().find(|m| m.id == sid) { Some(m) => { m.codespace = cs.name.clone(); m.idle_min = cs.idle_min; m.server = true; }
             None => macs.push(crate::core::store::RemoteMac { id: sid.to_string(), name: name.clone(), last_ms: crate::core::claude::now_ms(), server: true, codespace: cs.name.clone(), idle_min: cs.idle_min, ..Default::default() }) }
         self.persist();
@@ -391,7 +393,7 @@ impl Workspace {
                 let (id2, name) = (id.to_string(), m.codespace.clone());
                 cx.spawn(async move |w, cx| {
                     let i3 = id2.clone();
-                    let up = cx.background_executor().spawn(async move { remote::reconnect(&i3); remote::link_with(&i3, None).ok().is_some_and(|l| { if !l.state().online() { l.retry(None); } remote::rt().block_on(async { l.online(std::time::Duration::from_secs(if cfg!(test) { 2 } else { 6 })).await.is_ok() }) }) }).await;
+                    let up = cx.background_executor().spawn(async move { remote::reconnect(&i3); remote::link_with(&i3, None).ok().is_some_and(|l| { if !l.state().online() { l.retry(None); } remote::rt().block_on(async { l.online(std::time::Duration::from_secs(if cfg!(test) { 4 } else { 6 })).await.is_ok() }) }) }).await;
                     let _ = w.update(cx, |w, cx| {
                         if let Some(c) = w.remote.dlg.as_mut().and_then(|d| d.cs.as_mut()) { c.busy = None; }
                         if up { w.remote_connect_as(id2.clone(), String::new(), cx) } else { w.cs_connect(&name, 0, cx) }
@@ -687,7 +689,15 @@ impl Workspace {
                     .on_click(cx.listener(move |_, _, window, cx| { if let Some(v) = cx.read_from_clipboard().and_then(|c| c.text()) { i2.update(cx, |s, cx| s.set_value(v.trim().to_string(), window, cx)); } })) }))
                 .child(div().flex().gap(px(6.)).child(div().flex_1().child(Input::new(&pwi))).child({ let p2 = pwi.clone(); btn("rc-pastepw", "").flex_none().h(px(32.)).px(px(10.)).flex().items_center().rounded(px(8.)).bg(t.chip).text_size(px(13.)).child("Paste")
                     .on_click(cx.listener(move |_, _, window, cx| { if let Some(v) = cx.read_from_clipboard().and_then(|c| c.text()) { p2.update(cx, |s, cx| s.set_value(v.trim().to_string(), window, cx)); } })) }))
-                .when_some(status, |d, (s, c)| d.child(div().relative().child(probe("rc-status")).text_size(px(13.)).text_color(c).child(s)))
+                .when_some(status, |d, (s, c)| {
+                    // a message that names a page on GitHub (an organization's approval, …): a button opens it, and Copy
+                    let url = s.split_whitespace().find(|w| w.starts_with("github.com/")).map(|w| format!("https://{}", w.trim_end_matches(|c: char| !c.is_alphanumeric() && c != '/')));
+                    let s2 = s.clone();
+                    d.child(div().relative().child(probe("rc-status")).text_size(px(13.)).text_color(c).child(s))
+                        .when_some(url, |d, u| d.child(div().flex().gap(px(8.))
+                            .child(div().id("rc-status-open").relative().child(probe("rc-status-open")).cursor_pointer().h(px(28.)).px(px(10.)).flex().items_center().rounded(px(7.)).bg(t.chip).text_size(px(12.5)).child("Open on GitHub").on_click(move |_, _, cx| cx.open_url(&u)))
+                            .child(div().id("rc-status-copy").relative().child(probe("rc-status-copy")).cursor_pointer().h(px(28.)).px(px(10.)).flex().items_center().rounded(px(7.)).bg(t.chip).text_size(px(12.5)).child("Copy").on_click(move |_, _, cx| cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(s2.clone()))))))
+                })
                 .child(self.cs_view(t, cx))
                 // no Tern Server yet: install it from here with your own ssh (keys, ~/.ssh/config), then it connects
                 .child(div().border_t_1().border_color(t.bd).pt(px(10.)).flex().flex_col().gap(px(8.))
@@ -735,7 +745,7 @@ impl Workspace {
             let what = existing.unwrap_or_else(|| format!("a new codespace for {repo}"));
             return col.child(div().relative().child(probe("rc-cs-other")).p(px(10.)).rounded(px(8.)).bg(t.island2).flex().flex_col().gap(px(6.))
                 .child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).child(format!("{repo}'s codespaces were set up from another device")))
-                .child(div().text_size(px(12.5)).text_color(t.mu).child(format!("That device holds their key, so this one cannot reach {what} yet. Use this device: its codespaces get a new key (a running one picks it up when it starts again), and the other device asks the same when it connects next. Or use the other device.")))
+                .child(div().text_size(px(12.5)).text_color(t.mu).child(format!("That device holds their key, so this one cannot reach {what} yet. Use this device: its codespaces get a new key (a running one is started again for it, and what runs there stops), and the other device is asked the same when it connects next. Or use the other device.")))
                 .child(div().flex().justify_end().gap(px(8.))
                     .child(btn("rc-cs-other-no".into()).h(px(28.)).px(px(10.)).flex().items_center().rounded(px(7.)).bg(t.chip).text_size(px(12.5)).child("Cancel").on_click(cx.listener(|w, _, _, cx| { if let Some(c) = w.remote.dlg.as_mut().and_then(|d| d.cs.as_mut()) { c.takeover_ask = None; } cx.notify(); })))
                     .child(btn("rc-cs-other-yes".into()).h(px(28.)).px(px(10.)).flex().items_center().rounded(px(7.)).bg(t.clay).text_color(t.on_clay).text_size(px(12.5)).child("Use this device").on_click(cx.listener(|w, _, _, cx| w.cs_take_over(cx)))))).into_any_element()
@@ -815,10 +825,27 @@ impl Workspace {
             }
         }).detach();
     }
+    /// Claude asks to make a codespace: one question at a time (a second is answered at once); the card goes when
+    /// Claude no longer waits for it.
+    pub fn cs_claude_asks(&mut self, n: u64, a: serde_json::Value, cx: &mut Context<Self>) {
+        if self.cs_claude_ask.is_some() { return crate::core::db::mcp::web_reply(n, Err("Tern is already asking the user about another codespace: wait for that answer".into())) }
+        self.cs_claude_ask = Some((n, a, std::time::Instant::now()));
+        // the card goes when Claude no longer waits for it (its wait ran out, or its session ended)
+        cx.spawn(async move |w, cx| loop {
+            cx.background_executor().timer(std::time::Duration::from_secs(1)).await;
+            let Ok(go_on) = w.update(cx, |w, cx| {
+                if !w.cs_claude_ask.as_ref().is_some_and(|x| x.0 == n) { return false }
+                if crate::core::db::mcp::web_waiting(n) { return true }
+                w.cs_claude_ask = None; cx.notify(); false
+            }) else { return };
+            if !go_on { return }
+        }).detach();
+        cx.notify();
+    }
     /// Claude asks to make a codespace (billed) and, when its repository is not set up yet, to commit Tern's file:
     /// Allow / Deny, on top of everything, answerable by touch.
     pub fn cs_claude_card(&self, t: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let (_, a) = self.cs_claude_ask.clone()?;
+        let (_, a, _) = self.cs_claude_ask.clone()?;
         let repo = a["repo"].as_str().unwrap_or("").to_string();
         let branch = a["branch"].as_str().unwrap_or("").to_string();
         let on = if branch.is_empty() { "its default branch".to_string() } else { format!("the branch {branch}") };
@@ -827,8 +854,8 @@ impl Workspace {
                 .child(div().font_weight(FontWeight::SEMIBOLD).child(format!("Claude wants to make a codespace for {repo}")))
                 .child(div().text_size(px(13.)).text_color(t.mu).child(format!("GitHub bills it for every hour it runs, plus its storage. If {repo} is not set up for Tern yet, Tern also adds {} to it (a commit on {on}).", crate::core::github::DEVCONTAINER)))
                 .child(div().flex().justify_end().gap(px(8.))
-                    .child(div().id("cs-claude-deny").relative().child(probe("cs-claude-deny")).child(ghost(t).child("Deny")).on_click(cx.listener(|w, _, _, cx| { if let Some((n, _)) = w.cs_claude_ask.take() { crate::core::db::mcp::web_reply(n, Err("The user said no: no codespace was made, nothing was committed".into())); } cx.notify(); })))
-                    .child(div().id("cs-claude-allow").relative().child(probe("cs-claude-allow")).child(primary(t).child("Allow")).on_click(cx.listener(|w, _, _, cx| { if let Some((n, a)) = w.cs_claude_ask.take() { w.cs_tool_run(n, a, cx); } cx.notify(); })))))
+                    .child(div().id("cs-claude-deny").relative().child(probe("cs-claude-deny")).child(ghost(t).child("Deny")).on_click(cx.listener(|w, _, _, cx| { if let Some((n, _, _)) = w.cs_claude_ask.take() { crate::core::db::mcp::web_reply(n, Err("The user said no: no codespace was made, nothing was committed".into())); } cx.notify(); })))
+                    .child(div().id("cs-claude-allow").relative().child(probe("cs-claude-allow")).child(primary(t).child("Allow")).on_click(cx.listener(|w, _, _, cx| { if let Some((n, a, _)) = w.cs_claude_ask.take() { if crate::core::db::mcp::web_waiting(n) { w.cs_tool_run(n, a, cx); } else { w.flash("Claude no longer waits for this: nothing was made", cx); } } cx.notify(); })))))
             .into_any_element())
     }
     /// A Mac asking to come in: Allow / Deny, on top of everything.

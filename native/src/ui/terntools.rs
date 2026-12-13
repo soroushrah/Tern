@@ -94,7 +94,7 @@ impl Workspace {
             "codespace_stop" => { let n = a["codespace"].as_str().unwrap_or("").to_string(); cx.spawn(async move |_w, cx| { let r = cx.background_executor().spawn(async move { crate::core::github::stop(&n) }).await; reply(r.map(|_| "Stopped (its hours are no longer billed; its storage stays)".to_string())); }).detach(); }
             // starting one of the person's codespaces: done; making one (billed) or committing Tern's file: asked first
             "codespace" => self.cs_tool_run(n, a.clone(), cx),
-            "codespace_create" => { self.cs_claude_ask = Some((n, a.clone())); cx.notify(); }
+            "codespace_create" => self.cs_claude_asks(n, a.clone(), cx),
             // Claude's browser on a server: on or off (owners; it installs Chromium there first)
             "browser" => {
                 let Some(id) = a["machine"].as_str().and_then(|m| find(self, m)) else { return reply(Err("No such machine (op list shows them)".into())) };
