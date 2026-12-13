@@ -28,6 +28,18 @@ pub struct Codespace {
     #[serde(default)] pub config: String,
 }
 
+/// When GitHub stops it, in words: its idle time counts from the last use GitHub sees, and work through Tern is not
+/// seen (tested live: a Tern terminal printing every minute, stopped at its idle time), so it counts from its start.
+pub fn stop_words(idle_min: u32) -> String {
+    let m = if idle_min == 0 { 30 } else { idle_min };
+    let t = if m >= 60 && m % 60 == 0 { format!("{} hour{}", m / 60, if m == 60 { "" } else { "s" }) } else { format!("{m} min") };
+    format!("{t} after it starts (work through Tern is not counted as use)")
+}
+/// The same, short (the globe's menu): "stops 4 h after it starts".
+pub fn stop_short(idle_min: u32) -> String {
+    let m = if idle_min == 0 { 30 } else { idle_min };
+    if m >= 60 && m % 60 == 0 { format!("stops {} h after it starts", m / 60) } else { format!("stops {m} min after it starts") }
+}
 /// Tests that stand in for GitHub (its API through a stand-in curl): one at a time.
 #[cfg(test)] pub static GH_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 

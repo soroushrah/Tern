@@ -85,8 +85,12 @@ is the Tern app started as `Tern --server`.
     every boot, restarted by itself; lingering is turned on so it runs with nobody logged in (when the system refuses,
     it prints `sudo loginctl enable-linger <you>` to run once). Its PATH is the user's login shell's (Claude Code, node,
     docker are found as in a terminal).
-  - No systemd (a container, some VMs): started in the background now; cron's `@reboot` starts it after a reboot when
-    cron is there.
+  - No systemd (a container, some VMs; also where `systemctl` is there but systemd does not run, as in a GitHub
+    codespace: Tern checks that `/run/systemd/system` exists, systemd's own test): started in the background now;
+    cron's `@reboot` starts it after a reboot when cron is there. In a codespace set up from Tern, its start command
+    starts it each time the codespace starts (`tern-server status` says so). A `tern-server.dir` file next to the
+    program names the server's folder when it is not `~/.tern/server` (a codespace keeps it in `/workspaces/.tern-server`),
+    so every `tern-server` command typed later finds the same server.
   - macOS: the LaunchAgent above.
 - `tern-server service status | restart | uninstall`; `tern-server run` serves in the terminal (what the service runs).
   On a stop (systemd, launchd, Ctrl-C) it tells connected devices first, so they reconnect within a second.

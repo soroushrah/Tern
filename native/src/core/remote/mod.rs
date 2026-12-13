@@ -5736,9 +5736,12 @@ pub mod testkit {
     pub static LOCK: Mutex<()> = Mutex::new(());
     pub struct Home { pub host: Host, pub id: String, pub dir: std::path::PathBuf, pub evs: Arc<Mutex<Vec<HostEv>>> }
     /// A home Mac that lets every Mac in, with `claude` standing in for Claude.
-    pub fn home(name: &str, claude: &str) -> Home {
+    pub fn home(name: &str, claude: &str) -> Home { home_keyed(name, claude, None) }
+    /// The same, with this key (a codespace's Tern Server: its key comes from the repository's seed and its name).
+    pub fn home_keyed(name: &str, claude: &str, key: Option<[u8; 32]>) -> Home {
         unsafe { std::env::set_var("TERN_REMOTE_LOCAL", "1"); }
         let dir = std::env::temp_dir().join(format!("tern-home-{name}-{}", std::process::id())); let _ = std::fs::remove_dir_all(&dir); std::fs::create_dir_all(&dir).unwrap();
+        if let Some(k) = key { std::fs::create_dir_all(dir.join(".remote")).unwrap(); std::fs::write(dir.join(".remote/key"), k).unwrap(); }
         let ep = super::rt().block_on(async { iroh::Endpoint::builder(iroh::endpoint::presets::Minimal).secret_key(super::auth::secret_key_in(&dir.join(".remote"))).relay_mode(iroh::RelayMode::Disabled).alpns(vec![super::ALPN.to_vec()]).bind().await.unwrap() });
         let id = ep.id().to_string();
         let port = ep.bound_sockets().into_iter().find(|a| a.is_ipv4()).unwrap().port();
