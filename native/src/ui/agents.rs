@@ -195,7 +195,10 @@ impl Workspace {
             .child(div().h(px(44.)).flex_none().flex().items_center().gap(px(8.)).px(px(14.)).border_b_1().border_color(t.bd).child(icon("spark", 15., t.clay)).child(div().flex_1().font_weight(FontWeight::SEMIBOLD).child("Agents")))
             // the way to set anything up: ask Claude
             .child(div().flex_none().p(px(10.)).border_b_1().border_color(t.bd).flex().flex_col().gap(px(6.))
-                .child(div().on_key_down(cx.listener(move |w, e: &gpui_kit::KeyDownEvent, window, cx| { if e.keystroke.key == "enter" { let need = w.agents.ask.as_ref().map(|i| i.read(cx).value().to_string()).unwrap_or_default(); if need.trim().is_empty() { return } if let Some(i) = w.agents.ask.clone() { i.update(cx, |s, cx| s.set_value("", window, cx)); } w.agents_ask_claude(&need, cx); } })).child(Input::new(&ask).small()))
+                .child(div().on_key_down(cx.listener(move |w, e: &gpui_kit::KeyDownEvent, window, cx| { if e.keystroke.key == "enter" { let need = w.agents.ask.as_ref().map(|i| i.read(cx).value().to_string()).unwrap_or_default(); if need.trim().is_empty() { return } if let Some(i) = w.agents.ask.clone() { i.update(cx, |s, cx| s.set_value("", window, cx)); } w.agents_ask_claude(&need, cx); } })).child(div().flex().gap(px(6.)).child(div().flex_1().child(Input::new(&ask).small()))
+                    // Ask (as Enter): by a tap too
+                    .child(div().id("ag-ask-go").relative().child(probe("ag-ask-go")).cursor_pointer().px(px(10.)).h(px(26.)).flex().items_center().rounded(px(7.)).bg(t.clay).text_color(t.on_clay).text_size(px(12.5)).child("Ask")
+                        .on_click(cx.listener(|w, _, window, cx| { let need = w.agents.ask.as_ref().map(|i| i.read(cx).value().to_string()).unwrap_or_default(); if need.trim().is_empty() { return } if let Some(i) = w.agents.ask.clone() { i.update(cx, |s, cx| s.set_value("", window, cx)); } w.agents_ask_claude(&need, cx); })))))
                 .child(div().text_size(px(11.)).text_color(t.fa).child("A team, a watcher, a daily job… Claude asks what it needs, plans it and sets it up.")))
             .child(div().id("ag-list").flex_1().min_h_0().overflow_y_scroll().p(px(6.)).child(list))
             .into_any_element()

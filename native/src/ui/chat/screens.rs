@@ -211,7 +211,13 @@ impl Workspace {
                 }
                 if let Some(inp) = self.panes_ui.get(&sid).and_then(|u| u.screen_input.clone()) { body.push(Input::new(&inp).into_any_element()); }
                 if sc == "adddir" { for d in &s.add_dirs { body.push(row(d.clone(), "added".into()).into_any_element()); } body.push(small("Claude can read and edit files there too. Press Enter to add; Claude restarts with the same conversation.".into()).into_any_element()); }
-                else { body.push(small("Press Enter to save.".into()).into_any_element()); }
+                else {
+                    // Save (as Enter): by a tap too
+                    let (s2, k2) = (sid.clone(), sc.to_string());
+                    body.push(div().flex().justify_end().child(div().id("sc-save").relative().child(probe("sc-save")).cursor_pointer().px(px(12.)).h(px(28.)).flex().items_center().rounded(px(8.)).bg(t.clay).text_color(t.on_clay).text_size(px(13.)).child("Save")
+                        .on_click(cx.listener(move |w, _, _, cx| { if let Some(inp) = w.panes_ui.get(&s2).and_then(|u| u.screen_input.clone()) { inp.update(cx, |st, cx| cx.emit(InputEvent::PressEnter { secondary: false, shift: false })); let _ = &k2; } }))).into_any_element());
+                    body.push(small("Or press Enter.".into()).into_any_element());
+                }
             }
             "folder" => {
                 let cwd = self.cwd_for(&sid); let root = p.root.clone(); let (s1, s2) = (sid.clone(), sid.clone());
