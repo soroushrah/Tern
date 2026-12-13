@@ -168,7 +168,9 @@ From the file tree (see also the files topic):
 ## How the other machine is doing (0.7.0)
 
 - The globe's menu shows, under each connected machine, its load ("busy" when its processors are full) and the free
-  space of its disk ("almost full" in amber under 5 GB or 5%). It is read when the menu opens.
+  space of its disk ("almost full" in amber: under 1 GB, under 5%, or under 5 GB when that is also under 15%). It is read when the menu opens.
+- A Tern Server's row also has a "Browser on" / "Browser off" chip: Claude's own browser there (topic server, "A
+  browser for Claude"); a tap turns it on or off (owners).
 - A machine whose disk is almost full says so itself, in the notices of every project there (once every 6 hours while
   it stays so), with or without a window open: Claude, git and builds fail when it is full.
 - Behind the scenes (0.7.0): the machine builds Claude's start arguments itself from what a session wants, and serves

@@ -274,6 +274,16 @@ impl Workspace {
             }).detach();
         }
     }
+    /// Turn Claude's browser on a server on or off (it installs there first: a minute).
+    pub fn remote_browser(&mut self, id: &str, on: bool, cx: &mut Context<Self>) {
+        self.flash(if on { "Turning on Claude's browser there (installing Chromium first: a minute)…" } else { "Turning off Claude's browser there…" }, cx);
+        let i2 = id.to_string();
+        cx.spawn(async move |w, cx| {
+            let i3 = i2.clone();
+            let r = cx.background_executor().spawn(async move { remote::call(&remote::join(&i3, "/"), "browser_set", serde_json::json!({ "on": on })) }).await;
+            let _ = w.update(cx, |w, cx| { match r { Ok(v) => w.flash(v.as_str().unwrap_or("Done"), cx), Err(e) => w.flash(&e, cx) } w.remote_read_loads(cx); });
+        }).detach();
+    }
     /// A machine's load and disk in a few words, and whether its disk is almost full.
     pub fn load_words(v: &serde_json::Value) -> (String, bool) {
         let free = v["disk_free_gb"].as_f64().unwrap_or(0.0);
@@ -297,10 +307,15 @@ impl Workspace {
             let online = st.as_ref().is_some_and(|s| s.online());
             // how it is doing (a disk almost full in amber)
             let lw = self.remote.loads.get(&m.id).filter(|_| online).map(Self::load_words);
+            // a Tern Server: Claude's browser there, on or off by a tap (0.7.1)
+            let br = self.remote.loads.get(&m.id).filter(|v| online && v["server"] == true).map(|v| v["browser"] == true);
+            let id4 = m.id.clone();
             let (id1, id2, id3) = (m.id.clone(), m.id.clone(), m.id.clone());
             col = col.child(item(format!("rmac-{i}")).child(div().size(px(8.)).flex_none().rounded(px(4.)).bg(if online { t.green } else { t.fa }))
                 .child(div().flex_1().min_w_0().flex().flex_col().child(div().overflow_hidden().whitespace_nowrap().text_ellipsis().text_color(t.tx).child(m.name.clone())).child(div().text_size(px(11.5)).text_color(t.fa).child(format!("{} · {}", if m.codespace.is_empty() { remote::short(&m.id) } else { format!("codespace, stops after {} min idle", if m.idle_min == 0 { 30 } else { m.idle_min }) }, match &st { Some(LinkState::Online { via, rtt, .. }) => match via_words(via, *rtt) { w if w.is_empty() => "connected".to_string(), w => format!("connected · {w}") }, _ if !m.codespace.is_empty() => "tap to start and connect".to_string(), _ => "click to connect".to_string() })))
                     .when_some(lw, |d, (w, low)| d.child(div().relative().child(probe(format!("rmac-load-{i}"))).text_size(px(11.5)).text_color(if low { t.amber } else { t.fa }).child(w))))
+                .when_some(br, |d, on| d.child(div().id(SharedString::from(format!("rmac-br-{i}"))).relative().child(probe(format!("rmac-br-{i}"))).cursor_pointer().px(px(8.)).h(px(24.)).flex().items_center().rounded(px(6.)).bg(if on { t.sel_soft } else { t.chip }).text_size(px(12.)).child(if on { "Browser on" } else { "Browser off" })
+                    .on_click(cx.listener(move |w, _, _, cx| { cx.stop_propagation(); w.remote_browser(&id4, !on, cx); }))))
                 .when(online, |d| d.child(div().id(SharedString::from(format!("rmac-off-{i}"))).relative().child(probe(format!("rmac-off-{i}"))).cursor_pointer().px(px(8.)).h(px(24.)).flex().items_center().rounded(px(6.)).bg(t.chip).text_size(px(12.)).text_color(t.tx).hover(|s| s.bg(t.hover)).child("Disconnect")
                     .on_click(cx.listener(move |w, _, _, cx| { cx.stop_propagation(); remote::disconnect(&id2); w.remote.menu = false; w.flash("Disconnected: Claude and terminals keep running there until you connect again", cx); cx.notify(); }))))
                 .when(!online, |d| d.child(div().id(SharedString::from(format!("rmac-x-{i}"))).relative().child(probe(format!("rmac-x-{i}"))).cursor_pointer().px(px(6.)).text_color(t.fa).hover(|s| s.text_color(t.tx)).child("✕")

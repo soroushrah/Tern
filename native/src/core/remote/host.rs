@@ -456,6 +456,8 @@ async fn handle(inner: &Arc<Inner>, guest: &str, no: u64, tx: &mpsc::UnboundedSe
             }
             let model = match &opts { Some(o) if !o.model.is_empty() => o.model.clone(), _ => model };
             let args = match &opts { Some(o) => crate::core::engine::spec_args(o, &sid, &own_exe()), None => args };
+            // Claude's browser here (0.7.1), when this machine has it on
+            let args = if crate::core::browser::enabled() && crate::core::browser::installed() && !sid.contains('~') { crate::core::browser::with_browser(args) } else { args };
             // one start at a time (two devices writing into a stopped session start one Claude)
             let _one = START_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             let key = skey(inner, guest, &sid);
@@ -509,6 +511,25 @@ async fn handle(inner: &Arc<Inner>, guest: &str, no: u64, tx: &mpsc::UnboundedSe
         }
         // how this machine is doing (0.7.0): load, memory, disk; devices show it, and warn before the disk is full
         Op::Call { f, .. } if f == "machine" => { let i2 = inner.clone(); json!(blocking(move || Ok(machine_load(&i2))).await?) }
+        // Claude's browser on this server (0.7.1): owners turn it on or off from a device; the install runs here
+        Op::Call { f, args } if f == "browser_set" => {
+            if !inner.cfg.lock().unwrap().server { return Err("Claude's browser is a Tern Server's setting".into()) }
+            if !is_owner(inner, guest) { return Err("Only the server's owner can change Claude's browser".into()) }
+            let on = args["on"].as_bool().unwrap_or(true);
+            // installing takes a minute or more: it goes on here, and every project's people hear when it is ready
+            if on && !crate::core::browser::installed() {
+                if !crate::core::browser::have_npx() { return Err("Node.js (npx) is not installed on this server: install Node.js 18 or newer there, then try again".into()) }
+                let i2 = inner.clone();
+                std::thread::spawn(move || {
+                    let r = crate::core::server::set_browser(true, |_| {});
+                    let (title, text) = match r { Ok(m) => (format!("Claude's browser is ready on {}", i2.name), m), Err(e) => (format!("Claude's browser could not be installed on {}", i2.name), e) };
+                    let roots: std::collections::BTreeSet<String> = reg_load(&i2.dir).into_iter().map(|e| if e.project.is_empty() { e.cwd } else { e.project }).collect();
+                    if roots.is_empty() { notify_ui(&i2, &title, &text); }
+                    for r in roots { super::serverteam::notice_root(&i2, &r, &title, &text, ""); }
+                });
+                json!("Installing Chromium for Claude there (a minute or two): you get a notice when the browser is ready")
+            } else { json!(blocking(move || crate::core::server::set_browser(on, |_| {})).await?) }
+        }
         Op::Call { f, args } if f == "my_zone" => { set_zone(inner, guest, args["tz"].as_str().unwrap_or("")); json!(true) }
         Op::Call { f, args } if f == "my_key" => {
             let k = args["key"].as_str().unwrap_or("").trim().to_string();
@@ -1264,7 +1285,7 @@ pub fn machine_load(inner: &Inner) -> serde_json::Value {
     let (disk_free, disk_total) = disk_of(&home);
     let states: Vec<(bool, bool)> = reg_load(&inner.dir).iter().map(|e| { let (r, b, _) = sess_state(inner, &e.sid); (r, b) }).collect();
     let (claude, busy) = (states.iter().filter(|s| s.0).count(), states.iter().filter(|s| s.1).count());
-    serde_json::json!({ "load": (load * 100.0).round() / 100.0, "cpus": cpus, "mem_total_gb": gb(mem_total), "mem_free_gb": gb(mem_avail), "disk_free_gb": gb(disk_free), "disk_total_gb": gb(disk_total), "disk_low": disk_low(disk_free, disk_total), "disk_path": home, "sessions": claude, "working": busy, "tabs": inner.tabs.lock().unwrap().len() })
+    serde_json::json!({ "load": (load * 100.0).round() / 100.0, "cpus": cpus, "mem_total_gb": gb(mem_total), "mem_free_gb": gb(mem_avail), "disk_free_gb": gb(disk_free), "disk_total_gb": gb(disk_total), "disk_low": disk_low(disk_free, disk_total), "server": inner.cfg.lock().unwrap().server, "browser": crate::core::browser::enabled(), "browser_missing": crate::core::browser::missing(), "disk_path": home, "sessions": claude, "working": busy, "tabs": inner.tabs.lock().unwrap().len() })
 }
 /// Whether a disk is almost full: under 1 GB, under 5%, or under 5 GB when that is also under 15% (a small disk
 /// half empty is not almost full). One rule: the machine says it, the window shows it.

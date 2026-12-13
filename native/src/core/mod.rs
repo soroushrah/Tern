@@ -34,4 +34,5 @@ pub mod review;
 pub mod server;
 pub mod server_svc;
 pub mod serversetup;
+pub mod browser;
 pub mod codespaces;

@@ -28,6 +28,18 @@ is the Tern app started as `Tern --server`.
 - Claude can do it too: `tern_remote` op install with `target` (keys only; a server that wants a password is left to
   the dialog), then it connects by itself.
 
+## A browser for Claude (0.7.1)
+
+- `tern-server browser on` (or the globe's menu → the server's "Browser off" chip, owners only; or ask Claude:
+  `tern_remote` op browser) gives every Claude session started there a browser: Microsoft's Playwright MCP with
+  headless Chromium, its profile in memory (nothing kept). Claude opens pages, clicks, fills forms and takes
+  screenshots there, also with no laptop connected; the screenshots show in the conversation on any device.
+- Needs Node.js 18 or newer (npx). Turning it on installs Playwright's Chromium as the server's user (a minute or two;
+  from a device it goes on in the background and a notice says when it is ready). On Linux, if pages do not open,
+  Chromium's system libraries are missing: run once as root `sudo npx playwright install-deps chromium` (Tern never
+  runs sudo). `tern-server browser off` turns it off; `tern-server browser` and `tern-server doctor` say its state.
+- Sessions already running keep what they had: the next start gets it (or loses it).
+
 ## Your Claude setup on the server (0.6.7)
 
 - "Copy my Claude setup" (in the folder picker after connecting; or ask Claude: `tern_remote` op copy_setup) copies from

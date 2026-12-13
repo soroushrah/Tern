@@ -2302,6 +2302,15 @@ done
             assert!(args.contains("--permission-mode plan") && args.contains("--model opus") && args.contains("--effort high") && args.contains("--add-dir /srv/shared") && args.contains("stream-json"), "{args}");
             assert!(!args.contains("--OLD-STYLE"), "{args}");
             a.stop("ty1").await;
+            // Claude's browser on this machine (0.7.1): the next start gets Playwright's server in its one config
+            crate::core::browser::TEST_ON.store(true, std::sync::atomic::Ordering::SeqCst);
+            let _ = std::fs::remove_file(&log);
+            a.start_typed("ty2", vec![], root.clone(), String::new(), Some(super::proto::StartSpec { db_tools: true, ..Default::default() })).await.unwrap();
+            let mut args2 = String::new();
+            for _ in 0..100 { args2 = std::fs::read_to_string(&log).unwrap_or_default(); if !args2.is_empty() { break } tokio::time::sleep(Duration::from_millis(50)).await; }
+            crate::core::browser::TEST_ON.store(false, std::sync::atomic::Ordering::SeqCst);
+            assert!(args2.contains("@playwright/mcp@latest") && args2.contains("tern-db") && args2.matches("--mcp-config").count() == 1, "{args2}");
+            a.stop("ty2").await;
             // its conversation, served by the machine from Claude's transcript there
             let ch = std::path::PathBuf::from(crate::backend::extras::claude_home());
             let pd = crate::backend::extras::project_dir(&root, &ch.to_string_lossy());
