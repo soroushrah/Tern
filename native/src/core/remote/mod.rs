@@ -689,7 +689,7 @@ pub fn run_info_async(root: &str, java_home: &str, android_home: &str) {
 }
 
 // Claude sessions on another Mac: the engine hands them here; each has an ordered queue (start, then its lines).
-enum Cmd { Start { args: Vec<String>, cwd: String, model: String }, Join, Send(String), Stop }
+enum Cmd { Start { args: Vec<String>, cwd: String, model: String, opts: Option<proto::StartSpec> }, Join, Send(String), Stop }
 static RSESS: Mutex<Option<HashMap<String, tokio::sync::mpsc::UnboundedSender<Cmd>>>> = Mutex::new(None);
 /// each remote session's folder (tern://…): Tern's tools in it act on that project in this window
 static RSESS_CWD: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
@@ -745,7 +745,11 @@ pub fn session_alive(sid: &str) -> bool { RSESS.lock().unwrap().as_ref().is_some
 /// Start Claude for a session whose folder is on another Mac (`cwd` is a tern:// path).
 pub fn session_start(sid: &str, cwd: &str, args: Vec<String>, model: String, tx: crate::core::engine::Tx) -> Result<(), String> {
     let (_, hp) = split(cwd).ok_or("not a remote folder")?;
-    session_open(sid, cwd, Cmd::Start { args, cwd: hp.to_string(), model }, tx)
+    session_start_typed(sid, cwd, args, model, None, tx)
+}
+pub fn session_start_typed(sid: &str, cwd: &str, args: Vec<String>, model: String, opts: Option<proto::StartSpec>, tx: crate::core::engine::Tx) -> Result<(), String> {
+    let (_, hp) = split(cwd).ok_or("not a remote folder")?;
+    session_open(sid, cwd, Cmd::Start { args, cwd: hp.to_string(), model, opts }, tx)
 }
 /// Show a session that already runs on the other machine (started by another device, or by this Tern before it was
 /// quit): it ends here at once if it no longer runs there.
@@ -770,7 +774,7 @@ fn session_open(sid: &str, cwd: &str, first: Cmd, tx: crate::core::engine::Tx) -
             // (a message written while the other Mac is away waits for it, in order: up to 15 minutes)
             if !matches!(c, Cmd::Stop) { if let Err(e) = l.online(std::time::Duration::from_secs(900)).await { deliver(sid.clone(), SessEv::Stderr(e)); if matches!(c, Cmd::Start { .. } | Cmd::Join) { forget_rsess(&sid); deliver(sid.clone(), SessEv::Exited(-1)); return } continue } }
             match c {
-                Cmd::Start { args, cwd, model } => if let Err(e) = l.start(&sid, args, cwd, model).await { deliver(sid.clone(), SessEv::Stderr(e)); deliver(sid.clone(), SessEv::Exited(-1)); return },
+                Cmd::Start { args, cwd, model, opts } => if let Err(e) = l.start_typed(&sid, args, cwd, model, opts).await { deliver(sid.clone(), SessEv::Stderr(e)); deliver(sid.clone(), SessEv::Exited(-1)); return },
                 // no longer running there: it ends here quietly (the next message starts it again, resuming the conversation)
                 Cmd::Join => {
                     // a paragraph this window kept half-written goes: the message being written comes again whole
@@ -970,7 +974,7 @@ mod link_tests {
                 "update" => match root(&l) { Some(r) => say(format!("update → {:?}", super::update_other(&r))), None => say("update: not connected".into()) },
                 "health" => match root(&l) { Some(r) => say(format!("health → {:?}", super::call(&r, "health", serde_json::json!({})))), None => say("health: not connected".into()) },
                 // a Claude session started there (its `claude --version`): "started", or why the server could not start it
-                "claude" => match l.state() { LinkState::Online { home, .. } => say(format!("claude → {:?}", super::rt().block_on(async { l.call(Op::Start { sid: format!("live-{}", std::process::id()), args: vec!["--version".into()], cwd: home, model: String::new() }).await }))), s => say(format!("claude: not connected ({s:?})")) },
+                "claude" => match l.state() { LinkState::Online { home, .. } => say(format!("claude → {:?}", super::rt().block_on(async { l.call(Op::Start { sid: format!("live-{}", std::process::id()), args: vec!["--version".into()], cwd: home, model: String::new(), opts: None }).await }))), s => say(format!("claude: not connected ({s:?})")) },
                 "sh" => match root(&l) { Some(r) => say(format!("sh → {:?}", crate::core::files::shell_exec(&r, arg))), None => say("sh: not connected".into()) },
                 other => say(format!("unknown step {other}")),
             }
@@ -2277,6 +2281,48 @@ done
     }
 
     #[test]
+    fn the_machine_builds_claudes_start_and_serves_conversations_and_its_load() {
+        let _one = RV64_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let bin = tmp("claude-typed").join("claude");
+        let log = bin.with_file_name("args.log");
+        std::fs::write(&bin, format!("#!/bin/sh\necho \"$@\" >> {}\nwhile read l; do :; done\n", log.to_string_lossy())).unwrap();
+        use std::os::unix::fs::PermissionsExt; std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        super::rt().block_on(async {
+            let p = pair("typed", &bin.to_string_lossy(), Some(true)).await;
+            let proj = p.hdir.join("app"); std::fs::create_dir_all(&proj).unwrap();
+            let root = proj.to_string_lossy().to_string();
+            let a = link(&p, None, Default::default());
+            until(&a, |s| s.online()).await;
+            assert!(a.has("typed_start") && a.has("conversations") && a.has("machine_load"));
+            // typed: what the session wants; the old-style arguments are ignored by a machine that builds its own
+            let spec = super::proto::StartSpec { mode: "plan".into(), model: "opus".into(), effort: "high".into(), add_dirs: vec!["/srv/shared".into()], ..Default::default() };
+            a.start_typed("ty1", vec!["--OLD-STYLE".into()], root.clone(), "opus".into(), Some(spec)).await.unwrap();
+            let mut args = String::new();
+            for _ in 0..100 { args = std::fs::read_to_string(&log).unwrap_or_default(); if !args.is_empty() { break } tokio::time::sleep(Duration::from_millis(50)).await; }
+            assert!(args.contains("--permission-mode plan") && args.contains("--model opus") && args.contains("--effort high") && args.contains("--add-dir /srv/shared") && args.contains("stream-json"), "{args}");
+            assert!(!args.contains("--OLD-STYLE"), "{args}");
+            a.stop("ty1").await;
+            // its conversation, served by the machine from Claude's transcript there
+            let ch = std::path::PathBuf::from(crate::backend::extras::claude_home());
+            let pd = crate::backend::extras::project_dir(&root, &ch.to_string_lossy());
+            std::fs::create_dir_all(&pd).unwrap();
+            std::fs::write(pd.join("abc-123.jsonl"), concat!("{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"fix the login\"}}\n", "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Fixed it in auth.rs\"}]}}\n")).unwrap();
+            super::host::reg_add(&p.host.inner, super::host::RegEntry { sid: "conv1".into(), cwd: root.clone(), project: root.clone(), claude_id: "abc-123".into(), ..Default::default() });
+            let v = a.call(Op::Call { f: "conversation".into(), args: serde_json::json!({ "sid": "conv1" }) }).await.unwrap();
+            let msgs: Vec<crate::core::claude::Msg> = serde_json::from_value(v).unwrap();
+            let all = serde_json::to_string(&msgs).unwrap();
+            assert!(all.contains("fix the login") && all.contains("Fixed it in auth.rs"), "{all}");
+            assert!(a.call(Op::Call { f: "conversation".into(), args: serde_json::json!({ "sid": "nope" }) }).await.is_err());
+            // how the machine is doing
+            let m = a.call(Op::Call { f: "machine".into(), args: serde_json::json!({}) }).await.unwrap();
+            assert!(m["cpus"].as_u64().unwrap() >= 1 && m["disk_total_gb"].as_f64().unwrap() > 0.0 && m["mem_total_gb"].as_f64().unwrap() > 0.0, "{m}");
+            a.close();
+            let _ = (std::fs::remove_dir_all(&p.hdir), std::fs::remove_dir_all(&p.gdir), std::fs::remove_dir_all(&ch));
+        });
+        let _ = std::fs::remove_dir_all(bin.parent().unwrap());
+    }
+
+    #[test]
     fn automations_run_on_the_server_with_no_device() {
         let _one = RV64_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let bin = tmp("claude-auto").join("claude");
@@ -2628,7 +2674,7 @@ done
             // it still runs: the laptop writes into it and Claude answers; starting it again only attaches
             let still = a.send("rvr3", RV_USER.into()).await.is_ok();
             if still { rv_wait(&ea, "\"result\"", 2).await; }
-            let again = a.call(Op::Start { sid: "rvr3".into(), args: vec![], cwd: root.clone(), model: String::new() }).await.unwrap();
+            let again = a.call(Op::Start { sid: "rvr3".into(), args: vec![], cwd: root.clone(), model: String::new(), opts: None }).await.unwrap();
             let list = b.call(Op::Call { f: "sessions".into(), args: serde_json::json!({ "root": root }) }).await.unwrap();
             let listed = list.as_array().is_some_and(|l| l.iter().any(|e| e["sid"] == "rvr3"));
             assert!(!still || listed, "Claude still runs there (start answered {again}) but no device finds it in the list: {list}");

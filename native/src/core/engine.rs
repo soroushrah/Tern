@@ -34,6 +34,14 @@ pub fn live_args(o: &StartOpts) -> Vec<String> {
     a
 }
 
+/// Claude's arguments for what a session wants (a device's typed start, built on the machine that runs it): its own
+/// program serves Tern's tools.
+pub fn spec_args(s: &super::remote::proto::StartSpec, sid: &str, own_exe: &str) -> Vec<String> {
+    let o = StartOpts { mode: s.mode.clone(), model: Some(s.model.clone()).filter(|m| !m.is_empty()), effort: Some(s.effort.clone()).filter(|e| !e.is_empty()), resume: Some(s.resume.clone()).filter(|r| !r.is_empty()), fork: s.fork, add_dirs: s.add_dirs.clone(), chrome: s.chrome, suggest: s.suggest, sid: sid.into(), ..Default::default() };
+    let mut a = live_args(&o);
+    if s.db_tools { a.extend(super::db::mcp::session_args(own_exe, false, sid)); }
+    a
+}
 /// Tern's own program, which serves Claude's database tools (`--db-mcp`): this one, or on the other Mac the installed app.
 pub fn tern_exe(cwd: &str) -> String {
     if super::remote::is_remote(cwd) { return "/Applications/Tern.app/Contents/MacOS/Tern".into() }
@@ -62,7 +70,9 @@ impl Engines {
             let mut args = live_args(&o2);
             if db { args.extend(super::db::mcp::session_args(&tern_exe(&full), false, &o2.sid)); }
             let _ = &cwd;
-            return super::remote::session_start(id, &full, args, o2.model.clone().unwrap_or_default(), tx)
+            // what it wants, typed: a machine of 0.7.0 builds the arguments itself (the line above is for older ones)
+            let spec = super::remote::proto::StartSpec { mode: o2.mode.clone(), model: o2.model.clone().unwrap_or_default(), effort: o2.effort.clone().unwrap_or_default(), resume: o2.resume.clone().unwrap_or_default(), fork: o2.fork, add_dirs: o2.add_dirs.clone(), db_tools: db, chrome: o2.chrome, suggest: o2.suggest };
+            return super::remote::session_start_typed(id, &full, args, o2.model.clone().unwrap_or_default(), Some(spec), tx)
         }
         if o.engine_cli { return self.start_cli(id, o, tx) }
         let path = format!("{}:/opt/homebrew/bin:/usr/local/bin", std::env::var("PATH").unwrap_or_default());

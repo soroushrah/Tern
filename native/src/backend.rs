@@ -1,6 +1,11 @@
 //! What the reused backend files (src-tauri/src/clieng.rs, tap.rs) expect at the crate root.
 pub mod extras {
     pub fn home() -> String { std::env::var("HOME").unwrap_or_default() }
+    /// The home whose ~/.claude holds Claude Code's sessions and commands (tests: their own folder, never the user's).
+    pub fn claude_home() -> String {
+        if cfg!(test) { return std::env::var("TERN_TEST_CLAUDE_HOME").unwrap_or_else(|_| std::env::temp_dir().join(format!("tern-test-claude-home-{}", std::process::id())).to_string_lossy().to_string()) }
+        home()
+    }
     pub fn full_path() -> String { format!("{}/.cargo/bin:/opt/homebrew/bin:/opt/homebrew/opt/rustup/bin:/usr/local/bin:{}", home(), std::env::var("PATH").unwrap_or_default()) }
     pub fn project_dir(root: &str, home: &str) -> std::path::PathBuf {
         let enc = |p: &str| -> String { p.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect() };

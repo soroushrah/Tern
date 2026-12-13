@@ -18,6 +18,8 @@ pub struct RemoteState {
     pub states: HashMap<String, LinkState>,
     /// Settings: the n0 switch as the network side started with it (a change applies at the next start)
     pub servers_at_start: Option<bool>,
+    /// each connected machine's load, memory and disk (0.7.0), read when the globe's menu opens
+    pub loads: HashMap<String, serde_json::Value>,
     /// a Mac asking to come in: (question, its name, its ID)
     pub ask: Option<(u64, String, String)>,
     /// remote files being fetched to open
@@ -261,6 +263,25 @@ impl Workspace {
         if let Some(d) = self.remote.dlg.as_ref() { let inp = d.id.clone(); let id = id.to_string(); inp.update(cx, |s, cx| s.set_value(id, window, cx)); }
         self.remote_connect(cx);
     }
+    /// How each connected machine is doing (load, memory, disk), read for the globe's menu.
+    pub fn remote_read_loads(&mut self, cx: &mut Context<Self>) {
+        let ids: Vec<String> = self.remote.states.iter().filter(|(_, s)| s.online()).map(|(i, _)| i.clone()).filter(|i| remote::link(i).ok().is_some_and(|l| l.has("machine_load"))).collect();
+        for id in ids {
+            cx.spawn(async move |w, cx| {
+                let i2 = id.clone();
+                let r = cx.background_executor().spawn(async move { remote::call(&remote::join(&i2, "/"), "machine", serde_json::json!({})) }).await;
+                if let Ok(v) = r { let _ = w.update(cx, |w, cx| { w.remote.loads.insert(id, v); cx.notify(); }); }
+            }).detach();
+        }
+    }
+    /// A machine's load and disk in a few words, and whether its disk is almost full.
+    pub fn load_words(v: &serde_json::Value) -> (String, bool) {
+        let free = v["disk_free_gb"].as_f64().unwrap_or(0.0); let total = v["disk_total_gb"].as_f64().unwrap_or(0.0);
+        let low = total > 0.0 && (free < 5.0 || free * 20.0 < total);
+        let load = v["load"].as_f64().unwrap_or(-1.0); let cpus = v["cpus"].as_u64().unwrap_or(1).max(1) as f64;
+        let busy = if load < 0.0 { String::new() } else if load / cpus > 0.9 { "busy".into() } else { format!("load {load:.1}") };
+        (format!("{busy}{}{free:.0} GB free{}", if busy.is_empty() { "" } else { " · " }, if low { " (almost full)" } else { "" }), low)
+    }
     /// The globe's menu: the Macs you connected to (one click to connect again), Disconnect, Connect to a new Mac….
     pub fn remote_menu(&self, t: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
         if !self.remote.menu { return None }
@@ -273,9 +294,12 @@ impl Workspace {
         for (i, m) in macs.iter().enumerate() {
             let st = self.remote.states.get(&m.id).cloned();
             let online = st.as_ref().is_some_and(|s| s.online());
+            // how it is doing (a disk almost full in amber)
+            let lw = self.remote.loads.get(&m.id).filter(|_| online).map(Self::load_words);
             let (id1, id2, id3) = (m.id.clone(), m.id.clone(), m.id.clone());
             col = col.child(item(format!("rmac-{i}")).child(div().size(px(8.)).flex_none().rounded(px(4.)).bg(if online { t.green } else { t.fa }))
-                .child(div().flex_1().min_w_0().flex().flex_col().child(div().overflow_hidden().whitespace_nowrap().text_ellipsis().text_color(t.tx).child(m.name.clone())).child(div().text_size(px(11.5)).text_color(t.fa).child(format!("{} · {}", if m.codespace.is_empty() { remote::short(&m.id) } else { format!("codespace, stops after {} min idle", if m.idle_min == 0 { 30 } else { m.idle_min }) }, match &st { Some(LinkState::Online { via, rtt, .. }) => match via_words(via, *rtt) { w if w.is_empty() => "connected".to_string(), w => format!("connected · {w}") }, _ if !m.codespace.is_empty() => "tap to start and connect".to_string(), _ => "click to connect".to_string() }))))
+                .child(div().flex_1().min_w_0().flex().flex_col().child(div().overflow_hidden().whitespace_nowrap().text_ellipsis().text_color(t.tx).child(m.name.clone())).child(div().text_size(px(11.5)).text_color(t.fa).child(format!("{} · {}", if m.codespace.is_empty() { remote::short(&m.id) } else { format!("codespace, stops after {} min idle", if m.idle_min == 0 { 30 } else { m.idle_min }) }, match &st { Some(LinkState::Online { via, rtt, .. }) => match via_words(via, *rtt) { w if w.is_empty() => "connected".to_string(), w => format!("connected · {w}") }, _ if !m.codespace.is_empty() => "tap to start and connect".to_string(), _ => "click to connect".to_string() })))
+                    .when_some(lw, |d, (w, low)| d.child(div().relative().child(probe(format!("rmac-load-{i}"))).text_size(px(11.5)).text_color(if low { t.amber } else { t.fa }).child(w))))
                 .when(online, |d| d.child(div().id(SharedString::from(format!("rmac-off-{i}"))).relative().child(probe(format!("rmac-off-{i}"))).cursor_pointer().px(px(8.)).h(px(24.)).flex().items_center().rounded(px(6.)).bg(t.chip).text_size(px(12.)).text_color(t.tx).hover(|s| s.bg(t.hover)).child("Disconnect")
                     .on_click(cx.listener(move |w, _, _, cx| { cx.stop_propagation(); remote::disconnect(&id2); w.remote.menu = false; w.flash("Disconnected: Claude and terminals keep running there until you connect again", cx); cx.notify(); }))))
                 .when(!online, |d| d.child(div().id(SharedString::from(format!("rmac-x-{i}"))).relative().child(probe(format!("rmac-x-{i}"))).cursor_pointer().px(px(6.)).text_color(t.fa).hover(|s| s.text_color(t.tx)).child("✕")
@@ -754,6 +778,12 @@ impl Workspace {
                     let behind = k.is_none_or(|k| !k.live && e.rev > k.rev);
                     if !behind || e.claude_id.is_empty() { continue }
                     let cwd = remote::join(&mid, &e.cwd);
+                    // the machine serves it as it has it (0.7.0); an older one sends Claude's transcript to rebuild here
+                    if remote::link(&mid).ok().is_some_and(|l| l.has("conversations")) {
+                        let Ok(m) = remote::call(&r2, "conversation", serde_json::json!({ "sid": e.sid })).and_then(|v| serde_json::from_value::<Vec<crate::core::claude::Msg>>(v).map_err(|x| x.to_string())) else { continue };
+                        if m.is_empty() && k.is_some() { continue }
+                        msgs.insert(e.sid.clone(), m); continue
+                    }
                     let lines = crate::core::files::transcript(&cwd, &e.claude_id);
                     if lines.is_empty() && k.is_some() { continue }
                     msgs.insert(e.sid.clone(), crate::core::claude::msgs_from_transcript(&lines, &cwd));
