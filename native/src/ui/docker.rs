@@ -284,6 +284,10 @@ impl Workspace {
         let seg = |v: &'static str, l: &str| { let on = detail == v; div().id(SharedString::from(format!("dkd-{v}"))).relative().child(probe(format!("dkd-{v}"))).cursor_pointer().h(px(24.)).px(px(10.)).flex().items_center().rounded(px(6.)).text_size(px(12.5)).when(on, |d| d.bg(t.island).text_color(t.tx).shadow_sm()).when(!on, |d| d.text_color(t.mu)).child(l.to_string())
             .on_click(cx.listener(move |w, _, _, cx| { w.docker.detail = v; w.dk_refresh(true); if v == "inspect" { let (p, n) = (w.dk_place(), w.docker.sel.clone().unwrap_or_default()); w.dk_req(format!("inspect\u{1}{p}\u{1}{n}"), &p, DockerOp::Inspect { container: n.clone() }); } cx.notify(); })) };
         let tabs = div().flex_none().flex().items_center().gap(px(8.)).px(px(14.)).py(px(6.)).border_b_1().border_color(t.bd).child(div().flex().p(px(2.)).rounded(px(8.)).bg(t.island2).child(seg("overview", "Overview")).child(seg("logs", "Logs")).child(seg("inspect", "Inspect")));
+        // Copy the logs or the details (no drag-selecting needed: touch)
+        let copy_text: Option<String> = match detail { "logs" => self.docker.logs.get(&key).and_then(|r| r.as_ref().ok()).cloned(), "inspect" => self.docker.inspect.get(&key).and_then(|r| r.as_ref().ok()).map(|v| serde_json::to_string_pretty(v).unwrap_or_default()), _ => None };
+        let tabs = match copy_text { Some(txt) => tabs.child(div().flex_1()).child(div().id("dk-copy").relative().child(probe("dk-copy")).cursor_pointer().px(px(8.)).h(px(24.)).flex().items_center().rounded(px(6.)).bg(t.chip).text_size(px(12.)).child("Copy")
+            .on_click(cx.listener(move |w, _, _, cx| { cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(txt.clone())); w.flash("Copied", cx); }))), None => tabs };
         let content: AnyElement = match detail {
             "logs" => match self.docker.logs.get(&key) {
                 Some(Ok(l)) => div().id("dk-logtext").flex_1().min_h_0().overflow_scroll().p(px(12.)).font_family(MONO).text_size(px(12.)).child(gpui_base::SelectableText::new("dk-logsel", if l.trim().is_empty() { "(no output)".to_string() } else { l.clone() })).into_any_element(),

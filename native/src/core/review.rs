@@ -36,6 +36,9 @@ pub fn revert_lines(root: &str, file: &str, a: usize, b: usize, modified: bool) 
             else if let Some(h) = hunks.last_mut() { h.4.push_str(l); } else { head.push_str(l); }
         }
         let pick: Vec<&(usize, usize, usize, usize, String)> = hunks.iter().filter(|h| { let (s, n) = if modified { (h.2, h.3) } else { (h.0, h.1) }; let (s, e) = (s.max(1), s + n.max(1) - 1); s <= b && a <= e }).collect();
+        // a file that is new here (also the new name of a renamed one: git sees it alone as new): reverting would delete
+        // it; Reject file is the way for those
+        if head.contains("new file mode") || head.contains("--- /dev/null") { return Err("This file is new or renamed: use Reject file to take it back".into()) }
         if pick.is_empty() || head.is_empty() { return Err("No change in the selected lines".into()) }
         let p = format!("{head}{}", pick.iter().map(|h| h.4.clone()).collect::<String>());
         let tmp = std::env::temp_dir().join(format!("tern-revert-{}-{}.patch", std::process::id(), crate::core::store::uid()));

@@ -564,6 +564,8 @@ impl Workspace {
             .child(tabs_bar).child(bar).children(findbar)
             .when(self.web.show_errs && errs > 0, |d| { let lines: Vec<String> = self.web.console.get(&id).map(|l| l.iter().filter(|x| x.starts_with("error")).rev().take(20).cloned().collect()).unwrap_or_default();
                 d.child(div().id("web-errlist").relative().child(probe("web-errlist")).flex_none().max_h(px(180.)).overflow_y_scroll().px(px(10.)).py(px(6.)).border_b_1().border_color(t.bd).bg(t.red.opacity(0.06)).flex().flex_col().gap(px(3.)).font_family(crate::theme::MONO).text_size(px(12.)).text_color(t.red)
+                    .child({ let all = lines.join("\n"); div().flex().justify_end().child(div().id("web-errcopy").relative().child(probe("web-errcopy")).cursor_pointer().px(px(8.)).h(px(22.)).flex().items_center().rounded(px(6.)).bg(t.chip).text_color(t.mu).child("Copy")
+                        .on_click(cx.listener(move |w, _, _, cx| { cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(all.clone())); w.flash("Copied", cx); }))) })
                     .children(lines.into_iter().map(|l| div().child(l)))) })
             .child(page).into_any_element()
     }

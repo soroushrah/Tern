@@ -478,10 +478,12 @@ async fn handle(inner: &Arc<Inner>, guest: &str, no: u64, tx: &mpsc::UnboundedSe
             if sid.contains('~') { return Ok(json!({ "started": true, "epoch": epoch })) }
             // what the typed start says it belongs to (G2: no later note needed)
             let (tp, tt, tr) = opts.as_ref().map(|o| (o.project.clone(), o.title.clone(), o.role.clone())).unwrap_or_default();
-            let tp = if tp.starts_with('/') && !tp.split('/').any(|c| c == "..") { tp } else { String::new() };
-            let tt: String = tt.chars().filter(|c| !c.is_control()).take(80).collect();
+            let tp = if tp.starts_with('/') && !tp.split('/').any(|c| c == "..") { tp.trim_end_matches('/').to_string() } else { String::new() };
+            let tt: String = tt.chars().filter(|c| !c.is_control()).take(200).collect();
+            let tr: String = tr.chars().filter(|c| !c.is_control()).take(200).collect();
             reg_edit(inner, |v| match v.iter_mut().find(|e| e.sid == sid) {
-                Some(e) => { if !tp.is_empty() { e.project = tp.clone(); } if !tt.is_empty() { e.title = tt.clone(); } if !tr.is_empty() { e.role = tr.clone(); } e.cwd = cwd.clone(); e.last = now; e.by_id = guest.to_string(); e.account = account.clone(); if !model.is_empty() { e.model = model.clone(); } if !effort.is_empty() { e.effort = effort.clone(); } if !mode.is_empty() { e.mode = mode.clone(); } if !resume.is_empty() { e.claude_id = resume.clone(); } }
+                // (what the machine already has stays: a start only fills in what it lacks, as sess_note does)
+                Some(e) => { if !tp.is_empty() && e.project.is_empty() { e.project = tp.clone(); } if !tt.is_empty() && e.title.is_empty() { e.title = tt.clone(); } if !tr.is_empty() && e.role.is_empty() { e.role = tr.clone(); } e.cwd = cwd.clone(); e.last = now; e.by_id = guest.to_string(); e.account = account.clone(); if !model.is_empty() { e.model = model.clone(); } if !effort.is_empty() { e.effort = effort.clone(); } if !mode.is_empty() { e.mode = mode.clone(); } if !resume.is_empty() { e.claude_id = resume.clone(); } }
                 None => v.push(RegEntry { sid: sid.clone(), cwd: cwd.clone(), model: model.clone(), effort, mode, claude_id: resume, last: now, by, by_id: guest.to_string(), account: account.clone(), project: tp.clone(), title: tt.clone(), role: tr.clone(), ..Default::default() }),
             });
             json!({ "started": true, "epoch": epoch })

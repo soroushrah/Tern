@@ -26,8 +26,10 @@ Highlighted: PHP, HTML (also Blade, XML and Vue files), Java, Kotlin, JavaScript
 
 ## Edit commands and documentation by a tap (0.7.2)
 
-- Find Action (⌘⇧A) lists Undo, Redo, Cut, Copy, Paste and Select All (the Edit menu's commands) for the open file,
-  and shows every action (no longer only the first 30).
+- Find Action (⌘⇧A) lists Undo, Redo, Cut, Copy, Paste and Select All (the Edit menu's commands): they act where
+  the cursor was when Find Action opened (the file, the message box, any text box; "Nothing to act on" otherwise).
+  It also lists Close Other Tabs, and shows every action (no longer only the first 30). Find, Replace and Go to Line
+  started from it open as with their keys.
 - Quick Documentation (⌃J, or Find Action): what the language server says about the symbol at the cursor (what a
   mouse hover shows), in a popup a tap closes.
 

@@ -22,6 +22,8 @@ pub struct FilesState {
     /// selected paths (in click order), and where a ⇧-click range starts
     pub sel: Vec<String>,
     pub anchor: Option<String>,
+    /// "Select" is on: each tap adds a file to the selection or takes it out (as ⌘-click), for touch
+    pub multi: bool,
     /// Tern's own copy / cut, and the Mac clipboard's count when it was put there (Finder's copy is newer when it differs)
     pub clip: Option<(Vec<String>, bool, isize)>,
     /// a name being typed: a new file / folder in a folder, or a new name
@@ -96,6 +98,7 @@ impl Workspace {
     // ---------------------------------------------------------------- selecting
     /// A click on a row: plain (select it, open a file / open or close a folder), ⌘ (add / remove), ⇧ (a range).
     pub fn files_click(&mut self, path: &str, is_dir: bool, cmd: bool, shift: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let cmd = cmd || self.files.multi;
         let f = self.tree_focus.clone(); window.focus(&f, cx);
         self.files.menu = None; self.files.edit = None;
         if cmd { if let Some(i) = self.files.sel.iter().position(|x| x == path) { self.files.sel.remove(i); } else { self.files.sel.push(path.to_string()); } self.files.anchor = Some(path.to_string()); cx.notify(); return }
@@ -303,10 +306,11 @@ impl Workspace {
         }
     }
     /// A message with an Undo button, shown a little longer (time to reach it).
-    pub fn flash_undo(&mut self, text: &str, cx: &mut Context<Self>) {
-        self.toast = Some(text.to_string().into()); self.toast_undo = true; cx.notify();
+    pub fn flash_undo(&mut self, text: &str, cx: &mut Context<Self>) { self.flash_with_undo(text, crate::ui::shell::Undo::Trash, cx) }
+    pub fn flash_with_undo(&mut self, text: &str, undo: crate::ui::shell::Undo, cx: &mut Context<Self>) {
+        self.toast = Some(text.to_string().into()); self.toast_undo = Some(undo); cx.notify();
         let shown = self.toast.clone();
-        cx.spawn(async move |w, cx| { cx.background_executor().timer(std::time::Duration::from_millis(6000)).await; let _ = w.update(cx, |w, cx| { if w.toast == shown { w.toast = None; w.toast_undo = false; cx.notify(); } }); }).detach();
+        cx.spawn(async move |w, cx| { cx.background_executor().timer(std::time::Duration::from_millis(6000)).await; let _ = w.update(cx, |w, cx| { if w.toast == shown { w.toast = None; w.toast_undo = None; cx.notify(); } }); }).detach();
     }
     pub fn files_undo(&mut self, cx: &mut Context<Self>) {
         let Some(items) = self.files.undo.pop() else { self.flash("Nothing to put back", cx); return };
@@ -371,7 +375,11 @@ impl Workspace {
                 .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .child(act!("fm-newfile", "New File…", "", move |w, _, window, cx| w.files_start_new(&d1, false, window, cx)))
                 .child(act!("fm-newdir", "New Folder…", "", move |w, _, window, cx| w.files_start_new(&d2, true, window, cx)))
-                .child(it("fm-ainew", "New file with Claude…", "").child(icon("spark", 12., t.clay)).on_click(cx.listener(move |w, _, window, cx| w.files_ai_new(&d3, window, cx))));
+                .child(it("fm-ainew", "New file with Claude…", "").child(icon("spark", 12., t.clay)).on_click(cx.listener(move |w, _, window, cx| w.files_ai_new(&d3, window, cx))))
+                // files from anywhere into this folder (as a drop from Finder or a paste does): the standard file picker
+                .child({ let d7 = dir.clone(); act!("fm-addfiles", "Add Files…", "", move |w, _, _, cx| { w.files.menu = None; let d8 = d7.clone();
+                    let rx = cx.prompt_for_paths(gpui_kit::PathPromptOptions { files: true, directories: true, multiple: true, prompt: Some("Add".into()) });
+                    cx.spawn(async move |w, cx| { if let Ok(Ok(Some(paths))) = rx.await { let v: Vec<String> = paths.iter().map(|p| p.to_string_lossy().to_string()).collect(); let _ = w.update(cx, |w, cx| w.files_drop(v, &d8, cx)); } }).detach(); }) });
             if !on_root {
                 col = col.child(sep())
                     .when(one, |c| c.child(act!("fm-rename", "Rename…", "↩", move |w, _, window, cx| w.files_start_rename(&f1, window, cx))))

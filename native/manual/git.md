@@ -23,7 +23,9 @@ Tern shows the project's git state everywhere (branch, changed-file count, color
 
 ## Review actions (working tree vs HEAD)
 
-- "↶" in the gutter at each change (0.7.2): a tap reverts that change alone (no selection needed; also on a tablet).
+- "↶" in the gutter at each change (0.7.2; in the Review of your working tree against HEAD): a tap reverts that change
+  alone (no selection needed; also on a tablet); the status bar's "Undo" puts it back. New, deleted and renamed files
+  have none (Reject file is their way: a revert there would delete the file).
 - "Revert selection": select changed lines by dragging over the line numbers ("Select the changed lines to revert (drag over line numbers)"), then click: the hunks touching those lines go back to HEAD. Toast "Reverted N changes", or "No change in the selected lines".
 - "Edit file" / "Done editing": opens the focused file in an editor at the right (45 % of the width) to fix it while looking at the diff; the diff updates as it saves.
 - "Reject file": puts the focused file back to HEAD; an untracked (new) file is deleted. Toast "Reverted <name>". There is no undo for this except git itself.

@@ -20,6 +20,7 @@ pub const DEFAULTS: &[(&str, &str, &[&str])] = &[
     ("Tern.ToggleClaude", "Toggle Claude Panel", &["meta+`", "meta+2"]), ("Tern.Agents", "Show Agents", &["meta+3"]), ("Tern.Inbox", "Agents Inbox", &["meta+alt+i"]), ("Synchronize", "Reload All from Disk", &["meta+alt+y"]), ("Tern.NewSession", "New Claude Session", &["meta+alt+n"]), ("Tern.SwitchProject", "Switch Project", &["meta+alt+p"]),
     ("Tern.ReviewChanges", "Review Changes", &["meta+alt+d"]), ("Tern.OpenFolder", "Open Folder…", &[]), ("ShowSettings", "Settings", &["meta+,"]), ("Tern.ToggleTheme", "Toggle Light/Dark Theme", &[]),
     // the Edit menu's commands, also in Find Action (a tap: no menu bar or keys needed); their keys are the menu's
+    ("CloseAllEditorsButActive", "Close Other Tabs", &[]),
     ("EditUndo", "Undo", &[]), ("EditRedo", "Redo", &[]), ("EditCut", "Cut", &[]), ("EditCopy", "Copy", &[]), ("EditPaste", "Paste", &[]), ("EditSelectAll", "Select All", &[]),
 ];
 

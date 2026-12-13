@@ -21,8 +21,10 @@ The terminal panel (bottom of the middle column) holds the project's terminal ta
 
 ## Keys for a screen without a keyboard (0.7.2)
 
-- "⌨" in the terminal's header shows a row of keys under the terminal: Esc, Tab, ^C, ←, ↑, ↓, →, ⏎, ^D, Paste, Copy
-  (the selected text), ⇞ and ⇟ (page back and forward through the scrollback). A tap on ⌨ hides it again.
+- "⌨" in the terminal's header shows a row of keys under the terminal: Esc, Tab, ⇧Tab, ^C, ←, ↑, ↓, →, ⏎, Home, End,
+  ^R, ^Z, ^L, ^D, Paste, Copy (the selected text), ⇞ and ⇟. The arrows follow the program (vim, less); ⇞ and ⇟ page
+  through the shell's scrollback, and send Page Up / Page Down to a full-screen program. A tap on ⌨ hides the row.
+  Claude Code's own screen (the CLI engine) has the same "⌨".
 
 ## Shells
 

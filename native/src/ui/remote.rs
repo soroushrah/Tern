@@ -545,7 +545,8 @@ impl Workspace {
                 // Paste (⌘V as well): the ID or pairing string is what a tablet user pastes first
                 .child(div().flex().gap(px(6.)).child(div().flex_1().child(Input::new(&idi))).child({ let i2 = idi.clone(); btn("rc-paste", "").flex_none().h(px(32.)).px(px(10.)).flex().items_center().rounded(px(8.)).bg(t.chip).text_size(px(13.)).child("Paste")
                     .on_click(cx.listener(move |_, _, window, cx| { if let Some(v) = cx.read_from_clipboard().and_then(|c| c.text()) { i2.update(cx, |s, cx| s.set_value(v.trim().to_string(), window, cx)); } })) }))
-                .child(Input::new(&pwi))
+                .child(div().flex().gap(px(6.)).child(div().flex_1().child(Input::new(&pwi))).child({ let p2 = pwi.clone(); btn("rc-pastepw", "").flex_none().h(px(32.)).px(px(10.)).flex().items_center().rounded(px(8.)).bg(t.chip).text_size(px(13.)).child("Paste")
+                    .on_click(cx.listener(move |_, _, window, cx| { if let Some(v) = cx.read_from_clipboard().and_then(|c| c.text()) { p2.update(cx, |s, cx| s.set_value(v.trim().to_string(), window, cx)); } })) }))
                 .when_some(status, |d, (s, c)| d.child(div().relative().child(probe("rc-status")).text_size(px(13.)).text_color(c).child(s)))
                 .child(self.cs_view(t, cx))
                 // no Tern Server yet: install it from here with your own ssh (keys, ~/.ssh/config), then it connects

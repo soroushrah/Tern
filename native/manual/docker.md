@@ -89,3 +89,4 @@ All are tools of Tern's MCP server (`mcp__tern-db__docker_…`). `place`: "here"
 ## By touch (0.7.2)
 
 - The "Run in it:" box has ✕ (leave it, as Esc).
+- Logs and Inspect have "Copy" (all of it).

@@ -106,4 +106,5 @@ Tools of Tern's MCP server (`mcp__tern-db__web_…`), all on Claude Code's allow
 ## By touch (0.7.2)
 
 - The toolbar has a search button: Find in page (as ⌘F).
-- The red "N errors" chip opens the list of the page's console errors (a tap again closes it).
+- The red "N errors" chip opens the list of the page's console errors (the newest 20; "Copy" copies them; a tap again
+  closes it).

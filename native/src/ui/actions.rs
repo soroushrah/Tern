@@ -11,7 +11,9 @@ use serde_json::json;
 #[action(namespace = tern, no_json)]
 pub struct RunAction { pub id: String }
 
-pub const EDITOR_IDS: [&str; 31] = ["QuickJavaDoc", "EditCopy", "EditCut", "EditPaste", "EditUndo", "EditRedo", "EditSelectAll", "Find", "Replace", "GotoLine", "CommentByLineComment", "EditorDuplicate", "EditorDeleteLine", "EditorSelectWord", "EditorUnSelectWord", "SelectNextOccurrence", "MoveLineUp", "MoveLineDown", "MoveStatementUp", "MoveStatementDown",
+/// The Edit menu's command for an id of Find Action's list.
+fn edit_action(id: &str) -> Option<Box<dyn gpui_kit::Action>> { match id { "EditCopy" => Some(Box::new(gpui_component::input::Copy)), "EditCut" => Some(Box::new(gpui_component::input::Cut)), "EditPaste" => Some(Box::new(gpui_component::input::Paste)), "EditUndo" => Some(Box::new(gpui_component::input::Undo)), "EditRedo" => Some(Box::new(gpui_component::input::Redo)), "EditSelectAll" => Some(Box::new(gpui_component::input::SelectAll)), _ => None } }
+pub const EDITOR_IDS: [&str; 25] = ["QuickJavaDoc", "Find", "Replace", "GotoLine", "CommentByLineComment", "EditorDuplicate", "EditorDeleteLine", "EditorSelectWord", "EditorUnSelectWord", "SelectNextOccurrence", "MoveLineUp", "MoveLineDown", "MoveStatementUp", "MoveStatementDown",
     "GotoDeclaration", "GotoImplementation", "FindUsages", "RenameElement", "ParameterInfo", "CodeCompletion", "GotoNextError", "GotoPreviousError", "EditorJoinLines", "CollapseRegion", "ExpandRegion"];
 
 /// Bind the keymap: editor commands inside the code editor; the rest everywhere (and inside the editor too, so its
@@ -66,6 +68,12 @@ impl Workspace {
                 _ => {}
             }
         }
+        // the Edit menu's commands from Find Action: to whatever had the keyboard before it opened (the file, the message
+        // box, any text box), never to the file by default
+        if let Some(a) = edit_action(id) {
+            match self.focus_before.take() { Some(f) => { window.focus(&f, cx); window.dispatch_action(a, cx); } None => self.flash("Nothing to act on: tap in a file or a text box first", cx) }
+            return
+        }
         if EDITOR_IDS.contains(&id) { if self.center == Center::Editor { if let Some((path, st)) = self.active_editor() { self.editor_cmd(id, &path, &st, window, cx); } } return }
         // the web view: ⌘W closes the page's tab
         if id == "CloseContent" && self.center == Center::Web { if let Some(t) = self.web_shown() { self.web_close(&t, cx); return } }
@@ -78,6 +86,8 @@ impl Workspace {
                 self.open_overlay("text", window, cx); if let Some(o) = self.overlay.as_mut() { o.scope = scope; } if let (Some(s), Some(i)) = (sel, self.overlay.as_ref().and_then(|o| o.input.clone())) { i.update(cx, |st, cx| st.set_value(s, window, cx)); } }
             "SaveAll" => self.save_active(cx),
             "CloseContent" => { if let Some(a) = p.as_ref().and_then(|p| p.active.clone()) { self.close_tab(&a, cx); } }
+            // (⌥-click on a tab's ✕ as well): by a tap from Find Action
+            "CloseAllEditorsButActive" => { if let Some(a) = p.as_ref().and_then(|p| p.active.clone()) { self.close_other_tabs(&a, cx); } }
             "PreviousTab" | "NextTab" => if let Some(p) = p { if p.tabs.len() > 1 { let i = p.tabs.iter().position(|t| Some(&t.path) == p.active.as_ref()).unwrap_or(0) as isize; let n = p.tabs.len() as isize; let j = ((i + if id == "NextTab" { 1 } else { -1 }) % n + n) % n; let f = p.tabs[j as usize].path.clone(); self.open_file(&f, window, cx); } },
             "Back" | "Forward" => self.nav_back(if id == "Back" { -1 } else { 1 }, window, cx),
             "ActivateProjectToolWindow" => { self.saved.show_tree = !self.saved.show_tree; self.persist(); }
@@ -137,9 +147,7 @@ impl Workspace {
     }
 
     fn editor_cmd(&mut self, id: &str, path: &str, st: &Entity<EditorState>, window: &mut Window, cx: &mut Context<Self>) {
-        // the Edit menu's commands, also from Find Action (a tap: no menu bar or keys needed): sent to the file's editor
-        let edit: Option<Box<dyn gpui_kit::Action>> = match id { "EditCopy" => Some(Box::new(gpui_component::input::Copy)), "EditCut" => Some(Box::new(gpui_component::input::Cut)), "EditPaste" => Some(Box::new(gpui_component::input::Paste)), "EditUndo" => Some(Box::new(gpui_component::input::Undo)), "EditRedo" => Some(Box::new(gpui_component::input::Redo)), "EditSelectAll" => Some(Box::new(gpui_component::input::SelectAll)), _ => None };
-        if let Some(a) = edit { let f = gpui_kit::Focusable::focus_handle(st.read(cx), cx); window.focus(&f, cx); window.dispatch_action(a, cx); let _ = path; return }
+
         let text = st.read(cx).value().to_string(); let sel = st.read(cx).selected_range();
         let line_start = |o: usize| text[..o.min(text.len())].rfind('\n').map(|i| i + 1).unwrap_or(0);
         let line_end = |o: usize| text[o.min(text.len())..].find('\n').map(|i| o + i).unwrap_or(text.len());
@@ -147,6 +155,8 @@ impl Workspace {
         let replace = |st: &Entity<EditorState>, range: std::ops::Range<usize>, new: String, after: std::ops::Range<usize>, window: &mut Window, cx: &mut Context<Workspace>| {
             st.update(cx, |s, cx| { s.set_selected_range(range, cx); s.replace(new, window, cx); s.set_selected_range(after, cx); });
         };
+        // commands the editor itself handles go to it (from Find Action the focus was still in Find Action's box)
+        if matches!(id, "Find" | "Replace" | "CodeCompletion" | "GotoDeclaration") { st.update(cx, |s, cx| s.focus(window, cx)); }
         match id {
             "Find" => window.dispatch_action(Box::new(gpui_component::input::Search), cx),
             "Replace" => window.dispatch_action(Box::new(gpui_component::input::Replace), cx),
@@ -202,6 +212,8 @@ impl Workspace {
             "GotoImplementation" | "FindUsages" | "RenameElement" | "ParameterInfo" | "QuickJavaDoc" => self.lsp_cmd(id, path, st, window, cx),
             _ => {}
         }
+        // a box that opened (Go to Line, Rename) keeps the keyboard
+        if self.overlay.is_some() { return }
         st.update(cx, |s, cx| s.focus(window, cx));
     }
     fn lsp_ready(&self, path: &str) -> bool {

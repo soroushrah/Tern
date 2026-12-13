@@ -44,6 +44,9 @@ Default keys; the user can change every one in Settings → Shortcuts (the topic
 - Fork: the turn footer's "Fork" or the tab menu's "Fork conversation" ("Nothing to fork yet" without a conversation). The new session "↳ <title>" gets a copy of the conversation (`--fork-session`), the same mode, model, effort, folder, worktree and engine, and Tern switches to it. Both continue separately.
 - Rewind: "Rewind" under your message (it shows when you tap the message, or point at it with the mouse), or `/rewind`. The "Rewind" screen lists your messages newest first, each with "Conversation" (go back to just before it) and "Conversation + files" (also restore files from the checkpoints). The message text goes back into the box; the old transcript is kept, a new conversation id continues. With the CLI engine `/rewind` opens the CLI's own rewind.
 - Copy: "Copy" under your message (shown the same way) copies its text.
+- New line: "↵" in the bar under the message box adds a line (as ⇧Enter; Enter sends).
+- An open tool row has "Copy command" and "Copy output".
+- Edit puts your message in the box; if you were writing something, the status bar's "Undo" puts it back.
 - Attach: "📎" in the bar under the message box opens the file picker (pictures and files from anywhere; as a drop or
   a paste does).
 - The grey suggested prompt: a tap on its "→" takes it (as → or Tab).
