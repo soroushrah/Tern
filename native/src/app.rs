@@ -7,7 +7,7 @@ gpui_kit::actions!(app, [Quit, Hide, HideOthers, ShowAll]);
 
 /// The menu bar's Tern menu, like every Mac app: About, Check for Updates…, Settings…, Hide, Quit.
 pub fn app_menu(cx: &mut App) {
-    use gpui_kit::{KeyBinding, Menu, MenuItem, SystemMenuType};
+    use gpui_kit::KeyBinding;
     // Quit: with database changes not committed, asked first
     cx.on_action(|_: &Quit, cx| { if cx.try_global::<ui::shell::WsHandle>().and_then(|h| h.0.upgrade()).is_none() || cx.windows().is_empty() { cx.quit(); return } ui::shell::with_ws(cx, |w, _, cx| w.quit_or_ask(cx)) });
     cx.on_action(|_: &Hide, cx| cx.hide());
@@ -37,11 +37,20 @@ pub fn app_menu(cx: &mut App) {
       cx.on_action(|_: &gpui_component::input::Undo, cx| ui::shell::with_ws(cx, |w, _, _| w.web_page_edit(false)));
       cx.on_action(|_: &gpui_component::input::Redo, cx| ui::shell::with_ws(cx, |w, _, _| w.web_page_edit(true))); };
     cx.bind_keys([KeyBinding::new("cmd-q", Quit, None), KeyBinding::new("cmd-h", Hide, None), KeyBinding::new("alt-cmd-h", HideOthers, None)]);
-    cx.set_menus(vec![Menu { name: "Tern".into(), disabled: false, items: vec![
+    cx.set_menus(menus());
+}
+
+/// The menu bar: Tern, File (Safari's), Edit (with Find), Go and Code (every command findable by mouse, with the keys
+/// of the preset in use: set again when the keys change), View, History, Bookmarks.
+pub fn menus() -> Vec<gpui_kit::Menu> {
+    use gpui_kit::{Menu, MenuItem, SystemMenuType};
+    let run = |name: &str, id: &str| MenuItem::action(name.to_string(), ui::actions::RunAction { id: id.into() });
+    vec![Menu { name: "Tern".into(), disabled: false, items: vec![
         MenuItem::action("About Tern", ui::update::AboutTern),
         MenuItem::action("Check for Updates…", ui::update::CheckUpdates),
         MenuItem::separator(),
         MenuItem::action("Settings…", ui::actions::RunAction { id: "ShowSettings".into() }),
+        run("Keyboard Shortcuts…", "Tern.Keymap"),
         MenuItem::action("Install 'tern' Command…", ui::update::InstallCli),
         MenuItem::action("New Window", ui::update::NewWindow),
         MenuItem::action("Keep Mac Awake (on / off)", ui::update::ToggleAwake),
@@ -59,12 +68,14 @@ pub fn app_menu(cx: &mut App) {
         MenuItem::action("New Tab", ui::webpanel::NewTab),
         MenuItem::action("Open Location…", ui::webpanel::OpenLocation),
         MenuItem::separator(),
+        run("Open Folder…", "Tern.OpenFolder"),
+        run("Save", "SaveAll"),
         MenuItem::action("Close Tab", ui::actions::RunAction { id: "CloseContent".into() }),
         MenuItem::separator(),
         MenuItem::action("Reload All from Disk", ui::actions::RunAction { id: "Synchronize".into() }),
     ] },
     // the standard Edit menu: its keys work in every text box and in web pages (Select All, Copy, Paste… go to whatever has
-    // the keyboard, as in any Mac app)
+    // the keyboard, as in any Mac app); Find as in every Mac app, with Find / Replace in Files
     Menu { name: "Edit".into(), disabled: false, items: vec![
         MenuItem::os_action("Undo", gpui_component::input::Undo, gpui_kit::OsAction::Undo),
         MenuItem::os_action("Redo", gpui_component::input::Redo, gpui_kit::OsAction::Redo),
@@ -74,11 +85,71 @@ pub fn app_menu(cx: &mut App) {
         MenuItem::os_action("Paste", gpui_component::input::Paste, gpui_kit::OsAction::Paste),
         MenuItem::os_action("Select All", gpui_component::input::SelectAll, gpui_kit::OsAction::SelectAll),
         MenuItem::separator(),
-        MenuItem::action("Find…", ui::actions::RunAction { id: "Find".into() }),
+        MenuItem::submenu(Menu { name: "Find".into(), disabled: false, items: vec![
+            MenuItem::action("Find…", ui::actions::RunAction { id: "Find".into() }),
+            run("Replace…", "Replace"),
+            MenuItem::separator(),
+            run("Find in Files…", "FindInPath"),
+            run("Replace in Files…", "ReplaceInPath"),
+            MenuItem::separator(),
+            run("Select Next Occurrence", "SelectNextOccurrence"),
+        ] }),
+    ] },
+    // Go (as in VS Code; IntelliJ's Navigate): every way to move around the project
+    Menu { name: "Go".into(), disabled: false, items: vec![
+        run("Find Action…", "GotoAction"),
+        run("Search Everywhere…", "SearchEverywhere"),
+        MenuItem::separator(),
+        run("Go to File…", "GotoFile"),
+        run("Go to Class…", "GotoClass"),
+        run("Go to Symbol…", "GotoSymbol"),
+        run("File Structure…", "FileStructurePopup"),
+        run("Go to Line…", "GotoLine"),
+        run("Recent Files…", "RecentFiles"),
+        MenuItem::separator(),
+        run("Back", "Back"),
+        run("Forward", "Forward"),
+        MenuItem::separator(),
+        run("Go to Definition", "GotoDeclaration"),
+        run("Go to Implementation", "GotoImplementation"),
+        run("Go to Type Declaration", "GotoTypeDeclaration"),
+        run("Find Usages", "FindUsages"),
+        MenuItem::separator(),
+        run("Next Problem", "GotoNextError"),
+        run("Previous Problem", "GotoPreviousError"),
+        MenuItem::separator(),
+        run("Previous Tab", "PreviousTab"),
+        run("Next Tab", "NextTab"),
+        run("Switch Project…", "Tern.SwitchProject"),
+    ] },
+    // Code (IntelliJ's Code and Refactor menus): what changes the code
+    Menu { name: "Code".into(), disabled: false, items: vec![
+        run("Quick Fix…", "ShowIntentionActions"),
+        run("Rename…", "RenameElement"),
+        run("Reformat Code", "ReformatCode"),
+        MenuItem::separator(),
+        run("Comment Line", "CommentByLineComment"),
+        run("Duplicate Line", "EditorDuplicate"),
+        run("Delete Line", "EditorDeleteLine"),
+        run("Move Line Up", "MoveLineUp"),
+        run("Move Line Down", "MoveLineDown"),
+        run("Join Lines", "EditorJoinLines"),
+        MenuItem::separator(),
+        run("Add Cursor Above", "AddCursorAbove"),
+        run("Add Cursor Below", "AddCursorBelow"),
+        run("Extend Selection", "EditorSelectWord"),
+        run("Shrink Selection", "EditorUnSelectWord"),
+        MenuItem::separator(),
+        run("Basic Completion", "CodeCompletion"),
+        run("Parameter Info", "ParameterInfo"),
+        run("Quick Documentation", "QuickJavaDoc"),
+        MenuItem::separator(),
+        run("Fold", "CollapseRegion"),
+        run("Unfold", "ExpandRegion"),
     ] },
     Menu { name: "View".into(), disabled: false, items: vec![MenuItem::action("Reload Page", ui::webpanel::ReloadPage)] },
     Menu { name: "History".into(), disabled: false, items: vec![MenuItem::action("Back", ui::webpanel::Back), MenuItem::action("Forward", ui::webpanel::Forward)] },
-    Menu { name: "Bookmarks".into(), disabled: false, items: vec![MenuItem::action("Add Bookmark…", ui::webpanel::AddBookmark)] }]);
+    Menu { name: "Bookmarks".into(), disabled: false, items: vec![MenuItem::action("Add Bookmark…", ui::webpanel::AddBookmark)] }]
 }
 
 pub fn run() {

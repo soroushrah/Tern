@@ -4,7 +4,6 @@
 //! the text of the lines a list of places shows. A project of another machine asks that machine (host.rs `lsp_*`).
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
 
 // ---------------------------------------------------------------------------------------------------- positions
 /// The byte offset in a line of a column counted in UTF-16 units (what Tern tells servers it uses).
@@ -22,13 +21,23 @@ pub fn offset_of(text: &str, line: u32, col: u32) -> usize {
     let end = text[start..].find('\n').map(|i| start + i).unwrap_or(text.len());
     start + utf16_to_byte(&text[start..end], col)
 }
+/// A language server's edits (byte ranges in the original text, in the server's order) in the order to apply them one
+/// after the other: from the end of the text back, overlapping ones left out. Several at one place keep the server's
+/// order in the result (the LSP rule: inserted text comes out in the order of the array).
+pub fn edit_order<T>(edits: Vec<(usize, usize, T)>) -> Vec<(usize, usize, T)> {
+    let mut r: Vec<(usize, (usize, usize, T))> = edits.into_iter().filter(|(a, b, _)| a <= b).enumerate().collect();
+    // the last one at a place first: each one applied after it goes in front of it
+    r.sort_by(|(i, x), (j, y)| y.0.cmp(&x.0).then(y.1.cmp(&x.1)).then(j.cmp(i)));
+    let mut floor = usize::MAX; let mut keep = vec![];
+    for (_, x) in r { if x.1 <= floor { floor = x.0; keep.push(x); } }
+    keep
+}
 /// A text with a language server's edits applied (positions in the original text; overlapping ones are skipped), and
 /// how many were applied.
 pub fn apply_edits(text: &str, edits: &[lsp_types::TextEdit]) -> (String, usize) {
-    let mut r: Vec<(usize, usize, &str)> = edits.iter().map(|e| (offset_of(text, e.range.start.line, e.range.start.character), offset_of(text, e.range.end.line, e.range.end.character), e.new_text.as_str())).filter(|(a, b, _)| a <= b).collect();
-    r.sort_by(|x, y| y.0.cmp(&x.0).then(y.1.cmp(&x.1)));
-    let mut out = text.to_string(); let mut n = 0; let mut floor = usize::MAX;
-    for (a, b, t) in r { if b > floor { continue } out.replace_range(a..b, t); floor = a; n += 1; }
+    let r = edit_order(edits.iter().map(|e| (offset_of(text, e.range.start.line, e.range.start.character), offset_of(text, e.range.end.line, e.range.end.character), e.new_text.as_str())).collect());
+    let mut out = text.to_string(); let n = r.len();
+    for (a, b, t) in r { out.replace_range(a..b, t); }
     (out, n)
 }
 
@@ -74,14 +83,6 @@ pub fn lines_here(places: &[(String, usize)]) -> Vec<String> {
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Def { pub path: String, pub line: usize, pub kind: String }
 
-/// One project's symbols, compact: shared by every thread (never one copy per thread), read again when older than
-/// a minute, dropped when not used for 5 minutes.
-struct Index { built: std::time::Instant, used: std::time::Instant, paths: Vec<String>, kinds: Vec<String>, syms: Vec<(Box<str>, u32, u32, u8)> }
-type Slot = Arc<Mutex<Option<Index>>>;
-static INDEXES: Mutex<Option<HashMap<String, Slot>>> = Mutex::new(None);
-/// How many times a project's symbols were read (tests).
-#[cfg(test)] static BUILT: Mutex<Vec<String>> = Mutex::new(Vec::new());
-
 /// Every definition of `name` in a project (classes, functions, …: all of them, a name defined twice gives both).
 /// Waits (call it off the window's thread); a project of another machine is asked there.
 pub fn definitions(root: &str, name: &str) -> Vec<Def> {
@@ -91,41 +92,58 @@ pub fn definitions(root: &str, name: &str) -> Vec<Def> {
     }
     definitions_here(root, name)
 }
+/// The definitions from Search Everywhere's symbols of the project (core/findex.rs): read once, kept up to date by the
+/// file watcher, given back when no one used them for a while (never the whole project read again every minute).
 pub fn definitions_here(root: &str, name: &str) -> Vec<Def> {
-    let slot = {
-        let mut g = INDEXES.lock().unwrap(); let m = g.get_or_insert_with(HashMap::new);
-        // projects nobody asked about for 5 minutes give their symbols back
-        m.retain(|r, s| r == root || s.try_lock().map(|x| x.as_ref().is_none_or(|i| i.used.elapsed() < std::time::Duration::from_secs(300))).unwrap_or(true));
-        m.entry(root.to_string()).or_default().clone()
-    };
-    // one reader per project at a time: the others wait for its answer instead of reading the project again
-    let mut g = slot.lock().unwrap_or_else(|e| e.into_inner());
-    if g.as_ref().is_none_or(|i| i.built.elapsed() > std::time::Duration::from_secs(60)) { *g = Some(build(root)); }
-    let i = g.as_mut().unwrap(); i.used = std::time::Instant::now();
-    i.syms.iter().filter(|s| &*s.0 == name).take(200).map(|s| Def { path: i.paths[s.1 as usize].clone(), line: s.2 as usize, kind: i.kinds.get(s.3 as usize).cloned().unwrap_or_default() }).collect()
+    let root = root.trim_end_matches('/');
+    super::findex::definitions(root, name, 200).into_iter().map(|(p, line, kind)| Def { path: format!("{root}/{p}"), line: line as usize, kind: kind.to_string() }).collect()
 }
-/// Forget a project's symbols (it closed).
-pub fn forget(root: &str) { if let Some(m) = INDEXES.lock().unwrap().as_mut() { m.remove(root); } }
-fn build(root: &str) -> Index {
-    #[cfg(test)] BUILT.lock().unwrap().push(root.to_string());
-    let mut ix = Index { built: std::time::Instant::now(), used: std::time::Instant::now(), paths: vec![], kinds: vec![], syms: vec![] };
-    for e in super::files::search::walk(root, false) {
-        if !e.file_type().is_some_and(|t| t.is_file()) || e.metadata().map(|m| m.len() > 512_000).unwrap_or(true) { continue }
-        let p = e.path().to_string_lossy().to_string();
-        let Ok(t) = std::fs::read_to_string(e.path()) else { continue };
-        let found = super::files::search::symbols_in(&p, &t);
-        if found.is_empty() { continue }
-        let pi = ix.paths.len() as u32; ix.paths.push(p);
-        for s in found {
-            let Ok(v) = serde_json::to_value(&s) else { continue };
-            let kind = v["kind"].as_str().unwrap_or("");
-            let ki = match ix.kinds.iter().position(|k| k == kind) { Some(k) => k, None => { ix.kinds.push(kind.to_string()); ix.kinds.len() - 1 } };
-            ix.syms.push((v["name"].as_str().unwrap_or("").into(), pi, v["line"].as_u64().unwrap_or(1) as u32, ki.min(255) as u8));
-        }
-        if ix.syms.len() > 300_000 { break }
+
+/// ⌘B / ⌘-click without a language server's answer, for the name at a place of a file (line 0-based, UTF-16
+/// column; `text` what its editor shows): the exact target first (a PHP class by Composer's rules, an import's file,
+/// core/resolve.rs), else every definition of the name in the project's symbols. Where the project is; waits.
+pub fn definitions_at(root: &str, path: &str, text: &str, line: u32, col: u32, word: &str) -> Vec<Def> {
+    let exact: Vec<Def> = match super::remote::split(root) {
+        Some((id, _)) => super::remote::call_as::<Vec<Def>>(root, "lsp_resolve", json!({"root": root, "path": path, "text": text, "line": line, "col": col}))
+            .unwrap_or_default().into_iter().map(|d| Def { path: super::remote::join(id, &d.path), ..d }).collect(),
+        None => super::resolve::at(root, path, text, line, col),
+    };
+    if !exact.is_empty() { return exact }
+    definitions(root, word)
+}
+
+/// Find Usages without a language server: the name as a whole word, case and all, in the project's files (Find in
+/// Files' search, where the project is), at most `max`. Waits.
+pub fn text_usages(root: &str, word: &str, max: usize) -> Result<Vec<super::textfind::Hit>, String> {
+    if word.trim().is_empty() { return Ok(vec![]) }
+    let o = super::textfind::Opts { q: word.to_string(), case: true, word: true, ..Default::default() };
+    let id = super::textfind::start_any(root, "usages", super::textfind::next_seq(), &o)?;
+    let mut hits: Vec<super::textfind::Hit> = vec![];
+    let t0 = std::time::Instant::now();
+    loop {
+        let p = super::textfind::poll_any(root, id, hits.len())?;
+        hits.extend(serde_json::from_value::<Vec<super::textfind::Hit>>(p["hits"].clone()).unwrap_or_default());
+        if p["done"] == true || hits.len() >= max || t0.elapsed() > std::time::Duration::from_secs(30) { break }
+        std::thread::sleep(std::time::Duration::from_millis(20));
     }
-    ix.syms.shrink_to_fit(); ix.paths.shrink_to_fit();
-    ix
+    super::textfind::cancel_any(root, id);
+    hits.truncate(max);
+    Ok(hits)
+}
+
+/// A workspace edit (a rename, a quick fix, `workspace/applyEdit`) as each file's edits: `changes` and the text
+/// edits of `documentChanges` (creating, renaming and deleting files are left out), file paths decoded.
+pub fn edit_files(edit: &Value) -> Vec<(String, Vec<lsp_types::TextEdit>)> {
+    let mut files: Vec<(String, Vec<lsp_types::TextEdit>)> = vec![];
+    let mut add = |uri: &str, e: Vec<lsp_types::TextEdit>| { let p = super::lsp::path_of(uri); match files.iter_mut().find(|x| x.0 == p) { Some(x) => x.1.extend(e), None => files.push((p, e)) } };
+    if let Some(ch) = edit["changes"].as_object() { for (u, e) in ch { add(u, serde_json::from_value::<Vec<lsp_types::TextEdit>>(e.clone()).unwrap_or_default()); } }
+    for d in edit["documentChanges"].as_array().into_iter().flatten() {
+        let Some(u) = d["textDocument"]["uri"].as_str() else { continue };
+        // (an annotated edit is a text edit with a label)
+        let edits: Vec<lsp_types::TextEdit> = d["edits"].as_array().into_iter().flatten().filter_map(|e| serde_json::from_value::<lsp_types::TextEdit>(json!({"range": e["range"], "newText": e["newText"]})).ok()).collect();
+        add(u, edits);
+    }
+    files
 }
 
 // ---------------------------------------------------------------------------------------------------- changes on disk
@@ -138,6 +156,18 @@ pub fn watched(group: &str, path: &str) -> bool {
         "ts" => matches!(ext.as_str(), "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "mts" | "cts" | "vue" | "svelte") || matches!(name, "package.json" | "tsconfig.json" | "jsconfig.json"),
         "py" => matches!(ext.as_str(), "py" | "pyi") || matches!(name, "pyproject.toml" | "setup.cfg" | "setup.py" | "pyrightconfig.json" | "requirements.txt"),
         "rs" => ext == "rs" || matches!(name, "Cargo.toml" | "Cargo.lock"),
+        "laravel" => matches!(ext.as_str(), "php") || matches!(name, "composer.json" | ".env"),
+        "vue" => matches!(ext.as_str(), "vue" | "ts" | "js" | "tsx" | "jsx") || matches!(name, "package.json" | "tsconfig.json"),
+        "svelte" => matches!(ext.as_str(), "svelte" | "ts" | "js") || matches!(name, "package.json" | "tsconfig.json"),
+        "go" => ext == "go" || matches!(name, "go.mod" | "go.sum" | "go.work"),
+        "java" => ext == "java" || matches!(name, "pom.xml" | "build.gradle" | "build.gradle.kts" | "settings.gradle" | "settings.gradle.kts"),
+        "kt" => matches!(ext.as_str(), "kt" | "kts" | "java"),
+        "c" => matches!(ext.as_str(), "c" | "h" | "cc" | "cpp" | "cxx" | "hpp" | "hh" | "hxx" | "m" | "mm") || matches!(name, "compile_commands.json" | "compile_flags.txt" | ".clangd" | "CMakeLists.txt"),
+        "css" => matches!(ext.as_str(), "css" | "scss" | "less"),
+        "html" => matches!(ext.as_str(), "html" | "htm"),
+        "json" => matches!(ext.as_str(), "json" | "jsonc"),
+        "yaml" => matches!(ext.as_str(), "yml" | "yaml"),
+        "sh" => matches!(ext.as_str(), "sh" | "bash" | "zsh"),
         _ => false,
     }
 }
@@ -166,26 +196,48 @@ pub fn changes_for(group: &str, paths: &[String], known: &mut std::collections::
 pub fn watch_for_server(root: String, group: &'static str, alive: impl Fn() -> bool + Send + 'static, send: impl Fn(Value) + Send + 'static) {
     std::thread::spawn(move || {
         let root = root.trim_end_matches('/').to_string();
+        // the folder's watcher, held while the server runs (shared with the window and the other machine's tree)
+        let Ok(hold) = super::fswatch::hold(&root) else { return };
         let mut seq: Option<u64> = None; let mut known = std::collections::HashSet::new();
+        // when the changes were last read (a rescan looks at the files changed since)
+        let mut last = std::time::SystemTime::now();
         while alive() {
-            if super::fswatch::watch_guest(&root).is_err() { return }
+            let Ok(restarted) = hold.renew() else { return };
+            let now = std::time::SystemTime::now();
             let c = super::fswatch::changes(&root, seq.unwrap_or(u64::MAX));
             match seq {
-                // the first look only marks where to start; a watcher started again (numbers from 0): from there
+                // the first look only marks where to start
                 None => seq = Some(c.seq),
-                Some(s) if c.seq < s => seq = Some(c.seq),
+                // changes were lost (too many at once, the system asked for a rescan) or the watcher started again
+                // (its numbers from 0): the files changed since the last look are told, and the ones gone
+                Some(s) if restarted || c.seq < s || c.all => { seq = Some(c.seq); for p in rescan(group, &root, last, &mut known) { send(p); } }
                 Some(_) => { seq = Some(c.seq); if let Some(p) = changes_for(group, &c.paths, &mut known) { send(p); } }
             }
+            last = now;
             std::thread::sleep(std::time::Duration::from_millis(500));
         }
-        // the server ended: a watcher started for it alone goes too
-        super::fswatch::unwatch_guest(&root);
+        // the server ended: its hold goes (the watcher too, when no one else uses it)
+        drop(hold);
     });
+}
+/// After changes were lost: the server's files changed since `since` (a little before: clocks of file systems), and
+/// the ones it was told about that are gone, as `didChangeWatchedFiles` messages (5000 changes each).
+pub fn rescan(group: &str, root: &str, since: std::time::SystemTime, known: &mut std::collections::HashSet<String>) -> Vec<Value> {
+    let since = since.checked_sub(std::time::Duration::from_secs(2)).unwrap_or(std::time::UNIX_EPOCH);
+    let mut paths: Vec<String> = known.iter().filter(|p| !std::path::Path::new(p).exists()).cloned().collect();
+    for e in super::files::search::walk(root, false) {
+        if !e.file_type().is_some_and(|t| t.is_file()) { continue }
+        let p = e.path().to_string_lossy().to_string();
+        if !watched(group, &p) { continue }
+        if e.metadata().ok().and_then(|m| m.modified().ok()).is_some_and(|m| m >= since) { paths.push(p); }
+    }
+    paths.chunks(5000).filter_map(|c| changes_for(group, c, known)).collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{Arc, Mutex};
     fn edit(l1: u32, c1: u32, l2: u32, c2: u32, t: &str) -> lsp_types::TextEdit { lsp_types::TextEdit { range: lsp_types::Range { start: lsp_types::Position { line: l1, character: c1 }, end: lsp_types::Position { line: l2, character: c2 } }, new_text: t.into() } }
     /// Positions are UTF-16 columns: an emoji is two, `ü` one, whatever their bytes.
     #[test]
@@ -202,6 +254,8 @@ mod tests {
         assert_eq!(offset_of("ab\ncd", 9, 0), 5);
     }
     /// A name defined twice (a class in two namespaces) gives both; the symbols are read once for every thread.
+    /// (Review 0.8.2 #12: they were read again every minute while used, and never given back when the project closed:
+    /// now they are Search Everywhere's, kept up to date by the watcher and freed with the project.)
     #[test]
     fn every_definition_of_a_name_is_found_once_for_all_threads() {
         let dir = std::env::temp_dir().join(format!("tern-defs-{}", std::process::id())); let _ = std::fs::remove_dir_all(&dir); std::fs::create_dir_all(dir.join("a")).unwrap(); std::fs::create_dir_all(dir.join("b")).unwrap();
@@ -213,9 +267,60 @@ mod tests {
         for d in &all { assert_eq!(d.len(), 2, "both classes: {d:?}"); }
         assert!(all[0].iter().any(|d| d.path.ends_with("b/User.php") && d.line == 4), "{:?}", all[0]);
         assert_eq!(definitions(&root, "save").len(), 1);
-        let n = BUILT.lock().unwrap().iter().filter(|r| **r == root).count();
-        forget(&root); let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(n, 1, "read the project {n} times for 4 threads at once");
+        // one list for every thread, kept: the same one answers the next time
+        let ix = crate::core::findex::get(&root, false);
+        assert!(std::sync::Arc::ptr_eq(&ix, &crate::core::findex::get(&root, false)));
+        crate::core::findex::forget(&root); let _ = std::fs::remove_dir_all(&dir);
+    }
+    /// A quick fix's (or a rename's) workspace edit, in both forms servers send (`changes`, `documentChanges` with
+    /// versions and annotated edits), as each file's edits; applied where they belong.
+    #[test]
+    fn a_workspace_edit_becomes_each_files_edits() {
+        let r = |l: u32, a: u32, b: u32| json!({"start": {"line": l, "character": a}, "end": {"line": l, "character": b}});
+        let edit = json!({
+            "changes": {"file:///w/a.ts": [{"range": r(0, 4, 8), "newText": "fixed"}]},
+            "documentChanges": [
+                {"textDocument": {"uri": "file:///w/%5Bid%5D/b.ts", "version": 3}, "edits": [{"range": r(1, 0, 0), "newText": "import x;\n", "annotationId": "a1"}]},
+                {"kind": "create", "uri": "file:///w/new.ts"},
+                {"textDocument": {"uri": "file:///w/a.ts", "version": null}, "edits": [{"range": r(1, 0, 3), "newText": "let"}]},
+            ]});
+        let files = edit_files(&edit);
+        assert_eq!(files.iter().map(|f| (f.0.as_str(), f.1.len())).collect::<Vec<_>>(), vec![("/w/a.ts", 2), ("/w/[id]/b.ts", 1)]);
+        let (out, n) = apply_edits("var oops = 1;\nvar b = 2;\n", &files[0].1);
+        assert_eq!((out.as_str(), n), ("var fixed = 1;\nlet b = 2;\n", 2));
+    }
+    /// Review 0.8.2 #14: several edits at one place (an import and a use added at the same line) came out in the
+    /// reverse order; the LSP rule is the order of the array.
+    #[test]
+    fn edits_at_one_place_keep_their_order() {
+        let (out, n) = apply_edits("ab\n", &[edit(0, 1, 0, 1, "1"), edit(0, 1, 0, 1, "2"), edit(0, 1, 0, 1, "3")]);
+        assert_eq!((out.as_str(), n), ("a123b\n", 3));
+        // a replace and an insert in front of it at the same place; one overlapping the other is left out
+        let (out, n) = apply_edits("hello world\n", &[edit(0, 6, 0, 11, "there"), edit(0, 6, 0, 6, "big "), edit(0, 4, 0, 8, "X")]);
+        assert_eq!((out.as_str(), n), ("hello big there\n", 2));
+        assert_eq!(edit_order(vec![(2, 2, 'a'), (0, 1, 'b'), (2, 2, 'c')]).into_iter().map(|x| x.2).collect::<String>(), "cab");
+    }
+    /// Review 0.8.2 #9: when changes were lost (too many at once) or the watcher started again, the server was told
+    /// nothing. Now it hears about the files changed since its last look, and the ones gone.
+    #[test]
+    fn after_lost_changes_the_server_hears_what_changed_since() {
+        let dir = std::env::temp_dir().join(format!("tern-lsprescan-{}", std::process::id())); let _ = std::fs::remove_dir_all(&dir); std::fs::create_dir_all(&dir).unwrap();
+        let root = std::fs::canonicalize(&dir).unwrap().to_string_lossy().to_string();
+        let old = format!("{root}/Old.php"); std::fs::write(&old, "<?php\n").unwrap();
+        let hour_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        std::fs::File::options().write(true).open(&old).unwrap().set_modified(hour_ago).unwrap();
+        let since = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+        let new = format!("{root}/New.php"); std::fs::write(&new, "<?php\n").unwrap();
+        std::fs::write(format!("{root}/notes.txt"), "x").unwrap();
+        let gone = format!("{root}/Gone.php");
+        let mut known: std::collections::HashSet<String> = [gone.clone(), old.clone()].into_iter().collect();
+        let msgs = rescan("php", &root, since, &mut known);
+        let all = Value::Array(msgs).to_string();
+        assert!(all.contains(&super::super::lsp::uri_of(&new)), "{all}");
+        assert!(all.contains(&format!("{{\"type\":3,\"uri\":\"{}\"}}", super::super::lsp::uri_of(&gone))) || all.contains(&format!("{{\"uri\":\"{}\",\"type\":3}}", super::super::lsp::uri_of(&gone))), "{all}");
+        assert!(!all.contains("Old.php") && !all.contains("notes.txt"), "{all}");
+        assert!(!known.contains(&gone) && known.contains(&new));
+        let _ = std::fs::remove_dir_all(&dir);
     }
     /// A file made, changed and removed outside Tern reaches the server as created / changed / deleted; files of
     /// other languages do not.

@@ -9,7 +9,11 @@ use std::sync::Mutex;
 /// The most changes kept per folder; past that, a reader reloads everything it shows.
 const KEEP: usize = 4000;
 
-struct Entry { _w: notify::RecommendedWatcher, id: u64, guest: bool, real: String, seq: u64, paths: VecDeque<(u64, String)>, git: u64, lost: u64, woken: bool, used: std::time::Instant }
+/// `guest`: not this Mac's window's (a language server, another machine's Tern); `holds`: the readers holding it (a
+/// language server's, see `hold`); `polled`: when another machine's Tern last asked (its file tree, Search Everywhere).
+struct Entry { _w: notify::RecommendedWatcher, id: u64, guest: bool, holds: usize, polled: Option<std::time::Instant>, real: String, seq: u64, paths: VecDeque<(u64, String)>, git: u64, lost: u64, woken: bool, used: std::time::Instant }
+/// Another machine's Tern that asked this long ago no longer counts as using a watcher.
+const POLL_IDLE: std::time::Duration = std::time::Duration::from_secs(300);
 static HUB: Mutex<Option<HashMap<String, Entry>>> = Mutex::new(None);
 /// Called (on the watcher's thread) when a folder has new changes no reader has seen: the app wakes once per batch.
 static WAKE: Mutex<Option<Box<dyn Fn(&str) + Send>>> = Mutex::new(None);
@@ -56,8 +60,44 @@ fn note(root: &str, paths: Vec<std::path::PathBuf>, rescan: bool) {
 
 /// Watch a project folder (again: nothing new). A folder that does not exist is refused.
 pub fn watch(root: &str) -> Result<(), String> { watch_ex(root, false) }
-/// For another Mac's Tern: dropped when it stops asking (unless this Mac's own window shows the folder too).
-pub fn watch_guest(root: &str) -> Result<(), String> { watch_ex(root, true) }
+/// For another Mac's Tern: dropped when it stops asking (unless this Mac's own window shows the folder too, or a
+/// language server holds it).
+pub fn watch_guest(root: &str) -> Result<(), String> {
+    watch_ex(root, true)?;
+    if let Some(e) = HUB.lock().unwrap().as_mut().and_then(|h| h.get_mut(root.trim_end_matches('/'))) { e.polled = Some(std::time::Instant::now()); }
+    Ok(())
+}
+/// A reader's hold on a folder's watcher (a language server's): the watcher stays while any hold, this Mac's window or
+/// another machine's Tern uses it; letting go of the last hold stops a watcher no one else uses. One reader's end never
+/// takes away another's watcher.
+pub struct Hold { root: String, id: Mutex<Option<u64>> }
+pub fn hold(root: &str) -> Result<Hold, String> { let h = Hold { root: root.trim_end_matches('/').to_string(), id: Mutex::new(None) }; h.renew()?; Ok(h) }
+impl Hold {
+    /// Still watched (started again if it was stopped meanwhile). True: a new watcher since the last look (changes
+    /// may have been missed in between).
+    pub fn renew(&self) -> Result<bool, String> {
+        let mut mine = self.id.lock().unwrap();
+        if mine.is_some() && watch_id(&self.root) == *mine { return Ok(false) }
+        watch_ex(&self.root, true)?;
+        let mut g = HUB.lock().unwrap();
+        let Some(e) = g.as_mut().and_then(|h| h.get_mut(&self.root)) else { return Err(format!("{} is not watched", self.root)) };
+        let was = mine.replace(e.id);
+        e.holds += 1;
+        Ok(was.is_some())
+    }
+}
+impl Drop for Hold {
+    fn drop(&mut self) {
+        let Some(id) = *self.id.lock().unwrap() else { return };
+        let gone = { let mut g = HUB.lock().unwrap(); match g.as_mut() {
+            Some(h) => match h.get_mut(&self.root) {
+                Some(e) if e.id == id => { e.holds = e.holds.saturating_sub(1); if e.holds == 0 && e.guest && e.polled.is_none_or(|t| t.elapsed() >= POLL_IDLE) { h.remove(&self.root).into_iter().collect() } else { vec![] } }
+                _ => vec![],
+            },
+            None => vec![] } };
+        release(gone);
+    }
+}
 fn watch_ex(root: &str, guest: bool) -> Result<(), String> {
     let root = root.trim_end_matches('/').to_string();
     {
@@ -74,26 +114,29 @@ fn watch_ex(root: &str, guest: bool) -> Result<(), String> {
     let mut g = HUB.lock().unwrap();
     static IDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let id = IDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    g.get_or_insert_with(HashMap::new).insert(root.clone(), Entry { _w: w, id, guest, real: std::fs::canonicalize(&root).map(|p| p.to_string_lossy().to_string()).unwrap_or(root.clone()), seq: 0, paths: VecDeque::new(), git: 0, lost: 0, woken: false, used: std::time::Instant::now() });
+    // (a watcher started meanwhile by another reader is kept: this one goes)
+    let h = g.get_or_insert_with(HashMap::new);
+    if let Some(e) = h.get_mut(&root) { if !guest { e.guest = false; } drop(g); release_watcher(w); return Ok(()) }
+    h.insert(root.clone(), Entry { _w: w, id, guest, holds: 0, polled: None, real: std::fs::canonicalize(&root).map(|p| p.to_string_lossy().to_string()).unwrap_or(root.clone()), seq: 0, paths: VecDeque::new(), git: 0, lost: 0, woken: false, used: std::time::Instant::now() });
     Ok(())
 }
 
-/// This Mac's window no longer shows it (a guest still asking starts its own watcher again: it reads everything once).
+/// This Mac's window no longer shows it (a guest still asking starts its own watcher again: it reads everything once;
+/// a language server's hold keeps it).
 pub fn unwatch(root: &str) {
-    let gone = { let mut g = HUB.lock().unwrap(); match g.as_mut() { Some(h) => h.remove(root.trim_end_matches('/')).into_iter().collect::<Vec<_>>(), None => vec![] } };
+    let root = root.trim_end_matches('/');
+    let gone = { let mut g = HUB.lock().unwrap(); match g.as_mut() {
+        Some(h) if h.get(root).is_some_and(|e| e.holds > 0) => { if let Some(e) = h.get_mut(root) { e.guest = true; } vec![] }
+        Some(h) => h.remove(root).into_iter().collect::<Vec<_>>(),
+        None => vec![] } };
     release(gone);
 }
 /// Watchers are stopped with no lock held, on a thread of their own: stopping one waits for its thread, which may be
 /// waiting for the lock to note a change (the window froze when a project was left while files changed).
 fn release(gone: Vec<Entry>) { if !gone.is_empty() { std::thread::spawn(move || drop(gone)); } }
+fn release_watcher(w: notify::RecommendedWatcher) { std::thread::spawn(move || drop(w)); }
 /// Which watcher watches a folder now (a new number each time one starts: changes may have been missed in between).
 pub fn watch_id(root: &str) -> Option<u64> { HUB.lock().unwrap().as_ref().and_then(|h| h.get(root.trim_end_matches('/'))).map(|e| e.id) }
-/// A watcher only readers other than this Mac's window asked for (a language server, another Mac's Tern): stopped
-/// (one of them still asking starts it again and reads everything once).
-pub fn unwatch_guest(root: &str) {
-    let gone = { let mut g = HUB.lock().unwrap(); match g.as_mut() { Some(h) if h.get(root.trim_end_matches('/')).is_some_and(|e| e.guest) => h.remove(root.trim_end_matches('/')).into_iter().collect::<Vec<_>>(), _ => vec![] } };
-    release(gone);
-}
 pub fn watching(root: &str) -> bool { HUB.lock().unwrap().as_ref().is_some_and(|h| h.contains_key(root.trim_end_matches('/'))) }
 
 /// The changes after `after` (paths once each, in order); `all` when some were lost or the system asked for a rescan.
@@ -113,7 +156,7 @@ pub fn changes(root: &str, after: u64) -> Changes {
 /// Watchers no one asked about for `idle` (a project closed, a guest gone).
 pub fn drop_idle(idle: std::time::Duration) {
     let gone = { let mut g = HUB.lock().unwrap(); match g.as_mut() {
-        Some(h) => { let old: Vec<String> = h.iter().filter(|(_, e)| e.guest && e.used.elapsed() >= idle).map(|(k, _)| k.clone()).collect(); old.into_iter().filter_map(|k| h.remove(&k)).collect::<Vec<_>>() }
+        Some(h) => { let old: Vec<String> = h.iter().filter(|(_, e)| e.guest && e.holds == 0 && e.used.elapsed() >= idle).map(|(k, _)| k.clone()).collect(); old.into_iter().filter_map(|k| h.remove(&k)).collect::<Vec<_>>() }
         None => vec![] } };
     release(gone);
 }
@@ -157,6 +200,42 @@ mod tests {
         let c4 = wait(&root, c3.seq, |c| !c.paths.is_empty());
         assert!(c4.paths.iter().any(|p| p.ends_with("/b.txt")), "{c4:?}");
         unwatch(&root); assert!(!watching(&root));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod hold_tests {
+    use super::*;
+    /// Review 0.8.2 #4 / #9: a language server's end stopped the folder's watcher even when another language server, or
+    /// the other machine's file tree, still used it (their changes stopped coming). A watcher stays while anyone uses it.
+    #[test]
+    fn a_watcher_stays_while_anyone_uses_it() {
+        let dir = std::env::temp_dir().join(format!("tern-fsw-hold-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir); std::fs::create_dir_all(&dir).unwrap();
+        let root = std::fs::canonicalize(&dir).unwrap().to_string_lossy().to_string();
+        // two language servers: the first one's end leaves the second its watcher
+        let (a, b) = (hold(&root).unwrap(), hold(&root).unwrap());
+        drop(a); assert!(watching(&root), "the other server still uses it");
+        assert_eq!(b.renew(), Ok(false), "the same watcher");
+        drop(b); assert!(!watching(&root), "no one uses it: stopped");
+        // the other machine's file tree asks about it: a language server's end leaves it
+        watch_guest(&root).unwrap();
+        let c = hold(&root).unwrap(); drop(c);
+        assert!(watching(&root), "the other machine's tree still uses it");
+        drop_idle(std::time::Duration::ZERO); assert!(!watching(&root), "idle and held by no one: stopped");
+        // this Mac's window lets go while a language server holds it: kept until the server ends
+        watch(&root).unwrap();
+        let d = hold(&root).unwrap();
+        unwatch(&root); assert!(watching(&root), "the language server still uses it");
+        drop_idle(std::time::Duration::ZERO); assert!(watching(&root), "held: never dropped as idle");
+        drop(d); assert!(!watching(&root));
+        // stopped meanwhile (by anyone): the next look starts it again and says it is new
+        let e = hold(&root).unwrap();
+        { let gone = HUB.lock().unwrap().as_mut().and_then(|h| h.remove(&root)); drop(gone); }
+        assert_eq!(e.renew(), Ok(true), "a new watcher: changes may have been missed");
+        assert!(watching(&root));
+        drop(e); assert!(!watching(&root));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -252,23 +252,33 @@ impl Workspace {
         o.sr.searching = true;
         cx.notify();
         let me = owner(cx);
+        // the window's number for this search (the project's machine refuses an older one arriving after it)
+        let seq = textfind::next_seq();
+        // still the search shown: the newest one, in the Text tab of the open popup (a page of an older one, or one
+        // arriving after a switch to another tab, is never shown over what is there)
+        fn live(w: &Workspace, g: u64) -> bool { w.overlay.as_ref().is_some_and(|o| o.kind == "search" && o.tab == "text" && !o.fixed && o.sr.fgen == g) }
         cx.spawn(async move |w, cx| {
             cx.background_executor().timer(std::time::Duration::from_millis(150)).await;
             let Ok(Some((dir, opts, dirty))) = w.update(cx, |w, cx| w.find_args(g, cx)) else { return };
-            // open files with unsaved edits: searched in their text (as shown), here
-            let local = { let o2 = opts.clone(); cx.background_executor().spawn(async move { let Ok(f) = textfind::Finder::new(&o2) else { return vec![] }; dirty.iter().flat_map(|(p, t)| f.in_text(p, t)).collect::<Vec<_>>() }).await };
-            let started = { let (d, o) = (dir.clone(), opts.clone()); cx.background_executor().spawn(async move { textfind::start_any(&d, &me, &o) }).await };
+            // open files with unsaved edits: searched in their text (as shown), here; only those the search would read
+            // (the mask, .gitignore: decided where the project is)
+            let local = { let (o2, d2) = (opts.clone(), dir.clone()); cx.background_executor().spawn(async move {
+                let Ok(f) = textfind::Finder::new(&o2) else { return vec![] };
+                let keep: HashSet<String> = textfind::scope_any(&d2, &o2, dirty.iter().map(|d| d.0.clone()).collect()).into_iter().collect();
+                dirty.iter().filter(|(p, _)| keep.contains(p)).flat_map(|(p, t)| f.in_text(p, t)).collect::<Vec<_>>() }).await };
+            let started = { let (d, o) = (dir.clone(), opts.clone()); cx.background_executor().spawn(async move { textfind::start_any(&d, &me, seq, &o) }).await };
             let id = match started {
                 Ok(id) => id,
-                Err(e) => { let _ = w.update(cx, |w, cx| { if let Some(o) = w.overlay.as_mut() { if o.sr.fgen == g { o.sr.ferr = Some(e); o.sr.searching = false; o.sr.done = true; cx.notify(); } } }); return }
+                Err(e) => { let _ = w.update(cx, |w, cx| { if live(w, g) { if let Some(o) = w.overlay.as_mut() { o.sr.ferr = Some(e); o.sr.searching = false; o.sr.done = true; cx.notify(); } } }); return }
             };
-            let live = w.update(cx, |w, cx| { let Some(o) = w.overlay.as_mut().filter(|o| o.sr.fgen == g) else { return false }; o.sr.fid = Some((dir.clone(), id)); w.find_add(local, cx); true }).unwrap_or(false);
-            if !live { let d = dir.clone(); std::thread::spawn(move || textfind::cancel_any(&d, id)); return }
+            let live_now = w.update(cx, |w, cx| { if !live(w, g) { return false } if let Some(o) = w.overlay.as_mut() { o.sr.fid = Some((dir.clone(), id)); } w.find_add(local, cx); true }).unwrap_or(false);
+            if !live_now { let d = dir.clone(); std::thread::spawn(move || textfind::cancel_any(&d, id)); return }
             let mut from = 0usize;
             loop {
                 let r = { let d = dir.clone(); cx.background_executor().spawn(async move { textfind::poll_any(&d, id, from) }).await };
                 let go = w.update(cx, |w, cx| {
-                    let Some(o) = w.overlay.as_mut().filter(|o| o.sr.fgen == g) else { return None };
+                    if !live(w, g) { if let Some(o) = w.overlay.as_mut().filter(|o| o.sr.fgen == g) { o.sr.searching = false; o.sr.fid = None; } return None }
+                    let Some(o) = w.overlay.as_mut() else { return None };
                     match r {
                         Ok(v) => {
                             let hits: Vec<textfind::Hit> = serde_json::from_value(v["hits"].clone()).unwrap_or_default();
@@ -288,7 +298,7 @@ impl Workspace {
                     }
                 }).ok().flatten();
                 let Some((next, done)) = go else {
-                    // a newer search took over, or the popup closed: this one stops where it runs
+                    // a newer search took over, another tab is shown, or the popup closed: this one stops where it runs
                     let d = dir.clone(); std::thread::spawn(move || textfind::cancel_any(&d, id)); return
                 };
                 from = next;
@@ -352,12 +362,16 @@ impl Workspace {
         if !o.sr.done { self.flash("Wait for the search to finish first", cx); return }
         let root = o.scope.clone().or_else(|| self.project().map(|p| p.root.clone())).unwrap_or_default();
         let mut by: Vec<(String, Vec<textfind::Edit>)> = vec![];
+        let mut long = 0usize;
         for (i, h) in o.sr.hits.iter().enumerate() {
             if o.sr.off_hits.contains(&i) || o.sr.off_files.contains(&h.path) { continue }
+            // a match too long to carry (over 4 KB): listed, never replaced
+            if h.long { long += 1; continue }
             let Some(e) = textfind::Edit::of(h) else { continue };
             match by.iter_mut().find(|x| x.0 == h.path) { Some(x) => x.1.push(e), None => by.push((h.path.clone(), vec![e])) }
         }
-        if by.is_empty() { self.flash("Nothing to replace", cx); return }
+        let long_note = if long == 0 { String::new() } else { format!(" · {long} match{} too long to replace (over 4 KB), left as {}", if long == 1 { "" } else { "es" }, if long == 1 { "it is" } else { "they are" }) };
+        if by.is_empty() { self.flash(&format!("Nothing to replace{long_note}"), cx); return }
         let (mut n, mut files) = (0usize, 0usize);
         let mut far = vec![];
         for (p, edits) in by {
@@ -372,7 +386,7 @@ impl Workspace {
             }
         }
         self.overlay = None;
-        if far.is_empty() { self.flash(&format!("Replaced {n} match{} in {files} open file{} (⌘Z in a file undoes it there)", if n == 1 { "" } else { "es" }, if files == 1 { "" } else { "s" }), cx); return }
+        if far.is_empty() { self.flash(&format!("Replaced {n} match{} in {files} open file{} (⌘Z in a file undoes it there){long_note}", if n == 1 { "" } else { "es" }, if files == 1 { "" } else { "s" }), cx); return }
         self.flash("Replacing…", cx);
         cx.spawn(async move |w, cx| {
             let r = { let d = root.clone(); cx.background_executor().spawn(async move { textfind::replace_any(&d, far) }).await };
@@ -381,7 +395,7 @@ impl Workspace {
                     Ok(v) => {
                         let (k, f) = (v["replaced"].as_u64().unwrap_or(0) as usize + n, v["in_files"].as_u64().unwrap_or(0) as usize + files);
                         let failed: Vec<String> = v["files"].as_array().into_iter().flatten().filter(|x| x["error"].is_string() || x["skipped"].as_u64().unwrap_or(0) > 0).map(|x| format!("{}: {}", x["path"].as_str().unwrap_or("").rsplit('/').next().unwrap_or(""), x["error"].as_str().unwrap_or("changed meanwhile, left as it is"))).collect();
-                        let text = format!("Replaced {k} match{} in {f} file{}{}", if k == 1 { "" } else { "es" }, if f == 1 { "" } else { "s" }, if failed.is_empty() { String::new() } else { format!(" · not replaced: {}", failed.join(", ").chars().take(160).collect::<String>()) });
+                        let text = format!("Replaced {k} match{} in {f} file{}{}{long_note}", if k == 1 { "" } else { "es" }, if f == 1 { "" } else { "s" }, if failed.is_empty() { String::new() } else { format!(" · not replaced: {}", failed.join(", ").chars().take(160).collect::<String>()) });
                         match v["token"].as_u64() { Some(t) => w.flash_with_undo(&text, crate::ui::shell::Undo::Replace(root.clone(), t), cx), None => w.flash(&text, cx) }
                         w.refresh_git(); w.review_nonce += 1;
                     }
@@ -529,7 +543,7 @@ impl Workspace {
                     .when(rep, |d| d.child(check(format!("sr-file-{i}"), !off).on_click(cx.listener(move |w, _, _, cx| { cx.stop_propagation(); if let Some(o) = w.overlay.as_mut() { if !o.sr.off_files.remove(&p2) { o.sr.off_files.insert(p2.clone()); } } cx.notify(); }))))
                     .on_click(cx.listener(move |w, _, window, cx| { let p = p.clone(); w.overlay = None; w.open_file(&p, window, cx); }))
                     .into_any_element() }
-            "text" => { let h = hit.unwrap_or_else(|| textfind::Hit { path: String::new(), line: 0, col: 0, len: 0, text: r.title.clone(), hl: [0, 0], old: String::new(), new: None });
+            "text" => { let h = hit.unwrap_or_else(|| textfind::Hit { path: String::new(), line: 0, col: 0, len: 0, text: r.title.clone(), hl: [0, 0], old: String::new(), new: None, long: false });
                 let chars: Vec<char> = h.text.chars().collect();
                 let (a, b) = ((h.hl[0] as usize).min(chars.len()), (h.hl[1] as usize).min(chars.len()));
                 let (pre, mid, post): (String, String, String) = (chars[..a].iter().collect(), chars[a..b].iter().collect(), chars[b..].iter().collect());

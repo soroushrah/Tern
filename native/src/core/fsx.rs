@@ -68,6 +68,45 @@ pub fn git_show_head(root: &str, path: &str) -> String {
     git(root, &["show", &format!("HEAD:{rel}")]).unwrap_or_default()
 }
 
+/// A file's language: (the editor's grammar for its highlighting, the name the status bar shows). Grammars are the ones
+/// gpui-component bundles (Cargo.toml); a language without its own grammar takes the nearest one (SCSS and Less: CSS,
+/// Vue and Blade: HTML, a Dockerfile: the shell's), and anything else is plain text.
+pub fn language_of(path: &str) -> (&'static str, &'static str) {
+    let n = path.rsplit('/').next().unwrap_or("").to_lowercase();
+    if n.ends_with(".blade.php") { return ("html", "Blade") }
+    if n == ".env" || n.starts_with(".env.") || n.ends_with(".env") { return ("bash", "Env") }
+    match n.as_str() {
+        "dockerfile" | "containerfile" => return ("bash", "Dockerfile"),
+        "makefile" | "gnumakefile" | "bsdmakefile" => return ("make", "Makefile"),
+        "cmakelists.txt" => return ("cmake", "CMake"),
+        "gemfile" | "rakefile" | "podfile" | "fastfile" | "appfile" | "brewfile" | "vagrantfile" | "guardfile" | "dangerfile" | "gemfile.lock" => return ("ruby", "Ruby"),
+        "cargo.lock" | "poetry.lock" | "uv.lock" | "pdm.lock" => return ("toml", "TOML"),
+        "composer.lock" | "package-lock.json" | ".babelrc" | ".prettierrc" | ".eslintrc" | "tsconfig.json" | "jsconfig.json" => return ("json", "JSON"),
+        ".bashrc" | ".zshrc" | ".profile" | ".bash_profile" | ".zprofile" | ".zshenv" => return ("bash", "Shell"),
+        "go.mod" | "go.work" | "go.sum" => return ("text", "Go module"),
+        _ => {}
+    }
+    if n.starts_with("dockerfile.") || n.ends_with(".dockerfile") { return ("bash", "Dockerfile") }
+    let ext = n.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
+    match ext {
+        "php" | "phtml" | "php3" | "php4" | "php5" | "inc" => ("php", "PHP"),
+        "html" | "htm" | "xhtml" | "shtml" => ("html", "HTML"), "xml" | "xsd" | "xsl" | "svg" | "plist" | "xaml" | "csproj" => ("html", "XML"), "vue" => ("html", "Vue"),
+        "svelte" => ("svelte", "Svelte"), "astro" => ("html", "Astro"), "erb" => ("erb", "ERB"), "ejs" => ("html", "EJS"),
+        "js" | "jsx" | "mjs" | "cjs" => ("javascript", "JavaScript"), "ts" | "mts" | "cts" => ("typescript", "TypeScript"), "tsx" => ("tsx", "TypeScript"),
+        "py" | "pyi" | "pyw" => ("python", "Python"), "rs" => ("rust", "Rust"), "go" => ("go", "Go"),
+        "c" => ("c", "C"), "h" | "cpp" | "cc" | "cxx" | "c++" | "hpp" | "hh" | "hxx" | "ino" | "mm" => ("cpp", match ext { "mm" => "Objective-C++", "h" => "C / C++ header", _ => "C++" }),
+        "cs" | "csx" => ("csharp", "C#"), "rb" | "rake" | "gemspec" | "ru" | "podspec" => ("ruby", "Ruby"), "swift" => ("swift", "Swift"),
+        "java" => ("java", "Java"), "kt" | "kts" => ("kotlin", "Kotlin"), "lua" => ("lua", "Lua"), "zig" | "zon" => ("zig", "Zig"), "ex" | "exs" => ("elixir", "Elixir"),
+        "proto" => ("proto", "Protocol Buffers"), "graphql" | "gql" | "graphqls" => ("graphql", "GraphQL"), "diff" | "patch" => ("diff", "Diff"), "cmake" => ("cmake", "CMake"), "mk" | "mak" => ("make", "Makefile"),
+        "json" | "jsonc" | "json5" | "webmanifest" | "har" | "geojson" | "ipynb" => ("json", "JSON"), "md" | "mdx" | "markdown" => ("markdown", "Markdown"),
+        "yml" | "yaml" => ("yaml", "YAML"), "sql" | "pgsql" | "mysql" => ("sql", "SQL"), "toml" => ("toml", "TOML"),
+        "css" | "pcss" | "postcss" => ("css", "CSS"), "scss" => ("css", "SCSS"), "less" => ("css", "Less"),
+        "sh" | "bash" | "zsh" | "ksh" => ("bash", "Shell"), "properties" | "props" => ("bash", "Properties"),
+        "lock" => ("text", "Lock"),
+        _ => ("text", "Text"),
+    }
+}
+
 /// File kinds and their badges (src/lib/editor.ts kindOf + BADGES).
 pub fn kind_of(path: &str) -> &'static str {
     let n = path.rsplit('/').next().unwrap_or("").to_lowercase();
@@ -76,8 +115,8 @@ pub fn kind_of(path: &str) -> &'static str {
     if n.ends_with(".lock") || n == "package-lock.json" { return "lock" }
     let ext = n.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
     match ext {
-        "php" => "php", "ts" => "ts", "tsx" => "tsx", "js" | "jsx" | "mjs" => "js", "py" => "py", "rs" => "rs", "json" => "json", "md" => "md",
-        "yml" | "yaml" => "yml", "sql" => "sql", "toml" => "toml", "css" => "css", "html" => "html", "sh" | "zsh" => "sh", "xml" => "xml",
+        "php" => "php", "ts" | "mts" | "cts" => "ts", "tsx" => "tsx", "js" | "jsx" | "mjs" | "cjs" => "js", "py" => "py", "rs" => "rs", "json" => "json", "md" => "md",
+        "yml" | "yaml" => "yml", "sql" => "sql", "toml" => "toml", "css" => "css", "html" | "htm" => "html", "sh" | "zsh" | "bash" => "sh", "xml" => "xml",
         "java" => "java", "kt" | "kts" => "kt", "properties" => "props", "vue" => "vue", _ => "file",
     }
 }
@@ -94,6 +133,20 @@ pub fn badge(kind: &str) -> (&'static str, u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// Audit 2026-12 section 1: Go, C / C++, C#, Ruby, Swift, Svelte, SCSS, Dockerfile and Makefile files were plain
+    /// text (the grammars were there, the names not mapped).
+    #[test]
+    fn common_languages_get_their_grammar() {
+        for (f, g) in [("main.go", "go"), ("a.c", "c"), ("a.h", "cpp"), ("a.hpp", "cpp"), ("a.cc", "cpp"), ("Program.cs", "csharp"), ("app.rb", "ruby"), ("Gemfile", "ruby"),
+            ("View.swift", "swift"), ("App.svelte", "svelte"), ("a.scss", "css"), ("a.less", "css"), ("Dockerfile", "bash"), ("Makefile", "make"), ("a.mjs", "javascript"),
+            ("a.cjs", "javascript"), ("a.jsx", "javascript"), ("a.mts", "typescript"), ("build.gradle.kts", "kotlin"), (".env.local", "bash"), ("init.lua", "lua"), ("a.zig", "zig"),
+            ("mix.exs", "elixir"), ("schema.graphql", "graphql"), ("a.proto", "proto"), ("CMakeLists.txt", "cmake"), ("x.diff", "diff"), ("a.jsonc", "json"), ("a.htm", "html"),
+            ("v.blade.php", "html"), ("a.php", "php"), ("Cargo.lock", "toml"), ("notes.txt", "text")] {
+            assert_eq!(language_of(&format!("/p/{f}")).0, g, "{f}");
+        }
+        assert_eq!(language_of("/p/a.scss").1, "SCSS");
+        assert_eq!(kind_of("/p/a.cjs"), "js");
+    }
     #[test]
     fn porcelain_codes() {
         let v = parse_porcelain(Path::new("/r"), " M a.php\0?? b.txt\0A  c.rs\0R  new.rs\0old.rs\0");

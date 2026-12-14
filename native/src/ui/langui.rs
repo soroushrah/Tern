@@ -1,0 +1,509 @@
+//! Languages in the window (0.8.4): File Structure (the current file's classes, functions, headings), the symbol
+//! path at the cursor in the breadcrumbs, the Problems list of the project's language helpers, the helpers' menu in
+//! the status bar (each running helper with its memory, and Stop), Settings → Language servers (Install, Off), and the
+//! commands that fall back without a helper (Find Usages as text matches, Reformat with the helper when the project
+//! has no formatter, Go to Type Declaration, Show Context Actions). The structure is read where the project is
+//! (core/outline.rs; another machine's file is outlined there), never on the window's thread.
+use crate::core::lsp::{self, Status};
+use crate::core::outline::Item;
+use crate::theme::Theme;
+use crate::ui::kit::*;
+use crate::ui::lspui::{lsp_pos, Jump, Spot};
+use crate::ui::shell::Workspace;
+use gpui_component::input::{EditorState, Input, Rope, RopeExt};
+use gpui_kit::prelude::*;
+use gpui_kit::{div, AnyElement, Context, Entity, FontWeight, SharedString, Window};
+use crate::ui::kit::px;
+use serde_json::{json, Value};
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+/// A file's structure as last read, for the text it was read from (an edit makes another rope: read again).
+pub struct Outline { pub text: Rope, pub items: Arc<Vec<Item>> }
+
+#[derive(Default)]
+pub struct LangUi {
+    /// each open file's structure (breadcrumbs, File Structure); read again a moment after an edit
+    pub outlines: RefCell<HashMap<String, Outline>>,
+    pending: RefCell<HashSet<String>>,
+    /// File Structure: which file it shows
+    pub structure_of: Option<String>,
+    /// Settings → Language servers: (project, when read, the list from where the project is)
+    pub report: Option<(String, std::time::Instant, Value)>,
+    report_pending: bool,
+    /// the helpers' menu: each running helper's memory (KB), when read
+    pub mem: HashMap<String, Option<u64>>,
+    mem_at: Option<std::time::Instant>,
+    mem_pending: bool,
+    /// edits a language server asked for (`workspace/applyEdit`), made at the next frame (the editors need the window)
+    pub edits: Vec<Value>,
+}
+
+/// One letter for a kind (File Structure, breadcrumbs), as editors mark them.
+fn kind_letter(k: &str) -> (&'static str, u32) {
+    match k { "class" | "record" => ("C", 0x6fa8ff), "interface" => ("I", 0x5fd3d0), "trait" => ("T", 0x5fd3d0), "enum" => ("E", 0xf2c76d), "struct" => ("S", 0x6fa8ff), "type" => ("T", 0x5fd3d0), "mod" => ("N", 0x98a0b0),
+        "method" => ("m", 0xb794f6), "function" => ("f", 0xb794f6), "constant" => ("K", 0xf2b66d), "property" => ("p", 0x8fd19e), "macro" => ("M", 0xe08a63), "endpoint" => ("R", 0x5fcf9a), "heading" => ("#", 0x98a0b0), _ => ("·", 0x98a0b0) }
+}
+fn letter(k: &str, t: &Theme) -> gpui_kit::Div {
+    let (l, c) = kind_letter(k); let col: gpui_kit::Hsla = gpui_kit::rgb(c).into();
+    let _ = t;
+    div().w(px(18.)).h(px(16.)).flex_none().rounded(px(4.)).bg(col.opacity(0.15)).text_color(col).text_size(px(11.)).font_weight(FontWeight::BOLD).flex().items_center().justify_center().child(l)
+}
+fn sev_of(d: &lsp_types::Diagnostic) -> u8 { match d.severity { Some(lsp_types::DiagnosticSeverity::WARNING) => 1, Some(lsp_types::DiagnosticSeverity::INFORMATION) => 2, Some(lsp_types::DiagnosticSeverity::HINT) => 3, _ => 0 } }
+
+impl Workspace {
+    /// The hub learns Settings: which helpers are off, each project's JDK, and that missing ones are set up.
+    pub fn lang_setup(&mut self) {
+        self.lsp.auto_install.store(std::env::var("TERN_NO_ENGINE").is_err(), std::sync::atomic::Ordering::Relaxed);
+        *self.lsp.off_groups.lock().unwrap() = self.saved.settings.lsp_off.iter().cloned().collect();
+        let global = self.saved.settings.java_home.clone();
+        let mut j = self.lsp.java_home.lock().unwrap();
+        for p in &self.saved.projects { j.insert(p.root.clone(), p.java_home.clone().filter(|x| !x.is_empty()).unwrap_or_else(|| global.clone())); }
+    }
+
+    /// The edits language servers asked for since the last frame.
+    pub fn lang_apply_pending(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.lang.edits.is_empty() { return }
+        for e in std::mem::take(&mut self.lang.edits) { self.apply_workspace_edit(&e, window, cx); }
+    }
+
+    // ------------------------------------------------------------------------------------------- structure
+    /// A file's structure as last read (None: not read yet); read again in the background when its text changed.
+    pub fn outline_of(&self, path: &str, st: &Entity<EditorState>, cx: &mut Context<Self>) -> Option<Arc<Vec<Item>>> {
+        // a language without structure: nothing to read (never asked of the other machine at every edit)
+        if !crate::core::outline::supported(path) { return Some(Arc::new(vec![])) }
+        let text = st.read(cx).text().clone();
+        let (have, fresh) = match self.lang.outlines.borrow().get(path) { Some(o) => (Some(o.items.clone()), ropey::extra::esoterica::ropes_are_instances(&o.text, &text)), None => (None, false) };
+        if !fresh && self.lang.pending.borrow_mut().insert(path.to_string()) { self.read_outline(path.to_string(), have.is_some(), cx); }
+        have
+    }
+    fn read_outline(&self, path: String, again: bool, cx: &mut Context<Self>) {
+        cx.spawn(async move |w, cx| {
+            // after typing stops for a moment (the first time at once)
+            if again { cx.background_executor().timer(std::time::Duration::from_millis(350)).await; }
+            let Ok(Some((rope, dirty))) = w.update(cx, |w, cx| w.editors.docs.get(&path).map(|d| (d.state.read(cx).text().clone(), w.editors.is_dirty(&path, cx)))) else { let _ = w.update(cx, |w, _| { w.lang.pending.borrow_mut().remove(&path); }); return };
+            let remote = crate::core::remote::is_remote(&path);
+            // where the project is; a file of another machine as saved there, or its unsaved text
+            let (p2, text) = (path.clone(), if remote && !dirty { None } else { Some(rope.to_string()) });
+            let items = cx.background_executor().spawn(async move { crate::core::outline::outline_any(&p2, text.as_deref()) }).await.unwrap_or_default();
+            let _ = w.update(cx, |w, cx| {
+                w.lang.pending.borrow_mut().remove(&path);
+                let items = Arc::new(items);
+                { let mut o = w.lang.outlines.borrow_mut(); o.insert(path.clone(), Outline { text: rope, items: items.clone() });
+                  // closed tabs' structures go (each holds its text)
+                  o.retain(|p, _| w.editors.docs.contains_key(p)); }
+                // File Structure opened before it was read: the symbol at the cursor is selected
+                if w.lang.structure_of.as_deref() == Some(path.as_str()) && w.overlay.as_ref().is_some_and(|o| o.kind == "structure" && o.sel == 0 && o.input.as_ref().is_some_and(|i| i.read(cx).value().is_empty())) {
+                    let line = w.editors.docs.get(&path).map(|d| d.state.read(cx).cursor_position().line + 1).unwrap_or(1);
+                    if let Some(o) = w.overlay.as_mut() { o.sel = items.iter().rposition(|i| i.line <= line && line <= i.end).unwrap_or(0); }
+                }
+                cx.notify();
+            });
+        }).detach();
+    }
+    /// The breadcrumbs: the file's folders, then the symbols holding the cursor (each a tap away).
+    pub fn crumbs_view(&self, t: &Theme, root: &str, path: &str, st: &Entity<EditorState>, cx: &mut Context<Self>) -> AnyElement {
+        let base = crate::ui::editor::crumbs(t, root, path);
+        let Some(items) = self.outline_of(path, st, cx) else { return base };
+        let line = st.read(cx).cursor_position().line + 1;
+        let at: Vec<Item> = crate::core::outline::path_at(&items, line).into_iter().cloned().collect();
+        if at.is_empty() { return base }
+        div().flex().items_center().min_w_0().overflow_hidden().child(div().flex_none().child(base))
+            .child(div().relative().child(probe("crumbs-symbols")).flex().items_center().gap(px(6.)).min_w_0().text_size(px(13.)).text_color(t.fa)
+                .children(at.into_iter().enumerate().map(|(i, it)| { let (p, l) = (path.to_string(), it.line as usize);
+                    div().id(SharedString::from(format!("crumb-sym-{i}"))).relative().child(probe(format!("crumb-sym-{i}"))).flex().items_center().gap(px(5.)).cursor_pointer().hover(|s| s.text_color(t.tx))
+                        .child(icon("chev", 11., t.fa)).child(letter(&it.kind, t)).child(div().whitespace_nowrap().child(it.name.clone()))
+                        .on_click(cx.listener(move |w, _, window, cx| { w.nav_record(cx); w.jump_in(&p, Jump::At(l, 0), window, cx); cx.notify(); })) })))
+            .into_any_element()
+    }
+    /// File Structure (⌘F12 / ⌘⇧O): the current file's symbols, filtered by typing; Enter or a tap goes there.
+    pub fn open_structure(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((path, st)) = self.project().and_then(|p| p.active.clone()).and_then(|p| self.editors.docs.get(&p).map(|d| (p.clone(), d.state.clone()))) else { self.flash("Open a file to see its structure", cx); return };
+        self.open_overlay("structure", window, cx);
+        self.lang.structure_of = Some(path.clone());
+        // the innermost symbol at the cursor is selected
+        if let Some(items) = self.outline_of(&path, &st, cx) {
+            let line = st.read(cx).cursor_position().line + 1;
+            let sel = items.iter().rposition(|i| i.line <= line && line <= i.end).unwrap_or(0);
+            if let Some(o) = self.overlay.as_mut() { o.sel = sel; }
+        }
+        cx.notify();
+    }
+    /// The rows File Structure shows: (index in the outline, item), filtered by its box.
+    fn structure_rows(&self, cx: &mut Context<Self>) -> Option<Vec<Item>> {
+        let path = self.lang.structure_of.clone()?;
+        let st = self.editors.docs.get(&path)?.state.clone();
+        let items = self.outline_of(&path, &st, cx)?;
+        let q = self.overlay.as_ref().and_then(|o| o.input.as_ref()).map(|i| i.read(cx).value().trim().to_string()).unwrap_or_default();
+        if q.is_empty() { return Some(items.to_vec()) }
+        let names: Vec<&str> = items.iter().map(|i| i.name.as_str()).collect();
+        Some(crate::core::findex::rank_names(&q, &names, 200).into_iter().map(|k| Item { depth: 0, ..items[k].clone() }).collect())
+    }
+    fn structure_go(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(rows) = self.structure_rows(cx) else { return };
+        let (Some(it), Some(path)) = (rows.get(i).cloned(), self.lang.structure_of.clone()) else { return };
+        self.overlay = None;
+        self.nav_record(cx);
+        self.jump_in(&path, Jump::At(it.line as usize, 0), window, cx);
+        if let Some(d) = self.editors.docs.get(&path) { let s = d.state.clone(); s.update(cx, |s, cx| s.focus(window, cx)); }
+        cx.notify();
+    }
+
+    // ------------------------------------------------------------------------------------------- problems
+    /// The Problems list's rows: (file, problem), files in order, errors first.
+    fn problem_rows(&self) -> Vec<(String, lsp_types::Diagnostic)> {
+        let Some(root) = self.project().map(|p| p.root.clone()) else { return vec![] };
+        self.lsp.problems(&root).into_iter().flat_map(|(p, v)| v.into_iter().map(move |d| (p.clone(), d))).collect()
+    }
+    fn problem_go(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((p, d)) = self.problem_rows().get(i).cloned() else { return };
+        self.overlay = None;
+        self.nav_record(cx);
+        self.jump_to(&p, Jump::At(d.range.start.line as usize + 1, d.range.start.character), window, cx);
+        cx.notify();
+    }
+    /// The status bar's count of problems (errors, warnings): a tap opens the list.
+    pub fn problems_chip(&self, t: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let root = self.project()?.root.clone();
+        let (mut e, mut w) = (0usize, 0usize);
+        for (_, v) in self.lsp.problems(&root) { for d in v { match sev_of(&d) { 0 => e += 1, 1 => w += 1, _ => {} } } }
+        if e == 0 && w == 0 { return None }
+        Some(div().id("st-problems").relative().child(probe("st-problems")).cursor_pointer().flex().items_center().gap(px(8.)).hover(|s| s.text_color(t.tx))
+            .when(e > 0, |d| d.child(div().flex().items_center().gap(px(4.)).child(div().text_color(t.red).child("✕")).child(e.to_string())))
+            .when(w > 0, |d| d.child(div().flex().items_center().gap(px(4.)).child(div().text_color(t.amber).child("⚠")).child(w.to_string())))
+            .tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Problems").build(window, cx))
+            .on_click(cx.listener(|w, _, window, cx| { w.open_overlay("problems", window, cx); cx.notify(); })).into_any_element())
+    }
+
+    // ------------------------------------------------------------------------------------------- helpers' menu
+    /// The status bar's item for the file's language helper: its name and state; a tap opens the helpers' menu.
+    pub fn lsp_chip(&self, t: &Theme, li: Option<&lsp::Lang>, st: Option<Status>, _lkey: Option<String>, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let li = li?;
+        let dot = match &st { Some(Status::Running) => t.green, Some(Status::Starting | Status::Installing(_)) => t.amber, Some(Status::Missing(_) | Status::Error(_)) => t.red, _ => t.fa };
+        let tail = match &st { Some(Status::Missing(_)) => " · install".to_string(), Some(Status::Starting) => " · starting".into(), Some(Status::Installing(_)) => " · setting up…".into(), Some(Status::Error(_)) => " · error".into(), Some(Status::Off) => " · off".into(), _ => String::new() };
+        Some(div().id("st-lsp").relative().child(probe("st-lsp")).cursor_pointer().flex().items_center().gap(px(8.)).hover(|s| s.text_color(t.tx))
+            .child(if matches!(st, Some(Status::Installing(_))) { div().child(spin(11., t.amber)).into_any_element() } else { div().size(px(7.)).rounded(px(4.)).bg(dot).into_any_element() })
+            .child(format!("{}{tail}", li.label))
+            .on_click(cx.listener(|w, _, window, cx| { w.open_overlay("lsphelpers", window, cx); w.lang.mem_at = None; cx.notify(); })).into_any_element())
+    }
+    /// The memory of the project's running helpers, read where they run (asked again every 2 s while the menu shows).
+    fn read_memory(&mut self, cx: &mut Context<Self>) {
+        if self.lang.mem_pending || self.lang.mem_at.is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(2)) { return }
+        let Some(root) = self.project().map(|p| p.root.clone()) else { return };
+        let list = self.lsp.running(&root);
+        self.lang.mem_pending = true;
+        cx.spawn(async move |w, cx| {
+            let servers: Vec<Arc<lsp::Server>> = list.iter().map(|x| x.1.clone()).collect();
+            let kb = cx.background_executor().spawn(async move { lsp::memory_of(&servers) }).await;
+            let _ = w.update(cx, |w, cx| { w.lang.mem_pending = false; w.lang.mem_at = Some(std::time::Instant::now()); w.lang.mem = list.iter().map(|x| x.0.clone()).zip(kb).collect(); cx.notify();
+                // read again while the menu shows
+                if w.overlay.as_ref().is_some_and(|o| o.kind == "lsphelpers") { cx.spawn(async move |w, cx| { cx.background_executor().timer(std::time::Duration::from_millis(2100)).await; let _ = w.update(cx, |_, cx| cx.notify()); }).detach(); } });
+        }).detach();
+    }
+    /// Install a helper now (the menu's or Settings' button), where the project is.
+    pub fn install_helper(&mut self, group: &str, cx: &mut Context<Self>) {
+        let Some(root) = self.project().map(|p| p.root.clone()) else { return };
+        let Some(r) = crate::core::lsp_recipes::recipe(group) else { return };
+        let info = lsp::Lang { lang: r.group, lang_id: "", group: r.group, label: r.label };
+        self.lsp.install_now(&root, info, &self.lsp_tx);
+        self.lang.report = None;
+        self.flash(&format!("Setting up {} {}— the open files use it when it is ready", r.label, if crate::core::remote::is_remote(&root) { "on the other machine " } else { "" }), cx);
+    }
+    /// Settings → Language servers: a helper on or off (off: stopped now, and never started for this language).
+    pub fn set_helper_off(&mut self, group: &str, off: bool, cx: &mut Context<Self>) {
+        let l = &mut self.saved.settings.lsp_off;
+        l.retain(|g| g != group); if off { l.push(group.to_string()); }
+        self.lang_setup();
+        let keys: Vec<String> = self.lsp.status.lock().unwrap().keys().filter(|k| k.ends_with(&format!("::{group}"))).cloned().collect();
+        for k in keys { self.lsp_status.remove(&k); self.lsp.status.lock().unwrap().remove(&k); }
+        if off { let keys: Vec<String> = self.lsp.servers.lock().unwrap().keys().filter(|k| k.ends_with(&format!("::{group}"))).cloned().collect(); for k in keys { self.lsp.stop_key(&k); } }
+        else {
+            // on again: the open files of its language get it
+            let open: Vec<String> = self.editors.docs.keys().filter(|p| lsp::lang_info(p).is_some_and(|i| i.group == group) || lsp::extra_info(self.project().map(|p| p.root.as_str()).unwrap_or(""), p).iter().any(|i| i.group == group)).cloned().collect();
+            for p in open { if let Some(st) = self.editors.docs.get(&p).map(|d| d.state.clone()) { self.attach_lsp(&p, &st, cx); } }
+        }
+        self.persist(); cx.notify();
+    }
+
+    // ------------------------------------------------------------------------------------------- overlays
+    pub fn lang_overlay_len(&self, kind: &str, cx: &mut Context<Self>) -> usize {
+        match kind { "structure" => self.structure_rows(cx).map(|r| r.len()).unwrap_or(0), "problems" => self.problem_rows().len(), _ => 0 }
+    }
+    pub fn lang_overlay_enter(&mut self, kind: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let sel = self.overlay.as_ref().map(|o| o.sel).unwrap_or(0);
+        match kind { "structure" => self.structure_go(sel, window, cx), "problems" => self.problem_go(sel, window, cx), _ => {} }
+    }
+    pub fn lang_overlay_view(&mut self, kind: &str, t: &Theme, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let _ = window;
+        let modal = |w: f32| div().w(fit_w(w)).max_h(crate::ui::overlays::ov_max(620.)).bg(t.modal).border_1().border_color(t.bd2).rounded(px(16.)).shadow_lg().flex().flex_col().overflow_hidden();
+        let head = |title: String| div().h(px(48.)).flex_none().flex().items_center().gap(px(10.)).px(px(16.)).border_b_1().border_color(t.bd).child(div().flex_1().font_weight(FontWeight::SEMIBOLD).overflow_hidden().whitespace_nowrap().text_ellipsis().child(title)).child(kbd(t, "esc"));
+        let sel = self.overlay.as_ref().map(|o| o.sel).unwrap_or(0);
+        match kind {
+            "structure" => {
+                let name = self.lang.structure_of.as_deref().map(|p| p.rsplit('/').next().unwrap_or(p).to_string()).unwrap_or_default();
+                let inp = self.overlay.as_ref().and_then(|o| o.input.clone());
+                let rows = self.structure_rows(cx);
+                let body: AnyElement = match rows {
+                    None => div().p(px(16.)).text_color(t.mu).child("Reading the file's structure…").into_any_element(),
+                    Some(r) if r.is_empty() => div().p(px(16.)).text_size(px(13.)).text_color(t.mu).child(if self.overlay.as_ref().and_then(|o| o.input.as_ref()).is_some_and(|i| !i.read(cx).value().trim().is_empty()) { "Nothing matches".to_string() } else { "No structure found in this file. File Structure lists classes, functions, methods and constants (PHP, JS / TS, Python, Go, Rust, Java, Kotlin, C / C++, C#, Ruby, Swift) and Markdown headings.".to_string() }).into_any_element(),
+                    Some(r) => div().id("structure-list").p(px(6.)).overflow_y_scroll().flex().flex_col().children(r.into_iter().enumerate().map(|(i, it)| {
+                        div().id(SharedString::from(format!("structure-{i}"))).relative().child(probe(format!("structure-{i}"))).h(px(30.)).flex_none().flex().items_center().gap(px(8.)).pr(px(10.)).pl(px(10. + 16. * it.depth as f32)).rounded(px(8.)).cursor_pointer()
+                            .when(i == sel, |d| d.bg(t.sel)).hover(|s| s.bg(t.hover))
+                            .child(letter(&it.kind, t)).child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().text_size(px(13.5)).child(it.name.clone()))
+                            .child(div().text_size(px(12.)).text_color(t.fa).child(format!(":{}", it.line)))
+                            .on_mouse_move(cx.listener(move |w, _, _, cx| { if let Some(o) = w.overlay.as_mut() { if o.sel != i { o.sel = i; cx.notify(); } } }))
+                            .on_click(cx.listener(move |w, _, window, cx| w.structure_go(i, window, cx)))
+                    })).into_any_element(),
+                };
+                modal(560.).child(head(format!("File Structure — {name}")))
+                    .when_some(inp, |d, i| d.child(div().px(px(12.)).py(px(8.)).border_b_1().border_color(t.bd).child(Input::new(&i))))
+                    .child(body).into_any_element()
+            }
+            "problems" => {
+                let root = self.project().map(|p| p.root.clone()).unwrap_or_default();
+                let rows = self.problem_rows();
+                let (e, w) = rows.iter().fold((0, 0), |(e, w), (_, d)| match sev_of(d) { 0 => (e + 1, w), 1 => (e, w + 1), _ => (e, w) });
+                let mut list: Vec<AnyElement> = vec![]; let mut last = String::new();
+                for (i, (p, d)) in rows.iter().enumerate() {
+                    if *p != last {
+                        last = p.clone();
+                        let n = rows.iter().filter(|x| x.0 == *p).count();
+                        list.push(div().h(px(28.)).flex_none().flex().items_center().gap(px(8.)).px(px(10.)).mt(px(if i == 0 { 0. } else { 6. })).child(crate::ui::tree::file_badge(p, 22.))
+                            .child(div().text_size(px(13.)).font_weight(FontWeight::MEDIUM).child(p.strip_prefix(&format!("{root}/")).unwrap_or(p).to_string())).child(div().text_size(px(12.)).text_color(t.fa).child(n.to_string())).into_any_element());
+                    }
+                    let (g, c) = match sev_of(d) { 0 => ("✕", t.red), 1 => ("⚠", t.amber), _ => ("ⓘ", t.blue) };
+                    let msg = d.message.lines().next().unwrap_or("").to_string();
+                    let src = d.source.clone().unwrap_or_default();
+                    list.push(div().id(SharedString::from(format!("problem-{i}"))).relative().child(probe(format!("problem-{i}"))).min_h(px(30.)).flex_none().flex().items_center().gap(px(8.)).pl(px(30.)).pr(px(10.)).rounded(px(8.)).cursor_pointer()
+                        .when(i == sel, |x| x.bg(t.sel)).hover(|s| s.bg(t.hover))
+                        .child(div().w(px(14.)).text_color(c).child(g)).child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().text_size(px(13.)).child(msg))
+                        .when(!src.is_empty(), |x| x.child(div().text_size(px(12.)).text_color(t.fa).child(src)))
+                        .child(div().text_size(px(12.)).text_color(t.fa).child(format!("{}:{}", d.range.start.line + 1, d.range.start.character + 1)))
+                        .on_mouse_move(cx.listener(move |w, _, _, cx| { if let Some(o) = w.overlay.as_mut() { if o.sel != i { o.sel = i; cx.notify(); } } }))
+                        .on_click(cx.listener(move |w, _, window, cx| w.problem_go(i, window, cx))).into_any_element());
+                }
+                let empty = list.is_empty();
+                modal(720.).child(head(if empty { "Problems".to_string() } else { format!("Problems — {e} error{}, {w} warning{}", if e == 1 { "" } else { "s" }, if w == 1 { "" } else { "s" }) }))
+                    .child(if empty { div().p(px(16.)).text_size(px(13.)).text_color(t.mu).child("No problems. The list shows what the language helpers found in the project's files (most check the files you open).").into_any_element() }
+                        else { div().id("problems-list").p(px(6.)).overflow_y_scroll().flex().flex_col().children(list).into_any_element() })
+                    .into_any_element()
+            }
+            _ => self.helpers_view(t, cx),
+        }
+    }
+    /// The helpers' menu: the current file's helper (its state and the fix), every running helper of the project with
+    /// its memory and Stop, and a way to Settings.
+    fn helpers_view(&mut self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        self.read_memory(cx);
+        let root = self.project().map(|p| p.root.clone()).unwrap_or_default();
+        let active = self.project().and_then(|p| p.active.clone());
+        let li = active.as_deref().and_then(lsp::lang_info);
+        let cur = li.map(|l| (l, self.lsp_status.get(&format!("{root}::{}", l.group)).map(|x| x.1.clone())));
+        let running = self.lsp.running(&root);
+        let modal = div().w(fit_w(520.)).max_h(crate::ui::overlays::ov_max(560.)).bg(t.modal).border_1().border_color(t.bd2).rounded(px(16.)).shadow_lg().flex().flex_col().overflow_hidden();
+        let row = || div().min_h(px(40.)).flex_none().flex().items_center().gap(px(10.)).px(px(14.)).border_b_1().border_color(t.bd);
+        let mut body: Vec<AnyElement> = vec![];
+        if let Some((l, st)) = cur {
+            let g = l.group.to_string();
+            let (txt, btn): (String, Option<(&'static str, &'static str)>) = match &st {
+                Some(Status::Running) => ("running".into(), None),
+                Some(Status::Starting) => ("starting…".into(), None),
+                Some(Status::Installing(step)) => (step.clone(), None),
+                Some(Status::Missing(_)) => ("not set up here".into(), if lsp::installable(l.group) { Some(("lh-install", "Install")) } else { None }),
+                Some(Status::Error(e)) => (e.clone(), if lsp::installable(l.group) { Some(("lh-install", "Try again")) } else { None }),
+                Some(Status::Off) => ("off (Settings → Language servers)".into(), Some(("lh-on", "Turn on"))),
+                _ => ("starts when a file of its language is opened".into(), None),
+            };
+            let manual = crate::core::lsp_recipes::recipe(l.group).and_then(|r| if let crate::core::lsp_recipes::Install::Manual(m) = r.install { Some(m) } else { None });
+            // a runtime's page from the message ("— Install Node (https://nodejs.org)")
+            let url = txt.rsplit_once('(').and_then(|(_, u)| u.strip_suffix(')')).filter(|u| u.starts_with("https://")).map(str::to_string);
+            body.push(div().flex().flex_col().gap(px(6.)).px(px(14.)).py(px(10.)).border_b_1().border_color(t.bd)
+                .child(div().text_size(px(12.)).text_color(t.fa).child("This file"))
+                .child(div().flex().items_center().gap(px(10.)).child(div().font_weight(FontWeight::MEDIUM).child(l.label))
+                    .child(div().relative().child(probe("lh-state")).flex_1().min_w_0().text_size(px(13.)).text_color(if matches!(st, Some(Status::Error(_)) | Some(Status::Missing(_))) { t.red } else { t.mu }).child(txt.clone()))
+                    .when_some(btn, |d, (id, label)| { let g2 = g.clone(); let on = id == "lh-on"; d.child(primary(t).id(id).relative().child(probe(id)).flex().items_center().child(label).on_click(cx.listener(move |w, _, _, cx| { if on { w.set_helper_off(&g2, false, cx); } else { w.install_helper(&g2, cx); } cx.notify(); }))) })
+                    .when_some(url, |d, u| d.child(ghost(t).id("lh-runtime").flex().items_center().child("Get it").on_click(move |_, _, cx| cx.open_url(&u)))))
+                .when_some(manual.filter(|_| matches!(st, Some(Status::Missing(_)))), |d, m| d.child(div().text_size(px(12.5)).text_color(t.mu).child(m.to_string())))
+                .into_any_element());
+        }
+        body.push(div().px(px(14.)).pt(px(10.)).pb(px(4.)).text_size(px(12.)).text_color(t.fa).child(if running.is_empty() { "No language helper runs for this project" } else { "Running for this project" }).into_any_element());
+        for (k, s) in &running {
+            let mem = self.lang.mem.get(k).cloned().flatten().map(crate::core::lsp_recipes::mem_text).unwrap_or_else(|| "…".into());
+            let where_ = if s.remote().is_some() { " · on the other machine" } else { "" };
+            let k2 = k.clone(); let id = format!("lh-stop-{}", s.group);
+            body.push(row().child(div().flex_1().min_w_0().child(s.label)).child(div().relative().child(probe(format!("lh-mem-{}", s.group))).text_size(px(13.)).text_color(t.mu).child(format!("{mem}{where_}")))
+                .child(ghost(t).id(SharedString::from(id.clone())).relative().child(probe(id)).flex().items_center().child("Stop").on_click(cx.listener(move |w, _, _, cx| { w.lsp.stop_key(&k2); w.lsp_status.remove(&k2); w.lang.mem_at = None; w.flash("Stopped — it starts again when you work on a file of its language", cx); cx.notify(); })))
+                .into_any_element());
+        }
+        body.push(div().px(px(14.)).py(px(10.)).flex().items_center().gap(px(8.)).child(div().flex_1().text_size(px(12.)).text_color(t.fa).child("Helpers stop by themselves after 10 minutes in another project."))
+            .child(ghost(t).id("lh-settings").relative().child(probe("lh-settings")).flex().items_center().child("Settings…").on_click(cx.listener(|w, _, window, cx| { w.open_overlay("settings", window, cx); if let Some(o) = w.overlay.as_mut() { o.tab = "lsp".into(); } cx.notify(); }))).into_any_element());
+        modal.child(div().h(px(48.)).flex_none().flex().items_center().px(px(16.)).border_b_1().border_color(t.bd).child(div().flex_1().font_weight(FontWeight::SEMIBOLD).child("Language helpers")).child(kbd(t, "esc")))
+            .child(div().id("lh-list").overflow_y_scroll().flex().flex_col().children(body)).into_any_element()
+    }
+
+    // ------------------------------------------------------------------------------------------- Settings
+    /// Settings → Language servers' rows: every helper Tern knows, whether it is here (where the project is), Install,
+    /// its memory, and On / Off.
+    pub fn lsp_settings_rows(&mut self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let root = self.project().map(|p| p.root.clone()).unwrap_or_default();
+        let java = self.lsp.java_home.lock().unwrap().get(&root).cloned().unwrap_or_default();
+        let fresh = self.lang.report.as_ref().is_some_and(|(r, at, _)| *r == root && at.elapsed() < std::time::Duration::from_secs(8));
+        if !fresh && !self.lang.report_pending {
+            self.lang.report_pending = true;
+            let (r2, j2) = (root.clone(), java.clone());
+            cx.spawn(async move |w, cx| {
+                let v = cx.background_executor().spawn(async move { crate::core::lsp_recipes::report_any(&r2, &j2) }).await;
+                let _ = w.update(cx, |w, cx| { w.lang.report_pending = false; w.lang.report = Some((root, std::time::Instant::now(), v)); cx.notify(); });
+            }).detach();
+        }
+        let Some((_, _, v)) = self.lang.report.clone() else { return div().py(px(10.)).text_size(px(13.)).text_color(t.mu).child(if crate::core::remote::is_remote(&self.project().map(|p| p.root.clone()).unwrap_or_default()) { "Asking the other machine…" } else { "Looking for the helpers…" }).into_any_element() };
+        if let Some(e) = v["error"].as_str() { return div().py(px(10.)).text_size(px(13.)).text_color(t.red).child(e.to_string()).into_any_element() }
+        let off = self.saved.settings.lsp_off.clone();
+        // the languages of the open files first (the ones in use), then the rest in Tern's order
+        let used: HashSet<&'static str> = self.editors.docs.keys().filter_map(|p| lsp::lang_info(p)).map(|i| i.group).collect();
+        let mut list = v.as_array().cloned().unwrap_or_default();
+        list.sort_by_key(|r| !used.contains(r["group"].as_str().unwrap_or("")));
+        let rows = list.into_iter().map(|r| {
+            let g = r["group"].as_str().unwrap_or("").to_string();
+            let is_off = off.contains(&g);
+            let inst = &r["install"];
+            let state: (String, gpui_kit::Hsla) = if is_off { ("off".into(), t.fa) }
+                else if inst["state"] == "running" { (inst["step"].as_str().unwrap_or("setting up…").to_string(), t.amber) }
+                else if r["found"].is_string() { ("installed".into(), t.green) }
+                else if inst["state"] == "failed" { (inst["error"].as_str().unwrap_or("the set-up failed").to_string(), t.red) }
+                else if r["missing"].as_str().is_some_and(|m| m.starts_with("not-needed")) { ("only in Laravel projects (artisan)".into(), t.fa) }
+                else if r["missing"].as_str().is_some_and(|m| !m.starts_with("not-installed")) { (r["missing"].as_str().unwrap_or("").to_string(), t.red) }
+                else { ("set up by Tern the first time you open a file of this language".into(), t.mu) };
+            let can_install = !is_off && !r["found"].is_string() && inst["state"] != "running" && lsp::installable(&g) && !r["missing"].as_str().is_some_and(|m| m.starts_with("not-needed")) && r["old"] != true;
+            let (g1, g2) = (g.clone(), g.clone());
+            div().flex().flex_col().gap(px(3.)).border_b_1().border_color(t.bd).py(px(8.))
+                .child(div().flex().items_center().gap(px(10.))
+                    .child(div().flex_1().min_w_0().flex().flex_col().child(div().text_size(px(14.)).text_color(t.tx).child(format!("{} · {}", r["language"].as_str().unwrap_or(""), r["label"].as_str().unwrap_or(""))))
+                        .child(div().relative().child(probe(format!("lsp-state-{g}"))).flex().items_center().gap(px(6.)).text_size(px(12.5)).text_color(state.1).child(div().size(px(7.)).rounded(px(4.)).bg(state.1)).child(state.0)))
+                    .when(can_install, |d| d.child(primary(t).id(SharedString::from(format!("inst-{g}"))).relative().child(probe(format!("inst-{g}"))).flex().items_center().child("Install").on_click(cx.listener(move |w, _, _, cx| w.install_helper(&g1, cx)))))
+                    .child(div().id(SharedString::from(format!("lsp-off-{g}"))).relative().child(probe(format!("lsp-off-{g}"))).cursor_pointer().h(px(26.)).px(px(12.)).flex().items_center().rounded(px(7.)).text_size(px(13.)).bg(t.island2).text_color(if is_off { t.mu } else { t.tx })
+                        .child(if is_off { "Off" } else { "On" }).on_click(cx.listener(move |w, _, _, cx| { let now_off = !w.saved.settings.lsp_off.contains(&g2); w.set_helper_off(&g2, now_off, cx); }))))
+                .child(div().text_size(px(12.)).text_color(t.fa).child(format!("Memory: {}", r["note"].as_str().unwrap_or(""))))
+        }).collect::<Vec<_>>();
+        div().flex().flex_col().children(rows).into_any_element()
+    }
+
+    // ------------------------------------------------------------------------------------------- commands
+    /// Find Usages: the language helper's answer; without one (or none here yet), the name as whole-word text
+    /// matches in the project's files, labelled so.
+    pub fn find_usages(&mut self, path: &str, st: &Entity<EditorState>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(root) = self.project().map(|p| p.root.clone()) else { return };
+        let (text, off) = { let s = st.read(cx); (s.text().clone(), s.cursor()) };
+        let word = word_at(&text, off);
+        let soon = lsp::lang_info(path).and_then(|i| self.lsp.server_soon(&root, path, &self.lsp_tx).map(|s| (s, i)));
+        let pos = lsp_pos(&text, off);
+        let (t, p, r, wd) = (text.to_string(), path.to_string(), root.clone(), word.clone());
+        let ask = cx.background_spawn(async move {
+            if let Some((soon, info)) = soon { if let Some(srv) = soon.get().await {
+                srv.sync(&p, info.lang_id, &t);
+                if let Ok(Ok(v)) = srv.request("textDocument/references", json!({"textDocument": {"uri": lsp::uri_of(&p)}, "position": {"line": pos.line, "character": pos.character}, "context": {"includeDeclaration": true}})).await {
+                    let s = spots(&v); if !s.is_empty() { return Ok((false, s)) }
+                }
+            } }
+            if wd.is_empty() { return Ok((true, vec![])) }
+            crate::core::lsp_files::text_usages(&r, &wd, 1000).map(|h| (true, h.into_iter().map(|h| (h.path, h.line.saturating_sub(1), h.col)).collect()))
+        });
+        cx.spawn_in(window, async move |w, cx| {
+            let r: Result<(bool, Vec<Spot>), String> = ask.await;
+            let _ = w.update_in(cx, |w, window, cx| match r {
+                Err(e) => w.flash(&e, cx),
+                Ok((_, s)) if s.is_empty() => w.flash(&format!("No usages found for “{word}”"), cx),
+                Ok((text, s)) => { let what = if text { format!("Text matches for “{word}” (no language helper answered): every whole-word “{word}” in the project") } else { "usages".into() }; w.show_places(&what, s, window, cx); }
+            });
+        }).detach();
+    }
+    /// Go to Type Declaration (the language helper's `typeDefinition`).
+    pub fn goto_type(&mut self, path: &str, st: &Entity<EditorState>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(root) = self.project().map(|p| p.root.clone()) else { return };
+        let Some(info) = lsp::lang_info(path) else { self.flash("No language helper for this file (see Settings → Language servers)", cx); return };
+        let Some(soon) = self.lsp.server_soon(&root, path, &self.lsp_tx) else { self.flash("The language helper is not running for this file (see the status bar)", cx); return };
+        let (text, off) = { let s = st.read(cx); (s.text().clone(), s.cursor()) };
+        let pos = lsp_pos(&text, off); let (t, p) = (text.to_string(), path.to_string());
+        let ask = cx.background_spawn(async move {
+            let Some(srv) = soon.get().await else { return Err("no language helper".to_string()) };
+            srv.sync(&p, info.lang_id, &t);
+            match srv.request("textDocument/typeDefinition", json!({"textDocument": {"uri": lsp::uri_of(&p)}, "position": {"line": pos.line, "character": pos.character}})).await { Ok(Ok(v)) => Ok(spots(&v)), Ok(Err(e)) => Err(e), Err(_) => Err("the language helper stopped".into()) }
+        });
+        cx.spawn_in(window, async move |w, cx| {
+            let r = ask.await;
+            let _ = w.update_in(cx, |w, window, cx| match r {
+                Err(e) => w.flash(&e, cx),
+                Ok(s) if s.is_empty() => w.flash("No type declaration found here", cx),
+                Ok(s) if s.len() == 1 => { let (p, l, c) = s[0].clone(); w.nav_record(cx); w.jump_to(&p, Jump::At(l as usize + 1, c), window, cx); }
+                Ok(s) => w.show_places("type declarations", s, window, cx),
+            });
+        }).detach();
+    }
+    /// Show Context Actions (⌥⏎ / ⌘.): the language helper's quick fixes and refactorings at the cursor, in the
+    /// editor's own menu (gpui-component's code actions).
+    pub fn context_actions(&mut self, path: &str, st: &Entity<EditorState>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(root) = self.project().map(|p| p.root.clone()) else { return };
+        if lsp::lang_info(path).is_none() { self.flash("No language helper for this file: no quick fixes here", cx); return }
+        if self.lsp.server(&root, path, &self.lsp_tx).is_none() { let t = if self.lsp.starting(&root, path) { "The language helper is starting… try again in a moment" } else { "The language helper is not running for this file (see the status bar)" }; self.flash(t, cx); return }
+        st.update(cx, |s, cx| s.focus(window, cx));
+        window.dispatch_action(Box::new(gpui_component::input::ToggleCodeActions), cx);
+    }
+    /// Reformat Code: the project's formatter (Pint, Prettier, ruff, rustfmt) when it has one; else the language
+    /// helper's formatting when it can (gopls, clangd, jdtls, Intelephense…); else Tern sets up its formatter.
+    pub fn reformat_smart(&mut self, path: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(root) = self.project().map(|p| p.root.clone()) else { return };
+        let srv = self.lsp.server_of(&path).filter(|s| s.can("documentFormattingProvider"));
+        let Some(srv) = srv else { self.reformat_path(path, cx); return };
+        let (r2, p2) = (root.clone(), path.clone());
+        cx.spawn_in(window, async move |w, cx| {
+            // a formatter of the project's own wins (asked where the project is)
+            let has = cx.background_executor().spawn(async move {
+                if crate::core::remote::is_remote(&p2) { crate::core::remote::call(&p2, "formatter_here", json!({"root": r2, "path": p2})).ok().is_some_and(|v| !v.is_null()) }
+                else { crate::core::files::formatters::formatter_for(std::path::Path::new(&r2), std::path::Path::new(&p2)).is_some() }
+            }).await;
+            let _ = w.update_in(cx, |w, window, cx| { if has { w.reformat_path(path, cx); } else { w.format_with_helper(path, srv, window, cx); } });
+        }).detach();
+    }
+    fn format_with_helper(&mut self, path: String, srv: Arc<lsp::Server>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(st) = self.editors.docs.get(&path).map(|d| d.state.clone()) else { return };
+        let Some(info) = lsp::lang_info(&path) else { return };
+        srv.sync(&path, info.lang_id, &st.read(cx).text().to_string());
+        let tab = 4;
+        let rx = srv.request("textDocument/formatting", json!({"textDocument": {"uri": lsp::uri_of(&path)}, "options": {"tabSize": tab, "insertSpaces": true, "trimTrailingWhitespace": true, "insertFinalNewline": true}}));
+        let label = srv.label;
+        cx.spawn_in(window, async move |w, cx| {
+            let r = rx.await;
+            let _ = w.update_in(cx, |w, window, cx| match r {
+                Ok(Ok(v)) => { let edits: Vec<lsp_types::TextEdit> = serde_json::from_value(v).unwrap_or_default(); let n = if edits.is_empty() { 0 } else { w.edit_buffer(&path, &edits, window, cx) }; w.flash(&if n == 0 { format!("Already formatted ({label})") } else { format!("Formatted with {label}") }, cx); }
+                Ok(Err(e)) => w.flash(&e, cx),
+                Err(_) => w.flash("The language helper stopped", cx),
+            });
+        }).detach();
+    }
+    /// A workspace edit (a quick fix, a helper's `workspace/applyEdit`): open files changed in their editor (one undo
+    /// each, unsaved edits kept), the others where they are. How many places changed.
+    pub fn apply_workspace_edit(&mut self, edit: &Value, window: &mut Window, cx: &mut Context<Self>) -> usize {
+        let mut n = 0; let mut far = vec![];
+        for (f, edits) in crate::core::lsp_files::edit_files(edit) { if self.editors.docs.contains_key(&f) { n += self.edit_buffer(&f, &edits, window, cx); } else { far.push((f, edits)); } }
+        if !far.is_empty() {
+            cx.spawn(async move |w, cx| {
+                let r = cx.background_executor().spawn(async move { for (f, e) in far { let _ = crate::core::lsp_files::edit_file(&f, &e); } }).await;
+                let _ = r; let _ = w.update(cx, |w, cx| { w.refresh_git(); cx.notify(); });
+            }).detach();
+        }
+        n
+    }
+}
+
+/// The word at an offset (or just before it).
+pub fn word_at(text: &Rope, off: usize) -> String {
+    text.word_range(off.min(text.len())).or_else(|| text.word_range(off.saturating_sub(1))).map(|r| text.slice(r).to_string()).unwrap_or_default()
+}
+/// A server's Location / Location[] / LocationLink[] as places.
+pub fn spots(v: &Value) -> Vec<Spot> {
+    v.as_array().cloned().unwrap_or_else(|| if v.is_object() { vec![v.clone()] } else { vec![] }).iter().filter_map(|l| {
+        let uri = l["uri"].as_str().or(l["targetUri"].as_str())?; let r = if l["targetSelectionRange"].is_object() { &l["targetSelectionRange"] } else { &l["range"] };
+        Some((lsp::path_of(uri), r["start"]["line"].as_u64()? as u32, r["start"]["character"].as_u64().unwrap_or(0) as u32))
+    }).collect()
+}

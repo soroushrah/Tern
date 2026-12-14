@@ -1,14 +1,20 @@
-//! Tern's shortcuts: Tern's own defaults, with the changes you make in Settings → Shortcuts (saved with your settings).
+//! Tern's shortcuts: one base table (Tern's own keys, "Tern classic"), a preset of the editor you come from on top of
+//! it (VS Code, JetBrains, Sublime Text, Zed: small override tables, like Zed's `base_keymap`), and the changes you
+//! make in Settings → Shortcuts on top of that (saved with your settings).
 use std::collections::{HashMap, HashSet};
 
 pub struct Action { pub id: &'static str, pub title: &'static str, pub keys: Vec<String> }
 
+/// The base table: Tern's own keys ("Tern classic", what Tern had before presets; an existing user keeps exactly these).
 pub const DEFAULTS: &[(&str, &str, &[&str])] = &[
     ("SearchEverywhere", "Search Everywhere", &["shift shift"]), ("GotoFile", "Go to File", &["meta+shift+o"]), ("GotoClass", "Go to Class", &["meta+o"]), ("GotoSymbol", "Go to Symbol", &["meta+alt+o"]),
     ("RecentFiles", "Recent Files", &["meta+e"]), ("GotoAction", "Find Action", &["meta+shift+a"]), ("FindInPath", "Find in Files", &["meta+shift+f"]), ("ReplaceInPath", "Replace in Files", &["meta+shift+r"]), ("Find", "Find in File", &["meta+f"]),
     ("Replace", "Replace in File", &["meta+r"]), ("GotoLine", "Go to Line", &["meta+l"]), ("CommentByLineComment", "Comment Line", &["meta+/"]), ("EditorDuplicate", "Duplicate Line (in the file tree: the files)", &["meta+d"]),
     ("EditorDeleteLine", "Delete Line (in the file tree: files to the Trash)", &["meta+backspace"]), ("EditorSelectWord", "Extend Selection", &["alt+up"]), ("EditorUnSelectWord", "Shrink Selection", &["alt+down"]),
-    ("SelectNextOccurrence", "Select Next Occurrence", &["ctrl+g"]), ("MoveLineUp", "Move Line Up", &["alt+shift+up"]), ("MoveLineDown", "Move Line Down", &["alt+shift+down"]),
+    ("SelectNextOccurrence", "Select Next Occurrence", &["ctrl+g"]),
+    // (the editor's own keys before presets: an action of their own, so a preset can move them)
+    ("AddCursorAbove", "Add Cursor Above", &["meta+alt+up"]), ("AddCursorBelow", "Add Cursor Below", &["meta+alt+down"]),
+    ("MoveLineUp", "Move Line Up", &["alt+shift+up"]), ("MoveLineDown", "Move Line Down", &["alt+shift+down"]),
     ("MoveStatementUp", "Move Statement Up", &["meta+shift+up"]), ("MoveStatementDown", "Move Statement Down", &["meta+shift+down"]), ("EditorJoinLines", "Join Lines", &["ctrl+shift+j"]),
     ("CollapseRegion", "Fold", &["meta+-"]), ("ExpandRegion", "Unfold", &["meta+="]), ("SaveAll", "Save", &["meta+s"]), ("CloseContent", "Close Tab", &["meta+w"]),
     ("PreviousTab", "Previous Tab", &["meta+shift+["]), ("NextTab", "Next Tab", &["meta+shift+]"]), ("Back", "Back", &["meta+alt+left"]), ("Forward", "Forward", &["meta+alt+right"]),
@@ -18,38 +24,146 @@ pub const DEFAULTS: &[(&str, &str, &[&str])] = &[
     ("Tern.SendToClaude", "Send Selection to Claude", &["meta+alt+k"]), ("Tern.AgentMode", "Agent Mode: hide the file tree, give Claude the room", &["meta+alt+a"]),
     ("Tern.NewWorktreeSession", "New Claude Session in a Git Worktree", &["meta+alt+w"]), ("Tern.Run", "Run Tasks (scripts, Capacitor, builds)…", &["ctrl+r"]),
     ("Tern.ToggleClaude", "Toggle Claude Panel", &["meta+`", "meta+2"]), ("Tern.Agents", "Show Agents", &["meta+3"]), ("Tern.Inbox", "Agents Inbox", &["meta+alt+i"]), ("Synchronize", "Reload All from Disk", &["meta+alt+y"]), ("Tern.NewSession", "New Claude Session", &["meta+alt+n"]), ("Tern.SwitchProject", "Switch Project", &["meta+alt+p"]),
-    ("Tern.ReviewChanges", "Review Changes", &["meta+alt+d"]), ("Tern.OpenFolder", "Open Folder…", &[]), ("ShowSettings", "Settings", &["meta+,"]), ("Tern.ToggleTheme", "Toggle Light/Dark Theme", &[]),
+    ("Tern.ReviewChanges", "Review Changes", &["meta+alt+d"]), ("Tern.OpenFolder", "Open Folder…", &[]), ("ShowSettings", "Settings", &["meta+,"]), ("Tern.Keymap", "Keyboard Shortcuts", &[]), ("Tern.ToggleTheme", "Toggle Light/Dark Theme", &[]),
     // the Edit menu's commands, also in Find Action (a tap: no menu bar or keys needed); their keys are the menu's
     ("CloseAllEditorsButActive", "Close Other Tabs", &[]),
+    // (0.8.4) languages: the file's structure, quick fixes, the type's declaration, the project's problems
+    ("FileStructurePopup", "File Structure", &["meta+f12", "ctrl+alt+f"]), ("ShowIntentionActions", "Show Context Actions (Quick Fix)", &["alt+enter"]),
+    ("GotoTypeDeclaration", "Go to Type Declaration", &["ctrl+shift+b"]), ("ActivateProblemsViewToolWindow", "Problems", &["meta+6"]),
     ("EditUndo", "Undo", &[]), ("EditRedo", "Redo", &[]), ("EditCut", "Cut", &[]), ("EditCopy", "Copy", &[]), ("EditPaste", "Paste", &[]), ("EditSelectAll", "Select All", &[]),
 ];
 
+/// The presets: (id, name shown, what it changes on the base). Every key an action gets from its preset replaces that
+/// action's base keys; an action not in the table keeps its base keys where they are free. A key a preset gives to one
+/// action is taken from the action that had it in the base.
+/// Written from the editors' own default keymaps for macOS: VS Code's `keybindings` (MIT), IntelliJ's
+/// "Mac OS X 10.5+" keymap (Apache-2.0), Sublime Text's "Default (OSX).sublime-keymap"; Zed's default macOS keymap (GPL)
+/// was only read, not copied. Every F-key action has a second key without an F-key (Macs use F-keys for brightness and
+/// sound), and keys macOS keeps for itself are never used (see RESERVED; ⌘` cycles a Mac app's windows).
+/// The second keys for F-key actions are the same in every preset: ⌃⌥B definition, ⌃⌥I implementation, ⌃⌥U usages,
+/// ⌃⌥N rename, ⌃⌥E / ⌃⌥⇧E next / previous problem, ⌃` terminal.
+pub const PRESETS: &[(&str, &str, &[(&str, &[&str])])] = &[
+    ("vscode", "VS Code", VSCODE), ("jetbrains", "JetBrains", JETBRAINS), ("sublime", "Sublime Text", SUBLIME), ("zed", "Zed", ZED), ("classic", "Tern classic", &[]),
+];
+/// For a new install (most people come from VS Code); an existing user keeps "classic" until they pick another.
+pub const NEW_INSTALL_PRESET: &str = "vscode";
+
+const VSCODE: &[(&str, &[&str])] = &[
+    ("GotoFile", &["meta+p"]), ("GotoAction", &["meta+shift+p"]), ("GotoClass", &[]), ("GotoSymbol", &["meta+t"]), ("FileStructurePopup", &["meta+shift+o", "ctrl+alt+f"]), ("ShowIntentionActions", &["meta+."]), ("ActivateProblemsViewToolWindow", &["meta+shift+m"]), ("Tern.OpenFolder", &["meta+o"]),
+    ("RecentFiles", &["ctrl+tab"]), ("ReplaceInPath", &["meta+shift+h"]), ("Replace", &["meta+alt+f"]), ("GotoLine", &["ctrl+g"]),
+    ("EditorDuplicate", &["alt+shift+down"]), ("EditorDeleteLine", &["meta+shift+k"]), ("EditorSelectWord", &["ctrl+meta+shift+right"]), ("EditorUnSelectWord", &["ctrl+meta+shift+left"]),
+    ("SelectNextOccurrence", &["meta+d"]), ("MoveLineUp", &["alt+up"]), ("MoveLineDown", &["alt+down"]), ("MoveStatementUp", &[]), ("MoveStatementDown", &[]),
+    ("EditorJoinLines", &["ctrl+j"]), ("CollapseRegion", &["meta+alt+["]), ("ExpandRegion", &["meta+alt+]"]),
+    ("PreviousTab", &["meta+shift+[", "meta+alt+left"]), ("NextTab", &["meta+shift+]", "meta+alt+right"]), ("Back", &["ctrl+-"]), ("Forward", &["ctrl+shift+-"]),
+    ("GotoDeclaration", &["f12", "ctrl+alt+b"]), ("GotoImplementation", &["meta+f12", "ctrl+alt+i"]), ("FindUsages", &["shift+f12", "ctrl+alt+u"]), ("RenameElement", &["f2", "ctrl+alt+n"]),
+    ("ParameterInfo", &["meta+shift+space"]), ("QuickJavaDoc", &["meta+k meta+i"]), ("CodeCompletion", &["ctrl+space", "meta+i"]), ("ReformatCode", &["alt+shift+f"]),
+    ("GotoNextError", &["f8", "ctrl+alt+e"]), ("GotoPreviousError", &["shift+f8", "ctrl+alt+shift+e"]), ("ActivateProjectToolWindow", &["meta+b", "meta+1"]), ("ActivateTerminalToolWindow", &["ctrl+`"]),
+    ("Tern.ToggleClaude", &["meta+escape", "meta+2"]), ("Tern.Keymap", &["meta+k meta+s"]), ("CloseAllEditorsButActive", &["meta+alt+t"]),
+];
+const JETBRAINS: &[(&str, &[&str])] = &[
+    // (File Structure is ⌘F12, as in IntelliJ: its own action since 0.8.4)
+    ("GotoSymbol", &["meta+alt+o"]),
+    // ⌘[ / ⌘] as in IntelliJ (the web view keeps them for its own pages)
+    ("Back", &["meta+[", "meta+alt+left"]), ("Forward", &["meta+]", "meta+alt+right"]),
+    ("QuickJavaDoc", &["ctrl+j", "f1"]), ("CodeCompletion", &["ctrl+space", "alt+escape"]),
+    ("FindUsages", &["alt+f7", "ctrl+alt+u"]), ("RenameElement", &["shift+f6", "ctrl+alt+n"]), ("GotoNextError", &["f2", "ctrl+alt+e"]), ("GotoPreviousError", &["shift+f2", "ctrl+alt+shift+e"]),
+    ("ActivateTerminalToolWindow", &["alt+f12", "ctrl+`"]), ("Tern.ToggleClaude", &["meta+escape", "meta+2"]),
+    // (add a cursor: also double-tap ⌥ and hold it, then ↑ / ↓, as in IntelliJ)
+];
+const SUBLIME: &[(&str, &[&str])] = &[
+    ("GotoFile", &["meta+p", "meta+t"]), ("GotoAction", &["meta+shift+p"]), ("GotoClass", &[]), ("GotoSymbol", &["meta+shift+r"]), ("FileStructurePopup", &["meta+r", "ctrl+alt+f"]), ("Tern.OpenFolder", &["meta+o"]),
+    ("RecentFiles", &["ctrl+tab"]), ("Replace", &["meta+alt+f"]), ("ReplaceInPath", &["meta+alt+shift+f"]), ("GotoLine", &["ctrl+g"]),
+    ("EditorDuplicate", &["meta+shift+d"]), ("EditorDeleteLine", &["ctrl+shift+k"]), ("EditorSelectWord", &["meta+shift+space"]), ("EditorUnSelectWord", &[]),
+    ("SelectNextOccurrence", &["meta+d"]), ("AddCursorAbove", &["ctrl+shift+up"]), ("AddCursorBelow", &["ctrl+shift+down"]),
+    ("MoveLineUp", &["ctrl+meta+up"]), ("MoveLineDown", &["ctrl+meta+down"]), ("MoveStatementUp", &[]), ("MoveStatementDown", &[]),
+    ("EditorJoinLines", &["meta+j"]), ("CollapseRegion", &["meta+alt+["]), ("ExpandRegion", &["meta+alt+]"]),
+    ("PreviousTab", &["meta+shift+[", "meta+alt+left"]), ("NextTab", &["meta+shift+]", "meta+alt+right"]), ("Back", &["ctrl+-"]), ("Forward", &["ctrl+shift+-"]),
+    ("GotoDeclaration", &["f12", "meta+alt+down"]), ("FindUsages", &["shift+f12", "ctrl+alt+u"]), ("RenameElement", &["shift+f6", "ctrl+alt+n"]),
+    ("ParameterInfo", &["ctrl+shift+space"]), ("CodeCompletion", &["ctrl+space", "alt+escape"]),
+    ("GotoNextError", &["f2", "ctrl+alt+e"]), ("GotoPreviousError", &["shift+f2", "ctrl+alt+shift+e"]),
+    ("ActivateProjectToolWindow", &["meta+k meta+b", "meta+1"]), ("ActivateTerminalToolWindow", &["alt+f12", "ctrl+`"]), ("Tern.Run", &["meta+b"]),
+    ("Tern.ToggleClaude", &["meta+escape", "meta+2"]),
+];
+const ZED: &[(&str, &[&str])] = &[
+    ("GotoFile", &["meta+p"]), ("GotoAction", &["meta+shift+p"]), ("GotoClass", &[]), ("GotoSymbol", &["meta+t"]), ("FileStructurePopup", &["meta+shift+o", "ctrl+alt+f"]), ("ShowIntentionActions", &["meta+."]), ("ActivateProblemsViewToolWindow", &["meta+shift+m"]), ("Tern.OpenFolder", &["meta+o"]),
+    ("RecentFiles", &["ctrl+tab"]), ("ReplaceInPath", &["meta+shift+h"]), ("Replace", &["meta+alt+f"]), ("GotoLine", &["ctrl+g"]),
+    ("EditorDuplicate", &["alt+shift+down"]), ("EditorDeleteLine", &["meta+shift+k"]), ("EditorSelectWord", &["ctrl+shift+right"]), ("EditorUnSelectWord", &["ctrl+shift+left"]),
+    ("SelectNextOccurrence", &["meta+d"]), ("MoveLineUp", &["alt+up"]), ("MoveLineDown", &["alt+down"]), ("MoveStatementUp", &[]), ("MoveStatementDown", &[]),
+    ("EditorJoinLines", &["ctrl+j"]), ("CollapseRegion", &["meta+alt+["]), ("ExpandRegion", &["meta+alt+]"]),
+    ("PreviousTab", &["meta+shift+[", "meta+alt+left"]), ("NextTab", &["meta+shift+]", "meta+alt+right"]), ("Back", &["ctrl+-"]), ("Forward", &["ctrl+shift+-"]),
+    ("GotoDeclaration", &["f12", "ctrl+alt+b"]), ("GotoImplementation", &["shift+f12", "ctrl+alt+i"]), ("FindUsages", &["alt+shift+f12", "ctrl+alt+u"]), ("RenameElement", &["f2", "ctrl+alt+n"]),
+    ("ParameterInfo", &["meta+i"]), ("QuickJavaDoc", &["meta+k meta+i"]), ("CodeCompletion", &["ctrl+space", "alt+escape"]), ("ReformatCode", &["meta+shift+i"]),
+    ("GotoNextError", &["f8", "ctrl+alt+e"]), ("GotoPreviousError", &["shift+f8", "ctrl+alt+shift+e"]), ("ActivateProjectToolWindow", &["meta+b", "meta+1"]), ("ActivateTerminalToolWindow", &["ctrl+`"]),
+    ("Tern.ToggleClaude", &["meta+escape", "meta+2"]), ("Tern.Keymap", &["meta+k meta+s"]), ("CloseAllEditorsButActive", &["meta+alt+t"]),
+];
+
+/// Keys macOS keeps for itself: never in a preset, and refused when you record one. (⌘` too, except in Tern classic,
+/// which keeps it for Toggle Claude as before.)
+pub const RESERVED: &[(&str, &str)] = &[
+    ("meta+space", "Spotlight"), ("ctrl+meta+space", "the emoji viewer"), ("meta+tab", "switching apps"), ("meta+`", "switching this app's windows"), ("meta+h", "Hide Tern"), ("meta+alt+h", "Hide Others"),
+    ("meta+m", "Minimize"), ("meta+q", "Quit"), ("ctrl+meta+q", "Lock Screen"), ("meta+alt+escape", "Force Quit"), ("meta+shift+3", "screenshots"), ("meta+shift+4", "screenshots"), ("meta+shift+5", "screenshots"),
+    ("ctrl+left", "switching Spaces"), ("ctrl+right", "switching Spaces"), ("ctrl+up", "Mission Control"), ("ctrl+down", "App Exposé"), ("ctrl+meta+d", "Look Up"), ("meta+f5", "VoiceOver"), ("meta+alt+f5", "Accessibility"),
+];
+/// What macOS does with a key it keeps for itself (None: the key is free).
+pub fn reserved(combo: &str) -> Option<&'static str> { let c = canon(combo); RESERVED.iter().find(|r| r.0 == c).map(|r| r.1) }
+
+pub fn preset_table(id: &str) -> &'static [(&'static str, &'static [&'static str])] { PRESETS.iter().find(|p| p.0 == id).map(|p| p.2).unwrap_or(&[]) }
+pub fn preset_name(id: &str) -> &'static str { PRESETS.iter().find(|p| p.0 == id).map(|p| p.1).unwrap_or("Tern classic") }
+/// A preset id as saved (an unknown or missing one is Tern classic).
+pub fn preset_id(id: Option<&str>) -> &'static str { id.and_then(|i| PRESETS.iter().find(|p| p.0 == i)).map(|p| p.0).unwrap_or("classic") }
+
 const MOD_ORDER: [&str; 4] = ["ctrl", "meta", "alt", "shift"];
 fn modname(p: &str) -> Option<&'static str> { Some(match p.to_lowercase().as_str() { "control" | "ctrl" => "ctrl", "meta" | "cmd" | "command" => "meta", "alt" | "option" => "alt", "shift" => "shift", _ => return None }) }
+fn canon_one(combo: &str) -> String {
+    // "meta++" would split oddly: a trailing '+' is the key itself
+    let (mods, key) = match combo.strip_suffix("++") { Some(m) => (m, "+"), None => match combo.rfind('+') { Some(i) if i + 1 < combo.len() => (&combo[..i], &combo[i + 1..]), _ => ("", combo) } };
+    let parts: Vec<&str> = mods.split('+').filter(|p| !p.is_empty()).collect();
+    let mut out: Vec<&str> = MOD_ORDER.iter().copied().filter(|m| parts.iter().any(|p| modname(p) == Some(m))).collect(); let k = key.to_lowercase(); out.push(&k); out.join("+")
+}
+/// One shortcut in Tern's form: modifiers in a fixed order ("ctrl+meta+alt+shift+key"); a chord is its steps with a
+/// space between ("meta+k meta+s"); "shift shift" is a double Shift.
 pub fn canon(combo: &str) -> String {
     if combo == "shift shift" { return combo.into() }
-    let mut parts: Vec<&str> = combo.split('+').collect(); let key = parts.pop().unwrap_or("");
-    let mut out: Vec<&str> = MOD_ORDER.iter().copied().filter(|m| parts.contains(m)).collect(); out.push(key); out.join("+")
+    combo.split_whitespace().map(canon_one).collect::<Vec<_>>().join(" ")
 }
-/// buildKeymap: the user's keymap wins; Tern's fallbacks only where the shortcut is free.
-pub fn build(overrides: &HashMap<String, Vec<String>>) -> Vec<Action> {
+pub fn is_chord(combo: &str) -> bool { combo != "shift shift" && combo.contains(' ') }
+/// An F-key shortcut (F1–F19): Macs use those keys for brightness and sound unless fn is held.
+pub fn is_fkey(combo: &str) -> bool { combo.split_whitespace().any(|s| { let k = s.rsplit('+').next().unwrap_or(""); k.len() >= 2 && k.starts_with('f') && k[1..].chars().all(|c| c.is_ascii_digit()) }) }
+
+/// The keymap of a preset with your changes: your keys win; then the preset's; then Tern's base keys where they are free.
+pub fn build_for(preset: &str, overrides: &HashMap<String, Vec<String>>) -> Vec<Action> {
     let registered: HashSet<&str> = DEFAULTS.iter().map(|a| a.0).collect();
     let mut used: HashSet<String> = overrides.iter().filter(|(id, _)| registered.contains(id.as_str())).flat_map(|(_, v)| v.iter().map(|c| canon(c))).collect();
+    let mut from_preset: HashMap<&str, Vec<String>> = HashMap::new();
+    for (id, keys) in preset_table(preset) {
+        if overrides.contains_key(*id) { continue }
+        let ks: Vec<String> = keys.iter().map(|c| canon(c)).filter(|c| !used.contains(c)).collect();
+        for k in &ks { used.insert(k.clone()); }
+        from_preset.insert(id, ks);
+    }
     DEFAULTS.iter().map(|(id, title, keys)| {
         if let Some(o) = overrides.get(*id) { return Action { id, title, keys: o.iter().map(|c| canon(c)).collect() } }
+        if let Some(p) = from_preset.remove(id) { return Action { id, title, keys: p } }
         let ks: Vec<String> = keys.iter().map(|c| canon(c)).filter(|c| !used.contains(c)).collect();
         for k in &ks { used.insert(k.clone()); }
         Action { id, title, keys: ks }
     }).collect()
 }
+/// buildKeymap of Tern classic: the user's keymap wins; Tern's fallbacks only where the shortcut is free.
+#[cfg(test)] pub fn build(overrides: &HashMap<String, Vec<String>>) -> Vec<Action> { build_for("classic", overrides) }
+/// An action's keys in a preset, without your changes (what Reset brings back).
+pub fn preset_keys(preset: &str, id: &str) -> Vec<String> { build_for(preset, &HashMap::new()).into_iter().find(|a| a.id == id).map(|a| a.keys).unwrap_or_default() }
+/// "VS Code keys" / "JetBrains keys · 3 changed"
+pub fn source(preset: &str, changed: usize) -> String { let p = preset_name(preset); if changed == 0 { format!("{p} keys") } else { format!("{p} keys · {changed} changed") } }
 /// Tern's shortcuts with your changes (Settings → Shortcuts), read from the saved settings.
-pub fn load() -> (Vec<Action>, String) { let o = user_overrides(); let n = o.len(); (build(&o), if n == 0 { "Tern's defaults".into() } else { format!("{n} changed") }) }
-pub fn user_overrides() -> HashMap<String, Vec<String>> {
-    std::fs::read_to_string(super::store::state_path()).ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
-        .and_then(|v| serde_json::from_value(v["settings"]["shortcuts"].clone()).ok()).unwrap_or_default()
+pub fn load() -> (Vec<Action>, String) {
+    let v = std::fs::read_to_string(super::store::state_path()).ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok()).unwrap_or_default();
+    let o: HashMap<String, Vec<String>> = serde_json::from_value(v["settings"]["shortcuts"].clone()).unwrap_or_default();
+    let p = preset_id(v["settings"]["keymapPreset"].as_str());
+    (build_for(p, &o), source(p, o.len()))
 }
 /// A key press while recording a shortcut → "meta+shift+o"; None for a lone modifier. A shortcut needs ⌘, ⌃ or ⌥
-/// (or is an F-key), so plain typing never triggers one.
+/// (or is an F-key), so plain typing never triggers one; keys macOS keeps for itself are refused.
 pub fn from_keystroke(ctrl: bool, meta: bool, alt: bool, shift: bool, key: &str) -> Option<Result<String, String>> {
     let k = key.to_lowercase();
     if ["shift", "control", "alt", "platform", "function", "capslock", ""].contains(&k.as_str()) { return None }
@@ -57,17 +171,19 @@ pub fn from_keystroke(ctrl: bool, meta: bool, alt: bool, shift: bool, key: &str)
     if !(ctrl || meta || alt || fkey) { return Some(Err("Use ⌘, ⌃ or ⌥ with a key (or an F-key)".into())) }
     let mut parts = vec![]; if ctrl { parts.push("ctrl") } if meta { parts.push("meta") } if alt { parts.push("alt") } if shift { parts.push("shift") }
     parts.push(&k);
-    Some(Ok(canon(&parts.join("+"))))
+    let c = canon(&parts.join("+"));
+    if let Some(what) = reserved(&c) { return Some(Err(format!("{} belongs to macOS ({what}): choose another", label(&c)))) }
+    Some(Ok(c))
 }
-/// "meta+shift+o" → GPUI keystroke "cmd-shift-o"
+/// "meta+shift+o" → GPUI keystroke "cmd-shift-o" (a chord: "cmd-k cmd-s")
 pub fn to_gpui(combo: &str) -> Option<String> {
-    if combo == "shift shift" || combo.is_empty() { return None }
-    Some(combo.split('+').map(|p| match p { "meta" => "cmd", "ctrl" => "ctrl", "alt" => "alt", "shift" => "shift", k => k }).collect::<Vec<_>>().join("-"))
+    if combo == "shift shift" || combo.trim().is_empty() { return None }
+    Some(combo.split_whitespace().map(|s| s.split('+').map(|p| match p { "meta" => "cmd", "ctrl" => "ctrl", "alt" => "alt", "shift" => "shift", k => k }).collect::<Vec<_>>().join("-")).collect::<Vec<_>>().join(" "))
 }
-/// "meta+shift+o" → "⌘⇧O"
+/// "meta+shift+o" → "⌘⇧O"; a chord "⌘K ⌘S"
 pub fn label(combo: &str) -> String {
     if combo == "shift shift" { return "⇧⇧".into() }
-    combo.split('+').map(|p| match p { "ctrl" => "⌃".into(), "alt" => "⌥".into(), "shift" => "⇧".into(), "meta" => "⌘".into(), "backspace" => "⌫".into(), "enter" => "⏎".into(), "up" => "↑".into(), "down" => "↓".into(), "left" => "←".into(), "right" => "→".into(), "escape" => "⎋".into(), k => k.to_uppercase() }).collect()
+    combo.split_whitespace().map(|s| s.split('+').map(|p| match p { "ctrl" => "⌃".into(), "alt" => "⌥".into(), "shift" => "⇧".into(), "meta" => "⌘".into(), "backspace" => "⌫".into(), "enter" => "⏎".into(), "up" => "↑".into(), "down" => "↓".into(), "left" => "←".into(), "right" => "→".into(), "escape" => "⎋".into(), "space" => "Space".into(), "tab" => "⇥".into(), k => k.to_uppercase() }).collect::<String>()).collect::<Vec<_>>().join(" ")
 }
 
 #[cfg(test)]
@@ -92,5 +208,73 @@ mod tests {
         assert_eq!(from_keystroke(false, false, false, false, "f5"), Some(Ok("f5".into())));
         assert!(matches!(from_keystroke(false, false, false, true, "a"), Some(Err(_))), "plain typing is not a shortcut");
         assert_eq!(from_keystroke(false, true, false, false, "shift"), None, "a lone modifier: keep listening");
+    }
+    fn key_of(map: &[Action], id: &str) -> Vec<String> { map.iter().find(|a| a.id == id).unwrap().keys.clone() }
+    fn holder(map: &[Action], key: &str) -> Option<&'static str> { map.iter().find(|a| a.keys.iter().any(|k| k == key)).map(|a| a.id) }
+    /// Tern classic is exactly the keys Tern had before presets (an existing user's keys never change by themselves).
+    #[test]
+    fn tern_classic_is_todays_keys() {
+        let m = build_for("classic", &HashMap::new());
+        for (id, _, keys) in DEFAULTS { assert_eq!(key_of(&m, id), keys.iter().map(|k| canon(k)).collect::<Vec<_>>(), "{id}"); }
+        assert_eq!(holder(&m, "meta+shift+o"), Some("GotoFile")); assert_eq!(holder(&m, "meta+p"), Some("ParameterInfo"));
+        assert_eq!(holder(&m, "meta+`"), Some("Tern.ToggleClaude"), "classic keeps ⌘` as before");
+        assert_eq!(preset_id(None), "classic", "no preset saved: classic"); assert_eq!(preset_id(Some("nonsense")), "classic");
+    }
+    #[test]
+    fn the_vs_code_preset_has_vs_codes_keys() {
+        let m = build_for("vscode", &HashMap::new());
+        for (k, id) in [("meta+p", "GotoFile"), ("meta+shift+p", "GotoAction"), ("meta+shift+f", "FindInPath"), ("meta+shift+h", "ReplaceInPath"), ("f12", "GotoDeclaration"), ("shift+f12", "FindUsages"), ("f2", "RenameElement"),
+            ("meta+d", "SelectNextOccurrence"), ("alt+up", "MoveLineUp"), ("meta+shift+k", "EditorDeleteLine"), ("ctrl+g", "GotoLine"), ("meta+t", "GotoSymbol"), ("meta+k meta+s", "Tern.Keymap"), ("ctrl+-", "Back"), ("meta+b", "ActivateProjectToolWindow"), ("ctrl+`", "ActivateTerminalToolWindow")] {
+            assert_eq!(holder(&m, k), Some(id), "{k}");
+        }
+        assert!(key_of(&m, "MoveStatementUp").is_empty(), "⌘⇧↑ selects to the top in VS Code");
+        assert!(key_of(&m, "GotoClass").is_empty(), "⌘O opens a folder");
+    }
+    #[test]
+    fn the_jetbrains_preset_fixes_the_old_differences() {
+        let m = build_for("jetbrains", &HashMap::new());
+        for (k, id) in [("meta+shift+f", "FindInPath"), ("meta+shift+r", "ReplaceInPath"), ("meta+f12", "FileStructurePopup"), ("alt+enter", "ShowIntentionActions"), ("meta+[", "Back"), ("meta+]", "Forward"), ("meta+b", "GotoDeclaration"), ("meta+d", "EditorDuplicate"), ("meta+shift+o", "GotoFile"), ("alt+f7", "FindUsages"), ("shift+f6", "RenameElement")] {
+            assert_eq!(holder(&m, k), Some(id), "{k}");
+        }
+    }
+    /// Every preset: no key twice, no key macOS keeps (⌘` neither, except classic), and every F-key action also has a
+    /// key without an F-key.
+    #[test]
+    fn every_preset_is_safe_on_a_mac() {
+        for (p, name, table) in PRESETS {
+            let m = build_for(p, &HashMap::new());
+            let mut seen = HashSet::new();
+            for a in &m { for k in &a.keys { assert!(seen.insert(k.clone()), "{name}: {k} twice"); if *p != "classic" || k != "meta+`" { assert!(reserved(k).is_none(), "{name}: {k} is macOS's ({})", a.id); } } }
+            // (Tern classic is exactly the keys before presets: its F-key actions are reached by Find Action and the menus)
+            if *p != "classic" { for a in &m { if a.keys.iter().any(|k| is_fkey(k)) { assert!(a.keys.iter().any(|k| !is_fkey(k)), "{name}: {} has only F-keys", a.id); } } }
+            for (id, _) in table.iter() { assert!(DEFAULTS.iter().any(|d| d.0 == *id), "{name}: unknown action {id}"); }
+            if ["vscode", "jetbrains"].contains(p) { assert!(holder(&m, "meta+`").is_none(), "{name}: ⌘` is the system's"); }
+        }
+    }
+    #[test]
+    fn your_changes_win_over_the_preset() {
+        let mut o = HashMap::new();
+        o.insert("GotoLine".to_string(), vec!["meta+p".to_string()]);
+        let m = build_for("vscode", &o);
+        assert_eq!(key_of(&m, "GotoLine"), vec!["meta+p"]);
+        assert!(key_of(&m, "GotoFile").is_empty(), "the preset's holder gives the key up");
+        assert_eq!(preset_keys("vscode", "GotoFile"), vec!["meta+p"], "Reset brings the preset's key back");
+        assert_eq!(source("vscode", 1), "VS Code keys · 1 changed");
+    }
+    #[test]
+    fn chords_are_shortcuts_too() {
+        assert_eq!(canon("cmd+k  cmd+s"), "meta+k meta+s");
+        assert_eq!(canon("shift+ctrl+K"), "ctrl+shift+k");
+        assert_eq!(to_gpui("meta+k meta+s").as_deref(), Some("cmd-k cmd-s"));
+        assert_eq!(label("meta+k meta+s"), "⌘K ⌘S");
+        assert!(is_chord("meta+k meta+i") && !is_chord("shift shift") && !is_chord("meta+p"));
+        assert!(is_fkey("shift+f12") && !is_fkey("meta+f"));
+    }
+    #[test]
+    fn keys_macos_keeps_are_refused() {
+        assert!(matches!(from_keystroke(false, true, false, false, "h"), Some(Err(e)) if e.contains("macOS")));
+        assert!(matches!(from_keystroke(true, false, false, false, "left"), Some(Err(_))));
+        assert!(matches!(from_keystroke(false, true, false, false, "space"), Some(Err(_))));
+        assert_eq!(from_keystroke(false, true, false, false, "escape"), Some(Ok("meta+escape".into())));
     }
 }

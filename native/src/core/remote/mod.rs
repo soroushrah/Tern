@@ -6841,7 +6841,7 @@ mod helper_tests {
         for _ in 0..200 { c = findex::rank_any(&root, false, &ask("UserController", "classes")).unwrap(); if c["classes"].as_array().is_some_and(|a| !a.is_empty()) { break } std::thread::sleep(std::time::Duration::from_millis(20)); }
         assert_eq!(c["classes"][0]["name"], "UserController", "{c}");
         // Find in Files there, read page by page; the paths come back as the other machine's
-        let id = textfind::start_any(&root, "test", &textfind::Opts { q: "needle".into(), ..Default::default() }).unwrap();
+        let id = textfind::start_any(&root, "test", 0, &textfind::Opts { q: "needle".into(), ..Default::default() }).unwrap();
         let mut hits: Vec<textfind::Hit> = vec![];
         for _ in 0..500 { let p = textfind::poll_any(&root, id, hits.len()).unwrap(); hits.extend(serde_json::from_value::<Vec<textfind::Hit>>(p["hits"].clone()).unwrap()); if p["done"] == true { break } std::thread::sleep(std::time::Duration::from_millis(10)); }
         assert_eq!(hits.len(), 300);
@@ -6854,7 +6854,15 @@ mod helper_tests {
         textfind::undo_any(&root, r["token"].as_u64().unwrap()).unwrap();
         assert!(std::fs::read_to_string(d.join("src/f0.rs")).unwrap().contains("needle"), "undone there");
         // errors are said
-        assert!(textfind::start_any(&root, "test", &textfind::Opts { q: "(".into(), regex: true, ..Default::default() }).unwrap_err().contains("regular expression"));
+        assert!(textfind::start_any(&root, "test", 0, &textfind::Opts { q: "(".into(), regex: true, ..Default::default() }).unwrap_err().contains("regular expression"));
+        // (review 0.8.2 #3) the window's numbers reach the other machine: an older start arriving late is refused there
+        let newer = textfind::start_any(&root, "test-seq", textfind::next_seq() + 1000, &textfind::Opts { q: "needle".into(), ..Default::default() }).unwrap();
+        assert!(textfind::start_any(&root, "test-seq", 1, &textfind::Opts { q: "needle".into(), ..Default::default() }).is_err());
+        assert!(textfind::poll_any(&root, newer, 0).is_ok(), "the newer search still runs there");
+        // (review 0.8.2 #6) open files are searched only where the search there looks
+        let d_root = d.to_string_lossy().to_string();
+        let php = textfind::Opts { q: "x".into(), mask: "*.php".into(), ..Default::default() };
+        assert_eq!(textfind::scope_any(&root, &php, vec![format!("{root}/src/app/UserController.php"), format!("{root}/src/f0.rs")]), vec![format!("{root}/src/app/UserController.php")], "({d_root})");
         assert!(textfind::poll_any(&root, 987_654, 0).is_err(), "a search that is gone is an error, not an empty list");
         let _ = std::fs::remove_dir_all(&home.dir);
     }
@@ -6960,6 +6968,46 @@ while True:
 #[cfg(test)]
 mod lsp_there_tests {
     use crate::core::lsp_files;
+    /// 0.8.4 (plan phase 3): without a language server, a remote project's structure (File Structure, breadcrumbs),
+    /// ⌘-click through Composer's rules, Laravel's extra helper, Settings' helper list and a helper's memory are all
+    /// read on that machine; the device sends a question (and an unsaved file's text) and gets the answer.
+    #[test]
+    fn structure_resolvers_and_helpers_of_a_remote_project_run_there() {
+        let _g = super::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let home = super::testkit::home("lang-there", "/usr/bin/false");
+        let d = std::fs::canonicalize(&home.dir).unwrap().join("app"); std::fs::create_dir_all(d.join("app/Models")).unwrap(); std::fs::create_dir_all(d.join("app/Http")).unwrap();
+        std::fs::write(d.join("composer.json"), r#"{"autoload": {"psr-4": {"App\\": "app/"}}}"#).unwrap();
+        std::fs::write(d.join("artisan"), "").unwrap();
+        std::fs::write(d.join("app/Models/User.php"), "<?php\nnamespace App\\Models;\n\nclass User\n{\n    public function name() {}\n}\n").unwrap();
+        let ctl = "<?php\nnamespace App\\Http;\n\nuse App\\Models\\User;\n\nclass Home\n{\n    public function show() { return new User(); }\n}\n";
+        std::fs::write(d.join("app/Http/Home.php"), ctl).unwrap();
+        let hp = d.to_string_lossy().to_string();
+        let root = super::join(&home.id, &hp);
+        let user = format!("{root}/app/Models/User.php");
+        // the structure, of the file as saved there, and of unsaved text
+        let o = crate::core::outline::outline_any(&user, None).unwrap();
+        assert_eq!(o.iter().map(|i| (i.name.as_str(), i.depth)).collect::<Vec<_>>(), vec![("User", 0), ("name", 1)]);
+        let o = crate::core::outline::outline_any(&user, Some("<?php\nclass Draft {}\n")).unwrap();
+        assert_eq!(o[0].name, "Draft");
+        // ⌘-click on `User` in Home.php: Composer's rule there, the path as this machine names it
+        let li = ctl.lines().position(|l| l.contains("new User")).unwrap() as u32;
+        let col = ctl.lines().nth(li as usize).unwrap().find("User()").unwrap() as u32 + 1;
+        let defs = lsp_files::definitions_at(&root, &format!("{root}/app/Http/Home.php"), ctl, li, col, "User");
+        assert_eq!(defs.iter().map(|x| (x.path.clone(), x.line)).collect::<Vec<_>>(), vec![(user.clone(), 4)]);
+        // Laravel LSP for this Laravel project, decided there; Settings' list from there
+        assert_eq!(super::call_as::<Vec<String>>(&root, "lsp_extras", serde_json::json!({"root": root, "path": format!("{root}/app/Http/Home.php")})).unwrap(), vec!["laravel"]);
+        let rep = crate::core::lsp_recipes::report_any(&root, "");
+        assert!(rep.as_array().is_some_and(|a| a.iter().any(|r| r["group"] == "laravel") && a.iter().any(|r| r["group"] == "go")), "{rep}");
+        assert_eq!(super::call_as::<crate::core::lsp_recipes::InstallState>(&root, "lsp_install_state", serde_json::json!({"group": "go"})).unwrap().state, "none");
+        // a helper's memory, read where it runs
+        let bin = crate::core::lsp::fake::server("lang-there");
+        let (_w, _r) = super::proc_open("lsp-php-mem1", &root, &bin.to_string_lossy(), &[]).unwrap();
+        let mut kb = vec![None];
+        for _ in 0..100 { kb = super::call_as::<Vec<Option<u64>>>(&root, "proc_rss", serde_json::json!({"tids": ["lsp-php-mem1"]})).unwrap(); if kb[0].is_some() { break } std::thread::sleep(std::time::Duration::from_millis(30)); }
+        assert!(kb[0].is_some_and(|k| k > 0), "{kb:?}");
+        super::proc_kill("lsp-php-mem1");
+        let _ = std::fs::remove_dir_all(&home.dir); let _ = std::fs::remove_dir_all(bin.parent().unwrap());
+    }
     /// 0.8.2 (audit 3 / 6): the language features of a project on another machine work there. Its language server
     /// hears about files changed on that machine's disk from that machine itself (Claude, git, a terminal there; no
     /// device needs to be connected), once it is initialized; a rename's edits to files not open, a name's

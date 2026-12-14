@@ -9,14 +9,8 @@ use gpui_kit::{div, AnyElement, App, Context, Entity, FontWeight, SharedString, 
 use crate::ui::kit::px;
 use std::collections::HashMap;
 
-/// The editor's language name for a file kind (tree-sitter grammars bundled with gpui-component).
-pub fn language_for(path: &str) -> &'static str {
-    match fsx::kind_of(path) {
-        "php" => "php", "blade" | "html" | "xml" | "vue" => "html", "java" => "java", "kt" => "kotlin", "js" => "javascript", "ts" => "typescript", "tsx" => "tsx",
-        "py" => "python", "rs" => "rust", "json" => "json", "md" => "markdown", "yml" => "yaml", "sql" => "sql", "toml" => "toml", "css" => "css", "sh" | "env" | "props" => "bash",
-        _ => "text",
-    }
-}
+/// The editor's grammar for a file (tree-sitter grammars bundled with gpui-component: core/fsx.rs language_of).
+pub fn language_for(path: &str) -> &'static str { fsx::language_of(path).0 }
 
 pub struct Doc { pub state: Entity<EditorState>, pub saved: String, _sub: Subscription,
     /** whether the text differs from `saved`, known for this very text (the editor's rope, shared: any edit or new
@@ -172,5 +166,20 @@ pub fn crumbs(t: &Theme, root: &str, active: &str) -> AnyElement {
 }
 
 pub fn editor_view(state: &Entity<EditorState>, font_size: f32) -> AnyElement {
-    div().flex_1().min_h_0().font_family(MONO).text_size(px(font_size)).child(Editor::new(state).bordered(false).h_full()).into_any_element()
+    // (⌘-click adds a cursor when Settings → Shortcuts says so: ui/keys.rs)
+    crate::ui::keys::cmd_click(div().id("code-editor").relative().child(crate::ui::kit::probe("code-editor")).flex_1().min_h_0().font_family(MONO).text_size(px(font_size)).child(Editor::new(state).bordered(false).h_full())).into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    /// Every grammar a file can get is one gpui-component has (a name it does not know would be plain text).
+    #[test]
+    fn every_language_name_has_its_grammar() {
+        let reg = gpui_component::highlighter::LanguageRegistry::singleton();
+        for f in ["a.go", "a.c", "a.cpp", "a.cs", "a.rb", "a.swift", "a.svelte", "a.scss", "Dockerfile", "Makefile", "a.lua", "a.zig", "a.ex", "a.graphql", "a.proto", "a.diff",
+            "CMakeLists.txt", "a.erb", "a.php", "a.ts", "a.tsx", "a.js", "a.py", "a.rs", "a.java", "a.kt", "a.json", "a.md", "a.yml", "a.sql", "a.toml", "a.css", "a.sh", "a.html"] {
+            let g = super::language_for(&format!("/p/{f}"));
+            assert!(reg.language(g).is_some_and(|c| c.language.is_some()), "{f}: no grammar {g}");
+        }
+    }
 }

@@ -132,6 +132,16 @@ When a new bug is reported and fixed, add it here in the same change.
 45. **Redraws stay cheap.** Settings never looks for language servers at each redraw (rustup ~45 ms each time), and the
     unsaved dots never copy every tab's text per frame. Tests: `redraws_do_not_copy_tabs_or_look_for_servers`,
     `settings_looks_for_servers_once_in_a_while`.
+66. **Typing never waits for a language server to be looked for or started** (review 0.8.2): every hover and completion
+    asked for its server on the window's thread; a missing one was looked for again there every 30 s (`rustup which`,
+    ~45 ms) and a failed one started there every 2 minutes. Both run in the background; a request asked meanwhile is
+    answered when the server runs. Test: `a_server_is_looked_for_and_started_off_the_callers_thread`.
+67. **Several edits of a server at one place keep their order** (two imports added at one line came out reversed), in
+    open editors and on disk. Test: `edits_at_one_place_keep_their_order`.
+68. **Changes on disk keep reaching every language server**: one server's end stopped the folder's watcher another
+    server or the other machine's file tree still used, a server on another machine could miss its watcher at start,
+    and lost changes (a huge checkout) were never told. Tests: `a_watcher_stays_while_anyone_uses_it`,
+    `after_lost_changes_the_server_hears_what_changed_since`.
 
 ## Search (0.8.2, plans/ide-audit.md §2)
 
@@ -167,3 +177,70 @@ When a new bug is reported and fixed, add it here in the same change.
     `sx_replace_in_files_previews_and_keeps_unsaved_edits`, `replacing_checks_each_match_and_can_be_undone`.
 58. **A remote project's search runs on its machine; only the top rows come** (the whole index, 30 MB on 66k files, was
     sent on every opening and failed silently past the message limit). Test: `search_runs_on_the_other_mac_and_only_the_top_rows_come`.
+59. **Names in any script never crash search** (review 0.8.2): a file or symbol whose name starts with a letter of more
+    than one byte (`ü.txt`, `گزارش.md`, `ÜberController`, found by `u`) crashed the ranking, and the app with it (Search
+    Everywhere, Go to File, Find Action). Test: `names_with_accents_and_other_scripts_never_crash_the_ranking`.
+60. **Another tab of the popup keeps its rows**: Find in Files still running replaced the Files tab's rows with its
+    matches; leaving the Text tab stops the search. Test: `sx_another_tab_while_find_in_files_runs_keeps_its_rows`.
+61. **A late older search never stops a newer one** on the project's machine (it runs a device's calls side by side:
+    "This search is no longer running" for the newest query). Tests: `an_older_start_arriving_late_never_stops_a_newer_search`,
+    `search_runs_on_the_other_mac_and_only_the_top_rows_come`.
+62. **Unsaved open files follow the file mask and .gitignore** (they were searched, and replaced, whatever the mask
+    said). Tests: `sx_unsaved_open_files_follow_the_file_mask`, `open_files_are_searched_only_where_the_search_looks`.
+63. **Line 1 of a file with a byte order mark** is found and replaced at the right column (it was one off: Replace left
+    it as "changed meanwhile" and opening it selected the wrong characters). Test: `a_byte_order_mark_counts_as_in_the_file`.
+64. **A huge match never breaks the results** (`.*` over a minified bundle: 16 MB per match, a remote page over the
+    message limit): it is listed short and not replaced, and a page always fits. Test:
+    `long_matches_are_listed_short_and_a_page_always_fits`.
+65. **Searches and undos are their owner's**, and Replace stays in the project: another member could poll, stop or undo
+    them (numbers counted up), and paths with `..` or links leading out were written. Test:
+    `searches_and_undos_belong_to_who_started_them_and_replace_stays_in_the_project`.
+
+## Keys (0.8.2, plans/ide-plan.md phase 2, plans/ide-audit.md §4)
+
+66. **An existing user's keys never change by themselves.** A state without a keymap preset is Tern classic, exactly the
+    keys before presets; only a new install gets VS Code (and the "Where do you come from?" card, once). Tests:
+    `tern_classic_is_todays_keys` (core and UI), `an_existing_users_keys_never_change_by_themselves`.
+67. **Find in Files is ⌘⇧F in every preset** (VS Code, JetBrains, Sublime Text, Zed; Tern classic too), and Replace in
+    Files ⌘⇧R in JetBrains (it was ⌃⇧F / missing, as in no JetBrains keymap). Tests: `the_jetbrains_preset_fixes_the_old_differences`,
+    `vs_code_keys_open_go_to_file_and_find_in_files`.
+68. **A VS Code person's keys do what VS Code does**: ⌘P Go to File (not Parameter Info), ⌘D next occurrence (not
+    Duplicate), F12 definition, ⌥↑/⌥↓ move line. Tests: `the_vs_code_preset_has_vs_codes_keys`, `f12_and_cmd_click_follow_the_preset`.
+69. **No preset takes a key macOS keeps** (⌘Space, ⌘Tab, ⌘`, ⌘H, ⌘M, ⌘Q, ⌃ arrows…), recording one is refused, and every
+    F-key action of a preset has a key without an F-key. Tests: `every_preset_is_safe_on_a_mac`, `keys_macos_keeps_are_refused`.
+70. **⌥ keys that type a character are never stolen in text** (German ⌥L = @, ⌥5 = [, ⌥8 = {, ⌥7 = |): in a text box
+    the character is typed even when a shortcut has that key. Test: `option_keys_that_type_a_character_keep_typing_it`.
+71. **The web view keeps its browser keys** (⌘T ⌘L ⌘R ⌘[ ⌘] ⌘D) while a page shows, whatever the preset gives them to.
+72. **Importing another editor's shortcuts only reads its files** and lists what could not be mapped (the web-view
+    app's PhpStorm keymap import is back, for VS Code, JetBrains, Sublime Text and Zed). Tests: `the_first_run_card_asks_where_you_come_from`,
+    `jetbrains_keymaps_resolve_child_first_as_the_web_app_did`, `vs_code_keybindings_with_comments_become_your_changes`.
+73. **Every command is in a menu** (Edit → Find, Go, Code) and in Find Action, with the preset's key: none is reachable
+    by a key only. Test: `the_menus_have_find_go_and_code`.
+
+## Languages (0.8.4, plans/ide-plan.md phase 3, plans/ide-audit.md §1 and §3)
+
+74. **Every common language is highlighted** (Go, C / C++, C#, Ruby, Swift, Svelte, SCSS / Less, Lua, Zig, Elixir,
+    Dockerfile, Makefile, GraphQL…: the grammars were there, the names not mapped), and every name Tern maps has its
+    grammar. Tests: `common_languages_get_their_grammar`, `every_language_name_has_its_grammar`.
+75. **Structure and ⌘-click work with no language server** and on remote projects, computed where the project is,
+    never on the window's thread: File Structure, the breadcrumbs' symbols, a PHP class by Composer's rules, JS / TS and
+    Python imports, Find Usages as labelled text matches. Tests: `outlines_nest_and_know_where_blocks_end`,
+    `php_classes_resolve_through_composer`, `js_imports_resolve_to_files`, `python_imports_resolve_to_modules`,
+    `file_structure_lists_the_symbols_and_goes_to_one`, `breadcrumbs_show_the_symbol_path_at_the_cursor`,
+    `find_usages_without_a_helper_lists_text_matches`, `structure_resolvers_and_helpers_of_a_remote_project_run_there`.
+76. **A language helper is set up where the project is, into Tern's folder only** (never system-wide, never sudo),
+    with its steps shown; downloads are checked against their SHA-256 and a wrong one is never kept; a missing or too
+    old runtime is said in plain words with what to install ("Node 18 or newer is needed for Intelephense…"); a failed
+    set-up is not retried by itself in a loop. Tests: `servers_install_into_terns_folder_and_downloads_are_checked`,
+    `runtimes_are_checked_with_a_plain_message`.
+77. **Never a macOS "install the developer tools" or "install Java" dialog from looking for a helper**: Tern never
+    runs `xcrun` or the /usr/bin python3 / java stand-ins to look (it checks the real files first).
+78. **Off means off**: a helper turned off in Settings → Language servers is stopped and never started for that
+    language; the status bar says "· off". Tests: `laravel_gets_its_own_helper_and_off_means_off`,
+    `the_helpers_menu_shows_memory_and_stops_one`.
+79. **Every running helper's memory is shown with Stop** (read with `ps` where it runs); a stopped one starts again
+    when a file of its language asks. Test: `the_helpers_menu_shows_memory_and_stops_one`.
+80. **Quick fixes, Problems and helper formatting change the editor's text, not the disk behind it** (one undo per
+    file, unsaved edits kept; files not open are changed where the project is), and a project formatter of its own
+    always wins over the helper's formatting. Tests: `problems_quick_fix_and_format_with_a_language_helper`,
+    `a_workspace_edit_becomes_each_files_edits`.

@@ -40,7 +40,7 @@ impl Workspace {
         // (what had the keyboard: Find Action's Edit commands go there)
         if kind == "search" { self.focus_before = window.focused(cx); }
         if kind == "run" { self.load_run_info(cx); }
-        let input = if ["search", "commit", "gotoline", "rename", "run"].contains(&kind) { Some(cx.new(|cx| InputState::new(window, cx).placeholder(match kind { "commit" => "Commit message", "gotoline" => "Line[:column]", "rename" => "New name", "run" => "Run a script, sync Capacitor, build an APK…", _ => "Type to search files, classes, symbols, actions…" }))) } else { None };
+        let input = if ["search", "commit", "gotoline", "rename", "run", "structure"].contains(&kind) { Some(cx.new(|cx| InputState::new(window, cx).placeholder(match kind { "commit" => "Commit message", "structure" => "Type to filter: a class, a function…", "gotoline" => "Line[:column]", "rename" => "New name", "run" => "Run a script, sync Capacitor, build an APK…", _ => "Type to search files, classes, symbols, actions…" }))) } else { None };
         // the name from the open editor (unsaved edits included; positions in UTF-16 like the server's)
         if kind == "rename" { if let (Some(i), Some((path, line, ch))) = (input.as_ref(), self.rename_at.clone()) { let word = self.rename_word(&path, line, ch, cx); i.update(cx, |st, cx| { st.set_value(word, window, cx); }); } }
         let mut subs = vec![];
@@ -66,7 +66,7 @@ impl Workspace {
     pub(crate) fn ov_key(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(kind) = self.overlay.as_ref().map(|o| o.kind.clone()) else { return };
         if kind == "run" { if let Some(o) = self.overlay.as_mut() { let _ = o; } }
-        let n = match kind.as_str() { "search" => self.search_len(), "switcher" => self.saved.projects.len() + 1, "run" => self.run_tasks_shown(cx).len(), _ => 0 };
+        let n = match kind.as_str() { "search" => self.search_len(), "switcher" => self.saved.projects.len() + 1, "run" => self.run_tasks_shown(cx).len(), "structure" | "problems" => self.lang_overlay_len(&kind, cx), _ => 0 };
         match key {
             "up" => { if let Some(o) = self.overlay.as_mut() { o.sel = o.sel.saturating_sub(1); } self.search_moved(); }
             "down" => { if let Some(o) = self.overlay.as_mut() { o.sel = (o.sel + 1).min(n.saturating_sub(1)); } self.search_moved(); }
@@ -78,6 +78,7 @@ impl Workspace {
                 "gotoline" => { let v = self.overlay.as_ref().and_then(|o| o.input.as_ref()).map(|i| i.read(cx).value().to_string()).unwrap_or_default(); self.overlay = None;
                     let mut it = v.split(':'); let line: usize = it.next().and_then(|x| x.trim().parse().ok()).unwrap_or(0); let col: usize = it.next().and_then(|x| x.trim().parse().ok()).unwrap_or(1);
                     if line > 0 { self.nav_record(cx); if let Some(p) = self.project().and_then(|p| p.active.clone()) { if let Some(d) = self.editors.docs.get(&p) { let st = d.state.clone(); st.update(cx, |s, cx| s.set_cursor_position(gpui_component::input::Position { line: (line - 1) as u32, character: (col.max(1) - 1) as u32 }, window, cx)); } } } }
+                "structure" | "problems" => self.lang_overlay_enter(&kind, window, cx),
                 "rename" => { let v = self.overlay.as_ref().and_then(|o| o.input.as_ref()).map(|i| i.read(cx).value().trim().to_string()).unwrap_or_default(); self.overlay = None; if !v.is_empty() { self.do_rename(v, window, cx); } }
                 "run" => { let sel = self.overlay.as_ref().map(|o| o.sel).unwrap_or(0); if let Some(t) = self.run_tasks_shown(cx).get(sel).cloned() { self.pick_run(t, cx); } }
                 _ => {}
@@ -145,6 +146,7 @@ impl Workspace {
             "dbconn" => self.db_dialog_view(t, window, cx),
             "dkserver" => self.dk_dialog_view(t, cx),
             "webbm" => self.web_dialog_view(t, cx),
+            "structure" | "problems" | "lsphelpers" => self.lang_overlay_view(&kind, t, window, cx),
             "gotoline" | "rename" => { let inp = o.input.clone().unwrap(); let title = if kind == "gotoline" { "Go to Line" } else { "Rename" };
                 modal(420.).child(div().h(px(48.)).flex().items_center().px(px(16.)).border_b_1().border_color(t.bd).font_weight(FontWeight::SEMIBOLD).child(title))
                     .child(div().p(px(16.)).flex().flex_col().gap(px(10.)).child(Input::new(&inp)).child(div().text_size(px(12.5)).text_color(t.fa).child(if kind == "gotoline" { "Enter to go · Esc to close" } else { "Enter renames it everywhere (language server) · Esc to close" }))
@@ -182,12 +184,8 @@ impl Workspace {
         let root = self.project().map(|p| p.root.clone()).unwrap_or_default();
         // a project on another Mac: its servers are looked for there when a file opens (not here)
         let remote_root = crate::core::remote::is_remote(&root);
-        const LSPS: [(&str, &str); 4] = [("php", "PHP · Intelephense"), ("ts", "TypeScript / JavaScript"), ("py", "Python · Pyright"), ("rs", "Rust · rust-analyzer")];
-        // a project on another Mac: its servers are looked for there (asked once when Settings opens; None = not known yet)
-        let servers: Vec<(&str, &str, Option<String>)> = if remote_root {
-            if !self.remote.lsp.contains_key(&root) { self.remote.lsp.insert(root.clone(), None); crate::core::remote::lsp_status_async(&root); }
-            match self.remote.lsp.get(&root).cloned().flatten() { Some(st) => LSPS.iter().map(|(l, n)| (*l, *n, st.get(*l).cloned().flatten())).collect(), None => vec![] }
-        } else if sec == "lsp" { LSPS.iter().map(|(l, n)| (*l, *n, crate::core::lsp::missing_cached(l, &root))).collect() } else { vec![] };
+        // Settings → Language servers: every helper Tern knows, looked for where the project is (ui/langui.rs)
+        let helpers = (sec == "lsp").then(|| self.lsp_settings_rows(t, cx));
         macro_rules! seg { ($id:expr, $opts:expr, $cur:expr, $set:expr) => {{
             let cur = $cur; let mut d = div().flex().flex_wrap().items_center().p(px(2.)).rounded(px(9.)).bg(t.island2);
             for (v, l) in $opts { let on = cur == v; let v2 = v.clone(); d = d.child(div().id(SharedString::from(format!("{}-{}", $id, l))).cursor_pointer().h(px(26.)).px(px(12.)).flex().items_center().rounded(px(7.)).text_size(px(13.)).font_weight(FontWeight::MEDIUM).when(on, |d| d.bg(t.island).text_color(t.tx).shadow_sm()).when(!on, |d| d.text_color(t.mu)).child(l)
@@ -260,11 +258,9 @@ impl Workspace {
                             .child(btn(format!("snd-off-{k}"), "✕").on_click(cx.listener(move |w, _, _, cx| { crate::core::gitsound::forget(ev); w.saved.settings.sounds.set(ev, String::new()); w.persist(); cx.notify(); }))))
                         .child(btn(format!("snd-pick-{k}"), "Choose…").on_click(cx.listener(move |w, _, _, cx| w.pick_sound(ev, cx)))).into_any_element())
                 })))
-                .when(sec == "lsp", |d| d.child(div().pb(px(6.)).text_size(px(12.5)).text_color(t.fa).child(if remote_root { "Language servers give the editor its smarts for a language: completion, go to definition, hover info and error underlines. This project is on another Mac: these are the servers there, and Install puts one there." } else { "Language servers give the editor its smarts for a language: completion, go to definition, hover info and error underlines. Optional: without one a file still opens and edits normally. Each starts only when you open a file of its language." })))
-                .when(sec == "lsp" && remote_root && servers.is_empty(), |d| d.child(div().py(px(10.)).text_size(px(13.)).text_color(t.mu).child("Asking the other Mac…")))
-                .when(sec == "lsp", |d| d.children(servers.into_iter().map(|(l, n, miss)| row(n, "", match miss { None => div().flex().items_center().gap(px(8.)).text_size(px(13.)).text_color(t.mu).child(div().size(px(7.)).rounded(px(4.)).bg(t.green)).child("installed").into_any_element(),
-                    Some(_) => primary(t).id(SharedString::from(format!("inst-{l}"))).child("Install").on_click(cx.listener(move |w, _, _, cx| { let k = format!("{}::{l}", w.project().map(|p| p.root.clone()).unwrap_or_default()); w.overlay = None; w.install_lsp(&k, cx); })).into_any_element() }))))
-                .when(sec == "keymap", |d| d.child(self.shortcuts_view(t, cx)))
+                .when(sec == "lsp", |d| d.child(div().pb(px(6.)).text_size(px(12.5)).text_color(t.fa).child(if remote_root { "Language helpers (language servers) give the editor completion, go to definition, hover info, quick fixes and error underlines. This project is on another machine: these are the helpers there; Tern sets one up there the first time a file of its language opens (Install does it now). Off: never started for that language." } else { "Language helpers (language servers) give the editor completion, go to definition, hover info, quick fixes and error underlines. Each starts only when you open a file of its language, and Tern sets it up the first time (into ~/.tern/servers, never system-wide). Without one a file still opens and edits normally. Off: never started for that language." })))
+                .children(helpers)
+                .when(sec == "keymap", |d| d.child(self.shortcuts_view(t, window, cx)))
 ))
             .into_any_element()
     }
@@ -347,31 +343,4 @@ impl Workspace {
 
 pub use crate::core::tasks::detect_tasks;
 
-impl Workspace {
-    /// Settings → Shortcuts: every action with its keys; Change (press the new keys), Clear, Reset, and Reset all.
-    fn shortcuts_view(&mut self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let changed = &self.saved.settings.shortcuts;
-        let rec = self.key_rec.clone();
-        let b = |id: String, label: &str| div().id(SharedString::from(id.clone())).relative().child(probe(id)).cursor_pointer().h(px(24.)).px(px(9.)).flex().items_center().rounded(px(7.)).bg(t.chip).text_size(px(12.)).text_color(t.tx).hover(|s| s.bg(t.hover)).child(label.to_string());
-        let mut col = div().flex().flex_col()
-            .child(div().flex().flex_wrap().items_center().gap(px(10.)).pb(px(8.)).border_b_1().border_color(t.bd)
-                .child(div().flex_1().min_w(px(200.)).text_size(px(12.5)).text_color(t.fa).child("Click Change, then press the new keys (⌘, ⌃ or ⌥ with a key, or an F-key). Esc cancels. ⇧⇧ opens Search everywhere."))
-                .when(!changed.is_empty(), |d| d.child(b("sc-reset-all".into(), &format!("Reset all ({})", changed.len())).on_click(cx.listener(|w, _, _, cx| w.reset_shortcut(None, cx))))));
-        for (i, a) in self.keymap.iter().enumerate() {
-            let is_changed = changed.contains_key(a.id);
-            let recording = rec.as_deref() == Some(a.id);
-            let (id1, id2, id3) = (a.id.to_string(), a.id.to_string(), a.id.to_string());
-            col = col.child(div().min_h(px(38.)).flex().flex_wrap().items_center().gap_x(px(10.)).gap_y(px(4.)).py(px(4.)).border_b_1().border_color(t.bd).text_size(px(13.))
-                .child(div().flex_1().min_w(px(180.)).flex().items_center().gap(px(6.)).child(a.title).when(is_changed, |d| d.child(div().size(px(6.)).rounded(px(3.)).bg(t.clay))))
-                .child(div().relative().child(probe(format!("sc-keys-{i}"))).flex().flex_wrap().gap(px(4.)).items_center()
-                    .when(recording, |d| d.child(div().px(px(8.)).h(px(22.)).flex().items_center().rounded(px(6.)).border_1().border_color(t.clay).text_color(t.clay).text_size(px(12.)).child("Press the new keys…")))
-                    .when(!recording && a.keys.is_empty(), |d| d.child(div().text_size(px(12.)).text_color(t.fa).child("none")))
-                    .when(!recording, |d| d.children(a.keys.iter().map(|k| kbd(t, crate::core::keymap::label(k))))))
-                .child(div().flex().gap(px(4.))
-                    .child(b(format!("sc-change-{i}"), if recording { "Cancel" } else { "Change" }).on_click(cx.listener(move |w, _, _, cx| { w.key_rec = if w.key_rec.as_deref() == Some(id1.as_str()) { None } else { Some(id1.clone()) }; cx.notify(); })))
-                    .when(!a.keys.is_empty() && !recording, |d| d.child(b(format!("sc-clear-{i}"), "Clear").on_click(cx.listener(move |w, _, _, cx| w.set_shortcut(&id2, None, cx)))))
-                    .when(is_changed && !recording, |d| d.child(b(format!("sc-reset-{i}"), "Reset").on_click(cx.listener(move |w, _, _, cx| w.reset_shortcut(Some(&id3), cx)))))));
-        }
-        col.into_any_element()
-    }
-}
+// Settings → Shortcuts: ui/keys.rs

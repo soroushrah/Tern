@@ -72,7 +72,7 @@ Left to right: a chip with Macs connected to this one (remote access); ☕ keep-
 
 ## Panels and modes (shortcuts)
 
-Default keys; the user can change them in Settings → Shortcuts, and tern_help topic "shortcuts" lists the current ones.
+Default keys of Tern classic; the VS Code, JetBrains, Sublime Text and Zed presets differ (VS Code: ⌘B tree, ⌃` terminal, ⌘Esc or ⌘2 Claude), the user can change them in Settings → Shortcuts, and tern_help topic "shortcuts" lists the current ones. A new install first asks "Where do you come from?" to pick the preset (topic settings).
 - "Toggle Project Panel" (⌘1): shows / hides the file tree.
 - "Toggle Terminal" (⌥F12): shows / hides the terminal panel; with no terminal in the project it opens one.
 - "Toggle Claude Panel" (⌘` and ⌘2): closed → opens Claude and puts the cursor in the message box; open but not focused → focuses the box; focused → hides Claude and returns to the editor.

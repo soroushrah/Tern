@@ -34,7 +34,7 @@ pub const CHECKED: &str = include_str!("../../manual/CHECKED");
 fn generated(topic: &str, keymap: &[Action]) -> String {
     match topic {
         "shortcuts" => {
-            let mut s = String::from("# Shortcuts\n\nThe user's current shortcuts (Settings → Shortcuts changes them; ⌘⇧A Find Action runs any of them by name).\nIn the file tree, Duplicate, Delete Line and Rename act on the selected files.\n\n");
+            let mut s = String::from("# Shortcuts\n\nThe user's current shortcuts: the keymap preset they picked (VS Code, JetBrains, Sublime Text, Zed or Tern classic) with their own changes (Settings → Shortcuts changes both; Find Action runs any of them by name; the menu bar's Edit → Find, Go and Code menus have them too). A chord shows as \"⌘K ⌘S\".\nIn the file tree, Duplicate, Delete Line and Rename act on the selected files.\n\n");
             for a in keymap { s.push_str(&format!("- {}: {} (action id {})\n", a.title, if a.keys.is_empty() { "no shortcut".to_string() } else { a.keys.iter().map(|k| crate::core::keymap::label(k)).collect::<Vec<_>>().join(" or ") }, a.id)); }
             s.push_str("\nFixed keys: in the file tree ⌘C / ⌘X / ⌘V copy, cut and paste files (Finder too), ⌘Z puts back what went to the Trash, Enter renames, arrows move, ⇧-click selects a range and ⌘-click adds; in the chat Enter sends and ⇧Enter starts a new line; Escape closes a popup.\nIn the web view, as in Safari (also while a page has the keyboard; the menu bar has them too): ⌘T New Tab, ⌘L Open Location, ⌘W Close Tab, ⌘R Reload Page, ⌘[ Back, ⌘] Forward, ⌘D Add Bookmark, ⌘F Find in page, and ⌘A / ⌘C / ⌘V / ⌘X / ⌘Z / ⇧⌘Z in the page. In the editor and the file tree ⌘D / ⌘L / ⌘R keep their own meaning.\n");
             s

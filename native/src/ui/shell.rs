@@ -107,10 +107,14 @@ pub struct Workspace {
     pub lsp_tx: futures::channel::mpsc::UnboundedSender<crate::core::lsp::Event>,
     pub lsp_status: std::collections::HashMap<String, (String, crate::core::lsp::Status)>,
     pub lsp_diag: std::collections::HashMap<String, u8>,
+    /// (0.8.4) languages: File Structure, breadcrumbs, Problems, the helpers' menu and Settings' list (ui/langui.rs)
+    pub lang: crate::ui::langui::LangUi,
     pub keymap: Vec<crate::core::keymap::Action>,
     pub keymap_source: String,
     /// Settings → Shortcuts: the action whose new keys are being recorded (the next key press is taken)
     pub key_rec: Option<String>,
+    /// the keymap preset, "Where do you come from?", chords and the other key handling (ui/keys.rs)
+    pub keys: crate::ui::keys::KeysUi,
     pub sel_stack: std::collections::HashMap<String, Vec<std::ops::Range<usize>>>,
     pub rename_at: Option<(String, u32, u32)>,
     pub param_info: Option<String>,
@@ -264,7 +268,7 @@ impl Workspace {
         let mut w = Workspace { saved, show_claude, show_term: false, center: Center::Editor, toast: None, engine_err: None, vars: Default::default(), toast_undo: None, toast_gen: 0, focus_before: None, term_keys: false, tree: TreeState::default(), editors: Editors::default(),
             engines: std::sync::Arc::new(crate::core::engine::Engines::default()), tx, chat: Default::default(), panes_ui: Default::default(), mode_gen: Default::default(), window_active: true,
             slash_cache: Default::default(), review: None, review_ui: None, review_nonce: 0, confirm_bypass: false, confirm_bypass_for: None, cli_surfaces: Default::default(), focus_later: None,
-            terms: vec![], active_term: None, term_last: Default::default(), term_max: false, term_auto_full: false, term_rename: None, term_rename_sub: None, term_tx, reload_pending: false, remote: Default::default(), db: Default::default(), quit_ask: false, files: Default::default(), agents: Default::default(), auto: Default::default(), docker: Default::default(), web: Default::default(), overlay: None, gh_signin: None, cs_claude_ask: None, cs_stop_note: None, retheme: false, last_shift: 0, resizing: None, lsp: Default::default(), lsp_tx, lsp_status: Default::default(), lsp_diag: Default::default(), keymap: vec![], keymap_source: String::new(), key_rec: None, sel_stack: Default::default(), rename_at: None, param_info: None, nav: vec![], nav_idx: 0, tree_focus: cx.focus_handle(), mem_used_pct: 0, mem_polling: false, ask_pop: None, ask_seen: None, term_just_selected: None, upd: Default::default(), choice: None, popup: None, run_info: Default::default() };
+            terms: vec![], active_term: None, term_last: Default::default(), term_max: false, term_auto_full: false, term_rename: None, term_rename_sub: None, term_tx, reload_pending: false, remote: Default::default(), db: Default::default(), quit_ask: false, files: Default::default(), agents: Default::default(), auto: Default::default(), docker: Default::default(), web: Default::default(), overlay: None, gh_signin: None, cs_claude_ask: None, cs_stop_note: None, retheme: false, last_shift: 0, resizing: None, lsp: Default::default(), lsp_tx, lsp_status: Default::default(), lsp_diag: Default::default(), lang: Default::default(), keymap: vec![], keymap_source: String::new(), key_rec: None, keys: Default::default(), sel_stack: Default::default(), rename_at: None, param_info: None, nav: vec![], nav_idx: 0, tree_focus: cx.focus_handle(), mem_used_pct: 0, mem_polling: false, ask_pop: None, ask_seen: None, term_just_selected: None, upd: Default::default(), choice: None, popup: None, run_info: Default::default() };
         // database connections: this Mac's store
         w.db_refresh_store();
         w.auto.boot = crate::core::automation::now();
@@ -275,17 +279,14 @@ impl Workspace {
         let weak = cx.weak_entity();
         cx.intercept_keystrokes(move |ev, _window, cx| {
             let Some(ws) = weak.upgrade() else { return };
-            let Some(id) = ws.read(cx).key_rec.clone() else { return };
-            let k = &ev.keystroke; let m = &k.modifiers;
-            if k.key == "escape" && !m.platform && !m.control && !m.alt { ws.update(cx, |w, cx| { w.key_rec = None; cx.notify(); }); cx.stop_propagation(); return }
-            match crate::core::keymap::from_keystroke(m.control, m.platform, m.alt, m.shift, &k.key) {
-                None => {}
-                Some(Ok(combo)) => { ws.update(cx, |w, cx| w.set_shortcut(&id, Some(combo), cx)); cx.stop_propagation(); }
-                Some(Err(e)) => { ws.update(cx, |w, cx| w.flash(&e, cx)); cx.stop_propagation(); }
-            }
+            if ws.read(cx).key_rec.is_none() { return }
+            // (ui/keys.rs: ⌘K then a key records a chord; Settings' "Find by pressing keys" too)
+            if ws.update(cx, |w, cx| w.keys_record(&ev.keystroke, cx)) { cx.stop_propagation(); }
         }).detach();
+        w.keys_install(window, cx);
         w.lsp.off.store(std::env::var("TERN_NO_ENGINE").is_ok(), std::sync::atomic::Ordering::Relaxed);
         w.editors.lsp = Some(w.lsp.clone());
+        w.lang_setup();
         w.fs_start(cx);
         w.refresh_project();
         // updates are left to the first window (one app to replace)
@@ -628,7 +629,7 @@ impl Workspace {
         let lkey = p.zip(li.as_ref()).map(|(p, li)| format!("{}::{}", p.root, li.lang));
         let (line, col) = active.as_ref().and_then(|a| self.editors.docs.get(a)).map(|d| { let st = d.state.read(cx); let pos = st.cursor_position(); (pos.line + 1, pos.character + 1) }).unwrap_or((1, 1));
         // a picture or card has no line, column or encoding to show
-        let lang = active.as_deref().filter(|a| !self.editors.views.contains_key(*a)).map(|a| match crate::core::fsx::kind_of(a) { "php" => "PHP", "blade" => "Blade", "ts" | "tsx" => "TypeScript", "js" => "JavaScript", "py" => "Python", "rs" => "Rust", "json" => "JSON", "md" => "Markdown", "yml" => "YAML", "sql" => "SQL", "css" => "CSS", "html" => "HTML", "toml" => "TOML", "sh" => "Shell", "env" => "Env", "xml" => "XML", "vue" => "Vue", "lock" => "Lock", "java" => "Java", "kt" => "Kotlin", "props" => "Properties", _ => "Text" });
+        let lang = active.as_deref().filter(|a| !self.editors.views.contains_key(*a)).map(|a| crate::core::fsx::language_of(a).1);
         let awake = self.awake_on();
         div().h(px(30.)).flex_none().flex().items_center().gap(px(18.)).px(px(16.)).text_size(px(13.)).font_weight(FontWeight::MEDIUM).text_color(t.mu)
             // kept awake: a click lets it sleep again (unless remote access keeps it awake)
@@ -643,10 +644,9 @@ impl Workspace {
             .when(working > 0, |d| d.child(div().flex().items_center().gap(px(6.)).text_color(t.clay).child(pulse(t.clay)).child(format!("{working} Claude working"))))
             .when(self.mem_used_pct > 0, |d| d.child(div().text_color(if self.mem_used_pct > 92 { t.red } else if self.mem_used_pct > 80 { t.amber } else { t.mu }).child(format!("RAM {}%", self.mem_used_pct))))
             .when(running > 0 || queued > 0, |d| d.child(div().id("st-runs").flex().items_center().gap(px(6.)).text_color(t.clay).child(spin(12., t.clay)).child(match (running, queued) { (r, 0) => format!("{r} running"), (0, q) => format!("{q} queued"), (r, q) => format!("{r} running · {q} queued") }).on_click(cx.listener(|w, _, _, cx| { w.show_term = true; cx.notify(); }))))
-            .when_some(li.as_ref().map(|l| l.label), |d, label| { let st = ls.as_ref().map(|x| x.1.clone()); let k2 = lkey.clone().unwrap_or_default();
-                let dot = match &st { Some(crate::core::lsp::Status::Running) => t.green, Some(crate::core::lsp::Status::Starting) => t.amber, Some(crate::core::lsp::Status::Missing(_)) | Some(crate::core::lsp::Status::Error(_)) => t.red, _ => t.fa };
-                d.child(div().id("st-lsp").flex().items_center().gap(px(8.)).hover(|s| s.text_color(t.tx)).child(div().size(px(7.)).rounded(px(4.)).bg(dot)).child(format!("{label}{}", match &st { Some(crate::core::lsp::Status::Missing(_)) => " · install", Some(crate::core::lsp::Status::Starting) => " · starting", _ => "" }))
-                    .on_click(cx.listener(move |w, _, window, cx| { if matches!(st, Some(crate::core::lsp::Status::Missing(_))) { w.install_lsp(&k2, cx); } else { w.open_overlay("settings", window, cx); } }))) })
+            // the file's language helper (its state; a tap: the helpers' menu with memory and Stop) and the problems
+            .children(self.lsp_chip(t, li.as_ref(), ls.as_ref().map(|x| x.1.clone()), lkey.clone(), cx))
+            .children(self.problems_chip(t, cx))
             .children(self.update_chip(t, cx))
             .child(div().flex_1())
             .when_some(lang, |d, l| d.child(format!("Ln {line}, Col {col}")).child("UTF-8").child(l))
@@ -726,7 +726,7 @@ impl Workspace {
             return a.child(editor::crumbs(t, &p.root, &path)).child(self.file_view(t, &path, &v, cx)).into_any_element()
         }
         match p.active.as_ref().and_then(|x| self.editors.docs.get(x).map(|d| (x.clone(), d.state.clone()))) {
-            Some((path, st)) => { a = a.child(editor::crumbs(t, &p.root, &path)).children(self.disk_bar(t, &path, cx)).child(div().relative().flex_1().min_h_0().flex().flex_col().child(editor::editor_view(&st, self.saved.settings.font_size))
+            Some((path, st)) => { a = a.child(self.crumbs_view(t, &p.root, &path, &st, cx)).children(self.disk_bar(t, &path, cx)).child(div().relative().flex_1().min_h_0().flex().flex_col().child(editor::editor_view(&st, self.saved.settings.font_size))
                 .when_some(self.param_info.clone(), |d, sig| d.child(div().absolute().occlude().top(px(8.)).left(px(60.)).max_w(px(640.)).px(px(12.)).py(px(8.)).rounded(px(10.)).bg(t.modal).border_1().border_color(t.bd2).shadow_lg().font_family(crate::theme::MONO).text_size(px(13.)).text_color(t.tx).child(sig)))); }
             None => { a = a.child(div().flex_1().flex().items_center().justify_center().text_color(t.fa)
                 .child(div().flex().flex_col().items_center().child(div().text_size(px(18.)).font_weight(FontWeight::SEMIBOLD).text_color(t.tx).mb(px(8.)).child("No file open")).child("Press ⇧ ⇧ to search, or pick a file in the tree"))); }
@@ -802,14 +802,18 @@ impl Workspace {
     pub fn reset_shortcut(&mut self, id: Option<&str>, cx: &mut Context<Self>) {
         match id { Some(i) => { self.saved.settings.shortcuts.remove(i); } None => self.saved.settings.shortcuts.clear() }
         self.apply_shortcuts(cx);
-        self.flash(if id.is_some() { "Back to Tern's shortcut" } else { "All shortcuts are Tern's defaults again" }, cx);
+        let p = crate::core::keymap::preset_name(self.saved.settings.preset());
+        self.flash(&if id.is_some() { format!("Back to the {p} shortcut") } else { format!("All shortcuts are the {p} ones again") }, cx);
     }
-    fn apply_shortcuts(&mut self, cx: &mut Context<Self>) {
-        let new = crate::core::keymap::build(&self.saved.settings.shortcuts);
+    pub(crate) fn apply_shortcuts(&mut self, cx: &mut Context<Self>) {
+        let preset = self.saved.settings.preset();
+        let new = crate::core::keymap::build_for(preset, &self.saved.settings.shortcuts);
         let old = std::mem::replace(&mut self.keymap, vec![]);
         crate::ui::actions::rebind(cx, &old, &new);
         self.keymap = new;
-        let n = self.saved.settings.shortcuts.len(); self.keymap_source = if n == 0 { "Tern's defaults".into() } else { format!("{n} changed") };
+        self.keymap_source = crate::core::keymap::source(preset, self.saved.settings.shortcuts.len());
+        // the menu bar shows the new keys
+        cx.set_menus(crate::app::menus());
         self.persist(); cx.notify();
     }
     /// A project tab dropped onto another: it takes that place.
@@ -844,6 +848,8 @@ pub fn bind_keys(cx: &mut App) { cx.bind_keys([gpui_kit::KeyBinding::new("cmd-s"
 
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // edits a language server asked for (a quick fix's command)
+        self.lang_apply_pending(window, cx);
         // native web pages: only the one to show now is visible (never over a popup or another view)
         self.web_sync();
         crate::ui::kit::set_view_width(window.viewport_size().width);
@@ -968,7 +974,7 @@ impl Render for Workspace {
             .on_action(cx.listener(|w, _: &crate::ui::overlays::GotoSymbol, window, cx| w.open_overlay("symbols", window, cx)))
             .on_action(cx.listener(|w, _: &crate::ui::overlays::FindInFiles, window, cx| w.open_overlay("text", window, cx)))
             // ⇧⇧ = Search Everywhere: a lone Shift twice, no key between (ui/search.rs)
-            .on_modifiers_changed(cx.listener(|w, e: &gpui_kit::ModifiersChangedEvent, window, cx| w.shift_tap(&e.modifiers, window, cx)))
+            .on_modifiers_changed(cx.listener(|w, e: &gpui_kit::ModifiersChangedEvent, window, cx| { w.keys_modifiers(&e.modifiers); w.shift_tap(&e.modifiers, window, cx) }))
             .capture_key_down(cx.listener(|w, _: &gpui_kit::KeyDownEvent, _, _| w.shift_typed()))
             .on_action(cx.listener(|w, _: &crate::ui::overlays::ChatFind, window, cx| { if let Some(s) = w.project().and_then(|p| p.active_session.clone()) { w.open_find(&s, window, cx); } }))
             .on_action(cx.listener(|w, _: &crate::ui::overlays::CloseOverlay, _, cx| { if w.chat.sess_menu.take().is_some() { cx.notify(); } else if let Some(s) = w.term_rename.as_ref().map(|x| x.0.clone()) { w.finish_term_rename(&s, None, cx); } else if let Some(s) = w.chat.sess_rename.as_ref().map(|x| x.0.clone()) { w.finish_rename(&s, None, cx); } else if w.popup.is_some() { w.popup = None; cx.notify(); } else if w.overlay.is_some() { w.overlay = None; cx.notify(); } else if w.ask_pop.take().is_some() || w.param_info.take().is_some() { cx.notify(); } else { cx.propagate(); } }))
@@ -993,6 +999,8 @@ impl Render for Workspace {
             .children(self.docker_overlays(&t, cx))
             .children(self.files_overlays(&t, cx))
             .children(self.web_overlays(&t, cx))
+            .children(self.keys_card(&t, cx))
+            .children(self.chord_hint(&t))
             .children(self.quit_card(&t, cx))
     }
 }

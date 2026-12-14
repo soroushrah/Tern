@@ -64,6 +64,8 @@ pub struct Index {
     /// a list that came from an older Tern (whole lists sent over): never read here
     foreign: bool,
     generation: AtomicU64,
+    /// forgotten (the project closed, or no one searched it for a while): its threads end
+    gone: AtomicBool,
 }
 
 type Key = (String, bool);
@@ -83,9 +85,11 @@ impl Index {
     fn new(root: &str, include: bool, foreign: bool) -> Arc<Index> {
         Arc::new(Index { root: root.to_string(), include, files: Default::default(), files_ready: AtomicBool::new(false), files_capped: AtomicBool::new(false), error: Mutex::new(None), building: AtomicBool::new(false),
             built: Mutex::new((Instant::now(), None)), syms: Default::default(), sym_state: AtomicU8::new(0), sym_dirty: Mutex::new(vec![]), pending: Mutex::new(vec![]), rescan: AtomicBool::new(false),
-            updating: AtomicBool::new(false), used: Mutex::new(Instant::now()), foreign, generation: AtomicU64::new(0) })
+            updating: AtomicBool::new(false), used: Mutex::new(Instant::now()), foreign, generation: AtomicU64::new(0), gone: AtomicBool::new(false) })
     }
     pub fn ready(&self) -> bool { self.files_ready.load(Acquire) }
+    /// Forgotten: a list being read stops, and whoever waits for it stops waiting.
+    fn end(&self) { self.gone.store(true, Release); self.generation.fetch_add(1, AcqRel); }
     pub fn file_count(&self) -> usize { self.files.read().unwrap().len() }
 
     /// Read the file list (again) in the background; the old list answers meanwhile.
@@ -145,8 +149,8 @@ impl Index {
         if self.sym_state.compare_exchange(0, 1, AcqRel, Acquire).is_ok() {
             let ix = self.clone();
             std::thread::Builder::new().name("tern-symbols".into()).spawn(move || {
-                // the file list first (the files' results never wait for the symbols)
-                while !ix.ready() { std::thread::sleep(Duration::from_millis(20)); }
+                // the file list first (the files' results never wait for the symbols); forgotten meanwhile: nothing
+                while !ix.ready() { if ix.gone.load(Acquire) { return } std::thread::sleep(Duration::from_millis(20)); }
                 ix.build_syms_now();
             }).ok();
         }
@@ -289,8 +293,9 @@ pub fn get(root: &str, include: bool) -> Arc<Index> {
     let ix = {
         let mut g = INDEXES.lock().unwrap();
         let m = g.get_or_insert_with(HashMap::new);
-        // projects no one searched for a while are forgotten
-        m.retain(|_, ix| ix.used.lock().unwrap().elapsed() < IDLE);
+        // projects no one searched for a while are forgotten (here, and every minute by the sweeper)
+        m.retain(|_, ix| { let keep = ix.used.lock().unwrap().elapsed() < IDLE; if !keep { ix.end(); } keep });
+        sweeper();
         m.entry((root.clone(), include)).or_insert_with(|| Index::new(&root, include, false)).clone()
     };
     *ix.used.lock().unwrap() = Instant::now();
@@ -306,7 +311,22 @@ pub fn get(root: &str, include: bool) -> Arc<Index> {
 pub fn forget(root: &str) {
     let root = root.trim_end_matches('/');
     let gone: Vec<Arc<Index>> = { let mut g = INDEXES.lock().unwrap(); match g.as_mut() { Some(m) => { let k: Vec<Key> = m.keys().filter(|k| k.0 == root).cloned().collect(); k.into_iter().filter_map(|k| m.remove(&k)).collect() } None => vec![] } };
-    for ix in gone { ix.generation.fetch_add(1, AcqRel); }
+    for ix in gone { ix.end(); }
+}
+/// Lists no one searched for a while are given back (also when no one searches again: memory is never kept for ever).
+fn sweep() {
+    let gone: Vec<Arc<Index>> = { let mut g = INDEXES.lock().unwrap(); match g.as_mut() { Some(m) => { let k: Vec<Key> = m.iter().filter(|(_, ix)| ix.used.lock().unwrap().elapsed() >= IDLE).map(|(k, _)| k.clone()).collect(); k.into_iter().filter_map(|k| m.remove(&k)).collect() } None => vec![] } };
+    for ix in gone { ix.end(); }
+    if let Some(m) = FOREIGN.lock().unwrap().as_mut() { m.retain(|_, (t, _)| t.elapsed() < Duration::from_secs(120)); }
+}
+/// One thread, started the first time something is kept, gives back every minute what search and the language
+/// features keep and no one used for a while (these lists, Replace in Files' undo).
+pub(crate) fn sweeper() {
+    static ON: std::sync::Once = std::sync::Once::new();
+    ON.call_once(|| { let _ = std::thread::Builder::new().name("tern-search-sweep".into()).spawn(|| loop {
+        std::thread::sleep(Duration::from_secs(60));
+        sweep(); super::textfind::sweep();
+    }); });
 }
 /// The watcher saw these paths change (called by core/fswatch.rs, with no lock of its own held).
 pub fn changed(root: &str, paths: &[String], rescan: bool) {
@@ -338,9 +358,22 @@ pub fn split_line(q: &str) -> (&str, Option<u32>, Option<u32>) {
     }
 }
 
-fn eq_ci(a: &str, b: &str) -> bool { a.len() == b.len() && a.bytes().zip(b.bytes()).all(|(x, y)| x.to_ascii_lowercase() == y) }
-fn starts_ci(a: &str, b: &str) -> bool { a.len() >= b.len() && eq_ci(&a[..b.len()], b) }
-fn ends_ci(a: &str, b: &str) -> bool { a.len() >= b.len() && a.is_char_boundary(a.len() - b.len()) && eq_ci(&a[a.len() - b.len()..], b) }
+// Case-insensitive comparisons by characters (never byte slices of a name: `ü.txt`, `گزارش.md`, `ÜberController`; a
+// byte slice cut inside a character crashed the ranking, and so the app)
+fn fold(s: &str) -> impl Iterator<Item = char> + '_ { s.chars().flat_map(char::to_lowercase) }
+fn eq_ci(a: &str, b: &str) -> bool { if a.is_ascii() && b.is_ascii() { a.eq_ignore_ascii_case(b) } else { fold(a).eq(fold(b)) } }
+fn starts_ci(a: &str, b: &str) -> bool { let mut x = fold(a); fold(b).all(|c| x.next() == Some(c)) }
+/// Where in `a` a case-insensitive `b` at its end starts (a byte offset on a character boundary), if it ends with it.
+fn suffix_ci(a: &str, b: &str) -> Option<usize> {
+    let want: Vec<char> = fold(b).collect();
+    let mut k = want.len();
+    if k == 0 { return Some(a.len()) }
+    for (i, c) in a.char_indices().rev() {
+        for l in c.to_lowercase().rev() { if k == 0 || want[k - 1] != l { return None } k -= 1; }
+        if k == 0 { return Some(i) }
+    }
+    None
+}
 const VENDORED: [&str; 5] = ["vendor/", "node_modules/", "third_party/", "Pods/", ".venv/"];
 const VENDORED_IN: [&str; 5] = ["/vendor/", "/node_modules/", "/third_party/", "/Pods/", "/.venv/"];
 fn is_vendored(path: &str) -> bool { VENDORED.iter().any(|v| path.starts_with(v)) || VENDORED_IN.iter().any(|v| path.contains(v)) }
@@ -353,7 +386,7 @@ fn file_score(m: &mut Matcher, pat: &Pattern, last: Option<&Atom>, qn: &str, pat
     let name = path.rsplit('/').next().unwrap_or(path);
     if let Some(a) = last { if let Some(ns) = a.score(Utf32Str::new(name, buf), m) { s += ns as i64; } }
     if !qn.is_empty() {
-        if eq_ci(path, qn) { s += 3000 } else if qn.contains('/') && ends_ci(path, qn) && path.as_bytes().get(path.len() - qn.len() - 1) == Some(&b'/') { s += 2500 }
+        if eq_ci(path, qn) { s += 3000 } else if qn.contains('/') && suffix_ci(path, qn).is_some_and(|i| i > 0 && path.as_bytes()[i - 1] == b'/') { s += 2500 }
         if eq_ci(name, qn) { s += 2000 } else if starts_ci(name, qn) { s += 600 }
         else if let Some((stem, _)) = name.rsplit_once('.') { if eq_ci(stem, qn) { s += 1500 } }
         if is_vendored(path) && !VENDORED.iter().any(|v| qn.contains(v.trim_end_matches('/'))) { s -= 150 }
@@ -462,6 +495,24 @@ pub fn rank_in(ix: &Arc<Index>, ask: &Ask) -> Value {
         "count": ix.file_count(), "capped": ix.files_capped.load(Acquire), "syms_count": sc.0, "syms_capped": sc.1, "line": line, "col": col})
 }
 
+/// Every place `name` is defined in a project (its symbols, the same as Go to Symbol's, kept up to date by the watcher;
+/// read first if no one asked for them yet): (path relative to the project, line, kind). Waits for the symbols: not
+/// for the window's thread.
+pub fn definitions(root: &str, name: &str, max: usize) -> Vec<(String, u32, &'static str)> {
+    if name.is_empty() { return vec![] }
+    let ix = get(root, false);
+    ix.want_syms();
+    let t0 = Instant::now();
+    while ix.sym_state.load(Acquire) != 2 {
+        if ix.gone.load(Acquire) || t0.elapsed() > Duration::from_secs(120) { return vec![] }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    let s = ix.syms.read().unwrap();
+    let mut out = vec![];
+    'all: for (p, fs) in &s.by_file { for sy in fs.list.iter() { if fs.name(sy) == name { out.push((p.to_string(), sy.line, super::symscan::kind_name(sy.kind))); if out.len() >= max { break 'all } } } }
+    out
+}
+
 /// A short list (Find Action's actions) ranked the same way: the places of the best `n` (all, in order, for no query).
 pub fn rank_names(q: &str, names: &[&str], n: usize) -> Vec<usize> {
     let q = q.trim();
@@ -495,7 +546,7 @@ pub fn rank_any(root: &str, include: bool, ask: &Ask) -> Result<Value, String> {
                         by.entry(r.into()).or_default().push((n.to_string(), super::symscan::kind_of(x["kind"].as_str().unwrap_or("")), x["line"].as_u64().unwrap_or(1) as u32)); s.count += 1; }
                     s.by_file = by.into_iter().filter_map(|(k, v)| Some((k, FileSyms::of(v)?))).collect(); }
                 ix.files_ready.store(true, Release); ix.sym_state.store(2, Release);
-                FOREIGN.lock().unwrap().get_or_insert_with(HashMap::new).insert(key, (Instant::now(), ix.clone()));
+                FOREIGN.lock().unwrap().get_or_insert_with(HashMap::new).insert(key, (Instant::now(), ix.clone())); sweeper();
                 ix
             } };
             Ok(rank_in(&ix, ask))
@@ -580,6 +631,45 @@ mod tests {
         crate::core::fswatch::unwatch(&root);
         forget(&root);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Review 0.8.2 #1: the ranking cut names as bytes (`&name[..query.len()]`): a file or symbol whose name starts with
+    /// a letter of more than one byte (`ü.txt`, `گزارش.md`, `ÜberController`; the matcher finds `u` in `Ü`) crashed it,
+    /// and with it the app (Search Everywhere, Go to File, Find Action).
+    #[test]
+    fn names_with_accents_and_other_scripts_never_crash_the_ranking() {
+        let root = tree("utf8", &[("ü.txt", ""), ("گزارش.md", ""), ("app/ÜberController.php", "<?php\nclass ÜberController {}\n"), ("docs/İndex.md", ""), ("plain.txt", "")]);
+        let ix = wait_ready(&root, false);
+        for q in ["u", "ü", "Ü", "über", "uber", "گز", "گزارش.md", "i", "index", "İndex.md", "docs/index.md", "s/İndex.md", "ber", "ü.txt:3"] {
+            let _ = rank_in(&ix, &ask(q, "files"));
+            let _ = rank_in(&ix, &ask(q, "all"));
+        }
+        assert_eq!(paths(&rank_in(&ix, &ask("ü.txt", "files")), "files").first().map(String::as_str), Some("ü.txt"));
+        assert_eq!(paths(&rank_in(&ix, &ask("گزارش", "files")), "files").first().map(String::as_str), Some("گزارش.md"));
+        assert_eq!(paths(&rank_in(&ix, &ask("docs/İndex.md", "files")), "files").first().map(String::as_str), Some("docs/İndex.md"));
+        let mut found = false;
+        for _ in 0..300 { let v = rank_in(&ix, &ask("uber", "classes")); if v["classes"].as_array().is_some_and(|a| !a.is_empty()) { found = true; break } std::thread::sleep(Duration::from_millis(10)); }
+        assert!(found, "ÜberController found by `uber`");
+        // Find Action's list is ranked on the window's thread
+        assert!(!rank_names("u", &["Über alles", "Undo", "گزارش"], 5).is_empty());
+        let _ = rank_names("گ", &["Über alles", "گزارش"], 5);
+        assert!(starts_ci("Über", "über") && !starts_ci("ü", "u") && eq_ci("ÜBER", "über"));
+        assert_eq!(suffix_ci("a/İndex.md", "index.md"), None, "İ is not plain i");
+        assert_eq!(suffix_ci("docs/Ünder.md", "ünder.md"), Some(5));
+        let _ = std::fs::remove_dir_all(&root); forget(&root);
+    }
+
+    /// Review 0.8.2 #8: the symbols' thread waited for the file list for ever when the project was forgotten while the
+    /// list was being read (it never became ready), keeping the whole index alive.
+    #[test]
+    fn a_forgotten_list_ends_the_thread_waiting_for_it() {
+        let ix = Index::new("/tern-no-such-project", false, false);
+        ix.want_syms();
+        std::thread::sleep(Duration::from_millis(60));
+        assert_eq!(Arc::strong_count(&ix), 2, "the symbols' thread waits for the file list");
+        ix.end();
+        for _ in 0..200 { if Arc::strong_count(&ix) == 1 { break } std::thread::sleep(Duration::from_millis(10)); }
+        assert_eq!(Arc::strong_count(&ix), 1, "the thread ended");
     }
 
     #[test]

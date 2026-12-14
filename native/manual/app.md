@@ -1,12 +1,13 @@
 # The app
 
-How Tern itself works as a Mac app: the menu bar (Tern, File, Edit, View, History, Bookmarks), quitting, updates, the `tern` command for opening folders from a shell, setting up Claude Code (install, update, sign in, folder trust), keeping the Mac awake, more windows, importing data from the earlier Tern, the files Tern keeps, and environment variables. Git sounds are in topic git; Settings in topic settings.
+How Tern itself works as a Mac app: the menu bar (Tern, File, Edit, Go, Code, View, History, Bookmarks), quitting, updates, the `tern` command for opening folders from a shell, setting up Claude Code (install, update, sign in, folder trust), keeping the Mac awake, more windows, importing data from the earlier Tern, the files Tern keeps, and environment variables. Git sounds are in topic git; Settings in topic settings.
 
 ## The menu bar
 
-- Tern menu: "About Tern" (toast "Tern <version> · a light IDE with Claude Code built in"), "Check for Updates…", "Settings…", "Install 'tern' Command…", "New Window", "Keep Mac Awake (on / off)", Services, "Hide Tern" (⌘H), "Hide Others" (⌥⌘H), "Show All", "Quit Tern" (⌘Q).
-- File: "New Tab" (⌘T, a new web page tab; opens the Web panel), "Open Location…" (⌘L, the web address bar), "Close Tab" (⌘W: the file tab in the editor, the page tab in the Web panel).
-- Edit: "Undo", "Redo", "Cut", "Copy", "Paste", "Select All" (they act on whatever has the keyboard: a text box, the editor, or a web page), "Find…" (⌘F: find in the file, in the web page, or in the Claude conversation, depending on what is shown).
+- Tern menu: "About Tern" (toast "Tern <version> · a light IDE with Claude Code built in"), "Check for Updates…", "Settings…", "Keyboard Shortcuts…" (Settings → Shortcuts; ⌘K ⌘S in the VS Code and Zed presets), "Install 'tern' Command…", "New Window", "Keep Mac Awake (on / off)", Services, "Hide Tern" (⌘H), "Hide Others" (⌥⌘H), "Show All", "Quit Tern" (⌘Q).
+- File: "New Tab" (⌘T, a new web page tab; opens the Web panel), "Open Location…" (⌘L, the web address bar), "Open Folder…", "Save", "Close Tab" (⌘W: the file tab in the editor, the page tab in the Web panel).
+- Edit: "Undo", "Redo", "Cut", "Copy", "Paste", "Select All" (they act on whatever has the keyboard: a text box, the editor, or a web page), and the submenu "Find": "Find…" (⌘F: find in the file, in the web page, or in the Claude conversation, depending on what is shown), "Replace…", "Find in Files…", "Replace in Files…", "Select Next Occurrence".
+- Go and Code (0.8.2): every navigation and code command (topic editor lists them), each with the key of the keymap preset in use; the menu keys follow changes in Settings → Shortcuts at once. A chord (⌘K ⌘S) is not shown beside a menu item (macOS menus show one key).
 - View: "Reload Page" (⌘R). History: "Back" (⌘[), "Forward" (⌘]). Bookmarks: "Add Bookmark…" (⌘D). These are for the Web panel (topic web) and act only while it is shown.
 - Clicking the Dock icon brings the window back.
 
@@ -60,7 +61,7 @@ How Tern itself works as a Mac app: the menu bar (Tern, File, Edit, View, Histor
 
 ## First start: importing the earlier Tern
 
-When Tern starts for the first time (no state file), it imports the data of the earlier web-view version of Tern if present: projects with their tabs, active file, expanded folders and Claude sessions (messages included; sessions that were working come back idle), settings, layout and tree visibility. Only window 1 imports.
+When Tern starts for the first time (no state file), it imports the data of the earlier web-view version of Tern if present: projects with their tabs, active file, expanded folders and Claude sessions (messages included; sessions that were working come back idle), settings, layout and tree visibility. Only window 1 imports. A new install with nothing to import gets the VS Code keymap preset and the card "Where do you come from?" (topic settings, Shortcuts); one that imported the earlier Tern keeps Tern classic.
 If the state file ever cannot be read, it is kept as `state.unreadable-<time>.json` and a toast says "Your saved sessions could not be read. The file was kept: <path>".
 
 ## Files Tern keeps
@@ -78,5 +79,6 @@ If the state file ever cannot be read, it is kept as `state.unreadable-<time>.js
 - `TERN_CLAUDE_BIN=<path>`: which `claude` to run.
 - `TERN_NO_ENGINE=1`: test mode without Claude, language servers, sounds, caffeinate or update checks.
 - `TERN_UPDATE_FEED=<url>`: another update feed (also enables checks in development builds); `TERN_AUTO_UPDATE`: install an update as soon as it is found.
+- `TERN_EDITORS_HOME=<folder>`: where "Where do you come from?" looks for other editors (tests; default the home folder).
 - `TERN_OPEN_SCREEN=<screen>`: open a screen at start (settings, settings:<section>, search, run, switcher, commit, remote, docker, web:<url>, db…).
 - Read from the environment for builds and Claude: JAVA_HOME, ANDROID_HOME, ANDROID_SDK_ROOT, SHELL, ANTHROPIC_API_KEY and similar.

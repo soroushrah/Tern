@@ -6,9 +6,9 @@
 use crate::core::lsp::{self, Event, Hub, Status};
 use crate::core::lsp_files;
 use crate::ui::shell::Workspace;
-use gpui_component::input::{CompletionProvider, DefinitionProvider, EditorState, HoverProvider, Rope, RopeExt};
-use gpui_kit::{App, AppContext, Context, Entity, Task, Window};
-use lsp_types::{CompletionContext, CompletionResponse, Hover, LocationLink};
+use gpui_component::input::{CodeActionProvider, CompletionProvider, DefinitionProvider, EditorState, HoverProvider, Rope, RopeExt};
+use gpui_kit::{App, AppContext, Context, Entity, SharedString, Task, WeakEntity, Window};
+use lsp_types::{CodeAction, CompletionContext, CompletionResponse, Hover, LocationLink};
 use serde_json::{json, Value};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
@@ -45,23 +45,54 @@ fn defs_spots(d: Vec<lsp_files::Def>) -> Vec<Spot> { d.into_iter().map(|d| (d.pa
 /// started again when it stopped), definitions from the symbol reader when there is none.
 pub struct Provider { hub: Arc<Hub>, tx: futures::channel::mpsc::UnboundedSender<Event>, root: String, pub path: String, lang_id: Option<&'static str>,
     /// the places of the last definitions answer (more than one: Tern lists them instead of opening the first)
-    many: Arc<Mutex<Vec<Spot>>> }
+    many: Arc<Mutex<Vec<Spot>>>,
+    /// the window (a quick fix changes files; "No quick fixes here" is said there)
+    ws: WeakEntity<Workspace> }
 impl Provider {
+    /// Ask the file's server (one being started is waited for off the window's thread: the window never waits).
     fn ask(&self, method: &str, text: &Rope, offset: usize, extra: Value, cx: &mut App) -> Option<Task<anyhow::Result<Value>>> {
         let lang_id = self.lang_id?;
-        let srv = self.hub.server(&self.root, &self.path, &self.tx)?;
-        srv.sync(&self.path, lang_id, &text.to_string());
+        let soon = self.hub.server_soon(&self.root, &self.path, &self.tx)?;
         let pos = lsp_pos(text, offset);
         let mut p = json!({"textDocument": {"uri": lsp::uri_of(&self.path)}, "position": {"line": pos.line, "character": pos.character}});
         if let (Some(o), Some(e)) = (p.as_object_mut(), extra.as_object()) { for (k, v) in e { o.insert(k.clone(), v.clone()); } }
-        let rx = srv.request(method, p);
-        Some(cx.background_spawn(async move { match rx.await { Ok(Ok(v)) => Ok(v), Ok(Err(e)) => Err(anyhow::anyhow!(e)), Err(_) => Err(anyhow::anyhow!("server stopped")) } }))
+        let (text, path, method) = (text.to_string(), self.path.clone(), method.to_string());
+        Some(cx.background_spawn(async move {
+            let srv = soon.get().await.ok_or_else(|| anyhow::anyhow!("no language server"))?;
+            srv.sync(&path, lang_id, &text);
+            match srv.request(&method, p).await { Ok(Ok(v)) => Ok(v), Ok(Err(e)) => Err(anyhow::anyhow!(e)), Err(_) => Err(anyhow::anyhow!("server stopped")) }
+        }))
     }
 }
+impl Provider {
+    /// The project's other servers for this file (Laravel LSP), running; each asked the same question, told the text.
+    fn ask_extras(&self, method: &str, text: &Rope, offset: usize, extra: Value, cx: &mut App) -> Option<Task<Vec<Value>>> {
+        let lang_id = self.lang_id?;
+        let list = self.hub.extras(&self.root, &self.path, &self.tx);
+        if list.is_empty() { return None }
+        let pos = lsp_pos(text, offset);
+        let mut p = json!({"textDocument": {"uri": lsp::uri_of(&self.path)}, "position": {"line": pos.line, "character": pos.character}});
+        if let (Some(o), Some(e)) = (p.as_object_mut(), extra.as_object()) { for (k, v) in e { o.insert(k.clone(), v.clone()); } }
+        let (text, path, method) = (text.to_string(), self.path.clone(), method.to_string());
+        Some(cx.background_spawn(async move {
+            let mut out = vec![];
+            for s in list { s.sync(&path, lang_id, &text); if let Ok(Ok(v)) = s.request(&method, p.clone()).await { out.push(v); } }
+            out
+        }))
+    }
+}
+fn completion_items(v: Value) -> Vec<lsp_types::CompletionItem> { match serde_json::from_value::<Option<CompletionResponse>>(v).ok().flatten() { Some(CompletionResponse::Array(a)) => a, Some(CompletionResponse::List(l)) => l.items, None => vec![] } }
 impl CompletionProvider for Provider {
     fn completions(&self, text: &Rope, offset: usize, trigger: CompletionContext, _: &mut Window, cx: &mut App) -> Task<anyhow::Result<CompletionResponse>> {
-        let Some(t) = self.ask("textDocument/completion", text, offset, json!({"context": trigger}), cx) else { return Task::ready(Ok(CompletionResponse::Array(vec![]))) };
-        cx.background_spawn(async move { let v = t.await?; Ok(serde_json::from_value::<Option<CompletionResponse>>(v).ok().flatten().unwrap_or(CompletionResponse::Array(vec![]))) })
+        let t = self.ask("textDocument/completion", text, offset, json!({"context": trigger}), cx);
+        // Laravel LSP's too (routes, views, config keys), after the PHP server's
+        let more = self.ask_extras("textDocument/completion", text, offset, json!({"context": trigger}), cx);
+        if t.is_none() && more.is_none() { return Task::ready(Ok(CompletionResponse::Array(vec![]))) }
+        cx.background_spawn(async move {
+            let mut items = match t { Some(t) => completion_items(t.await.unwrap_or(Value::Null)), None => vec![] };
+            if let Some(m) = more { for v in m.await { items.extend(completion_items(v)); } }
+            Ok(CompletionResponse::Array(items))
+        })
     }
     fn is_completion_trigger(&self, _offset: usize, new_text: &str, _cx: &mut App) -> bool {
         self.lang_id.is_some() && new_text.chars().last().is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '.' || c == '$' || c == '>' || c == ':' || c == '\\' || c == '/')
@@ -78,36 +109,103 @@ impl DefinitionProvider for Provider {
     fn definitions(&self, text: &Rope, offset: usize, _: &mut Window, cx: &mut App) -> Task<anyhow::Result<Vec<LocationLink>>> {
         let many = self.many.clone();
         let link = |(p, l, c): &Spot| -> Option<LocationLink> { let uri: lsp_types::Uri = lsp::uri_of(p).parse().ok()?; let at = lsp_types::Position { line: *l, character: *c }; let r = lsp_types::Range { start: at, end: at }; Some(LocationLink { origin_selection_range: None, target_uri: uri, target_range: r, target_selection_range: r }) };
+        let word = text.word_range(offset.min(text.len())).or_else(|| text.word_range(offset.saturating_sub(1))).map(|r| text.slice(r).to_string());
+        // without a server's answer: the exact target (Composer's class map, an import's file), else every definition
+        let pos = lsp_pos(text, offset);
+        let (root, path, full) = (self.root.clone(), self.path.clone(), text.to_string());
+        let fallback = move |w: &str| defs_spots(lsp_files::definitions_at(&root, &path, &full, pos.line, pos.character, w));
+        let more = self.ask_extras("textDocument/definition", text, offset, json!({}), cx);
         if let Some(t) = self.ask("textDocument/definition", text, offset, json!({}), cx) {
+            let word = word.clone();
             return cx.background_spawn(async move {
-                let v = t.await?;
-                // a Location / Location[] / LocationLink[]: all as places (the jump itself is Tern's: show_document)
-                let s = spots(&v); *many.lock().unwrap() = s.clone();
+                let s = match t.await {
+                    // a Location / Location[] / LocationLink[]: all as places (the jump itself is Tern's: show_document)
+                    Ok(v) => spots(&v),
+                    // the server being started did not start after all: as with none
+                    Err(e) if e.to_string() == "no language server" => vec![],
+                    Err(e) => return Err(e),
+                };
+                // nothing: the project's other servers (Laravel LSP: `view('home')` to its Blade file), then Tern's own readers
+                let s = if s.is_empty() { match more { Some(m) => m.await.iter().flat_map(spots).collect(), None => vec![] } } else { s };
+                let s = if s.is_empty() { word.as_deref().map(&fallback).unwrap_or_default() } else { s };
+                *many.lock().unwrap() = s.clone();
                 Ok(s.iter().filter_map(link).collect())
             })
         }
-        // no server: every definition of the word, from where the project is (never on the window's thread)
-        let Some(r) = text.word_range(offset.min(text.len())).or_else(|| text.word_range(offset.saturating_sub(1))) else { return Task::ready(Ok(vec![])) };
-        let (word, root) = (text.slice(r).to_string(), self.root.clone());
+        // no server: from where the project is (never on the window's thread)
+        let Some(word) = word else { return Task::ready(Ok(vec![])) };
         cx.background_spawn(async move {
-            let s = defs_spots(lsp_files::definitions(&root, &word)); *many.lock().unwrap() = s.clone();
+            let s = fallback(&word); *many.lock().unwrap() = s.clone();
             Ok(s.iter().filter_map(link).collect())
         })
     }
+}
+
+impl CodeActionProvider for Provider {
+    fn id(&self) -> SharedString { "tern-lsp".into() }
+    /// The server's quick fixes and refactorings for the selection (or the cursor), with the problems there.
+    fn code_actions(&self, _state: Entity<EditorState>, range: std::ops::Range<usize>, window: &mut Window, cx: &mut App) -> Task<anyhow::Result<Vec<CodeAction>>> {
+        let (Some(lang_id), Some(soon)) = (self.lang_id, self.hub.server_soon(&self.root, &self.path, &self.tx)) else { return Task::ready(Ok(vec![])) };
+        let text = _state.read(cx).text().clone();
+        let (a, b) = (lsp_pos(&text, range.start), lsp_pos(&text, range.end));
+        // the problems on those lines go with the question (a server offers fixes for them)
+        let diags: Vec<lsp_types::Diagnostic> = self.hub.file_diags(&self.path).into_iter().filter(|d| d.range.start.line <= b.line && d.range.end.line >= a.line).collect();
+        let (path, t, ws) = (self.path.clone(), text.to_string(), self.ws.clone());
+        window.spawn(cx, async move |cx| {
+            let ask = cx.background_executor().spawn(async move {
+                let srv = soon.get().await.ok_or_else(|| anyhow::anyhow!("no language server"))?;
+                srv.sync(&path, lang_id, &t);
+                let v = match srv.request("textDocument/codeAction", json!({"textDocument": {"uri": lsp::uri_of(&path)}, "range": {"start": a, "end": b}, "context": {"diagnostics": diags, "triggerKind": 1}})).await { Ok(Ok(v)) => v, Ok(Err(e)) => return Err(anyhow::anyhow!(e)), Err(_) => return Err(anyhow::anyhow!("server stopped")) };
+                Ok(code_actions_of(&v))
+            });
+            let list = ask.await;
+            if list.as_ref().map(|l| l.is_empty()).unwrap_or(true) { let msg = match &list { Err(e) => e.to_string(), _ => "No quick fixes here".to_string() }; let _ = cx.update(|_, cx| ws.update(cx, |w, cx| w.flash(&msg, cx))); }
+            list
+        })
+    }
+    /// A chosen action: its edit (resolved first when the server sends it on request), then its command.
+    fn perform_code_action(&self, _state: Entity<EditorState>, action: CodeAction, _push_to_history: bool, window: &mut Window, cx: &mut App) -> Task<anyhow::Result<()>> {
+        let (hub, root, path, tx, ws) = (self.hub.clone(), self.root.clone(), self.path.clone(), self.tx.clone(), self.ws.clone());
+        window.spawn(cx, async move |cx| {
+            let srv = hub.server_soon(&root, &path, &tx);
+            let mut action = action;
+            if action.edit.is_none() && action.command.is_none() {
+                if let Some(srv) = match srv { Some(s) => s.get().await, None => None } {
+                    if let Ok(Ok(v)) = srv.request("codeAction/resolve", serde_json::to_value(&action).unwrap_or_default()).await { if let Ok(a) = serde_json::from_value::<CodeAction>(v) { action = a; } }
+                }
+            }
+            if let Some(edit) = &action.edit { let e = serde_json::to_value(edit).unwrap_or_default(); cx.update(|window, cx| { let _ = ws.update(cx, |w, cx| { w.apply_workspace_edit(&e, window, cx); cx.notify(); }); })?; }
+            if let Some(c) = &action.command {
+                if let Some(srv) = hub.server_soon(&root, &path, &tx) { if let Some(srv) = srv.get().await { let _ = srv.request("workspace/executeCommand", json!({"command": c.command, "arguments": c.arguments})).await; } }
+            }
+            Ok(())
+        })
+    }
+}
+/// A `textDocument/codeAction` answer (actions and bare commands) as actions the editor's menu lists.
+pub fn code_actions_of(v: &Value) -> Vec<CodeAction> {
+    v.as_array().into_iter().flatten().filter_map(|x| {
+        if x["command"].is_string() { let c: lsp_types::Command = serde_json::from_value(x.clone()).ok()?; return Some(CodeAction { title: c.title.clone(), command: Some(c), ..Default::default() }) }
+        serde_json::from_value::<CodeAction>(x.clone()).ok().filter(|a| a.disabled.is_none())
+    }).collect()
 }
 
 impl Workspace {
     /// Attach a newly opened file to its language server (started on first use); without one, ⌘-click uses the symbol reader.
     pub fn attach_lsp(&mut self, path: &str, state: &Entity<EditorState>, cx: &mut Context<Self>) {
         let Some(root) = self.project().map(|p| p.root.clone()) else { return };
+        // (each project's JDK, as Settings say now: jdtls starts with it)
+        self.lang_setup();
         let info = lsp::lang_info(path);
         // started now (diagnostics come), told the file's text
         if let (Some(info), Some(srv)) = (info, info.and_then(|_| self.lsp.server(&root, path, &self.lsp_tx))) { srv.sync(path, info.lang_id, &state.read(cx).text().to_string()); }
-        let p = Rc::new(Provider { hub: self.lsp.clone(), tx: self.lsp_tx.clone(), root, path: path.to_string(), lang_id: info.map(|i| i.lang_id), many: Default::default() });
+        // and the project's other servers for it (Laravel LSP): they hear the file too
+        for x in self.lsp.extras(&root, path, &self.lsp_tx) { if let Some(i) = info { x.sync(path, i.lang_id, &state.read(cx).text().to_string()); } }
+        let p = Rc::new(Provider { hub: self.lsp.clone(), tx: self.lsp_tx.clone(), root, path: path.to_string(), lang_id: info.map(|i| i.lang_id), many: Default::default(), ws: cx.weak_entity() });
         let (ws, many) = (cx.weak_entity(), p.many.clone());
         state.update(cx, |s, _| {
             let l = s.lsp_mut();
-            if info.is_some() { l.completion_provider = Some(p.clone()); l.hover_provider = Some(p.clone()); }
+            if info.is_some() { l.completion_provider = Some(p.clone()); l.hover_provider = Some(p.clone()); if l.code_action_providers.is_empty() { l.code_action_providers.push(p.clone()); } }
             l.definition_provider = Some(p.clone());
             l.show_document = Some(Rc::new(move |params: &lsp_types::ShowDocumentParams, window: &mut Window, cx: &mut App| {
                 let path = lsp::path_of(params.uri.as_str()); let at = params.selection.map(|r| r.start).unwrap_or_default();
@@ -145,14 +243,15 @@ impl Workspace {
     pub fn show_places(&mut self, what: &str, places: Vec<Spot>, window: &mut Window, cx: &mut Context<Self>) {
         let mut texts: Vec<Option<String>> = places.iter().map(|(p, l, _)| self.editors.docs.get(p).map(|d| d.state.read(cx).text().slice_line(*l as usize).to_string().trim().chars().take(300).collect())).collect();
         let ask: Vec<(String, usize)> = places.iter().zip(&texts).filter(|(_, t)| t.is_none()).map(|((p, l, _), _)| (p.clone(), *l as usize + 1)).collect();
-        let _ = what; // (the list has no title of its own yet: "definitions", "usages", "implementations")
+        // (Find Usages without a server: said above the list, "Text matches for …")
+        let note = what.starts_with("Text matches").then(|| what.to_string());
         cx.spawn_in(window, async move |w, cx| {
             let got = cx.background_executor().spawn(async move { lsp_files::lines(&ask) }).await;
             let mut got = got.into_iter();
             for t in texts.iter_mut() { if t.is_none() { *t = Some(got.next().unwrap_or_default()); } }
             let _ = w.update_in(cx, |w, window, cx| {
                 w.open_overlay("search", window, cx);
-                if let Some(o) = w.overlay.as_mut() { o.tab = "text".into(); o.fixed = true;
+                if let Some(o) = w.overlay.as_mut() { o.tab = "text".into(); o.fixed = true; o.sr.note = note;
                     o.hits = places.iter().zip(texts).map(|((p, l, c), t)| json!({"path": p, "line": *l as usize + 1, "col": *c as usize + 1, "text": t.unwrap_or_default()})).collect(); }
                 cx.notify();
             });
@@ -164,16 +263,23 @@ impl Workspace {
         let Some(root) = self.project().map(|p| p.root.clone()) else { return };
         let (text, off) = { let s = st.read(cx); (s.text().clone(), s.cursor()) };
         let word = text.word_range(off.min(text.len())).or_else(|| text.word_range(off.saturating_sub(1))).map(|r| text.slice(r).to_string()).unwrap_or_default();
-        let srv = lsp::lang_info(path).and_then(|i| self.lsp.server(&root, path, &self.lsp_tx).map(|s| (s, i)));
+        let srv = lsp::lang_info(path).and_then(|i| self.lsp.server_soon(&root, path, &self.lsp_tx).map(|s| (s, i)));
         let ask: Task<Vec<Spot>> = match srv {
-            Some((srv, info)) => {
-                srv.sync(path, info.lang_id, &text.to_string());
+            Some((soon, info)) => {
                 let pos = lsp_pos(&text, off);
-                let rx = srv.request("textDocument/definition", json!({"textDocument": {"uri": lsp::uri_of(path)}, "position": {"line": pos.line, "character": pos.character}}));
-                cx.background_spawn(async move { match rx.await { Ok(Ok(v)) => spots(&v), _ => vec![] } })
+                let (t, p, r, wd) = (text.to_string(), path.to_string(), root.clone(), word.clone());
+                cx.background_spawn(async move {
+                    // (a server being started is waited for here; none after all: the symbol reader)
+                    let fallback = |t: &str| if wd.is_empty() { vec![] } else { defs_spots(lsp_files::definitions_at(&r, &p, t, pos.line, pos.character, &wd)) };
+                    let Some(srv) = soon.get().await else { return fallback(&t) };
+                    srv.sync(&p, info.lang_id, &t);
+                    let s = match srv.request("textDocument/definition", json!({"textDocument": {"uri": lsp::uri_of(&p)}, "position": {"line": pos.line, "character": pos.character}})).await { Ok(Ok(v)) => spots(&v), _ => vec![] };
+                    // nothing from the server (still indexing, or it does not know): Tern's own readers
+                    if s.is_empty() { fallback(&t) } else { s }
+                })
             }
             None if word.is_empty() => return,
-            None => { let (r, wd) = (root.clone(), word.clone()); cx.background_spawn(async move { defs_spots(lsp_files::definitions(&r, &wd)) }) }
+            None => { let (r, wd, p, t) = (root.clone(), word.clone(), path.to_string(), text.to_string()); let pos = lsp_pos(&text, off); cx.background_spawn(async move { defs_spots(lsp_files::definitions_at(&r, &p, &t, pos.line, pos.character, &wd)) }) }
         };
         cx.spawn_in(window, async move |w, cx| {
             let found = ask.await;
@@ -198,10 +304,8 @@ impl Workspace {
         let Some(st) = self.editors.docs.get(path).map(|d| d.state.clone()) else { return 0 };
         st.update(cx, |s, cx| {
             let text = s.text().clone(); let cur = s.cursor();
-            let mut r: Vec<(usize, usize, &str)> = edits.iter().map(|e| (lsp_offset(&text, &e.range.start), lsp_offset(&text, &e.range.end), e.new_text.as_str())).filter(|(a, b, _)| a <= b).collect();
-            r.sort_by(|x, y| y.0.cmp(&x.0).then(y.1.cmp(&x.1)));
-            let mut floor = usize::MAX; let mut keep = vec![];
-            for x in r { if x.1 <= floor { floor = x.0; keep.push(x); } }
+            // from the end back, several at one place in the server's order (lsp_files::edit_order)
+            let keep = lsp_files::edit_order(edits.iter().map(|e| (lsp_offset(&text, &e.range.start), lsp_offset(&text, &e.range.end), e.new_text.as_str())).collect());
             let shift: isize = keep.iter().filter(|(_, b, _)| *b <= cur).map(|(a, b, t)| t.len() as isize - (b - a) as isize).sum();
             let as_editor: Vec<lsp_types::TextEdit> = keep.iter().map(|(a, b, t)| lsp_types::TextEdit { range: lsp_types::Range { start: text.offset_to_position(*a), end: text.offset_to_position(*b) }, new_text: t.to_string() }).collect();
             s.apply_lsp_edits(&as_editor, window, cx);
@@ -213,15 +317,22 @@ impl Workspace {
     /// Keep the server's copy in step after an edit (cheap: only when the text changed), and on save.
     pub fn lsp_changed(&mut self, path: &str, cx: &mut Context<Self>) {
         let Some(info) = lsp::lang_info(path) else { return };
-        let Some(srv) = self.lsp.server_of(path) else { return };
-        if let Some(d) = self.editors.docs.get(path) { srv.sync(path, info.lang_id, &d.state.read(cx).text().to_string()); }
+        let Some(d) = self.editors.docs.get(path) else { return };
+        let text = d.state.read(cx).text().to_string();
+        if let Some(srv) = self.lsp.server_of(path) { srv.sync(path, info.lang_id, &text); }
+        // the other servers that have it open (Laravel LSP)
+        let key_root = self.project().map(|p| format!("{}::", p.root)).unwrap_or_default();
+        let others: Vec<Arc<lsp::Server>> = self.lsp.servers.lock().unwrap().iter().filter(|(k, s)| k.starts_with(&key_root) && s.group != info.group && s.has(path)).map(|x| x.1.clone()).collect();
+        for s in others { s.sync(path, info.lang_id, &text); }
     }
     pub fn on_lsp(&mut self, ev: Event, cx: &mut Context<Self>) {
         match ev {
             Event::Diagnostics(uri, diags) => {
                 let path = lsp::path_of(&uri);
                 // the server counts columns in UTF-16, the editor in characters
-                if let Some(d) = self.editors.docs.get(&path) { d.state.update(cx, |s, cx| { let text = s.text().clone(); if let Some(set) = s.diagnostics_mut() { set.clear(); for mut x in diags { x.range.start = editor_pos(&text, &x.range.start); x.range.end = editor_pos(&text, &x.range.end); set.push(x); } } cx.notify(); }); }
+                // every server's problems for the file (two for a Laravel project's PHP)
+                let _ = diags; let all = self.lsp.file_diags(&path);
+                if let Some(d) = self.editors.docs.get(&path) { d.state.update(cx, |s, cx| { let text = s.text().clone(); if let Some(set) = s.diagnostics_mut() { set.clear(); for mut x in all { x.range.start = editor_pos(&text, &x.range.start); x.range.end = editor_pos(&text, &x.range.end); set.push(x); } } cx.notify(); }); }
                 self.lsp_diag.insert(path, 0);
             }
             Event::Status(key, label, st) => {
@@ -230,23 +341,19 @@ impl Workspace {
                 if st == Status::Running {
                     if let (Some((root, group)), Some(srv)) = (key.rsplit_once("::"), self.lsp.servers.lock().unwrap().get(&key).cloned()) {
                         let pre = format!("{}/", root.trim_end_matches('/'));
-                        for (p, d) in self.editors.docs.iter().filter(|(p, _)| p.starts_with(&pre)) { if let Some(i) = lsp::lang_info(p).filter(|i| i.group == group) { srv.sync(p, i.lang_id, &d.state.read(cx).text().to_string()); } }
+                        for (p, d) in self.editors.docs.iter().filter(|(p, _)| p.starts_with(&pre)) { if let Some(i) = lsp::lang_info(p).filter(|i| i.group == group).or_else(|| lsp::extra_info(root, p).into_iter().find(|i| i.group == group)) { srv.sync(p, i.lang_id, &d.state.read(cx).text().to_string()); } }
                     }
                 }
                 if st == Status::Stopped { self.lsp_status.remove(&key); } else { self.lsp_status.insert(key, (label, st)); }
+                // Settings' list shows the change
+                self.lang.report = None;
             }
+            // a server asks the editor to change files (a quick fix's command)
+            Event::ApplyEdit(edit) => { self.lang.edits.push(edit); }
         }
         cx.notify();
     }
-    pub fn install_lsp(&mut self, lang_key: &str, cx: &mut Context<Self>) {
-        let lang = lang_key.rsplit("::").next().unwrap_or("");
-        let Some(script) = lsp::install_script(lang) else { return };
-        self.lsp.status.lock().unwrap().remove(lang_key); self.lsp_status.remove(lang_key);
-        // a project on another Mac: ask it again next time (it installs there, in its terminal)
-        if let Some((root, _)) = lang_key.rsplit_once("::") { self.remote.lsp.remove(root); }
-        self.run_in_terminal(&format!("Install {}", match lang { "php" => "Intelephense", "ts" => "TypeScript server", "py" => "Pyright", _ => "rust-analyzer" }), script, cx);
-        self.flash("Installing — the open files use it once it is installed", cx);
-    }
+
 }
 
 #[cfg(test)]

@@ -833,6 +833,13 @@ async fn handle(inner: &Arc<Inner>, guest: &str, no: u64, tx: &mpsc::UnboundedSe
             let name = inner.guests.lock().unwrap().get(&no).map(|g| g.0.clone()).unwrap_or_default();
             (inner.ui)(HostEv::UpdateWanted { name }); json!("started")
         }
+        // (0.8.2) Find / Replace in Files: a device's searches and undos are its own
+        Op::Call { f, args } if crate::core::textfind::HOST_CALLS.contains(&f.as_str()) => { let g = guest.to_string(); blocking(move || crate::core::textfind::host_call(&g, &f, &args)).await? }
+        // (0.8.4) the memory of a device's language servers here (`ps` of each process)
+        Op::Call { f, args } if f == "proc_rss" => {
+            let pids: Vec<Option<u32>> = args["tids"].as_array().into_iter().flatten().filter_map(|t| t.as_str()).map(|t| inner.sess.lock().unwrap().get(&format!("{guest}/proc:{t}")).filter(|x| !x.done).map(|x| x.pid)).collect();
+            blocking(move || Ok(json!(pids.into_iter().map(|p| p.and_then(crate::core::lsp_recipes::rss_kb)).collect::<Vec<_>>()))).await?
+        }
         Op::Call { f, args } => { let g = guest.to_string(); let _ = g; blocking(move || call(&f, &args)).await? }
         Op::PtyOpen { tid, cwd, cmd, rows, cols, task_env, java_home, android_home } => {
             forget_ended(inner);
@@ -1659,12 +1666,25 @@ pub fn call(f: &str, a: &serde_json::Value) -> Result<serde_json::Value, String>
         "checkpoint_create" => json!(files::agents::checkpoint_create(s("cwd"), s("label"))),
         "checkpoint_restore" => json!(files::agents::checkpoint_restore(s("cwd"), s("sha"))?),
         "checkpoint_files" => json!(files::agents::checkpoint_files(s("cwd"), s("before"), a["after"].as_str().map(str::to_string))?),
-        "lsp_server" => { let (lang, root) = (s("lang"), s("root")); let (bin, args) = crate::core::lsp::server_for(&lang, &root)?; json!([bin, args, crate::core::lsp::init_options(&lang, &root)]) }
+        "lsp_server" => { let (lang, root) = (s("lang"), s("root")); let st = crate::core::lsp_recipes::find(&lang, &root, &s("java_home"))?; json!([st.bin, st.args, st.init, st.settings]) }
+        // (0.8.4) language helpers set up here, Laravel LSP for this machine's Laravel projects, Settings' list
+        "lsp_extras" => json!(crate::core::lsp_recipes::extra_groups(&s("root"), &s("path"))),
+        // whether the project has a formatter of its own here (else Reformat Code uses the language helper)
+        "formatter_here" => json!(files::formatters::formatter_for(std::path::Path::new(&s("root")), std::path::Path::new(&s("path"))).map(|x| x.0)),
+        "lsp_install" => json!(crate::core::lsp_recipes::install_start(&s("group"))?),
+        "lsp_install_state" => json!(crate::core::lsp_recipes::install_state(&s("group"))),
+        "lsp_install_cancel" => { crate::core::lsp_recipes::install_cancel(&s("group")); json!(true) }
+        "lsp_report" => crate::core::lsp_recipes::report(&s("root"), &s("java_home")),
+        // ⌘-click without a server (Composer's rules, imports) and a file's structure, read here
+        "lsp_resolve" => { let (root, path) = (s("root"), s("path")); let text = a["text"].as_str().map(str::to_string).or_else(|| std::fs::read_to_string(&path).ok()).unwrap_or_default();
+            json!(crate::core::resolve::at(&root, &path, &text, a["line"].as_u64().unwrap_or(0) as u32, a["col"].as_u64().unwrap_or(0) as u32)) }
+        "outline" => json!(crate::core::outline::outline_here(&s("path"), a["text"].as_str())?),
         // the language features of a project worked on from another machine, done here (core/lsp_files.rs)
         "lsp_edit" => { let p = s("path"); let edits: Vec<lsp_types::TextEdit> = serde_json::from_value(a["edits"].clone()).map_err(|e| e.to_string())?;
             let l = file_lock(&p); let _one = l.lock().unwrap_or_else(|e| e.into_inner()); json!(crate::core::lsp_files::edit_here(&p, &edits)?) }
         "lsp_lines" => { let places: Vec<(String, usize)> = serde_json::from_value(a["places"].clone()).map_err(|e| e.to_string())?; json!(crate::core::lsp_files::lines_here(&places)) }
-        "lsp_defs" => json!(crate::core::lsp_files::definitions_here(&s("root"), &s("name"))),
+        // (the project's symbols, kept up to date by this machine's watcher while someone asks)
+        "lsp_defs" => { let root = s("root"); let _ = crate::core::fswatch::watch_guest(&root); crate::core::fswatch::drop_idle(std::time::Duration::from_secs(300)); json!(crate::core::lsp_files::definitions_here(&root, &s("name"))) }
         // Reformat Code for a file here: the formatter here (set up here the first time), never on the device
         "format" => { let p = s("path"); let l = file_lock(&p); let _one = l.lock().unwrap_or_else(|e| e.into_inner());
             let tool = futures::executor::block_on(files::formatters::format_file(s("root"), p.clone()))?;
@@ -1690,7 +1710,8 @@ pub fn call(f: &str, a: &serde_json::Value) -> Result<serde_json::Value, String>
         "find_rank" => { let root = s("root"); let _ = crate::core::fswatch::watch_guest(&root); crate::core::fswatch::drop_idle(std::time::Duration::from_secs(300));
             let ask: crate::core::findex::Ask = serde_json::from_value(a["ask"].clone()).unwrap_or_default(); crate::core::findex::rank(&root, b("include"), &ask) }
         // (0.8.2) Find / Replace in Files run here, read page by page
-        "find_start" | "find_poll" | "find_cancel" | "find_replace" | "find_undo" => crate::core::textfind::host_call(f, a)?,
+        // (this machine's own callers; a device's calls are answered in `handle`, as that device)
+        f if crate::core::textfind::HOST_CALLS.contains(&f) => crate::core::textfind::host_call("", f, a)?,
         _ => return Err(format!("Tern on the other Mac does not know \"{f}\" (update both Macs to the same version)")),
     })
 }
@@ -1700,20 +1721,24 @@ pub fn call(f: &str, a: &serde_json::Value) -> Result<serde_json::Value, String>
 fn spawn_proc(inner: &Arc<Inner>, key: &str, tid: &str, bin: &str, args: &[String], cwd: &str, no: u64, tx: &mpsc::UnboundedSender<Msg>) -> Result<(), String> {
     use std::io::Read;
     use std::process::{Command, Stdio};
-    let mut child = Command::new(bin).args(args).current_dir(cwd).env("PATH", crate::backend::extras::full_path()).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|e| e.to_string())?;
+    // (a language server: the login shell's PATH, so a Node-script server finds node from nvm or brew)
+    let path_env = if tid.starts_with("proc:lsp-") { crate::core::lsp_recipes::login_path() } else { crate::backend::extras::full_path() };
+    let mut child = Command::new(bin).args(args).current_dir(cwd).env("PATH", path_env).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|e| e.to_string())?;
     let pid = child.id();
     let mut out = child.stdout.take().ok_or("no output")?;
     // a language server of the guest's project (`proc:lsp-<group>-…`): told about changes on this disk here, once
     // the guest has initialized it (it keeps hearing about them with no device connected)
-    let group = tid.strip_prefix("proc:lsp-").and_then(|r| r.split('-').next()).and_then(|g| ["php", "ts", "py", "rs"].into_iter().find(|x| *x == g));
+    let group = tid.strip_prefix("proc:lsp-").and_then(|r| r.split('-').next()).and_then(|g| crate::core::lsp::groups().find(|x| *x == g));
     let ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let stdin = child.stdin.take().map(|s| -> Box<dyn Write + Send> { if group.is_some() { Box::new(SeesInit(s, ready.clone())) } else { Box::new(s) } }).map(input);
-    if let (Some(g), Some(tx_in)) = (group, stdin.clone()) {
+    let tx_in = stdin.clone();
+    inner.sess.lock().unwrap().insert(key.to_string(), HostSess { cwd: String::new(), busy: false, pid, stdin, pty: None, log: VecDeque::new(), next: 0, sinks: vec![(no, tx.clone())], done: false, rev: 0, mark: 0, waiting: vec![], last_writer: None, epoch: new_epoch(), convo: None, touched: vec![], bytes: 0, small_log: false, ended: None });
+    // (after the session is there: the watching thread's first look asks whether it still runs)
+    if let (Some(g), Some(tx_in)) = (group, tx_in) {
         let (inner3, key3, ready2) = (inner.clone(), key.to_string(), ready.clone());
         crate::core::lsp_files::watch_for_server(cwd.to_string(), g, move || inner3.sess.lock().unwrap().get(&key3).is_some_and(|s| s.pid == pid && !s.done),
             move |p| { if ready2.load(std::sync::atomic::Ordering::Relaxed) { let _ = tx_in.send(crate::core::lsp::frame(&serde_json::json!({"jsonrpc": "2.0", "method": "workspace/didChangeWatchedFiles", "params": p}))); } });
     }
-    inner.sess.lock().unwrap().insert(key.to_string(), HostSess { cwd: String::new(), busy: false, pid, stdin, pty: None, log: VecDeque::new(), next: 0, sinks: vec![(no, tx.clone())], done: false, rev: 0, mark: 0, waiting: vec![], last_writer: None, epoch: new_epoch(), convo: None, touched: vec![], bytes: 0, small_log: false, ended: None });
     let (inner2, key2, tid2) = (inner.clone(), key.to_string(), tid.to_string());
     let push = move |ev: SessEv| {
         let mut m = inner2.sess.lock().unwrap();

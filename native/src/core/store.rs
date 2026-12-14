@@ -86,6 +86,8 @@ pub struct Settings {
     #[serde(rename = "parallelBuilds", default = "auto")] pub parallel_builds: String,
     #[serde(rename = "javaHome", default)] pub java_home: String,
     #[serde(rename = "androidHome", default)] pub android_home: String,
+    /// (0.8.4) language helpers turned off in Settings → Language servers (their groups: "php", "ts", …)
+    #[serde(rename = "lspOff", default, skip_serializing_if = "Vec::is_empty")] pub lsp_off: Vec<String>,
     /// The first-launch offer of the `tern` command was answered (added or "Not now"): it is not made again.
     #[serde(rename = "cliAsked", default)] pub cli_asked: bool,
     /// Keep the Mac awake: "off", "on" (screen too), "system" (the screen may sleep)
@@ -103,6 +105,13 @@ pub struct Settings {
     #[serde(rename = "claudeKeysMoved", default, skip_serializing_if = "std::ops::Not::not")] pub claude_keys_moved: bool,
     /// your shortcut changes (Settings → Shortcuts): action → its keys (empty: none); the rest are Tern's defaults
     #[serde(default)] pub shortcuts: std::collections::HashMap<String, Vec<String>>,
+    /// (0.8.2) the keys of the editor you come from: "vscode", "jetbrains", "sublime", "zed", "classic"; none saved (a
+    /// user from before 0.8.2): Tern classic, so nobody's keys change by themselves (core/keymap.rs)
+    #[serde(rename = "keymapPreset", default, skip_serializing_if = "Option::is_none")] pub keymap_preset: Option<String>,
+    /// (0.8.2) a new install: "Where do you come from?" is shown once
+    #[serde(rename = "keymapWelcome", default, skip_serializing_if = "std::ops::Not::not")] pub keymap_welcome: bool,
+    /// (0.8.2) ⌘-click in the editor adds a cursor (Sublime Text's way) instead of going to the definition
+    #[serde(rename = "cmdClickCursor", default, skip_serializing_if = "std::ops::Not::not")] pub cmd_click_cursor: bool,
     /// database connections shown in every project
     /// Macs connected to before (Connect to a Mac lists them)
     #[serde(rename = "remoteMacs", default)] pub remote_macs: Vec<RemoteMac>,
@@ -195,8 +204,11 @@ pub fn load_for(n: u32) -> Saved {
             }
         }
     }
-    let s = super::import::from_web().unwrap_or_default(); save(&s); s
+    let s = super::import::from_web().unwrap_or_else(new_install); save(&s); s
 }
+/// A new install (no state, nothing to import): VS Code's keys, and "Where do you come from?" once.
+pub fn new_install() -> Saved { let mut s = Saved::default(); s.settings.keymap_preset = Some(super::keymap::NEW_INSTALL_PRESET.into()); s.settings.keymap_welcome = true; s }
+impl Settings { pub fn preset(&self) -> &'static str { super::keymap::preset_id(self.keymap_preset.as_deref()) } }
 /// The saved state as it is on disk (no import, no repair): for Claude's database tools.
 pub fn load_quiet() -> Option<Saved> { std::fs::read_to_string(state_path()).ok().and_then(|t| serde_json::from_str(&t).ok()) }
 pub fn save(s: &Saved) { save_to(&state_path(), s) }
@@ -211,6 +223,16 @@ impl Default for Saved { fn default() -> Self { Saved { projects: vec![], active
 
 #[cfg(test)]
 mod state_file_tests {
+    /// A user from before presets (no preset saved) keeps Tern classic; a new install gets VS Code and the question.
+    #[test]
+    fn an_existing_users_keys_never_change_by_themselves() {
+        let old: super::Settings = serde_json::from_str(r#"{"theme":"dark","fontSize":14,"claudeMode":"acceptEdits","shortcuts":{"Find":["meta+f"]}}"#).unwrap();
+        assert_eq!(old.preset(), "classic"); assert!(!old.keymap_welcome);
+        let n = super::new_install();
+        assert_eq!(n.settings.preset(), "vscode"); assert!(n.settings.keymap_welcome);
+        let back: super::Settings = serde_json::from_str(&serde_json::to_string(&n.settings).unwrap()).unwrap();
+        assert_eq!(back.keymap_preset.as_deref(), Some("vscode"));
+    }
     #[test]
     fn an_unreadable_state_file_is_kept_not_overwritten() {
         let d = std::env::temp_dir().join(format!("tern-broken-{}", std::process::id())); std::fs::create_dir_all(&d).unwrap();

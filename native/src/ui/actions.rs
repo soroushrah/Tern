@@ -13,8 +13,9 @@ pub struct RunAction { pub id: String }
 
 /// The Edit menu's command for an id of Find Action's list.
 fn edit_action(id: &str) -> Option<Box<dyn gpui_kit::Action>> { match id { "EditCopy" => Some(Box::new(gpui_component::input::Copy)), "EditCut" => Some(Box::new(gpui_component::input::Cut)), "EditPaste" => Some(Box::new(gpui_component::input::Paste)), "EditUndo" => Some(Box::new(gpui_component::input::Undo)), "EditRedo" => Some(Box::new(gpui_component::input::Redo)), "EditSelectAll" => Some(Box::new(gpui_component::input::SelectAll)), _ => None } }
-pub const EDITOR_IDS: [&str; 25] = ["QuickJavaDoc", "Find", "Replace", "GotoLine", "CommentByLineComment", "EditorDuplicate", "EditorDeleteLine", "EditorSelectWord", "EditorUnSelectWord", "SelectNextOccurrence", "MoveLineUp", "MoveLineDown", "MoveStatementUp", "MoveStatementDown",
-    "GotoDeclaration", "GotoImplementation", "FindUsages", "RenameElement", "ParameterInfo", "CodeCompletion", "GotoNextError", "GotoPreviousError", "EditorJoinLines", "CollapseRegion", "ExpandRegion"];
+pub const EDITOR_IDS: [&str; 30] = ["QuickJavaDoc", "Find", "Replace", "GotoLine", "CommentByLineComment", "EditorDuplicate", "EditorDeleteLine", "EditorSelectWord", "EditorUnSelectWord", "SelectNextOccurrence", "AddCursorAbove", "AddCursorBelow", "MoveLineUp", "MoveLineDown", "MoveStatementUp", "MoveStatementDown",
+    "GotoDeclaration", "GotoImplementation", "FindUsages", "RenameElement", "ParameterInfo", "CodeCompletion", "GotoNextError", "GotoPreviousError", "EditorJoinLines", "CollapseRegion", "ExpandRegion",
+    "FileStructurePopup", "ShowIntentionActions", "GotoTypeDeclaration"];
 
 /// Bind the keymap: editor commands inside the code editor; the rest everywhere (and inside the editor too, so its
 /// own keys never hide one of yours).
@@ -23,7 +24,7 @@ pub const TREE_IDS: [&str; 3] = ["EditorDuplicate", "EditorDeleteLine", "RenameE
 pub fn bind(cx: &mut App, map: &[keymap::Action]) {
     let mut b = vec![]; let mut shortcuts = vec![];
     for a in map { for k in &a.keys { let Some(ks) = keymap::to_gpui(k) else { continue }; let ks: &'static str = Box::leak(ks.into_boxed_str());
-        if a.id != "ActivateTerminalToolWindow" { shortcuts.push(ks); }
+        if a.id != "ActivateTerminalToolWindow" && !keymap::is_chord(k) { shortcuts.push(ks); }
         let editor = EDITOR_IDS.contains(&a.id);
         b.push(KeyBinding::new(ks, RunAction { id: a.id.to_string() }, Some("Input && mode == editor")));
         if !editor { b.push(KeyBinding::new(ks, RunAction { id: a.id.to_string() }, None)); }
@@ -48,13 +49,17 @@ pub fn rebind(cx: &mut App, old: &[keymap::Action], new: &[keymap::Action]) {
 }
 
 fn comment_prefix(path: &str) -> (&'static str, &'static str) {
-    match crate::core::fsx::kind_of(path) { "py" | "sh" | "yml" | "toml" | "env" | "props" => ("# ", ""), "sql" => ("-- ", ""), "html" | "xml" | "blade" | "vue" | "md" => ("<!-- ", " -->"), "css" => ("/* ", " */"), _ => ("// ", "") }
+    match crate::core::fsx::kind_of(path) { "py" | "sh" | "yml" | "toml" | "env" | "props" => ("# ", ""), "sql" => ("-- ", ""), "html" | "xml" | "blade" | "vue" | "md" => ("<!-- ", " -->"), "css" => ("/* ", " */"),
+        // (0.8.4) the languages highlighted since
+        _ => match crate::core::fsx::language_of(path).0 { "ruby" | "elixir" | "make" | "cmake" | "bash" | "python" | "yaml" | "toml" | "graphql" => ("# ", ""), "lua" | "sql" => ("-- ", ""), "svelte" | "erb" | "html" => ("<!-- ", " -->"), "css" => ("/* ", " */"), _ => ("// ", "") } }
 }
 
 impl Workspace {
     fn active_editor(&self) -> Option<(String, Entity<EditorState>)> { let p = self.project()?.active.clone()?; if self.editors.views.contains_key(&p) { return None } Some((p.clone(), self.editors.docs.get(&p)?.state.clone())) }
 
     pub fn run_keymap_action(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        // the key types its character here, or a web page shows and the key is the browser's (ui/keys.rs)
+        if self.keys_intercepted(id, window, cx) { return }
         // ⌘F in the web view finds in the page
         if id == "Find" && self.center == Center::Web && self.web_shown().is_some() { self.web_open_find(window, cx); return }
         // ⌘F in the Claude chat (or with no file open) searches the conversation
@@ -110,6 +115,8 @@ impl Workspace {
             "Tern.ReviewChanges" => { self.center = if self.center == Center::Review { Center::Editor } else { Center::Review }; self.review = None; }
             "ReformatCode" => self.reformat(window, cx),
             "ShowSettings" => self.open_overlay("settings", window, cx),
+            "ActivateProblemsViewToolWindow" => self.open_overlay("problems", window, cx),
+            "Tern.Keymap" => self.open_keymap_settings(window, cx),
             "Tern.ToggleTheme" => { self.saved.settings.theme = if self.saved.settings.theme == "dark" { "light".into() } else { "dark".into() }; self.retheme = true; self.persist(); }
             "Tern.OpenFolder" => self.pick_folder(cx),
             _ => {}
@@ -135,7 +142,7 @@ impl Workspace {
         self.show_claude = true; let _ = window;
     }
     /// Reformat Code (⌘⌥L): the project's formatter (Pint, Prettier, ruff/black, rustfmt), set up the first time.
-    pub fn reformat(&mut self, _window: &mut Window, cx: &mut Context<Self>) { if let Some((path, _)) = self.active_editor() { self.reformat_path(path, cx); } }
+    pub fn reformat(&mut self, window: &mut Window, cx: &mut Context<Self>) { if let Some((path, _)) = self.active_editor() { self.reformat_smart(path, window, cx); } }
     pub fn reformat_path(&mut self, path: String, cx: &mut Context<Self>) {
         let Some(root) = self.project().map(|p| p.root.clone()) else { return };
         if crate::core::remote::is_remote(&path) && self.editors.changed.contains(&path) { self.flash("Choose which version to keep first: Load Their Version, Keep Mine or Discard Mine", cx); return }
@@ -180,11 +187,12 @@ impl Workspace {
             st.update(cx, |s, cx| { s.set_selected_range(range, cx); s.replace(new, window, cx); s.set_selected_range(after, cx); });
         };
         // commands the editor itself handles go to it (from Find Action the focus was still in Find Action's box)
-        if matches!(id, "Find" | "Replace" | "CodeCompletion" | "GotoDeclaration") { st.update(cx, |s, cx| s.focus(window, cx)); }
+        if matches!(id, "Find" | "Replace" | "CodeCompletion" | "GotoDeclaration" | "AddCursorAbove" | "AddCursorBelow") { st.update(cx, |s, cx| s.focus(window, cx)); }
         match id {
             "Find" => window.dispatch_action(Box::new(gpui_component::input::Search), cx),
             "Replace" => window.dispatch_action(Box::new(gpui_component::input::Replace), cx),
             "CodeCompletion" => window.dispatch_action(Box::new(gpui_component::input::ShowCompletions), cx),
+            "AddCursorAbove" | "AddCursorBelow" => { if let Ok(a) = cx.build_action(if id == "AddCursorAbove" { "input::AddCursorAbove" } else { "input::AddCursorBelow" }, None) { window.dispatch_action(a, cx); } }
             "GotoDeclaration" => self.goto_declaration(path, st, window, cx),
             "GotoLine" => self.open_overlay("gotoline", window, cx),
             "CommentByLineComment" => {
@@ -233,18 +241,29 @@ impl Workspace {
                 let t = if id == "GotoNextError" { ranges.iter().copied().filter(|&o| o > sel.start).min().or(ranges.iter().copied().min()) } else { ranges.iter().copied().filter(|&o| o < sel.start).max().or(ranges.iter().copied().max()) };
                 match t { Some(o) => st.update(cx, |x, cx| x.set_selected_range(o..o, cx)), None => self.flash("No problems in this file", cx) }
             }
-            "GotoImplementation" | "FindUsages" | "RenameElement" | "ParameterInfo" | "QuickJavaDoc" => self.lsp_cmd(id, path, st, window, cx),
+            "GotoImplementation" | "RenameElement" | "ParameterInfo" | "QuickJavaDoc" => self.lsp_cmd(id, path, st, window, cx),
+            // (0.8.4, ui/langui.rs) text matches without a server; the file's structure; quick fixes; the type
+            "FindUsages" => self.find_usages(path, st, window, cx),
+            "FileStructurePopup" => self.open_structure(window, cx),
+            "ShowIntentionActions" => self.context_actions(path, st, window, cx),
+            "GotoTypeDeclaration" => self.goto_type(path, st, window, cx),
             _ => {}
         }
         // a box that opened (Go to Line, Rename) keeps the keyboard
         if self.overlay.is_some() { return }
         st.update(cx, |s, cx| s.focus(window, cx));
     }
+    /// What to say when a language feature has no server yet: starting (here or on the other machine), or none.
+    fn lsp_missing_text(&self, root: &str, path: &str) -> &'static str {
+        if !self.lsp.starting(root, path) { "No language server for this file (see Settings ⌘,)" }
+        else if crate::core::remote::is_remote(root) { "The language server is starting on the other machine…" }
+        else { "The language server is starting… try again in a moment" }
+    }
     fn lsp_cmd(&mut self, id: &str, path: &str, st: &Entity<EditorState>, window: &mut Window, cx: &mut Context<Self>) {
         let Some(root) = self.project().map(|p| p.root.clone()) else { return };
         let Some(info) = crate::core::lsp::lang_info(path) else { self.flash("No language server for this file (see Settings ⌘,)", cx); return };
         // asked for now: one stopped when idle (or after a crash) starts again
-        let Some(srv) = self.lsp.server(&root, path, &self.lsp_tx) else { self.flash(if crate::core::remote::is_remote(&root) && matches!(self.lsp_status.get(&format!("{root}::{}", info.group)), Some((_, crate::core::lsp::Status::Starting))) { "The language server is starting on the other machine…" } else { "No language server for this file (see Settings ⌘,)" }, cx); return };
+        let Some(srv) = self.lsp.server(&root, path, &self.lsp_tx) else { let t = self.lsp_missing_text(&root, path); self.flash(t, cx); return };
         let (text, off) = { let s = st.read(cx); (s.text().clone(), s.cursor()) };
         srv.sync(path, info.lang_id, &text.to_string());
         // servers count columns in UTF-16 units
@@ -276,7 +295,7 @@ impl Workspace {
         let Some((path, line, ch)) = self.rename_at.take() else { return };
         let Some(root) = self.project().map(|p| p.root.clone()) else { return };
         let Some(info) = crate::core::lsp::lang_info(&path) else { return };
-        let Some(srv) = self.lsp.server(&root, &path, &self.lsp_tx) else { self.flash("No language server for this file (see Settings ⌘,)", cx); return };
+        let Some(srv) = self.lsp.server(&root, &path, &self.lsp_tx) else { let t = self.lsp_missing_text(&root, &path); self.flash(t, cx); return };
         // the server knows every open file's text as shown (it computes positions on it)
         let open: Vec<(String, String)> = self.editors.docs.iter().filter(|(p, _)| crate::core::lsp::lang_info(p).is_some_and(|i| i.group == info.group)).map(|(p, d)| (p.clone(), d.state.read(cx).text().to_string())).collect();
         for (p, t) in &open { if let Some(i) = crate::core::lsp::lang_info(p) { srv.sync(p, i.lang_id, t); } }
