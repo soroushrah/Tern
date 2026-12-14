@@ -7390,6 +7390,7 @@ fn a_form_for_a_variable_sends_its_value_to_the_machine_only(cx: &mut TestAppCon
     assert_eq!(crate::core::remote::vars_asks::get(&inner, &id).map(|a| a.state), Some("done".to_string()), "the form is done");
     let saved = cx.read(|cx| serde_json::to_string(&crate::ui::chat::logic::slim_saved(&ws.read(cx).saved)).unwrap());
     assert!(!saved.contains("jira-token-from-the-form"), "the value is not in the window's state");
-    assert!(cx.read(|cx| ws.read(cx).vars.inputs.get(&format!("{id}:JIRA_TOKEN")).map(|i| i.read(cx).value().to_string())) == Some(String::new()), "the field is emptied");
+    // the field is emptied, or gone with its form (inputs of answered forms are pruned)
+    assert!(cx.read(|cx| ws.read(cx).vars.inputs.get(&format!("{id}:JIRA_TOKEN")).map(|i| i.read(cx).value().to_string())).unwrap_or_default().is_empty(), "the field is emptied");
     crate::core::remote::drop_link(&home.id); let _ = crate::core::remote::take_ui();
 }

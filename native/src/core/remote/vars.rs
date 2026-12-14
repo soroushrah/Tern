@@ -62,6 +62,9 @@ pub fn name_ok(n: &str) -> Result<(), String> {
     if let Some(r) = RESERVED.iter().find(|r| n.starts_with(**r)) { return Err(format!("Names starting with {r} are Tern's and Claude Code's own")) }
     Ok(())
 }
+/// A value that looks like a token by its known prefix (GitHub, GitLab, Slack, OpenAI and Anthropic style, Stripe,
+/// AWS, Google).
+pub fn looks_like_token(v: &str) -> bool { let v = v.trim(); ["ghp_", "gho_", "ghs_", "ghu_", "github_pat_", "glpat-", "xoxb-", "xoxp-", "xapp-", "sk-", "sk_live_", "rk_live_", "AKIA", "ASIA", "AIza", "Bearer "].iter().any(|p| v.starts_with(p)) }
 /// A name that looks like a secret's (the pattern Claude Code uses for its own settings).
 pub fn looks_secret(n: &str) -> bool { ["TOKEN", "KEY", "SECRET", "PASSWORD", "PASS", "AUTH", "CREDENTIAL", "PAT"].iter().any(|w| n.contains(w)) }
 
@@ -103,7 +106,8 @@ pub fn set(agents: &Path, name: &str, value: &str, secret: Option<bool>, desc: O
     let i = match v.iter().position(|x| x.name == name && x.scope == scope) { Some(i) => i, None => { v.push(Var { name: name.into(), secret: secret.unwrap_or_else(|| looks_secret(name)), scope: scope.into(), ..Default::default() }); v.len() - 1 } };
     let x = &mut v[i];
     if x.secret && secret == Some(false) { return Err(format!("{name} is a secret: remove it and add it again as plain")) }
-    if secret == Some(true) { x.secret = true; }
+    // a name or a value that looks like a secret's is one, whatever was asked (a form cannot make a token readable)
+    if secret == Some(true) || looks_secret(name) || looks_like_token(value) { x.secret = true; }
     let replaced = !x.value.is_empty() && x.value != value;
     x.value = value.to_string();
     if let Some(d) = desc { x.desc = d.chars().take(200).collect(); }
@@ -157,8 +161,20 @@ pub fn refs_json(v: &Value) -> Vec<String> {
 /// set.
 pub fn expand(vars: &[Var], root: &str, s: &str) -> Result<String, Vec<String>> {
     let mut out = s.to_string(); let mut missing = vec![];
-    for n in refs(s) { match find(vars, root, &n).filter(|v| !v.value.is_empty()) { Some(v) => out = out.replace(&format!("{{{{{n}}}}}"), &v.value).replace(&format!("{{{{ {n} }}}}"), &v.value), None => missing.push(n) } }
-    if missing.is_empty() { Ok(out) } else { Err(missing) }
+    for n in refs(s) { if find(vars, root, &n).filter(|v| !v.value.is_empty()).is_none() { missing.push(n) } }
+    if !missing.is_empty() { return Err(missing) }
+    // every {{ NAME }}, however it is spaced
+    let mut rest = out.as_str(); let mut done = String::new();
+    while let Some(i) = rest.find("{{") {
+        let after = &rest[i + 2..];
+        let Some(j) = after.find("}}") else { break };
+        let n = after[..j].trim();
+        done.push_str(&rest[..i]);
+        match find(vars, root, n).filter(|v| !v.value.is_empty() && !n.is_empty() && n.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')) { Some(v) => done.push_str(&v.value), None => done.push_str(&rest[i..i + 2 + j + 2]) }
+        rest = &after[j + 2..];
+    }
+    done.push_str(rest); out = done;
+    Ok(out)
 }
 pub fn expand_json(vars: &[Var], root: &str, v: &Value) -> Result<Value, Vec<String>> {
     match v {
@@ -176,10 +192,7 @@ pub fn missing_words(what: &str, m: &[String]) -> String {
 /// Written down: these names were given to that program now.
 pub fn used(agents: &Path, names: &[String], what: &str) {
     if names.is_empty() { return }
-    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let mut v = all(agents); let t = now(); let mut changed = false;
-    for x in v.iter_mut().filter(|x| names.contains(&x.name)) { if t.saturating_sub(x.last_used) > 60_000 { x.last_used = t; changed = true; } }
-    if changed { put_all(agents, &v); }
+    // the audit only: a connector's own process writes it too, and must never rewrite the values' file
     for n in names { audit(agents, "used", n, what, ""); }
 }
 
@@ -190,7 +203,8 @@ pub fn mask_with(vars: &[Var], text: &str) -> String {
     let mut out = text.to_string();
     for v in vars.iter().filter(|v| v.secret && v.value.len() >= 6) {
         let tag = format!("•••{}", v.name);
-        let forms = [v.value.clone(), base64::engine::general_purpose::STANDARD.encode(&v.value), base64::engine::general_purpose::STANDARD.encode(&v.value).trim_end_matches('=').to_string(), base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&v.value), urlencode(&v.value), hex(&v.value)];
+        let json_esc = serde_json::to_string(&v.value).unwrap_or_default(); let json_esc = json_esc.trim_matches('"').to_string();
+        let forms = [v.value.clone(), json_esc.clone(), json_esc.replace('/', "\\/"), base64::engine::general_purpose::STANDARD.encode(&v.value), base64::engine::general_purpose::STANDARD.encode(&v.value).trim_end_matches('=').to_string(), base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&v.value), urlencode(&v.value), hex(&v.value), hex(&v.value).to_uppercase()];
         for f in forms.iter().filter(|f| f.len() >= 6) { out = out.replace(f.as_str(), &tag); }
     }
     out
@@ -323,33 +337,45 @@ mod tests {
 pub fn http(agents: &Path, a: &Value) -> Result<Value, String> {
     let vars = all(agents);
     let root = a["root"].as_str().unwrap_or("");
-    let url_t = a["url"].as_str().unwrap_or("");
-    if !super::serverauto2::url_ok(url_t) && !url_t.starts_with("http://") { return Err("An https:// address".into()) }
+    let url = a["url"].as_str().unwrap_or("").to_string();
+    // variables only in headers: in the address they would show in `ps` and steer where it goes, in the body they
+    // could be stored at the host and read back
+    if !refs(&url).is_empty() { return Err("Put variables in a header (Authorization: Bearer {{NAME}}), not in the address".into()) }
+    if !url.starts_with("https://") && !super::serverauto2::url_ok(&url) { return Err("An https:// address (http:// only to this machine itself)".into()) }
     let method = a["method"].as_str().unwrap_or("GET").to_uppercase();
     if !["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"].contains(&method.as_str()) { return Err("method: GET, POST, PUT, PATCH, DELETE or HEAD".into()) }
-    let body_t = match &a["body"] { Value::Null => String::new(), Value::String(s) => s.clone(), v => v.to_string() };
+    let body = match &a["body"] { Value::Null => String::new(), Value::String(s) => s.clone(), v => v.to_string() };
+    if !refs(&body).is_empty() { return Err("Variables go in headers only, never in the body".into()) }
     let headers_t: Vec<(String, String)> = a["headers"].as_object().map(|o| o.iter().filter_map(|(k, v)| v.as_str().map(|v| (k.clone(), v.to_string()))).collect()).unwrap_or_default();
-    let mut names = refs(url_t); for (_, v) in &headers_t { for r in refs(v) { if !names.contains(&r) { names.push(r); } } } for r in refs(&body_t) { if !names.contains(&r) { names.push(r); } }
-    let host = host_of(url_t);
-    // plain http only to this machine itself, and never with a secret
-    if url_t.starts_with("http://") && !super::serverauto2::url_ok(url_t) { return Err("http:// only to this machine itself".into()) }
+    if headers_t.iter().any(|(k, _)| k.eq_ignore_ascii_case("range") || k.eq_ignore_ascii_case("host")) { return Err("Range and Host headers are not allowed here".into()) }
+    let mut names: Vec<String> = vec![]; for (_, v) in &headers_t { for r in refs(v) { if !names.contains(&r) { names.push(r); } } }
+    let host = host_of(&url);
+    let secrets: Vec<String> = names.iter().filter(|n| find(&vars, root, n).is_some_and(|v| v.secret)).cloned().collect();
+    if !secrets.is_empty() && private_host(&host) { return Err(format!("A secret never goes to {host} (this machine or a private address)")) }
     let blocked = not_for_host(&vars, root, &names, &host);
     if !blocked.is_empty() { return Ok(json!({ "needs_approval": true, "host": host, "names": blocked.iter().map(|b| b.0.clone()).collect::<Vec<_>>(), "hosts_now": blocked.iter().map(|b| b.1.clone()).collect::<Vec<_>>() })) }
-    let miss = |m: Vec<String>| missing_words("This call", &m);
-    let url = expand(&vars, root, url_t).map_err(miss)?;
-    let body = expand(&vars, root, &body_t).map_err(|m| missing_words("This call", &m))?;
     let mut headers = vec![];
-    for (k, v) in &headers_t { if k.contains(['\n', '\r', ':']) { return Err("A header's name".into()) } let v = expand(&vars, root, v).map_err(|m| missing_words("This call", &m))?; if v.contains(['\n', '\r']) { return Err("A header's value is one line".into()) } headers.push(format!("{k}: {v}")); }
+    for (k, v) in &headers_t { if k.is_empty() || k.contains(['\n', '\r', ':', ' ']) { return Err("A header's name".into()) } let v = expand(&vars, root, v).map_err(|m| missing_words("This call", &m))?; if v.contains(['\n', '\r']) { return Err("A header's value is one line".into()) } headers.push(format!("{k}: {v}")); }
     used(agents, &names, &format!("tern_http {host}"));
-    let mut args = vec!["-sS".to_string(), "--max-time".into(), "30".into(), "-X".into(), method.clone(), "-K".into(), "-".into(), "-w".into(), "\n%{http_code}".into(), "--max-filesize".into(), "5000000".into(), "--proto".into(), "=https,http".into(), url];
+    // everything on stdin (-K): nothing of it in the process list
+    let mut cfg = crate::core::github::curl_config(&headers, if body.is_empty() { None } else { Some(&body) });
+    cfg.push_str(&format!("url = \"{}\"\n", url.replace('\\', "\\\\").replace('"', "\\\"")));
+    let mut args = vec!["-sS".to_string(), "--max-time".into(), "30".into(), "-X".into(), method.clone(), "-K".into(), "-".into(), "-w".into(), "\n%{http_code}".into(), "--max-filesize".into(), "5000000".into(), "--proto".into(), "=https,http".into()];
     if method == "HEAD" { args.insert(0, "-I".into()); }
     use std::io::Write;
     let mut ch = std::process::Command::new("curl").args(&args).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().map_err(|e| e.to_string())?;
-    if let Some(mut i) = ch.stdin.take() { let _ = i.write_all(crate::core::github::curl_config(&headers, if body.is_empty() { None } else { Some(&body) }).as_bytes()); }
+    if let Some(mut i) = ch.stdin.take() { let _ = i.write_all(cfg.as_bytes()); }
     let o = ch.wait_with_output().map_err(|e| e.to_string())?;
     let s = String::from_utf8_lossy(&o.stdout).to_string();
     let (b, code) = s.rsplit_once('\n').unwrap_or((&s, "0"));
     if code.trim() == "000" { return Err(mask_with(&vars, &format!("The call did not get through: {}", String::from_utf8_lossy(&o.stderr).trim()))) }
-    let b: String = b.chars().take(20_000).collect();
-    Ok(json!({ "status": code.trim().parse::<u32>().unwrap_or(0), "body": mask_with(&vars, &b) }))
+    // masked whole, then cut (a cut through a token would leave part of it)
+    let b: String = mask_with(&vars, b).chars().take(20_000).collect();
+    Ok(json!({ "status": code.trim().parse::<u32>().unwrap_or(0), "body": b }))
+}
+/// This machine, a private network's address, or a name that is only local: no secret goes there.
+pub fn private_host(h: &str) -> bool {
+    let h = h.trim_matches(['[', ']']);
+    if h == "localhost" || h.ends_with(".localhost") || h.ends_with(".local") || h.ends_with(".internal") || !h.contains('.') && !h.contains(':') { return true }
+    match h.parse::<std::net::IpAddr>() { Ok(std::net::IpAddr::V4(a)) => a.is_loopback() || a.is_private() || a.is_link_local() || a.is_unspecified() || a.octets()[0] == 100 && (64..128).contains(&a.octets()[1]), Ok(std::net::IpAddr::V6(a)) => a.is_loopback() || a.is_unspecified() || (a.segments()[0] & 0xfe00) == 0xfc00 || (a.segments()[0] & 0xffc0) == 0xfe80, Err(_) => false }
 }

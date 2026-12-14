@@ -404,18 +404,30 @@ to. **Replace**, **Remove** (asked first), **Add a variable** (name, value, Secr
   is given to its program as environment variables of those names. A name that is not set stops the program: "… needs
   JIRA_TOKEN — not set on this machine".
 - **Approve:** a connector Claude made or changed so that variables would go to a program or an address nobody
-  approved shows "Approve the connector …? It would give JIRA_TOKEN to …" under Needs you; it does not run until then.
-  Connectors saved by the person in the form are approved by that. A token typed into a connector's config instead of
-  `{{NAME}}` is refused.
-- `tern_http` {method, url, headers, body} with `{{NAME}}`: Tern makes the call on the machine and returns the status
-  and the body (20 KB) with every secret masked. A secret goes only to its hosts; the first time it would go to a
-  host the person sees "Send a secret to a website? Claude's call would send GH_TOKEN to api.github.com" with
-  **Allow api.github.com** / **Don't allow**.
+  approved shows "Approve the connector …? It would give JIRA_TOKEN to …" under Needs you, with the program and its
+  arguments, or the server's command, environment and headers, as written; it does not run until then. Only the
+  machine's owner approves (a member's connector waits for them), and the Approve counts only for what was shown (a
+  change a moment later waits again). A script changed after its Approve waits again too (its content is part of
+  what was approved). Connectors the owner saves in the form are approved by that. A token typed into a connector's
+  config instead of `{{NAME}}` is refused. An MCP server gets its values only through a one-time pass Tern hands to
+  each run: Tern's helper run by hand from a command gives nothing.
+- `tern_http` {method, url, headers, body}: `{{NAME}}` only in headers (never in the address or the body, where it
+  could be stored at the host and read back; no Range or Host header). Tern makes the call on the machine and returns
+  the status and the body (20 KB) with every secret masked. A secret goes only to its hosts, never to this machine or
+  a private address; the first time it would go to a host, every device of the owner shows "Send a secret to a
+  website? Claude's call would send GH_TOKEN to api.github.com" with **Allow api.github.com** / **Don't allow**.
 - Kept in the machine's `agents/vars.json` (0600, its folder 0700), with an audit log of every set, replace, remove,
-  approval and use (names, never values). Claude's sessions there are denied reading or changing Tern's folder (Read,
-  Edit and Bash), and no variable is in their environment. Secrets are masked (also in base64, URL and hex form) in
-  everything Tern writes down or shows. The connectors' secrets of before 0.8.1 became variables of the same names.
-- Only the machine's owner sets, replaces and removes them; others let in see the names.
+  approval and use (names, never values). Claude's sessions there (and chats on this Mac, for its engine's folder)
+  are denied reading or changing Tern's folder: Read, Edit, and Bash commands that name it. Secrets are masked (also
+  in base64, URL, hex and JSON form) in everything Tern writes down or shows, connectors' answers and errors included.
+  A name or value that looks like a token is always kept as a secret, whatever a form said. The connectors' secrets
+  of before 0.8.1 became variables of the same names (a connector keeps its own value where two differed).
+- Only the machine's owner sets, replaces and removes them, sees what Claude asks, and answers it; others let in see
+  the names.
+- **The limit (said plainly):** Claude runs as the same user as Tern on that machine. Tern keeps values out of
+  everything Claude is given and blocks the usual ways to Tern's folder, but a command written to get round the rules
+  could still read a file that user can read. For a machine where that matters, run Claude as another user (planned
+  for Tern Server) or keep the tokens narrow (one repository, read only) and short-lived.
 
 **Sign-in cards** (`tern_signin`): for a tool that signs in through a browser, Tern runs the sign-in on the machine in
 a terminal of its own and shows a card on every device: what signs in, Claude's reason, the code (large, **Copy

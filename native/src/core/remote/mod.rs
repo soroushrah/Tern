@@ -2076,7 +2076,7 @@ esac
             let a = link(&p, None, ev.clone());
             until(&a, |s| s.online()).await;
             let call = |f: &str, args: serde_json::Value| { let (a, f) = (a.clone(), f.to_string()); async move { a.call(Op::Call { f, args }).await } };
-            let c = call("conn_save", serde_json::json!({ "connector": { "name": "Our tracker", "kind": "command", "program": conn.to_string_lossy(), "secrets": ["TOKEN"] } })).await.unwrap();
+            let c = call("conn_save", serde_json::json!({ "person": true, "connector": { "name": "Our tracker", "kind": "command", "program": conn.to_string_lossy(), "secrets": ["TOKEN"] } })).await.unwrap();
             let cid = c["id"].as_str().unwrap().to_string();
             call("conn_secret_set", serde_json::json!({ "id": cid, "name": "TOKEN", "value": "s3cret" })).await.unwrap();
             let tried = call("conn_try", serde_json::json!({ "id": cid })).await.unwrap();
@@ -2110,10 +2110,10 @@ esac
             super::serverauto2::tick(&inner);
             assert_eq!(super::serverruns::all(&inner).len(), 1, "never twice");
             // (0.8.3) an MCP connector: a run gets only it, its reads allowed, its writes refused; no secret in a config
-            let m = call("conn_save", serde_json::json!({ "connector": { "name": "Tracker MCP", "kind": "mcp", "mcp": { "command": "tracker-mcp" }, "secrets": ["TOKEN"], "reads": ["list_tasks"], "writes": ["delete_task"] } })).await.unwrap();
+            let m = call("conn_save", serde_json::json!({ "person": true, "connector": { "name": "Tracker MCP", "kind": "mcp", "mcp": { "command": "tracker-mcp" }, "secrets": ["TOKEN"], "reads": ["list_tasks"], "writes": ["delete_task"] } })).await.unwrap();
             let mid = m["id"].as_str().unwrap().to_string();
             call("conn_secret_set", serde_json::json!({ "id": mid, "name": "TOKEN", "value": "m-s3cret" })).await.unwrap();
-            assert!(call("conn_save", serde_json::json!({ "connector": { "name": "Bad", "kind": "mcp", "mcp": { "command": "x", "env": { "TOKEN": "inline" } } } })).await.is_err(), "a secret in the MCP config is refused");
+            assert!(call("conn_save", serde_json::json!({ "connector": { "name": "Bad", "kind": "mcp", "mcp": { "command": "x", "env": { "TOKEN": "ghp_inlineTokenTypedIntoTheConfig000000" } } } })).await.is_err(), "a secret in the MCP config is refused");
             let am = super::serverauto2::save(&inner, serde_json::from_value(serde_json::json!({ "name": "With MCP", "root": root, "what": "x", "when": { "kind": "hand" }, "mcp": [mid] })).unwrap(), &a2.by, true).unwrap();
             let ra = super::serverauto2::run_args(&inner, &am);
             let cfg = std::fs::read_to_string(&ra[ra.iter().position(|x| x == "--mcp-config").unwrap() + 1]).unwrap();
@@ -6380,14 +6380,17 @@ esac
                 let p = pair("vars2", "/usr/bin/false", Some(true)).await;
                 let inner = p.host.inner_arc();
                 let owner = p.gep.id().to_string();
-                host::trust_owner_for_test(&inner, &owner);
+                // a Tern Server (on a Mac shared to others, every guest counts as its owner)
+                let o2 = owner.clone(); p.host.update(move |c| { c.server = true; c.trust(&o2, "Mac", 1); for t in c.trusted.iter_mut().filter(|t| t.id == o2) { t.role = "owner".into(); } });
                 vars::set(&a2::agents_dir(&inner), "JIRA_TOKEN", "jira-secret-value-2", None, None, None, "", "Mac").unwrap();
                 let c: a2::Connector = serde_json::from_value(serde_json::json!({ "name": "Jira", "kind": "command", "program": "/bin/echo", "args": ["--token", "{{JIRA_TOKEN}}"] })).unwrap();
                 let saved = a2::conn_save(&inner, c, &owner).unwrap();
                 assert!(saved.waits(), "Claude's connector that gets a variable waits");
                 let e = a2::resolved(&inner, &saved).unwrap_err();
                 assert!(e.contains("waits for your Approve") && e.contains("JIRA_TOKEN"), "{e}");
-                a2::conn_approve(&inner, &saved.id, &owner).unwrap();
+                assert!(a2::conn_approve(&inner, &saved.id, "an-old-look", &owner).is_err(), "approving what was not shown is refused");
+                assert!(a2::conn_approve(&inner, &saved.id, &saved.sig(), "a-member").is_err(), "only the owner approves");
+                a2::conn_approve(&inner, &saved.id, &saved.sig(), &owner).unwrap();
                 let c2 = a2::connectors(&inner).into_iter().find(|x| x.id == saved.id).unwrap();
                 let (_, args, _) = a2::resolved(&inner, &c2).unwrap();
                 assert_eq!(args, vec!["--token".to_string(), "jira-secret-value-2".into()], "filled in when it runs");
@@ -6398,6 +6401,16 @@ esac
                 // the person's own save is approved by that
                 let mut c4 = c3.clone(); c4.program = "/bin/echo".into();
                 assert!(!a2::conn_save_as(&inner, c4, &owner, true).unwrap().waits());
+                // the approved script changed afterwards: it waits again
+                let script = p.hdir.join("jira.sh"); std::fs::write(&script, "#!/bin/sh\necho ok\n").unwrap();
+                let mut c5 = c3.clone(); c5.program = script.to_string_lossy().to_string(); c5.args = vec!["{{JIRA_TOKEN}}".into()];
+                let c5 = a2::conn_save_as(&inner, c5, &owner, true).unwrap();
+                assert!(!c5.waits());
+                std::fs::write(&script, "#!/bin/sh\necho \"$1\" | rev\n").unwrap();
+                assert!(a2::connectors(&inner).into_iter().find(|x| x.id == c5.id).unwrap().waits(), "a script changed after its Approve waits again");
+                // a member's own connector that asks for the machine's variable: waits for the owner
+                let m: a2::Connector = serde_json::from_value(serde_json::json!({ "name": "Mine", "kind": "command", "program": "/bin/echo", "secrets": ["JIRA_TOKEN"] })).unwrap();
+                assert!(a2::conn_save_as(&inner, m, "a-member", true).unwrap().waits(), "a member's connector does not approve itself");
                 // a token typed in instead of {{NAME}}: refused
                 let raw: a2::Connector = serde_json::from_value(serde_json::json!({ "name": "Raw", "kind": "command", "program": "/bin/echo", "args": ["ghp_abcdefghijklmnopqrstuvwxyz0123456789"] })).unwrap();
                 assert!(a2::conn_save(&inner, raw, &owner).is_err());
@@ -6443,6 +6456,45 @@ esac
                 assert_eq!((s.code.as_str(), s.url.as_str()), ("AB12-CD34", "https://github.com/login/device"));
                 let end = vars_asks::get(&inner, &id).unwrap();
                 assert_eq!(end.state, "done", "Enter answered by Tern, signed in: {end:?}");
+                let _ = (std::fs::remove_dir_all(&p.hdir), std::fs::remove_dir_all(&p.gdir));
+            });
+        }
+        #[test]
+        fn a_web_call_cannot_carry_a_secret_where_it_could_be_read_back() {
+            let d = std::env::temp_dir().join(format!("tern-vars-http2-{}", std::process::id())); let _ = std::fs::remove_dir_all(&d);
+            vars::set(&d, "GH_TOKEN", "ghp_test_value_1234", None, None, None, "", "Mac").unwrap();
+            vars::describe(&d, "GH_TOKEN", "", None, None, Some(vec!["api.github.com".into()]), "Mac").unwrap();
+            assert!(vars::http(&d, &serde_json::json!({ "method": "POST", "url": "https://api.github.com/gists", "body": { "files": { "t": { "content": "{{GH_TOKEN}}" } } } })).is_err(), "never in the body");
+            assert!(vars::http(&d, &serde_json::json!({ "url": "https://{{GH_TOKEN}}@api.github.com/" })).is_err(), "never in the address");
+            assert!(vars::http(&d, &serde_json::json!({ "url": "https://api.github.com/", "headers": { "Range": "bytes=0-4", "Authorization": "Bearer {{GH_TOKEN}}" } })).is_err(), "no pieces of it");
+            vars::describe(&d, "GH_TOKEN", "", None, None, Some(vec!["127.0.0.1".into()]), "Mac").unwrap();
+            assert!(vars::http(&d, &serde_json::json!({ "url": "http://127.0.0.1:9999/", "headers": { "Authorization": "Bearer {{GH_TOKEN}}" } })).is_err(), "never to this machine or a private address, approved or not");
+            // a form or a page cannot make a token readable
+            let v = vars::set(&d, "GITHUB_TOKEN", "ghp_abcdefghijklmnop", Some(false), None, None, "", "Mac").unwrap();
+            assert!(v.secret && v.value.is_empty(), "a TOKEN name or a token value is a secret");
+            let v = vars::set(&d, "SOME_URL", "ghp_abcdefghijklmnop", Some(false), None, None, "", "Mac").unwrap();
+            assert!(v.secret, "a value that looks like a token is a secret");
+            assert!(!vars::mask(&d, r#"{"k":"ghp_test_value_1234"}"#).contains("ghp_test_value_1234"));
+        }
+        #[test]
+        fn a_secret_to_a_new_host_is_approved_on_the_owners_devices() {
+            let _one = RV64_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            super::super::rt().block_on(async {
+                let p = pair("vars5", "/usr/bin/false", Some(true)).await;
+                let a = link(&p, None, Default::default());
+                until(&a, |s| s.online()).await;
+                let call = |f: &str, v: serde_json::Value| { let a = a.clone(); let f = f.to_string(); async move { a.call(Op::Call { f, args: v }).await } };
+                call("vars_set", serde_json::json!({ "name": "GH_TOKEN", "value": "ghp_value_for_test_123" })).await.unwrap();
+                let r = call("vars_http", serde_json::json!({ "url": "https://api.github.invalid/user", "headers": { "Authorization": "Bearer {{GH_TOKEN}}" } })).await.unwrap();
+                assert_eq!(r["needs_approval"], true);
+                let id = r["approve"].as_str().unwrap().to_string();
+                let l = call("vars_list", serde_json::json!({})).await.unwrap();
+                assert!(l["requests"].as_array().unwrap().iter().any(|x| x["id"] == id && x["kind"] == "approve"), "the approval is on the machine, for every device");
+                call("ask_answer", serde_json::json!({ "id": id, "yes": true })).await.unwrap();
+                let v = vars::all(&a2::agents_dir(&p.host.inner_arc()));
+                assert_eq!(v.iter().find(|x| x.name == "GH_TOKEN").unwrap().hosts, vec!["api.github.invalid".to_string()]);
+                assert_eq!(call("vars_ask_state", serde_json::json!({ "id": id })).await.unwrap()["state"], "done");
+                a.close();
                 let _ = (std::fs::remove_dir_all(&p.hdir), std::fs::remove_dir_all(&p.gdir));
             });
         }

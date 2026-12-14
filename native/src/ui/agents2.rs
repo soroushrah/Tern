@@ -366,12 +366,18 @@ impl Workspace {
         // (0.8.1) a connector Claude made or changed that would give variables to a program or an address nobody
         // approved yet: it waits for the person
         for (mid, m) in self.agents.machines.clone() { for c in m.connectors.iter().filter(|c| c.waits() && !m.member) {
-            let (m1, i1) = (mid.clone(), c.id.clone());
-            let to = match c.kind.as_str() { "web" => format!("the address {}", c.url), "mcp" => format!("the MCP server {}", c.mcp["command"].as_str().or(c.mcp["url"].as_str()).unwrap_or("")), _ => format!("the program {}", c.program) };
+            let (m1, i1, sig) = (mid.clone(), c.id.clone(), c.sig());
+            // all of where they go: the program and its arguments, the address, the server's command, environment and
+            // headers as written (with {{NAME}} where a value is filled in)
+            let to = match c.kind.as_str() {
+                "web" => format!("the address {}", c.url),
+                "mcp" => format!("the MCP server {} {}{}{}", c.mcp["command"].as_str().or(c.mcp["url"].as_str()).unwrap_or(""), c.mcp["args"].as_array().map(|a| a.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(" ")).unwrap_or_default(), c.mcp["env"].as_object().map(|o| format!(" · env {}", o.iter().map(|(k, v)| format!("{k}={}", v.as_str().unwrap_or(""))).collect::<Vec<_>>().join(" "))).unwrap_or_default(), c.mcp["headers"].as_object().map(|o| format!(" · headers {}", o.iter().map(|(k, v)| format!("{k}: {}", v.as_str().unwrap_or(""))).collect::<Vec<_>>().join("; "))).unwrap_or_default()),
+                _ => format!("the program {} {}", c.program, c.args.join(" ")),
+            };
             v.push(div().id(SharedString::from(format!("ag2-approve-{}", c.id))).relative().child(probe(format!("ag2-approve-{}", c.id))).p(px(12.)).rounded(px(12.)).bg(t.island2).border_1().border_color(t.amber.opacity(0.6)).flex().flex_col().gap(px(6.))
                 .child(div().flex().items_center().gap(px(8.)).child(icon("lock", 14., t.amber)).child(div().font_weight(FontWeight::SEMIBOLD).child(format!("Approve the connector {}?", c.name))))
                 .child(div().text_size(px(13.)).child(format!("It would give {} to {to}. Approve only if that is where they belong; until then it does not run.", c.grants().join(", "))))
-                .child(div().flex().gap(px(8.)).child(primary(t).id(SharedString::from(format!("ag2-approve-go-{}", c.id))).relative().child(probe(format!("ag2-approve-go-{}", c.id))).child("Approve").on_click(cx.listener(move |w, _, _, cx| w.agents2_call(&m1, "conn_approve", json!({ "id": i1 }), "Approved", cx))))).into_any_element());
+                .child(div().flex().gap(px(8.)).child(primary(t).id(SharedString::from(format!("ag2-approve-go-{}", c.id))).relative().child(probe(format!("ag2-approve-go-{}", c.id))).child("Approve").on_click(cx.listener(move |w, _, _, cx| w.agents2_call(&m1, "conn_approve", json!({ "id": i1, "sig": sig }), "Approved", cx))))).into_any_element());
         } }
         // (0.8.x) a run waiting for an answer (a permission, a question): its chat has Allow / Deny
         let here: Vec<String> = self.saved.projects.iter().flat_map(|p| p.sessions.iter().map(|s| s.id.clone())).collect();

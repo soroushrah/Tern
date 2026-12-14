@@ -16,15 +16,10 @@ use gpui_kit::{div, AnyElement, Context, Entity, FontWeight, SharedString, Windo
 use serde_json::{json, Value};
 use std::collections::HashMap;
 
-/// Something only the person decides, asked by one of Claude's tools waiting here.
-#[derive(Clone)]
-pub struct Confirm { pub id: String, pub title: String, pub text: String, pub yes: String }
 #[derive(Default)]
 pub struct VarsUi {
     /// the open asks of each machine (forms, sign-ins), as it said last
     pub asks: Vec<(String, Ask)>,
-    pub confirms: Vec<Confirm>,
-    pub decided: HashMap<String, bool>,
     /// what is typed in a card's fields (ask id + name, or the page's), never saved
     pub inputs: HashMap<String, Entity<InputState>>,
     /// each machine's variables (Agents → Variables)
@@ -68,7 +63,7 @@ impl Workspace {
                     match bg(Box::new(move || call(&m, "vars_ask", json!({ "fields": a2["fields"], "why": a2["why"], "root": h })))).await {
                         Err(e) => Err(e),
                         Ok(v) if v["state"] == "done" => Ok(v["note"].as_str().unwrap_or("Set already").to_string()),
-                        Ok(v) => { let id = v["id"].as_str().unwrap_or("").to_string(); wait_ask(&w, cx, &mid, &id, 15 * 60).await }
+                        Ok(v) => { let id = v["id"].as_str().unwrap_or("").to_string(); wait_ask(&w, cx, &mid, &id, 15 * 60).await.and_then(|st| said(&st)) }
                     }
                 }
                 ("tern_vars", o) => Err(format!("Unknown op {o}: list, request, describe")),
@@ -78,11 +73,16 @@ impl Workspace {
                     let cmd: Vec<String> = a["command"].as_array().map(|x| x.iter().filter_map(|y| y.as_str().map(String::from)).collect()).unwrap_or_default();
                     if known.is_none() && cmd.is_empty() { Err("Say a recipe (gh, glab, gcloud, az, aws, vercel, wrangler) or the command".into()) }
                     else {
-                        // a command Tern does not know: the person approves it first
-                        let ok = if known.is_some() { true } else { let place = machine_words(&w, cx, &mid); decide(&w, cx, "Sign this machine in?", &format!("Claude wants to run this sign-in on {place}: {}", cmd.join(" ")), "Run it").await };
-                        if !ok { Err("The person did not approve that sign-in".into()) } else {
-                            let (m, a2) = (mid.clone(), json!({ "recipe": recipe, "cmd": cmd, "why": a["why"], "tool": a["tool"] }));
-                            match bg(Box::new(move || call(&m, "signin_start", a2))).await { Err(e) => Err(e), Ok(v) => { let id = v["id"].as_str().unwrap_or("").to_string(); wait_ask(&w, cx, &mid, &id, 16 * 60).await } }
+                        // a command Tern does not know: the machine asks the person first (an approval on their devices)
+                        let (m, a2) = (mid.clone(), json!({ "recipe": recipe, "cmd": cmd, "why": a["why"], "tool": a["tool"] }));
+                        match bg(Box::new(move || call(&m, "signin_start", a2))).await {
+                            Err(e) => Err(e),
+                            Ok(v) => {
+                                let mut id = v["id"].as_str().unwrap_or("").to_string();
+                                let mut r: Result<String, String> = Ok(String::new());
+                                if let Some(ap) = v["approve"].as_str() { match wait_ask(&w, cx, &mid, ap, 15 * 60).await { Ok(st) if st["state"] == "done" => id = st["next"].as_str().unwrap_or("").to_string(), Ok(_) => r = Err("The person did not approve that sign-in".into()), Err(e) => r = Err(e) } }
+                                if r.is_ok() { wait_ask(&w, cx, &mid, &id, 15 * 60).await.and_then(|st| said(&st)) } else { r }
+                            }
                         }
                     }
                 }
@@ -95,12 +95,9 @@ impl Workspace {
                         match bg(Box::new(move || call(&m, "vars_http", r))).await {
                             Err(e) => { out = Err(e); break }
                             Ok(v) if v["needs_approval"] == true => {
+                                // the machine asked the person (on every device of theirs); then the call again
                                 let host = v["host"].as_str().unwrap_or("").to_string();
-                                let names: Vec<String> = v["names"].as_array().map(|x| x.iter().filter_map(|y| y.as_str().map(String::from)).collect()).unwrap_or_default();
-                                let ok = decide(&w, cx, "Send a secret to a website?", &format!("Claude's call would send {} to {host}. Only approve if that is where it belongs.", names.join(", ")), &format!("Allow {host}")).await;
-                                if !ok { out = Err(format!("The person did not allow {} to go to {host}", names.join(", "))); break }
-                                let hosts_now: Vec<Vec<String>> = serde_json::from_value(v["hosts_now"].clone()).unwrap_or_default();
-                                for (i, nm) in names.iter().enumerate() { let mut hs = hosts_now.get(i).cloned().unwrap_or_default(); hs.push(host.clone()); let (m, nm) = (mid.clone(), nm.clone()); let _ = bg(Box::new(move || call(&m, "vars_describe", json!({ "name": nm, "hosts": hs })))).await; }
+                                match wait_ask(&w, cx, &mid, v["approve"].as_str().unwrap_or(""), 14 * 60).await { Ok(st) if st["state"] == "done" => {}, Ok(_) => { out = Err(format!("The person did not allow that secret to go to {host}")); break } Err(e) => { out = Err(e); break } }
                             }
                             Ok(v) => { out = Ok(format!("HTTP {}\n{}", v["status"], v["body"].as_str().unwrap_or(""))); break }
                         }
@@ -129,6 +126,10 @@ impl Workspace {
         self.vars.asks.retain(|(m, _)| m != mid);
         let fresh = asks.len() > before;
         self.vars.asks.extend(asks.into_iter().map(|a| (mid.to_string(), a)));
+        // what was typed into a card that is gone is dropped (never kept in memory longer than needed)
+        let live: Vec<String> = self.vars.asks.iter().map(|(_, a)| a.id.clone()).collect();
+        self.vars.inputs.retain(|k, _| k.starts_with("page:") || live.iter().any(|i| k.starts_with(&format!("{i}:"))));
+        self.vars.busy = false;
         self.vars.lists.insert(mid.to_string(), list);
         // a new one while Tern is not in front: said
         if fresh && !self.window_active { crate::core::files::notify("Tern", "Claude needs something from you (a value or a sign-in)"); }
@@ -150,14 +151,16 @@ impl Workspace {
     /// The cards for what waits for the person: on these machines (None: all).
     pub fn vars_cards(&mut self, t: &Theme, only: Option<&str>, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let mut v: Vec<AnyElement> = vec![];
-        for c in self.vars.confirms.clone() {
-            let (y, n2) = (c.id.clone(), c.id.clone());
-            v.push(card(t, &format!("vc-{}", c.id)).child(head(t, "lock", &c.title)).child(div().text_size(px(13.)).child(c.text.clone()))
-                .child(div().flex().flex_wrap().gap(px(8.)).child(primary(t).id(SharedString::from(format!("vc-yes-{}", c.id))).relative().child(probe(format!("vc-yes-{}", c.id))).child(c.yes.clone()).on_click(cx.listener(move |w, _, _, cx| { w.vars.decided.insert(y.clone(), true); w.vars.confirms.retain(|x| x.id != y); cx.notify(); })))
-                    .child(ghost(t).id(SharedString::from(format!("vc-no-{}", c.id))).relative().child(probe(format!("vc-no-{}", c.id))).child("Don't allow").on_click(cx.listener(move |w, _, _, cx| { w.vars.decided.insert(n2.clone(), false); w.vars.confirms.retain(|x| x.id != n2); cx.notify(); })))).into_any_element());
-        }
         for (mid, a) in self.vars.asks.clone().into_iter().filter(|(m, a)| a.state == "open" && only.is_none_or(|o| o == m)) {
             let place = self.machine_name(&remote::join(&mid, "/"));
+            if a.kind == "approve" {
+                let (m1, m2, i1, i2) = (mid.clone(), mid.clone(), a.id.clone(), a.id.clone());
+                let yes = if a.action["kind"] == "hosts" { format!("Allow {}", a.action["host"].as_str().unwrap_or("")) } else { "Run it".to_string() };
+                v.push(card(t, &format!("vc-{}", a.id)).child(head(t, "lock", &format!("{} ({place})", a.tool))).child(div().text_size(px(13.)).child(a.note.clone()))
+                    .child(div().flex().flex_wrap().gap(px(8.)).child(primary(t).id(SharedString::from(format!("vc-yes-{}", a.id))).relative().child(probe(format!("vc-yes-{}", a.id))).child(yes).on_click(cx.listener(move |w, _, _, cx| w.vars_answer(&m1, &i1, true, cx))))
+                        .child(ghost(t).id(SharedString::from(format!("vc-no-{}", a.id))).relative().child(probe(format!("vc-no-{}", a.id))).child("Don't allow").on_click(cx.listener(move |w, _, _, cx| w.vars_answer(&m2, &i2, false, cx))))).into_any_element());
+                continue
+            }
             if a.kind == "vars" {
                 let mut col = card(t, &format!("va-{}", a.id)).child(head(t, "lock", &format!("Claude asks for {} on {place}", if a.fields.len() == 1 { "a value".to_string() } else { format!("{} values", a.fields.len()) })));
                 if !a.why.is_empty() { col = col.child(div().text_size(px(12.5)).text_color(t.mu).child(format!("Claude: “{}”", a.why))); }
@@ -199,6 +202,16 @@ impl Workspace {
             }
         }
         v
+    }
+    fn vars_answer(&mut self, mid: &str, id: &str, yes: bool, cx: &mut Context<Self>) {
+        self.vars.asks.retain(|(_, a)| a.id != id);
+        let (m, i) = (mid.to_string(), id.to_string());
+        cx.spawn(async move |w, cx| {
+            let m2 = m.clone();
+            let r = cx.background_executor().spawn(async move { call(&m2, "ask_answer", json!({ "id": i, "yes": yes })) }).await;
+            let _ = w.update(cx, |w, cx| { if let Err(e) = r { w.flash(&e, cx); } w.vars_refresh(&m, cx); });
+        }).detach();
+        cx.notify();
     }
     /// Save what was typed in a form: each value goes to the machine (vars_set), the fields are emptied.
     fn vars_save_form(&mut self, mid: &str, ask: &str, fields: &[(String, bool, String, String)], window: &mut Window, cx: &mut Context<Self>) {
@@ -288,22 +301,8 @@ pub fn list_words(v: &Value) -> String {
     for x in list { s.push_str(&format!("- {} · {}{} · {}{}{}{}\n", x.name, if x.secret { "secret" } else { "plain" }, if x.set { "" } else { " · NOT SET" }, if x.desc.is_empty() { "no description" } else { &x.desc }, if !x.secret && !x.value.is_empty() { format!(" · value {}", x.value) } else { String::new() }, if x.used_by.is_empty() { String::new() } else { format!(" · used by {}", x.used_by.join(", ")) }, if x.scope.is_empty() { String::new() } else { format!(" · only for {}", x.scope) })); }
     s
 }
-/// The person decides here (an Approve card); false if nobody did within 15 minutes.
-async fn decide(w: &gpui_kit::WeakEntity<Workspace>, cx: &mut gpui_kit::AsyncApp, title: &str, text: &str, yes: &str) -> bool {
-    let id = format!("c{}", crate::core::store::uid());
-    let (t1, t2, y, i2) = (title.to_string(), text.to_string(), yes.to_string(), id.clone());
-    let _ = w.update(cx, move |w, cx| { w.vars.confirms.push(Confirm { id: i2, title: t1, text: t2, yes: y }); if !w.window_active { crate::core::files::notify("Tern", "Claude needs your approval"); } cx.notify(); });
-    for _ in 0..(15 * 60 * 2) {
-        cx.background_executor().timer(std::time::Duration::from_millis(500)).await;
-        let got = w.update(cx, |w, _| w.vars.decided.remove(&id));
-        match got { Ok(Some(d)) => return d, Ok(None) => {}, Err(_) => return false }
-    }
-    let _ = w.update(cx, |w, cx| { w.vars.confirms.retain(|c| c.id != id); cx.notify(); });
-    false
-}
-fn machine_words(w: &gpui_kit::WeakEntity<Workspace>, cx: &mut gpui_kit::AsyncApp, mid: &str) -> String { w.update(cx, |w, _| w.machine_name(&remote::join(mid, "/"))).unwrap_or_default() }
 /// Wait for an ask on the machine to be answered, refreshing the cards meanwhile: what Claude is told.
-async fn wait_ask(w: &gpui_kit::WeakEntity<Workspace>, cx: &mut gpui_kit::AsyncApp, mid: &str, id: &str, secs: u64) -> Result<String, String> {
+async fn wait_ask(w: &gpui_kit::WeakEntity<Workspace>, cx: &mut gpui_kit::AsyncApp, mid: &str, id: &str, secs: u64) -> Result<Value, String> {
     let _ = w.update(cx, |w, cx| w.vars_refresh(mid, cx));
     let t0 = std::time::Instant::now();
     loop {
@@ -315,12 +314,22 @@ async fn wait_ask(w: &gpui_kit::WeakEntity<Workspace>, cx: &mut gpui_kit::AsyncA
             Err(e) => return Err(e),
             Ok(v) => match v["state"].as_str().unwrap_or("") {
                 "open" => {}
-                "done" => return Ok(if v["set"].as_array().is_some_and(|a| !a.is_empty()) { format!("Set: {} (use them as {{{{NAME}}}})", v["set"].as_array().unwrap().iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(", ")) } else { "Signed in".into() }),
-                "dropped" => return Err(format!("The person chose Not now{}", v["set"].as_array().filter(|a| !a.is_empty()).map(|a| format!(" (set: {})", a.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(", "))).unwrap_or_default())),
-                "failed" => return Err(format!("The sign-in failed: {}", v["note"].as_str().unwrap_or(""))),
-                _ => return Err("That ask is gone (over an hour old)".into()),
+                "gone" => return Err("That ask is gone (over an hour old)".into()),
+                _ => return Ok(v),
             },
         }
         if t0.elapsed().as_secs() > secs { return Err("Nobody answered in time: ask again when the person is there".into()) }
+    }
+}
+
+/// What Claude is told when an ask ended (never a value, a code or the sign-in's screen).
+fn said(v: &Value) -> Result<String, String> {
+    let set: Vec<String> = v["set"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
+    match v["state"].as_str().unwrap_or("") {
+        "done" if v["kind"] == "signin" => Ok("Signed in".into()),
+        "done" => Ok(format!("Set: {} (use them as {{{{NAME}}}})", set.join(", "))),
+        "dropped" => Err(format!("The person chose Not now{}", if set.is_empty() { String::new() } else { format!(" (set: {})", set.join(", ")) })),
+        "failed" => Err("The sign-in did not finish (the person sees why on their card)".into()),
+        s => Err(format!("Ended: {s}")),
     }
 }

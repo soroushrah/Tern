@@ -76,7 +76,11 @@ impl Engines {
         }
         if o.engine_cli { return self.start_cli(id, o, tx) }
         let path = format!("{}:/opt/homebrew/bin:/usr/local/bin", std::env::var("PATH").unwrap_or_default());
-        let mut child: Child = Command::new(crate::backend::claude_bin()).args(live_args(&o)).current_dir(&o.cwd).env("PATH", path).env("TERN_SESSION_MODEL", o.model.clone().unwrap_or_default()).envs(STREAM_ENV)
+        // (0.8.1) this Mac's engine's folder (its variables) is not Claude's to read: a chat here is kept out of it too
+        let mut args = live_args(&o);
+        let deny = super::remote::host::deny_rules_for(&super::remote::localengine::dir());
+        if !deny.is_empty() && !args.iter().any(|a| a == "--settings") { args.push("--settings".into()); args.push(serde_json::json!({ "permissions": { "deny": deny } }).to_string()); }
+        let mut child: Child = Command::new(crate::backend::claude_bin()).args(args).current_dir(&o.cwd).env("PATH", path).env("TERN_SESSION_MODEL", o.model.clone().unwrap_or_default()).envs(STREAM_ENV)
             .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| format!("Could not start claude: {e}"))?;
         let pid = child.id();
         let stdin = child.stdin.take().ok_or("no stdin")?;
@@ -101,7 +105,7 @@ impl Engines {
         let token = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0);
         let session = Sess { resume: o.resume.filter(|r| !r.is_empty()), fork: o.fork, new_id: crate::clieng::new_uuid(), mode: o.mode, model: o.model, effort: o.effort, add_dirs: o.add_dirs, tap: o.tap,
             // Tern's tools, as in the Stream engine
-            extra: if o.db_tools { super::db::mcp::session_args(&tern_exe(&o.cwd), true, id) } else { vec![] } };
+            extra: { let mut x = if o.db_tools { super::db::mcp::session_args(&tern_exe(&o.cwd), true, id) } else { vec![] }; let deny = super::remote::host::deny_rules_for(&super::remote::localengine::dir()); if !deny.is_empty() { x.push("--disallowedTools".into()); x.push(deny.join(",")); } x } };
         let (t1, t2, t3, i1, i2, i3) = (tx.clone(), tx.clone(), tx, id.to_string(), id.to_string(), id.to_string());
         let me = self.clone();
         let eng = Eng::start(Start { id: id.to_string(), cwd: o.cwd, claude: crate::backend::claude_bin(), exe, session, home: crate::backend::extras::home(), token },

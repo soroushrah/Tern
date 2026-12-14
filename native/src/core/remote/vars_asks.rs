@@ -29,6 +29,10 @@ pub struct Ask {
     #[serde(default, skip_serializing_if = "String::is_empty")] pub code: String,
     #[serde(default, skip_serializing_if = "String::is_empty")] pub note: String,
     #[serde(default)] pub paste: bool,
+    /// an approval: what a Yes does ({kind: "hosts", names, host, root} or {kind: "signin", cmd, tool, why}); after
+    /// it, `next` names what came of it (the sign-in's own ask)
+    #[serde(default, skip_serializing_if = "Value::is_null")] pub action: Value,
+    #[serde(default, skip_serializing_if = "String::is_empty")] pub next: String,
 }
 const TTL: u64 = 60 * 60 * 1000;
 fn now() -> u64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0) }
@@ -57,7 +61,8 @@ pub fn ask(inner: &Inner, args: &Value, by: &str) -> Result<Value, String> {
         let name = f["name"].as_str().unwrap_or("").trim().to_uppercase();
         super::vars::name_ok(&name)?;
         if super::vars::find(&have, &root, &name).is_some_and(|v| !v.value.is_empty()) || fields.iter().any(|x| x.name == name) { continue }
-        fields.push(Field { secret: f["secret"].as_bool().unwrap_or_else(|| super::vars::looks_secret(&name)), desc: f["desc"].as_str().unwrap_or("").chars().take(200).collect(), help: f["help"].as_str().filter(|h| h.starts_with("https://")).unwrap_or("").chars().take(300).collect(), name, set: false });
+        // a name that looks like a secret's is asked for as one, whatever Claude said
+        fields.push(Field { secret: f["secret"].as_bool().unwrap_or(true) || super::vars::looks_secret(&name), desc: f["desc"].as_str().unwrap_or("").chars().take(200).collect(), help: f["help"].as_str().filter(|h| h.starts_with("https://")).unwrap_or("").chars().take(300).collect(), name, set: false });
     }
     if fields.is_empty() { return Ok(json!({ "state": "done", "note": "Every one of them is set already" })) }
     let why: String = args["why"].as_str().unwrap_or("").chars().take(300).collect();
@@ -79,7 +84,41 @@ pub fn drop(inner: &Inner, id: &str) { edit(inner, |v| for a in v.iter_mut().fil
 /// For Claude: done, dropped (the person said Not now), or still open — with which names are set.
 pub fn state(inner: &Inner, id: &str) -> Value {
     match get(inner, id) {
-        Some(a) => json!({ "state": a.state, "set": a.fields.iter().filter(|f| f.set).map(|f| f.name.clone()).collect::<Vec<_>>(), "missing": a.fields.iter().filter(|f| !f.set).map(|f| f.name.clone()).collect::<Vec<_>>(), "note": a.note, "url": a.url, "code": a.code }),
+        // (never the sign-in's code, link or screen: those are the person's)
+        Some(a) => json!({ "state": a.state, "kind": a.kind, "set": a.fields.iter().filter(|f| f.set).map(|f| f.name.clone()).collect::<Vec<_>>(), "missing": a.fields.iter().filter(|f| !f.set).map(|f| f.name.clone()).collect::<Vec<_>>(), "next": a.next }),
         None => json!({ "state": "gone" }),
     }
+}
+
+/// An approval only the person gives (shown on every owner's device): returns its id.
+pub fn approval(inner: &Inner, title: &str, text: &str, action: Value, by: &str) -> String {
+    let id = format!("ask-{}", crate::core::store::uid());
+    edit(inner, |v| v.push(Ask { id: id.clone(), kind: "approve".into(), tool: title.chars().take(120).collect(), note: text.chars().take(600).collect(), action, by: by.into(), created: now(), state: "open".into(), ..Default::default() }));
+    id
+}
+/// The person's answer to an approval: Yes does what it says (the hosts a secret may go to; the sign-in starts).
+pub fn answer(inner: &std::sync::Arc<Inner>, id: &str, yes: bool, by: &str) -> Result<Value, String> {
+    let a = get(inner, id).filter(|a| a.kind == "approve" && a.state == "open").ok_or("That question is answered already")?;
+    if !yes { edit(inner, |v| for x in v.iter_mut().filter(|x| x.id == id) { x.state = "dropped".into(); }); return Ok(json!({ "state": "dropped" })) }
+    let agents = super::serverauto2::agents_dir(inner);
+    let mut next = String::new();
+    match a.action["kind"].as_str().unwrap_or("") {
+        "hosts" => {
+            let host = a.action["host"].as_str().unwrap_or("").to_string();
+            let root = a.action["root"].as_str().unwrap_or("");
+            let all = super::vars::all(&agents);
+            for n in a.action["names"].as_array().into_iter().flatten().filter_map(|x| x.as_str()) {
+                // the very variable the call uses (a project's own, or the machine's)
+                if let Some(v) = super::vars::find(&all, root, n) { let mut hs = v.hosts.clone(); if !hs.contains(&host) { hs.push(host.clone()); } super::vars::describe(&agents, &v.name, &v.scope, None, None, Some(hs), by)?; }
+            }
+        }
+        "signin" => {
+            let cmd: Vec<String> = a.action["cmd"].as_array().map(|x| x.iter().filter_map(|y| y.as_str().map(String::from)).collect()).unwrap_or_default();
+            next = super::signin::start(inner, cmd, a.action["tool"].as_str().unwrap_or(""), a.action["why"].as_str().unwrap_or(""), by)?;
+        }
+        k => return Err(format!("Not an approval: {k}")),
+    }
+    let n2 = next.clone();
+    edit(inner, |v| for x in v.iter_mut().filter(|x| x.id == id) { x.state = "done".into(); x.next = n2.clone(); });
+    Ok(json!({ "state": "done", "next": next }))
 }

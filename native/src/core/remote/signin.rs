@@ -29,6 +29,12 @@ pub fn recipe(name: &str) -> Option<(Vec<String>, &'static str)> {
 
 struct Live { writer: Box<dyn Write + Send>, child: Box<dyn portable_pty::Child + Send + Sync> }
 static LIVE: Mutex<Option<std::collections::HashMap<String, Live>>> = Mutex::new(None);
+/// What the person pasted into each sign-in: never in what the card or Claude is told (the terminal echoes it).
+static PASTED: Mutex<Option<std::collections::HashMap<String, Vec<String>>>> = Mutex::new(None);
+fn unpasted(id: &str, s: &str) -> String { let mut out = s.to_string(); if let Some(v) = PASTED.lock().unwrap().as_ref().and_then(|m| m.get(id)) { for p in v.iter().filter(|p| p.len() >= 4) { out = out.replace(p.as_str(), "•••"); } } out }
+/// Take a sign-in's process out (no lock held while it is ended and waited for).
+fn take(id: &str) -> Option<Live> { LIVE.lock().unwrap().as_mut().and_then(|m| m.remove(id)) }
+fn end(mut l: Live) { let _ = l.child.kill(); std::thread::spawn(move || { let _ = l.child.wait(); }); }
 const LIMIT_S: u64 = 15 * 60;
 
 /// What the output shows: the first web address, a code (XXXX-XXXX and the like), and whether it waits for a line.
@@ -71,6 +77,8 @@ pub fn start(inner: &std::sync::Arc<Inner>, cmd: Vec<String>, tool: &str, why: &
     LIVE.lock().unwrap().get_or_insert_with(Default::default).insert(id.clone(), Live { writer, child: { let _ = &mut child; child } });
     let (i2, id2) = (inner.clone(), id.clone());
     let _keep = pair.master;
+    // its time limit, even while it waits silently for a paste
+    { let (i3, id3) = (inner.clone(), id.clone()); std::thread::spawn(move || { std::thread::sleep(std::time::Duration::from_secs(LIMIT_S)); if let Some(l) = take(&id3) { end(l); vars_asks::edit(&i3, |v| if let Some(a) = v.iter_mut().find(|a| a.id == id3 && a.state == "open") { a.state = "failed".into(); a.note = "It took longer than 15 minutes".into(); a.paste = false; }); } }); }
     std::thread::spawn(move || {
         let _master = _keep;
         let (mut out, mut buf, mut entered) = (String::new(), [0u8; 4096], false);
@@ -82,13 +90,14 @@ pub fn start(inner: &std::sync::Arc<Inner>, cmd: Vec<String>, tool: &str, why: &
             let (url, code, enter, paste) = read_screen(&out);
             // its "Press Enter to open the browser": answered here (the link is shown on the card instead)
             if enter && !entered { entered = true; write_line(&id2, ""); }
-            let tail: String = strip_ansi(&out).lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("").chars().take(200).collect();
+            let tail: String = unpasted(&id2, &strip_ansi(&out)).lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("").chars().take(200).collect();
             vars_asks::edit(&i2, |v| if let Some(a) = v.iter_mut().find(|a| a.id == id2) { if !url.is_empty() { a.url = url.clone(); } if !code.is_empty() { a.code = code.clone(); } a.paste = paste; a.note = super::vars::mask(&super::serverauto2::agents_dir(&i2), &tail); });
             if t0.elapsed().as_secs() > LIMIT_S { break }
         }
         // ended (or past the time limit): its result
-        let ok = LIVE.lock().unwrap().as_mut().and_then(|m| m.remove(&id2)).map(|mut l| { if t0.elapsed().as_secs() > LIMIT_S { let _ = l.child.kill(); } l.child.wait().map(|s| s.success()).unwrap_or(false) }).unwrap_or(false);
-        let tail: String = strip_ansi(&out).lines().filter(|l| !l.trim().is_empty()).rev().take(3).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join(" · ").chars().take(300).collect();
+        // taken out first: no lock held while it is waited for (a tool that closed its terminal but runs on)
+        let ok = take(&id2).map(|mut l| { if t0.elapsed().as_secs() > LIMIT_S { let _ = l.child.kill(); } l.child.wait().map(|s| s.success()).unwrap_or(false) }).unwrap_or(false);
+        let tail: String = unpasted(&id2, &strip_ansi(&out)).lines().filter(|l| !l.trim().is_empty()).rev().take(3).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join(" · ").chars().take(300).collect();
         vars_asks::edit(&i2, |v| if let Some(a) = v.iter_mut().find(|a| a.id == id2) { if a.state == "open" { a.state = if ok { "done".into() } else { "failed".into() }; a.note = if ok { "Signed in".into() } else { super::vars::mask(&super::serverauto2::agents_dir(&i2), &tail) }; a.paste = false; } });
         let _ = pid;
     });
@@ -103,12 +112,13 @@ fn write_line(id: &str, line: &str) -> bool {
 /// What the person pasted (a code, or the address the browser ended on): typed into the sign-in.
 pub fn paste(inner: &Inner, id: &str, text: &str) -> Result<(), String> {
     let t = text.trim(); if t.is_empty() || t.len() > 8 * 1024 || t.contains('\n') { return Err("Paste one line".into()) }
+    PASTED.lock().unwrap().get_or_insert_with(Default::default).entry(id.to_string()).or_default().push(t.to_string());
     if !write_line(id, t) { return Err("That sign-in is over".into()) }
     vars_asks::edit(inner, |v| if let Some(a) = v.iter_mut().find(|a| a.id == id) { a.paste = false; a.note = "Checking…".into(); });
     Ok(())
 }
 pub fn cancel(inner: &Inner, id: &str) {
-    if let Some(mut l) = LIVE.lock().unwrap().as_mut().and_then(|m| m.remove(id)) { let _ = l.child.kill(); }
+    if let Some(l) = take(id) { end(l); }
     vars_asks::edit(inner, |v| if let Some(a) = v.iter_mut().find(|a| a.id == id && a.state == "open") { a.state = "dropped".into(); a.note = "Cancelled".into(); });
 }
 
