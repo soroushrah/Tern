@@ -154,9 +154,13 @@ pub fn changes(root: &str, after: u64) -> Changes {
 }
 
 /// Watchers no one asked about for `idle` (a project closed, a guest gone).
-pub fn drop_idle(idle: std::time::Duration) {
+pub fn drop_idle(idle: std::time::Duration) { drop_idle_where(idle, None) }
+/// The same for one folder only (tests: another test's idle watcher is not this test's to stop).
+#[cfg(test)]
+pub fn drop_idle_in(root: &str, idle: std::time::Duration) { drop_idle_where(idle, Some(root)) }
+fn drop_idle_where(idle: std::time::Duration, only: Option<&str>) {
     let gone = { let mut g = HUB.lock().unwrap(); match g.as_mut() {
-        Some(h) => { let old: Vec<String> = h.iter().filter(|(_, e)| e.guest && e.holds == 0 && e.used.elapsed() >= idle).map(|(k, _)| k.clone()).collect(); old.into_iter().filter_map(|k| h.remove(&k)).collect::<Vec<_>>() }
+        Some(h) => { let old: Vec<String> = h.iter().filter(|(k, e)| only.is_none_or(|r| r == k.as_str()) && e.guest && e.holds == 0 && e.used.elapsed() >= idle).map(|(k, _)| k.clone()).collect(); old.into_iter().filter_map(|k| h.remove(&k)).collect::<Vec<_>>() }
         None => vec![] } };
     release(gone);
 }
@@ -223,12 +227,12 @@ mod hold_tests {
         watch_guest(&root).unwrap();
         let c = hold(&root).unwrap(); drop(c);
         assert!(watching(&root), "the other machine's tree still uses it");
-        drop_idle(std::time::Duration::ZERO); assert!(!watching(&root), "idle and held by no one: stopped");
+        drop_idle_in(&root, std::time::Duration::ZERO); assert!(!watching(&root), "idle and held by no one: stopped");
         // this Mac's window lets go while a language server holds it: kept until the server ends
         watch(&root).unwrap();
         let d = hold(&root).unwrap();
         unwatch(&root); assert!(watching(&root), "the language server still uses it");
-        drop_idle(std::time::Duration::ZERO); assert!(watching(&root), "held: never dropped as idle");
+        drop_idle_in(&root, std::time::Duration::ZERO); assert!(watching(&root), "held: never dropped as idle");
         drop(d); assert!(!watching(&root));
         // stopped meanwhile (by anyone): the next look starts it again and says it is new
         let e = hold(&root).unwrap();
