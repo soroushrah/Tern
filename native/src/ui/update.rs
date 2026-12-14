@@ -110,7 +110,7 @@ impl Workspace {
                     w.flush_saves(cx);
                     crate::core::store::save(&crate::ui::chat::logic::slim_saved(&w.saved));
                     // sessions on another machine go on there (other devices may show them): only this Mac's end
-                    for sid in w.saved.projects.iter().filter(|p| !crate::core::remote::is_remote(&p.root)).flat_map(|p| p.sessions.iter().map(|s| s.id.clone())).collect::<Vec<_>>() { w.kill(&sid); }
+                    for sid in w.saved.projects.iter().flat_map(|p| p.sessions.iter().map(|s| s.id.clone())).filter(|sid| !crate::core::remote::is_remote(&w.cwd_for(sid))).collect::<Vec<_>>() { w.kill(&sid); }
                     cx.quit();
                 }
                 Err(e) => { w.upd.st = St::Failed(Some(l), e); cx.notify(); }

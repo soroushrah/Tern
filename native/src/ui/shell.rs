@@ -37,6 +37,8 @@ pub struct Workspace {
     pub show_term: bool,
     pub center: Center,
     pub toast: Option<SharedString>,
+    /// (0.8.0) why this Mac's engine could not start (said in Agents)
+    pub engine_err: Option<String>,
     /// the message has an Undo button: what it puts back (a trashed file, a reverted file, the message box's text)
     pub toast_undo: Option<Undo>,
     /// which message is shown (its own timer hides it, never a later one with the same words)
@@ -173,7 +175,7 @@ impl Workspace {
             let mut n = 0u64;
             loop {
                 cx.background_executor().timer(std::time::Duration::from_secs(1)).await; n += 1;
-                let Ok(snapshot) = w.update(cx, |w, cx| { if n % 20 == 0 { w.auto_tick(cx); } if n % 5 == 0 { w.remote_sessions_tick(cx); } if n % 4 == 0 { w.agents_runs_tick(cx); } if n % 30 == 0 { w.cs_stop_tick(cx); } if n % 30 == 0 { w.reap_idle(); } if n % 2 == 0 && w.db_refresh_store() { cx.notify(); } if n % 3 == 0 { w.db_sync_saved(cx); } if n % 15 == 0 && matches!(w.center, Center::Database | Center::Web) { w.db_ask_remote_store(false); } if w.center == Center::Docker { w.dk_refresh(false); } if w.chat.dirty { w.chat.dirty = false; Some(crate::ui::chat::logic::slim_saved(&w.saved)) } else { None } }) else { break };
+                let Ok(snapshot) = w.update(cx, |w, cx| { if n % 20 == 0 { w.auto_tick(cx); } if n % 5 == 0 { w.remote_sessions_tick(cx); } if n % 4 == 0 { w.agents_runs_tick(cx); } if n % 60 == 1 { w.engine_tick(cx); } if n % 5 == 2 { w.engine_sessions_tick(cx); } if n % 30 == 0 { w.cs_stop_tick(cx); } if n % 30 == 0 { w.reap_idle(); } if n % 2 == 0 && w.db_refresh_store() { cx.notify(); } if n % 3 == 0 { w.db_sync_saved(cx); } if n % 15 == 0 && matches!(w.center, Center::Database | Center::Web) { w.db_ask_remote_store(false); } if w.center == Center::Docker { w.dk_refresh(false); } if w.chat.dirty { w.chat.dirty = false; Some(crate::ui::chat::logic::slim_saved(&w.saved)) } else { None } }) else { break };
                 if let Some(s) = snapshot { let f = file.clone(); cx.background_executor().spawn(async move { store::save_to(&f, &s) }).await; }
             }
         }).detach();
@@ -256,7 +258,7 @@ impl Workspace {
             // back from installing or signing in elsewhere: look again
             if w.window_active && w.chat.health.as_ref().is_some_and(|h| !h.ok()) { w.check_claude_health(cx); } if !w.window_active && w.saved.settings.auto_save { w.flush_saves(cx); } }).detach();
         let show_claude = saved.layout.claude_open;
-        let mut w = Workspace { saved, show_claude, show_term: false, center: Center::Editor, toast: None, toast_undo: None, toast_gen: 0, focus_before: None, term_keys: false, tree: TreeState::default(), editors: Editors::default(),
+        let mut w = Workspace { saved, show_claude, show_term: false, center: Center::Editor, toast: None, engine_err: None, toast_undo: None, toast_gen: 0, focus_before: None, term_keys: false, tree: TreeState::default(), editors: Editors::default(),
             engines: std::sync::Arc::new(crate::core::engine::Engines::default()), tx, chat: Default::default(), panes_ui: Default::default(), mode_gen: Default::default(), window_active: true,
             slash_cache: Default::default(), review: None, review_ui: None, review_nonce: 0, confirm_bypass: false, confirm_bypass_for: None, cli_surfaces: Default::default(), focus_later: None,
             terms: vec![], active_term: None, term_last: Default::default(), term_max: false, term_auto_full: false, term_rename: None, term_rename_sub: None, term_tx, reload_pending: false, remote: Default::default(), db: Default::default(), quit_ask: false, files: Default::default(), agents: Default::default(), auto: Default::default(), docker: Default::default(), web: Default::default(), overlay: None, gh_signin: None, cs_claude_ask: None, cs_stop_note: None, retheme: false, last_shift: 0, resizing: None, lsp: Default::default(), lsp_tx, lsp_status: Default::default(), lsp_diag: Default::default(), keymap: vec![], keymap_source: String::new(), key_rec: None, sel_stack: Default::default(), rename_at: None, param_info: None, nav: vec![], nav_idx: 0, tree_focus: cx.focus_handle(), mem_used_pct: 0, mem_polling: false, ask_pop: None, ask_seen: None, term_just_selected: None, upd: Default::default(), choice: None, popup: None, run_info: Default::default() };
@@ -484,7 +486,7 @@ impl Workspace {
     fn quit_card(&self, t: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
         if !self.quit_ask { return None }
         // sessions on another machine go on there when Tern quits
-        let working: usize = self.saved.projects.iter().filter(|p| !crate::core::remote::is_remote(&p.root)).map(|p| p.sessions.iter().filter(|s| s.convo.status == crate::core::session::Status::Working).count()).sum();
+        let working: usize = self.saved.projects.iter().map(|p| p.sessions.iter().filter(|s| s.convo.status == crate::core::session::Status::Working && !crate::core::remote::is_remote(&crate::ui::chat::logic::cwd_of(p, Some(s)))).count()).sum();
         let pending = self.db_pending();
         let mut lines = vec![];
         if working > 0 { lines.push(format!("Claude is working in {working} session{}: it stops, and you can continue later.", if working == 1 { "" } else { "s" })); }

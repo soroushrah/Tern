@@ -595,6 +595,12 @@ async fn handle(inner: &Arc<Inner>, guest: &str, no: u64, tx: &mpsc::UnboundedSe
         Op::Call { f, args } if f == "agents_task" => {
             if super::serverauto2::paused(inner) { return Err("Everything is paused on this machine".into()) }
             let s = |k: &str| args[k].as_str().unwrap_or("").to_string();
+            // (0.8.0) the project's checks, from this Mac's Tern (this Mac's engine: the window keeps them); an owner only
+            if let (Some(c), true) = (args["checks"].as_array(), is_owner(inner, guest)) {
+                let c: Vec<String> = c.iter().filter_map(|x| x.as_str().map(String::from)).filter(|x| !x.trim().is_empty()).take(20).collect();
+                let (fix, limit) = (args["checks_fix"].as_u64().unwrap_or(0).min(5) as u32, args["checks_limit"].as_u64().unwrap_or(0).min(120) as u32);
+                super::serverteam::edit(inner, &s("root"), |t| { t.checks = c; t.checks_fix = fix; t.checks_limit = limit; });
+            }
             json!(super::serverruns::task(inner, &s("root"), &s("title"), &s("text"), guest, args["worktree"] != false, &s("model"))?)
         }
         Op::Call { f, args } if f == "agents_notify" => {

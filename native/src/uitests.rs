@@ -7296,3 +7296,66 @@ fn recheck_v2_copy_secret_gives_the_webhooks_secret(cx: &mut TestAppContext) {
     assert!(tapped, "no Copy secret button to tap (probe ag2-copy-secret)");
     assert_eq!(clip, a.when.secret, "Copy secret did not give the webhook's secret");
 }
+
+/// (0.8.0) This Mac's engine: a New task of a project on this Mac goes to the engine (planned, worked on, checked and
+/// reviewed there, as on a server), its session shows in that project with its folder on the engine (so it runs
+/// there and goes on when Tern is closed), and Open on the run's row shows it in that project.
+#[gpui_kit::test]
+fn a_task_of_a_project_on_this_mac_runs_in_this_macs_engine(cx: &mut TestAppContext) {
+    let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // a stand-in Claude that names its session (as Claude does in its first line), then ends (a session that runs
+    // on would be joined live, and the test's clock does not allow another thread waking the window)
+    let d = std::env::temp_dir().join(format!("tern-fake-claude-eng-{}", std::process::id())); std::fs::create_dir_all(&d).unwrap();
+    let bin = d.join("claude");
+    std::fs::write(&bin, "#!/bin/sh\necho \"{\\\"type\\\":\\\"system\\\",\\\"subtype\\\":\\\"init\\\",\\\"session_id\\\":\\\"0b6a1c2e-1111-4222-8333-444455556666\\\",\\\"cwd\\\":\\\"$(pwd)\\\"}\"\n").unwrap();
+    { use std::os::unix::fs::PermissionsExt; std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap(); }
+    let home = crate::core::remote::testkit::home("eng-ui", bin.to_str().unwrap());
+    let (st, root) = agents_state("eng-ui");
+    let (h, ws) = open(cx, st);
+    frame(cx, h);
+    crate::core::remote::localengine::set_id(Some(home.id.clone()));
+    let _ = crate::core::remote::link(&home.id);
+    wait_for(cx, h, "connected", |cx| cx.read(|cx| ws.read(cx).engine_online().is_some()));
+    assert_eq!(cx.read(|cx| ws.read(cx).machine_name(&crate::core::remote::join(&home.id, "/"))), "this Mac", "the engine is this Mac, not a server");
+    cx.update(|cx| ws.update(cx, |w, cx| { w.agents.page = crate::ui::agents::Page::Overview; w.open_agents(cx); }));
+    frame(cx, h);
+    assert!(cx.read(|cx| { let w = ws.read(cx); let pid = w.saved.projects[0].id.clone(); w.task_wt_on(&pid) }), "its own worktree by default, as on a server");
+    // the project's checks (kept in this window) go with the task
+    cx.update(|cx| ws.update(cx, |w, _| { w.saved.projects[0].checks = vec!["true".into()]; w.saved.projects[0].checks_fix = 1; }));
+    let before = cx.read(|cx| ws.read(cx).saved.projects[0].sessions.len());
+    let inp = cx.read(|cx| ws.read(cx).agents.task.clone()).expect("the New task box");
+    cx.update_window(h, |_, window, cx| inp.update(cx, |s, cx| s.set_value("Add a dark mode toggle to settings", window, cx))).unwrap();
+    frame(cx, h);
+    click(cx, h, "ag-task-go"); frame(cx, h);
+    // the engine has the run, for the project's folder on this Mac
+    let runs = || crate::core::remote::serverruns::all(&home.host.inner_arc());
+    for _ in 0..100 { if runs().iter().any(|r| r.root == root && !r.sid.is_empty()) { break } std::thread::sleep(std::time::Duration::from_millis(50)); }
+    let run = runs().into_iter().find(|r| r.root == root).expect("the run is on this Mac's engine");
+    assert!(run.title.starts_with("Add a dark mode toggle"), "{}", run.title);
+    assert!(!run.sid.is_empty(), "its session started there: {run:?}");
+    // its session shows in the project on this Mac, running in the engine
+    let er = crate::core::remote::join(&home.id, &root);
+    for _ in 0..60 {
+        if cx.read(|cx| ws.read(cx).saved.projects[0].sessions.iter().any(|s| s.id == run.sid)) { break }
+        cx.update(|cx| ws.update(cx, |w, cx| { w.remote.synced.clear(); w.remote_sessions_sync(&er, cx); }));
+        wait_for(cx, h, "read", |cx| cx.read(|cx| !ws.read(cx).remote.syncing.contains(&er)));
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let p = cx.read(|cx| ws.read(cx).saved.projects[0].clone());
+    let s = p.sessions.iter().find(|s| s.id == run.sid).expect("the run's session is in the project on this Mac");
+    assert_eq!(crate::ui::chat::logic::cwd_of(&p, Some(s)), er, "it runs in the engine");
+    assert_eq!(p.sessions.len(), before + 1, "one session more, no plain chat started here: {:?}", p.sessions.iter().map(|s| &s.title).collect::<Vec<_>>());
+    assert!(!crate::core::remote::is_remote(&p.root), "the project stays a project on this Mac");
+    // Open on its row: that project, that session
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.agents2_open_run(&home.id, &root, &run.sid, window, cx))).unwrap();
+    frame(cx, h);
+    assert_eq!(cx.read(|cx| ws.read(cx).project().and_then(|p| p.active_session.clone())), Some(run.sid.clone()));
+    let t = crate::core::remote::serverteam::load(&home.host.inner_arc(), &root);
+    assert_eq!((t.checks.clone(), t.checks_fix), (vec!["true".to_string()], 1), "the engine runs the project's checks");
+    // the switch Off: the session the engine ran is this Mac's own again (a next message resumes it here)
+    cx.update(|cx| ws.update(cx, |w, _| w.engine_sessions_home(&home.id)));
+    let p = cx.read(|cx| ws.read(cx).saved.projects[0].clone());
+    assert_eq!(crate::ui::chat::logic::cwd_of(&p, p.sessions.iter().find(|s| s.id == run.sid)), root, "back on this Mac");
+    crate::core::remote::localengine::set_id(None);
+    crate::core::remote::drop_link(&home.id); let _ = crate::core::remote::take_ui();
+}

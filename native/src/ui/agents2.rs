@@ -112,7 +112,10 @@ impl Workspace {
     /// Open the form for a new automation ("auto") or connector ("conn") on a machine.
     pub fn agents2_form(&mut self, machine: &str, what: &str, window: &mut Window, cx: &mut Context<Self>) {
         let mk = |ph: &str, window: &mut Window, cx: &mut Context<Self>| Some(cx.new(|cx| InputState::new(window, cx).placeholder(ph.to_string())));
-        let project = self.saved.projects.iter().find(|p| crate::core::remote::split(&p.root).is_some_and(|(i, _)| i == machine)).map(|p| p.root.clone()).unwrap_or_default();
+        let project = if crate::core::remote::localengine::is_engine(machine) {
+            // this Mac's engine: the open project when it is on this Mac, else the first one on this Mac
+            self.project().filter(|p| !crate::core::remote::is_remote(&p.root)).or_else(|| self.saved.projects.iter().find(|p| !crate::core::remote::is_remote(&p.root))).map(|p| crate::core::remote::join(machine, &p.root)).unwrap_or_default()
+        } else { self.saved.projects.iter().find(|p| crate::core::remote::split(&p.root).is_some_and(|(i, _)| i == machine)).map(|p| p.root.clone()).unwrap_or_default() };
         let conn = self.agents.machines.get(machine).and_then(|m| m.connectors.first().map(|c| c.id.clone())).unwrap_or_default();
         self.agents.form = Some(Form2 { machine: machine.into(), what: what.into(),
             name: mk(if what == "auto" { "Name (Tracker cards to Claude)" } else { "Name (Our tracker)" }, window, cx),
@@ -188,7 +191,9 @@ impl Workspace {
             for (k, l) in [("ask", "Ask me (Needs you)"), ("deny", "Deny it (never ask)")] { let k2 = k.to_string(); arow = arow.child(chip(format!("ag2-ask-{k}"), l.into(), f.on_ask == k).on_click(cx.listener(move |w, _, _, cx| { if let Some(f) = w.agents.form.as_mut() { f.on_ask = k2.clone(); } cx.notify(); }))); }
             if m.connectors.is_empty() { crow = crow.child(div().text_size(px(12.)).text_color(t.fa).child("No connector yet: add one under Connectors (or ask Claude)")); }
             let mut prow = div().flex().flex_wrap().gap(px(6.));
-            for p in self.saved.projects.iter().filter(|p| crate::core::remote::split(&p.root).is_some_and(|(i, _)| i == f.machine)) { let r = p.root.clone(); prow = prow.child(chip(format!("ag2-proj-{}", p.id), p.name.clone(), f.project == p.root).on_click(cx.listener(move |w, _, _, cx| { if let Some(f) = w.agents.form.as_mut() { f.project = r.clone(); } cx.notify(); }))); }
+            // this Mac's engine: the projects on this Mac (named as the engine has them)
+            let engine = crate::core::remote::localengine::is_engine(&f.machine);
+            for (p, full) in self.saved.projects.iter().filter_map(|p| if crate::core::remote::split(&p.root).is_some_and(|(i, _)| i == f.machine) { Some((p, p.root.clone())) } else if engine && !crate::core::remote::is_remote(&p.root) { Some((p, crate::core::remote::join(&f.machine, &p.root))) } else { None }) { let r = full.clone(); prow = prow.child(chip(format!("ag2-proj-{}", p.id), p.name.clone(), f.project == full).on_click(cx.listener(move |w, _, _, cx| { if let Some(f) = w.agents.form.as_mut() { f.project = r.clone(); } cx.notify(); }))); }
             let mut rrow = div().flex().flex_wrap().gap(px(6.));
             for (k, l) in [("send", "Reply on the card by itself"), ("ask", "Ask me before replying"), ("never", "No reply")] { let k2 = k.to_string(); rrow = rrow.child(chip(format!("ag2-reply-{k}"), l.into(), f.reply == k).on_click(cx.listener(move |w, _, _, cx| { if let Some(f) = w.agents.form.as_mut() { f.reply = k2.clone(); } cx.notify(); }))); }
             let pubon = f.publish;
@@ -304,8 +309,22 @@ impl Workspace {
     }
     /// Open a machine's run: its project there (connected the usual way), its session's chat.
     pub fn agents2_open_run(&mut self, machine: &str, root: &str, sid: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let path = crate::core::remote::join(machine, root);
         let _ = window;
+        // this Mac's engine: the project on this Mac, with the run's session in it
+        if crate::core::remote::localengine::is_engine(machine) {
+            let pid = self.saved.projects.iter().filter(|p| !crate::core::remote::is_remote(&p.root) && (root == p.root || root.starts_with(&format!("{}/", p.root.trim_end_matches('/'))))).max_by_key(|p| p.root.len()).map(|p| p.id.clone());
+            let Some(pid) = pid else { self.flash("Open that project on this Mac first (File → Open)", cx); return };
+            self.switch_project(&pid);
+            let er = crate::core::remote::join(machine, &self.project().map(|p| p.root.clone()).unwrap_or_default());
+            self.remote.synced.remove(&er);
+            self.remote_sessions_sync(&er, cx);
+            if !sid.is_empty() {
+                // here already: shown now; else once the read that comes brings it (that read only)
+                if self.saved.projects.iter().any(|p| p.sessions.iter().any(|s| s.id == sid)) { self.agents_pick_session(sid, cx); } else { self.agents.open_after_sync = Some(sid.to_string()); }
+            }
+            return
+        }
+        let path = crate::core::remote::join(machine, root);
         if !self.saved.projects.iter().any(|p| p.root.trim_end_matches('/') == path.trim_end_matches('/')) { self.remote_open_folder(&path, cx); }
         if let Some(p) = self.saved.projects.iter().find(|p| p.root.trim_end_matches('/') == path.trim_end_matches('/')).map(|p| p.id.clone()) { self.switch_project(&p); }
         if !sid.is_empty() { self.agents_pick_session(sid, cx); }
@@ -315,7 +334,7 @@ impl Workspace {
         let mut v = vec![];
         let here: Vec<String> = self.saved.projects.iter().flat_map(|p| p.sessions.iter().map(|s| s.id.clone())).collect();
         let confirm = self.agents.confirm_delete.clone();
-        for (mid, runs) in self.remote.runs.clone() { for r in runs.iter().filter(|r| r.status == "review" && !here.contains(&r.sid)) {
+        for (mid, runs) in self.remote.runs.clone() { for r in runs.iter().filter(|r| r.status == "review" && (!here.contains(&r.sid) || crate::core::remote::localengine::is_engine(&mid))) {
             let (m1, m2, m3, i1, i2, root, sid) = (mid.clone(), mid.clone(), mid.clone(), r.id.clone(), r.id.clone(), r.root.clone(), r.sid.clone());
             let asking = confirm.as_deref() == Some(&format!("run:{}", r.id));
             let proof = [if r.verdict.is_empty() { String::new() } else { r.verdict.lines().next().unwrap_or("").chars().take(160).collect() }, if r.cost > 0.0 { format!("${:.2}", r.cost) } else { String::new() }].into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join(" · ");

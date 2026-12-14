@@ -88,6 +88,10 @@ pub struct Settings {
     #[serde(rename = "cliAsked", default)] pub cli_asked: bool,
     /// Keep the Mac awake: "off", "on" (screen too), "system" (the screen may sleep)
     #[serde(rename = "keepAwake", default = "off")] pub keep_awake: String,
+    /// (0.8.0) this Mac's engine is not started (tasks of this Mac's projects are plain chats, as before 0.8.0)
+    #[serde(rename = "engineOff", default, skip_serializing_if = "std::ops::Not::not")] pub engine_off: bool,
+    /// (0.8.0) turning it off paused its automations: turning it on again resumes them
+    #[serde(rename = "enginePaused", default, skip_serializing_if = "std::ops::Not::not")] pub engine_paused: bool,
     /// remote access: n0's lookup and relay servers for Macs outside this network (off: same network only)
     #[serde(rename = "remoteServers", default = "yes")] pub remote_servers: bool,
     /// (0.7.5) the names of this person's Claude API keys for servers (each kept in the Keychain), the one servers use

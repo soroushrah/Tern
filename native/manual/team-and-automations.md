@@ -315,7 +315,8 @@ step ended do not). Every automation's Claude calls (checks, Decide, Act) are co
 - Runs (the start page), top to bottom:
   - **New task**: a box "New task: what should Claude do?", where it starts (a tap moves to the next project, "shop ·
     this Mac" or "shop · <server>"), "Own worktree", Start (↩). It becomes a new session there, its words the first
-    message, working in the background (on a server it goes on with the laptop closed).
+    message, working in the background. On a server, and on this Mac through its engine (0.8.0), it is planned,
+    worked on in its own worktree, checked and reviewed, and goes on when the laptop or Tern is closed.
   - **Needs you**: each waiting session of every project with the question itself — "May it use Bash: npm test?",
     the plan, the question card's question; a question with choices has them as buttons — answered right there:
     Allow / Deny / Approve, or Open; each automation's Ask me step with Go on / Stop.
@@ -379,6 +380,32 @@ step ended do not). Every automation's Claude calls (checks, Decide, Act) are co
   `tern_automation` op ideas, save_idea {title, words, share}, delete_idea {idea}, run_from {id, run, step}.
 - Quitting while automations are on offers "Keep running in the background" (Tern hides; automations keep going).
 - The chat's own "/agents" screen (Claude Code's sub-agents) is titled "Sub-agents"; it is a different thing.
+
+## This Mac's engine (0.8.0): the projects on this Mac work like a server's
+
+A project on this Mac gets the same as a project on a Tern Server, from the same code: a **New task** is planned,
+worked on in its own worktree, checked, reviewed by a second Claude and waits under To review; **automations** and
+**connectors** ("AUTOMATIONS ON THIS MAC") take cards from any tool. It runs in **Tern's engine on this Mac**: Tern
+itself started a second time without a window (`Tern --server`, folder `~/.tern/native/engine`), reachable only from
+this Mac (127.0.0.1, UDP 47488; its webhooks on 127.0.0.1:47489), with one device let in: this Mac's Tern, as owner.
+Claude runs there with this Mac's own Claude login, as in a chat.
+
+- **It starts only when used:** the first New task of a project on this Mac, or New automation, starts it ("Starting
+  Tern's engine on this Mac (once)…"); from then on it starts with Tern. Someone who never uses them never has it.
+- **It goes on when Tern is closed** while a run works or an automation is On; with neither and no window for 10
+  minutes it stops by itself. After Tern updates it restarts on the new version as soon as nothing runs in it.
+- A run's session shows in the project on this Mac with the other sessions (its folder is the engine's, so it runs
+  there): open it, answer it, stop it as any chat. Open on a run's row shows that project and that session.
+- **Off:** Settings → General → "Run this Mac's tasks in the background" (On / Off). Off: New task of a project on
+  this Mac is a plain chat, and New automation makes the older kind that runs in the window. Off also pauses the
+  engine's automations (On resumes them) and makes the sessions it ran this Mac's own again (a next message resumes
+  them in the chat). A task the engine cannot start (it does not answer) also becomes a plain chat, and says why.
+- A task of a project on this Mac takes the project's checks along (To review → the checks line), so the engine
+  runs them as a server runs its own.
+- The automations made in the window before (flows of steps) keep running in the window, listed under AUTOMATIONS.
+- About 70 MB of memory while it runs (no window, no editor, no language servers); the Claude of a run is what costs,
+  as for a chat.
+- Limits: it runs while this Mac is on; after a restart of the Mac it starts again when Tern is opened.
 
 ## Connectors and automations on a machine that stays on (0.8.2, Agents v2)
 
@@ -484,7 +511,8 @@ goes out), a **card** (one piece of work, always the same shape: id, version, ti
 
 ## Limits
 
-- Automations run only while Tern is open (its window may be closed to the Dock / in the background, not quit).
+- Automations made in the window (the older kind) run only while Tern is open; those on this Mac's engine go on
+  when Tern is closed (see This Mac's engine).
 - Watch checks cost a small Claude call each time (Haiku by default); every 5–15 minutes is usually enough.
 - Webhooks are local to this Mac (127.0.0.1:47811): an outside service needs a tunnel to reach it.
 - Worktrees for workers only for projects on this Mac; on another Mac workers share the project folder.

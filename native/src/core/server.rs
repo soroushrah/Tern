@@ -226,13 +226,14 @@ fn run() -> Result<(), String> {
     unsafe { libc::signal(libc::SIGTERM, on_stop as usize); libc::signal(libc::SIGINT, on_stop as usize); }
     if unsafe { libc::geteuid() } == 0 { log("warning: running as root — every paired device can do anything on this machine. Run it as a normal user (the projects' owner)."); }
     let cfg = load_cfg();
+    // this Mac's engine (started by the window): reachable only from this Mac, and it stops when it has nothing to do
+    let engine = crate::core::remote::localengine::is_engine_process();
     // in a codespace set up from Tern: the identity the device made for it (a Codespaces secret)
     let env = env_and_codespace();
-    adopt_codespace_identity(&crate::core::remote::dir(), &env);
-    trust_codespace_devices(&crate::core::remote::dir(), &env);
+    if !engine { adopt_codespace_identity(&crate::core::remote::dir(), &env); trust_codespace_devices(&crate::core::remote::dir(), &env); }
     // what the server starts (Claude, its shells) does not get them (the seed stands for this server)
     for (k, _) in std::env::vars().filter(|(k, _)| k.starts_with("TERN_SEED_") || k.starts_with("TERN_TRUST_") || k.starts_with("TERN_ID_")).collect::<Vec<_>>() { unsafe { std::env::remove_var(k); } }
-    *crate::core::remote::SERVER_NET.lock().unwrap() = Some(crate::core::remote::ServerNet { port: cfg.port, relays: cfg.relays });
+    *crate::core::remote::SERVER_NET.lock().unwrap() = Some(crate::core::remote::ServerNet { port: cfg.port, relays: cfg.relays && !engine, loopback: engine });
     let name = cfg.name.clone().unwrap_or_else(crate::core::remote::computer_name);
     let host = crate::core::remote::serve_as_server(name.clone(), cfg.lan, move |e| {
         use crate::core::remote::host::HostEv;
@@ -250,7 +251,7 @@ fn run() -> Result<(), String> {
     // Claude's Tern tools on this machine reach the server here (their own process asks over this socket)
     crate::core::db::mcp::listen();
     // webhooks of the automations of its projects (/hook/<token>, on every address; behind NAT a tunnel brings them)
-    crate::core::remote::serverauto::listen_hooks(host.inner_arc(), cfg.hook_port.unwrap_or(47491));
+    crate::core::remote::serverauto::listen_hooks_on(host.inner_arc(), if engine { "127.0.0.1" } else { "0.0.0.0" }, cfg.hook_port.unwrap_or(47491));
     // runs (Agents → Runs): their queue and path move on here, with no device connected
     crate::core::remote::serverruns::start_beat(host.inner_arc());
     crate::core::remote::serverauto2::start_beat(host.inner_arc());
@@ -259,7 +260,9 @@ fn run() -> Result<(), String> {
         std::thread::spawn(|| { eprintln!("tern: installing Chromium for Claude's browser (Playwright {})", crate::core::browser::PLAYWRIGHT_VERSION); match crate::core::browser::install(|_| {}) { Ok(()) => eprintln!("tern: Claude's browser is ready"), Err(e) => eprintln!("tern: Claude's browser could not be installed: {e}") } });
     }
     std::fs::create_dir_all(dir()).map_err(|e| e.to_string())?;
+    let _ = std::fs::write(dir().join("version"), crate::core::update::current());
     std::fs::write(pid_file(), std::process::id().to_string()).map_err(|e| e.to_string())?;
+    let (mut idle_since, mut engine_look) = (now_ms(), 0u64);
     { let h = host.clone(); *BEFORE_RESTART.lock().unwrap() = Some(Box::new(move || { h.disconnect_all(); std::thread::sleep(std::time::Duration::from_millis(300)); })); }
     let addrs: Vec<String> = crate::core::remote::bound_addrs().iter().map(|a| a.to_string()).collect();
     log(&format!("Tern Server {} serving as \"{name}\" · ID {} · UDP {} ({}) · n0 relays {}", crate::core::update::current(), crate::core::remote::my_id(), cfg.port, addrs.join(", "), if cfg.relays { "on" } else { "off" }));
@@ -275,7 +278,21 @@ fn run() -> Result<(), String> {
         if now != seen { seen = now; host.reload(); }
         // an update a device asked for, or auto-update once an hour: when no Claude turn runs here
         let asked = UPDATE_WANTED.load(std::sync::atomic::Ordering::Relaxed);
-        if (asked || (load_cfg().auto_update && now_ms().saturating_sub(last_update_look) > 3600_000)) && !host.busy() {
+        // this Mac's engine: a window, work, or an automation that is On keeps it; else it stops after a while, and
+        // on a new version of Tern it stops as soon as nothing runs (the window starts the new one)
+        if engine && now_ms().saturating_sub(engine_look) >= 15_000 {
+            engine_look = now_ms();
+            let inner = host.inner_arc();
+            let (conn, busy) = (!host.connected().is_empty(), host.busy());
+            let on = crate::core::remote::serverauto2::automations(&inner).iter().any(|a| a.on) && !crate::core::remote::serverauto2::paused(&inner);
+            if conn || busy || on { idle_since = now_ms(); }
+            if let Some(why) = crate::core::remote::localengine::should_stop(&dir(), conn, busy, on, idle_since, now_ms()) {
+                log(&format!("this Mac's engine stops: {why}"));
+                let _ = std::fs::remove_file(crate::core::remote::localengine::restart_file(&dir()));
+                STOP.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        if !engine && (asked || (load_cfg().auto_update && now_ms().saturating_sub(last_update_look) > 3600_000)) && !host.busy() {
             last_update_look = now_ms(); UPDATE_WANTED.store(false, std::sync::atomic::Ordering::Relaxed);
             if let Err(e) = crate::core::server_svc::update(false) { if asked { log(&format!("update: {e}")); } }
         }
