@@ -381,6 +381,50 @@ step ended do not). Every automation's Claude calls (checks, Decide, Act) are co
 - Quitting while automations are on offers "Keep running in the background" (Tern hides; automations keep going).
 - The chat's own "/agents" screen (Claude Code's sub-agents) is titled "Sub-agents"; it is a different thing.
 
+## Variables, sign-ins and setting things up (0.8.1)
+
+**How Claude sets things up (rule):** on the machine that does the work, Claude does it itself — installs a CLI there
+if it is missing (Homebrew on a Mac; `~/.local/bin`, npm or a release download on a server; sudo in a codespace),
+adds an MCP server, or uses the service's API through `tern_http`. The person may be on a tablet: Claude never asks
+them to run a command, open a terminal, or edit a file. The person only fills in a form, signs in on a sign-in card,
+or taps Approve.
+
+**Variables** (Agents → **Variables** of a machine, under its Connectors): named values on that machine —
+`GITHUB_TOKEN`, `JIRA_URL`, `JIRA_TOKEN` — each **secret** (never shown again, only replaced) or **plain** (a URL,
+readable), with a description, when it was set and by whom, which connectors use it, and the hosts a secret may go
+to. **Replace**, **Remove** (asked first), **Add a variable** (name, value, Secret / Plain, what it is for).
+- Claude: `tern_vars` op `list` (names, kinds, descriptions, what uses them; plain values; never a secret's value),
+  op `request` {fields: [{name, secret, desc, help}], why} — a **form card** on the person's device (in the chat above
+  the message box, and under Needs you on every device), each field with **Paste**, "Where do I get this?", **Save**
+  and **Not now**; the values go from the device straight to the machine, never to Claude or the chat. op `describe`.
+  Claude lists first and reuses a name that fits.
+- Used as `{{NAME}}` in a connector's program arguments and address, and in an MCP server's args, env and headers
+  (`tern_automate` connector_save): Tern fills them in on the machine only when that program starts, and only for it.
+  Never in Claude's own environment, its commands, its config files or a prompt. A connector's `secrets` list (names)
+  is given to its program as environment variables of those names. A name that is not set stops the program: "… needs
+  JIRA_TOKEN — not set on this machine".
+- **Approve:** a connector Claude made or changed so that variables would go to a program or an address nobody
+  approved shows "Approve the connector …? It would give JIRA_TOKEN to …" under Needs you; it does not run until then.
+  Connectors saved by the person in the form are approved by that. A token typed into a connector's config instead of
+  `{{NAME}}` is refused.
+- `tern_http` {method, url, headers, body} with `{{NAME}}`: Tern makes the call on the machine and returns the status
+  and the body (20 KB) with every secret masked. A secret goes only to its hosts; the first time it would go to a
+  host the person sees "Send a secret to a website? Claude's call would send GH_TOKEN to api.github.com" with
+  **Allow api.github.com** / **Don't allow**.
+- Kept in the machine's `agents/vars.json` (0600, its folder 0700), with an audit log of every set, replace, remove,
+  approval and use (names, never values). Claude's sessions there are denied reading or changing Tern's folder (Read,
+  Edit and Bash), and no variable is in their environment. Secrets are masked (also in base64, URL and hex form) in
+  everything Tern writes down or shows. The connectors' secrets of before 0.8.1 became variables of the same names.
+- Only the machine's owner sets, replaces and removes them; others let in see the names.
+
+**Sign-in cards** (`tern_signin`): for a tool that signs in through a browser, Tern runs the sign-in on the machine in
+a terminal of its own and shows a card on every device: what signs in, Claude's reason, the code (large, **Copy
+code**), the link with its domain plain to see (**Copy code and open** / **Open**: the device's own browser), a field
+"Paste the address the browser ended on, or the code it shows" with **Send**, and **Cancel**. It answers the tool's
+"Press Enter" itself, and closes everywhere when the tool says it is signed in. Known: `gh` (GitHub CLI), `glab`,
+`gcloud`, `az`, `aws` (sso), `vercel`, `wrangler`; another command shows "Sign this machine in? Claude wants to run …"
+first (**Run it** / **Don't allow**). Claude learns only signed in, failed or cancelled. A sign-in has 15 minutes.
+
 ## This Mac's engine (0.8.0): the projects on this Mac work like a server's
 
 A project on this Mac gets the same as a project on a Tern Server, from the same code: a **New task** is planned,

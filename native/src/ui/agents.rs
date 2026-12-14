@@ -19,7 +19,9 @@ use crate::ui::kit::px;
 #[derive(Clone, PartialEq, Debug, Default)]
 pub enum Page { #[default] Overview, Inbox(Option<String>), Automation(String), Team(String), New,
     /// (0.8.2) a machine's automation (machine, id), the form, a machine's connectors
-    Auto2(String, String), Form2, Conns(String) }
+    Auto2(String, String), Form2, Conns(String),
+    /// (0.8.1) a machine's variables
+    Vars(String) }
 
 #[derive(Default)]
 pub struct AgentsState {
@@ -120,7 +122,7 @@ fn state_of(t: &Theme, s: &Session) -> (String, Hsla, bool) {
 
 /// What Claude is told when the user asks for something in Agents: find the need, plan, build, test, show.
 pub fn setup_prompt(need: &str) -> String {
-    format!("I want something set up in Tern's Agents (a team of Claude sessions working together, a watcher, or an automation that runs by itself).\n\nWhat I need: {}\n\nHelp me as my setup assistant: read Tern's manual first (tern_help topic \"agents\"), look at what is set up (tern_agents), then ask me only what is really missing (which app, when it should run, what should happen, where the result goes) with the questions card. Check which app connectors you have. Tell me the plan in plain words, short. When I agree, build it with Tern's tools (tern_automation, tern_new_session, tern_session_update, tern_project_checks), test an automation with op \"test\" (a test run: it decides for real but sends and changes nothing) and look at its run with tern_automation op \"get\", then turn it on (unless I said to keep it off) and show it to me (tern_open with view \"agents:automation:<its name>\", or \"agents:session:<title>\" for a team). End with one line on how to see it working and how to change it (ask you).",
+    format!("I want something set up in Tern's Agents (a team of Claude sessions working together, a watcher, or an automation that runs by itself).\n\nWhat I need: {}\n\nHow you work (0.8.1): you do the setup yourself on the machine that does the work — install a CLI there if it is missing, add an MCP server, or use the service's API (tern_http). I may be on a tablet: never ask me to run a command, open a terminal or edit a file. For a token or a key: tern_vars op list first (reuse a name that fits), else op request (a form on my device; you never see the value) and refer to it as {{{{NAME}}}}. For a sign-in through a browser (gh, gcloud, an MCP server's login): tern_signin. Help me as my setup assistant: read Tern's manual first (tern_help topic \"agents\"), look at what is set up (tern_agents), then ask me only what is really missing (which app, when it should run, what should happen, where the result goes) with the questions card. Check which app connectors you have. Tell me the plan in plain words, short. When I agree, build it with Tern's tools (tern_automation, tern_new_session, tern_session_update, tern_project_checks), test an automation with op \"test\" (a test run: it decides for real but sends and changes nothing) and look at its run with tern_automation op \"get\", then turn it on (unless I said to keep it off) and show it to me (tern_open with view \"agents:automation:<its name>\", or \"agents:session:<title>\" for a team). End with one line on how to see it working and how to change it (ask you).",
         if need.trim().is_empty() { "(ask me)".to_string() } else { need.trim().to_string() })
 }
 
@@ -220,6 +222,7 @@ impl Workspace {
             Page::Auto2(m, id) => self.agents2_auto_view(t, &m, &id, cx),
             Page::Form2 => self.agents2_form_view(t, cx),
             Page::Conns(m) => self.agents2_conns_view(t, &m, window, cx),
+            Page::Vars(m) => self.vars_page(t, &m, window, cx),
         };
         let fh = self.agents.focus.get_or_insert_with(|| cx.focus_handle()).clone();
         if std::mem::take(&mut self.agents.want_focus) { window.focus(&fh, cx); }
@@ -302,6 +305,7 @@ impl Workspace {
                     .child(ghost(t).id(SharedString::from(format!("ag-stop-{}", r.id))).child("Stop").on_click(cx.listener(move |w, _, _, cx| w.auto_answer(&aid2, &rid2, false, cx))))).into_any_element());
         } }
         needs_el.extend(self.agents2_needs(t, cx));
+        needs_el.extend(self.vars_cards(t, None, window, cx));
         col = col.child(div().flex().flex_col().gap(px(8.)).child(self.section(t, "Needs you", Some(needs_el.len())))
             .when(needs_el.is_empty(), |d| d.child(div().text_size(px(12.5)).text_color(t.fa).child("Nothing waits for you.")))
             .children(needs_el));

@@ -117,7 +117,9 @@ impl Workspace {
             "tern_automation" => reply(self.tool_automation(a, p, cx)),
             // (0.8.2) connectors and automations on the machine of the project (Agents v2)
             "tern_automate" => {
-                let Some((mid, host_root)) = crate::core::remote::split(&p.root).map(|(a, b)| (a.to_string(), b.to_string())).filter(|(m, _)| crate::core::remote::link(m).ok().is_some_and(|l| l.has("agents2"))) else { return reply(Err("Connectors and automations of this kind run on a machine that stays on (a Tern Server, or another Mac with Tern 0.8.2): open a project there. For this Mac, use tern_automation.".into())) };
+                // (0.8.0) a project on this Mac: its machine is this Mac's engine
+                let full = self.engine_root(&p.root).unwrap_or(p.root.clone());
+                let Some((mid, host_root)) = crate::core::remote::split(&full).map(|(a, b)| (a.to_string(), b.to_string())).filter(|(m, _)| crate::core::remote::link(m).ok().is_some_and(|l| l.has("agents2"))) else { return reply(Err("Connectors and automations of this kind run on a machine that stays on (a Tern Server, or another Mac with Tern 0.8.2): open a project there. For this Mac, use tern_automation.".into())) };
                 let op = a["op"].as_str().unwrap_or("list").to_string();
                 let (f, args) = match op.as_str() {
                     "list" => ("auto2_list", serde_json::json!({})),

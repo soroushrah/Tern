@@ -226,6 +226,9 @@ fn input(mut w: Box<dyn Write + Send>) -> std::sync::mpsc::Sender<Vec<u8>> {
 }
 struct HostSess { /** its folder (Claude's, a terminal's) */ cwd: String, /** a guest's Claude is in a turn (a message sent, no result yet) */ busy: bool, pid: u32, stdin: Option<std::sync::mpsc::Sender<Vec<u8>>>, pty: Option<Box<dyn portable_pty::MasterPty + Send>>, log: VecDeque<(u64, SessEv)>, next: u64, /** every device showing it (a session belongs to the machine, not to the device that started it) */ sinks: Vec<(u64, mpsc::UnboundedSender<Msg>)>, done: bool, /** Claude's whole messages so far ([`super::proto::turn_line`]) */ rev: u64, /** the seq of the last whole message: a device that joins gets what came after it */ mark: u64, /** questions Claude waits on (request id, seq) */ waiting: Vec<(String, u64)>, /** the device that wrote into it last: Tern's tool questions go to it */ last_writer: Option<u64>, /** this start of its program (random: process ids repeat after a restart of the machine) */ epoch: u32, /** a Claude session: its conversation, read from its output (the same reader as the window's) */ convo: Option<Box<crate::core::session::Convo>>, /** files its current turn changed */ touched: Vec<String>, /** bytes kept in `log` */ bytes: usize, /** keep only a small tail (language servers) */ small_log: bool, ended: Option<std::time::SystemTime> }
 
+/// A device's name as the machine knows it (who set a variable, who asked), else the start of its ID.
+#[cfg(test)] pub fn trust_owner_for_test(inner: &Inner, id: &str) { let mut c = inner.cfg.lock().unwrap(); c.trust(id, "Mac", 1); for t in c.trusted.iter_mut().filter(|t| t.id == id) { t.role = "owner".into(); } }
+pub fn guest_name(inner: &Inner, guest: &str) -> String { inner.cfg.lock().unwrap().trusted.iter().find(|t| t.id == guest).map(|t| t.name.clone()).filter(|n| !n.is_empty()).unwrap_or_else(|| guest.chars().take(10).collect()) }
 pub struct Inner {
     dir: PathBuf,
     cfg: Mutex<HostCfg>,
@@ -582,7 +585,51 @@ async fn handle(inner: &Arc<Inner>, guest: &str, no: u64, tx: &mpsc::UnboundedSe
             json!(super::serverauto2::take_by_hand(inner, &a, &c))
         }
         Op::Call { f, args } if f == "auto2_pause" => { if !is_owner(inner, guest) { return Err("Only the machine's owner stops every automation".into()) } super::serverauto2::pause(inner, args["on"] == true); json!(true) }
-        Op::Call { f, args } if f == "conn_save" => { let c: super::serverauto2::Connector = serde_json::from_value(args["connector"].clone()).map_err(|e| format!("Not a connector: {e}"))?; json!(super::serverauto2::conn_save(inner, c, guest)?) }
+        Op::Call { f, args } if f == "conn_save" => { let c: super::serverauto2::Connector = serde_json::from_value(args["connector"].clone()).map_err(|e| format!("Not a connector: {e}"))?; json!(super::serverauto2::conn_save_as(inner, c, guest, args["person"] == true)?) }
+        Op::Call { f, args } if f == "conn_approve" => { super::serverauto2::conn_approve(inner, args["id"].as_str().unwrap_or(""), guest)?; json!(true) }
+        // (0.8.1) Variables: names, kinds and descriptions for everyone let in; values of secrets never; changes by the
+        // machine's owner (a person on a device: never Claude, whose tools only ask through a form)
+        Op::Call { f, args } if f == "vars_list" => {
+            let conns: Vec<(String, Vec<String>)> = super::serverauto2::connectors(inner).into_iter().map(|c| (c.name.clone(), c.grants())).collect();
+            json!({ "vars": super::vars::list(&super::serverauto2::agents_dir(inner), args["root"].as_str().unwrap_or(""), &conns), "owner": is_owner(inner, guest), "requests": super::vars_asks::list(inner) })
+        }
+        Op::Call { f, args } if f == "vars_set" => {
+            if !is_owner(inner, guest) { return Err("Only the machine's owner sets its variables".into()) }
+            let who = guest_name(inner, guest);
+            let v = super::vars::set(&super::serverauto2::agents_dir(inner), args["name"].as_str().unwrap_or(""), args["value"].as_str().unwrap_or(""), args["secret"].as_bool(), args["desc"].as_str(), args["help"].as_str(), args["scope"].as_str().unwrap_or(""), &who)?;
+            super::vars_asks::answered(inner, &v.name);
+            json!(v)
+        }
+        Op::Call { f, args } if f == "vars_describe" => {
+            if !is_owner(inner, guest) { return Err("Only the machine's owner changes its variables".into()) }
+            let hosts = args["hosts"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect());
+            super::vars::describe(&super::serverauto2::agents_dir(inner), args["name"].as_str().unwrap_or(""), args["scope"].as_str().unwrap_or(""), args["desc"].as_str(), args["help"].as_str(), hosts, &guest_name(inner, guest))?; json!(true)
+        }
+        Op::Call { f, args } if f == "vars_remove" => {
+            if !is_owner(inner, guest) { return Err("Only the machine's owner removes its variables".into()) }
+            super::vars::remove(&super::serverauto2::agents_dir(inner), args["name"].as_str().unwrap_or(""), args["scope"].as_str().unwrap_or(""), &guest_name(inner, guest))?; json!(true)
+        }
+        Op::Call { f, args } if f == "vars_audit" => { json!(super::vars::audit_of(&super::serverauto2::agents_dir(inner), args["name"].as_str().unwrap_or(""), 50)) }
+        // a form Claude asks for (shown on every device let in; answered with vars_set, or dropped)
+        Op::Call { f, args } if f == "vars_ask" => { json!(super::vars_asks::ask(inner, &args, &guest_name(inner, guest))?) }
+        Op::Call { f, args } if f == "vars_ask_drop" => { super::vars_asks::drop(inner, args["id"].as_str().unwrap_or("")); json!(true) }
+        Op::Call { f, args } if f == "vars_ask_state" => { json!(super::vars_asks::state(inner, args["id"].as_str().unwrap_or(""))) }
+        // a sign-in through a browser, run here, its link and code shown on every device (owner only: it signs this
+        // machine in)
+        Op::Call { f, args } if f == "signin_start" => {
+            if !is_owner(inner, guest) { return Err("Only the machine's owner signs it in to other services".into()) }
+            let (cmd, tool) = match args["recipe"].as_str().and_then(super::signin::recipe) { Some((c, t)) => (c, t.to_string()), None => (args["cmd"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default(), args["tool"].as_str().unwrap_or("").to_string()) };
+            let id = super::signin::start(inner, cmd, &tool, args["why"].as_str().unwrap_or(""), &guest_name(inner, guest))?;
+            json!({ "id": id })
+        }
+        Op::Call { f, args } if f == "signin_paste" => { super::signin::paste(inner, args["id"].as_str().unwrap_or(""), args["text"].as_str().unwrap_or(""))?; json!(true) }
+        Op::Call { f, args } if f == "signin_cancel" => { super::signin::cancel(inner, args["id"].as_str().unwrap_or("")); json!(true) }
+        // a web call for Claude with {{NAME}} filled in here: a secret goes only to its hosts; the answer is masked
+        Op::Call { f, args } if f == "vars_http" => {
+            if !is_owner(inner, guest) { return Err("Only the machine's owner's sessions use its variables".into()) }
+            let (i2, a2) = (inner.clone(), args.clone());
+            json!(blocking(move || super::vars::http(&super::serverauto2::agents_dir(&i2), &a2)).await?)
+        }
         Op::Call { f, args } if f == "conn_secret_set" => { super::serverauto2::secret_set(inner, args["id"].as_str().unwrap_or(""), args["name"].as_str().unwrap_or(""), args["value"].as_str().unwrap_or(""), guest)?; json!(true) }
         Op::Call { f, args } if f == "conn_try" => { let (i2, g2) = (inner.clone(), guest.to_string()); let id = args["id"].as_str().unwrap_or("").to_string(); json!(blocking(move || super::serverauto2::try_conn(&i2, &id, &g2)).await?) }
         Op::Call { f, args } if f == "outbox_act" => json!(super::serverauto2::out_act(inner, args["id"].as_str().unwrap_or(""), args["op"].as_str().unwrap_or(""), guest)?),
@@ -1302,13 +1349,37 @@ fn files_here(root: &str, a: &serde_json::Value) -> Result<String, String> {
 }
 
 #[allow(clippy::too_many_arguments)]
+/// (0.8.1) Tern's own folder on this machine (its ID key, the variables, the connectors' secrets) is not Claude's to
+/// read or change: deny rules for Read, Edit and Bash on it, added to the session's settings (merged with what a run
+/// sets: its sandbox).
+pub fn guard_args(inner: &Inner, mut args: Vec<String>) -> Vec<String> {
+    let dir = inner.dir.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| inner.dir.clone());
+    let abs = dir.to_string_lossy().trim_end_matches('/').to_string();
+    if abs.len() < 4 { return args }
+    let mut deny = vec![format!("Read(/{abs}/**)"), format!("Edit(/{abs}/**)"), format!("Bash(*{abs}*)")];
+    if let Some(rel) = std::env::var("HOME").ok().and_then(|h| abs.strip_prefix(&format!("{}/", h.trim_end_matches('/'))).map(String::from)) { deny.push(format!("Bash(*~/{rel}*)")); deny.push(format!("Bash(*$HOME/{rel}*)")); }
+    match args.iter().position(|a| a == "--settings") {
+        Some(i) if i + 1 < args.len() => {
+            // a settings file (not JSON) stays as it is: Claude Code reads one --settings
+            if let Ok(mut v) = serde_json::from_str::<serde_json::Value>(&args[i + 1]) {
+                let have: Vec<serde_json::Value> = v["permissions"]["deny"].as_array().cloned().unwrap_or_default();
+                v["permissions"]["deny"] = serde_json::Value::Array(have.into_iter().chain(deny.into_iter().map(serde_json::Value::String)).collect());
+                args[i + 1] = v.to_string();
+            }
+        }
+        _ => { args.push("--settings".into()); args.push(serde_json::json!({ "permissions": { "deny": deny } }).to_string()); }
+    }
+    args
+}
 fn spawn_claude(inner: &Arc<Inner>, key: &str, sid: &str, args: &[String], cwd: &str, model: &str, no: u64, tx: &mpsc::UnboundedSender<Msg>, base_rev: u64, cred: &Cred) -> Result<(), String> {
     use std::process::{Command, Stdio};
     let path = format!("{}:/opt/homebrew/bin:/usr/local/bin", std::env::var("PATH").unwrap_or_default());
-    let args = with_own_exe(args);
+    let args = guard_args(inner, with_own_exe(args));
     forget_ended(inner);
     let claude = if std::path::Path::new(&inner.claude).exists() { inner.claude.clone() } else { crate::backend::claude_bin() };
     let mut cmd = Command::new(&claude); cred_env(&mut cmd, cred);
+    // (0.8.1) no variable's value in Claude's own environment (a codespace or a login shell may have put one there)
+    for v in super::vars::all(&super::serverauto2::agents_dir(inner)) { cmd.env_remove(&v.name); }
     let mut child = cmd.args(&args).current_dir(cwd).env("PATH", path).env("TERN_SESSION_MODEL", model).envs(crate::core::engine::STREAM_ENV)
         .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| if !std::path::Path::new(cwd).is_dir() { format!("The folder {cwd} is not there on {} (moved or deleted?)", inner.name) } else { format!("Could not start claude on {}: {e}", inner.name) })?;
     let pid = child.id();

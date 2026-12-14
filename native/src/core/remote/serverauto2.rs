@@ -39,6 +39,35 @@ pub struct Connector {
     #[serde(default)] pub by: String,
     /// (0.8.x) others on this machine may use it too (the owner says so); else it is its maker's alone
     #[serde(default)] pub shared: bool,
+    /// (0.8.1) what a person approved: which program or address gets which variables (see `sig`); a change Claude
+    /// makes waits for an Approve
+    #[serde(default, skip_serializing_if = "String::is_empty")] pub approved: String,
+}
+impl Connector {
+    /// The variables it is given: its secrets' names and every `{{NAME}}` in its program, arguments, address and MCP
+    /// config (it gets exactly those, no others).
+    pub fn grants(&self) -> Vec<String> {
+        let mut g: Vec<String> = self.secrets.clone();
+        for s in std::iter::once(&self.program).chain(self.args.iter()).chain(std::iter::once(&self.url)) { for r in super::vars::refs(s) { if !g.contains(&r) { g.push(r); } } }
+        for r in super::vars::refs_json(&self.mcp) { if !g.contains(&r) { g.push(r); } }
+        g
+    }
+    /// Where its variables go: the program or address, and the names. A person approves this; when Claude changes it,
+    /// the connector waits for them again (injected text cannot point a token somewhere else unseen).
+    pub fn sig(&self) -> String {
+        let mut g = self.grants(); g.sort();
+        let to = json!([self.kind, self.program, self.args, self.url, self.mcp["command"], self.mcp["args"], self.mcp["url"], self.mcp["env"], self.mcp["headers"], g]).to_string();
+        use std::hash::{Hash, Hasher}; let mut h = std::collections::hash_map::DefaultHasher::new(); to.hash(&mut h); format!("{:016x}", h.finish())
+    }
+    /// It gets variables and nobody approved where they go now.
+    pub fn waits(&self) -> bool { !self.grants().is_empty() && self.approved != self.sig() }
+}
+/// A value that looks like a raw token, typed into a config instead of a `{{NAME}}`.
+pub fn raw_secret(v: &str) -> bool {
+    let v = v.trim();
+    if v.contains("{{") { return false }
+    ["ghp_", "gho_", "ghs_", "github_pat_", "glpat-", "xoxb-", "xoxp-", "xapp-", "sk-", "sk_live_", "AKIA", "AIza", "Bearer "].iter().any(|p| v.starts_with(p))
+        || (v.len() >= 24 && !v.contains(' ') && !v.contains('/') && v.chars().filter(|c| c.is_ascii_digit()).count() >= 4 && v.chars().filter(|c| c.is_ascii_alphabetic()).count() >= 8)
 }
 /// The author of a card started by hand, by its maker (or the machine's owner): trusted.
 pub const BY_HAND: &str = "(by hand)";
@@ -164,18 +193,22 @@ pub fn mask(inner: &Inner, text: &str) -> String {
     let m: Value = read(&base(inner).join("secrets.json")).unwrap_or(json!({}));
     let mut out = text.to_string();
     for v in m.as_object().into_iter().flat_map(|o| o.values()).flat_map(|c| c.as_object().into_iter().flat_map(|o| o.values())).filter_map(|v| v.as_str()) { if v.len() >= 6 { out = out.replace(v, "•••"); } }
-    out
+    // (0.8.1) the variables' secrets too, in the forms they travel in
+    super::vars::mask(&base(inner), &out)
 }
 fn ok_id(s: &str) -> bool { !s.is_empty() && s.len() <= 64 && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') }
 static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 pub fn connectors(inner: &Inner) -> Vec<Connector> { read(&base(inner).join("connectors.json")).unwrap_or_default() }
-pub fn conn_save(inner: &Inner, mut c: Connector, by: &str) -> Result<Connector, String> {
+pub fn conn_save(inner: &Inner, c: Connector, by: &str) -> Result<Connector, String> { conn_save_as(inner, c, by, false) }
+/// The same, said by a person on a device (`person`): what it gets and where is approved by that.
+pub fn conn_save_as(inner: &Inner, mut c: Connector, by: &str, person: bool) -> Result<Connector, String> {
+    for a in c.args.iter().chain(std::iter::once(&c.url)) { if raw_secret(a) { return Err("A token is typed into the connector: keep it in Variables and write {{NAME}} there".into()) } }
     if c.name.trim().is_empty() { return Err("Give the connector a name".into()) }
     match c.kind.as_str() {
         "command" => { if c.program.trim().is_empty() { return Err("Say which program it runs (a script or a CLI on this machine)".into()) } }
         "web" => { if !url_ok(&c.url) { return Err("A web address must be https:// (or this machine's own http://127.0.0.1)".into()) } }
-        "mcp" => { if !(c.mcp["command"].is_string() || c.mcp["url"].is_string()) { return Err("An MCP server needs its command (and args) or its url, as in .mcp.json".into()) } if c.mcp.to_string().contains("\"env\"") || c.mcp.to_string().contains("\"headers\"") { return Err("Put no secret in the MCP config: list the secrets' names, Tern gives them to the server when it starts".into()) } }
+        "mcp" => { if !(c.mcp["command"].is_string() || c.mcp["url"].is_string()) { return Err("An MCP server needs its command (and args) or its url, as in .mcp.json".into()) } for (k, v) in ["env", "headers"].iter().flat_map(|f| c.mcp[*f].as_object().into_iter().flatten()) { if v.as_str().is_some_and(raw_secret) { return Err(format!("{k} looks like a token typed in: keep it in Variables and write {{{{NAME}}}} here (Tern fills it in when the server starts)")) } } }
         k => return Err(format!("A connector is a command, a web address or an MCP server, not \"{k}\"")),
     }
     for s in &c.secrets { if !s.chars().all(|x| x.is_ascii_uppercase() || x.is_ascii_digit() || x == '_') || s.is_empty() { return Err(format!("\"{s}\" is not a secret's name (CAPITALS_AND_DIGITS)")) } }
@@ -186,9 +219,50 @@ pub fn conn_save(inner: &Inner, mut c: Connector, by: &str) -> Result<Connector,
     if c.id.is_empty() { c.id = format!("c{}", crate::core::store::uid()); }
     if !ok_id(&c.id) { return Err("Not a connector id".into()) }
     if let Some(old) = all.iter().find(|x| x.id == c.id) { if old.by != by && !host::is_owner(inner, by) { return Err("Only who made it (or the machine's owner) changes it".into()) } c.by = old.by.clone(); if !host::is_owner(inner, by) { c.shared = old.shared; } } else { c.by = by.into(); if !host::is_owner(inner, by) { c.shared = false; } }
+    // approved by a person saying so, or unchanged from what they approved; else it waits for them
+    let before = all.iter().find(|x| x.id == c.id).map(|x| x.approved.clone()).unwrap_or_default();
+    c.approved = if person && host::is_owner(inner, by) || person && all.iter().find(|x| x.id == c.id).is_none_or(|x| x.by == by) { c.sig() } else { before };
     all.retain(|x| x.id != c.id); all.push(c.clone());
     write(&base(inner).join("connectors.json"), &all);
     Ok(c)
+}
+/// A person approves where a connector's variables go (its maker, or the machine's owner).
+pub fn conn_approve(inner: &Inner, id: &str, by: &str) -> Result<(), String> {
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut all = connectors(inner);
+    let c = all.iter_mut().find(|x| x.id == id).ok_or("No such connector")?;
+    if c.by != by && !host::is_owner(inner, by) { return Err("Only who made it (or the machine's owner) approves it".into()) }
+    c.approved = c.sig();
+    for n in c.grants() { super::vars::audit(&base(inner), "approved", &n, by, &format!("for {}", c.name)); }
+    write(&base(inner).join("connectors.json"), &all);
+    Ok(())
+}
+/// Connectors of before 0.8.1 were made and checked as they are: approved as they are, once.
+pub fn approve_old(inner: &Inner) {
+    let mark = base(inner).join("conn-approved-081");
+    if mark.exists() { return }
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut all = connectors(inner);
+    for c in all.iter_mut().filter(|c| c.approved.is_empty()) { c.approved = c.sig(); }
+    if !all.is_empty() { write(&base(inner).join("connectors.json"), &all); }
+    let _ = std::fs::create_dir_all(base(inner)); let _ = std::fs::write(mark, "");
+}
+/// What a connector's program is given when it starts: its variables (the destination's, then its own secrets of
+/// before 0.8.1) and its arguments and address with their references filled in; or why it cannot start.
+pub fn resolved(inner: &Inner, c: &Connector) -> Result<(Vec<(String, String)>, Vec<String>, String), String> { resolved_in(&base(inner), c) }
+pub fn resolved_in(agents: &std::path::Path, c: &Connector) -> Result<(Vec<(String, String)>, Vec<String>, String), String> {
+    if c.waits() { return Err(format!("{} waits for your Approve (Agents → Connectors): it would get {}", c.name, c.grants().join(", "))) }
+    let vars = super::vars::all(agents);
+    let old: Value = read(&agents.join("secrets.json")).unwrap_or(json!({}));
+    let mut env: Vec<(String, String)> = vec![]; let mut missing = vec![];
+    for n in &c.secrets {
+        match super::vars::find(&vars, "", n).filter(|v| !v.value.is_empty()).map(|v| v.value).or_else(|| old[&c.id][n].as_str().map(String::from)) { Some(v) => env.push((n.clone(), v)), None => missing.push(n.clone()) }
+    }
+    let args: Vec<String> = c.args.iter().map(|a| super::vars::expand(&vars, "", a).map_err(|m| { missing.extend(m); })).filter_map(Result::ok).collect();
+    let url = super::vars::expand(&vars, "", &c.url).unwrap_or_else(|m| { missing.extend(m); String::new() });
+    if !missing.is_empty() { return Err(super::vars::missing_words(&c.name, &missing)) }
+    super::vars::used(agents, &c.grants(), &format!("connector {}", c.name));
+    Ok((env, args, url))
 }
 /// A connector's secret, set by a device (never read back by one).
 pub fn secret_set(inner: &Inner, conn: &str, name: &str, value: &str, by: &str) -> Result<(), String> {
@@ -202,18 +276,14 @@ pub fn secret_set(inner: &Inner, conn: &str, name: &str, value: &str, by: &str) 
     write(&p, &m);
     Ok(())
 }
-fn secrets_of(inner: &Inner, conn: &str) -> Vec<(String, String)> {
-    let m: Value = read(&base(inner).join("secrets.json")).unwrap_or(json!({}));
-    m[conn].as_object().map(|o| o.iter().filter_map(|(k, v)| v.as_str().map(|v| (k.clone(), v.to_string()))).collect()).unwrap_or_default()
-}
 /// Call a connector: its answer as JSON lines (a minute at most, 2 MB at most).
 pub fn call(inner: &Inner, c: &Connector, verb: &str, input: &Value) -> Result<Vec<Value>, String> {
-    let sec = secrets_of(inner, &c.id);
+    let (sec, args, url) = resolved(inner, c)?;
     match c.kind.as_str() {
         "command" => {
             use std::io::{Read, Write};
             let mut cmd = std::process::Command::new(&c.program);
-            cmd.args(&c.args).arg(verb).env_clear().env("PATH", std::env::var("PATH").unwrap_or("/usr/bin:/bin".into())).env("HOME", std::env::var("HOME").unwrap_or("/".into()));
+            cmd.args(&args).arg(verb).env_clear().env("PATH", std::env::var("PATH").unwrap_or("/usr/bin:/bin".into())).env("HOME", std::env::var("HOME").unwrap_or("/".into()));
             for (k, v) in &sec { cmd.env(k, v); }
             let mut ch = cmd.stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().map_err(|e| format!("{} could not start: {e}", c.name))?;
             if let Some(mut i) = ch.stdin.take() { let _ = i.write_all(input.to_string().as_bytes()); }
@@ -231,7 +301,7 @@ pub fn call(inner: &Inner, c: &Connector, verb: &str, input: &Value) -> Result<V
             let mut body = input.clone(); body["verb"] = json!(verb);
             let mut headers = vec!["Content-Type: application/json".to_string()];
             for (k, v) in &sec { if k == "TOKEN" { headers.push(format!("Authorization: Bearer {v}")); } else if k == "SECRET" { headers.push(format!("X-Tern-Secret: {v}")); } }
-            let args = vec!["-sS".to_string(), "--max-time".into(), "30".into(), "-X".into(), "POST".into(), "-K".into(), "-".into(), "-w".into(), "\n%{http_code}".into(), c.url.clone()];
+            let args = vec!["-sS".to_string(), "--max-time".into(), "30".into(), "-X".into(), "POST".into(), "-K".into(), "-".into(), "-w".into(), "\n%{http_code}".into(), url.clone()];
             use std::io::Write;
             let mut ch = std::process::Command::new("curl").args(&args).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().map_err(|e| e.to_string())?;
             if let Some(mut i) = ch.stdin.take() { let _ = i.write_all(crate::core::github::curl_config(&headers, Some(&body.to_string())).as_bytes()); }
@@ -390,18 +460,21 @@ pub fn connector_main(dir: &std::path::Path, args: &[String]) -> i32 {
     let (verb, id) = (args.first().map(String::as_str).unwrap_or(""), args.get(1).map(String::as_str).unwrap_or(""));
     let conns: Vec<Connector> = read(&dir.join("agents").join("connectors.json")).unwrap_or_default();
     let Some(c) = conns.into_iter().find(|c| c.id == id) else { eprintln!("no such connector"); return 2 };
-    let m: Value = read(&dir.join("agents").join("secrets.json")).unwrap_or(json!({}));
-    let sec: Vec<(String, String)> = m[id].as_object().map(|o| o.iter().filter_map(|(k, v)| v.as_str().map(|v| (k.clone(), v.to_string()))).collect()).unwrap_or_default();
+    let agents = dir.join("agents");
+    let (sec, _, _) = match resolved_in(&agents, &c) { Ok(x) => x, Err(e) => { eprintln!("{e}"); return 3 } };
+    // its config with the references filled in, now and only for this server (never written to a file)
+    let mcp = match super::vars::expand_json(&super::vars::all(&agents), "", &c.mcp) { Ok(m) => m, Err(m) => { eprintln!("{}", super::vars::missing_words(&c.name, &m)); return 3 } };
     match verb {
-        "headers" => { let mut h = serde_json::Map::new(); for (k, v) in &sec { if k == "TOKEN" { h.insert("Authorization".into(), json!(format!("Bearer {v}"))); } else { h.insert(k.replace('_', "-"), json!(v)); } } println!("{}", Value::Object(h)); 0 }
+        "headers" => { let mut h = serde_json::Map::new(); for (k, v) in &sec { if k == "TOKEN" { h.insert("Authorization".into(), json!(format!("Bearer {v}"))); } else { h.insert(k.replace('_', "-"), json!(v)); } } for (k, v) in mcp["headers"].as_object().into_iter().flatten() { h.insert(k.clone(), v.clone()); } println!("{}", Value::Object(h)); 0 }
         "run" => {
             use std::os::unix::process::CommandExt;
-            let Some(cmd) = c.mcp["command"].as_str() else { eprintln!("not a command"); return 2 };
-            let args: Vec<String> = c.mcp["args"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default();
+            let Some(cmd) = mcp["command"].as_str() else { eprintln!("not a command"); return 2 };
+            let args: Vec<String> = mcp["args"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default();
             // (0.8.x) the MCP server gets its own secrets and a plain environment, not Claude's (no person's API key)
             let mut p = std::process::Command::new(cmd); p.args(args).env_clear();
             for k in ["PATH", "HOME", "USER", "LANG", "TMPDIR", "SHELL", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy", "SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS", "REQUESTS_CA_BUNDLE"] { if let Ok(v) = std::env::var(k) { p.env(k, v); } }
             for (k, v) in &sec { p.env(k, v); }
+            for (k, v) in mcp["env"].as_object().into_iter().flatten() { if let Some(v) = v.as_str() { p.env(k, v); } }
             let e = p.exec(); eprintln!("{}: {e}", c.name); 1
         }
         _ => { eprintln!("usage: --tern-connector run|headers <id>"); 2 }
@@ -605,8 +678,12 @@ pub fn hook(inner: &Arc<Inner>, token: &str, head: &str, body: &[u8], seen_ids: 
 pub fn start_beat(inner: Arc<Inner>) {
     static ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if ON.swap(true, std::sync::atomic::Ordering::SeqCst) { return }
+    // (0.8.1) the connectors' secrets of before become variables; the connectors of before stay approved as they are
+    super::vars::migrate(&base(&inner)); approve_old(&inner);
     std::thread::spawn(move || loop { tick(&inner); std::thread::sleep(std::time::Duration::from_secs(15)); });
 }
+/// The destination's `agents/` folder (variables live there).
+pub fn agents_dir(inner: &Inner) -> std::path::PathBuf { base(inner) }
 
 #[cfg(test)]
 mod tests {

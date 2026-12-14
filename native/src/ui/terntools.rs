@@ -125,6 +125,7 @@ impl Workspace {
         let root = p.root.clone();
         match tool.as_str() {
             t if crate::ui::agenttools::TOOLS.contains(&t) => self.agent_tool(n, t, &a, &p, window, cx),
+            "tern_vars" | "tern_signin" | "tern_http" => self.vars_tool(n, &tool, &a, &p, cx),
             "tern_remote" => self.tool_remote(n, &a, cx),
             "tern_help" => reply(Ok(crate::core::manual::help(a["topic"].as_str().unwrap_or(""), a["search"].as_str().unwrap_or(""), &self.keymap))),
             "tern_view" => reply(Ok(self.tool_view(&p, cx))),

@@ -976,6 +976,8 @@ impl Workspace {
                 .child(icon("term", 14., t.amber)).child(div().flex_1().min_w_0().child(format!("Claude is waiting for an answer in the CLI. {wt}")))
                 .child(primary(t).id("cliw").child("Answer in CLI").on_click(cx.listener(move |w, _, _, cx| w.show_cli_term(&s1, true, cx)))).into_any_element())); } }
         if !multi || focused { if let Some(card) = self.health_card(t, cx) { d = d.child(wrap(card)); } }
+        // (0.8.1) a value, a sign-in or an approval Claude waits for, on this project's machine
+        if !multi || focused { let mid = crate::core::remote::split(&p.root).map(|x| x.0.to_string()).or_else(|| self.engine_online()); if let Some(m) = mid { for c in self.vars_cards(t, Some(&m), window, cx) { d = d.child(wrap(c)); } } else { for c in self.vars_cards(t, Some(""), window, cx) { d = d.child(wrap(c)); } } }
         d.child(wrap(self.composer(t, p, s, multi, ghost, input, input_focused, imgs, improving, undo, expand, cx))).into_any_element()
     }
 
