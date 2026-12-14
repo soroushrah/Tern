@@ -169,8 +169,11 @@ pub struct Hub { pub servers: Mutex<HashMap<String, Arc<Server>>>, pub status: M
     pub off_groups: Mutex<std::collections::HashSet<String>>,
     /// set a missing server up by itself, the first time a file of its language opens (the app: on; tests: off)
     pub auto_install: std::sync::atomic::AtomicBool,
-    /// installs started this session, per project and group (one that failed is not tried again by itself)
-    installs: Mutex<std::collections::HashSet<String>>,
+    /// installs started by themselves this session, per project and group: None while running or once done, the time
+    /// it failed otherwise (tried again by itself after INSTALL_RETRY, at the next file of that language)
+    installs: Mutex<HashMap<String, Option<std::time::Instant>>>,
+    /// the problems of each server (errors, warnings), kept as diagnostics come: the status bar reads these
+    counts: Mutex<HashMap<String, (usize, usize)>>,
     /// each project's JDK (Settings → Editor; jdtls runs with it)
     pub java_home: Mutex<HashMap<String, String>>,
     /// the diagnostics of every file, per server (the Problems list; an editor shows all of a file's)
@@ -197,6 +200,21 @@ pub fn installable(group: &str) -> bool { super::lsp_recipes::recipe(group).is_s
 const MISSING_RETRY: std::time::Duration = std::time::Duration::from_secs(30);
 /// How long a server that failed to start (or kept crashing) is left alone.
 const ERROR_RETRY: std::time::Duration = std::time::Duration::from_secs(120);
+/// How long after a failed set-up the next file of its language tries it again (Install / Try again: at once).
+pub const INSTALL_RETRY: std::time::Duration = std::time::Duration::from_secs(60);
+/// Whether a missing server may be set up by itself now: the first time this session, or again a while after its
+/// set-up failed (a network that was down, a runtime installed since); never twice at once. Marks it as started.
+fn may_auto_install(installs: &mut HashMap<String, Option<std::time::Instant>>, key: &str, retry: std::time::Duration) -> bool {
+    match installs.get(key) {
+        None => { installs.insert(key.to_string(), None); true }
+        Some(Some(t)) if t.elapsed() >= retry => { installs.insert(key.to_string(), None); true }
+        _ => false,
+    }
+}
+/// A server's (errors, warnings) in a list of diagnostics (no severity counts as an error, as the Problems list sorts).
+fn sev_counts(v: &[lsp_types::Diagnostic]) -> (usize, usize) {
+    v.iter().fold((0, 0), |(e, w), d| match d.severity { Some(lsp_types::DiagnosticSeverity::WARNING) => (e, w + 1), Some(lsp_types::DiagnosticSeverity::INFORMATION) | Some(lsp_types::DiagnosticSeverity::HINT) => (e, w), _ => (e + 1, w) })
+}
 
 impl Hub {
     /// The server for a file (started on first use), or None when the language has none or it is not installed.
@@ -242,7 +260,8 @@ impl Hub {
         }
         // missing or failed: looked for again after a while (installed meanwhile with brew or npm, the other Mac back)
         if let Some((_, st)) = self.status.lock().unwrap().get(&key) {
-            let wait = match st { Status::Missing(_) => MISSING_RETRY, Status::Error(_) => ERROR_RETRY, Status::Off => std::time::Duration::from_secs(600), _ => std::time::Duration::ZERO };
+            let failed_setup = self.installs.lock().unwrap().get(&key).is_some_and(|t| t.is_some());
+            let wait = match st { Status::Missing(_) => MISSING_RETRY, Status::Error(_) if failed_setup => INSTALL_RETRY, Status::Error(_) => ERROR_RETRY, Status::Off => std::time::Duration::from_secs(600), _ => std::time::Duration::ZERO };
             if !wait.is_zero() && self.since.lock().unwrap().get(&key).is_none_or(|t| t.elapsed() < wait) { return None }
         }
         if matches!(self.status.lock().unwrap().get(&key).map(|x| x.1.clone()), Some(Status::Starting | Status::Installing(_))) { return None }
@@ -267,14 +286,18 @@ impl Hub {
             let mut found = look();
             // missing: set up where the project is, once per session by itself (Install in the status bar or Settings again)
             if let Err(e) = &found {
-                let first = me.installs.lock().unwrap().insert(key.clone());
                 // (0.8.5: a big download is asked first, the window's card "Set up … support?")
-                if e.starts_with("not-installed") && installable(info.group) && (force || (me.auto_install.load(Ordering::Relaxed) && first && super::lsp_recipes::big_download(info.group).is_none())) {
+                let auto = me.auto_install.load(Ordering::Relaxed) && super::lsp_recipes::big_download(info.group).is_none();
+                if e.starts_with("not-installed") && installable(info.group) && (force || (auto && may_auto_install(&mut me.installs.lock().unwrap(), &key, INSTALL_RETRY))) {
+                    if force { me.installs.lock().unwrap().insert(key.clone(), None); }
                     match me.install_and_look(&root, info.group, &st, &still) {
                         Ok(()) => found = look(),
                         // an older Tern on the other machine cannot set servers up: missing, as before
                         Err(x) if x.contains("does not know") => {}
-                        Err(x) => found = Err(x),
+                        // stopped (the project closed): set up again by itself next time
+                        Err(x) if x == "Stopped" => { me.installs.lock().unwrap().remove(&key); found = Err(x) }
+                        // failed: Install / Try again at once, or the next file of the language after INSTALL_RETRY
+                        Err(x) => { me.installs.lock().unwrap().insert(key.clone(), Some(std::time::Instant::now())); found = Err(x) }
                     }
                 }
             }
@@ -319,7 +342,7 @@ impl Hub {
         loop {
             match s.state.as_str() { "done" => return Ok(()), "failed" => return Err(s.error.unwrap_or_else(|| "The set-up failed".into())), "none" => return Err("The set-up did not start".into()), _ => {} }
             if !still() { if !remote { super::lsp_recipes::install_cancel(group); } else { let _ = super::remote::call(root, "lsp_install_cancel", json!({"group": group})); } return Err("Stopped".into()) }
-            if t0.elapsed() > std::time::Duration::from_secs(900) { return Err("The set-up took more than 15 minutes".into()) }
+            if t0.elapsed() > std::time::Duration::from_secs(900) { if !remote { super::lsp_recipes::install_cancel(group); } else { let _ = super::remote::call(root, "lsp_install_cancel", json!({"group": group})); } return Err("The set-up took more than 15 minutes".into()) }
             st(Status::Installing(s.step.clone()));
             std::thread::sleep(std::time::Duration::from_millis(400));
             s = state(false)?;
@@ -376,7 +399,7 @@ impl Hub {
                 }
                 if method == "textDocument/publishDiagnostics" { if let Ok(p) = serde_json::from_value::<lsp_types::PublishDiagnosticsParams>(m["params"].clone()) {
                     // kept per server (the Problems list; a file with two servers shows both's)
-                    { let mut d = me.diags.lock().unwrap(); let path = path_of(p.uri.as_str()); if p.diagnostics.is_empty() { if let Some(f) = d.get_mut(&path) { f.remove(&key2); if f.is_empty() { d.remove(&path); } } } else { d.entry(path).or_default().insert(key2.clone(), p.diagnostics.clone()); } }
+                    me.set_diags(&path_of(p.uri.as_str()), &key2, p.diagnostics.clone());
                     let _ = tx2.unbounded_send(Event::Diagnostics(p.uri.to_string(), p.diagnostics)); } continue }
                 if m.get("id").is_some() { // a request from the server: answer what a simple client answers
                     let Some(s) = s2.upgrade() else { return };
@@ -455,7 +478,22 @@ impl Hub {
     /// A file's tab closed: every server that has it open is told (didClose); it reads the file from disk again.
     pub fn closed(&self, path: &str) { let all: Vec<Arc<Server>> = self.servers.lock().unwrap().values().cloned().collect(); for s in all { s.close(path); } }
     /// A server's problems leave the list with it.
-    fn forget_diags(&self, key: &str) { let mut d = self.diags.lock().unwrap(); d.retain(|_, f| { f.remove(key); !f.is_empty() }); }
+    fn forget_diags(&self, key: &str) { let mut d = self.diags.lock().unwrap(); d.retain(|_, f| { f.remove(key); !f.is_empty() }); self.counts.lock().unwrap().remove(key); }
+    /// A file's diagnostics from one server (`key`: "<root>::<group>"), and that server's counts kept with them (only
+    /// files in its project count, as in the Problems list).
+    pub fn set_diags(&self, path: &str, key: &str, diags: Vec<lsp_types::Diagnostic>) {
+        let mut d = self.diags.lock().unwrap();
+        let inside = key.rsplit_once("::").is_some_and(|(r, _)| path.starts_with(&format!("{}/", r.trim_end_matches('/'))));
+        let old = d.get(path).and_then(|f| f.get(key)).map(|v| sev_counts(v)).unwrap_or((0, 0));
+        let new = sev_counts(&diags);
+        if diags.is_empty() { if let Some(f) = d.get_mut(path) { f.remove(key); if f.is_empty() { d.remove(path); } } } else { d.entry(path.to_string()).or_default().insert(key.to_string(), diags); }
+        if inside { let mut c = self.counts.lock().unwrap(); let e = c.entry(key.to_string()).or_default(); e.0 = (e.0 + new.0).saturating_sub(old.0); e.1 = (e.1 + new.1).saturating_sub(old.1); }
+    }
+    /// The project's (errors, warnings), from the counts kept as diagnostics came (nothing copied or sorted).
+    pub fn problem_counts(&self, root: &str) -> (usize, usize) {
+        let pre = format!("{root}::");
+        self.counts.lock().unwrap().iter().filter(|(k, _)| k.starts_with(&pre)).fold((0, 0), |a, (_, c)| (a.0 + c.0, a.1 + c.1))
+    }
     /// Every problem the project's servers reported, by file (files in order, errors first in each).
     pub fn problems(&self, root: &str) -> Vec<(String, Vec<lsp_types::Diagnostic>)> {
         let pre = format!("{}/", root.trim_end_matches('/'));
@@ -629,6 +667,42 @@ while True:
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// A set-up that failed is tried again: Install / Try again at once (install_now), and by itself at the next file
+    /// of the language once INSTALL_RETRY has passed (it was never tried again by itself in that session); never twice
+    /// at once.
+    #[test]
+    fn a_failed_setup_is_tried_again_after_a_while() {
+        let mut m = HashMap::new(); let short = std::time::Duration::from_millis(30);
+        assert!(may_auto_install(&mut m, "/p::php", short), "the first time");
+        assert!(!may_auto_install(&mut m, "/p::php", short), "not while it runs (or once it is done)");
+        m.insert("/p::php".into(), Some(std::time::Instant::now()));
+        assert!(!may_auto_install(&mut m, "/p::php", short), "not right after it failed");
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        assert!(may_auto_install(&mut m, "/p::php", short), "again after the wait");
+        assert!(!may_auto_install(&mut m, "/p::php", short));
+        assert!(may_auto_install(&mut m, "/q::php", short), "another project: its own");
+    }
+    /// The status bar's count comes from counts kept as diagnostics arrive (nothing copied or sorted per frame), and
+    /// agrees with the Problems list: only the project's files, a file's newer list replacing its older one.
+    #[test]
+    fn problem_counts_are_kept_as_diagnostics_come() {
+        let h = Hub::default();
+        let d = |sev: Option<lsp_types::DiagnosticSeverity>| lsp_types::Diagnostic { severity: sev, message: "x".into(), ..Default::default() };
+        use lsp_types::DiagnosticSeverity as S;
+        h.set_diags("/p/a.ts", "/p::ts", vec![d(Some(S::ERROR)), d(Some(S::WARNING)), d(None), d(Some(S::HINT))]);
+        h.set_diags("/p/b.ts", "/p::ts", vec![d(Some(S::WARNING))]);
+        h.set_diags("/p/a.ts", "/p::css", vec![d(Some(S::ERROR))]);
+        h.set_diags("/elsewhere/lib.d.ts", "/p::ts", vec![d(Some(S::ERROR))]);
+        h.set_diags("/q/c.ts", "/q::ts", vec![d(Some(S::ERROR))]);
+        let from_list = |root: &str| h.problems(root).iter().flat_map(|(_, v)| v.iter()).fold((0, 0), |(e, w), x| match x.severity { Some(S::WARNING) => (e, w + 1), Some(S::HINT) | Some(S::INFORMATION) => (e, w), _ => (e + 1, w) });
+        assert_eq!(h.problem_counts("/p"), (3, 2)); assert_eq!(h.problem_counts("/p"), from_list("/p"));
+        h.set_diags("/p/a.ts", "/p::ts", vec![d(Some(S::WARNING))]);
+        assert_eq!(h.problem_counts("/p"), (1, 2)); assert_eq!(h.problem_counts("/p"), from_list("/p"));
+        h.set_diags("/p/b.ts", "/p::ts", vec![]);
+        assert_eq!(h.problem_counts("/p"), (1, 1));
+        h.forget_diags("/p::css");
+        assert_eq!(h.problem_counts("/p"), (0, 1)); assert_eq!(h.problem_counts("/q"), (1, 0));
+    }
     #[test]
     fn uris_round_trip() {
         let p = "/Users/me/My Project/a%b.ts";

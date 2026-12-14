@@ -42,7 +42,9 @@ functions, methods, constants and properties, nested under what holds them (Mark
 with its line. The symbol at the cursor is selected. Type to filter ("Type to filter: a class, a function…", fuzzy
 like Search Everywhere); ↑ ↓ and Enter, or a tap, go there (Back returns). Without symbols: "No structure found in
 this file…". Languages: PHP, JavaScript / TypeScript (also Vue / Svelte files), Python, Go, Rust, Java, Kotlin, C /
-C++, C#, Ruby, Swift and Markdown. It is Tern's own reader (no language server needed): instant, read off the
+C++, C#, Ruby, Swift and Markdown. Strings and comments never count as blocks; in Rust, C / C++, Java, Kotlin, Go,
+C# and Swift `'` is a character (`'{'`, `'\n'`) and Rust's lifetimes and labels (`'a`, `'static`, `'outer:`) are not
+strings. It is Tern's own reader (no language server needed): instant, read off the
 window's thread, and for a project on another machine read on that machine (the file as saved there, or your
 unsaved text).
 
@@ -134,13 +136,20 @@ formatter as before.
   (`npm install --prefix ~/.tern/servers …`), basedpyright with pip into its own virtualenv there, gopls with
   `go install` (its program into Tern's folder), Laravel LSP with `composer global require` (Composer's home in
   Tern's folder), rust-analyzer with `rustup component add` (else a download), clangd and Eclipse JDT LS as release
-  downloads checked against their SHA-256 (a file that does not match is deleted, never run). The status bar shows
+  downloads checked against their SHA-256 (a file that does not match is deleted, never run), unpacked beside Tern's
+  folder and put in place only once complete (clangd is found where its release unpacks, `c/clangd_<version>/bin/clangd`;
+  a cancelled or broken set-up leaves the old one as it was, and a folder without its completion mark counts as not
+  installed, so Install repairs it). One set-up at a time per folder: the npm-based helpers (PHP, TypeScript, Vue,
+  Svelte, CSS, HTML, JSON, YAML, Bash) share one, so a second waits ("Waiting for another helper's set-up to finish
+  before …"). Closing one project stops a set-up only when no other project (or member of a remote one) waits for
+  it. The status bar shows
   "<helper> · setting up…" with a spinner and the step ("Installing Intelephense with npm…", "Downloading clangd…",
   "Checking…", "Unpacking…") in the helpers' menu; when it is ready the open files of that language get it. What it
   needs is checked first, with a plain message: "Node 18 or newer is needed for Intelephense (this machine has 16.20)
   — Install Node (https://nodejs.org)" (also Python 3.8 for basedpyright, Go 1.21 for gopls, PHP 8.2 and Composer for
-  Laravel LSP, JDK 21 for JDT LS); the menu's "Get it" opens that page. A failed set-up is not tried again by itself in
-  that session: "Try again" in the menu or Install in Settings.
+  Laravel LSP, JDK 21 for JDT LS); the menu's "Get it" opens that page. A failed set-up is tried again at once with
+  "Try again" in the menu or Install in Settings, and by itself at the next file of that language a minute later at
+  the earliest (never in a loop).
 - Status bar: the file's helper with a dot: green running, amber "· starting" or a spinner "· setting up…", red
   "· install" (missing) or "· error", grey "· off". A tap opens the helpers' menu ("Language helpers"): the file's helper
   and its state (with Install / Try again / Turn on / Get it), then every helper running for the project with its

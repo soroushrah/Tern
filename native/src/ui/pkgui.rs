@@ -175,7 +175,7 @@ impl Workspace {
             let got = cx.background_executor().spawn(async move { runtimes::report_any(&r2, (&global.0, &global.1), (l2.0.as_deref(), l2.1.as_deref())) }).await;
             let _ = w.update(cx, |w, cx| { w.pkg.rt_pending.remove(&root);
                 // moved into the runtimes there: no longer kept with the project
-                if got.is_ok() && (legacy.0.is_some() || legacy.1.is_some()) { if let Some(p) = w.saved.projects.iter_mut().find(|p| p.root == root) { p.java_home = None; p.android_home = None; } w.persist(); }
+                if got.as_ref().is_ok_and(|r| r.moved) && (legacy.0.is_some() || legacy.1.is_some()) { if let Some(p) = w.saved.projects.iter_mut().find(|p| p.root == root) { p.java_home = None; p.android_home = None; } w.persist(); }
                 w.pkg.rt.insert(root, got); cx.notify(); });
         }).detach();
     }

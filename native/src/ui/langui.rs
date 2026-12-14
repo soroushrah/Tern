@@ -166,8 +166,8 @@ impl Workspace {
     /// The status bar's count of problems (errors, warnings): a tap opens the list.
     pub fn problems_chip(&self, t: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
         let root = self.project()?.root.clone();
-        let (mut e, mut w) = (0usize, 0usize);
-        for (_, v) in self.lsp.problems(&root) { for d in v { match sev_of(&d) { 0 => e += 1, 1 => w += 1, _ => {} } } }
+        // (kept as diagnostics come: nothing copied or sorted per frame)
+        let (e, w) = self.lsp.problem_counts(&root);
         if e == 0 && w == 0 { return None }
         Some(div().id("st-problems").relative().child(probe("st-problems")).cursor_pointer().flex().items_center().gap(px(8.)).hover(|s| s.text_color(t.tx))
             .when(e > 0, |d| d.child(div().flex().items_center().gap(px(4.)).child(div().text_color(t.red).child("✕")).child(e.to_string())))

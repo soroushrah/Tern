@@ -32,6 +32,13 @@ pub struct KeysUi {
     pub by_key: Option<String>,
     /// recording a chord: its first key (⌘K), waiting for the second
     pub rec_first: Option<String>,
+    /// Settings → Shortcuts: the editors on this Mac, looked at (off the window's thread) when the section opens
+    pub sc_found: Option<Vec<keyimport::Found>>,
+    pub sc_detecting: bool,
+    /// the keys of the current preset without your changes (what each row compares with), made once per preset
+    pub preset_map: Option<(&'static str, Vec<keymap::Action>)>,
+    /// an import of your own shortcuts runs (off the window's thread)
+    pub importing: bool,
 }
 
 /// The id that records "search by pressing a key" instead of an action's new keys.
@@ -134,15 +141,25 @@ impl Workspace {
         self.keys.welcome = false; self.keys.chosen = None; self.saved.settings.keymap_welcome = false; self.persist(); cx.notify();
     }
     /// Your own shortcuts of the editor of the current preset, as changes on top of it; what had no Tern action is listed.
+    /// (It reads the editor's files, and a JetBrains IDE's bundled keymaps from its jars: off the window's thread.)
     pub fn import_shortcuts(&mut self, cx: &mut Context<Self>) {
-        let preset = self.saved.settings.preset();
-        let r = keyimport::import(preset, &keyimport::editors_home(), &self.keymap);
-        if let Ok(r) = &r {
-            for (id, ks) in &r.overrides { self.saved.settings.shortcuts.insert(id.clone(), ks.clone()); }
-            self.apply_shortcuts(cx);
-            self.flash(&format!("Imported {} shortcut{} from {}", r.mapped, if r.mapped == 1 { "" } else { "s" }, r.from), cx);
-        }
-        self.keys.result = Some(r); cx.notify();
+        if self.keys.importing { return }
+        self.keys.importing = true; cx.notify();
+        let (preset, home, current) = (self.saved.settings.preset(), keyimport::editors_home(), self.keymap.clone());
+        cx.spawn(async move |w, cx| {
+            let r = cx.background_executor().spawn(async move { keyimport::import(preset, &home, &current) }).await;
+            let _ = w.update(cx, |w, cx| {
+                w.keys.importing = false;
+                // (another preset was picked meanwhile: these keys were for the old one)
+                if w.saved.settings.preset() != preset { cx.notify(); return }
+                if let Ok(r) = &r {
+                    for (id, ks) in &r.overrides { w.saved.settings.shortcuts.insert(id.clone(), ks.clone()); }
+                    w.apply_shortcuts(cx);
+                    w.flash(&format!("Imported {} shortcut{} from {}", r.mapped, if r.mapped == 1 { "" } else { "s" }, r.from), cx);
+                }
+                w.keys.result = Some(r); cx.notify();
+            });
+        }).detach();
     }
 
     /// Recording keys in Settings → Shortcuts (from the window's first key handler): true when the key was taken.
@@ -239,7 +256,15 @@ impl Workspace {
         let rec = self.key_rec.clone();
         let b = |id: String, label: &str| div().id(SharedString::from(id.clone())).relative().child(probe(id)).cursor_pointer().h(px(24.)).px(px(9.)).flex().items_center().rounded(px(7.)).bg(t.chip).text_size(px(12.)).text_color(t.tx).hover(|s| s.bg(t.hover)).child(label.to_string());
         let seg_btn = |id: String, label: &str, on: bool| div().id(SharedString::from(id.clone())).relative().child(probe(id)).cursor_pointer().h(px(26.)).px(px(11.)).flex().items_center().rounded(px(7.)).text_size(px(13.)).font_weight(FontWeight::MEDIUM).when(on, |d| d.bg(t.island).text_color(t.tx).shadow_sm()).when(!on, |d| d.text_color(t.mu)).child(label.to_string());
-        let own = keyimport::detect(&keyimport::editors_home()).into_iter().find(|f| f.preset == preset).and_then(|f| f.own.map(|_| f.from));
+        // the editors on this Mac: looked at once when the section opens, in the background (not at every redraw)
+        if self.keys.sc_found.is_none() && !self.keys.sc_detecting {
+            self.keys.sc_detecting = true; let home = keyimport::editors_home();
+            cx.spawn(async move |w, cx| { let f = cx.background_executor().spawn(async move { keyimport::detect(&home) }).await; let _ = w.update(cx, |w, cx| { w.keys.sc_found = Some(f); w.keys.sc_detecting = false; cx.notify(); }); }).detach();
+        }
+        let own = self.keys.sc_found.as_ref().and_then(|v| v.iter().find(|f| f.preset == preset).and_then(|f| f.own.as_ref().map(|_| f.from.clone())));
+        // the preset's own keys, made once per preset (each row compares with them)
+        if self.keys.preset_map.as_ref().is_none_or(|m| m.0 != preset) { self.keys.preset_map = Some((preset, keymap::build_for(preset, &Default::default()))); }
+        let preset_map = self.keys.preset_map.as_ref().map(|m| m.1.clone()).unwrap_or_default();
         let mut presets = div().flex().flex_wrap().items_center().p(px(2.)).rounded(px(9.)).bg(t.island2);
         for (id, name, _) in keymap::PRESETS { let pid: &'static str = id; presets = presets.child(seg_btn(format!("kp-{id}"), name, preset == *id).on_click(cx.listener(move |w, _, _, cx| w.set_preset(pid, cx)))); }
         let cmd_cursor = self.saved.settings.cmd_click_cursor;
@@ -250,7 +275,7 @@ impl Workspace {
                 .child(div().text_size(px(12.5)).text_color(t.fa).child("The keys of the editor you come from; your own changes below stay on top of them."))
                 .child(div().flex().flex_wrap().gap(px(6.))
                     .child(b("kp-where".into(), "Where do you come from?…").on_click(cx.listener(|w, _, _, cx| w.open_welcome(cx))))
-                    .when_some(own, |d, from| d.child(b("kp-import".into(), &format!("Import my shortcuts from {from}")).on_click(cx.listener(|w, _, _, cx| w.import_shortcuts(cx))))))
+                    .when_some(own, |d, from| d.child(b("kp-import".into(), &if self.keys.importing { "Importing…".to_string() } else { format!("Import my shortcuts from {from}") }).on_click(cx.listener(|w, _, _, cx| w.import_shortcuts(cx))))))
                 .children(self.import_result(t))
                 .child(div().flex().flex_wrap().items_center().gap(px(10.)).child(div().min_w(px(120.)).child("⌘-click in code"))
                     .child(div().flex().items_center().p(px(2.)).rounded(px(9.)).bg(t.island2)
@@ -275,7 +300,7 @@ impl Workspace {
             let (id1, id2, id3) = (a.id.to_string(), a.id.to_string(), a.id.to_string());
             // what else these keys meet: the preset's key now another action's, the web view's own key, ⌃Space's input sources
             let mut notes: Vec<String> = vec![];
-            for k in keymap::preset_keys(preset, a.id) {
+            for k in preset_map.iter().find(|p| p.id == a.id).map(|p| p.keys.clone()).unwrap_or_default() {
                 if !a.keys.contains(&k) { if let Some(o) = self.keymap.iter().find(|o| o.keys.contains(&k)) { notes.push(format!("{}'s {} is now “{}”'s", keymap::preset_name(preset), keymap::label(&k), o.title)); } }
             }
             for k in &a.keys {

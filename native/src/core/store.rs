@@ -200,18 +200,31 @@ pub fn load_for(n: u32) -> Saved {
         if let Some((st, lay)) = settings { s.settings = st; if s.projects.is_empty() { s.layout = lay; } }
         return s
     }
-    if let Ok(t) = std::fs::read_to_string(&path) {
-        match serde_json::from_str(&t) {
-            Ok(s) => return s,
-            // never overwrite a file we cannot read: keep it next to the new one, so nothing is lost
-            Err(_) => {
-                let keep = path.with_file_name(format!("state.unreadable-{}.json", super::claude::now_ms()));
-                if std::fs::rename(&path, &keep).is_ok() { *BROKEN_STATE.lock().unwrap() = Some(keep.to_string_lossy().to_string()); }
-            }
-        }
-    }
-    let s = super::import::from_web().unwrap_or_else(new_install); save(&s); s
+    load_file(&path, super::import::from_web)
 }
+/// The state file at `path`; when there is none, what `import` finds (the web build's data), else a new install. A
+/// file that is there but cannot be read (broken JSON, not UTF-8, unreadable) is never written over: it is kept next
+/// to the new one, and the person is an existing user (Tern classic keys, no first-run card), never a new install.
+pub fn load_file(path: &std::path::Path, import: impl FnOnce() -> Option<Saved>) -> Saved {
+    let mut existed = false;
+    match std::fs::read(path) {
+        Ok(b) => {
+            existed = true;
+            if let Ok(s) = serde_json::from_slice(&b) { return s }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => existed = true,
+    }
+    if existed {
+        // never overwrite a file we cannot read: keep it next to the new one, so nothing is lost
+        let keep = path.with_file_name(format!("state.unreadable-{}.json", super::claude::now_ms()));
+        if std::fs::rename(path, &keep).is_ok() { *BROKEN_STATE.lock().unwrap() = Some(keep.to_string_lossy().to_string()); }
+        else if path.exists() { return existing_user() } // (it stays where it is: nothing is written over it)
+    }
+    let s = import().unwrap_or_else(|| if existed { existing_user() } else { new_install() }); save_to(path, &s); s
+}
+/// Someone who used Tern before (their state could not be read): Tern classic keys, no "Where do you come from?".
+pub fn existing_user() -> Saved { Saved::default() }
 /// A new install (no state, nothing to import): VS Code's keys, and "Where do you come from?" once.
 pub fn new_install() -> Saved { let mut s = Saved::default(); s.settings.keymap_preset = Some(super::keymap::NEW_INSTALL_PRESET.into()); s.settings.keymap_welcome = true; s }
 impl Settings { pub fn preset(&self) -> &'static str { super::keymap::preset_id(self.keymap_preset.as_deref()) } }
@@ -229,6 +242,26 @@ impl Default for Saved { fn default() -> Self { Saved { projects: vec![], active
 
 #[cfg(test)]
 mod state_file_tests {
+    /// A state file that is there but cannot be read is kept, and its owner stays an existing user: Tern classic, no
+    /// first-run card (it looked like a new install: VS Code keys and the question).
+    #[test]
+    fn an_unreadable_state_file_is_kept_and_its_user_is_not_new() {
+        let d = std::env::temp_dir().join(format!("tern-state-unreadable-{}", std::process::id())); let _ = std::fs::remove_dir_all(&d); std::fs::create_dir_all(&d).unwrap();
+        for bad in [&b"{\"projects\": [ broken"[..], &[0xff, 0xfe, 0x00, 0x7b][..]] {
+            let p = d.join("state.json"); std::fs::write(&p, bad).unwrap();
+            let s = super::load_file(&p, || None);
+            assert_eq!(s.settings.preset(), "classic"); assert!(!s.settings.keymap_welcome, "no first-run card for an existing user");
+            let kept: Vec<_> = std::fs::read_dir(&d).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with("state.unreadable-")).collect();
+            assert!(kept.iter().any(|e| std::fs::read(e.path()).unwrap() == bad), "the unreadable file is kept as it was");
+            for e in kept { let _ = std::fs::remove_file(e.path()); }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        // no file at all: a new install
+        let p = d.join("none.json");
+        let s = super::load_file(&p, || None);
+        assert_eq!(s.settings.preset(), "vscode"); assert!(s.settings.keymap_welcome);
+        let _ = std::fs::remove_dir_all(&d);
+    }
     /// A user from before presets (no preset saved) keeps Tern classic; a new install gets VS Code and the question.
     #[test]
     fn an_existing_users_keys_never_change_by_themselves() {

@@ -27,7 +27,7 @@ pub fn outline(path: &str, text: &str) -> Vec<Item> {
     if found.is_empty() { return vec![] }
     let lines: Vec<&str> = text.lines().collect();
     let ends: Vec<u32> = match blocks_of(path) {
-        Blocks::Braces => { let depth = brace_depths(&lines, matches!(ext.as_str(), "php" | "sh" | "rb")); found.iter().map(|f| brace_end(&lines, &depth, f.line)).collect() }
+        Blocks::Braces => { let depth = brace_depths(&lines, matches!(ext.as_str(), "php" | "sh" | "rb"), char_quotes(&ext)); found.iter().map(|f| brace_end(&lines, &depth, f.line)).collect() }
         Blocks::Indent => found.iter().map(|f| indent_end(&lines, f.line)).collect(),
     };
     let mut items: Vec<Item> = found.into_iter().zip(ends).map(|(f, end)| Item { name: f.name, kind: super::symscan::kind_name(f.kind).to_string(), line: f.line, end: end.max(f.line), depth: 0 }).collect();
@@ -79,8 +79,28 @@ fn headings(text: &str) -> Vec<Item> {
     out.into_iter().map(|(lv, mut it)| { while stack.last().is_some_and(|&s| s >= lv) { stack.pop(); } it.depth = stack.len() as u8; stack.push(lv); it }).collect()
 }
 
-/// The brace depth at the end of each line, strings and comments left out (`#` comments too where `hash`).
-fn brace_depths(lines: &[&str], hash: bool) -> Vec<i32> {
+/// Languages where `'` starts a character literal, not a string (`'x'`, `'\n'`, `'\u{1F600}'`): Rust (whose `'a` and
+/// `'static` are lifetimes, and loop labels `'outer:`), C / C++ / Objective-C, Java, Kotlin, Scala, Go, C#, Swift, Zig.
+fn char_quotes(ext: &str) -> bool { matches!(ext, "rs" | "c" | "h" | "cc" | "cpp" | "cxx" | "hpp" | "hh" | "hxx" | "m" | "mm" | "java" | "kt" | "kts" | "scala" | "go" | "cs" | "swift" | "zig") }
+/// The length of a character literal that starts at `i` (a `'`), when one closes there: `'x'` (any one character),
+/// `'\n'`, `'\''`, `'\x41'`, `'\u{..}'`. None: a lifetime, a label or a lone apostrophe (nothing to skip).
+fn char_literal(b: &[u8], i: usize) -> Option<usize> {
+    let at = |k: usize| b.get(i + k).copied();
+    if at(1) == Some(b'\\') {
+        if at(2) == Some(b'u') && at(3) == Some(b'{') { let close = (4..14).find(|&k| at(k) == Some(b'}'))?; return (at(close + 1) == Some(b'\'')).then_some(close + 2) }
+        if at(2) == Some(b'x') { return (at(5) == Some(b'\'')).then_some(6) }
+        if matches!(at(2), Some(b'0'..=b'7')) && at(5) == Some(b'\'') && matches!(at(3), Some(b'0'..=b'7')) { return Some(6) } // C's '\033'
+        return (at(2).is_some() && at(3) == Some(b'\'')).then_some(4)
+    }
+    let c = at(1)?;
+    if c == b'\'' || c == b'\n' { return None }
+    // one character, of however many bytes
+    let n = if c < 0x80 { 1 } else if c >= 0xF0 { 4 } else if c >= 0xE0 { 3 } else { 2 };
+    (at(1 + n) == Some(b'\'')).then_some(n + 2)
+}
+/// The brace depth at the end of each line, strings and comments left out (`#` comments too where `hash`; `'` a
+/// character literal only, where `chars`).
+fn brace_depths(lines: &[&str], hash: bool, chars: bool) -> Vec<i32> {
     let mut d = 0i32; let mut out = Vec::with_capacity(lines.len());
     let mut block = false; // inside /* */
     let mut tmpl = false; // inside a JS template string (spans lines)
@@ -92,6 +112,8 @@ fn brace_depths(lines: &[&str], hash: bool) -> Vec<i32> {
             if block { if c == b'*' && b.get(i + 1) == Some(&b'/') { block = false; i += 2; continue } i += 1; continue }
             if q != 0 { if c == b'\\' { i += 2; continue } if c == q { q = 0; } i += 1; continue }
             match c {
+                // a character literal is skipped whole; a lifetime ('a, 'static) or a label is just a mark
+                b'\'' if chars => { i += char_literal(b, i).unwrap_or(1); continue }
                 b'"' | b'\'' | b'`' => q = c,
                 b'/' if b.get(i + 1) == Some(&b'/') => break,
                 b'/' if b.get(i + 1) == Some(&b'*') => { block = true; i += 2; continue }
@@ -185,5 +207,19 @@ mod tests {
         let md = "# Title\n\n## Install\ntext\n```\n# not a heading\n```\n## Use\n### Keys\n# Other\n";
         assert_eq!(names(&outline("README.md", md)), vec![("Title".into(), 1, 9, 0), ("Install".into(), 3, 7, 1), ("Use".into(), 8, 9, 1), ("Keys".into(), 9, 9, 2), ("Other".into(), 10, 10, 0)]);
         assert!(outline("a.txt", "class X {}\n").is_empty());
+    }
+    /// Rust's lifetimes (`'a`, `'static`) and labels (`'outer:`) are not strings ('static str { lost its brace), a
+    /// character literal ('{', '\'', '\u{7b}') is skipped whole, and an apostrophe in a comment changes nothing.
+    #[test]
+    fn rust_lifetimes_and_char_literals_keep_the_blocks() {
+        let rs = "mod parse {\n    pub struct Parser<'a> {\n        src: &'a str,\n    }\n    pub fn name<'a>(p: &Parser<'a>) -> &'static str {\n        let c = '{'; let q = '\\''; let u = '\\u{7b}'; // it's '{\n        \"x\"\n    }\n    fn next(s: &str) -> Option<char> {\n        'outer: loop { break 'outer; }\n        s.chars().next()\n    }\n}\nfn after() {}\n";
+        assert_eq!(names(&outline("a.rs", rs)), vec![("parse".into(), 1, 13, 0), ("Parser".into(), 2, 4, 1), ("name".into(), 5, 8, 1), ("next".into(), 9, 12, 1), ("after".into(), 14, 14, 0)]);
+        // in Java and C, '{' is a character too; in JavaScript ' still starts a string
+        let java = "class A {\n    char c = '}';\n    public void f() {\n    }\n}\n";
+        let o = outline("A.java", java); let end = |n: &str| o.iter().find(|x| x.name == n).map(|x| x.end);
+        assert_eq!((end("A"), end("f")), (Some(5), Some(4)), "{o:?}");
+        let js = "class B {\n  s = 'a{b';\n  g() {\n  }\n}\n";
+        let o = outline("b.js", js); let end = |n: &str| o.iter().find(|x| x.name == n).map(|x| x.end);
+        assert_eq!((end("B"), end("g")), (Some(5), Some(4)), "{o:?}");
     }
 }

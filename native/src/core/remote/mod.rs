@@ -6884,6 +6884,7 @@ mod helper_tests {
         // an older Tern's JDK path of the project moves there; a choice is kept there, by the folder there
         let r = crate::core::runtimes::report_any(&root, ("", ""), (Some("/legacy/jdk-17"), None)).unwrap();
         assert!(r.runtimes.iter().any(|x| x.kind == "node" && x.used));
+        assert!(r.moved, "the device empties its old JDK field only when the move is confirmed there");
         crate::core::runtimes::set_any(&root, "node", Some(&node.to_string_lossy())).unwrap();
         let here = crate::core::runtimes::chosen(&d.to_string_lossy());
         assert_eq!((here["jdk"].as_str(), here["node"].as_str()), ("/legacy/jdk-17", node.to_string_lossy().as_ref()));

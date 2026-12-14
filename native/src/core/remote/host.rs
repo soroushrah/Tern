@@ -1327,7 +1327,8 @@ async fn no_window(inner: &Arc<Inner>, cwd: &str, tool: &str, a: &serde_json::Va
                 crate::core::packages::ToolAns::Run { title, cmd } => {
                     let t = srv_run(inner, cwd, &title, &cmd)?;
                     let wait = a["wait_seconds"].as_u64().unwrap_or(120).min(600); let start = std::time::Instant::now();
-                    loop { tokio::time::sleep(std::time::Duration::from_millis(400)).await; if inner.sess.lock().unwrap().get(&srv_key(&t.tid)).is_none_or(|s| s.done) || start.elapsed().as_secs() >= wait { return Ok(srv_tab_text(inner, &t, 150)) } }
+                    // (the answer starts with the exact command Tern ran)
+                    loop { tokio::time::sleep(std::time::Duration::from_millis(400)).await; if inner.sess.lock().unwrap().get(&srv_key(&t.tid)).is_none_or(|s| s.done) || start.elapsed().as_secs() >= wait { return Ok(format!("Command: {cmd}\n{}", srv_tab_text(inner, &t, 150))) } }
                 }
             }
         }
@@ -1678,8 +1679,9 @@ pub fn call(f: &str, a: &serde_json::Value) -> Result<serde_json::Value, String>
         // (0.8.5) the project's package managers and runtimes, read here; a runtime chosen for it is kept here
         "packages" => json!(crate::core::packages::detect(std::path::Path::new(&s("root")))),
         "runtimes" => { let root = s("root"); let (jh, ah) = (s("legacy_jh"), s("legacy_ah"));
-            if !jh.is_empty() || !ah.is_empty() { crate::core::runtimes::migrate_in(&crate::core::runtimes::file(), &root, Some(&jh), Some(&ah)); }
-            json!(crate::core::runtimes::report(&root, ("", ""))) }
+            // (moved: true only when the old paths are kept here now; the device empties its old fields only then)
+            let moved = (!jh.is_empty() || !ah.is_empty()) && crate::core::runtimes::migrate_in(&crate::core::runtimes::file(), &root, Some(&jh), Some(&ah));
+            json!(crate::core::runtimes::Report { moved, ..crate::core::runtimes::report(&root, ("", "")) }) }
         "runtimes_set" => { let p = s("path"); crate::core::runtimes::set(&s("root"), &s("kind"), Some(p.as_str()).filter(|p| !p.is_empty()))?; json!(true) }
         "run_info" => { let root = s("root"); json!([files::run::project_info_impl(&root), crate::core::runtimes::toolchain(&root, &s("jh"), &s("ah")), crate::core::tasks::detect_tasks(&root)]) }
         "checkpoint_create" => json!(files::agents::checkpoint_create(s("cwd"), s("label"))),

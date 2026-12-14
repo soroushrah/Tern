@@ -3,6 +3,7 @@
 //! make in Settings → Shortcuts on top of that (saved with your settings).
 use std::collections::{HashMap, HashSet};
 
+#[derive(Clone, Debug)]
 pub struct Action { pub id: &'static str, pub title: &'static str, pub keys: Vec<String> }
 
 /// The base table: Tern's own keys ("Tern classic", what Tern had before presets; an existing user keeps exactly these).
@@ -46,8 +47,11 @@ pub const DEFAULTS: &[(&str, &str, &[&str])] = &[
 /// The second keys for F-key actions are the same in every preset: ⌃⌥B definition, ⌃⌥I implementation, ⌃⌥U usages,
 /// ⌃⌥N rename, ⌃⌥E / ⌃⌥⇧E next / previous problem, ⌃` terminal.
 pub const PRESETS: &[(&str, &str, &[(&str, &[&str])])] = &[
-    ("vscode", "VS Code", VSCODE), ("jetbrains", "JetBrains", JETBRAINS), ("sublime", "Sublime Text", SUBLIME), ("zed", "Zed", ZED), ("classic", "Tern classic", &[]),
+    ("vscode", "VS Code", VSCODE), ("jetbrains", "JetBrains", JETBRAINS), ("sublime", "Sublime Text", SUBLIME), ("zed", "Zed", ZED), ("classic", "Tern classic", CLASSIC),
 ];
+/// Tern classic: every key Tern had before presets, plus documented additions only (an existing user's keys keep
+/// working): Find in Files is ⌘⇧F like everywhere else and still ⌃⇧F, its key before 0.9.0.
+const CLASSIC: &[(&str, &[&str])] = &[("FindInPath", &["meta+shift+f", "ctrl+shift+f"])];
 /// For a new install (most people come from VS Code); an existing user keeps "classic" until they pick another.
 pub const NEW_INSTALL_PRESET: &str = "vscode";
 
@@ -214,11 +218,42 @@ mod tests {
     }
     fn key_of(map: &[Action], id: &str) -> Vec<String> { map.iter().find(|a| a.id == id).unwrap().keys.clone() }
     fn holder(map: &[Action], key: &str) -> Option<&'static str> { map.iter().find(|a| a.keys.iter().any(|k| k == key)).map(|a| a.id) }
-    /// Tern classic is exactly the keys Tern had before presets (an existing user's keys never change by themselves).
+    /// The table of Tern 0.8.x, before presets (frozen from `git show origin/main:native/src/core/keymap.rs`): what an
+    /// existing user's keys were.
+    const BEFORE_PRESETS: &[(&str, &[&str])] = &[
+        ("SearchEverywhere", &["shift shift"]), ("GotoFile", &["meta+shift+o"]), ("GotoClass", &["meta+o"]), ("GotoSymbol", &["meta+alt+o"]),
+        ("RecentFiles", &["meta+e"]), ("GotoAction", &["meta+shift+a"]), ("FindInPath", &["ctrl+shift+f"]), ("Find", &["meta+f"]),
+        ("Replace", &["meta+r"]), ("GotoLine", &["meta+l"]), ("CommentByLineComment", &["meta+/"]), ("EditorDuplicate", &["meta+d"]),
+        ("EditorDeleteLine", &["meta+backspace"]), ("EditorSelectWord", &["alt+up"]), ("EditorUnSelectWord", &["alt+down"]),
+        ("SelectNextOccurrence", &["ctrl+g"]), ("MoveLineUp", &["alt+shift+up"]), ("MoveLineDown", &["alt+shift+down"]),
+        ("MoveStatementUp", &["meta+shift+up"]), ("MoveStatementDown", &["meta+shift+down"]), ("EditorJoinLines", &["ctrl+shift+j"]),
+        ("CollapseRegion", &["meta+-"]), ("ExpandRegion", &["meta+="]), ("SaveAll", &["meta+s"]), ("CloseContent", &["meta+w"]),
+        ("PreviousTab", &["meta+shift+["]), ("NextTab", &["meta+shift+]"]), ("Back", &["meta+alt+left"]), ("Forward", &["meta+alt+right"]),
+        ("GotoDeclaration", &["meta+b"]), ("GotoImplementation", &["meta+alt+b"]), ("FindUsages", &["alt+f7"]), ("RenameElement", &["shift+f6"]),
+        ("ParameterInfo", &["meta+p"]), ("QuickJavaDoc", &["ctrl+j"]), ("CodeCompletion", &["ctrl+space"]), ("ReformatCode", &["meta+alt+l"]), ("GotoNextError", &["f2"]),
+        ("GotoPreviousError", &["shift+f2"]), ("ActivateProjectToolWindow", &["meta+1"]), ("ActivateTerminalToolWindow", &["alt+f12"]),
+        ("Tern.SendToClaude", &["meta+alt+k"]), ("Tern.AgentMode", &["meta+alt+a"]),
+        ("Tern.NewWorktreeSession", &["meta+alt+w"]), ("Tern.Run", &["ctrl+r"]),
+        ("Tern.ToggleClaude", &["meta+`", "meta+2"]), ("Tern.Agents", &["meta+3"]), ("Tern.Inbox", &["meta+alt+i"]), ("Synchronize", &["meta+alt+y"]), ("Tern.NewSession", &["meta+alt+n"]), ("Tern.SwitchProject", &["meta+alt+p"]),
+        ("Tern.ReviewChanges", &["meta+alt+d"]), ("Tern.OpenFolder", &[]), ("ShowSettings", &["meta+,"]), ("Tern.ToggleTheme", &[]),
+        ("CloseAllEditorsButActive", &[]),
+        ("EditUndo", &[]), ("EditRedo", &[]), ("EditCut", &[]), ("EditCopy", &[]), ("EditPaste", &[]), ("EditSelectAll", &[]),
+    ];
+    /// The keys Tern classic adds to an action of BEFORE_PRESETS (each documented in REGRESSIONS.md and the manual).
+    const CLASSIC_ADDITIONS: &[(&str, &str)] = &[("FindInPath", "meta+shift+f")];
+    /// Tern classic is the keys Tern had before presets (an existing user's keys never change by themselves): every old
+    /// key still does what it did, and only the documented additions come on top (new actions get keys nobody had).
     #[test]
     fn tern_classic_is_todays_keys() {
         let m = build_for("classic", &HashMap::new());
-        for (id, _, keys) in DEFAULTS { assert_eq!(key_of(&m, id), keys.iter().map(|k| canon(k)).collect::<Vec<_>>(), "{id}"); }
+        let old_keys: HashSet<String> = BEFORE_PRESETS.iter().flat_map(|(_, ks)| ks.iter().map(|k| canon(k))).collect();
+        for (id, keys) in BEFORE_PRESETS {
+            let now = key_of(&m, id);
+            for k in keys.iter() { assert!(now.contains(&canon(k)), "{id}: {k} still works in Tern classic ({now:?})"); }
+            for k in &now { assert!(keys.iter().any(|o| canon(o) == *k) || CLASSIC_ADDITIONS.contains(&(id, k.as_str())), "{id}: {k} is not an old key nor a documented addition"); }
+        }
+        for a in m.iter().filter(|a| !BEFORE_PRESETS.iter().any(|o| o.0 == a.id)) { for k in &a.keys { assert!(!old_keys.contains(k), "the new action {} takes {k}, an old key", a.id); } }
+        assert_eq!(holder(&m, "ctrl+shift+f"), Some("FindInPath"), "Find in Files keeps ⌃⇧F"); assert_eq!(holder(&m, "meta+shift+f"), Some("FindInPath"));
         assert_eq!(holder(&m, "meta+shift+o"), Some("GotoFile")); assert_eq!(holder(&m, "meta+p"), Some("ParameterInfo"));
         assert_eq!(holder(&m, "meta+`"), Some("Tern.ToggleClaude"), "classic keeps ⌘` as before");
         assert_eq!(preset_id(None), "classic", "no preset saved: classic"); assert_eq!(preset_id(Some("nonsense")), "classic");

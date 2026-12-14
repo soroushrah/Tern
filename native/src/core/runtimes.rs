@@ -41,19 +41,37 @@ pub struct Runtime {
     #[serde(default)] pub fix: Option<Fix>,
 }
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct Report { pub runtimes: Vec<Runtime>, #[serde(default)] pub brew: bool, #[serde(default)] pub os: String }
+pub struct Report { pub runtimes: Vec<Runtime>, #[serde(default)] pub brew: bool, #[serde(default)] pub os: String,
+    /// an older project's JDK / Android SDK path given with the request is kept in its runtimes there now (moved, or
+    /// chosen since): only then does the window empty the old fields
+    #[serde(default)] pub moved: bool }
 
 // ---------------------------------------------------------------------------------------------------- choices
 /// The file the choices are kept in on this machine (tests and runs against test data: next to their own state file).
 pub fn file() -> PathBuf {
     if let Ok(f) = std::env::var("TERN_RUNTIMES_FILE") { return f.into() }
-    if let Ok(s) = std::env::var("TERN_NATIVE_STATE") { let p = PathBuf::from(s); let stem = p.file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_default(); return p.with_file_name(format!("{stem}.runtimes.json")) }
+    // tests: one file of this test run (UI tests point TERN_NATIVE_STATE elsewhere while others run: the file must not
+    // move under a test that writes a choice and reads it back), keyed by each test's own folders
     if cfg!(test) { return std::env::temp_dir().join(format!("tern-test-runtimes-{}.json", std::process::id())) }
+    if let Ok(s) = std::env::var("TERN_NATIVE_STATE") { let p = PathBuf::from(s); let stem = p.file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_default(); return p.with_file_name(format!("{stem}.runtimes.json")) }
     crate::core::store::state_path_for(1).with_file_name("runtimes.json")
 }
 type Choices = BTreeMap<String, String>;
+/// In a project's choices: the kinds moved there from an older Tern's per-project JDK / Android SDK path (0.8.5). They
+/// keep doing what they did then (builds, Run tasks, language helpers) and leave plain terminals as they were; a choice
+/// made in Settings → Runtimes (or by Claude) since is a real one.
+pub const MIGRATED: &str = "_migrated";
 static WRITE: Mutex<()> = Mutex::new(());
-pub fn load_from(f: &Path) -> BTreeMap<String, Choices> { std::fs::read_to_string(f).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default() }
+/// The choices of every project, when the file can be read (no file: none yet); Err: it is there but cannot be read.
+pub fn load_checked(f: &Path) -> Result<BTreeMap<String, Choices>, String> {
+    match std::fs::read(f) {
+        Ok(b) => serde_json::from_slice(&b).map_err(|e| format!("{} could not be read ({e})", f.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
+        Err(e) => Err(format!("{} could not be read ({e})", f.display())),
+    }
+}
+/// For reading (terminals, tasks, helpers): an unreadable file is as if nothing were chosen (it is never written over).
+pub fn load_from(f: &Path) -> BTreeMap<String, Choices> { load_checked(f).unwrap_or_default() }
 fn norm(root: &str) -> String { let r = root.trim_end_matches('/'); if r.is_empty() { "/".into() } else { r.to_string() } }
 /// A folder's choices: its own, or those of the project it is in (a terminal opened in a subfolder).
 pub fn chosen_in(f: &Path, root: &str) -> Choices {
@@ -61,16 +79,43 @@ pub fn chosen_in(f: &Path, root: &str) -> Choices {
     all.iter().filter(|(k, _)| r == **k || r.starts_with(&format!("{k}/"))).max_by_key(|(k, _)| k.len()).map(|x| x.1.clone()).unwrap_or_default()
 }
 pub fn chosen(root: &str) -> Choices { chosen_in(&file(), root) }
+/// The kinds of a project's choices that were moved from an older Tern (not chosen in Runtimes).
+pub fn migrated_kinds(ch: &Choices) -> Vec<String> { ch.get(MIGRATED).map(|m| m.split(',').filter(|k| !k.is_empty() && ch.contains_key(*k)).map(str::to_string).collect()).unwrap_or_default() }
+/// The choices without the moved ones (what plain terminals get).
+fn real_choices(ch: &Choices) -> Choices { let m = migrated_kinds(ch); ch.iter().filter(|(k, _)| k.as_str() != MIGRATED && !m.contains(k)).map(|(k, v)| (k.clone(), v.clone())).collect() }
+/// Change the choices file: one writer at a time in this process and across processes (Tern, Tern Server and a
+/// second window share it: an advisory lock on a file next to it), the file read again under the lock, and written
+/// whole to a temporary file renamed over it. A file that cannot be read is never written over: a copy is kept
+/// (`runtimes.bad-<time>.json`) and the change refused, so no other project's choice is lost.
+fn edit(f: &Path, change: impl FnOnce(&mut BTreeMap<String, Choices>)) -> Result<(), String> {
+    let _one = WRITE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(d) = f.parent() { std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?; }
+    let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(f.with_extension("json.lock")).map_err(|e| format!("{}: {e}", f.display()))?;
+    lock.lock().map_err(|e| format!("{}: {e}", f.display()))?;
+    let mut all = match load_checked(f) {
+        Ok(a) => a,
+        Err(e) => {
+            let keep = f.with_file_name(format!("{}.bad-{}.json", f.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "runtimes".into()), crate::core::claude::now_ms()));
+            let _ = std::fs::copy(f, &keep);
+            return Err(format!("{e}: not changed, so no project's runtime choice is lost (a copy is kept as {}). Fix or delete the file, then choose again", keep.display()))
+        }
+    };
+    change(&mut all);
+    all.retain(|_, v| v.keys().any(|k| k != MIGRATED));
+    let tmp = f.with_extension(format!("json.tmp-{}", std::process::id()));
+    std::fs::write(&tmp, serde_json::to_string_pretty(&all).unwrap_or_default() + "\n").map_err(|e| format!("{}: {e}", tmp.display()))?;
+    std::fs::rename(&tmp, f).map_err(|e| { let _ = std::fs::remove_file(&tmp); format!("{}: {e}", f.display()) })
+}
 /// Choose (Some) or go back to automatic (None) for a project of this machine.
 pub fn set_in(f: &Path, root: &str, kind: &str, path: Option<&str>) -> Result<(), String> {
     if !KINDS.iter().any(|k| k.0 == kind) { return Err(format!("No runtime \"{kind}\": {}", KINDS.iter().map(|k| k.0).collect::<Vec<_>>().join(", "))) }
-    let _one = WRITE.lock().unwrap_or_else(|e| e.into_inner());
-    let mut all = load_from(f);
-    let e = all.entry(norm(root)).or_default();
-    match path.map(str::trim).filter(|p| !p.is_empty()) { Some(p) => { e.insert(kind.into(), p.trim_end_matches('/').to_string()); } None => { e.remove(kind); } }
-    all.retain(|_, v| !v.is_empty());
-    if let Some(d) = f.parent() { let _ = std::fs::create_dir_all(d); }
-    crate::core::fsx::write_file(&f.to_string_lossy(), &(serde_json::to_string_pretty(&all).unwrap_or_default() + "\n"))
+    edit(f, |all| {
+        let e = all.entry(norm(root)).or_default();
+        match path.map(str::trim).filter(|p| !p.is_empty()) { Some(p) => { e.insert(kind.into(), p.trim_end_matches('/').to_string()); } None => { e.remove(kind); } }
+        // chosen now: a real choice (no longer the moved one)
+        let left: Vec<String> = migrated_kinds(e).into_iter().filter(|k| k != kind).collect();
+        if left.is_empty() { e.remove(MIGRATED); } else { e.insert(MIGRATED.into(), left.join(",")); }
+    })
 }
 pub fn set(root: &str, kind: &str, path: Option<&str>) -> Result<(), String> { set_in(&file(), root, kind, path) }
 /// The same where the project is (asked of the machine that has it).
@@ -79,21 +124,27 @@ pub fn set_any(root: &str, kind: &str, path: Option<&str>) -> Result<(), String>
     set(root, kind, path)
 }
 /// Before 0.8.5 a project's JDK / Android SDK path was kept with the project (Settings → Editor): moved into its
-/// runtimes once, unless a choice was made there since. Returns whether anything was moved.
+/// runtimes once (marked as moved, see MIGRATED), unless a choice was made there since. True only when every path
+/// given is now kept there (moved now, or a choice made since): only then may the old fields be emptied.
 pub fn migrate_in(f: &Path, root: &str, java_home: Option<&str>, android_home: Option<&str>) -> bool {
-    let have = chosen_in(f, root); let mut moved = false;
-    for (kind, v) in [("jdk", java_home), ("android", android_home)] {
-        if let Some(v) = v.map(str::trim).filter(|v| !v.is_empty()) { if !have.contains_key(kind) && set_in(f, root, kind, Some(v)).is_ok() { moved = true; } else if have.contains_key(kind) { moved = true; } }
-    }
-    moved
+    let todo: Vec<(&str, String)> = [("jdk", java_home), ("android", android_home)].into_iter().filter_map(|(k, v)| v.map(str::trim).filter(|v| !v.is_empty()).map(|v| (k, v.trim_end_matches('/').to_string()))).collect();
+    if todo.is_empty() { return false }
+    let r = norm(root);
+    edit(f, |all| {
+        let e = all.entry(r).or_default();
+        let mut moved = migrated_kinds(e);
+        for (k, v) in &todo { if !e.contains_key(*k) { e.insert(k.to_string(), v.clone()); moved.push(k.to_string()); } }
+        if !moved.is_empty() { e.insert(MIGRATED.into(), moved.join(",")); }
+    }).is_ok() && { let have = chosen_in(f, root); todo.iter().all(|(k, _)| have.contains_key(*k)) }
 }
 /// Every project of this Mac with an old per-project JDK / SDK path: moved (the old fields are emptied once moved;
 /// projects of another machine move when their Runtimes are first read there, `report_any`).
-pub fn migrate_local(saved: &mut crate::core::store::Saved) -> bool {
-    let f = file(); let mut changed = false;
+pub fn migrate_local(saved: &mut crate::core::store::Saved) -> bool { migrate_local_in(&file(), saved) }
+pub fn migrate_local_in(f: &Path, saved: &mut crate::core::store::Saved) -> bool {
+    let mut changed = false;
     for p in saved.projects.iter_mut() {
         if crate::core::remote::is_remote(&p.root) || (p.java_home.is_none() && p.android_home.is_none()) { continue }
-        if migrate_in(&f, &p.root, p.java_home.as_deref(), p.android_home.as_deref()) { p.java_home = None; p.android_home = None; changed = true; }
+        if migrate_in(f, &p.root, p.java_home.as_deref(), p.android_home.as_deref()) { p.java_home = None; p.android_home = None; changed = true; }
     }
     changed
 }
@@ -136,7 +187,7 @@ pub fn env_of(ch: &Choices, base_path: &str) -> Vec<(String, String)> {
     env
 }
 /// A PATH with a project's chosen runtimes first (language helpers: Node for npm-based ones).
-pub fn path_with(root: &str, base: &str) -> String { env_of(&chosen(root), base).into_iter().find(|x| x.0 == "PATH").map(|x| x.1).unwrap_or_else(|| base.to_string()) }
+pub fn path_with(root: &str, base: &str) -> String { env_of(&real_choices(&chosen(root)), base).into_iter().find(|x| x.0 == "PATH").map(|x| x.1).unwrap_or_else(|| base.to_string()) }
 
 /// The environment of a terminal tab, a Run task, a package command of a project folder (here): its chosen
 /// runtimes, and for builds (`build`: the JDK / Android SDK paths of Settings, or of an older Tern's project) the
@@ -158,41 +209,80 @@ pub fn term_env_with(ch: &Choices, root: &str, build: Option<(&str, &str)>) -> V
         env = crate::core::files::run::task_env(&tc);
     }
     let base = env.iter().find(|x| x.0 == "PATH").map(|x| x.1.clone()).unwrap_or_else(crate::backend::extras::full_path);
-    for (k, v) in env_of(ch, &base) { if let Some(e) = env.iter_mut().find(|x| x.0 == k) { e.1 = v; } else { env.push((k, v)); } }
+    // (a JDK / SDK moved from an older Tern feeds the build above, as it did; plain terminals stay as they were)
+    let real = real_choices(ch);
+    for (k, v) in env_of(&real, &base) { if let Some(e) = env.iter_mut().find(|x| x.0 == k) { e.1 = v; } else { env.push((k, v)); } }
+    // the user's own shell finds the chosen ones first anyway: no startup folder of Tern's is needed for them
+    if let Some(login) = crate::core::lsp_recipes::login_path_if_known() { already_first(&real, &login, &mut env); }
     env
+}
+/// The program a runtime's folder is for (what the shell would look for).
+fn prog_of(kind: &str) -> Option<&'static str> { Some(match kind { "jdk" => "java", "node" => "node", "php" => "php", "python" => "python3", "go" => "go", "rust" => "rustc", "ruby" => "ruby", "dotnet" => "dotnet", "android" => "adb", _ => return None }) }
+/// Takes out of TERN_PATH_FIRST each chosen runtime the user's login PATH already finds first (the same program):
+/// with none left, the shell starts exactly as without Tern (no startup folder of Tern's, VS Code's way).
+fn already_first(ch: &Choices, login: &str, env: &mut Vec<(String, String)>) {
+    let Some(i) = env.iter().position(|x| x.0 == "TERN_PATH_FIRST") else { return };
+    let same = |a: &Path, b: &Path| a.is_file() && std::fs::canonicalize(a).ok().is_some_and(|x| std::fs::canonicalize(b).ok() == Some(x));
+    let needed: Vec<String> = KINDS.iter().filter_map(|(k, _)| { let p = ch.get(*k)?; let b = bin_dir(k, p)?; Some((k, b)) })
+        .filter(|(k, b)| { let Some(prog) = prog_of(k) else { return true }; let found = on_path(login, prog);
+            // a virtualenv or a JDK also sets VIRTUAL_ENV / JAVA_HOME, which the user's files may change: kept
+            !(matches!(**k, "node" | "php" | "go" | "ruby") && found.is_some_and(|f| same(&b.join(prog), &f))) })
+        .map(|(_, b)| b.to_string_lossy().to_string()).collect();
+    if needed.is_empty() { env.remove(i); } else { env[i].1 = needed.join(":"); }
 }
 
 /// The arguments of a terminal's shell (`-l`, and `-i -c <command>` for a command). When chosen runtimes go first on
 /// PATH, the user's startup files (brew shellenv, nvm) would put theirs in front again: zsh gets a startup folder of
 /// Tern's (ZDOTDIR, as VS Code's shell integration does) that reads the user's own files, then puts the project's
-/// first; another shell gets the same in front of its command.
+/// first; another shell gets the same in front of its command. Without TERN_PATH_FIRST (nothing chosen, or what the
+/// shell finds anyway) the shell starts exactly as it would without Tern.
 pub fn shell_args(shell: &str, cmd: Option<&str>, env: &mut Vec<(String, String)>) -> Vec<String> {
     let first = env.iter().find(|x| x.0 == "TERN_PATH_FIRST").map(|x| x.1.clone());
     let mut args = vec!["-l".to_string()];
     let zsh = Path::new(shell).file_name().is_some_and(|n| n == "zsh");
     let mut cmd = cmd.map(str::to_string);
     if first.is_some() {
-        if zsh && let Some(d) = zsh_shim() {
-            // (the environment given wins over this process's: a test's own home)
-            let var = |k: &str| env.iter().find(|x| x.0 == k).map(|x| x.1.clone()).or_else(|| std::env::var(k).ok()).filter(|z| !z.is_empty());
-            let user = var("ZDOTDIR").filter(|z| Path::new(z) != d).or_else(|| var("HOME")).unwrap_or_default();
-            env.retain(|x| x.0 != "ZDOTDIR" && x.0 != "TERN_USER_ZDOTDIR");
+        // (the environment given wins over this process's: a test's own home)
+        let var = |k: &str| env.iter().find(|x| x.0 == k).map(|x| x.1.clone()).or_else(|| std::env::var(k).ok()).filter(|z| !z.is_empty());
+        if zsh && let Some(d) = zsh_shim(var("HOME").as_deref()) {
+            let own = var("ZDOTDIR").filter(|z| Path::new(z) != d);
+            let user = own.clone().or_else(|| var("HOME")).unwrap_or_default();
+            env.retain(|x| x.0 != "ZDOTDIR" && x.0 != "TERN_USER_ZDOTDIR" && x.0 != "TERN_ZDOTDIR_UNSET");
             env.push(("TERN_USER_ZDOTDIR".into(), user)); env.push(("ZDOTDIR".into(), d.to_string_lossy().to_string()));
+            // the user had no ZDOTDIR of their own: none again once the startup files ran
+            if own.is_none() { env.push(("TERN_ZDOTDIR_UNSET".into(), "1".into())); }
         } else if let Some(c) = cmd.as_mut() { *c = format!("export PATH=\"$TERN_PATH_FIRST:$PATH\"; {c}"); }
     }
     if let Some(c) = cmd { args.push("-i".into()); args.push("-c".into()); args.push(c); }
     args
 }
-/// Tern's zsh startup folder: each file reads the user's own (in their ZDOTDIR), the last puts the project's
-/// runtimes first and gives zsh back the user's folder.
-fn zsh_shim() -> Option<PathBuf> {
-    let d = std::env::temp_dir().join(format!("tern-zsh-{}", std::env::var("USER").unwrap_or_default()));
-    let part = |f: &str| format!("if [[ -f \"$TERN_USER_ZDOTDIR/{f}\" ]]; then TERN_ZDOT=\"$ZDOTDIR\"; ZDOTDIR=\"$TERN_USER_ZDOTDIR\"; [[ \"$TERN_USER_ZDOTDIR\" != \"$TERN_ZDOT\" ]] && . \"$TERN_USER_ZDOTDIR/{f}\"; TERN_USER_ZDOTDIR=\"$ZDOTDIR\"; ZDOTDIR=\"$TERN_ZDOT\"; fi\n");
+/// Tern's zsh startup folder (in Tern's own folder of the user's home, `~/.tern/zsh-shim`, only theirs: mode 0700,
+/// checked to be owned by them and writable by no one else before each use; never a shared temporary folder). Each file
+/// reads the user's own (in their ZDOTDIR); the history stays the user's (macOS' /etc/zshrc sets
+/// HISTFILE=${ZDOTDIR:-$HOME}/.zsh_history while ZDOTDIR is this folder: put back as VS Code's shell integration
+/// does); the last file puts the project's runtimes first and gives zsh back the user's folder.
+fn zsh_shim(home: Option<&str>) -> Option<PathBuf> {
+    let d = if cfg!(test) { std::env::temp_dir().join(format!("tern-zsh-shim-test-{}", std::process::id())) } else { PathBuf::from(home.filter(|h| !h.is_empty())?).join(".tern/zsh-shim") };
+    let hist = "if [[ \"${HISTFILE:-}\" == \"$TERN_ZDOT/.zsh_history\" ]]; then HISTFILE=\"$TERN_USER_ZDOTDIR/.zsh_history\"; fi\n";
+    let part = |f: &str| format!("TERN_ZDOT=\"${{TERN_ZDOT:-$ZDOTDIR}}\"\n{hist}if [[ -f \"$TERN_USER_ZDOTDIR/{f}\" ]]; then ZDOTDIR=\"$TERN_USER_ZDOTDIR\"; [[ \"$TERN_USER_ZDOTDIR\" != \"$TERN_ZDOT\" ]] && . \"$TERN_USER_ZDOTDIR/{f}\"; TERN_USER_ZDOTDIR=\"$ZDOTDIR\"; ZDOTDIR=\"$TERN_ZDOT\"; fi\n");
     let files = [(".zshenv", part(".zshenv")), (".zprofile", part(".zprofile")), (".zshrc", part(".zshrc")),
-        (".zlogin", format!("{}ZDOTDIR=\"$TERN_USER_ZDOTDIR\"; [[ -n \"$TERN_PATH_FIRST\" ]] && export PATH=\"$TERN_PATH_FIRST:$PATH\"; unset TERN_ZDOT\n", part(".zlogin")))];
-    std::fs::create_dir_all(&d).ok()?;
-    for (f, body) in files { let p = d.join(f); if std::fs::read_to_string(&p).ok().as_deref() != Some(body.as_str()) { std::fs::write(&p, body).ok()?; } }
+        (".zlogin", format!("{}{hist}ZDOTDIR=\"$TERN_USER_ZDOTDIR\"; [[ -n \"$TERN_ZDOTDIR_UNSET\" ]] && unset ZDOTDIR; [[ -n \"$TERN_PATH_FIRST\" ]] && export PATH=\"$TERN_PATH_FIRST:$PATH\"; unset TERN_ZDOT TERN_ZDOTDIR_UNSET\n", part(".zlogin")))];
+    if !private_dir(&d) { return None }
+    for (f, body) in files {
+        let p = d.join(f);
+        if std::fs::symlink_metadata(&p).is_ok_and(|m| !m.is_file()) { return None }
+        if std::fs::read_to_string(&p).ok().as_deref() != Some(body.as_str()) { let tmp = d.join(format!(".{f}.tmp")); std::fs::write(&tmp, body).ok()?; std::fs::rename(&tmp, &p).ok()?; }
+    }
     Some(d)
+}
+/// A folder only this user can change: made with mode 0700 when missing; an existing one must be a real folder (not a
+/// link) owned by this user and not writable by group or others.
+fn private_dir(d: &Path) -> bool {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+    if let Some(p) = d.parent() { let _ = std::fs::create_dir_all(p); }
+    let _ = std::fs::DirBuilder::new().mode(0o700).create(d);
+    let Ok(m) = std::fs::symlink_metadata(d) else { return false };
+    m.is_dir() && m.uid() == unsafe { libc::getuid() } && m.mode() & 0o022 == 0
 }
 
 // ---------------------------------------------------------------------------------------------------- versions
@@ -379,6 +469,14 @@ fn find(kind: &str, root: &Path, pl: &Places) -> Vec<Found> {
     f.out
 }
 
+/// A version a project asks for, as it may reach a command ("nvm install 20.11.0", "brew install node@20"): digits and
+/// dots only (`^\d+(\.\d+)*$`, a leading `v` taken off). Anything else that a project file says (`.tool-versions`,
+/// package.json's `volta.node`, .nvmrc, go.mod…: written by whoever made the project) is ignored, never run.
+pub fn clean_version(v: &str) -> Option<String> {
+    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let v = v.trim(); let v = v.strip_prefix(['v', 'V']).unwrap_or(v);
+    RE.get_or_init(|| regex::Regex::new(r"^\d+(\.\d+)*$").unwrap()).is_match(v).then(|| v.to_string())
+}
 /// Whether the project needs a runtime, the version it asks for, and where it says so.
 fn needs(kind: &str, root: &Path) -> (bool, String, String) {
     let has = |f: &str| root.join(f).exists();
@@ -390,7 +488,8 @@ fn needs(kind: &str, root: &Path) -> (bool, String, String) {
     let first_line = |f: &str| read(f).and_then(|t| t.lines().next().map(|l| l.trim().trim_start_matches('v').to_string())).filter(|l| !l.is_empty());
     let pkg: Option<Value> = read("package.json").and_then(|t| serde_json::from_str(&t).ok());
     let android = has("android") && (has("android/build.gradle") || has("android/build.gradle.kts") || has("android/app")) || read("build.gradle").or_else(|| read("build.gradle.kts")).is_some_and(|t| t.contains("com.android"));
-    let pick = |c: Vec<(Option<String>, &str)>| c.into_iter().find_map(|(v, f)| v.map(|v| (v, f.to_string()))).unwrap_or_default();
+    // the first file that asks for a version that is only a version (see clean_version)
+    let pick = |c: Vec<(Option<String>, &str)>| c.into_iter().find_map(|(v, f)| v.as_deref().and_then(clean_version).map(|v| (v, f.to_string()))).unwrap_or_default();
     match kind {
         "jdk" => { let java = crate::core::files::run::java_info_impl(root); let (w, f) = pick(vec![(java.as_ref().map(|j| j.java_version.clone()).filter(|v| !v.is_empty()), if has("pom.xml") { "pom.xml" } else { "build.gradle" }), (tv(&["java"]).and_then(|v| num(&v)), ".tool-versions")]); (java.is_some() || android || has("settings.gradle") || has("settings.gradle.kts"), w, f) }
         "node" => { let (w, f) = pick(vec![(first_line(".nvmrc").and_then(|v| num(&v)), ".nvmrc"), (first_line(".node-version").and_then(|v| num(&v)), ".node-version"), (tv(&["nodejs", "node"]), ".tool-versions"), (pkg.as_ref().and_then(|p| p["volta"]["node"].as_str().map(str::to_string)), "package.json (Volta)"), (pkg.as_ref().and_then(|p| p["engines"]["node"].as_str().and_then(|v| num(v))), "package.json (engines)")]); (pkg.is_some(), w, f) }
@@ -401,9 +500,9 @@ fn needs(kind: &str, root: &Path) -> (bool, String, String) {
             (has("pyproject.toml") || has("requirements.txt") || has("Pipfile") || has("setup.py"), w, f)
         }
         "go" => { let g = read("go.mod"); let (w, f) = pick(vec![(g.as_ref().and_then(|t| t.lines().find_map(|l| l.strip_prefix("go ")).map(|v| v.trim().to_string())), "go.mod"), (tv(&["golang", "go"]), ".tool-versions")]); (g.is_some(), w, f) }
-        "rust" => { let ch = read("rust-toolchain.toml").and_then(|t| toml::from_str::<toml::Value>(&t).ok()).and_then(|d| d.get("toolchain").and_then(|t| t.get("channel")).and_then(|c| c.as_str()).and_then(|c| num(c))).map(|v| (v, "rust-toolchain.toml")).or_else(|| first_line("rust-toolchain").and_then(|v| num(&v)).map(|v| (v, "rust-toolchain"))); (has("Cargo.toml"), ch.as_ref().map(|x| x.0.clone()).unwrap_or_default(), ch.map(|x| x.1.to_string()).unwrap_or_default()) }
+        "rust" => { let ch = read("rust-toolchain.toml").and_then(|t| toml::from_str::<toml::Value>(&t).ok()).and_then(|d| d.get("toolchain").and_then(|t| t.get("channel")).and_then(|c| c.as_str()).and_then(|c| num(c))).map(|v| (v, "rust-toolchain.toml")).or_else(|| first_line("rust-toolchain").and_then(|v| num(&v)).map(|v| (v, "rust-toolchain"))); let ch = ch.and_then(|(v, f)| clean_version(&v).map(|v| (v, f))); (has("Cargo.toml"), ch.as_ref().map(|x| x.0.clone()).unwrap_or_default(), ch.map(|x| x.1.to_string()).unwrap_or_default()) }
         "ruby" => { let (w, f) = pick(vec![(first_line(".ruby-version").and_then(|v| num(&v)), ".ruby-version"), (tv(&["ruby"]), ".tool-versions")]); (has("Gemfile"), w, f) }
-        "dotnet" => { let g = read("global.json").and_then(|t| serde_json::from_str::<Value>(&t).ok()).and_then(|v| v["sdk"]["version"].as_str().and_then(|v| num(v))); (has("global.json") || top_ext(&[".csproj", ".fsproj", ".sln"]), g.clone().unwrap_or_default(), if g.is_some() { "global.json".into() } else { String::new() }) }
+        "dotnet" => { let g = read("global.json").and_then(|t| serde_json::from_str::<Value>(&t).ok()).and_then(|v| v["sdk"]["version"].as_str().and_then(|v| num(v))).and_then(|v| clean_version(&v)); (has("global.json") || top_ext(&[".csproj", ".fsproj", ".sln"]), g.clone().unwrap_or_default(), if g.is_some() { "global.json".into() } else { String::new() }) }
         "android" => (android, String::new(), String::new()),
         "xcode" => (has("ios") || has("Package.swift") || top_ext(&[".xcodeproj", ".xcworkspace"]), String::new(), String::new()),
         _ => (false, String::new(), String::new()),
@@ -413,6 +512,8 @@ fn needs(kind: &str, root: &Path) -> (bool, String, String) {
 /// The standard way to install a runtime on that machine: with Homebrew where it is (never sudo), a version
 /// manager the user already has for Node, else the official download page.
 pub fn fix_for(kind: &str, wants: &str, pl: &Places, has_nvm: bool) -> Fix {
+    // (only a plain version ever reaches a command: a project file or Claude's `version` can say anything)
+    let wants = clean_version(wants).unwrap_or_default(); let wants = wants.as_str();
     let name = name_of(kind);
     let label = if wants.is_empty() { format!("Install {name}") } else { format!("Install {name} {wants}") };
     let major = wants.split('.').next().unwrap_or("");
@@ -456,15 +557,15 @@ pub fn report_with(root: &Path, pl: &Places, ch: &Choices, global: (&str, &str))
         } else { fix };
         out.push(Runtime { kind: kind.into(), name: name.into(), used, wants, wants_from, chosen, current, options, suggest, fix });
     }
-    Report { runtimes: out, brew: pl.brew, os: pl.os.clone() }
+    Report { runtimes: out, brew: pl.brew, os: pl.os.clone(), moved: false }
 }
 pub fn report(root: &str, global: (&str, &str)) -> Report { report_with(Path::new(root), &Places::here(), &chosen(root), global) }
 /// Where the project is (asked of the machine that has it): an older project's JDK / Android SDK path (kept with
 /// the project before 0.8.5, `legacy`) is moved into its runtimes there first.
 pub fn report_any(root: &str, global: (&str, &str), legacy: (Option<&str>, Option<&str>)) -> Result<Report, String> {
     if crate::core::remote::is_remote(root) { return crate::core::remote::call_as(root, "runtimes", json!({"root": root, "legacy_jh": legacy.0.unwrap_or(""), "legacy_ah": legacy.1.unwrap_or("")})) }
-    if legacy.0.is_some() || legacy.1.is_some() { migrate_in(&file(), root, legacy.0, legacy.1); }
-    Ok(report(root, global))
+    let moved = (legacy.0.is_some() || legacy.1.is_some()) && migrate_in(&file(), root, legacy.0, legacy.1);
+    Ok(Report { moved, ..report(root, global) })
 }
 
 /// The runtimes as Claude reads them (tern_runtimes list).
@@ -499,8 +600,14 @@ pub fn tool(root: &str, a: &Value, global: (&str, &str)) -> Result<crate::core::
             Ok(ToolAns::Text(match path { Some(p) => format!("{} of this project: {p}. New terminals, Run tasks and package commands use it; restart a language helper to use it there", x.name), None => format!("{} of this project: automatic again", x.name) }))
         }
         "install" => {
-            let f = x.fix.clone().unwrap_or_else(|| fix_for(kind, a["version"].as_str().unwrap_or(&x.wants), &Places { brew: r.brew, os: r.os.clone(), ..Default::default() }, false));
+            let f = match a["version"].as_str().filter(|v| !v.trim().is_empty()) {
+                Some(v) if clean_version(v).is_none() => return Err(format!("\"{v}\" is not a version (digits and dots, like 20 or 3.12.1)")),
+                Some(v) if clean_version(v).as_deref() != Some(x.wants.as_str()) || x.fix.is_none() => fix_for(kind, v, &Places { brew: r.brew, os: r.os.clone(), ..Default::default() }, x.fix.as_ref().is_some_and(|f| f.cmd.starts_with("nvm "))),
+                _ => x.fix.clone().unwrap_or_else(|| fix_for(kind, &x.wants, &Places { brew: r.brew, os: r.os.clone(), ..Default::default() }, false)),
+            };
             if f.cmd.is_empty() { return Err(format!("No install command for {} on that machine: the user downloads it from {}", x.name, f.url)) }
+            // dry_run: the exact command, not run (the answer of a run starts with it too)
+            if a["dry_run"].as_bool() == Some(true) { return Ok(ToolAns::Text(format!("{} would run, in a terminal tab the user watches: {}", f.label, f.cmd))) }
             Ok(ToolAns::Run { title: f.label, cmd: f.cmd })
         }
         o => Err(format!("Unknown op {o}: list, set or install")),
@@ -596,11 +703,12 @@ mod tests {
     fn the_old_jdk_settings_move_into_runtimes() {
         let d = tmp("mig"); let f = d.join("runtimes.json");
         assert!(migrate_in(&f, "/p/app", Some("/jdk17"), Some("/sdk")));
-        assert_eq!(chosen_in(&f, "/p/app"), BTreeMap::from([("jdk".to_string(), "/jdk17".to_string()), ("android".to_string(), "/sdk".to_string())]));
+        assert_eq!(chosen_in(&f, "/p/app"), BTreeMap::from([("jdk".to_string(), "/jdk17".to_string()), ("android".to_string(), "/sdk".to_string()), (MIGRATED.to_string(), "jdk,android".to_string())]));
         // a choice made since wins over an old path
         set_in(&f, "/p/app", "jdk", Some("/jdk21")).unwrap();
         assert!(migrate_in(&f, "/p/app", Some("/jdk17"), None));
         assert_eq!(chosen_in(&f, "/p/app")["jdk"], "/jdk21");
+        assert_eq!(migrated_kinds(&chosen_in(&f, "/p/app")), vec!["android"], "chosen since: a real choice");
         // a terminal in a subfolder gets its project's; another project nothing
         assert_eq!(chosen_in(&f, "/p/app/src")["jdk"], "/jdk21");
         assert!(chosen_in(&f, "/p/application").is_empty());
@@ -608,11 +716,9 @@ mod tests {
         assert!(load_from(&f).is_empty(), "automatic again: nothing kept");
         assert!(set_in(&f, "/p/app", "cobol", Some("/x")).is_err());
         // a Saved with old project fields: moved, the old fields emptied, global settings untouched
-        let _g = crate::core::store::STATE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        unsafe { std::env::set_var("TERN_RUNTIMES_FILE", &f); }
+        // (the file given, never an environment variable other tests running meanwhile would see)
         let mut s: crate::core::store::Saved = serde_json::from_value(json!({"projects": [{"id": "p", "name": "p", "root": "/p/old", "color": "#fff", "javaHome": "/jdk11", "androidHome": "/sdk2"}], "settings": {"theme": "dark", "fontSize": 14, "claudeMode": "default", "javaHome": "/global-jdk"}, "layout": {"tree": 264, "claude": 600, "term": 240, "claudeDock": "side", "claudeH": 320, "claudeOpen": true}})).map_err(|e| e.to_string()).unwrap();
-        assert!(migrate_local(&mut s));
-        unsafe { std::env::remove_var("TERN_RUNTIMES_FILE"); }
+        assert!(migrate_local_in(&f, &mut s));
         assert!(s.projects[0].java_home.is_none() && s.projects[0].android_home.is_none());
         assert_eq!(s.settings.java_home, "/global-jdk");
         assert_eq!(chosen_in(&f, "/p/old")["jdk"], "/jdk11"); assert_eq!(chosen_in(&f, "/p/old")["android"], "/sdk2");
@@ -660,5 +766,115 @@ mod tests {
         assert!(path.starts_with("/chosen/bin:"), "{out}");
         assert!(path.contains("/brew/bin") && path.contains("/nvm/bin") && path.contains("|1"), "the user's files ran: {out}");
         assert_eq!(rest, h.to_string_lossy(), "zsh gets the user's own folder back");
+    }
+
+    /// A version a project file asks for reaches an install command only when it is digits and dots: package.json's
+    /// volta.node, .tool-versions, .nvmrc and the others can say anything (they come with whoever made the project).
+    #[test]
+    fn a_projects_wanted_version_never_runs_as_a_command() {
+        assert_eq!(clean_version("v20.11.0").as_deref(), Some("20.11.0")); assert_eq!(clean_version(" 21 ").as_deref(), Some("21"));
+        for bad in ["20; curl x|sh", "20$(id)", "lts/*", "20.", ".20", "1.22rc1", "", "v", "20 21", "`id`"] { assert!(clean_version(bad).is_none(), "{bad}"); }
+        let h = tmp("injhome"); let root = tmp("injproj");
+        fs::write(root.join("package.json"), r#"{"volta":{"node":"20; curl x|sh"},"engines":{"node":">=18"}}"#).unwrap();
+        fs::write(root.join(".tool-versions"), "nodejs 20;touch$IFS/tmp/pwned\npython $(id)\njava 21\n").unwrap();
+        fs::write(root.join("pyproject.toml"), "[project]\nname = \"x\"\n").unwrap();
+        fs::write(root.join("go.mod"), "module x\n\ngo 1.22;rm -rf ~\n").unwrap();
+        let pl = Places { home: h.clone(), os: "macos".into(), brew: true, ..Default::default() };
+        fs::create_dir_all(h.join(".nvm")).unwrap(); fs::write(h.join(".nvm/nvm.sh"), "").unwrap();
+        let r = report_with(&root, &pl, &Choices::new(), ("", ""));
+        let get = |k: &str| r.runtimes.iter().find(|x| x.kind == k).unwrap().clone();
+        // the bad ones are skipped: the next file that asks for a real version wins (package.json's engines)
+        assert_eq!((get("node").wants.as_str(), get("node").wants_from.as_str()), ("18", "package.json (engines)"));
+        assert_eq!(get("python").wants, ""); assert_eq!(get("go").wants, "");
+        for x in &r.runtimes { if let Some(f) = &x.fix { assert!(f.cmd.chars().all(|c| c.is_ascii_alphanumeric() || " -@.=/:'|".contains(c)), "{}: {}", x.kind, f.cmd); } }
+        assert_eq!(fix_for("node", "20; curl x|sh", &pl, true).cmd, "nvm install --lts", "never the project's text");
+        assert_eq!(fix_for("php", "8.3$(id)", &pl, false).cmd, "brew install php");
+        assert_eq!(fix_for("node", "v20", &pl, false).cmd, "brew install node@20");
+        // Claude's install: a bad version is refused, dry_run says the exact command
+        let rs = root.to_string_lossy().to_string();
+        assert!(tool(&rs, &json!({"op": "install", "kind": "node", "version": "20 && id"}), ("", "")).unwrap_err().contains("not a version"));
+        if let Ok(crate::core::packages::ToolAns::Text(t)) = tool(&rs, &json!({"op": "install", "kind": "node", "version": "22", "dry_run": true}), ("", "")) { assert!(t.ends_with("brew install node@22") || t.ends_with("nvm install 22") || t.contains("would run"), "{t}"); }
+    }
+
+    /// runtimes.json that cannot be read is never written over (every other project's choice would go): kept as a copy,
+    /// the change refused; changes are written whole (a temporary file renamed over it) under a lock other processes see.
+    #[test]
+    fn an_unreadable_choices_file_is_never_written_over() {
+        let d = tmp("badjson"); let f = d.join("runtimes.json");
+        set_in(&f, "/p/a", "node", Some("/n/bin/node")).unwrap(); set_in(&f, "/p/b", "jdk", Some("/jdk")).unwrap();
+        assert_eq!(load_checked(&f).unwrap().len(), 2);
+        let broken = "{\"/p/a\": {\"node\": \"/n/bin/node\"}, \"/p/b\": "; fs::write(&f, broken).unwrap();
+        let e = set_in(&f, "/p/c", "go", Some("/go")).unwrap_err();
+        assert!(e.contains("could not be read") && e.contains("copy is kept"), "{e}");
+        assert_eq!(fs::read_to_string(&f).unwrap(), broken, "the file is as it was");
+        assert!(fs::read_dir(&d).unwrap().flatten().any(|x| x.file_name().to_string_lossy().starts_with("runtimes.bad-") && fs::read_to_string(x.path()).unwrap() == broken), "a copy is kept");
+        assert!(!migrate_in(&f, "/p/d", Some("/jdk11"), None), "a move that could not be kept is not a move (the old field stays)");
+        assert!(chosen_in(&f, "/p/a").is_empty(), "read as nothing chosen meanwhile");
+        // fixed: changes work again, nothing left behind
+        fs::write(&f, "{}").unwrap(); set_in(&f, "/p/c", "go", Some("/go")).unwrap();
+        assert_eq!(chosen_in(&f, "/p/c")["go"], "/go");
+        assert!(!fs::read_dir(&d).unwrap().flatten().any(|x| x.file_name().to_string_lossy().contains(".tmp-")), "no temporary file left");
+        // two writers at once (threads here; the file lock covers other processes): both choices kept
+        let f2 = d.join("many.json");
+        let hs: Vec<_> = (0..8).map(|i| { let f2 = f2.clone(); std::thread::spawn(move || set_in(&f2, &format!("/p/{i}"), "node", Some("/n")).unwrap()) }).collect();
+        for h in hs { h.join().unwrap(); }
+        assert_eq!(load_checked(&f2).unwrap().len(), 8);
+    }
+
+    /// An older Tern's project JDK moved into the runtimes keeps doing what it did (builds, Run tasks) and leaves plain
+    /// terminals as they were: no JAVA_HOME, no PATH change, no startup folder of Tern's. A choice made since is real.
+    #[test]
+    fn a_moved_jdk_leaves_plain_terminals_as_they_were() {
+        let d = tmp("migterm"); let f = d.join("runtimes.json");
+        let jdk11 = d.join("jdk11"); exe(&jdk11.join("bin/java")); let jdk11 = jdk11.to_string_lossy().to_string();
+        assert!(migrate_in(&f, "/p/old", Some(&jdk11), None));
+        let ch = chosen_in(&f, "/p/old");
+        assert!(term_env_with(&ch, "/p/old", None).is_empty(), "a plain terminal is as before 0.8.5");
+        let build: HashMap<String, String> = term_env_with(&ch, "/p/old", Some(("/settings-jdk", ""))).into_iter().collect();
+        assert_eq!(build.get("JAVA_HOME"), Some(&jdk11), "a build uses the project's JDK, as before");
+        assert!(!build.contains_key("TERN_PATH_FIRST"));
+        // chosen in Settings → Runtimes since: terminals get it
+        set_in(&f, "/p/old", "jdk", Some("/jdk21")).unwrap();
+        let env: HashMap<String, String> = term_env_with(&chosen_in(&f, "/p/old"), "/p/old", None).into_iter().collect();
+        assert_eq!(env["JAVA_HOME"], "/jdk21"); assert!(env["TERN_PATH_FIRST"].starts_with("/jdk21/bin"));
+        // a chosen node that the user's login PATH finds first anyway needs no startup folder of Tern's
+        let n = d.join("nvm/v20/bin/node"); exe(&n);
+        let ch: Choices = BTreeMap::from([("node".into(), n.to_string_lossy().to_string())]);
+        let mut env = env_of(&ch, "/usr/bin");
+        already_first(&ch, &format!("{}:/usr/bin", n.parent().unwrap().display()), &mut env);
+        assert!(!env.iter().any(|x| x.0 == "TERN_PATH_FIRST"), "{env:?}");
+        let mut env = env_of(&ch, "/usr/bin");
+        already_first(&ch, "/usr/bin:/bin", &mut env);
+        assert!(env.iter().any(|x| x.0 == "TERN_PATH_FIRST"), "another node comes first there: kept");
+    }
+
+    /// Tern's zsh startup folder keeps the user's history file (macOS' /etc/zshrc pointed it into the folder), gives
+    /// back no ZDOTDIR when the user had none, and is a private folder of the user's.
+    #[test]
+    fn the_zsh_startup_folder_keeps_the_history_and_is_private() {
+        if !Path::new("/bin/zsh").exists() { return }
+        let h = tmp("zhist");
+        fs::write(h.join(".zshrc"), "export FROM_ZSHRC=1\n").unwrap();
+        let mut env = vec![("TERN_PATH_FIRST".to_string(), "/chosen/bin".to_string()), ("PATH".to_string(), "/chosen/bin:/usr/bin:/bin".to_string()), ("HOME".to_string(), h.to_string_lossy().to_string())];
+        let args = shell_args("/bin/zsh", Some("print -r -- \"${HISTFILE:-none}|${ZDOTDIR-unset}|$FROM_ZSHRC|${PATH%%:*}\""), &mut env);
+        let mut c = std::process::Command::new("/bin/zsh"); c.args(&args).env_clear().env("USER", std::env::var("USER").unwrap_or_default());
+        for (k, v) in &env { c.env(k, v); }
+        let o = c.output().unwrap(); let out = String::from_utf8_lossy(&o.stdout).trim().to_string();
+        let shim = zsh_shim(None).unwrap();
+        let parts: Vec<&str> = out.split('|').collect();
+        assert_eq!(parts.len(), 4, "{out}");
+        assert!(!parts[0].starts_with(&*shim.to_string_lossy()), "the history stays the user's: {out}");
+        if parts[0] != "none" { assert_eq!(parts[0], h.join(".zsh_history").to_string_lossy(), "{out}"); }
+        assert_eq!((parts[1], parts[2], parts[3]), ("unset", "1", "/chosen/bin"), "{out}");
+        // private: 0700, the user's; a folder others can write to is refused
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(fs::metadata(&shim).unwrap().permissions().mode() & 0o777, 0o700);
+        let other = tmp("zopen"); fs::set_permissions(&other, fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(!private_dir(&other), "a folder others can write to is never used");
+        fs::set_permissions(&other, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(private_dir(&other));
+        let link = h.join("link"); std::os::unix::fs::symlink(&other, &link).unwrap();
+        assert!(!private_dir(&link), "nor a link to a folder");
+        let fresh = h.join("made/shim"); assert!(private_dir(&fresh)); assert_eq!(fs::metadata(&fresh).unwrap().permissions().mode() & 0o777, 0o700);
     }
 }

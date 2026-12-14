@@ -34,18 +34,25 @@ pub struct Manager {
     #[serde(default)] pub remove: String,
 }
 
-/// A name (or several, with versions: "lodash@^4", "symfony/console:^6", "requests>=2") for the shell: each word in
-/// single quotes, so nothing in it runs.
-pub fn quote_names(names: &str) -> String { names.split_whitespace().map(sh_quote).collect::<Vec<_>>().join(" ") }
-pub fn sh_quote(s: &str) -> String { if !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || "-_./@:=^+,".contains(c)) { s.to_string() } else { format!("'{}'", s.replace('\'', "'\\''")) } }
+/// A name (or several, with versions: "lodash@^4", "symfony/console:^6", "requests>=2") for the shell: every word in
+/// single quotes (an embedded ' escaped), always, so nothing in it runs or expands in any shell (zsh's EXTENDED_GLOB
+/// reads `^`, its EQUALS a leading `=`, and the user's shell may set either).
+pub fn quote_names(names: &str) -> String { names.split_whitespace().map(sq).collect::<Vec<_>>().join(" ") }
+/// One word in single quotes.
+pub fn sq(s: &str) -> String { format!("'{}'", s.replace('\'', "'\\''")) }
+/// A path or a word for the shell: as it is when it has only characters no shell treats specially (letters, digits,
+/// `_ - . / @ : + ,`, not starting with `-`), else in single quotes.
+pub fn sh_quote(s: &str) -> String { if !s.is_empty() && !s.starts_with('-') && s.chars().all(|c| c.is_ascii_alphanumeric() || "-_./@:+,".contains(c)) { s.to_string() } else { sq(s) } }
+/// A name that would be read as an option of the manager (`--registry=…`): refused.
+fn bad_name(names: &str) -> Option<&str> { names.split_whitespace().find(|n| n.starts_with('-')) }
 
 impl Manager {
     /// The command that adds these packages (None: the manager has no such command, e.g. Maven).
     pub fn add_cmd(&self, names: &str, dev: bool) -> Option<String> {
         let t = if dev && !self.add_dev.is_empty() { &self.add_dev } else { &self.add };
-        (!t.is_empty() && !names.trim().is_empty()).then(|| t.replace("{pkg}", &quote_names(names)))
+        (!t.is_empty() && !names.trim().is_empty() && bad_name(names).is_none()).then(|| t.replace("{pkg}", &quote_names(names)))
     }
-    pub fn remove_cmd(&self, names: &str) -> Option<String> { (!self.remove.is_empty() && !names.trim().is_empty()).then(|| self.remove.replace("{pkg}", &quote_names(names))) }
+    pub fn remove_cmd(&self, names: &str) -> Option<String> { (!self.remove.is_empty() && !names.trim().is_empty() && bad_name(names).is_none()).then(|| self.remove.replace("{pkg}", &quote_names(names))) }
     /// Whether "Install dependencies" should be offered (its folder is missing or older than the lockfile).
     pub fn needs_install(&self) -> bool { matches!(self.state.as_str(), "missing" | "stale") && !self.install.is_empty() }
 }
@@ -206,6 +213,7 @@ pub fn tool(root: &str, a: &Value) -> Result<ToolAns, String> {
         o => return Err(format!("Unknown op {o}: list, install, add, remove or outdated")),
     };
     if (op == "add" || op == "remove") && names.trim().is_empty() { return Err("Give the package names in `packages`".into()) }
+    if let Some(n) = bad_name(&names).filter(|_| op == "add" || op == "remove") { return Err(format!("\"{n}\" is not a package name (it would be read as an option)")) }
     let cmd = cmd.ok_or(format!("{} has no command for that{}", pick.name, if pick.id == "maven" || pick.id == "gradle" { ": edit its build file" } else { "" }))?;
     Ok(ToolAns::Run { title: title.chars().take(60).collect(), cmd })
 }
@@ -223,7 +231,7 @@ mod tests {
         let d = tmp("lock");
         fs::write(d.join("package.json"), r#"{"dependencies":{"vue":"^3"}}"#).unwrap();
         assert_eq!(ids(&d), vec!["npm"]);
-        for (lock, id, add_dev) in [("pnpm-lock.yaml", "pnpm", "pnpm add -D vue"), ("yarn.lock", "yarn", "yarn add -D vue"), ("bun.lockb", "bun", "bun add -d vue"), ("package-lock.json", "npm", "npm install -D vue")] {
+        for (lock, id, add_dev) in [("pnpm-lock.yaml", "pnpm", "pnpm add -D 'vue'"), ("yarn.lock", "yarn", "yarn add -D 'vue'"), ("bun.lockb", "bun", "bun add -d 'vue'"), ("package-lock.json", "npm", "npm install -D 'vue'")] {
             for f in ["pnpm-lock.yaml", "yarn.lock", "bun.lockb", "package-lock.json"] { let _ = fs::remove_file(d.join(f)); }
             fs::write(d.join(lock), "").unwrap();
             let x = detect(&d).remove(0);
@@ -237,9 +245,9 @@ mod tests {
         // Python: uv, Poetry, Pipenv, pip
         let p = tmp("py");
         fs::write(p.join("pyproject.toml"), "[project]\nname = \"x\"\n").unwrap(); fs::write(p.join("uv.lock"), "").unwrap();
-        let x = detect(&p).remove(0); assert_eq!((x.id.as_str(), x.install.as_str()), ("uv", "uv sync")); assert_eq!(x.add_cmd("requests", true).unwrap(), "uv add --dev requests");
+        let x = detect(&p).remove(0); assert_eq!((x.id.as_str(), x.install.as_str()), ("uv", "uv sync")); assert_eq!(x.add_cmd("requests", true).unwrap(), "uv add --dev 'requests'");
         fs::remove_file(p.join("uv.lock")).unwrap(); fs::write(p.join("pyproject.toml"), "[tool.poetry]\nname = \"x\"\n").unwrap();
-        let x = detect(&p).remove(0); assert_eq!(x.id, "poetry"); assert_eq!(x.add_cmd("black", true).unwrap(), "poetry add --group dev black"); assert_eq!(x.state, "missing");
+        let x = detect(&p).remove(0); assert_eq!(x.id, "poetry"); assert_eq!(x.add_cmd("black", true).unwrap(), "poetry add --group dev 'black'"); assert_eq!(x.state, "missing");
         fs::remove_file(p.join("pyproject.toml")).unwrap(); fs::write(p.join("Pipfile"), "").unwrap();
         assert_eq!(ids(&p), vec!["pipenv"]);
         fs::remove_file(p.join("Pipfile")).unwrap(); fs::write(p.join("requirements.txt"), "flask\n").unwrap();
@@ -251,13 +259,17 @@ mod tests {
         for f in ["composer.json", "Cargo.toml", "go.mod", "pom.xml", "Gemfile"] { fs::write(o.join(f), if f == "composer.json" { r#"{"require":{"php":">=8.2","laravel/framework":"^11"}}"# } else { "" }).unwrap(); }
         assert_eq!(ids(&o), vec!["composer", "cargo", "go", "maven", "bundler"]);
         let all = detect(&o);
-        assert_eq!(all[0].add_cmd("laravel/pint", true).unwrap(), "composer require --dev laravel/pint");
-        assert_eq!(all[1].add_cmd("serde", false).unwrap(), "cargo add serde");
-        assert_eq!(all[2].remove_cmd("golang.org/x/text").unwrap(), "go get golang.org/x/text@none");
+        assert_eq!(all[0].add_cmd("laravel/pint", true).unwrap(), "composer require --dev 'laravel/pint'");
+        assert_eq!(all[1].add_cmd("serde", false).unwrap(), "cargo add 'serde'");
+        assert_eq!(all[2].remove_cmd("golang.org/x/text").unwrap(), "go get 'golang.org/x/text'@none");
         assert!(all[3].add_cmd("junit", false).is_none(), "Maven has no add command");
-        assert_eq!(all[4].add_cmd("rails", true).unwrap(), "bundle add rails --group development");
+        assert_eq!(all[4].add_cmd("rails", true).unwrap(), "bundle add 'rails' --group development");
         // names are quoted for the shell
-        assert_eq!(all[1].add_cmd("serde; rm -rf ~", false).unwrap(), "cargo add 'serde;' rm -rf '~'");
+        assert_eq!(all[1].add_cmd("serde; rm ~", false).unwrap(), "cargo add 'serde;' 'rm' '~'");
+        // every spec in single quotes (zsh's EXTENDED_GLOB reads ^, EQUALS a leading =), embedded quotes escaped
+        assert_eq!(all[1].add_cmd("lodash@^4 =x it's", false).unwrap(), "cargo add 'lodash@^4' '=x' 'it'\\''s'");
+        // a name that would be an option of the manager is refused
+        assert!(all[1].add_cmd("--registry=https://evil serde", false).is_none() && all[1].remove_cmd("-rf", ).is_none());
     }
 
     #[test]
@@ -288,7 +300,7 @@ mod tests {
         let p = tmp("venv"); fs::write(p.join("requirements.txt"), "flask\n").unwrap();
         fs::create_dir_all(p.join(".venv/bin")).unwrap(); fs::create_dir_all(p.join(".venv/lib/python3.12/site-packages")).unwrap(); fs::write(p.join(".venv/pyvenv.cfg"), "version = 3.12.1\n").unwrap(); fs::write(p.join(".venv/bin/python"), "").unwrap();
         let x = detect(&p).remove(0);
-        assert_eq!(x.install, ".venv/bin/pip install -r requirements.txt"); assert_eq!(x.add_cmd("requests", false).unwrap(), ".venv/bin/pip install requests"); assert_eq!(x.state, "ok");
+        assert_eq!(x.install, ".venv/bin/pip install -r requirements.txt"); assert_eq!(x.add_cmd("requests", false).unwrap(), ".venv/bin/pip install 'requests'"); assert_eq!(x.state, "ok");
     }
 
     #[test]
@@ -298,11 +310,12 @@ mod tests {
         let r = d.to_string_lossy().to_string();
         let run = |a: Value| tool(&r, &a).unwrap();
         assert_eq!(run(serde_json::json!({"op": "install"})), ToolAns::Run { title: "Install dependencies (Yarn)".into(), cmd: "yarn install".into() });
-        assert_eq!(run(serde_json::json!({"op": "add", "packages": ["lodash", "zod@3"], "dev": true})), ToolAns::Run { title: "Add lodash zod@3".into(), cmd: "yarn add -D lodash zod@3".into() });
-        assert_eq!(run(serde_json::json!({"op": "add", "packages": "anyhow", "manager": "cargo"})), ToolAns::Run { title: "Add anyhow".into(), cmd: "cargo add anyhow".into() });
+        assert_eq!(run(serde_json::json!({"op": "add", "packages": ["lodash", "zod@3"], "dev": true})), ToolAns::Run { title: "Add lodash zod@3".into(), cmd: "yarn add -D 'lodash' 'zod@3'".into() });
+        assert_eq!(run(serde_json::json!({"op": "add", "packages": "anyhow", "manager": "cargo"})), ToolAns::Run { title: "Add anyhow".into(), cmd: "cargo add 'anyhow'".into() });
         assert_eq!(run(serde_json::json!({"op": "outdated", "manager": "cargo"})), ToolAns::Run { title: "Outdated packages (Cargo)".into(), cmd: "cargo update --dry-run".into() });
         assert!(matches!(run(serde_json::json!({})), ToolAns::Text(t) if t.contains("Yarn (id yarn)") && t.contains("NEEDS INSTALL")));
         assert!(tool(&r, &serde_json::json!({"op": "add"})).is_err());
+        assert!(tool(&r, &serde_json::json!({"op": "add", "packages": ["--global", "x"]})).unwrap_err().contains("not a package name"));
         assert!(tool(&r, &serde_json::json!({"op": "add", "packages": "x", "manager": "composer"})).unwrap_err().contains("no composer"));
     }
 }

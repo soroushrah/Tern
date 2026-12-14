@@ -262,6 +262,8 @@ impl Workspace {
         } else { return reply(Err("Give a task id (tern_tasks) or a command".into())) };
         if tab.is_empty() { return reply(Err("Could not start it".into())) }
         let wait = a["wait_seconds"].as_u64().unwrap_or(120).min(600);
+        // (tern_packages / tern_runtimes: the answer starts with the exact command Tern ran)
+        let shown = a["show_command"].as_bool().unwrap_or(false).then(|| a["command"].as_str().map(|c| format!("Command: {c}\n"))).flatten().unwrap_or_default();
         cx.spawn(async move |w, cx| {
             let start = std::time::Instant::now();
             loop {
@@ -269,7 +271,7 @@ impl Workspace {
                 let r = w.update(cx, |w, _| {
                     let t = w.terms.iter_mut().find(|t| t.id == tab)?;
                     let done = matches!(t.run, Some(RunState::Ok) | Some(RunState::Fail) | Some(RunState::Stopped) | Some(RunState::Skipped));
-                    (done || start.elapsed().as_secs() >= wait).then(|| format!("tab {} · {} · {}\n{}", t.id, t.title, term_state(t), term_tail(&mut t.surf.parser, 150)))
+                    (done || start.elapsed().as_secs() >= wait).then(|| format!("{shown}tab {} · {} · {}\n{}", t.id, t.title, term_state(t), term_tail(&mut t.surf.parser, 150)))
                 });
                 match r { Ok(Some(t)) => { crate::core::db::mcp::web_reply(n, Ok(t)); return } Ok(None) => {} Err(_) => return }
                 if start.elapsed().as_secs() > wait + 20 { crate::core::db::mcp::web_reply(n, Err("The terminal tab was closed".into())); return }
@@ -293,7 +295,7 @@ impl Workspace {
                 Ok(crate::core::packages::ToolAns::Text(t)) => { if tool == "tern_runtimes" && op == "set" { if let Some(r) = w.project().map(|p| p.root.clone()) { w.pkg.rt.remove(&r); w.run_info.remove(&r); } } reply(Ok(t)) }
                 Ok(crate::core::packages::ToolAns::Run { title, cmd }) => {
                     if let Some(r) = w.project().map(|p| p.root.clone()) { w.pkg.managers.remove(&r); w.pkg.rt.remove(&r); }
-                    let mut run = serde_json::json!({"command": cmd, "title": title}); if let Some(s) = a["wait_seconds"].as_u64() { run["wait_seconds"] = s.into(); }
+                    let mut run = serde_json::json!({"command": cmd, "title": title, "show_command": true}); if let Some(s) = a["wait_seconds"].as_u64() { run["wait_seconds"] = s.into(); }
                     w.tool_run(n, p, run, cx);
                 }
             });

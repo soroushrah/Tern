@@ -198,11 +198,16 @@ When a new bug is reported and fixed, add it here in the same change.
 
 ## Keys (0.8.2, plans/ide-plan.md phase 2, plans/ide-audit.md §4)
 
-66. **An existing user's keys never change by themselves.** A state without a keymap preset is Tern classic, exactly the
-    keys before presets; only a new install gets VS Code (and the "Where do you come from?" card, once). Tests:
-    `tern_classic_is_todays_keys` (core and UI), `an_existing_users_keys_never_change_by_themselves`.
-67. **Find in Files is ⌘⇧F in every preset** (VS Code, JetBrains, Sublime Text, Zed; Tern classic too), and Replace in
-    Files ⌘⇧R in JetBrains (it was ⌃⇧F / missing, as in no JetBrains keymap). Tests: `the_jetbrains_preset_fixes_the_old_differences`,
+66. **An existing user's keys never change by themselves.** A state without a keymap preset is Tern classic: every key
+    of the table before presets still does what it did, and only documented additions come on top (Find in Files
+    also on ⌘⇧F, #67); only a new install gets VS Code (and the "Where do you come from?" card, once). A state file
+    that is there but cannot be read is kept and its user stays an existing one (it looked like a new install: VS Code
+    keys and the card). Tests: `tern_classic_is_todays_keys` (against a frozen copy of the 0.8.x table),
+    `tern_classic_keeps_todays_keys` (UI), `an_existing_users_keys_never_change_by_themselves`,
+    `an_unreadable_state_file_is_kept_and_its_user_is_not_new`.
+67. **Find in Files is ⌘⇧F in every preset** (VS Code, JetBrains, Sublime Text, Zed; in Tern classic as well as its
+    old ⌃⇧F, which keeps working there, #66), and Replace in Files ⌘⇧R in JetBrains (it was ⌃⇧F / missing, as in no
+    JetBrains keymap). Tests: `the_jetbrains_preset_fixes_the_old_differences`,
     `vs_code_keys_open_go_to_file_and_find_in_files`.
 68. **A VS Code person's keys do what VS Code does**: ⌘P Go to File (not Parameter Info), ⌘D next occurrence (not
     Duplicate), F12 definition, ⌥↑/⌥↓ move line. Tests: `the_vs_code_preset_has_vs_codes_keys`, `f12_and_cmd_click_follow_the_preset`.
@@ -231,7 +236,8 @@ When a new bug is reported and fixed, add it here in the same change.
 76. **A language helper is set up where the project is, into Tern's folder only** (never system-wide, never sudo),
     with its steps shown; downloads are checked against their SHA-256 and a wrong one is never kept; a missing or too
     old runtime is said in plain words with what to install ("Node 18 or newer is needed for Intelephense…"); a failed
-    set-up is not retried by itself in a loop. Tests: `servers_install_into_terns_folder_and_downloads_are_checked`,
+    set-up is never retried in a loop: Install / Try again at once, by itself at the next file of the language a
+    minute later at the earliest (it was never retried by itself that session). Test: `a_failed_setup_is_tried_again_after_a_while`. Tests: `servers_install_into_terns_folder_and_downloads_are_checked`,
     `runtimes_are_checked_with_a_plain_message`.
 77. **Never a macOS "install the developer tools" or "install Java" dialog from looking for a helper**: Tern never
     runs `xcrun` or the /usr/bin python3 / java stand-ins to look (it checks the real files first).
@@ -258,3 +264,37 @@ When a new bug is reported and fixed, add it here in the same change.
     the user's shell startup files (brew shellenv, nvm) put another first, and on another machine with no window
     open. Tests: `terminals_tasks_and_helpers_get_the_chosen_runtimes`,
     `zsh_startup_files_do_not_take_the_chosen_runtime_away`, `packages_and_runtimes_are_found_and_used_on_the_other_mac`.
+84. **Nothing a project's files say runs as a command** (review 0.9.0): the version a project asks for
+    (`.tool-versions`, package.json's `volta.node`, .nvmrc, .python-version, go.mod…) went unquoted into "Install
+    <runtime>" (`nvm install 20; curl …|sh`). Only digits and dots count; anything else is ignored. Claude's install
+    refuses another version, `dry_run` shows the exact command and every answer starts with it. Package names are
+    always in single quotes (zsh's EXTENDED_GLOB read `^`), and a name starting with `-` is refused. Tests:
+    `a_projects_wanted_version_never_runs_as_a_command`, `the_manager_comes_from_the_lockfile`, `claudes_tool_picks_the_command`.
+85. **One helper set-up at a time per folder** (review 0.9.0): the npm-based helpers (PHP, TypeScript, Vue, Svelte,
+    CSS, HTML, JSON, YAML, Bash) all install into `~/.tern/servers` and two npm runs there at once broke it; closing
+    one project cancelled the set-up another project (or member) still waited for. Tests:
+    `helpers_sharing_a_folder_install_one_at_a_time`, `cancelling_an_install_waits_for_the_last_waiter`.
+86. **A downloaded helper is found where it unpacks and is installed whole** (review 0.9.0): clangd's set-up always
+    said it failed (its program is in `clangd_<version>/bin/`); a download is unpacked beside Tern's folder and put in
+    place only once complete, a cancelled or broken one leaves the old one working, and a folder without its
+    completion mark is not an install (Install repairs it). Test: `a_download_is_found_where_it_unpacks_and_installed_whole`.
+87. **A terminal of Tern keeps the user's shell history and shell** (review 0.9.0): with a runtime chosen, macOS'
+    /etc/zshrc put the history into Tern's startup folder (`HISTFILE` is set back, as VS Code does), and ZDOTDIR is
+    the user's (none again when they had none). The folder is the user's own (`~/.tern/zsh-shim`, mode 0700, checked:
+    it was `/tmp/tern-zsh-$USER`, which another user could make first). A terminal needs no startup folder at all when
+    nothing is chosen or the shell finds the chosen one first anyway, and a JDK moved from an older Tern leaves plain
+    terminals as they were. Tests: `the_zsh_startup_folder_keeps_the_history_and_is_private`,
+    `a_moved_jdk_leaves_plain_terminals_as_they_were`, `zsh_startup_files_do_not_take_the_chosen_runtime_away`.
+88. **No runtime choice is lost** (review 0.9.0): runtimes.json that could not be read was written back with only the
+    new choice (every other project's gone); now it is never written over (a copy kept, the change refused), writes are
+    whole (temporary file + rename) and locked across processes. A remote project's old JDK / SDK field is emptied only
+    when the other machine confirms it kept it. Tests: `an_unreadable_choices_file_is_never_written_over`,
+    `the_old_jdk_settings_move_into_runtimes`, `packages_and_runtimes_are_found_and_used_on_the_other_mac`.
+89. **File Structure reads Rust lifetimes right** (review 0.9.0): `'` started a string, so `&'static str {` lost its
+    brace and the blocks after it nested wrong; now `'` is a character only when it closes like one (`'x'`, `'\n'`,
+    `'\u{..}'`), in the languages that have them. Test: `rust_lifetimes_and_char_literals_keep_the_blocks`.
+90. **Redraws stay cheap in Settings → Shortcuts and the status bar** (review 0.9.0): the editors on this Mac were
+    looked for at every redraw and the preset's keymap built once per row; importing read files (and JetBrains' jars)
+    on the window's thread; the Problems count copied and sorted every diagnostic per frame. Now: looked at when the
+    section opens, built once per preset, imported in the background, counts kept as diagnostics come. Tests:
+    `problem_counts_are_kept_as_diagnostics_come`, `the_first_run_card_asks_where_you_come_from`.

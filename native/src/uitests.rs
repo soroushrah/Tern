@@ -1560,6 +1560,8 @@ fn a_sound_can_be_chosen_for_a_git_moment_and_removed(cx: &mut TestAppContext) {
 /// the first one active, and the tree stayed empty).
 #[gpui_kit::test]
 fn switching_projects_shows_the_other_projects_files(cx: &mut TestAppContext) {
+    // the window queue is shared: tests that read it (wait_for pumps it) take turns
+    let _q = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut st = state(json!([{"kind":"user","text":"hi"}]), json!({}));
     let other = std::env::temp_dir().join(format!("tern-uitest-proj2-{}", std::process::id())); std::fs::create_dir_all(other.join("src")).unwrap();
     std::fs::write(other.join("main.rs"), "fn main() {}\n").unwrap(); std::fs::write(other.join("src/lib.rs"), "\n").unwrap();
@@ -2289,6 +2291,8 @@ fn a_codespace_is_started_set_up_and_connected_in_one_tap(cx: &mut TestAppContex
 /// show. The device flow's two requests go to github.com, never with a client secret.
 #[gpui_kit::test]
 fn signing_in_with_github_shows_the_code_and_keeps_the_token(cx: &mut TestAppContext) {
+    // the window queue is shared: tests that read it (wait_for pumps it) take turns
+    let _q = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _gg = crate::core::codespaces::GH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let d = std::env::temp_dir().join(format!("tern-gh-signin-{}", std::process::id()));
     let gh = fake_github(&d, r#"
@@ -2327,6 +2331,8 @@ fn signing_in_with_github_shows_the_code_and_keeps_the_token(cx: &mut TestAppCon
 /// "Sign in with GitHub" shows again, never an error with no way out.
 #[gpui_kit::test]
 fn a_revoked_github_sign_in_offers_signing_in_again(cx: &mut TestAppContext) {
+    // the window queue is shared: tests that read it (wait_for pumps it) take turns
+    let _q = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _gg = crate::core::codespaces::GH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let d = std::env::temp_dir().join(format!("tern-gh-revoked-{}", std::process::id()));
     let gh = fake_github(&d, r#"
@@ -5854,6 +5860,8 @@ fn recheck_072_the_trees_header_keeps_its_buttons_in_a_narrow_tree(cx: &mut Test
 /// inside the page's area while the page shows?
 #[gpui_kit::test]
 fn review_073_the_sign_in_card_is_not_under_the_page(cx: &mut TestAppContext) {
+    // the window queue is shared: tests that read it (wait_for pumps it) take turns
+    let _q = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _gg = crate::core::codespaces::GH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let d = std::env::temp_dir().join(format!("tern-rv073-card-{}", std::process::id()));
     let gh = fake_github(&d, r#"
@@ -5981,6 +5989,8 @@ fn claude_asks_before_making_a_codespace(cx: &mut TestAppContext) {
 /// is refused the button shows: the release's own test.)
 #[gpui_kit::test]
 fn review_073_a_refused_sign_in_on_connect_offers_signing_in_again(cx: &mut TestAppContext) {
+    // the window queue is shared: tests that read it (wait_for pumps it) take turns
+    let _q = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _gg = crate::core::codespaces::GH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let d = std::env::temp_dir().join(format!("tern-rv073-refused-{}", std::process::id()));
     let gh = fake_github(&d, r#"
@@ -7432,6 +7442,8 @@ fn caret_line(cx: &mut TestAppContext, ws: &Entity<Workspace>, path: &str) -> u3
 /// open files are changed in their editor (unsaved edits kept, nothing written behind it), the others on disk.
 #[gpui_kit::test]
 fn rename_changes_the_editor_text_and_never_crashes_on_accents(cx: &mut TestAppContext) {
+    // the window queue is shared: tests that read it (wait_for pumps it) take turns
+    let _q = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let a_text = "<?php\nfunction total() { return 1; }\n$msg = \"üüüüüüüü\"; total();\n";
     let (mut st, root) = lsp_proj("rename", &[("a.php", a_text), ("lib/b.php", "<?php\necho total();\n")]);
     let (a, b) = (format!("{root}/a.php"), format!("{root}/lib/b.php"));
@@ -7465,6 +7477,8 @@ fn rename_changes_the_editor_text_and_never_crashes_on_accents(cx: &mut TestAppC
 /// go to definition starts the server again and every open tab is opened in it (they kept the dead one before).
 #[gpui_kit::test]
 fn open_tabs_work_again_after_the_server_stopped(cx: &mut TestAppContext) {
+    // the window queue is shared: tests that read it (wait_for pumps it) take turns
+    let _q = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let at = "<?php\n\nfunction greet() {}\n\ngreet();\n";
     let (mut st, root) = lsp_proj("stopped", &[("Dév [id]/a.php", at), ("Dév [id]/b.php", "<?php\necho 1;\n")]);
     let (a, b) = (format!("{root}/Dév [id]/a.php"), format!("{root}/Dév [id]/b.php"));
@@ -7513,6 +7527,8 @@ fn back_and_forward_follow_jumps_inside_one_file(cx: &mut TestAppContext) {
 /// every definition is listed (found off the window's thread); one opens, and Back comes back from it.
 #[gpui_kit::test]
 fn cmd_b_without_a_server_lists_every_definition(cx: &mut TestAppContext) {
+    // the window queue is shared: tests that read it (wait_for pumps it) take turns
+    let _q = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let main = "<?php\nfunction helper() {}\n\n\n\n\n\n\n\n\n$u = new User();\nhelper();\n";
     let (mut st, root) = lsp_proj("defs", &[("main.php", main), ("app/User.php", "<?php\nnamespace App;\nclass User {}\n"), ("legacy/User.php", "<?php\nclass User {}\n")]);
     let m = format!("{root}/main.php");
@@ -7882,12 +7898,19 @@ fn tern_classic_keeps_todays_keys(cx: &mut TestAppContext) {
     assert!(ov_tab(cx, &ws).is_none(), "⌘P is Parameter Info in the editor, as before");
     press(cx, h, "cmd-shift-o");
     assert_eq!(ov_tab(cx, &ws), Some(("search".into(), "files".into())));
+    // Find in Files: still ⌃⇧F (its key before presets), and ⌘⇧F as everywhere
+    press(cx, h, "escape");
+    cx.update_window(h, |_, window, cx| { let s = ws.read(cx).editors.docs[&_path].state.clone(); s.update(cx, |x, cx| x.focus(window, cx)); }).unwrap();
+    press(cx, h, "ctrl-shift-f");
+    assert_eq!(ov_tab(cx, &ws), Some(("search".into(), "text".into())), "⌃⇧F still opens Find in Files in Tern classic");
 }
 
 /// F12 (and its key without an F-key) goes to the definition in the VS Code preset; ⌘-click keeps the editor's own
 /// go-to-definition there, and adds a cursor when Settings → Shortcuts says so (Sublime Text's way).
 #[gpui_kit::test]
 fn f12_and_cmd_click_follow_the_preset(cx: &mut TestAppContext) {
+    // the window queue is shared: tests that read it (wait_for pumps it) take turns
+    let _q = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let main = "<?php\nfunction helper() {}\n\n\n\n\n\n\n\n\nhelper();\nhelper();\n";
     let (mut st, root) = lsp_proj("keys-f12", &[("main.php", main)]);
     let m = format!("{root}/main.php");
@@ -7916,6 +7939,8 @@ fn f12_and_cmd_click_follow_the_preset(cx: &mut TestAppContext) {
 /// imports the person's own shortcuts and says what could not be mapped; Settings → Shortcuts opens it again.
 #[gpui_kit::test]
 fn the_first_run_card_asks_where_you_come_from(cx: &mut TestAppContext) {
+    // the window queue is shared: tests that read it (wait_for pumps it) take turns
+    let _q = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let home = std::env::temp_dir().join(format!("tern-uitest-editors-{}", std::process::id())); let _ = std::fs::remove_dir_all(&home);
     let code = home.join("Library/Application Support/Code/User"); std::fs::create_dir_all(&code).unwrap();
     std::fs::write(code.join("keybindings.json"), "// mine\n[\n { \"key\": \"cmd+e\", \"command\": \"workbench.action.quickOpen\" },\n { \"key\": \"cmd+u\", \"command\": \"gitlens.showCommitSearch\" },\n]\n").unwrap();
@@ -7938,7 +7963,9 @@ fn the_first_run_card_asks_where_you_come_from(cx: &mut TestAppContext) {
     click(cx, h, "kp-where");
     click(cx, h, "kw-pick-vscode");
     click(cx, h, "kw-import");
-    assert_eq!(keys_of(cx, &ws, "GotoFile"), vec!["meta+p", "meta+e"]);
+    // (read off the window's thread)
+    cx.executor().allow_parking();
+    wait_for(cx, h, "the import", |cx| keys_of(cx, &ws, "GotoFile") == vec!["meta+p", "meta+e"]);
     clear_probes(); frame(cx, h);
     assert!(drawn("kw-imported") && drawn("kw-skipped"), "what could not be mapped is listed");
     click(cx, h, "kw-done");
@@ -8037,6 +8064,8 @@ fn the_menus_have_find_go_and_code(_cx: &mut TestAppContext) {
 /// there and Back comes back.
 #[gpui_kit::test]
 fn file_structure_lists_the_symbols_and_goes_to_one(cx: &mut TestAppContext) {
+    // the window queue is shared: tests that read it (wait_for pumps it) take turns
+    let _q = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let text = "<?php\nnamespace App;\n\nclass Cart\n{\n    public const MAX = 3;\n\n    public function add($x)\n    {\n        return $x;\n    }\n\n    public function total()\n    {\n        return 0;\n    }\n}\n";
     let (mut st, root) = lsp_proj("structure", &[("Cart.php", text)]);
     let f = format!("{root}/Cart.php");
@@ -8060,6 +8089,8 @@ fn file_structure_lists_the_symbols_and_goes_to_one(cx: &mut TestAppContext) {
 /// goes to it.
 #[gpui_kit::test]
 fn breadcrumbs_show_the_symbol_path_at_the_cursor(cx: &mut TestAppContext) {
+    // the window queue is shared: tests that read it (wait_for pumps it) take turns
+    let _q = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let text = "export class Cart {\n  total(a: number) {\n    return a;\n  }\n}\n";
     let (mut st, root) = lsp_proj("crumbs", &[("src/cart.ts", text)]);
     let f = format!("{root}/src/cart.ts");
@@ -8079,6 +8110,8 @@ fn breadcrumbs_show_the_symbol_path_at_the_cursor(cx: &mut TestAppContext) {
 /// Code without a project formatter uses the helper; Go to Type Declaration.
 #[gpui_kit::test]
 fn problems_quick_fix_and_format_with_a_language_helper(cx: &mut TestAppContext) {
+    // the window queue is shared: tests that read it (wait_for pumps it) take turns
+    let _q = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let a_text = "package main\n\nfunc main() {\n\tx := oops\n}   \n";
     let (mut st, root) = lsp_proj("problems", &[("main.go", a_text), ("types.go", "package main\n\ntype Order struct {}\n")]);
     st["settings"]["autoSave"] = json!(false);
@@ -8119,6 +8152,8 @@ fn problems_quick_fix_and_format_with_a_language_helper(cx: &mut TestAppContext)
 /// above the list ("Text matches for …"), instead of "No language server".
 #[gpui_kit::test]
 fn find_usages_without_a_helper_lists_text_matches(cx: &mut TestAppContext) {
+    // the window queue is shared: tests that read it (wait_for pumps it) take turns
+    let _q = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let main = "class Invoice {}\n$i = new Invoice();\n$invoices = [];\n";
     let (mut st, root) = lsp_proj("usages", &[("main.php", main), ("lib/use.php", "<?php\nInvoice::make();\nInvoiced();\n")]);
     let m = format!("{root}/main.php");
@@ -8138,6 +8173,8 @@ fn find_usages_without_a_helper_lists_text_matches(cx: &mut TestAppContext) {
 /// memory (read where it runs) and Stop.
 #[gpui_kit::test]
 fn the_helpers_menu_shows_memory_and_stops_one(cx: &mut TestAppContext) {
+    // the window queue is shared: tests that read it (wait_for pumps it) take turns
+    let _q = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let (mut st, root) = lsp_proj("helpers", &[("a.py", "def a():\n    return 1\n")]);
     let f = format!("{root}/a.py");
     st["projects"][0]["tabs"] = json!([{"path": f}]); st["projects"][0]["active"] = json!(f);
@@ -8184,6 +8221,8 @@ fn term_out(cx: &mut TestAppContext, ws: &Entity<Workspace>, cmd: &str) -> Optio
 /// in a terminal tab, with the project's chosen Node first on PATH; Dismiss hides it until the lockfile changes.
 #[gpui_kit::test]
 fn the_install_bar_runs_the_install_in_a_terminal_tab(cx: &mut TestAppContext) {
+    // the window queue is shared: tests that read it (wait_for pumps it) take turns
+    let _q = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let (root, st, node) = npm_project("bar");
     let (h, ws) = open(cx, st);
     // (a real terminal: its output comes from a reader thread)
@@ -8210,6 +8249,8 @@ fn the_install_bar_runs_the_install_in_a_terminal_tab(cx: &mut TestAppContext) {
 /// package.json run with ▶ like Run Tasks.
 #[gpui_kit::test]
 fn add_package_and_script_buttons_run_the_managers_commands(cx: &mut TestAppContext) {
+    // the window queue is shared: tests that read it (wait_for pumps it) take turns
+    let _q = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let (root, st, node) = npm_project("add");
     let (h, ws) = open(cx, st);
     cx.executor().allow_parking();
@@ -8219,12 +8260,12 @@ fn add_package_and_script_buttons_run_the_managers_commands(cx: &mut TestAppCont
     assert_eq!(cx.read(|cx| ws.read(cx).overlay.as_ref().map(|o| o.kind.clone())), Some("pkgadd".into()));
     input(cx, h, "lodash"); click(cx, h, "pkg-dev"); click(cx, h, "pkg-go");
     assert!(cx.read(|cx| ws.read(cx).overlay.is_none()), "the dialog closes");
-    assert!(cx.read(|cx| ws.read(cx).terms.iter().any(|t| t.title == "Add lodash" && t.cmd.as_deref() == Some("npm install -D lodash"))));
-    wait_for(cx, h, "npm add ran", |cx| term_out(cx, &ws, "npm install -D lodash").is_some_and(|o| o.contains("FAKE-NPM install -D lodash")));
+    assert!(cx.read(|cx| ws.read(cx).terms.iter().any(|t| t.title == "Add lodash" && t.cmd.as_deref() == Some("npm install -D 'lodash'"))));
+    wait_for(cx, h, "npm add ran", |cx| term_out(cx, &ws, "npm install -D 'lodash'").is_some_and(|o| o.contains("FAKE-NPM install -D lodash")));
     // Remove Package…, Enter in the box
     cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.run_keymap_action("Tern.RemovePackage", window, cx))).unwrap(); frame(cx, h);
     input(cx, h, "left-pad"); press(cx, h, "enter");
-    assert!(cx.read(|cx| ws.read(cx).terms.iter().any(|t| t.cmd.as_deref() == Some("npm uninstall left-pad"))));
+    assert!(cx.read(|cx| ws.read(cx).terms.iter().any(|t| t.cmd.as_deref() == Some("npm uninstall 'left-pad'"))));
     // package.json open: its scripts with ▶
     let pj = root.join("package.json").to_string_lossy().to_string();
     cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.open_file(&pj, window, cx))).unwrap();
@@ -8237,6 +8278,8 @@ fn add_package_and_script_buttons_run_the_managers_commands(cx: &mut TestAppCont
 /// Settings → Runtimes: the project's list with what it uses, Auto and a chosen one; Build memory moved there.
 #[gpui_kit::test]
 fn the_runtimes_section_shows_and_changes_the_projects_choice(cx: &mut TestAppContext) {
+    // the window queue is shared: tests that read it (wait_for pumps it) take turns
+    let _q = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let (root, st, node) = npm_project("rt");
     let r = root.to_string_lossy().to_string();
     let (h, ws) = open(cx, st);

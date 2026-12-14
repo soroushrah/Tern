@@ -136,9 +136,11 @@ pub fn home() -> String { std::env::var("HOME").unwrap_or_default() }
 pub fn servers_dir() -> PathBuf { std::env::var("TERN_SERVERS_DIR").map(PathBuf::from).unwrap_or_else(|_| PathBuf::from(home()).join(".tern/servers")) }
 /// The login shell's PATH, read once (an app started from the Dock or a service has a bare one: node from nvm, brew,
 /// asdf would not be found), with Tern's usual places in front.
+static LOGIN_PATH: OnceLock<String> = OnceLock::new();
+/// The login shell's PATH when it was read already (never starts the shell: for the window's thread).
+pub fn login_path_if_known() -> Option<String> { LOGIN_PATH.get().cloned() }
 pub fn login_path() -> String {
-    static P: OnceLock<String> = OnceLock::new();
-    P.get_or_init(|| {
+    LOGIN_PATH.get_or_init(|| {
         let full = crate::backend::extras::full_path();
         if cfg!(test) || std::env::var("TERN_NO_ENGINE").is_ok() { return full }
         let raw = Command::new(super::fsx::login_shell()).args(["-lc", "printf '\\n__TERN_PATH__%s\\n' \"$PATH\""]).stdin(Stdio::null()).stderr(Stdio::null()).output().map(|o| String::from_utf8_lossy(&o.stdout).to_string()).unwrap_or_default();
@@ -149,7 +151,8 @@ pub fn login_path() -> String {
     }).clone()
 }
 fn on_path(path_env: &str, bin: &str) -> Option<PathBuf> { path_env.split(':').map(|d| Path::new(d).join(bin)).find(|p| p.is_file()) }
-/// Where Tern's own install of a recipe puts each of its programs.
+/// Where Tern's own install of a recipe puts each of its programs: the package managers' folders, and for a download
+/// its folder `<dir>/<group>/` with the program where the release file has it (clangd: `clangd_<ver>/bin/clangd`).
 fn tern_bins(r: &Recipe, dir: &Path) -> Vec<PathBuf> {
     let mut v = vec![];
     for (b, _) in r.bins {
@@ -159,8 +162,21 @@ fn tern_bins(r: &Recipe, dir: &Path) -> Vec<PathBuf> {
         v.push(dir.join("composer/vendor/bin").join(b));
         v.push(dir.join(r.group).join(b));
     }
+    for a in assets_of(r) { v.push(dir.join(r.group).join(a.bin)); }
     v
 }
+fn assets_of(r: &Recipe) -> &'static [Asset] { match r.install { Install::Download(a) | Install::Rustup(_, a) => a, _ => &[] } }
+/// The file a download's folder gets last, once everything in it is there: without it the folder is not an install
+/// (a cancelled or broken one), and Install sets it up again.
+pub const COMPLETE: &str = ".tern-complete";
+/// Whether a program found in Tern's folder may be used: one of a download's folder only when that install completed.
+fn usable(r: &Recipe, dir: &Path, p: &Path) -> bool {
+    if assets_of(r).is_empty() { return true }
+    let own = dir.join(r.group);
+    !p.starts_with(&own) || own.join(COMPLETE).is_file()
+}
+/// The program of Tern's own copy of a recipe, when it is set up completely.
+pub fn tern_copy(r: &Recipe, dir: &Path) -> Option<PathBuf> { tern_bins(r, dir).into_iter().find(|p| p.is_file() && usable(r, dir, p)) }
 
 /// What starts a server: the program, its arguments, its initialization options, its settings (answers to
 /// `workspace/configuration`), and its environment.
@@ -188,11 +204,12 @@ pub fn find_in(group: &str, root: &str, java_home: &str, dir: &Path) -> Result<S
     }
     // rust-analyzer of the user's toolchain; clangd of Xcode's tools
     if group == "rs" { if let Ok(o) = Command::new("rustup").args(["which", "rust-analyzer"]).env("PATH", &path_env).stderr(Stdio::null()).output() { let p = String::from_utf8_lossy(&o.stdout).trim().to_string(); if !p.is_empty() { cands.push((PathBuf::from(p), &[])); } } }
-    if group == "c" { if let Some(a) = CLANGD.first() { cands.push((dir.join("c").join(a.bin), &[])); } }
+    if group == "c" { for a in CLANGD { cands.push((dir.join("c").join(a.bin), &[])); } }
     for (b, args) in r.bins { if let Some(p) = on_path(&path_env, b) { cands.push((p, args)); } }
     // Xcode's or the Command Line Tools' clangd (looked at directly: `xcrun` would offer to install the tools)
     if group == "c" && cfg!(target_os = "macos") { for p in ["/Library/Developer/CommandLineTools/usr/bin/clangd", "/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/clangd"] { cands.push((PathBuf::from(p), &[])); } }
-    let (bin, args) = cands.into_iter().find(|(c, _)| c.is_file()).ok_or_else(|| format!("not-installed:{}", r.label))?;
+    // (a download's folder counts only once its install completed: a cancelled one is set up again)
+    let (bin, args) = cands.into_iter().find(|(c, _)| c.is_file() && usable(r, &dir, c)).ok_or_else(|| format!("not-installed:{}", r.label))?;
     let name = bin.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
     let mut s = Start { bin, args: args.iter().map(|a| a.to_string()).collect(), ..Default::default() };
     s.env.push(("PATH".into(), path_env));
@@ -223,7 +240,7 @@ pub fn find_in(group: &str, root: &str, java_home: &str, dir: &Path) -> Result<S
 fn jdtls(root: &str, dir: &Path, java_home: &str) -> Result<Start, String> {
     let r = recipe("java").unwrap();
     let home_dir = dir.join("java");
-    let launcher = std::fs::read_dir(home_dir.join("plugins")).ok().and_then(|rd| rd.flatten().map(|e| e.path()).find(|p| p.file_name().is_some_and(|n| { let n = n.to_string_lossy(); n.starts_with("org.eclipse.equinox.launcher_") && n.ends_with(".jar") })));
+    let launcher = std::fs::read_dir(home_dir.join("plugins")).ok().filter(|_| home_dir.join(COMPLETE).is_file()).and_then(|rd| rd.flatten().map(|e| e.path()).find(|p| p.file_name().is_some_and(|n| { let n = n.to_string_lossy(); n.starts_with("org.eclipse.equinox.launcher_") && n.ends_with(".jar") })));
     let Some(launcher) = launcher else {
         // one on PATH (brew install jdtls) runs as it is
         if let Some(p) = on_path(&login_path(), "jdtls") { return Ok(Start { bin: p, args: vec!["-data".into(), data_dir(dir, root)], env: vec![("PATH".into(), login_path())], ..Default::default() }) }
@@ -312,32 +329,52 @@ pub fn python_env(root: &Path, home: &str) -> Option<PyEnv> {
 /// An install, as the window shows it: running (with its step), done, or failed (with what to do).
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct InstallState { pub group: String, pub label: String, pub state: String, pub step: String, #[serde(default)] pub error: Option<String> }
-static JOBS: Mutex<Option<HashMap<String, (InstallState, Arc<std::sync::atomic::AtomicBool>, Option<u32>)>>> = Mutex::new(None);
-fn set_job(group: &str, f: impl FnOnce(&mut InstallState)) { if let Some((s, _, _)) = JOBS.lock().unwrap().get_or_insert_with(HashMap::new).get_mut(group) { f(s); } }
+/// A group's set-up here: its state, its cancel flag, and how many wait for it (projects, or members of a remote one:
+/// each start counts one, each cancel takes one off; it is stopped only when no one waits any more).
+struct Job { st: InstallState, cancel: Arc<std::sync::atomic::AtomicBool>, waiters: usize }
+static JOBS: Mutex<Option<HashMap<String, Job>>> = Mutex::new(None);
+fn set_job(group: &str, f: impl FnOnce(&mut InstallState)) { if let Some(j) = JOBS.lock().unwrap().get_or_insert_with(HashMap::new).get_mut(group) { f(&mut j.st); } }
 
-/// Start setting up a group's server here (once at a time per group): its steps are read with `install_state`.
-pub fn install_start(group: &str) -> Result<InstallState, String> {
+/// Start setting up a group's server here (once at a time per group; a failed or cancelled one starts again): its
+/// steps are read with `install_state`. Each call is one more waiter for `install_cancel`.
+pub fn install_start(group: &str) -> Result<InstallState, String> { install_start_in(group, servers_dir(), login_path()) }
+fn install_start_in(group: &str, dir: PathBuf, path_env: String) -> Result<InstallState, String> {
     let group = group_of_lang(group).to_string();
     let r = recipe(&group).ok_or_else(|| format!("no language server for {group}"))?;
     let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
     {
         let mut g = JOBS.lock().unwrap(); let m = g.get_or_insert_with(HashMap::new);
-        if let Some((s, _, _)) = m.get(&group).filter(|x| x.0.state == "running") { return Ok(s.clone()) }
-        m.insert(group.clone(), (InstallState { group: group.clone(), label: r.label.into(), state: "running".into(), step: format!("Setting up {}…", r.label), error: None }, cancel.clone(), None));
+        if let Some(j) = m.get_mut(&group).filter(|j| j.st.state == "running") { j.waiters += 1; return Ok(j.st.clone()) }
+        m.insert(group.clone(), Job { st: InstallState { group: group.clone(), label: r.label.into(), state: "running".into(), step: format!("Setting up {}…", r.label), error: None }, cancel: cancel.clone(), waiters: 1 });
     }
     let g2 = group.clone();
     std::thread::Builder::new().name("tern-lsp-install".into()).spawn(move || {
-        let dir = servers_dir();
-        let res = install(r, &dir, &login_path(), &cancel, &|step| set_job(&g2, |s| s.step = step.to_string()));
+        let res = install(r, &dir, &path_env, &cancel, &|step| set_job(&g2, |s| s.step = step.to_string()));
         set_job(&g2, |s| match res { Ok(_) => { s.state = "done".into(); s.step = format!("{} is set up", s.label); } Err(e) => { s.state = "failed".into(); s.error = Some(e); } });
     }).map_err(|e| e.to_string())?;
     Ok(install_state(&group))
 }
 pub fn install_state(group: &str) -> InstallState {
     let group = group_of_lang(group);
-    JOBS.lock().unwrap().get_or_insert_with(HashMap::new).get(group).map(|x| x.0.clone()).unwrap_or(InstallState { group: group.into(), label: recipe(group).map(|r| r.label).unwrap_or("").into(), state: "none".into(), step: String::new(), error: None })
+    JOBS.lock().unwrap().get_or_insert_with(HashMap::new).get(group).map(|j| j.st.clone()).unwrap_or(InstallState { group: group.into(), label: recipe(group).map(|r| r.label).unwrap_or("").into(), state: "none".into(), step: String::new(), error: None })
 }
-pub fn install_cancel(group: &str) { if let Some((_, c, _)) = JOBS.lock().unwrap().get_or_insert_with(HashMap::new).get(group_of_lang(group)) { c.store(true, std::sync::atomic::Ordering::Relaxed); } }
+/// One waiter stops waiting (its project closed): the set-up is cancelled only when no one else waits for it.
+pub fn install_cancel(group: &str) {
+    if let Some(j) = JOBS.lock().unwrap().get_or_insert_with(HashMap::new).get_mut(group_of_lang(group)) {
+        j.waiters = j.waiters.saturating_sub(1);
+        if j.waiters == 0 { j.cancel.store(true, std::sync::atomic::Ordering::Relaxed); }
+    }
+}
+
+/// One set-up at a time per folder of Tern's: every npm-based helper (PHP, TypeScript, Vue, Svelte, CSS, HTML, JSON,
+/// YAML, Bash) installs into the same `--prefix`, and two npm runs there at once break each other's node_modules.
+fn folder_of(r: &Recipe, dir: &Path) -> PathBuf {
+    match r.install { Install::Npm(_) => dir.to_path_buf(), Install::Pip(_) => dir.join("py").join(r.group), Install::Go(_) => dir.join("go"), Install::Composer(_) => dir.join("composer"), _ => dir.join(r.group) }
+}
+fn folder_lock(folder: &Path) -> Arc<Mutex<()>> {
+    static LOCKS: Mutex<Option<HashMap<PathBuf, Arc<Mutex<()>>>>> = Mutex::new(None);
+    LOCKS.lock().unwrap().get_or_insert_with(HashMap::new).entry(folder.to_path_buf()).or_default().clone()
+}
 
 /// A command's run, its output kept for the error; stopped when cancelled.
 fn run(cmd: &str, args: &[&str], cwd: &Path, env: &[(&str, String)], cancel: &std::sync::atomic::AtomicBool) -> Result<String, String> {
@@ -361,8 +398,12 @@ pub fn system() -> (&'static str, &'static str) { (if cfg!(target_os = "macos") 
 pub fn install(r: &Recipe, dir: &Path, path_env: &str, cancel: &std::sync::atomic::AtomicBool, step: &dyn Fn(&str)) -> Result<PathBuf, String> {
     if let Some(rt) = &r.runtime { if r.group != "java" { runtime_ok(rt, r.label, path_env)?; } }
     std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    // another set-up into the same folder runs: this one waits for it (npm's helpers share one folder)
+    let lock = folder_lock(&folder_of(r, dir));
+    let _one = match lock.try_lock() { Ok(g) => g, Err(_) => { step(&format!("Waiting for another helper's set-up to finish before {}…", r.label)); lock.lock().unwrap_or_else(|e| e.into_inner()) } };
+    if cancel.load(std::sync::atomic::Ordering::Relaxed) { return Err("Cancelled".into()) }
     let env = [("PATH", path_env.to_string())];
-    let found = |dir: &Path| tern_bins(r, dir).into_iter().find(|p| p.is_file());
+    let found = |dir: &Path| tern_copy(r, dir);
     match r.install {
         Install::Npm(pkgs) => {
             step(&format!("Installing {} with npm…", r.label));
@@ -397,34 +438,57 @@ pub fn install(r: &Recipe, dir: &Path, path_env: &str, cancel: &std::sync::atomi
         Install::Download(assets) => { download(r, assets, dir, cancel, step)?; }
         Install::Manual(what) => return Err(what.to_string()),
     }
-    if r.group == "java" { return Ok(dir.join("java/plugins")) }
+    if r.group == "java" { return if dir.join("java").join(COMPLETE).is_file() { Ok(dir.join("java/plugins")) } else { Err(format!("{} was not set up completely: Install tries again", r.label)) } }
     found(dir).ok_or_else(|| format!("{} was installed, but its program ({}) is not where it should be", r.label, r.bins.first().map(|b| b.0).unwrap_or("")))
 }
-/// A release file for this system: fetched (curl, retried), checked against its SHA-256, unpacked into Tern's folder
-/// (`<dir>/<group>/`), its program made runnable. A file that does not match is deleted, never run.
+/// A release file for this system: fetched (curl, retried), checked against its SHA-256, unpacked into a new folder
+/// next to Tern's (`<dir>/.<group>-new`), its program checked and made runnable, marked complete, and only then put in
+/// place of the old one (`<dir>/<group>/`, removed after). A file that does not match is deleted, never run; a
+/// cancelled or failed set-up leaves the old install as it was and never counts as installed.
 fn download(r: &Recipe, assets: &[Asset], dir: &Path, cancel: &std::sync::atomic::AtomicBool, step: &dyn Fn(&str)) -> Result<(), String> {
     let (os, arch) = system();
     let a = assets.iter().find(|a| (a.os.is_empty() || a.os == os) && (a.arch.is_empty() || a.arch == arch)).ok_or_else(|| format!("{} has no release for this system ({os} {arch}): install it yourself and Tern uses it", r.label))?;
-    let dest = dir.join(r.group); let tmp = dir.join(format!(".{}-download", r.group));
+    let tmp = dir.join(format!(".{}-download", r.group));
     let _ = std::fs::remove_file(&tmp);
     step(&format!("Downloading {}…", r.label));
     let curl = if Path::new("/usr/bin/curl").is_file() { "/usr/bin/curl".to_string() } else { "curl".to_string() };
-    run(&curl, &["-fsSL", "--retry", "3", "--retry-delay", "2", "-o", &tmp.to_string_lossy(), a.url], dir, &[("PATH", login_path())], cancel)?;
+    let got = run(&curl, &["-fsSL", "--retry", "3", "--retry-delay", "2", "-o", &tmp.to_string_lossy(), a.url], dir, &[("PATH", login_path())], cancel);
+    if let Err(e) = got { let _ = std::fs::remove_file(&tmp); return Err(e) }
     step(&format!("Checking {}…", r.label));
-    let bytes = std::fs::read(&tmp).map_err(|e| e.to_string())?;
-    let got = hex::encode(sha2::Sha256::digest(&bytes));
-    if !got.eq_ignore_ascii_case(a.sha256) { let _ = std::fs::remove_file(&tmp); return Err(format!("The download of {} did not match its checksum: not installed (try again later)", r.label)) }
-    step(&format!("Unpacking {}…", r.label));
-    let _ = std::fs::remove_dir_all(&dest); std::fs::create_dir_all(&dest).map_err(|e| e.to_string())?;
-    let res = match a.pack {
-        Pack::Gz => { let mut d = flate2::read::GzDecoder::new(&bytes[..]); let mut out = vec![]; std::io::Read::read_to_end(&mut d, &mut out).map_err(|e| e.to_string())?; std::fs::write(dest.join(a.bin), out).map_err(|e| e.to_string()) }
-        Pack::Zip => unzip(&bytes, &dest),
-        Pack::TarGz => run("tar", &["-xzf", &tmp.to_string_lossy(), "-C", &dest.to_string_lossy()], dir, &[("PATH", login_path())], cancel).map(|_| ()),
-    };
+    let bytes = std::fs::read(&tmp).map_err(|e| e.to_string());
     let _ = std::fs::remove_file(&tmp);
-    res?;
-    let bin = dest.join(a.bin);
-    if bin.is_file() { use std::os::unix::fs::PermissionsExt; let _ = std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)); }
+    let bytes = bytes?;
+    let sum = hex::encode(sha2::Sha256::digest(&bytes));
+    if !sum.eq_ignore_ascii_case(a.sha256) { return Err(format!("The download of {} did not match its checksum: not installed (try again later)", r.label)) }
+    step(&format!("Unpacking {}…", r.label));
+    let new = dir.join(format!(".{}-new", r.group));
+    let res = unpack_into(r, a, &bytes, &new, dir, cancel);
+    if let Err(e) = res { let _ = std::fs::remove_dir_all(&new); return Err(e) }
+    put_in_place(&new, &dir.join(r.group))
+}
+/// Unpacks a checked release file into `new` (emptied first): its program must be there; then it is marked complete.
+fn unpack_into(r: &Recipe, a: &Asset, bytes: &[u8], new: &Path, dir: &Path, cancel: &std::sync::atomic::AtomicBool) -> Result<(), String> {
+    let _ = std::fs::remove_dir_all(new); std::fs::create_dir_all(new).map_err(|e| e.to_string())?;
+    match a.pack {
+        Pack::Gz => { let mut d = flate2::read::GzDecoder::new(bytes); let mut out = vec![]; std::io::Read::read_to_end(&mut d, &mut out).map_err(|e| e.to_string())?; let p = new.join(a.bin); if let Some(pd) = p.parent() { let _ = std::fs::create_dir_all(pd); } std::fs::write(p, out).map_err(|e| e.to_string())?; }
+        Pack::Zip => unzip(bytes, new)?,
+        Pack::TarGz => { let t = dir.join(format!(".{}-download.tar.gz", r.group)); std::fs::write(&t, bytes).map_err(|e| e.to_string())?; let res = run("tar", &["-xzf", &t.to_string_lossy(), "-C", &new.to_string_lossy()], dir, &[("PATH", login_path())], cancel); let _ = std::fs::remove_file(&t); res?; }
+    }
+    if cancel.load(std::sync::atomic::Ordering::Relaxed) { return Err("Cancelled".into()) }
+    let bin = new.join(a.bin);
+    if bin.is_file() { use std::os::unix::fs::PermissionsExt; std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())?; }
+    else if !bin.is_dir() { return Err(format!("The download of {} does not have {} in it: not installed", r.label, a.bin)) }
+    std::fs::write(new.join(COMPLETE), a.url).map_err(|e| e.to_string())
+}
+/// The new folder in place of the old one: the old one moved aside, the new one renamed in (the old one back when that
+/// fails), the old one removed last.
+fn put_in_place(new: &Path, dest: &Path) -> Result<(), String> {
+    let old = dest.with_file_name(format!(".{}-old", dest.file_name().unwrap_or_default().to_string_lossy()));
+    let _ = std::fs::remove_dir_all(&old);
+    let had = dest.exists();
+    if had { std::fs::rename(dest, &old).map_err(|e| { let _ = std::fs::remove_dir_all(new); format!("{}: {e}", dest.display()) })?; }
+    if let Err(e) = std::fs::rename(new, dest) { if had { let _ = std::fs::rename(&old, dest); } let _ = std::fs::remove_dir_all(new); return Err(format!("{}: {e}", dest.display())) }
+    let _ = std::fs::remove_dir_all(&old);
     Ok(())
 }
 fn unzip(bytes: &[u8], dest: &Path) -> Result<(), String> {
@@ -596,6 +660,90 @@ mod tests {
         script("node", "echo v14.0.0");
         let e = install(recipe("php").unwrap(), &dir, &path_env, &no, &|_| {}).unwrap_err();
         assert!(e.starts_with("Node 18 or newer is needed for Intelephense"), "{e}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+    fn zip_of(files: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut buf = std::io::Cursor::new(vec![]);
+        { let mut z = zip::ZipWriter::new(&mut buf); let o = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored).unix_permissions(0o644);
+          for (n, b) in files { z.start_file(*n, o).unwrap(); std::io::Write::write_all(&mut z, b).unwrap(); } z.finish().unwrap(); }
+        buf.into_inner()
+    }
+    fn leak_asset(file: &Path, bytes: &[u8], pack: Pack, bin: &'static str) -> &'static [Asset] {
+        std::fs::write(file, bytes).unwrap();
+        let url: &'static str = Box::leak(format!("file://{}", file.to_string_lossy()).into_boxed_str());
+        let sum: &'static str = Box::leak(hex::encode(sha2::Sha256::digest(bytes)).into_boxed_str());
+        Box::leak(vec![Asset { os: "", arch: "", url, sha256: sum, pack, bin }].into_boxed_slice())
+    }
+    /// clangd's release unpacks to `clangd_<version>/bin/clangd`: the set-up finds it there (it looked only at
+    /// `c/clangd` and always reported a failure). A download is put in place only once complete: a folder without its
+    /// completion mark is not an install (Install repairs it), and a broken or cancelled new one leaves the old as it was.
+    #[test]
+    fn a_download_is_found_where_it_unpacks_and_installed_whole() {
+        let d = std::env::temp_dir().join(format!("tern-recipes-atomic-{}", std::process::id())); let _ = std::fs::remove_dir_all(&d);
+        let dir = d.join("servers"); std::fs::create_dir_all(&dir).unwrap();
+        let no = std::sync::atomic::AtomicBool::new(false);
+        let good = zip_of(&[("clangd_9.9.9/bin/clangd", b"#!/bin/sh\necho clangd\n"), ("clangd_9.9.9/lib/clang/x.h", b"")]);
+        let assets = leak_asset(&d.join("good.zip"), &good, Pack::Zip, "clangd_9.9.9/bin/clangd");
+        let fake = Recipe { group: "fakec", language: "Fake C", label: "Fake clangd", bins: &[("clangd", &[])], install: Install::Download(assets), runtime: None, note: "" };
+        let p = install(&fake, &dir, "/usr/bin:/bin", &no, &|_| {}).unwrap();
+        assert_eq!(p, dir.join("fakec/clangd_9.9.9/bin/clangd"));
+        use std::os::unix::fs::PermissionsExt;
+        assert!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o111 != 0, "runnable");
+        assert!(dir.join("fakec").join(COMPLETE).is_file() && tern_copy(&fake, &dir) == Some(p.clone()));
+        assert!(!dir.join(".fakec-new").exists() && !dir.join(".fakec-old").exists() && !dir.join(".fakec-download").exists(), "nothing left beside it");
+        // the real clangd recipe looks where its release unpacks
+        assert!(tern_bins(recipe("c").unwrap(), &dir).iter().any(|b| b.ends_with("c/clangd_23.1.0/bin/clangd")));
+        // a new download without the program: not installed, the old one stays as it was
+        let broken = zip_of(&[("README", b"nothing here")]);
+        let bad = leak_asset(&d.join("broken.zip"), &broken, Pack::Zip, "clangd_9.9.9/bin/clangd");
+        let e = install(&Recipe { install: Install::Download(bad), ..fake }, &dir, "/usr/bin:/bin", &no, &|_| {}).unwrap_err();
+        assert!(e.contains("does not have"), "{e}");
+        assert_eq!(tern_copy(&fake, &dir), Some(p.clone()), "the old install still works");
+        // cancelled: nothing changes
+        let yes = std::sync::atomic::AtomicBool::new(true);
+        assert_eq!(install(&fake, &dir, "/usr/bin:/bin", &yes, &|_| {}).unwrap_err(), "Cancelled");
+        assert_eq!(tern_copy(&fake, &dir), Some(p.clone()));
+        // a folder left without its completion mark (a crash mid-way before 0.9.0's way) is not an install: Install repairs it
+        std::fs::remove_file(dir.join("fakec").join(COMPLETE)).unwrap();
+        assert_eq!(tern_copy(&fake, &dir), None, "an incomplete folder never counts as installed");
+        assert_eq!(install(&fake, &dir, "/usr/bin:/bin", &no, &|_| {}).unwrap(), p, "Install sets it up again");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+    /// Every npm-based helper installs into the same folder: one npm at a time there (two at once broke node_modules).
+    #[test]
+    fn helpers_sharing_a_folder_install_one_at_a_time() {
+        let d = std::env::temp_dir().join(format!("tern-recipes-npmlock-{}", std::process::id())); let _ = std::fs::remove_dir_all(&d);
+        let (bin, dir) = (d.join("bin"), d.join("servers")); std::fs::create_dir_all(&bin).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        let script = |name: &str, body: &str| { let p = bin.join(name); std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap(); std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap(); };
+        script("node", "echo v20.0.0");
+        script("npm", "echo start >> \"$3/log\"; sleep 0.4; mkdir -p \"$3/node_modules/.bin\"; for b in yaml-language-server bash-language-server; do printf '#!/bin/sh\\n' > \"$3/node_modules/.bin/$b\"; chmod +x \"$3/node_modules/.bin/$b\"; done; echo end >> \"$3/log\"");
+        let path_env = format!("{}:/usr/bin:/bin", bin.to_string_lossy());
+        let hs: Vec<_> = ["yaml", "sh"].into_iter().map(|g| { let (dir, path_env) = (dir.clone(), path_env.clone()); std::thread::spawn(move || install(recipe(g).unwrap(), &dir, &path_env, &std::sync::atomic::AtomicBool::new(false), &|_| {})) }).collect();
+        for h in hs { assert!(h.join().unwrap().is_ok()); }
+        assert_eq!(std::fs::read_to_string(dir.join("log")).unwrap(), "start\nend\nstart\nend\n", "never two npm runs at once in one folder");
+        assert_eq!(folder_of(recipe("php").unwrap(), &dir), folder_of(recipe("css").unwrap(), &dir));
+        assert_ne!(folder_of(recipe("py").unwrap(), &dir), folder_of(recipe("php").unwrap(), &dir), "other folders: side by side");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+    /// A set-up two projects (or two members of a remote one) wait for stops only when the last of them stops waiting.
+    #[test]
+    fn cancelling_an_install_waits_for_the_last_waiter() {
+        let d = std::env::temp_dir().join(format!("tern-recipes-waiters-{}", std::process::id())); let _ = std::fs::remove_dir_all(&d);
+        let (bin, dir) = (d.join("bin"), d.join("servers")); std::fs::create_dir_all(&bin).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        for (n, body) in [("node", "echo v20.0.0"), ("npm", "sleep 5")] { let p = bin.join(n); std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap(); std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap(); }
+        let path_env = format!("{}:/usr/bin:/bin", bin.to_string_lossy());
+        assert_eq!(install_start_in("svelte", dir.clone(), path_env.clone()).unwrap().state, "running");
+        assert_eq!(install_start_in("svelte", dir.clone(), path_env.clone()).unwrap().state, "running", "the second waits for the same one");
+        install_cancel("svelte");
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        assert_eq!(install_state("svelte").state, "running", "the other project still waits for it");
+        install_cancel("svelte");
+        let t0 = std::time::Instant::now();
+        while install_state("svelte").state == "running" && t0.elapsed().as_secs() < 4 { std::thread::sleep(std::time::Duration::from_millis(50)); }
+        let s = install_state("svelte");
+        assert_eq!((s.state.as_str(), s.error.as_deref()), ("failed", Some("Cancelled")), "stopped once no one waits");
         let _ = std::fs::remove_dir_all(&d);
     }
     #[test]
