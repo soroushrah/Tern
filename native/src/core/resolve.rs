@@ -20,6 +20,9 @@ pub fn at(root: &str, path: &str, text: &str, line: u32, col: u32) -> Vec<Def> {
         "javascript" | "typescript" | "tsx" | "svelte" => js_at(root_p, file, text, l, byte).into_iter().collect(),
         "html" if path.ends_with(".vue") || path.ends_with(".blade.php") => if path.ends_with(".vue") { js_at(root_p, file, text, l, byte).into_iter().collect() } else { php_at(root_p, text, l, byte).into_iter().map(|(p, n)| (p, Some(n))).collect() },
         "python" => py_at(root_p, file, text, line as usize, l, byte).into_iter().collect(),
+        // (0.9.1) Go imports to their packages, Rust modules and paths to their files (core/langnav.rs)
+        "go" => super::langnav::go_at(root_p, file, text, l, byte),
+        "rust" => super::langnav::rust_at(root_p, file, text, l, byte),
         _ => vec![],
     };
     found.into_iter().map(|(p, name)| {

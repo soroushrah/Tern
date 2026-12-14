@@ -156,12 +156,21 @@ fn vscode_action(c: &str) -> Option<&'static str> {
         "workbench.action.previousEditor" => "PreviousTab", "workbench.action.nextEditor" => "NextTab", "workbench.action.navigateBack" => "Back", "workbench.action.navigateForward" => "Forward",
         "editor.action.revealDefinition" | "editor.action.goToDeclaration" => "GotoDeclaration", "editor.action.goToImplementation" => "GotoImplementation",
         "editor.action.goToReferences" | "editor.action.referenceSearch.trigger" | "references-view.findReferences" => "FindUsages", "editor.action.rename" => "RenameElement",
+        "editor.showCallHierarchy" | "references-view.showCallHierarchy" | "editor.showIncomingCalls" => "CallHierarchy",
         "editor.action.triggerParameterHints" => "ParameterInfo", "editor.action.showHover" => "QuickJavaDoc", "editor.action.triggerSuggest" => "CodeCompletion", "editor.action.formatDocument" => "ReformatCode",
         "editor.action.marker.nextInFiles" | "editor.action.marker.next" => "GotoNextError", "editor.action.marker.prevInFiles" | "editor.action.marker.prev" => "GotoPreviousError",
         "workbench.action.toggleSidebarVisibility" => "ActivateProjectToolWindow", "workbench.action.terminal.toggleTerminal" => "ActivateTerminalToolWindow",
         "workbench.action.openSettings" => "ShowSettings", "workbench.action.openGlobalKeybindings" => "Tern.Keymap", "workbench.action.openRecent" => "Tern.SwitchProject",
         "workbench.action.files.openFolder" | "workbench.action.files.openFileFolder" => "Tern.OpenFolder", "workbench.action.tasks.runTask" => "Tern.Run",
-        "workbench.action.quickOpenRecent" | "workbench.action.openPreviousRecentlyUsedEditor" => "RecentFiles",
+        "workbench.action.quickOpenRecent" => "RecentFiles",
+        // (0.9.1) the tab switcher, closed tabs, the split editor, zen and the editor commands of ui/editx.rs
+        "workbench.action.openPreviousRecentlyUsedEditor" | "workbench.action.quickOpenPreviousRecentlyUsedEditorInGroup" | "workbench.action.quickOpenLeastRecentlyUsedEditorInGroup" => "Switcher",
+        "workbench.action.reopenClosedEditor" => "ReopenClosedTab", "workbench.action.splitEditor" | "workbench.action.splitEditorRight" => "SplitVertically",
+        "workbench.action.splitEditorOrthogonal" | "workbench.action.splitEditorDown" => "SplitHorizontally", "workbench.action.moveEditorToNextGroup" => "MoveEditorToOppositeTabGroup",
+        "workbench.action.closeEditorsInGroup" | "workbench.action.closeGroup" => "Unsplit", "workbench.action.toggleZenMode" => "HideAllWindows",
+        "editor.action.blockComment" => "CommentByBlockComment", "editor.action.selectHighlights" => "SelectAllOccurrences", "editor.action.insertCursorAtEndOfEachLineSelected" => "EditorAddCaretPerSelectedLine",
+        "editor.action.organizeImports" => "OptimizeImports", "editor.action.peekDefinition" => "QuickImplementations", "editor.action.transposeLetters" => "Tern.Transpose",
+        "editor.action.transformToUppercase" => "Tern.Uppercase", "editor.action.transformToLowercase" => "Tern.Lowercase", "editor.action.transformToTitlecase" => "Tern.TitleCase", "editor.action.sortLinesAscending" => "Tern.SortLines",
         "undo" => "EditUndo", "redo" => "EditRedo", "editor.action.clipboardCutAction" => "EditCut", "editor.action.clipboardCopyAction" => "EditCopy", "editor.action.clipboardPasteAction" => "EditPaste", "editor.action.selectAll" => "EditSelectAll",
         _ => return None,
     })
@@ -189,7 +198,8 @@ fn sublime_action(c: &str, args: &serde_json::Value) -> Option<&'static str> {
         "goto_symbol_in_project" => "GotoSymbol", "goto_definition" | "lsp_symbol_definition" => "GotoDeclaration", "goto_reference" | "lsp_symbol_references" => "FindUsages", "lsp_symbol_implementation" => "GotoImplementation",
         "show_panel" if s("panel") == "find_in_files" => "FindInPath", "show_panel" if s("panel") == "replace" => "Replace", "show_panel" if s("panel") == "find" || s("panel") == "incremental_find" => "Find",
         "toggle_comment" if args["block"].as_bool() != Some(true) => "CommentByLineComment", "duplicate_line" => "EditorDuplicate",
-        "run_macro_file" if s("file").contains("Delete Line") => "EditorDeleteLine", "find_under_expand" => "SelectNextOccurrence",
+        "run_macro_file" if s("file").contains("Delete Line") => "EditorDeleteLine", "find_under_expand" => "SelectNextOccurrence", "find_all_under" => "SelectAllOccurrences", "split_selection_into_lines" => "EditorAddCaretPerSelectedLine", "reopen_last_file" => "ReopenClosedTab",
+        "toggle_comment" => "CommentByBlockComment", "upper_case" => "Tern.Uppercase", "lower_case" => "Tern.Lowercase", "title_case" => "Tern.TitleCase", "sort_lines" => "Tern.SortLines", "transpose" => "Tern.Transpose",
         "select_lines" if args["forward"].as_bool() == Some(false) => "AddCursorAbove", "select_lines" => "AddCursorBelow",
         "swap_line_up" => "MoveLineUp", "swap_line_down" => "MoveLineDown", "join_lines" => "EditorJoinLines", "fold" => "CollapseRegion", "unfold" => "ExpandRegion",
         "save" => "SaveAll", "close" | "close_file" => "CloseContent", "prev_view" => "PreviousTab", "next_view" => "NextTab", "jump_back" => "Back", "jump_forward" => "Forward",
@@ -217,7 +227,9 @@ pub fn zed(text: &str, current: &[Action]) -> Result<Imported, String> {
 fn zed_action(a: &str) -> Option<&'static str> {
     Some(match a {
         "file_finder::Toggle" => "GotoFile", "command_palette::Toggle" => "GotoAction", "project_symbols::Toggle" => "GotoSymbol", "outline::Toggle" => "FileStructurePopup",
-        "editor::ToggleCodeActions" => "ShowIntentionActions", "diagnostics::Deploy" => "ActivateProblemsViewToolWindow", "go_to_line::Toggle" => "GotoLine", "tab_switcher::Toggle" => "RecentFiles",
+        "editor::ToggleCodeActions" => "ShowIntentionActions", "diagnostics::Deploy" => "ActivateProblemsViewToolWindow", "go_to_line::Toggle" => "GotoLine", "tab_switcher::Toggle" => "Switcher",
+        "pane::ReopenClosedItem" => "ReopenClosedTab", "pane::SplitRight" => "SplitVertically", "pane::SplitDown" => "SplitHorizontally", "workspace::ToggleZoom" => "HideAllWindows",
+        "editor::SelectAllMatches" => "SelectAllOccurrences", "editor::OrganizeImports" => "OptimizeImports", "editor::Transpose" => "Tern.Transpose", "editor::ConvertToUpperCase" => "Tern.Uppercase", "editor::ConvertToLowerCase" => "Tern.Lowercase", "editor::SortLinesCaseInsensitive" => "Tern.SortLines",
         "pane::DeploySearch" | "workspace::NewSearch" => "FindInPath", "buffer_search::Deploy" => "Find", "buffer_search::DeployReplace" => "Replace",
         "editor::ToggleComments" => "CommentByLineComment", "editor::DuplicateLineDown" => "EditorDuplicate", "editor::DeleteLine" => "EditorDeleteLine",
         "editor::SelectLargerSyntaxNode" => "EditorSelectWord", "editor::SelectSmallerSyntaxNode" => "EditorUnSelectWord", "editor::SelectNext" => "SelectNextOccurrence",
@@ -428,7 +440,13 @@ mod tests {
         assert_eq!(zed_action("project_symbols::Toggle"), Some("GotoSymbol"));
         assert_eq!(zed_action("editor::ToggleCodeActions"), Some("ShowIntentionActions"));
         assert_eq!(zed_action("diagnostics::Deploy"), Some("ActivateProblemsViewToolWindow"));
-        for id in ["ShowIntentionActions", "FileStructurePopup", "ActivateProblemsViewToolWindow", "GotoTypeDeclaration"] { assert_eq!(jb_action(id), Some(id), "JetBrains {id} straight through"); }
+        for id in ["ShowIntentionActions", "FileStructurePopup", "ActivateProblemsViewToolWindow", "GotoTypeDeclaration", "CallHierarchy"] { assert_eq!(jb_action(id), Some(id), "JetBrains {id} straight through"); }
+        assert_eq!(vscode_action("editor.showCallHierarchy"), Some("CallHierarchy"));
+        // (0.9.1) the editor actions come along from each editor
+        assert_eq!(vscode_action("workbench.action.reopenClosedEditor"), Some("ReopenClosedTab")); assert_eq!(vscode_action("editor.action.blockComment"), Some("CommentByBlockComment"));
+        assert_eq!(vscode_action("workbench.action.quickOpenPreviousRecentlyUsedEditorInGroup"), Some("Switcher")); assert_eq!(zed_action("tab_switcher::Toggle"), Some("Switcher"));
+        assert_eq!(sublime_action("toggle_comment", &serde_json::json!({"block": true})), Some("CommentByBlockComment")); assert_eq!(sublime_action("find_all_under", &serde_json::json!({})), Some("SelectAllOccurrences"));
+        for id in ["ReopenClosedTab", "Switcher", "RecentLocations", "SplitVertically", "GotoTest", "ToggleBookmark", "HideAllWindows", "OptimizeImports", "QuickImplementations"] { assert_eq!(jb_action(id), Some(id), "JetBrains {id} straight through"); }
         let goto = |t: &str| sublime_action("show_overlay", &serde_json::json!({"overlay": "goto", "text": t}));
         assert_eq!(goto("@"), Some("FileStructurePopup")); assert_eq!(goto("#"), Some("GotoSymbol")); assert_eq!(goto(":"), Some("GotoLine")); assert_eq!(goto(""), Some("GotoFile"));
         // through a whole file too

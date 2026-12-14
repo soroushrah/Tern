@@ -10,12 +10,15 @@ use serde_json::json;
 #[derive(Clone, PartialEq, Debug, gpui_kit::Action)]
 #[action(namespace = tern, no_json)]
 pub struct RunAction { pub id: String }
+// Tests: how often Reformat Code looked for, set up or ran a formatter on this device (never for a project of another
+// machine: there it runs on that machine).
+#[cfg(test)] thread_local! { pub static LOCAL_FORMATS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 
 /// The Edit menu's command for an id of Find Action's list.
 fn edit_action(id: &str) -> Option<Box<dyn gpui_kit::Action>> { match id { "EditCopy" => Some(Box::new(gpui_component::input::Copy)), "EditCut" => Some(Box::new(gpui_component::input::Cut)), "EditPaste" => Some(Box::new(gpui_component::input::Paste)), "EditUndo" => Some(Box::new(gpui_component::input::Undo)), "EditRedo" => Some(Box::new(gpui_component::input::Redo)), "EditSelectAll" => Some(Box::new(gpui_component::input::SelectAll)), _ => None } }
-pub const EDITOR_IDS: [&str; 30] = ["QuickJavaDoc", "Find", "Replace", "GotoLine", "CommentByLineComment", "EditorDuplicate", "EditorDeleteLine", "EditorSelectWord", "EditorUnSelectWord", "SelectNextOccurrence", "AddCursorAbove", "AddCursorBelow", "MoveLineUp", "MoveLineDown", "MoveStatementUp", "MoveStatementDown",
+pub const EDITOR_IDS: [&str; 31] = ["QuickJavaDoc", "Find", "Replace", "GotoLine", "CommentByLineComment", "EditorDuplicate", "EditorDeleteLine", "EditorSelectWord", "EditorUnSelectWord", "SelectNextOccurrence", "AddCursorAbove", "AddCursorBelow", "MoveLineUp", "MoveLineDown", "MoveStatementUp", "MoveStatementDown",
     "GotoDeclaration", "GotoImplementation", "FindUsages", "RenameElement", "ParameterInfo", "CodeCompletion", "GotoNextError", "GotoPreviousError", "EditorJoinLines", "CollapseRegion", "ExpandRegion",
-    "FileStructurePopup", "ShowIntentionActions", "GotoTypeDeclaration"];
+    "FileStructurePopup", "ShowIntentionActions", "GotoTypeDeclaration", "CallHierarchy"];
 
 /// Bind the keymap: editor commands inside the code editor; the rest everywhere (and inside the editor too, so its
 /// own keys never hide one of yours).
@@ -25,7 +28,7 @@ pub fn bind(cx: &mut App, map: &[keymap::Action]) {
     let mut b = vec![]; let mut shortcuts = vec![];
     for a in map { for k in &a.keys { let Some(ks) = keymap::to_gpui(k) else { continue }; let ks: &'static str = Box::leak(ks.into_boxed_str());
         if a.id != "ActivateTerminalToolWindow" && !keymap::is_chord(k) { shortcuts.push(ks); }
-        let editor = EDITOR_IDS.contains(&a.id);
+        let editor = EDITOR_IDS.contains(&a.id) || crate::ui::editx::EDITOR_IDS.contains(&a.id);
         b.push(KeyBinding::new(ks, RunAction { id: a.id.to_string() }, Some("Input && mode == editor")));
         if !editor { b.push(KeyBinding::new(ks, RunAction { id: a.id.to_string() }, None)); }
         // the file tree: Duplicate, Delete and Rename act on the selected files
@@ -41,7 +44,7 @@ pub fn rebind(cx: &mut App, old: &[keymap::Action], new: &[keymap::Action]) {
     let mut b = vec![];
     for a in old { for k in &a.keys { if now.contains(k) { continue } let Some(ks) = keymap::to_gpui(k) else { continue }; let ks: &'static str = Box::leak(ks.into_boxed_str());
         b.push(KeyBinding::new(ks, gpui_kit::NoAction, Some("Input && mode == editor")));
-        if !EDITOR_IDS.contains(&a.id) { b.push(KeyBinding::new(ks, gpui_kit::NoAction, None)); }
+        if !EDITOR_IDS.contains(&a.id) && !crate::ui::editx::EDITOR_IDS.contains(&a.id) { b.push(KeyBinding::new(ks, gpui_kit::NoAction, None)); }
         if TREE_IDS.contains(&a.id) { b.push(KeyBinding::new(ks, gpui_kit::NoAction, Some("FileTree"))); }
     } }
     cx.bind_keys(b);
@@ -79,7 +82,7 @@ impl Workspace {
             match self.focus_before.take() { Some(f) => { window.focus(&f, cx); window.dispatch_action(a, cx); } None => self.flash("Nothing to act on: tap in a file or a text box first", cx) }
             return
         }
-        if EDITOR_IDS.contains(&id) { if self.center == Center::Editor { if let Some((path, st)) = self.active_editor() { self.editor_cmd(id, &path, &st, window, cx); } } return }
+        if EDITOR_IDS.contains(&id) || crate::ui::editx::EDITOR_IDS.contains(&id) { if self.center == Center::Editor { if let Some((path, st)) = self.active_editor() { self.editor_cmd(id, &path, &st, window, cx); } } return }
         // the web view: ⌘W closes the page's tab
         if id == "CloseContent" && self.center == Center::Web { if let Some(t) = self.web_shown() { self.web_close(&t, cx); return } }
         let p = self.project().cloned();
@@ -123,8 +126,15 @@ impl Workspace {
             "Tern.InstallDependencies" => self.pkg_install_all(cx),
             "Tern.AddPackage" => self.pkg_dialog_open(false, window, cx), "Tern.RemovePackage" => self.pkg_dialog_open(true, window, cx),
             "Tern.OutdatedPackages" => self.pkg_outdated(cx),
+            "Tern.DownloadToMac" => { let v = self.download_targets(); self.download_here(v, cx); }
+            "Tern.DownloadTo" => { let v = self.download_targets(); self.download_to(v, cx); }
             "Tern.Runtimes" => { self.open_overlay("settings", window, cx); if let Some(o) = self.overlay.as_mut() { o.tab = "runtimes".into(); } }
-            _ => {}
+            // (0.9.1, ui/debugui.rs) Start / Continue, steps, Stop, Restart, Toggle Breakpoint, Evaluate, the Debug panel
+            id if crate::ui::debugui::is_debug_action(id) => { self.debug_action(id, window, cx); }
+            // (0.9.1, ui/gitgutter.rs) next / previous change, Annotate, Local History, Insert Live Template, Surround With
+            id if crate::ui::gitgutter::ACTIONS.contains(&id) => { self.gx_action(id, window, cx); }
+            // (0.9.1, ui/editx.rs) closed tabs, the tab switcher, Recent Locations, the split editor, zen, Go to Test, bookmarks
+            _ => { self.editx_action(id, window, cx); }
         }
         cx.notify();
     }
@@ -154,6 +164,8 @@ impl Workspace {
         let _ = self.editors.save(&path, cx);
         // a project of another machine: formatted there, with its formatter (set up there the first time), never here
         if crate::core::remote::is_remote(&path) { self.reformat_remote(root, path, cx); return }
+        // (tests: a formatter looked for, set up or run on this device)
+        #[cfg(test)] LOCAL_FORMATS.with(|n| n.set(n.get() + 1));
         if crate::core::files::formatters::formatter_for(std::path::Path::new(&root), std::path::Path::new(&path)).is_none() { self.flash("Setting up the formatter (first time only)…", cx); }
         let (p2, r2) = (path.clone(), root.clone());
         cx.spawn(async move |w, cx| {
@@ -175,7 +187,9 @@ impl Workspace {
             let _ = w.update(cx, |w, cx| { match r {
                 Ok(v) => {
                     // the formatted text in the editor (read again), unless the user typed meanwhile: then the bar asks
-                    if w.editors.docs.contains_key(&path) && !w.editors.is_dirty(&path, cx) { w.remote.take_theirs.insert(path.clone()); crate::core::remote::read_async(&path); }
+                    // (the save that went first may not be answered yet: text equal to what was sent counts as saved)
+                    let sent_now = w.editors.docs.get(&path).is_some_and(|d| { let t = d.state.read(cx).value().to_string(); w.editors.sent.get(&path).is_some_and(|v| v.iter().any(|s| *s == t)) });
+                    if w.editors.docs.contains_key(&path) && (!w.editors.is_dirty(&path, cx) || sent_now) { w.remote.take_theirs.insert(path.clone()); crate::core::remote::read_async(&path); }
                     w.flash(&format!("Formatted with {}", v["tool"].as_str().unwrap_or("the formatter")), cx);
                 }
                 Err(e) => w.flash(&e.chars().take(140).collect::<String>(), cx) } w.refresh_git(); cx.notify(); });
@@ -252,7 +266,11 @@ impl Workspace {
             "FileStructurePopup" => self.open_structure(window, cx),
             "ShowIntentionActions" => self.context_actions(path, st, window, cx),
             "GotoTypeDeclaration" => self.goto_type(path, st, window, cx),
-            _ => {}
+            // (0.9.1, ui/langui.rs) who calls it, what it calls
+            "CallHierarchy" => self.call_hierarchy(path, st, window, cx),
+            // (0.9.1, ui/editx.rs) block comment, all occurrences, cursors at line ends, case, sort, transpose, bookmarks,
+            // Organize Imports, Peek Definition
+            _ => self.editx_cmd(id, path, st, window, cx),
         }
         // a box that opened (Go to Line, Rename) keeps the keyboard
         if self.overlay.is_some() { return }
@@ -309,6 +327,8 @@ impl Workspace {
             let r = rx.await;
             let Ok(Some(far)) = w.update_in(cx, |w, window, cx| {
                 let v = match r { Ok(Ok(v)) => v, Ok(Err(e)) => { w.flash(&e, cx); return None } Err(_) => return None };
+                // (0.9.1 review) made for an older text than the editor's: never applied (it would corrupt the file)
+                if !w.lsp_edit_fits(&v, cx) { w.flash(crate::core::lsp::STALE_EDIT, cx); return None }
                 let mut files: std::collections::HashMap<String, Vec<lsp_types::TextEdit>> = Default::default();
                 if let Some(ch) = v["changes"].as_object() { for (u, e) in ch { files.entry(crate::core::lsp::path_of(u)).or_default().extend(serde_json::from_value::<Vec<lsp_types::TextEdit>>(e.clone()).unwrap_or_default()); } }
                 for d in v["documentChanges"].as_array().cloned().unwrap_or_default() { if let Some(u) = d["textDocument"]["uri"].as_str() { files.entry(crate::core::lsp::path_of(u)).or_default().extend(serde_json::from_value::<Vec<lsp_types::TextEdit>>(d["edits"].clone()).unwrap_or_default()); } }

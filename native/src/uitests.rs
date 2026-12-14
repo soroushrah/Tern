@@ -7576,6 +7576,8 @@ fn a_jump_into_a_remote_file_lands_on_its_line(cx: &mut TestAppContext) {
 /// Settings looked for every language server (rustup for Rust) at every redraw.
 #[gpui_kit::test]
 fn redraws_do_not_copy_tabs_or_look_for_servers(cx: &mut TestAppContext) {
+    // searches of tests running at once share one owner (window ids repeat across test apps): take turns
+    let _q = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let big: String = (0..120_000).map(|i| format!("line number {i}\n")).collect();
     let (h, ws, path) = open_editor_with(cx, &big);
     let t0 = std::time::Instant::now();
@@ -7612,7 +7614,9 @@ fn sx_project(name: &str, files: &[(&str, &str)], tabs: &[&str]) -> (String, ser
 }
 /// Time passes (the popup asks again, pages come) until `f` holds.
 fn sx_wait(cx: &mut TestAppContext, h: AnyWindowHandle, ws: &Entity<Workspace>, what: &str, f: impl Fn(&Workspace, &gpui_kit::App) -> bool) {
-    for _ in 0..300 { cx.executor().advance_clock(std::time::Duration::from_millis(60)); cx.run_until_parked(); frame(cx, h); if cx.read(|cx| f(ws.read(cx), cx)) { return } std::thread::sleep(std::time::Duration::from_millis(10)); }
+    // (by the clock too: a busy machine searches slower than 300 test frames)
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    for i in 0.. { if i >= 300 && std::time::Instant::now() > until { break } cx.executor().advance_clock(std::time::Duration::from_millis(60)); cx.run_until_parked(); frame(cx, h); if cx.read(|cx| f(ws.read(cx), cx)) { return } std::thread::sleep(std::time::Duration::from_millis(10)); }
     let rows = cx.read(|cx| ws.read(cx).overlay.as_ref().map(|o| o.sr.rows.iter().map(|r| r.title.clone()).collect::<Vec<_>>()));
     panic!("waited for {what}; rows: {rows:?}");
 }
@@ -7661,6 +7665,8 @@ fn sx_cmd_shift_f_opens_find_in_files_and_cmd_shift_r_replace_in_files(cx: &mut 
 /// lowercased line, and a hit opened at column 0 with nothing selected. Now: matches grouped by file, the match selected.
 #[gpui_kit::test]
 fn sx_find_in_files_groups_by_file_and_opens_at_the_match(cx: &mut TestAppContext) {
+    // searches of tests running at once share one owner (window ids repeat across test apps): take turns
+    let _q = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let (root, st) = sx_project("find", &[("a.txt", "İİİ needle here\n"), ("b/c.txt", "x\nno\n  needle twice Needle\n"), ("b/d.txt", "nothing\n")], &[]);
     let (h, ws) = open(cx, st); frame(cx, h);
     cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.run_keymap_action("FindInPath", window, cx))).unwrap();
@@ -7685,6 +7691,8 @@ fn sx_find_in_files_groups_by_file_and_opens_at_the_match(cx: &mut TestAppContex
 /// on the open file. Now Enter waits for the answer to what was typed and opens its first row.
 #[gpui_kit::test]
 fn sx_enter_before_the_answer_never_runs_an_action_it_did_not_show(cx: &mut TestAppContext) {
+    // searches of tests running at once share one owner (window ids repeat across test apps): take turns
+    let _q = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let (root, st) = sx_project("enter", &[("notes/move.txt", "x\n"), ("src/a.ts", "one\ntwo\n")], &["src/a.ts"]);
     let (h, ws) = open(cx, st); frame(cx, h); frame(cx, h);
     let a = format!("{root}/src/a.ts");
@@ -7709,6 +7717,8 @@ fn sx_enter_before_the_answer_never_runs_an_action_it_did_not_show(cx: &mut Test
 /// Audit 2026-12 bug 14: Recent Files listed the open tabs only; a file whose tab was closed was gone from it.
 #[gpui_kit::test]
 fn sx_recent_files_keeps_files_whose_tab_closed(cx: &mut TestAppContext) {
+    // searches of tests running at once share one owner (window ids repeat across test apps): take turns
+    let _q = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let (root, st) = sx_project("recent", &[("a.py", "a = 1\n"), ("b.py", "b = 2\n")], &[]);
     let (h, ws) = open(cx, st); frame(cx, h);
     let (a, b) = (format!("{root}/a.py"), format!("{root}/b.py"));
@@ -7728,6 +7738,8 @@ fn sx_recent_files_keeps_files_whose_tab_closed(cx: &mut TestAppContext) {
 /// found nothing either.
 #[gpui_kit::test]
 fn sx_go_to_file_takes_spaces_a_line_and_a_column(cx: &mut TestAppContext) {
+    // searches of tests running at once share one owner (window ids repeat across test apps): take turns
+    let _q = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let (root, st) = sx_project("line", &[("app/Http/Controllers/UserController.php", "<?php\n// two\nclass UserController {}\n"), ("app/Models/User.php", "<?php\n")], &[]);
     let (h, ws) = open(cx, st); frame(cx, h);
     cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.open_overlay("files", window, cx))).unwrap();
@@ -7782,6 +7794,8 @@ fn sx_another_tab_while_find_in_files_runs_keeps_its_rows(cx: &mut TestAppContex
 /// Review 0.8.2 #6: open files with unsaved edits were searched (and replaced) whatever the file mask said.
 #[gpui_kit::test]
 fn sx_unsaved_open_files_follow_the_file_mask(cx: &mut TestAppContext) {
+    // searches of tests running at once share one owner (window ids repeat across test apps): take turns
+    let _q = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let (root, st) = sx_project("mask", &[("a.php", "<?php needle;\n"), ("b.js", "zzz\n")], &["b.js"]);
     let (h, ws) = open(cx, st); frame(cx, h); frame(cx, h);
     let b = format!("{root}/b.js");
@@ -7802,6 +7816,8 @@ fn sx_unsaved_open_files_follow_the_file_mask(cx: &mut TestAppContext) {
 /// (unsaved edits kept, one ⌘Z), the others on disk, with Undo.
 #[gpui_kit::test]
 fn sx_replace_in_files_previews_and_keeps_unsaved_edits(cx: &mut TestAppContext) {
+    // searches of tests running at once share one owner (window ids repeat across test apps): take turns
+    let _q = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let (root, st) = sx_project("replace", &[("x.txt", "foo one foo\n"), ("y.txt", "zzz\n")], &["y.txt"]);
     let (h, ws) = open(cx, st); frame(cx, h); frame(cx, h);
     let (x, y) = (format!("{root}/x.txt"), format!("{root}/y.txt"));
@@ -8181,13 +8197,13 @@ fn the_helpers_menu_shows_memory_and_stops_one(cx: &mut TestAppContext) {
     let (h, ws) = open(cx, st);
     let bin = with_fake_lsp(cx, &ws, "helpers");
     cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { w.editors.close(&f); w.open_file(&f, window, cx); })).unwrap(); frame(cx, h);
-    wait_for(cx, h, "the server", |cx| cx.read(|cx| ws.read(cx).lsp.running(&root).len() == 1) && crate::core::lsp::fake::log(&bin).iter().any(|m| m["m"] == "textDocument/didOpen"));
+    wait_for(cx, h, "the server", |cx| cx.read(|cx| ws.read(cx).lsp.running(&root).iter().filter(|x| x.0.ends_with("::py")).count() == 1) && crate::core::lsp::fake::log(&bin).iter().any(|m| m["m"] == "textDocument/didOpen"));
     click(cx, h, "st-lsp");
     wait_for(cx, h, "its memory", |cx| cx.read(|cx| ws.read(cx).lang.mem.values().any(|k| k.is_some_and(|k| k > 0))));
     frame(cx, h);
     assert!(crate::ui::kit::PROBES.with(|p| p.borrow().contains_key("lh-mem-py")));
     click(cx, h, "lh-stop-py");
-    wait_for(cx, h, "stopped", |cx| cx.read(|cx| ws.read(cx).lsp.running(&root).is_empty()));
+    wait_for(cx, h, "stopped", |cx| cx.read(|cx| !ws.read(cx).lsp.running(&root).iter().any(|x| x.0.ends_with("::py"))));
     // Settings → Language servers: Python off; the file's tab does not start it again
     press(cx, h, "escape");
     cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { w.open_overlay("settings", window, cx); if let Some(o) = w.overlay.as_mut() { o.tab = "lsp".into(); } })).unwrap();
@@ -8196,7 +8212,8 @@ fn the_helpers_menu_shows_memory_and_stops_one(cx: &mut TestAppContext) {
     assert_eq!(cx.read(|cx| ws.read(cx).saved.settings.lsp_off.clone()), vec!["py".to_string()]);
     cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { w.overlay = None; w.editors.close(&f); w.open_file(&f, window, cx); })).unwrap();
     for _ in 0..10 { frame(cx, h); std::thread::sleep(std::time::Duration::from_millis(20)); }
-    assert!(cx.read(|cx| ws.read(cx).lsp.running(&root).is_empty()), "off: not started");
+    // (0.9.1: Ruff, next to it in a Python project, has its own row in Settings)
+    assert!(cx.read(|cx| !ws.read(cx).lsp.running(&root).iter().any(|x| x.0.ends_with("::py"))), "off: not started");
     let off = cx.read(|cx| ws.read(cx).lsp_status.values().any(|s| s.1 == crate::core::lsp::Status::Off));
     cx.update(|cx| ws.update(cx, |w, _| w.lsp.stop_root(None))); let _ = std::fs::remove_dir_all(bin.parent().unwrap()); let _ = std::fs::remove_dir_all(&root);
     assert!(off, "the status bar says off");
@@ -8325,4 +8342,1023 @@ fn a_big_helper_download_is_asked_first(cx: &mut TestAppContext) {
     clear_probes(); frame(cx, h);
     assert!(!drawn("lh-big"));
     let _ = std::fs::remove_file(&c); let _ = std::fs::remove_file(&php);
+}
+
+// ------------------------------------------------------------------------------------------------ 0.9.1
+/// A project whose component packages are installed into it and listed in .gitignore (the owner's case), with a
+/// dependency folder and build output.
+fn gi_project(name: &str) -> (String, serde_json::Value) {
+    let (root, st) = sx_project(name, &[(".gitignore", "components/\nnode_modules/\nbuild/\n"), ("src/app.ts", "import x\n"), ("components/ui/Button.tsx", "export const Button = 1\n"),
+        ("node_modules/left-pad/Button.js", ""), ("build/Button.js", "")], &[]);
+    let _ = std::process::Command::new("git").args(["init", "-q"]).current_dir(&root).status();
+    (root, st)
+}
+
+/// (0.9.1) Go to File shows the typed letters bold (the destination sends their places with the rows), and finds a
+/// file .gitignore lists by default; the libraries only with Include libraries; Settings' "Skip files listed in
+/// .gitignore" hides it.
+#[gpui_kit::test]
+fn go_to_file_highlights_letters_and_finds_gitignored_files(cx: &mut TestAppContext) {
+    // searches of tests running at once share one owner (window ids repeat across test apps): take turns
+    let _q = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (root, st) = gi_project("hlrows");
+    let (h, ws) = open(cx, st); frame(cx, h);
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.open_overlay("files", window, cx))).unwrap();
+    input(cx, h, "button");
+    sx_wait(cx, h, &ws, "the rows", |w, _| w.overlay.as_ref().is_some_and(|o| !o.sr.pending && !o.sr.rows.is_empty()));
+    let rows: Vec<(String, String, Vec<u32>)> = cx.read(|cx| ws.read(cx).overlay.as_ref().unwrap().sr.rows.iter().map(|r| (r.title.clone(), r.sub.clone(), r.hl.clone())).collect());
+    assert_eq!(rows.iter().map(|r| format!("{}/{}", r.1, r.0)).collect::<Vec<_>>(), vec!["components/ui/Button.tsx"], "the gitignored component, no library, no build output: {rows:?}");
+    let path: Vec<char> = "components/ui/Button.tsx".chars().collect();
+    assert_eq!(rows[0].2.iter().map(|i| path[*i as usize]).collect::<String>().to_lowercase(), "button", "{:?}", rows[0].2);
+    assert!(drawn("sr-0"), "drawn with its letters bold");
+    // Include libraries: the dependency folder too (never the build output)
+    click(cx, h, "sr-inc");
+    sx_wait(cx, h, &ws, "with libraries", |w, _| w.overlay.as_ref().is_some_and(|o| !o.sr.pending && o.sr.rows.len() == 2));
+    let subs: Vec<String> = cx.read(|cx| ws.read(cx).overlay.as_ref().unwrap().sr.rows.iter().map(|r| r.sub.clone()).collect());
+    assert!(subs.iter().any(|s| s == "node_modules/left-pad") && !subs.iter().any(|s| s.starts_with("build")), "{subs:?}");
+    // Skip files listed in .gitignore (Settings → Editor): the component is left out
+    cx.update(|cx| ws.update(cx, |w, cx| { w.overlay = None; w.saved.settings.search_skip_gitignored = true; cx.notify(); }));
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.open_overlay("files", window, cx))).unwrap();
+    input(cx, h, "button");
+    sx_wait(cx, h, &ws, "skipped", |w, _| w.overlay.as_ref().is_some_and(|o| !o.sr.pending && o.sr.state == "ready"));
+    let after = sx_rows(cx, &ws);
+    let _ = std::fs::remove_dir_all(&root);
+    assert!(after.is_empty(), "{after:?}");
+}
+
+/// (0.9.1) The chat's @ list is ranked like Go to File where the project is (in the background), shows the letters,
+/// finds the gitignored component, and Enter puts the file in the message.
+#[gpui_kit::test]
+fn the_at_list_is_ranked_and_picks_a_file(cx: &mut TestAppContext) {
+    // searches of tests running at once share one owner (window ids repeat across test apps): take turns
+    let _q = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (root, st) = gi_project("mention");
+    let (h, ws) = open(cx, st); frame(cx, h); focus_box(cx, h, &ws);
+    input(cx, h, "look at @btn");
+    sx_wait(cx, h, &ws, "the @ list", |w, _| w.panes_ui.get("s").and_then(|u| u.mention.as_ref()).is_some_and(|m| m.0 == "btn" && !m.1.is_empty()));
+    let m = cx.read(|cx| ws.read(cx).panes_ui["s"].mention.clone().unwrap());
+    assert_eq!(m.1[0].0, "components/ui/Button.tsx", "{m:?}");
+    assert_eq!(m.1[0].1.len(), 3, "b, t, n");
+    assert!(!m.1.iter().any(|x| x.0.starts_with("node_modules") || x.0.starts_with("build")), "{m:?}");
+    assert!(drawn("fmi-0"));
+    press(cx, h, "enter");
+    let _ = std::fs::remove_dir_all(&root);
+    assert_eq!(draft(cx, &ws), "look at @components/ui/Button.tsx ");
+}
+
+/// (0.9.1) Add Package: the name box searches the registry where the project is (a stand-in here), after a pause;
+/// a tap fills the name; a network error is said plainly and Add still uses the name as typed.
+#[gpui_kit::test]
+fn add_package_searches_the_registry(cx: &mut TestAppContext) {
+    let _q = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    fn stub(reg: &str, q: &str) -> Result<Vec<crate::core::pkgsearch::Found>, String> {
+        if q == "offline" { return Err("Could not reach npm (no network?): type the name as it is".into()) }
+        Ok(vec![crate::core::pkgsearch::Found { name: format!("{q}sh"), version: "4.17.21".into(), description: format!("from {reg}") }, crate::core::pkgsearch::Found { name: format!("{q}sh-es"), ..Default::default() }])
+    }
+    *crate::core::pkgsearch::STUB.lock().unwrap() = Some(stub);
+    let (root, st, _node) = npm_project("search");
+    let r = root.to_string_lossy().to_string();
+    let (h, ws) = open(cx, st);
+    cx.executor().allow_parking();
+    sx_wait(cx, h, &ws, "the managers read", |w, _| w.pkg.managers.contains_key(&r));
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.run_keymap_action("Tern.AddPackage", window, cx))).unwrap(); frame(cx, h);
+    assert!(drawn("pkg-search-note"), "Type to search npm");
+    input(cx, h, "loda");
+    assert!(cx.read(|cx| ws.read(cx).pkg.searching), "looked up after a pause");
+    sx_wait(cx, h, &ws, "the results", |w, _| !w.pkg.searching && w.pkg_results_len() == 2);
+    assert!(drawn("pkg-res-0") && drawn("pkg-res-1"));
+    click(cx, h, "pkg-res-0");
+    let typed = cx.read(|cx| ws.read(cx).overlay.as_ref().and_then(|o| o.input.as_ref()).map(|i| i.read(cx).value().to_string()));
+    assert_eq!(typed.as_deref(), Some("lodash"));
+    // the arrow keys pick one too (a second name: several at once)
+    input(cx, h, " zo");
+    sx_wait(cx, h, &ws, "the second results", |w, _| !w.pkg.searching && w.pkg_results_len() == 2);
+    press(cx, h, "down"); press(cx, h, "enter");
+    let typed = cx.read(|cx| ws.read(cx).overlay.as_ref().and_then(|o| o.input.as_ref()).map(|i| i.read(cx).value().to_string()));
+    assert_eq!(typed.as_deref(), Some("lodash zosh-es"));
+    // no network: said plainly; Add runs with what is typed
+    input(cx, h, " offline");
+    sx_wait(cx, h, &ws, "the error", |w, _| !w.pkg.searching && w.pkg.sres.as_ref().is_some_and(|x| x.1.is_err()));
+    clear_probes(); frame(cx, h);
+    assert!(drawn("pkg-search-note"));
+    click(cx, h, "pkg-go");
+    *crate::core::pkgsearch::STUB.lock().unwrap() = None;
+    let ran = cx.read(|cx| ws.read(cx).terms.iter().any(|t| t.cmd.as_deref() == Some("npm install 'lodash' 'zosh-es' 'offline'")));
+    let _ = std::fs::remove_dir_all(&root);
+    assert!(ran, "Add uses the names as typed");
+}
+
+/// (0.9.1) The status bar's Runtimes button: what the project uses, read once in the background; a tap opens
+/// Settings → Runtimes.
+#[gpui_kit::test]
+fn the_runtimes_button_in_the_status_bar(cx: &mut TestAppContext) {
+    let _q = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (root, st, node) = npm_project("rtbtn");
+    let r = root.to_string_lossy().to_string();
+    crate::core::runtimes::set(&r, "node", Some(&node.to_string_lossy())).unwrap();
+    let (h, ws) = open(cx, st);
+    wait_for(cx, h, "the button", |_| drawn("st-runtimes"));
+    let label = cx.read(|cx| ws.read(cx).pkg.rt_label.get(&r).cloned()).unwrap();
+    assert!(label.0.starts_with("Node"), "{label:?}");
+    click(cx, h, "st-runtimes");
+    let _ = std::fs::remove_dir_all(&root);
+    assert_eq!(cx.read(|cx| ws.read(cx).overlay.as_ref().map(|o| (o.kind.clone(), o.tab.clone()))), Some(("settings".into(), "runtimes".into())));
+}
+
+/// (0.9.1) Replace in Files: Preserve case (AB) keeps each match's case; a Regex with \n matches across lines, shown
+/// at its first line with "+N lines", and Replace All replaces it.
+#[gpui_kit::test]
+fn replace_in_files_preserves_case_and_matches_across_lines(cx: &mut TestAppContext) {
+    // searches of tests running at once share one owner (window ids repeat across test apps): take turns
+    let _q = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (root, st) = sx_project("prescase", &[("a.php", "$user = new User(); // USER\n"), ("b.rs", "fn a() {\n    one();\n}\n")], &[]);
+    let (h, ws) = open(cx, st); frame(cx, h);
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { w.open_overlay("text", window, cx); w.find_replace_mode(true, cx); })).unwrap();
+    frame(cx, h);
+    input(cx, h, "user");
+    cx.update_window(h, |_, window, cx| { let m = ws.read(cx).overlay.as_ref().and_then(|o| o.sr.with.clone()).expect("the Replace box"); m.update(cx, |s, cx| { s.set_value("account", window, cx); s.focus(window, cx); }); }).unwrap();
+    click(cx, h, "find-preserve");
+    sx_wait(cx, h, &ws, "the matches", |w, _| w.overlay.as_ref().is_some_and(|o| o.sr.done && o.sr.hits.len() == 3));
+    let news: Vec<String> = cx.read(|cx| ws.read(cx).overlay.as_ref().unwrap().sr.hits.iter().filter_map(|h| h.new.clone()).collect());
+    assert_eq!(news, vec!["account", "Account", "ACCOUNT"]);
+    click(cx, h, "find-replace-all");
+    sx_wait(cx, h, &ws, "replaced", |_, _| std::fs::read_to_string(format!("{root}/a.php")).is_ok_and(|t| t.contains("Account")));
+    assert_eq!(std::fs::read_to_string(format!("{root}/a.php")).unwrap(), "$account = new Account(); // ACCOUNT\n");
+    // across lines
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { w.open_overlay("text", window, cx); w.find_replace_mode(true, cx); })).unwrap();
+    frame(cx, h);
+    click(cx, h, "find-regex");
+    input(cx, h, r"\{\n\s+");
+    cx.update_window(h, |_, window, cx| { let m = ws.read(cx).overlay.as_ref().and_then(|o| o.sr.with.clone()).unwrap(); m.update(cx, |s, cx| s.set_value("{ ", window, cx)); }).unwrap();
+    sx_wait(cx, h, &ws, "the match over two lines", |w, _| w.overlay.as_ref().is_some_and(|o| o.sr.done && o.sr.hits.len() == 1 && o.sr.hits[0].new.as_deref() == Some("{ ")));
+    assert_eq!(cx.read(|cx| ws.read(cx).overlay.as_ref().unwrap().sr.hits[0].end), Some([2, 5]));
+    clear_probes(); frame(cx, h);
+    assert!(drawn("sr-ml-1"), "the +1 line mark on its row");
+    click(cx, h, "find-replace-all");
+    sx_wait(cx, h, &ws, "replaced across lines", |_, _| std::fs::read_to_string(format!("{root}/b.rs")).is_ok_and(|t| t.starts_with("fn a() { one")));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// 0.9.1 (plan phase 1 #13): Reformat Code on a project of another machine: the save goes there, that machine's
+/// formatter runs there on its own path, and the editor shows the formatted text; this device never looks for, sets up
+/// or runs a formatter (the formatter's log says where it ran; the device's own path is never taken).
+#[gpui_kit::test]
+fn reformat_on_a_remote_project_runs_on_its_machine(cx: &mut TestAppContext) {
+    let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let home = crate::core::remote::testkit::home("fmt-ui", "/usr/bin/false");
+    let d = std::fs::canonicalize(&home.dir).unwrap().join("shop");
+    std::fs::create_dir_all(d.join("src")).unwrap(); std::fs::create_dir_all(d.join("vendor/bin")).unwrap();
+    let log = home.dir.join("pint-ran.log");
+    std::fs::write(d.join("vendor/bin/pint"), format!("#!/bin/sh\necho \"$1\" >> \"{}\"\nprintf 'formatted there\\n' > \"$1\"\n", log.to_string_lossy())).unwrap();
+    use std::os::unix::fs::PermissionsExt; std::fs::set_permissions(d.join("vendor/bin/pint"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(d.join("src/A.php"), "<?php\necho 1 ;\n").unwrap();
+    let hp = d.to_string_lossy().to_string();
+    let root = crate::core::remote::join(&home.id, &hp);
+    let f = format!("{root}/src/A.php");
+    let mut st = state(json!([{"kind":"user","text":"hi"}]), json!({})); st["projects"][0]["root"] = json!(root);
+    let (h, ws) = open(cx, st); frame(cx, h);
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.open_file(&f, window, cx))).unwrap();
+    wait_for(cx, h, "the file of the other machine", |cx| cx.read(|cx| ws.read(cx).editors.docs.contains_key(&f)));
+    let es = cx.read(|cx| ws.read(cx).editors.docs[&f].state.clone());
+    cx.update_window(h, |_, window, cx| es.update(cx, |s, cx| s.set_value("<?php\necho 2 ;\n", window, cx))).unwrap();
+    let before = crate::ui::actions::LOCAL_FORMATS.with(|n| n.get());
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.run_keymap_action("ReformatCode", window, cx))).unwrap();
+    wait_for(cx, h, "formatted on the other machine", |_| std::fs::read_to_string(d.join("src/A.php")).is_ok_and(|t| t == "formatted there\n"));
+    wait_for(cx, h, "the formatted text in the editor", |cx| ed(cx, &ws, &f) == "formatted there\n");
+    let toast = cx.read(|cx| ws.read(cx).toast.clone().map(|t| t.to_string()).unwrap_or_default());
+    let ran = std::fs::read_to_string(&log).unwrap_or_default();
+    let local = crate::ui::actions::LOCAL_FORMATS.with(|n| n.get()) - before;
+    crate::core::remote::drop_link(&home.id); let _ = crate::core::remote::take_ui(); let _ = std::fs::remove_dir_all(&home.dir);
+    assert_eq!(ran.lines().collect::<Vec<_>>(), vec![format!("{hp}/src/A.php")], "the formatter ran once, there, on that machine's path");
+    assert_eq!(local, 0, "no formatter looked for, set up or run on this device");
+    assert!(toast.contains("Formatted with pint"), "{toast}");
+}
+
+/// 0.9.1: Call Hierarchy (⌃⌥H): the function at the cursor with who calls it (Incoming Calls, open at once), what it
+/// calls (Outgoing Calls), a level opened by a tap on its triangle, and a tap on a caller goes to its call.
+#[gpui_kit::test]
+fn call_hierarchy_shows_callers_and_callees_and_goes_there(cx: &mut TestAppContext) {
+    let _q = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let text = "<?php\nfunction main() {\n  helper(1);\n}\nfunction helper($n) {\n  leaf();\n}\nfunction leaf() {}\n";
+    let (mut st, root) = lsp_proj("calls", &[("a.php", text)]);
+    let a = format!("{root}/a.php");
+    // (opened once the stand-in is set: an editor opened before it has no server)
+    let _ = &mut st;
+    let (h, ws) = open(cx, st);
+    let bin = with_fake_lsp(cx, &ws, "calls");
+    frame(cx, h);
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.open_file(&a, window, cx))).unwrap();
+    wait_for(cx, h, "the open file in the server", |_| crate::core::lsp::fake::log(&bin).iter().any(|m| m["m"] == "textDocument/didOpen"));
+    caret_to(cx, h, &ws, &a, text.find("helper($n)").unwrap() + 2);
+    press(cx, h, "ctrl-alt-h");
+    let names = |cx: &mut TestAppContext| cx.read(|cx| ws.read(cx).lang.calls.as_ref().map(|c| c.rows.iter().map(|r| r.item["name"].as_str().unwrap_or("").to_string()).collect::<Vec<_>>()).unwrap_or_default());
+    wait_for(cx, h, "who calls helper", |cx| names(cx) == ["helper", "main"]);
+    assert_eq!(cx.read(|cx| ws.read(cx).overlay.as_ref().map(|o| o.kind.clone())).as_deref(), Some("callhier"));
+    assert!(drawn("ch-incoming") && drawn("ch-outgoing") && drawn("ch-row-1"), "the toggle and the rows, tappable");
+    click(cx, h, "ch-outgoing");
+    wait_for(cx, h, "what helper calls", |cx| names(cx) == ["helper", "leaf"]);
+    click(cx, h, "ch-incoming");
+    wait_for(cx, h, "the callers again", |cx| names(cx) == ["helper", "main"]);
+    // main's own callers: none (a leaf), the tree stays
+    click(cx, h, "ch-x-1");
+    wait_for(cx, h, "main has no callers", |cx| cx.read(|cx| ws.read(cx).lang.calls.as_ref().is_some_and(|c| c.rows.get(1).is_some_and(|r| r.leaf))));
+    // a tap on the caller: at its call of helper
+    click(cx, h, "ch-row-1");
+    let (line, over) = (caret_line(cx, &ws, &a), cx.read(|cx| ws.read(cx).overlay.is_some()));
+    let _ = std::fs::remove_dir_all(&root); cx.update(|cx| ws.update(cx, |w, _| w.lsp.stop_root(None))); let _ = std::fs::remove_dir_all(bin.parent().unwrap());
+    assert_eq!((line, over), (2, false), "at `helper(1);` in main, the popup closed");
+}
+
+/// 0.9.1: inlay hints (Settings → Editor "Inlay hints", on by default): the editor asks the language helper once it
+/// runs, the hints come at the editor's positions (parameter names before arguments, a type after a variable); Off:
+/// none.
+#[gpui_kit::test]
+fn inlay_hints_come_from_the_helper_and_turn_off(cx: &mut TestAppContext) {
+    let _q = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let text = "<?php\n$total = 5;\ngreet(42);\n";
+    let (mut st, root) = lsp_proj("hints", &[("a.php", text)]);
+    let a = format!("{root}/a.php");
+    // (opened once the stand-in is set: an editor opened before it has no server)
+    let _ = &mut st;
+    let (h, ws) = open(cx, st);
+    let bin = with_fake_lsp(cx, &ws, "hints");
+    frame(cx, h);
+    assert!(cx.read(|cx| ws.read(cx).saved.settings.inlay_hints), "on by default");
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.open_file(&a, window, cx))).unwrap();
+    // (the editor waits 100 ms after a change before it asks: the test clock moves)
+    wait_for(cx, h, "the helper", |_| crate::core::lsp::fake::log(&bin).iter().any(|m| m["m"] == "textDocument/didOpen"));
+    let t0 = std::time::Instant::now();
+    while !crate::core::lsp::fake::log(&bin).iter().any(|m| m["m"] == "textDocument/inlayHint") {
+        assert!(t0.elapsed() < std::time::Duration::from_secs(30), "the editor never asked for hints: {:?}", crate::core::lsp::fake::log(&bin).iter().map(|m| m["m"].clone()).collect::<Vec<_>>());
+        cx.executor().advance_clock(std::time::Duration::from_millis(150)); wait_for(cx, h, "a frame", |_| true); std::thread::sleep(std::time::Duration::from_millis(30));
+    }
+    let ask = |cx: &mut TestAppContext| -> Vec<(String, u32, u32)> {
+        let out: std::rc::Rc<std::cell::RefCell<Option<Vec<lsp_types::InlayHint>>>> = Default::default();
+        let o = out.clone(); let a2 = a.clone();
+        cx.update_window(h, |_, window, cx| {
+            let s = ws.read(cx).editors.docs[&a2].state.clone();
+            let p = s.read(cx).lsp().inlay_hint_provider.clone().expect("a provider");
+            let t = s.read(cx).text().clone();
+            let task = p.inlay_hints(&t, 0..t.len(), window, cx);
+            cx.spawn(async move |_| { *o.borrow_mut() = Some(task.await.unwrap_or_default()); }).detach();
+        }).unwrap();
+        wait_for(cx, h, "the hints", |_| out.borrow().is_some());
+        let v = out.borrow().clone().unwrap();
+        v.into_iter().map(|x| (match x.label { lsp_types::InlayHintLabel::String(s) => s, lsp_types::InlayHintLabel::LabelParts(p) => p.into_iter().map(|p| p.value).collect() }, x.position.line, x.position.character)).collect()
+    };
+    let got = ask(cx);
+    assert!(got.contains(&(": int".to_string(), 1, 6)) && got.contains(&("n:".to_string(), 2, 6)), "{got:?}");
+    // Settings → Editor has the switch; Off: none
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { w.open_overlay("settings", window, cx); if let Some(o) = w.overlay.as_mut() { o.tab = "editor".into(); } })).unwrap();
+    clear_probes(); frame(cx, h);
+    assert!(drawn("set-ctl:Inlay hints"), "Settings → Editor → Inlay hints");
+    cx.update(|cx| ws.update(cx, |w, cx| { w.saved.settings.inlay_hints = false; w.lang.hints_changed = true; w.overlay = None; cx.notify(); }));
+    frame(cx, h);
+    let off = ask(cx);
+    let _ = std::fs::remove_dir_all(&root); cx.update(|cx| ws.update(cx, |w, _| w.lsp.stop_root(None))); let _ = std::fs::remove_dir_all(bin.parent().unwrap());
+    assert!(off.is_empty(), "Off: no hints ({off:?})");
+}
+
+/// 0.9.1: a helper being set up can be cancelled by a tap: Cancel in the status bar (and in the helpers' menu).
+#[gpui_kit::test]
+fn a_helpers_setup_has_a_cancel_button(cx: &mut TestAppContext) {
+    let (mut st, root) = lsp_proj("cancel", &[("a.php", "<?php\n")]);
+    let a = format!("{root}/a.php");
+    st["projects"][0]["tabs"] = json!([{"path": a}]); st["projects"][0]["active"] = json!(a);
+    let (h, ws) = open(cx, st); frame(cx, h);
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { w.open_file(&a, window, cx); w.lsp_status.insert(format!("{root}::php"), ("Intelephense".into(), crate::core::lsp::Status::Installing("Installing Intelephense with npm…".into()))); })).unwrap();
+    clear_probes(); frame(cx, h);
+    assert!(drawn("st-lsp-cancel"), "Cancel beside the status bar's helper while it is set up");
+    click(cx, h, "st-lsp");
+    clear_probes(); frame(cx, h);
+    assert!(drawn("lh-cancel"), "and in the helpers' menu");
+    click(cx, h, "lh-cancel");
+    let toast = cx.read(|cx| ws.read(cx).toast.clone().map(|t| t.to_string()).unwrap_or_default());
+    let cancelled = cx.read(|cx| ws.read(cx).lsp.was_cancelled(&root, "php"));
+    let _ = std::fs::remove_dir_all(&root);
+    assert!(cancelled && toast.starts_with("Cancelled the set-up of Intelephense"), "{toast}");
+}
+
+/// 0.9.1: the project's Node changes (Settings → Runtimes, or Claude's tern_runtimes) while a helper that runs on it
+/// runs: "Restart Intelephense to use Node 22?" with Restart / Later; Restart starts it again (with the new one).
+#[gpui_kit::test]
+fn a_runtime_change_offers_to_restart_the_helper(cx: &mut TestAppContext) {
+    let _q = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut st, root) = lsp_proj("rtchange", &[("a.php", "<?php\nfunction greet() {}\n")]);
+    let a = format!("{root}/a.php");
+    let node = std::path::Path::new(&root).join(".node22/bin"); std::fs::create_dir_all(&node).unwrap();
+    std::fs::write(node.join("node"), "#!/bin/sh\necho v22.3.0\n").unwrap();
+    use std::os::unix::fs::PermissionsExt; std::fs::set_permissions(node.join("node"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let _ = &mut st;
+    let (h, ws) = open(cx, st);
+    let bin = with_fake_lsp(cx, &ws, "rtchange");
+    frame(cx, h);
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.open_file(&a, window, cx))).unwrap();
+    wait_for(cx, h, "the helper", |_| crate::core::lsp::fake::log(&bin).iter().any(|m| m["m"] == "textDocument/didOpen"));
+    let key = format!("{root}::php");
+    // (the stand-in has no runtime of its own: as if it started on the Node found automatically)
+    cx.update(|cx| ws.update(cx, |w, _| { w.lsp.started_rt.lock().unwrap().insert(key.clone(), ("node".into(), None)); }));
+    crate::core::runtimes::set_any(&root, "node", Some(&node.join("node").to_string_lossy())).unwrap();
+    wait_for(cx, h, "the offer to restart", |cx| { clear_probes(); frame(cx, h); drawn("lh-restart") });
+    let ask = cx.read(|cx| ws.read(cx).lang.rt_ask.first().map(|c| format!("Restart {} to use {}?", c.label, c.runtime)));
+    assert_eq!(ask.as_deref(), Some("Restart Intelephense to use Node 22?"));
+    click(cx, h, "lh-restart-go");
+    wait_for(cx, h, "started again", |_| crate::core::lsp::fake::log(&bin).iter().filter(|m| m["m"] == "initialize").count() == 2);
+    clear_probes(); frame(cx, h);
+    let still = drawn("lh-restart");
+    crate::core::runtimes::set(&root, "node", None).unwrap();
+    let _ = std::fs::remove_dir_all(&root); cx.update(|cx| ws.update(cx, |w, _| w.lsp.stop_root(None))); let _ = std::fs::remove_dir_all(bin.parent().unwrap());
+    assert!(!still, "asked once");
+}
+
+// ---------------------------------------------------------------- (0.9.1) downloads and dragging out of the window
+
+/// Drag a tree row or a tab (found by a probe; `dx` from its left edge) past the window's left edge.
+fn drag_out(cx: &mut TestAppContext, h: AnyWindowHandle, probe_name: &str, dx: f32) {
+    use gpui_kit::{Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput};
+    frame(cx, h);
+    let b = crate::ui::kit::PROBES.with(|p| p.borrow().get(probe_name).copied()).unwrap_or_else(|| panic!("{probe_name} not drawn"));
+    let at = point(b.origin.x + px(dx), b.origin.y + b.size.height / 2.);
+    let ev = |cx: &mut TestAppContext, e: PlatformInput| { cx.update_window(h, |_, window, cx| { window.dispatch_event(e, cx); }).unwrap(); };
+    ev(cx, PlatformInput::MouseDown(MouseDownEvent { button: MouseButton::Left, position: at, modifiers: Modifiers::default(), click_count: 1, first_mouse: false }));
+    ev(cx, PlatformInput::MouseMove(MouseMoveEvent { position: point(at.x + px(12.), at.y + px(3.)), pressed_button: Some(MouseButton::Left), modifiers: Modifiers::default() }));
+    frame(cx, h);
+    ev(cx, PlatformInput::MouseMove(MouseMoveEvent { position: point(px(-4.), at.y), pressed_button: Some(MouseButton::Left), modifiers: Modifiers::default() }));
+    ev(cx, PlatformInput::MouseUp(MouseUpEvent { button: MouseButton::Left, position: point(px(-4.), at.y), modifiers: Modifiers::default(), click_count: 1 }));
+    frame(cx, h);
+}
+fn started_with(path: &str) -> Option<crate::ui::dragout::Out> {
+    crate::ui::dragout::STARTED.lock().unwrap().iter().rev().find(|o| match o { crate::ui::dragout::Out::Files(v) => v.iter().any(|p| p == path), crate::ui::dragout::Out::Promises(v) => v.iter().any(|p| p.src == path) }).cloned()
+}
+
+/// Bug (0.9.1): a row dragged toward Finder stopped at the window's edge. Past the edge it is a macOS drag of the files
+/// (one row, several selected rows, a tab); dropped back on the tree it still moves the rows; Finder moving them (⌘)
+/// lets the tree and tabs go.
+#[gpui_kit::test]
+fn rows_and_tabs_dragged_out_of_the_window_become_a_finder_drag(cx: &mut TestAppContext) {
+    let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (st, root) = files_state("dragout");
+    let (h, ws) = open(cx, st);
+    frame(cx, h);
+    let (notes, app, src) = (format!("{root}/notes.txt"), format!("{root}/src/app.ts"), format!("{root}/src"));
+    // one row (selected: its ⋯ shows where the row is)
+    cx.update(|cx| ws.update(cx, |w, cx| { w.files.sel = vec![notes.clone()]; cx.notify(); }));
+    drag_out(cx, h, &format!("t:more:{notes}"), -60.);
+    assert_eq!(started_with(&notes), Some(crate::ui::dragout::Out::Files(vec![notes.clone()])), "a drag of the file for Finder");
+    assert!(cx.read(|cx| !cx.has_active_drag()), "Tern's own drag ended (no ghost left behind)");
+    // dropped back on the tree (it comes as files from the Mac): a move into the folder, as before
+    assert!(crate::ui::dragout::is_own(&[notes.clone()]));
+    cx.update(|cx| ws.update(cx, |w, cx| w.files_drop(vec![notes.clone()], &src, cx)));
+    wait_for(cx, h, "moved inside the tree", |_| std::path::Path::new(&format!("{src}/notes.txt")).exists() && !std::path::Path::new(&notes).exists());
+    crate::ui::dragout::ended(false);
+    assert!(!crate::ui::dragout::is_own(&[format!("{src}/notes.txt")]), "the drag is over");
+    // several selected rows go together
+    let moved = format!("{src}/notes.txt");
+    cx.update(|cx| ws.update(cx, |w, cx| { w.files.sel = vec![src.clone(), moved.clone()]; cx.notify(); }));
+    drag_out(cx, h, &format!("t:more:{src}"), -60.);
+    assert_eq!(started_with(&src), Some(crate::ui::dragout::Out::Files(vec![src.clone(), moved.clone()])));
+    crate::ui::dragout::ended(false);
+    // a file tab
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.open_file(&app, window, cx))).unwrap();
+    frame(cx, h);
+    drag_out(cx, h, &format!("tab:{app}"), 20.);
+    assert_eq!(started_with(&app), Some(crate::ui::dragout::Out::Files(vec![app.clone()])), "a tab drags its file out");
+    // Finder moved it (⌘): its tab closes and the tree lets it go
+    std::fs::create_dir_all(format!("{root}-finder")).unwrap(); std::fs::rename(&app, format!("{root}-finder/app.ts")).unwrap();
+    crate::ui::dragout::ended(true);
+    wait_for(cx, h, "the tab of the moved file closed", |cx| cx.read(|cx| !ws.read(cx).project().unwrap().tabs.iter().any(|t| t.path == app)));
+    let _ = std::fs::remove_dir_all(&root); let _ = std::fs::remove_dir_all(format!("{root}-finder"));
+}
+
+/// Bug (0.9.1): "Download to this Mac" put files in ~/Downloads without saying so or letting you choose. Now: the
+/// folder of Settings → Files, never over a file there, a message with Show in Finder and Open; Download to… asks;
+/// the tree's menu and Find Action have both; a folder comes whole; Finder's promise of a dragged remote file too.
+#[gpui_kit::test]
+fn downloads_go_where_settings_say_never_overwrite_and_say_where(cx: &mut TestAppContext) {
+    let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let home = crate::core::remote::testkit::home("dl-ui", "/usr/bin/false");
+    let proj = home.dir.join("proj"); std::fs::create_dir_all(proj.join("assets/sub")).unwrap();
+    std::fs::write(proj.join("song.mp3"), "ID3 new").unwrap(); std::fs::write(proj.join("notes.txt"), "n").unwrap();
+    std::fs::write(proj.join("assets/a.txt"), "a").unwrap(); std::fs::write(proj.join("assets/sub/b.bin"), [0u8, 1, 2, 255]).unwrap();
+    let dl = std::env::temp_dir().join(format!("tern-dl-ui-{}", std::process::id())); let _ = std::fs::remove_dir_all(&dl); std::fs::create_dir_all(&dl).unwrap();
+    std::fs::write(dl.join("song.mp3"), "old").unwrap();
+    let mut st = state(json!([]), json!({}));
+    st["projects"][0]["root"] = json!(crate::core::remote::join(&home.id, &proj.to_string_lossy())); st["layout"]["claudeOpen"] = json!(false);
+    st["settings"]["downloadDir"] = json!(dl.to_string_lossy());
+    let (h, ws) = open(cx, st);
+    let root = cx.read(|cx| ws.read(cx).project().unwrap().root.clone());
+    let names = |cx: &mut TestAppContext| cx.read(|cx| { let w = ws.read(cx); let p = w.project().unwrap(); crate::ui::tree::rows(&w.tree, &p.root, &p.expanded).into_iter().map(|r| r.name).collect::<Vec<_>>() });
+    wait_for(cx, h, "the other machine's files in the tree", |cx| names(cx).contains(&"song.mp3".to_string()));
+    // the card of a file that is not text: both buttons
+    let song = format!("{root}/song.mp3");
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.open_file(&song, window, cx))).unwrap();
+    wait_for(cx, h, "the song's card", |_| drawn("fv-download") && drawn("fv-downloadto"));
+    click(cx, h, "fv-download");
+    wait_for(cx, h, "the song downloaded beside the old one", |_| std::fs::read_to_string(dl.join("song (2).mp3")).is_ok_and(|s| s == "ID3 new"));
+    assert_eq!(std::fs::read_to_string(dl.join("song.mp3")).unwrap(), "old", "never over a file there");
+    let shown = crate::core::downloads::shown(&dl.to_string_lossy());
+    wait_for(cx, h, "the message says where", |cx| cx.read(|cx| ws.read(cx).toast.as_ref().map(|t| t.to_string())) == Some(format!("Downloaded to {shown}: song (2).mp3")));
+    assert!(drawn("toast-reveal") && drawn("toast-open") && !drawn("toast-undo"), "Show in Finder and Open, no Undo");
+    crate::ui::viewer::RAN.lock().unwrap().clear();
+    click(cx, h, "toast-reveal");
+    for _ in 0..50 { if !crate::ui::viewer::RAN.lock().unwrap().is_empty() { break } cx.run_until_parked(); std::thread::sleep(std::time::Duration::from_millis(20)); }
+    assert_eq!(crate::ui::viewer::RAN.lock().unwrap().clone(), vec![format!("open -R {}", dl.join("song (2).mp3").display())], "shown in Finder");
+    // the tree's menu of a remote folder: Download to This Mac and Download to…; Download to… asks for a folder
+    let assets = format!("{root}/assets");
+    cx.update(|cx| ws.update(cx, |w, cx| { w.files.sel = vec![assets.clone()]; w.files.menu = Some((vec![assets.clone()], point(px(40.), px(120.)))); cx.notify(); }));
+    frame(cx, h);
+    assert!(drawn("fm-download") && drawn("fm-downloadto") && !drawn("fm-reveal"), "download items for another machine's files");
+    click(cx, h, "fm-downloadto");
+    let other = dl.join("picked"); std::fs::create_dir_all(&other).unwrap();
+    let o2 = other.clone();
+    cx.simulate_path_prompt_response(move |opts| { assert!(opts.directories && !opts.files, "a folder picker"); Some(vec![o2]) });
+    wait_for(cx, h, "the folder downloaded whole", |_| std::fs::read(other.join("assets/sub/b.bin")).is_ok_and(|b| b == vec![0u8, 1, 2, 255]));
+    assert_eq!(std::fs::read_to_string(other.join("assets/a.txt")).unwrap(), "a");
+    // Find Action: Download to This Mac, for the selected rows
+    let notes = format!("{root}/notes.txt");
+    assert!(cx.read(|cx| ws.read(cx).keymap.iter().any(|a| a.id == "Tern.DownloadToMac" && a.title == "Download to This Mac")) && cx.read(|cx| ws.read(cx).keymap.iter().any(|a| a.id == "Tern.DownloadTo")));
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { w.files.sel = vec![notes.clone()]; w.run_keymap_action("Tern.DownloadToMac", window, cx); })).unwrap();
+    wait_for(cx, h, "notes downloaded", |_| dl.join("notes.txt").exists());
+    // "Ask where to save each download": the button asks for a name now
+    cx.update(|cx| ws.update(cx, |w, cx| { w.saved.settings.download_ask = true; w.files.sel.clear(); cx.notify(); }));
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.open_file(&song, window, cx))).unwrap();
+    click(cx, h, "fv-download");
+    assert!(cx.did_prompt_for_new_path(), "asked where");
+    let chosen = dl.join("chosen.mp3"); let c2 = chosen.clone();
+    cx.simulate_new_path_selection(move |_| Some(c2));
+    wait_for(cx, h, "saved where chosen", |_| std::fs::read_to_string(&chosen).is_ok_and(|s| s == "ID3 new"));
+    // a remote row dragged out of the window: a promise; Finder names the place and the file comes there
+    cx.update(|cx| ws.update(cx, |w, cx| { w.files.sel = vec![notes.clone()]; cx.notify(); }));
+    drag_out(cx, h, &format!("t:more:{notes}"), -60.);
+    match started_with(&notes) { Some(crate::ui::dragout::Out::Promises(p)) => assert_eq!((p[0].name.as_str(), p[0].uti), ("notes.txt", "public.data")), o => panic!("a file promise: {o:?}") }
+    let finder = dl.join("Desktop"); std::fs::create_dir_all(&finder).unwrap();
+    let (n2, f2) = (notes.clone(), finder.join("notes.txt"));
+    std::thread::spawn(move || { let _ = crate::ui::dragout::fulfil(&n2, &f2); });
+    wait_for(cx, h, "the promised file in Finder's folder, and the message", |cx| finder.join("notes.txt").exists() && cx.read(|cx| ws.read(cx).toast.as_ref().is_some_and(|t| t.contains("Downloaded to") && t.contains("notes.txt"))));
+    crate::ui::dragout::ended(false);
+    let _ = std::fs::remove_dir_all(&dl); let _ = std::fs::remove_dir_all(&home.dir);
+}
+
+/// Settings → Files: where downloads go (Change… is the macOS folder picker; Use Downloads goes back) and the ask switch.
+#[gpui_kit::test]
+fn settings_files_choose_where_downloads_go(cx: &mut TestAppContext) {
+    let (h, ws) = open(cx, state(json!([]), json!({})));
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.open_overlay("settings", window, cx))).unwrap();
+    click(cx, h, "set-tab-files");
+    assert!(drawn("set-ctl:Downloads go to") && drawn("set-ctl:Ask where to save each download") && drawn("dl-dir") && !drawn("dl-reset"), "the two rows");
+    click(cx, h, "dl-change");
+    let d = std::env::temp_dir().join(format!("tern-dl-set-{}", std::process::id())); std::fs::create_dir_all(&d).unwrap();
+    let d2 = d.clone();
+    cx.simulate_path_prompt_response(move |o| { assert!(o.directories && !o.files && !o.multiple); Some(vec![d2]) });
+    frame(cx, h);
+    assert_eq!(cx.read(|cx| ws.read(cx).saved.settings.download_dir.clone()), d.to_string_lossy());
+    assert_eq!(cx.read(|cx| ws.read(cx).download_dir()), d.to_string_lossy().trim_end_matches('/'));
+    click(cx, h, "dl-reset");
+    assert_eq!(cx.read(|cx| ws.read(cx).download_dir()), crate::core::downloads::default_dir(), "back to Downloads");
+    assert!(!cx.read(|cx| ws.read(cx).saved.settings.download_ask));
+    // "On" is the switch's first half
+    let b = crate::ui::kit::PROBES.with(|p| p.borrow().get("set-ctl:Ask where to save each download").copied()).unwrap();
+    let c = point(b.origin.x + px(16.), b.origin.y + b.size.height / 2.);
+    cx.update_window(h, |_, window, cx| window.drag(c, c, cx)).unwrap(); cx.run_until_parked(); frame(cx, h);
+    assert!(cx.read(|cx| ws.read(cx).saved.settings.download_ask));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+// ---------------------------------------------------------------------------------------------------- 0.9.1 editor actions (ui/editx.rs)
+/// A project of its own with these files, the first one open, the keys of `preset`.
+fn ex_open(cx: &mut TestAppContext, name: &str, files: &[(&str, &str)], preset: &str) -> (AnyWindowHandle, Entity<Workspace>, String) {
+    let root = std::env::temp_dir().join(format!("tern-uitest-ex-{name}-{}", std::process::id())); let _ = std::fs::remove_dir_all(&root); std::fs::create_dir_all(&root).unwrap();
+    for (f, t) in files { let p = root.join(f); std::fs::create_dir_all(p.parent().unwrap()).unwrap(); std::fs::write(p, t).unwrap(); }
+    let r = root.to_string_lossy().to_string(); let first = format!("{r}/{}", files[0].0);
+    let mut st = state(json!([]), json!({})); st["projects"][0]["root"] = json!(r); st["projects"][0]["tabs"] = json!([{"path": first}]); st["projects"][0]["active"] = json!(first);
+    st["settings"]["keymapPreset"] = json!(preset);
+    let (h, ws) = open(cx, st); frame(cx, h); frame(cx, h);
+    cx.update_window(h, |_, window, cx| { let s = ws.read(cx).editors.docs[&first].state.clone(); s.update(cx, |x, cx| { x.focus(window, cx); x.set_selected_range(0..0, cx); }); }).unwrap();
+    frame(cx, h);
+    (h, ws, r)
+}
+fn ex_key(cx: &mut TestAppContext, ws: &Entity<Workspace>, id: &str) -> String { cx.read(|cx| ws.read(cx).keymap.iter().find(|a| a.id == id).and_then(|a| a.keys.first().cloned()).and_then(|k| crate::core::keymap::to_gpui(&k)).unwrap_or_else(|| panic!("{id} has a key"))) }
+fn ex_goto(cx: &mut TestAppContext, h: AnyWindowHandle, ws: &Entity<Workspace>, path: &str, sel: std::ops::Range<usize>) {
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { w.open_file(path, window, cx); let s = w.editors.docs[path].state.clone(); s.update(cx, |x, cx| { x.focus(window, cx); x.set_selected_range(sel, cx); }); })).unwrap(); frame(cx, h);
+}
+fn ex_active(cx: &mut TestAppContext, ws: &Entity<Workspace>) -> Option<String> { cx.read(|cx| ws.read(cx).project().and_then(|p| p.active.clone())) }
+fn ex_mods(cx: &mut TestAppContext, h: AnyWindowHandle, control: bool, shift: bool) { cx.update_window(h, |_, window, cx| { window.dispatch_event(gpui_kit::PlatformInput::ModifiersChanged(gpui_kit::ModifiersChangedEvent { modifiers: gpui_kit::Modifiers { control, shift, ..Default::default() }, capslock: Default::default() }), cx); }).unwrap(); frame(cx, h); }
+fn ex_act(cx: &mut TestAppContext, h: AnyWindowHandle, ws: &Entity<Workspace>, id: &str) { cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.run_keymap_action(id, window, cx))).unwrap(); frame(cx, h); }
+
+/// ⌘W then ⌘⇧T (VS Code keys): the tab comes back with its cursor where it was; nothing left: said.
+#[gpui_kit::test]
+fn reopen_closed_tab_brings_it_back_with_its_cursor(cx: &mut TestAppContext) {
+    let (h, ws, r) = ex_open(cx, "reopen", &[("a.ts", "line one\nline two\n"), ("b.ts", "b\n")], "vscode");
+    let (a, b) = (format!("{r}/a.ts"), format!("{r}/b.ts"));
+    ex_goto(cx, h, &ws, &b, 0..0); ex_goto(cx, h, &ws, &a, 12..12);
+    press(cx, h, "cmd-w");
+    assert_eq!(cx.read(|cx| ws.read(cx).project().unwrap().tabs.iter().map(|t| t.path.clone()).collect::<Vec<_>>()), vec![b.clone()]);
+    // (in the app the menu bar takes a key while nothing has the keyboard; here the next tab's editor has it)
+    ex_goto(cx, h, &ws, &b, 0..0);
+    press(cx, h, "cmd-shift-t");
+    assert_eq!(ex_active(cx, &ws), Some(a.clone()), "reopened");
+    assert_eq!(cx.read(|cx| ws.read(cx).editors.docs[&a].state.read(cx).cursor()), 12, "its cursor where it was");
+    press(cx, h, "cmd-shift-t");
+    assert_eq!(cx.read(|cx| ws.read(cx).toast.as_ref().map(|t| t.to_string())), Some("No closed tab to reopen".into()));
+    let _ = std::fs::remove_dir_all(&r);
+}
+
+/// ⌃Tab (held ⌃, Tab again, let go) opens the recently used tabs in order; ⌃⇧Tab goes backwards; from the menu the
+/// list is tapped. Recent Locations lists where Back / Forward goes.
+#[gpui_kit::test]
+fn ctrl_tab_switches_tabs_in_recently_used_order(cx: &mut TestAppContext) {
+    let (h, ws, r) = ex_open(cx, "switch", &[("a.ts", "a\n"), ("b.ts", "b\n"), ("c.ts", "c\n")], "classic");
+    let (a, b, c) = (format!("{r}/a.ts"), format!("{r}/b.ts"), format!("{r}/c.ts"));
+    ex_goto(cx, h, &ws, &b, 0..0); ex_goto(cx, h, &ws, &c, 0..0);
+    ex_mods(cx, h, true, false); press(cx, h, "ctrl-tab");
+    assert!(drawn("pick:switcher"), "the switcher shows");
+    assert_eq!(cx.read(|cx| ws.read(cx).editx.pick.as_ref().map(|p| (p.rows.iter().map(|r| r.path.clone()).collect::<Vec<_>>(), p.sel))), Some((vec![c.clone(), b.clone(), a.clone()], 1)), "recently used first, the previous one chosen");
+    press(cx, h, "ctrl-tab");
+    ex_mods(cx, h, false, false);
+    assert_eq!(ex_active(cx, &ws), Some(a.clone()), "letting ⌃ go opens it"); assert!(cx.read(|cx| ws.read(cx).editx.pick.is_none()));
+    // ⌃⇧Tab: the least recently used
+    ex_mods(cx, h, true, true); press(cx, h, "ctrl-shift-tab"); ex_mods(cx, h, false, false);
+    assert_eq!(ex_active(cx, &ws), Some(b.clone()), "⌃⇧Tab goes backwards (order a, c, b)");
+    // from the Go menu (no ⌃ held): a list to tap
+    ex_act(cx, h, &ws, "Switcher"); ex_mods(cx, h, false, false);
+    assert!(drawn("pick:switcher"), "stays open without ⌃");
+    click(cx, h, "pick-1");
+    assert_eq!(ex_active(cx, &ws), Some(a.clone()));
+    // Recent Locations: the places of Back / Forward with their files
+    ex_act(cx, h, &ws, "RecentLocations");
+    let rows = cx.read(|cx| ws.read(cx).editx.pick.as_ref().filter(|p| p.kind == "locations").map(|p| p.rows.iter().map(|r| r.path.clone()).collect::<Vec<_>>())).expect("Recent Locations shows");
+    assert!(rows.contains(&b) && rows.contains(&c) && rows.len() >= 3, "{rows:?}");
+    press(cx, h, "escape"); assert!(cx.read(|cx| ws.read(cx).editx.pick.is_none()), "Esc closes");
+    let _ = std::fs::remove_dir_all(&r);
+}
+
+/// Comment with Block Comment (⌘⌥/ in Tern classic and JetBrains, ⇧⌥A in VS Code) with each language's delimiters.
+#[gpui_kit::test]
+fn block_comment_uses_each_languages_delimiters(cx: &mut TestAppContext) {
+    let (h, ws, r) = ex_open(cx, "block", &[("a.ts", "let a = 1;\n"), ("i.html", "<p>hi</p>\n"), ("v.blade.php", "{{ $name }}\n"), ("m.py", "x = 1\n"), ("s.sh", "echo hi\n")], "classic");
+    let k = ex_key(cx, &ws, "CommentByBlockComment"); assert_eq!(k, "cmd-alt-/");
+    let text = |cx: &mut TestAppContext, p: &str| cx.read(|cx| ws.read(cx).editors.docs[p].state.read(cx).value().to_string());
+    for (f, sel, want) in [("a.ts", 4..5, "let /* a */ = 1;\n"), ("i.html", 0..9, "<!-- <p>hi</p> -->\n"), ("v.blade.php", 0..11, "{{-- {{ $name }} --}}\n"), ("m.py", 0..5, "\"\"\"x = 1\"\"\"\n")] {
+        let p = format!("{r}/{f}"); ex_goto(cx, h, &ws, &p, sel); press(cx, h, &k);
+        assert_eq!(text(cx, &p), want, "{f}");
+        press(cx, h, &k); assert_eq!(text(cx, &p), std::fs::read_to_string(&p).unwrap(), "{f}: again takes it away");
+    }
+    // no selection: the cursor's line; a language without block comments says so
+    let p = format!("{r}/a.ts"); ex_goto(cx, h, &ws, &p, 2..2); press(cx, h, &k); assert_eq!(text(cx, &p), "/* let a = 1; */\n");
+    let p = format!("{r}/s.sh"); ex_goto(cx, h, &ws, &p, 0..4); press(cx, h, &k); assert_eq!(text(cx, &p), "echo hi\n");
+    assert!(cx.read(|cx| ws.read(cx).toast.as_ref().is_some_and(|t| t.contains("no block comments"))));
+    // VS Code's key
+    cx.update(|cx| ws.update(cx, |w, cx| w.set_preset("vscode", cx))); frame(cx, h);
+    assert_eq!(ex_key(cx, &ws, "CommentByBlockComment"), "alt-shift-a");
+    let _ = std::fs::remove_dir_all(&r);
+}
+
+/// Select All Occurrences (⌘⌃G / VS Code ⌘⇧L), Add Cursors to Line Ends (⌥⇧G / ⇧⌥I), and the case / sort / transpose
+/// commands of Find Action.
+#[gpui_kit::test]
+fn select_all_occurrences_and_cursors_at_line_ends(cx: &mut TestAppContext) {
+    let (h, ws, r) = ex_open(cx, "occ", &[("a.ts", "let a = 1;\nlet b = 2;\nlet c = 3;\nletter;\n")], "classic");
+    let p = format!("{r}/a.ts");
+    let sels = |cx: &mut TestAppContext| cx.read(|cx| ws.read(cx).editors.docs[&p].state.read(cx).selections().into_iter().map(|s| s.0).collect::<Vec<_>>());
+    ex_goto(cx, h, &ws, &p, 1..1);
+    let k = ex_key(cx, &ws, "SelectAllOccurrences"); assert_eq!(k, "ctrl-cmd-g"); press(cx, h, &k);
+    assert_eq!(sels(cx), vec![0..3, 11..14, 22..25], "every `let` as a word (not `letter`)");
+    ex_goto(cx, h, &ws, &p, 0..25);
+    let k = ex_key(cx, &ws, "EditorAddCaretPerSelectedLine"); assert_eq!(k, "alt-shift-g"); press(cx, h, &k);
+    assert_eq!(sels(cx), vec![10..10, 21..21, 32..32], "a cursor at the end of each selected line");
+    // case, sort, transpose
+    let text = |cx: &mut TestAppContext| cx.read(|cx| ws.read(cx).editors.docs[&p].state.read(cx).value().to_string());
+    ex_goto(cx, h, &ws, &p, 0..3); let k = ex_key(cx, &ws, "EditorToggleCase"); press(cx, h, &k); assert!(text(cx).starts_with("LET a"));
+    ex_act(cx, h, &ws, "Tern.Lowercase"); assert!(text(cx).starts_with("let a"));
+    ex_act(cx, h, &ws, "Tern.TitleCase"); assert!(text(cx).starts_with("Let a"));
+    cx.update_window(h, |_, window, cx| { let s = ws.read(cx).editors.docs[&p].state.clone(); s.update(cx, |x, cx| { x.set_selected_range(0..x.text().len(), cx); x.replace("pear\nApple\nbanana\n", window, cx); }); }).unwrap();
+    ex_goto(cx, h, &ws, &p, 0..0); ex_act(cx, h, &ws, "Tern.SortLines"); assert_eq!(text(cx), "Apple\nbanana\npear\n", "no selection: the whole file");
+    ex_goto(cx, h, &ws, &p, 1..1); ex_act(cx, h, &ws, "Tern.Transpose"); assert!(text(cx).starts_with("pAple"), "{}", text(cx));
+    let _ = std::fs::remove_dir_all(&r);
+}
+
+/// Split Right (VS Code ⌘\): two groups with their own tabs; a tap on the other group's tab works there; Move Tab to
+/// Other Group; Close Group (⌘K W) keeps every tab; the split is kept with the project.
+#[gpui_kit::test]
+fn split_editor_into_groups_and_back(cx: &mut TestAppContext) {
+    let (h, ws, r) = ex_open(cx, "split", &[("a.ts", "a\n"), ("b.ts", "b\n"), ("c.ts", "c\n")], "vscode");
+    let (a, b, c) = (format!("{r}/a.ts"), format!("{r}/b.ts"), format!("{r}/c.ts"));
+    ex_goto(cx, h, &ws, &b, 0..0);
+    press(cx, h, "cmd-\\");
+    let split = |cx: &mut TestAppContext| cx.read(|cx| ws.read(cx).project().unwrap().editor_split.clone());
+    let sp = split(cx).expect("split"); assert_eq!((sp.groups.len(), sp.focus), (2, 1)); assert_eq!(sp.groups[0].tabs, vec![a.clone()]);
+    assert_eq!(ex_active(cx, &ws), Some(b.clone()), "the new group shows the file");
+    frame(cx, h); assert!(drawn("egroup-0") && drawn("egroup-1"), "two groups side by side");
+    // a file opened now goes to the group with the keyboard
+    ex_goto(cx, h, &ws, &c, 0..0);
+    assert_eq!(cx.read(|cx| ws.read(cx).project().unwrap().tabs.iter().map(|t| t.path.clone()).collect::<Vec<_>>()), vec![b.clone(), c.clone()]);
+    // a tap on the first group's tab: that group takes the keyboard
+    click(cx, h, &format!("tab:{a}"));
+    assert_eq!(split(cx).unwrap().focus, 0); assert_eq!(ex_active(cx, &ws), Some(a.clone()));
+    // Move Tab to Other Group: a was the first group's only tab, so the split ends with every tab in one group
+    press(cx, h, "ctrl-cmd-right");
+    assert!(split(cx).is_none(), "one group left: no split");
+    let mut tabs = cx.read(|cx| ws.read(cx).project().unwrap().tabs.iter().map(|t| t.path.clone()).collect::<Vec<_>>()); tabs.sort(); assert_eq!(tabs, vec![a.clone(), b.clone(), c.clone()]);
+    // Split Down from the View menu, then Close Group (⌘K W)
+    ex_act(cx, h, &ws, "SplitHorizontally"); assert!(split(cx).is_some_and(|s| s.down));
+    press(cx, h, "cmd-k"); press(cx, h, "w");
+    assert!(split(cx).is_none(), "Close Group"); assert_eq!(cx.read(|cx| ws.read(cx).project().unwrap().tabs.len()), 3, "no tab lost");
+    let _ = std::fs::remove_dir_all(&r);
+}
+
+/// Hide All Panels (⌃⌥Z / ⌘⇧F12): only the editor; Esc, the same key or "Show Panels" brings them back.
+#[gpui_kit::test]
+fn zen_hides_every_panel_and_esc_brings_them_back(cx: &mut TestAppContext) {
+    let (h, ws, _r) = ex_open(cx, "zen", &[("a.ts", "a\n")], "classic");
+    let panels = |cx: &mut TestAppContext| cx.read(|cx| { let w = ws.read(cx); (w.saved.show_tree, w.show_claude, w.show_term) });
+    assert_eq!(panels(cx), (true, true, false));
+    let k = ex_key(cx, &ws, "HideAllWindows"); press(cx, h, &k);
+    assert_eq!(panels(cx), (false, false, false)); crate::ui::kit::PROBES.with(|p| p.borrow_mut().clear()); frame(cx, h);
+    assert!(drawn("zen-off") && !drawn("rail-project"), "the editor only, with a button to come back");
+    press(cx, h, "escape");
+    assert_eq!(panels(cx), (true, true, false), "Esc: as before"); crate::ui::kit::PROBES.with(|p| p.borrow_mut().clear()); frame(cx, h); assert!(drawn("rail-project") && !drawn("zen-off"));
+    press(cx, h, &k); click(cx, h, "zen-off"); assert_eq!(panels(cx), (true, true, false), "the button");
+    press(cx, h, &k); press(cx, h, &k); assert_eq!(panels(cx), (true, true, false), "the same key");
+}
+
+/// Go to Test (⌘⇧T in JetBrains and Tern classic): the test by its name and mirrored folder, and back; none: said.
+#[gpui_kit::test]
+fn go_to_test_and_back(cx: &mut TestAppContext) {
+    let (h, ws, r) = ex_open(cx, "gotest", &[("app/Models/User.php", "<?php class User {}\n"), ("tests/Unit/Models/UserTest.php", "<?php class UserTest {}\n"), ("src/lonely.ts", "x\n")], "jetbrains");
+    let k = ex_key(cx, &ws, "GotoTest"); assert_eq!(k, "cmd-shift-t");
+    press(cx, h, &k); frame(cx, h);
+    assert_eq!(ex_active(cx, &ws), Some(format!("{r}/tests/Unit/Models/UserTest.php")), "to the test");
+    press(cx, h, &k); frame(cx, h);
+    assert_eq!(ex_active(cx, &ws), Some(format!("{r}/app/Models/User.php")), "and back");
+    ex_goto(cx, h, &ws, &format!("{r}/src/lonely.ts"), 0..0); press(cx, h, &k); frame(cx, h);
+    assert_eq!(cx.read(|cx| ws.read(cx).toast.as_ref().map(|t| t.to_string())), Some("No test found for lonely.ts".into()));
+    let _ = std::fs::remove_dir_all(&r);
+}
+
+/// Bookmarks: Toggle Bookmark (⌃⌥M / F3) marks the line in the gutter, the mark follows edits, Show Bookmarks lists
+/// them (⏎ goes there, ✕ removes), and they are kept with the project.
+#[gpui_kit::test]
+fn bookmarks_mark_lines_follow_edits_and_are_listed(cx: &mut TestAppContext) {
+    let (h, ws, r) = ex_open(cx, "bm", &[("a.ts", "one\ntwo\nthree\n")], "jetbrains");
+    let p = format!("{r}/a.ts");
+    ex_goto(cx, h, &ws, &p, 5..5);
+    let k = ex_key(cx, &ws, "ToggleBookmark"); assert_eq!(k, "f3"); let alias = cx.read(|cx| ws.read(cx).keymap.iter().find(|a| a.id == "ToggleBookmark").unwrap().keys[1].clone()); assert_eq!(alias, "ctrl+alt+m");
+    press(cx, h, "ctrl-alt-m");
+    let saved = |cx: &mut TestAppContext| cx.read(|cx| ws.read(cx).project().unwrap().bookmarks.iter().map(|b| (b.path.clone(), b.line)).collect::<Vec<_>>());
+    assert_eq!(saved(cx), vec![(p.clone(), 2)]);
+    assert_eq!(cx.read(|cx| ws.read(cx).bm_marked_lines(&p, cx)), vec![2], "a mark in the gutter");
+    // a line typed above it: the bookmark moves down with its line
+    cx.update_window(h, |_, window, cx| { let s = ws.read(cx).editors.docs[&p].state.clone(); s.update(cx, |x, cx| { x.set_selected_range(0..0, cx); x.replace("zero\n", window, cx); }); }).unwrap();
+    frame(cx, h); frame(cx, h);
+    assert_eq!(saved(cx), vec![(p.clone(), 3)], "follows the edit");
+    // Show Bookmarks, Enter goes there
+    let k2 = ex_key(cx, &ws, "ShowBookmarks"); assert_eq!(k2, "cmd-f3");
+    press(cx, h, "ctrl-alt-shift-m"); frame(cx, h);
+    assert!(drawn("pick:bookmarks") && drawn("pick-0"));
+    assert_eq!(cx.read(|cx| ws.read(cx).editx.pick.as_ref().map(|p| p.rows[0].text.clone())), Some("two".into()), "with its line's text");
+    press(cx, h, "enter");
+    assert_eq!(cx.read(|cx| ws.read(cx).editors.docs[&p].state.read(cx).cursor_position().line), 2);
+    // ✕ in the list removes it
+    press(cx, h, "ctrl-alt-shift-m"); frame(cx, h); click(cx, h, "pick-x-0");
+    assert!(saved(cx).is_empty()); assert!(cx.read(|cx| ws.read(cx).bm_marked_lines(&p, cx)).is_empty());
+    let _ = std::fs::remove_dir_all(&r);
+}
+
+/// Peek Definition (JetBrains ⌥Space, VS Code ⌥F12): the definition's lines in a popup (Tern's symbol reader without a
+/// language server), Enter opens it.
+#[gpui_kit::test]
+fn peek_definition_shows_the_lines_and_enter_opens(cx: &mut TestAppContext) {
+    let (h, ws, r) = ex_open(cx, "peek", &[("use.ts", "computeTotal(1);\n"), ("lib.ts", "// totals\nexport function computeTotal(a: number) {\n  return a;\n}\n")], "jetbrains");
+    ex_goto(cx, h, &ws, &format!("{r}/use.ts"), 3..3);
+    press(cx, h, "alt-space"); frame(cx, h); frame(cx, h);
+    assert!(drawn("peek"), "the popup shows");
+    let pk = cx.read(|cx| ws.read(cx).editx.peek.as_ref().map(|p| (p.path.clone(), p.line, p.lines.join("\n")))).unwrap();
+    assert_eq!(pk.0, format!("{r}/lib.ts")); assert_eq!(pk.1, 1); assert!(pk.2.contains("return a;"), "{}", pk.2);
+    press(cx, h, "enter");
+    assert_eq!(ex_active(cx, &ws), Some(format!("{r}/lib.ts"))); assert!(cx.read(|cx| ws.read(cx).editx.peek.is_none()));
+    let _ = std::fs::remove_dir_all(&r);
+}
+
+/// Every 0.9.1 editor action is in a menu (by touch, with the preset's key), not only behind a key.
+#[gpui_kit::test]
+fn the_new_editor_actions_are_in_the_menus(_cx: &mut TestAppContext) {
+    fn walk(items: &[gpui_kit::MenuItem], out: &mut Vec<String>) { for i in items { match i { gpui_kit::MenuItem::Action { name, .. } => out.push(name.to_string()), gpui_kit::MenuItem::Submenu(s) => walk(&s.items, out), _ => {} } } }
+    let mut names = vec![]; for m in crate::app::menus() { walk(&m.items, &mut names); }
+    for x in ["Reopen Closed Tab", "Switcher (recently used tabs)…", "Recent Locations…", "Split Right", "Split Down", "Move Tab to Other Group", "Close Group", "Comment with Block Comment", "Select All Occurrences",
+        "Add Cursors to Line Ends", "Organize Imports", "Peek Definition", "Toggle Case", "Transform to Uppercase", "Transform to Lowercase", "Transform to Title Case", "Sort Lines", "Transpose", "Hide All Panels (zen)", "Go to Test", "Toggle Bookmark", "Show Bookmarks…", "Toggle Project Panel"] {
+        assert!(names.contains(&x.to_string()), "{x} is in a menu");
+    }
+}
+
+/// ⌥-click adds a cursor in every preset; in the JetBrains preset ⌥⇧-click does too (IntelliJ's way).
+#[gpui_kit::test]
+fn alt_shift_click_adds_a_cursor_in_the_jetbrains_preset(cx: &mut TestAppContext) {
+    let text: String = (1..=12).map(|i| format!("line number {i}\n")).collect();
+    let (h, ws, r) = ex_open(cx, "altclick", &[("a.ts", &text)], "jetbrains");
+    let p = format!("{r}/a.ts");
+    cx.update_window(h, |_, _, cx| { let s = ws.read(cx).editors.docs[&p].state.clone(); s.update(cx, |x, cx| x.set_selected_range(0..0, cx)); }).unwrap();
+    cmd_click_at_editor(cx, h, gpui_kit::Modifiers { alt: true, shift: true, ..Default::default() });
+    assert_eq!(cursors(cx, &ws, &p), 2, "⌥⇧-click: a second cursor");
+    cmd_click_at_editor(cx, h, gpui_kit::Modifiers { alt: true, ..Default::default() });
+    assert!(cursors(cx, &ws, &p) >= 2, "⌥-click still adds one");
+    let _ = std::fs::remove_dir_all(&r);
+}
+
+/// (0.9.1) The tree's "Reload from Disk": on a folder, files made there outside Tern show (also in its open subfolder)
+/// and an open file takes its new text; on empty space the whole project (a new top-level file shows).
+#[gpui_kit::test]
+fn reload_from_disk_on_a_folder_and_on_the_project(cx: &mut TestAppContext) {
+    let (st, root) = files_state("reload");
+    let (h, ws) = open(cx, st);
+    frame(cx, h);
+    let src = format!("{root}/src");
+    std::fs::create_dir_all(format!("{src}/inner")).unwrap();
+    cx.update(|cx| ws.update(cx, |w, _| { w.toggle_dir(&src); }));
+    cx.update(|cx| ws.update(cx, |w, cx| { w.tree.load(&src); if let Some(p) = w.project_mut() { p.expanded.insert(format!("{src}/inner"), true); } w.tree.load(&format!("{src}/inner")); cx.notify(); }));
+    let app = format!("{src}/app.ts");
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.open_file(&app, window, cx))).unwrap();
+    frame(cx, h);
+    // made outside Tern, with no watcher event (the tree's lists are what they were)
+    std::fs::write(format!("{src}/made-outside.ts"), "x").unwrap(); std::fs::write(format!("{src}/inner/deep.ts"), "y").unwrap();
+    std::fs::write(&app, "export const app = 2\n").unwrap();
+    let names = |cx: &mut TestAppContext| cx.read(|cx| ws.read(cx).tree.dirs.values().flatten().map(|e| e.name.clone()).collect::<Vec<_>>());
+    cx.update(|cx| ws.update(cx, |w, cx| { w.tree.dirs.get_mut(&src).map(|v| v.retain(|e| e.name != "made-outside.ts")); w.tree.dirs.get_mut(&format!("{src}/inner")).map(|v| v.retain(|e| e.name != "deep.ts")); cx.notify(); }));
+    assert!(!names(cx).contains(&"made-outside.ts".to_string()));
+    // the folder's right-click menu: Reload from Disk
+    cx.update(|cx| ws.update(cx, |w, cx| { w.files.sel = vec![src.clone()]; w.files.menu = Some((vec![src.clone()], point(px(40.), px(120.)))); cx.notify(); }));
+    click(cx, h, "fm-reload");
+    let n = names(cx);
+    assert!(n.contains(&"made-outside.ts".to_string()) && n.contains(&"deep.ts".to_string()), "the folder and its open subfolder read again: {n:?}");
+    assert_eq!(ed(cx, &ws, &app), "export const app = 2\n", "the open file took the disk's text");
+    assert_eq!(cx.read(|cx| ws.read(cx).toast.as_ref().map(|t| t.to_string())), Some("Reloaded src".into()));
+    // empty space: the whole project
+    std::fs::write(format!("{root}/top-new.md"), "t").unwrap();
+    cx.update(|cx| ws.update(cx, |w, cx| { w.tree.dirs.get_mut(&root).map(|v| v.retain(|e| e.name != "top-new.md")); w.files.menu = Some((vec![], point(px(40.), px(300.)))); cx.notify(); }));
+    click(cx, h, "fm-reload");
+    assert!(names(cx).contains(&"top-new.md".to_string()), "a new top-level file shows");
+    assert_eq!(cx.read(|cx| ws.read(cx).toast.as_ref().map(|t| t.to_string())), Some("Reloaded from disk".into()));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+// ------------------------------------------------------------------ 0.9.1: git in the editor, Local History, snippets
+
+/// A project in a git repository with one committed file, open in the editor at its first line.
+fn gx_open(cx: &mut TestAppContext, name: &str, file: &str, body: &str, git: bool) -> (AnyWindowHandle, Entity<Workspace>, String, std::path::PathBuf) {
+    let root = std::env::temp_dir().join(format!("tern-uitest-gx-{name}-{}", std::process::id())); let _ = std::fs::remove_dir_all(&root); std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join(file), body).unwrap();
+    if git {
+        // (the author set per command: another test may have set GIT_AUTHOR_NAME for the whole process, and the
+        // global git config must not count)
+        let g = |a: &[&str]| { std::process::Command::new("git").arg("-C").arg(&root).args(["-c", "user.email=t@t", "-c", "user.name=Tess"]).args(a)
+            .env("GIT_AUTHOR_NAME", "Tess").env("GIT_AUTHOR_EMAIL", "t@t").env("GIT_COMMITTER_NAME", "Tess").env("GIT_COMMITTER_EMAIL", "t@t").env("GIT_CONFIG_GLOBAL", "/dev/null").output().unwrap(); };
+        g(&["init", "-q"]); g(&["add", "."]); g(&["commit", "-qm", "the first version"]);
+    }
+    let path = root.join(file).to_string_lossy().to_string();
+    let mut st = state(json!([]), json!({})); st["projects"][0]["root"] = json!(root.to_string_lossy()); st["projects"][0]["tabs"] = json!([{"path": path}]); st["projects"][0]["active"] = json!(path);
+    st["settings"]["autoSave"] = json!(false);
+    let (h, ws) = open(cx, st); frame(cx, h); frame(cx, h);
+    cx.update_window(h, |_, window, cx| { let s = ws.read(cx).editors.docs[&path].state.clone(); s.update(cx, |x, cx| { x.focus(window, cx); x.set_selected_range(0..0, cx); }); }).unwrap();
+    frame(cx, h);
+    (h, ws, path, root)
+}
+fn gx_settle(cx: &mut TestAppContext, h: AnyWindowHandle) { for _ in 0..3 { cx.executor().advance_clock(std::time::Duration::from_millis(400)); cx.run_until_parked(); frame(cx, h); } }
+fn gx_state(cx: &mut TestAppContext, ws: &Entity<Workspace>, path: &str) -> Entity<gpui_component::input::EditorState> { cx.read(|cx| ws.read(cx).editors.docs[path].state.clone()) }
+fn gx_cursor_to(cx: &mut TestAppContext, h: AnyWindowHandle, ws: &Entity<Workspace>, path: &str, line: u32, col: u32) {
+    let st = gx_state(cx, ws, path);
+    cx.update_window(h, |_, window, cx| st.update(cx, |s, cx| { s.focus(window, cx); s.set_cursor_position(gpui_component::input::Position { line, character: col }, window, cx); })).unwrap();
+    frame(cx, h);
+}
+
+/// The change bars (VS Code / JetBrains): typing changes a line, its bar shows after the pause; a tap on the bar opens
+/// the popup and "Revert" puts HEAD's line back (⌘Z-able edit); "Stage this change" stages it alone; Next Change goes
+/// to it from elsewhere.
+#[gpui_kit::test]
+fn change_bars_follow_typing_and_the_popup_reverts_or_stages(cx: &mut TestAppContext) {
+    let body: String = (1..=12).map(|i| format!("const v{i} = {i};\n")).collect();
+    let (h, ws, path, root) = gx_open(cx, "bars", "f.ts", &body, true);
+    gx_settle(cx, h);
+    assert!(cx.read(|cx| ws.read(cx).gx_hunks(&path)).is_empty(), "nothing changed yet");
+    gx_cursor_to(cx, h, &ws, &path, 2, 0);
+    input(cx, h, "// edited\n");
+    gx_settle(cx, h);
+    let hk = cx.read(|cx| ws.read(cx).gx_hunks(&path));
+    assert_eq!(hk.iter().map(|x| (x.kind, x.start, x.len)).collect::<Vec<_>>(), vec![(crate::core::gitlines::Kind::Added, 2, 1)], "one added line");
+    // a tap on the bar of line 3 (the strip between the numbers and the text)
+    let st = gx_state(cx, &ws, &path);
+    let at = cx.read(|cx| { let s = st.read(cx); let b = s.row_bounds(2).expect("line 3 drawn"); let y = b.origin.y + b.size.height / 2.;
+        (0..200).map(|dx| point(b.origin.x + px(dx as f32), y)).find(|p| matches!(s.hit_test(*p), Some(gpui_component::input::InputHit { area: gpui_component::input::InputHitArea::Gutter { column: Some(gpui_component::input::GutterColumn::Decorations), .. }, .. }))).expect("a change bar column") });
+    cx.update_window(h, |_, window, cx| window.drag(at, at, cx)).unwrap(); cx.run_until_parked(); frame(cx, h);
+    assert!(cx.read(|cx| ws.read(cx).gx.pop.is_some()), "the popup opened");
+    click(cx, h, "gx-revert");
+    assert_eq!(ed(cx, &ws, &path), body, "HEAD's lines are back");
+    gx_settle(cx, h);
+    assert!(cx.read(|cx| ws.read(cx).gx_hunks(&path)).is_empty());
+    // a changed line, staged alone
+    gx_cursor_to(cx, h, &ws, &path, 5, 0); input(cx, h, "export ");
+    gx_settle(cx, h);
+    assert_eq!(cx.read(|cx| ws.read(cx).gx_hunks(&path)).len(), 1);
+    gx_cursor_to(cx, h, &ws, &path, 0, 0);
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.run_keymap_action("VcsShowNextChangeMarker", window, cx))).unwrap(); cx.run_until_parked(); frame(cx, h);
+    assert_eq!(cx.read(|cx| gx_state_line(&ws, &path, cx)), 5, "Next Change went to it");
+    click(cx, h, "gx-stage");
+    gx_settle(cx, h);
+    let staged = std::process::Command::new("git").arg("-C").arg(&root).args(["diff", "--cached"]).output().unwrap();
+    assert!(String::from_utf8_lossy(&staged.stdout).contains("+export const v6 = 6;"), "{}", String::from_utf8_lossy(&staged.stdout));
+    let _ = std::fs::remove_dir_all(&root);
+}
+/// (0.9.1 review) Revert and Stage on bars made for an older text (typed again within the 300 ms pause, a line
+/// deleted) do nothing but say "Changes moved, try again"; after the pause they act on the text as it is.
+#[gpui_kit::test]
+fn revert_and_stage_refuse_outdated_change_bars(cx: &mut TestAppContext) {
+    let body: String = (1..=8).map(|i| format!("const v{i} = {i};\n")).collect();
+    let (h, ws, path, root) = gx_open(cx, "stale", "f.ts", &body, true);
+    gx_settle(cx, h);
+    gx_cursor_to(cx, h, &ws, &path, 7, 0);
+    input(cx, h, "// a\n// b\n");
+    gx_settle(cx, h);
+    assert_eq!(cx.read(|cx| ws.read(cx).gx_hunks(&path)).len(), 1);
+    // the last lines deleted again, and Stage / Revert tapped before the bars caught up
+    let st = gx_state(cx, &ws, &path);
+    cx.update_window(h, |_, window, cx| st.update(cx, |s, cx| { let n = s.text().len(); s.set_selected_range(n - 10..n, cx); s.replace("", window, cx); })).unwrap();
+    let before = ed(cx, &ws, &path);
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.gx_revert(&path, 0, window, cx))).unwrap();
+    assert_eq!(ed(cx, &ws, &path), before, "nothing reverted");
+    assert_eq!(cx.read(|cx| ws.read(cx).toast.as_ref().map(|t| t.to_string())), Some("Changes moved, try again".into()));
+    cx.update(|cx| ws.update(cx, |w, cx| { w.toast = None; w.gx_stage(&path, 0, cx); }));
+    assert_eq!(cx.read(|cx| ws.read(cx).toast.as_ref().map(|t| t.to_string())), Some("Changes moved, try again".into()));
+    cx.run_until_parked();
+    let staged = std::process::Command::new("git").arg("-C").arg(&root).args(["diff", "--cached"]).output().unwrap();
+    assert!(staged.stdout.is_empty(), "nothing staged");
+    // after the pause: the bars are for this text, Stage acts
+    gx_settle(cx, h);
+    cx.update(|cx| ws.update(cx, |w, cx| w.gx_stage(&path, 0, cx)));
+    gx_settle(cx, h);
+    let staged = std::process::Command::new("git").arg("-C").arg(&root).args(["diff", "--cached"]).output().unwrap();
+    assert!(String::from_utf8_lossy(&staged.stdout).contains("+// a"), "{}", String::from_utf8_lossy(&staged.stdout));
+    let _ = std::fs::remove_dir_all(&root);
+}
+fn gx_state_line(ws: &Entity<Workspace>, path: &str, cx: &gpui_kit::App) -> u32 { ws.read(cx).editors.docs[path].state.read(cx).cursor_position().line }
+
+/// Annotate with Git Blame: the column shows, the status bar has the line's author, a tap on a line shows its commit with
+/// Copy hash; the toggle turns it off again.
+#[gpui_kit::test]
+fn blame_annotates_the_file_and_shows_a_commit(cx: &mut TestAppContext) {
+    let (h, ws, path, root) = gx_open(cx, "blame", "a.py", "def a():\n    return 1\n", true);
+    gx_settle(cx, h);
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.run_keymap_action("Annotate", window, cx))).unwrap();
+    gx_settle(cx, h);
+    let b = cx.read(|cx| ws.read(cx).gx.docs.get(&path).and_then(|d| d.blame.clone())).expect("blamed");
+    assert_eq!(b.of_line(0).unwrap().author, "Tess");
+    assert!(crate::ui::kit::PROBES.with(|p| p.borrow().contains_key("gx-blame-col")), "the column is drawn");
+    assert!(crate::ui::kit::PROBES.with(|p| p.borrow().contains_key("gx-status")), "the status bar has the line's blame");
+    // a tap on the first line of the column
+    let st = gx_state(cx, &ws, &path);
+    let (col, row) = (crate::ui::kit::PROBES.with(|p| p.borrow().get("gx-blame-col").copied()).unwrap(), cx.read(|cx| st.read(cx).row_bounds(0).unwrap()));
+    let at = point(col.origin.x + px(20.), row.origin.y + row.size.height / 2.);
+    cx.update_window(h, |_, window, cx| window.drag(at, at, cx)).unwrap(); gx_settle(cx, h);
+    let info = cx.read(|cx| ws.read(cx).gx.commit.as_ref().and_then(|c| c.info.clone()));
+    assert_eq!(info.and_then(|i| i.ok()).map(|i| i.message), Some("the first version".to_string()));
+    click(cx, h, "gx-copyhash");
+    assert_eq!(cx.read_from_clipboard().and_then(|c| c.text()).map(|t| t.len()), Some(40), "the full hash was copied");
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.run_keymap_action("Annotate", window, cx))).unwrap();
+    assert!(cx.read(|cx| !ws.read(cx).gx.blame_on.contains(&path)));
+    crate::ui::kit::PROBES.with(|p| p.borrow_mut().clear()); frame(cx, h);
+    assert!(!crate::ui::kit::PROBES.with(|p| p.borrow().contains_key("gx-blame-col")), "off again");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Local History (JetBrains): every save is kept (no git needed); Show Local History lists them, a tap shows one against
+/// the editor, "Revert to this version" puts it back in the editor.
+#[gpui_kit::test]
+fn local_history_lists_saves_and_reverts_to_one(cx: &mut TestAppContext) {
+    let (h, ws, path, root) = gx_open(cx, "hist", "notes.md", "# Notes\n", false);
+    gx_cursor_to(cx, h, &ws, &path, 1, 0); input(cx, h, "first idea\n");
+    cx.update(|cx| ws.update(cx, |w, cx| w.save_active(cx))); crate::core::localhistory::flush();
+    input(cx, h, "second idea\n");
+    cx.update(|cx| ws.update(cx, |w, cx| w.save_active(cx))); crate::core::localhistory::flush();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "# Notes\nfirst idea\nsecond idea\n");
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.run_keymap_action("LocalHistory.ShowHistory", window, cx))).unwrap();
+    gx_settle(cx, h);
+    let n = cx.read(|cx| ws.read(cx).gx.history.as_ref().and_then(|x| x.list.clone()).and_then(|l| l.ok()).map(|l| l.len()).unwrap_or(0));
+    assert!(n >= 2, "both saves are kept ({n})");
+    click(cx, h, "lh-row-1");
+    gx_settle(cx, h);
+    assert!(cx.read(|cx| ws.read(cx).gx.history.as_ref().is_some_and(|x| x.diff.is_some())), "the older version against the editor");
+    let dbg = cx.read(|cx| ws.read(cx).gx.history.as_ref().map(|x| (x.list.clone().and_then(|l| l.ok()).map(|l| l.iter().map(|e| (e.source.clone(), e.label.clone(), e.size)).collect::<Vec<_>>()), x.sel.clone(), x.text.clone())));
+    click(cx, h, "lh-revert");
+    assert_eq!(ed(cx, &ws, &path), "# Notes\nfirst idea\n", "the older version is in the editor ({dbg:?}; still open: {})", cx.read(|cx| ws.read(cx).gx.history.is_some()));
+    assert!(cx.read(|cx| ws.read(cx).gx.history.is_none()));
+    // ⌘Z takes it back (an edit like typing)
+    let st = gx_state(cx, &ws, &path);
+    cx.update_window(h, |_, window, cx| st.update(cx, |s, cx| s.focus(window, cx))).unwrap();
+    press(cx, h, "cmd-z");
+    assert_eq!(ed(cx, &ws, &path), "# Notes\nfirst idea\nsecond idea\n");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Snippets: a prefix then Tab expands it, Tab goes from place to place (typed over), the last Tab ends it; Insert Live
+/// Template lists them.
+#[gpui_kit::test]
+fn a_snippet_expands_with_tab_and_its_places_are_typed_over(cx: &mut TestAppContext) {
+    let (h, ws, path, root) = gx_open(cx, "snip", "app.ts", "", false);
+    gx_settle(cx, h);
+    input(cx, h, "forof");
+    press(cx, h, "tab");
+    assert_eq!(ed(cx, &ws, &path), "for (const item of items) {\n    \n}");
+    let sel = cx.read(|cx| { let s = ws.read(cx).editors.docs[&path].state.read(cx); s.selected_value().to_string() });
+    assert_eq!(sel, "item", "the first place is selected");
+    input(cx, h, "user"); press(cx, h, "tab");
+    input(cx, h, "users"); press(cx, h, "tab");
+    assert_eq!(ed(cx, &ws, &path), "for (const user of users) {\n    \n}");
+    assert!(cx.read(|cx| ws.read(cx).gx.snip.session.is_none()), "the last place ended it");
+    input(cx, h, "done();");
+    assert_eq!(ed(cx, &ws, &path), "for (const user of users) {\n    done();\n}", "the end ($0) was inside the loop");
+    // Insert Live Template: the list, filtered, Enter inserts
+    press(cx, h, "enter");
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.run_keymap_action("InsertLiveTemplate", window, cx))).unwrap(); frame(cx, h);
+    assert!(crate::ui::kit::PROBES.with(|p| p.borrow().contains_key("sn-pick")), "the list is shown");
+    input(cx, h, "log"); press(cx, h, "enter");
+    assert!(ed(cx, &ws, &path).contains("done();\n") && ed(cx, &ws, &path).contains("console.log();"), "{}", ed(cx, &ws, &path));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// (0.9.1 review) Enter in the editor's completion list chooses the item and types nothing else (the list let the key
+/// go on, and a new line was typed as well).
+#[gpui_kit::test]
+fn enter_in_the_completion_list_only_chooses(cx: &mut TestAppContext) {
+    let (h, ws, path, root) = gx_open(cx, "complete-enter", "app.ts", "", false);
+    gx_settle(cx, h);
+    input(cx, h, "foro");
+    for _ in 0..10 { cx.executor().advance_clock(std::time::Duration::from_millis(100)); cx.run_until_parked(); frame(cx, h); }
+    assert!(cx.read(|cx| ws.read(cx).editors.docs[&path].state.read(cx).completion_menu_state().open), "the list is open");
+    press(cx, h, "enter");
+    gx_settle(cx, h);
+    assert_eq!(ed(cx, &ws, &path), "for (const item of items) {\n    \n}", "the snippet, no extra line");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Surround With (JetBrains ⌘⌥T): the selected lines are wrapped in an if, their indentation kept.
+#[gpui_kit::test]
+fn surround_with_wraps_the_selected_lines(cx: &mut TestAppContext) {
+    let (h, ws, path, root) = gx_open(cx, "surround", "s.ts", "function f() {\n    a();\n    b();\n}\n", false);
+    let st = gx_state(cx, &ws, &path);
+    cx.update_window(h, |_, window, cx| st.update(cx, |s, cx| { s.focus(window, cx); s.set_selected_range(15.."function f() {\n    a();\n    b();\n".len(), cx); })).unwrap();
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.run_keymap_action("SurroundWith", window, cx))).unwrap(); frame(cx, h);
+    input(cx, h, "if"); frame(cx, h);
+    let list = cx.read(|cx| ws.read(cx).gx.snip.pick.as_ref().map(|p| p.items.len()).unwrap_or(0));
+    assert!(list > 0);
+    press(cx, h, "enter");
+    assert_eq!(ed(cx, &ws, &path), "function f() {\n    if (condition) {\n        a();\n        b();\n    }\n}\n");
+    let sel = cx.read(|cx| ws.read(cx).editors.docs[&path].state.read(cx).selected_value().to_string());
+    assert_eq!(sel, "condition", "the condition is ready to type");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// (0.9.1 review) The ✕ of a tab in the other group of a split goes through the same guard as ⌘W: a file of another
+/// machine with an open question about its version stays open (closing it would lose the user's text).
+#[gpui_kit::test]
+fn closing_a_tab_in_the_other_group_keeps_the_same_guard(cx: &mut TestAppContext) {
+    let (h, ws, r) = ex_open(cx, "grpclose", &[("a.ts", "a\n"), ("b.ts", "b\n")], "vscode");
+    let b = format!("{r}/b.ts");
+    ex_goto(cx, h, &ws, &b, 0..0);
+    press(cx, h, "cmd-\\");
+    let far = "tern://grpclose-test/r/x.ts".to_string();
+    cx.update(|cx| ws.update(cx, |w, _| { w.editors.changed.insert(far.clone()); let sp = w.project_mut().unwrap().editor_split.as_mut().unwrap(); assert_eq!(sp.focus, 1); sp.groups[0].tabs.push(far.clone()); }));
+    let group0 = |cx: &mut TestAppContext| cx.read(|cx| ws.read(cx).project().unwrap().editor_split.as_ref().map(|s| s.groups[0].tabs.clone()).unwrap_or_default());
+    cx.update(|cx| ws.update(cx, |w, cx| w.group_close_tab(0, &far, cx)));
+    assert!(group0(cx).contains(&far), "the tab stays while the question is open");
+    assert_eq!(cx.read(|cx| ws.read(cx).toast.as_ref().map(|t| t.to_string())), Some("Choose which version to keep first: Load Their Version, Keep Mine or Discard Mine".into()));
+    // answered: it closes like any tab
+    cx.update(|cx| ws.update(cx, |w, cx| { w.editors.changed.remove(&far); w.group_close_tab(0, &far, cx); }));
+    assert!(!group0(cx).contains(&far));
+    let _ = std::fs::remove_dir_all(&r);
+}
+
+/// (0.9.1 review) Replace in Files leaves `.env` and other secret-looking files unticked (searched all the same, said on
+/// their row); a tick from the user is kept and replaces there too.
+#[gpui_kit::test]
+fn replace_in_files_leaves_secret_files_unticked(cx: &mut TestAppContext) {
+    // searches of tests running at once share one owner (window ids repeat across test apps): take turns
+    let _q = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (root, st) = sx_project("secrets", &[("app.txt", "DB_HOST=old\n"), (".env", "DB_HOST=old\n"), ("certs/site.key", "DB_HOST=old\n")], &[]);
+    let (h, ws) = open(cx, st); frame(cx, h); frame(cx, h);
+    let (app, env, key) = (format!("{root}/app.txt"), format!("{root}/.env"), format!("{root}/certs/site.key"));
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.run_keymap_action("ReplaceInPath", window, cx))).unwrap();
+    frame(cx, h);
+    input(cx, h, "DB_HOST=old");
+    frame(cx, h);
+    cx.update_window(h, |_, window, cx| { let wi = ws.read(cx).overlay.as_ref().and_then(|o| o.sr.with.clone()).expect("the Replace with box"); wi.update(cx, |s, cx| s.focus(window, cx)); }).unwrap();
+    input(cx, h, "DB_HOST=new");
+    sx_wait(cx, h, &ws, "the preview", |w, _| w.overlay.as_ref().is_some_and(|o| o.sr.done && o.sr.hits.len() == 3 && o.sr.hits.iter().all(|h| h.new.is_some())));
+    let off = cx.read(|cx| { let mut v: Vec<String> = ws.read(cx).overlay.as_ref().unwrap().sr.off_files.iter().cloned().collect(); v.sort(); v });
+    assert_eq!(off, { let mut v = vec![env.clone(), key.clone()]; v.sort(); v }, "found, but unticked");
+    // the user ticks .env: it is replaced; the key file stays as it is
+    let i = cx.read(|cx| ws.read(cx).overlay.as_ref().unwrap().sr.rows.iter().position(|r| r.kind == "group" && r.path.as_deref() == Some(env.as_str()))).unwrap();
+    click(cx, h, &format!("sr-file-{i}"));
+    click(cx, h, "find-replace-all");
+    sx_wait(cx, h, &ws, "the replace", |_, _| std::fs::read_to_string(&app).is_ok_and(|t| t == "DB_HOST=new\n"));
+    let (e, k) = (std::fs::read_to_string(&env).unwrap(), std::fs::read_to_string(&key).unwrap());
+    let _ = std::fs::remove_dir_all(&root);
+    assert_eq!(e, "DB_HOST=new\n", "ticked by the user");
+    assert_eq!(k, "DB_HOST=old\n", "left unticked: never changed");
 }

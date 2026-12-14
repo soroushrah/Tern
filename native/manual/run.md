@@ -1,12 +1,14 @@
 # Run tasks and builds
 
-Run (the green ▶ in the title bar, or "Run Tasks (scripts, Capacitor, builds)…", default ⌃R) lists what Tern found to run in the project: package.json scripts, Capacitor sync and Android / iOS builds with Gradle and Xcode (without opening Android Studio or Xcode), Maven / Gradle and Spring Boot tasks, Composer, Laravel, Makefile and Cargo commands. Each task runs in its own terminal tab with the right JDK, Android SDK and Xcode set up; heavy builds queue so a small Mac is not overloaded. Claude lists the same tasks with tern_tasks and runs one (or any command) with tern_run.
+Run (the green ▶ in the title bar, or "Run Tasks (scripts, Capacitor, builds)…", default ⌃R) lists what Tern found to run in the project: package.json scripts, Capacitor sync and Android / iOS builds with Gradle and Xcode (without opening Android Studio or Xcode), Maven / Gradle and Spring Boot tasks, Composer, Laravel, Makefile, Go (every main package, tests, build, vet, golangci-lint), Cargo (every program, test, check, Clippy, bench, workspace members) and Python (pytest / unittest, Django, Flask, FastAPI, pyproject scripts, "Create virtualenv (.venv)") commands. Each task runs in its own terminal tab with the right JDK, Android SDK and Xcode set up; heavy builds queue so a small Mac is not overloaded. Claude lists the same tasks with tern_tasks and runs one (or any command) with tern_run.
+
+To debug a program instead (breakpoints, stepping, variables): the Run menu → Start Debugging, F5 (VS Code keys) / ⌃D (JetBrains keys) / ⌃⌥D, and the Debug panel; see the topic "debug" (tern_help).
 
 ## The Run list
 
 - Open: the ▶ button, "Run Tasks" (⌃R; the user can change the key in Settings → Shortcuts), tern_open `{"view": "run"}` or tern_action Tern.Run.
-- Box: "Run a script, sync Capacitor, build an APK…". Typing filters by title and command (fuzzy, top 60). With an empty box the tasks are grouped under headers in this order: Spring Boot (or Java), Capacitor, Android, iOS, Scripts.
-- While Tern reads the project: "Looking at the project…". Nothing found: "No package.json scripts or Capacitor project found here"; nothing matches: "No matching tasks".
+- Box: "Run a script, sync Capacitor, build an APK…". Typing filters by title and command (fuzzy, top 60). With an empty box the tasks are grouped under headers in this order: Spring Boot (or Java), Capacitor, Android, iOS, Scripts, then (0.9.1) Go, Cargo, Python, Django, Flask, FastAPI (in the order the project has them).
+- While Tern reads the project: "Looking at the project…". Nothing found: "No run tasks found here (package.json scripts, Capacitor, Go, Cargo, Python, Make…)"; nothing matches: "No matching tasks".
 - Each row: icon, title, the command (cut at 110 characters; the combined build shows "web build + sync, then Gradle and Xcode one after the other"), and on the right "needs <tool>" in amber when a required tool is missing, or "heavy".
 - ↑↓ and Enter (or click) run the task; footer "↑↓ navigate · ⏎ run"; Esc closes.
 - A row whose tool is missing does not run: toast "Needs X — see the hint below", and the footer explains "X not found. <how to fix>".
@@ -18,7 +20,8 @@ Run (the green ▶ in the title bar, or "Run Tasks (scripts, Capacitor, builds)�
 - package.json: scripts in file order. Package manager from the `packageManager` field, overridden by a lockfile: pnpm-lock.yaml → pnpm, yarn.lock → yarn, bun.lockb / bun.lock → bun; else npm.
 - Capacitor: a capacitor.config.ts / .json / .js / .mjs (appId, appName, webDir, default `dist`). Android if an `android/` folder exists. iOS as a CocoaPods workspace (`ios/App/App.xcworkspace`) or a plain project (`ios/App/App.xcodeproj`).
 - Java: pom.xml (Maven) or build.gradle(.kts) (Gradle), a wrapper (`./mvnw`, `./gradlew`), Spring Boot, Kotlin, the Java version, and Spring profiles from `src/main/resources/application-<profile>.properties|yml|yaml`.
-- Also (listed at the end under Scripts, titled "name (Composer)", "name (Laravel)", "name (Make)", "name (Cargo)", "name (Gradle)"): composer.json scripts, `php artisan serve` / `php artisan test` when `artisan` exists, Makefile targets (`make <target>`), Cargo build / run / test, and Gradle wrapper build / test / assembleDebug when not already listed.
+- Also (listed at the end under Scripts, titled "name (Composer)", "name (Laravel)", "name (Make)", "name (Gradle)"): composer.json scripts, `php artisan serve` / `php artisan test` when `artisan` exists, Makefile targets (`make <target>`), and Gradle wrapper build / test / assembleDebug when not already listed.
+- (0.9.1) Go, Rust and Python, each under its own header (see "Go, Rust and Python" below).
 
 ## The tasks (titles and ids)
 
@@ -46,6 +49,52 @@ Found per Mac, without opening the IDEs:
 - Also checked: adb (in the SDK or PATH; never shown as a chip), Maven (`mvn`, needed only without `./mvnw`), CocoaPods (`pod`).
 - A project's own runtimes override the paths for all projects (e.g. one project needs JDK 17 while others use 21); its chosen Xcode is used through DEVELOPER_DIR.
 
+## Go, Rust and Python (0.9.1)
+
+Found where the project is, as GoLand, RustRover and PyCharm (or VS Code's Go, rust-analyzer and Python extensions) find
+them; every command runs in a terminal tab with the project's runtimes (Settings → Runtimes: its Go, its Rust
+toolchain, its Python virtualenv).
+- Go (a go.mod at the root, or each module of a go.work): "Run the main package" `go run .`, "Run cmd/api" `go run
+  ./cmd/api` for each main package (a folder whose files are `package main` with `func main()`, up to 4 levels down,
+  not vendor/ or testdata/, at most 20), "Test all packages" `go test ./...`, "Build all packages" `go build ./...`,
+  "Vet" `go vet ./...`, and "Lint (golangci-lint)" `golangci-lint run` when the project has a .golangci.yml / .yaml /
+  .toml / .json or golangci-lint is on PATH. A go.work module's tasks run in its folder (`cd svc && …`) and say it:
+  "Test all packages (svc)".
+- Cargo (a Cargo.toml at the root): "Run <bin>" for every program of the crate and of the workspace's members
+  (`[workspace] members`, `dir/*` too): `[[bin]]` entries, src/main.rs (the package's name), src/bin/*.rs and
+  src/bin/*/main.rs: `cargo run` for a single program, `cargo run --bin <name>`, `cargo run -p <member> --bin <name>` in a
+  workspace; then "Test" `cargo test`, "Check" `cargo check`, "Clippy (lints)" `cargo clippy --all-targets`, "Build"
+  `cargo build`, "Benchmarks" `cargo bench` (when there is a benches/ folder or `[[bench]]`), and in a workspace "Test
+  <member>" `cargo test -p <member>` for each member. Read from the manifests (cargo is not run to list them).
+- Python (pyproject.toml, requirements.txt, setup.py, setup.cfg, manage.py or Pipfile at the root):
+  - "Create virtualenv (.venv)" when the project has none (none chosen, no .venv / venv / env, no Poetry environment,
+    no poetry.lock): `uv sync` for a uv project (uv.lock); else `uv venv` when uv is installed, else `python3 -m venv
+    .venv`, each followed by installing requirements.txt when there is one (`uv pip install -r requirements.txt` /
+    `.venv/bin/python -m pip install -r requirements.txt`). The Runtimes section and the "Install dependencies" bar
+    (pip: `python3 -m venv .venv && .venv/bin/pip install …`) offer it too.
+  - "Tests (pytest)" `python -m pytest` when the project uses pytest (pytest.ini, conftest.py, `[tool.pytest…]`, pytest
+    in pyproject / requirements / setup.cfg / tox.ini, or pytest in its virtualenv), else "Tests (unittest)" `python -m
+    unittest discover -v` (not for a Django project).
+  - Django (manage.py): "Run server (runserver)", "Tests (manage.py test)", "Migrate", "Make migrations", "Shell"
+    (`python manage.py runserver` …).
+  - Flask: "Run web.site:server (flask run)" `python -m flask --app web.site:server run --debug` for `app = Flask(…)`
+    (or `--app <module>` for a `create_app` factory). FastAPI: "Run api.main:app (uvicorn, reload)" `python -m uvicorn
+    api.main:app --reload` for `app = FastAPI(…)` (a src layout adds `--app-dir src`). Found in the project's Python
+    files up to 3 folders down (not tests/, migrations/, virtualenvs; at most 400 files, 6 apps).
+  - "Script <name>" for each script of `[project.scripts]`, `[tool.poetry.scripts]` and `[tool.pdm.scripts]`: `uv run
+    <name>` (uv.lock), `poetry run <name>` (Poetry), `pdm run <name>` (PDM), else `<name>` (the virtualenv's).
+  - The Python of these commands: `python` with a virtualenv (the chosen one, or the project's own found by itself),
+    `uv run python` / `poetry run python` / `pdm run python` for a project of theirs without one, else `python3`.
+- A project's own virtualenv (.venv, venv, env, Poetry's) is its terminals' and Run tasks' Python even when nothing is
+  chosen in Settings → Runtimes (VIRTUAL_ENV and its bin/ first on PATH), as VS Code activates it; a choice there wins.
+  (0.9.1) Not when it cannot run (its `bin/python` links to a Python that is gone: Settings → Runtimes says so under
+  Python and offers "Make the virtual environment again", `python3 -m venv --clear .venv`), and never over your own
+  environment: conda's (CONDA_PREFIX), a virtualenv already activated where Tern started (VIRTUAL_ENV), or pyenv's
+  `.python-version` in the project (with pyenv installed). Choosing the virtualenv in Settings → Runtimes uses it anyway.
+- Tests and programs also run from the editor's gutter: the ▶ beside `func TestXxx`, `#[test]`, `def test_…` and
+  `func main` / `fn main` / `if __name__ == "__main__":` (topic editor, "Run from the gutter"). After a run each test's ▶
+  turns green (passed), red (failed) or grey ("No test ran": none matched, or it was ignored or skipped).
+
 ## How a task runs
 
 - Each task gets a new terminal tab named after it, in the project folder, run by the login shell (`$SHELL -l -i -c <command>`). Heavy tasks, tasks that need a tool, and commands Claude runs with tern_run get `JAVA_HOME`, `ANDROID_HOME`, `ANDROID_SDK_ROOT`, `DEVELOPER_DIR` and a PATH starting with the JDK's bin and the SDK's platform-tools.
@@ -61,9 +110,12 @@ Tern reads the project's package managers from its manifests and lockfiles, wher
 - Scripts row: a project's own package.json or composer.json, when open, shows "Scripts" with a ▶ chip per script (its command in the tooltip) above the editor; a tap runs it as the Run list does (same tab, toolchain and queue). The same scripts are in Run Tasks.
 - Project menu (and Find Action): "Install Dependencies" (the managers whose packages need it; none: the first one), "Add Package…", "Remove Package…", "Check for Outdated Packages" (opt-in, never automatic: a tab per manager with composer outdated --direct, npm / pnpm / yarn / bun outdated, uv pip list --outdated, poetry show --outdated, pipenv update --outdated, cargo update --dry-run, go list -u -m all, mvn versions:display-dependency-updates, bundle outdated). The menu also has "Run Tasks…" and "Runtimes…". These actions have no default key (give one in Settings → Shortcuts).
 - "Add Package" / "Remove Package" dialog: a box "Package name (several: with spaces; a version as the manager writes it)", "With" chips when several managers can add (Composer, npm, Cargo…), "Dev dependency" (when the manager has one), the command it will run ("Runs: composer require --dev laravel/pint"), Cancel and Add / Remove (Enter too). Commands: composer require [--dev] / composer remove; npm install [-D] / npm uninstall; pnpm add [-D] / pnpm remove; yarn add [-D] / yarn remove; bun add [-d] / bun remove; uv add [--dev] / uv remove; poetry add [--group dev] / poetry remove; pipenv install [--dev] / pipenv uninstall; pip install / pip uninstall -y into the project's virtualenv; cargo add [--dev] / cargo remove; go get / go get <name>@none; bundle add [--group development] / bundle remove. Maven and Gradle have no such command: "No package manager here can add packages (Maven: edit its build file)". Each name is quoted for the shell. The command runs in a terminal tab named "Add <names>" / "Remove <names>".
+- (0.9.1) Add Package's name box also searches the manager's registry, 0.3 s after typing stops, for the name being typed (the last one, without its version): npm's search (npm, pnpm, Yarn, Bun), Packagist (Composer), crates.io (Cargo); PyPI (pip, uv, Poetry, Pipenv) and the Go module proxy have no search, so the whole name typed is looked up as it is ("Type a package's whole name: it is looked up on PyPI (it has no search)"; a Go module is its path, `github.com/gin-gonic/gin`). Under the box: "Type to search npm", "Looking up <name> on npm…", then up to 10 rows with name, latest version and description; a tap (or ↑↓ and Enter) puts that name in the box in place of the one being typed. Nothing found: "Nothing found on npm: Add uses the name as typed" / "No package named <name> on PyPI: …". No network: "Could not reach npm (no network?): type the name as it is" (in red); Add still runs with what is typed, as before. Maven, Gradle and Bundler: no search, only typing. The lookup runs where the project is (another machine looks it up itself; an older Tern there: looked up from this device), one HTTPS request of at most 8 s, a newer key press taking its place.
 - On another machine all of it is read and run there (its manifests, its lockfiles, its terminal).
 
 ## Runtimes (0.8.5)
+
+- (0.9.1) The status bar shows the project's runtimes in a few words, for example "JDK 21 · Node 20" (a major version for JDK, Node, Android and Xcode, major.minor for the others; at most three, "+N" for more; only runtimes the project uses; nothing when it uses none). A runtime the project needs that is missing shows as "Node missing" in amber. A tap opens Settings → Runtimes. It is read once in the background where the project is when the project is opened (and again after a choice in Settings → Runtimes or "Look again"), never while drawing.
 
 One list per project, Settings → Runtimes (topic settings has every label): JDK, Node, PHP, Python (its virtualenv), Go, Rust, Ruby, .NET, Android SDK, Xcode, each found where the project is with its version, and a choice per project. What is looked at (cheap: a JDK's `release` file, a version manager's folder name, pyvenv.cfg, Go's VERSION, Xcode's version.plist, the SDK's platforms; a program's `--version` only when nothing else says it, remembered until the program changes; never on the window's thread):
 - JDK: JAVA_HOME, `/usr/libexec/java_home -V` (every JDK macOS knows), Homebrew openjdk / openjdk@N, SDKMAN, asdf, mise, /Library/Java/JavaVirtualMachines, /usr/lib/jvm, Android Studio's bundled JDK.
@@ -91,6 +143,6 @@ One list per project, Settings → Runtimes (topic settings has every label): JD
 
 ## Projects on another Mac
 
-Tasks, package managers, runtimes and the toolchain are detected on the other Mac and builds, installs and package commands run there with that Mac's JDK, SDK and Xcode; a project's runtimes are paths on that Mac, kept there. The RAM chip and the heavy-build memory check only count tasks of this Mac.
+Tasks, package managers, runtimes and the toolchain are detected on the other Mac (Go's, Cargo's and Python's too, and what a ▶ of the editor runs) and builds, installs and package commands run there with that Mac's JDK, SDK and Xcode; a project's runtimes are paths on that Mac, kept there. The RAM chip and the heavy-build memory check only count tasks of this Mac.
 
 With no Tern window showing Claude's session (laptop closed, Tern quit), Claude's tern_tasks and tern_run still work: the machine lists its tasks and runs them in terminal tabs of its own, which show in the Terminal panel when a device opens the project (topic remote, "Work with no window"). A server updates itself only when no such tab runs.

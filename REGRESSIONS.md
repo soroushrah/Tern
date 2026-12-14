@@ -298,3 +298,232 @@ When a new bug is reported and fixed, add it here in the same change.
     on the window's thread; the Problems count copied and sorted every diagnostic per frame. Now: looked at when the
     section opens, built once per preset, imported in the background, counts kept as diagnostics come. Tests:
     `problem_counts_are_kept_as_diagnostics_come`, `the_first_run_card_asks_where_you_come_from`.
+
+## Search (0.9.1)
+
+91. **Gitignored files in the project are found by default** (the owner's projects install component packages into the
+    project, gitignored): Go to File, Search Everywhere, Find / Replace in Files, the chat's @ list and ⌘B's fallback
+    list every file of the project; only build and cache folders (`.git`, `target`, `dist`, `build`, `out`, `.next`,
+    `__pycache__`, `storage/framework`…) and, without "Include libraries", dependency folders (`node_modules`,
+    `vendor`, `.venv`, `venv`, `Pods`) are skipped. "Include libraries" adds the dependency folders of every language
+    and no other folder; Settings → Editor → "Skip files listed in .gitignore" is the only way to leave gitignored
+    files out. Tests: `gitignored_files_are_found_and_libraries_only_when_asked`,
+    `find_in_files_reads_gitignored_files_by_default`, `go_to_file_highlights_letters_and_finds_gitignored_files`.
+92. **The chat's @ list never reads the whole project on the window's thread nor sends it to the device**: it read
+    every path (up to 200,000) on the window's thread for a project here, and downloaded them all from another
+    machine. It is ranked where the project is, in the background, and only the top rows come. Tests:
+    `the_at_list_is_ranked_and_picks_a_file`, `the_at_list_and_package_search_run_on_the_other_mac`.
+
+## Files out of Tern (0.9.1)
+
+93. **Dragging out of Tern reaches Finder** ("the pointer does not come out of Tern, it goes behind the borders"): a
+    tree row, several selected rows or a file tab dragged past the window's edge is a macOS drag (file URLs for this
+    Mac's files: Finder copies, ⌘ moves; file promises for another machine's: Finder names the place and Tern fetches
+    them there, folders whole, never over a file). Inside the window it stays Tern's own drag: rows still move into
+    folders (also after leaving the window and coming back), tabs still reorder, Finder's files dropped on the tree
+    still copy in. Tests: `rows_and_tabs_dragged_out_of_the_window_become_a_finder_drag`,
+    `this_macs_files_go_as_files_and_another_machines_as_promises`,
+    `a_promised_file_and_folder_come_from_the_other_mac_into_finders_folder`; a real drag in the app before a release.
+94. **A download says where it goes and lets you choose** ("Download to this Mac" went to ~/Downloads silently):
+    Settings → Files "Downloads go to" (Change…, default Downloads) and "Ask where to save each download"; "Download to
+    This Mac" uses that folder and never replaces a file there ("name (2).ext"); "Download to…" always asks; the
+    message "Downloaded to <folder>: <name>" has Show in Finder and Open. The same in the file's card, the tree's menu
+    and Find Action; database CSV exports use the same folder. Tests:
+    `downloads_go_where_settings_say_never_overwrite_and_say_where`, `settings_files_choose_where_downloads_go`,
+    `names_are_never_replaced_but_numbered_like_safari`.
+
+## Editor actions (0.9.1)
+
+95. **New actions take only free keys; an existing user's keys stay** (#66): the 0.9.1 actions (Reopen Closed Tab,
+    Switcher, Recent Locations, Split, block comment, all occurrences, cursors at line ends, Organize Imports, Peek
+    Definition, case / sort / transpose, Hide All Panels, Go to Test, bookmarks) get each editor's own key in its preset
+    and, in Tern classic, IntelliJ's where Tern had none; no old key changes, no key twice, none of macOS's, every
+    F-key action a second key (F3 / ⌃⌥M, ⌘F3 / ⌃⌥⇧M, ⌘⇧F12 / ⌃⌥Z, ⌥F12 / ⌃⌥P). In the VS Code, Zed and Sublime Text
+    presets ⌃Tab moved from Recent Files to the tab switcher (what ⌃Tab does in those editors). Tests:
+    `the_new_editor_actions_have_each_editors_keys`, `tern_classic_is_todays_keys`, `every_preset_is_safe_on_a_mac`.
+96. **A split never loses a tab or fights over a file**: one editor per file, so a file that is the tab of two groups is
+    live in the group with the keyboard and the other says so ("Show Here"); closing it in one group keeps its editor
+    for the other; Close Group moves its tabs next door; a group whose last tab closes goes away; the split is kept
+    with the project. Tests: `the_editor_splits_into_groups_and_back`, `split_editor_into_groups_and_back`.
+97. **Every new action works by touch** (#73): in a menu (File, Edit → Find, Go, Code → Change Case and Lines, View) and
+    in Find Action; the tab switcher and the lists open as tappable lists from the menu; Hide All Panels has a "Show
+    Panels (Esc)" button; bookmarks are removed with ✕ in Show Bookmarks. Tests: `the_new_editor_actions_are_in_the_menus`,
+    `ctrl_tab_switches_tabs_in_recently_used_order`, `zen_hides_every_panel_and_esc_brings_them_back`,
+    `bookmarks_mark_lines_follow_edits_and_are_listed`.
+98. **An edit reaches a language helper as the range that changed** (0.9.1): every keystroke sent the whole file to the
+    helper, and for a project on another machine over the connection (a letter in a 5,000-line file sent the file). A
+    helper that takes ranges gets only the edit, in order; one that takes only whole texts still gets the whole text.
+    Tests: `an_edit_is_the_range_that_changed`, `servers_get_ranges_when_they_take_them`,
+    `a_remote_server_gets_edits_as_ranges_and_answers_call_hierarchy`.
+99. **Reformat Code on a remote project runs there, never on the device** (plan phase 1 #13): the device saves, that
+    machine's formatter runs on that machine's path, the editor shows the result; no formatter is looked for, set up or
+    run on the device. Test: `reformat_on_a_remote_project_runs_on_its_machine`.
+100. **The web view keeps ⌘T ⌘L ⌘R ⌘[ ⌘] in every preset**: a Tern shortcut on one of them (VS Code's ⌘T Go to Symbol,
+    JetBrains' ⌘[ / ⌘] Back / Forward) gives the key to the page while a page shows; an editor command on one acts only
+    in a code editor. Test: `the_web_view_keeps_its_keys_in_every_preset`.
+101. **A helper's set-up can be cancelled, and a cancelled one never counts** (0.9.1): Cancel in the status bar, the
+    helpers' menu and Settings stops it for everyone waiting (the package manager or download is stopped), the language
+    shows "not set up here" again and it is not started again by itself. Tests:
+    `cancel_stops_a_setup_and_it_is_not_started_again_by_itself`, `cancel_now_stops_a_setup_others_wait_for`,
+    `a_helpers_setup_has_a_cancel_button`.
+102. **A helper on PATH that is too old (or Vue's 3.x) is not used** (0.9.1): an old Intelephense, gopls or clangd on
+    PATH (or a Vue language server 3.x, which needs a mode Tern does not run) was started and half worked; now Tern sets
+    up its own and says why. Test: `a_helper_on_path_is_checked_for_its_version`.
+103. **A runtime change reaches the running helpers** (0.9.1): choosing another JDK / Node / Python for a project left
+    its running helper on the old one with no hint; now "Restart <helper> to use <runtime>?" asks (Restart / Later),
+    for remote projects too. Tests: `a_runtime_change_offers_to_restart_the_helper`,
+    `a_remote_server_gets_edits_as_ranges_and_answers_call_hierarchy`.
+
+## Debugging (0.9.1)
+
+104. **A debug session lives where the project is, never on the device** (hard rule): the debugger, the program and
+    everything the session knows run on the project's machine (this Mac, a Tern Server, a codespace, another Mac); the
+    window only shows it and sends commands. Closing the laptop keeps the program paused at its breakpoint there; the
+    device that comes back sees where it is; a session nobody looked at for 12 hours is stopped (the manual says so).
+    Tests: `a_remote_session_runs_on_the_destination_and_survives_the_device`, `a_session_left_alone_is_stopped`.
+105. **A click in the gutter toggles a breakpoint and does nothing else**: it never moves the cursor or selects the
+    line; right-click and a long press (touch) open the breakpoint menu (condition, hit count, logpoint, disable); the
+    Breakpoints list edits them by tap too. Test: `breakpoints_in_the_gutter_and_the_toolbar_debug_a_program`.
+106. **Debug keys take only free keys; every F-key one has a key without an F-key** in every preset (Macs use F-keys for
+    brightness and sound); Tern classic gets IntelliJ's debug keys only where they were free, its old keys stay.
+    Tests: `debug_keys_follow_each_preset`, `tern_classic_is_todays_keys`, `every_preset_is_safe_on_a_mac`.
+107. **A debugger's set-up is visible, checked and asked first when big**: a download is checked against its SHA-256
+    and never counts until unpacked completely; Delve and CodeLLDB ask first (Set Up / Not Now); Tern never edits
+    php.ini (it says how to add Xdebug) and never runs xcrun when the developer tools are missing (it would open
+    macOS's install dialog). Tests: `a_debugger_download_is_checked_before_it_counts`, `missing_debuggers_say_what_to_do`.
+108. **Debugging never waits on the window's thread**: a local project's changes arrive as they happen, a remote one's
+    by a long poll on its own thread; commands, variables, hover values and Evaluate run in the background. Test:
+    `debug_keys_and_a_session_started_by_claude` (Claude's tool drives the session, the window follows).
+95. **Reload from Disk on a folder reads that folder again** (owner's request, 0.9.1): the tree's right-click / ⋯
+    "Reload from Disk" re-lists the folder and the folders open under it, open clean files take the disk's text,
+    search's file list is rebuilt; on empty space it is the whole project (= Reload All from Disk); on a file, that
+    file. Remote projects: the other machine lists and reads. Test: `reload_from_disk_on_a_folder_and_on_the_project`.
+
+## Git in the editor, Local History, snippets (0.9.1)
+
+109. **Change bars never slow typing and are made where the project is**: the editor's text is compared with HEAD 300 ms
+    after the last key, off the window's thread, on the project's machine (only the changes come back); an answer for
+    an older text is dropped, and a commit or checkout is seen at the next look. Tests:
+    `change_bars_follow_typing_and_the_popup_reverts_or_stages`, `markers_blame_and_history_are_made_on_the_projects_machine`.
+110. **Reverting a change or going back to a version is an edit in the editor** (⌘Z takes it back, unsaved edits are
+    never written behind the editor); staging one change stages only that change. Tests:
+    `change_bars_follow_typing_and_the_popup_reverts_or_stages`, `local_history_lists_saves_and_reverts_to_one`,
+    `one_change_is_staged_with_git_apply_cached`.
+111. **Tab stays Tab**: it expands a snippet only right after its prefix as a whole word ("elif" is not "if"), moves
+    between a snippet's places only inside it; once the cursor leaves the snippet (or Esc) Tab indents again. Tests:
+    `a_snippet_expands_with_tab_and_its_places_are_typed_over`, `a_prefix_before_the_cursor_is_found_as_a_word`.
+112. **Local History stays small and private to Tern**: one compressed copy per content, 30 days and 100 MB per project
+    (oldest first), never build or dependency folders, binary files or files over 2 MB, never its own folder. Tests:
+    `old_versions_and_too_much_are_pruned_oldest_first`, `versions_are_kept_once_per_text_newest_first`.
+113. **The git and snippet actions take only free keys** (#66): ⌃⌥⇧↓ / ⌃⌥⇧↑ (Next / Previous Change), ⌘J (Insert Live
+    Template) and ⌘⌥T (Surround With) in Tern classic and JetBrains; VS Code's ⌥F5 / ⇧⌥F5 with ⌃⌥⇧↓ / ↑ as the second
+    key; no old key changes. Tests: `tern_classic_is_todays_keys`, `every_preset_is_safe_on_a_mac`.
+
+## Review fixes (0.9.1)
+
+114. **A language helper's copy of a file never stays wrong** (review 0.9.1): with only the edit sent (0.9.1), one edit
+    lost on the way to another machine (the connection dropped) left the helper's text wrong for good, and rename, quick
+    fixes, Organize Imports and formatting then corrupted the file. Now a lost send is counted and every open file is
+    opened there again with its whole text at the next edit; the whole text goes again after 200 edits or 2 minutes
+    anyway; edits a helper made are applied only to the text and version they were made for (formatting and rename that
+    come after the file moved on are refused, quick fixes and renames carry the version they were made for), else "The
+    file changed while the language helper worked: nothing was changed, try again". Test:
+    `a_remote_server_gets_edits_as_ranges_and_answers_call_hierarchy`.
+115. **Stage this change never corrupts the index** (review 0.9.1): a patch without context lost "no newline at end of
+    file" (HEAD `a\nb`, editor `a\nb\nc\n` was staged as `a\nbc\n`). Now the staged text is computed (the change put
+    into the index's text where HEAD's lines are) and written with `git hash-object` / `update-index --cacheinfo`,
+    keeping the file's mode; checked with real git for no final newline in HEAD, in the editor or both, changes at the
+    start and end, deletions only, CRLF files, each change alone and all in both orders. Test:
+    `staging_keeps_final_newlines_crlf_and_every_edge`.
+116. **Revert and Stage act only on the bars of the text as it is** (review 0.9.1): tapped within the 300 ms after typing,
+    or on another machine's late answer, they used lines that had moved (and could index past the end and crash). Now
+    "Changes moved, try again" and the bars are made again; the project's machine checks the change is one of the text
+    it got. Tests: `revert_and_stage_refuse_outdated_change_bars`, `outdated_changes_are_refused_never_past_the_end`.
+117. **No snippet body can hang or crash the editor** (review 0.9.1): a project's `${1:x$1}` recursed forever. A
+    placeholder inside itself is left out (VS Code), nesting deeper than 32 is text, an expansion stops at 256 KB;
+    malformed bodies stay text. "!" and other prefixes that start with a sign expand only at the start of a word; HTML's
+    set is not offered in plain PHP files; the clipboard is read only for a snippet that uses `$CLIPBOARD`. Tests:
+    `no_snippet_body_can_hang_or_crash`, `a_prefix_before_the_cursor_is_found_as_a_word`.
+118. **Local History never copies secrets or floods** (review 0.9.1): every changed file was copied, `.env` kept 30 days,
+    `storage/logs/*.log` and sessions copied on every write. Now never `.env*`, keys, certificates, credentials, logs,
+    storage / logs / tmp / cache / dependency / build folders; a gitignored file changed on disk only when it was saved
+    in Tern before; a file changed on disk at most once per 30 s (its last state); over 100 MB the oldest go at once;
+    the index is read once per project and appended to. Tests: `secrets_logs_and_gitignored_files_are_not_kept`,
+    `disk_changes_are_rate_limited_and_the_cap_prunes_at_once`.
+119. **A device sends the project's machine only what changed for the change bars and blame** (review 0.9.1): every
+    pause in typing sent the whole file. Now the edit since the text sent last (the whole text when that machine does
+    not have it), nothing for files over 2 MB. Test: `a_device_sends_only_the_edit_of_its_text`.
+120. **Enter in the completion or quick-fix list only chooses** (review 0.9.1): the editor's lists let Enter go on, so a
+    new line was typed too (after a completion; before a quick fix, which then landed on the wrong text and is now
+    refused as made for an older text). The key is taken and only the list's choice is made. Tests:
+    `enter_in_the_completion_list_only_chooses`, `problems_quick_fix_and_format_with_a_language_helper`.
+121. **Every tab close goes through the same guard** (review 0.9.1): the ✕ of a tab in the other group of a split skipped
+    ⌘W's guard, so a file of another machine with an open "which version to keep" question closed and lost the user's
+    text. Now every close (either group, ⌘W, Close Others) asks first and keeps the tab. Test:
+    `closing_a_tab_in_the_other_group_keeps_the_same_guard`.
+122. **A language helper's formatting is applied only to the text it was asked for** (review 0.9.1): Reformat on save
+    applied gopls' / clangd's edits to text typed in meanwhile (in the wrong places). Now the buffer and the helper's
+    version must be unchanged, else "Not reformatted: the file changed while its language helper was working. Save again
+    to reformat it" (Organize imports on save the same). The helper is told the file's real indentation
+    (.editorconfig, else its lines), never a fixed 4 spaces. Tests: `a_late_formatting_answer_is_not_applied`,
+    `formatting_options_follow_the_file_and_editorconfig`, `editorconfig_wins_and_the_nearest_value_counts`.
+123. **Search never lists logs or Laravel's storage; Replace never touches secrets unasked** (review 0.9.1): with
+    gitignored files searched by default, `*.log`, storage/logs, storage/app, storage/framework, bootstrap/cache and the
+    public/storage link stay out; Replace in Files leaves `.env*`, keys, certificates and credentials files unticked
+    until the user ticks them; a search stops at 300,000 files / 4 GB and the index at 1,000,000 files / 96 MB of names,
+    saying so. An older device's unticked "Include vendor & ignored files" still means .gitignore respected. Tests:
+    `logs_and_laravel_storage_are_never_listed`, `replace_in_files_leaves_secret_files_unticked`, `secret_looking_files`,
+    `a_search_stops_at_its_limit_and_says_so`, `gitignored_files_are_found_and_libraries_only_when_asked`.
+124. **A download never deletes what is there and never writes outside its folder** (review 0.9.1): the free name was
+    chosen on the window's thread and the download then deleted whatever was at that path; a remote folder's paths
+    ("/../x", a link leading out) were trusted. Now the name is taken atomically (O_EXCL / mkdir) when the download
+    starts, the next number if taken meanwhile; only plain names under the folder are written, never through a link
+    (only the save panel's own Replace replaces). Tests: `a_file_that_appeared_meanwhile_is_never_replaced`,
+    `a_promised_file_and_folder_come_from_the_other_mac_into_finders_folder`,
+    `a_downloaded_folder_never_writes_outside_itself`.
+125. **A ▶ is green only when its test passed** (review 0.9.1): "0 passed … filtered out", "no tests to run", an ignored
+    or skipped test showed green. Now a grey ▶ and "No test ran last time"; a test in a module of the program (not the
+    library) runs with `--bin`, not `--lib`. Tests: `a_run_where_no_test_ran_is_not_a_pass`, `a_run_with_no_test_is_not_green`,
+    `a_test_of_the_program_runs_with_bin_not_lib`.
+126. **Stop during a debugger's set-up or build stops it, and nothing starts after it** (review 0.9.1): Stop while
+    "Building…" / "Setting up…" only marked the session ended; the build ran on (silently, up to its end) and the
+    program was then started anyway. Now Stop gives the session a new id: the set-up is cancelled, the build (its process
+    group) ends at once, and the start under way starts nothing. Tests: `stop_while_building_ends_the_build_and_starts_nothing`.
+127. **A failed debug start leaves nothing running** (review 0.9.1): a start that failed after the debugger launched the
+    program (Django on :8000 crashing while starting) killed only the debugger, and the program kept its port. Now the
+    debugger is told `disconnect` with terminateDebuggee, then the debugger's process group and every program it
+    reported launching (`process` events) are ended. Tests: `a_failed_start_ends_what_it_launched`.
+128. **Add Configuration… never rewrites launch.json** (review 0.9.1): it parsed the file and wrote it pretty-printed,
+    losing every comment. Now the configuration is inserted as text at the end of "configurations" (a comma after the
+    last one, its indentation); a file whose list Tern cannot find for certain is not touched (said). Tests:
+    `add_configuration_keeps_the_users_comments`.
+129. **A device never asks a machine for its debugging every frame** (review 0.9.1): with an older Tern there (or no
+    link) the state request failed and was sent again on every frame. Now it is asked again after 2 s, 4 s… up to 1 min
+    (2 min for "does not know"). Tests: `a_machine_that_cannot_answer_is_not_asked_every_frame`.
+130. **Debugging keeps to its own memory and folders** (review 0.9.1): debug builds went into one /tmp folder shared by
+    every user and project (now `~/.tern/debug/builds/<project>`, mode 0700); breakpoint answers were matched by position
+    in a list that may have changed meanwhile (now by the request's own breakpoints, and an older answer never wins);
+    the Debug Console drew up to 1,500 lines every frame (now only the rows in view); each project's console stayed in
+    memory forever (now let go 30 min after nobody looks with no session, and when a window closes the project; lines
+    over 20,000 characters cut); the 12-hour idle stop could stop a session a window was showing (the window now tells
+    the machine every 5 minutes). Tests: `debug_builds_go_to_the_users_own_folder`, `breakpoint_answers_follow_their_request`,
+    `the_debug_console_draws_only_what_is_in_view`, `consoles_are_freed_when_nobody_looks`,
+    `a_machine_that_cannot_answer_is_not_asked_every_frame`.
+131. **A broken or unwanted .venv is never forced on terminals** (review 0.9.1): a .venv whose `bin/python` links to a
+    removed Python was activated in every terminal and task (each command failing), and it overrode conda / an active
+    VIRTUAL_ENV / pyenv's .python-version. Now only a .venv whose Python runs (checked without running it, remembered),
+    never over the user's own environment; Settings → Runtimes says why under Python and offers to make it again.
+    Tests: `the_projects_venv_is_used_only_when_it_runs_and_the_user_has_none`, `the_projects_virtualenv_is_found`.
+132. **Ruff is not set up and started in every Python project** (review 0.9.1): any Python project without a Black /
+    flake8 config got Ruff installed with pip and started. Now only projects that configure Ruff ([tool.ruff],
+    ruff.toml, .ruff.toml); Settings → Language servers shows it Off elsewhere, On turns it on for all (`lspOn`); an
+    existing "Off" stays off. Tests: `ruff_runs_only_where_the_project_configures_it`,
+    `ruff_runs_next_to_the_type_checker_and_offers_its_fixes`.
+133. **⌃D deletes forward again in Tern classic** (review 0.9.1): Start Debugging took ⌃D in Tern classic (and Sublime's
+    preset), macOS's delete-forward in text. Now ⌃D is Debug only in the JetBrains preset (IntelliJ's macOS keymap);
+    elsewhere ⌃⌥D. No new action takes a ⌃-letter text key (⌃A B D E F H K N O P T V Y) where the editor of that preset
+    does not. Tests: `text_ctrl_keys_stay_text_keys`, `debug_keys_follow_each_preset`, `tern_classic_is_todays_keys`.
+134. **A zip's links are followed as the system follows them** (review 0.9.1): a link was checked only by its text, so
+    a chain (`d -> ..`, then `z -> d/..`) could lead outside the folder and a file be written through it. Now each link
+    is resolved after it is made (and again at the end) and removed when it leads out; nothing is written through one.
+    Tests: `a_zip_keeps_its_links_inside_its_folder`.

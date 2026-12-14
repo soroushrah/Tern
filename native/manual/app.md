@@ -5,11 +5,12 @@ How Tern itself works as a Mac app: the menu bar (Tern, File, Edit, Go, Code, Pr
 ## The menu bar
 
 - Tern menu: "About Tern" (toast "Tern <version> · a light IDE with Claude Code built in"), "Check for Updates…", "Settings…", "Keyboard Shortcuts…" (Settings → Shortcuts; ⌘K ⌘S in the VS Code and Zed presets), "Install 'tern' Command…", "New Window", "Keep Mac Awake (on / off)", Services, "Hide Tern" (⌘H), "Hide Others" (⌥⌘H), "Show All", "Quit Tern" (⌘Q).
-- File: "New Tab" (⌘T, a new web page tab; opens the Web panel), "Open Location…" (⌘L, the web address bar), "Open Folder…", "Save", "Close Tab" (⌘W: the file tab in the editor, the page tab in the Web panel).
-- Edit: "Undo", "Redo", "Cut", "Copy", "Paste", "Select All" (they act on whatever has the keyboard: a text box, the editor, or a web page), and the submenu "Find": "Find…" (⌘F: find in the file, in the web page, or in the Claude conversation, depending on what is shown), "Replace…", "Find in Files…", "Replace in Files…", "Select Next Occurrence".
+- File: "New Tab" (⌘T, a new web page tab; opens the Web panel), "Open Location…" (⌘L, the web address bar), "Open Folder…", "Save", "Close Tab" (⌘W: the file tab in the editor, the page tab in the Web panel), "Reopen Closed Tab" (0.9.1; ⌘⇧T in the VS Code, Zed and Sublime Text presets; topic editor).
+- Edit: "Undo", "Redo", "Cut", "Copy", "Paste", "Select All" (they act on whatever has the keyboard: a text box, the editor, or a web page), and the submenu "Find": "Find…" (⌘F: find in the file, in the web page, or in the Claude conversation, depending on what is shown), "Replace…", "Find in Files…", "Replace in Files…", "Select Next Occurrence", "Select All Occurrences".
+- Git (0.9.1): "Review Changes", "Next Change", "Previous Change", "Annotate with Git Blame", "Show Local History" (topic git). Code also has "Insert Live Template…" and "Surround With…" (topic editor).
 - Go and Code (0.8.2): every navigation and code command (topic editor lists them), each with the key of the keymap preset in use; the menu keys follow changes in Settings → Shortcuts at once. A chord (⌘K ⌘S) is not shown beside a menu item (macOS menus show one key).
 - Project (0.8.5): "Run Tasks…", "Install Dependencies", "Add Package…", "Remove Package…", "Check for Outdated Packages", "Runtimes…" (topic run: Packages, Runtimes).
-- View: "Reload Page" (⌘R). History: "Back" (⌘[), "Forward" (⌘]). Bookmarks: "Add Bookmark…" (⌘D). These are for the Web panel (topic web) and act only while it is shown.
+- View (0.9.1): the editor's layout and panels, "Split Right", "Split Down", "Move Tab to Other Group", "Close Group", "Hide All Panels (zen)", "Toggle Project Panel" (topic editor: Tabs, places and the split editor), then "Reload Page" (⌘R) for the Web panel. History: "Back" (⌘[), "Forward" (⌘]). Bookmarks: "Add Bookmark…" (⌘D). Reload Page, History and Bookmarks are for the Web panel (topic web) and act only while it is shown; bookmarks in code are in the Go menu ("Toggle Bookmark", "Show Bookmarks…").
 - Clicking the Dock icon brings the window back.
 
 ## Quitting
@@ -68,6 +69,7 @@ If the state file ever cannot be read, it is kept as `state.unreadable-<time>.js
 ## Files Tern keeps
 
 - `~/.tern/native/state.json`: projects, sessions, settings, layout (`state-N.json` for other windows; `instance-N.pid`; `sounds/` for git sound copies).
+- `~/.tern/native/history/`: Local History (0.9.1): compressed versions of the projects' files, per project, 30 days and 100 MB per project at most (topic git). On a Tern Server or another Mac the history of its projects is kept there.
 - `~/.tern/servers`: language servers Tern installed.
 - `~/.tern/updates/<version>/`: downloaded updates.
 - `~/.tern/clipboard/<id>/`: files of another Mac copied for Finder.

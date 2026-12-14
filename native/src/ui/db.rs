@@ -519,7 +519,8 @@ impl Workspace {
                 .child(it("dbm-cell", "Copy value").on_click(cx.listener(move |w, _, _, cx| w.db_copy(&t1, "cell", r, c, cx))))
                 .child(it("dbm-row", "Copy row").on_click(cx.listener(move |w, _, _, cx| w.db_copy(&t2, "row", r, c, cx))))
                 .child(it("dbm-csv", "Copy all rows as CSV").on_click(cx.listener(move |w, _, _, cx| w.db_copy(&t3, "csv", r, c, cx))))
-                .child(it("dbm-export", "Export CSV to Downloads").on_click(cx.listener(move |w, _, _, cx| w.db_copy(&t4, "export", r, c, cx))))
+                // (0.9.1) the downloads folder of Settings → Files (or asked where, when it says so)
+                .child(it("dbm-export", &if self.saved.settings.download_ask { "Export CSV…".to_string() } else { format!("Export CSV to {}", crate::core::downloads::shown(&self.download_dir())) }).on_click(cx.listener(move |w, _, _, cx| w.db_copy(&t4, "export", r, c, cx))))
                 .into_any_element());
         }
         v
@@ -538,9 +539,20 @@ impl Workspace {
             "csv" => { cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(all())); self.flash(&format!("{} rows copied as CSV", rows.rows.len()), cx); }
             _ => {
                 let name: String = t.title.chars().map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '-' }).collect();
-                let dir = std::path::Path::new(&std::env::var("HOME").unwrap_or_default()).join("Downloads");
-                let mut path = dir.join(format!("{name}.csv")); let mut i = 2; while path.exists() { path = dir.join(format!("{name}-{i}.csv")); i += 1; }
-                match std::fs::write(&path, all()) { Ok(()) => self.flash(&format!("Saved {} rows to {}{}", rows.rows.len(), path.display(), if rows.more { " (the rows shown; narrow the query or page for more)" } else { "" }), cx), Err(e) => self.flash(&format!("Could not save: {e}"), cx) }
+                // the downloads folder of Settings → Files, never over a file there ("name (2).csv"), or asked where
+                let dir = self.download_dir();
+                let (text, n, more) = (all(), rows.rows.len(), rows.more);
+                let save = move |w: &mut Workspace, path: std::path::PathBuf, cx: &mut Context<Workspace>| match std::fs::write(&path, &text) {
+                    Ok(()) => { let d = path.parent().map(|d| d.to_string_lossy().to_string()).unwrap_or_default(); w.flash_with_undo(&format!("Saved {n} rows to {}: {}{}", crate::core::downloads::shown(&d), path.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default(), if more { " (the rows shown; narrow the query or page for more)" } else { "" }), crate::ui::shell::Undo::Downloaded(path.to_string_lossy().to_string()), cx); }
+                    Err(e) => w.flash(&format!("Could not save: {e}"), cx),
+                };
+                if self.saved.settings.download_ask {
+                    let rx = cx.prompt_for_new_path(std::path::Path::new(&dir), Some(&format!("{name}.csv")));
+                    cx.spawn(async move |w, cx| { if let Ok(Ok(Some(p))) = rx.await { let _ = w.update(cx, |w, cx| save(w, p, cx)); } }).detach();
+                } else {
+                    let f = crate::core::downloads::unique_name(|x| std::path::Path::new(&dir).join(x).exists(), &format!("{name}.csv"));
+                    save(self, std::path::Path::new(&dir).join(f), cx);
+                }
             }
         }
         cx.notify();

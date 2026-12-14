@@ -119,7 +119,12 @@ mod tests {
 pub fn all_tasks(info: &crate::core::files::run::ProjectInfo, low_ram: bool, web_build: Option<String>, found: Vec<(String, String, String)>) -> Vec<RunTask> {
     let mut ts = build_tasks(info, low_ram, web_build);
     let known: std::collections::HashSet<String> = ts.iter().map(|x| x.cmd.clone()).collect();
-    for (title, cmd, group) in found { if group != "Scripts" && !known.contains(&cmd) { ts.push(RunTask { id: format!("x:{cmd}"), group: "Scripts", title: format!("{title} ({group})"), cmd, heavy: false, needs: vec![], steps: vec![] }); } }
+    for (title, cmd, group) in found {
+        if group == "Scripts" || known.contains(&cmd) { continue }
+        // (0.9.1) a language's own tasks under its own heading (Go, Cargo, Python, Django, Flask, FastAPI)
+        let own: Option<&'static str> = ["Go", "Cargo", "Python", "Django", "Flask", "FastAPI"].into_iter().find(|g| *g == group);
+        ts.push(RunTask { id: format!("x:{cmd}"), group: own.unwrap_or("Scripts"), title: if own.is_some() { title } else { format!("{title} ({group})") }, cmd, heavy: false, needs: vec![], steps: vec![] });
+    }
     ts
 }
 /// The tasks as Claude reads them (tern_tasks).
@@ -148,7 +153,9 @@ pub fn detect_tasks(root: &str) -> Vec<(String, String, String)> {
     if let Some(c) = rd("composer.json").and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok()) { if let Some(o) = c["scripts"].as_object() { for k in o.keys() { v.push((k.clone(), format!("composer run {k}"), "Composer".into())); } } }
     if std::path::Path::new(&format!("{root}/artisan")).exists() { v.push(("serve".into(), "php artisan serve".into(), "Laravel".into())); v.push(("test".into(), "php artisan test".into(), "Laravel".into())); }
     if let Some(m) = rd("Makefile") { for l in m.lines() { if let Some(t) = l.split(':').next().filter(|t| !t.is_empty() && !t.starts_with(['\t', '.', '#', ' ']) && t.chars().all(|c| c.is_alphanumeric() || c == '-' || c == '_') && l.contains(':') && !l.contains(":=")) { v.push((t.to_string(), format!("make {t}"), "Make".into())); } } }
-    if rd("Cargo.toml").is_some() { for (t, c) in [("build", "cargo build"), ("run", "cargo run"), ("test", "cargo test")] { v.push((t.into(), c.into(), "Cargo".into())); } }
+    // (0.9.1) Go, Rust (every program, workspace members, check / clippy / bench) and Python (pytest, Django, Flask,
+    // FastAPI, pyproject scripts, a virtualenv to make): core/runnables.rs
+    v.extend(crate::core::runnables::lang_tasks(root));
     if std::path::Path::new(&format!("{root}/gradlew")).exists() { for (t, c) in [("build", "./gradlew build"), ("test", "./gradlew test"), ("assembleDebug", "./gradlew assembleDebug")] { v.push((t.into(), c.into(), "Gradle".into())); } }
     v
 }

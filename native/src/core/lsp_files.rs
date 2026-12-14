@@ -157,6 +157,7 @@ pub fn watched(group: &str, path: &str) -> bool {
         "py" => matches!(ext.as_str(), "py" | "pyi") || matches!(name, "pyproject.toml" | "setup.cfg" | "setup.py" | "pyrightconfig.json" | "requirements.txt"),
         "rs" => ext == "rs" || matches!(name, "Cargo.toml" | "Cargo.lock"),
         "laravel" => matches!(ext.as_str(), "php") || matches!(name, "composer.json" | ".env"),
+        "ruff" => matches!(ext.as_str(), "py" | "pyi") || matches!(name, "pyproject.toml" | "ruff.toml" | ".ruff.toml"),
         "vue" => matches!(ext.as_str(), "vue" | "ts" | "js" | "tsx" | "jsx") || matches!(name, "package.json" | "tsconfig.json"),
         "svelte" => matches!(ext.as_str(), "svelte" | "ts" | "js") || matches!(name, "package.json" | "tsconfig.json"),
         "go" => ext == "go" || matches!(name, "go.mod" | "go.sum" | "go.work"),

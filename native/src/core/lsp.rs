@@ -99,8 +99,15 @@ pub struct Server {
     remote: Option<(String, String)>,
     next: AtomicI64,
     pending: Arc<Mutex<HashMap<i64, oneshot::Sender<Result<Value, String>>>>>,
-    /// what the server was last told about each open file: (version, text hash)
-    docs: Mutex<HashMap<String, (i32, u64)>>,
+    /// what the server was last told about each open file (its version and text then): (0.9.1) an edit goes to it as
+    /// the range that changed when it can take that (TextDocumentSyncKind.Incremental), the whole text otherwise
+    docs: Mutex<HashMap<String, Doc>>,
+    /// (0.9.1 review) how many sends to a server on another machine were lost when last looked (remote::proc_lost):
+    /// a lost edit would leave its copy wrong for good, so every open file is sent whole again after one
+    lost_seen: std::sync::atomic::AtomicU64,
+    /// (0.9.1 review) per edit-making request (formatting, rename, code actions) in flight: the file and its version
+    /// when it was sent; edits that come for an older text are refused or pinned to the version they were made for
+    asked: Arc<Mutex<HashMap<i64, (String, i32, &'static str)>>>,
     pub label: &'static str,
     /// stopped by Tern (idle, project closed): its end is no crash
     stopping: std::sync::atomic::AtomicBool,
@@ -121,8 +128,91 @@ fn map_uris(v: Value, f: &dyn Fn(&str) -> Option<String>) -> Value {
         x => x,
     }
 }
+/// What a server was told about one open file.
+struct Doc { version: i32, text: String, lang: String,
+    /// ranged edits sent since the whole text last went (to a server on another machine: the whole text again now
+    /// and then, so a copy that went wrong somehow is put right)
+    ranged: u32, full_at: std::time::Instant }
+/// (0.9.1 review) To a server on another machine the whole text goes again after this many ranged edits or this long
+/// (cheap insurance: whatever happened on the way, its copy is the editor's text again).
+const FULL_EVERY: u32 = 200;
+const FULL_AFTER: std::time::Duration = std::time::Duration::from_secs(120);
+/// The requests whose answers are edits computed on the file's text (applied only to the text they were made for).
+const EDIT_REQUESTS: &[&str] = &["textDocument/formatting", "textDocument/rangeFormatting", "textDocument/onTypeFormatting", "textDocument/rename", "textDocument/codeAction"];
+/// What the editor says when a helper's edits came for an older text (never applied: they would corrupt the file).
+pub const STALE_EDIT: &str = "The file changed while the language helper worked: nothing was changed, try again";
 pub(crate) fn frame(msg: &Value) -> Vec<u8> { let b = msg.to_string(); format!("Content-Length: {}\r\n\r\n{b}", b.len()).into_bytes() }
-fn hash(t: &str) -> u64 { use std::hash::{Hash, Hasher}; let mut h = std::collections::hash_map::DefaultHasher::new(); t.hash(&mut h); h.finish() }
+
+/// (0.9.1) The one edit that turns `old` into `new`, as `didChange` sends it to a server that takes ranges: what the
+/// two share at the start and at the end stays, the rest is replaced (a typed letter, a paste, a deleted line, a
+/// reformat). Positions as servers count them (lines split at `\n`, `\r\n` or `\r`; columns in UTF-16 units); never
+/// between `\r` and `\n`. None: the same text.
+pub fn text_change(old: &str, new: &str) -> Option<Value> {
+    let (p, e, text) = byte_change(old, new)?;
+    let (a, b) = positions(old, p, e);
+    Some(json!({"range": {"start": {"line": a.0, "character": a.1}, "end": {"line": b.0, "character": b.1}}, "text": text}))
+}
+/// The same edit as byte offsets of `old` (start, end) and the text put there (whole characters; never between `\r`
+/// and `\n`). None: the same text.
+pub fn byte_change<'a>(old: &str, new: &'a str) -> Option<(usize, usize, &'a str)> {
+    if old == new { return None }
+    let (ob, nb) = (old.as_bytes(), new.as_bytes());
+    let mut p = ob.iter().zip(nb).take_while(|(a, b)| a == b).count();
+    while !old.is_char_boundary(p) || !new.is_char_boundary(p) { p -= 1; }
+    if p > 0 && ob[p - 1] == b'\r' && ob.get(p) == Some(&b'\n') { p -= 1; }
+    let room = (ob.len() - p).min(nb.len() - p);
+    let mut k = ob.iter().rev().zip(nb.iter().rev()).take(room).take_while(|(a, b)| a == b).count();
+    while !old.is_char_boundary(ob.len() - k) || !new.is_char_boundary(nb.len() - k) { k -= 1; }
+    let e = ob.len() - k;
+    if k > 0 && e > 0 && ob[e - 1] == b'\r' && ob[e] == b'\n' { k -= 1; }
+    let e = ob.len() - k;
+    Some((p, e, &new[p..nb.len() - k]))
+}
+/// The (line, UTF-16 column) of two byte offsets of a text (`a` ≤ `b`), in one pass.
+fn positions(t: &str, a: usize, b: usize) -> ((u32, u32), (u32, u32)) {
+    let (mut line, mut col) = (0u32, 0u32); let mut at_a = (0, 0);
+    let mut it = t.char_indices().peekable();
+    loop {
+        let (i, c) = match it.peek() { Some(&(i, c)) => (i, Some(c)), None => (t.len(), None) };
+        if i == a { at_a = (line, col); }
+        if i == b { return (at_a, (line, col)) }
+        let Some(c) = c else { return (at_a, (line, col)) };
+        it.next();
+        match c { '\n' => { line += 1; col = 0; } '\r' => { if it.peek().map(|x| x.1) != Some('\n') { line += 1; col = 0; } else { col += 1; } } c => col += c.len_utf16() as u32 }
+    }
+}
+
+/// (0.9.1 review) An answer with edits, for the version of the file it was asked at (`v`; `now`: the file's version
+/// when it came): formatting and rename made for an older text are refused; a rename's and code actions' edits of
+/// that file are pinned to `v` (a `changes` entry becomes a versioned `documentChanges` one), so applying them later
+/// checks the version (`Hub::edit_fits`).
+pub fn answer_for_version(method: &str, r: &mut Value, uri: &str, v: i32, now: Option<i32>) -> Result<Value, String> {
+    let moved = now != Some(v);
+    match method {
+        "textDocument/codeAction" => { if let Some(a) = r.as_array_mut() { for x in a.iter_mut() { if x.get("edit").is_some() { pin_version(&mut x["edit"], uri, v); } } } Ok(r.take()) }
+        _ if moved => Err(STALE_EDIT.to_string()),
+        "textDocument/rename" => { pin_version(r, uri, v); Ok(r.take()) }
+        _ => Ok(r.take()),
+    }
+}
+/// A workspace edit's edits of `uri` say they were made for version `v` (other files' edits: no version, as sent).
+pub fn pin_version(edit: &mut Value, uri: &str, v: i32) {
+    if !edit.is_object() { return }
+    let mut dc = edit["documentChanges"].as_array().cloned().unwrap_or_default();
+    for d in dc.iter_mut() { if d.get("edits").is_some() && d["textDocument"]["uri"] == uri && d["textDocument"]["version"].is_null() { d["textDocument"]["version"] = json!(v); } }
+    if let Some(ch) = edit["changes"].as_object().cloned() {
+        for (u, e) in ch { dc.push(json!({"textDocument": {"uri": u, "version": if u == uri { json!(v) } else { Value::Null }}, "edits": e})); }
+        if let Some(o) = edit.as_object_mut() { o.remove("changes"); }
+    }
+    if !dc.is_empty() { edit["documentChanges"] = Value::Array(dc); }
+}
+/// The files a workspace edit changes and the version each names (None: no version).
+pub fn edit_versions(edit: &Value) -> Vec<(String, Option<i64>)> {
+    let mut out: Vec<(String, Option<i64>)> = vec![];
+    for u in edit["changes"].as_object().into_iter().flat_map(|o| o.keys()) { out.push((path_of(u), None)); }
+    for d in edit["documentChanges"].as_array().into_iter().flatten() { if d.get("edits").is_some() { if let Some(u) = d["textDocument"]["uri"].as_str() { out.push((path_of(u), d["textDocument"]["version"].as_i64())); } } }
+    out
+}
 
 impl Server {
     fn send(&self, msg: Value) {
@@ -133,20 +223,58 @@ impl Server {
     pub fn notify(&self, method: &str, params: Value) { self.send(json!({"jsonrpc": "2.0", "method": method, "params": params})); }
     pub fn request(&self, method: &str, params: Value) -> oneshot::Receiver<Result<Value, String>> {
         let id = self.next.fetch_add(1, Ordering::Relaxed); let (tx, rx) = oneshot::channel();
+        if let (Some(m), Some(u)) = (EDIT_REQUESTS.iter().find(|m| **m == method), params["textDocument"]["uri"].as_str()) {
+            let v = self.docs.lock().unwrap().get(u).map(|d| d.version);
+            if let Some(v) = v { self.asked.lock().unwrap().insert(id, (u.to_string(), v, m)); }
+        }
         self.pending.lock().unwrap().insert(id, tx);
         self.send(json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}));
         rx
     }
-    /// Tell the server about a file's current text (open it the first time; full text on change).
+    /// Tell the server about a file's current text (open it the first time; on a change, the range that changed when
+    /// it takes ranges, else the whole text). Sent in order: the documents' lock is held while it goes (two edits
+    /// never reach it the other way round, which would leave its copy wrong).
     pub fn sync(&self, path: &str, lang_id: &str, text: &str) {
-        let uri = uri_of(path); let h = hash(text);
+        let uri = uri_of(path);
         let mut d = self.docs.lock().unwrap();
-        match d.get(&uri).copied() {
-            None => { d.insert(uri.clone(), (1, h)); drop(d); self.notify("textDocument/didOpen", json!({"textDocument": {"uri": uri, "languageId": lang_id, "version": 1, "text": text}})); }
-            Some((v, old)) if old != h => { d.insert(uri.clone(), (v + 1, h)); drop(d); self.notify("textDocument/didChange", json!({"textDocument": {"uri": uri, "version": v + 1}, "contentChanges": [{"text": text}]})); }
+        // (0.9.1 review) a send to a server on another machine was lost (the connection dropped): its copies may be
+        // wrong, so each open file is opened again with its whole text (a lost didOpen or didClose is put right too)
+        if let Some((_, tid)) = &self.remote {
+            let lost = super::remote::proc_lost(tid);
+            if self.lost_seen.swap(lost, Ordering::Relaxed) != lost {
+                for (u, doc) in d.iter_mut() {
+                    doc.version += 1; doc.ranged = 0; doc.full_at = std::time::Instant::now();
+                    self.notify("textDocument/didClose", json!({"textDocument": {"uri": u}}));
+                    self.notify("textDocument/didOpen", json!({"textDocument": {"uri": u, "languageId": doc.lang, "version": doc.version, "text": doc.text}}));
+                }
+            }
+        }
+        match d.get_mut(&uri) {
+            None => { d.insert(uri.clone(), Doc { version: 1, text: text.to_string(), lang: lang_id.to_string(), ranged: 0, full_at: std::time::Instant::now() }); self.notify("textDocument/didOpen", json!({"textDocument": {"uri": uri, "languageId": lang_id, "version": 1, "text": text}})); }
+            Some(doc) if doc.text != text => {
+                let full_due = self.remote.is_some() && (doc.ranged >= FULL_EVERY || doc.full_at.elapsed() >= FULL_AFTER);
+                let change = if self.incremental() && !full_due { text_change(&doc.text, text) } else { None };
+                doc.version += 1; let nv = doc.version; doc.text = text.to_string();
+                if change.is_some() { doc.ranged += 1; } else { doc.ranged = 0; doc.full_at = std::time::Instant::now(); }
+                let changes = match change { Some(c) => json!([c]), None => json!([{"text": text}]) };
+                self.notify("textDocument/didChange", json!({"textDocument": {"uri": uri, "version": nv}, "contentChanges": changes}));
+            }
             _ => {}
         }
     }
+    /// The version this file has now with the server (None: not open there).
+    pub fn version_of(&self, path: &str) -> Option<i32> { self.docs.lock().unwrap().get(&uri_of(path)).map(|d| d.version) }
+    /// (0.9.1 review) Whether edits this server made for a file apply to the editor's `text`: its copy is `text` and,
+    /// when the edits name the version they were made for, that is the current one. A file the server does not have
+    /// open: true (it read the disk).
+    pub fn edits_fit(&self, path: &str, text: &str, version: Option<i64>) -> bool {
+        let d = self.docs.lock().unwrap();
+        let Some(doc) = d.get(&uri_of(path)) else { return true };
+        doc.text == text && version.is_none_or(|v| v == doc.version as i64)
+    }
+    /// Whether it takes edits as ranges (`textDocumentSync` 2, alone or as `change`); before it answered `initialize`,
+    /// or with 1 (Full): the whole text.
+    pub fn incremental(&self) -> bool { let c = self.caps.lock().unwrap(); let t = &c["textDocumentSync"]; t.as_u64() == Some(2) || t["change"].as_u64() == Some(2) }
     /// The server has this file open (it was told its text).
     pub fn has(&self, path: &str) -> bool { self.docs.lock().unwrap().contains_key(&uri_of(path)) }
     pub fn close(&self, path: &str) { let uri = uri_of(path); if self.docs.lock().unwrap().remove(&uri).is_some() { self.notify("textDocument/didClose", json!({"textDocument": {"uri": uri}})); } }
@@ -176,6 +304,9 @@ pub struct Hub { pub servers: Mutex<HashMap<String, Arc<Server>>>, pub status: M
     counts: Mutex<HashMap<String, (usize, usize)>>,
     /// each project's JDK (Settings → Editor; jdtls runs with it)
     pub java_home: Mutex<HashMap<String, String>>,
+    /// (0.9.1) Settings → Editor "Rust: check with Clippy": rust-analyzer's `check.command` is `clippy` (its warnings as
+    /// you save), as RustRover's External Linter and VS Code's `rust-analyzer.check.command` do
+    pub rust_clippy: std::sync::atomic::AtomicBool,
     /// the diagnostics of every file, per server (the Problems list; an editor shows all of a file's)
     pub diags: Mutex<HashMap<String, HashMap<String, Vec<lsp_types::Diagnostic>>>>,
     /// when a server was found missing or failed to start (it is looked for again after a while: installed meanwhile,
@@ -187,7 +318,26 @@ pub struct Hub { pub servers: Mutex<HashMap<String, Arc<Server>>>, pub status: M
     waiting: Mutex<HashMap<String, Vec<oneshot::Sender<Arc<Server>>>>>,
     /// tests: this program stands in for every language's server (also with `off`)
     #[cfg(test)] pub test_bin: Mutex<Option<PathBuf>>,
+    /// tests: helpers are looked for and set up in this folder, with this PATH (never the real ones)
+    #[cfg(test)] pub test_install: Mutex<Option<(PathBuf, String)>>,
+    /// (0.9.1) why a copy of a server was passed over (too old on PATH: Tern uses its own), per server
+    pub notes: Mutex<HashMap<String, String>>,
+    /// (0.9.1) the runtime each running server was started with (Settings → Runtimes' kind, the choice then)
+    pub started_rt: Mutex<HashMap<String, (String, Option<String>)>>,
+    /// (0.9.1) set-ups cancelled by the user: not started again by themselves this session (Install does)
+    cancelled: Mutex<std::collections::HashSet<String>>,
 }
+/// (0.9.1) rust-analyzer's check with Clippy: in its settings (asked with `workspace/configuration`) and its
+/// initialization options (read at start).
+pub fn rust_clippy_on(s: &mut super::lsp_recipes::Start) {
+    let check = json!({"check": {"command": "clippy"}});
+    if !s.settings.is_object() { s.settings = json!({}); }
+    s.settings["rust-analyzer"]["check"] = check["check"].clone();
+    match s.init.as_mut() { Some(i) if i.is_object() => { i["check"] = check["check"].clone(); } _ => s.init = Some(check) }
+}
+/// (0.9.1) A running helper whose runtime changed since it started: "Restart Eclipse JDT LS to use JDK 21?"
+#[derive(Clone, Debug, PartialEq)]
+pub struct RtChange { pub key: String, pub label: String, pub runtime: String, pub value: Option<String> }
 /// A server for a request: running now, or on its way (started in the background; the receiver gets it when it runs,
 /// or is cancelled when it fails).
 pub enum Soon { Now(Arc<Server>), Later(oneshot::Receiver<Arc<Server>>) }
@@ -231,15 +381,22 @@ impl Hub {
     fn remote_extras(self: &Arc<Self>, root: &str, path: &str) -> Vec<Lang> {
         static KNOWN: Mutex<Option<HashMap<String, Option<Vec<String>>>>> = Mutex::new(None);
         let Some(base) = lang_info(path) else { return vec![] };
-        if base.group != "php" { return vec![] }
+        // (0.9.1) Laravel LSP for PHP, Ruff for Python: asked once per project and language
+        if base.group != "php" && base.group != "py" { return vec![] }
         let mut g = KNOWN.lock().unwrap(); let m = g.get_or_insert_with(HashMap::new);
-        match m.get(root) {
-            Some(Some(v)) => v.iter().filter_map(|x| super::lsp_recipes::recipe(x)).map(|r| Lang { lang: r.group, lang_id: base.lang_id, group: r.group, label: r.label }).collect(),
+        let key = format!("{root}::{}", base.group);
+        match m.get(&key) {
+            Some(Some(v)) => {
+                // (0.9.1 review) Ruff turned On in Settings → Language servers runs there too without the project's config
+                let mut v = v.clone();
+                if base.group == "py" && super::lsp_recipes::user_on("ruff") && !v.iter().any(|x| x == "ruff") { v.push("ruff".into()); }
+                v.iter().filter_map(|x| super::lsp_recipes::recipe(x)).map(|r| Lang { lang: r.group, lang_id: base.lang_id, group: r.group, label: r.label }).collect()
+            }
             Some(None) => vec![],
             None => {
-                m.insert(root.to_string(), None);
+                m.insert(key.clone(), None);
                 let (r, p) = (root.to_string(), path.to_string());
-                std::thread::spawn(move || { let v = super::remote::call_as::<Vec<String>>(&r, "lsp_extras", json!({"root": r, "path": p})).unwrap_or_default(); KNOWN.lock().unwrap().get_or_insert_with(HashMap::new).insert(r, Some(v)); });
+                std::thread::spawn(move || { let v = super::remote::call_as::<Vec<String>>(&r, "lsp_extras", json!({"root": r, "path": p})).unwrap_or_default(); KNOWN.lock().unwrap().get_or_insert_with(HashMap::new).insert(key, Some(v)); });
                 vec![]
             }
         }
@@ -277,31 +434,43 @@ impl Hub {
             let st = |s: Status| { if matches!(s, Status::Missing(_) | Status::Error(_) | Status::Off) { me.since.lock().unwrap().insert(key.clone(), std::time::Instant::now()); } me.status.lock().unwrap().insert(key.clone(), (label.to_string(), s.clone())); me.fail_waiters(&key); let _ = tx.unbounded_send(Event::Status(key.clone(), label.to_string(), s)); };
             // (stopped meanwhile: the project closed)
             let still = || matches!(me.status.lock().unwrap().get(&key).map(|x| x.1.clone()), Some(Status::Starting | Status::Installing(_)));
+            #[cfg(test)] let test_install = me.test_install.lock().unwrap().clone();
+            #[cfg(not(test))] let test_install: Option<(PathBuf, String)> = None;
             let look = || -> Result<super::lsp_recipes::Start, String> {
                 if let Some(b) = &test_bin { return Ok(super::lsp_recipes::Start { bin: b.clone(), ..Default::default() }) }
+                if let Some((dir, path)) = &test_install { return super::lsp_recipes::find_with(info.group, &root, &java, dir, path) }
                 if !remote { return super::lsp_recipes::find(info.group, &root, &java) }
                 let v = super::remote::call(&root, "lsp_server", json!({"lang": info.lang, "root": root, "java_home": java}))?;
-                Ok(super::lsp_recipes::Start { bin: PathBuf::from(v[0].as_str().unwrap_or_default()), args: v[1].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default(), init: Some(v[2].clone()).filter(|x| !x.is_null()), settings: v.get(3).cloned().unwrap_or(Value::Null), env: vec![] })
+                Ok(super::lsp_recipes::Start { bin: PathBuf::from(v[0].as_str().unwrap_or_default()), args: v[1].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default(), init: Some(v[2].clone()).filter(|x| !x.is_null()), settings: v.get(3).cloned().unwrap_or(Value::Null), env: vec![],
+                    // (0.9.1; an older Tern there sends neither)
+                    note: v.get(4).and_then(|n| n.as_str()).map(str::to_string), rt: v.get(5).and_then(|r| serde_json::from_value(r.clone()).ok()) })
             };
             let mut found = look();
+            // (0.9.1) a copy passed over for its version: said (the helpers' menu, Settings)
+            let note_of = |f: &Result<super::lsp_recipes::Start, String>| match f { Ok(s) => s.note.clone(), Err(e) => e.split_once(" — ").map(|x| x.1.to_string()) };
+            if let Some(n) = note_of(&found) { me.notes.lock().unwrap().insert(key.clone(), n); }
             // missing: set up where the project is, once per session by itself (Install in the status bar or Settings again)
             if let Err(e) = &found {
                 // (0.8.5: a big download is asked first, the window's card "Set up … support?")
                 let auto = me.auto_install.load(Ordering::Relaxed) && super::lsp_recipes::big_download(info.group).is_none();
-                if e.starts_with("not-installed") && installable(info.group) && (force || (auto && may_auto_install(&mut me.installs.lock().unwrap(), &key, INSTALL_RETRY))) {
-                    if force { me.installs.lock().unwrap().insert(key.clone(), None); }
+                let cancelled = me.cancelled.lock().unwrap().contains(&key);
+                if e.starts_with("not-installed") && installable(info.group) && (force || (auto && !cancelled && may_auto_install(&mut me.installs.lock().unwrap(), &key, INSTALL_RETRY))) {
+                    if force { me.installs.lock().unwrap().insert(key.clone(), None); me.cancelled.lock().unwrap().remove(&key); }
                     match me.install_and_look(&root, info.group, &st, &still) {
                         Ok(()) => found = look(),
                         // an older Tern on the other machine cannot set servers up: missing, as before
                         Err(x) if x.contains("does not know") => {}
                         // stopped (the project closed): set up again by itself next time
                         Err(x) if x == "Stopped" => { me.installs.lock().unwrap().remove(&key); found = Err(x) }
+                        // (0.9.1) cancelled (Cancel, here or on another device): missing again, not set up again by
+                        // itself this session; Install does
+                        Err(x) if x == "Cancelled" => { me.cancelled.lock().unwrap().insert(key.clone()); found = Err(format!("not-installed:{}", info.label)) }
                         // failed: Install / Try again at once, or the next file of the language after INSTALL_RETRY
                         Err(x) => { me.installs.lock().unwrap().insert(key.clone(), Some(std::time::Instant::now())); found = Err(x) }
                     }
                 }
             }
-            let start = match found {
+            let mut start = match found {
                 Ok(x) => x,
                 Err(e) if e.starts_with("not-needed") => { st(Status::Off); return }
                 // an older Tern on the other machine knows only PHP's, TypeScript's, Python's and Rust's
@@ -309,6 +478,8 @@ impl Hub {
                 Err(e) => { st(if e.contains("not-installed") { Status::Missing(e.split("not-installed:").nth(1).unwrap_or(&e).trim().to_string()) } else { Status::Error(e) }); return }
             };
             if !still() { me.fail_waiters(&key); return }
+            if info.group == "rs" && me.rust_clippy.load(Ordering::Relaxed) { rust_clippy_on(&mut start); }
+            match &start.rt { Some(rt) => { me.started_rt.lock().unwrap().insert(key.clone(), rt.clone()); } None => { me.started_rt.lock().unwrap().remove(&key); } }
             if remote {
                 // its group in the name: the other machine tells it about changes on its disk (`lsp-<group>-…`)
                 let tid = format!("lsp-{}-{}", info.group, super::store::uid());
@@ -333,7 +504,10 @@ impl Hub {
     /// Set a group's server up where the project is (here, or the other machine), its steps shown as the status.
     fn install_and_look(&self, root: &str, group: &str, st: &dyn Fn(Status), still: &dyn Fn() -> bool) -> Result<(), String> {
         let remote = super::remote::is_remote(root);
+        #[cfg(test)] let test_install = self.test_install.lock().unwrap().clone();
+        #[cfg(not(test))] let test_install: Option<(PathBuf, String)> = None;
         let state = |start: bool| -> Result<super::lsp_recipes::InstallState, String> {
+            if let (Some((dir, path)), true) = (&test_install, start) { return super::lsp_recipes::install_start_in(group, dir.clone(), path.clone()) }
             if !remote { return if start { super::lsp_recipes::install_start(group) } else { Ok(super::lsp_recipes::install_state(group)) } }
             super::remote::call_as(root, if start { "lsp_install" } else { "lsp_install_state" }, json!({"group": group}))
         };
@@ -341,7 +515,11 @@ impl Hub {
         let t0 = std::time::Instant::now();
         loop {
             match s.state.as_str() { "done" => return Ok(()), "failed" => return Err(s.error.unwrap_or_else(|| "The set-up failed".into())), "none" => return Err("The set-up did not start".into()), _ => {} }
-            if !still() { if !remote { super::lsp_recipes::install_cancel(group); } else { let _ = super::remote::call(root, "lsp_install_cancel", json!({"group": group})); } return Err("Stopped".into()) }
+            if self.cancelled.lock().unwrap().contains(&format!("{root}::{group}")) { return Err("Cancelled".into()) }
+            if !still() {
+                // (0.9.1) Cancel: the set-up stops for everyone waiting for it; the project closed: one waiter less
+                if self.cancelled.lock().unwrap().contains(&format!("{root}::{group}")) { return Err("Cancelled".into()) }
+                if !remote { super::lsp_recipes::install_cancel(group); } else { let _ = super::remote::call(root, "lsp_install_cancel", json!({"group": group})); } return Err("Stopped".into()) }
             if t0.elapsed() > std::time::Duration::from_secs(900) { if !remote { super::lsp_recipes::install_cancel(group); } else { let _ = super::remote::call(root, "lsp_install_cancel", json!({"group": group})); } return Err("The set-up took more than 15 minutes".into()) }
             st(Status::Installing(s.step.clone()));
             std::thread::sleep(std::time::Duration::from_millis(400));
@@ -352,8 +530,33 @@ impl Hub {
     /// once it is there.
     pub fn install_now(self: &Arc<Self>, root: &str, info: Lang, tx: &UnboundedSender<Event>) {
         let key = format!("{root}::{}", info.group);
-        self.status.lock().unwrap().remove(&key); self.since.lock().unwrap().remove(&key); self.installs.lock().unwrap().remove(&key);
+        self.status.lock().unwrap().remove(&key); self.since.lock().unwrap().remove(&key); self.installs.lock().unwrap().remove(&key); self.cancelled.lock().unwrap().remove(&key);
         let _ = self.start(root, info, tx, true);
+    }
+    /// (0.9.1) Cancel a helper's set-up (the status bar, the helpers' menu, Settings): stopped where it runs (this Mac
+    /// or the project's machine), for every project and device waiting for it; what it set up so far never counts.
+    /// The file's language then shows "not set up here" with Install; it is not set up again by itself this session.
+    pub fn cancel_install(&self, root: &str, group: &str) {
+        let key = format!("{root}::{group}");
+        self.cancelled.lock().unwrap().insert(key);
+        #[cfg(test)] if self.test_install.lock().unwrap().is_some() { super::lsp_recipes::install_cancel_now(group); return }
+        if super::remote::is_remote(root) { let (r, g) = (root.to_string(), group.to_string()); std::thread::spawn(move || { let _ = super::remote::call(&r, "lsp_install_cancel", json!({"group": g, "force": true})); }); }
+        else { super::lsp_recipes::install_cancel_now(group); }
+    }
+    /// Whether the user cancelled this helper's set-up this session.
+    pub fn was_cancelled(&self, root: &str, group: &str) -> bool { self.cancelled.lock().unwrap().contains(&format!("{root}::{group}")) }
+    /// (0.9.1) The project's running helpers whose runtime choice (Settings → Runtimes, or Claude's tern_runtimes)
+    /// changed since they started, asked where the project is. Waits: not for the window's thread.
+    pub fn runtime_changes(&self, root: &str) -> Vec<RtChange> {
+        let running: Vec<(String, &'static str, &'static str, (String, Option<String>))> = self.running(root).into_iter().filter_map(|(k, s)| self.started_rt.lock().unwrap().get(&k).cloned().map(|rt| (k, s.group, s.label, rt))).collect();
+        if running.is_empty() { return vec![] }
+        let now: HashMap<String, (String, Option<String>, String)> = if super::remote::is_remote(root) {
+            let groups: Vec<&str> = running.iter().map(|x| x.1).collect();
+            super::remote::call_as::<HashMap<String, Option<(String, Option<String>, String)>>>(root, "lsp_runtime", json!({"root": root, "groups": groups})).unwrap_or_default().into_iter().filter_map(|(g, v)| v.map(|v| (g, v))).collect()
+        } else {
+            running.iter().filter_map(|x| super::lsp_recipes::runtime_choice(root, x.1).map(|(k, v)| { let l = super::lsp_recipes::runtime_label(&k, v.as_deref()); (x.1.to_string(), (k, v, l)) })).collect()
+        };
+        running.into_iter().filter_map(|(key, group, label, (kind, was))| { let (k, v, l) = now.get(group)?; (*k == kind && *v != was).then(|| RtChange { key, label: label.to_string(), runtime: l.clone(), value: v.clone() }) }).collect()
     }
     /// The server for a file, or the promise of it while it is being started (None: there is none). Never waits.
     pub fn server_soon(self: &Arc<Self>, root: &str, path: &str, tx: &UnboundedSender<Event>) -> Option<Soon> {
@@ -380,9 +583,9 @@ impl Hub {
         let pending: Arc<Mutex<HashMap<i64, oneshot::Sender<Result<Value, String>>>>> = Default::default();
         let rid = remote.as_ref().map(|r| r.0.clone());
         let pid = child.as_ref().map(|c| c.id());
-        let srv = Arc::new(Server { stdin: Mutex::new(stdin), child: Mutex::new(child), remote, next: AtomicI64::new(1), pending: pending.clone(), docs: Default::default(), label: info.label, stopping: Default::default(), group: info.group, pid, caps: Mutex::new(Value::Null), settings });
+        let srv = Arc::new(Server { stdin: Mutex::new(stdin), child: Mutex::new(child), remote, next: AtomicI64::new(1), pending: pending.clone(), docs: Default::default(), lost_seen: Default::default(), asked: Default::default(), label: info.label, stopping: Default::default(), group: info.group, pid, caps: Mutex::new(Value::Null), settings });
         // read the server's messages
-        let (s2, tx2, key2, me) = (Arc::downgrade(&srv), tx.clone(), key.clone(), self.clone());
+        let (s2, tx2, key2, me, asked) = (Arc::downgrade(&srv), tx.clone(), key.clone(), self.clone(), srv.asked.clone());
         std::thread::spawn(move || {
             let mut r = BufReader::new(stdout);
             loop {
@@ -394,7 +597,12 @@ impl Hub {
                 let m = match &rid { Some(id) => map_uris(m, &|u| u.strip_prefix("file:///").map(|r| format!("file:///tern-remote/{id}/{r}"))), None => m };
                 let method = m["method"].as_str().unwrap_or("");
                 if let (Some(id), "") = (m["id"].as_i64(), method) { // a response
-                    if let Some(w) = pending.lock().unwrap().remove(&id) { let _ = w.send(if m.get("error").is_some() { Err(m["error"]["message"].as_str().unwrap_or("error").to_string()) } else { Ok(m["result"].clone()) }); }
+                    let ctx = asked.lock().unwrap().remove(&id);
+                    if let Some(w) = pending.lock().unwrap().remove(&id) { let _ = w.send(if m.get("error").is_some() { Err(m["error"]["message"].as_str().unwrap_or("error").to_string()) } else {
+                        let mut r = m["result"].clone();
+                        // (0.9.1 review) edits made for an older text than the editor's are never applied
+                        match ctx { Some((uri, v, method)) => { let now = s2.upgrade().and_then(|s| s.docs.lock().unwrap().get(&uri).map(|d| d.version)); answer_for_version(method, &mut r, &uri, v, now) } None => Ok(r) }
+                    }); }
                     continue
                 }
                 if method == "textDocument/publishDiagnostics" { if let Ok(p) = serde_json::from_value::<lsp_types::PublishDiagnosticsParams>(m["params"].clone()) {
@@ -422,6 +630,9 @@ impl Hub {
                 "definition": {"linkSupport": true},
                 "typeDefinition": {"linkSupport": true},
                 "formatting": {"dynamicRegistration": false},
+                // (0.9.1) Call Hierarchy and inlay hints (type and parameter names drawn in the text)
+                "callHierarchy": {"dynamicRegistration": false},
+                "inlayHint": {"dynamicRegistration": false},
                 "codeAction": {"codeActionLiteralSupport": {"codeActionKind": {"valueSet": ["", "quickfix", "refactor", "refactor.extract", "refactor.inline", "refactor.rewrite", "source", "source.organizeImports", "source.fixAll"]}}, "resolveSupport": {"properties": ["edit"]}, "dataSupport": true, "isPreferredSupport": true},
                 "publishDiagnostics": {"relatedInformation": false},
             },
@@ -468,6 +679,13 @@ impl Hub {
             }
         }
         let _ = tx.unbounded_send(Event::Status(key.to_string(), String::new(), Status::Stopped));
+    }
+    /// (0.9.1 review) Whether a helper's edits of an open file apply to the editor's `text`: every server that has it
+    /// open was told this text (no edit waits to be sent), and a version the edits name is one a server has now.
+    /// False: the edits were made for an older text; applying them would corrupt the file.
+    pub fn edit_fits(&self, path: &str, text: &str, version: Option<i64>) -> bool {
+        let all: Vec<Arc<Server>> = self.servers.lock().unwrap().values().filter(|s| s.has(path)).cloned().collect();
+        all.iter().all(|s| s.edits_fit(path, text, None)) && version.is_none_or(|_| all.is_empty() || all.iter().any(|s| s.edits_fit(path, text, version)))
     }
     /// The running server for a file of any project (the deepest project folder that holds it).
     pub fn server_of(&self, path: &str) -> Option<Arc<Server>> {
@@ -590,16 +808,73 @@ def occ(text, w):
     return out
 def path(u): return unquote(u[len('file://'):])
 def uri(p): return 'file://' + quote(p)
+def at(text, pos):
+    ls = text.split('\n'); ln = min(pos['line'], len(ls) - 1)
+    return sum(len(l) + 1 for l in ls[:ln]) + idx(ls[ln], pos['character'])
+def defs_of(w):
+    out = []
+    for u, t in docs.items():
+        for n, l in enumerate(t.split('\n')):
+            mm = re.search(r'function\s+' + re.escape(w) + r'(?!\w)', l)
+            if w and mm: out.append((u, n, u16(l[:mm.end() - len(w)]), u16(l[:mm.end()])))
+    return out
+def item(w, d):
+    u, n, a, b = d; r = {'start': {'line': n, 'character': a}, 'end': {'line': n, 'character': b}}
+    return {'name': w, 'kind': 12, 'uri': u, 'range': r, 'selectionRange': r, 'detail': os.path.basename(path(u))}
+def caller_at(t, n):
+    ls = t.split('\n')
+    for k in range(n, -1, -1):
+        mm = re.search(r'function\s+(\w+)', ls[k])
+        if mm: return mm.group(1)
+    return None
 while True:
     m = read(); meth = m.get('method'); p = m.get('params') or {}
     td = p.get('textDocument') or {}
     log({'m': meth, 'uri': td.get('uri'), 'changes': p.get('changes') if meth == 'workspace/didChangeWatchedFiles' else None, 'text': td.get('text')})
     if meth == 'initialize':
-        root = path(p['rootUri']); send({'jsonrpc': '2.0', 'id': m['id'], 'result': {'capabilities': {'definitionProvider': True, 'renameProvider': True, 'referencesProvider': True, 'codeActionProvider': True, 'documentFormattingProvider': True, 'typeDefinitionProvider': True}}})
+        sync = 1 if os.path.exists(os.path.join(os.path.dirname(LOG), 'sync-full')) else 2
+        root = path(p['rootUri']); send({'jsonrpc': '2.0', 'id': m['id'], 'result': {'capabilities': {'textDocumentSync': {'openClose': True, 'change': sync}, 'definitionProvider': True, 'renameProvider': True, 'referencesProvider': True, 'codeActionProvider': True, 'documentFormattingProvider': True, 'typeDefinitionProvider': True, 'callHierarchyProvider': True, 'inlayHintProvider': True}}})
     elif meth == 'textDocument/didOpen':
         docs[td['uri']] = td['text']
         send({'jsonrpc': '2.0', 'method': 'textDocument/publishDiagnostics', 'params': {'uri': uri(path(td['uri'])), 'diagnostics': [{'range': {'start': {'line': 0, 'character': 0}, 'end': {'line': 0, 'character': 1}}, 'message': 'seen'}]}})
-    elif meth == 'textDocument/didChange': docs[td['uri']] = p['contentChanges'][-1]['text']
+    elif meth == 'textDocument/didChange':
+        t = docs.get(td['uri'], '')
+        for c in p['contentChanges']:
+            if 'range' in c: a = at(t, c['range']['start']); b = at(t, c['range']['end']); t = t[:a] + c['text'] + t[b:]
+            else: t = c['text']
+        docs[td['uri']] = t
+        log({'m': 'applied', 'uri': td['uri'], 'doc': t, 'ranged': all('range' in c for c in p['contentChanges']), 'sent': sum(len(c['text']) for c in p['contentChanges']), 'version': td.get('version')})
+    elif meth == 'textDocument/prepareCallHierarchy':
+        w = word(docs.get(td['uri'], ''), p['position']['line'], p['position']['character'])
+        send({'jsonrpc': '2.0', 'id': m['id'], 'result': [item(w, d) for d in defs_of(w)[:1]]})
+    elif meth == 'callHierarchy/incomingCalls':
+        w = p['item']['name']; got = {}
+        for u, t in docs.items():
+            for n, l in enumerate(t.split('\n')):
+                for mm in re.finditer(r'(?<![\w$>])' + re.escape(w) + r'\(', l):
+                    if re.search(r'function\s+$', l[:mm.start()]): continue
+                    c = caller_at(t, n)
+                    if c: got.setdefault(c, []).append({'start': {'line': n, 'character': u16(l[:mm.start()])}, 'end': {'line': n, 'character': u16(l[:mm.start()]) + len(w)}})
+        send({'jsonrpc': '2.0', 'id': m['id'], 'result': [{'from': item(c, defs_of(c)[0]), 'fromRanges': r} for c, r in got.items() if defs_of(c)]})
+    elif meth == 'callHierarchy/outgoingCalls':
+        w = p['item']['name']; got = {}
+        for u, n0, _, _ in defs_of(w)[:1]:
+            ls = docs[u].split('\n')
+            for n in range(n0 + 1, len(ls)):
+                if re.search(r'function\s+\w', ls[n]): break
+                for mm in re.finditer(r'(\w+)\(', ls[n]):
+                    c = mm.group(1)
+                    if defs_of(c): got.setdefault(c, []).append({'start': {'line': n, 'character': u16(ls[n][:mm.start()])}, 'end': {'line': n, 'character': u16(ls[n][:mm.start()]) + len(c)}})
+        send({'jsonrpc': '2.0', 'id': m['id'], 'result': [{'to': item(c, defs_of(c)[0]), 'fromRanges': r} for c, r in got.items()]})
+    elif meth == 'textDocument/inlayHint':
+        # a parameter name before a number given to a call, a type after a variable given a number
+        ls = docs.get(td['uri'], '').split('\n'); r = p['range']; res = []
+        log({'m': 'inlay-range', 'range': r})
+        for n in range(r['start']['line'], min(r['end']['line'] + 1, len(ls))):
+            l = ls[n]
+            for mm in re.finditer(r'\w+\((\d+)', l): res.append({'position': {'line': n, 'character': u16(l[:mm.start(1)])}, 'label': 'n:', 'kind': 2, 'paddingRight': True})
+            for mm in re.finditer(r'\$(\w+) = \d', l): res.append({'position': {'line': n, 'character': u16(l[:mm.end(1)])}, 'label': ': int', 'kind': 1})
+        send({'jsonrpc': '2.0', 'id': m['id'], 'result': res})
     elif meth == 'textDocument/didClose': docs.pop(td['uri'], None)
     elif meth == 'test/crash': sys.exit(3)
     elif meth == 'exit': sys.exit(0)
@@ -625,6 +900,12 @@ while True:
     elif meth == 'textDocument/references':
         w = word(docs.get(td['uri'], ''), p['position']['line'], p['position']['character'])
         send({'jsonrpc': '2.0', 'id': m['id'], 'result': [{'uri': u, 'range': r} for u, t in docs.items() for r in occ(t, w)]})
+    elif meth == 'textDocument/codeAction' and 'source.organizeImports' in (p.get('context') or {}).get('only', []):
+        # (0.9.1) Organize Imports "sorts" by turning every `UNSORTED` into `SORTED`
+        t = docs.get(td['uri'], ''); ed = []
+        for n, l in enumerate(t.split('\n')):
+            for mm in re.finditer(r'UNSORTED', l): ed.append({'range': {'start': {'line': n, 'character': u16(l[:mm.start()])}, 'end': {'line': n, 'character': u16(l[:mm.end()])}}, 'newText': 'SORTED'})
+        send({'jsonrpc': '2.0', 'id': m['id'], 'result': [{'title': 'Organize Imports', 'kind': 'source.organizeImports', 'edit': {'changes': {td['uri']: ed}}}] if ed else []})
     elif meth == 'textDocument/codeAction':
         # a quick fix for every `oops` on the asked lines: replace it with `fixed`
         t = docs.get(td['uri'], ''); r = p['range']; res = []
@@ -822,6 +1103,96 @@ mod tests {
         assert!(hub.server(&root, &a, &tx).is_none());
         assert_eq!(hub.status.lock().unwrap().get(&format!("{root}::php")).map(|x| x.1.clone()), Some(Status::Off));
         let _ = std::fs::remove_dir_all(bin.parent().unwrap());
+    }
+    /// 0.9.1: an edit reaches the server as the range that changed (not the whole file every time), counted the way
+    /// servers count (UTF-16 columns, `\r\n` one line break); applying it to the old text gives the new one.
+    #[test]
+    fn an_edit_is_the_range_that_changed() {
+        let apply = |old: &str, c: &Value| -> String {
+            let line_start = |t: &str, l: u64| -> usize { let mut n = 0; let mut i = 0; let b = t.as_bytes(); while n < l && i < b.len() { if b[i] == b'\n' { n += 1; } else if b[i] == b'\r' && b.get(i + 1) != Some(&b'\n') { n += 1; } i += 1; } i };
+            let off = |t: &str, p: &Value| { let s = line_start(t, p["line"].as_u64().unwrap()); let mut u = 0u64; let mut o = s; for ch in t[s..].chars() { if u >= p["character"].as_u64().unwrap() || ch == '\n' || ch == '\r' { break } u += ch.len_utf16() as u64; o += ch.len_utf8(); } o };
+            let (a, b) = (off(old, &c["range"]["start"]), off(old, &c["range"]["end"]));
+            format!("{}{}{}", &old[..a], c["text"].as_str().unwrap(), &old[b..])
+        };
+        for (old, new) in [("abc\ndef\n", "abc\ndXef\n"), ("hello", "hello world"), ("a😀b\nc", "a😀Xb\nc"), ("one\r\ntwo\r\n", "one\r\nTWO\r\n"), ("x\r\ny", "x\ny"), ("x\ny", "x\r\ny"), ("aaaa", "aa"), ("", "new"), ("gone", ""), ("üü", "üöü"), ("l1\nl2\nl3\n", "l1\nl3\n")] {
+            let c = text_change(old, new).unwrap_or_else(|| panic!("{old:?}"));
+            assert_eq!(apply(old, &c), new, "{old:?} → {new:?}: {c}");
+        }
+        assert!(text_change("same", "same").is_none());
+        let c = text_change("<?php\n$a = 1;\n", "<?php\n$ab = 1;\n").unwrap();
+        assert_eq!((c["range"]["start"]["line"].as_u64(), c["range"]["start"]["character"].as_u64(), c["text"].as_str()), (Some(1), Some(2), Some("b")), "one letter: {c}");
+        let c = text_change("😀a", "😀ba").unwrap();
+        assert_eq!(c["range"]["start"]["character"], 2, "an emoji is 2 UTF-16 units");
+    }
+    /// 0.9.1: a server that takes ranges gets only what changed, in order; one that takes only whole texts (Full)
+    /// keeps getting the whole text. Its copy stays the editor's text either way.
+    #[test]
+    fn servers_get_ranges_when_they_take_them() {
+        for full in [false, true] {
+            let bin = fake::server(if full { "sync-full" } else { "sync-inc" });
+            if full { std::fs::write(bin.with_file_name("sync-full"), "").unwrap(); }
+            let dir = std::fs::canonicalize(bin.parent().unwrap()).unwrap().join("proj"); std::fs::create_dir_all(&dir).unwrap();
+            let root = dir.to_string_lossy().to_string(); let a = format!("{root}/a.php");
+            let hub = Arc::new(Hub::default()); hub.off.store(true, Ordering::Relaxed); *hub.test_bin.lock().unwrap() = Some(bin.clone());
+            let (tx, mut rx) = futures::channel::mpsc::unbounded();
+            let srv = started(&hub, &root, &a, &tx).expect("started");
+            for _ in 0..300 { if !srv.caps.lock().unwrap().is_null() { break } std::thread::sleep(std::time::Duration::from_millis(10)); }
+            while let Ok(Some(_)) = rx.try_next() {}
+            assert_eq!(srv.incremental(), !full);
+            let mut text = String::from("<?php\nfunction greet() {}\n");
+            text.push_str(&"// filler line\n".repeat(200));
+            srv.sync(&a, "php", &text);
+            // typing: a letter at a time, a paste, a deleted line
+            let mut t = text.clone();
+            for (i, ch) in "abc".chars().enumerate() { t.insert(6 + i, ch); srv.sync(&a, "php", &t); }
+            t = t.replacen("greet", "greet_all", 1); srv.sync(&a, "php", &t);
+            t = t.replacen("// filler line\n", "", 1); srv.sync(&a, "php", &t);
+            let l = fake::wait(&bin, "the last edit", |l| l.iter().filter(|m| m["m"] == "applied").count() == 5);
+            let applied: Vec<&Value> = l.iter().filter(|m| m["m"] == "applied").collect();
+            assert_eq!(applied.last().unwrap()["doc"].as_str(), Some(t.as_str()), "the server's copy is the editor's text");
+            assert_eq!(applied.iter().map(|m| m["version"].as_i64().unwrap()).collect::<Vec<_>>(), vec![2, 3, 4, 5, 6], "in order");
+            if full { assert!(applied.iter().all(|m| m["ranged"] == false && m["sent"].as_u64().unwrap() > 3000), "Full: the whole text every time"); }
+            else { assert!(applied.iter().all(|m| m["ranged"] == true && m["sent"].as_u64().unwrap() < 10), "only the edit: {applied:?}"); }
+            hub.stop_root(None);
+            let _ = std::fs::remove_dir_all(bin.parent().unwrap());
+        }
+    }
+    /// 0.9.1: Cancel stops a helper's set-up at once (also when another project waits for it), the language says
+    /// "not set up here" again, nothing half-installed counts, and it is not set up again by itself (Install does).
+    #[test]
+    fn cancel_stops_a_setup_and_it_is_not_started_again_by_itself() {
+        let d = std::env::temp_dir().join(format!("tern-lsp-cancel-{}", std::process::id())); let _ = std::fs::remove_dir_all(&d);
+        let (bin, servers, proj) = (d.join("bin"), d.join("servers"), d.join("proj"));
+        for x in [&bin, &servers, &proj] { std::fs::create_dir_all(x).unwrap(); }
+        use std::os::unix::fs::PermissionsExt;
+        // a slow npm that would make the program at the very end
+        for (n, body) in [("node", "echo v20.0.0"), ("npm", "mkdir -p \"$3/node_modules/.bin\"; echo started > \"$3/npm-started\"; sleep 8; printf '#!/bin/sh\\n' > \"$3/node_modules/.bin/yaml-language-server\"; chmod +x \"$3/node_modules/.bin/yaml-language-server\"")] { let p = bin.join(n); std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap(); std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap(); }
+        let path_env = format!("{}:/usr/bin:/bin", bin.to_string_lossy());
+        let root = std::fs::canonicalize(&proj).unwrap().to_string_lossy().to_string(); let f = format!("{root}/a.yaml");
+        let hub = Arc::new(Hub::default()); hub.auto_install.store(true, Ordering::Relaxed);
+        *hub.test_install.lock().unwrap() = Some((servers.clone(), path_env));
+        let (tx, mut rx) = futures::channel::mpsc::unbounded();
+        assert!(hub.server(&root, &f, &tx).is_none());
+        let key = format!("{root}::yaml");
+        let state = |h: &Hub| h.status.lock().unwrap().get(&key).map(|x| x.1.clone());
+        for _ in 0..300 { if servers.join("npm-started").exists() && matches!(state(&hub), Some(Status::Installing(_))) { break } std::thread::sleep(std::time::Duration::from_millis(20)); }
+        assert!(matches!(state(&hub), Some(Status::Installing(_))), "{:?}", state(&hub));
+        let t0 = std::time::Instant::now();
+        hub.cancel_install(&root, "yaml");
+        for _ in 0..300 { if matches!(state(&hub), Some(Status::Missing(_))) { break } std::thread::sleep(std::time::Duration::from_millis(20)); }
+        assert!(matches!(state(&hub), Some(Status::Missing(_))), "not set up here again: {:?}", state(&hub));
+        assert!(t0.elapsed() < std::time::Duration::from_secs(5), "stopped at once, not after npm ended ({:?})", t0.elapsed());
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(!servers.join("node_modules/.bin/yaml-language-server").exists(), "the stopped npm made nothing");
+        assert!(crate::core::lsp_recipes::find_with("yaml", &root, "", &servers, "/usr/bin:/bin").is_err(), "nothing counts as installed");
+        // not again by itself: the next file of the language (after the wait for a missing one) does not start it
+        hub.since.lock().unwrap().insert(key.clone(), std::time::Instant::now() - MISSING_RETRY);
+        while let Ok(Some(_)) = rx.try_next() {}
+        assert!(hub.server(&root, &f, &tx).is_none());
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        assert!(!matches!(state(&hub), Some(Status::Installing(_))), "not set up again by itself");
+        assert!(!hub.cancelled.lock().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&d);
     }
     /// Audit 3.K: Settings looked for every server (rustup for Rust, ~45 ms) at every redraw.
     #[test]

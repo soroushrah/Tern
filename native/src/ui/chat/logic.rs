@@ -818,6 +818,8 @@ impl Workspace {
                 cx.notify(); return
             }
         };
+        // (0.9.1) Claude is about to edit a file: Local History keeps it as it is, labelled (core/localhistory.rs)
+        if line.contains("\"tool_use\"") { if let Some(root) = self.proj_of(&id).map(|p| p.root.clone()) { crate::core::localhistory::claude_line(&line, &root); } }
         if line.contains("\"control_response\"") {
             if let Ok(j) = serde_json::from_str::<Value>(&line) {
                 let rid = j["response"]["request_id"].as_str().unwrap_or("").to_string();

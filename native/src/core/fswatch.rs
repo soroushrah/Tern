@@ -55,6 +55,8 @@ fn note(root: &str, paths: Vec<std::path::PathBuf>, rescan: bool) {
         if !e.woken && (e.git > 0 || !e.paths.is_empty() || e.lost > 0) { e.woken = true; wake = true; }
     }
     if !listed.is_empty() || rescan { super::findex::changed(root, &listed, rescan); }
+    // (0.9.1) Local History keeps each changed file as it is now (in the background, here where the project is)
+    if !rescan { super::localhistory::noticed(root, &listed); }
     if wake { if let Some(f) = WAKE.lock().unwrap().as_ref() { f(root); } }
 }
 

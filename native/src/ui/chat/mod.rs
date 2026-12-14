@@ -88,7 +88,9 @@ pub struct PaneUi {
     pub plan_fb: HashMap<String, Entity<InputState>>,
     pub chord_x: u64,
     pub vim_normal: bool, pub vim_pending: bool,
-    pub files: Option<Vec<String>>,
+    /// (0.9.1) the @ list: the answer shown (for what followed the @: each file, relative, with its matched letters),
+    /// what was asked last (an older answer is dropped), and its scroll (the selected row kept in view)
+    pub mention: Option<(String, Vec<(String, Vec<u32>)>)>, pub mention_ask: Option<String>, pub fm_scroll: gpui_kit::ScrollHandle,
     pub folder_menu: bool,
     /// this pane's own text selection: a drag in one chat never selects in the one beside it
     pub sel_scope: gpui_base::TextSelectionScopeId,
@@ -206,7 +208,7 @@ impl Workspace {
         });
         self.panes_ui.insert(sid.to_string(), PaneUi { input, scroller, list: cx.new(|_| ChatList::default()), rows: Rc::new(vec![]), fps: vec![], ui_ver: 0, seen_ver: 0, tapped: None, press: None, hover_msg: None, press_hover: None, pending_text: RefCell::new(None), open: HashMap::new(), expand_all: false, focus_mode: false,
             find: None, find_only: false, find_cur: 0, agent: None, task: None, sel: 0, dismissed: false, menu_key: String::new(), hist_idx: -1, hist_draft: String::new(), imgs: vec![], improving: false, undo_text: None,
-            hide_changed: 0, show_done: false, screen: None, picker: None, ask: HashMap::new(), ask_inputs: HashMap::new(), plan_fb: HashMap::new(), chord_x: 0, vim_normal: false, vim_pending: false, files: None, folder_menu: false, status_line: String::new(), status_key: (u64::MAX, Status::Idle),
+            hide_changed: 0, show_done: false, screen: None, picker: None, ask: HashMap::new(), ask_inputs: HashMap::new(), plan_fb: HashMap::new(), chord_x: 0, vim_normal: false, vim_pending: false, mention: None, mention_ask: None, fm_scroll: Default::default(), folder_menu: false, status_line: String::new(), status_key: (u64::MAX, Status::Idle),
             screen_input: None, admin: Default::default(), screen_data: None, placeholder: "Ask Claude…", _subs: vec![sub], comp_w: Rc::new(std::cell::Cell::new(0.)), more_menu: false, sel_scope: gpui_base::TextSelectionScopeId::new() });
     }
     fn ui(&mut self, sid: &str) -> Option<&mut PaneUi> { self.panes_ui.get_mut(sid) }
@@ -328,21 +330,48 @@ impl Workspace {
         v.extend(all.iter().filter(|c| !c.0.to_lowercase().starts_with(&q) && c.0.to_lowercase().contains(&q)).cloned());
         v.truncate(12); v
     }
-    fn file_items(&mut self, sid: &str) -> Vec<String> {
+    /// The @ list for what follows an @ in the box: the files ranked where the project is (core/findex.rs, as Go to
+    /// File: here in the background, or on the machine that has it, which sends only the top rows). The answer for the
+    /// last thing typed shows until the next one comes; nothing waits here.
+    fn file_items(&mut self, sid: &str, cx: &mut Context<Self>) -> Vec<(String, Vec<u32>)> {
         let text = self.draft(sid);
         let re = regex::Regex::new(r"(?:^|\s)@([^\s@]*)$").unwrap();
-        let Some(at) = re.captures(&text).map(|c| c[1].to_lowercase()) else { return vec![] };
-        if self.panes_ui.get(sid).is_some_and(|u| u.dismissed) { return vec![] }
+        let Some(at) = re.captures(&text).map(|c| c[1].to_string()) else { return vec![] };
+        let Some(u) = self.panes_ui.get(sid) else { return vec![] };
+        if u.dismissed { return vec![] }
+        let have = u.mention.as_ref().is_some_and(|m| m.0 == at);
+        if !have && u.mention_ask.as_deref() != Some(at.as_str()) { self.mention_ask(sid, at, cx); }
+        self.panes_ui.get(sid).and_then(|u| u.mention.as_ref().map(|m| m.1.clone())).unwrap_or_default()
+    }
+    fn mention_ask(&mut self, sid: &str, q: String, cx: &mut Context<Self>) {
         let cwd = self.cwd_for(sid);
-        // a project on another Mac: its file list is asked for once and comes a moment later (never waited for here)
-        if crate::core::remote::is_remote(&cwd) && self.panes_ui.get(sid).is_some_and(|u| u.files.is_none()) { if let Some(u) = self.ui(sid) { u.files = Some(vec![]); } crate::core::remote::files_async(sid, &cwd); }
-        if self.panes_ui.get(sid).is_some_and(|u| u.files.is_none()) {
-            let all = crate::core::files::search_files(&cwd, 200_000).into_iter().map(|f| f.strip_prefix(&format!("{cwd}/")).map(String::from).unwrap_or(f)).collect();
-            if let Some(u) = self.ui(sid) { u.files = Some(all); }
-        }
-        let files = self.panes_ui.get(sid).and_then(|u| u.files.clone()).unwrap_or_default();
-        let mut v: Vec<String> = files.into_iter().filter(|f| f.to_lowercase().contains(&at)).collect();
-        v.sort_by_key(|f| (f.to_lowercase().find(&at).unwrap_or(0), f.len())); v.truncate(8); v
+        let scope = self.search_scope(false);
+        // the project's open and recent files first (as Go to File), when the chat works in the project's folder
+        let rel = |f: &str| f.strip_prefix(&format!("{cwd}/")).map(str::to_string);
+        let ask = match self.project().filter(|p| p.root == cwd) {
+            Some(p) => crate::core::findex::Ask { q: q.clone(), tab: "files".into(), n: 50, open: p.tabs.iter().filter_map(|t| rel(&t.path)).collect(), recent: p.recent.iter().filter_map(|r| rel(r)).collect(), current: p.active.as_deref().and_then(rel) },
+            None => crate::core::findex::Ask { q: q.clone(), tab: "files".into(), n: 50, ..Default::default() },
+        };
+        if let Some(u) = self.ui(sid) { u.mention_ask = Some(q.clone()); }
+        let sid = sid.to_string();
+        cx.spawn(async move |w, cx| loop {
+            let r = { let (c, a) = (cwd.clone(), ask.clone()); cx.background_executor().spawn(async move { crate::core::findex::mention_any(&c, scope, &a) }).await };
+            let again = w.update(cx, |w, cx| {
+                let Some(u) = w.ui(&sid) else { return false };
+                if u.mention_ask.as_deref() != Some(q.as_str()) { return false }
+                let (rows, indexing) = match r {
+                    Ok(v) => (v["files"].as_array().into_iter().flatten().filter_map(|x| Some((x["path"].as_str()?.to_string(), serde_json::from_value(x["hl"].clone()).unwrap_or_default()))).collect::<Vec<_>>(), v["state"] == "indexing"),
+                    Err(_) => (vec![], false),
+                };
+                // (still reading the project: what is found so far, and asked again in a moment)
+                if !(indexing && rows.is_empty() && u.mention.is_some()) { u.mention = Some((q.clone(), rows)); }
+                if u.sel >= u.mention.as_ref().map(|m| m.1.len()).unwrap_or(0) { u.sel = 0; }
+                cx.notify();
+                indexing
+            }).unwrap_or(false);
+            if !again { return }
+            cx.background_executor().timer(std::time::Duration::from_millis(150)).await;
+        }).detach();
     }
     fn history(&self, sid: &str) -> Vec<String> { let mut out: Vec<String> = vec![]; for m in self.sess(sid).map(|s| s.convo.msgs.as_slice()).unwrap_or(&[]) { if let Msg::User { text, .. } = m { if !text.trim().is_empty() && out.last() != Some(text) { out.push(text.clone()); } } } out }
     fn toggle_mode(&mut self, sid: &str, cx: &mut Context<Self>) {
@@ -467,7 +496,7 @@ impl Workspace {
         }).detach();
     }
     fn composer_key(&mut self, sid: &str, key: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let items = self.slash_items(sid); let fitems = self.file_items(sid);
+        let items = self.slash_items(sid); let fitems: Vec<String> = self.file_items(sid, cx).into_iter().map(|x| x.0).collect();
         let busy = self.sess(sid).is_some_and(is_busy);
         let (sel, ghost) = { let s = self.sess(sid); let u = self.panes_ui.get(sid); (u.map(|u| u.sel).unwrap_or(0), s.and_then(|s| s.convo.suggestion.clone()).filter(|_| !busy && self.draft(sid).is_empty() && u.is_some_and(|u| u.imgs.is_empty()))) };
         let mut handled = true;
@@ -476,7 +505,7 @@ impl Workspace {
             "right" | "tab" if ghost.is_some() => { let g = ghost.unwrap(); self.set_text(sid, &g, window, cx); if let Some(s) = self.sess_mut(sid) { s.convo.suggestion = None; } }
             "down" | "up" | "tab" | "enter" | "esc" if !fitems.is_empty() => {
                 let n = fitems.len();
-                match key { "down" => { if let Some(u) = self.ui(sid) { u.sel = (sel + 1) % n; } } "up" => { if let Some(u) = self.ui(sid) { u.sel = (sel + n - 1) % n; } } "esc" => { if let Some(u) = self.ui(sid) { u.dismissed = true; } }
+                match key { "down" => { if let Some(u) = self.ui(sid) { u.sel = (sel + 1) % n; u.fm_scroll.scroll_to_item(u.sel); } } "up" => { if let Some(u) = self.ui(sid) { u.sel = (sel + n - 1) % n; u.fm_scroll.scroll_to_item(u.sel); } } "esc" => { if let Some(u) = self.ui(sid) { u.dismissed = true; } }
                     _ => { let f = fitems[sel.min(n - 1)].clone(); let t = regex::Regex::new(r"@([^\s@]*)$").unwrap().replace(&self.draft(sid), format!("@{f} ")).to_string(); self.set_text(sid, &t, window, cx); } }
             }
             "esc" if self.saved.settings.vim_input && self.panes_ui.get(sid).is_some_and(|u| !u.vim_normal) => { if let Some(u) = self.ui(sid) { u.vim_normal = true; u.vim_pending = false; } }
@@ -866,7 +895,7 @@ impl Workspace {
 
     fn dock(&mut self, t: &Theme, p: &crate::core::store::Project, s: &Session, multi: bool, focused: bool, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let sid = s.id.clone();
-        let items = self.slash_items(&sid); let fitems = self.file_items(&sid);
+        let items = self.slash_items(&sid); let fitems = self.file_items(&sid, cx);
         let u = &self.panes_ui[&sid];
         let sel = u.sel; let show_done = u.show_done; let hide_changed = u.hide_changed; let imgs = u.imgs.clone(); let improving = u.improving; let undo = u.undo_text.clone(); let expand = u.expand_all; let status_line = u.status_line.clone();
         let input = u.input.clone(); let input_focused = gpui_kit::Focusable::focus_handle(input.read(cx), cx).contains_focused(window, cx);
@@ -898,15 +927,19 @@ impl Workspace {
                     .child(div().flex().gap(px(3.)).child(kbd(t, "↑↓")).child("navigate")).child(div().flex().gap(px(3.)).child(kbd(t, "⏎")).child("select")).child(div().flex().gap(px(3.)).child(kbd(t, "esc")).child("close")).child(div().flex_1()).child(format!("{n} command{}", if n > 1 { "s" } else { "" }))));
         }
         if !fitems.is_empty() {
-            let list = fitems.iter().enumerate().map(|(i, f)| { let on = i == sel; let (s1, s2, f2) = (sid.clone(), sid.clone(), f.clone());
-                div().id(SharedString::from(format!("fmi-{i}"))).flex().items_center().gap(px(12.)).px(px(10.)).py(px(6.)).rounded(px(10.)).when(on, |d| d.bg(t.clay.opacity(0.16)))
+            let list = fitems.iter().enumerate().map(|(i, (f, hl))| { let on = i == sel; let (s1, s2, f2) = (sid.clone(), sid.clone(), f.clone());
+                let base = f.rsplit('/').next().unwrap_or("").to_string(); let from = f.chars().count() - base.chars().count();
+                div().id(SharedString::from(format!("fmi-{i}"))).relative().child(probe(format!("fmi-{i}"))).flex_none().flex().items_center().gap(px(12.)).px(px(10.)).py(px(6.)).rounded(px(10.)).when(on, |d| d.bg(t.clay.opacity(0.16)))
                     .child(div().size(px(30.)).rounded(px(9.)).flex().items_center().justify_center().font_family(MONO).text_color(t.clay).bg(t.clay.opacity(0.14)).child("@"))
-                    .child(div().flex_1().min_w_0().flex().flex_col().child(div().font_weight(FontWeight::SEMIBOLD).child(f.rsplit('/').next().unwrap_or("").to_string())).child(div().text_size(px(13.)).text_color(t.mu).overflow_hidden().whitespace_nowrap().text_ellipsis().child(f.clone())))
+                    // the typed letters bold, as in Go to File
+                    .child(div().flex_1().min_w_0().flex().flex_col().child(div().font_weight(FontWeight::SEMIBOLD).child(crate::ui::search::hl_text(&base, hl, from, t))).child(div().text_size(px(13.)).text_color(t.mu).overflow_hidden().whitespace_nowrap().text_ellipsis().child(crate::ui::search::hl_text(f, hl, 0, t))))
                     .on_mouse_move(cx.listener(move |w, _, _, cx| { if let Some(u) = w.ui(&s1) { if u.sel != i { u.sel = i; cx.notify(); } } }))
                     .on_click(cx.listener(move |w, _, window, cx| { let t = regex::Regex::new(r"@([^\s@]*)$").unwrap().replace(&w.draft(&s2), format!("@{f2} ")).to_string(); w.set_text(&s2, &t, window, cx); }))
             }).collect::<Vec<_>>();
             let sd = sid.clone();
-            d = d.child(div().absolute().occlude().on_mouse_down_out(cx.listener(move |w, _, _, cx| { if let Some(u) = w.ui(&sd) { u.dismissed = true; } cx.notify(); })).left(px(10.)).right(px(10.)).bottom(px(if multi { 60. } else { 130. })).flex().flex_col().p(px(6.)).bg(t.modal).border_1().border_color(t.bd2).rounded(px(14.)).shadow_lg().children(list));
+            let scroll = self.panes_ui[&sid].fm_scroll.clone();
+            d = d.child(div().absolute().occlude().on_mouse_down_out(cx.listener(move |w, _, _, cx| { if let Some(u) = w.ui(&sd) { u.dismissed = true; } cx.notify(); })).left(px(10.)).right(px(10.)).bottom(px(if multi { 60. } else { 130. })).max_h(px(360.)).flex().flex_col().bg(t.modal).border_1().border_color(t.bd2).rounded(px(14.)).shadow_lg().overflow_hidden()
+                .child(div().id("fmlist").flex().flex_col().p(px(6.)).overflow_y_scroll().track_scroll(&scroll).children(list)));
         }
         // background tasks; an agent's own task shows once, as the agent (below)
         let agent_tasks: std::collections::HashSet<String> = collect_agents(&s.convo.msgs).iter().filter_map(|a| a.agent.as_ref().and_then(|x| x.task_id.clone())).collect();

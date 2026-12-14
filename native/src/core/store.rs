@@ -69,6 +69,10 @@ pub struct Project {
     #[serde(skip)] pub git: HashMap<String, String>, #[serde(skip)] pub branch: Option<String>, #[serde(skip)] pub touched: Vec<String>, #[serde(skip)] pub sel_dir: Option<String>,
     /// (0.8.5) the "Install dependencies" bar was dismissed for this state of the lockfile (packages.rs Manager.sig)
     #[serde(rename = "depsDismissed", default, skip_serializing_if = "String::is_empty")] pub deps_dismissed: String,
+    /// (0.9.1) the editor split into groups (Split Right / Down): the other groups' tabs (core/editx.rs)
+    #[serde(rename = "editorSplit", default, skip_serializing_if = "Option::is_none")] pub editor_split: Option<crate::core::editx::EditorSplit>,
+    /// (0.9.1) bookmarks in code (Toggle Bookmark): file and line
+    #[serde(default, skip_serializing_if = "Vec::is_empty")] pub bookmarks: Vec<crate::core::editx::Bookmark>,
     /// (before 0.8.5) the project's JDK / Android SDK path: moved into its runtimes (core/runtimes.rs) where it is
     #[serde(rename = "javaHome", default, skip_serializing_if = "Option::is_none")] pub java_home: Option<String>, #[serde(rename = "androidHome", default, skip_serializing_if = "Option::is_none")] pub android_home: Option<String>, #[serde(rename = "webBuild", default, skip_serializing_if = "Option::is_none")] pub web_build: Option<String>,
 }
@@ -79,7 +83,9 @@ pub struct Settings {
     pub theme: String, #[serde(rename = "fontSize")] pub font_size: f32, #[serde(rename = "claudeMode")] pub claude_mode: String,
     #[serde(rename = "claudeEngine", default)] pub claude_engine: Option<String>, #[serde(rename = "cliLive", default)] pub cli_live: Option<bool>,
     #[serde(rename = "copyOnSelect", default = "yes")] pub copy_on_select: bool, #[serde(rename = "autoSave", default = "yes")] pub auto_save: bool,
-    #[serde(rename = "formatOnSave", default)] pub format_on_save: bool, #[serde(default)] pub model: String, #[serde(default)] pub effort: String,
+    #[serde(rename = "formatOnSave", default)] pub format_on_save: bool,
+    /// (0.9.1) search leaves out what .gitignore lists (VS Code's way; off: as JetBrains, everything but build folders)
+    #[serde(rename = "searchSkipGitignored", default)] pub search_skip_gitignored: bool, #[serde(default)] pub model: String, #[serde(default)] pub effort: String,
     #[serde(rename = "keepWarmMin", default = "warm")] pub keep_warm_min: u64, #[serde(rename = "suggestPrompts", default = "yes")] pub suggest_prompts: bool,
     #[serde(rename = "showThinking", default = "yes")] pub show_thinking: bool, #[serde(rename = "chatSize", default = "chat14")] pub chat_size: f32,
     #[serde(rename = "chatFont", default = "sans")] pub chat_font: String, #[serde(rename = "vimInput", default)] pub vim_input: bool,
@@ -91,6 +97,8 @@ pub struct Settings {
     #[serde(rename = "androidHome", default)] pub android_home: String,
     /// (0.8.4) language helpers turned off in Settings → Language servers (their groups: "php", "ts", …)
     #[serde(rename = "lspOff", default, skip_serializing_if = "Vec::is_empty")] pub lsp_off: Vec<String>,
+    /// (0.9.1) helpers that start only where a project asks for them (Ruff: its config) turned on for every project
+    #[serde(rename = "lspOn", default, skip_serializing_if = "Vec::is_empty")] pub lsp_on: Vec<String>,
     /// (0.8.5) "Not now" on "Set up … support?" (a big helper download): not asked again for these groups until set
     /// up from Settings → Language servers
     #[serde(rename = "lspNotNow", default, skip_serializing_if = "Vec::is_empty")] pub lsp_not_now: Vec<String>,
@@ -118,6 +126,20 @@ pub struct Settings {
     #[serde(rename = "keymapWelcome", default, skip_serializing_if = "std::ops::Not::not")] pub keymap_welcome: bool,
     /// (0.8.2) ⌘-click in the editor adds a cursor (Sublime Text's way) instead of going to the definition
     #[serde(rename = "cmdClickCursor", default, skip_serializing_if = "std::ops::Not::not")] pub cmd_click_cursor: bool,
+    /// (0.9.1) Settings → Editor "Inlay hints": parameter names and types from the language helper, drawn in the text
+    #[serde(rename = "inlayHints", default = "yes")] pub inlay_hints: bool,
+    /// (0.9.1) Settings → Editor "Organize imports on save": an explicit ⌘S first asks the language helper to organize
+    /// the file's imports (gopls, Ruff…: VS Code's `source.organizeImports` on save, GoLand's goimports), then
+    /// reformats when "Reformat on save" is on
+    #[serde(rename = "organizeImportsOnSave", default, skip_serializing_if = "std::ops::Not::not")] pub organize_imports_on_save: bool,
+    /// (0.9.1) Settings → Editor "Rust: check with Clippy": rust-analyzer runs `cargo clippy` instead of `cargo check`
+    #[serde(rename = "rustClippy", default, skip_serializing_if = "std::ops::Not::not")] pub rust_clippy: bool,
+    /// (0.9.1) your snippets (Settings → Snippets), in VS Code's body format, per language (core/snippets.rs)
+    #[serde(rename = "userSnippets", default, skip_serializing_if = "Vec::is_empty")] pub user_snippets: Vec<crate::core::snippets::UserSnippet>,
+    /// (0.9.1) Settings → Files: where "Download to This Mac" puts files ("" = the Mac's Downloads folder), and whether
+    /// it asks where for each download instead (core/downloads.rs)
+    #[serde(rename = "downloadDir", default, skip_serializing_if = "String::is_empty")] pub download_dir: String,
+    #[serde(rename = "downloadAsk", default, skip_serializing_if = "std::ops::Not::not")] pub download_ask: bool,
     /// database connections shown in every project
     /// Macs connected to before (Connect to a Mac lists them)
     #[serde(rename = "remoteMacs", default)] pub remote_macs: Vec<RemoteMac>,

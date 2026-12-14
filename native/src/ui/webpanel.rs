@@ -63,9 +63,12 @@ gpui_kit::actions!(web, [NewTab, OpenLocation, ReloadPage, Back, Forward, AddBoo
 /// (Duplicate, Go to Line, Replace) still win there; elsewhere they act in the web view only.
 pub fn bind_keys(cx: &mut gpui_kit::App) {
     use gpui_kit::KeyBinding;
-    cx.bind_keys([KeyBinding::new("cmd-t", NewTab, None), KeyBinding::new("cmd-l", OpenLocation, None), KeyBinding::new("cmd-r", ReloadPage, None),
-        KeyBinding::new("cmd-[", Back, None), KeyBinding::new("cmd-]", Forward, None), KeyBinding::new("cmd-d", AddBookmark, None)]);
+    let k = KEYS;
+    cx.bind_keys([KeyBinding::new(k[0], NewTab, None), KeyBinding::new(k[1], OpenLocation, None), KeyBinding::new(k[2], ReloadPage, None),
+        KeyBinding::new(k[3], Back, None), KeyBinding::new(k[4], Forward, None), KeyBinding::new(k[5], AddBookmark, None)]);
 }
+/// The browser keys, in the order of WebCmd: new tab, address bar, reload, back, forward, bookmark.
+pub const KEYS: [&str; 6] = ["cmd-t", "cmd-l", "cmd-r", "cmd-[", "cmd-]", "cmd-d"];
 
 /// "localhost:3000" → "http://localhost:3000"; "example.com" → "https://example.com"; words → a web search (as
 /// every browser's address bar does).

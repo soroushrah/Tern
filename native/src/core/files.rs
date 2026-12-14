@@ -8,12 +8,11 @@ pub mod formatters { include!(concat!(env!("OUT_DIR"), "/formatters.rs")); }
 pub mod search { include!(concat!(env!("OUT_DIR"), "/search.rs")); }
 pub use claude_files::{Hist, Slash};
 
-const NEVER_INDEX: [&str; 8] = [".git", "node_modules", "target", "dist", "build", ".next", ".idea", ".DS_Store"];
+/// A project's files as search lists them (findex's scope rules; `include_ignored`: an older device's "Include vendor &
+/// ignored files", now the libraries too).
 pub fn walk(root: &str, include_ignored: bool) -> impl Iterator<Item = ignore::DirEntry> {
-    let mut b = ignore::WalkBuilder::new(root);
-    b.hidden(false);
-    if include_ignored { b.standard_filters(false); }
-    b.filter_entry(|e| !NEVER_INDEX.iter().any(|n| e.file_name() == *n)).build().flatten()
+    let sc = super::findex::Scope::of_old(include_ignored);
+    super::findex::walkers(std::path::Path::new(root), root, sc, |_| true).into_iter().flat_map(|b| b.build().flatten())
 }
 pub fn search_files(root: &str, limit: usize) -> Vec<String> {
     if let Some((id, _)) = super::remote::split(root) { return super::remote::call_as::<Vec<String>>(root, "files", serde_json::json!({"root": root, "limit": limit})).unwrap_or_default().into_iter().map(|p| super::remote::join(id, &p)).collect() }

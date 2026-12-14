@@ -1,0 +1,6 @@
+{
+  "Route::get": { "prefix": "Route::get", "body": ["Route::get('${1:/}', ${2:function () {", "\t$0", "\\}});"], "description": "Laravel route" },
+  "Validate request": { "prefix": "validate", "body": ["\\$request->validate([", "\t'${1:field}' => '${2:required}',", "]);"], "description": "Laravel validation" },
+  "dd": { "prefix": "dd", "body": "dd(${1:\\$var});$0", "description": "Dump and die" },
+  "Migration column": { "prefix": "col", "body": "\\$table->${1|string,integer,boolean,text,timestamp,foreignId|}('${2:name}');$0", "description": "Migration column" }
+}

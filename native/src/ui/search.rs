@@ -15,11 +15,28 @@ use gpui_kit::prelude::*;
 use gpui_kit::{div, AnyElement, Context, Entity, FontWeight, SharedString, Window};
 use std::collections::{HashMap, HashSet};
 
-gpui_kit::actions!(tern, [FindCase, FindWords, FindRegex]);
-/// Find in Files' options from the keyboard (PhpStorm's: ⌥C Match Case, ⌥W Words, ⌥X Regex), while its tab is shown.
+gpui_kit::actions!(tern, [FindCase, FindWords, FindRegex, FindPreserveCase]);
+/// Find in Files' options from the keyboard (PhpStorm's: ⌥C Match Case, ⌥W Words, ⌥X Regex; ⌥P Preserve case, as VS
+/// Code's), while its tab is shown.
 pub fn bind_keys(cx: &mut gpui_kit::App) {
     use gpui_kit::KeyBinding as K;
-    cx.bind_keys([K::new("alt-c", FindCase, Some("FindInFiles")), K::new("alt-w", FindWords, Some("FindInFiles")), K::new("alt-x", FindRegex, Some("FindInFiles"))]);
+    cx.bind_keys([K::new("alt-c", FindCase, Some("FindInFiles")), K::new("alt-w", FindWords, Some("FindInFiles")), K::new("alt-x", FindRegex, Some("FindInFiles")), K::new("alt-p", FindPreserveCase, Some("FindInFiles"))]);
+}
+
+/// A text with the characters at `hl` (character places, counted from `from` in the whole name) in bold and the accent
+/// colour: Go to File's and the @ list's matched letters.
+pub fn hl_text(text: &str, hl: &[u32], from: usize, t: &Theme) -> gpui_kit::StyledText {
+    let style = gpui_kit::HighlightStyle { color: Some(t.blue), font_weight: Some(FontWeight::BOLD), ..Default::default() };
+    let mut runs: Vec<(std::ops::Range<usize>, gpui_kit::HighlightStyle)> = vec![];
+    if !hl.is_empty() {
+        for (ci, (b, c)) in text.char_indices().enumerate() {
+            if hl.binary_search(&((ci + from) as u32)).is_ok() {
+                let e = b + c.len_utf8();
+                match runs.last_mut() { Some(r) if r.0.end == b => r.0.end = e, _ => runs.push((b..e, style)) }
+            }
+        }
+    }
+    gpui_kit::StyledText::new(text.to_string()).with_highlights(runs)
 }
 
 pub const TABS: [(&str, &str); 7] = [("all", "All"), ("classes", "Classes"), ("files", "Files"), ("symbols", "Symbols"), ("actions", "Actions"), ("text", "Text"), ("recent", "Recent")];
@@ -30,7 +47,11 @@ const ROWS: usize = 50;
 const ROW_H: f32 = 36.;
 
 #[derive(Clone, Debug, Default)]
-pub struct Row { pub kind: &'static str, pub title: String, pub sub: String, pub path: Option<String>, pub line: Option<u32>, pub col: Option<u32>, pub len: u32, pub action: Option<&'static str>, pub keys: String, pub sk: String, pub hit: Option<usize>, pub count: usize }
+pub struct Row { pub kind: &'static str, pub title: String, pub sub: String, pub path: Option<String>, pub line: Option<u32>, pub col: Option<u32>, pub len: u32, pub action: Option<&'static str>, pub keys: String, pub sk: String, pub hit: Option<usize>, pub count: usize,
+    /// (0.9.1) the matched letters: character places in the file's path (relative) or the symbol's name
+    pub hl: Vec<u32>,
+    /// a match over several lines ends there (line, column after it)
+    pub end: Option<[u32; 2]> }
 
 /// The popup's search state (in the Overlay).
 #[derive(Default)]
@@ -65,12 +86,16 @@ pub struct Sr {
     pub dirty: HashSet<String>,
     /// Replace in Files: files and matches switched off
     pub off_files: HashSet<String>, pub off_hits: HashSet<usize>,
+    /// (0.9.1 review) secret-looking files (`.env`, keys…) already unticked once: a tick the user gives them stays
+    pub secret_seen: HashSet<String>,
     pub first_ms: Option<u64>,
 }
 
 thread_local! {
     /// Find in Files' options, kept while Tern runs (Match Case, Words, Regex, the file mask)
     static OPTS: std::cell::RefCell<(bool, bool, bool, String)> = const { std::cell::RefCell::new((false, false, false, String::new())) };
+    /// Replace in Files' Preserve case, kept while Tern runs
+    static PRESERVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// ⇧⇧: (Shift is down and nothing else happened, when the last lone Shift was let go)
     static SHIFT: std::cell::Cell<(bool, u64)> = const { std::cell::Cell::new((false, 0)) };
 }
@@ -118,8 +143,14 @@ impl Workspace {
 
     /// The popup just opened (or its tab or options changed): ask for its rows.
     pub fn search_start(&mut self, cx: &mut Context<Self>) { self.search_query(cx); }
+    /// Settings' "Skip files listed in .gitignore" changed (or was read): this Mac's own searches without a scope
+    /// (⌘B's fallback) follow it too. (Not in tests: they run side by side and choose their scope themselves.)
+    pub fn search_settings_changed(&mut self) {
+        #[cfg(not(test))] findex::set_skip_gitignored(self.saved.settings.search_skip_gitignored);
+    }
     /// What was typed changed.
     pub fn search_changed(&mut self, cx: &mut Context<Self>) {
+        if self.overlay.as_ref().is_some_and(|o| o.kind == "pkgadd") { if let Some(o) = self.overlay.as_mut() { o.sr.picked = false; } self.pkg_search_changed(cx); return }
         if let Some(o) = self.overlay.as_mut() { o.sel = 0; o.sr.picked = false; o.sr.enter_wait = false; }
         self.search_query(cx);
     }
@@ -131,7 +162,7 @@ impl Workspace {
         let Some(p) = self.project() else { return };
         let root = p.root.clone();
         let q = self.query_text(cx);
-        let tab = o.tab.clone(); let include = o.include;
+        let tab = o.tab.clone(); let scope = self.search_scope(o.include);
         let rel = |f: &str| f.strip_prefix(&format!("{root}/")).map(str::to_string);
         let ask = findex::Ask { q: q.clone(), tab: tab.clone(), n: ROWS, open: p.tabs.iter().filter_map(|t| rel(&t.path)).collect(), recent: p.recent.iter().filter_map(|r| rel(r)).collect(), current: p.active.as_deref().and_then(rel) };
         let actions = self.action_rows(&q, if tab == "actions" { 1000 } else { 6 });
@@ -141,7 +172,7 @@ impl Workspace {
         if tab == "actions" { o.sr.rows = actions; o.sr.pending = false; o.sr.state = "ready".into(); cx.notify(); return }
         o.sr.pending = true; o.sr.err = None;
         cx.spawn(async move |w, cx| {
-            let r = cx.background_executor().spawn({ let (root, ask) = (root.clone(), ask.clone()); async move { findex::rank_any(&root, include, &ask) } }).await;
+            let r = cx.background_executor().spawn({ let (root, ask) = (root.clone(), ask.clone()); async move { findex::rank_any(&root, scope, &ask) } }).await;
             let again = w.update(cx, |w, cx| w.search_answer(generation, &root, &tab, r, actions, cx)).unwrap_or(false);
             // still reading the project: asked again in a moment (what is found so far shows meanwhile)
             if again {
@@ -157,8 +188,9 @@ impl Workspace {
         let v = match r { Ok(v) => v, Err(e) => { o.sr.pending = false; o.sr.err = Some(e); o.sr.state = "error".into(); o.sr.rows = if tab == "all" { actions } else { vec![] }; o.sr.enter_wait = false; cx.notify(); return false } };
         let abs = |rel: &str| format!("{root}/{rel}");
         let base = |f: &str| f.rsplit('/').next().unwrap_or(f).to_string();
-        let file_row = |x: &serde_json::Value, sub_recent: bool| { let r = x["path"].as_str().unwrap_or(""); let b = base(r); Row { kind: "file", sub: if sub_recent { "Recent".into() } else { r[..r.len() - b.len()].trim_end_matches('/').to_string() }, title: b, path: Some(abs(r)), ..Default::default() } };
-        let sym_row = |x: &serde_json::Value| Row { kind: "sym", title: x["name"].as_str().unwrap_or("").into(), sub: format!("{} · {}:{}", x["kind"].as_str().unwrap_or(""), x["path"].as_str().unwrap_or(""), x["line"]), path: x["path"].as_str().map(abs), line: x["line"].as_u64().map(|l| l as u32), sk: x["kind"].as_str().unwrap_or("").into(), ..Default::default() };
+        let hl = |x: &serde_json::Value| -> Vec<u32> { serde_json::from_value(x["hl"].clone()).unwrap_or_default() };
+        let file_row = |x: &serde_json::Value, sub_recent: bool| { let r = x["path"].as_str().unwrap_or(""); let b = base(r); Row { kind: "file", sub: if sub_recent { "Recent".into() } else { r[..r.len() - b.len()].trim_end_matches('/').to_string() }, title: b, path: Some(abs(r)), hl: if sub_recent { vec![] } else { hl(x) }, ..Default::default() } };
+        let sym_row = |x: &serde_json::Value| Row { kind: "sym", title: x["name"].as_str().unwrap_or("").into(), sub: format!("{} · {}:{}", x["kind"].as_str().unwrap_or(""), x["path"].as_str().unwrap_or(""), x["line"]), path: x["path"].as_str().map(abs), line: x["line"].as_u64().map(|l| l as u32), sk: x["kind"].as_str().unwrap_or("").into(), hl: hl(x), ..Default::default() };
         let list = |k: &str| v[k].as_array().cloned().unwrap_or_default();
         let mut rows: Vec<Row> = vec![];
         match tab {
@@ -210,7 +242,7 @@ impl Workspace {
         self.overlay = None;
         match it.kind {
             "action" => { if let Some(a) = it.action { self.run_keymap_action(a, window, cx); } }
-            "text" => { if let (Some(p), Some(l)) = (&it.path, it.line) { self.open_hit(p, l, it.col.unwrap_or(1), it.len, window, cx); } }
+            "text" => { if let (Some(p), Some(l)) = (&it.path, it.line) { self.open_hit(p, l, it.col.unwrap_or(1), it.len, it.end, window, cx); } }
             "fixed" => { if let (Some(p), Some(l)) = (&it.path, it.line) { self.jump_to(p, Jump::At(l as usize, it.col.unwrap_or(1).saturating_sub(1)), window, cx); } }
             "sym" => { if let (Some(p), Some(l)) = (&it.path, it.line) { self.jump_to(p, Jump::At(l as usize, 0), window, cx); } }
             "group" => { if let Some(p) = &it.path { self.open_file(p, window, cx); } }
@@ -219,8 +251,8 @@ impl Workspace {
         cx.notify();
     }
     /// A match opened: the file at its line, the match selected (a file of another machine on its way: the cursor
-    /// goes there when it comes).
-    pub fn open_hit(&mut self, path: &str, line: u32, col: u32, len: u32, window: &mut Window, cx: &mut Context<Self>) {
+    /// goes there when it comes). `end`: a match over several lines ends there.
+    pub fn open_hit(&mut self, path: &str, line: u32, col: u32, len: u32, end: Option<[u32; 2]>, window: &mut Window, cx: &mut Context<Self>) {
         self.open_file(path, window, cx);
         let Some(st) = self.editors.docs.get(path).map(|d| d.state.clone()) else { self.jump_in(path, Jump::At(line as usize, col.saturating_sub(1)), window, cx); return };
         st.update(cx, |s, cx| {
@@ -230,9 +262,11 @@ impl Workspace {
             let l = text.slice_line(row).to_string();
             let a = l.char_indices().nth(col.saturating_sub(1) as usize).map(|x| x.0).unwrap_or(l.len());
             let b = l[a..].char_indices().nth(len as usize).map(|x| a + x.0).unwrap_or(l.len());
+            // over several lines: to its end on its last line
+            let to = match end { Some([el, ec]) => { let er = (el.saturating_sub(1) as usize).min(text.lines_len().saturating_sub(1)); let el_text = text.slice_line(er).to_string(); text.line_start_offset(er) + el_text.char_indices().nth(ec.saturating_sub(1) as usize).map(|x| x.0).unwrap_or(el_text.len()) } None => ls + b };
             // the cursor first (the editor scrolls there), then the match selected
-            s.set_cursor_position(text.offset_to_position(ls + b), window, cx);
-            s.set_selected_range(ls + a..ls + b, cx);
+            s.set_cursor_position(text.offset_to_position(to), window, cx);
+            s.set_selected_range(ls + a..to.max(ls + a), cx);
             s.focus(window, cx);
         });
     }
@@ -246,7 +280,7 @@ impl Workspace {
         o.sr.fgen += 1; let g = o.sr.fgen;
         // the older search stops (it can never answer over this one)
         if let Some((dir, id)) = o.sr.fid.take() { std::thread::spawn(move || textfind::cancel_any(&dir, id)); }
-        o.sr.hits.clear(); o.sr.rows.clear(); o.sr.off_hits.clear(); o.sr.off_files.clear(); o.sr.done = false; o.sr.ferr = None; o.sr.note = None; o.sr.searched = 0; o.sr.nfiles = 0; o.sr.truncated = false; o.sr.first_ms = None; o.sel = 0;
+        o.sr.hits.clear(); o.sr.rows.clear(); o.sr.off_hits.clear(); o.sr.off_files.clear(); o.sr.secret_seen.clear(); o.sr.done = false; o.sr.ferr = None; o.sr.note = None; o.sr.searched = 0; o.sr.nfiles = 0; o.sr.truncated = false; o.sr.first_ms = None; o.sel = 0;
         if q.chars().count() < 2 && !q.is_empty() { o.sr.searching = false; o.sr.done = true; cx.notify(); return }
         if q.is_empty() { o.sr.searching = false; o.sr.done = true; cx.notify(); return }
         o.sr.searching = true;
@@ -316,7 +350,9 @@ impl Workspace {
         let (case, word, regex, _) = opts();
         let mask = o.sr.mask.as_ref().map(|m| m.read(cx).value().to_string()).unwrap_or_else(|| opts().3);
         let replace = o.sr.replacing.then(|| o.sr.with.as_ref().map(|m| m.read(cx).value().to_string()).unwrap_or_default());
-        let opts = textfind::Opts { q, case, word, regex, mask, include: o.include || o.scope.is_some(), replace };
+        // (a folder of the project searched: its libraries too, as before)
+        let sc = self.search_scope(o.include || o.scope.is_some());
+        let opts = textfind::Opts { q, case, word, regex, mask, include: sc.old_flag(), scope: Some(sc), preserve: PRESERVE.with(|p| p.get()), replace, multiline: false };
         let pre = format!("{dir}/");
         let dirty: Vec<(String, String)> = self.editors.docs.keys().filter(|p| p.starts_with(&pre) && self.editors.is_dirty(p, cx)).filter_map(|p| self.editors.docs.get(p).map(|d| (p.clone(), d.state.read(cx).value().to_string()))).collect();
         let names: HashSet<String> = dirty.iter().map(|d| d.0.clone()).collect();
@@ -329,6 +365,8 @@ impl Workspace {
         let Some(o) = self.overlay.as_mut() else { return };
         let s = &mut o.sr;
         if hits.is_empty() && !s.rows.is_empty() { cx.notify(); return }
+        // Replace in Files never changes a file that may hold secrets unless the user ticks it (searched all the same)
+        for h in &hits { if textfind::secret_looking(&h.path) && s.secret_seen.insert(h.path.clone()) { s.off_files.insert(h.path.clone()); } }
         s.hits.extend(hits);
         let mut order: Vec<&str> = vec![]; let mut by: HashMap<&str, Vec<usize>> = HashMap::new();
         for (i, h) in s.hits.iter().enumerate() { by.entry(h.path.as_str()).or_insert_with(|| { order.push(h.path.as_str()); vec![] }).push(i); }
@@ -338,7 +376,7 @@ impl Workspace {
             let list = &by[p];
             let rel = p.strip_prefix(&format!("{root}/")).unwrap_or(p).to_string();
             rows.push(Row { kind: "group", title: rel.rsplit('/').next().unwrap_or(&rel).to_string(), sub: rel.rsplit_once('/').map(|x| x.0.to_string()).unwrap_or_default(), path: Some(p.to_string()), count: list.len(), ..Default::default() });
-            for &i in list { let h = &s.hits[i]; rows.push(Row { kind: "text", title: h.text.clone(), sub: format!("{}:{}", h.line, h.col), path: Some(h.path.clone()), line: Some(h.line), col: Some(h.col), len: h.len, hit: Some(i), ..Default::default() }); }
+            for &i in list { let h = &s.hits[i]; rows.push(Row { kind: "text", title: h.text.clone(), sub: format!("{}:{}", h.line, h.col), path: Some(h.path.clone()), line: Some(h.line), col: Some(h.col), len: h.len, hit: Some(i), end: h.end, ..Default::default() }); }
         }
         s.rows = rows;
         // the first match is selected (not its file's heading)
@@ -347,9 +385,13 @@ impl Workspace {
     }
     /// A Find in Files option changed (a tap on it, or its key): the search runs again.
     pub fn find_toggle(&mut self, which: &str, cx: &mut Context<Self>) {
+        if which == "preserve" { PRESERVE.with(|p| p.set(!p.get())); }
         set_opts(|o| match which { "case" => o.0 = !o.0, "word" => o.1 = !o.1, "regex" => o.2 = !o.2, _ => {} });
         self.find_later(cx);
     }
+    /// What Search Everywhere and Find in Files look at: Include libraries (the popup's box), and Settings' "Skip
+    /// files listed in .gitignore" (the destination applies both).
+    pub fn search_scope(&self, libs: bool) -> findex::Scope { findex::Scope { libs, gitignore: self.saved.settings.search_skip_gitignored } }
     /// Replace in Files on or off (⌘⇧R opens it on).
     pub fn find_replace_mode(&mut self, on: bool, cx: &mut Context<Self>) {
         if let Some(o) = self.overlay.as_mut() { o.sr.replacing = on; o.tab = "text".into(); }
@@ -496,7 +538,8 @@ impl Workspace {
                 .child(div().flex_1().min_w(px(120.)).children(mask.map(|m| Input::new(&m).small())))
                 .child(chip("find-replace", "Replace", "Replace in Files (⌘⇧R)", replacing).font_family(".SystemUIFont").on_click(cx.listener(move |w, _, _, cx| w.find_replace_mode(!replacing, cx)))))
             .when_some(with, |d, wi| d.child(div().flex().items_center().gap(px(8.)).child(div().flex_1().child(Input::new(&wi).small()))
-                .child(primary(t).id("find-replace-all").relative().child(probe("find-replace-all")).child(format!("Replace All ({})", s.hits.len().saturating_sub(s.off_hits.len()))).on_click(cx.listener(|w, _, window, cx| w.find_replace_all(window, cx)))))));
+                .child(chip("find-preserve", "AB", "Preserve case (⌥P): User → Account, USER → ACCOUNT", PRESERVE.with(|p| p.get())).on_click(cx.listener(|w, _, _, cx| w.find_toggle("preserve", cx))))
+                .child(primary(t).id("find-replace-all").relative().child(probe("find-replace-all")).child(format!("Replace All ({})", s.hits.iter().enumerate().filter(|(i, h)| !s.off_hits.contains(i) && !s.off_files.contains(&h.path)).count())).on_click(cx.listener(|w, _, window, cx| w.find_replace_all(window, cx)))))));
         let status: String = if is_text && !fixed {
             if s.ferr.is_some() && n > 0 { s.ferr.clone().unwrap_or_default() }
             else if s.searching || (!s.done && !q.is_empty()) { format!("Searching… {} files", s.searched) }
@@ -504,11 +547,11 @@ impl Workspace {
             else { format!("{}{} match{} in {} file{}", if s.truncated { "first " } else { "" }, s.hits.len(), if s.hits.len() == 1 { "" } else { "es" }, s.nfiles, if s.nfiles == 1 { "" } else { "s" }) }
         } else if s.state == "indexing" { "Indexing…".into() }
         else if s.syms_state == "indexing" && tab != "files" && tab != "recent" && tab != "actions" { "Indexing symbols…".into() }
-        else if s.capped { format!("first {} files", s.count) } else if s.syms_capped { format!("symbols: the first {} (the limit)", findex::MAX_SYMS) } else { String::new() };
+        else if s.capped { format!("first {} files (the limit)", s.count) } else if s.syms_capped { format!("symbols: the first {} (the limit)", findex::MAX_SYMS) } else { String::new() };
         let note = s.note.clone();
         div().w(fit_w(780.)).max_h(ov_max(640.)).bg(t.modal).border_1().border_color(t.bd2).rounded(px(16.)).shadow_lg().flex().flex_col().overflow_hidden()
             .when(is_text, |d| d.key_context("FindInFiles"))
-            .on_action(cx.listener(|w, _: &FindCase, _, cx| w.find_toggle("case", cx))).on_action(cx.listener(|w, _: &FindWords, _, cx| w.find_toggle("word", cx))).on_action(cx.listener(|w, _: &FindRegex, _, cx| w.find_toggle("regex", cx)))
+            .on_action(cx.listener(|w, _: &FindCase, _, cx| w.find_toggle("case", cx))).on_action(cx.listener(|w, _: &FindWords, _, cx| w.find_toggle("word", cx))).on_action(cx.listener(|w, _: &FindRegex, _, cx| w.find_toggle("regex", cx))).on_action(cx.listener(|w, _: &FindPreserveCase, _, cx| { if w.overlay.as_ref().is_some_and(|o| o.sr.replacing) { w.find_toggle("preserve", cx); } }))
             .child(div().h(px(52.)).flex().items_center().gap(px(10.)).px(px(16.)).border_b_1().border_color(t.bd).child(icon("search", 18., t.blue))
                 .when_some(o.scope.clone(), |d, sc| d.child(div().id("scopechip").flex().items_center().gap(px(5.)).px(px(8.)).h(px(24.)).rounded(px(7.)).bg(t.chip).text_size(px(12.5)).text_color(t.mu).child(icon("folder", 12., t.mu)).child(sc.strip_prefix(&format!("{root}/")).unwrap_or(&sc).to_string()).child(icon("x", 11., t.mu)).on_click(cx.listener(|w, _, _, cx| { if let Some(o) = w.overlay.as_mut() { o.scope = None; o.fixed = false; o.sr.fixed_rows = None; } w.search_query(cx); cx.notify(); }))))
                 .child(div().flex_1().child(Input::new(&inp).appearance(false))))
@@ -523,7 +566,8 @@ impl Workspace {
             .child(div().flex().flex_wrap().items_center().gap(px(16.)).px(px(14.)).py(px(8.)).border_t_1().border_color(t.bd).text_size(px(12.5)).text_color(t.mu)
                 .child(div().flex().gap(px(4.)).child(kbd(t, "↑↓")).child("navigate")).child(div().flex().gap(px(4.)).child(kbd(t, "⏎")).child("open")).child(div().flex().gap(px(4.)).child(kbd(t, "⇥")).child("next tab")).child(div().flex_1())
                 .when(!status.is_empty(), |d| d.child(div().id("sr-status").relative().child(probe("sr-status")).child(status)))
-                .child(div().id("sr-inc").relative().child(probe("sr-inc")).flex().items_center().gap(px(6.)).cursor_pointer().child(div().size(px(14.)).rounded(px(3.)).border_1().border_color(t.bd2).when(inc, |d| d.bg(t.blue))).child("Include vendor & ignored files")
+                .child(div().id("sr-inc").relative().child(probe("sr-inc")).flex().items_center().gap(px(6.)).cursor_pointer().child(div().size(px(14.)).rounded(px(3.)).border_1().border_color(t.bd2).when(inc, |d| d.bg(t.blue))).child("Include libraries")
+                    .tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Also the project's dependency folders: node_modules, vendor, .venv, Pods (⇧⇧ again)").build(window, cx))
                     .on_click(cx.listener(|w, _, _, cx| { if let Some(o) = w.overlay.as_mut() { o.include = !o.include; } w.search_query(cx); cx.notify(); }))))
             .into_any_element()
     }
@@ -539,11 +583,12 @@ impl Workspace {
         let el = match r.kind {
             "group" => { let p = r.path.clone().unwrap_or_default(); let p2 = p.clone();
                 base.child(file_badge(&p, 22.)).child(div().font_weight(FontWeight::SEMIBOLD).whitespace_nowrap().child(r.title.clone())).child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().text_size(px(12.5)).text_color(t.fa).child(r.sub.clone()))
+                    .when(rep && off && textfind::secret_looking(&p), |d| d.child(div().flex_none().text_size(px(11.5)).text_color(t.amber).child("may hold secrets: tick to replace")))
                     .child(div().text_size(px(12.)).text_color(t.mu).child(format!("{}", r.count)))
                     .when(rep, |d| d.child(check(format!("sr-file-{i}"), !off).on_click(cx.listener(move |w, _, _, cx| { cx.stop_propagation(); if let Some(o) = w.overlay.as_mut() { if !o.sr.off_files.remove(&p2) { o.sr.off_files.insert(p2.clone()); } } cx.notify(); }))))
                     .on_click(cx.listener(move |w, _, window, cx| { let p = p.clone(); w.overlay = None; w.open_file(&p, window, cx); }))
                     .into_any_element() }
-            "text" => { let h = hit.unwrap_or_else(|| textfind::Hit { path: String::new(), line: 0, col: 0, len: 0, text: r.title.clone(), hl: [0, 0], old: String::new(), new: None, long: false });
+            "text" => { let h = hit.unwrap_or_else(|| textfind::Hit { text: r.title.clone(), ..Default::default() });
                 let chars: Vec<char> = h.text.chars().collect();
                 let (a, b) = ((h.hl[0] as usize).min(chars.len()), (h.hl[1] as usize).min(chars.len()));
                 let (pre, mid, post): (String, String, String) = (chars[..a].iter().collect(), chars[a..b].iter().collect(), chars[b..].iter().collect());
@@ -552,16 +597,21 @@ impl Workspace {
                     .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().flex().font_family(MONO).text_size(px(13.))
                         .child(div().flex_none().child(pre))
                         .child(match (&h.new, rep) {
-                            (Some(new), true) => div().flex_none().flex().child(div().bg(t.del_bg).line_through().child(mid)).child(div().bg(t.add_bg).text_color(t.add_text).child(new.clone())).into_any_element(),
+                            (Some(new), true) => div().flex_none().flex().child(div().bg(t.del_bg).line_through().child(mid)).child(div().bg(t.add_bg).text_color(t.add_text).child(new.replace('\n', "↵"))).into_any_element(),
                             _ => div().flex_none().bg(t.amber.opacity(0.28)).rounded(px(3.)).child(mid).into_any_element(),
                         })
                         .child(div().flex_none().child(post)))
+                    // a match over several lines: its first line, and how many more it takes
+                    .when_some(h.end.filter(|e| e[0] > h.line), |d, e| { let more = e[0] - h.line; d.child(div().id(SharedString::from(format!("sr-ml-{i}"))).relative().child(probe(format!("sr-ml-{i}"))).flex_none().px(px(6.)).h(px(18.)).flex().items_center().rounded(px(5.)).bg(t.chip).text_size(px(11.5)).text_color(t.mu).child(format!("↵ +{more} line{}", if more == 1 { "" } else { "s" }))
+                        .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(format!("This match goes on for {more} more line{}", if more == 1 { "" } else { "s" })).build(window, cx))) })
                     .when(rep, |d| d.child(check(format!("sr-hit-{i}"), !off).on_click(cx.listener(move |w, _, _, cx| { cx.stop_propagation(); if let Some(o) = w.overlay.as_mut() { if !o.sr.off_hits.remove(&hi) { o.sr.off_hits.insert(hi); } } cx.notify(); }))))
                     .on_click(cx.listener(move |w, _, window, cx| w.search_run(r2.clone(), window, cx)))
                     .into_any_element() }
             _ => base.child(match r.kind { "file" | "fixed" => file_badge(r.path.as_deref().unwrap_or(""), 22.).into_any_element(), "sym" => div().w(px(22.)).h(px(16.)).rounded(px(5.)).bg(t.sel).text_color(t.blue).text_size(px(10.)).font_weight(FontWeight::BOLD).flex().items_center().justify_center().child(glyph(&r.sk)).into_any_element(), _ => icon("term", 16., t.blue).into_any_element() })
-                .child(div().max_w(gpui_kit::relative(0.6)).overflow_hidden().whitespace_nowrap().text_ellipsis().when(r.kind == "fixed", |d| d.font_family(MONO).text_size(px(13.))).child(r.title.clone()))
-                .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().text_size(px(12.5)).text_color(t.fa).child(r.sub.clone()))
+                // the typed letters bold (a file's: in its name and its folder; places counted in its path)
+                .child(div().max_w(gpui_kit::relative(0.6)).overflow_hidden().whitespace_nowrap().text_ellipsis().when(r.kind == "fixed", |d| d.font_family(MONO).text_size(px(13.)))
+                    .child(hl_text(&r.title, &r.hl, if r.kind == "file" && !r.sub.is_empty() { r.sub.chars().count() + 1 } else { 0 }, t)))
+                .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().text_size(px(12.5)).text_color(t.fa).child(hl_text(&r.sub, if r.kind == "file" { &r.hl } else { &[] }, 0, t)))
                 .when(!r.keys.is_empty(), |d| d.child(kbd(t, r.keys.clone())))
                 .on_click(cx.listener(move |w, _, window, cx| { if let Some(o) = w.overlay.as_mut() { o.sr.picked = true; } w.search_run(r2.clone(), window, cx); }))
                 .into_any_element(),

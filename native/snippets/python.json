@@ -1,0 +1,10 @@
+{
+  "def": { "prefix": "def", "body": ["def ${1:name}(${2}):", "\t${3:pass}$0"], "description": "Function" },
+  "class": { "prefix": "class", "body": ["class ${1:Name}:", "\tdef __init__(self${2}):", "\t\t${3:pass}$0"], "description": "Class" },
+  "if": { "prefix": "if", "body": ["if ${1:condition}:", "\t${TM_SELECTED_TEXT:pass}$0"], "description": "if" },
+  "for": { "prefix": "for", "body": ["for ${1:item} in ${2:items}:", "\t${TM_SELECTED_TEXT:pass}$0"], "description": "for loop" },
+  "while": { "prefix": "while", "body": ["while ${1:condition}:", "\t${TM_SELECTED_TEXT:pass}$0"], "description": "while loop" },
+  "try / except": { "prefix": "try", "body": ["try:", "\t${TM_SELECTED_TEXT:pass}", "except ${1:Exception} as ${2:e}:", "\t${0:raise}"], "description": "try / except" },
+  "with": { "prefix": "with", "body": ["with ${1:open(path)} as ${2:f}:", "\t${TM_SELECTED_TEXT:pass}$0"], "description": "with" },
+  "main": { "prefix": "main", "body": ["if __name__ == \"__main__\":", "\t${1:main()}$0"], "description": "if __name__ == \"__main__\"" }
+}

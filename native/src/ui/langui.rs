@@ -38,7 +38,30 @@ pub struct LangUi {
     mem_pending: bool,
     /// edits a language server asked for (`workspace/applyEdit`), made at the next frame (the editors need the window)
     pub edits: Vec<Value>,
+    /// (0.9.1) Settings → Editor "Inlay hints" (the editors' providers read it), changed in Settings since the last frame
+    pub hints_on: std::rc::Rc<std::cell::Cell<bool>>, pub hints_changed: bool,
+    /// the rows each editor last asked hints for (a big file: asked again when you scroll past them)
+    pub hint_rows: HashMap<String, std::rc::Rc<std::cell::Cell<Option<(usize, usize)>>>>,
+    /// Call Hierarchy (⌃⌥H / ⇧⌥H): the tree it shows
+    pub calls: Option<CallTree>,
+    /// running helpers whose runtime changed ("Restart Eclipse JDT LS to use JDK 21?"), when last asked, and the
+    /// changes answered Later (not asked again for that choice)
+    pub rt_ask: Vec<lsp::RtChange>, rt_at: Option<std::time::Instant>, rt_rev: u64, rt_pending: bool, pub rt_later: HashMap<String, Option<String>>,
 }
+
+/// (0.9.1) Call Hierarchy: one row of its tree (a function, its depth, whether it is open, the calls it stands for).
+#[derive(Clone, Debug)]
+pub struct CallRow { pub id: u64, pub item: Value, pub depth: usize, pub open: bool, pub loading: bool, pub leaf: bool,
+    /// incoming: where this caller calls its parent (in its own file); outgoing: where the parent calls it
+    pub from: Vec<Value> }
+pub struct CallTree { pub incoming: bool, pub roots: Vec<Value>, pub rows: Vec<CallRow>, pub srv: Arc<lsp::Server>, next: u64, pub name: String }
+impl CallTree {
+    fn row(&mut self, item: Value, depth: usize, from: Vec<Value>) -> CallRow { self.next += 1; CallRow { id: self.next, item, depth, open: false, loading: false, leaf: false, from } }
+    /// Its roots again, for the other direction (Incoming / Outgoing Calls).
+    fn reset(&mut self, incoming: bool) { self.incoming = incoming; let roots = self.roots.clone(); self.rows = vec![]; for r in roots { let x = self.row(r, 0, vec![]); self.rows.push(x); } }
+}
+/// A server's SymbolKind as File Structure's letters name it.
+fn sym_kind(k: u64) -> &'static str { match k { 5 => "class", 6 | 9 => "method", 10 => "enum", 11 => "interface", 12 => "function", 13 | 14 => "constant", 7 | 8 => "property", 2 => "mod", 23 => "struct", _ => "function" } }
 
 /// One letter for a kind (File Structure, breadcrumbs), as editors mark them.
 fn kind_letter(k: &str) -> (&'static str, u32) {
@@ -57,6 +80,7 @@ impl Workspace {
     pub fn lang_setup(&mut self) {
         self.lsp.auto_install.store(std::env::var("TERN_NO_ENGINE").is_err(), std::sync::atomic::Ordering::Relaxed);
         *self.lsp.off_groups.lock().unwrap() = self.saved.settings.lsp_off.iter().cloned().collect();
+        crate::core::lsp_recipes::set_user_on(&self.saved.settings.lsp_on);
         let global = self.saved.settings.java_home.clone();
         let mut j = self.lsp.java_home.lock().unwrap();
         for p in &self.saved.projects { j.insert(p.root.clone(), p.java_home.clone().filter(|x| !x.is_empty()).unwrap_or_else(|| global.clone())); }
@@ -64,6 +88,14 @@ impl Workspace {
 
     /// The edits language servers asked for since the last frame.
     pub fn lang_apply_pending(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // (0.9.1) inlay hints turned on or off: every editor asks again (none when off)
+        if self.lang.hints_changed {
+            self.lang.hints_changed = false; self.lang.hints_on.set(self.saved.settings.inlay_hints);
+            let all: Vec<Entity<EditorState>> = self.editors.docs.values().map(|d| d.state.clone()).collect();
+            for st in all { st.update(cx, |s, cx| s.refresh(cx)); }
+        }
+        self.hints_follow_scroll(cx);
+        self.rt_check(cx);
         if self.lang.edits.is_empty() { return }
         for e in std::mem::take(&mut self.lang.edits) { self.apply_workspace_edit(&e, window, cx); }
     }
@@ -185,6 +217,9 @@ impl Workspace {
         Some(div().id("st-lsp").relative().child(probe("st-lsp")).cursor_pointer().flex().items_center().gap(px(8.)).hover(|s| s.text_color(t.tx))
             .child(if matches!(st, Some(Status::Installing(_))) { div().child(spin(11., t.amber)).into_any_element() } else { div().size(px(7.)).rounded(px(4.)).bg(dot).into_any_element() })
             .child(format!("{}{tail}", li.label))
+            // (0.9.1) a set-up can be stopped from here (a tap)
+            .when(matches!(st, Some(Status::Installing(_))), |d| { let g = li.group; d.child(div().id("st-lsp-cancel").relative().child(probe("st-lsp-cancel")).cursor_pointer().px(px(8.)).h(px(20.)).flex().items_center().rounded(px(5.)).bg(t.chip).text_size(px(12.)).child("Cancel")
+                .on_click(cx.listener(move |w, _, _, cx| { cx.stop_propagation(); w.cancel_helper_setup(g, cx); }))) })
             .on_click(cx.listener(|w, _, window, cx| { w.open_overlay("lsphelpers", window, cx); w.lang.mem_at = None; cx.notify(); })).into_any_element())
     }
     /// The memory of the project's running helpers, read where they run (asked again every 2 s while the menu shows).
@@ -212,8 +247,21 @@ impl Workspace {
         self.lang.report = None;
         self.flash(&format!("Setting up {} {}— the open files use it when it is ready", r.label, if crate::core::remote::is_remote(&root) { "on the other machine " } else { "" }), cx);
     }
+    /// (0.9.1) Cancel a helper's set-up (the status bar, the helpers' menu, Settings), where the project is.
+    pub fn cancel_helper_setup(&mut self, group: &str, cx: &mut Context<Self>) {
+        let Some(root) = self.project().map(|p| p.root.clone()) else { return };
+        let label = crate::core::lsp_recipes::recipe(group).map(|r| r.label).unwrap_or("the helper");
+        self.lsp.cancel_install(&root, group);
+        self.lang.report = None;
+        self.flash(&format!("Cancelled the set-up of {label} — Install sets it up later"), cx);
+        cx.notify();
+    }
     /// Settings → Language servers: a helper on or off (off: stopped now, and never started for this language).
+    /// (0.9.1) One that starts only where a project asks for it (Ruff) is turned on for every project with On, and
+    /// off everywhere with Off; neither chosen, it follows each project's config.
     pub fn set_helper_off(&mut self, group: &str, off: bool, cx: &mut Context<Self>) {
+        let on = &mut self.saved.settings.lsp_on;
+        on.retain(|g| g != group); if !off && group == "ruff" { on.push(group.to_string()); }
         let l = &mut self.saved.settings.lsp_off;
         l.retain(|g| g != group); if off { l.push(group.to_string()); }
         self.lang_setup();
@@ -230,11 +278,11 @@ impl Workspace {
 
     // ------------------------------------------------------------------------------------------- overlays
     pub fn lang_overlay_len(&self, kind: &str, cx: &mut Context<Self>) -> usize {
-        match kind { "structure" => self.structure_rows(cx).map(|r| r.len()).unwrap_or(0), "problems" => self.problem_rows().len(), _ => 0 }
+        match kind { "structure" => self.structure_rows(cx).map(|r| r.len()).unwrap_or(0), "problems" => self.problem_rows().len(), "callhier" => self.lang.calls.as_ref().map(|c| c.rows.len()).unwrap_or(0), _ => 0 }
     }
     pub fn lang_overlay_enter(&mut self, kind: &str, window: &mut Window, cx: &mut Context<Self>) {
         let sel = self.overlay.as_ref().map(|o| o.sel).unwrap_or(0);
-        match kind { "structure" => self.structure_go(sel, window, cx), "problems" => self.problem_go(sel, window, cx), _ => {} }
+        match kind { "structure" => self.structure_go(sel, window, cx), "problems" => self.problem_go(sel, window, cx), "callhier" => self.calls_go(sel, window, cx), _ => {} }
     }
     pub fn lang_overlay_view(&mut self, kind: &str, t: &Theme, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let _ = window;
@@ -291,6 +339,7 @@ impl Workspace {
                         else { div().id("problems-list").p(px(6.)).overflow_y_scroll().flex().flex_col().children(list).into_any_element() })
                     .into_any_element()
             }
+            "callhier" => self.calls_view(t, sel, cx),
             _ => self.helpers_view(t, cx),
         }
     }
@@ -311,22 +360,25 @@ impl Workspace {
             let (txt, btn): (String, Option<(&'static str, &'static str)>) = match &st {
                 Some(Status::Running) => ("running".into(), None),
                 Some(Status::Starting) => ("starting…".into(), None),
-                Some(Status::Installing(step)) => (step.clone(), None),
+                Some(Status::Installing(step)) => (step.clone(), Some(("lh-cancel", "Cancel"))),
                 Some(Status::Missing(_)) => ("not set up here".into(), if lsp::installable(l.group) { Some(("lh-install", "Install")) } else { None }),
                 Some(Status::Error(e)) => (e.clone(), if lsp::installable(l.group) { Some(("lh-install", "Try again")) } else { None }),
                 Some(Status::Off) => ("off (Settings → Language servers)".into(), Some(("lh-on", "Turn on"))),
                 _ => ("starts when a file of its language is opened".into(), None),
             };
             let manual = crate::core::lsp_recipes::recipe(l.group).and_then(|r| if let crate::core::lsp_recipes::Install::Manual(m) = r.install { Some(m) } else { None });
+            let note = self.lsp.notes.lock().unwrap().get(&format!("{root}::{}", l.group)).cloned();
             // a runtime's page from the message ("— Install Node (https://nodejs.org)")
             let url = txt.rsplit_once('(').and_then(|(_, u)| u.strip_suffix(')')).filter(|u| u.starts_with("https://")).map(str::to_string);
             body.push(div().flex().flex_col().gap(px(6.)).px(px(14.)).py(px(10.)).border_b_1().border_color(t.bd)
                 .child(div().text_size(px(12.)).text_color(t.fa).child("This file"))
                 .child(div().flex().items_center().gap(px(10.)).child(div().font_weight(FontWeight::MEDIUM).child(l.label))
                     .child(div().relative().child(probe("lh-state")).flex_1().min_w_0().text_size(px(13.)).text_color(if matches!(st, Some(Status::Error(_)) | Some(Status::Missing(_))) { t.red } else { t.mu }).child(txt.clone()))
-                    .when_some(btn, |d, (id, label)| { let g2 = g.clone(); let on = id == "lh-on"; d.child(primary(t).id(id).relative().child(probe(id)).flex().items_center().child(label).on_click(cx.listener(move |w, _, _, cx| { if on { w.set_helper_off(&g2, false, cx); } else { w.install_helper(&g2, cx); } cx.notify(); }))) })
+                    .when_some(btn, |d, (id, label)| { let g2 = g.clone(); let on = id == "lh-on"; let cancel = id == "lh-cancel"; d.child(if cancel { ghost(t) } else { primary(t) }.id(id).relative().child(probe(id)).flex().items_center().child(label).on_click(cx.listener(move |w, _, _, cx| { if cancel { w.cancel_helper_setup(&g2, cx); } else if on { w.set_helper_off(&g2, false, cx); } else { w.install_helper(&g2, cx); } cx.notify(); }))) })
                     .when_some(url, |d, u| d.child(ghost(t).id("lh-runtime").flex().items_center().child("Get it").on_click(move |_, _, cx| cx.open_url(&u)))))
                 .when_some(manual.filter(|_| matches!(st, Some(Status::Missing(_)))), |d, m| d.child(div().text_size(px(12.5)).text_color(t.mu).child(m.to_string())))
+                // (0.9.1) a copy passed over for its version: why Tern uses its own
+                .when_some(note, |d, n| d.child(div().relative().child(probe("lh-note")).text_size(px(12.5)).text_color(t.mu).child(n)))
                 .into_any_element());
         }
         body.push(div().px(px(14.)).pt(px(10.)).pb(px(4.)).text_size(px(12.)).text_color(t.fa).child(if running.is_empty() { "No language helper runs for this project" } else { "Running for this project" }).into_any_element());
@@ -361,16 +413,19 @@ impl Workspace {
         }
         let Some((_, _, v)) = self.lang.report.clone() else { return div().py(px(10.)).text_size(px(13.)).text_color(t.mu).child(if crate::core::remote::is_remote(&self.project().map(|p| p.root.clone()).unwrap_or_default()) { "Asking the other machine…" } else { "Looking for the helpers…" }).into_any_element() };
         if let Some(e) = v["error"].as_str() { return div().py(px(10.)).text_size(px(13.)).text_color(t.red).child(e.to_string()).into_any_element() }
-        let off = self.saved.settings.lsp_off.clone();
+        let off = self.saved.settings.lsp_off.clone(); let on_all = self.saved.settings.lsp_on.clone();
         // the languages of the open files first (the ones in use), then the rest in Tern's order
         let used: HashSet<&'static str> = self.editors.docs.keys().filter_map(|p| lsp::lang_info(p)).map(|i| i.group).collect();
         let mut list = v.as_array().cloned().unwrap_or_default();
         list.sort_by_key(|r| !used.contains(r["group"].as_str().unwrap_or("")));
         let rows = list.into_iter().map(|r| {
             let g = r["group"].as_str().unwrap_or("").to_string();
-            let is_off = off.contains(&g);
+            // (0.9.1) Ruff: off where the project does not configure it, unless turned on for all
+            let auto_off = r["auto_off"] == true && !on_all.contains(&g) && !off.contains(&g);
+            let is_off = off.contains(&g) || auto_off;
             let inst = &r["install"];
-            let state: (String, gpui_kit::Hsla) = if is_off { ("off".into(), t.fa) }
+            let state: (String, gpui_kit::Hsla) = if auto_off { ("off: this project does not configure Ruff ([tool.ruff] in pyproject.toml, ruff.toml); On starts it in every Python project".into(), t.fa) }
+                else if is_off { ("off".into(), t.fa) }
                 else if inst["state"] == "running" { (inst["step"].as_str().unwrap_or("setting up…").to_string(), t.amber) }
                 else if r["found"].is_string() { ("installed".into(), t.green) }
                 else if inst["state"] == "failed" { (inst["error"].as_str().unwrap_or("the set-up failed").to_string(), t.red) }
@@ -386,9 +441,11 @@ impl Workspace {
                     .child(div().flex_1().min_w_0().flex().flex_col().child(div().text_size(px(14.)).text_color(t.tx).child(format!("{} · {}", r["language"].as_str().unwrap_or(""), r["label"].as_str().unwrap_or(""))))
                         .child(div().relative().child(probe(format!("lsp-state-{g}"))).flex().items_center().gap(px(6.)).text_size(px(12.5)).text_color(state.1).child(div().size(px(7.)).rounded(px(4.)).bg(state.1)).child(state.0)))
                     .when(can_install, |d| d.child(primary(t).id(SharedString::from(format!("inst-{g}"))).relative().child(probe(format!("inst-{g}"))).flex().items_center().child("Install").on_click(cx.listener(move |w, _, _, cx| w.install_helper(&g1, cx)))))
+                    .when(inst["state"] == "running", |d| { let g3 = g.clone(); d.child(ghost(t).id(SharedString::from(format!("cancel-{g}"))).relative().child(probe(format!("cancel-{g}"))).flex().items_center().child("Cancel").on_click(cx.listener(move |w, _, _, cx| w.cancel_helper_setup(&g3, cx)))) })
                     .child(div().id(SharedString::from(format!("lsp-off-{g}"))).relative().child(probe(format!("lsp-off-{g}"))).cursor_pointer().h(px(26.)).px(px(12.)).flex().items_center().rounded(px(7.)).text_size(px(13.)).bg(t.island2).text_color(if is_off { t.mu } else { t.tx })
-                        .child(if is_off { "Off" } else { "On" }).on_click(cx.listener(move |w, _, _, cx| { let now_off = !w.saved.settings.lsp_off.contains(&g2); w.set_helper_off(&g2, now_off, cx); }))))
+                        .child(if is_off { "Off" } else { "On" }).on_click(cx.listener(move |w, _, _, cx| { w.set_helper_off(&g2, !is_off, cx); }))))
                 .child(div().text_size(px(12.)).text_color(t.fa).child(format!("Memory: {}", r["note"].as_str().unwrap_or(""))))
+                .when_some(r["why"].as_str().map(str::to_string), |d, why| d.child(div().text_size(px(12.)).text_color(t.mu).child(why)))
         }).collect::<Vec<_>>();
         div().flex().flex_col().children(rows).into_any_element()
     }
@@ -472,22 +529,39 @@ impl Workspace {
     fn format_with_helper(&mut self, path: String, srv: Arc<lsp::Server>, window: &mut Window, cx: &mut Context<Self>) {
         let Some(st) = self.editors.docs.get(&path).map(|d| d.state.clone()) else { return };
         let Some(info) = lsp::lang_info(&path) else { return };
-        srv.sync(&path, info.lang_id, &st.read(cx).text().to_string());
-        let tab = 4;
-        let rx = srv.request("textDocument/formatting", json!({"textDocument": {"uri": lsp::uri_of(&path)}, "options": {"tabSize": tab, "insertSpaces": true, "trimTrailingWhitespace": true, "insertFinalNewline": true}}));
+        let root = self.project().map(|p| p.root.clone()).unwrap_or_default();
         let label = srv.label;
+        let t0 = st.read(cx).text().to_string();
         cx.spawn_in(window, async move |w, cx| {
+            // (0.9.1 review) the file's own indentation (.editorconfig, else its lines), read where the project is
+            let (r2, p2) = (root.clone(), path.clone());
+            let indent = cx.background_executor().spawn(async move { crate::ui::runui::indent_of(&r2, &p2, &t0) }).await;
+            let Ok(Some((rx, v0))) = w.update(cx, |w, cx| {
+                let text = w.editors.docs.get(&path)?.state.read(cx).text().to_string();
+                srv.sync(&path, info.lang_id, &text);
+                let v0 = srv.version_of(&path).map(|v| v as i64);
+                Some((srv.request("textDocument/formatting", json!({"textDocument": {"uri": lsp::uri_of(&path)}, "options": indent.options()})), v0))
+            }) else { return };
             let r = rx.await;
             let _ = w.update_in(cx, |w, window, cx| match r {
+                // (0.9.1 review) typed meanwhile: the edits were made for an older text, never applied
+                Ok(Ok(_)) if !w.editors.docs.get(&path).is_some_and(|d| w.lsp.edit_fits(&path, &d.state.read(cx).text().to_string(), v0)) => w.flash(lsp::STALE_EDIT, cx),
                 Ok(Ok(v)) => { let edits: Vec<lsp_types::TextEdit> = serde_json::from_value(v).unwrap_or_default(); let n = if edits.is_empty() { 0 } else { w.edit_buffer(&path, &edits, window, cx) }; w.flash(&if n == 0 { format!("Already formatted ({label})") } else { format!("Formatted with {label}") }, cx); }
                 Ok(Err(e)) => w.flash(&e, cx),
                 Err(_) => w.flash("The language helper stopped", cx),
             });
         }).detach();
     }
+    /// (0.9.1 review) Whether a helper's workspace edit fits the open editors' texts (lsp::Hub::edit_fits for every
+    /// open file it changes).
+    pub fn lsp_edit_fits(&self, edit: &Value, cx: &gpui_kit::App) -> bool {
+        lsp::edit_versions(edit).into_iter().all(|(f, v)| match self.editors.docs.get(&f) { Some(d) => self.lsp.edit_fits(&f, &d.state.read(cx).text().to_string(), v), None => true })
+    }
     /// A workspace edit (a quick fix, a helper's `workspace/applyEdit`): open files changed in their editor (one undo
     /// each, unsaved edits kept), the others where they are. How many places changed.
     pub fn apply_workspace_edit(&mut self, edit: &Value, window: &mut Window, cx: &mut Context<Self>) -> usize {
+        // (0.9.1 review) edits made for an older text than the editor's would corrupt the file: none is applied
+        if !self.lsp_edit_fits(edit, cx) { self.flash(lsp::STALE_EDIT, cx); return 0 }
         let mut n = 0; let mut far = vec![];
         for (f, edits) in crate::core::lsp_files::edit_files(edit) { if self.editors.docs.contains_key(&f) { n += self.edit_buffer(&f, &edits, window, cx); } else { far.push((f, edits)); } }
         if !far.is_empty() {
@@ -497,6 +571,197 @@ impl Workspace {
             }).detach();
         }
         n
+    }
+}
+
+impl Workspace {
+    // ------------------------------------------------------------------------------------------- call hierarchy
+    /// Call Hierarchy (⌃⌥H, VS Code's ⇧⌥H; Go → Call Hierarchy; Find Action): the function at the cursor, who calls it
+    /// (Incoming Calls) or what it calls (Outgoing Calls), each level opened by a tap, a tap on a row goes there. Asked
+    /// of the file's language helper (`textDocument/prepareCallHierarchy`, `callHierarchy/incomingCalls`,
+    /// `outgoingCalls`); a project on another machine: its helper there.
+    pub fn call_hierarchy(&mut self, path: &str, st: &Entity<EditorState>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(root) = self.project().map(|p| p.root.clone()) else { return };
+        let Some(info) = lsp::lang_info(path) else { self.flash("No language helper for this file: no call hierarchy here (see Settings → Language servers)", cx); return };
+        let Some(soon) = self.lsp.server_soon(&root, path, &self.lsp_tx) else { self.flash("The language helper is not running for this file (see the status bar)", cx); return };
+        let (text, off) = { let s = st.read(cx); (s.text().clone(), s.cursor()) };
+        let pos = lsp_pos(&text, off); let (t, p) = (text.to_string(), path.to_string());
+        let ask = cx.background_spawn(async move {
+            let Some(srv) = soon.get().await else { return Err("The language helper did not start".to_string()) };
+            if !srv.can("callHierarchyProvider") { return Err(format!("{} has no call hierarchy", srv.label)) }
+            srv.sync(&p, info.lang_id, &t);
+            match srv.request("textDocument/prepareCallHierarchy", json!({"textDocument": {"uri": lsp::uri_of(&p)}, "position": {"line": pos.line, "character": pos.character}})).await {
+                Ok(Ok(v)) => Ok((srv, v.as_array().cloned().unwrap_or_default())), Ok(Err(e)) => Err(e), Err(_) => Err("the language helper stopped".into()) }
+        });
+        cx.spawn_in(window, async move |w, cx| {
+            let r = ask.await;
+            let _ = w.update_in(cx, |w, window, cx| match r {
+                Err(e) => w.flash(&e, cx),
+                Ok((_, items)) if items.is_empty() => w.flash("No function here: put the cursor on a function or method name", cx),
+                Ok((srv, items)) => {
+                    let name = items[0]["name"].as_str().unwrap_or("").to_string();
+                    let mut tree = CallTree { incoming: true, roots: items, rows: vec![], srv, next: 0, name };
+                    tree.reset(true);
+                    w.lang.calls = Some(tree);
+                    w.open_overlay("callhier", window, cx);
+                    // the first level at once, as VS Code and JetBrains show it
+                    let n = w.lang.calls.as_ref().map(|c| c.rows.len()).unwrap_or(0);
+                    for i in (0..n).rev() { w.calls_toggle(i, cx); }
+                }
+            });
+        }).detach();
+    }
+    /// Incoming Calls or Outgoing Calls (the toggle in its header).
+    pub fn calls_direction(&mut self, incoming: bool, cx: &mut Context<Self>) {
+        let Some(c) = self.lang.calls.as_mut() else { return };
+        if c.incoming == incoming { return }
+        c.reset(incoming);
+        if let Some(o) = self.overlay.as_mut() { o.sel = 0; }
+        let n = c.rows.len();
+        for i in (0..n).rev() { self.calls_toggle(i, cx); }
+        cx.notify();
+    }
+    /// A row opens (its callers or callees asked for) or closes.
+    pub fn calls_toggle(&mut self, i: usize, cx: &mut Context<Self>) {
+        let Some(c) = self.lang.calls.as_mut() else { return };
+        let Some(r) = c.rows.get(i).cloned() else { return };
+        if r.loading || r.leaf { return }
+        if r.open {
+            let end = c.rows[i + 1..].iter().position(|x| x.depth <= r.depth).map(|k| i + 1 + k).unwrap_or(c.rows.len());
+            c.rows.drain(i + 1..end); c.rows[i].open = false; cx.notify(); return
+        }
+        c.rows[i].loading = true;
+        let (srv, incoming, id) = (c.srv.clone(), c.incoming, r.id);
+        let rx = srv.request(if incoming { "callHierarchy/incomingCalls" } else { "callHierarchy/outgoingCalls" }, json!({"item": r.item}));
+        cx.spawn(async move |w, cx| {
+            let got = rx.await;
+            let _ = w.update(cx, |w, cx| {
+                let Some(c) = w.lang.calls.as_mut() else { return };
+                // (the tree changed meanwhile: another direction, closed)
+                if c.incoming != incoming { return }
+                let Some(i) = c.rows.iter().position(|x| x.id == id) else { return };
+                c.rows[i].loading = false;
+                let list = match got { Ok(Ok(v)) => v.as_array().cloned().unwrap_or_default(), Ok(Err(e)) => { w.flash(&e, cx); return } Err(_) => vec![] };
+                let depth = c.rows[i].depth + 1;
+                let kids: Vec<CallRow> = list.into_iter().filter_map(|x| { let it = x[if incoming { "from" } else { "to" }].clone(); if it.is_null() { return None } let from = x["fromRanges"].as_array().cloned().unwrap_or_default(); Some((it, from)) }).collect::<Vec<_>>().into_iter().map(|(it, from)| c.row(it, depth, from)).collect();
+                if kids.is_empty() { c.rows[i].leaf = true; } else { c.rows[i].open = true; }
+                let at = i + 1; c.rows.splice(at..at, kids);
+                cx.notify();
+            });
+        }).detach();
+        cx.notify();
+    }
+    /// A row's place: a caller at its call (incoming), a callee or the function itself at its definition.
+    fn calls_place(c: &CallTree, r: &CallRow) -> Option<Spot> {
+        let uri = r.item["uri"].as_str()?;
+        let at = if c.incoming && r.depth > 0 { r.from.first().map(|f| &f["start"]) } else { None }.unwrap_or(&r.item["selectionRange"]["start"]);
+        Some((lsp::path_of(uri), at["line"].as_u64().unwrap_or(0) as u32, at["character"].as_u64().unwrap_or(0) as u32))
+    }
+    pub fn calls_go(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(spot) = self.lang.calls.as_ref().and_then(|c| c.rows.get(i).and_then(|r| Self::calls_place(c, r))) else { return };
+        self.overlay = None;
+        self.nav_record(cx);
+        let (p, l, ch) = spot;
+        self.jump_to(&p, Jump::At(l as usize + 1, ch), window, cx);
+        cx.notify();
+    }
+    fn calls_view(&mut self, t: &Theme, sel: usize, cx: &mut Context<Self>) -> AnyElement {
+        let root = self.project().map(|p| p.root.clone()).unwrap_or_default();
+        let Some(c) = self.lang.calls.as_ref() else { return div().into_any_element() };
+        let incoming = c.incoming;
+        let seg = |id: &'static str, label: &'static str, on: bool, inc: bool| div().id(id).relative().child(probe(id)).cursor_pointer().h(px(26.)).px(px(12.)).flex().items_center().rounded(px(7.)).text_size(px(13.)).font_weight(FontWeight::MEDIUM)
+            .when(on, |d| d.bg(t.island).text_color(t.tx).shadow_sm()).when(!on, |d| d.text_color(t.mu)).child(label).on_click(cx.listener(move |w, _, _, cx| w.calls_direction(inc, cx)));
+        let rows: Vec<AnyElement> = c.rows.iter().enumerate().map(|(i, r)| {
+            let name = r.item["name"].as_str().unwrap_or("").to_string();
+            let detail = r.item["detail"].as_str().unwrap_or("").to_string();
+            let file = r.item["uri"].as_str().map(lsp::path_of).unwrap_or_default();
+            let rel = file.strip_prefix(&format!("{root}/")).unwrap_or(&file).to_string();
+            let line = Self::calls_place(c, r).map(|s| s.1 + 1).unwrap_or(1);
+            let tri = if r.loading { "…" } else if r.leaf { " " } else if r.open { "▾" } else { "▸" };
+            let calls = if r.from.len() > 1 { format!(" · {} calls", r.from.len()) } else { String::new() };
+            div().id(SharedString::from(format!("ch-row-{i}"))).relative().child(probe(format!("ch-row-{i}"))).h(px(30.)).flex_none().flex().items_center().gap(px(6.)).pr(px(10.)).pl(px(6. + 16. * r.depth as f32)).rounded(px(8.)).cursor_pointer()
+                .when(i == sel, |d| d.bg(t.sel)).hover(|s| s.bg(t.hover))
+                // the triangle opens a level (a tap: no keys needed)
+                .child(div().id(SharedString::from(format!("ch-x-{i}"))).relative().child(probe(format!("ch-x-{i}"))).w(px(20.)).h(px(24.)).flex().items_center().justify_center().text_color(t.mu)
+                    .child(tri).on_click(cx.listener(move |w, _, _, cx| { cx.stop_propagation(); w.calls_toggle(i, cx); })))
+                .child(letter(sym_kind(r.item["kind"].as_u64().unwrap_or(12)), t))
+                .child(div().flex_none().text_size(px(13.5)).child(name))
+                .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().text_size(px(12.)).text_color(t.fa).child(format!("{}{calls}", if detail.is_empty() { String::new() } else { format!("  {detail}") })))
+                .child(div().flex_none().text_size(px(12.)).text_color(t.fa).child(format!("{rel}:{line}")))
+                .on_mouse_move(cx.listener(move |w, _, _, cx| { if let Some(o) = w.overlay.as_mut() { if o.sel != i { o.sel = i; cx.notify(); } } }))
+                .on_click(cx.listener(move |w, _, window, cx| w.calls_go(i, window, cx))).into_any_element()
+        }).collect();
+        let empty = c.rows.iter().all(|r| r.leaf) && c.rows.len() == c.roots.len();
+        div().w(fit_w(680.)).max_h(crate::ui::overlays::ov_max(620.)).bg(t.modal).border_1().border_color(t.bd2).rounded(px(16.)).shadow_lg().flex().flex_col().overflow_hidden()
+            .child(div().min_h(px(48.)).flex_none().flex().flex_wrap().items_center().gap(px(10.)).px(px(16.)).py(px(6.)).border_b_1().border_color(t.bd)
+                .child(div().flex_1().min_w(px(160.)).font_weight(FontWeight::SEMIBOLD).overflow_hidden().whitespace_nowrap().text_ellipsis().child(format!("Call Hierarchy — {}", c.name)))
+                .child(div().flex().items_center().p(px(2.)).rounded(px(9.)).bg(t.island2).child(seg("ch-incoming", "Incoming Calls", incoming, true)).child(seg("ch-outgoing", "Outgoing Calls", !incoming, false)))
+                .child(kbd(t, "esc")))
+            .child(div().id("ch-list").p(px(6.)).overflow_y_scroll().flex().flex_col().children(rows))
+            .when(empty, |d| d.child(div().px(px(16.)).pb(px(12.)).text_size(px(13.)).text_color(t.mu).child(if incoming { "Nothing calls it (that the language helper knows of)." } else { "It calls nothing (that the language helper knows of)." })))
+            .child(div().px(px(16.)).py(px(8.)).border_t_1().border_color(t.bd).text_size(px(12.)).text_color(t.fa).child(if incoming { "▸ opens who calls that one · a tap on a row goes to the call" } else { "▸ opens what that one calls · a tap on a row goes to the function" }))
+            .into_any_element()
+    }
+
+    // ------------------------------------------------------------------------------------------- inlay hints
+    /// A big file asks inlay hints for the rows it shows (and around them): scrolled past them, it asks again.
+    fn hints_follow_scroll(&mut self, cx: &mut Context<Self>) {
+        if !self.saved.settings.inlay_hints { return }
+        let Some(path) = self.project().and_then(|p| p.active.clone()) else { return };
+        let (Some(rows), Some(st)) = (self.lang.hint_rows.get(&path).cloned(), self.editors.docs.get(&path).map(|d| d.state.clone())) else { return };
+        self.lang.hint_rows.retain(|p, _| self.editors.docs.contains_key(p));
+        let Some((a, b)) = rows.get() else { return };
+        let s = st.read(cx);
+        if s.text().lines_len() <= crate::ui::lspui::HINT_ALL_ROWS { return }
+        let Some(shown) = s.visible_row_range() else { return };
+        if shown.start < a || shown.end > b { rows.set(None); st.update(cx, |s, cx| s.refresh(cx)); }
+    }
+
+    // ------------------------------------------------------------------------------------------- runtimes
+    /// (0.9.1) The project's running helpers whose runtime choice changed (Settings → Runtimes here, Claude's
+    /// tern_runtimes): asked where the project is, off the window's thread, at once after a change made here and every
+    /// 20 seconds while helpers run.
+    fn rt_check(&mut self, cx: &mut Context<Self>) {
+        let Some(root) = self.project().map(|p| p.root.clone()) else { return };
+        let rev = crate::core::runtimes::REV.load(std::sync::atomic::Ordering::Relaxed);
+        if self.lang.rt_pending || (rev == self.lang.rt_rev && self.lang.rt_at.is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(20))) { return }
+        if self.lsp.running(&root).is_empty() { self.lang.rt_ask.clear(); self.lang.rt_at = Some(std::time::Instant::now()); return }
+        self.lang.rt_pending = true; self.lang.rt_rev = rev;
+        let hub = self.lsp.clone();
+        cx.spawn(async move |w, cx| {
+            let r2 = root.clone();
+            let ch = cx.background_executor().spawn(async move { hub.runtime_changes(&r2) }).await;
+            let _ = w.update(cx, |w, cx| {
+                w.lang.rt_pending = false; w.lang.rt_at = Some(std::time::Instant::now());
+                let ask: Vec<lsp::RtChange> = ch.into_iter().filter(|c| w.lang.rt_later.get(&c.key) != Some(&c.value)).collect();
+                if ask != w.lang.rt_ask { w.lang.rt_ask = ask; cx.notify(); }
+            });
+        }).detach();
+    }
+    /// "Restart Eclipse JDT LS to use JDK 21?" above the editor, with Restart and Later.
+    pub fn restart_card(&self, t: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let root = self.project()?.root.clone();
+        let c = self.lang.rt_ask.iter().find(|c| c.key.starts_with(&format!("{root}::")))?.clone();
+        let (k1, k2, v2) = (c.key.clone(), c.key.clone(), c.value.clone());
+        Some(div().id("lh-restart").relative().child(probe("lh-restart")).flex_none().flex().flex_wrap().items_center().gap(px(10.)).px(px(16.)).py(px(6.)).text_size(px(12.5)).border_b_1().border_color(t.bd).bg(t.blue.opacity(0.08))
+            .child(div().flex_1().min_w(px(160.)).text_color(t.tx).child(format!("Restart {} to use {}?", c.label, c.runtime)))
+            .child(primary(t).id("lh-restart-go").relative().child(probe("lh-restart-go")).flex().items_center().child("Restart").on_click(cx.listener(move |w, _, window, cx| w.restart_helper(&k1, window, cx))))
+            .child(ghost(t).id("lh-restart-later").relative().child(probe("lh-restart-later")).flex().items_center().child("Later").on_click(cx.listener(move |w, _, _, cx| { w.lang.rt_later.insert(k2.clone(), v2.clone()); w.lang.rt_ask.retain(|x| x.key != k2); cx.notify(); })))
+            .into_any_element())
+    }
+    /// Restart a helper (the card's Restart): stopped, then started again for the open files of its language, with
+    /// the runtime chosen now.
+    pub fn restart_helper(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let _ = window;
+        let Some((root, group)) = key.rsplit_once("::").map(|(r, g)| (r.to_string(), g.to_string())) else { return };
+        let label = self.lsp.servers.lock().unwrap().get(key).map(|s| s.label).unwrap_or("The language helper");
+        self.lsp.stop_key(key); self.lsp_status.remove(key);
+        self.lang.rt_ask.retain(|x| x.key != key); self.lang.rt_later.remove(key);
+        let pre = format!("{}/", root.trim_end_matches('/'));
+        let open: Vec<String> = self.editors.docs.keys().filter(|p| p.starts_with(&pre) && (lsp::lang_info(p).is_some_and(|i| i.group == group) || lsp::extra_info(&root, p).iter().any(|i| i.group == group))).cloned().collect();
+        for p in open { if let Some(st) = self.editors.docs.get(&p).map(|d| d.state.clone()) { self.attach_lsp(&p, &st, cx); } }
+        self.flash(&format!("Restarting {label}…"), cx);
+        cx.notify();
     }
 }
 

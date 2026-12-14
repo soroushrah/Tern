@@ -1,0 +1,10 @@
+{
+  "main": { "prefix": "main", "body": ["fun main() {", "\t$0", "}"], "description": "fun main" },
+  "fun": { "prefix": "fun", "body": ["fun ${1:name}(${2}) {", "\t$0", "}"], "description": "Function" },
+  "class": { "prefix": "class", "body": ["class ${1:$TM_FILENAME_BASE} {", "\t$0", "}"], "description": "class" },
+  "data class": { "prefix": "data", "body": "data class ${1:Name}(val ${2:id}: ${3:Int})$0", "description": "data class" },
+  "if": { "prefix": "if", "body": ["if (${1:condition}) {", "\t$TM_SELECTED_TEXT$0", "}"], "description": "if" },
+  "for": { "prefix": "for", "body": ["for (${1:item} in ${2:items}) {", "\t$TM_SELECTED_TEXT$0", "}"], "description": "for loop" },
+  "try / catch": { "prefix": "try", "body": ["try {", "\t$TM_SELECTED_TEXT$1", "} catch (${2:e}: ${3:Exception}) {", "\t$0", "}"], "description": "try / catch" },
+  "when": { "prefix": "when", "body": ["when (${1:value}) {", "\t${2:else} -> ${3:TODO()}$0", "}"], "description": "when" }
+}

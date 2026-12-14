@@ -16,7 +16,7 @@ thread_local! {
 }
 /// A popup's height limit: its own size, but never taller than the window allows.
 /// Settings' categories (left), in order.
-pub const SETTINGS_TABS: [(&str, &str); 9] = [("general", "General"), ("editor", "Editor"), ("runtimes", "Runtimes"), ("claude", "Claude"), ("remote", "Remote access"), ("sounds", "Sounds"), ("lsp", "Language servers"), ("keymap", "Shortcuts"), ("updates", "Updates")];
+pub const SETTINGS_TABS: [(&str, &str); 11] = [("general", "General"), ("editor", "Editor"), ("snippets", "Snippets"), ("files", "Files"), ("runtimes", "Runtimes"), ("claude", "Claude"), ("remote", "Remote access"), ("sounds", "Sounds"), ("lsp", "Language servers"), ("keymap", "Shortcuts"), ("updates", "Updates")];
 pub(crate) fn ov_max(h: f32) -> gpui_kit::Pixels { px(h).min(OV_MAX.with(|m| m.get())) }
 
 gpui_kit::actions!(tern, [ToggleClaude, ToggleTerm, SearchEverywhere, Switcher, Settings, Commit, NewSession, ChatFind, CloseOverlay, OvUp, OvDown, OvEnter, OvTab, OvShiftTab, FindInFiles, ToggleTree, GotoClass, GotoFile, GotoSymbol]);
@@ -68,7 +68,7 @@ impl Workspace {
     pub(crate) fn ov_key(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(kind) = self.overlay.as_ref().map(|o| o.kind.clone()) else { return };
         if kind == "run" { if let Some(o) = self.overlay.as_mut() { let _ = o; } }
-        let n = match kind.as_str() { "search" => self.search_len(), "switcher" => self.saved.projects.len() + 1, "run" => self.run_tasks_shown(cx).len(), "structure" | "problems" => self.lang_overlay_len(&kind, cx), _ => 0 };
+        let n = match kind.as_str() { "search" => self.search_len(), "switcher" => self.saved.projects.len() + 1, "run" => self.run_tasks_shown(cx).len(), "structure" | "problems" | "callhier" => self.lang_overlay_len(&kind, cx), "pkgadd" => self.pkg_results_len(), _ => 0 };
         match key {
             "up" => { if let Some(o) = self.overlay.as_mut() { o.sel = o.sel.saturating_sub(1); } self.search_moved(); }
             "down" => { if let Some(o) = self.overlay.as_mut() { o.sel = (o.sel + 1).min(n.saturating_sub(1)); } self.search_moved(); }
@@ -80,8 +80,8 @@ impl Workspace {
                 "gotoline" => { let v = self.overlay.as_ref().and_then(|o| o.input.as_ref()).map(|i| i.read(cx).value().to_string()).unwrap_or_default(); self.overlay = None;
                     let mut it = v.split(':'); let line: usize = it.next().and_then(|x| x.trim().parse().ok()).unwrap_or(0); let col: usize = it.next().and_then(|x| x.trim().parse().ok()).unwrap_or(1);
                     if line > 0 { self.nav_record(cx); if let Some(p) = self.project().and_then(|p| p.active.clone()) { if let Some(d) = self.editors.docs.get(&p) { let st = d.state.clone(); st.update(cx, |s, cx| s.set_cursor_position(gpui_component::input::Position { line: (line - 1) as u32, character: (col.max(1) - 1) as u32 }, window, cx)); } } } }
-                "structure" | "problems" => self.lang_overlay_enter(&kind, window, cx),
-                "pkgadd" | "pkgremove" => self.pkg_dialog_go(cx),
+                "structure" | "problems" | "callhier" => self.lang_overlay_enter(&kind, window, cx),
+                "pkgadd" | "pkgremove" => self.pkg_dialog_enter(window, cx),
                 "rename" => { let v = self.overlay.as_ref().and_then(|o| o.input.as_ref()).map(|i| i.read(cx).value().trim().to_string()).unwrap_or_default(); self.overlay = None; if !v.is_empty() { self.do_rename(v, window, cx); } }
                 "run" => { let sel = self.overlay.as_ref().map(|o| o.sel).unwrap_or(0); if let Some(t) = self.run_tasks_shown(cx).get(sel).cloned() { self.pick_run(t, cx); } }
                 _ => {}
@@ -150,7 +150,7 @@ impl Workspace {
             "dbconn" => self.db_dialog_view(t, window, cx),
             "dkserver" => self.dk_dialog_view(t, cx),
             "webbm" => self.web_dialog_view(t, cx),
-            "structure" | "problems" | "lsphelpers" => self.lang_overlay_view(&kind, t, window, cx),
+            "structure" | "problems" | "lsphelpers" | "callhier" => self.lang_overlay_view(&kind, t, window, cx),
             "gotoline" | "rename" => { let inp = o.input.clone().unwrap(); let title = if kind == "gotoline" { "Go to Line" } else { "Rename" };
                 modal(420.).child(div().h(px(48.)).flex().items_center().px(px(16.)).border_b_1().border_color(t.bd).font_weight(FontWeight::SEMIBOLD).child(title))
                     .child(div().p(px(16.)).flex().flex_col().gap(px(10.)).child(Input::new(&inp)).child(div().text_size(px(12.5)).text_color(t.fa).child(if kind == "gotoline" { "Enter to go · Esc to close" } else { "Enter renames it everywhere (language server) · Esc to close" }))
@@ -189,6 +189,10 @@ impl Workspace {
         let remote_root = crate::core::remote::is_remote(&root);
         // Settings → Language servers: every helper Tern knows, looked for where the project is (ui/langui.rs)
         let helpers = (sec == "lsp").then(|| self.lsp_settings_rows(t, cx));
+        // (0.9.1) Settings → Snippets: your own, per language (ui/snippetsui.rs)
+        let snips = (sec == "snippets").then(|| self.snippets_settings(t, window, cx));
+        // (0.9.1) Settings → Files: where downloads go (ui/downloads.rs)
+        let dl_dir = (sec == "files").then(|| self.download_dir_ctl(t, cx));
         macro_rules! seg { ($id:expr, $opts:expr, $cur:expr, $set:expr) => {{
             let cur = $cur; let mut d = div().flex().flex_wrap().items_center().p(px(2.)).rounded(px(9.)).bg(t.island2);
             for (v, l) in $opts { let on = cur == v; let v2 = v.clone(); d = d.child(div().id(SharedString::from(format!("{}-{}", $id, l))).cursor_pointer().h(px(26.)).px(px(12.)).flex().items_center().rounded(px(7.)).text_size(px(13.)).font_weight(FontWeight::MEDIUM).when(on, |d| d.bg(t.island).text_color(t.tx).shadow_sm()).when(!on, |d| d.text_color(t.mu)).child(l)
@@ -213,11 +217,18 @@ impl Workspace {
                         .child(title.to_string()).on_click(cx.listener(move |w, _, _, cx| { if id2 == "keymap" { w.keys.sc_found = None; } if let Some(o) = w.overlay.as_mut() { o.tab = id2.clone(); } cx.notify(); })) })))
             .child(div().id("set-body").relative().child(probe("set-body")).flex_1().min_w_0().min_h_0().overflow_y_scroll().overflow_x_hidden().px(px(24.)).pb(px(22.)).pt(px(14.)).flex().flex_col()
                 .child(div().mb(px(4.)).text_size(px(16.)).font_weight(FontWeight::SEMIBOLD).child(SETTINGS_TABS.iter().find(|x| x.0 == sec).map(|x| x.1).unwrap_or("")))
+                .when_some(snips, |d, x| d.child(x))
                 .when(sec == "general", |d| d.child(row("Theme", "", seg!("theme", [("dark".to_string(), "Dark"), ("light".to_string(), "Light")], st.theme.clone(), |w: &mut Workspace, v: String| { w.saved.settings.theme = v; let th = w.theme(); let _ = th; w.retheme = true; }).into_any_element())))
                 .when(sec == "general", |d| d.child(row("Auto-save", "Write changes to disk as you type, when switching away and before sending to Claude", seg!("autosave", onoff, st.auto_save, |w: &mut Workspace, v: bool| w.saved.settings.auto_save = v).into_any_element())))
                 .when(sec == "general", |d| d.child(row("Copy on select", "Claude chat & terminal, like the Claude Code CLI", seg!("cos", onoff, st.copy_on_select, |w: &mut Workspace, v: bool| w.saved.settings.copy_on_select = v).into_any_element())))
                 .when(sec == "general", |d| d.child(row("Editor font size", "", seg!("fs", [(12.0f32, "12"), (13., "13"), (14., "14"), (15., "15"), (16., "16"), (18., "18")], st.font_size, |w: &mut Workspace, v: f32| w.saved.settings.font_size = v).into_any_element())))
-                .when(sec == "editor", |d| d.child(row("Reformat on save", "(Pint, Prettier, ruff/black, rustfmt when found in the project)", seg!("fos", onoff, st.format_on_save, |w: &mut Workspace, v: bool| w.saved.settings.format_on_save = v).into_any_element())))
+                .when(sec == "editor", |d| d.child(row("Skip files listed in .gitignore", "Search Everywhere, Go to File, Find / Replace in Files and the chat's @ list leave them out (off: they find them, only build and cache folders are skipped)", seg!("sgi", onoff, st.search_skip_gitignored, |w: &mut Workspace, v: bool| { w.saved.settings.search_skip_gitignored = v; w.search_settings_changed(); }).into_any_element())))
+                .when(sec == "editor", |d| d.child(row("Reformat on save", "an explicit ⌘S reformats: Pint, Prettier, ruff/black, rustfmt when found in the project; other files (Go, C, Java, Kotlin…) by their language helper, indented as the file is (.editorconfig, else its lines)", seg!("fos", onoff, st.format_on_save, |w: &mut Workspace, v: bool| w.saved.settings.format_on_save = v).into_any_element())))
+                .when(sec == "editor", |d| d.child(row("Organize imports on save", "an explicit ⌘S first sorts and cleans the imports with the language helper (gopls, Ruff…), then reformats if Reformat on save is on", seg!("ois", onoff, st.organize_imports_on_save, |w: &mut Workspace, v: bool| w.saved.settings.organize_imports_on_save = v).into_any_element())))
+                .when(sec == "editor", |d| d.child(row("Rust: check with Clippy", "rust-analyzer runs cargo clippy instead of cargo check: Clippy's lints as errors and warnings in the editor (slower on big crates)", seg!("clippy", onoff, st.rust_clippy, |w: &mut Workspace, v: bool| { w.saved.settings.rust_clippy = v; w.rust_clippy_changed(); }).into_any_element())))
+                .when(sec == "editor", |d| d.child(row("Inlay hints", "parameter names and types from the language helper, shown in the code (not part of the file)", seg!("inlay", onoff, st.inlay_hints, |w: &mut Workspace, v: bool| { w.saved.settings.inlay_hints = v; w.lang.hints_changed = true; }).into_any_element())))
+                .when_some(dl_dir, |d, c| d.child(row("Downloads go to", "Where Download to This Mac puts files of another machine (a name taken there is never replaced: \"name (2)\"). Download to… always asks", c)))
+                .when(sec == "files", |d| d.child(row("Ask where to save each download", "On: Download to This Mac asks for a name (one file) or a folder each time, as Download to… does", seg!("dlask", onoff, st.download_ask, |w: &mut Workspace, v: bool| w.saved.settings.download_ask = v).into_any_element())))
                 .children(rt_rows)
                 .when(sec == "runtimes", |d| d.child(h3("All projects on this Mac")))
                 .when(sec == "runtimes", |d| d.child(row("Build memory", "Gradle and Xcode without the IDE. Auto = low-RAM on Macs under 12 GB (single-use JVM, capped heap, 2 workers)", seg!("bmode", [("auto".to_string(), "Auto"), ("low".to_string(), "Low RAM"), ("fast".to_string(), "Fast")], st.build_mode.clone(), |w: &mut Workspace, v: String| w.saved.settings.build_mode = v).into_any_element())))
@@ -277,7 +288,8 @@ impl Workspace {
         if crate::core::remote::is_remote(&root) { crate::core::remote::run_info_async(&root, p.java_home.as_deref().unwrap_or(""), p.android_home.as_deref().unwrap_or("")); return }
         cx.spawn(async move |w, cx| {
             let r2 = root.clone();
-            let data = cx.background_executor().spawn(async move { (crate::core::files::run::project_info_impl(&r2), crate::core::runtimes::toolchain(&r2, &jh, &ah)) }).await;
+            // (0.9.1: Go, Cargo and Python tasks are looked for now too, off the window's thread)
+            let data = cx.background_executor().spawn(async move { let _ = crate::core::runnables::lang_tasks(&r2); (crate::core::files::run::project_info_impl(&r2), crate::core::runtimes::toolchain(&r2, &jh, &ah)) }).await;
             let _ = w.update(cx, |w, cx| { w.run_info.insert(root, data); cx.notify(); });
         }).detach();
     }
@@ -332,7 +344,7 @@ impl Workspace {
                 .child(div().flex_1()).child(div().px(px(8.)).h(px(24.)).flex().items_center().rounded(px(999.)).bg(t.chip).text_size(px(12.)).text_color(t.mu).child(format!("{}{}", if info.pm.is_empty() { "npm".into() } else { info.pm.clone() }, if info.vue { " · Vue" } else { "" })))))
             .child(div().id("run-list").flex_1().min_h(px(60.)).overflow_y_scroll().p(px(8.)).flex().flex_col().gap(px(2.))
                 .when(data.is_none(), |d| d.child(div().p(px(14.)).text_color(t.mu).child("Looking at the project…")))
-                .when(data.is_some() && shown.is_empty(), |d| d.child(div().p(px(14.)).text_color(t.mu).child(if all_n > 0 { "No matching tasks" } else { "No package.json scripts or Capacitor project found here" })))
+                .when(data.is_some() && shown.is_empty(), |d| d.child(div().p(px(14.)).text_color(t.mu).child(if all_n > 0 { "No matching tasks" } else { "No run tasks found here (package.json scripts, Capacitor, Go, Cargo, Python, Make…)" })))
                 .child(div().flex_none().flex().flex_col().gap(px(2.)).children(rows)))
             .when(!miss.is_empty(), |d| d.child(div().px(px(14.)).py(px(8.)).border_t_1().border_color(t.bd).text_size(px(13.)).text_color(t.amber).children(miss.iter().map(|(n, f)| div().child(format!("{n} not found. {f}"))))))
             .child(div().flex().items_center().gap(px(16.)).px(px(14.)).py(px(8.)).border_t_1().border_color(t.bd).text_size(px(12.5)).text_color(t.mu)

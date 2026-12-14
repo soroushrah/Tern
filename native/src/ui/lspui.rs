@@ -6,7 +6,7 @@
 use crate::core::lsp::{self, Event, Hub, Status};
 use crate::core::lsp_files;
 use crate::ui::shell::Workspace;
-use gpui_component::input::{CodeActionProvider, CompletionProvider, DefinitionProvider, EditorState, HoverProvider, Rope, RopeExt};
+use gpui_component::input::{CodeActionProvider, CompletionProvider, DefinitionProvider, EditorState, HoverProvider, InlayHintProvider, Rope, RopeExt};
 use gpui_kit::{App, AppContext, Context, Entity, SharedString, Task, WeakEntity, Window};
 use lsp_types::{CodeAction, CompletionContext, CompletionResponse, Hover, LocationLink};
 use serde_json::{json, Value};
@@ -47,7 +47,21 @@ pub struct Provider { hub: Arc<Hub>, tx: futures::channel::mpsc::UnboundedSender
     /// the places of the last definitions answer (more than one: Tern lists them instead of opening the first)
     many: Arc<Mutex<Vec<Spot>>>,
     /// the window (a quick fix changes files; "No quick fixes here" is said there)
-    ws: WeakEntity<Workspace> }
+    ws: WeakEntity<Workspace>,
+    /// (0.9.1) Settings → Editor "Inlay hints" (one switch for every editor), and the editor (the rows it shows)
+    hints: Rc<std::cell::Cell<bool>>, state: WeakEntity<EditorState>,
+    /// the rows inlay hints were last asked for (a big file: the ones shown and around them)
+    pub hint_rows: Rc<std::cell::Cell<Option<(usize, usize)>>> }
+/// (0.9.1) A file longer than this asks for inlay hints of the rows shown and HINT_MARGIN around them (asked again
+/// when you scroll past them); a shorter one for the whole file, as the editor keeps them while it scrolls.
+pub const HINT_ALL_ROWS: usize = 3000;
+pub const HINT_MARGIN: usize = 300;
+/// The rows to ask hints for: all (None) or a window around the rows shown.
+pub fn hint_window(lines: usize, shown: Option<std::ops::Range<usize>>) -> Option<(usize, usize)> {
+    if lines <= HINT_ALL_ROWS { return None }
+    let s = shown.unwrap_or(0..80);
+    Some((s.start.saturating_sub(HINT_MARGIN), (s.end + HINT_MARGIN).min(lines)))
+}
 impl Provider {
     /// Ask the file's server (one being started is waited for off the window's thread: the window never waits).
     fn ask(&self, method: &str, text: &Rope, offset: usize, extra: Value, cx: &mut App) -> Option<Task<anyhow::Result<Value>>> {
@@ -141,6 +155,32 @@ impl DefinitionProvider for Provider {
     }
 }
 
+impl InlayHintProvider for Provider {
+    /// (0.9.1) The language helper's inlay hints (`textDocument/inlayHint`): the editor asks after each edit (it
+    /// waits 100 ms for typing to pause); the hints' positions are turned from the server's UTF-16 columns into the
+    /// editor's. Off in Settings → Editor, or a helper without them: none.
+    fn inlay_hints(&self, text: &Rope, range: std::ops::Range<usize>, _: &mut Window, cx: &mut App) -> Task<anyhow::Result<Vec<lsp_types::InlayHint>>> {
+        let none = || Task::ready(Ok(vec![]));
+        if !self.hints.get() { self.hint_rows.set(None); return none() }
+        let Some(lang_id) = self.lang_id else { return none() };
+        let Some(soon) = self.hub.server_soon(&self.root, &self.path, &self.tx) else { return none() };
+        let shown = self.state.upgrade().and_then(|s| s.read(cx).visible_row_range());
+        let win = hint_window(text.lines_len(), shown);
+        self.hint_rows.set(Some(win.unwrap_or((0, text.lines_len()))));
+        let (a, b) = match win { Some((r0, r1)) => (lsp_types::Position { line: r0 as u32, character: 0 }, lsp_pos(text, text.line_end_offset(r1.saturating_sub(1).min(text.lines_len().saturating_sub(1))))), None => (lsp_pos(text, range.start), lsp_pos(text, range.end)) };
+        let (t, path, rope) = (text.to_string(), self.path.clone(), text.clone());
+        cx.background_spawn(async move {
+            let Some(srv) = soon.get().await else { return Ok(vec![]) };
+            if !srv.can("inlayHintProvider") { return Ok(vec![]) }
+            srv.sync(&path, lang_id, &t);
+            let v = match srv.request("textDocument/inlayHint", json!({"textDocument": {"uri": lsp::uri_of(&path)}, "range": {"start": a, "end": b}})).await { Ok(Ok(v)) => v, Ok(Err(e)) => return Err(anyhow::anyhow!(e)), Err(_) => return Ok(vec![]) };
+            let mut hints: Vec<lsp_types::InlayHint> = serde_json::from_value(v).unwrap_or_default();
+            for h in hints.iter_mut() { h.position = editor_pos(&rope, &h.position); }
+            Ok(hints)
+        })
+    }
+}
+
 impl CodeActionProvider for Provider {
     fn id(&self) -> SharedString { "tern-lsp".into() }
     /// The server's quick fixes and refactorings for the selection (or the cursor), with the problems there.
@@ -151,6 +191,8 @@ impl CodeActionProvider for Provider {
         // the problems on those lines go with the question (a server offers fixes for them)
         let diags: Vec<lsp_types::Diagnostic> = self.hub.file_diags(&self.path).into_iter().filter(|d| d.range.start.line <= b.line && d.range.end.line >= a.line).collect();
         let (path, t, ws) = (self.path.clone(), text.to_string(), self.ws.clone());
+        // (0.9.1) the file's other helpers (Ruff) answer too (ui/langextra.rs): "No quick fixes" only when none of them does
+        let extras = !self.hub.extras(&self.root, &self.path, &self.tx).is_empty();
         window.spawn(cx, async move |cx| {
             let ask = cx.background_executor().spawn(async move {
                 let srv = soon.get().await.ok_or_else(|| anyhow::anyhow!("no language server"))?;
@@ -159,7 +201,7 @@ impl CodeActionProvider for Provider {
                 Ok(code_actions_of(&v))
             });
             let list = ask.await;
-            if list.as_ref().map(|l| l.is_empty()).unwrap_or(true) { let msg = match &list { Err(e) => e.to_string(), _ => "No quick fixes here".to_string() }; let _ = cx.update(|_, cx| ws.update(cx, |w, cx| w.flash(&msg, cx))); }
+            if !extras && list.as_ref().map(|l| l.is_empty()).unwrap_or(true) { let msg = match &list { Err(e) => e.to_string(), _ => "No quick fixes here".to_string() }; let _ = cx.update(|_, cx| ws.update(cx, |w, cx| w.flash(&msg, cx))); }
             list
         })
     }
@@ -201,11 +243,14 @@ impl Workspace {
         if let (Some(info), Some(srv)) = (info, info.and_then(|_| self.lsp.server(&root, path, &self.lsp_tx))) { srv.sync(path, info.lang_id, &state.read(cx).text().to_string()); }
         // and the project's other servers for it (Laravel LSP): they hear the file too
         for x in self.lsp.extras(&root, path, &self.lsp_tx) { if let Some(i) = info { x.sync(path, i.lang_id, &state.read(cx).text().to_string()); } }
-        let p = Rc::new(Provider { hub: self.lsp.clone(), tx: self.lsp_tx.clone(), root, path: path.to_string(), lang_id: info.map(|i| i.lang_id), many: Default::default(), ws: cx.weak_entity() });
+        self.lang.hints_on.set(self.saved.settings.inlay_hints);
+        let p = Rc::new(Provider { hub: self.lsp.clone(), tx: self.lsp_tx.clone(), root, path: path.to_string(), lang_id: info.map(|i| i.lang_id), many: Default::default(), ws: cx.weak_entity(),
+            hints: self.lang.hints_on.clone(), state: state.downgrade(), hint_rows: Default::default() });
+        if info.is_some() { self.lang.hint_rows.insert(path.to_string(), p.hint_rows.clone()); }
         let (ws, many) = (cx.weak_entity(), p.many.clone());
         state.update(cx, |s, _| {
             let l = s.lsp_mut();
-            if info.is_some() { l.completion_provider = Some(p.clone()); l.hover_provider = Some(p.clone()); if l.code_action_providers.is_empty() { l.code_action_providers.push(p.clone()); } }
+            if info.is_some() { l.completion_provider = Some(p.clone()); l.hover_provider = Some(p.clone()); l.inlay_hint_provider = Some(p.clone()); if l.code_action_providers.is_empty() { l.code_action_providers.push(p.clone()); } crate::ui::langextra::add_to(l, p.hub.clone(), p.tx.clone(), p.root.clone(), p.path.clone(), p.lang_id, p.ws.clone()); }
             l.definition_provider = Some(p.clone());
             l.show_document = Some(Rc::new(move |params: &lsp_types::ShowDocumentParams, window: &mut Window, cx: &mut App| {
                 let path = lsp::path_of(params.uri.as_str()); let at = params.selection.map(|r| r.start).unwrap_or_default();
@@ -341,7 +386,9 @@ impl Workspace {
                 if st == Status::Running {
                     if let (Some((root, group)), Some(srv)) = (key.rsplit_once("::"), self.lsp.servers.lock().unwrap().get(&key).cloned()) {
                         let pre = format!("{}/", root.trim_end_matches('/'));
-                        for (p, d) in self.editors.docs.iter().filter(|(p, _)| p.starts_with(&pre)) { if let Some(i) = lsp::lang_info(p).filter(|i| i.group == group).or_else(|| lsp::extra_info(root, p).into_iter().find(|i| i.group == group)) { srv.sync(p, i.lang_id, &d.state.read(cx).text().to_string()); } }
+                        for (p, d) in self.editors.docs.iter().filter(|(p, _)| p.starts_with(&pre)) { if let Some(i) = lsp::lang_info(p).filter(|i| i.group == group).or_else(|| lsp::extra_info(root, p).into_iter().find(|i| i.group == group)) { srv.sync(p, i.lang_id, &d.state.read(cx).text().to_string());
+                            // (0.9.1) its inlay hints, now that it runs
+                            if lsp::lang_info(p).is_some_and(|i| i.group == group) { d.state.update(cx, |s, cx| s.refresh(cx)); } } }
                     }
                 }
                 if st == Status::Stopped { self.lsp_status.remove(&key); } else { self.lsp_status.insert(key, (label, st)); }

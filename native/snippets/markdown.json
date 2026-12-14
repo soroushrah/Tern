@@ -1,0 +1,9 @@
+{
+  "Insert bold text": { "prefix": "bold", "body": "**${1:${TM_SELECTED_TEXT}}**$0", "description": "Bold" },
+  "Insert italic text": { "prefix": "italic", "body": "*${1:${TM_SELECTED_TEXT}}*$0", "description": "Italic" },
+  "Insert code": { "prefix": "code", "body": "`${1:${TM_SELECTED_TEXT}}`$0", "description": "Inline code" },
+  "Insert fenced code block": { "prefix": ["fenced codeblock", "codeblock"], "body": ["```${1|python,javascript,typescript,php,bash,json,rust,go|}", "${TM_SELECTED_TEXT}$0", "```"], "description": "Fenced code block" },
+  "Insert link": { "prefix": "link", "body": "[${TM_SELECTED_TEXT:${1:text}}](https://${2:link})$0", "description": "Link" },
+  "Insert image": { "prefix": "image", "body": "![${TM_SELECTED_TEXT:${1:alt}}](https://${2:link})$0", "description": "Image" },
+  "Insert heading level 2": { "prefix": "heading2", "body": "## ${1:${TM_SELECTED_TEXT}}$0", "description": "Heading 2" }
+}

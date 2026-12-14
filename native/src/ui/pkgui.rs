@@ -28,6 +28,25 @@ pub struct PkgUi {
     pub dlg_dev: bool,
     /// a runtime's path typed in Settings, chosen at the next frame
     pub later: Option<(&'static str, Option<String>)>,
+    /// (0.9.1) the Add Package dialog's search: the lookup's number (an older answer is dropped), what was looked
+    /// up and its answer, a lookup on its way, the name just chosen (not looked up again)
+    pub sgen: u64,
+    pub sres: Option<(String, Result<Vec<crate::core::pkgsearch::Found>, String>)>,
+    pub searching: bool,
+    pub chosen: String,
+    /// (0.9.1) each project's runtimes in a few words for the status bar ("JDK 21 · Node 20"), and whether one is
+    /// missing: made when they are read
+    pub rt_label: HashMap<String, (String, bool)>,
+    /// Settings → Runtimes reads them again each time it is opened (a choice made meanwhile by Claude or another
+    /// device shows): the popup it was read for, and a project to read again once the reading on its way is done
+    pub rt_view_for: Option<gpui_kit::FocusHandle>,
+    pub rt_again: HashSet<String>,
+}
+
+/// The name in what is typed for a package (its version left out: `lodash@^4`, `symfony/console:^6`, `requests>=2`).
+pub fn name_part(word: &str) -> &str {
+    let cut = word.char_indices().find(|(i, c)| ":<>=~!; ".contains(*c) || (*c == '@' && *i > 0)).map(|x| x.0).unwrap_or(word.len());
+    &word[..cut]
 }
 
 impl Workspace {
@@ -35,6 +54,9 @@ impl Workspace {
     /// machine), in the background; an open package.json / composer.json gets its scripts (Run tasks).
     pub fn pkg_tick(&mut self, cx: &mut Context<Self>) {
         self.rt_apply_later(cx);
+        let Some(p) = self.project() else { return };
+        // (0.9.1) the status bar's Runtimes button: the project's runtimes read once, in the background
+        if !self.pkg.rt.contains_key(&p.root) && !self.pkg.rt_pending.contains(&p.root) { self.rt_load(cx); }
         let Some(p) = self.project().cloned() else { return };
         let remote = crate::core::remote::is_remote(&p.root);
         let old = self.pkg.managers.get(&p.root).is_none_or(|(t, _)| t.elapsed() > std::time::Duration::from_secs(if remote { 60 } else { 30 }));
@@ -118,7 +140,55 @@ impl Workspace {
     pub fn pkg_dialog_open(&mut self, remove: bool, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(r) = self.project().map(|p| p.root.clone()) { if !self.pkg.managers.contains_key(&r) && !self.pkg.pending.contains(&r) { self.pkg_load(&r, cx); } }
         self.pkg.dlg_dev = false; self.pkg.dlg_mgr = self.pkg_dialog_managers().first().map(|m| m.id.clone()).unwrap_or_default();
+        self.pkg.sgen += 1; self.pkg.sres = None; self.pkg.searching = false; self.pkg.chosen.clear();
         self.open_overlay(if remove { "pkgremove" } else { "pkgadd" }, window, cx);
+    }
+    /// The registry the dialog's manager looks names up in (None: Maven, Gradle, Bundler: only typing).
+    fn pkg_registry(&self) -> Option<&'static str> {
+        let ms = self.pkg_dialog_managers();
+        let m = ms.iter().find(|m| m.id == self.pkg.dlg_mgr).or(ms.first())?;
+        crate::core::pkgsearch::registry_of(&m.id)
+    }
+    /// What the search looks up: the last name typed (several can be added at once).
+    fn pkg_query(&self, cx: &gpui_kit::App) -> String {
+        let v = self.overlay.as_ref().and_then(|o| o.input.as_ref()).map(|i| i.read(cx).value().to_string()).unwrap_or_default();
+        if v.ends_with(char::is_whitespace) { return String::new() }
+        name_part(v.split_whitespace().last().unwrap_or("")).to_string()
+    }
+    /// The name box changed (or the manager): looked up a moment later, where the project is, in the background; a
+    /// newer key press takes its place (its answer is the one shown).
+    pub fn pkg_search_changed(&mut self, cx: &mut Context<Self>) {
+        self.pkg.sgen += 1; let g = self.pkg.sgen;
+        let q = self.pkg_query(cx);
+        let (Some(reg), Some(root)) = (self.pkg_registry(), self.project().map(|p| p.root.clone())) else { self.pkg.sres = None; self.pkg.searching = false; cx.notify(); return };
+        if q.is_empty() || q == self.pkg.chosen { self.pkg.searching = false; if q.is_empty() { self.pkg.sres = None; } cx.notify(); return }
+        self.pkg.searching = true;
+        cx.notify();
+        cx.spawn(async move |w, cx| {
+            cx.background_executor().timer(std::time::Duration::from_millis(300)).await;
+            if w.update(cx, |w, _| w.pkg.sgen != g).unwrap_or(true) { return }
+            let r = { let (root, q) = (root.clone(), q.clone()); cx.background_executor().spawn(async move { crate::core::pkgsearch::search_any(&root, reg, &q) }).await };
+            let _ = w.update(cx, |w, cx| { if w.pkg.sgen != g { return } w.pkg.searching = false; w.pkg.sres = Some((q, r)); if let Some(o) = w.overlay.as_mut() { o.sel = 0; } cx.notify(); });
+        }).detach();
+    }
+    pub fn pkg_results_len(&self) -> usize { match &self.pkg.sres { Some((_, Ok(v))) if !self.pkg.searching => v.len(), _ => 0 } }
+    /// A package chosen from the search: its name in the box, in place of the name being typed.
+    pub fn pkg_choose(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(name) = self.pkg.sres.as_ref().and_then(|r| r.1.as_ref().ok()).and_then(|v| v.get(i)).map(|f| f.name.clone()) else { return };
+        let Some(inp) = self.overlay.as_ref().and_then(|o| o.input.clone()) else { return };
+        let v = inp.read(cx).value().to_string();
+        let mut words: Vec<&str> = v.split_whitespace().collect();
+        if !v.ends_with(char::is_whitespace) { words.pop(); }
+        let text = words.into_iter().chain(std::iter::once(name.as_str())).collect::<Vec<_>>().join(" ");
+        self.pkg.chosen = name;
+        self.pkg.sres = None;
+        inp.update(cx, |s, cx| { s.set_value(text.clone(), window, cx); let e = s.value().len(); s.set_selected_range(e..e, cx); s.focus(window, cx); });
+        cx.notify();
+    }
+    /// Enter: the package picked with the arrow keys, or Add.
+    pub fn pkg_dialog_enter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let pick = self.overlay.as_ref().filter(|o| o.kind == "pkgadd" && o.sr.picked).map(|o| o.sel);
+        match pick { Some(i) if i < self.pkg_results_len() => { if let Some(o) = self.overlay.as_mut() { o.sr.picked = false; } self.pkg_choose(i, window, cx) } _ => self.pkg_dialog_go(cx) }
     }
     pub fn pkg_dialog_go(&mut self, cx: &mut Context<Self>) {
         let Some(o) = self.overlay.as_ref() else { return };
@@ -149,7 +219,8 @@ impl Workspace {
                 .when(ms.len() > 1, |d| d.child(div().flex().flex_wrap().items_center().gap(px(6.)).child(div().text_size(px(12.5)).text_color(t.fa).child("With"))
                     .children(ms.iter().map(|m| { let on = cur.as_ref().is_some_and(|c| c.id == m.id); let id = m.id.clone(); let pid = format!("pkg-mgr-{}", m.id);
                         div().id(SharedString::from(pid.clone())).relative().child(probe(pid)).cursor_pointer().h(px(24.)).px(px(10.)).flex().items_center().rounded(px(7.)).text_size(px(12.5)).when(on, |d| d.bg(t.sel).text_color(t.tx)).when(!on, |d| d.bg(t.chip).text_color(t.mu))
-                            .child(m.name.clone()).on_click(cx.listener(move |w, _, _, cx| { w.pkg.dlg_mgr = id.clone(); cx.notify(); })) }))))
+                            .child(m.name.clone()).on_click(cx.listener(move |w, _, _, cx| { w.pkg.dlg_mgr = id.clone(); w.pkg_search_changed(cx); cx.notify(); })) }))))
+                .when(!remove, |d| d.children(self.pkg_search_view(t, cx)))
                 .when(!remove && cur.as_ref().is_some_and(|m| !m.add_dev.is_empty()), |d| { let on = self.pkg.dlg_dev;
                     d.child(div().id("pkg-dev").relative().child(probe("pkg-dev")).cursor_pointer().flex().items_center().gap(px(8.)).text_size(px(13.))
                         .child(div().size(px(16.)).rounded(px(4.)).border_1().border_color(if on { t.clay } else { t.bd2 }).when(on, |d| d.bg(t.clay)).flex().items_center().justify_center().when(on, |d| d.child(icon("check", 11., t.on_clay))))
@@ -158,6 +229,32 @@ impl Workspace {
                 .child(div().flex().justify_end().gap(px(8.)).child(ghost(t).id("pkg-cancel").relative().child(probe("pkg-cancel")).flex().items_center().child("Cancel").on_click(cx.listener(|w, _, _, cx| { w.overlay = None; cx.notify(); })))
                     .child(primary(t).id("pkg-go").relative().child(probe("pkg-go")).flex().items_center().child(if remove { "Remove" } else { "Add" }).on_click(cx.listener(|w, _, _, cx| w.pkg_dialog_go(cx))))))
             .into_any_element()
+    }
+
+    /// Under the name box: what the registry has for the name being typed (a tap puts it in the box), or why not.
+    fn pkg_search_view(&self, t: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let reg = self.pkg_registry()?;
+        let rname = crate::core::pkgsearch::registry_name(reg);
+        let q = self.pkg_query(cx);
+        let sel = self.overlay.as_ref().filter(|o| o.sr.picked).map(|o| o.sel);
+        let note = |text: String, c| div().id("pkg-search-note").relative().child(probe("pkg-search-note")).text_size(px(12.5)).text_color(c).child(text).into_any_element();
+        if self.pkg.searching { return Some(div().flex().items_center().gap(px(8.)).text_size(px(12.5)).text_color(t.mu).child(spin(11., t.mu)).child(format!("Looking up {q} on {rname}…")).into_any_element()) }
+        let Some((asked, r)) = self.pkg.sres.as_ref().filter(|r| r.0 == q) else {
+            // (the name just chosen from the list: nothing more to say)
+            return (q.is_empty() || q != self.pkg.chosen).then(|| note(if crate::core::pkgsearch::exact_only(reg) { format!("Type a package's whole name: it is looked up on {rname} (it has no search)") } else { format!("Type to search {rname}") }, t.fa))
+        };
+        Some(match r {
+            Err(e) => note(e.clone(), t.red),
+            Ok(v) if v.is_empty() => note(if crate::core::pkgsearch::exact_only(reg) { format!("No package named {asked} on {rname}: Add uses the name as typed") } else { format!("Nothing found on {rname}: Add uses the name as typed") }, t.mu),
+            Ok(v) => div().id("pkg-results").flex().flex_col().max_h(px(260.)).overflow_y_scroll().rounded(px(10.)).border_1().border_color(t.bd)
+                .children(v.iter().enumerate().map(|(i, f)| { let pid = format!("pkg-res-{i}"); let on = sel == Some(i);
+                    div().id(SharedString::from(pid.clone())).relative().child(probe(pid)).flex_none().cursor_pointer().flex().flex_col().gap(px(2.)).px(px(10.)).py(px(6.)).when(on, |d| d.bg(t.sel)).hover(|s| s.bg(t.hover))
+                        .child(div().flex().items_center().gap(px(8.)).child(div().font_weight(FontWeight::SEMIBOLD).font_family(MONO).text_size(px(13.)).child(f.name.clone())).when(!f.version.is_empty(), |d| d.child(div().text_size(px(12.)).text_color(t.fa).font_family(MONO).child(f.version.clone()))))
+                        .when(!f.description.is_empty(), |d| d.child(div().text_size(px(12.5)).text_color(t.mu).overflow_hidden().whitespace_nowrap().text_ellipsis().child(f.description.clone())))
+                        .on_click(cx.listener(move |w, _, window, cx| w.pkg_choose(i, window, cx)))
+                        .into_any_element() }))
+                .into_any_element(),
+        })
     }
 
     // ------------------------------------------------------------------------------------------- runtimes
@@ -174,10 +271,25 @@ impl Workspace {
             let (r2, l2) = (root.clone(), legacy.clone());
             let got = cx.background_executor().spawn(async move { runtimes::report_any(&r2, (&global.0, &global.1), (l2.0.as_deref(), l2.1.as_deref())) }).await;
             let _ = w.update(cx, |w, cx| { w.pkg.rt_pending.remove(&root);
+                let again = w.pkg.rt_again.remove(&root);
                 // moved into the runtimes there: no longer kept with the project
                 if got.as_ref().is_ok_and(|r| r.moved) && (legacy.0.is_some() || legacy.1.is_some()) { if let Some(p) = w.saved.projects.iter_mut().find(|p| p.root == root) { p.java_home = None; p.android_home = None; } w.persist(); }
-                w.pkg.rt.insert(root, got); cx.notify(); });
+                // the status bar's words for them, made once here (never while drawing)
+                match got.as_ref().ok().and_then(runtimes::summary) { Some(l) => { w.pkg.rt_label.insert(root.clone(), l); } None => { w.pkg.rt_label.remove(&root); } }
+                w.pkg.rt.insert(root, got); cx.notify();
+                // (Settings → Runtimes opened while this was being read: read again for it)
+                if again { w.rt_load(cx); } });
         }).detach();
+    }
+    /// The status bar's Runtimes button: what the project uses ("JDK 21 · Node 20"); a tap opens Settings → Runtimes.
+    pub fn runtimes_chip(&self, t: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let p = self.project()?;
+        let (label, missing) = self.pkg.rt_label.get(&p.root)?.clone();
+        Some(div().id("st-runtimes").relative().child(probe("st-runtimes")).cursor_pointer().flex().items_center().gap(px(6.)).px(px(6.)).h(px(22.)).rounded(px(6.)).hover(|s| s.bg(t.hover).text_color(t.tx))
+            .when(missing, |d| d.text_color(t.amber)).child(icon("box", 12., if missing { t.amber } else { t.mu })).child(label)
+            .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(if missing { "A runtime this project needs is missing: open Settings → Runtimes to fix it" } else { "This project's runtimes: open Settings → Runtimes" }).build(window, cx))
+            .on_click(cx.listener(|w, _, window, cx| { w.open_overlay("settings", window, cx); if let Some(o) = w.overlay.as_mut() { o.tab = "runtimes".into(); } cx.notify(); }))
+            .into_any_element())
     }
     /// Choose a runtime for the project (None: automatic), where the project is.
     pub fn set_runtime(&mut self, kind: &str, path: Option<String>, cx: &mut Context<Self>) {
@@ -196,7 +308,11 @@ impl Workspace {
     /// Settings → Runtimes: the project's list (each runtime, its version, the choice, a fix when missing).
     pub fn runtimes_view(&mut self, t: &Theme, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let Some(p) = self.project().cloned() else { return vec![div().text_color(t.mu).child("Open a project to see its runtimes").into_any_element()] };
-        if !self.pkg.rt.contains_key(&p.root) { self.rt_load(cx); }
+        let opened = self.overlay.as_ref().map(|o| o.focus.clone());
+        if !self.pkg.rt.contains_key(&p.root) || opened != self.pkg.rt_view_for {
+            self.pkg.rt_view_for = opened;
+            if self.pkg.rt_pending.contains(&p.root) { self.pkg.rt_again.insert(p.root.clone()); } else { self.rt_load(cx); }
+        }
         let remote = crate::core::remote::is_remote(&p.root);
         let mut out: Vec<AnyElement> = vec![];
         out.push(div().mt(px(6.)).mb(px(4.)).flex().items_center().gap(px(10.)).text_size(px(13.)).text_color(t.mu)
@@ -234,6 +350,8 @@ impl Workspace {
             out.push(div().id(SharedString::from(format!("rt-row-{kind}"))).relative().child(probe(format!("rt-row-{kind}"))).flex().flex_col().gap(px(3.)).border_b_1().border_color(t.bd).py(px(8.))
                 .child(div().min_h(px(30.)).flex().flex_wrap().items_center().gap_x(px(14.)).gap_y(px(6.)).child(div().flex_1().min_w(px(160.)).child(label.clone())).child(div().relative().child(probe(format!("set-ctl:{label}"))).max_w_full().child(ctl)))
                 .child(div().relative().child(probe(format!("set-hint:{label}"))).text_size(px(12.5)).text_color(if x.current.is_none() && x.used { t.amber } else { t.fa }).child(hint))
+                // (0.9.1) why the project's own virtualenv is not its terminals' (broken, or the user's own kept)
+                .when(!x.note.is_empty(), |d| d.child(div().relative().child(probe(format!("rt-note-{kind}"))).text_size(px(12.5)).text_color(t.amber).child(x.note.clone())))
                 .when_some(x.suggest.clone(), |d, s| { let (k, path) = (kind.clone(), s.path.clone()); d.child(div().flex().items_center().gap(px(8.)).text_size(px(12.5)).text_color(t.amber).child(format!("The project asks for {} ({}): {} is here", x.wants, x.wants_from, s.version))
                     .child(ghost(t).id(SharedString::from(format!("rt-suggest-{kind}"))).relative().child(probe(format!("rt-suggest-{kind}"))).flex().items_center().child(format!("Use {}", s.version)).on_click(cx.listener(move |w, _, _, cx| w.set_runtime(&k, Some(path.clone()), cx))))) })
                 .when_some(x.fix.clone(), |d, f| { let pid = format!("rt-fix-{kind}"); let (label, cmd, url) = (f.label.clone(), f.cmd.clone(), f.url.clone());
