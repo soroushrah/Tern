@@ -108,13 +108,30 @@ Order of checks for each incoming connection:
   Claude settings (its home folder's `~/.claude/settings.json`, `~/.claude/CLAUDE.md`, and the project's files there),
   since Claude runs there. A screen shows "Reading it from the other machine…" for a moment the first time.
 
-## Your Claude API key for servers (0.6.5)
+## Claude account on servers (0.6.5; keys, a default and a choice per server in 0.7.5)
 
-- Settings → Remote → "Your Claude API key for servers": optional. On a Tern Server you share with others, your
-  sessions run on this key (your own account and usage) instead of the owner's sign-in. Set / Change / Remove; kept in
-  this Mac's Keychain; sent only to servers you are paired with, held there in memory (sent again when you reconnect).
-  Without it, a server you own uses its own Claude login, and a shared one uses the company key if its owner set one
-  (topic server).
+Which Claude account sessions on a Tern Server use (Claude always runs on the server; this only decides whose account
+pays). Settings → Remote → **Claude account on servers**:
+- **Your keys**: add a Claude API key (from console.anthropic.com) with a name ("Personal", a client's name): name,
+  key (Paste), **Add**. Each line says which servers use it, with **Remove**. Kept in this Mac's Keychain, never shown
+  again. The one key of before 0.7.5 became "My key", the default, so nothing changed for anyone.
+- **Default for servers**: **Off** (servers use their own account: the server's Claude sign-in, or a company key its
+  owner set with `tern-server key set`) or one of your keys. The first key you add becomes the default.
+- **Each server** (every Tern Server you connected to) has three choices: **As the default (…)**, **Off**, or one of
+  your keys. So the default can be on while one server is off, the default off while one server uses a key, and each
+  server can use a different key. Changing the default moves the servers set to "As the default"; the others keep
+  their choice. A removed key's servers go back to the default.
+- On a server you share but do not own, **Off** is offered only when its owner set a company key (the owner's sign-in
+  is one person's account and is never shared); without one, choose a key.
+- A server gets only the key chosen for it, with its name, when this device connects (and at once after a change, if
+  connected), and keeps it in memory only: after the server restarts, sessions that need it wait until a device of
+  yours connects again. A change applies when a session's Claude starts next (a new session, or the next message after
+  it was ended). When sessions you started on a connected server are running on the account used before, Settings
+  asks "<server> has N running sessions on the account used before. Restart them on <the new account>?" (what they
+  are doing now stops, subagents too; the conversations stay and your next message starts them on the new account)
+  with **Not now** and **Restart them**.
+- Each session says whose account it runs on in the session list: "Mac's key (Work client)", "the company key", or
+  "the server's login".
 
 ## GitHub codespaces (0.7.3; every device, Delete, Forget and the stop notice in 0.7.4)
 
@@ -200,7 +217,7 @@ databases panel work there. Nothing to install on the device (no `gh`): the same
   `/workspaces/.tern-server`). What runs in a stopped codespace stops with it (Claude sessions too): long work,
   automations and nightly jobs belong on a Tern Server.
 - Claude Code in the codespace: installed by the setup; sign it in once with `claude` in Tern's terminal there, or set
-  **Your Claude API key for servers** (below) and sessions use it with no sign-in.
+  one of your keys for it in **Claude account on servers** (above) and sessions use it with no sign-in.
 - Claude can do the same with `tern_remote`: op codespaces (list), op codespace with `codespace` (start and connect),
   op codespace_create with `repo` (and `branch`, `size`): Tern first shows "Claude wants to make a codespace for
   <repo>" with **Allow** and **Deny** (it is billed, and the setup commit may come with it); op codespace_stop

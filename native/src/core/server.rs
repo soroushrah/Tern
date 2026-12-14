@@ -251,6 +251,9 @@ fn run() -> Result<(), String> {
     crate::core::db::mcp::listen();
     // webhooks of the automations of its projects (/hook/<token>, on every address; behind NAT a tunnel brings them)
     crate::core::remote::serverauto::listen_hooks(host.inner_arc(), cfg.hook_port.unwrap_or(47491));
+    // runs (Agents → Runs): their queue and path move on here, with no device connected
+    crate::core::remote::serverruns::start_beat(host.inner_arc());
+    crate::core::remote::serverauto2::start_beat(host.inner_arc());
     // Claude's browser on, but its Chromium is for another Playwright version (Tern updated): installed again
     if cfg.browser && !crate::core::browser::installed() && crate::core::browser::have_npx() {
         std::thread::spawn(|| { eprintln!("tern: installing Chromium for Claude's browser (Playwright {})", crate::core::browser::PLAYWRIGHT_VERSION); match crate::core::browser::install(|_| {}) { Ok(()) => eprintln!("tern: Claude's browser is ready"), Err(e) => eprintln!("tern: Claude's browser could not be installed: {e}") } });

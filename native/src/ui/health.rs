@@ -21,8 +21,11 @@ impl Workspace {
         // the machine the shown project is on: this Mac, or a server / another Mac (its Claude Code runs the sessions)
         let root = self.project().map(|p| p.root.clone()).filter(|r| crate::core::remote::is_remote(r));
         self.chat.health_on = root.as_ref().map(|r| self.machine_name(r));
+        // a key of this person's goes to that server (Settings → Remote): its own sign-in is not needed
+        if crate::core::claude_keys::move_old(&mut self.saved.settings) { self.persist(); }
+        let keyed = root.as_ref().and_then(|r| crate::core::remote::split(r).map(|(i, _)| i.to_string())).and_then(|i| self.saved.settings.remote_macs.iter().find(|m| m.id == i).cloned()).is_some_and(|m| crate::core::claude_keys::effective(&self.saved.settings, &m).is_some());
         cx.spawn(async move |w, cx| {
-            let h = cx.background_executor().spawn(async move { match root { Some(r) => crate::core::remote::call(&r, "health", serde_json::json!({})).ok().and_then(|v| Health::from_json(&v)).map(|h| match h { Health::SignedOut { version } if crate::core::db::keychain::get(crate::ui::remote::MY_KEY).is_some_and(|k| !k.is_empty()) && crate::core::remote::split(&r).and_then(|(i, _)| crate::core::remote::link(i).ok()).is_some_and(|l| l.has("server_team")) => Health::Ok { version }, h => h }).unwrap_or(Health::Ok { version: String::new() }), None => claude_health::check() } }).await;
+            let h = cx.background_executor().spawn(async move { match root { Some(r) => crate::core::remote::call(&r, "health", serde_json::json!({})).ok().and_then(|v| Health::from_json(&v)).map(|h| match h { Health::SignedOut { version } if keyed && crate::core::remote::split(&r).and_then(|(i, _)| crate::core::remote::link(i).ok()).is_some_and(|l| l.has("server_team")) => Health::Ok { version }, h => h }).unwrap_or(Health::Ok { version: String::new() }), None => claude_health::check() } }).await;
             let _ = w.update(cx, |w, cx| { if w.chat.health_gen != nth { return } w.chat.health_checking = false; w.set_health(h, cx); });
         }).detach();
     }

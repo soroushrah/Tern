@@ -90,6 +90,11 @@ pub struct Settings {
     #[serde(rename = "keepAwake", default = "off")] pub keep_awake: String,
     /// remote access: n0's lookup and relay servers for Macs outside this network (off: same network only)
     #[serde(rename = "remoteServers", default = "yes")] pub remote_servers: bool,
+    /// (0.7.5) the names of this person's Claude API keys for servers (each kept in the Keychain), the one servers use
+    /// by default ("" = off: a server's own account), and whether the one key of before 0.7.5 was moved in
+    #[serde(rename = "claudeKeys", default, skip_serializing_if = "Vec::is_empty")] pub claude_keys: Vec<String>,
+    #[serde(rename = "claudeDefault", default, skip_serializing_if = "String::is_empty")] pub claude_default: String,
+    #[serde(rename = "claudeKeysMoved", default, skip_serializing_if = "std::ops::Not::not")] pub claude_keys_moved: bool,
     /// your shortcut changes (Settings → Shortcuts): action → its keys (empty: none); the rest are Tern's defaults
     #[serde(default)] pub shortcuts: std::collections::HashMap<String, Vec<String>>,
     /// database connections shown in every project
@@ -113,7 +118,12 @@ pub struct RemoteMac { pub id: String, pub name: String, #[serde(default)] pub l
     /// (0.7.4) a codespace's server let this device in under this ID (not only worked out): the ID is known
     #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub reached: bool,
     /// the GitHub account a codespace belongs to (its entry is taken out only by that account's list)
-    #[serde(default, skip_serializing_if = "String::is_empty")] pub gh_login: String }
+    #[serde(default, skip_serializing_if = "String::is_empty")] pub gh_login: String,
+    /// (0.7.5) the Claude account sessions use on this server: "" as the default, "off" (the server's own account), or
+    /// the name of one of this person's keys
+    #[serde(default, skip_serializing_if = "String::is_empty")] pub claude: String,
+    /// (0.8.4) its key kept on that server (its runs go on after a restart), not only in its memory
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub keep_key: bool }
 fn is_zero(n: &u32) -> bool { *n == 0 }
 fn is_zero64(n: &u64) -> bool { *n == 0 }
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]

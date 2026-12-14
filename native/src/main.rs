@@ -23,6 +23,8 @@ fn main() {
     if std::env::args().any(|a| a == core::cli_check::FLAG) { std::process::exit(core::cli_check::main(std::env::args().any(|a| a == "--update"))) }
     // Tern Server: the app with --server (a Mac), or the program built without the window (Linux: tern-server)
     let args: Vec<String> = std::env::args().collect();
+    // a run's MCP server, started by Claude Code through Tern: its secrets added here, never written in its config
+    if let Some(i) = args.iter().position(|a| a == "--tern-connector") { std::process::exit(core::remote::serverauto2::connector_main(&core::remote::dir(), &args[i + 1..])) }
     if !cfg!(feature = "ui") || args.iter().any(|a| a == core::server::FLAG) { std::process::exit(core::server::main(&args)) }
     // the window (the Mac app)
     #[cfg(feature = "ui")] app::run();

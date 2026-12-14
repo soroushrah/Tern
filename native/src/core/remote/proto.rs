@@ -14,10 +14,11 @@ pub const MAX_PRE: u32 = 16 * 1024;
 /// "text_files": the machine reads and writes Claude's settings and memory files for a device (text_get / text_put).
 /// "server_team": the machine runs its projects' teams itself (tasks, reports, the Inbox, checks); devices show them.
 /// "server_auto": the machine runs its projects' automations itself (schedules, watchers, webhooks, files).
+/// "agents2": runs (0.8.1): the machine's queue and fixed path (agents_list, agents_task, agents_act, agents_limits).
 /// "typed_start": the machine builds Claude's start arguments itself from a Start's `opts` (any client sends what it
 /// wants, not Claude Code's command line). "conversations": the machine serves a session's conversation (Call
 /// conversation). "machine_load": the machine says its load, memory and disk (Call machine).
-pub const CAPS: &[&str] = &["tolerant", "caps", "fs_changes", "write_base", "host_exe", "auto_answers", "text_files", "server_team", "server_auto", "typed_start", "conversations", "machine_load"];
+pub const CAPS: &[&str] = &["tolerant", "caps", "fs_changes", "write_base", "host_exe", "auto_answers", "text_files", "server_team", "server_auto", "typed_start", "conversations", "machine_load", "agents2"];
 pub fn caps() -> Vec<String> { CAPS.iter().map(|c| c.to_string()).collect() }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]

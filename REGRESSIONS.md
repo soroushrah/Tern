@@ -96,3 +96,8 @@ When a new bug is reported and fixed, add it here in the same change.
     height, cut with "…"; a background command of many lines shows its first line; an agent shows once (a background
     command made its chip a tall oval and stretched the one beside it, and an agent showed twice, 0.7.3). Test:
     `the_chips_above_the_message_box_stay_one_line`.
+35. **Every view's rail button toggles.** Clicked again, Agents, Review, Docker, Web and Databases hide their view, as
+    the folder does (Agents stayed open, 0.7.4). Test: `every_rail_button_hides_its_view_on_a_second_click`.
+36. **Notes in the chat stay inside it.** A note (a background command finished, compacted, interrupted) is one line
+    cut with "…" (a finished command's note carried the whole command and ran past both sides of the chat, 0.7.4).
+    Test: `a_long_note_stays_inside_the_chat`.

@@ -2750,6 +2750,9 @@ fn n0s_servers_can_be_turned_off(cx: &mut TestAppContext) {
     cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.open_overlay("settings", window, cx))).unwrap();
     frame(cx, h); click(cx, h, "set-tab-remote");
     assert!(cx.read(|cx| ws.read(cx).saved.settings.remote_servers), "on by default");
+    // (0.7.5) below the Claude account part: scrolled to first
+    let win = cx.update_window(h, |_, window, _| window.viewport_size()).unwrap();
+    for _ in 0..60 { crate::ui::kit::PROBES.with(|p| p.borrow_mut().clear()); frame(cx, h); let Some(b) = probe_at("rm-n0-off") else { break }; if b.origin.y > px(160.) && b.origin.y + b.size.height < win.height * 0.7 { break } wheel(cx, h, point(b.origin.x, win.height / 2.), -80.); }
     click(cx, h, "rm-n0-off");
     assert!(!cx.read(|cx| ws.read(cx).saved.settings.remote_servers), "off: same network only");
     click(cx, h, "rm-n0-on");
@@ -3398,9 +3401,10 @@ fn a_manager_hands_out_tasks_and_reports_come_back(cx: &mut TestAppContext) {
     assert!(user_msgs(cx, "s-w1").iter().any(|t| t.contains("Add tests")));
     // the view: the rail's badge, the team, the Inbox
     click(cx, h, "rail-agents");
-    assert!(drawn("ag-overview") && drawn("ag-s-0") && drawn("ag-s-1") && drawn("ag-inbox"), "the Agents list");
-    click(cx, h, "ag-inbox");
-    assert!(!drawn("ag-ok") && !drawn("ag-merge"), "the Inbox is a list: nothing opens by itself");
+    // (0.8.0) the one list: Worker 1 working on the next task, the finished one under To review
+    let iid = p.inbox.iter().find(|i| i.kind == "task" && i.title.contains("Fix login")).unwrap().id.clone();
+    assert!(drawn("ag-overview") && drawn("ag-work-s-w1") && drawn(&format!("ag-ih-{iid}")), "the Agents list");
+    assert!(!drawn("ag-ok") && !drawn("ag-merge"), "To review is a list: nothing opens by itself");
     let first = cx.read(|cx| ws.read(cx).project().unwrap().inbox.iter().find(|i| i.title.contains("Fix login")).unwrap().id.clone());
     click(cx, h, &format!("ag-ih-{first}"));
     assert!(drawn("ag-ok") || drawn("ag-merge"), "the Inbox item opens with its actions");
@@ -3418,9 +3422,9 @@ fn a_manager_hands_out_tasks_and_reports_come_back(cx: &mut TestAppContext) {
     assert_eq!(cx.read(|cx| ws.read(cx).project().unwrap().inbox.iter().filter(|i| i.state == "new" || i.state == "seen").count()), n_before - 1);
     press(cx, h, "escape");
     assert_eq!(cx.read(|cx| ws.read(cx).agents.page.clone()), crate::ui::agents::Page::Inbox(None), "Esc closes it");
-    click(cx, h, "ag-s-1");
-    assert!(drawn("ag-role"), "a session's page");
-    assert_eq!(cx.read(|cx| ws.read(cx).project().unwrap().active_session.clone()).as_deref(), Some("s-w1"), "picking a team member shows its chat");
+    // (0.8.0) a working row opens that session's chat beside the list (no page of its own)
+    click(cx, h, "ag-work-s-w1");
+    assert_eq!(cx.read(|cx| ws.read(cx).project().unwrap().active_session.clone()).as_deref(), Some("s-w1"), "picking a working session shows its chat");
     // send back: a new task to the worker; its next report is a new Inbox item
     let iid = cx.read(|cx| ws.read(cx).project().unwrap().inbox.iter().find(|i| i.title.contains("Fix login")).unwrap().id.clone());
     finish_turn(cx, h, &ws, "s-w1", "Added the tests.");
@@ -3552,7 +3556,7 @@ fn automations_test_runs_first_checks_and_ask_me(cx: &mut TestAppContext) {
     let _ = crate::core::remote::take_ui();
     let pump = |cx: &mut TestAppContext, done: &dyn Fn(&Workspace) -> bool| { for _ in 0..200 { cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.pump_remote(window, cx))).unwrap(); if cx.read(|cx| done(ws.read(cx))) { return } std::thread::sleep(std::time::Duration::from_millis(20)); } };
     let a: crate::core::automation::Automation = serde_json::from_value(json!({"id": "au2", "name": "Reply drafts", "enabled": true, "project": root.clone(), "trigger": {"kind": "manual"},
-        "steps": [{"kind": "filter", "prompt": "only questions"}, {"kind": "session", "title": "Drafts", "reuse": true}, {"kind": "send", "text": "Draft a reply to {{item}}"}, {"kind": "wait_report"}, {"kind": "ask_me", "text": "Send this? {{report}}"}, {"kind": "act", "prompt": "Send {{report}}"}]})).unwrap();
+        "steps": [{"kind": "filter", "prompt": "only questions"}, {"kind": "session", "title": "Drafts", "reuse": true}, {"kind": "send", "text": "Draft a reply to {{item}}"}, {"kind": "wait_report"}, {"kind": "ask_me", "text": "Send this? {{report}}"}, {"kind": "act", "prompt": "Send {{report}}", "tools": ["mcp__chat__send_message"]}]})).unwrap();
     cx.update(|cx| ws.update(cx, |w, cx| { w.auto_save(a, cx); }));
     let sessions_before = cx.read(|cx| ws.read(cx).project().unwrap().sessions.len());
     // a test run: every step only says what it would do
@@ -3570,9 +3574,10 @@ fn automations_test_runs_first_checks_and_ask_me(cx: &mut TestAppContext) {
     finish_turn(cx, h, &ws, &worker, "Sure, 3pm works.");
     let ask = cx.read(|cx| ws.read(cx).project().unwrap().inbox.iter().find(|i| i.kind == "ask").cloned()).expect("Ask me is in the Inbox");
     assert!(ask.summary.contains("3pm"));
-    cx.update(|cx| ws.update(cx, |w, cx| { w.agents.page = crate::ui::agents::Page::Inbox(Some(ask.id.clone())); w.open_agents(cx); }));
+    // (0.8.0) the question is under Needs you in the one list, answered on its row
+    cx.update(|cx| ws.update(cx, |w, cx| { w.agents.page = crate::ui::agents::Page::Overview; w.open_agents(cx); }));
     frame(cx, h);
-    click(cx, h, "ag-ask-go");
+    click(cx, h, &format!("ag-go-{rid}"));
     pump(cx, &|w| w.saved.automations[0].runs.iter().any(|r| r.id == rid && r.status == "done"));
     assert_eq!(cx.read(|cx| ws.read(cx).saved.automations[0].runs.iter().find(|r| r.id == rid).unwrap().status.clone()), "done");
     assert_eq!(cx.read(|cx| ws.read(cx).project().unwrap().inbox.iter().find(|i| i.id == ask.id).unwrap().state.clone()), "approved", "answered: not waiting any more");
@@ -4013,9 +4018,9 @@ fn ideas_are_kept_and_runs_show_each_step(cx: &mut TestAppContext) {
     let run = cx.read(|cx| ws.read(cx).saved.automations.iter().find(|a| a.id == "au9").unwrap().runs.iter().find(|r| r.id == rid).cloned().unwrap());
     assert_eq!(run.status, "done", "{:?}", run.log);
     assert_eq!(run.notes.len(), 2, "{:?}", run.notes);
-    assert!(run.notes[1].contains("Second Hello"), "{:?}", run.notes);
+    assert!(run.notes[1].contains("Second \"Hello\""), "(0.8.0: a card's title is one quoted line) {:?}", run.notes);
     let got = ask(cx, "tern_automation", json!({"op": "get", "id": "au9"})).unwrap();
-    assert!(got.contains("2:done (") && got.contains("Second Hello"), "{got}");
+    assert!(got.contains("2:done (") && got.contains("Second \"Hello\""), "{got}");
     // open the second step in the flow and run again from it
     cx.update(|cx| ws.update(cx, |w, cx| { w.agents.page = crate::ui::agents::Page::Automation("au9".into()); w.agents.sel_run = Some(rid.clone()); w.open_agents(cx); }));
     frame(cx, h);
@@ -4024,7 +4029,7 @@ fn ideas_are_kept_and_runs_show_each_step(cx: &mut TestAppContext) {
     for _ in 0..100 { cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.pump_remote(window, cx))).unwrap(); if cx.read(|cx| ws.read(cx).saved.automations.iter().find(|a| a.id == "au9").unwrap().runs.len() == 2 && ws.read(cx).saved.automations.iter().find(|a| a.id == "au9").unwrap().runs[0].status != "running") { break } std::thread::sleep(std::time::Duration::from_millis(20)); }
     let again = cx.read(|cx| ws.read(cx).saved.automations.iter().find(|a| a.id == "au9").unwrap().runs[0].clone());
     assert!(again.id != rid && again.status == "done" && again.dry && again.item.title == "Hello", "{again:?}");
-    assert!(again.notes[0] == run.notes[0] && again.notes[1].contains("Second Hello") && again.log[0].contains("Again from step 2"), "{:?} {:?}", again.notes, again.log);
+    assert!(again.notes[0] == run.notes[0] && again.notes[1].contains("Second \"Hello\"") && again.log[0].contains("Again from step 2"), "{:?} {:?}", again.notes, again.log);
     assert!(ask(cx, "tern_automation", json!({"op": "run_from", "id": "au9", "step": 9})).is_err(), "no step 9");
 }
 
@@ -6984,4 +6989,310 @@ fn final_074_long_chips_stay_inside_a_chat_beside_another_in_the_smallest_window
     assert_eq!(panes, 2, "the set-up of the test");
     assert!(sh.size.height < px(34.) && ag.size.height < px(34.), "one line high: {:?} {:?}", sh.size, ag.size);
     assert!(right(sh) <= right(send) + px(24.) && right(ag) <= right(send) + px(24.), "a chip reaches out of its chat: the command's ends at {:?}, the agent's at {:?}, the chat's message box at {:?}", right(sh), right(ag), right(send));
+}
+
+/// Every view's button on the left rail shows its view and, clicked again, hides it (reported: Agents stayed open on
+/// a second click, unlike the folder, Review, Docker, Web and Databases).
+#[gpui_kit::test]
+fn every_rail_button_hides_its_view_on_a_second_click(cx: &mut TestAppContext) {
+    use crate::ui::shell::Center;
+    let (h, ws) = open(cx, state(json!([{"kind":"user","text":"hi"}]), json!({})));
+    frame(cx, h);
+    let center = |cx: &mut TestAppContext| cx.read(|cx| ws.read(cx).center);
+    for (b, view) in [("rail-agents", Center::Agents), ("rail-review", Center::Review), ("rail-docker", Center::Docker), ("rail-web", Center::Web), ("rail-db", Center::Database)] {
+        click(cx, h, b); frame(cx, h);
+        assert!(center(cx) == view, "{b} shows its view");
+        click(cx, h, b); frame(cx, h);
+        assert!(center(cx) == Center::Editor, "{b} clicked again hides its view");
+    }
+}
+
+/// A note in the chat stays inside the chat (reported: a finished background command's note carried the whole command,
+/// many long lines, and ran past both sides of the chat, cut off at the left edge). It is one line, cut with "…".
+#[gpui_kit::test]
+fn a_long_note_stays_inside_the_chat(cx: &mut TestAppContext) {
+    let cmd = "cd repos/shop-api-T-20261213-04-play-partner-guide-api && git add -A && git commit -q -m \"T-20261213-04 amend-2: immutable partners.is_review_demo (never buyer-visible, cannot sign), dish by id 404 for not-orderable vendors\nspec + module doc.\" && git log --oneline | head -1; W=/Users/someone/Projects/shop/office/tasks/T-20261213-04-play-partner-guide/30-work; office/bin/gates repos/shop-cater --out $W/amend3 > /tmp/gates.out 2>&1; echo done";
+    let (h, ws) = open(cx, state(json!([{"kind":"user","text":"go"}, {"kind":"notice","text": format!("Background command \"{cmd}\" completed (exit code 0)")}, {"kind":"text","text":"Done."}]), json!({})));
+    frame(cx, h); frame(cx, h);
+    let note = probe_at("s:1:note").expect("the note");
+    let chat = cx.read(|cx| ws.read(cx).panes_ui["s"].scroller.clone());
+    let _ = chat;
+    let win = cx.update_window(h, |_, window, _| window.viewport_size()).unwrap();
+    assert!(note.size.height < px(30.), "one line: {:?}", note.size);
+    assert!(note.origin.x >= px(0.) && note.origin.x + note.size.width <= win.width, "inside the window: {:?} (window {:?})", note, win);
+    // as wide as a short note's row: the column, not the text
+    let (h2, _ws2) = open(cx, state(json!([{"kind":"user","text":"go"}, {"kind":"notice","text": "Interrupted"}, {"kind":"text","text":"Done."}]), json!({})));
+    frame(cx, h2); frame(cx, h2);
+    let short = probe_at("s:1:note").expect("the short note");
+    assert!(note.size.width <= short.size.width + px(1.), "no wider than the chat's column: {:?} (a short note's row: {:?})", note.size, short.size);
+}
+
+/// Claude account on servers (0.7.5): two named keys, the default on, one server off, one with the other key; then the
+/// default off, and a server that follows it. Each server would be sent the key chosen for it.
+#[gpui_kit::test]
+fn each_server_gets_the_claude_key_chosen_for_it(cx: &mut TestAppContext) {
+    let mut st = state(json!([{"kind":"user","text":"hi"}]), json!({}));
+    st["settings"]["remoteMacs"] = json!([
+        {"id": "a".repeat(64), "name": "Home server", "server": true},
+        {"id": "b".repeat(64), "name": "Work server", "server": true},
+        {"id": "c".repeat(64), "name": "Client server", "server": true},
+        {"id": "d".repeat(64), "name": "A Mac", "server": false}]);
+    let (h, ws) = open(cx, st);
+    frame(cx, h);
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.open_overlay("settings", window, cx))).unwrap();
+    frame(cx, h); click(cx, h, "set-tab-remote"); frame(cx, h);
+    // the server rows are far down Settings → Remote: scrolled to before each tap
+    let tap = |cx: &mut TestAppContext, name: &str| {
+        let win = cx.update_window(h, |_, window, _| window.viewport_size()).unwrap();
+        for _ in 0..80 {
+            crate::ui::kit::PROBES.with(|p| p.borrow_mut().clear()); frame(cx, h);
+            let Some(b) = probe_at(name) else { break };
+            // (inside the Settings panel, which ends above the window's bottom)
+            if b.origin.y > px(160.) && b.origin.y + b.size.height < win.height * 0.7 { break }
+            wheel(cx, h, point(b.origin.x.max(px(300.)), win.height / 2.), if b.origin.y + b.size.height >= win.height * 0.7 { -80. } else { 80. });
+        }
+        click(cx, h, name);
+    };
+    let add = |cx: &mut TestAppContext, name: &str, key: &str| {
+        let (kn, ki) = cx.read(|cx| { let r = &ws.read(cx).remote; (r.key_name_input.clone().unwrap(), r.key_input.clone().unwrap()) });
+        cx.update_window(h, |_, window, cx| { kn.update(cx, |s, cx| s.set_value(name.to_string(), window, cx)); ki.update(cx, |s, cx| s.set_value(key.to_string(), window, cx)); }).unwrap();
+        frame(cx, h); tap(cx, "rm-setkey"); frame(cx, h);
+    };
+    add(cx, "Personal UI", "sk-ant-ui-personal");
+    add(cx, "Work client UI", "sk-ant-ui-work");
+    let eff = |cx: &mut TestAppContext| cx.read(|cx| { let s = &ws.read(cx).saved.settings; s.remote_macs.iter().filter(|m| m.server).map(|m| (m.name.clone(), crate::core::claude_keys::effective(s, m).map(|x| x.0))).collect::<Vec<_>>() });
+    // the first key is the default: every server uses it; "A Mac" (not a Tern Server) is never offered a choice
+    assert_eq!(eff(cx), vec![("Home server".into(), Some("Personal UI".into())), ("Work server".into(), Some("Personal UI".into())), ("Client server".into(), Some("Personal UI".into()))]);
+    assert!(!drawn("rm-srv-3-def"), "only Tern Servers are listed");
+    // Work server off; Client server on the other key
+    tap(cx, "rm-srv-1-off"); frame(cx, h);
+    tap(cx, "rm-srv-2-k-1"); frame(cx, h);
+    assert_eq!(eff(cx), vec![("Home server".into(), Some("Personal UI".into())), ("Work server".into(), None), ("Client server".into(), Some("Work client UI".into()))]);
+    // the default off: Home follows it, the others keep their choice; Home turned on alone
+    tap(cx, "rm-kdef-off"); frame(cx, h);
+    assert_eq!(eff(cx), vec![("Home server".into(), None), ("Work server".into(), None), ("Client server".into(), Some("Work client UI".into()))]);
+    tap(cx, "rm-srv-0-k-0"); frame(cx, h);
+    assert_eq!(eff(cx)[0], ("Home server".into(), Some("Personal UI".into())));
+    // a key removed: its server goes back to the default (off)
+    tap(cx, "rm-key-del-1"); frame(cx, h);
+    assert_eq!(eff(cx)[2], ("Client server".into(), None));
+    // kept across a restart
+    let saved = cx.read(|cx| serde_json::to_value(&ws.read(cx).saved.settings).unwrap());
+    assert_eq!(saved["claudeKeys"], json!(["Personal UI"]));
+    cx.update(|cx| ws.update(cx, |w, _| { crate::core::claude_keys::remove(&mut w.saved.settings, "Personal UI"); }));
+}
+
+/// After a change of account, a server with sessions still running on the one before: Settings asks whether to
+/// restart them on the new one, says what stops, and Not now leaves them be.
+#[gpui_kit::test]
+fn settings_offer_to_restart_sessions_on_the_new_account(cx: &mut TestAppContext) {
+    let (h, ws) = open(cx, state(json!([{"kind":"user","text":"hi"}]), json!({})));
+    frame(cx, h);
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { w.remote.restart_asks = vec![("e".repeat(64), "Work server".into(), "your key \"Work client\"".into(), 2)]; w.open_overlay("settings", window, cx); })).unwrap();
+    frame(cx, h); click(cx, h, "set-tab-remote"); frame(cx, h);
+    assert!(drawn("rm-restart-0") && drawn("rm-restart-yes-0") && drawn("rm-restart-no-0"), "the question and its two answers");
+    click(cx, h, "rm-restart-no-0");
+    crate::ui::kit::PROBES.with(|p| p.borrow_mut().clear()); frame(cx, h);
+    assert!(cx.read(|cx| ws.read(cx).remote.restart_asks.is_empty()), "Not now: nothing restarted, the question is answered");
+    assert!(!drawn("rm-restart-0"), "and gone from Settings");
+}
+
+/// Agents → Runs (0.8.0): one list of every project's work by what it needs. A question waits in one project,
+/// something works in another, finished work of that other project waits to be reviewed: all in one place, answered
+/// and opened from there; the rail's number counts every project.
+#[gpui_kit::test]
+fn agents_runs_is_one_list_over_every_project(cx: &mut TestAppContext) {
+    let (st, _root) = agents_state("runs1");
+    let (h, ws) = open(cx, st);
+    frame(cx, h);
+    let item = |id: &str, title: &str, state: &str, sid: &str| -> crate::core::team::InboxItem { serde_json::from_value(json!({"id": id, "kind": "task", "title": title, "summary": "Done: tests pass", "sid": sid, "state": state, "created": crate::core::claude::now_ms(), "files": ["src/a.rs"]})).unwrap() };
+    cx.update(|cx| ws.update(cx, |w, cx| {
+        // project 1: Worker 1 asks to run a command
+        let s = w.sess_mut("s-w1").unwrap();
+        s.convo.status = crate::core::session::Status::Waiting;
+        s.convo.msgs.push(crate::core::claude::Msg::Perm { id: "p1".into(), tool: "Bash".into(), input: json!({"command": "npm test"}), suggestions: vec![], state: crate::core::claude::PermState::Pending, note: None });
+        // project 2 (another, not shown): one session working, one finished piece of work to review, one done
+        let mut p2 = w.saved.projects[0].clone();
+        p2.id = "p2".into(); p2.name = "shop".into(); p2.root = "/tmp/tern-runs1-shop".into(); p2.inbox.clear(); p2.team.clear();
+        p2.sessions.truncate(1); p2.sessions[0].id = "s-shop".into(); p2.sessions[0].title = "Fix checkout".into(); p2.sessions[0].convo.status = crate::core::session::Status::Working;
+        p2.inbox = vec![item("i-rev", "Speed up search", "new", "s-shop"), item("i-done", "Translate texts", "approved", "s-shop")];
+        w.saved.projects.push(p2);
+        w.agents.page = crate::ui::agents::Page::Overview; w.open_agents(cx);
+    }));
+    frame(cx, h); frame(cx, h);
+    assert!(drawn("ag-need-s-w1") && drawn("ag-quick-s-w1"), "the question waits under Needs you, with Allow on its row");
+    assert!(drawn("ag-work-s-shop"), "the other project's work is under Working");
+    assert!(drawn("ag-ih-i-rev"), "the other project's finished work is under To review");
+    assert!(!drawn("ag-ih-i-done") && drawn("ag-done"), "done work is folded under Done");
+    let (_, needs, review) = cx.read(|cx| ws.read(cx).agents_counts());
+    assert_eq!((needs, review), (1, 1), "the rail's number counts every project");
+    // opening the finished work shows its project and its actions
+    click(cx, h, "ag-ih-i-rev"); frame(cx, h);
+    assert_eq!(cx.read(|cx| ws.read(cx).project().map(|p| p.id.clone())), Some("p2".into()), "its project is shown");
+    assert!(drawn("ag-show") && drawn("ag-ok"), "Show changes and Approve on the open row");
+    click(cx, h, "ag-ok"); frame(cx, h);
+    assert_eq!(cx.read(|cx| ws.read(cx).saved.projects[1].inbox.iter().find(|i| i.id == "i-rev").map(|i| i.state.clone())), Some("approved".into()), "approved: done");
+    // Done shows it when asked
+    click(cx, h, "ag-done"); frame(cx, h);
+    assert!(drawn("ag-ih-i-done"));
+}
+
+/// New task (0.8.0): typed in the list, started as a new session of the chosen project, in the background; the list
+/// shows it.
+#[gpui_kit::test]
+fn a_new_task_starts_a_session_in_the_chosen_project(cx: &mut TestAppContext) {
+    let (st, _root) = agents_state("runs2");
+    let (h, ws) = open(cx, st);
+    frame(cx, h);
+    cx.update(|cx| ws.update(cx, |w, cx| { w.agents.page = crate::ui::agents::Page::Overview; w.open_agents(cx); }));
+    frame(cx, h);
+    let before = cx.read(|cx| ws.read(cx).saved.projects[0].sessions.len());
+    let inp = cx.read(|cx| ws.read(cx).agents.task.clone()).expect("the New task box");
+    cx.update_window(h, |_, window, cx| inp.update(cx, |s, cx| s.set_value("Add a dark mode toggle to settings", window, cx))).unwrap();
+    frame(cx, h);
+    click(cx, h, "ag-task-go"); frame(cx, h);
+    let after = cx.read(|cx| ws.read(cx).saved.projects[0].sessions.clone());
+    assert_eq!(after.len(), before + 1, "a new session");
+    let s = after.last().unwrap();
+    assert!(s.title.starts_with("Add a dark mode toggle"), "{}", s.title);
+    assert!(s.convo.msgs.iter().any(|m| matches!(m, crate::core::claude::Msg::User { text, .. } if text.contains("dark mode toggle"))), "the words are its first message");
+    assert!(cx.read(|cx| ws.read(cx).agents.task.as_ref().unwrap().read(cx).value().is_empty()), "the box is cleared");
+}
+
+/// Agents v2 in the window (0.8.2): a machine's automations and connectors are listed with New automation; its page
+/// says what it does and has On/Off and Run now; a message waiting for a person is under Needs you with Send / Drop;
+/// the form opens with When, Where, What to do and Then.
+#[gpui_kit::test]
+fn a_machines_automations_and_what_waits_are_shown(cx: &mut TestAppContext) {
+    let (st, _root) = agents_state("auto2ui");
+    let (h, ws) = open(cx, st);
+    frame(cx, h);
+    let mid = "f".repeat(64);
+    let a: crate::core::remote::serverauto2::Auto2 = serde_json::from_value(json!({"id": "a1", "name": "Tracker to Claude", "on": true, "root": "/srv/shop", "what": "Fix this card", "when": {"kind": "connector", "connector": "c1", "every_min": 5}, "people": ["ann@x.io"], "then": {"reply": "send", "set": {"status": "In review"}}})).unwrap();
+    let c: crate::core::remote::serverauto2::Connector = serde_json::from_value(json!({"id": "c1", "name": "Our tracker", "kind": "command", "program": "/srv/tracker.sh", "secrets": ["TOKEN"]})).unwrap();
+    let o: crate::core::remote::serverauto2::Out = serde_json::from_value(json!({"id": "o1", "automation": "a1", "verb": "send", "input": {"to": "#support", "text": "Login fix is ready"}, "state": "held", "created": 1})).unwrap();
+    cx.update(|cx| ws.update(cx, |w, cx| {
+        w.agents.machines.insert(mid.clone(), crate::ui::agents2::Machine2 { automations: vec![a], connectors: vec![c], outbox: vec![o], paused: false, hook_port: 47491, member: false });
+        w.agents.page = crate::ui::agents::Page::Overview; w.open_agents(cx);
+    }));
+    frame(cx, h); frame(cx, h);
+    assert!(drawn("ag2-a-0") && drawn(&format!("ag2-new-{mid}")) && drawn(&format!("ag2-conns-{mid}")), "the machine's automation, New automation and Connectors are listed");
+    assert!(drawn("ag2-out-o1") && drawn("ag2-send-o1"), "the held message waits under Needs you with Send");
+    click(cx, h, "ag2-a-0"); frame(cx, h);
+    assert!(drawn("ag2-onoff") && drawn("ag2-run"), "its page: On/Off and Run now");
+    click(cx, h, &format!("ag2-conns-{mid}")); frame(cx, h);
+    assert!(drawn("ag2-c-0") && drawn("ag2-try-0"), "the connector with Try it");
+    assert!(drawn("ag2-limits") && drawn("ag2-once-3") && drawn("ag2-sandbox"), "this machine's limits: runs at once, the reviewer, the sandbox");
+    assert!(drawn("ag2-notify") && drawn("ag2-tell-c1"), "Tell me while I am away, through a connector");
+    click(cx, h, "ag2-conn-new"); frame(cx, h);
+    assert!(drawn("ag2-kind-command") && drawn("ag2-kind-mcp"), "a connector is a program or an MCP server");
+    click(cx, h, &format!("ag2-new-{mid}")); frame(cx, h);
+    assert!(drawn("ag2-when-connector") && drawn("ag2-when-look") && drawn("ag2-conn-c1") && drawn("ag2-reply-send") && drawn("ag2-ask-deny") && drawn("ag2-save"), "the form");
+    assert!(drawn("ag2-tpl-change") && drawn("ag2-tpl-answer"), "Change code or Answer a message");
+    // a run that reached its budget waits under Needs you with Go on and Stop
+    let r: crate::core::remote::serverruns::RunRec = serde_json::from_value(json!({"id": "r2-b", "root": "/srv/shop", "title": "Big refactor", "text": "x", "stage": "work", "status": "needs", "note": "Reached $5.00 for this run: go on, or stop"})).unwrap();
+    cx.update(|cx| ws.update(cx, |w, cx| { w.remote.runs.insert(mid.clone(), vec![r]); w.agents.page = crate::ui::agents::Page::Overview; cx.notify(); }));
+    frame(cx, h); frame(cx, h);
+    assert!(drawn("ag2-budget-r2-b") && drawn("ag2-goon-r2-b"), "the budget question");
+}
+
+// ---- Review of Agents v2 (plans/review-agents-v2.md): each fails today for the reason in its doc.
+fn rv2_any(part: &str) -> bool { crate::ui::kit::PROBES.with(|p| p.borrow().keys().any(|k| k.contains(part))) }
+fn rv2_run(id: &str, status: &str, note: &str) -> crate::core::remote::serverruns::RunRec {
+    serde_json::from_value(json!({"id": id, "root": "/srv/shop", "title": "Fix login on Safari", "text": "x", "sid": format!("srv-{id}"), "stage": if status == "review" { "result" } else { "work" }, "status": status, "note": note, "item": "i-srv-1", "by": "dev"})).unwrap()
+}
+/// Defect: a machine's run that waits for a permission (status "needs", not a budget) is in no group: Needs you
+/// shows only budget questions of runs, Working only "working" runs, and its session is not one of this window's
+/// (a project of the server that is not open here). It waits unseen until its time limit, which "needs" never reaches.
+/// Scenario: such a run. Assertion: a row for it is drawn.
+#[gpui_kit::test]
+fn review_v2_a_run_waiting_for_a_permission_is_shown(cx: &mut TestAppContext) {
+    let (st, _root) = agents_state("rv2u1");
+    let (h, ws) = open(cx, st);
+    frame(cx, h);
+    cx.update(|cx| ws.update(cx, |w, cx| { w.remote.runs.insert("e".repeat(64), vec![rv2_run("r2-perm", "needs", "Waiting for your answer")]); w.agents.page = crate::ui::agents::Page::Overview; w.open_agents(cx); }));
+    frame(cx, h); frame(cx, h);
+    assert!(drawn("ag-overview") && drawn("ag-task-go"), "the Runs list is drawn");
+    assert!(rv2_any("r2-perm"), "the run that needs an answer is not in the list");
+}
+/// Defect: a machine's finished run (To review) has no row of its own and no Done / Discard: the window never calls
+/// agents_act done or discard, so the run stays "review" on the machine for ever and its worktree is never removed,
+/// unless the device has that project open and approves its Inbox item (which leaves the run as it is).
+/// Scenario: a run in To review of a project not open here. Assertion: a row for it is drawn.
+#[gpui_kit::test]
+fn review_v2_a_finished_run_has_a_row_with_its_actions(cx: &mut TestAppContext) {
+    let (st, _root) = agents_state("rv2u2");
+    let (h, ws) = open(cx, st);
+    frame(cx, h);
+    cx.update(|cx| ws.update(cx, |w, cx| { w.remote.runs.insert("e".repeat(64), vec![rv2_run("r2-rev", "review", "Ready (reviewed)")]); w.agents.page = crate::ui::agents::Page::Overview; w.open_agents(cx); }));
+    frame(cx, h); frame(cx, h);
+    assert!(drawn("ag-overview") && drawn("ag-task-go"), "the Runs list is drawn");
+    assert!(rv2_any("r2-rev"), "the finished run is not under To review");
+}
+/// Defect: Pause everything (the machine's kill switch, auto2_pause) has no button: the window only offers "Pause
+/// all" for this Mac's old automations, and only when there are some. Plan: Pause everything is always in reach.
+/// Scenario: a machine with an automation that is On, no old automations. Assertion: something to pause is drawn.
+#[gpui_kit::test]
+fn review_v2_pause_everything_is_in_reach(cx: &mut TestAppContext) {
+    let (st, _root) = agents_state("rv2u3");
+    let (h, ws) = open(cx, st);
+    frame(cx, h);
+    let a: crate::core::remote::serverauto2::Auto2 = serde_json::from_value(json!({"id": "a1", "name": "Tracker to Claude", "on": true, "root": "/srv/shop", "what": "Fix this card", "when": {"kind": "connector", "connector": "c1", "every_min": 5}})).unwrap();
+    cx.update(|cx| ws.update(cx, |w, cx| { w.saved.automations.clear(); w.agents.machines.insert("e".repeat(64), crate::ui::agents2::Machine2 { automations: vec![a], connectors: vec![], outbox: vec![], paused: false, hook_port: 47491, member: false }); w.agents.page = crate::ui::agents::Page::Overview; w.open_agents(cx); }));
+    frame(cx, h); frame(cx, h);
+    assert!(drawn("ag2-a-0"), "the machine's automation is listed");
+    assert!(rv2_any("pause"), "no way to stop every automation of the machine by a tap");
+}
+/// Defect: a connector's program is drawn in full on its row (no "…"), so a long path pushes "Try it" out of the
+/// card (REGRESSIONS 1 and 2: long names fit; narrow windows).
+/// Scenario: a 1000 px window, a connector with a long program and arguments. Assertion: Try it is inside its card.
+#[gpui_kit::test]
+fn review_v2_a_long_connector_program_keeps_try_it_in_its_card(cx: &mut TestAppContext) {
+    let (st, _root) = agents_state("rv2u4");
+    let (h, ws) = open_sized(cx, st, 1000., 800.);
+    frame(cx, h);
+    let mid = "e".repeat(64);
+    let c: crate::core::remote::serverauto2::Connector = serde_json::from_value(json!({"id": "c1", "name": "Our tracker", "kind": "command", "program": "/home/someone/.local/share/tern/connectors/our-company-issue-tracker-connector-for-the-sprint-board.sh", "args": ["--workspace=engineering-platform-and-infrastructure", "--board=sprint-planning-2027-q1"], "secrets": ["TOKEN"]})).unwrap();
+    cx.update(|cx| ws.update(cx, |w, cx| { w.agents.machines.insert(mid.clone(), crate::ui::agents2::Machine2 { automations: vec![], connectors: vec![c], outbox: vec![], paused: false, hook_port: 47491, member: false }); w.agents.page = crate::ui::agents::Page::Conns(mid.clone()); w.open_agents(cx); }));
+    frame(cx, h); frame(cx, h);
+    let (card, tr) = (probe_at("ag2-c-0").expect("the connector's card"), probe_at("ag2-try-0").expect("Try it"));
+    assert!(tr.origin.x + tr.size.width <= card.origin.x + card.size.width + px(1.), "Try it is pushed out of its card: {tr:?} (card {card:?})");
+}
+
+// ------------------------------------------------------------------ re-check of the Agents v2 fixes
+/// Defect (B5 fix): "Copy secret" on a web address automation's page copies the window's copy of the secret, which
+/// auto2_list no longer sends (always empty), and nothing asks the machine for it (auto2_secret is never called):
+/// the maker and the owner can no longer get the secret, so no caller can send or sign with it and every call to the
+/// address is refused. The manual says the secret "is fetched when asked". (The button has no probe yet; the fix adds
+/// `probe("ag2-copy-secret")` as the page's other buttons have.)
+/// Scenario: a machine with a web automation (this window is its owner); its page; tap Copy secret.
+/// Assertion: the clipboard gets the machine's secret.
+#[gpui_kit::test]
+fn recheck_v2_copy_secret_gives_the_webhooks_secret(cx: &mut TestAppContext) {
+    let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let home = crate::core::remote::testkit::home("rc2-secret", "/usr/bin/false");
+    let shop = home.dir.join("shop"); std::fs::create_dir_all(&shop).unwrap();
+    let au: crate::core::remote::serverauto2::Auto2 = serde_json::from_value(json!({"name": "CI", "on": true, "root": shop.to_string_lossy(), "what": "Look at it", "when": {"kind": "web"}})).unwrap();
+    let a = crate::core::remote::serverauto2::save(&home.host.inner_arc(), au, "owner-device", true).unwrap();
+    assert!(!a.when.secret.is_empty());
+    let (st, _root) = agents_state("rc2u1");
+    let (h, ws) = open(cx, st);
+    frame(cx, h);
+    let _ = crate::core::remote::link(&home.id);
+    wait_for(cx, h, "connected", |cx| cx.read(|cx| ws.read(cx).remote.states.get(&home.id).is_some_and(|s| s.online())));
+    cx.update(|cx| ws.update(cx, |w, cx| w.agents2_tick(cx)));
+    wait_for(cx, h, "the machine's automations", |cx| cx.read(|cx| ws.read(cx).agents.machines.get(&home.id).is_some_and(|m| !m.automations.is_empty())));
+    cx.update(|cx| ws.update(cx, |w, cx| { w.agents.page = crate::ui::agents::Page::Auto2(home.id.clone(), a.id.clone()); w.open_agents(cx); }));
+    frame(cx, h); frame(cx, h);
+    assert!(drawn("ag2-onoff"), "the automation's page is drawn");
+    let empty = cx.read(|cx| ws.read(cx).agents.machines.get(&home.id).and_then(|m| m.automations.iter().find(|x| x.id == a.id).map(|x| x.when.secret.is_empty())));
+    assert_eq!(empty, Some(true), "the list carries no secret (B5): the window must ask the machine for it");
+    cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("before".into()));
+    let tapped = crate::ui::kit::PROBES.with(|p| p.borrow().contains_key("ag2-copy-secret"));
+    if tapped { click(cx, h, "ag2-copy-secret"); }
+    let mut clip = String::new();
+    for _ in 0..100 { clip = cx.read_from_clipboard().and_then(|c| c.text()).unwrap_or_default(); if clip == a.when.secret { break } std::thread::sleep(std::time::Duration::from_millis(30)); frame(cx, h); }
+    crate::core::remote::drop_link(&home.id); let _ = crate::core::remote::take_ui();
+    assert!(tapped, "no Copy secret button to tap (probe ag2-copy-secret)");
+    assert_eq!(clip, a.when.secret, "Copy secret did not give the webhook's secret");
 }

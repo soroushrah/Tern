@@ -52,6 +52,7 @@ fn apply_cfg(inner: &Inner, fresh: HostCfg) {
     *inner.cfg.lock().unwrap() = fresh.clone();
     // a device no longer let in: its key is forgotten too
     inner.keys.lock().unwrap().retain(|id, _| fresh.is_trusted(id));
+    inner.key_names.lock().unwrap().retain(|id, _| fresh.is_trusted(id));
     if !fresh.server { return }
     for (_, (_, gid, conn)) in inner.guests.lock().unwrap().iter() { if !fresh.is_trusted(gid) { conn.close(1u32.into(), b"removed"); } }
 }
@@ -122,6 +123,8 @@ pub struct RegEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")] pub wt: Option<crate::core::store::Worktree>,
     /// whose account it runs on, as said to people ("Ann's key", "the company key", "the server's login")
     #[serde(default)] pub account: String,
+    /// (0.8.3) more arguments for its Claude (a run: only its automation's MCP servers, the sandbox)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")] pub extra: Vec<String>,
 }
 const REG_MAX: usize = 500;
 fn reg_path(dir: &std::path::Path) -> PathBuf { dir.join("sessions.json") }
@@ -202,6 +205,8 @@ fn forget_ended(inner: &Inner) {
     inner.tabs.lock().unwrap().retain(|t| m.contains_key(&srv_key(&t.tid)));
 }
 /// This Tern's own program, for Claude's Tern tools started here (a guest names the Mac app's usual place).
+/// This program's path (a run's MCP servers are started through it, with their secrets).
+pub fn own_exe_pub() -> String { own_exe() }
 fn own_exe() -> String { std::env::var("TERN_DB_MCP_BIN").unwrap_or_else(|_| std::env::current_exe().map(|p| p.to_string_lossy().to_string()).unwrap_or_default()) }
 pub const MAC_APP_EXE: &str = "/Applications/Tern.app/Contents/MacOS/Tern";
 /// The guest's arguments with Tern's program as it is on this machine (Linux, a Mac with Tern elsewhere, a test).
@@ -232,6 +237,8 @@ pub struct Inner {
     tabs: Mutex<Vec<SrvTab>>,
     /// each device's own Claude API key, as its Tern sent it (in memory only: sent again after a restart)
     keys: Mutex<HashMap<String, String>>,
+    /// (0.7.5) the name each device gave its key ("Work client"): said with the session's account
+    key_names: Mutex<HashMap<String, String>>,
     claude: String,
     name: String,
     me: String,
@@ -250,7 +257,8 @@ impl Host {
     /// Serve on this endpoint (its ALPN list must include ALPN while access is on).
     pub fn start(ep: iroh::Endpoint, dir: PathBuf, claude: String, name: String, ui: impl Fn(HostEv) + Send + Sync + 'static) -> Host {
         let cfg = HostCfg::load_in(&dir);
-        let inner = Arc::new(Inner { dir, cfg: Mutex::new(cfg), ui: Box::new(ui), asks: Default::default(), next: AtomicU64::new(1), sess: Default::default(), tabs: Default::default(), keys: Default::default(), claude, name, me: ep.id().to_string(), guests: Default::default(), peer_caps: Default::default() });
+        let inner = Arc::new(Inner { dir, cfg: Mutex::new(cfg), ui: Box::new(ui), asks: Default::default(), next: AtomicU64::new(1), sess: Default::default(), tabs: Default::default(), keys: Default::default(), key_names: Default::default(), claude, name, me: ep.id().to_string(), guests: Default::default(), peer_caps: Default::default() });
+        load_kept_keys(&inner);
         let h = Host { inner, ep };
         // the team's work a stop cut off (any host: the tasks of the sessions it runs), and runs of automations
         h.reconcile_team();
@@ -288,7 +296,7 @@ impl Host {
         for (_, (_, gid, conn)) in self.inner.guests.lock().unwrap().iter() { if gid == id { conn.close(1u32.into(), b"removed"); } }
     }
     /// A guest's Claude is in a turn here (an update waits for it).
-    pub fn busy(&self) -> bool { self.inner.sess.lock().unwrap().iter().any(|(k, s)| !s.done && (s.busy || k.starts_with("srv/"))) || super::serverteam::busy(&self.inner) || super::serverauto::busy() }
+    pub fn busy(&self) -> bool { self.inner.sess.lock().unwrap().iter().any(|(k, s)| !s.done && (s.busy || k.starts_with("srv/"))) || super::serverteam::busy(&self.inner) || super::serverauto::busy() || super::serverruns::busy(&self.inner) }
     /// When the server starts: the team's unfinished work (see serverteam::reconcile).
     pub fn reconcile_team(&self) { let i = self.inner.clone(); std::thread::spawn(move || super::serverteam::reconcile(&i)); }
     /// Disconnect everyone (access turned off, or a new ID).
@@ -456,8 +464,17 @@ async fn handle(inner: &Arc<Inner>, guest: &str, no: u64, tx: &mpsc::UnboundedSe
             if let Some(o) = opts.as_mut() {
                 o.mode = match o.mode.as_str() { "" | "default" | "manual" => "manual".into(), m @ ("acceptEdits" | "plan" | "auto" | "bypassPermissions" | "dontAsk") => m.to_string(), m => return Err(format!("Not a permission mode: {m} (manual, acceptEdits, plan, auto, bypassPermissions)")) };
             }
+            // (0.8.x) a run's or a reviewer's session, whoever starts it: never skips permissions, none of Tern's own tools,
+            // and its mode stays the machine's (a device cannot turn it to bypass for the machine's next start either)
+            let known = reg_load(&inner.dir).into_iter().find(|e| e.sid == sid);
+            let run_role = |r: &str| r == "run" || r == "review";
+            if known.as_ref().is_some_and(|e| run_role(&e.role)) || opts.as_ref().is_some_and(|o| run_role(&o.role)) {
+                let Some(o) = opts.as_mut() else { return Err("A run's session starts the machine's way".into()) };
+                o.db_tools = false;
+                if o.mode == "bypassPermissions" { o.mode = known.as_ref().map(|e| e.mode.clone()).filter(|m| !m.is_empty() && m != "bypassPermissions").unwrap_or_else(|| "manual".into()); }
+            }
             let model = match &opts { Some(o) if !o.model.is_empty() => o.model.clone(), _ => model };
-            let args = match &opts { Some(o) => crate::core::engine::spec_args(o, &sid, &own_exe()), None => args };
+            let args = match &opts { Some(o) => { let mut a = crate::core::engine::spec_args(o, &sid, &own_exe()); if !o.db_tools && (known.as_ref().is_some_and(|e| run_role(&e.role)) || run_role(&o.role)) { a.retain(|x| x != "--allow-dangerously-skip-permissions"); } a } None => args };
             // Claude's browser here (0.7.1), when this machine has it on
             let args = if crate::core::browser::enabled() && crate::core::browser::installed() && !sid.contains('~') { crate::core::browser::with_browser(args) } else { args };
             // one start at a time (two devices writing into a stopped session start one Claude)
@@ -538,13 +555,89 @@ async fn handle(inner: &Arc<Inner>, guest: &str, no: u64, tx: &mpsc::UnboundedSe
                 json!("Installing Chromium for Claude there (a minute or two): you get a notice when the browser is ready")
             } else { json!(blocking(move || crate::core::server::set_browser(on, |_| {})).await?) }
         }
+        // (0.8.2) connectors and automations: cards from anywhere become runs; results go back through the outbox
+        Op::Call { f, .. } if f == "auto2_list" => {
+            let owner = is_owner(inner, guest);
+            let autos: Vec<super::serverauto2::Auto2> = super::serverauto2::automations(inner).into_iter().filter(|a| owner || a.by == guest).map(|mut a| { a.when.secret.clear(); a }).collect();
+            let conns: Vec<super::serverauto2::Connector> = super::serverauto2::connectors(inner).into_iter().filter(|c| super::serverauto2::may_use(inner, c, guest)).collect();
+            // what waits to go out: only the automation's maker (and the owner) see it and may send it
+            let mine: Vec<String> = autos.iter().filter(|a| owner || a.by == guest).map(|a| a.id.clone()).collect();
+            let outbox: Vec<super::serverauto2::Out> = super::serverauto2::outbox(inner).into_iter().filter(|o| mine.contains(&o.automation)).collect();
+            json!({ "automations": autos, "connectors": conns, "outbox": outbox, "paused": super::serverauto2::paused(inner), "hook_port": crate::core::server::hook_port(), "owner": owner })
+        }
+        Op::Call { f, args } if f == "auto2_secret" => {
+            let a = super::serverauto2::get(inner, args["id"].as_str().unwrap_or("")).ok_or("No such automation")?;
+            if a.by != guest && !is_owner(inner, guest) { return Err("Only who made it (or the machine's owner) sees its secret".into()) }
+            json!(a.when.secret)
+        }
+        Op::Call { f, args } if f == "auto2_save" => { let a: super::serverauto2::Auto2 = serde_json::from_value(args["automation"].clone()).map_err(|e| format!("Not an automation: {e}"))?; json!(super::serverauto2::save(inner, a, guest, args["person"] == true)?) }
+        Op::Call { f, args } if f == "auto2_delete" => { super::serverauto2::delete(inner, args["id"].as_str().unwrap_or(""), guest)?; json!(true) }
+        Op::Call { f, args } if f == "auto2_run" => {
+            let a = super::serverauto2::get(inner, args["id"].as_str().unwrap_or("")).ok_or("No such automation")?;
+            if a.by != guest && !is_owner(inner, guest) { return Err("Only who made it (or the machine's owner) starts it".into()) }
+            if super::serverauto2::paused(inner) { return Err("Everything is paused on this machine".into()) }
+            let mut c: super::serverauto2::Card = serde_json::from_value(args["card"].clone()).unwrap_or_else(|_| super::serverauto2::Card { id: format!("hand-{}", now_ms()), title: format!("{} (by hand)", a.name), ..Default::default() });
+            // started by its maker (or the owner): trusted, whatever author the card names
+            c.author = super::serverauto2::BY_HAND.into();
+            json!(super::serverauto2::take_by_hand(inner, &a, &c))
+        }
+        Op::Call { f, args } if f == "auto2_pause" => { if !is_owner(inner, guest) { return Err("Only the machine's owner stops every automation".into()) } super::serverauto2::pause(inner, args["on"] == true); json!(true) }
+        Op::Call { f, args } if f == "conn_save" => { let c: super::serverauto2::Connector = serde_json::from_value(args["connector"].clone()).map_err(|e| format!("Not a connector: {e}"))?; json!(super::serverauto2::conn_save(inner, c, guest)?) }
+        Op::Call { f, args } if f == "conn_secret_set" => { super::serverauto2::secret_set(inner, args["id"].as_str().unwrap_or(""), args["name"].as_str().unwrap_or(""), args["value"].as_str().unwrap_or(""), guest)?; json!(true) }
+        Op::Call { f, args } if f == "conn_try" => { let (i2, g2) = (inner.clone(), guest.to_string()); let id = args["id"].as_str().unwrap_or("").to_string(); json!(blocking(move || super::serverauto2::try_conn(&i2, &id, &g2)).await?) }
+        Op::Call { f, args } if f == "outbox_act" => json!(super::serverauto2::out_act(inner, args["id"].as_str().unwrap_or(""), args["op"].as_str().unwrap_or(""), guest)?),
+        // (0.8.1) runs: the machine's queue and path (Agents → Runs); each device sees every run here
+        Op::Call { f, .. } if f == "agents_list" => {
+            // (0.8.x) a member sees their own runs; the owner sees all
+            let owner = is_owner(inner, guest);
+            json!({ "runs": super::serverruns::all(inner).into_iter().filter(|r| owner || r.by == guest).take(200).collect::<Vec<_>>(), "limits": super::serverruns::limits(inner) })
+        }
+        Op::Call { f, args } if f == "agents_task" => {
+            if super::serverauto2::paused(inner) { return Err("Everything is paused on this machine".into()) }
+            let s = |k: &str| args[k].as_str().unwrap_or("").to_string();
+            json!(super::serverruns::task(inner, &s("root"), &s("title"), &s("text"), guest, args["worktree"] != false, &s("model"))?)
+        }
+        Op::Call { f, args } if f == "agents_notify" => {
+            // (0.8.4) how this person is told while away: through a connector that can send, with quiet hours
+            if args["set"].is_object() { json!(super::serverauto2::notify_set(inner, guest, args["set"].clone())?) } else { json!(super::serverauto2::notify_of(inner, guest)) }
+        }
+        Op::Call { f, .. } if f == "agents_usage" => json!(super::serverruns::usage(inner, if is_owner(inner, guest) { None } else { Some(guest) })),
+        Op::Call { f, args } if f == "agents_trail" => {
+            let id = args["id"].as_str().unwrap_or("");
+            if !is_owner(inner, guest) && super::serverruns::get(inner, id).is_some_and(|r| r.by != guest) { return Err("That run is someone else's".into()) }
+            json!(super::serverruns::trail_of(inner, id))
+        }
+        Op::Call { f, args } if f == "agents_act" => json!(super::serverruns::act(inner, args["id"].as_str().unwrap_or(""), args["op"].as_str().unwrap_or(""), guest)?),
+        Op::Call { f, args } if f == "agents_limits" => {
+            if args["limits"].is_object() {
+                if !is_owner(inner, guest) { return Err("Only the machine's owner changes its limits".into()) }
+                // what is sent changes; the rest stays as it is
+                let mut cur = serde_json::to_value(super::serverruns::limits(inner)).unwrap_or_default();
+                if let (Some(c), Some(n)) = (cur.as_object_mut(), args["limits"].as_object()) { for (k, v) in n { c.insert(k.clone(), v.clone()); } }
+                let l: super::serverruns::Limits = serde_json::from_value(cur).map_err(|e| e.to_string())?;
+                json!(super::serverruns::set_limits(inner, l))
+            } else { json!(super::serverruns::limits(inner)) }
+        }
+        // (0.7.5) this device's running sessions on another account than the one it chose now: listed (dry), or their
+        // Claude ended so the next message starts it on the new one (the conversation goes on; what runs now stops)
+        Op::Call { f, args } if f == "my_restart" => {
+            let stale = stale_sessions(inner, guest);
+            if args["dry"] != false { return Ok(json!({ "count": stale.len(), "titles": stale.iter().map(|x| x.1.clone()).collect::<Vec<_>>() })) }
+            for (sid, _) in &stale { end_session(inner, sid, sid, None); }
+            json!({ "count": stale.len() })
+        }
         Op::Call { f, args } if f == "my_zone" => { set_zone(inner, guest, args["tz"].as_str().unwrap_or("")); json!(true) }
         Op::Call { f, args } if f == "my_key" => {
             let k = args["key"].as_str().unwrap_or("").trim().to_string();
-            if k.is_empty() { inner.keys.lock().unwrap().remove(guest); } else { inner.keys.lock().unwrap().insert(guest.to_string(), k); }
+            let label: String = args["label"].as_str().unwrap_or("").trim().chars().filter(|c| !c.is_control()).take(40).collect();
+            if k.is_empty() { inner.keys.lock().unwrap().remove(guest); inner.key_names.lock().unwrap().remove(guest); } else { inner.keys.lock().unwrap().insert(guest.to_string(), k.clone()); inner.key_names.lock().unwrap().insert(guest.to_string(), label.clone()); }
+            // (0.8.4) kept here when the person chose so (their automations go on after a restart); else in memory only
+            if args["keep"] == true && !k.is_empty() { keep_key(inner, guest, Some((&k, &label))); } else { keep_key(inner, guest, None); }
             // tasks that waited for this person's key start now
             let i2 = inner.clone(); std::thread::spawn(move || super::serverteam::reconcile_waiting(&i2));
-            json!(true)
+            // (0.7.5) what the device's Settings need to know: whether this device owns the server (its own login may
+            // be used) and whether a company key is set (what "off" means for a member)
+            json!({ "owner": is_owner(inner, guest), "company": company_key().is_some() })
         }
         // who used how much, this month and before (an estimate from Claude Code: the Console has the real figures)
         Op::Call { f, .. } if f == "usage" => std::fs::read_to_string(inner.dir.join("usage.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(json!({})),
@@ -645,7 +738,7 @@ async fn handle(inner: &Arc<Inner>, guest: &str, no: u64, tx: &mpsc::UnboundedSe
         Op::Call { f, args } if f == "sess_note" => {
             let sid = args["sid"].as_str().unwrap_or("").to_string();
             let txt = |k: &str| args[k].as_str().map(|t| t.chars().filter(|c| !c.is_control()).take(200).collect::<String>());
-            reg_touch(inner, &sid, |e| { if let Some(t) = txt("title") { e.title = t; } if let Some(t) = txt("mode") { e.mode = t; } if let Some(t) = txt("effort") { e.effort = t; } if let Some(t) = txt("role") { e.role = t; } if let Some(t) = args["project"].as_str() { e.project = t.trim_end_matches('/').to_string(); } if let Some(t) = txt("claude_id") { if !t.is_empty() { e.claude_id = t; } } });
+            reg_touch(inner, &sid, |e| { if let Some(t) = txt("title") { e.title = t; } if let Some(t) = txt("mode") { if !((e.role == "run" || e.role == "review") && t == "bypassPermissions") { e.mode = t; } } if let Some(t) = txt("effort") { e.effort = t; } if let Some(t) = txt("role").filter(|_| !(e.role == "run" || e.role == "review")) { e.role = t; } if let Some(t) = args["project"].as_str() { e.project = t.trim_end_matches('/').to_string(); } if let Some(t) = txt("claude_id") { if !t.is_empty() { e.claude_id = t; } } });
             json!(true)
         }
         Op::Call { f, args } if f == "sess_forget" => {
@@ -710,15 +803,8 @@ async fn handle(inner: &Arc<Inner>, guest: &str, no: u64, tx: &mpsc::UnboundedSe
         }
         Op::Stop { sid } => {
             let key = skey(inner, guest, &sid);
-            // a tab this machine opened, closed on a device: gone for every device
-            if let Some(t) = key.strip_prefix("srv/") { inner.tabs.lock().unwrap().retain(|x| x.tid != t); }
-            if let Some(mut s) = inner.sess.lock().unwrap().remove(&key) { s.stdin.take();
-                // every device showing it hears that it ended (it starts again, resuming, at the next message)
-                // (not to the device that asked: it knows, and may be starting it again already)
-                if !s.done { let seq = s.next + 1; fan_out(&mut s, &sid, seq, &SessEv::Exited(-1), Some(no)); }
-                if !s.done { if s.pty.is_some() { end_terminal(&mut s); } else { unsafe { libc::kill(s.pid as i32, libc::SIGTERM); } } } }
-            // a Claude a device ended (Stop, a restart, a rewind): its task ends as stopped
-            if key == sid { let (i, s2) = (inner.clone(), sid.clone()); std::thread::spawn(move || super::serverteam::session_stopped(&i, &s2)); }
+            // (not told to the device that asked: it knows, and may be starting it again already)
+            end_session(inner, &key, &sid, Some(no));
             json!(true)
         }
         Op::Attach { sid, after, epoch } => {
@@ -836,6 +922,24 @@ fn tool_reply(a: &serde_json::Value) {
 }
 
 // ---------------------------------------------------------------- whose Claude account a session uses (0.6.5)
+/// End a session's Claude (or a terminal): every device showing it hears that it ended; it starts again, resuming, at
+/// the next message.
+pub(crate) fn end_session(inner: &Arc<Inner>, key: &str, sid: &str, skip: Option<u64>) {
+    // a tab this machine opened, closed on a device: gone for every device
+    if let Some(t) = key.strip_prefix("srv/") { inner.tabs.lock().unwrap().retain(|x| x.tid != t); }
+    if let Some(mut s) = inner.sess.lock().unwrap().remove(key) { s.stdin.take();
+        if !s.done { let seq = s.next + 1; fan_out(&mut s, sid, seq, &SessEv::Exited(-1), skip); }
+        if !s.done { if s.pty.is_some() { end_terminal(&mut s); } else { unsafe { libc::kill(s.pid as i32, libc::SIGTERM); } } } }
+    // a Claude a device ended (Stop, a restart, a rewind, a new account): its task ends as stopped
+    if key == sid { let (i, s2) = (inner.clone(), sid.to_string()); std::thread::spawn(move || super::serverteam::session_stopped(&i, &s2)); }
+}
+/// This device's sessions whose Claude runs now on another account than the one it would start with: (sid, title).
+fn stale_sessions(inner: &Inner, device: &str) -> Vec<(String, String)> {
+    let want = match cred_for(inner, device) { Ok(Cred::Key(_, who)) => who, Ok(Cred::Login) => "the server's login".to_string(), Err(_) => return vec![] };
+    let reg = reg_load(&inner.dir);
+    let m = inner.sess.lock().unwrap();
+    reg.into_iter().filter(|e| e.by_id == device && !e.account.is_empty() && e.account != want && m.get(&e.sid).is_some_and(|s| !s.done && s.pty.is_none())).map(|e| (e.sid, if e.title.is_empty() { "a session".into() } else { e.title })).collect()
+}
 /// The credential Claude starts with: a device's own API key, the company key, or the machine's own login (only for
 /// its owner's devices: one person's subscription is not shared).
 pub(crate) enum Cred { Key(String, String), Login }
@@ -843,11 +947,14 @@ pub const COMPANY_KEY: &str = "tern-server-company-claude-key";
 pub fn company_key() -> Option<String> { crate::core::db::keychain::get(COMPANY_KEY).filter(|k| !k.trim().is_empty()) }
 fn cred_for(inner: &Inner, device: &str) -> Result<Cred, String> {
     let name = inner.cfg.lock().unwrap().trusted.iter().find(|t| t.id == device).map(|t| t.name.clone()).unwrap_or_default();
-    if let Some(k) = inner.keys.lock().unwrap().get(device).cloned() { return Ok(Cred::Key(k, format!("{name}'s key"))) }
+    if let Some(k) = inner.keys.lock().unwrap().get(device).cloned() {
+        let label = inner.key_names.lock().unwrap().get(device).cloned().unwrap_or_default();
+        return Ok(Cred::Key(k, if label.is_empty() { format!("{name}'s key") } else { format!("{name}'s key ({label})") }))
+    }
     if let Some(k) = company_key() { return Ok(Cred::Key(k, "the company key".into())) }
     let cfg = inner.cfg.lock().unwrap();
     if device.is_empty() || !cfg.server || cfg.is_owner(device) { return Ok(Cred::Login) }
-    Err("This server's Claude login is its owner's (one person's account is not shared). Add your own Claude API key in Tern (Settings → Remote → Your Claude API key for servers), or ask the owner for a company key (tern-server key set).".into())
+    Err("This server's Claude login is its owner's (one person's account is not shared). Choose one of your Claude API keys for this server in Tern (Settings → Remote → Claude account on servers), or ask the owner for a company key (tern-server key set).".into())
 }
 /// Claude's environment for that credential: exactly one, and none of them for the commands Claude runs.
 fn cred_env(cmd: &mut std::process::Command, c: &Cred) {
@@ -962,7 +1069,11 @@ pub(crate) fn start_session(inner: &Arc<Inner>, sid: &str) -> Result<(), String>
     let o = crate::core::engine::StartOpts { db_tools: false, cwd: e.cwd.clone(), resume: Some(e.claude_id.clone()).filter(|c| !c.is_empty()), mode: e.mode.clone(),
         model: Some(e.model.clone()).filter(|m| !m.is_empty()), effort: Some(e.effort.clone()).filter(|x| !x.is_empty()), sid: sid.to_string(), ..Default::default() };
     let mut args = crate::core::engine::live_args(&o);
-    args.extend(crate::core::db::mcp::session_args(&own_exe(), false, sid));
+    // (0.8.x) a run's session (and its reviewer) works on outside text: no switch to skip permissions, none of Tern's
+    // own tools (they can commit, read other sessions, open terminals); only what its automation gives it
+    let run = e.role == "run" || e.role == "review";
+    if run { args.retain(|a| a != "--allow-dangerously-skip-permissions"); } else { args.extend(crate::core::db::mcp::session_args(&own_exe(), false, sid)); }
+    args.extend(e.extra.iter().cloned());
     // Claude's browser here also for sessions the machine starts itself (automations, team tasks): no laptop needed
     if crate::core::browser::enabled() && crate::core::browser::installed() { args = crate::core::browser::with_browser(args); }
     let (tx, _) = mpsc::unbounded_channel::<Msg>();
@@ -992,6 +1103,34 @@ pub(crate) fn sess_state(inner: &Inner, sid: &str) -> (bool, bool, bool) { inner
 /// The answer of its last turn, and the files that turn changed.
 pub(crate) fn last_turn(inner: &Inner, sid: &str) -> (String, Vec<String>) { inner.sess.lock().unwrap().get(sid).map(|s| (s.convo.as_ref().map(|c| crate::core::team::last_answer(&c.msgs)).unwrap_or_default(), s.touched.clone())).unwrap_or_default() }
 pub(crate) fn dir_of(inner: &Inner) -> &std::path::Path { &inner.dir }
+/// What a session's Claude cost so far (Claude Code's own estimate).
+/// Whether a device is connected now.
+pub(crate) fn connected(inner: &Inner, device: &str) -> bool { inner.guests.lock().unwrap().values().any(|(_, i, _)| i == device) }
+/// (0.8.4) Keys a person chose to keep on this machine (their runs go on after a restart): `agents/keys.json`, 0600.
+fn kept_keys_path(inner: &Inner) -> PathBuf { inner.dir.join("agents").join("keys.json") }
+pub(crate) fn load_kept_keys(inner: &Inner) {
+    let v: serde_json::Value = std::fs::read(kept_keys_path(inner)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    if let Some(o) = v.as_object() { for (dev, x) in o { if let Some(k) = x["key"].as_str() { inner.keys.lock().unwrap().insert(dev.clone(), k.to_string()); inner.key_names.lock().unwrap().insert(dev.clone(), x["label"].as_str().unwrap_or("").to_string()); } } }
+}
+fn keep_key(inner: &Inner, device: &str, key: Option<(&str, &str)>) {
+    let p = kept_keys_path(inner);
+    let mut v: serde_json::Value = std::fs::read(&p).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(serde_json::json!({}));
+    match key { Some((k, l)) => { v[device] = serde_json::json!({ "key": k, "label": l }); } None => { if let Some(o) = v.as_object_mut() { o.remove(device); } } }
+    if let Some(d) = p.parent() { let _ = std::fs::create_dir_all(d); }
+    let _ = std::fs::write(&p, serde_json::to_vec(&v).unwrap_or_default());
+    { use std::os::unix::fs::PermissionsExt; let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)); }
+}
+pub(crate) fn sess_cost(inner: &Inner, sid: &str) -> f64 { inner.sess.lock().unwrap().get(sid).and_then(|s| s.convo.as_ref().map(|c| c.cost)).unwrap_or(0.0) }
+/// A session works in this folder from now on (a run's reviewer reads where the run's work is).
+pub(crate) fn reg_set_cwd(inner: &Inner, sid: &str, cwd: &str) { reg_touch(inner, sid, |e| e.cwd = cwd.to_string()); }
+/// A session's extra Claude arguments (set before it starts).
+pub(crate) fn reg_set_extra(inner: &Inner, sid: &str, extra: &[String]) { let x = extra.to_vec(); reg_touch(inner, sid, |e| e.extra = x); }
+/// Remove a session's own worktree (and its branch), only one Tern made.
+pub(crate) fn wt_remove_of(inner: &Inner, sid: &str) -> Result<(), String> {
+    let e = reg_load(&inner.dir).into_iter().find(|e| e.sid == sid).ok_or("No such session")?;
+    let w = e.wt.ok_or("It has no worktree")?;
+    crate::core::files::agents::wt_remove(e.project.clone(), w.path.clone(), w.branch.clone()).map(|_| ())
+}
 /// The shell commands its last turn ran (Claude's Bash calls after the last message it was sent).
 pub(crate) fn turn_commands(inner: &Inner, sid: &str) -> Vec<String> {
     use crate::core::claude::Msg as M;

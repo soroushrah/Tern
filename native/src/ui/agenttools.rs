@@ -7,7 +7,7 @@ use crate::ui::shell::Workspace;
 use gpui_kit::{Context, Window};
 use serde_json::Value;
 
-pub const TOOLS: [&str; 13] = ["tern_answer", "tern_agents", "tern_sessions", "tern_send", "tern_new_session", "tern_session_update", "tern_automation", "tern_inbox", "tern_project_checks", "tern_session_peek", "tern_session_close", "tern_task_cancel", "tern_approve_plan"];
+pub const TOOLS: [&str; 14] = ["tern_automate", "tern_answer", "tern_agents", "tern_sessions", "tern_send", "tern_new_session", "tern_session_update", "tern_automation", "tern_inbox", "tern_project_checks", "tern_session_peek", "tern_session_close", "tern_task_cancel", "tern_approve_plan"];
 
 impl Workspace {
     /// Everything set up in Agents, as text for Claude.
@@ -115,6 +115,29 @@ impl Workspace {
                 reply(Ok(format!("Updated {}{}.", self.sess(&sid).map(|x| x.title.clone()).unwrap_or_default(), if restart && busy { " (it is working: the change applies when this turn ends)" } else { "" })))
             }
             "tern_automation" => reply(self.tool_automation(a, p, cx)),
+            // (0.8.2) connectors and automations on the machine of the project (Agents v2)
+            "tern_automate" => {
+                let Some((mid, host_root)) = crate::core::remote::split(&p.root).map(|(a, b)| (a.to_string(), b.to_string())).filter(|(m, _)| crate::core::remote::link(m).ok().is_some_and(|l| l.has("agents2"))) else { return reply(Err("Connectors and automations of this kind run on a machine that stays on (a Tern Server, or another Mac with Tern 0.8.2): open a project there. For this Mac, use tern_automation.".into())) };
+                let op = a["op"].as_str().unwrap_or("list").to_string();
+                let (f, args) = match op.as_str() {
+                    "list" => ("auto2_list", serde_json::json!({})),
+                    "connector_save" => ("conn_save", serde_json::json!({ "connector": a["connector"] })),
+                    "connector_try" => ("conn_try", serde_json::json!({ "id": a["id"] })),
+                    "save" => { let mut au = a["automation"].clone(); if au["root"].as_str().is_none_or(|r| r.is_empty()) { au["root"] = Value::String(host_root.clone()); } ("auto2_save", serde_json::json!({ "automation": au, "person": false })) }
+                    "run" => ("auto2_run", serde_json::json!({ "id": a["id"] })),
+                    "delete" => ("auto2_delete", serde_json::json!({ "id": a["id"] })),
+                    // (0.8.x) runs: what works, waits or is ready there; a task on the path (plan, work, checks, review)
+                    "runs" => ("agents_list", serde_json::json!({})),
+                    "task" => { let text = a["text"].as_str().unwrap_or("").trim().to_string(); if text.is_empty() { return reply(Err("Say what the run should do (text)".into())) } ("agents_task", serde_json::json!({ "root": host_root.clone(), "title": a["title"].as_str().unwrap_or(""), "text": text, "worktree": true })) }
+                    o => return reply(Err(format!("Unknown op {o}: list, connector_save, connector_try, save, run, delete, runs, task"))),
+                };
+                let root = crate::core::remote::join(&mid, "/");
+                cx.spawn(async move |w, cx| {
+                    let r = cx.background_executor().spawn(async move { crate::core::remote::call(&root, f, args) }).await;
+                    let _ = w.update(cx, |w, cx| { w.agents2_tick(cx); w.agents_runs_tick(cx); });
+                    crate::core::db::mcp::web_reply(n, r.map(|v| { let mut t = serde_json::to_string_pretty(&v).unwrap_or_default(); if op == "save" { t.push_str("\n\nSaved Off: the user turns it On in Agents (its page), after looking at it."); } if op == "connector_save" { t.push_str("\n\nIts secrets are set by the user in Agents → Connectors on that machine (hidden; you never see them)."); } t }));
+                }).detach();
+            }
             "tern_inbox" => {
                 let p = &match a["project"].as_str().filter(|x| !x.is_empty()) { Some(name) => match self.saved.projects.iter().find(|q| q.name.eq_ignore_ascii_case(name) || q.root == name) { Some(q) => q.clone(), None => return reply(Err(format!("No project \"{name}\""))) }, None => p.clone() };
                 let op = a["op"].as_str().unwrap_or("list");
@@ -226,6 +249,7 @@ impl Workspace {
                 if v["name"].is_null() { v["name"] = Value::String("Automation".into()); }
                 let mut auto: Automation = serde_json::from_value(v).map_err(|e| format!("Not a Tern automation: {e}"))?;
                 if auto.steps.is_empty() && !matches!(auto.trigger, au::Trigger::Manual) { return Err("An automation needs at least one step".into()) }
+                au::check(&auto)?;
                 let was_on = existing.as_ref().and_then(|e| self.saved.automations.iter().find(|x| &x.id == e)).is_some_and(|x| x.enabled);
                 if let au::Trigger::Files { pattern } = &auto.trigger { if !pattern.trim().is_empty() && !pattern.trim().ends_with('/') && au::glob_regex(pattern).is_none() { return Err(format!("The file pattern \"{pattern}\" cannot be read: use *, **, ? and {{a,b}}")) } }
                 if auto.enabled && !was_on { crate::ui::automations::mark_on(&mut auto); }

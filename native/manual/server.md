@@ -133,7 +133,8 @@ is the Tern app started as `Tern --server`.
 ## Claude Code on the server
 
 - Whose Claude account a session uses (0.6.5), in this order: the person's own Claude API key (Tern → Settings →
-  Remote → "Your Claude API key for servers"; kept in their Mac's Keychain, sent to the server when they connect and
+  Remote → "Claude account on servers": the key chosen for this server, or their default; kept in their Mac's Keychain,
+  sent to the server with its name when they connect and
   held there in memory only), else the company key (`tern-server key set`, asked for with hidden input, kept in the
   server's private secrets file), else the server's own Claude login. The server's own login is only for its owners:
   a member device with neither key is refused with what to do, because one person's subscription must not be shared
