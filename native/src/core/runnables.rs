@@ -193,6 +193,8 @@ fn rust_spec(root: &Path, file: &Path, r: &Runnable) -> Result<Spec, String> {
         else if let Some(t) = first(&relf, "tests/") { ("--test".into(), t, "test") }
         else if let Some(t) = first(&relf, "examples/") { ("--example".into(), t, "example") }
         else if let Some(t) = first(&relf, "benches/") { ("--bench".into(), t, "bench") }
+        // (a module of the program, not of the library, in a crate that has both: its tests are the program's)
+        else if relf.starts_with("src/") && c.join("src/main.rs").is_file() && program_module(&c, &relf) { let n = bins(&doc).into_iter().find(|(_, p)| p == "src/main.rs" || p.is_empty()).map(|x| x.0).unwrap_or(pkg.clone()); ("--bin".into(), n, "bin") }
         else if c.join("src/lib.rs").is_file() || doc.get("lib").is_some() { ("--lib".into(), lib_name.clone(), "lib") }
         else { ("--bin".into(), pkg.clone(), "bin") };
     let target = if flag == "--lib" { "--lib".to_string() } else { format!("{flag} {}", q(&tname)) };
@@ -213,6 +215,14 @@ fn rust_spec(root: &Path, file: &Path, r: &Runnable) -> Result<Spec, String> {
     Ok(Spec { title: format!("cargo {verb} {}", r.key), cmd, debug: Some(json!({"type": "lldb", "cargo": {"args": cargo_args, "filter": {"name": tname, "kind": tkind}}, "args": args, "cwd": c.to_string_lossy()})), lang: "rust".into(), ..Default::default() })
 }
 
+/// Whether a file under `src/` is a module of the crate's program (`src/main.rs` says `mod x;`) and not of its
+/// library (`src/lib.rs` does not): `cargo test --lib` would find none of its tests, `--bin` does.
+fn program_module(krate: &Path, relf: &str) -> bool {
+    let Some(top) = relf.strip_prefix("src/").map(|r| r.split('/').next().unwrap_or("").trim_end_matches(".rs").to_string()) else { return false };
+    if top.is_empty() || top == "lib" || top == "main" { return false }
+    let declares = |f: &str| regex::Regex::new(&format!(r"(?m)^\s*(pub(\([^)]*\))?\s+)?mod\s+{}\s*[;{{]", regex::escape(&top))).is_ok_and(|r| r.is_match(&read(&krate.join(f))));
+    declares("src/main.rs") && !(krate.join("src/lib.rs").is_file() && declares("src/lib.rs"))
+}
 /// The Python a project's commands start: its virtualenv's (chosen in Settings → Runtimes, or found: `.venv`,
 /// Poetry's), else through uv / Poetry / PDM when the project is theirs, else python3.
 pub fn py_cmd(root: &Path) -> String {
@@ -305,6 +315,43 @@ pub fn parse_results(lang: &str, out: &str) -> Vec<(String, bool)> {
         }
     }
     v
+}
+
+/// The tests a run's output says did not run (Rust `... ignored`, Go `--- SKIP` and `-json` "skip", pytest's
+/// `SKIPPED`, unittest's `... skipped`): their ▶ shows "no test ran", not passed.
+pub fn parse_skipped(lang: &str, out: &str) -> Vec<String> {
+    static RES: OnceLock<[regex::Regex; 4]> = OnceLock::new();
+    let [rs, go, py, ut] = RES.get_or_init(|| [re(r"^test (\S+) \.\.\. ignored"), re(r"^\s*--- SKIP: (\S+)"), re(r"^(\S+\.py::\S+) SKIPPED"), re(r"^(\w+) \(([\w.]+)\)(?:\s+\S.*?)?\s+\.\.\.\s+skipped")]);
+    let mut v: Vec<String> = vec![];
+    for l in out.lines() {
+        let t = l.trim_end();
+        let k = match lang {
+            "rust" => rs.captures(t).map(|c| c[1].to_string()),
+            "go" => if t.trim_start().starts_with('{') { serde_json::from_str::<Value>(t.trim()).ok().filter(|j| j["Action"] == "skip").and_then(|j| j["Test"].as_str().map(str::to_string)) } else { go.captures(t).map(|c| c[1].to_string()) },
+            _ => py.captures(t).map(|c| { let id = c[1].split('[').next().unwrap_or(&c[1]).to_string(); match id.split_once("::") { Some((f, rest)) => format!("{}::{rest}", base(f)), None => id } })
+                .or_else(|| ut.captures(t).and_then(|c| { let (m, dotted) = (&c[1], &c[2]); let mut parts: Vec<&str> = dotted.split('.').collect(); if parts.last() == Some(&m) { parts.pop(); } (parts.len() >= 2).then(|| format!("{}.py::{}::{m}", parts[parts.len() - 2], parts[parts.len() - 1])) })),
+        };
+        if let Some(k) = k { if !v.contains(&k) { v.push(k); } }
+    }
+    v
+}
+/// Whether the output says no test ran at all (none matched, all ignored or skipped): cargo's `test result:` lines
+/// all with 0 passed and 0 failed; Go's "no tests to run"; pytest's "no tests ran" / "collected 0 items" / only
+/// skipped; unittest's "Ran 0 tests" or every test skipped. A build that failed is not this (it failed).
+pub fn none_ran(lang: &str, out: &str) -> bool {
+    static RES: OnceLock<[regex::Regex; 4]> = OnceLock::new();
+    let [rs, py_sum, ut_ran, ut_skip] = RES.get_or_init(|| [re(r"test result: \w+\. (\d+) passed; (\d+) failed"), re(r"^=+ (.*) in [\d.]+s"), re(r"^Ran (\d+) tests? in"), re(r"^OK \(skipped=(\d+)\)")]);
+    match lang {
+        "rust" => { let r: Vec<_> = out.lines().filter_map(|l| rs.captures(l)).collect(); !r.is_empty() && r.iter().all(|c| &c[1] == "0" && &c[2] == "0") }
+        "go" => out.contains("no tests to run") && !out.lines().any(|l| { let t = l.trim_start(); t.starts_with("--- PASS") || t.starts_with("--- FAIL") || t.starts_with("FAIL") || (t.contains("\"Action\":\"pass\"") || t.contains("\"Action\":\"fail\"")) && t.contains("\"Test\":") }),
+        _ => {
+            if out.contains("no tests ran") || out.contains("collected 0 items") { return true }
+            if let Some(c) = out.lines().rev().find_map(|l| py_sum.captures(l.trim_end())) { let s = &c[1]; return (s.contains("skipped") || s.contains("deselected")) && !s.contains("passed") && !s.contains("failed") && !s.contains("error") }
+            let ran = out.lines().find_map(|l| ut_ran.captures(l.trim_end()).and_then(|c| c[1].parse::<u32>().ok()));
+            let skipped = out.lines().find_map(|l| ut_skip.captures(l.trim_end()).and_then(|c| c[1].parse::<u32>().ok()));
+            ran == Some(0) || ran.is_some() && ran == skipped
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------------------------------- Run tasks
@@ -673,6 +720,38 @@ mod tests {
         assert_eq!(parse_results("python", ut), vec![("test_math.py::TestMath::test_add".into(), true), ("test_math.py::TestMath::test_sub".into(), false)]);
     }
 
+    /// (0.9.1 review) A ▶ showed green when no test ran: cargo's "0 passed; N filtered out", Go's "no tests to run",
+    /// an ignored or skipped test. Now those are "no test ran" (parse_skipped, none_ran); a build that failed is not.
+    #[test]
+    fn a_run_where_no_test_ran_is_not_a_pass() {
+        assert!(none_ran("rust", "running 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 12 filtered out; finished in 0.00s\n"));
+        assert!(none_ran("rust", "running 1 test\ntest a::slow ... ignored\n\ntest result: ok. 0 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out\n"));
+        assert!(!none_ran("rust", "running 1 test\ntest a::x ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored\n\nrunning 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored\n"), "one target ran it");
+        assert!(!none_ran("rust", "error[E0425]: cannot find value `x`\nerror: could not compile `app`\n"), "a build that failed failed");
+        assert_eq!(parse_skipped("rust", "test a::slow ... ignored\ntest a::slow2 ... ignored, needs network\ntest a::x ... ok\n"), vec!["a::slow", "a::slow2"]);
+        assert!(none_ran("go", "testing: warning: no tests to run\nPASS\nok  \tm/calc\t0.002s [no tests to run]\n"));
+        assert!(!none_ran("go", "=== RUN   TestAdd\n--- PASS: TestAdd (0.00s)\nok  \tm/calc\t0.002s\n"));
+        assert_eq!(parse_skipped("go", "=== RUN   TestNet\n    x_test.go:5: no network\n--- SKIP: TestNet (0.00s)\n"), vec!["TestNet"]);
+        assert!(none_ran("python", "collected 0 items\n\n=== no tests ran in 0.01s ===\n"));
+        assert!(none_ran("python", "tests/test_a.py::test_x SKIPPED (slow)\n=== 1 skipped in 0.01s ===\n"));
+        assert!(!none_ran("python", "=== 1 passed, 1 skipped in 0.01s ===\n"));
+        assert_eq!(parse_skipped("python", "tests/test_a.py::TestA::test_x SKIPPED (slow) [100%]\n"), vec!["test_a.py::TestA::test_x"]);
+        assert!(none_ran("python", "test_x (tests.test_a.TestA.test_x) ... skipped 'slow'\n\nRan 1 test in 0.000s\n\nOK (skipped=1)\n"));
+        assert!(none_ran("python", "\nRan 0 tests in 0.000s\n\nNO TESTS RAN\n"));
+        assert_eq!(parse_skipped("python", "test_x (tests.test_a.TestA.test_x) ... skipped 'slow'\n"), vec!["test_a.py::TestA::test_x"]);
+    }
+    /// A test in a module of the program (`src/main.rs` says `mod cli;`) of a crate that also has a library: `--bin`,
+    /// not `--lib` (which ran none of it and showed green).
+    #[test]
+    fn a_test_of_the_program_runs_with_bin_not_lib() {
+        let w = tmp("rsbin", &[("Cargo.toml", "[package]\nname = \"app\"\n"), ("src/lib.rs", "pub mod math;\n"), ("src/main.rs", "mod cli;\nfn main() {}\n"),
+            ("src/cli.rs", "#[cfg(test)]\nmod tests {\n    #[test]\n    fn parses() {}\n}\n"), ("src/math.rs", "#[test]\nfn adds() {}\n")]);
+        let root = w.to_string_lossy().to_string();
+        let sp = |rel: &str, line: u32| { let p = format!("{root}/{rel}"); spec(&root, &p, &fs::read_to_string(&p).unwrap(), line, "run").unwrap() };
+        assert_eq!(sp("src/cli.rs", 4).cmd, "cargo test --package app --bin app -- cli::tests::parses --exact");
+        assert_eq!(sp("src/math.rs", 2).cmd, "cargo test --package app --lib -- math::adds --exact", "the library's own module stays --lib");
+    }
+
     /// New ▸ Go File: the package of the files next to it, else the folder's name; nothing for other files.
     #[test]
     fn a_new_go_file_gets_its_package_line() {
@@ -713,13 +792,15 @@ mod tests {
         let flake = tmp("flake", &[("setup.cfg", "[flake8]\nmax-line-length = 100\n"), ("a.py", "")]);
         let rp = |d: &Path| d.to_string_lossy().to_string();
         assert_eq!(crate::core::lsp_recipes::extra_groups(&rp(&ruff), &format!("{}/a.py", rp(&ruff))), vec!["ruff"]);
-        assert_eq!(crate::core::lsp_recipes::extra_groups(&rp(&plain), &format!("{}/a.py", rp(&plain))), vec!["ruff"], "no other formatter: Ruff");
+        // (0.9.1 review) no Ruff config: Ruff only when the user turns it on (Settings → Language servers)
+        assert!(crate::core::lsp_recipes::extra_groups(&rp(&plain), &format!("{}/a.py", rp(&plain))).is_empty(), "no Ruff config: no Ruff");
         assert!(crate::core::lsp_recipes::extra_groups(&rp(&black), &format!("{}/a.py", rp(&black))).is_empty() && crate::core::lsp_recipes::extra_groups(&rp(&flake), &format!("{}/a.py", rp(&flake))).is_empty());
         let r = crate::core::lsp_recipes::recipe("ruff").unwrap();
         assert_eq!((r.label, r.bins[0]), ("Ruff", ("ruff", &["server"][..]))); assert!(crate::core::lsp_recipes::big_download("ruff").is_none(), "small: set up by itself");
         assert!(crate::core::lsp_files::watched("ruff", "/p/ruff.toml") && crate::core::lsp_files::watched("ruff", "/p/x.py"));
         // the project's own Ruff (its virtualenv's) is the helper, before Tern's
         fs::create_dir_all(ruff.join(".venv/bin")).unwrap(); fs::write(ruff.join(".venv/pyvenv.cfg"), "version = 3.12.0\n").unwrap(); fs::write(ruff.join(".venv/bin/python"), "").unwrap();
+        { use std::os::unix::fs::PermissionsExt; fs::set_permissions(ruff.join(".venv/bin/python"), fs::Permissions::from_mode(0o755)).unwrap(); }
         let bin = ruff.join(".venv/bin/ruff"); fs::write(&bin, "#!/bin/sh\necho ruff 0.6.9\n").unwrap();
         use std::os::unix::fs::PermissionsExt; fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
         let st = crate::core::lsp_recipes::find_with("ruff", &rp(&ruff), "", &ruff.join("no-servers"), "/nonexistent").unwrap();

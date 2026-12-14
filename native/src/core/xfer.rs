@@ -287,42 +287,85 @@ pub fn upload(srcs: &[(String, Option<String>)], dir: &str, progress: &dyn Fn(u6
     Ok(n)
 }
 
-/// Bring files of the other Mac (tern:// paths) into a folder of this Mac, each under its chosen name.
+/// Bring files of the other Mac (tern:// paths) into a folder of this Mac, each under its chosen name (Paste: a name
+/// the user chose to replace replaces what is there).
 pub fn download(srcs: &[(String, Option<String>)], dir: &str, progress: &dyn Fn(u64, u64)) -> Result<usize, String> {
+    download_into(srcs, dir, false, progress).map(|v| v.iter().filter(|n| n.is_some()).count())
+}
+/// (0.9.1 review) A path the other machine sent for a file under a folder being downloaded, after the folder's own
+/// name: "" (the folder or file itself) or "/a/b" of plain names only. "..", ".", empty parts or a path that is not
+/// under the folder are refused: a machine that sent "/../../x" would write outside the folder chosen.
+pub fn safe_rel(rel: &str) -> Option<&str> {
+    if rel.is_empty() { return Some(rel) }
+    let r = rel.strip_prefix('/')?;
+    r.split('/').all(|c| !c.is_empty() && c != "." && c != ".." && !c.contains('\0')).then_some(rel)
+}
+/// Whether `to` (about to be written) is inside `top` once links are followed: no link in the way leads out.
+fn stays_inside(top: &Path, to: &Path) -> bool {
+    let (Ok(t), Some(Ok(p))) = (std::fs::canonicalize(top), to.parent().map(std::fs::canonicalize)) else { return false };
+    p.starts_with(&t) && std::fs::symlink_metadata(to).map(|m| !m.file_type().is_symlink()).unwrap_or(true)
+}
+/// Open a file to write without following a link at its name (a link put there is refused, never written through).
+fn create_nofollow(p: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new().write(true).create(true).truncate(true).custom_flags(libc::O_NOFOLLOW).open(p)
+}
+/// The same as `download`; `reserve`: each name is taken atomically where it goes (downloads::reserve: the next free
+/// one, "name (2)"), nothing there is ever deleted (Download to This Mac, a drag to Finder). The name each got.
+pub fn download_into(srcs: &[(String, Option<String>)], dir: &str, reserve: bool, progress: &dyn Fn(u64, u64)) -> Result<Vec<Option<String>>, String> {
     let b64 = base64::engine::general_purpose::STANDARD;
-    let Some(first) = srcs.first() else { return Ok(0) };
+    let Some(first) = srcs.first() else { return Ok(vec![]) };
     let (mac, _) = super::remote::split(&first.0).ok_or("not a file of another Mac")?;
     let at = super::remote::join(mac, "/");
     let hpaths: Vec<String> = srcs.iter().filter(|s| s.1.is_some()).filter_map(|s| super::remote::split(&s.0).map(|x| x.1.to_string())).collect();
     let all: Vec<(String, String, bool, u64)> = serde_json::from_value(super::remote::call(&at, "fs", json!({"op": "walk", "paths": hpaths}))?).map_err(|e| e.to_string())?;
     let total: u64 = all.iter().map(|x| x.3).sum::<u64>().max(1);
-    let mut done = 0u64; let mut n = 0;
+    let mut done = 0u64; let mut got = vec![];
     for (src, name) in srcs {
-        let Some(name) = name else { continue };
-        let Some((_, h)) = super::remote::split(src) else { continue };
-        let dst_top = Path::new(dir).join(name);
-        if dst_top.exists() { remove(&dst_top)?; }
-        let top = base(h);
-        for (p, rel, is_dir, _) in all.iter().filter(|x| x.0 == h || x.0.starts_with(&format!("{h}/"))) {
-            let rel = rel.strip_prefix(&top).unwrap_or(rel);
-            let to = PathBuf::from(format!("{}{rel}", dst_top.display()));
-            if *is_dir { std::fs::create_dir_all(&to).map_err(|e| e.to_string())?; continue }
-            if let Some(d) = to.parent() { std::fs::create_dir_all(d).map_err(|e| e.to_string())?; }
-            let mut f = std::fs::File::create(&to).map_err(|e| format!("{}: {e}", to.display()))?;
-            let mut off = 0u64;
-            loop {
-                use std::io::Write;
-                let v = super::remote::call(&at, "fs", json!({"op": "get", "path": p, "offset": off}))?;
-                let data = b64.decode(v["data"].as_str().unwrap_or("")).map_err(|e| e.to_string())?;
-                f.write_all(&data).map_err(|e| e.to_string())?;
-                off += data.len() as u64; done += data.len() as u64; progress(done, total);
-                if v["eof"].as_bool().unwrap_or(true) || data.is_empty() { break }
+        let (Some(name), Some((_, h))) = (name, super::remote::split(src)) else { got.push(None); continue };
+        let mine: Vec<&(String, String, bool, u64)> = all.iter().filter(|x| x.0 == h || x.0.starts_with(&format!("{h}/"))).collect();
+        let top_dir = mine.iter().find(|x| x.0 == h).is_some_and(|x| x.2);
+        // (a name with a / in it would be a path)
+        if name.contains('/') || name == ".." || name == "." || name.is_empty() { return Err(format!("Not a name: {name}")) }
+        let name = if reserve { super::downloads::reserve(dir, name, top_dir)? } else { let d = Path::new(dir).join(name); if d.symlink_metadata().is_ok() { remove(&d)?; } name.clone() };
+        let dst_top = Path::new(dir).join(&name);
+        let r = (|| -> Result<(), String> {
+            let top = base(h);
+            for (p, rel, is_dir, _) in &mine {
+                let rel = rel.strip_prefix(&top).unwrap_or(rel);
+                let Some(rel) = safe_rel(rel) else { return Err(format!("The other machine sent a path outside {name}: {rel}")) };
+                let to = PathBuf::from(format!("{}{rel}", dst_top.display()));
+                if *is_dir { std::fs::create_dir_all(&to).map_err(|e| e.to_string())?; continue }
+                if let Some(d) = to.parent() { std::fs::create_dir_all(d).map_err(|e| e.to_string())?; }
+                if !rel.is_empty() && !stays_inside(&dst_top, &to) { return Err(format!("{} leads outside {name}: not written", to.display())) }
+                let mut f = create_nofollow(&to).map_err(|e| format!("{}: {e}", to.display()))?;
+                let mut off = 0u64;
+                loop {
+                    use std::io::Write;
+                    let v = super::remote::call(&at, "fs", json!({"op": "get", "path": p, "offset": off}))?;
+                    let data = b64.decode(v["data"].as_str().unwrap_or("")).map_err(|e| e.to_string())?;
+                    f.write_all(&data).map_err(|e| e.to_string())?;
+                    off += data.len() as u64; done += data.len() as u64; progress(done, total);
+                    if v["eof"].as_bool().unwrap_or(true) || data.is_empty() { break }
+                }
             }
-        }
-        n += 1;
+            Ok(())
+        })();
+        // a download that failed: what it reserved goes (its own, never anything that was there)
+        if let Err(e) = r { if reserve { let _ = remove_reserved(&dst_top); } return Err(e) }
+        got.push(Some(name));
     }
-    Ok(n)
+    Ok(got)
 }
+/// Copy this Mac's file or folder into a place `downloads::reserve` took for it (an empty file or folder).
+pub fn copy_into_reserved(src: &Path, dst: &Path) -> Result<(), String> {
+    let m = std::fs::symlink_metadata(src).map_err(|e| format!("{}: {e}", src.display()))?;
+    // (a link: the reserved empty file makes way for it; it is the download's own)
+    if m.is_symlink() { std::fs::remove_file(dst).map_err(|e| e.to_string())?; }
+    copy_tree(src, dst)
+}
+/// Remove what a download reserved and partly wrote.
+pub fn remove_reserved(p: &Path) -> Result<(), String> { if p.symlink_metadata().is_ok() { remove(p) } else { Ok(()) } }
 
 /// Which names are taken in a folder (this Mac's, or the other Mac's for a tern:// path).
 pub fn taken(dir: &str, names: &[String]) -> Result<Vec<String>, String> {
@@ -365,6 +408,24 @@ pub fn put(srcs: &[(String, Option<String>)], dir: &str, mv: bool, progress: &dy
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// (0.9.1 review) A folder downloaded from the other machine trusted the paths it sent: "/../../x" or a link in
+    /// the way wrote outside the folder chosen. Now only plain names under the folder, and no link leading out.
+    #[test]
+    fn a_downloaded_folder_never_writes_outside_itself() {
+        assert_eq!(safe_rel(""), Some(""));
+        assert_eq!(safe_rel("/a/b.txt"), Some("/a/b.txt"));
+        for bad in ["/../x", "/a/../../x", "/a//b", "/./a", "a/b", "../x", "/a/..", "/a\0b"] { assert_eq!(safe_rel(bad), None, "{bad}"); }
+        let d = std::env::temp_dir().join(format!("tern-xfer-inside-{}", std::process::id())); let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("top/sub")).unwrap(); std::fs::create_dir_all(d.join("outside")).unwrap();
+        std::os::unix::fs::symlink(d.join("outside"), d.join("top/link")).unwrap();
+        std::os::unix::fs::symlink(d.join("outside/f"), d.join("top/sub/file-link")).unwrap();
+        assert!(stays_inside(&d.join("top"), &d.join("top/sub/a.txt")));
+        assert!(!stays_inside(&d.join("top"), &d.join("top/link/a.txt")), "a folder link leading out");
+        assert!(!stays_inside(&d.join("top"), &d.join("top/sub/file-link")), "a link at the name itself");
+        assert!(create_nofollow(&d.join("top/sub/file-link")).is_err(), "never written through");
+        assert!(!d.join("outside/f").exists());
+        let _ = std::fs::remove_dir_all(&d);
+    }
     #[test]
     fn names_are_kept_like_finder_and_folders_copy_whole() {
         let taken = ["a.txt", "a copy.txt", "notes"];

@@ -91,6 +91,17 @@ impl Workspace {
         let weak = cx.weak_entity();
         cx.intercept_keystrokes(move |ev, window, cx| {
             let k = &ev.keystroke; let m = &k.modifiers;
+            // (0.9.1 review) Enter in the editor's quick-fix or completion list: gpui-component's lists let the key go
+            // on after choosing, so it was also typed as a new line (a quick fix then applied to the wrong text, or,
+            // now, was refused as made for an older text; a completion got a new line after it). The key is taken
+            // here and only the list's Enter action is sent.
+            if k.key == "enter" && !(m.platform || m.control || m.alt || m.shift) {
+                let Some(ws) = weak.upgrade() else { return };
+                let open = { let w = ws.read(cx); w.project().and_then(|p| p.active.clone()).and_then(|p| w.editors.docs.get(&p).map(|d| d.state.clone())) }
+                    .is_some_and(|st| { let s = st.read(cx); s.code_action_menu_state().open || s.completion_menu_state().open });
+                if open { cx.stop_propagation(); window.dispatch_action(Box::new(gpui_component::input::Enter { secondary: false, shift: false }), cx); }
+                return
+            }
             if !(k.key == "tab" || k.key == "escape") || m.platform || m.control || m.alt { return }
             let Some(ws) = weak.upgrade() else { return };
             if ws.read(cx).key_rec.is_some() { return }
@@ -185,8 +196,18 @@ impl Workspace {
     pub fn gx_hunks(&self, path: &str) -> Vec<Hunk> { self.gx.docs.get(path).map(|d| d.hunks.clone()).unwrap_or_default() }
 
     /// Revert one change in the editor (an edit like typing: ⌘Z puts it back).
+    /// (0.9.1 review) The change `idx` if the bars were made for the editor's text as it is now; else None, "Changes
+    /// moved, try again" and the bars are made again (an edit, or another machine's answer, may have moved the lines).
+    fn gx_current_hunk(&mut self, path: &str, idx: usize, cx: &mut Context<Self>) -> Option<Hunk> {
+        let d = self.gx.docs.get(path)?;
+        if d.gen_at == d.ver { if let Some(h) = d.hunks.get(idx).cloned() { return Some(h) } }
+        self.gx.pop = None;
+        self.flash("Changes moved, try again", cx);
+        self.gx_refresh(path, cx);
+        None
+    }
     pub fn gx_revert(&mut self, path: &str, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(h) = self.gx.docs.get(path).and_then(|d| d.hunks.get(idx).cloned()) else { return };
+        let Some(h) = self.gx_current_hunk(path, idx, cx) else { return };
         let Some(st) = self.editors.docs.get(path).map(|d| d.state.clone()) else { return };
         let text = st.read(cx).value().to_string();
         let (range, new) = gitlines::revert_edit(&text, &h);
@@ -195,9 +216,10 @@ impl Workspace {
         self.flash("Reverted this change", cx);
         self.gx_refresh(path, cx);
     }
-    /// Stage one change (`git apply --cached` of it, where the project is).
+    /// Stage one change (its text put in the index where the project is; the project's machine checks it is still a
+    /// change of this text).
     pub fn gx_stage(&mut self, path: &str, idx: usize, cx: &mut Context<Self>) {
-        let Some(h) = self.gx.docs.get(path).and_then(|d| d.hunks.get(idx).cloned()) else { return };
+        let Some(h) = self.gx_current_hunk(path, idx, cx) else { return };
         let Some(st) = self.editors.docs.get(path).map(|d| d.state.clone()) else { return };
         let text = st.read(cx).text().clone();
         self.gx.pop = None;

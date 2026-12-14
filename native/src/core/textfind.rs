@@ -28,6 +28,10 @@ pub const MATCH_MAX: usize = 4096;
 const NEW_MAX: usize = 64 << 10;
 /// One page of matches at most (bytes): far below what one message between machines may carry.
 const PAGE_BYTES: usize = 2 << 20;
+/// (0.9.1 review) The most files and bytes one search reads (gitignored files are searched by default: a folder of
+/// data or dumps must not keep the project's machine reading for minutes); then it stops and says so.
+const SEARCH_FILES_MAX: usize = if cfg!(test) { 2000 } else { 300_000 };
+const SEARCH_BYTES_MAX: u64 = if cfg!(test) { 64 << 20 } else { 4 << 30 };
 /// A search no window asked about for this long is stopped and forgotten.
 const UNREAD: Duration = Duration::from_secs(30);
 
@@ -283,6 +287,9 @@ struct Search {
     done: AtomicBool,
     cancel: AtomicBool,
     truncated: AtomicBool,
+    /// stopped at SEARCH_FILES_MAX / SEARCH_BYTES_MAX (bytes read so far)
+    capped: AtomicBool,
+    bytes: AtomicU64,
     error: Mutex<Option<String>>,
     note: Option<String>,
     read: Mutex<Instant>,
@@ -301,7 +308,7 @@ fn secret() -> u64 { loop { let n = rand::random::<u64>() & ((1 << 53) - 1); if 
 
 fn sweep_searches(m: &mut HashMap<u64, Arc<Search>>) { m.retain(|_, s| { let keep = s.read.lock().unwrap().elapsed() < UNREAD; if !keep { s.cancel.store(true, Release); } keep }); }
 fn new_search(guest: &str, owner: &str, seq: u64, note: Option<String>) -> Result<(u64, Arc<Search>), String> {
-    let s = Arc::new(Search { guest: guest.to_string(), owner: owner.to_string(), hits: Mutex::new(vec![]), searched: AtomicUsize::new(0), files: AtomicUsize::new(0), done: AtomicBool::new(false), cancel: AtomicBool::new(false), truncated: AtomicBool::new(false), error: Mutex::new(None), note, read: Mutex::new(Instant::now()), started: Instant::now(), ms: AtomicU64::new(0), first_ms: AtomicU64::new(0) });
+    let s = Arc::new(Search { guest: guest.to_string(), owner: owner.to_string(), hits: Mutex::new(vec![]), searched: AtomicUsize::new(0), files: AtomicUsize::new(0), done: AtomicBool::new(false), cancel: AtomicBool::new(false), truncated: AtomicBool::new(false), capped: AtomicBool::new(false), bytes: AtomicU64::new(0), error: Mutex::new(None), note, read: Mutex::new(Instant::now()), started: Instant::now(), ms: AtomicU64::new(0), first_ms: AtomicU64::new(0) });
     let mut g = SEARCHES.lock().unwrap(); let m = g.get_or_insert_with(HashMap::new);
     sweep_searches(m);
     if !owner.is_empty() {
@@ -342,7 +349,9 @@ pub fn start(dir: &str, guest: &str, owner: &str, seq: u64, o: &Opts) -> Result<
                 use ignore::WalkState;
                 if s.cancel.load(Acquire) { return WalkState::Quit }
                 let Ok(e) = e else { return WalkState::Continue };
-                if !e.file_type().is_some_and(|t| t.is_file()) || e.metadata().map(|m| m.len() > FILE_MAX).unwrap_or(true) { return WalkState::Continue }
+                let Some(len) = e.file_type().filter(|t| t.is_file()).and_then(|_| e.metadata().ok()).map(|m| m.len()) else { return WalkState::Continue };
+                if len > FILE_MAX { return WalkState::Continue }
+                if s.searched.load(Relaxed) >= SEARCH_FILES_MAX || s.bytes.fetch_add(len, Relaxed) + len > SEARCH_BYTES_MAX { s.capped.store(true, Release); s.cancel.store(true, Release); return WalkState::Quit }
                 let path = e.path().to_string_lossy().to_string();
                 let mut hits = vec![];
                 let mut l1_bom = false;
@@ -386,7 +395,24 @@ pub fn poll(id: u64, guest: &str, from: usize, max: usize) -> Result<Value, Stri
     if let Some(list) = h.get(from..to) { for (k, x) in list.iter().enumerate() { bytes += x.size(); if bytes > PAGE_BYTES && k > 0 { to = from + k; break } } }
     let page: Vec<&Hit> = h.get(from..to).map(|x| x.iter().collect()).unwrap_or_default();
     Ok(json!({"hits": page, "next": to, "total": h.len(), "searched": s.searched.load(Relaxed), "files": s.files.load(Relaxed), "done": done && to >= h.len(),
-        "truncated": s.truncated.load(Acquire), "error": *s.error.lock().unwrap(), "note": s.note, "ms": s.ms.load(Relaxed), "first_ms": s.first_ms.load(Relaxed)}))
+        "truncated": s.truncated.load(Acquire), "capped": s.capped.load(Acquire), "error": *s.error.lock().unwrap(), "note": s.note.clone().or_else(|| s.capped.load(Acquire).then(|| capped_note(s.searched.load(Relaxed), s.bytes.load(Relaxed)))), "ms": s.ms.load(Relaxed), "first_ms": s.first_ms.load(Relaxed)}))
+}
+/// (0.9.1 review) Files that may hold secrets: `.env` and every `.env.*`, private keys and certificates (`*.key`,
+/// `*.pem`, `*.p12`, `*.pfx`, `*.jks`, `*.keystore`, `*.ppk`, `id_rsa`-like SSH keys), credentials files (`.npmrc`,
+/// `.pypirc`, `.netrc`, Composer's `auth.json`, `credentials*`, `*secret*`, `*.tfvars`). Find in Files searches them
+/// (finding a setting in `.env` is common); Replace in Files leaves them unticked until the user ticks them.
+pub fn secret_looking(path: &str) -> bool {
+    let n = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
+    let ext = n.rsplit_once('.').map(|x| x.1).unwrap_or("");
+    n == ".env" || n.starts_with(".env.") || n.ends_with(".env")
+        || matches!(ext, "key" | "pem" | "p12" | "pfx" | "jks" | "keystore" | "ppk" | "tfvars" | "gpg" | "asc")
+        || ["id_rsa", "id_dsa", "id_ecdsa", "id_ed25519"].iter().any(|k| n.starts_with(k))
+        || matches!(n.as_str(), ".npmrc" | ".pypirc" | ".netrc" | "auth.json" | ".htpasswd" | "service-account.json")
+        || n.starts_with("credentials") || n.contains("secret")
+}
+/// What the footer says when a search stopped at its limit.
+pub fn capped_note(files: usize, bytes: u64) -> String {
+    format!("Searched the first {files} files ({:.1} GB, the limit): narrow it with a file mask or search a folder", bytes as f64 / (1u64 << 30) as f64)
 }
 pub fn cancel(id: u64, guest: &str) {
     let gone = { let mut g = SEARCHES.lock().unwrap(); match g.as_mut() { Some(m) if m.get(&id).is_some_and(|s| s.guest == guest) => m.remove(&id), _ => None } };
@@ -614,6 +640,27 @@ mod tests {
     }
     fn o(q: &str) -> Opts { Opts { q: q.into(), ..Default::default() } }
 
+    /// (0.9.1 review) A search stops at its limit of files (and of bytes read) and says so in its note.
+    #[test]
+    fn a_search_stops_at_its_limit_and_says_so() {
+        let files: Vec<(String, String)> = (0..SEARCH_FILES_MAX + 50).map(|i| (format!("d{}/f{i}.txt", i % 20), "needle\n".to_string())).collect();
+        let refs: Vec<(&str, &str)> = files.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
+        let root = tree("cap", &refs);
+        let id = start(&root, "", "", 0, &Opts { q: "needle".into(), scope: Some(super::super::findex::Scope::default()), ..Default::default() }).unwrap();
+        let mut v = json!({});
+        for _ in 0..2000 { v = poll(id, "", 0, 100_000).unwrap(); if v["done"] == true { break } std::thread::sleep(Duration::from_millis(5)); }
+        assert_eq!(v["capped"], true, "{v}");
+        assert!(v["searched"].as_u64().unwrap() as usize <= SEARCH_FILES_MAX + 16, "{v}");
+        assert!(v["note"].as_str().unwrap().starts_with(&format!("Searched the first {} files", v["searched"])), "{v}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+    /// (0.9.1 review) Replace in Files leaves secret-looking files unticked: which ones.
+    #[test]
+    fn secret_looking_files() {
+        for p in ["/p/.env", "/p/.env.production", "/p/.env.example", "/p/config/prod.env", "/p/storage/oauth-private.key", "/p/certs/server.pem", "/home/u/.ssh/id_rsa", "/p/id_ed25519.pub", "/p/.npmrc", "/p/auth.json", "/p/credentials.json", "/p/config/secrets.yml", "/p/prod.tfvars"] { assert!(secret_looking(p), "{p}"); }
+        for p in ["/p/app/User.php", "/p/environment.ts", "/p/keyboard.rs", "/p/src/keys.rs", "/p/composer.json", "/p/README.md", "/p/.envrc.md"] { assert!(!secret_looking(p), "{p}"); }
+    }
+
     /// Audit 2026-12 bug 10: the column was a byte offset in the lowercased line (`İİİ needle` said 11, not 5).
     #[test]
     fn columns_are_characters_and_options_work() {
@@ -758,7 +805,8 @@ mod tests {
         use super::super::findex::Scope;
         // (0.9.1) by default what .gitignore lists is searched too; the libraries only with Include libraries
         let def = Opts { q: "x".into(), scope: Some(Scope::default()), ..Default::default() };
-        assert!(in_scope(&root, &def, &p("ignored/c.php")) && in_scope(&root, &def, &p("x.log")) && !in_scope(&root, &def, &p("vendor/v.php")) && !in_scope(&root, &def, &p("node_modules/m/d.php")));
+        assert!(in_scope(&root, &def, &p("ignored/c.php")) && !in_scope(&root, &def, &p("vendor/v.php")) && !in_scope(&root, &def, &p("node_modules/m/d.php")));
+        assert!(!in_scope(&root, &def, &p("x.log")), "(0.9.1 review) logs: never");
         let libs = Opts { scope: Some(Scope { libs: true, gitignore: false }), ..def.clone() };
         assert!(in_scope(&root, &libs, &p("vendor/v.php")) && in_scope(&root, &libs, &p("node_modules/m/d.php")));
         // Settings' "Skip files listed in .gitignore"

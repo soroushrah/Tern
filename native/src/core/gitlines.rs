@@ -126,20 +126,33 @@ pub fn minimal_edit(a: &str, b: &str) -> (std::ops::Range<usize>, String) {
     (p..a.len() - s, b[p..b.len() - s].to_string())
 }
 
-/// A patch of one change (no context lines, for `git apply --unidiff-zero`): HEAD's lines to the editor's.
-pub fn hunk_patch(rel: &str, head: &str, text: &str, h: &Hunk) -> String {
-    let new_lines = lines(text);
-    let (ol, nl) = (h.old.len(), h.len);
-    let o = if ol == 0 { format!("{},0", h.old_start) } else { format!("{},{ol}", h.old_start + 1) };
-    let n = if nl == 0 { format!("{},0", h.start) } else { format!("{},{nl}", h.start + 1) };
-    let mut p = format!("diff --git a/{rel} b/{rel}\n--- a/{rel}\n+++ b/{rel}\n@@ -{o} +{n} @@\n");
-    let old_last = h.old_start + ol == lines(head).len() && !head.is_empty() && !head.ends_with('\n');
-    let new_last = h.start + nl == new_lines.len() && !text.is_empty() && !text.ends_with('\n');
-    for l in &h.old { p.push('-'); p.push_str(l); p.push('\n'); }
-    if ol > 0 && old_last { p.push_str("\\ No newline at end of file\n"); }
-    for l in &new_lines[h.start..h.start + nl] { p.push('+'); p.push_str(l); p.push('\n'); }
-    if nl > 0 && new_last { p.push_str("\\ No newline at end of file\n"); }
-    p
+/// (0.9.1 review) The index's text with one change of the editor's text staged: the hunk's lines (HEAD's, found in
+/// the index where they are now: other changes may be staged already) replaced by the editor's. Computed as text, not
+/// as a patch: a patch without context loses the "no newline at end of file" cases (HEAD's `a\nb` and the editor's
+/// `a\nb\nc\n` staged as `a\nbc\n`). The final newline follows the editor's when the change reaches the end of the file.
+/// Err when the change no longer matches the texts (they moved meanwhile) or the staged lines differ from HEAD's there.
+pub fn staged_text(head: &str, index: &str, text: &str, h: &Hunk) -> Result<String, String> {
+    const MOVED: &str = "Changes moved, try again";
+    let (hl, il, tl) = (lines(head), lines(index), lines(text));
+    let (os, ol, ns, nl) = (h.old_start, h.old.len(), h.start, h.len);
+    if os + ol > hl.len() || ns + nl > tl.len() || hl[os..os + ol].iter().zip(&h.old).any(|(a, b)| a != b) { return Err(MOVED.into()) }
+    // where HEAD's lines os..os+ol are in the index: shifted by the staged changes before them
+    let mut shift: isize = 0;
+    for (ra, ral, _rb, rbl) in diff_regions(&hl, &il) {
+        // (two additions at the same place: which goes first is unknown, refused)
+        let same_spot = ral == 0 && ol == 0 && ra == os;
+        let (before, after) = (!same_spot && ra + ral <= os, !same_spot && ra >= os + ol);
+        if before { shift += rbl as isize - ral as isize } else if !after { return Err("Could not stage this change: the staged version of these lines differs from HEAD".into()) }
+    }
+    let at = (os as isize + shift).max(0) as usize;
+    if at + ol > il.len() || il[at..at + ol].iter().zip(&h.old).any(|(a, b)| a != b) { return Err("Could not stage this change: the staged version of these lines differs from HEAD".into()) }
+    let mut out: Vec<&str> = Vec::with_capacity(il.len() + nl);
+    out.extend_from_slice(&il[..at]); out.extend_from_slice(&tl[ns..ns + nl]); out.extend_from_slice(&il[at + ol..]);
+    // the last line's newline: the editor's when the change reaches the end (of HEAD and of the text), else the index's
+    let ends = if at + ol == il.len() && ns + nl == tl.len() { text.is_empty() || text.ends_with('\n') } else { index.is_empty() || index.ends_with('\n') };
+    let mut s = out.join("\n");
+    if !s.is_empty() && ends { s.push('\n'); }
+    Ok(s)
 }
 
 /// A unified diff of two texts (`ctx` lines of context), for a diff view: Local History's version against the editor.
@@ -180,6 +193,12 @@ fn git_in(dir: &str, args: &[&str], stdin: Option<&str>) -> Result<String, Strin
     if let Some(s) = stdin { let mut i = ch.stdin.take().ok_or("no stdin")?; let s = s.to_string(); std::thread::spawn(move || { let _ = i.write_all(s.as_bytes()); }); }
     let o = ch.wait_with_output().map_err(|e| e.to_string())?;
     if o.status.success() { Ok(String::from_utf8_lossy(&o.stdout).to_string()) } else { Err(String::from_utf8_lossy(&o.stderr).trim().to_string()) }
+}
+
+/// `git_in` with the output as bytes (a blob as it is).
+fn git_bytes(dir: &str, args: &[&str]) -> Result<Vec<u8>, String> {
+    let o = std::process::Command::new("git").arg("-C").arg(dir).args(args).stdin(std::process::Stdio::null()).output().map_err(|e| e.to_string())?;
+    if o.status.success() { Ok(o.stdout) } else { Err(String::from_utf8_lossy(&o.stderr).trim().to_string()) }
 }
 
 /// The repository a file is in (its top folder) and the file's path in it; None outside git. The top folder of each
@@ -226,15 +245,30 @@ pub fn hunks_here(path: &str, text: &str) -> Vec<Hunk> {
     match head_text(path) { Some(h) => hunks_between(&h, text), None => vec![] }
 }
 
-/// Stage one change (`git apply --cached` of it), here. The change is the editor's text against HEAD; it applies when
-/// the staged version of those lines is still HEAD's.
+/// Stage one change, here: the index's text with this change (`staged_text`) written as a blob and put in the index
+/// (`git hash-object -w` + `git update-index --cacheinfo`, keeping the file's mode). The change must be one of the
+/// editor's text against HEAD now (bars made for an older text are refused: "Changes moved, try again").
 pub fn stage_here(path: &str, text: &str, h: &Hunk) -> Result<(), String> {
     let (top, rel) = repo_of(path).ok_or("This file is not in a git repository")?;
     let head = head_text(path).ok_or("This file is not tracked by git yet: stage the whole file (Review → Stage file)")?;
-    let p = hunk_patch(&rel, &head, text, h);
-    git_in(&top, &["apply", "--cached", "--unidiff-zero", "--whitespace=nowarn", "-"], Some(&p)).map(|_| ()).map_err(|e| {
-        if e.contains("does not apply") || e.contains("patch failed") { "Could not stage this change: the staged version of these lines differs from HEAD".to_string() } else { e.chars().take(200).collect() }
-    })
+    if text.len() > MAX_TEXT { return Err("This file is too large to stage a change of".into()) }
+    if !hunks_between(&head, text).contains(h) { return Err("Changes moved, try again".into()) }
+    // the index entry: its mode (a new file only staged: none yet in HEAD) and its text
+    let entry = git_in(&top, &["ls-files", "-s", "--", &rel], None)?;
+    let mut ents = entry.lines().filter(|l| !l.is_empty());
+    let first = ents.next();
+    if ents.next().is_some() { return Err("This file has a merge conflict: resolve it first".into()) }
+    let (mode, index) = match first {
+        Some(l) => { let mode = l.split_whitespace().next().unwrap_or("100644").to_string(); (mode, git_bytes(&top, &["cat-file", "blob", &format!(":{rel}")])?) }
+        // removed from the index (git rm --cached): staged from HEAD's text
+        None => { let m = git_in(&top, &["ls-tree", "HEAD", "--", &rel], None).ok().and_then(|l| l.split_whitespace().next().map(str::to_string)).unwrap_or_else(|| "100644".into()); (m, head.clone().into_bytes()) }
+    };
+    if mode == "120000" || mode == "160000" { return Err("This is a link or a submodule: stage it in Review".into()) }
+    let index = String::from_utf8(index).map_err(|_| "The staged version of this file is not text: stage it in Review".to_string())?;
+    let new = staged_text(&head, &index, text, h)?;
+    let sha = git_in(&top, &["hash-object", "-w", "--no-filters", "--stdin"], Some(&new))?.trim().to_string();
+    if sha.len() < 40 || !sha.bytes().all(|c| c.is_ascii_hexdigit()) { return Err("Could not stage this change".into()) }
+    git_in(&top, &["update-index", "--cacheinfo", &format!("{mode},{sha},{rel}")], None).map(|_| ()).map_err(|e| e.chars().take(200).collect())
 }
 
 // -------------------------------------------------------------------------------------------------------- blame
@@ -318,13 +352,43 @@ pub fn commit_here(path: &str, sha: &str) -> Result<CommitInfo, String> {
 
 /// The helpers a device may run on the machine of its project (`remote::host::call`).
 pub const HOST_CALLS: &[&str] = &["git_lines"];
+/// What a device asks for when its text is not known here (it sends the whole text then).
+const SEND_TEXT: &str = "git_lines: send the whole text";
+/// (0.9.1 review) The last text each device sent per file, here (the next call sends only what changed): a few
+/// files, the most recently used kept.
+static TEXTS: Mutex<Vec<(String, String, String)>> = Mutex::new(Vec::new());
+fn remember_text(path: &str, hash: String, text: String) {
+    let mut g = TEXTS.lock().unwrap();
+    g.retain(|x| x.0 != path);
+    g.push((path.to_string(), hash, text));
+    if g.len() > 8 { g.remove(0); }
+}
+/// The editor's text a call is about: sent whole (`text`), or as the edit (`edit`: [start, end, new]) of the text
+/// sent before (`base`: its hash). Err(SEND_TEXT) when that text is not known here (any more).
+fn text_of(a: &serde_json::Value) -> Result<String, String> {
+    let path = a["path"].as_str().unwrap_or_default();
+    if let Some(t) = a["text"].as_str() { remember_text(path, crate::core::remote::proto::text_hash(t), t.to_string()); return Ok(t.to_string()) }
+    let base = a["base"].as_str().unwrap_or_default();
+    let old = TEXTS.lock().unwrap().iter().find(|x| x.0 == path && x.1 == base).map(|x| x.2.clone()).ok_or(SEND_TEXT)?;
+    let e = &a["edit"];
+    let t = match (e[0].as_u64(), e[1].as_u64(), e[2].as_str()) {
+        (Some(p), Some(q), Some(n)) => { let (p, q) = (p as usize, q as usize);
+            if p > q || q > old.len() || !old.is_char_boundary(p) || !old.is_char_boundary(q) { return Err(SEND_TEXT.into()) }
+            format!("{}{n}{}", &old[..p], &old[q..]) }
+        _ if e.is_null() => old,
+        _ => return Err(SEND_TEXT.into()),
+    };
+    if t.len() > MAX_TEXT { return Err("This file is too large".into()) }
+    remember_text(path, crate::core::remote::proto::text_hash(&t), t.clone());
+    Ok(t)
+}
 pub fn host_call(a: &serde_json::Value) -> Result<serde_json::Value, String> {
     let s = |k: &str| a[k].as_str().unwrap_or_default().to_string();
-    let (path, text) = (s("path"), s("text"));
+    let path = s("path");
     Ok(match a["op"].as_str().unwrap_or("") {
-        "hunks" => serde_json::to_value(hunks_here(&path, &text)).unwrap_or_default(),
-        "stage" => { let h: Hunk = serde_json::from_value(a["hunk"].clone()).map_err(|e| e.to_string())?; stage_here(&path, &text, &h)?; serde_json::Value::Bool(true) }
-        "blame" => serde_json::to_value(blame_here(&path, &text)?).unwrap_or_default(),
+        "hunks" => serde_json::to_value(hunks_here(&path, &text_of(a)?)).unwrap_or_default(),
+        "stage" => { let h: Hunk = serde_json::from_value(a["hunk"].clone()).map_err(|e| e.to_string())?; stage_here(&path, &text_of(a)?, &h)?; serde_json::Value::Bool(true) }
+        "blame" => serde_json::to_value(blame_here(&path, &text_of(a)?)?).unwrap_or_default(),
         "commit" => serde_json::to_value(commit_here(&path, &s("sha"))?).unwrap_or_default(),
         o => return Err(format!("Tern on the other machine does not know \"git_lines {o}\" (update both to the same version)")),
     })
@@ -334,17 +398,39 @@ fn ask<T: serde::de::DeserializeOwned>(path: &str, args: serde_json::Value) -> R
     let v = crate::core::remote::call(path, "git_lines", args)?;
     serde_json::from_value(v).map_err(|e| e.to_string())
 }
+/// (0.9.1 review) The last text sent to the project's machine per file, on the device: (hash, text).
+static SENT: Mutex<Vec<(String, String, String)>> = Mutex::new(Vec::new());
+/// Ask the project's machine about the editor's text: only the edit since the text sent last (typing a letter in a big
+/// file sends the letter, not the file), the whole text when that machine does not know the last one.
+fn ask_text<T: serde::de::DeserializeOwned>(path: &str, mut args: serde_json::Value, text: &str) -> Result<T, String> {
+    let last = SENT.lock().unwrap().iter().find(|x| x.0 == path).map(|x| (x.1.clone(), x.2.clone()));
+    let hash = crate::core::remote::proto::text_hash(text);
+    let r = match last {
+        Some((h, old)) => {
+            args["base"] = h.into();
+            args["edit"] = match crate::core::lsp::byte_change(&old, text) { Some((p, q, n)) => serde_json::json!([p, q, n]), None => serde_json::Value::Null };
+            match ask::<T>(path, args.clone()) { Err(e) if e.contains(SEND_TEXT) => { args["text"] = text.into(); ask(path, args) } r => r }
+        }
+        None => { args["text"] = text.into(); ask(path, args) }
+    };
+    if r.is_ok() {
+        let mut g = SENT.lock().unwrap(); g.retain(|x| x.0 != path); g.push((path.to_string(), hash, text.to_string())); if g.len() > 8 { g.remove(0); }
+    }
+    r
+}
 /// The changes of an open file's text against HEAD, where the file is (waits: never on the window's thread).
 pub fn hunks(path: &str, text: &str) -> Result<Vec<Hunk>, String> {
-    if crate::core::remote::is_remote(path) { return ask(path, serde_json::json!({"op": "hunks", "path": path, "text": text})) }
+    if text.len() > MAX_TEXT { return Ok(vec![]) }
+    if crate::core::remote::is_remote(path) { return ask_text(path, serde_json::json!({"op": "hunks", "path": path}), text) }
     Ok(hunks_here(path, text))
 }
 pub fn stage(path: &str, text: &str, h: &Hunk) -> Result<(), String> {
-    if crate::core::remote::is_remote(path) { return ask::<bool>(path, serde_json::json!({"op": "stage", "path": path, "text": text, "hunk": h})).map(|_| ()) }
+    if crate::core::remote::is_remote(path) { return ask_text::<bool>(path, serde_json::json!({"op": "stage", "path": path, "hunk": h}), text).map(|_| ()) }
     stage_here(path, text, h)
 }
 pub fn blame(path: &str, text: &str) -> Result<Blame, String> {
-    if crate::core::remote::is_remote(path) { return ask(path, serde_json::json!({"op": "blame", "path": path, "text": text})) }
+    if text.len() > MAX_TEXT { return Err("This file is too large to annotate".into()) }
+    if crate::core::remote::is_remote(path) { return ask_text(path, serde_json::json!({"op": "blame", "path": path}), text) }
     blame_here(path, text)
 }
 pub fn commit(path: &str, sha: &str) -> Result<CommitInfo, String> {
@@ -366,9 +452,14 @@ pub fn date(t: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// The author and committer of a test's commits, whatever the process's environment (another test sets
+    /// GIT_AUTHOR_NAME for the whole process) or the global git config says.
+    fn ident<'a>(c: &'a mut std::process::Command, name: &str) -> &'a mut std::process::Command {
+        c.env("GIT_AUTHOR_NAME", name).env("GIT_AUTHOR_EMAIL", "t@t").env("GIT_COMMITTER_NAME", name).env("GIT_COMMITTER_EMAIL", "t@t").env("GIT_CONFIG_GLOBAL", "/dev/null")
+    }
     fn repo(name: &str) -> std::path::PathBuf {
         let d = std::env::temp_dir().join(format!("tern-gitlines-{name}-{}", std::process::id())); let _ = std::fs::remove_dir_all(&d); std::fs::create_dir_all(&d).unwrap();
-        let g = |a: &[&str]| { let o = std::process::Command::new("git").arg("-C").arg(&d).args(["-c", "user.email=t@t", "-c", "user.name=Tess"]).args(a).output().unwrap(); assert!(o.status.success(), "{a:?}: {}", String::from_utf8_lossy(&o.stderr)); };
+        let g = |a: &[&str]| { let o = ident(std::process::Command::new("git").arg("-C").arg(&d), "Tess").args(a).output().unwrap(); assert!(o.status.success(), "{a:?}: {}", String::from_utf8_lossy(&o.stderr)); };
         g(&["init", "-q"]);
         std::fs::write(d.join("f.txt"), "one\ntwo\nthree\nfour\nfive\n").unwrap();
         g(&["add", "."]); g(&["commit", "-qm", "first lines"]);
@@ -441,6 +532,92 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    /// (0.9.1 review) Staging computes the index's new text (no patch): HEAD or the editor without a final newline,
+    /// both, changes at the start and the end, deletions only, CRLF files; real git, each change alone and all of them
+    /// (in both orders) give exactly the editor's text in the index.
+    #[test]
+    fn staging_keeps_final_newlines_crlf_and_every_edge() {
+        let d = repo("stage-edges"); let p = d.join("f.txt").to_string_lossy().to_string();
+        let git = |a: &[&str]| { let o = ident(std::process::Command::new("git").arg("-C").arg(&d), "Tess").args(a).output().unwrap(); assert!(o.status.success(), "{a:?}: {}", String::from_utf8_lossy(&o.stderr)); String::from_utf8_lossy(&o.stdout).to_string() };
+        let set_head = |t: &str| { std::fs::write(&p, t).unwrap(); git(&["add", "f.txt"]); git(&["-c", "user.email=t@t", "-c", "user.name=Tess", "commit", "-qm", "head", "--allow-empty"]); };
+        let cases: &[(&str, &str)] = &[
+            ("a\nb", "a\nb\nc\n"),            // the review's case: was staged as "a\nbc\n"
+            ("a\nb", "a\nb\nc"),               // neither has one
+            ("a\nb\n", "a\nb\nc"),            // only HEAD has one
+            ("a\nb", "a\nB\n"),                // the last line changed, a newline added
+            ("a\nb\nc", "a\n"),                // the end deleted
+            ("a\nb\nc\n", "b\nc\n"),           // the start deleted
+            ("a\nb\nc\n", "x\na\nb\nc\nz"),    // added at the start and the end
+            ("one\ntwo\nthree\nfour\nfive\n", "one\nthree\nFOUR\nfive\nsix\n"), // deletion, change, addition
+            ("a\r\nb\r\nc\r\n", "a\r\nB\r\nc\r\nd\r\n"), // CRLF
+            ("a\r\nb", "a\r\nb\r\nc\r\n"),     // CRLF, HEAD without a final one
+            ("only\n", ""),                    // emptied
+        ];
+        for (head, text) in cases {
+            for order in [false, true] {
+                set_head(head);
+                std::fs::write(&p, text).unwrap();
+                let hs = hunks_here(&p, text);
+                assert!(!hs.is_empty(), "{head:?} → {text:?}");
+                let list: Vec<&Hunk> = if order { hs.iter().rev().collect() } else { hs.iter().collect() };
+                for h in list { stage_here(&p, text, h).unwrap_or_else(|e| panic!("{head:?} → {text:?}: {e}")); }
+                assert_eq!(git(&["cat-file", "blob", ":f.txt"]), *text, "every change staged: the editor's text ({head:?}, reversed {order})");
+            }
+        }
+        // one change alone: only it (the other stays a change)
+        set_head("a\nb");
+        let text = "A\nb\nc\n"; std::fs::write(&p, text).unwrap();
+        let hs = hunks_here(&p, text); assert_eq!(hs.len(), 2, "{hs:?}");
+        stage_here(&p, text, &hs[1]).unwrap();
+        assert_eq!(git(&["cat-file", "blob", ":f.txt"]), "a\nb\nc\n", "only the end staged");
+        stage_here(&p, text, &hs[0]).unwrap();
+        assert_eq!(git(&["cat-file", "blob", ":f.txt"]), text);
+        // the file's mode is kept (an executable script stays executable)
+        set_head("#!/bin/sh\necho 1\n"); git(&["update-index", "--chmod=+x", "f.txt"]); git(&["-c", "user.email=t@t", "-c", "user.name=Tess", "commit", "-qm", "x"]);
+        let text = "#!/bin/sh\necho 2\n"; std::fs::write(&p, text).unwrap();
+        let hs = hunks_here(&p, text); stage_here(&p, text, &hs[0]).unwrap();
+        assert!(git(&["ls-files", "-s", "f.txt"]).starts_with("100755 "), "mode kept");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// (0.9.1 review) Revert and Stage act only on changes of the text as it is now: bars made for an older text
+    /// ("Changes moved, try again"), never a panic past the end (a deletion staged right after deleting more lines).
+    #[test]
+    fn outdated_changes_are_refused_never_past_the_end() {
+        let d = repo("stale"); let p = d.join("f.txt").to_string_lossy().to_string();
+        let text = "one\ntwo\nthree\nfour\nfive\nsix\nseven\n";
+        let hs = hunks_here(&p, text);
+        assert_eq!(hs.len(), 1);
+        // the lines were deleted again before the tap
+        let now = "one\ntwo\n";
+        assert_eq!(stage_here(&p, now, &hs[0]).unwrap_err(), "Changes moved, try again");
+        // a hunk that names lines past the end of both texts: an error, no panic
+        let far = Hunk { kind: Kind::Modified, start: 40, len: 3, old_start: 50, old: vec!["x".into()] };
+        assert!(staged_text("a\n", "a\n", "a\n", &far).is_err());
+        assert!(stage_here(&p, now, &far).is_err());
+        let (r, _) = revert_edit(now, &far); assert!(r.end <= now.len());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// (0.9.1 review) A device sends the project's machine only the edit since the text it sent last; a machine that
+    /// does not know that text (restarted, another device) asks for the whole text, which is then sent.
+    #[test]
+    fn a_device_sends_only_the_edit_of_its_text() {
+        let path = "/tmp/tern-text-of-test.txt";
+        let t1 = "line one\nline two\n".repeat(100);
+        assert_eq!(text_of(&serde_json::json!({"path": path, "text": t1})).unwrap(), t1);
+        let t2 = t1.replacen("two", "2", 1);
+        let (p, q, n) = crate::core::lsp::byte_change(&t1, &t2).unwrap();
+        let args = serde_json::json!({"path": path, "base": crate::core::remote::proto::text_hash(&t1), "edit": [p, q, n]});
+        assert!(args.to_string().len() < 200, "only the edit goes");
+        assert_eq!(text_of(&args).unwrap(), t2);
+        // the same text again: no edit
+        assert_eq!(text_of(&serde_json::json!({"path": path, "base": crate::core::remote::proto::text_hash(&t2), "edit": null})).unwrap(), t2);
+        // an unknown base, or an edit outside the text: the whole text is asked for
+        assert_eq!(text_of(&serde_json::json!({"path": path, "base": "s1:nope", "edit": [0, 1, "x"]})).unwrap_err(), SEND_TEXT);
+        assert_eq!(text_of(&serde_json::json!({"path": path, "base": crate::core::remote::proto::text_hash(&t2), "edit": [5, 999999, "x"]})).unwrap_err(), SEND_TEXT);
+    }
+
     #[test]
     fn a_commit_or_checkout_is_seen_at_the_next_look() {
         let d = repo("head"); let p = d.join("f.txt").to_string_lossy().to_string();
@@ -505,7 +682,7 @@ filename f.txt
         let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let home = crate::core::remote::testkit::home("gitlines", "/usr/bin/false");
         let d = home.dir.join("proj"); std::fs::create_dir_all(&d).unwrap();
-        let g = |a: &[&str]| { std::process::Command::new("git").arg("-C").arg(&d).args(["-c", "user.email=t@t", "-c", "user.name=Remy"]).args(a).output().unwrap(); };
+        let g = |a: &[&str]| { ident(std::process::Command::new("git").arg("-C").arg(&d), "Remy").args(a).output().unwrap(); };
         let body: String = (1..=300).map(|i| format!("line {i} of a long file\n")).collect();
         std::fs::write(d.join("big.txt"), &body).unwrap(); g(&["init", "-q"]); g(&["add", "."]); g(&["commit", "-qm", "the long file"]);
         let rp = crate::core::remote::join(&home.id, &d.join("big.txt").to_string_lossy());

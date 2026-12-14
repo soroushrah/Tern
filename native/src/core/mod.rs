@@ -42,6 +42,7 @@ pub mod outline;
 pub mod resolve;
 pub mod lsp_recipes;
 pub mod textfind;
+pub mod indent;
 pub mod editx;
 pub mod filetypes;
 pub mod review;

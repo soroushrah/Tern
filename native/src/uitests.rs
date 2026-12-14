@@ -9085,7 +9085,10 @@ fn gx_open(cx: &mut TestAppContext, name: &str, file: &str, body: &str, git: boo
     let root = std::env::temp_dir().join(format!("tern-uitest-gx-{name}-{}", std::process::id())); let _ = std::fs::remove_dir_all(&root); std::fs::create_dir_all(&root).unwrap();
     std::fs::write(root.join(file), body).unwrap();
     if git {
-        let g = |a: &[&str]| { std::process::Command::new("git").arg("-C").arg(&root).args(["-c", "user.email=t@t", "-c", "user.name=Tess"]).args(a).output().unwrap(); };
+        // (the author set per command: another test may have set GIT_AUTHOR_NAME for the whole process, and the
+        // global git config must not count)
+        let g = |a: &[&str]| { std::process::Command::new("git").arg("-C").arg(&root).args(["-c", "user.email=t@t", "-c", "user.name=Tess"]).args(a)
+            .env("GIT_AUTHOR_NAME", "Tess").env("GIT_AUTHOR_EMAIL", "t@t").env("GIT_COMMITTER_NAME", "Tess").env("GIT_COMMITTER_EMAIL", "t@t").env("GIT_CONFIG_GLOBAL", "/dev/null").output().unwrap(); };
         g(&["init", "-q"]); g(&["add", "."]); g(&["commit", "-qm", "the first version"]);
     }
     let path = root.join(file).to_string_lossy().to_string();
@@ -9139,6 +9142,37 @@ fn change_bars_follow_typing_and_the_popup_reverts_or_stages(cx: &mut TestAppCon
     gx_settle(cx, h);
     let staged = std::process::Command::new("git").arg("-C").arg(&root).args(["diff", "--cached"]).output().unwrap();
     assert!(String::from_utf8_lossy(&staged.stdout).contains("+export const v6 = 6;"), "{}", String::from_utf8_lossy(&staged.stdout));
+    let _ = std::fs::remove_dir_all(&root);
+}
+/// (0.9.1 review) Revert and Stage on bars made for an older text (typed again within the 300 ms pause, a line
+/// deleted) do nothing but say "Changes moved, try again"; after the pause they act on the text as it is.
+#[gpui_kit::test]
+fn revert_and_stage_refuse_outdated_change_bars(cx: &mut TestAppContext) {
+    let body: String = (1..=8).map(|i| format!("const v{i} = {i};\n")).collect();
+    let (h, ws, path, root) = gx_open(cx, "stale", "f.ts", &body, true);
+    gx_settle(cx, h);
+    gx_cursor_to(cx, h, &ws, &path, 7, 0);
+    input(cx, h, "// a\n// b\n");
+    gx_settle(cx, h);
+    assert_eq!(cx.read(|cx| ws.read(cx).gx_hunks(&path)).len(), 1);
+    // the last lines deleted again, and Stage / Revert tapped before the bars caught up
+    let st = gx_state(cx, &ws, &path);
+    cx.update_window(h, |_, window, cx| st.update(cx, |s, cx| { let n = s.text().len(); s.set_selected_range(n - 10..n, cx); s.replace("", window, cx); })).unwrap();
+    let before = ed(cx, &ws, &path);
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.gx_revert(&path, 0, window, cx))).unwrap();
+    assert_eq!(ed(cx, &ws, &path), before, "nothing reverted");
+    assert_eq!(cx.read(|cx| ws.read(cx).toast.as_ref().map(|t| t.to_string())), Some("Changes moved, try again".into()));
+    cx.update(|cx| ws.update(cx, |w, cx| { w.toast = None; w.gx_stage(&path, 0, cx); }));
+    assert_eq!(cx.read(|cx| ws.read(cx).toast.as_ref().map(|t| t.to_string())), Some("Changes moved, try again".into()));
+    cx.run_until_parked();
+    let staged = std::process::Command::new("git").arg("-C").arg(&root).args(["diff", "--cached"]).output().unwrap();
+    assert!(staged.stdout.is_empty(), "nothing staged");
+    // after the pause: the bars are for this text, Stage acts
+    gx_settle(cx, h);
+    cx.update(|cx| ws.update(cx, |w, cx| w.gx_stage(&path, 0, cx)));
+    gx_settle(cx, h);
+    let staged = std::process::Command::new("git").arg("-C").arg(&root).args(["diff", "--cached"]).output().unwrap();
+    assert!(String::from_utf8_lossy(&staged.stdout).contains("+// a"), "{}", String::from_utf8_lossy(&staged.stdout));
     let _ = std::fs::remove_dir_all(&root);
 }
 fn gx_state_line(ws: &Entity<Workspace>, path: &str, cx: &gpui_kit::App) -> u32 { ws.read(cx).editors.docs[path].state.read(cx).cursor_position().line }
@@ -9226,6 +9260,21 @@ fn a_snippet_expands_with_tab_and_its_places_are_typed_over(cx: &mut TestAppCont
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// (0.9.1 review) Enter in the editor's completion list chooses the item and types nothing else (the list let the key
+/// go on, and a new line was typed as well).
+#[gpui_kit::test]
+fn enter_in_the_completion_list_only_chooses(cx: &mut TestAppContext) {
+    let (h, ws, path, root) = gx_open(cx, "complete-enter", "app.ts", "", false);
+    gx_settle(cx, h);
+    input(cx, h, "foro");
+    for _ in 0..10 { cx.executor().advance_clock(std::time::Duration::from_millis(100)); cx.run_until_parked(); frame(cx, h); }
+    assert!(cx.read(|cx| ws.read(cx).editors.docs[&path].state.read(cx).completion_menu_state().open), "the list is open");
+    press(cx, h, "enter");
+    gx_settle(cx, h);
+    assert_eq!(ed(cx, &ws, &path), "for (const item of items) {\n    \n}", "the snippet, no extra line");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// Surround With (JetBrains ⌘⌥T): the selected lines are wrapped in an if, their indentation kept.
 #[gpui_kit::test]
 fn surround_with_wraps_the_selected_lines(cx: &mut TestAppContext) {
@@ -9241,4 +9290,51 @@ fn surround_with_wraps_the_selected_lines(cx: &mut TestAppContext) {
     let sel = cx.read(|cx| ws.read(cx).editors.docs[&path].state.read(cx).selected_value().to_string());
     assert_eq!(sel, "condition", "the condition is ready to type");
     let _ = std::fs::remove_dir_all(&root);
+}
+
+/// (0.9.1 review) The ✕ of a tab in the other group of a split goes through the same guard as ⌘W: a file of another
+/// machine with an open question about its version stays open (closing it would lose the user's text).
+#[gpui_kit::test]
+fn closing_a_tab_in_the_other_group_keeps_the_same_guard(cx: &mut TestAppContext) {
+    let (h, ws, r) = ex_open(cx, "grpclose", &[("a.ts", "a\n"), ("b.ts", "b\n")], "vscode");
+    let b = format!("{r}/b.ts");
+    ex_goto(cx, h, &ws, &b, 0..0);
+    press(cx, h, "cmd-\\");
+    let far = "tern://grpclose-test/r/x.ts".to_string();
+    cx.update(|cx| ws.update(cx, |w, _| { w.editors.changed.insert(far.clone()); let sp = w.project_mut().unwrap().editor_split.as_mut().unwrap(); assert_eq!(sp.focus, 1); sp.groups[0].tabs.push(far.clone()); }));
+    let group0 = |cx: &mut TestAppContext| cx.read(|cx| ws.read(cx).project().unwrap().editor_split.as_ref().map(|s| s.groups[0].tabs.clone()).unwrap_or_default());
+    cx.update(|cx| ws.update(cx, |w, cx| w.group_close_tab(0, &far, cx)));
+    assert!(group0(cx).contains(&far), "the tab stays while the question is open");
+    assert_eq!(cx.read(|cx| ws.read(cx).toast.as_ref().map(|t| t.to_string())), Some("Choose which version to keep first: Load Their Version, Keep Mine or Discard Mine".into()));
+    // answered: it closes like any tab
+    cx.update(|cx| ws.update(cx, |w, cx| { w.editors.changed.remove(&far); w.group_close_tab(0, &far, cx); }));
+    assert!(!group0(cx).contains(&far));
+    let _ = std::fs::remove_dir_all(&r);
+}
+
+/// (0.9.1 review) Replace in Files leaves `.env` and other secret-looking files unticked (searched all the same, said on
+/// their row); a tick from the user is kept and replaces there too.
+#[gpui_kit::test]
+fn replace_in_files_leaves_secret_files_unticked(cx: &mut TestAppContext) {
+    let (root, st) = sx_project("secrets", &[("app.txt", "DB_HOST=old\n"), (".env", "DB_HOST=old\n"), ("certs/site.key", "DB_HOST=old\n")], &[]);
+    let (h, ws) = open(cx, st); frame(cx, h); frame(cx, h);
+    let (app, env, key) = (format!("{root}/app.txt"), format!("{root}/.env"), format!("{root}/certs/site.key"));
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.run_keymap_action("ReplaceInPath", window, cx))).unwrap();
+    frame(cx, h);
+    input(cx, h, "DB_HOST=old");
+    frame(cx, h);
+    cx.update_window(h, |_, window, cx| { let wi = ws.read(cx).overlay.as_ref().and_then(|o| o.sr.with.clone()).expect("the Replace with box"); wi.update(cx, |s, cx| s.focus(window, cx)); }).unwrap();
+    input(cx, h, "DB_HOST=new");
+    sx_wait(cx, h, &ws, "the preview", |w, _| w.overlay.as_ref().is_some_and(|o| o.sr.done && o.sr.hits.len() == 3 && o.sr.hits.iter().all(|h| h.new.is_some())));
+    let off = cx.read(|cx| { let mut v: Vec<String> = ws.read(cx).overlay.as_ref().unwrap().sr.off_files.iter().cloned().collect(); v.sort(); v });
+    assert_eq!(off, { let mut v = vec![env.clone(), key.clone()]; v.sort(); v }, "found, but unticked");
+    // the user ticks .env: it is replaced; the key file stays as it is
+    let i = cx.read(|cx| ws.read(cx).overlay.as_ref().unwrap().sr.rows.iter().position(|r| r.kind == "group" && r.path.as_deref() == Some(env.as_str()))).unwrap();
+    click(cx, h, &format!("sr-file-{i}"));
+    click(cx, h, "find-replace-all");
+    sx_wait(cx, h, &ws, "the replace", |_, _| std::fs::read_to_string(&app).is_ok_and(|t| t == "DB_HOST=new\n"));
+    let (e, k) = (std::fs::read_to_string(&env).unwrap(), std::fs::read_to_string(&key).unwrap());
+    let _ = std::fs::remove_dir_all(&root);
+    assert_eq!(e, "DB_HOST=new\n", "ticked by the user");
+    assert_eq!(k, "DB_HOST=old\n", "left unticked: never changed");
 }

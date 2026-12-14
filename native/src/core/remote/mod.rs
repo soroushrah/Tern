@@ -670,7 +670,12 @@ pub fn proc_open(tid: &str, cwd: &str, bin: &str, args: &[String]) -> Result<(Pr
                 // what was written while the last part was on its way goes in one message (as typing in a terminal)
                 Some(mut b) => {
                     while b.len() < 256 * 1024 { match crx.try_recv() { Ok(Some(more)) => b.extend(more), Ok(None) => { ended = true; break } Err(_) => break } }
-                    let _ = l.call(Op::PtyIn { tid: key.clone(), data: base64::engine::general_purpose::STANDARD.encode(b) }).await;
+                    #[cfg(test)] let dropped = TEST_DROP_PROC_IN.swap(false, std::sync::atomic::Ordering::SeqCst);
+                    #[cfg(not(test))] let dropped = false;
+                    let sent = if dropped { Err("dropped (test)".to_string()) } else { l.call(Op::PtyIn { tid: key.clone(), data: base64::engine::general_purpose::STANDARD.encode(b) }).await.map(|_| ()) };
+                    // (0.9.1 review) a lost send is counted: a language server's copy of a file may be wrong now, and
+                    // its next sync sends the whole texts again (lsp::Server::sync)
+                    if sent.is_err() { *PROC_LOST.lock().unwrap().get_or_insert_with(HashMap::new).entry(tid2.clone()).or_insert(0) += 1; }
                     if ended { l.stop(&key).await; return }
                 }
                 None => { l.stop(&key).await; return }
@@ -679,6 +684,11 @@ pub fn proc_open(tid: &str, cwd: &str, bin: &str, args: &[String]) -> Result<(Pr
     });
     Ok((ProcIn(tid.to_string()), r))
 }
+/// (0.9.1 review) How many sends to a program on another machine were lost (the connection dropped while they went).
+static PROC_LOST: Mutex<Option<HashMap<String, u64>>> = Mutex::new(None);
+pub fn proc_lost(tid: &str) -> u64 { PROC_LOST.lock().unwrap().as_ref().and_then(|m| m.get(tid).copied()).unwrap_or(0) }
+/// Tests: the next send to a program on another machine is lost (as when the connection drops).
+#[cfg(test)] pub static TEST_DROP_PROC_IN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 pub fn proc_kill(tid: &str) { if let Some((tx, _)) = PROCS.lock().unwrap().as_mut().and_then(|m| m.remove(tid)) { let _ = tx.send(None); } }
 pub fn pty_input(tid: &str, b: &[u8]) { if let Some(tx) = RPTY.lock().unwrap().as_ref().and_then(|m| m.get(tid)) { let _ = tx.send(PtyCmd::In(b.to_vec())); } }
 pub fn pty_resize(tid: &str, rows: u16, cols: u16) { if let Some(tx) = RPTY.lock().unwrap().as_ref().and_then(|m| m.get(tid)) { let _ = tx.send(PtyCmd::Resize(rows, cols)); } }
@@ -7153,6 +7163,29 @@ mod lsp_091_tests {
         let ap: Vec<&serde_json::Value> = l.iter().filter(|m| m["m"] == "applied").collect();
         assert!(ap.iter().all(|m| m["ranged"] == true && m["sent"].as_u64().unwrap() <= 1), "only the edit went to the other machine: {ap:?}");
         assert_eq!(ap[1]["doc"].as_str(), Some(text.as_str()), "the server there has the device's text");
+        // (0.9.1 review) an edit lost on the way (the connection dropped): the next sync sends the whole text again, so
+        // the server's copy is never left wrong (rename, quick fixes and formatting would corrupt the file)
+        let tid = srv.remote().unwrap().1.clone();
+        super::TEST_DROP_PROC_IN.store(true, std::sync::atomic::Ordering::SeqCst);
+        t.insert_str(t.find("leaf();").unwrap(), "/*lost*/ "); srv.sync(&file, "typescript", &t);
+        for _ in 0..500 { if super::proc_lost(&tid) > 0 { break } std::thread::sleep(std::time::Duration::from_millis(10)); }
+        assert_eq!(super::proc_lost(&tid), 1, "the lost send is counted");
+        t = t.replacen("leaf();", "leaf(); // after", 1); srv.sync(&file, "typescript", &t);
+        let l = lsp::fake::wait(&log, "the text again", |l| l.iter().any(|m| m["m"] == "applied" && m["doc"].as_str() == Some(t.as_str())));
+        let reopened = l.iter().rev().find(|m| m["m"] == "textDocument/didOpen").and_then(|m| m["text"].as_str()).unwrap_or_default().to_string();
+        assert!(reopened.contains("/*lost*/ leaf();"), "opened again with the whole text, the lost edit in it");
+        assert!(l.iter().rev().find(|m| m["m"] == "applied").is_some_and(|m| m["doc"].as_str() == Some(t.as_str())), "the server's copy is the device's text again");
+        // a rename asked for that text, answered after another edit: never applied (the version moved)
+        let mut edit = serde_json::json!({"changes": {(lsp::uri_of(&file)): [{"range": {"start": {"line": 0, "character": 9}, "end": {"line": 0, "character": 13}}, "newText": "start"}]}});
+        let v = srv.version_of(&file).unwrap();
+        assert!(lsp::answer_for_version("textDocument/rename", &mut edit.clone(), &lsp::uri_of(&file), v, Some(v + 1)).is_err(), "made for an older text: refused");
+        let pinned = lsp::answer_for_version("textDocument/rename", &mut edit, &lsp::uri_of(&file), v, Some(v)).unwrap();
+        assert_eq!(lsp::edit_versions(&pinned), vec![(file.clone(), Some(v as i64))], "pinned to the version it was made for");
+        assert!(hub.edit_fits(&file, &t, Some(v as i64)), "still that text: applied");
+        let typed = format!("{t}// typed meanwhile\n");
+        assert!(!hub.edit_fits(&file, &typed, Some(v as i64)), "typed meanwhile (not sent yet): refused");
+        srv.sync(&file, "typescript", &typed);
+        assert!(!hub.edit_fits(&file, &typed, Some(v as i64)), "typed meanwhile (sent): the version moved, refused");
         // Call Hierarchy: who calls helper, what helper calls
         let at = serde_json::json!({"textDocument": {"uri": lsp::uri_of(&file)}, "position": {"line": 3, "character": 11}});
         let items = futures::executor::block_on(srv.request("textDocument/prepareCallHierarchy", at)).unwrap().unwrap();

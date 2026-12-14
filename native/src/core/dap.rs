@@ -22,8 +22,13 @@ use std::time::{Duration, Instant};
 /// A session nobody looked at (no window, device or tool asked about it) for this long is stopped.
 pub const IDLE: Duration = Duration::from_secs(12 * 3600);
 fn idle_limit() -> Duration { std::env::var("TERN_DEBUG_IDLE_SECS").ok().and_then(|s| s.parse().ok()).map(Duration::from_secs).unwrap_or(IDLE) }
-/// Lines kept in the Debug Console (the oldest go first).
+/// Lines kept in the Debug Console (the oldest go first), and the longest a line gets (a program printing one huge
+/// line never fills the memory).
 const CONSOLE_MAX: usize = 5000;
+const LINE_MAX: usize = 20_000;
+/// A project's debugging with no session that nobody looked at (no window, device or tool) for this long is let go:
+/// its Debug Console's memory is freed (breakpoints and watches stay in the machine's file).
+const FREE_AFTER: Duration = Duration::from_secs(30 * 60);
 const REQ_WAIT: Duration = Duration::from_secs(15);
 
 // ---------------------------------------------------------------------------------------------------- what is shown
@@ -148,20 +153,45 @@ struct Live {
     stop: AtomicBool,
     /// the adapter's last lines on stderr (said when it fails)
     errs: Mutex<VecDeque<String>>,
+    /// the programs the debugger launched (its `process` events): ended with the session, never left running
+    pids: Mutex<Vec<u32>>,
 }
 struct St { rev: u64, bps: Vec<Bp>, watches: Vec<Watch>, sess: Option<Sess>, con: VecDeque<Line>, con_base: u64, ask: Option<Ask>, approved: Vec<String>, last: Option<String>, seen: u64 }
 /// A project's debugging here.
-pub struct Proj { pub root: String, st: Mutex<St>, cv: Condvar, live: Mutex<Option<Arc<Live>>>, start_lock: Mutex<()> }
+pub struct Proj { pub root: String, st: Mutex<St>, cv: Condvar, live: Mutex<Option<Arc<Live>>>, start_lock: Mutex<()>,
+    /// each file's last setBreakpoints sent (an older answer that comes after a newer request is not applied)
+    bp_gen: Mutex<HashMap<String, u64>> }
 static MGR: Mutex<Option<HashMap<String, Arc<Proj>>>> = Mutex::new(None);
 fn norm(root: &str) -> String { let r = root.trim_end_matches('/'); if r.is_empty() { "/".into() } else { r.to_string() } }
 /// The project's debugging (made, with its saved breakpoints and watches, the first time).
 pub fn proj(root: &str) -> Arc<Proj> {
     let root = norm(root);
     let mut g = MGR.lock().unwrap(); let m = g.get_or_insert_with(HashMap::new);
+    // (at most once a minute) projects left alone are let go: their consoles' memory freed
+    static SWEPT: Mutex<Option<Instant>> = Mutex::new(None);
+    { let mut l = SWEPT.lock().unwrap(); if l.is_none_or(|t| t.elapsed() > Duration::from_secs(60)) { *l = Some(Instant::now()); sweep_in(m, FREE_AFTER); } }
     m.entry(root.clone()).or_insert_with(|| {
         let saved = load_saved(&root);
-        Arc::new(Proj { root: root.clone(), st: Mutex::new(St { rev: 1, bps: saved.0, watches: saved.1, sess: None, con: VecDeque::new(), con_base: 0, ask: None, approved: vec![], last: saved.2, seen: now_ms() }), cv: Condvar::new(), live: Mutex::new(None), start_lock: Mutex::new(()) })
+        Arc::new(Proj { root: root.clone(), st: Mutex::new(St { rev: 1, bps: saved.0, watches: saved.1, sess: None, con: VecDeque::new(), con_base: 0, ask: None, approved: vec![], last: saved.2, seen: now_ms() }), cv: Condvar::new(), live: Mutex::new(None), start_lock: Mutex::new(()), bp_gen: Mutex::new(HashMap::new()) })
     }).clone()
+}
+/// Lets go of each project's debugging that has no session (none running or setting up), that nobody holds, and
+/// that nobody looked at for `idle`: its Debug Console's memory is freed. Its breakpoints, watches and last
+/// configuration are in the machine's file: the next look reads them again.
+fn sweep_in(m: &mut HashMap<String, Arc<Proj>>, idle: Duration) {
+    let now = now_ms();
+    m.retain(|_, p| {
+        if Arc::strong_count(p) > 1 { return true }
+        let (Ok(live), Ok(st)) = (p.live.try_lock(), p.st.try_lock()) else { return true };
+        let busy = live.is_some() || st.sess.as_ref().is_some_and(|s| !matches!(s.status.as_str(), "ended" | "failed"));
+        busy || Duration::from_millis(now.saturating_sub(st.seen)) < idle
+    });
+}
+/// A window that shows a project here says so (every few minutes while the project is open): its session is not one
+/// left alone (never stopped for being idle) and its Debug Console is kept. Nothing is made for a project not known.
+pub fn touch_known(root: &str) -> bool {
+    let p = MGR.lock().unwrap().as_ref().and_then(|m| m.get(&norm(root)).cloned());
+    match p { Some(p) => { p.touch(); true } None => false }
 }
 
 // breakpoints and watches are kept on this machine (as VS Code keeps them in its own storage, not in the project)
@@ -224,6 +254,12 @@ impl Proj {
     }
     fn touch(&self) { self.st.lock().unwrap().seen = now_ms(); }
 }
+/// A line longer than LINE_MAX: cut there (at a character's edge), with … at its end.
+fn cap_line(t: &mut String) {
+    if t.len() <= LINE_MAX { return }
+    let mut i = LINE_MAX; while !t.is_char_boundary(i) { i -= 1; }
+    t.truncate(i); t.push('…');
+}
 fn push_lines(st: &mut St, kind: &str, text: &str, whole: bool) {
     let parts: Vec<&str> = text.split('\n').collect();
     let n = parts.len();
@@ -234,8 +270,9 @@ fn push_lines(st: &mut St, kind: &str, text: &str, whole: bool) {
         let p = p.trim_end_matches('\r');
         let open = !whole && last;
         // a piece of a line (output without a newline yet): joined to the open line of the same kind
-        if i == 0 { if let Some(l) = st.con.back_mut().filter(|l| l.open && l.kind == kind) { l.text.push_str(p); l.open = open; continue } }
-        st.con.push_back(Line { kind: kind.into(), text: p.to_string(), open });
+        if i == 0 { if let Some(l) = st.con.back_mut().filter(|l| l.open && l.kind == kind) { if l.text.len() < LINE_MAX { l.text.push_str(p); cap_line(&mut l.text); } l.open = open; continue } }
+        let mut t = p.to_string(); cap_line(&mut t);
+        st.con.push_back(Line { kind: kind.into(), text: t, open });
     }
     if let Some(l) = st.con.back_mut().filter(|_| text.ends_with('\n')) { l.open = false; }
     while st.con.len() > CONSOLE_MAX { st.con.pop_front(); st.con_base += 1; }
@@ -274,9 +311,15 @@ pub fn start(root: &str, name: Option<&str>, cfg: Option<Value>, file: Option<&s
     Ok(p.snapshot(None))
 }
 fn fail(p: &Proj, id: &str, e: &str) {
-    let live = p.live.lock().unwrap().take();
+    // (only this session's handles: a newer session may be starting already)
+    let live = { let mut l = p.live.lock().unwrap(); if l.as_ref().is_some_and(|x| x.id == id) { l.take() } else { None } };
     let errs = live.as_ref().map(|l| l.errs.lock().unwrap().iter().cloned().collect::<Vec<_>>().join("\n")).unwrap_or_default();
-    if let Some(l) = live { kill(&l); }
+    // the debugger is told to end what it launched (a Django server must not keep its port), then it and the program
+    // are stopped (their process groups): nothing of a failed start keeps running
+    if let Some(l) = live { disconnect_all(&l, Duration::from_millis(1500)); kill(&l); }
+    // stopped by the user (Stop while building or starting): it stays "Stopped", nothing more is said
+    let stopped = p.st.lock().unwrap().sess.as_ref().is_none_or(|s| s.id != id || s.status == "ended");
+    if stopped { return }
     p.sess_edit(id, |s| { s.status = "failed".into(); s.text = e.to_string(); s.frames.clear(); s.vars.clear(); s.scopes.clear(); });
     p.say("err", e);
     if !errs.trim().is_empty() { p.say("err", &format!("The debugger said:\n{}", errs.trim())); }
@@ -312,7 +355,7 @@ fn launch(p: &Arc<Proj>, id: &str, cfg: Value, ctx: Ctx) -> Result<(), String> {
     // what runs first: a build, or cargo (its JSON says where the program is)
     if let Some(b) = prep.build.clone() {
         p.sess_edit(id, |s| { s.status = "building".into(); s.text = format!("Building: {}", b.join(" ")); });
-        let _ = std::fs::create_dir_all(&ctx.out);
+        { use std::os::unix::fs::DirBuilderExt; let _ = std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&ctx.out); }
         run_build(p, id, &b, &ctx.root, &path_env)?;
     }
     if let Some(c) = prep.cargo.clone() {
@@ -325,8 +368,10 @@ fn launch(p: &Arc<Proj>, id: &str, cfg: Value, ctx: Ctx) -> Result<(), String> {
     }
     if !current(p, id) { return Ok(()) }
     let (tx, rx) = mpsc::channel();
-    let live = Arc::new(Live { id: id.to_string(), prep: prep.clone(), cfg: cfg.clone(), conns: Mutex::new(vec![]), cur: AtomicUsize::new(0), tx, procs: Mutex::new(vec![]), pty: Mutex::new(None), addr: Mutex::new(None), launch: Mutex::new(launch.clone()), stop: AtomicBool::new(false), errs: Mutex::new(VecDeque::new()) });
+    let live = Arc::new(Live { id: id.to_string(), prep: prep.clone(), cfg: cfg.clone(), conns: Mutex::new(vec![]), cur: AtomicUsize::new(0), tx, procs: Mutex::new(vec![]), pty: Mutex::new(None), addr: Mutex::new(None), launch: Mutex::new(launch.clone()), stop: AtomicBool::new(false), errs: Mutex::new(VecDeque::new()), pids: Mutex::new(vec![]) });
     *p.live.lock().unwrap() = Some(live.clone());
+    // (Stopped just now, before the handles were kept: nothing starts)
+    if !current(p, id) { let l = { let mut g = p.live.lock().unwrap(); if g.as_ref().is_some_and(|x| Arc::ptr_eq(x, &live)) { g.take() } else { None } }; if let Some(l) = l { kill(&l); } return Ok(()) }
     { let (p2, l2) = (p.clone(), live.clone()); std::thread::Builder::new().name("tern-dap-session".into()).spawn(move || worker(p2, l2, rx)).map_err(|e| e.to_string())?; }
     p.sess_edit(id, |s| { s.status = "starting".into(); s.text = format!("Starting {}…", live.prep.name); });
     let conn = connect(p, &live, launch.as_ref(), prep.server, &path_env)?;
@@ -345,28 +390,56 @@ fn install(p: &Proj, id: &str, adapter: &str) -> Result<(), String> {
         std::thread::sleep(Duration::from_millis(250));
     }
 }
-/// A build command here, its output in the Debug Console; its standard output is given back (cargo's JSON).
+/// A build command here, its output in the Debug Console; its standard output is given back (cargo's JSON). It runs
+/// in a process group of its own: Stop (the session is no longer this one) ends it and whatever it started at once,
+/// even while it prints nothing.
 fn run_build(p: &Proj, id: &str, argv: &[String], cwd: &str, path_env: &str) -> Result<String, String> {
+    use std::os::unix::process::CommandExt;
     p.say("info", &format!("$ {}", argv.join(" ")));
-    let mut c = std::process::Command::new(&argv[0]); c.args(&argv[1..]).current_dir(cwd).env("PATH", path_env).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+    let mut c = std::process::Command::new(&argv[0]); c.args(&argv[1..]).current_dir(cwd).env("PATH", path_env).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).process_group(0);
     for (k, v) in crate::core::runtimes::term_env(cwd, None) { if k != "PATH" { c.env(k, v); } }
     let mut child = c.spawn().map_err(|e| format!("{}: {e}", argv[0]))?;
+    let pid = child.id();
     let err = child.stderr.take().unwrap(); let out = child.stdout.take().unwrap();
     let (pe, ide) = (proj(&p.root), id.to_string());
-    let t = std::thread::spawn(move || { for l in BufReader::new(err).lines().map_while(Result::ok) { if current(&pe, &ide) { pe.say("out", &strip_ansi(&l)); } } });
-    let mut all = String::new();
-    for l in BufReader::new(out).lines().map_while(Result::ok) {
-        // cargo's JSON: its compiler messages shown as text, the rest kept
-        if let Ok(v) = serde_json::from_str::<Value>(&l) { if let Some(m) = v["message"]["rendered"].as_str() { p.say("out", m.trim_end()); } }
-        else { p.say("out", &strip_ansi(&l)); }
-        all.push_str(&l); all.push('\n');
-        if !current(p, id) { let _ = child.kill(); }
-    }
-    let _ = t.join();
-    let st = child.wait().map_err(|e| e.to_string())?;
+    std::thread::spawn(move || { for l in BufReader::new(err).lines().map_while(Result::ok) { if current(&pe, &ide) { pe.say("out", &strip_ansi(&l)); } } });
+    let (po, ido) = (proj(&p.root), id.to_string());
+    let reader = std::thread::spawn(move || {
+        let mut all = String::new();
+        for l in BufReader::new(out).lines().map_while(Result::ok) {
+            if !current(&po, &ido) { continue }
+            // cargo's JSON: its compiler messages shown as text, the rest kept
+            if let Ok(v) = serde_json::from_str::<Value>(&l) { if let Some(m) = v["message"]["rendered"].as_str() { po.say("out", m.trim_end()); } }
+            else { po.say("out", &strip_ansi(&l)); }
+            all.push_str(&l); all.push('\n');
+        }
+        all
+    });
+    let st = loop {
+        if !current(p, id) { kill_group(pid, Duration::from_millis(500)); let _ = child.kill(); let _ = child.wait(); return Err("Cancelled".into()) }
+        match child.try_wait() { Ok(Some(s)) => break s, Ok(None) => std::thread::sleep(Duration::from_millis(100)), Err(e) => return Err(e.to_string()) }
+    };
+    let all = reader.join().unwrap_or_default();
     if !current(p, id) { return Err("Cancelled".into()) }
     if !st.success() { return Err(format!("The build failed ({}): see the Debug Console", argv.join(" "))) }
     Ok(all)
+}
+/// A process group ended: asked first (SIGTERM), then made to (SIGKILL) if it is still there after `grace`.
+fn kill_group(pgid: u32, grace: Duration) {
+    let g = -(pgid as i32); if pgid <= 1 { return }
+    unsafe { libc::kill(g, libc::SIGTERM); }
+    let until = Instant::now() + grace;
+    while Instant::now() < until { if unsafe { libc::kill(g, 0) } != 0 { return } std::thread::sleep(Duration::from_millis(25)); }
+    unsafe { libc::kill(g, libc::SIGKILL); }
+}
+/// A program the debugger launched (and its group, when it leads one) ended the same way, if it still runs.
+fn kill_pid(pid: u32, grace: Duration) {
+    if pid <= 1 || pid == std::process::id() || unsafe { libc::kill(pid as i32, 0) } != 0 { return }
+    if unsafe { libc::getpgid(pid as i32) } == pid as i32 { return kill_group(pid, grace) }
+    unsafe { libc::kill(pid as i32, libc::SIGTERM); }
+    let until = Instant::now() + grace;
+    while Instant::now() < until { if unsafe { libc::kill(pid as i32, 0) } != 0 { return } std::thread::sleep(Duration::from_millis(25)); }
+    unsafe { libc::kill(pid as i32, libc::SIGKILL); }
 }
 /// Start the debugger (or reach the one already listening) and read what it sends.
 fn connect(p: &Arc<Proj>, live: &Arc<Live>, launch: Option<&ad::Launch>, server: Option<u16>, path_env: &str) -> Result<Arc<Conn>, String> {
@@ -381,6 +454,8 @@ fn connect(p: &Arc<Proj>, live: &Arc<Live>, launch: Option<&ad::Launch>, server:
     let args: Vec<String> = l.args.iter().map(|a| a.replace("{port}", &port.to_string())).collect();
     let mut c = std::process::Command::new(&l.bin);
     c.args(&args).current_dir(&p.root).env("PATH", path_env).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+    // (its own process group: the session's end stops it and the programs it started)
+    { use std::os::unix::process::CommandExt; c.process_group(0); }
     for (k, v) in crate::core::runtimes::term_env(&p.root, None) { if k != "PATH" { c.env(k, v); } }
     let mut child = c.spawn().map_err(|e| format!("Could not start {} ({}): {e}", l.label, l.bin.display()))?;
     let (stdin, stdout, stderr) = (child.stdin.take().unwrap(), child.stdout.take().unwrap(), child.stderr.take().unwrap());
@@ -440,7 +515,11 @@ fn configure(p: &Arc<Proj>, live: &Arc<Live>, conn: &Arc<Conn>, request: &str, a
     let mut launched: Option<Value> = None;
     while !conn.wait_initialized(Duration::from_millis(200)) {
         if launched.is_none() { if let Ok(m) = rx.try_recv() { if !m["success"].as_bool().unwrap_or(false) { return answer(m, request).map(|_| ()) } launched = Some(m); } }
-        if !conn.alive.load(Ordering::Relaxed) { return Err(format!("The debugger ended while starting{}", live.errs.lock().unwrap().back().map(|e| format!(": {e}")).unwrap_or_default())) }
+        if !conn.alive.load(Ordering::Relaxed) {
+            // its answer to the launch may have come just before it ended: its own words, not only "it ended"
+            if launched.is_none() { if let Ok(m) = rx.recv_timeout(Duration::from_millis(300)) { if !m["success"].as_bool().unwrap_or(false) { return answer(m, request).map(|_| ()) } } }
+            return Err(format!("The debugger ended while starting{}", live.errs.lock().unwrap().back().map(|e| format!(": {e}")).unwrap_or_default()))
+        }
         if live.stop.load(Ordering::Relaxed) { return Ok(()) }
         if Instant::now() > until { return Err("The debugger did not get ready (no initialized event in 30 s)".into()) }
     }
@@ -459,19 +538,25 @@ fn send_breakpoints(p: &Proj, conn: &Conn, path: &str) {
     let list: Vec<Bp> = p.st.lock().unwrap().bps.iter().filter(|b| b.path == path && b.enabled).cloned().collect();
     let bps: Vec<Value> = list.iter().map(|b| { let mut v = json!({"line": b.line}); if !b.cond.is_empty() { v["condition"] = json!(b.cond); } if !b.hit.is_empty() { v["hitCondition"] = json!(b.hit); } if !b.log.is_empty() { v["logMessage"] = json!(b.log); } v }).collect();
     let name = Path::new(path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let sent_no = { let mut g = p.bp_gen.lock().unwrap(); let n = g.entry(path.to_string()).or_insert(0); *n += 1; *n };
     let r = conn.request("setBreakpoints", json!({"source": {"path": path, "name": name}, "breakpoints": bps, "lines": list.iter().map(|b| b.line).collect::<Vec<_>>(), "sourceModified": false}), REQ_WAIT);
-    p.edit(|st| {
-        let got = r.as_ref().ok().and_then(|v| v["breakpoints"].as_array().cloned()).unwrap_or_default();
-        let mut i = 0;
-        for b in st.bps.iter_mut().filter(|b| b.path == path && b.enabled) {
-            match (&r, got.get(i)) {
-                (Ok(_), Some(g)) => { b.verified = Some(g["verified"].as_bool().unwrap_or(true)); b.msg = g["message"].as_str().unwrap_or("").to_string(); b.id = g["id"].as_i64(); }
-                (Err(e), _) => { b.verified = Some(false); b.msg = e.clone(); }
-                _ => {}
-            }
-            i += 1;
+    // a newer list of this file was sent meanwhile: its answer says how they are
+    if p.bp_gen.lock().unwrap().get(path) != Some(&sent_no) { return }
+    p.edit(|st| apply_bp_answer(&mut st.bps, path, &list, &r));
+}
+/// The debugger's answer to a setBreakpoints request, onto the breakpoints: its n-th entry is about the n-th
+/// breakpoint of that request (`sent`), found in the list by its file and line, never by where it is in the list now
+/// (a breakpoint added or removed meanwhile would take another's state).
+fn apply_bp_answer(bps: &mut [Bp], path: &str, sent: &[Bp], r: &Result<Value, String>) {
+    let got = r.as_ref().ok().and_then(|v| v["breakpoints"].as_array().cloned()).unwrap_or_default();
+    for (i, s) in sent.iter().enumerate() {
+        let Some(b) = bps.iter_mut().find(|b| b.path == path && b.line == s.line && b.enabled) else { continue };
+        match (r, got.get(i)) {
+            (Ok(_), Some(g)) => { b.verified = Some(g["verified"].as_bool().unwrap_or(true)); b.msg = g["message"].as_str().unwrap_or("").to_string(); b.id = g["id"].as_i64(); }
+            (Err(e), _) => { b.verified = Some(false); b.msg = e.clone(); }
+            _ => {}
         }
-    });
+    }
 }
 
 // ---------------------------------------------------------------------------------------------------- the session's thread
@@ -532,7 +617,11 @@ fn on_event(p: &Arc<Proj>, live: &Arc<Live>, ci: usize, ev: Value) {
             let main = ci == 0 || live.conns.lock().unwrap().iter().enumerate().all(|(i, c)| i == ci || !c.alive.load(Ordering::Relaxed));
             if main { end(p, live, ""); } else if live.cur.load(Ordering::Relaxed) == ci { live.cur.store(0, Ordering::Relaxed); }
         }
-        "process" => { if let Some(n) = b["name"].as_str() { p.say("info", &format!("Debugging {n}{}", b["systemProcessId"].as_i64().map(|x| format!(" (process {x})")).unwrap_or_default())); } }
+        "process" => {
+            // a program the debugger launched (not one it attached to): ended with the session
+            let launched = b["startMethod"].as_str().map_or(live.prep.request == "launch", |m| m == "launch");
+            if let Some(pid) = b["systemProcessId"].as_u64().filter(|_| launched) { if live.stop.load(Ordering::Relaxed) { kill_pid(pid as u32, Duration::from_millis(500)); } else { live.pids.lock().unwrap().push(pid as u32); } }
+            if let Some(n) = b["name"].as_str() { p.say("info", &format!("Debugging {n}{}", b["systemProcessId"].as_i64().map(|x| format!(" (process {x})")).unwrap_or_default())); } }
         "capabilities" => { if let Some(c) = conn_of(live, ci) { let mut caps = c.caps.lock().unwrap(); if let (Some(o), Some(n)) = (caps.as_object_mut(), b["capabilities"].as_object()) { for (k, v) in n { o.insert(k.clone(), v.clone()); } } } }
         "invalidated" => { if p.st.lock().unwrap().sess.as_ref().is_some_and(|s| s.status == "stopped") { let t = p.st.lock().unwrap().sess.as_ref().and_then(|s| s.thread); refresh(p, live, live.cur.load(Ordering::Relaxed), t, None); } }
         _ => {}
@@ -633,6 +722,7 @@ fn child_session(p: &Arc<Proj>, live: &Arc<Live>, request: &str, conf: Value) ->
         None => {
             let l = live.launch.lock().unwrap().clone().ok_or("no debugger")?;
             let mut c = std::process::Command::new(&l.bin); c.args(&l.args).current_dir(&p.root).env("PATH", ad::path_for(&p.root)).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null());
+            { use std::os::unix::process::CommandExt; c.process_group(0); }
             let mut child = c.spawn().map_err(|e| e.to_string())?;
             let (i, o) = (child.stdin.take().unwrap(), child.stdout.take().unwrap());
             live.procs.lock().unwrap().push(child);
@@ -643,16 +733,23 @@ fn child_session(p: &Arc<Proj>, live: &Arc<Live>, request: &str, conf: Value) ->
 }
 fn kill(live: &Live) {
     live.stop.store(true, Ordering::Relaxed);
-    for c in live.procs.lock().unwrap().iter_mut() { let _ = c.kill(); let _ = c.wait(); }
-    if let Some((_, mut c)) = live.pty.lock().unwrap().take() { let _ = c.kill(); }
+    // the programs it launched, then the debuggers with their process groups (what they started: debugpy's launcher
+    // and program), then the terminal's program with its group
+    for pid in std::mem::take(&mut *live.pids.lock().unwrap()) { kill_pid(pid, Duration::from_millis(500)); }
+    for c in live.procs.lock().unwrap().iter_mut() { kill_group(c.id(), Duration::from_millis(300)); let _ = c.kill(); let _ = c.wait(); }
+    if let Some((_, mut c)) = live.pty.lock().unwrap().take() { if let Some(pid) = c.process_id() { kill_group(pid, Duration::from_millis(300)); } let _ = c.kill(); }
     let _ = live.tx.send(Job::Quit);
+}
+/// Every connection still open is told the session ends, and to end the program it launched (terminateDebuggee).
+fn disconnect_all(live: &Live, wait: Duration) {
+    let conns: Vec<Arc<Conn>> = live.conns.lock().unwrap().clone();
+    for c in conns { if c.alive.load(Ordering::Relaxed) { let _ = c.request("disconnect", json!({"terminateDebuggee": true}), wait); } }
 }
 /// The session is over (the program ended, or the debugger went away).
 fn end(p: &Proj, live: &Arc<Live>, why: &str) {
     { let mut l = p.live.lock().unwrap(); if l.as_ref().is_some_and(|x| Arc::ptr_eq(x, live)) { *l = None; } }
     // the debugger is told (it ends the program it started) and then stopped
-    let conns: Vec<Arc<Conn>> = live.conns.lock().unwrap().clone();
-    for c in conns { if c.alive.load(Ordering::Relaxed) { let _ = c.request("disconnect", json!({"terminateDebuggee": true}), Duration::from_secs(2)); } }
+    disconnect_all(live, Duration::from_secs(2));
     kill(live);
     let why = why.to_string();
     p.sess_edit(&live.id, |s| { if s.status != "failed" { s.status = "ended".into(); } if !why.is_empty() || s.text.is_empty() || !s.text.starts_with("Stopped") { s.text = why.clone(); } s.frames.clear(); s.scopes.clear(); s.vars.clear(); s.at = None; s.tty = false; });
@@ -669,7 +766,9 @@ fn stop_live(p: &Proj, live: &Arc<Live>, why: &str) {
 pub fn stop(root: &str, why: &str) {
     let p = proj(root);
     let live = p.live.lock().unwrap().clone();
-    match live { Some(l) => stop_live(&p, &l, why), None => { p.edit(|st| { st.ask = None; if let Some(s) = st.sess.as_mut().filter(|s| !matches!(s.status.as_str(), "ended" | "failed")) { s.status = "ended".into(); s.text = "Stopped".into(); } }); } }
+    // (no debugger yet: setting one up, building, waiting for Set Up) the session gets a new id, so the start under
+    // way is no longer current: its set-up is cancelled, its build ended, and nothing is started after it
+    match live { Some(l) => stop_live(&p, &l, why), None => { p.edit(|st| { st.ask = None; if let Some(s) = st.sess.as_mut().filter(|s| !matches!(s.status.as_str(), "ended" | "failed")) { s.id = crate::core::store::uid() + "-stopped"; s.status = "ended".into(); s.text = "Stopped".into(); } }); } }
 }
 
 // ---------------------------------------------------------------------------------------------------- commands
@@ -794,6 +893,20 @@ pub fn host_call(a: &Value) -> Result<Value, String> {
         "install_ok" => { let p = proj(&root); let ad = s("adapter"); p.edit(|st| { st.ask = None; if !st.approved.contains(&ad) { st.approved.push(ad.clone()); } }); let last = p.st.lock().unwrap().last.clone(); start(&root, last.as_deref(), None, a["file"].as_str().filter(|f| !f.is_empty()), None, None).map(|x| json!(x)) }
         "install_no" => { let p = proj(&root); p.edit(|st| { st.ask = None; if let Some(s) = st.sess.as_mut() { s.status = "ended".into(); s.text = "Not set up".into(); } }); snap() }
         "debuggers" => Ok(ad::report(&root)),
+        // (0.9.1) Java: java-debug set up here (about 3 MB, checked; no question) for the Java helper to load; waits
+        "java_setup" => {
+            if let Some(j) = ad::java_debug_jar() { return Ok(json!({"jar": j.to_string_lossy(), "new": false})) }
+            ad::install_start("java", &root)?;
+            let t0 = Instant::now();
+            loop {
+                let s = ad::install_state("java");
+                match s.state.as_str() { "done" => break, "failed" => return Err(s.error.unwrap_or_else(|| "The set-up of java-debug failed".into())), _ => {} }
+                if t0.elapsed() > Duration::from_secs(180) { return Err("The set-up of java-debug takes too long: try again".into()) }
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            let j = ad::java_debug_jar().ok_or("java-debug was set up, but Tern does not find it")?;
+            Ok(json!({"jar": j.to_string_lossy(), "new": true}))
+        }
         "add_config" => { let cfg = a["config"].clone(); let f = Path::new(&root).join(".vscode/launch.json"); let old = std::fs::read_to_string(&f).ok(); let text = ad::launch_json_with(old.as_deref(), &cfg)?;
             std::fs::create_dir_all(f.parent().unwrap()).map_err(|e| e.to_string())?; crate::core::fsx::write_file(&f.to_string_lossy(), &text)?; Ok(json!(f.to_string_lossy())) }
         o => Err(format!("Unknown debug op \"{o}\"")),
@@ -998,6 +1111,14 @@ while True:
     elif c in ("launch", "attach"):
         launch_args = a; path = a.get("program", "")
         if not os.path.isfile(path): resp(m, ok=False, msg="no such program: " + path); continue
+        if a.get("spawnAndFail"):
+            import subprocess
+            # the program, launched in a session of its own (as debugpy's launcher may), and a helper in the debugger's
+            # own process group; then the launch fails (as a Django server that crashes while starting)
+            own = subprocess.Popen(["sleep", "300"], start_new_session=True); grp = subprocess.Popen(["sleep", "301"])
+            with open(os.path.join(os.path.dirname(LOG), "pids.txt"), "w") as f: f.write("%d %d" % (own.pid, grp.pid))
+            ev("process", {"name": path, "systemProcessId": own.pid, "startMethod": "launch", "isLocalProcess": True})
+            resp(m, ok=False, msg="the program failed to start"); continue
         prog = open(path).read().split("\n")
         if a.get("console") == "integratedTerminal":
             send({"type": "request", "command": "runInTerminal", "arguments": {"kind": "integrated", "cwd": os.path.dirname(path), "args": ["/bin/sh", "-c", "echo hello-from-the-terminal; sleep 1"]}})
@@ -1056,7 +1177,7 @@ while True:
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     fn project(name: &str, extra: Value) -> (String, PathBuf) {
         let d = std::env::temp_dir().join(format!("tern-dap-{name}-{}", std::process::id())); let _ = std::fs::remove_dir_all(&d); std::fs::create_dir_all(&d).unwrap();
@@ -1162,7 +1283,7 @@ mod tests {
         let (root2, _) = project("bad", json!({"program": "${workspaceFolder}/nope.py"}));
         start(&root2, None, None, None, None, None).unwrap();
         let st = until(&root2, "failed", |s| s.sess.as_ref().is_some_and(|x| x.status == "failed"));
-        assert!(st.sess.unwrap().text.contains("no such program"), "the debugger's own words");
+        { let tx = st.sess.unwrap().text; assert!(tx.contains("no such program"), "the debugger's own words: {tx}"); }
         assert!(start(&root2, Some("Nope"), None, None, None, None).unwrap_err().contains("No configuration \"Nope\""));
         assert!(command(&root2, "next", None).is_err(), "nothing to step");
     }
@@ -1277,7 +1398,8 @@ mod tests {
     }
 
     /// The debug keys of each preset: VS Code's and Zed's F5 / ⇧F5 / ⇧⌘F5 / F9 / F10 / F11 / ⇧F11, JetBrains' ⌃D / ⌘F8 /
-    /// F8 / F7 / ⇧F8 / ⌘⌥R / ⌘F2 (Tern classic has them too: they were free); every one has a key without an F-key.
+    /// F8 / F7 / ⇧F8 / ⌘⌥R / ⌘F2 (Tern classic has them too where they were free, but not ⌃D: macOS's delete forward;
+    /// it starts with ⌃⌥D); every one has a key without an F-key.
     #[test]
     fn debug_keys_follow_each_preset() {
         use crate::core::keymap::{build_for, is_fkey, Action};
@@ -1286,9 +1408,11 @@ mod tests {
             let m = build_for(p, &Default::default());
             for (k, id) in [("f5", "Debug"), ("shift+f5", "Stop"), ("meta+shift+f5", "Rerun"), ("f6", "Pause"), ("f9", "ToggleLineBreakpoint"), ("f10", "StepOver"), ("f11", "StepInto"), ("shift+f11", "StepOut"), ("meta+shift+d", "ActivateDebugToolWindow")] { assert_eq!(holder(&m, k), Some(id), "{p}: {k}"); }
         }
+        assert_eq!(holder(&build_for("jetbrains", &Default::default()), "ctrl+d"), Some("Debug"));
+        assert_eq!(holder(&build_for("classic", &Default::default()), "ctrl+d"), None, "⌃D deletes forward in Tern classic");
         for p in ["jetbrains", "classic"] {
             let m = build_for(p, &Default::default());
-            for (k, id) in [("ctrl+d", "Debug"), ("meta+f8", "ToggleLineBreakpoint"), ("f8", "StepOver"), ("f7", "StepInto"), ("shift+f8", "StepOut"), ("meta+alt+r", "Resume"), ("meta+f2", "Stop"), ("meta+5", "ActivateDebugToolWindow"), ("alt+f8", "EvaluateExpression")] { assert_eq!(holder(&m, k), Some(id), "{p}: {k}"); }
+            for (k, id) in [("ctrl+alt+d", "Debug"), ("meta+f8", "ToggleLineBreakpoint"), ("f8", "StepOver"), ("f7", "StepInto"), ("shift+f8", "StepOut"), ("meta+alt+r", "Resume"), ("meta+f2", "Stop"), ("meta+5", "ActivateDebugToolWindow"), ("alt+f8", "EvaluateExpression")] { assert_eq!(holder(&m, k), Some(id), "{p}: {k}"); }
         }
         for p in ["vscode", "jetbrains", "sublime", "zed", "classic"] {
             let m = build_for(p, &Default::default());
@@ -1297,6 +1421,89 @@ mod tests {
             }
         }
     }
+
+    fn gone(pid: i32) -> bool {
+        let t0 = Instant::now();
+        loop { if unsafe { libc::kill(pid, 0) } != 0 { return true } if t0.elapsed() > Duration::from_secs(6) { return false } std::thread::sleep(Duration::from_millis(50)); }
+    }
+    /// (0.9.1 review) Stop while the configuration's build runs: the build ends at once (and what it started), the
+    /// session stays "Stopped", and the program is never started after it.
+    #[test]
+    fn stop_while_building_ends_the_build_and_starts_nothing() {
+        let (root, bin) = project("stopbuild", json!({"ternBuild": ["/bin/sh", "-c", "sleep 30 & echo $! > build.pid; wait"]}));
+        start(&root, None, None, None, None, None).unwrap();
+        until(&root, "building", |s| s.sess.as_ref().is_some_and(|x| x.status == "building"));
+        let pidf = PathBuf::from(&root).join("build.pid"); let t0 = Instant::now();
+        while std::fs::read_to_string(&pidf).map(|t| t.trim().is_empty()).unwrap_or(true) { assert!(t0.elapsed() < Duration::from_secs(10), "the build never started"); std::thread::sleep(Duration::from_millis(30)); }
+        let sleep_pid: i32 = std::fs::read_to_string(&pidf).unwrap().trim().parse().unwrap();
+        stop(&root, "stopped");
+        assert!(gone(sleep_pid), "the build (and what it started) ended at once");
+        std::thread::sleep(Duration::from_millis(1500));
+        let st = proj(&root).snapshot(None);
+        let s = st.sess.unwrap();
+        assert_eq!((s.status.as_str(), s.text.as_str()), ("ended", "Stopped"), "{:?}", st.console);
+        assert!(!fake::log(&bin).iter().any(|m| m["command"] == "launch" || m["command"] == "initialize"), "the program was never started after Stop");
+        assert!(!st.console.iter().any(|l| l.kind == "err"), "nothing failed: it was stopped ({:?})", st.console);
+    }
+    /// (0.9.1 review) A start that fails after the debugger launched the program (a Django server crashing, its port
+    /// taken): the debugger is told to end it (disconnect, terminateDebuggee) and the program, in a session of its own
+    /// or in the debugger's process group, is ended too: nothing keeps running.
+    #[test]
+    fn a_failed_start_ends_what_it_launched() {
+        let (root, bin) = project("orphans", json!({"spawnAndFail": true}));
+        start(&root, None, None, None, None, None).unwrap();
+        let st = until(&root, "failed", |s| s.sess.as_ref().is_some_and(|x| x.status == "failed"));
+        assert!(st.sess.unwrap().text.contains("failed to start"));
+        let pids: Vec<i32> = std::fs::read_to_string(bin.with_file_name("pids.txt")).unwrap().split_whitespace().map(|x| x.parse().unwrap()).collect();
+        assert_eq!(pids.len(), 2);
+        for p in &pids { assert!(gone(*p), "process {p} still runs after the failed start"); }
+        assert!(fake::log(&bin).iter().any(|m| m["command"] == "disconnect" && m["arguments"]["terminateDebuggee"] == true), "the debugger was told to end the program");
+    }
+    /// (0.9.1 review) The debugger's answer to setBreakpoints is matched to the breakpoints of that request by their
+    /// line, not by where they are in the list now (one added meanwhile took another's "not bound").
+    #[test]
+    fn breakpoint_answers_follow_their_request() {
+        let b = |line: u32| Bp { path: "/p/a.py".into(), line, enabled: true, ..Default::default() };
+        let sent = vec![b(4), b(9)];
+        // meanwhile a breakpoint was added on line 2 (before both in the sorted list)
+        let mut now = vec![b(2), b(4), b(9)];
+        apply_bp_answer(&mut now, "/p/a.py", &sent, &Ok(json!({"breakpoints": [{"id": 1, "verified": true}, {"id": 2, "verified": false, "message": "no code here"}]})));
+        assert_eq!(now[0].verified, None, "line 2 was not in that request: nothing said about it");
+        assert_eq!((now[1].verified, now[1].id), (Some(true), Some(1)));
+        assert_eq!((now[2].verified, now[2].msg.as_str()), (Some(false), "no code here"));
+        // one removed meanwhile: the others still get theirs
+        let mut now = vec![b(9)];
+        apply_bp_answer(&mut now, "/p/a.py", &sent, &Ok(json!({"breakpoints": [{"id": 1, "verified": true}, {"id": 2, "verified": false}]})));
+        assert_eq!(now[0].verified, Some(false));
+    }
+    /// (0.9.1 review) A project's debugging with no session that nobody looks at is let go (its console's memory
+    /// freed); one with a session, one somebody holds, or one looked at lately is kept; a window's heartbeat counts as
+    /// a look (and keeps a shown session from the idle stop); a huge line is cut.
+    #[test]
+    fn consoles_are_freed_when_nobody_looks() {
+        let take = |root: &str| { let p = proj(root); let r = p.root.clone(); drop(p); MGR.lock().unwrap().as_mut().unwrap().remove(&r).unwrap() };
+        let (a, b, c) = (take("/tmp/tern-sweep-a"), take("/tmp/tern-sweep-b"), take("/tmp/tern-sweep-c"));
+        for p in [&a, &b, &c] { let mut st = p.st.lock().unwrap(); push_lines(&mut st, "out", "lots of output\n", true); st.seen = 0; }
+        b.st.lock().unwrap().sess = Some(Sess { id: "x".into(), status: "stopped".into(), ..Default::default() });
+        let held = c.clone();
+        let mut m: HashMap<String, Arc<Proj>> = [a, b, c].into_iter().map(|p| (p.root.clone(), p)).collect();
+        sweep_in(&mut m, FREE_AFTER);
+        assert!(!m.contains_key("/tmp/tern-sweep-a"), "no session, nobody looked: let go");
+        assert!(m.contains_key("/tmp/tern-sweep-b") && m.contains_key("/tmp/tern-sweep-c"), "a session, or held: kept");
+        drop(held); m.get("/tmp/tern-sweep-c").unwrap().st.lock().unwrap().seen = now_ms();
+        sweep_in(&mut m, FREE_AFTER);
+        assert!(m.contains_key("/tmp/tern-sweep-c"), "looked at lately: kept");
+        // a window's heartbeat: a look, for a project known here only
+        let p = proj("/tmp/tern-sweep-d"); p.st.lock().unwrap().seen = 0;
+        assert!(touch_known("/tmp/tern-sweep-d/") && p.st.lock().unwrap().seen > 0);
+        assert!(!touch_known("/tmp/tern-sweep-never-opened"));
+        assert!(!MGR.lock().unwrap().as_ref().unwrap().contains_key("/tmp/tern-sweep-never-opened"), "a heartbeat makes nothing");
+        let mut st = St { rev: 0, bps: vec![], watches: vec![], sess: None, con: VecDeque::new(), con_base: 0, ask: None, approved: vec![], last: None, seen: 0 };
+        push_lines(&mut st, "out", &"é".repeat(LINE_MAX), false); push_lines(&mut st, "out", "more", false);
+        assert!(st.con[0].text.len() <= LINE_MAX + 3 && st.con[0].text.ends_with('…'), "a huge line is cut");
+    }
+    #[cfg(test)] pub(crate) fn seen_of(root: &str) -> u64 { proj(root).st.lock().unwrap().seen }
+    #[cfg(test)] pub(crate) fn set_seen(root: &str, v: u64) { proj(root).st.lock().unwrap().seen = v; }
 
     #[test]
     fn output_pieces_join_into_lines() {

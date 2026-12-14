@@ -22,9 +22,10 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
-/// What the gutters draw: each file's ▶ rows (0-based) and their state (0: not run, 1: passed, 2: failed).
+/// What the gutters draw: each file's ▶ rows (0-based) and their state (0: not run, 1: passed, 2: failed, 3: ran but
+/// no test ran: none matched, ignored or skipped).
 #[derive(Default)]
-struct View { marks: HashMap<String, Vec<(usize, u8)>>, colors: Option<(Hsla, Hsla)> }
+struct View { marks: HashMap<String, Vec<(usize, u8)>>, colors: Option<(Hsla, Hsla, Hsla)> }
 
 /// A run started from a ▶ whose end is waited for: its terminal tab, its file, the ▶'s test, its output's language.
 #[derive(Clone, Debug)]
@@ -36,8 +37,8 @@ pub struct RunUi {
     /// each open file's runnables, for the text they were found in
     scans: HashMap<String, (Rope, Vec<Runnable>)>,
     colls: HashMap<EntityId, LineDecorationCollection>,
-    /// what each test did the last time it ran: file → test key → passed
-    pub results: HashMap<String, HashMap<String, bool>>,
+    /// what each test did the last time it ran: file → test key → passed (None: no test ran)
+    pub results: HashMap<String, HashMap<String, Option<bool>>>,
     pub pending: Vec<Pending>,
     /// the ▶'s menu: (file, line, where)
     pub menu: Option<(String, u32, Point<Pixels>)>,
@@ -52,9 +53,9 @@ struct RunGutter { path: String, view: Rc<RefCell<View>> }
 impl LineDecorationProvider for RunGutter {
     fn line_decorations(&self, rows: std::ops::Range<usize>, _: &App) -> Vec<LineDecoration> {
         let v = self.view.borrow();
-        let Some((green, red)) = v.colors else { return vec![] };
+        let Some((green, red, muted)) = v.colors else { return vec![] };
         v.marks.get(&self.path).map(|m| m.iter().filter(|(r, _)| rows.contains(r)).map(|(r, st)| {
-            let (icon, c) = match st { 1 => ("tern/run-ok.svg", green), 2 => ("tern/run-fail.svg", red), _ => ("tern/run.svg", green) };
+            let (icon, c) = match st { 1 => ("tern/run-ok.svg", green), 2 => ("tern/run-fail.svg", red), 3 => ("tern/run.svg", muted), _ => ("tern/run.svg", green) };
             LineDecoration::new(*r).with_gutter_icon(icon, c)
         }).collect()).unwrap_or_default()
     }
@@ -88,6 +89,15 @@ fn tern_formats(path: &str) -> bool { matches!(path.rsplit_once('.').map(|x| x.1
 /// Whether a file saved with ⌘S goes on after the save here (ui/runui.rs `organize_then_format`): its imports are
 /// organized, or it is reformatted by its language helper (Tern has no formatter for it).
 pub fn after_save_here(path: &str, organize: bool, format: bool) -> bool { crate::core::lsp::lang_info(path).is_some() && (organize || format && !tern_formats(path)) }
+/// Said when a language helper's answer (Organize Imports, formatting on save) came after the file was typed in.
+const SKIPPED: &str = "Not reformatted: the file changed while its language helper was working. Save again to reformat it";
+/// A helper's edits apply only to the text they were asked for (`sent`): the buffer is still that text (`now`).
+fn answer_applies(sent: &str, now: Option<&str>) -> bool { now == Some(sent) }
+/// The file's indentation for a language helper's formatting: its `.editorconfig` files read where the project is
+/// (this machine, or the other one), else its own lines. Waits: not on the window's thread.
+pub fn indent_of(root: &str, path: &str, text: &str) -> crate::core::indent::Indent {
+    crate::core::indent::for_file(root, path, text, |p| if crate::core::remote::is_remote(p) { crate::core::remote::text_get(p).ok().flatten() } else { std::fs::read_to_string(p).ok() })
+}
 /// What a ▶ is called in its menu: the test, the module or class, the program's file.
 fn label_of(r: &Runnable, path: &str) -> String {
     match r.kind.as_str() { "main" => path.rsplit('/').next().unwrap_or(path).to_string(), _ => r.name.clone() }
@@ -97,7 +107,7 @@ impl Workspace {
     /// Every frame: the ▶ of the active project's open Go, Rust and Python files (found again when their text
     /// changed), each test's last result, the runs that ended, imports to organize after a save.
     pub fn run_frame(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        { let t = self.theme(); self.runx.view.borrow_mut().colors = Some((t.green, t.red)); }
+        { let t = self.theme(); self.runx.view.borrow_mut().colors = Some((t.green, t.red, t.fa)); }
         self.lsp.rust_clippy.store(self.saved.settings.rust_clippy, std::sync::atomic::Ordering::Relaxed);
         if !self.runx.organize.is_empty() { for p in std::mem::take(&mut self.runx.organize) { self.organize_then_format(p, window, cx); } }
         self.run_results();
@@ -119,7 +129,7 @@ impl Workspace {
             if !fresh { let list = runnables::scan(&path, &text.to_string()); self.runx.scans.insert(path.clone(), (text, list)); }
             let res = self.runx.results.get(&path);
             let marks: Vec<(usize, u8)> = self.runx.scans[&path].1.iter().filter(|r| !taken.iter().any(|(bp, l)| *bp == path && *l == r.line))
-                .map(|r| (r.line as usize - 1, match res.and_then(|m| m.get(&r.key)) { Some(true) => 1, Some(false) => 2, None => 0 })).collect();
+                .map(|r| (r.line as usize - 1, match res.and_then(|m| m.get(&r.key)) { Some(Some(true)) => 1, Some(Some(false)) => 2, Some(None) => 3, None => 0 })).collect();
             let same = self.runx.view.borrow().marks.get(&path) == Some(&marks);
             if !same { self.runx.view.borrow_mut().marks.insert(path, marks); }
         }
@@ -143,13 +153,19 @@ impl Workspace {
         self.runx.pending = keep;
         for (p, r) in ended { if let Some((ok, out)) = r { self.run_record(&p, ok, &out); } }
     }
-    /// A run's output read into its file's results.
+    /// A run's output read into its file's results. A test that was ignored or skipped, or a run in which no test ran
+    /// (none matched, all skipped), is "no test ran" (a muted ▶), never passed.
     pub fn run_record(&mut self, p: &Pending, ok: bool, out: &str) {
         let found = runnables::parse_results(&p.lang, out);
+        let skipped: Vec<String> = runnables::parse_skipped(&p.lang, out).into_iter().filter(|k| !found.iter().any(|x| x.0 == *k)).collect();
+        let none = runnables::none_ran(&p.lang, out);
         let keys: Vec<String> = self.runx.scans.get(&p.path).map(|s| s.1.iter().map(|r| r.key.clone()).collect()).unwrap_or_default();
         let m = self.runx.results.entry(p.path.clone()).or_default();
-        for (k, pass) in &found { if keys.contains(k) { m.insert(k.clone(), *pass); } }
-        if p.kind == "mod" || p.kind == "class" || !found.iter().any(|x| x.0 == p.key) { m.insert(p.key.clone(), ok); }
+        for k in &skipped { if keys.contains(k) { m.insert(k.clone(), None); } }
+        for (k, pass) in &found { if keys.contains(k) { m.insert(k.clone(), Some(*pass)); } }
+        if p.kind == "mod" || p.kind == "class" || !found.iter().any(|x| x.0 == p.key) {
+            m.insert(p.key.clone(), if none || skipped.contains(&p.key) && p.kind == "test" { None } else { Some(ok) });
+        }
     }
     /// A press in the gutter's icon column: on a ▶, its menu (true: the ▶ takes it, no breakpoint is toggled).
     pub fn run_gutter_down(&mut self, id: EntityId, row: usize, pos: Point<Pixels>, cx: &mut Context<Self>) -> bool {
@@ -171,7 +187,7 @@ impl Workspace {
         let res = self.runx.results.get(&path).and_then(|m| m.get(&r.key)).copied();
         let m = div().absolute().occlude().left(at.x).top(at.y).w(px(260.)).p(px(4.)).flex().flex_col().rounded(px(10.)).bg(t.modal).border_1().border_color(t.bd2).shadow_lg()
             .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(div().px(px(10.)).py(px(4.)).text_size(px(12.)).text_color(t.fa).child(format!("{}:{line}{}", path.rsplit('/').next().unwrap_or(&path), match res { Some(true) => " · passed last time", Some(false) => " · failed last time", None => "" })))
+            .child(div().px(px(10.)).py(px(4.)).text_size(px(12.)).text_color(t.fa).child(format!("{}:{line}{}", path.rsplit('/').next().unwrap_or(&path), match res { Some(Some(true)) => " · passed last time", Some(Some(false)) => " · failed last time", Some(None) => " · No test ran last time", None => "" })))
             .child(item("runm-run", "play", t.green, format!("Run '{name}'")).on_click(cx.listener(move |w, _, _, cx| { w.runx.menu = None; w.run_runnable(&p1, line, "run", cx); })))
             .child(item("runm-debug", "dbg-bug", t.clay, format!("Debug '{name}'")).on_click(cx.listener(move |w, _, _, cx| { w.runx.menu = None; w.run_runnable(&p2, line, "debug", cx); })))
             .when(cover, |d| d.child(item("runm-cover", "check", t.mu, format!("Run '{name}' with Coverage")).on_click(cx.listener(move |w, _, _, cx| { w.runx.menu = None; w.run_runnable(&p3, line, "cover", cx); }))));
@@ -241,19 +257,31 @@ impl Workspace {
                 if let Some(e) = a.edit { edit = Some(serde_json::to_value(e).unwrap_or_default()); break }
             }
             let save = |w: &mut Workspace, cx: &mut Context<Workspace>| { if w.editors.is_dirty(&path, cx) { let _ = w.editors.save(&path, cx); if let Some(s) = w.lsp.server_of(&path) { s.saved(&path); } } };
+            let now = |w: &Workspace, cx: &App| w.editors.docs.get(&path).map(|d| d.state.read(cx).value().to_string());
             let p2 = path.clone();
             let text = w.update_in(cx, |w, window, cx| {
-                if let Some(e) = edit { if w.apply_workspace_edit(&e, window, cx) > 0 { save(w, cx); } }
+                // the helper's places are for the text it was given: typed since, they would land in the wrong place
+                if let Some(e) = edit { if answer_applies(&t, now(w, cx).as_deref()) { if w.apply_workspace_edit(&e, window, cx) > 0 { save(w, cx); } } else { w.flash(SKIPPED, cx); return None } }
                 if fmt && tern_fmt { w.reformat_path(p2.clone(), cx); }
-                w.editors.docs.get(&p2).map(|d| d.state.read(cx).value().to_string())
+                now(w, cx)
             }).ok().flatten();
-            // the helper's formatting, on the text as it is now
+            // the helper's formatting, on the text as it is now, indented as the file is (.editorconfig, else its lines)
             let (Some(f), Some(text)) = (formatter, text) else { return };
+            let (r3, p3, t3) = (root.clone(), path.clone(), text.clone());
+            let indent = cx.background_executor().spawn(async move { indent_of(&r3, &p3, &t3) }).await;
             f.sync(&path, lang_id, &text);
-            let Ok(Ok(v)) = f.request("textDocument/formatting", json!({"textDocument": {"uri": crate::core::lsp::uri_of(&path)}, "options": {"tabSize": 4, "insertSpaces": true, "trimTrailingWhitespace": true, "insertFinalNewline": true}})).await else { return };
+            let v0 = f.version_of(&path);
+            let r = f.request("textDocument/formatting", json!({"textDocument": {"uri": crate::core::lsp::uri_of(&path)}, "options": indent.options()})).await;
+            if matches!(&r, Ok(Err(e)) if e == crate::core::lsp::STALE_EDIT) { let _ = w.update(cx, |w, cx| w.flash(SKIPPED, cx)); return }
+            let Ok(Ok(v)) = r else { return };
             let edits: Vec<lsp_types::TextEdit> = serde_json::from_value(v).unwrap_or_default();
             if edits.is_empty() { return }
-            let _ = w.update_in(cx, |w, window, cx| { if w.edit_buffer(&path, &edits, window, cx) > 0 { save(w, cx); } cx.notify(); });
+            let _ = w.update_in(cx, |w, window, cx| {
+                // the buffer is still the text the helper formatted, and the helper's copy of it is that version
+                let cur = now(w, cx);
+                if !answer_applies(&text, cur.as_deref()) || !w.lsp.edit_fits(&path, cur.as_deref().unwrap_or(""), v0.map(|v| v as i64)) { w.flash(SKIPPED, cx); return }
+                if w.edit_buffer(&path, &edits, window, cx) > 0 { save(w, cx); } cx.notify();
+            });
         }).detach();
     }
     /// "Rust: check with Clippy" changed: each rust-analyzer starts again with it (an open Rust file starts its own).
@@ -483,7 +511,8 @@ mod tests {
     fn ruff_runs_next_to_the_type_checker_and_offers_its_fixes(cx: &mut TestAppContext) {
         let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let text = "x = oops\n";
-        let (h, ws, root, file, bin) = local(cx, "ruff", &[("requirements.txt", "requests\n"), ("a.py", text)], "a.py", json!({}));
+        // (0.9.1 review: Ruff starts by itself only where the project configures it)
+        let (h, ws, root, file, bin) = local(cx, "ruff", &[("requirements.txt", "requests\n"), ("ruff.toml", "line-length = 100\n"), ("a.py", text)], "a.py", json!({}));
         wait_local(cx, h, "basedpyright's and Ruff's", |cx| { let r = cx.read(|cx| ws.read(cx).lsp.running(&root).into_iter().map(|x| x.0).collect::<Vec<_>>()); r.iter().any(|k| k.ends_with("::py")) && r.iter().any(|k| k.ends_with("::ruff")) });
         assert!(cx.read(|cx| ws.read(cx).editors.docs[&file].state.read(cx).lsp().code_action_providers.iter().any(|p| p.id().as_ref() == "tern-lsp-extra")));
         let st = cx.read(|cx| ws.read(cx).editors.docs[&file].state.clone());
@@ -510,5 +539,34 @@ mod tests {
         cx.update_window(h, |_, window, cx| { input.update(cx, |s, cx| s.set_value("cache.go".to_string(), window, cx)); ws.update(cx, |w, cx| w.files_commit(window, cx)); }).unwrap(); frame(cx, h);
         assert_eq!(std::fs::read_to_string(format!("{dir}/cache.go")).unwrap(), "package store\n");
         let _ = std::fs::remove_dir_all(&root); let _ = std::fs::remove_dir_all(bin.parent().unwrap());
+    }
+
+    /// (0.9.1 review) A language helper's formatting (Reformat on save) is applied only to the text it was asked for:
+    /// typed in meanwhile, it is skipped with a note (its places would land in the wrong spot).
+    #[test]
+    fn a_late_formatting_answer_is_not_applied() {
+        assert!(answer_applies("a\n", Some("a\n")));
+        assert!(!answer_applies("a\n", Some("ab\n")), "typed since");
+        assert!(!answer_applies("a\n", None), "closed since");
+        assert!(SKIPPED.starts_with("Not reformatted"));
+    }
+    /// (0.9.1 review) A ▶ whose run ran no test (none matched, all ignored or skipped) shows "No test ran", not green.
+    #[gpui_kit::test]
+    fn a_run_with_no_test_is_not_green(cx: &mut TestAppContext) {
+        let (_h, ws) = crate::uitests::open(cx, crate::uitests::state(json!([]), json!({})));
+        let path = "/p/src/cli.rs".to_string();
+        let text = "#[cfg(test)]\nmod tests {\n    #[test]\n    fn parses() {}\n    #[test]\n    #[ignore]\n    fn slow() {}\n}\n";
+        let found = runnables::scan(&path, text);
+        let k = |name: &str| found.iter().find(|r| r.name == name).map(|r| r.key.clone()).unwrap_or_else(|| panic!("{name} in {found:?}"));
+        let got = cx.update(|cx| ws.update(cx, |w, _| {
+            w.runx.scans.insert(path.clone(), (Rope::from(text), runnables::scan(&path, text)));
+            let p = Pending { term: "t".into(), path: path.clone(), key: k("parses"), lang: "rust".into(), kind: "test".into() };
+            w.run_record(&p, true, "running 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out\n");
+            let a = w.runx.results[&path].get(&k("parses")).copied();
+            let m = Pending { term: "t".into(), path: path.clone(), key: k("tests"), lang: "rust".into(), kind: "mod".into() };
+            w.run_record(&m, true, &format!("running 2 tests\ntest {} ... ok\ntest {} ... ignored\n\ntest result: ok. 1 passed; 0 failed; 1 ignored\n", k("parses"), k("slow")));
+            (a, w.runx.results[&path].get(&k("parses")).copied(), w.runx.results[&path].get(&k("slow")).copied(), w.runx.results[&path].get(&k("tests")).copied())
+        }));
+        assert_eq!(got, (Some(None), Some(Some(true)), Some(None), Some(Some(true))), "no test ran: neutral; the ignored one: neutral; the rest as they ran");
     }
 }

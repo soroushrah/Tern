@@ -325,6 +325,8 @@ impl Workspace {
             let r = rx.await;
             let Ok(Some(far)) = w.update_in(cx, |w, window, cx| {
                 let v = match r { Ok(Ok(v)) => v, Ok(Err(e)) => { w.flash(&e, cx); return None } Err(_) => return None };
+                // (0.9.1 review) made for an older text than the editor's: never applied (it would corrupt the file)
+                if !w.lsp_edit_fits(&v, cx) { w.flash(crate::core::lsp::STALE_EDIT, cx); return None }
                 let mut files: std::collections::HashMap<String, Vec<lsp_types::TextEdit>> = Default::default();
                 if let Some(ch) = v["changes"].as_object() { for (u, e) in ch { files.entry(crate::core::lsp::path_of(u)).or_default().extend(serde_json::from_value::<Vec<lsp_types::TextEdit>>(e.clone()).unwrap_or_default()); } }
                 for d in v["documentChanges"].as_array().cloned().unwrap_or_default() { if let Some(u) = d["textDocument"]["uri"].as_str() { files.entry(crate::core::lsp::path_of(u)).or_default().extend(serde_json::from_value::<Vec<lsp_types::TextEdit>>(d["edits"].clone()).unwrap_or_default()); } }

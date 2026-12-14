@@ -39,6 +39,8 @@ pub struct Runtime {
     /// the one that has the version the project asks for, when the one used does not
     #[serde(default)] pub suggest: Option<Found>,
     #[serde(default)] pub fix: Option<Fix>,
+    /// (0.9.1) what Settings says under it: why the project's own virtualenv is not used by its terminals
+    #[serde(default, skip_serializing_if = "String::is_empty")] pub note: String,
 }
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Report { pub runtimes: Vec<Runtime>, #[serde(default)] pub brew: bool, #[serde(default)] pub os: String,
@@ -215,13 +217,28 @@ pub fn term_env_with(ch: &Choices, root: &str, build: Option<(&str, &str)>) -> V
     let base = env.iter().find(|x| x.0 == "PATH").map(|x| x.1.clone()).unwrap_or_else(crate::backend::extras::full_path);
     // (a JDK / SDK moved from an older Tern feeds the build above, as it did; plain terminals stay as they were)
     let mut real = real_choices(ch);
-    // (0.9.1) a Python project's own virtualenv (.venv, venv, Poetry's) when none is chosen: its terminals, Run tasks
-    // and tests run with it, as VS Code activates it (the Runtimes screen shows it as the current one already)
-    if !real.contains_key("python") && !root.is_empty() { if let Some(e) = crate::core::lsp_recipes::python_env(Path::new(root), &crate::core::lsp_recipes::home()) { real.insert("python".into(), e.venv.to_string_lossy().to_string()); } }
+    // (0.9.1) a Python project's own virtualenv (.venv, venv, Poetry's) when none is chosen and it can run: its
+    // terminals, Run tasks and tests run with it, as VS Code activates it; never over the user's own (auto_venv)
+    if !real.contains_key("python") { if let Ok(v) = auto_venv(root) { real.insert("python".into(), v); } }
     for (k, v) in env_of(&real, &base) { if let Some(e) = env.iter_mut().find(|x| x.0 == k) { e.1 = v; } else { env.push((k, v)); } }
     // the user's own shell finds the chosen ones first anyway: no startup folder of Tern's is needed for them
     if let Some(login) = crate::core::lsp_recipes::login_path_if_known() { already_first(&real, &login, &mut env); }
     env
+}
+/// (0.9.1) The project's own virtualenv its terminals, Run tasks and tests use when no Python is chosen for it, or
+/// why none ("" when it has none): not one whose interpreter is gone (a link to a removed Python), and never over the
+/// user's own choice in their environment (an active conda environment, an activated virtualenv, pyenv's
+/// .python-version in the project).
+pub fn auto_venv(root: &str) -> Result<String, String> { auto_venv_in(root, &|k| std::env::var(k).ok(), &crate::core::lsp_recipes::home()) }
+pub fn auto_venv_in(root: &str, var: &dyn Fn(&str) -> Option<String>, home: &str) -> Result<String, String> {
+    if root.is_empty() { return Err(String::new()) }
+    let r = Path::new(root);
+    let Some(e) = crate::core::lsp_recipes::python_env(r, home) else { return Err(crate::core::lsp_recipes::broken_venv(r).map(|b| b.1).unwrap_or_default()) };
+    if !crate::core::lsp_recipes::python_runs(&e.interpreter) { return Err(format!("The project's virtualenv ({}) cannot run its Python: terminals and tasks do not use it; make it again (python3 -m venv --clear, or uv venv)", e.venv.display())) }
+    for k in ["CONDA_PREFIX", "VIRTUAL_ENV"] { if var(k).is_some_and(|v| !v.is_empty()) { return Err(format!("Terminals keep your own Python environment ({k} is set where Tern started): choose the project's virtualenv here to use it")) } }
+    let pyenv = var("PYENV_ROOT").is_some_and(|v| !v.is_empty()) || Path::new(home).join(".pyenv").is_dir();
+    if pyenv && r.join(".python-version").is_file() { return Err("Terminals keep pyenv's Python (the project's .python-version): choose the project's virtualenv here to use it".into()) }
+    Ok(e.venv.to_string_lossy().to_string())
 }
 /// The program a runtime's folder is for (what the shell would look for).
 fn prog_of(kind: &str) -> Option<&'static str> { Some(match kind { "jdk" => "java", "node" => "node", "php" => "php", "python" => "python3", "go" => "go", "rust" => "rustc", "ruby" => "ruby", "dotnet" => "dotnet", "android" => "adb", _ => return None }) }
@@ -417,7 +434,8 @@ fn find(kind: &str, root: &Path, pl: &Places) -> Vec<Found> {
         }
         "python" => {
             // the project's virtualenvs first: a choice of one sets VIRTUAL_ENV and its bin/ first
-            for n in [".venv", "venv", "env"] { let v = root.join(n); if v.join("pyvenv.cfg").is_file() { let ver = std::fs::read_to_string(v.join("pyvenv.cfg")).ok().and_then(|t| t.lines().find(|l| l.starts_with("version")).and_then(parse_version)); f.add(v, ver, &format!("the project's {n}"), true); } }
+            // (0.9.1) one whose Python is gone is not offered (Settings says why: Runtime.note)
+            for n in [".venv", "venv", "env"] { let v = root.join(n); if v.join("pyvenv.cfg").is_file() { let ver = std::fs::read_to_string(v.join("pyvenv.cfg")).ok().and_then(|t| t.lines().find(|l| l.starts_with("version")).and_then(parse_version)); let ok = crate::core::lsp_recipes::broken_venv(root).is_none_or(|b| b.0 != v); f.add(v, ver, &format!("the project's {n}"), ok); } }
             if let Some(e) = crate::core::lsp_recipes::python_env(root, &h.to_string_lossy()) { if !e.venv.starts_with(root) { f.add(e.venv, None, "Poetry", true); } }
             f.managed(&h.join(".pyenv/versions"), "bin/python", "pyenv", &["--version"]);
             f.mise_asdf("python", "bin/python", &["--version"]);
@@ -562,7 +580,10 @@ pub fn report_with(root: &Path, pl: &Places, ch: &Choices, global: (&str, &str))
         let fix = if kind == "python" && used && fix.is_none() && !options.iter().any(|o| o.from.starts_with("the project's") || o.from == "Poetry") && !root.join("uv.lock").exists() && !root.join("poetry.lock").exists() {
             Some(Fix { label: "Create a virtual environment (.venv)".into(), cmd: if on_path(&pl.path_env, "uv").is_some() { "uv venv".into() } else { "python3 -m venv .venv".into() }, url: String::new() })
         } else { fix };
-        out.push(Runtime { kind: kind.into(), name: name.into(), used, wants, wants_from, chosen, current, options, suggest, fix });
+        // (0.9.1) a broken virtualenv, or the user's own environment kept: said under Python
+        let note = if kind == "python" && ch.get("python").is_none() { auto_venv(&root.to_string_lossy()).err().unwrap_or_default() } else { String::new() };
+        let fix = match (&fix, crate::core::lsp_recipes::broken_venv(root)) { (Some(f), Some((v, _))) if kind == "python" && f.cmd == "python3 -m venv .venv" => Some(Fix { cmd: format!("python3 -m venv --clear {}", v.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or(".venv".into())), label: "Make the virtual environment again".into(), ..f.clone() }), _ => fix };
+        out.push(Runtime { kind: kind.into(), name: name.into(), used, wants, wants_from, chosen, current, options, suggest, fix, note });
     }
     Report { runtimes: out, brew: pl.brew, os: pl.os.clone(), moved: false }
 }
@@ -665,7 +686,7 @@ mod tests {
     use super::*;
     use std::fs;
     fn tmp(n: &str) -> PathBuf { let d = std::env::temp_dir().join(format!("tern-rt-{n}-{}", std::process::id())); let _ = fs::remove_dir_all(&d); fs::create_dir_all(&d).unwrap(); d }
-    fn exe(p: &Path) { fs::create_dir_all(p.parent().unwrap()).unwrap(); fs::write(p, "").unwrap(); }
+    fn exe(p: &Path) { fs::create_dir_all(p.parent().unwrap()).unwrap(); fs::write(p, "").unwrap(); use std::os::unix::fs::PermissionsExt; fs::set_permissions(p, fs::Permissions::from_mode(0o755)).unwrap(); }
 
     #[test]
     fn versions_are_read_from_what_programs_print() {
@@ -797,6 +818,38 @@ mod tests {
     }
 
     /// The real zsh with a startup file that puts another node first (brew shellenv, nvm): the project's still wins.
+    /// (0.9.1 review) A project's .venv is its terminals' Python by itself only when it can run (a link to a Python
+    /// that is gone was used, every command failing) and never over the user's own environment (conda, an activated
+    /// virtualenv, pyenv's .python-version); Settings → Runtimes says why it is not used.
+    #[test]
+    fn the_projects_venv_is_used_only_when_it_runs_and_the_user_has_none() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tmp("autovenv"); let home = d.join("home"); fs::create_dir_all(&home).unwrap();
+        let (good, broken) = (d.join("good"), d.join("broken"));
+        fs::create_dir_all(good.join(".venv/bin")).unwrap(); fs::write(good.join(".venv/pyvenv.cfg"), "version = 3.12.1\n").unwrap(); fs::write(good.join(".venv/bin/python"), "").unwrap(); fs::set_permissions(good.join(".venv/bin/python"), fs::Permissions::from_mode(0o755)).unwrap();
+        fs::create_dir_all(broken.join(".venv/bin")).unwrap(); fs::write(broken.join(".venv/pyvenv.cfg"), "version = 3.9.0\n").unwrap(); std::os::unix::fs::symlink("/nonexistent/python3.9", broken.join(".venv/bin/python")).unwrap(); fs::write(broken.join("requirements.txt"), "x\n").unwrap();
+        let (g, b) = (good.to_string_lossy().to_string(), broken.to_string_lossy().to_string());
+        let h = home.to_string_lossy().to_string();
+        let none = |_: &str| None;
+        assert_eq!(auto_venv_in(&g, &none, &h).unwrap(), good.join(".venv").to_string_lossy());
+        let e = auto_venv_in(&b, &none, &h).unwrap_err(); assert!(e.contains("cannot run") && e.contains("/nonexistent/python3.9"), "{e}");
+        let conda = |k: &str| (k == "CONDA_PREFIX").then(|| "/opt/conda".to_string());
+        assert!(auto_venv_in(&g, &conda, &h).unwrap_err().contains("CONDA_PREFIX"));
+        let venv = |k: &str| (k == "VIRTUAL_ENV").then(|| "/elsewhere/venv".to_string());
+        assert!(auto_venv_in(&g, &venv, &h).unwrap_err().contains("VIRTUAL_ENV"));
+        fs::write(good.join(".python-version"), "3.12.1\n").unwrap();
+        assert!(auto_venv_in(&g, &none, &h).is_ok(), "a .python-version without pyenv (uv writes one): the .venv still");
+        fs::create_dir_all(home.join(".pyenv")).unwrap();
+        assert!(auto_venv_in(&g, &none, &h).unwrap_err().contains("pyenv"));
+        // a broken one: terminals do not get it; Runtimes does not offer it, says why and offers to make it again
+        let env: HashMap<String, String> = term_env_with(&Choices::new(), &b, None).into_iter().collect();
+        assert!(!env.contains_key("VIRTUAL_ENV"), "{env:?}");
+        let pl = Places { home: home.clone(), path_env: "/nonexistent".into(), os: "macos".into(), ..Default::default() };
+        let r = report_with(&broken, &pl, &Choices::new(), ("", ""));
+        let py = r.runtimes.iter().find(|x| x.kind == "python").unwrap();
+        assert!(py.note.contains("cannot run") && !py.options.iter().any(|o| o.from == "the project's .venv"), "{py:?}");
+        assert!(py.fix.as_ref().is_some_and(|f| f.cmd == "python3 -m venv --clear .venv"), "{:?}", py.fix);
+    }
     #[test]
     fn zsh_startup_files_do_not_take_the_chosen_runtime_away() {
         if !Path::new("/bin/zsh").exists() { return }

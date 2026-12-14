@@ -99,9 +99,15 @@ pub struct Server {
     remote: Option<(String, String)>,
     next: AtomicI64,
     pending: Arc<Mutex<HashMap<i64, oneshot::Sender<Result<Value, String>>>>>,
-    /// what the server was last told about each open file: (version, its text then): (0.9.1) an edit goes to it as
+    /// what the server was last told about each open file (its version and text then): (0.9.1) an edit goes to it as
     /// the range that changed when it can take that (TextDocumentSyncKind.Incremental), the whole text otherwise
-    docs: Mutex<HashMap<String, (i32, String)>>,
+    docs: Mutex<HashMap<String, Doc>>,
+    /// (0.9.1 review) how many sends to a server on another machine were lost when last looked (remote::proc_lost):
+    /// a lost edit would leave its copy wrong for good, so every open file is sent whole again after one
+    lost_seen: std::sync::atomic::AtomicU64,
+    /// (0.9.1 review) per edit-making request (formatting, rename, code actions) in flight: the file and its version
+    /// when it was sent; edits that come for an older text are refused or pinned to the version they were made for
+    asked: Arc<Mutex<HashMap<i64, (String, i32, &'static str)>>>,
     pub label: &'static str,
     /// stopped by Tern (idle, project closed): its end is no crash
     stopping: std::sync::atomic::AtomicBool,
@@ -122,6 +128,19 @@ fn map_uris(v: Value, f: &dyn Fn(&str) -> Option<String>) -> Value {
         x => x,
     }
 }
+/// What a server was told about one open file.
+struct Doc { version: i32, text: String, lang: String,
+    /// ranged edits sent since the whole text last went (to a server on another machine: the whole text again now
+    /// and then, so a copy that went wrong somehow is put right)
+    ranged: u32, full_at: std::time::Instant }
+/// (0.9.1 review) To a server on another machine the whole text goes again after this many ranged edits or this long
+/// (cheap insurance: whatever happened on the way, its copy is the editor's text again).
+const FULL_EVERY: u32 = 200;
+const FULL_AFTER: std::time::Duration = std::time::Duration::from_secs(120);
+/// The requests whose answers are edits computed on the file's text (applied only to the text they were made for).
+const EDIT_REQUESTS: &[&str] = &["textDocument/formatting", "textDocument/rangeFormatting", "textDocument/onTypeFormatting", "textDocument/rename", "textDocument/codeAction"];
+/// What the editor says when a helper's edits came for an older text (never applied: they would corrupt the file).
+pub const STALE_EDIT: &str = "The file changed while the language helper worked: nothing was changed, try again";
 pub(crate) fn frame(msg: &Value) -> Vec<u8> { let b = msg.to_string(); format!("Content-Length: {}\r\n\r\n{b}", b.len()).into_bytes() }
 
 /// (0.9.1) The one edit that turns `old` into `new`, as `didChange` sends it to a server that takes ranges: what the
@@ -163,6 +182,38 @@ fn positions(t: &str, a: usize, b: usize) -> ((u32, u32), (u32, u32)) {
     }
 }
 
+/// (0.9.1 review) An answer with edits, for the version of the file it was asked at (`v`; `now`: the file's version
+/// when it came): formatting and rename made for an older text are refused; a rename's and code actions' edits of
+/// that file are pinned to `v` (a `changes` entry becomes a versioned `documentChanges` one), so applying them later
+/// checks the version (`Hub::edit_fits`).
+pub fn answer_for_version(method: &str, r: &mut Value, uri: &str, v: i32, now: Option<i32>) -> Result<Value, String> {
+    let moved = now != Some(v);
+    match method {
+        "textDocument/codeAction" => { if let Some(a) = r.as_array_mut() { for x in a.iter_mut() { if x.get("edit").is_some() { pin_version(&mut x["edit"], uri, v); } } } Ok(r.take()) }
+        _ if moved => Err(STALE_EDIT.to_string()),
+        "textDocument/rename" => { pin_version(r, uri, v); Ok(r.take()) }
+        _ => Ok(r.take()),
+    }
+}
+/// A workspace edit's edits of `uri` say they were made for version `v` (other files' edits: no version, as sent).
+pub fn pin_version(edit: &mut Value, uri: &str, v: i32) {
+    if !edit.is_object() { return }
+    let mut dc = edit["documentChanges"].as_array().cloned().unwrap_or_default();
+    for d in dc.iter_mut() { if d.get("edits").is_some() && d["textDocument"]["uri"] == uri && d["textDocument"]["version"].is_null() { d["textDocument"]["version"] = json!(v); } }
+    if let Some(ch) = edit["changes"].as_object().cloned() {
+        for (u, e) in ch { dc.push(json!({"textDocument": {"uri": u, "version": if u == uri { json!(v) } else { Value::Null }}, "edits": e})); }
+        if let Some(o) = edit.as_object_mut() { o.remove("changes"); }
+    }
+    if !dc.is_empty() { edit["documentChanges"] = Value::Array(dc); }
+}
+/// The files a workspace edit changes and the version each names (None: no version).
+pub fn edit_versions(edit: &Value) -> Vec<(String, Option<i64>)> {
+    let mut out: Vec<(String, Option<i64>)> = vec![];
+    for u in edit["changes"].as_object().into_iter().flat_map(|o| o.keys()) { out.push((path_of(u), None)); }
+    for d in edit["documentChanges"].as_array().into_iter().flatten() { if d.get("edits").is_some() { if let Some(u) = d["textDocument"]["uri"].as_str() { out.push((path_of(u), d["textDocument"]["version"].as_i64())); } } }
+    out
+}
+
 impl Server {
     fn send(&self, msg: Value) {
         // to a server on another Mac: its own paths
@@ -172,6 +223,10 @@ impl Server {
     pub fn notify(&self, method: &str, params: Value) { self.send(json!({"jsonrpc": "2.0", "method": method, "params": params})); }
     pub fn request(&self, method: &str, params: Value) -> oneshot::Receiver<Result<Value, String>> {
         let id = self.next.fetch_add(1, Ordering::Relaxed); let (tx, rx) = oneshot::channel();
+        if let (Some(m), Some(u)) = (EDIT_REQUESTS.iter().find(|m| **m == method), params["textDocument"]["uri"].as_str()) {
+            let v = self.docs.lock().unwrap().get(u).map(|d| d.version);
+            if let Some(v) = v { self.asked.lock().unwrap().insert(id, (u.to_string(), v, m)); }
+        }
         self.pending.lock().unwrap().insert(id, tx);
         self.send(json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}));
         rx
@@ -182,16 +237,40 @@ impl Server {
     pub fn sync(&self, path: &str, lang_id: &str, text: &str) {
         let uri = uri_of(path);
         let mut d = self.docs.lock().unwrap();
+        // (0.9.1 review) a send to a server on another machine was lost (the connection dropped): its copies may be
+        // wrong, so each open file is opened again with its whole text (a lost didOpen or didClose is put right too)
+        if let Some((_, tid)) = &self.remote {
+            let lost = super::remote::proc_lost(tid);
+            if self.lost_seen.swap(lost, Ordering::Relaxed) != lost {
+                for (u, doc) in d.iter_mut() {
+                    doc.version += 1; doc.ranged = 0; doc.full_at = std::time::Instant::now();
+                    self.notify("textDocument/didClose", json!({"textDocument": {"uri": u}}));
+                    self.notify("textDocument/didOpen", json!({"textDocument": {"uri": u, "languageId": doc.lang, "version": doc.version, "text": doc.text}}));
+                }
+            }
+        }
         match d.get_mut(&uri) {
-            None => { d.insert(uri.clone(), (1, text.to_string())); self.notify("textDocument/didOpen", json!({"textDocument": {"uri": uri, "languageId": lang_id, "version": 1, "text": text}})); }
-            Some((v, old)) if old.as_str() != text => {
-                let change = if self.incremental() { text_change(old, text) } else { None };
-                *v += 1; let nv = *v; *old = text.to_string();
+            None => { d.insert(uri.clone(), Doc { version: 1, text: text.to_string(), lang: lang_id.to_string(), ranged: 0, full_at: std::time::Instant::now() }); self.notify("textDocument/didOpen", json!({"textDocument": {"uri": uri, "languageId": lang_id, "version": 1, "text": text}})); }
+            Some(doc) if doc.text != text => {
+                let full_due = self.remote.is_some() && (doc.ranged >= FULL_EVERY || doc.full_at.elapsed() >= FULL_AFTER);
+                let change = if self.incremental() && !full_due { text_change(&doc.text, text) } else { None };
+                doc.version += 1; let nv = doc.version; doc.text = text.to_string();
+                if change.is_some() { doc.ranged += 1; } else { doc.ranged = 0; doc.full_at = std::time::Instant::now(); }
                 let changes = match change { Some(c) => json!([c]), None => json!([{"text": text}]) };
                 self.notify("textDocument/didChange", json!({"textDocument": {"uri": uri, "version": nv}, "contentChanges": changes}));
             }
             _ => {}
         }
+    }
+    /// The version this file has now with the server (None: not open there).
+    pub fn version_of(&self, path: &str) -> Option<i32> { self.docs.lock().unwrap().get(&uri_of(path)).map(|d| d.version) }
+    /// (0.9.1 review) Whether edits this server made for a file apply to the editor's `text`: its copy is `text` and,
+    /// when the edits name the version they were made for, that is the current one. A file the server does not have
+    /// open: true (it read the disk).
+    pub fn edits_fit(&self, path: &str, text: &str, version: Option<i64>) -> bool {
+        let d = self.docs.lock().unwrap();
+        let Some(doc) = d.get(&uri_of(path)) else { return true };
+        doc.text == text && version.is_none_or(|v| v == doc.version as i64)
     }
     /// Whether it takes edits as ranges (`textDocumentSync` 2, alone or as `change`); before it answered `initialize`,
     /// or with 1 (Full): the whole text.
@@ -307,7 +386,12 @@ impl Hub {
         let mut g = KNOWN.lock().unwrap(); let m = g.get_or_insert_with(HashMap::new);
         let key = format!("{root}::{}", base.group);
         match m.get(&key) {
-            Some(Some(v)) => v.iter().filter_map(|x| super::lsp_recipes::recipe(x)).map(|r| Lang { lang: r.group, lang_id: base.lang_id, group: r.group, label: r.label }).collect(),
+            Some(Some(v)) => {
+                // (0.9.1 review) Ruff turned On in Settings → Language servers runs there too without the project's config
+                let mut v = v.clone();
+                if base.group == "py" && super::lsp_recipes::user_on("ruff") && !v.iter().any(|x| x == "ruff") { v.push("ruff".into()); }
+                v.iter().filter_map(|x| super::lsp_recipes::recipe(x)).map(|r| Lang { lang: r.group, lang_id: base.lang_id, group: r.group, label: r.label }).collect()
+            }
             Some(None) => vec![],
             None => {
                 m.insert(key.clone(), None);
@@ -499,9 +583,9 @@ impl Hub {
         let pending: Arc<Mutex<HashMap<i64, oneshot::Sender<Result<Value, String>>>>> = Default::default();
         let rid = remote.as_ref().map(|r| r.0.clone());
         let pid = child.as_ref().map(|c| c.id());
-        let srv = Arc::new(Server { stdin: Mutex::new(stdin), child: Mutex::new(child), remote, next: AtomicI64::new(1), pending: pending.clone(), docs: Default::default(), label: info.label, stopping: Default::default(), group: info.group, pid, caps: Mutex::new(Value::Null), settings });
+        let srv = Arc::new(Server { stdin: Mutex::new(stdin), child: Mutex::new(child), remote, next: AtomicI64::new(1), pending: pending.clone(), docs: Default::default(), lost_seen: Default::default(), asked: Default::default(), label: info.label, stopping: Default::default(), group: info.group, pid, caps: Mutex::new(Value::Null), settings });
         // read the server's messages
-        let (s2, tx2, key2, me) = (Arc::downgrade(&srv), tx.clone(), key.clone(), self.clone());
+        let (s2, tx2, key2, me, asked) = (Arc::downgrade(&srv), tx.clone(), key.clone(), self.clone(), srv.asked.clone());
         std::thread::spawn(move || {
             let mut r = BufReader::new(stdout);
             loop {
@@ -513,7 +597,12 @@ impl Hub {
                 let m = match &rid { Some(id) => map_uris(m, &|u| u.strip_prefix("file:///").map(|r| format!("file:///tern-remote/{id}/{r}"))), None => m };
                 let method = m["method"].as_str().unwrap_or("");
                 if let (Some(id), "") = (m["id"].as_i64(), method) { // a response
-                    if let Some(w) = pending.lock().unwrap().remove(&id) { let _ = w.send(if m.get("error").is_some() { Err(m["error"]["message"].as_str().unwrap_or("error").to_string()) } else { Ok(m["result"].clone()) }); }
+                    let ctx = asked.lock().unwrap().remove(&id);
+                    if let Some(w) = pending.lock().unwrap().remove(&id) { let _ = w.send(if m.get("error").is_some() { Err(m["error"]["message"].as_str().unwrap_or("error").to_string()) } else {
+                        let mut r = m["result"].clone();
+                        // (0.9.1 review) edits made for an older text than the editor's are never applied
+                        match ctx { Some((uri, v, method)) => { let now = s2.upgrade().and_then(|s| s.docs.lock().unwrap().get(&uri).map(|d| d.version)); answer_for_version(method, &mut r, &uri, v, now) } None => Ok(r) }
+                    }); }
                     continue
                 }
                 if method == "textDocument/publishDiagnostics" { if let Ok(p) = serde_json::from_value::<lsp_types::PublishDiagnosticsParams>(m["params"].clone()) {
@@ -590,6 +679,13 @@ impl Hub {
             }
         }
         let _ = tx.unbounded_send(Event::Status(key.to_string(), String::new(), Status::Stopped));
+    }
+    /// (0.9.1 review) Whether a helper's edits of an open file apply to the editor's `text`: every server that has it
+    /// open was told this text (no edit waits to be sent), and a version the edits name is one a server has now.
+    /// False: the edits were made for an older text; applying them would corrupt the file.
+    pub fn edit_fits(&self, path: &str, text: &str, version: Option<i64>) -> bool {
+        let all: Vec<Arc<Server>> = self.servers.lock().unwrap().values().filter(|s| s.has(path)).cloned().collect();
+        all.iter().all(|s| s.edits_fit(path, text, None)) && version.is_none_or(|_| all.is_empty() || all.iter().any(|s| s.edits_fit(path, text, version)))
     }
     /// The running server for a file of any project (the deepest project folder that holds it).
     pub fn server_of(&self, path: &str) -> Option<Arc<Server>> {

@@ -36,7 +36,7 @@ pub enum Install {
 #[derive(Clone, Copy, Debug)]
 pub struct Asset { pub os: &'static str, pub arch: &'static str, pub url: &'static str, pub sha256: &'static str, pub pack: Pack, pub bin: &'static str }
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Pack { Gz, Zip, TarGz }
+pub enum Pack { Gz, Zip, TarGz, /** (0.9.1) the file itself (a .jar): kept as it is, at `bin` */ File }
 /// A program a server needs, and the oldest version that works.
 #[derive(Clone, Copy, Debug)]
 pub struct Runtime { pub cmd: &'static str, pub name: &'static str, pub min: (u32, u32), pub url: &'static str }
@@ -97,7 +97,7 @@ pub const RECIPES: &[Recipe] = &[
     Recipe { group: "py", language: "Python", label: "basedpyright", bins: &[("basedpyright-langserver", &["--stdio"]), ("pyright-langserver", &["--stdio"])], install: Install::Pip("basedpyright"), runtime: Some(PYTHON), note: "0.5–1.5 GB; checks open files only" },
     // (0.9.1) Ruff next to basedpyright for Python (lint diagnostics, Quick Fix, organize imports, formatting): `ruff
     // server`, the project's own Ruff first (its virtualenv's, the version its config is written for), else Tern's
-    Recipe { group: "ruff", language: "Python (lint, fixes, format)", label: "Ruff", bins: &[("ruff", &["server"])], install: Install::Pip("ruff"), runtime: Some(PYTHON), note: "under 0.1 GB; only in Python projects that use Ruff or no other formatter" },
+    Recipe { group: "ruff", language: "Python (lint, fixes, format)", label: "Ruff", bins: &[("ruff", &["server"])], install: Install::Pip("ruff"), runtime: Some(PYTHON), note: "under 0.1 GB; only in Python projects that configure Ruff, unless turned on" },
     Recipe { group: "go", language: "Go", label: "gopls", bins: &[("gopls", &[])], install: Install::Go("golang.org/x/tools/gopls"), runtime: Some(GO), note: "0.2–0.5 GB" },
     Recipe { group: "rs", language: "Rust", label: "rust-analyzer", bins: &[("rust-analyzer", &[])], install: Install::Rustup("rust-analyzer", RA), runtime: None, note: "the heaviest: 1.5–3 GB on a medium workspace, more on big ones" },
     Recipe { group: "java", language: "Java", label: "Eclipse JDT LS", bins: &[("jdtls", &[])], install: Install::Download(JDTLS), runtime: Some(JAVA), note: "0.8–1.5 GB (Java's own memory limit 1 GB)" },
@@ -142,19 +142,31 @@ pub fn lang_of(path: &str) -> Option<(&'static str, &'static str)> {
 /// Servers a project gets in addition to the file's own: Laravel LSP for PHP and Blade files when `artisan` is there.
 pub fn extra_groups(root: &str, path: &str) -> Vec<&'static str> {
     let is_php = path.ends_with(".php");
-    if (path.ends_with(".py") || path.ends_with(".pyi")) && uses_ruff(Path::new(root)) { return vec!["ruff"] }
+    if (path.ends_with(".py") || path.ends_with(".pyi")) && (uses_ruff(Path::new(root)) || user_on("ruff")) { return vec!["ruff"] }
     if is_php && !path.ends_with(".blade.php") && Path::new(root).join("artisan").is_file() { vec!["laravel"] } else { vec![] }
 }
-/// (0.9.1) Whether a Python project gets Ruff next to its type checker: it configures Ruff (pyproject's [tool.ruff],
-/// ruff.toml), or it configures no other formatter or linter (Black, autopep8, YAPF, flake8), as VS Code's Ruff
-/// extension is the default for new Python projects.
+/// (0.9.1) Whether a Python project gets Ruff next to its type checker by itself: it configures Ruff (pyproject's
+/// [tool.ruff], ruff.toml, .ruff.toml). Any other project only when the user turned Ruff on (Settings → Language
+/// servers, `user_on`): it was started (and set up with pip) for every Python project without a formatter's config.
 pub fn uses_ruff(root: &Path) -> bool {
     let py = std::fs::read_to_string(root.join("pyproject.toml")).unwrap_or_default();
-    if py.contains("[tool.ruff") || root.join("ruff.toml").is_file() || root.join(".ruff.toml").is_file() { return true }
-    let cfg = std::fs::read_to_string(root.join("setup.cfg")).unwrap_or_default() + &std::fs::read_to_string(root.join("tox.ini")).unwrap_or_default();
-    let other = ["[tool.black]", "[tool.autopep8]", "[tool.yapf]"].iter().any(|t| py.contains(t)) || ["[flake8]", "[pep8]", "[pycodestyle]", "[yapf]"].iter().any(|t| cfg.contains(t)) || [".flake8", ".style.yapf"].iter().any(|f| root.join(f).is_file());
-    !other
+    py.contains("[tool.ruff") || root.join("ruff.toml").is_file() || root.join(".ruff.toml").is_file()
 }
+/// Helpers that run only where a project asks for them (Ruff) and that the user turned on for every project
+/// (Settings → Language servers: the window says so with `set_user_on`).
+/// (tests: each test thread its own, as tests run side by side)
+#[cfg(not(test))] static USER_ON: Mutex<Vec<String>> = Mutex::new(Vec::new());
+#[cfg(test)] thread_local! { static USER_ON: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) }; }
+pub fn set_user_on(groups: &[String]) {
+    #[cfg(not(test))] { *USER_ON.lock().unwrap() = groups.to_vec(); }
+    #[cfg(test)] USER_ON.with(|u| *u.borrow_mut() = groups.to_vec());
+}
+pub fn user_on(group: &str) -> bool {
+    #[cfg(not(test))] { USER_ON.lock().unwrap().iter().any(|g| g == group) }
+    #[cfg(test)] { USER_ON.with(|u| u.borrow().iter().any(|g| g == group)) }
+}
+/// A helper off unless the project asks for it (Ruff without its config): Settings shows it Off for this project.
+pub fn off_by_default(group: &str, root: &Path) -> bool { group == "ruff" && !uses_ruff(root) }
 
 // ---------------------------------------------------------------------------------------------------- places
 pub fn home() -> String { std::env::var("HOME").unwrap_or_default() }
@@ -368,7 +380,10 @@ fn jdtls(root: &str, dir: &Path, java_home: &str) -> Result<Start, String> {
     let config = if home_dir.join(config).is_dir() { config } else if cfg!(target_os = "macos") { "config_mac" } else { "config_linux" };
     let args = ["-Declipse.application=org.eclipse.jdt.ls.core.id1", "-Dosgi.bundles.defaultStartLevel=4", "-Declipse.product=org.eclipse.jdt.ls.core.product", "-Xmx1G", "--add-modules=ALL-SYSTEM", "--add-opens", "java.base/java.util=ALL-UNNAMED", "--add-opens", "java.base/java.lang=ALL-UNNAMED", "-jar"]
         .iter().map(|s| s.to_string()).chain([launcher.to_string_lossy().to_string(), "-configuration".into(), home_dir.join(config).to_string_lossy().to_string(), "-data".into(), data_dir(dir, root)]).collect();
-    Ok(Start { bin: jdk.join("bin/java"), args, env: vec![("JAVA_HOME".into(), jdk.to_string_lossy().to_string()), ("PATH".into(), login_path())], ..Default::default() })
+    // (0.9.1) Microsoft's java-debug, once Tern set it up on this machine: jdtls loads it (as VS Code's Java extension
+    // does) and starts the debugger of a Java debug session (core/dap_adapters.rs)
+    let init = crate::core::dap_adapters::java_debug_jar().map(|j| json!({"bundles": [j.to_string_lossy()]}));
+    Ok(Start { bin: jdk.join("bin/java"), args, init, env: vec![("JAVA_HOME".into(), jdk.to_string_lossy().to_string()), ("PATH".into(), login_path())], ..Default::default() })
 }
 /// jdtls's workspace folder for a project (in Tern's folder, one per project).
 fn data_dir(dir: &Path, root: &str) -> String { use std::hash::{Hash, Hasher}; let mut h = std::collections::hash_map::DefaultHasher::new(); root.hash(&mut h); dir.join("java-data").join(format!("{:x}", h.finish())).to_string_lossy().to_string() }
@@ -424,7 +439,8 @@ pub struct PyEnv { pub interpreter: PathBuf, pub venv: PathBuf }
 /// The project's virtualenv, the way VS Code and Zed find it: `.venv` (uv, poetry in-project, `python -m venv`),
 /// `venv`, `env`, then Poetry's own folder for the project (pyproject's name).
 pub fn python_env(root: &Path, home: &str) -> Option<PyEnv> {
-    let interp = |v: &Path| ["bin/python", "bin/python3", "Scripts/python.exe"].iter().map(|b| v.join(b)).find(|p| p.is_file() || p.is_symlink());
+    // (0.9.1) a link whose interpreter is gone (Python upgraded or removed) is not an environment
+    let interp = |v: &Path| ["bin/python", "bin/python3", "Scripts/python.exe"].iter().map(|b| v.join(b)).find(|p| p.is_file());
     for name in [".venv", "venv", "env", ".env"] {
         let v = root.join(name);
         if v.join("pyvenv.cfg").is_file() || (name != ".env" && v.join("bin").is_dir()) { if let Some(i) = interp(&v) { return Some(PyEnv { interpreter: i, venv: v }) } }
@@ -440,6 +456,29 @@ pub fn python_env(root: &Path, home: &str) -> Option<PyEnv> {
         let mut found: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with(&format!("{norm}-")))).collect();
         found.sort();
         if let Some(v) = found.pop() { if let Some(i) = interp(&v) { return Some(PyEnv { interpreter: i, venv: v }) } }
+    }
+    None
+}
+
+/// (0.9.1) Whether a virtualenv's interpreter can run: what it links to is there and runnable (no process is
+/// started); remembered for a few seconds (a terminal opening, a task, a status check ask it often).
+pub fn python_runs(interp: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    static CACHE: Mutex<Option<HashMap<PathBuf, (std::time::Instant, bool)>>> = Mutex::new(None);
+    if let Some((at, ok)) = CACHE.lock().unwrap().get_or_insert_with(HashMap::new).get(interp) { if at.elapsed() < std::time::Duration::from_secs(10) { return *ok } }
+    let ok = std::fs::metadata(interp).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0);
+    CACHE.lock().unwrap().get_or_insert_with(HashMap::new).insert(interp.to_path_buf(), (std::time::Instant::now(), ok));
+    ok
+}
+/// A project's virtualenv folder whose interpreter cannot run (a link to a Python that is gone): (its folder, why).
+pub fn broken_venv(root: &Path) -> Option<(PathBuf, String)> {
+    for name in [".venv", "venv", "env"] {
+        let v = root.join(name);
+        if !v.join("pyvenv.cfg").is_file() { continue }
+        let Some(i) = ["bin/python", "bin/python3"].iter().map(|b| v.join(b)).find(|p| p.is_symlink() || p.exists()) else { continue };
+        if python_runs(&i) { return None }
+        let to = std::fs::read_link(&i).map(|t| format!(" (it links to {}, which is not there)", t.display())).unwrap_or_default();
+        return Some((v, format!("The project's {name} cannot run: its Python is gone{to}. Terminals and tasks do not use it; make it again (python3 -m venv --clear {name}, or uv venv)")))
     }
     None
 }
@@ -612,10 +651,11 @@ fn unpack_into(r: &Recipe, a: &Asset, file: &Path, new: &Path, dir: &Path, cance
         Pack::Gz => { let mut d = flate2::read::GzDecoder::new(std::fs::File::open(file).map_err(|e| e.to_string())?); let p = new.join(a.bin); if let Some(pd) = p.parent() { let _ = std::fs::create_dir_all(pd); } let mut w = std::fs::File::create(&p).map_err(|e| e.to_string())?; std::io::copy(&mut d, &mut w).map_err(|e| e.to_string())?; }
         Pack::Zip => unzip(std::fs::File::open(file).map_err(|e| e.to_string())?, new, cancel)?,
         Pack::TarGz => run("tar", &["-xzf", &file.to_string_lossy(), "-C", &new.to_string_lossy()], new, &[("PATH", login_path())], cancel).map(|_| ())?,
+        Pack::File => { let p = new.join(a.bin); if let Some(pd) = p.parent() { let _ = std::fs::create_dir_all(pd); } std::fs::copy(file, &p).map_err(|e| e.to_string())?; }
     }
     if cancel.load(std::sync::atomic::Ordering::Relaxed) { return Err("Cancelled".into()) }
     let bin = new.join(a.bin);
-    if bin.is_file() { use std::os::unix::fs::PermissionsExt; std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())?; }
+    if bin.is_file() { if a.pack != Pack::File { use std::os::unix::fs::PermissionsExt; std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())?; } }
     else if !bin.is_dir() { return Err(format!("The download of {} does not have {} in it: not installed", r.label, a.bin)) }
     std::fs::write(new.join(COMPLETE), a.url).map_err(|e| e.to_string())
 }
@@ -631,14 +671,20 @@ fn put_in_place(new: &Path, dest: &Path) -> Result<(), String> {
     Ok(())
 }
 /// A zip archive into a folder: files with their modes, and its symbolic links as links (Kotlin LSP's Java has
-/// some); a name or a link that would lead outside the folder is skipped.
+/// some); a name or a link that would lead outside the folder is skipped. (0.9.1) Links are followed as the system
+/// follows them, not only by their text: a link through another link (`d -> ..`, then `z -> d/..`) that ends outside
+/// is removed, and nothing is ever written through one.
 fn unzip<R: std::io::Read + std::io::Seek>(from: R, dest: &Path, cancel: &std::sync::atomic::AtomicBool) -> Result<(), String> {
     let mut z = zip::ZipArchive::new(from).map_err(|e| e.to_string())?;
+    let root = std::fs::canonicalize(dest).map_err(|e| format!("{}: {e}", dest.display()))?;
+    let mut links: Vec<PathBuf> = vec![];
     for i in 0..z.len() {
         if cancel.load(std::sync::atomic::Ordering::Relaxed) { return Err("Cancelled".into()) }
         let mut f = z.by_index(i).map_err(|e| e.to_string())?;
         let Some(rel) = f.enclosed_name() else { continue };
         let out = dest.join(rel);
+        // (where it really goes, through any links made so far)
+        if !really_inside(&root, &out) { continue }
         if f.is_dir() { let _ = std::fs::create_dir_all(&out); continue }
         if let Some(p) = out.parent() { let _ = std::fs::create_dir_all(p); }
         if f.unix_mode().is_some_and(|m| m & 0o170000 == 0o120000) {
@@ -646,13 +692,30 @@ fn unzip<R: std::io::Read + std::io::Seek>(from: R, dest: &Path, cancel: &std::s
             if !link_stays_inside(dest, &out, &target) { continue }
             let _ = std::fs::remove_file(&out);
             std::os::unix::fs::symlink(&target, &out).map_err(|e| format!("{}: {e}", out.display()))?;
+            // a link through another one that leads out: removed at once
+            if std::fs::canonicalize(&out).is_ok_and(|t| !t.starts_with(&root)) { let _ = std::fs::remove_file(&out); continue }
+            links.push(out);
             continue
         }
+        // (never written through a link: a link in its place is replaced by the file)
+        if std::fs::symlink_metadata(&out).is_ok_and(|m| m.file_type().is_symlink()) { let _ = std::fs::remove_file(&out); }
         let mut w = std::fs::File::create(&out).map_err(|e| e.to_string())?;
         std::io::copy(&mut f, &mut w).map_err(|e| e.to_string())?;
         if let Some(m) = f.unix_mode() { use std::os::unix::fs::PermissionsExt; let _ = std::fs::set_permissions(&out, std::fs::Permissions::from_mode(m & 0o777)); }
     }
+    // every link once all is there: one that ends outside (or nowhere) is removed
+    for l in links { if !std::fs::canonicalize(&l).is_ok_and(|t| t.starts_with(&root)) { let _ = std::fs::remove_file(&l); } }
     Ok(())
+}
+/// Whether a path, followed through the links that exist now, stays inside `root` (canonical): its deepest existing
+/// folder is resolved by the system; one that cannot be resolved counts as outside.
+fn really_inside(root: &Path, p: &Path) -> bool {
+    let mut cur = p.parent();
+    while let Some(c) = cur {
+        if std::fs::symlink_metadata(c).is_ok() { return std::fs::canonicalize(c).is_ok_and(|x| x.starts_with(root)) }
+        cur = c.parent();
+    }
+    false
 }
 /// Whether a link at `at` to `target` (relative) points inside `root`.
 fn link_stays_inside(root: &Path, at: &Path, target: &str) -> bool {
@@ -679,7 +742,9 @@ pub fn report(root: &str, java_home: &str) -> Value {
         let f = find(r.group, root, java_home);
         // (0.9.1) a copy passed over for its version: why (Settings shows it under the row)
         let why = match &f { Ok(s) => s.note.clone(), Err(e) => e.split_once(" — ").map(|x| x.1.to_string()) };
-        json!({"group": r.group, "language": r.language, "label": r.label, "note": r.note, "found": f.as_ref().ok().map(|s| s.bin.to_string_lossy().to_string()), "missing": f.err(), "install": install_state(r.group), "why": why})
+        json!({"group": r.group, "language": r.language, "label": r.label, "note": r.note, "found": f.as_ref().ok().map(|s| s.bin.to_string_lossy().to_string()), "missing": f.err(), "install": install_state(r.group), "why": why,
+            // (0.9.1) off for this project unless the user turns it on (Ruff without the project's Ruff config)
+            "auto_off": off_by_default(r.group, Path::new(root))})
     }).collect())
 }
 
@@ -761,7 +826,7 @@ mod tests {
     #[test]
     fn the_projects_virtualenv_is_found() {
         let d = std::env::temp_dir().join(format!("tern-recipes-venv-{}", std::process::id())); let _ = std::fs::remove_dir_all(&d);
-        let mk = |p: &Path| { std::fs::create_dir_all(p.join("bin")).unwrap(); std::fs::write(p.join("pyvenv.cfg"), "home = /usr/bin\n").unwrap(); std::fs::write(p.join("bin/python"), "").unwrap(); };
+        let mk = |p: &Path| { std::fs::create_dir_all(p.join("bin")).unwrap(); std::fs::write(p.join("pyvenv.cfg"), "home = /usr/bin\n").unwrap(); std::fs::write(p.join("bin/python"), "").unwrap(); use std::os::unix::fs::PermissionsExt; std::fs::set_permissions(p.join("bin/python"), std::fs::Permissions::from_mode(0o755)).unwrap(); };
         let (a, b, c, home) = (d.join("uvproj"), d.join("plain"), d.join("poetry"), d.join("home"));
         mk(&a.join(".venv")); mk(&b.join("venv"));
         std::fs::create_dir_all(&c).unwrap(); std::fs::write(c.join("pyproject.toml"), "[tool.poetry]\nname = \"My_App\"\n").unwrap();
@@ -777,6 +842,31 @@ mod tests {
         assert_eq!(s.bin, srv.join("py/py/bin/basedpyright-langserver"));
         assert_eq!(s.settings["python"]["pythonPath"], a.join(".venv/bin/python").to_string_lossy().as_ref());
         assert_eq!(s.settings["basedpyright"]["analysis"]["diagnosticMode"], "openFilesOnly");
+        // (0.9.1 review) a .venv whose python links to an interpreter that is gone is no environment: said, never used
+        let broken = d.join("broken"); std::fs::create_dir_all(broken.join(".venv/bin")).unwrap(); std::fs::write(broken.join(".venv/pyvenv.cfg"), "version = 3.11.2\n").unwrap();
+        std::os::unix::fs::symlink("/nonexistent/python3.11", broken.join(".venv/bin/python")).unwrap();
+        assert!(python_env(&broken, &h).is_none(), "a broken link is not an interpreter");
+        assert!(broken_venv(&broken).is_some_and(|(v, why)| v == broken.join(".venv") && why.contains("/nonexistent/python3.11")));
+        assert!(broken_venv(&a).is_none() && python_runs(&a.join(".venv/bin/python")));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+    /// (0.9.1 review) Ruff starts by itself only in projects that configure it (it was set up with pip and started for
+    /// every Python project without a formatter's config); the user can turn it on for all, or off.
+    #[test]
+    fn ruff_runs_only_where_the_project_configures_it() {
+        let d = std::env::temp_dir().join(format!("tern-recipes-ruff-{}", std::process::id())); let _ = std::fs::remove_dir_all(&d);
+        let mk = |n: &str, f: &[(&str, &str)]| { let p = d.join(n); std::fs::create_dir_all(&p).unwrap(); for (k, v) in f { std::fs::write(p.join(k), v).unwrap(); } p.to_string_lossy().to_string() };
+        let plain = mk("plain", &[("pyproject.toml", "[project]\nname = \"x\"\n")]);
+        let conf = mk("conf", &[("pyproject.toml", "[tool.ruff]\nline-length = 100\n")]);
+        let toml = mk("toml", &[("ruff.toml", "")]); let dot = mk("dot", &[(".ruff.toml", "")]);
+        set_user_on(&[]);
+        assert!(extra_groups(&plain, &format!("{plain}/a.py")).is_empty(), "no Ruff config: not started");
+        for r in [&conf, &toml, &dot] { assert_eq!(extra_groups(r, &format!("{r}/a.py")), vec!["ruff"], "{r}"); }
+        assert!(off_by_default("ruff", Path::new(&plain)) && !off_by_default("ruff", Path::new(&conf)) && !off_by_default("py", Path::new(&plain)));
+        set_user_on(&["ruff".to_string()]);
+        assert_eq!(extra_groups(&plain, &format!("{plain}/a.py")), vec!["ruff"], "turned on: every Python project");
+        assert!(extra_groups(&plain, &format!("{plain}/a.js")).is_empty());
+        set_user_on(&[]);
         let _ = std::fs::remove_dir_all(&d);
     }
     /// The install flow into a folder of its own: npm (a stand-in npm), a download checked against its SHA-256 (a
@@ -1002,9 +1092,49 @@ mod tests {
         assert_eq!(std::fs::read_link(out.join("k/bin/alias")).unwrap(), Path::new("real"));
         assert_eq!(std::fs::read_to_string(out.join("k/legal/LICENSE")).unwrap(), "#!/bin/sh\n");
         assert!(std::fs::symlink_metadata(out.join("k/evil")).is_err(), "a link out of the folder is not made");
+        // (0.9.1 review) a link through another link: its text stays inside, where it leads does not
+        let mut buf = std::io::Cursor::new(vec![]);
+        { let mut z = zip::ZipWriter::new(&mut buf); let o = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+          z.add_symlink("k/d1", "..", o).unwrap(); z.add_symlink("k/z", "d1/..", o).unwrap();
+          z.start_file("k/z/pwned", o.unix_permissions(0o644)).unwrap(); std::io::Write::write_all(&mut z, b"x").unwrap();
+          z.finish().unwrap(); }
+        let f2 = d.join("b.zip"); std::fs::write(&f2, buf.into_inner()).unwrap();
+        let box_ = d.join("box"); let out2 = box_.join("out"); std::fs::create_dir_all(&out2).unwrap();
+        unzip(std::fs::File::open(&f2).unwrap(), &out2, &std::sync::atomic::AtomicBool::new(false)).unwrap();
+        assert!(!box_.join("pwned").exists() && !d.join("pwned").exists(), "nothing written outside through chained links");
+        assert!(!std::fs::symlink_metadata(out2.join("k/z")).is_ok_and(|m| m.file_type().is_symlink()), "the link that leads out is removed (its file lands inside)");
+        assert_eq!(std::fs::read_link(out2.join("k/d1")).unwrap(), Path::new(".."), "one that stays inside is kept");
         let sum = sha256_of(&f, &std::sync::atomic::AtomicBool::new(false)).unwrap();
         assert_eq!(sum, hex::encode(sha2::Sha256::digest(std::fs::read(&f).unwrap())));
         let _ = std::fs::remove_dir_all(&d);
+    }
+    /// (0.9.1 review) A release file kept as it is (java-debug's jar, Pack::File) is installed checked, never made
+    /// runnable; once Tern has java-debug, the Java helper (jdtls) is started with it as a bundle.
+    #[test]
+    fn jdtls_loads_java_debug_once_it_is_here() {
+        let d = std::env::temp_dir().join(format!("tern-recipes-jdbg-{}", std::process::id())); let _ = std::fs::remove_dir_all(&d);
+        let (dir, jdk, proj) = (d.join("servers"), d.join("jdk"), d.join("proj"));
+        for x in [&dir, &proj] { std::fs::create_dir_all(x).unwrap(); }
+        let jar = b"PK fake jar";
+        let assets = leak_asset(&d.join("plugin.jar"), jar, Pack::File, "com.microsoft.java.debug.plugin-9.9.9.jar");
+        let fake = Recipe { group: "fakejd", language: "Java", label: "java-debug", bins: &[], install: Install::Download(assets), runtime: None, note: "" };
+        let p = install(&fake, &dir, "/usr/bin:/bin", &std::sync::atomic::AtomicBool::new(false), &|_| {}).unwrap();
+        assert_eq!(std::fs::read(&p).unwrap(), jar);
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o111, 0, "a jar is not made runnable");
+        // jdtls: its launcher here, a JDK 21
+        std::fs::create_dir_all(dir.join("java/plugins")).unwrap(); std::fs::write(dir.join("java/plugins/org.eclipse.equinox.launcher_1.7.0.jar"), "").unwrap(); std::fs::write(dir.join("java").join(COMPLETE), "").unwrap();
+        std::fs::create_dir_all(jdk.join("bin")).unwrap(); std::fs::write(jdk.join("bin/java"), "#!/bin/sh\necho 'openjdk version \"21.0.2\" 2024-01-16' >&2\n").unwrap(); std::fs::set_permissions(jdk.join("bin/java"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let root = proj.to_string_lossy().to_string();
+        let dbg = crate::core::dap_adapters::dir().join("java-debug");
+        let _ = std::fs::remove_dir_all(&dbg);
+        assert!(jdtls(&root, &dir, &jdk.to_string_lossy()).unwrap().init.is_none(), "no java-debug yet: no bundle");
+        let real = crate::core::dap_adapters::adapter("java").unwrap();
+        let Install::Download(ra) = real.recipe.install else { panic!() };
+        std::fs::create_dir_all(&dbg).unwrap(); std::fs::write(dbg.join(ra[0].bin), jar).unwrap(); std::fs::write(dbg.join(COMPLETE), "").unwrap();
+        let st = jdtls(&root, &dir, &jdk.to_string_lossy()).unwrap();
+        assert_eq!(st.init.unwrap()["bundles"], json!([dbg.join(ra[0].bin).to_string_lossy()]), "java-debug is a bundle of jdtls");
+        let _ = std::fs::remove_dir_all(&dbg); let _ = std::fs::remove_dir_all(&d);
     }
     /// 0.9.1: Cancel stops a set-up even while another project waits for it (closing a project only takes one waiter
     /// off).

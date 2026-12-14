@@ -56,8 +56,9 @@ pub const DEFAULTS: &[(&str, &str, &[&str])] = &[
     // (0.9.1) debugging (ui/debugui.rs, the Run menu): IntelliJ's keys here (Tern classic gets them where they were
     // free), VS Code's and Zed's in their presets; the second keys without F-keys are the same in every preset:
     // ⌃⌥D start / continue, ⌃⌥⇧D stop, ⌃⌥R restart, ⌃⌥S step over, ⌃⌥T step into, ⌃⌥⇧T step out, ⌃⌥⇧P pause,
-    // ⌃⌥K toggle breakpoint, ⌃⌥V evaluate
-    ("Debug", "Start Debugging / Continue", &["ctrl+d", "ctrl+alt+d"]), ("Resume", "Continue (Resume Program)", &["meta+alt+r"]), ("Pause", "Pause Program", &["ctrl+alt+shift+p"]),
+    // ⌃⌥K toggle breakpoint, ⌃⌥V evaluate. IntelliJ's ⌃D (Debug) only in the JetBrains preset: elsewhere ⌃D is macOS's
+    // "delete forward" in text (TEXT_CTRL_KEYS)
+    ("Debug", "Start Debugging / Continue", &["ctrl+alt+d"]), ("Resume", "Continue (Resume Program)", &["meta+alt+r"]), ("Pause", "Pause Program", &["ctrl+alt+shift+p"]),
     ("StepOver", "Step Over", &["f8", "ctrl+alt+s"]), ("StepInto", "Step Into", &["f7", "ctrl+alt+t"]), ("StepOut", "Step Out", &["shift+f8", "ctrl+alt+shift+t"]),
     ("Stop", "Stop Debugging", &["meta+f2", "ctrl+alt+shift+d"]), ("Rerun", "Restart Debugging", &["ctrl+alt+r"]),
     ("ToggleLineBreakpoint", "Toggle Breakpoint", &["meta+f8", "ctrl+alt+k"]), ("EvaluateExpression", "Evaluate Expression", &["alt+f8", "ctrl+alt+v"]),
@@ -118,6 +119,8 @@ const JETBRAINS: &[(&str, &[&str])] = &[
     ("QuickJavaDoc", &["ctrl+j", "f1"]), ("CodeCompletion", &["ctrl+space", "alt+escape"]),
     ("FindUsages", &["alt+f7", "ctrl+alt+u"]), ("RenameElement", &["shift+f6", "ctrl+alt+n"]), ("GotoNextError", &["f2", "ctrl+alt+e"]), ("GotoPreviousError", &["shift+f2", "ctrl+alt+shift+e"]),
     ("ActivateTerminalToolWindow", &["alt+f12", "ctrl+`"]), ("Tern.ToggleClaude", &["meta+escape", "meta+2"]),
+    // (0.9.1) IntelliJ's macOS keymap: Debug is ⌃D (Run ⌃R)
+    ("Debug", &["ctrl+d", "ctrl+alt+d"]),
     // (add a cursor: also double-tap ⌥ and hold it, then ↑ / ↓, as in IntelliJ)
 ];
 const SUBLIME: &[(&str, &[&str])] = &[
@@ -156,6 +159,10 @@ const ZED: &[(&str, &[&str])] = &[
     ("QuickImplementations", &[]), ("EditorToggleCase", &[]), ("Tern.Transpose", &["ctrl+t"]), ("HideAllWindows", &["shift+escape"]), ("ToggleBookmark", &[]), ("ShowBookmarks", &[]),
 ];
 
+/// (0.9.1) The ⌃-letter keys of macOS's (and Emacs') text editing (⌃A line start, ⌃B / ⌃F back / forward, ⌃D delete
+/// forward, ⌃E line end, ⌃H delete back, ⌃K kill, ⌃N / ⌃P line down / up, ⌃O open line, ⌃T transpose, ⌃V page down,
+/// ⌃Y yank): a new action never takes one in a preset whose editor does not bind it there itself.
+pub const TEXT_CTRL_KEYS: &[&str] = &["ctrl+a", "ctrl+b", "ctrl+d", "ctrl+e", "ctrl+f", "ctrl+h", "ctrl+k", "ctrl+n", "ctrl+o", "ctrl+p", "ctrl+t", "ctrl+v", "ctrl+y"];
 /// Keys macOS keeps for itself: never in a preset, and refused when you record one. (⌘` too, except in Tern classic,
 /// which keeps it for Toggle Claude as before.)
 pub const RESERVED: &[(&str, &str)] = &[
@@ -343,6 +350,27 @@ mod tests {
             for (id, _) in table.iter() { assert!(DEFAULTS.iter().any(|d| d.0 == *id), "{name}: unknown action {id}"); }
             if ["vscode", "jetbrains"].contains(p) { assert!(holder(&m, "meta+`").is_none(), "{name}: ⌘` is the system's"); }
         }
+    }
+    /// (0.9.1) ⌃D started debugging in Tern classic (and Sublime's preset), so it no longer deleted forward in the
+    /// editor: a ⌃-letter text key of macOS is never newly taken, except where that preset's editor binds it itself
+    /// (IntelliJ's ⌃D Debug; VS Code's, Sublime's and Zed's ⌃T is Transpose, the same as macOS's).
+    #[test]
+    fn text_ctrl_keys_stay_text_keys() {
+        let old: HashSet<String> = BEFORE_PRESETS.iter().flat_map(|(_, ks)| ks.iter().map(|k| canon(k))).collect();
+        let own: &[(&str, &str, &str)] = &[("jetbrains", "ctrl+d", "Debug"), ("vscode", "ctrl+t", "Tern.Transpose"), ("sublime", "ctrl+t", "Tern.Transpose"), ("zed", "ctrl+t", "Tern.Transpose")];
+        for (p, name, _) in PRESETS {
+            let m = build_for(p, &HashMap::new());
+            for k in TEXT_CTRL_KEYS {
+                let Some(id) = holder(&m, k) else { continue };
+                if *p == "classic" { assert!(old.contains(*k), "Tern classic: {k} is newly taken by {id} (a text key)"); continue }
+                assert!(own.contains(&(p, k, id)) || old.contains(*k), "{name}: {k} is taken by {id}, which its editor does not bind there");
+            }
+        }
+        let c = build_for("classic", &HashMap::new());
+        assert_eq!(holder(&c, "ctrl+d"), None, "⌃D deletes forward in Tern classic");
+        assert_eq!(holder(&c, "ctrl+alt+d"), Some("Debug"));
+        assert_eq!(holder(&build_for("jetbrains", &HashMap::new()), "ctrl+d"), Some("Debug"), "IntelliJ's macOS keymap");
+        for p in ["vscode", "sublime", "zed"] { assert_ne!(holder(&build_for(p, &HashMap::new()), "ctrl+d"), Some("Debug"), "{p}"); }
     }
     /// (0.9.1) the everyday editor actions: each editor's own keys in its preset (research-ide.md section 1), none
     /// where the editor has none, and Tern classic only gains keys nobody had (IntelliJ's, where it has one).

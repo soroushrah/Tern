@@ -30,6 +30,11 @@ const CODELLDB: &[Asset] = &[
     Asset { os: "linux", arch: "x86_64", url: "https://github.com/vadimcn/codelldb/releases/download/v1.12.3/codelldb-linux-x64.vsix", sha256: "1cd7f386598022b51a5b93b9ffa23e812b23f519cfe1833384ec4bef4bfd1be1", pack: Pack::Zip, bin: "extension/adapter/codelldb" },
 ];
 
+/// (0.9.1) Microsoft's java-debug (the Eclipse JDT LS plugin VS Code's Java debugger is), from Maven Central
+/// (`com.microsoft.java:com.microsoft.java.debug.plugin:0.53.1`, about 3 MB): its SHA-256 computed from the file whose
+/// SHA-1 Maven Central publishes (dfc433d62cbb5bb71cfe87f1ee5363c549dccc92). The language helper loads it.
+const JAVA_DEBUG: &[Asset] = &[Asset { os: "", arch: "", url: "https://repo1.maven.org/maven2/com/microsoft/java/com.microsoft.java.debug.plugin/0.53.1/com.microsoft.java.debug.plugin-0.53.1.jar", sha256: "4f4778d452a6a0665536f43ce4e32403a24be6593336b80dc85a322912859e24", pack: Pack::File, bin: "com.microsoft.java.debug.plugin-0.53.1.jar" }];
+
 /// One debugger: its id, its name, the launch.json `type`s it serves, how Tern sets it up (an lsp_recipes recipe,
 /// installed into Tern's debuggers folder) and what a big set-up downloads (asked first).
 #[derive(Clone, Copy, Debug)]
@@ -45,7 +50,15 @@ pub const ADAPTERS: &[Adapter] = &[
         recipe: Recipe { group: "delve", language: "Go", label: "Delve", bins: &[("dlv", &[])], install: Install::Go("github.com/go-delve/delve/cmd/dlv"), runtime: Some(GO), note: "" }, big: Some("Delve (built with Go, about 25 MB of downloads)") },
     Adapter { id: "lldb", label: "LLDB (lldb-dap)", language: "Rust / C / C++ / Swift", types: &["lldb-dap", "lldb", "codelldb", "cppdbg", "cppvsdbg", "swift", "rust"],
         recipe: Recipe { group: "codelldb", language: "Rust / C / C++", label: "CodeLLDB", bins: &[], install: Install::Download(CODELLDB), runtime: None, note: "" }, big: Some("CodeLLDB (about 50 MB, 180 MB once unpacked)") },
+    // (0.9.1) Java: java-debug inside the Java language helper (Eclipse JDT LS), which starts its debugger for a session
+    Adapter { id: "java", label: "Java Debugger (java-debug)", language: "Java", types: &["java"],
+        recipe: Recipe { group: "java-debug", language: "Java", label: "java-debug", bins: &[], install: Install::Download(JAVA_DEBUG), runtime: None, note: "" }, big: None },
 ];
+/// (0.9.1) java-debug's jar here, once set up (the Java language helper is started with it).
+pub fn java_debug_jar() -> Option<PathBuf> { adapter("java").and_then(|a| lsp_recipes::tern_copy(&a.recipe, &dir())) }
+/// What a Java configuration needs that only the window can give: the language helper's debugger. Said when one
+/// reaches the machine without it (Claude's tool, a launch.json started without a window).
+pub const JAVA_HOWTO: &str = "Java debugging starts from the Debug panel or the Run menu of a Tern window, with the project's Java helper (Eclipse JDT LS) running: Tern asks it for the debugger (Microsoft's java-debug). To debug a program started elsewhere, run it with the debugger on port 5005 (Run tasks) and use \"Java: attach to port 5005\"";
 pub fn adapter(id: &str) -> Option<&'static Adapter> { ADAPTERS.iter().find(|a| a.id == id) }
 /// The debugger of a launch.json `type` (None: Tern has none for it, said plainly by `prepare`).
 pub fn adapter_for_type(ty: &str) -> Option<&'static Adapter> { ADAPTERS.iter().find(|a| a.types.contains(&ty)) }
@@ -55,6 +68,18 @@ pub fn dir() -> PathBuf {
     if let Ok(d) = std::env::var("TERN_DEBUGGERS_DIR") { return d.into() }
     if cfg!(test) { return std::env::temp_dir().join(format!("tern-test-debuggers-{}", std::process::id())) }
     PathBuf::from(lsp_recipes::home()).join(".tern/debuggers")
+}
+/// (0.9.1) Where "build and debug" puts the programs it builds (`${ternOut}`): in Tern's own folder of this user
+/// (`~/.tern/debug/builds/<project>`, only theirs), never a folder other users of the machine share (a program there
+/// could be swapped by another user between its build and its run), one folder per project (two projects' main.c never
+/// overwrite each other's program).
+pub fn builds_dir(root: &str) -> PathBuf {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new(); root.trim_end_matches('/').hash(&mut h);
+    let base = if let Ok(d) = std::env::var("TERN_DEBUG_DIR") { PathBuf::from(d).join("builds") }
+        else if cfg!(test) { std::env::temp_dir().join(format!("tern-test-debug-builds-{}", std::process::id())) }
+        else { PathBuf::from(lsp_recipes::home()).join(".tern/debug/builds") };
+    base.join(format!("{:016x}", h.finish()))
 }
 /// A program found on a PATH.
 pub fn on_path(path_env: &str, bin: &str) -> Option<PathBuf> { path_env.split(':').filter(|d| !d.is_empty()).map(|d| Path::new(d).join(bin)).find(|p| p.is_file()) }
@@ -102,6 +127,7 @@ pub fn find_in(id: &str, dir: &Path, path_env: &str) -> Result<Launch, Missing> 
         "go" => match own.or_else(|| on_path(path_env, "dlv")) { Some(dlv) => Ok(Launch { bin: dlv, args: vec!["dap".into(), "--listen=127.0.0.1:{port}".into()], tcp: true, label: a.label.into() }), None => {
             if on_path(path_env, "go").is_none() { return Err(Missing::Manual(format!("Go is needed for Delve — Install Go ({})", GO.url))) }
             Err(Missing::Install { adapter: a.id, big: a.big }) } },
+        "java" => match own { Some(jar) => Ok(Launch { bin: jar, args: vec![], tcp: true, label: a.label.into() }), None => Err(Missing::Install { adapter: a.id, big: a.big }) },
         "lldb" => {
             if let Some(b) = mac_lldb_dap().or_else(|| path_lldb_dap(path_env)) { return Ok(Launch { bin: b, args: vec![], tcp: false, label: "LLDB (lldb-dap)".into() }) }
             if let Some(c) = own { return Ok(Launch { bin: c, args: vec!["--port".into(), "{port}".into()], tcp: true, label: "CodeLLDB".into() }) }
@@ -208,11 +234,11 @@ pub fn launch_json(root: &Path) -> Result<Vec<Config>, String> {
     let v: Value = serde_json::from_str(&strip_jsonc(&text)).map_err(|e| format!(".vscode/launch.json does not read as JSON: {e}"))?;
     Ok(v["configurations"].as_array().map(|a| a.iter().filter(|c| c.is_object()).map(|c| Config { name: c["name"].as_str().unwrap_or("(no name)").to_string(), source: "launch.json".into(), lang: lang_of_type(c["type"].as_str().unwrap_or("")).into(), json: c.clone() }).collect()).unwrap_or_default())
 }
-fn lang_of_type(t: &str) -> &'static str { match adapter_for_type(t).map(|a| a.id) { Some("js") => "js", Some("py") => "py", Some("php") => "php", Some("go") => "go", Some("lldb") => "c", _ => "" } }
+fn lang_of_type(t: &str) -> &'static str { match adapter_for_type(t).map(|a| a.id) { Some("js") => "js", Some("py") => "py", Some("php") => "php", Some("go") => "go", Some("lldb") => "c", Some("java") => "java", _ => "" } }
 /// The language of a file, for its debugger (None: one Tern cannot debug).
 pub fn lang_of_file(path: &str) -> Option<&'static str> {
     let ext = Path::new(path).extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
-    Some(match ext.as_str() { "js" | "mjs" | "cjs" | "jsx" | "ts" | "mts" | "cts" | "tsx" => "js", "py" => "py", "php" => "php", "go" => "go", "rs" => "rs", "c" | "cc" | "cpp" | "cxx" | "m" | "mm" | "h" | "hpp" => "c", "swift" => "swift", _ => return None })
+    Some(match ext.as_str() { "js" | "mjs" | "cjs" | "jsx" | "ts" | "mts" | "cts" | "tsx" => "js", "py" => "py", "php" => "php", "go" => "go", "rs" => "rs", "c" | "cc" | "cpp" | "cxx" | "m" | "mm" | "h" | "hpp" => "c", "swift" => "swift", "java" => "java", _ => return None })
 }
 
 /// The configurations Tern makes for a project by itself (from what it has: package.json, Python files, artisan,
@@ -273,6 +299,12 @@ pub fn auto_configs(root: &Path, file: Option<&str>) -> Vec<Config> {
         let cc = if [".cpp", ".cc", ".cxx", ".mm"].iter().any(|e| f.ends_with(e)) { "c++" } else { "cc" };
         add("C/C++: build and debug current file".into(), "c", json!({"type": "lldb-dap", "ternBuild": [cc, "-g", "-O0", "${file}", "-o", "${ternOut}/${fileBasenameNoExtension}"], "program": "${ternOut}/${fileBasenameNoExtension}", "args": [], "cwd": "${fileDirname}"}));
     }
+    // (0.9.1) Java: the current file's main class (resolved by the Java helper when it starts), or a program already
+    // running with the debugger on port 5005 (the Run tasks' "Run with the debugger")
+    if flang == Some("java") || has("pom.xml") || has("build.gradle") || has("build.gradle.kts") {
+        if flang == Some("java") { add("Java: current file".into(), "java", json!({"type": "java", "request": "launch", "mainClass": "", "cwd": "${workspaceFolder}", "console": "internalConsole"})); }
+        add("Java: attach to port 5005".into(), "java", json!({"type": "java", "request": "attach", "hostName": "localhost", "port": 5005}));
+    }
     // Swift packages
     if let Ok(t) = std::fs::read_to_string(root.join("Package.swift")) {
         let re = regex::Regex::new(r#"\.(?:executableTarget|executable)\s*\(\s*name:\s*"([^"]+)""#).unwrap();
@@ -295,7 +327,7 @@ pub struct Ctx { pub root: String, pub file: Option<String>, pub line: Option<u3
 impl Ctx {
     pub fn new(root: &str, file: Option<&str>) -> Ctx {
         Ctx { root: root.trim_end_matches('/').to_string(), file: file.map(str::to_string), line: None, selection: None, home: lsp_recipes::home(), env: std::env::vars().collect(),
-            out: std::env::temp_dir().join("tern-debug-builds").to_string_lossy().to_string() }
+            out: builds_dir(root).to_string_lossy().to_string() }
     }
     fn var(&self, name: &str) -> Result<String, String> {
         let file = || self.file.clone().ok_or_else(|| format!("${{{name}}} needs a file open in the editor"));
@@ -361,7 +393,6 @@ pub fn prepare(cfg: &Value, ctx: &Ctx, path_env: &str) -> Result<Prepared, Strin
     let adapter = match adapter_for_type(&ty) {
         Some(x) => x.id.to_string(),
         None if custom.is_some() || server.is_some() => "custom".to_string(),
-        None if ty == "java" => return Err("Java debugging is not in Tern yet: run the app with \"Run with the debugger on port 5005\" (Run tasks) and attach IntelliJ or VS Code to it".into()),
         None if ty.is_empty() => return Err("This configuration has no \"type\"".into()),
         None => return Err(format!("Tern has no debugger for \"type\": \"{ty}\" (it has: Node, Python, PHP, Go, Rust / C / C++ / Swift)")),
     };
@@ -387,6 +418,8 @@ pub fn prepare(cfg: &Value, ctx: &Ctx, path_env: &str) -> Result<Prepared, Strin
             if request == "launch" && a.get("program").is_none() && a.get("module").is_none() && a.get("code").is_none() { return Err("A Python configuration needs \"program\", \"module\" or \"code\"".into()) }
         }
         "php" => { check_xdebug = a.get("program").is_some(); if a.get("port").is_none() { a["port"] = json!(9003); } }
+        // the language helper's debugger, reached on the port it gave the window (java_debug_args)
+        "java" => { if server.is_none() { return Err(JAVA_HOWTO.into()) } }
         "go" => {
             if a.get("mode").is_none() { a["mode"] = json!(if request == "attach" { "local" } else { "debug" }); }
             if request == "launch" && a.get("program").is_none() { a["program"] = json!(ctx.root); }
@@ -413,6 +446,34 @@ pub fn python_for(root: &str, path_env: &str) -> Option<PathBuf> {
     if let Some(e) = lsp_recipes::python_env(Path::new(root), &lsp_recipes::home()) { return Some(e.interpreter) }
     on_path(path_env, "python3")
 }
+/// (0.9.1) The main class a Java launch debugs, from what the Java helper lists (`vscode.java.resolveMainClass`:
+/// [{mainClass, projectName, filePath}]): the configuration's own `mainClass`, else the open file's, else the only
+/// one. (main class, project name)
+pub fn java_pick_main(cfg: &Value, mains: &Value, file: Option<&str>) -> Result<(String, String), String> {
+    let list = mains.as_array().cloned().unwrap_or_default();
+    if let Some(m) = cfg["mainClass"].as_str().filter(|m| !m.is_empty()) {
+        let project = cfg["projectName"].as_str().map(str::to_string).or_else(|| list.iter().find(|x| x["mainClass"] == m).and_then(|x| x["projectName"].as_str().map(str::to_string))).unwrap_or_default();
+        return Ok((m.to_string(), project))
+    }
+    let pick = file.and_then(|f| list.iter().find(|m| m["filePath"].as_str() == Some(f))).or(if list.len() == 1 { list.first() } else { None })
+        .ok_or_else(|| if list.is_empty() { "No main class in this project: open the file with main() (and let the Java helper finish importing the project)".to_string() } else { format!("Several main classes ({}): open the file whose main() to debug, or set \"mainClass\" in .vscode/launch.json", list.iter().filter_map(|m| m["mainClass"].as_str()).collect::<Vec<_>>().join(", ")) })?;
+    Ok((pick["mainClass"].as_str().unwrap_or("").to_string(), pick["projectName"].as_str().unwrap_or("").to_string()))
+}
+/// (0.9.1) A Java configuration made ready for java-debug (window side, ui/debugui.rs): the port of the debugger the
+/// Java helper started (`vscode.java.startDebugSession`, on the project's machine); for a launch its main class and
+/// project, its class path (`vscode.java.resolveClasspath`: [modulePaths, classPaths]) and its Java
+/// (`vscode.java.resolveJavaExecutable`). Attach needs none of them.
+pub fn java_debug_args(cfg: &Value, port: u16, main: Option<(String, String)>, classpath: &Value, java_exec: Option<&str>) -> Value {
+    let mut c = cfg.clone();
+    c["debugServer"] = json!(port);
+    if c["request"].as_str() == Some("attach") { if c.get("hostName").is_none() { c["hostName"] = json!("localhost"); } return c }
+    if let Some((m, p)) = main { c["mainClass"] = json!(m); c["projectName"] = json!(p); }
+    if c["classPaths"].is_null() { c["classPaths"] = classpath[1].clone(); }
+    if c["modulePaths"].is_null() { c["modulePaths"] = classpath[0].clone(); }
+    if let Some(j) = java_exec.filter(|j| !j.is_empty()) { if c.get("javaExec").is_none() { c["javaExec"] = json!(j); } }
+    for (k, v) in [("args", json!("")), ("vmArgs", json!("")), ("console", json!("internalConsole")), ("encoding", json!("UTF-8"))] { if c.get(k).is_none() { c[k] = v; } }
+    c
+}
 /// From cargo's JSON messages (`--message-format=json`), the program it built that the configuration means: the
 /// only one, or the one its `filter` (name, kind) picks.
 pub fn cargo_program(json_lines: &str, filter: &Value) -> Result<String, String> {
@@ -432,13 +493,79 @@ pub fn cargo_program(json_lines: &str, filter: &Value) -> Result<String, String>
         many => Err(format!("cargo built several programs: {} — add \"filter\": {{\"name\": …, \"kind\": …}} to \"cargo\"", many.iter().map(|h| h.1.clone()).collect::<Vec<_>>().join(", "))),
     }
 }
-/// A configuration for launch.json, ready to save (Add Configuration…): Tern's own made into the user's.
+/// A configuration for launch.json, ready to save (Add Configuration…): Tern's own made into the user's. (0.9.1) The
+/// file is never written anew: the configuration goes into its "configurations" list as text (a comma after the
+/// last one, the list's own indentation), so the user's comments, order and layout stay exactly as they were. One of
+/// the same name already there: the file as it is. A file whose list Tern cannot find for certain: an error, nothing
+/// written.
 pub fn launch_json_with(existing: Option<&str>, cfg: &Value) -> Result<String, String> {
-    let mut v: Value = match existing { Some(t) if !t.trim().is_empty() => serde_json::from_str(&strip_jsonc(t)).map_err(|e| format!(".vscode/launch.json does not read as JSON: {e}"))?, _ => json!({"version": "0.2.0", "configurations": []}) };
-    if !v["configurations"].is_array() { v["configurations"] = json!([]); }
+    let Some(text) = existing.filter(|t| !t.trim().is_empty()) else {
+        return Ok(serde_json::to_string_pretty(&json!({"version": "0.2.0", "configurations": [cfg]})).unwrap_or_default() + "\n")
+    };
+    let v: Value = serde_json::from_str(&strip_jsonc(text)).map_err(|e| format!(".vscode/launch.json does not read as JSON: {e}"))?;
     let name = cfg["name"].as_str().unwrap_or("");
-    if let Some(a) = v["configurations"].as_array_mut() { if !a.iter().any(|c| c["name"].as_str() == Some(name)) { a.push(cfg.clone()); } }
-    Ok(serde_json::to_string_pretty(&v).unwrap_or_default() + "\n")
+    if v["configurations"].as_array().is_some_and(|a| a.iter().any(|c| c["name"].as_str() == Some(name))) { return Ok(text.to_string()) }
+    let unsafe_ = || ".vscode/launch.json has a shape Tern cannot add to without changing it: add the configuration there yourself (Tern never rewrites the file)".to_string();
+    let t = jsonc_tokens(text);
+    if t.first().map(|x| x.c) != Some('{') || !v.is_object() { return Err(unsafe_()) }
+    let close_of = |open: usize| -> Option<usize> { let mut d = 0i32; for (i, x) in t.iter().enumerate().skip(open) { match x.c { '{' | '[' => d += 1, '}' | ']' => { d -= 1; if d == 0 { return Some(i) } } _ => {} } } None };
+    // the top-level "configurations": [ … ]
+    let mut d = 0i32; let mut list: Option<usize> = None;
+    for (i, x) in t.iter().enumerate() {
+        match x.c { '{' | '[' => d += 1, '}' | ']' => d -= 1, '"' if d == 1 && &text[x.at..x.end] == "\"configurations\"" && t.get(i + 1).is_some_and(|y| y.c == ':') => { if t.get(i + 2).is_some_and(|y| y.c == '[') { list = Some(i + 2); } else { return Err(unsafe_()) } break } _ => {} }
+    }
+    let out = match list {
+        Some(open) => { let close = close_of(open).ok_or_else(unsafe_)?; append_member(text, &t, open, close, &indent_block(&serde_json::to_string_pretty(cfg).unwrap_or_default(), "")) }
+        // no list yet: one is added to the top-level object
+        None => { let close = close_of(0).ok_or_else(unsafe_)?; append_member(text, &t, 0, close, &format!("\"configurations\": [\n{{IND}}  {}\n{{IND}}]", indent_block(&serde_json::to_string_pretty(cfg).unwrap_or_default(), "  "))) }
+    };
+    // what was written must read as the same file plus the new configuration
+    let check: Value = serde_json::from_str(&strip_jsonc(&out)).map_err(|_| unsafe_())?;
+    let mut want = v.clone(); if !want["configurations"].is_array() { want["configurations"] = json!([]); }
+    if let Some(a) = want["configurations"].as_array_mut() { a.push(cfg.clone()); }
+    if check != want { return Err(unsafe_()) }
+    Ok(out)
+}
+/// A significant piece of JSONC text (outside comments): a string (`c` is '"', `at..end` the whole literal), else one
+/// character.
+struct Tok { at: usize, end: usize, c: char }
+fn jsonc_tokens(s: &str) -> Vec<Tok> {
+    let b = s.as_bytes(); let mut out = vec![]; let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'"' => { let st = i; i += 1; while i < b.len() && b[i] != b'"' { if b[i] == b'\\' { i += 1; } i += 1; } i += 1; out.push(Tok { at: st, end: i.min(b.len()), c: '"' }); }
+            b'/' if b.get(i + 1) == Some(&b'/') => { while i < b.len() && b[i] != b'\n' { i += 1; } }
+            b'/' if b.get(i + 1) == Some(&b'*') => { i += 2; while i + 1 < b.len() && !(b[i] == b'*' && b[i + 1] == b'/') { i += 1; } i += 2; }
+            c if c.is_ascii_whitespace() => i += 1,
+            c => { out.push(Tok { at: i, end: i + 1, c: c as char }); i += 1; }
+        }
+    }
+    out
+}
+/// The white space a line starts with (the line `at` is on).
+fn line_indent(s: &str, at: usize) -> &str { let st = s[..at].rfind('\n').map(|i| i + 1).unwrap_or(0); let l = &s[st..]; &l[..l.len() - l.trim_start_matches([' ', '\t']).len()] }
+/// Every line after the first moved right by `ind` (a pretty-printed value placed at an indentation).
+fn indent_block(v: &str, ind: &str) -> String { v.lines().enumerate().map(|(i, l)| if i == 0 { l.to_string() } else { format!("{{IND}}{ind}{l}") }).collect::<Vec<_>>().join("\n") }
+/// `item` added as the last member of the list or object from token `open` to token `close`: a comma after the
+/// current last one (unless it has one), the item on a line of its own at the members' indentation (`{IND}` in
+/// `item` is that indentation); comments stay where they are.
+fn append_member(s: &str, t: &[Tok], open: usize, close: usize, item: &str) -> String {
+    let last = &t[close - 1];
+    let empty = close - 1 == open;
+    let close_ind = line_indent(s, t[close].at).to_string();
+    // the members' indentation: the first member's, when it starts a line of its own; else the closing line's + 2
+    let first_line = |at: usize| s[..at].rfind('\n').map(|i| i + 1).unwrap_or(0);
+    let ind = if !empty && s[first_line(t[open + 1].at)..t[open + 1].at].trim().is_empty() { line_indent(s, t[open + 1].at).to_string() } else { format!("{close_ind}  ") };
+    let item = item.replace("{IND}", &ind);
+    let comma = if empty || last.c == ',' { "" } else { "," };
+    let line_end = s[last.end..].find('\n').map(|i| last.end + i).unwrap_or(s.len());
+    if t[close].at < line_end || line_end == s.len() {
+        // the list closes on the same line: the item before its bracket, the bracket on a line of its own
+        format!("{}{comma}{}\n{ind}{item}\n{close_ind}{}", &s[..last.end], &s[last.end..t[close].at].trim_end(), &s[t[close].at..])
+    } else {
+        // after the last member's line (a comment at its end stays with it)
+        format!("{}{comma}{}\n{ind}{item}{}", &s[..last.end], &s[last.end..line_end], &s[line_end..])
+    }
 }
 
 #[cfg(test)]
@@ -494,6 +621,76 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    /// (0.9.1 review) Add Configuration… puts the configuration into launch.json's list as text: the user's comments,
+    /// trailing commas, order and layout stay exactly as they were (the whole file was written anew, comments lost).
+    #[test]
+    fn add_configuration_keeps_the_users_comments() {
+        let cfg = json!({"type": "debugpy", "request": "launch", "name": "Python: current file", "program": "${file}"});
+        let parsed = |t: &str| serde_json::from_str::<Value>(&strip_jsonc(t)).unwrap();
+        let file = "{\n  // my notes about this project\n  \"version\": \"0.2.0\",\n  \"configurations\": [\n    /* the server */\n    {\n      \"type\": \"node\", // old name\n      \"request\": \"launch\",\n      \"name\": \"Server\",\n      \"program\": \"${workspaceFolder}/a.js\" // the entry\n    } // last one\n  ],\n  \"compounds\": []\n}\n";
+        let out = launch_json_with(Some(file), &cfg).unwrap();
+        for c in ["// my notes about this project", "/* the server */", "// old name", "// the entry", "// last one"] { assert!(out.contains(c), "{c} kept:\n{out}"); }
+        assert!(out.starts_with("{\n  // my notes about this project\n  \"version\": \"0.2.0\",\n  \"configurations\": [\n    /* the server */\n    {"), "the start as it was:\n{out}");
+        assert!(out.contains("    }, // last one\n    {\n      \"type\": \"debugpy\""), "after the last one, at its indentation:\n{out}");
+        let v = parsed(&out); assert_eq!(v["configurations"].as_array().unwrap().len(), 2); assert_eq!(v["configurations"][1], cfg); assert_eq!(v["compounds"], json!([]));
+        // a trailing comma already there; an empty list; a list on one line; no list yet; already there
+        let out = launch_json_with(Some("{\"configurations\": [\n  {\"name\": \"A\", \"type\": \"node\"},\n],}"), &cfg).unwrap();
+        assert_eq!(parsed(&out)["configurations"][1]["name"], "Python: current file"); assert!(!out.contains(",,"), "{out}");
+        let out = launch_json_with(Some("{\n  \"version\": \"0.2.0\",\n  \"configurations\": [] // none yet\n}"), &cfg).unwrap();
+        assert!(out.contains("// none yet") && parsed(&out)["configurations"][0] == cfg, "{out}");
+        let out = launch_json_with(Some("// mine\n{\"version\": \"0.2.0\"}"), &cfg).unwrap();
+        assert!(out.starts_with("// mine\n") && parsed(&out)["configurations"][0] == cfg && parsed(&out)["version"] == "0.2.0", "{out}");
+        assert_eq!(launch_json_with(Some(&out), &cfg).unwrap(), out, "the same name: the file as it is");
+        // none: a new file; one that does not parse: an error, nothing written
+        assert_eq!(parsed(&launch_json_with(None, &cfg).unwrap())["configurations"][0], cfg);
+        assert!(launch_json_with(Some("{ \"configurations\": [ "), &cfg).is_err());
+        assert!(launch_json_with(Some("[1, 2]"), &cfg).is_err(), "not an object: never rewritten");
+    }
+    /// (0.9.1 review) Java: Microsoft's java-debug, pinned on Maven Central with its SHA-256 (no question: about 3 MB),
+    /// loaded by the Java helper; configurations for a Java file (its main class) and for attaching to port 5005; the
+    /// helper's answers make the launch (main class of the open file, its class path, its Java) and the session reaches
+    /// the debugger on the port the helper gave. Without a window (no port) it says how to start one.
+    #[test]
+    fn java_debugging_goes_through_the_java_helper() {
+        let a = adapter_for_type("java").unwrap();
+        assert_eq!((a.id, a.big), ("java", None));
+        let Install::Download(assets) = a.recipe.install else { panic!("a download") };
+        assert!(assets[0].url.starts_with("https://repo1.maven.org/maven2/com/microsoft/java/com.microsoft.java.debug.plugin/") && assets[0].sha256.len() == 64 && assets[0].pack == Pack::File && assets[0].bin.ends_with(".jar"), "{:?}", assets[0]);
+        assert_eq!(lang_of_file("/p/src/Main.java"), Some("java"), "breakpoints in Java files");
+        let d = tmp("java"); std::fs::write(d.join("pom.xml"), "<project/>").unwrap();
+        let file = d.join("src/main/java/app/Main.java").to_string_lossy().to_string();
+        let cs = auto_configs(&d, Some(&file));
+        let launch = cs.iter().find(|c| c.name == "Java: current file").expect("launch the current file").json.clone();
+        let attach = cs.iter().find(|c| c.name == "Java: attach to port 5005").expect("attach to 5005").json.clone();
+        assert!(auto_configs(&d, None).iter().any(|c| c.name == "Java: attach to port 5005") && !auto_configs(&d, None).iter().any(|c| c.name == "Java: current file"));
+        let ctx = Ctx::new(&d.to_string_lossy(), Some(&file));
+        assert_eq!(prepare(&launch, &ctx, "").unwrap_err(), JAVA_HOWTO, "no port: started from a window");
+        // the helper's answers
+        let mains = json!([{"mainClass": "app.Main", "projectName": "app", "filePath": file}, {"mainClass": "app.Tool", "projectName": "app", "filePath": "/elsewhere/Tool.java"}]);
+        assert_eq!(java_pick_main(&launch, &mains, Some(&file)).unwrap(), ("app.Main".to_string(), "app".to_string()));
+        assert!(java_pick_main(&launch, &mains, Some("/p/Other.java")).unwrap_err().contains("app.Main, app.Tool"), "several: said");
+        assert!(java_pick_main(&launch, &json!([]), None).unwrap_err().contains("No main class"));
+        assert_eq!(java_pick_main(&json!({"mainClass": "app.Tool"}), &mains, None).unwrap().1, "app");
+        let full = java_debug_args(&launch, 41234, Some(("app.Main".into(), "app".into())), &json!([["/m"], ["/p/target/classes", "/r/lib.jar"]]), Some("/jdk/bin/java"));
+        assert_eq!((full["debugServer"].clone(), full["mainClass"].clone(), full["projectName"].clone()), (json!(41234), json!("app.Main"), json!("app")));
+        assert_eq!((full["classPaths"].clone(), full["modulePaths"].clone(), full["javaExec"].clone(), full["console"].clone()), (json!(["/p/target/classes", "/r/lib.jar"]), json!(["/m"]), json!("/jdk/bin/java"), json!("internalConsole")));
+        let p = prepare(&full, &ctx, "").unwrap();
+        assert_eq!((p.adapter.as_str(), p.server, p.request.as_str()), ("java", Some(41234), "launch"));
+        assert!(p.args.get("debugServer").is_none() && p.args["mainClass"] == "app.Main");
+        let at = prepare(&java_debug_args(&attach, 41235, None, &Value::Null, None), &ctx, "").unwrap();
+        assert_eq!((at.request.as_str(), at.server, at.args["port"].clone(), at.args["hostName"].clone()), ("attach", Some(41235), json!(5005), json!("localhost")));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+    /// (0.9.1 review) Programs built for debugging go into this user's own folder (one per project), never a folder
+    /// every user of the machine shares.
+    #[test]
+    fn debug_builds_go_to_the_users_own_folder() {
+        let (a, b) = (builds_dir("/p/one"), builds_dir("/p/two"));
+        assert_ne!(a, b, "one folder per project"); assert_eq!(builds_dir("/p/one/"), a);
+        assert!(!a.starts_with(std::env::temp_dir().join("tern-debug-builds")));
+        let c = Ctx::new("/p/one", Some("/p/one/main.c"));
+        assert_eq!(c.text("${ternOut}").unwrap(), a.to_string_lossy());
+    }
     #[test]
     fn jsonc_keeps_strings_and_drops_trailing_commas() {
         assert_eq!(strip_jsonc(r#"{"a": "x // y", /* c */ "b": [1, 2,], }"#).replace(' ', ""), r#"{"a":"x//y","b":[1,2]}"#);

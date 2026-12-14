@@ -28,7 +28,7 @@ impl Workspace {
         if self.saved.settings.download_ask { self.download_to(paths, cx); return }
         let dir = self.download_dir();
         let plan = downloads::plan(&paths, &dir);
-        self.download_run(plan, dir, cx);
+        self.download_run(plan, dir, false, cx);
     }
     /// Download to…: where, asked each time (a name for one file; a folder for several or a folder).
     pub fn download_to(&mut self, paths: Vec<String>, cx: &mut Context<Self>) {
@@ -42,7 +42,7 @@ impl Workspace {
                 // the save panel asked before replacing a file there: its answer stands
                 if let Ok(Ok(Some(p))) = rx.await {
                     let (dir, name) = (p.parent().map(|d| d.to_string_lossy().to_string()).unwrap_or_default(), p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default());
-                    if !dir.is_empty() && !name.is_empty() { let _ = w.update(cx, |w, cx| w.download_run(vec![(src, Some(name))], dir, cx)); }
+                    if !dir.is_empty() && !name.is_empty() { let _ = w.update(cx, |w, cx| w.download_run(vec![(src, Some(name))], dir, true, cx)); }
                 }
             }).detach();
             return
@@ -51,18 +51,20 @@ impl Workspace {
         cx.spawn(async move |w, cx| {
             if let Ok(Ok(Some(dirs))) = rx.await { if let Some(d) = dirs.first() {
                 let dir = d.to_string_lossy().to_string();
-                let _ = w.update(cx, |w, cx| { let plan = downloads::plan(&paths, &dir); w.download_run(plan, dir, cx); });
+                let _ = w.update(cx, |w, cx| { let plan = downloads::plan(&paths, &dir); w.download_run(plan, dir, false, cx); });
             } }
         }).detach();
     }
-    /// The files come on a thread, with progress under the tree.
-    fn download_run(&mut self, plan: Vec<(String, Option<String>)>, dir: String, cx: &mut Context<Self>) {
+    /// The files come on a thread, with progress under the tree. Each name is taken there when its download starts (a
+    /// file that appeared meanwhile is never replaced: the next free name); `replace`: the save panel asked the user
+    /// to replace the file there and they said yes.
+    fn download_run(&mut self, plan: Vec<(String, Option<String>)>, dir: String, replace: bool, cx: &mut Context<Self>) {
         let n = plan.len();
         if n == 0 { return }
         let what = if n == 1 { format!("Downloading {}", crate::core::xfer::base(&plan[0].0)) } else { format!("Downloading {n} items") };
         self.files.busy = Some((what.clone(), 0.));
         std::thread::spawn(move || {
-            let r = downloads::fetch(&plan, &dir, &|d, t| crate::core::remote::emit_db("files\u{1}progress".into(), Ok(json!({"what": what, "f": d as f64 / t.max(1) as f64}))));
+            let r = downloads::fetch_as(&plan, &dir, replace, &|d, t| crate::core::remote::emit_db("files\u{1}progress".into(), Ok(json!({"what": what, "f": d as f64 / t.max(1) as f64}))));
             crate::core::remote::emit_db("files\u{1}downloaded".into(), r.map(|paths| json!({"paths": paths, "dir": dir})));
         });
         cx.notify();

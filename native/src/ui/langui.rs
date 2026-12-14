@@ -80,6 +80,7 @@ impl Workspace {
     pub fn lang_setup(&mut self) {
         self.lsp.auto_install.store(std::env::var("TERN_NO_ENGINE").is_err(), std::sync::atomic::Ordering::Relaxed);
         *self.lsp.off_groups.lock().unwrap() = self.saved.settings.lsp_off.iter().cloned().collect();
+        crate::core::lsp_recipes::set_user_on(&self.saved.settings.lsp_on);
         let global = self.saved.settings.java_home.clone();
         let mut j = self.lsp.java_home.lock().unwrap();
         for p in &self.saved.projects { j.insert(p.root.clone(), p.java_home.clone().filter(|x| !x.is_empty()).unwrap_or_else(|| global.clone())); }
@@ -256,7 +257,11 @@ impl Workspace {
         cx.notify();
     }
     /// Settings → Language servers: a helper on or off (off: stopped now, and never started for this language).
+    /// (0.9.1) One that starts only where a project asks for it (Ruff) is turned on for every project with On, and
+    /// off everywhere with Off; neither chosen, it follows each project's config.
     pub fn set_helper_off(&mut self, group: &str, off: bool, cx: &mut Context<Self>) {
+        let on = &mut self.saved.settings.lsp_on;
+        on.retain(|g| g != group); if !off && group == "ruff" { on.push(group.to_string()); }
         let l = &mut self.saved.settings.lsp_off;
         l.retain(|g| g != group); if off { l.push(group.to_string()); }
         self.lang_setup();
@@ -408,16 +413,19 @@ impl Workspace {
         }
         let Some((_, _, v)) = self.lang.report.clone() else { return div().py(px(10.)).text_size(px(13.)).text_color(t.mu).child(if crate::core::remote::is_remote(&self.project().map(|p| p.root.clone()).unwrap_or_default()) { "Asking the other machine…" } else { "Looking for the helpers…" }).into_any_element() };
         if let Some(e) = v["error"].as_str() { return div().py(px(10.)).text_size(px(13.)).text_color(t.red).child(e.to_string()).into_any_element() }
-        let off = self.saved.settings.lsp_off.clone();
+        let off = self.saved.settings.lsp_off.clone(); let on_all = self.saved.settings.lsp_on.clone();
         // the languages of the open files first (the ones in use), then the rest in Tern's order
         let used: HashSet<&'static str> = self.editors.docs.keys().filter_map(|p| lsp::lang_info(p)).map(|i| i.group).collect();
         let mut list = v.as_array().cloned().unwrap_or_default();
         list.sort_by_key(|r| !used.contains(r["group"].as_str().unwrap_or("")));
         let rows = list.into_iter().map(|r| {
             let g = r["group"].as_str().unwrap_or("").to_string();
-            let is_off = off.contains(&g);
+            // (0.9.1) Ruff: off where the project does not configure it, unless turned on for all
+            let auto_off = r["auto_off"] == true && !on_all.contains(&g) && !off.contains(&g);
+            let is_off = off.contains(&g) || auto_off;
             let inst = &r["install"];
-            let state: (String, gpui_kit::Hsla) = if is_off { ("off".into(), t.fa) }
+            let state: (String, gpui_kit::Hsla) = if auto_off { ("off: this project does not configure Ruff ([tool.ruff] in pyproject.toml, ruff.toml); On starts it in every Python project".into(), t.fa) }
+                else if is_off { ("off".into(), t.fa) }
                 else if inst["state"] == "running" { (inst["step"].as_str().unwrap_or("setting up…").to_string(), t.amber) }
                 else if r["found"].is_string() { ("installed".into(), t.green) }
                 else if inst["state"] == "failed" { (inst["error"].as_str().unwrap_or("the set-up failed").to_string(), t.red) }
@@ -435,7 +443,7 @@ impl Workspace {
                     .when(can_install, |d| d.child(primary(t).id(SharedString::from(format!("inst-{g}"))).relative().child(probe(format!("inst-{g}"))).flex().items_center().child("Install").on_click(cx.listener(move |w, _, _, cx| w.install_helper(&g1, cx)))))
                     .when(inst["state"] == "running", |d| { let g3 = g.clone(); d.child(ghost(t).id(SharedString::from(format!("cancel-{g}"))).relative().child(probe(format!("cancel-{g}"))).flex().items_center().child("Cancel").on_click(cx.listener(move |w, _, _, cx| w.cancel_helper_setup(&g3, cx)))) })
                     .child(div().id(SharedString::from(format!("lsp-off-{g}"))).relative().child(probe(format!("lsp-off-{g}"))).cursor_pointer().h(px(26.)).px(px(12.)).flex().items_center().rounded(px(7.)).text_size(px(13.)).bg(t.island2).text_color(if is_off { t.mu } else { t.tx })
-                        .child(if is_off { "Off" } else { "On" }).on_click(cx.listener(move |w, _, _, cx| { let now_off = !w.saved.settings.lsp_off.contains(&g2); w.set_helper_off(&g2, now_off, cx); }))))
+                        .child(if is_off { "Off" } else { "On" }).on_click(cx.listener(move |w, _, _, cx| { w.set_helper_off(&g2, !is_off, cx); }))))
                 .child(div().text_size(px(12.)).text_color(t.fa).child(format!("Memory: {}", r["note"].as_str().unwrap_or(""))))
                 .when_some(r["why"].as_str().map(str::to_string), |d, why| d.child(div().text_size(px(12.)).text_color(t.mu).child(why)))
         }).collect::<Vec<_>>();
@@ -521,22 +529,39 @@ impl Workspace {
     fn format_with_helper(&mut self, path: String, srv: Arc<lsp::Server>, window: &mut Window, cx: &mut Context<Self>) {
         let Some(st) = self.editors.docs.get(&path).map(|d| d.state.clone()) else { return };
         let Some(info) = lsp::lang_info(&path) else { return };
-        srv.sync(&path, info.lang_id, &st.read(cx).text().to_string());
-        let tab = 4;
-        let rx = srv.request("textDocument/formatting", json!({"textDocument": {"uri": lsp::uri_of(&path)}, "options": {"tabSize": tab, "insertSpaces": true, "trimTrailingWhitespace": true, "insertFinalNewline": true}}));
+        let root = self.project().map(|p| p.root.clone()).unwrap_or_default();
         let label = srv.label;
+        let t0 = st.read(cx).text().to_string();
         cx.spawn_in(window, async move |w, cx| {
+            // (0.9.1 review) the file's own indentation (.editorconfig, else its lines), read where the project is
+            let (r2, p2) = (root.clone(), path.clone());
+            let indent = cx.background_executor().spawn(async move { crate::ui::runui::indent_of(&r2, &p2, &t0) }).await;
+            let Ok(Some((rx, v0))) = w.update(cx, |w, cx| {
+                let text = w.editors.docs.get(&path)?.state.read(cx).text().to_string();
+                srv.sync(&path, info.lang_id, &text);
+                let v0 = srv.version_of(&path).map(|v| v as i64);
+                Some((srv.request("textDocument/formatting", json!({"textDocument": {"uri": lsp::uri_of(&path)}, "options": indent.options()})), v0))
+            }) else { return };
             let r = rx.await;
             let _ = w.update_in(cx, |w, window, cx| match r {
+                // (0.9.1 review) typed meanwhile: the edits were made for an older text, never applied
+                Ok(Ok(_)) if !w.editors.docs.get(&path).is_some_and(|d| w.lsp.edit_fits(&path, &d.state.read(cx).text().to_string(), v0)) => w.flash(lsp::STALE_EDIT, cx),
                 Ok(Ok(v)) => { let edits: Vec<lsp_types::TextEdit> = serde_json::from_value(v).unwrap_or_default(); let n = if edits.is_empty() { 0 } else { w.edit_buffer(&path, &edits, window, cx) }; w.flash(&if n == 0 { format!("Already formatted ({label})") } else { format!("Formatted with {label}") }, cx); }
                 Ok(Err(e)) => w.flash(&e, cx),
                 Err(_) => w.flash("The language helper stopped", cx),
             });
         }).detach();
     }
+    /// (0.9.1 review) Whether a helper's workspace edit fits the open editors' texts (lsp::Hub::edit_fits for every
+    /// open file it changes).
+    pub fn lsp_edit_fits(&self, edit: &Value, cx: &gpui_kit::App) -> bool {
+        lsp::edit_versions(edit).into_iter().all(|(f, v)| match self.editors.docs.get(&f) { Some(d) => self.lsp.edit_fits(&f, &d.state.read(cx).text().to_string(), v), None => true })
+    }
     /// A workspace edit (a quick fix, a helper's `workspace/applyEdit`): open files changed in their editor (one undo
     /// each, unsaved edits kept), the others where they are. How many places changed.
     pub fn apply_workspace_edit(&mut self, edit: &Value, window: &mut Window, cx: &mut Context<Self>) -> usize {
+        // (0.9.1 review) edits made for an older text than the editor's would corrupt the file: none is applied
+        if !self.lsp_edit_fits(edit, cx) { self.flash(lsp::STALE_EDIT, cx); return 0 }
         let mut n = 0; let mut far = vec![];
         for (f, edits) in crate::core::lsp_files::edit_files(edit) { if self.editors.docs.contains_key(&f) { n += self.edit_buffer(&f, &edits, window, cx); } else { far.push((f, edits)); } }
         if !far.is_empty() {

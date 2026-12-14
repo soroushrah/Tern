@@ -418,3 +418,112 @@ When a new bug is reported and fixed, add it here in the same change.
 113. **The git and snippet actions take only free keys** (#66): ⌃⌥⇧↓ / ⌃⌥⇧↑ (Next / Previous Change), ⌘J (Insert Live
     Template) and ⌘⌥T (Surround With) in Tern classic and JetBrains; VS Code's ⌥F5 / ⇧⌥F5 with ⌃⌥⇧↓ / ↑ as the second
     key; no old key changes. Tests: `tern_classic_is_todays_keys`, `every_preset_is_safe_on_a_mac`.
+
+## Review fixes (0.9.1)
+
+114. **A language helper's copy of a file never stays wrong** (review 0.9.1): with only the edit sent (0.9.1), one edit
+    lost on the way to another machine (the connection dropped) left the helper's text wrong for good, and rename, quick
+    fixes, Organize Imports and formatting then corrupted the file. Now a lost send is counted and every open file is
+    opened there again with its whole text at the next edit; the whole text goes again after 200 edits or 2 minutes
+    anyway; edits a helper made are applied only to the text and version they were made for (formatting and rename that
+    come after the file moved on are refused, quick fixes and renames carry the version they were made for), else "The
+    file changed while the language helper worked: nothing was changed, try again". Test:
+    `a_remote_server_gets_edits_as_ranges_and_answers_call_hierarchy`.
+115. **Stage this change never corrupts the index** (review 0.9.1): a patch without context lost "no newline at end of
+    file" (HEAD `a\nb`, editor `a\nb\nc\n` was staged as `a\nbc\n`). Now the staged text is computed (the change put
+    into the index's text where HEAD's lines are) and written with `git hash-object` / `update-index --cacheinfo`,
+    keeping the file's mode; checked with real git for no final newline in HEAD, in the editor or both, changes at the
+    start and end, deletions only, CRLF files, each change alone and all in both orders. Test:
+    `staging_keeps_final_newlines_crlf_and_every_edge`.
+116. **Revert and Stage act only on the bars of the text as it is** (review 0.9.1): tapped within the 300 ms after typing,
+    or on another machine's late answer, they used lines that had moved (and could index past the end and crash). Now
+    "Changes moved, try again" and the bars are made again; the project's machine checks the change is one of the text
+    it got. Tests: `revert_and_stage_refuse_outdated_change_bars`, `outdated_changes_are_refused_never_past_the_end`.
+117. **No snippet body can hang or crash the editor** (review 0.9.1): a project's `${1:x$1}` recursed forever. A
+    placeholder inside itself is left out (VS Code), nesting deeper than 32 is text, an expansion stops at 256 KB;
+    malformed bodies stay text. "!" and other prefixes that start with a sign expand only at the start of a word; HTML's
+    set is not offered in plain PHP files; the clipboard is read only for a snippet that uses `$CLIPBOARD`. Tests:
+    `no_snippet_body_can_hang_or_crash`, `a_prefix_before_the_cursor_is_found_as_a_word`.
+118. **Local History never copies secrets or floods** (review 0.9.1): every changed file was copied, `.env` kept 30 days,
+    `storage/logs/*.log` and sessions copied on every write. Now never `.env*`, keys, certificates, credentials, logs,
+    storage / logs / tmp / cache / dependency / build folders; a gitignored file changed on disk only when it was saved
+    in Tern before; a file changed on disk at most once per 30 s (its last state); over 100 MB the oldest go at once;
+    the index is read once per project and appended to. Tests: `secrets_logs_and_gitignored_files_are_not_kept`,
+    `disk_changes_are_rate_limited_and_the_cap_prunes_at_once`.
+119. **A device sends the project's machine only what changed for the change bars and blame** (review 0.9.1): every
+    pause in typing sent the whole file. Now the edit since the text sent last (the whole text when that machine does
+    not have it), nothing for files over 2 MB. Test: `a_device_sends_only_the_edit_of_its_text`.
+120. **Enter in the completion or quick-fix list only chooses** (review 0.9.1): the editor's lists let Enter go on, so a
+    new line was typed too (after a completion; before a quick fix, which then landed on the wrong text and is now
+    refused as made for an older text). The key is taken and only the list's choice is made. Tests:
+    `enter_in_the_completion_list_only_chooses`, `problems_quick_fix_and_format_with_a_language_helper`.
+121. **Every tab close goes through the same guard** (review 0.9.1): the ✕ of a tab in the other group of a split skipped
+    ⌘W's guard, so a file of another machine with an open "which version to keep" question closed and lost the user's
+    text. Now every close (either group, ⌘W, Close Others) asks first and keeps the tab. Test:
+    `closing_a_tab_in_the_other_group_keeps_the_same_guard`.
+122. **A language helper's formatting is applied only to the text it was asked for** (review 0.9.1): Reformat on save
+    applied gopls' / clangd's edits to text typed in meanwhile (in the wrong places). Now the buffer and the helper's
+    version must be unchanged, else "Not reformatted: the file changed while its language helper was working. Save again
+    to reformat it" (Organize imports on save the same). The helper is told the file's real indentation
+    (.editorconfig, else its lines), never a fixed 4 spaces. Tests: `a_late_formatting_answer_is_not_applied`,
+    `formatting_options_follow_the_file_and_editorconfig`, `editorconfig_wins_and_the_nearest_value_counts`.
+123. **Search never lists logs or Laravel's storage; Replace never touches secrets unasked** (review 0.9.1): with
+    gitignored files searched by default, `*.log`, storage/logs, storage/app, storage/framework, bootstrap/cache and the
+    public/storage link stay out; Replace in Files leaves `.env*`, keys, certificates and credentials files unticked
+    until the user ticks them; a search stops at 300,000 files / 4 GB and the index at 1,000,000 files / 96 MB of names,
+    saying so. An older device's unticked "Include vendor & ignored files" still means .gitignore respected. Tests:
+    `logs_and_laravel_storage_are_never_listed`, `replace_in_files_leaves_secret_files_unticked`, `secret_looking_files`,
+    `a_search_stops_at_its_limit_and_says_so`, `gitignored_files_are_found_and_libraries_only_when_asked`.
+124. **A download never deletes what is there and never writes outside its folder** (review 0.9.1): the free name was
+    chosen on the window's thread and the download then deleted whatever was at that path; a remote folder's paths
+    ("/../x", a link leading out) were trusted. Now the name is taken atomically (O_EXCL / mkdir) when the download
+    starts, the next number if taken meanwhile; only plain names under the folder are written, never through a link
+    (only the save panel's own Replace replaces). Tests: `a_file_that_appeared_meanwhile_is_never_replaced`,
+    `a_promised_file_and_folder_come_from_the_other_mac_into_finders_folder`,
+    `a_downloaded_folder_never_writes_outside_itself`.
+125. **A ▶ is green only when its test passed** (review 0.9.1): "0 passed … filtered out", "no tests to run", an ignored
+    or skipped test showed green. Now a grey ▶ and "No test ran last time"; a test in a module of the program (not the
+    library) runs with `--bin`, not `--lib`. Tests: `a_run_where_no_test_ran_is_not_a_pass`, `a_run_with_no_test_is_not_green`,
+    `a_test_of_the_program_runs_with_bin_not_lib`.
+126. **Stop during a debugger's set-up or build stops it, and nothing starts after it** (review 0.9.1): Stop while
+    "Building…" / "Setting up…" only marked the session ended; the build ran on (silently, up to its end) and the
+    program was then started anyway. Now Stop gives the session a new id: the set-up is cancelled, the build (its process
+    group) ends at once, and the start under way starts nothing. Tests: `stop_while_building_ends_the_build_and_starts_nothing`.
+127. **A failed debug start leaves nothing running** (review 0.9.1): a start that failed after the debugger launched the
+    program (Django on :8000 crashing while starting) killed only the debugger, and the program kept its port. Now the
+    debugger is told `disconnect` with terminateDebuggee, then the debugger's process group and every program it
+    reported launching (`process` events) are ended. Tests: `a_failed_start_ends_what_it_launched`.
+128. **Add Configuration… never rewrites launch.json** (review 0.9.1): it parsed the file and wrote it pretty-printed,
+    losing every comment. Now the configuration is inserted as text at the end of "configurations" (a comma after the
+    last one, its indentation); a file whose list Tern cannot find for certain is not touched (said). Tests:
+    `add_configuration_keeps_the_users_comments`.
+129. **A device never asks a machine for its debugging every frame** (review 0.9.1): with an older Tern there (or no
+    link) the state request failed and was sent again on every frame. Now it is asked again after 2 s, 4 s… up to 1 min
+    (2 min for "does not know"). Tests: `a_machine_that_cannot_answer_is_not_asked_every_frame`.
+130. **Debugging keeps to its own memory and folders** (review 0.9.1): debug builds went into one /tmp folder shared by
+    every user and project (now `~/.tern/debug/builds/<project>`, mode 0700); breakpoint answers were matched by position
+    in a list that may have changed meanwhile (now by the request's own breakpoints, and an older answer never wins);
+    the Debug Console drew up to 1,500 lines every frame (now only the rows in view); each project's console stayed in
+    memory forever (now let go 30 min after nobody looks with no session, and when a window closes the project; lines
+    over 20,000 characters cut); the 12-hour idle stop could stop a session a window was showing (the window now tells
+    the machine every 5 minutes). Tests: `debug_builds_go_to_the_users_own_folder`, `breakpoint_answers_follow_their_request`,
+    `the_debug_console_draws_only_what_is_in_view`, `consoles_are_freed_when_nobody_looks`,
+    `a_machine_that_cannot_answer_is_not_asked_every_frame`.
+131. **A broken or unwanted .venv is never forced on terminals** (review 0.9.1): a .venv whose `bin/python` links to a
+    removed Python was activated in every terminal and task (each command failing), and it overrode conda / an active
+    VIRTUAL_ENV / pyenv's .python-version. Now only a .venv whose Python runs (checked without running it, remembered),
+    never over the user's own environment; Settings → Runtimes says why under Python and offers to make it again.
+    Tests: `the_projects_venv_is_used_only_when_it_runs_and_the_user_has_none`, `the_projects_virtualenv_is_found`.
+132. **Ruff is not set up and started in every Python project** (review 0.9.1): any Python project without a Black /
+    flake8 config got Ruff installed with pip and started. Now only projects that configure Ruff ([tool.ruff],
+    ruff.toml, .ruff.toml); Settings → Language servers shows it Off elsewhere, On turns it on for all (`lspOn`); an
+    existing "Off" stays off. Tests: `ruff_runs_only_where_the_project_configures_it`,
+    `ruff_runs_next_to_the_type_checker_and_offers_its_fixes`.
+133. **⌃D deletes forward again in Tern classic** (review 0.9.1): Start Debugging took ⌃D in Tern classic (and Sublime's
+    preset), macOS's delete-forward in text. Now ⌃D is Debug only in the JetBrains preset (IntelliJ's macOS keymap);
+    elsewhere ⌃⌥D. No new action takes a ⌃-letter text key (⌃A B D E F H K N O P T V Y) where the editor of that preset
+    does not. Tests: `text_ctrl_keys_stay_text_keys`, `debug_keys_follow_each_preset`, `tern_classic_is_todays_keys`.
+134. **A zip's links are followed as the system follows them** (review 0.9.1): a link was checked only by its text, so
+    a chain (`d -> ..`, then `z -> d/..`) could lead outside the folder and a file be written through it. Now each link
+    is resolved after it is made (and again at the end) and removed when it leads out; nothing is written through one.
+    Tests: `a_zip_keeps_its_links_inside_its_folder`.

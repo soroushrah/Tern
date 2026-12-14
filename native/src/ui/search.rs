@@ -86,6 +86,8 @@ pub struct Sr {
     pub dirty: HashSet<String>,
     /// Replace in Files: files and matches switched off
     pub off_files: HashSet<String>, pub off_hits: HashSet<usize>,
+    /// (0.9.1 review) secret-looking files (`.env`, keys…) already unticked once: a tick the user gives them stays
+    pub secret_seen: HashSet<String>,
     pub first_ms: Option<u64>,
 }
 
@@ -278,7 +280,7 @@ impl Workspace {
         o.sr.fgen += 1; let g = o.sr.fgen;
         // the older search stops (it can never answer over this one)
         if let Some((dir, id)) = o.sr.fid.take() { std::thread::spawn(move || textfind::cancel_any(&dir, id)); }
-        o.sr.hits.clear(); o.sr.rows.clear(); o.sr.off_hits.clear(); o.sr.off_files.clear(); o.sr.done = false; o.sr.ferr = None; o.sr.note = None; o.sr.searched = 0; o.sr.nfiles = 0; o.sr.truncated = false; o.sr.first_ms = None; o.sel = 0;
+        o.sr.hits.clear(); o.sr.rows.clear(); o.sr.off_hits.clear(); o.sr.off_files.clear(); o.sr.secret_seen.clear(); o.sr.done = false; o.sr.ferr = None; o.sr.note = None; o.sr.searched = 0; o.sr.nfiles = 0; o.sr.truncated = false; o.sr.first_ms = None; o.sel = 0;
         if q.chars().count() < 2 && !q.is_empty() { o.sr.searching = false; o.sr.done = true; cx.notify(); return }
         if q.is_empty() { o.sr.searching = false; o.sr.done = true; cx.notify(); return }
         o.sr.searching = true;
@@ -363,6 +365,8 @@ impl Workspace {
         let Some(o) = self.overlay.as_mut() else { return };
         let s = &mut o.sr;
         if hits.is_empty() && !s.rows.is_empty() { cx.notify(); return }
+        // Replace in Files never changes a file that may hold secrets unless the user ticks it (searched all the same)
+        for h in &hits { if textfind::secret_looking(&h.path) && s.secret_seen.insert(h.path.clone()) { s.off_files.insert(h.path.clone()); } }
         s.hits.extend(hits);
         let mut order: Vec<&str> = vec![]; let mut by: HashMap<&str, Vec<usize>> = HashMap::new();
         for (i, h) in s.hits.iter().enumerate() { by.entry(h.path.as_str()).or_insert_with(|| { order.push(h.path.as_str()); vec![] }).push(i); }
@@ -535,7 +539,7 @@ impl Workspace {
                 .child(chip("find-replace", "Replace", "Replace in Files (⌘⇧R)", replacing).font_family(".SystemUIFont").on_click(cx.listener(move |w, _, _, cx| w.find_replace_mode(!replacing, cx)))))
             .when_some(with, |d, wi| d.child(div().flex().items_center().gap(px(8.)).child(div().flex_1().child(Input::new(&wi).small()))
                 .child(chip("find-preserve", "AB", "Preserve case (⌥P): User → Account, USER → ACCOUNT", PRESERVE.with(|p| p.get())).on_click(cx.listener(|w, _, _, cx| w.find_toggle("preserve", cx))))
-                .child(primary(t).id("find-replace-all").relative().child(probe("find-replace-all")).child(format!("Replace All ({})", s.hits.len().saturating_sub(s.off_hits.len()))).on_click(cx.listener(|w, _, window, cx| w.find_replace_all(window, cx)))))));
+                .child(primary(t).id("find-replace-all").relative().child(probe("find-replace-all")).child(format!("Replace All ({})", s.hits.iter().enumerate().filter(|(i, h)| !s.off_hits.contains(i) && !s.off_files.contains(&h.path)).count())).on_click(cx.listener(|w, _, window, cx| w.find_replace_all(window, cx)))))));
         let status: String = if is_text && !fixed {
             if s.ferr.is_some() && n > 0 { s.ferr.clone().unwrap_or_default() }
             else if s.searching || (!s.done && !q.is_empty()) { format!("Searching… {} files", s.searched) }
@@ -543,7 +547,7 @@ impl Workspace {
             else { format!("{}{} match{} in {} file{}", if s.truncated { "first " } else { "" }, s.hits.len(), if s.hits.len() == 1 { "" } else { "es" }, s.nfiles, if s.nfiles == 1 { "" } else { "s" }) }
         } else if s.state == "indexing" { "Indexing…".into() }
         else if s.syms_state == "indexing" && tab != "files" && tab != "recent" && tab != "actions" { "Indexing symbols…".into() }
-        else if s.capped { format!("first {} files", s.count) } else if s.syms_capped { format!("symbols: the first {} (the limit)", findex::MAX_SYMS) } else { String::new() };
+        else if s.capped { format!("first {} files (the limit)", s.count) } else if s.syms_capped { format!("symbols: the first {} (the limit)", findex::MAX_SYMS) } else { String::new() };
         let note = s.note.clone();
         div().w(fit_w(780.)).max_h(ov_max(640.)).bg(t.modal).border_1().border_color(t.bd2).rounded(px(16.)).shadow_lg().flex().flex_col().overflow_hidden()
             .when(is_text, |d| d.key_context("FindInFiles"))
@@ -579,6 +583,7 @@ impl Workspace {
         let el = match r.kind {
             "group" => { let p = r.path.clone().unwrap_or_default(); let p2 = p.clone();
                 base.child(file_badge(&p, 22.)).child(div().font_weight(FontWeight::SEMIBOLD).whitespace_nowrap().child(r.title.clone())).child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().text_size(px(12.5)).text_color(t.fa).child(r.sub.clone()))
+                    .when(rep && off && textfind::secret_looking(&p), |d| d.child(div().flex_none().text_size(px(11.5)).text_color(t.amber).child("may hold secrets: tick to replace")))
                     .child(div().text_size(px(12.)).text_color(t.mu).child(format!("{}", r.count)))
                     .when(rep, |d| d.child(check(format!("sr-file-{i}"), !off).on_click(cx.listener(move |w, _, _, cx| { cx.stop_propagation(); if let Some(o) = w.overlay.as_mut() { if !o.sr.off_files.remove(&p2) { o.sr.off_files.insert(p2.clone()); } } cx.notify(); }))))
                     .on_click(cx.listener(move |w, _, window, cx| { let p = p.clone(); w.overlay = None; w.open_file(&p, window, cx); }))

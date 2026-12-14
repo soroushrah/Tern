@@ -70,11 +70,16 @@ pub struct DebugUi {
     jumped: Option<(String, u64)>,
     loading: HashSet<(String, i64)>,
     pub err: Option<String>,
+    /// (0.9.1) a project whose state could not be read (an older Tern on its machine, no link): when to ask again and
+    /// how many times it failed (asked again later and later, never every frame)
+    pub retry: HashMap<String, (std::time::Instant, u32)>,
+    /// the Debug Console's list (only the rows in view are drawn), and how many rows it had when last drawn
+    con_scroll: gpui_kit::UniformListScrollHandle, con_drawn: std::cell::Cell<usize>,
 }
 impl Default for DebugUi {
     fn default() -> Self {
         DebugUi { shown: false, h: 300., tab: "debugger", st: HashMap::new(), console: HashMap::new(), configs: HashMap::new(), chosen: HashMap::new(), picker: false, open: HashSet::new(), closed: HashSet::new(), watch_in: None, console_in: None, edit: None, menu: None, press: None, subs: vec![],
-            changed: Default::default(), remote_in: Default::default(), pollers: HashMap::new(), fetching: HashSet::new(), again: HashSet::new(), wake: None, gutter: Default::default(), colls: HashMap::new(), hovers: HashMap::new(), jumped: None, loading: HashSet::new(), err: None }
+            changed: Default::default(), remote_in: Default::default(), pollers: HashMap::new(), fetching: HashSet::new(), again: HashSet::new(), wake: None, gutter: Default::default(), colls: HashMap::new(), hovers: HashMap::new(), jumped: None, loading: HashSet::new(), err: None, retry: HashMap::new(), con_scroll: Default::default(), con_drawn: Default::default() }
     }
 }
 
@@ -165,6 +170,29 @@ fn gutter_row(st: &Entity<EditorState>, pos: Point<Pixels>, cx: &App) -> Option<
     match hit.area { InputHitArea::Gutter { column: Some(GutterColumn::Icons | GutterColumn::LineNumbers), .. } => hit.row.map(|r| r as u32 + 1), _ => None }
 }
 
+/// How often a window tells the machines it shows their projects (well inside dap's IDLE and FREE_AFTER).
+const HEARTBEAT: std::time::Duration = std::time::Duration::from_secs(300);
+/// When to ask a machine again after its `n`-th failure: a machine whose Tern does not know debugging yet (older) in
+/// 2 minutes, else 2, 4, 8… seconds up to a minute.
+pub fn retry_after(n: u32, err: &str) -> std::time::Duration {
+    if err.contains("does not know") || err.contains("Unknown") { return std::time::Duration::from_secs(120) }
+    std::time::Duration::from_secs((1u64 << n.min(6)).min(60))
+}
+/// The Debug Console's rows: a line is one row, a long one several (cut every CON_WRAP characters), so the list's
+/// rows are all one height and only those in view are drawn. (line, start byte, end byte)
+const CON_WRAP: usize = 240;
+// Tests: how many Debug Console rows were drawn.
+#[cfg(test)] thread_local! { static CON_ROWS_DRAWN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+pub fn console_rows(lines: &[Line]) -> Vec<(usize, usize, usize)> {
+    let mut out = Vec::with_capacity(lines.len());
+    for (i, l) in lines.iter().enumerate() {
+        if l.text.len() <= CON_WRAP { out.push((i, 0, l.text.len())); continue }
+        let mut st = 0; let mut n = 0;
+        for (b, _) in l.text.char_indices() { if n == CON_WRAP { out.push((i, st, b)); st = b; n = 0; } n += 1; }
+        out.push((i, st, l.text.len()));
+    }
+    out
+}
 fn short(path: &str) -> String { path.rsplit('/').next().unwrap_or(path).to_string() }
 fn bp_kind(b: &dap::Bp) -> u8 { if !b.enabled { BP_OFF } else if b.verified == Some(false) { BP_UNBOUND } else if !b.log.is_empty() { BP_LOG } else if !b.cond.is_empty() || !b.hit.is_empty() { BP_COND } else { BP } }
 fn status_text(st: &State) -> String {
@@ -194,19 +222,28 @@ impl Workspace {
             let (changed, wake) = (self.dbg.changed.clone(), tx);
             dap::on_change(move |root| { changed.lock().unwrap().insert(root.to_string()); if !cfg!(test) { let _ = wake.unbounded_send(()); } });
             if !cfg!(test) { cx.spawn(async move |w, cx| { use futures::StreamExt; while rx.next().await.is_some() { while rx.try_recv().is_ok() {} if w.update(cx, |w, cx| w.debug_pump(cx)).is_err() { break } } }).detach(); }
+            // (0.9.1) every few minutes: the machine hears that this window shows its projects (a session shown is never
+            // stopped as left alone; its console is kept)
+            if !cfg!(test) { cx.spawn(async move |w, cx| loop { cx.background_executor().timer(HEARTBEAT).await; if w.update(cx, |w, _| w.debug_heartbeat()).is_err() { break } }).detach(); }
         }
         {
             let t = self.theme();
             self.dbg.gutter.borrow_mut().colors = Some((t.red, t.fa, t.amber));
         }
-        let Some(p) = self.project().cloned() else { return };
-        let root = p.root.clone();
-        // first look at a project: its breakpoints (and a session started by Claude or another device)
-        if !self.dbg.st.contains_key(&root) && !self.dbg.fetching.contains(&root) { self.debug_fetch(&root, cx); }
-        if crate::core::remote::is_remote(&root) && !self.dbg.pollers.contains_key(&root) { self.debug_poll(&root); }
         // the poll of a project no longer open ends
         let open: HashSet<String> = self.saved.projects.iter().map(|p| p.root.clone()).collect();
         self.dbg.pollers.retain(|r, stop| { let keep = open.contains(r); if !keep { stop.store(true, Ordering::Relaxed); } keep });
+        // (0.9.1) a project closed: what the window kept of it (its Debug Console's lines) is let go
+        if self.dbg.st.len() + self.dbg.console.len() + self.dbg.retry.len() > 0 {
+            self.dbg.st.retain(|r, _| open.contains(r)); self.dbg.console.retain(|r, _| open.contains(r)); self.dbg.configs.retain(|r, _| open.contains(r)); self.dbg.retry.retain(|r, _| open.contains(r));
+        }
+        let Some(p) = self.project().cloned() else { return };
+        let root = p.root.clone();
+        // first look at a project: its breakpoints (and a session started by Claude or another device)
+        // (a machine that could not answer: asked again later, never every frame)
+        let due = self.dbg.retry.get(&root).is_none_or(|r| std::time::Instant::now() >= r.0);
+        if !self.dbg.st.contains_key(&root) && !self.dbg.fetching.contains(&root) && due { self.debug_fetch(&root, cx); }
+        if crate::core::remote::is_remote(&root) && !self.dbg.pollers.contains_key(&root) { self.debug_poll(&root); }
         // the gutters of this project's open files
         let stopped = self.dbg.gutter.borrow().stopped.contains(&root);
         let docs: Vec<(String, Entity<EditorState>)> = p.tabs.iter().filter_map(|t| self.editors.docs.get(&t.path).map(|d| (t.path.clone(), d.state.clone()))).filter(|(path, _)| ad::lang_of_file(path).is_some()).collect();
@@ -245,10 +282,19 @@ impl Workspace {
             let got = task.await;
             let _ = w.update(cx, |w, cx| {
                 w.dbg.fetching.remove(&r);
-                if let Ok(st) = got { w.debug_apply(&r, st, cx); }
+                match got {
+                    Ok(st) => { w.dbg.retry.remove(&r); w.debug_apply(&r, st, cx); }
+                    Err(e) => { let n = w.dbg.retry.get(&r).map(|x| x.1).unwrap_or(0) + 1; w.dbg.retry.insert(r.clone(), (std::time::Instant::now() + retry_after(n, &e), n)); }
+                }
                 if w.dbg.again.remove(&r) { w.debug_fetch(&r, cx); }
             });
         }).detach();
+    }
+    /// (0.9.1) This window shows these projects: each one's machine (this Mac's here; another machine's hears it from
+    /// the long poll) keeps its session and console.
+    pub fn debug_heartbeat(&mut self) {
+        let open: HashSet<String> = self.saved.projects.iter().map(|p| p.root.clone()).collect();
+        for r in self.dbg.st.keys().filter(|r| open.contains(*r) && !crate::core::remote::is_remote(r)) { dap::touch_known(r); }
     }
     /// A remote project's long poll: the machine answers when something changed (or after 20 s).
     fn debug_poll(&mut self, root: &str) {
@@ -368,7 +414,51 @@ impl Workspace {
         let name = name.or_else(|| self.debug_config_name());
         self.dbg.shown = true; self.dbg.picker = false; self.dbg.tab = "debugger";
         self.editors.save_all(cx);
+        // (0.9.1) a Java configuration: the Java helper starts its debugger first (debug_start_java)
+        let cfg = self.dbg.configs.get(&p.root).and_then(|c| c.1.iter().find(|x| Some(&x.name) == name.as_ref()).or(if name.is_none() { c.1.first() } else { None }).map(|x| x.json.clone()));
+        if let Some(cfg) = cfg.filter(|c| c["type"] == "java") { self.debug_start_java(cfg, file, cx); return }
         self.debug_cmd("start", json!({"name": name, "file": file, "line": line, "selection": sel}), cx);
+    }
+    /// (0.9.1) Java, as VS Code's Java debugger does it: Microsoft's java-debug is set up on the project's machine
+    /// (the Java helper, Eclipse JDT LS, loads it), the helper starts its debugger and says its port
+    /// (`vscode.java.startDebugSession`), and for a launch names the main class, its class path and its Java; the
+    /// session then runs where the project is like any other (core/dap.rs, `debugServer`). A helper started before
+    /// java-debug was there is restarted once with it.
+    pub fn debug_start_java(&mut self, cfg: Value, file: Option<String>, cx: &mut Context<Self>) {
+        let Some(root) = self.dbg_root() else { return };
+        let r = root.clone();
+        let setup = cx.background_executor().spawn(async move { dap::call_any(&r, "java_setup", json!({})) });
+        let Some((key, srv)) = self.lsp.running(&root).into_iter().find(|(_, s)| s.group == "java") else {
+            // (set up now, so the helper starts with it)
+            cx.spawn(async move |_, _| { let _ = setup.await; }).detach();
+            self.flash("Java debugging uses the Java helper (Eclipse JDT LS): open a Java file of the project, wait until it is ready, then start again", cx);
+            return
+        };
+        self.flash("Starting the Java debugger…", cx);
+        let host_file = file.as_deref().map(|f| crate::core::remote::split(f).map(|x| x.1.to_string()).unwrap_or_else(|| f.to_string()));
+        let (c2, f2) = (cfg.clone(), host_file.clone());
+        let task = cx.background_executor().spawn(async move {
+            setup.await?;
+            let ex = |cmd: &str, args: Value| srv.request("workspace/executeCommand", json!({"command": cmd, "arguments": args}));
+            let port = match ex("vscode.java.startDebugSession", json!([])).await { Ok(Ok(v)) => v.as_u64().ok_or("The Java helper gave no debugger port")? as u16, Ok(Err(e)) => return Err(format!("restart:{e}")), Err(_) => return Err("The Java helper stopped".to_string()) };
+            if c2["request"] == "attach" { return Ok(ad::java_debug_args(&c2, port, None, &Value::Null, None)) }
+            let mains = ex("vscode.java.resolveMainClass", json!([])).await.map_err(|_| "The Java helper stopped".to_string())??;
+            let (main, project) = ad::java_pick_main(&c2, &mains, f2.as_deref())?;
+            let cp = ex("vscode.java.resolveClasspath", json!([main, project])).await.map_err(|_| "The Java helper stopped".to_string())??;
+            let java = ex("vscode.java.resolveJavaExecutable", json!([main, project])).await.ok().and_then(|r| r.ok()).and_then(|v| v.as_str().map(str::to_string));
+            Ok(ad::java_debug_args(&c2, port, Some((main, project)), &cp, java.as_deref()))
+        });
+        cx.spawn(async move |w, cx| {
+            let got = task.await;
+            let _ = w.update(cx, |w, cx| match got {
+                Ok(full) => w.debug_cmd("start", json!({"config": full, "file": file}), cx),
+                Err(e) if e.starts_with("restart:") => {
+                    w.flash("The Java helper restarts with the debugger (java-debug): start debugging again when it is ready", cx);
+                    crate::ui::shell::with_ws(cx, move |w, window, cx| w.restart_helper(&key, window, cx));
+                }
+                Err(e) => { w.dbg.err = Some(e.clone()); w.flash(&e.chars().take(200).collect::<String>(), cx); }
+            });
+        }).detach();
     }
     /// The keymap's debug actions (and the menu's, Find Action's).
     pub fn debug_action(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -699,14 +789,26 @@ impl Workspace {
         cx.notify();
     }
     fn debug_console_view(&self, t: &Theme, root: &str, st: &State, cx: &mut Context<Self>) -> AnyElement {
-        let lines = self.dbg.console.get(root).map(|c| c.1.clone()).unwrap_or_default();
-        let n = lines.len();
+        // (0.9.1) a list that draws only the rows in view (it drew up to 1,500 lines every frame)
+        let rows = self.dbg.console.get(root).map(|c| console_rows(&c.1)).unwrap_or_default();
+        let n = rows.len();
         let tty = st.sess.as_ref().is_some_and(|s| s.tty && s.status == "running");
-        let list = div().id("dbg-console").flex_1().min_h_0().overflow_y_scroll().px(px(12.)).py(px(6.)).font_family(MONO).text_size(px(12.5)).flex().flex_col()
-            .when(lines.is_empty(), |d| d.child(div().text_color(t.fa).font_family(crate::theme::SANS).child("The program's output and what you evaluate show here")))
-            .children(lines.into_iter().skip(n.saturating_sub(1500)).map(|l| div().text_color(match l.kind.as_str() { "err" => t.red, "in" => t.blue, "result" => t.green, "info" => t.mu, _ => t.tx }).child(if l.text.is_empty() { " ".to_string() } else { l.text })));
-        let _ = cx;
-        div().flex_1().min_h_0().flex().flex_col().child(list)
+        // new output: the list follows it, unless the user scrolled up to read
+        let drawn = self.dbg.con_drawn.replace(n);
+        if n != drawn && (drawn == 0 || self.dbg.con_scroll.is_scrolled_to_end().unwrap_or(true)) { self.dbg.con_scroll.scroll_to_bottom(); }
+        let tt = *t; let r = root.to_string();
+        let list: AnyElement = if n == 0 {
+            div().id("dbg-console").flex_1().min_h_0().px(px(12.)).py(px(6.)).text_size(px(12.5)).text_color(t.fa).child("The program's output and what you evaluate show here").into_any_element()
+        } else {
+            gpui_kit::uniform_list("dbg-console", n, cx.processor(move |w: &mut Workspace, range: std::ops::Range<usize>, _window, _cx| {
+                let Some(c) = w.dbg.console.get(&r) else { return vec![] };
+                let rows = console_rows(&c.1);
+                #[cfg(test)] CON_ROWS_DRAWN.with(|n| n.set(n.get() + range.len()));
+                range.filter_map(|i| rows.get(i).copied()).filter_map(|(li, a, b)| c.1.get(li).map(|l| (l.kind.clone(), l.text.get(a..b).unwrap_or("").to_string())))
+                    .map(|(kind, text)| div().h(px(18.)).flex_none().whitespace_nowrap().overflow_hidden().text_color(match kind.as_str() { "err" => tt.red, "in" => tt.blue, "result" => tt.green, "info" => tt.mu, _ => tt.tx }).child(if text.is_empty() { " ".to_string() } else { text }).into_any_element()).collect::<Vec<_>>()
+            })).track_scroll(&self.dbg.con_scroll).flex_1().min_h_0().px(px(12.)).py(px(6.)).font_family(MONO).text_size(px(12.5)).into_any_element()
+        };
+        div().flex_1().min_h_0().flex().flex_col().child(div().relative().flex_1().min_h_0().flex().flex_col().child(probe("dbg-console")).child(list))
             .child(div().flex_none().flex().items_center().gap(px(8.)).px(px(10.)).py(px(6.)).border_t_1().border_color(t.bd)
                 .child(div().flex_none().text_size(px(12.)).text_color(t.fa).child(if tty { "To the program ›" } else { "›" }))
                 .child(div().relative().flex_1().child(probe("dbg-console-in")).children(self.dbg.console_in.as_ref().map(|i| Input::new(i).small()))))
@@ -853,6 +955,136 @@ mod tests {
         let run = m.iter().find(|x| x.name == "Run").expect("a Run menu");
         let ids: Vec<String> = run.items.iter().filter_map(|i| match i { gpui_kit::MenuItem::Action { action, .. } => action.as_any().downcast_ref::<crate::ui::actions::RunAction>().map(|a| a.id.clone()), _ => None }).collect();
         for a in ACTIONS { assert!(ids.iter().any(|i| i == a), "Run → {a}"); assert!(crate::core::keymap::DEFAULTS.iter().any(|d| d.0 == *a), "{a} is a keymap action"); }
+    }
+
+    /// (0.9.1 review) The Debug Console draws only the rows in view (it drew up to 1,500 lines every frame) and
+    /// follows new output; a long line is several rows, nothing of it lost.
+    #[gpui_kit::test]
+    fn the_debug_console_draws_only_what_is_in_view(cx: &mut TestAppContext) {
+        let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (h, ws, root, _prog) = open_project(cx, "conview");
+        let lines: Vec<Line> = (0..5000).map(|i| Line { kind: "out".into(), text: format!("line {i}"), open: false }).collect();
+        cx.update(|cx| ws.update(cx, |w, cx| { w.dbg.console.insert(root.clone(), (0, lines)); w.dbg.shown = true; w.dbg.tab = "console"; cx.notify(); }));
+        frame(cx, h);
+        CON_ROWS_DRAWN.with(|n| n.set(0));
+        frame(cx, h);
+        let drawn = CON_ROWS_DRAWN.with(|n| n.get());
+        assert!(drawn > 0 && drawn < 200, "only the rows in view are drawn: {drawn}");
+        assert_eq!(cx.read(|cx| ws.read(cx).dbg.con_drawn.get()), 5000);
+        assert!(cx.read(|cx| ws.read(cx).dbg.con_scroll.is_scrolled_to_end()).unwrap_or(true), "it shows the newest output");
+        let long = vec![Line { kind: "out".into(), text: "x".repeat(CON_WRAP * 2 + 5), open: false }, Line { kind: "err".into(), text: String::new(), open: false }];
+        assert_eq!(console_rows(&long), vec![(0, 0, CON_WRAP), (0, CON_WRAP, CON_WRAP * 2), (0, CON_WRAP * 2, CON_WRAP * 2 + 5), (1, 0, 0)]);
+    }
+
+    /// (0.9.1 review) A machine that cannot say how its debugging is (an older Tern there, a lost link) is asked again
+    /// later and later, never every frame; a closed project's console is let go; the window's heartbeat tells this
+    /// Mac it shows the project (its session is never stopped as left alone).
+    #[gpui_kit::test]
+    fn a_machine_that_cannot_answer_is_not_asked_every_frame(cx: &mut TestAppContext) {
+        let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (h, ws, root, _prog) = open_project(cx, "retry");
+        wait(cx, h, &ws, "the first look", |w| w.dbg.st.contains_key(&root));
+        cx.update(|cx| ws.update(cx, |w, _| { w.dbg.st.remove(&root); w.dbg.retry.insert(root.clone(), (std::time::Instant::now() + std::time::Duration::from_secs(60), 3)); }));
+        for _ in 0..5 { frame(cx, h); cx.update(|cx| ws.update(cx, |w, cx| w.debug_tick(cx))); }
+        assert!(cx.read(|cx| !ws.read(cx).dbg.st.contains_key(&root) && ws.read(cx).dbg.fetching.is_empty()), "not asked again before its time");
+        cx.update(|cx| ws.update(cx, |w, _| { w.dbg.retry.insert(root.clone(), (std::time::Instant::now(), 3)); }));
+        wait(cx, h, &ws, "asked again when due", |w| w.dbg.st.contains_key(&root) && !w.dbg.retry.contains_key(&root));
+        assert_eq!(retry_after(1, "Tern on that machine does not know \"dap\""), std::time::Duration::from_secs(120));
+        assert_eq!((retry_after(1, "no link"), retry_after(3, "no link"), retry_after(20, "no link")), (std::time::Duration::from_secs(2), std::time::Duration::from_secs(8), std::time::Duration::from_secs(60)));
+        // the heartbeat: this Mac hears the window shows the project
+        dap::tests::set_seen(&root, 0);
+        cx.update(|cx| ws.update(cx, |w, _| w.debug_heartbeat()));
+        assert!(dap::tests::seen_of(&root) > 0, "the heartbeat is a look");
+        // closed: what the window kept of it is let go
+        cx.update(|cx| ws.update(cx, |w, cx| { w.dbg.console.insert(root.clone(), (0, vec![Line { kind: "out".into(), text: "x".into(), open: false }])); w.saved.projects.retain(|p| p.root != root); w.debug_tick(cx); }));
+        assert!(cx.read(|cx| !ws.read(cx).dbg.console.contains_key(&root) && !ws.read(cx).dbg.st.contains_key(&root)));
+    }
+
+    /// A stand-in for the Java helper (jdtls with java-debug): answers the java-debug commands; startDebugSession opens
+    /// a port where each connection is the fake debugger (core/dap.rs fake) over TCP. Every command is logged.
+    fn fake_jdtls(dir: &std::path::Path, dap: &std::path::Path, main_file: &str) -> std::path::PathBuf {
+        let script = format!(r#"#!/usr/bin/env python3
+import sys, json, os, socket, subprocess, threading
+inp = sys.stdin.buffer; out = sys.stdout.buffer
+LOG = {log:?}
+def send(m):
+    b = json.dumps(m).encode(); out.write(b"Content-Length: %d\r\n\r\n" % len(b) + b); out.flush()
+def read():
+    n = None
+    while True:
+        l = inp.readline()
+        if not l: return None
+        l = l.strip()
+        if not l:
+            if n is not None: break
+            continue
+        if l.lower().startswith(b"content-length:"): n = int(l.split(b":")[1])
+    return json.loads(inp.read(n))
+def serve(s):
+    while True:
+        c, _ = s.accept()
+        subprocess.Popen([{dap:?}], stdin=c.fileno(), stdout=c.fileno())
+while True:
+    m = read()
+    if m is None: break
+    meth = m.get("method"); p = m.get("params") or {{}}
+    if "id" not in m or meth is None: continue
+    r = None
+    if meth == "initialize": r = {{"capabilities": {{"executeCommandProvider": {{"commands": ["vscode.java.startDebugSession"]}}}}}}
+    elif meth == "workspace/executeCommand":
+        with open(LOG, "a") as f: f.write(json.dumps(p) + "\n")
+        c = p.get("command")
+        if c == "vscode.java.startDebugSession":
+            s = socket.socket(); s.bind(("127.0.0.1", 0)); s.listen(4); threading.Thread(target=serve, args=(s,), daemon=True).start(); r = s.getsockname()[1]
+        elif c == "vscode.java.resolveMainClass": r = [{{"mainClass": "app.Main", "projectName": "app", "filePath": {main:?}}}]
+        elif c == "vscode.java.resolveClasspath": r = [[], ["/p/target/classes"]]
+        elif c == "vscode.java.resolveJavaExecutable": r = "/jdk/bin/java"
+    elif meth == "shutdown": r = None
+    send({{"jsonrpc": "2.0", "id": m["id"], "result": r}})
+"#, log = dir.join("jdtls.log").to_string_lossy(), dap = dap.to_string_lossy(), main = main_file);
+        let p = dir.join("fake-jdtls"); std::fs::write(&p, script).unwrap();
+        use std::os::unix::fs::PermissionsExt; std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        p
+    }
+    /// (0.9.1 review) Java debugging: Start asks the project's Java helper (jdtls with Microsoft's java-debug) for its
+    /// debugger's port, the open file's main class, its class path and Java, and the session runs where the project is
+    /// on that port: it stops at a breakpoint like any other.
+    #[gpui_kit::test]
+    fn java_debugging_asks_the_java_helper_for_its_debugger(cx: &mut TestAppContext) {
+        let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let d = std::env::temp_dir().join(format!("tern-dbgui-java-{}", std::process::id())); let _ = std::fs::remove_dir_all(&d); std::fs::create_dir_all(d.join("src/app")).unwrap();
+        let root = std::fs::canonicalize(&d).unwrap().to_string_lossy().to_string();
+        std::fs::write(format!("{root}/prog.py"), dap::fake::PROGRAM).unwrap();
+        let main = format!("{root}/src/app/Main.java"); std::fs::write(&main, "package app;\nclass Main { public static void main(String[] a) {} }\n").unwrap();
+        std::fs::create_dir_all(format!("{root}/.vscode")).unwrap();
+        std::fs::write(format!("{root}/.vscode/launch.json"), format!("{{\"configurations\": [{{\"type\": \"java\", \"request\": \"launch\", \"name\": \"Java\", \"mainClass\": \"\", \"program\": \"{root}/prog.py\"}}]}}")).unwrap();
+        let dapbin = dap::fake::adapter("java");
+        let jd = fake_jdtls(&d, &dapbin, &main);
+        // java-debug is here already (nothing is downloaded by a test)
+        let jdir = ad::dir().join("java-debug"); std::fs::create_dir_all(&jdir).unwrap();
+        let crate::core::lsp_recipes::Install::Download(a) = ad::adapter("java").unwrap().recipe.install else { panic!() };
+        std::fs::write(jdir.join(a[0].bin), "jar").unwrap(); std::fs::write(jdir.join(crate::core::lsp_recipes::COMPLETE), "").unwrap();
+        let mut st = crate::uitests::state(json!([]), json!({}));
+        st["projects"][0]["root"] = json!(root);
+        let (h, ws) = crate::uitests::open(cx, st);
+        cx.executor().allow_parking();
+        cx.update(|cx| ws.update(cx, |w, _| *w.lsp.test_bin.lock().unwrap() = Some(jd.clone())));
+        cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.open_file(&main, window, cx))).unwrap(); frame(cx, h);
+        wait(cx, h, &ws, "the Java helper runs", |w| w.lsp.running(&root).iter().any(|(_, s)| s.group == "java"));
+        dap::toggle(&root, &format!("{root}/prog.py"), 4);
+        cx.update(|cx| ws.update(cx, |w, cx| { w.dbg.shown = true; w.debug_load_configs(cx); }));
+        wait(cx, h, &ws, "the configurations", |w| w.dbg.configs.get(&root).is_some_and(|c| c.1.iter().any(|x| x.name == "Java")));
+        cx.update(|cx| ws.update(cx, |w, cx| w.debug_start(Some("Java".into()), cx)));
+        wait(cx, h, &ws, "stopped at the breakpoint", |w| stopped_at(w, 4));
+        let asked: Vec<String> = std::fs::read_to_string(d.join("jdtls.log")).unwrap().lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()).filter_map(|v| v["command"].as_str().map(str::to_string)).collect();
+        assert_eq!(asked[0], "vscode.java.startDebugSession", "{asked:?}");
+        assert!(asked.iter().any(|c| c == "vscode.java.resolveMainClass") && asked.iter().any(|c| c == "vscode.java.resolveClasspath"), "{asked:?}");
+        let launch = dap::fake::log(&dapbin).into_iter().find(|m| m["command"] == "launch").expect("launched over the helper's port");
+        assert_eq!((launch["arguments"]["mainClass"].clone(), launch["arguments"]["projectName"].clone(), launch["arguments"]["classPaths"].clone(), launch["arguments"]["javaExec"].clone()), (json!("app.Main"), json!("app"), json!(["/p/target/classes"]), json!("/jdk/bin/java")));
+        assert!(launch["arguments"].get("debugServer").is_none());
+        dap::stop(&root, "stopped");
+        cx.update(|cx| ws.update(cx, |w, _| w.lsp.stop_root(None)));
+        let _ = std::fs::remove_dir_all(&jdir); let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

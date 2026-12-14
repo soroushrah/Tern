@@ -338,6 +338,7 @@ impl Workspace {
         let Some(info) = crate::core::lsp::lang_info(path) else { self.flash("No language server for this file (see Settings ⌘,)", cx); return };
         let Some(srv) = self.lsp.server(&root, path, &self.lsp_tx) else { self.flash(if crate::core::remote::is_remote(&root) { "The language server is starting on the other machine…" } else { "The language server is starting… try again in a moment" }, cx); return };
         let text = st.read(cx).text().clone(); srv.sync(path, info.lang_id, &text.to_string());
+        let p_sent = (path.to_string(), text.to_string());
         let end = crate::ui::lspui::lsp_pos(&text, text.len());
         let rx = srv.request("textDocument/codeAction", json!({"textDocument": {"uri": crate::core::lsp::uri_of(path)}, "range": {"start": {"line": 0, "character": 0}, "end": {"line": end.line, "character": end.character}}, "context": {"diagnostics": [], "only": ["source.organizeImports"], "triggerKind": 1}}));
         cx.spawn_in(window, async move |w, cx| {
@@ -345,7 +346,12 @@ impl Workspace {
             // (a server may answer with more than asked for: only its organize-imports action)
             let Some(mut a) = crate::ui::lspui::code_actions_of(&v).into_iter().find(|a| a.kind.as_ref().is_some_and(|k| k.as_str().starts_with("source.organizeImports")) || a.kind.is_none() && a.title.to_lowercase().contains("import")) else { let _ = w.update(cx, |w, cx| w.flash("Nothing to organize (or the language server cannot organize imports)", cx)); return };
             if a.edit.is_none() && a.command.is_none() { if let Ok(Ok(v)) = srv.request("codeAction/resolve", serde_json::to_value(&a).unwrap_or_default()).await { if let Ok(x) = serde_json::from_value(v) { a = x; } } }
-            if let Some(e) = &a.edit { let e = serde_json::to_value(e).unwrap_or_default(); let _ = w.update_in(cx, |w, window, cx| { w.apply_workspace_edit(&e, window, cx); w.flash("Imports organized", cx); }); }
+            // (typed in meanwhile: the helper's places are for the older text, nothing is changed)
+            if let Some(e) = &a.edit { let e = serde_json::to_value(e).unwrap_or_default(); let _ = w.update_in(cx, |w, window, cx| {
+                let same = w.editors.docs.get(&p_sent.0).is_some_and(|d| d.state.read(cx).text().to_string() == p_sent.1);
+                if !same || !w.lsp_edit_fits(&e, cx) { w.flash(crate::core::lsp::STALE_EDIT, cx); return }
+                w.apply_workspace_edit(&e, window, cx); w.flash("Imports organized", cx);
+            }); }
             if let Some(c) = &a.command { let _ = srv.request("workspace/executeCommand", json!({"command": c.command, "arguments": c.arguments})).await; if a.edit.is_none() { let _ = w.update(cx, |w, cx| w.flash("Imports organized", cx)); } }
         }).detach();
     }
@@ -441,8 +447,9 @@ impl Workspace {
 
     /// ✕ on a tab of a group without the keyboard: saved, kept for Reopen Closed Tab, its editor closed when no group
     /// shows it any more.
-    fn group_close_tab(&mut self, i: usize, path: &str, cx: &mut Context<Self>) {
-        if self.editors.is_dirty(path, cx) { let _ = self.editors.save(path, cx); }
+    /// Goes through the same guard as `close_tab` (a file with an open question about the other machine's version stays).
+    pub fn group_close_tab(&mut self, i: usize, path: &str, cx: &mut Context<Self>) {
+        if !self.tab_close_ok(path, cx) { return }
         self.editx_closed(path, cx);
         if let Some(p) = self.project_mut() { ex::close_in_group(p, i, path); }
         let shown = self.project().is_some_and(|p| p.tabs.iter().any(|t| t.path == path) || ex::held_elsewhere(p, path));

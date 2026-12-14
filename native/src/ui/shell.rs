@@ -503,11 +503,17 @@ impl Workspace {
         if let Some(p) = self.project_mut() { p.active = Some(keep.to_string()); }
         cx.notify();
     }
-    pub fn close_tab(&mut self, path: &str, cx: &mut Context<Self>) {
+    /// What every tab close does first (the ✕ of a tab in any group of a split, ⌘W, Close Others): false when the tab
+    /// must stay open; otherwise its unsaved text is saved.
+    pub fn tab_close_ok(&mut self, path: &str, cx: &mut Context<Self>) -> bool {
         // a question is open about this file (it changed on the other machine): closing would lose the user's text
-        if self.editors.changed.contains(path) && crate::core::remote::is_remote(path) { self.flash("Choose which version to keep first: Load Their Version, Keep Mine or Discard Mine", cx); return }
-        if self.editors.views.contains_key(path) { crate::ui::viewer::forget_picture(path, cx); }
+        if self.editors.changed.contains(path) && crate::core::remote::is_remote(path) { self.flash("Choose which version to keep first: Load Their Version, Keep Mine or Discard Mine", cx); return false }
+        if self.editors.views.contains_key(path) && !self.editx_held(path) { crate::ui::viewer::forget_picture(path, cx); }
         if self.editors.is_dirty(path, cx) { let _ = self.editors.save(path, cx); }
+        true
+    }
+    pub fn close_tab(&mut self, path: &str, cx: &mut Context<Self>) {
+        if !self.tab_close_ok(path, cx) { return }
         // (0.9.1) kept for Reopen Closed Tab; a file another group of the split shows keeps its editor
         self.editx_closed(path, cx);
         if !self.editx_held(path) { self.editors.close(path); }

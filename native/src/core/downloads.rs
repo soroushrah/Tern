@@ -39,8 +39,25 @@ pub fn unique_name(taken: impl Fn(&str) -> bool, name: &str) -> String {
     unreachable!()
 }
 
+/// (0.9.1 review) Take a name in `dir` for a download, atomically: the file is created with O_EXCL (`create_new`), a
+/// folder with `mkdir`, so nothing that is there (or appears there meanwhile) is ever replaced; taken: the next
+/// number ("report (2).pdf", or "report (3).pdf" after "report (2).pdf"). The name it got (an empty file or folder
+/// there now, the download's own).
+pub fn reserve(dir: &str, want: &str, is_dir: bool) -> Result<String, String> {
+    let (stem, ext) = split_ext(want);
+    // "a (2).txt" planned and taken meanwhile: "a (3).txt", not "a (2) (2).txt"
+    let (base, from) = match stem.rsplit_once(" (") { Some((b, n)) if n.ends_with(')') && n[..n.len() - 1].parse::<u32>().is_ok_and(|k| k >= 2) && !b.is_empty() => (b, n[..n.len() - 1].parse::<u32>().unwrap()), _ => (stem, 1) };
+    for k in from..from + 10_000 {
+        let name = if k == from { want.to_string() } else { format!("{base} ({k}){ext}") };
+        let p = Path::new(dir).join(&name);
+        let r = if is_dir { std::fs::create_dir(&p) } else { std::fs::OpenOptions::new().write(true).create_new(true).open(&p).map(|_| ()) };
+        match r { Ok(()) => return Ok(name), Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue, Err(e) => return Err(format!("{}: {e}", p.display())) }
+    }
+    Err(format!("No free name for {want} in {dir}"))
+}
+
 /// The name each file or folder gets in `dir`: its own, or the next free one; two of the same name in one download
-/// get different names too.
+/// get different names too. (What the window shows; the name is taken for good when the download starts: reserve.)
 pub fn plan(srcs: &[String], dir: &str) -> Vec<(String, Option<String>)> {
     let mut used: Vec<String> = vec![];
     srcs.iter().map(|s| {
@@ -50,18 +67,34 @@ pub fn plan(srcs: &[String], dir: &str) -> Vec<(String, Option<String>)> {
     }).collect()
 }
 
-/// Bring these files (another machine's, or this Mac's) into a folder of this Mac, each under its planned name. A
-/// remote folder comes whole, with progress (bytes done, bytes in all).
-pub fn fetch(plan: &[(String, Option<String>)], dir: &str, progress: &dyn Fn(u64, u64)) -> Result<Vec<String>, String> {
+/// Bring these files (another machine's, or this Mac's) into a folder of this Mac, each under its planned name, or
+/// the next free one if that was taken meanwhile (never over what is there). A remote folder comes whole, with
+/// progress (bytes done, bytes in all). The paths they got.
+pub fn fetch(plan: &[(String, Option<String>)], dir: &str, progress: &dyn Fn(u64, u64)) -> Result<Vec<String>, String> { fetch_as(plan, dir, false, progress) }
+/// The same; `replace`: the user chose to replace what is there (the save panel of Download to… asked).
+pub fn fetch_as(plan: &[(String, Option<String>)], dir: &str, replace: bool, progress: &dyn Fn(u64, u64)) -> Result<Vec<String>, String> {
     std::fs::create_dir_all(dir).map_err(|e| format!("{dir}: {e}"))?;
+    let mut got: Vec<(String, String)> = vec![];
     let (remote, here): (Vec<_>, Vec<_>) = plan.iter().cloned().partition(|(s, _)| crate::core::remote::is_remote(s));
     if !remote.is_empty() {
         // one machine at a time (a download asks its own machine for the files)
         let mut macs: Vec<String> = remote.iter().filter_map(|(s, _)| crate::core::remote::split(s).map(|x| x.0.to_string())).collect(); macs.dedup();
-        for m in macs { let part: Vec<_> = remote.iter().filter(|(s, _)| crate::core::remote::split(s).is_some_and(|x| x.0 == m)).cloned().collect(); crate::core::xfer::download(&part, dir, progress)?; }
+        for m in macs {
+            let part: Vec<_> = remote.iter().filter(|(s, _)| crate::core::remote::split(s).is_some_and(|x| x.0 == m)).cloned().collect();
+            let names = crate::core::xfer::download_into(&part, dir, !replace, progress)?;
+            for ((s, _), n) in part.iter().zip(names) { if let Some(n) = n { got.push((s.clone(), n)); } }
+        }
     }
-    if !here.is_empty() { crate::core::xfer::local_put(&here, dir, false)?; }
-    Ok(plan.iter().filter_map(|(_, n)| n.as_ref().map(|n| Path::new(dir).join(n).to_string_lossy().to_string())).collect())
+    for (s, n) in here {
+        let Some(n) = n else { continue };
+        if replace { crate::core::xfer::local_put(&[(s.clone(), Some(n.clone()))], dir, false)?; got.push((s, n)); continue }
+        let is_dir = std::fs::symlink_metadata(&s).is_ok_and(|m| m.is_dir());
+        let name = reserve(dir, &n, is_dir)?;
+        if let Err(e) = crate::core::xfer::copy_into_reserved(Path::new(&s), &Path::new(dir).join(&name)) { let _ = crate::core::xfer::remove_reserved(&Path::new(dir).join(&name)); return Err(e) }
+        got.push((s, name));
+    }
+    // in the plan's order
+    Ok(plan.iter().filter_map(|(s, _)| got.iter().find(|g| g.0 == *s).map(|g| Path::new(dir).join(&g.1).to_string_lossy().to_string())).collect())
 }
 
 /// The name a file promise offers Finder for this file or folder (its own name).
@@ -101,6 +134,35 @@ mod tests {
         assert_eq!(got, vec![out.join("src (2).txt").to_string_lossy().to_string()]);
         assert_eq!(std::fs::read_to_string(out.join("src.txt")).unwrap(), "kept", "never replaced");
         assert_eq!(std::fs::read_to_string(out.join("src (2).txt")).unwrap(), "new");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+    /// (0.9.1 review) The free name was chosen on the window's thread and the download then deleted whatever was at
+    /// that path: a file that appeared there meanwhile was lost. Now the name is taken atomically when the download
+    /// starts and nothing there is ever deleted.
+    #[test]
+    fn a_file_that_appeared_meanwhile_is_never_replaced() {
+        let d = std::env::temp_dir().join(format!("tern-dl-race-{}", std::process::id())); let _ = std::fs::remove_dir_all(&d); std::fs::create_dir_all(d.join("out")).unwrap();
+        std::fs::write(d.join("a.txt"), "new").unwrap(); std::fs::create_dir_all(d.join("folder")).unwrap(); std::fs::write(d.join("folder/x"), "x").unwrap();
+        let out = d.join("out").to_string_lossy().to_string();
+        let srcs = vec![d.join("a.txt").to_string_lossy().to_string(), d.join("folder").to_string_lossy().to_string()];
+        let p = plan(&srcs, &out);
+        assert_eq!(p.iter().map(|x| x.1.clone().unwrap()).collect::<Vec<_>>(), vec!["a.txt", "folder"]);
+        // meanwhile (another download, the user): the same names appear there
+        std::fs::write(d.join("out/a.txt"), "theirs").unwrap(); std::fs::create_dir_all(d.join("out/folder")).unwrap(); std::fs::write(d.join("out/folder/mine"), "keep").unwrap();
+        let got = fetch(&p, &out, &|_, _| {}).unwrap();
+        assert_eq!(got, vec![format!("{out}/a (2).txt"), format!("{out}/folder (2)")]);
+        assert_eq!(std::fs::read_to_string(d.join("out/a.txt")).unwrap(), "theirs", "never replaced");
+        assert_eq!(std::fs::read_to_string(d.join("out/folder/mine")).unwrap(), "keep");
+        assert_eq!(std::fs::read_to_string(d.join("out/a (2).txt")).unwrap(), "new");
+        assert_eq!(std::fs::read_to_string(d.join("out/folder (2)/x")).unwrap(), "x");
+        // reserve: atomic, numbered on from a planned number, a link there (even a broken one) is never followed
+        assert_eq!(reserve(&out, "a (2).txt", false).unwrap(), "a (3).txt");
+        std::os::unix::fs::symlink("/nonexistent/tern-target", d.join("out/l.txt")).unwrap();
+        assert_eq!(reserve(&out, "l.txt", false).unwrap(), "l (2).txt");
+        assert!(!std::path::Path::new("/nonexistent/tern-target").exists());
+        // the save panel's Replace (the user said yes): replaced
+        let got = fetch_as(&[(srcs[0].clone(), Some("a.txt".into()))], &out, true, &|_, _| {}).unwrap();
+        assert_eq!(got, vec![format!("{out}/a.txt")]); assert_eq!(std::fs::read_to_string(d.join("out/a.txt")).unwrap(), "new");
         let _ = std::fs::remove_dir_all(&d);
     }
     #[test]
@@ -151,6 +213,14 @@ mod remote_tests {
         let got = fetch(&p, &finder.to_string_lossy(), &|_, _| {}).expect("download");
         assert_eq!(got, vec![finder.join("report (3).pdf").to_string_lossy().to_string(), finder.join("assets (2)").to_string_lossy().to_string()]);
         assert!(finder.join("assets (2)/icons/logo.png").exists());
+        // (0.9.1 review) planned, then the name is taken meanwhile: the other machine's file comes beside it
+        let p = plan(&[r("report.pdf")], &finder.to_string_lossy());
+        assert_eq!(p[0].1.as_deref(), Some("report (4).pdf"));
+        std::fs::write(finder.join("report (4).pdf"), "theirs").unwrap();
+        let got = fetch(&p, &finder.to_string_lossy(), &|_, _| {}).expect("download");
+        assert_eq!(got, vec![finder.join("report (5).pdf").to_string_lossy().to_string()]);
+        assert_eq!(std::fs::read_to_string(finder.join("report (4).pdf")).unwrap(), "theirs", "never replaced");
+        assert_eq!(std::fs::read_to_string(finder.join("report (5).pdf")).unwrap(), "pdf");
         let _ = std::fs::remove_dir_all(&finder); let _ = std::fs::remove_dir_all(&home.dir);
     }
 }

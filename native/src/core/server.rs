@@ -537,7 +537,8 @@ mod tests {
             log("connected: Laptop (0123456789)");
             let now = std::fs::read_to_string(d.join("server.log")).unwrap();
             assert!(now.len() < t.len(), "the older half went");
-            assert!(now.trim_end().ends_with("connected: Laptop (0123456789)"), "and the new line is there");
+            // (another test's server may log into the same file meanwhile: the new line is among the last ones)
+            assert!(now.lines().rev().take(20).any(|l| l.ends_with("connected: Laptop (0123456789)")), "and the new line is there");
         });
     }
     /// REVIEW 0.6.2, bug: `running_pid` believes any living process with the number in server.pid is Tern Server.

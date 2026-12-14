@@ -64,7 +64,8 @@ impl SnipCompletion {
         if hits.is_empty() { return (vec![], vec![]) }
         let line = text.slice_line(row).to_string();
         let indent: String = line.chars().take_while(|c| *c == ' ' || *c == '\t').collect();
-        let clip = cx.read_from_clipboard().and_then(|c| c.text()).unwrap_or_default();
+        // (0.9.1 review) the clipboard is read only for a snippet that uses it
+        let clip = if hits.iter().any(|(s, _)| snippets::uses_clipboard(&s.body)) { cx.read_from_clipboard().and_then(|c| c.text()).unwrap_or_default() } else { String::new() };
         let ctx = Ctx::new(&self.path, &self.root, "", line.trim_end_matches('\n'), &word, row, &clip, &indent, &indent_unit(text));
         let (from, to) = (text.offset_to_position(offset - word.len()), text.offset_to_position(offset));
         let mut items = vec![]; let mut exps = vec![];
@@ -203,7 +204,7 @@ impl Workspace {
     pub fn snip_insert(&mut self, path: &str, st: &Entity<EditorState>, body: &str, replace: Range<usize>, selected: &str, indent: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
         self.snip_end(cx);
         let root = self.project().map(|p| p.root.clone()).unwrap_or_default();
-        let clip = cx.read_from_clipboard().and_then(|c| c.text()).unwrap_or_default();
+        let clip = if snippets::uses_clipboard(body) { cx.read_from_clipboard().and_then(|c| c.text()).unwrap_or_default() } else { String::new() };
         let (ctx, lead) = {
             let s = st.read(cx); let text = s.text(); let row = text.offset_to_point(replace.start).row;
             let line = text.slice_line(row).to_string();

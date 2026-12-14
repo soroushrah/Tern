@@ -116,10 +116,11 @@ unsaved text).
 Snippets in VS Code's format (`prefix`, `body`, `description`, `scope`; bodies with `$1`, `${1:placeholder}`, `${1|one,two|}`, `$0` and variables: `$TM_FILENAME`, `$TM_FILENAME_BASE`, `$TM_DIRECTORY`, `$TM_FILEPATH`, `$RELATIVE_FILEPATH`, `$TM_SELECTED_TEXT`, `$TM_CURRENT_LINE`, `$TM_CURRENT_WORD`, `$TM_LINE_NUMBER`, `$CLIPBOARD`, `$WORKSPACE_NAME`, `$CURRENT_YEAR`, `$CURRENT_MONTH`, `$CURRENT_DATE`, `$CURRENT_HOUR`…, `$UUID`, `$RANDOM`, `$LINE_COMMENT`, `$BLOCK_COMMENT_START`; an unknown variable is written as its name, to type over; transforms are ignored). Three sources, yours first:
 - yours: Settings → Snippets (per language, kept with Tern's settings);
 - the project's `.vscode/*.code-snippets` files (read on the machine that has the project, again after 30 s);
-- built-in sets, small and standard: PHP (php, class, fun, pubf, if, foreach, try), Laravel (Route::get, validate, dd, col), Blade (b:if, b:foreach, b:extends, b:section, b:csrf), JavaScript / TypeScript (log, function, if, ifelse, for, forof, trycatch, import, settimeout; interface, type), React (rfc, useState, useEffect), Python (def, class, if, for, while, try, with, main), Go (func, main, if, iferr, for, forr, struct), Rust (fn, pfn, struct, impl, test, if, for, match, println), Java (psvm / main, sout / sysout, fori, iter / foreach, if, try, class), Kotlin (main, fun, class, data, if, for, try, when), HTML (! / html:5, link:css, script:src, a, img, div), CSS (media, flex, grid, keyframes), Markdown (bold, italic, code, codeblock, link, image, heading2).
+- built-in sets, small and standard: PHP (php, class, fun, pubf, if, foreach, try), Laravel (Route::get, validate, dd, col), Blade (b:if, b:foreach, b:extends, b:section, b:csrf), JavaScript / TypeScript (log, function, if, ifelse, for, forof, trycatch, import, settimeout; interface, type), React (rfc, useState, useEffect), Python (def, class, if, for, while, try, with, main), Go (func, main, if, iferr, for, forr, struct), Rust (fn, pfn, struct, impl, test, if, for, match, println), Java (psvm / main, sout / sysout, fori, iter / foreach, if, try, class), Kotlin (main, fun, class, data, if, for, try, when), HTML (! / html:5, link:css, script:src, a, img, div; in .html, Blade, Vue and Svelte files, not in plain PHP files), CSS (media, flex, grid, keyframes), Markdown (bold, italic, code, codeblock, link, image, heading2).
 Using them:
 - Completion lists the snippets whose prefix starts with the word being typed, after the language helper's items ("name (snippet)", with the body as its documentation); picking one inserts it.
-- Tab right after a prefix (as a word: "elif" is not "if") expands it (JetBrains' live templates; in VS Code this is "Tab completion").
+- Tab right after a prefix (as a word: "elif" is not "if"; a prefix that starts with a sign, such as "!" or "@if", only at the start of a word or after a space or bracket: "Hello!" is not "!") expands it (JetBrains' live templates; in VS Code this is "Tab completion").
+- The clipboard is read only when the snippet uses `$CLIPBOARD`. A placeholder inside itself (`${1:x$1}`) is left out, as in VS Code; placeholders nested more than 32 deep are plain text and an expansion stops at 256 KB, so a project's snippet file can never hang the editor.
 - "Insert Live Template…" (⌘J in Tern classic, JetBrains, Sublime Text and Zed keys; Code menu, Find Action) lists every snippet of the file: type to filter (prefix first, then names), ↑ / ↓, Enter or a tap inserts; a selection becomes `$TM_SELECTED_TEXT`.
 - Inside a snippet the places are framed (the current one in the accent colour); Tab goes to the next, ⇧Tab to the previous, the places of one number are typed together (several cursors), `$0` (or the end) is the last stop and ends it; Esc ends it, and so does moving the cursor out (Tab is Tab again). A place with choices shows "Choose:" and a button per choice (a tap writes it and goes on).
 - Lines of a snippet start with the line's indentation; its tabs become the file's indent (a tab, or the smallest indentation the file uses, 4 spaces when none).
@@ -196,7 +197,13 @@ formatter as before.
 Black first (`ruff format` reads ruff.toml / `[tool.ruff]`), Black first when the project configures only Black
 (`[tool.black]`), then Ruff or Black on PATH, then the Ruff helper Tern set up (below). golangci-lint reads .golangci.yml
 (Run tasks). (0.9.1) "Reformat on save" formats a file Tern has no formatter for (Go, C / C++, Java, Kotlin…) with its
-language helper too, and saves it again (before: "No formatter for this file type").
+language helper too, and saves it again (before: "No formatter for this file type"; so with "Reformat on save" already
+On, these files now change on ⌘S as well). The helper is given the file's own indentation, as VS Code and JetBrains
+do: the project's `.editorconfig` (`indent_style`, `indent_size` / `tab_width`, the nearest file wins, `root = true`
+stops; read where the project is), else what the file's lines use (tabs, or the common step of spaces), else 4 spaces.
+gofmt always uses tabs. If you type while the helper works, its answer is dropped (it was for the older text) and a
+toast says "Not reformatted: the file changed while its language helper was working. Save again to reformat it"; the
+same for Organize imports on save.
 - "Organize imports on save" (Settings → Editor, off by default, VS Code's `source.organizeImports` on save): an explicit
   ⌘S first asks the file's language helpers for Organize Imports (gopls; Ruff's `source.organizeImports.ruff`), applies
   it in the editor and saves again, then reformats when "Reformat on save" is on. No helper that can: only the reformat.
@@ -216,21 +223,24 @@ A ▶ beside runnable code, as GoLand, RustRover and PyCharm show it (VS Code's 
   `test…` methods (pytest); in any file a `unittest.TestCase` class and its `test…` methods.
 - A tap on the ▶ (or right-click) opens its menu: "Run '<name>'", "Debug '<name>'", and for Go tests "Run '<name>' with
   Coverage" (`go test -cover`). The menu's first line is the file and line, with "passed last time" / "failed last
-  time". A tap on the line number next to it still adds a breakpoint; a line with a breakpoint (or where the debugger
+  time" / "No test ran last time". A tap on the line number next to it still adds a breakpoint; a line with a breakpoint (or where the debugger
   stopped) shows the debugger's mark instead of the ▶ (they share the gutter's icon column, as in Zed).
 - Run saves the files, then runs just that test in a terminal tab named after it, with the project's runtimes:
   - Go: `go test -v -run '^TestAdd$' ./calc` (benchmarks `-run '^$' -bench '^BenchmarkAdd$'`), `go run ./cmd/api`; in
     the module's folder (`cd svc && …`) when go.mod is not at the root.
   - Rust: `cargo test --package <p> --lib -- net::client::tests::adds --exact` (the module path from the file's place:
-    src/net/client.rs is `net::client`; `--bin <name>`, `--test <file>`, `--example`, `--bench` for those targets; a
-    test module without `--exact`), `cargo run --package <p> --bin <name>`; from the workspace's root, or in the crate's
+    src/net/client.rs is `net::client`; `--bin <name>`, `--test <file>`, `--example`, `--bench` for those targets, and
+    `--bin <name>` for a module of the program (src/main.rs says `mod cli;`, src/lib.rs does not) in a crate that has
+    both; a test module without `--exact`), `cargo run --package <p> --bin <name>`; from the workspace's root, or in the crate's
     folder when the project's root has no Cargo.toml.
   - Python: pytest `python -m pytest -rA tests/test_math.py::TestMath::test_add` (the project uses pytest, the file
     imports it or has plain test functions); unittest `python -m unittest -v tests.test_math.TestMath.test_add`;
     Django's `python manage.py test -v 2 shop.tests.OrderTests.test_total`; a main `python app/main.py`. The Python is the
     virtualenv's (as Run tasks).
 - When the run ends, each test's ▶ in that file shows how it did: a ▶ with a check (green) passed, a ▶ with a cross (red)
-  failed, read from the output (`--- PASS: TestX` / `go test -json`, `test a::b ... ok`, pytest's `PASSED path::test`
+  failed, a grey ▶ ran but no test ran (none matched, or the test is ignored / skipped: cargo's "0 passed … filtered
+  out" or `... ignored`, Go's "no tests to run" or `--- SKIP`, pytest's "no tests ran" / SKIPPED, unittest's
+  "Ran 0 tests" / `... skipped`; its menu says "No test ran last time"), read from the output (`--- PASS: TestX` / `go test -json`, `test a::b ... ok`, pytest's `PASSED path::test`
   summary and `-v` lines, unittest's and Django's `test_x (mod.Class.test_x) ... ok`; a parametrized test fails if any
   case fails). A test module, a class, or a test the output does not name shows how the run ended (its exit code). A
   program's ▶ shows no result. Results are this window's (they go when it closes).
@@ -248,8 +258,9 @@ A ▶ beside runnable code, as GoLand, RustRover and PyCharm show it (VS Code's 
   TypeScript / JavaScript (TSX, JSX, `.mjs .cjs .mts .cts`) → vtsls (an already installed typescript-language-server is
   used too); Vue → Vue language server 2.2 (`@vue/language-server@2.2.12`, in its own mode with the TypeScript library, as
   Zed's Vue extension ran 2.2; a 3.x one is passed over: it needs TypeScript's plugin, "hybrid mode"); Svelte → Svelte language server; Python → basedpyright (an installed Pyright is
-  used too) with the project's virtualenv, plus (0.9.1) Ruff (`ruff server`) next to it in a project that uses Ruff
-  (`[tool.ruff]`, ruff.toml) or configures no other formatter or linter (Black, autopep8, YAPF, flake8): Ruff's lint
+  used too) with the project's virtualenv, plus (0.9.1) Ruff (`ruff server`) next to it in a project that configures Ruff
+  (`[tool.ruff]` in pyproject.toml, ruff.toml, .ruff.toml), or in every Python project once you turn Ruff On in Settings →
+  Language servers (off there: never; a project without Ruff config shows it Off): Ruff's lint
   problems, its quick fixes ("Fix: …", "Disable for this line") in Show Context Actions with basedpyright's, Organize
   Imports; the project's virtualenv's Ruff first (0.5 or newer), else Tern installs Ruff with pip into its own folder
   (small: set up by itself, like the npm-based ones); Settings → Language servers lists it as "Ruff — Python (lint, fixes,
@@ -346,7 +357,8 @@ A ▶ beside runnable code, as GoLand, RustRover and PyCharm show it (VS Code's 
   machine its helper there); none for the file: "No language helper for this file: no call hierarchy here"; a helper
   without it: "<helper> has no call hierarchy"; not on a function: "No function here: put the cursor on a function or
   method name".
-- (0.9.1) Inlay hints (Settings → Editor "Inlay hints", On by default): the language helper's parameter names and
+- (0.9.1) Inlay hints (Settings → Editor "Inlay hints", On by default as in VS Code, also for people updating from an
+  older Tern): the language helper's parameter names and
   types drawn in the code in a muted colour (not part of the file; the cursor steps over them, copying leaves them out):
   for example `greet(name: "Ann")`, `let x: number`. Asked after each edit (100 ms after typing stops) for the whole
   file, or for a file of more than 3000 lines the rows shown and 300 around them (asked again when you scroll past
@@ -355,7 +367,7 @@ A ▶ beside runnable code, as GoLand, RustRover and PyCharm show it (VS Code's 
   clangd, jdtls and Kotlin LSP show their own defaults; a helper without hints shows none. Off: they go at once.
 - "Go to Implementation" (⌘⌥B): one result opens; several are listed in Search Everywhere's Text tab; none: "No implementation found".
 - "Find Usages" (⌥F7): all references including the declaration, listed in Search Everywhere's Text tab (a fixed list with each line's text, from the editor for open files; Enter opens one at its line); none: "No usages found for “word”". Without a language server's answer (0.8.4) it lists the name's text matches instead: every whole-word, same-case occurrence in the project's files (Find in Files' search, where the project is, up to 1000), with the note "Text matches for “word” (no language helper answered): every whole-word “word” in the project" above the list.
-- "Show Context Actions (Quick Fix)" (⌥⏎; ⌘. in VS Code and Zed; also ⌘. / ⌃. in the editor and Find Action): the language server's quick fixes and refactorings for the cursor or selection (with the problems on those lines), in the editor's own menu at the cursor; ↑ ↓ and Enter (or a tap) applies one: its edits go into the editors of open files (one ⌘Z each, unsaved edits kept) and into files not open where the project is; an action with a command runs it in the server (edits it asks for are applied the same way). None: "No quick fixes here". Without a running server: "The language helper is not running for this file (see the status bar)".
+- "Show Context Actions (Quick Fix)" (⌥⏎; ⌘. in VS Code and Zed; also ⌘. / ⌃. in the editor and Find Action): the language server's quick fixes and refactorings for the cursor or selection (with the problems on those lines), in the editor's own menu at the cursor; ↑ ↓ and Enter (or a tap) applies one (Enter only chooses: it never types a new line as well, here and in the completion list): its edits go into the editors of open files (one ⌘Z each, unsaved edits kept) and into files not open where the project is; an action with a command runs it in the server (edits it asks for are applied the same way). None: "No quick fixes here". Without a running server: "The language helper is not running for this file (see the status bar)".
 - "Problems" (⌘6; ⌘⇧M in VS Code and Zed; also the status bar's count ✕ errors ⚠ warnings): a popup listing every problem the project's language servers reported, grouped by file (errors first in each, with line:column and the server's name), "Problems — N errors, M warnings"; a tap or Enter opens the place. Most servers report the files you open. None: "No problems…". A stopped server's problems leave the list with it.
 - "Rename (symbol, or a file in the tree)" (⇧F6): a "Rename" box filled with the name under the cursor, taken from the editor (unsaved edits included), for the new name ("Enter renames it everywhere (language server) · Esc to close"; the "Rename" button does the same). The server computes the edits on what the editors show; files open in a tab are changed in their editor (unsaved edits kept, saved like any edit: auto-save or ⌘S, ⌘Z undoes), files not open are changed on disk where the project is; toast "Renamed (N places)" (files that could not be changed are named). With the file tree focused, ⇧F6 renames the selected file instead (topic files).
 - (0.9.1) "Organize Imports" (⌃⌥O in Tern classic and JetBrains, where IntelliJ calls it Optimize Imports; ⇧⌥O in VS
@@ -389,4 +401,8 @@ goes to the language server (the range of the edit, for every server that takes 
 takes only whole texts still gets the whole text): a letter typed in a 5,000-line file of another machine sends a
 letter, not the file. File Structure and the breadcrumbs of a file with unsaved edits get its text there once, then
 only the edits (the whole text again when that machine does not have it, or runs an older Tern). Call Hierarchy and
-inlay hints come from the helper there.
+inlay hints come from the helper there. (0.9.1) The helper's copy of a file never stays wrong: when a send to the
+other machine is lost (the connection dropped), every open file is opened again there with its whole text at the next
+edit, and the whole text goes again after 200 edits or 2 minutes anyway. Edits a helper makes (Reformat Code, format
+on save, rename, quick fixes, Organize Imports) are applied only to the text they were made for: typed meanwhile, they
+are dropped with "The file changed while the language helper worked: nothing was changed, try again" (this Mac too).

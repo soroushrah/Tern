@@ -3,6 +3,12 @@
 //! content (deduplicated by hash), compressed, kept 30 days and at most 100 MB per project (the oldest go first).
 //! Big moments get a label ("Before Replace in Files", "Before Claude's edit"). Works for files without git too.
 //!
+//! (0.9.1 review) Never kept: secrets and logs (`.env*`, `*.key`, `*.pem`, `id_*`, `*.log`), files under `storage/`,
+//! `logs/`, `tmp/`, dependency, build and cache folders; a change on disk of a file listed in `.gitignore` only when the
+//! file was saved in Tern before (you work on it). A file changed on disk again and again is kept at most once per
+//! `DISK_EVERY` (its last state then). Over 100 MB the oldest go at once. The index is kept in memory per project
+//! (read once; a write appends one line).
+//!
 //! The window lists a file's versions, shows one against the current text and puts one back; for a project on another
 //! machine all of this runs there (`host_call`), only the list and the chosen text come back.
 use serde::{Deserialize, Serialize};
@@ -16,8 +22,17 @@ pub const KEEP_MS: u64 = 30 * 86_400_000;
 pub const MAX_BYTES: u64 = 100 << 20;
 /// Files larger than this are not kept (a log, a dump).
 pub const MAX_FILE: usize = 2 << 20;
-/// Folders whose files are not kept (build output, dependencies, git itself).
-const SKIP: &[&str] = &[".git", "node_modules", "target", "vendor", "dist", "build", ".next", ".gradle", "Pods", "DerivedData", ".venv", "__pycache__", ".cache", ".idea", ".build"];
+/// Folders whose files are not kept (build output, dependencies, caches, logs, uploads, git itself).
+const SKIP: &[&str] = &[".git", "node_modules", "target", "vendor", "dist", "build", ".next", ".nuxt", ".gradle", "Pods", "DerivedData", ".venv", "venv", "__pycache__", ".cache", "cache", ".idea", ".build",
+    "storage", "logs", "log", "tmp", "temp", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".tox", "coverage", ".turbo", ".parcel-cache", ".svelte-kit", "bower_components", ".terraform"];
+/// (0.9.1 review) A file changed on disk is kept at most once in this long (a file written again and again: its
+/// state at the end of each period).
+pub const DISK_EVERY: std::time::Duration = std::time::Duration::from_secs(30);
+#[cfg(test)] pub static TEST_DISK_EVERY_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+fn disk_every() -> std::time::Duration {
+    #[cfg(test)] { let ms = TEST_DISK_EVERY_MS.load(std::sync::atomic::Ordering::Relaxed); if ms > 0 { return std::time::Duration::from_millis(ms) } }
+    DISK_EVERY
+}
 
 /// One kept version of a file.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -66,6 +81,57 @@ static LOCK: Mutex<()> = Mutex::new(());
 /// When each project was last pruned (ms).
 static PRUNED: Mutex<Option<HashMap<String, u64>>> = Mutex::new(None);
 
+/// (0.9.1 review) A project's index in memory: read from disk once (again only when the file was changed by another
+/// Tern on this machine: its length is not what this one wrote), then appended to.
+struct Idx { entries: Vec<Entry>, sizes: HashMap<String, u64>, users: HashMap<String, usize>, total: u64, file_len: u64 }
+static IDX: Mutex<Option<HashMap<PathBuf, Idx>>> = Mutex::new(None);
+/// Tests: how often each project's index was read from disk; a smaller cap for one project.
+#[cfg(test)] static LOADS: std::sync::LazyLock<Mutex<HashMap<PathBuf, usize>>> = std::sync::LazyLock::new(Default::default);
+#[cfg(test)] static TEST_MAX: Mutex<Option<(PathBuf, u64)>> = Mutex::new(None);
+fn max_bytes(dir: &Path) -> u64 {
+    #[cfg(test)] { if let Some((d, n)) = TEST_MAX.lock().unwrap().as_ref() { if d == dir { return *n } } }
+    let _ = dir; MAX_BYTES
+}
+fn index_len(dir: &Path) -> u64 { std::fs::metadata(dir.join("index.jsonl")).map(|m| m.len()).unwrap_or(0) }
+fn blob_size(dir: &Path, h: &str) -> u64 { std::fs::metadata(dir.join("blobs").join(format!("{h}.gz"))).map(|m| m.len()).unwrap_or(0) }
+impl Idx {
+    fn load(dir: &Path) -> Idx {
+        #[cfg(test)] { *LOADS.lock().unwrap().entry(dir.to_path_buf()).or_default() += 1; }
+        let len = index_len(dir);
+        let entries = read_index(dir);
+        let mut i = Idx { entries: vec![], sizes: HashMap::new(), users: HashMap::new(), total: 0, file_len: len };
+        for e in entries { i.add(dir, e, None); }
+        i
+    }
+    fn add(&mut self, dir: &Path, e: Entry, size: Option<u64>) {
+        if !self.sizes.contains_key(&e.hash) { let n = size.unwrap_or_else(|| blob_size(dir, &e.hash)); self.sizes.insert(e.hash.clone(), n); self.total += n; }
+        *self.users.entry(e.hash.clone()).or_default() += 1;
+        self.entries.push(e);
+    }
+    /// Drop versions older than `keep` and the oldest while the copies take more than `max`; the copies no version
+    /// uses any more are deleted. How many versions went.
+    fn prune(&mut self, dir: &Path, now: u64, keep: u64, max: u64) -> Result<usize, String> {
+        let mut cut = 0;
+        while cut < self.entries.len() && (now.saturating_sub(self.entries[cut].time) > keep || self.total > max) {
+            let h = self.entries[cut].hash.clone();
+            if let Some(n) = self.users.get_mut(&h) { *n -= 1; if *n == 0 { self.users.remove(&h); self.total = self.total.saturating_sub(self.sizes.remove(&h).unwrap_or(0)); let _ = std::fs::remove_file(dir.join("blobs").join(format!("{h}.gz"))); } }
+            cut += 1;
+        }
+        if cut > 0 { self.entries.drain(..cut); write_index(dir, &self.entries)?; self.file_len = index_len(dir); }
+        Ok(cut)
+    }
+}
+/// The project's index, read once (or again when another Tern changed it).
+fn with_idx<R>(dir: &Path, f: impl FnOnce(&mut Idx) -> R) -> R {
+    let mut g = IDX.lock().unwrap_or_else(|e| e.into_inner());
+    let m = g.get_or_insert_with(HashMap::new);
+    let len = index_len(dir);
+    let fresh = m.get(dir).is_some_and(|i| i.file_len == len);
+    if !fresh { m.insert(dir.to_path_buf(), Idx::load(dir)); }
+    if m.len() > 64 { let keep = dir.to_path_buf(); m.retain(|k, _| *k == keep); }
+    f(m.get_mut(dir).unwrap())
+}
+
 fn now_ms() -> u64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0) }
 
 fn read_index(dir: &Path) -> Vec<Entry> {
@@ -77,11 +143,54 @@ fn write_index(dir: &Path, es: &[Entry]) -> Result<(), String> {
     std::fs::write(&tmp, s).map_err(|e| e.to_string())?; std::fs::rename(&tmp, dir.join("index.jsonl")).map_err(|e| e.to_string())
 }
 
-/// Whether a file is one Local History keeps (text, not too large, not in build or dependency folders).
+/// Whether a file is one Local History keeps: not in build, dependency, cache, log or upload folders, not a secret
+/// (`.env*`, keys, certificates) or a log, not an editor's temporary file.
 pub fn keeps(path: &str) -> bool {
     if path.split('/').any(|seg| SKIP.contains(&seg)) { return false }
     let base = base_dir(); if Path::new(path).starts_with(&base) { return false }
-    !path.ends_with('~') && !path.ends_with(".swp") && !path.ends_with(".tmp") && !path.ends_with(".DS_Store")
+    let name = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
+    if secret_or_log(&name) { return false }
+    !name.ends_with('~') && !name.ends_with(".swp") && !name.ends_with(".tmp") && name != ".ds_store"
+}
+/// (0.9.1 review) A file name that holds secrets or is a log: never copied anywhere by Tern.
+pub fn secret_or_log(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    n.starts_with(".env") || n.strip_prefix("id_").is_some_and(|k| ["rsa", "dsa", "ecdsa", "ed25519"].iter().any(|x| k.starts_with(x))) || n.ends_with(".log") || n.contains(".log.")
+        || [".key", ".pem", ".p12", ".pfx", ".keystore", ".jks", ".kdbx", ".ovpn"].iter().any(|x| n.ends_with(x))
+        || matches!(n.as_str(), "credentials" | "credentials.json" | ".netrc" | ".pgpass" | ".npmrc" | ".pypirc" | "auth.json" | "secrets.yml" | "secrets.yaml" | "master.key")
+}
+
+/// (0.9.1 review) Whether `.gitignore` files (from `root` down to the file's folder, the deepest deciding, and
+/// `.git/info/exclude`) leave the file out. Each folder's rules are read once and again when the file changes.
+pub fn gitignored(root: &str, path: &str) -> bool {
+    use ignore::Match;
+    let (root, p) = (Path::new(root), Path::new(path));
+    if !p.starts_with(root) { return false }
+    let mut d = p.parent();
+    while let Some(dir) = d {
+        if let Some(gi) = ignore_of(dir, dir == root) {
+            match gi.matched_path_or_any_parents(p, false) { Match::Ignore(_) => return true, Match::Whitelist(_) => return false, Match::None => {} }
+        }
+        if dir == root { break }
+        d = dir.parent();
+    }
+    false
+}
+fn ignore_of(dir: &Path, top: bool) -> Option<std::sync::Arc<ignore::gitignore::Gitignore>> {
+    type Cache = HashMap<PathBuf, (Option<std::time::SystemTime>, Option<std::sync::Arc<ignore::gitignore::Gitignore>>)>;
+    static C: Mutex<Option<Cache>> = Mutex::new(None);
+    let f = dir.join(".gitignore"); let x = dir.join(".git/info/exclude");
+    let stamp = [&f, &x].iter().filter_map(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok()).max();
+    if let Some((s, gi)) = C.lock().unwrap().as_ref().and_then(|m| m.get(dir).cloned()) { if s == stamp { return gi } }
+    let gi = stamp.and_then(|_| {
+        let mut b = ignore::gitignore::GitignoreBuilder::new(dir);
+        if f.is_file() { b.add(&f); }
+        if top && x.is_file() { b.add(&x); }
+        b.build().ok().map(std::sync::Arc::new)
+    });
+    let mut g = C.lock().unwrap(); let m = g.get_or_insert_with(HashMap::new); if m.len() > 4096 { m.clear(); }
+    m.insert(dir.to_path_buf(), (stamp, gi.clone()));
+    gi
 }
 
 /// Keep this version of a file (`text`: what to keep; None: the file as it is on disk). False when nothing was kept:
@@ -103,64 +212,66 @@ pub fn snapshot_here(path: &str, text: Option<&str>, source: &str, label: &str) 
     std::fs::create_dir_all(dir.join("blobs")).map_err(|e| e.to_string())?;
     if !dir.join("project.txt").exists() { let _ = std::fs::write(dir.join("project.txt"), &project); }
     let h = hash_of(text);
-    let idx = read_index(&dir);
-    let last = idx.iter().rev().find(|e| e.path == path);
-    // the same text again: nothing new (a label is kept as its own row, it marks a moment)
-    if last.is_some_and(|e| e.hash == h) && label.is_empty() { return Ok(false) }
-    let blob = dir.join("blobs").join(format!("{h}.gz"));
-    if !blob.exists() {
-        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
-        gz.write_all(text.as_bytes()).map_err(|e| e.to_string())?;
-        let bytes = gz.finish().map_err(|e| e.to_string())?;
-        let tmp = blob.with_extension("tmp"); std::fs::write(&tmp, bytes).map_err(|e| e.to_string())?; std::fs::rename(&tmp, &blob).map_err(|e| e.to_string())?;
-    }
-    // two versions in the same millisecond keep their order
-    let t = now_ms().max(idx.last().map(|e| e.time + 1).unwrap_or(0));
-    let e = Entry { path: path.to_string(), time: t, hash: h, source: source.to_string(), label: label.to_string(), size: text.len() as u64 };
-    let mut f = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("index.jsonl")).map_err(|e| e.to_string())?;
-    f.write_all(format!("{}\n", serde_json::to_string(&e).unwrap_or_default()).as_bytes()).map_err(|e| e.to_string())?;
-    drop(f);
-    // pruned now and then (not at every save)
-    let due = { let mut g = PRUNED.lock().unwrap(); let m = g.get_or_insert_with(HashMap::new); let last = m.get(&project).copied().unwrap_or(0); if t.saturating_sub(last) > 10 * 60_000 { m.insert(project.clone(), t); true } else { false } };
-    if due { let _ = prune_dir(&dir, t, KEEP_MS, MAX_BYTES); }
-    Ok(true)
+    with_idx(&dir, |idx| -> Result<bool, String> {
+        let last = idx.entries.iter().rev().find(|e| e.path == path);
+        // the same text again: nothing new (a label is kept as its own row, it marks a moment)
+        if last.is_some_and(|e| e.hash == h) && label.is_empty() { return Ok(false) }
+        let blob = dir.join("blobs").join(format!("{h}.gz"));
+        let mut size = None;
+        if !blob.exists() {
+            let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+            gz.write_all(text.as_bytes()).map_err(|e| e.to_string())?;
+            let bytes = gz.finish().map_err(|e| e.to_string())?;
+            size = Some(bytes.len() as u64);
+            let tmp = blob.with_extension("tmp"); std::fs::write(&tmp, bytes).map_err(|e| e.to_string())?; std::fs::rename(&tmp, &blob).map_err(|e| e.to_string())?;
+        }
+        // two versions in the same millisecond keep their order
+        let t = now_ms().max(idx.entries.last().map(|e| e.time + 1).unwrap_or(0));
+        let e = Entry { path: path.to_string(), time: t, hash: h, source: source.to_string(), label: label.to_string(), size: text.len() as u64 };
+        let line = format!("{}\n", serde_json::to_string(&e).unwrap_or_default());
+        let mut f = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("index.jsonl")).map_err(|e| e.to_string())?;
+        f.write_all(line.as_bytes()).map_err(|e| e.to_string())?;
+        drop(f);
+        idx.file_len += line.len() as u64;
+        idx.add(&dir, e, size);
+        // over the cap: the oldest go now; old ones now and then (not at every save)
+        let max = max_bytes(&dir);
+        let due = idx.total > max || { let mut g = PRUNED.lock().unwrap(); let m = g.get_or_insert_with(HashMap::new); let last = m.get(&project).copied().unwrap_or(0); if t.saturating_sub(last) > 10 * 60_000 { m.insert(project.clone(), t); true } else { false } };
+        if due { let _ = idx.prune(&dir, t, KEEP_MS, max); }
+        Ok(true)
+    })
+}
+
+/// Whether a file's history has a version saved in Tern (you work on it: its changes on disk are kept too, even when
+/// `.gitignore` lists it).
+fn saved_in_tern(path: &str) -> bool {
+    let dir = bucket(&project_of(path));
+    if !dir.join("index.jsonl").exists() { return false }
+    let _one = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    with_idx(&dir, |i| i.entries.iter().any(|e| e.path == path && e.source == "Saved"))
 }
 
 /// Drop versions older than `keep` and, while the copies take more than `max` bytes, the oldest; then the copies no
 /// version uses. How many versions went.
 pub fn prune_dir(dir: &Path, now: u64, keep: u64, max: u64) -> Result<usize, String> {
-    let mut idx = read_index(dir);
-    let before = idx.len();
-    idx.retain(|e| now.saturating_sub(e.time) <= keep);
-    let size_of = |h: &str| std::fs::metadata(dir.join("blobs").join(format!("{h}.gz"))).map(|m| m.len()).unwrap_or(0);
-    let mut sizes: HashMap<String, u64> = HashMap::new();
-    for e in &idx { sizes.entry(e.hash.clone()).or_insert_with(|| size_of(&e.hash)); }
-    let mut total: u64 = sizes.values().sum();
-    // oldest first, each copy counted until its last user goes
-    let mut users: HashMap<String, usize> = HashMap::new(); for e in &idx { *users.entry(e.hash.clone()).or_default() += 1; }
-    let mut cut = 0;
-    while total > max && cut < idx.len() {
-        let h = idx[cut].hash.clone(); let n = users.get_mut(&h).unwrap(); *n -= 1;
-        if *n == 0 { total = total.saturating_sub(sizes.get(&h).copied().unwrap_or(0)); }
-        cut += 1;
-    }
-    idx.drain(..cut);
-    if idx.len() != before { write_index(dir, &idx)?; }
-    let used: std::collections::HashSet<String> = idx.iter().map(|e| format!("{}.gz", e.hash)).collect();
-    if let Ok(rd) = std::fs::read_dir(dir.join("blobs")) { for f in rd.flatten() { let n = f.file_name().to_string_lossy().to_string(); if !used.contains(&n) { let _ = std::fs::remove_file(f.path()); } } }
-    Ok(before - idx.len())
+    let _one = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let n = with_idx(dir, |i| i.prune(dir, now, keep, max))?;
+    let used: std::collections::HashSet<String> = with_idx(dir, |i| i.users.keys().map(|h| format!("{h}.gz")).collect());
+    if let Ok(rd) = std::fs::read_dir(dir.join("blobs")) { for f in rd.flatten() { let n = f.file_name().to_string_lossy().to_string(); if !used.contains(&n) && n.ends_with(".gz") { let _ = std::fs::remove_file(f.path()); } } }
+    Ok(n)
 }
 
 /// A file's versions here, newest first.
 pub fn list_here(path: &str) -> Vec<Entry> {
     let dir = bucket(&project_of(path));
-    let mut v: Vec<Entry> = read_index(&dir).into_iter().filter(|e| e.path == path).collect();
+    let _one = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut v: Vec<Entry> = with_idx(&dir, |i| i.entries.iter().filter(|e| e.path == path).cloned().collect());
     v.reverse(); v
 }
 /// The text of one version (`id` from `Entry::id`).
 pub fn text_here(path: &str, id: &str) -> Result<String, String> {
     let dir = bucket(&project_of(path));
-    let e = read_index(&dir).into_iter().find(|e| e.path == path && e.id() == id).ok_or("That version is no longer kept")?;
+    let e = { let _one = LOCK.lock().unwrap_or_else(|e| e.into_inner()); with_idx(&dir, |i| i.entries.iter().find(|e| e.path == path && e.id() == id).cloned()) }.ok_or("That version is no longer kept")?;
     let f = std::fs::File::open(dir.join("blobs").join(format!("{}.gz", e.hash))).map_err(|_| "That version is no longer kept".to_string())?;
     let mut s = String::new(); flate2::read::GzDecoder::new(f).read_to_string(&mut s).map_err(|e| e.to_string())?;
     Ok(s)
@@ -169,25 +280,59 @@ pub fn text_here(path: &str, id: &str) -> Result<String, String> {
 // ------------------------------------------------------------------------------------ changes noticed on the disk
 
 /// Files changed on disk in a watched project (core/fswatch.rs): each is kept as it is now, in the background, one at
-/// a time (a save Tern itself made was kept first and is not kept twice).
-pub fn noticed(_root: &str, paths: &[String]) {
+/// a time (a save Tern itself made was kept first and is not kept twice). Not kept: what `keeps` leaves out, and files
+/// `.gitignore` lists unless saved in Tern before; a file changed again within `DISK_EVERY` is kept once at the end
+/// of that time (its state then).
+pub fn noticed(root: &str, paths: &[String]) {
     if paths.is_empty() || std::env::var("TERN_NO_HISTORY").is_ok() { return }
     let ps: Vec<String> = paths.iter().filter(|p| keeps(p)).take(500).cloned().collect();
     if ps.is_empty() { return }
-    queue(Job::Disk(ps));
+    queue(Job::Disk(root.to_string(), ps));
 }
-enum Job { Disk(Vec<String>), One(String, Option<String>, String, String), Done(std::sync::mpsc::Sender<()>) }
+enum Job { Disk(String, Vec<String>), One(String, Option<String>, String, String), Done(std::sync::mpsc::Sender<()>) }
 static TX: Mutex<Option<std::sync::mpsc::Sender<Job>>> = Mutex::new(None);
+/// The background worker's state: when each file changed on disk was last kept, and the files waiting for their
+/// period to end (with their project folder).
+#[derive(Default)]
+struct Disk { kept: HashMap<String, std::time::Instant>, waiting: HashMap<String, (std::time::Instant, String)> }
+impl Disk {
+    fn changed(&mut self, root: &str, p: &str) {
+        if !Path::new(p).is_file() { return }
+        if gitignored(root, p) && !saved_in_tern(p) { return }
+        let now = std::time::Instant::now();
+        match self.kept.get(p) {
+            Some(t) if now.duration_since(*t) < disk_every() => { let due = *t + disk_every(); self.waiting.entry(p.to_string()).or_insert((due, root.to_string())); }
+            _ => self.keep(p, now),
+        }
+    }
+    fn keep(&mut self, p: &str, now: std::time::Instant) {
+        if snapshot_here(p, None, "Changed on disk", "").unwrap_or(false) { self.kept.insert(p.to_string(), now); }
+        if self.kept.len() > 10_000 { let every = disk_every(); self.kept.retain(|_, t| now.duration_since(*t) < every); }
+    }
+    /// The files whose period ended: kept as they are now.
+    fn due(&mut self) {
+        let now = std::time::Instant::now();
+        let ready: Vec<String> = self.waiting.iter().filter(|(_, (t, _))| *t <= now).map(|(p, _)| p.clone()).collect();
+        for p in ready { self.waiting.remove(&p); if Path::new(&p).is_file() { self.keep(&p, now); } }
+    }
+    fn wait(&self) -> std::time::Duration { self.waiting.values().map(|(t, _)| t.saturating_duration_since(std::time::Instant::now())).min().unwrap_or(std::time::Duration::from_secs(3600)) }
+}
 fn queue(j: Job) {
     let mut g = TX.lock().unwrap();
     let tx = g.get_or_insert_with(|| {
         let (tx, rx) = std::sync::mpsc::channel::<Job>();
         std::thread::Builder::new().name("tern-local-history".into()).spawn(move || {
-            for j in rx { match j {
-                Job::Disk(ps) => for p in ps { if Path::new(&p).is_file() { let _ = snapshot_here(&p, None, "Changed on disk", ""); } },
-                Job::One(p, t, s, l) => { let _ = snapshot_here(&p, t.as_deref(), &s, &l); }
-                Job::Done(tx) => { let _ = tx.send(()); }
-            } }
+            let mut disk = Disk::default();
+            loop {
+                let j = match rx.recv_timeout(disk.wait()) { Ok(j) => Some(j), Err(std::sync::mpsc::RecvTimeoutError::Timeout) => None, Err(_) => return };
+                match j {
+                    Some(Job::Disk(root, ps)) => for p in ps { disk.changed(&root, &p); },
+                    Some(Job::One(p, t, s, l)) => { let _ = snapshot_here(&p, t.as_deref(), &s, &l); }
+                    Some(Job::Done(tx)) => { let _ = tx.send(()); }
+                    None => {}
+                }
+                disk.due();
+            }
         }).ok();
         tx
     });
@@ -314,6 +459,70 @@ mod tests {
         claude_line(&line, &d.to_string_lossy());
         flush();
         assert_eq!(list_here(&p)[0].label, "Before Claude's edit");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// (0.9.1 review) Secrets, logs, uploads and caches are never copied; a gitignored file changed on disk is kept
+    /// only when it was saved in Tern before.
+    #[test]
+    fn secrets_logs_and_gitignored_files_are_not_kept() {
+        let d = proj("secrets");
+        for f in [".env", ".env.local", "app.log", "storage/logs/laravel.log", "storage/app/upload.txt", "logs/today.txt", "tmp/x.txt", "id_rsa", "id_ed25519.pub", "server.key", "cert.pem", "bootstrap/cache/config.php", "a.log.1"] {
+            let p = d.join(f).to_string_lossy().to_string();
+            assert!(!keeps(&p), "{f}");
+            assert!(!snapshot_here(&p, Some("SECRET=1"), "Saved", "").unwrap(), "{f}");
+        }
+        assert!(keeps(&d.join("src/env.ts").to_string_lossy()) && keeps(&d.join("logo.svg").to_string_lossy()) && keeps(&d.join("catalog.php").to_string_lossy()));
+        // .gitignore: a generated file changed on disk is not kept; once saved in Tern, its changes are
+        std::fs::write(d.join(".gitignore"), "*.generated\n/out-dir/\n").unwrap();
+        std::fs::create_dir_all(d.join("sub/out-dir")).unwrap();
+        let g = d.join("a.generated"); let gp = g.to_string_lossy().to_string();
+        let root = d.to_string_lossy().to_string();
+        assert!(gitignored(&root, &gp)); assert!(!gitignored(&root, &d.join("out-dir2.txt").to_string_lossy()));
+        std::fs::create_dir_all(d.join("out-dir")).unwrap(); assert!(gitignored(&root, &d.join("out-dir/x.txt").to_string_lossy()), "a file in an ignored folder");
+        std::fs::write(d.join("sub/.gitignore"), "!keep.generated\n").unwrap();
+        assert!(!gitignored(&root, &d.join("sub/keep.generated").to_string_lossy()), "a deeper .gitignore decides");
+        std::fs::write(&g, "v1\n").unwrap();
+        noticed(&root, &[gp.clone()]); flush();
+        assert!(list_here(&gp).is_empty(), "gitignored, changed on disk: not kept");
+        assert!(snapshot_here(&gp, Some("mine\n"), "Saved", "").unwrap(), "saved in Tern: kept");
+        std::fs::write(&g, "v2\n").unwrap();
+        noticed(&root, &[gp.clone()]); flush();
+        assert_eq!(list_here(&gp).len(), 2, "you work on it: its changes on disk are kept too");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// (0.9.1 review) A file written on disk again and again is kept once per period, its last state at the end; over
+    /// the cap the oldest go at once (not 10 minutes later); the index is read once, then appended to.
+    #[test]
+    fn disk_changes_are_rate_limited_and_the_cap_prunes_at_once() {
+        TEST_DISK_EVERY_MS.store(400, std::sync::atomic::Ordering::Relaxed);
+        let d = proj("rate"); let f = d.join("busy.txt"); let p = f.to_string_lossy().to_string(); let root = d.to_string_lossy().to_string();
+        std::fs::write(&f, "write 0\n").unwrap(); noticed(&root, &[p.clone()]); flush();
+        for i in 1..6 { std::fs::write(&f, format!("write {i}\n")).unwrap(); noticed(&root, &[p.clone()]); }
+        flush();
+        assert_eq!(list_here(&p).len(), 1, "the first change kept, the others wait");
+        std::thread::sleep(std::time::Duration::from_millis(700)); flush();
+        let l = list_here(&p);
+        assert_eq!(l.len(), 2, "{l:?}");
+        assert_eq!(text_here(&p, &l[0].id()).unwrap(), "write 5\n", "the last state at the end of the period");
+        // the index was read from disk once for all of this
+        let dir = bucket(&project_of(&p));
+        assert_eq!(LOADS.lock().unwrap().get(&dir).copied(), Some(1));
+        // another Tern on this Mac wrote to it: read again
+        let other = Entry { path: p.clone(), time: now_ms() + 10, hash: l[0].hash.clone(), source: "Saved".into(), label: "other".into(), size: 8 };
+        std::fs::OpenOptions::new().append(true).open(dir.join("index.jsonl")).unwrap().write_all(format!("{}\n", serde_json::to_string(&other).unwrap()).as_bytes()).unwrap();
+        assert_eq!(list_here(&p)[0].label, "other");
+        // a small cap for this project: the oldest go as soon as a save passes it
+        *TEST_MAX.lock().unwrap() = Some((dir.clone(), 6_000));
+        let q = d.join("big.txt").to_string_lossy().to_string();
+        // (text that does not compress: a little random generator)
+        let mut x: u64 = 0x9e3779b97f4a7c15;
+        for _ in 0..6 { let t: String = (0..4000).map(|_| { x ^= x << 13; x ^= x >> 7; x ^= x << 17; (b'a' + (x % 26) as u8) as char }).collect(); snapshot_here(&q, Some(&t), "Saved", "").unwrap(); }
+        let total: u64 = std::fs::read_dir(dir.join("blobs")).unwrap().flatten().map(|f| f.metadata().unwrap().len()).sum();
+        assert!(total <= 6_000 + 3_000, "pruned at once: {total}");
+        assert!(list_here(&q).len() < 6 && !list_here(&q).is_empty());
+        *TEST_MAX.lock().unwrap() = None;
         let _ = std::fs::remove_dir_all(&d);
     }
 

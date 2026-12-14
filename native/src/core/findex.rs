@@ -15,8 +15,12 @@ use std::time::{Duration, Instant};
 
 /// Folders never listed, anywhere in a project (version control, build output, caches; as JetBrains leaves them out).
 pub const NEVER: [&str; 22] = [".git", ".hg", ".svn", "target", "dist", "build", "out", ".next", ".nuxt", ".svelte-kit", ".turbo", ".parcel-cache", ".cache", "coverage", ".idea", ".vscode-test", "__pycache__", ".pytest_cache", ".mypy_cache", ".gradle", "DerivedData", ".DS_Store"];
-/// Folders never listed, by their place in the project (Laravel's caches).
-pub const NEVER_AT: [&str; 2] = ["storage/framework", "bootstrap/cache"];
+/// Folders never listed, by their place in the project (Laravel's caches, logs, uploaded files, and `public/storage`,
+/// the link `php artisan storage:link` makes to storage/app/public). Gitignored, but searched by default (0.9.1):
+/// these hold no code and can be huge.
+pub const NEVER_AT: [&str; 5] = ["storage/framework", "bootstrap/cache", "storage/logs", "storage/app", "public/storage"];
+/// (0.9.1 review) Files never listed: logs (`*.log`; often huge, and gitignored, so the 0.9.1 default would search them).
+pub fn never_file(name: &str) -> bool { name == ".DS_Store" || name.ends_with(".log") }
 /// The dependency folders of every language (Composer / Go / Bundler / a Cargo vendor, npm, Python's virtualenvs,
 /// CocoaPods): listed only with "Include libraries" (JetBrains' Project and Libraries), .gitignore or not.
 pub const LIBS: [&str; 5] = ["vendor", "node_modules", ".venv", "venv", "Pods"];
@@ -34,8 +38,10 @@ impl Scope {
     /// The scope of a window here: Include libraries ticked or not, and Settings' choice.
     pub fn of(libs: bool) -> Scope { Scope { libs, gitignore: SKIP_GITIGNORED.load(Relaxed) } }
     /// What an older Tern's "Include vendor & ignored files" means now (asked by an older device, or no scope given):
-    /// on, everything with the libraries; off, the default.
-    pub fn of_old(include: bool) -> Scope { if include { Scope { libs: true, gitignore: false } } else { Scope::of(false) } }
+    /// on, everything with the libraries; off, what it meant there: .gitignore respected (decided in the 0.9.1
+    /// review: an older device that never offered "Skip files listed in .gitignore" keeps the results it always had,
+    /// it never starts seeing gitignored files by itself; manual: search topic).
+    pub fn of_old(include: bool) -> Scope { if include { Scope { libs: true, gitignore: false } } else { Scope { libs: false, gitignore: true } } }
     /// The old flag for an older Tern on the other machine: on whenever this scope would show ignored files.
     pub fn old_flag(&self) -> bool { !self.gitignore || self.libs }
     /// A call's scope: its own, or from the old flag.
@@ -47,7 +53,8 @@ impl Scope {
     /// Whether a path (relative to the project) is in a folder left out.
     pub fn skips_path(&self, rel: &str) -> bool {
         let segs: Vec<&str> = rel.split('/').collect();
-        (0..segs.len()).any(|i| { let (name, upto) = (segs[i], segs[..=i].join("/")); (i + 1 < segs.len() || name == ".DS_Store") && self.skips_dir(name, &upto) })
+        let last = segs.len() - 1;
+        never_file(segs[last]) || (0..segs.len()).any(|i| { let (name, upto) = (segs[i], segs[..=i].join("/")); (i < last || NEVER_AT.iter().any(|n| upto == *n || upto.ends_with(&format!("/{n}")))) && self.skips_dir(name, &upto) })
     }
 }
 /// (an older caller's "with ignored files" flag)
@@ -67,9 +74,10 @@ pub fn walkers(dir: &std::path::Path, root: &str, sc: Scope, keep: impl Fn(&igno
         b.filter_entry(move |e| {
             let rel = e.path().to_str().and_then(|p| rel_of(&root, p)).unwrap_or("");
             let name = e.file_name().to_str().unwrap_or("");
-            if name == ".DS_Store" { return false }
             let is_dir = e.file_type().is_some_and(|t| t.is_dir());
-            if is_dir && e.depth() > 0 && (sc.skips_dir(name, rel) || (no_libs && LIBS.contains(&name))) { return false }
+            if !is_dir && never_file(name) { return false }
+            // (public/storage is a link to a folder: left out as the folder would be)
+            if (is_dir || e.path_is_symlink()) && e.depth() > 0 && (sc.skips_dir(name, rel) || (no_libs && is_dir && LIBS.contains(&name))) { return false }
             if only_libs && !is_dir && !in_libs(rel) { return false }
             keep(e)
         });
@@ -79,6 +87,9 @@ pub fn walkers(dir: &std::path::Path, root: &str, sc: Scope, keep: impl Fn(&igno
 }
 /// The most files and symbols kept per project (memory stays bounded; the window says when a limit was reached).
 pub const MAX_FILES: usize = 1_000_000;
+/// (0.9.1 review) The most bytes of file names kept per project (gitignored files are listed now: a folder of
+/// generated data must not take the memory of the machine the project is on).
+pub const MAX_NAME_BYTES: usize = 96 << 20;
 pub const MAX_SYMS: usize = 4_000_000;
 /// Files larger than this are not read for symbols (generated code, bundles).
 const SYM_FILE_MAX: u64 = 512 * 1024;
@@ -161,9 +172,10 @@ impl Index {
             }
             let out: Arc<Mutex<Vec<Box<str>>>> = Arc::new(Mutex::new(Vec::new()));
             let capped = Arc::new(AtomicBool::new(false));
+            let bytes = Arc::new(AtomicU64::new(0));
             let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(8);
             for mut w in walkers(std::path::Path::new(&root), &root, ix.scope, |_| true) { w.threads(threads).build_parallel().run(|| {
-                let (out, capped, root, ix2) = (out.clone(), capped.clone(), root.clone(), ix.clone());
+                let (out, capped, root, ix2, bytes) = (out.clone(), capped.clone(), root.clone(), ix.clone(), bytes.clone());
                 // each walker thread's batch; what is left goes in when the thread is done (Drop)
                 let mut mine = Flush { mine: Vec::with_capacity(1024), out: out.clone() };
                 Box::new(move |e| {
@@ -171,10 +183,10 @@ impl Index {
                     if ix2.generation.load(Acquire) != generation { return WalkState::Quit }
                     let Ok(e) = e else { return WalkState::Continue };
                     if e.file_type().is_some_and(|t| t.is_file()) {
-                        if let Some(r) = e.path().to_str().and_then(|p| rel_of(&root, p)) { mine.mine.push(r.into()); }
+                        if let Some(r) = e.path().to_str().and_then(|p| rel_of(&root, p)) { bytes.fetch_add(r.len() as u64, Relaxed); mine.mine.push(r.into()); }
                         if mine.mine.len() >= 1024 {
                             let mut o = out.lock().unwrap();
-                            if o.len() >= MAX_FILES { capped.store(true, Release); return WalkState::Quit }
+                            if o.len() >= MAX_FILES || bytes.load(Relaxed) as usize >= MAX_NAME_BYTES { capped.store(true, Release); return WalkState::Quit }
                             o.append(&mut mine.mine);
                         }
                     }
@@ -186,7 +198,7 @@ impl Index {
             let set: BTreeSet<Box<str>> = list.into_iter().collect();
             let n = set.len();
             *ix.files.write().unwrap() = set;
-            ix.files_capped.store(capped.load(Acquire) || n >= MAX_FILES, Release);
+            ix.files_capped.store(capped.load(Acquire) || n >= MAX_FILES || bytes.load(Relaxed) as usize >= MAX_NAME_BYTES, Release);
             *ix.error.lock().unwrap() = None;
             *ix.built.lock().unwrap() = (Instant::now(), wid);
             ix.files_ready.store(true, Release);
@@ -785,6 +797,24 @@ mod tests {
         assert_eq!(split_line("std::fmt"), ("std::fmt", None, None));
     }
 
+    /// (0.9.1 review) With gitignored files searched by default, logs and Laravel's storage came along: `*.log`,
+    /// storage/logs, storage/app, storage/framework, bootstrap/cache and the public/storage link are never listed.
+    #[test]
+    fn logs_and_laravel_storage_are_never_listed() {
+        let root = tree("never", &[(".gitignore", "*.log\n/storage/*.key\n/public/storage\n"), ("artisan", ""), ("app/User.php", ""), ("laravel.log", ""), ("storage/logs/laravel-2026.log", ""), ("storage/logs/old.txt", ""),
+            ("storage/app/public/avatar.png", ""), ("storage/app/private/export.csv", ""), ("storage/framework/cache/data/x", ""), ("bootstrap/cache/packages.php", ""), ("sub/storage/logs/x.txt", ""), ("storage/README.md", "")]);
+        std::fs::create_dir_all(format!("{root}/public")).unwrap(); std::os::unix::fs::symlink(format!("{root}/storage/app/public"), format!("{root}/public/storage")).unwrap();
+        let ix = wait_ready(&root, Scope::default());
+        let def: Vec<String> = ix.files.read().unwrap().iter().map(|x| x.to_string()).collect();
+        assert!(def.contains(&"app/User.php".to_string()) && def.contains(&"storage/README.md".to_string()), "{def:?}");
+        for f in &def { assert!(!f.ends_with(".log") && !f.starts_with("storage/logs") && !f.starts_with("storage/app") && !f.starts_with("storage/framework") && !f.starts_with("bootstrap/cache") && !f.starts_with("public/storage") && !f.starts_with("sub/storage/logs"), "{f} listed: {def:?}"); }
+        // a change the watcher reports there is not listed either
+        let sc = Scope::default();
+        for p in ["laravel.log", "storage/logs/x.txt", "storage/app/public/a.png", "public/storage", "public/storage/a.png", "a/b/c.log"] { assert!(sc.skips_path(p), "{p}"); }
+        for p in ["app/User.php", "storage/README.md", "public/index.php", "logs/app.txt"] { assert!(!sc.skips_path(p), "{p}"); }
+        let _ = std::fs::remove_dir_all(&root); forget(&root);
+    }
+
     /// (0.9.1, the owner's rule) Files .gitignore lists are found by default (component packages installed into the
     /// project); build and cache folders never; dependency folders of every language only with Include libraries
     /// (also when .gitignore lists them); Settings' "Skip files listed in .gitignore" hides the ignored ones.
@@ -796,8 +826,8 @@ mod tests {
         let _ = std::process::Command::new("git").args(["init", "-q"]).current_dir(&root).status();
         let list = |sc: Scope| { let ix = wait_ready(&root, sc); let v: Vec<String> = ix.files.read().unwrap().iter().map(|x| x.to_string()).collect(); v };
         let def = list(Scope::default());
-        for f in ["src/app.ts", "components/ui/Button.tsx", "debug.log", "bootstrap/app.php", ".gitignore"] { assert!(def.contains(&f.to_string()), "{f} found by default: {def:?}"); }
-        for f in ["node_modules/left-pad/index.js", "vendor/laravel/framework/Str.php", ".venv/lib/site.py", "ios/Pods/AFNetworking/AF.m", "build/out.js", "dist/x.js", "target/debug/x", "storage/framework/views/v.php", "bootstrap/cache/c.php", ".git/HEAD", "pkg/__pycache__/m.pyc"] {
+        for f in ["src/app.ts", "components/ui/Button.tsx", "bootstrap/app.php", ".gitignore"] { assert!(def.contains(&f.to_string()), "{f} found by default: {def:?}"); }
+        for f in ["debug.log", "node_modules/left-pad/index.js", "vendor/laravel/framework/Str.php", ".venv/lib/site.py", "ios/Pods/AFNetworking/AF.m", "build/out.js", "dist/x.js", "target/debug/x", "storage/framework/views/v.php", "bootstrap/cache/c.php", ".git/HEAD", "pkg/__pycache__/m.pyc"] {
             assert!(!def.contains(&f.to_string()), "{f} left out by default"); }
         let libs = list(Scope { libs: true, gitignore: false });
         for f in ["node_modules/left-pad/index.js", "vendor/laravel/framework/Str.php", ".venv/lib/site.py", "ios/Pods/AFNetworking/AF.m", "components/ui/Button.tsx"] { assert!(libs.contains(&f.to_string()), "{f} with Include libraries"); }
@@ -809,6 +839,8 @@ mod tests {
         assert!(skip_libs.contains(&"node_modules/left-pad/index.js".to_string()) && skip_libs.contains(&"vendor/laravel/framework/Str.php".to_string()) && !skip_libs.contains(&"components/ui/Button.tsx".to_string()) && !skip_libs.contains(&"build/out.js".to_string()), "{skip_libs:?}");
         // the old flag of an older Tern, both ways
         assert_eq!(Scope::of_old(true), Scope { libs: true, gitignore: false });
+        assert_eq!(Scope::of_old(false), Scope { libs: false, gitignore: true }, "an older device's \"off\" keeps its meaning: .gitignore respected");
+        assert_eq!(Scope::from_args(&json!({"include": false})), Scope { libs: false, gitignore: true });
         assert!(Scope::default().old_flag() && !Scope { libs: false, gitignore: true }.old_flag());
         assert_eq!(Scope::from_args(&json!({"include": true})), Scope { libs: true, gitignore: false });
         assert_eq!(Scope::from_args(&json!({"include": true, "scope": {"libs": false, "gitignore": true}})), Scope { libs: false, gitignore: true });

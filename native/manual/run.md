@@ -2,7 +2,7 @@
 
 Run (the green ▶ in the title bar, or "Run Tasks (scripts, Capacitor, builds)…", default ⌃R) lists what Tern found to run in the project: package.json scripts, Capacitor sync and Android / iOS builds with Gradle and Xcode (without opening Android Studio or Xcode), Maven / Gradle and Spring Boot tasks, Composer, Laravel, Makefile, Go (every main package, tests, build, vet, golangci-lint), Cargo (every program, test, check, Clippy, bench, workspace members) and Python (pytest / unittest, Django, Flask, FastAPI, pyproject scripts, "Create virtualenv (.venv)") commands. Each task runs in its own terminal tab with the right JDK, Android SDK and Xcode set up; heavy builds queue so a small Mac is not overloaded. Claude lists the same tasks with tern_tasks and runs one (or any command) with tern_run.
 
-To debug a program instead (breakpoints, stepping, variables): the Run menu → Start Debugging, F5 / ⌃D, and the Debug panel; see the topic "debug" (tern_help).
+To debug a program instead (breakpoints, stepping, variables): the Run menu → Start Debugging, F5 (VS Code keys) / ⌃D (JetBrains keys) / ⌃⌥D, and the Debug panel; see the topic "debug" (tern_help).
 
 ## The Run list
 
@@ -87,8 +87,13 @@ toolchain, its Python virtualenv).
     `uv run python` / `poetry run python` / `pdm run python` for a project of theirs without one, else `python3`.
 - A project's own virtualenv (.venv, venv, env, Poetry's) is its terminals' and Run tasks' Python even when nothing is
   chosen in Settings → Runtimes (VIRTUAL_ENV and its bin/ first on PATH), as VS Code activates it; a choice there wins.
+  (0.9.1) Not when it cannot run (its `bin/python` links to a Python that is gone: Settings → Runtimes says so under
+  Python and offers "Make the virtual environment again", `python3 -m venv --clear .venv`), and never over your own
+  environment: conda's (CONDA_PREFIX), a virtualenv already activated where Tern started (VIRTUAL_ENV), or pyenv's
+  `.python-version` in the project (with pyenv installed). Choosing the virtualenv in Settings → Runtimes uses it anyway.
 - Tests and programs also run from the editor's gutter: the ▶ beside `func TestXxx`, `#[test]`, `def test_…` and
-  `func main` / `fn main` / `if __name__ == "__main__":` (topic editor, "Run from the gutter").
+  `func main` / `fn main` / `if __name__ == "__main__":` (topic editor, "Run from the gutter"). After a run each test's ▶
+  turns green (passed), red (failed) or grey ("No test ran": none matched, or it was ignored or skipped).
 
 ## How a task runs
 

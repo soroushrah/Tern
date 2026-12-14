@@ -350,6 +350,8 @@ impl Workspace {
             out.push(div().id(SharedString::from(format!("rt-row-{kind}"))).relative().child(probe(format!("rt-row-{kind}"))).flex().flex_col().gap(px(3.)).border_b_1().border_color(t.bd).py(px(8.))
                 .child(div().min_h(px(30.)).flex().flex_wrap().items_center().gap_x(px(14.)).gap_y(px(6.)).child(div().flex_1().min_w(px(160.)).child(label.clone())).child(div().relative().child(probe(format!("set-ctl:{label}"))).max_w_full().child(ctl)))
                 .child(div().relative().child(probe(format!("set-hint:{label}"))).text_size(px(12.5)).text_color(if x.current.is_none() && x.used { t.amber } else { t.fa }).child(hint))
+                // (0.9.1) why the project's own virtualenv is not its terminals' (broken, or the user's own kept)
+                .when(!x.note.is_empty(), |d| d.child(div().relative().child(probe(format!("rt-note-{kind}"))).text_size(px(12.5)).text_color(t.amber).child(x.note.clone())))
                 .when_some(x.suggest.clone(), |d, s| { let (k, path) = (kind.clone(), s.path.clone()); d.child(div().flex().items_center().gap(px(8.)).text_size(px(12.5)).text_color(t.amber).child(format!("The project asks for {} ({}): {} is here", x.wants, x.wants_from, s.version))
                     .child(ghost(t).id(SharedString::from(format!("rt-suggest-{kind}"))).relative().child(probe(format!("rt-suggest-{kind}"))).flex().items_center().child(format!("Use {}", s.version)).on_click(cx.listener(move |w, _, _, cx| w.set_runtime(&k, Some(path.clone()), cx))))) })
                 .when_some(x.fix.clone(), |d, f| { let pid = format!("rt-fix-{kind}"); let (label, cmd, url) = (f.label.clone(), f.cmd.clone(), f.url.clone());

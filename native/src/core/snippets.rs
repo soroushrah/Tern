@@ -44,7 +44,8 @@ const BUILTIN: &[(&str, &str)] = &[
     ("typescript,typescriptreact", include_str!("../../snippets/typescript.json")), ("javascriptreact,typescriptreact", include_str!("../../snippets/react.json")),
     ("python", include_str!("../../snippets/python.json")), ("go", include_str!("../../snippets/go.json")), ("rust", include_str!("../../snippets/rust.json")),
     ("java", include_str!("../../snippets/java.json")), ("kotlin", include_str!("../../snippets/kotlin.json")),
-    ("html,blade,vue,svelte,php", include_str!("../../snippets/html.json")), ("css,scss,less", include_str!("../../snippets/css.json")), ("markdown", include_str!("../../snippets/markdown.json")),
+    // (0.9.1 review) not in plain PHP files: "!" and the tags only where the file is a template
+    ("html,blade,vue,svelte", include_str!("../../snippets/html.json")), ("css,scss,less", include_str!("../../snippets/css.json")), ("markdown", include_str!("../../snippets/markdown.json")),
 ];
 /// The language sets this release ships (Settings → Snippets lists them).
 pub const LANGS: &[(&str, &str)] = &[("", "Every file"), ("php", "PHP"), ("blade", "Blade"), ("javascript", "JavaScript"), ("javascriptreact", "JavaScript React"), ("typescript", "TypeScript"), ("typescriptreact", "TypeScript React"),
@@ -138,6 +139,9 @@ pub fn at_prefix<'a>(snips: &[&'a Snippet], before: &str) -> Option<(&'a Snippet
         if p.is_empty() || p.contains(char::is_whitespace) || !before.ends_with(p.as_str()) { continue }
         let rest = &before[..before.len() - p.len()];
         if p.starts_with(wordy) && rest.chars().last().is_some_and(wordy) { continue }
+        // (0.9.1 review) a prefix that starts with a sign ("!", "@if", ".") only at the start of a word: "a!" or
+        // "foo.bar" never expands
+        if !p.starts_with(wordy) && rest.chars().last().is_some_and(|c| !c.is_whitespace() && !"([{<>,;=".contains(c)) { continue }
         if best.is_none_or(|b| p.len() > b.1) { best = Some((s, p.len())); }
     } }
     best
@@ -153,7 +157,11 @@ pub fn typed_word(before: &str) -> &str {
 #[derive(Clone, Debug, PartialEq)]
 enum Node { Text(String), Tab { idx: u32, kids: Vec<Node>, choices: Vec<String>, primary: bool }, Var { name: String, kids: Vec<Node>, default: bool } }
 
-struct P { cs: Vec<char>, i: usize }
+/// (0.9.1 review) How deep placeholders may nest (deeper ones are text) and how long an expansion may get: a body
+/// from a project can never hang or crash the editor.
+const MAX_DEPTH: usize = 32;
+const MAX_OUT: usize = 256 * 1024;
+struct P { cs: Vec<char>, i: usize, depth: usize }
 impl P {
     fn seq(&mut self, in_brace: bool) -> Vec<Node> {
         let mut out: Vec<Node> = vec![];
@@ -173,6 +181,13 @@ impl P {
     /// `/regex/format/options}`: skipped (the value is used as it is)
     fn transform(&mut self) -> bool { let mut slashes = 0; while self.i < self.cs.len() { let c = self.cs[self.i]; if c == '\\' { self.i += 2; continue } if c == '/' { slashes += 1; } else if c == '}' && slashes >= 3 { self.i += 1; return true } self.i += 1; } false }
     fn dollar(&mut self) -> Option<Node> {
+        if self.depth >= MAX_DEPTH { return None }
+        self.depth += 1;
+        let r = self.dollar_in();
+        self.depth -= 1;
+        r
+    }
+    fn dollar_in(&mut self) -> Option<Node> {
         self.i += 1;
         if let Some(n) = self.int() { return Some(Node::Tab { idx: n, kids: vec![], choices: vec![], primary: false }) }
         if let Some(name) = self.name() { return Some(Node::Var { name, kids: vec![], default: false }) }
@@ -205,7 +220,7 @@ impl P {
         } else { None }
     }
 }
-fn parse(body: &str) -> Vec<Node> { let mut p = P { cs: body.chars().collect(), i: 0 }; p.seq(false) }
+fn parse(body: &str) -> Vec<Node> { let mut p = P { cs: body.chars().collect(), i: 0, depth: 0 }; p.seq(false) }
 
 /// One place the cursor stops at (Tab / ⇧Tab move between them): every range of the same number is edited together.
 #[derive(Clone, Debug, PartialEq)]
@@ -252,20 +267,26 @@ pub fn comments_of(path: &str) -> (&'static str, &'static str, &'static str) {
     }
 }
 
-struct R<'a> { out: String, stops: BTreeMap<u32, Vec<std::ops::Range<usize>>>, choices: HashMap<u32, Vec<String>>, places: HashMap<u32, Vec<Node>>, ctx: &'a Ctx, unknown: u32 }
+struct R<'a> { out: String, stops: BTreeMap<u32, Vec<std::ops::Range<usize>>>, choices: HashMap<u32, Vec<String>>, places: HashMap<u32, Vec<Node>>, ctx: &'a Ctx, unknown: u32,
+    /// (0.9.1 review) the placeholders being written: one inside itself (`${1:x$1}`, `${1:${2:$1}}`) is left out, as
+    /// VS Code does
+    active: Vec<u32> }
 impl R<'_> {
     fn text(&mut self, t: &str) { for c in t.chars() { match c { '\n' => { self.out.push('\n'); let i = self.ctx.indent.clone(); self.out.push_str(&i); } '\t' => { let u = self.ctx.unit.clone(); self.out.push_str(&u) } c => self.out.push(c) } } }
     /// the indentation of the line being written (a value of several lines keeps it on each)
     fn line_ws(&self) -> String { match self.out.rfind('\n') { Some(p) => self.out[p + 1..].chars().take_while(|c| *c == ' ' || *c == '\t').collect(), None => self.ctx.indent.clone() } }
     fn value(&mut self, v: &str) { let ws = self.line_ws(); let mut first = true; for l in v.split('\n') { if !first { self.out.push('\n'); self.out.push_str(&ws); } self.out.push_str(l); first = false; } }
     fn nodes(&mut self, ns: &[Node], record: bool) {
-        for n in ns { match n {
+        for n in ns { if self.out.len() > MAX_OUT { return } match n {
             Node::Text(t) => self.text(t),
             Node::Tab { idx, kids, choices, primary } => {
+                if self.active.contains(idx) { continue }
                 let start = self.out.len();
+                self.active.push(*idx);
                 if !choices.is_empty() { let c = choices[0].clone(); self.text(&c); if record { self.choices.insert(*idx, choices.clone()); } }
                 else if *primary { self.nodes(kids, record) }
                 else if let Some(p) = self.places.get(idx).cloned() { self.nodes(&p, false) }
+                self.active.pop();
                 if record { self.stops.entry(*idx).or_default().push(start..self.out.len()); }
             }
             Node::Var { name, kids, default } => match self.ctx.vars.get(name).cloned() {
@@ -290,13 +311,15 @@ fn mark(ns: &mut [Node], places: &mut HashMap<u32, Vec<Node>>) {
 pub fn expand(body: &str, ctx: &Ctx) -> Expansion {
     let mut ns = parse(body);
     let mut places = HashMap::new(); mark(&mut ns, &mut places);
-    let mut r = R { out: String::new(), stops: BTreeMap::new(), choices: HashMap::new(), places, ctx, unknown: 0 };
+    let mut r = R { out: String::new(), stops: BTreeMap::new(), choices: HashMap::new(), places, ctx, unknown: 0, active: vec![] };
     r.nodes(&ns, true);
     let end = r.out.len();
     let mut stops: Vec<Stop> = r.stops.iter().filter(|(i, _)| **i != 0).map(|(i, rs)| Stop { idx: *i, ranges: rs.clone(), choices: r.choices.get(i).cloned().unwrap_or_default() }).collect();
     stops.push(Stop { idx: 0, ranges: r.stops.get(&0).cloned().unwrap_or_else(|| vec![end..end]), choices: r.choices.get(&0).cloned().unwrap_or_default() });
     Expansion { text: r.out, stops }
 }
+/// Whether a body uses the clipboard (it is read only then: reading it is not free, and private).
+pub fn uses_clipboard(body: &str) -> bool { body.contains("$CLIPBOARD") || body.contains("${CLIPBOARD") }
 /// The body as plain text (completion's detail, the lists' preview): placeholders filled, no variables resolved.
 pub fn preview(body: &str) -> String { expand(body, &Ctx { indent: String::new(), unit: "    ".into(), vars: HashMap::new() }).text }
 
@@ -353,6 +376,31 @@ mod tests {
         assert_eq!(e.text, "one"); assert_eq!(e.stops[0].choices, vec!["one", "two", "thr,ee"]);
         // what does not parse stays as it is
         assert_eq!(expand("cost: $ 5 and ${oops", &ctx()).text, "cost: $ 5 and ${oops");
+    }
+
+    /// (0.9.1 review) A placeholder inside itself (`${1:x$1}` crashed the app: endless recursion), cycles, deep nesting,
+    /// growth and malformed bodies: never a hang or a panic.
+    #[test]
+    fn no_snippet_body_can_hang_or_crash() {
+        let e = expand("${1:x$1}", &ctx());
+        assert_eq!(e.text, "x", "the self-reference is left out, as in VS Code");
+        assert_eq!(texts(&e)[0], (1, vec!["x"]));
+        assert_eq!(expand("${1:a${2:b$1}}", &ctx()).text, "ab");
+        assert_eq!(expand("${1:a${2:b$2}} $2", &ctx()).text, "ab b");
+        let deep = "${1:".repeat(5000) + &"}".repeat(5000);
+        let _ = expand(&deep, &ctx());
+        let deep_vars = "${TM_SELECTED_TEXT:".repeat(5000) + "x" + &"}".repeat(5000);
+        let _ = expand(&deep_vars, &ctx());
+        // each level four times the one before: stopped long before it gets big
+        let mut b = String::from("${1:aaaaaaaaaaaaaaaa}");
+        for i in 2..30 { b.push_str(&format!("${{{i}:{}}}", format!("${}", i - 1).repeat(4))); }
+        assert!(expand(&b, &ctx()).text.len() <= MAX_OUT + 64 * 1024);
+        for body in ["${", "${1", "${1:", "${1|a,b", "${1|a,b|", "$99999999999999999999", "${99999999999999999999:x}", "${4294967295:x}", "${1/(a/b/", "${X/(a", "\\", "$", "${:}", "${1:${2:${3}", "}}}}", "${1|\\", "€${1:ü}€"] {
+            let e = expand(body, &ctx());
+            assert!(e.stops.iter().all(|st| st.ranges.iter().all(|r| r.end <= e.text.len() && e.text.is_char_boundary(r.start) && e.text.is_char_boundary(r.end))), "{body:?}");
+            let _ = preview(body);
+        }
+        assert!(uses_clipboard("x ${CLIPBOARD} y") && uses_clipboard("$CLIPBOARD") && !uses_clipboard("$1 clip"));
     }
 
     #[test]
@@ -418,6 +466,13 @@ mod tests {
         assert!(at_prefix(&all, "if ").is_none());
         assert_eq!(at_prefix(&for_file("/p/a.blade.php", &[], &[]), "  b:if").map(|x| x.1), Some(4));
         assert_eq!(typed_word("  $x = Route::g"), "Route::g"); assert_eq!(typed_word("foo "), "");
+        // (0.9.1 review) "!" only as a word of its own, and the HTML set not in plain PHP files
+        let html = for_file("/p/index.html", &[], &[]);
+        assert_eq!(at_prefix(&html, "!").map(|x| x.1), Some(1));
+        assert_eq!(at_prefix(&html, "  !").map(|x| x.1), Some(1));
+        assert!(at_prefix(&html, "Hello!").is_none(), "after a word: no");
+        assert!(for_file("/p/a.php", &[], &[]).iter().all(|s| !s.prefix.contains(&"!".to_string())), "no HTML boilerplate in a PHP file");
+        assert!(for_file("/p/a.blade.php", &[], &[]).iter().any(|s| s.prefix.contains(&"!".to_string())), "a Blade template has it");
     }
 
     #[test]
