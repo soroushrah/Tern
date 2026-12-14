@@ -343,9 +343,12 @@ fn run_checks(inner: &Arc<Inner>, root: &str, iid: &str, dir: &str, cmds: &[Stri
     CHECKING.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let res: Vec<(String, bool, String)> = cmds.iter().map(|c| { let (ok, out) = run_check(c, dir, limit); (c.clone(), ok, out) }).collect();
     CHECKING.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
-    edit(inner, root, |st| if let Some(i) = st.inbox.iter_mut().find(|i| i.id == iid) { i.checks = res.clone(); });
     let failed: Vec<(String, String)> = res.iter().filter(|c| !c.1).map(|c| (c.0.clone(), c.2.clone())).collect();
-    if !failed.is_empty() && fix_round(inner, root, iid, &failed) { return }
+    let put = || edit(inner, root, |st| if let Some(i) = st.inbox.iter_mut().find(|i| i.id == iid) { i.checks = res.clone(); });
+    // a fix round first marks the item sent back, then its checks are written: a run never sees failed checks on an
+    // item that is about to be sent back (it reviewed the old work while the fix round started, under load)
+    if !failed.is_empty() && fix_round(inner, root, iid, &failed) { put(); return }
+    put();
     release(inner, root, iid, None, Some(&res));
 }
 /// A check: the command in a login shell, its output's last lines, within the limit (then it is ended, group and all).

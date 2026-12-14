@@ -121,6 +121,7 @@ impl Workspace {
     /// What a machine of a remote path is called: its name as it said (a server or a Mac), else a short ID.
     pub fn machine_name(&self, path: &str) -> String {
         let Some((id, _)) = remote::split(path) else { return "this Mac".into() };
+        if remote::localengine::is_engine(id) { return "this Mac".into() }
         match self.saved.settings.remote_macs.iter().find(|m| m.id == id) { Some(m) if !m.name.is_empty() => m.name.clone(), _ => remote::short(id) }
     }
     /// Connect to a Mac…: paste its ID (and its password if it has one), then pick a folder on it.
@@ -747,7 +748,8 @@ impl Workspace {
                 // remembered for the globe's menu (named as that Mac calls itself)
                 // the shown project is on this machine: its Claude Code is checked (the card says what is missing there)
                 if state.online() && self.project().is_some_and(|p| remote::split(&p.root).is_some_and(|(i, _)| i == id)) { self.check_claude_health(cx); }
-                if let LinkState::Online { host, .. } = &state {
+                // (this Mac's engine is not a Mac of the recent list)
+                if let (false, LinkState::Online { host, .. }) = (remote::localengine::is_engine(&id), &state) {
                     let now = crate::core::claude::now_ms();
                     let macs = &mut self.saved.settings.remote_macs;
                     match macs.iter_mut().find(|m| m.id == id) { Some(m) => { m.name = host.clone(); m.last_ms = now; } None => macs.push(crate::core::store::RemoteMac { addr: String::new(), server: false, id: id.clone(), name: host.clone(), last_ms: now, ..Default::default() }) }
@@ -1415,6 +1417,9 @@ impl Workspace {
         use crate::core::session::Status;
         let Some(mid) = remote::split(root).map(|x| x.0.to_string()) else { return };
         let host_root = remote::split(root).map(|x| x.1.to_string()).unwrap_or_default();
+        // this Mac's engine: its sessions go in the project on this Mac, each with its folder there (so it runs there)
+        let target = crate::ui::thismac::target_root(root);
+        let engine = target != root;
         let mut join: Vec<(String, String)> = vec![];
         let mut changed = false;
         // oldest first, so new ones are added in the order they were made
@@ -1422,7 +1427,9 @@ impl Workspace {
             let cwd_full = remote::join(&mid, &e.cwd);
             let exists = self.saved.projects.iter().any(|p| p.sessions.iter().any(|s| s.id == e.sid));
             // a project of this window inside this one, closer to the session's folder: it is that project's
-            let closer = self.saved.projects.iter().any(|p| p.root.len() > root.len() && remote::split(&p.root).is_some_and(|(i, h)| i == mid && (e.cwd == h || e.cwd.starts_with(&format!("{}/", h.trim_end_matches('/'))))));
+            let inside = |h: &str| e.cwd == h || e.cwd.starts_with(&format!("{}/", h.trim_end_matches('/')));
+            let closer = if engine { self.saved.projects.iter().any(|p| !remote::is_remote(&p.root) && p.root.len() > target.len() && inside(&p.root)) }
+                else { self.saved.projects.iter().any(|p| p.root.len() > root.len() && remote::split(&p.root).is_some_and(|(i, h)| i == mid && inside(h))) };
             if !exists && closer { continue }
             if !exists {
                 // started on another device: shown here too
@@ -1437,9 +1444,9 @@ impl Workspace {
                 if !e.role.is_empty() { s.role = Some(e.role.clone()); }
                 // its own worktree there: shown with its branch (Review & merge, pull request act there)
                 if let Some(w) = e.wt.clone() { s.wt = Some(crate::core::store::Worktree { path: remote::join(&mid, &w.path), ..w }); }
-                else if e.cwd.trim_end_matches('/') != host_root.trim_end_matches('/') { s.cwd = Some(cwd_full.clone()); }
+                else if engine || e.cwd.trim_end_matches('/') != host_root.trim_end_matches('/') { s.cwd = Some(cwd_full.clone()); }
                 s.convo.msgs = m; s.convo.cli_id = Some(e.claude_id.clone()).filter(|c| !c.is_empty()); s.remote_rev = e.rev;
-                if let Some(p) = self.saved.projects.iter_mut().find(|p| p.root == root) { p.sessions.push(s); }
+                if let Some(p) = self.saved.projects.iter_mut().find(|p| p.root == target) { p.sessions.push(s); }
                 changed = true;
             } else if let Some(m) = msgs.remove(&e.sid) {
                 // it went on while this window was away: its conversation as Claude has it
@@ -1467,6 +1474,8 @@ impl Workspace {
             if e.project.is_empty() { let (r, sid, pr) = (root.to_string(), e.sid.clone(), host_root.clone()); std::thread::spawn(move || { let _ = remote::call(&r, "sess_note", serde_json::json!({ "sid": sid, "project": pr })); }); }
             if e.running && !live { join.push((e.sid.clone(), cwd_full)); }
         }
+        // Open on a run of this Mac's engine: its session is here now
+        if engine { if let Some(sid) = self.agents.open_after_sync.take() { if self.saved.projects.iter().any(|p| p.sessions.iter().any(|s| s.id == sid)) { self.agents_pick_session(&sid, cx); changed = true; } } }
         for (sid, cwd) in join {
             // it started long ago (no start-up line will come): what is written to it goes at once
             if remote::session_join(&sid, &cwd, self.tx.clone()).is_ok() { self.chat.cli_ready.insert(sid.clone()); self.chat.live.insert(sid); changed = true; }

@@ -428,9 +428,11 @@ pub use crate::core::automation::{hook_ok, same};
 #[cfg(test)] use crate::core::automation::hmac_sha256;
 /// Listen for webhooks of this machine's automations (`/hook/<token>` on every address): answered at once (202), the
 /// run started after.
-pub fn listen_hooks(inner: Arc<Inner>, port: u16) {
+pub fn listen_hooks(inner: Arc<Inner>, port: u16) { listen_hooks_on(inner, "0.0.0.0", port) }
+/// The same, on one address only (this Mac's engine: 127.0.0.1).
+pub fn listen_hooks_on(inner: Arc<Inner>, at: &'static str, port: u16) {
     super::rt().spawn(async move {
-        let Ok(l) = tokio::net::TcpListener::bind(("0.0.0.0", port)).await else { host::notify_ui(&inner, "Webhooks", &format!("Port {port} is taken: webhooks of automations cannot come in")); return };
+        let Ok(l) = tokio::net::TcpListener::bind((at, port)).await else { host::notify_ui(&inner, "Webhooks", &format!("Port {port} is taken: webhooks of automations cannot come in")); return };
         let seen: Arc<Mutex<Vec<String>>> = Default::default();
         while let Ok((mut s, _)) = l.accept().await {
             let (inner, seen) = (inner.clone(), seen.clone());

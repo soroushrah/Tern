@@ -40,6 +40,8 @@ pub struct AgentsState {
     pub task: Option<Entity<InputState>>,
     pub task_project: Option<String>,
     pub task_wt: bool,
+    /// (0.8.0) a run of this Mac's engine to show once its session came in (Open on its row)
+    pub open_after_sync: Option<String>,
     /// (0.8.2) each connected machine's automations, connectors and outbox; the form; a secret being typed; Try it's cards
     pub machines: std::collections::HashMap<String, crate::ui::agents2::Machine2>,
     pub form: Option<crate::ui::agents2::Form2>,
@@ -187,7 +189,12 @@ impl Workspace {
                 .child(div().flex_1().min_w_0().flex().flex_col().child(div().overflow_hidden().whitespace_nowrap().text_ellipsis().child(a.name.clone())).child(div().text_size(px(11.)).text_color(if bad { t.red } else { t.fa }).overflow_hidden().whitespace_nowrap().text_ellipsis().child(sub)))
                 .on_click(cx.listener(move |w, _, _, cx| { w.agents.page = Page::Automation(aid.clone()); w.agents.sel_run = None; w.agents.confirm_delete = None; cx.notify(); })));
         }
-        list = list.child(row("ag-new".into(), page == Page::New).text_color(t.mu).child(icon("plus", 13., t.mu)).child("New automation").on_click(cx.listener(|w, _, _, cx| { w.agents.page = Page::New; cx.notify(); })));
+        // (0.8.0) with this Mac's engine, a new automation is made there (AUTOMATIONS ON THIS MAC below); the ones made
+        // here before keep running here
+        if self.engine_online().is_none() || page == Page::New { list = list.child(row("ag-new".into(), page == Page::New).text_color(t.mu).child(icon("plus", 13., t.mu)).child("New automation").on_click(cx.listener(|w, _, window, cx| {
+            // (0.8.0) on this Mac's engine (started now the first time); the older kind made here only when it is off
+            if !w.saved.settings.engine_off && std::env::var("TERN_NO_ENGINE").is_err() { w.engine_start_then(|w, id, window, cx| { w.agents2_tick(cx); w.agents2_form(&id, "auto", window, cx); w.agents.page = Page::Overview; cx.notify(); }, |w, why, _, cx| { w.flash(&why, cx); w.agents.page = Page::New; cx.notify(); }, window, cx); return }
+            w.agents.page = Page::New; cx.notify(); }))); }
         // (0.8.2) automations and connectors of each machine that runs them
         for e in self.agents2_list(t, cx) { list = list.child(e); }
         island(t).w(px(self.saved.layout.db)).flex_none().min_h_0().overflow_hidden()
@@ -405,7 +412,7 @@ impl Workspace {
     /// queue there: planned, worked, checked and reviewed with no device connected.
     /// "Own worktree" for New task: on by default for a server's runs, off for this Mac's (the switch turns the default).
     pub fn task_wt_on(&self, pid: &str) -> bool {
-        let server = self.saved.projects.iter().find(|p| p.id == pid).is_some_and(|p| crate::core::remote::split(&p.root).and_then(|(i, _)| crate::core::remote::link(i).ok()).is_some_and(|l| l.has("agents2")));
+        let server = self.saved.projects.iter().find(|p| p.id == pid).is_some_and(|p| self.engine_root(&p.root).is_some() || crate::core::remote::split(&p.root).and_then(|(i, _)| crate::core::remote::link(i).ok()).is_some_and(|l| l.has("agents2")));
         server != self.agents.task_wt
     }
     pub fn agents_start_task(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -414,22 +421,58 @@ impl Workspace {
         if text.is_empty() { self.flash("Say what Claude should do first", cx); return }
         let Some(pid) = self.agents.task_project.clone().filter(|id| self.saved.projects.iter().any(|p| &p.id == id)).or_else(|| self.project().map(|p| p.id.clone())) else { self.flash("Open a project first", cx); return };
         let title: String = text.split_whitespace().take(6).collect::<Vec<_>>().join(" ").chars().take(40).collect();
-        if let Some(root) = self.saved.projects.iter().find(|p| p.id == pid).map(|p| p.root.clone()).filter(|r| crate::core::remote::split(r).and_then(|(i, _)| crate::core::remote::link(i).ok()).is_some_and(|l| l.has("agents2"))) {
-            let (mid, host_root) = crate::core::remote::split(&root).map(|(a, b)| (a.to_string(), b.to_string())).unwrap_or_default();
-            let wt = self.task_wt_on(&pid);
+        let Some(p) = self.saved.projects.iter().find(|p| p.id == pid).cloned() else { return };
+        // decided now, as the switch shows it (it means the same once this Mac's engine has started)
+        let wt = self.task_wt_on(&pid);
+        // a project on this Mac: its checks go with the task (the engine runs them, as a server does its own)
+        let local = !crate::core::remote::is_remote(&p.root);
+        let checks = local.then(|| (p.checks.clone(), p.checks_fix, p.checks_limit));
+        let has2 = |r: &str| crate::core::remote::split(r).and_then(|(i, _)| crate::core::remote::link(i).ok()).is_some_and(|l| l.has("agents2"));
+        // a server, or this Mac's engine when it runs: the same path (plan, work, checks, review)
+        if let Some(root) = self.engine_root(&p.root).or(Some(p.root.clone())).filter(|r| has2(r)) {
             inp.update(cx, |s, cx| s.set_value("", window, cx));
-            let (t2, x2) = (title.clone(), text.clone());
-            cx.spawn(async move |w, cx| {
-                let r = cx.background_executor().spawn(async move { crate::core::remote::call(&crate::core::remote::join(&mid, "/"), "agents_task", serde_json::json!({ "root": host_root, "title": t2, "text": x2, "worktree": wt })) }).await;
-                let _ = w.update(cx, |w, cx| { match r { Ok(_) => w.flash(&format!("Started \"{title}\" on the server: it plans, works, is checked and reviewed there; it shows under Working"), cx), Err(e) => w.flash(&e, cx) } w.agents_runs_tick(cx); });
-            }).detach();
+            self.agents_task_on(root, title, text, wt, checks, cx);
             return
         }
-        match self.team_new_session(&pid, &title, None, None, None, self.agents.task_wt, cx) {
+        // a project on this Mac whose engine is not running yet: started now, then the task goes there (a plain chat
+        // if it cannot start)
+        if local && !self.saved.settings.engine_off && std::env::var("TERN_NO_ENGINE").is_err() {
+            inp.update(cx, |s, cx| s.set_value("", window, cx));
+            let (root, p2, t1, t2, x1, x2) = (p.root.clone(), pid.clone(), title.clone(), title, text.clone(), text);
+            self.engine_start_then(move |w, id, _, cx| w.agents_task_on(crate::core::remote::join(&id, &root), t1, x1, wt, checks, cx),
+                move |w, why, _, cx| match w.team_new_session(&p2, &t2, None, None, None, wt, cx) { Ok(sid) => { w.send(x2, Some(sid), vec![], cx); w.flash(&format!("Started \"{t2}\" as a chat ({why})"), cx); } Err(e) => w.flash(&e, cx) },
+                window, cx);
+            return
+        }
+        match self.team_new_session(&pid, &title, None, None, None, wt, cx) {
             Ok(sid) => { inp.update(cx, |s, cx| s.set_value("", window, cx)); self.send(text, Some(sid), vec![], cx); self.flash(&format!("Started \"{title}\": it shows under Working"), cx); }
             Err(e) => self.flash(&e, cx),
         }
         cx.notify();
+    }
+    /// A task to a machine that runs the new engine (a server, or this Mac's engine): `root` is its folder there
+    /// (`tern://<machine>/<folder>`); with the checks of a project on this Mac.
+    pub fn agents_task_on(&mut self, root: String, title: String, text: String, wt: bool, checks: Option<(Vec<String>, u32, u32)>, cx: &mut Context<Self>) {
+        let (mid, host_root) = crate::core::remote::split(&root).map(|(a, b)| (a.to_string(), b.to_string())).unwrap_or_default();
+        let mut args = serde_json::json!({ "root": host_root, "title": title, "text": text, "worktree": wt });
+        if let Some((c, fix, limit)) = checks { args["checks"] = serde_json::json!(c); args["checks_fix"] = fix.into(); args["checks_limit"] = limit.into(); }
+        let engine = crate::core::remote::localengine::is_engine(&mid);
+        cx.spawn(async move |w, cx| {
+            let m2 = mid.clone();
+            let r = cx.background_executor().spawn(async move { crate::core::remote::call(&crate::core::remote::join(&m2, "/"), "agents_task", args) }).await;
+            let _ = w.update(cx, |w, cx| {
+                match r {
+                    Ok(_) => {
+                        let there = if engine { "on this Mac (it goes on when Tern is closed)" } else { "on the server" };
+                        w.flash(&format!("Started \"{title}\" {there}: it is planned, worked on, checked and reviewed; it shows under Working"), cx);
+                        // its session shows in the project at once
+                        if engine { w.remote.synced.remove(&root); w.remote_sessions_sync(&root, cx); }
+                    }
+                    Err(e) => w.flash(&e, cx),
+                }
+                w.agents_runs_tick(cx);
+            });
+        }).detach();
     }
     fn agents_automation(&mut self, t: &Theme, id: &str, cx: &mut Context<Self>) -> AnyElement {
         let Some(a) = self.saved.automations.iter().find(|a| a.id == id).cloned() else { return div().text_color(t.mu).child("This automation is gone").into_any_element() };

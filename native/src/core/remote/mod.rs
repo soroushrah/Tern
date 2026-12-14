@@ -13,6 +13,7 @@ pub mod serverteam;
 pub mod serverruns;
 pub mod serverauto2;
 pub mod serverauto;
+pub mod localengine;
 pub mod auth;
 pub mod host;
 pub mod client;
@@ -141,7 +142,7 @@ pub static TEST_ADDRS: Mutex<Option<HashMap<String, iroh::EndpointAddr>>> = Mute
 /// A Tern Server's network: a fixed UDP port (so a device can reach it at host:port without any lookup) and whether
 /// n0's lookup and relays are used too (set before the first svc()).
 #[derive(Clone, Debug)]
-pub struct ServerNet { pub port: u16, pub relays: bool }
+pub struct ServerNet { pub port: u16, pub relays: bool, /** this Mac's engine: 127.0.0.1 only */ pub loopback: bool }
 pub static SERVER_NET: Mutex<Option<ServerNet>> = Mutex::new(None);
 
 /// The endpoint, made the first time it is needed (it publishes where this Mac can be reached).
@@ -156,6 +157,10 @@ pub fn svc() -> Result<Arc<Service>, String> {
         let b = || if relays { iroh::Endpoint::builder(iroh::endpoint::presets::N0) } else { iroh::Endpoint::builder(iroh::endpoint::presets::Minimal).relay_mode(iroh::RelayMode::Disabled) };
         match &net {
             // a server: its fixed port, on IPv4 and IPv6 (IPv4 only where the machine has no IPv6)
+            Some(n) if n.loopback => match b().clear_ip_transports().bind_addr(format!("127.0.0.1:{}", n.port)) {
+                Ok(x) => tokio::time::timeout(std::time::Duration::from_secs(15), x.secret_key(key).bind()).await.map(|r| r.map_err(|e| e.to_string())),
+                Err(e) => Ok(Err(e.to_string())),
+            },
             Some(n) => {
                 let both = b().clear_ip_transports().bind_addr(format!("0.0.0.0:{}", n.port)).and_then(|x| x.bind_addr(format!("[::]:{}", n.port)));
                 let first = match both { Ok(x) => tokio::time::timeout(std::time::Duration::from_secs(15), x.secret_key(key.clone()).bind()).await.ok().and_then(|r| r.ok()), Err(_) => None };
