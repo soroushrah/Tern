@@ -8,7 +8,7 @@ use gpui_kit::{Context, Window};
 use serde_json::Value;
 
 /// Commands Claude may run with tern_action: views, navigation, popups; none edits the open file's text.
-pub const ACTIONS: &[&str] = &["SearchEverywhere", "GotoFile", "GotoClass", "GotoSymbol", "RecentFiles", "GotoAction", "FindInPath", "Find", "GotoLine",
+pub const ACTIONS: &[&str] = &["SearchEverywhere", "GotoFile", "GotoClass", "GotoSymbol", "RecentFiles", "GotoAction", "FindInPath", "ReplaceInPath", "Find", "GotoLine",
     "CollapseRegion", "ExpandRegion", "SaveAll", "PreviousTab", "NextTab", "Back", "Forward", "GotoDeclaration", "FindUsages", "GotoNextError", "GotoPreviousError",
     "ActivateProjectToolWindow", "ActivateTerminalToolWindow", "Tern.AgentMode", "Tern.Run", "Tern.ToggleClaude", "Tern.Agents", "Tern.Inbox", "Synchronize", "Tern.SwitchProject", "Tern.ReviewChanges", "ShowSettings", "Tern.ToggleTheme"];
 

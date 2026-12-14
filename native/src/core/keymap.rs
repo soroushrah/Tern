@@ -5,7 +5,7 @@ pub struct Action { pub id: &'static str, pub title: &'static str, pub keys: Vec
 
 pub const DEFAULTS: &[(&str, &str, &[&str])] = &[
     ("SearchEverywhere", "Search Everywhere", &["shift shift"]), ("GotoFile", "Go to File", &["meta+shift+o"]), ("GotoClass", "Go to Class", &["meta+o"]), ("GotoSymbol", "Go to Symbol", &["meta+alt+o"]),
-    ("RecentFiles", "Recent Files", &["meta+e"]), ("GotoAction", "Find Action", &["meta+shift+a"]), ("FindInPath", "Find in Files", &["ctrl+shift+f"]), ("Find", "Find in File", &["meta+f"]),
+    ("RecentFiles", "Recent Files", &["meta+e"]), ("GotoAction", "Find Action", &["meta+shift+a"]), ("FindInPath", "Find in Files", &["meta+shift+f"]), ("ReplaceInPath", "Replace in Files", &["meta+shift+r"]), ("Find", "Find in File", &["meta+f"]),
     ("Replace", "Replace in File", &["meta+r"]), ("GotoLine", "Go to Line", &["meta+l"]), ("CommentByLineComment", "Comment Line", &["meta+/"]), ("EditorDuplicate", "Duplicate Line (in the file tree: the files)", &["meta+d"]),
     ("EditorDeleteLine", "Delete Line (in the file tree: files to the Trash)", &["meta+backspace"]), ("EditorSelectWord", "Extend Selection", &["alt+up"]), ("EditorUnSelectWord", "Shrink Selection", &["alt+down"]),
     ("SelectNextOccurrence", "Select Next Occurrence", &["ctrl+g"]), ("MoveLineUp", "Move Line Up", &["alt+shift+up"]), ("MoveLineDown", "Move Line Down", &["alt+shift+down"]),

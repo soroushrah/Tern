@@ -21,7 +21,8 @@ impl gpui_kit::Global for WsHandle {}
 /// Run `f` on the workspace from an app-level action (menu bar).
 /// What a message's Undo puts back.
 #[derive(Clone, Debug, PartialEq)]
-pub enum Undo { Trash, Restore(String, String), Draft(String, String) }
+/// (Replace: a Replace in Files where the project is: its folder and the token to put the files back)
+pub enum Undo { Trash, Restore(String, String), Draft(String, String), Replace(String, u64) }
 pub fn with_ws(cx: &mut App, f: impl FnOnce(&mut Workspace, &mut Window, &mut Context<Workspace>) + 'static) {
     // deferred: a menu action can arrive while the window is being updated (it cannot be updated again from inside)
     cx.defer(move |cx| {
@@ -284,6 +285,7 @@ impl Workspace {
             }
         }).detach();
         w.lsp.off.store(std::env::var("TERN_NO_ENGINE").is_ok(), std::sync::atomic::Ordering::Relaxed);
+        w.editors.lsp = Some(w.lsp.clone());
         w.fs_start(cx);
         w.refresh_project();
         // updates are left to the first window (one app to replace)
@@ -356,14 +358,25 @@ impl Workspace {
         let n = self.nav_idx as i32 + d; if n < 0 || n as usize >= self.nav.len() { return }
         self.nav_idx = n as usize; let (p, off) = self.nav[self.nav_idx].clone();
         self.open_file_nav(&p, window, cx, false);
-        if let Some(d) = self.editors.docs.get(&p) { let st = d.state.clone(); st.update(cx, |s, cx| { let o = off.min(s.value().len()); s.set_selected_range(o..o, cx); s.focus(window, cx); }); }
+        if let Some(d) = self.editors.docs.get(&p) { let st = d.state.clone(); st.update(cx, |s, cx| { let o = off.min(s.text().len()); s.set_selected_range(o..o, cx); s.focus(window, cx); }); }
+        // a file of another machine still on its way: the place is taken when it comes
+        else if self.remote.opening.contains(&p) { self.remote.goto.insert(p, crate::ui::lspui::Jump::Offset(off)); }
     }
-    fn nav_record(&mut self, cx: &mut Context<Self>) {
+    /// Where you are now becomes a place of Back / Forward (before a jump): the same line of the same file only moves
+    /// the place you came back to; any other line, even in the same file, is a place of its own (like VS Code and
+    /// JetBrains: a go to definition, a usage, a search hit or Go to Line lower in the same file comes back with ⌘⌥←).
+    pub(crate) fn nav_record(&mut self, cx: &mut Context<Self>) {
+        use gpui_component::input::RopeExt;
         let Some(cur) = self.project().and_then(|p| p.active.clone()) else { return };
-        let off = self.editors.docs.get(&cur).map(|d| d.state.read(cx).cursor()).unwrap_or(0);
-        if self.nav.get(self.nav_idx).is_some_and(|x| x.0 == cur) { self.nav[self.nav_idx].1 = off; } else { self.nav.truncate(self.nav_idx + 1); self.nav.push((cur, off)); self.nav_idx = self.nav.len() - 1; }
+        let (off, row) = self.editors.docs.get(&cur).map(|d| { let s = d.state.read(cx); (s.cursor(), Some(s.text().clone())) }).unwrap_or((0, None));
+        let line = |o: usize| row.as_ref().map(|t| t.offset_to_point(o.min(t.len())).row).unwrap_or(0);
+        if self.nav.get(self.nav_idx).is_some_and(|x| x.0 == cur && line(x.1) == line(off)) { self.nav[self.nav_idx].1 = off; return }
+        self.nav.truncate(self.nav_idx + 1); self.nav.push((cur, off));
+        if self.nav.len() > 200 { self.nav.remove(0); }
+        self.nav_idx = self.nav.len() - 1;
     }
     fn open_file_nav(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>, record: bool) {
+        self.note_recent(path);
         // a file on another Mac that is surely not text by its name: its card (Download to this Mac), not a failed read
         if crate::core::remote::is_remote(path) && !self.editors.docs.contains_key(path) && crate::core::filetypes::of(path).is_some_and(|(_, k)| crate::core::filetypes::surely_binary(k)) {
             if record { self.nav_record(cx); }
@@ -374,7 +387,7 @@ impl Workspace {
             self.persist(); cx.notify(); return
         }
         // a file on another Mac: fetched first, opened when it arrives (RemoteUi::File)
-        if crate::core::remote::is_remote(path) && !self.editors.docs.contains_key(path) { if self.remote.opening.insert(path.to_string()) { crate::core::remote::read_async(path); } return }
+        if crate::core::remote::is_remote(path) && !self.editors.docs.contains_key(path) { if record { self.nav_record(cx); } if self.remote.opening.insert(path.to_string()) { crate::core::remote::read_async(path); } return }
         if record { self.nav_record(cx); }
         // a file opened from Databases (search, Claude's links): the editor comes back
         if matches!(self.center, Center::Database | Center::Docker | Center::Web | Center::Agents) { self.center = Center::Editor; }
@@ -643,6 +656,7 @@ impl Workspace {
                     Some(Undo::Trash) => w.files_undo(cx),
                     Some(Undo::Restore(path, text)) => { match std::fs::write(&path, &text).map_err(|e| e.to_string()) { Ok(()) => { w.refresh_git(); w.reload_clean(cx); w.review_nonce += 1; w.flash("Put back", cx); } Err(e) => w.flash(&e, cx) } }
                     Some(Undo::Draft(sid, text)) => { w.set_text(&sid, &text, window, cx); }
+                    Some(Undo::Replace(root, token)) => w.find_undo(root, token, window, cx),
                     None => {}
                 } }))))
             .into_any_element()
@@ -765,6 +779,8 @@ impl Workspace {
         let mac = self.saved.projects.iter().find(|p| p.id == id).and_then(|p| crate::core::remote::split(&p.root).map(|x| x.0.to_string()));
         // its database connections and consoles are kept with the folder (the store); its tabs close
         self.db.tabs.retain(|t| t.project != id);
+        // Search Everywhere's lists of the folder are freed (a remote machine frees its own when no one searches)
+        if let Some(r) = self.saved.projects.iter().find(|p| p.id == id).map(|p| p.root.clone()) { if !crate::core::remote::is_remote(&r) && !self.saved.projects.iter().any(|p| p.id != id && p.root == r) { crate::core::findex::forget(&r); } }
         self.saved.projects.retain(|p| p.id != id);
         if let Some(m) = mac { if !self.saved.projects.iter().any(|p| p.root.starts_with(&crate::core::remote::join(&m, ""))) { crate::core::remote::drop_link(&m); } }
         self.saved.active_id = self.saved.projects.last().map(|p| p.id.clone());
@@ -819,7 +835,7 @@ pub fn add_project(s: &mut Saved, root: &str) {
     let id = store::uid();
     let name = std::path::Path::new(&root).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or(root.clone());
     let color = store::COLORS[s.projects.len() % store::COLORS.len()].to_string();
-    s.projects.push(Project { id: id.clone(), name, root, color, tabs: vec![], active: None, expanded: Default::default(), sessions: vec![], active_session: None, terms: vec![], active_term: None, split: "1".into(), panes: vec![], last_active: 0, git: Default::default(), branch: None, touched: vec![], sel_dir: None, java_home: None, android_home: None, web_build: None, team: vec![], inbox: vec![], checks: vec![], checks_fix: 0, checks_limit: 0, ci_fix: 0 });
+    s.projects.push(Project { id: id.clone(), name, root, color, tabs: vec![], active: None, expanded: Default::default(), sessions: vec![], active_session: None, terms: vec![], active_term: None, split: "1".into(), panes: vec![], last_active: 0, recent: vec![], git: Default::default(), branch: None, touched: vec![], sel_dir: None, java_home: None, android_home: None, web_build: None, team: vec![], inbox: vec![], checks: vec![], checks_fix: 0, checks_limit: 0, ci_fix: 0 });
     s.active_id = Some(id);
 }
 
@@ -951,8 +967,9 @@ impl Render for Workspace {
             .on_action(cx.listener(|w, _: &crate::ui::overlays::GotoFile, window, cx| w.open_overlay("files", window, cx)))
             .on_action(cx.listener(|w, _: &crate::ui::overlays::GotoSymbol, window, cx| w.open_overlay("symbols", window, cx)))
             .on_action(cx.listener(|w, _: &crate::ui::overlays::FindInFiles, window, cx| w.open_overlay("text", window, cx)))
-            .on_modifiers_changed(cx.listener(|w, e: &gpui_kit::ModifiersChangedEvent, window, cx| { // ⇧⇧ = Search Everywhere
-                let m = &e.modifiers; if m.shift && !m.control && !m.alt && !m.platform { let now = crate::core::claude::now_ms(); if now - w.last_shift < 350 { w.last_shift = 0; w.open_overlay("search", window, cx); } else { w.last_shift = now; } } }))
+            // ⇧⇧ = Search Everywhere: a lone Shift twice, no key between (ui/search.rs)
+            .on_modifiers_changed(cx.listener(|w, e: &gpui_kit::ModifiersChangedEvent, window, cx| w.shift_tap(&e.modifiers, window, cx)))
+            .capture_key_down(cx.listener(|w, _: &gpui_kit::KeyDownEvent, _, _| w.shift_typed()))
             .on_action(cx.listener(|w, _: &crate::ui::overlays::ChatFind, window, cx| { if let Some(s) = w.project().and_then(|p| p.active_session.clone()) { w.open_find(&s, window, cx); } }))
             .on_action(cx.listener(|w, _: &crate::ui::overlays::CloseOverlay, _, cx| { if w.chat.sess_menu.take().is_some() { cx.notify(); } else if let Some(s) = w.term_rename.as_ref().map(|x| x.0.clone()) { w.finish_term_rename(&s, None, cx); } else if let Some(s) = w.chat.sess_rename.as_ref().map(|x| x.0.clone()) { w.finish_rename(&s, None, cx); } else if w.popup.is_some() { w.popup = None; cx.notify(); } else if w.overlay.is_some() { w.overlay = None; cx.notify(); } else if w.ask_pop.take().is_some() || w.param_info.take().is_some() { cx.notify(); } else { cx.propagate(); } }))
             .child(self.title_bar(&t, cx))

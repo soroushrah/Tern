@@ -42,7 +42,7 @@ Highlighted: PHP, HTML (also Blade, XML and Vue files), Java, Kotlin, JavaScript
 
 ## Back and Forward
 
-"Back" (⌘⌥←) and "Forward" (⌘⌥→) move through the history of places (file and cursor position) visited by opening files and jumping.
+"Back" (⌘⌥←) and "Forward" (⌘⌥→) move through the history of places (file and cursor position) visited by opening files and jumping, like VS Code and JetBrains: every jump is a place of its own, also inside the same file (Go to Line, go to definition, a usage, a search hit, a symbol lower in the same file come back with ⌘⌥←); moving on the same line only updates the place. At most 200 places are kept. In a project on another machine Back to a file that is not open any more opens it at the place when it arrives.
 
 ## Go to Line
 
@@ -52,7 +52,7 @@ Highlighted: PHP, HTML (also Blade, XML and Vue files), Java, Kotlin, JavaScript
 
 - "Find in File" (⌘F) opens the editor's own search panel in the active file; "Replace in File" (⌘R) opens it with replace.
 - ⌘F while the Claude chat is focused, or with no file open / another view showing, searches the active Claude conversation instead (topic claude).
-- Searching all files: "Find in Files" (topic search).
+- Searching all files: "Find in Files" (⌘⇧F; in the editor too) and "Replace in Files" (⌘⇧R) (topic search).
 
 ## Line commands
 
@@ -70,14 +70,16 @@ These act only in the Editor view on the active file:
 
 ## Reformat Code
 
-"Reformat Code" (⌘⌥L) saves the file and runs the project's formatter: Pint (PHP), Prettier (JS / TS / CSS / HTML…), ruff or black (Python), rustfmt (Rust). The first use in a project may show "Setting up the formatter (first time only)…". Then the file reloads and a toast says "Formatted with <tool>", or shows the error (first 140 characters). "Reformat on save" (Settings → Editor, off by default) does it on every ⌘S.
+"Reformat Code" (⌘⌥L) saves the file and runs the project's formatter: Pint (PHP), Prettier (JS / TS / CSS / HTML…), ruff or black (Python), rustfmt (Rust). The first use in a project may show "Setting up the formatter (first time only)…". Then the file reloads and a toast says "Formatted with <tool>", or shows the error (first 140 characters). "Reformat on save" (Settings → Editor, off by default) does it on every ⌘S. In a project on another machine (another Mac, a Tern Server, a codespace) the toast says "Formatting on the other machine…": the save goes there first, the formatter of that machine runs there (set up there the first time, never on this device), and the editor shows the formatted text (if you typed meanwhile, your text stays; saving it then asks which version to keep).
 
 ## Language servers
 
 - Languages: PHP → Intelephense; TypeScript, TSX and JavaScript → TypeScript language server (one server for the group); Python → Pyright; Rust → rust-analyzer. Other languages (Java, Kotlin, Go…) have no language server in Tern.
-- Optional: files open and edit without one. A server starts the first time a file of its language opens in that project, one per project and language. Servers stop when the project closes, and those of a project not used for 10 minutes are stopped (they start again when a file is opened).
+- Optional: files open and edit without one. A server starts the first time a file of its language opens in that project, one per project and language. Servers stop when the project closes, and those of a project not used for 10 minutes are stopped. A stopped server starts again by itself at the next completion, hover, ⌘-click or command in any open tab, and every open file of its language is opened in it again (errors come back). A server that ends by itself (a crash) starts again the same way; one that ends by itself 3 times within 3 minutes is left alone for 2 minutes and the status bar says "<server> stopped by itself 3 times in a few minutes".
+- The server always works on what you see: a tab's text is sent while you type, a closed tab is closed in the server (it reads the file from disk again), and files changed on disk by anyone (Claude, git, a terminal, the file tree) are told to it twice a second (`workspace/didChangeWatchedFiles`: made, changed, removed), so a class Claude just made or `git pull` brought is found. Only the files of its language and their project files count (PHP: `.php`, composer.json / composer.lock; TypeScript: `.ts .tsx .js .jsx .mjs .cjs .vue`, package.json, tsconfig.json; Python: `.py .pyi`, pyproject.toml…; Rust: `.rs`, Cargo.toml / Cargo.lock). An open file that changed on disk reloads (no unsaved edits) and the server gets its new text.
+- Paths with any characters work: scoped packages (`node_modules/@types/…`), folders like `app/[id]/`, spaces and accents (`~/Développement`): definitions open the right file and their errors show.
 - Tern looks for the server in `~/.tern/servers` (where its Install puts them), then the project's `node_modules/.bin`, then for Rust `rustup which rust-analyzer`, then the PATH (with Homebrew and cargo folders added). TypeScript uses the project's own `typescript` package if present.
-- Installing: Settings → Language servers → "Install", or click the red language item in the status bar ("· install"). It runs in a terminal tab ("Install Intelephense", "Install TypeScript server", "Install Pyright", "Install rust-analyzer"): `npm i --prefix ~/.tern/servers …` for the first three, `rustup component add rust-analyzer` for Rust. Toast "Installing — reopen the file when it finishes". A server found missing is not looked for again until Install is clicked.
+- Installing: Settings → Language servers → "Install", or click the red language item in the status bar ("· install"). It runs in a terminal tab ("Install Intelephense", "Install TypeScript server", "Install Pyright", "Install rust-analyzer"): `npm i --prefix ~/.tern/servers …` for the first three, `rustup component add rust-analyzer` for Rust. Toast "Installing — the open files use it once it is installed". A server found missing is looked for again 30 seconds later at the next request (also one installed by hand with brew or npm), one that failed to start after 2 minutes; Install looks again at once. Open tabs never need to be reopened.
 - Status bar: language name with a dot: green running, amber "· starting", red missing ("· install") or failed.
 - In a project on another Mac the server runs on that Mac; Settings → Language servers lists that Mac's servers ("Asking the other Mac…") and Install installs there.
 
@@ -85,10 +87,10 @@ These act only in the Editor view on the active file:
 
 - Completion pops up while typing (after letters, digits and `_ . $ > : \ /`); "Basic Completion" (⌃Space) asks for it explicitly.
 - Hover shows type / documentation; diagnostics underline errors and warnings.
-- "Go to Declaration" (⌘B, or ⌘-click): jumps to the definition. Without a language server for the file Tern uses its own symbol index: one match opens it, several open Search Everywhere's Symbols tab with the word, none shows "No declaration found for “word”".
+- "Go to Declaration" (⌘B, or ⌘-click): jumps to the definition, at its line and column. Several definitions (an overloaded or twice-defined name) are listed in Search Everywhere's Text tab, each with its line's text, to pick one; none: "No declaration found for “word”" (⌘B). Without a language server for the file (also Java, Kotlin, Vue, Go…) Tern uses its own symbol reader where the project is: every class, interface, function… of that name in the project, found in the background (the window never waits; the project's symbols are read once a minute at most, shared, and given back after 5 minutes unused).
 - "Go to Implementation" (⌘⌥B): one result opens; several are listed in Search Everywhere's Text tab; none: "No implementation found".
-- "Find Usages" (⌥F7): all references including the declaration, listed in Search Everywhere's Text tab (a fixed list; Enter opens one); none: "No usages found".
-- "Rename (symbol, or a file in the tree)" (⇧F6): a "Rename" box with the new name ("Enter renames it everywhere (language server) · Esc to close"). The edits are written straight to the files on disk and open files reload; toast "Renamed (N places)". Files with unsaved edits do not reload, so save first if auto-save is off. With the file tree focused, ⇧F6 renames the selected file instead (topic files).
+- "Find Usages" (⌥F7): all references including the declaration, listed in Search Everywhere's Text tab (a fixed list with each line's text, from the editor for open files; Enter opens one at its line); none: "No usages found".
+- "Rename (symbol, or a file in the tree)" (⇧F6): a "Rename" box filled with the name under the cursor, taken from the editor (unsaved edits included), for the new name ("Enter renames it everywhere (language server) · Esc to close"; the "Rename" button does the same). The server computes the edits on what the editors show; files open in a tab are changed in their editor (unsaved edits kept, saved like any edit: auto-save or ⌘S, ⌘Z undoes), files not open are changed on disk where the project is; toast "Renamed (N places)" (files that could not be changed are named). With the file tree focused, ⇧F6 renames the selected file instead (topic files).
 - "Parameter Info" (⌘P): the signature of the call at the cursor in a small popup at the top of the editor; click or Esc closes; none: "No parameter info here".
 - Without a server for the file, Go to Implementation, Find Usages, Rename and Parameter Info say "No language server for this file (see Settings ⌘,)".
 
@@ -104,4 +106,4 @@ The editor has no Markdown preview. Mermaid diagrams and HTML that Claude writes
 
 ## Remote projects
 
-Files of a project on another Mac open and save over the connection (the 5 MB limit applies); changes made there (by Claude or others) are fetched again like local ones. Formatter and language server run on that Mac.
+Files of a project on another Mac open and save over the connection (the 5 MB limit applies); changes made there (by Claude or others) are fetched again like local ones. Formatter and language server run on that machine: Reformat Code formats there; the server there hears about files changed on that machine's disk from that machine itself (also with no device connected); a rename changes files that are not open on that machine; ⌘B / ⌘-click without a server and the lines of Find Usages are found there. A jump into a file that is not open yet (definition, usage, search hit, symbol, Back) opens it at its line when it arrives. Starting there: "The language server is starting on the other machine…".

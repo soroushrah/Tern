@@ -101,3 +101,69 @@ When a new bug is reported and fixed, add it here in the same change.
 36. **Notes in the chat stay inside it.** A note (a background command finished, compacted, interrupted) is one line
     cut with "…" (a finished command's note carried the whole command and ran past both sides of the chat, 0.7.4).
     Test: `a_long_note_stays_inside_the_chat`.
+
+## Language features (0.8.2, plans/ide-audit.md §3)
+
+37. **Any file name works with the language server.** Definitions into `node_modules/@types/…`, folders like
+    `app/[id]/`, spaces and accents (`~/Développement`) open the right file, their errors show, and ⌘-click works there
+    (only `%20` was decoded: a wrong path, no diagnostics). Tests: `uris_of_scoped_packages_brackets_and_accents`,
+    `open_tabs_work_again_after_the_server_stopped`.
+38. **Open tabs keep their language features** after the 10-minute idle stop or a crash of the server: the next
+    request starts it again and every open tab is opened in it (they held the dead server until reopened). Tests:
+    `open_tabs_work_again_after_the_server_stopped`, `a_server_comes_back_hears_closes_and_changes_on_disk`.
+39. **The language server never answers from old text.** A closed tab is closed in it; files changed on disk by
+    Claude, git or a terminal reach it (a class Claude made is found); on another machine that machine tells it (none
+    of this was sent). Tests: `a_server_comes_back_hears_closes_and_changes_on_disk`,
+    `the_language_features_of_a_remote_project_run_on_its_machine`.
+40. **Rename works on what the editor shows** and never crashes: its box is filled from the editor, open files change
+    in their editor (unsaved edits kept, nothing written behind it), others on disk where they are (the server's
+    positions were applied to the disk text: wrong characters replaced; a line with accents before the name crashed
+    Tern on ⇧F6). Test: `rename_changes_the_editor_text_and_never_crashes_on_accents`.
+41. **Every jump lands on its line**, also into a file of another machine that is not open yet (it opened at line 1).
+    Test: `a_jump_into_a_remote_file_lands_on_its_line`.
+42. **Back comes back from a jump inside the same file** (Go to Line, definition, usage, search hit; only file changes
+    were remembered). Tests: `back_and_forward_follow_jumps_inside_one_file`, `cmd_b_without_a_server_lists_every_definition`.
+43. **⌘B without a language server never blocks and finds every definition**, classes included, on the machine of the
+    project (it read the whole project on the window's thread, or over the network, and a class defined twice gave
+    "No results"; each worker thread kept its own copy of the symbols for ever). Tests:
+    `cmd_b_without_a_server_lists_every_definition`, `every_definition_of_a_name_is_found_once_for_all_threads`.
+44. **Reformat of a remote project runs on its machine** (it looked for, and could install, a formatter on the device).
+    Test: `the_language_features_of_a_remote_project_run_on_its_machine`.
+45. **Redraws stay cheap.** Settings never looks for language servers at each redraw (rustup ~45 ms each time), and the
+    unsaved dots never copy every tab's text per frame. Tests: `redraws_do_not_copy_tabs_or_look_for_servers`,
+    `settings_looks_for_servers_once_in_a_while`.
+
+## Search (0.8.2, plans/ide-audit.md §2)
+
+46. **Working is never "No results".** While the project is read, symbols are read or a text search runs, the popup says
+    "Indexing the project…", "Indexing symbols…" or "Searching… N files"; an error (the other machine away, a bad regex)
+    is shown as the error (a big project showed "No results" for seconds; a remote project's failure showed it for
+    ever). Tests: `sx_find_in_files_groups_by_file_and_opens_at_the_match`, `search_runs_on_the_other_mac_and_only_the_top_rows_come`.
+47. **Search Everywhere opens at once, every time.** The file list is kept where the project is and follows the file
+    watcher; the symbols come in the background and never hold the files back (every opening walked and read the whole
+    project again, 3.6 s on 66k files). Test: `the_list_is_kept_and_follows_changes`.
+48. **Typing in the popup never lags.** Ranking runs where the project is, off the window's thread, once per query;
+    drawing, the arrows and hovering never rank (50–160 ms per key and per hover on a big project).
+49. **No silent limits.** Symbols are not cut at 150,000 (now 4,000,000, the project's own files first, said in the
+    footer when reached); files that cannot have symbols are never read. Test: `methods_constants_and_more_languages_are_found`.
+50. **The obvious file comes first.** Exact path or path end (`input/state.rs`), then the exact name; spaces separate
+    parts of the path; `file:line` and `file:line:col` open there. Tests: `the_obvious_file_comes_first_and_spaces_and_lines_work`,
+    `sx_go_to_file_takes_spaces_a_line_and_a_column`.
+51. **An old search never answers over a newer one** (or over another list such as Find Usages); a newer query stops
+    the older search where it runs. Test: `a_newer_search_stops_the_older_one`.
+52. **⇧⇧ is a lone double Shift only**: typing two capitals (`IO`, `PDO`) in the editor, the terminal or the popup never
+    opens or resets it. Test: `sx_search_everywhere_opens_only_on_a_lone_double_shift`.
+53. **Enter before the answer never runs something the user did not see** (`move` + Enter ran Move Line Up on the open
+    file while the index loaded): it waits for the answer and opens its first row. Test:
+    `sx_enter_before_the_answer_never_runs_an_action_it_did_not_show`.
+54. **A match opens at its line and column, selected**; columns count characters, not bytes of a lowercased line.
+    Tests: `columns_are_characters_and_options_work`, `sx_find_in_files_groups_by_file_and_opens_at_the_match`.
+55. **⌘⇧F is Find in Files everywhere**, the editor included (it opened the file's own Replace bar; the default was
+    ⌃⇧F); ⌘⇧R is Replace in Files. Test: `sx_cmd_shift_f_opens_find_in_files_and_cmd_shift_r_replace_in_files`.
+56. **Recent Files are the files recently opened** (kept with the project), not only the open tabs. Test:
+    `sx_recent_files_keeps_files_whose_tab_closed`.
+57. **Replace in Files never writes over unsaved edits**: an open file changes in its editor (one ⌘Z), the others where
+    the project is, each checked against the file as it is then, with Undo. Tests:
+    `sx_replace_in_files_previews_and_keeps_unsaved_edits`, `replacing_checks_each_match_and_can_be_undone`.
+58. **A remote project's search runs on its machine; only the top rows come** (the whole index, 30 MB on 66k files, was
+    sent on every opening and failed silently past the message limit). Test: `search_runs_on_the_other_mac_and_only_the_top_rows_come`.

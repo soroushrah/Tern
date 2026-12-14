@@ -3,7 +3,6 @@
 use crate::theme::{Theme, MONO};
 use crate::ui::kit::*;
 use crate::ui::shell::{add_project, Workspace};
-use crate::ui::tree::file_badge;
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::Sizable;
 use gpui_kit::prelude::*;
@@ -28,102 +27,31 @@ pub fn bind_keys(cx: &mut gpui_kit::App) {
         K::new("up", OvUp, Some("Overlay > Input")), K::new("down", OvDown, Some("Overlay > Input")), K::new("enter", OvEnter, Some("Overlay > Input")), K::new("tab", OvTab, Some("Overlay > Input")), K::new("shift-tab", OvShiftTab, Some("Overlay > Input")),
         K::new("up", OvUp, Some("Overlay")), K::new("down", OvDown, Some("Overlay")), K::new("enter", OvEnter, Some("Overlay")),
     ]);
+    crate::ui::search::bind_keys(cx);
 }
 
-pub struct Overlay { pub kind: String, pub input: Option<Entity<InputState>>, pub tab: String, pub sel: usize, pub files: Vec<String>, pub syms: Vec<Value>, pub hits: Vec<Value>, pub loading: bool, pub include: bool, pub tasks: Vec<(String, String, String)>, pub focus: gpui_kit::FocusHandle, pub fixed: bool, pub scope: Option<String>, pub inputs: std::collections::HashMap<String, Entity<InputState>>, pub _subs: Vec<Subscription> }
-
-const TABS: [(&str, &str); 7] = [("all", "All"), ("classes", "Classes"), ("files", "Files"), ("symbols", "Symbols"), ("actions", "Actions"), ("text", "Text"), ("recent", "Recent")];
-const CLASS_KINDS: [&str; 7] = ["class", "interface", "trait", "enum", "struct", "type", "mod"];
-/// Actions reachable from Search Everywhere (Actions tab), with their keys.
-const ACTIONS: [(&str, &str, &str); 13] = [("save", "Save", "⌘S"), ("search", "Search Everywhere", "⇧⇧"), ("text", "Find in Files", "⌘⇧F"), ("switch", "Switch Project", "⌘E"), ("claude", "Toggle Claude", "⌘⇧C"),
-    ("term", "Toggle Terminal", "⌥F12"), ("tree", "Toggle Project Tree", "⌘1"), ("session", "New Claude Session", "⌘⇧N"), ("commit", "Commit…", "⌘K"), ("settings", "Settings", "⌘,"), ("review", "Review Changes", ""), ("run", "Run…", ""), ("updates", "Check for Updates…", "")];
-
-/// Simple fuzzy score (in-order letters, bonus for word starts and contiguous runs), like fuzzy.ts.
-pub fn fuzzy(hay: &str, q: &str) -> Option<i32> {
-    if q.is_empty() { return Some(0) }
-    let h: Vec<char> = hay.to_lowercase().chars().collect(); let mut score = 0; let mut hi = 0; let mut prev: Option<usize> = None;
-    for qc in q.to_lowercase().chars() {
-        let mut found = None; while hi < h.len() { if h[hi] == qc { found = Some(hi); break } hi += 1; }
-        let i = found?; score += 1;
-        if prev == Some(i.wrapping_sub(1)) { score += 5; }
-        if i == 0 || !h[i - 1].is_alphanumeric() { score += 8; }
-        prev = Some(i); hi += 1;
-    }
-    Some(score * 10 - h.len() as i32 / 4)
-}
-fn top<T: Clone>(list: &[T], q: &str, key: impl Fn(&T) -> String, n: usize) -> Vec<T> {
-    let mut v: Vec<(i32, &T)> = list.iter().filter_map(|x| fuzzy(&key(x), q).map(|s| (s, x))).collect();
-    v.sort_by(|a, b| b.0.cmp(&a.0)); v.into_iter().take(n).map(|(_, x)| x.clone()).collect()
-}
-
-#[derive(Clone)]
-struct Item { kind: &'static str, title: String, sub: String, path: Option<String>, line: Option<usize>, action: Option<&'static str>, keys: String, sk: String }
+/// (`hits`: a fixed list of places put in by Find Usages and the like; `sr`: Search Everywhere's and Find in Files' rows)
+pub struct Overlay { pub kind: String, pub input: Option<Entity<InputState>>, pub tab: String, pub sel: usize, pub hits: Vec<Value>, pub sr: crate::ui::search::Sr, pub include: bool, pub tasks: Vec<(String, String, String)>, pub focus: gpui_kit::FocusHandle, pub fixed: bool, pub scope: Option<String>, pub inputs: std::collections::HashMap<String, Entity<InputState>>, pub _subs: Vec<Subscription> }
 
 impl Workspace {
     pub fn open_overlay(&mut self, kind: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(root) = self.project().map(|p| p.root.clone()).or_else(|| (kind == "settings" || kind == "switcher" || kind == "remote" || kind == "dbconn" || kind == "dkserver" || kind == "webbm").then(String::new)) else { return };
-        let (kind, tab) = match kind { "classes" | "files" | "symbols" | "text" | "actions" => ("search", kind), k => (k, "all") };
+        let (kind, tab) = match kind { "classes" | "files" | "symbols" | "text" | "actions" | "recent" => ("search", kind), k => (k, "all") };
         // (what had the keyboard: Find Action's Edit commands go there)
         if kind == "search" { self.focus_before = window.focused(cx); }
         if kind == "run" { self.load_run_info(cx); }
         let input = if ["search", "commit", "gotoline", "rename", "run"].contains(&kind) { Some(cx.new(|cx| InputState::new(window, cx).placeholder(match kind { "commit" => "Commit message", "gotoline" => "Line[:column]", "rename" => "New name", "run" => "Run a script, sync Capacitor, build an APK…", _ => "Type to search files, classes, symbols, actions…" }))) } else { None };
-        if kind == "rename" { if let (Some(i), Some((path, line, ch))) = (input.as_ref(), self.rename_at.clone()) { let word = std::fs::read_to_string(&path).ok().and_then(|t| t.lines().nth(line as usize).map(|l| { let c = (ch as usize).min(l.len()); let s = l[..c].rfind(|x: char| !(x.is_alphanumeric() || x == '_' || x == '$')).map(|i| i + 1).unwrap_or(0); let e = l[c..].find(|x: char| !(x.is_alphanumeric() || x == '_')).map(|i| c + i).unwrap_or(l.len()); l[s..e].to_string() })).unwrap_or_default(); i.update(cx, |st, cx| { st.set_value(word, window, cx); }); } }
+        // the name from the open editor (unsaved edits included; positions in UTF-16 like the server's)
+        if kind == "rename" { if let (Some(i), Some((path, line, ch))) = (input.as_ref(), self.rename_at.clone()) { let word = self.rename_word(&path, line, ch, cx); i.update(cx, |st, cx| { st.set_value(word, window, cx); }); } }
         let mut subs = vec![];
         if let Some(i) = &input {
             i.update(cx, |s, cx| s.focus(window, cx));
-            subs.push(cx.subscribe(i, |w: &mut Workspace, _, ev: &InputEvent, cx| { if let InputEvent::Change = ev { if let Some(o) = w.overlay.as_mut() { o.sel = 0; } w.search_text_later(cx); cx.notify(); } }));
+            subs.push(cx.subscribe(i, |w: &mut Workspace, _, ev: &InputEvent, cx| { if let InputEvent::Change = ev { if let Some(o) = w.overlay.as_mut() { o.sel = 0; } w.search_changed(cx); cx.notify(); } }));
         }
         let focus = cx.focus_handle(); if input.is_none() { window.focus(&focus, cx); }
         let tasks = vec![]; let _ = &root;
-        self.overlay = Some(Overlay { kind: kind.to_string(), input, tab: tab.to_string(), sel: if kind == "switcher" { self.saved.projects.iter().position(|p| Some(&p.id) == self.saved.active_id.as_ref()).unwrap_or(0) } else { 0 }, files: vec![], syms: vec![], hits: vec![], loading: kind == "search", include: false, tasks, focus, fixed: false, scope: None, inputs: Default::default(), _subs: subs });
-        if kind == "search" { self.index_project(cx); }
-        cx.notify();
-    }
-    fn index_project(&mut self, cx: &mut Context<Self>) {
-        let Some(root) = self.project().map(|p| p.root.clone()) else { return };
-        let inc = self.overlay.as_ref().is_some_and(|o| o.include);
-        cx.spawn(async move |w, cx| {
-            let (files, syms) = cx.background_executor().spawn(async move {
-                crate::core::files::index(&root, inc)
-            }).await;
-            let _ = w.update(cx, |w, cx| { if let Some(o) = w.overlay.as_mut() { o.files = files; o.syms = syms; o.loading = false; } cx.notify(); });
-        }).detach();
-    }
-    fn search_text_later(&mut self, cx: &mut Context<Self>) {
-        let Some(o) = self.overlay.as_ref() else { return }; if o.tab != "text" || o.fixed { return }
-        let q = o.input.as_ref().map(|i| i.read(cx).value().to_string()).unwrap_or_default(); let inc = o.include || o.scope.is_some();
-        let Some(root) = o.scope.clone().or_else(|| self.project().map(|p| p.root.clone())) else { return };
-        cx.spawn(async move |w, cx| {
-            cx.background_executor().timer(std::time::Duration::from_millis(200)).await;
-            let still = w.read_with(cx, |w, cx| w.overlay.as_ref().and_then(|o| o.input.as_ref()).map(|i| i.read(cx).value().to_string()) == Some(q.clone())).unwrap_or(false);
-            if !still || q.chars().count() < 2 { let _ = w.update(cx, |w, cx| { if let Some(o) = w.overlay.as_mut() { o.hits.clear(); } cx.notify(); }); return }
-            let hits = cx.background_executor().spawn(async move { crate::core::files::search_text(&root, &q, false, 300, inc) }).await;
-            let _ = w.update(cx, |w, cx| { if let Some(o) = w.overlay.as_mut() { o.hits = hits; } cx.notify(); });
-        }).detach();
-    }
-    fn items(&self, cx: &Context<Self>) -> Vec<Item> {
-        let Some(o) = self.overlay.as_ref() else { return vec![] }; let Some(p) = self.project() else { return vec![] };
-        let q = o.input.as_ref().map(|i| i.read(cx).value().to_string()).unwrap_or_default();
-        let rel = |f: &str| f.strip_prefix(&format!("{}/", p.root)).unwrap_or(f).to_string();
-        let base = |f: &str| f.rsplit('/').next().unwrap_or(f).to_string();
-        let file_items = |list: &[String], n: usize| -> Vec<Item> { top(list, &q, |f| rel(f), n).into_iter().map(|f| { let r = rel(&f); let b = base(&f); Item { kind: "file", sub: r[..r.len() - b.len()].trim_end_matches('/').to_string(), title: b, path: Some(f), line: None, action: None, keys: String::new(), sk: String::new() } }).collect() };
-        let sym_items = |list: &[Value], n: usize| -> Vec<Item> { top(list, &q, |s| s["name"].as_str().unwrap_or("").to_string(), n).into_iter().map(|s| Item { kind: "sym", title: s["name"].as_str().unwrap_or("").into(), sub: format!("{} · {}:{}", s["kind"].as_str().unwrap_or(""), rel(s["path"].as_str().unwrap_or("")), s["line"]), path: s["path"].as_str().map(String::from), line: s["line"].as_u64().map(|x| x as usize), action: None, keys: String::new(), sk: s["kind"].as_str().unwrap_or("").into() }).collect() };
-        let acts: Vec<(&'static str, &'static str, String)> = self.keymap.iter().map(|a| (a.id, a.title, a.keys.first().map(|k| crate::core::keymap::label(k)).unwrap_or_default())).collect();
-        let act_items = |n: usize| -> Vec<Item> { top(&acts, &q, |a| a.1.to_string(), n).into_iter().map(|a| Item { kind: "action", title: a.1.into(), sub: "Action".into(), path: None, line: None, action: Some(a.0), keys: a.2.clone(), sk: String::new() }).collect() };
-        let recent: Vec<String> = p.tabs.iter().rev().map(|t| t.path.clone()).collect();
-        let classes: Vec<Value> = o.syms.iter().filter(|s| CLASS_KINDS.contains(&s["kind"].as_str().unwrap_or(""))).cloned().collect();
-        let others: Vec<Value> = o.syms.iter().filter(|s| !CLASS_KINDS.contains(&s["kind"].as_str().unwrap_or(""))).cloned().collect();
-        match o.tab.as_str() {
-            "files" => file_items(&o.files, 50), "recent" => file_items(&recent, 50), "classes" => sym_items(&classes, 50), "symbols" => sym_items(&others, 50), "actions" => act_items(1000),
-            "text" => o.hits.iter().map(|h| Item { kind: "text", title: h["text"].as_str().unwrap_or("").into(), sub: format!("{}:{}", rel(h["path"].as_str().unwrap_or("")), h["line"]), path: h["path"].as_str().map(String::from), line: h["line"].as_u64().map(|x| x as usize), action: None, keys: String::new(), sk: String::new() }).collect(),
-            _ => if q.is_empty() { let mut v: Vec<Item> = file_items(&recent, 8).into_iter().map(|mut i| { i.sub = "Recent".into(); i }).collect(); v.extend(act_items(6)); v }
-                 else { let mut v = sym_items(&classes, 8); v.extend(file_items(&o.files, 15)); v.extend(sym_items(&others, 6)); v.extend(act_items(6)); v },
-        }
-    }
-    fn run_item(&mut self, it: Item, window: &mut Window, cx: &mut Context<Self>) {
-        self.overlay = None;
-        if let Some(p) = &it.path { self.open_file(p, window, cx); if let Some(l) = it.line { self.goto_line(p, l, window, cx); } }
-        if let Some(a) = it.action { self.run_keymap_action(a, window, cx); }
+        self.overlay = Some(Overlay { kind: kind.to_string(), input, tab: tab.to_string(), sel: if kind == "switcher" { self.saved.projects.iter().position(|p| Some(&p.id) == self.saved.active_id.as_ref()).unwrap_or(0) } else { 0 }, hits: vec![], sr: Default::default(), include: false, tasks, focus, fixed: false, scope: None, inputs: Default::default(), _subs: subs });
+        if kind == "search" { self.search_start(cx); }
         cx.notify();
     }
     pub fn run_action(&mut self, a: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -135,21 +63,21 @@ impl Workspace {
         }
         cx.notify();
     }
-    fn ov_key(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn ov_key(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(kind) = self.overlay.as_ref().map(|o| o.kind.clone()) else { return };
         if kind == "run" { if let Some(o) = self.overlay.as_mut() { let _ = o; } }
-        let n = match kind.as_str() { "search" => self.items(cx).len(), "switcher" => self.saved.projects.len() + 1, "run" => self.run_tasks_shown(cx).len(), _ => 0 };
+        let n = match kind.as_str() { "search" => self.search_len(), "switcher" => self.saved.projects.len() + 1, "run" => self.run_tasks_shown(cx).len(), _ => 0 };
         match key {
-            "up" => { if let Some(o) = self.overlay.as_mut() { o.sel = o.sel.saturating_sub(1); } }
-            "down" => { if let Some(o) = self.overlay.as_mut() { o.sel = (o.sel + 1).min(n.saturating_sub(1)); } }
-            "tab" | "shifttab" if kind == "search" => { if let Some(o) = self.overlay.as_mut() { let i = TABS.iter().position(|t| t.0 == o.tab).unwrap_or(0); o.tab = TABS[(i + if key == "tab" { 1 } else { TABS.len() - 1 }) % TABS.len()].0.to_string(); o.sel = 0; } self.search_text_later(cx); }
+            "up" => { if let Some(o) = self.overlay.as_mut() { o.sel = o.sel.saturating_sub(1); } self.search_moved(); }
+            "down" => { if let Some(o) = self.overlay.as_mut() { o.sel = (o.sel + 1).min(n.saturating_sub(1)); } self.search_moved(); }
+            "tab" | "shifttab" if kind == "search" => self.search_tab(key == "tab", window, cx),
             "enter" => match kind.as_str() {
-                "search" => { let sel = self.overlay.as_ref().map(|o| o.sel).unwrap_or(0); if let Some(it) = self.items(cx).get(sel).cloned() { self.run_item(it, window, cx); } }
+                "search" => self.search_enter(window, cx),
                 "switcher" => { let sel = self.overlay.as_ref().map(|o| o.sel).unwrap_or(0); self.switch_to(sel, cx); }
                 "commit" => self.do_commit(cx),
                 "gotoline" => { let v = self.overlay.as_ref().and_then(|o| o.input.as_ref()).map(|i| i.read(cx).value().to_string()).unwrap_or_default(); self.overlay = None;
                     let mut it = v.split(':'); let line: usize = it.next().and_then(|x| x.trim().parse().ok()).unwrap_or(0); let col: usize = it.next().and_then(|x| x.trim().parse().ok()).unwrap_or(1);
-                    if line > 0 { if let Some(p) = self.project().and_then(|p| p.active.clone()) { if let Some(d) = self.editors.docs.get(&p) { let st = d.state.clone(); st.update(cx, |s, cx| s.set_cursor_position(gpui_component::input::Position { line: (line - 1) as u32, character: (col.max(1) - 1) as u32 }, window, cx)); } } } }
+                    if line > 0 { self.nav_record(cx); if let Some(p) = self.project().and_then(|p| p.active.clone()) { if let Some(d) = self.editors.docs.get(&p) { let st = d.state.clone(); st.update(cx, |s, cx| s.set_cursor_position(gpui_component::input::Position { line: (line - 1) as u32, character: (col.max(1) - 1) as u32 }, window, cx)); } } } }
                 "rename" => { let v = self.overlay.as_ref().and_then(|o| o.input.as_ref()).map(|i| i.read(cx).value().trim().to_string()).unwrap_or_default(); self.overlay = None; if !v.is_empty() { self.do_rename(v, window, cx); } }
                 "run" => { let sel = self.overlay.as_ref().map(|o| o.sel).unwrap_or(0); if let Some(t) = self.run_tasks_shown(cx).get(sel).cloned() { self.pick_run(t, cx); } }
                 _ => {}
@@ -174,9 +102,8 @@ impl Workspace {
         let r = crate::core::files::commit(&root, &msg);
         match r { Ok(_) => { self.overlay = None; self.refresh_git(); self.review_nonce += 1; self.flash("Committed", cx); } Err(e) => self.flash(&e.chars().take(120).collect::<String>(), cx) }
     }
-    pub fn goto_line(&mut self, path: &str, line: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(d) = self.editors.docs.get(path) { let st = d.state.clone(); st.update(cx, |s, cx| { s.set_cursor_position(gpui_component::input::Position { line: line.saturating_sub(1) as u32, character: 0 }, window, cx); }); }
-    }
+    /// The cursor to a line (1-based) of an open file; a file of another machine on its way: there when it comes.
+    pub fn goto_line(&mut self, path: &str, line: usize, window: &mut Window, cx: &mut Context<Self>) { self.jump_in(path, crate::ui::lspui::Jump::At(line, 0), window, cx) }
 
     pub fn overlay_view(&mut self, t: &Theme, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         // a popup always fits the window (small laptop windows, the 1.1 zoom): below the top gap, with a margin at the bottom
@@ -187,7 +114,7 @@ impl Workspace {
         let o = self.overlay.as_ref()?; let kind = o.kind.clone(); let focus = o.focus.clone();
         let modal = |w: f32| div().w(px(w)).max_h(gpui_kit::relative(0.78)).bg(t.modal).border_1().border_color(t.bd2).rounded(px(16.)).shadow_lg().flex().flex_col().overflow_hidden();
         let inner: AnyElement = match kind.as_str() {
-            "search" => self.search_view(t, cx),
+            "search" => self.search_view(t, window, cx),
             "switcher" => {
                 let sel = o.sel; let active = self.saved.active_id.clone();
                 let rows = self.saved.projects.iter().enumerate().map(|(i, p)| { let working = p.sessions.iter().filter(|s| s.convo.status == crate::core::session::Status::Working).count();
@@ -235,37 +162,6 @@ impl Workspace {
             .child(div().on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| cx.stop_propagation()).child(inner)).into_any_element())
     }
 
-    fn search_view(&mut self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let items = self.items(cx); let o = self.overlay.as_ref().unwrap();
-        let (sel, tab, inp, loading, inc, nhits) = (o.sel, o.tab.clone(), o.input.clone().unwrap(), o.loading, o.include, o.hits.len());
-        let q = inp.read(cx).value().to_string();
-        let tabs = TABS.map(|(id, name)| div().id(SharedString::from(format!("stab-{id}"))).px(px(12.)).h(px(30.)).flex().items_center().rounded(px(8.)).text_size(px(13.)).when(id == tab, |d| d.bg(t.chip).text_color(t.tx)).when(id != tab, |d| d.text_color(t.mu).hover(|s| s.text_color(t.tx))).child(name)
-            .on_click(cx.listener(move |w, _, _, cx| { if let Some(o) = w.overlay.as_mut() { o.tab = id.to_string(); o.sel = 0; } w.search_text_later(cx); cx.notify(); })));
-        let glyph = |k: &str| match k { "class" => "C", "interface" => "I", "trait" => "T", "enum" => "E", "struct" => "S", "type" => "T", "mod" => "M", "function" => "ƒ", _ => "•" };
-        let rows = items.into_iter().enumerate().map(|(i, it)| { let it2 = it.clone();
-            div().id(SharedString::from(format!("sr-{i}"))).h(px(38.)).flex().items_center().gap(px(10.)).px(px(12.)).rounded(px(9.)).when(i == sel, |d| d.bg(t.sel))
-                .child(match it.kind { "file" => file_badge(it.path.as_deref().unwrap_or(""), 22.).into_any_element(), "sym" => div().w(px(22.)).h(px(16.)).rounded(px(5.)).bg(t.sel).text_color(t.blue).text_size(px(10.)).font_weight(FontWeight::BOLD).flex().items_center().justify_center().child(glyph(&it.sk)).into_any_element(), "text" => icon("search", 14., t.fa).into_any_element(), _ => icon("term", 16., t.blue).into_any_element() })
-                .child(div().max_w(gpui_kit::relative(0.6)).overflow_hidden().whitespace_nowrap().text_ellipsis().when(it.kind == "text", |d| d.font_family(MONO).text_size(px(13.))).child(it.title.clone()))
-                .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().text_size(px(12.5)).text_color(t.fa).child(it.sub.clone()))
-                .when(!it.keys.is_empty(), |d| d.child(kbd(t, it.keys.clone())))
-                .on_mouse_move(cx.listener(move |w, _, _, cx| { if let Some(o) = w.overlay.as_mut() { if o.sel != i { o.sel = i; cx.notify(); } } }))
-                .on_click(cx.listener(move |w, _, window, cx| w.run_item(it2.clone(), window, cx))) }).collect::<Vec<_>>();
-        let empty = rows.is_empty();
-        div().w(fit_w(760.)).max_h(ov_max(620.)).bg(t.modal).border_1().border_color(t.bd2).rounded(px(16.)).shadow_lg().flex().flex_col().overflow_hidden()
-            .child(div().h(px(52.)).flex().items_center().gap(px(10.)).px(px(16.)).border_b_1().border_color(t.bd).child(icon("search", 18., t.blue))
-                .when_some(self.overlay.as_ref().and_then(|o| o.scope.clone()), |d, sc| { let root = self.project().map(|p| p.root.clone()).unwrap_or_default(); d.child(div().id("scopechip").flex().items_center().gap(px(5.)).px(px(8.)).h(px(24.)).rounded(px(7.)).bg(t.chip).text_size(px(12.5)).text_color(t.mu).child(icon("folder", 12., t.mu)).child(sc.strip_prefix(&format!("{root}/")).unwrap_or(&sc).to_string()).child(icon("x", 11., t.mu)).on_click(cx.listener(|w, _, _, cx| { if let Some(o) = w.overlay.as_mut() { o.scope = None; } w.search_text_later(cx); cx.notify(); }))) })
-                .child(div().flex_1().child(Input::new(&inp).appearance(false))))
-            .child(div().flex().gap(px(4.)).px(px(10.)).py(px(6.)).border_b_1().border_color(t.bd).children(tabs))
-            .child(div().id("sr-list").flex_1().min_h(px(60.).min(ov_max(60.))).overflow_y_scroll().p(px(8.)).flex().flex_col().child(div().flex_none().flex().flex_col().gap(px(2.)).children(rows))
-                .when(empty, |d| d.child(div().p(px(14.)).text_color(t.mu).child(if tab == "text" && q.chars().count() < 2 { "Type at least 2 characters" } else { "No results" }))))
-            .child(div().flex().items_center().gap(px(16.)).px(px(14.)).py(px(8.)).border_t_1().border_color(t.bd).text_size(px(12.5)).text_color(t.mu)
-                .child(div().flex().gap(px(4.)).child(kbd(t, "↑↓")).child("navigate")).child(div().flex().gap(px(4.)).child(kbd(t, "⏎")).child("open")).child(div().flex().gap(px(4.)).child(kbd(t, "⇥")).child("next tab")).child(div().flex_1())
-                .when(loading, |d| d.child("indexing…")).when(tab == "text", |d| d.child(if nhits >= 300 { "first 300 matches".to_string() } else { format!("{nhits} matches") }))
-                .child(div().id("sr-inc").flex().items_center().gap(px(6.)).child(div().size(px(14.)).rounded(px(3.)).border_1().border_color(t.bd2).when(inc, |d| d.bg(t.blue))).child("Include vendor & ignored files")
-                    .on_click(cx.listener(|w, _, _, cx| { if let Some(o) = w.overlay.as_mut() { o.include = !o.include; o.loading = true; } w.index_project(cx); w.search_text_later(cx); cx.notify(); }))))
-            .into_any_element()
-    }
-
     /// A text field of the settings window; Enter or leaving it saves.
     fn setting_input(&mut self, key: &str, ph: &str, init: String, save: fn(&mut Workspace, String), window: &mut Window, cx: &mut Context<Self>) -> Entity<InputState> {
         if let Some(i) = self.overlay.as_ref().and_then(|o| o.inputs.get(key)) { return i.clone() }
@@ -291,7 +187,7 @@ impl Workspace {
         let servers: Vec<(&str, &str, Option<String>)> = if remote_root {
             if !self.remote.lsp.contains_key(&root) { self.remote.lsp.insert(root.clone(), None); crate::core::remote::lsp_status_async(&root); }
             match self.remote.lsp.get(&root).cloned().flatten() { Some(st) => LSPS.iter().map(|(l, n)| (*l, *n, st.get(*l).cloned().flatten())).collect(), None => vec![] }
-        } else { LSPS.iter().map(|(l, n)| (*l, *n, crate::core::lsp::server_for(l, &root).err())).collect() };
+        } else if sec == "lsp" { LSPS.iter().map(|(l, n)| (*l, *n, crate::core::lsp::missing_cached(l, &root))).collect() } else { vec![] };
         macro_rules! seg { ($id:expr, $opts:expr, $cur:expr, $set:expr) => {{
             let cur = $cur; let mut d = div().flex().flex_wrap().items_center().p(px(2.)).rounded(px(9.)).bg(t.island2);
             for (v, l) in $opts { let on = cur == v; let v2 = v.clone(); d = d.child(div().id(SharedString::from(format!("{}-{}", $id, l))).cursor_pointer().h(px(26.)).px(px(12.)).flex().items_center().rounded(px(7.)).text_size(px(13.)).font_weight(FontWeight::MEDIUM).when(on, |d| d.bg(t.island).text_color(t.tx).shadow_sm()).when(!on, |d| d.text_color(t.mu)).child(l)
@@ -396,7 +292,9 @@ impl Workspace {
     fn run_tasks_shown(&self, cx: &App) -> Vec<crate::core::tasks::RunTask> {
         let q = self.overlay.as_ref().and_then(|o| o.input.as_ref()).map(|i| i.read(cx).value().to_string()).unwrap_or_default();
         let all = self.run_tasks();
-        if q.trim().is_empty() { all } else { top(&all, &q, |t| format!("{} {}", t.title, t.cmd), 60) }
+        if q.trim().is_empty() { return all }
+        let names: Vec<String> = all.iter().map(|t| format!("{} {}", t.title, t.cmd)).collect();
+        crate::core::findex::rank_names(&q, &names.iter().map(String::as_str).collect::<Vec<_>>(), 60).into_iter().filter_map(|i| all.get(i).cloned()).collect()
     }
     fn pick_run(&mut self, t: crate::core::tasks::RunTask, cx: &mut Context<Self>) {
         let tc = self.project().and_then(|p| self.run_info.get(&p.root)).map(|x| x.1.clone());

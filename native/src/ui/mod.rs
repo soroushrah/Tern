@@ -7,6 +7,7 @@ pub mod chat;
 pub mod review;
 pub mod terminal;
 pub mod overlays;
+pub mod search;
 pub mod lspui;
 pub mod actions;
 pub mod web;

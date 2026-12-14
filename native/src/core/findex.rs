@@ -1,0 +1,594 @@
+//! Search Everywhere's lists of a project, kept where the project is (this Mac for a local project, the other machine
+//! for a remote one): the file list, built once in the background and kept up to date by the file watcher
+//! (core/fswatch.rs), and the symbols, built in the background when first asked for (never holding the file results
+//! back). Both are freed when the project closes, or when no one searched it for a while. Ranking (nucleo, the matcher
+//! Helix uses) runs here too: a device asks with the query and gets only the top rows.
+// (the window's side, rank_any / start_any…, is used by the window only: Tern Server answers the device's calls)
+#![cfg_attr(not(feature = "ui"), allow(dead_code))]
+use nucleo_matcher::pattern::{Atom, AtomKind, CaseMatching, Normalization, Pattern};
+use nucleo_matcher::{Config, Matcher, Utf32Str};
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::*};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
+
+/// Folders never listed (as before: build output, dependencies, git's own).
+pub const NEVER: [&str; 8] = [".git", "node_modules", "target", "dist", "build", ".next", ".idea", ".DS_Store"];
+/// The most files and symbols kept per project (memory stays bounded; the window says when a limit was reached).
+pub const MAX_FILES: usize = 1_000_000;
+pub const MAX_SYMS: usize = 4_000_000;
+/// Files larger than this are not read for symbols (generated code, bundles).
+const SYM_FILE_MAX: u64 = 512 * 1024;
+/// A project no one searched for this long is forgotten (its lists rebuilt when searched again).
+const IDLE: Duration = Duration::from_secs(15 * 60);
+/// A batch of more changed paths than this is read as a new list (a checkout, an install).
+const BATCH_MAX: usize = 1500;
+
+/// A file's symbols, compact: their names in one text, each symbol 12 bytes (a few million stay small).
+struct FileSyms { names: Box<str>, list: Box<[Sym]> }
+#[derive(Clone, Copy)]
+struct Sym { off: u32, len: u16, kind: u8, line: u32 }
+impl FileSyms {
+    fn name(&self, s: &Sym) -> &str { &self.names[s.off as usize..s.off as usize + s.len as usize] }
+    fn len(&self) -> usize { self.list.len() }
+    fn of(found: impl IntoIterator<Item = (String, u8, u32)>) -> Option<FileSyms> {
+        let mut names = String::new(); let mut list = vec![];
+        for (n, kind, line) in found { if n.len() > u16::MAX as usize || names.len() > u32::MAX as usize / 2 { continue } list.push(Sym { off: names.len() as u32, len: n.len() as u16, kind, line }); names.push_str(&n); }
+        (!list.is_empty()).then(|| FileSyms { names: names.into_boxed_str(), list: list.into_boxed_slice() })
+    }
+}
+#[derive(Default)]
+struct Syms { by_file: BTreeMap<Box<str>, FileSyms>, count: usize, capped: bool }
+
+pub struct Index {
+    root: String,
+    include: bool,
+    /// relative paths, sorted (a folder's files are one range)
+    files: RwLock<BTreeSet<Box<str>>>,
+    files_ready: AtomicBool,
+    files_capped: AtomicBool,
+    error: Mutex<Option<String>>,
+    building: AtomicBool,
+    /// when the list was last read, and under which watcher (a watcher started since: changes may have been missed)
+    built: Mutex<(Instant, Option<u64>)>,
+    syms: RwLock<Syms>,
+    /// 0 never asked for, 1 being read, 2 ready
+    sym_state: AtomicU8,
+    /// files changed while the symbols were being read (read again after)
+    sym_dirty: Mutex<Vec<Box<str>>>,
+    pending: Mutex<Vec<String>>,
+    rescan: AtomicBool,
+    updating: AtomicBool,
+    used: Mutex<Instant>,
+    /// a list that came from an older Tern (whole lists sent over): never read here
+    foreign: bool,
+    generation: AtomicU64,
+}
+
+type Key = (String, bool);
+static INDEXES: Mutex<Option<HashMap<Key, Arc<Index>>>> = Mutex::new(None);
+
+fn walker(dir: &std::path::Path, include: bool, keep: impl Fn(&ignore::DirEntry) -> bool + Send + Sync + 'static) -> ignore::WalkBuilder {
+    let mut b = ignore::WalkBuilder::new(dir);
+    b.hidden(false);
+    if include { b.standard_filters(false); }
+    b.filter_entry(move |e| !NEVER.iter().any(|n| e.file_name() == *n) && keep(e));
+    b
+}
+fn from(s: &str) -> (std::ops::Bound<&str>, std::ops::Bound<&str>) { (std::ops::Bound::Included(s), std::ops::Bound::Unbounded) }
+fn rel_of<'a>(root: &str, p: &'a str) -> Option<&'a str> { p.strip_prefix(root).map(|r| r.trim_start_matches('/')) }
+
+impl Index {
+    fn new(root: &str, include: bool, foreign: bool) -> Arc<Index> {
+        Arc::new(Index { root: root.to_string(), include, files: Default::default(), files_ready: AtomicBool::new(false), files_capped: AtomicBool::new(false), error: Mutex::new(None), building: AtomicBool::new(false),
+            built: Mutex::new((Instant::now(), None)), syms: Default::default(), sym_state: AtomicU8::new(0), sym_dirty: Mutex::new(vec![]), pending: Mutex::new(vec![]), rescan: AtomicBool::new(false),
+            updating: AtomicBool::new(false), used: Mutex::new(Instant::now()), foreign, generation: AtomicU64::new(0) })
+    }
+    pub fn ready(&self) -> bool { self.files_ready.load(Acquire) }
+    pub fn file_count(&self) -> usize { self.files.read().unwrap().len() }
+
+    /// Read the file list (again) in the background; the old list answers meanwhile.
+    fn build(self: &Arc<Self>) {
+        if self.foreign || self.building.swap(true, AcqRel) { return }
+        let ix = self.clone();
+        std::thread::Builder::new().name("tern-findex".into()).spawn(move || {
+            let generation = ix.generation.fetch_add(1, AcqRel) + 1;
+            let wid = super::fswatch::watch_id(&ix.root);
+            let t0 = Instant::now();
+            let root = ix.root.clone();
+            if !std::path::Path::new(&root).is_dir() {
+                *ix.error.lock().unwrap() = Some(format!("{root} is not a folder here")); ix.files_ready.store(true, Release); ix.building.store(false, Release); return
+            }
+            let out: Arc<Mutex<Vec<Box<str>>>> = Arc::new(Mutex::new(Vec::new()));
+            let capped = Arc::new(AtomicBool::new(false));
+            let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(8);
+            walker(std::path::Path::new(&root), ix.include, |_| true).threads(threads).build_parallel().run(|| {
+                let (out, capped, root, ix2) = (out.clone(), capped.clone(), root.clone(), ix.clone());
+                // each walker thread's batch; what is left goes in when the thread is done (Drop)
+                let mut mine = Flush { mine: Vec::with_capacity(1024), out: out.clone() };
+                Box::new(move |e| {
+                    use ignore::WalkState;
+                    if ix2.generation.load(Acquire) != generation { return WalkState::Quit }
+                    let Ok(e) = e else { return WalkState::Continue };
+                    if e.file_type().is_some_and(|t| t.is_file()) {
+                        if let Some(r) = e.path().to_str().and_then(|p| rel_of(&root, p)) { mine.mine.push(r.into()); }
+                        if mine.mine.len() >= 1024 {
+                            let mut o = out.lock().unwrap();
+                            if o.len() >= MAX_FILES { capped.store(true, Release); return WalkState::Quit }
+                            o.append(&mut mine.mine);
+                        }
+                    }
+                    WalkState::Continue
+                })
+            });
+            let list = std::mem::take(&mut *out.lock().unwrap());
+            if ix.generation.load(Acquire) != generation { ix.building.store(false, Release); return }
+            let set: BTreeSet<Box<str>> = list.into_iter().collect();
+            let n = set.len();
+            *ix.files.write().unwrap() = set;
+            ix.files_capped.store(capped.load(Acquire) || n >= MAX_FILES, Release);
+            *ix.error.lock().unwrap() = None;
+            *ix.built.lock().unwrap() = (Instant::now(), wid);
+            ix.files_ready.store(true, Release);
+            ix.building.store(false, Release);
+            log_time("files", &root, n, t0);
+            // the symbols follow the new list (when they were asked for before)
+            if ix.sym_state.load(Acquire) == 2 { ix.sym_state.store(1, Release); ix.build_syms_now(); }
+            if !ix.pending.lock().unwrap().is_empty() || ix.rescan.load(Acquire) { ix.update_soon(); }
+        }).ok();
+    }
+
+    /// The symbols, read in the background the first time they are asked for.
+    fn want_syms(self: &Arc<Self>) {
+        if self.foreign { return }
+        if self.sym_state.compare_exchange(0, 1, AcqRel, Acquire).is_ok() {
+            let ix = self.clone();
+            std::thread::Builder::new().name("tern-symbols".into()).spawn(move || {
+                // the file list first (the files' results never wait for the symbols)
+                while !ix.ready() { std::thread::sleep(Duration::from_millis(20)); }
+                ix.build_syms_now();
+            }).ok();
+        }
+    }
+    fn build_syms_now(self: &Arc<Self>) {
+        let t0 = Instant::now();
+        let generation = self.generation.load(Acquire);
+        let mut list: Vec<Box<str>> = self.files.read().unwrap().iter().filter(|p| super::symscan::has_patterns(p)).cloned().collect();
+        // the project's own files first, vendored ones after (when the limit is reached, it is reached in those)
+        list.sort_by_key(|p| is_vendored(p));
+        let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(1, 6);
+        let total = AtomicU64::new(0);
+        let root = self.root.clone();
+        let parts: Vec<BTreeMap<Box<str>, FileSyms>> = std::thread::scope(|s| {
+            // each thread takes every n-th file, so all of them go through the list in its order
+            let hs: Vec<_> = (0..threads).map(|k| { let (root, total, list) = (&root, &total, &list); s.spawn(move || {
+                let mut m = BTreeMap::new();
+                for rel in list.iter().skip(k).step_by(threads) {
+                    if total.load(Relaxed) as usize >= MAX_SYMS { break }
+                    if let Some(v) = read_syms(root, rel) { total.fetch_add(v.len() as u64, Relaxed); m.insert(rel.clone(), v); }
+                }
+                m
+            }) }).collect();
+            hs.into_iter().filter_map(|h| h.join().ok()).collect()
+        });
+        let mut t = Syms::default();
+        for p in parts { for (k, v) in p { t.count += v.len(); t.by_file.insert(k, v); } }
+        t.capped = t.count >= MAX_SYMS;
+        let n = t.count;
+        if self.generation.load(Acquire) == generation || self.sym_state.load(Acquire) != 2 { *self.syms.write().unwrap() = t; }
+        self.sym_state.store(2, Release);
+        log_time("symbols", &self.root, n, t0);
+        // files changed while reading: read again
+        let dirty = std::mem::take(&mut *self.sym_dirty.lock().unwrap());
+        if !dirty.is_empty() { self.resym(&dirty); }
+    }
+    fn resym(&self, rels: &[Box<str>]) {
+        let files = self.files.read().unwrap();
+        let mut s = self.syms.write().unwrap();
+        for rel in rels {
+            if let Some(old) = s.by_file.remove(rel) { s.count -= old.len(); }
+            if !files.contains(rel) { continue }
+            if s.count >= MAX_SYMS { s.capped = true; continue }
+            if let Some(v) = read_syms(&self.root, rel) { s.count += v.len(); s.by_file.insert(rel.clone(), v); }
+        }
+    }
+
+    /// Changed paths (absolute): applied a moment later, in one batch.
+    fn note(self: &Arc<Self>, paths: &[String], rescan: bool) {
+        if rescan { self.rescan.store(true, Release); }
+        { let mut p = self.pending.lock().unwrap(); p.extend(paths.iter().cloned()); if p.len() > BATCH_MAX * 2 { p.clear(); self.rescan.store(true, Release); } }
+        self.update_soon();
+    }
+    fn update_soon(self: &Arc<Self>) {
+        if self.updating.swap(true, AcqRel) { return }
+        let ix = self.clone();
+        std::thread::Builder::new().name("tern-findex-up".into()).spawn(move || loop {
+            std::thread::sleep(Duration::from_millis(120));
+            // a list being read takes the changes when it is done
+            if ix.building.load(Acquire) { ix.updating.store(false, Release); return }
+            let paths = std::mem::take(&mut *ix.pending.lock().unwrap());
+            let rescan = ix.rescan.swap(false, AcqRel);
+            if rescan || paths.len() > BATCH_MAX { ix.build(); } else if !paths.is_empty() { ix.apply(&paths); }
+            ix.updating.store(false, Release);
+            if ix.pending.lock().unwrap().is_empty() && !ix.rescan.load(Acquire) { return }
+            if ix.updating.swap(true, AcqRel) { return }
+        }).ok();
+    }
+    /// Each changed path is looked at again: what is there now (a file, a folder with its files, nothing), walked from
+    /// its nearest listed folder so that .gitignore and the folders never listed still count.
+    fn apply(&self, paths: &[String]) {
+        let mut rels: Vec<String> = vec![];
+        for p in paths {
+            let Some(rel) = rel_of(&self.root, p) else { continue };
+            if rel.is_empty() || !p[self.root.len()..].starts_with('/') { continue }
+            if rel.split('/').any(|seg| NEVER.contains(&seg)) { continue }
+            let name = rel.rsplit('/').next().unwrap_or(rel);
+            // the rules of what is listed changed: read everything again
+            if name == ".gitignore" || name == ".ignore" { self.rescan.store(true, Release); return }
+            if !rels.iter().any(|r| r == rel) { rels.push(rel.to_string()); }
+        }
+        // a path inside another changed folder is covered by that folder's walk
+        let mut sorted = rels.clone(); sorted.sort();
+        let mut tops: Vec<String> = vec![];
+        for r in sorted { if !tops.iter().any(|t| r.starts_with(&format!("{t}/"))) { tops.push(r); } }
+        let mut sym_changed: Vec<Box<str>> = vec![];
+        for rel in tops {
+            let start = self.listed_ancestor(&rel);
+            let (r1, root2) = (rel.clone(), self.root.clone());
+            let base = if start.is_empty() { self.root.clone() } else { format!("{}/{start}", self.root) };
+            let found: Vec<Box<str>> = walker(std::path::Path::new(&base), self.include, move |e| {
+                let Some(q) = e.path().to_str().and_then(|p| rel_of(&root2, p)) else { return false };
+                q == r1 || r1.starts_with(&format!("{q}/")) || q.starts_with(&format!("{r1}/"))
+            }).build().flatten().filter(|e| e.file_type().is_some_and(|t| t.is_file())).filter_map(|e| e.path().to_str().and_then(|p| rel_of(&self.root, p)).map(Box::from)).filter(|q: &Box<str>| **q == *rel || q.starts_with(&format!("{rel}/"))).collect();
+            let mut f = self.files.write().unwrap();
+            let under = format!("{rel}/");
+            // (sorted: everything that starts with `rel` is one run; "a.py" and "a-b" sit among "a" and "a/…")
+            let gone: Vec<Box<str>> = f.range::<str, _>(from(&rel)).take_while(|q| q.starts_with(rel.as_str())).filter(|q| &***q == rel.as_str() || q.starts_with(&under)).cloned().collect();
+            for g in &gone { f.remove(g); sym_changed.push(g.clone()); }
+            for n in found { if f.len() >= MAX_FILES { self.files_capped.store(true, Release); break } sym_changed.push(n.clone()); f.insert(n); }
+        }
+        if sym_changed.is_empty() { return }
+        match self.sym_state.load(Acquire) {
+            2 => self.resym(&sym_changed),
+            1 => self.sym_dirty.lock().unwrap().extend(sym_changed),
+            _ => {}
+        }
+    }
+    /// The nearest folder above `rel` that the list has files in ("" = the project): the walk was allowed into it.
+    fn listed_ancestor(&self, rel: &str) -> String {
+        let f = self.files.read().unwrap();
+        let mut cur = rel;
+        while let Some((parent, _)) = cur.rsplit_once('/') {
+            let pre = format!("{parent}/");
+            if f.range::<str, _>(from(&pre)).next().is_some_and(|q| q.starts_with(&pre)) { return parent.to_string() }
+            cur = parent;
+        }
+        String::new()
+    }
+}
+
+struct Flush { mine: Vec<Box<str>>, out: Arc<Mutex<Vec<Box<str>>>> }
+impl Drop for Flush { fn drop(&mut self) { if let Ok(mut o) = self.out.lock() { o.append(&mut self.mine); } } }
+
+fn read_syms(root: &str, rel: &str) -> Option<FileSyms> {
+    let p = format!("{root}/{rel}");
+    let md = std::fs::metadata(&p).ok()?;
+    if !md.is_file() || md.len() > SYM_FILE_MAX { return None }
+    let text = std::fs::read_to_string(&p).ok()?;
+    FileSyms::of(super::symscan::scan(rel, &text).into_iter().map(|f| (f.name, f.kind, f.line)))
+}
+
+fn log_time(what: &str, root: &str, n: usize, t0: Instant) {
+    if std::env::var("TERN_FINDEX_LOG").is_ok() { eprintln!("findex: {what} of {root}: {n} in {:?}", t0.elapsed()); }
+}
+
+/// The lists of a project (made and read in the background the first time). `include`: with ignored files (vendor).
+pub fn get(root: &str, include: bool) -> Arc<Index> {
+    let root = root.trim_end_matches('/').to_string();
+    let ix = {
+        let mut g = INDEXES.lock().unwrap();
+        let m = g.get_or_insert_with(HashMap::new);
+        // projects no one searched for a while are forgotten
+        m.retain(|_, ix| ix.used.lock().unwrap().elapsed() < IDLE);
+        m.entry((root.clone(), include)).or_insert_with(|| Index::new(&root, include, false)).clone()
+    };
+    *ix.used.lock().unwrap() = Instant::now();
+    if ix.foreign { return ix }
+    if !ix.ready() { ix.build(); return ix }
+    // changes may have been missed: no watcher (rebuilt now and then), or a new one since the list was read
+    let (at, wid) = *ix.built.lock().unwrap();
+    let now = super::fswatch::watch_id(&ix.root);
+    if (now.is_none() && at.elapsed() > Duration::from_secs(20)) || (now.is_some() && now != wid) { ix.build(); }
+    ix
+}
+/// The project closed: its lists are freed.
+pub fn forget(root: &str) {
+    let root = root.trim_end_matches('/');
+    let gone: Vec<Arc<Index>> = { let mut g = INDEXES.lock().unwrap(); match g.as_mut() { Some(m) => { let k: Vec<Key> = m.keys().filter(|k| k.0 == root).cloned().collect(); k.into_iter().filter_map(|k| m.remove(&k)).collect() } None => vec![] } };
+    for ix in gone { ix.generation.fetch_add(1, AcqRel); }
+}
+/// The watcher saw these paths change (called by core/fswatch.rs, with no lock of its own held).
+pub fn changed(root: &str, paths: &[String], rescan: bool) {
+    let list: Vec<Arc<Index>> = { let g = INDEXES.lock().unwrap(); match g.as_ref() { Some(m) => m.iter().filter(|(k, _)| k.0 == root).map(|(_, v)| v.clone()).collect(), None => vec![] } };
+    for ix in list { if ix.ready() || ix.building.load(Acquire) { ix.note(paths, rescan); } }
+}
+
+/// What the window asks: the query, which tab, how many rows, and what to boost (paths relative to the project).
+#[derive(serde::Deserialize, serde::Serialize, Default, Clone, Debug)]
+pub struct Ask {
+    #[serde(default)] pub q: String,
+    #[serde(default)] pub tab: String,
+    #[serde(default)] pub n: usize,
+    #[serde(default)] pub open: Vec<String>,
+    #[serde(default)] pub recent: Vec<String>,
+    #[serde(default)] pub current: Option<String>,
+}
+
+/// `file:line` and `file:line:col` (as in PhpStorm and VS Code): the file part, and where to go.
+pub fn split_line(q: &str) -> (&str, Option<u32>, Option<u32>) {
+    let t = q.trim();
+    let mut parts = t.rsplitn(3, ':');
+    let a = parts.next().unwrap_or(""); let b = parts.next(); let c = parts.next();
+    let num = |s: &str| (!s.is_empty() && s.len() < 9 && s.bytes().all(|x| x.is_ascii_digit())).then(|| s.parse::<u32>().ok()).flatten();
+    match (num(a), b, c) {
+        (Some(col), Some(b), Some(c)) if num(b).is_some() && !c.is_empty() => (c, num(b), Some(col)),
+        (Some(line), Some(_), _) => { let file = &t[..t.len() - a.len() - 1]; if file.is_empty() { (t, None, None) } else { (file, Some(line), None) } }
+        _ => (t, None, None),
+    }
+}
+
+fn eq_ci(a: &str, b: &str) -> bool { a.len() == b.len() && a.bytes().zip(b.bytes()).all(|(x, y)| x.to_ascii_lowercase() == y) }
+fn starts_ci(a: &str, b: &str) -> bool { a.len() >= b.len() && eq_ci(&a[..b.len()], b) }
+fn ends_ci(a: &str, b: &str) -> bool { a.len() >= b.len() && a.is_char_boundary(a.len() - b.len()) && eq_ci(&a[a.len() - b.len()..], b) }
+const VENDORED: [&str; 5] = ["vendor/", "node_modules/", "third_party/", "Pods/", ".venv/"];
+const VENDORED_IN: [&str; 5] = ["/vendor/", "/node_modules/", "/third_party/", "/Pods/", "/.venv/"];
+fn is_vendored(path: &str) -> bool { VENDORED.iter().any(|v| path.starts_with(v)) || VENDORED_IN.iter().any(|v| path.contains(v)) }
+
+struct Boost<'a> { open: Vec<&'a str>, recent: Vec<&'a str>, dir: Option<&'a str> }
+
+/// The rank of a file for a query (None: no match). Higher is better.
+fn file_score(m: &mut Matcher, pat: &Pattern, last: Option<&Atom>, qn: &str, path: &str, b: &Boost, buf: &mut Vec<char>) -> Option<i64> {
+    let mut s = if pat.atoms.is_empty() { 0 } else { pat.score(Utf32Str::new(path, buf), m)? as i64 };
+    let name = path.rsplit('/').next().unwrap_or(path);
+    if let Some(a) = last { if let Some(ns) = a.score(Utf32Str::new(name, buf), m) { s += ns as i64; } }
+    if !qn.is_empty() {
+        if eq_ci(path, qn) { s += 3000 } else if qn.contains('/') && ends_ci(path, qn) && path.as_bytes().get(path.len() - qn.len() - 1) == Some(&b'/') { s += 2500 }
+        if eq_ci(name, qn) { s += 2000 } else if starts_ci(name, qn) { s += 600 }
+        else if let Some((stem, _)) = name.rsplit_once('.') { if eq_ci(stem, qn) { s += 1500 } }
+        if is_vendored(path) && !VENDORED.iter().any(|v| qn.contains(v.trim_end_matches('/'))) { s -= 150 }
+    }
+    if b.open.contains(&path) { s += 400 }
+    if let Some(i) = b.recent.iter().position(|r| *r == path) { s += 300 - (i.min(30) as i64) * 5 }
+    if let Some(d) = b.dir { if path.rsplit_once('/').map(|x| x.0).unwrap_or("") == d { s += 150 } else if let Some(top) = d.split('/').next() { if !top.is_empty() && path.starts_with(&format!("{top}/")) { s += 40 } } }
+    Some(s)
+}
+fn sym_score(m: &mut Matcher, pat: &Pattern, q: &str, name: &str, buf: &mut Vec<char>) -> Option<i64> {
+    let mut s = pat.score(Utf32Str::new(name, buf), m)? as i64;
+    if !q.is_empty() { if name == q { s += 2200 } else if eq_ci(name, &q.to_ascii_lowercase()) { s += 2000 } else if starts_ci(name, &q.to_ascii_lowercase()) { s += 500 } }
+    Some(s - (name.len() as i64).min(60) / 4)
+}
+
+/// The best `n` of a list: (score, a shorter key first on equal scores).
+struct Top<T> { n: usize, heap: BinaryHeap<std::cmp::Reverse<(i64, std::cmp::Reverse<usize>, u64, T)>>, seq: u64 }
+impl<T: Ord> Top<T> {
+    fn new(n: usize) -> Self { Top { n, heap: BinaryHeap::new(), seq: 0 } }
+    fn push(&mut self, score: i64, len: usize, t: T) {
+        if self.n == 0 { return }
+        self.seq += 1;
+        let item = std::cmp::Reverse((score, std::cmp::Reverse(len), u64::MAX - self.seq, t));
+        if self.heap.len() < self.n { self.heap.push(item); } else if self.heap.peek().is_some_and(|w| item < *w) { self.heap.pop(); self.heap.push(item); }
+    }
+    fn into_scored(self) -> Vec<(i64, usize, T)> { self.heap.into_iter().map(|r| { let (s, l, _, t) = r.0; (s, l.0, t) }).collect() }
+    fn into_sorted(self) -> Vec<T> { let mut v: Vec<_> = self.heap.into_iter().map(|r| r.0).collect(); v.sort_by(|a, b| b.cmp(a)); v.into_iter().map(|x| x.3).collect() }
+}
+
+thread_local! {
+    static PATHS: std::cell::RefCell<Matcher> = std::cell::RefCell::new(Matcher::new(Config::DEFAULT.match_paths()));
+    static NAMES: std::cell::RefCell<Matcher> = std::cell::RefCell::new(Matcher::new(Config::DEFAULT));
+}
+
+/// Search Everywhere's answer for one query: the rows of the asked tab (paths relative to the project), and whether
+/// the lists are still being read.
+pub fn rank(root: &str, include: bool, ask: &Ask) -> Value {
+    let ix = get(root, include);
+    rank_in(&ix, ask)
+}
+pub fn rank_in(ix: &Arc<Index>, ask: &Ask) -> Value {
+    let (fq, line, col) = split_line(&ask.q);
+    let tab = if ask.tab.is_empty() { "all" } else { ask.tab.as_str() };
+    let want_syms = (tab == "all" && !fq.is_empty()) || tab == "classes" || tab == "symbols";
+    if want_syms { ix.want_syms(); }
+    let pat = Pattern::new(fq, CaseMatching::Smart, Normalization::Smart, AtomKind::Fuzzy);
+    let last = pat.atoms.last();
+    let qn: String = fq.split_whitespace().last().unwrap_or("").to_ascii_lowercase();
+    let qn = if fq.split_whitespace().count() > 1 { String::new() } else { qn };
+    let dir = ask.current.as_deref().map(|c| c.rsplit_once('/').map(|x| x.0).unwrap_or(""));
+    let b = Boost { open: ask.open.iter().map(|s| s.as_str()).collect(), recent: ask.recent.iter().map(|s| s.as_str()).collect(), dir };
+    let n = if ask.n == 0 { 50 } else { ask.n.min(500) };
+    let (nf, nc, ns, nr) = match tab { "files" => (n, 0, 0, 0), "classes" => (0, n, 0, 0), "symbols" => (0, 0, n, 0), "recent" => (0, 0, 0, n), _ if fq.is_empty() => (0, 0, 0, 8), _ => (15, 8, 6, 0) };
+    let mut buf = Vec::new();
+    // recently opened files (the window's list): no index needed
+    let recent: Vec<Value> = if nr > 0 { PATHS.with(|m| { let m = &mut *m.borrow_mut(); let mut top = Top::new(nr);
+        for (i, r) in ask.recent.iter().enumerate() { if let Some(s) = file_score(m, &pat, last, &qn, r, &Boost { open: vec![], recent: vec![], dir: None }, &mut buf) { top.push(s * 4 - i as i64, 0, r.clone()); } }
+        top.into_sorted().into_iter().map(|p| json!({"path": p})).collect() }) } else { vec![] };
+    let files: Vec<Value> = if nf > 0 && ix.ready() { PATHS.with(|m| {
+        let m = &mut *m.borrow_mut(); let mut top: Top<Box<str>> = Top::new(nf);
+        let f = ix.files.read().unwrap();
+        if fq.is_empty() {
+            // nothing typed: open and recent files first, then the list in order
+            for r in ask.recent.iter().chain(ask.open.iter()) { if f.contains(r.as_str()) { if let Some(s) = file_score(m, &pat, None, "", r, &b, &mut buf) { top.push(s + 100_000, r.len(), r.as_str().into()); } } }
+            for p in f.iter().take(nf * 2) { top.push(0, p.len(), p.clone()); }
+        } else { for p in f.iter() { if let Some(s) = file_score(m, &pat, last, &qn, p, &b, &mut buf) { top.push(s, p.len(), p.clone()); } } }
+        let mut seen = std::collections::HashSet::new();
+        top.into_sorted().into_iter().filter(|p| seen.insert(p.clone())).map(|p| json!({"path": &*p})).collect() }) } else { vec![] };
+    let st = ix.sym_state.load(Acquire);
+    let (classes, syms): (Vec<Value>, Vec<Value>) = if (nc > 0 || ns > 0) && st == 2 && !pat.atoms.is_empty() {
+        let s = ix.syms.read().unwrap();
+        let all: Vec<(&Box<str>, &FileSyms)> = s.by_file.iter().collect();
+        type Item<'a> = (&'a str, u32, u8, &'a str);
+        type Scored<'a> = Vec<(i64, usize, Item<'a>)>;
+        // one part per core for a big list (a few million symbols): each with its own matcher
+        fn rank_part<'a>(part: &[(&'a Box<str>, &'a FileSyms)], m: &mut Matcher, pat: &Pattern, fq: &str, open: &[&str], nc: usize, ns: usize) -> (Scored<'a>, Scored<'a>) {
+            let mut buf = Vec::new(); let mut tc: Top<Item<'a>> = Top::new(nc); let mut ts: Top<Item<'a>> = Top::new(ns);
+            for (path, fs) in part { for sy in fs.list.iter() {
+                let class = super::symscan::is_class(sy.kind);
+                if (class && nc == 0) || (!class && ns == 0) { continue }
+                let name = fs.name(sy);
+                if let Some(sc) = sym_score(m, pat, fq, name, &mut buf) {
+                    let p: &'a str = path;
+                    let sc = sc + if open.contains(&p) { 100 } else { 0 };
+                    let item = (name, sy.line, sy.kind, p);
+                    if class { tc.push(sc, name.len(), item); } else { ts.push(sc, name.len(), item); }
+                }
+            } }
+            (tc.into_scored(), ts.into_scored())
+        }
+        let threads = if s.count > 150_000 { std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(1, 8) } else { 1 };
+        let parts: Vec<(Vec<(i64, usize, Item)>, Vec<(i64, usize, Item)>)> = if threads == 1 { NAMES.with(|m| vec![rank_part(&all, &mut m.borrow_mut(), &pat, fq, &b.open, nc, ns)]) } else {
+            let chunk = all.len().div_ceil(threads).max(1);
+            std::thread::scope(|sc| { let hs: Vec<_> = all.chunks(chunk).map(|part| { let (pat, open) = (&pat, &b.open); sc.spawn(move || rank_part(part, &mut Matcher::new(Config::DEFAULT), pat, fq, open, nc, ns)) }).collect(); hs.into_iter().filter_map(|h| h.join().ok()).collect() })
+        };
+        let mut tc: Top<Item> = Top::new(nc); let mut ts: Top<Item> = Top::new(ns);
+        for (c, o) in parts { for (sc, l, it) in c { tc.push(sc, l, it); } for (sc, l, it) in o { ts.push(sc, l, it); } }
+        let row = |(name, line, kind, path): Item| json!({"name": name, "kind": super::symscan::kind_name(kind), "path": path, "line": line});
+        (tc.into_sorted().into_iter().map(row).collect(), ts.into_sorted().into_iter().map(row).collect())
+    } else { (vec![], vec![]) };
+    let err = ix.error.lock().unwrap().clone();
+    let state = if err.is_some() { "error" } else if ix.ready() { "ready" } else { "indexing" };
+    let syms_state = match st { 2 => "ready", 1 => "indexing", _ => "none" };
+    let sc = ix.syms.read().map(|s| (s.count, s.capped)).unwrap_or_default();
+    json!({"state": state, "error": err, "syms_state": syms_state, "files": files, "classes": classes, "syms": syms, "recent": recent,
+        "count": ix.file_count(), "capped": ix.files_capped.load(Acquire), "syms_count": sc.0, "syms_capped": sc.1, "line": line, "col": col})
+}
+
+/// A short list (Find Action's actions) ranked the same way: the places of the best `n` (all, in order, for no query).
+pub fn rank_names(q: &str, names: &[&str], n: usize) -> Vec<usize> {
+    let q = q.trim();
+    if q.is_empty() { return (0..names.len().min(n)).collect() }
+    let pat = Pattern::new(q, CaseMatching::Smart, Normalization::Smart, AtomKind::Fuzzy);
+    NAMES.with(|m| { let m = &mut *m.borrow_mut(); let mut buf = Vec::new(); let mut top = Top::new(n);
+        for (i, name) in names.iter().enumerate() { if let Some(s) = sym_score(m, &pat, q, name, &mut buf) { top.push(s, name.len(), std::cmp::Reverse(i)); } }
+        top.into_sorted().into_iter().map(|r| r.0).collect() })
+}
+
+// ------------------------------------------------------------------ a project on another machine
+/// The lists of an older Tern on the other machine (it sends them whole; ranked here): (when read, the index).
+static FOREIGN: Mutex<Option<HashMap<Key, (Instant, Arc<Index>)>>> = Mutex::new(None);
+
+/// Search Everywhere's answer for a project here or on another machine (that machine ranks; an older Tern there
+/// sends its whole lists once, ranked here). Waits: not for the window's thread.
+pub fn rank_any(root: &str, include: bool, ask: &Ask) -> Result<Value, String> {
+    if !super::remote::is_remote(root) { return Ok(rank(root, include, ask)) }
+    match super::remote::call(root, "find_rank", json!({"root": root, "include": include, "ask": ask})) {
+        Ok(v) => Ok(v),
+        Err(e) if e.contains("does not know") => {
+            let key = (root.to_string(), include);
+            let have = FOREIGN.lock().unwrap().as_ref().and_then(|m| m.get(&key)).filter(|(t, _)| t.elapsed() < Duration::from_secs(120)).map(|x| x.1.clone());
+            let ix = match have { Some(ix) => ix, None => {
+                let v = super::remote::call(root, "index", json!({"root": root, "include": include}))?;
+                let host_root = super::remote::split(root).map(|x| x.1.to_string()).unwrap_or_default();
+                let ix = Index::new(&host_root, include, true);
+                { let mut f = ix.files.write().unwrap(); for p in v["files"].as_array().into_iter().flatten().filter_map(|x| x.as_str()) { if let Some(r) = rel_of(&host_root, p) { f.insert(r.into()); } } }
+                { let mut s = ix.syms.write().unwrap(); let mut by: BTreeMap<Box<str>, Vec<(String, u8, u32)>> = BTreeMap::new();
+                    for x in v["syms"].as_array().into_iter().flatten() { let (Some(p), Some(n)) = (x["path"].as_str(), x["name"].as_str()) else { continue }; let Some(r) = rel_of(&host_root, p) else { continue };
+                        by.entry(r.into()).or_default().push((n.to_string(), super::symscan::kind_of(x["kind"].as_str().unwrap_or("")), x["line"].as_u64().unwrap_or(1) as u32)); s.count += 1; }
+                    s.by_file = by.into_iter().filter_map(|(k, v)| Some((k, FileSyms::of(v)?))).collect(); }
+                ix.files_ready.store(true, Release); ix.sym_state.store(2, Release);
+                FOREIGN.lock().unwrap().get_or_insert_with(HashMap::new).insert(key, (Instant::now(), ix.clone()));
+                ix
+            } };
+            Ok(rank_in(&ix, ask))
+        }
+        Err(e) => Err(e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn tree(name: &str, files: &[(&str, &str)]) -> String {
+        let d = std::env::temp_dir().join(format!("tern-findex-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        for (p, t) in files { let f = d.join(p); std::fs::create_dir_all(f.parent().unwrap()).unwrap(); std::fs::write(f, t).unwrap(); }
+        std::fs::canonicalize(&d).unwrap().to_string_lossy().to_string()
+    }
+    fn wait_ready(root: &str, inc: bool) -> Arc<Index> { let ix = get(root, inc); for _ in 0..500 { if ix.ready() { break } std::thread::sleep(Duration::from_millis(10)); } ix }
+    fn paths(v: &Value, k: &str) -> Vec<String> { v[k].as_array().unwrap().iter().map(|x| x["path"].as_str().unwrap().to_string()).collect() }
+    fn ask(q: &str, tab: &str) -> Ask { Ask { q: q.into(), tab: tab.into(), n: 50, ..Default::default() } }
+
+    /// Audit 2026-12 bugs 5 and 6: the obvious file ranked under unrelated ones (`input/state.rs`), and a query with a
+    /// space or `:line` found nothing.
+    #[test]
+    fn the_obvious_file_comes_first_and_spaces_and_lines_work() {
+        let root = tree("rank", &[("netlink-packet-route/src/tc/attribute.rs", ""), ("gpui-component/src/input/state.rs", ""), ("gpui-component/src/input/mod.rs", ""), ("instate/put/s.rs", ""),
+            ("app/Http/Controllers/UserController.php", "<?php\nclass UserController {}\n"), ("app/Models/User.php", "<?php\nclass User {}\n"), ("tests/UserControllerTest.php", ""), ("vendor/x/User.php", "")]);
+        let ix = wait_ready(&root, false);
+        let v = rank_in(&ix, &ask("input/state.rs", "files"));
+        assert_eq!(paths(&v, "files").first().map(String::as_str), Some("gpui-component/src/input/state.rs"), "{v}");
+        let v = rank_in(&ix, &ask("user controller", "files"));
+        assert!(paths(&v, "files").first().is_some_and(|p| p == "app/Http/Controllers/UserController.php"), "{v}");
+        let v = rank_in(&ix, &ask("UserController.php:12", "files"));
+        assert_eq!(paths(&v, "files").first().map(String::as_str), Some("app/Http/Controllers/UserController.php"), "{v}");
+        assert_eq!((v["line"].as_u64(), v["col"].as_u64()), (Some(12), None));
+        let v = rank_in(&ix, &ask("UserController.php:12:5", "files"));
+        assert_eq!((v["line"].as_u64(), v["col"].as_u64()), (Some(12), Some(5)));
+        // an exact file name first; the vendored copy below the project's own
+        let v = rank_in(&ix, &ask("User.php", "files"));
+        assert_eq!(paths(&v, "files").first().map(String::as_str), Some("app/Models/User.php"), "{v}");
+        // the open tab and recent files are boosted
+        let mut a = ask("user", "files"); a.open = vec!["tests/UserControllerTest.php".into()];
+        assert_eq!(paths(&rank_in(&ix, &a), "files").first().map(String::as_str), Some("tests/UserControllerTest.php"));
+        let _ = std::fs::remove_dir_all(&root); forget(&root);
+    }
+
+    /// Audit 2026-12 bugs 2 and 4: every opening walked and read the whole project again, and symbols stopped at
+    /// 150,000. The list is kept (updated by the watcher) and the symbols come in the background.
+    #[test]
+    fn the_list_is_kept_and_follows_changes() {
+        let root = tree("keep", &[("src/a.py", "class Alpha:\n    pass\n"), ("logo.png", "x"), (".gitignore", "ignored/\n"), ("ignored/x.py", "class Hidden: pass\n")]);
+        let _ = std::process::Command::new("git").args(["init", "-q"]).current_dir(&root).status();
+        crate::core::fswatch::watch(&root).unwrap();
+        let ix = wait_ready(&root, false);
+        assert!(ix.files.read().unwrap().contains("src/a.py") && !ix.files.read().unwrap().contains("ignored/x.py"));
+        let again = get(&root, false);
+        assert!(Arc::ptr_eq(&ix, &again), "the same list answers the next time");
+        // symbols: asked for, read in the background (the file rows answer meanwhile)
+        let v = rank_in(&ix, &ask("Alpha", "classes"));
+        assert!(v["syms_state"] != "none");
+        let mut ok = false;
+        for _ in 0..300 { let v = rank_in(&ix, &ask("Alpha", "classes")); if v["classes"].as_array().is_some_and(|a| !a.is_empty()) { ok = true; break } std::thread::sleep(Duration::from_millis(10)); }
+        assert!(ok, "Alpha found");
+        // a file made outside Tern is listed (and its symbols read); a removed one goes; an ignored one stays out
+        std::thread::sleep(Duration::from_millis(300));
+        std::fs::create_dir_all(format!("{root}/src/deep/er")).unwrap();
+        std::fs::write(format!("{root}/src/deep/er/b.py"), "class Beta:\n    pass\n").unwrap();
+        std::fs::write(format!("{root}/ignored/y.py"), "x").unwrap();
+        std::fs::remove_file(format!("{root}/src/a.py")).unwrap();
+        let mut seen = false;
+        for _ in 0..300 { { let f = ix.files.read().unwrap(); if f.contains("src/deep/er/b.py") && !f.contains("src/a.py") { seen = true; break } } std::thread::sleep(Duration::from_millis(20)); }
+        assert!(seen, "{:?}", ix.files.read().unwrap());
+        assert!(!ix.files.read().unwrap().contains("ignored/y.py"), "an ignored file stays out");
+        let mut beta = false;
+        for _ in 0..100 { if rank_in(&ix, &ask("Beta", "classes"))["classes"].as_array().is_some_and(|a| !a.is_empty()) { beta = true; break } std::thread::sleep(Duration::from_millis(20)); }
+        assert!(beta && rank_in(&ix, &ask("Alpha", "classes"))["classes"].as_array().unwrap().is_empty(), "symbols follow");
+        // a folder removed: its files go
+        std::fs::remove_dir_all(format!("{root}/src/deep")).unwrap();
+        let mut gone = false;
+        for _ in 0..300 { if !ix.files.read().unwrap().iter().any(|f| f.starts_with("src/deep")) { gone = true; break } std::thread::sleep(Duration::from_millis(20)); }
+        assert!(gone);
+        crate::core::fswatch::unwatch(&root);
+        forget(&root);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_line_part_of_a_query() {
+        assert_eq!(split_line("a.rs:12"), ("a.rs", Some(12), None));
+        assert_eq!(split_line("src/a.rs:12:7"), ("src/a.rs", Some(12), Some(7)));
+        assert_eq!(split_line("a.rs"), ("a.rs", None, None));
+        assert_eq!(split_line(":12"), (":12", None, None));
+        assert_eq!(split_line("std::fmt"), ("std::fmt", None, None));
+    }
+}
+

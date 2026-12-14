@@ -7394,3 +7394,367 @@ fn a_form_for_a_variable_sends_its_value_to_the_machine_only(cx: &mut TestAppCon
     assert!(cx.read(|cx| ws.read(cx).vars.inputs.get(&format!("{id}:JIRA_TOKEN")).map(|i| i.read(cx).value().to_string())).unwrap_or_default().is_empty(), "the field is emptied");
     crate::core::remote::drop_link(&home.id); let _ = crate::core::remote::take_ui();
 }
+
+// ---------------------------------------------------------------------- 0.8.2: language features (plans/ide-audit.md §3)
+
+fn lsp_proj(name: &str, files: &[(&str, &str)]) -> (serde_json::Value, String) {
+    let dir = std::env::temp_dir().join(format!("tern-ui-lsp-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir); std::fs::create_dir_all(&dir).unwrap();
+    let root = std::fs::canonicalize(&dir).unwrap().to_string_lossy().to_string();
+    for (f, t) in files { let p = format!("{root}/{f}"); std::fs::create_dir_all(std::path::Path::new(&p).parent().unwrap()).unwrap(); std::fs::write(&p, t).unwrap(); }
+    let mut st = state(json!([]), json!({})); st["projects"][0]["root"] = json!(root);
+    (st, root)
+}
+/// The stand-in language server for every language of this window (UI tests start no real one).
+fn with_fake_lsp(cx: &mut TestAppContext, ws: &Entity<Workspace>, name: &str) -> std::path::PathBuf {
+    let bin = crate::core::lsp::fake::server(name);
+    // its answers come from the reader threads of a real process
+    cx.executor().allow_parking();
+    cx.update(|cx| ws.update(cx, |w, _| *w.lsp.test_bin.lock().unwrap() = Some(bin.clone())));
+    bin
+}
+fn caret_to(cx: &mut TestAppContext, h: AnyWindowHandle, ws: &Entity<Workspace>, path: &str, o: usize) {
+    let path = path.to_string();
+    cx.update_window(h, |_, window, cx| { let s = ws.read(cx).editors.docs[&path].state.clone(); s.update(cx, |x, cx| { x.focus(window, cx); x.set_selected_range(o..o, cx); }); }).unwrap();
+    frame(cx, h);
+}
+fn caret_line(cx: &mut TestAppContext, ws: &Entity<Workspace>, path: &str) -> u32 { cx.read(|cx| ws.read(cx).editors.docs[path].state.read(cx).cursor_position().line) }
+
+/// Audit 3.F: Rename (⇧F6) sent the editor's text to the language server, then applied the offsets it answered to
+/// the text on DISK and wrote it: with unsaved edits above, the wrong characters were replaced (and the edits lost).
+/// Its box was filled from the disk too, slicing the line at the server's character count as a byte index: a line
+/// with several non-ASCII characters before the name made Tern crash on ⇧F6. Now: the name comes from the editor,
+/// open files are changed in their editor (unsaved edits kept, nothing written behind it), the others on disk.
+#[gpui_kit::test]
+fn rename_changes_the_editor_text_and_never_crashes_on_accents(cx: &mut TestAppContext) {
+    let a_text = "<?php\nfunction total() { return 1; }\n$msg = \"üüüüüüüü\"; total();\n";
+    let (mut st, root) = lsp_proj("rename", &[("a.php", a_text), ("lib/b.php", "<?php\necho total();\n")]);
+    let (a, b) = (format!("{root}/a.php"), format!("{root}/lib/b.php"));
+    st["settings"]["autoSave"] = json!(false);
+    let (h, ws) = open(cx, st);
+    let bin = with_fake_lsp(cx, &ws, "rename");
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.open_file(&a, window, cx))).unwrap();
+    frame(cx, h); frame(cx, h);
+    crate::core::lsp::fake::wait(&bin, "the open file", |l| l.iter().any(|m| m["m"] == "textDocument/didOpen"));
+    // unsaved edits above the name: every position on disk is off now
+    caret_to(cx, h, &ws, &a, 0); input(cx, h, "// a note\n");
+    let t = ed(cx, &ws, &a); assert!(t.starts_with("// a note\n<?php"), "{t:?}");
+    caret_to(cx, h, &ws, &a, t.rfind("total").unwrap() + 2);
+    press(cx, h, "shift-f6");
+    let name = cx.read(|cx| ws.read(cx).overlay.as_ref().filter(|o| o.kind == "rename").and_then(|o| o.input.as_ref()).map(|i| i.read(cx).value().to_string()));
+    assert_eq!(name.as_deref(), Some("total"), "the Rename box has the name under the cursor");
+    cx.update_window(h, |_, window, cx| { let i = ws.read(cx).overlay.as_ref().and_then(|o| o.input.clone()).unwrap(); i.update(cx, |s, cx| s.set_value("sum", window, cx)); }).unwrap();
+    click(cx, h, "ov-ok");
+    wait_for(cx, h, "the rename", |_| std::fs::read_to_string(&b).unwrap() == "<?php\necho sum();\n");
+    wait_for(cx, h, "the rename in the editor", |cx| ed(cx, &ws, &a).contains("function sum()"));
+    let (shown, disk, dirty) = (ed(cx, &ws, &a), std::fs::read_to_string(&a).unwrap(), cx.read(|cx| ws.read(cx).editors.is_dirty(&a, cx)));
+    let _ = std::fs::remove_dir_all(&root); let _ = std::fs::remove_dir_all(bin.parent().unwrap());
+    assert_eq!(shown, "// a note\n<?php\nfunction sum() { return 1; }\n$msg = \"üüüüüüüü\"; sum();\n", "renamed in the editor, the unsaved note kept");
+    assert_eq!(disk, a_text, "the open file is not written behind its editor");
+    assert!(dirty, "the editor's change is unsaved, like any edit");
+}
+
+/// Audit 3.A, 3.B, 3.C: diagnostics of a file in a `[id]` / accented folder show (the server's URI is decoded); a
+/// closed tab is closed in the server (didClose); after the idle stop (or a crash) the open tabs work again: the next
+/// go to definition starts the server again and every open tab is opened in it (they kept the dead one before).
+#[gpui_kit::test]
+fn open_tabs_work_again_after_the_server_stopped(cx: &mut TestAppContext) {
+    let at = "<?php\n\nfunction greet() {}\n\ngreet();\n";
+    let (mut st, root) = lsp_proj("stopped", &[("Dév [id]/a.php", at), ("Dév [id]/b.php", "<?php\necho 1;\n")]);
+    let (a, b) = (format!("{root}/Dév [id]/a.php"), format!("{root}/Dév [id]/b.php"));
+    st["projects"][0]["tabs"] = json!([{"path": b}, {"path": a}]); st["projects"][0]["active"] = json!(a);
+    let (h, ws) = open(cx, st);
+    let bin = with_fake_lsp(cx, &ws, "stopped");
+    frame(cx, h);
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { w.open_file(&b, window, cx); w.open_file(&a, window, cx); })).unwrap();
+    frame(cx, h);
+    wait_for(cx, h, "the server's errors under the file", |cx| cx.read(|cx| ws.read(cx).editors.docs[&a].state.read(cx).diagnostics().is_some_and(|d| !d.is_empty())));
+    // a tab closes: closed in the server
+    let uri_b = crate::core::lsp::uri_of(&b);
+    cx.update(|cx| ws.update(cx, |w, cx| w.close_tab(&b, cx)));
+    crate::core::lsp::fake::wait(&bin, "didClose", |l| l.iter().any(|m| m["m"] == "textDocument/didClose" && m["uri"] == uri_b.as_str()));
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { w.open_file(&b, window, cx); w.open_file(&a, window, cx); })).unwrap();
+    frame(cx, h);
+    // 10 minutes in another project: its servers stop
+    cx.update(|cx| ws.update(cx, |w, _| w.lsp.stop_root(Some(&root))));
+    for _ in 0..50 { if crate::core::lsp::fake::log(&bin).iter().any(|m| m["m"] == "exit") { break } std::thread::sleep(std::time::Duration::from_millis(20)); }
+    // back: go to definition in the open tab (what ⌘-click does)
+    caret_to(cx, h, &ws, &a, at.rfind("greet").unwrap() + 1);
+    cx.update_window(h, |_, window, cx| window.dispatch_action(Box::new(gpui_component::input::GoToDefinition), cx)).unwrap();
+    wait_for(cx, h, "the definition", |cx| caret_line(cx, &ws, &a) == 2);
+    let l = crate::core::lsp::fake::wait(&bin, "both open tabs again", |l| { let i = l.iter().rposition(|m| m["m"] == "initialize").unwrap_or(0); l.iter().filter(|m| m["m"] == "initialize").count() == 2 && [&a, &b].iter().all(|p| l[i..].iter().any(|m| m["m"] == "textDocument/didOpen" && m["uri"] == crate::core::lsp::uri_of(p).as_str())) });
+    let _ = l; let _ = std::fs::remove_dir_all(&root); cx.update(|cx| ws.update(cx, |w, _| w.lsp.stop_root(None))); let _ = std::fs::remove_dir_all(bin.parent().unwrap());
+}
+
+/// Audit 3.E: Back / Forward kept one place per FILE: a jump lower in the same file (Go to Line, a definition, a
+/// search hit, a usage) could not be undone with ⌘⌥←.
+#[gpui_kit::test]
+fn back_and_forward_follow_jumps_inside_one_file(cx: &mut TestAppContext) {
+    let text: String = (1..=60).map(|i| format!("line {i}\n")).collect();
+    let (h, ws, path) = open_editor_with(cx, &text);
+    press(cx, h, "cmd-l"); frame(cx, h);
+    cx.update_window(h, |_, window, cx| { let i = ws.read(cx).overlay.as_ref().and_then(|o| o.input.clone()).expect("Go to Line"); i.update(cx, |s, cx| s.set_value("40", window, cx)); }).unwrap();
+    click(cx, h, "ov-ok");
+    assert_eq!(caret_line(cx, &ws, &path), 39);
+    press(cx, h, "cmd-alt-left");
+    assert_eq!(caret_line(cx, &ws, &path), 0, "Back: where Go to Line started");
+    press(cx, h, "cmd-alt-right");
+    assert_eq!(caret_line(cx, &ws, &path), 39, "Forward: line 40 again");
+}
+
+/// Audit 3.G / 3.H / 3.I: ⌘B without a language server read the whole project on the window's thread, and with
+/// several matches opened the Symbols tab, which leaves classes out ("No results" for a class defined twice). Now
+/// every definition is listed (found off the window's thread); one opens, and Back comes back from it.
+#[gpui_kit::test]
+fn cmd_b_without_a_server_lists_every_definition(cx: &mut TestAppContext) {
+    let main = "<?php\nfunction helper() {}\n\n\n\n\n\n\n\n\n$u = new User();\nhelper();\n";
+    let (mut st, root) = lsp_proj("defs", &[("main.php", main), ("app/User.php", "<?php\nnamespace App;\nclass User {}\n"), ("legacy/User.php", "<?php\nclass User {}\n")]);
+    let m = format!("{root}/main.php");
+    st["projects"][0]["tabs"] = json!([{"path": m}]); st["projects"][0]["active"] = json!(m);
+    let (h, ws) = open(cx, st); frame(cx, h); frame(cx, h);
+    // a function of this file: opened at it; Back comes back
+    caret_to(cx, h, &ws, &m, main.rfind("helper").unwrap() + 1);
+    press(cx, h, "cmd-b");
+    wait_for(cx, h, "the function", |cx| caret_line(cx, &ws, &m) == 1);
+    press(cx, h, "cmd-alt-left");
+    assert_eq!(caret_line(cx, &ws, &m), 11, "Back after a jump inside the file");
+    // a class defined twice: both, to choose from
+    caret_to(cx, h, &ws, &m, main.find("User").unwrap() + 1);
+    press(cx, h, "cmd-b");
+    wait_for(cx, h, "the list", |cx| cx.read(|cx| ws.read(cx).overlay.as_ref().is_some_and(|o| o.hits.len() == 2)));
+    let hits = cx.read(|cx| ws.read(cx).overlay.as_ref().map(|o| o.hits.clone()).unwrap());
+    let _ = std::fs::remove_dir_all(&root);
+    assert!(hits.iter().any(|x| x["path"].as_str().unwrap().ends_with("app/User.php") && x["line"] == 3 && x["text"] == "class User {}"), "{hits:?}");
+    assert!(hits.iter().any(|x| x["path"].as_str().unwrap().ends_with("legacy/User.php")), "{hits:?}");
+}
+
+/// Audit 3 Remote: a jump into a file of another machine that was not open yet (definition, search hit, symbol,
+/// usage, Back) opened it at line 1: the place was asked for before the file had come.
+#[gpui_kit::test]
+fn a_jump_into_a_remote_file_lands_on_its_line(cx: &mut TestAppContext) {
+    let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let home = crate::core::remote::testkit::home("lsp-jump", "/usr/bin/false");
+    let text: String = (1..=50).map(|i| format!("x{i} = {i}\n")).collect();
+    std::fs::write(home.dir.join("big.py"), &text).unwrap();
+    let mut st = state(json!([{"kind":"user","text":"hi"}]), json!({}));
+    let root = crate::core::remote::join(&home.id, &home.dir.to_string_lossy());
+    st["projects"][0]["root"] = json!(root);
+    let (h, ws) = open(cx, st); frame(cx, h);
+    let f = format!("{root}/big.py");
+    // what a search hit, a symbol and a usage do: open the file, then go to the line
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { w.open_file(&f, window, cx); w.goto_line(&f, 30, window, cx); })).unwrap();
+    wait_for(cx, h, "the file of the other machine", |cx| cx.read(|cx| ws.read(cx).editors.docs.contains_key(&f)));
+    frame(cx, h);
+    let line = caret_line(cx, &ws, &f);
+    crate::core::remote::drop_link(&home.id); let _ = crate::core::remote::take_ui(); let _ = std::fs::remove_dir_all(&home.dir);
+    assert_eq!(line, 29, "opened at line 30");
+}
+
+/// Audit 7 / 3.K: every frame compared (and copied) the whole text of every open tab to know if it is unsaved, and
+/// Settings looked for every language server (rustup for Rust) at every redraw.
+#[gpui_kit::test]
+fn redraws_do_not_copy_tabs_or_look_for_servers(cx: &mut TestAppContext) {
+    let big: String = (0..120_000).map(|i| format!("line number {i}\n")).collect();
+    let (h, ws, path) = open_editor_with(cx, &big);
+    let t0 = std::time::Instant::now();
+    for _ in 0..300 { assert!(!cx.read(|cx| ws.read(cx).editors.is_dirty(&path, cx))); }
+    let took = t0.elapsed();
+    input(cx, h, "x");
+    assert!(cx.read(|cx| ws.read(cx).editors.is_dirty(&path, cx)), "an edit counts");
+    press(cx, h, "cmd-z");
+    assert!(!cx.read(|cx| ws.read(cx).editors.is_dirty(&path, cx)), "undone: saved again");
+    assert!(took < std::time::Duration::from_millis(60), "300 looks at a 2 MB tab took {took:?}");
+    // Settings, General: drawn again and again, no server looked for; Language servers: once each
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.open_overlay("settings", window, cx))).unwrap();
+    let n0 = crate::core::lsp::LOOKED.with(|c| c.get());
+    for _ in 0..10 { frame(cx, h); }
+    assert_eq!(crate::core::lsp::LOOKED.with(|c| c.get()), n0, "General looks for no language server");
+    click(cx, h, "set-tab-lsp");
+    for _ in 0..10 { frame(cx, h); }
+    assert!(crate::core::lsp::LOOKED.with(|c| c.get()) - n0 <= 4, "once per language, not per redraw");
+}
+
+// ---------------------------------------------------------------------- 0.8.2: Search Everywhere, Find / Replace in Files
+/// A project of its own (files written), its tabs open, auto-save off.
+fn sx_project(name: &str, files: &[(&str, &str)], tabs: &[&str]) -> (String, serde_json::Value) {
+    let d = std::env::temp_dir().join(format!("tern-uitest-sx-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    for (p, t) in files { let f = d.join(p); std::fs::create_dir_all(f.parent().unwrap()).unwrap(); std::fs::write(f, t).unwrap(); }
+    let root = std::fs::canonicalize(&d).unwrap().to_string_lossy().to_string();
+    let mut st = state(json!([]), json!({}));
+    st["projects"][0]["root"] = json!(root);
+    st["projects"][0]["tabs"] = json!(tabs.iter().map(|t| json!({"path": format!("{root}/{t}")})).collect::<Vec<_>>());
+    if let Some(t) = tabs.last() { st["projects"][0]["active"] = json!(format!("{root}/{t}")); }
+    st["settings"]["autoSave"] = json!(false);
+    (root, st)
+}
+/// Time passes (the popup asks again, pages come) until `f` holds.
+fn sx_wait(cx: &mut TestAppContext, h: AnyWindowHandle, ws: &Entity<Workspace>, what: &str, f: impl Fn(&Workspace, &gpui_kit::App) -> bool) {
+    for _ in 0..300 { cx.executor().advance_clock(std::time::Duration::from_millis(60)); cx.run_until_parked(); frame(cx, h); if cx.read(|cx| f(ws.read(cx), cx)) { return } std::thread::sleep(std::time::Duration::from_millis(10)); }
+    let rows = cx.read(|cx| ws.read(cx).overlay.as_ref().map(|o| o.sr.rows.iter().map(|r| r.title.clone()).collect::<Vec<_>>()));
+    panic!("waited for {what}; rows: {rows:?}");
+}
+fn sx_rows(cx: &mut TestAppContext, ws: &Entity<Workspace>) -> Vec<(String, String)> { cx.read(|cx| ws.read(cx).overlay.as_ref().map(|o| o.sr.rows.iter().map(|r| (r.kind.to_string(), r.title.clone())).collect()).unwrap_or_default()) }
+fn sx_mods(cx: &mut TestAppContext, h: AnyWindowHandle, shift: bool) {
+    cx.update_window(h, |_, window, cx| { window.dispatch_event(gpui_kit::PlatformInput::ModifiersChanged(gpui_kit::ModifiersChangedEvent { modifiers: gpui_kit::Modifiers { shift, ..Default::default() }, capslock: Default::default() }), cx); }).unwrap();
+    cx.run_until_parked();
+}
+
+/// Audit 2026-12 bug 8: ⇧⇧ opened Search Everywhere while typing two capitals with separate Shift presses (`IO`, `PDO`)
+/// in the editor or the terminal (only the time between two Shift presses was looked at).
+#[gpui_kit::test]
+fn sx_search_everywhere_opens_only_on_a_lone_double_shift(cx: &mut TestAppContext) {
+    let (h, ws, path) = open_editor_with(cx, "x\n");
+    sx_mods(cx, h, true); press(cx, h, "shift-i"); sx_mods(cx, h, false);
+    sx_mods(cx, h, true); press(cx, h, "shift-o"); sx_mods(cx, h, false);
+    let typing = cx.read(|cx| ws.read(cx).overlay.as_ref().map(|o| o.kind.clone()));
+    sx_mods(cx, h, true); sx_mods(cx, h, false); sx_mods(cx, h, true); sx_mods(cx, h, false);
+    let lone = cx.read(|cx| ws.read(cx).overlay.as_ref().map(|o| o.kind.clone()));
+    let _ = std::fs::remove_file(&path);
+    assert_eq!(typing, None, "typing two capitals opened Search Everywhere");
+    assert_eq!(lone.as_deref(), Some("search"), "a lone Shift twice opens it");
+}
+
+/// Audit 2026-12 bug 11: Find in Files was ⌃⇧F; ⌘⇧F (PhpStorm's and VS Code's key) in the editor opened the file's own
+/// Replace bar ("search in the project does not work"). ⌘⇧R is Replace in Files.
+#[gpui_kit::test]
+fn sx_cmd_shift_f_opens_find_in_files_and_cmd_shift_r_replace_in_files(cx: &mut TestAppContext) {
+    let (h, ws, path) = open_editor_with(cx, "const needle = 1;\n");
+    cx.update_window(h, |_, window, cx| { let s = ws.read(cx).editors.docs[&path].state.clone(); s.update(cx, |x, cx| { x.focus(window, cx); x.set_selected_range(6..12, cx); }); }).unwrap();
+    press(cx, h, "cmd-shift-f");
+    let (kind, tab, q) = cx.read(|cx| ws.read(cx).overlay.as_ref().map(|o| (o.kind.clone(), o.tab.clone(), o.input.as_ref().map(|i| i.read(cx).value().to_string()).unwrap_or_default())).unwrap_or_default());
+    press(cx, h, "escape");
+    cx.update_window(h, |_, window, cx| { let s = ws.read(cx).editors.docs[&path].state.clone(); s.update(cx, |x, cx| x.focus(window, cx)); }).unwrap();
+    press(cx, h, "cmd-shift-r");
+    let rep = cx.read(|cx| ws.read(cx).overlay.as_ref().map(|o| (o.tab.clone(), o.sr.replacing)));
+    let text = ed(cx, &ws, &path);
+    let _ = std::fs::remove_file(&path);
+    assert_eq!((kind.as_str(), tab.as_str()), ("search", "text"), "⌘⇧F opens Find in Files");
+    assert_eq!(q, "needle", "the selection is what to find");
+    assert_eq!(rep, Some(("text".to_string(), true)), "⌘⇧R opens Replace in Files");
+    assert_eq!(text, "const needle = 1;\n");
+}
+
+/// Audit 2026-12 bugs 1, 3 and 10: Find in Files said "No results" while working, the column was a byte offset of the
+/// lowercased line, and a hit opened at column 0 with nothing selected. Now: matches grouped by file, the match selected.
+#[gpui_kit::test]
+fn sx_find_in_files_groups_by_file_and_opens_at_the_match(cx: &mut TestAppContext) {
+    let (root, st) = sx_project("find", &[("a.txt", "İİİ needle here\n"), ("b/c.txt", "x\nno\n  needle twice Needle\n"), ("b/d.txt", "nothing\n")], &[]);
+    let (h, ws) = open(cx, st); frame(cx, h);
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.run_keymap_action("FindInPath", window, cx))).unwrap();
+    frame(cx, h);
+    input(cx, h, "needle");
+    let busy = cx.read(|cx| ws.read(cx).overlay.as_ref().map(|o| o.sr.searching || !o.sr.done).unwrap_or(false));
+    sx_wait(cx, h, &ws, "the search", |w, _| w.overlay.as_ref().is_some_and(|o| o.sr.done && o.sr.hits.len() == 3));
+    let rows = sx_rows(cx, &ws);
+    let a = cx.read(|cx| ws.read(cx).overlay.as_ref().unwrap().sr.hits.iter().find(|h| h.path.ends_with("/a.txt")).map(|h| (h.col, h.len)));
+    assert!(busy, "while it works the popup says Searching…, not No results");
+    assert_eq!(rows.iter().filter(|r| r.0 == "group").count(), 2, "{rows:?}");
+    assert_eq!(a, Some((5, 6)), "the column counts characters");
+    let i = cx.read(|cx| ws.read(cx).overlay.as_ref().unwrap().sr.rows.iter().position(|r| r.kind == "text" && r.path.as_deref().is_some_and(|p| p.ends_with("/a.txt")))).unwrap();
+    click(cx, h, &format!("sr-{i}"));
+    let file = format!("{root}/a.txt");
+    let sel = cx.read(|cx| ws.read(cx).editors.docs.get(&file).map(|d| d.state.read(cx).selected_value().to_string()));
+    let _ = std::fs::remove_dir_all(&root);
+    assert_eq!(sel.as_deref(), Some("needle"), "the match is selected in the opened file");
+}
+
+/// Audit 2026-12 bug 9: Enter before the project was read ran whatever the list had then: `move` + Enter ran Move Line Up
+/// on the open file. Now Enter waits for the answer to what was typed and opens its first row.
+#[gpui_kit::test]
+fn sx_enter_before_the_answer_never_runs_an_action_it_did_not_show(cx: &mut TestAppContext) {
+    let (root, st) = sx_project("enter", &[("notes/move.txt", "x\n"), ("src/a.ts", "one\ntwo\n")], &["src/a.ts"]);
+    let (h, ws) = open(cx, st); frame(cx, h); frame(cx, h);
+    let a = format!("{root}/src/a.ts");
+    cx.update_window(h, |_, window, cx| { let s = ws.read(cx).editors.docs[&a].state.clone(); s.update(cx, |x, cx| { x.focus(window, cx); x.set_selected_range(5..5, cx); }); }).unwrap();
+    // all at once, before anything answered: open, type, Enter
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| {
+        w.open_overlay("search", window, cx);
+        let i = w.overlay.as_ref().and_then(|o| o.input.clone()).unwrap();
+        i.update(cx, |s, cx| s.set_value("move", window, cx)); w.search_changed(cx);
+        w.ov_key("enter", window, cx);
+    })).unwrap();
+    let text_now = ed(cx, &ws, &a);
+    sx_wait(cx, h, &ws, "the first row to open", |w, _| w.overlay.is_none());
+    let active = cx.read(|cx| ws.read(cx).project().and_then(|p| p.active.clone()));
+    let text = ed(cx, &ws, &a);
+    let _ = std::fs::remove_dir_all(&root);
+    assert_eq!(text_now, "one\ntwo\n", "Enter did not run Move Line Up from the half-made list");
+    assert_eq!(text, "one\ntwo\n");
+    assert_eq!(active, Some(format!("{root}/notes/move.txt")), "the first row of the answer opened");
+}
+
+/// Audit 2026-12 bug 14: Recent Files listed the open tabs only; a file whose tab was closed was gone from it.
+#[gpui_kit::test]
+fn sx_recent_files_keeps_files_whose_tab_closed(cx: &mut TestAppContext) {
+    let (root, st) = sx_project("recent", &[("a.py", "a = 1\n"), ("b.py", "b = 2\n")], &[]);
+    let (h, ws) = open(cx, st); frame(cx, h);
+    let (a, b) = (format!("{root}/a.py"), format!("{root}/b.py"));
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { w.open_file(&a, window, cx); w.open_file(&b, window, cx); w.close_tab(&a, cx); })).unwrap();
+    frame(cx, h);
+    press(cx, h, "cmd-e");
+    sx_wait(cx, h, &ws, "Recent Files", |w, _| w.overlay.as_ref().is_some_and(|o| o.tab == "recent" && !o.sr.pending && !o.sr.rows.is_empty()));
+    let rows = sx_rows(cx, &ws);
+    let kept = cx.read(|cx| ws.read(cx).project().map(|p| p.recent.clone()).unwrap_or_default());
+    let _ = std::fs::remove_dir_all(&root);
+    assert!(rows.iter().any(|r| r.1 == "a.py"), "a closed file stays in Recent Files: {rows:?}");
+    assert_eq!(rows.first().map(|r| r.1.as_str()), Some("b.py"), "newest first");
+    assert_eq!(kept, vec![b, a], "kept with the project");
+}
+
+/// Audit 2026-12 bug 6: `UserController.php:12` (and `file:line:col`) found nothing; a space between parts of the path
+/// found nothing either.
+#[gpui_kit::test]
+fn sx_go_to_file_takes_spaces_a_line_and_a_column(cx: &mut TestAppContext) {
+    let (root, st) = sx_project("line", &[("app/Http/Controllers/UserController.php", "<?php\n// two\nclass UserController {}\n"), ("app/Models/User.php", "<?php\n")], &[]);
+    let (h, ws) = open(cx, st); frame(cx, h);
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.open_overlay("files", window, cx))).unwrap();
+    input(cx, h, "http user");
+    sx_wait(cx, h, &ws, "spaces", |w, _| w.overlay.as_ref().is_some_and(|o| !o.sr.pending && !o.sr.rows.is_empty()));
+    let spaced = sx_rows(cx, &ws);
+    press(cx, h, "cmd-a"); press(cx, h, "backspace");
+    input(cx, h, "UserController.php:3:7");
+    sx_wait(cx, h, &ws, "file:line:col", |w, _| w.overlay.as_ref().is_some_and(|o| !o.sr.pending && o.sr.goto.is_some() && !o.sr.rows.is_empty()));
+    press(cx, h, "enter");
+    let f = format!("{root}/app/Http/Controllers/UserController.php");
+    let at = cx.read(|cx| ws.read(cx).editors.docs.get(&f).map(|d| d.state.read(cx).cursor()));
+    let _ = std::fs::remove_dir_all(&root);
+    assert_eq!(spaced.first().map(|r| r.1.as_str()), Some("UserController.php"), "{spaced:?}");
+    assert_eq!(at, Some("<?php\n// two\n".len() + 6), "the file opens at line 3, column 7");
+}
+
+/// Replace in Files: a preview of every change with each match and file on or off; open files change in their editor
+/// (unsaved edits kept, one ⌘Z), the others on disk, with Undo.
+#[gpui_kit::test]
+fn sx_replace_in_files_previews_and_keeps_unsaved_edits(cx: &mut TestAppContext) {
+    let (root, st) = sx_project("replace", &[("x.txt", "foo one foo\n"), ("y.txt", "zzz\n")], &["y.txt"]);
+    let (h, ws) = open(cx, st); frame(cx, h); frame(cx, h);
+    let (x, y) = (format!("{root}/x.txt"), format!("{root}/y.txt"));
+    // y.txt has unsaved edits: its match is in the editor, not on disk
+    cx.update_window(h, |_, window, cx| { let s = ws.read(cx).editors.docs[&y].state.clone(); s.update(cx, |x, cx| x.set_value("foo bar\n", window, cx)); }).unwrap();
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.run_keymap_action("ReplaceInPath", window, cx))).unwrap();
+    frame(cx, h);
+    input(cx, h, "foo");
+    frame(cx, h);
+    cx.update_window(h, |_, window, cx| { let wi = ws.read(cx).overlay.as_ref().and_then(|o| o.sr.with.clone()).expect("the Replace with box"); wi.update(cx, |s, cx| s.focus(window, cx)); }).unwrap();
+    input(cx, h, "qux");
+    sx_wait(cx, h, &ws, "the preview", |w, _| w.overlay.as_ref().is_some_and(|o| o.sr.done && o.sr.hits.len() == 3 && o.sr.hits.iter().all(|h| h.new.as_deref() == Some("qux"))));
+    // the second match of x.txt is switched off
+    let i = cx.read(|cx| ws.read(cx).overlay.as_ref().unwrap().sr.rows.iter().position(|r| r.kind == "text" && r.path.as_deref() == Some(x.as_str()) && r.col == Some(9))).unwrap();
+    click(cx, h, &format!("sr-hit-{i}"));
+    click(cx, h, "find-replace-all");
+    sx_wait(cx, h, &ws, "the replace", |_, _| std::fs::read_to_string(&x).is_ok_and(|t| t != "foo one foo\n"));
+    let (xd, yb, yd) = (std::fs::read_to_string(&x).unwrap(), ed(cx, &ws, &y), std::fs::read_to_string(&y).unwrap());
+    // one ⌘Z in the editor takes the whole replace back
+    cx.update_window(h, |_, window, cx| { let s = ws.read(cx).editors.docs[&y].state.clone(); s.update(cx, |x, cx| x.focus(window, cx)); }).unwrap();
+    press(cx, h, "cmd-z");
+    let y_undo = ed(cx, &ws, &y);
+    // the toast's Undo puts the file on disk back
+    click(cx, h, "toast-undo");
+    sx_wait(cx, h, &ws, "the undo", |_, _| std::fs::read_to_string(&x).is_ok_and(|t| t == "foo one foo\n"));
+    let _ = std::fs::remove_dir_all(&root);
+    assert_eq!(xd, "qux one foo\n", "only the matches left on were replaced");
+    assert_eq!(yb, "qux bar\n", "the open file changed in its editor");
+    assert_eq!(yd, "zzz\n", "its file on disk was not written over");
+    assert_eq!(y_undo, "foo bar\n", "one undo in the editor");
+}

@@ -24,6 +24,9 @@ pub struct RemoteState {
     pub ask: Option<(u64, String, String)>,
     /// remote files being fetched to open
     pub opening: HashSet<String>,
+    /// where to put the cursor in a file of another machine that is on its way (a jump to a definition, a usage, a
+    /// search hit, Back): taken when it opens
+    pub goto: HashMap<String, crate::ui::lspui::Jump>,
     /// files whose other machine's version is to replace the editor's (Load Their Version after a conflict)
     pub take_theirs: HashSet<String>,
     /// saves refused (the file changed there) for files with no open editor: shown as unsaved edits once it opens
@@ -686,6 +689,7 @@ impl Workspace {
             RemoteUi::Dir { path, entries } => { self.tree.dirs.insert(path, entries); }
             RemoteUi::Git { root, status, branch } => { if let Some(p) = self.saved.projects.iter_mut().find(|p| p.root == root) { p.git = status.into_iter().collect(); p.branch = branch; } }
             RemoteUi::File { path, text } => {
+                let jump = self.remote.goto.remove(&path);
                 if self.remote.opening.remove(&path) {
                     match text {
                         Ok(t) => { remote::seen(&path, &t); self.editors.views.remove(&path); let carried = self.editors.carry.remove(&path); self.editors.open_text(&path, t, window, cx, |w: &mut Workspace, p: &str, cx| { if w.saved.settings.auto_save { w.schedule_save(p.to_string(), cx); } w.lsp_changed(p, cx); cx.notify(); });
@@ -693,7 +697,8 @@ impl Workspace {
                             if let Some(mine) = self.remote.refused.remove(&path) { self.editors.set_unsaved(&path, mine, window, cx); self.editors.changed.insert(path.clone()); }
                             else if let Some(mine) = carried { self.editors.set_unsaved(&path, mine, window, cx); }
                             if let Some(st) = self.editors.docs.get(&path).map(|d| d.state.clone()) { self.attach_lsp(&path, &st, cx); }
-                            self.open_file(&path, window, cx); }
+                            self.open_file(&path, window, cx);
+                            if let Some(j) = jump { self.jump_in(&path, j, window, cx); } }
                         // a refused save of a file that cannot be read there (removed): the user's text still gets an
                         // editor, unsaved, with the question (Keep Mine puts the file back)
                         Err(e) if self.remote.refused.contains_key(&path) => {

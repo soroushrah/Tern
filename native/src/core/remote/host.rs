@@ -1660,6 +1660,15 @@ pub fn call(f: &str, a: &serde_json::Value) -> Result<serde_json::Value, String>
         "checkpoint_restore" => json!(files::agents::checkpoint_restore(s("cwd"), s("sha"))?),
         "checkpoint_files" => json!(files::agents::checkpoint_files(s("cwd"), s("before"), a["after"].as_str().map(str::to_string))?),
         "lsp_server" => { let (lang, root) = (s("lang"), s("root")); let (bin, args) = crate::core::lsp::server_for(&lang, &root)?; json!([bin, args, crate::core::lsp::init_options(&lang, &root)]) }
+        // the language features of a project worked on from another machine, done here (core/lsp_files.rs)
+        "lsp_edit" => { let p = s("path"); let edits: Vec<lsp_types::TextEdit> = serde_json::from_value(a["edits"].clone()).map_err(|e| e.to_string())?;
+            let l = file_lock(&p); let _one = l.lock().unwrap_or_else(|e| e.into_inner()); json!(crate::core::lsp_files::edit_here(&p, &edits)?) }
+        "lsp_lines" => { let places: Vec<(String, usize)> = serde_json::from_value(a["places"].clone()).map_err(|e| e.to_string())?; json!(crate::core::lsp_files::lines_here(&places)) }
+        "lsp_defs" => json!(crate::core::lsp_files::definitions_here(&s("root"), &s("name"))),
+        // Reformat Code for a file here: the formatter here (set up here the first time), never on the device
+        "format" => { let p = s("path"); let l = file_lock(&p); let _one = l.lock().unwrap_or_else(|e| e.into_inner());
+            let tool = futures::executor::block_on(files::formatters::format_file(s("root"), p.clone()))?;
+            json!({"tool": tool, "text": std::fs::read_to_string(&p).map_err(|e| e.to_string())?}) }
         "trust" => { crate::core::trust::trust_folder(&s("cwd"))?; json!(true) }
         "db" => crate::core::db::ops::host_call(a)?,
         // the connections of a project worked on from another Mac, for its Claude's database tools here
@@ -1676,6 +1685,12 @@ pub fn call(f: &str, a: &serde_json::Value) -> Result<serde_json::Value, String>
         // what changed in a folder the other Mac shows (made, removed, renamed, written here — by anyone), after its last look
         "fs_changes" => { let root = s("root"); crate::core::fswatch::watch_guest(&root)?; crate::core::fswatch::drop_idle(std::time::Duration::from_secs(300)); let c = crate::core::fswatch::changes(&root, a["after"].as_u64().unwrap_or(0)); json!({"seq": c.seq, "paths": c.paths, "git": c.git, "all": c.all}) }
         "commit" => { let root = s("root"); crate::core::fsx::git(&root, &["add", "-A"])?; crate::core::fsx::git(&root, &["commit", "-m", &s("msg")])?; json!(true) }
+        // (0.8.2) Search Everywhere ranked here: the device sends the query and gets the top rows (the list stays here,
+        // kept up to date by this machine's watcher while someone searches)
+        "find_rank" => { let root = s("root"); let _ = crate::core::fswatch::watch_guest(&root); crate::core::fswatch::drop_idle(std::time::Duration::from_secs(300));
+            let ask: crate::core::findex::Ask = serde_json::from_value(a["ask"].clone()).unwrap_or_default(); crate::core::findex::rank(&root, b("include"), &ask) }
+        // (0.8.2) Find / Replace in Files run here, read page by page
+        "find_start" | "find_poll" | "find_cancel" | "find_replace" | "find_undo" => crate::core::textfind::host_call(f, a)?,
         _ => return Err(format!("Tern on the other Mac does not know \"{f}\" (update both Macs to the same version)")),
     })
 }
@@ -1688,7 +1703,17 @@ fn spawn_proc(inner: &Arc<Inner>, key: &str, tid: &str, bin: &str, args: &[Strin
     let mut child = Command::new(bin).args(args).current_dir(cwd).env("PATH", crate::backend::extras::full_path()).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|e| e.to_string())?;
     let pid = child.id();
     let mut out = child.stdout.take().ok_or("no output")?;
-    inner.sess.lock().unwrap().insert(key.to_string(), HostSess { cwd: String::new(), busy: false, pid, stdin: child.stdin.take().map(|s| input(Box::new(s))), pty: None, log: VecDeque::new(), next: 0, sinks: vec![(no, tx.clone())], done: false, rev: 0, mark: 0, waiting: vec![], last_writer: None, epoch: new_epoch(), convo: None, touched: vec![], bytes: 0, small_log: false, ended: None });
+    // a language server of the guest's project (`proc:lsp-<group>-…`): told about changes on this disk here, once
+    // the guest has initialized it (it keeps hearing about them with no device connected)
+    let group = tid.strip_prefix("proc:lsp-").and_then(|r| r.split('-').next()).and_then(|g| ["php", "ts", "py", "rs"].into_iter().find(|x| *x == g));
+    let ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stdin = child.stdin.take().map(|s| -> Box<dyn Write + Send> { if group.is_some() { Box::new(SeesInit(s, ready.clone())) } else { Box::new(s) } }).map(input);
+    if let (Some(g), Some(tx_in)) = (group, stdin.clone()) {
+        let (inner3, key3, ready2) = (inner.clone(), key.to_string(), ready.clone());
+        crate::core::lsp_files::watch_for_server(cwd.to_string(), g, move || inner3.sess.lock().unwrap().get(&key3).is_some_and(|s| s.pid == pid && !s.done),
+            move |p| { if ready2.load(std::sync::atomic::Ordering::Relaxed) { let _ = tx_in.send(crate::core::lsp::frame(&serde_json::json!({"jsonrpc": "2.0", "method": "workspace/didChangeWatchedFiles", "params": p}))); } });
+    }
+    inner.sess.lock().unwrap().insert(key.to_string(), HostSess { cwd: String::new(), busy: false, pid, stdin, pty: None, log: VecDeque::new(), next: 0, sinks: vec![(no, tx.clone())], done: false, rev: 0, mark: 0, waiting: vec![], last_writer: None, epoch: new_epoch(), convo: None, touched: vec![], bytes: 0, small_log: false, ended: None });
     let (inner2, key2, tid2) = (inner.clone(), key.to_string(), tid.to_string());
     let push = move |ev: SessEv| {
         let mut m = inner2.sess.lock().unwrap();
@@ -1706,6 +1731,16 @@ fn spawn_proc(inner: &Arc<Inner>, key: &str, tid: &str, bin: &str, args: &[Strin
         push(SessEv::Exited(code));
     });
     Ok(())
+}
+
+/// A language server's input that notices when the guest has initialized it (`"method":"initialized"`).
+struct SeesInit(std::process::ChildStdin, Arc<std::sync::atomic::AtomicBool>);
+impl Write for SeesInit {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        if !self.1.load(std::sync::atomic::Ordering::Relaxed) && b.windows(22).any(|w| w == b"\"method\":\"initialized\"") { self.1.store(true, std::sync::atomic::Ordering::Relaxed); }
+        self.0.write(b)
+    }
+    fn flush(&mut self) -> std::io::Result<()> { self.0.flush() }
 }
 
 /// An extra stream from a guest: connect to the address it names (on this Mac's network), then pass bytes both ways.

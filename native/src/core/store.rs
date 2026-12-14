@@ -52,6 +52,8 @@ pub struct Project {
     #[serde(default)] pub terms: Vec<TermTab>, #[serde(rename = "activeTerm", default)] pub active_term: Option<String>,
     #[serde(default = "split1")] pub split: String, #[serde(default)] pub panes: Vec<String>,
     #[serde(rename = "lastActive", default)] pub last_active: u64,
+    /// recently opened files, newest first (Search Everywhere's Recent; at most 50)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")] pub recent: Vec<String>,
     /// tasks the project's sessions handed each other, and finished work to review
     #[serde(default, skip_serializing_if = "Vec::is_empty")] pub team: Vec<crate::core::team::TeamTask>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")] pub inbox: Vec<crate::core::team::InboxItem>,

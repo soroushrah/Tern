@@ -9,7 +9,7 @@ use std::sync::Mutex;
 /// The most changes kept per folder; past that, a reader reloads everything it shows.
 const KEEP: usize = 4000;
 
-struct Entry { _w: notify::RecommendedWatcher, guest: bool, real: String, seq: u64, paths: VecDeque<(u64, String)>, git: u64, lost: u64, woken: bool, used: std::time::Instant }
+struct Entry { _w: notify::RecommendedWatcher, id: u64, guest: bool, real: String, seq: u64, paths: VecDeque<(u64, String)>, git: u64, lost: u64, woken: bool, used: std::time::Instant }
 static HUB: Mutex<Option<HashMap<String, Entry>>> = Mutex::new(None);
 /// Called (on the watcher's thread) when a folder has new changes no reader has seen: the app wakes once per batch.
 static WAKE: Mutex<Option<Box<dyn Fn(&str) + Send>>> = Mutex::new(None);
@@ -32,6 +32,8 @@ fn classify(root: &str, p: &str) -> Option<bool> {
 
 fn note(root: &str, paths: Vec<std::path::PathBuf>, rescan: bool) {
     let mut wake = false;
+    // Search Everywhere's file list of this folder follows the same changes (core/findex.rs), after the lock is let go
+    let mut listed: Vec<String> = vec![];
     {
         let mut g = HUB.lock().unwrap();
         let Some(e) = g.as_mut().and_then(|h| h.get_mut(root)) else { return };
@@ -42,12 +44,13 @@ fn note(root: &str, paths: Vec<std::path::PathBuf>, rescan: bool) {
             if e.real != root { if let Some(rest) = p.strip_prefix(&e.real) { p = format!("{root}{rest}"); } }
             match classify(root, &p) {
                 Some(true) => { e.seq += 1; e.git = e.seq; }
-                Some(false) => { e.seq += 1; let s = e.seq; e.paths.push_back((s, p)); if e.paths.len() > KEEP { if let Some((s, _)) = e.paths.pop_front() { e.lost = e.lost.max(s); } } }
+                Some(false) => { e.seq += 1; let s = e.seq; listed.push(p.clone()); e.paths.push_back((s, p)); if e.paths.len() > KEEP { if let Some((s, _)) = e.paths.pop_front() { e.lost = e.lost.max(s); } } }
                 None => {}
             }
         }
         if !e.woken && (e.git > 0 || !e.paths.is_empty() || e.lost > 0) { e.woken = true; wake = true; }
     }
+    if !listed.is_empty() || rescan { super::findex::changed(root, &listed, rescan); }
     if wake { if let Some(f) = WAKE.lock().unwrap().as_ref() { f(root); } }
 }
 
@@ -69,7 +72,9 @@ fn watch_ex(root: &str, guest: bool) -> Result<(), String> {
     }).map_err(|e| e.to_string())?;
     w.watch(std::path::Path::new(&root), RecursiveMode::Recursive).map_err(|e| e.to_string())?;
     let mut g = HUB.lock().unwrap();
-    g.get_or_insert_with(HashMap::new).insert(root.clone(), Entry { _w: w, guest, real: std::fs::canonicalize(&root).map(|p| p.to_string_lossy().to_string()).unwrap_or(root.clone()), seq: 0, paths: VecDeque::new(), git: 0, lost: 0, woken: false, used: std::time::Instant::now() });
+    static IDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let id = IDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    g.get_or_insert_with(HashMap::new).insert(root.clone(), Entry { _w: w, id, guest, real: std::fs::canonicalize(&root).map(|p| p.to_string_lossy().to_string()).unwrap_or(root.clone()), seq: 0, paths: VecDeque::new(), git: 0, lost: 0, woken: false, used: std::time::Instant::now() });
     Ok(())
 }
 
@@ -81,6 +86,14 @@ pub fn unwatch(root: &str) {
 /// Watchers are stopped with no lock held, on a thread of their own: stopping one waits for its thread, which may be
 /// waiting for the lock to note a change (the window froze when a project was left while files changed).
 fn release(gone: Vec<Entry>) { if !gone.is_empty() { std::thread::spawn(move || drop(gone)); } }
+/// Which watcher watches a folder now (a new number each time one starts: changes may have been missed in between).
+pub fn watch_id(root: &str) -> Option<u64> { HUB.lock().unwrap().as_ref().and_then(|h| h.get(root.trim_end_matches('/'))).map(|e| e.id) }
+/// A watcher only readers other than this Mac's window asked for (a language server, another Mac's Tern): stopped
+/// (one of them still asking starts it again and reads everything once).
+pub fn unwatch_guest(root: &str) {
+    let gone = { let mut g = HUB.lock().unwrap(); match g.as_mut() { Some(h) if h.get(root.trim_end_matches('/')).is_some_and(|e| e.guest) => h.remove(root.trim_end_matches('/')).into_iter().collect::<Vec<_>>(), _ => vec![] } };
+    release(gone);
+}
 pub fn watching(root: &str) -> bool { HUB.lock().unwrap().as_ref().is_some_and(|h| h.contains_key(root.trim_end_matches('/'))) }
 
 /// The changes after `after` (paths once each, in order); `all` when some were lost or the system asked for a rescan.
@@ -92,7 +105,8 @@ pub fn changes(root: &str, after: u64) -> Changes {
     let mut paths: Vec<String> = vec![];
     for (s, p) in &e.paths { if *s > after && !paths.contains(p) { paths.push(p.clone()); } }
     // what every reader has seen long ago is dropped (a reader asks at least every few seconds)
-    while e.paths.len() > KEEP / 2 && e.paths.front().is_some_and(|x| x.0 <= after) { e.paths.pop_front(); }
+    // (a slower reader that had not seen one yet reads everything again: it is told `all`, never silently short)
+    while e.paths.len() > KEEP / 2 && e.paths.front().is_some_and(|x| x.0 <= after) { if let Some((s, _)) = e.paths.pop_front() { e.lost = e.lost.max(s); } }
     Changes { seq: e.seq, paths, git: e.git > after, all: e.lost > after }
 }
 
