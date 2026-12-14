@@ -187,7 +187,9 @@ impl Workspace {
             let _ = w.update(cx, |w, cx| { match r {
                 Ok(v) => {
                     // the formatted text in the editor (read again), unless the user typed meanwhile: then the bar asks
-                    if w.editors.docs.contains_key(&path) && !w.editors.is_dirty(&path, cx) { w.remote.take_theirs.insert(path.clone()); crate::core::remote::read_async(&path); }
+                    // (the save that went first may not be answered yet: text equal to what was sent counts as saved)
+                    let sent_now = w.editors.docs.get(&path).is_some_and(|d| { let t = d.state.read(cx).value().to_string(); w.editors.sent.get(&path).is_some_and(|v| v.iter().any(|s| *s == t)) });
+                    if w.editors.docs.contains_key(&path) && (!w.editors.is_dirty(&path, cx) || sent_now) { w.remote.take_theirs.insert(path.clone()); crate::core::remote::read_async(&path); }
                     w.flash(&format!("Formatted with {}", v["tool"].as_str().unwrap_or("the formatter")), cx);
                 }
                 Err(e) => w.flash(&e.chars().take(140).collect::<String>(), cx) } w.refresh_git(); cx.notify(); });

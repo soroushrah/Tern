@@ -145,8 +145,12 @@ fn write_index(dir: &Path, es: &[Entry]) -> Result<(), String> {
 
 /// Whether a file is one Local History keeps: not in build, dependency, cache, log or upload folders, not a secret
 /// (`.env*`, keys, certificates) or a log, not an editor's temporary file.
-pub fn keeps(path: &str) -> bool {
-    if path.split('/').any(|seg| SKIP.contains(&seg)) { return false }
+pub fn keeps(path: &str) -> bool { keeps_in(&project_of(path), path) }
+/// The same, with the project's folder known. Only the part of the path inside the project counts: a project that is
+/// itself under a folder named `tmp`, `logs`, `storage` or `build` (`/tmp/shop`, `~/build/app`) keeps its history.
+pub fn keeps_in(root: &str, path: &str) -> bool {
+    let rel = Path::new(path).strip_prefix(root).ok().map(|r| r.to_string_lossy().to_string()).unwrap_or_else(|| path.rsplit('/').next().unwrap_or(path).to_string());
+    if rel.split('/').any(|seg| SKIP.contains(&seg)) { return false }
     let base = base_dir(); if Path::new(path).starts_with(&base) { return false }
     let name = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
     if secret_or_log(&name) { return false }
@@ -285,7 +289,7 @@ pub fn text_here(path: &str, id: &str) -> Result<String, String> {
 /// of that time (its state then).
 pub fn noticed(root: &str, paths: &[String]) {
     if paths.is_empty() || std::env::var("TERN_NO_HISTORY").is_ok() { return }
-    let ps: Vec<String> = paths.iter().filter(|p| keeps(p)).take(500).cloned().collect();
+    let ps: Vec<String> = paths.iter().filter(|p| keeps_in(root, p)).take(500).cloned().collect();
     if ps.is_empty() { return }
     queue(Job::Disk(root.to_string(), ps));
 }
@@ -473,6 +477,8 @@ mod tests {
             assert!(!snapshot_here(&p, Some("SECRET=1"), "Saved", "").unwrap(), "{f}");
         }
         assert!(keeps(&d.join("src/env.ts").to_string_lossy()) && keeps(&d.join("logo.svg").to_string_lossy()) && keeps(&d.join("catalog.php").to_string_lossy()));
+        // a project that is itself inside a folder named tmp / logs / build keeps its history (Linux: /tmp/…)
+        assert!(keeps_in("/tmp/logs/build/shop", "/tmp/logs/build/shop/src/app.rs") && !keeps_in("/tmp/shop", "/tmp/shop/storage/logs/x.txt"));
         // .gitignore: a generated file changed on disk is not kept; once saved in Tern, its changes are
         std::fs::write(d.join(".gitignore"), "*.generated\n/out-dir/\n").unwrap();
         std::fs::create_dir_all(d.join("sub/out-dir")).unwrap();

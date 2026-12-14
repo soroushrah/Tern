@@ -844,7 +844,10 @@ mod tests {
         // a broken one: terminals do not get it; Runtimes does not offer it, says why and offers to make it again
         let env: HashMap<String, String> = term_env_with(&Choices::new(), &b, None).into_iter().collect();
         assert!(!env.contains_key("VIRTUAL_ENV"), "{env:?}");
-        let pl = Places { home: home.clone(), path_env: "/nonexistent".into(), os: "macos".into(), ..Default::default() };
+        // a Python on PATH to make the venv again with (its own, not the machine's: Linux CI has none at /usr/bin)
+        let bin = d.join("bin"); fs::create_dir_all(&bin).unwrap();
+        fs::write(bin.join("python3"), "#!/bin/sh\necho 'Python 3.12.1'\n").unwrap(); fs::set_permissions(bin.join("python3"), fs::Permissions::from_mode(0o755)).unwrap();
+        let pl = Places { home: home.clone(), path_env: bin.to_string_lossy().to_string(), os: "macos".into(), ..Default::default() };
         let r = report_with(&broken, &pl, &Choices::new(), ("", ""));
         let py = r.runtimes.iter().find(|x| x.kind == "python").unwrap();
         assert!(py.note.contains("cannot run") && !py.options.iter().any(|o| o.from == "the project's .venv"), "{py:?}");
