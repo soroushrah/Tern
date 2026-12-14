@@ -1,0 +1,514 @@
+//! (0.9.1) The ▶ beside runnable code in the editor's gutter, as GoLand, RustRover, PyCharm show it (and VS Code's
+//! "Run | Debug" code lenses): `func main`, Go tests and benchmarks, Rust's `fn main`, `#[test]` functions and test
+//! modules, Python's `if __name__ == "__main__":`, pytest and unittest tests. A tap opens its menu: Run, Debug (the
+//! debugger, ui/debugui.rs), Run with Coverage (Go). Run opens a terminal tab like Run tasks; when it ends, each
+//! test's ▶ shows whether it passed (read from the output: core/runnables.rs parse_results).
+//!
+//! The ▶ lines come from the file's text (what the editor shows); what one runs is worked out where the project is
+//! (core/runnables.rs `spec`, host op `runnable_spec`) and runs there. The ▶ shares the gutter's icon column with the
+//! breakpoints, as Zed does (a line with a breakpoint shows the breakpoint); a tap on the line number still toggles a
+//! breakpoint. Also here: "Organize imports on save" and "Rust: check with Clippy" (Settings → Editor), and the file
+//! tree's New ▸ Go File / Rust File / Python File.
+use crate::core::runnables::{self, Runnable};
+use crate::theme::Theme;
+use crate::ui::kit::*;
+use crate::ui::shell::Workspace;
+use crate::ui::terminal::RunState;
+use gpui_component::input::{EditorState, GutterColumn, InputHitArea, LineDecoration, LineDecorationCollection, LineDecorationProvider, Rope};
+use gpui_kit::prelude::*;
+use gpui_kit::{div, AnyElement, App, Context, Entity, EntityId, Hsla, Pixels, Point, SharedString, Window};
+use serde_json::json;
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
+
+/// What the gutters draw: each file's ▶ rows (0-based) and their state (0: not run, 1: passed, 2: failed).
+#[derive(Default)]
+struct View { marks: HashMap<String, Vec<(usize, u8)>>, colors: Option<(Hsla, Hsla)> }
+
+/// A run started from a ▶ whose end is waited for: its terminal tab, its file, the ▶'s test, its output's language.
+#[derive(Clone, Debug)]
+pub struct Pending { pub term: String, pub path: String, pub key: String, pub lang: String, pub kind: String }
+
+#[derive(Default)]
+pub struct RunUi {
+    view: Rc<RefCell<View>>,
+    /// each open file's runnables, for the text they were found in
+    scans: HashMap<String, (Rope, Vec<Runnable>)>,
+    colls: HashMap<EntityId, LineDecorationCollection>,
+    /// what each test did the last time it ran: file → test key → passed
+    pub results: HashMap<String, HashMap<String, bool>>,
+    pub pending: Vec<Pending>,
+    /// the ▶'s menu: (file, line, where)
+    pub menu: Option<(String, u32, Point<Pixels>)>,
+    /// a press the ▶ took (its release is the ▶'s too)
+    pressed: bool,
+    /// files saved with ⌘S whose imports are organized next (Settings → Editor "Organize imports on save")
+    pub organize: Vec<String>,
+}
+
+/// One editor's ▶ column.
+struct RunGutter { path: String, view: Rc<RefCell<View>> }
+impl LineDecorationProvider for RunGutter {
+    fn line_decorations(&self, rows: std::ops::Range<usize>, _: &App) -> Vec<LineDecoration> {
+        let v = self.view.borrow();
+        let Some((green, red)) = v.colors else { return vec![] };
+        v.marks.get(&self.path).map(|m| m.iter().filter(|(r, _)| rows.contains(r)).map(|(r, st)| {
+            let (icon, c) = match st { 1 => ("tern/run-ok.svg", green), 2 => ("tern/run-fail.svg", red), _ => ("tern/run.svg", green) };
+            LineDecoration::new(*r).with_gutter_icon(icon, c)
+        }).collect()).unwrap_or_default()
+    }
+    fn has_gutter_icons(&self) -> bool { true }
+}
+
+/// The row (0-based) of the gutter's icon column at a point of the window, if it is there.
+fn icon_row(st: &Entity<EditorState>, pos: Point<Pixels>, cx: &App) -> Option<usize> {
+    let hit = st.read(cx).hit_test(pos)?;
+    match hit.area { InputHitArea::Gutter { column: Some(GutterColumn::Icons), .. } => hit.row, _ => None }
+}
+/// The ▶'s taps, for an editor anywhere in the window (editor.rs's editor_view; before the breakpoints' own): a tap
+/// (or right-click) on a ▶ opens its menu; anywhere else the gutter does what it did.
+pub fn gutter_events<E: InteractiveElement>(el: E, state: &Entity<EditorState>) -> E {
+    let s1 = state.clone();
+    el.capture_any_mouse_down(move |e, _, cx| {
+        if e.button != gpui_kit::MouseButton::Left && e.button != gpui_kit::MouseButton::Right { return }
+        let Some(row) = icon_row(&s1, e.position, cx) else { return };
+        let Some(ws) = cx.try_global::<crate::ui::shell::WsHandle>().and_then(|h| h.0.upgrade()) else { return };
+        let (id, pos) = (s1.entity_id(), e.position);
+        if ws.update(cx, |w, cx| w.run_gutter_down(id, row, pos, cx)) { cx.stop_propagation(); }
+    }).capture_any_mouse_up(move |_, _, cx| {
+        let Some(ws) = cx.try_global::<crate::ui::shell::WsHandle>().and_then(|h| h.0.upgrade()) else { return };
+        if ws.update(cx, |w, _| std::mem::take(&mut w.runx.pressed)) { cx.stop_propagation(); }
+    })
+}
+
+/// The files Tern's own formatter takes (Pint, Prettier, Ruff / Black, rustfmt: Reformat Code's `reformat_path`); the
+/// others are formatted by their language helper.
+fn tern_formats(path: &str) -> bool { matches!(path.rsplit_once('.').map(|x| x.1.to_ascii_lowercase()).unwrap_or_default().as_str(), "php" | "ts" | "tsx" | "js" | "jsx" | "mjs" | "json" | "css" | "scss" | "md" | "yml" | "yaml" | "html" | "vue" | "py" | "rs") }
+/// Whether a file saved with ⌘S goes on after the save here (ui/runui.rs `organize_then_format`): its imports are
+/// organized, or it is reformatted by its language helper (Tern has no formatter for it).
+pub fn after_save_here(path: &str, organize: bool, format: bool) -> bool { crate::core::lsp::lang_info(path).is_some() && (organize || format && !tern_formats(path)) }
+/// What a ▶ is called in its menu: the test, the module or class, the program's file.
+fn label_of(r: &Runnable, path: &str) -> String {
+    match r.kind.as_str() { "main" => path.rsplit('/').next().unwrap_or(path).to_string(), _ => r.name.clone() }
+}
+
+impl Workspace {
+    /// Every frame: the ▶ of the active project's open Go, Rust and Python files (found again when their text
+    /// changed), each test's last result, the runs that ended, imports to organize after a save.
+    pub fn run_frame(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        { let t = self.theme(); self.runx.view.borrow_mut().colors = Some((t.green, t.red)); }
+        self.lsp.rust_clippy.store(self.saved.settings.rust_clippy, std::sync::atomic::Ordering::Relaxed);
+        if !self.runx.organize.is_empty() { for p in std::mem::take(&mut self.runx.organize) { self.organize_then_format(p, window, cx); } }
+        self.run_results();
+        let Some(p) = self.project() else { return };
+        let root = p.root.clone();
+        let docs: Vec<(String, Entity<EditorState>)> = p.tabs.iter().filter(|t| runnables::lang_of(&t.path).is_some()).filter_map(|t| self.editors.docs.get(&t.path).map(|d| (t.path.clone(), d.state.clone()))).collect();
+        if docs.is_empty() { return }
+        // a breakpoint's line (or the line the debugger stopped at) shows the debugger's mark
+        let taken: Vec<(String, u32)> = self.dbg.st.get(&root).map(|s| s.bps.iter().map(|b| (b.path.clone(), b.line)).chain(s.sess.as_ref().and_then(|x| x.at.clone())).collect()).unwrap_or_default();
+        for (path, st) in docs {
+            let id = st.entity_id();
+            if !self.runx.colls.contains_key(&id) {
+                let prov = Rc::new(RunGutter { path: path.clone(), view: self.runx.view.clone() });
+                let c = st.update(cx, |s, cx| s.create_line_decorations_collection(prov, cx));
+                self.runx.colls.insert(id, c);
+            }
+            let text = st.read(cx).text().clone();
+            let fresh = self.runx.scans.get(&path).is_some_and(|(r, _)| ropey::extra::esoterica::ropes_are_instances(r, &text));
+            if !fresh { let list = runnables::scan(&path, &text.to_string()); self.runx.scans.insert(path.clone(), (text, list)); }
+            let res = self.runx.results.get(&path);
+            let marks: Vec<(usize, u8)> = self.runx.scans[&path].1.iter().filter(|r| !taken.iter().any(|(bp, l)| *bp == path && *l == r.line))
+                .map(|r| (r.line as usize - 1, match res.and_then(|m| m.get(&r.key)) { Some(true) => 1, Some(false) => 2, None => 0 })).collect();
+            let same = self.runx.view.borrow().marks.get(&path) == Some(&marks);
+            if !same { self.runx.view.borrow_mut().marks.insert(path, marks); }
+        }
+    }
+    /// The runs started from a ▶ that ended: each test's result from the output, the ▶'s own from it (or from how the
+    /// run ended: a module, a class, a test whose line the output does not have).
+    fn run_results(&mut self) {
+        if self.runx.pending.is_empty() { return }
+        let mut ended: Vec<(Pending, Option<(bool, String)>)> = vec![];
+        let mut keep = vec![];
+        for p in std::mem::take(&mut self.runx.pending) {
+            match self.terms.iter_mut().find(|t| t.id == p.term) {
+                None => {}
+                Some(t) => match t.run {
+                    Some(RunState::Ok) | Some(RunState::Fail) => { let out = crate::core::termtext::tail(&mut t.surf.parser, 5000); ended.push((p, Some((t.run == Some(RunState::Ok), out)))); }
+                    Some(RunState::Stopped) | Some(RunState::Skipped) | None => ended.push((p, None)),
+                    _ => keep.push(p),
+                },
+            }
+        }
+        self.runx.pending = keep;
+        for (p, r) in ended { if let Some((ok, out)) = r { self.run_record(&p, ok, &out); } }
+    }
+    /// A run's output read into its file's results.
+    pub fn run_record(&mut self, p: &Pending, ok: bool, out: &str) {
+        let found = runnables::parse_results(&p.lang, out);
+        let keys: Vec<String> = self.runx.scans.get(&p.path).map(|s| s.1.iter().map(|r| r.key.clone()).collect()).unwrap_or_default();
+        let m = self.runx.results.entry(p.path.clone()).or_default();
+        for (k, pass) in &found { if keys.contains(k) { m.insert(k.clone(), *pass); } }
+        if p.kind == "mod" || p.kind == "class" || !found.iter().any(|x| x.0 == p.key) { m.insert(p.key.clone(), ok); }
+    }
+    /// A press in the gutter's icon column: on a ▶, its menu (true: the ▶ takes it, no breakpoint is toggled).
+    pub fn run_gutter_down(&mut self, id: EntityId, row: usize, pos: Point<Pixels>, cx: &mut Context<Self>) -> bool {
+        let Some(path) = self.editors.docs.iter().find(|(_, d)| d.state.entity_id() == id).map(|(p, _)| p.clone()) else { return false };
+        if !self.runx.view.borrow().marks.get(&path).is_some_and(|m| m.iter().any(|(r, _)| *r == row)) { return false }
+        self.runx.menu = Some((path, row as u32 + 1, pos)); self.runx.pressed = true; cx.notify();
+        true
+    }
+    /// A click elsewhere closes the ▶'s menu.
+    pub fn run_close_popups(&mut self) -> bool { self.runx.menu.take().is_some() }
+    /// The ▶'s menu (a window-level popup).
+    pub fn run_popups(&mut self, t: &Theme, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let Some((path, line, at)) = self.runx.menu.clone() else { return vec![] };
+        let Some(r) = self.runx.scans.get(&path).and_then(|s| s.1.iter().find(|r| r.line == line).cloned()) else { self.runx.menu = None; return vec![] };
+        let name = label_of(&r, &path);
+        let item = |id: &str, icon_name: &str, color: Hsla, label: String| div().id(SharedString::from(id.to_string())).relative().child(probe(id.to_string())).flex().items_center().gap(px(8.)).px(px(10.)).h(px(32.)).rounded(px(6.)).text_size(px(13.)).text_color(t.tx).cursor_pointer().hover(|s| s.bg(t.hover)).child(icon(icon_name, 13., color)).child(label);
+        let (p1, p2, p3) = (path.clone(), path.clone(), path.clone());
+        let cover = runnables::lang_of(&path) == Some("go") && matches!(r.kind.as_str(), "test" | "example" | "fuzz");
+        let res = self.runx.results.get(&path).and_then(|m| m.get(&r.key)).copied();
+        let m = div().absolute().occlude().left(at.x).top(at.y).w(px(260.)).p(px(4.)).flex().flex_col().rounded(px(10.)).bg(t.modal).border_1().border_color(t.bd2).shadow_lg()
+            .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(div().px(px(10.)).py(px(4.)).text_size(px(12.)).text_color(t.fa).child(format!("{}:{line}{}", path.rsplit('/').next().unwrap_or(&path), match res { Some(true) => " · passed last time", Some(false) => " · failed last time", None => "" })))
+            .child(item("runm-run", "play", t.green, format!("Run '{name}'")).on_click(cx.listener(move |w, _, _, cx| { w.runx.menu = None; w.run_runnable(&p1, line, "run", cx); })))
+            .child(item("runm-debug", "dbg-bug", t.clay, format!("Debug '{name}'")).on_click(cx.listener(move |w, _, _, cx| { w.runx.menu = None; w.run_runnable(&p2, line, "debug", cx); })))
+            .when(cover, |d| d.child(item("runm-cover", "check", t.mu, format!("Run '{name}' with Coverage")).on_click(cx.listener(move |w, _, _, cx| { w.runx.menu = None; w.run_runnable(&p3, line, "cover", cx); }))));
+        vec![m.into_any_element()]
+    }
+    /// Run (or debug, or run with coverage) the ▶ of a line: the file is saved first (as JetBrains and VS Code do),
+    /// the machine that has the project says what runs, a terminal tab runs it there (the debugger debugs it there).
+    pub fn run_runnable(&mut self, path: &str, line: u32, mode: &str, cx: &mut Context<Self>) {
+        let Some(root) = self.project().map(|p| p.root.clone()) else { return };
+        let Some(st) = self.editors.docs.get(path).map(|d| d.state.clone()) else { return };
+        let text = st.read(cx).value().to_string();
+        self.editors.save_all(cx);
+        let (r2, p2, m2) = (root.clone(), path.to_string(), mode.to_string());
+        let task = cx.background_executor().spawn(async move {
+            // (a file of another machine: its save arrives there first)
+            let t0 = std::time::Instant::now();
+            while crate::core::remote::is_remote(&p2) && crate::core::remote::saving(&p2) && t0.elapsed() < std::time::Duration::from_secs(20) { std::thread::sleep(std::time::Duration::from_millis(50)); }
+            runnables::spec_any(&r2, &p2, &text, line, &m2)
+        });
+        let (path, mode) = (path.to_string(), mode.to_string());
+        cx.spawn(async move |w, cx| {
+            let got = task.await;
+            let _ = w.update(cx, |w, cx| match got {
+                Err(e) => w.flash(&e, cx),
+                Ok(s) if mode == "debug" => {
+                    let Some(cfg) = s.debug.clone() else { w.flash("This cannot be debugged yet", cx); return };
+                    w.dbg.shown = true; w.dbg.tab = "debugger";
+                    w.debug_cmd("start", json!({"config": cfg, "file": path}), cx);
+                }
+                Ok(s) => {
+                    let id = w.run_task(crate::core::tasks::RunTask { id: format!("runnable:{}", s.key), group: "Scripts", title: s.title.clone(), cmd: s.cmd.clone(), heavy: false, needs: vec![], steps: vec![] }, None, cx);
+                    if s.kind != "main" && !id.is_empty() {
+                        if let Some(m) = w.runx.results.get_mut(&path) { m.remove(&s.key); }
+                        w.runx.pending.push(Pending { term: id, path: path.clone(), key: s.key, lang: s.lang, kind: s.kind });
+                    }
+                    cx.notify();
+                }
+            });
+        }).detach();
+    }
+
+    // ------------------------------------------------------------------------------------- organize imports on save
+    /// After ⌘S: Organize Imports (Settings → Editor "Organize imports on save": the file's language helpers are asked
+    /// for their `source.organizeImports` action: gopls; Ruff's `source.organizeImports.ruff`), applied and saved; then
+    /// "Reformat on save": the project's formatter (Reformat Code's), or for a file Tern has no formatter for (Go, C,
+    /// Java…) the language helper's formatting (gopls is gofmt), applied and saved again.
+    pub fn organize_then_format(&mut self, path: String, window: &mut Window, cx: &mut Context<Self>) {
+        let (org, fmt) = (self.saved.settings.organize_imports_on_save, self.saved.settings.format_on_save);
+        let tern_fmt = tern_formats(&path);
+        let (Some(root), Some(st), Some(info)) = (self.project().map(|p| p.root.clone()), self.editors.docs.get(&path).map(|d| d.state.clone()), crate::core::lsp::lang_info(&path)) else { if fmt { self.reformat_path(path, cx); } return };
+        let mut servers: Vec<std::sync::Arc<crate::core::lsp::Server>> = self.lsp.server(&root, &path, &self.lsp_tx).into_iter().collect();
+        servers.extend(self.lsp.extras(&root, &path, &self.lsp_tx));
+        let organizers: Vec<_> = if org { servers.iter().filter(|s| s.can("codeActionProvider")).cloned().collect() } else { vec![] };
+        let formatter = if fmt && !tern_fmt { servers.iter().find(|s| s.can("documentFormattingProvider")).cloned() } else { None };
+        if organizers.is_empty() && formatter.is_none() { if fmt && tern_fmt { self.reformat_path(path, cx); } return }
+        let text = st.read(cx).text().clone(); let t = text.to_string();
+        for s in &servers { s.sync(&path, info.lang_id, &t); }
+        let end = crate::ui::lspui::lsp_pos(&text, text.len());
+        let params = json!({"textDocument": {"uri": crate::core::lsp::uri_of(&path)}, "range": {"start": {"line": 0, "character": 0}, "end": {"line": end.line, "character": end.character}}, "context": {"diagnostics": [], "only": ["source.organizeImports"], "triggerKind": 1}});
+        let lang_id = info.lang_id;
+        cx.spawn_in(window, async move |w, cx| {
+            let mut edit = None;
+            for s in organizers {
+                let Ok(Ok(v)) = s.request("textDocument/codeAction", params.clone()).await else { continue };
+                let Some(mut a) = crate::ui::lspui::code_actions_of(&v).into_iter().find(|a| a.kind.as_ref().is_some_and(|k| k.as_str().starts_with("source.organizeImports"))) else { continue };
+                if a.edit.is_none() { if let Ok(Ok(v)) = s.request("codeAction/resolve", serde_json::to_value(&a).unwrap_or_default()).await { if let Ok(x) = serde_json::from_value(v) { a = x; } } }
+                if let Some(e) = a.edit { edit = Some(serde_json::to_value(e).unwrap_or_default()); break }
+            }
+            let save = |w: &mut Workspace, cx: &mut Context<Workspace>| { if w.editors.is_dirty(&path, cx) { let _ = w.editors.save(&path, cx); if let Some(s) = w.lsp.server_of(&path) { s.saved(&path); } } };
+            let p2 = path.clone();
+            let text = w.update_in(cx, |w, window, cx| {
+                if let Some(e) = edit { if w.apply_workspace_edit(&e, window, cx) > 0 { save(w, cx); } }
+                if fmt && tern_fmt { w.reformat_path(p2.clone(), cx); }
+                w.editors.docs.get(&p2).map(|d| d.state.read(cx).value().to_string())
+            }).ok().flatten();
+            // the helper's formatting, on the text as it is now
+            let (Some(f), Some(text)) = (formatter, text) else { return };
+            f.sync(&path, lang_id, &text);
+            let Ok(Ok(v)) = f.request("textDocument/formatting", json!({"textDocument": {"uri": crate::core::lsp::uri_of(&path)}, "options": {"tabSize": 4, "insertSpaces": true, "trimTrailingWhitespace": true, "insertFinalNewline": true}})).await else { return };
+            let edits: Vec<lsp_types::TextEdit> = serde_json::from_value(v).unwrap_or_default();
+            if edits.is_empty() { return }
+            let _ = w.update_in(cx, |w, window, cx| { if w.edit_buffer(&path, &edits, window, cx) > 0 { save(w, cx); } cx.notify(); });
+        }).detach();
+    }
+    /// "Rust: check with Clippy" changed: each rust-analyzer starts again with it (an open Rust file starts its own).
+    pub fn rust_clippy_changed(&mut self) {
+        self.lsp.rust_clippy.store(self.saved.settings.rust_clippy, std::sync::atomic::Ordering::Relaxed);
+        let keys: Vec<String> = self.lsp.servers.lock().unwrap().keys().filter(|k| k.ends_with("::rs")).cloned().collect();
+        for k in keys { self.lsp.stop_key(&k); }
+        if let Some(p) = self.project() { let root = p.root.clone(); if let Some(f) = p.tabs.iter().map(|t| t.path.clone()).find(|t| t.ends_with(".rs") && self.editors.docs.contains_key(t)) { let _ = self.lsp.server(&root, &f, &self.lsp_tx); } }
+    }
+
+    // --------------------------------------------------------------------------------------------- new files
+    /// The file tree's New menu: Go File / Rust File / Python File for the project's languages (its root's go.mod,
+    /// Cargo.toml, Python files).
+    pub fn new_file_kinds(&self) -> Vec<(&'static str, &'static str, &'static str)> {
+        let Some(root) = self.project().map(|p| p.root.clone()) else { return vec![] };
+        let names: Vec<String> = self.tree.dirs.get(&root).map(|v| v.iter().map(|e| e.name.clone()).collect()).unwrap_or_default();
+        let has = |n: &str| names.iter().any(|x| x == n);
+        let mut v = vec![];
+        if has("go.mod") || has("go.work") { v.push(("fm-new-go", "Go File…", ".go")); }
+        if has("Cargo.toml") { v.push(("fm-new-rs", "Rust File…", ".rs")); }
+        if ["pyproject.toml", "requirements.txt", "setup.py", "manage.py", "Pipfile"].iter().any(|n| has(n)) || names.iter().any(|n| n.ends_with(".py")) { v.push(("fm-new-py", "Python File…", ".py")); }
+        v
+    }
+    /// New ▸ Go File (and the others): the name box with the extension already there, the cursor before it.
+    pub fn files_start_new_kind(&mut self, dir: &str, ext: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.files_start_new(dir, false, window, cx);
+        if let Some(crate::ui::files::Edit::New { input, .. }) = &self.files.edit { let i = input.clone(); i.update(cx, |s, cx| { s.set_value(ext.to_string(), window, cx); s.set_selected_range(0..0, cx); }); }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui_kit::test::TestWindowExt;
+    use gpui_kit::{point, px, AnyWindowHandle, TestAppContext};
+    fn frame(cx: &mut TestAppContext, h: AnyWindowHandle) { cx.update_window(h, |_, window, cx| window.render_frame(cx)).unwrap(); cx.run_until_parked(); cx.update_window(h, |_, window, cx| window.render_frame(cx)).unwrap(); }
+    fn exe(p: &std::path::Path, body: &str) { std::fs::create_dir_all(p.parent().unwrap()).unwrap(); std::fs::write(p, body).unwrap(); use std::os::unix::fs::PermissionsExt; std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap(); }
+    /// A project on another machine (a Tern Server, a Mac at home: the test's own host) with these files, `open` in the
+    /// editor: what the ▶ runs is worked out there and runs there, in a terminal tab of that machine.
+    struct Proj { h: AnyWindowHandle, ws: Entity<Workspace>, home: crate::core::remote::testkit::Home, host: String, file: String }
+    fn project(cx: &mut TestAppContext, name: &str, files: &[(&str, &str)], open: &str) -> Proj {
+        let home = crate::core::remote::testkit::home(&format!("runui-{name}"), "/usr/bin/false");
+        let d = std::fs::canonicalize(&home.dir).unwrap().join("proj");
+        for (f, t) in files { let p = d.join(f); std::fs::create_dir_all(p.parent().unwrap()).unwrap(); std::fs::write(p, t).unwrap(); }
+        let host = d.to_string_lossy().to_string(); let root = crate::core::remote::join(&home.id, &host); let file = format!("{root}/{open}");
+        let mut st = crate::uitests::state(json!([]), json!({}));
+        st["projects"][0]["root"] = json!(root); st["projects"][0]["tabs"] = json!([{"path": file}]); st["projects"][0]["active"] = json!(file);
+        let (h, ws) = crate::uitests::open(cx, st); frame(cx, h);
+        // (a file of another machine is read from there when its tab opens)
+        cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.open_file(&file, window, cx))).unwrap(); frame(cx, h);
+        Proj { h, ws, home, host, file }
+    }
+    /// Draw, take what the other machine sent, until `f` holds.
+    fn wait(cx: &mut TestAppContext, p: &Proj, what: &str, f: impl Fn(&Workspace) -> bool) {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(40);
+        while std::time::Instant::now() < until {
+            cx.update_window(p.h, |root, window, cx| { if let Ok(r) = root.downcast::<gpui_component::Root>() { let v = r.read(cx).view().clone(); if let Ok(w) = v.downcast::<Workspace>() { w.update(cx, |w, cx| { w.pump_remote(window, cx); w.debug_pump(cx); }); } } }).unwrap();
+            frame(cx, p.h);
+            if cx.read(|cx| f(p.ws.read(cx))) { return }
+            std::thread::sleep(std::time::Duration::from_millis(30));
+        }
+        let terms: Vec<String> = cx.read(|cx| p.ws.read(cx).terms.iter().map(|t| format!("{} · {:?} · {:?} · {}", t.title, t.cmd, t.run.map(|r| r == RunState::Ok), t.surf.parser.screen().contents())).collect());
+        let docs: Vec<String> = cx.read(|cx| p.ws.read(cx).editors.docs.keys().cloned().collect()); let marks = cx.read(|cx| format!("{:?}", p.ws.read(cx).runx.view.borrow().marks)); let act = cx.read(|cx| p.ws.read(cx).project().map(|x| (x.root.clone(), x.active.clone(), x.tabs.len())));
+        panic!("never happened: {what}; docs {docs:?}; marks {marks}; project {act:?}; terminals: {terms:#?}");
+    }
+    /// A point of the gutter's icon column (or the line numbers) beside a line (1-based), by the editor's own hit test.
+    fn gutter_at(cx: &mut TestAppContext, p: &Proj, line: usize, col: GutterColumn) -> Point<Pixels> {
+        frame(cx, p.h);
+        let b = crate::ui::kit::PROBES.with(|x| x.borrow().get("code-editor").copied()).expect("the editor is drawn");
+        cx.read(|cx| {
+            let st = p.ws.read(cx).editors.docs[&p.file].state.clone();
+            for y in (0..700).step_by(2) { for x in (0..90).step_by(2) {
+                let at = point(b.origin.x + px(x as f32), b.origin.y + px(y as f32));
+                if let Some(hit) = st.read(cx).hit_test(at) { if hit.row == Some(line - 1) && matches!(hit.area, InputHitArea::Gutter { column: Some(c), .. } if c == col) { return at } }
+            } }
+            panic!("no {col:?} beside line {line}")
+        })
+    }
+    /// A tap at a point of the window, as a finger or the mouse gives it.
+    fn tap(cx: &mut TestAppContext, h: AnyWindowHandle, c: Point<Pixels>) {
+        cx.update_window(h, |_, window, cx| {
+            window.dispatch_event(gpui_kit::PlatformInput::MouseDown(gpui_kit::MouseDownEvent { button: gpui_kit::MouseButton::Left, position: c, modifiers: Default::default(), click_count: 1, first_mouse: false }), cx);
+            window.dispatch_event(gpui_kit::PlatformInput::MouseUp(gpui_kit::MouseUpEvent { button: gpui_kit::MouseButton::Left, position: c, modifiers: Default::default(), click_count: 1 }), cx);
+        }).unwrap();
+        frame(cx, h);
+    }
+    /// A click on what a probe marks (the middle of it).
+    fn click(cx: &mut TestAppContext, h: AnyWindowHandle, name: &str) {
+        frame(cx, h);
+        let b = crate::ui::kit::PROBES.with(|p| p.borrow().get(name).copied()).unwrap_or_else(|| panic!("{name} not drawn"));
+        tap(cx, h, point(b.origin.x + b.size.width / 2., b.origin.y + b.size.height / 2.));
+    }
+    fn mark(w: &Workspace, path: &str, line: usize) -> Option<u8> { w.runx.view.borrow().marks.get(path).and_then(|m| m.iter().find(|x| x.0 == line - 1).map(|x| x.1)) }
+    fn last_term(cx: &mut TestAppContext, p: &Proj) -> (Option<String>, String) { cx.read(|cx| p.ws.read(cx).terms.last().map(|t| (t.cmd.clone(), t.surf.parser.screen().contents())).unwrap_or_default()) }
+    /// Tap the ▶ of a line, then Run in its menu.
+    fn run_line(cx: &mut TestAppContext, p: &Proj, line: usize) {
+        let at = gutter_at(cx, p, line, GutterColumn::Icons);
+        tap(cx, p.h, at);
+        assert!(cx.read(|cx| p.ws.read(cx).runx.menu.is_some()), "a tap on the ▶ of line {line} opens its menu");
+        click(cx, p.h, "runm-run");
+    }
+
+    /// Go: the ▶ beside each test (not a helper); a tap opens Run / Debug / Run with Coverage; Run runs exactly that
+    /// test (`go test -v -run '^TestAdd$' ./calc`) in a terminal tab on the project's machine with the project's Go (a
+    /// fake one, chosen in Settings → Runtimes there), and the ▶ shows it passed; a failing test's ▶ shows it failed;
+    /// a tap on the line number still toggles a breakpoint, and that line then shows the breakpoint.
+    #[gpui_kit::test]
+    fn go_tests_run_from_the_gutter_and_show_their_result(cx: &mut TestAppContext) {
+        let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let t = "package calc\n\nimport \"testing\"\n\nfunc TestAdd(t *testing.T) {}\n\nfunc TestSub(t *testing.T) {}\n\nfunc helper() {}\n";
+        let p = project(cx, "go", &[("go.mod", "module m\n"), ("calc/calc_test.go", t)], "calc/calc_test.go");
+        // the project's Go there: prints what it was asked, and a result as go test -v does
+        let bin = std::path::Path::new(&p.host).join(".fakego/bin/go");
+        exe(&bin, "#!/bin/sh\necho \"fake go $*\"\ncase \"$*\" in *TestSub*) echo '--- FAIL: TestSub (0.00s)'; exit 1;; esac\necho '--- PASS: TestAdd (0.00s)'\necho PASS\n");
+        crate::core::runtimes::set(&p.host, "go", Some(&bin.to_string_lossy())).unwrap();
+        let file = p.file.clone();
+        wait(cx, &p, "the ▶ of both tests", |w| mark(w, &file, 5) == Some(0) && mark(w, &file, 7) == Some(0));
+        assert!(cx.read(|cx| p.ws.read(cx).runx.view.borrow().marks[&file].len()) == 2, "no ▶ beside a helper");
+        let at = gutter_at(cx, &p, 5, GutterColumn::Icons);
+        tap(cx, p.h, at);
+        assert!(cx.read(|cx| p.ws.read(cx).runx.menu.is_some()), "a tap on the ▶ opens its menu");
+        for x in ["runm-run", "runm-debug", "runm-cover"] { assert!(crate::ui::kit::PROBES.with(|m| m.borrow().contains_key(x)), "{x}"); }
+        click(cx, p.h, "runm-run");
+        wait(cx, &p, "TestAdd passed", |w| mark(w, &file, 5) == Some(1));
+        let (cmd, out) = last_term(cx, &p);
+        assert_eq!(cmd.as_deref(), Some("go test -v -run '^TestAdd$' ./calc"));
+        assert!(out.contains("fake go test -v -run ^TestAdd$ ./calc"), "the project's Go ran it there: {out}");
+        assert!(cx.read(|cx| p.ws.read(cx).dbg.st.values().all(|s| s.bps.is_empty())), "the ▶ toggled no breakpoint");
+        run_line(cx, &p, 7);
+        wait(cx, &p, "TestSub failed", |w| mark(w, &file, 7) == Some(2) && mark(w, &file, 5) == Some(1));
+        // the line number: a breakpoint, which takes the ▶'s place on its line
+        let num = gutter_at(cx, &p, 5, GutterColumn::LineNumbers);
+        tap(cx, p.h, num);
+        assert!(cx.read(|cx| p.ws.read(cx).runx.menu.is_none()), "the line number is not the ▶");
+        wait(cx, &p, "the breakpoint's line shows no ▶", |w| w.dbg.st.values().any(|s| s.bps.iter().any(|b| b.line == 5)) && mark(w, &file, 5).is_none());
+        crate::core::dap::clear_bps(&p.host, None);
+        let _ = std::fs::remove_dir_all(&p.home.dir);
+    }
+
+    /// Rust: the ▶ of a #[test] runs `cargo test --package calc --lib -- tests::adds --exact` with the project's
+    /// toolchain there, and shows the result.
+    #[gpui_kit::test]
+    fn rust_tests_run_from_the_gutter(cx: &mut TestAppContext) {
+        let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let rs = "pub fn add() {}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn adds() {}\n}\n";
+        let p = project(cx, "rs", &[("Cargo.toml", "[package]\nname = \"calc\"\n"), ("src/lib.rs", rs)], "src/lib.rs");
+        let bin = std::path::Path::new(&p.host).join(".toolchain/bin/cargo");
+        exe(&bin, "#!/bin/sh\necho \"fake cargo $*\"\necho 'test tests::adds ... ok'\n");
+        // (the Rust runtime is a toolchain's rustc: its folder comes first on PATH, with cargo next to it)
+        exe(&bin.with_file_name("rustc"), "#!/bin/sh\necho rustc 1.80.0\n");
+        crate::core::runtimes::set(&p.host, "rust", Some(&bin.with_file_name("rustc").to_string_lossy())).unwrap();
+        let file = p.file.clone();
+        wait(cx, &p, "the ▶ of the test and its module", |w| mark(w, &file, 4) == Some(0) && mark(w, &file, 6) == Some(0));
+        let at = gutter_at(cx, &p, 6, GutterColumn::Icons);
+        tap(cx, p.h, at);
+        assert!(!crate::ui::kit::PROBES.with(|x| x.borrow().contains_key("runm-cover")), "coverage only for Go");
+        click(cx, p.h, "runm-run");
+        wait(cx, &p, "the test passed", |w| mark(w, &file, 6) == Some(1));
+        let (cmd, out) = last_term(cx, &p);
+        assert_eq!(cmd.as_deref(), Some("cargo test --package calc --lib -- tests::adds --exact"));
+        assert!(out.contains("fake cargo test"), "{out}");
+        let _ = std::fs::remove_dir_all(&p.home.dir);
+    }
+
+    /// Python: a pytest test runs `python -m pytest -rA path::test` with the project's virtualenv (a fake one, found
+    /// by itself: nothing chosen), a passing and a failing one show their results.
+    #[gpui_kit::test]
+    fn python_tests_run_from_the_gutter_with_the_virtualenv(cx: &mut TestAppContext) {
+        let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let py = "def test_ok():\n    pass\n\ndef test_bad():\n    assert False\n";
+        let p = project(cx, "py", &[("pyproject.toml", "[tool.pytest.ini_options]\n"), ("tests/test_x.py", py)], "tests/test_x.py");
+        let venv = std::path::Path::new(&p.host).join(".venv");
+        std::fs::create_dir_all(&venv).unwrap(); std::fs::write(venv.join("pyvenv.cfg"), "version = 3.12.0\n").unwrap();
+        exe(&venv.join("bin/python"), "#!/bin/sh\necho \"venv python $*\"\ncase \"$*\" in *test_bad*) echo 'FAILED tests/test_x.py::test_bad - assert False'; exit 1;; esac\necho 'PASSED tests/test_x.py::test_ok'\n");
+        let file = p.file.clone();
+        wait(cx, &p, "the ▶ of both tests", |w| mark(w, &file, 1) == Some(0) && mark(w, &file, 4) == Some(0));
+        run_line(cx, &p, 1);
+        wait(cx, &p, "test_ok passed", |w| mark(w, &file, 1) == Some(1));
+        run_line(cx, &p, 4);
+        wait(cx, &p, "test_bad failed", |w| mark(w, &file, 4) == Some(2));
+        let (cmd, out) = last_term(cx, &p);
+        assert_eq!(cmd.as_deref(), Some("python -m pytest -rA tests/test_x.py::test_bad"));
+        assert!(out.contains("venv python -m pytest"), "the project's virtualenv ran it: {out}");
+        let _ = std::fs::remove_dir_all(&p.home.dir);
+    }
+
+    /// A project on this Mac with the stand-in language helper (every language's, also Ruff's).
+    fn local(cx: &mut TestAppContext, name: &str, files: &[(&str, &str)], open: &str, settings: serde_json::Value) -> (AnyWindowHandle, Entity<Workspace>, String, String, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("tern-runui-local-{name}-{}", std::process::id())); let _ = std::fs::remove_dir_all(&dir); std::fs::create_dir_all(&dir).unwrap();
+        let root = std::fs::canonicalize(&dir).unwrap().to_string_lossy().to_string();
+        for (f, t) in files { let p = format!("{root}/{f}"); std::fs::create_dir_all(std::path::Path::new(&p).parent().unwrap()).unwrap(); std::fs::write(&p, t).unwrap(); }
+        let mut st = crate::uitests::state(json!([]), json!({})); st["projects"][0]["root"] = json!(root);
+        st["settings"]["autoSave"] = json!(false);
+        if let Some(o) = settings.as_object() { for (k, v) in o { st["settings"][k] = v.clone(); } }
+        let (h, ws) = crate::uitests::open(cx, st);
+        let bin = crate::core::lsp::fake::server(&format!("runui-{name}"));
+        cx.executor().allow_parking();
+        cx.update(|cx| ws.update(cx, |w, _| *w.lsp.test_bin.lock().unwrap() = Some(bin.clone())));
+        let file = format!("{root}/{open}");
+        cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.open_file(&file, window, cx))).unwrap(); frame(cx, h);
+        (h, ws, root, file, bin)
+    }
+    fn wait_local(cx: &mut TestAppContext, h: AnyWindowHandle, what: &str, f: impl Fn(&mut TestAppContext) -> bool) {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while std::time::Instant::now() < until { frame(cx, h); if f(cx) { return } std::thread::sleep(std::time::Duration::from_millis(30)); }
+        panic!("never happened: {what}");
+    }
+
+    /// ⌘S with "Organize imports on save" and "Reformat on save": the helper organizes the imports, then (Go: Tern has
+    /// no formatter of its own) the helper formats; the file is saved with both, the editor clean.
+    #[gpui_kit::test]
+    fn saving_organizes_imports_and_formats_with_the_helper(cx: &mut TestAppContext) {
+        let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let text = "package main\n\nimport \"UNSORTED\"\n\nfunc main() {}   \n";
+        let (h, ws, root, file, bin) = local(cx, "orgsave", &[("go.mod", "module m\n"), ("main.go", text)], "main.go", json!({"organizeImportsOnSave": true, "formatOnSave": true}));
+        wait_local(cx, h, "the helper has the file", |_| crate::core::lsp::fake::log(&bin).iter().any(|m| m["m"] == "textDocument/didOpen"));
+        cx.update(|cx| ws.update(cx, |w, cx| w.save_active(cx)));
+        wait_local(cx, h, "organized and formatted, saved", |_| std::fs::read_to_string(&file).is_ok_and(|t| t.contains("\"SORTED\"") && t.contains("func main() {}\n")));
+        assert!(!cx.read(|cx| ws.read(cx).editors.is_dirty(&file, cx)), "nothing left unsaved");
+        assert!(crate::core::lsp::fake::log(&bin).iter().any(|m| m["m"] == "textDocument/formatting"));
+        cx.update(|cx| ws.update(cx, |w, _| w.lsp.stop_root(None))); let _ = std::fs::remove_dir_all(&root); let _ = std::fs::remove_dir_all(bin.parent().unwrap());
+    }
+
+    /// Python: Ruff runs next to the type checker (a project with no other formatter); Show Context Actions asks both
+    /// (each helper's quick fixes in one menu, ui/langextra.rs).
+    #[gpui_kit::test]
+    fn ruff_runs_next_to_the_type_checker_and_offers_its_fixes(cx: &mut TestAppContext) {
+        let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let text = "x = oops\n";
+        let (h, ws, root, file, bin) = local(cx, "ruff", &[("requirements.txt", "requests\n"), ("a.py", text)], "a.py", json!({}));
+        wait_local(cx, h, "basedpyright's and Ruff's", |cx| { let r = cx.read(|cx| ws.read(cx).lsp.running(&root).into_iter().map(|x| x.0).collect::<Vec<_>>()); r.iter().any(|k| k.ends_with("::py")) && r.iter().any(|k| k.ends_with("::ruff")) });
+        assert!(cx.read(|cx| ws.read(cx).editors.docs[&file].state.read(cx).lsp().code_action_providers.iter().any(|p| p.id().as_ref() == "tern-lsp-extra")));
+        let st = cx.read(|cx| ws.read(cx).editors.docs[&file].state.clone());
+        cx.update_window(h, |_, window, cx| st.update(cx, |s, cx| { s.focus(window, cx); s.set_selected_range(5..5, cx); })).unwrap(); frame(cx, h);
+        wait_local(cx, h, "both have the file", |_| crate::core::lsp::fake::log(&bin).iter().filter(|m| m["m"] == "textDocument/didOpen").count() >= 2);
+        let before = crate::core::lsp::fake::log(&bin).iter().filter(|m| m["m"] == "textDocument/codeAction").count();
+        cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.run_keymap_action("ShowIntentionActions", window, cx))).unwrap();
+        wait_local(cx, h, "both asked for their fixes", |_| crate::core::lsp::fake::log(&bin).iter().filter(|m| m["m"] == "textDocument/codeAction").count() >= before + 2);
+        cx.update(|cx| ws.update(cx, |w, _| w.lsp.stop_root(None))); let _ = std::fs::remove_dir_all(&root); let _ = std::fs::remove_dir_all(bin.parent().unwrap());
+    }
+
+    /// The file tree's New menu has Go File… for a Go project; it puts `.go` in the name box, and the new file starts
+    /// with the package of the files next to it.
+    #[gpui_kit::test]
+    fn new_go_file_starts_with_its_package(cx: &mut TestAppContext) {
+        let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (h, ws, root, _file, bin) = local(cx, "newgo", &[("go.mod", "module m\n"), ("store/db.go", "package store\n"), ("README.md", "")], "README.md", json!({}));
+        cx.update(|cx| ws.update(cx, |w, cx| { w.files.menu = Some((vec![], point(px(40.), px(80.)))); cx.notify(); })); frame(cx, h);
+        assert!(crate::ui::kit::PROBES.with(|p| p.borrow().contains_key("fm-new-go")) && !crate::ui::kit::PROBES.with(|p| p.borrow().contains_key("fm-new-rs")), "Go File… for a Go project only");
+        let dir = format!("{root}/store");
+        cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.files_start_new_kind(&dir, ".go", window, cx))).unwrap(); frame(cx, h);
+        let input = cx.read(|cx| match ws.read(cx).files.edit.as_ref() { Some(crate::ui::files::Edit::New { input, .. }) => input.clone(), _ => panic!("the name box") });
+        assert_eq!(cx.read(|cx| input.read(cx).value().to_string()), ".go");
+        cx.update_window(h, |_, window, cx| { input.update(cx, |s, cx| s.set_value("cache.go".to_string(), window, cx)); ws.update(cx, |w, cx| w.files_commit(window, cx)); }).unwrap(); frame(cx, h);
+        assert_eq!(std::fs::read_to_string(format!("{dir}/cache.go")).unwrap(), "package store\n");
+        let _ = std::fs::remove_dir_all(&root); let _ = std::fs::remove_dir_all(bin.parent().unwrap());
+    }
+}

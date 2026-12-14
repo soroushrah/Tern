@@ -239,7 +239,10 @@ pub fn host_call(a: &Value) -> Result<Value, String> {
             json!(local_put(&srcs, a["dir"].as_str().unwrap_or(""), a["move"].as_bool().unwrap_or(false))?)
         }
         "dirs" => json!(dirs(a["root"].as_str().unwrap_or(""))),
-        "new_file" => { new_file(a["path"].as_str().unwrap_or(""))?; json!(true) }
+        "new_file" => { let p = a["path"].as_str().unwrap_or(""); new_file(p)?;
+            // (0.9.1) a new Go file starts with its package line (made here, from the files next to it)
+            if a["template"].as_bool() == Some(true) { if let Some(t) = super::runnables::template_for(p) { let _ = std::fs::write(p, t); } }
+            json!(true) }
         "new_dir" => { new_dir(a["path"].as_str().unwrap_or(""))?; json!(true) }
         "rename" => { rename(a["from"].as_str().unwrap_or(""), a["to"].as_str().unwrap_or(""))?; json!(true) }
         "trash" => { let ps: Vec<String> = serde_json::from_value(a["paths"].clone()).unwrap_or_default(); json!(trash(&ps)?) }

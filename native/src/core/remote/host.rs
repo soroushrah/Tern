@@ -456,7 +456,10 @@ async fn handle(inner: &Arc<Inner>, guest: &str, no: u64, tx: &mpsc::UnboundedSe
             // written in place, as before 0.6.0 (links, permissions, Finder tags and the file's identity stay)
             let l = file_lock(&path); let _one = l.lock().unwrap_or_else(|e| e.into_inner());
             may_write(&path, &text, base.as_deref())?;
-            fsx::write_file(&path, &text)
+            fsx::write_file(&path, &text)?;
+            // (0.9.1) Local History keeps the saved version here (the device sends nothing more)
+            crate::core::localhistory::snapshot_later(&path, Some(text), "Saved", "");
+            Ok(())
         }).await?; json!(true) }
         Op::GitStatus { root } => json!(blocking(move || Ok(fsx::git_status(&root))).await?),
         Op::GitBranch { root } => json!(blocking(move || Ok(fsx::git_branch(&root))).await?),
@@ -1682,24 +1685,35 @@ pub fn call(f: &str, a: &serde_json::Value) -> Result<serde_json::Value, String>
             // (moved: true only when the old paths are kept here now; the device empties its old fields only then)
             let moved = (!jh.is_empty() || !ah.is_empty()) && crate::core::runtimes::migrate_in(&crate::core::runtimes::file(), &root, Some(&jh), Some(&ah));
             json!(crate::core::runtimes::Report { moved, ..crate::core::runtimes::report(&root, ("", "")) }) }
+        // (0.9.1) the Add Package dialog's search, looked up from here
+        "pkg_search" => crate::core::pkgsearch::host_call(a)?,
+        // (0.9.1) debugging: the project's debug session runs here; devices show it and send commands (core/dap.rs)
+        "dap" => crate::core::dap::host_call(a)?,
         "runtimes_set" => { let p = s("path"); crate::core::runtimes::set(&s("root"), &s("kind"), Some(p.as_str()).filter(|p| !p.is_empty()))?; json!(true) }
         "run_info" => { let root = s("root"); json!([files::run::project_info_impl(&root), crate::core::runtimes::toolchain(&root, &s("jh"), &s("ah")), crate::core::tasks::detect_tasks(&root)]) }
         "checkpoint_create" => json!(files::agents::checkpoint_create(s("cwd"), s("label"))),
         "checkpoint_restore" => json!(files::agents::checkpoint_restore(s("cwd"), s("sha"))?),
         "checkpoint_files" => json!(files::agents::checkpoint_files(s("cwd"), s("before"), a["after"].as_str().map(str::to_string))?),
-        "lsp_server" => { let (lang, root) = (s("lang"), s("root")); let st = crate::core::lsp_recipes::find(&lang, &root, &s("java_home"))?; json!([st.bin, st.args, st.init, st.settings]) }
+        "lsp_server" => { let (lang, root) = (s("lang"), s("root")); let st = crate::core::lsp_recipes::find(&lang, &root, &s("java_home"))?; json!([st.bin, st.args, st.init, st.settings, st.note, st.rt]) }
+        // (0.9.1) the runtimes the project's helpers would use now (a choice changed: the window offers a restart)
+        "lsp_runtime" => { let root = s("root"); let groups: Vec<String> = serde_json::from_value(a["groups"].clone()).unwrap_or_default();
+            json!(groups.iter().map(|g| (g.clone(), crate::core::lsp_recipes::runtime_choice(&root, g).map(|(k, v)| { let l = crate::core::lsp_recipes::runtime_label(&k, v.as_deref()); (k, v, l) }))).collect::<std::collections::HashMap<_, _>>()) }
         // (0.8.4) language helpers set up here, Laravel LSP for this machine's Laravel projects, Settings' list
         "lsp_extras" => json!(crate::core::lsp_recipes::extra_groups(&s("root"), &s("path"))),
         // whether the project has a formatter of its own here (else Reformat Code uses the language helper)
+        // (0.9.1) what a ▶ of the editor's gutter runs here (a test, a program): its command and debug configuration
+        "runnable_spec" => crate::core::runnables::host_call(a)?,
         "formatter_here" => json!(files::formatters::formatter_for(std::path::Path::new(&s("root")), std::path::Path::new(&s("path"))).map(|x| x.0)),
         "lsp_install" => json!(crate::core::lsp_recipes::install_start(&s("group"))?),
         "lsp_install_state" => json!(crate::core::lsp_recipes::install_state(&s("group"))),
-        "lsp_install_cancel" => { crate::core::lsp_recipes::install_cancel(&s("group")); json!(true) }
+        "lsp_install_cancel" => { if b("force") { crate::core::lsp_recipes::install_cancel_now(&s("group")); } else { crate::core::lsp_recipes::install_cancel(&s("group")); } json!(true) }
         "lsp_report" => crate::core::lsp_recipes::report(&s("root"), &s("java_home")),
         // ⌘-click without a server (Composer's rules, imports) and a file's structure, read here
         "lsp_resolve" => { let (root, path) = (s("root"), s("path")); let text = a["text"].as_str().map(str::to_string).or_else(|| std::fs::read_to_string(&path).ok()).unwrap_or_default();
             json!(crate::core::resolve::at(&root, &path, &text, a["line"].as_u64().unwrap_or(0) as u32, a["col"].as_u64().unwrap_or(0) as u32)) }
-        "outline" => json!(crate::core::outline::outline_here(&s("path"), a["text"].as_str())?),
+        "outline" => json!(crate::core::outline::outline_kept(&s("path"), a["text"].as_str())?),
+        // (0.9.1) a file's structure after an edit of the unsaved text this machine was given (only the edit comes)
+        "outline_edit" => json!(crate::core::outline::outline_edit(&s("path"), &s("base"), a["start"].as_u64().unwrap_or(0) as usize, a["end"].as_u64().unwrap_or(0) as usize, a["text"].as_str().unwrap_or(""))?),
         // the language features of a project worked on from another machine, done here (core/lsp_files.rs)
         "lsp_edit" => { let p = s("path"); let edits: Vec<lsp_types::TextEdit> = serde_json::from_value(a["edits"].clone()).map_err(|e| e.to_string())?;
             let l = file_lock(&p); let _one = l.lock().unwrap_or_else(|e| e.into_inner()); json!(crate::core::lsp_files::edit_here(&p, &edits)?) }
@@ -1729,10 +1743,14 @@ pub fn call(f: &str, a: &serde_json::Value) -> Result<serde_json::Value, String>
         // (0.8.2) Search Everywhere ranked here: the device sends the query and gets the top rows (the list stays here,
         // kept up to date by this machine's watcher while someone searches)
         "find_rank" => { let root = s("root"); let _ = crate::core::fswatch::watch_guest(&root); crate::core::fswatch::drop_idle(std::time::Duration::from_secs(300));
-            let ask: crate::core::findex::Ask = serde_json::from_value(a["ask"].clone()).unwrap_or_default(); crate::core::findex::rank(&root, b("include"), &ask) }
+            let ask: crate::core::findex::Ask = serde_json::from_value(a["ask"].clone()).unwrap_or_default(); crate::core::findex::rank(&root, crate::core::findex::Scope::from_args(a), &ask) }
         // (0.8.2) Find / Replace in Files run here, read page by page
         // (this machine's own callers; a device's calls are answered in `handle`, as that device)
         f if crate::core::textfind::HOST_CALLS.contains(&f) => crate::core::textfind::host_call("", f, a)?,
+        // (0.9.1) the editor's change bars, staging a change, blame; Local History; the project's snippets (done here)
+        f if crate::core::gitlines::HOST_CALLS.contains(&f) => crate::core::gitlines::host_call(a)?,
+        f if crate::core::localhistory::HOST_CALLS.contains(&f) => crate::core::localhistory::host_call(a)?,
+        f if crate::core::snippets::HOST_CALLS.contains(&f) => crate::core::snippets::host_call(a)?,
         _ => return Err(format!("Tern on the other Mac does not know \"{f}\" (update both Macs to the same version)")),
     })
 }

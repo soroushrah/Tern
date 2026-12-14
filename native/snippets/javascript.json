@@ -1,0 +1,11 @@
+{
+  "Log to the console": { "prefix": "log", "body": "console.log(${1:$TM_SELECTED_TEXT});$0", "description": "console.log" },
+  "Function": { "prefix": "function", "body": ["function ${1:name}(${2:params}) {", "\t$TM_SELECTED_TEXT$0", "}"], "description": "Function" },
+  "if": { "prefix": "if", "body": ["if (${1:condition}) {", "\t$TM_SELECTED_TEXT$0", "}"], "description": "if" },
+  "if / else": { "prefix": "ifelse", "body": ["if (${1:condition}) {", "\t$TM_SELECTED_TEXT$2", "} else {", "\t$0", "}"], "description": "if / else" },
+  "for": { "prefix": "for", "body": ["for (let ${1:i} = 0; ${1:i} < ${2:array}.length; ${1:i}++) {", "\tconst ${3:element} = ${2:array}[${1:i}];", "\t$TM_SELECTED_TEXT$0", "}"], "description": "for loop" },
+  "for…of": { "prefix": "forof", "body": ["for (const ${1:item} of ${2:items}) {", "\t$TM_SELECTED_TEXT$0", "}"], "description": "for…of loop" },
+  "try / catch": { "prefix": "trycatch", "body": ["try {", "\t$TM_SELECTED_TEXT$1", "} catch (${2:error}) {", "\t$0", "}"], "description": "try / catch" },
+  "import": { "prefix": "import", "body": "import { $2 } from '${1:module}';$0", "description": "import" },
+  "setTimeout": { "prefix": "settimeout", "body": ["setTimeout(() => {", "\t$TM_SELECTED_TEXT$0", "}, ${1:1000});"], "description": "setTimeout" }
+}

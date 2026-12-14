@@ -13,8 +13,70 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::*};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
-/// Folders never listed (as before: build output, dependencies, git's own).
-pub const NEVER: [&str; 8] = [".git", "node_modules", "target", "dist", "build", ".next", ".idea", ".DS_Store"];
+/// Folders never listed, anywhere in a project (version control, build output, caches; as JetBrains leaves them out).
+pub const NEVER: [&str; 22] = [".git", ".hg", ".svn", "target", "dist", "build", "out", ".next", ".nuxt", ".svelte-kit", ".turbo", ".parcel-cache", ".cache", "coverage", ".idea", ".vscode-test", "__pycache__", ".pytest_cache", ".mypy_cache", ".gradle", "DerivedData", ".DS_Store"];
+/// Folders never listed, by their place in the project (Laravel's caches).
+pub const NEVER_AT: [&str; 2] = ["storage/framework", "bootstrap/cache"];
+/// The dependency folders of every language (Composer / Go / Bundler / a Cargo vendor, npm, Python's virtualenvs,
+/// CocoaPods): listed only with "Include libraries" (JetBrains' Project and Libraries), .gitignore or not.
+pub const LIBS: [&str; 5] = ["vendor", "node_modules", ".venv", "venv", "Pods"];
+
+/// (0.9.1) What a search looks at: every file of the project, the ones .gitignore lists too (as JetBrains: component
+/// packages installed into the project are found), but never the folders above; `libs`: with the dependency folders;
+/// `gitignore`: Settings → Editor → "Skip files listed in .gitignore" (VS Code's way).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct Scope { #[serde(default)] pub libs: bool, #[serde(default)] pub gitignore: bool }
+static SKIP_GITIGNORED: AtomicBool = AtomicBool::new(false);
+/// This machine's own "Skip files listed in .gitignore" (the window sets it from Settings): for what is asked without a
+/// scope (an older device, ⌘B's fallback).
+pub fn set_skip_gitignored(on: bool) { SKIP_GITIGNORED.store(on, Relaxed); }
+impl Scope {
+    /// The scope of a window here: Include libraries ticked or not, and Settings' choice.
+    pub fn of(libs: bool) -> Scope { Scope { libs, gitignore: SKIP_GITIGNORED.load(Relaxed) } }
+    /// What an older Tern's "Include vendor & ignored files" means now (asked by an older device, or no scope given):
+    /// on, everything with the libraries; off, the default.
+    pub fn of_old(include: bool) -> Scope { if include { Scope { libs: true, gitignore: false } } else { Scope::of(false) } }
+    /// The old flag for an older Tern on the other machine: on whenever this scope would show ignored files.
+    pub fn old_flag(&self) -> bool { !self.gitignore || self.libs }
+    /// A call's scope: its own, or from the old flag.
+    pub fn from_args(a: &Value) -> Scope { serde_json::from_value(a["scope"].clone()).unwrap_or_else(|_| Scope::of_old(a["include"].as_bool().unwrap_or(false))) }
+    /// Whether a folder (`rel` to the project) is left out whatever .gitignore says.
+    pub fn skips_dir(&self, name: &str, rel: &str) -> bool {
+        NEVER.contains(&name) || (!self.libs && LIBS.contains(&name)) || NEVER_AT.iter().any(|n| rel == *n || rel.ends_with(&format!("/{n}")))
+    }
+    /// Whether a path (relative to the project) is in a folder left out.
+    pub fn skips_path(&self, rel: &str) -> bool {
+        let segs: Vec<&str> = rel.split('/').collect();
+        (0..segs.len()).any(|i| { let (name, upto) = (segs[i], segs[..=i].join("/")); (i + 1 < segs.len() || name == ".DS_Store") && self.skips_dir(name, &upto) })
+    }
+}
+/// (an older caller's "with ignored files" flag)
+impl From<bool> for Scope { fn from(include: bool) -> Scope { Scope::of_old(include) } }
+/// Whether a path (relative) is inside a dependency folder.
+pub fn in_libs(rel: &str) -> bool { let mut it = rel.split('/').peekable(); while let Some(s) = it.next() { if it.peek().is_some() && LIBS.contains(&s) { return true } } false }
+
+/// The walks that list a scope's files under `dir` (a folder of the project `root`): one; with .gitignore respected and
+/// the libraries asked for, a second one for the library folders (.gitignore usually lists them).
+pub fn walkers(dir: &std::path::Path, root: &str, sc: Scope, keep: impl Fn(&ignore::DirEntry) -> bool + Send + Sync + Clone + 'static) -> Vec<ignore::WalkBuilder> {
+    // (the first of two walks leaves the library folders to the second one)
+    let one = |respect: bool, only_libs: bool, no_libs: bool| {
+        let mut b = ignore::WalkBuilder::new(dir);
+        if !respect { b.standard_filters(false); }
+        b.hidden(false);
+        let (root, keep) = (root.trim_end_matches('/').to_string(), keep.clone());
+        b.filter_entry(move |e| {
+            let rel = e.path().to_str().and_then(|p| rel_of(&root, p)).unwrap_or("");
+            let name = e.file_name().to_str().unwrap_or("");
+            if name == ".DS_Store" { return false }
+            let is_dir = e.file_type().is_some_and(|t| t.is_dir());
+            if is_dir && e.depth() > 0 && (sc.skips_dir(name, rel) || (no_libs && LIBS.contains(&name))) { return false }
+            if only_libs && !is_dir && !in_libs(rel) { return false }
+            keep(e)
+        });
+        b
+    };
+    if sc.gitignore && sc.libs { vec![one(true, false, true), one(false, true, false)] } else { vec![one(sc.gitignore, false, false)] }
+}
 /// The most files and symbols kept per project (memory stays bounded; the window says when a limit was reached).
 pub const MAX_FILES: usize = 1_000_000;
 pub const MAX_SYMS: usize = 4_000_000;
@@ -43,7 +105,7 @@ struct Syms { by_file: BTreeMap<Box<str>, FileSyms>, count: usize, capped: bool 
 
 pub struct Index {
     root: String,
-    include: bool,
+    scope: Scope,
     /// relative paths, sorted (a folder's files are one range)
     files: RwLock<BTreeSet<Box<str>>>,
     files_ready: AtomicBool,
@@ -68,22 +130,15 @@ pub struct Index {
     gone: AtomicBool,
 }
 
-type Key = (String, bool);
+type Key = (String, Scope);
 static INDEXES: Mutex<Option<HashMap<Key, Arc<Index>>>> = Mutex::new(None);
 
-fn walker(dir: &std::path::Path, include: bool, keep: impl Fn(&ignore::DirEntry) -> bool + Send + Sync + 'static) -> ignore::WalkBuilder {
-    let mut b = ignore::WalkBuilder::new(dir);
-    b.hidden(false);
-    if include { b.standard_filters(false); }
-    b.filter_entry(move |e| !NEVER.iter().any(|n| e.file_name() == *n) && keep(e));
-    b
-}
 fn from(s: &str) -> (std::ops::Bound<&str>, std::ops::Bound<&str>) { (std::ops::Bound::Included(s), std::ops::Bound::Unbounded) }
 fn rel_of<'a>(root: &str, p: &'a str) -> Option<&'a str> { p.strip_prefix(root).map(|r| r.trim_start_matches('/')) }
 
 impl Index {
-    fn new(root: &str, include: bool, foreign: bool) -> Arc<Index> {
-        Arc::new(Index { root: root.to_string(), include, files: Default::default(), files_ready: AtomicBool::new(false), files_capped: AtomicBool::new(false), error: Mutex::new(None), building: AtomicBool::new(false),
+    fn new(root: &str, scope: Scope, foreign: bool) -> Arc<Index> {
+        Arc::new(Index { root: root.to_string(), scope, files: Default::default(), files_ready: AtomicBool::new(false), files_capped: AtomicBool::new(false), error: Mutex::new(None), building: AtomicBool::new(false),
             built: Mutex::new((Instant::now(), None)), syms: Default::default(), sym_state: AtomicU8::new(0), sym_dirty: Mutex::new(vec![]), pending: Mutex::new(vec![]), rescan: AtomicBool::new(false),
             updating: AtomicBool::new(false), used: Mutex::new(Instant::now()), foreign, generation: AtomicU64::new(0), gone: AtomicBool::new(false) })
     }
@@ -107,7 +162,7 @@ impl Index {
             let out: Arc<Mutex<Vec<Box<str>>>> = Arc::new(Mutex::new(Vec::new()));
             let capped = Arc::new(AtomicBool::new(false));
             let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(8);
-            walker(std::path::Path::new(&root), ix.include, |_| true).threads(threads).build_parallel().run(|| {
+            for mut w in walkers(std::path::Path::new(&root), &root, ix.scope, |_| true) { w.threads(threads).build_parallel().run(|| {
                 let (out, capped, root, ix2) = (out.clone(), capped.clone(), root.clone(), ix.clone());
                 // each walker thread's batch; what is left goes in when the thread is done (Drop)
                 let mut mine = Flush { mine: Vec::with_capacity(1024), out: out.clone() };
@@ -125,7 +180,7 @@ impl Index {
                     }
                     WalkState::Continue
                 })
-            });
+            }); }
             let list = std::mem::take(&mut *out.lock().unwrap());
             if ix.generation.load(Acquire) != generation { ix.building.store(false, Release); return }
             let set: BTreeSet<Box<str>> = list.into_iter().collect();
@@ -226,7 +281,7 @@ impl Index {
         for p in paths {
             let Some(rel) = rel_of(&self.root, p) else { continue };
             if rel.is_empty() || !p[self.root.len()..].starts_with('/') { continue }
-            if rel.split('/').any(|seg| NEVER.contains(&seg)) { continue }
+            if self.scope.skips_path(rel) { continue }
             let name = rel.rsplit('/').next().unwrap_or(rel);
             // the rules of what is listed changed: read everything again
             if name == ".gitignore" || name == ".ignore" { self.rescan.store(true, Release); return }
@@ -241,10 +296,10 @@ impl Index {
             let start = self.listed_ancestor(&rel);
             let (r1, root2) = (rel.clone(), self.root.clone());
             let base = if start.is_empty() { self.root.clone() } else { format!("{}/{start}", self.root) };
-            let found: Vec<Box<str>> = walker(std::path::Path::new(&base), self.include, move |e| {
+            let found: Vec<Box<str>> = walkers(std::path::Path::new(&base), &self.root, self.scope, move |e| {
                 let Some(q) = e.path().to_str().and_then(|p| rel_of(&root2, p)) else { return false };
                 q == r1 || r1.starts_with(&format!("{q}/")) || q.starts_with(&format!("{r1}/"))
-            }).build().flatten().filter(|e| e.file_type().is_some_and(|t| t.is_file())).filter_map(|e| e.path().to_str().and_then(|p| rel_of(&self.root, p)).map(Box::from)).filter(|q: &Box<str>| **q == *rel || q.starts_with(&format!("{rel}/"))).collect();
+            }).into_iter().flat_map(|w| w.build().flatten()).filter(|e| e.file_type().is_some_and(|t| t.is_file())).filter_map(|e| e.path().to_str().and_then(|p| rel_of(&self.root, p)).map(Box::from)).filter(|q: &Box<str>| **q == *rel || q.starts_with(&format!("{rel}/"))).collect();
             let mut f = self.files.write().unwrap();
             let under = format!("{rel}/");
             // (sorted: everything that starts with `rel` is one run; "a.py" and "a-b" sit among "a" and "a/…")
@@ -287,8 +342,10 @@ fn log_time(what: &str, root: &str, n: usize, t0: Instant) {
     if std::env::var("TERN_FINDEX_LOG").is_ok() { eprintln!("findex: {what} of {root}: {n} in {:?}", t0.elapsed()); }
 }
 
-/// The lists of a project (made and read in the background the first time). `include`: with ignored files (vendor).
-pub fn get(root: &str, include: bool) -> Arc<Index> {
+/// The lists of a project (made and read in the background the first time), for a scope (each its own list: the one
+/// with the libraries is made the first time it is asked for).
+pub fn get(root: &str, scope: impl Into<Scope>) -> Arc<Index> {
+    let scope: Scope = scope.into();
     let root = root.trim_end_matches('/').to_string();
     let ix = {
         let mut g = INDEXES.lock().unwrap();
@@ -296,7 +353,7 @@ pub fn get(root: &str, include: bool) -> Arc<Index> {
         // projects no one searched for a while are forgotten (here, and every minute by the sweeper)
         m.retain(|_, ix| { let keep = ix.used.lock().unwrap().elapsed() < IDLE; if !keep { ix.end(); } keep });
         sweeper();
-        m.entry((root.clone(), include)).or_insert_with(|| Index::new(&root, include, false)).clone()
+        m.entry((root.clone(), scope)).or_insert_with(|| Index::new(&root, scope, false)).clone()
     };
     *ix.used.lock().unwrap() = Instant::now();
     if ix.foreign { return ix }
@@ -402,6 +459,24 @@ fn sym_score(m: &mut Matcher, pat: &Pattern, q: &str, name: &str, buf: &mut Vec<
     Some(s - (name.len() as i64).min(60) / 4)
 }
 
+/// (0.9.1) Where the query's letters are in `hay`: character places (sorted), for the window to show them bold; none
+/// without a query. Computed only for the rows sent.
+fn hl_of(m: &mut Matcher, pat: &Pattern, hay: &str, buf: &mut Vec<char>) -> Vec<u32> {
+    if pat.atoms.is_empty() { return vec![] }
+    let mut idx = vec![];
+    let u = Utf32Str::new(hay, buf);
+    let bytes = matches!(u, Utf32Str::Ascii(_)) && !hay.is_ascii();
+    if pat.indices(u, m, &mut idx).is_none() { return vec![] }
+    idx.sort_unstable(); idx.dedup();
+    if hay.is_ascii() { return idx }
+    // (a name whose graphemes all start with ASCII letters: the matcher counted its bytes)
+    if bytes { return hay.char_indices().enumerate().filter(|(_, (b, _))| idx.binary_search(&(*b as u32)).is_ok()).map(|(c, _)| c as u32).collect() }
+    // the matcher counted graphemes (their first characters, in `buf`): each one's character place
+    let mut map = Vec::with_capacity(buf.len()); let mut k = 0;
+    for (ci, c) in hay.chars().enumerate() { if k < buf.len() && c == buf[k] { map.push(ci as u32); k += 1; } }
+    idx.into_iter().filter_map(|g| map.get(g as usize).copied()).collect()
+}
+
 /// The best `n` of a list: (score, a shorter key first on equal scores).
 struct Top<T> { n: usize, heap: BinaryHeap<std::cmp::Reverse<(i64, std::cmp::Reverse<usize>, u64, T)>>, seq: u64 }
 impl<T: Ord> Top<T> {
@@ -423,8 +498,8 @@ thread_local! {
 
 /// Search Everywhere's answer for one query: the rows of the asked tab (paths relative to the project), and whether
 /// the lists are still being read.
-pub fn rank(root: &str, include: bool, ask: &Ask) -> Value {
-    let ix = get(root, include);
+pub fn rank(root: &str, scope: Scope, ask: &Ask) -> Value {
+    let ix = get(root, scope);
     rank_in(&ix, ask)
 }
 pub fn rank_in(ix: &Arc<Index>, ask: &Ask) -> Value {
@@ -444,7 +519,7 @@ pub fn rank_in(ix: &Arc<Index>, ask: &Ask) -> Value {
     // recently opened files (the window's list): no index needed
     let recent: Vec<Value> = if nr > 0 { PATHS.with(|m| { let m = &mut *m.borrow_mut(); let mut top = Top::new(nr);
         for (i, r) in ask.recent.iter().enumerate() { if let Some(s) = file_score(m, &pat, last, &qn, r, &Boost { open: vec![], recent: vec![], dir: None }, &mut buf) { top.push(s * 4 - i as i64, 0, r.clone()); } }
-        top.into_sorted().into_iter().map(|p| json!({"path": p})).collect() }) } else { vec![] };
+        top.into_sorted().into_iter().map(|p| { let hl = hl_of(m, &pat, &p, &mut buf); json!({"path": p, "hl": hl}) }).collect() }) } else { vec![] };
     let files: Vec<Value> = if nf > 0 && ix.ready() { PATHS.with(|m| {
         let m = &mut *m.borrow_mut(); let mut top: Top<Box<str>> = Top::new(nf);
         let f = ix.files.read().unwrap();
@@ -454,7 +529,7 @@ pub fn rank_in(ix: &Arc<Index>, ask: &Ask) -> Value {
             for p in f.iter().take(nf * 2) { top.push(0, p.len(), p.clone()); }
         } else { for p in f.iter() { if let Some(s) = file_score(m, &pat, last, &qn, p, &b, &mut buf) { top.push(s, p.len(), p.clone()); } } }
         let mut seen = std::collections::HashSet::new();
-        top.into_sorted().into_iter().filter(|p| seen.insert(p.clone())).map(|p| json!({"path": &*p})).collect() }) } else { vec![] };
+        top.into_sorted().into_iter().filter(|p| seen.insert(p.clone())).map(|p| { let hl = hl_of(m, &pat, &p, &mut buf); json!({"path": &*p, "hl": hl}) }).collect() }) } else { vec![] };
     let st = ix.sym_state.load(Acquire);
     let (classes, syms): (Vec<Value>, Vec<Value>) = if (nc > 0 || ns > 0) && st == 2 && !pat.atoms.is_empty() {
         let s = ix.syms.read().unwrap();
@@ -484,8 +559,9 @@ pub fn rank_in(ix: &Arc<Index>, ask: &Ask) -> Value {
         };
         let mut tc: Top<Item> = Top::new(nc); let mut ts: Top<Item> = Top::new(ns);
         for (c, o) in parts { for (sc, l, it) in c { tc.push(sc, l, it); } for (sc, l, it) in o { ts.push(sc, l, it); } }
-        let row = |(name, line, kind, path): Item| json!({"name": name, "kind": super::symscan::kind_name(kind), "path": path, "line": line});
-        (tc.into_sorted().into_iter().map(row).collect(), ts.into_sorted().into_iter().map(row).collect())
+        NAMES.with(|m| { let m = &mut *m.borrow_mut(); let mut buf = Vec::new();
+            let mut row = |(name, line, kind, path): Item| { let hl = hl_of(m, &pat, name, &mut buf); json!({"name": name, "kind": super::symscan::kind_name(kind), "path": path, "line": line, "hl": hl}) };
+            (tc.into_sorted().into_iter().map(&mut row).collect(), ts.into_sorted().into_iter().map(&mut row).collect()) })
     } else { (vec![], vec![]) };
     let err = ix.error.lock().unwrap().clone();
     let state = if err.is_some() { "error" } else if ix.ready() { "ready" } else { "indexing" };
@@ -500,7 +576,7 @@ pub fn rank_in(ix: &Arc<Index>, ask: &Ask) -> Value {
 /// for the window's thread.
 pub fn definitions(root: &str, name: &str, max: usize) -> Vec<(String, u32, &'static str)> {
     if name.is_empty() { return vec![] }
-    let ix = get(root, false);
+    let ix = get(root, Scope::of(false));
     ix.want_syms();
     let t0 = Instant::now();
     while ix.sym_state.load(Acquire) != 2 {
@@ -529,17 +605,19 @@ static FOREIGN: Mutex<Option<HashMap<Key, (Instant, Arc<Index>)>>> = Mutex::new(
 
 /// Search Everywhere's answer for a project here or on another machine (that machine ranks; an older Tern there
 /// sends its whole lists once, ranked here). Waits: not for the window's thread.
-pub fn rank_any(root: &str, include: bool, ask: &Ask) -> Result<Value, String> {
-    if !super::remote::is_remote(root) { return Ok(rank(root, include, ask)) }
-    match super::remote::call(root, "find_rank", json!({"root": root, "include": include, "ask": ask})) {
+pub fn rank_any(root: &str, scope: Scope, ask: &Ask) -> Result<Value, String> {
+    if !super::remote::is_remote(root) { return Ok(rank(root, scope, ask)) }
+    // (the scope for this Tern there; the old flag, closest to it, for an older one)
+    let include = scope.old_flag();
+    match super::remote::call(root, "find_rank", json!({"root": root, "include": include, "scope": scope, "ask": ask})) {
         Ok(v) => Ok(v),
         Err(e) if e.contains("does not know") => {
-            let key = (root.to_string(), include);
+            let key = (root.to_string(), scope);
             let have = FOREIGN.lock().unwrap().as_ref().and_then(|m| m.get(&key)).filter(|(t, _)| t.elapsed() < Duration::from_secs(120)).map(|x| x.1.clone());
             let ix = match have { Some(ix) => ix, None => {
                 let v = super::remote::call(root, "index", json!({"root": root, "include": include}))?;
                 let host_root = super::remote::split(root).map(|x| x.1.to_string()).unwrap_or_default();
-                let ix = Index::new(&host_root, include, true);
+                let ix = Index::new(&host_root, scope, true);
                 { let mut f = ix.files.write().unwrap(); for p in v["files"].as_array().into_iter().flatten().filter_map(|x| x.as_str()) { if let Some(r) = rel_of(&host_root, p) { f.insert(r.into()); } } }
                 { let mut s = ix.syms.write().unwrap(); let mut by: BTreeMap<Box<str>, Vec<(String, u8, u32)>> = BTreeMap::new();
                     for x in v["syms"].as_array().into_iter().flatten() { let (Some(p), Some(n)) = (x["path"].as_str(), x["name"].as_str()) else { continue }; let Some(r) = rel_of(&host_root, p) else { continue };
@@ -555,6 +633,30 @@ pub fn rank_any(root: &str, include: bool, ask: &Ask) -> Result<Value, String> {
     }
 }
 
+/// (0.9.1) The chat's @ list: the project's files ranked for what follows the @ (the top `ask.n`, each with where the
+/// letters are), where the project is: here (in the background: not for the window's thread), or on the machine that
+/// has it (only the top rows come to the device). An older Tern there: its whole file list, as before, once (kept two
+/// minutes), ranked here.
+pub fn mention_any(root: &str, scope: Scope, ask: &Ask) -> Result<Value, String> {
+    let ask = Ask { tab: "files".into(), ..ask.clone() };
+    if !super::remote::is_remote(root) { return Ok(rank(root, scope, &ask)) }
+    match super::remote::call(root, "find_rank", json!({"root": root, "include": scope.old_flag(), "scope": scope, "ask": ask})) {
+        Err(e) if e.contains("does not know") => {
+            let key = (format!("@{root}"), scope);
+            let have = FOREIGN.lock().unwrap().as_ref().and_then(|m| m.get(&key)).filter(|(t, _)| t.elapsed() < Duration::from_secs(120)).map(|x| x.1.clone());
+            let ix = match have { Some(ix) => ix, None => {
+                let ix = Index::new(root, scope, true);
+                { let mut f = ix.files.write().unwrap(); for p in super::files::search_files(root, 200_000) { if let Some(r) = rel_of(root, &p) { f.insert(r.into()); } } }
+                ix.files_ready.store(true, Release);
+                FOREIGN.lock().unwrap().get_or_insert_with(HashMap::new).insert(key, (Instant::now(), ix.clone())); sweeper();
+                ix
+            } };
+            Ok(rank_in(&ix, &ask))
+        }
+        r => r,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -564,7 +666,7 @@ mod tests {
         for (p, t) in files { let f = d.join(p); std::fs::create_dir_all(f.parent().unwrap()).unwrap(); std::fs::write(f, t).unwrap(); }
         std::fs::canonicalize(&d).unwrap().to_string_lossy().to_string()
     }
-    fn wait_ready(root: &str, inc: bool) -> Arc<Index> { let ix = get(root, inc); for _ in 0..500 { if ix.ready() { break } std::thread::sleep(Duration::from_millis(10)); } ix }
+    fn wait_ready(root: &str, sc: Scope) -> Arc<Index> { let ix = get(root, sc); for _ in 0..500 { if ix.ready() { break } std::thread::sleep(Duration::from_millis(10)); } ix }
     fn paths(v: &Value, k: &str) -> Vec<String> { v[k].as_array().unwrap().iter().map(|x| x["path"].as_str().unwrap().to_string()).collect() }
     fn ask(q: &str, tab: &str) -> Ask { Ask { q: q.into(), tab: tab.into(), n: 50, ..Default::default() } }
 
@@ -574,7 +676,7 @@ mod tests {
     fn the_obvious_file_comes_first_and_spaces_and_lines_work() {
         let root = tree("rank", &[("netlink-packet-route/src/tc/attribute.rs", ""), ("gpui-component/src/input/state.rs", ""), ("gpui-component/src/input/mod.rs", ""), ("instate/put/s.rs", ""),
             ("app/Http/Controllers/UserController.php", "<?php\nclass UserController {}\n"), ("app/Models/User.php", "<?php\nclass User {}\n"), ("tests/UserControllerTest.php", ""), ("vendor/x/User.php", "")]);
-        let ix = wait_ready(&root, false);
+        let ix = wait_ready(&root, Scope::default());
         let v = rank_in(&ix, &ask("input/state.rs", "files"));
         assert_eq!(paths(&v, "files").first().map(String::as_str), Some("gpui-component/src/input/state.rs"), "{v}");
         let v = rank_in(&ix, &ask("user controller", "files"));
@@ -600,9 +702,11 @@ mod tests {
         let root = tree("keep", &[("src/a.py", "class Alpha:\n    pass\n"), ("logo.png", "x"), (".gitignore", "ignored/\n"), ("ignored/x.py", "class Hidden: pass\n")]);
         let _ = std::process::Command::new("git").args(["init", "-q"]).current_dir(&root).status();
         crate::core::fswatch::watch(&root).unwrap();
-        let ix = wait_ready(&root, false);
+        // (Settings' "Skip files listed in .gitignore": what .gitignore lists stays out, also of what changes later)
+        let skip = Scope { libs: false, gitignore: true };
+        let ix = wait_ready(&root, skip);
         assert!(ix.files.read().unwrap().contains("src/a.py") && !ix.files.read().unwrap().contains("ignored/x.py"));
-        let again = get(&root, false);
+        let again = get(&root, skip);
         assert!(Arc::ptr_eq(&ix, &again), "the same list answers the next time");
         // symbols: asked for, read in the background (the file rows answer meanwhile)
         let v = rank_in(&ix, &ask("Alpha", "classes"));
@@ -639,7 +743,7 @@ mod tests {
     #[test]
     fn names_with_accents_and_other_scripts_never_crash_the_ranking() {
         let root = tree("utf8", &[("ü.txt", ""), ("گزارش.md", ""), ("app/ÜberController.php", "<?php\nclass ÜberController {}\n"), ("docs/İndex.md", ""), ("plain.txt", "")]);
-        let ix = wait_ready(&root, false);
+        let ix = wait_ready(&root, Scope::default());
         for q in ["u", "ü", "Ü", "über", "uber", "گز", "گزارش.md", "i", "index", "İndex.md", "docs/index.md", "s/İndex.md", "ber", "ü.txt:3"] {
             let _ = rank_in(&ix, &ask(q, "files"));
             let _ = rank_in(&ix, &ask(q, "all"));
@@ -663,7 +767,7 @@ mod tests {
     /// list was being read (it never became ready), keeping the whole index alive.
     #[test]
     fn a_forgotten_list_ends_the_thread_waiting_for_it() {
-        let ix = Index::new("/tern-no-such-project", false, false);
+        let ix = Index::new("/tern-no-such-project", Scope::default(), false);
         ix.want_syms();
         std::thread::sleep(Duration::from_millis(60));
         assert_eq!(Arc::strong_count(&ix), 2, "the symbols' thread waits for the file list");
@@ -680,5 +784,69 @@ mod tests {
         assert_eq!(split_line(":12"), (":12", None, None));
         assert_eq!(split_line("std::fmt"), ("std::fmt", None, None));
     }
-}
 
+    /// (0.9.1, the owner's rule) Files .gitignore lists are found by default (component packages installed into the
+    /// project); build and cache folders never; dependency folders of every language only with Include libraries
+    /// (also when .gitignore lists them); Settings' "Skip files listed in .gitignore" hides the ignored ones.
+    #[test]
+    fn gitignored_files_are_found_and_libraries_only_when_asked() {
+        let root = tree("scope", &[(".gitignore", "components/\nnode_modules/\nvendor/\n*.log\nbuild/\n"), ("src/app.ts", ""), ("components/ui/Button.tsx", ""), ("debug.log", ""),
+            ("node_modules/left-pad/index.js", ""), ("vendor/laravel/framework/Str.php", ""), (".venv/lib/site.py", ""), ("ios/Pods/AFNetworking/AF.m", ""),
+            ("build/out.js", ""), ("dist/x.js", ""), ("target/debug/x", ""), ("storage/framework/views/v.php", ""), ("bootstrap/cache/c.php", ""), ("bootstrap/app.php", ""), (".git/HEAD", ""), ("pkg/__pycache__/m.pyc", "")]);
+        let _ = std::process::Command::new("git").args(["init", "-q"]).current_dir(&root).status();
+        let list = |sc: Scope| { let ix = wait_ready(&root, sc); let v: Vec<String> = ix.files.read().unwrap().iter().map(|x| x.to_string()).collect(); v };
+        let def = list(Scope::default());
+        for f in ["src/app.ts", "components/ui/Button.tsx", "debug.log", "bootstrap/app.php", ".gitignore"] { assert!(def.contains(&f.to_string()), "{f} found by default: {def:?}"); }
+        for f in ["node_modules/left-pad/index.js", "vendor/laravel/framework/Str.php", ".venv/lib/site.py", "ios/Pods/AFNetworking/AF.m", "build/out.js", "dist/x.js", "target/debug/x", "storage/framework/views/v.php", "bootstrap/cache/c.php", ".git/HEAD", "pkg/__pycache__/m.pyc"] {
+            assert!(!def.contains(&f.to_string()), "{f} left out by default"); }
+        let libs = list(Scope { libs: true, gitignore: false });
+        for f in ["node_modules/left-pad/index.js", "vendor/laravel/framework/Str.php", ".venv/lib/site.py", "ios/Pods/AFNetworking/AF.m", "components/ui/Button.tsx"] { assert!(libs.contains(&f.to_string()), "{f} with Include libraries"); }
+        assert!(!libs.iter().any(|f| f.starts_with("build/") || f.starts_with("dist/") || f.starts_with(".git/")), "never: {libs:?}");
+        // Skip files listed in .gitignore: those stay out; with Include libraries the libraries come all the same
+        let skip = list(Scope { libs: false, gitignore: true });
+        assert!(skip.contains(&"src/app.ts".to_string()) && !skip.contains(&"components/ui/Button.tsx".to_string()) && !skip.contains(&"debug.log".to_string()), "{skip:?}");
+        let skip_libs = list(Scope { libs: true, gitignore: true });
+        assert!(skip_libs.contains(&"node_modules/left-pad/index.js".to_string()) && skip_libs.contains(&"vendor/laravel/framework/Str.php".to_string()) && !skip_libs.contains(&"components/ui/Button.tsx".to_string()) && !skip_libs.contains(&"build/out.js".to_string()), "{skip_libs:?}");
+        // the old flag of an older Tern, both ways
+        assert_eq!(Scope::of_old(true), Scope { libs: true, gitignore: false });
+        assert!(Scope::default().old_flag() && !Scope { libs: false, gitignore: true }.old_flag());
+        assert_eq!(Scope::from_args(&json!({"include": true})), Scope { libs: true, gitignore: false });
+        assert_eq!(Scope::from_args(&json!({"include": true, "scope": {"libs": false, "gitignore": true}})), Scope { libs: false, gitignore: true });
+        // Go to File finds the gitignored component
+        let v = rank_in(&wait_ready(&root, Scope::default()), &ask("Button", "files"));
+        assert_eq!(paths(&v, "files").first().map(String::as_str), Some("components/ui/Button.tsx"), "{v}");
+        for sc in [Scope::default(), Scope { libs: true, gitignore: false }, Scope { libs: false, gitignore: true }, Scope { libs: true, gitignore: true }] { let _ = get(&root, sc); }
+        forget(&root);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// (0.9.1) Go to File and Search Everywhere show the typed letters bold: the destination sends their places with the
+    /// top rows (characters, also in names with accents), and the chat's @ list is ranked the same way.
+    #[test]
+    fn the_rows_say_where_the_letters_matched() {
+        let root = tree("hl", &[("app/Http/Controllers/UserController.php", "<?php\nclass UserController {}\n"), ("docs/über.md", ""), ("a/e\u{301}clair.txt", "")]);
+        let ix = wait_ready(&root, Scope::default());
+        let v = rank_in(&ix, &ask("usercon", "files"));
+        let row = &v["files"][0];
+        assert_eq!(row["path"], "app/Http/Controllers/UserController.php");
+        let hl: Vec<u32> = serde_json::from_value(row["hl"].clone()).unwrap();
+        let p: Vec<char> = "app/Http/Controllers/UserController.php".chars().collect();
+        assert_eq!(hl.iter().map(|i| p[*i as usize]).collect::<String>().to_lowercase(), "usercon", "{hl:?}");
+        assert!(hl.windows(2).all(|w| w[0] < w[1]));
+        let v = rank_in(&ix, &ask("über", "files"));
+        let hl: Vec<u32> = serde_json::from_value(v["files"][0]["hl"].clone()).unwrap();
+        assert_eq!(hl, vec![5, 6, 7, 8], "characters, not bytes: {v}");
+        let v = rank_in(&ix, &ask("clair", "files"));
+        let hl: Vec<u32> = serde_json::from_value(v["files"][0]["hl"].clone()).unwrap();
+        assert!(hl.iter().all(|i| (*i as usize) < "a/e\u{301}clair.txt".chars().count()), "{hl:?}");
+        // symbols too; nothing typed: none
+        let mut c = json!(null);
+        for _ in 0..300 { c = rank_in(&ix, &ask("UsCo", "classes")); if c["classes"].as_array().is_some_and(|a| !a.is_empty()) { break } std::thread::sleep(Duration::from_millis(10)); }
+        assert_eq!(c["classes"][0]["hl"], json!([0, 1, 4, 5]), "{c}");
+        assert_eq!(rank_in(&ix, &ask("", "files"))["files"][0]["hl"], json!([]));
+        // the chat's @ list: the top rows only, ranked here for a project here
+        let m = mention_any(&root, Scope::default(), &Ask { q: "usrctrl".into(), n: 50, ..Default::default() }).unwrap();
+        assert_eq!(m["files"][0]["path"], "app/Http/Controllers/UserController.php", "{m}");
+        let _ = std::fs::remove_dir_all(&root); forget(&root);
+    }
+}

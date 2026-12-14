@@ -1,0 +1,11 @@
+{
+  "fn": { "prefix": "fn", "body": ["fn ${1:name}(${2}) {", "\t$0", "}"], "description": "Function" },
+  "pub fn": { "prefix": "pfn", "body": ["pub fn ${1:name}(${2}) {", "\t$0", "}"], "description": "Public function" },
+  "struct": { "prefix": "struct", "body": ["struct ${1:Name} {", "\t$0", "}"], "description": "struct" },
+  "impl": { "prefix": "impl", "body": ["impl ${1:Name} {", "\t$0", "}"], "description": "impl" },
+  "test": { "prefix": "test", "body": ["#[test]", "fn ${1:name}() {", "\t$0", "}"], "description": "#[test] function" },
+  "if": { "prefix": "if", "body": ["if ${1:condition} {", "\t$TM_SELECTED_TEXT$0", "}"], "description": "if" },
+  "for": { "prefix": "for", "body": ["for ${1:item} in ${2:items} {", "\t$TM_SELECTED_TEXT$0", "}"], "description": "for loop" },
+  "match": { "prefix": "match", "body": ["match ${1:value} {", "\t${2:_} => ${3:todo!()},$0", "}"], "description": "match" },
+  "println!": { "prefix": "println", "body": "println!(\"${1:{\\}}\"${2});$0", "description": "println!" }
+}

@@ -1,0 +1,4 @@
+{
+  "Interface": { "prefix": "interface", "body": ["interface ${1:Name} {", "\t$0", "}"], "description": "Interface" },
+  "Type": { "prefix": "type", "body": "type ${1:Name} = ${2:string};$0", "description": "Type alias" }
+}

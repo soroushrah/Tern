@@ -1,0 +1,9 @@
+{
+  "PHP tag": { "prefix": "php", "body": ["<?php", "", "$0"], "description": "Opening PHP tag" },
+  "Class": { "prefix": "class", "body": ["class ${1:$TM_FILENAME_BASE}", "{", "\t$0", "}"], "description": "Class" },
+  "Function": { "prefix": "fun", "body": ["function ${1:name}(${2}): ${3:void}", "{", "\t$0", "}"], "description": "Function" },
+  "Public method": { "prefix": "pubf", "body": ["public function ${1:name}(${2}): ${3:void}", "{", "\t$0", "}"], "description": "Public method" },
+  "if": { "prefix": "if", "body": ["if (${1:condition}) {", "\t$TM_SELECTED_TEXT$0", "}"], "description": "if" },
+  "foreach": { "prefix": "foreach", "body": ["foreach (${1:\\$items} as ${2:\\$item}) {", "\t$TM_SELECTED_TEXT$0", "}"], "description": "foreach" },
+  "try / catch": { "prefix": "try", "body": ["try {", "\t$TM_SELECTED_TEXT$1", "} catch (${2:\\Throwable} ${3:\\$e}) {", "\t$0", "}"], "description": "try / catch" }
+}

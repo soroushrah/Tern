@@ -173,9 +173,43 @@ fn indent_end(lines: &[&str], line: u32) -> u32 {
 /// there. A file of another machine is outlined there. Waits (not for the window's thread).
 pub fn outline_any(path: &str, text: Option<&str>) -> Result<Vec<Item>, String> {
     if super::remote::is_remote(path) {
-        return super::remote::call_as::<Vec<Item>>(path, "outline", serde_json::json!({"path": path, "text": text}))
+        // (0.9.1) unsaved text the other machine has from the last question: only the edit since goes (a letter typed
+        // sends a letter); it answers "no-base" when it does not have that text (restarted, another device), and an
+        // older Tern there does not know the question: then the whole text, as before
+        let Some(t) = text else { SENT.lock().unwrap().remove(path); return super::remote::call_as::<Vec<Item>>(path, "outline", serde_json::json!({"path": path, "text": text})) };
+        let prev = SENT.lock().unwrap().get(path).cloned();
+        if let Some(prev) = prev {
+            let (s, e, new) = super::lsp::byte_change(&prev, t).unwrap_or((0, 0, ""));
+            if let Ok(v) = super::remote::call_as::<Vec<Item>>(path, "outline_edit", serde_json::json!({"path": path, "base": text_hash(&prev), "start": s, "end": e, "text": new})) { SENT.lock().unwrap().insert(path.to_string(), t.to_string()); return Ok(v) }
+        }
+        #[cfg(test)] FULL_SENDS.with(|n| n.set(n.get() + 1));
+        let v = super::remote::call_as::<Vec<Item>>(path, "outline", serde_json::json!({"path": path, "text": text}))?;
+        let mut m = SENT.lock().unwrap(); if m.len() > 64 { m.clear(); } m.insert(path.to_string(), t.to_string());
+        return Ok(v)
     }
     outline_here(path, text)
+}
+/// The unsaved texts last sent to another machine for its outline (one per file, a few at most).
+static SENT: std::sync::Mutex<std::collections::BTreeMap<String, String>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+/// What the other machine was sent, for an outline asked as an edit: the texts it was given (kept a short while).
+static HAVE: std::sync::Mutex<std::collections::BTreeMap<String, String>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+#[cfg(test)] thread_local! { pub static FULL_SENDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+pub fn text_hash(t: &str) -> String { use std::hash::{Hash, Hasher}; let mut h = std::collections::hash_map::DefaultHasher::new(); t.hash(&mut h); format!("{:x}", h.finish()) }
+/// (host) The outline of unsaved text given whole: kept for the edits that follow.
+pub fn outline_kept(path: &str, text: Option<&str>) -> Result<Vec<Item>, String> {
+    match text { Some(t) => { let mut m = HAVE.lock().unwrap(); if m.len() > 64 { m.clear(); } m.insert(path.to_string(), t.to_string()); } None => { HAVE.lock().unwrap().remove(path); } }
+    outline_here(path, text)
+}
+/// (host) The outline of the kept text with one edit (bytes `start..end` replaced): Err "no-base" when this machine
+/// does not have the text the edit was made on.
+pub fn outline_edit(path: &str, base: &str, start: usize, end: usize, new: &str) -> Result<Vec<Item>, String> {
+    let mut m = HAVE.lock().unwrap();
+    let Some(old) = m.get(path).filter(|o| text_hash(o) == base) else { return Err("no-base".into()) };
+    if start > end || end > old.len() || !old.is_char_boundary(start) || !old.is_char_boundary(end) { return Err("no-base".into()) }
+    let t = format!("{}{new}{}", &old[..start], &old[end..]);
+    let items = outline(path, &t);
+    m.insert(path.to_string(), t);
+    Ok(items)
 }
 pub fn outline_here(path: &str, text: Option<&str>) -> Result<Vec<Item>, String> {
     match text { Some(t) => Ok(outline(path, t)), None => { let t = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?; Ok(outline(path, &t)) } }

@@ -59,7 +59,7 @@ Tern has a built-in database client for MariaDB, MySQL, PostgreSQL and Oracle, d
 - Submit: one `UPDATE … WHERE <primary key> = …` per edited row. A table without a primary key: "This table has no primary key: edit it with an UPDATE in a console". An edited cell cannot be set to NULL (the value is always text). Cell edits run on the connection's own session (in manual mode they wait for Commit, shown as "N changes waiting" under the connection). On a prod connection Submit asks first: "A production database" / "Save N edited row(s) on <name> (prod)?" (plus "They wait in a transaction until you Commit." in manual mode) with "Cancel" and red "Save them".
 - Structure: "COLUMN / TYPE / NULL / KEY / DEFAULT / NOTES", "INDEXES", "FOREIGN KEYS" (click the "→ table.columns" link to open that table).
 - DDL: `SHOW CREATE TABLE` (MariaDB/MySQL), rebuilt from the catalog (PostgreSQL), `DBMS_METADATA.GET_DDL` (Oracle).
-- Right-click a cell (tables and console results): "Copy value", "Copy row" (tab-separated), "Copy all rows as CSV" (the loaded rows), "Export CSV to Downloads" (`~/Downloads/<tab title>.csv`, then -2, -3…; only the rows shown, at most 500).
+- Right-click a cell (tables and console results): "Copy value", "Copy row" (tab-separated), "Copy all rows as CSV" (the loaded rows), "Export CSV to Downloads" (0.9.1: into the folder of Settings → Files "Downloads go to", the label names it, e.g. "Export CSV to ~/Desktop"; `<tab title>.csv`, a name taken there is never replaced: "<tab title> (2).csv"; with "Ask where to save each download" on the item is "Export CSV…" and a save panel asks; only the rows shown, at most 500). The message "Saved N rows to Downloads: <name>.csv" has "Show in Finder" and "Open".
 
 ## SQL consoles
 

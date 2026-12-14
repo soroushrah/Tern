@@ -97,8 +97,6 @@ pub enum RemoteUi {
     Lsp { root: String, status: HashMap<String, Option<String>> },
     /// a database request's answer, under the tag it was asked with
     Db { tag: String, r: Result<serde_json::Value, String> },
-    /// a session's @ file list (paths relative to its folder)
-    Files { sid: String, files: Vec<String> },
     /// a project's own / commands
     Slash { root: String, list: Vec<crate::core::files::Slash> },
     /// the folder browser of Connect to a Mac
@@ -696,10 +694,6 @@ pub fn lsp_status_async(root: &str) {
         }
         emit(RemoteUi::Lsp { root, status });
     });
-}
-pub fn files_async(sid: &str, cwd: &str) {
-    let (sid, cwd) = (sid.to_string(), cwd.to_string());
-    std::thread::spawn(move || { let pre = format!("{cwd}/"); let files = crate::core::files::search_files(&cwd, 200_000).into_iter().map(|f| f.strip_prefix(&pre).map(String::from).unwrap_or(f)).collect(); emit(RemoteUi::Files { sid, files }); });
 }
 pub fn slash_async(root: &str) {
     let root = root.to_string();
@@ -6833,12 +6827,12 @@ mod helper_tests {
         let root = super::join(&home.id, &d.to_string_lossy());
         let ask = |q: &str, tab: &str| findex::Ask { q: q.into(), tab: tab.into(), n: 50, ..Default::default() };
         let mut v = serde_json::Value::Null;
-        for _ in 0..200 { v = findex::rank_any(&root, false, &ask("usercontroller", "files")).unwrap(); if v["state"] == "ready" { break } std::thread::sleep(std::time::Duration::from_millis(20)); }
+        for _ in 0..200 { v = findex::rank_any(&root, findex::Scope::default(), &ask("usercontroller", "files")).unwrap(); if v["state"] == "ready" { break } std::thread::sleep(std::time::Duration::from_millis(20)); }
         assert_eq!(v["files"][0]["path"], "src/app/UserController.php", "{v}");
-        let many = findex::rank_any(&root, false, &ask("f", "files")).unwrap();
+        let many = findex::rank_any(&root, findex::Scope::default(), &ask("f", "files")).unwrap();
         assert!(many["files"].as_array().unwrap().len() <= 50 && many["count"] == 301, "only the top rows come: {}", many["files"].as_array().unwrap().len());
         let mut c = serde_json::Value::Null;
-        for _ in 0..200 { c = findex::rank_any(&root, false, &ask("UserController", "classes")).unwrap(); if c["classes"].as_array().is_some_and(|a| !a.is_empty()) { break } std::thread::sleep(std::time::Duration::from_millis(20)); }
+        for _ in 0..200 { c = findex::rank_any(&root, findex::Scope::default(), &ask("UserController", "classes")).unwrap(); if c["classes"].as_array().is_some_and(|a| !a.is_empty()) { break } std::thread::sleep(std::time::Duration::from_millis(20)); }
         assert_eq!(c["classes"][0]["name"], "UserController", "{c}");
         // Find in Files there, read page by page; the paths come back as the other machine's
         let id = textfind::start_any(&root, "test", 0, &textfind::Opts { q: "needle".into(), ..Default::default() }).unwrap();
@@ -6864,6 +6858,39 @@ mod helper_tests {
         let php = textfind::Opts { q: "x".into(), mask: "*.php".into(), ..Default::default() };
         assert_eq!(textfind::scope_any(&root, &php, vec![format!("{root}/src/app/UserController.php"), format!("{root}/src/f0.rs")]), vec![format!("{root}/src/app/UserController.php")], "({d_root})");
         assert!(textfind::poll_any(&root, 987_654, 0).is_err(), "a search that is gone is an error, not an empty list");
+        let _ = std::fs::remove_dir_all(&home.dir);
+    }
+    /// (0.9.1) The chat's @ list for a project on another machine was its whole file list (up to 200,000 paths) sent to
+    /// the device; now that machine ranks what follows the @ and sends the top rows with their matched letters. The Add
+    /// Package dialog's search is looked up there too. Its gitignored component folder is found by default.
+    #[test]
+    fn the_at_list_and_package_search_run_on_the_other_mac() {
+        use crate::core::{findex, pkgsearch};
+        let _g = super::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let home = super::testkit::home("mention", "/usr/bin/false");
+        let d = home.dir.join("proj"); std::fs::create_dir_all(d.join("src")).unwrap(); std::fs::create_dir_all(d.join("components/ui")).unwrap(); std::fs::create_dir_all(d.join("node_modules/x")).unwrap();
+        for i in 0..400 { std::fs::write(d.join(format!("src/f{i}.rs")), "").unwrap(); }
+        std::fs::write(d.join(".gitignore"), "components/\nnode_modules/\n").unwrap();
+        std::fs::write(d.join("components/ui/Button.tsx"), "").unwrap(); std::fs::write(d.join("node_modules/x/Button.js"), "").unwrap();
+        let _ = std::process::Command::new("git").args(["init", "-q"]).current_dir(&d).status();
+        let root = super::join(&home.id, &d.to_string_lossy());
+        let ask = |q: &str| findex::Ask { q: q.into(), n: 50, ..Default::default() };
+        let mut v = serde_json::Value::Null;
+        for _ in 0..200 { v = findex::mention_any(&root, findex::Scope::default(), &ask("button")).unwrap(); if v["state"] == "ready" { break } std::thread::sleep(std::time::Duration::from_millis(20)); }
+        assert_eq!(v["files"][0]["path"], "components/ui/Button.tsx", "{v}");
+        assert!(v["files"][0]["hl"].as_array().is_some_and(|a| a.len() == 6), "the matched letters come along: {v}");
+        assert!(!v.to_string().contains("node_modules"), "the libraries only with Include libraries");
+        let many = findex::mention_any(&root, findex::Scope::default(), &ask("f")).unwrap();
+        assert!(many["files"].as_array().unwrap().len() <= 50 && many["count"].as_u64().unwrap() >= 401, "only the top rows come: {}", many["files"].as_array().unwrap().len());
+        // the package search: looked up there (another thread than this one), the answer as it is
+        fn stub(reg: &str, q: &str) -> Result<Vec<pkgsearch::Found>, String> { Ok(vec![pkgsearch::Found { name: format!("{reg}:{q}"), version: "1.0.0".into(), description: std::thread::current().name().unwrap_or("").to_string() }]) }
+        *pkgsearch::STUB.lock().unwrap() = Some(stub);
+        let here = std::thread::current().name().unwrap_or("").to_string();
+        let r = pkgsearch::search_any(&root, "npm", "lodash");
+        *pkgsearch::STUB.lock().unwrap() = None;
+        let r = r.unwrap();
+        assert_eq!((r[0].name.as_str(), r[0].version.as_str()), ("npm:lodash", "1.0.0"));
+        assert_ne!(r[0].description, here, "looked up on the other machine's side");
         let _ = std::fs::remove_dir_all(&home.dir);
     }
     /// (0.8.5) Packages and runtimes of a project on another machine are read there, a runtime chosen for it is kept
@@ -7085,6 +7112,94 @@ mod lsp_there_tests {
         assert_eq!(std::fs::read_to_string(d.join("src/Admin.php")).unwrap(), "formatted there\n");
         crate::core::fswatch::unwatch(&hp);
         let _ = std::fs::remove_dir_all(bin.parent().unwrap()); let _ = std::fs::remove_dir_all(&home.dir);
+    }
+}
+
+#[cfg(test)]
+mod lsp_091_tests {
+    use crate::core::lsp::{self, Event, Hub};
+    use futures::StreamExt;
+    /// 0.9.1: a project on another machine: its language server runs there, and the device sends each edit as the
+    /// range that changed (a letter typed sends a letter, not the file); Call Hierarchy goes through that server (its
+    /// items name the files as this device does, and are sent back as that machine's paths); the runtime it started
+    /// with comes from there (Settings → Runtimes there), and a change of it is seen from here.
+    #[test]
+    fn a_remote_server_gets_edits_as_ranges_and_answers_call_hierarchy() {
+        let _g = super::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let home = super::testkit::home("lsp-inc", "/usr/bin/false");
+        let d = std::fs::canonicalize(&home.dir).unwrap().join("web"); let nb = d.join("node_modules/.bin"); std::fs::create_dir_all(&nb).unwrap();
+        std::fs::write(nb.join("vtsls"), lsp::fake::SCRIPT).unwrap();
+        use std::os::unix::fs::PermissionsExt; std::fs::set_permissions(nb.join("vtsls"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let text = format!("function main() {{\n  helper(1);\n}}\nfunction helper(n) {{\n  leaf();\n}}\nfunction leaf() {{}}\n{}", "// padding\n".repeat(300));
+        std::fs::write(d.join("app.ts"), &text).unwrap();
+        // (written before anything starts: a program written while another thread starts one may not run at once)
+        let node = home.dir.join("node22/bin"); std::fs::create_dir_all(&node).unwrap(); std::fs::write(node.join("node"), "#!/bin/sh\necho v22.3.0\n").unwrap(); std::fs::set_permissions(node.join("node"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let hp = d.to_string_lossy().to_string();
+        let root = super::join(&home.id, &hp);
+        let file = format!("{root}/app.ts");
+        let hub = std::sync::Arc::new(Hub::default());
+        let (tx, mut rx) = futures::channel::mpsc::unbounded();
+        assert!(hub.server(&root, &file, &tx).is_none(), "started in the background");
+        let running = futures::executor::block_on(async { loop { match rx.next().await { Some(Event::Status(_, _, lsp::Status::Running)) => break true, Some(Event::Status(_, _, lsp::Status::Error(e) | lsp::Status::Missing(e))) => panic!("{e}"), Some(_) => {} None => break false } } });
+        assert!(running);
+        let srv = hub.server(&root, &file, &tx).expect("running now");
+        assert!(srv.incremental(), "it takes ranges");
+        srv.sync(&file, "typescript", &text);
+        let log = nb.join("vtsls");
+        let mut t = text.clone();
+        t.insert_str(t.find("leaf();").unwrap(), "x"); srv.sync(&file, "typescript", &t);
+        t = t.replacen("x", "", 1); srv.sync(&file, "typescript", &t);
+        let l = lsp::fake::wait(&log, "the edits", |l| l.iter().filter(|m| m["m"] == "applied").count() == 2);
+        let ap: Vec<&serde_json::Value> = l.iter().filter(|m| m["m"] == "applied").collect();
+        assert!(ap.iter().all(|m| m["ranged"] == true && m["sent"].as_u64().unwrap() <= 1), "only the edit went to the other machine: {ap:?}");
+        assert_eq!(ap[1]["doc"].as_str(), Some(text.as_str()), "the server there has the device's text");
+        // Call Hierarchy: who calls helper, what helper calls
+        let at = serde_json::json!({"textDocument": {"uri": lsp::uri_of(&file)}, "position": {"line": 3, "character": 11}});
+        let items = futures::executor::block_on(srv.request("textDocument/prepareCallHierarchy", at)).unwrap().unwrap();
+        assert_eq!(items[0]["name"], "helper");
+        assert_eq!(lsp::path_of(items[0]["uri"].as_str().unwrap()), file, "the item names the file as this device does");
+        let inc = futures::executor::block_on(srv.request("callHierarchy/incomingCalls", serde_json::json!({"item": items[0]}))).unwrap().unwrap();
+        assert_eq!((inc[0]["from"]["name"].as_str(), inc[0]["fromRanges"][0]["start"]["line"].as_u64()), (Some("main"), Some(1)), "{inc}");
+        let out = futures::executor::block_on(srv.request("callHierarchy/outgoingCalls", serde_json::json!({"item": items[0]}))).unwrap().unwrap();
+        assert_eq!(out[0]["to"]["name"], "leaf", "{out}");
+        // the runtime: chosen there, seen from here
+        let key = format!("{root}::ts");
+        assert_eq!(hub.started_rt.lock().unwrap().get(&key).cloned(), Some(("node".to_string(), None)), "started with the Node found automatically there");
+        assert!(hub.runtime_changes(&root).is_empty());
+        crate::core::runtimes::set_any(&root, "node", Some(&node.join("node").to_string_lossy())).unwrap();
+        let ch = hub.runtime_changes(&root);
+        assert_eq!(ch.iter().map(|c| (c.label.as_str(), c.runtime.as_str())).collect::<Vec<_>>(), vec![("vtsls", "Node 22")], "Restart vtsls to use Node 22?");
+        crate::core::runtimes::set_any(&root, "node", None).unwrap();
+        srv.stop();
+        let _ = std::fs::remove_dir_all(&home.dir);
+    }
+    /// 0.9.1: the breadcrumbs / File Structure of a file with unsaved edits are read on the other machine; after the
+    /// first time only the edit goes there (not the whole text again at every pause in typing); a machine that does not
+    /// have the text the edit was made on gets the whole text again.
+    #[test]
+    fn a_remote_outline_of_unsaved_text_sends_only_the_edit() {
+        let _g = super::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let home = super::testkit::home("outline-edit", "/usr/bin/false");
+        let d = std::fs::canonicalize(&home.dir).unwrap(); std::fs::write(d.join("a.php"), "<?php\n").unwrap();
+        let f = super::join(&home.id, &d.join("a.php").to_string_lossy());
+        let full = || crate::core::outline::FULL_SENDS.with(|n| n.get());
+        let names = |v: Vec<crate::core::outline::Item>| v.into_iter().map(|i| i.name).collect::<Vec<_>>();
+        let n0 = full();
+        let mut t = format!("<?php\nclass Shop {{\n  function pay() {{}}\n}}\n{}", "// note\n".repeat(500));
+        assert_eq!(names(crate::core::outline::outline_any(&f, Some(&t)).unwrap()), vec!["Shop", "pay"]);
+        assert_eq!(full() - n0, 1, "the first time: the whole text");
+        t = t.replacen("function pay()", "function payNow()", 1);
+        assert_eq!(names(crate::core::outline::outline_any(&f, Some(&t)).unwrap()), vec!["Shop", "payNow"]);
+        t = t.replacen("class Shop {", "class Shop {\n  function refund() {}", 1);
+        assert_eq!(names(crate::core::outline::outline_any(&f, Some(&t)).unwrap()), vec!["Shop", "refund", "payNow"]);
+        assert_eq!(full() - n0, 1, "then only the edits");
+        // that machine lost the text (restarted, another device saved): the whole text again, answered right
+        assert!(crate::core::outline::outline_edit(&d.join("a.php").to_string_lossy(), "nope", 0, 0, "").is_err());
+        let _ = crate::core::outline::outline_kept(&d.join("a.php").to_string_lossy(), None);
+        t.push_str("function last() {}\n");
+        assert!(names(crate::core::outline::outline_any(&f, Some(&t)).unwrap()).contains(&"last".to_string()));
+        assert_eq!(full() - n0, 2, "the whole text when it had none");
+        let _ = std::fs::remove_dir_all(&home.dir);
     }
 }
 

@@ -110,7 +110,10 @@ impl Editors {
         // a file of another machine counts as saved when that machine wrote it (RemoteUi::Saved → confirm); while a
         // question about it is open (it changed there) nothing is sent: the user chooses first
         if crate::core::remote::is_remote(path) { if self.changed.contains(path) { return Err("Choose which version to keep first: Load Their Version, Keep Mine or Discard Mine".into()) } { let v = self.sent.entry(path.to_string()).or_default(); v.push(text.clone()); if v.len() > 16 { v.remove(0); } } return fsx::write_file(path, &text) }
-        fsx::write_file(path, &text)?; d.saved = text; d.dirty.replace(None); self.changed.remove(path); self.gone.remove(path); Ok(())
+        fsx::write_file(path, &text)?;
+        // (0.9.1) Local History keeps the saved version (in the background; core/localhistory.rs)
+        crate::core::localhistory::snapshot_later(path, Some(text.clone()), "Saved", "");
+        d.saved = text; d.dirty.replace(None); self.changed.remove(path); self.gone.remove(path); Ok(())
     }
     pub fn close(&mut self, path: &str) { if self.docs.remove(path).is_some() { if let Some(h) = &self.lsp { h.closed(path); } } self.changed.remove(path); self.gone.remove(path); self.views.remove(path); self.failed.remove(path); self.sent.remove(path); if crate::core::remote::is_remote(path) { crate::core::remote::forget(path); } }
     /// The bar's choice for a file changed on disk while it had unsaved edits: the disk's text, or keep the edits
@@ -124,10 +127,13 @@ impl Editors {
         if disk { self.told(path, cx); }
     }
     /// Files changed on disk (by Claude, git, a checkpoint) reload in the editor unless they have unsaved edits.
-    pub fn reload_clean<V: 'static>(&mut self, window: &mut Window, cx: &mut Context<V>) {
+    pub fn reload_clean<V: 'static>(&mut self, window: &mut Window, cx: &mut Context<V>) { self.reload_clean_in(None, window, cx) }
+    /// The same for the open files in one folder (or that one file) only: the tree's "Reload from Disk" (0.9.1).
+    pub fn reload_clean_in<V: 'static>(&mut self, under: Option<&str>, window: &mut Window, cx: &mut Context<V>) {
         let mut reloaded = vec![];
         for (path, d) in self.docs.iter_mut() {
             if crate::core::remote::is_remote(path) { continue }
+            if let Some(u) = under { if path != u && !path.starts_with(&format!("{}/", u.trim_end_matches('/'))) { continue } }
             let disk = match fsx::read_file(std::path::Path::new(path)) {
                 Ok(t) => { self.gone.remove(path); t }
                 Err(_) => { if !std::path::Path::new(path).exists() { self.gone.insert(path.clone()); } continue }
@@ -167,7 +173,9 @@ pub fn crumbs(t: &Theme, root: &str, active: &str) -> AnyElement {
 
 pub fn editor_view(state: &Entity<EditorState>, font_size: f32) -> AnyElement {
     // (⌘-click adds a cursor when Settings → Shortcuts says so: ui/keys.rs)
-    crate::ui::keys::cmd_click(div().id("code-editor").relative().child(crate::ui::kit::probe("code-editor")).flex_1().min_h_0().font_family(MONO).text_size(px(font_size)).child(Editor::new(state).bordered(false).h_full())).into_any_element()
+    // (0.9.1: a click on the line numbers toggles a breakpoint; ui/debugui.rs draws them, in its own gutter column)
+    // (0.9.1: a tap on a ▶ of a test or program opens its menu, before the breakpoints see it; ui/runui.rs)
+    crate::ui::debugui::gutter_events(crate::ui::runui::gutter_events(crate::ui::keys::cmd_click(div().id("code-editor").relative().child(crate::ui::kit::probe("code-editor")).flex_1().min_h_0().font_family(MONO).text_size(px(font_size)).child(Editor::new(state).bordered(false).h_full())), state), state).into_any_element()
 }
 
 #[cfg(test)]

@@ -411,7 +411,17 @@ pub fn formatter_for(root: &Path, file: &Path) -> Option<(String, Vec<String>)> 
         "ts" | "tsx" | "js" | "jsx" | "mjs" | "json" | "css" | "scss" | "md" | "yml" | "yaml" | "html" | "vue" => local("node_modules/.bin/prettier")
             .or_else(|| { let p = servers_dir().join("node_modules/.bin/prettier"); p.is_file().then(|| s(p)) })
             .map(|b| (b, vec!["--write".into(), f])),
-        "py" => find_tool("ruff").map(|p| (s(p), vec!["format".into(), f.clone()])).or_else(|| find_tool("black").map(|p| (s(p), vec![f.clone()]))),
+        // the project's virtualenv's Ruff / Black first; Black first when the project configures Black (and not Ruff);
+        // Tern's own Ruff (the language helper's) last
+        "py" => {
+            let venv = [".venv", "venv", "env"].iter().map(|v| root.join(v).join("bin")).find(|b| b.is_dir());
+            let tool = |n: &str| venv.as_ref().map(|b| b.join(n)).filter(|p| p.is_file()).or_else(|| find_tool(n));
+            let py = fs::read_to_string(root.join("pyproject.toml")).unwrap_or_default();
+            let black_first = py.contains("[tool.black]") && !py.contains("[tool.ruff") && !root.join("ruff.toml").is_file() && !root.join(".ruff.toml").is_file();
+            let ruff = || tool("ruff").or_else(|| { let p = servers_dir().join("py/ruff/bin/ruff"); p.is_file().then_some(p) }).map(|p| (s(p), vec!["format".into(), f.clone()]));
+            let black = || tool("black").map(|p| (s(p), vec![f.clone()]));
+            if black_first { black().or_else(ruff) } else { ruff().or_else(black) }
+        }
         "rs" => find_tool("rustfmt").map(|p| (s(p), vec!["--edition".into(), cargo_edition(root), f])),
         _ => None,
     }

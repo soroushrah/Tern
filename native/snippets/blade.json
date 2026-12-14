@@ -1,0 +1,7 @@
+{
+  "@if": { "prefix": "b:if", "body": ["@if (${1:condition})", "\t$TM_SELECTED_TEXT$0", "@endif"], "description": "Blade @if" },
+  "@foreach": { "prefix": "b:foreach", "body": ["@foreach (${1:\\$items} as ${2:\\$item})", "\t$TM_SELECTED_TEXT$0", "@endforeach"], "description": "Blade @foreach" },
+  "@extends": { "prefix": "b:extends", "body": "@extends('${1:layouts.app}')$0", "description": "Blade @extends" },
+  "@section": { "prefix": "b:section", "body": ["@section('${1:content}')", "\t$TM_SELECTED_TEXT$0", "@endsection"], "description": "Blade @section" },
+  "@csrf": { "prefix": "b:csrf", "body": "@csrf$0", "description": "CSRF field" }
+}

@@ -83,7 +83,7 @@ Default keys; the user can change every one in Settings → Shortcuts (the topic
 
 ## @ mentions, images, files, selections
 
-- Type `@word` (at the start or after a space): a menu of up to 8 project files whose path contains the word. ↑↓ and Enter/Tab or a click inserts `@path `. Tern sends the mention as text naming the file; it does not attach the file's content itself.
+- Type `@word` (at the start or after a space): a menu of the project's files ranked as Go to File ranks them (fuzzy: `@usrctl` finds `UserController.php`; open and recent files first; up to 50 rows, scrolling, the typed letters bold), with the same file rules as search (gitignored files too, no dependency or build folders; topic search). ↑↓ and Enter/Tab or a click inserts `@path `. It is ranked where the project is, in the background (the list for the previous letters shows until the new one comes); for a project on another machine only the top rows come to this device (an older Tern there sends its whole file list once, as before). Tern sends the mention as text naming the file; it does not attach the file's content itself.
 - Paste an image (clipboard): a 48 px thumbnail with ✕; it is sent as an image. Pasting a file path: images (png, jpg, gif, webp up to 8 MB) attach; text files up to 400 KB are inlined as "File <name>:" plus a fence; binary files and bigger files are refused with a hint ("… drop it from Finder to attach by path" / "… mention it with @ instead").
 - Drop files from Finder anywhere on the window (except the file tree, which copies them into the project): they become `@relative/path` mentions in the active session's box (a session is created if none), and the panel opens. Paths outside the folder stay absolute.
 - Other ways text reaches the box (none of them sends): "Send Selection to Claude" (⌘⌥K); the small "Ask Claude" button that appears next to a fresh selection in the editor or a terminal (terminal text comes as "Regarding this terminal output:" plus a fence); the file tree's "Ask Claude about this / these / the project"; "Ask Claude" in Docker (with recent logs); "Ask Claude to fix" on a failed Run task.
@@ -193,7 +193,7 @@ Tern's git sounds (Settings → Sounds: push, tag, merge request) also play when
 
 ## Remote projects
 
-For a project on another Mac, Claude runs on that Mac (its `claude`, Stream engine), in that folder, and keeps running when this Mac disconnects; reconnecting fetches what was missed. History, rewind, checkpoints, `!` commands, the @ file list and the project's / commands come from that Mac (the last two load a moment later). Database and Docker tools are served by the Tern installed there, with the connections kept there. Tern's window tools (tern_view, tern_open…) still answer from this Mac's window, with that Mac's paths. Worktree sessions are not available. See topic "remote".
+For a project on another Mac, Claude runs on that Mac (its `claude`, Stream engine), in that folder, and keeps running when this Mac disconnects; reconnecting fetches what was missed. History, rewind, checkpoints, `!` commands, the @ file list (ranked there: only the top rows come) and the project's / commands come from that Mac (the / commands load a moment later). Database and Docker tools are served by the Tern installed there, with the connections kept there. Tern's window tools (tern_view, tern_open…) still answer from this Mac's window, with that Mac's paths. Worktree sessions are not available. See topic "remote".
 
 ## Tern's tools for Claude
 

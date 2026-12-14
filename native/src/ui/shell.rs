@@ -22,7 +22,9 @@ impl gpui_kit::Global for WsHandle {}
 /// What a message's Undo puts back.
 #[derive(Clone, Debug, PartialEq)]
 /// (Replace: a Replace in Files where the project is: its folder and the token to put the files back)
-pub enum Undo { Trash, Restore(String, String), Draft(String, String), Replace(String, u64) }
+pub enum Undo { Trash, Restore(String, String), Draft(String, String), Replace(String, u64),
+    /// (0.9.1) a download is there (this file or folder): the message offers Show in Finder and Open instead of Undo
+    Downloaded(String) }
 pub fn with_ws(cx: &mut App, f: impl FnOnce(&mut Workspace, &mut Window, &mut Context<Workspace>) + 'static) {
     // deferred: a menu action can arrive while the window is being updated (it cannot be updated again from inside)
     cx.defer(move |cx| {
@@ -134,6 +136,14 @@ pub struct Workspace {
     pub run_info: std::collections::HashMap<String, (crate::core::files::run::ProjectInfo, crate::core::files::run::Toolchain)>,
     /// (0.8.5) package managers, the "Install dependencies" bar, Add package, Runtimes (ui/pkgui.rs)
     pub pkg: crate::ui::pkgui::PkgUi,
+    /// (0.9.1) debugging: the Debug panel, breakpoints, the session as the project's machine has it (ui/debugui.rs)
+    pub dbg: crate::ui::debugui::DebugUi,
+    /// (0.9.1) closed tabs, the tab switcher, Peek Definition, the split editor, zen, bookmarks (ui/editx.rs)
+    pub editx: crate::ui::editx::EditX,
+    /// (0.9.1) git in the editor (change bars, blame), Local History, snippets (ui/gitgutter.rs, ui/snippetsui.rs)
+    pub gx: crate::ui::gitgutter::GitxUi,
+    /// (0.9.1) the ▶ of tests and programs in the gutter, their results, organize imports on save (ui/runui.rs)
+    pub runx: crate::ui::runui::RunUi,
 }
 
 impl Workspace {
@@ -269,10 +279,11 @@ impl Workspace {
         let show_claude = saved.layout.claude_open;
         // (0.8.5) a project's JDK / Android SDK path of before moves into its runtimes (core/runtimes.rs)
         let mut saved = saved; let migrated = crate::core::runtimes::migrate_local(&mut saved);
-        let mut w = Workspace { pkg: Default::default(), saved, show_claude, show_term: false, center: Center::Editor, toast: None, engine_err: None, vars: Default::default(), toast_undo: None, toast_gen: 0, focus_before: None, term_keys: false, tree: TreeState::default(), editors: Editors::default(),
+        let mut w = Workspace { pkg: Default::default(), dbg: Default::default(), editx: Default::default(), gx: Default::default(), runx: Default::default(), saved, show_claude, show_term: false, center: Center::Editor, toast: None, engine_err: None, vars: Default::default(), toast_undo: None, toast_gen: 0, focus_before: None, term_keys: false, tree: TreeState::default(), editors: Editors::default(),
             engines: std::sync::Arc::new(crate::core::engine::Engines::default()), tx, chat: Default::default(), panes_ui: Default::default(), mode_gen: Default::default(), window_active: true,
             slash_cache: Default::default(), review: None, review_ui: None, review_nonce: 0, confirm_bypass: false, confirm_bypass_for: None, cli_surfaces: Default::default(), focus_later: None,
             terms: vec![], active_term: None, term_last: Default::default(), term_max: false, term_auto_full: false, term_rename: None, term_rename_sub: None, term_tx, reload_pending: false, remote: Default::default(), db: Default::default(), quit_ask: false, files: Default::default(), agents: Default::default(), auto: Default::default(), docker: Default::default(), web: Default::default(), overlay: None, gh_signin: None, cs_claude_ask: None, cs_stop_note: None, retheme: false, last_shift: 0, resizing: None, lsp: Default::default(), lsp_tx, lsp_status: Default::default(), lsp_diag: Default::default(), lang: Default::default(), keymap: vec![], keymap_source: String::new(), key_rec: None, keys: Default::default(), sel_stack: Default::default(), rename_at: None, param_info: None, nav: vec![], nav_idx: 0, tree_focus: cx.focus_handle(), mem_used_pct: 0, mem_polling: false, ask_pop: None, ask_seen: None, term_just_selected: None, upd: Default::default(), choice: None, popup: None, run_info: Default::default() };
+        w.search_settings_changed();
         // database connections: this Mac's store
         w.db_refresh_store();
         w.auto.boot = crate::core::automation::now();
@@ -288,6 +299,7 @@ impl Workspace {
             if ws.update(cx, |w, cx| w.keys_record(&ev.keystroke, cx)) { cx.stop_propagation(); }
         }).detach();
         w.keys_install(window, cx);
+        w.gx_install(cx);
         w.lsp.off.store(std::env::var("TERN_NO_ENGINE").is_ok(), std::sync::atomic::Ordering::Relaxed);
         w.editors.lsp = Some(w.lsp.clone());
         if migrated { w.persist(); }
@@ -470,10 +482,15 @@ impl Workspace {
     /// After a file is written: tell its language server, and reformat it when "Reformat on save" is on (an explicit ⌘S).
     pub fn saved_file(&mut self, path: &str, explicit: bool, cx: &mut Context<Self>) {
         if let (Some(root), Some(info)) = (self.project().map(|p| p.root.clone()), crate::core::lsp::lang_info(path)) { if let Some(s) = self.lsp.servers.lock().unwrap().get(&format!("{root}::{}", info.group)) { s.saved(path); } }
-        if explicit && self.saved.settings.format_on_save { self.reformat_path(path.to_string(), cx); }
+        // (0.9.1) imports organized first when Settings → Editor says so (then reformatted: ui/runui.rs)
+        // and a file Tern has no formatter for (Go, C, Java…) is formatted by its language helper and saved again
+        if explicit && crate::ui::runui::after_save_here(path, self.saved.settings.organize_imports_on_save, self.saved.settings.format_on_save) { self.runx.organize.push(path.to_string()); }
+        else if explicit && self.saved.settings.format_on_save { self.reformat_path(path.to_string(), cx); }
         self.web_on_save();
     }
     pub fn refresh_git(&mut self) {
+        // (0.9.1) the editor's change bars are compared with HEAD again
+        self.gx_git_changed();
         let Some(root) = self.project().map(|p| p.root.clone()) else { return };
         if crate::core::remote::is_remote(&root) { crate::core::remote::git_async(&root); return }
         let git = crate::core::fsx::git_status(&root).into_iter().collect();
@@ -491,7 +508,9 @@ impl Workspace {
         if self.editors.changed.contains(path) && crate::core::remote::is_remote(path) { self.flash("Choose which version to keep first: Load Their Version, Keep Mine or Discard Mine", cx); return }
         if self.editors.views.contains_key(path) { crate::ui::viewer::forget_picture(path, cx); }
         if self.editors.is_dirty(path, cx) { let _ = self.editors.save(path, cx); }
-        self.editors.close(path);
+        // (0.9.1) kept for Reopen Closed Tab; a file another group of the split shows keeps its editor
+        self.editx_closed(path, cx);
+        if !self.editx_held(path) { self.editors.close(path); }
         if let Some(p) = self.project_mut() {
             let i = p.tabs.iter().position(|t| t.path == path);
             p.tabs.retain(|t| t.path != path);
@@ -617,6 +636,7 @@ impl Workspace {
                 .on_click(cx.listener(|w, _, _, cx| { w.web.hide_tabs = !w.web.hide_tabs; cx.notify(); }))) })
             .child(btn("rail-db", self.center == Center::Database).relative().child(probe("rail-db")).child(icon("database", 18., if self.center == Center::Database { t.blue } else { t.mu })).tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Databases").build(window, cx)).on_click(cx.listener(|w, _, _, cx| { w.center = if w.center == Center::Database { Center::Editor } else { Center::Database }; cx.notify(); })))
             .child(btn("rail-claude", self.show_claude).child(claude_mark(20., (!self.show_claude).then_some(t.mu))).on_click(cx.listener(|w, _, _, cx| { w.show_claude = !w.show_claude; cx.notify(); })))
+            .child(self.debug_rail_btn(t, cx))
             .child(btn("rail-term", term_on).child(icon("term", 18., if term_on { t.blue } else { t.mu })).on_click(cx.listener(move |w, _, _, cx| { if term_on { w.show_term = false; } else if w.proj_terms().next().is_none() { w.open_term(cx); } else { w.show_term = true; } cx.notify(); })))
             .child(div().flex_1())
             .child(btn("rail-settings", false).child(icon("gear", 18., t.mu)).on_click(cx.listener(|w, _, window, cx| w.open_overlay("settings", window, cx))))
@@ -652,17 +672,23 @@ impl Workspace {
             // the file's language helper (its state; a tap: the helpers' menu with memory and Stop) and the problems
             .children(self.lsp_chip(t, li.as_ref(), ls.as_ref().map(|x| x.1.clone()), lkey.clone(), cx))
             .children(self.problems_chip(t, cx))
+            // (0.9.1) the current line's blame while Annotate is on (a tap: its commit)
+            .children(self.gx_status_chip(t, cx))
+            // (0.9.1) the project's runtimes ("JDK 21 · Node 20"); a tap: Settings → Runtimes
+            .children(self.runtimes_chip(t, cx))
+            .children(self.debug_chip(t, cx))
             .children(self.update_chip(t, cx))
             .child(div().flex_1())
             .when_some(lang, |d, l| d.child(format!("Ln {line}, Col {col}")).child("UTF-8").child(l))
             .when_some(self.toast.clone(), |d, x| d.child(div().text_color(t.green).child(x)))
-            .when(self.toast_undo.is_some() && self.toast.is_some(), |d| d.child(div().id("toast-undo").relative().child(probe("toast-undo")).cursor_pointer().px(px(8.)).h(px(20.)).flex().items_center().rounded(px(5.)).bg(t.chip).text_size(px(12.)).child("Undo")
+            .when(self.toast.is_some(), |d| d.children(match &self.toast_undo { Some(Undo::Downloaded(p)) => self.download_toast_buttons(t, p, cx), _ => vec![] }))
+            .when(self.toast.is_some() && self.toast_undo.as_ref().is_some_and(|u| !matches!(u, Undo::Downloaded(_))), |d| d.child(div().id("toast-undo").relative().child(probe("toast-undo")).cursor_pointer().px(px(8.)).h(px(20.)).flex().items_center().rounded(px(5.)).bg(t.chip).text_size(px(12.)).child("Undo")
                 .on_click(cx.listener(|w, _, window, cx| { w.toast = None; match w.toast_undo.take() {
                     Some(Undo::Trash) => w.files_undo(cx),
                     Some(Undo::Restore(path, text)) => { match std::fs::write(&path, &text).map_err(|e| e.to_string()) { Ok(()) => { w.refresh_git(); w.reload_clean(cx); w.review_nonce += 1; w.flash("Put back", cx); } Err(e) => w.flash(&e, cx) } }
                     Some(Undo::Draft(sid, text)) => { w.set_text(&sid, &text, window, cx); }
                     Some(Undo::Replace(root, token)) => w.find_undo(root, token, window, cx),
-                    None => {}
+                    Some(Undo::Downloaded(_)) | None => {}
                 } }))))
             .into_any_element()
     }
@@ -709,7 +735,7 @@ impl Workspace {
         island(t).w(px(self.saved.layout.tree)).flex_none().child(header).children(self.deps_bar(t, cx)).child(body).children(self.files_footer(t, cx)).into_any_element()
     }
 
-    fn editor_area(&self, t: &Theme, p: &Project, cx: &mut Context<Self>) -> AnyElement {
+    pub(crate) fn editor_area(&self, t: &Theme, p: &Project, cx: &mut Context<Self>) -> AnyElement {
         let tabs: Vec<String> = p.tabs.iter().map(|x| x.path.clone()).collect();
         let dirty_set: Vec<String> = tabs.iter().filter(|x| self.editors.is_dirty(x, cx)).cloned().collect();
         let order = tabs.clone(); let tt = *t;
@@ -719,6 +745,8 @@ impl Workspace {
             d.on_click(cx.listener(move |w, _, window, cx| w.open_file(&p1, window, cx)))
                 // drag a file tab onto another to put it there
                 .on_drag(crate::ui::chat::TabDrag { kind: "file", id: p2, title }, move |d, _, _, cx| cx.new(|_| crate::ui::chat::DragGhost { title: d.title.clone(), t: tt }))
+                // (0.9.1) past the window's edge: a real macOS drag of the file (to Finder, the Desktop, Mail…)
+                .external_drag_payload(|d: &crate::ui::chat::TabDrag, window, cx| { crate::ui::dragout::start(vec![(d.id.clone(), false)], window, cx); None })
                 .drag_over::<crate::ui::chat::TabDrag>(move |st, d, _, _| {
                     let (from, to) = (order.iter().position(|x| *x == d.id), order.iter().position(|x| *x == p3));
                     match (d.kind, from, to) { ("file", Some(f), Some(t2)) if f != t2 => if f < t2 { st.border_r_2().border_color(tt.clay) } else { st.border_l_2().border_color(tt.clay) }, _ => st }
@@ -734,7 +762,7 @@ impl Workspace {
             return a.child(editor::crumbs(t, &p.root, &path)).child(self.file_view(t, &path, &v, cx)).into_any_element()
         }
         match p.active.as_ref().and_then(|x| self.editors.docs.get(x).map(|d| (x.clone(), d.state.clone()))) {
-            Some((path, st)) => { a = a.child(self.crumbs_view(t, &p.root, &path, &st, cx)).children(self.disk_bar(t, &path, cx)).children(self.helper_card(t, &path, cx)).children(self.scripts_row(t, &path, cx)).child(div().relative().flex_1().min_h_0().flex().flex_col().child(editor::editor_view(&st, self.saved.settings.font_size))
+            Some((path, st)) => { a = a.child(self.crumbs_view(t, &p.root, &path, &st, cx)).children(self.disk_bar(t, &path, cx)).children(self.helper_card(t, &path, cx)).children(self.restart_card(t, cx)).children(self.scripts_row(t, &path, cx)).child(div().relative().flex_1().min_h_0().flex().flex_col().child(self.gx_wrap(t, &path, &st, editor::editor_view(&st, self.saved.settings.font_size), cx))
                 .when_some(self.param_info.clone(), |d, sig| d.child(div().absolute().occlude().top(px(8.)).left(px(60.)).max_w(px(640.)).px(px(12.)).py(px(8.)).rounded(px(10.)).bg(t.modal).border_1().border_color(t.bd2).shadow_lg().font_family(crate::theme::MONO).text_size(px(13.)).text_color(t.tx).child(sig)))); }
             None => { a = a.child(div().flex_1().flex().items_center().justify_center().text_color(t.fa)
                 .child(div().flex().flex_col().items_center().child(div().text_size(px(18.)).font_weight(FontWeight::SEMIBOLD).text_color(t.tx).mb(px(8.)).child("No file open")).child("Press ⇧ ⇧ to search, or pick a file in the tree"))); }
@@ -761,6 +789,7 @@ impl Workspace {
     }
     fn drag_resize(&mut self, pos: gpui_kit::Point<gpui_kit::Pixels>, cx: &mut Context<Self>) {
         let Some((which, start, size)) = self.resizing else { return };
+        if which == "debug" { self.dbg.h = (size - (f32::from(pos.y) - start) / crate::ui::kit::zoom()).clamp(120., 640.); cx.notify(); return }
         let z = crate::ui::kit::zoom();
         let x = matches!(which, "tree" | "db" | "claude"); let p = if x { f32::from(pos.x) } else { f32::from(pos.y) };
         let d = (p - start) / z;
@@ -847,7 +876,7 @@ pub fn add_project(s: &mut Saved, root: &str) {
     let id = store::uid();
     let name = std::path::Path::new(&root).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or(root.clone());
     let color = store::COLORS[s.projects.len() % store::COLORS.len()].to_string();
-    s.projects.push(Project { id: id.clone(), name, root, color, tabs: vec![], active: None, expanded: Default::default(), sessions: vec![], active_session: None, terms: vec![], active_term: None, split: "1".into(), panes: vec![], last_active: 0, recent: vec![], git: Default::default(), branch: None, touched: vec![], sel_dir: None, deps_dismissed: String::new(), java_home: None, android_home: None, web_build: None, team: vec![], inbox: vec![], checks: vec![], checks_fix: 0, checks_limit: 0, ci_fix: 0 });
+    s.projects.push(Project { id: id.clone(), name, root, color, tabs: vec![], active: None, expanded: Default::default(), sessions: vec![], active_session: None, terms: vec![], active_term: None, split: "1".into(), panes: vec![], last_active: 0, recent: vec![], git: Default::default(), branch: None, touched: vec![], sel_dir: None, deps_dismissed: String::new(), editor_split: None, bookmarks: vec![], java_home: None, android_home: None, web_build: None, team: vec![], inbox: vec![], checks: vec![], checks_fix: 0, checks_limit: 0, ci_fix: 0 });
     s.active_id = Some(id);
 }
 
@@ -858,8 +887,11 @@ impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // edits a language server asked for (a quick fix's command)
         self.lang_apply_pending(window, cx);
+        // (0.9.1) recently used tabs, the split's groups, the bookmarks' marks (ui/editx.rs)
+        self.editx_frame(cx);
         // (0.8.5) the project's package managers read again now and then; a runtime's path typed in Settings
         self.pkg_tick(cx);
+        self.debug_tick(cx);
         // native web pages: only the one to show now is visible (never over a popup or another view)
         self.web_sync();
         crate::ui::kit::set_view_width(window.viewport_size().width);
@@ -872,6 +904,10 @@ impl Render for Workspace {
             }
             if crate::core::remote::is_remote(&path) && !self.editors.docs.contains_key(&path) && !self.editors.views.contains_key(&path) && crate::core::filetypes::of(&path).is_some_and(|(_, k)| crate::core::filetypes::surely_binary(k)) { let _ = self.tab_content(&path, window, cx); }
         }
+        // (0.9.1) the shown file's change bars, blame and snippets (ui/gitgutter.rs)
+        self.gx_frame(window, cx);
+        // (0.9.1) the ▶ of tests and programs in the gutter (ui/runui.rs)
+        self.run_frame(window, cx);
         if self.chat.health_recheck { self.chat.health_recheck = false; self.chat.health = None; self.check_claude_health(cx); }
         if self.reload_pending { self.reload_pending = false; self.editors.reload_clean(window, cx);
             // files of another Mac: asked for again (shown when they come, unless edited here)
@@ -900,7 +936,7 @@ impl Render for Workspace {
                 let max = !term_full && self.show_claude && side && ((self.center == Center::Editor && (p.tabs.is_empty() || self.saved.layout.claude_max)) || db_empty);
                 let claude = if self.show_claude { Some(self.claude_panel(&t, window, cx)) } else { None };
                 let mut term = if show_term { Some(self.terminal_panel(&t, window, cx)) } else { None };
-                let center_el = if term_full { term.take().unwrap() } else if self.center == Center::Review { self.review_view(&t, window, cx) } else if self.center == Center::Database { self.db_view(&t, window, cx) } else if self.center == Center::Docker { self.docker_view(&t, window, cx) } else if self.center == Center::Agents { self.agents_view(&t, window, cx) } else if self.center == Center::Web { self.web_view(&t, window, cx) } else { self.editor_area(&t, &p, cx) };
+                let center_el = if term_full { term.take().unwrap() } else if self.center == Center::Review { self.review_view(&t, window, cx) } else if self.center == Center::Database { self.db_view(&t, window, cx) } else if self.center == Center::Docker { self.docker_view(&t, window, cx) } else if self.center == Center::Agents { self.agents_view(&t, window, cx) } else if self.center == Center::Web { self.web_view(&t, window, cx) } else { self.editx_groups(&t, &p, window, cx) };
                 let claude_w = self.saved.layout.claude; let claude_h = self.saved.layout.claude_h; let term_h = self.saved.layout.term;
                 let mut col = div().flex_1().flex().flex_col().min_w_0().min_h_0();
                 let (claude_side, claude_bottom) = match claude { Some(c) if side => (Some(c), None), Some(c) => (None, Some(c)), None => (None, None) };
@@ -908,10 +944,12 @@ impl Render for Workspace {
                 col = col.child(div().flex_1().min_h_0().flex().child(claude_center.unwrap_or(center_el)));
                 if let Some(c) = claude_bottom { col = col.when(!max, |d| d.child(self.resizer(&t, "claudeH", false, cx))).child(div().h(px(claude_h)).flex_none().flex().child(c)); }
                 if let Some(tm) = term { col = col.child(self.resizer(&t, "term", false, cx)).child(div().h(px(term_h)).flex_none().flex().child(tm)); }
+                if let Some(dp) = self.debug_panel(&t, window, cx) { col = col.child(self.debug_resizer(&t, cx)).child(div().h(px(self.dbg.h)).flex_none().flex().child(dp)); }
                 let tree_on = self.saved.show_tree && self.center == Center::Editor;
                 let db_panel = match self.center { Center::Database => Some(self.db_panel(&t, window, cx)), Center::Docker => Some(self.docker_panel(&t, window, cx)), Center::Web => Some(self.web_panel(&t, window, cx)), Center::Agents => Some(self.agents_panel(&t, window, cx)), _ => None };
                 div().flex_1().flex().px(px(8.)).min_h_0()
-                    .child(self.rail(&t, cx))
+                    // (Hide All Panels: the editor only)
+                    .when(self.editx.zen.is_none(), |d| d.child(self.rail(&t, cx)))
                     .when(tree_on, |d| d.child(self.tree_panel(&t, &p, cx)).child(self.resizer(&t, "tree", true, cx)))
                     .when_some(db_panel, |d, el| d.child(el).child(self.resizer(&t, "db", true, cx)))
                     .child(col)
@@ -954,7 +992,7 @@ impl Render for Workspace {
             // a click anywhere on Tern takes the keyboard back from a web page
             .capture_key_down(cx.listener(|w, e: &gpui_kit::KeyDownEvent, window, cx| { if w.web_key(e, window, cx) { cx.stop_propagation(); } }))
             .capture_any_mouse_down(cx.listener(|w, _, _, _| w.web_take_keyboard()))
-            .on_mouse_down(gpui_kit::MouseButton::Left, cx.listener(|w, _, _, cx| { if w.ask_pop.take().is_some() | w.chat.sess_menu.take().is_some() | std::mem::take(&mut w.remote.menu) | w.db.picker.take().is_some() | w.db.menu.take().is_some() | w.files.menu.take().is_some() { cx.notify(); } }))
+            .on_mouse_down(gpui_kit::MouseButton::Left, cx.listener(|w, _, _, cx| { if w.ask_pop.take().is_some() | w.chat.sess_menu.take().is_some() | std::mem::take(&mut w.remote.menu) | w.db.picker.take().is_some() | w.db.menu.take().is_some() | w.files.menu.take().is_some() | w.debug_close_popups() | w.run_close_popups() { cx.notify(); } }))
             .on_mouse_down(gpui_kit::MouseButton::Right, cx.listener(|w, _, _, cx| { if w.chat.sess_menu.take().is_some() { cx.notify(); } }))
             .on_scroll_wheel(cx.listener(|w, _, _, cx| { if w.ask_pop.take().is_some() { cx.notify(); } })).on_action(cx.listener(|w, _: &Save, _, cx| w.save_active(cx))).text_color(t.tx).font_family(SANS).text_size(px(14.))
             .on_drop(cx.listener(|w, p: &gpui_kit::ExternalPaths, _, cx| { let v: Vec<_> = p.paths().to_vec(); w.drop_paths(&v, cx); }))
@@ -987,7 +1025,7 @@ impl Render for Workspace {
             .on_modifiers_changed(cx.listener(|w, e: &gpui_kit::ModifiersChangedEvent, window, cx| { w.keys_modifiers(&e.modifiers); w.shift_tap(&e.modifiers, window, cx) }))
             .capture_key_down(cx.listener(|w, _: &gpui_kit::KeyDownEvent, _, _| w.shift_typed()))
             .on_action(cx.listener(|w, _: &crate::ui::overlays::ChatFind, window, cx| { if let Some(s) = w.project().and_then(|p| p.active_session.clone()) { w.open_find(&s, window, cx); } }))
-            .on_action(cx.listener(|w, _: &crate::ui::overlays::CloseOverlay, _, cx| { if w.chat.sess_menu.take().is_some() { cx.notify(); } else if let Some(s) = w.term_rename.as_ref().map(|x| x.0.clone()) { w.finish_term_rename(&s, None, cx); } else if let Some(s) = w.chat.sess_rename.as_ref().map(|x| x.0.clone()) { w.finish_rename(&s, None, cx); } else if w.popup.is_some() { w.popup = None; cx.notify(); } else if w.overlay.is_some() { w.overlay = None; cx.notify(); } else if w.ask_pop.take().is_some() || w.param_info.take().is_some() { cx.notify(); } else { cx.propagate(); } }))
+            .on_action(cx.listener(|w, _: &crate::ui::overlays::CloseOverlay, _, cx| { if w.chat.sess_menu.take().is_some() { cx.notify(); } else if let Some(s) = w.term_rename.as_ref().map(|x| x.0.clone()) { w.finish_term_rename(&s, None, cx); } else if let Some(s) = w.chat.sess_rename.as_ref().map(|x| x.0.clone()) { w.finish_rename(&s, None, cx); } else if w.popup.is_some() { w.popup = None; cx.notify(); } else if w.overlay.is_some() { w.overlay = None; cx.notify(); } else if w.ask_pop.take().is_some() || w.param_info.take().is_some() { cx.notify(); } else if !w.editx_escape(cx) { cx.propagate(); } }))
             .child(self.title_bar(&t, cx))
             .children(self.remote_banner(&t, cx))
             .child(body)
@@ -1011,6 +1049,9 @@ impl Render for Workspace {
             .children(self.web_overlays(&t, cx))
             .children(self.keys_card(&t, cx))
             .children(self.chord_hint(&t))
+            .children(self.editx_popups(&t, cx))
+            .children(self.debug_popups(&t, cx))
+            .children(self.run_popups(&t, cx))
             .children(self.quit_card(&t, cx))
     }
 }

@@ -780,7 +780,6 @@ impl Workspace {
             RemoteUi::ReviewDone(r) => self.review_done(r, cx),
             RemoteUi::Db { tag, r } => self.on_db(tag, r, window, cx),
             RemoteUi::Lsp { root, status } => { self.remote.lsp.insert(root, Some(status)); }
-            RemoteUi::Files { sid, files } => { if let Some(u) = self.panes_ui.get_mut(&sid) { u.files = Some(files); } }
             RemoteUi::Slash { root, list } => { self.slash_cache.insert(root, list); }
             RemoteUi::Pty { tid, data, code } => match data { Some(d) => self.on_term(crate::ui::terminal::TermEv::Data(tid, d), cx), None => self.on_term(crate::ui::terminal::TermEv::Exit(tid, code.filter(|c| *c >= 0).map(|c| c as u32)), cx) },
             RemoteUi::Changed => cx.notify(),

@@ -1,0 +1,8 @@
+{
+  "HTML document": { "prefix": ["!", "html:5"], "body": ["<!DOCTYPE html>", "<html lang=\"${1:en}\">", "<head>", "\t<meta charset=\"UTF-8\">", "\t<meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\">", "\t<title>${2:Document}</title>", "</head>", "<body>", "\t$0", "</body>", "</html>"], "description": "HTML document" },
+  "Link a style sheet": { "prefix": "link:css", "body": "<link rel=\"stylesheet\" href=\"${1:style.css}\">$0", "description": "<link rel=stylesheet>" },
+  "Script": { "prefix": "script:src", "body": "<script src=\"${1:app.js}\"></script>$0", "description": "<script src>" },
+  "Link": { "prefix": "a", "body": "<a href=\"${1:#}\">${2:$TM_SELECTED_TEXT}</a>$0", "description": "<a href>" },
+  "Image": { "prefix": "img", "body": "<img src=\"${1}\" alt=\"${2}\">$0", "description": "<img>" },
+  "div": { "prefix": "div", "body": ["<div class=\"${1}\">", "\t$TM_SELECTED_TEXT$0", "</div>"], "description": "<div>" }
+}

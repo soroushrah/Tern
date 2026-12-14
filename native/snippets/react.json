@@ -1,0 +1,5 @@
+{
+  "Function component": { "prefix": "rfc", "body": ["export default function ${1:$TM_FILENAME_BASE}() {", "\treturn (", "\t\t<div>$0</div>", "\t);", "}"], "description": "React function component" },
+  "useState": { "prefix": "useState", "body": "const [${1:state}, ${2:setState}] = useState(${3});$0", "description": "React useState" },
+  "useEffect": { "prefix": "useEffect", "body": ["useEffect(() => {", "\t$1", "}, [${2}]);$0"], "description": "React useEffect" }
+}

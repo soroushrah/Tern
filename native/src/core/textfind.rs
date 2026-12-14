@@ -40,16 +40,25 @@ pub struct Opts {
     #[serde(default)] pub regex: bool,
     /// File mask: globs, comma separated (`*.php, !vendor/**`): `!` leaves files out
     #[serde(default)] pub mask: String,
-    /// also files .gitignore leaves out (vendor/)
+    /// an older Tern's "Include vendor & ignored files" (sent for an older Tern on the other machine; read when `scope`
+    /// is not given, as from an older device)
     #[serde(default)] pub include: bool,
+    /// (0.9.1) which files: gitignored ones too unless Settings says to skip them; the libraries when asked for
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub scope: Option<super::findex::Scope>,
     /// Replace in Files: what each match becomes (`$1` for a group with Regex)
     #[serde(default)] pub replace: Option<String>,
+    /// (0.9.1) Replace in Files' Preserve case (VS Code's AB, JetBrains' "Preserve case"): `user` → `account` becomes
+    /// `Account` where the match was `User`, `ACCOUNT` where it was `USER`
+    #[serde(default)] pub preserve: bool,
+    /// (0.9.1) across lines (ripgrep's -U); also on by itself for a query with a line break (`\n` in a Regex)
+    #[serde(default)] pub multiline: bool,
 }
 
 /// One match: where (line 1-based, column and length in characters), the line as shown (cut around a long match)
 /// with the match's place in it, the matched text, and what it becomes when replacing. `long`: the match is longer
-/// than MATCH_MAX: `old` is only its start, and it is not replaced.
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+/// than MATCH_MAX: `old` is only its start, and it is not replaced. `end`: a match over several lines ends there
+/// (line, and the column just after it, 1-based); the text shown is its first line.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
 pub struct Hit {
     pub path: String,
     pub line: u32,
@@ -60,6 +69,7 @@ pub struct Hit {
     pub old: String,
     #[serde(default, skip_serializing_if = "Option::is_none")] pub new: Option<String>,
     #[serde(default, skip_serializing_if = "is_false")] pub long: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub end: Option<[u32; 2]>,
 }
 fn is_false(b: &bool) -> bool { !*b }
 impl Hit {
@@ -67,7 +77,41 @@ impl Hit {
     fn size(&self) -> usize { self.path.len() + self.text.len() + self.old.len() + self.new.as_ref().map_or(0, |n| n.len()) + 96 }
 }
 
-pub struct Finder { re: regex::Regex, grep: grep_regex::RegexMatcher, replace: Option<String>, is_regex: bool }
+impl Opts {
+    /// The files this search reads (its scope, or the old flag's).
+    pub fn sc(&self) -> super::findex::Scope { self.scope.unwrap_or_else(|| super::findex::Scope::of_old(self.include)) }
+}
+
+pub struct Finder { re: regex::Regex, grep: grep_regex::RegexMatcher, replace: Option<String>, is_regex: bool, preserve: bool, multi: bool }
+
+/// Whether a search runs across lines: asked for, or its query has a line break (a typed one, or `\n` / `\r` in a Regex).
+pub fn is_multiline(o: &Opts) -> bool {
+    if o.multiline || o.q.contains('\n') { return true }
+    if !o.regex { return false }
+    let mut it = o.q.chars();
+    while let Some(c) = it.next() { if c == '\\' { if let Some('n' | 'r') = it.next() { return true } } }
+    false
+}
+
+/// What a replacement becomes for a match with Preserve case on (VS Code's buildReplaceStringWithCasePreserved): all
+/// capitals, all small letters, a capital first letter, or each part of `snake_case` / `kebab-case` on its own when the
+/// match and the replacement have as many parts.
+pub fn preserve_case(matched: &str, with: &str) -> String {
+    if matched.is_empty() { return with.to_string() }
+    let parts = |sep: char| matched.contains(sep) && with.contains(sep) && matched.split(sep).count() == with.split(sep).count();
+    let by = |sep: char| matched.split(sep).zip(with.split(sep)).map(|(m, w)| preserve_case(m, w)).collect::<Vec<_>>().join(&sep.to_string());
+    let (hy, us) = (parts('-'), parts('_'));
+    if hy && !us { return by('-') }
+    if us && !hy { return by('_') }
+    let first_up = |s: &str| { let mut c = s.chars(); c.next().map(|f| f.to_uppercase().chain(c).collect::<String>()).unwrap_or_default() };
+    let first_low = |s: &str| { let mut c = s.chars(); c.next().map(|f| f.to_lowercase().chain(c).collect::<String>()).unwrap_or_default() };
+    let f = matched.chars().next().unwrap_or(' ');
+    if matched.to_uppercase() == matched { with.to_uppercase() }
+    else if matched.to_lowercase() == matched { with.to_lowercase() }
+    else if f.to_lowercase().ne(std::iter::once(f)) { first_up(with) }
+    else if f.to_uppercase().ne(std::iter::once(f)) { first_low(with) }
+    else { with.to_string() }
+}
 
 fn word_char(c: Option<char>) -> bool { c.is_some_and(|c| c.is_alphanumeric() || c == '_') }
 /// A UTF-8 byte order mark: ripgrep's searcher leaves it out of line 1; the file (and the editor) has it.
@@ -87,9 +131,69 @@ impl Finder {
             p = format!("{}(?:{p}){}", if a { r"\b" } else { "" }, if b { r"\b" } else { "" });
         }
         let bad = |e: String| format!("Not a valid regular expression: {}", e.lines().last().unwrap_or(&e).trim().trim_start_matches("error: "));
-        let re = regex::RegexBuilder::new(&p).case_insensitive(!o.case).size_limit(50 << 20).build().map_err(|e| bad(e.to_string()))?;
-        let grep = RegexMatcherBuilder::new().case_insensitive(!o.case).line_terminator(Some(b'\n')).build(&p).map_err(|e| bad(e.to_string()))?;
-        Ok(Finder { re, grep, replace: o.replace.clone(), is_regex: o.regex })
+        let multi = is_multiline(o);
+        // across lines: `^` and `$` at each line, as ripgrep -U (the line is the whole text the regex sees otherwise)
+        let re = regex::RegexBuilder::new(&p).case_insensitive(!o.case).multi_line(multi).size_limit(50 << 20).build().map_err(|e| bad(e.to_string()))?;
+        let mut gb = RegexMatcherBuilder::new(); gb.case_insensitive(!o.case);
+        if multi { gb.multi_line(true); } else { gb.line_terminator(Some(b'\n')); }
+        let grep = gb.build(&p).map_err(|e| bad(e.to_string()))?;
+        Ok(Finder { re, grep, replace: o.replace.clone(), is_regex: o.regex, preserve: o.preserve && o.replace.is_some(), multi })
+    }
+    /// The search runs across lines.
+    pub fn multi(&self) -> bool { self.multi }
+    /// What the match `m` of `hay` becomes (a group's text with Regex; its case kept with Preserve case).
+    fn new_of(&self, hay: &str, m: &regex::Match) -> Option<String> {
+        let r = self.replace.as_ref()?;
+        let n = if self.is_regex {
+            let mut dst = String::new();
+            match self.re.captures_at(hay, m.start()) { Some(c) => c.expand(r, &mut dst), None => dst.push_str(r) }
+            dst
+        } else { r.clone() };
+        Some(if self.preserve { preserve_case(m.as_str(), &n) } else { n })
+    }
+    /// One match as listed: `line` is the line it starts in (without its line break), `start` where in it (bytes),
+    /// `before` the characters before it there; `end`: where a match over several lines ends.
+    #[allow(clippy::too_many_arguments)]
+    fn hit(&self, path: &str, lnum: u32, line: &str, lead: (usize, usize), start: usize, before: usize, m: &str, new: impl FnOnce() -> Option<String>, end: Option<[u32; 2]>) -> Hit {
+        let (lead_b, lead) = lead;
+        let len = m.chars().count();
+        // shown on its line: the whole match, or (over several lines) its part on the first one
+        let shown = if end.is_some() { line[start.min(line.len())..].chars().count() } else { len };
+        // the line as shown: from its first letter, or cut a little before a match far to the right
+        // (a match that starts in the line's leading spaces: shown from there)
+        let (ds, ds_b) = if before > lead + 80 { (before - 40, line[..start].char_indices().rev().nth(39).map(|x| x.0).unwrap_or(0)) } else if before < lead { (before, start) } else { (lead, lead_b) };
+        let cut = ds > lead;
+        let mut text: String = if cut { "…".into() } else { String::new() };
+        text.extend(line[ds_b..].chars().take(240));
+        let at = (before - ds + cut as usize) as u32;
+        let tl = text.chars().count() as u32;
+        let long = m.len() > MATCH_MAX;
+        let new = if long { None } else { new() };
+        // what it becomes is too long to show or send: listed, not replaced
+        let (new, long) = match new { Some(n) if n.len() > NEW_MAX => (None, true), n => (n, long) };
+        let old = if m.len() > MATCH_MAX { let mut e = MATCH_MAX.min(m.len()); while !m.is_char_boundary(e) { e -= 1; } m[..e].to_string() } else { m.to_string() };
+        Hit { path: path.to_string(), line: lnum, col: before as u32 + 1, len: len as u32, text, hl: [at.min(tl), (at + shown as u32).min(tl)], old, new, long, end }
+    }
+    /// The matches in a part of a text that starts at a line's start (line `lnum`, 1-based): a search across lines,
+    /// where a match may go over several lines.
+    pub fn block_hits(&self, path: &str, lnum: u32, block: &str, out: &mut Vec<Hit>) {
+        // (lines counted once along the part)
+        let (mut ln, mut ls, mut seen) = (lnum, 0usize, 0usize);
+        for m in self.re.find_iter(block).filter(|m| !m.is_empty()).take(LIMIT) {
+            for (i, b) in block[seen..m.start()].bytes().enumerate() { if b == b'\n' { ln += 1; ls = seen + i + 1; } }
+            seen = m.start();
+            let le = block[ls..].find('\n').map(|i| ls + i).unwrap_or(block.len());
+            let line = block[ls..le].trim_end_matches('\r');
+            let lead_b = line.len() - line.trim_start_matches(|c: char| c.is_whitespace() || c == BOM).len();
+            let start = (m.start() - ls).min(line.len());
+            let before = block[ls..m.start()].chars().count();
+            let end = m.as_str().contains('\n').then(|| {
+                let nl = m.as_str().bytes().filter(|b| *b == b'\n').count() as u32;
+                let last = m.as_str().rfind('\n').map(|i| i + 1).unwrap_or(0);
+                [ln + nl, m.as_str()[last..].chars().count() as u32 + 1]
+            });
+            out.push(self.hit(path, ln, line, (lead_b, line[..lead_b.min(line.len())].chars().count()), start, before, m.as_str(), || self.new_of(block, &m), end));
+        }
     }
     /// The matches in one line (its number 1-based).
     pub fn line_hits(&self, path: &str, lnum: u32, line: &str, out: &mut Vec<Hit>) {
@@ -100,25 +204,7 @@ impl Finder {
         let (mut at_b, mut at_c) = (0usize, 0usize);
         for m in self.re.find_iter(line).filter(|m| !m.is_empty()).take(PER_LINE) {
             at_c += line[at_b..m.start()].chars().count(); at_b = m.start();
-            let before = at_c;
-            let len = m.as_str().chars().count();
-            // the line as shown: from its first letter, or cut a little before a match far to the right
-            let (ds, ds_b) = if before > lead + 80 { (before - 40, line[..m.start()].char_indices().rev().nth(39).map(|x| x.0).unwrap_or(0)) } else { (lead, lead_b) };
-            let cut = ds > lead;
-            let mut text: String = if cut { "…".into() } else { String::new() };
-            text.extend(line[ds_b..].chars().take(240));
-            let at = (before - ds + cut as usize) as u32;
-            let tl = text.chars().count() as u32;
-            let long = m.len() > MATCH_MAX;
-            let new = if long { None } else { self.replace.as_ref().map(|r| if self.is_regex {
-                let mut dst = String::new();
-                match self.re.captures_at(line, m.start()) { Some(c) => c.expand(r, &mut dst), None => dst.push_str(r) }
-                dst
-            } else { r.clone() }) };
-            // what it becomes is too long to show or send: listed, not replaced
-            let (new, long) = match new { Some(n) if n.len() > NEW_MAX => (None, true), n => (n, long) };
-            let old = if m.len() > MATCH_MAX { let mut e = MATCH_MAX.min(m.as_str().len()); while !m.as_str().is_char_boundary(e) { e -= 1; } m.as_str()[..e].to_string() } else { m.as_str().to_string() };
-            out.push(Hit { path: path.to_string(), line: lnum, col: before as u32 + 1, len: len as u32, text, hl: [at.min(tl), (at + len as u32).min(tl)], old, new, long });
+            out.push(self.hit(path, lnum, line, (lead_b, lead), m.start(), at_c, m.as_str(), || self.new_of(line, &m), None));
         }
     }
     /// The matches in a text (an open file's unsaved edits). A byte order mark counts as the first character of line 1
@@ -126,6 +212,12 @@ impl Finder {
     pub fn in_text(&self, path: &str, text: &str) -> Vec<Hit> {
         let mut out = vec![];
         let (text, bom) = match text.strip_prefix(BOM) { Some(t) => (t, true), None => (text, false) };
+        if self.multi {
+            self.block_hits(path, 1, text, &mut out);
+            out.truncate(LIMIT);
+            if bom { for h in out.iter_mut().filter(|h| h.line == 1) { h.col += 1; } }
+            return out
+        }
         for (i, l) in text.split('\n').enumerate() {
             if self.re.is_match(l) {
                 let n0 = out.len();
@@ -146,12 +238,10 @@ fn overrides(dir: &str, mask: &str) -> Result<ignore::overrides::Override, Strin
     }
     b.build().map_err(|e| e.to_string())
 }
-fn walk_of(dir: &std::path::Path, include: bool, ov: ignore::overrides::Override) -> ignore::WalkBuilder {
-    let mut b = ignore::WalkBuilder::new(dir);
-    b.hidden(false).overrides(ov);
-    if include { b.standard_filters(false); }
-    b.filter_entry(|e| !super::findex::NEVER.iter().any(|n| e.file_name() == *n));
-    b
+/// The walks of a search of `dir` (findex's scope rules), with its file mask.
+fn walk_of(dir: &std::path::Path, sc: super::findex::Scope, ov: ignore::overrides::Override) -> Vec<ignore::WalkBuilder> {
+    let root = dir.to_string_lossy().to_string();
+    super::findex::walkers(dir, &root, sc, |_| true).into_iter().map(|mut b| { b.overrides(ov.clone()); b }).collect()
 }
 
 /// Whether a search of `dir` with these options reads this file (its mask, .gitignore unless `include`, the folders
@@ -159,7 +249,10 @@ fn walk_of(dir: &std::path::Path, include: bool, ov: ignore::overrides::Override
 pub fn in_scope(dir: &str, o: &Opts, path: &str) -> bool {
     let dir = dir.trim_end_matches('/');
     let Some(rel) = path.strip_prefix(dir).and_then(|r| r.strip_prefix('/')) else { return false };
-    if rel.is_empty() || rel.split('/').any(|seg| super::findex::NEVER.contains(&seg)) { return false }
+    let sc = o.sc();
+    if rel.is_empty() || sc.skips_path(rel) { return false }
+    // (.gitignore read only when Settings says to skip what it lists; the libraries asked for come all the same)
+    let respect = sc.gitignore && !(sc.libs && super::findex::in_libs(rel));
     let Ok(ov) = overrides(dir, &o.mask) else { return false };
     // the file, and each folder on the way to it (a folder left out leaves out what is in it)
     let mut cur = dir.to_string();
@@ -169,10 +262,10 @@ pub fn in_scope(dir: &str, o: &Opts, path: &str) -> bool {
         let last = k + 1 == parts.len();
         if ov.matched(&child, !last).is_ignore() { return false }
         // ignore files: the child listed from its folder with the search's own rules (they read the folders above too)
-        if !o.include && std::path::Path::new(&child).exists() {
+        if respect && std::path::Path::new(&child).exists() {
             let want = std::path::PathBuf::from(&child);
-            let mut b = walk_of(std::path::Path::new(&cur), false, ignore::overrides::Override::empty());
-            b.max_depth(Some(1));
+            let mut b = ignore::WalkBuilder::new(&cur);
+            b.hidden(false).max_depth(Some(1));
             if !b.build().flatten().any(|e| e.depth() == 1 && e.path() == want) { return false }
         }
         cur = child;
@@ -237,14 +330,14 @@ pub fn start(dir: &str, guest: &str, owner: &str, seq: u64, o: &Opts) -> Result<
     let ov = overrides(dir, &o.mask)?;
     if !std::path::Path::new(dir).is_dir() { return Err(format!("{dir} is not a folder here")) }
     let (id, s) = new_search(guest, owner, seq, None)?;
-    let (dir, include) = (dir.to_string(), o.include);
+    let (dir, sc) = (dir.to_string(), o.sc());
     std::thread::Builder::new().name("tern-find".into()).spawn(move || {
         let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(12);
-        let mut b = walk_of(std::path::Path::new(&dir), include, ov);
+        for mut b in walk_of(std::path::Path::new(&dir), sc, ov) {
         b.threads(threads);
         b.build_parallel().run(|| {
             let (s, f) = (s.clone(), f.clone());
-            let mut searcher = SearcherBuilder::new().line_number(true).binary_detection(BinaryDetection::quit(0)).build();
+            let mut searcher = SearcherBuilder::new().line_number(true).multi_line(f.multi).binary_detection(BinaryDetection::quit(0)).build();
             Box::new(move |e| {
                 use ignore::WalkState;
                 if s.cancel.load(Acquire) { return WalkState::Quit }
@@ -253,7 +346,7 @@ pub fn start(dir: &str, guest: &str, owner: &str, seq: u64, o: &Opts) -> Result<
                 let path = e.path().to_string_lossy().to_string();
                 let mut hits = vec![];
                 let mut l1_bom = false;
-                let _ = searcher.search_path(&f.grep, e.path(), Lossy(|lnum, line| { if lnum == 1 { l1_bom = line.starts_with(BOM); } f.line_hits(&path, lnum as u32, line, &mut hits); Ok(!s.cancel.load(Relaxed) && hits.len() < LIMIT) }));
+                let _ = searcher.search_path(&f.grep, e.path(), Lossy(|lnum, line| { if lnum == 1 { l1_bom = line.starts_with(BOM); } if f.multi { f.block_hits(&path, lnum as u32, line, &mut hits); } else { f.line_hits(&path, lnum as u32, line, &mut hits); } Ok(!s.cancel.load(Relaxed) && hits.len() < LIMIT) }));
                 // the searcher left a byte order mark out of line 1: its columns count it, as the file and the editor do
                 if hits.first().is_some_and(|h| h.line == 1) && !l1_bom && starts_with_bom(e.path()) { for h in hits.iter_mut().filter(|h| h.line == 1) { h.col += 1; } }
                 s.searched.fetch_add(1, Relaxed);
@@ -269,6 +362,8 @@ pub fn start(dir: &str, guest: &str, owner: &str, seq: u64, o: &Opts) -> Result<
                 WalkState::Continue
             })
         });
+        if s.cancel.load(Acquire) { break }
+        }
         s.ms.store(s.started.elapsed().as_millis() as u64, Relaxed);
         s.done.store(true, Release);
     }).map_err(|e| e.to_string())?;
@@ -315,7 +410,8 @@ pub fn apply_text(text: &str, edits: &[Edit]) -> (String, usize, usize, Option<s
         let le = starts.get(e.line as usize).copied().unwrap_or(text.len());
         let line = &text[ls..le];
         let off = line.char_indices().nth(e.col.saturating_sub(1) as usize).map(|x| x.0).unwrap_or(if e.col as usize == line.chars().count() + 1 { line.len() } else { usize::MAX });
-        if off == usize::MAX || !line[off..].starts_with(&e.old) || e.old.is_empty() { skipped += 1; continue }
+        // (from there on in the whole text: a match over several lines goes past its first line)
+        if off == usize::MAX || !text[ls + off..].starts_with(&e.old) || e.old.is_empty() { skipped += 1; continue }
         at.push((ls + off, ls + off + e.old.len(), &e.new));
     }
     at.sort_by_key(|x| x.0);
@@ -374,6 +470,8 @@ pub fn replace_files(root: Option<&str>, guest: &str, files: &[(String, Vec<Edit
             let text = std::fs::read_to_string(path).map_err(|e| if e.kind() == std::io::ErrorKind::InvalidData { "not UTF-8 text: left as it is".to_string() } else { e.to_string() })?;
             let (new, n, skipped, _) = apply_text(&text, edits);
             if n > 0 {
+                // (0.9.1) Local History: the file as it was, labelled, before it is written (here, where the file is)
+                super::localhistory::snapshot_later(path, Some(text.clone()), "Label", "Before Replace in Files");
                 super::fsx::write_file(path, &new)?;
                 kept += text.len();
                 if kept <= UNDO_MAX { undo.push((path.clone(), text, hash(&new))); }
@@ -433,7 +531,7 @@ pub fn start_any(dir: &str, owner: &str, seq: u64, o: &Opts) -> Result<u64, Stri
                 let at = place_of(&text, &o.q, o.case);
                 let n = o.q.chars().count() as u32;
                 let tl = text.chars().count() as u32;
-                hits.push(Hit { path: super::remote::join(&id_root, h["path"].as_str().unwrap_or("")), line: h["line"].as_u64().unwrap_or(1) as u32, col: 0, len: n, text, hl: [at.min(tl), (at + n).min(tl)], old: o.q.clone(), new: None, long: false });
+                hits.push(Hit { path: super::remote::join(&id_root, h["path"].as_str().unwrap_or("")), line: h["line"].as_u64().unwrap_or(1) as u32, col: 0, len: n, text, hl: [at.min(tl), (at + n).min(tl)], old: o.q.clone(), ..Default::default() });
             }
             s.files.store(hits.iter().map(|h| &h.path).collect::<std::collections::HashSet<_>>().len(), Relaxed);
             *s.hits.lock().unwrap() = hits; s.done.store(true, Release);
@@ -657,14 +755,20 @@ mod tests {
         let root = tree("scope", &[(".gitignore", "ignored/\n*.log\n"), ("src/a.php", ""), ("src/b.js", ""), ("ignored/c.php", ""), ("x.log", ""), ("node_modules/m/d.php", ""), ("vendor/v.php", "")]);
         let _ = std::process::Command::new("git").args(["init", "-q"]).current_dir(&root).status();
         let p = |r: &str| format!("{root}/{r}");
-        let all = Opts { q: "x".into(), ..Default::default() };
+        use super::super::findex::Scope;
+        // (0.9.1) by default what .gitignore lists is searched too; the libraries only with Include libraries
+        let def = Opts { q: "x".into(), scope: Some(Scope::default()), ..Default::default() };
+        assert!(in_scope(&root, &def, &p("ignored/c.php")) && in_scope(&root, &def, &p("x.log")) && !in_scope(&root, &def, &p("vendor/v.php")) && !in_scope(&root, &def, &p("node_modules/m/d.php")));
+        let libs = Opts { scope: Some(Scope { libs: true, gitignore: false }), ..def.clone() };
+        assert!(in_scope(&root, &libs, &p("vendor/v.php")) && in_scope(&root, &libs, &p("node_modules/m/d.php")));
+        // Settings' "Skip files listed in .gitignore"
+        let all = Opts { q: "x".into(), scope: Some(Scope { libs: true, gitignore: true }), ..Default::default() };
         assert!(in_scope(&root, &all, &p("src/a.php")) && in_scope(&root, &all, &p("src/b.js")) && in_scope(&root, &all, &p("vendor/v.php")));
         assert!(!in_scope(&root, &all, &p("ignored/c.php")), "a folder .gitignore leaves out");
         assert!(!in_scope(&root, &all, &p("x.log")), "a file .gitignore leaves out");
-        assert!(!in_scope(&root, &all, &p("node_modules/m/d.php")), "never searched");
         assert!(!in_scope(&root, &all, "/elsewhere/a.php"));
-        let inc = Opts { include: true, ..all.clone() };
-        assert!(in_scope(&root, &inc, &p("ignored/c.php")), "with ignored files");
+        let inc = Opts { include: true, q: "x".into(), ..Default::default() };
+        assert!(in_scope(&root, &inc, &p("ignored/c.php")), "an older device's \"with ignored files\"");
         let php = Opts { mask: "*.php".into(), ..all.clone() };
         assert!(in_scope(&root, &php, &p("src/a.php")) && !in_scope(&root, &php, &p("src/b.js")));
         let not_vendor = Opts { mask: "!vendor/**".into(), ..all.clone() };
@@ -717,5 +821,79 @@ mod tests {
         ];
         trim_undo(&mut u);
         assert_eq!(u.iter().map(|x| x.token).collect::<Vec<_>>(), vec![3], "too old, then too large together");
+    }
+
+    /// (0.9.1) Replace in Files' Preserve case, as VS Code's buildReplaceStringWithCasePreserved: the replacement takes the
+    /// case of each match (all capitals, all small, a capital first), and `snake_case` / `kebab-case` part by part.
+    #[test]
+    fn preserve_case_follows_each_match() {
+        for (m, w, want) in [("user", "account", "account"), ("User", "account", "Account"), ("USER", "account", "ACCOUNT"), ("uSER", "Account", "account"),
+            ("user_name", "account_id", "account_id"), ("User_Name", "account_id", "Account_Id"), ("USER_NAME", "account_id", "ACCOUNT_ID"), ("user-name", "Account-Id", "account-id"),
+            ("userName", "accountId", "accountId"), ("UserName", "accountId", "AccountId"), ("user_name", "accountId", "accountid"), ("Über", "ändern", "Ändern"), ("", "x", "x"), ("123", "abc", "ABC")] {
+            assert_eq!(preserve_case(m, w), want, "{m} → {w}");
+        }
+        let root = tree("preserve", &[("a.php", "$user = new User(); // USER, users\n")]);
+        let hits = run_all(&root, &Opts { replace: Some("account".into()), preserve: true, ..o("user") });
+        assert_eq!(hits.iter().map(|h| h.new.clone().unwrap()).collect::<Vec<_>>(), vec!["account", "Account", "ACCOUNT", "account"]);
+        let edits: Vec<Edit> = hits.iter().filter_map(Edit::of).collect();
+        replace_files(None, "", &[(hits[0].path.clone(), edits)]);
+        assert_eq!(std::fs::read_to_string(format!("{root}/a.php")).unwrap(), "$account = new Account(); // ACCOUNT, accounts\n");
+        // off: as typed; with Regex: the group's text, then its case
+        assert!(run_all(&root, &Opts { replace: Some("x".into()), ..o("account") }).iter().all(|h| h.new.as_deref() == Some("x")));
+        let re = run_all(&root, &Opts { regex: true, preserve: true, replace: Some("${1}_v2".into()), ..o(r"(acc)ount") });
+        assert_eq!(re.iter().map(|h| h.new.clone().unwrap()).collect::<Vec<_>>(), vec!["acc_v2", "Acc_v2", "ACC_V2", "acc_v2"]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// (0.9.1) A Regex with `\n` searches across lines (ripgrep -U): the match is listed at its first line with where it
+    /// ends, and replaced where it still reads as found (also in an open file's text); single-line searches are as before.
+    #[test]
+    fn a_regex_with_a_line_break_matches_across_lines_and_replaces_them() {
+        let root = tree("multi", &[("a.rs", "fn a() {\n    one();\n}\nfn b() {\n    two();\n}\n"), ("b.txt", "nothing here\n"), ("img.bin", "fn a() {\n\0\0")]);
+        assert!(is_multiline(&Opts { regex: true, ..o(r"\{\n\s+") }) && !is_multiline(&Opts { regex: true, ..o(r"\\n") }) && !is_multiline(&o(r"a\n")) && is_multiline(&Opts { multiline: true, ..o("x") }));
+        let hits = run_all(&root, &Opts { regex: true, replace: Some("{ ".into()), ..o(r"\{\n\s+") });
+        let mut hs: Vec<&Hit> = hits.iter().filter(|h| h.path.ends_with("a.rs")).collect(); hs.sort_by_key(|h| h.line);
+        assert_eq!(hits.len(), 2, "binary files are still left out: {hits:?}");
+        assert_eq!(hs.iter().map(|h| (h.line, h.col, h.end)).collect::<Vec<_>>(), vec![(1, 8, Some([2, 5])), (4, 8, Some([5, 5]))]);
+        assert_eq!((hs[0].text.as_str(), hs[0].hl, hs[0].old.as_str(), hs[0].len), ("fn a() {", [7, 8], "{\n    ", 6));
+        // `^` and `$` at each line, as ripgrep -U
+        let anch = run_all(&root, &Opts { regex: true, ..o(r"\);\n}$") });
+        assert_eq!(anch.iter().filter(|h| h.path.ends_with("a.rs")).count(), 2, "{anch:?}");
+        // replaced across lines; a match that changed meanwhile is left alone
+        let mut edits: Vec<Edit> = hs.iter().filter_map(|h| Edit::of(h)).collect();
+        edits[1].old = "{\n  changed".into();
+        let r = replace_files(None, "", &[(hs[0].path.clone(), edits)]);
+        assert_eq!((r["replaced"].as_u64(), r["files"][0]["skipped"].as_u64()), (Some(1), Some(1)), "{r}");
+        assert_eq!(std::fs::read_to_string(format!("{root}/a.rs")).unwrap(), "fn a() { one();\n}\nfn b() {\n    two();\n}\n");
+        // an open file's text gives the same places (a byte order mark counts on line 1)
+        let f = Finder::new(&Opts { regex: true, ..o(r"\{\n\s+") }).unwrap();
+        assert_eq!(f.in_text("x", "\u{FEFF}fn a() {\n  x\n}").iter().map(|h| (h.line, h.col, h.end)).collect::<Vec<_>>(), vec![(1, 9, Some([2, 3]))]);
+        // single line: as before (no end), and `\n` cannot be in a match
+        let one = run_all(&root, &Opts { regex: true, ..o(r"two\(\)") });
+        assert_eq!(one.iter().map(|h| (h.line, h.end)).collect::<Vec<_>>(), vec![(4, None)], "(line 4 since the replace)");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A match that starts in a line's leading spaces (`^\s+x`) counted its place from the first letter: it went below 0.
+    #[test]
+    fn a_match_in_the_leading_spaces_is_shown_from_there() {
+        let f = Finder::new(&Opts { regex: true, ..o(r"^\s+x") }).unwrap();
+        let h = f.in_text("p", "    x = 1\n");
+        assert_eq!((h[0].col, h[0].hl, h[0].text.as_str()), (1, [0, 5], "    x = 1"));
+    }
+
+    /// (0.9.1, the owner's rule) Find in Files finds a gitignored component by default, the libraries only with Include
+    /// libraries, build output never; Skip files listed in .gitignore hides the component.
+    #[test]
+    fn find_in_files_reads_gitignored_files_by_default() {
+        use super::super::findex::Scope;
+        let root = tree("gi", &[(".gitignore", "components/\nnode_modules/\n"), ("src/a.ts", "needle\n"), ("components/ui/b.tsx", "needle\n"), ("node_modules/x/c.js", "needle\n"), ("build/d.js", "needle\n")]);
+        let _ = std::process::Command::new("git").args(["init", "-q"]).current_dir(&root).status();
+        let found = |sc: Scope| { let mut v: Vec<String> = run_all(&root, &Opts { scope: Some(sc), ..o("needle") }).into_iter().map(|h| h.path[root.len() + 1..].to_string()).collect(); v.sort(); v };
+        assert_eq!(found(Scope::default()), vec!["components/ui/b.tsx", "src/a.ts"]);
+        assert_eq!(found(Scope { libs: true, gitignore: false }), vec!["components/ui/b.tsx", "node_modules/x/c.js", "src/a.ts"]);
+        assert_eq!(found(Scope { libs: false, gitignore: true }), vec!["src/a.ts"]);
+        assert_eq!(found(Scope { libs: true, gitignore: true }), vec!["node_modules/x/c.js", "src/a.ts"]);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

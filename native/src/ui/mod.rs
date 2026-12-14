@@ -5,6 +5,8 @@ pub mod editor;
 pub mod ctheme;
 pub mod chat;
 pub mod review;
+pub mod gitgutter;
+pub mod snippetsui;
 pub mod terminal;
 pub mod overlays;
 pub mod search;
@@ -30,5 +32,15 @@ pub mod agenttools;
 pub mod webpanel;
 pub mod fswatch;
 pub mod viewer;
+pub mod downloads;
+pub mod dragout;
+pub mod treereload;
 pub mod thismac;
 pub mod varsui;
+pub mod editx;
+// (0.9.1) the Debug panel, breakpoints in the gutter, debug keys
+pub mod debugui;
+// (0.9.1) the ▶ of Go, Rust and Python tests and programs in the gutter, organize imports on save
+pub mod runui;
+// (0.9.1) the quick fixes of a file's other language helpers (Ruff next to basedpyright)
+pub mod langextra;

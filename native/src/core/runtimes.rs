@@ -106,6 +106,9 @@ fn edit(f: &Path, change: impl FnOnce(&mut BTreeMap<String, Choices>)) -> Result
     std::fs::write(&tmp, serde_json::to_string_pretty(&all).unwrap_or_default() + "\n").map_err(|e| format!("{}: {e}", tmp.display()))?;
     std::fs::rename(&tmp, f).map_err(|e| { let _ = std::fs::remove_file(&tmp); format!("{}: {e}", f.display()) })
 }
+/// (0.9.1) Bumped at every choice made from this process (here, or sent to the project's machine): the window
+/// looks at once whether a running language helper should restart with it.
+pub static REV: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Choose (Some) or go back to automatic (None) for a project of this machine.
 pub fn set_in(f: &Path, root: &str, kind: &str, path: Option<&str>) -> Result<(), String> {
     if !KINDS.iter().any(|k| k.0 == kind) { return Err(format!("No runtime \"{kind}\": {}", KINDS.iter().map(|k| k.0).collect::<Vec<_>>().join(", "))) }
@@ -120,8 +123,9 @@ pub fn set_in(f: &Path, root: &str, kind: &str, path: Option<&str>) -> Result<()
 pub fn set(root: &str, kind: &str, path: Option<&str>) -> Result<(), String> { set_in(&file(), root, kind, path) }
 /// The same where the project is (asked of the machine that has it).
 pub fn set_any(root: &str, kind: &str, path: Option<&str>) -> Result<(), String> {
-    if crate::core::remote::is_remote(root) { return crate::core::remote::call(root, "runtimes_set", json!({"root": root, "kind": kind, "path": path.unwrap_or("")})).map(|_| ()) }
-    set(root, kind, path)
+    let r = if crate::core::remote::is_remote(root) { crate::core::remote::call(root, "runtimes_set", json!({"root": root, "kind": kind, "path": path.unwrap_or("")})).map(|_| ()) } else { set(root, kind, path) };
+    REV.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    r
 }
 /// Before 0.8.5 a project's JDK / Android SDK path was kept with the project (Settings → Editor): moved into its
 /// runtimes once (marked as moved, see MIGRATED), unless a choice was made there since. True only when every path
@@ -210,7 +214,10 @@ pub fn term_env_with(ch: &Choices, root: &str, build: Option<(&str, &str)>) -> V
     }
     let base = env.iter().find(|x| x.0 == "PATH").map(|x| x.1.clone()).unwrap_or_else(crate::backend::extras::full_path);
     // (a JDK / SDK moved from an older Tern feeds the build above, as it did; plain terminals stay as they were)
-    let real = real_choices(ch);
+    let mut real = real_choices(ch);
+    // (0.9.1) a Python project's own virtualenv (.venv, venv, Poetry's) when none is chosen: its terminals, Run tasks
+    // and tests run with it, as VS Code activates it (the Runtimes screen shows it as the current one already)
+    if !real.contains_key("python") && !root.is_empty() { if let Some(e) = crate::core::lsp_recipes::python_env(Path::new(root), &crate::core::lsp_recipes::home()) { real.insert("python".into(), e.venv.to_string_lossy().to_string()); } }
     for (k, v) in env_of(&real, &base) { if let Some(e) = env.iter_mut().find(|x| x.0 == k) { e.1 = v; } else { env.push((k, v)); } }
     // the user's own shell finds the chosen ones first anyway: no startup folder of Tern's is needed for them
     if let Some(login) = crate::core::lsp_recipes::login_path_if_known() { already_first(&real, &login, &mut env); }
@@ -568,6 +575,31 @@ pub fn report_any(root: &str, global: (&str, &str), legacy: (Option<&str>, Optio
     Ok(Report { moved, ..report(root, global) })
 }
 
+/// (0.9.1) The status bar's Runtimes button: the project's runtimes in a few words ("JDK 21 · Node 20"; a missing one
+/// as "Node missing"), and whether one is missing. None: the project uses none of them. Made once when the runtimes
+/// are read, never while drawing.
+pub fn summary(r: &Report) -> Option<(String, bool)> {
+    let mut parts = vec![]; let mut missing = false;
+    for x in r.runtimes.iter().filter(|x| x.used) {
+        let name = match x.kind.as_str() { "android" => "Android", k => name_of(k) };
+        match &x.current {
+            Some(c) => {
+                let v = c.version.trim().trim_start_matches(['v', 'V']);
+                // a major version where that is how people say it (JDK 21, Node 20), else major.minor (Python 3.12)
+                let keep = if matches!(x.kind.as_str(), "jdk" | "node" | "android" | "xcode") { 1 } else { 2 };
+                let short: Vec<&str> = v.split(['.', ' ', '+', '-', '_']).filter(|p| !p.is_empty()).take(keep).collect();
+                let short = if short.iter().all(|p| p.chars().all(|c| c.is_ascii_digit())) { short.join(".") } else { String::new() };
+                parts.push(if short.is_empty() { name.to_string() } else { format!("{name} {short}") });
+            }
+            None => { missing = true; parts.push(format!("{name} missing")); }
+        }
+    }
+    if parts.is_empty() { return None }
+    let more = parts.len().saturating_sub(3);
+    parts.truncate(3);
+    Some((format!("{}{}", parts.join(" · "), if more > 0 { format!(" +{more}") } else { String::new() }), missing))
+}
+
 /// The runtimes as Claude reads them (tern_runtimes list).
 pub fn text(r: &Report) -> String {
     let mut s = String::from("Runtimes of this project on the machine that has it (tern_runtimes op set chooses one, op install installs a missing one in a terminal tab the user watches):\n");
@@ -616,6 +648,20 @@ pub fn tool(root: &str, a: &Value, global: (&str, &str)) -> Result<crate::core::
 
 #[cfg(test)]
 mod tests {
+    /// (0.9.1) The status bar's Runtimes button: what the project uses, short; a missing one said.
+    #[test]
+    fn the_status_bar_summary_is_short() {
+        let rt = |kind: &str, used: bool, v: Option<&str>| Runtime { kind: kind.into(), name: name_of(kind).into(), used, current: v.map(|v| Found { path: "/x".into(), version: v.into(), from: String::new() }), ..Default::default() };
+        let r = Report { runtimes: vec![rt("jdk", true, Some("21.0.2")), rt("node", true, Some("v20.11.1")), rt("php", false, Some("8.3.4")), rt("python", true, Some("3.12.1"))], ..Default::default() };
+        assert_eq!(summary(&r), Some(("JDK 21 · Node 20 · Python 3.12".to_string(), false)));
+        let r = Report { runtimes: vec![rt("node", true, None), rt("go", true, Some("1.22.1"))], ..Default::default() };
+        assert_eq!(summary(&r), Some(("Node missing · Go 1.22".to_string(), true)));
+        let r = Report { runtimes: vec![rt("jdk", true, Some("")), rt("php", false, None)], ..Default::default() };
+        assert_eq!(summary(&r), Some(("JDK".to_string(), false)), "no version known: the name");
+        assert_eq!(summary(&Report { runtimes: vec![rt("php", false, Some("8.3"))], ..Default::default() }), None, "nothing used: no button");
+        let many = Report { runtimes: ["jdk", "node", "php", "python", "go"].iter().map(|k| rt(k, true, Some("1.2.3"))).collect(), ..Default::default() };
+        assert_eq!(summary(&many).unwrap().0, "JDK 1 · Node 1 · PHP 1.2 +2");
+    }
     use super::*;
     use std::fs;
     fn tmp(n: &str) -> PathBuf { let d = std::env::temp_dir().join(format!("tern-rt-{n}-{}", std::process::id())); let _ = fs::remove_dir_all(&d); fs::create_dir_all(&d).unwrap(); d }

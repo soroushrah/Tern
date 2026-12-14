@@ -66,7 +66,9 @@ impl Workspace {
     /// A file / folder that moved (renamed): open tabs follow it (saved, reopened at the new path), the tree keeps it open.
     pub(crate) fn files_moved(&mut self, from: &str, to: &str, cx: &mut Context<Self>) {
         let pre = format!("{from}/");
-        let tabs: Vec<String> = self.project().map(|p| p.tabs.iter().map(|t| t.path.clone()).filter(|t| t == from || t.starts_with(&pre)).collect()).unwrap_or_default();
+        let mut tabs: Vec<String> = self.project().map(|p| p.tabs.iter().map(|t| t.path.clone()).filter(|t| t == from || t.starts_with(&pre)).collect()).unwrap_or_default();
+        // (0.9.1) the other groups of a split editor too
+        for t in self.project().and_then(|p| p.editor_split.as_ref()).map(|s| s.groups.iter().flat_map(|g| g.tabs.clone()).collect::<Vec<_>>()).unwrap_or_default() { if (t == from || t.starts_with(&pre)) && !tabs.contains(&t) { tabs.push(t); } }
         // open editors (unsaved edits included) and views follow the file to its new name
         let fix0 = |p: &str| if p == from { to.to_string() } else if let Some(r) = p.strip_prefix(&pre) { format!("{to}/{r}") } else { p.to_string() };
         // each editor opens again under its new name (its saving, language server and colours follow the name); unsaved
@@ -82,6 +84,9 @@ impl Workspace {
         if let Some(p) = self.project_mut() {
             for t in p.tabs.iter_mut() { t.path = fix(&t.path); }
             if let Some(a) = p.active.clone() { p.active = Some(fix(&a)); }
+            // (0.9.1) the split editor's other groups and the bookmarks follow it too
+            if let Some(sp) = p.editor_split.as_mut() { for g in sp.groups.iter_mut() { for t in g.tabs.iter_mut() { *t = fix(t); } if let Some(a) = g.active.clone() { g.active = Some(fix(&a)); } } }
+            for b in p.bookmarks.iter_mut() { b.path = fix(&b.path); }
             let ex: Vec<(String, bool)> = p.expanded.iter().map(|(k, v)| (fix(k), *v)).collect(); p.expanded = ex.into_iter().collect();
             if let Some(s) = p.sel_dir.clone() { p.sel_dir = Some(fix(&s)); }
         }
@@ -91,6 +96,14 @@ impl Workspace {
     pub(crate) fn files_gone(&mut self, paths: &[String], cx: &mut Context<Self>) {
         let open: Vec<String> = self.project().map(|p| p.tabs.iter().map(|t| t.path.clone()).filter(|t| paths.iter().any(|g| t == g || t.starts_with(&format!("{g}/")))).collect()).unwrap_or_default();
         for t in open { self.editors.close(&t); if let Some(p) = self.project_mut() { p.tabs.retain(|x| x.path != t); if p.active.as_deref() == Some(t.as_str()) { p.active = p.tabs.last().map(|x| x.path.clone()); } } }
+        // (0.9.1) the split editor's other groups and the bookmarks lose them too
+        let gone = |t: &str| paths.iter().any(|g| t == g || t.starts_with(&format!("{g}/")));
+        let mut far = vec![];
+        if let Some(p) = self.project_mut() {
+            if let Some(sp) = p.editor_split.as_mut() { for g in sp.groups.iter_mut() { far.extend(g.tabs.iter().filter(|t| gone(t)).cloned()); g.tabs.retain(|t| !gone(t)); } }
+            p.bookmarks.retain(|b| !gone(&b.path)); crate::core::editx::normalize(p);
+        }
+        for t in far { self.editors.close(&t); }
         self.files.sel.retain(|s| !paths.contains(s));
         self.persist(); cx.notify();
     }
@@ -166,7 +179,7 @@ impl Workspace {
         match edit {
             Edit::New { parent: pd, dir, .. } => {
                 let path = format!("{pd}/{}", name.trim_start_matches('/'));
-                let r = xfer::op(&path, json!({"op": if dir { "new_dir" } else { "new_file" }, "path": path}));
+                let r = xfer::op(&path, json!({"op": if dir { "new_dir" } else { "new_file" }, "path": path, "template": true}));
                 match r {
                     Ok(_) => { let made_in = parent(&path); self.reload_dirs(&[pd.clone(), made_in.clone()]); self.files.sel = vec![path.clone()];
                         if !dir { self.open_file(&path, window, cx); } else if let Some(p) = self.project_mut() { p.expanded.insert(path.clone(), true); } }
@@ -228,7 +241,11 @@ impl Workspace {
         self.files_place(srcs, dir.to_string(), mv, cx);
     }
     /// Files dropped from Finder or the desktop onto a folder: copied there.
-    pub fn files_drop(&mut self, paths: Vec<String>, dir: &str, cx: &mut Context<Self>) { self.files_place(paths, dir.to_string(), false, cx); }
+    pub fn files_drop(&mut self, paths: Vec<String>, dir: &str, cx: &mut Context<Self>) {
+        // (0.9.1) rows dragged out of the window and back onto the tree: still a move inside the tree
+        if crate::ui::dragout::is_own(&paths) { self.files_drag_move(paths, dir, cx); return }
+        self.files_place(paths, dir.to_string(), false, cx);
+    }
     /// Rows dragged inside the tree onto a folder: moved there.
     pub fn files_drag_move(&mut self, paths: Vec<String>, dir: &str, cx: &mut Context<Self>) {
         let paths: Vec<String> = paths.into_iter().filter(|p| parent(p) != dir && p != dir && !dir.starts_with(&format!("{p}/"))).collect();
@@ -323,6 +340,8 @@ impl Workspace {
 
     // ---------------------------------------------------------------- answers from the background
     pub fn on_files(&mut self, parts: &[&str], r: Result<serde_json::Value, String>, cx: &mut Context<Self>) {
+        // (0.9.1) downloads and drags out of the window: ui/downloads.rs
+        if self.on_downloads(parts, &r, cx) { return }
         match (parts, r) {
             (["progress"], Ok(v)) => { self.files.busy = Some((v["what"].as_str().unwrap_or("").to_string(), v["f"].as_f64().unwrap_or(0.) as f32)); }
             (["done"], Ok(v)) => {
@@ -375,6 +394,8 @@ impl Workspace {
                 .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .child(act!("fm-newfile", "New File…", "", move |w, _, window, cx| w.files_start_new(&d1, false, window, cx)))
                 .child(act!("fm-newdir", "New Folder…", "", move |w, _, window, cx| w.files_start_new(&d2, true, window, cx)))
+                // (0.9.1) New ▸ Go File / Rust File / Python File, as JetBrains has them (a Go file starts with its package)
+                .children(self.new_file_kinds().into_iter().map(|(id, label, ext)| { let d = dir.clone(); it(id, label, "").on_click(cx.listener(move |w, _, window, cx| w.files_start_new_kind(&d, ext, window, cx))) }))
                 .child(it("fm-ainew", "New file with Claude…", "").child(icon("spark", 12., t.clay)).on_click(cx.listener(move |w, _, window, cx| w.files_ai_new(&d3, window, cx))))
                 // several files by taps (as ⌘-click): Done in the tree's header ends it
                 .child(act!("fm-multi", if self.files.multi { "Stop Selecting Several" } else { "Select Several" }, "⌘-click", move |w, _, _, cx| { w.files.multi = !w.files.multi; w.files.menu = None; cx.notify(); }))
@@ -397,9 +418,18 @@ impl Workspace {
                     .child(act!("fm-path", "Copy Path", "", move |w, _, _, cx| { let s = f2.clone(); let s = crate::core::remote::split(&s).map(|x| x.1.to_string()).unwrap_or(s); cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(s)); w.files.menu = None; w.flash("Path copied", cx); }))
                     .child(act!("fm-relpath", "Copy Relative Path", "", move |w, _, _, cx| { let r = w.root(); let s = f3.strip_prefix(&format!("{r}/")).unwrap_or(&f3).to_string(); cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(s)); w.files.menu = None; w.flash("Relative path copied", cx); }));
             }
+            // (0.9.1) another machine's files: to this Mac's downloads folder, or asked where (as a browser's Save As)
+            if remote && !on_root {
+                let (q1, q2) = (paths.clone(), paths.clone());
+                col = col.child(sep())
+                    .child(act!("fm-download", "Download to This Mac", "", move |w, _, _, cx| w.download_here(q1.clone(), cx)))
+                    .child(act!("fm-downloadto", "Download to…", "", move |w, _, _, cx| w.download_to(q2.clone(), cx)));
+            }
             col = col.when(!remote, |c| c.child(act!("fm-reveal", "Reveal in Finder", "", move |w, _, _, cx| { let _ = std::process::Command::new("/usr/bin/open").arg("-R").arg(&f4).status(); w.files.menu = None; cx.notify(); })))
                 .child(act!("fm-term", "Open Terminal Here", "", move |w, _, _, cx| { w.files.menu = None; w.open_term_at(&d5, cx); }))
                 .child(act!("fm-find", "Find in This Folder…", "", move |w, _, window, cx| { w.files.menu = None; w.open_overlay("text", window, cx); if let Some(o) = w.overlay.as_mut() { o.scope = Some(d6.clone()); } }))
+                // (0.9.1) read it again from disk (on empty space: the whole project, as ⌥⌘Y)
+                .child({ let rp: Vec<String> = if on_root { vec![String::new()] } else { paths.clone() }; let k = if on_root { key_of("Synchronize") } else { String::new() }; act!("fm-reload", "Reload from Disk", &k, move |w, _, window, cx| for p in &rp { w.files_reload(p, window, cx); }) })
                 .child(sep())
                 .child(it("fm-ask", if on_root { "Ask Claude about the project" } else if one { "Ask Claude about this" } else { "Ask Claude about these" }, "").child(icon("spark", 12., t.clay)).on_click(cx.listener(move |w, _, window, cx| { w.files.menu = None; let p = if p6.is_empty() { vec![w.root()] } else { p6.clone() }; w.files_ask_claude(p, window, cx); })));
             let _ = p7;
@@ -407,7 +437,7 @@ impl Workspace {
         }
         let card = |w: f32, danger: bool| div().w(px(w)).max_w(gpui_kit::relative(0.9)).p(px(18.)).rounded(px(14.)).bg(t.modal).border_1().border_color(if danger { t.red } else { t.bd2 }).shadow_lg().flex().flex_col().gap(px(10.));
         let scrim = || div().absolute().occlude().inset_0().bg(t.scrim).flex().items_center().justify_center();
-        let btn = |id: &str, label: &str, strong: bool, color: gpui_kit::Hsla| div().id(SharedString::from(id.to_string())).relative().child(probe(id.to_string())).cursor_pointer().h(px(28.)).px(px(12.)).flex().items_center().rounded(px(8.)).text_size(px(13.)).when(strong, |d| d.bg(color).text_color(gpui_kit::white()).font_weight(FontWeight::SEMIBOLD)).when(!strong, |d| d.bg(t.chip).hover(|s| s.bg(t.hover)));
+        let btn = |id: &str, label: &str, strong: bool, color: gpui_kit::Hsla| div().id(SharedString::from(id.to_string())).relative().child(probe(id.to_string())).cursor_pointer().h(px(28.)).px(px(12.)).flex().items_center().rounded(px(8.)).text_size(px(13.)).when(strong, |d| d.bg(color).text_color(gpui_kit::white()).font_weight(FontWeight::SEMIBOLD)).when(!strong, |d| d.bg(t.chip).hover(|s| s.bg(t.hover))).child(label.to_string());
         match &self.files.ask {
             Some(Ask::Clash { srcs, dir, mv, taken }) => {
                 let (s1, s2, s3, d1, d2, d3, m) = (srcs.clone(), srcs.clone(), srcs.clone(), dir.clone(), dir.clone(), dir.clone(), *mv);
@@ -508,12 +538,15 @@ impl Workspace {
         let target = if is_dir { path.clone() } else { parent(&path) };
         let (t1, t2) = (target.clone(), target.clone());
         let dragging: Vec<String> = if sel { self.files.sel.clone() } else { vec![path.clone()] };
+        // (0.9.1) past the window's edge the drag becomes a macOS one (to Finder, the Desktop…): which are folders
+        let out: Vec<(String, bool)> = dragging.iter().map(|p| (p.clone(), if *p == path { is_dir } else { self.is_dir(p) })).collect();
         let tt = *t;
         // a full-width row (its highlight too), inset from the panel's edges
         let row = crate::ui::tree::row(t, r, active, sel, git, touched)
             .on_click(cx.listener(move |w, e: &gpui_kit::ClickEvent, window, cx| { let m = e.modifiers(); w.files_click(&p1, is_dir, m.platform, m.shift, window, cx); }))
             .on_mouse_down(gpui_kit::MouseButton::Right, cx.listener(move |w, e: &gpui_kit::MouseDownEvent, _, cx| { cx.stop_propagation(); if !w.files.sel.contains(&p2) { w.files.sel = vec![p2.clone()]; } w.files.menu = Some((w.files.sel.clone(), e.position)); cx.notify(); }))
             .on_drag(crate::ui::chat::TabDrag { kind: "tree", id: dragging.join("\n"), title: if dragging.len() == 1 { xfer::base(&p3) } else { format!("{} items", dragging.len()) } }, move |d, _, _, cx| cx.new(|_| crate::ui::chat::DragGhost { title: d.title.clone(), t: tt }))
+            .external_drag_payload(move |_: &crate::ui::chat::TabDrag, window, cx| { crate::ui::dragout::start(out.clone(), window, cx); None })
             .drag_over::<crate::ui::chat::TabDrag>(move |st, d, _, _| if d.kind == "tree" && is_dir { st.bg(tt.blue.opacity(0.18)) } else { st })
             .drag_over::<gpui_kit::ExternalPaths>(move |st, _, _, _| if is_dir { st.bg(tt.blue.opacity(0.18)) } else { st })
             .on_drop(cx.listener(move |w, d: &crate::ui::chat::TabDrag, _, cx| { if d.kind == "tree" { cx.stop_propagation(); w.files_drag_move(d.id.split('\n').map(str::to_string).collect(), &t1, cx); } }))

@@ -46,6 +46,16 @@ pub const BY_KEY: &str = "__search_by_key__";
 /// The web view's own keys (as in Safari): while a page shows, they act on it even when a preset gives them to an action.
 const WEB_KEYS: [(&str, WebCmd); 6] = [("meta+t", WebCmd::NewTab), ("meta+l", WebCmd::OpenLocation), ("meta+r", WebCmd::Reload), ("meta+[", WebCmd::Back), ("meta+]", WebCmd::Forward), ("meta+d", WebCmd::Bookmark)];
 
+/// (0.9.1) What a key held by one of Tern's shortcuts does while a web page shows: the browser's command for the web
+/// view's own keys (⌘T new tab, ⌘L address bar, ⌘R reload, ⌘[ / ⌘] back / forward, ⌘D bookmark: as in Safari), in
+/// every preset (VS Code's ⌘T is Go to Symbol, JetBrains' ⌘[ is Back: not while a page shows). The editor's own
+/// commands (Go to Line, Replace) never reach it there: they act only in a code editor, and the web view's binding
+/// (webpanel::bind_keys) takes the key. None: the shortcut runs.
+pub fn web_key(combo: &str, action: &str, page_shown: bool) -> Option<WebCmd> {
+    if !page_shown || crate::ui::actions::EDITOR_IDS.contains(&action) { return None }
+    WEB_KEYS.iter().find(|w| w.0 == combo).map(|w| w.1.clone())
+}
+
 thread_local! {
     /// The key being handled types a character in the text box that has the keyboard (⌥ + a key on this layout).
     static TYPES: Cell<bool> = const { Cell::new(false) };
@@ -55,6 +65,8 @@ thread_local! {
     static ALT: Cell<(u64, bool, bool)> = const { Cell::new((0, false, false)) };
     /// Settings → Shortcuts → ⌘-click adds a cursor (the editor's view reads it while drawing).
     static CMD_CLICK_CURSOR: Cell<bool> = const { Cell::new(false) };
+    /// (0.9.1) the JetBrains preset: ⌥⇧-click adds a cursor (IntelliJ's way; ⌥-click and ⌥-drag stay the editor's)
+    static ALT_SHIFT_CURSOR: Cell<bool> = const { Cell::new(false) };
 }
 
 /// A GPUI keystroke in Tern's form ("meta+shift+o").
@@ -68,6 +80,7 @@ impl Workspace {
     /// Set up the key handling of the window (from Workspace::new).
     pub fn keys_install(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         CMD_CLICK_CURSOR.with(|c| c.set(self.saved.settings.cmd_click_cursor));
+        ALT_SHIFT_CURSOR.with(|c| c.set(self.saved.settings.preset() == "jetbrains"));
         if self.saved.settings.keymap_welcome { self.keys.welcome = true; self.keys.found = keyimport::detect(&keyimport::editors_home()); }
         // a chord's first key: say that Tern waits for the next one
         cx.observe_pending_input(window, |w: &mut Workspace, window, cx| {
@@ -112,7 +125,7 @@ impl Workspace {
     pub fn keys_intercepted(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if TYPES.with(|t| t.get()) { cx.propagate(); return true }
         if let Some(i) = WEB.with(|w| w.get()) {
-            if self.center == Center::Web && self.web_shown().is_some() && !crate::ui::actions::EDITOR_IDS.contains(&id) { self.web_menu(&WEB_KEYS[i].1, window, cx); return true }
+            if let Some(cmd) = web_key(WEB_KEYS[i].0, id, self.center == Center::Web && self.web_shown().is_some()) { self.web_menu(&cmd, window, cx); return true }
         }
         false
     }
@@ -126,6 +139,7 @@ impl Workspace {
     /// Use the keys of a preset (your own changes stay on top of it).
     pub fn set_preset(&mut self, id: &'static str, cx: &mut Context<Self>) {
         self.saved.settings.keymap_preset = Some(id.to_string());
+        ALT_SHIFT_CURSOR.with(|c| c.set(id == "jetbrains"));
         self.apply_shortcuts(cx);
         self.flash(&format!("{} keys", keymap::preset_name(id)), cx);
     }
@@ -334,11 +348,48 @@ impl Workspace {
 /// editor's own ⌘-click (go to the definition) stays.
 pub fn cmd_click<E: InteractiveElement>(el: E) -> E {
     el.capture_any_mouse_down(|e, window, cx| {
-        if !CMD_CLICK_CURSOR.with(|c| c.get()) || e.button != gpui_kit::MouseButton::Left || !e.modifiers.platform || e.modifiers.alt { return }
+        let left = e.button == gpui_kit::MouseButton::Left;
+        let cmd = CMD_CLICK_CURSOR.with(|c| c.get()) && left && e.modifiers.platform && !e.modifiers.alt;
+        let alt_shift = ALT_SHIFT_CURSOR.with(|c| c.get()) && left && e.modifiers.alt && e.modifiers.shift && !e.modifiers.platform;
+        if !cmd && !alt_shift { return }
         cx.stop_propagation();
         // the editor's own ⌥-click (add a cursor) with the same press
-        let mut ev = e.clone(); ev.modifiers.platform = false; ev.modifiers.alt = true;
+        let mut ev = e.clone(); ev.modifiers.platform = false; ev.modifiers.alt = true; if alt_shift { ev.modifiers.shift = false; }
         let up = gpui_kit::MouseUpEvent { button: ev.button, position: ev.position, modifiers: ev.modifiers, click_count: ev.click_count };
         window.defer(cx, move |window, cx| { window.dispatch_event(gpui_kit::PlatformInput::MouseDown(ev), cx); window.dispatch_event(gpui_kit::PlatformInput::MouseUp(up), cx); });
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    /// 0.9.1 (REGRESSIONS #...: the web view's keys): while a page shows, ⌘T ⌘L ⌘R ⌘[ ⌘] (and ⌘D) stay the browser's
+    /// in every preset: a shortcut of Tern's on one of them (VS Code's ⌘T Go to Symbol, JetBrains' ⌘[ / ⌘] Back /
+    /// Forward) gives it to the page; an editor command on one (Tern classic's ⌘L Go to Line, ⌘R Replace) acts only in
+    /// a code editor, and the web view's own binding takes the key. Without a page the shortcut runs as always.
+    #[test]
+    fn the_web_view_keeps_its_keys_in_every_preset() {
+        for (p, name, _) in keymap::PRESETS {
+            let m = keymap::build_for(p, &Default::default());
+            for (combo, cmd) in WEB_KEYS.iter() {
+                let holder = m.iter().find(|a| a.keys.iter().any(|k| k == combo));
+                match holder {
+                    Some(a) if !crate::ui::actions::EDITOR_IDS.contains(&a.id) => {
+                        assert_eq!(web_key(combo, a.id, true), Some(cmd.clone()), "{name}: {combo} ({}) in the web view", a.id);
+                        assert_eq!(web_key(combo, a.id, false), None, "{name}: {combo} without a page is {}", a.id);
+                    }
+                    _ => {
+                        if let Some(a) = holder { assert_eq!(web_key(combo, a.id, true), None, "{name}: {combo} is the editor's {} in a code editor", a.id); }
+                        let k = keymap::to_gpui(combo).unwrap();
+                        assert!(crate::ui::webpanel::KEYS.contains(&k.as_str()), "{name}: the web view binds {k} itself");
+                    }
+                }
+            }
+        }
+        assert_eq!(web_key("meta+t", "GotoSymbol", true), Some(WebCmd::NewTab), "VS Code's ⌘T");
+        assert_eq!(web_key("meta+[", "Back", true), Some(WebCmd::Back), "JetBrains' ⌘[");
+        assert_eq!(web_key("meta+]", "Forward", true), Some(WebCmd::Forward));
+        assert_eq!(web_key("meta+l", "GotoLine", true), None, "classic's ⌘L: the editor's, the page's binding takes it");
+        for k in ["meta+t", "meta+l", "meta+r", "meta+[", "meta+]"] { assert!(WEB_KEYS.iter().any(|w| w.0 == k)); }
+    }
 }

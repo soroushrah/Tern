@@ -10,7 +10,11 @@ use serde_json::Value;
 /// Commands Claude may run with tern_action: views, navigation, popups; none edits the open file's text.
 pub const ACTIONS: &[&str] = &["SearchEverywhere", "GotoFile", "GotoClass", "GotoSymbol", "RecentFiles", "GotoAction", "FindInPath", "ReplaceInPath", "Find", "GotoLine",
     "CollapseRegion", "ExpandRegion", "SaveAll", "PreviousTab", "NextTab", "Back", "Forward", "GotoDeclaration", "FindUsages", "GotoNextError", "GotoPreviousError",
-    "ActivateProjectToolWindow", "ActivateTerminalToolWindow", "Tern.AgentMode", "Tern.Run", "Tern.ToggleClaude", "Tern.Agents", "Tern.Inbox", "Synchronize", "Tern.SwitchProject", "Tern.ReviewChanges", "ShowSettings", "Tern.ToggleTheme"];
+    "ActivateProjectToolWindow", "ActivateTerminalToolWindow", "Tern.AgentMode", "Tern.Run", "Tern.ToggleClaude", "Tern.Agents", "Tern.Inbox", "Synchronize", "Tern.SwitchProject", "Tern.ReviewChanges", "ShowSettings", "Tern.ToggleTheme",
+    // (0.9.1) tabs, places and the editor's layout (ui/editx.rs); none changes the text
+    "ReopenClosedTab", "RecentLocations", "SplitVertically", "SplitHorizontally", "MoveEditorToOppositeTabGroup", "Unsplit", "HideAllWindows", "GotoTest", "ShowBookmarks",
+    // (0.9.1) the shown file's changes, blame and Local History (ui/gitgutter.rs); none changes the text
+    "VcsShowNextChangeMarker", "VcsShowPrevChangeMarker", "Annotate", "LocalHistory.ShowHistory"];
 
 /// All of a terminal's text (its history too), the last `n` lines.
 pub fn term_tail(p: &mut vt100::Parser, n: usize) -> String { crate::core::termtext::tail(p, n) }
@@ -135,7 +139,7 @@ impl Workspace {
                     let full = Self::tool_path(&root, path);
                     self.open_file(&full, window, cx);
                     // not text: shown on its card or as a picture (no line to go to)
-                    if let Some(v) = self.editors.views.get(&full) { return reply(Ok(format!("Shown {} ({}{}): {}, so Tern shows it as {}; it is not opened in the editor", Self::claude_path(&full), v.kind.word(), v.size.map(|n| format!(", {}", crate::core::filetypes::size_words(n))).unwrap_or_default(), v.why.clone().unwrap_or("it is not text".into()), if crate::core::remote::is_remote(&full) { "a card with Download to this Mac and Open as Text Anyway (the file is on the other machine)" } else if v.kind == crate::core::filetypes::Kind::Image && v.why.is_none() { "a picture" } else { "a card" }))) }
+                    if let Some(v) = self.editors.views.get(&full) { return reply(Ok(format!("Shown {} ({}{}): {}, so Tern shows it as {}; it is not opened in the editor", Self::claude_path(&full), v.kind.word(), v.size.map(|n| format!(", {}", crate::core::filetypes::size_words(n))).unwrap_or_default(), v.why.clone().unwrap_or("it is not text".into()), if crate::core::remote::is_remote(&full) { "a card with Download to This Mac, Download to… and Open as Text Anyway (the file is on the other machine)" } else if v.kind == crate::core::filetypes::Kind::Image && v.why.is_none() { "a picture" } else { "a card" }))) }
                     if let Some(l) = a["line"].as_u64().filter(|l| *l > 0) { self.goto_line(&full, l as usize, window, cx); }
                     return reply(Ok(format!("Opened {}{}", Self::claude_path(&full), a["line"].as_u64().map(|l| format!(" at line {l}")).unwrap_or_default())))
                 }

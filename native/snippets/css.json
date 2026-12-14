@@ -1,0 +1,6 @@
+{
+  "@media": { "prefix": "media", "body": ["@media (${1:max-width}: ${2:768px}) {", "\t$TM_SELECTED_TEXT$0", "}"], "description": "@media query" },
+  "Flex centre": { "prefix": "flex", "body": ["display: flex;", "justify-content: ${1:center};", "align-items: ${2:center};$0"], "description": "display: flex" },
+  "Grid": { "prefix": "grid", "body": ["display: grid;", "grid-template-columns: ${1:repeat(3, 1fr)};", "gap: ${2:1rem};$0"], "description": "display: grid" },
+  "@keyframes": { "prefix": "keyframes", "body": ["@keyframes ${1:name} {", "\tfrom { $2 }", "\tto { $0 }", "}"], "description": "@keyframes" }
+}
