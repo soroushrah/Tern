@@ -132,6 +132,8 @@ pub struct Workspace {
     /// a diagram or picture shown larger, with zoom (title, image, zoom)
     pub popup: Option<(String, std::sync::Arc<gpui_kit::Image>, f32)>,
     pub run_info: std::collections::HashMap<String, (crate::core::files::run::ProjectInfo, crate::core::files::run::Toolchain)>,
+    /// (0.8.5) package managers, the "Install dependencies" bar, Add package, Runtimes (ui/pkgui.rs)
+    pub pkg: crate::ui::pkgui::PkgUi,
 }
 
 impl Workspace {
@@ -265,7 +267,9 @@ impl Workspace {
             // back from installing or signing in elsewhere: look again
             if w.window_active && w.chat.health.as_ref().is_some_and(|h| !h.ok()) { w.check_claude_health(cx); } if !w.window_active && w.saved.settings.auto_save { w.flush_saves(cx); } }).detach();
         let show_claude = saved.layout.claude_open;
-        let mut w = Workspace { saved, show_claude, show_term: false, center: Center::Editor, toast: None, engine_err: None, vars: Default::default(), toast_undo: None, toast_gen: 0, focus_before: None, term_keys: false, tree: TreeState::default(), editors: Editors::default(),
+        // (0.8.5) a project's JDK / Android SDK path of before moves into its runtimes (core/runtimes.rs)
+        let mut saved = saved; let migrated = crate::core::runtimes::migrate_local(&mut saved);
+        let mut w = Workspace { pkg: Default::default(), saved, show_claude, show_term: false, center: Center::Editor, toast: None, engine_err: None, vars: Default::default(), toast_undo: None, toast_gen: 0, focus_before: None, term_keys: false, tree: TreeState::default(), editors: Editors::default(),
             engines: std::sync::Arc::new(crate::core::engine::Engines::default()), tx, chat: Default::default(), panes_ui: Default::default(), mode_gen: Default::default(), window_active: true,
             slash_cache: Default::default(), review: None, review_ui: None, review_nonce: 0, confirm_bypass: false, confirm_bypass_for: None, cli_surfaces: Default::default(), focus_later: None,
             terms: vec![], active_term: None, term_last: Default::default(), term_max: false, term_auto_full: false, term_rename: None, term_rename_sub: None, term_tx, reload_pending: false, remote: Default::default(), db: Default::default(), quit_ask: false, files: Default::default(), agents: Default::default(), auto: Default::default(), docker: Default::default(), web: Default::default(), overlay: None, gh_signin: None, cs_claude_ask: None, cs_stop_note: None, retheme: false, last_shift: 0, resizing: None, lsp: Default::default(), lsp_tx, lsp_status: Default::default(), lsp_diag: Default::default(), lang: Default::default(), keymap: vec![], keymap_source: String::new(), key_rec: None, keys: Default::default(), sel_stack: Default::default(), rename_at: None, param_info: None, nav: vec![], nav_idx: 0, tree_focus: cx.focus_handle(), mem_used_pct: 0, mem_polling: false, ask_pop: None, ask_seen: None, term_just_selected: None, upd: Default::default(), choice: None, popup: None, run_info: Default::default() };
@@ -286,6 +290,7 @@ impl Workspace {
         w.keys_install(window, cx);
         w.lsp.off.store(std::env::var("TERN_NO_ENGINE").is_ok(), std::sync::atomic::Ordering::Relaxed);
         w.editors.lsp = Some(w.lsp.clone());
+        if migrated { w.persist(); }
         w.lang_setup();
         w.fs_start(cx);
         w.refresh_project();
@@ -700,7 +705,8 @@ impl Workspace {
             // dropped on empty space: into the project's root
             .on_drop(cx.listener(move |w, p: &gpui_kit::ExternalPaths, _, cx| { cx.stop_propagation(); let v: Vec<String> = p.paths().iter().map(|x| x.to_string_lossy().to_string()).collect(); w.files_drop(v, &root, cx); }))
             .on_drop(cx.listener(move |w, d: &crate::ui::chat::TabDrag, _, cx| { if d.kind == "tree" { cx.stop_propagation(); w.files_drag_move(d.id.split('\n').map(str::to_string).collect(), &root2, cx); } }));
-        island(t).w(px(self.saved.layout.tree)).flex_none().child(header).child(body).children(self.files_footer(t, cx)).into_any_element()
+        // (0.8.5) the project's packages are missing or out of date: one tap installs them (ui/pkgui.rs)
+        island(t).w(px(self.saved.layout.tree)).flex_none().child(header).children(self.deps_bar(t, cx)).child(body).children(self.files_footer(t, cx)).into_any_element()
     }
 
     fn editor_area(&self, t: &Theme, p: &Project, cx: &mut Context<Self>) -> AnyElement {
@@ -721,12 +727,14 @@ impl Workspace {
         };
         let close = |d: gpui_kit::Stateful<gpui_kit::Div>, path: String| d.on_click(cx.listener(move |w, e: &gpui_kit::ClickEvent, _, cx| { cx.stop_propagation(); if e.modifiers().alt { w.close_other_tabs(&path, cx); } else { w.close_tab(&path, cx); } }));
         let mut a = island(t).flex_1()
-            .child(editor::tabs_bar(t, &p.root, &tabs, &self.editors.gone, p.active.as_deref(), &|x| dirty_set.iter().any(|d| d == x), &p.touched, &on, &close));
+            .child(editor::tabs_bar(t, &p.root, &tabs, &self.editors.gone, p.active.as_deref(), &|x| dirty_set.iter().any(|d| d == x), &p.touched, &on, &close))
+            // (0.8.5) the project's packages are missing or out of date: one tap installs them (ui/pkgui.rs)
+            .children(if self.saved.show_tree { None } else { self.deps_bar(t, cx) });
         if let Some((path, v)) = p.active.as_ref().and_then(|x| self.editors.views.get(x).map(|v| (x.clone(), v.clone()))) {
             return a.child(editor::crumbs(t, &p.root, &path)).child(self.file_view(t, &path, &v, cx)).into_any_element()
         }
         match p.active.as_ref().and_then(|x| self.editors.docs.get(x).map(|d| (x.clone(), d.state.clone()))) {
-            Some((path, st)) => { a = a.child(self.crumbs_view(t, &p.root, &path, &st, cx)).children(self.disk_bar(t, &path, cx)).child(div().relative().flex_1().min_h_0().flex().flex_col().child(editor::editor_view(&st, self.saved.settings.font_size))
+            Some((path, st)) => { a = a.child(self.crumbs_view(t, &p.root, &path, &st, cx)).children(self.disk_bar(t, &path, cx)).children(self.helper_card(t, &path, cx)).children(self.scripts_row(t, &path, cx)).child(div().relative().flex_1().min_h_0().flex().flex_col().child(editor::editor_view(&st, self.saved.settings.font_size))
                 .when_some(self.param_info.clone(), |d, sig| d.child(div().absolute().occlude().top(px(8.)).left(px(60.)).max_w(px(640.)).px(px(12.)).py(px(8.)).rounded(px(10.)).bg(t.modal).border_1().border_color(t.bd2).shadow_lg().font_family(crate::theme::MONO).text_size(px(13.)).text_color(t.tx).child(sig)))); }
             None => { a = a.child(div().flex_1().flex().items_center().justify_center().text_color(t.fa)
                 .child(div().flex().flex_col().items_center().child(div().text_size(px(18.)).font_weight(FontWeight::SEMIBOLD).text_color(t.tx).mb(px(8.)).child("No file open")).child("Press ⇧ ⇧ to search, or pick a file in the tree"))); }
@@ -839,7 +847,7 @@ pub fn add_project(s: &mut Saved, root: &str) {
     let id = store::uid();
     let name = std::path::Path::new(&root).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or(root.clone());
     let color = store::COLORS[s.projects.len() % store::COLORS.len()].to_string();
-    s.projects.push(Project { id: id.clone(), name, root, color, tabs: vec![], active: None, expanded: Default::default(), sessions: vec![], active_session: None, terms: vec![], active_term: None, split: "1".into(), panes: vec![], last_active: 0, recent: vec![], git: Default::default(), branch: None, touched: vec![], sel_dir: None, java_home: None, android_home: None, web_build: None, team: vec![], inbox: vec![], checks: vec![], checks_fix: 0, checks_limit: 0, ci_fix: 0 });
+    s.projects.push(Project { id: id.clone(), name, root, color, tabs: vec![], active: None, expanded: Default::default(), sessions: vec![], active_session: None, terms: vec![], active_term: None, split: "1".into(), panes: vec![], last_active: 0, recent: vec![], git: Default::default(), branch: None, touched: vec![], sel_dir: None, deps_dismissed: String::new(), java_home: None, android_home: None, web_build: None, team: vec![], inbox: vec![], checks: vec![], checks_fix: 0, checks_limit: 0, ci_fix: 0 });
     s.active_id = Some(id);
 }
 
@@ -850,6 +858,8 @@ impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // edits a language server asked for (a quick fix's command)
         self.lang_apply_pending(window, cx);
+        // (0.8.5) the project's package managers read again now and then; a runtime's path typed in Settings
+        self.pkg_tick(cx);
         // native web pages: only the one to show now is visible (never over a popup or another view)
         self.web_sync();
         crate::ui::kit::set_view_width(window.viewport_size().width);

@@ -92,7 +92,7 @@ Default keys of Tern classic; the VS Code, JetBrains, Sublime Text and Zed prese
 
 ## The menu bar
 
-Besides the Tern menu (About, updates, Settings…, New Window, Keep Mac Awake, Quit; topic app) the menu bar has File ("New Tab" ⌘T, "Open Location…" ⌘L, "Close Tab" ⌘W), Edit ("Undo", "Redo", "Cut", "Copy", "Paste", "Select All", "Find…" ⌘F), View ("Reload Page" ⌘R), History ("Back" ⌘[, "Forward" ⌘]) and Bookmarks ("Add Bookmark…" ⌘D), as in Safari. New Tab, Open Location, Reload Page, Back, Forward and Add Bookmark are for the Web panel (topic web); Close Tab closes the file tab, or the page tab in the Web panel; Find… finds in the file, the web page or the Claude conversation.
+Besides the Tern menu (About, updates, Settings…, New Window, Keep Mac Awake, Quit; topic app) the menu bar has File ("New Tab" ⌘T, "Open Location…" ⌘L, "Close Tab" ⌘W), Edit ("Undo", "Redo", "Cut", "Copy", "Paste", "Select All", "Find…" ⌘F), View ("Reload Page" ⌘R), History ("Back" ⌘[, "Forward" ⌘]) and Bookmarks ("Add Bookmark…" ⌘D), as in Safari. New Tab, Open Location, Reload Page, Back, Forward and Add Bookmark are for the Web panel (topic web); Close Tab closes the file tab, or the page tab in the Web panel; Find… finds in the file, the web page or the Claude conversation. A Project menu (0.8.5) has "Run Tasks…", "Install Dependencies", "Add Package…", "Remove Package…", "Check for Outdated Packages" and "Runtimes…" (topic run).
 
 ## Escape and popups
 

@@ -856,7 +856,7 @@ fn settings_rows_hold_their_text(cx: &mut TestAppContext, width: f32) {
     frame(cx, h);
     let get = |k: &str| crate::ui::kit::PROBES.with(|p| p.borrow().get(k).copied()).unwrap_or_else(|| panic!("{k} not drawn"));
     let one_line = get("set-hint:Copy on select").size.height;
-    cx.update(|cx| ws.update(cx, |w, cx| { if let Some(o) = w.overlay.as_mut() { o.tab = "editor".into(); } cx.notify(); }));
+    cx.update(|cx| ws.update(cx, |w, cx| { if let Some(o) = w.overlay.as_mut() { o.tab = "runtimes".into(); } cx.notify(); }));
     clear_probes(); frame(cx, h);
     let long = get("set-hint:Build memory");
     assert!(long.size.height >= one_line * 1.8, "the long Build memory hint wraps and its box holds both lines: {long:?} vs one line {one_line:?}");
@@ -8163,4 +8163,123 @@ fn the_helpers_menu_shows_memory_and_stops_one(cx: &mut TestAppContext) {
     let off = cx.read(|cx| ws.read(cx).lsp_status.values().any(|s| s.1 == crate::core::lsp::Status::Off));
     cx.update(|cx| ws.update(cx, |w, _| w.lsp.stop_root(None))); let _ = std::fs::remove_dir_all(bin.parent().unwrap()); let _ = std::fs::remove_dir_all(&root);
     assert!(off, "the status bar says off");
+}
+
+// ---------------------------------------------------------------------- 0.8.5: packages and runtimes (ui/pkgui.rs)
+/// A project with npm packages not installed yet, and a fake node + npm chosen as its Node (so nothing real runs:
+/// the chosen runtime's folder comes first on PATH in its terminals). (root, state, the fake node)
+fn npm_project(name: &str) -> (std::path::PathBuf, serde_json::Value, std::path::PathBuf) {
+    use std::os::unix::fs::PermissionsExt;
+    let root = std::env::temp_dir().join(format!("tern-uitest-pkg-{name}-{}", std::process::id())); let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join(".fakebin")).unwrap();
+    std::fs::write(root.join("package.json"), r#"{"scripts":{"dev":"vite"},"dependencies":{"left-pad":"1"}}"#).unwrap(); std::fs::write(root.join("package-lock.json"), "{}").unwrap();
+    for b in ["node", "npm"] { let p = root.join(".fakebin").join(b); std::fs::write(&p, format!("#!/bin/sh\necho \"FAKE-{} $*\"\n", b.to_uppercase())).unwrap(); std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap(); }
+    let mut st = state(json!([]), json!({})); st["projects"][0]["root"] = json!(root.to_string_lossy());
+    let node = root.join(".fakebin/node");
+    (root, st, node)
+}
+fn term_out(cx: &mut TestAppContext, ws: &Entity<Workspace>, cmd: &str) -> Option<String> { cx.read(|cx| ws.read(cx).terms.iter().find(|t| t.cmd.as_deref() == Some(cmd)).map(|t| t.surf.parser.screen().contents())) }
+
+/// The "Install dependencies" bar shows when node_modules is missing; its button runs the real command (npm install)
+/// in a terminal tab, with the project's chosen Node first on PATH; Dismiss hides it until the lockfile changes.
+#[gpui_kit::test]
+fn the_install_bar_runs_the_install_in_a_terminal_tab(cx: &mut TestAppContext) {
+    let (root, st, node) = npm_project("bar");
+    let (h, ws) = open(cx, st);
+    // (a real terminal: its output comes from a reader thread)
+    cx.executor().allow_parking();
+    crate::core::runtimes::set(&root.to_string_lossy(), "node", Some(&node.to_string_lossy())).unwrap();
+    wait_for(cx, h, "the bar", |_| drawn("deps-bar"));
+    click(cx, h, "deps-install");
+    assert!(cx.read(|cx| ws.read(cx).terms.iter().any(|t| t.title == "Install dependencies (npm)" && t.cmd.as_deref() == Some("npm install"))), "a tab runs npm install");
+    wait_for(cx, h, "the chosen runtime's npm ran", |cx| term_out(cx, &ws, "npm install").is_some_and(|o| o.contains("FAKE-NPM install")));
+    // installed: the bar goes; dismissed: it stays away for this lockfile
+    std::fs::create_dir_all(root.join("node_modules")).unwrap(); std::fs::write(root.join("node_modules/.package-lock.json"), "{}").unwrap();
+    cx.update(|cx| ws.update(cx, |w, _| w.pkg.managers.clear()));
+    clear_probes(); wait_for(cx, h, "the bar gone once installed", |_| { let gone = !drawn("deps-bar"); clear_probes(); gone });
+    std::fs::remove_dir_all(root.join("node_modules")).unwrap();
+    cx.update(|cx| ws.update(cx, |w, _| w.pkg.managers.clear()));
+    wait_for(cx, h, "the bar back", |_| drawn("deps-bar"));
+    click(cx, h, "deps-dismiss");
+    assert!(cx.read(|cx| ws.read(cx).project().unwrap().deps_dismissed.starts_with("npm:missing:")));
+    clear_probes(); wait_for(cx, h, "dismissed", |_| { let gone = !drawn("deps-bar"); clear_probes(); gone });
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Add Package…: the name, Dev dependency, and the manager's own command in a terminal tab; the scripts of an open
+/// package.json run with ▶ like Run Tasks.
+#[gpui_kit::test]
+fn add_package_and_script_buttons_run_the_managers_commands(cx: &mut TestAppContext) {
+    let (root, st, node) = npm_project("add");
+    let (h, ws) = open(cx, st);
+    cx.executor().allow_parking();
+    crate::core::runtimes::set(&root.to_string_lossy(), "node", Some(&node.to_string_lossy())).unwrap();
+    wait_for(cx, h, "the managers read", |cx| cx.read(|cx| ws.read(cx).pkg.managers.contains_key(&root.to_string_lossy().to_string())));
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.run_keymap_action("Tern.AddPackage", window, cx))).unwrap(); frame(cx, h);
+    assert_eq!(cx.read(|cx| ws.read(cx).overlay.as_ref().map(|o| o.kind.clone())), Some("pkgadd".into()));
+    input(cx, h, "lodash"); click(cx, h, "pkg-dev"); click(cx, h, "pkg-go");
+    assert!(cx.read(|cx| ws.read(cx).overlay.is_none()), "the dialog closes");
+    assert!(cx.read(|cx| ws.read(cx).terms.iter().any(|t| t.title == "Add lodash" && t.cmd.as_deref() == Some("npm install -D lodash"))));
+    wait_for(cx, h, "npm add ran", |cx| term_out(cx, &ws, "npm install -D lodash").is_some_and(|o| o.contains("FAKE-NPM install -D lodash")));
+    // Remove Package…, Enter in the box
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.run_keymap_action("Tern.RemovePackage", window, cx))).unwrap(); frame(cx, h);
+    input(cx, h, "left-pad"); press(cx, h, "enter");
+    assert!(cx.read(|cx| ws.read(cx).terms.iter().any(|t| t.cmd.as_deref() == Some("npm uninstall left-pad"))));
+    // package.json open: its scripts with ▶
+    let pj = root.join("package.json").to_string_lossy().to_string();
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.open_file(&pj, window, cx))).unwrap();
+    wait_for(cx, h, "the scripts row", |_| drawn("script-run:dev"));
+    click(cx, h, "script-run:dev");
+    assert!(cx.read(|cx| ws.read(cx).terms.iter().any(|t| t.title == "dev" && t.cmd.as_deref() == Some("npm run dev"))), "run as Run Tasks runs it");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Settings → Runtimes: the project's list with what it uses, Auto and a chosen one; Build memory moved there.
+#[gpui_kit::test]
+fn the_runtimes_section_shows_and_changes_the_projects_choice(cx: &mut TestAppContext) {
+    let (root, st, node) = npm_project("rt");
+    let r = root.to_string_lossy().to_string();
+    let (h, ws) = open(cx, st);
+    crate::core::runtimes::set(&r, "node", Some(&node.to_string_lossy())).unwrap();
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.run_keymap_action("Tern.Runtimes", window, cx))).unwrap();
+    assert_eq!(cx.read(|cx| ws.read(cx).overlay.as_ref().map(|o| o.tab.clone())), Some("runtimes".into()));
+    wait_for(cx, h, "the list", |_| drawn("rt-row-node"));
+    assert!(drawn("set-ctl:Build memory") && drawn("set-ctl:JDK path") && drawn("set-ctl:Parallel builds"), "the build rows are here now");
+    let node_row = cx.read(|cx| ws.read(cx).pkg.rt.get(&r).and_then(|x| x.as_ref().ok()).and_then(|rep| rep.runtimes.iter().find(|x| x.kind == "node").cloned())).unwrap();
+    assert!(node_row.used && node_row.chosen == node.to_string_lossy() && node_row.current.as_ref().is_some_and(|c| c.path == node.to_string_lossy()), "{node_row:?}");
+    // Auto: the choice goes
+    click(cx, h, "rt-node-auto");
+    wait_for(cx, h, "automatic again", |_| !crate::core::runtimes::chosen(&r).contains_key("node"));
+    // the Editor section no longer has them
+    cx.update(|cx| ws.update(cx, |w, cx| { if let Some(o) = w.overlay.as_mut() { o.tab = "editor".into(); } cx.notify(); }));
+    clear_probes(); frame(cx, h);
+    assert!(!drawn("set-ctl:Build memory") && drawn("set-ctl:Reformat on save"));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A big language helper is never downloaded by itself: a card asks ("Set up … support? Downloads clangd (about
+/// 100 MB)"); Not now is remembered for that language.
+#[gpui_kit::test]
+fn a_big_helper_download_is_asked_first(cx: &mut TestAppContext) {
+    let (h, ws) = open(cx, state(json!([]), json!({})));
+    let root = cx.read(|cx| ws.read(cx).project().unwrap().root.clone());
+    let c = format!("{root}/main.c"); std::fs::write(&c, "int main(void) { return 0; }
+").unwrap();
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { w.open_file(&c, window, cx); w.lsp_status.insert(format!("{root}::c"), ("clangd".into(), crate::core::lsp::Status::Missing("clangd".into()))); })).unwrap();
+    frame(cx, h);
+    assert!(drawn("lh-big") && drawn("lh-big-setup"), "the card asks");
+    click(cx, h, "lh-big-notnow");
+    assert_eq!(cx.read(|cx| ws.read(cx).saved.settings.lsp_not_now.clone()), vec!["c".to_string()]);
+    clear_probes(); frame(cx, h);
+    assert!(!drawn("lh-big"), "not asked again for C");
+    // set up from Settings → Language servers (or the menu): it may ask again another time
+    cx.update(|cx| ws.update(cx, |w, cx| w.install_helper("c", cx)));
+    assert!(cx.read(|cx| ws.read(cx).saved.settings.lsp_not_now.is_empty()));
+    // a small helper (PHP's, npm) has no card
+    let php = format!("{root}/a.php"); std::fs::write(&php, "<?php
+").unwrap();
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { w.open_file(&php, window, cx); w.lsp_status.insert(format!("{root}::php"), ("Intelephense".into(), crate::core::lsp::Status::Missing("Intelephense".into()))); })).unwrap();
+    clear_probes(); frame(cx, h);
+    assert!(!drawn("lh-big"));
+    let _ = std::fs::remove_file(&c); let _ = std::fs::remove_file(&php);
 }

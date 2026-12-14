@@ -10,6 +10,8 @@ pub mod lsp_files;
 pub mod keymap;
 pub mod keyimport;
 pub mod tasks;
+pub mod packages;
+pub mod runtimes;
 pub mod termtext;
 pub mod update;
 pub mod cli;

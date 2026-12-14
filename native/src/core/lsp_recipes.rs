@@ -95,6 +95,15 @@ pub const RECIPES: &[Recipe] = &[
     Recipe { group: "yaml", language: "YAML", label: "YAML language server", bins: &[("yaml-language-server", &["--stdio"])], install: Install::Npm(&["yaml-language-server@^1"]), runtime: Some(NODE), note: "under 0.2 GB" },
     Recipe { group: "sh", language: "Bash / Shell", label: "Bash language server", bins: &[("bash-language-server", &["start"])], install: Install::Npm(&["bash-language-server@^5"]), runtime: Some(NODE), note: "under 0.1 GB" },
 ];
+/// (0.8.5) A helper whose set-up downloads a lot: asked first ("Set up C/C++ support? Downloads clangd (about 100
+/// MB)"), never started by itself on opening a file; the small npm and Composer ones still are. What it downloads.
+pub fn big_download(group: &str) -> Option<&'static str> {
+    Some(match group_of_lang(group) {
+        "c" => "clangd (about 100 MB)", "java" => "Eclipse JDT LS (about 50 MB)", "rs" => "rust-analyzer (about 15 MB)",
+        "py" => "basedpyright with its own Node (about 40 MB)", "go" => "gopls (built with Go, about 20 MB of downloads)",
+        _ => return None,
+    })
+}
 pub fn recipe(group: &str) -> Option<&'static Recipe> { RECIPES.iter().find(|r| r.group == group) }
 /// The group of an older name for it (`tsx`, `js` are the TypeScript server's).
 pub fn group_of_lang(lang: &str) -> &str { match lang { "tsx" | "js" | "jsx" => "ts", g => g } }
@@ -166,8 +175,11 @@ pub fn find_in(group: &str, root: &str, java_home: &str, dir: &Path) -> Result<S
     let group = group_of_lang(group);
     let r = recipe(group).ok_or_else(|| format!("no language server for {group}"))?;
     if group == "laravel" && !Path::new(root).join("artisan").is_file() { return Err("not-needed: not a Laravel project".into()) }
-    let dir = dir.to_path_buf(); let path_env = login_path();
-    if group == "java" { return jdtls(root, &dir, java_home) }
+    // (0.8.5) the project's chosen runtimes (core/runtimes.rs, kept on this machine): their programs first on PATH
+    // (Node for the npm-based helpers), its JDK for jdtls, its virtualenv for basedpyright
+    let chosen = super::runtimes::chosen(root);
+    let dir = dir.to_path_buf(); let path_env = super::runtimes::path_with(root, &login_path());
+    if group == "java" { return jdtls(root, &dir, chosen.get("jdk").map(String::as_str).unwrap_or(java_home)) }
     let mut cands: Vec<(PathBuf, &'static [&'static str])> = vec![];
     for (b, args) in r.bins {
         for p in [dir.join("node_modules/.bin").join(b), dir.join("py").join(r.group).join("bin").join(b), dir.join("go/bin").join(b), dir.join("composer/vendor/bin").join(b), dir.join(r.group).join(b)] { cands.push((p, args)); }
@@ -198,7 +210,8 @@ pub fn find_in(group: &str, root: &str, java_home: &str, dir: &Path) -> Result<S
         "py" => {
             // the project's virtualenv: imports resolve into its packages; only open files are checked (memory)
             let mut py = json!({"analysis": {"diagnosticMode": "openFilesOnly", "autoSearchPaths": true}});
-            if let Some(env) = python_env(Path::new(root), &home()) { py["pythonPath"] = json!(env.interpreter.to_string_lossy()); if let (Some(p), Some(n)) = (env.venv.parent(), env.venv.file_name()) { py["venvPath"] = json!(p.to_string_lossy()); py["venv"] = json!(n.to_string_lossy()); } }
+            let picked = chosen.get("python").map(PathBuf::from).and_then(|v| if v.is_dir() { ["bin/python", "bin/python3"].iter().map(|b| v.join(b)).find(|p| p.exists()).map(|i| PyEnv { interpreter: i, venv: v.clone() }) } else { v.parent().and_then(|b| b.parent()).map(|venv| PyEnv { interpreter: v.clone(), venv: venv.to_path_buf() }) });
+            if let Some(env) = picked.or_else(|| python_env(Path::new(root), &home())) { py["pythonPath"] = json!(env.interpreter.to_string_lossy()); if let (Some(p), Some(n)) = (env.venv.parent(), env.venv.file_name()) { py["venvPath"] = json!(p.to_string_lossy()); py["venv"] = json!(n.to_string_lossy()); } }
             s.settings = json!({"python": py.clone(), "basedpyright": {"analysis": py["analysis"].clone()}});
         }
         "php" => { s.init = Some(json!({"storagePath": dir.join("intelephense").to_string_lossy(), "clearCache": false})); s.settings = json!({"intelephense": {"files": {"maxSize": 5_000_000}}}); }
@@ -465,6 +478,14 @@ mod tests {
     use super::*;
     /// Every language Tern highlights with a common server has a recipe; the defaults are the light ones the plan
     /// chose (Intelephense, vtsls, basedpyright, gopls…), with the runtime each needs.
+    /// (0.8.5) Opening a file installs a small helper by itself; a big download (clangd ~100 MB, JDT LS ~50 MB,
+    /// rust-analyzer ~15 MB…) is asked first (the window's card).
+    #[test]
+    fn big_helper_downloads_are_asked_first() {
+        assert_eq!(big_download("c"), Some("clangd (about 100 MB)"));
+        assert!(big_download("java").is_some_and(|w| w.contains("50 MB")) && big_download("rs").is_some_and(|w| w.contains("15 MB")));
+        for g in ["php", "ts", "tsx", "vue", "css", "json", "yaml", "sh", "laravel"] { assert!(big_download(g).is_none(), "{g}: small, set up by itself"); }
+    }
     #[test]
     fn every_common_language_has_a_recipe() {
         for (f, g, label) in [("a.php", "php", "Intelephense"), ("a.ts", "ts", "vtsls"), ("a.jsx", "ts", "vtsls"), ("a.vue", "vue", "Vue language server"), ("a.py", "py", "basedpyright"), ("a.go", "go", "gopls"),

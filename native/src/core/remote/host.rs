@@ -1281,7 +1281,7 @@ async fn no_window(inner: &Arc<Inner>, cwd: &str, tool: &str, a: &serde_json::Va
     let root = cwd.to_string();
     match tool {
         "tern_help" => Ok(crate::core::manual::help(a["topic"].as_str().unwrap_or(""), a["search"].as_str().unwrap_or(""), &crate::core::keymap::load().0)),
-        "tern_tasks" => { let r = cwd.to_string(); blocking(move || { let (info, tc) = (crate::core::files::run::project_info_impl(&r), crate::core::files::run::toolchain_impl(&r, "", "")); Ok(crate::core::tasks::tasks_text(&crate::core::tasks::all_tasks(&info, crate::core::tasks::low_ram_for("auto", tc.mem_gb), None, crate::core::tasks::detect_tasks(&r)), &tc)) }).await }
+        "tern_tasks" => { let r = cwd.to_string(); blocking(move || { let (info, tc) = (crate::core::files::run::project_info_impl(&r), crate::core::runtimes::toolchain(&r, "", "")); Ok(crate::core::tasks::tasks_text(&crate::core::tasks::all_tasks(&info, crate::core::tasks::low_ram_for("auto", tc.mem_gb), None, crate::core::tasks::detect_tasks(&r)), &tc)) }).await }
         "tern_terminal" => {
             let lines = a["lines"].as_u64().unwrap_or(200).clamp(1, 2000) as usize;
             let tabs = tabs_of(inner, &root);
@@ -1299,7 +1299,7 @@ async fn no_window(inner: &Arc<Inner>, cwd: &str, tool: &str, a: &serde_json::Va
             let (title, cmd) = if let Some(task) = a["task"].as_str().filter(|s| !s.is_empty()) {
                 let (r, task) = (cwd.to_string(), task.to_string());
                 blocking(move || {
-                    let (info, tc) = (crate::core::files::run::project_info_impl(&r), crate::core::files::run::toolchain_impl(&r, "", ""));
+                    let (info, tc) = (crate::core::files::run::project_info_impl(&r), crate::core::runtimes::toolchain(&r, "", ""));
                     let all = crate::core::tasks::all_tasks(&info, crate::core::tasks::low_ram_for("auto", tc.mem_gb), None, crate::core::tasks::detect_tasks(&r));
                     let t = all.into_iter().find(|t| t.id == task).ok_or(format!("No task {task}: tern_tasks lists them"))?;
                     let miss = crate::core::tasks::missing_tools(&t, Some(&tc));
@@ -1319,6 +1319,18 @@ async fn no_window(inner: &Arc<Inner>, cwd: &str, tool: &str, a: &serde_json::Va
             }
         }
         "tern_files" => { let (r, a) = (root.clone(), a.clone()); blocking(move || files_here(&r, &a)).await }
+        // (0.8.5) packages and runtimes: listed here, commands run in a tab of this machine like tern_run's
+        "tern_packages" | "tern_runtimes" => {
+            let (r, a2, t) = (root.clone(), a.clone(), tool.to_string());
+            match blocking(move || if t == "tern_packages" { crate::core::packages::tool(&r, &a2) } else { crate::core::runtimes::tool(&r, &a2, ("", "")) }).await? {
+                crate::core::packages::ToolAns::Text(t) => Ok(t),
+                crate::core::packages::ToolAns::Run { title, cmd } => {
+                    let t = srv_run(inner, cwd, &title, &cmd)?;
+                    let wait = a["wait_seconds"].as_u64().unwrap_or(120).min(600); let start = std::time::Instant::now();
+                    loop { tokio::time::sleep(std::time::Duration::from_millis(400)).await; if inner.sess.lock().unwrap().get(&srv_key(&t.tid)).is_none_or(|s| s.done) || start.elapsed().as_secs() >= wait { return Ok(srv_tab_text(inner, &t, 150)) } }
+                }
+            }
+        }
         "tern_sessions" => {
             let v = sessions_of(inner, &root);
             let list: Vec<String> = v.as_array().into_iter().flatten().map(|e| format!("{} · {} · {}{} · {}{}", e["sid"].as_str().unwrap_or(""), if e["title"].as_str().unwrap_or("").is_empty() { "(no name yet)" } else { e["title"].as_str().unwrap_or("") },
@@ -1327,7 +1339,7 @@ async fn no_window(inner: &Arc<Inner>, cwd: &str, tool: &str, a: &serde_json::Va
                 e["role"].as_str().filter(|r| !r.is_empty()).map(|r| format!(" · {r}")).unwrap_or_default())).collect();
             Ok(if list.is_empty() { "No sessions of this project on this machine".into() } else { format!("Sessions of this project on this machine (no Tern window is open, so tasks and the Inbox are not here yet):\n{}", list.join("\n")) })
         }
-        _ => Err(format!("No Tern window shows this session now (the user's laptop is closed or Tern is quit), and {tool} needs one. Carry on without it (tern_run, tern_terminal, tern_tasks, tern_files, tern_sessions and tern_help work here), or leave it for when the user is back.")),
+        _ => Err(format!("No Tern window shows this session now (the user's laptop is closed or Tern is quit), and {tool} needs one. Carry on without it (tern_run, tern_terminal, tern_tasks, tern_packages, tern_runtimes, tern_files, tern_sessions and tern_help work here), or leave it for when the user is back.")),
     }
 }
 /// A path with "." and ".." taken out (without asking the disk).
@@ -1499,11 +1511,12 @@ fn spawn_pty(inner: &Arc<Inner>, key: &str, tid: &str, cwd: &str, cmd: Option<&s
     use std::io::Read;
     let pair = native_pty_system().openpty(PtySize { rows: rows.max(2), cols: cols.max(10), pixel_width: 0, pixel_height: 0 }).map_err(|e| e.to_string())?;
     let mut c = CommandBuilder::new(crate::core::fsx::user_shell());
-    c.arg("-l"); if let Some(x) = cmd { c.arg("-i"); c.arg("-c"); c.arg(x); }
+    // the project's runtimes chosen here (0.8.5), and for builds (Gradle, Xcode) this Mac's JDK and SDK (the project's
+    // own when set: paths on this Mac); one function makes it for every terminal (core/runtimes.rs)
+    let mut env = crate::core::runtimes::term_env(cwd, task_env);
+    for a in crate::core::runtimes::shell_args(&crate::core::fsx::user_shell(), cmd, &mut env) { c.arg(a); }
     c.cwd(cwd); c.env("TERM", "xterm-256color"); c.env("PATH", crate::backend::extras::full_path());
-    // builds (Gradle, Xcode) need this Mac's JDK and SDK
-    // (the project's own JDK / SDK when set: paths on this Mac)
-    if let Some((jh, ah)) = task_env { let tc = crate::core::files::run::toolchain_impl(cwd, jh, ah); for (k, v) in crate::core::files::run::task_env(&tc) { c.env(k, v); } }
+    for (k, v) in env { c.env(k, v); }
     let mut child = pair.slave.spawn_command(c).map_err(|e| format!("Could not open a terminal on the other Mac: {e}"))?;
     drop(pair.slave);
     let pid = child.process_id().unwrap_or(0);
@@ -1662,7 +1675,13 @@ pub fn call(f: &str, a: &serde_json::Value) -> Result<serde_json::Value, String>
             json!({ "files": fl, "syms": syms })
         }
         "search_text" => json!(files::search::search_text_impl(&s("root"), &s("q"), b("case"), a["limit"].as_u64().unwrap_or(300) as usize, b("include"))),
-        "run_info" => { let root = s("root"); json!([files::run::project_info_impl(&root), files::run::toolchain_impl(&root, &s("jh"), &s("ah")), crate::core::tasks::detect_tasks(&root)]) }
+        // (0.8.5) the project's package managers and runtimes, read here; a runtime chosen for it is kept here
+        "packages" => json!(crate::core::packages::detect(std::path::Path::new(&s("root")))),
+        "runtimes" => { let root = s("root"); let (jh, ah) = (s("legacy_jh"), s("legacy_ah"));
+            if !jh.is_empty() || !ah.is_empty() { crate::core::runtimes::migrate_in(&crate::core::runtimes::file(), &root, Some(&jh), Some(&ah)); }
+            json!(crate::core::runtimes::report(&root, ("", ""))) }
+        "runtimes_set" => { let p = s("path"); crate::core::runtimes::set(&s("root"), &s("kind"), Some(p.as_str()).filter(|p| !p.is_empty()))?; json!(true) }
+        "run_info" => { let root = s("root"); json!([files::run::project_info_impl(&root), crate::core::runtimes::toolchain(&root, &s("jh"), &s("ah")), crate::core::tasks::detect_tasks(&root)]) }
         "checkpoint_create" => json!(files::agents::checkpoint_create(s("cwd"), s("label"))),
         "checkpoint_restore" => json!(files::agents::checkpoint_restore(s("cwd"), s("sha"))?),
         "checkpoint_files" => json!(files::agents::checkpoint_files(s("cwd"), s("before"), a["after"].as_str().map(str::to_string))?),
@@ -1722,7 +1741,8 @@ fn spawn_proc(inner: &Arc<Inner>, key: &str, tid: &str, bin: &str, args: &[Strin
     use std::io::Read;
     use std::process::{Command, Stdio};
     // (a language server: the login shell's PATH, so a Node-script server finds node from nvm or brew)
-    let path_env = if tid.starts_with("proc:lsp-") { crate::core::lsp_recipes::login_path() } else { crate::backend::extras::full_path() };
+    // (0.8.5: with the project's chosen runtimes first, Node for npm-based helpers)
+    let path_env = if tid.starts_with("proc:lsp-") { crate::core::runtimes::path_with(cwd, &crate::core::lsp_recipes::login_path()) } else { crate::backend::extras::full_path() };
     let mut child = Command::new(bin).args(args).current_dir(cwd).env("PATH", path_env).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|e| e.to_string())?;
     let pid = child.id();
     let mut out = child.stdout.take().ok_or("no output")?;

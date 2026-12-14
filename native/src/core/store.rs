@@ -67,6 +67,9 @@ pub struct Project {
     #[serde(default, rename = "ciFix", skip_serializing_if = "is_zero_u32")] pub ci_fix: u32,
     /// the project's database connections (passwords are in the Keychain)
     #[serde(skip)] pub git: HashMap<String, String>, #[serde(skip)] pub branch: Option<String>, #[serde(skip)] pub touched: Vec<String>, #[serde(skip)] pub sel_dir: Option<String>,
+    /// (0.8.5) the "Install dependencies" bar was dismissed for this state of the lockfile (packages.rs Manager.sig)
+    #[serde(rename = "depsDismissed", default, skip_serializing_if = "String::is_empty")] pub deps_dismissed: String,
+    /// (before 0.8.5) the project's JDK / Android SDK path: moved into its runtimes (core/runtimes.rs) where it is
     #[serde(rename = "javaHome", default, skip_serializing_if = "Option::is_none")] pub java_home: Option<String>, #[serde(rename = "androidHome", default, skip_serializing_if = "Option::is_none")] pub android_home: Option<String>, #[serde(rename = "webBuild", default, skip_serializing_if = "Option::is_none")] pub web_build: Option<String>,
 }
 fn split1() -> String { "1".into() }
@@ -88,6 +91,9 @@ pub struct Settings {
     #[serde(rename = "androidHome", default)] pub android_home: String,
     /// (0.8.4) language helpers turned off in Settings → Language servers (their groups: "php", "ts", …)
     #[serde(rename = "lspOff", default, skip_serializing_if = "Vec::is_empty")] pub lsp_off: Vec<String>,
+    /// (0.8.5) "Not now" on "Set up … support?" (a big helper download): not asked again for these groups until set
+    /// up from Settings → Language servers
+    #[serde(rename = "lspNotNow", default, skip_serializing_if = "Vec::is_empty")] pub lsp_not_now: Vec<String>,
     /// The first-launch offer of the `tern` command was answered (added or "Not now"): it is not made again.
     #[serde(rename = "cliAsked", default)] pub cli_asked: bool,
     /// Keep the Mac awake: "off", "on" (screen too), "system" (the screen may sleep)

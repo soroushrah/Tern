@@ -6866,6 +6866,35 @@ mod helper_tests {
         assert!(textfind::poll_any(&root, 987_654, 0).is_err(), "a search that is gone is an error, not an empty list");
         let _ = std::fs::remove_dir_all(&home.dir);
     }
+    /// (0.8.5) Packages and runtimes of a project on another machine are read there, a runtime chosen for it is kept
+    /// there (an older project's JDK path moves there), and its terminals use it there.
+    #[test]
+    fn packages_and_runtimes_are_found_and_used_on_the_other_mac() {
+        let _g = super::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let home = super::testkit::home("pkgrt", "/usr/bin/false");
+        let d = home.dir.join("proj"); std::fs::create_dir_all(d.join("tools")).unwrap();
+        std::fs::write(d.join("package.json"), r#"{"dependencies":{"left-pad":"1"}}"#).unwrap(); std::fs::write(d.join("pnpm-lock.yaml"), "").unwrap();
+        let node = d.join("tools/node"); std::fs::write(&node, "#!/bin/sh\necho FAKE-NODE-THERE\n").unwrap();
+        use std::os::unix::fs::PermissionsExt; std::fs::set_permissions(&node, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let root = super::join(&home.id, &d.to_string_lossy());
+        // read there: pnpm by its lockfile, node_modules missing
+        let ms = crate::core::packages::detect_any(&root).unwrap();
+        assert_eq!((ms[0].id.as_str(), ms[0].state.as_str()), ("pnpm", "missing"), "{ms:?}");
+        assert_eq!(crate::core::packages::tool(&root, &serde_json::json!({"op": "install"})).unwrap(), crate::core::packages::ToolAns::Run { title: "Install dependencies (pnpm)".into(), cmd: "pnpm install".into() });
+        // an older Tern's JDK path of the project moves there; a choice is kept there, by the folder there
+        let r = crate::core::runtimes::report_any(&root, ("", ""), (Some("/legacy/jdk-17"), None)).unwrap();
+        assert!(r.runtimes.iter().any(|x| x.kind == "node" && x.used));
+        crate::core::runtimes::set_any(&root, "node", Some(&node.to_string_lossy())).unwrap();
+        let here = crate::core::runtimes::chosen(&d.to_string_lossy());
+        assert_eq!((here["jdk"].as_str(), here["node"].as_str()), ("/legacy/jdk-17", node.to_string_lossy().as_ref()));
+        // a terminal there runs the chosen node (its folder first on PATH, after the shell's own startup files)
+        super::pty_open("rtterm", &root, Some("node".into()), 10, 60, None).unwrap();
+        let t0 = std::time::Instant::now(); let mut out = String::new();
+        while t0.elapsed().as_secs() < 10 && !out.contains("FAKE-NODE-THERE") { for ev in super::take_ui() { if let super::RemoteUi::Pty { data: Some(d), .. } = ev { out.push_str(&String::from_utf8_lossy(&d)); } } std::thread::sleep(std::time::Duration::from_millis(50)); }
+        assert!(out.contains("FAKE-NODE-THERE"), "the chosen node ran there: {out:?}");
+        crate::core::runtimes::set_any(&root, "node", None).unwrap(); crate::core::runtimes::set_any(&root, "jdk", None).unwrap();
+        let _ = std::fs::remove_dir_all(&home.dir);
+    }
     #[test]
     fn tern_helpers_run_on_the_other_mac() {
         let _g = super::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());

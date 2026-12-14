@@ -244,3 +244,17 @@ When a new bug is reported and fixed, add it here in the same change.
     file, unsaved edits kept; files not open are changed where the project is), and a project formatter of its own
     always wins over the helper's formatting. Tests: `problems_quick_fix_and_format_with_a_language_helper`,
     `a_workspace_edit_becomes_each_files_edits`.
+81. **Nothing installs by itself, and no big download without asking** (0.8.5): package installs, Add / Remove
+    package, outdated lists and runtime fixes run only when the user (or Claude, after its Allow card) asks, always in
+    a terminal tab the user watches, on the machine that has the project; never with sudo, Homebrew only where it is
+    installed (else the download page). A language helper over ~15 MB (clangd, JDT LS, rust-analyzer, basedpyright,
+    gopls) is asked first, and "Not now" is kept. Tests: `the_install_bar_runs_the_install_in_a_terminal_tab`,
+    `a_big_helper_download_is_asked_first`, `a_missing_runtime_comes_with_its_fix`.
+82. **No setting is lost when a setting moves** (0.8.5: a project's JDK / Android SDK path of Settings → Editor moved
+    into its runtimes, on the machine that has the project; the paths for all projects, Build memory and Parallel
+    builds moved to Settings → Runtimes). Test: `the_old_jdk_settings_move_into_runtimes`,
+    `packages_and_runtimes_are_found_and_used_on_the_other_mac`.
+83. **A runtime chosen for a project is the one its terminals, tasks, package commands and helpers use**, also after
+    the user's shell startup files (brew shellenv, nvm) put another first, and on another machine with no window
+    open. Tests: `terminals_tasks_and_helpers_get_the_chosen_runtimes`,
+    `zsh_startup_files_do_not_take_the_chosen_runtime_away`, `packages_and_runtimes_are_found_and_used_on_the_other_mac`.

@@ -60,7 +60,8 @@ Order of checks for each incoming connection:
 - Files: read (max 5 MB, text only: "File is larger than 5 MB", "Binary or non-UTF-8 file"), write, new file / folder, rename, move, Trash (the other Mac's Trash; ⌘Z in the tree puts back), "Move to…". Saves made while the link is away are kept (newest text per file, in memory only: lost if Tern quits) and written when it is back.
 - Git: status, diffs, Review actions, commit, all on the other Mac.
 - Claude: sessions run that Mac's `claude` in the remote folder and keep running when the guest leaves; up to 50,000 events per session are kept for a returning guest. History, rewind, checkpoints, the project's / commands and the @ file list come from there. Chat `!command` runs there.
-- Terminals and Run tasks: login shell on the other Mac with its PATH, JDK and Android SDK; they keep running while away and replay their output.
+- Terminals and Run tasks: login shell on the other Mac with its PATH, JDK and Android SDK, and the project's runtimes chosen there; they keep running while away and replay their output.
+- Packages and runtimes (0.8.5): the package managers, whether the packages folder is missing or out of date (the "Install dependencies" bar), the runtimes with their versions (Settings → Runtimes) and their fixes are all read on the other machine; Install dependencies, Add / Remove package, Check for outdated packages and "Install JDK 21"-style fixes run in a terminal tab there (Homebrew only if it is installed there; otherwise the download page opens on this device). A runtime chosen for the project is a path on that machine and is kept there (`~/.tern/native/runtimes.json`), so its own tabs and Claude's runs use it with no device connected. A project's JDK / Android SDK path kept here by an older Tern moves there the first time its Runtimes are read.
 - Language helpers (0.8.4): looked for, set up (into that machine's `~/.tern/servers`, with its runtimes, steps shown here) and run there; their memory is read there (the helpers' menu); Laravel LSP joins PHP's when that project has `artisan`. File Structure, the breadcrumbs' symbols, ⌘-click without a server (Composer's PSR-4 / class map, JS / TS imports, Python imports) and Find Usages' text matches are computed there too; this Mac only sends the question (with an unsaved file's text) and shows the answer.
 - Language servers, Search Everywhere (the file list, kept up to date there, the symbols and the ranking: only the top 50 rows come to this Mac), Find / Replace in Files (run there, read page by page while it works): on the other Mac. When it cannot answer, the popup shows the error instead of "No results". An older Tern there: Search Everywhere gets its whole lists once (ranked here) and Find in Files is plain text only (said in the popup); Replace in Files needs Tern updated there.
   The language server there is told about files changed on that machine's disk by that machine (Claude, git, a
@@ -91,6 +92,7 @@ Order of checks for each incoming connection:
     30 latest tabs.
   - `tern_terminal` lists and reads those tabs (the devices' own tabs are not there while no window is open).
   - `tern_tasks` lists the project's Run tasks as found on the machine (its own JDK and SDKs).
+  - `tern_packages` and `tern_runtimes` list and run there too (an install in a tab of the machine, like tern_run).
   - `tern_files` moves, renames and trashes files of the project there (the Trash of the machine; on Linux the
     freedesktop Trash).
   - `tern_help` answers from the manual.

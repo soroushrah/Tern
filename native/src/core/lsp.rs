@@ -268,7 +268,8 @@ impl Hub {
             // missing: set up where the project is, once per session by itself (Install in the status bar or Settings again)
             if let Err(e) = &found {
                 let first = me.installs.lock().unwrap().insert(key.clone());
-                if e.starts_with("not-installed") && installable(info.group) && (force || (me.auto_install.load(Ordering::Relaxed) && first)) {
+                // (0.8.5: a big download is asked first, the window's card "Set up … support?")
+                if e.starts_with("not-installed") && installable(info.group) && (force || (me.auto_install.load(Ordering::Relaxed) && first && super::lsp_recipes::big_download(info.group).is_none())) {
                     match me.install_and_look(&root, info.group, &st, &still) {
                         Ok(()) => found = look(),
                         // an older Tern on the other machine cannot set servers up: missing, as before

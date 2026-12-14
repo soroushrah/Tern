@@ -16,7 +16,7 @@ thread_local! {
 }
 /// A popup's height limit: its own size, but never taller than the window allows.
 /// Settings' categories (left), in order.
-pub const SETTINGS_TABS: [(&str, &str); 8] = [("general", "General"), ("editor", "Editor"), ("claude", "Claude"), ("remote", "Remote access"), ("sounds", "Sounds"), ("lsp", "Language servers"), ("keymap", "Shortcuts"), ("updates", "Updates")];
+pub const SETTINGS_TABS: [(&str, &str); 9] = [("general", "General"), ("editor", "Editor"), ("runtimes", "Runtimes"), ("claude", "Claude"), ("remote", "Remote access"), ("sounds", "Sounds"), ("lsp", "Language servers"), ("keymap", "Shortcuts"), ("updates", "Updates")];
 pub(crate) fn ov_max(h: f32) -> gpui_kit::Pixels { px(h).min(OV_MAX.with(|m| m.get())) }
 
 gpui_kit::actions!(tern, [ToggleClaude, ToggleTerm, SearchEverywhere, Switcher, Settings, Commit, NewSession, ChatFind, CloseOverlay, OvUp, OvDown, OvEnter, OvTab, OvShiftTab, FindInFiles, ToggleTree, GotoClass, GotoFile, GotoSymbol]);
@@ -40,7 +40,7 @@ impl Workspace {
         // (what had the keyboard: Find Action's Edit commands go there)
         if kind == "search" { self.focus_before = window.focused(cx); }
         if kind == "run" { self.load_run_info(cx); }
-        let input = if ["search", "commit", "gotoline", "rename", "run", "structure"].contains(&kind) { Some(cx.new(|cx| InputState::new(window, cx).placeholder(match kind { "commit" => "Commit message", "structure" => "Type to filter: a class, a function…", "gotoline" => "Line[:column]", "rename" => "New name", "run" => "Run a script, sync Capacitor, build an APK…", _ => "Type to search files, classes, symbols, actions…" }))) } else { None };
+        let input = if ["search", "commit", "gotoline", "rename", "run", "structure", "pkgadd", "pkgremove"].contains(&kind) { Some(cx.new(|cx| InputState::new(window, cx).placeholder(match kind { "commit" => "Commit message", "pkgadd" => "Package name (several: with spaces; a version as the manager writes it)", "pkgremove" => "Package name to remove", "structure" => "Type to filter: a class, a function…", "gotoline" => "Line[:column]", "rename" => "New name", "run" => "Run a script, sync Capacitor, build an APK…", _ => "Type to search files, classes, symbols, actions…" }))) } else { None };
         // the name from the open editor (unsaved edits included; positions in UTF-16 like the server's)
         if kind == "rename" { if let (Some(i), Some((path, line, ch))) = (input.as_ref(), self.rename_at.clone()) { let word = self.rename_word(&path, line, ch, cx); i.update(cx, |st, cx| { st.set_value(word, window, cx); }); } }
         let mut subs = vec![];
@@ -79,6 +79,7 @@ impl Workspace {
                     let mut it = v.split(':'); let line: usize = it.next().and_then(|x| x.trim().parse().ok()).unwrap_or(0); let col: usize = it.next().and_then(|x| x.trim().parse().ok()).unwrap_or(1);
                     if line > 0 { self.nav_record(cx); if let Some(p) = self.project().and_then(|p| p.active.clone()) { if let Some(d) = self.editors.docs.get(&p) { let st = d.state.clone(); st.update(cx, |s, cx| s.set_cursor_position(gpui_component::input::Position { line: (line - 1) as u32, character: (col.max(1) - 1) as u32 }, window, cx)); } } } }
                 "structure" | "problems" => self.lang_overlay_enter(&kind, window, cx),
+                "pkgadd" | "pkgremove" => self.pkg_dialog_go(cx),
                 "rename" => { let v = self.overlay.as_ref().and_then(|o| o.input.as_ref()).map(|i| i.read(cx).value().trim().to_string()).unwrap_or_default(); self.overlay = None; if !v.is_empty() { self.do_rename(v, window, cx); } }
                 "run" => { let sel = self.overlay.as_ref().map(|o| o.sel).unwrap_or(0); if let Some(t) = self.run_tasks_shown(cx).get(sel).cloned() { self.pick_run(t, cx); } }
                 _ => {}
@@ -141,6 +142,7 @@ impl Workspace {
                     .into_any_element()
             }
             "run" => self.run_picker_view(t, cx),
+            "pkgadd" | "pkgremove" => self.pkg_dialog_view(t, cx),
             "settings" => self.settings_view(t, window, cx),
             "remote" => self.remote_view(t, cx),
             "dbconn" => self.db_dialog_view(t, window, cx),
@@ -165,7 +167,7 @@ impl Workspace {
     }
 
     /// A text field of the settings window; Enter or leaving it saves.
-    fn setting_input(&mut self, key: &str, ph: &str, init: String, save: fn(&mut Workspace, String), window: &mut Window, cx: &mut Context<Self>) -> Entity<InputState> {
+    pub(crate) fn setting_input(&mut self, key: &str, ph: &str, init: String, save: fn(&mut Workspace, String), window: &mut Window, cx: &mut Context<Self>) -> Entity<InputState> {
         if let Some(i) = self.overlay.as_ref().and_then(|o| o.inputs.get(key)) { return i.clone() }
         let ph = ph.to_string(); let inp = cx.new(|cx| { let mut s = InputState::new(window, cx).placeholder(ph); s.set_value(init, window, cx); s });
         let sub = cx.subscribe(&inp, move |w: &mut Workspace, st, ev: &InputEvent, cx| { if matches!(ev, InputEvent::PressEnter { .. } | InputEvent::Blur) { let v = st.read(cx).value().trim().to_string(); save(w, v); w.persist(); w.run_info.clear(); cx.notify(); } });
@@ -178,9 +180,8 @@ impl Workspace {
         let sec = self.overlay.as_ref().map(|o| o.tab.clone()).filter(|t| SETTINGS_TABS.iter().any(|x| x.0 == t)).unwrap_or("general".into());
         let jdk = self.setting_input("jdk", "auto-detected", st.java_home.clone(), |w, v| w.saved.settings.java_home = v, window, cx);
         let sdk = self.setting_input("sdk", "auto-detected", st.android_home.clone(), |w, v| w.saved.settings.android_home = v, window, cx);
-        let proj = self.project().map(|p| (p.name.clone(), p.java_home.clone().unwrap_or_default(), p.android_home.clone().unwrap_or_default()));
-        let pj = proj.clone().map(|(_, j, _)| self.setting_input("pjdk", if st.java_home.is_empty() { "same as all projects" } else { "same as all projects" }, j, |w, v| { if let Some(p) = w.project_mut() { p.java_home = Some(v).filter(|x| !x.is_empty()); } }, window, cx));
-        let ps = proj.clone().map(|(_, _, a)| self.setting_input("psdk", "same as all projects", a, |w, v| { if let Some(p) = w.project_mut() { p.android_home = Some(v).filter(|x| !x.is_empty()); } }, window, cx));
+        // (0.8.5) Settings → Runtimes: the project's runtimes (ui/pkgui.rs), then what all projects of this Mac use
+        let rt_rows = (sec == "runtimes").then(|| self.runtimes_view(t, window, cx)).unwrap_or_default();
         let root = self.project().map(|p| p.root.clone()).unwrap_or_default();
         // a project on another Mac: its servers are looked for there when a file opens (not here)
         let remote_root = crate::core::remote::is_remote(&root);
@@ -214,14 +215,13 @@ impl Workspace {
                 .when(sec == "general", |d| d.child(row("Auto-save", "Write changes to disk as you type, when switching away and before sending to Claude", seg!("autosave", onoff, st.auto_save, |w: &mut Workspace, v: bool| w.saved.settings.auto_save = v).into_any_element())))
                 .when(sec == "general", |d| d.child(row("Copy on select", "Claude chat & terminal, like the Claude Code CLI", seg!("cos", onoff, st.copy_on_select, |w: &mut Workspace, v: bool| w.saved.settings.copy_on_select = v).into_any_element())))
                 .when(sec == "general", |d| d.child(row("Editor font size", "", seg!("fs", [(12.0f32, "12"), (13., "13"), (14., "14"), (15., "15"), (16., "16"), (18., "18")], st.font_size, |w: &mut Workspace, v: f32| w.saved.settings.font_size = v).into_any_element())))
-                .when(sec == "editor", |d| d.child(row("Build memory", "Gradle and Xcode without the IDE. Auto = low-RAM on Macs under 12 GB (single-use JVM, capped heap, 2 workers)", seg!("bmode", [("auto".to_string(), "Auto"), ("low".to_string(), "Low RAM"), ("fast".to_string(), "Fast")], st.build_mode.clone(), |w: &mut Workspace, v: String| w.saved.settings.build_mode = v).into_any_element())))
-                .when(sec == "editor", |d| d.child(row("Parallel builds", "Android and iOS at the same time. Auto = only on Macs with 16 GB or more; otherwise they queue", seg!("pbuild", [("auto".to_string(), "Auto"), ("on".to_string(), "On"), ("off".to_string(), "Off")], st.parallel_builds.clone(), |w: &mut Workspace, v: String| w.saved.settings.parallel_builds = v).into_any_element())))
-                .when(sec == "editor", |d| d.child(row("JDK path", "Projects on this Mac. Empty = auto-detect (JAVA_HOME, Homebrew, Android Studio's bundled JDK)", div().w(px(300.)).max_w_full().child(Input::new(&jdk).small()).into_any_element())))
-                .when(sec == "editor", |d| d.child(row("Android SDK path", "Projects on this Mac. Empty = auto-detect (ANDROID_HOME, android/local.properties, ~/Library/Android/sdk)", div().w(px(300.)).max_w_full().child(Input::new(&sdk).small()).into_any_element())))
-                .when(sec == "editor", |d| d.when_some(proj.clone().zip(pj).zip(ps), |d, (((n, _, _), pj), ps)| d
-                    .child(row(&format!("JDK path · {n}"), if remote_root { "This project is on another Mac: a path on that Mac (its builds run there). Empty = found there automatically" } else { "Only this project (e.g. it needs JDK 17 while others use 21). Empty = use the setting above" }, div().w(px(300.)).max_w_full().child(Input::new(&pj).small()).into_any_element()))
-                    .child(row(&format!("Android SDK path · {n}"), if remote_root { "A path on the other Mac. Empty = found there automatically" } else { "Only this project. Empty = use the setting above" }, div().w(px(300.)).max_w_full().child(Input::new(&ps).small()).into_any_element()))))
                 .when(sec == "editor", |d| d.child(row("Reformat on save", "(Pint, Prettier, ruff/black, rustfmt when found in the project)", seg!("fos", onoff, st.format_on_save, |w: &mut Workspace, v: bool| w.saved.settings.format_on_save = v).into_any_element())))
+                .children(rt_rows)
+                .when(sec == "runtimes", |d| d.child(h3("All projects on this Mac")))
+                .when(sec == "runtimes", |d| d.child(row("Build memory", "Gradle and Xcode without the IDE. Auto = low-RAM on Macs under 12 GB (single-use JVM, capped heap, 2 workers)", seg!("bmode", [("auto".to_string(), "Auto"), ("low".to_string(), "Low RAM"), ("fast".to_string(), "Fast")], st.build_mode.clone(), |w: &mut Workspace, v: String| w.saved.settings.build_mode = v).into_any_element())))
+                .when(sec == "runtimes", |d| d.child(row("Parallel builds", "Android and iOS at the same time. Auto = only on Macs with 16 GB or more; otherwise they queue", seg!("pbuild", [("auto".to_string(), "Auto"), ("on".to_string(), "On"), ("off".to_string(), "Off")], st.parallel_builds.clone(), |w: &mut Workspace, v: String| w.saved.settings.parallel_builds = v).into_any_element())))
+                .when(sec == "runtimes", |d| d.child(row("JDK path", "Projects on this Mac without a JDK of their own (above). Empty = auto-detect (JAVA_HOME, Homebrew, Android Studio's bundled JDK)", div().w(px(300.)).max_w_full().child(Input::new(&jdk).small()).into_any_element())))
+                .when(sec == "runtimes", |d| d.child(row("Android SDK path", "Projects on this Mac without an Android SDK of their own (above). Empty = auto-detect (ANDROID_HOME, android/local.properties, ~/Library/Android/sdk)", div().w(px(300.)).max_w_full().child(Input::new(&sdk).small()).into_any_element())))
                 .when(sec == "general", |d| d.child(row("Interface size", "scales the whole IDE", seg!("zoom", [(0.95f32, "Small"), (1.1, "Comfortable"), (1.25, "Large"), (1.4, "Extra large")], st.ui_zoom, |w: &mut Workspace, v: f32| { w.saved.settings.ui_zoom = v; w.retheme = true; }).into_any_element())))
                 .when(sec == "general", |d| d.child(row("Chat text size", "", seg!("cs", [(13.0f32, "13"), (14., "14"), (15., "15"), (16., "16"), (18., "18")], st.chat_size, |w: &mut Workspace, v: f32| { w.saved.settings.chat_size = v; for u in w.panes_ui.values_mut() { u.ui_ver += 1; } }).into_any_element())))
                 .when(sec == "updates", |d| d.child(row(&format!("Tern {}", crate::core::update::current()), "New versions are checked at launch and every 4 hours; a card offers them, and Tern waits for Claude before restarting",
@@ -275,7 +275,7 @@ impl Workspace {
         if crate::core::remote::is_remote(&root) { crate::core::remote::run_info_async(&root, p.java_home.as_deref().unwrap_or(""), p.android_home.as_deref().unwrap_or("")); return }
         cx.spawn(async move |w, cx| {
             let r2 = root.clone();
-            let data = cx.background_executor().spawn(async move { (crate::core::files::run::project_info_impl(&r2), crate::core::files::run::toolchain_impl(&r2, &jh, &ah)) }).await;
+            let data = cx.background_executor().spawn(async move { (crate::core::files::run::project_info_impl(&r2), crate::core::runtimes::toolchain(&r2, &jh, &ah)) }).await;
             let _ = w.update(cx, |w, cx| { w.run_info.insert(root, data); cx.notify(); });
         }).detach();
     }
@@ -292,7 +292,7 @@ impl Workspace {
         let names: Vec<String> = all.iter().map(|t| format!("{} {}", t.title, t.cmd)).collect();
         crate::core::findex::rank_names(&q, &names.iter().map(String::as_str).collect::<Vec<_>>(), 60).into_iter().filter_map(|i| all.get(i).cloned()).collect()
     }
-    fn pick_run(&mut self, t: crate::core::tasks::RunTask, cx: &mut Context<Self>) {
+    pub(crate) fn pick_run(&mut self, t: crate::core::tasks::RunTask, cx: &mut Context<Self>) {
         let tc = self.project().and_then(|p| self.run_info.get(&p.root)).map(|x| x.1.clone());
         let m = crate::core::tasks::missing_tools(&t, tc.as_ref());
         if !m.is_empty() { self.flash(&format!("Needs {} — see the hint below", m.iter().map(|x| x.0.clone()).collect::<Vec<_>>().join(", ")), cx); return }

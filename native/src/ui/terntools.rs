@@ -174,6 +174,7 @@ impl Workspace {
             }
             "tern_tasks" => self.tool_tasks(n, p, cx),
             "tern_run" => self.tool_run(n, p, a, cx),
+            "tern_packages" | "tern_runtimes" => self.tool_pkg(n, &tool, p, a, cx),
             "tern_terminal" => {
                 let lines = a["lines"].as_u64().unwrap_or(200).clamp(1, 2000) as usize;
                 match a["tab"].as_str().filter(|s| !s.is_empty()) {
@@ -273,6 +274,29 @@ impl Workspace {
                 match r { Ok(Some(t)) => { crate::core::db::mcp::web_reply(n, Ok(t)); return } Ok(None) => {} Err(_) => return }
                 if start.elapsed().as_secs() > wait + 20 { crate::core::db::mcp::web_reply(n, Err("The terminal tab was closed".into())); return }
             }
+        }).detach();
+    }
+
+    /// tern_packages / tern_runtimes: read where the project is (in the background); a command runs as tern_run's do.
+    fn tool_pkg(&mut self, n: u64, tool: &str, p: crate::core::store::Project, a: Value, cx: &mut Context<Self>) {
+        let reply = move |r: Result<String, String>| crate::core::db::mcp::web_reply(n, r);
+        let op = a["op"].as_str().unwrap_or("list").to_string();
+        if op != "list" && self.project().map(|x| x.id.clone()) != Some(p.id.clone()) { return reply(Err(format!("The user is looking at another project; ask them to switch to {} (⌥⌘P) to run it there", p.name))) }
+        let remote = crate::core::remote::is_remote(&p.root);
+        let global = if remote { (String::new(), String::new()) } else { (self.saved.settings.java_home.clone(), self.saved.settings.android_home.clone()) };
+        let (root, tool, a2) = (p.root.clone(), tool.to_string(), a.clone());
+        cx.spawn(async move |w, cx| {
+            let t2 = tool.clone();
+            let r = cx.background_executor().spawn(async move { if t2 == "tern_packages" { crate::core::packages::tool(&root, &a2) } else { crate::core::runtimes::tool(&root, &a2, (&global.0, &global.1)) } }).await;
+            let _ = w.update(cx, |w, cx| match r {
+                Err(e) => reply(Err(e)),
+                Ok(crate::core::packages::ToolAns::Text(t)) => { if tool == "tern_runtimes" && op == "set" { if let Some(r) = w.project().map(|p| p.root.clone()) { w.pkg.rt.remove(&r); w.run_info.remove(&r); } } reply(Ok(t)) }
+                Ok(crate::core::packages::ToolAns::Run { title, cmd }) => {
+                    if let Some(r) = w.project().map(|p| p.root.clone()) { w.pkg.managers.remove(&r); w.pkg.rt.remove(&r); }
+                    let mut run = serde_json::json!({"command": cmd, "title": title}); if let Some(s) = a["wait_seconds"].as_u64() { run["wait_seconds"] = s.into(); }
+                    w.tool_run(n, p, run, cx);
+                }
+            });
         }).detach();
     }
 

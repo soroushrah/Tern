@@ -206,6 +206,8 @@ impl Workspace {
         let Some(root) = self.project().map(|p| p.root.clone()) else { return };
         let Some(r) = crate::core::lsp_recipes::recipe(group) else { return };
         let info = lsp::Lang { lang: r.group, lang_id: "", group: r.group, label: r.label };
+        // (0.8.5) set up on purpose: "Set up … support?" may ask again another time
+        if self.saved.settings.lsp_not_now.iter().any(|g| g == r.group) { self.saved.settings.lsp_not_now.retain(|g| g != r.group); self.persist(); }
         self.lsp.install_now(&root, info, &self.lsp_tx);
         self.lang.report = None;
         self.flash(&format!("Setting up {} {}— the open files use it when it is ready", r.label, if crate::core::remote::is_remote(&root) { "on the other machine " } else { "" }), cx);
@@ -374,6 +376,8 @@ impl Workspace {
                 else if inst["state"] == "failed" { (inst["error"].as_str().unwrap_or("the set-up failed").to_string(), t.red) }
                 else if r["missing"].as_str().is_some_and(|m| m.starts_with("not-needed")) { ("only in Laravel projects (artisan)".into(), t.fa) }
                 else if r["missing"].as_str().is_some_and(|m| !m.starts_with("not-installed")) { (r["missing"].as_str().unwrap_or("").to_string(), t.red) }
+                // (0.8.5) a big download is asked first, on a card when a file of the language opens
+                else if let Some(what) = crate::core::lsp_recipes::big_download(&g) { (format!("Install sets it up (downloads {what}); opening a file of this language asks first"), t.mu) }
                 else { ("set up by Tern the first time you open a file of this language".into(), t.mu) };
             let can_install = !is_off && !r["found"].is_string() && inst["state"] != "running" && lsp::installable(&g) && !r["missing"].as_str().is_some_and(|m| m.starts_with("not-needed")) && r["old"] != true;
             let (g1, g2) = (g.clone(), g.clone());

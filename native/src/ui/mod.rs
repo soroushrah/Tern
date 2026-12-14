@@ -10,6 +10,7 @@ pub mod overlays;
 pub mod search;
 pub mod lspui;
 pub mod langui;
+pub mod pkgui;
 pub mod actions;
 pub mod keys;
 pub mod web;

@@ -1,11 +1,11 @@
 # Settings
 
-Settings is a popup with eight sections on the left: General, Editor, Claude, Remote access, Sounds, Language servers, Shortcuts, Updates. Every option applies at once (text fields save on Enter or when leaving the field) and is kept in Tern's state file. This topic lists every option with its exact label, choices, default and effect.
+Settings is a popup with nine sections on the left: General, Editor, Runtimes, Claude, Remote access, Sounds, Language servers, Shortcuts, Updates. Every option applies at once (text fields save on Enter or when leaving the field) and is kept in Tern's state file. This topic lists every option with its exact label, choices, default and effect.
 
 ## Opening Settings
 
 - The gear at the bottom of the rail, "Settings" (default ⌘,), Tern menu → "Settings…", clicking the status-bar language item (when its server is not missing), or Find Action.
-- Claude opens it with tern_open `{"view": "settings"}` or a section directly: `settings:general`, `settings:editor`, `settings:claude`, `settings:remote`, `settings:sounds`, `settings:lsp`, `settings:keymap` (Shortcuts), `settings:updates`; or tern_action ShowSettings. Claude cannot change settings itself; it tells the user which option to change (or the user asks Claude to open the right section).
+- Claude opens it with tern_open `{"view": "settings"}` or a section directly: `settings:general`, `settings:editor`, `settings:runtimes`, `settings:claude`, `settings:remote`, `settings:sounds`, `settings:lsp`, `settings:keymap` (Shortcuts), `settings:updates`; or tern_action ShowSettings. Claude cannot change settings itself; it tells the user which option to change (or the user asks Claude to open the right section).
 - Esc or a click outside closes it.
 
 ## General
@@ -21,13 +21,25 @@ Settings is a popup with eight sections on the left: General, Editor, Claude, Re
 
 ## Editor
 
-Despite the section name, most of these are build settings (Run tasks, topic run).
+- "Reformat on save": On / Off (default Off). "(Pint, Prettier, ruff/black, rustfmt when found in the project)": an explicit ⌘S also runs Reformat Code (auto-save does not reformat).
+- (Before 0.8.5 the build settings and JDK / Android SDK paths were here: they are in Runtimes now.)
+
+## Runtimes
+
+The project's runtimes (0.8.5), like JetBrains' Project SDK and VS Code's interpreter picker; also Project menu → "Runtimes…" or Find Action "Runtimes…", tern_open `{"view": "settings:runtimes"}`. Details: topic run, "Runtimes".
+- First line: "This project: <name>. Each runtime is found on this Mac with its version; Auto uses the one found first. Terminals, Run tasks, package commands and language helpers of the project use the one chosen here." (a project on another machine: "(on another machine: found and run there)", "on that machine"), and "Look again" ("Looking…" while it reads). "Looking for runtimes…" until the list comes; "Could not read them: …" when the other machine cannot be reached.
+- One row per runtime the project uses (first, "<name> · used by this project") or that is installed there: JDK, Node, PHP, Python, Go, Rust, Ruby, .NET, Android SDK, Xcode (Xcode only on a Mac). Its hint: the version, path and "Auto (<how it was found>)" or "chosen for this project", plus "the project asks for 21 (pom.xml)" when the project names a version. Not found: "Not found on this Mac" (amber when the project needs it). A chosen one that was removed: "The chosen <name> is not there any more: <path>".
+- The choice: chips "Auto" and each one found (its version and where it comes from: "21.0.2 · SDKMAN", "20.11.0 · nvm", "3.11.7 · the project's .venv"; up to 8; the path in the tooltip), and a box "or a path" (Enter or leaving it saves; empty = Auto). Toast "<name> of this project: <path> — new terminals, Run tasks and package commands use it".
+- "The project asks for X (file): Y is here" with "Use Y" when the one in use does not have the version the project asks for but another installed one does.
+- Missing (the project needs it and none is found, or none has the version it asks for): "Runs in a terminal tab: <command>" and a button with the fix ("Install JDK 21", "Install Node 20", "Create a virtual environment (.venv)") that runs it in a terminal tab; with no install command there "<fix>: download it from <page>" and "Download <name>" opens the official page.
+- The last line lists the runtimes not used by the project and not found: "Not used by this project and not found on this Mac: Go, Ruby, .NET".
+
+"ALL PROJECTS ON THIS MAC" (under the list):
 - "Build memory": Auto / Low RAM / Fast. "Gradle and Xcode without the IDE. Auto = low-RAM on Macs under 12 GB (single-use JVM, capped heap, 2 workers)". Low RAM adds Gradle flags (no daemon, 2 workers, 1.5 GB heap), Maven `-Xmx1g` and xcodebuild `-jobs 2`; Fast adds none.
 - "Parallel builds": Auto / On / Off. "Android and iOS at the same time. Auto = only on Macs with 16 GB or more; otherwise they queue". Even when on, a second heavy build waits while RAM use is above 88 %.
-- "JDK path" (placeholder "auto-detected"): "Projects on this Mac. Empty = auto-detect (JAVA_HOME, Homebrew, Android Studio's bundled JDK)". Detection also uses /usr/libexec/java_home and SDKMAN.
-- "Android SDK path" (placeholder "auto-detected"): "Projects on this Mac. Empty = auto-detect (ANDROID_HOME, android/local.properties, ~/Library/Android/sdk)".
-- "JDK path · <project>" and "Android SDK path · <project>" (shown when a project is open): override for the current project only. Local project: "Only this project (e.g. it needs JDK 17 while others use 21). Empty = use the setting above" / "Only this project. Empty = use the setting above". Project on another Mac: "This project is on another Mac: a path on that Mac (its builds run there). Empty = found there automatically" / "A path on the other Mac. Empty = found there automatically".
-- "Reformat on save": On / Off (default Off). "(Pint, Prettier, ruff/black, rustfmt when found in the project)": an explicit ⌘S also runs Reformat Code (auto-save does not reformat).
+- "JDK path" (placeholder "auto-detected"): "Projects on this Mac without a JDK of their own (above). Empty = auto-detect (JAVA_HOME, Homebrew, Android Studio's bundled JDK)". Detection also uses /usr/libexec/java_home and SDKMAN.
+- "Android SDK path" (placeholder "auto-detected"): "Projects on this Mac without an Android SDK of their own (above). Empty = auto-detect (ANDROID_HOME, android/local.properties, ~/Library/Android/sdk)".
+- Before 0.8.5 a project could have its own "JDK path · <project>" and "Android SDK path · <project>" in Settings → Editor: those paths moved into the project's runtimes by themselves (a project on another machine the first time its Runtimes are read there); nothing is lost.
 
 ## Claude
 
@@ -60,7 +72,9 @@ Git sounds (topic git). Each row shows the chosen sound's name or "None", "▶" 
 
 ## Language servers
 
-Intro: "Language helpers (language servers) give the editor completion, go to definition, hover info, quick fixes and error underlines. Each starts only when you open a file of its language, and Tern sets it up the first time (into ~/.tern/servers, never system-wide). Without one a file still opens and edits normally. Off: never started for that language." A row per helper Tern knows (the languages of the open files first): "PHP · Intelephense", "Laravel (with PHP's) · Laravel LSP", "TypeScript / JavaScript · vtsls", "Vue · Vue language server", "Svelte · Svelte language server", "Python · basedpyright", "Go · gopls", "Rust · rust-analyzer", "Java · Eclipse JDT LS", "Kotlin · Kotlin LSP", "C / C++ / Objective-C · clangd", "CSS / SCSS / Less · CSS language server", "HTML · HTML language server", "JSON · JSON language server", "YAML · YAML language server", "Bash / Shell · Bash language server". Each shows its state ("installed", "set up by Tern the first time you open a file of this language", the set-up's step while it installs, its error, "only in Laravel projects (artisan)", "off"), "Memory: …" (what it usually takes), an "Install" button when it is missing (sets it up now, where the project is; the status bar and the helpers' menu show the steps), and an "On" / "Off" switch (Off stops it now and it is never started for that language; the status bar says "· off"; saved in your settings as `lspOff`). Looking for the helpers runs in the background (never while drawing). For a project on another machine the rows are that machine's helpers ("Asking the other machine…" while loading) and Install installs there; Off is yours (this window starts none for that language).
+Intro: "Language helpers (language servers) give the editor completion, go to definition, hover info, quick fixes and error underlines. Each starts only when you open a file of its language, and Tern sets it up the first time (into ~/.tern/servers, never system-wide). Without one a file still opens and edits normally. Off: never started for that language." A row per helper Tern knows (the languages of the open files first): "PHP · Intelephense", "Laravel (with PHP's) · Laravel LSP", "TypeScript / JavaScript · vtsls", "Vue · Vue language server", "Svelte · Svelte language server", "Python · basedpyright", "Go · gopls", "Rust · rust-analyzer", "Java · Eclipse JDT LS", "Kotlin · Kotlin LSP", "C / C++ / Objective-C · clangd", "CSS / SCSS / Less · CSS language server", "HTML · HTML language server", "JSON · JSON language server", "YAML · YAML language server", "Bash / Shell · Bash language server". Each shows its state ("installed", "set up by Tern the first time you open a file of this language" — for a big one "Install sets it up (downloads clangd (about 100 MB)); opening a file of this language asks first" —, the set-up's step while it installs, its error, "only in Laravel projects (artisan)", "off"), "Memory: …" (what it usually takes), an "Install" button when it is missing (sets it up now, where the project is; the status bar and the helpers' menu show the steps), and an "On" / "Off" switch (Off stops it now and it is never started for that language; the status bar says "· off"; saved in your settings as `lspOff`). Looking for the helpers runs in the background (never while drawing). For a project on another machine the rows are that machine's helpers ("Asking the other machine…" while loading) and Install installs there; Off is yours (this window starts none for that language).
+
+Big helpers (clangd, Eclipse JDT LS, rust-analyzer, basedpyright, gopls) are not downloaded by themselves when a file opens: a card above the editor asks first ("Set up C / C++ / Objective-C support? Downloads clangd (about 100 MB)", topic editor). Its "Not now" is kept in your settings (`lspNotNow`); "Install" here (or in the helpers' menu) sets it up and lets the card ask again another time.
 
 ## Shortcuts
 
@@ -100,4 +114,4 @@ Import reads, never writes: VS Code / Cursor `User/keybindings.json` (comments a
 
 ## Where settings are kept
 
-`~/.tern/native/state.json` (a second Tern window uses `state-N.json`), together with projects, sessions and layout. Shortcuts changes are under `settings.shortcuts`, the preset under `settings.keymapPreset` (missing: Tern classic), ⌘-click under `settings.cmdClickCursor`. Settings that are not in this popup: the chat font (chosen in the chat), the list of known remote Macs, and sound files.
+`~/.tern/native/state.json` (a second Tern window uses `state-N.json`), together with projects, sessions and layout. Shortcuts changes are under `settings.shortcuts`, the preset under `settings.keymapPreset` (missing: Tern classic), ⌘-click under `settings.cmdClickCursor`. A project's runtimes are kept on the machine that has the project, in `~/.tern/native/runtimes.json` (by project folder), so its terminals and Claude's runs use them with no window open. Settings that are not in this popup: the chat font (chosen in the chat), the list of known remote Macs, and sound files.

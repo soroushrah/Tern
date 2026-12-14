@@ -1,6 +1,6 @@
 # The app
 
-How Tern itself works as a Mac app: the menu bar (Tern, File, Edit, Go, Code, View, History, Bookmarks), quitting, updates, the `tern` command for opening folders from a shell, setting up Claude Code (install, update, sign in, folder trust), keeping the Mac awake, more windows, importing data from the earlier Tern, the files Tern keeps, and environment variables. Git sounds are in topic git; Settings in topic settings.
+How Tern itself works as a Mac app: the menu bar (Tern, File, Edit, Go, Code, Project, View, History, Bookmarks), quitting, updates, the `tern` command for opening folders from a shell, setting up Claude Code (install, update, sign in, folder trust), keeping the Mac awake, more windows, importing data from the earlier Tern, the files Tern keeps, and environment variables. Git sounds are in topic git; Settings in topic settings.
 
 ## The menu bar
 
@@ -8,6 +8,7 @@ How Tern itself works as a Mac app: the menu bar (Tern, File, Edit, Go, Code, Vi
 - File: "New Tab" (⌘T, a new web page tab; opens the Web panel), "Open Location…" (⌘L, the web address bar), "Open Folder…", "Save", "Close Tab" (⌘W: the file tab in the editor, the page tab in the Web panel).
 - Edit: "Undo", "Redo", "Cut", "Copy", "Paste", "Select All" (they act on whatever has the keyboard: a text box, the editor, or a web page), and the submenu "Find": "Find…" (⌘F: find in the file, in the web page, or in the Claude conversation, depending on what is shown), "Replace…", "Find in Files…", "Replace in Files…", "Select Next Occurrence".
 - Go and Code (0.8.2): every navigation and code command (topic editor lists them), each with the key of the keymap preset in use; the menu keys follow changes in Settings → Shortcuts at once. A chord (⌘K ⌘S) is not shown beside a menu item (macOS menus show one key).
+- Project (0.8.5): "Run Tasks…", "Install Dependencies", "Add Package…", "Remove Package…", "Check for Outdated Packages", "Runtimes…" (topic run: Packages, Runtimes).
 - View: "Reload Page" (⌘R). History: "Back" (⌘[), "Forward" (⌘]). Bookmarks: "Add Bookmark…" (⌘D). These are for the Web panel (topic web) and act only while it is shown.
 - Clicking the Dock icon brings the window back.
 

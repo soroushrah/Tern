@@ -147,6 +147,17 @@ pub fn menus() -> Vec<gpui_kit::Menu> {
         run("Fold", "CollapseRegion"),
         run("Unfold", "ExpandRegion"),
     ] },
+    // (0.8.5) Project: running it, its packages and its runtimes
+    Menu { name: "Project".into(), disabled: false, items: vec![
+        run("Run Tasks…", "Tern.Run"),
+        MenuItem::separator(),
+        run("Install Dependencies", "Tern.InstallDependencies"),
+        run("Add Package…", "Tern.AddPackage"),
+        run("Remove Package…", "Tern.RemovePackage"),
+        run("Check for Outdated Packages", "Tern.OutdatedPackages"),
+        MenuItem::separator(),
+        run("Runtimes…", "Tern.Runtimes"),
+    ] },
     Menu { name: "View".into(), disabled: false, items: vec![MenuItem::action("Reload Page", ui::webpanel::ReloadPage)] },
     Menu { name: "History".into(), disabled: false, items: vec![MenuItem::action("Back", ui::webpanel::Back), MenuItem::action("Forward", ui::webpanel::Forward)] },
     Menu { name: "Bookmarks".into(), disabled: false, items: vec![MenuItem::action("Add Bookmark…", ui::webpanel::AddBookmark)] }]

@@ -144,7 +144,9 @@ pub fn vscode(text: &str, current: &[Action]) -> Result<Imported, String> {
 }
 fn vscode_action(c: &str) -> Option<&'static str> {
     Some(match c {
-        "workbench.action.quickOpen" => "GotoFile", "workbench.action.showCommands" => "GotoAction", "workbench.action.gotoSymbol" | "workbench.action.showAllSymbols" => "GotoSymbol",
+        "workbench.action.quickOpen" => "GotoFile", "workbench.action.showCommands" => "GotoAction", "workbench.action.showAllSymbols" => "GotoSymbol",
+        // (0.8.5) VS Code's ⇧⌘O is the symbols of this file (Tern's File Structure); ⌘. the quick fixes; ⇧⌘M the problems
+        "workbench.action.gotoSymbol" => "FileStructurePopup", "editor.action.quickFix" => "ShowIntentionActions", "workbench.actions.view.problems" => "ActivateProblemsViewToolWindow",
         "workbench.action.gotoLine" => "GotoLine", "workbench.action.findInFiles" => "FindInPath", "workbench.action.replaceInFiles" => "ReplaceInPath", "actions.find" => "Find", "editor.action.startFindReplaceAction" => "Replace",
         "editor.action.commentLine" => "CommentByLineComment", "editor.action.copyLinesDownAction" | "editor.action.duplicateSelection" => "EditorDuplicate", "editor.action.deleteLines" => "EditorDeleteLine",
         "editor.action.smartSelect.expand" => "EditorSelectWord", "editor.action.smartSelect.shrink" => "EditorUnSelectWord", "editor.action.addSelectionToNextFindMatch" => "SelectNextOccurrence",
@@ -181,7 +183,8 @@ fn sublime_action(c: &str, args: &serde_json::Value) -> Option<&'static str> {
     Some(match c {
         "show_overlay" if s("overlay") == "command_palette" => "GotoAction",
         "show_overlay" if s("overlay") == "goto" && s("text") == ":" => "GotoLine",
-        "show_overlay" if s("overlay") == "goto" && (s("text") == "@" || s("text") == "#") => "GotoSymbol",
+        "show_overlay" if s("overlay") == "goto" && s("text") == "@" => "FileStructurePopup",
+        "show_overlay" if s("overlay") == "goto" && s("text") == "#" => "GotoSymbol",
         "show_overlay" if s("overlay") == "goto" => "GotoFile",
         "goto_symbol_in_project" => "GotoSymbol", "goto_definition" | "lsp_symbol_definition" => "GotoDeclaration", "goto_reference" | "lsp_symbol_references" => "FindUsages", "lsp_symbol_implementation" => "GotoImplementation",
         "show_panel" if s("panel") == "find_in_files" => "FindInPath", "show_panel" if s("panel") == "replace" => "Replace", "show_panel" if s("panel") == "find" || s("panel") == "incremental_find" => "Find",
@@ -213,7 +216,8 @@ pub fn zed(text: &str, current: &[Action]) -> Result<Imported, String> {
 }
 fn zed_action(a: &str) -> Option<&'static str> {
     Some(match a {
-        "file_finder::Toggle" => "GotoFile", "command_palette::Toggle" => "GotoAction", "project_symbols::Toggle" | "outline::Toggle" => "GotoSymbol", "go_to_line::Toggle" => "GotoLine", "tab_switcher::Toggle" => "RecentFiles",
+        "file_finder::Toggle" => "GotoFile", "command_palette::Toggle" => "GotoAction", "project_symbols::Toggle" => "GotoSymbol", "outline::Toggle" => "FileStructurePopup",
+        "editor::ToggleCodeActions" => "ShowIntentionActions", "diagnostics::Deploy" => "ActivateProblemsViewToolWindow", "go_to_line::Toggle" => "GotoLine", "tab_switcher::Toggle" => "RecentFiles",
         "pane::DeploySearch" | "workspace::NewSearch" => "FindInPath", "buffer_search::Deploy" => "Find", "buffer_search::DeployReplace" => "Replace",
         "editor::ToggleComments" => "CommentByLineComment", "editor::DuplicateLineDown" => "EditorDuplicate", "editor::DeleteLine" => "EditorDeleteLine",
         "editor::SelectLargerSyntaxNode" => "EditorSelectWord", "editor::SelectSmallerSyntaxNode" => "EditorUnSelectWord", "editor::SelectNext" => "SelectNextOccurrence",
@@ -239,7 +243,8 @@ const JB_BASES: [&str; 2] = ["Mac OS X 10.5+", "$default"];
 fn jb_action(id: &str) -> Option<&'static str> {
     const EDIT_MENU: [&str; 6] = ["EditUndo", "EditRedo", "EditCut", "EditCopy", "EditPaste", "EditSelectAll"];
     if let Some(a) = keymap::DEFAULTS.iter().find(|a| a.0 == id && !a.0.starts_with("Tern.") && !EDIT_MENU.contains(&a.0)) { return Some(a.0) }
-    Some(match id { "FileStructurePopup" => "GotoSymbol", "EditorCloneCaretAbove" => "AddCursorAbove", "EditorCloneCaretBelow" => "AddCursorBelow", "Run" => "Tern.Run", "ChooseRunConfiguration" => "Tern.Run",
+    // (ShowIntentionActions, FileStructurePopup, ActivateProblemsViewToolWindow, GotoTypeDeclaration: Tern's own since 0.8.4, straight through above)
+    Some(match id { "EditorCloneCaretAbove" => "AddCursorAbove", "EditorCloneCaretBelow" => "AddCursorBelow", "Run" => "Tern.Run", "ChooseRunConfiguration" => "Tern.Run",
         "$Undo" => "EditUndo", "$Redo" => "EditRedo", "$Cut" => "EditCut", "$Copy" => "EditCopy", "$Paste" => "EditPaste", "$SelectAll" => "EditSelectAll", "OpenFile" => "Tern.OpenFolder", "ActivateClaudeToolWindow" => "Tern.ToggleClaude", _ => return None })
 }
 /// "meta shift O" (JetBrains) → "meta+shift+o"
@@ -412,6 +417,23 @@ mod tests {
         assert_eq!(keys(&r, "GotoDeclaration"), vec!["ctrl+alt+b"], "null removes F12");
         assert_eq!(keys(&r, "CloseContent"), vec!["meta+w", "meta+k meta+r"]);
         assert!(r.skipped.iter().any(|x| x.starts_with("vim::Something")));
+    }
+    #[test]
+    fn language_actions_of_other_editors_map_to_terns_own() {
+        assert_eq!(vscode_action("editor.action.quickFix"), Some("ShowIntentionActions"));
+        assert_eq!(vscode_action("workbench.action.gotoSymbol"), Some("FileStructurePopup"));
+        assert_eq!(vscode_action("workbench.action.showAllSymbols"), Some("GotoSymbol"));
+        assert_eq!(vscode_action("workbench.actions.view.problems"), Some("ActivateProblemsViewToolWindow"));
+        assert_eq!(zed_action("outline::Toggle"), Some("FileStructurePopup"));
+        assert_eq!(zed_action("project_symbols::Toggle"), Some("GotoSymbol"));
+        assert_eq!(zed_action("editor::ToggleCodeActions"), Some("ShowIntentionActions"));
+        assert_eq!(zed_action("diagnostics::Deploy"), Some("ActivateProblemsViewToolWindow"));
+        for id in ["ShowIntentionActions", "FileStructurePopup", "ActivateProblemsViewToolWindow", "GotoTypeDeclaration"] { assert_eq!(jb_action(id), Some(id), "JetBrains {id} straight through"); }
+        let goto = |t: &str| sublime_action("show_overlay", &serde_json::json!({"overlay": "goto", "text": t}));
+        assert_eq!(goto("@"), Some("FileStructurePopup")); assert_eq!(goto("#"), Some("GotoSymbol")); assert_eq!(goto(":"), Some("GotoLine")); assert_eq!(goto(""), Some("GotoFile"));
+        // through a whole file too
+        let r = vscode(r#"[{"key": "cmd+shift+o", "command": "workbench.action.gotoSymbol"}, {"key": "cmd+.", "command": "editor.action.quickFix"}]"#, &keymap::build_for("classic", &HashMap::new())).unwrap();
+        assert!(keys(&r, "FileStructurePopup").contains(&"meta+shift+o".to_string()) && keys(&r, "ShowIntentionActions").contains(&"meta+.".to_string()), "{:?}", r.overrides);
     }
     #[test]
     fn installed_editors_are_found_in_their_folders() {

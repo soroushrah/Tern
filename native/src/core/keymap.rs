@@ -30,6 +30,9 @@ pub const DEFAULTS: &[(&str, &str, &[&str])] = &[
     // (0.8.4) languages: the file's structure, quick fixes, the type's declaration, the project's problems
     ("FileStructurePopup", "File Structure", &["meta+f12", "ctrl+alt+f"]), ("ShowIntentionActions", "Show Context Actions (Quick Fix)", &["alt+enter"]),
     ("GotoTypeDeclaration", "Go to Type Declaration", &["ctrl+shift+b"]), ("ActivateProblemsViewToolWindow", "Problems", &["meta+6"]),
+    // (0.8.5) packages and runtimes (Project menu, Find Action)
+    ("Tern.InstallDependencies", "Install Dependencies", &[]), ("Tern.AddPackage", "Add Package…", &[]), ("Tern.RemovePackage", "Remove Package…", &[]),
+    ("Tern.OutdatedPackages", "Check for Outdated Packages", &[]), ("Tern.Runtimes", "Runtimes…", &[]),
     ("EditUndo", "Undo", &[]), ("EditRedo", "Redo", &[]), ("EditCut", "Cut", &[]), ("EditCopy", "Copy", &[]), ("EditPaste", "Paste", &[]), ("EditSelectAll", "Select All", &[]),
 ];
 

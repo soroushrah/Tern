@@ -119,6 +119,11 @@ impl Workspace {
             "Tern.Keymap" => self.open_keymap_settings(window, cx),
             "Tern.ToggleTheme" => { self.saved.settings.theme = if self.saved.settings.theme == "dark" { "light".into() } else { "dark".into() }; self.retheme = true; self.persist(); }
             "Tern.OpenFolder" => self.pick_folder(cx),
+            // (0.8.5) packages and runtimes (ui/pkgui.rs)
+            "Tern.InstallDependencies" => self.pkg_install_all(cx),
+            "Tern.AddPackage" => self.pkg_dialog_open(false, window, cx), "Tern.RemovePackage" => self.pkg_dialog_open(true, window, cx),
+            "Tern.OutdatedPackages" => self.pkg_outdated(cx),
+            "Tern.Runtimes" => { self.open_overlay("settings", window, cx); if let Some(o) = self.overlay.as_mut() { o.tab = "runtimes".into(); } }
             _ => {}
         }
         cx.notify();

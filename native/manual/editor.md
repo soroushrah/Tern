@@ -108,8 +108,8 @@ formatter as before.
   TypeScript / JavaScript (TSX, JSX, `.mjs .cjs .mts .cts`) → vtsls (an already installed typescript-language-server is
   used too); Vue → Vue language server; Svelte → Svelte language server; Python → basedpyright (an installed Pyright is
   used too) with the project's virtualenv; Go → gopls; Rust → rust-analyzer (the heaviest: 1.5–3 GB on a medium
-  workspace); Java → Eclipse JDT LS (needs JDK 21 or newer: the project's JDK of Settings → Editor, else one found
-  here); Kotlin → JetBrains' Kotlin LSP (installed by you: Tern cannot set it up); C / C++ / Objective-C → clangd;
+  workspace); Java → Eclipse JDT LS (needs JDK 21 or newer: the project's JDK of Settings → Runtimes, else the JDK path
+  of Settings → Runtimes, else one found here); Kotlin → JetBrains' Kotlin LSP (installed by you: Tern cannot set it up); C / C++ / Objective-C → clangd;
   CSS / SCSS / Less, HTML, JSON → the VS Code language servers (vscode-langservers-extracted); YAML →
   yaml-language-server; Bash / shell → bash-language-server.
 - Optional: files open and edit without one. A server starts the first time a file of its language opens in that project, one per project and language. It is looked for and started in the background (typing, hover and completion never wait for it); a completion, hover or ⌘-click asked while it starts is answered when it runs. Servers stop when the project closes, and those of a project not used for 10 minutes are stopped. A stopped server starts again by itself at the next completion, hover, ⌘-click or command in any open tab, and every open file of its language is opened in it again (errors come back). A server that ends by itself (a crash) starts again the same way; one that ends by itself 3 times within 3 minutes is left alone for 2 minutes and the status bar says "<server> stopped by itself 3 times in a few minutes".
@@ -119,8 +119,18 @@ formatter as before.
   (`node_modules/.bin`, `vendor/bin`), then for Rust `rustup which rust-analyzer`, for C / C++ Xcode's clangd, then the
   login shell's PATH (read once: servers installed with nvm, Homebrew or asdf are found even when Tern was started
   from the Dock). TypeScript uses the project's own `typescript` package if present.
+- The project's runtimes (Settings → Runtimes, topic run) are used by its helpers: the chosen Node comes first on PATH
+  for the npm-based ones (Intelephense, vtsls, Vue, Svelte, CSS / HTML / JSON, YAML, Bash), the chosen JDK runs JDT LS,
+  the chosen Python virtualenv is basedpyright's environment (else the project's `.venv`, `venv`, `env` or Poetry's).
+  A helper already running keeps what it started with: Restart it in the helpers' menu (or reopen the project).
+- Big downloads ask first (0.8.5): opening a file whose helper is missing installs the small ones by themselves
+  (npm and Composer ones), but for C / C++ / Objective-C (clangd, about 100 MB), Java (Eclipse JDT LS, about 50 MB),
+  Rust (rust-analyzer, about 15 MB), Python (basedpyright with its own Node, about 40 MB) and Go (gopls, built with
+  Go) a card above the editor asks first: "Set up C / C++ / Objective-C support? Downloads clangd (about 100 MB)"
+  (", on the other machine" for a remote project) with "Set up" (installs it, as below) and "Not now" (the card does
+  not come back for that language until it is installed from Settings → Language servers or the helpers' menu).
 - Set up by Tern on first use: the first time a file of a language opens and its helper is not found, Tern installs
-  it where the project is, into `~/.tern/servers` (never system-wide, never with sudo): npm packages
+  it (a big one after "Set up" on the card above) where the project is, into `~/.tern/servers` (never system-wide, never with sudo): npm packages
   (`npm install --prefix ~/.tern/servers …`), basedpyright with pip into its own virtualenv there, gopls with
   `go install` (its program into Tern's folder), Laravel LSP with `composer global require` (Composer's home in
   Tern's folder), rust-analyzer with `rustup component add` (else a download), clangd and Eclipse JDT LS as release
