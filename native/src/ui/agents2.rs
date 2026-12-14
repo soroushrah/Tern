@@ -92,6 +92,7 @@ impl Workspace {
             let (m3, m4) = (mid.clone(), mid.clone());
             out.push(row(format!("ag2-new-{mid}")).text_color(t.mu).child(icon("plus", 13., t.mu)).child("New automation").on_click(cx.listener(move |w, _, window, cx| w.agents2_form(&m3, "auto", window, cx))).into_any_element());
             out.push(row(format!("ag2-conns-{mid}")).text_color(t.mu).child(icon("globe", 13., t.mu)).child(format!("Connectors ({})", m.connectors.len())).on_click(cx.listener(move |w, _, _, cx| { w.agents.page = crate::ui::agents::Page::Conns(m4.clone()); cx.notify(); })).into_any_element());
+            { let m5 = mid.clone(); let n = self.vars.lists.get(&mid).map(|l| l.len()).unwrap_or(0); out.push(row(format!("ag2-vars-{mid}")).text_color(t.mu).child(icon("lock", 13., t.mu)).child(if n > 0 { format!("Variables ({n})") } else { "Variables".to_string() }).on_click(cx.listener(move |w, _, _, cx| { w.agents.page = crate::ui::agents::Page::Vars(m5.clone()); w.vars_refresh(&m5, cx); cx.notify(); })).into_any_element()); }
             // (0.8.x) the machine's stop switch: no automation looks, no queued run starts
             let (m5, on) = (mid.clone(), !m.paused);
             if !m.member { out.push(row(format!("ag2-pause-{mid}")).text_color(if m.paused { t.amber } else { t.mu }).child(icon(if m.paused { "play" } else { "stop" }, 13., if m.paused { t.amber } else { t.mu })).child(if m.paused { "Resume everything" } else { "Pause everything" })
@@ -142,7 +143,7 @@ impl Workspace {
         if f.what == "conn" && f.conn_kind == "mcp" {
             let mcp = if text.starts_with("http://") || text.starts_with("https://") { json!({ "type": "http", "url": text }) } else { let mut p = text.split_whitespace().map(str::to_string); json!({ "command": p.next().unwrap_or_default(), "args": p.collect::<Vec<_>>() }) };
             let conn = json!({ "name": name, "kind": "mcp", "mcp": mcp, "secrets": extra.split(',').map(|s| s.trim().to_uppercase()).filter(|s| !s.is_empty()).collect::<Vec<_>>(), "reads": list(&reads), "writes": list(&writes) });
-            self.agents2_call(&m, "conn_save", json!({ "connector": conn }), "MCP connector saved: set its secrets (Tern gives them to the server when a run starts)", cx);
+            self.agents2_call(&m, "conn_save", json!({ "connector": conn, "person": true }), "MCP connector saved: set its secrets (Tern gives them to the server when a run starts)", cx);
             self.agents.page = crate::ui::agents::Page::Conns(m); self.agents.form = None; cx.notify(); return
         }
         if f.what == "conn" {
@@ -150,7 +151,7 @@ impl Workspace {
             let mut parts = text.split_whitespace().map(str::to_string);
             let conn = if web { json!({ "name": name, "kind": "web", "url": text }) } else { json!({ "name": name, "kind": "command", "program": parts.next().unwrap_or_default(), "args": parts.collect::<Vec<_>>() }) };
             let mut conn = conn; conn["secrets"] = json!(extra.split(',').map(|s| s.trim().to_uppercase()).filter(|s| !s.is_empty()).collect::<Vec<_>>());
-            self.agents2_call(&m, "conn_save", json!({ "connector": conn }), "Connector saved: set its secrets, then Try it", cx);
+            self.agents2_call(&m, "conn_save", json!({ "connector": conn, "person": true }), "Connector saved: set its secrets, then Try it", cx);
             self.agents.page = crate::ui::agents::Page::Conns(m); self.agents.form = None; cx.notify(); return
         }
         let host_root = crate::core::remote::split(&f.project).map(|x| x.1.to_string()).unwrap_or_default();
@@ -361,6 +362,22 @@ impl Workspace {
                 .child(div().text_size(px(13.)).child(r.note.clone()))
                 .child(div().flex().gap(px(8.)).child(primary(t).id(SharedString::from(format!("ag2-goon-{}", r.id))).relative().child(probe(format!("ag2-goon-{}", r.id))).child("Go on").on_click(cx.listener(move |w, _, _, cx| w.agents2_call(&m1, "agents_act", json!({ "id": i1, "op": "go_on" }), "", cx))))
                     .child(ghost(t).id(SharedString::from(format!("ag2-stoprun-{}", r.id))).child("Stop").on_click(cx.listener(move |w, _, _, cx| w.agents2_call(&m2, "agents_act", json!({ "id": i2, "op": "stop" }), "Stopped", cx))))).into_any_element());
+        } }
+        // (0.8.1) a connector Claude made or changed that would give variables to a program or an address nobody
+        // approved yet: it waits for the person
+        for (mid, m) in self.agents.machines.clone() { for c in m.connectors.iter().filter(|c| c.waits() && !m.member) {
+            let (m1, i1, sig) = (mid.clone(), c.id.clone(), c.sig());
+            // all of where they go: the program and its arguments, the address, the server's command, environment and
+            // headers as written (with {{NAME}} where a value is filled in)
+            let to = match c.kind.as_str() {
+                "web" => format!("the address {}", c.url),
+                "mcp" => format!("the MCP server {} {}{}{}", c.mcp["command"].as_str().or(c.mcp["url"].as_str()).unwrap_or(""), c.mcp["args"].as_array().map(|a| a.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(" ")).unwrap_or_default(), c.mcp["env"].as_object().map(|o| format!(" · env {}", o.iter().map(|(k, v)| format!("{k}={}", v.as_str().unwrap_or(""))).collect::<Vec<_>>().join(" "))).unwrap_or_default(), c.mcp["headers"].as_object().map(|o| format!(" · headers {}", o.iter().map(|(k, v)| format!("{k}: {}", v.as_str().unwrap_or(""))).collect::<Vec<_>>().join("; "))).unwrap_or_default()),
+                _ => format!("the program {} {}", c.program, c.args.join(" ")),
+            };
+            v.push(div().id(SharedString::from(format!("ag2-approve-{}", c.id))).relative().child(probe(format!("ag2-approve-{}", c.id))).p(px(12.)).rounded(px(12.)).bg(t.island2).border_1().border_color(t.amber.opacity(0.6)).flex().flex_col().gap(px(6.))
+                .child(div().flex().items_center().gap(px(8.)).child(icon("lock", 14., t.amber)).child(div().font_weight(FontWeight::SEMIBOLD).child(format!("Approve the connector {}?", c.name))))
+                .child(div().text_size(px(13.)).child(format!("It would give {} to {to}. Approve only if that is where they belong; until then it does not run.", c.grants().join(", "))))
+                .child(div().flex().gap(px(8.)).child(primary(t).id(SharedString::from(format!("ag2-approve-go-{}", c.id))).relative().child(probe(format!("ag2-approve-go-{}", c.id))).child("Approve").on_click(cx.listener(move |w, _, _, cx| w.agents2_call(&m1, "conn_approve", json!({ "id": i1, "sig": sig }), "Approved", cx))))).into_any_element());
         } }
         // (0.8.x) a run waiting for an answer (a permission, a question): its chat has Allow / Deny
         let here: Vec<String> = self.saved.projects.iter().flat_map(|p| p.sessions.iter().map(|s| s.id.clone())).collect();

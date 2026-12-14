@@ -27,3 +27,4 @@ pub mod webpanel;
 pub mod fswatch;
 pub mod viewer;
 pub mod thismac;
+pub mod varsui;

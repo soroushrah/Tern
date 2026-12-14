@@ -226,6 +226,8 @@ fn input(mut w: Box<dyn Write + Send>) -> std::sync::mpsc::Sender<Vec<u8>> {
 }
 struct HostSess { /** its folder (Claude's, a terminal's) */ cwd: String, /** a guest's Claude is in a turn (a message sent, no result yet) */ busy: bool, pid: u32, stdin: Option<std::sync::mpsc::Sender<Vec<u8>>>, pty: Option<Box<dyn portable_pty::MasterPty + Send>>, log: VecDeque<(u64, SessEv)>, next: u64, /** every device showing it (a session belongs to the machine, not to the device that started it) */ sinks: Vec<(u64, mpsc::UnboundedSender<Msg>)>, done: bool, /** Claude's whole messages so far ([`super::proto::turn_line`]) */ rev: u64, /** the seq of the last whole message: a device that joins gets what came after it */ mark: u64, /** questions Claude waits on (request id, seq) */ waiting: Vec<(String, u64)>, /** the device that wrote into it last: Tern's tool questions go to it */ last_writer: Option<u64>, /** this start of its program (random: process ids repeat after a restart of the machine) */ epoch: u32, /** a Claude session: its conversation, read from its output (the same reader as the window's) */ convo: Option<Box<crate::core::session::Convo>>, /** files its current turn changed */ touched: Vec<String>, /** bytes kept in `log` */ bytes: usize, /** keep only a small tail (language servers) */ small_log: bool, ended: Option<std::time::SystemTime> }
 
+/// A device's name as the machine knows it (who set a variable, who asked), else the start of its ID.
+pub fn guest_name(inner: &Inner, guest: &str) -> String { inner.cfg.lock().unwrap().trusted.iter().find(|t| t.id == guest).map(|t| t.name.clone()).filter(|n| !n.is_empty()).unwrap_or_else(|| guest.chars().take(10).collect()) }
 pub struct Inner {
     dir: PathBuf,
     cfg: Mutex<HostCfg>,
@@ -259,6 +261,9 @@ impl Host {
         let cfg = HostCfg::load_in(&dir);
         let inner = Arc::new(Inner { dir, cfg: Mutex::new(cfg), ui: Box::new(ui), asks: Default::default(), next: AtomicU64::new(1), sess: Default::default(), tabs: Default::default(), keys: Default::default(), key_names: Default::default(), claude, name, me: ep.id().to_string(), guests: Default::default(), peer_caps: Default::default() });
         load_kept_keys(&inner);
+        // (0.8.1) before anything is served: the connectors' secrets of before become variables, and the connectors
+        // of before stay approved as they are (one saved a moment later is not approved with them)
+        super::vars::migrate(&super::serverauto2::agents_dir(&inner)); super::serverauto2::approve_old(&inner);
         let h = Host { inner, ep };
         // the team's work a stop cut off (any host: the tasks of the sessions it runs), and runs of automations
         h.reconcile_team();
@@ -582,7 +587,71 @@ async fn handle(inner: &Arc<Inner>, guest: &str, no: u64, tx: &mpsc::UnboundedSe
             json!(super::serverauto2::take_by_hand(inner, &a, &c))
         }
         Op::Call { f, args } if f == "auto2_pause" => { if !is_owner(inner, guest) { return Err("Only the machine's owner stops every automation".into()) } super::serverauto2::pause(inner, args["on"] == true); json!(true) }
-        Op::Call { f, args } if f == "conn_save" => { let c: super::serverauto2::Connector = serde_json::from_value(args["connector"].clone()).map_err(|e| format!("Not a connector: {e}"))?; json!(super::serverauto2::conn_save(inner, c, guest)?) }
+        Op::Call { f, args } if f == "conn_save" => { let c: super::serverauto2::Connector = serde_json::from_value(args["connector"].clone()).map_err(|e| format!("Not a connector: {e}"))?; json!(super::serverauto2::conn_save_as(inner, c, guest, args["person"] == true)?) }
+        Op::Call { f, args } if f == "conn_approve" => { super::serverauto2::conn_approve(inner, args["id"].as_str().unwrap_or(""), args["sig"].as_str().unwrap_or(""), guest)?; json!(true) }
+        // (0.8.1) Variables: names, kinds and descriptions for everyone let in; values of secrets never; changes by the
+        // machine's owner (a person on a device: never Claude, whose tools only ask through a form)
+        Op::Call { f, args } if f == "vars_list" => {
+            let conns: Vec<(String, Vec<String>)> = super::serverauto2::connectors(inner).into_iter().map(|c| (c.name.clone(), c.grants())).collect();
+            let own = is_owner(inner, guest);
+            // what Claude asked the owner (a sign-in's code, a host to approve): the owner's devices only
+            json!({ "vars": super::vars::list(&super::serverauto2::agents_dir(inner), args["root"].as_str().unwrap_or(""), &conns), "owner": own, "requests": if own { json!(super::vars_asks::list(inner)) } else { json!([]) } })
+        }
+        Op::Call { f, args } if f == "vars_set" => {
+            if !is_owner(inner, guest) { return Err("Only the machine's owner sets its variables".into()) }
+            let who = guest_name(inner, guest);
+            let v = super::vars::set(&super::serverauto2::agents_dir(inner), args["name"].as_str().unwrap_or(""), args["value"].as_str().unwrap_or(""), args["secret"].as_bool(), args["desc"].as_str(), args["help"].as_str(), args["scope"].as_str().unwrap_or(""), &who)?;
+            super::vars_asks::answered(inner, &v.name);
+            json!(v)
+        }
+        Op::Call { f, args } if f == "vars_describe" => {
+            if !is_owner(inner, guest) { return Err("Only the machine's owner changes its variables".into()) }
+            let hosts = args["hosts"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect());
+            super::vars::describe(&super::serverauto2::agents_dir(inner), args["name"].as_str().unwrap_or(""), args["scope"].as_str().unwrap_or(""), args["desc"].as_str(), args["help"].as_str(), hosts, &guest_name(inner, guest))?; json!(true)
+        }
+        Op::Call { f, args } if f == "vars_remove" => {
+            if !is_owner(inner, guest) { return Err("Only the machine's owner removes its variables".into()) }
+            super::vars::remove(&super::serverauto2::agents_dir(inner), args["name"].as_str().unwrap_or(""), args["scope"].as_str().unwrap_or(""), &guest_name(inner, guest))?; json!(true)
+        }
+        Op::Call { f, args } if f == "vars_audit" && !is_owner(inner, guest) => { let _ = args; return Err("Only the machine's owner reads its variables' history".into()) }
+        Op::Call { f, args } if matches!(f.as_str(), "vars_ask" | "vars_ask_drop" | "vars_ask_state" | "signin_paste" | "signin_cancel" | "ask_answer") && !is_owner(inner, guest) => { let _ = args; return Err("Only the machine's owner answers what Claude asks here".into()) }
+        // (0.8.1) an approval Claude's call is waiting for (a secret to a new host, a sign-in Tern does not know): on
+        // every owner's device; the first answer counts
+        Op::Call { f, args } if f == "ask_answer" => { let (i2, a2) = (inner.clone(), args.clone()); json!(super::vars_asks::answer(&i2, a2["id"].as_str().unwrap_or(""), a2["yes"] == true, &guest_name(inner, guest))?) }
+        Op::Call { f, args } if f == "vars_audit" => { json!(super::vars::audit_of(&super::serverauto2::agents_dir(inner), args["name"].as_str().unwrap_or(""), 50)) }
+        // a form Claude asks for (shown on every device let in; answered with vars_set, or dropped)
+        Op::Call { f, args } if f == "vars_ask" => { json!(super::vars_asks::ask(inner, &args, &guest_name(inner, guest))?) }
+        Op::Call { f, args } if f == "vars_ask_drop" => { super::vars_asks::drop(inner, args["id"].as_str().unwrap_or("")); json!(true) }
+        Op::Call { f, args } if f == "vars_ask_state" => { json!(super::vars_asks::state(inner, args["id"].as_str().unwrap_or(""))) }
+        // a sign-in through a browser, run here, its link and code shown on every device (owner only: it signs this
+        // machine in)
+        Op::Call { f, args } if f == "signin_start" => {
+            if !is_owner(inner, guest) { return Err("Only the machine's owner signs it in to other services".into()) }
+            match args["recipe"].as_str().and_then(super::signin::recipe) {
+                Some((cmd, tool)) => json!({ "id": super::signin::start(inner, cmd, tool, args["why"].as_str().unwrap_or(""), &guest_name(inner, guest))? }),
+                // a command Tern does not know: the person approves it first (on any of their devices)
+                None => {
+                    let cmd: Vec<String> = args["cmd"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
+                    if cmd.is_empty() { return Err("Say a recipe or the command".into()) }
+                    json!({ "approve": super::vars_asks::approval(inner, "Sign this machine in?", &format!("Claude wants to run this sign-in here: {}", cmd.join(" ")), json!({ "kind": "signin", "cmd": cmd, "tool": args["tool"], "why": args["why"] }), &guest_name(inner, guest)) })
+                }
+            }
+        }
+        Op::Call { f, args } if f == "signin_paste" => { super::signin::paste(inner, args["id"].as_str().unwrap_or(""), args["text"].as_str().unwrap_or(""))?; json!(true) }
+        Op::Call { f, args } if f == "signin_cancel" => { super::signin::cancel(inner, args["id"].as_str().unwrap_or("")); json!(true) }
+        // a web call for Claude with {{NAME}} filled in here: a secret goes only to its hosts; the answer is masked
+        Op::Call { f, args } if f == "vars_http" => {
+            if !is_owner(inner, guest) { return Err("Only the machine's owner's sessions use its variables".into()) }
+            let (i2, a2) = (inner.clone(), args.clone());
+            let r = blocking(move || super::vars::http(&super::serverauto2::agents_dir(&i2), &a2)).await?;
+            // a secret to a host it never went to: the person approves it on their device (then Claude calls again)
+            if r["needs_approval"] == true {
+                let names: Vec<String> = serde_json::from_value(r["names"].clone()).unwrap_or_default();
+                let host = r["host"].as_str().unwrap_or("").to_string();
+                let id = super::vars_asks::approval(inner, "Send a secret to a website?", &format!("Claude's call would send {} to {host}. Allow it only if that is where it belongs.", names.join(", ")), json!({ "kind": "hosts", "names": names, "host": host, "root": args["root"] }), &guest_name(inner, guest));
+                json!({ "needs_approval": true, "approve": id, "host": host })
+            } else { r }
+        }
         Op::Call { f, args } if f == "conn_secret_set" => { super::serverauto2::secret_set(inner, args["id"].as_str().unwrap_or(""), args["name"].as_str().unwrap_or(""), args["value"].as_str().unwrap_or(""), guest)?; json!(true) }
         Op::Call { f, args } if f == "conn_try" => { let (i2, g2) = (inner.clone(), guest.to_string()); let id = args["id"].as_str().unwrap_or("").to_string(); json!(blocking(move || super::serverauto2::try_conn(&i2, &id, &g2)).await?) }
         Op::Call { f, args } if f == "outbox_act" => json!(super::serverauto2::out_act(inner, args["id"].as_str().unwrap_or(""), args["op"].as_str().unwrap_or(""), guest)?),
@@ -1302,10 +1371,41 @@ fn files_here(root: &str, a: &serde_json::Value) -> Result<String, String> {
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Claude Code permission rules that keep its tools and commands out of a folder (Read and Edit, and Bash commands that
+/// name it, in the forms a command can name it).
+pub fn deny_rules_for(dir: &std::path::Path) -> Vec<String> {
+    let abs = dir.to_string_lossy().trim_end_matches('/').to_string();
+    if abs.len() < 4 { return vec![] }
+    let mut deny = vec![format!("Read(/{abs}/**)"), format!("Edit(/{abs}/**)"), format!("Bash(*{abs}*)")];
+    if let Some(rel) = std::env::var("HOME").ok().and_then(|h| abs.strip_prefix(&format!("{}/", h.trim_end_matches('/'))).map(String::from)) { deny.push(format!("Bash(*~/{rel}*)")); deny.push(format!("Bash(*$HOME/{rel}*)")); deny.push(format!("Bash(*${{HOME}}/{rel}*)")); }
+    // the folder's last part on its own (a `cd` there first, then a relative path)
+    if let Some(last) = dir.file_name().map(|n| n.to_string_lossy().to_string()).filter(|n| n.len() >= 5) { deny.push(format!("Bash(*{last}/remote*)")); }
+    deny
+}
+/// (0.8.1) Tern's own folder on this machine (its ID key, the variables, the connectors' secrets) is not Claude's to
+/// read or change: deny rules for Read, Edit and Bash on it, added to the session's settings (merged with what a run
+/// sets: its sandbox).
+pub fn guard_args(inner: &Inner, mut args: Vec<String>) -> Vec<String> {
+    let dir = inner.dir.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| inner.dir.clone());
+    let deny = deny_rules_for(&dir);
+    if deny.is_empty() { return args }
+    match args.iter().position(|a| a == "--settings") {
+        Some(i) if i + 1 < args.len() => {
+            // a settings file (not JSON) stays as it is: Claude Code reads one --settings
+            if let Ok(mut v) = serde_json::from_str::<serde_json::Value>(&args[i + 1]) {
+                let have: Vec<serde_json::Value> = v["permissions"]["deny"].as_array().cloned().unwrap_or_default();
+                v["permissions"]["deny"] = serde_json::Value::Array(have.into_iter().chain(deny.into_iter().map(serde_json::Value::String)).collect());
+                args[i + 1] = v.to_string();
+            }
+        }
+        _ => { args.push("--settings".into()); args.push(serde_json::json!({ "permissions": { "deny": deny } }).to_string()); }
+    }
+    args
+}
 fn spawn_claude(inner: &Arc<Inner>, key: &str, sid: &str, args: &[String], cwd: &str, model: &str, no: u64, tx: &mpsc::UnboundedSender<Msg>, base_rev: u64, cred: &Cred) -> Result<(), String> {
     use std::process::{Command, Stdio};
     let path = format!("{}:/opt/homebrew/bin:/usr/local/bin", std::env::var("PATH").unwrap_or_default());
-    let args = with_own_exe(args);
+    let args = guard_args(inner, with_own_exe(args));
     forget_ended(inner);
     let claude = if std::path::Path::new(&inner.claude).exists() { inner.claude.clone() } else { crate::backend::claude_bin() };
     let mut cmd = Command::new(&claude); cred_env(&mut cmd, cred);

@@ -381,6 +381,62 @@ step ended do not). Every automation's Claude calls (checks, Decide, Act) are co
 - Quitting while automations are on offers "Keep running in the background" (Tern hides; automations keep going).
 - The chat's own "/agents" screen (Claude Code's sub-agents) is titled "Sub-agents"; it is a different thing.
 
+## Variables, sign-ins and setting things up (0.8.1)
+
+**How Claude sets things up (rule):** on the machine that does the work, Claude does it itself — installs a CLI there
+if it is missing (Homebrew on a Mac; `~/.local/bin`, npm or a release download on a server; sudo in a codespace),
+adds an MCP server, or uses the service's API through `tern_http`. The person may be on a tablet: Claude never asks
+them to run a command, open a terminal, or edit a file. The person only fills in a form, signs in on a sign-in card,
+or taps Approve.
+
+**Variables** (Agents → **Variables** of a machine, under its Connectors): named values on that machine —
+`GITHUB_TOKEN`, `JIRA_URL`, `JIRA_TOKEN` — each **secret** (never shown again, only replaced) or **plain** (a URL,
+readable), with a description, when it was set and by whom, which connectors use it, and the hosts a secret may go
+to. **Replace**, **Remove** (asked first), **Add a variable** (name, value, Secret / Plain, what it is for).
+- Claude: `tern_vars` op `list` (names, kinds, descriptions, what uses them; plain values; never a secret's value),
+  op `request` {fields: [{name, secret, desc, help}], why} — a **form card** on the person's device (in the chat above
+  the message box, and under Needs you on every device), each field with **Paste**, "Where do I get this?", **Save**
+  and **Not now**; the values go from the device straight to the machine, never to Claude or the chat. op `describe`.
+  Claude lists first and reuses a name that fits.
+- Used as `{{NAME}}` in a connector's program arguments and address, and in an MCP server's args, env and headers
+  (`tern_automate` connector_save): Tern fills them in on the machine only when that program starts, and only for it.
+  Never in Claude's own environment, its commands, its config files or a prompt. A connector's `secrets` list (names)
+  is given to its program as environment variables of those names. A name that is not set stops the program: "… needs
+  JIRA_TOKEN — not set on this machine".
+- **Approve:** a connector Claude made or changed so that variables would go to a program or an address nobody
+  approved shows "Approve the connector …? It would give JIRA_TOKEN to …" under Needs you, with the program and its
+  arguments, or the server's command, environment and headers, as written; it does not run until then. Only the
+  machine's owner approves (a member's connector waits for them), and the Approve counts only for what was shown (a
+  change a moment later waits again). A script changed after its Approve waits again too (its content is part of
+  what was approved). Connectors the owner saves in the form are approved by that. A token typed into a connector's
+  config instead of `{{NAME}}` is refused. An MCP server gets its values only through a one-time pass Tern hands to
+  each run: Tern's helper run by hand from a command gives nothing.
+- `tern_http` {method, url, headers, body}: `{{NAME}}` only in headers (never in the address or the body, where it
+  could be stored at the host and read back; no Range or Host header). Tern makes the call on the machine and returns
+  the status and the body (20 KB) with every secret masked. A secret goes only to its hosts, never to this machine or
+  a private address; the first time it would go to a host, every device of the owner shows "Send a secret to a
+  website? Claude's call would send GH_TOKEN to api.github.com" with **Allow api.github.com** / **Don't allow**.
+- Kept in the machine's `agents/vars.json` (0600, its folder 0700), with an audit log of every set, replace, remove,
+  approval and use (names, never values). Claude's sessions there (and chats on this Mac, for its engine's folder)
+  are denied reading or changing Tern's folder: Read, Edit, and Bash commands that name it. Secrets are masked (also
+  in base64, URL, hex and JSON form) in everything Tern writes down or shows, connectors' answers and errors included.
+  A name or value that looks like a token is always kept as a secret, whatever a form said. The connectors' secrets
+  of before 0.8.1 became variables of the same names (a connector keeps its own value where two differed).
+- Only the machine's owner sets, replaces and removes them, sees what Claude asks, and answers it; others let in see
+  the names.
+- **The limit (said plainly):** Claude runs as the same user as Tern on that machine. Tern keeps values out of
+  everything Claude is given and blocks the usual ways to Tern's folder, but a command written to get round the rules
+  could still read a file that user can read. For a machine where that matters, run Claude as another user (planned
+  for Tern Server) or keep the tokens narrow (one repository, read only) and short-lived.
+
+**Sign-in cards** (`tern_signin`): for a tool that signs in through a browser, Tern runs the sign-in on the machine in
+a terminal of its own and shows a card on every device: what signs in, Claude's reason, the code (large, **Copy
+code**), the link with its domain plain to see (**Copy code and open** / **Open**: the device's own browser), a field
+"Paste the address the browser ended on, or the code it shows" with **Send**, and **Cancel**. It answers the tool's
+"Press Enter" itself, and closes everywhere when the tool says it is signed in. Known: `gh` (GitHub CLI), `glab`,
+`gcloud`, `az`, `aws` (sso), `vercel`, `wrangler`; another command shows "Sign this machine in? Claude wants to run …"
+first (**Run it** / **Don't allow**). Claude learns only signed in, failed or cancelled. A sign-in has 15 minutes.
+
 ## This Mac's engine (0.8.0): the projects on this Mac work like a server's
 
 A project on this Mac gets the same as a project on a Tern Server, from the same code: a **New task** is planned,

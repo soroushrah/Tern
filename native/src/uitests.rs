@@ -7359,3 +7359,38 @@ fn a_task_of_a_project_on_this_mac_runs_in_this_macs_engine(cx: &mut TestAppCont
     crate::core::remote::localengine::set_id(None);
     crate::core::remote::drop_link(&home.id); let _ = crate::core::remote::take_ui();
 }
+
+/// (0.8.1) A form Claude asked for shows on the device (Needs you and the project's chat), and Save sends the value
+/// straight to the machine: it is set there, the form closes, and the value is nowhere in the window's saved state.
+#[gpui_kit::test]
+fn a_form_for_a_variable_sends_its_value_to_the_machine_only(cx: &mut TestAppContext) {
+    let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let home = crate::core::remote::testkit::home("vars-ui", "/usr/bin/false");
+    let (h, ws) = open(cx, state(json!([{"kind":"user","text":"hi"}]), json!({})));
+    frame(cx, h);
+    let _ = crate::core::remote::link(&home.id);
+    wait_for(cx, h, "connected", |cx| cx.read(|cx| ws.read(cx).remote.states.get(&home.id).is_some_and(|s| s.online())));
+    for _ in 0..50 { if crate::core::remote::link(&home.id).ok().is_some_and(|l| l.has("agents2")) { break } std::thread::sleep(std::time::Duration::from_millis(50)); }
+    let inner = home.host.inner_arc();
+    let ask = crate::core::remote::vars_asks::ask(&inner, &json!({ "fields": [{ "name": "JIRA_TOKEN", "desc": "Jira, company account", "help": "https://id.atlassian.com/manage-profile/security/api-tokens" }], "why": "To read the sprint's cards" }), "Mac").unwrap();
+    let id = ask["id"].as_str().unwrap().to_string();
+    let mid = home.id.clone();
+    cx.update(|cx| ws.update(cx, |w, cx| { w.vars_refresh(&mid, cx); }));
+    wait_for(cx, h, "the ask came", |cx| cx.read(|cx| ws.read(cx).vars.asks.iter().any(|(_, a)| a.id == id)));
+    cx.update(|cx| ws.update(cx, |w, cx| { w.agents.page = crate::ui::agents::Page::Overview; w.open_agents(cx); }));
+    frame(cx, h); frame(cx, h);
+    assert!(drawn(&format!("va-{id}")) && drawn(&format!("va-save-{id}")), "the form is under Needs you");
+    let inp = cx.read(|cx| ws.read(cx).vars.inputs.get(&format!("{id}:JIRA_TOKEN")).cloned()).expect("its field");
+    cx.update_window(h, |_, window, cx| inp.update(cx, |s, cx| s.set_value("jira-token-from-the-form", window, cx))).unwrap();
+    frame(cx, h);
+    click(cx, h, &format!("va-save-{id}")); frame(cx, h);
+    let agents = crate::core::remote::serverauto2::agents_dir(&inner);
+    for _ in 0..100 { if crate::core::remote::vars::all(&agents).iter().any(|v| v.name == "JIRA_TOKEN" && !v.value.is_empty()) { break } std::thread::sleep(std::time::Duration::from_millis(50)); }
+    assert_eq!(crate::core::remote::vars::all(&agents).iter().find(|v| v.name == "JIRA_TOKEN").map(|v| v.value.clone()), Some("jira-token-from-the-form".to_string()), "set on the machine");
+    assert_eq!(crate::core::remote::vars_asks::get(&inner, &id).map(|a| a.state), Some("done".to_string()), "the form is done");
+    let saved = cx.read(|cx| serde_json::to_string(&crate::ui::chat::logic::slim_saved(&ws.read(cx).saved)).unwrap());
+    assert!(!saved.contains("jira-token-from-the-form"), "the value is not in the window's state");
+    // the field is emptied, or gone with its form (inputs of answered forms are pruned)
+    assert!(cx.read(|cx| ws.read(cx).vars.inputs.get(&format!("{id}:JIRA_TOKEN")).map(|i| i.read(cx).value().to_string())).unwrap_or_default().is_empty(), "the field is emptied");
+    crate::core::remote::drop_link(&home.id); let _ = crate::core::remote::take_ui();
+}
