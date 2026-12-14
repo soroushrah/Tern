@@ -517,7 +517,7 @@ fn configure(p: &Arc<Proj>, live: &Arc<Live>, conn: &Arc<Conn>, request: &str, a
         if launched.is_none() { if let Ok(m) = rx.try_recv() { if !m["success"].as_bool().unwrap_or(false) { return answer(m, request).map(|_| ()) } launched = Some(m); } }
         if !conn.alive.load(Ordering::Relaxed) {
             // its answer to the launch may have come just before it ended: its own words, not only "it ended"
-            if launched.is_none() { if let Ok(m) = rx.recv_timeout(Duration::from_millis(300)) { if !m["success"].as_bool().unwrap_or(false) { return answer(m, request).map(|_| ()) } } }
+            if launched.is_none() { if let Ok(m) = rx.recv_timeout(Duration::from_secs(2)) { if !m["success"].as_bool().unwrap_or(false) { return answer(m, request).map(|_| ()) } } }
             return Err(format!("The debugger ended while starting{}", live.errs.lock().unwrap().back().map(|e| format!(": {e}")).unwrap_or_default()))
         }
         if live.stop.load(Ordering::Relaxed) { return Ok(()) }
@@ -752,7 +752,7 @@ fn end(p: &Proj, live: &Arc<Live>, why: &str) {
     disconnect_all(live, Duration::from_secs(2));
     kill(live);
     let why = why.to_string();
-    p.sess_edit(&live.id, |s| { if s.status != "failed" { s.status = "ended".into(); } if !why.is_empty() || s.text.is_empty() || !s.text.starts_with("Stopped") { s.text = why.clone(); } s.frames.clear(); s.scopes.clear(); s.vars.clear(); s.at = None; s.tty = false; });
+    p.sess_edit(&live.id, |s| { if s.status != "failed" { s.status = "ended".into(); if !why.is_empty() || s.text.is_empty() || !s.text.starts_with("Stopped") { s.text = why.clone(); } } s.frames.clear(); s.scopes.clear(); s.vars.clear(); s.at = None; s.tty = false; });
 }
 fn stop_live(p: &Proj, live: &Arc<Live>, why: &str) {
     live.stop.store(true, Ordering::Relaxed);
@@ -1453,7 +1453,7 @@ pub(crate) mod tests {
         let (root, bin) = project("orphans", json!({"spawnAndFail": true}));
         start(&root, None, None, None, None, None).unwrap();
         let st = until(&root, "failed", |s| s.sess.as_ref().is_some_and(|x| x.status == "failed"));
-        assert!(st.sess.unwrap().text.contains("failed to start"));
+        { let tx = st.sess.unwrap().text; assert!(tx.contains("failed to start"), "{tx}"); }
         let pids: Vec<i32> = std::fs::read_to_string(bin.with_file_name("pids.txt")).unwrap().split_whitespace().map(|x| x.parse().unwrap()).collect();
         assert_eq!(pids.len(), 2);
         for p in &pids { assert!(gone(*p), "process {p} still runs after the failed start"); }

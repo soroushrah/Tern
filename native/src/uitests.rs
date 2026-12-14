@@ -7576,6 +7576,8 @@ fn a_jump_into_a_remote_file_lands_on_its_line(cx: &mut TestAppContext) {
 /// Settings looked for every language server (rustup for Rust) at every redraw.
 #[gpui_kit::test]
 fn redraws_do_not_copy_tabs_or_look_for_servers(cx: &mut TestAppContext) {
+    // searches of tests running at once share one owner (window ids repeat across test apps): take turns
+    let _q = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let big: String = (0..120_000).map(|i| format!("line number {i}\n")).collect();
     let (h, ws, path) = open_editor_with(cx, &big);
     let t0 = std::time::Instant::now();
@@ -7612,7 +7614,9 @@ fn sx_project(name: &str, files: &[(&str, &str)], tabs: &[&str]) -> (String, ser
 }
 /// Time passes (the popup asks again, pages come) until `f` holds.
 fn sx_wait(cx: &mut TestAppContext, h: AnyWindowHandle, ws: &Entity<Workspace>, what: &str, f: impl Fn(&Workspace, &gpui_kit::App) -> bool) {
-    for _ in 0..300 { cx.executor().advance_clock(std::time::Duration::from_millis(60)); cx.run_until_parked(); frame(cx, h); if cx.read(|cx| f(ws.read(cx), cx)) { return } std::thread::sleep(std::time::Duration::from_millis(10)); }
+    // (by the clock too: a busy machine searches slower than 300 test frames)
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    for i in 0.. { if i >= 300 && std::time::Instant::now() > until { break } cx.executor().advance_clock(std::time::Duration::from_millis(60)); cx.run_until_parked(); frame(cx, h); if cx.read(|cx| f(ws.read(cx), cx)) { return } std::thread::sleep(std::time::Duration::from_millis(10)); }
     let rows = cx.read(|cx| ws.read(cx).overlay.as_ref().map(|o| o.sr.rows.iter().map(|r| r.title.clone()).collect::<Vec<_>>()));
     panic!("waited for {what}; rows: {rows:?}");
 }
@@ -7661,6 +7665,8 @@ fn sx_cmd_shift_f_opens_find_in_files_and_cmd_shift_r_replace_in_files(cx: &mut 
 /// lowercased line, and a hit opened at column 0 with nothing selected. Now: matches grouped by file, the match selected.
 #[gpui_kit::test]
 fn sx_find_in_files_groups_by_file_and_opens_at_the_match(cx: &mut TestAppContext) {
+    // searches of tests running at once share one owner (window ids repeat across test apps): take turns
+    let _q = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let (root, st) = sx_project("find", &[("a.txt", "İİİ needle here\n"), ("b/c.txt", "x\nno\n  needle twice Needle\n"), ("b/d.txt", "nothing\n")], &[]);
     let (h, ws) = open(cx, st); frame(cx, h);
     cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.run_keymap_action("FindInPath", window, cx))).unwrap();
@@ -7685,6 +7691,8 @@ fn sx_find_in_files_groups_by_file_and_opens_at_the_match(cx: &mut TestAppContex
 /// on the open file. Now Enter waits for the answer to what was typed and opens its first row.
 #[gpui_kit::test]
 fn sx_enter_before_the_answer_never_runs_an_action_it_did_not_show(cx: &mut TestAppContext) {
+    // searches of tests running at once share one owner (window ids repeat across test apps): take turns
+    let _q = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let (root, st) = sx_project("enter", &[("notes/move.txt", "x\n"), ("src/a.ts", "one\ntwo\n")], &["src/a.ts"]);
     let (h, ws) = open(cx, st); frame(cx, h); frame(cx, h);
     let a = format!("{root}/src/a.ts");
@@ -7709,6 +7717,8 @@ fn sx_enter_before_the_answer_never_runs_an_action_it_did_not_show(cx: &mut Test
 /// Audit 2026-12 bug 14: Recent Files listed the open tabs only; a file whose tab was closed was gone from it.
 #[gpui_kit::test]
 fn sx_recent_files_keeps_files_whose_tab_closed(cx: &mut TestAppContext) {
+    // searches of tests running at once share one owner (window ids repeat across test apps): take turns
+    let _q = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let (root, st) = sx_project("recent", &[("a.py", "a = 1\n"), ("b.py", "b = 2\n")], &[]);
     let (h, ws) = open(cx, st); frame(cx, h);
     let (a, b) = (format!("{root}/a.py"), format!("{root}/b.py"));
@@ -7728,6 +7738,8 @@ fn sx_recent_files_keeps_files_whose_tab_closed(cx: &mut TestAppContext) {
 /// found nothing either.
 #[gpui_kit::test]
 fn sx_go_to_file_takes_spaces_a_line_and_a_column(cx: &mut TestAppContext) {
+    // searches of tests running at once share one owner (window ids repeat across test apps): take turns
+    let _q = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let (root, st) = sx_project("line", &[("app/Http/Controllers/UserController.php", "<?php\n// two\nclass UserController {}\n"), ("app/Models/User.php", "<?php\n")], &[]);
     let (h, ws) = open(cx, st); frame(cx, h);
     cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.open_overlay("files", window, cx))).unwrap();
@@ -7782,6 +7794,8 @@ fn sx_another_tab_while_find_in_files_runs_keeps_its_rows(cx: &mut TestAppContex
 /// Review 0.8.2 #6: open files with unsaved edits were searched (and replaced) whatever the file mask said.
 #[gpui_kit::test]
 fn sx_unsaved_open_files_follow_the_file_mask(cx: &mut TestAppContext) {
+    // searches of tests running at once share one owner (window ids repeat across test apps): take turns
+    let _q = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let (root, st) = sx_project("mask", &[("a.php", "<?php needle;\n"), ("b.js", "zzz\n")], &["b.js"]);
     let (h, ws) = open(cx, st); frame(cx, h); frame(cx, h);
     let b = format!("{root}/b.js");
@@ -7802,6 +7816,8 @@ fn sx_unsaved_open_files_follow_the_file_mask(cx: &mut TestAppContext) {
 /// (unsaved edits kept, one ⌘Z), the others on disk, with Undo.
 #[gpui_kit::test]
 fn sx_replace_in_files_previews_and_keeps_unsaved_edits(cx: &mut TestAppContext) {
+    // searches of tests running at once share one owner (window ids repeat across test apps): take turns
+    let _q = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let (root, st) = sx_project("replace", &[("x.txt", "foo one foo\n"), ("y.txt", "zzz\n")], &["y.txt"]);
     let (h, ws) = open(cx, st); frame(cx, h); frame(cx, h);
     let (x, y) = (format!("{root}/x.txt"), format!("{root}/y.txt"));
@@ -8343,6 +8359,8 @@ fn gi_project(name: &str) -> (String, serde_json::Value) {
 /// .gitignore" hides it.
 #[gpui_kit::test]
 fn go_to_file_highlights_letters_and_finds_gitignored_files(cx: &mut TestAppContext) {
+    // searches of tests running at once share one owner (window ids repeat across test apps): take turns
+    let _q = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let (root, st) = gi_project("hlrows");
     let (h, ws) = open(cx, st); frame(cx, h);
     cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.open_overlay("files", window, cx))).unwrap();
@@ -8372,6 +8390,8 @@ fn go_to_file_highlights_letters_and_finds_gitignored_files(cx: &mut TestAppCont
 /// finds the gitignored component, and Enter puts the file in the message.
 #[gpui_kit::test]
 fn the_at_list_is_ranked_and_picks_a_file(cx: &mut TestAppContext) {
+    // searches of tests running at once share one owner (window ids repeat across test apps): take turns
+    let _q = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let (root, st) = gi_project("mention");
     let (h, ws) = open(cx, st); frame(cx, h); focus_box(cx, h, &ws);
     input(cx, h, "look at @btn");
@@ -8449,6 +8469,8 @@ fn the_runtimes_button_in_the_status_bar(cx: &mut TestAppContext) {
 /// at its first line with "+N lines", and Replace All replaces it.
 #[gpui_kit::test]
 fn replace_in_files_preserves_case_and_matches_across_lines(cx: &mut TestAppContext) {
+    // searches of tests running at once share one owner (window ids repeat across test apps): take turns
+    let _q = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let (root, st) = sx_project("prescase", &[("a.php", "$user = new User(); // USER\n"), ("b.rs", "fn a() {\n    one();\n}\n")], &[]);
     let (h, ws) = open(cx, st); frame(cx, h);
     cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { w.open_overlay("text", window, cx); w.find_replace_mode(true, cx); })).unwrap();
@@ -9316,6 +9338,8 @@ fn closing_a_tab_in_the_other_group_keeps_the_same_guard(cx: &mut TestAppContext
 /// their row); a tick from the user is kept and replaces there too.
 #[gpui_kit::test]
 fn replace_in_files_leaves_secret_files_unticked(cx: &mut TestAppContext) {
+    // searches of tests running at once share one owner (window ids repeat across test apps): take turns
+    let _q = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let (root, st) = sx_project("secrets", &[("app.txt", "DB_HOST=old\n"), (".env", "DB_HOST=old\n"), ("certs/site.key", "DB_HOST=old\n")], &[]);
     let (h, ws) = open(cx, st); frame(cx, h); frame(cx, h);
     let (app, env, key) = (format!("{root}/app.txt"), format!("{root}/.env"), format!("{root}/certs/site.key"));
