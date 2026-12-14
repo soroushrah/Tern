@@ -9,16 +9,14 @@ use gpui_kit::{div, AnyElement, App, Context, Entity, FontWeight, SharedString, 
 use crate::ui::kit::px;
 use std::collections::HashMap;
 
-/// The editor's language name for a file kind (tree-sitter grammars bundled with gpui-component).
-pub fn language_for(path: &str) -> &'static str {
-    match fsx::kind_of(path) {
-        "php" => "php", "blade" | "html" | "xml" | "vue" => "html", "java" => "java", "kt" => "kotlin", "js" => "javascript", "ts" => "typescript", "tsx" => "tsx",
-        "py" => "python", "rs" => "rust", "json" => "json", "md" => "markdown", "yml" => "yaml", "sql" => "sql", "toml" => "toml", "css" => "css", "sh" | "env" | "props" => "bash",
-        _ => "text",
-    }
-}
+/// The editor's grammar for a file (tree-sitter grammars bundled with gpui-component: core/fsx.rs language_of).
+pub fn language_for(path: &str) -> &'static str { fsx::language_of(path).0 }
 
-pub struct Doc { pub state: Entity<EditorState>, pub saved: String, _sub: Subscription }
+pub struct Doc { pub state: Entity<EditorState>, pub saved: String, _sub: Subscription,
+    /** whether the text differs from `saved`, known for this very text (the editor's rope, shared: any edit or new
+    text makes another one) and forgotten when `saved` changes: the frame asks for every tab, so it never compares
+    (or copies) whole texts each time */
+    dirty: std::rc::Rc<std::cell::RefCell<Option<(gpui_component::input::Rope, bool)>>> }
 
 #[derive(Default)]
 pub struct Editors { pub docs: HashMap<String, Doc>,
@@ -34,7 +32,9 @@ pub struct Editors { pub docs: HashMap<String, Doc>,
     pub carry: HashMap<String, String>,
     /// the texts sent to another machine for each file and not answered yet, oldest first (an answer with one of them
     /// is this editor's own save, not another writer)
-    pub sent: HashMap<String, Vec<String>> }
+    pub sent: HashMap<String, Vec<String>>,
+    /// the language servers: told when a tab closes, and about text put into an editor from disk or another machine
+    pub lsp: Option<std::sync::Arc<crate::core::lsp::Hub>> }
 
 /// A tab for a file that is not text.
 #[derive(Clone, Debug, Default)]
@@ -50,9 +50,9 @@ impl Editors {
         let lang = language_for(path);
         let t2 = text.clone();
         let state = cx.new(|cx| EditorState::new(window, cx).language(lang).default_value(t2));
-        let p = path.to_string();
+        let p = path.to_string(); let dirty: std::rc::Rc<std::cell::RefCell<Option<(gpui_component::input::Rope, bool)>>> = Default::default();
         let sub = cx.subscribe(&state, move |v, _st, ev: &InputEvent, cx| { if matches!(ev, InputEvent::Change) { on_change(v, &p, cx); } });
-        self.docs.insert(path.to_string(), Doc { state, saved: text, _sub: sub });
+        self.docs.insert(path.to_string(), Doc { state, saved: text, _sub: sub, dirty });
         Ok(())
     }
     /// Open a file whose text came from elsewhere (another Mac).
@@ -61,9 +61,9 @@ impl Editors {
         let lang = language_for(path);
         let t2 = text.clone();
         let state = cx.new(|cx| EditorState::new(window, cx).language(lang).default_value(t2));
-        let p = path.to_string();
+        let p = path.to_string(); let dirty: std::rc::Rc<std::cell::RefCell<Option<(gpui_component::input::Rope, bool)>>> = Default::default();
         let sub = cx.subscribe(&state, move |v, _st, ev: &InputEvent, cx| { if matches!(ev, InputEvent::Change) { on_change(v, &p, cx); } });
-        self.docs.insert(path.to_string(), Doc { state, saved: text, _sub: sub });
+        self.docs.insert(path.to_string(), Doc { state, saved: text, _sub: sub, dirty });
     }
     /// New text of a file from another Mac: shown unless you have unsaved edits in it.
     /// The file's text from disk or the other machine, for an editor with no unsaved edits and no open question.
@@ -72,30 +72,47 @@ impl Editors {
         if self.changed.contains(path) { return false }
         let Some(d) = self.docs.get_mut(path) else { return false };
         if d.state.read(cx).value().as_ref() != d.saved || text == d.saved { return false }
-        d.state.update(cx, |s, cx| s.set_value(text.clone(), window, cx)); d.saved = d.state.read(cx).value().to_string();
+        d.state.update(cx, |s, cx| s.set_value(text.clone(), window, cx)); d.saved = d.state.read(cx).value().to_string(); d.dirty.replace(None);
+        self.told(path, cx);
         true
     }
     /// The other machine wrote this text: it is the file's saved text now (edits made since stay unsaved).
-    pub fn confirm(&mut self, path: &str, text: &str) { if let Some(d) = self.docs.get_mut(path) { d.saved = text.to_string(); } }
+    pub fn confirm(&mut self, path: &str, text: &str) { if let Some(d) = self.docs.get_mut(path) { d.saved = text.to_string(); d.dirty.replace(None); } }
     /// Put this text in the editor as unsaved edits (a save that was refused: still the user's to keep).
     pub fn set_unsaved<V: 'static>(&mut self, path: &str, text: String, window: &mut Window, cx: &mut Context<V>) {
-        if let Some(d) = self.docs.get_mut(path) { d.state.update(cx, |s, cx| s.set_value(text, window, cx)); }
+        if let Some(d) = self.docs.get_mut(path) { d.state.update(cx, |s, cx| s.set_value(text, window, cx)); d.dirty.replace(None); }
+        self.told(path, cx);
     }
     /// Put this text in the editor as the file's saved text (the user chose the other machine's version).
     pub fn set_text<V: 'static>(&mut self, path: &str, text: String, window: &mut Window, cx: &mut Context<V>) {
         let Some(d) = self.docs.get_mut(path) else { return };
-        d.state.update(cx, |s, cx| s.set_value(text, window, cx)); d.saved = d.state.read(cx).value().to_string();
+        d.state.update(cx, |s, cx| s.set_value(text, window, cx)); d.saved = d.state.read(cx).value().to_string(); d.dirty.replace(None);
+        self.told(path, cx);
     }
-    pub fn is_dirty(&self, path: &str, cx: &App) -> bool { self.docs.get(path).is_some_and(|d| d.state.read(cx).value().as_ref() != d.saved) }
+    pub fn is_dirty(&self, path: &str, cx: &App) -> bool {
+        let Some(d) = self.docs.get(path) else { return false };
+        let text = d.state.read(cx).text();
+        // the same rope as last time (no edit since: an edit makes a new one): the same answer, in O(1)
+        if let Some((seen, dirty)) = d.dirty.borrow().as_ref() { if ropey::extra::esoterica::ropes_are_instances(seen, text) { return *dirty } }
+        // compared in place (the rope's pieces against the saved text), once per edit
+        let dirty = text.len() != d.saved.len() || *text != d.saved.as_str();
+        d.dirty.replace(Some((text.clone(), dirty))); dirty
+    }
+    /// The language server that has this file open hears its new text (put in without an edit event: from disk, the
+    /// other machine, a choice in the bar).
+    fn told(&self, path: &str, cx: &App) {
+        let (Some(h), Some(d), Some(info)) = (self.lsp.as_ref(), self.docs.get(path), crate::core::lsp::lang_info(path)) else { return };
+        if let Some(s) = h.server_of(path).filter(|s| s.has(path)) { s.sync(path, info.lang_id, &d.state.read(cx).text().to_string()); }
+    }
     pub fn save(&mut self, path: &str, cx: &App) -> Result<(), String> {
         let Some(d) = self.docs.get_mut(path) else { return Ok(()) };
         let text = d.state.read(cx).value().to_string();
         // a file of another machine counts as saved when that machine wrote it (RemoteUi::Saved → confirm); while a
         // question about it is open (it changed there) nothing is sent: the user chooses first
         if crate::core::remote::is_remote(path) { if self.changed.contains(path) { return Err("Choose which version to keep first: Load Their Version, Keep Mine or Discard Mine".into()) } { let v = self.sent.entry(path.to_string()).or_default(); v.push(text.clone()); if v.len() > 16 { v.remove(0); } } return fsx::write_file(path, &text) }
-        fsx::write_file(path, &text)?; d.saved = text; self.changed.remove(path); self.gone.remove(path); Ok(())
+        fsx::write_file(path, &text)?; d.saved = text; d.dirty.replace(None); self.changed.remove(path); self.gone.remove(path); Ok(())
     }
-    pub fn close(&mut self, path: &str) { self.docs.remove(path); self.changed.remove(path); self.gone.remove(path); self.views.remove(path); self.failed.remove(path); self.sent.remove(path); if crate::core::remote::is_remote(path) { crate::core::remote::forget(path); } }
+    pub fn close(&mut self, path: &str) { if self.docs.remove(path).is_some() { if let Some(h) = &self.lsp { h.closed(path); } } self.changed.remove(path); self.gone.remove(path); self.views.remove(path); self.failed.remove(path); self.sent.remove(path); if crate::core::remote::is_remote(path) { crate::core::remote::forget(path); } }
     /// The bar's choice for a file changed on disk while it had unsaved edits: the disk's text, or keep the edits
     /// (the next save writes them over the disk's).
     pub fn take_disk<V: 'static>(&mut self, path: &str, disk: bool, window: &mut Window, cx: &mut Context<V>) {
@@ -103,19 +120,23 @@ impl Editors {
         let Some(d) = self.docs.get_mut(path) else { return };
         let Ok(text) = fsx::read_file(std::path::Path::new(path)) else { return };
         if disk { d.state.update(cx, |s, cx| s.set_value(text.clone(), window, cx)); d.saved = d.state.read(cx).value().to_string(); } else { d.saved = text; }
+        d.dirty.replace(None);
+        if disk { self.told(path, cx); }
     }
     /// Files changed on disk (by Claude, git, a checkpoint) reload in the editor unless they have unsaved edits.
     pub fn reload_clean<V: 'static>(&mut self, window: &mut Window, cx: &mut Context<V>) {
+        let mut reloaded = vec![];
         for (path, d) in self.docs.iter_mut() {
             if crate::core::remote::is_remote(path) { continue }
             let disk = match fsx::read_file(std::path::Path::new(path)) {
                 Ok(t) => { self.gone.remove(path); t }
                 Err(_) => { if !std::path::Path::new(path).exists() { self.gone.insert(path.clone()); } continue }
             };
-            if d.state.read(cx).value().as_ref() != d.saved { if disk != d.saved { self.changed.insert(path.clone()); } continue }
-            if disk != d.saved { d.state.update(cx, |s, cx| s.set_value(disk.clone(), window, cx)); d.saved = d.state.read(cx).value().to_string(); }
+            if *d.state.read(cx).text() != d.saved.as_str() { if disk != d.saved { self.changed.insert(path.clone()); } continue }
+            if disk != d.saved { d.state.update(cx, |s, cx| s.set_value(disk.clone(), window, cx)); d.saved = d.state.read(cx).value().to_string(); d.dirty.replace(None); reloaded.push(path.clone()); }
             self.changed.remove(path);
         }
+        for p in reloaded { self.told(&p, cx); }
     }
     /// Save every unsaved file (before Claude reads the project).
     pub fn save_all(&mut self, cx: &App) { let paths: Vec<String> = self.docs.keys().cloned().collect(); for p in paths { if self.is_dirty(&p, cx) { let _ = self.save(&p, cx); } } }
@@ -145,5 +166,20 @@ pub fn crumbs(t: &Theme, root: &str, active: &str) -> AnyElement {
 }
 
 pub fn editor_view(state: &Entity<EditorState>, font_size: f32) -> AnyElement {
-    div().flex_1().min_h_0().font_family(MONO).text_size(px(font_size)).child(Editor::new(state).bordered(false).h_full()).into_any_element()
+    // (⌘-click adds a cursor when Settings → Shortcuts says so: ui/keys.rs)
+    crate::ui::keys::cmd_click(div().id("code-editor").relative().child(crate::ui::kit::probe("code-editor")).flex_1().min_h_0().font_family(MONO).text_size(px(font_size)).child(Editor::new(state).bordered(false).h_full())).into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    /// Every grammar a file can get is one gpui-component has (a name it does not know would be plain text).
+    #[test]
+    fn every_language_name_has_its_grammar() {
+        let reg = gpui_component::highlighter::LanguageRegistry::singleton();
+        for f in ["a.go", "a.c", "a.cpp", "a.cs", "a.rb", "a.swift", "a.svelte", "a.scss", "Dockerfile", "Makefile", "a.lua", "a.zig", "a.ex", "a.graphql", "a.proto", "a.diff",
+            "CMakeLists.txt", "a.erb", "a.php", "a.ts", "a.tsx", "a.js", "a.py", "a.rs", "a.java", "a.kt", "a.json", "a.md", "a.yml", "a.sql", "a.toml", "a.css", "a.sh", "a.html"] {
+            let g = super::language_for(&format!("/p/{f}"));
+            assert!(reg.language(g).is_some_and(|c| c.language.is_some()), "{f}: no grammar {g}");
+        }
+    }
 }

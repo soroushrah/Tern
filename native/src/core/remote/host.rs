@@ -833,6 +833,13 @@ async fn handle(inner: &Arc<Inner>, guest: &str, no: u64, tx: &mpsc::UnboundedSe
             let name = inner.guests.lock().unwrap().get(&no).map(|g| g.0.clone()).unwrap_or_default();
             (inner.ui)(HostEv::UpdateWanted { name }); json!("started")
         }
+        // (0.8.2) Find / Replace in Files: a device's searches and undos are its own
+        Op::Call { f, args } if crate::core::textfind::HOST_CALLS.contains(&f.as_str()) => { let g = guest.to_string(); blocking(move || crate::core::textfind::host_call(&g, &f, &args)).await? }
+        // (0.8.4) the memory of a device's language servers here (`ps` of each process)
+        Op::Call { f, args } if f == "proc_rss" => {
+            let pids: Vec<Option<u32>> = args["tids"].as_array().into_iter().flatten().filter_map(|t| t.as_str()).map(|t| inner.sess.lock().unwrap().get(&format!("{guest}/proc:{t}")).filter(|x| !x.done).map(|x| x.pid)).collect();
+            blocking(move || Ok(json!(pids.into_iter().map(|p| p.and_then(crate::core::lsp_recipes::rss_kb)).collect::<Vec<_>>()))).await?
+        }
         Op::Call { f, args } => { let g = guest.to_string(); let _ = g; blocking(move || call(&f, &args)).await? }
         Op::PtyOpen { tid, cwd, cmd, rows, cols, task_env, java_home, android_home } => {
             forget_ended(inner);
@@ -1274,7 +1281,7 @@ async fn no_window(inner: &Arc<Inner>, cwd: &str, tool: &str, a: &serde_json::Va
     let root = cwd.to_string();
     match tool {
         "tern_help" => Ok(crate::core::manual::help(a["topic"].as_str().unwrap_or(""), a["search"].as_str().unwrap_or(""), &crate::core::keymap::load().0)),
-        "tern_tasks" => { let r = cwd.to_string(); blocking(move || { let (info, tc) = (crate::core::files::run::project_info_impl(&r), crate::core::files::run::toolchain_impl(&r, "", "")); Ok(crate::core::tasks::tasks_text(&crate::core::tasks::all_tasks(&info, crate::core::tasks::low_ram_for("auto", tc.mem_gb), None, crate::core::tasks::detect_tasks(&r)), &tc)) }).await }
+        "tern_tasks" => { let r = cwd.to_string(); blocking(move || { let (info, tc) = (crate::core::files::run::project_info_impl(&r), crate::core::runtimes::toolchain(&r, "", "")); Ok(crate::core::tasks::tasks_text(&crate::core::tasks::all_tasks(&info, crate::core::tasks::low_ram_for("auto", tc.mem_gb), None, crate::core::tasks::detect_tasks(&r)), &tc)) }).await }
         "tern_terminal" => {
             let lines = a["lines"].as_u64().unwrap_or(200).clamp(1, 2000) as usize;
             let tabs = tabs_of(inner, &root);
@@ -1292,7 +1299,7 @@ async fn no_window(inner: &Arc<Inner>, cwd: &str, tool: &str, a: &serde_json::Va
             let (title, cmd) = if let Some(task) = a["task"].as_str().filter(|s| !s.is_empty()) {
                 let (r, task) = (cwd.to_string(), task.to_string());
                 blocking(move || {
-                    let (info, tc) = (crate::core::files::run::project_info_impl(&r), crate::core::files::run::toolchain_impl(&r, "", ""));
+                    let (info, tc) = (crate::core::files::run::project_info_impl(&r), crate::core::runtimes::toolchain(&r, "", ""));
                     let all = crate::core::tasks::all_tasks(&info, crate::core::tasks::low_ram_for("auto", tc.mem_gb), None, crate::core::tasks::detect_tasks(&r));
                     let t = all.into_iter().find(|t| t.id == task).ok_or(format!("No task {task}: tern_tasks lists them"))?;
                     let miss = crate::core::tasks::missing_tools(&t, Some(&tc));
@@ -1312,6 +1319,19 @@ async fn no_window(inner: &Arc<Inner>, cwd: &str, tool: &str, a: &serde_json::Va
             }
         }
         "tern_files" => { let (r, a) = (root.clone(), a.clone()); blocking(move || files_here(&r, &a)).await }
+        // (0.8.5) packages and runtimes: listed here, commands run in a tab of this machine like tern_run's
+        "tern_packages" | "tern_runtimes" => {
+            let (r, a2, t) = (root.clone(), a.clone(), tool.to_string());
+            match blocking(move || if t == "tern_packages" { crate::core::packages::tool(&r, &a2) } else { crate::core::runtimes::tool(&r, &a2, ("", "")) }).await? {
+                crate::core::packages::ToolAns::Text(t) => Ok(t),
+                crate::core::packages::ToolAns::Run { title, cmd } => {
+                    let t = srv_run(inner, cwd, &title, &cmd)?;
+                    let wait = a["wait_seconds"].as_u64().unwrap_or(120).min(600); let start = std::time::Instant::now();
+                    // (the answer starts with the exact command Tern ran)
+                    loop { tokio::time::sleep(std::time::Duration::from_millis(400)).await; if inner.sess.lock().unwrap().get(&srv_key(&t.tid)).is_none_or(|s| s.done) || start.elapsed().as_secs() >= wait { return Ok(format!("Command: {cmd}\n{}", srv_tab_text(inner, &t, 150))) } }
+                }
+            }
+        }
         "tern_sessions" => {
             let v = sessions_of(inner, &root);
             let list: Vec<String> = v.as_array().into_iter().flatten().map(|e| format!("{} · {} · {}{} · {}{}", e["sid"].as_str().unwrap_or(""), if e["title"].as_str().unwrap_or("").is_empty() { "(no name yet)" } else { e["title"].as_str().unwrap_or("") },
@@ -1320,7 +1340,7 @@ async fn no_window(inner: &Arc<Inner>, cwd: &str, tool: &str, a: &serde_json::Va
                 e["role"].as_str().filter(|r| !r.is_empty()).map(|r| format!(" · {r}")).unwrap_or_default())).collect();
             Ok(if list.is_empty() { "No sessions of this project on this machine".into() } else { format!("Sessions of this project on this machine (no Tern window is open, so tasks and the Inbox are not here yet):\n{}", list.join("\n")) })
         }
-        _ => Err(format!("No Tern window shows this session now (the user's laptop is closed or Tern is quit), and {tool} needs one. Carry on without it (tern_run, tern_terminal, tern_tasks, tern_files, tern_sessions and tern_help work here), or leave it for when the user is back.")),
+        _ => Err(format!("No Tern window shows this session now (the user's laptop is closed or Tern is quit), and {tool} needs one. Carry on without it (tern_run, tern_terminal, tern_tasks, tern_packages, tern_runtimes, tern_files, tern_sessions and tern_help work here), or leave it for when the user is back.")),
     }
 }
 /// A path with "." and ".." taken out (without asking the disk).
@@ -1492,11 +1512,12 @@ fn spawn_pty(inner: &Arc<Inner>, key: &str, tid: &str, cwd: &str, cmd: Option<&s
     use std::io::Read;
     let pair = native_pty_system().openpty(PtySize { rows: rows.max(2), cols: cols.max(10), pixel_width: 0, pixel_height: 0 }).map_err(|e| e.to_string())?;
     let mut c = CommandBuilder::new(crate::core::fsx::user_shell());
-    c.arg("-l"); if let Some(x) = cmd { c.arg("-i"); c.arg("-c"); c.arg(x); }
+    // the project's runtimes chosen here (0.8.5), and for builds (Gradle, Xcode) this Mac's JDK and SDK (the project's
+    // own when set: paths on this Mac); one function makes it for every terminal (core/runtimes.rs)
+    let mut env = crate::core::runtimes::term_env(cwd, task_env);
+    for a in crate::core::runtimes::shell_args(&crate::core::fsx::user_shell(), cmd, &mut env) { c.arg(a); }
     c.cwd(cwd); c.env("TERM", "xterm-256color"); c.env("PATH", crate::backend::extras::full_path());
-    // builds (Gradle, Xcode) need this Mac's JDK and SDK
-    // (the project's own JDK / SDK when set: paths on this Mac)
-    if let Some((jh, ah)) = task_env { let tc = crate::core::files::run::toolchain_impl(cwd, jh, ah); for (k, v) in crate::core::files::run::task_env(&tc) { c.env(k, v); } }
+    for (k, v) in env { c.env(k, v); }
     let mut child = pair.slave.spawn_command(c).map_err(|e| format!("Could not open a terminal on the other Mac: {e}"))?;
     drop(pair.slave);
     let pid = child.process_id().unwrap_or(0);
@@ -1655,11 +1676,40 @@ pub fn call(f: &str, a: &serde_json::Value) -> Result<serde_json::Value, String>
             json!({ "files": fl, "syms": syms })
         }
         "search_text" => json!(files::search::search_text_impl(&s("root"), &s("q"), b("case"), a["limit"].as_u64().unwrap_or(300) as usize, b("include"))),
-        "run_info" => { let root = s("root"); json!([files::run::project_info_impl(&root), files::run::toolchain_impl(&root, &s("jh"), &s("ah")), crate::core::tasks::detect_tasks(&root)]) }
+        // (0.8.5) the project's package managers and runtimes, read here; a runtime chosen for it is kept here
+        "packages" => json!(crate::core::packages::detect(std::path::Path::new(&s("root")))),
+        "runtimes" => { let root = s("root"); let (jh, ah) = (s("legacy_jh"), s("legacy_ah"));
+            // (moved: true only when the old paths are kept here now; the device empties its old fields only then)
+            let moved = (!jh.is_empty() || !ah.is_empty()) && crate::core::runtimes::migrate_in(&crate::core::runtimes::file(), &root, Some(&jh), Some(&ah));
+            json!(crate::core::runtimes::Report { moved, ..crate::core::runtimes::report(&root, ("", "")) }) }
+        "runtimes_set" => { let p = s("path"); crate::core::runtimes::set(&s("root"), &s("kind"), Some(p.as_str()).filter(|p| !p.is_empty()))?; json!(true) }
+        "run_info" => { let root = s("root"); json!([files::run::project_info_impl(&root), crate::core::runtimes::toolchain(&root, &s("jh"), &s("ah")), crate::core::tasks::detect_tasks(&root)]) }
         "checkpoint_create" => json!(files::agents::checkpoint_create(s("cwd"), s("label"))),
         "checkpoint_restore" => json!(files::agents::checkpoint_restore(s("cwd"), s("sha"))?),
         "checkpoint_files" => json!(files::agents::checkpoint_files(s("cwd"), s("before"), a["after"].as_str().map(str::to_string))?),
-        "lsp_server" => { let (lang, root) = (s("lang"), s("root")); let (bin, args) = crate::core::lsp::server_for(&lang, &root)?; json!([bin, args, crate::core::lsp::init_options(&lang, &root)]) }
+        "lsp_server" => { let (lang, root) = (s("lang"), s("root")); let st = crate::core::lsp_recipes::find(&lang, &root, &s("java_home"))?; json!([st.bin, st.args, st.init, st.settings]) }
+        // (0.8.4) language helpers set up here, Laravel LSP for this machine's Laravel projects, Settings' list
+        "lsp_extras" => json!(crate::core::lsp_recipes::extra_groups(&s("root"), &s("path"))),
+        // whether the project has a formatter of its own here (else Reformat Code uses the language helper)
+        "formatter_here" => json!(files::formatters::formatter_for(std::path::Path::new(&s("root")), std::path::Path::new(&s("path"))).map(|x| x.0)),
+        "lsp_install" => json!(crate::core::lsp_recipes::install_start(&s("group"))?),
+        "lsp_install_state" => json!(crate::core::lsp_recipes::install_state(&s("group"))),
+        "lsp_install_cancel" => { crate::core::lsp_recipes::install_cancel(&s("group")); json!(true) }
+        "lsp_report" => crate::core::lsp_recipes::report(&s("root"), &s("java_home")),
+        // ⌘-click without a server (Composer's rules, imports) and a file's structure, read here
+        "lsp_resolve" => { let (root, path) = (s("root"), s("path")); let text = a["text"].as_str().map(str::to_string).or_else(|| std::fs::read_to_string(&path).ok()).unwrap_or_default();
+            json!(crate::core::resolve::at(&root, &path, &text, a["line"].as_u64().unwrap_or(0) as u32, a["col"].as_u64().unwrap_or(0) as u32)) }
+        "outline" => json!(crate::core::outline::outline_here(&s("path"), a["text"].as_str())?),
+        // the language features of a project worked on from another machine, done here (core/lsp_files.rs)
+        "lsp_edit" => { let p = s("path"); let edits: Vec<lsp_types::TextEdit> = serde_json::from_value(a["edits"].clone()).map_err(|e| e.to_string())?;
+            let l = file_lock(&p); let _one = l.lock().unwrap_or_else(|e| e.into_inner()); json!(crate::core::lsp_files::edit_here(&p, &edits)?) }
+        "lsp_lines" => { let places: Vec<(String, usize)> = serde_json::from_value(a["places"].clone()).map_err(|e| e.to_string())?; json!(crate::core::lsp_files::lines_here(&places)) }
+        // (the project's symbols, kept up to date by this machine's watcher while someone asks)
+        "lsp_defs" => { let root = s("root"); let _ = crate::core::fswatch::watch_guest(&root); crate::core::fswatch::drop_idle(std::time::Duration::from_secs(300)); json!(crate::core::lsp_files::definitions_here(&root, &s("name"))) }
+        // Reformat Code for a file here: the formatter here (set up here the first time), never on the device
+        "format" => { let p = s("path"); let l = file_lock(&p); let _one = l.lock().unwrap_or_else(|e| e.into_inner());
+            let tool = futures::executor::block_on(files::formatters::format_file(s("root"), p.clone()))?;
+            json!({"tool": tool, "text": std::fs::read_to_string(&p).map_err(|e| e.to_string())?}) }
         "trust" => { crate::core::trust::trust_folder(&s("cwd"))?; json!(true) }
         "db" => crate::core::db::ops::host_call(a)?,
         // the connections of a project worked on from another Mac, for its Claude's database tools here
@@ -1676,6 +1726,13 @@ pub fn call(f: &str, a: &serde_json::Value) -> Result<serde_json::Value, String>
         // what changed in a folder the other Mac shows (made, removed, renamed, written here — by anyone), after its last look
         "fs_changes" => { let root = s("root"); crate::core::fswatch::watch_guest(&root)?; crate::core::fswatch::drop_idle(std::time::Duration::from_secs(300)); let c = crate::core::fswatch::changes(&root, a["after"].as_u64().unwrap_or(0)); json!({"seq": c.seq, "paths": c.paths, "git": c.git, "all": c.all}) }
         "commit" => { let root = s("root"); crate::core::fsx::git(&root, &["add", "-A"])?; crate::core::fsx::git(&root, &["commit", "-m", &s("msg")])?; json!(true) }
+        // (0.8.2) Search Everywhere ranked here: the device sends the query and gets the top rows (the list stays here,
+        // kept up to date by this machine's watcher while someone searches)
+        "find_rank" => { let root = s("root"); let _ = crate::core::fswatch::watch_guest(&root); crate::core::fswatch::drop_idle(std::time::Duration::from_secs(300));
+            let ask: crate::core::findex::Ask = serde_json::from_value(a["ask"].clone()).unwrap_or_default(); crate::core::findex::rank(&root, b("include"), &ask) }
+        // (0.8.2) Find / Replace in Files run here, read page by page
+        // (this machine's own callers; a device's calls are answered in `handle`, as that device)
+        f if crate::core::textfind::HOST_CALLS.contains(&f) => crate::core::textfind::host_call("", f, a)?,
         _ => return Err(format!("Tern on the other Mac does not know \"{f}\" (update both Macs to the same version)")),
     })
 }
@@ -1685,10 +1742,25 @@ pub fn call(f: &str, a: &serde_json::Value) -> Result<serde_json::Value, String>
 fn spawn_proc(inner: &Arc<Inner>, key: &str, tid: &str, bin: &str, args: &[String], cwd: &str, no: u64, tx: &mpsc::UnboundedSender<Msg>) -> Result<(), String> {
     use std::io::Read;
     use std::process::{Command, Stdio};
-    let mut child = Command::new(bin).args(args).current_dir(cwd).env("PATH", crate::backend::extras::full_path()).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|e| e.to_string())?;
+    // (a language server: the login shell's PATH, so a Node-script server finds node from nvm or brew)
+    // (0.8.5: with the project's chosen runtimes first, Node for npm-based helpers)
+    let path_env = if tid.starts_with("proc:lsp-") { crate::core::runtimes::path_with(cwd, &crate::core::lsp_recipes::login_path()) } else { crate::backend::extras::full_path() };
+    let mut child = Command::new(bin).args(args).current_dir(cwd).env("PATH", path_env).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|e| e.to_string())?;
     let pid = child.id();
     let mut out = child.stdout.take().ok_or("no output")?;
-    inner.sess.lock().unwrap().insert(key.to_string(), HostSess { cwd: String::new(), busy: false, pid, stdin: child.stdin.take().map(|s| input(Box::new(s))), pty: None, log: VecDeque::new(), next: 0, sinks: vec![(no, tx.clone())], done: false, rev: 0, mark: 0, waiting: vec![], last_writer: None, epoch: new_epoch(), convo: None, touched: vec![], bytes: 0, small_log: false, ended: None });
+    // a language server of the guest's project (`proc:lsp-<group>-…`): told about changes on this disk here, once
+    // the guest has initialized it (it keeps hearing about them with no device connected)
+    let group = tid.strip_prefix("proc:lsp-").and_then(|r| r.split('-').next()).and_then(|g| crate::core::lsp::groups().find(|x| *x == g));
+    let ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stdin = child.stdin.take().map(|s| -> Box<dyn Write + Send> { if group.is_some() { Box::new(SeesInit(s, ready.clone())) } else { Box::new(s) } }).map(input);
+    let tx_in = stdin.clone();
+    inner.sess.lock().unwrap().insert(key.to_string(), HostSess { cwd: String::new(), busy: false, pid, stdin, pty: None, log: VecDeque::new(), next: 0, sinks: vec![(no, tx.clone())], done: false, rev: 0, mark: 0, waiting: vec![], last_writer: None, epoch: new_epoch(), convo: None, touched: vec![], bytes: 0, small_log: false, ended: None });
+    // (after the session is there: the watching thread's first look asks whether it still runs)
+    if let (Some(g), Some(tx_in)) = (group, tx_in) {
+        let (inner3, key3, ready2) = (inner.clone(), key.to_string(), ready.clone());
+        crate::core::lsp_files::watch_for_server(cwd.to_string(), g, move || inner3.sess.lock().unwrap().get(&key3).is_some_and(|s| s.pid == pid && !s.done),
+            move |p| { if ready2.load(std::sync::atomic::Ordering::Relaxed) { let _ = tx_in.send(crate::core::lsp::frame(&serde_json::json!({"jsonrpc": "2.0", "method": "workspace/didChangeWatchedFiles", "params": p}))); } });
+    }
     let (inner2, key2, tid2) = (inner.clone(), key.to_string(), tid.to_string());
     let push = move |ev: SessEv| {
         let mut m = inner2.sess.lock().unwrap();
@@ -1706,6 +1778,16 @@ fn spawn_proc(inner: &Arc<Inner>, key: &str, tid: &str, bin: &str, args: &[Strin
         push(SessEv::Exited(code));
     });
     Ok(())
+}
+
+/// A language server's input that notices when the guest has initialized it (`"method":"initialized"`).
+struct SeesInit(std::process::ChildStdin, Arc<std::sync::atomic::AtomicBool>);
+impl Write for SeesInit {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        if !self.1.load(std::sync::atomic::Ordering::Relaxed) && b.windows(22).any(|w| w == b"\"method\":\"initialized\"") { self.1.store(true, std::sync::atomic::Ordering::Relaxed); }
+        self.0.write(b)
+    }
+    fn flush(&mut self) -> std::io::Result<()> { self.0.flush() }
 }
 
 /// An extra stream from a guest: connect to the address it names (on this Mac's network), then pass bytes both ways.

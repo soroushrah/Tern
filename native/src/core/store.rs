@@ -52,6 +52,8 @@ pub struct Project {
     #[serde(default)] pub terms: Vec<TermTab>, #[serde(rename = "activeTerm", default)] pub active_term: Option<String>,
     #[serde(default = "split1")] pub split: String, #[serde(default)] pub panes: Vec<String>,
     #[serde(rename = "lastActive", default)] pub last_active: u64,
+    /// recently opened files, newest first (Search Everywhere's Recent; at most 50)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")] pub recent: Vec<String>,
     /// tasks the project's sessions handed each other, and finished work to review
     #[serde(default, skip_serializing_if = "Vec::is_empty")] pub team: Vec<crate::core::team::TeamTask>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")] pub inbox: Vec<crate::core::team::InboxItem>,
@@ -65,6 +67,9 @@ pub struct Project {
     #[serde(default, rename = "ciFix", skip_serializing_if = "is_zero_u32")] pub ci_fix: u32,
     /// the project's database connections (passwords are in the Keychain)
     #[serde(skip)] pub git: HashMap<String, String>, #[serde(skip)] pub branch: Option<String>, #[serde(skip)] pub touched: Vec<String>, #[serde(skip)] pub sel_dir: Option<String>,
+    /// (0.8.5) the "Install dependencies" bar was dismissed for this state of the lockfile (packages.rs Manager.sig)
+    #[serde(rename = "depsDismissed", default, skip_serializing_if = "String::is_empty")] pub deps_dismissed: String,
+    /// (before 0.8.5) the project's JDK / Android SDK path: moved into its runtimes (core/runtimes.rs) where it is
     #[serde(rename = "javaHome", default, skip_serializing_if = "Option::is_none")] pub java_home: Option<String>, #[serde(rename = "androidHome", default, skip_serializing_if = "Option::is_none")] pub android_home: Option<String>, #[serde(rename = "webBuild", default, skip_serializing_if = "Option::is_none")] pub web_build: Option<String>,
 }
 fn split1() -> String { "1".into() }
@@ -84,6 +89,11 @@ pub struct Settings {
     #[serde(rename = "parallelBuilds", default = "auto")] pub parallel_builds: String,
     #[serde(rename = "javaHome", default)] pub java_home: String,
     #[serde(rename = "androidHome", default)] pub android_home: String,
+    /// (0.8.4) language helpers turned off in Settings → Language servers (their groups: "php", "ts", …)
+    #[serde(rename = "lspOff", default, skip_serializing_if = "Vec::is_empty")] pub lsp_off: Vec<String>,
+    /// (0.8.5) "Not now" on "Set up … support?" (a big helper download): not asked again for these groups until set
+    /// up from Settings → Language servers
+    #[serde(rename = "lspNotNow", default, skip_serializing_if = "Vec::is_empty")] pub lsp_not_now: Vec<String>,
     /// The first-launch offer of the `tern` command was answered (added or "Not now"): it is not made again.
     #[serde(rename = "cliAsked", default)] pub cli_asked: bool,
     /// Keep the Mac awake: "off", "on" (screen too), "system" (the screen may sleep)
@@ -101,6 +111,13 @@ pub struct Settings {
     #[serde(rename = "claudeKeysMoved", default, skip_serializing_if = "std::ops::Not::not")] pub claude_keys_moved: bool,
     /// your shortcut changes (Settings → Shortcuts): action → its keys (empty: none); the rest are Tern's defaults
     #[serde(default)] pub shortcuts: std::collections::HashMap<String, Vec<String>>,
+    /// (0.8.2) the keys of the editor you come from: "vscode", "jetbrains", "sublime", "zed", "classic"; none saved (a
+    /// user from before 0.8.2): Tern classic, so nobody's keys change by themselves (core/keymap.rs)
+    #[serde(rename = "keymapPreset", default, skip_serializing_if = "Option::is_none")] pub keymap_preset: Option<String>,
+    /// (0.8.2) a new install: "Where do you come from?" is shown once
+    #[serde(rename = "keymapWelcome", default, skip_serializing_if = "std::ops::Not::not")] pub keymap_welcome: bool,
+    /// (0.8.2) ⌘-click in the editor adds a cursor (Sublime Text's way) instead of going to the definition
+    #[serde(rename = "cmdClickCursor", default, skip_serializing_if = "std::ops::Not::not")] pub cmd_click_cursor: bool,
     /// database connections shown in every project
     /// Macs connected to before (Connect to a Mac lists them)
     #[serde(rename = "remoteMacs", default)] pub remote_macs: Vec<RemoteMac>,
@@ -183,18 +200,34 @@ pub fn load_for(n: u32) -> Saved {
         if let Some((st, lay)) = settings { s.settings = st; if s.projects.is_empty() { s.layout = lay; } }
         return s
     }
-    if let Ok(t) = std::fs::read_to_string(&path) {
-        match serde_json::from_str(&t) {
-            Ok(s) => return s,
-            // never overwrite a file we cannot read: keep it next to the new one, so nothing is lost
-            Err(_) => {
-                let keep = path.with_file_name(format!("state.unreadable-{}.json", super::claude::now_ms()));
-                if std::fs::rename(&path, &keep).is_ok() { *BROKEN_STATE.lock().unwrap() = Some(keep.to_string_lossy().to_string()); }
-            }
-        }
-    }
-    let s = super::import::from_web().unwrap_or_default(); save(&s); s
+    load_file(&path, super::import::from_web)
 }
+/// The state file at `path`; when there is none, what `import` finds (the web build's data), else a new install. A
+/// file that is there but cannot be read (broken JSON, not UTF-8, unreadable) is never written over: it is kept next
+/// to the new one, and the person is an existing user (Tern classic keys, no first-run card), never a new install.
+pub fn load_file(path: &std::path::Path, import: impl FnOnce() -> Option<Saved>) -> Saved {
+    let mut existed = false;
+    match std::fs::read(path) {
+        Ok(b) => {
+            existed = true;
+            if let Ok(s) = serde_json::from_slice(&b) { return s }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => existed = true,
+    }
+    if existed {
+        // never overwrite a file we cannot read: keep it next to the new one, so nothing is lost
+        let keep = path.with_file_name(format!("state.unreadable-{}.json", super::claude::now_ms()));
+        if std::fs::rename(path, &keep).is_ok() { *BROKEN_STATE.lock().unwrap() = Some(keep.to_string_lossy().to_string()); }
+        else if path.exists() { return existing_user() } // (it stays where it is: nothing is written over it)
+    }
+    let s = import().unwrap_or_else(|| if existed { existing_user() } else { new_install() }); save_to(path, &s); s
+}
+/// Someone who used Tern before (their state could not be read): Tern classic keys, no "Where do you come from?".
+pub fn existing_user() -> Saved { Saved::default() }
+/// A new install (no state, nothing to import): VS Code's keys, and "Where do you come from?" once.
+pub fn new_install() -> Saved { let mut s = Saved::default(); s.settings.keymap_preset = Some(super::keymap::NEW_INSTALL_PRESET.into()); s.settings.keymap_welcome = true; s }
+impl Settings { pub fn preset(&self) -> &'static str { super::keymap::preset_id(self.keymap_preset.as_deref()) } }
 /// The saved state as it is on disk (no import, no repair): for Claude's database tools.
 pub fn load_quiet() -> Option<Saved> { std::fs::read_to_string(state_path()).ok().and_then(|t| serde_json::from_str(&t).ok()) }
 pub fn save(s: &Saved) { save_to(&state_path(), s) }
@@ -209,6 +242,36 @@ impl Default for Saved { fn default() -> Self { Saved { projects: vec![], active
 
 #[cfg(test)]
 mod state_file_tests {
+    /// A state file that is there but cannot be read is kept, and its owner stays an existing user: Tern classic, no
+    /// first-run card (it looked like a new install: VS Code keys and the question).
+    #[test]
+    fn an_unreadable_state_file_is_kept_and_its_user_is_not_new() {
+        let d = std::env::temp_dir().join(format!("tern-state-unreadable-{}", std::process::id())); let _ = std::fs::remove_dir_all(&d); std::fs::create_dir_all(&d).unwrap();
+        for bad in [&b"{\"projects\": [ broken"[..], &[0xff, 0xfe, 0x00, 0x7b][..]] {
+            let p = d.join("state.json"); std::fs::write(&p, bad).unwrap();
+            let s = super::load_file(&p, || None);
+            assert_eq!(s.settings.preset(), "classic"); assert!(!s.settings.keymap_welcome, "no first-run card for an existing user");
+            let kept: Vec<_> = std::fs::read_dir(&d).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with("state.unreadable-")).collect();
+            assert!(kept.iter().any(|e| std::fs::read(e.path()).unwrap() == bad), "the unreadable file is kept as it was");
+            for e in kept { let _ = std::fs::remove_file(e.path()); }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        // no file at all: a new install
+        let p = d.join("none.json");
+        let s = super::load_file(&p, || None);
+        assert_eq!(s.settings.preset(), "vscode"); assert!(s.settings.keymap_welcome);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+    /// A user from before presets (no preset saved) keeps Tern classic; a new install gets VS Code and the question.
+    #[test]
+    fn an_existing_users_keys_never_change_by_themselves() {
+        let old: super::Settings = serde_json::from_str(r#"{"theme":"dark","fontSize":14,"claudeMode":"acceptEdits","shortcuts":{"Find":["meta+f"]}}"#).unwrap();
+        assert_eq!(old.preset(), "classic"); assert!(!old.keymap_welcome);
+        let n = super::new_install();
+        assert_eq!(n.settings.preset(), "vscode"); assert!(n.settings.keymap_welcome);
+        let back: super::Settings = serde_json::from_str(&serde_json::to_string(&n.settings).unwrap()).unwrap();
+        assert_eq!(back.keymap_preset.as_deref(), Some("vscode"));
+    }
     #[test]
     fn an_unreadable_state_file_is_kept_not_overwritten() {
         let d = std::env::temp_dir().join(format!("tern-broken-{}", std::process::id())); std::fs::create_dir_all(&d).unwrap();

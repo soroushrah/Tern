@@ -244,7 +244,7 @@ fn advance_steps(inner: &Arc<Inner>, root: &str, aid: &str, rid: &str) {
             }
             Step::Notify { text } => { serverteam::notice_root(inner, root, &a.name, &au::fill(&text, &run.item, report.as_deref()), ""); step_done(inner, root, aid, rid, at, "Notified"); }
             Step::RunTask { task } => {
-                let info = crate::core::files::run::project_info_impl(root); let tc = crate::core::files::run::toolchain_impl(root, "", "");
+                let info = crate::core::files::run::project_info_impl(root); let tc = crate::core::runtimes::toolchain(root, "", "");
                 let t = crate::core::tasks::all_tasks(&info, crate::core::tasks::low_ram_for("auto", tc.mem_gb), None, crate::core::tasks::detect_tasks(root)).into_iter().find(|t| t.id == task || t.title.eq_ignore_ascii_case(&task));
                 match t.map(|t| host::run_tab(inner, root, &t.title, &crate::core::tasks::task_command(&t))) {
                     Some(Ok(title)) => step_done(inner, root, aid, rid, at, &format!("Started {title} (in a terminal tab of this machine; the run does not wait for it)")),

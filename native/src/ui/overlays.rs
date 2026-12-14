@@ -3,7 +3,6 @@
 use crate::theme::{Theme, MONO};
 use crate::ui::kit::*;
 use crate::ui::shell::{add_project, Workspace};
-use crate::ui::tree::file_badge;
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::Sizable;
 use gpui_kit::prelude::*;
@@ -17,7 +16,7 @@ thread_local! {
 }
 /// A popup's height limit: its own size, but never taller than the window allows.
 /// Settings' categories (left), in order.
-pub const SETTINGS_TABS: [(&str, &str); 8] = [("general", "General"), ("editor", "Editor"), ("claude", "Claude"), ("remote", "Remote access"), ("sounds", "Sounds"), ("lsp", "Language servers"), ("keymap", "Shortcuts"), ("updates", "Updates")];
+pub const SETTINGS_TABS: [(&str, &str); 9] = [("general", "General"), ("editor", "Editor"), ("runtimes", "Runtimes"), ("claude", "Claude"), ("remote", "Remote access"), ("sounds", "Sounds"), ("lsp", "Language servers"), ("keymap", "Shortcuts"), ("updates", "Updates")];
 pub(crate) fn ov_max(h: f32) -> gpui_kit::Pixels { px(h).min(OV_MAX.with(|m| m.get())) }
 
 gpui_kit::actions!(tern, [ToggleClaude, ToggleTerm, SearchEverywhere, Switcher, Settings, Commit, NewSession, ChatFind, CloseOverlay, OvUp, OvDown, OvEnter, OvTab, OvShiftTab, FindInFiles, ToggleTree, GotoClass, GotoFile, GotoSymbol]);
@@ -28,102 +27,33 @@ pub fn bind_keys(cx: &mut gpui_kit::App) {
         K::new("up", OvUp, Some("Overlay > Input")), K::new("down", OvDown, Some("Overlay > Input")), K::new("enter", OvEnter, Some("Overlay > Input")), K::new("tab", OvTab, Some("Overlay > Input")), K::new("shift-tab", OvShiftTab, Some("Overlay > Input")),
         K::new("up", OvUp, Some("Overlay")), K::new("down", OvDown, Some("Overlay")), K::new("enter", OvEnter, Some("Overlay")),
     ]);
+    crate::ui::search::bind_keys(cx);
 }
 
-pub struct Overlay { pub kind: String, pub input: Option<Entity<InputState>>, pub tab: String, pub sel: usize, pub files: Vec<String>, pub syms: Vec<Value>, pub hits: Vec<Value>, pub loading: bool, pub include: bool, pub tasks: Vec<(String, String, String)>, pub focus: gpui_kit::FocusHandle, pub fixed: bool, pub scope: Option<String>, pub inputs: std::collections::HashMap<String, Entity<InputState>>, pub _subs: Vec<Subscription> }
-
-const TABS: [(&str, &str); 7] = [("all", "All"), ("classes", "Classes"), ("files", "Files"), ("symbols", "Symbols"), ("actions", "Actions"), ("text", "Text"), ("recent", "Recent")];
-const CLASS_KINDS: [&str; 7] = ["class", "interface", "trait", "enum", "struct", "type", "mod"];
-/// Actions reachable from Search Everywhere (Actions tab), with their keys.
-const ACTIONS: [(&str, &str, &str); 13] = [("save", "Save", "⌘S"), ("search", "Search Everywhere", "⇧⇧"), ("text", "Find in Files", "⌘⇧F"), ("switch", "Switch Project", "⌘E"), ("claude", "Toggle Claude", "⌘⇧C"),
-    ("term", "Toggle Terminal", "⌥F12"), ("tree", "Toggle Project Tree", "⌘1"), ("session", "New Claude Session", "⌘⇧N"), ("commit", "Commit…", "⌘K"), ("settings", "Settings", "⌘,"), ("review", "Review Changes", ""), ("run", "Run…", ""), ("updates", "Check for Updates…", "")];
-
-/// Simple fuzzy score (in-order letters, bonus for word starts and contiguous runs), like fuzzy.ts.
-pub fn fuzzy(hay: &str, q: &str) -> Option<i32> {
-    if q.is_empty() { return Some(0) }
-    let h: Vec<char> = hay.to_lowercase().chars().collect(); let mut score = 0; let mut hi = 0; let mut prev: Option<usize> = None;
-    for qc in q.to_lowercase().chars() {
-        let mut found = None; while hi < h.len() { if h[hi] == qc { found = Some(hi); break } hi += 1; }
-        let i = found?; score += 1;
-        if prev == Some(i.wrapping_sub(1)) { score += 5; }
-        if i == 0 || !h[i - 1].is_alphanumeric() { score += 8; }
-        prev = Some(i); hi += 1;
-    }
-    Some(score * 10 - h.len() as i32 / 4)
-}
-fn top<T: Clone>(list: &[T], q: &str, key: impl Fn(&T) -> String, n: usize) -> Vec<T> {
-    let mut v: Vec<(i32, &T)> = list.iter().filter_map(|x| fuzzy(&key(x), q).map(|s| (s, x))).collect();
-    v.sort_by(|a, b| b.0.cmp(&a.0)); v.into_iter().take(n).map(|(_, x)| x.clone()).collect()
-}
-
-#[derive(Clone)]
-struct Item { kind: &'static str, title: String, sub: String, path: Option<String>, line: Option<usize>, action: Option<&'static str>, keys: String, sk: String }
+/// (`hits`: a fixed list of places put in by Find Usages and the like; `sr`: Search Everywhere's and Find in Files' rows)
+pub struct Overlay { pub kind: String, pub input: Option<Entity<InputState>>, pub tab: String, pub sel: usize, pub hits: Vec<Value>, pub sr: crate::ui::search::Sr, pub include: bool, pub tasks: Vec<(String, String, String)>, pub focus: gpui_kit::FocusHandle, pub fixed: bool, pub scope: Option<String>, pub inputs: std::collections::HashMap<String, Entity<InputState>>, pub _subs: Vec<Subscription> }
 
 impl Workspace {
     pub fn open_overlay(&mut self, kind: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(root) = self.project().map(|p| p.root.clone()).or_else(|| (kind == "settings" || kind == "switcher" || kind == "remote" || kind == "dbconn" || kind == "dkserver" || kind == "webbm").then(String::new)) else { return };
-        let (kind, tab) = match kind { "classes" | "files" | "symbols" | "text" | "actions" => ("search", kind), k => (k, "all") };
+        let (kind, tab) = match kind { "classes" | "files" | "symbols" | "text" | "actions" | "recent" => ("search", kind), k => (k, "all") };
         // (what had the keyboard: Find Action's Edit commands go there)
         if kind == "search" { self.focus_before = window.focused(cx); }
         if kind == "run" { self.load_run_info(cx); }
-        let input = if ["search", "commit", "gotoline", "rename", "run"].contains(&kind) { Some(cx.new(|cx| InputState::new(window, cx).placeholder(match kind { "commit" => "Commit message", "gotoline" => "Line[:column]", "rename" => "New name", "run" => "Run a script, sync Capacitor, build an APK…", _ => "Type to search files, classes, symbols, actions…" }))) } else { None };
-        if kind == "rename" { if let (Some(i), Some((path, line, ch))) = (input.as_ref(), self.rename_at.clone()) { let word = std::fs::read_to_string(&path).ok().and_then(|t| t.lines().nth(line as usize).map(|l| { let c = (ch as usize).min(l.len()); let s = l[..c].rfind(|x: char| !(x.is_alphanumeric() || x == '_' || x == '$')).map(|i| i + 1).unwrap_or(0); let e = l[c..].find(|x: char| !(x.is_alphanumeric() || x == '_')).map(|i| c + i).unwrap_or(l.len()); l[s..e].to_string() })).unwrap_or_default(); i.update(cx, |st, cx| { st.set_value(word, window, cx); }); } }
+        // Settings → Shortcuts looks at the editors on this Mac again when it opens
+        if kind == "settings" { self.keys.sc_found = None; }
+        let input = if ["search", "commit", "gotoline", "rename", "run", "structure", "pkgadd", "pkgremove"].contains(&kind) { Some(cx.new(|cx| InputState::new(window, cx).placeholder(match kind { "commit" => "Commit message", "pkgadd" => "Package name (several: with spaces; a version as the manager writes it)", "pkgremove" => "Package name to remove", "structure" => "Type to filter: a class, a function…", "gotoline" => "Line[:column]", "rename" => "New name", "run" => "Run a script, sync Capacitor, build an APK…", _ => "Type to search files, classes, symbols, actions…" }))) } else { None };
+        // the name from the open editor (unsaved edits included; positions in UTF-16 like the server's)
+        if kind == "rename" { if let (Some(i), Some((path, line, ch))) = (input.as_ref(), self.rename_at.clone()) { let word = self.rename_word(&path, line, ch, cx); i.update(cx, |st, cx| { st.set_value(word, window, cx); }); } }
         let mut subs = vec![];
         if let Some(i) = &input {
             i.update(cx, |s, cx| s.focus(window, cx));
-            subs.push(cx.subscribe(i, |w: &mut Workspace, _, ev: &InputEvent, cx| { if let InputEvent::Change = ev { if let Some(o) = w.overlay.as_mut() { o.sel = 0; } w.search_text_later(cx); cx.notify(); } }));
+            subs.push(cx.subscribe(i, |w: &mut Workspace, _, ev: &InputEvent, cx| { if let InputEvent::Change = ev { if let Some(o) = w.overlay.as_mut() { o.sel = 0; } w.search_changed(cx); cx.notify(); } }));
         }
         let focus = cx.focus_handle(); if input.is_none() { window.focus(&focus, cx); }
         let tasks = vec![]; let _ = &root;
-        self.overlay = Some(Overlay { kind: kind.to_string(), input, tab: tab.to_string(), sel: if kind == "switcher" { self.saved.projects.iter().position(|p| Some(&p.id) == self.saved.active_id.as_ref()).unwrap_or(0) } else { 0 }, files: vec![], syms: vec![], hits: vec![], loading: kind == "search", include: false, tasks, focus, fixed: false, scope: None, inputs: Default::default(), _subs: subs });
-        if kind == "search" { self.index_project(cx); }
-        cx.notify();
-    }
-    fn index_project(&mut self, cx: &mut Context<Self>) {
-        let Some(root) = self.project().map(|p| p.root.clone()) else { return };
-        let inc = self.overlay.as_ref().is_some_and(|o| o.include);
-        cx.spawn(async move |w, cx| {
-            let (files, syms) = cx.background_executor().spawn(async move {
-                crate::core::files::index(&root, inc)
-            }).await;
-            let _ = w.update(cx, |w, cx| { if let Some(o) = w.overlay.as_mut() { o.files = files; o.syms = syms; o.loading = false; } cx.notify(); });
-        }).detach();
-    }
-    fn search_text_later(&mut self, cx: &mut Context<Self>) {
-        let Some(o) = self.overlay.as_ref() else { return }; if o.tab != "text" || o.fixed { return }
-        let q = o.input.as_ref().map(|i| i.read(cx).value().to_string()).unwrap_or_default(); let inc = o.include || o.scope.is_some();
-        let Some(root) = o.scope.clone().or_else(|| self.project().map(|p| p.root.clone())) else { return };
-        cx.spawn(async move |w, cx| {
-            cx.background_executor().timer(std::time::Duration::from_millis(200)).await;
-            let still = w.read_with(cx, |w, cx| w.overlay.as_ref().and_then(|o| o.input.as_ref()).map(|i| i.read(cx).value().to_string()) == Some(q.clone())).unwrap_or(false);
-            if !still || q.chars().count() < 2 { let _ = w.update(cx, |w, cx| { if let Some(o) = w.overlay.as_mut() { o.hits.clear(); } cx.notify(); }); return }
-            let hits = cx.background_executor().spawn(async move { crate::core::files::search_text(&root, &q, false, 300, inc) }).await;
-            let _ = w.update(cx, |w, cx| { if let Some(o) = w.overlay.as_mut() { o.hits = hits; } cx.notify(); });
-        }).detach();
-    }
-    fn items(&self, cx: &Context<Self>) -> Vec<Item> {
-        let Some(o) = self.overlay.as_ref() else { return vec![] }; let Some(p) = self.project() else { return vec![] };
-        let q = o.input.as_ref().map(|i| i.read(cx).value().to_string()).unwrap_or_default();
-        let rel = |f: &str| f.strip_prefix(&format!("{}/", p.root)).unwrap_or(f).to_string();
-        let base = |f: &str| f.rsplit('/').next().unwrap_or(f).to_string();
-        let file_items = |list: &[String], n: usize| -> Vec<Item> { top(list, &q, |f| rel(f), n).into_iter().map(|f| { let r = rel(&f); let b = base(&f); Item { kind: "file", sub: r[..r.len() - b.len()].trim_end_matches('/').to_string(), title: b, path: Some(f), line: None, action: None, keys: String::new(), sk: String::new() } }).collect() };
-        let sym_items = |list: &[Value], n: usize| -> Vec<Item> { top(list, &q, |s| s["name"].as_str().unwrap_or("").to_string(), n).into_iter().map(|s| Item { kind: "sym", title: s["name"].as_str().unwrap_or("").into(), sub: format!("{} · {}:{}", s["kind"].as_str().unwrap_or(""), rel(s["path"].as_str().unwrap_or("")), s["line"]), path: s["path"].as_str().map(String::from), line: s["line"].as_u64().map(|x| x as usize), action: None, keys: String::new(), sk: s["kind"].as_str().unwrap_or("").into() }).collect() };
-        let acts: Vec<(&'static str, &'static str, String)> = self.keymap.iter().map(|a| (a.id, a.title, a.keys.first().map(|k| crate::core::keymap::label(k)).unwrap_or_default())).collect();
-        let act_items = |n: usize| -> Vec<Item> { top(&acts, &q, |a| a.1.to_string(), n).into_iter().map(|a| Item { kind: "action", title: a.1.into(), sub: "Action".into(), path: None, line: None, action: Some(a.0), keys: a.2.clone(), sk: String::new() }).collect() };
-        let recent: Vec<String> = p.tabs.iter().rev().map(|t| t.path.clone()).collect();
-        let classes: Vec<Value> = o.syms.iter().filter(|s| CLASS_KINDS.contains(&s["kind"].as_str().unwrap_or(""))).cloned().collect();
-        let others: Vec<Value> = o.syms.iter().filter(|s| !CLASS_KINDS.contains(&s["kind"].as_str().unwrap_or(""))).cloned().collect();
-        match o.tab.as_str() {
-            "files" => file_items(&o.files, 50), "recent" => file_items(&recent, 50), "classes" => sym_items(&classes, 50), "symbols" => sym_items(&others, 50), "actions" => act_items(1000),
-            "text" => o.hits.iter().map(|h| Item { kind: "text", title: h["text"].as_str().unwrap_or("").into(), sub: format!("{}:{}", rel(h["path"].as_str().unwrap_or("")), h["line"]), path: h["path"].as_str().map(String::from), line: h["line"].as_u64().map(|x| x as usize), action: None, keys: String::new(), sk: String::new() }).collect(),
-            _ => if q.is_empty() { let mut v: Vec<Item> = file_items(&recent, 8).into_iter().map(|mut i| { i.sub = "Recent".into(); i }).collect(); v.extend(act_items(6)); v }
-                 else { let mut v = sym_items(&classes, 8); v.extend(file_items(&o.files, 15)); v.extend(sym_items(&others, 6)); v.extend(act_items(6)); v },
-        }
-    }
-    fn run_item(&mut self, it: Item, window: &mut Window, cx: &mut Context<Self>) {
-        self.overlay = None;
-        if let Some(p) = &it.path { self.open_file(p, window, cx); if let Some(l) = it.line { self.goto_line(p, l, window, cx); } }
-        if let Some(a) = it.action { self.run_keymap_action(a, window, cx); }
+        self.overlay = Some(Overlay { kind: kind.to_string(), input, tab: tab.to_string(), sel: if kind == "switcher" { self.saved.projects.iter().position(|p| Some(&p.id) == self.saved.active_id.as_ref()).unwrap_or(0) } else { 0 }, hits: vec![], sr: Default::default(), include: false, tasks, focus, fixed: false, scope: None, inputs: Default::default(), _subs: subs });
+        if kind == "search" { self.search_start(cx); }
         cx.notify();
     }
     pub fn run_action(&mut self, a: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -135,21 +65,23 @@ impl Workspace {
         }
         cx.notify();
     }
-    fn ov_key(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn ov_key(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(kind) = self.overlay.as_ref().map(|o| o.kind.clone()) else { return };
         if kind == "run" { if let Some(o) = self.overlay.as_mut() { let _ = o; } }
-        let n = match kind.as_str() { "search" => self.items(cx).len(), "switcher" => self.saved.projects.len() + 1, "run" => self.run_tasks_shown(cx).len(), _ => 0 };
+        let n = match kind.as_str() { "search" => self.search_len(), "switcher" => self.saved.projects.len() + 1, "run" => self.run_tasks_shown(cx).len(), "structure" | "problems" => self.lang_overlay_len(&kind, cx), _ => 0 };
         match key {
-            "up" => { if let Some(o) = self.overlay.as_mut() { o.sel = o.sel.saturating_sub(1); } }
-            "down" => { if let Some(o) = self.overlay.as_mut() { o.sel = (o.sel + 1).min(n.saturating_sub(1)); } }
-            "tab" | "shifttab" if kind == "search" => { if let Some(o) = self.overlay.as_mut() { let i = TABS.iter().position(|t| t.0 == o.tab).unwrap_or(0); o.tab = TABS[(i + if key == "tab" { 1 } else { TABS.len() - 1 }) % TABS.len()].0.to_string(); o.sel = 0; } self.search_text_later(cx); }
+            "up" => { if let Some(o) = self.overlay.as_mut() { o.sel = o.sel.saturating_sub(1); } self.search_moved(); }
+            "down" => { if let Some(o) = self.overlay.as_mut() { o.sel = (o.sel + 1).min(n.saturating_sub(1)); } self.search_moved(); }
+            "tab" | "shifttab" if kind == "search" => self.search_tab(key == "tab", window, cx),
             "enter" => match kind.as_str() {
-                "search" => { let sel = self.overlay.as_ref().map(|o| o.sel).unwrap_or(0); if let Some(it) = self.items(cx).get(sel).cloned() { self.run_item(it, window, cx); } }
+                "search" => self.search_enter(window, cx),
                 "switcher" => { let sel = self.overlay.as_ref().map(|o| o.sel).unwrap_or(0); self.switch_to(sel, cx); }
                 "commit" => self.do_commit(cx),
                 "gotoline" => { let v = self.overlay.as_ref().and_then(|o| o.input.as_ref()).map(|i| i.read(cx).value().to_string()).unwrap_or_default(); self.overlay = None;
                     let mut it = v.split(':'); let line: usize = it.next().and_then(|x| x.trim().parse().ok()).unwrap_or(0); let col: usize = it.next().and_then(|x| x.trim().parse().ok()).unwrap_or(1);
-                    if line > 0 { if let Some(p) = self.project().and_then(|p| p.active.clone()) { if let Some(d) = self.editors.docs.get(&p) { let st = d.state.clone(); st.update(cx, |s, cx| s.set_cursor_position(gpui_component::input::Position { line: (line - 1) as u32, character: (col.max(1) - 1) as u32 }, window, cx)); } } } }
+                    if line > 0 { self.nav_record(cx); if let Some(p) = self.project().and_then(|p| p.active.clone()) { if let Some(d) = self.editors.docs.get(&p) { let st = d.state.clone(); st.update(cx, |s, cx| s.set_cursor_position(gpui_component::input::Position { line: (line - 1) as u32, character: (col.max(1) - 1) as u32 }, window, cx)); } } } }
+                "structure" | "problems" => self.lang_overlay_enter(&kind, window, cx),
+                "pkgadd" | "pkgremove" => self.pkg_dialog_go(cx),
                 "rename" => { let v = self.overlay.as_ref().and_then(|o| o.input.as_ref()).map(|i| i.read(cx).value().trim().to_string()).unwrap_or_default(); self.overlay = None; if !v.is_empty() { self.do_rename(v, window, cx); } }
                 "run" => { let sel = self.overlay.as_ref().map(|o| o.sel).unwrap_or(0); if let Some(t) = self.run_tasks_shown(cx).get(sel).cloned() { self.pick_run(t, cx); } }
                 _ => {}
@@ -174,9 +106,8 @@ impl Workspace {
         let r = crate::core::files::commit(&root, &msg);
         match r { Ok(_) => { self.overlay = None; self.refresh_git(); self.review_nonce += 1; self.flash("Committed", cx); } Err(e) => self.flash(&e.chars().take(120).collect::<String>(), cx) }
     }
-    pub fn goto_line(&mut self, path: &str, line: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(d) = self.editors.docs.get(path) { let st = d.state.clone(); st.update(cx, |s, cx| { s.set_cursor_position(gpui_component::input::Position { line: line.saturating_sub(1) as u32, character: 0 }, window, cx); }); }
-    }
+    /// The cursor to a line (1-based) of an open file; a file of another machine on its way: there when it comes.
+    pub fn goto_line(&mut self, path: &str, line: usize, window: &mut Window, cx: &mut Context<Self>) { self.jump_in(path, crate::ui::lspui::Jump::At(line, 0), window, cx) }
 
     pub fn overlay_view(&mut self, t: &Theme, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         // a popup always fits the window (small laptop windows, the 1.1 zoom): below the top gap, with a margin at the bottom
@@ -187,7 +118,7 @@ impl Workspace {
         let o = self.overlay.as_ref()?; let kind = o.kind.clone(); let focus = o.focus.clone();
         let modal = |w: f32| div().w(px(w)).max_h(gpui_kit::relative(0.78)).bg(t.modal).border_1().border_color(t.bd2).rounded(px(16.)).shadow_lg().flex().flex_col().overflow_hidden();
         let inner: AnyElement = match kind.as_str() {
-            "search" => self.search_view(t, cx),
+            "search" => self.search_view(t, window, cx),
             "switcher" => {
                 let sel = o.sel; let active = self.saved.active_id.clone();
                 let rows = self.saved.projects.iter().enumerate().map(|(i, p)| { let working = p.sessions.iter().filter(|s| s.convo.status == crate::core::session::Status::Working).count();
@@ -213,11 +144,13 @@ impl Workspace {
                     .into_any_element()
             }
             "run" => self.run_picker_view(t, cx),
+            "pkgadd" | "pkgremove" => self.pkg_dialog_view(t, cx),
             "settings" => self.settings_view(t, window, cx),
             "remote" => self.remote_view(t, cx),
             "dbconn" => self.db_dialog_view(t, window, cx),
             "dkserver" => self.dk_dialog_view(t, cx),
             "webbm" => self.web_dialog_view(t, cx),
+            "structure" | "problems" | "lsphelpers" => self.lang_overlay_view(&kind, t, window, cx),
             "gotoline" | "rename" => { let inp = o.input.clone().unwrap(); let title = if kind == "gotoline" { "Go to Line" } else { "Rename" };
                 modal(420.).child(div().h(px(48.)).flex().items_center().px(px(16.)).border_b_1().border_color(t.bd).font_weight(FontWeight::SEMIBOLD).child(title))
                     .child(div().p(px(16.)).flex().flex_col().gap(px(10.)).child(Input::new(&inp)).child(div().text_size(px(12.5)).text_color(t.fa).child(if kind == "gotoline" { "Enter to go · Esc to close" } else { "Enter renames it everywhere (language server) · Esc to close" }))
@@ -235,39 +168,8 @@ impl Workspace {
             .child(div().on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| cx.stop_propagation()).child(inner)).into_any_element())
     }
 
-    fn search_view(&mut self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let items = self.items(cx); let o = self.overlay.as_ref().unwrap();
-        let (sel, tab, inp, loading, inc, nhits) = (o.sel, o.tab.clone(), o.input.clone().unwrap(), o.loading, o.include, o.hits.len());
-        let q = inp.read(cx).value().to_string();
-        let tabs = TABS.map(|(id, name)| div().id(SharedString::from(format!("stab-{id}"))).px(px(12.)).h(px(30.)).flex().items_center().rounded(px(8.)).text_size(px(13.)).when(id == tab, |d| d.bg(t.chip).text_color(t.tx)).when(id != tab, |d| d.text_color(t.mu).hover(|s| s.text_color(t.tx))).child(name)
-            .on_click(cx.listener(move |w, _, _, cx| { if let Some(o) = w.overlay.as_mut() { o.tab = id.to_string(); o.sel = 0; } w.search_text_later(cx); cx.notify(); })));
-        let glyph = |k: &str| match k { "class" => "C", "interface" => "I", "trait" => "T", "enum" => "E", "struct" => "S", "type" => "T", "mod" => "M", "function" => "ƒ", _ => "•" };
-        let rows = items.into_iter().enumerate().map(|(i, it)| { let it2 = it.clone();
-            div().id(SharedString::from(format!("sr-{i}"))).h(px(38.)).flex().items_center().gap(px(10.)).px(px(12.)).rounded(px(9.)).when(i == sel, |d| d.bg(t.sel))
-                .child(match it.kind { "file" => file_badge(it.path.as_deref().unwrap_or(""), 22.).into_any_element(), "sym" => div().w(px(22.)).h(px(16.)).rounded(px(5.)).bg(t.sel).text_color(t.blue).text_size(px(10.)).font_weight(FontWeight::BOLD).flex().items_center().justify_center().child(glyph(&it.sk)).into_any_element(), "text" => icon("search", 14., t.fa).into_any_element(), _ => icon("term", 16., t.blue).into_any_element() })
-                .child(div().max_w(gpui_kit::relative(0.6)).overflow_hidden().whitespace_nowrap().text_ellipsis().when(it.kind == "text", |d| d.font_family(MONO).text_size(px(13.))).child(it.title.clone()))
-                .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().text_size(px(12.5)).text_color(t.fa).child(it.sub.clone()))
-                .when(!it.keys.is_empty(), |d| d.child(kbd(t, it.keys.clone())))
-                .on_mouse_move(cx.listener(move |w, _, _, cx| { if let Some(o) = w.overlay.as_mut() { if o.sel != i { o.sel = i; cx.notify(); } } }))
-                .on_click(cx.listener(move |w, _, window, cx| w.run_item(it2.clone(), window, cx))) }).collect::<Vec<_>>();
-        let empty = rows.is_empty();
-        div().w(fit_w(760.)).max_h(ov_max(620.)).bg(t.modal).border_1().border_color(t.bd2).rounded(px(16.)).shadow_lg().flex().flex_col().overflow_hidden()
-            .child(div().h(px(52.)).flex().items_center().gap(px(10.)).px(px(16.)).border_b_1().border_color(t.bd).child(icon("search", 18., t.blue))
-                .when_some(self.overlay.as_ref().and_then(|o| o.scope.clone()), |d, sc| { let root = self.project().map(|p| p.root.clone()).unwrap_or_default(); d.child(div().id("scopechip").flex().items_center().gap(px(5.)).px(px(8.)).h(px(24.)).rounded(px(7.)).bg(t.chip).text_size(px(12.5)).text_color(t.mu).child(icon("folder", 12., t.mu)).child(sc.strip_prefix(&format!("{root}/")).unwrap_or(&sc).to_string()).child(icon("x", 11., t.mu)).on_click(cx.listener(|w, _, _, cx| { if let Some(o) = w.overlay.as_mut() { o.scope = None; } w.search_text_later(cx); cx.notify(); }))) })
-                .child(div().flex_1().child(Input::new(&inp).appearance(false))))
-            .child(div().flex().gap(px(4.)).px(px(10.)).py(px(6.)).border_b_1().border_color(t.bd).children(tabs))
-            .child(div().id("sr-list").flex_1().min_h(px(60.).min(ov_max(60.))).overflow_y_scroll().p(px(8.)).flex().flex_col().child(div().flex_none().flex().flex_col().gap(px(2.)).children(rows))
-                .when(empty, |d| d.child(div().p(px(14.)).text_color(t.mu).child(if tab == "text" && q.chars().count() < 2 { "Type at least 2 characters" } else { "No results" }))))
-            .child(div().flex().items_center().gap(px(16.)).px(px(14.)).py(px(8.)).border_t_1().border_color(t.bd).text_size(px(12.5)).text_color(t.mu)
-                .child(div().flex().gap(px(4.)).child(kbd(t, "↑↓")).child("navigate")).child(div().flex().gap(px(4.)).child(kbd(t, "⏎")).child("open")).child(div().flex().gap(px(4.)).child(kbd(t, "⇥")).child("next tab")).child(div().flex_1())
-                .when(loading, |d| d.child("indexing…")).when(tab == "text", |d| d.child(if nhits >= 300 { "first 300 matches".to_string() } else { format!("{nhits} matches") }))
-                .child(div().id("sr-inc").flex().items_center().gap(px(6.)).child(div().size(px(14.)).rounded(px(3.)).border_1().border_color(t.bd2).when(inc, |d| d.bg(t.blue))).child("Include vendor & ignored files")
-                    .on_click(cx.listener(|w, _, _, cx| { if let Some(o) = w.overlay.as_mut() { o.include = !o.include; o.loading = true; } w.index_project(cx); w.search_text_later(cx); cx.notify(); }))))
-            .into_any_element()
-    }
-
     /// A text field of the settings window; Enter or leaving it saves.
-    fn setting_input(&mut self, key: &str, ph: &str, init: String, save: fn(&mut Workspace, String), window: &mut Window, cx: &mut Context<Self>) -> Entity<InputState> {
+    pub(crate) fn setting_input(&mut self, key: &str, ph: &str, init: String, save: fn(&mut Workspace, String), window: &mut Window, cx: &mut Context<Self>) -> Entity<InputState> {
         if let Some(i) = self.overlay.as_ref().and_then(|o| o.inputs.get(key)) { return i.clone() }
         let ph = ph.to_string(); let inp = cx.new(|cx| { let mut s = InputState::new(window, cx).placeholder(ph); s.set_value(init, window, cx); s });
         let sub = cx.subscribe(&inp, move |w: &mut Workspace, st, ev: &InputEvent, cx| { if matches!(ev, InputEvent::PressEnter { .. } | InputEvent::Blur) { let v = st.read(cx).value().trim().to_string(); save(w, v); w.persist(); w.run_info.clear(); cx.notify(); } });
@@ -280,18 +182,13 @@ impl Workspace {
         let sec = self.overlay.as_ref().map(|o| o.tab.clone()).filter(|t| SETTINGS_TABS.iter().any(|x| x.0 == t)).unwrap_or("general".into());
         let jdk = self.setting_input("jdk", "auto-detected", st.java_home.clone(), |w, v| w.saved.settings.java_home = v, window, cx);
         let sdk = self.setting_input("sdk", "auto-detected", st.android_home.clone(), |w, v| w.saved.settings.android_home = v, window, cx);
-        let proj = self.project().map(|p| (p.name.clone(), p.java_home.clone().unwrap_or_default(), p.android_home.clone().unwrap_or_default()));
-        let pj = proj.clone().map(|(_, j, _)| self.setting_input("pjdk", if st.java_home.is_empty() { "same as all projects" } else { "same as all projects" }, j, |w, v| { if let Some(p) = w.project_mut() { p.java_home = Some(v).filter(|x| !x.is_empty()); } }, window, cx));
-        let ps = proj.clone().map(|(_, _, a)| self.setting_input("psdk", "same as all projects", a, |w, v| { if let Some(p) = w.project_mut() { p.android_home = Some(v).filter(|x| !x.is_empty()); } }, window, cx));
+        // (0.8.5) Settings → Runtimes: the project's runtimes (ui/pkgui.rs), then what all projects of this Mac use
+        let rt_rows = (sec == "runtimes").then(|| self.runtimes_view(t, window, cx)).unwrap_or_default();
         let root = self.project().map(|p| p.root.clone()).unwrap_or_default();
         // a project on another Mac: its servers are looked for there when a file opens (not here)
         let remote_root = crate::core::remote::is_remote(&root);
-        const LSPS: [(&str, &str); 4] = [("php", "PHP · Intelephense"), ("ts", "TypeScript / JavaScript"), ("py", "Python · Pyright"), ("rs", "Rust · rust-analyzer")];
-        // a project on another Mac: its servers are looked for there (asked once when Settings opens; None = not known yet)
-        let servers: Vec<(&str, &str, Option<String>)> = if remote_root {
-            if !self.remote.lsp.contains_key(&root) { self.remote.lsp.insert(root.clone(), None); crate::core::remote::lsp_status_async(&root); }
-            match self.remote.lsp.get(&root).cloned().flatten() { Some(st) => LSPS.iter().map(|(l, n)| (*l, *n, st.get(*l).cloned().flatten())).collect(), None => vec![] }
-        } else { LSPS.iter().map(|(l, n)| (*l, *n, crate::core::lsp::server_for(l, &root).err())).collect() };
+        // Settings → Language servers: every helper Tern knows, looked for where the project is (ui/langui.rs)
+        let helpers = (sec == "lsp").then(|| self.lsp_settings_rows(t, cx));
         macro_rules! seg { ($id:expr, $opts:expr, $cur:expr, $set:expr) => {{
             let cur = $cur; let mut d = div().flex().flex_wrap().items_center().p(px(2.)).rounded(px(9.)).bg(t.island2);
             for (v, l) in $opts { let on = cur == v; let v2 = v.clone(); d = d.child(div().id(SharedString::from(format!("{}-{}", $id, l))).cursor_pointer().h(px(26.)).px(px(12.)).flex().items_center().rounded(px(7.)).text_size(px(13.)).font_weight(FontWeight::MEDIUM).when(on, |d| d.bg(t.island).text_color(t.tx).shadow_sm()).when(!on, |d| d.text_color(t.mu)).child(l)
@@ -313,21 +210,20 @@ impl Workspace {
                 .child(div().w(px(176.)).flex_none().border_r_1().border_color(t.bd).p(px(8.)).flex().flex_col().gap(px(2.)).children(SETTINGS_TABS.iter().map(|(id, title)| { let on = sec == *id; let id2 = id.to_string();
                     div().id(SharedString::from(format!("set-tab-{id}"))).relative().child(probe(format!("set-tab-{id}"))).cursor_pointer().h(px(32.)).px(px(10.)).flex().items_center().rounded(px(8.)).text_size(px(13.5))
                         .when(on, |d| d.bg(t.sel).text_color(t.tx).font_weight(FontWeight::MEDIUM)).when(!on, |d| d.text_color(t.mu).hover(|s| s.bg(t.hover)))
-                        .child(title.to_string()).on_click(cx.listener(move |w, _, _, cx| { if let Some(o) = w.overlay.as_mut() { o.tab = id2.clone(); } cx.notify(); })) })))
+                        .child(title.to_string()).on_click(cx.listener(move |w, _, _, cx| { if id2 == "keymap" { w.keys.sc_found = None; } if let Some(o) = w.overlay.as_mut() { o.tab = id2.clone(); } cx.notify(); })) })))
             .child(div().id("set-body").relative().child(probe("set-body")).flex_1().min_w_0().min_h_0().overflow_y_scroll().overflow_x_hidden().px(px(24.)).pb(px(22.)).pt(px(14.)).flex().flex_col()
                 .child(div().mb(px(4.)).text_size(px(16.)).font_weight(FontWeight::SEMIBOLD).child(SETTINGS_TABS.iter().find(|x| x.0 == sec).map(|x| x.1).unwrap_or("")))
                 .when(sec == "general", |d| d.child(row("Theme", "", seg!("theme", [("dark".to_string(), "Dark"), ("light".to_string(), "Light")], st.theme.clone(), |w: &mut Workspace, v: String| { w.saved.settings.theme = v; let th = w.theme(); let _ = th; w.retheme = true; }).into_any_element())))
                 .when(sec == "general", |d| d.child(row("Auto-save", "Write changes to disk as you type, when switching away and before sending to Claude", seg!("autosave", onoff, st.auto_save, |w: &mut Workspace, v: bool| w.saved.settings.auto_save = v).into_any_element())))
                 .when(sec == "general", |d| d.child(row("Copy on select", "Claude chat & terminal, like the Claude Code CLI", seg!("cos", onoff, st.copy_on_select, |w: &mut Workspace, v: bool| w.saved.settings.copy_on_select = v).into_any_element())))
                 .when(sec == "general", |d| d.child(row("Editor font size", "", seg!("fs", [(12.0f32, "12"), (13., "13"), (14., "14"), (15., "15"), (16., "16"), (18., "18")], st.font_size, |w: &mut Workspace, v: f32| w.saved.settings.font_size = v).into_any_element())))
-                .when(sec == "editor", |d| d.child(row("Build memory", "Gradle and Xcode without the IDE. Auto = low-RAM on Macs under 12 GB (single-use JVM, capped heap, 2 workers)", seg!("bmode", [("auto".to_string(), "Auto"), ("low".to_string(), "Low RAM"), ("fast".to_string(), "Fast")], st.build_mode.clone(), |w: &mut Workspace, v: String| w.saved.settings.build_mode = v).into_any_element())))
-                .when(sec == "editor", |d| d.child(row("Parallel builds", "Android and iOS at the same time. Auto = only on Macs with 16 GB or more; otherwise they queue", seg!("pbuild", [("auto".to_string(), "Auto"), ("on".to_string(), "On"), ("off".to_string(), "Off")], st.parallel_builds.clone(), |w: &mut Workspace, v: String| w.saved.settings.parallel_builds = v).into_any_element())))
-                .when(sec == "editor", |d| d.child(row("JDK path", "Projects on this Mac. Empty = auto-detect (JAVA_HOME, Homebrew, Android Studio's bundled JDK)", div().w(px(300.)).max_w_full().child(Input::new(&jdk).small()).into_any_element())))
-                .when(sec == "editor", |d| d.child(row("Android SDK path", "Projects on this Mac. Empty = auto-detect (ANDROID_HOME, android/local.properties, ~/Library/Android/sdk)", div().w(px(300.)).max_w_full().child(Input::new(&sdk).small()).into_any_element())))
-                .when(sec == "editor", |d| d.when_some(proj.clone().zip(pj).zip(ps), |d, (((n, _, _), pj), ps)| d
-                    .child(row(&format!("JDK path · {n}"), if remote_root { "This project is on another Mac: a path on that Mac (its builds run there). Empty = found there automatically" } else { "Only this project (e.g. it needs JDK 17 while others use 21). Empty = use the setting above" }, div().w(px(300.)).max_w_full().child(Input::new(&pj).small()).into_any_element()))
-                    .child(row(&format!("Android SDK path · {n}"), if remote_root { "A path on the other Mac. Empty = found there automatically" } else { "Only this project. Empty = use the setting above" }, div().w(px(300.)).max_w_full().child(Input::new(&ps).small()).into_any_element()))))
                 .when(sec == "editor", |d| d.child(row("Reformat on save", "(Pint, Prettier, ruff/black, rustfmt when found in the project)", seg!("fos", onoff, st.format_on_save, |w: &mut Workspace, v: bool| w.saved.settings.format_on_save = v).into_any_element())))
+                .children(rt_rows)
+                .when(sec == "runtimes", |d| d.child(h3("All projects on this Mac")))
+                .when(sec == "runtimes", |d| d.child(row("Build memory", "Gradle and Xcode without the IDE. Auto = low-RAM on Macs under 12 GB (single-use JVM, capped heap, 2 workers)", seg!("bmode", [("auto".to_string(), "Auto"), ("low".to_string(), "Low RAM"), ("fast".to_string(), "Fast")], st.build_mode.clone(), |w: &mut Workspace, v: String| w.saved.settings.build_mode = v).into_any_element())))
+                .when(sec == "runtimes", |d| d.child(row("Parallel builds", "Android and iOS at the same time. Auto = only on Macs with 16 GB or more; otherwise they queue", seg!("pbuild", [("auto".to_string(), "Auto"), ("on".to_string(), "On"), ("off".to_string(), "Off")], st.parallel_builds.clone(), |w: &mut Workspace, v: String| w.saved.settings.parallel_builds = v).into_any_element())))
+                .when(sec == "runtimes", |d| d.child(row("JDK path", "Projects on this Mac without a JDK of their own (above). Empty = auto-detect (JAVA_HOME, Homebrew, Android Studio's bundled JDK)", div().w(px(300.)).max_w_full().child(Input::new(&jdk).small()).into_any_element())))
+                .when(sec == "runtimes", |d| d.child(row("Android SDK path", "Projects on this Mac without an Android SDK of their own (above). Empty = auto-detect (ANDROID_HOME, android/local.properties, ~/Library/Android/sdk)", div().w(px(300.)).max_w_full().child(Input::new(&sdk).small()).into_any_element())))
                 .when(sec == "general", |d| d.child(row("Interface size", "scales the whole IDE", seg!("zoom", [(0.95f32, "Small"), (1.1, "Comfortable"), (1.25, "Large"), (1.4, "Extra large")], st.ui_zoom, |w: &mut Workspace, v: f32| { w.saved.settings.ui_zoom = v; w.retheme = true; }).into_any_element())))
                 .when(sec == "general", |d| d.child(row("Chat text size", "", seg!("cs", [(13.0f32, "13"), (14., "14"), (15., "15"), (16., "16"), (18., "18")], st.chat_size, |w: &mut Workspace, v: f32| { w.saved.settings.chat_size = v; for u in w.panes_ui.values_mut() { u.ui_ver += 1; } }).into_any_element())))
                 .when(sec == "updates", |d| d.child(row(&format!("Tern {}", crate::core::update::current()), "New versions are checked at launch and every 4 hours; a card offers them, and Tern waits for Claude before restarting",
@@ -364,11 +260,9 @@ impl Workspace {
                             .child(btn(format!("snd-off-{k}"), "✕").on_click(cx.listener(move |w, _, _, cx| { crate::core::gitsound::forget(ev); w.saved.settings.sounds.set(ev, String::new()); w.persist(); cx.notify(); }))))
                         .child(btn(format!("snd-pick-{k}"), "Choose…").on_click(cx.listener(move |w, _, _, cx| w.pick_sound(ev, cx)))).into_any_element())
                 })))
-                .when(sec == "lsp", |d| d.child(div().pb(px(6.)).text_size(px(12.5)).text_color(t.fa).child(if remote_root { "Language servers give the editor its smarts for a language: completion, go to definition, hover info and error underlines. This project is on another Mac: these are the servers there, and Install puts one there." } else { "Language servers give the editor its smarts for a language: completion, go to definition, hover info and error underlines. Optional: without one a file still opens and edits normally. Each starts only when you open a file of its language." })))
-                .when(sec == "lsp" && remote_root && servers.is_empty(), |d| d.child(div().py(px(10.)).text_size(px(13.)).text_color(t.mu).child("Asking the other Mac…")))
-                .when(sec == "lsp", |d| d.children(servers.into_iter().map(|(l, n, miss)| row(n, "", match miss { None => div().flex().items_center().gap(px(8.)).text_size(px(13.)).text_color(t.mu).child(div().size(px(7.)).rounded(px(4.)).bg(t.green)).child("installed").into_any_element(),
-                    Some(_) => primary(t).id(SharedString::from(format!("inst-{l}"))).child("Install").on_click(cx.listener(move |w, _, _, cx| { let k = format!("{}::{l}", w.project().map(|p| p.root.clone()).unwrap_or_default()); w.overlay = None; w.install_lsp(&k, cx); })).into_any_element() }))))
-                .when(sec == "keymap", |d| d.child(self.shortcuts_view(t, cx)))
+                .when(sec == "lsp", |d| d.child(div().pb(px(6.)).text_size(px(12.5)).text_color(t.fa).child(if remote_root { "Language helpers (language servers) give the editor completion, go to definition, hover info, quick fixes and error underlines. This project is on another machine: these are the helpers there; Tern sets one up there the first time a file of its language opens (Install does it now). Off: never started for that language." } else { "Language helpers (language servers) give the editor completion, go to definition, hover info, quick fixes and error underlines. Each starts only when you open a file of its language, and Tern sets it up the first time (into ~/.tern/servers, never system-wide). Without one a file still opens and edits normally. Off: never started for that language." })))
+                .children(helpers)
+                .when(sec == "keymap", |d| d.child(self.shortcuts_view(t, window, cx)))
 ))
             .into_any_element()
     }
@@ -383,7 +277,7 @@ impl Workspace {
         if crate::core::remote::is_remote(&root) { crate::core::remote::run_info_async(&root, p.java_home.as_deref().unwrap_or(""), p.android_home.as_deref().unwrap_or("")); return }
         cx.spawn(async move |w, cx| {
             let r2 = root.clone();
-            let data = cx.background_executor().spawn(async move { (crate::core::files::run::project_info_impl(&r2), crate::core::files::run::toolchain_impl(&r2, &jh, &ah)) }).await;
+            let data = cx.background_executor().spawn(async move { (crate::core::files::run::project_info_impl(&r2), crate::core::runtimes::toolchain(&r2, &jh, &ah)) }).await;
             let _ = w.update(cx, |w, cx| { w.run_info.insert(root, data); cx.notify(); });
         }).detach();
     }
@@ -396,9 +290,11 @@ impl Workspace {
     fn run_tasks_shown(&self, cx: &App) -> Vec<crate::core::tasks::RunTask> {
         let q = self.overlay.as_ref().and_then(|o| o.input.as_ref()).map(|i| i.read(cx).value().to_string()).unwrap_or_default();
         let all = self.run_tasks();
-        if q.trim().is_empty() { all } else { top(&all, &q, |t| format!("{} {}", t.title, t.cmd), 60) }
+        if q.trim().is_empty() { return all }
+        let names: Vec<String> = all.iter().map(|t| format!("{} {}", t.title, t.cmd)).collect();
+        crate::core::findex::rank_names(&q, &names.iter().map(String::as_str).collect::<Vec<_>>(), 60).into_iter().filter_map(|i| all.get(i).cloned()).collect()
     }
-    fn pick_run(&mut self, t: crate::core::tasks::RunTask, cx: &mut Context<Self>) {
+    pub(crate) fn pick_run(&mut self, t: crate::core::tasks::RunTask, cx: &mut Context<Self>) {
         let tc = self.project().and_then(|p| self.run_info.get(&p.root)).map(|x| x.1.clone());
         let m = crate::core::tasks::missing_tools(&t, tc.as_ref());
         if !m.is_empty() { self.flash(&format!("Needs {} — see the hint below", m.iter().map(|x| x.0.clone()).collect::<Vec<_>>().join(", ")), cx); return }
@@ -449,31 +345,4 @@ impl Workspace {
 
 pub use crate::core::tasks::detect_tasks;
 
-impl Workspace {
-    /// Settings → Shortcuts: every action with its keys; Change (press the new keys), Clear, Reset, and Reset all.
-    fn shortcuts_view(&mut self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let changed = &self.saved.settings.shortcuts;
-        let rec = self.key_rec.clone();
-        let b = |id: String, label: &str| div().id(SharedString::from(id.clone())).relative().child(probe(id)).cursor_pointer().h(px(24.)).px(px(9.)).flex().items_center().rounded(px(7.)).bg(t.chip).text_size(px(12.)).text_color(t.tx).hover(|s| s.bg(t.hover)).child(label.to_string());
-        let mut col = div().flex().flex_col()
-            .child(div().flex().flex_wrap().items_center().gap(px(10.)).pb(px(8.)).border_b_1().border_color(t.bd)
-                .child(div().flex_1().min_w(px(200.)).text_size(px(12.5)).text_color(t.fa).child("Click Change, then press the new keys (⌘, ⌃ or ⌥ with a key, or an F-key). Esc cancels. ⇧⇧ opens Search everywhere."))
-                .when(!changed.is_empty(), |d| d.child(b("sc-reset-all".into(), &format!("Reset all ({})", changed.len())).on_click(cx.listener(|w, _, _, cx| w.reset_shortcut(None, cx))))));
-        for (i, a) in self.keymap.iter().enumerate() {
-            let is_changed = changed.contains_key(a.id);
-            let recording = rec.as_deref() == Some(a.id);
-            let (id1, id2, id3) = (a.id.to_string(), a.id.to_string(), a.id.to_string());
-            col = col.child(div().min_h(px(38.)).flex().flex_wrap().items_center().gap_x(px(10.)).gap_y(px(4.)).py(px(4.)).border_b_1().border_color(t.bd).text_size(px(13.))
-                .child(div().flex_1().min_w(px(180.)).flex().items_center().gap(px(6.)).child(a.title).when(is_changed, |d| d.child(div().size(px(6.)).rounded(px(3.)).bg(t.clay))))
-                .child(div().relative().child(probe(format!("sc-keys-{i}"))).flex().flex_wrap().gap(px(4.)).items_center()
-                    .when(recording, |d| d.child(div().px(px(8.)).h(px(22.)).flex().items_center().rounded(px(6.)).border_1().border_color(t.clay).text_color(t.clay).text_size(px(12.)).child("Press the new keys…")))
-                    .when(!recording && a.keys.is_empty(), |d| d.child(div().text_size(px(12.)).text_color(t.fa).child("none")))
-                    .when(!recording, |d| d.children(a.keys.iter().map(|k| kbd(t, crate::core::keymap::label(k))))))
-                .child(div().flex().gap(px(4.))
-                    .child(b(format!("sc-change-{i}"), if recording { "Cancel" } else { "Change" }).on_click(cx.listener(move |w, _, _, cx| { w.key_rec = if w.key_rec.as_deref() == Some(id1.as_str()) { None } else { Some(id1.clone()) }; cx.notify(); })))
-                    .when(!a.keys.is_empty() && !recording, |d| d.child(b(format!("sc-clear-{i}"), "Clear").on_click(cx.listener(move |w, _, _, cx| w.set_shortcut(&id2, None, cx)))))
-                    .when(is_changed && !recording, |d| d.child(b(format!("sc-reset-{i}"), "Reset").on_click(cx.listener(move |w, _, _, cx| w.reset_shortcut(Some(&id3), cx)))))));
-        }
-        col.into_any_element()
-    }
-}
+// Settings → Shortcuts: ui/keys.rs

@@ -856,7 +856,7 @@ fn settings_rows_hold_their_text(cx: &mut TestAppContext, width: f32) {
     frame(cx, h);
     let get = |k: &str| crate::ui::kit::PROBES.with(|p| p.borrow().get(k).copied()).unwrap_or_else(|| panic!("{k} not drawn"));
     let one_line = get("set-hint:Copy on select").size.height;
-    cx.update(|cx| ws.update(cx, |w, cx| { if let Some(o) = w.overlay.as_mut() { o.tab = "editor".into(); } cx.notify(); }));
+    cx.update(|cx| ws.update(cx, |w, cx| { if let Some(o) = w.overlay.as_mut() { o.tab = "runtimes".into(); } cx.notify(); }));
     clear_probes(); frame(cx, h);
     let long = get("set-hint:Build memory");
     assert!(long.size.height >= one_line * 1.8, "the long Build memory hint wraps and its box holds both lines: {long:?} vs one line {one_line:?}");
@@ -1560,6 +1560,8 @@ fn a_sound_can_be_chosen_for_a_git_moment_and_removed(cx: &mut TestAppContext) {
 /// the first one active, and the tree stayed empty).
 #[gpui_kit::test]
 fn switching_projects_shows_the_other_projects_files(cx: &mut TestAppContext) {
+    // the window queue is shared: tests that read it (wait_for pumps it) take turns
+    let _q = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut st = state(json!([{"kind":"user","text":"hi"}]), json!({}));
     let other = std::env::temp_dir().join(format!("tern-uitest-proj2-{}", std::process::id())); std::fs::create_dir_all(other.join("src")).unwrap();
     std::fs::write(other.join("main.rs"), "fn main() {}\n").unwrap(); std::fs::write(other.join("src/lib.rs"), "\n").unwrap();
@@ -2289,6 +2291,8 @@ fn a_codespace_is_started_set_up_and_connected_in_one_tap(cx: &mut TestAppContex
 /// show. The device flow's two requests go to github.com, never with a client secret.
 #[gpui_kit::test]
 fn signing_in_with_github_shows_the_code_and_keeps_the_token(cx: &mut TestAppContext) {
+    // the window queue is shared: tests that read it (wait_for pumps it) take turns
+    let _q = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _gg = crate::core::codespaces::GH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let d = std::env::temp_dir().join(format!("tern-gh-signin-{}", std::process::id()));
     let gh = fake_github(&d, r#"
@@ -2327,6 +2331,8 @@ fn signing_in_with_github_shows_the_code_and_keeps_the_token(cx: &mut TestAppCon
 /// "Sign in with GitHub" shows again, never an error with no way out.
 #[gpui_kit::test]
 fn a_revoked_github_sign_in_offers_signing_in_again(cx: &mut TestAppContext) {
+    // the window queue is shared: tests that read it (wait_for pumps it) take turns
+    let _q = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _gg = crate::core::codespaces::GH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let d = std::env::temp_dir().join(format!("tern-gh-revoked-{}", std::process::id()));
     let gh = fake_github(&d, r#"
@@ -2635,6 +2641,9 @@ fn shortcuts_can_be_changed_and_reset(cx: &mut TestAppContext) {
     frame(cx, h);
     cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.open_overlay("settings", window, cx))).unwrap();
     frame(cx, h); click(cx, h, "set-tab-keymap");
+    // (found by name: the list starts under the preset and search controls)
+    cx.update_window(h, |_, window, cx| { let i = ws.read(cx).overlay.as_ref().and_then(|o| o.inputs.get("keysearch").cloned()).expect("the search box"); i.update(cx, |s, cx| s.set_value("Go to Line", window, cx)); }).unwrap();
+    frame(cx, h);
     let keys = |cx: &mut TestAppContext, id: &str| cx.read(|cx| ws.read(cx).keymap.iter().find(|a| a.id == id).unwrap().keys.clone());
     assert_eq!(keys(cx, "GotoLine"), vec!["meta+l"]);
     let i = cx.read(|cx| ws.read(cx).keymap.iter().position(|a| a.id == "GotoLine").unwrap());
@@ -2670,8 +2679,10 @@ fn language_servers_of_a_remote_project_are_the_other_macs(cx: &mut TestAppConte
     frame(cx, h);
     cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.open_overlay("settings", window, cx))).unwrap();
     frame(cx, h); click(cx, h, "set-tab-lsp");
-    wait_for(cx, h, "the other Mac's servers", |_| crate::ui::kit::PROBES.with(|p| p.borrow().contains_key("set-ctl:PHP · Intelephense")));
-    assert!(crate::ui::kit::PROBES.with(|p| p.borrow().contains_key("set-ctl:Rust · rust-analyzer")), "all four languages");
+    wait_for(cx, h, "the other Mac's servers", |_| crate::ui::kit::PROBES.with(|p| p.borrow().contains_key("lsp-state-php")));
+    // (0.8.4) every helper Tern knows, as that Mac has them, each with Install and On / Off
+    for g in ["rs", "ts", "go", "java", "c", "laravel"] { assert!(crate::ui::kit::PROBES.with(|p| p.borrow().contains_key(&format!("lsp-state-{g}"))), "{g}"); }
+    assert!(crate::ui::kit::PROBES.with(|p| p.borrow().contains_key("lsp-off-php")));
     let _ = std::fs::remove_dir_all(&home.dir);
 }
 
@@ -5849,6 +5860,8 @@ fn recheck_072_the_trees_header_keeps_its_buttons_in_a_narrow_tree(cx: &mut Test
 /// inside the page's area while the page shows?
 #[gpui_kit::test]
 fn review_073_the_sign_in_card_is_not_under_the_page(cx: &mut TestAppContext) {
+    // the window queue is shared: tests that read it (wait_for pumps it) take turns
+    let _q = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _gg = crate::core::codespaces::GH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let d = std::env::temp_dir().join(format!("tern-rv073-card-{}", std::process::id()));
     let gh = fake_github(&d, r#"
@@ -5976,6 +5989,8 @@ fn claude_asks_before_making_a_codespace(cx: &mut TestAppContext) {
 /// is refused the button shows: the release's own test.)
 #[gpui_kit::test]
 fn review_073_a_refused_sign_in_on_connect_offers_signing_in_again(cx: &mut TestAppContext) {
+    // the window queue is shared: tests that read it (wait_for pumps it) take turns
+    let _q = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _gg = crate::core::codespaces::GH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let d = std::env::temp_dir().join(format!("tern-rv073-refused-{}", std::process::id()));
     let gh = fake_github(&d, r#"
@@ -7393,4 +7408,921 @@ fn a_form_for_a_variable_sends_its_value_to_the_machine_only(cx: &mut TestAppCon
     // the field is emptied, or gone with its form (inputs of answered forms are pruned)
     assert!(cx.read(|cx| ws.read(cx).vars.inputs.get(&format!("{id}:JIRA_TOKEN")).map(|i| i.read(cx).value().to_string())).unwrap_or_default().is_empty(), "the field is emptied");
     crate::core::remote::drop_link(&home.id); let _ = crate::core::remote::take_ui();
+}
+
+// ---------------------------------------------------------------------- 0.8.2: language features (plans/ide-audit.md §3)
+
+fn lsp_proj(name: &str, files: &[(&str, &str)]) -> (serde_json::Value, String) {
+    let dir = std::env::temp_dir().join(format!("tern-ui-lsp-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir); std::fs::create_dir_all(&dir).unwrap();
+    let root = std::fs::canonicalize(&dir).unwrap().to_string_lossy().to_string();
+    for (f, t) in files { let p = format!("{root}/{f}"); std::fs::create_dir_all(std::path::Path::new(&p).parent().unwrap()).unwrap(); std::fs::write(&p, t).unwrap(); }
+    let mut st = state(json!([]), json!({})); st["projects"][0]["root"] = json!(root);
+    (st, root)
+}
+/// The stand-in language server for every language of this window (UI tests start no real one).
+fn with_fake_lsp(cx: &mut TestAppContext, ws: &Entity<Workspace>, name: &str) -> std::path::PathBuf {
+    let bin = crate::core::lsp::fake::server(name);
+    // its answers come from the reader threads of a real process
+    cx.executor().allow_parking();
+    cx.update(|cx| ws.update(cx, |w, _| *w.lsp.test_bin.lock().unwrap() = Some(bin.clone())));
+    bin
+}
+fn caret_to(cx: &mut TestAppContext, h: AnyWindowHandle, ws: &Entity<Workspace>, path: &str, o: usize) {
+    let path = path.to_string();
+    cx.update_window(h, |_, window, cx| { let s = ws.read(cx).editors.docs[&path].state.clone(); s.update(cx, |x, cx| { x.focus(window, cx); x.set_selected_range(o..o, cx); }); }).unwrap();
+    frame(cx, h);
+}
+fn caret_line(cx: &mut TestAppContext, ws: &Entity<Workspace>, path: &str) -> u32 { cx.read(|cx| ws.read(cx).editors.docs[path].state.read(cx).cursor_position().line) }
+
+/// Audit 3.F: Rename (⇧F6) sent the editor's text to the language server, then applied the offsets it answered to
+/// the text on DISK and wrote it: with unsaved edits above, the wrong characters were replaced (and the edits lost).
+/// Its box was filled from the disk too, slicing the line at the server's character count as a byte index: a line
+/// with several non-ASCII characters before the name made Tern crash on ⇧F6. Now: the name comes from the editor,
+/// open files are changed in their editor (unsaved edits kept, nothing written behind it), the others on disk.
+#[gpui_kit::test]
+fn rename_changes_the_editor_text_and_never_crashes_on_accents(cx: &mut TestAppContext) {
+    // the window queue is shared: tests that read it (wait_for pumps it) take turns
+    let _q = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let a_text = "<?php\nfunction total() { return 1; }\n$msg = \"üüüüüüüü\"; total();\n";
+    let (mut st, root) = lsp_proj("rename", &[("a.php", a_text), ("lib/b.php", "<?php\necho total();\n")]);
+    let (a, b) = (format!("{root}/a.php"), format!("{root}/lib/b.php"));
+    st["settings"]["autoSave"] = json!(false);
+    let (h, ws) = open(cx, st);
+    let bin = with_fake_lsp(cx, &ws, "rename");
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.open_file(&a, window, cx))).unwrap();
+    frame(cx, h); frame(cx, h);
+    // (the server starts in the background: the window gives it the open files when it runs)
+    wait_for(cx, h, "the open file in the server", |_| crate::core::lsp::fake::log(&bin).iter().any(|m| m["m"] == "textDocument/didOpen"));
+    // unsaved edits above the name: every position on disk is off now
+    caret_to(cx, h, &ws, &a, 0); input(cx, h, "// a note\n");
+    let t = ed(cx, &ws, &a); assert!(t.starts_with("// a note\n<?php"), "{t:?}");
+    caret_to(cx, h, &ws, &a, t.rfind("total").unwrap() + 2);
+    press(cx, h, "shift-f6");
+    let name = cx.read(|cx| ws.read(cx).overlay.as_ref().filter(|o| o.kind == "rename").and_then(|o| o.input.as_ref()).map(|i| i.read(cx).value().to_string()));
+    assert_eq!(name.as_deref(), Some("total"), "the Rename box has the name under the cursor");
+    cx.update_window(h, |_, window, cx| { let i = ws.read(cx).overlay.as_ref().and_then(|o| o.input.clone()).unwrap(); i.update(cx, |s, cx| s.set_value("sum", window, cx)); }).unwrap();
+    click(cx, h, "ov-ok");
+    wait_for(cx, h, "the rename", |_| std::fs::read_to_string(&b).unwrap() == "<?php\necho sum();\n");
+    wait_for(cx, h, "the rename in the editor", |cx| ed(cx, &ws, &a).contains("function sum()"));
+    let (shown, disk, dirty) = (ed(cx, &ws, &a), std::fs::read_to_string(&a).unwrap(), cx.read(|cx| ws.read(cx).editors.is_dirty(&a, cx)));
+    let _ = std::fs::remove_dir_all(&root); let _ = std::fs::remove_dir_all(bin.parent().unwrap());
+    assert_eq!(shown, "// a note\n<?php\nfunction sum() { return 1; }\n$msg = \"üüüüüüüü\"; sum();\n", "renamed in the editor, the unsaved note kept");
+    assert_eq!(disk, a_text, "the open file is not written behind its editor");
+    assert!(dirty, "the editor's change is unsaved, like any edit");
+}
+
+/// Audit 3.A, 3.B, 3.C: diagnostics of a file in a `[id]` / accented folder show (the server's URI is decoded); a
+/// closed tab is closed in the server (didClose); after the idle stop (or a crash) the open tabs work again: the next
+/// go to definition starts the server again and every open tab is opened in it (they kept the dead one before).
+#[gpui_kit::test]
+fn open_tabs_work_again_after_the_server_stopped(cx: &mut TestAppContext) {
+    // the window queue is shared: tests that read it (wait_for pumps it) take turns
+    let _q = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let at = "<?php\n\nfunction greet() {}\n\ngreet();\n";
+    let (mut st, root) = lsp_proj("stopped", &[("Dév [id]/a.php", at), ("Dév [id]/b.php", "<?php\necho 1;\n")]);
+    let (a, b) = (format!("{root}/Dév [id]/a.php"), format!("{root}/Dév [id]/b.php"));
+    st["projects"][0]["tabs"] = json!([{"path": b}, {"path": a}]); st["projects"][0]["active"] = json!(a);
+    let (h, ws) = open(cx, st);
+    let bin = with_fake_lsp(cx, &ws, "stopped");
+    frame(cx, h);
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { w.open_file(&b, window, cx); w.open_file(&a, window, cx); })).unwrap();
+    frame(cx, h);
+    wait_for(cx, h, "the server's errors under the file", |cx| cx.read(|cx| ws.read(cx).editors.docs[&a].state.read(cx).diagnostics().is_some_and(|d| !d.is_empty())));
+    // a tab closes: closed in the server
+    let uri_b = crate::core::lsp::uri_of(&b);
+    cx.update(|cx| ws.update(cx, |w, cx| w.close_tab(&b, cx)));
+    crate::core::lsp::fake::wait(&bin, "didClose", |l| l.iter().any(|m| m["m"] == "textDocument/didClose" && m["uri"] == uri_b.as_str()));
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { w.open_file(&b, window, cx); w.open_file(&a, window, cx); })).unwrap();
+    frame(cx, h);
+    // 10 minutes in another project: its servers stop
+    cx.update(|cx| ws.update(cx, |w, _| w.lsp.stop_root(Some(&root))));
+    for _ in 0..50 { if crate::core::lsp::fake::log(&bin).iter().any(|m| m["m"] == "exit") { break } std::thread::sleep(std::time::Duration::from_millis(20)); }
+    // back: go to definition in the open tab (what ⌘-click does)
+    caret_to(cx, h, &ws, &a, at.rfind("greet").unwrap() + 1);
+    cx.update_window(h, |_, window, cx| window.dispatch_action(Box::new(gpui_component::input::GoToDefinition), cx)).unwrap();
+    wait_for(cx, h, "the definition", |cx| caret_line(cx, &ws, &a) == 2);
+    let l = crate::core::lsp::fake::wait(&bin, "both open tabs again", |l| { let i = l.iter().rposition(|m| m["m"] == "initialize").unwrap_or(0); l.iter().filter(|m| m["m"] == "initialize").count() == 2 && [&a, &b].iter().all(|p| l[i..].iter().any(|m| m["m"] == "textDocument/didOpen" && m["uri"] == crate::core::lsp::uri_of(p).as_str())) });
+    let _ = l; let _ = std::fs::remove_dir_all(&root); cx.update(|cx| ws.update(cx, |w, _| w.lsp.stop_root(None))); let _ = std::fs::remove_dir_all(bin.parent().unwrap());
+}
+
+/// Audit 3.E: Back / Forward kept one place per FILE: a jump lower in the same file (Go to Line, a definition, a
+/// search hit, a usage) could not be undone with ⌘⌥←.
+#[gpui_kit::test]
+fn back_and_forward_follow_jumps_inside_one_file(cx: &mut TestAppContext) {
+    let text: String = (1..=60).map(|i| format!("line {i}\n")).collect();
+    let (h, ws, path) = open_editor_with(cx, &text);
+    press(cx, h, "cmd-l"); frame(cx, h);
+    cx.update_window(h, |_, window, cx| { let i = ws.read(cx).overlay.as_ref().and_then(|o| o.input.clone()).expect("Go to Line"); i.update(cx, |s, cx| s.set_value("40", window, cx)); }).unwrap();
+    click(cx, h, "ov-ok");
+    assert_eq!(caret_line(cx, &ws, &path), 39);
+    press(cx, h, "cmd-alt-left");
+    assert_eq!(caret_line(cx, &ws, &path), 0, "Back: where Go to Line started");
+    press(cx, h, "cmd-alt-right");
+    assert_eq!(caret_line(cx, &ws, &path), 39, "Forward: line 40 again");
+}
+
+/// Audit 3.G / 3.H / 3.I: ⌘B without a language server read the whole project on the window's thread, and with
+/// several matches opened the Symbols tab, which leaves classes out ("No results" for a class defined twice). Now
+/// every definition is listed (found off the window's thread); one opens, and Back comes back from it.
+#[gpui_kit::test]
+fn cmd_b_without_a_server_lists_every_definition(cx: &mut TestAppContext) {
+    // the window queue is shared: tests that read it (wait_for pumps it) take turns
+    let _q = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let main = "<?php\nfunction helper() {}\n\n\n\n\n\n\n\n\n$u = new User();\nhelper();\n";
+    let (mut st, root) = lsp_proj("defs", &[("main.php", main), ("app/User.php", "<?php\nnamespace App;\nclass User {}\n"), ("legacy/User.php", "<?php\nclass User {}\n")]);
+    let m = format!("{root}/main.php");
+    st["projects"][0]["tabs"] = json!([{"path": m}]); st["projects"][0]["active"] = json!(m);
+    let (h, ws) = open(cx, st); frame(cx, h); frame(cx, h);
+    // a function of this file: opened at it; Back comes back
+    caret_to(cx, h, &ws, &m, main.rfind("helper").unwrap() + 1);
+    press(cx, h, "cmd-b");
+    wait_for(cx, h, "the function", |cx| caret_line(cx, &ws, &m) == 1);
+    press(cx, h, "cmd-alt-left");
+    assert_eq!(caret_line(cx, &ws, &m), 11, "Back after a jump inside the file");
+    // a class defined twice: both, to choose from
+    caret_to(cx, h, &ws, &m, main.find("User").unwrap() + 1);
+    press(cx, h, "cmd-b");
+    wait_for(cx, h, "the list", |cx| cx.read(|cx| ws.read(cx).overlay.as_ref().is_some_and(|o| o.hits.len() == 2)));
+    let hits = cx.read(|cx| ws.read(cx).overlay.as_ref().map(|o| o.hits.clone()).unwrap());
+    let _ = std::fs::remove_dir_all(&root);
+    assert!(hits.iter().any(|x| x["path"].as_str().unwrap().ends_with("app/User.php") && x["line"] == 3 && x["text"] == "class User {}"), "{hits:?}");
+    assert!(hits.iter().any(|x| x["path"].as_str().unwrap().ends_with("legacy/User.php")), "{hits:?}");
+}
+
+/// Audit 3 Remote: a jump into a file of another machine that was not open yet (definition, search hit, symbol,
+/// usage, Back) opened it at line 1: the place was asked for before the file had come.
+#[gpui_kit::test]
+fn a_jump_into_a_remote_file_lands_on_its_line(cx: &mut TestAppContext) {
+    let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let home = crate::core::remote::testkit::home("lsp-jump", "/usr/bin/false");
+    let text: String = (1..=50).map(|i| format!("x{i} = {i}\n")).collect();
+    std::fs::write(home.dir.join("big.py"), &text).unwrap();
+    let mut st = state(json!([{"kind":"user","text":"hi"}]), json!({}));
+    let root = crate::core::remote::join(&home.id, &home.dir.to_string_lossy());
+    st["projects"][0]["root"] = json!(root);
+    let (h, ws) = open(cx, st); frame(cx, h);
+    let f = format!("{root}/big.py");
+    // what a search hit, a symbol and a usage do: open the file, then go to the line
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { w.open_file(&f, window, cx); w.goto_line(&f, 30, window, cx); })).unwrap();
+    wait_for(cx, h, "the file of the other machine", |cx| cx.read(|cx| ws.read(cx).editors.docs.contains_key(&f)));
+    frame(cx, h);
+    let line = caret_line(cx, &ws, &f);
+    crate::core::remote::drop_link(&home.id); let _ = crate::core::remote::take_ui(); let _ = std::fs::remove_dir_all(&home.dir);
+    assert_eq!(line, 29, "opened at line 30");
+}
+
+/// Audit 7 / 3.K: every frame compared (and copied) the whole text of every open tab to know if it is unsaved, and
+/// Settings looked for every language server (rustup for Rust) at every redraw.
+#[gpui_kit::test]
+fn redraws_do_not_copy_tabs_or_look_for_servers(cx: &mut TestAppContext) {
+    let big: String = (0..120_000).map(|i| format!("line number {i}\n")).collect();
+    let (h, ws, path) = open_editor_with(cx, &big);
+    let t0 = std::time::Instant::now();
+    for _ in 0..300 { assert!(!cx.read(|cx| ws.read(cx).editors.is_dirty(&path, cx))); }
+    let took = t0.elapsed();
+    input(cx, h, "x");
+    assert!(cx.read(|cx| ws.read(cx).editors.is_dirty(&path, cx)), "an edit counts");
+    press(cx, h, "cmd-z");
+    assert!(!cx.read(|cx| ws.read(cx).editors.is_dirty(&path, cx)), "undone: saved again");
+    assert!(took < std::time::Duration::from_millis(60), "300 looks at a 2 MB tab took {took:?}");
+    // Settings, General: drawn again and again, no server looked for; Language servers: once each
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.open_overlay("settings", window, cx))).unwrap();
+    let n0 = crate::core::lsp::LOOKED.with(|c| c.get());
+    for _ in 0..10 { frame(cx, h); }
+    assert_eq!(crate::core::lsp::LOOKED.with(|c| c.get()), n0, "General looks for no language server");
+    click(cx, h, "set-tab-lsp");
+    for _ in 0..10 { frame(cx, h); }
+    assert!(crate::core::lsp::LOOKED.with(|c| c.get()) - n0 <= 4, "once per language, not per redraw");
+}
+
+// ---------------------------------------------------------------------- 0.8.2: Search Everywhere, Find / Replace in Files
+/// A project of its own (files written), its tabs open, auto-save off.
+fn sx_project(name: &str, files: &[(&str, &str)], tabs: &[&str]) -> (String, serde_json::Value) {
+    let d = std::env::temp_dir().join(format!("tern-uitest-sx-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    for (p, t) in files { let f = d.join(p); std::fs::create_dir_all(f.parent().unwrap()).unwrap(); std::fs::write(f, t).unwrap(); }
+    let root = std::fs::canonicalize(&d).unwrap().to_string_lossy().to_string();
+    let mut st = state(json!([]), json!({}));
+    st["projects"][0]["root"] = json!(root);
+    st["projects"][0]["tabs"] = json!(tabs.iter().map(|t| json!({"path": format!("{root}/{t}")})).collect::<Vec<_>>());
+    if let Some(t) = tabs.last() { st["projects"][0]["active"] = json!(format!("{root}/{t}")); }
+    st["settings"]["autoSave"] = json!(false);
+    (root, st)
+}
+/// Time passes (the popup asks again, pages come) until `f` holds.
+fn sx_wait(cx: &mut TestAppContext, h: AnyWindowHandle, ws: &Entity<Workspace>, what: &str, f: impl Fn(&Workspace, &gpui_kit::App) -> bool) {
+    for _ in 0..300 { cx.executor().advance_clock(std::time::Duration::from_millis(60)); cx.run_until_parked(); frame(cx, h); if cx.read(|cx| f(ws.read(cx), cx)) { return } std::thread::sleep(std::time::Duration::from_millis(10)); }
+    let rows = cx.read(|cx| ws.read(cx).overlay.as_ref().map(|o| o.sr.rows.iter().map(|r| r.title.clone()).collect::<Vec<_>>()));
+    panic!("waited for {what}; rows: {rows:?}");
+}
+fn sx_rows(cx: &mut TestAppContext, ws: &Entity<Workspace>) -> Vec<(String, String)> { cx.read(|cx| ws.read(cx).overlay.as_ref().map(|o| o.sr.rows.iter().map(|r| (r.kind.to_string(), r.title.clone())).collect()).unwrap_or_default()) }
+fn sx_mods(cx: &mut TestAppContext, h: AnyWindowHandle, shift: bool) {
+    cx.update_window(h, |_, window, cx| { window.dispatch_event(gpui_kit::PlatformInput::ModifiersChanged(gpui_kit::ModifiersChangedEvent { modifiers: gpui_kit::Modifiers { shift, ..Default::default() }, capslock: Default::default() }), cx); }).unwrap();
+    cx.run_until_parked();
+}
+
+/// Audit 2026-12 bug 8: ⇧⇧ opened Search Everywhere while typing two capitals with separate Shift presses (`IO`, `PDO`)
+/// in the editor or the terminal (only the time between two Shift presses was looked at).
+#[gpui_kit::test]
+fn sx_search_everywhere_opens_only_on_a_lone_double_shift(cx: &mut TestAppContext) {
+    let (h, ws, path) = open_editor_with(cx, "x\n");
+    sx_mods(cx, h, true); press(cx, h, "shift-i"); sx_mods(cx, h, false);
+    sx_mods(cx, h, true); press(cx, h, "shift-o"); sx_mods(cx, h, false);
+    let typing = cx.read(|cx| ws.read(cx).overlay.as_ref().map(|o| o.kind.clone()));
+    sx_mods(cx, h, true); sx_mods(cx, h, false); sx_mods(cx, h, true); sx_mods(cx, h, false);
+    let lone = cx.read(|cx| ws.read(cx).overlay.as_ref().map(|o| o.kind.clone()));
+    let _ = std::fs::remove_file(&path);
+    assert_eq!(typing, None, "typing two capitals opened Search Everywhere");
+    assert_eq!(lone.as_deref(), Some("search"), "a lone Shift twice opens it");
+}
+
+/// Audit 2026-12 bug 11: Find in Files was ⌃⇧F; ⌘⇧F (PhpStorm's and VS Code's key) in the editor opened the file's own
+/// Replace bar ("search in the project does not work"). ⌘⇧R is Replace in Files.
+#[gpui_kit::test]
+fn sx_cmd_shift_f_opens_find_in_files_and_cmd_shift_r_replace_in_files(cx: &mut TestAppContext) {
+    let (h, ws, path) = open_editor_with(cx, "const needle = 1;\n");
+    cx.update_window(h, |_, window, cx| { let s = ws.read(cx).editors.docs[&path].state.clone(); s.update(cx, |x, cx| { x.focus(window, cx); x.set_selected_range(6..12, cx); }); }).unwrap();
+    press(cx, h, "cmd-shift-f");
+    let (kind, tab, q) = cx.read(|cx| ws.read(cx).overlay.as_ref().map(|o| (o.kind.clone(), o.tab.clone(), o.input.as_ref().map(|i| i.read(cx).value().to_string()).unwrap_or_default())).unwrap_or_default());
+    press(cx, h, "escape");
+    cx.update_window(h, |_, window, cx| { let s = ws.read(cx).editors.docs[&path].state.clone(); s.update(cx, |x, cx| x.focus(window, cx)); }).unwrap();
+    press(cx, h, "cmd-shift-r");
+    let rep = cx.read(|cx| ws.read(cx).overlay.as_ref().map(|o| (o.tab.clone(), o.sr.replacing)));
+    let text = ed(cx, &ws, &path);
+    let _ = std::fs::remove_file(&path);
+    assert_eq!((kind.as_str(), tab.as_str()), ("search", "text"), "⌘⇧F opens Find in Files");
+    assert_eq!(q, "needle", "the selection is what to find");
+    assert_eq!(rep, Some(("text".to_string(), true)), "⌘⇧R opens Replace in Files");
+    assert_eq!(text, "const needle = 1;\n");
+}
+
+/// Audit 2026-12 bugs 1, 3 and 10: Find in Files said "No results" while working, the column was a byte offset of the
+/// lowercased line, and a hit opened at column 0 with nothing selected. Now: matches grouped by file, the match selected.
+#[gpui_kit::test]
+fn sx_find_in_files_groups_by_file_and_opens_at_the_match(cx: &mut TestAppContext) {
+    let (root, st) = sx_project("find", &[("a.txt", "İİİ needle here\n"), ("b/c.txt", "x\nno\n  needle twice Needle\n"), ("b/d.txt", "nothing\n")], &[]);
+    let (h, ws) = open(cx, st); frame(cx, h);
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.run_keymap_action("FindInPath", window, cx))).unwrap();
+    frame(cx, h);
+    input(cx, h, "needle");
+    let busy = cx.read(|cx| ws.read(cx).overlay.as_ref().map(|o| o.sr.searching || !o.sr.done).unwrap_or(false));
+    sx_wait(cx, h, &ws, "the search", |w, _| w.overlay.as_ref().is_some_and(|o| o.sr.done && o.sr.hits.len() == 3));
+    let rows = sx_rows(cx, &ws);
+    let a = cx.read(|cx| ws.read(cx).overlay.as_ref().unwrap().sr.hits.iter().find(|h| h.path.ends_with("/a.txt")).map(|h| (h.col, h.len)));
+    assert!(busy, "while it works the popup says Searching…, not No results");
+    assert_eq!(rows.iter().filter(|r| r.0 == "group").count(), 2, "{rows:?}");
+    assert_eq!(a, Some((5, 6)), "the column counts characters");
+    let i = cx.read(|cx| ws.read(cx).overlay.as_ref().unwrap().sr.rows.iter().position(|r| r.kind == "text" && r.path.as_deref().is_some_and(|p| p.ends_with("/a.txt")))).unwrap();
+    click(cx, h, &format!("sr-{i}"));
+    let file = format!("{root}/a.txt");
+    let sel = cx.read(|cx| ws.read(cx).editors.docs.get(&file).map(|d| d.state.read(cx).selected_value().to_string()));
+    let _ = std::fs::remove_dir_all(&root);
+    assert_eq!(sel.as_deref(), Some("needle"), "the match is selected in the opened file");
+}
+
+/// Audit 2026-12 bug 9: Enter before the project was read ran whatever the list had then: `move` + Enter ran Move Line Up
+/// on the open file. Now Enter waits for the answer to what was typed and opens its first row.
+#[gpui_kit::test]
+fn sx_enter_before_the_answer_never_runs_an_action_it_did_not_show(cx: &mut TestAppContext) {
+    let (root, st) = sx_project("enter", &[("notes/move.txt", "x\n"), ("src/a.ts", "one\ntwo\n")], &["src/a.ts"]);
+    let (h, ws) = open(cx, st); frame(cx, h); frame(cx, h);
+    let a = format!("{root}/src/a.ts");
+    cx.update_window(h, |_, window, cx| { let s = ws.read(cx).editors.docs[&a].state.clone(); s.update(cx, |x, cx| { x.focus(window, cx); x.set_selected_range(5..5, cx); }); }).unwrap();
+    // all at once, before anything answered: open, type, Enter
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| {
+        w.open_overlay("search", window, cx);
+        let i = w.overlay.as_ref().and_then(|o| o.input.clone()).unwrap();
+        i.update(cx, |s, cx| s.set_value("move", window, cx)); w.search_changed(cx);
+        w.ov_key("enter", window, cx);
+    })).unwrap();
+    let text_now = ed(cx, &ws, &a);
+    sx_wait(cx, h, &ws, "the first row to open", |w, _| w.overlay.is_none());
+    let active = cx.read(|cx| ws.read(cx).project().and_then(|p| p.active.clone()));
+    let text = ed(cx, &ws, &a);
+    let _ = std::fs::remove_dir_all(&root);
+    assert_eq!(text_now, "one\ntwo\n", "Enter did not run Move Line Up from the half-made list");
+    assert_eq!(text, "one\ntwo\n");
+    assert_eq!(active, Some(format!("{root}/notes/move.txt")), "the first row of the answer opened");
+}
+
+/// Audit 2026-12 bug 14: Recent Files listed the open tabs only; a file whose tab was closed was gone from it.
+#[gpui_kit::test]
+fn sx_recent_files_keeps_files_whose_tab_closed(cx: &mut TestAppContext) {
+    let (root, st) = sx_project("recent", &[("a.py", "a = 1\n"), ("b.py", "b = 2\n")], &[]);
+    let (h, ws) = open(cx, st); frame(cx, h);
+    let (a, b) = (format!("{root}/a.py"), format!("{root}/b.py"));
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { w.open_file(&a, window, cx); w.open_file(&b, window, cx); w.close_tab(&a, cx); })).unwrap();
+    frame(cx, h);
+    press(cx, h, "cmd-e");
+    sx_wait(cx, h, &ws, "Recent Files", |w, _| w.overlay.as_ref().is_some_and(|o| o.tab == "recent" && !o.sr.pending && !o.sr.rows.is_empty()));
+    let rows = sx_rows(cx, &ws);
+    let kept = cx.read(|cx| ws.read(cx).project().map(|p| p.recent.clone()).unwrap_or_default());
+    let _ = std::fs::remove_dir_all(&root);
+    assert!(rows.iter().any(|r| r.1 == "a.py"), "a closed file stays in Recent Files: {rows:?}");
+    assert_eq!(rows.first().map(|r| r.1.as_str()), Some("b.py"), "newest first");
+    assert_eq!(kept, vec![b, a], "kept with the project");
+}
+
+/// Audit 2026-12 bug 6: `UserController.php:12` (and `file:line:col`) found nothing; a space between parts of the path
+/// found nothing either.
+#[gpui_kit::test]
+fn sx_go_to_file_takes_spaces_a_line_and_a_column(cx: &mut TestAppContext) {
+    let (root, st) = sx_project("line", &[("app/Http/Controllers/UserController.php", "<?php\n// two\nclass UserController {}\n"), ("app/Models/User.php", "<?php\n")], &[]);
+    let (h, ws) = open(cx, st); frame(cx, h);
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.open_overlay("files", window, cx))).unwrap();
+    input(cx, h, "http user");
+    sx_wait(cx, h, &ws, "spaces", |w, _| w.overlay.as_ref().is_some_and(|o| !o.sr.pending && !o.sr.rows.is_empty()));
+    let spaced = sx_rows(cx, &ws);
+    press(cx, h, "cmd-a"); press(cx, h, "backspace");
+    input(cx, h, "UserController.php:3:7");
+    sx_wait(cx, h, &ws, "file:line:col", |w, _| w.overlay.as_ref().is_some_and(|o| !o.sr.pending && o.sr.goto.is_some() && !o.sr.rows.is_empty()));
+    press(cx, h, "enter");
+    let f = format!("{root}/app/Http/Controllers/UserController.php");
+    let at = cx.read(|cx| ws.read(cx).editors.docs.get(&f).map(|d| d.state.read(cx).cursor()));
+    let _ = std::fs::remove_dir_all(&root);
+    assert_eq!(spaced.first().map(|r| r.1.as_str()), Some("UserController.php"), "{spaced:?}");
+    assert_eq!(at, Some("<?php\n// two\n".len() + 6), "the file opens at line 3, column 7");
+}
+
+/// Review 0.8.2 #2: Find in Files' pages kept coming after a switch to another tab of the popup: a search still running
+/// replaced the Files tab's rows with its matches. A page is shown only in the Text tab of its own search; leaving the
+/// tab stops the search.
+#[gpui_kit::test]
+fn sx_another_tab_while_find_in_files_runs_keeps_its_rows(cx: &mut TestAppContext) {
+    let body = format!("{}needle\n", "lorem ipsum dolor sit amet\n".repeat(300));
+    let names: Vec<String> = (0..3000).map(|i| format!("d{}/needle{i}.txt", i % 30)).collect();
+    let files: Vec<(&str, &str)> = names.iter().map(|n| (n.as_str(), body.as_str())).collect();
+    let (root, st) = sx_project("switch", &files, &[]);
+    let (h, ws) = open(cx, st); frame(cx, h);
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.run_keymap_action("FindInPath", window, cx))).unwrap();
+    frame(cx, h);
+    input(cx, h, "needle");
+    // the search starts and its first page comes; more are on their way
+    cx.executor().advance_clock(std::time::Duration::from_millis(200)); cx.run_until_parked();
+    let (running, n0) = cx.read(|cx| ws.read(cx).overlay.as_ref().map(|o| (o.sr.fid.is_some() && !o.sr.done, o.sr.hits.len())).unwrap_or_default());
+    assert!(running, "(the test needs the search still running here)");
+    click(cx, h, "srtab-files");
+    let mut kinds_seen: Vec<String> = vec![];
+    for _ in 0..40 {
+        cx.executor().advance_clock(std::time::Duration::from_millis(80)); cx.run_until_parked(); frame(cx, h);
+        for (k, _) in sx_rows(cx, &ws) { if !kinds_seen.contains(&k) { kinds_seen.push(k); } }
+        std::thread::sleep(std::time::Duration::from_millis(15));
+    }
+    let (tab, hits, searching) = cx.read(|cx| ws.read(cx).overlay.as_ref().map(|o| (o.tab.clone(), o.sr.hits.len(), o.sr.searching)).unwrap_or_default());
+    let rows = sx_rows(cx, &ws);
+    let _ = std::fs::remove_dir_all(&root);
+    assert_eq!(tab, "files");
+    assert!(!kinds_seen.iter().any(|k| k == "text" || k == "group"), "matches shown in the Files tab: {kinds_seen:?}");
+    assert_eq!(hits, n0, "no page of the old search was added after the switch");
+    assert!(!searching, "the search stopped");
+    assert!(rows.iter().all(|r| r.0 == "file") && !rows.is_empty(), "{rows:?}");
+}
+
+/// Review 0.8.2 #6: open files with unsaved edits were searched (and replaced) whatever the file mask said.
+#[gpui_kit::test]
+fn sx_unsaved_open_files_follow_the_file_mask(cx: &mut TestAppContext) {
+    let (root, st) = sx_project("mask", &[("a.php", "<?php needle;\n"), ("b.js", "zzz\n")], &["b.js"]);
+    let (h, ws) = open(cx, st); frame(cx, h); frame(cx, h);
+    let b = format!("{root}/b.js");
+    cx.update_window(h, |_, window, cx| { let s = ws.read(cx).editors.docs[&b].state.clone(); s.update(cx, |x, cx| x.set_value("let needle = 1;\n", window, cx)); }).unwrap();
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.run_keymap_action("FindInPath", window, cx))).unwrap();
+    frame(cx, h);
+    input(cx, h, "needle");
+    sx_wait(cx, h, &ws, "the search", |w, _| w.overlay.as_ref().is_some_and(|o| o.sr.done && o.sr.hits.len() == 2));
+    cx.update_window(h, |_, window, cx| { let m = ws.read(cx).overlay.as_ref().and_then(|o| o.sr.mask.clone()).expect("the mask box"); m.update(cx, |s, cx| s.focus(window, cx)); }).unwrap();
+    input(cx, h, "*.php");
+    sx_wait(cx, h, &ws, "the masked search", |w, _| w.overlay.as_ref().is_some_and(|o| o.sr.done && !o.sr.searching && !o.sr.hits.is_empty()));
+    let paths: Vec<String> = cx.read(|cx| ws.read(cx).overlay.as_ref().unwrap().sr.hits.iter().map(|h| h.path.clone()).collect());
+    let _ = std::fs::remove_dir_all(&root);
+    assert_eq!(paths, vec![format!("{root}/a.php")], "the unsaved .js file is left out by *.php");
+}
+
+/// Replace in Files: a preview of every change with each match and file on or off; open files change in their editor
+/// (unsaved edits kept, one ⌘Z), the others on disk, with Undo.
+#[gpui_kit::test]
+fn sx_replace_in_files_previews_and_keeps_unsaved_edits(cx: &mut TestAppContext) {
+    let (root, st) = sx_project("replace", &[("x.txt", "foo one foo\n"), ("y.txt", "zzz\n")], &["y.txt"]);
+    let (h, ws) = open(cx, st); frame(cx, h); frame(cx, h);
+    let (x, y) = (format!("{root}/x.txt"), format!("{root}/y.txt"));
+    // y.txt has unsaved edits: its match is in the editor, not on disk
+    cx.update_window(h, |_, window, cx| { let s = ws.read(cx).editors.docs[&y].state.clone(); s.update(cx, |x, cx| x.set_value("foo bar\n", window, cx)); }).unwrap();
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.run_keymap_action("ReplaceInPath", window, cx))).unwrap();
+    frame(cx, h);
+    input(cx, h, "foo");
+    frame(cx, h);
+    cx.update_window(h, |_, window, cx| { let wi = ws.read(cx).overlay.as_ref().and_then(|o| o.sr.with.clone()).expect("the Replace with box"); wi.update(cx, |s, cx| s.focus(window, cx)); }).unwrap();
+    input(cx, h, "qux");
+    sx_wait(cx, h, &ws, "the preview", |w, _| w.overlay.as_ref().is_some_and(|o| o.sr.done && o.sr.hits.len() == 3 && o.sr.hits.iter().all(|h| h.new.as_deref() == Some("qux"))));
+    // the second match of x.txt is switched off
+    let i = cx.read(|cx| ws.read(cx).overlay.as_ref().unwrap().sr.rows.iter().position(|r| r.kind == "text" && r.path.as_deref() == Some(x.as_str()) && r.col == Some(9))).unwrap();
+    click(cx, h, &format!("sr-hit-{i}"));
+    click(cx, h, "find-replace-all");
+    sx_wait(cx, h, &ws, "the replace", |_, _| std::fs::read_to_string(&x).is_ok_and(|t| t != "foo one foo\n"));
+    let (xd, yb, yd) = (std::fs::read_to_string(&x).unwrap(), ed(cx, &ws, &y), std::fs::read_to_string(&y).unwrap());
+    // one ⌘Z in the editor takes the whole replace back
+    cx.update_window(h, |_, window, cx| { let s = ws.read(cx).editors.docs[&y].state.clone(); s.update(cx, |x, cx| x.focus(window, cx)); }).unwrap();
+    press(cx, h, "cmd-z");
+    let y_undo = ed(cx, &ws, &y);
+    // the toast's Undo puts the file on disk back
+    click(cx, h, "toast-undo");
+    sx_wait(cx, h, &ws, "the undo", |_, _| std::fs::read_to_string(&x).is_ok_and(|t| t == "foo one foo\n"));
+    let _ = std::fs::remove_dir_all(&root);
+    assert_eq!(xd, "qux one foo\n", "only the matches left on were replaced");
+    assert_eq!(yb, "qux bar\n", "the open file changed in its editor");
+    assert_eq!(yd, "zzz\n", "its file on disk was not written over");
+    assert_eq!(y_undo, "foo bar\n", "one undo in the editor");
+}
+
+// ---------------------------------------------------------------- 0.8.2: your editor's keys (ui/keys.rs, core/keymap.rs)
+/// A file open in the editor, with a keymap preset (None: no preset saved, as for a user from before presets).
+fn open_editor_preset(cx: &mut TestAppContext, text: &str, preset: Option<&str>, extra: serde_json::Value) -> (AnyWindowHandle, Entity<Workspace>, String) {
+    let f = std::env::temp_dir().join(format!("tern-uitest-keys-{:?}.ts", std::thread::current().id())); std::fs::write(&f, text).unwrap();
+    let path = f.to_string_lossy().to_string();
+    let mut st = state(json!([]), json!({})); st["projects"][0]["tabs"] = json!([{"path": path}]); st["projects"][0]["active"] = json!(path);
+    if let Some(p) = preset { st["settings"]["keymapPreset"] = json!(p); }
+    if let Some(o) = extra.as_object() { for (k, v) in o { st["settings"][k] = v.clone(); } }
+    let (h, ws) = open(cx, st); frame(cx, h); frame(cx, h);
+    cx.update_window(h, |_, window, cx| { let s = ws.read(cx).editors.docs[&path].state.clone(); s.update(cx, |x, cx| { x.focus(window, cx); x.set_selected_range(0..0, cx); }); }).unwrap();
+    frame(cx, h);
+    (h, ws, path)
+}
+fn ov_tab(cx: &mut TestAppContext, ws: &Entity<Workspace>) -> Option<(String, String)> { cx.read(|cx| ws.read(cx).overlay.as_ref().map(|o| (o.kind.clone(), o.tab.clone()))) }
+fn keys_of(cx: &mut TestAppContext, ws: &Entity<Workspace>, id: &str) -> Vec<String> { cx.read(|cx| ws.read(cx).keymap.iter().find(|a| a.id == id).map(|a| a.keys.clone()).unwrap_or_default()) }
+/// A click with modifiers in the middle of the code editor (real mouse events).
+fn cmd_click_at_editor(cx: &mut TestAppContext, h: AnyWindowHandle, m: gpui_kit::Modifiers) {
+    frame(cx, h);
+    let b = crate::ui::kit::PROBES.with(|p| p.borrow().get("code-editor").copied()).expect("the editor is drawn");
+    let at = point(b.origin.x + b.size.width / 2., b.origin.y + px(60.));
+    cx.update_window(h, |_, window, cx| {
+        window.dispatch_event(gpui_kit::PlatformInput::MouseMove(gpui_kit::MouseMoveEvent { position: at, pressed_button: None, modifiers: m }), cx);
+        window.dispatch_event(gpui_kit::PlatformInput::MouseDown(gpui_kit::MouseDownEvent { button: gpui_kit::MouseButton::Left, position: at, modifiers: m, click_count: 1, first_mouse: false }), cx);
+        window.dispatch_event(gpui_kit::PlatformInput::MouseUp(gpui_kit::MouseUpEvent { button: gpui_kit::MouseButton::Left, position: at, modifiers: m, click_count: 1 }), cx);
+    }).unwrap();
+    cx.run_until_parked(); frame(cx, h);
+}
+fn cursors(cx: &mut TestAppContext, ws: &Entity<Workspace>, path: &str) -> usize { cx.read(|cx| ws.read(cx).editors.docs[path].state.read(cx).selections().iter().count()) }
+
+/// The VS Code preset: ⌘P opens Go to File, ⌘⇧F Find in Files, ⌘⇧P Find Action (from the editor too), ⌘D selects
+/// the next occurrence instead of duplicating the line.
+#[gpui_kit::test]
+fn vs_code_keys_open_go_to_file_and_find_in_files(cx: &mut TestAppContext) {
+    let (h, ws, path) = open_editor_preset(cx, "foo bar foo\n", Some("vscode"), json!({}));
+    press(cx, h, "cmd-p");
+    assert_eq!(ov_tab(cx, &ws), Some(("search".into(), "files".into())), "⌘P: Go to File");
+    press(cx, h, "escape");
+    cx.update_window(h, |_, window, cx| { let s = ws.read(cx).editors.docs[&path].state.clone(); s.update(cx, |x, cx| x.focus(window, cx)); }).unwrap();
+    press(cx, h, "cmd-shift-f");
+    assert_eq!(ov_tab(cx, &ws), Some(("search".into(), "text".into())), "⌘⇧F: Find in Files");
+    press(cx, h, "escape");
+    cx.update_window(h, |_, window, cx| { let s = ws.read(cx).editors.docs[&path].state.clone(); s.update(cx, |x, cx| x.focus(window, cx)); }).unwrap();
+    press(cx, h, "cmd-shift-p");
+    assert_eq!(ov_tab(cx, &ws), Some(("search".into(), "actions".into())), "⌘⇧P: Find Action");
+    press(cx, h, "escape");
+    cx.update_window(h, |_, window, cx| { let s = ws.read(cx).editors.docs[&path].state.clone(); s.update(cx, |x, cx| { x.focus(window, cx); x.set_selected_range(0..0, cx); }); }).unwrap();
+    press(cx, h, "cmd-d"); press(cx, h, "cmd-d");
+    assert_eq!(cursors(cx, &ws, &path), 2, "⌘D: the next “foo” is selected too");
+    assert_eq!(ed(cx, &ws, &path), "foo bar foo\n", "no line was duplicated");
+    assert!(cx.read(|cx| ws.read(cx).keymap_source.starts_with("VS Code")));
+}
+
+/// Tern classic (an existing user: no preset saved) keeps exactly today's keys, and no "Where do you come from?".
+#[gpui_kit::test]
+fn tern_classic_keeps_todays_keys(cx: &mut TestAppContext) {
+    let (h, ws, _path) = open_editor_preset(cx, "let a = 1;\n", None, json!({}));
+    let want = crate::core::keymap::build(&Default::default());
+    for a in &want { assert_eq!(keys_of(cx, &ws, a.id), a.keys, "{}", a.id); }
+    assert_eq!(keys_of(cx, &ws, "GotoFile"), vec!["meta+shift+o"]);
+    assert!(!drawn("kw-card"), "no question for an existing user");
+    press(cx, h, "cmd-p");
+    assert!(ov_tab(cx, &ws).is_none(), "⌘P is Parameter Info in the editor, as before");
+    press(cx, h, "cmd-shift-o");
+    assert_eq!(ov_tab(cx, &ws), Some(("search".into(), "files".into())));
+    // Find in Files: still ⌃⇧F (its key before presets), and ⌘⇧F as everywhere
+    press(cx, h, "escape");
+    cx.update_window(h, |_, window, cx| { let s = ws.read(cx).editors.docs[&_path].state.clone(); s.update(cx, |x, cx| x.focus(window, cx)); }).unwrap();
+    press(cx, h, "ctrl-shift-f");
+    assert_eq!(ov_tab(cx, &ws), Some(("search".into(), "text".into())), "⌃⇧F still opens Find in Files in Tern classic");
+}
+
+/// F12 (and its key without an F-key) goes to the definition in the VS Code preset; ⌘-click keeps the editor's own
+/// go-to-definition there, and adds a cursor when Settings → Shortcuts says so (Sublime Text's way).
+#[gpui_kit::test]
+fn f12_and_cmd_click_follow_the_preset(cx: &mut TestAppContext) {
+    // the window queue is shared: tests that read it (wait_for pumps it) take turns
+    let _q = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let main = "<?php\nfunction helper() {}\n\n\n\n\n\n\n\n\nhelper();\nhelper();\n";
+    let (mut st, root) = lsp_proj("keys-f12", &[("main.php", main)]);
+    let m = format!("{root}/main.php");
+    st["projects"][0]["tabs"] = json!([{"path": m}]); st["projects"][0]["active"] = json!(m); st["settings"]["keymapPreset"] = json!("vscode");
+    let (h, ws) = open(cx, st); frame(cx, h); frame(cx, h);
+    caret_to(cx, h, &ws, &m, main.rfind("helper").unwrap() + 1);
+    press(cx, h, "f12");
+    wait_for(cx, h, "the definition (F12)", |cx| caret_line(cx, &ws, &m) == 1);
+    caret_to(cx, h, &ws, &m, main.rfind("helper").unwrap() + 1);
+    press(cx, h, "ctrl-alt-b");
+    wait_for(cx, h, "the definition (⌃⌥B)", |cx| caret_line(cx, &ws, &m) == 1);
+    // ⌘-click: no extra cursor (the editor's own ⌘-click is the definition)
+    caret_to(cx, h, &ws, &m, 0);
+    let cmd = gpui_kit::Modifiers { platform: true, ..Default::default() };
+    cmd_click_at_editor(cx, h, cmd);
+    assert_eq!(cursors(cx, &ws, &m), 1);
+    // Sublime Text's way: ⌘-click adds a cursor
+    cx.update(|cx| ws.update(cx, |w, cx| w.set_cmd_click_cursor(true, cx)));
+    caret_to(cx, h, &ws, &m, 0);
+    cmd_click_at_editor(cx, h, cmd);
+    assert_eq!(cursors(cx, &ws, &m), 2, "⌘-click added a cursor");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A new install asks "Where do you come from?" with the editors found on this Mac (fixtures here), sets the preset,
+/// imports the person's own shortcuts and says what could not be mapped; Settings → Shortcuts opens it again.
+#[gpui_kit::test]
+fn the_first_run_card_asks_where_you_come_from(cx: &mut TestAppContext) {
+    // the window queue is shared: tests that read it (wait_for pumps it) take turns
+    let _q = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let home = std::env::temp_dir().join(format!("tern-uitest-editors-{}", std::process::id())); let _ = std::fs::remove_dir_all(&home);
+    let code = home.join("Library/Application Support/Code/User"); std::fs::create_dir_all(&code).unwrap();
+    std::fs::write(code.join("keybindings.json"), "// mine\n[\n { \"key\": \"cmd+e\", \"command\": \"workbench.action.quickOpen\" },\n { \"key\": \"cmd+u\", \"command\": \"gitlens.showCommitSearch\" },\n]\n").unwrap();
+    std::fs::create_dir_all(home.join(".config/zed")).unwrap();
+    unsafe { std::env::set_var("TERN_EDITORS_HOME", &home); }
+    let (h, ws, _path) = open_editor_preset(cx, "x\n", Some("vscode"), json!({"keymapWelcome": true}));
+    clear_probes(); frame(cx, h);
+    assert!(drawn("kw-card"), "the question on a new install");
+    assert!(drawn("kw-installed-vscode") && drawn("kw-installed-zed") && !drawn("kw-installed-sublime"), "the editors on this Mac");
+    click(cx, h, "kw-pick-jetbrains");
+    assert_eq!(cx.read(|cx| ws.read(cx).saved.settings.preset()), "jetbrains");
+    assert_eq!(keys_of(cx, &ws, "GotoFile"), vec!["meta+shift+o"]);
+    clear_probes(); frame(cx, h);
+    assert!(!drawn("kw-import"), "no JetBrains shortcuts of their own here");
+    click(cx, h, "kw-done");
+    clear_probes(); frame(cx, h);
+    assert!(!drawn("kw-card") && !cx.read(|cx| ws.read(cx).saved.settings.keymap_welcome), "asked once");
+    // again from Settings → Shortcuts: VS Code, with their own keys
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.open_keymap_settings(window, cx))).unwrap();
+    click(cx, h, "kp-where");
+    click(cx, h, "kw-pick-vscode");
+    click(cx, h, "kw-import");
+    // (read off the window's thread)
+    cx.executor().allow_parking();
+    wait_for(cx, h, "the import", |cx| keys_of(cx, &ws, "GotoFile") == vec!["meta+p", "meta+e"]);
+    clear_probes(); frame(cx, h);
+    assert!(drawn("kw-imported") && drawn("kw-skipped"), "what could not be mapped is listed");
+    click(cx, h, "kw-done");
+    cx.update_window(h, |_, window, cx| { let s = ws.read(cx).editors.docs[&_path].state.clone(); s.update(cx, |x, cx| x.focus(window, cx)); }).unwrap();
+    press(cx, h, "cmd-e");
+    assert_eq!(ov_tab(cx, &ws), Some(("search".into(), "files".into())), "the imported key works");
+    // the files were only read
+    assert!(std::fs::read_to_string(code.join("keybindings.json")).unwrap().starts_with("// mine"));
+    unsafe { std::env::remove_var("TERN_EDITORS_HOME"); }
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// Settings → Shortcuts: pick a preset, rebind with a chord (⌘K then a key), the chord works with its hint, find an
+/// action by pressing its key, a reserved key is refused.
+#[gpui_kit::test]
+fn settings_shortcuts_pick_a_preset_rebind_a_chord_and_find_by_key(cx: &mut TestAppContext) {
+    let (h, ws) = open(cx, state(json!([{"kind":"user","text":"hi"}]), json!({})));
+    frame(cx, h);
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.open_keymap_settings(window, cx))).unwrap();
+    click(cx, h, "kp-vscode");
+    assert_eq!(keys_of(cx, &ws, "GotoFile"), vec!["meta+p"]);
+    let i = cx.read(|cx| ws.read(cx).keymap.iter().position(|a| a.id == "RecentFiles").unwrap());
+    click(cx, h, &format!("sc-change-{i}"));
+    press(cx, h, "cmd-k"); press(cx, h, "cmd-g");
+    assert_eq!(keys_of(cx, &ws, "RecentFiles"), vec!["meta+k meta+g"], "a chord");
+    click(cx, h, &format!("sc-change-{i}"));
+    press(cx, h, "cmd-h");
+    assert!(cx.read(|cx| ws.read(cx).key_rec.is_some()), "⌘H is macOS's: still recording");
+    press(cx, h, "escape");
+    // find by pressing keys
+    click(cx, h, "sc-bykey"); press(cx, h, "cmd-p");
+    assert_eq!(cx.read(|cx| ws.read(cx).keys.by_key.clone()).as_deref(), Some("meta+p"));
+    let gf = cx.read(|cx| ws.read(cx).keymap.iter().position(|a| a.id == "GotoFile").unwrap());
+    clear_probes(); frame(cx, h);
+    assert!(drawn(&format!("sc-keys-{gf}")) && !drawn(&format!("sc-keys-{i}")), "only the action with ⌘P");
+    assert!(cx.read(|cx| ws.read(cx).overlay.as_ref().is_some_and(|o| o.kind == "settings")), "⌘P did not run while finding");
+    press(cx, h, "escape"); press(cx, h, "escape");
+    cx.update(|cx| ws.update(cx, |w, cx| { w.overlay = None; cx.notify(); }));
+    focus_box(cx, h, &ws);
+    // the chord, with its hint
+    press(cx, h, "cmd-k");
+    clear_probes(); frame(cx, h);
+    assert!(drawn("chord-hint"), "⌘K was pressed: waiting for the next key");
+    press(cx, h, "cmd-g");
+    assert_eq!(ov_tab(cx, &ws), Some(("search".into(), "recent".into())));
+    clear_probes(); frame(cx, h);
+    assert!(!drawn("chord-hint"));
+    // ⌘K ⌘S: Settings → Shortcuts
+    cx.update(|cx| ws.update(cx, |w, cx| { w.overlay = None; cx.notify(); }));
+    focus_box(cx, h, &ws);
+    press(cx, h, "cmd-k"); press(cx, h, "cmd-s");
+    assert_eq!(ov_tab(cx, &ws), Some(("settings".into(), "keymap".into())));
+}
+
+/// ⌥ + a key that types a character on this keyboard (⌥L is @ on a German Mac) types it in text, even when a
+/// shortcut has that key; where it types no plain character (a US Mac: ¬) the shortcut runs.
+#[gpui_kit::test]
+fn option_keys_that_type_a_character_keep_typing_it(cx: &mut TestAppContext) {
+    let (h, ws, path) = open_editor_preset(cx, "", Some("vscode"), json!({"shortcuts": {"GotoLine": ["alt+l"]}}));
+    let ks = |ch: &str| gpui_kit::Keystroke { modifiers: gpui_kit::Modifiers { alt: true, ..Default::default() }, key: "l".into(), key_char: Some(ch.into()) };
+    cx.update_window(h, |_, window, cx| { window.dispatch_keystroke(ks("@"), cx); }).unwrap(); frame(cx, h);
+    assert_eq!(ed(cx, &ws, &path), "@", "the @ was typed");
+    assert!(ov_tab(cx, &ws).is_none(), "Go to Line did not open");
+    cx.update_window(h, |_, window, cx| { window.dispatch_keystroke(ks("¬"), cx); }).unwrap(); frame(cx, h);
+    assert_eq!(ov_tab(cx, &ws).map(|x| x.0), Some("gotoline".into()), "no plain character: the shortcut runs");
+}
+
+/// JetBrains: double-tap ⌥ and hold it, then ↓ adds a cursor below (IntelliJ's clone caret).
+#[gpui_kit::test]
+fn double_option_and_arrows_add_cursors_in_jetbrains(cx: &mut TestAppContext) {
+    let (h, ws, path) = open_editor_preset(cx, "a\nb\nc\n", Some("jetbrains"), json!({}));
+    let mods = |cx: &mut TestAppContext, alt: bool| { cx.update_window(h, |_, window, cx| { window.dispatch_event(gpui_kit::PlatformInput::ModifiersChanged(gpui_kit::ModifiersChangedEvent { modifiers: gpui_kit::Modifiers { alt, ..Default::default() }, capslock: Default::default() }), cx); }).unwrap(); };
+    mods(cx, true); mods(cx, false); mods(cx, true);
+    press(cx, h, "alt-down"); press(cx, h, "alt-down");
+    assert_eq!(cursors(cx, &ws, &path), 3, "two cursors added below");
+    mods(cx, false);
+}
+
+/// The menu bar has Edit → Find (Find, Replace, Find in Files, Replace in Files), Go and Code, so every command is
+/// found by mouse; the Tern menu has Keyboard Shortcuts….
+#[gpui_kit::test]
+fn the_menus_have_find_go_and_code(_cx: &mut TestAppContext) {
+    let m = crate::app::menus();
+    let names = |items: &[gpui_kit::MenuItem]| items.iter().filter_map(|i| match i { gpui_kit::MenuItem::Action { name, .. } => Some(name.to_string()), gpui_kit::MenuItem::Submenu(s) => Some(s.name.to_string()), _ => None }).collect::<Vec<_>>();
+    let menu = |n: &str| m.iter().find(|x| x.name == n).unwrap_or_else(|| panic!("no {n} menu"));
+    let edit = menu("Edit");
+    let find = edit.items.iter().find_map(|i| match i { gpui_kit::MenuItem::Submenu(s) if s.name == "Find" => Some(s), _ => None }).expect("Edit → Find");
+    for x in ["Find…", "Replace…", "Find in Files…", "Replace in Files…"] { assert!(names(&find.items).contains(&x.to_string()), "{x}"); }
+    for x in ["Go to File…", "Go to Symbol…", "Go to Line…", "Back", "Forward", "Go to Definition", "Find Usages"] { assert!(names(&menu("Go").items).contains(&x.to_string()), "Go → {x}"); }
+    for x in ["Rename…", "Reformat Code", "Comment Line", "Duplicate Line", "Move Line Up", "Move Line Down"] { assert!(names(&menu("Code").items).contains(&x.to_string()), "Code → {x}"); }
+    assert!(names(&menu("Tern").items).contains(&"Keyboard Shortcuts…".to_string()));
+}
+
+/// 0.8.4 (plan phase 3.2): File Structure (⌘F12 in Tern classic and JetBrains, ⌘⇧O in VS Code) lists the file's
+/// classes and methods, nested, read where the project is without a language server; typing filters; Enter goes
+/// there and Back comes back.
+#[gpui_kit::test]
+fn file_structure_lists_the_symbols_and_goes_to_one(cx: &mut TestAppContext) {
+    // the window queue is shared: tests that read it (wait_for pumps it) take turns
+    let _q = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let text = "<?php\nnamespace App;\n\nclass Cart\n{\n    public const MAX = 3;\n\n    public function add($x)\n    {\n        return $x;\n    }\n\n    public function total()\n    {\n        return 0;\n    }\n}\n";
+    let (mut st, root) = lsp_proj("structure", &[("Cart.php", text)]);
+    let f = format!("{root}/Cart.php");
+    st["projects"][0]["tabs"] = json!([{"path": f}]); st["projects"][0]["active"] = json!(f);
+    let (h, ws) = open(cx, st); frame(cx, h); frame(cx, h);
+    caret_to(cx, h, &ws, &f, text.find("return $x").unwrap());
+    press(cx, h, "cmd-f12");
+    wait_for(cx, h, "the structure", |cx| cx.read(|cx| ws.read(cx).overlay.as_ref().is_some_and(|o| o.kind == "structure")) && crate::ui::kit::PROBES.with(|p| p.borrow().contains_key("structure-3")));
+    assert_eq!(cx.read(|cx| ws.read(cx).overlay.as_ref().map(|o| o.sel)), Some(2), "the method at the cursor is selected (Cart, MAX, add, total)");
+    // typing filters, Enter goes there
+    input(cx, h, "tot"); frame(cx, h);
+    press(cx, h, "enter");
+    let _ = std::fs::remove_dir_all(&root);
+    assert!(cx.read(|cx| ws.read(cx).overlay.is_none()), "closed");
+    assert_eq!(caret_line(cx, &ws, &f), 12, "at `function total`");
+    press(cx, h, "cmd-alt-left");
+    assert_eq!(caret_line(cx, &ws, &f), 9, "Back: where it was");
+}
+
+/// 0.8.4: the breadcrumbs above the editor show the symbols holding the cursor (class › method), and a tap on one
+/// goes to it.
+#[gpui_kit::test]
+fn breadcrumbs_show_the_symbol_path_at_the_cursor(cx: &mut TestAppContext) {
+    // the window queue is shared: tests that read it (wait_for pumps it) take turns
+    let _q = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let text = "export class Cart {\n  total(a: number) {\n    return a;\n  }\n}\n";
+    let (mut st, root) = lsp_proj("crumbs", &[("src/cart.ts", text)]);
+    let f = format!("{root}/src/cart.ts");
+    st["projects"][0]["tabs"] = json!([{"path": f}]); st["projects"][0]["active"] = json!(f);
+    let (h, ws) = open(cx, st); frame(cx, h); frame(cx, h);
+    caret_to(cx, h, &ws, &f, text.find("return").unwrap());
+    wait_for(cx, h, "the symbols in the breadcrumbs", |_| crate::ui::kit::PROBES.with(|p| p.borrow().contains_key("crumb-sym-1")));
+    let path: Vec<String> = cx.read(|cx| { let w = ws.read(cx); let st = w.editors.docs[&f].state.clone(); let items = w.lang.outlines.borrow().get(&f).map(|o| o.items.clone()).unwrap(); crate::core::outline::path_at(&items, st.read(cx).cursor_position().line + 1).into_iter().map(|i| i.name.clone()).collect() });
+    assert_eq!(path, vec!["Cart", "total"]);
+    click(cx, h, "crumb-sym-0");
+    let _ = std::fs::remove_dir_all(&root);
+    assert_eq!(caret_line(cx, &ws, &f), 0, "a tap on Cart goes to the class");
+}
+
+/// 0.8.4 (plan phase 3.4): the language helpers' problems in a Problems list (by file, a tap opens the place), their
+/// count in the status bar; Show Context Actions offers the helper's quick fix and applies it in the editor; Reformat
+/// Code without a project formatter uses the helper; Go to Type Declaration.
+#[gpui_kit::test]
+fn problems_quick_fix_and_format_with_a_language_helper(cx: &mut TestAppContext) {
+    // the window queue is shared: tests that read it (wait_for pumps it) take turns
+    let _q = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let a_text = "package main\n\nfunc main() {\n\tx := oops\n}   \n";
+    let (mut st, root) = lsp_proj("problems", &[("main.go", a_text), ("types.go", "package main\n\ntype Order struct {}\n")]);
+    st["settings"]["autoSave"] = json!(false);
+    let (a, b) = (format!("{root}/main.go"), format!("{root}/types.go"));
+    let (h, ws) = open(cx, st);
+    let bin = with_fake_lsp(cx, &ws, "problems");
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { w.open_file(&b, window, cx); w.open_file(&a, window, cx); })).unwrap();
+    frame(cx, h); frame(cx, h);
+    wait_for(cx, h, "both files in the server", |_| crate::core::lsp::fake::log(&bin).iter().filter(|m| m["m"] == "textDocument/didOpen").count() >= 2);
+    // the stand-in reports one problem per opened file: the count, then the list
+    wait_for(cx, h, "the problems' count", |_| crate::ui::kit::PROBES.with(|p| p.borrow().contains_key("st-problems")));
+    click(cx, h, "st-problems");
+    wait_for(cx, h, "the list", |_| crate::ui::kit::PROBES.with(|p| p.borrow().contains_key("problem-1")));
+    click(cx, h, "problem-1");
+    assert_eq!(cx.read(|cx| ws.read(cx).project().unwrap().active.clone()), Some(b.clone()), "the second file's problem opens it");
+    // a quick fix at `oops`
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.open_file(&a, window, cx))).unwrap(); frame(cx, h);
+    caret_to(cx, h, &ws, &a, a_text.find("oops").unwrap() + 1);
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.run_keymap_action("ShowIntentionActions", window, cx))).unwrap();
+    wait_for(cx, h, "the code action menu", |cx| { let _ = cx; crate::core::lsp::fake::log(&bin).iter().any(|m| m["m"] == "textDocument/codeAction") });
+    for _ in 0..20 { frame(cx, h); std::thread::sleep(std::time::Duration::from_millis(30)); }
+    press(cx, h, "enter");
+    wait_for(cx, h, "the quick fix in the editor", |cx| ed(cx, &ws, &a).contains("x := fixed"));
+    // Reformat Code: no formatter for Go in the project, the helper formats (the stand-in trims line ends)
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.run_keymap_action("ReformatCode", window, cx))).unwrap();
+    wait_for(cx, h, "the helper's formatting", |cx| ed(cx, &ws, &a).ends_with("}\n") && !ed(cx, &ws, &a).contains("}   "));
+    assert!(crate::core::lsp::fake::log(&bin).iter().any(|m| m["m"] == "textDocument/formatting"));
+    // Go to Type Declaration
+    caret_to(cx, h, &ws, &a, a_text.find("x :=").unwrap());
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.run_keymap_action("GotoTypeDeclaration", window, cx))).unwrap();
+    wait_for(cx, h, "the type", |cx| cx.read(|cx| ws.read(cx).project().unwrap().active.clone()) == Some(b.clone()));
+    let line = caret_line(cx, &ws, &b);
+    let _ = std::fs::remove_dir_all(&root); cx.update(|cx| ws.update(cx, |w, _| w.lsp.stop_root(None))); let _ = std::fs::remove_dir_all(bin.parent().unwrap());
+    assert_eq!(line, 2, "at `type Order`");
+}
+
+/// 0.8.4: Find Usages with no language helper lists the name's whole-word text matches in the project, said so
+/// above the list ("Text matches for …"), instead of "No language server".
+#[gpui_kit::test]
+fn find_usages_without_a_helper_lists_text_matches(cx: &mut TestAppContext) {
+    // the window queue is shared: tests that read it (wait_for pumps it) take turns
+    let _q = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let main = "class Invoice {}\n$i = new Invoice();\n$invoices = [];\n";
+    let (mut st, root) = lsp_proj("usages", &[("main.php", main), ("lib/use.php", "<?php\nInvoice::make();\nInvoiced();\n")]);
+    let m = format!("{root}/main.php");
+    st["projects"][0]["tabs"] = json!([{"path": m}]); st["projects"][0]["active"] = json!(m);
+    let (h, ws) = open(cx, st); frame(cx, h); frame(cx, h);
+    caret_to(cx, h, &ws, &m, 8);
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.run_keymap_action("FindUsages", window, cx))).unwrap();
+    wait_for(cx, h, "the text matches", |cx| cx.read(|cx| ws.read(cx).overlay.as_ref().is_some_and(|o| o.fixed && o.hits.len() == 3)));
+    let (hits, note) = cx.read(|cx| ws.read(cx).overlay.as_ref().map(|o| (o.hits.clone(), o.sr.note.clone())).unwrap());
+    let _ = std::fs::remove_dir_all(&root);
+    assert!(note.is_some_and(|n| n.starts_with("Text matches for “Invoice”")));
+    assert!(hits.iter().any(|x| x["path"].as_str().unwrap().ends_with("lib/use.php") && x["line"] == 2), "{hits:?}");
+    assert!(!hits.iter().any(|x| x["text"].as_str().unwrap().contains("Invoiced") || x["text"].as_str().unwrap().contains("$invoices")), "whole words, case and all: {hits:?}");
+}
+
+/// 0.8.4 (plan phase 3.5): the status bar's language helper opens the helpers' menu: each running helper with its
+/// memory (read where it runs) and Stop.
+#[gpui_kit::test]
+fn the_helpers_menu_shows_memory_and_stops_one(cx: &mut TestAppContext) {
+    // the window queue is shared: tests that read it (wait_for pumps it) take turns
+    let _q = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut st, root) = lsp_proj("helpers", &[("a.py", "def a():\n    return 1\n")]);
+    let f = format!("{root}/a.py");
+    st["projects"][0]["tabs"] = json!([{"path": f}]); st["projects"][0]["active"] = json!(f);
+    let (h, ws) = open(cx, st);
+    let bin = with_fake_lsp(cx, &ws, "helpers");
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { w.editors.close(&f); w.open_file(&f, window, cx); })).unwrap(); frame(cx, h);
+    wait_for(cx, h, "the server", |cx| cx.read(|cx| ws.read(cx).lsp.running(&root).len() == 1) && crate::core::lsp::fake::log(&bin).iter().any(|m| m["m"] == "textDocument/didOpen"));
+    click(cx, h, "st-lsp");
+    wait_for(cx, h, "its memory", |cx| cx.read(|cx| ws.read(cx).lang.mem.values().any(|k| k.is_some_and(|k| k > 0))));
+    frame(cx, h);
+    assert!(crate::ui::kit::PROBES.with(|p| p.borrow().contains_key("lh-mem-py")));
+    click(cx, h, "lh-stop-py");
+    wait_for(cx, h, "stopped", |cx| cx.read(|cx| ws.read(cx).lsp.running(&root).is_empty()));
+    // Settings → Language servers: Python off; the file's tab does not start it again
+    press(cx, h, "escape");
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { w.open_overlay("settings", window, cx); if let Some(o) = w.overlay.as_mut() { o.tab = "lsp".into(); } })).unwrap();
+    wait_for(cx, h, "the helpers' list", |_| crate::ui::kit::PROBES.with(|p| p.borrow().contains_key("lsp-off-py")));
+    click(cx, h, "lsp-off-py");
+    assert_eq!(cx.read(|cx| ws.read(cx).saved.settings.lsp_off.clone()), vec!["py".to_string()]);
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { w.overlay = None; w.editors.close(&f); w.open_file(&f, window, cx); })).unwrap();
+    for _ in 0..10 { frame(cx, h); std::thread::sleep(std::time::Duration::from_millis(20)); }
+    assert!(cx.read(|cx| ws.read(cx).lsp.running(&root).is_empty()), "off: not started");
+    let off = cx.read(|cx| ws.read(cx).lsp_status.values().any(|s| s.1 == crate::core::lsp::Status::Off));
+    cx.update(|cx| ws.update(cx, |w, _| w.lsp.stop_root(None))); let _ = std::fs::remove_dir_all(bin.parent().unwrap()); let _ = std::fs::remove_dir_all(&root);
+    assert!(off, "the status bar says off");
+}
+
+// ---------------------------------------------------------------------- 0.8.5: packages and runtimes (ui/pkgui.rs)
+/// A project with npm packages not installed yet, and a fake node + npm chosen as its Node (so nothing real runs:
+/// the chosen runtime's folder comes first on PATH in its terminals). (root, state, the fake node)
+fn npm_project(name: &str) -> (std::path::PathBuf, serde_json::Value, std::path::PathBuf) {
+    use std::os::unix::fs::PermissionsExt;
+    let root = std::env::temp_dir().join(format!("tern-uitest-pkg-{name}-{}", std::process::id())); let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join(".fakebin")).unwrap();
+    std::fs::write(root.join("package.json"), r#"{"scripts":{"dev":"vite"},"dependencies":{"left-pad":"1"}}"#).unwrap(); std::fs::write(root.join("package-lock.json"), "{}").unwrap();
+    for b in ["node", "npm"] { let p = root.join(".fakebin").join(b); std::fs::write(&p, format!("#!/bin/sh\necho \"FAKE-{} $*\"\n", b.to_uppercase())).unwrap(); std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap(); }
+    let mut st = state(json!([]), json!({})); st["projects"][0]["root"] = json!(root.to_string_lossy());
+    let node = root.join(".fakebin/node");
+    (root, st, node)
+}
+fn term_out(cx: &mut TestAppContext, ws: &Entity<Workspace>, cmd: &str) -> Option<String> { cx.read(|cx| ws.read(cx).terms.iter().find(|t| t.cmd.as_deref() == Some(cmd)).map(|t| t.surf.parser.screen().contents())) }
+
+/// The "Install dependencies" bar shows when node_modules is missing; its button runs the real command (npm install)
+/// in a terminal tab, with the project's chosen Node first on PATH; Dismiss hides it until the lockfile changes.
+#[gpui_kit::test]
+fn the_install_bar_runs_the_install_in_a_terminal_tab(cx: &mut TestAppContext) {
+    // the window queue is shared: tests that read it (wait_for pumps it) take turns
+    let _q = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (root, st, node) = npm_project("bar");
+    let (h, ws) = open(cx, st);
+    // (a real terminal: its output comes from a reader thread)
+    cx.executor().allow_parking();
+    crate::core::runtimes::set(&root.to_string_lossy(), "node", Some(&node.to_string_lossy())).unwrap();
+    wait_for(cx, h, "the bar", |_| drawn("deps-bar"));
+    click(cx, h, "deps-install");
+    assert!(cx.read(|cx| ws.read(cx).terms.iter().any(|t| t.title == "Install dependencies (npm)" && t.cmd.as_deref() == Some("npm install"))), "a tab runs npm install");
+    wait_for(cx, h, "the chosen runtime's npm ran", |cx| term_out(cx, &ws, "npm install").is_some_and(|o| o.contains("FAKE-NPM install")));
+    // installed: the bar goes; dismissed: it stays away for this lockfile
+    std::fs::create_dir_all(root.join("node_modules")).unwrap(); std::fs::write(root.join("node_modules/.package-lock.json"), "{}").unwrap();
+    cx.update(|cx| ws.update(cx, |w, _| w.pkg.managers.clear()));
+    clear_probes(); wait_for(cx, h, "the bar gone once installed", |_| { let gone = !drawn("deps-bar"); clear_probes(); gone });
+    std::fs::remove_dir_all(root.join("node_modules")).unwrap();
+    cx.update(|cx| ws.update(cx, |w, _| w.pkg.managers.clear()));
+    wait_for(cx, h, "the bar back", |_| drawn("deps-bar"));
+    click(cx, h, "deps-dismiss");
+    assert!(cx.read(|cx| ws.read(cx).project().unwrap().deps_dismissed.starts_with("npm:missing:")));
+    clear_probes(); wait_for(cx, h, "dismissed", |_| { let gone = !drawn("deps-bar"); clear_probes(); gone });
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Add Package…: the name, Dev dependency, and the manager's own command in a terminal tab; the scripts of an open
+/// package.json run with ▶ like Run Tasks.
+#[gpui_kit::test]
+fn add_package_and_script_buttons_run_the_managers_commands(cx: &mut TestAppContext) {
+    // the window queue is shared: tests that read it (wait_for pumps it) take turns
+    let _q = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (root, st, node) = npm_project("add");
+    let (h, ws) = open(cx, st);
+    cx.executor().allow_parking();
+    crate::core::runtimes::set(&root.to_string_lossy(), "node", Some(&node.to_string_lossy())).unwrap();
+    wait_for(cx, h, "the managers read", |cx| cx.read(|cx| ws.read(cx).pkg.managers.contains_key(&root.to_string_lossy().to_string())));
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.run_keymap_action("Tern.AddPackage", window, cx))).unwrap(); frame(cx, h);
+    assert_eq!(cx.read(|cx| ws.read(cx).overlay.as_ref().map(|o| o.kind.clone())), Some("pkgadd".into()));
+    input(cx, h, "lodash"); click(cx, h, "pkg-dev"); click(cx, h, "pkg-go");
+    assert!(cx.read(|cx| ws.read(cx).overlay.is_none()), "the dialog closes");
+    assert!(cx.read(|cx| ws.read(cx).terms.iter().any(|t| t.title == "Add lodash" && t.cmd.as_deref() == Some("npm install -D 'lodash'"))));
+    wait_for(cx, h, "npm add ran", |cx| term_out(cx, &ws, "npm install -D 'lodash'").is_some_and(|o| o.contains("FAKE-NPM install -D lodash")));
+    // Remove Package…, Enter in the box
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.run_keymap_action("Tern.RemovePackage", window, cx))).unwrap(); frame(cx, h);
+    input(cx, h, "left-pad"); press(cx, h, "enter");
+    assert!(cx.read(|cx| ws.read(cx).terms.iter().any(|t| t.cmd.as_deref() == Some("npm uninstall 'left-pad'"))));
+    // package.json open: its scripts with ▶
+    let pj = root.join("package.json").to_string_lossy().to_string();
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.open_file(&pj, window, cx))).unwrap();
+    wait_for(cx, h, "the scripts row", |_| drawn("script-run:dev"));
+    click(cx, h, "script-run:dev");
+    assert!(cx.read(|cx| ws.read(cx).terms.iter().any(|t| t.title == "dev" && t.cmd.as_deref() == Some("npm run dev"))), "run as Run Tasks runs it");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Settings → Runtimes: the project's list with what it uses, Auto and a chosen one; Build memory moved there.
+#[gpui_kit::test]
+fn the_runtimes_section_shows_and_changes_the_projects_choice(cx: &mut TestAppContext) {
+    // the window queue is shared: tests that read it (wait_for pumps it) take turns
+    let _q = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (root, st, node) = npm_project("rt");
+    let r = root.to_string_lossy().to_string();
+    let (h, ws) = open(cx, st);
+    crate::core::runtimes::set(&r, "node", Some(&node.to_string_lossy())).unwrap();
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.run_keymap_action("Tern.Runtimes", window, cx))).unwrap();
+    assert_eq!(cx.read(|cx| ws.read(cx).overlay.as_ref().map(|o| o.tab.clone())), Some("runtimes".into()));
+    wait_for(cx, h, "the list", |_| drawn("rt-row-node"));
+    assert!(drawn("set-ctl:Build memory") && drawn("set-ctl:JDK path") && drawn("set-ctl:Parallel builds"), "the build rows are here now");
+    let node_row = cx.read(|cx| ws.read(cx).pkg.rt.get(&r).and_then(|x| x.as_ref().ok()).and_then(|rep| rep.runtimes.iter().find(|x| x.kind == "node").cloned())).unwrap();
+    assert!(node_row.used && node_row.chosen == node.to_string_lossy() && node_row.current.as_ref().is_some_and(|c| c.path == node.to_string_lossy()), "{node_row:?}");
+    // Auto: the choice goes
+    click(cx, h, "rt-node-auto");
+    wait_for(cx, h, "automatic again", |_| !crate::core::runtimes::chosen(&r).contains_key("node"));
+    // the Editor section no longer has them
+    cx.update(|cx| ws.update(cx, |w, cx| { if let Some(o) = w.overlay.as_mut() { o.tab = "editor".into(); } cx.notify(); }));
+    clear_probes(); frame(cx, h);
+    assert!(!drawn("set-ctl:Build memory") && drawn("set-ctl:Reformat on save"));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A big language helper is never downloaded by itself: a card asks ("Set up … support? Downloads clangd (about
+/// 100 MB)"); Not now is remembered for that language.
+#[gpui_kit::test]
+fn a_big_helper_download_is_asked_first(cx: &mut TestAppContext) {
+    let (h, ws) = open(cx, state(json!([]), json!({})));
+    let root = cx.read(|cx| ws.read(cx).project().unwrap().root.clone());
+    let c = format!("{root}/main.c"); std::fs::write(&c, "int main(void) { return 0; }
+").unwrap();
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { w.open_file(&c, window, cx); w.lsp_status.insert(format!("{root}::c"), ("clangd".into(), crate::core::lsp::Status::Missing("clangd".into()))); })).unwrap();
+    frame(cx, h);
+    assert!(drawn("lh-big") && drawn("lh-big-setup"), "the card asks");
+    click(cx, h, "lh-big-notnow");
+    assert_eq!(cx.read(|cx| ws.read(cx).saved.settings.lsp_not_now.clone()), vec!["c".to_string()]);
+    clear_probes(); frame(cx, h);
+    assert!(!drawn("lh-big"), "not asked again for C");
+    // set up from Settings → Language servers (or the menu): it may ask again another time
+    cx.update(|cx| ws.update(cx, |w, cx| w.install_helper("c", cx)));
+    assert!(cx.read(|cx| ws.read(cx).saved.settings.lsp_not_now.is_empty()));
+    // a small helper (PHP's, npm) has no card
+    let php = format!("{root}/a.php"); std::fs::write(&php, "<?php
+").unwrap();
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { w.open_file(&php, window, cx); w.lsp_status.insert(format!("{root}::php"), ("Intelephense".into(), crate::core::lsp::Status::Missing("Intelephense".into()))); })).unwrap();
+    clear_probes(); frame(cx, h);
+    assert!(!drawn("lh-big"));
+    let _ = std::fs::remove_file(&c); let _ = std::fs::remove_file(&php);
 }

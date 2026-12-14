@@ -114,7 +114,7 @@ A dialog "Move N items to…" with a filter box ("Move to which folder? Type to 
 ## Open Terminal Here, Find in This Folder…
 
 - "Open Terminal Here": a new terminal tab named after the folder, started in that folder (on the other Mac for a remote project). Topic terminal.
-- "Find in This Folder…": opens Search Everywhere on the Text tab limited to that folder; a scope chip with the folder name and × shows it, and × widens the search to the whole project. "Find in Files" (default ⌃⇧F) with the tree focused does the same for the selected folder. Topic search.
+- "Find in This Folder…": opens Search Everywhere on the Text tab limited to that folder; a scope chip with the folder name and × shows it, and × widens the search to the whole project. "Find in Files" (default ⌘⇧F) with the tree focused does the same for the selected folder. Topic search.
 
 ## Claude and files
 

@@ -25,6 +25,11 @@ base64 = "0.23"
 native-tls = "0.2"
 flate2 = "1"
 ignore = "0.4.35"
+# Search Everywhere's fuzzy ranking (Helix's matcher) and Find in Files (ripgrep's own search crates), run where the project is
+nucleo-matcher = "0.3"
+grep-searcher = "0.1"
+grep-regex = "0.1"
+grep-matcher = "0.1"
 toml = "0.8"
 lsp-types = { version = "0.97", features = ["proposed"] }
 gpui-base = { version = "0.13.0", default-features = false, optional = true }
@@ -34,8 +39,12 @@ jiff = { version = "0.2", features = ["tzdb-bundle-always"] }
 # the chat's list is a copy of GPUI's (src/ui/chat/vlist.rs): the same versions GPUI uses
 sum_tree = { version = "=0.3.16", package = "gpui-pre-sum-tree", optional = true }
 refineable = { version = "=0.3.16", package = "gpui-pre-refineable", optional = true }
+# the editor's text (the same Ropey gpui-component uses): an unsaved tab is known without comparing its text each frame
+ropey = { version = "=2.0.0-beta.1", default-features = false, optional = true }
 zip = { version = "2", default-features = false, features = ["deflate"] }
-gpui-component = { version = "0.13", features = ["tree-sitter-php", "tree-sitter-html", "tree-sitter-java", "tree-sitter-kotlin", "tree-sitter-javascript", "tree-sitter-typescript", "tree-sitter-tsx", "tree-sitter-python", "tree-sitter-rust", "tree-sitter-markdown", "tree-sitter-yaml", "tree-sitter-sql", "tree-sitter-toml", "tree-sitter-css", "tree-sitter-bash"], optional = true }
+# highlighting grammars (statically linked parse tables: they cost binary size, ~18 MB for the 0.8.4 set, and memory
+# only when a file of that language is open; Scala left out: 3.5 MB for few users)
+gpui-component = { version = "0.13", features = ["tree-sitter-php", "tree-sitter-html", "tree-sitter-java", "tree-sitter-kotlin", "tree-sitter-javascript", "tree-sitter-typescript", "tree-sitter-tsx", "tree-sitter-python", "tree-sitter-rust", "tree-sitter-markdown", "tree-sitter-yaml", "tree-sitter-sql", "tree-sitter-toml", "tree-sitter-css", "tree-sitter-bash", "tree-sitter-go", "tree-sitter-c", "tree-sitter-cpp", "tree-sitter-csharp", "tree-sitter-ruby", "tree-sitter-swift", "tree-sitter-svelte", "tree-sitter-lua", "tree-sitter-zig", "tree-sitter-elixir", "tree-sitter-make", "tree-sitter-graphql", "tree-sitter-proto", "tree-sitter-diff", "tree-sitter-cmake", "tree-sitter-erb"], optional = true }
 iroh = "1.7"
 argon2 = "0.5"
 hmac = "0.12"
@@ -63,7 +72,7 @@ wry = { version = "0.58", default-features = false, features = ["os-webview", "d
 [features]
 # the window (GPUI, the web panel, the Mac window libraries); off: Tern's engine only (Tern Server, Linux)
 default = ["ui"]
-ui = ["dep:gpui-kit", "dep:gpui-base", "dep:gpui-component", "dep:sum_tree", "dep:refineable", "dep:wry", "dep:objc2-app-kit", "dep:objc2-web-kit", "dep:block2"]
+ui = ["dep:gpui-kit", "dep:gpui-base", "dep:gpui-component", "dep:sum_tree", "dep:refineable", "dep:ropey", "dep:wry", "dep:objc2-app-kit", "dep:objc2-web-kit", "dep:block2"]
 
 [profile.release]
 opt-level = 3

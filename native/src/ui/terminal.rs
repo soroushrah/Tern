@@ -45,10 +45,14 @@ impl Workspace {
             return Ok(Pty { writer: Box::new(RemoteIn(id.to_string())), master: None, child: None, remote: Some(id.to_string()) })
         }
         let pair = native_pty_system().openpty(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 }).map_err(|e| e.to_string())?;
-        let mut c = CommandBuilder::new(std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into()));
-        c.arg("-l"); if let Some(x) = cmd { c.arg("-i"); c.arg("-c"); c.arg(x); }
+        let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into());
+        // (0.8.5) the project's chosen runtimes for every terminal of it (a build's tab has them already, with its
+        // toolchain): core/runtimes.rs makes it, here as on another machine
+        let mut env: Vec<(String, String)> = if env.is_empty() { crate::core::runtimes::term_env(cwd, None) } else { env.to_vec() };
+        let mut c = CommandBuilder::new(&shell);
+        for a in crate::core::runtimes::shell_args(&shell, cmd, &mut env) { c.arg(a); }
         c.cwd(cwd); c.env("TERM", "xterm-256color"); c.env("PATH", crate::backend::extras::full_path());
-        for (k, v) in env { c.env(k, v); }
+        for (k, v) in &env { c.env(k, v); }
         let child = pair.slave.spawn_command(c).map_err(|e| e.to_string())?;
         let mut reader = pair.master.try_clone_reader().map_err(|e| e.to_string())?;
         let writer = pair.master.take_writer().map_err(|e| e.to_string())?;
@@ -107,7 +111,9 @@ impl Workspace {
         let id = format!("r{}", crate::core::store::uid());
         let jh = p.java_home.clone().filter(|x| !x.is_empty()).unwrap_or(self.saved.settings.java_home.clone()); let ah = p.android_home.clone().filter(|x| !x.is_empty()).unwrap_or(self.saved.settings.android_home.clone());
         // on another Mac its own toolchain is used (a marker asks for it there)
-        let env = if crate::core::remote::is_remote(&p.root) { if t.heavy || !t.needs.is_empty() { vec![("TERN_JAVA_HOME".to_string(), p.java_home.clone().unwrap_or_default()), ("TERN_ANDROID_HOME".to_string(), p.android_home.clone().unwrap_or_default())] } else { vec![] } } else if t.heavy || !t.needs.is_empty() { let tc = crate::core::files::run::toolchain_impl(&p.root, &jh, &ah); crate::core::files::run::task_env(&tc) } else { vec![] };
+        // (here: the project's chosen runtimes, and a build's whole toolchain; core/runtimes.rs term_env)
+        let build = t.heavy || !t.needs.is_empty();
+        let env = if crate::core::remote::is_remote(&p.root) { if build { vec![("TERN_JAVA_HOME".to_string(), p.java_home.clone().unwrap_or_default()), ("TERN_ANDROID_HOME".to_string(), p.android_home.clone().unwrap_or_default())] } else { vec![] } } else { crate::core::runtimes::term_env(&p.root, build.then_some((jh.as_str(), ah.as_str()))) };
         self.terms.push(TermTab { id: id.clone(), proj: p.id.clone(), title: t.title.clone(), cmd: Some(t.cmd.clone()), cwd: cwd.unwrap_or(p.root.clone()), surf: TermSurface::new(cx), pty: None, run: Some(RunState::Queued), heavy: t.heavy, after, env, url: None });
         self.active_term = Some(id.clone()); self.show_term = true;
         self.schedule(cx); cx.notify();
@@ -209,6 +215,8 @@ impl Workspace {
                     let title = t.title.clone(); let ok = code == Some(0); let is_run = t.cmd.is_some();
                     if is_run && !self.window_active { crate::core::files::notify(if ok { "Task finished" } else { "Task failed" }, &title); }
                     t.pty = None;
+                    // (an install or a package command may have changed the project's packages: looked at again)
+                    let proj = t.proj.clone(); if let Some(r) = self.saved.projects.iter().find(|p| p.id == proj).map(|p| p.root.clone()) { self.pkg.managers.remove(&r); }
                     let msg = format!("\r\n\x1b[2m[{}]\x1b[0m\r\n", match code { Some(0) => "finished".to_string(), Some(c) => format!("exited with code {c}"), None => "ended".into() });
                     t.surf.parser.process(msg.as_bytes());
                 }
