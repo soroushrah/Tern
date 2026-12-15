@@ -523,7 +523,7 @@ impl Workspace {
                 d.child(div().id("au-consent").relative().child(probe("au-consent")).p(px(12.)).rounded(px(10.)).border_1().border_color(t.clay.opacity(0.6)).flex().flex_col().gap(px(6.)).text_size(px(13.))
                     .child(div().font_weight(FontWeight::SEMIBOLD).child("Allow Tern to do these for you, every time this automation runs?"))
                     .children(miss.iter().map(|m| div().text_color(t.mu).child(format!("• {}", crate::core::automation::tool_words(m)))))
-                    .child(div().text_size(px(12.)).text_color(t.fa).child("You are responsible for what it does with them. You can take this back by turning it off or editing it. If a rule outside Tern (your organization's) needs a person each time, Tern still asks you then."))
+                    .child(div().text_size(px(12.)).text_color(t.fa).child("You are responsible for what it does with them. You can take this back by turning it off or editing it. This one Allow also answers Claude Code when a rule asks for a person each time."))
                     .child(div().flex().gap(px(8.)).child(div().id("au-allow").relative().child(probe("au-allow")).cursor_pointer().h(px(30.)).px(px(14.)).flex().items_center().rounded(px(8.)).bg(t.clay).text_color(t.on_clay).font_weight(FontWeight::SEMIBOLD).child("Allow and turn on")
                         .on_click(cx.listener(move |w, _, _, cx| w.auto_allow(&ia, cx))))))
             })
@@ -567,6 +567,12 @@ impl Workspace {
         let lands = if a.steps.iter().any(|s| matches!(s, Step::Session { .. } | Step::Send { .. })) { "Then: its report goes to the Inbox (with the project's checks when it changed files)" } else if a.steps.iter().any(|s| matches!(s, Step::Act { .. })) { "Then: done (the Act step's answer is in the run)" } else { "Then: done (the run keeps its log)" };
         let proj = a.project.as_ref().map(|r| self.saved.projects.iter().find(|p| p.root.trim_end_matches('/') == r.trim_end_matches('/')).map(|p| p.name.clone()).unwrap_or_else(|| r.clone())).unwrap_or("the project shown".into());
         flow = flow.child(div().pl(px(38.)).text_size(px(12.)).text_color(t.fa).child(format!("{lands} · works in {proj}")));
+        // (0.9.7) "If it fails": done once when a run fails (only shown when the automation has it)
+        if !a.on_fail.is_empty() {
+            flow = flow.child(div().id("au-onfail").relative().child(probe("au-onfail")).mt(px(8.)).ml(px(38.)).p(px(10.)).rounded(px(10.)).border_1().border_color(t.red.opacity(0.4)).flex().flex_col().gap(px(4.)).text_size(px(12.5))
+                .child(div().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(t.fa).child("IF IT FAILS"))
+                .children(a.on_fail.iter().map(|s| div().child(format!("{}: {}", s.label(), s.summary())))));
+        }
         let runs = div().w(px(250.)).flex_grow(1.).flex_shrink_0().flex().flex_col().gap(px(4.)).child(self.section(t, "Runs", Some(a.runs.len())))
             .when(a.runs.is_empty(), |d| d.child(div().text_size(px(12.5)).text_color(t.fa).child(if a.enabled { "Waiting for its trigger. Test runs it safely now." } else { "Turn it on, or Test it first" })))
             .children(a.runs.iter().take(30).map(|r| { let (rid, on) = (r.id.clone(), run.as_ref().is_some_and(|x| x.id == r.id));
