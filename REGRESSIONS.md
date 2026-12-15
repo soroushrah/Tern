@@ -527,7 +527,7 @@ When a new bug is reported and fixed, add it here in the same change.
     a chain (`d -> ..`, then `z -> d/..`) could lead outside the folder and a file be written through it. Now each link
     is resolved after it is made (and again at the end) and removed when it leads out; nothing is written through one.
     Tests: `a_zip_keeps_its_links_inside_its_folder`.
-135. **A project tab's name is only a label** (0.9.2): renaming a project tab (double-click, or right-click → Rename…)
+135. **A project tab's name is only a label** (0.9.2): renaming a project tab (right-click → Rename…)
     changes only what the tab shows. Its id and folder stay, so its database connections, web pages, sessions,
     runtimes and settings (all tied to the folder or id) stay with it; nothing may ever look a project up by its tab
     name alone. Tests: `a_project_tab_is_renamed_and_only_its_label_changes`, `a_projects_folder_name_on_this_mac_or_another`.
@@ -547,3 +547,5 @@ When a new bug is reported and fixed, add it here in the same change.
    native one lost it (opening a file deep in folders left the tree closed). Settings → Editor → "Always select opened
    file" (on by default), and the tree's target button / ⋯ menu "Select Opened File" when it is off. Also for a file of
    another machine (its folders come later: the tree goes there when they arrive).
+140. **A double-click on a project tab only switches to it** (0.9.3): double-click renamed the tab (0.9.2), which got in
+   the way when people clicked twice to switch. Rename is in the right-click menu only.

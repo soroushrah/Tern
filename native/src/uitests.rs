@@ -534,8 +534,11 @@ fn a_project_tab_is_renamed_and_only_its_label_changes(cx: &mut TestAppContext) 
     assert_eq!((after.1, after.2), before, "the same project: same id, same folder");
     assert_eq!(cx.read(|cx| ws.read(cx).db_conns().len()), conns, "its databases stay (they belong to its folder)");
     assert!(cx.read(|cx| ws.read(cx).chat.dirty), "saved with the window");
-    // double-click renames too; Escape keeps the name it had
+    // (0.9.3) a double-click only switches: no rename
     mouse(cx, h, "ptab-p", gpui_kit::MouseButton::Left, 2);
+    assert!(cx.read(|cx| ws.read(cx).proj_rename.is_none()), "a double-click does not rename");
+    // Rename… then Escape keeps the name it had
+    mouse(cx, h, "ptab-p", gpui_kit::MouseButton::Right, 1); click(cx, h, "pm-rename");
     assert_eq!(cx.read(|cx| ws.read(cx).proj_rename.as_ref().map(|m| m.0.clone())), Some("p".into()));
     input(cx, h, "never mind"); press(cx, h, "escape");
     assert_eq!(cx.read(|cx| ws.read(cx).project().unwrap().name.clone()), "Shop API");
@@ -544,8 +547,10 @@ fn a_project_tab_is_renamed_and_only_its_label_changes(cx: &mut TestAppContext) 
     click(cx, h, "pm-folder-name");
     assert_eq!(cx.read(|cx| ws.read(cx).project().unwrap().name.clone()), "tern-uitest-proj");
     // an emptied name is the folder's name too
-    mouse(cx, h, "ptab-p", gpui_kit::MouseButton::Left, 2);
+    mouse(cx, h, "ptab-p", gpui_kit::MouseButton::Right, 1); click(cx, h, "pm-rename");
+    assert!(cx.read(|cx| ws.read(cx).proj_rename.is_some()), "renaming");
     press(cx, h, "backspace"); press(cx, h, "enter");
+    assert!(cx.read(|cx| ws.read(cx).proj_rename.is_none()), "done");
     assert_eq!(cx.read(|cx| ws.read(cx).project().unwrap().name.clone()), "tern-uitest-proj");
 }
 

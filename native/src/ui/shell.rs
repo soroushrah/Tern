@@ -592,7 +592,7 @@ impl Workspace {
                 .drag_over::<crate::ui::chat::TabDrag>(move |st, d: &crate::ui::chat::TabDrag, _, _| { let (f, t2) = (order.iter().position(|x| *x == d.id), order.iter().position(|x| *x == over_id)); match (d.kind, f, t2) { ("project", Some(f), Some(t2)) if f != t2 => if f < t2 { st.border_r_2().border_color(tt.clay) } else { st.border_l_2().border_color(tt.clay) }, _ => st } })
                 .on_drop(cx.listener(move |w, d: &crate::ui::chat::TabDrag, _, cx| { if d.kind == "project" { w.move_project(&d.id, &drop_id, cx); } }))
                 // a double-click renames the tab in place; a right-click: Rename…, Use the folder's name, Close
-                .on_click(cx.listener(move |w, e: &gpui_kit::ClickEvent, window, cx| { if w.proj_rename.as_ref().is_some_and(|(r, _)| *r == id) { return } if e.click_count() >= 2 { w.start_proj_rename(&id, window, cx); } else { w.switch_project(&id); cx.notify(); } }))
+                .on_click(cx.listener(move |w, e: &gpui_kit::ClickEvent, window, cx| { if w.proj_rename.as_ref().is_some_and(|(r, _)| *r == id) { return } let _ = (e, window); w.switch_project(&id); cx.notify(); }))
                 .on_mouse_down(gpui_kit::MouseButton::Right, cx.listener(move |w, e: &gpui_kit::MouseDownEvent, _, cx| { cx.stop_propagation(); w.chat.sess_menu = None; w.proj_menu = Some((menu.clone(), e.position)); cx.notify(); }))
         });
         div().h(px(48.)).flex_none().flex().items_center().gap(px(14.)).pl(px(86.)).pr(px(14.))
@@ -889,7 +889,8 @@ impl Workspace {
         self.saved.active_id = Some(id.to_string()); self.refresh_project(); self.persist();
         if self.project().map(|p| crate::core::remote::split(&p.root).map(|x| x.0.to_string())) != was { self.chat.health_recheck = true; }
     }
-    /// (0.9.2) Rename a project tab in place (double-click it, or Rename… in its right-click menu): Enter or a click
+    /// (0.9.2) Rename a project tab in place (Rename… in its right-click menu; 0.9.3: no longer by double-click, which
+    /// renamed tabs people only meant to switch to): Enter or a click
     /// elsewhere keeps it, Escape does not. Only the label: the project stays the same folder with the same id.
     pub fn start_proj_rename(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         use gpui_component::input::{InputEvent, InputState};
