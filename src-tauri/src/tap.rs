@@ -316,7 +316,11 @@ mod upstream_tests {
     #[test]
     fn a_refusal_of_the_upstream_proxy_is_an_error() {
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap(); let port = l.local_addr().unwrap().port();
-        std::thread::spawn(move || { let (mut c, _) = l.accept().unwrap(); let mut b = [0u8; 64]; let _ = c.read(&mut b); let _ = c.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n"); });
+        // the whole CONNECT read before the answer, and the connection kept until the client hangs up: closing with
+        // unread bytes resets it (Linux), and the client then saw "Connection reset" instead of the 502
+        std::thread::spawn(move || { let (mut c, _) = l.accept().unwrap(); let mut head = Vec::new(); let mut one = [0u8; 1];
+            while !head.ends_with(b"\r\n\r\n") { if c.read(&mut one).unwrap_or(0) == 0 { return } head.push(one[0]); }
+            let _ = c.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n"); let mut rest = [0u8; 64]; while c.read(&mut rest).unwrap_or(0) > 0 {} });
         let e = super::dial("db.internal", 5432, Some(port)).err().expect("refused");
         assert!(e.to_string().contains("502"), "{e}");
     }
