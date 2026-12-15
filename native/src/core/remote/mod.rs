@@ -454,12 +454,17 @@ pub mod wt {
     /// Commit what is left, push the branch, open (or update) its pull request with gh. (url, it existed already)
     pub fn pr(root: &str, path: &str, base: &str, branch: &str, title: &str, body: &str) -> Result<(String, bool), String> {
         if is_remote(root) {
-            let v = call(root, "wt", serde_json::json!({ "op": "pr", "root": host(root), "path": host(path), "base": base, "branch": branch, "title": title, "body": body }))?;
+            // (0.9.8) your own GitHub sign-in goes along for this one call (that machine never keeps it): pull requests in your name
+            let tok = crate::core::github::token().ok_or("Sign in with GitHub first (Settings → Remote → Sign in with GitHub): pull requests open in your name")?;
+            let v = call(root, "wt", serde_json::json!({ "op": "pr", "root": host(root), "path": host(path), "base": base, "branch": branch, "title": title, "body": body, "gh_token": tok }))?;
             return Ok((v["url"].as_str().unwrap_or("").to_string(), v["again"].as_bool().unwrap_or(false)))
         }
-        local_pr(path, base, branch, title, body)
+        let tok = crate::core::github::token().ok_or("Sign in with GitHub first (Settings → Remote → Sign in with GitHub): pull requests open in your name")?;
+        local_pr(path, base, branch, title, body, &tok)
     }
-    pub fn local_pr(path: &str, base: &str, branch: &str, title: &str, body: &str) -> Result<(String, bool), String> {
+    /// Commit what is left, push the branch, and open its pull request (or find the open one) with GitHub's API in
+    /// the person's name (0.9.8: no `gh`).
+    pub fn local_pr(path: &str, base: &str, branch: &str, title: &str, body: &str, token: &str) -> Result<(String, bool), String> {
         let run = |cmd: &str, args: &[&str]| std::process::Command::new(cmd).args(args).current_dir(path).env("PATH", crate::backend::extras::full_path()).output().map_err(|e| e.to_string());
         let out = |o: &std::process::Output| format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)).trim().to_string();
         let _ = run("git", &["add", "-A"]);
@@ -468,11 +473,11 @@ pub mod wt {
         let remote = run("git", &["config", &format!("branch.{base}.remote")]).ok().map(|o| out(&o)).filter(|r| !r.is_empty() && r != ".")
             .or_else(|| run("git", &["remote"]).ok().and_then(|o| out(&o).lines().next().map(str::to_string))).ok_or("This project has no remote to push to")?;
         let p = run("git", &["push", "-u", &remote, branch])?; if !p.status.success() { return Err(out(&p)) }
+        // the repository on GitHub: the remote's address
+        let addr = run("git", &["remote", "get-url", &remote]).ok().map(|o| out(&o)).unwrap_or_default();
+        let (owner, repo) = crate::core::github::repo_of(&addr).ok_or_else(|| format!("This project's remote is not on GitHub ({addr}): open the pull request where it is kept"))?;
         // a pull request for this branch already: the push updated it
-        if let Ok(v) = run("gh", &["pr", "view", branch, "--json", "url,state", "-q", "select(.state == \"OPEN\") | .url"]) { let u = out(&v); if v.status.success() && u.starts_with("http") { return Ok((u, true)) } }
-        let g = run("gh", &["pr", "create", "--base", base, "--head", branch, "--title", title, "--body", body])?;
-        if !g.status.success() { return Err(out(&g)) }
-        let o = out(&g); Ok((o.lines().rev().find(|l| l.starts_with("http")).unwrap_or(&o).to_string(), false))
+        crate::core::github::pr_open(token, &owner, &repo, base, branch, title, body)
     }
 }
 /// Copy this Mac's Claude setup (settings, CLAUDE.md, agents, skills, commands, output styles; never a login) to a
@@ -2510,7 +2515,7 @@ done
         println!("wt remove of the home folder → {:?}", call("wt", serde_json::json!({ "op": "remove", "root": hroot, "path": home, "branch": "tern/x" })));
         println!("wt merge with another branch → {:?}", call("wt", serde_json::json!({ "op": "merge", "root": hroot, "path": wt.path, "branch": "main", "message": "m" })));
         // a pull request with no remote: said plainly
-        println!("wt::pr with no remote → {:?}", super::wt::pr(&root, &w2.path, &w2.base, &w2.branch, "A title", "A body"));
+        println!("wt::pr with no remote → {:?}", super::wt::local_pr(&w2.path, &w2.base, &w2.branch, "A title", "A body", "t"));
         super::wt::remove(&root, &w2.path, &w2.branch).unwrap();
         // the Claude setup: only what is missing
         let put = call("claude_setup_put", serde_json::json!({ "files": [["CLAUDE.md", "from the review", 420, false], ["agents/rev.md", "a reviewer", 420, false], ["skills/s/run.sh", "IyEvYmluL3NoCmVjaG8gb2sK", 493, true], ["settings.json", "{\"model\":\"opus\",\"env\":{\"ANTHROPIC_API_KEY\":\"sk-SECRET\"},\"hooks\":{}}", 420, false]] }));

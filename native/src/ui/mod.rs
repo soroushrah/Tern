@@ -1,6 +1,7 @@
 pub mod kit;
 pub mod shell;
 pub mod netui;
+pub mod toolsui;
 pub mod tree;
 pub mod editor;
 pub mod ctheme;

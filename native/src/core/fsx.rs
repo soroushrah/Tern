@@ -224,3 +224,21 @@ mod own_commands_tests {
         assert_eq!(out.as_deref().map(str::trim), Ok("found"), "with $SHELL = {sh}");
     }
 }
+
+/// (0.9.8) Start a program, trying again for a moment when Linux says "Text file busy" (ETXTBSY): a program file just
+/// written is held open for writing by any process that another thread started at that same instant, until that
+/// process runs its own program. Go's runtime does the same. Elsewhere the first answer is the answer.
+pub fn spawn(c: &mut std::process::Command) -> std::io::Result<std::process::Child> {
+    let mut tries = 0;
+    loop {
+        match c.spawn() {
+            Err(e) if e.raw_os_error() == Some(26) && tries < 20 => { tries += 1; std::thread::sleep(std::time::Duration::from_millis(25)); }
+            r => return r,
+        }
+    }
+}
+/// The same for `output()`.
+pub fn output(c: &mut std::process::Command) -> std::io::Result<std::process::Output> {
+    c.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+    spawn(c)?.wait_with_output()
+}

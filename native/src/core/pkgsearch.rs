@@ -71,14 +71,12 @@ pub fn parse(reg: &str, q: &str, v: &Value) -> Vec<Found> {
 pub fn search(reg: &str, q: &str) -> Result<Vec<Found>, String> {
     #[cfg(test)] { if let Some(f) = *STUB.lock().unwrap() { return f(reg, q) } }
     let Some(url) = url_of(reg, q) else { return Ok(vec![]) };
-    let curl = if std::path::Path::new("/usr/bin/curl").exists() { "/usr/bin/curl" } else { "curl" };
-    let o = std::process::Command::new(curl).args(["-sS", "-L", "--connect-timeout", "5", "--max-time", "8", "-A", "Tern", "-H", "Accept: application/json", "-w", "\n%{http_code}", &url])
-        .stdin(std::process::Stdio::null()).output().map_err(|e| format!("Could not look it up: {e}"))?;
-    let out = String::from_utf8_lossy(&o.stdout).to_string();
-    let (body, code) = out.rsplit_once('\n').unwrap_or((&out, "0"));
-    let code: u16 = code.trim().parse().unwrap_or(0);
+    // (0.9.8) Tern's own HTTPS (no curl program)
+    let r = crate::core::http::send(crate::core::http::Req { method: "GET".into(), url: url.clone(), headers: vec!["Accept: application/json".into()], limit_s: 8, follow: true, ..Default::default() });
+    let (body, code) = match &r { Ok(x) => (x.text(), x.status), Err(_) => (String::new(), 0) };
+    let body = body.as_str();
     let name = registry_name(reg);
-    if code == 0 || !o.status.success() { return Err(format!("Could not reach {name} (no network?): type the name as it is")) }
+    if code == 0 { return Err(format!("Could not reach {name} (no network?): type the name as it is")) }
     // an exact lookup that does not find it: no such package
     if code == 404 { return Ok(vec![]) }
     if !(200..300).contains(&code) { return Err(format!("{name} answered {code}: type the name as it is")) }

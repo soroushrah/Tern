@@ -97,7 +97,7 @@ steps) in their own words. Text read from apps is passed to Claude as data, mark
   stopped ends its task as stopped (no checks, the next task waits); a check that leaves a program running is not
   waited for; cancelling a working task interrupts its turn.
 - Worktree sessions work on another machine too (0.6.7): made there, merged there ("Approve and merge"), pull requests
-  opened there with its gh; every device sees them. Not on another machine yet: the Inbox's merge and pull request for
+  opened there in your name (0.9.8: your GitHub sign-in goes along for that one call, never kept there); every device sees them. Not on another machine yet: the Inbox's merge and pull request for
   a team the machine runs with no window open (Claude can run git and gh there itself), CI watching, and "Show changes" for
   work done with no device connected.
 
@@ -146,7 +146,8 @@ steps) in their own words. Text read from apps is passed to Claude as data, mark
   buttons first, then what was asked, the report, the files and the checks. Clicking the open item's line closes it; nothing opens by itself. Approved, merged and sent-back items leave the list: "Show done (n)"
   shows them. Its buttons: "Show changes" (the diff in Review: a worktree session's branch, else the checkpoints of
   its task's turns), "Approve and merge" (a worktree session; the window stays usable while git works), "Open pull request" (a worktree
-  session: pushes its branch, opens a pull request with the report as its text — needs a remote and the gh command;
+  session: pushes its branch, opens a pull request with the report as its text — needs a GitHub remote and your GitHub sign-in
+  (Settings → Tools → Sign in with GitHub; 0.9.8: GitHub's API, no `gh` program);
   the item then reads "pull request" with its link; Tern then watches it — see "Pull requests and CI" below), "Approve and commit" (files changed outside a worktree: Tern commits just
   those files, the task's title as the message) or "Approve", "Send back…" (its box has "Send back" and "Cancel" buttons as well as Enter and Esc; a comment sent as a new task
   to the session that did it: its report comes back to the Inbox and to its manager), "More…" (Review with a fresh
@@ -156,7 +157,7 @@ steps) in their own words. Text read from apps is passed to Claude as data, mark
   their real result — a conflict or a failure leaves the item open; pr pushes to the branch's pull request when it has
   one already; op get shows its link; checks runs them again) (`project`: another project's Inbox, by its name).
 - **Pull requests and CI** (0.5.10): Tern looks at every pull request opened from the Inbox every 2 minutes (and at
-  once after a push) with `gh pr view`: the item's line has a chip "CI running" (amber), "CI passes" (green) or
+  once after a push) with GitHub's API and your GitHub sign-in (0.9.8; before: `gh pr view`; not signed in: no chips, Settings → Tools says so): the item's line has a chip "CI running" (amber), "CI passes" (green) or
   "CI fails" (red), and the open item shows "Pull request: <link> · CI fails: <failing checks>" with "Check now".
   When CI starts failing, the item comes back to the Inbox as new (a notification when Tern is not in front);
   "CI passes", "Merged" and "Pull request closed" are told too. Merged marks every item of that pull request

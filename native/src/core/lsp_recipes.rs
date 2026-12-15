@@ -616,8 +616,9 @@ fn download(r: &Recipe, assets: &[Asset], dir: &Path, cancel: &std::sync::atomic
     let tmp = dir.join(format!(".{}-download", r.group));
     let _ = std::fs::remove_file(&tmp);
     step(&format!("Downloading {}…", r.label));
-    let curl = if Path::new("/usr/bin/curl").is_file() { "/usr/bin/curl".to_string() } else { "curl".to_string() };
-    let got = run(&curl, &["-fsSL", "--retry", "3", "--retry-delay", "2", "-o", &tmp.to_string_lossy(), a.url], dir, &[("PATH", login_path())], cancel);
+    // (0.9.8) Tern's own HTTPS (no curl program), tried 3 times
+    let mut got = Err(String::new());
+    for i in 0..3 { if i > 0 { std::thread::sleep(std::time::Duration::from_secs(2)); } got = crate::core::http::download(a.url, &tmp, Some(cancel)).map_err(|e| format!("Could not download {}: {e}", r.label)); if got.is_ok() || cancel.load(std::sync::atomic::Ordering::SeqCst) { break } }
     if let Err(e) = got { let _ = std::fs::remove_file(&tmp); return Err(e) }
     // (0.9.1) checked and unpacked from the file, never read whole into memory (Kotlin LSP is about 360 MB)
     step(&format!("Checking {}…", r.label));
@@ -730,6 +731,8 @@ fn link_stays_inside(root: &Path, at: &Path, target: &str) -> bool {
 // ---------------------------------------------------------------------------------------------------- memory
 /// The memory a process uses (its resident size, in KB), as `ps` says.
 pub fn rss_kb(pid: u32) -> Option<u64> {
+    // (0.9.8) Linux: read from /proc (a minimal server has no `ps`)
+    if cfg!(target_os = "linux") { return std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?.lines().find_map(|l| l.strip_prefix("VmRSS:")).and_then(|v| v.split_whitespace().next()).and_then(|n| n.parse().ok()) }
     let o = Command::new("ps").args(["-o", "rss=", "-p", &pid.to_string()]).output().ok()?;
     String::from_utf8_lossy(&o.stdout).trim().parse().ok()
 }
@@ -1160,4 +1163,11 @@ mod tests {
         assert_eq!(mem_text(1468006), "1.4 GB");
         assert!(rss_kb(std::process::id()).is_some_and(|k| k > 0));
     }
+}
+
+/// (0.9.8) A process's memory is read without `ps` on Linux (/proc), with `ps` on macOS.
+#[cfg(test)]
+mod rss_tests {
+    #[test]
+    fn this_processs_memory_is_read() { assert!(super::rss_kb(std::process::id()).is_some_and(|k| k > 0)); }
 }

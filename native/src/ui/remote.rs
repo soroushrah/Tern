@@ -16,6 +16,8 @@ use std::collections::{HashMap, HashSet};
 pub struct RemoteState {
     /// (0.9.6) a project's Network… dialog
     pub net_dlg: Option<crate::ui::netui::NetDlg>,
+    /// (0.9.8) Settings → Tools: each machine's tools ("" this Mac), and the checks under way
+    pub tools: HashMap<String, Result<Vec<crate::core::tools::Tool>, String>>, pub tools_busy: std::collections::HashSet<String>,
     /// each remote Mac's connection, by ID
     pub states: HashMap<String, LinkState>,
     /// Settings: the n0 switch as the network side started with it (a change applies at the next start)

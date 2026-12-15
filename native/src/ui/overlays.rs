@@ -16,7 +16,7 @@ thread_local! {
 }
 /// A popup's height limit: its own size, but never taller than the window allows.
 /// Settings' categories (left), in order.
-pub const SETTINGS_TABS: [(&str, &str); 11] = [("general", "General"), ("editor", "Editor"), ("snippets", "Snippets"), ("files", "Files"), ("runtimes", "Runtimes"), ("claude", "Claude"), ("remote", "Remote access"), ("sounds", "Sounds"), ("lsp", "Language servers"), ("keymap", "Shortcuts"), ("updates", "Updates")];
+pub const SETTINGS_TABS: [(&str, &str); 12] = [("general", "General"), ("tools", "Tools"), ("editor", "Editor"), ("snippets", "Snippets"), ("files", "Files"), ("runtimes", "Runtimes"), ("claude", "Claude"), ("remote", "Remote access"), ("sounds", "Sounds"), ("lsp", "Language servers"), ("keymap", "Shortcuts"), ("updates", "Updates")];
 pub(crate) fn ov_max(h: f32) -> gpui_kit::Pixels { px(h).min(OV_MAX.with(|m| m.get())) }
 
 gpui_kit::actions!(tern, [ToggleClaude, ToggleTerm, SearchEverywhere, Switcher, Settings, Commit, NewSession, ChatFind, CloseOverlay, OvUp, OvDown, OvEnter, OvTab, OvShiftTab, FindInFiles, ToggleTree, GotoClass, GotoFile, GotoSymbol]);
@@ -184,6 +184,8 @@ impl Workspace {
         let sdk = self.setting_input("sdk", "auto-detected", st.android_home.clone(), |w, v| w.saved.settings.android_home = v, window, cx);
         // (0.8.5) Settings → Runtimes: the project's runtimes (ui/pkgui.rs), then what all projects of this Mac use
         let rt_rows = (sec == "runtimes").then(|| self.runtimes_view(t, window, cx)).unwrap_or_default();
+        // (0.9.8) Settings → Tools (ui/toolsui.rs)
+        let tool_rows = (sec == "tools").then(|| self.tools_view(t, window, cx)).unwrap_or_default();
         let root = self.project().map(|p| p.root.clone()).unwrap_or_default();
         // a project on another Mac: its servers are looked for there when a file opens (not here)
         let remote_root = crate::core::remote::is_remote(&root);
@@ -231,6 +233,7 @@ impl Workspace {
                 .when_some(dl_dir, |d, c| d.child(row("Downloads go to", "Where Download to This Mac puts files of another machine (a name taken there is never replaced: \"name (2)\"). Download to… always asks", c)))
                 .when(sec == "files", |d| d.child(row("Ask where to save each download", "On: Download to This Mac asks for a name (one file) or a folder each time, as Download to… does", seg!("dlask", onoff, st.download_ask, |w: &mut Workspace, v: bool| w.saved.settings.download_ask = v).into_any_element())))
                 .children(rt_rows)
+                .children(tool_rows)
                 .when(sec == "runtimes", |d| d.child(h3("All projects on this Mac")))
                 .when(sec == "runtimes", |d| d.child(row("Build memory", "Gradle and Xcode without the IDE. Auto = low-RAM on Macs under 12 GB (single-use JVM, capped heap, 2 workers)", seg!("bmode", [("auto".to_string(), "Auto"), ("low".to_string(), "Low RAM"), ("fast".to_string(), "Fast")], st.build_mode.clone(), |w: &mut Workspace, v: String| w.saved.settings.build_mode = v).into_any_element())))
                 .when(sec == "runtimes", |d| d.child(row("Parallel builds", "Android and iOS at the same time. Auto = only on Macs with 16 GB or more; otherwise they queue", seg!("pbuild", [("auto".to_string(), "Auto"), ("on".to_string(), "On"), ("off".to_string(), "Off")], st.parallel_builds.clone(), |w: &mut Workspace, v: String| w.saved.settings.parallel_builds = v).into_any_element())))
