@@ -65,6 +65,8 @@ pub struct Project {
     #[serde(default, rename = "checksLimit", skip_serializing_if = "is_zero_u32")] pub checks_limit: u32,
     /// CI failing on a pull request from the Inbox goes back to the worker to fix, and its fix is pushed, up to this many times (0: Tern only shows it)
     #[serde(default, rename = "ciFix", skip_serializing_if = "is_zero_u32")] pub ci_fix: u32,
+    /// (0.9.6) its network goes through a Tern machine (Claude, databases, pages, and commands if asked); None: this computer's
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub net: Option<crate::core::netvia::NetVia>,
     /// the project's database connections (passwords are in the Keychain)
     #[serde(skip)] pub git: HashMap<String, String>, #[serde(skip)] pub branch: Option<String>, #[serde(skip)] pub touched: Vec<String>, #[serde(skip)] pub sel_dir: Option<String>,
     /// (0.8.5) the "Install dependencies" bar was dismissed for this state of the lockfile (packages.rs Manager.sig)

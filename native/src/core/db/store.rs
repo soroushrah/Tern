@@ -38,6 +38,8 @@ pub struct DbStore {
 fn norm(p: &str) -> String { let t = p.trim_end_matches('/'); if t.is_empty() { "/".into() } else { t.to_string() } }
 
 impl DbStore {
+    /// (0.9.6) The folder (project) a connection was added to; None: a global one, or not here.
+    pub fn folder_of(&self, id: &str) -> Option<String> { self.folders.iter().find(|(_, f)| f.dbs.iter().any(|c| c.id == id)).map(|(r, _)| r.clone()) }
     pub fn folder(&self, root: &str) -> FolderDbs { self.folders.get(&norm(root)).cloned().unwrap_or_default() }
     /// The folder's own connections, then the ones shown in every project.
     pub fn conns(&self, root: &str) -> Vec<DbConn> {

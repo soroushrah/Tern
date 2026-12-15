@@ -319,7 +319,11 @@ async fn serve(inner: Arc<Inner>, conn: iroh::endpoint::Connection) {
     (inner.ui)(HostEv::Joined { name: name.clone(), id: guest.clone() });
     // extra streams: pages loaded through this Mac (only for a Mac that was let in, like everything else here)
     let c2 = conn.clone();
-    let tunnels = tokio::spawn(async move { while let Ok((s, r)) = c2.accept_bi().await { tokio::spawn(tunnel_in(s, r)); } });
+    let (i2, g2) = (inner.clone(), guest.clone());
+    let tunnels = tokio::spawn(async move { while let Ok((s, r)) = c2.accept_bi().await {
+        // (0.9.6) any address for an owner (or members the owner let use the network); else this machine's localhost only
+        let any = is_owner(&i2, &g2) || i2.cfg.lock().unwrap().net_members;
+        tokio::spawn(tunnel_in(s, r, any)); } });
     // one writer: replies and session output go out in order
     let (tx, mut rx) = mpsc::unbounded_channel::<Msg>();
     let writer = tokio::spawn(async move { while let Some(m) = rx.recv().await {
@@ -588,6 +592,11 @@ async fn handle(inner: &Arc<Inner>, guest: &str, no: u64, tx: &mpsc::UnboundedSe
             // started by its maker (or the owner): trusted, whatever author the card names
             c.author = super::serverauto2::BY_HAND.into();
             json!(super::serverauto2::take_by_hand(inner, &a, &c))
+        }
+        // (0.9.6) whether members may use this machine's network (any address): read by anyone, set by an owner
+        Op::Call { f, args } if f == "net_members" => {
+            if let Some(on) = args["on"].as_bool() { if !is_owner(inner, guest) { return Err("Only the machine's owner decides who may use its network".into()) } let fresh = HostCfg::edit_in(&inner.dir, |c| c.net_members = on); apply_cfg(inner, fresh); }
+            json!({ "on": inner.cfg.lock().unwrap().net_members, "owner": is_owner(inner, guest) })
         }
         Op::Call { f, args } if f == "auto2_pause" => { if !is_owner(inner, guest) { return Err("Only the machine's owner stops every automation".into()) } super::serverauto2::pause(inner, args["on"] == true); json!(true) }
         Op::Call { f, args } if f == "conn_save" => { let c: super::serverauto2::Connector = serde_json::from_value(args["connector"].clone()).map_err(|e| format!("Not a connector: {e}"))?; json!(super::serverauto2::conn_save_as(inner, c, guest, args["person"] == true)?) }
@@ -1810,9 +1819,12 @@ impl Write for SeesInit {
     fn flush(&mut self) -> std::io::Result<()> { self.0.flush() }
 }
 
+/// This machine's own localhost (what a member may always reach: their projects' dev servers).
+pub(crate) fn tunnel_local_only(host: &str) -> bool { matches!(host.trim_matches(|c| c == '[' || c == ']').to_ascii_lowercase().as_str(), "localhost" | "127.0.0.1" | "::1" | "localhost.tern") }
 /// An extra stream from a guest: connect to the address it names (on this Mac's network), then pass bytes both ways.
-async fn tunnel_in(mut send: iroh::endpoint::SendStream, mut recv: iroh::endpoint::RecvStream) {
+async fn tunnel_in(mut send: iroh::endpoint::SendStream, mut recv: iroh::endpoint::RecvStream, any: bool) {
     let Ok(Msg::Tunnel { host, port }) = read_msg(&mut recv).await else { return };
+    if !any && !tunnel_local_only(&host) { let _ = write_msg(&mut send, &Msg::TunnelErr { why: "The owner of this machine has not let members use its network (Settings → Remote on that machine)".into() }).await; let _ = send.finish(); return }
     let tcp = match tokio::time::timeout(std::time::Duration::from_secs(10), tokio::net::TcpStream::connect((host.as_str(), port))).await {
         Ok(Ok(t)) => t,
         Ok(Err(e)) => { let _ = write_msg(&mut send, &Msg::TunnelErr { why: e.to_string() }).await; let _ = send.finish(); return }
@@ -2047,5 +2059,15 @@ pub mod review_064_kit {
     pub fn tabs(h: &super::Host) -> (usize, usize) {
         let tabs = h.inner.tabs.lock().unwrap().clone(); let m = h.inner.sess.lock().unwrap();
         (tabs.len(), tabs.iter().filter(|t| m.get(&super::srv_key(&t.tid)).is_some_and(|s| !s.done)).count())
+    }
+}
+
+/// (0.9.6) A member reaches only the machine's own localhost unless the owner lets members use its network.
+#[cfg(test)]
+mod net_members_tests {
+    #[test]
+    fn only_the_machines_own_localhost_is_always_open() {
+        for h in ["localhost", "127.0.0.1", "::1", "[::1]", "LOCALHOST", "localhost.tern"] { assert!(super::tunnel_local_only(h), "{h}"); }
+        for h in ["10.0.0.5", "db.internal", "api.anthropic.com", "localhost.evil.com", "127.0.0.2"] { assert!(!super::tunnel_local_only(h), "{h}"); }
     }
 }

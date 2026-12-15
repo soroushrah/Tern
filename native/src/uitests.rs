@@ -9523,3 +9523,32 @@ fn an_automation_that_acts_for_you_waits_for_your_allow(cx: &mut TestAppContext)
     clear_probes(); frame(cx, h);
     assert!(probe_at("au-consent").is_none(), "the card is gone");
 }
+
+/// (0.9.6) A project's network goes through a machine: right-click its tab → Network…, pick the machine, Save. The tab
+/// says so, the engines see it, and "This computer" takes it back.
+#[gpui_kit::test]
+fn a_projects_network_goes_through_a_machine_from_its_tab(cx: &mut TestAppContext) {
+    let mut st = state(json!([]), json!({}));
+    st["settings"]["remoteMacs"] = json!([{"id": "m-office", "name": "Office server"}]);
+    let (h, ws) = open(cx, st);
+    frame(cx, h);
+    mouse(cx, h, "ptab-p", gpui_kit::MouseButton::Right, 1);
+    click(cx, h, "pm-net");
+    assert!(probe_at("net-dlg").is_some(), "the dialog opens");
+    click(cx, h, "net-m-m-office");
+    let v = cx.read(|cx| ws.read(cx).remote.net_dlg.as_ref().and_then(|d| d.v.clone())).expect("the machine is picked");
+    assert!(v.claude && v.dbs && v.web && !v.commands, "Claude, databases and pages go through it; commands stay here: {v:?}");
+    click(cx, h, "net-cmds");
+    click(cx, h, "net-save");
+    let saved = cx.read(|cx| ws.read(cx).project().unwrap().net.clone()).expect("saved with the project");
+    assert_eq!((saved.machine.as_str(), saved.name.as_str(), saved.commands), ("m-office", "Office server", true));
+    let root = cx.read(|cx| ws.read(cx).project().unwrap().root.clone());
+    assert_eq!(crate::core::netvia::for_dir(&format!("{root}/src")).map(|x| x.machine), Some("m-office".into()), "the engines see it");
+    clear_probes(); frame(cx, h);
+    assert!(probe_at("pnet-p").is_some(), "the tab says where its network goes");
+    // back to this computer
+    mouse(cx, h, "ptab-p", gpui_kit::MouseButton::Right, 1);
+    click(cx, h, "pm-net"); click(cx, h, "net-here"); click(cx, h, "net-save");
+    assert!(cx.read(|cx| ws.read(cx).project().unwrap().net.is_none()));
+    assert!(crate::core::netvia::for_dir(&root).is_none());
+}

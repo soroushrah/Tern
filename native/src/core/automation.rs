@@ -379,6 +379,8 @@ pub fn claude_call_with(prompt: &str, model: Option<&str>, cwd: &str, limit_s: u
     let path = format!("{}:/opt/homebrew/bin:/usr/local/bin", std::env::var("PATH").unwrap_or_default());
     let dir = if cwd.is_empty() || crate::core::remote::is_remote(cwd) || !std::path::Path::new(cwd).is_dir() { std::env::var("HOME").unwrap_or("/".into()) } else { cwd.to_string() };
     let mut cmd = std::process::Command::new(bin);
+    // (0.9.6) the project's network goes through a machine: this Claude call too (an offline machine: said)
+    if let Some(net) = crate::core::netvia::claude_env(&dir)? { cmd.envs(net); }
     if only { cmd.env_remove("ANTHROPIC_AUTH_TOKEN").env_remove("CLAUDE_CODE_OAUTH_TOKEN").env("CLAUDE_CODE_SUBPROCESS_ENV_SCRUB", "1"); }
     for (k, v) in env { cmd.env(k, v); }
     let mut child = cmd.args(["-p", prompt, "--output-format", "json", "--model", model.unwrap_or("haiku")]).args(&targs)

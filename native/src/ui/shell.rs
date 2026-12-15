@@ -350,6 +350,7 @@ impl Workspace {
     pub fn reload_clean(&mut self, cx: &mut Context<Self>) { self.reload_pending = true; cx.notify(); }
     /// Load the open folders of the active project and its git status.
     pub fn refresh_project(&mut self) {
+        self.net_sync(); // (0.9.6) the projects' networks, for the engines, databases, pages and terminals
         let Some(p) = self.project().cloned() else { return };
         self.fs_watch(&p.root);
         self.tree.load(&p.root);
@@ -582,6 +583,9 @@ impl Workspace {
                 // a project on another Mac: a globe, colored by its connection
                 .when_some(self.remote_badge(&p.root, t), |d, (c, _)| d.child(icon("globe", 13., c)))
                 .when(ren.is_none(), |d| d.child(p.name.clone()))
+                // (0.9.6) its network goes through a machine: said on the tab
+                .when_some(p.net.clone().filter(|_| ren.is_none()), |d, n| d.child(div().id(SharedString::from(format!("pnet-{}", p.id))).relative().child(probe(format!("pnet-{}", p.id))).flex().items_center().gap(px(3.)).text_size(px(11.5)).text_color(t.fa).child(icon("globe", 11., t.fa)).child(format!("via {}", if n.name.is_empty() { crate::core::remote::short(&n.machine) } else { n.name.clone() }))
+                    .tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("This project's network goes through this machine (right-click the tab → Network…)").build(window, cx))))
                 .when_some(ren.clone(), |d, inp| d.child(div().w(px(160.)).child(gpui_component::Sizable::xsmall(gpui_component::input::Input::new(&inp)).appearance(false))))
                 // renamed: the folder it stands for on hover
                 .when(ren.is_none() && p.name != folder_name(&p.root), |d| { let root = p.root.clone(); d.tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(root.clone()).build(window, cx)) })
@@ -933,7 +937,7 @@ pub fn add_project(s: &mut Saved, root: &str) {
     let id = store::uid();
     let name = folder_name(&root);
     let color = store::COLORS[s.projects.len() % store::COLORS.len()].to_string();
-    s.projects.push(Project { id: id.clone(), name, root, color, tabs: vec![], active: None, expanded: Default::default(), sessions: vec![], active_session: None, terms: vec![], active_term: None, split: "1".into(), panes: vec![], last_active: 0, recent: vec![], git: Default::default(), branch: None, touched: vec![], sel_dir: None, deps_dismissed: String::new(), editor_split: None, bookmarks: vec![], java_home: None, android_home: None, web_build: None, team: vec![], inbox: vec![], checks: vec![], checks_fix: 0, checks_limit: 0, ci_fix: 0 });
+    s.projects.push(Project { id: id.clone(), name, root, color, tabs: vec![], active: None, expanded: Default::default(), sessions: vec![], active_session: None, terms: vec![], active_term: None, split: "1".into(), panes: vec![], last_active: 0, recent: vec![], git: Default::default(), branch: None, touched: vec![], sel_dir: None, deps_dismissed: String::new(), editor_split: None, bookmarks: vec![], java_home: None, android_home: None, web_build: None, team: vec![], inbox: vec![], checks: vec![], checks_fix: 0, checks_limit: 0, ci_fix: 0, net: None });
     s.active_id = Some(id);
 }
 
@@ -1053,6 +1057,7 @@ impl Render for Workspace {
                 .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .child(item("pm-rename", "Rename…").on_click(cx.listener(move |w, _, window, cx| w.start_proj_rename(&p1, window, cx))))
                 .when(renamed, |d| d.child(item("pm-folder-name", "Use the folder's name").on_click(cx.listener(move |w, _, _, cx| { w.proj_menu = None; w.set_proj_name(&p2, ""); cx.notify(); }))))
+                .child({ let p4 = pid.clone(); item("pm-net", "Network…").on_click(cx.listener(move |w, _, _, cx| w.open_net_dlg(&p4, cx))) })
                 .child(div().h(px(1.)).my(px(4.)).bg(t.bd))
                 .child(item("pm-close", "Close project").on_click(cx.listener(move |w, _, _, cx| { w.proj_menu = None; w.close_project(&p3); cx.notify(); })))
         });
@@ -1106,6 +1111,7 @@ impl Render for Workspace {
             .children(askpop)
             .children(smenu)
             .children(pmenu)
+            .children(self.net_dlg_view(&t, cx))
             .children(self.update_card(&t, cx))
             .children(self.cli_card(&t, cx))
             .children(self.remote_ask_card(&t, cx))

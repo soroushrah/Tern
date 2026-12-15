@@ -121,6 +121,8 @@ const HOOK: &str = r#"(function(){ if (window.__tern) return; window.__tern = 1;
 
 impl Workspace {
     fn web_mac(&self) -> Option<String> { self.project().and_then(|p| crate::core::remote::split(&p.root).map(|x| x.0.to_string())) }
+    /// The machine pages load through: a remote project's, or (0.9.6) the one a local project's network goes through.
+    fn web_via(&self) -> Option<String> { self.web_mac().or_else(|| self.project().and_then(|p| crate::core::netvia::web_machine(&p.root))) }
     /// The bookmarks of the active project: its folder's, then every project's (for a remote project kept on the other
     /// Mac, plus this Mac's every-project ones).
     pub fn web_bookmarks(&self) -> Vec<(Bookmark, bool)> {
@@ -140,7 +142,7 @@ impl Workspace {
         self.center = crate::ui::shell::Center::Web; self.web.hide_tabs = false;
         if let Some(t) = self.web.tabs.iter().find(|t| t.project == project && t.url == url) { let id = t.id.clone(); self.web.active = Some(id.clone()); cx.notify(); return id }
         let id = format!("wt{}", crate::core::store::uid());
-        let via = self.web_mac().is_some();
+        let via = self.web_via().is_some();
         self.web.tabs.push(WebTab { id: id.clone(), project, title: host_of(&url), url, via_other: via, loading: true, on_save: false });
         self.web.active = Some(id.clone());
         cx.notify();
@@ -178,7 +180,7 @@ impl Workspace {
         let project = self.saved.active_id.clone().unwrap_or_default();
         self.center = crate::ui::shell::Center::Web; self.web.hide_tabs = false;
         let id = format!("wt{}", crate::core::store::uid());
-        let via = self.web_mac().is_some();
+        let via = self.web_via().is_some();
         self.web.tabs.push(WebTab { id: id.clone(), project, title: "New Tab".into(), url: String::new(), via_other: via, loading: false, on_save: false });
         self.web.active = Some(id); self.web.url_force = true;
         self.web_focus_address(window, cx);
@@ -288,7 +290,7 @@ impl Workspace {
         let Some(t) = self.web.tabs.iter().find(|t| t.id == id) else { return Ok(()) };
         // a new tab: no page until an address is typed
         if t.url.is_empty() { self.web.views.borrow_mut().remove(id); self.web.made.remove(id); return Ok(()) }
-        let port = if t.via_other { let mac = self.web_mac().ok_or("not a remote project")?; Some(crate::core::remote::socks::port_for(&mac)?) } else { None };
+        let port = if t.via_other { let mac = self.web_via().ok_or("not a remote project")?; Some(crate::core::remote::socks::port_for(&mac)?) } else { None };
         if self.web.views.borrow().contains_key(id) && self.web.made.get(id) == Some(&port) { return Ok(()) }
         self.web.views.borrow_mut().remove(id);
         let (tid, tid2) = (id.to_string(), id.to_string());
@@ -467,7 +469,7 @@ impl Workspace {
                     .on_click(cx.listener(|w, _, window, cx| { let u = w.web_shown().and_then(|id| w.web.tabs.iter().find(|t| t.id == id).map(|t| t.url.clone())); w.web_open_dialog(None, u, window, cx); }))))
             .when_some(self.web.search.clone(), |d, s| d.child(div().px(px(10.)).py(px(8.)).border_b_1().border_color(t.bd).on_key_down(cx.listener(|w, e: &gpui_kit::KeyDownEvent, window, cx| { if e.keystroke.key == "enter" { let q = w.web.search.as_ref().map(|s| s.read(cx).value().to_string()).unwrap_or_default(); if !q.trim().is_empty() { w.web_open(&q, cx); if let Some(s) = w.web.search.clone() { s.update(cx, |s, cx| s.set_value("", window, cx)); } } } })).child(Input::new(&s).small())))
             .child(div().id("web-list").flex_1().min_h_0().overflow_y_scroll().p(px(6.)).child(list))
-            .when(self.web_mac().is_some(), |d| d.child(div().flex_none().border_t_1().border_color(t.bd).px(px(12.)).py(px(8.)).text_size(px(12.)).text_color(t.fa).child("Pages load through the other Mac: its localhost and its network. Change it per page in the bar above the page.")))
+            .when(self.web_via().is_some(), |d| d.child(div().flex_none().border_t_1().border_color(t.bd).px(px(12.)).py(px(8.)).text_size(px(12.)).text_color(t.fa).child("Pages load through the other Mac: its localhost and its network. Change it per page in the bar above the page.")))
             .into_any_element()
     }
 
@@ -483,7 +485,7 @@ impl Workspace {
         if self.web.url_force || (self.web.urlbox_for.as_deref() != Some(id.as_str()) && !gpui_kit::Focusable::focus_handle(ub.read(cx), cx).is_focused(window)) { ub.update(cx, |s, cx| s.set_value(url.clone(), window, cx)); self.web.urlbox_for = Some(id.clone()); self.web.url_force = false; }
         let ib = |idn: &str, ic: &str| div().id(SharedString::from(idn.to_string())).relative().child(probe(idn.to_string())).flex_none().cursor_pointer().size(px(28.)).flex().items_center().justify_center().rounded(px(7.)).hover(|s| s.bg(t.hover)).child(icon(ic, 14., t.mu));
         let (i1, i2, i3, i4, i5, i6, i7) = (id.clone(), id.clone(), id.clone(), id.clone(), id.clone(), id.clone(), id.clone());
-        let mac_name = self.web_mac().map(|m| match self.remote.states.get(&m) { Some(crate::core::remote::client::LinkState::Online { host, .. }) => host.clone(), _ => crate::core::remote::short(&m) });
+        let mac_name = self.web_via().map(|m| match self.remote.states.get(&m) { Some(crate::core::remote::client::LinkState::Online { host, .. }) => host.clone(), _ => crate::core::remote::short(&m) });
         let width = if self.web.width.is_empty() { "desktop" } else { self.web.width };
         let wseg = |v: &'static str, l: &str| { let on = width == v; div().id(SharedString::from(format!("webw-{v}"))).relative().child(probe(format!("webw-{v}"))).cursor_pointer().h(px(22.)).px(px(8.)).flex().items_center().rounded(px(6.)).text_size(px(11.5)).when(on, |d| d.bg(t.island).text_color(t.tx).shadow_sm()).when(!on, |d| d.text_color(t.mu)).child(l.to_string()).on_click(cx.listener(move |w, _, _, cx| { w.web.width = v; cx.notify(); })) };
         let errs = self.web.console.get(&id).map(|l| l.iter().filter(|x| x.starts_with("error")).count()).unwrap_or(0);

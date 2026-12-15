@@ -23,7 +23,7 @@ pub enum DbUi {
     Note { conn: String, text: String },
 }
 
-pub struct Open { pub db: AMutex<Db>, pub canceller: Canceller, pub ddl_commits: bool, pub tunnel: Mutex<Option<Tunnel>>, pub cfg: DbConn, pub host: String, pub port: u16, pub pass: String, pub tx: Mutex<(bool, u32)> }
+pub struct Open { pub db: AMutex<Db>, pub canceller: Canceller, pub ddl_commits: bool, pub tunnel: Mutex<Option<Tunnel>>, pub via: Mutex<Option<crate::core::netvia::Forward>>, pub cfg: DbConn, pub host: String, pub port: u16, pub pass: String, pub tx: Mutex<(bool, u32)> }
 
 static OPEN: Mutex<Option<HashMap<String, Arc<Open>>>> = Mutex::new(None);
 static UI: Mutex<Option<Box<dyn Fn(DbUi) + Send>>> = Mutex::new(None);
@@ -44,9 +44,13 @@ pub async fn connect(cfg: DbConn, pass: String) -> Result<Arc<Open>, String> {
             ("127.0.0.1".to_string(), t.port, Some(t)) }
         None => (cfg.host.clone(), cfg.port(), None),
     };
+    // (0.9.6) its project's network goes through a machine: the database as that machine reaches it (an SSH tunnel
+    // and a global connection keep their own way)
+    let via = if crate::core::netvia::any() && cfg.ssh.is_none() { super::store::load().folder_of(&cfg.id).and_then(|r| crate::core::netvia::db_machine(&r)) } else { None };
+    let (host, port, fwd) = match via { Some(v) => { let f = crate::core::netvia::forward(&v, &host, port).await?; ("127.0.0.1".to_string(), f.port, Some(f)) } None => (host, port, None) };
     let db = Db::connect(&cfg, &host, port, &pass).await?;
     let (canceller, ddl_commits) = (db.canceller(), db.ddl_commits());
-    let o = Arc::new(Open { db: AMutex::new(db), canceller, ddl_commits, tunnel: Mutex::new(tunnel), cfg: cfg.clone(), host, port, pass, tx: Mutex::new((false, 0)) });
+    let o = Arc::new(Open { db: AMutex::new(db), canceller, ddl_commits, tunnel: Mutex::new(tunnel), via: Mutex::new(fwd), cfg: cfg.clone(), host, port, pass, tx: Mutex::new((false, 0)) });
     OPEN.lock().unwrap().get_or_insert_with(HashMap::new).insert(cfg.key(), o.clone());
     Ok(o)
 }
@@ -54,7 +58,7 @@ pub fn get(id: &str) -> Option<Arc<Open>> { OPEN.lock().unwrap().as_ref().and_th
 pub async fn disconnect(id: &str) {
     let o = OPEN.lock().unwrap().as_mut().and_then(|m| m.remove(id));
     // only what is waiting is rolled back (nothing is sent when no transaction is open)
-    if let Some(o) = o { if o.tx.lock().unwrap().0 { let mut d = o.db.lock().await; let _ = d.exec("ROLLBACK").await; } o.tunnel.lock().unwrap().take(); }
+    if let Some(o) = o { if o.tx.lock().unwrap().0 { let mut d = o.db.lock().await; let _ = d.exec("ROLLBACK").await; } o.tunnel.lock().unwrap().take(); o.via.lock().unwrap().take(); }
     emit(DbUi::Tx { conn: id.to_string(), open: false, pending: 0 });
 }
 

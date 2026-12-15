@@ -34,6 +34,7 @@ pub mod manual;
 #[cfg(feature = "ui")] pub mod webtrust;
 pub mod team;
 pub mod automation;
+pub mod netvia;
 #[cfg(feature = "ui")] pub mod pasteboard;
 pub mod fswatch;
 pub mod findex;

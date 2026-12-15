@@ -16,6 +16,14 @@ pub mod extras {
         base.join(enc(&real))
     }
 }
+/// (0.9.6) For the CLI engine (src-tauri/src/clieng.rs): the project's network through a machine: the variables for its
+/// Claude (without the proxy ones when live streaming carries them) and the machine's proxy port live streaming goes
+/// onward through. An offline machine: why, in plain words.
+pub fn net_for_cli(cwd: &str) -> Result<(Vec<(String, String)>, Option<u16>), String> {
+    let env = crate::core::netvia::claude_env(cwd)?.unwrap_or_default();
+    let up = crate::core::netvia::claude_upstream(cwd)?;
+    Ok((env, up))
+}
 /// Tests that point TERN_CLAUDE_BIN at a fake claude take this, so they do not race.
 #[cfg(test)] pub static CLAUDE_BIN_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// The folder Claude Code's `claude` is in, for commands run through a non-interactive shell: there its PATH is the

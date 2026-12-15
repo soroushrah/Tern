@@ -1,7 +1,7 @@
 #![recursion_limit = "256"]
 #[cfg(feature = "ui")] mod assets;
 mod backend;
-pub use backend::{claude_bin, extras};
+pub use backend::{claude_bin, extras, net_for_cli};
 #[path = "../../src-tauri/src/clieng.rs"] #[allow(dead_code)] mod clieng;
 #[path = "../../src-tauri/src/tap.rs"] #[allow(dead_code)] mod tap;
 mod core;

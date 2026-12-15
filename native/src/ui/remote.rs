@@ -14,6 +14,8 @@ use std::collections::{HashMap, HashSet};
 
 #[derive(Default)]
 pub struct RemoteState {
+    /// (0.9.6) a project's Network… dialog
+    pub net_dlg: Option<crate::ui::netui::NetDlg>,
     /// each remote Mac's connection, by ID
     pub states: HashMap<String, LinkState>,
     /// Settings: the n0 switch as the network side started with it (a change applies at the next start)

@@ -519,11 +519,13 @@ impl Eng {
         // live streaming: the local proxy (falls back to the log alone if it cannot start)
         let (tx, rx) = std::sync::mpsc::channel::<Value>();
         let mut tap_env: Vec<(String, String)> = vec![]; let mut tap_stop = None; let mut tap_note = None;
+        // the project's network through a machine (native Tern): its variables, and live streaming's way onward
+        let (mut net_env, net_up) = crate::net_for_cli(&s.cwd)?;
         if s.session.tap {
             let has_proxy = ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"].iter().any(|k| std::env::var(k).is_ok_and(|v| !v.is_empty()));
             if has_proxy { tap_note = Some("Live streaming is off: you already use a network proxy (HTTPS_PROXY)".to_string()); }
             else {
-                match crate::tap::certs(&s.home).and_then(|c| { let ca = c.ca_pem.clone(); crate::tap::start(c, tx.clone()).map(|t| (t, ca)) }) {
+                match crate::tap::certs(&s.home).and_then(|c| { let ca = c.ca_pem.clone(); crate::tap::start_via(c, tx.clone(), net_up).map(|t| (t, ca)) }) {
                     Ok((t, ca)) => {
                         // keep a CA you already trust for Node (a company certificate) next to Tern's
                         let ca = match std::env::var("NODE_EXTRA_CA_CERTS").ok().filter(|v| !v.is_empty()).and_then(|p| fs::read_to_string(p).ok()) {
@@ -533,6 +535,8 @@ impl Eng {
                         let url = format!("http://127.0.0.1:{}", t.port);
                         tap_env = vec![("HTTPS_PROXY".into(), url.clone()), ("https_proxy".into(), url), ("NODE_EXTRA_CA_CERTS".into(), ca.to_string_lossy().to_string())];
                         tap_stop = Some(t.stop);
+                        // live streaming's proxy carries Claude's traffic on to the machine: not the machine's proxy directly
+                        net_env.retain(|(k, _)| !matches!(k.as_str(), "HTTPS_PROXY" | "https_proxy"));
                     }
                     Err(e) => tap_note = Some(format!("Live streaming is off ({e}); the chat shows each step when it is done")),
                 }
@@ -546,7 +550,7 @@ impl Eng {
         cmd.cwd(&s.cwd);
         cmd.env("TERM", "xterm-256color");
         cmd.env("PATH", crate::extras::full_path());
-        for (k, v) in &tap_env { cmd.env(k, v); }
+        for (k, v) in net_env.iter().chain(tap_env.iter()) { cmd.env(k, v); }
         let mut child = pair.slave.spawn_command(cmd).map_err(|e| format!("Could not start claude: {e}"))?;
         if let Some(pid) = child.process_id() { let _ = fs::write(dir.join("pid"), pid.to_string()); }
         drop(pair.slave);
