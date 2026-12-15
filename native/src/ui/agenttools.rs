@@ -260,7 +260,9 @@ impl Workspace {
                 if auto.enabled && !was_on { crate::ui::automations::mark_on(&mut auto); }
                 let id = self.auto_save(auto.clone(), cx);
                 self.agents.page = crate::ui::agents::Page::Automation(id.clone());
-                Ok(format!("{} automation {} (id {}): {} → {}. It is {}. The user sees it in Agents (rail) with each run live.", if existing.is_some() { "Changed" } else { "Made" }, auto.name, id, auto.trigger.summary(), auto.steps.iter().map(|s| s.label()).collect::<Vec<_>>().join(" → "), if auto.enabled { "on" } else { "off: enable it with op enable when the user agrees" }))
+                // (0.9.5) what it would do for them waits for their own Allow
+                let consent = self.saved.automations.iter().find(|x| x.id == id).and_then(au::consent_needed).map(|w| format!(" {w} Tell the user plainly; you cannot allow it yourself.")).unwrap_or_default();
+                Ok(format!("{}{consent}", format!("{} automation {} (id {}): {} → {}. It is {}. The user sees it in Agents (rail) with each run live.", if existing.is_some() { "Changed" } else { "Made" }, auto.name, id, auto.trigger.summary(), auto.steps.iter().map(|s| s.label()).collect::<Vec<_>>().join(" → "), if self.saved.automations.iter().find(|x| x.id == id).is_some_and(|x| x.enabled) { "on" } else { "off: enable it with op enable when the user agrees" })))
             }
             "run" | "test" => {
                 let id = find(self, a["id"].as_str().unwrap_or("")).ok_or("No such automation")?;
@@ -317,6 +319,8 @@ impl Workspace {
             }
             "enable" | "disable" => {
                 let id = find(self, a["id"].as_str().unwrap_or("")).ok_or("No such automation")?;
+                // (0.9.5) its actions need the person's own Allow: Claude cannot give it
+                if op == "enable" { if let Some(why) = self.saved.automations.iter().find(|x| x.id == id).and_then(crate::core::automation::consent_needed) { self.open_agents(cx); return Err(format!("{why} Tell them: Agents shows an Allow card on the automation's page; you cannot allow it yourself.")) } }
                 self.auto_set_on(&id, op == "enable", cx);
                 Ok(format!("{} is {}", id, if op == "enable" { "on: it runs by itself while Tern is open" } else { "off" }))
             }

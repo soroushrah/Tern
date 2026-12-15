@@ -555,3 +555,8 @@ When a new bug is reported and fixed, add it here in the same change.
    Test: `a_task_started_after_the_server_came_up_is_not_ended_as_cut_off`.
 142. **A background task's card says what runs** (0.9.4): it showed only "Waiting for output…" for a command that
    prints at its end; now its description, kind and how long it has run.
+143. **A run never says "done" when a tool was refused** (0.9.5): a Teams reply refused by a rule outside Tern showed a
+   green "done" with "I couldn't send". Claude Code's refusals are read: the step fails in red with the reason, and a
+   refusal by an outside rule offers "Do it with me". Tern never approves such a rule's requests by itself.
+144. **What an automation does for the person needs their own one Allow** (0.9.5): never given by a save or by Claude;
+   new actions turn it off until allowed; automations on before 0.9.5 keep working.

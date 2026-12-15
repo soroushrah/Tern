@@ -3616,7 +3616,8 @@ fn automations_test_runs_first_checks_and_ask_me(cx: &mut TestAppContext) {
     let pump = |cx: &mut TestAppContext, done: &dyn Fn(&Workspace) -> bool| { for _ in 0..200 { cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.pump_remote(window, cx))).unwrap(); if cx.read(|cx| done(ws.read(cx))) { return } std::thread::sleep(std::time::Duration::from_millis(20)); } };
     let a: crate::core::automation::Automation = serde_json::from_value(json!({"id": "au2", "name": "Reply drafts", "enabled": true, "project": root.clone(), "trigger": {"kind": "manual"},
         "steps": [{"kind": "filter", "prompt": "only questions"}, {"kind": "session", "title": "Drafts", "reuse": true}, {"kind": "send", "text": "Draft a reply to {{item}}"}, {"kind": "wait_report"}, {"kind": "ask_me", "text": "Send this? {{report}}"}, {"kind": "act", "prompt": "Send {{report}}", "tools": ["mcp__chat__send_message"]}]})).unwrap();
-    cx.update(|cx| ws.update(cx, |w, cx| { w.auto_save(a, cx); }));
+    // (0.9.5) its Act step is done for the person only after their Allow
+    cx.update(|cx| ws.update(cx, |w, cx| { w.auto_save(a, cx); w.auto_allow("au2", cx); }));
     let sessions_before = cx.read(|cx| ws.read(cx).project().unwrap().sessions.len());
     // a test run: every step only says what it would do
     let rid = cx.update(|cx| ws.update(cx, |w, cx| w.auto_start("au2", crate::core::automation::Item { id: "t1".into(), title: "Can we meet?".into(), ..Default::default() }, true, cx))).unwrap();
@@ -9498,4 +9499,27 @@ fn a_background_tasks_card_says_what_runs_and_for_how_long(cx: &mut TestAppConte
     assert_eq!(l("local_agent", now - 7, now), "Agent · running for 7 s");
     assert_eq!(l("local_bash", now - 3720, now), "Shell command · running for 1 h 2 min");
     assert_eq!(l("local_bash", 0, now), "Shell command", "not known when it started: no time");
+}
+
+/// (0.9.5) An automation that acts for the person waits for their one Allow: it cannot be turned on before, the page
+/// shows what it would do, and Allow turns it on.
+#[gpui_kit::test]
+fn an_automation_that_acts_for_you_waits_for_your_allow(cx: &mut TestAppContext) {
+    let (st, root) = agents_state("consent");
+    let (h, ws) = open(cx, st);
+    frame(cx, h);
+    let a: crate::core::automation::Automation = serde_json::from_value(json!({"id": "au9", "name": "Reply for me", "enabled": true, "project": root.clone(), "trigger": {"kind": "manual"},
+        "steps": [{"kind": "act", "prompt": "Reply to {{item}}", "tools": ["mcp__claude_ai_Chat__send_message"]}]})).unwrap();
+    cx.update(|cx| ws.update(cx, |w, cx| { w.auto_save(a, cx); w.open_agents(cx); w.agents.page = crate::ui::agents::Page::Automation("au9".into()); cx.notify(); }));
+    frame(cx, h);
+    let on = |cx: &mut TestAppContext| cx.read(|cx| ws.read(cx).saved.automations.iter().find(|x| x.id == "au9").unwrap().enabled);
+    assert!(!on(cx), "saved on, but it waits for the person's Allow");
+    assert!(probe_at("au-consent").is_some(), "its page asks for the Allow");
+    click(cx, h, "au-toggle");
+    assert!(!on(cx), "the switch does not turn it on before the Allow");
+    click(cx, h, "au-allow");
+    assert!(on(cx), "Allow turns it on");
+    assert!(cx.read(|cx| ws.read(cx).saved.automations.iter().find(|x| x.id == "au9").unwrap().missing_consent().is_empty()));
+    clear_probes(); frame(cx, h);
+    assert!(probe_at("au-consent").is_none(), "the card is gone");
 }

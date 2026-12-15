@@ -518,6 +518,15 @@ impl Workspace {
                 .child(div().id("au-del-yes").relative().child(probe("au-del-yes")).cursor_pointer().h(px(28.)).px(px(12.)).flex().items_center().rounded(px(8.)).bg(t.red).text_color(gpui_kit::white()).text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD).child("Delete").on_click(cx.listener(move |w, _, _, cx| { w.auto_delete(&i6, cx); w.agents.confirm_delete = None; w.agents.page = Page::Overview; w.flash("Automation deleted", cx); cx.notify(); })))))
             .when(!a.describe.is_empty(), |d| d.child(div().text_size(px(12.)).text_color(t.fa).child(format!("“{}”", a.describe.trim()))))
             .when(!health.is_empty(), |d| d.child(div().text_size(px(12.5)).text_color(if a.last_error.is_some() { t.red } else { t.mu }).child(health)))
+            // (0.9.5) what it would do for the person waits for their one Allow (only their own tap gives it)
+            .when(!a.missing_consent().is_empty(), |d| { let (ia, miss) = (a.id.clone(), a.missing_consent());
+                d.child(div().id("au-consent").relative().child(probe("au-consent")).p(px(12.)).rounded(px(10.)).border_1().border_color(t.clay.opacity(0.6)).flex().flex_col().gap(px(6.)).text_size(px(13.))
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child("Allow Tern to do these for you, every time this automation runs?"))
+                    .children(miss.iter().map(|m| div().text_color(t.mu).child(format!("• {}", crate::core::automation::tool_words(m)))))
+                    .child(div().text_size(px(12.)).text_color(t.fa).child("You are responsible for what it does with them. You can take this back by turning it off or editing it. If a rule outside Tern (your organization's) needs a person each time, Tern still asks you then."))
+                    .child(div().flex().gap(px(8.)).child(div().id("au-allow").relative().child(probe("au-allow")).cursor_pointer().h(px(30.)).px(px(14.)).flex().items_center().rounded(px(8.)).bg(t.clay).text_color(t.on_clay).font_weight(FontWeight::SEMIBOLD).child("Allow and turn on")
+                        .on_click(cx.listener(move |w, _, _, cx| w.auto_allow(&ia, cx))))))
+            })
             .when_some(self.auto.peek.get(&a.id).cloned(), |d, pk| d.child(div().p(px(10.)).rounded(px(10.)).bg(t.island2).flex().flex_col().gap(px(4.)).text_size(px(12.5))
                 .child(div().font_weight(FontWeight::SEMIBOLD).text_color(t.fa).child(match &pk { Ok(v) => format!("CHECK NOW FOUND {} ITEM{}", v.len(), if v.len() == 1 { "" } else { "S" }), Err(_) => "CHECK NOW FAILED".into() }))
                 .children(match pk { Ok(v) => v.into_iter().take(10).map(|i| div().text_color(t.mu).overflow_hidden().whitespace_nowrap().text_ellipsis().child(format!("{} · {}", i.title, if i.url.is_empty() { i.id } else { i.url }))).collect::<Vec<_>>(), Err(e) => vec![div().text_color(t.red).child(e)] })));
@@ -542,6 +551,10 @@ impl Workspace {
                 let (aid2, rid2) = (a.id.clone(), r.id.clone());
                 div().flex().flex_col().gap(px(4.)).mt(px(2.))
                     .when_some(note.clone(), |d, n| d.child(div().text_size(px(12.)).font_family(crate::theme::MONO).text_color(if st == "failed" { t.red } else { t.mu }).child(if open { n.chars().take(4000).collect::<String>() } else { one_line(&n, 140) })))
+                    // (0.9.5) refused by a rule outside Tern: the person does it with Claude, approving it themselves
+                    .when(note.as_deref().is_some_and(|n| n.contains(crate::core::automation::REFUSED)), |d| { let u2 = used.clone();
+                        d.child(div().id(SharedString::from(format!("au-withme-{i}"))).relative().child(probe(format!("au-withme-{i}"))).cursor_pointer().text_size(px(12.)).text_color(t.clay).child("Do it with me (you approve it in Claude)")
+                            .on_click(cx.listener(move |w, _, _, cx| { cx.stop_propagation(); let sid = w.new_session(cx); if let Some(x) = w.sess_mut(&sid) { x.mode = "default".into(); } w.show_claude = true; w.send(format!("Do this for me now. When a tool asks for my approval, I approve it myself in the card:\n\n{u2}"), Some(sid), vec![], cx); }))) })
                     .when(open && used != s.full(), |d| d.child(div().text_size(px(11.5)).text_color(t.fa).child(format!("In this run: {}", used.chars().take(1500).collect::<String>()))))
                     .when(open && ended, |d| d.child(div().id(SharedString::from(format!("au-again-{i}"))).relative().child(probe(format!("au-again-{i}"))).cursor_pointer().text_size(px(12.)).text_color(t.clay).hover(|s| s.text_color(t.tx)).child("Run again from here")
                         .on_click(cx.listener(move |w, _, _, cx| { cx.stop_propagation(); match w.auto_rerun_from(&aid2, &rid2, i, cx) { Ok(_) => w.flash(&format!("Running again from step {}", i + 1), cx), Err(e) => w.flash(&e, cx) } }))))

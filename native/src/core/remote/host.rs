@@ -785,7 +785,9 @@ async fn handle(inner: &Arc<Inner>, guest: &str, no: u64, tx: &mpsc::UnboundedSe
             json!(blocking(move || { let (r, id, rid) = (a2["root"].as_str().unwrap_or(""), a2["id"].as_str().unwrap_or(""), a2["run"].as_str().unwrap_or(""));
                 match a2["op"].as_str().unwrap_or("") {
                     "delete" => Ok(super::serverauto::delete(&i2, r, id).to_string()),
-                    "on" => Ok(super::serverauto::set_on(&i2, r, id, true).to_string()),
+                    "on" => { if let Some(why) = super::serverauto::load(&i2, r).automations.iter().find(|x| x.id == id).and_then(crate::core::automation::consent_needed) { return Err(why) } Ok(super::serverauto::set_on(&i2, r, id, true).to_string()) }
+                    // (0.9.5) the person's Allow, from a device (Claude's tool has no way to it)
+                    "consent" => Ok(super::serverauto::give_consent(&i2, r, id).to_string()),
                     "off" => Ok(super::serverauto::set_on(&i2, r, id, false).to_string()),
                     "run" | "test" => { let it = &a2["item"]; let item = crate::core::automation::Item { id: format!("manual-{}", now_ms()), title: it["title"].as_str().unwrap_or("Run now").into(), text: it["text"].as_str().unwrap_or("").into(), url: it["url"].as_str().unwrap_or("").into() }; super::serverauto::start(&i2, r, id, item, a2["op"] == "test").ok_or("Could not start it".to_string()) }
                     "answer" => super::serverauto::answer(&i2, r, id, rid, a2["go"].as_bool().unwrap_or(true)),
