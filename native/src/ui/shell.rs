@@ -78,6 +78,11 @@ pub struct Workspace {
     pub term_auto_full: bool,
     pub term_rename: Option<(String, gpui_kit::Entity<gpui_component::input::InputState>)>,
     pub term_rename_sub: Option<gpui_kit::Subscription>,
+    /// (0.9.2) a project tab's right-click menu (project id, where) and its rename in place: only the tab's label
+    /// changes; everything the project keeps (databases, web pages, settings, sessions) is tied to its folder and id
+    pub proj_menu: Option<(String, gpui_kit::Point<gpui_kit::Pixels>)>,
+    pub proj_rename: Option<(String, gpui_kit::Entity<gpui_component::input::InputState>)>,
+    pub proj_rename_sub: Option<gpui_kit::Subscription>,
     pub term_tx: futures::channel::mpsc::UnboundedSender<crate::ui::terminal::TermEv>,
     pub reload_pending: bool,
     /// remote projects: connections, a Mac asking to come in, Connect to a Mac
@@ -282,7 +287,7 @@ impl Workspace {
         let mut w = Workspace { pkg: Default::default(), dbg: Default::default(), editx: Default::default(), gx: Default::default(), runx: Default::default(), saved, show_claude, show_term: false, center: Center::Editor, toast: None, engine_err: None, vars: Default::default(), toast_undo: None, toast_gen: 0, focus_before: None, term_keys: false, tree: TreeState::default(), editors: Editors::default(),
             engines: std::sync::Arc::new(crate::core::engine::Engines::default()), tx, chat: Default::default(), panes_ui: Default::default(), mode_gen: Default::default(), window_active: true,
             slash_cache: Default::default(), review: None, review_ui: None, review_nonce: 0, confirm_bypass: false, confirm_bypass_for: None, cli_surfaces: Default::default(), focus_later: None,
-            terms: vec![], active_term: None, term_last: Default::default(), term_max: false, term_auto_full: false, term_rename: None, term_rename_sub: None, term_tx, reload_pending: false, remote: Default::default(), db: Default::default(), quit_ask: false, files: Default::default(), agents: Default::default(), auto: Default::default(), docker: Default::default(), web: Default::default(), overlay: None, gh_signin: None, cs_claude_ask: None, cs_stop_note: None, retheme: false, last_shift: 0, resizing: None, lsp: Default::default(), lsp_tx, lsp_status: Default::default(), lsp_diag: Default::default(), lang: Default::default(), keymap: vec![], keymap_source: String::new(), key_rec: None, keys: Default::default(), sel_stack: Default::default(), rename_at: None, param_info: None, nav: vec![], nav_idx: 0, tree_focus: cx.focus_handle(), mem_used_pct: 0, mem_polling: false, ask_pop: None, ask_seen: None, term_just_selected: None, upd: Default::default(), choice: None, popup: None, run_info: Default::default() };
+            terms: vec![], active_term: None, term_last: Default::default(), term_max: false, term_auto_full: false, term_rename: None, term_rename_sub: None, proj_menu: None, proj_rename: None, proj_rename_sub: None, term_tx, reload_pending: false, remote: Default::default(), db: Default::default(), quit_ask: false, files: Default::default(), agents: Default::default(), auto: Default::default(), docker: Default::default(), web: Default::default(), overlay: None, gh_signin: None, cs_claude_ask: None, cs_stop_note: None, retheme: false, last_shift: 0, resizing: None, lsp: Default::default(), lsp_tx, lsp_status: Default::default(), lsp_diag: Default::default(), lang: Default::default(), keymap: vec![], keymap_source: String::new(), key_rec: None, keys: Default::default(), sel_stack: Default::default(), rename_at: None, param_info: None, nav: vec![], nav_idx: 0, tree_focus: cx.focus_handle(), mem_used_pct: 0, mem_polling: false, ask_pop: None, ask_seen: None, term_just_selected: None, upd: Default::default(), choice: None, popup: None, run_info: Default::default() };
         w.search_settings_changed();
         // database connections: this Mac's store
         w.db_refresh_store();
@@ -569,20 +574,26 @@ impl Workspace {
         let tabs = self.saved.projects.iter().map(|p| {
             let on = Some(&p.id) == active.as_ref(); let id = p.id.clone(); let close = p.id.clone();
             let (drag_id, drop_id, over_id, order) = (p.id.clone(), p.id.clone(), p.id.clone(), order.clone());
+            let ren = self.proj_rename.as_ref().filter(|(r, _)| *r == p.id).map(|(_, i)| i.clone()); let menu = p.id.clone();
             div().id(SharedString::from(format!("ptab-{}", p.id))).relative().child(probe(format!("ptab-{}", p.id))).h(px(32.)).px(px(12.)).rounded(px(10.)).flex().items_center().gap(px(8.))
                 .text_size(px(14.)).font_weight(FontWeight::MEDIUM).border_1()
                 .when(on, |d| d.bg(t.island2).border_color(t.bd2).text_color(t.tx)).when(!on, |d| d.border_color(gpui_kit::transparent_black()).text_color(t.mu).hover(|s| s.bg(t.hover)))
                 .child(div().size(px(8.)).rounded(px(4.)).bg(hex(&p.color)))
                 // a project on another Mac: a globe, colored by its connection
                 .when_some(self.remote_badge(&p.root, t), |d, (c, _)| d.child(icon("globe", 13., c)))
-                .child(p.name.clone())
+                .when(ren.is_none(), |d| d.child(p.name.clone()))
+                .when_some(ren.clone(), |d, inp| d.child(div().w(px(160.)).child(gpui_component::Sizable::xsmall(gpui_component::input::Input::new(&inp)).appearance(false))))
+                // renamed: the folder it stands for on hover
+                .when(ren.is_none() && p.name != folder_name(&p.root), |d| { let root = p.root.clone(); d.tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(root.clone()).build(window, cx)) })
                 .when(on, |d| d.child(div().id(SharedString::from(format!("pclose-{close}"))).opacity(0.5).rounded(px(5.)).hover(|s| s.opacity(1.).bg(t.bd2))
                     .child(icon("x", 12., t.mu)).on_click(cx.listener(move |w, _, _, cx| { w.close_project(&close); cx.notify(); }))))
                 // drag a project onto another to put it there, like session tabs
                 .on_drag(crate::ui::chat::TabDrag { kind: "project", id: drag_id, title: p.name.clone() }, move |d, _, _, cx| cx.new(|_| crate::ui::chat::DragGhost { title: d.title.clone(), t: tt }))
                 .drag_over::<crate::ui::chat::TabDrag>(move |st, d: &crate::ui::chat::TabDrag, _, _| { let (f, t2) = (order.iter().position(|x| *x == d.id), order.iter().position(|x| *x == over_id)); match (d.kind, f, t2) { ("project", Some(f), Some(t2)) if f != t2 => if f < t2 { st.border_r_2().border_color(tt.clay) } else { st.border_l_2().border_color(tt.clay) }, _ => st } })
                 .on_drop(cx.listener(move |w, d: &crate::ui::chat::TabDrag, _, cx| { if d.kind == "project" { w.move_project(&d.id, &drop_id, cx); } }))
-                .on_click(cx.listener(move |w, _, _, cx| { w.switch_project(&id); cx.notify(); }))
+                // a double-click renames the tab in place; a right-click: Rename…, Use the folder's name, Close
+                .on_click(cx.listener(move |w, e: &gpui_kit::ClickEvent, window, cx| { if w.proj_rename.as_ref().is_some_and(|(r, _)| *r == id) { return } if e.click_count() >= 2 { w.start_proj_rename(&id, window, cx); } else { w.switch_project(&id); cx.notify(); } }))
+                .on_mouse_down(gpui_kit::MouseButton::Right, cx.listener(move |w, e: &gpui_kit::MouseDownEvent, _, cx| { cx.stop_propagation(); w.chat.sess_menu = None; w.proj_menu = Some((menu.clone(), e.position)); cx.notify(); }))
         });
         div().h(px(48.)).flex_none().flex().items_center().gap(px(14.)).pl(px(86.)).pr(px(14.))
             // Tern open a second time: say which window this is (each has its own projects)
@@ -874,13 +885,48 @@ impl Workspace {
         self.saved.active_id = Some(id.to_string()); self.refresh_project(); self.persist();
         if self.project().map(|p| crate::core::remote::split(&p.root).map(|x| x.0.to_string())) != was { self.chat.health_recheck = true; }
     }
+    /// (0.9.2) Rename a project tab in place (double-click it, or Rename… in its right-click menu): Enter or a click
+    /// elsewhere keeps it, Escape does not. Only the label: the project stays the same folder with the same id.
+    pub fn start_proj_rename(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        use gpui_component::input::{InputEvent, InputState};
+        self.proj_menu = None;
+        let Some(name) = self.saved.projects.iter().find(|p| p.id == id).map(|p| p.name.clone()) else { return };
+        let inp = cx.new(|cx| { let mut st = InputState::new(window, cx); st.set_value(name, window, cx); st });
+        inp.update(cx, |st, cx| { st.focus(window, cx); st.select_all(window, cx); });
+        let id2 = id.to_string();
+        self.proj_rename_sub = Some(cx.subscribe(&inp, move |w: &mut Workspace, st, ev: &InputEvent, cx| match ev {
+            InputEvent::PressEnter { .. } | InputEvent::Blur => { let v = st.read(cx).value().to_string(); w.finish_proj_rename(&id2, Some(v), cx); }
+            _ => {}
+        }));
+        self.proj_rename = Some((id.to_string(), inp)); cx.notify();
+    }
+    /// The new label kept (None: Escape, nothing changes). Emptied: the folder's name again.
+    pub fn finish_proj_rename(&mut self, id: &str, name: Option<String>, cx: &mut Context<Self>) {
+        if self.proj_rename.as_ref().is_none_or(|(s, _)| s != id) { return }
+        self.proj_rename = None; self.proj_rename_sub = None;
+        if let Some(n) = name { self.set_proj_name(id, &n); }
+        cx.notify();
+    }
+    /// A project's label: at most 40 characters, one line; empty gives back the folder's name. Saved with the window.
+    pub fn set_proj_name(&mut self, id: &str, name: &str) {
+        let n: String = name.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(40).collect();
+        let Some(p) = self.saved.projects.iter_mut().find(|p| p.id == id) else { return };
+        let n = if n.is_empty() { folder_name(&p.root) } else { n };
+        if p.name != n { p.name = n; self.persist(); }
+    }
+}
+
+/// The name a project gets from its folder (the last part of its path, on this Mac or another).
+pub fn folder_name(root: &str) -> String {
+    let path = crate::core::remote::split(root).map(|x| x.1).unwrap_or(root).trim_end_matches('/');
+    std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().to_string()).filter(|n| !n.is_empty()).unwrap_or_else(|| if path.is_empty() { "/".to_string() } else { path.to_string() })
 }
 
 pub fn add_project(s: &mut Saved, root: &str) {
     let root = root.trim_end_matches('/').to_string();
     if let Some(p) = s.projects.iter().find(|p| p.root == root) { s.active_id = Some(p.id.clone()); return }
     let id = store::uid();
-    let name = std::path::Path::new(&root).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or(root.clone());
+    let name = folder_name(&root);
     let color = store::COLORS[s.projects.len() % store::COLORS.len()].to_string();
     s.projects.push(Project { id: id.clone(), name, root, color, tabs: vec![], active: None, expanded: Default::default(), sessions: vec![], active_session: None, terms: vec![], active_term: None, split: "1".into(), panes: vec![], last_active: 0, recent: vec![], git: Default::default(), branch: None, touched: vec![], sel_dir: None, deps_dismissed: String::new(), editor_split: None, bookmarks: vec![], java_home: None, android_home: None, web_build: None, team: vec![], inbox: vec![], checks: vec![], checks_fix: 0, checks_limit: 0, ci_fix: 0 });
     s.active_id = Some(id);
@@ -992,14 +1038,26 @@ impl Render for Workspace {
                 .child(item("sm-close", "Close", false).on_click(cx.listener(move |w, _, _, cx| { w.chat.sess_menu = None; w.close_session(&s3, cx); })))
                 .when(n > 1, |d| d.child(item("sm-others", "Close other sessions", false).on_click(cx.listener(move |w, _, _, cx| { w.chat.sess_menu = None; w.close_other_sessions(&s4, cx); }))))
         });
+        // (0.9.2) a project tab's right-click menu
+        let pmenu = self.proj_menu.clone().map(|(pid, p)| {
+            let item = |id: &str, label: &str| div().id(SharedString::from(id.to_string())).relative().child(probe(id.to_string())).flex().items_center().px(px(10.)).h(px(28.)).rounded(px(6.)).text_size(px(13.)).text_color(t.tx).hover(|s| s.bg(t.clay).text_color(t.on_clay)).child(label.to_string());
+            let renamed = self.saved.projects.iter().find(|x| x.id == pid).is_some_and(|x| x.name != folder_name(&x.root));
+            let (p1, p2, p3) = (pid.clone(), pid.clone(), pid.clone());
+            div().absolute().occlude().left(p.x.min(window.viewport_size().width - gpui_kit::px(220.))).top(p.y).w(px(210.)).p(px(4.)).flex().flex_col().rounded(px(10.)).bg(t.modal).border_1().border_color(t.bd2).shadow_lg()
+                .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(item("pm-rename", "Rename…").on_click(cx.listener(move |w, _, window, cx| w.start_proj_rename(&p1, window, cx))))
+                .when(renamed, |d| d.child(item("pm-folder-name", "Use the folder's name").on_click(cx.listener(move |w, _, _, cx| { w.proj_menu = None; w.set_proj_name(&p2, ""); cx.notify(); }))))
+                .child(div().h(px(1.)).my(px(4.)).bg(t.bd))
+                .child(item("pm-close", "Close project").on_click(cx.listener(move |w, _, _, cx| { w.proj_menu = None; w.close_project(&p3); cx.notify(); })))
+        });
         div().size_full().relative().flex().flex_col().bg(t.bg)
             .on_mouse_move(cx.listener(|w, e: &gpui_kit::MouseMoveEvent, _, cx| { if w.resizing.is_some() { if e.pressed_button == Some(gpui_kit::MouseButton::Left) { w.drag_resize(e.position, cx); } else { w.resizing = None; w.persist(); cx.notify(); } } }))
             .on_mouse_up(gpui_kit::MouseButton::Left, cx.listener(|w, e: &gpui_kit::MouseUpEvent, window, cx| { if w.resizing.take().is_some() { w.persist(); cx.notify(); return } let pos = e.position; cx.defer_in(window, move |w, window, cx| w.selection_popup(pos, window, cx)); }))
             // a click anywhere on Tern takes the keyboard back from a web page
             .capture_key_down(cx.listener(|w, e: &gpui_kit::KeyDownEvent, window, cx| { if w.web_key(e, window, cx) { cx.stop_propagation(); } }))
             .capture_any_mouse_down(cx.listener(|w, _, _, _| w.web_take_keyboard()))
-            .on_mouse_down(gpui_kit::MouseButton::Left, cx.listener(|w, _, _, cx| { if w.ask_pop.take().is_some() | w.chat.sess_menu.take().is_some() | std::mem::take(&mut w.remote.menu) | w.db.picker.take().is_some() | w.db.menu.take().is_some() | w.files.menu.take().is_some() | w.debug_close_popups() | w.run_close_popups() { cx.notify(); } }))
-            .on_mouse_down(gpui_kit::MouseButton::Right, cx.listener(|w, _, _, cx| { if w.chat.sess_menu.take().is_some() { cx.notify(); } }))
+            .on_mouse_down(gpui_kit::MouseButton::Left, cx.listener(|w, _, _, cx| { if w.ask_pop.take().is_some() | w.chat.sess_menu.take().is_some() | w.proj_menu.take().is_some() | std::mem::take(&mut w.remote.menu) | w.db.picker.take().is_some() | w.db.menu.take().is_some() | w.files.menu.take().is_some() | w.debug_close_popups() | w.run_close_popups() { cx.notify(); } }))
+            .on_mouse_down(gpui_kit::MouseButton::Right, cx.listener(|w, _, _, cx| { if w.chat.sess_menu.take().is_some() | w.proj_menu.take().is_some() { cx.notify(); } }))
             .on_scroll_wheel(cx.listener(|w, _, _, cx| { if w.ask_pop.take().is_some() { cx.notify(); } })).on_action(cx.listener(|w, _: &Save, _, cx| w.save_active(cx))).text_color(t.tx).font_family(SANS).text_size(px(14.))
             .on_drop(cx.listener(|w, p: &gpui_kit::ExternalPaths, _, cx| { let v: Vec<_> = p.paths().to_vec(); w.drop_paths(&v, cx); }))
             .on_action(cx.listener(|w, _: &crate::ui::overlays::ToggleClaude, _, cx| { w.show_claude = !w.show_claude; cx.notify(); }))
@@ -1031,7 +1089,7 @@ impl Render for Workspace {
             .on_modifiers_changed(cx.listener(|w, e: &gpui_kit::ModifiersChangedEvent, window, cx| { w.keys_modifiers(&e.modifiers); w.shift_tap(&e.modifiers, window, cx) }))
             .capture_key_down(cx.listener(|w, _: &gpui_kit::KeyDownEvent, _, _| w.shift_typed()))
             .on_action(cx.listener(|w, _: &crate::ui::overlays::ChatFind, window, cx| { if let Some(s) = w.project().and_then(|p| p.active_session.clone()) { w.open_find(&s, window, cx); } }))
-            .on_action(cx.listener(|w, _: &crate::ui::overlays::CloseOverlay, _, cx| { if w.chat.sess_menu.take().is_some() { cx.notify(); } else if let Some(s) = w.term_rename.as_ref().map(|x| x.0.clone()) { w.finish_term_rename(&s, None, cx); } else if let Some(s) = w.chat.sess_rename.as_ref().map(|x| x.0.clone()) { w.finish_rename(&s, None, cx); } else if w.popup.is_some() { w.popup = None; cx.notify(); } else if w.overlay.is_some() { w.overlay = None; cx.notify(); } else if w.ask_pop.take().is_some() || w.param_info.take().is_some() { cx.notify(); } else if !w.editx_escape(cx) { cx.propagate(); } }))
+            .on_action(cx.listener(|w, _: &crate::ui::overlays::CloseOverlay, _, cx| { if w.chat.sess_menu.take().is_some() | w.proj_menu.take().is_some() { cx.notify(); } else if let Some(s) = w.proj_rename.as_ref().map(|x| x.0.clone()) { w.finish_proj_rename(&s, None, cx); } else if let Some(s) = w.term_rename.as_ref().map(|x| x.0.clone()) { w.finish_term_rename(&s, None, cx); } else if let Some(s) = w.chat.sess_rename.as_ref().map(|x| x.0.clone()) { w.finish_rename(&s, None, cx); } else if w.popup.is_some() { w.popup = None; cx.notify(); } else if w.overlay.is_some() { w.overlay = None; cx.notify(); } else if w.ask_pop.take().is_some() || w.param_info.take().is_some() { cx.notify(); } else if !w.editx_escape(cx) { cx.propagate(); } }))
             .child(self.title_bar(&t, cx))
             .children(self.remote_banner(&t, cx))
             .child(body)
@@ -1041,6 +1099,7 @@ impl Render for Workspace {
             .children(popup)
             .children(askpop)
             .children(smenu)
+            .children(pmenu)
             .children(self.update_card(&t, cx))
             .children(self.cli_card(&t, cx))
             .children(self.remote_ask_card(&t, cx))

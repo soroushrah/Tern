@@ -515,6 +515,49 @@ fn right_click_a_session_tab_to_rename_it(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn a_project_tab_is_renamed_and_only_its_label_changes(cx: &mut TestAppContext) {
+    let mut st = db_state(json!([db_conn("c1", "dev")])); st["projects"][0]["name"] = json!("tern-uitest-proj");
+    let (h, ws) = open(cx, st);
+    frame(cx, h);
+    let before = cx.read(|cx| { let p = ws.read(cx).project().unwrap(); (p.id.clone(), p.root.clone()) });
+    let conns = cx.read(|cx| ws.read(cx).db_conns().len());
+    assert_eq!(conns, 1, "the project's database connection");
+    // right-click → Rename…: the name is selected, typing replaces it, Enter keeps it
+    mouse(cx, h, "ptab-p", gpui_kit::MouseButton::Right, 1);
+    assert_eq!(cx.read(|cx| ws.read(cx).proj_menu.as_ref().map(|m| m.0.clone())), Some("p".into()), "the tab's menu opens");
+    assert!(crate::ui::kit::PROBES.with(|x| !x.borrow().contains_key("pm-folder-name")), "not renamed yet: no way back to offer");
+    click(cx, h, "pm-rename");
+    assert!(cx.read(|cx| ws.read(cx).proj_menu.is_none()), "the menu closes");
+    input(cx, h, "  Shop   API  "); press(cx, h, "enter");
+    let after = cx.read(|cx| { let p = ws.read(cx).project().unwrap(); (p.name.clone(), p.id.clone(), p.root.clone()) });
+    assert_eq!(after.0, "Shop API", "one line, spaces tidied");
+    assert_eq!((after.1, after.2), before, "the same project: same id, same folder");
+    assert_eq!(cx.read(|cx| ws.read(cx).db_conns().len()), conns, "its databases stay (they belong to its folder)");
+    assert!(cx.read(|cx| ws.read(cx).chat.dirty), "saved with the window");
+    // double-click renames too; Escape keeps the name it had
+    mouse(cx, h, "ptab-p", gpui_kit::MouseButton::Left, 2);
+    assert_eq!(cx.read(|cx| ws.read(cx).proj_rename.as_ref().map(|m| m.0.clone())), Some("p".into()));
+    input(cx, h, "never mind"); press(cx, h, "escape");
+    assert_eq!(cx.read(|cx| ws.read(cx).project().unwrap().name.clone()), "Shop API");
+    // renamed: "Use the folder's name" gives the folder's name back
+    mouse(cx, h, "ptab-p", gpui_kit::MouseButton::Right, 1);
+    click(cx, h, "pm-folder-name");
+    assert_eq!(cx.read(|cx| ws.read(cx).project().unwrap().name.clone()), "tern-uitest-proj");
+    // an emptied name is the folder's name too
+    mouse(cx, h, "ptab-p", gpui_kit::MouseButton::Left, 2);
+    press(cx, h, "backspace"); press(cx, h, "enter");
+    assert_eq!(cx.read(|cx| ws.read(cx).project().unwrap().name.clone()), "tern-uitest-proj");
+}
+
+#[test]
+fn a_projects_folder_name_on_this_mac_or_another() {
+    use crate::ui::shell::folder_name;
+    assert_eq!(folder_name("/Users/me/code/shop/"), "shop");
+    assert_eq!(folder_name(&crate::core::remote::join("abc", "/home/me/shop")), "shop");
+    assert_eq!(folder_name(&crate::core::remote::join("abc", "/")), "/");
+}
+
+#[gpui_kit::test]
 fn closing_the_last_session_hides_the_chat(cx: &mut TestAppContext) {
     let (h, ws) = open(cx, two_sessions());
     frame(cx, h);
