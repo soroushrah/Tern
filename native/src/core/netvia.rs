@@ -1,0 +1,155 @@
+//! (0.9.6) Network through a machine: a project on this computer keeps its work here (Claude Code and its tools, builds,
+//! the editor), while its connections go out through a Tern machine the person picked, like a per-project VPN: Claude's
+//! traffic with Anthropic, its databases, its web pages, and (only when asked) its commands. Each connection becomes a
+//! stream over Tern's encrypted link (iroh, QUIC) and comes out on that machine (`remote::socks`). When the machine is
+//! offline the project says so and waits: never a silent fall back to this computer's network.
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::sync::Mutex;
+
+fn yes() -> bool { true }
+/// A project's choice (saved with the project).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
+pub struct NetVia {
+    /// the machine's id (Settings → Remote) and its name as shown
+    pub machine: String,
+    #[serde(default)] pub name: String,
+    /// Claude's traffic (Stream and CLI engines, automations of this project)
+    #[serde(default = "yes")] pub claude: bool,
+    /// the project's database connections
+    #[serde(default = "yes")] pub dbs: bool,
+    /// the web panel's pages of this project
+    #[serde(default = "yes")] pub web: bool,
+    /// the project's terminals and Claude's Bash commands (off: they use this computer's network)
+    #[serde(default)] pub commands: bool,
+}
+
+static MAP: Mutex<Option<HashMap<String, NetVia>>> = Mutex::new(None);
+
+/// What the window knows (every project with a choice): set again whenever it changes.
+pub fn set_all(v: impl IntoIterator<Item = (String, NetVia)>) {
+    *MAP.lock().unwrap_or_else(|e| e.into_inner()) = Some(v.into_iter().filter(|(_, n)| !n.machine.is_empty()).map(|(r, n)| (r.trim_end_matches('/').to_string(), n)).collect());
+}
+/// The choice of the project that holds `dir` (its folder or one inside it; the longest match).
+pub fn for_dir(dir: &str) -> Option<NetVia> {
+    let g = MAP.lock().unwrap_or_else(|e| e.into_inner());
+    let d = dir.trim_end_matches('/');
+    g.as_ref()?.iter().filter(|(r, _)| d == r.as_str() || d.starts_with(&format!("{r}/"))).max_by_key(|(r, _)| r.len()).map(|(_, n)| n.clone())
+}
+fn shown(v: &NetVia) -> String { if v.name.is_empty() { crate::core::remote::short(&v.machine) } else { v.name.clone() } }
+/// The machine's proxy on this computer (127.0.0.1:port), when the machine is online; else why not, in plain words.
+pub fn proxy_port(v: &NetVia) -> Result<u16, String> {
+    proxy_online(v)?;
+    crate::core::remote::socks::port_for(&v.machine)
+}
+/// The wrapper Claude Code runs each Bash command (and local MCP server) through when commands stay on this computer's
+/// network: Claude Code's own documented CLAUDE_CODE_SHELL_PREFIX; it gets the whole command as one text for a shell.
+const WRAPPER: &str = "#!/bin/sh\n# Tern (network through a machine): this command uses this computer's network, not the machine's\nunset HTTPS_PROXY https_proxy HTTP_PROXY http_proxy ALL_PROXY all_proxy NO_PROXY no_proxy\nif [ -n \"$TERN_NET_PREV_PREFIX\" ]; then p=\"$TERN_NET_PREV_PREFIX\"; unset TERN_NET_PREV_PREFIX; exec \"$p\" \"$@\"; fi\nif [ \"$#\" -eq 1 ]; then exec \"${SHELL:-/bin/sh}\" -c \"$1\"; fi\nexec \"$@\"\n";
+fn wrapper() -> Result<String, String> {
+    let p = std::path::Path::new(&crate::backend::extras::home()).join(".tern").join("net-direct.sh");
+    if std::fs::read_to_string(&p).ok().as_deref() != Some(WRAPPER) {
+        if let Some(d) = p.parent() { std::fs::create_dir_all(d).map_err(|e| e.to_string())?; }
+        std::fs::write(&p, WRAPPER).map_err(|e| e.to_string())?;
+        #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())?; }
+    }
+    Ok(p.to_string_lossy().to_string())
+}
+/// The proxy variables every program understands (curl, npm, git, pip, Node, Python…).
+fn proxy_vars(port: u16) -> Vec<(String, String)> {
+    let h = format!("http://127.0.0.1:{port}");
+    vec![("HTTPS_PROXY".into(), h.clone()), ("https_proxy".into(), h.clone()), ("HTTP_PROXY".into(), h.clone()), ("http_proxy".into(), h),
+         ("ALL_PROXY".into(), format!("socks5h://127.0.0.1:{port}")), ("all_proxy".into(), format!("socks5h://127.0.0.1:{port}")),
+         ("NO_PROXY".into(), "localhost,127.0.0.1,::1".into()), ("no_proxy".into(), "localhost,127.0.0.1,::1".into())]
+}
+/// For a Claude started in `dir`: the variables that send its traffic through the machine (and keep its Bash on this
+/// computer's network unless the project's commands go through too). None: this computer's network.
+pub fn claude_env(dir: &str) -> Result<Option<Vec<(String, String)>>, String> {
+    let Some(v) = for_dir(dir).filter(|v| v.claude) else { return Ok(None) };
+    let port = proxy_port(&v)?;
+    let mut e = proxy_vars(port);
+    if !v.commands {
+        e.push(("CLAUDE_CODE_SHELL_PREFIX".into(), wrapper()?));
+        if let Ok(prev) = std::env::var("CLAUDE_CODE_SHELL_PREFIX") { if !prev.is_empty() { e.push(("TERN_NET_PREV_PREFIX".into(), prev)); } }
+    }
+    Ok(Some(e))
+}
+/// For the CLI engine's live-streaming proxy: the machine's proxy port it connects onward through. None: straight.
+pub fn claude_upstream(dir: &str) -> Result<Option<u16>, String> {
+    match for_dir(dir).filter(|v| v.claude) { Some(v) => proxy_port(&v).map(Some), None => Ok(None) }
+}
+/// For a terminal of the project: the proxy variables when its commands go through the machine.
+pub fn command_env(dir: &str) -> Result<Vec<(String, String)>, String> {
+    match for_dir(dir).filter(|v| v.commands) { Some(v) => proxy_port(&v).map(proxy_vars), None => Ok(vec![]) }
+}
+/// For a database connection of the project: the machine it goes through (its id). None: this computer's network.
+pub fn db_machine(dir: &str) -> Option<NetVia> { for_dir(dir).filter(|v| v.dbs) }
+/// For the web panel's pages of the project: the machine they load through.
+pub fn web_machine(dir: &str) -> Option<String> { for_dir(dir).filter(|v| v.web).map(|v| v.machine) }
+
+/// Whether any project has a choice (nothing to look up otherwise).
+pub fn any() -> bool { MAP.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|m| !m.is_empty()) }
+
+/// A local port whose every connection is a stream to `host:port` as the machine reaches it (a database, for any
+/// engine: its driver just connects to 127.0.0.1). It stops when dropped.
+pub struct Forward { pub port: u16, stop: tokio::sync::watch::Sender<bool> }
+impl Drop for Forward { fn drop(&mut self) { let _ = self.stop.send(true); } }
+pub async fn forward(v: &NetVia, host: &str, port: u16) -> Result<Forward, String> {
+    proxy_online(v)?;
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.map_err(|e| e.to_string())?;
+    let lp = l.local_addr().map_err(|e| e.to_string())?.port();
+    let (tx, mut rx) = tokio::sync::watch::channel(false);
+    let (h, m) = (host.to_string(), v.machine.clone());
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = rx.changed() => break,
+                a = l.accept() => {
+                    let Ok((c, _)) = a else { continue };
+                    let (h, m) = (h.clone(), m.clone());
+                    tokio::spawn(async move {
+                        let Ok(link) = crate::core::remote::link(&m) else { return };
+                        let Ok((mut s, mut r)) = link.tunnel(&h, port).await else { return };
+                        let (mut cr, mut cw) = c.into_split();
+                        let up = async { let _ = tokio::io::copy(&mut cr, &mut s).await; let _ = s.finish(); };
+                        let down = async { let _ = tokio::io::copy(&mut r, &mut cw).await; let _ = tokio::io::AsyncWriteExt::shutdown(&mut cw).await; };
+                        tokio::join!(up, down);
+                    });
+                }
+            }
+        }
+    });
+    Ok(Forward { port: lp, stop: tx })
+}
+fn proxy_online(v: &NetVia) -> Result<(), String> {
+    let link = crate::core::remote::link(&v.machine).map_err(|e| format!("{} cannot be reached: {e}", shown(v)))?;
+    if link.state().online() { Ok(()) } else { Err(format!("{} is offline: this project's network goes through it, so it waits until it is back (or choose This computer in the project's Network…)", shown(v))) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn a_projects_choice_is_found_from_any_folder_inside_it() {
+        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let v = NetVia { machine: "m1".into(), name: "Office".into(), claude: true, dbs: true, web: true, commands: false };
+        set_all([("/w/shop/".to_string(), v.clone()), ("/w/shop/api".to_string(), NetVia { machine: "m2".into(), ..v.clone() })]);
+        assert_eq!(for_dir("/w/shop").map(|x| x.machine), Some("m1".into()));
+        assert_eq!(for_dir("/w/shop/src/a").map(|x| x.machine), Some("m1".into()));
+        assert_eq!(for_dir("/w/shop/api/x").map(|x| x.machine), Some("m2".into()), "the project nearest the folder");
+        assert!(for_dir("/w/shopping").is_none(), "a folder with a longer name is not inside");
+        assert!(command_env("/w/shop").unwrap().is_empty(), "commands stay on this computer's network by default");
+        set_all([]);
+        assert!(for_dir("/w/shop").is_none() && claude_env("/w/shop").unwrap().is_none());
+    }
+    #[test]
+    fn the_wrapper_keeps_a_command_on_this_computers_network() {
+        let d = std::env::temp_dir().join(format!("tern-net-wrap-{}", std::process::id())); std::fs::create_dir_all(&d).unwrap();
+        let w = d.join("w.sh"); std::fs::write(&w, WRAPPER).unwrap();
+        #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; std::fs::set_permissions(&w, std::fs::Permissions::from_mode(0o755)).unwrap(); }
+        // as Claude Code calls it: the whole command as one text, with the proxy set around it
+        let o = std::process::Command::new(&w).arg("echo \"p=[$HTTPS_PROXY]\" 'a b'").env("HTTPS_PROXY", "http://127.0.0.1:9").env("SHELL", "/bin/sh").output().unwrap();
+        let _ = std::fs::remove_dir_all(&d);
+        assert_eq!(String::from_utf8_lossy(&o.stdout).trim(), "p=[] a b");
+    }
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+}

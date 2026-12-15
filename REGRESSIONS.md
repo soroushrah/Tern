@@ -560,3 +560,7 @@ When a new bug is reported and fixed, add it here in the same change.
    refusal by an outside rule offers "Do it with me". Tern never approves such a rule's requests by itself.
 144. **What an automation does for the person needs their own one Allow** (0.9.5): never given by a save or by Claude;
    new actions turn it off until allowed; automations on before 0.9.5 keep working.
+145. **A project's network through a machine never leaks or falls back** (0.9.6): with "Through <machine>", Claude's
+   traffic goes through it (Stream and CLI, live streaming onward through it), local MCP servers and localhost stay
+   here (NO_PROXY), Bash stays here unless Commands is on (CLAUDE_CODE_SHELL_PREFIX wrapper), and an offline machine
+   stops the project's Claude and databases with a plain message instead of using this computer's network.

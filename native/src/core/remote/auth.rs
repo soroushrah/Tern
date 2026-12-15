@@ -57,6 +57,9 @@ pub struct HostCfg {
     #[serde(default)] pub guard: Guard,
     /// a Tern Server (no one at the screen to ask): a new device gets in only with a pairing code (`tern-server pair`)
     #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub server: bool,
+    /// (0.9.6) members (not owners) may use this machine's network for any address (a project's "network through a
+    /// machine"); off: only this machine's own localhost (their projects' dev servers), as before
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub net_members: bool,
     /// (0.7.4) in a codespace: the devices let in because GitHub named them (TERN_TRUST_ secrets); one GitHub no longer
     /// names (forgotten in Tern) is taken out at the next start
     #[serde(default, skip_serializing_if = "Vec::is_empty")] pub via_github: Vec<String>,

@@ -80,7 +80,9 @@ impl Engines {
         let mut args = live_args(&o);
         let deny = super::remote::host::deny_rules_for(&super::remote::localengine::dir());
         if !deny.is_empty() && !args.iter().any(|a| a == "--settings") { args.push("--settings".into()); args.push(serde_json::json!({ "permissions": { "deny": deny } }).to_string()); }
-        let mut child: Child = Command::new(crate::backend::claude_bin()).args(args).current_dir(&o.cwd).env("PATH", path).env("TERN_SESSION_MODEL", o.model.clone().unwrap_or_default()).envs(STREAM_ENV)
+        // (0.9.6) the project's network goes through a machine: Claude's traffic there (an offline machine: said, not started)
+        let net = super::netvia::claude_env(&o.cwd)?.unwrap_or_default();
+        let mut child: Child = Command::new(crate::backend::claude_bin()).args(args).current_dir(&o.cwd).env("PATH", path).env("TERN_SESSION_MODEL", o.model.clone().unwrap_or_default()).envs(STREAM_ENV).envs(net)
             .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| format!("Could not start claude: {e}"))?;
         let pid = child.id();
         let stdin = child.stdin.take().ok_or("no stdin")?;

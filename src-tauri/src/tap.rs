@@ -60,7 +60,10 @@ fn make_certs(d: &Path) -> Result<(), String> {
 pub struct Tap { pub port: u16, pub stop: Arc<AtomicBool> }
 
 /// Start the proxy; parsed `data:` events of the main conversation's answer streams go to `out`.
-pub fn start(certs: Certs, out: Sender<Value>) -> Result<Tap, String> {
+pub fn start(certs: Certs, out: Sender<Value>) -> Result<Tap, String> { start_via(certs, out, None) }
+/// The same, with every connection out going through another proxy on this machine (its port; HTTP CONNECT): Tern's
+/// "network through a machine", whose proxy carries it over the encrypted link to that machine.
+pub fn start_via(certs: Certs, out: Sender<Value>, upstream: Option<u16>) -> Result<Tap, String> {
     let l = TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
     let port = l.local_addr().map_err(|e| e.to_string())?.port();
     let acceptor = Arc::new(native_tls::TlsAcceptor::new(certs.identity).map_err(|e| e.to_string())?);
@@ -74,7 +77,7 @@ pub fn start(certs: Certs, out: Sender<Value>) -> Result<Tap, String> {
                 Ok((c, _)) => {
                     let (a, k, o) = (acceptor.clone(), connector.clone(), out.clone());
                     let _ = c.set_nonblocking(false);
-                    std::thread::spawn(move || { let _ = client(c, &a, &k, &o); });
+                    std::thread::spawn(move || { let _ = client(c, &a, &k, &o, upstream); });
                 }
                 Err(_) => std::thread::sleep(Duration::from_millis(20)),
             }
@@ -149,16 +152,26 @@ fn tunnel(a: TcpStream, b: TcpStream) {
     }
 }
 
-fn client(c: TcpStream, acc: &native_tls::TlsAcceptor, con: &native_tls::TlsConnector, out: &Sender<Value>) -> std::io::Result<()> {
+/// A connection out: straight, or through the upstream proxy (CONNECT host:port, its 200, then the bytes).
+fn dial(host: &str, port: u16, upstream: Option<u16>) -> std::io::Result<TcpStream> {
+    let Some(up) = upstream else { return TcpStream::connect((host, port)) };
+    let mut t = TcpStream::connect(("127.0.0.1", up))?;
+    write!(t, "CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\n\r\n")?;
+    let mut head = Vec::new(); let mut one = [0u8; 1];
+    while !head.ends_with(b"\r\n\r\n") { if t.read(&mut one)? == 0 || head.len() > 8192 { return Err(std::io::Error::other("the machine's proxy closed")) } head.push(one[0]); }
+    if !head.starts_with(b"HTTP/1.1 200") && !head.starts_with(b"HTTP/1.0 200") { return Err(std::io::Error::other(String::from_utf8_lossy(&head).lines().next().unwrap_or("").to_string())) }
+    Ok(t)
+}
+fn client(c: TcpStream, acc: &native_tls::TlsAcceptor, con: &native_tls::TlsConnector, out: &Sender<Value>, upstream: Option<u16>) -> std::io::Result<()> {
     let mut cb = Buf { s: c, b: vec![] };
     let Some(raw) = cb.until(b"\r\n\r\n")? else { return Ok(()) };
     let h = Head::parse(raw);
     let mut parts = h.first.split_whitespace();
     let (method, target) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
-    if method != "CONNECT" { return plain(cb, h) }
+    if method != "CONNECT" { return plain(cb, h, upstream) }
     let (host, port) = target.rsplit_once(':').map(|(h, p)| (h.trim_matches(|c| c == '[' || c == ']').to_string(), p.parse::<u16>().unwrap_or(443))).unwrap_or((target.to_string(), 443));
     if host != API || port != 443 { // everything else: a blind tunnel
-        let up = match TcpStream::connect((host.as_str(), port)) { Ok(u) => u, Err(_) => { cb.s.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n")?; return Ok(()) } };
+        let up = match dial(&host, port, upstream) { Ok(u) => u, Err(_) => { cb.s.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n")?; return Ok(()) } };
         cb.s.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")?;
         let leftover = std::mem::take(&mut cb.b);
         let mut up2 = up.try_clone()?; if !leftover.is_empty() { up2.write_all(&leftover)?; }
@@ -180,7 +193,7 @@ fn client(c: TcpStream, acc: &native_tls::TlsAcceptor, con: &native_tls::TlsConn
         let mut sent = false;
         for _ in 0..2 {
             if up.is_none() {
-                let t = TcpStream::connect((API, 443))?;
+                let t = dial(API, 443, upstream)?;
                 up = Some(Buf { s: con.connect(API, t).map_err(|e| std::io::Error::other(e.to_string()))?, b: vec![] });
             }
             let u = up.as_mut().unwrap();
@@ -231,12 +244,12 @@ fn find_event_end(b: &[u8]) -> Option<usize> {
 }
 
 /// A plain-HTTP request through the proxy (absolute URL): passed on as it is.
-fn plain(mut cb: Buf<TcpStream>, h: Head) -> std::io::Result<()> {
+fn plain(mut cb: Buf<TcpStream>, h: Head, upstream: Option<u16>) -> std::io::Result<()> {
     let target = h.first.split_whitespace().nth(1).unwrap_or("");
     let rest = target.strip_prefix("http://").unwrap_or(target);
     let hostport = rest.split('/').next().unwrap_or("");
     let (host, port) = hostport.rsplit_once(':').map(|(h, p)| (h.to_string(), p.parse().unwrap_or(80))).unwrap_or((hostport.to_string(), 80));
-    let mut up = match TcpStream::connect((host.as_str(), port)) { Ok(u) => u, Err(_) => { cb.s.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n")?; return Ok(()) } };
+    let mut up = match dial(&host, port, upstream) { Ok(u) => u, Err(_) => { cb.s.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n")?; return Ok(()) } };
     up.write_all(&h.raw)?; let left = std::mem::take(&mut cb.b); up.write_all(&left)?;
     tunnel(cb.s, up); Ok(())
 }
@@ -277,5 +290,34 @@ mod tests {
     fn headers_are_read_case_insensitively() {
         let h = Head::parse(b"POST /v1/messages?beta=true HTTP/1.1\r\nX-Claude-Code-Request-Class: main\r\nContent-Length: 2\r\n\r\n".to_vec());
         assert_eq!(h.get("x-claude-code-request-class"), Some("main")); assert_eq!(h.len(), Some(2));
+    }
+}
+
+/// (0.9.6) Live streaming's connections can go onward through another proxy (a project's network through a machine).
+#[cfg(test)]
+mod upstream_tests {
+    use std::io::{Read, Write};
+    #[test]
+    fn a_connection_goes_onward_through_the_upstream_proxy() {
+        // a stand-in for the machine's proxy: it checks the CONNECT, says 200, then answers like the far end
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap(); let port = l.local_addr().unwrap().port();
+        let srv = std::thread::spawn(move || {
+            let (mut c, _) = l.accept().unwrap(); let mut head = Vec::new(); let mut one = [0u8; 1];
+            while !head.ends_with(b"\r\n\r\n") { c.read_exact(&mut one).unwrap(); head.push(one[0]); }
+            c.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n").unwrap();
+            let mut b = [0u8; 5]; c.read_exact(&mut b).unwrap(); c.write_all(b"pong!").unwrap();
+            String::from_utf8_lossy(&head).to_string()
+        });
+        let mut t = super::dial("api.anthropic.com", 443, Some(port)).unwrap();
+        t.write_all(b"ping!").unwrap(); let mut b = [0u8; 5]; t.read_exact(&mut b).unwrap();
+        assert_eq!(&b, b"pong!");
+        assert!(srv.join().unwrap().starts_with("CONNECT api.anthropic.com:443 HTTP/1.1"));
+    }
+    #[test]
+    fn a_refusal_of_the_upstream_proxy_is_an_error() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap(); let port = l.local_addr().unwrap().port();
+        std::thread::spawn(move || { let (mut c, _) = l.accept().unwrap(); let mut b = [0u8; 64]; let _ = c.read(&mut b); let _ = c.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n"); });
+        let e = super::dial("db.internal", 5432, Some(port)).err().expect("refused");
+        assert!(e.to_string().contains("502"), "{e}");
     }
 }

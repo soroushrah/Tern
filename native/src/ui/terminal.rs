@@ -53,6 +53,9 @@ impl Workspace {
         for a in crate::core::runtimes::shell_args(&shell, cmd, &mut env) { c.arg(a); }
         c.cwd(cwd); c.env("TERM", "xterm-256color"); c.env("PATH", crate::backend::extras::full_path());
         for (k, v) in &env { c.env(k, v); }
+        // (0.9.6) the project's commands go through a machine: its proxy for this shell; that machine offline: the
+        // commands fail (never quietly this computer's network instead)
+        match crate::core::netvia::command_env(cwd) { Ok(v) => for (k, x) in v { c.env(k, x); }, Err(e) => { for k in ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"] { c.env(k, "http://127.0.0.1:9"); } c.env("TERN_NETWORK", e); } }
         let child = pair.slave.spawn_command(c).map_err(|e| e.to_string())?;
         let mut reader = pair.master.try_clone_reader().map_err(|e| e.to_string())?;
         let writer = pair.master.take_writer().map_err(|e| e.to_string())?;

@@ -303,3 +303,34 @@ From the file tree (see also the files topic):
 - The wrong-password lock is shared by all Macs and can grow to 16 hours; a Mac already let in is not affected.
 - The host's status-bar "Disconnect" removes trust: that Mac must be let in again.
 - Saves waiting while offline live only in memory.
+
+## Network through a machine (0.9.6)
+
+A project on this computer can send its connections out through a Tern machine (a Tern Server, another Mac, a
+codespace) while all its work stays here: the editor, builds, Claude Code and its tools run on this computer, only the
+network goes through that machine, like a VPN for this one project. For a database or internal site only the office
+server reaches, or a company that wants Claude's traffic to leave through its network.
+
+- Right-click the project's tab → "Network…": "This computer" (default) or "Through <machine> (online / not
+  connected)", with "What goes through it": "Claude" (Claude's chat with Anthropic, both engines, and this project's
+  automations), "Databases" (this project's connections, as that machine reaches them; a connection with an SSH
+  tunnel, or one shown in every project, keeps its own way), "Web pages" (pages of this project in the web panel),
+  "Commands" (this project's terminals and Claude's Bash commands; off by default: they use this computer's network).
+  Save; the project's Claude sessions start again on the new network. The tab shows "via <machine>".
+- How: each connection is a stream over Tern's encrypted link (iroh, QUIC with TLS 1.3, by the machine's permanent
+  ID; direct, or through iroh's relay) and comes out on that machine. Claude Code gets the standard `HTTPS_PROXY`
+  (its documented company-proxy support) pointing at Tern on this computer; with live streaming (CLI engine) Tern's
+  live-streaming proxy goes onward through the machine. Claude's traffic stays encrypted end to end between Claude
+  Code and Anthropic: the machine passes the bytes and cannot read them. Local MCP servers, localhost and (with
+  Commands off) Bash commands stay on this computer's network (Claude Code's documented CLAUDE_CODE_SHELL_PREFIX runs
+  each command through Tern's ~/.tern/net-direct.sh, which takes the proxy away).
+- When the machine is offline: the project says "<machine> is offline: this project's network goes through it, so it
+  waits until it is back (or choose This computer in the project's Network…)"; Claude does not start and databases do
+  not connect, never quietly through this computer's network instead. A terminal with Commands on gets a proxy that
+  fails (its TERN_NETWORK says why).
+- Who may use a machine's network: its owners always; members of a Tern Server only for that machine's own localhost
+  (their projects' dev servers), unless an owner turns on "Let members use this machine's network" (in the same
+  Network… dialog, shown to owners).
+- Limits: TCP only (web, APIs, databases, Claude), no UDP and no whole-system VPN. Not a way to use Claude where
+  Anthropic does not offer it (that breaks Anthropic's terms) and not a way to share one Claude login: each person
+  signs in with their own account. Speed: direct, little added; through the relay, slower for big database results.
