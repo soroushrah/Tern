@@ -6145,6 +6145,36 @@ done
             let _ = std::fs::remove_dir_all(dir);
         }
 
+        /// (0.9.4) Defect: when a server started, a thread ended every task "working" whose Claude was not running, as cut
+        /// off by the restart; on a slow machine it ran late and also ended a task started after the server came up
+        /// ("The server restarted while it worked on it", the Linux Intel CI flake of the Go on tests).
+        /// Assertion: only the tasks working when the server started end; one started after stays working.
+        #[test]
+        fn a_task_started_after_the_server_came_up_is_not_ended_as_cut_off() {
+            let _one = RV64_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let dir = tmp("rv2-restart");
+            super::super::rt().block_on(async {
+                let p = pair("rv2restart", "/bin/false", Some(true)).await;
+                let proj = p.hdir.join("shop"); std::fs::create_dir_all(&proj).unwrap();
+                let root = proj.to_string_lossy().to_string();
+                let inner = p.host.inner_arc();
+                let task = |id: &str, to: &str| crate::core::team::TeamTask { id: id.into(), to: to.into(), status: "working".into(), ..Default::default() };
+                team::edit(&inner, &root, |st| st.tasks.push(task("t-old", "s-old")));
+                let before = team::working_at_start(&inner);
+                assert!(before.contains("t-old"), "the old task is seen at start: {before:?}");
+                // a task starts before the late thread runs (its Claude not running yet)
+                team::edit(&inner, &root, |st| st.tasks.push(task("t-new", "s-new")));
+                team::reconcile(&inner, &before);
+                let st = team::load(&inner, &root);
+                let status = |id: &str| st.tasks.iter().find(|t| t.id == id).map(|t| t.status.clone()).unwrap_or_default();
+                stop_all(&inner);
+                assert_eq!(status("t-old"), "failed", "the task the restart cut off ends");
+                assert_eq!(status("t-new"), "working", "the task started after the server came up goes on");
+                let _ = (std::fs::remove_dir_all(&p.hdir), std::fs::remove_dir_all(&p.gdir));
+            });
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
         /// Defect: Go on (a run's budget reached) sends "Go on" to the session but does not put that work on the path:
         /// the old task is finished, so the next beat moves the run to Check with the first turn's item; the work done
         /// after Go on is never checked as its own turn, and its report is not in the proof. (When Tern ended the

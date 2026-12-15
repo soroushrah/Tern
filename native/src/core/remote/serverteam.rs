@@ -206,10 +206,16 @@ pub fn session_stopped(inner: &Arc<Inner>, sid: &str) {
 }
 /// When the server starts: tasks it was doing end as failed (the restart ended them), held reports go out, waiting
 /// tasks start.
-pub fn reconcile(inner: &Arc<Inner>) {
+/// The tasks working when the server starts (read before anything is served): only these can have been cut off by
+/// the restart. (0.9.4: the check ran later on its own thread and also ended a task started after the server came up
+/// whose Claude was not running yet.)
+pub fn working_at_start(inner: &Arc<Inner>) -> std::collections::HashSet<String> {
+    roots(inner).into_iter().flat_map(|r| load(inner, &r).tasks.into_iter().filter(|t| t.status == "working").map(|t| t.id)).collect()
+}
+pub fn reconcile(inner: &Arc<Inner>, before: &std::collections::HashSet<String>) {
     for root in roots(inner) {
         let st = load(inner, &root);
-        for t in st.tasks.iter().filter(|t| t.status == "working") { if !host::sess_state(inner, &t.to).0 { end_task(inner, &root, &t.to, t, "failed", "The server restarted while it worked on it. Send the task again to redo it.", false); } }
+        for t in st.tasks.iter().filter(|t| t.status == "working" && before.contains(&t.id)) { if !host::sess_state(inner, &t.to).0 { end_task(inner, &root, &t.to, t, "failed", "The server restarted while it worked on it. Send the task again to redo it.", false); } }
         for i in st.inbox.iter().filter(|i| i.hold.is_some()) { release(inner, &root, &i.id, Some("not run (the server restarted)"), None); }
         let mut sids: Vec<String> = load(inner, &root).tasks.iter().filter(|t| t.status == "sent").map(|t| t.to.clone()).collect(); sids.dedup();
         for s in sids { deliver(inner, &root, &s); }

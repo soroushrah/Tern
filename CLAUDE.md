@@ -17,11 +17,17 @@ A light macOS IDE built around Claude Code: you and your agents work in one plac
 ```sh
 npm ci                        # once: Mermaid is built into the app
 cd native
-cargo test                    # must pass before any push or release
+cargo test -- <names>         # locally: only the tests of what you changed (seconds); CI runs everything
 cargo build --release
 ./scripts/make-installer.sh   # target/release/Tern.app + installer/Tern-<version>.pkg (also installs the `tern` command) and .dmg
 ```
 Toolchain: `export PATH="$HOME/.rustup/toolchains/stable-aarch64-apple-darwin/bin:$PATH"`.
+
+**Testing is light locally, full in CI (owner's rule, 2026-12-15).** Locally run only the new or changed tests and the
+tests of the module you touched (`cargo test -- uitests::the_tree`, `cargo test --no-default-features core::remote`);
+never the whole suite by habit (~12 minutes and many tokens). CI (`ci.yml`) runs the full suite on Mac, Linux Intel
+and Linux ARM on every push; a merge or release waits for CI to be green. Wait for CI with one background command that
+reports at the end, not repeated status checks.
 
 Tern's engine without the window (feature `ui` off; what Tern Server runs, and what CI tests on Linux Intel and ARM):
 `cargo test --no-default-features`. Code in `src/core/` must build that way: no GPUI, no `crate::ui`, and anything

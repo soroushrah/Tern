@@ -231,8 +231,14 @@ impl Workspace {
             }
             "task" => { let out = match &data { Some(Ok(d)) => d["output"].as_str().unwrap_or("").to_string(), _ => String::new() }; let (s1, id) = (sid.clone(), self.panes_ui.get(&sid).and_then(|u| u.task.clone()).unwrap_or_default());
                 let alive = s.convo.tasks.iter().any(|x| x.id == id);
+                // (0.9.3) what it is and how long it has run: a command that prints only at its end showed nothing else
+                if let Some(x) = s.convo.tasks.iter().find(|x| x.id == id) {
+                    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+                    let line = task_line(&x.kind, x.since, now);
+                    body.push(div().id("task-what").relative().child(probe("task-what")).flex().flex_col().gap(px(2.)).child(div().font_weight(FontWeight::SEMIBOLD).text_color(t.tx).child(x.description.clone())).child(div().text_size(px(12.)).text_color(t.fa).child(line)).into_any_element());
+                }
                 if alive { body.push(chip(t).id("task-stop").text_color(t.red).child("Stop").on_click(cx.listener(move |w, _, _, cx| w.stop_task(&s1, &id, cx))).into_any_element()); }
-                body.push(div().font_family(MONO).text_size(px(12.5)).text_color(t.mu).child(if out.is_empty() { if alive { "Waiting for output…".to_string() } else { "(no output)".into() } } else { out }).into_any_element());
+                body.push(div().font_family(MONO).text_size(px(12.5)).text_color(t.mu).child(if out.is_empty() { if alive { "Running. Nothing printed yet: some commands print only when they finish.".to_string() } else { "(no output)".into() } } else { out }).into_any_element());
                 if alive { let s2 = sid.clone(); cx.spawn(async move |w, cx| { cx.background_executor().timer(std::time::Duration::from_secs(2)).await; let _ = w.update(cx, |w, cx| { if w.panes_ui.get(&s2).is_some_and(|u| u.screen.as_deref() == Some("task")) { w.load_screen(&s2, cx); } }); }).detach(); }
             }
             "fast" => {
@@ -370,4 +376,12 @@ fn parse_iso(s: &str) -> Option<u64> {
 fn ago(mtime: u64) -> String {
     let s = (crate::core::claude::now_ms() / 1000).saturating_sub(mtime);
     if s < 60 { "just now".into() } else if s < 3600 { format!("{}m ago", s / 60) } else if s < 86400 { format!("{}h ago", s / 3600) } else { format!("{}d ago", s / 86400) }
+}
+
+/// (0.9.4) A background task's kind and how long it has run, for its card: "Shell command · running for 2 min".
+pub fn task_line(kind: &str, since: u64, now: u64) -> String {
+    let kind = match kind { "local_bash" => "Shell command", "local_agent" | "remote_agent" => "Agent", "local_workflow" => "Workflow", k => k };
+    let secs = now.saturating_sub(since);
+    let ran = if since == 0 { String::new() } else if secs < 60 { format!(" · running for {secs} s") } else if secs < 3600 { format!(" · running for {} min", secs / 60) } else { format!(" · running for {} h {} min", secs / 3600, secs % 3600 / 60) };
+    format!("{kind}{ran}")
 }
