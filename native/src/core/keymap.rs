@@ -24,7 +24,7 @@ pub const DEFAULTS: &[(&str, &str, &[&str])] = &[
     ("GotoPreviousError", "Previous Error", &["shift+f2"]), ("ActivateProjectToolWindow", "Toggle Project Panel", &["meta+1"]), ("ActivateTerminalToolWindow", "Toggle Terminal", &["alt+f12"]),
     ("Tern.SendToClaude", "Send Selection to Claude", &["meta+alt+k"]), ("Tern.AgentMode", "Agent Mode: hide the file tree, give Claude the room", &["meta+alt+a"]),
     ("Tern.NewWorktreeSession", "New Claude Session in a Git Worktree", &["meta+alt+w"]), ("Tern.Run", "Run Tasks (scripts, Capacitor, builds)…", &["ctrl+r"]),
-    ("Tern.ToggleClaude", "Toggle Claude Panel", &["meta+`", "meta+2"]), ("Tern.Agents", "Show Agents", &["meta+3"]), ("Tern.Inbox", "Agents Inbox", &["meta+alt+i"]), ("Synchronize", "Reload All from Disk", &["meta+alt+y"]), ("Tern.NewSession", "New Claude Session", &["meta+alt+n"]), ("Tern.SwitchProject", "Switch Project", &["meta+alt+p"]),
+    ("Tern.ToggleClaude", "Toggle Claude Panel", &["meta+`", "meta+2"]), ("Tern.Agents", "Show Agents", &["meta+3"]), ("Tern.Inbox", "Agents Inbox", &["meta+alt+i"]), ("Synchronize", "Reload All from Disk", &["meta+alt+y"]), ("Tern.NewSession", "New Claude Session", &["meta+alt+n"]), ("Tern.SwitchProject", "Switch Project", &["meta+alt+p"]), ("SelectOpenedFileInProjectView", "Select Opened File (in the file tree)", &[]), ("Tern.NextProject", "Next Project", &["ctrl+meta+right"]), ("Tern.PreviousProject", "Previous Project", &["ctrl+meta+left"]),
     ("Tern.ReviewChanges", "Review Changes", &["meta+alt+d"]), ("Tern.OpenFolder", "Open Folder…", &[]), ("ShowSettings", "Settings", &["meta+,"]), ("Tern.Keymap", "Keyboard Shortcuts", &[]), ("Tern.ToggleTheme", "Toggle Light/Dark Theme", &[]),
     // the Edit menu's commands, also in Find Action (a tap: no menu bar or keys needed); their keys are the menu's
     ("CloseAllEditorsButActive", "Close Other Tabs", &[]),
@@ -107,7 +107,9 @@ const VSCODE: &[(&str, &[&str])] = &[
     ("VcsShowNextChangeMarker", &["alt+f5", "ctrl+alt+shift+down"]), ("VcsShowPrevChangeMarker", &["alt+shift+f5", "ctrl+alt+shift+up"]), ("InsertLiveTemplate", &[]),
     // (0.9.1) ⌃Tab is the tab switcher (recently used) as in VS Code; ⌘⇧T reopens a closed tab; ⌘⇧E is VS Code's Explorer
     ("Switcher", &["ctrl+tab", "ctrl+shift+tab"]), ("ReopenClosedTab", &["meta+shift+t"]), ("GotoTest", &[]), ("RecentLocations", &[]),
-    ("SplitVertically", &["meta+\\"]), ("SplitHorizontally", &["meta+k meta+\\"]), ("MoveEditorToOppositeTabGroup", &["ctrl+meta+right"]), ("Unsplit", &["meta+k w"]),
+    ("SplitVertically", &["meta+\\"]), ("SplitHorizontally", &["meta+k meta+\\"]), ("MoveEditorToOppositeTabGroup", &["ctrl+meta+right"]),
+    // (0.9.3) VS Code's ⌃⌘→ moves the editor to the other group: the projects go on ⌃⌘[ / ⌃⌘] here
+    ("Tern.NextProject", &["ctrl+meta+]"]), ("Tern.PreviousProject", &["ctrl+meta+["]), ("Unsplit", &["meta+k w"]),
     ("CommentByBlockComment", &["alt+shift+a"]), ("SelectAllOccurrences", &["meta+shift+l"]), ("EditorAddCaretPerSelectedLine", &["alt+shift+i"]), ("OptimizeImports", &["alt+shift+o"]),
     ("QuickImplementations", &["alt+f12", "ctrl+alt+p"]), ("EditorToggleCase", &[]), ("Tern.Transpose", &["ctrl+t"]), ("HideAllWindows", &["meta+k z"]), ("ToggleBookmark", &[]), ("ShowBookmarks", &[]),
 ];

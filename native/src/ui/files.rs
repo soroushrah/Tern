@@ -398,6 +398,7 @@ impl Workspace {
                 .children(self.new_file_kinds().into_iter().map(|(id, label, ext)| { let d = dir.clone(); it(id, label, "").on_click(cx.listener(move |w, _, window, cx| w.files_start_new_kind(&d, ext, window, cx))) }))
                 .child(it("fm-ainew", "New file with Claude…", "").child(icon("spark", 12., t.clay)).on_click(cx.listener(move |w, _, window, cx| w.files_ai_new(&d3, window, cx))))
                 // several files by taps (as ⌘-click): Done in the tree's header ends it
+                .child(act!("fm-locate", "Select Opened File", "", move |w, _, _, cx| { w.files.menu = None; w.tree_reveal(true); cx.notify(); }))
                 .child(act!("fm-multi", if self.files.multi { "Stop Selecting Several" } else { "Select Several" }, "⌘-click", move |w, _, _, cx| { w.files.multi = !w.files.multi; w.files.menu = None; cx.notify(); }))
                 // files from anywhere into this folder (as a drop from Finder or a paste does): the standard file picker
                 .child({ let d7 = dir.clone(); act!("fm-addfiles", "Add Files…", "", move |w, _, _, cx| { w.files.menu = None; let d8 = d7.clone();
@@ -509,6 +510,26 @@ impl Workspace {
 
 impl Workspace {
     /// The tree's rows, with the row for a name being typed for a new file / folder.
+/// (0.9.3) Bring the tree to the open file: open its folders, scroll to its row (it shows as the active one). With
+    /// `force` (Select Opened File) even when it was shown before or the setting is off; else only when it changed.
+    pub fn tree_reveal(&mut self, force: bool) {
+        if !force && !self.saved.settings.tree_follow { return }
+        let Some(p) = self.project() else { return };
+        let (root, Some(a)) = (p.root.trim_end_matches('/').to_string(), p.active.clone()) else { return };
+        if !force && self.tree.revealed.as_ref() == Some(&a) { return }
+        if !a.starts_with(&format!("{root}/")) { self.tree.revealed = Some(a); return }
+        // its folders, outermost first: opened (and read once)
+        let mut dirs = vec![]; let mut d = a.rsplit_once('/').map(|x| x.0.to_string()).unwrap_or_default();
+        while d.len() > root.len() { dirs.push(d.clone()); d = d.rsplit_once('/').map(|x| x.0.to_string()).unwrap_or_default(); }
+        dirs.reverse();
+        let ask = force || self.tree.reveal_for.as_ref() != Some(&a);
+        let mut changed = false;
+        if let Some(p) = self.project_mut() { for d in &dirs { if !p.expanded.get(d).copied().unwrap_or(false) { p.expanded.insert(d.clone(), true); changed = true; } } }
+        if ask { self.tree.reveal_for = Some(a.clone()); for d in &dirs { if force || !self.tree.dirs.contains_key(d) { self.tree.load(d); } } }
+        if changed { self.persist(); }
+        // the row is there (a folder of another machine: when its list comes): scrolled to
+        if let Some(i) = self.files_rows().iter().position(|r| r.path == a) { self.tree.scroll.scroll_to_item(i, gpui_kit::ScrollStrategy::Center); self.tree.revealed = Some(a); }
+    }
     pub fn files_rows(&self) -> Vec<crate::ui::tree::RowInfo> {
         let Some(p) = self.project() else { return vec![] };
         let mut rows = crate::ui::tree::rows(&self.tree, &p.root, &p.expanded);

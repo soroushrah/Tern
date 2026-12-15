@@ -84,6 +84,9 @@ pub struct Settings {
     #[serde(rename = "claudeEngine", default)] pub claude_engine: Option<String>, #[serde(rename = "cliLive", default)] pub cli_live: Option<bool>,
     #[serde(rename = "copyOnSelect", default = "yes")] pub copy_on_select: bool, #[serde(rename = "autoSave", default = "yes")] pub auto_save: bool,
     #[serde(rename = "formatOnSave", default)] pub format_on_save: bool,
+    /// (0.9.3) the file tree follows the open file: its folders open, it is selected and scrolled to (PhpStorm's
+    /// "Always Select Opened File", VS Code's explorer.autoReveal; on, as Tern's web-view app always did)
+    #[serde(rename = "treeFollow", default = "yes")] pub tree_follow: bool,
     /// (0.9.1) search leaves out what .gitignore lists (VS Code's way; off: as JetBrains, everything but build folders)
     #[serde(rename = "searchSkipGitignored", default)] pub search_skip_gitignored: bool, #[serde(default)] pub model: String, #[serde(default)] pub effort: String,
     #[serde(rename = "keepWarmMin", default = "warm")] pub keep_warm_min: u64, #[serde(rename = "suggestPrompts", default = "yes")] pub suggest_prompts: bool,

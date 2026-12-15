@@ -106,4 +106,10 @@ bug is reported and fixed, add it to the list in the same change.
   standard one; add features on top of it, so it stays easy.
 - Match the web-view app's behaviour unless the change is an improvement; no feature may get worse.
 - Stability over features: test with real data before calling something done.
+- **Never rely on the maintainer's Mac (rule for code and tests).** People's Macs differ (shell files, PATH, Homebrew or
+  not, which tools are installed) and a Tern Server is Linux. Code never assumes a tool is on the PATH of a
+  non-interactive shell: find it (as `backend::claude_bin()` does) or give its full path. A test must pass on a clean
+  Mac and on Linux (CI runs `--no-default-features` there): use fakes in a fresh temp folder, set what it needs itself,
+  and never pass only because of something installed or configured on the developer's machine. When a fix depends on
+  the shell or the OS, also check it on Linux (e.g. a Debian container).
 - The CLI-engine proxy (`tap.rs`) must never store or log the Authorization header.

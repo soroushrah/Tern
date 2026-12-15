@@ -28,8 +28,14 @@ pub fn rewind(root: &str, id: &str, keep: usize) -> Result<String, String> { if 
 /// The chat's `!command`: run it in a folder, output capped, killed after 60 s (extras.rs shell_exec).
 pub fn shell_exec(cwd: &str, cmd: &str) -> Result<String, String> {
     if super::remote::is_remote(cwd) { return super::remote::call_as(cwd, "shell", serde_json::json!({"cwd": cwd, "cmd": cmd})) }
+    shell_exec_in(cwd, cmd, crate::backend::claude_dir())
+}
+/// shell_exec on this machine, with the folder of Claude Code to put first on PATH (a test gives its own).
+fn shell_exec_in(cwd: &str, cmd: &str, claude_dir: Option<String>) -> Result<String, String> {
     use std::process::{Command, Stdio};
-    let mut c = Command::new(super::fsx::login_shell()).args(["-lc", cmd]).current_dir(cwd).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| e.to_string())?;
+    // `claude` works here as in the person's terminal, whatever their shell files do (after the profile ran)
+    let cmd = match claude_dir { Some(d) => format!("PATH='{}':\"$PATH\"; export PATH; {cmd}", d.replace('\'', "'\\''")), None => cmd.to_string() };
+    let mut c = Command::new(super::fsx::login_shell()).args(["-lc", &cmd]).current_dir(cwd).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| e.to_string())?;
     let t0 = std::time::Instant::now();
     loop {
         if c.try_wait().map_err(|e| e.to_string())?.is_some() { break; }
@@ -100,4 +106,24 @@ pub fn checkpoint_files(cwd: String, before: String, after: Option<String>) -> R
 pub fn commit(root: &str, msg: &str) -> Result<(), String> {
     if super::remote::is_remote(root) { return super::remote::call(root, "commit", serde_json::json!({"root": root, "msg": msg})).map(|_| ()) }
     super::fsx::git(root, &["add", "-A"]).and_then(|_| super::fsx::git(root, &["commit", "-m", msg])).map(|_| ())
+}
+
+#[cfg(test)]
+mod tests {
+    /// `claude` in a command (Account, /doctor) is found even when the shell's own PATH lacks its folder, as on a Mac
+    /// or Linux server where only .zshrc / .bashrc adds it. Uses a fake claude in a fresh folder: never the machine's.
+    #[cfg(unix)]
+    #[test]
+    fn shell_exec_finds_claude_off_path() {
+        use std::os::unix::fs::PermissionsExt;
+        // its own fake, passed in: nothing the other tests (running at the same time) see is changed
+        let d = std::env::temp_dir().join(format!("tern-fake-claude {}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let b = d.join("claude");
+        std::fs::write(&b, "#!/bin/sh\necho \"fake-claude $*\"\n").unwrap();
+        std::fs::set_permissions(&b, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let out = super::shell_exec_in(&std::env::temp_dir().to_string_lossy(), "claude auth status 2>&1", Some(d.to_string_lossy().to_string()));
+        let _ = std::fs::remove_dir_all(&d);
+        assert_eq!(out.unwrap().trim(), "fake-claude auth status");
+    }
 }

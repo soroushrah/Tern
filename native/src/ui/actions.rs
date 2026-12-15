@@ -97,7 +97,9 @@ impl Workspace {
             "CloseContent" => { if let Some(a) = p.as_ref().and_then(|p| p.active.clone()) { self.close_tab(&a, cx); } }
             // (⌥-click on a tab's ✕ as well): by a tap from Find Action
             "CloseAllEditorsButActive" => { if let Some(a) = p.as_ref().and_then(|p| p.active.clone()) { self.close_other_tabs(&a, cx); } }
-            "PreviousTab" | "NextTab" => if let Some(p) = p { if p.tabs.len() > 1 { let i = p.tabs.iter().position(|t| Some(&t.path) == p.active.as_ref()).unwrap_or(0) as isize; let n = p.tabs.len() as isize; let j = ((i + if id == "NextTab" { 1 } else { -1 }) % n + n) % n; let f = p.tabs[j as usize].path.clone(); self.open_file(&f, window, cx); } },
+            "PreviousTab" | "NextTab" => self.cycle_tab(id == "NextTab", window, cx),
+            "SelectOpenedFileInProjectView" => { self.saved.show_tree = true; self.center = Center::Editor; self.tree_reveal(true); }
+            "Tern.PreviousProject" | "Tern.NextProject" => self.cycle_project(id == "Tern.NextProject", window, cx),
             "Back" | "Forward" => self.nav_back(if id == "Back" { -1 } else { 1 }, window, cx),
             "ActivateProjectToolWindow" => { self.saved.show_tree = !self.saved.show_tree; self.persist(); }
             "Tern.Agents" => { if self.center == crate::ui::shell::Center::Agents { self.center = crate::ui::shell::Center::Editor; } else { self.open_agents(cx); } }
@@ -137,6 +139,45 @@ impl Workspace {
             _ => { self.editx_action(id, window, cx); }
         }
         cx.notify();
+    }
+/// (0.9.3) Next / Previous Tab (⌘⇧] / ⌘⇧[) in the tabs of where you are, as browsers and VS Code do: the terminal's
+    /// or Claude's when it has the keyboard, else the middle's (Databases, Web, or the files).
+    fn cycle_tab(&mut self, next: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let step = |ids: &[String], cur: Option<&String>| -> Option<String> {
+            if ids.len() < 2 { return None }
+            let n = ids.len() as isize; let i = cur.and_then(|c| ids.iter().position(|x| x == c)).unwrap_or(0) as isize;
+            Some(ids[(((i + if next { 1 } else { -1 }) % n + n) % n) as usize].clone())
+        };
+        let Some(p) = self.project().cloned() else { return };
+        // the terminal has the keyboard: its tabs
+        if self.show_term && self.proj_terms().any(|t| t.surf.focus.is_focused(window)) {
+            let ids: Vec<String> = self.proj_terms().map(|t| t.id.clone()).collect();
+            if let Some(j) = step(&ids, self.active_term_id().as_ref()) { self.pick_term(&j, cx); if let Some(t) = self.terms.iter().find(|t| t.id == j) { let f = t.surf.focus.clone(); window.focus(&f, cx); } }
+            return
+        }
+        // Claude's message box has the keyboard: the sessions
+        if p.sessions.iter().any(|x| self.panes_ui.get(&x.id).is_some_and(|u| gpui_kit::Focusable::focus_handle(u.input.read(cx), cx).is_focused(window))) {
+            let ids: Vec<String> = p.sessions.iter().map(|x| x.id.clone()).collect();
+            if let Some(j) = step(&ids, p.active_session.as_ref()) { self.set_session(&j, cx); self.focus_box(&j, window, cx); }
+            return
+        }
+        match self.center {
+            Center::Database => { let ids: Vec<String> = self.db_visible().iter().map(|t| t.id.clone()).collect(); if let Some(j) = step(&ids, self.db_shown().as_ref()) { self.db.active = Some(j); cx.notify(); } }
+            Center::Web => { let ids: Vec<String> = self.web_visible().iter().map(|t| t.id.clone()).collect(); if let Some(j) = step(&ids, self.web_shown().as_ref()) { self.web.active = Some(j); self.web.url_force = true; cx.notify(); } }
+            _ => { let ids: Vec<String> = p.tabs.iter().map(|t| t.path.clone()).collect(); if let Some(f) = step(&ids, p.active.as_ref()) { self.open_file(&f, window, cx); } }
+        }
+    }
+    /// (0.9.3) Next / Previous Project (⌃⌘→ / ⌃⌘←): the project tabs at the top, in their order, round.
+    fn cycle_project(&mut self, next: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let ids: Vec<String> = self.saved.projects.iter().map(|p| p.id.clone()).collect();
+        if ids.len() < 2 { return }
+        let n = ids.len() as isize; let i = self.saved.active_id.as_ref().and_then(|a| ids.iter().position(|x| x == a)).unwrap_or(0) as isize;
+        let j = ids[(((i + if next { 1 } else { -1 }) % n + n) % n) as usize].clone();
+        self.switch_project(&j); cx.notify();
+        // the keyboard goes to that project (the next key steps on): its open file, else its file tree, else Claude's box
+        if let Some((_, st)) = self.active_editor() { st.update(cx, |s, cx| s.focus(window, cx)); }
+        else if self.saved.show_tree { let f = self.tree_focus.clone(); window.focus(&f, cx); }
+        else if let Some(sid) = self.project().and_then(|p| p.active_session.clone()) { self.focus_box(&sid, window, cx); }
     }
     fn focus_box(&mut self, sid: &str, window: &mut Window, cx: &mut Context<Self>) { if let Some(u) = self.panes_ui.get(sid) { let i = u.input.clone(); i.update(cx, |s, cx| s.focus(window, cx)); } }
     /// `@file#Lx-y` plus the code itself for short selections (selectionRef).

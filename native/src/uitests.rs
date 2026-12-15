@@ -534,8 +534,11 @@ fn a_project_tab_is_renamed_and_only_its_label_changes(cx: &mut TestAppContext) 
     assert_eq!((after.1, after.2), before, "the same project: same id, same folder");
     assert_eq!(cx.read(|cx| ws.read(cx).db_conns().len()), conns, "its databases stay (they belong to its folder)");
     assert!(cx.read(|cx| ws.read(cx).chat.dirty), "saved with the window");
-    // double-click renames too; Escape keeps the name it had
+    // (0.9.3) a double-click only switches: no rename
     mouse(cx, h, "ptab-p", gpui_kit::MouseButton::Left, 2);
+    assert!(cx.read(|cx| ws.read(cx).proj_rename.is_none()), "a double-click does not rename");
+    // Rename… then Escape keeps the name it had
+    mouse(cx, h, "ptab-p", gpui_kit::MouseButton::Right, 1); click(cx, h, "pm-rename");
     assert_eq!(cx.read(|cx| ws.read(cx).proj_rename.as_ref().map(|m| m.0.clone())), Some("p".into()));
     input(cx, h, "never mind"); press(cx, h, "escape");
     assert_eq!(cx.read(|cx| ws.read(cx).project().unwrap().name.clone()), "Shop API");
@@ -544,8 +547,10 @@ fn a_project_tab_is_renamed_and_only_its_label_changes(cx: &mut TestAppContext) 
     click(cx, h, "pm-folder-name");
     assert_eq!(cx.read(|cx| ws.read(cx).project().unwrap().name.clone()), "tern-uitest-proj");
     // an emptied name is the folder's name too
-    mouse(cx, h, "ptab-p", gpui_kit::MouseButton::Left, 2);
+    mouse(cx, h, "ptab-p", gpui_kit::MouseButton::Right, 1); click(cx, h, "pm-rename");
+    assert!(cx.read(|cx| ws.read(cx).proj_rename.is_some()), "renaming");
     press(cx, h, "backspace"); press(cx, h, "enter");
+    assert!(cx.read(|cx| ws.read(cx).proj_rename.is_none()), "done");
     assert_eq!(cx.read(|cx| ws.read(cx).project().unwrap().name.clone()), "tern-uitest-proj");
 }
 
@@ -9404,4 +9409,73 @@ fn replace_in_files_leaves_secret_files_unticked(cx: &mut TestAppContext) {
     let _ = std::fs::remove_dir_all(&root);
     assert_eq!(e, "DB_HOST=new\n", "ticked by the user");
     assert_eq!(k, "DB_HOST=old\n", "left unticked: never changed");
+}
+
+/// (0.9.3) ⌘⇧] / ⌘⇧[ switch the tabs of where you are (Databases, Claude's sessions), the files as before; ⌃⌘→ / ⌃⌘←
+/// the projects, round.
+#[gpui_kit::test]
+fn the_tab_keys_follow_the_view_and_the_project_keys_step_through_projects(cx: &mut TestAppContext) {
+    let mut st = db_state(json!([db_conn("c1", "dev")]));
+    let other = std::env::temp_dir().join(format!("tern-uitest-proj2-{}", std::process::id())); let _ = std::fs::create_dir_all(&other);
+    let s2 = json!({"id": "s2", "title": "Second", "mode": "acceptEdits", "msgs": [], "status": "done", "usage": {"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"thinking":0}, "cost": 0.0, "turns": 0});
+    st["projects"][0]["sessions"].as_array_mut().unwrap().push(s2);
+    let p2 = json!({"id": "p2", "name": "second", "root": other.to_string_lossy(), "color": "#e0af68", "tabs": [], "sessions": [], "split": "1", "panes": []});
+    st["projects"].as_array_mut().unwrap().push(p2);
+    let (h, ws) = open(cx, st); frame(cx, h);
+    let act = |cx: &mut TestAppContext, id: &str| { cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.run_keymap_action(id, window, cx))).unwrap(); frame(cx, h); };
+    // Databases: two consoles; the keys move between them and stay in Databases
+    cx.update(|cx| ws.update(cx, |w, cx| w.open_db(cx))); frame(cx, h);
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { w.db_new_console(window, cx); w.db_new_console(window, cx); })).unwrap(); frame(cx, h);
+    let tabs: Vec<String> = cx.read(|cx| ws.read(cx).db_visible().iter().map(|t| t.id.clone()).collect());
+    assert_eq!(tabs.len(), 2, "two database tabs");
+    assert_eq!(cx.read(|cx| ws.read(cx).db_shown()), Some(tabs[1].clone()));
+    act(cx, "NextTab");
+    assert_eq!(cx.read(|cx| ws.read(cx).db_shown()), Some(tabs[0].clone()), "round to the first database tab");
+    assert!(cx.read(|cx| ws.read(cx).center == crate::ui::shell::Center::Database), "still in Databases (it went to the editor before)");
+    act(cx, "PreviousTab");
+    assert_eq!(cx.read(|cx| ws.read(cx).db_shown()), Some(tabs[1].clone()));
+    // Claude's message box has the keyboard: the sessions
+    cx.update(|cx| ws.update(cx, |w, cx| { w.center = crate::ui::shell::Center::Editor; cx.notify(); })); frame(cx, h);
+    cx.update_window(h, |_, window, cx| { let i = ws.read(cx).panes_ui.get("s").expect("the session's box").input.clone(); i.update(cx, |s, cx| s.focus(window, cx)); }).unwrap(); frame(cx, h);
+    act(cx, "NextTab");
+    assert_eq!(cx.read(|cx| ws.read(cx).project().unwrap().active_session.clone()).as_deref(), Some("s2"), "the next session");
+    act(cx, "NextTab");
+    assert_eq!(cx.read(|cx| ws.read(cx).project().unwrap().active_session.clone()).as_deref(), Some("s"), "round");
+    // the projects, by their keys (Tern classic: ⌃⌘→ / ⌃⌘←)
+    press(cx, h, "ctrl-cmd-right");
+    assert_eq!(cx.read(|cx| ws.read(cx).saved.active_id.clone()).as_deref(), Some("p2"), "the next project");
+    press(cx, h, "ctrl-cmd-right");
+    assert_eq!(cx.read(|cx| ws.read(cx).saved.active_id.clone()).as_deref(), Some("p"), "round to the first");
+    press(cx, h, "ctrl-cmd-left");
+    assert_eq!(cx.read(|cx| ws.read(cx).saved.active_id.clone()).as_deref(), Some("p2"), "the previous one, round");
+    // the VS Code preset has them on ⌃⌘] / ⌃⌘[ (its ⌃⌘→ moves the editor to the other group)
+    let k = |p: &str, id: &str| crate::core::keymap::preset_keys(p, id);
+    assert_eq!(k("vscode", "Tern.NextProject"), vec!["ctrl+meta+]"]);
+    assert_eq!(k("vscode", "Tern.PreviousProject"), vec!["ctrl+meta+["]);
+    for p in ["classic", "jetbrains", "sublime", "zed"] { assert_eq!(k(p, "Tern.NextProject"), vec!["ctrl+meta+right"], "{p}"); }
+    let _ = std::fs::remove_dir_all(&other);
+}
+
+/// (0.9.3) The tree follows the open file (Always select opened file, on by default); off, the tree's target button
+/// still brings it there.
+#[gpui_kit::test]
+fn the_tree_follows_the_open_file_and_its_button_finds_it_when_off(cx: &mut TestAppContext) {
+    let (mut st, root) = ftr_root("follow");
+    std::fs::create_dir_all(format!("{root}/src/deep/er")).unwrap();
+    let f = format!("{root}/src/deep/er/x.txt"); std::fs::write(&f, "x\n").unwrap();
+    let g = format!("{root}/src/deep/y.txt"); std::fs::write(&g, "y\n").unwrap();
+    let (h, ws) = open(cx, st.clone()); frame(cx, h);
+    assert!(cx.read(|cx| ws.read(cx).saved.settings.tree_follow), "on by default");
+    ftr_open(cx, h, &ws, &f); frame(cx, h);
+    let open_dirs = |cx: &mut TestAppContext| cx.read(|cx| { let p = ws.read(cx).project().unwrap(); ["src", "src/deep", "src/deep/er"].iter().filter(|d| p.expanded.get(&format!("{root}/{d}")).copied().unwrap_or(false)).count() });
+    assert_eq!(open_dirs(cx), 3, "its folders opened");
+    assert!(cx.read(|cx| ws.read(cx).files_rows().iter().any(|r| r.path == f)), "its row is in the tree");
+    // off: opening another file leaves the tree as it is; the target button brings it there
+    st["settings"]["treeFollow"] = json!(false);
+    let (h, ws) = open(cx, st); frame(cx, h);
+    assert!(!cx.read(|cx| ws.read(cx).saved.settings.tree_follow));
+    ftr_open(cx, h, &ws, &g); frame(cx, h);
+    assert!(!cx.read(|cx| ws.read(cx).files_rows().iter().any(|r| r.path == g)), "off: the tree did not move");
+    click(cx, h, "tree-locate");
+    assert!(cx.read(|cx| ws.read(cx).files_rows().iter().any(|r| r.path == g)), "Select Opened File shows it");
 }

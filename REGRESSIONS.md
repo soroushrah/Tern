@@ -527,7 +527,25 @@ When a new bug is reported and fixed, add it here in the same change.
     a chain (`d -> ..`, then `z -> d/..`) could lead outside the folder and a file be written through it. Now each link
     is resolved after it is made (and again at the end) and removed when it leads out; nothing is written through one.
     Tests: `a_zip_keeps_its_links_inside_its_folder`.
-135. **A project tab's name is only a label** (0.9.2): renaming a project tab (double-click, or right-click → Rename…)
+135. **A project tab's name is only a label** (0.9.2): renaming a project tab (right-click → Rename…)
     changes only what the tab shows. Its id and folder stay, so its database connections, web pages, sessions,
     runtimes and settings (all tied to the folder or id) stay with it; nothing may ever look a project up by its tab
     name alone. Tests: `a_project_tab_is_renamed_and_only_its_label_changes`, `a_projects_folder_name_on_this_mac_or_another`.
+136. **Tern finds `claude` without the person's shell setup** (0.9.3): Account → Sign in and /doctor ran plain `claude`
+   in a non-interactive shell and said "zsh:1: command not found: claude" on a Mac whose PATH for `claude` comes from
+   .zshrc. Every command Tern runs through a shell gets the folder of the Claude Code Tern found (also on a Linux
+   server, where /etc/profile may set PATH outright). Tests use a fake `claude` in a fresh folder, never the
+   developer's own setup: a test must pass on a clean Mac and on Linux, not only on the maintainer's Mac.
+137. **Workers get their manager's permission mode** (0.9.3): sessions a manager added with `tern_new_session` were in
+   Auto-edit while the manager was in Auto. Without a mode they now get the manager's (on this Mac and on a server);
+   bypassPermissions only from a manager that has it.
+138. **Next / Previous Tab follow where you are** (0.9.3): ⌘⇧] / ⌘⇧[ in Databases jumped back to the editor's files.
+   They now switch the tabs of the terminal or Claude (when it has the keyboard), of Databases or Web, else the files;
+   the files behave as before. Next / Previous Project (⌃⌘→ / ⌃⌘←; ⌃⌘] / ⌃⌘[ in the VS Code preset, whose ⌃⌘→ is
+   Move Editor to Other Group) never take a key a preset already uses.
+139. **The file tree follows the open file** (0.9.3): the web-view Tern always showed the open file in the tree; the
+   native one lost it (opening a file deep in folders left the tree closed). Settings → Editor → "Always select opened
+   file" (on by default), and the tree's target button / ⋯ menu "Select Opened File" when it is off. Also for a file of
+   another machine (its folders come later: the tree goes there when they arrive).
+140. **A double-click on a project tab only switches to it** (0.9.3): double-click renamed the tab (0.9.2), which got in
+   the way when people clicked twice to switch. Rename is in the right-click menu only.

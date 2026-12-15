@@ -592,7 +592,7 @@ impl Workspace {
                 .drag_over::<crate::ui::chat::TabDrag>(move |st, d: &crate::ui::chat::TabDrag, _, _| { let (f, t2) = (order.iter().position(|x| *x == d.id), order.iter().position(|x| *x == over_id)); match (d.kind, f, t2) { ("project", Some(f), Some(t2)) if f != t2 => if f < t2 { st.border_r_2().border_color(tt.clay) } else { st.border_l_2().border_color(tt.clay) }, _ => st } })
                 .on_drop(cx.listener(move |w, d: &crate::ui::chat::TabDrag, _, cx| { if d.kind == "project" { w.move_project(&d.id, &drop_id, cx); } }))
                 // a double-click renames the tab in place; a right-click: Rename…, Use the folder's name, Close
-                .on_click(cx.listener(move |w, e: &gpui_kit::ClickEvent, window, cx| { if w.proj_rename.as_ref().is_some_and(|(r, _)| *r == id) { return } if e.click_count() >= 2 { w.start_proj_rename(&id, window, cx); } else { w.switch_project(&id); cx.notify(); } }))
+                .on_click(cx.listener(move |w, e: &gpui_kit::ClickEvent, window, cx| { if w.proj_rename.as_ref().is_some_and(|(r, _)| *r == id) { return } let _ = (e, window); w.switch_project(&id); cx.notify(); }))
                 .on_mouse_down(gpui_kit::MouseButton::Right, cx.listener(move |w, e: &gpui_kit::MouseDownEvent, _, cx| { cx.stop_propagation(); w.chat.sess_menu = None; w.proj_menu = Some((menu.clone(), e.position)); cx.notify(); }))
         });
         div().h(px(48.)).flex_none().flex().items_center().gap(px(14.)).pl(px(86.)).pr(px(14.))
@@ -732,6 +732,10 @@ impl Workspace {
                 .on_click(cx.listener(|w, _, _, cx| { w.files.multi = false; cx.notify(); }))))
             .child(div().id("tree-more").relative().child(probe("tree-more")).flex_none().px(px(6.)).h(px(22.)).flex().items_center().rounded(px(6.)).cursor_pointer().text_color(t.mu).hover(|s| s.bg(t.hover)).child("⋯")
                 .on_click(cx.listener(|w, e: &gpui_kit::ClickEvent, _, cx| { w.files.menu = Some((vec![], e.position())); cx.notify(); })))
+            // (0.9.3) PhpStorm's target: the open file in the tree (also when Always select opened file is off)
+            .when(p.active.is_some(), |d| d.child(div().id("tree-locate").relative().child(probe("tree-locate")).flex_none().p(px(4.)).rounded(px(6.)).cursor_pointer().hover(|s| s.bg(t.hover)).child(icon("locate", 12., t.fa))
+                .tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Select Opened File").build(window, cx))
+                .on_click(cx.listener(|w, _, _, cx| { w.tree_reveal(true); cx.notify(); }))))
             .child(div().id("tree-reload").relative().child(probe("tree-reload")).flex_none().p(px(4.)).rounded(px(6.)).cursor_pointer().hover(|s| s.bg(t.hover)).child(icon("reload", 12., t.fa))
                 .tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Reload All from Disk (⌥⌘Y) — Tern also sees changes by itself").build(window, cx))
                 .on_click(cx.listener(|w, _, _, cx| { w.fs_resync(cx); w.flash("Reloaded from disk", cx); })));
@@ -885,7 +889,8 @@ impl Workspace {
         self.saved.active_id = Some(id.to_string()); self.refresh_project(); self.persist();
         if self.project().map(|p| crate::core::remote::split(&p.root).map(|x| x.0.to_string())) != was { self.chat.health_recheck = true; }
     }
-    /// (0.9.2) Rename a project tab in place (double-click it, or Rename… in its right-click menu): Enter or a click
+    /// (0.9.2) Rename a project tab in place (Rename… in its right-click menu; 0.9.3: no longer by double-click, which
+    /// renamed tabs people only meant to switch to): Enter or a click
     /// elsewhere keeps it, Escape does not. Only the label: the project stays the same folder with the same id.
     pub fn start_proj_rename(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         use gpui_component::input::{InputEvent, InputState};
@@ -998,6 +1003,7 @@ impl Render for Workspace {
                 if let Some(tm) = term { col = col.child(self.resizer(&t, "term", false, cx)).child(div().h(px(term_h)).flex_none().flex().child(tm)); }
                 if let Some(dp) = self.debug_panel(&t, window, cx) { col = col.child(self.debug_resizer(&t, cx)).child(div().h(px(self.dbg.h)).flex_none().flex().child(dp)); }
                 let tree_on = self.saved.show_tree && self.center == Center::Editor;
+                if tree_on { self.tree_reveal(false); }
                 let db_panel = match self.center { Center::Database => Some(self.db_panel(&t, window, cx)), Center::Docker => Some(self.docker_panel(&t, window, cx)), Center::Web => Some(self.web_panel(&t, window, cx)), Center::Agents => Some(self.agents_panel(&t, window, cx)), _ => None };
                 div().flex_1().flex().px(px(8.)).min_h_0()
                     // (Hide All Panels: the editor only)

@@ -18,6 +18,17 @@ pub mod extras {
 }
 /// Tests that point TERN_CLAUDE_BIN at a fake claude take this, so they do not race.
 #[cfg(test)] pub static CLAUDE_BIN_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// The folder Claude Code's `claude` is in, for commands run through a non-interactive shell: there its PATH is the
+/// login profile's only, which often lacks it (~/.local/bin, nvm's node and npm's prefix are usually added by
+/// .zshrc / .bashrc, and a Linux /etc/profile may set PATH outright). Remembered once found.
+pub fn claude_dir() -> Option<String> {
+    static FOUND: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+    if std::env::var("TERN_CLAUDE_BIN").is_err() { if let Some(d) = FOUND.lock().unwrap().clone() { return Some(d) } }
+    let b = claude_bin();
+    let d = std::path::Path::new(&b).parent().filter(|p| p.is_absolute()).map(|p| p.to_string_lossy().to_string())?;
+    if std::env::var("TERN_CLAUDE_BIN").is_err() { *FOUND.lock().unwrap() = Some(d.clone()); }
+    Some(d)
+}
 pub fn claude_bin() -> String {
     if let Ok(b) = std::env::var("TERN_CLAUDE_BIN") { return b }
     let home = std::env::var("HOME").unwrap_or_default();

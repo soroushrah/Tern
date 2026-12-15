@@ -57,7 +57,8 @@ steps) in their own words. Text read from apps is passed to Claude as data, mark
 - `tern_answer` {session, allow | answers, feedback}: answer what another session waits on for the user (its
   permission request, its plan, or its question card) — only when the user asked this session to look after the team.
 - `tern_new_session` {title, model, effort, mode, worktree, role, task}: add a worker as a new tab (the session shown
-  does not change). `worktree: true` gives it its own git worktree and branch (on the machine of the project, 0.6.7): its
+  does not change). Without `mode` the worker gets the permission mode of the session that adds it (a manager in Auto
+  makes workers in Auto); `bypassPermissions` only comes from a manager that has it itself (otherwise: the manager's). `worktree: true` gives it its own git worktree and branch (on the machine of the project, 0.6.7): its
   edits never mix with the others'; the Inbox then offers "Approve and merge".
 - `tern_session_update` {session, title, model, effort, mode, role}: change one (a model, mode or effort change restarts it
   at once when it is free, and when its turn ends when it is working; role "manager" moves the badge).

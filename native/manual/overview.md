@@ -28,7 +28,7 @@ Every Claude session Tern starts has Tern's tools (named `mcp__tern-db__…`). T
 ## Title bar
 
 - "Window N" chip in a second or later Tern window (see topic app, New Window).
-- Project tabs: color dot, a globe for projects on another Mac (colored by connection state), name. Click switches project (reloads tree and git). The active tab has an × that closes the project. Drag a project tab onto another to reorder. Double-click a project tab (or right-click → Rename…) to rename it: only the label changes (Enter keeps it, Escape cancels, an empty name gives back the folder's name); databases, web pages, sessions, runtimes and settings stay with the project's folder. A renamed tab shows its folder on hover; right-click → "Use the folder's name" undoes it. Right-click → Close project closes it.
+- Project tabs: color dot, a globe for projects on another Mac (colored by connection state), name. Click switches project (reloads tree and git). The active tab has an × that closes the project. Drag a project tab onto another to reorder. Right-click a project tab → Rename… to rename it (0.9.3: double-click no longer renames; it only switches, like a click): only the label changes (Enter keeps it, Escape cancels, an empty name gives back the folder's name); databases, web pages, sessions, runtimes and settings stay with the project's folder. A renamed tab shows its folder on hover; right-click → "Use the folder's name" undoes it. Right-click → Close project closes it.
 - "+": folder picker; adds the folder as a project (or switches to it if open).
 - Globe ("Connect to a Mac…"): opens the Connect dialog if no Macs are saved, else a menu of known Macs (topic remote).
 - Green ▶ (Run): opens the Run tasks list (topic run).
@@ -60,7 +60,7 @@ Left to right: a chip with Macs connected to this one (remote access); ☕ keep-
 - Opening a file instead of a folder: it opens in the open project whose folder contains it (the deepest one); otherwise its parent folder becomes a new project.
 - Each project keeps its open tabs, active file, expanded folders, Claude sessions, panes, terminals, its own JDK / Android SDK paths and its web build script.
 - Closing a project (× on its tab): its database tabs close (connections are kept); closing the last project of another Mac drops that connection.
-- "Switch Project" (default ⌘⌥P): a list of open projects with color, name, folder, state ("Claude working", "Active", "Sleeping") and a number 1–9; press the number, or ↑↓ and Enter; the last row "Open folder…" picks a new folder. Search topic has more.
+- "Switch Project" (default ⌘⌥P): a list of open projects with color, name, folder, state ("Claude working", "Active", "Sleeping") and a number 1–9; press the number, or ↑↓ and Enter; the last row "Open folder…" picks a new folder. "Next Project" / "Previous Project" (⌃⌘→ / ⌃⌘←; VS Code preset ⌃⌘] / ⌃⌘[) step through the project tabs. Search topic has more.
 - "Open Folder…" (an action with no default key; Find Action runs it, or the user gives it a key in Settings → Shortcuts) opens the macOS folder picker, like the title-bar "+".
 - Projects on another Mac: topic remote.
 

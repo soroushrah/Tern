@@ -160,7 +160,7 @@ fn vscode_action(c: &str) -> Option<&'static str> {
         "editor.action.triggerParameterHints" => "ParameterInfo", "editor.action.showHover" => "QuickJavaDoc", "editor.action.triggerSuggest" => "CodeCompletion", "editor.action.formatDocument" => "ReformatCode",
         "editor.action.marker.nextInFiles" | "editor.action.marker.next" => "GotoNextError", "editor.action.marker.prevInFiles" | "editor.action.marker.prev" => "GotoPreviousError",
         "workbench.action.toggleSidebarVisibility" => "ActivateProjectToolWindow", "workbench.action.terminal.toggleTerminal" => "ActivateTerminalToolWindow",
-        "workbench.action.openSettings" => "ShowSettings", "workbench.action.openGlobalKeybindings" => "Tern.Keymap", "workbench.action.openRecent" => "Tern.SwitchProject",
+        "workbench.action.openSettings" => "ShowSettings", "workbench.action.openGlobalKeybindings" => "Tern.Keymap", "workbench.action.openRecent" => "Tern.SwitchProject", "workbench.files.action.showActiveFileInExplorer" => "SelectOpenedFileInProjectView", "workbench.action.nextWindow" => "Tern.NextProject", "workbench.action.previousWindow" => "Tern.PreviousProject",
         "workbench.action.files.openFolder" | "workbench.action.files.openFileFolder" => "Tern.OpenFolder", "workbench.action.tasks.runTask" => "Tern.Run",
         "workbench.action.quickOpenRecent" => "RecentFiles",
         // (0.9.1) the tab switcher, closed tabs, the split editor, zen and the editor commands of ui/editx.rs
