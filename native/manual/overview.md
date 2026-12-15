@@ -60,7 +60,7 @@ Left to right: a chip with Macs connected to this one (remote access); ☕ keep-
 - Opening a file instead of a folder: it opens in the open project whose folder contains it (the deepest one); otherwise its parent folder becomes a new project.
 - Each project keeps its open tabs, active file, expanded folders, Claude sessions, panes, terminals, its own JDK / Android SDK paths and its web build script.
 - Closing a project (× on its tab): its database tabs close (connections are kept); closing the last project of another Mac drops that connection.
-- "Switch Project" (default ⌘⌥P): a list of open projects with color, name, folder, state ("Claude working", "Active", "Sleeping") and a number 1–9; press the number, or ↑↓ and Enter; the last row "Open folder…" picks a new folder. Search topic has more.
+- "Switch Project" (default ⌘⌥P): a list of open projects with color, name, folder, state ("Claude working", "Active", "Sleeping") and a number 1–9; press the number, or ↑↓ and Enter; the last row "Open folder…" picks a new folder. "Next Project" / "Previous Project" (⌃⌘→ / ⌃⌘←; VS Code preset ⌃⌘] / ⌃⌘[) step through the project tabs. Search topic has more.
 - "Open Folder…" (an action with no default key; Find Action runs it, or the user gives it a key in Settings → Shortcuts) opens the macOS folder picker, like the title-bar "+".
 - Projects on another Mac: topic remote.
 

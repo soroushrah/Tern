@@ -539,3 +539,11 @@ When a new bug is reported and fixed, add it here in the same change.
 137. **Workers get their manager's permission mode** (0.9.3): sessions a manager added with `tern_new_session` were in
    Auto-edit while the manager was in Auto. Without a mode they now get the manager's (on this Mac and on a server);
    bypassPermissions only from a manager that has it.
+138. **Next / Previous Tab follow where you are** (0.9.3): ⌘⇧] / ⌘⇧[ in Databases jumped back to the editor's files.
+   They now switch the tabs of the terminal or Claude (when it has the keyboard), of Databases or Web, else the files;
+   the files behave as before. Next / Previous Project (⌃⌘→ / ⌃⌘←; ⌃⌘] / ⌃⌘[ in the VS Code preset, whose ⌃⌘→ is
+   Move Editor to Other Group) never take a key a preset already uses.
+139. **The file tree follows the open file** (0.9.3): the web-view Tern always showed the open file in the tree; the
+   native one lost it (opening a file deep in folders left the tree closed). Settings → Editor → "Always select opened
+   file" (on by default), and the tree's target button / ⋯ menu "Select Opened File" when it is off. Also for a file of
+   another machine (its folders come later: the tree goes there when they arrive).

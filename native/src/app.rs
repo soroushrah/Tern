@@ -131,6 +131,8 @@ pub fn menus() -> Vec<gpui_kit::Menu> {
         run("Previous Tab", "PreviousTab"),
         run("Next Tab", "NextTab"),
         run("Switch Project…", "Tern.SwitchProject"),
+        run("Previous Project", "Tern.PreviousProject"),
+        run("Next Project", "Tern.NextProject"),
     ] },
     // Code (IntelliJ's Code and Refactor menus): what changes the code
     Menu { name: "Code".into(), disabled: false, items: vec![

@@ -31,7 +31,9 @@ pub struct TreeState { pub dirs: HashMap<String, Vec<Entry>>, pub scroll: gpui_k
     /// when git's status was last read for changes (at most once a second)
     pub git_at: u64,
     /// a project on another Mac: the last change read there, and whether its Tern can tell (older ones cannot)
-    pub rseq: HashMap<String, u64>, pub rpoll: bool, pub rold: std::collections::HashSet<String> }
+    pub rseq: HashMap<String, u64>, pub rpoll: bool, pub rold: std::collections::HashSet<String>,
+    /// (0.9.3) the open file the tree was last brought to, and the one whose folders were asked for (a remote one comes later)
+    pub revealed: Option<String>, pub reveal_for: Option<String> }
 impl TreeState {
     /// Read a folder again; one that is gone leaves the tree.
     pub fn load(&mut self, dir: &str) { if crate::core::remote::is_remote(dir) { crate::core::remote::list_dir_async(dir); return } match fsx::list_dir(std::path::Path::new(dir)) { Ok(v) => { self.dirs.insert(dir.to_string(), v); } Err(_) => { if !std::path::Path::new(dir).exists() { self.dirs.remove(dir); } } } }

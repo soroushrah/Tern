@@ -732,6 +732,10 @@ impl Workspace {
                 .on_click(cx.listener(|w, _, _, cx| { w.files.multi = false; cx.notify(); }))))
             .child(div().id("tree-more").relative().child(probe("tree-more")).flex_none().px(px(6.)).h(px(22.)).flex().items_center().rounded(px(6.)).cursor_pointer().text_color(t.mu).hover(|s| s.bg(t.hover)).child("⋯")
                 .on_click(cx.listener(|w, e: &gpui_kit::ClickEvent, _, cx| { w.files.menu = Some((vec![], e.position())); cx.notify(); })))
+            // (0.9.3) PhpStorm's target: the open file in the tree (also when Always select opened file is off)
+            .when(p.active.is_some(), |d| d.child(div().id("tree-locate").relative().child(probe("tree-locate")).flex_none().p(px(4.)).rounded(px(6.)).cursor_pointer().hover(|s| s.bg(t.hover)).child(icon("locate", 12., t.fa))
+                .tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Select Opened File").build(window, cx))
+                .on_click(cx.listener(|w, _, _, cx| { w.tree_reveal(true); cx.notify(); }))))
             .child(div().id("tree-reload").relative().child(probe("tree-reload")).flex_none().p(px(4.)).rounded(px(6.)).cursor_pointer().hover(|s| s.bg(t.hover)).child(icon("reload", 12., t.fa))
                 .tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Reload All from Disk (⌥⌘Y) — Tern also sees changes by itself").build(window, cx))
                 .on_click(cx.listener(|w, _, _, cx| { w.fs_resync(cx); w.flash("Reloaded from disk", cx); })));
@@ -998,6 +1002,7 @@ impl Render for Workspace {
                 if let Some(tm) = term { col = col.child(self.resizer(&t, "term", false, cx)).child(div().h(px(term_h)).flex_none().flex().child(tm)); }
                 if let Some(dp) = self.debug_panel(&t, window, cx) { col = col.child(self.debug_resizer(&t, cx)).child(div().h(px(self.dbg.h)).flex_none().flex().child(dp)); }
                 let tree_on = self.saved.show_tree && self.center == Center::Editor;
+                if tree_on { self.tree_reveal(false); }
                 let db_panel = match self.center { Center::Database => Some(self.db_panel(&t, window, cx)), Center::Docker => Some(self.docker_panel(&t, window, cx)), Center::Web => Some(self.web_panel(&t, window, cx)), Center::Agents => Some(self.agents_panel(&t, window, cx)), _ => None };
                 div().flex_1().flex().px(px(8.)).min_h_0()
                     // (Hide All Panels: the editor only)

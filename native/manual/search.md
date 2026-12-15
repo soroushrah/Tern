@@ -67,6 +67,7 @@ Each opens Search Everywhere on one tab:
 ## Switch Project
 
 - "Switch Project" (⌘⌥P): popup "Switch project" listing open projects with color dot, name, folder, state ("Claude working" pulsing when a session of it is working, else "Active" for the current project, else "Sleeping" with a moon) and a number key 1–9. Press a number to switch directly, or ↑↓ and Enter; hovering selects. The last row "Open folder…" opens a folder picker to add a project.
+- (0.9.3) "Next Project" (⌃⌘→) and "Previous Project" (⌃⌘←) go straight to the next or previous project tab at the top, in their order, wrapping around (Go menu too). In the VS Code preset they are ⌃⌘] / ⌃⌘[ (VS Code's ⌃⌘→ moves the editor to the other group).
 - Clicking a project tab in the title bar also switches.
 - "Open Folder…" has no default key (run it from Find Action, or give it a key in Settings → Shortcuts); it opens the macOS folder picker directly and adds the folder as a project (or switches to it if open).
 
