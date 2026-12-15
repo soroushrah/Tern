@@ -73,6 +73,18 @@ impl Workspace {
 
     /// Every 20 s: schedules and watches that are due, files that changed, waits that ran out.
     pub fn auto_tick(&mut self, cx: &mut Context<Self>) {
+        // (0.9.5) runs asking the person through a channel they chose: their answer looked for there, about once a minute
+        let asks: Vec<(String, String, String, String, Vec<String>, String)> = self.saved.automations.iter().filter(|a| !self.auto_elsewhere(a)).flat_map(|a| a.runs.iter().filter(|r| r.status == "waiting").filter_map(move |r| match a.steps.get(r.at) {
+            Some(Step::AskMe { text, via: Some(v), tools }) if !v.trim().is_empty() && !tools.is_empty() && a.missing_consent().iter().all(|t| !tools.contains(t)) => Some((a.id.clone(), r.id.clone(), v.clone(), au::fill(text, &r.item, r.report.as_deref()), tools.clone(), a.project.clone().unwrap_or_default())),
+            _ => None })).collect();
+        for (aid, rid, v, q, tools, cwd) in asks {
+            if !au::answer_look_due(&rid) { continue }
+            let (p, tl, tag) = (au::answer_prompt(&v, &q, &au::ask_code(&rid)), au::Tools::Named(tools), format!("auto\u{1}answer\u{1}{aid}\u{1}{rid}"));
+            std::thread::spawn(move || match au::claude_call(&p, None, &cwd, 300, &tl) {
+                Ok((t, _)) => if let Some(go) = au::parse_answer(&t) { emit(tag, Ok(json!({ "go": go, "words": t.lines().nth(1).unwrap_or("").trim() }))); },
+                Err(e) => emit(tag, Err(format!("Could not look for your answer in {v}: {e}"))),
+            });
+        }
         // the team's own upkeep (no Claude calls): what a quit left, tasks whose session died
         if !self.auto.reconciled { self.auto.reconciled = true; self.team_reconcile(cx); }
         let busy = |w: &Self, sid: &str| w.sess(sid).is_some_and(|s| matches!(s.convo.status, crate::core::session::Status::Working | crate::core::session::Status::Waiting));
@@ -184,6 +196,11 @@ impl Workspace {
                     (_, _) => { if let Some(run) = self.auto_run_mut(aid, rid) { if let Some(s) = run.steps.get_mut(at) { *s = "failed".into(); } } self.auto_finish(aid, rid, "failed", &format!("Step failed: {text}"), cx); }
                 }
             }
+            // (0.9.5) Ask me through the person's channel: their clear yes / no read there, or why it could not ask or look
+            ["answer", aid, rid] => {
+                match r { Ok(v) => { if let Some(go) = v["go"].as_bool() { let still = self.saved.automations.iter().find(|a| a.id == *aid).is_some_and(|a| a.runs.iter().any(|x| x.id == *rid && x.status == "waiting")); if still { if let Some(x) = self.auto_run_mut(aid, rid) { x.log.push(format!("Your answer there: {}", v["words"].as_str().unwrap_or(""))); } self.auto_answer(aid, rid, go, cx); } } }
+                    Err(e) => { if let Some(x) = self.auto_run_mut(aid, rid) { if !x.log.last().is_some_and(|l| l == &e) { x.log.push(e); } } self.persist(); cx.notify(); } }
+            }
             ["files", aid] => {
                 let cur: std::collections::HashMap<String, u64> = r.ok().and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default();
                 self.auto_files(aid, cur, cx);
@@ -278,9 +295,17 @@ impl Workspace {
     }
     /// On or off (an automation of a server project: there).
     pub fn auto_set_on(&mut self, aid: &str, on: bool, cx: &mut Context<Self>) {
+        // (0.9.5) its actions need the person's one consent first (the Allow card on its page)
+        if on { if let Some(why) = self.saved.automations.iter().find(|x| x.id == aid).and_then(au::consent_needed) { self.flash(&why, cx); return } }
         if let Some(root) = self.saved.automations.iter().find(|x| x.id == aid).and_then(|a| self.auto_server(a)) { if let Err(e) = self.auto_act(&root, aid, if on { "on" } else { "off" }, json!({})) { self.flash(&e, cx); return } }
         if let Some(x) = self.saved.automations.iter_mut().find(|x| x.id == aid) { let was = x.enabled; x.enabled = on; if on && !was { mark_on(x); } }
         self.persist(); cx.notify();
+    }
+    /// (0.9.5) The person's Allow: Tern may do this automation's actions for them, every time; then it is turned on.
+    pub fn auto_allow(&mut self, aid: &str, cx: &mut Context<Self>) {
+        if let Some(root) = self.saved.automations.iter().find(|x| x.id == aid).and_then(|a| self.auto_server(a)) { if let Err(e) = self.auto_act(&root, aid, "consent", json!({})) { self.flash(&e, cx); return } }
+        if let Some(x) = self.saved.automations.iter_mut().find(|x| x.id == aid) { x.give_consent(); }
+        self.auto_set_on(aid, true, cx);
     }
     /// The machine's automations of a project, shown here as they are there; the ones this window had for that project
     /// from before 0.6.6 move there once (they run there from then on).
@@ -364,7 +389,7 @@ impl Workspace {
                 let open = self.saved.projects.iter().flat_map(|p| p.team.iter()).any(|t| t.run.as_deref() == Some(rid) && (t.status == "sent" || t.status == "working"));
                 if open && !run.dry { if let Some(r) = self.auto_run_mut(aid, rid) { r.status = "waiting".into(); r.log.push("Waiting for its session's report".into()); } self.persist(); cx.notify(); return }
                 let done = run.report.clone().unwrap_or_else(|| run.log.last().cloned().unwrap_or_default()); self.auto_finish(aid, rid, "done", &done, cx); return };
-            let uses_report = match &step { Step::Act { prompt, .. } | Step::Filter { prompt, .. } => prompt.contains("{{report}}"), Step::Send { text } | Step::Notify { text } | Step::AskMe { text } => text.contains("{{report}}"), _ => false };
+            let uses_report = match &step { Step::Act { prompt, .. } | Step::Filter { prompt, .. } => prompt.contains("{{report}}"), Step::Send { text } | Step::Notify { text } | Step::AskMe { text, .. } => text.contains("{{report}}"), _ => false };
             if uses_report && !run.dry && self.saved.projects.iter().flat_map(|p| p.team.iter()).any(|t| t.run.as_deref() == Some(rid) && (t.status == "sent" || t.status == "working")) {
                 // it needs the report: wait for it here, as a Wait step would
                 if let Some(r) = self.auto_run_mut(aid, rid) { r.status = "waiting".into(); r.log.push(format!("Waiting for the report before \"{}\"", step.label())); }
@@ -380,7 +405,7 @@ impl Workspace {
                     Step::Session { title, model, .. } => format!("Would start the session \"{}\"{}", if title.is_empty() { a.name.clone() } else { title.clone() }, model.as_ref().map(|m| format!(" ({m})")).unwrap_or_default()),
                     Step::Send { text } => format!("Would hand it this task:\n{}", au::fill(text, &run.item, report.as_deref())),
                     Step::WaitReport { .. } => "Would wait for its report".to_string(),
-                    Step::AskMe { text } => format!("Would ask you: {}", au::fill(text, &run.item, report.as_deref())),
+                    Step::AskMe { text, via, .. } => format!("Would ask you{}: {}", via.as_ref().map(|v| format!(" (through {v})")).unwrap_or_default(), au::fill(text, &run.item, report.as_deref())),
                     Step::Act { prompt, .. } => format!("Would do: {}", au::fill(prompt, &run.item, report.as_deref())),
                     Step::Notify { text } => format!("Would notify: {}", au::fill(text, &run.item, report.as_deref())),
                     Step::RunTask { task } => format!("Would run the task {task}"),
@@ -392,7 +417,11 @@ impl Workspace {
             match step {
                 Step::Filter { prompt, model } => { let (p, aid2, rid2) = (au::filter_prompt(&prompt, &run.item), aid.to_string(), rid.to_string());
                     std::thread::spawn(move || { let r = au::claude_call(&p, model.as_deref(), &cwd, 300, &au::Tools::None); emit(format!("auto\u{1}step\u{1}{aid2}\u{1}{rid2}\u{1}filter"), r.map(|(t, c)| json!({"text": t, "cost": c}))); }); return }
-                Step::Act { prompt, model, tools } => { let p = format!("{}{}{}", au::fill(&prompt, &run.item, report.as_deref()), if prompt.contains("{{item") { String::new() } else { format!("\n\n{}", au::card_block(&run.item)) }, report.as_ref().map(|r| format!("\n\nThe session's report:\n<report>\n{r}\n</report>")).unwrap_or_default());
+                Step::Act { prompt, model, tools } => {
+                    // (0.9.5) only what the person allowed (their one consent) is done for them
+                    let miss: Vec<String> = a.missing_consent().into_iter().filter(|t| tools.contains(t)).collect();
+                    if !miss.is_empty() { self.auto_finish(aid, rid, "failed", &format!("Not done: you have not allowed this automation to use {} yet. Open it in Agents and tap Allow.", miss.iter().map(|t| au::tool_words(t)).collect::<Vec<_>>().join(", ")), cx); return }
+                    let p = format!("{}{}{}", au::fill(&prompt, &run.item, report.as_deref()), if prompt.contains("{{item") { String::new() } else { format!("\n\n{}", au::card_block(&run.item)) }, report.as_ref().map(|r| format!("\n\nThe session's report:\n<report>\n{r}\n</report>")).unwrap_or_default());
                     let (aid2, rid2, tl) = (aid.to_string(), rid.to_string(), au::Tools::Named(tools.clone()));
                     std::thread::spawn(move || { let r = au::claude_call(&p, model.as_deref(), &cwd, 600, &tl); emit(format!("auto\u{1}step\u{1}{aid2}\u{1}{rid2}\u{1}act"), r.map(|(t, c)| json!({"text": t, "cost": c}))); }); return }
                 Step::Session { title, model, effort, mode, worktree, reuse } => {
@@ -424,8 +453,16 @@ impl Workspace {
                     match done { Some(t) => { if let Some(r) = self.auto_run_mut(aid, rid) { r.report = t.report.clone(); } self.auto_step_done(aid, rid, at, "Report in"); }
                         None => { if let Some(r) = self.auto_run_mut(aid, rid) { if let Some(s) = r.steps.get_mut(at) { *s = "waiting".into(); } r.status = "waiting".into(); r.wait_since = au::now(); } self.persist(); cx.notify(); return } }
                 }
-                Step::AskMe { text } => {
+                Step::AskMe { text, via, tools } => {
                     let q = au::fill(&text, &run.item, report.as_deref());
+                    // (0.9.5) also asked where the person chose (any app or file): a tap in Tern still answers it
+                    if let Some(v) = via.clone().filter(|v| !v.trim().is_empty() && !tools.is_empty()) {
+                        let miss: Vec<String> = a.missing_consent().into_iter().filter(|t| tools.contains(t)).collect();
+                        let tag = format!("auto\u{1}answer\u{1}{aid}\u{1}{rid}");
+                        if !miss.is_empty() { emit(tag, Err(format!("Not asked through {v}: you have not allowed {} yet (answer here in Tern, or tap Allow on the automation)", miss.iter().map(|t| au::tool_words(t)).collect::<Vec<_>>().join(", ")))); }
+                        else { let (p, tl, cwd) = (au::ask_via_prompt(&v, &q, &au::ask_code(rid)), au::Tools::Named(tools.clone()), cwd.clone());
+                            std::thread::spawn(move || { if let Err(e) = au::claude_call(&p, None, &cwd, 300, &tl) { emit(tag, Err(format!("Could not ask you through {v}: {e}"))); } }); }
+                    }
                     if let Some(r) = self.auto_run_mut(aid, rid) { if let Some(s) = r.steps.get_mut(at) { *s = "waiting".into(); } r.status = "waiting".into(); r.wait_since = au::now(); r.log.push(format!("Asking you: {q}")); }
                     if let Some(pid) = pid { self.inbox_add(&pid, InboxItem { id: format!("i{}", store::uid()), kind: "ask".into(), title: format!("{} asks you", a.name), summary: format!("{q}\n\n{}", au::fill("{{item}}", &run.item, None)), sid: run.session.clone(), task: Some(rid.to_string()), automation: Some(aid.to_string()), state: "new".into(), created: team::now(), ..Default::default() }, cx); }
                     crate::core::files::notify(&format!("{} needs you", a.name), &q.chars().take(200).collect::<String>());
@@ -529,6 +566,9 @@ impl Workspace {
                 Err(e) => { self.flash(&format!("Not saved on the other machine: {e}"), cx); return a.id }
             }
         }
+        // (0.9.5) a save never gives consent: the old one's is kept, new actions wait for the person's Allow
+        let old = self.saved.automations.iter().find(|x| x.id == a.id).cloned();
+        au::keep_consent(old.as_ref(), &mut a);
         if let Some(x) = self.saved.automations.iter_mut().find(|x| x.id == a.id) { let (runs, seen, last, primed, cost) = (x.runs.clone(), x.seen.clone(), x.last_check, x.primed, x.cost); let trig_same = x.trigger == a.trigger;
             let was_on = x.enabled;
             let same_watch = matches!((&x.trigger, &a.trigger), (Trigger::Watch { prompt: p1, .. }, Trigger::Watch { prompt: p2, .. }) if p1 == p2);

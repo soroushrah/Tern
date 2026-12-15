@@ -47,6 +47,88 @@ pub struct Automation {
     #[serde(default, skip_serializing_if = "Option::is_none")] pub max_cost_day: Option<f64>,
     /// (day number, what that day cost so far)
     #[serde(default, skip_serializing_if = "is_zero_day")] pub day_cost: (u64, f64),
+    /// (0.9.5) the actions (Act steps' tools) the person allowed Tern to do for them in this automation, every time:
+    /// their one consent. Only their own tap gives it; a save (by Claude too) keeps it as it was.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")] pub consent: Vec<String>,
+    /// when it was given; 0: made before 0.9.5 (one that was on then counts as consented to what it did then), 1: asked
+    #[serde(default, skip_serializing_if = "is_zero")] pub consent_at: u64,
+}
+fn is_zero(x: &u64) -> bool { *x == 0 }
+impl Automation {
+    /// What it does for the person (its Act steps' tools), each once.
+    pub fn act_tools(&self) -> Vec<String> {
+        let mut v: Vec<String> = self.steps.iter().filter_map(|s| match s { Step::Act { tools, .. } | Step::AskMe { tools, .. } => Some(tools.clone()), _ => None }).flatten().map(|t| t.trim().to_string()).filter(|t| !t.is_empty()).collect();
+        v.sort(); v.dedup(); v
+    }
+    /// The actions the person has not allowed yet (empty: it may run them all).
+    pub fn missing_consent(&self) -> Vec<String> {
+        if self.consent_at == 0 && self.enabled { return vec![] } // on before 0.9.5: the person turned it on with these
+        self.act_tools().into_iter().filter(|t| !self.consent.contains(t)).collect()
+    }
+    /// The person's tap: Tern may do all its actions for them, every time.
+    pub fn give_consent(&mut self) { self.consent = self.act_tools(); self.consent_at = now().max(2); }
+}
+/// A save (a new automation, or a changed one, by the person or by Claude) never gives consent: it keeps what the old
+/// one had (one on before 0.9.5: what it did then), and a changed one with new actions is turned off until they are
+/// allowed.
+pub fn keep_consent(old: Option<&Automation>, new: &mut Automation) {
+    match old {
+        Some(o) if o.consent_at == 0 && o.enabled => { new.consent = o.act_tools(); new.consent_at = 2; }
+        Some(o) => { new.consent = o.consent.clone(); new.consent_at = o.consent_at.max(1); }
+        None => { new.consent = vec![]; new.consent_at = 1; }
+    }
+    if new.enabled && !new.missing_consent().is_empty() { new.enabled = false; }
+}
+/// An action's name in plain words: "Microsoft 365: teams send chat message".
+pub fn tool_words(t: &str) -> String {
+    match t.strip_prefix("mcp__") {
+        Some(r) => { let (srv, tool) = r.split_once("__").unwrap_or((r, "")); let srv = srv.trim_start_matches("claude_ai_").replace('_', " "); if tool.is_empty() { srv } else { format!("{srv}: {}", tool.replace('_', " ")) } }
+        None => t.to_string(),
+    }
+}
+/// Why it cannot be turned on yet (None: it can).
+pub fn consent_needed(a: &Automation) -> Option<String> {
+    let m = a.missing_consent();
+    if m.is_empty() { return None }
+    Some(format!("Needs your OK first: this automation would do these for you, every time: {}. Open it in Agents and tap Allow (only you can).", m.iter().map(|t| tool_words(t)).collect::<Vec<_>>().join(", ")))
+}
+/// (0.9.5) Ask me through a channel the person chose: the short code that ties their answer to this one question.
+pub fn ask_code(rid: &str) -> String { let c: String = rid.chars().filter(|c| c.is_ascii_alphanumeric()).collect(); c[c.len().saturating_sub(4)..].to_uppercase() }
+/// Claude asks the person there (with the code, so a "yes" answers this question only).
+pub fn ask_via_prompt(via: &str, question: &str, code: &str) -> String {
+    format!("Ask me this question through {via}, written to me only (not to anyone else), and include the code [{code}] so my answer can be matched to it:\n\n{question}\n\nEnd the question with: Answer yes or no [{code}]. Send nothing else. Then say in one line where you asked.")
+}
+/// Claude reads the answer there: YES / NO only for a clear answer from the person themselves to this question.
+pub fn answer_prompt(via: &str, question: &str, code: &str) -> String {
+    format!("Look in {via} for MY answer to the question marked [{code}] (it asked: {question}). Count only an answer written by me myself (not anyone else, not a bot or an automatic message), after that question, that clearly answers this question (it replies to it, or names [{code}]). Do not send or change anything.\n\nOn the first line write exactly one word: YES if I clearly agreed (yes, ok, send, go, approve or the like, in any language), NO if I clearly said no, NONE if there is no answer yet or it is unclear (maybe, later, a question, an emoji). Then one short line quoting my answer.")
+}
+/// The person's answer read there: Some(go) only for a clear yes or no.
+pub fn parse_answer(t: &str) -> Option<bool> {
+    match t.trim_start().split(|c: char| !c.is_ascii_alphabetic()).next().unwrap_or("").to_uppercase().as_str() { "YES" => Some(true), "NO" => Some(false), _ => None }
+}
+/// At most one look for an answer a minute per run, and never two at once.
+pub fn answer_look_due(rid: &str) -> bool {
+    static LAST: std::sync::Mutex<Option<std::collections::HashMap<String, u64>>> = std::sync::Mutex::new(None);
+    let mut g = LAST.lock().unwrap_or_else(|e| e.into_inner()); let m = g.get_or_insert_with(Default::default);
+    let n = now(); if m.get(rid).is_some_and(|t| n.saturating_sub(*t) < 60_000) { return false }
+    m.insert(rid.to_string(), n); true
+}
+/// Marks a step refused by a rule outside Tern (the run offers "Do it with me").
+pub const REFUSED: &str = "Refused by a rule outside Tern:";
+/// What Claude Code refused in a call (its permission_denials) → the step's plain error, or None. A watcher's look
+/// fails only when a tool it is allowed was refused (a rule outside Tern); an Act step for any refusal (it did not do
+/// its work).
+pub fn refusal(v: &Value, tools: &Tools) -> Option<String> {
+    let mut denied: Vec<String> = v["permission_denials"].as_array().map(|a| a.iter().filter_map(|d| d["tool_name"].as_str().map(String::from)).collect()).unwrap_or_default();
+    denied.sort(); denied.dedup();
+    if denied.is_empty() { return None }
+    let allowed: Vec<String> = match tools { Tools::None => return None, Tools::Read(x) => READ_TOOLS.iter().map(|s| s.to_string()).chain(x.iter().cloned()).collect(), Tools::Named(x) => x.clone(), Tools::Mcp { reads, .. } => reads.clone() };
+    let allows = |d: &String| allowed.iter().any(|a| a == d || a.strip_suffix('*').is_some_and(|p| d.starts_with(p)));
+    let (outside, unlisted): (Vec<String>, Vec<String>) = denied.into_iter().partition(|d| allows(d));
+    let words = |v: &[String]| v.iter().map(|t| tool_words(t)).collect::<Vec<_>>().join(", ");
+    if !outside.is_empty() { return Some(format!("{REFUSED} Claude Code refused {} although this automation allows it. A rule outside Tern (your organization's, or your own Claude settings) needs a person to approve it each time, so it was not done. Tap Do it with me to approve it yourself.", words(&outside))) }
+    if matches!(tools, Tools::Named(_)) { return Some(format!("This step needed {}, which this automation does not allow, so it was not done. Ask Claude to add it to the step (you then allow it once).", words(&unlisted))) }
+    None
 }
 fn is_zero_day(d: &(u64, f64)) -> bool { d.0 == 0 }
 fn yes() -> bool { true }
@@ -89,7 +171,12 @@ pub enum Step {
     /// wait for the session's report (up to N minutes; 0: no limit)
     WaitReport { #[serde(default)] minutes: u32 },
     /// stop until the user says Go on (a notification and an Inbox item show what is waiting)
-    AskMe { text: String },
+    AskMe { text: String,
+        /// (0.9.5) where to ask and read the person's answer, in plain words (any app they connected, a file…): None, a
+        /// tap in Tern only (it works too either way)
+        #[serde(default, skip_serializing_if = "Option::is_none")] via: Option<String>,
+        /// the tools that ask there and read the answer (part of the automation's one consent)
+        #[serde(default, skip_serializing_if = "Vec::is_empty")] tools: Vec<String> },
     /// a one-off Claude call with the user's connectors: post back, alert on Telegram, create a card… (no tab)
     Act { prompt: String, #[serde(default, skip_serializing_if = "Option::is_none")] model: Option<String>,
         /// (0.8.0) the tools it may use (e.g. "mcp__tracker__add_comment"); none named: it cannot act, and says so
@@ -108,7 +195,7 @@ impl Step {
     /// A one-line summary for the step card.
     /// The whole text of a step (the flow shows it when the step is clicked).
     pub fn full(&self) -> String {
-        match self { Step::Filter { prompt, .. } | Step::Act { prompt, .. } => prompt.clone(), Step::Send { text } | Step::AskMe { text } | Step::Notify { text } => text.clone(), _ => self.summary() }
+        match self { Step::Filter { prompt, .. } | Step::Act { prompt, .. } => prompt.clone(), Step::Send { text } | Step::AskMe { text, .. } | Step::Notify { text } => text.clone(), _ => self.summary() }
     }
     pub fn summary(&self) -> String {
         let cut = |s: &str| { let s = s.replace('\n', " "); if s.chars().count() > 140 { format!("{}…", s.chars().take(140).collect::<String>()) } else { s } };
@@ -116,7 +203,7 @@ impl Step {
             Step::Filter { prompt, .. } => cut(prompt),
             Step::Session { title, model, effort, worktree, reuse, .. } => format!("{}{}{}{}{}", if *reuse { "Use " } else { "New " }, if title.is_empty() { "session".into() } else { format!("\"{title}\"") }, model.as_ref().map(|m| format!(" · {m}")).unwrap_or_default(), effort.as_ref().map(|e| format!(" · {e} effort")).unwrap_or_default(), if *worktree { " · own worktree" } else { "" }),
             Step::Send { text } => cut(text), Step::WaitReport { minutes } => if *minutes == 0 { "until it finishes".into() } else { format!("up to {minutes} min") },
-            Step::AskMe { text } => cut(text), Step::Act { prompt, .. } => cut(prompt), Step::Notify { text } => cut(text), Step::RunTask { task } => task.clone(),
+            Step::AskMe { text, .. } => cut(text), Step::Act { prompt, .. } => cut(prompt), Step::Notify { text } => cut(text), Step::RunTask { task } => task.clone(),
         }
     }
 }
@@ -227,7 +314,8 @@ pub fn watch_items(answer: &str) -> Result<Vec<Item>, String> {
 }
 /// Whether a schedule's "HH:MM" is a time of the day.
 pub fn valid_at(at: &str) -> bool { at.split_once(':').and_then(|(h, m)| Some((h.trim().parse::<u32>().ok()?, m.trim().parse::<u32>().ok()?))).is_some_and(|(h, m)| h < 24 && m < 60) }
-#[cfg(test)] pub static LAST_ARGS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+// (per thread: tests calling Claude at the same time never see each other's arguments)
+#[cfg(test)] thread_local! { pub static LAST_ARGS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) }; }
 /// What an automation may not be (0.8.0): a session it starts never skips permissions.
 pub fn check(a: &Automation) -> Result<(), String> {
     for s in &a.steps { if let Step::Session { mode: Some(m), .. } = s { if m == "bypassPermissions" { return Err("A session an automation starts cannot skip permissions (bypassPermissions): choose ask, accept edits or plan".into()) } } }
@@ -283,7 +371,7 @@ pub fn claude_call(prompt: &str, model: Option<&str>, cwd: &str, limit_s: u64, t
 /// The same with an account of its own: `env` set (a key), and when `only` the other credentials taken out.
 pub fn claude_call_with(prompt: &str, model: Option<&str>, cwd: &str, limit_s: u64, env: &[(String, String)], only: bool, tools: &Tools) -> Result<(String, f64), String> {
     let targs = tool_args(tools)?;
-    #[cfg(test)] { *LAST_ARGS.lock().unwrap() = targs.clone(); }
+    #[cfg(test)] { LAST_ARGS.with(|l| *l.borrow_mut() = targs.clone()); }
     if let Ok(fake) = std::env::var("TERN_AUTOMATION_FAKE") { return Ok((fake, 0.001)) }
     if std::env::var("TERN_NO_ENGINE").is_ok() { return Err("Claude is off (UI test)".into()) }
     use std::io::Read;
@@ -308,6 +396,8 @@ pub fn claude_call_with(prompt: &str, model: Option<&str>, cwd: &str, limit_s: u
     let v: Value = serde_json::from_slice(&out).map_err(|_| { let e = String::from_utf8_lossy(&err).trim().chars().take(300).collect::<String>(); if e.is_empty() { "Claude gave no answer".to_string() } else { e } })?;
     let cost = v["total_cost_usd"].as_f64().unwrap_or(0.0);
     if v["is_error"].as_bool() == Some(true) { return Err(v["result"].as_str().unwrap_or("Claude stopped with an error").to_string()) }
+    // (0.9.5) a tool Claude Code refused: said plainly, never a "done" that did nothing
+    if let Some(e) = refusal(&v, tools) { return Err(e) }
     Ok((v["result"].as_str().unwrap_or("").to_string(), cost))
 }
 
@@ -328,7 +418,7 @@ Answer ONLY with one JSON object, no other words:
    {{"kind":"filter","prompt":"plain-words rule: go on only if ..."}} |
    {{"kind":"session","title":"...","model":"opus|sonnet|haiku" or null,"effort":"low|medium|high|xhigh" or null,"mode":"default|acceptEdits|plan" or null,"worktree":true|false,"reuse":true}} |
    {{"kind":"send","text":"the task, with {{{{item}}}} where the item goes"}} | {{"kind":"wait_report","minutes":0}} |
-   {{"kind":"ask_me","text":"..."}} | {{"kind":"act","prompt":"what to do in which app, e.g. comment {{{{report}}}} on card {{{{item.url}}}}","tools":["the exact tool names it needs, e.g. an MCP server's mcp__<server>__<tool>"]}} |
+   {{"kind":"ask_me","text":"...","via":"where the user wants to be asked and to answer (any connected app or a file) or null for Tern only","tools":["the tools that ask there and read the answer"]}} | {{"kind":"act","prompt":"what to do in which app, e.g. comment {{{{report}}}} on card {{{{item.url}}}}","tools":["the exact tool names it needs, e.g. an MCP server's mcp__<server>__<tool>"]}} |
    {{"kind":"notify","text":"..."}} | {{"kind":"run_task","task":"task title"}}
 }}
 Use the user's own words for rules and messages. Do not add steps the user did not ask for."#, projects = if projects.is_empty() { "(none)".into() } else { projects.join(", ") })
@@ -616,7 +706,7 @@ mod safety_080 {
         for t in [Tools::None, Tools::Read(vec![]), Tools::Named(vec!["X".into()])] { assert!(!tool_args(&t).unwrap().iter().any(|a| a.contains("dangerously") || a == "bypassPermissions"), "{t:?}"); }
         // the arguments really reach Claude's command line (the call records them before it starts)
         let _ = claude_call("hi", None, "/", 10, &Tools::None);
-        assert!(LAST_ARGS.lock().unwrap().contains(&"--strict-mcp-config".to_string()));
+        assert!(LAST_ARGS.with(|l| l.borrow().contains(&"--strict-mcp-config".to_string())));
     }
     /// A session an automation starts never skips permissions: such an automation is refused.
     #[test]
@@ -681,5 +771,67 @@ mod review_v2_fixes {
     fn a_watcher_cannot_reach_the_web() {
         let a = tool_args(&Tools::Read(vec![])).unwrap().join(" ");
         assert!(a.contains("Read") && !a.contains("WebFetch") && !a.contains("WebSearch"), "{a}");
+    }
+}
+
+/// (0.9.5) One consent per automation, honest refusals, Ask me through the person's channel.
+#[cfg(test)]
+mod consent_tests {
+    use super::*;
+    fn auto(json: &str) -> Automation { parse_automation(json).unwrap() }
+    const SEND: &str = r#"{"name":"Reply","project":null,"trigger":{"kind":"manual"},"steps":[{"kind":"act","prompt":"send it","tools":["mcp__chat__send_message"]}]}"#;
+
+    #[test]
+    fn a_new_automation_needs_the_persons_allow_and_a_save_never_gives_it() {
+        let mut a = auto(SEND); a.enabled = true;
+        keep_consent(None, &mut a);
+        assert!(!a.enabled, "it cannot be on before the person allows it");
+        assert_eq!(a.missing_consent(), vec!["mcp__chat__send_message".to_string()]);
+        assert!(consent_needed(&a).unwrap().contains("chat: send message"), "{:?}", consent_needed(&a));
+        // a save (Claude's too) that writes consent itself does not give it
+        let mut b = a.clone(); b.consent = vec!["mcp__chat__send_message".into()]; b.consent_at = 99; b.enabled = true;
+        keep_consent(Some(&a), &mut b);
+        assert!(!b.enabled && !b.missing_consent().is_empty(), "consent comes only from the person's Allow");
+        // the person's Allow
+        b.give_consent(); b.enabled = true;
+        assert!(b.missing_consent().is_empty());
+        // a change that adds an action: off again until that one is allowed too
+        let mut c = b.clone(); if let Step::Act { tools, .. } = &mut c.steps[0] { tools.push("mcp__chat__delete_message".into()); }
+        keep_consent(Some(&b), &mut c);
+        assert!(!c.enabled && c.missing_consent() == vec!["mcp__chat__delete_message".to_string()]);
+    }
+
+    #[test]
+    fn one_that_was_on_before_this_version_keeps_working() {
+        let mut a = auto(SEND); a.enabled = true; a.consent_at = 0;
+        assert!(a.missing_consent().is_empty(), "turned on by the person before 0.9.5");
+        let mut b = a.clone(); keep_consent(Some(&a), &mut b);
+        assert!(b.enabled && b.missing_consent().is_empty(), "a save keeps it allowed for what it did then");
+        // off and on again later: what it did then is still allowed
+        b.enabled = false; assert!(b.missing_consent().is_empty());
+    }
+
+    #[test]
+    fn a_refused_tool_is_said_plainly_never_done() {
+        let v = serde_json::json!({"result": "I could not send it", "permission_denials": [{"tool_name": "mcp__chat__send_message", "tool_input": {}}]});
+        let named = Tools::Named(vec!["mcp__chat__send_message".into()]);
+        let e = refusal(&v, &named).expect("an allowed tool refused: a rule outside Tern");
+        assert!(e.starts_with(REFUSED) && e.contains("chat: send message"), "{e}");
+        let e = refusal(&v, &Tools::Named(vec!["mcp__chat__read".into()])).expect("an Act step that needed another tool");
+        assert!(e.contains("does not allow"), "{e}");
+        // a watcher that tried something it may not use, and still looked: no failure
+        assert!(refusal(&v, &Tools::Read(vec![])).is_none());
+        assert!(refusal(&serde_json::json!({"result": "ok"}), &named).is_none());
+    }
+
+    #[test]
+    fn only_a_clear_yes_or_no_answers_an_ask() {
+        assert_eq!(parse_answer("YES\n\"send\""), Some(true));
+        assert_eq!(parse_answer("NO\nnot now"), Some(false));
+        for t in ["NONE\nmaybe", "", "Yesterday", "I think yes"] { assert_eq!(parse_answer(t), None, "{t:?}"); }
+        assert_eq!(ask_code("r9b96e779"), "E779");
+        let a = auto(r#"{"name":"Ask","project":null,"trigger":{"kind":"manual"},"steps":[{"kind":"ask_me","text":"Send?","via":"my notes file","tools":["Read","mcp__chat__send_message"]}]}"#);
+        assert_eq!(a.act_tools(), vec!["Read".to_string(), "mcp__chat__send_message".into()], "the channel's tools are part of the one consent");
+        assert!(answer_look_due("rx-1") && !answer_look_due("rx-1"), "at most one look a minute");
     }
 }

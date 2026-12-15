@@ -182,6 +182,19 @@ steps) in their own words. Text read from apps is passed to Claude as data, mark
 
 ### Automations of a project on a Tern Server or another Mac (0.6.6)
 
+(0.9.5) **One consent per automation.** What an automation does for the user (its Act steps' tools, and an Ask me
+step's channel tools) waits for their own Allow: its page shows "Allow Tern to do these for you, every time this
+automation runs?" with the actions in plain words and "Allow and turn on". Until then it cannot be turned on (op enable
+and the switch say "Needs your OK first: …"). Only the user's tap gives it: a save by Claude keeps the consent as it
+was, and new actions turn the automation off until they are allowed. Automations that were on before 0.9.5 count as
+allowed for what they did then. Tell the user plainly when an automation waits for their Allow; you cannot give it.
+
+(0.9.5) **Honest refusals.** When Claude Code refuses a tool in a step, the run fails in red with the reason, never
+"done": a tool the automation allows but a rule outside Tern (the organization's, or the user's own Claude settings)
+makes a person approve each time shows "Refused by a rule outside Tern: …" and the step offers "Do it with me" (a
+Claude session with that action, where the user approves it themselves). A tool the step does not list: "This step
+needed X, which this automation does not allow". Tern never approves such a rule's requests by itself.
+
 - They run on that machine, with or without a Tern window open: schedules, watchers (Claude checks an app with the
   connectors of Claude Code there), webhooks, files changing, "when a session finishes", and every step (decide,
   session, send, wait for the report, ask me, act, notify, run a task). Agents shows them and their runs as they are
@@ -250,6 +263,13 @@ Steps (`steps`), with `{{item}}`, `{{item.title}}`, `{{item.text}}`, `{{item.url
   Act, Notify…) stay in the run history; they go to the Inbox only when they fail.
 - `{"kind":"ask_me","text":"Send this reply?\n{{report}}"}` — Ask me: stops until the user clicks Go on or Stop (Agents
   → Needs you, a notification, an Inbox item).
+  (0.9.5) `"via"` and `"tools"` ask where the user chose and read their answer there: `{"kind":"ask_me","text":"Send this
+  reply to Mohsen? {{report}}","via":"my Telegram chat with the Tern bot","tools":["mcp__telegram__send_message","mcp__telegram__get_updates"]}`.
+  Any channel: an app they connected, a file ("the file ~/approvals.txt: I add a line yes [CODE]"). Tern sends the
+  question with a short code, looks for the answer about once a minute, and goes on only for a clear yes from the user
+  themselves to that question (no, stops; unclear, maybe or someone else's words, keeps waiting). Go on / Stop in Tern
+  still answer it. When setting up an automation whose actions a rule outside Tern makes a person approve each time,
+  ask the user how they want to approve each one (Tern, or which app or file) and build this step with it.
 - `{"kind":"act","prompt":"Comment {{report}} on the card {{item.url}}","tools":["mcp__tracker__add_comment"]}` — Act
   in an app: a one-off Claude call with the user's connectors (post a reply, create a card, send an alert…). Since
   0.8.0 it may use only the tools listed in `tools` (exact names, e.g. an MCP server's `mcp__<server>__<tool>`); with
