@@ -308,6 +308,14 @@ pub fn finish(inner: &Arc<Inner>, root: &str, aid: &str, rid: &str, status: &str
     });
     serverteam::edit(inner, root, |st| for i in st.inbox.iter_mut().filter(|i| i.kind == "ask" && i.task.as_deref() == Some(rid) && (i.state == "new" || i.state == "seen")) { i.state = "dismissed".into(); });
     let Some(run) = get(inner, root, aid).and_then(|a| a.runs.into_iter().find(|r| r.id == rid)) else { return };
+    // (0.9.7) "If it fails": its steps, once, on their own (a test run only decides; it never does them)
+    if status == "failed" && !run.dry && !a.on_fail.is_empty() {
+        let (i, ro, a2, r2, item, why) = (inner.clone(), root.to_string(), a.clone(), rid.to_string(), run.item.clone(), note.to_string());
+        std::thread::spawn(move || {
+            let lines = au::run_on_fail(&a2, &item, &why, &|p, m, t| claude(&i, &ro, &a2, Some(&r2), p, m, 600, t), &|t| serverteam::notice_root(&i, &ro, &a2.name, t, ""));
+            run_mut(&i, &ro, &a2.id, &r2, |r| r.log.extend(lines.iter().map(|l| l.chars().take(2000).collect::<String>())));
+        });
+    }
     // finished work goes to the Inbox (runs that decided "no", and test runs, stay in the history)
     if run.dry || !matches!(status, "done" | "failed") { return }
     if run.session.is_none() && status != "failed" { return }
@@ -552,7 +560,7 @@ pub fn tool(inner: &Arc<Inner>, sid: &str, a: &serde_json::Value) -> Option<Resu
         "get" => {
             let Some(id) = find(a["id"].as_str().unwrap_or("")) else { return Some(Err("No such automation".into())) };
             let x = st.automations.iter().find(|x| x.id == id).cloned().unwrap();
-            let mut s = serde_json::to_string_pretty(&serde_json::json!({"id": x.id, "name": x.name, "enabled": x.enabled, "describe": x.describe, "trigger": x.trigger, "steps": x.steps, "skip_existing": x.skip_existing, "tz": x.tz, "max_cost_day": x.max_cost_day})).unwrap_or_default();
+            let mut s = serde_json::to_string_pretty(&serde_json::json!({"id": x.id, "name": x.name, "enabled": x.enabled, "describe": x.describe, "trigger": x.trigger, "steps": x.steps, "on_fail": x.on_fail, "skip_existing": x.skip_existing, "tz": x.tz, "max_cost_day": x.max_cost_day})).unwrap_or_default();
             let now = au::now();
             s.push_str(&format!("\nOn this machine{}. Last check: {} · found/new: {:?} · error: {} · Claude cost ${:.3} (today ${:.3}){}\n", if st.paused { " (this project's automations are paused)" } else { "" }, if x.last_check == 0 { "never".into() } else { format!("{} s ago", now.saturating_sub(x.last_check) / 1000) }, x.last_found, x.last_error.clone().unwrap_or("none".into()), x.cost, if x.day_cost.0 == local_in(&x.tz, now).1 { x.day_cost.1 } else { 0.0 }, if capped(&x, now) { " · over its cap today: no new runs until tomorrow" } else { "" }));
             if !x.peek.is_empty() { s.push_str(&format!("Check now found {}: {}\n", x.peek.len(), x.peek.iter().map(|i| format!("{} ({})", i.title, i.id)).collect::<Vec<_>>().join("; "))); }

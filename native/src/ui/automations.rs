@@ -196,6 +196,13 @@ impl Workspace {
                     (_, _) => { if let Some(run) = self.auto_run_mut(aid, rid) { if let Some(s) = run.steps.get_mut(at) { *s = "failed".into(); } } self.auto_finish(aid, rid, "failed", &format!("Step failed: {text}"), cx); }
                 }
             }
+            // (0.9.7) "If it fails" done: what each of its steps did, in the run's log, and what it cost
+            ["onfail", aid, rid] => {
+                let (lines, cost) = match &r { Ok(v) => (v["lines"].as_array().map(|a| a.iter().filter_map(|l| l.as_str().map(String::from)).collect::<Vec<_>>()).unwrap_or_default(), v["cost"].as_f64().unwrap_or(0.0)), Err(e) => (vec![format!("If it fails: {e}")], 0.0) };
+                if let Some(a) = self.auto_mut(aid) { a.cost += cost; }
+                if let Some(run) = self.auto_run_mut(aid, rid) { run.cost += cost; run.log.extend(lines.into_iter().map(|l| l.chars().take(2000).collect::<String>())); }
+                self.persist(); cx.notify();
+            }
             // (0.9.5) Ask me through the person's channel: their clear yes / no read there, or why it could not ask or look
             ["answer", aid, rid] => {
                 match r { Ok(v) => { if let Some(go) = v["go"].as_bool() { let still = self.saved.automations.iter().find(|a| a.id == *aid).is_some_and(|a| a.runs.iter().any(|x| x.id == *rid && x.status == "waiting")); if still { if let Some(x) = self.auto_run_mut(aid, rid) { x.log.push(format!("Your answer there: {}", v["words"].as_str().unwrap_or(""))); } self.auto_answer(aid, rid, go, cx); } } }
@@ -524,6 +531,16 @@ impl Workspace {
         }
         for p in self.saved.projects.iter_mut() { for i in p.inbox.iter_mut().filter(|i| i.kind == "ask" && i.task.as_deref() == Some(rid) && (i.state == "new" || i.state == "seen")) { i.state = "dismissed".into(); } }
         let run = self.saved.automations.iter().find(|a| a.id == aid).and_then(|a| a.runs.iter().find(|r| r.id == rid)).cloned();
+        // (0.9.7) "If it fails": its steps, once, on their own (a test run only decides; it never does them)
+        if let Some(run) = run.as_ref().filter(|r| status == "failed" && !r.dry && !a.on_fail.is_empty()) {
+            let cwd = a.project.clone().unwrap_or_default();
+            let (a2, item, why, tag) = (a.clone(), run.item.clone(), note.to_string(), format!("auto\u{1}onfail\u{1}{aid}\u{1}{rid}"));
+            std::thread::spawn(move || {
+                let cost = std::cell::Cell::new(0.0);
+                let lines = au::run_on_fail(&a2, &item, &why, &|p, m, t| au::claude_call(p, m, &cwd, 600, t).map(|(x, c)| { cost.set(cost.get() + c); x }), &|t| crate::core::files::notify(&a2.name, t));
+                emit(tag, Ok(json!({"lines": lines, "cost": cost.get()})));
+            });
+        }
         // finished work goes to the Inbox, with the project's checks (runs that decided "no", and test runs, stay in the history)
         if let (Some(run), "done" | "failed") = (run, status) {
             if run.dry { self.persist(); cx.notify(); return }

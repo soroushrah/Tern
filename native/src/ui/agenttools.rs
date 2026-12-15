@@ -297,7 +297,7 @@ impl Workspace {
             "get" => {
                 let id = find(self, a["id"].as_str().unwrap_or("")).ok_or("No such automation")?;
                 let x = self.saved.automations.iter().find(|x| x.id == id).cloned().unwrap();
-                let mut s = serde_json::to_string_pretty(&serde_json::json!({"id": x.id, "name": x.name, "enabled": x.enabled, "project": x.project, "describe": x.describe, "trigger": x.trigger, "steps": x.steps, "skip_existing": x.skip_existing})).unwrap_or_default();
+                let mut s = serde_json::to_string_pretty(&serde_json::json!({"id": x.id, "name": x.name, "enabled": x.enabled, "project": x.project, "describe": x.describe, "trigger": x.trigger, "steps": x.steps, "on_fail": x.on_fail, "skip_existing": x.skip_existing})).unwrap_or_default();
                 s.push_str(&format!("\nLast check: {} · found/new: {:?} · error: {} · Claude calls cost ${:.3}\nRuns (newest first):\n", if x.last_check == 0 { "never".into() } else { crate::ui::agents::ago(x.last_check) }, x.last_found, x.last_error.clone().unwrap_or("none".into()), x.cost));
                 s.push_str(&format!("Next: {}\n", self.auto_next(&x).unwrap_or_else(|| if !x.enabled { "off".into() } else if self.saved.automations_paused { "paused (Pause all)".into() } else { "when its trigger fires".into() })));
                 if let Some(pk) = self.auto.peek.get(&x.id) { s.push_str(&match pk { Ok(v) => format!("Check now found {} item(s): {}\n", v.len(), v.iter().map(|i| format!("{} ({})", i.title, i.id)).collect::<Vec<_>>().join("; ")), Err(e) => format!("Check now failed: {e}\n") }); }

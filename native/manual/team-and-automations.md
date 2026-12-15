@@ -189,11 +189,15 @@ and the switch say "Needs your OK first: …"). Only the user's tap gives it: a 
 was, and new actions turn the automation off until they are allowed. Automations that were on before 0.9.5 count as
 allowed for what they did then. Tell the user plainly when an automation waits for their Allow; you cannot give it.
 
+(0.9.7) **The one Allow is enough.** When a rule outside Tern (the organization's, the user's own Claude settings,
+or a connector's tool set to need approval) makes Claude Code ask before a tool the automation allows, Tern answers it
+from the user's one Allow: it is done, every run, with no tap. A tool the step does not list is refused, never
+approved.
+
 (0.9.5) **Honest refusals.** When Claude Code refuses a tool in a step, the run fails in red with the reason, never
-"done": a tool the automation allows but a rule outside Tern (the organization's, or the user's own Claude settings)
-makes a person approve each time shows "Refused by a rule outside Tern: …" and the step offers "Do it with me" (a
-Claude session with that action, where the user approves it themselves). A tool the step does not list: "This step
-needed X, which this automation does not allow". Tern never approves such a rule's requests by itself.
+"done": a tool the automation allows but a rule outside Tern blocks (a deny rule, which nobody can approve) shows
+"Refused by a rule outside Tern: …" and the step offers "Do it with me" (a Claude session with that action). A tool
+the step does not list: "This step needed X, which this automation does not allow".
 
 - They run on that machine, with or without a Tern window open: schedules, watchers (Claude checks an app with the
   connectors of Claude Code there), webhooks, files changing, "when a session finishes", and every step (decide,
@@ -268,8 +272,8 @@ Steps (`steps`), with `{{item}}`, `{{item.title}}`, `{{item.text}}`, `{{item.url
   Any channel: an app they connected, a file ("the file ~/approvals.txt: I add a line yes [CODE]"). Tern sends the
   question with a short code, looks for the answer about once a minute, and goes on only for a clear yes from the user
   themselves to that question (no, stops; unclear, maybe or someone else's words, keeps waiting). Go on / Stop in Tern
-  still answer it. When setting up an automation whose actions a rule outside Tern makes a person approve each time,
-  ask the user how they want to approve each one (Tern, or which app or file) and build this step with it.
+  still answer it. A rule outside Tern that asks for a person each time needs no Ask me step: the one Allow answers
+  it (0.9.7).
 - `{"kind":"act","prompt":"Comment {{report}} on the card {{item.url}}","tools":["mcp__tracker__add_comment"]}` — Act
   in an app: a one-off Claude call with the user's connectors (post a reply, create a card, send an alert…). Since
   0.8.0 it may use only the tools listed in `tools` (exact names, e.g. an MCP server's `mcp__<server>__<tool>`); with
@@ -277,6 +281,15 @@ Steps (`steps`), with `{{item}}`, `{{item.title}}`, `{{item.text}}`, `{{item.url
 - `{"kind":"notify","text":"New bug: {{item.title}}"}` — a Mac notification.
 - `{"kind":"run_task","task":"Android: build debug APK"}` — one of the project's Run tasks, in a terminal tab of its
   project (the project shown does not change). The run goes on at once: it does not wait for the task to finish.
+
+(0.9.7) **If it fails** (optional, beside `steps`): `"on_fail": [ act or notify steps ]`, done once when a run fails
+(not when it is stopped, decided "no", or is a test run), with `{{error}}` filled in with why it failed. Example: the
+user says "if it fails, tell me on Telegram and log it in ~/automation-errors.txt" →
+`"on_fail":[{"kind":"act","prompt":"Send me on Telegram: my Teams reply automation failed: {{error}}","tools":["mcp__telegram__send_message"]},{"kind":"act","prompt":"Append a line with the time and {{error}} to ~/automation-errors.txt","tools":["Read","Edit","Write"]}]`.
+Its tools are part of the automation's one Allow. Each step runs on its own (one that fails does not stop the next,
+and never starts another "If it fails"); what each did goes into the run's log. The automation's page shows the steps
+under IF IT FAILS. Add it only when the user asks; without it a failure shows in Tern (the run in red, the Inbox, a
+notice). "When it is done, do X" needs nothing new: add an act step at the end of `steps`.
 
 Since 0.8.0 no call of an automation skips permissions (they run unattended, so nothing is asked: what is not allowed
 is refused). A Decide call has no tools and no MCP servers at all. A watcher (Watch) may read (Read, Grep, Glob,
