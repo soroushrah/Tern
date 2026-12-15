@@ -28,7 +28,7 @@ Every Claude session Tern starts has Tern's tools (named `mcp__tern-db__…`). T
 ## Title bar
 
 - "Window N" chip in a second or later Tern window (see topic app, New Window).
-- Project tabs: color dot, a globe for projects on another Mac (colored by connection state), name. Click switches project (reloads tree and git). The active tab has an × that closes the project. Drag a project tab onto another to reorder.
+- Project tabs: color dot, a globe for projects on another Mac (colored by connection state), name. Click switches project (reloads tree and git). The active tab has an × that closes the project. Drag a project tab onto another to reorder. Double-click a project tab (or right-click → Rename…) to rename it: only the label changes (Enter keeps it, Escape cancels, an empty name gives back the folder's name); databases, web pages, sessions, runtimes and settings stay with the project's folder. A renamed tab shows its folder on hover; right-click → "Use the folder's name" undoes it. Right-click → Close project closes it.
 - "+": folder picker; adds the folder as a project (or switches to it if open).
 - Globe ("Connect to a Mac…"): opens the Connect dialog if no Macs are saved, else a menu of known Macs (topic remote).
 - Green ▶ (Run): opens the Run tasks list (topic run).
