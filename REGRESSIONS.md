@@ -531,3 +531,11 @@ When a new bug is reported and fixed, add it here in the same change.
     changes only what the tab shows. Its id and folder stay, so its database connections, web pages, sessions,
     runtimes and settings (all tied to the folder or id) stay with it; nothing may ever look a project up by its tab
     name alone. Tests: `a_project_tab_is_renamed_and_only_its_label_changes`, `a_projects_folder_name_on_this_mac_or_another`.
+136. **Tern finds `claude` without the person's shell setup** (0.9.3): Account → Sign in and /doctor ran plain `claude`
+   in a non-interactive shell and said "zsh:1: command not found: claude" on a Mac whose PATH for `claude` comes from
+   .zshrc. Every command Tern runs through a shell gets the folder of the Claude Code Tern found (also on a Linux
+   server, where /etc/profile may set PATH outright). Tests use a fake `claude` in a fresh folder, never the
+   developer's own setup: a test must pass on a clean Mac and on Linux, not only on the maintainer's Mac.
+137. **Workers get their manager's permission mode** (0.9.3): sessions a manager added with `tern_new_session` were in
+   Auto-edit while the manager was in Auto. Without a mode they now get the manager's (on this Mac and on a server);
+   bypassPermissions only from a manager that has it.

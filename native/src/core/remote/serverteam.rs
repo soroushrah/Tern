@@ -599,7 +599,10 @@ pub async fn tool(inner: &Arc<Inner>, sid: &str, tool: &str, a: &serde_json::Val
         "tern_new_session" => {
             let by = host::reg_load(host::dir_of(inner)).into_iter().find(|e| e.sid == sid).map(|e| e.by_id).unwrap_or_default();
             let g = |k: &str| a[k].as_str().unwrap_or("").to_string();
-            let new = match new_session(inner, &root, &g("title"), &g("model"), &g("effort"), &g("mode"), &g("role"), &by, None, a["worktree"] == true) { Ok(x) => x, Err(e) => return Some(Err(e)) };
+            // a worker gets the permission mode of the session that adds it (its manager), unless asked for another
+            let mine = host::reg_load(host::dir_of(inner)).into_iter().find(|e| e.sid == sid).map(|e| e.mode).filter(|m| !m.is_empty());
+            let mode = crate::core::team::worker_mode(Some(g("mode")).as_deref(), mine.as_deref()).unwrap_or_default();
+            let new = match new_session(inner, &root, &g("title"), &g("model"), &g("effort"), &mode, &g("role"), &by, None, a["worktree"] == true) { Ok(x) => x, Err(e) => return Some(Err(e)) };
             let note = match host::reg_load(host::dir_of(inner)).into_iter().find(|e| e.sid == new).and_then(|e| e.wt) { Some(w) => format!(" in its own worktree (branch {})", w.branch), None => String::new() };
             let task = g("task");
             if task.trim().is_empty() { return Some(Ok(format!("Added {} (id {new}){note}. It starts with its first task (tern_send).", title_of(inner, &new)))) }

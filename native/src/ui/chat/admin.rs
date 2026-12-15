@@ -197,7 +197,7 @@ impl Workspace {
                 if self.admin(&sid).account.is_none() && !self.admin(&sid).busy { self.account_act(&sid, None, cx); }
                 b.push(div().p(px(10.)).rounded(px(8.)).bg(t.bg).font_family(MONO).text_size(px(12.5)).text_color(t.mu).child(self.admin(&sid).account.clone().unwrap_or("Checking…".into())).into_any_element());
                 let (s1, s2, s3) = (sid.clone(), sid.clone(), sid.clone());
-                b.push(div().flex().gap(px(8.)).child(btn("signin", "Sign in", true, std::rc::Rc::new(move |w, _, cx| w.account_act(&s1, Some("claude auth login 2>&1"), cx)), cx)).child(btn("signout", "Sign out", false, std::rc::Rc::new(move |w, _, cx| w.account_act(&s2, Some("claude auth logout 2>&1"), cx)), cx)).child(btn("acrefresh", "Refresh", false, std::rc::Rc::new(move |w, _, cx| w.account_act(&s3, None, cx)), cx)).into_any_element());
+                b.push(div().flex().gap(px(8.)).child(btn("signin", "Sign in", true, std::rc::Rc::new(move |w, _, cx| { w.fix_claude("signin", cx); w.admin(&s1).account = Some("Finish signing in in the terminal below (your browser opens), then press Refresh.".into()); cx.notify(); }), cx)).child(btn("signout", "Sign out", false, std::rc::Rc::new(move |w, _, cx| w.account_act(&s2, Some("claude auth logout 2>&1"), cx)), cx)).child(btn("acrefresh", "Refresh", false, std::rc::Rc::new(move |w, _, cx| w.account_act(&s3, None, cx)), cx)).into_any_element());
             }
             "style" => {
                 let path = settings_path("user", &root); let (o, _, _) = read_settings(&path);

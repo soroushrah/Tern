@@ -114,8 +114,31 @@ pub fn overlaps(touched: &[(String, Vec<String>)]) -> Vec<(String, Vec<String>)>
     by_file.into_iter().filter(|(_, v)| v.len() > 1).collect()
 }
 
+/// The permission mode of a session a manager adds: the one asked for, else the manager's own (a worker of a manager
+/// in Auto is in Auto). A worker never gets more than its manager in one step: bypassPermissions only from a manager
+/// that has it.
+pub fn worker_mode(asked: Option<&str>, manager: Option<&str>) -> Option<String> {
+    let manager = manager.filter(|m| !m.is_empty());
+    match asked.filter(|m| !m.is_empty()) {
+        None => manager.map(String::from),
+        Some("bypassPermissions") if manager != Some("bypassPermissions") => manager.map(String::from),
+        Some(m) => Some(m.to_string()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn worker_takes_the_managers_mode() {
+        use super::worker_mode as w;
+        assert_eq!(w(None, Some("auto")).as_deref(), Some("auto"));
+        assert_eq!(w(Some(""), Some("plan")).as_deref(), Some("plan"));
+        assert_eq!(w(Some("acceptEdits"), Some("auto")).as_deref(), Some("acceptEdits"));
+        assert_eq!(w(Some("bypassPermissions"), Some("auto")).as_deref(), Some("auto"));
+        assert_eq!(w(Some("bypassPermissions"), Some("bypassPermissions")).as_deref(), Some("bypassPermissions"));
+        assert_eq!(w(None, None), None);
+    }
+
     use super::*;
     use crate::core::claude::Msg;
     #[test]
