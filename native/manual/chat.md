@@ -154,7 +154,7 @@ Default keys; the user can change every one in Settings → Shortcuts (the topic
 ## Todo lists, background tasks, sub-agents
 
 - Todo panel above the box when Claude uses TodoWrite: "done/total · <current step>", ✓ done (struck through), › in progress, ○ pending; collapsible.
-- Background task chips (shells and watchers Claude Code runs in the background): click opens "Background task" with live output and "Stop". Background work keeps running after the turn; its end is reported in the chat and Claude may continue by itself.
+- Background task chips (shells and watchers Claude Code runs in the background): click opens "Background task": what it is (its description, "Shell command" / "Agent" and "running for 2 min", 0.9.4), live output and "Stop". A command that prints only when it ends shows "Running. Nothing printed yet: some commands print only when they finish." Background work keeps running after the turn; its end is reported in the chat and Claude may continue by itself.
 - Sub-agents: an "Agent" card per sub-agent (description, type, tokens, tool count, time, the last 3 steps while running, "Open ↗"). The agent strip above the box shows running and recently finished agents ("Show/Hide N finished agent(s)"). The sub-agent view ("← Main") shows "Task given to this agent", every step, and "Final result handed back". When idle with agents still running: "N agent(s) still working in the background". `/agents` lists this session's agents and the available types; `/list-agents` the agents Claude Code reports.
 
 ## Engines: Stream and CLI

@@ -45,7 +45,9 @@ pub struct SessionInfo {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct BgTask { pub id: String, pub description: String, pub kind: String }
+pub struct BgTask { pub id: String, pub description: String, pub kind: String,
+    /// (0.9.3) when Tern first saw it running (unix seconds), for "running for 12 min"
+    #[serde(default)] pub since: u64 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Denial { pub tool: String, pub input: Value }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -354,7 +356,7 @@ fn task_status(s: Option<&str>) -> AgentStatus {
 fn parse_system(j: &Value) -> Vec<Ev> {
     let strs = |v: &Value| v.as_array().into_iter().flatten().map(s).collect::<Vec<_>>();
     match j["subtype"].as_str().unwrap_or("") {
-        "background_tasks_changed" => vec![Ev::Tasks { tasks: j["tasks"].as_array().into_iter().flatten().map(|t| BgTask { id: s(&t["task_id"]), description: s(&t["description"]), kind: t["task_type"].as_str().unwrap_or("task").into() }).collect() }],
+        "background_tasks_changed" => vec![Ev::Tasks { tasks: j["tasks"].as_array().into_iter().flatten().map(|t| BgTask { id: s(&t["task_id"]), description: s(&t["description"]), kind: t["task_type"].as_str().unwrap_or("task").into(), since: 0 }).collect() }],
         "init" => vec![Ev::Init {
             session_id: s(&j["session_id"]), model: j["model"].as_str().map(String::from),
             info: SessionInfo {

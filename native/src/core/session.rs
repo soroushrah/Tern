@@ -254,7 +254,11 @@ fn reduce_ev(s: &mut Convo, ev: Ev, now: u64) {
             });
             if let Some(t) = shell_done { s.msgs.push(Msg::Notice { text: t }); }
         }
-        Ev::Tasks { tasks } => s.tasks = tasks,
+        Ev::Tasks { mut tasks } => {
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+            for t in tasks.iter_mut() { if t.since == 0 { t.since = s.tasks.iter().find(|o| o.id == t.id).map(|o| o.since).filter(|x| *x > 0).unwrap_or(now); } }
+            s.tasks = tasks
+        }
         Ev::ToolInput { partial } => {
             if let Some(i) = s.msgs.iter().rposition(|m| matches!(m, Msg::Tool(t) if t.state == ToolState::Run && t.open)) {
                 if let Msg::Tool(t) = &mut s.msgs[i] {

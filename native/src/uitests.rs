@@ -6966,8 +6966,8 @@ fn the_chips_above_the_message_box_stay_one_line(cx: &mut TestAppContext) {
     let cmd = "cd /Users/someone/Projects/shop/backend\np='tests/Feature/Partner/ReviewDemoTest.php'\ns=open(p).read()\ns=s.replace(\"a\", \"b\")\nopen(p,'w').write(s)\nEOF\nls vendor >/dev/null 2>&1 && echo has vendor";
     cx.update(|cx| ws.update(cx, |w, cx| { let s = w.sess_mut("s").unwrap();
         s.convo.tasks = vec![
-            crate::core::claude::BgTask { id: "t-agent".into(), description: "Amend-1 demo account + own code".into(), kind: "local_agent".into() },
-            crate::core::claude::BgTask { id: "t-sh".into(), description: cmd.into(), kind: "local_bash".into() },
+            crate::core::claude::BgTask { id: "t-agent".into(), description: "Amend-1 demo account + own code".into(), kind: "local_agent".into(), since: 0 },
+            crate::core::claude::BgTask { id: "t-sh".into(), description: cmd.into(), kind: "local_bash".into(), since: 0 },
         ];
         cx.notify(); }));
     frame(cx, h); frame(cx, h);
@@ -7040,7 +7040,7 @@ fn final_074_long_chips_stay_inside_a_chat_beside_another_in_the_smallest_window
     click(cx, h, "sp-2c");
     frame(cx, h);
     cx.update(|cx| ws.update(cx, |w, cx| { let s = w.sess_mut("s").unwrap();
-        s.convo.tasks = vec![crate::core::claude::BgTask { id: "t-sh".into(), description: "php artisan test --filter=ReviewDemoTest --stop-on-failure --without-tty --parallel --processes=4".into(), kind: "local_bash".into() }];
+        s.convo.tasks = vec![crate::core::claude::BgTask { id: "t-sh".into(), description: "php artisan test --filter=ReviewDemoTest --stop-on-failure --without-tty --parallel --processes=4".into(), kind: "local_bash".into(), since: 0 }];
         cx.notify(); }));
     crate::ui::kit::PROBES.with(|p| p.borrow_mut().clear());
     frame(cx, h); frame(cx, h);
@@ -9478,4 +9478,24 @@ fn the_tree_follows_the_open_file_and_its_button_finds_it_when_off(cx: &mut Test
     assert!(!cx.read(|cx| ws.read(cx).files_rows().iter().any(|r| r.path == g)), "off: the tree did not move");
     click(cx, h, "tree-locate");
     assert!(cx.read(|cx| ws.read(cx).files_rows().iter().any(|r| r.path == g)), "Select Opened File shows it");
+}
+
+/// (0.9.4) A background task's card says what runs and for how long (a command that prints only at its end showed
+/// only "Waiting for output…").
+#[gpui_kit::test]
+fn a_background_tasks_card_says_what_runs_and_for_how_long(cx: &mut TestAppContext) {
+    let (h, ws) = open(cx, state(json!([{"kind":"user","text":"go"}]), json!({})));
+    frame(cx, h);
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    cx.update(|cx| ws.update(cx, |w, cx| { let s = w.sess_mut("s").unwrap();
+        s.convo.tasks = vec![crate::core::claude::BgTask { id: "t-sh".into(), description: "Wait for CI on the pull request".into(), kind: "local_bash".into(), since: now - 125 }];
+        cx.notify(); }));
+    frame(cx, h);
+    click(cx, h, "task-t-sh");
+    assert!(probe_at("task-what").is_some(), "the card names the task");
+    use crate::ui::chat::screens::task_line as l;
+    assert_eq!(l("local_bash", now - 125, now), "Shell command · running for 2 min");
+    assert_eq!(l("local_agent", now - 7, now), "Agent · running for 7 s");
+    assert_eq!(l("local_bash", now - 3720, now), "Shell command · running for 1 h 2 min");
+    assert_eq!(l("local_bash", 0, now), "Shell command", "not known when it started: no time");
 }

@@ -549,3 +549,9 @@ When a new bug is reported and fixed, add it here in the same change.
    another machine (its folders come later: the tree goes there when they arrive).
 140. **A double-click on a project tab only switches to it** (0.9.3): double-click renamed the tab (0.9.2), which got in
    the way when people clicked twice to switch. Rename is in the right-click menu only.
+141. **A server start ends only the work it cut off** (0.9.4): a thread a moment after start ended every "working"
+   task whose Claude was not running; on a slow machine it also ended a task sent right after the start ("The server
+   restarted while it worked on it"; the Linux Intel CI flake of the Go on tests). Only tasks working at start end.
+   Test: `a_task_started_after_the_server_came_up_is_not_ended_as_cut_off`.
+142. **A background task's card says what runs** (0.9.4): it showed only "Waiting for output…" for a command that
+   prints at its end; now its description, kind and how long it has run.

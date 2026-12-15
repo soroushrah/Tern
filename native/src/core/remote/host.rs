@@ -303,7 +303,7 @@ impl Host {
     /// A guest's Claude is in a turn here (an update waits for it).
     pub fn busy(&self) -> bool { self.inner.sess.lock().unwrap().iter().any(|(k, s)| !s.done && (s.busy || k.starts_with("srv/"))) || super::serverteam::busy(&self.inner) || super::serverauto::busy() || super::serverruns::busy(&self.inner) }
     /// When the server starts: the team's unfinished work (see serverteam::reconcile).
-    pub fn reconcile_team(&self) { let i = self.inner.clone(); std::thread::spawn(move || super::serverteam::reconcile(&i)); }
+    pub fn reconcile_team(&self) { let i = self.inner.clone(); let before = super::serverteam::working_at_start(&i); std::thread::spawn(move || super::serverteam::reconcile(&i, &before)); }
     /// Disconnect everyone (access turned off, or a new ID).
     pub fn disconnect_all(&self) { for (_, (_, _, conn)) in self.inner.guests.lock().unwrap().iter() { conn.close(2u32.into(), b"off"); } }
 }
