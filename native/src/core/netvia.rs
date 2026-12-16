@@ -53,9 +53,43 @@ pub fn proxy_port(v: &NetVia) -> Result<u16, String> {
 /// TERN_NET_DIRECT=1 the command uses this computer's network, not the machine's; TERN_HIDE_KEY=1 (0.10.0) the
 /// command never sees the Claude key or token Tern gave Claude (instead of CLAUDE_CODE_SUBPROCESS_ENV_SCRUB, which
 /// makes Claude Code force every session to the "default" permission mode). A prefix of the person's own is kept.
-const WRAPPER: &str = "#!/bin/sh\n# Tern: what a command Claude runs gets (see the comments in Tern's netvia.rs)\nif [ \"$TERN_HIDE_KEY\" = 1 ]; then unset ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN CLAUDE_CODE_OAUTH_TOKEN; fi\nif [ \"$TERN_NET_DIRECT\" = 1 ]; then unset HTTPS_PROXY https_proxy HTTP_PROXY http_proxy ALL_PROXY all_proxy NO_PROXY no_proxy; fi\nunset TERN_HIDE_KEY TERN_NET_DIRECT\nif [ -n \"$TERN_PREV_PREFIX\" ]; then p=\"$TERN_PREV_PREFIX\"; unset TERN_PREV_PREFIX; exec \"$p\" \"$@\"; fi\nif [ \"$#\" -eq 1 ]; then exec \"${SHELL:-/bin/sh}\" -c \"$1\"; fi\nexec \"$@\"\n";
+/// (0.10.0) TERN_NET_DIRECT takes away only the proxy variables that hold Tern's proxy (TERN_NET_PROXY: its
+/// 127.0.0.1:port list) and puts back the person's own value Tern's proxy replaced (TERN_OWN_<name>), so a company
+/// proxy still works for npm or curl as in the project's terminal. The command runs in the shell Claude Code would
+/// have chosen (its text is written for bash or zsh: a fish or nu $SHELL would break it), and a prefix of the
+/// person's own with arguments ("nice -n 10") is split as Claude Code splits it: at its last " -". A local MCP
+/// server given as one path with a space in it is run as that program.
+pub(crate) const WRAPPER: &str = r#"#!/bin/sh
+# Tern: what a command Claude runs gets (see the comments in Tern's netvia.rs)
+if [ "$TERN_HIDE_KEY" = 1 ]; then unset ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN CLAUDE_CODE_OAUTH_TOKEN; fi
+for tern_v in HTTPS_PROXY https_proxy HTTP_PROXY http_proxy ALL_PROXY all_proxy NO_PROXY no_proxy; do
+  if [ "$TERN_NET_DIRECT" = 1 ]; then
+    eval "tern_c=\${$tern_v-}; tern_o=\${TERN_OWN_$tern_v-}"
+    tern_ours=
+    if [ -z "$TERN_NET_PROXY" ]; then tern_ours=1; fi
+    for tern_p in $TERN_NET_PROXY; do case "$tern_c" in *"//$tern_p"|*"//$tern_p/") tern_ours=1;; esac; done
+    case "$tern_v" in NO_PROXY|no_proxy) if [ "$tern_c" = "localhost,127.0.0.1,::1" ]; then tern_ours=1; fi;; esac
+    if [ -n "$tern_ours" ]; then if [ -n "$tern_o" ]; then export "$tern_v=$tern_o"; else unset "$tern_v"; fi; fi
+  fi
+  unset "TERN_OWN_$tern_v"
+done
+unset TERN_HIDE_KEY TERN_NET_DIRECT TERN_NET_PROXY tern_v tern_c tern_o tern_ours tern_p
+tern_sh=
+case "${SHELL##*/}" in bash|zsh) if [ -x "$SHELL" ]; then tern_sh="$SHELL"; fi;; esac
+if [ -z "$tern_sh" ]; then if [ -x /bin/bash ]; then tern_sh=/bin/bash; elif command -v bash >/dev/null 2>&1; then tern_sh=$(command -v bash); else tern_sh=/bin/sh; fi; fi
+if [ -n "$TERN_PREV_PREFIX" ]; then
+  tern_x="$TERN_PREV_PREFIX"; tern_a=
+  case "$tern_x" in *" -"*) tern_a="-${tern_x##* -}"; tern_x="${tern_x% -*}";; esac
+  unset TERN_PREV_PREFIX
+  exec "$tern_sh" -c "\"\$0\" $tern_a \"\$@\"" "$tern_x" "$@"
+fi
+case "$#:$1" in 1:/*" "*) if [ -f "$1" ] && [ -x "$1" ]; then exec "$1"; fi;; esac
+if [ "$#" -eq 1 ]; then exec "$tern_sh" -c "$1"; fi
+exec "$@"
+"#;
+fn wrapper_path() -> std::path::PathBuf { std::path::Path::new(&crate::backend::extras::home()).join(".tern").join("claude-shell.sh") }
 fn wrapper() -> Result<String, String> {
-    let p = std::path::Path::new(&crate::backend::extras::home()).join(".tern").join("claude-shell.sh");
+    let p = wrapper_path();
     if std::fs::read_to_string(&p).ok().as_deref() != Some(WRAPPER) {
         if let Some(d) = p.parent() { std::fs::create_dir_all(d).map_err(|e| e.to_string())?; }
         // a file of its own, renamed into place: a Claude starting meanwhile never runs half a wrapper
@@ -87,8 +121,15 @@ pub fn claude_env(dir: &str) -> Result<Option<Vec<(String, String)>>, String> {
     let Some(v) = for_dir(dir).filter(|v| v.claude) else { return Ok(None) };
     let port = proxy_port(&v)?; used(&v.machine, "Claude");
     let mut e = proxy_vars(port);
-    if !v.commands { e.extend(shell_wrap("TERN_NET_DIRECT")?); }
+    if !v.commands { e.extend(shell_wrap("TERN_NET_DIRECT")?); e.extend(direct_vars(port, |k| std::env::var(k).ok())); }
     Ok(Some(e))
+}
+/// (0.10.0) For TERN_NET_DIRECT: which proxy is Tern's (the wrapper takes away only that one) and the person's own
+/// values it replaced (put back for Claude's commands). `own` reads this process's environment.
+fn direct_vars(port: u16, own: impl Fn(&str) -> Option<String>) -> Vec<(String, String)> {
+    let mut e = vec![("TERN_NET_PROXY".to_string(), format!("127.0.0.1:{port}"))];
+    for (k, _) in proxy_vars(port) { if let Some(v) = own(&k).filter(|v| !v.is_empty()) { e.push((format!("TERN_OWN_{k}"), v)); } }
+    e
 }
 /// For the CLI engine's live-streaming proxy: the machine's proxy port it connects onward through. None: straight.
 pub fn claude_upstream(dir: &str) -> Result<Option<u16>, String> {
@@ -180,6 +221,57 @@ mod tests {
         assert_eq!(run(true, false), "p=[] k=[sk-ant-x][sk-ant-oat-y] f=[] a b");
         assert_eq!(run(false, true), "p=[http://127.0.0.1:9] k=[][] f=[] a b", "(0.10.0) the key is hidden, the person's own proxy kept");
         assert_eq!(run(true, true), "p=[] k=[][] f=[] a b");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+    /// (0.10.0) The wrapper as a file in a fresh folder, run as Claude Code runs it (the command as one text), with only
+    /// the variables a test gives (plus PATH).
+    fn wrap_run(cmd: &str, env: &[(&str, &str)]) -> String {
+        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let d = std::env::temp_dir().join(format!("tern-net-wrap2-{}-{}", std::process::id(), N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+        std::fs::create_dir_all(&d).unwrap();
+        let w = d.join("w.sh"); std::fs::write(&w, WRAPPER).unwrap();
+        #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; std::fs::set_permissions(&w, std::fs::Permissions::from_mode(0o755)).unwrap(); }
+        let mut c = std::process::Command::new(&w);
+        c.arg(cmd).env_clear().env("PATH", "/usr/bin:/bin").envs(env.iter().copied());
+        let o = c.output().unwrap();
+        let _ = std::fs::remove_dir_all(&d);
+        format!("{}{}", String::from_utf8_lossy(&o.stdout).trim(), String::from_utf8_lossy(&o.stderr).trim())
+    }
+    /// (0.10.0) Commands on this computer's network keep the person's own proxy (a company proxy): only Tern's is
+    /// taken away, and one Tern's replaced is put back.
+    #[test]
+    fn commands_off_the_machine_keep_the_persons_own_proxy() {
+        let out = wrap_run("echo \"[$HTTPS_PROXY][$HTTP_PROXY][$ALL_PROXY][$NO_PROXY][$TERN_OWN_HTTPS_PROXY$TERN_NET_PROXY]\"", &[("SHELL", "/bin/sh"), ("TERN_NET_DIRECT", "1"), ("TERN_NET_PROXY", "127.0.0.1:9"),
+            ("HTTPS_PROXY", "http://127.0.0.1:9"), ("TERN_OWN_HTTPS_PROXY", "http://corp:8080"), ("HTTP_PROXY", "http://corp:3128"), ("ALL_PROXY", "socks5h://127.0.0.1:9"), ("NO_PROXY", "localhost,127.0.0.1,::1")]);
+        assert_eq!(out, "[http://corp:8080][http://corp:3128][][][]");
+        // the variables Tern passes for that: which proxy is its own, and the person's value it replaced
+        let v = direct_vars(9, |k| (k == "HTTPS_PROXY").then(|| "http://corp:8080".to_string()));
+        assert_eq!(v, vec![("TERN_NET_PROXY".to_string(), "127.0.0.1:9".to_string()), ("TERN_OWN_HTTPS_PROXY".to_string(), "http://corp:8080".to_string())]);
+    }
+    /// (0.10.0) Claude Code writes each command for bash or zsh: a $SHELL of fish (or one missing) runs it in bash,
+    /// or /bin/sh where there is no bash.
+    #[test]
+    fn the_wrapper_runs_commands_in_the_shell_claude_code_would_use() {
+        let has_bash = std::path::Path::new("/bin/bash").exists() || std::path::Path::new("/usr/bin/bash").exists();
+        let out = wrap_run("if [[ -n \"$BASH_VERSION$ZSH_VERSION\" ]]; then echo bash-or-zsh; fi", &[("SHELL", "/usr/bin/fish-not-here")]);
+        if has_bash { assert_eq!(out, "bash-or-zsh"); }
+        let out = wrap_run("echo \"[$BASH_VERSION]\"", &[("SHELL", "/bin/sh")]);
+        if has_bash { assert_ne!(out, "[]", "sh is not what Claude Code writes for: bash is used"); }
+    }
+    /// (0.10.0) A prefix of the person's own with arguments, or with a space in its path, still runs (chained after Tern's).
+    #[test]
+    fn a_persons_own_prefix_with_arguments_is_chained() {
+        let d = std::env::temp_dir().join(format!("tern-net-pre-{}", std::process::id())); let dd = d.join("my dir"); std::fs::create_dir_all(&dd).unwrap();
+        let pre = dd.join("pre.sh");
+        std::fs::write(&pre, "#!/bin/sh\nprintf 'pre[%s] ' \"$*\"\nfor last; do :; done\nexec /bin/sh -c \"$last\"\n").unwrap();
+        #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; std::fs::set_permissions(&pre, std::fs::Permissions::from_mode(0o755)).unwrap(); }
+        let p = pre.to_string_lossy().to_string();
+        let with_args = format!("{p} -n 10");
+        assert_eq!(wrap_run("echo hi", &[("SHELL", "/bin/sh"), ("TERN_PREV_PREFIX", &with_args)]), "pre[-n 10 echo hi] hi");
+        assert_eq!(wrap_run("echo hi", &[("SHELL", "/bin/sh"), ("TERN_PREV_PREFIX", &p)]), "pre[echo hi] hi", "a path with a space and no arguments");
+        assert_eq!(wrap_run("echo \"[$TERN_PREV_PREFIX]\"", &[("SHELL", "/bin/sh")]), "[]");
+        // a local MCP server given as one path with a space: run as that program
+        assert_eq!(wrap_run(&p, &[("SHELL", "/bin/sh")]), "pre[]");
         let _ = std::fs::remove_dir_all(&d);
     }
     /// (0.10.0) The account's and the network's variables set the same prefix: added in either order, both stay on.
