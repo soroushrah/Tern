@@ -13,7 +13,7 @@ A remote project is a folder on another Mac that runs Tern, opened in this Tern.
 
 ## Allowing access to this Mac (host side)
 
-Settings → "Remote access" (Claude can open it with tern_open view "settings:remote"):
+Settings → "Share this Mac" (0.10.0; was "Remote access"; Claude can open it with tern_open view "settings:remote"):
 - "This Mac's ID": the full ID, "Copy" (flash "ID copied"), "New ID…" (asks inline "Keep it" / red "Make a new ID"; then disconnects every guest and link, makes a new key, clears the "Macs let in" list, keeps the password; flash "New ID made: the old one no longer works").
 - "Allow remote access": "On" / "Off". On: other Macs can connect with this Mac's ID and the same-network finder answers. Off: every connected guest is disconnected at once and new connections are refused. It comes back on at start-up if it was on.
 - "Password": "New password" + "Set" / "Change" (at least 6 characters, else "Use at least 6 characters"), "Remove". With a password, a Mac that has the ID and the password comes in without a question and is remembered. Without one, every new Mac is asked about here.
@@ -34,7 +34,7 @@ Order of checks for each incoming connection:
 ## Connecting to a Mac (guest side)
 
 - Globe button in the project tab bar ("Connect to a Mac or server…"). With known Macs and servers it opens a menu "MACS AND SERVERS": each Mac with a green (online) or grey dot, its name, "short ID · connected · direct, same network, 12 ms" or "· click to connect"; "Disconnect" for an online Mac, "✕" to forget an offline one; "+ Connect to a Mac or server…" (the dialog "Connect to a Mac or server": the ID or a server's pairing string, and a password or pairing code).
-- Dialog "Connect to a Mac": the other Mac's ID ("The other Mac's ID (Settings → Remote access there)") and "Password (only if it has one)", then "Connect". Errors: "Paste the other Mac's ID first", "That is this Mac's own ID…", "That is not a Tern ID (64 letters and digits…)".
+- Dialog "Connect to a Mac": the other Mac's ID ("The other Mac's ID (Settings → Share this Mac there)") and "Password (only if it has one)", then "Connect". Errors: "Paste the other Mac's ID first", "That is this Mac's own ID…", "That is not a Tern ID (64 letters and digits…)".
 - While asked: "Waiting for the other Mac to let you in. Someone there must click Allow." If a password was typed but the other Mac has none, the password is not used and the text says so.
 - Once in: "Pick a folder on <host name>": starts in that Mac's home folder, subfolders only (hidden ones left out), "↑ Up", then "Open this folder" adds it as a project. Footer: "Claude, files, git, terminals, builds and language servers of this project run on the other Mac."
 - Known Macs are kept in this Mac's state.json (`remoteMacs`), newest first.
@@ -315,7 +315,7 @@ codespace) while all its work stays here (editor, builds, Claude Code and its to
   panel), "Terminals and Claude's commands" (curl, npm, git… in terminals and Claude's Bash; off by default). Below:
   "Projects with their own network" (each with "Use the default"), and "Machines you own" with "Let members use
   <machine>'s network" (members may reach any address through it; off: only its own localhost).
-- **A project's own choice:** right-click its tab → "Network…", tap its "via <machine>" label, or Find Action
+- **A project's own choice:** (0.10.0) its Project Settings → Network: right-click its tab → "Project Settings…", tap its "via <machine>" label, Project → Project Settings… (⌘;), or Find Action
   "Project Network… (this project's network)": "Same as all projects (…)", "This computer", or "Through <machine>"
   with the same checkboxes; Save restarts its Claude sessions on the new network. A project on another machine shows
   one line: it uses that machine's own network.

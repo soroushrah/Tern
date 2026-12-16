@@ -179,7 +179,7 @@ Settings → Claude starts with **Account**:
 - (0.9.10) "Make a token from this computer's sign-in" → "Make token": runs `claude setup-token` in a terminal tab (your browser opens; approve it); Tern saves the token it prints as "This computer's account (token)" (read twice to be sure it is whole; never shown or logged), to choose for other machines or projects (a token gets no claude.ai connectors).
 - "Projects on this computer use": "This computer's sign-in" or one of the keys/tokens (unless a project chooses its own).
 - Projects with their own account, each with "Use the default".
-A project chooses its own with right-click its tab → "Claude account…" (or Find Action "Project Claude Account… (this
+A project chooses its own in its Project Settings → Account (0.10.0; right-click its tab → "Project Settings…", the account chip, Project → Project Settings…, ⌘;) (or Find Action "Project Claude Account… (this
 project's Claude account)", or a tap on the account chip in the Claude panel): "Same as all projects (…)", "This Mac's
 sign-in", or a key/token; Save restarts its Claude sessions. The key goes only to that project's Claude sessions and
 automations (Tern's shell wrapper takes it away from the commands Claude runs; 0.10.0: no longer Claude Code's scrub switch,
@@ -190,7 +190,7 @@ this Mac: the session does not start ("…It does not start on another account b
 a Mac running Tern as well as a Tern Server or a codespace; "Default for other machines" and each machine: "Its own
 sign-in" or one of your keys/tokens; that machine stays signed in as it is for its own work; before 0.9.10 only Tern
 Servers got your key, so on update other Macs keep their own sign-in until you choose). A token goes as a token.
-(0.9.10) A project on another machine chooses too (right-click its tab → Claude account…): "Same as <machine> (…)",
+(0.9.10) A project on another machine chooses too (its Project Settings → Account): "Same as <machine> (…)",
 "<machine>'s own sign-in", or one of your keys/tokens: sent for that project's sessions only, never kept there.
 
 ## Machines
@@ -199,3 +199,15 @@ Servers got your key, so on update other Macs keep their own sign-in until you c
 "Claude account on each": a Default (its own sign-in, or one of your keys or tokens) and, per machine, Default / Its
 own sign-in / a key or token, and "Keep after restart" (the key stays on that machine so its runs and automations go on
 after it restarts). "Your keys and tokens…" opens Settings → Claude.
+
+## Project Settings
+
+(0.10.0) One sheet for what a project uses, opened from its tab's right-click menu ("Project Settings…"), the account
+chip in the Claude panel, the tab's "via <machine>" label, Project → Project Settings… (⌘;) or Find Action "Project
+Settings…". Rows: **Runs on** (This computer, or the machine), **Account** ("Default" with what it is now in grey,
+"This computer's sign-in" or "<machine>'s sign-in", each key or token with "API key" / "token" in grey, "Add a key or
+token…"), **Network** ("Default", "This computer", "Through <machine>" with online / not connected / not allowed, and
+what goes through it: Claude, Web pages, Terminals; a project on another machine: "<machine>'s network"), **Databases**
+(how many, Open). Save changes only what changed and starts the project's Claude sessions again with it. When Claude
+Code's own settings (the project's .claude/settings*.json, or your ~/.claude/settings.json) set an account, Account says
+"Claude Code settings" and why: they win over Tern's choice.
