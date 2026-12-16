@@ -337,7 +337,7 @@ fn panel_edges_resize_and_panes_swap_by_dragging(cx: &mut TestAppContext) {
     let mut st = state(json!([{"kind":"user","text":"one"}]), json!({}));
     st["projects"][0]["sessions"].as_array_mut().unwrap().push(json!({"id": "s2", "title": "Second", "mode": "acceptEdits", "msgs": [], "status": "idle", "usage": {"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"thinking":0}, "cost": 0.0, "turns": 0}));
     st["projects"][0]["split"] = json!("2c"); st["projects"][0]["panes"] = json!(["s", "s2"]);
-    let a = std::env::temp_dir().join("tern-uitest-proj/a.py").to_string_lossy().to_string();
+    let a = uitest_proj().join("a.py").to_string_lossy().to_string();
     st["projects"][0]["tabs"] = json!([{"path": a}]); st["projects"][0]["active"] = json!(a);
     let (h, ws) = open(cx, st);
     frame(cx, h); frame(cx, h);
@@ -430,7 +430,7 @@ fn jetbrains_editor_shortcuts_edit_the_code(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn back_and_forward_return_to_the_previous_file(cx: &mut TestAppContext) {
     let (h, ws, path) = open_editor_with(cx, "one\n");
-    let other = std::env::temp_dir().join("tern-uitest-proj/a.py").to_string_lossy().to_string();
+    let other = uitest_proj().join("a.py").to_string_lossy().to_string();
     cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.open_file(&other, window, cx))).unwrap(); frame(cx, h);
     cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.run_keymap_action("Back", window, cx))).unwrap(); frame(cx, h);
     assert_eq!(cx.read(|cx| ws.read(cx).project().unwrap().active.clone()), Some(path.clone()));
@@ -5575,7 +5575,7 @@ fn review_072_an_edit_command_that_cannot_act_says_so(cx: &mut TestAppContext) {
 /// only inside the 8-point gap. A press 3 points beside it does not start a resize.
 #[gpui_kit::test]
 fn review_072_a_press_just_beside_the_resize_grip_grabs_it(cx: &mut TestAppContext) {
-    let a = std::env::temp_dir().join("tern-uitest-proj/a.py").to_string_lossy().to_string();
+    let a = uitest_proj().join("a.py").to_string_lossy().to_string();
     let mut st = state(json!([]), json!({})); st["projects"][0]["tabs"] = json!([{"path": a}]); st["projects"][0]["active"] = json!(a);
     let (h, ws) = open(cx, st);
     frame(cx, h); frame(cx, h);
