@@ -46,22 +46,11 @@ fn limit_for(t: &Trigger) -> u64 { match t { Trigger::Watch { every_min, .. } =>
 impl Workspace {
     fn auto_mut(&mut self, aid: &str) -> Option<&mut Automation> { self.saved.automations.iter_mut().find(|a| a.id == aid) }
     fn auto_run_mut(&mut self, aid: &str, rid: &str) -> Option<&mut Run> { self.auto_mut(aid).and_then(|a| a.runs.iter_mut().find(|r| r.id == rid)) }
-    /// The project an automation works in (opened in Tern when it is not yet), else the one shown.
+    /// The project an automation works in, else the one shown. (0.10.0) Only a project open in Tern: a project tab the
+    /// user closed is never opened again by a run (it came back at every run); such a run says it needs the project.
     fn auto_project(&mut self, a: &Automation) -> Option<String> {
         match a.project.as_ref().filter(|r| !r.is_empty()) {
-            Some(root) => {
-                let root = root.trim_end_matches('/').to_string();
-                if let Some(p) = self.saved.projects.iter().find(|p| p.root == root) { return Some(p.id.clone()) }
-                if crate::core::remote::is_remote(&root) || std::path::Path::new(&root).is_dir() {
-                    let keep = self.saved.active_id.clone();
-                    crate::ui::shell::add_project(&mut self.saved, &root);
-                    let id = self.saved.projects.iter().find(|p| p.root == root).map(|p| p.id.clone());
-                    // opened for the run; the user's view stays where it was
-                    if keep.is_some() { self.saved.active_id = keep; }
-                    return id
-                }
-                None
-            }
+            Some(root) => { let root = root.trim_end_matches('/'); self.saved.projects.iter().find(|p| p.root.trim_end_matches('/') == root).map(|p| p.id.clone()) }
             None => self.saved.active_id.clone(),
         }
     }
@@ -426,6 +415,10 @@ impl Workspace {
             }
             if let Some(r) = self.auto_run_mut(aid, rid) { if let Some(s) = r.steps.get_mut(at) { *s = "running".into(); } }
             let pid = self.auto_project(&a);
+            if pid.is_none() && !run.dry {
+                let name = a.project.as_deref().unwrap_or("").trim_end_matches('/').rsplit('/').next().unwrap_or("").to_string();
+                self.auto_finish(aid, rid, "failed", &closed_words(&name), cx); return
+            }
             let cwd = pid.as_ref().and_then(|p| self.saved.projects.iter().find(|x| &x.id == p)).map(|p| p.root.clone()).unwrap_or_default();
             let report = run.report.clone();
             // a test run: says what it would do, changes nothing (deciding stays real: it only reads)
@@ -678,3 +671,6 @@ pub fn pause_all_words(paused: bool, done: &[String], missed: &[String]) -> Stri
     if !missed.is_empty() { s.push_str(&format!(" · not reached: {}", missed.join(", "))); }
     s
 }
+
+/// (0.10.0) Why a window automation's run did not start: its project is closed in Tern (it is not opened again for it).
+pub fn closed_words(project: &str) -> String { format!("{} is closed in Tern: open it to run this automation", if project.is_empty() { "Its project".to_string() } else { project.to_string() }) }

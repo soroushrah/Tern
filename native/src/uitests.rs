@@ -3574,6 +3574,29 @@ fn a_manager_hands_out_tasks_and_reports_come_back(cx: &mut TestAppContext) {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// (0.10.0) A window automation of a project the user closed does not open its tab again (it came back at every run):
+/// the run fails with "<project> is closed in Tern: open it to run this automation", and no project is added.
+#[gpui_kit::test]
+fn an_automation_does_not_reopen_a_closed_project(cx: &mut TestAppContext) {
+    let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    unsafe { std::env::set_var("TERN_AUTOMATION_FAKE", "YES - it is a bug"); }
+    let (st, _root) = agents_state("auto-closed");
+    let (h, ws) = open(cx, st);
+    frame(cx, h);
+    let closed = std::env::temp_dir().join(format!("tern-auto-closed-shop-{}", std::process::id())); std::fs::create_dir_all(&closed).unwrap();
+    let a: crate::core::automation::Automation = serde_json::from_value(json!({"id": "auc", "name": "Nightly", "enabled": true, "project": closed.to_string_lossy(), "trigger": {"kind": "manual"},
+        "steps": [{"kind": "session", "title": "Night worker", "model": "sonnet", "worktree": false}]})).unwrap();
+    cx.update(|cx| ws.update(cx, |w, cx| { w.auto_save(a, cx); }));
+    let before = cx.read(|cx| ws.read(cx).saved.projects.len());
+    let _ = cx.update(|cx| ws.update(cx, |w, cx| w.auto_start("auc", crate::core::automation::Item { id: "n1".into(), title: "Now".into(), ..Default::default() }, false, cx)));
+    for _ in 0..100 { cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.pump_remote(window, cx))).unwrap(); if cx.read(|cx| ws.read(cx).saved.automations.iter().find(|a| a.id == "auc").is_some_and(|a| a.runs.first().is_some_and(|r| r.status == "failed"))) { break } std::thread::sleep(std::time::Duration::from_millis(20)); }
+    let run = cx.read(|cx| ws.read(cx).saved.automations.iter().find(|a| a.id == "auc").unwrap().runs[0].clone());
+    assert_eq!(run.status, "failed", "{:?}", run.log);
+    assert!(run.log.iter().any(|l| l.contains("is closed in Tern: open it to run this automation")), "{:?}", run.log);
+    assert_eq!(cx.read(|cx| ws.read(cx).saved.projects.len()), before, "no project tab opened for it");
+    let _ = std::fs::remove_dir_all(&closed);
+}
+
 /// An automation's run goes through its steps: Decide (Claude says yes), a new session, the task handed over, its
 /// report waited for, a notification; the run is in the history, the Inbox has it, and its page shows the flow.
 #[gpui_kit::test]

@@ -501,6 +501,8 @@ Claude runs there with this Mac's own Claude login, as in a chat.
 - A task of a project on this Mac takes the project's checks along (To review → the checks line), so the engine
   runs them as a server runs its own.
 - The automations made in the window before (flows of steps) keep running in the window, listed under AUTOMATIONS.
+  (0.10.0) Their project must be open in Tern: a run never opens a project tab the user closed; it fails with
+  "<project> is closed in Tern: open it to run this automation" (watchers still check their app).
 - About 70 MB of memory while it runs (no window, no editor, no language servers); the Claude of a run is what costs,
   as for a chat.
 - (0.10.0) Its sessions (a run's, a team task's) and its Claude steps use the project's Claude account and network as
