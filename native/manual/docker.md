@@ -29,7 +29,7 @@ Tern's Docker view shows the containers, images, volumes and networks of several
 
 ## Place overview (right side)
 
-- "Reading Docker…" while loading; on error the message plus "Tern uses the docker command of that place: Colima, OrbStack or Docker Desktop on a Mac, Docker on a server."
+- (0.10.0) "Reading Docker…" while loading; when it cannot be read: "Docker isn't running" (This Mac) or "Docker isn't reachable there", with "Open OrbStack" / "Open Docker Desktop" (when installed), "Start Colima" (in a terminal tab), "Try again", and the error itself in small print. The place's row says "not reached" (once). Before 0.10.0: the message plus "Tern uses the docker command of that place: Colima, OrbStack or Docker Desktop on a Mac, Docker on a server."
 - Segments "Containers N", "Images N", "Volumes N", "Networks N"; "Docker <version>" on the right.
 - Containers: NAME, IMAGE, STATUS (Docker's text, e.g. "Up 2 minutes"), PORTS (published only, "8080→80"), CPU, MEMORY (used part). Click a row for details.
 - Images: REPOSITORY, TAG, SIZE, CREATED, USED BY ("N containers" or "—"). "Remove" asks "Remove image repo:tag?" ("Containers using it must be removed first. It can be pulled again later.") and runs `docker rmi`.

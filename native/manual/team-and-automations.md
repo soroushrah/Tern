@@ -340,8 +340,7 @@ step ended do not). Every automation's Claude calls (checks, Decide, Act) are co
 ## The Agents view (what the user sees)
 
 (0.8.0) One list of all the work, in every project and on every connected machine, by what it needs.
-- Left: "What should happen by itself? Ask Claude…" — anything typed there goes to the project's "Agents setup"
-  session (one, reused when free; a helper), where Claude asks, plans, builds, tests and shows it. Below: **Runs**
+- Left (0.10.0): **Inbox**
   (with "N need you", "N to review" and how many work), then AUTOMATIONS with "Pause all" / "Resume all": each with a
   dot (pulsing while a run goes, a spinner while checking, green on, grey off) and in words its state ("Checking
   now…", the step it is on, "Done 3 min ago · next in 4 min", "Check failed: …", "Off", "Paused"; an automation of
@@ -393,7 +392,7 @@ step ended do not). Every automation's Claude calls (checks, Decide, Act) are co
   something needs you). ⌥⌘I and `tern_open` "agents:inbox" open the list; "agents:session:<title>" opens that
   session's chat beside it.
 - An automation's page: its name, an On/Off switch, Run now, Check now (a watcher: checks its app once and lists what
-  it found, no runs start), Test (a test run), "Save as idea" (keeps its words under My ideas, to make another like it), "Edit with Claude", "Delete…" (asks
+  it found, no runs start), "Dry run" (0.10.0: was Test; a test run), "Save as idea" (keeps its words under Ideas, to make another like it), "Edit with Claude", "Delete…" (asks
   first); the user's words; its health ("Checked 3 min ago · 2 found, 0 new · next in 2 min · its Claude calls cost
   $0.04", or the last check's error); the Flow (When, then each step, connected, lit by the selected run; under each step, one line of what it did in that run (Decide's answer, the session it
   started, what it sent, what it would have done in a test, why it failed — in red); clicking a step opens it: its whole
@@ -403,10 +402,11 @@ step ended do not). Every automation's Claude calls (checks, Decide, Act) are co
   first, test runs marked); This run (the item, the log, the report, "Run again with this item", Open its session, Stop this run). Turning a
   daily job (at a time) back on does not run it again the same day; its next run reads "today 09:00", "tomorrow
   09:00" or "Mon 09:00".
-- New automation: a box for the words and "Ask Claude to set it up" (⌘↩). Below it: "Ideas for me" with "Ask Claude
-  for ideas" (Claude looks at the project — how it builds, tests and ships — and at the app connectors it really has,
-  keeps 3–5 ideas that fit with save_idea, and asks which to build; it builds nothing yet); "My ideas" (kept by the user
-  or Claude: the title, the words, "shared in the project" for the project's ones, × removes it); "Ideas" (built in, none
+- New automation (0.10.0: the one way in; the left Ask box is gone): "Say what should happen and when.", a box for the
+  words and "Set it up" (⌘↩: the project's "Agents setup" session asks, plans, builds, tests and shows it), and
+  "Step by step…" (the form, on This Mac's engine). Below it: "Ideas" with "Suggest more" (Claude looks at the project — how it builds, tests and ships — and at the app connectors it really has,
+  keeps 3–5 ideas that fit with save_idea, and asks which to build; it builds nothing yet); the kept ideas (by the user
+  or Claude: the title, the words, "shared in the project" for the project's ones, × removes it); "Examples" (built in, none
   needs a particular app: nightly review, failing CI on my pull requests → fixed, weekly dependency updates, flaky test
   hunt, docs that no longer match the code, new issues → a worker, bug reports in my team's chat → tasks, release notes
   draft, webhook → a task). Clicking an idea puts its words in the box to change before asking Claude. The Agents
@@ -625,3 +625,6 @@ goes out), a **card** (one piece of work, always the same shape: id, version, ti
 - Stopping a run (or turning its automation off) also drops a Decide or Act answer that comes back afterwards;
   `tern_automation` op stop with `run` stops one run, without it all of them.
 - Changing a working session's model, mode or effort (`tern_session_update`) waits for its turn to end.
+
+- (0.10.0) Inbox rows: the automation that made it (else where it ran), and an arrow: a row opens to Approve, Send
+  back… and the rest.
