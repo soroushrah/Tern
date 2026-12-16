@@ -335,6 +335,9 @@ static CHECKING: Mutex<Option<std::collections::HashSet<String>>> = Mutex::new(N
 /// Every 20 s: schedules due (in their own zone; one missed while the server was off is caught up once), watchers due,
 /// files that changed, waits that ran out.
 pub fn tick(inner: &Arc<Inner>) {
+    // (0.9.10) This Mac's engine: the projects' network and Claude account, as the window saved them (automations run
+    // here with the window closed)
+    if super::localengine::is_engine_process() { crate::core::accounts::engine_sync(); }
     let now = au::now();
     for root in roots(inner) {
         let st = load(inner, &root);

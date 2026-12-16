@@ -158,7 +158,16 @@ pub fn deliver(inner: &Arc<Inner>, root: &str, sid: &str) {
     let from_title = if t.from.is_empty() { "you".to_string() } else { title_of(inner, &t.from) };
     // what the folder looks like now (git): files the turn changes by any means (shell commands too) are found after
     let cwd = host::reg_load(host::dir_of(inner)).into_iter().find(|e| e.sid == sid).map(|e| e.cwd).unwrap_or(root.to_string());
-    SNAP.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(sid.to_string(), git_state(&cwd));
+    // (0.9.10) per task, and kept until the task ends: "Go on" continues the same task, and its "before" must stay the one
+    // of the task's start (keyed by session, a Go on that started before the last turn's end was looked at replaced it,
+    // so that turn's work read as "nothing changed")
+    // a task that goes on from another (Go on after a budget, a fix round) starts from that one's "before": the work done
+    // before it is its work too (else a turn stopped by the budget was never looked at)
+    { let mut g = SNAP.lock().unwrap_or_else(|e| e.into_inner()); let m = g.get_or_insert_with(Default::default);
+      let base = t.parent.as_ref().and_then(|p| m.get(p).cloned());
+      m.entry(t.id.clone()).or_insert_with(|| base.unwrap_or_else(|| git_state(&cwd)));
+      // a few hundred at most (tasks stopped and never continued leave theirs)
+      if m.len() > 300 { let k: Vec<String> = m.keys().take(m.len() - 300).cloned().collect(); for x in k { m.remove(&x); } } }
     // another session already working in this folder: this task's files come from its own edits only
     // (and they share it with this one from now on: both count only what their own edits and commands name)
     let others: Vec<String> = host::reg_load(host::dir_of(inner)).into_iter().filter(|e| e.sid != sid && e.cwd == cwd && host::sess_state(inner, &e.sid).1).map(|e| e.sid).collect();
@@ -169,6 +178,8 @@ pub fn deliver(inner: &Arc<Inner>, root: &str, sid: &str) {
 }
 /// A task ends without a finished turn (it could not start, its Claude stopped, the user stopped it): whoever handed
 /// it out hears it, the Inbox has it, and (unless the user stopped it) the next task goes on.
+/// (0.9.10) A task ended: its starting snapshot goes (a Go on would have started it again first, so it is not needed).
+fn forget_snapshot(task: &str) { if let Some(m) = SNAP.lock().unwrap_or_else(|e| e.into_inner()).as_mut() { m.remove(task); } }
 fn end_task(inner: &Arc<Inner>, root: &str, sid: &str, t: &TeamTask, status: &str, why: &str, next: bool) {
     let (so_far, _) = host::last_turn(inner, sid);
     let report = if so_far.trim().is_empty() { why.to_string() } else { format!("{why}\n\nWhat it had said so far:\n{so_far}") };
@@ -241,8 +252,9 @@ fn git_state(dir: &str) -> std::collections::HashMap<String, (String, u64, u64)>
         (full, (l[..2].to_string(), m.as_ref().map(|m| m.len()).unwrap_or(0), m.and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_millis() as u64).unwrap_or(0)))
     }).collect()
 }
-fn git_changed(sid: &str, dir: &str) -> Vec<String> {
-    let before = SNAP.lock().unwrap_or_else(|e| e.into_inner()).as_mut().and_then(|m| m.remove(sid)).unwrap_or_default();
+/// What changed in the folder since the task started (all its turns, a Go on's too).
+fn git_changed(task: &str, dir: &str) -> Vec<String> {
+    let before = SNAP.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(task).cloned()).unwrap_or_default();
     let now = git_state(dir);
     let mut v: Vec<String> = now.iter().filter(|(f, s)| before.get(*f) != Some(*s)).map(|(f, _)| f.clone()).collect();
     v.extend(before.keys().filter(|f| !now.contains_key(*f)).cloned());
@@ -290,7 +302,7 @@ pub fn turn_end(inner: &Arc<Inner>, sid: &str, failed: bool, stopped: bool) {
     // what git sees changed counts only when no other session worked in this folder meanwhile (else it could be theirs:
     // then only this turn's own edits count, as the window does in a shared folder)
     let alone = !SHARED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|m| m.contains(sid)) && !host::reg_load(host::dir_of(inner)).iter().any(|e| e.sid != sid && e.cwd == cwd0 && host::sess_state(inner, &e.sid).1);
-    let from_git = git_changed(sid, &cwd0);
+    let from_git = git_changed(&t.id, &cwd0);
     // in a folder shared with other working sessions: a changed file counts when this turn's own shell commands
     // named it (it is most likely theirs otherwise)
     let cmds = if alone { vec![] } else { host::turn_commands(inner, sid) };
@@ -309,6 +321,7 @@ pub fn turn_end(inner: &Arc<Inner>, sid: &str, failed: bool, stopped: bool) {
     } else { for f in from_git { if !files.contains(&f) { files.push(f); } } }
     if let Some(m) = SHARED.lock().unwrap_or_else(|e| e.into_inner()).as_mut() { m.remove(sid); }
     let me = title_of(inner, sid);
+    forget_snapshot(&t.id);
     edit(inner, &root, |st| if let Some(x) = st.tasks.iter_mut().find(|x| x.id == t.id) { x.status = if failed { "failed".into() } else { "done".into() }; x.done_at = Some(team::now()); x.report = Some(report.clone()); for f in &files { if !x.files.contains(f) { x.files.push(f.clone()); } } });
     let msg = team::report_message(&me, &t.id, &t.title, !failed, &report);
     tell_run(inner, &root, &t, &report, failed);

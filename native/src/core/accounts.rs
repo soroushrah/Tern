@@ -23,6 +23,43 @@ fn root_for(dir: &str) -> Option<String> {
     let d = dir.trim_end_matches('/');
     g.as_ref()?.keys().filter(|r| d == r.as_str() || d.starts_with(&format!("{r}/"))).max_by_key(|r| r.len()).cloned()
 }
+/// (0.9.10) Projects on other machines that chose their own account: root ("id:/path") → "" for that machine's own
+/// sign-in, or a key's or token's name. Not listed: the machine's choice for this device.
+static REMOTE: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
+pub fn set_remote(v: impl IntoIterator<Item = (String, String)>) {
+    *REMOTE.lock().unwrap_or_else(|e| e.into_inner()) = Some(v.into_iter().map(|(r, n)| (r.trim_end_matches('/').to_string(), n)).collect());
+}
+/// For a session started on another machine in `dir`: (the key or token, its name, the machine's own sign-in), or None
+/// for the machine's choice. A chosen key that is gone: why, never another account.
+pub fn remote_start(dir: &str) -> Result<Option<(String, String, bool)>, String> {
+    let g = REMOTE.lock().unwrap_or_else(|e| e.into_inner());
+    let d = dir.trim_end_matches('/');
+    let Some(name) = g.as_ref().and_then(|m| m.iter().filter(|(r, _)| d == r.as_str() || d.starts_with(&format!("{r}/"))).max_by_key(|(r, _)| r.len()).map(|(_, n)| n.clone())) else { return Ok(None) };
+    if name.is_empty() { return Ok(Some((String::new(), String::new(), true))) }
+    let key = crate::core::claude_keys::get(&name).ok_or_else(|| format!("This project's Claude account \"{name}\" is not saved on this computer any more: choose another (right-click the project's tab → Claude account…). It does not start on another account by itself."))?;
+    Ok(Some((key, name, false)))
+}
+/// (0.9.10) Every project's network and Claude account from the saved state: what the window sets, and what This
+/// Mac's engine reads by itself (its automations run with the window closed). `skip`: projects on this computer's network
+/// for now (the window's "Use this computer's network for now").
+pub fn sync_from(saved: &crate::core::store::Saved, skip: &std::collections::HashSet<String>) {
+    let def = saved.settings.net_default.clone().filter(|d| !d.machine.is_empty());
+    crate::core::netvia::set_all(saved.projects.iter().filter(|p| !crate::core::remote::is_remote(&p.root) && !skip.contains(&p.id))
+        .filter_map(|p| match &p.net { Some(n) if n.machine.is_empty() => None, Some(n) => Some(n.clone()), None => def.clone() }.map(|n| (p.root.clone(), n))));
+    set_all(saved.projects.iter().filter(|p| !crate::core::remote::is_remote(&p.root)).map(|p| (p.root.clone(), p.claude_key.clone().unwrap_or_else(|| saved.settings.claude_local.clone()))));
+    set_remote(saved.projects.iter().filter(|p| crate::core::remote::is_remote(&p.root)).filter_map(|p| p.claude_key.clone().map(|k| (p.root.clone(), k))));
+}
+/// In This Mac's engine: read the window's saved choices again when they changed (at most every 20 s).
+pub fn engine_sync() {
+    static SEEN: Mutex<Option<(std::time::SystemTime, std::time::Instant)>> = Mutex::new(None);
+    let p = crate::core::store::state_path();
+    let Ok(m) = std::fs::metadata(&p).and_then(|m| m.modified()) else { return };
+    let mut g = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if g.as_ref().is_some_and(|(t, at)| *t == m || at.elapsed().as_secs() < 20) { return }
+    *g = Some((m, std::time::Instant::now()));
+    drop(g);
+    sync_from(&crate::core::store::load(), &Default::default());
+}
 /// What the project's own Claude Code settings choose for its account, in words (None: nothing).
 pub fn project_sets_own(root: &str) -> Option<String> {
     for f in ["settings.json", "settings.local.json"] {

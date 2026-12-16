@@ -588,3 +588,13 @@ When a new bug is reported and fixed, add it here in the same change.
 153. **Each test process has its own folders** (0.9.9): with tests in processes of their own (nextest), every
    process used the same test folder for its machine ID, sessions and tabs, so one test's clean-up ended another's
    terminal. Test folders now carry the process id (remote::dir under test, the UI tests' project).
+154. **A key or token chosen for a machine reaches every kind of machine** (0.9.10): only Tern Servers got the
+   person's key; a Mac running Tern used its own sign-in even when token B was chosen (/usage showed account A). Keys go
+   to every machine; on update other Macs keep their own sign-in until chosen; a token goes as a token.
+155. **The account chip shows what the machine really uses** (0.9.10): it guessed from the device's settings; the
+   machine is asked ("my_account"). A remote project can choose its own account, sent per session, never kept there.
+156. **Automations follow the project's network and account with Tern closed** (0.9.10): This Mac's engine did not
+   know the choices (they lived in the window); it reads them from the saved state.
+157. **Work done before a budget stop is reviewed after Go on** (0.9.10): the task's "before" snapshot was keyed by
+   session; a Go on (a new task) started after the stopped one had none of its own, so its review said "nothing
+   changed". Snapshots are per task, a Go on inherits its parent's, and they go when the task ends.

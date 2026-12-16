@@ -22,13 +22,8 @@ pub struct NetDlg { pub pid: String,
 impl Workspace {
     /// Every project's choice, for the engines, databases, pages and terminals (set again whenever it changes).
     pub fn net_sync(&self) {
-        // (0.9.9) each local project: its own choice, else the default for all projects; "for now" = this computer's
-        let def = self.saved.settings.net_default.clone().filter(|d| !d.machine.is_empty());
-        crate::core::netvia::set_all(self.saved.projects.iter().filter(|p| !crate::core::remote::is_remote(&p.root) && !self.remote.net_for_now.contains(&p.id))
-            .filter_map(|p| match &p.net { Some(n) if n.machine.is_empty() => None, Some(n) => Some(n.clone()), None => def.clone() }.map(|n| (p.root.clone(), n))));
-        // (0.9.9) and each local project's Claude account: its own choice, else the default for projects on this computer
-        crate::core::accounts::set_all(self.saved.projects.iter().filter(|p| !crate::core::remote::is_remote(&p.root))
-            .map(|p| (p.root.clone(), p.claude_key.clone().unwrap_or_else(|| self.saved.settings.claude_local.clone()))));
+        // (0.9.10) one place for both (core::accounts::sync_from, which This Mac's engine uses too)
+        crate::core::accounts::sync_from(&self.saved, &self.remote.net_for_now);
     }
     /// (0.9.9) The network a project uses, in words, and whether it goes through a machine: (words, machine id).
     pub fn net_of(&self, p: &crate::core::store::Project) -> (String, Option<String>) {
@@ -122,6 +117,7 @@ impl Workspace {
             .child(div().id("net-dlg").relative().child(probe("net-dlg")).w(px(470.)).max_w_full().p(px(16.)).flex().flex_col().gap(px(8.)).rounded(px(14.)).bg(t.modal).border_1().border_color(t.bd2).shadow_lg().text_size(px(13.5))
                 .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .child(div().text_size(px(16.)).font_weight(FontWeight::SEMIBOLD).child(format!("Network for {}", p.name)))
+                .child(div().id("net-summary").relative().child(probe("net-summary")).text_size(px(12.)).text_color(t.fa).child(self.project_summary(&p)))
                 .child(body)
                 .child(div().flex().justify_end().gap(px(8.)).mt(px(6.))
                     .child(ghost(t).id("net-cancel").child(if can_save { "Cancel" } else { "Close" }).on_click(cx.listener(|w, _, _, cx| { w.remote.net_dlg = None; cx.notify(); })))

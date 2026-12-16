@@ -498,7 +498,14 @@ async fn handle(inner: &Arc<Inner>, guest: &str, no: u64, tx: &mpsc::UnboundedSe
             inner.sess.lock().unwrap().remove(&format!("{guest}/{sid}"));
             // its count of whole messages goes on from what the list has (devices compare it to know what they missed)
             let base = reg_load(&inner.dir).into_iter().find(|e| e.sid == sid).map(|e| e.rev).unwrap_or(0);
-            let cred = cred_for(inner, guest)?;
+            // (0.9.10) the project's own account, when the device sends one (else the machine's choice for this device)
+            let cred = match opts.as_ref() {
+                Some(o) if !o.acct.trim().is_empty() => { let name = inner.cfg.lock().unwrap().trusted.iter().find(|t| t.id == guest).map(|t| t.name.clone()).unwrap_or_default(); Cred::Key(o.acct.trim().to_string(), format!("{name}'s key ({})", o.acct_label)) }
+                Some(o) if o.acct_own => { let c = inner.cfg.lock().unwrap(); if !c.server || c.is_owner(guest) { Cred::Login } else { return Err("This machine's own Claude sign-in is its owner's: choose one of your keys or tokens for this project".into()) } }
+                _ => cred_for(inner, guest)?,
+            };
+            if matches!(opts.as_ref(), Some(o) if !o.acct.trim().is_empty() || o.acct_own) { SESS_CRED.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(sid.clone(), cred.clone()); }
+            else if let Some(m) = SESS_CRED.lock().unwrap_or_else(|e| e.into_inner()).as_mut() { m.remove(&sid); }
             let account = match &cred { Cred::Key(_, who) => who.clone(), Cred::Login => "the server's login".to_string() };
             spawn_claude(inner, &sid, &sid, &args, &cwd, &model, no, tx, base, &cred)?;
             let epoch = inner.sess.lock().unwrap().get_mut(&sid).map(|s| { s.last_writer = Some(no); s.epoch }).unwrap_or(0);
@@ -716,6 +723,12 @@ async fn handle(inner: &Arc<Inner>, guest: &str, no: u64, tx: &mpsc::UnboundedSe
             json!({ "count": stale.len() })
         }
         Op::Call { f, args } if f == "my_zone" => { set_zone(inner, guest, args["tz"].as_str().unwrap_or("")); json!(true) }
+        // (0.9.10) which Claude account this device's sessions use here, as this machine decides it (the chip shows this)
+        Op::Call { f, .. } if f == "my_account" => match cred_for(inner, guest) {
+            Ok(Cred::Key(_, label)) => json!({ "kind": "key", "label": label }),
+            Ok(Cred::Login) => json!({ "kind": "login" }),
+            Err(e) => json!({ "kind": "none", "why": e }),
+        },
         Op::Call { f, args } if f == "my_key" => {
             let k = args["key"].as_str().unwrap_or("").trim().to_string();
             let label: String = args["label"].as_str().unwrap_or("").trim().chars().filter(|c| !c.is_control()).take(40).collect();
@@ -1041,9 +1054,12 @@ fn stale_sessions(inner: &Inner, device: &str) -> Vec<(String, String)> {
 }
 /// The credential Claude starts with: a device's own API key, the company key, or the machine's own login (only for
 /// its owner's devices: one person's subscription is not shared).
+#[derive(Clone)]
 pub(crate) enum Cred { Key(String, String), Login }
 pub const COMPANY_KEY: &str = "tern-server-company-claude-key";
 pub fn company_key() -> Option<String> { crate::core::db::keychain::get(COMPANY_KEY).filter(|k| !k.trim().is_empty()) }
+/// (0.9.10) A session's own account (its project chose one): kept in memory only, for starting it again.
+static SESS_CRED: Mutex<Option<HashMap<String, Cred>>> = Mutex::new(None);
 fn cred_for(inner: &Inner, device: &str) -> Result<Cred, String> {
     let name = inner.cfg.lock().unwrap().trusted.iter().find(|t| t.id == device).map(|t| t.name.clone()).unwrap_or_default();
     if let Some(k) = inner.keys.lock().unwrap().get(device).cloned() {
@@ -1053,7 +1069,7 @@ fn cred_for(inner: &Inner, device: &str) -> Result<Cred, String> {
     if let Some(k) = company_key() { return Ok(Cred::Key(k, "the company key".into())) }
     let cfg = inner.cfg.lock().unwrap();
     if device.is_empty() || !cfg.server || cfg.is_owner(device) { return Ok(Cred::Login) }
-    Err("This server's Claude login is its owner's (one person's account is not shared). Choose one of your Claude API keys for this server in Tern (Settings → Remote → Claude account on servers), or ask the owner for a company key (tern-server key set).".into())
+    Err("This server's Claude login is its owner's (one person's account is not shared). Choose one of your Claude keys or tokens for this machine in Tern (Settings → Remote access → Claude account on other machines), or ask the owner for a company key (tern-server key set).".into())
 }
 /// Claude's environment for that credential: exactly one, and none of them for the commands Claude runs.
 fn cred_env(cmd: &mut std::process::Command, c: &Cred) {
@@ -1177,7 +1193,9 @@ pub(crate) fn start_session(inner: &Arc<Inner>, sid: &str) -> Result<(), String>
     // Claude's browser here also for sessions the machine starts itself (automations, team tasks): no laptop needed
     if crate::core::browser::enabled() && crate::core::browser::installed() { args = crate::core::browser::with_browser(args); }
     let (tx, _) = mpsc::unbounded_channel::<Msg>();
-    let cred = cred_for(inner, &e.by_id)?;
+    // (0.9.10) its project's own account when it had one (kept in memory), else the machine's choice for its device
+    let own = SESS_CRED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(sid).cloned());
+    let cred = match own { Some(c) => c, None => cred_for(inner, &e.by_id)? };
     let account = match &cred { Cred::Key(_, who) => who.clone(), Cred::Login => "the server's login".to_string() };
     spawn_claude(inner, sid, sid, &args, &e.cwd, &e.model, 0, &tx, e.rev, &cred)?;
     reg_touch(inner, sid, |x| x.account = account);
