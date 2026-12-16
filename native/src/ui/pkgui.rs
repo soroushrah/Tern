@@ -316,7 +316,7 @@ impl Workspace {
         let remote = crate::core::remote::is_remote(&p.root);
         let mut out: Vec<AnyElement> = vec![];
         out.push(div().mt(px(6.)).mb(px(4.)).flex().items_center().gap(px(10.)).text_size(px(13.)).text_color(t.mu)
-            .child(div().flex_1().child(format!("This project: {}{}. Each runtime is found {} with its version; Auto uses the one found first. Terminals, Run tasks, package commands and language helpers of the project use the one chosen here.", p.name, if remote { " (on another machine: found and run there)" } else { "" }, if remote { "on that machine" } else { "on this Mac" })))
+            .child(div().flex_1().child(format!("This project: {}{}. Each runtime is found {} with its version; Auto uses the one found first. Terminals, Run tasks, Claude, package commands and language helpers of the project use the one chosen here.", p.name, if remote { " (on another machine: found and run there)" } else { "" }, if remote { "on that machine" } else { "on this Mac" })))
             .child(ghost(t).id("rt-refresh").relative().child(probe("rt-refresh")).flex().items_center().child(if self.pkg.rt_pending.contains(&p.root) { "Looking…" } else { "Look again" }).on_click(cx.listener(|w, _, _, cx| { if let Some(r) = w.project().map(|p| p.root.clone()) { w.pkg.rt.remove(&r); } w.rt_load(cx); cx.notify(); })))
             .into_any_element());
         let rep = match self.pkg.rt.get(&p.root).cloned() {

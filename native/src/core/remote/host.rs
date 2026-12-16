@@ -1556,6 +1556,10 @@ fn spawn_claude(inner: &Arc<Inner>, key: &str, sid: &str, args: &[String], cwd: 
     let mut cmd = Command::new(&claude); cred_env(&mut cmd, cred);
     for k in gone { cmd.env_remove(k); }
     cmd.envs(net).envs(acct);
+    // (0.10.0) the project's runtimes chosen on this machine, as its terminals and Run tasks here have them
+    let rt = crate::core::runtimes::session_env(if proj.is_empty() { cwd } else { proj }, &path);
+    let path = rt.iter().find(|x| x.0 == "PATH").map(|x| x.1.clone()).unwrap_or(path);
+    cmd.envs(rt.into_iter().filter(|x| x.0 != "PATH"));
     let mut child = cmd.args(&args).current_dir(cwd).env("PATH", path).env("TERN_SESSION_MODEL", model).envs(crate::core::engine::STREAM_ENV)
         .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| if !std::path::Path::new(cwd).is_dir() { format!("The folder {cwd} is not there on {} (moved or deleted?)", inner.name) } else { format!("Could not start claude on {}: {e}", inner.name) })?;
     let pid = child.id();

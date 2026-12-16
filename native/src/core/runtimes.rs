@@ -80,7 +80,14 @@ pub fn chosen_in(f: &Path, root: &str) -> Choices {
     let all = load_from(f); let r = norm(root);
     all.iter().filter(|(k, _)| r == **k || r.starts_with(&format!("{k}/"))).max_by_key(|(k, _)| k.len()).map(|x| x.1.clone()).unwrap_or_default()
 }
-pub fn chosen(root: &str) -> Choices { chosen_in(&file(), root) }
+pub fn chosen(root: &str) -> Choices { chosen_wt(&file(), root) }
+/// (0.10.0) chosen_in, and for a git worktree of a project (Tern's live in ~/.tern/worktrees, outside every project)
+/// its project's choices: a worktree's terminal, task or Claude uses the project's runtimes.
+pub fn chosen_wt(f: &Path, dir: &str) -> Choices {
+    let ch = chosen_in(f, dir);
+    if !ch.is_empty() || crate::core::remote::is_remote(dir) { return ch }
+    match crate::core::remote::wt::main_root(dir) { Some(m) => chosen_in(f, &m), None => ch }
+}
 /// The kinds of a project's choices that were moved from an older Tern (not chosen in Runtimes).
 pub fn migrated_kinds(ch: &Choices) -> Vec<String> { ch.get(MIGRATED).map(|m| m.split(',').filter(|k| !k.is_empty() && ch.contains_key(*k)).map(str::to_string).collect()).unwrap_or_default() }
 /// The choices without the moved ones (what plain terminals get).
@@ -219,7 +226,7 @@ pub fn term_env_with(ch: &Choices, root: &str, build: Option<(&str, &str)>) -> V
     let mut real = real_choices(ch);
     // (0.9.1) a Python project's own virtualenv (.venv, venv, Poetry's) when none is chosen and it can run: its
     // terminals, Run tasks and tests run with it, as VS Code activates it; never over the user's own (auto_venv)
-    if !real.contains_key("python") { if let Ok(v) = auto_venv(root) { real.insert("python".into(), v); } }
+    if !real.contains_key("python") { if let Ok(v) = auto_venv_wt(root) { real.insert("python".into(), v); } }
     for (k, v) in env_of(&real, &base) { if let Some(e) = env.iter_mut().find(|x| x.0 == k) { e.1 = v; } else { env.push((k, v)); } }
     // the user's own shell finds the chosen ones first anyway: no startup folder of Tern's is needed for them
     if let Some(login) = crate::core::lsp_recipes::login_path_if_known() { already_first(&real, &login, &mut env); }
@@ -230,6 +237,20 @@ pub fn term_env_with(ch: &Choices, root: &str, build: Option<(&str, &str)>) -> V
 /// user's own choice in their environment (an active conda environment, an activated virtualenv, pyenv's
 /// .python-version in the project).
 pub fn auto_venv(root: &str) -> Result<String, String> { auto_venv_in(root, &|k| std::env::var(k).ok(), &crate::core::lsp_recipes::home()) }
+/// (0.10.0) auto_venv, and in a worktree that has none of its own (a virtualenv is not in git), its project's.
+fn auto_venv_wt(root: &str) -> Result<String, String> {
+    auto_venv(root).or_else(|e| match crate::core::remote::wt::main_root(root) { Some(m) if e.is_empty() => auto_venv(&m), _ => Err(e) })
+}
+/// (0.10.0) What a Claude session of the project gets, as its terminals, Run tasks and the debugger do: the chosen
+/// runtimes (JAVA_HOME, VIRTUAL_ENV, DEVELOPER_DIR…, PATH with their folders first on `base_path`) and the project's
+/// own virtualenv, so Claude's builds and tests use the same JDK / Node / Python. Without TERN_PATH_FIRST (a shell
+/// trick for login shells; Claude's Bash is not one).
+pub fn session_env(dir: &str, base_path: &str) -> Vec<(String, String)> { session_env_with(&chosen(dir), dir, base_path) }
+pub fn session_env_with(ch: &Choices, dir: &str, base_path: &str) -> Vec<(String, String)> {
+    let mut real = real_choices(ch);
+    if !real.contains_key("python") { if let Ok(v) = auto_venv_wt(dir) { real.insert("python".into(), v); } }
+    env_of(&real, base_path).into_iter().filter(|(k, _)| k != "TERN_PATH_FIRST").collect()
+}
 pub fn auto_venv_in(root: &str, var: &dyn Fn(&str) -> Option<String>, home: &str) -> Result<String, String> {
     if root.is_empty() { return Err(String::new()) }
     let r = Path::new(root);
@@ -669,6 +690,28 @@ pub fn tool(root: &str, a: &Value, global: (&str, &str)) -> Result<crate::core::
 
 #[cfg(test)]
 mod tests {
+    /// (0.10.0) Claude's sessions get the project's chosen runtimes as its terminals and Run tasks do (JAVA_HOME, PATH
+    /// with the JDK first; no login-shell trick), also in a worktree of the project (Claude's ./gradlew ran on another
+    /// JDK than the Run task's, and a worktree terminal had none of the project's runtimes).
+    #[test]
+    fn claude_and_worktrees_get_the_projects_runtimes() {
+        let d = std::env::temp_dir().join(format!("tern-rt-claude-{}", std::process::id())); let _ = std::fs::remove_dir_all(&d);
+        let proj = d.join("shop"); let wt = d.join("worktrees/shop-w1"); let jdk = d.join("jdk-17");
+        std::fs::create_dir_all(proj.join(".git/worktrees/w1")).unwrap(); std::fs::create_dir_all(wt.join("src")).unwrap(); std::fs::create_dir_all(jdk.join("bin")).unwrap();
+        std::fs::write(wt.join(".git"), format!("gitdir: {}/.git/worktrees/w1\n", proj.display())).unwrap();
+        let f = d.join("runtimes.json");
+        set_in(&f, &proj.to_string_lossy(), "jdk", Some(&jdk.to_string_lossy())).unwrap();
+        let jh = jdk.to_string_lossy().to_string();
+        for dir in [proj.to_string_lossy().to_string(), wt.join("src").to_string_lossy().to_string()] {
+            let e = session_env_with(&chosen_wt(&f, &dir), &dir, "/usr/bin:/bin");
+            let get = |k: &str| e.iter().find(|x| x.0 == k).map(|x| x.1.clone());
+            assert_eq!(get("JAVA_HOME"), Some(jh.clone()), "{dir}: {e:?}");
+            assert_eq!(get("PATH"), Some(format!("{jh}/bin:/usr/bin:/bin")), "{dir}");
+            assert!(get("TERN_PATH_FIRST").is_none(), "no shell trick for Claude");
+        }
+        assert!(chosen_wt(&f, &d.join("elsewhere").to_string_lossy()).is_empty(), "a folder of no project: nothing");
+        let _ = std::fs::remove_dir_all(&d);
+    }
     /// (0.9.1) The status bar's Runtimes button: what the project uses, short; a missing one said.
     #[test]
     fn the_status_bar_summary_is_short() {

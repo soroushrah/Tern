@@ -97,7 +97,11 @@ impl Engines {
         let net = super::netvia::claude_env(at)?.unwrap_or_default();
         // (0.9.9) the project's Claude account (a key or token it chose): exactly that one (a removed one: said, not started)
         let (acct, acct_gone) = super::accounts::session_env(at)?;
+        // (0.10.0) the project's chosen runtimes (JDK, Node, Python venv…), as its terminals and Run tasks have them
+        let rt = super::runtimes::session_env(at, &path);
+        let path = rt.iter().find(|x| x.0 == "PATH").map(|x| x.1.clone()).unwrap_or(path);
         let mut cmd = Command::new(crate::backend::claude_bin());
+        cmd.envs(rt.into_iter().filter(|x| x.0 != "PATH"));
         for k in acct_gone { cmd.env_remove(k); }
         let mut child: Child = cmd.args(args).current_dir(&o.cwd).env("PATH", path).env("TERN_SESSION_MODEL", o.model.clone().unwrap_or_default()).envs(STREAM_ENV).envs(net).envs(acct)
             .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| format!("Could not start claude: {e}"))?;
