@@ -199,7 +199,7 @@ impl Workspace {
             let mut n = 0u64;
             loop {
                 cx.background_executor().timer(std::time::Duration::from_secs(1)).await; n += 1;
-                let Ok(snapshot) = w.update(cx, |w, cx| { if n % 20 == 0 { w.auto_tick(cx); } if n % 5 == 0 { w.remote_sessions_tick(cx); } if n % 4 == 0 { w.agents_runs_tick(cx); } if n % 60 == 1 { w.engine_tick(cx); } if n % 3 == 1 { w.vars_tick(cx); } if n % 5 == 2 { w.engine_sessions_tick(cx); } if n % 30 == 0 { w.cs_stop_tick(cx); } if n % 30 == 0 { w.reap_idle(); } if n % 2 == 0 && w.db_refresh_store() { cx.notify(); } if n % 3 == 0 { w.db_sync_saved(cx); } if n % 15 == 0 && matches!(w.center, Center::Database | Center::Web) { w.db_ask_remote_store(false); } if w.center == Center::Docker { w.dk_refresh(false); } if w.chat.dirty { w.chat.dirty = false; Some(crate::ui::chat::logic::slim_saved(&w.saved)) } else { None } }) else { break };
+                let Ok(snapshot) = w.update(cx, |w, cx| { if n % 20 == 0 { w.auto_tick(cx); } if n % 5 == 0 { w.remote_sessions_tick(cx); } if n % 4 == 0 { w.agents_runs_tick(cx); } if n % 30 == 7 { w.agents2_bg_tick(cx); } if n % 60 == 1 { w.engine_tick(cx); } if n % 3 == 1 { w.vars_tick(cx); } if n % 5 == 2 { w.engine_sessions_tick(cx); } if n % 30 == 0 { w.cs_stop_tick(cx); } if n % 30 == 0 { w.reap_idle(); } if n % 2 == 0 && w.db_refresh_store() { cx.notify(); } if n % 3 == 0 { w.db_sync_saved(cx); } if n % 15 == 0 && matches!(w.center, Center::Database | Center::Web) { w.db_ask_remote_store(false); } if w.center == Center::Docker { w.dk_refresh(false); } if w.chat.dirty { w.chat.dirty = false; Some(crate::ui::chat::logic::slim_saved(&w.saved)) } else { None } }) else { break };
                 if let Some(s) = snapshot { let f = file.clone(); cx.background_executor().spawn(async move { store::save_to(&f, &s) }).await; }
             }
         }).detach();
@@ -592,7 +592,8 @@ impl Workspace {
                         .on_click(cx.listener(move |w, _, _, cx| { cx.stop_propagation(); w.open_net_dlg(&pn, cx); }))) })
                 .when_some(ren.clone(), |d, inp| d.child(div().w(px(160.)).child(gpui_component::Sizable::xsmall(gpui_component::input::Input::new(&inp)).appearance(false))))
                 // renamed: the folder it stands for on hover
-                .when(ren.is_none() && p.name != folder_name(&p.root), |d| { let root = p.root.clone(); d.tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(root.clone()).build(window, cx)) })
+                // (0.10.0) where it is, in short: "~/Projects/shop", or "Office server: /home/me/api" (a remote tab said nothing)
+                .when(ren.is_none(), |d| { let words = self.root_words(&p.root); d.tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(words.clone()).build(window, cx)) })
                 .when(on, |d| d.child(div().id(SharedString::from(format!("pclose-{close}"))).opacity(0.5).rounded(px(5.)).hover(|s| s.opacity(1.).bg(t.bd2))
                     .child(icon("x", 12., t.mu)).on_click(cx.listener(move |w, _, _, cx| { w.close_project(&close); cx.notify(); }))))
                 // drag a project onto another to put it there, like session tabs
@@ -609,7 +610,7 @@ impl Workspace {
             .child(div().flex().gap(px(4.)).items_center().children(tabs)
                 .child(iconbtn(t).id("open-folder").hover(|s| s.bg(t.hover)).child(icon("plus", 16., t.mu)).on_click(cx.listener(|w, _, _, cx| w.pick_folder(cx))))
                 // the globe: your Macs (menu), or Connect to a Mac
-                .child(div().relative().child(iconbtn(t).id("connect-mac").relative().child(probe("connect-mac")).hover(|s| s.bg(t.hover)).child(icon("globe", 15., t.mu)).tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Connect to a Mac or server…").build(window, cx)).on_click(cx.listener(|w, e: &gpui_kit::ClickEvent, window, cx| { if w.saved.settings.remote_macs.is_empty() { w.open_remote(window, cx); } else { w.remote.menu = !w.remote.menu; if w.remote.menu { w.remote_read_loads(cx); } w.remote.menu_at = Some(e.position()); cx.notify(); } })))))
+                .child(div().relative().child(iconbtn(t).id("connect-mac").relative().child(probe("connect-mac")).hover(|s| s.bg(t.hover)).child(icon("globe", 15., t.mu)).tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Machines: open a folder on another Mac or server").build(window, cx)).on_click(cx.listener(|w, e: &gpui_kit::ClickEvent, window, cx| { if w.saved.settings.remote_macs.is_empty() { w.open_remote(window, cx); } else { w.remote.menu = !w.remote.menu; if w.remote.menu { w.remote_read_loads(cx); } w.remote.menu_at = Some(e.position()); cx.notify(); } })))))
             .child(div().flex_1().h_full())
             .child(iconbtn(t).id("run").hover(|s| s.bg(t.hover)).child(icon("play", 15., t.green)).on_click(cx.listener(|w, _, window, cx| w.open_overlay("run", window, cx))))
             .child(div().id("search-pill").h(px(32.)).w(px(280.)).rounded(px(10.)).bg(t.island).border_1().border_color(t.bd).text_color(t.mu)
@@ -632,9 +633,9 @@ impl Workspace {
         let files_btn = self.saved.layout.claude_dock == "side" && self.project().is_some_and(|p| !p.tabs.is_empty());
         let files_on = !(self.show_claude && self.saved.layout.claude_max) && self.center == Center::Editor;
         div().w(px(44.)).mr(px(8.)).flex_none().flex().flex_col().gap(px(4.)).items_center().pt(px(6.))
-            .child(btn("rail-project", tree_on).relative().child(probe("rail-project")).child(icon("folder", 18., if tree_on { t.blue } else { t.mu })).on_click(cx.listener(|w, _, _, cx| { if w.center != Center::Editor { w.center = Center::Editor; w.saved.show_tree = true; } else { w.saved.show_tree = !w.saved.show_tree; } w.persist(); cx.notify(); })))
+            .child(btn("rail-project", tree_on).tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Project files (⌘1)").build(window, cx)).relative().child(probe("rail-project")).child(icon("folder", 18., if tree_on { t.blue } else { t.mu })).on_click(cx.listener(|w, _, _, cx| { if w.center != Center::Editor { w.center = Center::Editor; w.saved.show_tree = true; } else { w.saved.show_tree = !w.saved.show_tree; } w.persist(); cx.notify(); })))
             // the open files: hide them all to give Claude the middle, and bring them back (opening a file does too)
-            .when(files_btn, |d| d.child(btn("rail-files", files_on).child(probe("rail-files")).relative().child(icon("files", 18., if files_on { t.blue } else { t.mu })).on_click(cx.listener(|w, _, _, cx| w.toggle_files(cx)))))
+            .when(files_btn, |d| d.child(btn("rail-files", files_on).tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Files").build(window, cx)).child(probe("rail-files")).relative().child(icon("files", 18., if files_on { t.blue } else { t.mu })).on_click(cx.listener(|w, _, _, cx| w.toggle_files(cx)))))
             // Review, with how many files of this project are changed (a quiet badge instead of a card in the chat)
             .child(btn("rail-review", rev_on).relative().child(probe("rail-review")).child(icon("diff", 18., if rev_on { t.blue } else { t.mu }))
                 .when(n_changed > 0, |d| d.child(div().absolute().top(px(2.)).right(px(1.)).min_w(px(16.)).h(px(16.)).px(px(4.)).rounded(px(8.)).bg(t.clay).text_color(t.on_clay).text_size(px(10.)).font_weight(FontWeight::BOLD).flex().items_center().justify_center()
@@ -646,7 +647,8 @@ impl Workspace {
                 .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(if on { "Hide the database tabs" } else { "Show the database tabs" }).build(window, cx))
                 .on_click(cx.listener(|w, _, _, cx| { w.db.hide_tabs = !w.db.hide_tabs; cx.notify(); }))) })
             // Agents: the team, the Inbox, automations (a dot when something needs you)
-            .child({ let (_, needs, review) = self.agents_counts(); let on = self.center == Center::Agents; let n = needs + review;
+            // (0.10.0) with what waits on the machines and This Mac's engine (their last lists)
+            .child({ let (_, needs, review) = self.agents_counts(); let (n2, r2) = self.agents2_counts(); let (needs, review) = (needs + n2, review + r2); let on = self.center == Center::Agents; let n = needs + review;
                 btn("rail-agents", on).relative().child(probe("rail-agents")).child(icon("spark", 18., if on { t.blue } else { t.mu }))
                     .when(n > 0, |d| d.child(div().absolute().top(px(2.)).right(px(1.)).min_w(px(16.)).h(px(16.)).px(px(4.)).rounded(px(8.)).bg(if needs > 0 { t.amber } else { t.clay }).text_color(t.on_clay).text_size(px(10.)).font_weight(FontWeight::BOLD).flex().items_center().justify_center().child(n.to_string())))
                     .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(if needs > 0 { format!("Agents · {needs} need you") } else if review > 0 { format!("Agents · {review} to review") } else { "Agents: team, Inbox, automations".to_string() }).build(window, cx))
@@ -660,11 +662,11 @@ impl Workspace {
                 .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(if on { "Hide the pages" } else { "Show the pages" }).build(window, cx))
                 .on_click(cx.listener(|w, _, _, cx| { w.web.hide_tabs = !w.web.hide_tabs; cx.notify(); }))) })
             .child(btn("rail-db", self.center == Center::Database).relative().child(probe("rail-db")).child(icon("database", 18., if self.center == Center::Database { t.blue } else { t.mu })).tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Databases").build(window, cx)).on_click(cx.listener(|w, _, _, cx| { w.center = if w.center == Center::Database { Center::Editor } else { Center::Database }; cx.notify(); })))
-            .child(btn("rail-claude", self.show_claude).child(claude_mark(20., (!self.show_claude).then_some(t.mu))).on_click(cx.listener(|w, _, _, cx| { w.show_claude = !w.show_claude; cx.notify(); })))
+            .child(btn("rail-claude", self.show_claude).tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Claude (⌘2)").build(window, cx)).child(claude_mark(20., (!self.show_claude).then_some(t.mu))).on_click(cx.listener(|w, _, _, cx| { w.show_claude = !w.show_claude; cx.notify(); })))
             .child(self.debug_rail_btn(t, cx))
-            .child(btn("rail-term", term_on).child(icon("term", 18., if term_on { t.blue } else { t.mu })).on_click(cx.listener(move |w, _, _, cx| { if term_on { w.show_term = false; } else if w.proj_terms().next().is_none() { w.open_term(cx); } else { w.show_term = true; } cx.notify(); })))
+            .child(btn("rail-term", term_on).tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Terminal").build(window, cx)).child(icon("term", 18., if term_on { t.blue } else { t.mu })).on_click(cx.listener(move |w, _, _, cx| { if term_on { w.show_term = false; } else if w.proj_terms().next().is_none() { w.open_term(cx); } else { w.show_term = true; } cx.notify(); })))
             .child(div().flex_1())
-            .child(btn("rail-settings", false).child(icon("gear", 18., t.mu)).on_click(cx.listener(|w, _, window, cx| w.open_overlay("settings", window, cx))))
+            .child(btn("rail-settings", false).tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Settings (⌘,)").build(window, cx)).child(icon("gear", 18., t.mu)).on_click(cx.listener(|w, _, window, cx| w.open_overlay("settings", window, cx))))
             .into_any_element()
     }
 
@@ -1061,8 +1063,7 @@ impl Render for Workspace {
                 .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .child(item("pm-rename", "Rename…").on_click(cx.listener(move |w, _, window, cx| w.start_proj_rename(&p1, window, cx))))
                 .when(renamed, |d| d.child(item("pm-folder-name", "Use the folder's name").on_click(cx.listener(move |w, _, _, cx| { w.proj_menu = None; w.set_proj_name(&p2, ""); cx.notify(); }))))
-                .child({ let p4 = pid.clone(); item("pm-net", "Network…").on_click(cx.listener(move |w, _, _, cx| w.open_net_dlg(&p4, cx))) })
-                .child({ let p5 = pid.clone(); item("pm-acct", "Claude account…").on_click(cx.listener(move |w, _, _, cx| w.open_acct_dlg(&p5, cx))) })
+                .child({ let p4 = pid.clone(); item("pm-settings", "Project Settings…").on_click(cx.listener(move |w, _, _, cx| w.open_proj_dlg(&p4, cx))) })
                 .child(div().h(px(1.)).my(px(4.)).bg(t.bd))
                 .child(item("pm-close", "Close project").on_click(cx.listener(move |w, _, _, cx| { w.proj_menu = None; w.close_project(&p3); cx.notify(); })))
         });
@@ -1116,8 +1117,7 @@ impl Render for Workspace {
             .children(askpop)
             .children(smenu)
             .children(pmenu)
-            .children(self.net_dlg_view(&t, cx))
-            .children(self.acct_dlg_view(&t, cx))
+            .children(self.proj_dlg_view(&t, cx))
             .children(self.update_card(&t, cx))
             .children(self.cli_card(&t, cx))
             .children(self.remote_ask_card(&t, cx))

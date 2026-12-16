@@ -26,13 +26,24 @@ impl Workspace {
     /// starts it again at the next minute.
     /// Off also pauses its automations (nothing goes on unseen) and makes the sessions it ran sessions of this Mac
     /// again (their folders are on this Mac: a next message resumes them here). On resumes what Off paused.
+    /// (0.10.0) Off does that whether or not the engine is linked at that moment (still starting, just after sleep): it
+    /// connects and waits for it, pauses its automations, stops the sessions it still runs for this Mac's projects
+    /// (never two Claudes in one conversation), and only then hands those sessions back (`engine_off_tick`). If the
+    /// engine cannot be reached, the window says so.
     pub fn engine_switched(&mut self) {
         if self.saved.settings.engine_off {
-            if let Some(id) = localengine::id() {
-                let (i2, paused) = (id.clone(), self.engine_online().is_some());
-                std::thread::spawn(move || { if paused { let _ = remote::call(&remote::join(&i2, "/"), "auto2_pause", serde_json::json!({ "on": true })); } remote::disconnect(&i2); });
-                if paused { self.saved.settings.engine_paused = true; }
-                self.engine_sessions_home(&id);
+            let d = localengine::dir();
+            let known = localengine::id();
+            let id = known.clone().or_else(|| (localengine::used_in(&d) || localengine::running_in(&d)).then(|| localengine::id_in(&d)));
+            if let Some(id) = id {
+                // nothing runs: nothing to pause or stop (its sessions are this Mac's again at once)
+                if known.is_none() && !localengine::running_in(&d) { self.engine_sessions_home(&id); }
+                else {
+                    self.saved.settings.engine_paused = true;
+                    let roots: Vec<String> = self.saved.projects.iter().filter(|p| !remote::is_remote(&p.root)).map(|p| p.root.clone()).collect();
+                    let i2 = id.clone();
+                    std::thread::spawn(move || { let r = localengine::off_now(&i2, &roots); *OFF_DONE.lock().unwrap_or_else(|e| e.into_inner()) = Some((i2, r)); });
+                }
             }
             localengine::set_id(None);
         } else if let Some(id) = localengine::id().or_else(|| localengine::used_in(&localengine::dir()).then(|| localengine::id_in(&localengine::dir()))) {
@@ -42,6 +53,16 @@ impl Workspace {
             }
         }
         self.persist();
+    }
+    /// (0.10.0) Off finished in the background: the engine's sessions become this Mac's own now that the engine no
+    /// longer runs them (or the window says why it could not reach it).
+    pub fn engine_off_tick(&mut self, cx: &mut Context<Self>) {
+        let Some((id, r)) = OFF_DONE.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
+        match r {
+            Ok(n) => { self.engine_sessions_home(&id); if n > 0 { self.flash(&format!("Stopped {n} background session{}: they go on here", if n == 1 { "" } else { "s" }), cx); } }
+            Err(e) => { self.saved.settings.engine_paused = false; self.flash(&e, cx); }
+        }
+        self.persist(); cx.notify();
     }
     /// The engine's sessions in projects on this Mac become this Mac's own (`tern://<engine>/a/b` → `/a/b`).
     pub fn engine_sessions_home(&mut self, id: &str) {
@@ -85,6 +106,7 @@ impl Workspace {
     }
     /// The engine's sessions of this Mac's open project (runs, their reviewers, automations): shown in it.
     pub fn engine_sessions_tick(&mut self, cx: &mut Context<Self>) {
+        self.engine_off_tick(cx);
         let Some(root) = self.project().map(|p| p.root.clone()) else { return };
         let Some(er) = self.engine_root(&root) else { return };
         let now = crate::core::claude::now_ms();
@@ -93,6 +115,8 @@ impl Workspace {
     }
 }
 
+/// (0.10.0) What "Run this Mac's tasks in the background" Off did, once done: (engine, sessions stopped or why not).
+static OFF_DONE: std::sync::Mutex<Option<(String, Result<usize, String>)>> = std::sync::Mutex::new(None);
 /// The project a machine's root belongs to in this window: this Mac's engine's root is the project on this Mac.
 pub fn target_root(root: &str) -> String {
     match remote::split(root) { Some((id, host)) if localengine::is_engine(id) => host.to_string(), _ => root.to_string() }

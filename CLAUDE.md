@@ -112,6 +112,10 @@ bug is reported and fixed, add it to the list in the same change.
   ⌘ keys, Edit menu, Trash, Finder), browsers (tabs with a +, address bar that searches, star, ⌘T / ⌘L / ⌘F),
   PhpStorm / VS Code (file tree, editor), Safari, DBeaver. Never invent a new way for something that already has a
   standard one; add features on top of it, so it stays easy.
+- **Show, don't explain (UX rule).** Good UI is understood at a glance from short, plain labels (1–4 words). Never fix
+  confusion by adding sentences: fix the structure instead (grouping, categories, a popup for a setup, a good default).
+  A help line only where a newcomer would truly be stuck, and short. Judge a screen by a newcomer's eyes (screenshot +
+  a task), not by knowing the code.
 - Match the web-view app's behaviour unless the change is an improvement; no feature may get worse.
 - Stability over features: test with real data before calling something done.
 - **Never rely on the maintainer's Mac (rule for code and tests).** People's Macs differ (shell files, PATH, Homebrew or

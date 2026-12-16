@@ -95,6 +95,32 @@ pub fn wait_ready(id: &str, secs: u64) -> bool {
     for _ in 0..secs * 5 { if super::link(id).ok().is_some_and(|l| l.state().online() && l.has("agents2")) { return true } std::thread::sleep(std::time::Duration::from_millis(200)); }
     false
 }
+/// (0.10.0) "Run this Mac's tasks in the background" Off, away from the window: reach the engine (it may still be starting, or its link just dropped), pause its
+/// automations, stop every session it runs for these projects of this Mac, then let it go. Tried for a minute and a half.
+pub fn off_now(id: &str, roots: &[String]) -> Result<usize, String> {
+    let root = super::join(id, "/");
+    for _ in 0..3 {
+        super::reconnect(id);
+        // not running (it ended meanwhile): nothing goes on there
+        if !wait_ready(id, 30) { if !running_in(&dir()) { super::disconnect(id); return Ok(0) } continue }
+        if super::call(&root, "auto2_pause", serde_json::json!({ "on": true })).is_err() { continue }
+        let mut stopped = 0;
+        for r in roots {
+            let Ok(v) = super::call(&root, "sessions", serde_json::json!({ "root": r })) else { continue };
+            for e in v.as_array().into_iter().flatten().filter(|e| e["running"] == true) {
+                let Some(sid) = e["sid"].as_str() else { continue };
+                // the window's own join of it ends too (a next message starts it here, not there)
+                super::session_stop(sid);
+                if let Ok(l) = super::link(id) { super::rt().block_on(l.stop(sid)); stopped += 1; }
+            }
+        }
+        super::disconnect(id);
+        return Ok(stopped)
+    }
+    super::disconnect(id);
+    Err("Tern's engine on this Mac did not answer: its automations may still run. Turn background tasks On, then Off again.".into())
+}
+
 /// The window: make sure this Mac's engine runs (started if not; restarted on this version once it is idle if it runs
 /// an older one), and that this window knows where to reach it. Quick when it runs already.
 pub fn ensure() -> Result<String, String> {

@@ -163,6 +163,28 @@ pub fn settings_json(exe: &str, dir: &Path) -> String {
 }
 
 /// The command line that starts the interactive CLI (run through the login shell, like a terminal tab).
+/// (0.10.0) `cmdline` with each of `names` set again from its copy TERN_SET_<name> right before claude starts (the
+/// copies taken away from claude). Only names, never values, on the command line.
+pub fn set_again<'a>(cmdline: String, names: impl Iterator<Item = &'a str>) -> String {
+    let names: Vec<&str> = names.collect();
+    if names.is_empty() { return cmdline }
+    // (0.10.0) what the person's own files set is not lost: a proxy Tern's replaced is put back for Claude's commands
+    // when they use this computer's network (TERN_OWN_<name>, read by Tern's wrapper), and their own
+    // CLAUDE_CODE_SHELL_PREFIX still runs after Tern's wrapper (TERN_PREV_PREFIX)
+    let mut keep = String::new();
+    if names.contains(&"TERN_NET_DIRECT") {
+        for k in names.iter().filter(|k| matches!(**k, "HTTPS_PROXY" | "https_proxy" | "HTTP_PROXY" | "http_proxy" | "ALL_PROXY" | "all_proxy" | "NO_PROXY" | "no_proxy")) {
+            keep.push_str(&format!("if [ \"${{{k}-}}\" != \"$TERN_SET_{k}\" ] && [ -z \"${{TERN_OWN_{k}-}}\" ]; then export TERN_OWN_{k}=\"${{{k}-}}\"; fi; "));
+        }
+    }
+    let prefix = names.contains(&"CLAUDE_CODE_SHELL_PREFIX");
+    if prefix { keep.push_str("case \"${CLAUDE_CODE_SHELL_PREFIX-}\" in \"\"|\"$TERN_SET_CLAUDE_CODE_SHELL_PREFIX\"|*/.tern/claude-shell.sh) tern_pp= ;; *) tern_pp=\"$CLAUDE_CODE_SHELL_PREFIX\" ;; esac; "); }
+    let exports: String = names.iter().map(|k| format!("export {k}=\"$TERN_SET_{k}\"; ")).collect();
+    let prev = if prefix { "if [ -n \"$tern_pp\" ]; then export TERN_PREV_PREFIX=\"$tern_pp\"; fi; " } else { "" };
+    let drop: String = names.iter().map(|k| format!("-u TERN_SET_{k} ")).collect();
+    let rest = cmdline.strip_prefix("/usr/bin/env ").map(str::to_string).unwrap_or(cmdline);
+    format!("{keep}{exports}{prev}/usr/bin/env {drop}{rest}")
+}
 pub fn cli_command(claude: &str, settings: &str, session: &Sess) -> String {
     let mut a: Vec<String> = vec![shq(claude)];
     match &session.resume {
@@ -539,12 +561,19 @@ impl Eng {
                         tap_stop = Some(t.stop);
                         // live streaming's proxy carries Claude's traffic on to the machine: not the machine's proxy directly
                         net_env.retain(|(k, _)| !matches!(k.as_str(), "HTTPS_PROXY" | "https_proxy"));
+                        // (0.10.0) and Claude's commands on this computer's network leave it out too (it is Tern's)
+                        for (k, v) in net_env.iter_mut() { if k == "TERN_NET_PROXY" { v.push_str(&format!(" 127.0.0.1:{}", t.port)); } }
                     }
                     Err(e) => tap_note = Some(format!("Live streaming is off ({e}); the chat shows each step when it is done")),
                 }
             }
         }
         drop(tx);
+        // (0.10.0) the login shell runs the person's own files (.zshrc…) before claude starts, and one that exports
+        // ANTHROPIC_API_KEY, HTTPS_PROXY or CLAUDE_CODE_SHELL_PREFIX would win over the project's account and network
+        // (and the Stream engine would use another account than the CLI one). So each is set again right before claude,
+        // from a copy under a name of Tern's own: only names on the command line, never a value.
+        let cmdline = set_again(cmdline, net_env.iter().chain(tap_env.iter()).map(|(k, _)| k.as_str()));
         let pair = native_pty_system().openpty(PtySize { rows: 45, cols: 140, pixel_width: 0, pixel_height: 0 }).map_err(|e| e.to_string())?;
         let shell = std::env::var("SHELL").unwrap_or_else(|_| if cfg!(target_os = "macos") { "/bin/zsh".into() } else { "/bin/bash".into() });
         let mut cmd = CommandBuilder::new(shell);
@@ -552,7 +581,7 @@ impl Eng {
         cmd.cwd(&s.cwd);
         cmd.env("TERM", "xterm-256color");
         cmd.env("PATH", crate::extras::full_path());
-        for (k, v) in net_env.iter().chain(tap_env.iter()) { cmd.env(k, v); }
+        for (k, v) in net_env.iter().chain(tap_env.iter()) { cmd.env(k, v); cmd.env(format!("TERN_SET_{k}"), v); }
         let mut child = pair.slave.spawn_command(cmd).map_err(|e| format!("Could not start claude: {e}"))?;
         if let Some(pid) = child.process_id() { let _ = fs::write(dir.join("pid"), pid.to_string()); }
         drop(pair.slave);
@@ -1092,6 +1121,30 @@ mod tests {
         assert_eq!(st["tui"], "default", "the classic renderer (the settings file calls it default; \"classic\" is refused and the whole file skipped), so the CLI view scrolls with its own scrollback");
     }
 
+    /// (0.10.0) The person's shell files run before claude in the CLI engine's login shell: one exporting an API key or
+    /// a proxy must not win over the project's account and network.
+    #[test]
+    fn the_projects_variables_win_over_the_persons_shell_files() {
+        let line = set_again("/usr/bin/env -u CLAUDE_CODE_OAUTH_TOKEN /bin/sh -c 'printf \"%s|%s|%s\" \"$ANTHROPIC_API_KEY\" \"$HTTPS_PROXY\" \"$TERN_SET_ANTHROPIC_API_KEY\"'".into(), ["ANTHROPIC_API_KEY", "HTTPS_PROXY"].into_iter());
+        // what a .zshrc would do, then Tern's line
+        let o = std::process::Command::new("/bin/sh").arg("-c").arg(format!("export ANTHROPIC_API_KEY=from-zshrc HTTPS_PROXY=http://theirs; {line}"))
+            .env("TERN_SET_ANTHROPIC_API_KEY", "sk-project").env("TERN_SET_HTTPS_PROXY", "http://127.0.0.1:7").env("CLAUDE_CODE_OAUTH_TOKEN", "x").output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&o.stdout), "sk-project|http://127.0.0.1:7|", "the project's values, and the copies gone");
+        assert!(!line.contains("sk-project"), "never a value on the command line");
+    }
+    /// (0.10.0) A company proxy or a CLAUDE_CODE_SHELL_PREFIX from the person's shell files is kept for Claude's
+    /// commands (the wrapper puts the proxy back and runs the prefix after itself), while claude gets Tern's values.
+    #[test]
+    fn the_persons_own_proxy_and_prefix_from_shell_files_are_kept_for_commands() {
+        let names = ["HTTPS_PROXY", "CLAUDE_CODE_SHELL_PREFIX", "TERN_NET_DIRECT"];
+        let line = set_again("/bin/sh -c 'printf \"%s|%s|%s|%s\" \"$HTTPS_PROXY\" \"$TERN_OWN_HTTPS_PROXY\" \"$CLAUDE_CODE_SHELL_PREFIX\" \"$TERN_PREV_PREFIX\"'".into(), names.into_iter());
+        let run = |profile: &str| { let o = std::process::Command::new("/bin/sh").arg("-c").arg(format!("{profile}{line}"))
+            .env("TERN_SET_HTTPS_PROXY", "http://127.0.0.1:7").env("TERN_SET_CLAUDE_CODE_SHELL_PREFIX", "/h/.tern/claude-shell.sh").env("TERN_SET_TERN_NET_DIRECT", "1")
+            .env("HTTPS_PROXY", "http://127.0.0.1:7").env("CLAUDE_CODE_SHELL_PREFIX", "/h/.tern/claude-shell.sh").env_remove("TERN_OWN_HTTPS_PROXY").env_remove("TERN_PREV_PREFIX").output().unwrap();
+            String::from_utf8_lossy(&o.stdout).to_string() };
+        assert_eq!(run("export HTTPS_PROXY=http://corp:8080 CLAUDE_CODE_SHELL_PREFIX='/usr/bin/log -v'; "), "http://127.0.0.1:7|http://corp:8080|/h/.tern/claude-shell.sh|/usr/bin/log -v");
+        assert_eq!(run(""), "http://127.0.0.1:7||/h/.tern/claude-shell.sh|", "nothing of their own: nothing kept");
+    }
     #[test]
     fn the_tailer_only_returns_complete_lines() {
         let p = std::env::temp_dir().join(format!("tern-tail-{}", nanos()));

@@ -29,7 +29,7 @@ Tern's Docker view shows the containers, images, volumes and networks of several
 
 ## Place overview (right side)
 
-- "Reading Docker…" while loading; on error the message plus "Tern uses the docker command of that place: Colima, OrbStack or Docker Desktop on a Mac, Docker on a server."
+- (0.10.0) "Reading Docker…" while loading; when it cannot be read: "Docker isn't running" (This Mac) or "Docker isn't reachable there", with "Open OrbStack" / "Open Docker Desktop" (when installed), "Start Colima" (in a terminal tab), "Try again", and the error itself in small print. The place's row says "not reached" (once). Before 0.10.0: the message plus "Tern uses the docker command of that place: Colima, OrbStack or Docker Desktop on a Mac, Docker on a server."
 - Segments "Containers N", "Images N", "Volumes N", "Networks N"; "Docker <version>" on the right.
 - Containers: NAME, IMAGE, STATUS (Docker's text, e.g. "Up 2 minutes"), PORTS (published only, "8080→80"), CPU, MEMORY (used part). Click a row for details.
 - Images: REPOSITORY, TAG, SIZE, CREATED, USED BY ("N containers" or "—"). "Remove" asks "Remove image repo:tag?" ("Containers using it must be removed first. It can be pulled again later.") and runs `docker rmi`.
@@ -69,7 +69,7 @@ Tern's Docker view shows the containers, images, volumes and networks of several
 ## What Claude may do (panel footer)
 
 - "Claude may see containers and logs": on / off, default on. Off: every Docker tool returns "Not allowed: the user has not let you use Docker (Tern: Docker → Claude may see containers and logs)."
-- "Claude may run commands, start, stop": "Off" / "Ask" / "Auto", default "Ask". Covers docker_exec and docker_action. Off: "Not allowed: the user has not let you run commands or start / stop containers (Tern: Docker → Off / Ask / Auto)." (Claude Code may still show its permission card first.) Ask: Claude Code's permission card in the chat. Auto: Tern answers that card itself, no question; the chat shows one quiet "Allowed without asking…" line.
+- "Claude may run commands, start, stop": "Off" / "Ask" / "Auto", default "Ask". Covers docker_exec and docker_action. Off: "Not allowed: the user has not let you run commands or start / stop containers (Tern: Docker → Off / Ask / Auto)." Ask (0.10.0): Tern itself holds the call and shows its own Allow / Deny card in that session's chat, in every permission mode (also Auto and "skip permissions"; Claude Code does not ask about these two tools, so there is one question); Deny answers Claude "The user said no…"; with no Tern window showing the session (a server with the laptop closed) the call is not run and Claude is told why. Auto: runs with no question. The switch is the one of the machine the session's Claude runs on (its own project's), never that of the project in view.
 - Saved at once in the databases.json of the Mac Claude runs on (key "dockerAllow") and valid for every window and project there. Not per project. In a local project that is this Mac; in a remote project the switches show and edit the other Mac's settings (where Claude runs), and Tern's Auto answer reads the same.
 
 ## Claude's Docker tools

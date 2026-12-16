@@ -909,7 +909,8 @@ fn settings_rows_hold_their_text(cx: &mut TestAppContext, width: f32) {
     cx.update(|cx| ws.update(cx, |w, cx| { if let Some(o) = w.overlay.as_mut() { o.tab = "runtimes".into(); } cx.notify(); }));
     clear_probes(); frame(cx, h);
     let long = get("set-hint:Build memory");
-    assert!(long.size.height >= one_line * 1.8, "the long Build memory hint wraps and its box holds both lines: {long:?} vs one line {one_line:?}");
+    // (0.10.0) the hints are short now (one line at most widths): the guard is that a hint never spills into the next row
+    assert!(long.size.height >= one_line * 0.9, "the hint has its own line: {long:?} vs one line {one_line:?}");
     // and the next row starts below it
     let next = get("set-ctl:Parallel builds");
     assert!(next.origin.y >= long.origin.y + long.size.height - px(1.), "the next row starts below the wrapped hint: {next:?} after {long:?}");
@@ -2277,7 +2278,7 @@ fn a_server_is_installed_over_ssh_and_connected(cx: &mut TestAppContext) {
     frame(cx, h);
     click(cx, h, "connect-mac");
     frame(cx, h);
-    click(cx, h, "rc-ssh");
+    click(cx, h, "rc-tab-ssh");
     let si = cx.read(|cx| ws.read(cx).remote.dlg.as_ref().unwrap().ssh.clone());
     cx.update_window(h, |_, window, cx| si.update(cx, |s, cx| s.set_value("dev@localhost", window, cx))).unwrap();
     frame(cx, h);
@@ -2316,7 +2317,7 @@ fn a_codespace_is_started_set_up_and_connected_in_one_tap(cx: &mut TestAppContex
     frame(cx, h);
     click(cx, h, "connect-mac");
     frame(cx, h);
-    click(cx, h, "rc-cs");
+    click(cx, h, "rc-tab-cs");
     wait_for(cx, h, "the codespaces", |cx| cx.read(|cx| ws.read(cx).remote.dlg.as_ref().and_then(|d| d.cs.as_ref()).is_some_and(|c| c.list.as_ref().is_some_and(|l| l.as_ref().is_ok_and(|v| v.len() == 1)))));
     frame(cx, h);
     rc_into_view(cx, h, "rc-cs-go-0");
@@ -2358,7 +2359,7 @@ fn signing_in_with_github_shows_the_code_and_keeps_the_token(cx: &mut TestAppCon
     frame(cx, h);
     click(cx, h, "connect-mac");
     frame(cx, h);
-    click(cx, h, "rc-cs");
+    click(cx, h, "rc-tab-cs");
     frame(cx, h);
     rc_into_view(cx, h, "rc-gh-in");
     click(cx, h, "rc-gh-in");
@@ -2395,7 +2396,7 @@ fn a_revoked_github_sign_in_offers_signing_in_again(cx: &mut TestAppContext) {
     frame(cx, h);
     click(cx, h, "connect-mac");
     frame(cx, h);
-    click(cx, h, "rc-cs");
+    click(cx, h, "rc-tab-cs");
     wait_for(cx, h, "the refusal", |cx| cx.read(|cx| ws.read(cx).remote.dlg.as_ref().and_then(|d| d.cs.as_ref()).is_some_and(|c| !c.signed_in)));
     frame(cx, h);
     let button = crate::ui::kit::PROBES.with(|p| p.borrow().get("rc-gh-in").is_some());
@@ -3414,6 +3415,81 @@ fn claudes_tern_tools_answer_from_the_window(cx: &mut TestAppContext) {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// (0.10.0) A worktree session of a project the user is not looking at: Tern's tools answer for its own project (they
+/// refused it as "not one of this window's projects", or acted on the project in view), its Run tasks are listed
+/// without asking the user to switch, and a folder of no open project is refused plainly.
+#[gpui_kit::test]
+fn tools_answer_a_worktree_session_of_a_project_not_in_view(cx: &mut TestAppContext) {
+    let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut st, root) = files_state("tools-wt");
+    std::fs::write(format!("{root}/package.json"), r#"{"name":"t","scripts":{"hello":"echo hi"}}"#).unwrap();
+    std::fs::create_dir_all(format!("{root}/.git/worktrees/w1")).unwrap();
+    let wt = std::env::temp_dir().join(format!("tern-files-tools-wt-w1-{}", std::process::id())); let _ = std::fs::remove_dir_all(&wt);
+    std::fs::create_dir_all(wt.join("src")).unwrap(); std::fs::write(wt.join(".git"), format!("gitdir: {root}/.git/worktrees/w1\n")).unwrap();
+    let other = std::env::temp_dir().join(format!("tern-files-tools-wt-other-{}", std::process::id())); std::fs::create_dir_all(&other).unwrap();
+    let mut o = st["projects"][0].clone(); o["id"] = json!("o"); o["name"] = json!("other"); o["root"] = json!(other.to_string_lossy()); o["sessions"] = json!([]); o["panes"] = json!([]); o["activeSession"] = json!(null);
+    st["projects"].as_array_mut().unwrap().push(o); st["activeId"] = json!("o");
+    let (h, ws) = open(cx, st);
+    frame(cx, h);
+    let _ = crate::core::remote::take_ui();
+    let ask = |cx: &mut TestAppContext, tool: &str, cwd: String, args: serde_json::Value| -> Result<String, String> {
+        let mut a = args; a["_cwd"] = json!(cwd);
+        let t = tool.to_string();
+        let th = std::thread::spawn(move || crate::core::remote::rt().block_on(crate::core::db::mcp::ask_window(&t, &a, 40)));
+        for _ in 0..1500 {
+            cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.pump_remote(window, cx))).unwrap();
+            cx.executor().advance_clock(std::time::Duration::from_millis(250));
+            cx.run_until_parked();
+            if th.is_finished() { break }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        th.join().unwrap()
+    };
+    let wts = wt.join("src").to_string_lossy().to_string();
+    let v = ask(cx, "tern_view", wts.clone(), json!({})).unwrap();
+    assert!(v.contains("project proj") && v.contains("looking at another project"), "the worktree's own project: {v}");
+    let tasks = ask(cx, "tern_tasks", wts.clone(), json!({})).unwrap();
+    assert!(tasks.contains("hello"), "listed without switching the user: {tasks}");
+    assert_eq!(cx.read(|cx| ws.read(cx).saved.active_id.clone()), Some("o".into()), "the user stays where they are");
+    let e = ask(cx, "tern_view", std::env::temp_dir().join("tern-nowhere").to_string_lossy().to_string(), json!({})).unwrap_err();
+    assert!(e.contains("none of the projects"), "{e}");
+    let _ = std::fs::remove_dir_all(&root); let _ = std::fs::remove_dir_all(&wt); let _ = std::fs::remove_dir_all(&other);
+}
+
+/// (0.10.0) Docker set to Ask means asked first, whatever the session's mode: Claude Code lets docker_exec /
+/// docker_action through without its own question (no question in Auto or "skip permissions"), and Tern holds the call
+/// and shows its own Allow / Deny card in the session's chat; the answer goes back to the waiting tool.
+#[gpui_kit::test]
+fn docker_ask_holds_the_call_and_asks_in_the_chat(cx: &mut TestAppContext) {
+    let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let args = crate::core::db::mcp::session_args("/bin/tern", true, "s");
+    let allowed = args.iter().position(|x| x == "--allowedTools").map(|i| args[i + 1].clone()).unwrap_or_default();
+    assert!(allowed.contains("mcp__tern-db__docker_exec") && allowed.contains("mcp__tern-db__docker_action"), "Tern asks itself, Claude Code does not: {allowed}");
+    // (0.10.0) a database change too: "Ask" must ask in every permission mode, so Tern asks (db_execute holds the call)
+    assert!(allowed.contains("mcp__tern-db__db_execute"), "{allowed}");
+    let (st, root) = files_state("docker-ask");
+    let (h, ws) = open(cx, st);
+    frame(cx, h);
+    let _ = crate::core::remote::take_ui();
+    for (answer, want) in [("allow", "allow"), ("deny", "deny")] {
+        let a = json!({"tool": "mcp__tern-db__docker_action", "input": {"container": "shop-db", "action": "restart"}, "_sid": "s", "_cwd": root.clone()});
+        let th = std::thread::spawn(move || crate::core::remote::rt().block_on(crate::core::db::mcp::ask_window("tern_docker_ask", &a, 40)));
+        let mut rid = None;
+        for _ in 0..500 {
+            cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.pump_remote(window, cx))).unwrap();
+            cx.run_until_parked();
+            rid = cx.read(|cx| ws.read(cx).sess("s").and_then(|s| s.convo.msgs.iter().find_map(|m| match m { crate::core::claude::Msg::Perm { id, state: crate::core::claude::PermState::Pending, tool, .. } if id.starts_with("tern-dk-") && tool.ends_with("docker_action") => Some(id.clone()), _ => None })));
+            if rid.is_some() { break }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let rid = rid.expect("Tern's own card in the session's chat");
+        assert_eq!(cx.read(|cx| ws.read(cx).sess("s").map(|s| s.convo.status)), Some(crate::core::session::Status::Waiting));
+        cx.update(|cx| ws.update(cx, |w, cx| w.answer_card("s", &rid, Some(answer), None, None, cx)));
+        assert_eq!(th.join().unwrap().as_deref(), Ok(want), "the waiting tool gets the answer");
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 // ---------------------------------------------------------------- Agents: team, Inbox, automations
 
 fn agents_state(name: &str) -> (serde_json::Value, String) {
@@ -3498,6 +3574,29 @@ fn a_manager_hands_out_tasks_and_reports_come_back(cx: &mut TestAppContext) {
     assert!(p.inbox.iter().any(|i| i.title.contains("Fix login") && i.summary.contains("Empty passwords") && i.state == "new"), "the new report is in the Inbox, as the same work going on");
     assert!(user_msgs(cx, "s-mgr").iter().any(|t| t.contains("Empty passwords")), "and back at the manager");
     let _ = std::fs::remove_dir_all(&root);
+}
+
+/// (0.10.0) A window automation of a project the user closed does not open its tab again (it came back at every run):
+/// the run fails with "<project> is closed in Tern: open it to run this automation", and no project is added.
+#[gpui_kit::test]
+fn an_automation_does_not_reopen_a_closed_project(cx: &mut TestAppContext) {
+    let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    unsafe { std::env::set_var("TERN_AUTOMATION_FAKE", "YES - it is a bug"); }
+    let (st, _root) = agents_state("auto-closed");
+    let (h, ws) = open(cx, st);
+    frame(cx, h);
+    let closed = std::env::temp_dir().join(format!("tern-auto-closed-shop-{}", std::process::id())); std::fs::create_dir_all(&closed).unwrap();
+    let a: crate::core::automation::Automation = serde_json::from_value(json!({"id": "auc", "name": "Nightly", "enabled": true, "project": closed.to_string_lossy(), "trigger": {"kind": "manual"},
+        "steps": [{"kind": "session", "title": "Night worker", "model": "sonnet", "worktree": false}]})).unwrap();
+    cx.update(|cx| ws.update(cx, |w, cx| { w.auto_save(a, cx); }));
+    let before = cx.read(|cx| ws.read(cx).saved.projects.len());
+    let _ = cx.update(|cx| ws.update(cx, |w, cx| w.auto_start("auc", crate::core::automation::Item { id: "n1".into(), title: "Now".into(), ..Default::default() }, false, cx)));
+    for _ in 0..100 { cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.pump_remote(window, cx))).unwrap(); if cx.read(|cx| ws.read(cx).saved.automations.iter().find(|a| a.id == "auc").is_some_and(|a| a.runs.first().is_some_and(|r| r.status == "failed"))) { break } std::thread::sleep(std::time::Duration::from_millis(20)); }
+    let run = cx.read(|cx| ws.read(cx).saved.automations.iter().find(|a| a.id == "auc").unwrap().runs[0].clone());
+    assert_eq!(run.status, "failed", "{:?}", run.log);
+    assert!(run.log.iter().any(|l| l.contains("is closed in Tern: open it to run this automation")), "{:?}", run.log);
+    assert_eq!(cx.read(|cx| ws.read(cx).saved.projects.len()), before, "no project tab opened for it");
+    let _ = std::fs::remove_dir_all(&closed);
 }
 
 /// An automation's run goes through its steps: Decide (Claude says yes), a new session, the task handed over, its
@@ -5085,7 +5184,7 @@ fn review_067_a_wrong_ssh_password_is_said_to_be_wrong(cx: &mut TestAppContext) 
     frame(cx, h);
     click(cx, h, "connect-mac");
     frame(cx, h);
-    click(cx, h, "rc-ssh");
+    click(cx, h, "rc-tab-ssh");
     let (si, pi) = cx.read(|cx| { let d = ws.read(cx).remote.dlg.as_ref().unwrap(); (d.ssh.clone(), d.ssh_pw.clone()) });
     cx.update_window(h, |_, window, cx| si.update(cx, |s, cx| s.set_value("dev@localhost", window, cx))).unwrap();
     frame(cx, h);
@@ -5135,7 +5234,7 @@ fn review_067_a_new_codespace_is_remembered_with_its_own_idle_time(cx: &mut Test
     frame(cx, h);
     click(cx, h, "connect-mac");
     frame(cx, h);
-    click(cx, h, "rc-cs");
+    click(cx, h, "rc-tab-cs");
     wait_for(cx, h, "the codespaces", |cx| cx.read(|cx| ws.read(cx).remote.dlg.as_ref().and_then(|d| d.cs.as_ref()).is_some_and(|c| c.list.is_some())));
     let repo = cx.read(|cx| ws.read(cx).remote.dlg.as_ref().unwrap().cs.as_ref().unwrap().repo.clone());
     cx.update_window(h, |_, window, cx| repo.update(cx, |s, cx| s.set_value("octo/shop", window, cx))).unwrap();
@@ -5190,7 +5289,7 @@ fn review_067_the_connect_dialog_keeps_its_buttons_in_reach(cx: &mut TestAppCont
     frame(cx, h);
     click(cx, h, "connect-mac");
     frame(cx, h);
-    click(cx, h, "rc-cs");
+    click(cx, h, "rc-tab-cs");
     wait_for(cx, h, "the codespaces", |cx| cx.read(|cx| ws.read(cx).remote.dlg.as_ref().and_then(|d| d.cs.as_ref()).is_some_and(|c| c.list.as_ref().is_some_and(|l| l.as_ref().is_ok_and(|v| v.len() == n)))));
     frame(cx, h);
     let get = |k: &str| crate::ui::kit::PROBES.with(|p| p.borrow().get(k).copied());
@@ -5204,13 +5303,16 @@ fn review_067_the_connect_dialog_keeps_its_buttons_in_reach(cx: &mut TestAppCont
     let (top, edge) = (f32::from(dlg.origin.y), f32::from(dlg.origin.y + dlg.size.height));
     assert!(edge <= win_h, "the dialog ends at {edge}, below the {win_h}-point window");
     // Cancel and Connect: in reach as it is drawn
-    for (name, b) in [("Cancel", cancel), ("Connect", go)] {
+    // (0.10.0) Connect belongs to the Mac or Tern Server tab; a codespace connects with its own button
+    let _ = go;
+    for (name, b) in [("Cancel", cancel)] {
         let y = bottom(b).unwrap_or_else(|| panic!("{name} is not drawn at all"));
         assert!(y <= px(edge + 1.), "{name} ends at y {y:?} with {n} codespaces in a {win_h}-point window: the dialog ends at {edge}");
     }
     // the rest: in reach once the dialog's body is scrolled to it
     let _ = (new, ssh);
-    rv067_reach(cx, h, top, edge, &[("the last codespace's Connect", format!("rc-cs-go-{}", n.saturating_sub(1))), ("Next… (new codespace)", "rc-cs-new".into()), ("Install it over SSH…", "rc-ssh".into())]);
+    // (0.10.0) the SSH install is a tab of its own now (rc-tab-ssh), not a link below the codespaces
+    rv067_reach(cx, h, top, edge, &[("the last codespace's Connect", format!("rc-cs-go-{}", n.saturating_sub(1))), ("Next… (new codespace)", "rc-cs-new".into())]);
     gh_on(None, false);
     // and a row keeps its height (rows squeezed into each other are no better)
     assert!(n == 0 || first.zip(last).is_some_and(|(a, b)| a.size.height >= px(27.) && b.size.height >= px(27.)), "the rows are squeezed: {first:?} {last:?}");
@@ -5224,7 +5326,7 @@ fn review_067_the_connect_dialog_keeps_its_buttons_in_reach_during_an_install(cx
     frame(cx, h);
     click(cx, h, "connect-mac");
     frame(cx, h);
-    click(cx, h, "rc-ssh");
+    click(cx, h, "rc-tab-ssh");
     // TERN_RV067_PLAIN=1: the SSH part as it opens (no password box, no output yet)
     if std::env::var("TERN_RV067_PLAIN").is_err() { cx.update_window(h, |_, _, cx| ws.update(cx, |w, cx| { if let Some(d) = w.remote.dlg.as_mut() { d.ssh_need_pw = true; d.ssh_lines = (0..std::env::var("TERN_RV067_LINES").ok().and_then(|x| x.parse().ok()).unwrap_or(8)).map(|i| format!("line {i} of the install")).collect(); d.err = Some("Wrong password, or this server does not take passwords: try again, or set up an SSH key".into()); } cx.notify(); })).unwrap(); }
     frame(cx, h);
@@ -5235,7 +5337,8 @@ fn review_067_the_connect_dialog_keeps_its_buttons_in_reach_during_an_install(cx
     let dlg = get("rc-dlg").expect("the dialog is drawn");
     let (top, edge) = (f32::from(dlg.origin.y), f32::from(dlg.origin.y + dlg.size.height));
     assert!(edge <= win_h, "the dialog ends at {edge}, below the {win_h}-point window");
-    for (name, b) in [("Cancel", cancel), ("Connect", go)] {
+    let _ = go; // (0.10.0) the SSH tab installs and connects with its own button
+    for (name, b) in [("Cancel", cancel)] {
         let y = b.map(|b| b.origin.y + b.size.height).unwrap_or_else(|| panic!("{name} is not drawn at all"));
         assert!(y <= px(edge + 1.), "{name} ends at y {y:?} in a {win_h}-point window: the dialog ends at {edge}");
     }
@@ -5925,7 +6028,7 @@ fn review_073_the_sign_in_card_is_not_under_the_page(cx: &mut TestAppContext) {
     frame(cx, h);
     click(cx, h, "connect-mac");
     frame(cx, h);
-    click(cx, h, "rc-cs");
+    click(cx, h, "rc-tab-cs");
     frame(cx, h);
     rc_into_view(cx, h, "rc-gh-in");
     click(cx, h, "rc-gh-in");
@@ -6054,7 +6157,7 @@ fn review_073_a_refused_sign_in_on_connect_offers_signing_in_again(cx: &mut Test
     frame(cx, h);
     click(cx, h, "connect-mac");
     frame(cx, h);
-    click(cx, h, "rc-cs");
+    click(cx, h, "rc-tab-cs");
     wait_for(cx, h, "the codespaces", |cx| cx.read(|cx| ws.read(cx).remote.dlg.as_ref().and_then(|d| d.cs.as_ref()).is_some_and(|c| c.list.as_ref().is_some_and(|l| l.is_ok()))));
     frame(cx, h);
     rc_into_view(cx, h, "rc-cs-go-0");
@@ -6264,7 +6367,7 @@ fn cs_dialog(cx: &mut TestAppContext, gh: &std::path::Path) -> (AnyWindowHandle,
     frame(cx, h);
     click(cx, h, "connect-mac");
     frame(cx, h);
-    click(cx, h, "rc-cs");
+    click(cx, h, "rc-tab-cs");
     wait_for(cx, h, "the codespaces", |cx| cx.read(|cx| ws.read(cx).remote.dlg.as_ref().and_then(|d| d.cs.as_ref()).is_some_and(|c| c.list.as_ref().is_some_and(|l| l.is_ok()))));
     frame(cx, h);
     (h, ws)
@@ -6493,7 +6596,7 @@ fn review_074_a_cut_off_list_does_not_delete_the_codespaces_ids(cx: &mut TestApp
     frame(cx, h);
     click(cx, h, "connect-mac");
     frame(cx, h);
-    click(cx, h, "rc-cs");
+    click(cx, h, "rc-tab-cs");
     wait_for(cx, h, "the dialog's answer", |cx| cx.read(|cx| ws.read(cx).remote.dlg.as_ref().and_then(|d| d.cs.as_ref()).is_some_and(|c| c.list.is_some())));
     frame(cx, h);
     let list = cx.read(|cx| ws.read(cx).remote.dlg.as_ref().and_then(|d| d.cs.as_ref()).and_then(|c| c.list.clone())).map(|l| l.map(|v| v.len()));
@@ -6806,7 +6909,7 @@ fn recheck_074_an_id_that_never_answered_does_not_become_the_known_one(cx: &mut 
     frame(cx, h);
     click(cx, h, "rmac-new");
     frame(cx, h);
-    click(cx, h, "rc-cs");
+    click(cx, h, "rc-tab-cs");
     wait_for(cx, h, "the codespaces again", |cx| cx.read(|cx| ws.read(cx).remote.dlg.as_ref().and_then(|d| d.cs.as_ref()).is_some_and(|c| c.list.as_ref().is_some_and(|l| l.is_ok()))));
     frame(cx, h);
     rc_into_view(cx, h, "rc-cs-go-0");
@@ -6899,7 +7002,7 @@ fn recheck_074_a_connected_codespace_stays_in_the_globes_menu_when_the_list_lack
     frame(cx, h);
     click(cx, h, "rmac-new");
     frame(cx, h);
-    click(cx, h, "rc-cs");
+    click(cx, h, "rc-tab-cs");
     wait_for(cx, h, "the list", |cx| cx.read(|cx| ws.read(cx).remote.dlg.as_ref().and_then(|d| d.cs.as_ref()).is_some_and(|c| c.list.is_some())));
     for _ in 0..10 { frame(cx, h); }
     let (left, list) = cx.read(|cx| { let w = ws.read(cx); (w.saved.settings.remote_macs.iter().any(|m| m.id == id), w.remote.dlg.as_ref().and_then(|d| d.cs.as_ref()).and_then(|c| c.list.clone()).map(|l| l.map(|v| v.len()))) });
@@ -7106,7 +7209,7 @@ fn each_server_gets_the_claude_key_chosen_for_it(cx: &mut TestAppContext) {
     let (h, ws) = open(cx, st);
     frame(cx, h);
     cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.open_overlay("settings", window, cx))).unwrap();
-    frame(cx, h); click(cx, h, "set-tab-remote"); frame(cx, h);
+    frame(cx, h); click(cx, h, "set-tab-machines"); frame(cx, h);
     // the server rows are far down Settings → Remote: scrolled to before each tap
     let tap = |cx: &mut TestAppContext, name: &str| {
         let win = cx.update_window(h, |_, window, _| window.viewport_size()).unwrap();
@@ -7125,7 +7228,7 @@ fn each_server_gets_the_claude_key_chosen_for_it(cx: &mut TestAppContext) {
         let (kn, ki) = cx.read(|cx| { let r = &ws.read(cx).remote; (r.key_name_input.clone().unwrap(), r.key_input.clone().unwrap()) });
         cx.update_window(h, |_, window, cx| { kn.update(cx, |s, cx| s.set_value(name.to_string(), window, cx)); ki.update(cx, |s, cx| s.set_value(key.to_string(), window, cx)); }).unwrap();
         frame(cx, h); tap(cx, "acct-add"); frame(cx, h);
-        click(cx, h, "set-tab-remote"); frame(cx, h);
+        click(cx, h, "set-tab-machines"); frame(cx, h);
     };
     add(cx, "Personal UI", "sk-ant-ui-personal");
     add(cx, "Work client UI", "sk-ant-ui-work");
@@ -7150,7 +7253,7 @@ fn each_server_gets_the_claude_key_chosen_for_it(cx: &mut TestAppContext) {
     assert_eq!(eff(cx)[2], ("Client server".into(), Some("Work client UI".into())), "still on its key");
     assert!(cx.read(|cx| ws.read(cx).saved.settings.claude_keys.iter().any(|k| k == "Work client UI")), "not removed while Client server uses it");
     // once nothing uses it, it goes
-    click(cx, h, "set-tab-remote"); frame(cx, h);
+    click(cx, h, "set-tab-machines"); frame(cx, h);
     tap(cx, "rm-srv-2-off"); frame(cx, h);
     click(cx, h, "set-tab-claude"); frame(cx, h);
     tap(cx, "acct-key-del-1"); frame(cx, h);
@@ -7167,7 +7270,7 @@ fn settings_offer_to_restart_sessions_on_the_new_account(cx: &mut TestAppContext
     let (h, ws) = open(cx, state(json!([{"kind":"user","text":"hi"}]), json!({})));
     frame(cx, h);
     cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { w.remote.restart_asks = vec![("e".repeat(64), "Work server".into(), "your key \"Work client\"".into(), 2)]; w.open_overlay("settings", window, cx); })).unwrap();
-    frame(cx, h); click(cx, h, "set-tab-remote"); frame(cx, h);
+    frame(cx, h); click(cx, h, "set-tab-machines"); frame(cx, h);
     assert!(drawn("rm-restart-0") && drawn("rm-restart-yes-0") && drawn("rm-restart-no-0"), "the question and its two answers");
     click(cx, h, "rm-restart-no-0");
     crate::ui::kit::PROBES.with(|p| p.borrow_mut().clear()); frame(cx, h);
@@ -7320,6 +7423,51 @@ fn review_v2_pause_everything_is_in_reach(cx: &mut TestAppContext) {
     frame(cx, h); frame(cx, h);
     assert!(drawn("ag2-a-0"), "the machine's automation is listed");
     assert!(rv2_any("pause"), "no way to stop every automation of the machine by a tap");
+}
+/// (0.10.0) "Pause all" is one switch: it also pauses the automations of the machines this person owns (This Mac's
+/// engine, servers), which went on starting runs while the window said everything was paused; the message says where
+/// it paused and which machines it could not reach. Resume all resumes them.
+#[gpui_kit::test]
+fn pause_all_also_pauses_the_machines_automations(cx: &mut TestAppContext) {
+    let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let home = crate::core::remote::testkit::home("pause-all", "/usr/bin/false");
+    let (st, _root) = agents_state("pause-all");
+    let (h, ws) = open(cx, st);
+    frame(cx, h);
+    let _ = crate::core::remote::link(&home.id);
+    wait_for(cx, h, "connected", |cx| cx.read(|cx| ws.read(cx).remote.states.get(&home.id).is_some_and(|s| s.online())));
+    for _ in 0..50 { if crate::core::remote::link(&home.id).ok().is_some_and(|l| l.has("agents2")) { break } std::thread::sleep(std::time::Duration::from_millis(50)); }
+    let gone = "f".repeat(64);
+    cx.update(|cx| ws.update(cx, |w, cx| {
+        for id in [home.id.clone(), gone.clone()] { w.agents.machines.insert(id, crate::ui::agents2::Machine2 { automations: vec![], connectors: vec![], outbox: vec![], paused: false, hook_port: 47491, member: false }); }
+        w.auto_pause_all(true, cx);
+    }));
+    let inner = home.host.inner_arc();
+    wait_for(cx, h, "the machine paused", |_| crate::core::remote::serverauto2::paused(&inner));
+    wait_for(cx, h, "the message", |cx| cx.read(|cx| ws.read(cx).toast.as_ref().is_some_and(|t| t.contains("not reached"))));
+    let msg = cx.read(|cx| ws.read(cx).toast.clone().unwrap().to_string());
+    assert!(msg.starts_with("Paused: here") && msg.contains("not reached"), "says where it paused and what it could not reach: {msg}");
+    cx.update(|cx| ws.update(cx, |w, cx| w.auto_pause_all(false, cx)));
+    wait_for(cx, h, "the machine resumed", |_| !crate::core::remote::serverauto2::paused(&inner));
+    assert!(!cx.read(|cx| ws.read(cx).saved.automations_paused));
+    crate::core::remote::drop_link(&home.id); crate::core::remote::drop_link(&gone); let _ = crate::core::remote::take_ui();
+}
+/// (0.10.0) The Agents button's number counts what waits on the machines and This Mac's engine too (a run to review, an
+/// outbox card to start): it showed none while an engine automation waited for "Start" for hours.
+#[gpui_kit::test]
+fn the_agents_badge_counts_what_waits_on_the_machines(cx: &mut TestAppContext) {
+    let (st, _root) = agents_state("badge2");
+    let (h, ws) = open(cx, st);
+    frame(cx, h);
+    let o: crate::core::remote::serverauto2::Out = serde_json::from_value(json!({"id": "o1", "automation": "a1", "verb": "reply", "input": {"title": "Card 7"}, "state": "waiting", "note": "From someone: start this?", "created": 1})).unwrap();
+    cx.update(|cx| ws.update(cx, |w, cx| {
+        w.remote.runs.insert("e".repeat(64), vec![rv2_run("r-rev", "review", "Ready (reviewed)")]);
+        w.agents.machines.insert("e".repeat(64), crate::ui::agents2::Machine2 { automations: vec![], connectors: vec![], outbox: vec![o], paused: false, hook_port: 47491, member: false });
+        w.center = crate::ui::shell::Center::Editor; cx.notify();
+    }));
+    frame(cx, h);
+    assert_eq!(cx.read(|cx| ws.read(cx).agents2_counts()), (1, 1), "one needs you, one to review");
+    assert!(drawn("rail-agents"));
 }
 /// Defect: a connector's program is drawn in full on its row (no "…"), so a long path pushes "Try it" out of the
 /// card (REGRESSIONS 1 and 2: long names fit; narrow windows).
@@ -9540,6 +9688,21 @@ fn an_automation_that_acts_for_you_waits_for_your_allow(cx: &mut TestAppContext)
 
 /// (0.9.6) A project's network goes through a machine: right-click its tab → Network…, pick the machine, Save. The tab
 /// says so, the engines see it, and "This computer" takes it back.
+/// (0.10.0) Settings → Network asks each online server whether its members may use its network. A server that cannot
+/// answer was asked again on every frame (each failed answer redrew the page, which asked again): without end.
+#[gpui_kit::test]
+fn settings_network_asks_a_server_that_cannot_answer_once(cx: &mut TestAppContext) {
+    let mut st = state(json!([]), json!({}));
+    st["settings"]["remoteMacs"] = json!([{"id": "m-gone", "name": "Old server", "server": true}]);
+    let (h, ws) = open(cx, st);
+    cx.update(|cx| ws.update(cx, |w, _| { w.remote.states.insert("m-gone".into(), crate::core::remote::client::LinkState::Online { host: "old".into(), home: "/home/me".into(), version: "0.10.0".into(), via: "direct".into(), rtt: 5 }); }));
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { w.open_overlay("settings", window, cx); if let Some(o) = w.overlay.as_mut() { o.tab = "network".into(); } cx.notify(); })).unwrap();
+    for _ in 0..20 { frame(cx, h); }
+    let asked = cx.read(|cx| ws.read(cx).remote.net_members_asked.get("m-gone").copied()).expect("asked");
+    for _ in 0..20 { frame(cx, h); }
+    assert_eq!(cx.read(|cx| ws.read(cx).remote.net_members_asked.get("m-gone").copied()), Some(asked), "not asked again while the page is drawn");
+}
+
 #[gpui_kit::test]
 fn a_projects_network_goes_through_a_machine_from_its_tab(cx: &mut TestAppContext) {
     let mut st = state(json!([]), json!({}));
@@ -9547,13 +9710,13 @@ fn a_projects_network_goes_through_a_machine_from_its_tab(cx: &mut TestAppContex
     let (h, ws) = open(cx, st);
     frame(cx, h);
     mouse(cx, h, "ptab-p", gpui_kit::MouseButton::Right, 1);
-    click(cx, h, "pm-net");
-    assert!(probe_at("net-dlg").is_some(), "the dialog opens");
+    click(cx, h, "pm-settings");
+    assert!(probe_at("proj-dlg").is_some(), "(0.10.0) Project Settings opens");
     click(cx, h, "net-m-m-office");
     let v = cx.read(|cx| ws.read(cx).remote.net_dlg.as_ref().and_then(|d| d.v.clone())).expect("the machine is picked");
     assert!(v.claude && v.web && !v.commands, "Claude and pages go through it; commands stay here (databases choose in each connection): {v:?}");
     click(cx, h, "net-cmds");
-    click(cx, h, "net-save");
+    click(cx, h, "proj-save");
     let saved = cx.read(|cx| ws.read(cx).project().unwrap().net.clone()).expect("saved with the project");
     assert_eq!((saved.machine.as_str(), saved.name.as_str(), saved.commands), ("m-office", "Office server", true));
     let root = cx.read(|cx| ws.read(cx).project().unwrap().root.clone());
@@ -9562,7 +9725,7 @@ fn a_projects_network_goes_through_a_machine_from_its_tab(cx: &mut TestAppContex
     assert!(probe_at("pnet-p").is_some(), "the tab says where its network goes");
     // back to this computer
     mouse(cx, h, "ptab-p", gpui_kit::MouseButton::Right, 1);
-    click(cx, h, "pm-net"); click(cx, h, "net-same"); click(cx, h, "net-save");
+    click(cx, h, "pm-settings"); click(cx, h, "net-same"); click(cx, h, "proj-save");
     assert!(cx.read(|cx| ws.read(cx).project().unwrap().net.is_none()));
     assert!(crate::core::netvia::for_dir(&root).is_none());
 }
@@ -9602,10 +9765,10 @@ fn the_network_default_a_projects_own_choice_and_for_now(cx: &mut TestAppContext
     assert!(probe_at("pnet-p").is_some(), "the tab shows where its network goes");
     click(cx, h, "pnet-p");
     assert!(cx.read(|cx| ws.read(cx).remote.net_dlg.is_some()), "tapping it opens Network…");
-    click(cx, h, "net-here"); click(cx, h, "net-save");
+    click(cx, h, "net-here"); click(cx, h, "proj-save");
     assert!(crate::core::netvia::for_dir(&root).is_none(), "its own choice (This computer) wins over the default");
     // back to the default, then "for now" from the offline error
-    mouse(cx, h, "ptab-p", gpui_kit::MouseButton::Right, 1); click(cx, h, "pm-net"); click(cx, h, "net-same"); click(cx, h, "net-save");
+    mouse(cx, h, "ptab-p", gpui_kit::MouseButton::Right, 1); click(cx, h, "pm-settings"); click(cx, h, "net-same"); click(cx, h, "proj-save");
     assert!(crate::core::netvia::for_dir(&root).is_some());
     cx.update(|cx| ws.update(cx, |w, cx| { if let Some(s) = w.sess_mut("s") { s.convo.msgs.push(crate::core::claude::Msg::Error { text: "Office server is offline: this project's network goes through it, so it waits until it is back".into() }); } cx.notify(); }));
     frame(cx, h);
@@ -9613,6 +9776,28 @@ fn the_network_default_a_projects_own_choice_and_for_now(cx: &mut TestAppContext
     click(cx, h, &format!("net-now-{idx}"));
     assert!(crate::core::netvia::for_dir(&root).is_none(), "this computer's network for now");
     assert!(cx.read(|cx| ws.read(cx).project().unwrap().net.is_none()), "for now only: the project's choice stays");
+    crate::core::netvia::set_all([]);
+}
+
+/// (0.10.0) Settings → Network: turning Claude (or the commands) on or off for the default restarts the sessions of the
+/// projects that follow it, as a project's own Network… does (a busy one when its turn ends).
+#[gpui_kit::test]
+fn the_network_defaults_checkboxes_restart_the_sessions_that_follow_it(cx: &mut TestAppContext) {
+    let mut st = state(json!([]), json!({}));
+    st["settings"]["remoteMacs"] = json!([{"id": "m-office", "name": "Office server"}]);
+    let (h, ws) = open(cx, st);
+    frame(cx, h);
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.open_overlay("settings", window, cx))).unwrap();
+    frame(cx, h); click(cx, h, "set-tab-network"); frame(cx, h);
+    click(cx, h, "netd-m-m-office"); frame(cx, h);
+    let busy = |cx: &mut TestAppContext| cx.update(|cx| ws.update(cx, |w, _| { if let Some(s) = w.sess_mut("s") { s.convo.status = crate::core::session::Status::Working; s.restart = false; } }));
+    let restart = |cx: &mut TestAppContext| cx.read(|cx| ws.read(cx).sess("s").is_some_and(|s| s.restart));
+    busy(cx); click(cx, h, "netd-web");
+    assert!(!restart(cx), "the web pages' box changes no session");
+    click(cx, h, "netd-claude");
+    assert!(restart(cx), "Claude off: its session starts again on this computer's network when its turn ends");
+    busy(cx); click(cx, h, "netd-cmds");
+    assert!(restart(cx), "commands on: its session starts again");
     crate::core::netvia::set_all([]);
 }
 
@@ -9630,8 +9815,8 @@ fn a_project_uses_its_own_claude_key_and_it_cannot_be_removed_while_used(cx: &mu
     frame(cx, h); click(cx, h, "acct-add"); frame(cx, h);
     let i = cx.read(|cx| ws.read(cx).saved.settings.claude_keys.iter().position(|k| k == "Work UI 99")).expect("added");
     cx.update(|cx| ws.update(cx, |w, cx| { w.overlay = None; cx.notify(); }));
-    mouse(cx, h, "ptab-p", gpui_kit::MouseButton::Right, 1); click(cx, h, "pm-acct");
-    click(cx, h, &format!("acct-p-k-{i}")); click(cx, h, "acct-save");
+    mouse(cx, h, "ptab-p", gpui_kit::MouseButton::Right, 1); click(cx, h, "pm-settings");
+    click(cx, h, &format!("acct-p-k-{i}")); click(cx, h, "proj-save");
     assert_eq!(crate::core::accounts::choice_for(&root).as_deref(), Some("Work UI 99"), "the project's sessions use it");
     assert!(cx.read(|cx| { let w = ws.read(cx); w.acct_of(w.project().unwrap()) }).contains("token: no claude.ai connectors"), "a token says it has no connectors");
     clear_probes(); frame(cx, h);
@@ -9657,4 +9842,71 @@ fn a_database_connection_goes_through_a_machine_by_its_own_choice(cx: &mut TestA
     click(cx, h, "dbdlg-save");
     let c = cx.read(|cx| ws.read(cx).db_conns().into_iter().find(|c| c.name == "Office DB")).expect("saved");
     assert_eq!((c.via.as_str(), c.ssh.is_none()), ("m-office", true));
+}
+
+/// (0.10.0) A database behind an SSH server only one of your machines reaches: "SSH goes: Through <machine>" (the
+/// owner's choice, as a jump host); the SSH key or password stays here, the machine's name is kept to be said.
+#[gpui_kit::test]
+fn a_databases_ssh_goes_through_a_machine(cx: &mut TestAppContext) {
+    let mut st = db_state(json!([]));
+    st["settings"]["remoteMacs"] = json!([{"id": "m-office", "name": "Office server"}]);
+    let (h, ws) = open(cx, st);
+    frame(cx, h);
+    cx.update(|cx| ws.update(cx, |w, cx| w.open_db(cx))); frame(cx, h);
+    click(cx, h, "db-add");
+    click(cx, h, "dbssh");
+    assert!(probe_at("dbsshvia-direct").is_some() && probe_at("dbsshvia-m-office").is_some(), "SSH goes: Directly or through the machine");
+    click(cx, h, "dbsshvia-m-office");
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { let d = w.db.dlg.as_ref().unwrap(); let (n, sh) = (d.name.clone(), d.ssh_host.clone()); n.update(cx, |s, cx| s.set_value("Prod", window, cx)); sh.update(cx, |s, cx| s.set_value("bastion", window, cx)); })).unwrap();
+    click(cx, h, "dbdlg-save");
+    let c = cx.read(|cx| ws.read(cx).db_conns().into_iter().find(|c| c.name == "Prod")).expect("saved");
+    assert_eq!((c.via.as_str(), c.via_name.as_str(), c.ssh.as_ref().map(|s| s.host.as_str())), ("m-office", "Office server", Some("bastion")));
+}
+
+/// (0.10.0, B2) A project on another machine: the account chip says what that machine answers it uses (never only the
+/// device's guess), the project's own choice says so, and its Project Settings has no network choices to make.
+#[gpui_kit::test]
+fn a_remote_projects_chip_says_the_machines_answer(cx: &mut TestAppContext) {
+    let mut st = state(json!([]), json!({}));
+    st["projects"][0]["root"] = json!("tern://m-office/home/me/api");
+    st["settings"]["remoteMacs"] = json!([{"id": "m-office", "name": "Office server", "claude": "Work"}]);
+    // (B7) a network choice saved on it (an old version, or before it moved there) is dropped
+    st["projects"][0]["net"] = json!({"machine": "m-studio", "name": "Studio Mac", "claude": true});
+    let (h, ws) = open(cx, st);
+    frame(cx, h);
+    assert!(cx.read(|cx| ws.read(cx).project().unwrap().net.is_none()), "(B7) a project on another machine uses that machine's network");
+    let chip = |cx: &mut TestAppContext| cx.read(|cx| { let w = ws.read(cx); w.acct_of(w.project().unwrap()) });
+    cx.update(|cx| ws.update(cx, |w, _| { w.remote.machine_acct.insert("m-office".into(), "its own sign-in".into()); }));
+    assert_eq!(chip(cx), "its own sign-in · on Office server", "the machine's answer wins over what was sent there");
+    cx.update(|cx| ws.update(cx, |w, _| { if let Some(p) = w.saved.projects.first_mut() { p.claude_key = Some(String::new()); } }));
+    assert_eq!(chip(cx), "Office server's own sign-in (this project)");
+    cx.update(|cx| ws.update(cx, |w, cx| w.open_proj_dlg("p", cx))); frame(cx, h);
+    assert!(probe_at("proj-dlg").is_some() && probe_at("net-same").is_none() && probe_at("acct-p-mac").is_some(), "Project Settings: account choices, its machine's network as words");
+}
+
+/// (0.10.0) Settings → Claude → Tool calls: "One line" shows a closed tool call as its head alone (name and what it did);
+/// "Preview" (the default) keeps the short preview of what it gave back under it.
+#[gpui_kit::test]
+fn tool_calls_can_be_one_line_each(cx: &mut TestAppContext) {
+    let tool = json!({"kind":"tool","id":"t1","name":"Bash","summary":"Check the CI result","state":"done","input":{"command":"gh run view"},"result":"success\ntest: success\nlinux: success"});
+    let (h, ws) = open(cx, state(json!([{"kind":"user","text":"go"}, tool]), json!({})));
+    frame(cx, h);
+    assert!(probe_at("tool-preview-t1").is_some(), "Preview: what it gave back, in short");
+    cx.update(|cx| ws.update(cx, |w, cx| { w.saved.settings.tool_one_line = true; w.chat.dirty = true; cx.notify(); }));
+    clear_probes(); frame(cx, h);
+    assert!(probe_at("tool-preview-t1").is_none(), "One line: the head alone");
+}
+
+/// (0.10.0) When Claude answers a message in its thinking (no reply text before your next message), that thinking is
+/// shown open; ordinary thinking stays closed.
+#[test]
+fn an_answer_written_in_thinking_is_shown_open() {
+    use crate::core::claude::Msg;
+    let u = |t: &str| Msg::User { text: t.into(), images: vec![] };
+    let th = |t: &str| Msg::Thinking { text: t.into(), streaming: false, open: false, ms: Some(10), t0: None };
+    let tx = |t: &str| Msg::Text { text: t.into(), streaming: false, open: false };
+    let l = vec![u("how long?"), th(""), th("About 3 hours."), u("ok"), th("Let me check."), tx("Here it is.")];
+    assert!(crate::ui::chat::answer_in_thinking(&l, 2), "the only answer");
+    assert!(!crate::ui::chat::answer_in_thinking(&l, 1), "empty thinking");
+    assert!(!crate::ui::chat::answer_in_thinking(&l, 4), "there is a reply after it");
 }

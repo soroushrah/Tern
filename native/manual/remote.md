@@ -13,7 +13,7 @@ A remote project is a folder on another Mac that runs Tern, opened in this Tern.
 
 ## Allowing access to this Mac (host side)
 
-Settings → "Remote access" (Claude can open it with tern_open view "settings:remote"):
+Settings → "Share this Mac" (0.10.0; was "Remote access"; Claude can open it with tern_open view "settings:remote"):
 - "This Mac's ID": the full ID, "Copy" (flash "ID copied"), "New ID…" (asks inline "Keep it" / red "Make a new ID"; then disconnects every guest and link, makes a new key, clears the "Macs let in" list, keeps the password; flash "New ID made: the old one no longer works").
 - "Allow remote access": "On" / "Off". On: other Macs can connect with this Mac's ID and the same-network finder answers. Off: every connected guest is disconnected at once and new connections are refused. It comes back on at start-up if it was on.
 - "Password": "New password" + "Set" / "Change" (at least 6 characters, else "Use at least 6 characters"), "Remove". With a password, a Mac that has the ID and the password comes in without a question and is remembered. Without one, every new Mac is asked about here.
@@ -34,7 +34,8 @@ Order of checks for each incoming connection:
 ## Connecting to a Mac (guest side)
 
 - Globe button in the project tab bar ("Connect to a Mac or server…"). With known Macs and servers it opens a menu "MACS AND SERVERS": each Mac with a green (online) or grey dot, its name, "short ID · connected · direct, same network, 12 ms" or "· click to connect"; "Disconnect" for an online Mac, "✕" to forget an offline one; "+ Connect to a Mac or server…" (the dialog "Connect to a Mac or server": the ID or a server's pairing string, and a password or pairing code).
-- Dialog "Connect to a Mac": the other Mac's ID ("The other Mac's ID (Settings → Remote access there)") and "Password (only if it has one)", then "Connect". Errors: "Paste the other Mac's ID first", "That is this Mac's own ID…", "That is not a Tern ID (64 letters and digits…)".
+- (0.10.0) The Connect dialog has three tabs: "Has Tern" (a Mac with Tern, or a Tern Server: its ID or pairing string; Tern's own connection, no SSH), "Install Tern on a server" (SSH is used once, to install Tern Server; then Tern connects on its own), "GitHub codespace".
+- Dialog "Connect to a Mac": the other Mac's ID ("The other Mac's ID (Settings → Share this Mac there)") and "Password (only if it has one)", then "Connect". Errors: "Paste the other Mac's ID first", "That is this Mac's own ID…", "That is not a Tern ID (64 letters and digits…)".
 - While asked: "Waiting for the other Mac to let you in. Someone there must click Allow." If a password was typed but the other Mac has none, the password is not used and the text says so.
 - Once in: "Pick a folder on <host name>": starts in that Mac's home folder, subfolders only (hidden ones left out), "↑ Up", then "Open this folder" adds it as a project. Footer: "Claude, files, git, terminals, builds and language servers of this project run on the other Mac."
 - Known Macs are kept in this Mac's state.json (`remoteMacs`), newest first.
@@ -314,8 +315,10 @@ codespace) while all its work stays here (editor, builds, Claude Code and its to
   "Claude" (Claude's chat with Anthropic, both engines, and the projects' automations), "Web pages" (pages in the web
   panel), "Terminals and Claude's commands" (curl, npm, git… in terminals and Claude's Bash; off by default). Below:
   "Projects with their own network" (each with "Use the default"), and "Machines you own" with "Let members use
-  <machine>'s network" (members may reach any address through it; off: only its own localhost).
-- **A project's own choice:** right-click its tab → "Network…", tap its "via <machine>" label, or Find Action
+  <machine>'s network" (members may reach any address through it; off: only its own localhost). (0.10.0) Turning
+  "Claude" or "Terminals and Claude's commands" on or off there restarts the Claude sessions of the projects that
+  follow the default (a busy one when its turn ends), as a project's own Save does; "Web pages" restarts none.
+- **A project's own choice:** (0.10.0) its Project Settings → Network: right-click its tab → "Project Settings…", tap its "via <machine>" label, Project → Project Settings… (⌘;), or Find Action
   "Project Network… (this project's network)": "Same as all projects (…)", "This computer", or "Through <machine>"
   with the same checkboxes; Save restarts its Claude sessions on the new network. A project on another machine shows
   one line: it uses that machine's own network.
@@ -326,11 +329,17 @@ codespace) while all its work stays here (editor, builds, Claude Code and its to
 - **Offline:** Claude does not start and the chat shows "<machine> is offline: this project's network goes through
   it…" with **"Use this computer's network for now"** (this computer's network until Tern quits; the choice stays).
   Never quietly through this computer's network otherwise. A terminal with commands going through it gets a proxy
-  that fails (its TERN_NETWORK says why).
+  that fails (its TERN_NETWORK says why). (0.10.0) When the machine goes offline while a session runs, the chat says
+  "<machine> is offline: Claude's connection goes through it".
 - **How:** each connection is a stream over Tern's encrypted link (iroh: QUIC with TLS 1.3, by the machine's permanent
   ID, direct or through iroh's relay). Claude Code gets the standard `HTTPS_PROXY` pointing at Tern on this computer
   (live streaming goes onward through the machine); its traffic stays encrypted end to end with Anthropic. Local MCP
   servers and localhost stay here (NO_PROXY); with commands off, Claude's Bash runs through Claude Code's documented
-  CLAUDE_CODE_SHELL_PREFIX (~/.tern/net-direct.sh, which takes the proxy away).
+  CLAUDE_CODE_SHELL_PREFIX (~/.tern/claude-shell.sh, which takes the proxy away; the same wrapper hides a project's
+  Claude key from the commands). (0.10.0) It takes away only Tern's proxy and puts back your own (a company
+  HTTPS_PROXY from Tern's environment or your shell files), runs the command in your $SHELL when it is bash or zsh
+  (else bash, else /bin/sh: Claude Code writes commands for bash or zsh), chains your own CLAUDE_CODE_SHELL_PREFIX
+  (with arguments too, split at its last " -" as Claude Code does), and Claude's own tools and commands cannot change
+  it (deny rules in every session's settings; Tern also rewrites it whenever a Claude starts).
 - **Limits:** TCP only, no whole-system VPN. Not a way to use Claude where Anthropic does not offer it (that breaks
   Anthropic's terms), and not a way to share one Claude login.

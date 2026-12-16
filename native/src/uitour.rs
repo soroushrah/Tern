@@ -1,0 +1,135 @@
+//! Screen tour (0.10.0, developer only): the real Workspace drawn by Metal in an off-screen window and saved as PNG
+//! pictures, for UX reviews (a newcomer looks at the real screens, not at the code). Built only with the `tour`
+//! feature, never in a release:
+//!   cargo run --features tour -- --ui-tour /some/dir
+//! It runs with a made-up HOME, state and Keychain (TERN_NO_ENGINE keeps secrets in memory): never this Mac's own.
+use crate::ui::shell::Workspace;
+use gpui_kit::{px, size, AnyWindowHandle, AppContext, Entity, VisualTestAppContext};
+use serde_json::json;
+
+pub struct Tour { pub cx: VisualTestAppContext, pub h: AnyWindowHandle, pub ws: Entity<Workspace>, pub dir: std::path::PathBuf, n: usize }
+
+impl Tour {
+    /// Draw the window as it is now and save it as `NN-name.png`.
+    pub fn shot(&mut self, name: &str) {
+        for _ in 0..3 { let _ = self.cx.update_window(self.h, |_, window, cx| window.refresh()); self.cx.run_until_parked(); }
+        self.n += 1;
+        match self.cx.capture_screenshot(self.h) {
+            Ok(img) => { let p = self.dir.join(format!("{:02}-{name}.png", self.n)); if let Err(e) = img.save(&p) { eprintln!("tour: {name}: {e}") } else { println!("tour: {}", p.display()) } }
+            Err(e) => eprintln!("tour: {name}: {e}"),
+        }
+    }
+    pub fn ws<R>(&mut self, f: impl FnOnce(&mut Workspace, &mut gpui_kit::Window, &mut gpui_kit::Context<Workspace>) -> R) -> R {
+        let ws = self.ws.clone();
+        self.cx.update_window(self.h, |_, window, cx| ws.update(cx, |w, cx| f(w, window, cx))).unwrap()
+    }
+}
+
+fn fixture(home: &std::path::Path) -> serde_json::Value {
+    let proj = home.join("Projects/shop"); let _ = std::fs::create_dir_all(proj.join("src"));
+    let _ = std::fs::write(proj.join("src/app.py"), "def main():\n    print('hello')\n");
+    let _ = std::fs::write(proj.join("README.md"), "# Shop\n");
+    let _ = std::fs::write(proj.join("package.json"), r#"{"name":"shop","scripts":{"dev":"vite","build":"vite build","test":"vitest"},"dependencies":{"vue":"^3.4.0"}}"#);
+    let sess = |id: &str| json!({"id": id, "title": "Session 1", "mode": "acceptEdits", "msgs": [], "status": "done", "usage": {"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"thinking":0}, "cost": 0.0, "turns": 0});
+    json!({"projects": [
+        {"id": "p", "name": "shop", "root": proj.to_string_lossy(), "color": "#7aa2ff", "tabs": [], "sessions": [sess("s")], "activeSession": "s", "split": "1", "panes": ["s"],
+            "inbox": [{"id": "i1", "kind": "run", "title": "Review PR #42: fix login", "summary": "Looks good; one test missing for empty passwords.", "state": "new", "created": 1797400000000u64, "automation": "a1"},
+                      {"id": "i2", "kind": "task", "title": "Upgrade Vue to 3.5", "summary": "Done: 3 files changed, tests pass.", "state": "seen", "created": 1797300000000u64}]},
+        {"id": "r", "name": "api", "root": "tern://m-office/home/me/api", "color": "#e0a050", "tabs": [], "sessions": [sess("s2")], "activeSession": "s2", "split": "1", "panes": ["s2"]}],
+        "activeId": "p", "settings": {"theme": "dark", "fontSize": 14, "claudeMode": "acceptEdits", "claudeEngine": "stream",
+            "remoteMacs": [{"id": "m-office", "name": "Office server", "server": true}, {"id": "m-studio", "name": "Studio Mac"}]},
+        "automations": [{"id": "a1", "name": "Review new pull requests", "enabled": true, "describe": "Every hour, review new pull requests and put the review in the Inbox.", "trigger": {"kind": "schedule", "every_min": 60}, "steps": [{"kind": "session", "title": "PR reviewer"}], "project": proj.to_string_lossy()},
+                        {"id": "a2", "name": "Morning summary", "enabled": false, "describe": "Every weekday at 9:00, summarize yesterday's commits.", "trigger": {"kind": "schedule", "every_min": 0, "at": "09:00"}, "steps": [], "project": proj.to_string_lossy()}],
+        "layout": {"tree": 264, "claude": 600, "term": 240, "claudeDock": "side", "claudeH": 320, "claudeOpen": true}, "showTree": true})
+}
+
+fn databases(home: &std::path::Path) -> serde_json::Value {
+    let root = home.join("Projects/shop").to_string_lossy().to_string();
+    json!({"folders": {root: {"dbs": [
+        {"id": "d1", "name": "shop local", "engine": "postgres", "host": "127.0.0.1", "port": 5432, "user": "shop", "database": "shop", "env": "local"},
+        {"id": "d2", "name": "shop prod", "engine": "mysql", "host": "db.internal", "port": 3306, "user": "ro", "database": "shop", "env": "prod", "ssh": {"host": "bastion.example.com", "user": "me", "port": 22, "key": ""}}],
+        "bookmarks": [{"id": "b1", "name": "Dev server", "url": "http://localhost:5173"}]}}})
+}
+
+pub fn run(dir: Option<&str>) {
+    let dir = dir.map(std::path::PathBuf::from).unwrap_or_else(|| std::env::temp_dir().join("tern-tour"));
+    let _ = std::fs::create_dir_all(&dir);
+    // a made-up person: own HOME, own state, secrets in memory
+    let home = std::env::temp_dir().join(format!("tern-tour-home-{}", std::process::id())); let _ = std::fs::remove_dir_all(&home); let _ = std::fs::create_dir_all(home.join(".tern/native"));
+    let st = home.join(".tern/native/state.json");
+    let fx = fixture(&home);
+    if let Err(e) = serde_json::from_value::<crate::core::store::Saved>(fx.clone()) { panic!("tour state does not parse: {e}") }
+    std::fs::write(&st, fx.to_string()).unwrap();
+    std::fs::write(home.join(".tern/native/databases.json"), databases(&home).to_string()).unwrap();
+    unsafe { std::env::set_var("HOME", &home); std::env::set_var("TERN_NATIVE_STATE", &st); std::env::set_var("TERN_NO_ENGINE", "1");
+        std::env::set_var("TERN_PASTEBOARD", "tern-tour"); std::env::set_var("TERN_TRASH_DIR", home.join(".Trash")); std::env::set_var("TERN_CODESPACES", "1"); std::env::set_var("TERN_DOCKER_BIN", "/usr/bin/false"); }
+    let mut cx = VisualTestAppContext::with_asset_source(gpui_kit::platform::current_platform(false), std::sync::Arc::new(crate::assets::Assets));
+    cx.update(|cx| { gpui_kit::init(cx); gpui_component::init(cx); crate::ui::shell::bind_keys(cx); crate::ui::chat::bind_keys(cx); crate::ui::overlays::bind_keys(cx); crate::ui::choice::bind_keys(cx); crate::ui::webpanel::bind_keys(cx); crate::ui::actions::bind(cx, &crate::core::keymap::load().0);
+        let _ = cx.text_system().add_fonts(crate::assets::FONTS.iter().map(|b| std::borrow::Cow::Borrowed(*b)).collect()); });
+    let mut ws: Option<Entity<Workspace>> = None;
+    let h = cx.open_offscreen_window(size(px(1440.), px(900.)), |window, cx| { let w = cx.new(|cx| Workspace::new(None, window, cx)); ws = Some(w.clone()); cx.new(|cx| gpui_component::Root::new(w, window, cx)) }).unwrap();
+    cx.run_until_parked();
+    let mut t = Tour { cx, h: h.into(), ws: ws.unwrap(), dir, n: 0 };
+    steps(&mut t);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+use crate::ui::shell::Center;
+use gpui_kit::point;
+
+/// Back to the plain window between screens.
+fn reset(t: &mut Tour) {
+    t.ws(|w, _, cx| { w.overlay = None; w.choice = None; w.dbg.shown = false; w.show_term = false; w.proj_menu = None; w.remote.menu = false; w.remote.net_dlg = None; w.remote.acct_dlg = None; w.remote.dlg = None; w.center = Center::Editor; cx.notify(); });
+}
+fn settings(t: &mut Tour, tab: &str) {
+    reset(t);
+    let tab = tab.to_string();
+    t.ws(move |w, window, cx| { w.open_overlay("settings", window, cx); if let Some(o) = w.overlay.as_mut() { o.tab = tab; } cx.notify(); });
+}
+
+fn steps(t: &mut Tour) {
+    // the person has two Claude keys, one machine online
+    t.ws(|w, _, cx| { let _ = crate::core::claude_keys::add(&mut w.saved.settings, "Work", "sk-ant-api03-tour"); let _ = crate::core::claude_keys::add(&mut w.saved.settings, "Personal", "sk-ant-oat01-tour");
+        w.remote.states.insert("m-office".into(), crate::core::remote::client::LinkState::Online { host: "office".into(), home: "/home/me".into(), version: "0.10.0".into(), via: "direct".into(), rtt: 12 });
+        cx.notify(); });
+    t.shot("main-window");
+    // adding a project / a machine
+    t.ws(|w, _, cx| { w.remote.menu = true; w.remote.menu_at = Some(point(px(560.), px(24.))); cx.notify(); }); t.shot("globe-menu");
+    reset(t); t.ws(|w, window, cx| { w.open_remote(window, cx); cx.notify(); }); t.shot("connect-dialog");
+    t.ws(|w, _, cx| { if let Some(d) = w.remote.dlg.as_mut() { d.ssh_open = true; } cx.notify(); }); t.shot("connect-install-over-ssh");
+    reset(t); t.ws(|w, window, cx| { w.open_remote(window, cx); w.cs_open(window, cx); cx.notify(); }); t.shot("connect-codespaces");
+    reset(t); t.ws(|w, window, cx| { w.open_overlay("switcher", window, cx); cx.notify(); }); t.shot("project-switcher");
+    // a project's own settings
+    reset(t); t.ws(|w, _, cx| { w.proj_menu = Some(("p".into(), point(px(120.), px(40.)))); cx.notify(); }); t.shot("project-tab-menu");
+    reset(t); t.ws(|w, _, cx| { w.open_proj_dlg("p", cx); cx.notify(); }); t.shot("project-settings");
+    t.ws(|w, _, cx| { if let Some(d) = w.remote.net_dlg.as_mut() { d.v = Some(crate::core::netvia::NetVia { machine: "m-office".into(), name: "Office server".into(), claude: true, web: true, ..Default::default() }); } if let Some(d) = w.remote.acct_dlg.as_mut() { d.1 = Some("Work".into()); } cx.notify(); }); t.shot("project-settings-through-machine");
+    reset(t); t.ws(|w, _, cx| { w.switch_project("r"); cx.notify(); }); t.shot("remote-project");
+    t.ws(|w, _, cx| { w.open_proj_dlg("r", cx); cx.notify(); }); t.shot("remote-project-settings");
+    reset(t); t.ws(|w, _, cx| { w.switch_project("p"); cx.notify(); });
+    // Settings, every page
+    for (tab, _) in crate::ui::overlays::SETTINGS_TABS { settings(t, tab); t.shot(&format!("settings-{tab}")); }
+    // databases, docker, web, agents
+    reset(t); t.ws(|w, _, cx| w.open_db(cx)); t.shot("databases");
+    t.ws(|w, window, cx| { w.db_open_dialog(None, window, cx); cx.notify(); }); t.shot("database-new-connection");
+    reset(t); t.ws(|w, window, cx| { w.open_db(cx); w.db_open_dialog(Some("d2".into()), window, cx); cx.notify(); }); t.shot("database-edit-ssh");
+    reset(t); t.ws(|w, _, cx| { w.center = Center::Docker; cx.notify(); }); t.shot("docker");
+    t.ws(|w, window, cx| { w.dk_open_dialog(None, window, cx); cx.notify(); }); t.shot("docker-add-server");
+    reset(t); t.ws(|w, _, cx| { w.center = Center::Web; cx.notify(); }); t.shot("web");
+    reset(t); t.ws(|w, _, cx| w.open_agents(cx)); t.shot("agents");
+    t.ws(|w, _, cx| { w.agents.page = crate::ui::agents::Page::New; cx.notify(); }); t.shot("agents-new-automation");
+    t.ws(|w, _, cx| { w.agents.page = crate::ui::agents::Page::Inbox(None); cx.notify(); }); t.shot("agents-inbox");
+    reset(t); t.ws(|w, window, cx| { w.open_overlay("run", window, cx); cx.notify(); }); t.shot("run-tasks");
+    reset(t); t.ws(|w, window, cx| { w.open_overlay("actions", window, cx); cx.notify(); }); t.shot("find-action");
+    reset(t); t.ws(|w, window, cx| { w.open_choice("model", "s", window, cx); cx.notify(); }); t.shot("claude-model-picker");
+    // (0.10.0, second pass) the rest of the app
+    reset(t); t.ws(|w, _, cx| { w.set_health(crate::core::claude_health::Health::Missing, cx); cx.notify(); }); t.shot("chat-claude-code-missing");
+    t.ws(|w, _, cx| { w.set_health(crate::core::claude_health::Health::Ok { version: "2.1.348".into() }, cx); cx.notify(); });
+    reset(t); t.ws(|w, _, cx| { w.open_agents(cx); w.agents.page = crate::ui::agents::Page::Automation("a1".into()); cx.notify(); }); t.shot("agents-automation");
+    reset(t); t.ws(|w, _, cx| { w.center = Center::Web; cx.notify(); }); t.shot("web-with-bookmark");
+    t.ws(|w, window, cx| { w.web_open_dialog(None, None, window, cx); cx.notify(); }); t.shot("web-add-page");
+    reset(t); t.ws(|w, cx_w, cx| { w.dbg.shown = true; let _ = cx_w; cx.notify(); }); t.shot("debug-panel");
+    reset(t); t.ws(|w, window, cx| { w.pkg_dialog_open(false, window, cx); cx.notify(); }); t.shot("packages-add");
+    reset(t); t.ws(|w, _, cx| { w.show_term = true; cx.notify(); }); t.shot("terminal");
+    reset(t); t.ws(|w, _, cx| { w.saved.settings.tool_one_line = false; cx.notify(); });
+
+}

@@ -31,6 +31,11 @@ Tern has a built-in database client for MariaDB, MySQL, PostgreSQL and Oracle, d
 - "Name" (empty → "<host> · <env>"), "Host · port" (default 127.0.0.1; empty or 0 = engine default), "User" (default root), "Password" (when editing: empty keeps the saved one), "Database" (MariaDB/MySQL: empty = choose in the panel; PostgreSQL: empty = postgres; Oracle: the service name, required, e.g. ORCLPDB1, FREEPDB1 for Oracle Free).
 - (0.9.9) "Connect": "Directly" (default: a database on this computer stays here), "Through SSH", or "Through <machine>" (offered when the connection opens on this computer: a project here, or "from here"; each Tern machine you are linked to: the database as that machine reaches it, over Tern's encrypted link, with no SSH and no open port; host and port are as that machine sees them, 127.0.0.1 being that machine itself; a new connection in a project whose network goes through a machine starts with that machine picked). Then for Through SSH:
   "Through SSH" ("uses this Mac's ~/.ssh/config, keys and ssh-agent"; "the other Mac's" in a remote project): "SSH host" (or a Host alias from ~/.ssh/config), "SSH user · port" (empty user: from your config; port 22), "SSH password" (password or key passphrase; empty = keys only), "SSH key" (private key file, not .pub). Host and port above are then the database as the SSH server sees it (often 127.0.0.1).
+- (0.10.0) "SSH goes": with "Through SSH", "Directly" (default) or "Through <machine>" (one of your machines, when the
+  connection opens on this computer): SSH itself goes through that machine, the standard jump-host way (Tern is ssh's
+  ProxyCommand, `--tern-connect`, over the machine's encrypted link). The SSH key or password stay on this computer; the
+  machine only carries the encrypted bytes. Use it for a database behind an SSH server that only that machine reaches.
+  A connection that opens on another machine (a project there) never keeps a machine choice it does not show.
 - "Environment": local / dev / staging / prod. "Commit": "By environment" / "Auto" / "Manual". The line under it shows "Now: auto|manual commit", plus "· Claude's changes always wait for your Commit here" on staging and prod.
 - "WHAT CLAUDE MAY DO HERE": switches "See the schema" (default on) and "Read data" (default off); three-way "Change data" and "Change the schema": "Off" / "Ask" / "Auto" (default Off).
 - "Show in every project": the connection becomes global (listed in every project). Remote projects only: switch "Connect from: the other Mac" / "Connect from: this Mac".
@@ -119,3 +124,7 @@ All six belong to Tern's MCP server (in Claude Code `mcp__tern-db__db_…`). The
 
 - The selected cell has a "⋯": its menu (Copy value, Copy row, Copy all rows as CSV, Export CSV), as a right-click.
 - A cell being edited has ✕ (leave it without keeping, as Esc); the Save box has ✓ (save, as Enter) and ✕.
+
+- (0.10.0) A change Claude makes (db_execute) on a connection not set to Auto: Tern itself asks in the session's chat
+  (Allow / Deny), in every permission mode (Claude Code's own question is skipped in "bypass permissions" and Auto, so
+  it can no longer run unasked). With no Tern window to ask, it is not run and Claude is told why.

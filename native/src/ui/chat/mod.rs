@@ -111,6 +111,15 @@ pub struct PaneUi {
 /// Tiny (two sessions side by side in a narrow panel: dictation, restart, Improve, expand and search go in a ⋯ menu).
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Fit { Full, Compact, Narrow, Tiny }
+/// (0.10.0) Thinking at `k` that holds the only answer to the message right before it: your message, then thinking,
+/// and no reply text until your next message (the model wrote its answer in its thinking; seen after messages sent
+/// while it worked).
+pub fn answer_in_thinking(l: &[Msg], k: usize) -> bool {
+    if !matches!(l.get(k), Some(Msg::Thinking { text, .. }) if !text.trim().is_empty()) { return false }
+    let mut i = k; while i > 0 && matches!(l.get(i - 1), Some(Msg::Thinking { .. })) { i -= 1; }
+    if !(i > 0 && matches!(l.get(i - 1), Some(Msg::User { .. }))) { return false }
+    !l[k + 1..].iter().take_while(|m| !matches!(m, Msg::User { .. })).any(|m| matches!(m, Msg::Text { text, .. } if !text.trim().is_empty()))
+}
 pub fn toolbar_fit(width: f32) -> Fit { if width >= 1000. || width <= 0. { Fit::Full } else if width >= 600. { Fit::Compact } else if width >= 470. { Fit::Narrow } else { Fit::Tiny } }
 
 pub fn find_tool<'a>(l: &'a [Msg], id: &str) -> Option<&'a Tool> { for m in l { if let Msg::Tool(t) = m { if t.id == id { return Some(t) } if let Some(x) = find_tool(&t.kids, id) { return Some(x) } } } None }
@@ -130,7 +139,7 @@ fn merged_think_ms(l: &[Msg], k: usize) -> u64 {
 /// What a session's conversation view shows; rebuilt only when one of these changes (`key`).
 pub struct ListSnap {
     pub key: u64, sid: String, ws: gpui_kit::WeakEntity<Workspace>, scroller: Entity<ChatScrollerState>, rows: Rc<Vec<Row>>, sess: Rc<Session>, t: Theme, cfont: &'static str, multi: bool,
-    expand: bool, open: HashMap<String, bool>, show_thinking: bool, chat_size: f32, ask: HashMap<String, AskUi>, tapped: Option<usize>,
+    expand: bool, open: HashMap<String, bool>, show_thinking: bool, one_line: bool, chat_size: f32, ask: HashMap<String, AskUi>, tapped: Option<usize>,
     plan_fb: HashMap<String, Entity<gpui_component::input::InputState>>, ask_inputs: HashMap<String, (Vec<Entity<gpui_component::input::InputState>>, gpui_kit::FocusHandle)>, find_q: String,
 }
 #[cfg(test)] thread_local! { pub static LIST_RENDERS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) }; }
@@ -153,7 +162,7 @@ impl Render for ChatList {
                     let card_id = match m { Msg::Ask { id, .. } | Msg::Plan { id, .. } => Some(id.clone()), _ => None };
                     // its actions show without hovering when it was tapped (touch); with a mouse, when it is pointed at
                     let acts = matches!(m, Msg::User { .. }) && sn.tapped == Some(k);
-                    let ctx = RowCtx { acts, sid: sn.sid.clone(), idx: k, ws: sn.ws.clone(), live: is_busy(s), expand: sn.expand, open: sn.open.clone(), show_thinking: sn.show_thinking, chat_size: sn.chat_size,
+                    let ctx = RowCtx { acts, sid: sn.sid.clone(), idx: k, ws: sn.ws.clone(), live: is_busy(s), expand: sn.expand, open: sn.open.clone(), show_thinking: sn.show_thinking, one_line: sn.one_line, answer_in_thinking: answer_in_thinking(&s.convo.msgs, k), chat_size: sn.chat_size,
                         ask: card_id.as_ref().and_then(|c| sn.ask.get(c).cloned()), plan_rev: card_id.as_ref().is_some_and(|c| sn.plan_fb.contains_key(c)), plan_fb: card_id.as_ref().and_then(|c| sn.plan_fb.get(c).cloned()), hide_raw_tool: false,
                         ask_inputs: card_id.as_ref().and_then(|c| sn.ask_inputs.get(c)).map(|x| x.0.clone()).unwrap_or_default(), ask_focus: card_id.as_ref().and_then(|c| sn.ask_inputs.get(c)).map(|x| x.1.clone()),
                         think_before: merged_think_ms(&s.convo.msgs, k) };
@@ -629,7 +638,7 @@ impl Workspace {
                 .child(iconbtn(t).id("new-wt").hover(|s| s.bg(t.hover)).text_color(t.green).child("⎇").on_click(cx.listener(|w, _, _, cx| w.new_worktree_session(cx)))))
             .child(div().flex_1())
             // (0.9.9) the Claude account this project's sessions use (always shown: a wrong account is a hidden one); a tap chooses
-            .child({ if let Some((mid, _)) = crate::core::remote::split(&p.root) { let m = mid.to_string(); self.acct_ask_machine(&m, cx); } let words = self.acct_of(&p); let short: String = words.split(" (").next().unwrap_or(&words).chars().take(28).collect(); let pid = p.id.clone(); let tip: SharedString = format!("Claude account: {words}. Tap to choose this project's.").into();
+            .child({ if let Some((mid, _)) = crate::core::remote::split(&p.root) { let m = mid.to_string(); self.acct_ask_machine(&m, cx); } else if self.remote.mac_signin.is_none() { self.acct_mac_signin(cx); } let words = self.acct_of(&p); let short: String = words.split(" (").next().unwrap_or(&words).chars().take(28).collect(); let pid = p.id.clone(); let tip: SharedString = format!("Claude account: {words}. Tap to choose this project's.").into();
                 div().id("chat-acct").relative().child(probe("chat-acct")).cursor_pointer().h(px(26.)).px(px(8.)).mr(px(6.)).flex().items_center().gap(px(5.)).rounded(px(8.)).bg(t.chip).text_size(px(12.)).min_w_0().max_w(px(220.))
                     .child(icon("spark", 12., t.clay)).child(div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(short))
                     .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(tip.clone()).build(window, cx))
@@ -742,7 +751,7 @@ impl Workspace {
                 let u = &self.panes_ui[&sid];
                 u.fps.hash(&mut h); u.ui_ver.hash(&mut h); u.expand_all.hash(&mut h); u.find.is_some().hash(&mut h);
                 self.chat.sess_ver.get(&sid).hash(&mut h); busy.hash(&mut h); multi.hash(&mut h);
-                self.saved.settings.show_thinking.hash(&mut h); self.saved.settings.chat_size.to_bits().hash(&mut h); cfont.hash(&mut h);
+                self.saved.settings.show_thinking.hash(&mut h); self.saved.settings.tool_one_line.hash(&mut h); self.saved.settings.chat_size.to_bits().hash(&mut h); cfont.hash(&mut h);
                 self.saved.settings.theme.hash(&mut h); find_q.hash(&mut h); format!("{:?}", t.tx).hash(&mut h);
                 h.finish()
             };
@@ -750,7 +759,7 @@ impl Workspace {
             if list.read(cx).snap.as_ref().map(|x| x.key) != Some(key) {
                 let u = &self.panes_ui[&sid];
                 let snap = ListSnap { key, sid: sid.clone(), ws: cx.weak_entity(), scroller: u.scroller.clone(), rows: u.rows.clone(), sess: Rc::new(s.clone()), t: *t, cfont, multi,
-                    expand: u.expand_all || u.find.is_some(), open: u.open.clone(), show_thinking: self.saved.settings.show_thinking, chat_size: self.saved.settings.chat_size,
+                    expand: u.expand_all || u.find.is_some(), open: u.open.clone(), show_thinking: self.saved.settings.show_thinking, one_line: self.saved.settings.tool_one_line, chat_size: self.saved.settings.chat_size,
                     ask: u.ask.clone(), plan_fb: u.plan_fb.clone(), ask_inputs: u.ask_inputs.clone(), find_q: find_q.clone().unwrap_or_default(), tapped: u.tapped };
                 list.update(cx, |l, cx| { l.snap = Some(Rc::new(snap)); cx.notify(); });
             }
@@ -1040,12 +1049,13 @@ impl Workspace {
         let ghostb = |id: &str, tip: &'static str| chip(t).id(SharedString::from(format!("{id}-{sid}"))).relative().child(probe(format!("{id}-{sid}"))).px(px(8.)).bg(gpui_kit::transparent_black()).hover(|s| s.bg(t.hover).text_color(t.tx)).tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(tip).build(window, cx));
         // the mode in its color, also on the box's border: what Claude may do is visible at a glance
         let mode_col = mode_color(t, &s.mode);
-        let model = s.model_pref.clone().or(s.convo.model.clone()).unwrap_or("model".into()); static MODEL_TAIL: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"-\d.*$").unwrap()); let model = MODEL_TAIL.replace(model.trim_start_matches("claude-"), "").to_string();
+        // (0.10.0) the chip says the model; with none chosen yet "Model" (it said "model", which a newcomer took for a label)
+        let comp_w = self.panes_ui.get(&sid).map(|u| u.comp_w.clone()).unwrap_or_default();
+        let fit = toolbar_fit(comp_w.get());
+        let model = s.model_pref.clone().or(s.convo.model.clone()).or(Some(self.saved.settings.model.clone()).filter(|m| !m.is_empty())).unwrap_or("Model".into()); static MODEL_TAIL: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"-\d.*$").unwrap()); let model = MODEL_TAIL.replace(model.trim_start_matches("claude-"), "").to_string();
         let mode_full = mode.clone();
         let mode = s.pending_mode.as_ref().map(|m| format!("{} → {}", mode_chip(&s.mode), mode_chip(m))).unwrap_or(mode_chip(&s.mode).to_string());
         // one wrapping row: an item that does not fit moves to the next line by itself; send stays at the right end of the last line
-        let comp_w = self.panes_ui.get(&sid).map(|u| u.comp_w.clone()).unwrap_or_default();
-        let fit = toolbar_fit(comp_w.get());
         let more_open = fit == Fit::Tiny && self.panes_ui.get(&sid).is_some_and(|u| u.more_menu);
         let left = div().flex().flex_wrap().items_center().gap(px(6.))
             .child(chipb("folder").flex_shrink(1.).min_w(px(44.)).max_w(px(match fit { Fit::Full => 150., Fit::Compact => 110., Fit::Narrow | Fit::Tiny => 44. })).child(icon("folder", 13., t.mu)).when(!matches!(fit, Fit::Narrow | Fit::Tiny), |d| d.child(div().overflow_hidden().whitespace_nowrap().text_ellipsis().child(folder.clone())))
@@ -1074,8 +1084,8 @@ impl Workspace {
             .when(cli, |d| d.child(ghostb("cliscreen", "The real Claude CLI behind this chat").when(s.cli_term.is_some(), |d| d.bg(t.sel_soft)).child(icon("term", 13., t.mu)).on_click(on!(|w, s, _, cx| { let on = w.sess(s).is_some_and(|x| x.cli_term.is_none()); w.show_cli_term(s, on, cx); }))))
             ;
         let row = left
-            .child(chipb("model").child(model).on_click(on!(|w, s, window, cx| w.open_choice("model", s, window, cx))))
-            .child(chipb("effort").child(s.effort.clone().unwrap_or("effort".into())).on_click(on!(|w, s, window, cx| w.open_choice("effort", s, window, cx))))
+            .child(chipb("model").child(model).tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Model").build(window, cx)).on_click(on!(|w, s, window, cx| w.open_choice("model", s, window, cx))))
+            .child(chipb("effort").child(s.effort.clone().or(Some(self.saved.settings.effort.clone()).filter(|e| !e.is_empty())).unwrap_or("Effort".into())).tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Effort (how hard Claude thinks)").build(window, cx)).on_click(on!(|w, s, window, cx| w.open_choice("effort", s, window, cx))))
             .when_some(s.convo.ctx.zip(s.convo.window).filter(|(u, w)| *u > 0 && *w > 0), |d, (u, w)| d.child(context_ring(t, u, w).flex_none().relative().child(probe(format!("ring-{sid}"))).id(SharedString::from(format!("ring-{sid}"))).on_click(on!(|w, s, _, cx| w.open_screen(s, "context", cx)))))
             .when_some(rate, |d, r| d.child(chipb("meter").child(format!("{}%", if r.used > 1.0 { r.used.round() } else { (r.used * 100.).round() })).on_click(on!(|w, s, _, cx| w.open_screen(s, "usage", cx)))))
             .when(s.convo.cost > 0.0, |d| d.child(div().id(SharedString::from(format!("cost-{sid}"))).relative().child(probe(format!("cost-{sid}"))).flex_none().whitespace_nowrap().mr(px(8.)).text_size(px(12.5)).text_color(t.fa).child(fmt_cost(s.convo.cost)).on_click(on!(|w, s, _, cx| w.open_screen(s, "cost", cx)))))
@@ -1139,7 +1149,7 @@ impl Workspace {
     fn agent_view(&mut self, t: &Theme, s: &Session, m: &Tool, cx: &mut Context<Self>) -> AnyElement {
         let a = m.agent.clone().unwrap(); let sid = s.id.clone(); let all = collect_agents(&s.convo.msgs);
         let s1 = sid.clone(); let s2 = sid.clone();
-        let ctx = RowCtx { acts: false, sid: sid.clone(), idx: 99999, ws: cx.weak_entity(), live: is_busy(s), expand: false, open: self.panes_ui[&sid].open.clone(), show_thinking: true, chat_size: self.saved.settings.chat_size, ask: None, plan_rev: false, plan_fb: None, think_before: 0, hide_raw_tool: false, ask_inputs: vec![], ask_focus: None };
+        let ctx = RowCtx { acts: false, sid: sid.clone(), idx: 99999, ws: cx.weak_entity(), live: is_busy(s), expand: false, open: self.panes_ui[&sid].open.clone(), show_thinking: true, one_line: false, answer_in_thinking: false, chat_size: self.saved.settings.chat_size, ask: None, plan_rev: false, plan_fb: None, think_before: 0, hide_raw_tool: false, ask_inputs: vec![], ask_focus: None };
         let kids: Vec<AnyElement> = m.kids.iter().enumerate().filter_map(|(i, k)| rows::kid_row(t, k, &ctx, &format!("av{i}"), cx)).collect();
         div().absolute().occlude().top(px(34.)).left(px(8.)).right(px(8.)).bottom(px(8.)).bg(t.island).border_1().border_color(t.bd).rounded(px(12.)).shadow_lg().flex().flex_col().overflow_hidden()
             .child(div().flex().items_center().px(px(12.)).py(px(8.)).border_b_1().border_color(t.bd)

@@ -407,7 +407,11 @@ pub fn claude_once(prompt: &str, model: Option<&str>, cwd: &str, tools: &Tools) 
 /// The same with a time limit (seconds), and what it cost (dollars, as Claude Code reports it).
 pub fn claude_call(prompt: &str, model: Option<&str>, cwd: &str, limit_s: u64, tools: &Tools) -> Result<(String, f64), String> { claude_call_with(prompt, model, cwd, limit_s, &[], false, tools) }
 /// The same with an account of its own: `env` set (a key), and when `only` the other credentials taken out.
-pub fn claude_call_with(prompt: &str, model: Option<&str>, cwd: &str, limit_s: u64, env: &[(String, String)], only: bool, tools: &Tools) -> Result<(String, f64), String> {
+pub fn claude_call_with(prompt: &str, model: Option<&str>, cwd: &str, limit_s: u64, env: &[(String, String)], only: bool, tools: &Tools) -> Result<(String, f64), String> { claude_call_as(prompt, model, cwd, limit_s, env, only, tools, true) }
+/// The same; `local`: the folder's project as this computer's window chose its network and account (false: a
+/// device's automation on this machine, which gets what that device's sessions here get).
+#[allow(clippy::too_many_arguments)]
+pub fn claude_call_as(prompt: &str, model: Option<&str>, cwd: &str, limit_s: u64, env: &[(String, String)], only: bool, tools: &Tools, local: bool) -> Result<(String, f64), String> {
     let targs = tool_args(tools)?;
     #[cfg(test)] { LAST_ARGS.with(|l| *l.borrow_mut() = targs.clone()); }
     if let Ok(fake) = std::env::var("TERN_AUTOMATION_FAKE") { return Ok((fake, 0.001)) }
@@ -417,18 +421,13 @@ pub fn claude_call_with(prompt: &str, model: Option<&str>, cwd: &str, limit_s: u
     let path = format!("{}:/opt/homebrew/bin:/usr/local/bin", std::env::var("PATH").unwrap_or_default());
     let dir = if cwd.is_empty() || crate::core::remote::is_remote(cwd) || !std::path::Path::new(cwd).is_dir() { std::env::var("HOME").unwrap_or("/".into()) } else { cwd.to_string() };
     let mut cmd = std::process::Command::new(bin);
-    // (0.9.6) the project's network goes through a machine: this Claude call too (an offline machine: said)
-    if let Some(net) = crate::core::netvia::claude_env(&dir)? { cmd.envs(net); }
-    // (0.9.9) the project's Claude account (unless the call has an account of its own: a server's key)
-    if env.is_empty() { let (acct, gone) = crate::core::accounts::session_env(&dir)?; for k in gone { cmd.env_remove(k); } cmd.envs(acct); }
-    if only { cmd.env_remove("ANTHROPIC_AUTH_TOKEN").env_remove("CLAUDE_CODE_OAUTH_TOKEN").env("CLAUDE_CODE_SUBPROCESS_ENV_SCRUB", "1");
-        // (0.9.9) a subscription token: no API key of this machine may win over it
-        if env.iter().any(|(k, _)| k == "CLAUDE_CODE_OAUTH_TOKEN") { cmd.env_remove("ANTHROPIC_API_KEY"); } }
-    for (k, v) in env { cmd.env(k, v); }
+    for (k, v) in call_env(&dir, env, only, local)? { match v { Some(v) => { cmd.env(k, v); } None => { cmd.env_remove(k); } } }
     // (0.9.7) Claude Code's "ask each time" (a rule in its settings or a connector's) comes to Tern on stdio, and the
     // person's one Allow answers it: the tools this call allows are approved, any other is refused (as dontAsk did).
     let mut run_args = targs.clone();
     if let Some(i) = run_args.iter().position(|a| a == "--permission-mode") { if run_args.get(i + 1).is_some_and(|m| m == "dontAsk") { run_args[i + 1] = "default".into(); } }
+    // (0.10.0) Claude's shell wrapper (it hides the key from commands) is not Claude's to change, as in every session
+    run_args.extend(["--settings".to_string(), json!({ "permissions": { "deny": crate::core::netvia::wrapper_deny_rules() } }).to_string()]);
     let mut child = cmd.args(["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--permission-prompt-tool", "stdio", "--model", model.unwrap_or("haiku")]).args(&run_args)
         .current_dir(dir).env("PATH", path).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().map_err(|e| format!("Could not start claude: {e}"))?;
     let (mut si, so, mut se) = (child.stdin.take().unwrap(), child.stdout.take().unwrap(), child.stderr.take().unwrap());
@@ -458,6 +457,20 @@ pub fn claude_call_with(prompt: &str, model: Option<&str>, cwd: &str, limit_s: u
     // (0.9.5) a tool Claude Code refused: said plainly, never a "done" that did nothing
     if let Some(e) = refusal(&v, tools) { return Err(e) }
     Ok((v["result"].as_str().unwrap_or("").to_string(), cost))
+}
+
+/// A one-off call's environment, in order: (name, Some(value)) to set, (name, None) to take away.
+fn call_env(dir: &str, env: &[(String, String)], only: bool, local: bool) -> Result<Vec<(String, Option<String>)>, String> {
+    let mut out: Vec<(String, Option<String>)> = vec![];
+    // (0.9.6) the project's network goes through a machine: this Claude call too (an offline machine: said)
+    if local { if let Some(net) = crate::core::netvia::claude_env(dir)? { out.extend(net.into_iter().map(|(k, v)| (k, Some(v)))); } }
+    // (0.9.9) the project's Claude account (unless the call has an account of its own: a server's key)
+    if env.is_empty() && local { let (acct, gone) = crate::core::accounts::session_env(dir)?; out.extend(gone.into_iter().map(|k| (k.to_string(), None))); out.extend(acct.into_iter().map(|(k, v)| (k, Some(v)))); }
+    if only { out.push(("ANTHROPIC_AUTH_TOKEN".into(), None)); out.push(("CLAUDE_CODE_OAUTH_TOKEN".into(), None)); if let Ok(w) = crate::core::netvia::shell_wrap("TERN_HIDE_KEY") { out.extend(w.into_iter().map(|(k, v)| (k, Some(v)))); }
+        // (0.9.9) a subscription token: no API key of this machine may win over it
+        if env.iter().any(|(k, _)| k == "CLAUDE_CODE_OAUTH_TOKEN") { out.push(("ANTHROPIC_API_KEY".into(), None)); } }
+    out.extend(env.iter().map(|(k, v)| (k.clone(), Some(v.clone()))));
+    Ok(out)
 }
 
 /// The sentence → an automation: Claude writes it in Tern's format (checked before it is shown to the user).
@@ -689,6 +702,27 @@ mod glob_tests {
 }
 #[cfg(test)]
 mod tests {
+    /// (0.10.0) On another Mac, a device's automation gets what that device's chats there get: never that Mac's own
+    /// window's account and network for the project (review M2). This Mac's own automations still get them.
+    #[test]
+    fn a_devices_automation_does_not_take_this_windows_project_choices() {
+        let _a = crate::core::accounts::tests::MAP_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let _n = crate::core::netvia::tests::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = "/w/m2-api";
+        crate::core::netvia::set_all([(dir.to_string(), crate::core::netvia::NetVia { machine: "m-c".into(), name: "C".into(), claude: true, ..Default::default() })]);
+        crate::core::accounts::set_all([(dir.to_string(), "B-Client".to_string())]);
+        crate::core::netvia::ENGINE_TEST.with(|c| c.set(true));
+        let mine = super::call_env(dir, &[], false, true);
+        let theirs = super::call_env(dir, &[], false, false);
+        let keyed = super::call_env(dir, &[("ANTHROPIC_API_KEY".into(), "sk-ant-dev".into())], true, false);
+        crate::core::netvia::ENGINE_TEST.with(|c| c.set(false));
+        crate::core::netvia::set_all([]); crate::core::accounts::set_all([]);
+        assert!(mine.unwrap_err().contains("C's network"), "this Mac's own automation: its project's network");
+        let theirs = theirs.unwrap();
+        assert!(!theirs.iter().any(|(k, _)| k.contains("PROXY") || k == "ANTHROPIC_API_KEY" || k == "CLAUDE_CODE_OAUTH_TOKEN"), "{theirs:?}");
+        let keyed = keyed.unwrap();
+        assert!(keyed.contains(&("ANTHROPIC_API_KEY".to_string(), Some("sk-ant-dev".to_string()))) && !keyed.iter().any(|(k, _)| k.contains("PROXY")), "the device's own key, this machine's network");
+    }
     use super::*;
     #[test]
     fn watch_answers_become_items_and_templates_fill_in() {

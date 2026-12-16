@@ -398,6 +398,8 @@ fn run_build(p: &Proj, id: &str, argv: &[String], cwd: &str, path_env: &str) -> 
     p.say("info", &format!("$ {}", argv.join(" ")));
     let mut c = std::process::Command::new(&argv[0]); c.args(&argv[1..]).current_dir(cwd).env("PATH", path_env).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).process_group(0);
     for (k, v) in crate::core::runtimes::term_env(cwd, None) { if k != "PATH" { c.env(k, v); } }
+    // (0.10.0) the project's network, as its terminals have it (commands through a machine)
+    c.envs(crate::core::netvia::command_env_or_block(cwd));
     let mut child = c.spawn().map_err(|e| format!("{}: {e}", argv[0]))?;
     let pid = child.id();
     let err = child.stderr.take().unwrap(); let out = child.stdout.take().unwrap();
@@ -457,6 +459,8 @@ fn connect(p: &Arc<Proj>, live: &Arc<Live>, launch: Option<&ad::Launch>, server:
     // (its own process group: the session's end stops it and the programs it started)
     { use std::os::unix::process::CommandExt; c.process_group(0); }
     for (k, v) in crate::core::runtimes::term_env(&p.root, None) { if k != "PATH" { c.env(k, v); } }
+    // (0.10.0) the program it starts gets the project's network, as in a terminal
+    c.envs(crate::core::netvia::command_env_or_block(&p.root));
     let mut child = c.spawn().map_err(|e| format!("Could not start {} ({}): {e}", l.label, l.bin.display()))?;
     let (stdin, stdout, stderr) = (child.stdin.take().unwrap(), child.stdout.take().unwrap(), child.stderr.take().unwrap());
     let l2 = live.clone();
@@ -696,6 +700,8 @@ fn run_in_terminal(p: &Arc<Proj>, live: &Arc<Live>, a: &Value) -> Result<u32, St
     let mut c = CommandBuilder::new(&argv[0]); for x in &argv[1..] { c.arg(x); }
     c.cwd(a["cwd"].as_str().filter(|s| !s.is_empty()).unwrap_or(&p.root));
     c.env("TERM", "xterm-256color"); c.env("PATH", ad::path_for(&p.root));
+    for (k, v) in crate::core::runtimes::term_env(&p.root, None) { if k != "PATH" { c.env(k, v); } }
+    for (k, v) in crate::core::netvia::command_env_or_block(&p.root) { c.env(k, v); }
     if let Some(e) = a["env"].as_object() { for (k, v) in e { match v.as_str() { Some(s) => c.env(k, s), None => c.env_remove(k) } } }
     let mut child = pair.slave.spawn_command(c).map_err(|e| format!("Could not run {}: {e}", argv[0]))?;
     let pid = child.process_id().unwrap_or(0);

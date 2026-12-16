@@ -24,7 +24,7 @@ impl AskUi {
 }
 
 /// What a row needs besides the message.
-pub struct RowCtx { /** a message's own buttons show without a mouse hovering it (touch) */ pub acts: bool, pub sid: String, pub idx: usize, pub ws: WeakEntity<Workspace>, pub live: bool, pub expand: bool, pub open: HashMap<String, bool>, pub show_thinking: bool, pub chat_size: f32, pub ask: Option<AskUi>, pub plan_rev: bool, pub plan_fb: Option<gpui_kit::Entity<gpui_component::input::InputState>>, pub hide_raw_tool: bool, pub ask_inputs: Vec<gpui_kit::Entity<gpui_component::input::InputState>>, pub ask_focus: Option<gpui_kit::FocusHandle> , pub think_before: u64 }
+pub struct RowCtx { /** a message's own buttons show without a mouse hovering it (touch) */ pub acts: bool, pub sid: String, pub idx: usize, pub ws: WeakEntity<Workspace>, pub live: bool, pub expand: bool, pub open: HashMap<String, bool>, pub show_thinking: bool, /** (0.10.0) tool calls as one line */ pub one_line: bool, /** (0.10.0) this thinking holds the only answer to your message before it */ pub answer_in_thinking: bool, pub chat_size: f32, pub ask: Option<AskUi>, pub plan_rev: bool, pub plan_fb: Option<gpui_kit::Entity<gpui_component::input::InputState>>, pub hide_raw_tool: bool, pub ask_inputs: Vec<gpui_kit::Entity<gpui_component::input::InputState>>, pub ask_focus: Option<gpui_kit::FocusHandle> , pub think_before: u64 }
 
 /// A click that runs on the workspace.
 pub fn act(ws: &WeakEntity<Workspace>, f: impl Fn(&mut Workspace, &mut Window, &mut Context<Workspace>) + 'static) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
@@ -253,7 +253,8 @@ pub fn msg_row(t: &Theme, m: &Msg, c: &RowCtx, cx: &mut App) -> Option<AnyElemen
             if !c.show_thinking && *streaming { return None }
             let key = format!("think{}", c.idx);
             let empty = text.trim().is_empty();
-            let open = !empty && c.open.get(&key).copied().unwrap_or((*streaming && c.live && c.show_thinking) || c.expand);
+            // (0.10.0) the only answer to your message (the model wrote it in its thinking, not in its reply): shown open
+            let open = !empty && c.open.get(&key).copied().unwrap_or((*streaming && c.live && c.show_thinking) || c.expand || (c.answer_in_thinking && !*streaming && !c.live));
             let (sid, k2) = (c.sid.clone(), key.clone());
             let total = ms.map(|m| m + c.think_before).or((c.think_before > 0).then_some(c.think_before));
             // with nothing to show (the model's thinking is hidden), a plain line: no arrow that opens nothing
@@ -386,7 +387,7 @@ pub fn tool_card(t: &Theme, m: &Tool, c: &RowCtx, key: &str, cx: &mut App) -> Op
         .cursor_pointer().on_click(click);
     let mut el = div().w_full().flex().flex_col().gap(px(6.)).px(px(10.)).py(px(8.)).rounded(px(10.)).bg(t.island2).border_1().border_color(if m.state == ToolState::Err { t.red } else { t.bd }).child(head);
     // a working agent: its last steps, as the CLI lists them under the agent (it used to show only the last one)
-    if let Some(a) = a { if a.status == AgentStatus::Running {
+    if let Some(a) = a.filter(|_| !c.one_line) { if a.status == AgentStatus::Running {
         let steps = agent_steps(&m.kids, 3);
         if steps.is_empty() { if let Some(l) = &a.last { el = el.child(div().flex().items_center().gap(px(6.)).text_size(px(12.5)).text_color(t.mu).child(spin(11., t.clay)).child(l.clone())); } }
         else {
@@ -398,10 +399,13 @@ pub fn tool_card(t: &Theme, m: &Tool, c: &RowCtx, key: &str, cx: &mut App) -> Op
                     .child(div().flex_none().font_weight(FontWeight::MEDIUM).text_color(t.tx).child(name)).child(div().min_w_0().overflow_hidden().text_ellipsis().child(sum)))));
         }
     } }
-    if let (Some(d), false) = (&m.diff, open) { el = el.child(mini_diff(t, &d.del, &d.add, false)); }
+    // (0.10.0) "One line" (Settings → Claude → Tool calls): a closed card is its head alone, nothing under it
+    let line_only = c.one_line && !open;
+    if line_only { el = el.py(px(5.)); }
+    if let (Some(d), false, false) = (&m.diff, open, line_only) { el = el.child(mini_diff(t, &d.del, &d.add, false)); }
     // what the tool gave back, in short, without opening the card (the CLI's ⎿ line)
-    if !open && a.is_none() { if let Some((lines, more, err)) = result_preview(m) {
-        el = el.child(div().flex().flex_col().pl(px(20.)).font_family(MONO).text_size(px(12.)).line_height(px(18.)).text_color(if err { t.red } else { t.mu })
+    if !open && !line_only && a.is_none() { if let Some((lines, more, err)) = result_preview(m) {
+        el = el.child(div().relative().child(probe(format!("tool-preview-{}", m.id))).flex().flex_col().pl(px(20.)).font_family(MONO).text_size(px(12.)).line_height(px(18.)).text_color(if err { t.red } else { t.mu })
             .children(lines.into_iter().map(|l| div().whitespace_nowrap().overflow_hidden().text_ellipsis().child(l)))
             .when(more > 0, |d| d.child(div().text_color(t.fa).child(format!("… +{more} line{}", if more == 1 { "" } else { "s" })))));
     } }

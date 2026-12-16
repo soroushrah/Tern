@@ -72,21 +72,36 @@ impl Engines {
             let _ = &cwd;
             // what it wants, typed: a machine of 0.7.0 builds the arguments itself (the line above is for older ones)
             // (0.9.10) the project's own Claude account there, if it chose one (for this session only)
-            let (acct, acct_label, acct_own) = super::accounts::remote_start(&full)?.unwrap_or_default();
+            // (0.10.0) found by the project, not the folder: a worktree session runs outside its project
+            let (acct, acct_label, acct_own) = super::accounts::remote_start(if o2.project.is_empty() { &full } else { &o2.project })?.unwrap_or_default();
             let spec = super::remote::proto::StartSpec { acct, acct_label, acct_own, mode: o2.mode.clone(), model: o2.model.clone().unwrap_or_default(), effort: o2.effort.clone().unwrap_or_default(), resume: o2.resume.clone().unwrap_or_default(), fork: o2.fork, add_dirs: o2.add_dirs.clone(), db_tools: db, chrome: o2.chrome, suggest: o2.suggest, project: super::remote::split(&o2.project).map(|(_, p)| p.to_string()).unwrap_or_default(), title: o2.title.clone(), role: o2.role.clone() };
             return super::remote::session_start_typed(id, &full, args, o2.model.clone().unwrap_or_default(), Some(spec), tx)
+        }
+        // (0.10.0) its network goes through a machine: a plain line in the chat when that machine goes offline (Claude
+        // Code only says "Connection error" after its retries)
+        let at = if o.project.is_empty() { o.cwd.clone() } else { o.project.clone() };
+        super::netvia::forget(id);
+        if let Some(v) = super::netvia::for_dir(&at).filter(|v| v.claude) {
+            let (me, t2, i2) = (Arc::downgrade(self), tx.clone(), id.to_string());
+            super::netvia::on_offline(&v, id, move |text| { if me.upgrade().is_some_and(|e| e.alive(&i2)) { let _ = t2.unbounded_send((i2.clone(), EngineEv::Line(serde_json::json!({ "type": "tern", "what": "notice", "text": text }).to_string()))); } });
         }
         if o.engine_cli { return self.start_cli(id, o, tx) }
         let path = format!("{}:/opt/homebrew/bin:/usr/local/bin", std::env::var("PATH").unwrap_or_default());
         // (0.8.1) this Mac's engine's folder (its variables) is not Claude's to read: a chat here is kept out of it too
         let mut args = live_args(&o);
-        let deny = super::remote::host::deny_rules_for(&super::remote::localengine::dir());
+        let deny = super::remote::host::guard_rules(&super::remote::localengine::dir());
         if !deny.is_empty() && !args.iter().any(|a| a == "--settings") { args.push("--settings".into()); args.push(serde_json::json!({ "permissions": { "deny": deny } }).to_string()); }
         // (0.9.6) the project's network goes through a machine: Claude's traffic there (an offline machine: said, not started)
-        let net = super::netvia::claude_env(&o.cwd)?.unwrap_or_default();
+        // (0.10.0) found by the project, not the folder: a worktree session runs outside its project
+        let at = if o.project.is_empty() { o.cwd.as_str() } else { o.project.as_str() };
+        let net = super::netvia::claude_env(at)?.unwrap_or_default();
         // (0.9.9) the project's Claude account (a key or token it chose): exactly that one (a removed one: said, not started)
-        let (acct, acct_gone) = super::accounts::session_env(&o.cwd)?;
+        let (acct, acct_gone) = super::accounts::session_env(at)?;
+        // (0.10.0) the project's chosen runtimes (JDK, Node, Python venv…), as its terminals and Run tasks have them
+        let rt = super::runtimes::session_env(at, &path);
+        let path = rt.iter().find(|x| x.0 == "PATH").map(|x| x.1.clone()).unwrap_or(path);
         let mut cmd = Command::new(crate::backend::claude_bin());
+        cmd.envs(rt.into_iter().filter(|x| x.0 != "PATH"));
         for k in acct_gone { cmd.env_remove(k); }
         let mut child: Child = cmd.args(args).current_dir(&o.cwd).env("PATH", path).env("TERN_SESSION_MODEL", o.model.clone().unwrap_or_default()).envs(STREAM_ENV).envs(net).envs(acct)
             .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| format!("Could not start claude: {e}"))?;
@@ -113,7 +128,7 @@ impl Engines {
         let token = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0);
         let session = Sess { resume: o.resume.filter(|r| !r.is_empty()), fork: o.fork, new_id: crate::clieng::new_uuid(), mode: o.mode, model: o.model, effort: o.effort, add_dirs: o.add_dirs, tap: o.tap,
             // Tern's tools, as in the Stream engine
-            extra: { let mut x = if o.db_tools { super::db::mcp::session_args(&tern_exe(&o.cwd), true, id) } else { vec![] }; let deny = super::remote::host::deny_rules_for(&super::remote::localengine::dir()); if !deny.is_empty() { x.push("--disallowedTools".into()); x.push(deny.join(",")); } x } };
+            extra: { let mut x = if o.db_tools { super::db::mcp::session_args(&tern_exe(&o.cwd), true, id) } else { vec![] }; let deny = super::remote::host::guard_rules(&super::remote::localengine::dir()); if !deny.is_empty() { x.push("--disallowedTools".into()); x.push(deny.join(",")); } x } };
         let (t1, t2, t3, i1, i2, i3) = (tx.clone(), tx.clone(), tx, id.to_string(), id.to_string(), id.to_string());
         let me = self.clone();
         let eng = Eng::start(Start { id: id.to_string(), cwd: o.cwd, claude: crate::backend::claude_bin(), exe, session, home: crate::backend::extras::home(), token },

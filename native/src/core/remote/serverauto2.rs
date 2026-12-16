@@ -373,6 +373,16 @@ pub fn save(inner: &Inner, mut a: Auto2, by: &str, person: bool) -> Result<Auto2
     put(inner, &a);
     Ok(a)
 }
+/// (0.10.0) On or Off and nothing else: read again under the lock, so what another device changed meanwhile (what to
+/// do, its rules, today's spend) is kept. A person's tap (`by`: its maker or the machine's owner).
+pub fn set_on(inner: &Inner, id: &str, on: bool, by: &str) -> Result<Auto2, String> {
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut a = get(inner, id).ok_or("No such automation")?;
+    if a.by != by && !host::is_owner(inner, by) { return Err("Only who made it (or the machine's owner) changes it".into()) }
+    a.on = on;
+    put(inner, &a);
+    Ok(a)
+}
 impl Auto2 { fn then_rules(&self) -> Vec<String> { vec![self.then.reply.clone(), self.then.set_rule.clone(), self.then.send_rule.clone()] } }
 pub fn delete(inner: &Inner, id: &str, by: &str) -> Result<(), String> {
     let a = get(inner, id).ok_or("No such automation")?;
@@ -664,8 +674,8 @@ pub fn tick(inner: &Arc<Inner>) {
                 write(&p, &mcp_config_with(&host::own_exe_pub(), std::slice::from_ref(&c), &|id| new_pass(&base(inner), id)));
                 let reads: Vec<String> = c.reads.iter().map(|x| format!("mcp__{}__{x}", slug(&c.name))).collect();
                 let tools = crate::core::automation::Tools::Mcp { config: p.to_string_lossy().to_string(), reads };
-                let (env, only) = match host::cred_pairs(inner, &a.by) { Ok(x) => x, Err(e) => { update(inner, &a.id, |x| x.last_error = e); continue } };
-                let looked = crate::core::automation::claude_call_with(&crate::core::automation::watch_prompt(&a.look), None, &a.root, 300, &env, only, &tools);
+                let (env, only) = match host::cred_pairs(inner, &a.by, &a.root) { Ok(x) => x, Err(e) => { update(inner, &a.id, |x| x.last_error = e); continue } };
+                let looked = crate::core::automation::claude_call_as(&crate::core::automation::watch_prompt(&a.look), None, &a.root, 300, &env, only, &tools, super::localengine::is_engine_process());
                 if let Ok((_, cost)) = &looked { add_look_cost(inner, &a.id, *cost); }
                 match looked.and_then(|(text, _)| crate::core::automation::watch_items(&text)) {
                     Ok(items) => { for i in items { let c = Card { id: i.id, title: i.title, text: i.text, url: i.url, ..Default::default() }; take(inner, &a, &c, first); } update(inner, &a.id, |x| x.last_error.clear()); }

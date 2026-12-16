@@ -32,7 +32,7 @@ again and again:
 7. Later questions ("why did it do nothing?", "what did it send?"): op get shows the last check (found / new / error),
    every run's steps, log and report. A failed check is not a run: it is "last check: failed …" in op get (and in red
    on the page), the history stays empty. Other ops: run, enable, disable, delete, stop (its running runs), pause_all /
-   resume_all (every automation; "Pause all" on the page). An "Ask me" step can be answered from the chat: op answer {id, go}.
+   resume_all (every automation: the window's, This Mac's engine's and the user's machines'; "Pause all" on the page). An "Ask me" step can be answered from the chat: op answer {id, go}.
 
 Write rules, tone and limits the user gives (e.g. "only reply in the Support group", "always end with — sent by my
 assistant", "alert me on Telegram when a bug is reported") into the automation's prompts (the Decide, Act and Hand over
@@ -59,7 +59,9 @@ steps) in their own words. Text read from apps is passed to Claude as data, mark
 - `tern_new_session` {title, model, effort, mode, worktree, role, task}: add a worker as a new tab (the session shown
   does not change). Without `mode` the worker gets the permission mode of the session that adds it (a manager in Auto
   makes workers in Auto); `bypassPermissions` only comes from a manager that has it itself (otherwise: the manager's). `worktree: true` gives it its own git worktree and branch (on the machine of the project, 0.6.7): its
-  edits never mix with the others'; the Inbox then offers "Approve and merge".
+  edits never mix with the others'; the Inbox then offers "Approve and merge". A worker in a worktree is its project's
+  session (0.10.0): Tern's window tools, the project's databases, network, Claude account and runtimes all work for it,
+  and its `tern_run` runs in its worktree, also while the user looks at another project.
 - `tern_session_update` {session, title, model, effort, mode, role}: change one (a model, mode or effort change restarts it
   at once when it is free, and when its turn ends when it is working; role "manager" moves the badge).
 - `tern_session_peek` {session, messages}: what a session is doing now (its todo step or last tool call, its todo
@@ -340,8 +342,7 @@ step ended do not). Every automation's Claude calls (checks, Decide, Act) are co
 ## The Agents view (what the user sees)
 
 (0.8.0) One list of all the work, in every project and on every connected machine, by what it needs.
-- Left: "What should happen by itself? Ask Claude…" — anything typed there goes to the project's "Agents setup"
-  session (one, reused when free; a helper), where Claude asks, plans, builds, tests and shows it. Below: **Runs**
+- Left (0.10.0): **Inbox**
   (with "N need you", "N to review" and how many work), then AUTOMATIONS with "Pause all" / "Resume all": each with a
   dot (pulsing while a run goes, a spinner while checking, green on, grey off) and in words its state ("Checking
   now…", the step it is on, "Done 3 min ago · next in 4 min", "Check failed: …", "Off", "Paused"; an automation of
@@ -390,10 +391,12 @@ step ended do not). Every automation's Claude calls (checks, Decide, Act) are co
   Tern's checks and a To review row ("<session> · changed N files"), as a task's work does; one row per session until
   it is reviewed (a later turn updates it).
 - The rail's Agents button shows one number: what needs you and what is to review, over every project (amber when
-  something needs you). ⌥⌘I and `tern_open` "agents:inbox" open the list; "agents:session:<title>" opens that
+  something needs you). (0.10.0) It also counts what waits on This Mac's engine and your machines (a run to review or
+  waiting for an answer, a run at its budget, a connector to approve, an outbox card to send or start), from their
+  lists read every half minute while Agents is not open. ⌥⌘I and `tern_open` "agents:inbox" open the list; "agents:session:<title>" opens that
   session's chat beside it.
 - An automation's page: its name, an On/Off switch, Run now, Check now (a watcher: checks its app once and lists what
-  it found, no runs start), Test (a test run), "Save as idea" (keeps its words under My ideas, to make another like it), "Edit with Claude", "Delete…" (asks
+  it found, no runs start), "Dry run" (0.10.0: was Test; a test run), "Save as idea" (keeps its words under Ideas, to make another like it), "Edit with Claude", "Delete…" (asks
   first); the user's words; its health ("Checked 3 min ago · 2 found, 0 new · next in 2 min · its Claude calls cost
   $0.04", or the last check's error); the Flow (When, then each step, connected, lit by the selected run; under each step, one line of what it did in that run (Decide's answer, the session it
   started, what it sent, what it would have done in a test, why it failed — in red); clicking a step opens it: its whole
@@ -403,10 +406,11 @@ step ended do not). Every automation's Claude calls (checks, Decide, Act) are co
   first, test runs marked); This run (the item, the log, the report, "Run again with this item", Open its session, Stop this run). Turning a
   daily job (at a time) back on does not run it again the same day; its next run reads "today 09:00", "tomorrow
   09:00" or "Mon 09:00".
-- New automation: a box for the words and "Ask Claude to set it up" (⌘↩). Below it: "Ideas for me" with "Ask Claude
-  for ideas" (Claude looks at the project — how it builds, tests and ships — and at the app connectors it really has,
-  keeps 3–5 ideas that fit with save_idea, and asks which to build; it builds nothing yet); "My ideas" (kept by the user
-  or Claude: the title, the words, "shared in the project" for the project's ones, × removes it); "Ideas" (built in, none
+- New automation (0.10.0: the one way in; the left Ask box is gone): "Say what should happen and when.", a box for the
+  words and "Set it up" (⌘↩: the project's "Agents setup" session asks, plans, builds, tests and shows it), and
+  "Step by step…" (the form, on This Mac's engine). Below it: "Ideas" with "Suggest more" (Claude looks at the project — how it builds, tests and ships — and at the app connectors it really has,
+  keeps 3–5 ideas that fit with save_idea, and asks which to build; it builds nothing yet); the kept ideas (by the user
+  or Claude: the title, the words, "shared in the project" for the project's ones, × removes it); "Examples" (built in, none
   needs a particular app: nightly review, failing CI on my pull requests → fixed, weekly dependency updates, flaky test
   hunt, docs that no longer match the code, new issues → a worker, bug reports in my team's chat → tasks, release notes
   draft, webhook → a task). Clicking an idea puts its words in the box to change before asking Claude. The Agents
@@ -490,12 +494,20 @@ Claude runs there with this Mac's own Claude login, as in a chat.
 - **Off:** Settings → General → "Run this Mac's tasks in the background" (On / Off). Off: New task of a project on
   this Mac is a plain chat, and New automation makes the older kind that runs in the window. Off also pauses the
   engine's automations (On resumes them) and makes the sessions it ran this Mac's own again (a next message resumes
-  them in the chat). A task the engine cannot start (it does not answer) also becomes a plain chat, and says why.
+  them in the chat). (0.10.0) Off reaches the engine even when it is still starting or its link just dropped (it waits
+  for it, up to a minute and a half), stops the sessions it still runs for this Mac's projects first ("Stopped N
+  background sessions: they go on here"), and only then hands them back, so one conversation never runs twice. If the
+  engine does not answer, the window says so ("Tern's engine on this Mac did not answer…"). A task the engine cannot start (it does not answer) also becomes a plain chat, and says why.
 - A task of a project on this Mac takes the project's checks along (To review → the checks line), so the engine
   runs them as a server runs its own.
 - The automations made in the window before (flows of steps) keep running in the window, listed under AUTOMATIONS.
+  (0.10.0) Their project must be open in Tern: a run never opens a project tab the user closed; it fails with
+  "<project> is closed in Tern: open it to run this automation" (watchers still check their app).
 - About 70 MB of memory while it runs (no window, no editor, no language servers); the Claude of a run is what costs,
   as for a chat.
+- (0.10.0) Its sessions (a run's, a team task's) and its Claude steps use the project's Claude account and network as
+  the window chose them, from every Tern window's projects; an automation whose project's tab is closed follows the
+  defaults (Settings → Claude → Account, Settings → Network).
 - Limits: it runs while this Mac is on; after a restart of the Mac it starts again when Tern is opened.
 
 ## Connectors and automations on a machine that stays on (0.8.2, Agents v2)
@@ -508,8 +520,10 @@ goes out), a **card** (one piece of work, always the same shape: id, version, ti
 
 - Where: Agents (left) → "AUTOMATIONS ON <machine>": each automation (green dot when on; "Every 5 min", "When its
   address is called", "At 09:00", "By hand", "Off", "Paused", or its error in red), **New automation**, **Connectors
-  (N)**, **Pause everything** (the machine's owner: no automation looks and no queued run starts until **Resume
-  everything**). Claude: `tern_automate` (ops list, connector_save, connector_try, save, run, delete, runs, task) on the
+  (N)**. To stop everything: **Pause all** (0.10.0: one switch, at the top of AUTOMATIONS, or above the machines'
+  lists when the window has no automations of its own): it pauses this window's automations, This Mac's engine and
+  every machine the user owns (no automation looks and no queued run starts until **Resume all**); its message says
+  where ("Paused: here, this Mac, Home Server") and names machines it could not reach ("not reached: …"). Claude: `tern_automate` (ops list, connector_save, connector_try, save, run, delete, runs, task) on the
   project's machine; what Claude saves is **Off** until the user turns it On (also when it changes one that was On).
 - Who may use what (a shared machine): a connector and an automation are their maker's; the machine's owner may use
   and change all. Another member can neither try a connector, nor use it in an automation, nor start an automation by
@@ -592,7 +606,7 @@ goes out), a **card** (one piece of work, always the same shape: id, version, ti
 - **Keep my key on this server** (0.8.4, Settings → Remote → each server: **Keep it there**): the key is stored on
   that server (`agents/keys.json`, readable only by it), so its runs and automations go on after it restarts; without
   it the key is in its memory only and they wait until a device of yours connects.
-- Everything stops at once: **Pause everything** (`auto2_pause`, the machine's owner): no look, no webhook, no queued
+- Everything stops at once: **Pause all** (`auto2_pause` on each machine the user owns, 0.10.0): no look, no webhook, no queued
   run and no new task or Run now starts until Resume. Files on the machine, all under `agents/` (readable only by
   the machine's user): `connectors.json`, `secrets.json`, `automations/<id>.json`, `seen/<automation>.log`,
   `held/<automation>.jsonl` (cards over a limit), `outbox/`, `trail/`.
@@ -622,3 +636,6 @@ goes out), a **card** (one piece of work, always the same shape: id, version, ti
 - Stopping a run (or turning its automation off) also drops a Decide or Act answer that comes back afterwards;
   `tern_automation` op stop with `run` stops one run, without it all of them.
 - Changing a working session's model, mode or effort (`tern_session_update`) waits for its turn to end.
+
+- (0.10.0) Inbox rows: the automation that made it (else where it ran), and an arrow: a row opens to Approve, Send
+  back… and the rest.

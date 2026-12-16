@@ -46,22 +46,11 @@ fn limit_for(t: &Trigger) -> u64 { match t { Trigger::Watch { every_min, .. } =>
 impl Workspace {
     fn auto_mut(&mut self, aid: &str) -> Option<&mut Automation> { self.saved.automations.iter_mut().find(|a| a.id == aid) }
     fn auto_run_mut(&mut self, aid: &str, rid: &str) -> Option<&mut Run> { self.auto_mut(aid).and_then(|a| a.runs.iter_mut().find(|r| r.id == rid)) }
-    /// The project an automation works in (opened in Tern when it is not yet), else the one shown.
+    /// The project an automation works in, else the one shown. (0.10.0) Only a project open in Tern: a project tab the
+    /// user closed is never opened again by a run (it came back at every run); such a run says it needs the project.
     fn auto_project(&mut self, a: &Automation) -> Option<String> {
         match a.project.as_ref().filter(|r| !r.is_empty()) {
-            Some(root) => {
-                let root = root.trim_end_matches('/').to_string();
-                if let Some(p) = self.saved.projects.iter().find(|p| p.root == root) { return Some(p.id.clone()) }
-                if crate::core::remote::is_remote(&root) || std::path::Path::new(&root).is_dir() {
-                    let keep = self.saved.active_id.clone();
-                    crate::ui::shell::add_project(&mut self.saved, &root);
-                    let id = self.saved.projects.iter().find(|p| p.root == root).map(|p| p.id.clone());
-                    // opened for the run; the user's view stays where it was
-                    if keep.is_some() { self.saved.active_id = keep; }
-                    return id
-                }
-                None
-            }
+            Some(root) => { let root = root.trim_end_matches('/'); self.saved.projects.iter().find(|p| p.root.trim_end_matches('/') == root).map(|p| p.id.clone()) }
             None => self.saved.active_id.clone(),
         }
     }
@@ -293,11 +282,33 @@ impl Workspace {
         let mut args = json!({ "root": root, "id": aid, "op": op }); if let (Some(o), Some(e)) = (args.as_object_mut(), extra.as_object()) { for (k, v) in e { o.insert(k.clone(), v.clone()); } }
         crate::core::remote::call(root, "auto_act", args).map(|v| v.as_str().unwrap_or("").to_string())
     }
-    /// Pause all / run again: this window's automations, and those of every project on a machine that runs them.
+    /// Pause all / run again: this window's automations, those of every project on a machine that runs them, and
+    /// (0.10.0) every automation of This Mac's engine and of the machines this person owns (Agents v2): one switch,
+    /// one meaning. Once done, a message says where it paused and which machines it could not reach.
     pub fn auto_pause_all(&mut self, paused: bool, cx: &mut Context<Self>) {
         self.saved.automations_paused = paused; self.persist();
         let roots: Vec<String> = self.saved.automations.iter().filter_map(|a| self.auto_server(a)).collect::<std::collections::BTreeSet<_>>().into_iter().collect();
-        std::thread::spawn(move || for r in roots { let host = crate::core::remote::split(&r).map(|x| x.1.to_string()).unwrap_or_default(); let _ = crate::core::remote::call(&r, "auto_act", json!({ "root": host, "id": "", "op": "pause", "paused": paused })); });
+        // the machines with automations of their own: the ones read last, and This Mac's engine when it is on
+        let mut ids: Vec<String> = self.agents.machines.iter().filter(|(_, m)| !m.member).map(|(i, _)| i.clone()).collect();
+        if !self.saved.settings.engine_off { if let Some(e) = crate::core::remote::localengine::id() { if !ids.contains(&e) { ids.push(e); } } }
+        ids.sort();
+        let named: Vec<(String, String)> = ids.into_iter().map(|i| { let n = self.machine_name(&crate::core::remote::join(&i, "/")); (i, n) }).collect();
+        for (i, _) in &named { if let Some(m) = self.agents.machines.get_mut(i) { m.paused = paused; } }
+        cx.spawn(async move |w, cx| {
+            let (done, missed) = cx.background_executor().spawn(async move {
+                for r in roots { let host = crate::core::remote::split(&r).map(|x| x.1.to_string()).unwrap_or_default(); let _ = crate::core::remote::call(&r, "auto_act", json!({ "root": host, "id": "", "op": "pause", "paused": paused })); }
+                let (mut done, mut missed) = (vec![], vec![]);
+                for (i, n) in named {
+                    let up = crate::core::remote::link(&i).ok().is_some_and(|l| l.state().online() && l.has("agents2"));
+                    if up && crate::core::remote::call(&crate::core::remote::join(&i, "/"), "auto2_pause", json!({ "on": paused })).is_ok() { done.push(n) } else { missed.push(n) }
+                }
+                (done, missed)
+            }).await;
+            let _ = w.update(cx, |w, cx| {
+                let msg = pause_all_words(paused, &done, &missed);
+                w.flash(&msg, cx); w.agents2_tick(cx);
+            });
+        }).detach();
         cx.notify();
     }
     /// On or off (an automation of a server project: there).
@@ -404,6 +415,10 @@ impl Workspace {
             }
             if let Some(r) = self.auto_run_mut(aid, rid) { if let Some(s) = r.steps.get_mut(at) { *s = "running".into(); } }
             let pid = self.auto_project(&a);
+            if pid.is_none() && !run.dry {
+                let name = a.project.as_deref().unwrap_or("").trim_end_matches('/').rsplit('/').next().unwrap_or("").to_string();
+                self.auto_finish(aid, rid, "failed", &closed_words(&name), cx); return
+            }
             let cwd = pid.as_ref().and_then(|p| self.saved.projects.iter().find(|x| &x.id == p)).map(|p| p.root.clone()).unwrap_or_default();
             let report = run.report.clone();
             // a test run: says what it would do, changes nothing (deciding stays real: it only reads)
@@ -648,3 +663,14 @@ mod clock_tests {
         assert!(now >= day0 && now - day0 < 86_400_000 && (now - day0) / 3_600_000 == h as u64 || (now - day0) / 3_600_000 == h as u64 + 1);
     }
 }
+
+/// (0.10.0) What Pause all / Resume all did, in a few words: where, and which machines it could not reach.
+pub fn pause_all_words(paused: bool, done: &[String], missed: &[String]) -> String {
+    let mut places = vec!["here".to_string()]; places.extend(done.iter().cloned());
+    let mut s = format!("{} {}", if paused { "Paused:" } else { "Resumed:" }, places.join(", "));
+    if !missed.is_empty() { s.push_str(&format!(" · not reached: {}", missed.join(", "))); }
+    s
+}
+
+/// (0.10.0) Why a window automation's run did not start: its project is closed in Tern (it is not opened again for it).
+pub fn closed_words(project: &str) -> String { format!("{} is closed in Tern: open it to run this automation", if project.is_empty() { "Its project".to_string() } else { project.to_string() }) }

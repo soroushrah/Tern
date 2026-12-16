@@ -94,7 +94,7 @@ pub struct Settings {
     /// "Always Select Opened File", VS Code's explorer.autoReveal; on, as Tern's web-view app always did)
     #[serde(rename = "treeFollow", default = "yes")] pub tree_follow: bool,
     /// (0.9.1) search leaves out what .gitignore lists (VS Code's way; off: as JetBrains, everything but build folders)
-    #[serde(rename = "searchSkipGitignored", default)] pub search_skip_gitignored: bool, #[serde(default)] pub model: String, #[serde(default)] pub effort: String,
+    #[serde(rename = "searchSkipGitignored", default)] pub search_skip_gitignored: bool, #[serde(default)] pub model: String, #[serde(default)] pub effort: String, /** (0.10.0) tool calls in the chat shown as one line each (name and what it did), no preview under them */ #[serde(rename = "toolOneLine", default)] pub tool_one_line: bool,
     #[serde(rename = "keepWarmMin", default = "warm")] pub keep_warm_min: u64, #[serde(rename = "suggestPrompts", default = "yes")] pub suggest_prompts: bool,
     #[serde(rename = "showThinking", default = "yes")] pub show_thinking: bool, #[serde(rename = "chatSize", default = "chat14")] pub chat_size: f32,
     #[serde(rename = "chatFont", default = "sans")] pub chat_font: String, #[serde(rename = "vimInput", default)] pub vim_input: bool,
@@ -268,11 +268,59 @@ pub fn new_install() -> Saved { let mut s = Saved::default(); s.settings.keymap_
 impl Settings { pub fn preset(&self) -> &'static str { super::keymap::preset_id(self.keymap_preset.as_deref()) } }
 /// The saved state as it is on disk (no import, no repair): for Claude's database tools.
 pub fn load_quiet() -> Option<Saved> { std::fs::read_to_string(state_path()).ok().and_then(|t| serde_json::from_str(&t).ok()) }
+/// (0.10.0) Every window's saved state as it is on disk (read only: never repaired, never moved aside), window 1's
+/// first, then state-2.json, state-3.json… A window that is not open now counts too: its projects open again with it.
+pub fn windows_quiet() -> Vec<(std::path::PathBuf, Saved)> {
+    let first = if std::env::var("TERN_NATIVE_STATE").is_ok() { state_path() } else { state_path_for(1) };
+    let mut files = vec![first.clone()];
+    if first.file_name().is_some_and(|n| n == "state.json") {
+        if let Some(rd) = first.parent().and_then(|d| std::fs::read_dir(d).ok()) {
+            let mut more: Vec<(u32, std::path::PathBuf)> = rd.flatten().filter_map(|e| { let n = e.file_name().to_string_lossy().to_string();
+                n.strip_prefix("state-").and_then(|x| x.strip_suffix(".json")).and_then(|x| x.parse::<u32>().ok()).filter(|x| *x > 1).map(|x| (x, e.path())) }).collect();
+            more.sort();
+            files.extend(more.into_iter().map(|(_, p)| p));
+        }
+    }
+    files.into_iter().filter_map(|p| { let s = std::fs::read_to_string(&p).ok().and_then(|t| serde_json::from_str::<Saved>(&t).ok())?; Some((p, s)) }).collect()
+}
+/// (0.10.0) The other windows' saved states (not this one's). Tests that set no state file of their own read none,
+/// never the developer's own.
+pub fn other_windows_quiet() -> Vec<Saved> {
+    if cfg!(test) && std::env::var("TERN_NATIVE_STATE").is_err() { return vec![] }
+    let own = state_path();
+    windows_quiet().into_iter().filter(|(p, _)| *p != own).map(|(_, s)| s).collect()
+}
 pub fn save(s: &Saved) { save_to(&state_path(), s) }
 /// Save to the file the app opened (a test's file stays its own even when another test points TERN_NATIVE_STATE elsewhere).
 pub fn save_to(p: &std::path::Path, s: &Saved) {
     let p = p.to_path_buf(); let _ = std::fs::create_dir_all(p.parent().unwrap());
     if let Ok(t) = serde_json::to_string(s) { let tmp = p.with_extension("tmp"); if std::fs::write(&tmp, t).is_ok() { let _ = std::fs::rename(tmp, p); } }
+}
+/// (0.10.0) The project a session's folder belongs to: the longest project root that holds it, else a project whose
+/// session works in that worktree (a remote one too), else the main checkout of a git worktree on this computer (Tern's
+/// worktrees live in ~/.tern/worktrees, outside every project). None: no project of these (never "the one in view").
+pub fn project_for_dir<'a>(projects: &'a [Project], dir: &str) -> Option<&'a Project> {
+    let dir = dir.trim_end_matches('/');
+    let under = |d: &str, r: &str| { let r = r.trim_end_matches('/'); !r.is_empty() && (d == r || d.starts_with(&format!("{r}/"))) };
+    let by_root = |d: &str| projects.iter().filter(|p| under(d, &p.root)).max_by_key(|p| p.root.len());
+    by_root(dir)
+        .or_else(|| projects.iter().find(|p| p.sessions.iter().any(|s| s.wt.as_ref().is_some_and(|w| under(dir, &w.path)) || s.cwd.as_deref().is_some_and(|c| !c.is_empty() && under(dir, c)))))
+        .or_else(|| (!super::remote::is_remote(dir)).then(|| super::remote::wt::main_root(dir)).flatten().and_then(|m| by_root(&m)))
+}
+/// (0.10.0) Where a session's task or command runs (tern_run): the project's folder for a session in it, the session's
+/// own worktree (its top folder) for a worktree session, so a worker builds and tests its own changes, never the main
+/// checkout's.
+pub fn run_dir(p: &Project, cwd: &str) -> String {
+    let cwd = cwd.trim_end_matches('/');
+    let under = |d: &str, r: &str| { let r = r.trim_end_matches('/'); !r.is_empty() && (d == r || d.starts_with(&format!("{r}/"))) };
+    if cwd.is_empty() || under(cwd, &p.root) { return p.root.clone() }
+    if let Some(w) = p.sessions.iter().filter_map(|s| s.wt.as_ref()).find(|w| under(cwd, &w.path)) { return w.path.trim_end_matches('/').to_string() }
+    if !super::remote::is_remote(cwd) && super::remote::wt::main_root(cwd).is_some_and(|m| m.trim_end_matches('/') == p.root.trim_end_matches('/')) {
+        // the worktree's top folder: the one with the `.git` file
+        let mut d = std::path::Path::new(cwd);
+        loop { if d.join(".git").is_file() { return d.to_string_lossy().to_string() } match d.parent() { Some(x) => d = x, None => break } }
+    }
+    p.root.clone()
 }
 pub fn uid() -> String { let n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0); format!("{:08x}", (n as u64).wrapping_mul(0x9E3779B97F4A7C15) >> 32) }
 
@@ -280,6 +328,25 @@ impl Default for Saved { fn default() -> Self { Saved { projects: vec![], active
 
 #[cfg(test)]
 mod state_file_tests {
+    /// (0.10.0) tern_run of a worktree session runs in its own worktree (it ran in the main checkout and tested code it
+    /// never changed); a session in the project runs in the project's folder.
+    #[test]
+    fn a_worktree_sessions_task_runs_in_its_worktree() {
+        let d = std::env::temp_dir().join(format!("tern-rundir-{}", std::process::id())); let _ = std::fs::remove_dir_all(&d);
+        let proj = d.join("shop"); let wt = d.join("worktrees/shop-w1");
+        std::fs::create_dir_all(proj.join(".git/worktrees/w1")).unwrap(); std::fs::create_dir_all(wt.join("src")).unwrap();
+        std::fs::write(wt.join(".git"), format!("gitdir: {}/.git/worktrees/w1\n", proj.display())).unwrap();
+        let root = proj.to_string_lossy().to_string();
+        let mut p: super::Project = serde_json::from_value(serde_json::json!({"id": "p", "name": "shop", "root": root, "color": "#7aa2ff", "tabs": [], "sessions": [], "split": "1", "panes": []})).unwrap();
+        assert_eq!(super::run_dir(&p, &format!("{root}/src")), root, "a session in the project: its folder");
+        assert_eq!(super::run_dir(&p, ""), root);
+        assert_eq!(super::run_dir(&p, &wt.join("src").to_string_lossy()), wt.to_string_lossy(), "a worktree session: its worktree's top folder");
+        // a remote project's worktree: the session's own one
+        p.root = "tern://abc/home/me/shop".into();
+        p.sessions.push(super::Session { id: "s1".into(), wt: Some(super::Worktree { path: "tern://abc/home/me/.tern/worktrees/shop-w2".into(), branch: "w2".into(), base: "main".into(), base_sha: String::new(), merged: false }), ..Default::default() });
+        assert_eq!(super::run_dir(&p, "tern://abc/home/me/.tern/worktrees/shop-w2/app"), "tern://abc/home/me/.tern/worktrees/shop-w2");
+        let _ = std::fs::remove_dir_all(&d);
+    }
     /// A state file that is there but cannot be read is kept, and its owner stays an existing user: Tern classic, no
     /// first-run card (it looked like a new install: VS Code keys and the question).
     #[test]

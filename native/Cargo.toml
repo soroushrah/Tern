@@ -77,6 +77,8 @@ wry = { version = "0.58", default-features = false, features = ["os-webview", "d
 # the window (GPUI, the web panel, the Mac window libraries); off: Tern's engine only (Tern Server, Linux)
 default = ["ui"]
 ui = ["dep:gpui-kit", "dep:gpui-base", "dep:gpui-component", "dep:sum_tree", "dep:refineable", "dep:ropey", "dep:wry", "dep:objc2-app-kit", "dep:objc2-web-kit", "dep:block2"]
+# developer only: the screen tour (src/uitour.rs) draws real screens to PNG for UX reviews; never in a release
+tour = ["ui", "gpui-kit/test-support"]
 
 [profile.release]
 opt-level = 3
