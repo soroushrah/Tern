@@ -113,7 +113,9 @@ impl Drop for Calling { fn drop(&mut self) { CALLS.fetch_sub(1, std::sync::atomi
 fn claude(inner: &Inner, root: &str, a: &Automation, rid: Option<&str>, prompt: &str, model: Option<&str>, limit: u64, tools: &au::Tools) -> Result<String, String> {
     let (env, only) = account(inner, a, root)?;
     let _c = Calling::new();
-    let (text, cost) = au::claude_call_with(prompt, model, root, limit, &env, only, tools)?;
+    // (0.10.0) the window's own per-project account and network only in This Mac's engine (its window's automations):
+    // a device's automation on another Mac uses what that device's chats there use, never that Mac's own choices
+    let (text, cost) = au::claude_call_as(prompt, model, root, limit, &env, only, tools, super::localengine::is_engine_process())?;
     add_cost(inner, root, &a.id, rid, cost);
     Ok(text)
 }
