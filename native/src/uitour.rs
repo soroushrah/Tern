@@ -29,12 +29,17 @@ fn fixture(home: &std::path::Path) -> serde_json::Value {
     let proj = home.join("Projects/shop"); let _ = std::fs::create_dir_all(proj.join("src"));
     let _ = std::fs::write(proj.join("src/app.py"), "def main():\n    print('hello')\n");
     let _ = std::fs::write(proj.join("README.md"), "# Shop\n");
+    let _ = std::fs::write(proj.join("package.json"), r#"{"name":"shop","scripts":{"dev":"vite","build":"vite build","test":"vitest"},"dependencies":{"vue":"^3.4.0"}}"#);
     let sess = |id: &str| json!({"id": id, "title": "Session 1", "mode": "acceptEdits", "msgs": [], "status": "done", "usage": {"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"thinking":0}, "cost": 0.0, "turns": 0});
     json!({"projects": [
-        {"id": "p", "name": "shop", "root": proj.to_string_lossy(), "color": "#7aa2ff", "tabs": [], "sessions": [sess("s")], "activeSession": "s", "split": "1", "panes": ["s"]},
+        {"id": "p", "name": "shop", "root": proj.to_string_lossy(), "color": "#7aa2ff", "tabs": [], "sessions": [sess("s")], "activeSession": "s", "split": "1", "panes": ["s"],
+            "inbox": [{"id": "i1", "kind": "run", "title": "Review PR #42: fix login", "summary": "Looks good; one test missing for empty passwords.", "state": "new", "created": 1797400000000u64, "automation": "a1"},
+                      {"id": "i2", "kind": "task", "title": "Upgrade Vue to 3.5", "summary": "Done: 3 files changed, tests pass.", "state": "seen", "created": 1797300000000u64}]},
         {"id": "r", "name": "api", "root": "tern://m-office/home/me/api", "color": "#e0a050", "tabs": [], "sessions": [sess("s2")], "activeSession": "s2", "split": "1", "panes": ["s2"]}],
         "activeId": "p", "settings": {"theme": "dark", "fontSize": 14, "claudeMode": "acceptEdits", "claudeEngine": "stream",
             "remoteMacs": [{"id": "m-office", "name": "Office server", "server": true}, {"id": "m-studio", "name": "Studio Mac"}]},
+        "automations": [{"id": "a1", "name": "Review new pull requests", "enabled": true, "describe": "Every hour, review new pull requests and put the review in the Inbox.", "trigger": {"kind": "schedule", "every_min": 60}, "steps": [{"kind": "session", "title": "PR reviewer"}], "project": proj.to_string_lossy()},
+                        {"id": "a2", "name": "Morning summary", "enabled": false, "describe": "Every weekday at 9:00, summarize yesterday's commits.", "trigger": {"kind": "schedule", "every_min": 0, "at": "09:00"}, "steps": [], "project": proj.to_string_lossy()}],
         "layout": {"tree": 264, "claude": 600, "term": 240, "claudeDock": "side", "claudeH": 320, "claudeOpen": true}, "showTree": true})
 }
 
@@ -42,7 +47,8 @@ fn databases(home: &std::path::Path) -> serde_json::Value {
     let root = home.join("Projects/shop").to_string_lossy().to_string();
     json!({"folders": {root: {"dbs": [
         {"id": "d1", "name": "shop local", "engine": "postgres", "host": "127.0.0.1", "port": 5432, "user": "shop", "database": "shop", "env": "local"},
-        {"id": "d2", "name": "shop prod", "engine": "mysql", "host": "db.internal", "port": 3306, "user": "ro", "database": "shop", "env": "prod", "ssh": {"host": "bastion.example.com", "user": "me", "port": 22, "key": ""}}]}}})
+        {"id": "d2", "name": "shop prod", "engine": "mysql", "host": "db.internal", "port": 3306, "user": "ro", "database": "shop", "env": "prod", "ssh": {"host": "bastion.example.com", "user": "me", "port": 22, "key": ""}}],
+        "bookmarks": [{"id": "b1", "name": "Dev server", "url": "http://localhost:5173"}]}}})
 }
 
 pub fn run(dir: Option<&str>) {
@@ -56,7 +62,7 @@ pub fn run(dir: Option<&str>) {
     std::fs::write(&st, fx.to_string()).unwrap();
     std::fs::write(home.join(".tern/native/databases.json"), databases(&home).to_string()).unwrap();
     unsafe { std::env::set_var("HOME", &home); std::env::set_var("TERN_NATIVE_STATE", &st); std::env::set_var("TERN_NO_ENGINE", "1");
-        std::env::set_var("TERN_PASTEBOARD", "tern-tour"); std::env::set_var("TERN_TRASH_DIR", home.join(".Trash")); std::env::set_var("TERN_CODESPACES", "1"); }
+        std::env::set_var("TERN_PASTEBOARD", "tern-tour"); std::env::set_var("TERN_TRASH_DIR", home.join(".Trash")); std::env::set_var("TERN_CODESPACES", "1"); std::env::set_var("TERN_DOCKER_BIN", "/usr/bin/false"); }
     let mut cx = VisualTestAppContext::with_asset_source(gpui_kit::platform::current_platform(false), std::sync::Arc::new(crate::assets::Assets));
     cx.update(|cx| { gpui_kit::init(cx); gpui_component::init(cx); crate::ui::shell::bind_keys(cx); crate::ui::chat::bind_keys(cx); crate::ui::overlays::bind_keys(cx); crate::ui::choice::bind_keys(cx); crate::ui::webpanel::bind_keys(cx); crate::ui::actions::bind(cx, &crate::core::keymap::load().0);
         let _ = cx.text_system().add_fonts(crate::assets::FONTS.iter().map(|b| std::borrow::Cow::Borrowed(*b)).collect()); });
@@ -73,7 +79,7 @@ use gpui_kit::point;
 
 /// Back to the plain window between screens.
 fn reset(t: &mut Tour) {
-    t.ws(|w, _, cx| { w.overlay = None; w.proj_menu = None; w.remote.menu = false; w.remote.net_dlg = None; w.remote.acct_dlg = None; w.remote.dlg = None; w.center = Center::Editor; cx.notify(); });
+    t.ws(|w, _, cx| { w.overlay = None; w.choice = None; w.dbg.shown = false; w.show_term = false; w.proj_menu = None; w.remote.menu = false; w.remote.net_dlg = None; w.remote.acct_dlg = None; w.remote.dlg = None; w.center = Center::Editor; cx.notify(); });
 }
 fn settings(t: &mut Tour, tab: &str) {
     reset(t);
@@ -115,4 +121,15 @@ fn steps(t: &mut Tour) {
     reset(t); t.ws(|w, window, cx| { w.open_overlay("run", window, cx); cx.notify(); }); t.shot("run-tasks");
     reset(t); t.ws(|w, window, cx| { w.open_overlay("actions", window, cx); cx.notify(); }); t.shot("find-action");
     reset(t); t.ws(|w, window, cx| { w.open_choice("model", "s", window, cx); cx.notify(); }); t.shot("claude-model-picker");
+    // (0.10.0, second pass) the rest of the app
+    reset(t); t.ws(|w, _, cx| { w.set_health(crate::core::claude_health::Health::Missing, cx); cx.notify(); }); t.shot("chat-claude-code-missing");
+    t.ws(|w, _, cx| { w.set_health(crate::core::claude_health::Health::Ok { version: "2.1.348".into() }, cx); cx.notify(); });
+    reset(t); t.ws(|w, _, cx| { w.open_agents(cx); w.agents.page = crate::ui::agents::Page::Automation("a1".into()); cx.notify(); }); t.shot("agents-automation");
+    reset(t); t.ws(|w, _, cx| { w.center = Center::Web; cx.notify(); }); t.shot("web-with-bookmark");
+    t.ws(|w, window, cx| { w.web_open_dialog(None, None, window, cx); cx.notify(); }); t.shot("web-add-page");
+    reset(t); t.ws(|w, cx_w, cx| { w.dbg.shown = true; let _ = cx_w; cx.notify(); }); t.shot("debug-panel");
+    reset(t); t.ws(|w, window, cx| { w.pkg_dialog_open(false, window, cx); cx.notify(); }); t.shot("packages-add");
+    reset(t); t.ws(|w, _, cx| { w.show_term = true; cx.notify(); }); t.shot("terminal");
+    reset(t); t.ws(|w, _, cx| { w.saved.settings.tool_one_line = false; cx.notify(); });
+
 }

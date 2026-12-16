@@ -132,7 +132,7 @@ impl Workspace {
                 .on_click(cx.listener(move |w, _, _, cx| { w.docker.place = Some(k1.clone()); w.docker.sel = None; w.dk_refresh(true); cx.notify(); })));
             if !on { continue }
             match snap {
-                Some(Err(_)) => { list = list.child(div().pl(px(26.)).pr(px(8.)).py(px(4.)).text_size(px(12.)).text_color(t.red).child("Not reachable")); } // (0.10.0) why: once, in the view beside it
+                Some(Err(_)) => {} // (0.10.0) "not reached" under its name; why and what to do: once, in the view beside it
                 Some(Ok(s)) => {
                     let mut groups: Vec<(String, Vec<&Container>)> = vec![];
                     for c in s.containers.iter().filter(|c| q.is_empty() || c.name.to_lowercase().contains(&q) || c.image.to_lowercase().contains(&q)) {
@@ -197,8 +197,23 @@ impl Workspace {
         let snap = self.docker.snaps.get(&place).cloned();
         let body: AnyElement = match (&snap, self.docker.sel.clone()) {
             (None, _) => div().flex_1().flex().items_center().justify_center().gap(px(8.)).text_color(t.mu).child(spin(14., t.clay)).child("Reading Docker…").into_any_element(),
-            (Some(Err(e)), _) => div().flex_1().flex().flex_col().items_center().justify_center().gap(px(10.)).p(px(24.)).text_color(t.mu).text_size(px(13.5)).child(div().text_color(t.red).child(e.clone()))
-                .child(div().max_w(px(460.)).text_center().child("Tern uses the docker command of that place: Colima, OrbStack or Docker Desktop on a Mac, Docker on a server.")).into_any_element(),
+            // (0.10.0) not running: said in three words, with what starts it here (what is installed), and Try again
+            (Some(Err(e)), _) => { let here = place == "here";
+                let apps: Vec<(&str, &str)> = if here { [("dk-start-orb", "/Applications/OrbStack.app"), ("dk-start-desk", "/Applications/Docker.app")].into_iter().filter(|(_, a)| std::path::Path::new(a).exists()).collect() } else { vec![] };
+                let colima = if here { ["/opt/homebrew/bin/colima", "/usr/local/bin/colima"].into_iter().find(|p| std::path::Path::new(p).exists()) } else { None };
+                let nothing = here && apps.is_empty() && colima.is_none();
+                let mut acts = div().flex().flex_wrap().justify_center().gap(px(8.));
+                for (id, app) in apps { let a2 = app.to_string(); acts = acts.child(primary(t).id(id).relative().child(probe(id)).child(if id == "dk-start-orb" { "Open OrbStack" } else { "Open Docker Desktop" })
+                    .on_click(cx.listener(move |w, _, _, cx| { let _ = std::process::Command::new("/usr/bin/open").arg(&a2).spawn(); w.flash("Starting… then Try again", cx); }))); }
+                if let Some(c) = colima { let c2 = c.to_string(); acts = acts.child(primary(t).id("dk-start-colima").relative().child(probe("dk-start-colima")).child("Start Colima")
+                    .on_click(cx.listener(move |w, _, _, cx| { let home = crate::backend::extras::home(); w.run_in_terminal_at("Start Colima", &format!("'{c2}' start"), &home, cx); w.show_term = true; cx.notify(); }))); }
+                acts = acts.child(ghost(t).id("dk-retry").relative().child(probe("dk-retry")).child("Try again").on_click(cx.listener(|w, _, _, cx| { w.dk_refresh(true); cx.notify(); })));
+                div().flex_1().flex().flex_col().items_center().justify_center().gap(px(12.)).p(px(24.)).text_color(t.mu).text_size(px(13.5))
+                    .child(div().text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).text_color(t.tx).child(if here { "Docker isn't running" } else { "Docker isn't reachable there" }))
+                    .when(nothing, |d| d.child(div().text_color(t.fa).child("Install OrbStack, Colima or Docker Desktop")))
+                    .child(acts)
+                    .when(!e.trim().is_empty(), |d| d.child(div().max_w(px(460.)).text_center().text_size(px(12.)).text_color(t.fa).child(e.clone())))
+                    .into_any_element() }
             (Some(Ok(s)), Some(name)) => match s.containers.iter().find(|c| c.name == name) {
                 Some(c) => self.dk_container(t, &place, &c.clone(), window, cx),
                 None => self.dk_overview(t, &place, s, cx),
