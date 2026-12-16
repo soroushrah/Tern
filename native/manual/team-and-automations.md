@@ -496,6 +496,9 @@ Claude runs there with this Mac's own Claude login, as in a chat.
 - The automations made in the window before (flows of steps) keep running in the window, listed under AUTOMATIONS.
 - About 70 MB of memory while it runs (no window, no editor, no language servers); the Claude of a run is what costs,
   as for a chat.
+- (0.10.0) Its sessions (a run's, a team task's) and its Claude steps use the project's Claude account and network as
+  the window chose them, from every Tern window's projects; an automation whose project's tab is closed follows the
+  defaults (Settings → Claude → Account, Settings → Network).
 - Limits: it runs while this Mac is on; after a restart of the Mac it starts again when Tern is opened.
 
 ## Connectors and automations on a machine that stays on (0.8.2, Agents v2)
