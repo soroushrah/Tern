@@ -9678,3 +9678,22 @@ fn a_database_connection_goes_through_a_machine_by_its_own_choice(cx: &mut TestA
     let c = cx.read(|cx| ws.read(cx).db_conns().into_iter().find(|c| c.name == "Office DB")).expect("saved");
     assert_eq!((c.via.as_str(), c.ssh.is_none()), ("m-office", true));
 }
+
+/// (0.10.0) A database behind an SSH server only one of your machines reaches: "SSH goes: Through <machine>" (the
+/// owner's choice, as a jump host); the SSH key or password stays here, the machine's name is kept to be said.
+#[gpui_kit::test]
+fn a_databases_ssh_goes_through_a_machine(cx: &mut TestAppContext) {
+    let mut st = db_state(json!([]));
+    st["settings"]["remoteMacs"] = json!([{"id": "m-office", "name": "Office server"}]);
+    let (h, ws) = open(cx, st);
+    frame(cx, h);
+    cx.update(|cx| ws.update(cx, |w, cx| w.open_db(cx))); frame(cx, h);
+    click(cx, h, "db-add");
+    click(cx, h, "dbssh");
+    assert!(probe_at("dbsshvia-direct").is_some() && probe_at("dbsshvia-m-office").is_some(), "SSH goes: Directly or through the machine");
+    click(cx, h, "dbsshvia-m-office");
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { let d = w.db.dlg.as_ref().unwrap(); let (n, sh) = (d.name.clone(), d.ssh_host.clone()); n.update(cx, |s, cx| s.set_value("Prod", window, cx)); sh.update(cx, |s, cx| s.set_value("bastion", window, cx)); })).unwrap();
+    click(cx, h, "dbdlg-save");
+    let c = cx.read(|cx| ws.read(cx).db_conns().into_iter().find(|c| c.name == "Prod")).expect("saved");
+    assert_eq!((c.via.as_str(), c.via_name.as_str(), c.ssh.as_ref().map(|s| s.host.as_str())), ("m-office", "Office server", Some("bastion")));
+}

@@ -49,6 +49,8 @@ pub struct DbConn {
     #[serde(default)] pub ssh: Option<super::tunnel::Ssh>,
     /// (0.9.9) through a Tern machine (its id): the database as that machine reaches it ("": directly, or through SSH)
     #[serde(default, skip_serializing_if = "String::is_empty")] pub via: String,
+    /// (0.10.0) that machine's name, for what is said about it (its short ID otherwise)
+    #[serde(default, rename = "viaName", skip_serializing_if = "String::is_empty")] pub via_name: String,
     #[serde(default)] pub env: Env,
     /// None: by the environment (auto on local/dev, manual on staging/prod)
     #[serde(default)] pub auto_commit: Option<bool>,

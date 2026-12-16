@@ -18,6 +18,8 @@ fn main() {
     if std::env::args().any(|a| a == clieng::STATUS_FLAG) { clieng::status_main(); return }
     // a developer tool: check the installed Claude Code against native/claude-commands.toml (scripts/check-claude-cli.sh)
     // ssh asking for a database tunnel's password: Tern answers from the Keychain (never on a command line)
+    // (0.10.0) a database's SSH going through one of your machines: Tern is ssh's ProxyCommand
+    if let Some(i) = std::env::args().position(|a| a == core::db::tunnel::CONNECT_FLAG) { let a: Vec<String> = std::env::args().skip(i + 1).collect(); std::process::exit(core::db::tunnel::connect_main(&a)) }
     if std::env::var_os(core::db::tunnel::ASKPASS_ENV).is_some() { std::process::exit(core::db::tunnel::askpass_main()) }
     // Claude's database tools, started by Claude Code for a session (MCP on stdin/stdout, answered by the running Tern)
     if std::env::args().any(|a| a == core::db::mcp::FLAG) { std::process::exit(core::db::mcp::serve_stdio()) }

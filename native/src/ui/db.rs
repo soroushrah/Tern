@@ -961,7 +961,10 @@ impl Workspace {
         let v = |e: &Entity<InputState>| e.read(cx).value().trim().to_string();
         let name = v(&d.name);
         let ssh = d.ssh.then(|| crate::core::db::tunnel::Ssh { host: v(&d.ssh_host), user: v(&d.ssh_user), port: v(&d.ssh_port).parse().unwrap_or(0), key: v(&d.ssh_key) });
-        Some(DbConn { id: d.editing.clone().unwrap_or_else(|| format!("db{}", crate::core::store::uid())), name: if name.is_empty() { format!("{} · {}", v(&d.host), d.env.label()) } else { name }, engine: d.engine, host: v(&d.host), port: v(&d.port).parse().unwrap_or(0), user: v(&d.user), database: v(&d.database), ssh, env: d.env, auto_commit: d.commit, allow: d.allow, from_here: d.from_here, global: d.global, hidden: d.editing.as_ref().and_then(|id| self.db_conn(id)).map(|c| c.hidden).unwrap_or_default(), session: None, schema: None, via: if d.ssh { String::new() } else { d.via.clone() } })
+        { let here = self.project().is_none_or(|p| !crate::core::remote::is_remote(&p.root)) || d.from_here; Some(DbConn { id: d.editing.clone().unwrap_or_else(|| format!("db{}", crate::core::store::uid())), name: if name.is_empty() { format!("{} · {}", v(&d.host), d.env.label()) } else { name }, engine: d.engine, host: v(&d.host), port: v(&d.port).parse().unwrap_or(0), user: v(&d.user), database: v(&d.database), ssh, env: d.env, auto_commit: d.commit, allow: d.allow, from_here: d.from_here, global: d.global, hidden: d.editing.as_ref().and_then(|id| self.db_conn(id)).map(|c| c.hidden).unwrap_or_default(), session: None, schema: None,
+            // (0.10.0) with SSH, `via` is the machine SSH goes through; a connection that opens on another machine never
+            // keeps a hidden machine (its choices are not shown there)
+            via: if here { d.via.clone() } else { String::new() }, via_name: if here { self.saved.settings.remote_macs.iter().find(|m| m.id == d.via).map(|m| m.name.clone()).unwrap_or_default() } else { String::new() } }) }
     }
     fn db_dlg_test(&mut self, cx: &mut Context<Self>) {
         let Some(cfg) = self.db_dlg_conn(cx) else { return };
@@ -1066,6 +1069,7 @@ impl Workspace {
         // which Mac's ssh setup the tunnel uses
         let whose = if remote_project && !d.from_here { "the other Mac's" } else { "this Mac's" };
         let (engine, env, commit, ssh, global, from_here) = (d.engine, d.env, d.commit, d.ssh, d.global, d.from_here);
+        let here_conn = self.project().is_none_or(|p| !crate::core::remote::is_remote(&p.root)) || from_here;
         div().w(fit_w(640.)).max_h(crate::ui::overlays::ov_max(680.)).bg(t.modal).border_1().border_color(t.bd2).rounded(px(16.)).shadow_lg().flex().flex_col().overflow_hidden()
             .child(div().h(px(50.)).flex_none().flex().items_center().gap(px(10.)).px(px(16.)).border_b_1().border_color(t.bd).child(icon("database", 16., t.blue)).child(div().flex_1().font_weight(FontWeight::SEMIBOLD).child(if editing { "Edit connection" } else { "Add a database connection" })).child(kbd(t, "esc")))
             .child(div().id("dbdlg-body").flex_1().min_h_0().overflow_y_scroll().px(px(18.)).py(px(10.)).flex().flex_col()
@@ -1088,9 +1092,15 @@ impl Workspace {
                     for m in self.saved.settings.remote_macs.iter().filter(|_| here) { let id2 = m.id.clone(); let on = !ssh && via == m.id;
                         row = row.child(pick(format!("dbvia-{}", m.id), format!("Through {}", m.name), on).on_click(cx.listener(move |w, _, _, cx| { if let Some(d) = w.db.dlg.as_mut() { d.ssh = false; d.via = id2.clone(); } cx.notify(); }))); }
                     row.into_any_element() }))
-                .when(!ssh && self.db.dlg.as_ref().is_some_and(|d| !d.via.is_empty()), |d| d.child(div().pl(px(140.)).text_size(px(12.)).text_color(t.fa).child("Host and port are the database as that Tern machine reaches it (127.0.0.1 is that machine itself). No SSH and no open port: it goes over Tern's encrypted link.")))
+                .when(!ssh && self.db.dlg.as_ref().is_some_and(|d| !d.via.is_empty()), |d| d.child(div().pl(px(140.)).text_size(px(12.)).text_color(t.fa).child("Host and port as that machine reaches it.")))
+                // (0.10.0) SSH itself through one of your machines (a jump host): for a server only that machine reaches
+                .when(ssh && here_conn && !self.saved.settings.remote_macs.is_empty(), |d| d.child(line("SSH goes", { let via = self.db.dlg.as_ref().map(|d| d.via.clone()).unwrap_or_default();
+                    let pick = |id: String, label: String, on: bool| div().id(SharedString::from(id.clone())).relative().child(probe(id)).cursor_pointer().h(px(26.)).px(px(10.)).flex().items_center().rounded(px(7.)).text_size(px(12.5)).when(on, |d| d.bg(t.clay).text_color(t.on_clay)).when(!on, |d| d.bg(t.chip).hover(|s| s.bg(t.hover))).child(label);
+                    let mut row = div().flex().flex_wrap().items_center().gap(px(6.)).child(pick("dbsshvia-direct".into(), "Directly".into(), via.is_empty()).on_click(cx.listener(|w, _, _, cx| { if let Some(d) = w.db.dlg.as_mut() { d.via.clear(); } cx.notify(); })));
+                    for m in &self.saved.settings.remote_macs { let id2 = m.id.clone(); row = row.child(pick(format!("dbsshvia-{}", m.id), format!("Through {}", m.name), via == m.id).on_click(cx.listener(move |w, _, _, cx| { if let Some(d) = w.db.dlg.as_mut() { d.via = id2.clone(); } cx.notify(); }))); }
+                    row.into_any_element() })))
                 .when(ssh, |d| d.child(line("SSH host", Input::new(&sh).small().into_any_element())).child(line("SSH user · port", div().flex().gap(px(6.)).child(div().flex_1().child(Input::new(&su).small())).child(div().w(px(80.)).child(Input::new(&sp).small())).into_any_element())).child(line("SSH password", Input::new(&spw).small().into_any_element())).child(line("SSH key", Input::new(&sk).small().into_any_element()))
-                    .child(div().pl(px(140.)).text_size(px(12.)).text_color(t.fa).child(format!("Host and port above are the database as the SSH server sees it (often 127.0.0.1 : {}). No ~/.ssh/config needed: your standard keys, a key file, or a password.", engine.default_port()))))
+                    .child(div().pl(px(140.)).text_size(px(12.)).text_color(t.fa).child(format!("Host and port as the SSH server sees it (often 127.0.0.1 : {}).", engine.default_port()))))
                 .child(line("Environment", seg!("dbenv", [(Env::Local, "local", true), (Env::Dev, "dev", true), (Env::Staging, "staging", true), (Env::Prod, "prod", true)], env, |d: &mut ConnDlg, v| d.env = v)))
                 .child(line("Commit", seg!("dbcm", [(None, "By environment", true), (Some(true), "Auto", true), (Some(false), "Manual", true)], commit, |d: &mut ConnDlg, v| d.commit = v)))
                 .child(div().pl(px(140.)).pb(px(4.)).text_size(px(12.)).text_color(t.fa).child(format!("Now: {} commit{}", if commit.unwrap_or(env.auto_commit()) { "auto" } else { "manual" }, if matches!(env, Env::Staging | Env::Prod) { " · Claude's changes always wait for your Commit here" } else { "" })))

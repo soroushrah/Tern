@@ -40,14 +40,16 @@ pub async fn connect(cfg: DbConn, pass: String) -> Result<Arc<Open>, String> {
             // the SSH password or key passphrase (if one is saved) is handed to ssh by Tern itself, from the Keychain
             let askpass = super::keychain::get(&format!("{}#ssh", cfg.id)).map(|_| format!("{}#ssh", cfg.id));
             let (h, p, s2) = (cfg.host.clone(), cfg.port(), s.clone());
-            let t = tokio::task::spawn_blocking(move || super::tunnel::open(&s2, &h, p, askpass.as_deref())).await.map_err(|e| e.to_string())??;
+            // (0.10.0) SSH itself through one of your machines (a jump host), never through the machine opening it
+            let ssh_via = (!cfg.via.is_empty() && crate::core::remote::my_id() != cfg.via).then(|| crate::core::netvia::NetVia { machine: cfg.via.clone(), name: cfg.via_name.clone(), ..Default::default() });
+            let t = tokio::task::spawn_blocking(move || { let via = match &ssh_via { Some(v) => Some(crate::core::netvia::proxy_port(v)?), None => None }; super::tunnel::open_via(&s2, &h, p, askpass.as_deref(), via) }).await.map_err(|e| e.to_string())??;
             ("127.0.0.1".to_string(), t.port, Some(t)) }
         None => (cfg.host.clone(), cfg.port(), None),
     };
     // (0.9.9) chosen in the connection itself: Directly / Through SSH / Through <machine> (never a project-wide guess:
     // a database on this computer's localhost stays here)
     // (0.9.10) never through the machine that is opening it (a connection of that machine's project)
-    let via = (cfg.ssh.is_none() && !cfg.via.is_empty() && crate::core::remote::my_id() != cfg.via).then(|| crate::core::netvia::NetVia { machine: cfg.via.clone(), ..Default::default() });
+    let via = (cfg.ssh.is_none() && !cfg.via.is_empty() && crate::core::remote::my_id() != cfg.via).then(|| crate::core::netvia::NetVia { machine: cfg.via.clone(), name: cfg.via_name.clone(), ..Default::default() });
     let (host, port, fwd) = match via { Some(v) => { let f = crate::core::netvia::forward(&v, &host, port).await?; ("127.0.0.1".to_string(), f.port, Some(f)) } None => (host, port, None) };
     let db = Db::connect(&cfg, &host, port, &pass).await?;
     let (canceller, ddl_commits) = (db.canceller(), db.ddl_commits());
