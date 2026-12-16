@@ -29,10 +29,20 @@ fn fixture(home: &std::path::Path) -> serde_json::Value {
     let proj = home.join("Projects/shop"); let _ = std::fs::create_dir_all(proj.join("src"));
     let _ = std::fs::write(proj.join("src/app.py"), "def main():\n    print('hello')\n");
     let _ = std::fs::write(proj.join("README.md"), "# Shop\n");
-    json!({"projects": [{"id": "p", "name": "shop", "root": proj.to_string_lossy(), "color": "#7aa2ff", "tabs": [],
-        "sessions": [{"id": "s", "title": "Session 1", "mode": "default", "msgs": [], "status": "done", "usage": {"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"thinking":0}, "cost": 0.0, "turns": 0}], "activeSession": "s", "split": "1", "panes": ["s"]}],
-        "activeId": "p", "settings": {"theme": "dark", "fontSize": 14, "claudeMode": "default", "claudeEngine": "stream"},
+    let sess = |id: &str| json!({"id": id, "title": "Session 1", "mode": "acceptEdits", "msgs": [], "status": "done", "usage": {"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"thinking":0}, "cost": 0.0, "turns": 0});
+    json!({"projects": [
+        {"id": "p", "name": "shop", "root": proj.to_string_lossy(), "color": "#7aa2ff", "tabs": [], "sessions": [sess("s")], "activeSession": "s", "split": "1", "panes": ["s"]},
+        {"id": "r", "name": "api", "root": "tern://m-office/home/me/api", "color": "#e0a050", "tabs": [], "sessions": [sess("s2")], "activeSession": "s2", "split": "1", "panes": ["s2"]}],
+        "activeId": "p", "settings": {"theme": "dark", "fontSize": 14, "claudeMode": "acceptEdits", "claudeEngine": "stream",
+            "remoteMacs": [{"id": "m-office", "name": "Office server", "server": true}, {"id": "m-studio", "name": "Studio Mac"}]},
         "layout": {"tree": 264, "claude": 600, "term": 240, "claudeDock": "side", "claudeH": 320, "claudeOpen": true}, "showTree": true})
+}
+
+fn databases(home: &std::path::Path) -> serde_json::Value {
+    let root = home.join("Projects/shop").to_string_lossy().to_string();
+    json!({"folders": {root: {"dbs": [
+        {"id": "d1", "name": "shop local", "engine": "postgres", "host": "127.0.0.1", "port": 5432, "user": "shop", "database": "shop", "env": "local"},
+        {"id": "d2", "name": "shop prod", "engine": "mysql", "host": "db.internal", "port": 3306, "user": "ro", "database": "shop", "env": "prod", "ssh": {"host": "bastion.example.com", "user": "me", "port": 22, "key": ""}}]}}})
 }
 
 pub fn run(dir: Option<&str>) {
@@ -44,8 +54,9 @@ pub fn run(dir: Option<&str>) {
     let fx = fixture(&home);
     if let Err(e) = serde_json::from_value::<crate::core::store::Saved>(fx.clone()) { panic!("tour state does not parse: {e}") }
     std::fs::write(&st, fx.to_string()).unwrap();
+    std::fs::write(home.join(".tern/native/databases.json"), databases(&home).to_string()).unwrap();
     unsafe { std::env::set_var("HOME", &home); std::env::set_var("TERN_NATIVE_STATE", &st); std::env::set_var("TERN_NO_ENGINE", "1");
-        std::env::set_var("TERN_PASTEBOARD", "tern-tour"); std::env::set_var("TERN_TRASH_DIR", home.join(".Trash")); }
+        std::env::set_var("TERN_PASTEBOARD", "tern-tour"); std::env::set_var("TERN_TRASH_DIR", home.join(".Trash")); std::env::set_var("TERN_CODESPACES", "1"); }
     let mut cx = VisualTestAppContext::with_asset_source(gpui_kit::platform::current_platform(false), std::sync::Arc::new(crate::assets::Assets));
     cx.update(|cx| { gpui_kit::init(cx); gpui_component::init(cx); crate::ui::shell::bind_keys(cx); crate::ui::chat::bind_keys(cx); crate::ui::overlays::bind_keys(cx); crate::ui::choice::bind_keys(cx); crate::ui::webpanel::bind_keys(cx); crate::ui::actions::bind(cx, &crate::core::keymap::load().0);
         let _ = cx.text_system().add_fonts(crate::assets::FONTS.iter().map(|b| std::borrow::Cow::Borrowed(*b)).collect()); });
@@ -57,6 +68,52 @@ pub fn run(dir: Option<&str>) {
     let _ = std::fs::remove_dir_all(&home);
 }
 
+use crate::ui::shell::Center;
+use gpui_kit::point;
+
+/// Back to the plain window between screens.
+fn reset(t: &mut Tour) {
+    t.ws(|w, _, cx| { w.overlay = None; w.proj_menu = None; w.remote.menu = false; w.remote.net_dlg = None; w.remote.acct_dlg = None; w.remote.dlg = None; w.center = Center::Editor; cx.notify(); });
+}
+fn settings(t: &mut Tour, tab: &str) {
+    reset(t);
+    let tab = tab.to_string();
+    t.ws(move |w, window, cx| { w.open_overlay("settings", window, cx); if let Some(o) = w.overlay.as_mut() { o.tab = tab; } cx.notify(); });
+}
+
 fn steps(t: &mut Tour) {
-    t.shot("start");
+    // the person has two Claude keys, one machine online
+    t.ws(|w, _, cx| { let _ = crate::core::claude_keys::add(&mut w.saved.settings, "Work", "sk-ant-api03-tour"); let _ = crate::core::claude_keys::add(&mut w.saved.settings, "Personal", "sk-ant-oat01-tour");
+        w.remote.states.insert("m-office".into(), crate::core::remote::client::LinkState::Online { host: "office".into(), home: "/home/me".into(), version: "0.10.0".into(), via: "direct".into(), rtt: 12 });
+        cx.notify(); });
+    t.shot("main-window");
+    // adding a project / a machine
+    t.ws(|w, _, cx| { w.remote.menu = true; w.remote.menu_at = Some(point(px(560.), px(24.))); cx.notify(); }); t.shot("globe-menu");
+    reset(t); t.ws(|w, window, cx| { w.open_remote(window, cx); cx.notify(); }); t.shot("connect-dialog");
+    t.ws(|w, _, cx| { if let Some(d) = w.remote.dlg.as_mut() { d.ssh_open = true; } cx.notify(); }); t.shot("connect-install-over-ssh");
+    reset(t); t.ws(|w, window, cx| { w.open_remote(window, cx); w.cs_open(window, cx); cx.notify(); }); t.shot("connect-codespaces");
+    reset(t); t.ws(|w, window, cx| { w.open_overlay("switcher", window, cx); cx.notify(); }); t.shot("project-switcher");
+    // a project's own settings
+    reset(t); t.ws(|w, _, cx| { w.proj_menu = Some(("p".into(), point(px(120.), px(40.)))); cx.notify(); }); t.shot("project-tab-menu");
+    reset(t); t.ws(|w, _, cx| { w.open_net_dlg("p", cx); cx.notify(); }); t.shot("project-network");
+    reset(t); t.ws(|w, _, cx| { w.open_acct_dlg("p", cx); cx.notify(); }); t.shot("project-account");
+    reset(t); t.ws(|w, _, cx| { w.switch_project("r"); cx.notify(); }); t.shot("remote-project");
+    t.ws(|w, _, cx| { w.open_net_dlg("r", cx); cx.notify(); }); t.shot("remote-project-network");
+    reset(t); t.ws(|w, _, cx| { w.open_acct_dlg("r", cx); cx.notify(); }); t.shot("remote-project-account");
+    reset(t); t.ws(|w, _, cx| { w.switch_project("p"); cx.notify(); });
+    // Settings, every page
+    for tab in ["general", "tools", "editor", "snippets", "files", "runtimes", "claude", "remote", "network", "sounds", "lsp", "keymap", "updates"] { settings(t, tab); t.shot(&format!("settings-{tab}")); }
+    // databases, docker, web, agents
+    reset(t); t.ws(|w, _, cx| w.open_db(cx)); t.shot("databases");
+    t.ws(|w, window, cx| { w.db_open_dialog(None, window, cx); cx.notify(); }); t.shot("database-new-connection");
+    reset(t); t.ws(|w, window, cx| { w.open_db(cx); w.db_open_dialog(Some("d2".into()), window, cx); cx.notify(); }); t.shot("database-edit-ssh");
+    reset(t); t.ws(|w, _, cx| { w.center = Center::Docker; cx.notify(); }); t.shot("docker");
+    t.ws(|w, window, cx| { w.dk_open_dialog(None, window, cx); cx.notify(); }); t.shot("docker-add-server");
+    reset(t); t.ws(|w, _, cx| { w.center = Center::Web; cx.notify(); }); t.shot("web");
+    reset(t); t.ws(|w, _, cx| w.open_agents(cx)); t.shot("agents");
+    t.ws(|w, _, cx| { w.agents.page = crate::ui::agents::Page::New; cx.notify(); }); t.shot("agents-new-automation");
+    t.ws(|w, _, cx| { w.agents.page = crate::ui::agents::Page::Inbox(None); cx.notify(); }); t.shot("agents-inbox");
+    reset(t); t.ws(|w, window, cx| { w.open_overlay("run", window, cx); cx.notify(); }); t.shot("run-tasks");
+    reset(t); t.ws(|w, window, cx| { w.open_overlay("actions", window, cx); cx.notify(); }); t.shot("find-action");
+    reset(t); t.ws(|w, window, cx| { w.open_choice("model", "s", window, cx); cx.notify(); }); t.shot("claude-model-picker");
 }

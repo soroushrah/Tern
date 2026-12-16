@@ -42,6 +42,7 @@ impl Workspace {
     /// Ask a machine whether its members may use its network (and whether you are its owner).
     pub fn net_ask_members(&mut self, machine: &str, cx: &mut Context<Self>) {
         let m = machine.to_string();
+        self.remote.net_members_asked.insert(m.clone(), std::time::Instant::now());
         cx.spawn(async move |w, cx| {
             let m2 = m.clone();
             let r = cx.background_executor().spawn(async move { crate::core::remote::link(&m2).and_then(|l| crate::core::remote::rt().block_on(l.call(crate::core::remote::proto::Op::Call { f: "net_members".into(), args: serde_json::json!({}) }))) }).await;
@@ -181,7 +182,7 @@ impl Workspace {
         }
         // machines you own: may their members use their network?
         let owned: Vec<(String, String, bool)> = self.saved.settings.remote_macs.iter().filter_map(|m| self.remote.net_members.get(&m.id).filter(|(_, owner)| *owner).map(|(on, _)| (m.id.clone(), m.name.clone(), *on))).collect();
-        for m in self.saved.settings.remote_macs.iter().filter(|m| m.server && self.remote.states.get(&m.id).is_some_and(|s| s.online()) && !self.remote.net_members.contains_key(&m.id)).map(|m| m.id.clone()).collect::<Vec<_>>() { self.net_ask_members(&m, cx); }
+        for m in self.saved.settings.remote_macs.iter().filter(|m| m.server && self.remote.states.get(&m.id).is_some_and(|s| s.online()) && !self.remote.net_members.contains_key(&m.id) && self.remote.net_members_asked.get(&m.id).is_none_or(|t| t.elapsed() > std::time::Duration::from_secs(60))).map(|m| m.id.clone()).collect::<Vec<_>>() { self.net_ask_members(&m, cx); }
         if !owned.is_empty() {
             out.push(div().mt(px(14.)).text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(t.fa).child("MACHINES YOU OWN").into_any_element());
             for (id, name, on) in owned { let id2 = id.clone();

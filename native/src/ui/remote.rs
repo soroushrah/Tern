@@ -20,6 +20,9 @@ pub struct RemoteState {
     pub net_for_now: std::collections::HashSet<String>,
     /// (0.9.9) each machine's answer: (members may use its network, you are its owner)
     pub net_members: HashMap<String, (bool, bool)>,
+    /// (0.10.0) when each machine was last asked: a machine that cannot answer is asked again after a minute, never on
+    /// every frame (Settings → Network asked it while drawing, so a failed answer made it ask without end)
+    pub net_members_asked: HashMap<String, std::time::Instant>,
     /// (0.9.9) a project's Claude account… dialog: (project id, the choice: None = as all projects, "" = this Mac's sign-in)
     pub acct_dlg: Option<(String, Option<String>)>,
     /// (0.9.9) this Mac's own Claude sign-in, as `claude auth status` says it (None: not asked yet)

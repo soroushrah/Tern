@@ -9540,6 +9540,21 @@ fn an_automation_that_acts_for_you_waits_for_your_allow(cx: &mut TestAppContext)
 
 /// (0.9.6) A project's network goes through a machine: right-click its tab → Network…, pick the machine, Save. The tab
 /// says so, the engines see it, and "This computer" takes it back.
+/// (0.10.0) Settings → Network asks each online server whether its members may use its network. A server that cannot
+/// answer was asked again on every frame (each failed answer redrew the page, which asked again): without end.
+#[gpui_kit::test]
+fn settings_network_asks_a_server_that_cannot_answer_once(cx: &mut TestAppContext) {
+    let mut st = state(json!([]), json!({}));
+    st["settings"]["remoteMacs"] = json!([{"id": "m-gone", "name": "Old server", "server": true}]);
+    let (h, ws) = open(cx, st);
+    cx.update(|cx| ws.update(cx, |w, _| { w.remote.states.insert("m-gone".into(), crate::core::remote::client::LinkState::Online { host: "old".into(), home: "/home/me".into(), version: "0.10.0".into(), via: "direct".into(), rtt: 5 }); }));
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { w.open_overlay("settings", window, cx); if let Some(o) = w.overlay.as_mut() { o.tab = "network".into(); } cx.notify(); })).unwrap();
+    for _ in 0..20 { frame(cx, h); }
+    let asked = cx.read(|cx| ws.read(cx).remote.net_members_asked.get("m-gone").copied()).expect("asked");
+    for _ in 0..20 { frame(cx, h); }
+    assert_eq!(cx.read(|cx| ws.read(cx).remote.net_members_asked.get("m-gone").copied()), Some(asked), "not asked again while the page is drawn");
+}
+
 #[gpui_kit::test]
 fn a_projects_network_goes_through_a_machine_from_its_tab(cx: &mut TestAppContext) {
     let mut st = state(json!([]), json!({}));
