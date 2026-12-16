@@ -197,7 +197,7 @@ fn proxy_online(v: &NetVia) -> Result<(), String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     #[test]
     fn a_projects_choice_is_found_from_any_folder_inside_it() {
@@ -303,5 +303,6 @@ mod tests {
         set_all([]);
         assert_eq!(e, "Needs Office's network: open Tern to run it");
     }
-    static TEST_LOCK: Mutex<()> = Mutex::new(());
+    /// the project → network map is one for the whole program: tests that set it take turns (accounts' too)
+    pub(crate) static TEST_LOCK: Mutex<()> = Mutex::new(());
 }

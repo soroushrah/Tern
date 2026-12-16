@@ -337,7 +337,7 @@ static CHECKING: Mutex<Option<std::collections::HashSet<String>>> = Mutex::new(N
 pub fn tick(inner: &Arc<Inner>) {
     // (0.9.10) This Mac's engine: the projects' network and Claude account, as the window saved them (automations run
     // here with the window closed)
-    if super::localengine::is_engine_process() { crate::core::accounts::engine_sync(); }
+    if super::localengine::is_engine_process() { crate::core::accounts::engine_sync(&roots(inner)); }
     let now = au::now();
     for root in roots(inner) {
         let st = load(inner, &root);

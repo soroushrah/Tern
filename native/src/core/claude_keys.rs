@@ -32,6 +32,12 @@ pub fn remove(s: &mut Settings, name: &str, projects: &[String]) -> Result<(), S
     if s.claude_local == name { users.push("the default for projects on this computer".into()); }
     for m in s.remote_macs.iter().filter(|m| m.claude == name) { users.push(m.name.clone()); }
     users.extend(projects.iter().map(|p| format!("the project {p}")));
+    // (0.10.0) and what Tern's other windows use it for (their own state files): their projects, here or on another
+    // machine, and their default
+    for o in super::store::other_windows_quiet() {
+        if o.settings.claude_local == name && s.claude_local != name { users.push("the default for projects in another window".into()); }
+        for p in o.projects.iter().filter(|p| p.claude_key.as_deref() == Some(name)) { let u = format!("the project {} (another window)", p.name); if !users.contains(&u) { users.push(u); } }
+    }
     if !users.is_empty() { return Err(format!("\"{name}\" is used by {}: choose another account for them first (Settings → Claude → Account)", users.join(", "))) }
     let _ = super::db::keychain::set(&item(name), "");
     s.claude_keys.retain(|n| n != name);
@@ -119,6 +125,25 @@ mod tests {
         remove(&mut s, "Personal T", &[]).unwrap();
         assert!(s.claude_keys.is_empty() && k(&a, &s).is_none());
         assert!(add(&mut s, "", "sk-x").is_err() && add(&mut s, "x", "nope").is_err() && add(&mut s, "off", "sk-x").is_err());
+    }
+    /// (0.10.0) A key that another window's project uses (its own state-2.json), here or on another machine, is not
+    /// removed from this window: that project would fail at its next start.
+    #[test]
+    fn a_key_another_window_uses_is_not_removed() {
+        let _g = crate::core::store::STATE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let d = std::env::temp_dir().join(format!("tern-keys-win-{}", std::process::id())); let _ = std::fs::remove_dir_all(&d); std::fs::create_dir_all(&d).unwrap();
+        let st = |root: &str, key: &str| serde_json::json!({"projects": [{"id": "p", "name": "Shop", "root": root, "color": "#7aa2ff", "tabs": [], "sessions": [], "split": "1", "panes": [], "claudeKey": key}], "activeId": "p", "settings": {"theme": "light", "fontSize": 16, "claudeMode": "acceptEdits"}, "layout": {"tree": 264, "claude": 600, "term": 240, "claudeDock": "side", "claudeH": 320}, "showTree": true}).to_string();
+        std::fs::write(d.join("state.json"), st("/w/one", "")).unwrap();
+        std::fs::write(d.join("state-2.json"), st("m1:/w/shop", "Client W")).unwrap();
+        let old = std::env::var("TERN_NATIVE_STATE").ok();
+        unsafe { std::env::set_var("TERN_NATIVE_STATE", d.join("state.json")); }
+        let mut s = Settings::default();
+        let r = remove(&mut s, "Client W", &[]);
+        let wins = crate::core::store::windows_quiet().len();
+        unsafe { match old { Some(v) => std::env::set_var("TERN_NATIVE_STATE", v), None => std::env::remove_var("TERN_NATIVE_STATE") } }
+        let _ = std::fs::remove_dir_all(&d);
+        assert_eq!(wins, 2, "both windows' files are read");
+        assert!(r.unwrap_err().contains("the project Shop (another window)"));
     }
     /// (0.9.10) Keys now go to every machine: once, a Mac that followed "the default" keeps its own sign-in (nothing
     /// changes by itself); a server and a Mac with its own choice keep theirs.

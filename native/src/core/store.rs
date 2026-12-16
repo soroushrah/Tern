@@ -268,6 +268,28 @@ pub fn new_install() -> Saved { let mut s = Saved::default(); s.settings.keymap_
 impl Settings { pub fn preset(&self) -> &'static str { super::keymap::preset_id(self.keymap_preset.as_deref()) } }
 /// The saved state as it is on disk (no import, no repair): for Claude's database tools.
 pub fn load_quiet() -> Option<Saved> { std::fs::read_to_string(state_path()).ok().and_then(|t| serde_json::from_str(&t).ok()) }
+/// (0.10.0) Every window's saved state as it is on disk (read only: never repaired, never moved aside), window 1's
+/// first, then state-2.json, state-3.json… A window that is not open now counts too: its projects open again with it.
+pub fn windows_quiet() -> Vec<(std::path::PathBuf, Saved)> {
+    let first = if std::env::var("TERN_NATIVE_STATE").is_ok() { state_path() } else { state_path_for(1) };
+    let mut files = vec![first.clone()];
+    if first.file_name().is_some_and(|n| n == "state.json") {
+        if let Some(rd) = first.parent().and_then(|d| std::fs::read_dir(d).ok()) {
+            let mut more: Vec<(u32, std::path::PathBuf)> = rd.flatten().filter_map(|e| { let n = e.file_name().to_string_lossy().to_string();
+                n.strip_prefix("state-").and_then(|x| x.strip_suffix(".json")).and_then(|x| x.parse::<u32>().ok()).filter(|x| *x > 1).map(|x| (x, e.path())) }).collect();
+            more.sort();
+            files.extend(more.into_iter().map(|(_, p)| p));
+        }
+    }
+    files.into_iter().filter_map(|p| { let s = std::fs::read_to_string(&p).ok().and_then(|t| serde_json::from_str::<Saved>(&t).ok())?; Some((p, s)) }).collect()
+}
+/// (0.10.0) The other windows' saved states (not this one's). Tests that set no state file of their own read none,
+/// never the developer's own.
+pub fn other_windows_quiet() -> Vec<Saved> {
+    if cfg!(test) && std::env::var("TERN_NATIVE_STATE").is_err() { return vec![] }
+    let own = state_path();
+    windows_quiet().into_iter().filter(|(p, _)| *p != own).map(|(_, s)| s).collect()
+}
 pub fn save(s: &Saved) { save_to(&state_path(), s) }
 /// Save to the file the app opened (a test's file stays its own even when another test points TERN_NATIVE_STATE elsewhere).
 pub fn save_to(p: &std::path::Path, s: &Saved) {
