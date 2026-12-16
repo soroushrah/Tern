@@ -1089,7 +1089,8 @@ impl Workspace {
                     // (0.9.10) only when the connection opens on this computer (a project here, or "from here"): one of
                     // another machine's projects connects from that machine, which reaches its own network
                     let here = self.project().is_none_or(|p| !crate::core::remote::is_remote(&p.root)) || self.db.dlg.as_ref().is_some_and(|d| d.from_here);
-                    for m in self.saved.settings.remote_macs.iter().filter(|_| here) { let id2 = m.id.clone(); let on = !ssh && via == m.id;
+                    // (0.10.0) with SSH on, the machine is chosen once, in "SSH goes" (it was offered twice)
+                    for m in self.saved.settings.remote_macs.iter().filter(|_| here && !ssh) { let id2 = m.id.clone(); let on = !ssh && via == m.id;
                         row = row.child(pick(format!("dbvia-{}", m.id), format!("Through {}", m.name), on).on_click(cx.listener(move |w, _, _, cx| { if let Some(d) = w.db.dlg.as_mut() { d.ssh = false; d.via = id2.clone(); } cx.notify(); }))); }
                     row.into_any_element() }))
                 .when(!ssh && self.db.dlg.as_ref().is_some_and(|d| !d.via.is_empty()), |d| d.child(div().pl(px(140.)).text_size(px(12.)).text_color(t.fa).child("Host and port as that machine reaches it.")))

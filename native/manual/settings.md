@@ -87,7 +87,7 @@ Lets other Macs open this Mac's folders (topic remote). Only the first Tern wind
 Git sounds (topic git). Each row shows the chosen sound's name or "None", "▶" to play it, "✕" to remove it, and "Choose…" to pick a file (mp3, m4a, wav, aiff, aif, aac, caf):
 - "Push": "when a push leaves this Mac: by Claude, Tern's terminal or any other app".
 - "New tag": "when a tag is made here (tags that come with a fetch or pull stay silent)".
-- "Merge request": "when Claude opens a pull or merge request (gh pr create, glab mr create)".
+- "Pull request" (0.10.0: was "Merge request"): when Claude opens a pull or merge request (gh pr create, glab mr create).
 
 ## Languages
 

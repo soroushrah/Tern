@@ -281,7 +281,7 @@ impl Workspace {
                 .when(sec == "general", |d| d.child(row("Run this Mac's tasks in the background", "Tasks and automations go on when Tern is closed", seg!("engine", [(false, "On"), (true, "Off")], st.engine_off, |w: &mut Workspace, v: bool| { w.saved.settings.engine_off = v; w.engine_switched(); }).into_any_element())))
                 .when(sec == "remote", |d| d.children(self.remote_settings(t, false, window, cx)))
                 .when(sec == "machines", |d| d.children(self.remote_settings(t, true, window, cx)))
-                .when(sec == "sounds", |d| d.children([(GitEv::Push, "Push", "when a push leaves this Mac: by Claude, Tern's terminal or any other app"), (GitEv::Tag, "New tag", "when a tag is made here (tags that come with a fetch or pull stay silent)"), (GitEv::Mr, "Merge request", "when Claude opens a pull or merge request (gh pr create, glab mr create)")].into_iter().map(|(ev, label, hint)| {
+                .when(sec == "sounds", |d| d.children([(GitEv::Push, "Push", "When a push leaves this Mac"), (GitEv::Tag, "New tag", "When a tag is made here"), (GitEv::Mr, "Pull request", "When Claude opens a pull or merge request")].into_iter().map(|(ev, label, hint)| {
                     let file = st.sounds.get(ev).to_string(); let k = ev.key(); let f2 = file.clone();
                     let btn = |id: String, txt: &str| div().id(SharedString::from(id.clone())).cursor_pointer().relative().child(probe(id)).h(px(28.)).px(px(10.)).flex().items_center().rounded(px(8.)).bg(t.chip).text_size(px(13.)).text_color(t.tx).hover(|s| s.bg(t.hover)).child(txt.to_string());
                     row(label, hint, div().flex().items_center().gap(px(6.))

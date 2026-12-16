@@ -565,7 +565,7 @@ impl Workspace {
                 .children(a.on_fail.iter().map(|s| div().child(format!("{}: {}", s.label(), s.summary())))));
         }
         let runs = div().w(px(250.)).flex_grow(1.).flex_shrink_0().flex().flex_col().gap(px(4.)).child(self.section(t, "Runs", Some(a.runs.len())))
-            .when(a.runs.is_empty(), |d| d.child(div().text_size(px(12.5)).text_color(t.fa).child(if a.enabled { "Waiting for its trigger. Test runs it safely now." } else { "Turn it on, or Test it first" })))
+            .when(a.runs.is_empty(), |d| d.child(div().text_size(px(12.5)).text_color(t.fa).child(if a.enabled { "Waiting for its trigger. Dry run tries it safely now." } else { "Turn it on, or Test it first" })))
             .children(a.runs.iter().take(30).map(|r| { let (rid, on) = (r.id.clone(), run.as_ref().is_some_and(|x| x.id == r.id));
                 div().id(SharedString::from(format!("au-r-{}", r.id))).cursor_pointer().px(px(8.)).py(px(6.)).rounded(px(8.)).flex().items_center().gap(px(8.)).when(on, |d| d.bg(t.sel)).when(!on, |d| d.hover(|s| s.bg(t.hover)))
                     .child(if r.status == "running" || r.status == "waiting" { pulse(run_color(t, &r.status)).into_any_element() } else { sdot(run_color(t, &r.status)).into_any_element() })

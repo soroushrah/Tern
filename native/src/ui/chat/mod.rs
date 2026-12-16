@@ -638,7 +638,7 @@ impl Workspace {
                 .child(iconbtn(t).id("new-wt").hover(|s| s.bg(t.hover)).text_color(t.green).child("⎇").on_click(cx.listener(|w, _, _, cx| w.new_worktree_session(cx)))))
             .child(div().flex_1())
             // (0.9.9) the Claude account this project's sessions use (always shown: a wrong account is a hidden one); a tap chooses
-            .child({ if let Some((mid, _)) = crate::core::remote::split(&p.root) { let m = mid.to_string(); self.acct_ask_machine(&m, cx); } let words = self.acct_of(&p); let short: String = words.split(" (").next().unwrap_or(&words).chars().take(28).collect(); let pid = p.id.clone(); let tip: SharedString = format!("Claude account: {words}. Tap to choose this project's.").into();
+            .child({ if let Some((mid, _)) = crate::core::remote::split(&p.root) { let m = mid.to_string(); self.acct_ask_machine(&m, cx); } else if self.remote.mac_signin.is_none() { self.acct_mac_signin(cx); } let words = self.acct_of(&p); let short: String = words.split(" (").next().unwrap_or(&words).chars().take(28).collect(); let pid = p.id.clone(); let tip: SharedString = format!("Claude account: {words}. Tap to choose this project's.").into();
                 div().id("chat-acct").relative().child(probe("chat-acct")).cursor_pointer().h(px(26.)).px(px(8.)).mr(px(6.)).flex().items_center().gap(px(5.)).rounded(px(8.)).bg(t.chip).text_size(px(12.)).min_w_0().max_w(px(220.))
                     .child(icon("spark", 12., t.clay)).child(div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(short))
                     .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(tip.clone()).build(window, cx))

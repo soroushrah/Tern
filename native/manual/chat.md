@@ -214,3 +214,5 @@ The topic "commands" is generated from the app and lists every command. Each is 
 - Claude does it (sent as a message: a skill or prompt Claude works on): for example `/init`, `/code-review`, `/security-review`, `/simplify`, `/loop`, `/schedule`, `/run`, `/verify`, `/debug`, `/update-config`.
 - Claude Code's own screen (passed to Claude Code as is): `/design`, `/import`, `/heapdump`, `/reload-skills`, `/extra-usage`.
 Before the first message, lists that come from Claude Code say "Send a message first. Claude Code reports these when the session starts."
+
+- (0.10.0) The account chip names the signed-in account ("you@co.com (max)") once Tern has read it from Claude Code (`claude auth status`), instead of only "This computer's sign-in".

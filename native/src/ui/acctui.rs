@@ -14,7 +14,8 @@ use gpui_kit::{div, AnyElement, Context, FontWeight, SharedString, Window};
 impl Workspace {
     /// A key or token in words: "Work (API key)", "Personal (token: no claude.ai connectors)".
     pub fn acct_words(&self, name: &str) -> String {
-        if name.is_empty() { return "This computer's sign-in".into() }
+        // (0.10.0) which account, when Tern has read it: "you@co.com (max)" (it said only "This computer's sign-in")
+        if name.is_empty() { return self.remote.mac_signin.clone().filter(|w| w.contains('@')).unwrap_or_else(|| "This computer's sign-in".into()) }
         match crate::core::claude_keys::get(name) { Some(k) if crate::core::claude_keys::is_token(&k) => format!("{name} (token: no claude.ai connectors)"), Some(_) => format!("{name} (API key)"), None => format!("{name} (not saved on this Mac)") }
     }
     /// (0.9.10) The three answers of a project in one line: where it runs, its network, its Claude account.
@@ -56,7 +57,8 @@ impl Workspace {
         for p in pids { self.restart_project_sessions(&p, cx); }
         cx.notify();
     }
-    fn acct_mac_signin(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn acct_mac_signin(&mut self, cx: &mut Context<Self>) {
+        if std::env::var("TERN_NO_ENGINE").is_ok() { return } // tests: never this Mac's own Claude
         if self.remote.mac_signin.is_some() { return }
         self.remote.mac_signin = Some("Checking…".into());
         cx.spawn(async move |w, cx| {

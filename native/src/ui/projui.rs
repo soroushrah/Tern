@@ -41,7 +41,8 @@ impl Workspace {
     }
     /// An account in a few words: (name, kind) — ("Work", "API key"), ("This computer's sign-in", "").
     pub fn acct_short(&self, name: &str) -> (String, String) {
-        if name.is_empty() { return ("This computer's sign-in".into(), String::new()) }
+        // (0.10.0) the signed-in account itself when Tern has read it ("you@co.com (max)"): which account, not only where
+        if name.is_empty() { return ("This computer's sign-in".into(), self.remote.mac_signin.clone().filter(|w| w.contains('@')).unwrap_or_default()) }
         match crate::core::claude_keys::get(name) { Some(k) if crate::core::claude_keys::is_token(&k) => (name.to_string(), "token".into()), Some(_) => (name.to_string(), "API key".into()), None => (name.to_string(), "not on this computer".into()) }
     }
     pub fn proj_dlg_view(&self, t: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
