@@ -9631,6 +9631,28 @@ fn the_network_default_a_projects_own_choice_and_for_now(cx: &mut TestAppContext
     crate::core::netvia::set_all([]);
 }
 
+/// (0.10.0) Settings → Network: turning Claude (or the commands) on or off for the default restarts the sessions of the
+/// projects that follow it, as a project's own Network… does (a busy one when its turn ends).
+#[gpui_kit::test]
+fn the_network_defaults_checkboxes_restart_the_sessions_that_follow_it(cx: &mut TestAppContext) {
+    let mut st = state(json!([]), json!({}));
+    st["settings"]["remoteMacs"] = json!([{"id": "m-office", "name": "Office server"}]);
+    let (h, ws) = open(cx, st);
+    frame(cx, h);
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.open_overlay("settings", window, cx))).unwrap();
+    frame(cx, h); click(cx, h, "set-tab-network"); frame(cx, h);
+    click(cx, h, "netd-m-m-office"); frame(cx, h);
+    let busy = |cx: &mut TestAppContext| cx.update(|cx| ws.update(cx, |w, _| { if let Some(s) = w.sess_mut("s") { s.convo.status = crate::core::session::Status::Working; s.restart = false; } }));
+    let restart = |cx: &mut TestAppContext| cx.read(|cx| ws.read(cx).sess("s").is_some_and(|s| s.restart));
+    busy(cx); click(cx, h, "netd-web");
+    assert!(!restart(cx), "the web pages' box changes no session");
+    click(cx, h, "netd-claude");
+    assert!(restart(cx), "Claude off: its session starts again on this computer's network when its turn ends");
+    busy(cx); click(cx, h, "netd-cmds");
+    assert!(restart(cx), "commands on: its session starts again");
+    crate::core::netvia::set_all([]);
+}
+
 /// (0.9.9) A project's Claude account: a key added in Settings → Claude → Account, chosen in the project's Claude
 /// account…, shown in the Claude panel; a key a project uses is never removed.
 #[gpui_kit::test]

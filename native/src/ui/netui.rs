@@ -87,16 +87,16 @@ impl Workspace {
         cx.notify();
     }
     /// The checkboxes of what goes through a machine (Claude, web pages, terminals and Claude's commands).
-    fn net_what(&self, t: &Theme, v: &NetVia, prefix: &str, flip: impl Fn(&mut Workspace, fn(&mut NetVia)) + Clone + 'static, cx: &mut Context<Self>) -> AnyElement {
+    fn net_what(&self, t: &Theme, v: &NetVia, prefix: &str, flip: impl Fn(&mut Workspace, fn(&mut NetVia), &mut Context<Workspace>) + Clone + 'static, cx: &mut Context<Self>) -> AnyElement {
         let check = |id: String, label: &str, desc: &str, on: bool| div().id(SharedString::from(id.clone())).relative().child(probe(id)).cursor_pointer().flex().items_start().gap(px(10.)).px(px(10.)).py(px(6.)).rounded(px(8.)).hover(|s| s.bg(t.hover))
             .child(div().mt(px(2.)).size(px(14.)).flex_none().rounded(px(3.)).border_1().border_color(if on { t.clay } else { t.bd2 }).when(on, |d| d.bg(t.clay)))
             .child(div().flex().flex_col().child(label.to_string()).child(div().text_size(px(12.)).text_color(t.fa).child(desc.to_string())));
         let (f1, f2, f3) = (flip.clone(), flip.clone(), flip);
         div().flex().flex_col().gap(px(2.)).mt(px(6.))
             .child(div().px(px(10.)).text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(t.fa).child("WHAT GOES THROUGH IT"))
-            .child(check(format!("{prefix}-claude"), "Claude", "Claude's chat with Anthropic (both engines, and the projects' automations)", v.claude).on_click(cx.listener(move |w, _, _, cx| { f1(w, |x| x.claude = !x.claude); cx.notify(); })))
-            .child(check(format!("{prefix}-web"), "Web pages", "pages of the project in the web panel", v.web).on_click(cx.listener(move |w, _, _, cx| { f2(w, |x| x.web = !x.web); cx.notify(); })))
-            .child(check(format!("{prefix}-cmds"), "Terminals and Claude's commands", "curl, npm, git… in the project's terminals and Claude's Bash (off: this computer's network)", v.commands).on_click(cx.listener(move |w, _, _, cx| { f3(w, |x| x.commands = !x.commands); cx.notify(); })))
+            .child(check(format!("{prefix}-claude"), "Claude", "Claude's chat with Anthropic (both engines, and the projects' automations)", v.claude).on_click(cx.listener(move |w, _, _, cx| { f1(w, |x| x.claude = !x.claude, cx); cx.notify(); })))
+            .child(check(format!("{prefix}-web"), "Web pages", "pages of the project in the web panel", v.web).on_click(cx.listener(move |w, _, _, cx| { f2(w, |x| x.web = !x.web, cx); cx.notify(); })))
+            .child(check(format!("{prefix}-cmds"), "Terminals and Claude's commands", "curl, npm, git… in the project's terminals and Claude's Bash (off: this computer's network)", v.commands).on_click(cx.listener(move |w, _, _, cx| { f3(w, |x| x.commands = !x.commands, cx); cx.notify(); })))
             .into_any_element()
     }
     /// Machines to pick: (id, name, can use it: None or why not, online).
@@ -143,7 +143,7 @@ impl Workspace {
                 if let Some(d) = w.remote.net_dlg.as_mut() { d.v = Some(NetVia { machine: id2.clone(), name: name2.clone(), ..keep.unwrap_or(NetVia { claude: true, web: true, ..Default::default() }) }); d.members = None; d.note = None; }
                 w.net_ask_members(&id2, cx); cx.notify(); })));
         }
-        let what = d.v.clone().filter(|v| !v.machine.is_empty()).map(|v| self.net_what(t, &v, "net", |w, f| { if let Some(x) = w.remote.net_dlg.as_mut().and_then(|d| d.v.as_mut()) { f(x); } }, cx));
+        let what = d.v.clone().filter(|v| !v.machine.is_empty()).map(|v| self.net_what(t, &v, "net", |w, f, _| { if let Some(x) = w.remote.net_dlg.as_mut().and_then(|d| d.v.as_mut()) { f(x); } }, cx));
         // how it went: the last connection through the machine this project uses
         let last = self.net_of(&p).1.and_then(|m| crate::core::netvia::last_used(&m)).map(|(when, what)| format!("Last connection through it: {} ago ({what})", ago_words(crate::core::team::now().saturating_sub(when))));
         let blocked = d.v.as_ref().and_then(|v| self.remote.net_members.get(&v.machine)).is_some_and(|(on, owner)| !*owner && !*on);
@@ -171,7 +171,14 @@ impl Workspace {
             out.push(row(format!("netd-m-{id}"), format!("Through {name}{}", match (&why, online) { (Some(w), _) => format!(" ({w})"), (None, true) => " (online)".into(), (None, false) => " (not connected)".into() }), on, why.is_some() || !online)
                 .on_click(cx.listener(move |w, _, _, cx| { let keep = w.saved.settings.net_default.clone().filter(|k| !k.machine.is_empty()); w.saved.settings.net_default = Some(NetVia { machine: id2.clone(), name: name2.clone(), ..keep.unwrap_or(NetVia { claude: true, web: true, ..Default::default() }) }); w.net_ask_members(&id2, cx); w.net_default_changed(cx); })).into_any_element());
         }
-        if let Some(v) = def { out.push(self.net_what(t, &v, "netd", |w, f| { if let Some(x) = w.saved.settings.net_default.as_mut() { f(x); } w.net_sync(); w.persist(); }, cx)); }
+        // (0.10.0) turning Claude or the commands on or off restarts the sessions that follow the default, as a project's
+        // own Network… does (the web pages' box changes no session)
+        if let Some(v) = def { out.push(self.net_what(t, &v, "netd", |w, f, cx| {
+            let before = w.saved.settings.net_default.clone();
+            if let Some(x) = w.saved.settings.net_default.as_mut() { f(x); }
+            let after = w.saved.settings.net_default.clone();
+            if before.as_ref().map(|b| (b.claude, b.commands)) != after.as_ref().map(|a| (a.claude, a.commands)) { w.net_default_changed(cx); } else { w.net_sync(); w.persist(); }
+        }, cx)); }
         // projects with their own choice
         let own: Vec<(String, String, String)> = self.saved.projects.iter().filter(|p| p.net.is_some() && !crate::core::remote::is_remote(&p.root)).map(|p| (p.id.clone(), p.name.clone(), self.net_of(p).0)).collect();
         if !own.is_empty() {
