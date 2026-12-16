@@ -1,4 +1,6 @@
-# Every pull request and every push to main: run the tests.
+# Every pull request and every push to main: run the tests (every test, on every system: nothing is skipped to save time).
+# Fast because of cargo-nextest (each test its own process, many at once; native/.config/nextest.toml: no retries) and
+# because a pull request only reads the build cache main saves (saving it took ~2 minutes on every run).
 # On main it also builds the release app, so the build cache a release tag uses is warm (a tag can only read
 # caches saved on the default branch): a release then compiles only Tern's own code.
 name: CI
@@ -28,9 +30,11 @@ jobs:
         with:
           workspaces: native
           shared-key: native-test
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: taiki-e/install-action@nextest
       - name: Test
         working-directory: native
-        run: cargo test
+        run: cargo nextest run --profile ci --locked
 
   # Tern's engine without the window (what Tern Server runs) on Linux, Intel and ARM: it builds, and its tests pass
   test-linux:
@@ -47,9 +51,11 @@ jobs:
         with:
           workspaces: native
           shared-key: native-linux-${{ matrix.runner }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: taiki-e/install-action@nextest
       - name: Engine tests (no window)
         working-directory: native
-        run: cargo test --locked --no-default-features
+        run: cargo nextest run --profile ci --locked --no-default-features
 
   warm-release-cache:
     if: github.event_name == 'push'
