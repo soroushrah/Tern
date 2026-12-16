@@ -3415,6 +3415,79 @@ fn claudes_tern_tools_answer_from_the_window(cx: &mut TestAppContext) {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// (0.10.0) A worktree session of a project the user is not looking at: Tern's tools answer for its own project (they
+/// refused it as "not one of this window's projects", or acted on the project in view), its Run tasks are listed
+/// without asking the user to switch, and a folder of no open project is refused plainly.
+#[gpui_kit::test]
+fn tools_answer_a_worktree_session_of_a_project_not_in_view(cx: &mut TestAppContext) {
+    let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut st, root) = files_state("tools-wt");
+    std::fs::write(format!("{root}/package.json"), r#"{"name":"t","scripts":{"hello":"echo hi"}}"#).unwrap();
+    std::fs::create_dir_all(format!("{root}/.git/worktrees/w1")).unwrap();
+    let wt = std::env::temp_dir().join(format!("tern-files-tools-wt-w1-{}", std::process::id())); let _ = std::fs::remove_dir_all(&wt);
+    std::fs::create_dir_all(wt.join("src")).unwrap(); std::fs::write(wt.join(".git"), format!("gitdir: {root}/.git/worktrees/w1\n")).unwrap();
+    let other = std::env::temp_dir().join(format!("tern-files-tools-wt-other-{}", std::process::id())); std::fs::create_dir_all(&other).unwrap();
+    let mut o = st["projects"][0].clone(); o["id"] = json!("o"); o["name"] = json!("other"); o["root"] = json!(other.to_string_lossy()); o["sessions"] = json!([]); o["panes"] = json!([]); o["activeSession"] = json!(null);
+    st["projects"].as_array_mut().unwrap().push(o); st["activeId"] = json!("o");
+    let (h, ws) = open(cx, st);
+    frame(cx, h);
+    let _ = crate::core::remote::take_ui();
+    let ask = |cx: &mut TestAppContext, tool: &str, cwd: String, args: serde_json::Value| -> Result<String, String> {
+        let mut a = args; a["_cwd"] = json!(cwd);
+        let t = tool.to_string();
+        let th = std::thread::spawn(move || crate::core::remote::rt().block_on(crate::core::db::mcp::ask_window(&t, &a, 40)));
+        for _ in 0..1500 {
+            cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.pump_remote(window, cx))).unwrap();
+            cx.executor().advance_clock(std::time::Duration::from_millis(250));
+            cx.run_until_parked();
+            if th.is_finished() { break }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        th.join().unwrap()
+    };
+    let wts = wt.join("src").to_string_lossy().to_string();
+    let v = ask(cx, "tern_view", wts.clone(), json!({})).unwrap();
+    assert!(v.contains("project proj") && v.contains("looking at another project"), "the worktree's own project: {v}");
+    let tasks = ask(cx, "tern_tasks", wts.clone(), json!({})).unwrap();
+    assert!(tasks.contains("hello"), "listed without switching the user: {tasks}");
+    assert_eq!(cx.read(|cx| ws.read(cx).saved.active_id.clone()), Some("o".into()), "the user stays where they are");
+    let e = ask(cx, "tern_view", std::env::temp_dir().join("tern-nowhere").to_string_lossy().to_string(), json!({})).unwrap_err();
+    assert!(e.contains("none of the projects"), "{e}");
+    let _ = std::fs::remove_dir_all(&root); let _ = std::fs::remove_dir_all(&wt); let _ = std::fs::remove_dir_all(&other);
+}
+
+/// (0.10.0) Docker set to Ask means asked first, whatever the session's mode: Claude Code lets docker_exec /
+/// docker_action through without its own question (no question in Auto or "skip permissions"), and Tern holds the call
+/// and shows its own Allow / Deny card in the session's chat; the answer goes back to the waiting tool.
+#[gpui_kit::test]
+fn docker_ask_holds_the_call_and_asks_in_the_chat(cx: &mut TestAppContext) {
+    let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let args = crate::core::db::mcp::session_args("/bin/tern", true, "s");
+    let allowed = args.iter().position(|x| x == "--allowedTools").map(|i| args[i + 1].clone()).unwrap_or_default();
+    assert!(allowed.contains("mcp__tern-db__docker_exec") && allowed.contains("mcp__tern-db__docker_action"), "Tern asks itself, Claude Code does not: {allowed}");
+    let (st, root) = files_state("docker-ask");
+    let (h, ws) = open(cx, st);
+    frame(cx, h);
+    let _ = crate::core::remote::take_ui();
+    for (answer, want) in [("allow", "allow"), ("deny", "deny")] {
+        let a = json!({"tool": "mcp__tern-db__docker_action", "input": {"container": "shop-db", "action": "restart"}, "_sid": "s", "_cwd": root.clone()});
+        let th = std::thread::spawn(move || crate::core::remote::rt().block_on(crate::core::db::mcp::ask_window("tern_docker_ask", &a, 40)));
+        let mut rid = None;
+        for _ in 0..500 {
+            cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.pump_remote(window, cx))).unwrap();
+            cx.run_until_parked();
+            rid = cx.read(|cx| ws.read(cx).sess("s").and_then(|s| s.convo.msgs.iter().find_map(|m| match m { crate::core::claude::Msg::Perm { id, state: crate::core::claude::PermState::Pending, tool, .. } if id.starts_with("tern-dk-") && tool.ends_with("docker_action") => Some(id.clone()), _ => None })));
+            if rid.is_some() { break }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let rid = rid.expect("Tern's own card in the session's chat");
+        assert_eq!(cx.read(|cx| ws.read(cx).sess("s").map(|s| s.convo.status)), Some(crate::core::session::Status::Waiting));
+        cx.update(|cx| ws.update(cx, |w, cx| w.answer_card("s", &rid, Some(answer), None, None, cx)));
+        assert_eq!(th.join().unwrap().as_deref(), Ok(want), "the waiting tool gets the answer");
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 // ---------------------------------------------------------------- Agents: team, Inbox, automations
 
 fn agents_state(name: &str) -> (serde_json::Value, String) {
@@ -3499,6 +3572,29 @@ fn a_manager_hands_out_tasks_and_reports_come_back(cx: &mut TestAppContext) {
     assert!(p.inbox.iter().any(|i| i.title.contains("Fix login") && i.summary.contains("Empty passwords") && i.state == "new"), "the new report is in the Inbox, as the same work going on");
     assert!(user_msgs(cx, "s-mgr").iter().any(|t| t.contains("Empty passwords")), "and back at the manager");
     let _ = std::fs::remove_dir_all(&root);
+}
+
+/// (0.10.0) A window automation of a project the user closed does not open its tab again (it came back at every run):
+/// the run fails with "<project> is closed in Tern: open it to run this automation", and no project is added.
+#[gpui_kit::test]
+fn an_automation_does_not_reopen_a_closed_project(cx: &mut TestAppContext) {
+    let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    unsafe { std::env::set_var("TERN_AUTOMATION_FAKE", "YES - it is a bug"); }
+    let (st, _root) = agents_state("auto-closed");
+    let (h, ws) = open(cx, st);
+    frame(cx, h);
+    let closed = std::env::temp_dir().join(format!("tern-auto-closed-shop-{}", std::process::id())); std::fs::create_dir_all(&closed).unwrap();
+    let a: crate::core::automation::Automation = serde_json::from_value(json!({"id": "auc", "name": "Nightly", "enabled": true, "project": closed.to_string_lossy(), "trigger": {"kind": "manual"},
+        "steps": [{"kind": "session", "title": "Night worker", "model": "sonnet", "worktree": false}]})).unwrap();
+    cx.update(|cx| ws.update(cx, |w, cx| { w.auto_save(a, cx); }));
+    let before = cx.read(|cx| ws.read(cx).saved.projects.len());
+    let _ = cx.update(|cx| ws.update(cx, |w, cx| w.auto_start("auc", crate::core::automation::Item { id: "n1".into(), title: "Now".into(), ..Default::default() }, false, cx)));
+    for _ in 0..100 { cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.pump_remote(window, cx))).unwrap(); if cx.read(|cx| ws.read(cx).saved.automations.iter().find(|a| a.id == "auc").is_some_and(|a| a.runs.first().is_some_and(|r| r.status == "failed"))) { break } std::thread::sleep(std::time::Duration::from_millis(20)); }
+    let run = cx.read(|cx| ws.read(cx).saved.automations.iter().find(|a| a.id == "auc").unwrap().runs[0].clone());
+    assert_eq!(run.status, "failed", "{:?}", run.log);
+    assert!(run.log.iter().any(|l| l.contains("is closed in Tern: open it to run this automation")), "{:?}", run.log);
+    assert_eq!(cx.read(|cx| ws.read(cx).saved.projects.len()), before, "no project tab opened for it");
+    let _ = std::fs::remove_dir_all(&closed);
 }
 
 /// An automation's run goes through its steps: Decide (Claude says yes), a new session, the task handed over, its
@@ -7325,6 +7421,51 @@ fn review_v2_pause_everything_is_in_reach(cx: &mut TestAppContext) {
     frame(cx, h); frame(cx, h);
     assert!(drawn("ag2-a-0"), "the machine's automation is listed");
     assert!(rv2_any("pause"), "no way to stop every automation of the machine by a tap");
+}
+/// (0.10.0) "Pause all" is one switch: it also pauses the automations of the machines this person owns (This Mac's
+/// engine, servers), which went on starting runs while the window said everything was paused; the message says where
+/// it paused and which machines it could not reach. Resume all resumes them.
+#[gpui_kit::test]
+fn pause_all_also_pauses_the_machines_automations(cx: &mut TestAppContext) {
+    let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let home = crate::core::remote::testkit::home("pause-all", "/usr/bin/false");
+    let (st, _root) = agents_state("pause-all");
+    let (h, ws) = open(cx, st);
+    frame(cx, h);
+    let _ = crate::core::remote::link(&home.id);
+    wait_for(cx, h, "connected", |cx| cx.read(|cx| ws.read(cx).remote.states.get(&home.id).is_some_and(|s| s.online())));
+    for _ in 0..50 { if crate::core::remote::link(&home.id).ok().is_some_and(|l| l.has("agents2")) { break } std::thread::sleep(std::time::Duration::from_millis(50)); }
+    let gone = "f".repeat(64);
+    cx.update(|cx| ws.update(cx, |w, cx| {
+        for id in [home.id.clone(), gone.clone()] { w.agents.machines.insert(id, crate::ui::agents2::Machine2 { automations: vec![], connectors: vec![], outbox: vec![], paused: false, hook_port: 47491, member: false }); }
+        w.auto_pause_all(true, cx);
+    }));
+    let inner = home.host.inner_arc();
+    wait_for(cx, h, "the machine paused", |_| crate::core::remote::serverauto2::paused(&inner));
+    wait_for(cx, h, "the message", |cx| cx.read(|cx| ws.read(cx).toast.as_ref().is_some_and(|t| t.contains("not reached"))));
+    let msg = cx.read(|cx| ws.read(cx).toast.clone().unwrap().to_string());
+    assert!(msg.starts_with("Paused: here") && msg.contains("not reached"), "says where it paused and what it could not reach: {msg}");
+    cx.update(|cx| ws.update(cx, |w, cx| w.auto_pause_all(false, cx)));
+    wait_for(cx, h, "the machine resumed", |_| !crate::core::remote::serverauto2::paused(&inner));
+    assert!(!cx.read(|cx| ws.read(cx).saved.automations_paused));
+    crate::core::remote::drop_link(&home.id); crate::core::remote::drop_link(&gone); let _ = crate::core::remote::take_ui();
+}
+/// (0.10.0) The Agents button's number counts what waits on the machines and This Mac's engine too (a run to review, an
+/// outbox card to start): it showed none while an engine automation waited for "Start" for hours.
+#[gpui_kit::test]
+fn the_agents_badge_counts_what_waits_on_the_machines(cx: &mut TestAppContext) {
+    let (st, _root) = agents_state("badge2");
+    let (h, ws) = open(cx, st);
+    frame(cx, h);
+    let o: crate::core::remote::serverauto2::Out = serde_json::from_value(json!({"id": "o1", "automation": "a1", "verb": "reply", "input": {"title": "Card 7"}, "state": "waiting", "note": "From someone: start this?", "created": 1})).unwrap();
+    cx.update(|cx| ws.update(cx, |w, cx| {
+        w.remote.runs.insert("e".repeat(64), vec![rv2_run("r-rev", "review", "Ready (reviewed)")]);
+        w.agents.machines.insert("e".repeat(64), crate::ui::agents2::Machine2 { automations: vec![], connectors: vec![], outbox: vec![o], paused: false, hook_port: 47491, member: false });
+        w.center = crate::ui::shell::Center::Editor; cx.notify();
+    }));
+    frame(cx, h);
+    assert_eq!(cx.read(|cx| ws.read(cx).agents2_counts()), (1, 1), "one needs you, one to review");
+    assert!(drawn("rail-agents"));
 }
 /// Defect: a connector's program is drawn in full on its row (no "…"), so a long path pushes "Try it" out of the
 /// card (REGRESSIONS 1 and 2: long names fit; narrow windows).

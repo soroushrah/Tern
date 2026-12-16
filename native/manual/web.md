@@ -76,7 +76,12 @@ The Web panel shows web pages inside Tern (native macOS WebKit, Safari's engine)
 - New tabs in a remote project load through the other Mac by default; the left panel says "Pages load through the other Mac: its localhost and its network. Change it per page in the bar above the page."
 - How: one local proxy per remote Mac on 127.0.0.1, started on first use; each connection travels over Tern's encrypted link and is opened on the other Mac (names resolved there; its VPN and office network reachable). TCP only: pages and WebSockets.
 - WebKit never sends localhost to a proxy, so Tern loads `localhost`, 127.0.0.1, 0.0.0.0 and [::1] as `localhost.tern`, which the proxy maps to the other Mac's localhost. The address bar and Copy link still show `localhost`.
-- "Chrome" for such a tab starts a separate Chrome with its own profile `~/.tern/chrome-through-<short ID>` using the proxy (SOCKS5): "Opened in Chrome through the other Mac (its own Chrome profile)".
+- "Chrome" for such a tab starts a separate Chrome with its own profile `~/.tern/chrome-through-<short ID>` using the proxy (SOCKS5): "Opened in Chrome through <machine> (its own Chrome profile)".
+
+## A local project whose pages go through a machine (0.10.0)
+
+- A project on this Mac whose network has "Web pages" through a machine (topic remote, "network"): pages of other hosts load through that machine, but `localhost` / 127.0.0.1 is still this Mac's, so a dev server started here (a Tern terminal, tern_run) opens here. The machine's own localhost is `localhost.tern` (for example `localhost.tern:3000`), and the address bar keeps that name. The left panel says "Pages load through the other machine; localhost stays this Mac's (localhost.tern: the machine's)."
+- "Chrome" for such a tab opens Chrome with that machine's proxy (the same separate profile), localhost again this Mac's.
 - Errors: the proxy answers 502 "The other Mac could not reach host:port (…)"; "not connected to the other Mac" when the link is down; an older Tern there: "The other Mac's Tern cannot load pages for this one yet (update it)".
 - Saved pages of a remote project are kept on the other Mac (its databases.json); the list shows that Mac's folder pages, its every-project pages and this Mac's every-project pages. A new every-project page made there goes to the other Mac's list.
 

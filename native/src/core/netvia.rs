@@ -145,6 +145,14 @@ pub fn claude_upstream(dir: &str) -> Result<Option<u16>, String> {
 pub fn command_env(dir: &str) -> Result<Vec<(String, String)>, String> {
     match for_dir(dir).filter(|v| v.commands) { Some(v) => { let p = proxy_port(&v)?; used(&v.machine, "a terminal"); Ok(proxy_vars(p)) } None => Ok(vec![]) }
 }
+/// (0.10.0) command_env for a program Tern starts by itself (the debugger's program and build): the machine offline
+/// makes its network calls fail (never quietly this computer's network instead), as in a terminal; TERN_NETWORK says why.
+pub fn command_env_or_block(dir: &str) -> Vec<(String, String)> {
+    match command_env(dir) {
+        Ok(v) => v,
+        Err(e) => { let mut v: Vec<(String, String)> = ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"].iter().map(|k| (k.to_string(), "http://127.0.0.1:9".to_string())).collect(); v.push(("TERN_NETWORK".into(), e)); v }
+    }
+}
 /// For the web panel's pages of the project: the machine they load through.
 pub fn web_machine(dir: &str) -> Option<String> { for_dir(dir).filter(|v| v.web).map(|v| v.machine) }
 

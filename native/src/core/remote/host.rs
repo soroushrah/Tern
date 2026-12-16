@@ -610,6 +610,7 @@ async fn handle(inner: &Arc<Inner>, guest: &str, no: u64, tx: &mpsc::UnboundedSe
             if let Some(on) = args["on"].as_bool() { if !is_owner(inner, guest) { return Err("Only the machine's owner decides who may use its network".into()) } let fresh = HostCfg::edit_in(&inner.dir, |c| c.net_members = on); apply_cfg(inner, fresh); }
             json!({ "on": inner.cfg.lock().unwrap().net_members, "owner": is_owner(inner, guest) })
         }
+        Op::Call { f, args } if f == "auto2_set_on" => json!(super::serverauto2::set_on(inner, args["id"].as_str().unwrap_or(""), args["on"] == true, guest)?),
         Op::Call { f, args } if f == "auto2_pause" => { if !is_owner(inner, guest) { return Err("Only the machine's owner stops every automation".into()) } super::serverauto2::pause(inner, args["on"] == true); json!(true) }
         Op::Call { f, args } if f == "conn_save" => { let c: super::serverauto2::Connector = serde_json::from_value(args["connector"].clone()).map_err(|e| format!("Not a connector: {e}"))?; json!(super::serverauto2::conn_save_as(inner, c, guest, args["person"] == true)?) }
         Op::Call { f, args } if f == "conn_approve" => { super::serverauto2::conn_approve(inner, args["id"].as_str().unwrap_or(""), args["sig"].as_str().unwrap_or(""), guest)?; json!(true) }
@@ -1556,6 +1557,10 @@ fn spawn_claude(inner: &Arc<Inner>, key: &str, sid: &str, args: &[String], cwd: 
     let mut cmd = Command::new(&claude); cred_env(&mut cmd, cred);
     for k in gone { cmd.env_remove(k); }
     cmd.envs(net).envs(acct);
+    // (0.10.0) the project's runtimes chosen on this machine, as its terminals and Run tasks here have them
+    let rt = crate::core::runtimes::session_env(if proj.is_empty() { cwd } else { proj }, &path);
+    let path = rt.iter().find(|x| x.0 == "PATH").map(|x| x.1.clone()).unwrap_or(path);
+    cmd.envs(rt.into_iter().filter(|x| x.0 != "PATH"));
     let mut child = cmd.args(&args).current_dir(cwd).env("PATH", path).env("TERN_SESSION_MODEL", model).envs(crate::core::engine::STREAM_ENV)
         .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| if !std::path::Path::new(cwd).is_dir() { format!("The folder {cwd} is not there on {} (moved or deleted?)", inner.name) } else { format!("Could not start claude on {}: {e}", inner.name) })?;
     let pid = child.id();

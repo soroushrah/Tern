@@ -92,6 +92,12 @@ pub fn via_url(u: &str) -> String {
 }
 /// What the address bar shows: localhost again.
 pub fn shown_url(u: &str) -> String { u.replacen(&format!("://{}", crate::core::remote::socks::LOCAL_ALIAS), "://localhost", 1) }
+/// (0.10.0) The address a tab loads: through a remote project's machine its localhost is that machine's (the stand-in
+/// name); a local project whose pages go through a machine keeps this computer's localhost (its dev server here; WebKit
+/// loads loopback directly) and only other hosts go through the machine (whose own localhost is localhost.tern).
+pub fn load_url(u: &str, through: bool, remote_project: bool) -> String { if through && remote_project { via_url(u) } else { u.to_string() } }
+/// (0.10.0) What the address bar shows for a page: in a local project localhost.tern stays as typed (the machine's).
+pub fn bar_url(u: &str, remote_project: bool) -> String { if remote_project { shown_url(u) } else { u.to_string() } }
 fn host_of(u: &str) -> String { u.split("://").nth(1).unwrap_or(u).split('/').next().unwrap_or("").to_string() }
 
 /// What the page tells Tern: its console errors and warnings.
@@ -120,6 +126,8 @@ const HOOK: &str = r#"(function(){ if (window.__tern) return; window.__tern = 1;
 })();"#;
 
 impl Workspace {
+    /// (0.10.0) Whether a tab belongs to a project on another machine.
+    fn tab_remote(&self, tab_project: &str) -> bool { self.saved.projects.iter().find(|p| p.id == tab_project).is_some_and(|p| crate::core::remote::is_remote(&p.root)) }
     fn web_mac(&self) -> Option<String> { self.project().and_then(|p| crate::core::remote::split(&p.root).map(|x| x.0.to_string())) }
     /// The machine pages load through: a remote project's, or (0.9.6) the one a local project's network goes through.
     fn web_via(&self) -> Option<String> { self.web_mac().or_else(|| self.project().and_then(|p| crate::core::netvia::web_machine(&p.root))) }
@@ -152,7 +160,8 @@ impl Workspace {
     /// the other Mac when it was), the address bar showing it as it is.
     fn web_open_from(&mut self, from: &str, url: &str, cx: &mut Context<Self>) {
         let via = self.web.tabs.iter().find(|t| t.id == from).map(|t| t.via_other);
-        let url = shown_url(url);
+        let remote = self.web.tabs.iter().find(|t| t.id == from).is_some_and(|t| self.tab_remote(&t.project));
+        let url = bar_url(url, remote);
         if url.is_empty() || url == "about:blank" { return }
         let id = self.web_open(&url, cx);
         if let (Some(v), Some(t)) = (via, self.web.tabs.iter_mut().find(|t| t.id == id)) { t.via_other = v; }
@@ -294,7 +303,7 @@ impl Workspace {
         if self.web.views.borrow().contains_key(id) && self.web.made.get(id) == Some(&port) { return Ok(()) }
         self.web.views.borrow_mut().remove(id);
         let (tid, tid2) = (id.to_string(), id.to_string());
-        let load = if port.is_some() { via_url(&t.url) } else { t.url.clone() };
+        let load = load_url(&t.url, port.is_some(), self.tab_remote(&t.project));
         let mut b = wry::WebViewBuilder::new().with_url(&load).with_devtools(true).with_user_agent(&user_agent()).with_initialization_script(HOOK)
             .with_bounds(wry::Rect { position: wry::dpi::LogicalPosition::new(0.0, 0.0).into(), size: wry::dpi::LogicalSize::new(10.0, 10.0).into() })
             .with_document_title_changed_handler(move |title| crate::core::remote::emit_db(format!("web\u{1}title\u{1}{tid}"), Ok(json!(title))))
@@ -327,10 +336,11 @@ impl Workspace {
         match parts {
             ["title", id] => { if let Some(t) = self.web.tabs.iter_mut().find(|t| t.id == *id) { if let Some(s) = v.as_str().filter(|s| !s.trim().is_empty()) { t.title = s.chars().take(80).collect(); } } }
             ["load", id] => { let mut moved = false;
-                if let Some(t) = self.web.tabs.iter_mut().find(|t| t.id == *id) { if let Some(u) = v["url"].as_str() { let u = shown_url(u); moved = u != t.url; t.url = u; } t.loading = !v["done"].as_bool().unwrap_or(false); }
+                let remote = self.web.tabs.iter().find(|t| t.id == *id).is_some_and(|t| self.tab_remote(&t.project));
+                if let Some(t) = self.web.tabs.iter_mut().find(|t| t.id == *id) { if let Some(u) = v["url"].as_str() { let u = bar_url(u, remote); moved = u != t.url; t.url = u; } t.loading = !v["done"].as_bool().unwrap_or(false); }
                 // the page went somewhere (a link, a form, a redirect): the address bar follows
                 if self.web.urlbox_for.as_deref() == Some(*id) { self.web.urlbox_for = None; if moved { self.web.url_force = true; } } }
-            ["console", id] if v["k"] == "nav" => { if let (Some(u), Some(t)) = (v["m"].as_str(), self.web.tabs.iter_mut().find(|t| t.id == *id)) { let u = shown_url(u); if u != t.url { t.url = u; if self.web.urlbox_for.as_deref() == Some(*id) { self.web.url_force = true; } } } }
+            ["console", id] if v["k"] == "nav" => { let remote = self.web.tabs.iter().find(|t| t.id == *id).is_some_and(|t| self.tab_remote(&t.project)); if let (Some(u), Some(t)) = (v["m"].as_str(), self.web.tabs.iter_mut().find(|t| t.id == *id)) { let u = bar_url(u, remote); if u != t.url { t.url = u; if self.web.urlbox_for.as_deref() == Some(*id) { self.web.url_force = true; } } } }
             ["found"] => { self.web.find_count = v.as_u64().map(|n| n as usize); }
             ["console", id] if v["k"] == "open" => { if let Some(u) = v["m"].as_str() { let u = u.to_string(); self.web_open_from(id, &u, cx); } }
             ["console", id] => { if let (Some(k), Some(m)) = (v["k"].as_str(), v["m"].as_str()) { let l = self.web.console.entry(id.to_string()).or_default(); l.push(format!("{k}: {m}")); if l.len() > 200 { l.remove(0); } } }
@@ -350,8 +360,9 @@ impl Workspace {
     fn web_load(&mut self, id: &str, url: &str, cx: &mut Context<Self>) {
         let url = normalize(url);
         let via = self.web.made.get(id).copied().flatten().is_some();
+        let remote = self.web.tabs.iter().find(|t| t.id == id).is_some_and(|t| self.tab_remote(&t.project));
         if let Some(t) = self.web.tabs.iter_mut().find(|t| t.id == id) { t.url = url.clone(); t.loading = true; }
-        if let Some(v) = self.web.views.borrow().get(id) { let _ = v.load_url(&if via { via_url(&url) } else { url.clone() }); }
+        if let Some(v) = self.web.views.borrow().get(id) { let _ = v.load_url(&load_url(&url, via, remote)); }
         // the bar shows the full address (http://… added)
         self.web.url_force = true;
         cx.notify();
@@ -364,11 +375,17 @@ impl Workspace {
         let url = t.url.clone();
         let Some(app) = chrome else { let _ = std::process::Command::new("/usr/bin/open").arg(&url).status(); self.flash("Chrome is not installed: opened in your default browser", cx); return };
         if t.via_other {
-            let Some(mac) = self.web_mac() else { return };
+            // (0.10.0) a local project's pages through a machine too (its network), never "nothing happens"
+            let Some(mac) = self.web_via() else { let _ = std::process::Command::new("/usr/bin/open").arg("-a").arg(&app).arg(&url).status(); return };
+            let remote = self.tab_remote(&t.project);
             match crate::core::remote::socks::port_for(&mac) {
                 Ok(p) => { let prof = format!("{}/.tern/chrome-through-{}", std::env::var("HOME").unwrap_or_default(), crate::core::remote::short(&mac));
-                    let _ = std::process::Command::new("/usr/bin/open").args(["-na"]).arg(&app).args(["--args", &format!("--user-data-dir={prof}"), &format!("--proxy-server=socks5://127.0.0.1:{p}"), "--proxy-bypass-list=<-loopback>", &url]).status();
-                    self.flash("Opened in Chrome through the other Mac (its own Chrome profile)", cx); }
+                    let mut args = vec![format!("--user-data-dir={prof}"), format!("--proxy-server=socks5://127.0.0.1:{p}")];
+                    // a remote project: localhost is the machine's; a local one: this computer's (Chrome's default)
+                    if remote { args.push("--proxy-bypass-list=<-loopback>".into()); }
+                    args.push(url.clone());
+                    let _ = std::process::Command::new("/usr/bin/open").args(["-na"]).arg(&app).arg("--args").args(&args).status();
+                    self.flash(&format!("Opened in Chrome through {} (its own Chrome profile)", self.machine_name(&crate::core::remote::join(&mac, "/"))), cx); }
                 Err(e) => self.flash(&e, cx),
             }
         } else { let _ = std::process::Command::new("/usr/bin/open").arg("-a").arg(&app).arg(&url).status(); }
@@ -469,7 +486,7 @@ impl Workspace {
                     .on_click(cx.listener(|w, _, window, cx| { let u = w.web_shown().and_then(|id| w.web.tabs.iter().find(|t| t.id == id).map(|t| t.url.clone())); w.web_open_dialog(None, u, window, cx); }))))
             .when_some(self.web.search.clone(), |d, s| d.child(div().px(px(10.)).py(px(8.)).border_b_1().border_color(t.bd).on_key_down(cx.listener(|w, e: &gpui_kit::KeyDownEvent, window, cx| { if e.keystroke.key == "enter" { let q = w.web.search.as_ref().map(|s| s.read(cx).value().to_string()).unwrap_or_default(); if !q.trim().is_empty() { w.web_open(&q, cx); if let Some(s) = w.web.search.clone() { s.update(cx, |s, cx| s.set_value("", window, cx)); } } } })).child(Input::new(&s).small())))
             .child(div().id("web-list").flex_1().min_h_0().overflow_y_scroll().p(px(6.)).child(list))
-            .when(self.web_via().is_some(), |d| d.child(div().flex_none().border_t_1().border_color(t.bd).px(px(12.)).py(px(8.)).text_size(px(12.)).text_color(t.fa).child("Pages load through the other Mac: its localhost and its network. Change it per page in the bar above the page.")))
+            .when(self.web_via().is_some(), |d| d.child(div().flex_none().border_t_1().border_color(t.bd).px(px(12.)).py(px(8.)).text_size(px(12.)).text_color(t.fa).child(if self.web_mac().is_some() { "Pages load through the other Mac: its localhost and its network. Change it per page in the bar above the page." } else { "Pages load through the other machine; localhost stays this Mac's (localhost.tern: the machine's)." })))
             .into_any_element()
     }
 
@@ -713,6 +730,18 @@ mod tests {
         assert_eq!(super::via_url("http://127.0.0.1/"), "http://localhost.tern/");
         assert_eq!(super::via_url("http://localhostish.com/"), "http://localhostish.com/", "only localhost itself");
         assert_eq!(super::shown_url("http://localhost.tern:3000/x"), "http://localhost:3000/x");
+    }
+    /// (0.10.0) A local project whose pages go through a machine: this computer's dev server (localhost) still loads
+    /// here (it was renamed to the machine's localhost and showed the machine's port 3000); the machine's own
+    /// localhost is reached as localhost.tern and stays so in the bar. A remote project's localhost is its machine's.
+    #[test]
+    fn a_local_projects_localhost_stays_on_this_computer() {
+        assert_eq!(super::load_url("http://localhost:3000/", true, false), "http://localhost:3000/", "local project through a machine");
+        assert_eq!(super::load_url("https://example.com/", true, false), "https://example.com/", "other hosts go through the proxy as they are");
+        assert_eq!(super::load_url("http://localhost:3000/", true, true), "http://localhost.tern:3000/", "a remote project: its machine's");
+        assert_eq!(super::load_url("http://localhost:3000/", false, true), "http://localhost:3000/", "a remote project's page from this Mac");
+        assert_eq!(super::bar_url("http://localhost.tern:3000/", false), "http://localhost.tern:3000/", "the machine's localhost stays named so");
+        assert_eq!(super::bar_url("http://localhost.tern:3000/", true), "http://localhost:3000/");
     }
 }
 

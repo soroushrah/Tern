@@ -471,6 +471,17 @@ impl Workspace {
     pub fn answer_card(&mut self, sid: &str, id: &str, decision: Option<&str>, note: Option<String>, answers: Option<HashMap<String, String>>, cx: &mut Context<Self>) {
         let Some(card) = self.sess(sid).and_then(|s| s.convo.msgs.iter().find(|m| matches!(m, Msg::Perm { id: i, .. } | Msg::Ask { id: i, .. } | Msg::Plan { id: i, .. } if i == id)).cloned()) else { return };
         let ok = decision != Some("deny");
+        // (0.10.0) Tern's own question (Docker set to Ask): the answer goes to the tool waiting for it
+        if let Some(n) = crate::ui::terntools::docker_ask_n(id) {
+            if !crate::core::db::mcp::web_waiting(n) { return }
+            crate::core::db::mcp::web_reply(n, Ok(if ok { "allow" } else { "deny" }.into()));
+            if let Some(s) = self.sess_mut(sid) {
+                for m in s.convo.msgs.iter_mut() { if let Msg::Perm { id: i, state, note: nt, .. } = m { if i == id { *state = if ok { claude::PermState::Allowed } else { claude::PermState::Denied }; *nt = note.clone(); } } }
+                let pending = s.convo.msgs.iter().any(|m| matches!(m, Msg::Perm { state: claude::PermState::Pending, .. } | Msg::Ask { state: claude::AskState::Pending, .. } | Msg::Plan { state: claude::PlanState::Pending, .. }));
+                s.convo.status = if pending { Status::Waiting } else { Status::Working };
+            }
+            cx.notify(); return
+        }
         let Some((response, new_mode)) = card_response(&card, decision, note.clone(), answers.clone()) else { return };
         if let Err(e) = self.write_line(sid, &json!({ "type": "control_response", "response": { "subtype": "success", "request_id": id, "response": response } })) { self.flash(&e.chars().take(120).collect::<String>(), cx); return }
         let always = decision == Some("allowAlways");
@@ -912,7 +923,8 @@ impl Workspace {
             let conns: Vec<crate::core::db::config::DbConn> = self.proj_of(id).map(|p| self.db_conns_of(p)).unwrap_or_default();
             let c = conns.iter().find(|c| c.id == key).or_else(|| conns.iter().find(|c| c.name.eq_ignore_ascii_case(key))).or_else(|| (conns.len() == 1).then(|| &conns[0]));
             c.filter(|c| c.allow.auto_for(input["sql"].as_str().unwrap_or(""))).map(|_| request_id.clone()) }
-            Ev::Perm { request_id, tool, .. } if (tool == "mcp__tern-db__docker_exec" || tool == "mcp__tern-db__docker_action") && self.dk_allow_now().change == 2 => Some(request_id.clone()),
+            // (0.10.0) the session's own machine's Docker switch, not the one of the project in view
+            Ev::Perm { request_id, tool, .. } if (tool == "mcp__tern-db__docker_exec" || tool == "mcp__tern-db__docker_action") && self.dk_allow_at(&self.cwd_for(id)).change == 2 => Some(request_id.clone()),
             _ => None } };
         if let Ev::Blocks { touched, .. } = &ev { if !touched.is_empty() { let t = touched.clone(); self.team_touch(id, &t, cx); } }
         if let Ev::Perm { tool, input, .. } = &ev { if tool == "ExitPlanMode" { let plan = input["plan"].as_str().unwrap_or("").to_string(); self.team_plan(id, &plan, cx); } }

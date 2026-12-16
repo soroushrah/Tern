@@ -296,12 +296,57 @@ pub fn save_to(p: &std::path::Path, s: &Saved) {
     let p = p.to_path_buf(); let _ = std::fs::create_dir_all(p.parent().unwrap());
     if let Ok(t) = serde_json::to_string(s) { let tmp = p.with_extension("tmp"); if std::fs::write(&tmp, t).is_ok() { let _ = std::fs::rename(tmp, p); } }
 }
+/// (0.10.0) The project a session's folder belongs to: the longest project root that holds it, else a project whose
+/// session works in that worktree (a remote one too), else the main checkout of a git worktree on this computer (Tern's
+/// worktrees live in ~/.tern/worktrees, outside every project). None: no project of these (never "the one in view").
+pub fn project_for_dir<'a>(projects: &'a [Project], dir: &str) -> Option<&'a Project> {
+    let dir = dir.trim_end_matches('/');
+    let under = |d: &str, r: &str| { let r = r.trim_end_matches('/'); !r.is_empty() && (d == r || d.starts_with(&format!("{r}/"))) };
+    let by_root = |d: &str| projects.iter().filter(|p| under(d, &p.root)).max_by_key(|p| p.root.len());
+    by_root(dir)
+        .or_else(|| projects.iter().find(|p| p.sessions.iter().any(|s| s.wt.as_ref().is_some_and(|w| under(dir, &w.path)) || s.cwd.as_deref().is_some_and(|c| !c.is_empty() && under(dir, c)))))
+        .or_else(|| (!super::remote::is_remote(dir)).then(|| super::remote::wt::main_root(dir)).flatten().and_then(|m| by_root(&m)))
+}
+/// (0.10.0) Where a session's task or command runs (tern_run): the project's folder for a session in it, the session's
+/// own worktree (its top folder) for a worktree session, so a worker builds and tests its own changes, never the main
+/// checkout's.
+pub fn run_dir(p: &Project, cwd: &str) -> String {
+    let cwd = cwd.trim_end_matches('/');
+    let under = |d: &str, r: &str| { let r = r.trim_end_matches('/'); !r.is_empty() && (d == r || d.starts_with(&format!("{r}/"))) };
+    if cwd.is_empty() || under(cwd, &p.root) { return p.root.clone() }
+    if let Some(w) = p.sessions.iter().filter_map(|s| s.wt.as_ref()).find(|w| under(cwd, &w.path)) { return w.path.trim_end_matches('/').to_string() }
+    if !super::remote::is_remote(cwd) && super::remote::wt::main_root(cwd).is_some_and(|m| m.trim_end_matches('/') == p.root.trim_end_matches('/')) {
+        // the worktree's top folder: the one with the `.git` file
+        let mut d = std::path::Path::new(cwd);
+        loop { if d.join(".git").is_file() { return d.to_string_lossy().to_string() } match d.parent() { Some(x) => d = x, None => break } }
+    }
+    p.root.clone()
+}
 pub fn uid() -> String { let n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0); format!("{:08x}", (n as u64).wrapping_mul(0x9E3779B97F4A7C15) >> 32) }
 
 impl Default for Saved { fn default() -> Self { Saved { projects: vec![], active_id: None, settings: Settings::default(), layout: Layout::default(), show_tree: true, automations: vec![], automations_paused: false, ideas: vec![] } } }
 
 #[cfg(test)]
 mod state_file_tests {
+    /// (0.10.0) tern_run of a worktree session runs in its own worktree (it ran in the main checkout and tested code it
+    /// never changed); a session in the project runs in the project's folder.
+    #[test]
+    fn a_worktree_sessions_task_runs_in_its_worktree() {
+        let d = std::env::temp_dir().join(format!("tern-rundir-{}", std::process::id())); let _ = std::fs::remove_dir_all(&d);
+        let proj = d.join("shop"); let wt = d.join("worktrees/shop-w1");
+        std::fs::create_dir_all(proj.join(".git/worktrees/w1")).unwrap(); std::fs::create_dir_all(wt.join("src")).unwrap();
+        std::fs::write(wt.join(".git"), format!("gitdir: {}/.git/worktrees/w1\n", proj.display())).unwrap();
+        let root = proj.to_string_lossy().to_string();
+        let mut p: super::Project = serde_json::from_value(serde_json::json!({"id": "p", "name": "shop", "root": root, "color": "#7aa2ff", "tabs": [], "sessions": [], "split": "1", "panes": []})).unwrap();
+        assert_eq!(super::run_dir(&p, &format!("{root}/src")), root, "a session in the project: its folder");
+        assert_eq!(super::run_dir(&p, ""), root);
+        assert_eq!(super::run_dir(&p, &wt.join("src").to_string_lossy()), wt.to_string_lossy(), "a worktree session: its worktree's top folder");
+        // a remote project's worktree: the session's own one
+        p.root = "tern://abc/home/me/shop".into();
+        p.sessions.push(super::Session { id: "s1".into(), wt: Some(super::Worktree { path: "tern://abc/home/me/.tern/worktrees/shop-w2".into(), branch: "w2".into(), base: "main".into(), base_sha: String::new(), merged: false }), ..Default::default() });
+        assert_eq!(super::run_dir(&p, "tern://abc/home/me/.tern/worktrees/shop-w2/app"), "tern://abc/home/me/.tern/worktrees/shop-w2");
+        let _ = std::fs::remove_dir_all(&d);
+    }
     /// A state file that is there but cannot be read is kept, and its owner stays an existing user: Tern classic, no
     /// first-run card (it looked like a new install: VS Code keys and the question).
     #[test]

@@ -179,8 +179,10 @@ impl Workspace {
             .into_any_element()
     }
     /// What Claude may do with Docker, from the Mac Claude runs on (a remote project's Claude reads the other Mac's).
-    pub(crate) fn dk_allow_now(&self) -> crate::core::db::store::DockerAllow {
-        match self.project().and_then(|p| crate::core::remote::split(&p.root).map(|x| x.0.to_string())) {
+    pub(crate) fn dk_allow_now(&self) -> crate::core::db::store::DockerAllow { self.dk_allow_at(&self.project().map(|p| p.root.clone()).unwrap_or_default()) }
+    /// (0.10.0) The Docker switch of the machine a folder is on (a session's: its own, not the project in view).
+    pub(crate) fn dk_allow_at(&self, path: &str) -> crate::core::db::store::DockerAllow {
+        match crate::core::remote::split(path).map(|x| x.0.to_string()) {
             Some(mac) => self.db.remote_store.get(&mac).map(|s| s.docker_allow).unwrap_or_default(),
             None => self.db.store.docker_allow,
         }
