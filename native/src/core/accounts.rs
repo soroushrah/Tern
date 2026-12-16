@@ -60,15 +60,24 @@ pub fn engine_sync() {
     if g.as_ref().is_some_and(|(t, at)| *t == m || at.elapsed().as_secs() < 20) { return }
     *g = Some((m, std::time::Instant::now()));
     drop(g);
-    sync_from(&crate::core::store::load(), &Default::default());
+    // (0.10.0) read only: load() moves a state it cannot read aside (and starts an empty one), which the engine must
+    // never do to the window's file (an older engine reading a newer state, a file being written right now)
+    if let Some(saved) = crate::core::store::load_quiet() { sync_from(&saved, &Default::default()); }
 }
 /// What the project's own Claude Code settings choose for its account, in words (None: nothing).
 pub fn project_sets_own(root: &str) -> Option<String> {
-    for f in ["settings.json", "settings.local.json"] {
-        let Ok(t) = std::fs::read_to_string(std::path::Path::new(root).join(".claude").join(f)) else { continue };
+    // (tests: their own folder, never the developer's own Claude Code settings)
+    let user = if cfg!(test) { std::env::temp_dir().join(format!("tern-test-claude-config-{}", std::process::id())) } else {
+        std::env::var("CLAUDE_CONFIG_DIR").ok().filter(|d| !d.is_empty()).map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::Path::new(&crate::backend::extras::home()).join(".claude")) };
+    // the project's files, then (0.10.0) your own Claude Code settings: their `env` is applied over the one Tern sets
+    let files = [(std::path::Path::new(root).join(".claude/settings.json"), ".claude/settings.json".to_string()), (std::path::Path::new(root).join(".claude/settings.local.json"), ".claude/settings.local.json".to_string()),
+        (user.join("settings.json"), "your ~/.claude/settings.json".to_string())];
+    for (f, said) in files {
+        let Ok(t) = std::fs::read_to_string(&f) else { continue };
         let Ok(v) = serde_json::from_str::<serde_json::Value>(&t) else { continue };
-        if v["apiKeyHelper"].is_string() { return Some(format!(".claude/{f} sets apiKeyHelper")) }
-        for k in ["ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_AUTH_TOKEN"] { if v["env"][k].is_string() { return Some(format!(".claude/{f} sets {k}")) } }
+        if v["apiKeyHelper"].is_string() { return Some(format!("{said} sets apiKeyHelper")) }
+        for k in ["ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX"] { if v["env"][k].is_string() { return Some(format!("{said} sets {k}")) } }
     }
     None
 }
@@ -83,8 +92,11 @@ pub fn session_env(dir: &str) -> Result<(Vec<(String, String)>, Vec<&'static str
 
 #[cfg(test)]
 mod tests {
+    /// the project → account map is one for the whole program: tests that set it take turns
+    static MAP_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
     #[test]
     fn a_projects_account_is_found_and_its_own_settings_win() {
+        let _g = MAP_TEST.lock().unwrap_or_else(|e| e.into_inner());
         let d = std::env::temp_dir().join(format!("tern-acct-{}", std::process::id())); let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(d.join("own/.claude")).unwrap(); std::fs::create_dir_all(d.join("plain")).unwrap();
         std::fs::write(d.join("own/.claude/settings.json"), r#"{"env": {"ANTHROPIC_API_KEY": "sk-ant-api-own"}}"#).unwrap();
@@ -96,6 +108,12 @@ mod tests {
         assert_eq!(super::session_env(&r("own")).unwrap().0.len(), 0, "the project's own settings win");
         let e = super::session_env(&r("plain")).unwrap_err();
         assert!(e.contains("Gone") && e.contains("does not start on another account"), "{e}");
+        // (0.10.0) your own Claude Code settings set an account too: their env wins over Tern's, so Tern says so
+        let u = std::env::temp_dir().join(format!("tern-test-claude-config-{}", std::process::id())); std::fs::create_dir_all(&u).unwrap();
+        std::fs::write(u.join("settings.json"), r#"{"apiKeyHelper": "/usr/local/bin/get-key"}"#).unwrap();
+        assert!(super::project_sets_own(&r("plain")).is_some_and(|w| w.contains("~/.claude/settings.json") && w.contains("apiKeyHelper")));
+        assert_eq!(super::session_env(&r("plain")).unwrap().0.len(), 0, "Tern sets none: Claude Code's settings decide");
+        let _ = std::fs::remove_dir_all(&u);
         super::set_all([]);
         let _ = std::fs::remove_dir_all(&d);
     }
@@ -103,6 +121,7 @@ mod tests {
     /// and network (they were lost: this Mac's sign-in and network, while the chip said the project's).
     #[test]
     fn a_worktree_session_has_its_projects_account_and_network() {
+        let _g = MAP_TEST.lock().unwrap_or_else(|e| e.into_inner());
         let d = std::env::temp_dir().join(format!("tern-acct-wt-{}", std::process::id())); let _ = std::fs::remove_dir_all(&d);
         let proj = d.join("shop"); let wt = d.join("worktrees/shop-w1");
         std::fs::create_dir_all(proj.join(".git/worktrees/w1")).unwrap(); std::fs::create_dir_all(wt.join("src")).unwrap();

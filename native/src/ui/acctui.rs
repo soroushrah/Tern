@@ -33,7 +33,7 @@ impl Workspace {
             if let Some(a) = self.remote.machine_acct.get(id) { return format!("{a} · on {name}") }
             return match self.saved.settings.remote_macs.iter().find(|m| m.id == id).and_then(|m| crate::core::claude_keys::effective(&self.saved.settings, m)) { Some((n, _)) => format!("{} · on {name}", self.acct_words(&n)), None => format!("{name}'s own sign-in") }
         }
-        if let Some(w) = crate::core::accounts::project_sets_own(&p.root) { return format!("set by the project ({w})") }
+        if crate::core::accounts::project_sets_own(&p.root).is_some() { return "Claude Code settings".into() }
         self.acct_words(&p.claude_key.clone().unwrap_or_else(|| self.saved.settings.claude_local.clone()))
     }
     /// (0.9.10) Ask a machine which account this device's sessions use there (once; again after a key change).
