@@ -95,11 +95,10 @@ fn steps(t: &mut Tour) {
     reset(t); t.ws(|w, window, cx| { w.open_overlay("switcher", window, cx); cx.notify(); }); t.shot("project-switcher");
     // a project's own settings
     reset(t); t.ws(|w, _, cx| { w.proj_menu = Some(("p".into(), point(px(120.), px(40.)))); cx.notify(); }); t.shot("project-tab-menu");
-    reset(t); t.ws(|w, _, cx| { w.open_net_dlg("p", cx); cx.notify(); }); t.shot("project-network");
-    reset(t); t.ws(|w, _, cx| { w.open_acct_dlg("p", cx); cx.notify(); }); t.shot("project-account");
+    reset(t); t.ws(|w, _, cx| { w.open_proj_dlg("p", cx); cx.notify(); }); t.shot("project-settings");
+    t.ws(|w, _, cx| { if let Some(d) = w.remote.net_dlg.as_mut() { d.v = Some(crate::core::netvia::NetVia { machine: "m-office".into(), name: "Office server".into(), claude: true, web: true, ..Default::default() }); } if let Some(d) = w.remote.acct_dlg.as_mut() { d.1 = Some("Work".into()); } cx.notify(); }); t.shot("project-settings-through-machine");
     reset(t); t.ws(|w, _, cx| { w.switch_project("r"); cx.notify(); }); t.shot("remote-project");
-    t.ws(|w, _, cx| { w.open_net_dlg("r", cx); cx.notify(); }); t.shot("remote-project-network");
-    reset(t); t.ws(|w, _, cx| { w.open_acct_dlg("r", cx); cx.notify(); }); t.shot("remote-project-account");
+    t.ws(|w, _, cx| { w.open_proj_dlg("r", cx); cx.notify(); }); t.shot("remote-project-settings");
     reset(t); t.ws(|w, _, cx| { w.switch_project("p"); cx.notify(); });
     // Settings, every page
     for tab in ["general", "tools", "editor", "snippets", "files", "runtimes", "claude", "remote", "network", "sounds", "lsp", "keymap", "updates"] { settings(t, tab); t.shot(&format!("settings-{tab}")); }

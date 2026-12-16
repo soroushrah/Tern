@@ -9562,13 +9562,13 @@ fn a_projects_network_goes_through_a_machine_from_its_tab(cx: &mut TestAppContex
     let (h, ws) = open(cx, st);
     frame(cx, h);
     mouse(cx, h, "ptab-p", gpui_kit::MouseButton::Right, 1);
-    click(cx, h, "pm-net");
-    assert!(probe_at("net-dlg").is_some(), "the dialog opens");
+    click(cx, h, "pm-settings");
+    assert!(probe_at("proj-dlg").is_some(), "(0.10.0) Project Settings opens");
     click(cx, h, "net-m-m-office");
     let v = cx.read(|cx| ws.read(cx).remote.net_dlg.as_ref().and_then(|d| d.v.clone())).expect("the machine is picked");
     assert!(v.claude && v.web && !v.commands, "Claude and pages go through it; commands stay here (databases choose in each connection): {v:?}");
     click(cx, h, "net-cmds");
-    click(cx, h, "net-save");
+    click(cx, h, "proj-save");
     let saved = cx.read(|cx| ws.read(cx).project().unwrap().net.clone()).expect("saved with the project");
     assert_eq!((saved.machine.as_str(), saved.name.as_str(), saved.commands), ("m-office", "Office server", true));
     let root = cx.read(|cx| ws.read(cx).project().unwrap().root.clone());
@@ -9577,7 +9577,7 @@ fn a_projects_network_goes_through_a_machine_from_its_tab(cx: &mut TestAppContex
     assert!(probe_at("pnet-p").is_some(), "the tab says where its network goes");
     // back to this computer
     mouse(cx, h, "ptab-p", gpui_kit::MouseButton::Right, 1);
-    click(cx, h, "pm-net"); click(cx, h, "net-same"); click(cx, h, "net-save");
+    click(cx, h, "pm-settings"); click(cx, h, "net-same"); click(cx, h, "proj-save");
     assert!(cx.read(|cx| ws.read(cx).project().unwrap().net.is_none()));
     assert!(crate::core::netvia::for_dir(&root).is_none());
 }
@@ -9617,10 +9617,10 @@ fn the_network_default_a_projects_own_choice_and_for_now(cx: &mut TestAppContext
     assert!(probe_at("pnet-p").is_some(), "the tab shows where its network goes");
     click(cx, h, "pnet-p");
     assert!(cx.read(|cx| ws.read(cx).remote.net_dlg.is_some()), "tapping it opens Network…");
-    click(cx, h, "net-here"); click(cx, h, "net-save");
+    click(cx, h, "net-here"); click(cx, h, "proj-save");
     assert!(crate::core::netvia::for_dir(&root).is_none(), "its own choice (This computer) wins over the default");
     // back to the default, then "for now" from the offline error
-    mouse(cx, h, "ptab-p", gpui_kit::MouseButton::Right, 1); click(cx, h, "pm-net"); click(cx, h, "net-same"); click(cx, h, "net-save");
+    mouse(cx, h, "ptab-p", gpui_kit::MouseButton::Right, 1); click(cx, h, "pm-settings"); click(cx, h, "net-same"); click(cx, h, "proj-save");
     assert!(crate::core::netvia::for_dir(&root).is_some());
     cx.update(|cx| ws.update(cx, |w, cx| { if let Some(s) = w.sess_mut("s") { s.convo.msgs.push(crate::core::claude::Msg::Error { text: "Office server is offline: this project's network goes through it, so it waits until it is back".into() }); } cx.notify(); }));
     frame(cx, h);
@@ -9645,8 +9645,8 @@ fn a_project_uses_its_own_claude_key_and_it_cannot_be_removed_while_used(cx: &mu
     frame(cx, h); click(cx, h, "acct-add"); frame(cx, h);
     let i = cx.read(|cx| ws.read(cx).saved.settings.claude_keys.iter().position(|k| k == "Work UI 99")).expect("added");
     cx.update(|cx| ws.update(cx, |w, cx| { w.overlay = None; cx.notify(); }));
-    mouse(cx, h, "ptab-p", gpui_kit::MouseButton::Right, 1); click(cx, h, "pm-acct");
-    click(cx, h, &format!("acct-p-k-{i}")); click(cx, h, "acct-save");
+    mouse(cx, h, "ptab-p", gpui_kit::MouseButton::Right, 1); click(cx, h, "pm-settings");
+    click(cx, h, &format!("acct-p-k-{i}")); click(cx, h, "proj-save");
     assert_eq!(crate::core::accounts::choice_for(&root).as_deref(), Some("Work UI 99"), "the project's sessions use it");
     assert!(cx.read(|cx| { let w = ws.read(cx); w.acct_of(w.project().unwrap()) }).contains("token: no claude.ai connectors"), "a token says it has no connectors");
     clear_probes(); frame(cx, h);

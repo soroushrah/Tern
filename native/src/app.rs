@@ -187,6 +187,8 @@ pub fn menus() -> Vec<gpui_kit::Menu> {
     ] },
     // (0.8.5) Project: running it, its packages and its runtimes
     Menu { name: "Project".into(), disabled: false, items: vec![
+        run("Project Settings…", "Tern.ProjectSettings"),
+        MenuItem::separator(),
         run("Run Tasks…", "Tern.Run"),
         MenuItem::separator(),
         run("Install Dependencies", "Tern.InstallDependencies"),

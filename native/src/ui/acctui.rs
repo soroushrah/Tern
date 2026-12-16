@@ -149,53 +149,6 @@ impl Workspace {
     }
     /// The projects that follow the default (their sessions restart when it changes).
     fn acct_default_users(&self) -> Vec<String> { self.saved.projects.iter().filter(|p| p.claude_key.is_none() && !crate::core::remote::is_remote(&p.root)).map(|p| p.id.clone()).collect() }
-    /// Right-click a project's tab → Claude account….
-    pub fn open_acct_dlg(&mut self, pid: &str, cx: &mut Context<Self>) {
-        self.proj_menu = None;
-        let cur = self.saved.projects.iter().find(|p| p.id == pid).and_then(|p| p.claude_key.clone());
-        self.remote.acct_dlg = Some((pid.to_string(), cur));
-        cx.notify();
-    }
-    pub fn acct_dlg_view(&self, t: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let (pid, cur) = self.remote.acct_dlg.clone()?;
-        let p = self.saved.projects.iter().find(|p| p.id == pid)?.clone();
-        let row = |id: String, label: String, on: bool| div().id(SharedString::from(id.clone())).relative().child(probe(id)).cursor_pointer().flex().items_center().gap(px(10.)).px(px(10.)).h(px(34.)).rounded(px(8.)).hover(|s| s.bg(t.hover))
-            .child(div().size(px(14.)).rounded(px(7.)).border_1().border_color(if on { t.clay } else { t.bd2 }).when(on, |d| d.bg(t.clay))).child(label);
-        let remote = crate::core::remote::is_remote(&p.root);
-        let own = crate::core::accounts::project_sets_own(&p.root);
-        let mut body = div().flex().flex_col().gap(px(4.));
-        if remote {
-            // (0.9.10) a project on another machine chooses too: as the machine (Settings → Remote access), that machine's own sign-in, or one of your keys or tokens
-            let mid = crate::core::remote::split(&p.root).map(|x| x.0.to_string()).unwrap_or_default();
-            let mname = self.saved.settings.remote_macs.iter().find(|m| m.id == mid).map(|m| m.name.clone()).unwrap_or_else(|| "that machine".into());
-            let mach = self.saved.settings.remote_macs.iter().find(|m| m.id == mid).and_then(|m| crate::core::claude_keys::effective(&self.saved.settings, m)).map(|(n, _)| self.acct_words(&n)).unwrap_or_else(|| "its own sign-in".into());
-            body = body.child(div().text_size(px(12.5)).text_color(t.mu).child(format!("This project runs on {mname}. Which Claude account its sessions there use ({mname} stays signed in as it is for its own work).")));
-            body = body.child(row("acct-p-same".into(), format!("Same as {mname} ({mach})"), cur.is_none()).on_click(cx.listener(|w, _, _, cx| { if let Some(d) = w.remote.acct_dlg.as_mut() { d.1 = None; } cx.notify(); })));
-            body = body.child(row("acct-p-mac".into(), format!("{mname}'s own sign-in"), cur.as_deref() == Some("")).on_click(cx.listener(|w, _, _, cx| { if let Some(d) = w.remote.acct_dlg.as_mut() { d.1 = Some(String::new()); } cx.notify(); })));
-            for (i, name) in self.saved.settings.claude_keys.iter().enumerate() { let n2 = name.clone();
-                body = body.child(row(format!("acct-p-k-{i}"), self.acct_words(name), cur.as_deref() == Some(name.as_str())).on_click(cx.listener(move |w, _, _, cx| { if let Some(d) = w.remote.acct_dlg.as_mut() { d.1 = Some(n2.clone()); } cx.notify(); }))); }
-        }
-        else if let Some(w) = own.clone() { body = body.child(div().text_size(px(13.)).text_color(t.mu).child(format!("This project's own Claude Code settings choose its account ({w}): they win over Tern's choice."))); }
-        else {
-            body = body.child(div().text_size(px(12.5)).text_color(t.mu).child("Which Claude account this project's sessions and automations use. Its terminals never get it."));
-            body = body.child(row("acct-p-same".into(), format!("Same as all projects ({})", self.acct_words(&self.saved.settings.claude_local)), cur.is_none()).on_click(cx.listener(|w, _, _, cx| { if let Some(d) = w.remote.acct_dlg.as_mut() { d.1 = None; } cx.notify(); })));
-            body = body.child(row("acct-p-mac".into(), "This computer's sign-in".into(), cur.as_deref() == Some("")).on_click(cx.listener(|w, _, _, cx| { if let Some(d) = w.remote.acct_dlg.as_mut() { d.1 = Some(String::new()); } cx.notify(); })));
-            for (i, name) in self.saved.settings.claude_keys.iter().enumerate() { let n2 = name.clone();
-                body = body.child(row(format!("acct-p-k-{i}"), self.acct_words(name), cur.as_deref() == Some(name.as_str())).on_click(cx.listener(move |w, _, _, cx| { if let Some(d) = w.remote.acct_dlg.as_mut() { d.1 = Some(n2.clone()); } cx.notify(); }))); }
-            if self.saved.settings.claude_keys.is_empty() { body = body.child(div().text_size(px(12.)).text_color(t.fa).child("To use another account, add its key or token in Settings → Claude → Account.")); }
-        }
-        let can = remote || own.is_none();
-        Some(div().absolute().inset_0().flex().items_center().justify_center().bg(gpui_kit::black().opacity(0.35)).occlude()
-            .on_mouse_down(gpui_kit::MouseButton::Left, cx.listener(|w, _, _, cx| { w.remote.acct_dlg = None; cx.notify(); }))
-            .child(div().id("acct-dlg").relative().child(probe("acct-dlg")).w(px(460.)).max_w_full().p(px(16.)).flex().flex_col().gap(px(8.)).rounded(px(14.)).bg(t.modal).border_1().border_color(t.bd2).shadow_lg().text_size(px(13.5))
-                .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .child(div().text_size(px(16.)).font_weight(FontWeight::SEMIBOLD).child(format!("Claude account for {}", p.name)))
-                .child(div().id("acct-summary").relative().child(probe("acct-summary")).text_size(px(12.)).text_color(t.fa).child(self.project_summary(&p)))
-                .child(body)
-                .child(div().flex().justify_end().gap(px(8.)).mt(px(6.))
-                    .child(ghost(t).id("acct-cancel").child(if can { "Cancel" } else { "Close" }).on_click(cx.listener(|w, _, _, cx| { w.remote.acct_dlg = None; cx.notify(); })))
-                    .when(can, |x| x.child(div().id("acct-save").relative().child(probe("acct-save")).cursor_pointer().h(px(30.)).px(px(14.)).flex().items_center().rounded(px(8.)).bg(t.clay).text_color(t.on_clay).font_weight(FontWeight::SEMIBOLD).child("Save")
-                        .on_click(cx.listener(|w, _, _, cx| { if let Some((pid, c)) = w.remote.acct_dlg.take() { if let Some(p) = w.saved.projects.iter_mut().find(|p| p.id == pid) { p.claude_key = c; } w.acct_forget_machines(); w.acct_changed(vec![pid.clone()], cx); let words = w.saved.projects.iter().find(|p| p.id == pid).map(|p| w.acct_of(p)).unwrap_or_default(); w.flash(&format!("This project's Claude uses {words}"), cx); } }))))))
-            .into_any_element())
-    }
+    /// (0.10.0) the project's Claude account… is a part of Project Settings
+    pub fn open_acct_dlg(&mut self, pid: &str, cx: &mut Context<Self>) { self.open_proj_dlg(pid, cx) }
 }

@@ -32,13 +32,8 @@ impl Workspace {
         let v = match &p.net { Some(n) if n.machine.is_empty() => None, Some(n) => Some(n.clone()), None => self.saved.settings.net_default.clone().filter(|d| !d.machine.is_empty()) };
         match v { Some(n) => (format!("through {}", if n.name.is_empty() { crate::core::remote::short(&n.machine) } else { n.name.clone() }), Some(n.machine)), None => ("this computer's network".into(), None) }
     }
-    pub fn open_net_dlg(&mut self, pid: &str, cx: &mut Context<Self>) {
-        self.proj_menu = None;
-        let v = self.saved.projects.iter().find(|p| p.id == pid).and_then(|p| p.net.clone());
-        self.remote.net_dlg = Some(NetDlg { pid: pid.to_string(), v: v.clone(), ..Default::default() });
-        if let Some(v) = v.filter(|v| !v.machine.is_empty()) { self.net_ask_members(&v.machine, cx); }
-        cx.notify();
-    }
+    /// (0.10.0) the project's Network… is a part of Project Settings
+    pub fn open_net_dlg(&mut self, pid: &str, cx: &mut Context<Self>) { self.open_proj_dlg(pid, cx) }
     /// Ask a machine whether its members may use its network (and whether you are its owner).
     pub fn net_ask_members(&mut self, machine: &str, cx: &mut Context<Self>) {
         let m = machine.to_string();
@@ -86,75 +81,25 @@ impl Workspace {
         self.flash("This project uses this computer's network for now (until Tern quits)", cx);
         cx.notify();
     }
-    /// The checkboxes of what goes through a machine (Claude, web pages, terminals and Claude's commands).
-    fn net_what(&self, t: &Theme, v: &NetVia, prefix: &str, flip: impl Fn(&mut Workspace, fn(&mut NetVia)) + Clone + 'static, cx: &mut Context<Self>) -> AnyElement {
-        let check = |id: String, label: &str, desc: &str, on: bool| div().id(SharedString::from(id.clone())).relative().child(probe(id)).cursor_pointer().flex().items_start().gap(px(10.)).px(px(10.)).py(px(6.)).rounded(px(8.)).hover(|s| s.bg(t.hover))
-            .child(div().mt(px(2.)).size(px(14.)).flex_none().rounded(px(3.)).border_1().border_color(if on { t.clay } else { t.bd2 }).when(on, |d| d.bg(t.clay)))
-            .child(div().flex().flex_col().child(label.to_string()).child(div().text_size(px(12.)).text_color(t.fa).child(desc.to_string())));
+    /// The checkboxes of what goes through a machine (Claude, web pages, terminals and Claude's commands), in one line.
+    pub fn net_what(&self, t: &Theme, v: &NetVia, prefix: &str, flip: impl Fn(&mut Workspace, fn(&mut NetVia)) + Clone + 'static, cx: &mut Context<Self>) -> AnyElement {
+        let check = |id: String, label: &str, on: bool| div().id(SharedString::from(id.clone())).relative().child(probe(id)).cursor_pointer().flex().items_center().gap(px(6.)).px(px(8.)).py(px(4.)).rounded(px(8.)).hover(|s| s.bg(t.hover))
+            .child(div().size(px(14.)).flex_none().rounded(px(3.)).border_1().border_color(if on { t.clay } else { t.bd2 }).when(on, |d| d.bg(t.clay)))
+            .child(label.to_string());
         let (f1, f2, f3) = (flip.clone(), flip.clone(), flip);
-        div().flex().flex_col().gap(px(2.)).mt(px(6.))
-            .child(div().px(px(10.)).text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(t.fa).child("WHAT GOES THROUGH IT"))
-            .child(check(format!("{prefix}-claude"), "Claude", "Claude's chat with Anthropic (both engines, and the projects' automations)", v.claude).on_click(cx.listener(move |w, _, _, cx| { f1(w, |x| x.claude = !x.claude); cx.notify(); })))
-            .child(check(format!("{prefix}-web"), "Web pages", "pages of the project in the web panel", v.web).on_click(cx.listener(move |w, _, _, cx| { f2(w, |x| x.web = !x.web); cx.notify(); })))
-            .child(check(format!("{prefix}-cmds"), "Terminals and Claude's commands", "curl, npm, git… in the project's terminals and Claude's Bash (off: this computer's network)", v.commands).on_click(cx.listener(move |w, _, _, cx| { f3(w, |x| x.commands = !x.commands); cx.notify(); })))
+        div().flex().flex_wrap().items_center().gap(px(2.)).pl(px(24.)).text_size(px(13.))
+            .child(check(format!("{prefix}-claude"), "Claude", v.claude).on_click(cx.listener(move |w, _, _, cx| { f1(w, |x| x.claude = !x.claude); cx.notify(); })))
+            .child(check(format!("{prefix}-web"), "Web pages", v.web).on_click(cx.listener(move |w, _, _, cx| { f2(w, |x| x.web = !x.web); cx.notify(); })))
+            .child(check(format!("{prefix}-cmds"), "Terminals", v.commands).on_click(cx.listener(move |w, _, _, cx| { f3(w, |x| x.commands = !x.commands); cx.notify(); })))
             .into_any_element()
     }
     /// Machines to pick: (id, name, can use it: None or why not, online).
-    fn net_machines(&self) -> Vec<(String, String, Option<String>, bool)> {
+    pub fn net_machines(&self) -> Vec<(String, String, Option<String>, bool)> {
         self.saved.settings.remote_macs.iter().map(|m| {
             let online = self.remote.states.get(&m.id).is_some_and(|s| s.online());
             let why = match self.remote.net_members.get(&m.id) { Some((on, owner)) if !*owner && !*on => Some(format!("its owner has not let members use its network")), _ => None };
             (m.id.clone(), m.name.clone(), why, online)
         }).collect()
-    }
-    /// The dialog (None when closed).
-    pub fn net_dlg_view(&self, t: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let d = self.remote.net_dlg.clone()?;
-        let p = self.saved.projects.iter().find(|p| p.id == d.pid)?.clone();
-        let row = |id: String, label: String, on: bool, dim: bool| div().id(SharedString::from(id.clone())).relative().child(probe(id)).cursor_pointer().flex().items_center().gap(px(10.)).px(px(10.)).h(px(34.)).rounded(px(8.)).hover(|s| s.bg(t.hover)).when(dim, |d| d.text_color(t.fa))
-            .child(div().size(px(14.)).rounded(px(7.)).border_1().border_color(if on { t.clay } else { t.bd2 }).when(on, |d| d.bg(t.clay))).child(label);
-        let shell = |body: AnyElement, can_save: bool, cx: &mut Context<Self>| div().absolute().inset_0().flex().items_center().justify_center().bg(gpui_kit::black().opacity(0.35)).occlude()
-            .on_mouse_down(gpui_kit::MouseButton::Left, cx.listener(|w, _, _, cx| { w.remote.net_dlg = None; cx.notify(); }))
-            .child(div().id("net-dlg").relative().child(probe("net-dlg")).w(px(470.)).max_w_full().p(px(16.)).flex().flex_col().gap(px(8.)).rounded(px(14.)).bg(t.modal).border_1().border_color(t.bd2).shadow_lg().text_size(px(13.5))
-                .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .child(div().text_size(px(16.)).font_weight(FontWeight::SEMIBOLD).child(format!("Network for {}", p.name)))
-                .child(div().id("net-summary").relative().child(probe("net-summary")).text_size(px(12.)).text_color(t.fa).child(self.project_summary(&p)))
-                .child(body)
-                .child(div().flex().justify_end().gap(px(8.)).mt(px(6.))
-                    .child(ghost(t).id("net-cancel").child(if can_save { "Cancel" } else { "Close" }).on_click(cx.listener(|w, _, _, cx| { w.remote.net_dlg = None; cx.notify(); })))
-                    .when(can_save, |x| x.child(div().id("net-save").relative().child(probe("net-save")).cursor_pointer().h(px(30.)).px(px(14.)).flex().items_center().rounded(px(8.)).bg(t.clay).text_color(t.on_clay).font_weight(FontWeight::SEMIBOLD).child("Save")
-                        .on_click(cx.listener(|w, _, _, cx| w.net_save(cx)))))))
-            .into_any_element();
-        // a project on another machine: its network is that machine's (one plain line)
-        if crate::core::remote::is_remote(&p.root) {
-            let m = crate::core::remote::split(&p.root).map(|x| self.machine_name(&format!("{}:/", x.0))).unwrap_or_default();
-            return Some(shell(div().text_size(px(13.)).text_color(t.mu).child(format!("This project runs on {m}: Claude, its databases and its pages use {m}'s own network. Network… is for projects on this computer.")).into_any_element(), false, cx))
-        }
-        let def_words = match self.saved.settings.net_default.clone().filter(|n| !n.machine.is_empty()) { Some(n) => format!("through {}", if n.name.is_empty() { crate::core::remote::short(&n.machine) } else { n.name }), None => "this computer's network".into() };
-        let mut list = div().flex().flex_col().gap(px(2.));
-        list = list.child(row("net-same".into(), format!("Same as all projects ({def_words})"), d.v.is_none(), false).on_click(cx.listener(|w, _, _, cx| { if let Some(d) = w.remote.net_dlg.as_mut() { d.v = None; d.members = None; d.note = None; } cx.notify(); })));
-        list = list.child(row("net-here".into(), "This computer".into(), d.v.as_ref().is_some_and(|v| v.machine.is_empty()), false).on_click(cx.listener(|w, _, _, cx| { if let Some(d) = w.remote.net_dlg.as_mut() { d.v = Some(NetVia::default()); d.members = None; d.note = None; } cx.notify(); })));
-        for (id, name, why, online) in self.net_machines() {
-            let on = d.v.as_ref().is_some_and(|v| v.machine == id);
-            let label = format!("Through {name}{}", match (&why, online) { (Some(w), _) => format!(" ({w})"), (None, true) => " (online)".into(), (None, false) => " (not connected)".into() });
-            let (id2, name2) = (id.clone(), name.clone());
-            list = list.child(row(format!("net-m-{id}"), label, on, why.is_some() || !online).on_click(cx.listener(move |w, _, _, cx| {
-                let keep = w.remote.net_dlg.as_ref().and_then(|d| d.v.clone()).filter(|k| !k.machine.is_empty());
-                if let Some(d) = w.remote.net_dlg.as_mut() { d.v = Some(NetVia { machine: id2.clone(), name: name2.clone(), ..keep.unwrap_or(NetVia { claude: true, web: true, ..Default::default() }) }); d.members = None; d.note = None; }
-                w.net_ask_members(&id2, cx); cx.notify(); })));
-        }
-        let what = d.v.clone().filter(|v| !v.machine.is_empty()).map(|v| self.net_what(t, &v, "net", |w, f| { if let Some(x) = w.remote.net_dlg.as_mut().and_then(|d| d.v.as_mut()) { f(x); } }, cx));
-        // how it went: the last connection through the machine this project uses
-        let last = self.net_of(&p).1.and_then(|m| crate::core::netvia::last_used(&m)).map(|(when, what)| format!("Last connection through it: {} ago ({what})", ago_words(crate::core::team::now().saturating_sub(when))));
-        let blocked = d.v.as_ref().and_then(|v| self.remote.net_members.get(&v.machine)).is_some_and(|(on, owner)| !*owner && !*on);
-        let body = div().flex().flex_col().gap(px(6.))
-            .child(div().text_size(px(12.5)).text_color(t.mu).child("The work stays on this computer. What you pick goes out through a Tern machine, like a VPN for this project. When that machine is offline, this project waits for it. Databases choose their own way in each connection."))
-            .child(list).children(what)
-            .when(blocked, |x| x.child(div().text_size(px(12.)).text_color(t.red).child("Its owner has not let members use its network: ask them, or choose another.")))
-            .when_some(d.note.clone(), |x, n| x.child(div().text_size(px(12.)).text_color(t.red).child(n)))
-            .when_some(last, |x, l| x.child(div().text_size(px(12.)).text_color(t.fa).child(l)))
-            .into_any_element();
-        Some(shell(body, !blocked, cx))
     }
     /// (0.9.9) Settings → Network: the network of every project on this computer, projects with their own, and the
     /// machines you own (whether their members may use their network).
