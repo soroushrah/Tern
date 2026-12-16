@@ -164,7 +164,7 @@ impl Workspace {
         // (0.8.0) Runs: the one list of every session and run, by what it needs (the team, the Inbox and the Now page
         // are places in it)
         let runs_on = matches!(page, Page::Overview | Page::Inbox(_) | Page::Team(_));
-        list = list.child(row("ag-overview".into(), runs_on).child(icon("spark", 14., t.clay)).child(div().flex_1().font_weight(FontWeight::MEDIUM).child("Runs"))
+        list = list.child(row("ag-overview".into(), runs_on).child(icon("spark", 14., t.clay)).child(div().flex_1().font_weight(FontWeight::MEDIUM).child("Inbox"))
             .when(needs > 0, |d| d.child(div().px(px(6.)).rounded(px(8.)).bg(t.amber.opacity(0.2)).text_color(t.amber).text_size(px(11.)).child(format!("{needs} need you"))))
             .when(review > 0, |d| d.child(div().px(px(6.)).rounded(px(8.)).bg(t.clay.opacity(0.18)).text_color(t.clay).text_size(px(11.)).child(format!("{review} to review"))))
             .when(working > 0, |d| d.child(div().flex().items_center().gap(px(4.)).text_size(px(11.)).text_color(t.mu).child(pulse(t.clay)).child(format!("{working}"))))
@@ -193,21 +193,12 @@ impl Workspace {
         }
         // (0.8.0) with this Mac's engine, a new automation is made there (AUTOMATIONS ON THIS MAC below); the ones made
         // here before keep running here
-        if self.engine_online().is_none() || page == Page::New { list = list.child(row("ag-new".into(), page == Page::New).text_color(t.mu).child(icon("plus", 13., t.mu)).child("New automation").on_click(cx.listener(|w, _, window, cx| {
-            // (0.8.0) on this Mac's engine (started now the first time); the older kind made here only when it is off
-            if !w.saved.settings.engine_off && std::env::var("TERN_NO_ENGINE").is_err() { w.engine_start_then(|w, id, window, cx| { w.agents2_tick(cx); w.agents2_form(&id, "auto", window, cx); w.agents.page = Page::Overview; cx.notify(); }, |w, why, _, cx| { w.flash(&why, cx); w.agents.page = Page::New; cx.notify(); }, window, cx); return }
-            w.agents.page = Page::New; cx.notify(); }))); }
+        list = list.child(row("ag-new".into(), page == Page::New).text_color(t.mu).child(icon("plus", 13., t.mu)).child("New automation").on_click(cx.listener(|w, _, _, cx| { w.agents.page = Page::New; cx.notify(); })));
         // (0.8.2) automations and connectors of each machine that runs them
         for e in self.agents2_list(t, cx) { list = list.child(e); }
         island(t).w(px(self.saved.layout.db)).flex_none().min_h_0().overflow_hidden()
             .child(div().h(px(44.)).flex_none().flex().items_center().gap(px(8.)).px(px(14.)).border_b_1().border_color(t.bd).child(icon("spark", 15., t.clay)).child(div().flex_1().font_weight(FontWeight::SEMIBOLD).child("Agents")))
-            // the way to set anything up: ask Claude
-            .child(div().flex_none().p(px(10.)).border_b_1().border_color(t.bd).flex().flex_col().gap(px(6.))
-                .child(div().on_key_down(cx.listener(move |w, e: &gpui_kit::KeyDownEvent, window, cx| { if e.keystroke.key == "enter" { let need = w.agents.ask.as_ref().map(|i| i.read(cx).value().to_string()).unwrap_or_default(); if need.trim().is_empty() { return } if let Some(i) = w.agents.ask.clone() { i.update(cx, |s, cx| s.set_value("", window, cx)); } w.agents_ask_claude(&need, cx); } })).child(div().flex().gap(px(6.)).child(div().flex_1().child(Input::new(&ask).small()))
-                    // Ask (as Enter): by a tap too
-                    .child(div().id("ag-ask-go").relative().child(probe("ag-ask-go")).cursor_pointer().px(px(10.)).h(px(26.)).flex().items_center().rounded(px(7.)).bg(t.clay).text_color(t.on_clay).text_size(px(12.5)).child("Ask")
-                        .on_click(cx.listener(|w, _, window, cx| { let need = w.agents.ask.as_ref().map(|i| i.read(cx).value().to_string()).unwrap_or_default(); if need.trim().is_empty() { return } if let Some(i) = w.agents.ask.clone() { i.update(cx, |s, cx| s.set_value("", window, cx)); } w.agents_ask_claude(&need, cx); })))))
-                .child(div().text_size(px(11.)).text_color(t.fa).child("A watcher, a daily job, work from a tracker… Claude asks what it needs, plans it and sets it up.")))
+            // (0.10.0) one way in: New automation (it was an Ask box here, New automation below and a box on its page)
             .child(div().id("ag-list").flex_1().min_h_0().overflow_y_scroll().p(px(6.)).child(list))
             .into_any_element()
     }
@@ -272,7 +263,7 @@ impl Workspace {
                 .child(div().id("ag-task-wt").relative().child(probe("ag-task-wt")).cursor_pointer().h(px(30.)).px(px(10.)).flex().items_center().rounded(px(8.)).text_size(px(12.5)).when(wt, |d| d.bg(t.sel_soft).text_color(t.tx)).when(!wt, |d| d.bg(t.chip).text_color(t.mu)).child("Own worktree")
                     .on_click(cx.listener(|w, _, _, cx| { w.agents.task_wt = !w.agents.task_wt; cx.notify(); })))
                 .child(primary(t).id("ag-task-go").relative().child(probe("ag-task-go")).child("Start").on_click(cx.listener(|w, _, window, cx| w.agents_start_task(window, cx)))))
-            .child(div().text_size(px(11.5)).text_color(t.fa).child("It starts as a new session there and works in the background; on a server it goes on when you close the laptop. It shows below as it works, and under To review when it is done.")));
+            );
         // what needs you, answered right here
         let mut needs_el: Vec<AnyElement> = vec![];
         for p in &self.saved.projects { for s in p.sessions.iter().filter(|s| s.convo.status == Status::Waiting) {
@@ -601,13 +592,16 @@ impl Workspace {
         let go = cx.listener(|w, _, _, cx| { let s = w.agents.words.as_ref().map(|i| i.read(cx).value().to_string()).unwrap_or_default(); w.agents_ask_claude(&s, cx); });
         div().flex().flex_col().gap(px(16.))
             .child(div().text_size(px(18.)).font_weight(FontWeight::SEMIBOLD).child("New automation"))
-            .child(div().text_size(px(13.)).text_color(t.mu).child("Say in your words what should happen and when. Claude asks what is missing, uses the app connectors you have (your chat, issue tracker, email…, or none), builds it, tests it and shows it here."))
+            .child(div().text_size(px(13.)).text_color(t.mu).child("Say what should happen and when."))
             .child(div().on_key_down(cx.listener(|w, e: &gpui_kit::KeyDownEvent, _, cx| { if e.keystroke.key == "enter" && e.keystroke.modifiers.platform { let s = w.agents.words.as_ref().map(|i| i.read(cx).value().to_string()).unwrap_or_default(); w.agents_ask_claude(&s, cx); } })).child(Input::new(&words)))
-            .child(div().flex().items_center().gap(px(8.)).child(primary(t).id("au-build").relative().child(probe("au-build")).flex().items_center().gap(px(6.)).child(icon("spark", 12., t.on_clay)).child("Ask Claude to set it up").on_click(go)).child(div().text_size(px(12.)).text_color(t.fa).child("⌘↩")))
-            .child(div().flex().items_center().gap(px(10.)).child(div().flex_1().child(self.section(t, "Ideas for me", None)))
-                .child(ghost(t).id("au-ideas-me").relative().child(probe("au-ideas-me")).flex().items_center().gap(px(6.)).child(icon("spark", 11., t.clay)).child("Ask Claude for ideas").on_click(cx.listener(|w, _, _, cx| w.agents_ask_claude(IDEAS_FOR_ME, cx)))))
-            .child(div().text_size(px(12.5)).text_color(t.fa).child("Claude looks at this project and the app connectors you have, and keeps 3–5 ideas that fit you under My ideas. Click an idea to put it in the box; change it, then ask Claude."))
-            .when(!mine.is_empty(), |d| d.child(self.section(t, "My ideas", Some(mine.len())))
+            .child(div().flex().items_center().gap(px(8.)).when(!self.saved.settings.engine_off, |d| d.child(ghost(t).id("au-steps").relative().child(probe("au-steps")).child("Step by step…").on_click(cx.listener(|w, _, window, cx| {
+                // (0.10.0) the form, on This Mac's engine (started now the first time), as "New automation" did when it was on
+                if std::env::var("TERN_NO_ENGINE").is_ok() { return }
+                w.engine_start_then(|w, id, window, cx| { w.agents2_tick(cx); w.agents2_form(&id, "auto", window, cx); w.agents.page = Page::Overview; cx.notify(); }, |w, why, _, cx| { w.flash(&why, cx); }, window, cx); }))))
+            .child(primary(t).id("au-build").relative().child(probe("au-build")).flex().items_center().gap(px(6.)).child(icon("spark", 12., t.on_clay)).child("Set it up").on_click(go)).child(div().text_size(px(12.)).text_color(t.fa).child("⌘↩")))
+            .child(div().flex().items_center().gap(px(10.)).child(div().flex_1().child(self.section(t, "Ideas", None)))
+                .child(ghost(t).id("au-ideas-me").relative().child(probe("au-ideas-me")).flex().items_center().gap(px(6.)).child(icon("spark", 11., t.clay)).child("Suggest more").on_click(cx.listener(|w, _, _, cx| w.agents_ask_claude(IDEAS_FOR_ME, cx)))))
+            .when(!mine.is_empty(), |d| d
                 .children(mine.into_iter().enumerate().map(|(i, idea)| { let (w2, iid) = (idea.words.clone(), idea.id.clone());
                     self.card(t, format!("au-my-{i}")).cursor_pointer().hover(|s| s.border_color(t.bd2))
                         .child(div().flex().items_center().gap(px(8.)).child(div().flex_1().min_w_0().font_weight(FontWeight::MEDIUM).overflow_hidden().whitespace_nowrap().text_ellipsis().child(idea.title.clone()))
@@ -616,7 +610,7 @@ impl Workspace {
                                 .on_click(cx.listener(move |w, _, _, cx| { cx.stop_propagation(); let _ = w.idea_delete(&iid); cx.notify(); }))))
                         .child(div().text_size(px(12.5)).text_color(t.mu).child(idea.words.clone()))
                         .on_click(cx.listener(move |w, _, window, cx| { if let Some(i) = w.agents.words.clone() { let v = w2.clone(); i.update(cx, |s, cx| s.set_value(v, window, cx)); } cx.notify(); })).into_any_element() })))
-            .child(self.section(t, "Ideas", None))
+            .child(self.section(t, "Examples", None))
             .children(crate::core::automation::templates().into_iter().enumerate().map(|(i, (title, w))| { let w2 = w.to_string();
                 self.card(t, format!("au-tpl-{i}")).cursor_pointer().hover(|s| s.border_color(t.bd2)).child(div().font_weight(FontWeight::MEDIUM).child(title.to_string())).child(div().text_size(px(12.5)).text_color(t.mu).child(w.to_string()))
                     .on_click(cx.listener(move |w, _, window, cx| { if let Some(i) = w.agents.words.clone() { let v = w2.clone(); i.update(cx, |s, cx| s.set_value(v, window, cx)); } cx.notify(); })).into_any_element() }))
