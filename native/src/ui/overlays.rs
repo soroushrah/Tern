@@ -16,7 +16,7 @@ thread_local! {
 }
 /// A popup's height limit: its own size, but never taller than the window allows.
 /// Settings' categories (left), in order.
-pub const SETTINGS_TABS: [(&str, &str); 12] = [("general", "General"), ("tools", "Tools"), ("editor", "Editor"), ("snippets", "Snippets"), ("files", "Files"), ("runtimes", "Runtimes"), ("claude", "Claude"), ("remote", "Remote access"), ("sounds", "Sounds"), ("lsp", "Language servers"), ("keymap", "Shortcuts"), ("updates", "Updates")];
+pub const SETTINGS_TABS: [(&str, &str); 13] = [("general", "General"), ("tools", "Tools"), ("editor", "Editor"), ("snippets", "Snippets"), ("files", "Files"), ("runtimes", "Runtimes"), ("claude", "Claude"), ("remote", "Remote access"), ("network", "Network"), ("sounds", "Sounds"), ("lsp", "Language servers"), ("keymap", "Shortcuts"), ("updates", "Updates")];
 pub(crate) fn ov_max(h: f32) -> gpui_kit::Pixels { px(h).min(OV_MAX.with(|m| m.get())) }
 
 gpui_kit::actions!(tern, [ToggleClaude, ToggleTerm, SearchEverywhere, Switcher, Settings, Commit, NewSession, ChatFind, CloseOverlay, OvUp, OvDown, OvEnter, OvTab, OvShiftTab, FindInFiles, ToggleTree, GotoClass, GotoFile, GotoSymbol]);
@@ -186,6 +186,9 @@ impl Workspace {
         let rt_rows = (sec == "runtimes").then(|| self.runtimes_view(t, window, cx)).unwrap_or_default();
         // (0.9.8) Settings → Tools (ui/toolsui.rs)
         let tool_rows = (sec == "tools").then(|| self.tools_view(t, window, cx)).unwrap_or_default();
+        // (0.9.9) Settings → Network (ui/netui.rs) and Settings → Claude → Account (ui/acctui.rs)
+        let net_rows = (sec == "network").then(|| self.net_settings(t, cx)).unwrap_or_default();
+        let acct_rows = (sec == "claude").then(|| self.account_settings(t, window, cx)).unwrap_or_default();
         let root = self.project().map(|p| p.root.clone()).unwrap_or_default();
         // a project on another Mac: its servers are looked for there when a file opens (not here)
         let remote_root = crate::core::remote::is_remote(&root);
@@ -234,6 +237,7 @@ impl Workspace {
                 .when(sec == "files", |d| d.child(row("Ask where to save each download", "On: Download to This Mac asks for a name (one file) or a folder each time, as Download to… does", seg!("dlask", onoff, st.download_ask, |w: &mut Workspace, v: bool| w.saved.settings.download_ask = v).into_any_element())))
                 .children(rt_rows)
                 .children(tool_rows)
+                .children(net_rows)
                 .when(sec == "runtimes", |d| d.child(h3("All projects on this Mac")))
                 .when(sec == "runtimes", |d| d.child(row("Build memory", "Gradle and Xcode without the IDE. Auto = low-RAM on Macs under 12 GB (single-use JVM, capped heap, 2 workers)", seg!("bmode", [("auto".to_string(), "Auto"), ("low".to_string(), "Low RAM"), ("fast".to_string(), "Fast")], st.build_mode.clone(), |w: &mut Workspace, v: String| w.saved.settings.build_mode = v).into_any_element())))
                 .when(sec == "runtimes", |d| d.child(row("Parallel builds", "Android and iOS at the same time. Auto = only on Macs with 16 GB or more; otherwise they queue", seg!("pbuild", [("auto".to_string(), "Auto"), ("on".to_string(), "On"), ("off".to_string(), "Off")], st.parallel_builds.clone(), |w: &mut Workspace, v: String| w.saved.settings.parallel_builds = v).into_any_element())))
@@ -254,6 +258,8 @@ impl Workspace {
                     };
                     row(&label, &hint, div().into_any_element())
                 }))
+                .children(acct_rows)
+                .when(sec == "claude", |d| d.child(div().pt(px(14.)).text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).child("Sessions")))
                 .when(sec == "claude", |d| d.child(row("Live streaming", "CLI engine: show Claude's words, thinking and commands as they are written (a local proxy reads the CLI's answer stream; nothing is changed). Restart a session to apply.", seg!("live", onoff, st.cli_live != Some(false), |w: &mut Workspace, v: bool| w.saved.settings.cli_live = Some(v)).into_any_element())))
                 .when(sec == "claude", |d| d.child(row("Engine", "for new sessions, in every project · switch any session with its Stream / CLI chip", seg!("eng", [("stream".to_string(), "Stream (direct, recommended)"), ("cli".to_string(), "CLI (the interactive claude behind the chat)")], st.claude_engine.clone().unwrap_or("stream".into()), |w: &mut Workspace, v: String| w.saved.settings.claude_engine = Some(v)).into_any_element())))
                 .when(sec == "claude", |d| d.child(row("Default permission mode for new sessions", "", seg!("mode", [("manual".to_string(), "Ask"), ("acceptEdits".to_string(), "Auto-edit"), ("auto".to_string(), "Auto"), ("plan".to_string(), "Plan")], st.claude_mode.clone(), |w: &mut Workspace, v: String| w.saved.settings.claude_mode = v).into_any_element())))

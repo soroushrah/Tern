@@ -1,0 +1,71 @@
+//! (0.9.9) Which Claude account a project on this computer uses: this Mac's own sign-in, or one of the person's saved
+//! keys (an API key) or tokens (from `claude setup-token`). The window says which project uses what (each project's
+//! choice, else the default for all projects); every Claude started for a project (Stream and CLI engines, its
+//! automations) gets exactly that credential, never its terminals or the commands Claude runs. A project whose own
+//! `.claude/settings*.json` sets an account itself keeps it: Claude Code's setting wins, and Tern says so.
+use std::collections::HashMap;
+use std::sync::Mutex;
+
+static MAP: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
+
+/// Each project's account as the window knows it (root → "" for this Mac's sign-in, or a key's name).
+pub fn set_all(v: impl IntoIterator<Item = (String, String)>) {
+    *MAP.lock().unwrap_or_else(|e| e.into_inner()) = Some(v.into_iter().map(|(r, n)| (r.trim_end_matches('/').to_string(), n)).collect());
+}
+/// The account of the project that holds `dir` ("" or None: this Mac's own sign-in).
+pub fn choice_for(dir: &str) -> Option<String> {
+    let g = MAP.lock().unwrap_or_else(|e| e.into_inner());
+    let d = dir.trim_end_matches('/');
+    g.as_ref()?.iter().filter(|(r, _)| d == r.as_str() || d.starts_with(&format!("{r}/"))).max_by_key(|(r, _)| r.len()).map(|(_, n)| n.clone()).filter(|n| !n.is_empty())
+}
+fn root_for(dir: &str) -> Option<String> {
+    let g = MAP.lock().unwrap_or_else(|e| e.into_inner());
+    let d = dir.trim_end_matches('/');
+    g.as_ref()?.keys().filter(|r| d == r.as_str() || d.starts_with(&format!("{r}/"))).max_by_key(|r| r.len()).cloned()
+}
+/// What the project's own Claude Code settings choose for its account, in words (None: nothing).
+pub fn project_sets_own(root: &str) -> Option<String> {
+    for f in ["settings.json", "settings.local.json"] {
+        let Ok(t) = std::fs::read_to_string(std::path::Path::new(root).join(".claude").join(f)) else { continue };
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&t) else { continue };
+        if v["apiKeyHelper"].is_string() { return Some(format!(".claude/{f} sets apiKeyHelper")) }
+        for k in ["ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_AUTH_TOKEN"] { if v["env"][k].is_string() { return Some(format!(".claude/{f} sets {k}")) } }
+    }
+    None
+}
+/// For a Claude started in `dir`: the variables to set and those to take away. Empty: this Mac's own sign-in (or the
+/// project's own settings decide). A chosen key that is not on this Mac: why, in plain words (never another account).
+pub fn session_env(dir: &str) -> Result<(Vec<(String, String)>, Vec<&'static str>), String> {
+    let Some(name) = choice_for(dir) else { return Ok((vec![], vec![])) };
+    if root_for(dir).and_then(|r| project_sets_own(&r)).is_some() { return Ok((vec![], vec![])) }
+    let key = crate::core::claude_keys::get(&name).ok_or_else(|| format!("This project's Claude account \"{name}\" is not saved on this Mac any more: choose another (right-click the project's tab → Claude account…). It does not start on another account by itself."))?;
+    Ok(crate::core::claude_keys::env_for(&key))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_projects_account_is_found_and_its_own_settings_win() {
+        let d = std::env::temp_dir().join(format!("tern-acct-{}", std::process::id())); let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("own/.claude")).unwrap(); std::fs::create_dir_all(d.join("plain")).unwrap();
+        std::fs::write(d.join("own/.claude/settings.json"), r#"{"env": {"ANTHROPIC_API_KEY": "sk-ant-api-own"}}"#).unwrap();
+        let r = |x: &str| d.join(x).to_string_lossy().to_string();
+        super::set_all([(r("own"), "Work".to_string()), (r("plain"), "Gone".to_string()), (r("mac"), String::new())]);
+        assert_eq!(super::choice_for(&format!("{}/src", r("plain"))).as_deref(), Some("Gone"));
+        assert!(super::choice_for(&r("mac")).is_none(), "this Mac's own sign-in: nothing to set");
+        assert!(super::project_sets_own(&r("own")).is_some_and(|w| w.contains("ANTHROPIC_API_KEY")));
+        assert_eq!(super::session_env(&r("own")).unwrap().0.len(), 0, "the project's own settings win");
+        let e = super::session_env(&r("plain")).unwrap_err();
+        assert!(e.contains("Gone") && e.contains("does not start on another account"), "{e}");
+        super::set_all([]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+    #[test]
+    fn a_key_and_a_token_each_get_only_their_own_variable() {
+        let (set, gone) = crate::core::claude_keys::env_for("sk-ant-oat01-abc");
+        assert!(set.contains(&("CLAUDE_CODE_OAUTH_TOKEN".into(), "sk-ant-oat01-abc".into())) && gone.contains(&"ANTHROPIC_API_KEY"));
+        let (set, gone) = crate::core::claude_keys::env_for(" sk-ant-api03-xyz ");
+        assert!(set.contains(&("ANTHROPIC_API_KEY".into(), "sk-ant-api03-xyz".into())) && gone.contains(&"CLAUDE_CODE_OAUTH_TOKEN"));
+        assert!(set.contains(&("CLAUDE_CODE_SUBPROCESS_ENV_SCRUB".into(), "1".into())), "the commands Claude runs never see it");
+    }
+}

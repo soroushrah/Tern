@@ -16,6 +16,14 @@ use std::collections::{HashMap, HashSet};
 pub struct RemoteState {
     /// (0.9.6) a project's Network… dialog
     pub net_dlg: Option<crate::ui::netui::NetDlg>,
+    /// (0.9.9) projects that use this computer's network until Tern quits ("Use this computer's network for now")
+    pub net_for_now: std::collections::HashSet<String>,
+    /// (0.9.9) each machine's answer: (members may use its network, you are its owner)
+    pub net_members: HashMap<String, (bool, bool)>,
+    /// (0.9.9) a project's Claude account… dialog: (project id, the choice: None = as all projects, "" = this Mac's sign-in)
+    pub acct_dlg: Option<(String, Option<String>)>,
+    /// (0.9.9) this Mac's own Claude sign-in, as `claude auth status` says it (None: not asked yet)
+    pub mac_signin: Option<String>,
     /// (0.9.8) Settings → Tools: each machine's tools ("" this Mac), and the checks under way
     pub tools: HashMap<String, Result<Vec<crate::core::tools::Tool>, String>>, pub tools_busy: std::collections::HashSet<String>,
     /// each remote Mac's connection, by ID
@@ -1195,31 +1203,14 @@ impl Workspace {
                         cx.notify();
                     })))).into_any_element());
         }
-        // your keys
-        for (i, name) in keys.iter().enumerate() {
-            let used: Vec<String> = servers_list.iter().filter(|m| crate::core::claude_keys::effective(&self.saved.settings, m).is_some_and(|x| &x.0 == name)).map(|m| m.name.clone()).collect();
-            let n2 = name.clone();
-            out.push(row(name, &if used.is_empty() { "Not used on a server now".to_string() } else { format!("Used on: {}", used.join(", ")) }, b(&format!("rm-key-del-{i}"), "Remove").on_click(cx.listener(move |w, _, _, cx| { crate::core::claude_keys::remove(&mut w.saved.settings, &n2); w.persist(); w.keys_changed(cx); w.flash("Key removed: its servers use the default now", cx); cx.notify(); })).into_any_element()).into_any_element());
-        }
-        let kn = self.remote.key_name_input.get_or_insert_with(|| cx.new(|cx| InputState::new(window, cx).placeholder("Name (Personal, a client…)"))).clone();
-        let ki = self.remote.key_input.get_or_insert_with(|| cx.new(|cx| InputState::new(window, cx).placeholder("sk-ant-…").masked(true))).clone();
-        out.push(row(if keys.is_empty() { "Add your Claude API key" } else { "Add another key" }, "From console.anthropic.com. Give each a name to tell them apart.", div().flex().flex_wrap().items_center().gap(px(6.))
-            .child(div().w(px(150.)).child(Input::new(&kn).small()))
-            .child(div().w(px(160.)).child(Input::new(&ki).small()))
-            .child({ let k2 = ki.clone(); b("rm-pastekey", "Paste").on_click(cx.listener(move |_, _, window, cx| { if let Some(v) = cx.read_from_clipboard().and_then(|c| c.text()) { k2.update(cx, |s, cx| s.set_value(v.trim().to_string(), window, cx)); } })) })
-            .child(b("rm-setkey", "Add").on_click(cx.listener(move |w, _, window, cx| {
-                let (name, key) = (kn.read(cx).value().trim().to_string(), ki.read(cx).value().trim().to_string());
-                let name = if name.is_empty() && w.saved.settings.claude_keys.is_empty() { crate::core::claude_keys::OLD_NAME.to_string() } else { name };
-                if let Err(e) = crate::core::claude_keys::add(&mut w.saved.settings, &name, &key) { w.flash(&e, cx); return }
-                kn.update(cx, |s, cx| s.set_value("", window, cx)); ki.update(cx, |s, cx| s.set_value("", window, cx));
-                w.persist(); w.keys_changed(cx);
-                w.flash(&format!("Key \"{name}\" added"), cx); cx.notify();
-            }))).into_any_element()).into_any_element());
+        // (0.9.9) your keys and tokens themselves are in Settings → Claude → Account (projects on this computer use them too)
+        out.push(row("Your Claude keys and tokens", if keys.is_empty() { "None yet: add one in Settings → Claude → Account (an API key, or a token from claude setup-token)." } else { "Added and removed in Settings → Claude → Account." },
+            b("rm-keys-open", "Open").on_click(cx.listener(|w, _, window, cx| { w.open_overlay("settings", window, cx); if let Some(o) = w.overlay.as_mut() { o.tab = "claude".into(); } cx.notify(); })).into_any_element()).into_any_element());
         // the default
         let mut dctl = div().flex().flex_wrap().items_center().gap(px(6.))
-            .child(chipb("rm-kdef-off".into(), "Off".into(), def.is_empty()).on_click(cx.listener(|w, _, _, cx| { w.saved.settings.claude_default.clear(); w.persist(); w.keys_changed(cx); cx.notify(); })));
+            .child(chipb("rm-kdef-off".into(), "The server's own account".into(), def.is_empty()).on_click(cx.listener(|w, _, _, cx| { w.saved.settings.claude_default.clear(); w.persist(); w.keys_changed(cx); cx.notify(); })));
         for (i, name) in keys.iter().enumerate() { let n2 = name.clone(); dctl = dctl.child(chipb(format!("rm-kdef-k-{i}"), name.clone(), &def == name).on_click(cx.listener(move |w, _, _, cx| { w.saved.settings.claude_default = n2.clone(); w.persist(); w.keys_changed(cx); cx.notify(); }))); }
-        out.push(row("Default for servers", if def.is_empty() { "Off: servers use their own account, unless you choose a key for one below." } else { "On: servers use this key, unless you choose otherwise for one below." }, dctl.into_any_element()).into_any_element());
+        out.push(row("Default for servers", if def.is_empty() { "The server's own account: servers use their own sign-in, unless you choose a key for one below." } else { "On: servers use this key, unless you choose otherwise for one below." }, dctl.into_any_element()).into_any_element());
         // each server
         for (j, m) in servers_list.iter().enumerate() {
             // "off" is the server's own account: on a server this device does not own, only when its owner set a company key
@@ -1227,8 +1218,8 @@ impl Workspace {
             let now = match crate::core::claude_keys::effective(&self.saved.settings, m) { Some((n, _)) => format!("Sessions here use your key \"{n}\""), None if off_ok => "Sessions here use the server's own account".to_string(), None => "This server is shared and has no company key: choose one of your keys".to_string() };
             let id1 = m.id.clone();
             let mut ctl = div().flex().flex_wrap().items_center().gap(px(6.))
-                .child(chipb(format!("rm-srv-{j}-def"), if def.is_empty() { "As the default (off)".into() } else { format!("As the default ({def})") }, m.claude.is_empty()).on_click(cx.listener(move |w, _, _, cx| { if let Some(x) = w.saved.settings.remote_macs.iter_mut().find(|x| x.id == id1) { x.claude.clear(); } w.persist(); w.keys_changed(cx); cx.notify(); })));
-            if off_ok { let id2 = m.id.clone(); ctl = ctl.child(chipb(format!("rm-srv-{j}-off"), "Off".into(), m.claude == "off").on_click(cx.listener(move |w, _, _, cx| { if let Some(x) = w.saved.settings.remote_macs.iter_mut().find(|x| x.id == id2) { x.claude = "off".into(); } w.persist(); w.keys_changed(cx); cx.notify(); }))); }
+                .child(chipb(format!("rm-srv-{j}-def"), if def.is_empty() { "As the default (the server's own account)".into() } else { format!("As the default ({def})") }, m.claude.is_empty()).on_click(cx.listener(move |w, _, _, cx| { if let Some(x) = w.saved.settings.remote_macs.iter_mut().find(|x| x.id == id1) { x.claude.clear(); } w.persist(); w.keys_changed(cx); cx.notify(); })));
+            if off_ok { let id2 = m.id.clone(); ctl = ctl.child(chipb(format!("rm-srv-{j}-off"), "The server's own account".into(), m.claude == "off").on_click(cx.listener(move |w, _, _, cx| { if let Some(x) = w.saved.settings.remote_macs.iter_mut().find(|x| x.id == id2) { x.claude = "off".into(); } w.persist(); w.keys_changed(cx); cx.notify(); }))); }
             for (i, name) in keys.iter().enumerate() { let (id3, n2) = (m.id.clone(), name.clone()); ctl = ctl.child(chipb(format!("rm-srv-{j}-k-{i}"), name.clone(), &m.claude == name).on_click(cx.listener(move |w, _, _, cx| { if let Some(x) = w.saved.settings.remote_macs.iter_mut().find(|x| x.id == id3) { x.claude = n2.clone(); } w.persist(); w.keys_changed(cx); cx.notify(); }))); }
             // (0.8.4) kept there: its runs and automations go on after the server restarts
             if crate::core::claude_keys::effective(&self.saved.settings, m).is_some() { let id4 = m.id.clone(); ctl = ctl.child(chipb(format!("rm-srv-{j}-keep"), "Keep it there".into(), m.keep_key).on_click(cx.listener(move |w, _, _, cx| { if let Some(x) = w.saved.settings.remote_macs.iter_mut().find(|x| x.id == id4) { x.keep_key = !x.keep_key; } w.persist(); w.keys_changed(cx); cx.notify(); }))); }

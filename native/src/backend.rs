@@ -19,10 +19,14 @@ pub mod extras {
 /// (0.9.6) For the CLI engine (src-tauri/src/clieng.rs): the project's network through a machine: the variables for its
 /// Claude (without the proxy ones when live streaming carries them) and the machine's proxy port live streaming goes
 /// onward through. An offline machine: why, in plain words.
-pub fn net_for_cli(cwd: &str) -> Result<(Vec<(String, String)>, Option<u16>), String> {
-    let env = crate::core::netvia::claude_env(cwd)?.unwrap_or_default();
+pub fn net_for_cli(cwd: &str) -> Result<(Vec<(String, String)>, Vec<String>, Option<u16>), String> {
+    let mut env = crate::core::netvia::claude_env(cwd)?.unwrap_or_default();
     let up = crate::core::netvia::claude_upstream(cwd)?;
-    Ok((env, up))
+    // (0.9.9) the project's Claude account: its variable here, and the other kinds taken away right before claude starts
+    // (after the login shell's own files ran, which could set them again)
+    let (acct, gone) = crate::core::accounts::session_env(cwd)?;
+    env.extend(acct);
+    Ok((env, gone.into_iter().map(String::from).collect(), up))
 }
 /// Tests that point TERN_CLAUDE_BIN at a fake claude take this, so they do not race.
 #[cfg(test)] pub static CLAUDE_BIN_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());

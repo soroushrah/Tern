@@ -16,7 +16,7 @@ pub struct NetVia {
     #[serde(default)] pub name: String,
     /// Claude's traffic (Stream and CLI engines, automations of this project)
     #[serde(default = "yes")] pub claude: bool,
-    /// the project's database connections
+    /// (0.9.6 only; 0.9.9: each database connection chooses its own way) kept so older saved choices still read
     #[serde(default = "yes")] pub dbs: bool,
     /// the web panel's pages of this project
     #[serde(default = "yes")] pub web: bool,
@@ -25,6 +25,10 @@ pub struct NetVia {
 }
 
 static MAP: Mutex<Option<HashMap<String, NetVia>>> = Mutex::new(None);
+static LAST: Mutex<Option<HashMap<String, (u64, String)>>> = Mutex::new(None);
+/// (0.9.9) A connection went through a machine (for "Last connection through it: 2 min ago (Claude)").
+fn used(machine: &str, what: &str) { LAST.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(machine.to_string(), (crate::core::team::now(), what.to_string())); }
+pub fn last_used(machine: &str) -> Option<(u64, String)> { LAST.lock().unwrap_or_else(|e| e.into_inner()).as_ref()?.get(machine).cloned() }
 
 /// What the window knows (every project with a choice): set again whenever it changes.
 pub fn set_all(v: impl IntoIterator<Item = (String, NetVia)>) {
@@ -65,7 +69,7 @@ fn proxy_vars(port: u16) -> Vec<(String, String)> {
 /// computer's network unless the project's commands go through too). None: this computer's network.
 pub fn claude_env(dir: &str) -> Result<Option<Vec<(String, String)>>, String> {
     let Some(v) = for_dir(dir).filter(|v| v.claude) else { return Ok(None) };
-    let port = proxy_port(&v)?;
+    let port = proxy_port(&v)?; used(&v.machine, "Claude");
     let mut e = proxy_vars(port);
     if !v.commands {
         e.push(("CLAUDE_CODE_SHELL_PREFIX".into(), wrapper()?));
@@ -79,10 +83,8 @@ pub fn claude_upstream(dir: &str) -> Result<Option<u16>, String> {
 }
 /// For a terminal of the project: the proxy variables when its commands go through the machine.
 pub fn command_env(dir: &str) -> Result<Vec<(String, String)>, String> {
-    match for_dir(dir).filter(|v| v.commands) { Some(v) => proxy_port(&v).map(proxy_vars), None => Ok(vec![]) }
+    match for_dir(dir).filter(|v| v.commands) { Some(v) => { let p = proxy_port(&v)?; used(&v.machine, "a terminal"); Ok(proxy_vars(p)) } None => Ok(vec![]) }
 }
-/// For a database connection of the project: the machine it goes through (its id). None: this computer's network.
-pub fn db_machine(dir: &str) -> Option<NetVia> { for_dir(dir).filter(|v| v.dbs) }
 /// For the web panel's pages of the project: the machine they load through.
 pub fn web_machine(dir: &str) -> Option<String> { for_dir(dir).filter(|v| v.web).map(|v| v.machine) }
 
@@ -94,7 +96,7 @@ pub fn any() -> bool { MAP.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is
 pub struct Forward { pub port: u16, stop: tokio::sync::watch::Sender<bool> }
 impl Drop for Forward { fn drop(&mut self) { let _ = self.stop.send(true); } }
 pub async fn forward(v: &NetVia, host: &str, port: u16) -> Result<Forward, String> {
-    proxy_online(v)?;
+    proxy_online(v)?; used(&v.machine, "a database");
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.map_err(|e| e.to_string())?;
     let lp = l.local_addr().map_err(|e| e.to_string())?.port();
     let (tx, mut rx) = tokio::sync::watch::channel(false);

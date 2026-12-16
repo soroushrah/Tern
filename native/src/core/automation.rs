@@ -419,7 +419,11 @@ pub fn claude_call_with(prompt: &str, model: Option<&str>, cwd: &str, limit_s: u
     let mut cmd = std::process::Command::new(bin);
     // (0.9.6) the project's network goes through a machine: this Claude call too (an offline machine: said)
     if let Some(net) = crate::core::netvia::claude_env(&dir)? { cmd.envs(net); }
-    if only { cmd.env_remove("ANTHROPIC_AUTH_TOKEN").env_remove("CLAUDE_CODE_OAUTH_TOKEN").env("CLAUDE_CODE_SUBPROCESS_ENV_SCRUB", "1"); }
+    // (0.9.9) the project's Claude account (unless the call has an account of its own: a server's key)
+    if env.is_empty() { let (acct, gone) = crate::core::accounts::session_env(&dir)?; for k in gone { cmd.env_remove(k); } cmd.envs(acct); }
+    if only { cmd.env_remove("ANTHROPIC_AUTH_TOKEN").env_remove("CLAUDE_CODE_OAUTH_TOKEN").env("CLAUDE_CODE_SUBPROCESS_ENV_SCRUB", "1");
+        // (0.9.9) a subscription token: no API key of this machine may win over it
+        if env.iter().any(|(k, _)| k == "CLAUDE_CODE_OAUTH_TOKEN") { cmd.env_remove("ANTHROPIC_API_KEY"); } }
     for (k, v) in env { cmd.env(k, v); }
     // (0.9.7) Claude Code's "ask each time" (a rule in its settings or a connector's) comes to Tern on stdio, and the
     // person's one Allow answers it: the tools this call allows are approved, any other is refused (as dontAsk did).

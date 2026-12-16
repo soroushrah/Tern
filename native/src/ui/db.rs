@@ -110,6 +110,8 @@ pub struct ConnDlg {
     /// the engine the port and the Database hint were last set for (they follow when another engine is chosen)
     pub shown_engine: Option<Engine>,
     pub engine: Engine, pub env: Env, pub commit: Option<bool>, pub ssh: bool, pub allow: crate::core::db::config::Allow, pub global: bool, pub from_here: bool,
+    /// (0.9.9) through a Tern machine (its id); "": directly or through SSH
+    pub via: String,
     pub test: Option<Result<String, String>>, pub testing: bool,
 }
 
@@ -947,6 +949,8 @@ impl Workspace {
             shown_engine: None,
             engine: c.as_ref().map(|c| c.engine).unwrap_or_default(), env: c.as_ref().map(|c| c.env).unwrap_or_default(), commit: c.as_ref().and_then(|c| c.auto_commit),
             ssh: c.as_ref().is_some_and(|c| c.ssh.is_some()), allow: c.as_ref().map(|c| c.allow).unwrap_or_default(), global: c.as_ref().is_some_and(|c| c.global), from_here: c.as_ref().is_some_and(|c| c.from_here),
+            // (0.9.9) its own way; a new one in a project whose network goes through a machine starts with that machine
+            via: match &c { Some(c) => c.via.clone(), None => self.project().and_then(|p| self.net_of(p).1).unwrap_or_default() },
             test: None, testing: false,
         };
         self.db.dlg = Some(d);
@@ -957,7 +961,7 @@ impl Workspace {
         let v = |e: &Entity<InputState>| e.read(cx).value().trim().to_string();
         let name = v(&d.name);
         let ssh = d.ssh.then(|| crate::core::db::tunnel::Ssh { host: v(&d.ssh_host), user: v(&d.ssh_user), port: v(&d.ssh_port).parse().unwrap_or(0), key: v(&d.ssh_key) });
-        Some(DbConn { id: d.editing.clone().unwrap_or_else(|| format!("db{}", crate::core::store::uid())), name: if name.is_empty() { format!("{} · {}", v(&d.host), d.env.label()) } else { name }, engine: d.engine, host: v(&d.host), port: v(&d.port).parse().unwrap_or(0), user: v(&d.user), database: v(&d.database), ssh, env: d.env, auto_commit: d.commit, allow: d.allow, from_here: d.from_here, global: d.global, hidden: d.editing.as_ref().and_then(|id| self.db_conn(id)).map(|c| c.hidden).unwrap_or_default(), session: None, schema: None })
+        Some(DbConn { id: d.editing.clone().unwrap_or_else(|| format!("db{}", crate::core::store::uid())), name: if name.is_empty() { format!("{} · {}", v(&d.host), d.env.label()) } else { name }, engine: d.engine, host: v(&d.host), port: v(&d.port).parse().unwrap_or(0), user: v(&d.user), database: v(&d.database), ssh, env: d.env, auto_commit: d.commit, allow: d.allow, from_here: d.from_here, global: d.global, hidden: d.editing.as_ref().and_then(|id| self.db_conn(id)).map(|c| c.hidden).unwrap_or_default(), session: None, schema: None, via: if d.ssh { String::new() } else { d.via.clone() } })
     }
     fn db_dlg_test(&mut self, cx: &mut Context<Self>) {
         let Some(cfg) = self.db_dlg_conn(cx) else { return };
@@ -1072,7 +1076,16 @@ impl Workspace {
                 .child(line("User", Input::new(&user).small().into_any_element()))
                 .child(line("Password", Input::new(&pass).small().into_any_element()))
                 .child(line("Database", Input::new(&database).small().into_any_element()))
-                .child(line("Through SSH", div().flex().items_center().gap(px(8.)).child(sw("dbssh", ssh).on_click(cx.listener(|w, _, _, cx| { if let Some(d) = w.db.dlg.as_mut() { d.ssh = !d.ssh; } cx.notify(); }))).child(div().text_size(px(12.)).text_color(t.fa).child(format!("uses {whose} ~/.ssh/config, keys and ssh-agent"))).into_any_element()))
+                // (0.9.9) how it connects: directly, through SSH, or through a Tern machine (the database as that machine reaches it)
+                .child(line("Connect", { let via = self.db.dlg.as_ref().map(|d| d.via.clone()).unwrap_or_default();
+                    let pick = |id: String, label: String, on: bool| div().id(SharedString::from(id.clone())).relative().child(probe(id)).cursor_pointer().h(px(26.)).px(px(10.)).flex().items_center().rounded(px(7.)).text_size(px(12.5)).when(on, |d| d.bg(t.clay).text_color(t.on_clay)).when(!on, |d| d.bg(t.chip).hover(|s| s.bg(t.hover))).child(label);
+                    let mut row = div().flex().flex_wrap().items_center().gap(px(6.))
+                        .child(pick("dbvia-direct".into(), "Directly".into(), !ssh && via.is_empty()).on_click(cx.listener(|w, _, _, cx| { if let Some(d) = w.db.dlg.as_mut() { d.ssh = false; d.via.clear(); } cx.notify(); })))
+                        .child(pick("dbssh".into(), "Through SSH".into(), ssh).on_click(cx.listener(|w, _, _, cx| { if let Some(d) = w.db.dlg.as_mut() { d.ssh = true; d.via.clear(); } cx.notify(); })));
+                    for m in self.saved.settings.remote_macs.iter() { let id2 = m.id.clone(); let on = !ssh && via == m.id;
+                        row = row.child(pick(format!("dbvia-{}", m.id), format!("Through {}", m.name), on).on_click(cx.listener(move |w, _, _, cx| { if let Some(d) = w.db.dlg.as_mut() { d.ssh = false; d.via = id2.clone(); } cx.notify(); }))); }
+                    row.into_any_element() }))
+                .when(!ssh && self.db.dlg.as_ref().is_some_and(|d| !d.via.is_empty()), |d| d.child(div().pl(px(140.)).text_size(px(12.)).text_color(t.fa).child("Host and port are the database as that Tern machine reaches it (127.0.0.1 is that machine itself). No SSH and no open port: it goes over Tern's encrypted link.")))
                 .when(ssh, |d| d.child(line("SSH host", Input::new(&sh).small().into_any_element())).child(line("SSH user · port", div().flex().gap(px(6.)).child(div().flex_1().child(Input::new(&su).small())).child(div().w(px(80.)).child(Input::new(&sp).small())).into_any_element())).child(line("SSH password", Input::new(&spw).small().into_any_element())).child(line("SSH key", Input::new(&sk).small().into_any_element()))
                     .child(div().pl(px(140.)).text_size(px(12.)).text_color(t.fa).child(format!("Host and port above are the database as the SSH server sees it (often 127.0.0.1 : {}). No ~/.ssh/config needed: your standard keys, a key file, or a password.", engine.default_port()))))
                 .child(line("Environment", seg!("dbenv", [(Env::Local, "local", true), (Env::Dev, "dev", true), (Env::Staging, "staging", true), (Env::Prod, "prod", true)], env, |d: &mut ConnDlg, v| d.env = v)))

@@ -153,3 +153,33 @@ checked on that machine (what matters is the machine that does the work, also fr
   Linux it reads running programs from /proc (no `ps`).
 - Where a missing tool is needed, that place says so: a database through SSH "ssh is not installed on this computer:
   Settings → Tools installs it", the Docker view "Docker is not installed on this computer: Settings → Tools installs it".
+
+## Network (0.9.9)
+
+Settings → Network: the network every project on this computer uses unless it chooses its own ("This computer's
+network", or "Through <machine>" with "What goes through it": Claude, Web pages, Terminals and Claude's commands),
+"Projects with their own network" with "Use the default", and "Machines you own" with "Let members use <machine>'s
+network". Details in the remote topic ("Network through a machine").
+
+## Claude → Account (0.9.9)
+
+Settings → Claude starts with **Account**:
+- "This Mac's sign-in": who is signed in (as `claude auth status` says) with "Sign in / Switch" (runs `claude auth
+  login` in Tern's terminal).
+- Your keys and tokens, each "<name> (API key)" or "<name> (token: no claude.ai connectors)" with "Used by: …" and
+  "Remove" (refused while a server, a project or a default uses it: "\"Work\" is used by …: choose another account
+  for them first", so nothing ever quietly runs on another account).
+- "Add a key or token": a name, the value (an API key `sk-ant-api…` from console.anthropic.com, billed per use; or a
+  token `sk-ant-oat…` from `claude setup-token`, which uses that claude.ai plan and gets no claude.ai connectors such
+  as Microsoft 365 or Gmail, nor Remote Control), Paste, Add. Kept in the Keychain. Each person uses their own.
+- "Projects on this computer use": "This Mac's sign-in" or one of the keys/tokens (unless a project chooses its own).
+- Projects with their own account, each with "Use the default".
+A project chooses its own with right-click its tab → "Claude account…" (or Find Action "Project Claude Account… (this
+project's Claude account)", or a tap on the account chip in the Claude panel): "Same as all projects (…)", "This Mac's
+sign-in", or a key/token; Save restarts its Claude sessions. The key goes only to that project's Claude sessions and
+automations (CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: the commands Claude runs never see it), never to its terminals. A
+project whose own `.claude/settings*.json` sets an account (env ANTHROPIC_API_KEY / CLAUDE_CODE_OAUTH_TOKEN /
+ANTHROPIC_AUTH_TOKEN, or apiKeyHelper) keeps it: Tern says so and does not set one. A chosen key that is no longer on
+this Mac: the session does not start ("…It does not start on another account by itself."). Servers' accounts stay in
+Settings → Remote access → "Claude account on servers" (where "The server's own account" replaces "Off"); a server is
+sent a token as a token too.

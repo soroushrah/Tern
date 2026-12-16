@@ -575,3 +575,13 @@ When a new bug is reported and fixed, add it here in the same change.
    HTTPS (system trust store), /proc on Linux. Settings → Tools shows what each machine has, with Install.
 148. **Tests never fail at random on "Text file busy"** (0.9.8): a fake program written and run at once on Linux;
    `fsx::spawn` tries again for a moment (as Go does), and GitHub's tests no longer start a fake curl in the app path.
+149. **A database on this computer stays on this computer** (0.9.9): with a project's network through a machine,
+   "Databases" sent every connection there, so a database at localhost on this Mac failed (it reached the machine's
+   localhost). Each connection now chooses: Directly (default) / Through SSH / Through <machine>.
+150. **No account switch happens quietly** (0.9.9): removing a Claude key made the servers that used it fall back
+   to the default (a company project could run on a personal account). A key, token or default in use cannot be
+   removed; a project whose chosen key is gone does not start ("It does not start on another account by itself").
+151. **The account and network in use are always visible** (0.9.9): the account chip in the Claude panel, "via
+   <machine>" (red when offline) on the project's tab; both open their dialog when tapped (touch, no right-click needed).
+152. **CI never gets faster by testing less** (0.9.9): nextest (each test its own process, no retries), cache saved
+   only on main, the Mac app built alongside the Linux servers; every test still runs on every system.

@@ -628,6 +628,12 @@ impl Workspace {
                 .child(iconbtn(t).id("new-session").relative().child(probe("new-session")).hover(|s| s.bg(t.hover)).child(icon("plus", 16., t.mu)).on_click(cx.listener(|w, _, _, cx| { w.new_session(cx); })))
                 .child(iconbtn(t).id("new-wt").hover(|s| s.bg(t.hover)).text_color(t.green).child("⎇").on_click(cx.listener(|w, _, _, cx| w.new_worktree_session(cx)))))
             .child(div().flex_1())
+            // (0.9.9) the Claude account this project's sessions use (always shown: a wrong account is a hidden one); a tap chooses
+            .child({ let words = self.acct_of(&p); let short: String = words.split(" (").next().unwrap_or(&words).chars().take(28).collect(); let pid = p.id.clone(); let tip: SharedString = format!("Claude account: {words}. Tap to choose this project's.").into();
+                div().id("chat-acct").relative().child(probe("chat-acct")).cursor_pointer().h(px(26.)).px(px(8.)).mr(px(6.)).flex().items_center().gap(px(5.)).rounded(px(8.)).bg(t.chip).text_size(px(12.)).min_w_0().max_w(px(220.))
+                    .child(icon("spark", 12., t.clay)).child(div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(short))
+                    .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(tip.clone()).build(window, cx))
+                    .on_click(cx.listener(move |w, _, _, cx| w.open_acct_dlg(&pid, cx))) })
             // the databases Claude can use in this project (Tern's database tools): click opens Databases
             .children({ let conns = self.db_conns(); (!conns.is_empty()).then(|| { let tip: SharedString = format!("Claude can use: {} (as each connection allows). Every session sees new connections at once.", conns.iter().map(|c| c.name.clone()).collect::<Vec<_>>().join(", ")).into();
                 div().id("chat-db").relative().child(probe("chat-db")).cursor_pointer().h(px(26.)).px(px(8.)).mr(px(6.)).flex().items_center().gap(px(5.)).rounded(px(8.)).bg(t.chip).text_size(px(12.)).text_color(t.mu).hover(|s| s.bg(t.hover))
