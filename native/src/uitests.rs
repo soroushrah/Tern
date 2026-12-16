@@ -6,7 +6,7 @@ use gpui_kit::{point, px, size, AnyWindowHandle, AppContext, ElementId, Entity, 
 use serde_json::json;
 
 /// The test project's folder: one per test process (tests run in processes of their own at the same time).
-pub fn uitest_proj() -> std::path::PathBuf { std::env::temp_dir().join(format!("tern-uitest-proj-{}", std::process::id())) }
+pub fn uitest_proj() -> std::path::PathBuf { let d = std::env::temp_dir().join(format!("tern-uitest-proj-{}", std::process::id())); let _ = std::fs::create_dir_all(&d); d }
 pub fn state(msgs: serde_json::Value, extra: serde_json::Value) -> serde_json::Value {
     let root = uitest_proj(); let _ = std::fs::create_dir_all(&root);
     let _ = std::fs::write(root.join("a.py"), "def a():\n    return 1\n");
@@ -393,7 +393,7 @@ fn a_tap_on_a_changes_revert_mark_reverts_it(cx: &mut TestAppContext) {
 }
 
 fn open_editor_with(cx: &mut TestAppContext, text: &str) -> (AnyWindowHandle, Entity<Workspace>, String) {
-    let f = std::env::temp_dir().join(format!("tern-uitest-ed-{:?}.ts", std::thread::current().id())); std::fs::write(&f, text).unwrap();
+    let f = std::env::temp_dir().join(format!("tern-uitest-ed-{}-{:?}.ts", std::process::id(), std::thread::current().id())); std::fs::write(&f, text).unwrap();
     let path = f.to_string_lossy().to_string();
     let mut st = state(json!([]), json!({})); st["projects"][0]["tabs"] = json!([{"path": path}]); st["projects"][0]["active"] = json!(path);
     let (h, ws) = open(cx, st); frame(cx, h); frame(cx, h);
@@ -7914,7 +7914,7 @@ fn sx_replace_in_files_previews_and_keeps_unsaved_edits(cx: &mut TestAppContext)
 // ---------------------------------------------------------------- 0.8.2: your editor's keys (ui/keys.rs, core/keymap.rs)
 /// A file open in the editor, with a keymap preset (None: no preset saved, as for a user from before presets).
 fn open_editor_preset(cx: &mut TestAppContext, text: &str, preset: Option<&str>, extra: serde_json::Value) -> (AnyWindowHandle, Entity<Workspace>, String) {
-    let f = std::env::temp_dir().join(format!("tern-uitest-keys-{:?}.ts", std::thread::current().id())); std::fs::write(&f, text).unwrap();
+    let f = std::env::temp_dir().join(format!("tern-uitest-keys-{}-{:?}.ts", std::process::id(), std::thread::current().id())); std::fs::write(&f, text).unwrap();
     let path = f.to_string_lossy().to_string();
     let mut st = state(json!([]), json!({})); st["projects"][0]["tabs"] = json!([{"path": path}]); st["projects"][0]["active"] = json!(path);
     if let Some(p) = preset { st["settings"]["keymapPreset"] = json!(p); }
