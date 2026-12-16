@@ -476,4 +476,20 @@ mod tests {
         assert!(s.queued.is_empty(), "dropped: not stuck as queued");
         assert!(matches!(s.msgs.last(), Some(Msg::Notice { text }) if text.contains("and that")), "and you are told");
     }
+
+    /// (0.10.0) A message sent while Claude works (recorded from Claude Code 2.1.348 with Tern's own switches: Claude
+    /// runs a command, the message comes in, Claude answers it in text and goes on): its answer is in the chat, after it.
+    #[test]
+    fn a_message_sent_mid_turn_and_its_answer_are_both_in_the_chat() {
+        let lines: Vec<&str> = include_str!("../../tests/claude-cli/midturn_reply.jsonl").lines().filter(|l| !l.trim().is_empty()).collect();
+        let mut s = Convo::default(); s.status = Status::Working;
+        s.msgs.push(Msg::User { text: "Run the bash command `sleep 6 && echo first`. Then run `echo second`. Then say FINISHED.".into(), images: vec![] });
+        let u = lines.iter().find(|l| l.contains("BANANA as text") && l.contains("isReplay")).and_then(|l| serde_json::from_str::<serde_json::Value>(l).ok()).and_then(|v| v["uuid"].as_str().map(str::to_string)).expect("the echo");
+        s.queued.push(Queued { text: "Before your next command, reply to me with the single word BANANA as text.".into(), images: vec![], uuid: u });
+        // the first prompt's own echo is not sent again by Tern's queue (it is already in the chat)
+        feed(&mut s, &lines.iter().filter(|l| !(l.contains("isReplay") && l.contains("sleep 6"))).copied().collect::<Vec<_>>());
+        let at = s.msgs.iter().position(|m| matches!(m, Msg::User { text, .. } if text.contains("BANANA as text"))).expect("the message is in the chat");
+        let answer = s.msgs.iter().skip(at).find_map(|m| if let Msg::Text { text, .. } = m { Some(text.clone()) } else { None });
+        assert!(answer.as_deref().is_some_and(|t| t.starts_with("BANANA") && t.contains("FINISHED")), "Claude's answer is shown after it: {answer:?}\n{:#?}", s.msgs);
+    }
 }

@@ -222,3 +222,5 @@ Code's own settings (the project's .claude/settings*.json, or your ~/.claude/set
 ## Installed tools
 
 (0.10.0: was "Tools".) What Tern needs on each machine (Claude Code, git, ssh, Docker), found or missing, with Install.
+
+- (0.10.0) Settings → Claude → "Tool calls": "Preview" (default: a closed tool call shows a short preview of what it gave back) or "One line" (its name and what it did, nothing under it). The chat's expand-all button (⌃O) still opens them all.

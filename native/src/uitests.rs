@@ -9740,3 +9740,30 @@ fn a_remote_projects_chip_says_the_machines_answer(cx: &mut TestAppContext) {
     cx.update(|cx| ws.update(cx, |w, cx| w.open_proj_dlg("p", cx))); frame(cx, h);
     assert!(probe_at("proj-dlg").is_some() && probe_at("net-same").is_none() && probe_at("acct-p-mac").is_some(), "Project Settings: account choices, its machine's network as words");
 }
+
+/// (0.10.0) Settings → Claude → Tool calls: "One line" shows a closed tool call as its head alone (name and what it did);
+/// "Preview" (the default) keeps the short preview of what it gave back under it.
+#[gpui_kit::test]
+fn tool_calls_can_be_one_line_each(cx: &mut TestAppContext) {
+    let tool = json!({"kind":"tool","id":"t1","name":"Bash","summary":"Check the CI result","state":"done","input":{"command":"gh run view"},"result":"success\ntest: success\nlinux: success"});
+    let (h, ws) = open(cx, state(json!([{"kind":"user","text":"go"}, tool]), json!({})));
+    frame(cx, h);
+    assert!(probe_at("tool-preview-t1").is_some(), "Preview: what it gave back, in short");
+    cx.update(|cx| ws.update(cx, |w, cx| { w.saved.settings.tool_one_line = true; w.chat.dirty = true; cx.notify(); }));
+    clear_probes(); frame(cx, h);
+    assert!(probe_at("tool-preview-t1").is_none(), "One line: the head alone");
+}
+
+/// (0.10.0) When Claude answers a message in its thinking (no reply text before your next message), that thinking is
+/// shown open; ordinary thinking stays closed.
+#[test]
+fn an_answer_written_in_thinking_is_shown_open() {
+    use crate::core::claude::Msg;
+    let u = |t: &str| Msg::User { text: t.into(), images: vec![] };
+    let th = |t: &str| Msg::Thinking { text: t.into(), streaming: false, open: false, ms: Some(10), t0: None };
+    let tx = |t: &str| Msg::Text { text: t.into(), streaming: false, open: false };
+    let l = vec![u("how long?"), th(""), th("About 3 hours."), u("ok"), th("Let me check."), tx("Here it is.")];
+    assert!(crate::ui::chat::answer_in_thinking(&l, 2), "the only answer");
+    assert!(!crate::ui::chat::answer_in_thinking(&l, 1), "empty thinking");
+    assert!(!crate::ui::chat::answer_in_thinking(&l, 4), "there is a reply after it");
+}

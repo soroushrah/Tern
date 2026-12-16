@@ -94,7 +94,7 @@ pub struct Settings {
     /// "Always Select Opened File", VS Code's explorer.autoReveal; on, as Tern's web-view app always did)
     #[serde(rename = "treeFollow", default = "yes")] pub tree_follow: bool,
     /// (0.9.1) search leaves out what .gitignore lists (VS Code's way; off: as JetBrains, everything but build folders)
-    #[serde(rename = "searchSkipGitignored", default)] pub search_skip_gitignored: bool, #[serde(default)] pub model: String, #[serde(default)] pub effort: String,
+    #[serde(rename = "searchSkipGitignored", default)] pub search_skip_gitignored: bool, #[serde(default)] pub model: String, #[serde(default)] pub effort: String, /** (0.10.0) tool calls in the chat shown as one line each (name and what it did), no preview under them */ #[serde(rename = "toolOneLine", default)] pub tool_one_line: bool,
     #[serde(rename = "keepWarmMin", default = "warm")] pub keep_warm_min: u64, #[serde(rename = "suggestPrompts", default = "yes")] pub suggest_prompts: bool,
     #[serde(rename = "showThinking", default = "yes")] pub show_thinking: bool, #[serde(rename = "chatSize", default = "chat14")] pub chat_size: f32,
     #[serde(rename = "chatFont", default = "sans")] pub chat_font: String, #[serde(rename = "vimInput", default)] pub vim_input: bool,
