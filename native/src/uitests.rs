@@ -3465,6 +3465,8 @@ fn docker_ask_holds_the_call_and_asks_in_the_chat(cx: &mut TestAppContext) {
     let args = crate::core::db::mcp::session_args("/bin/tern", true, "s");
     let allowed = args.iter().position(|x| x == "--allowedTools").map(|i| args[i + 1].clone()).unwrap_or_default();
     assert!(allowed.contains("mcp__tern-db__docker_exec") && allowed.contains("mcp__tern-db__docker_action"), "Tern asks itself, Claude Code does not: {allowed}");
+    // (0.10.0) a database change too: "Ask" must ask in every permission mode, so Tern asks (db_execute holds the call)
+    assert!(allowed.contains("mcp__tern-db__db_execute"), "{allowed}");
     let (st, root) = files_state("docker-ask");
     let (h, ws) = open(cx, st);
     frame(cx, h);

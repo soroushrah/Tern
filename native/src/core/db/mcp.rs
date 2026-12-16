@@ -19,7 +19,9 @@ pub const READ_TOOLS: [&str; 25] = ["tern_agents", "tern_sessions", "tern_inbox"
 /// (0.10.0) Tools Tern asks about itself (its own card in the chat, by the user's switch), whatever the session's
 /// permission mode: Claude Code lets them through without its own question, so "Ask" means asked first also in Auto
 /// and "skip permissions" modes, and never twice.
-pub const TERN_ASKS: [&str; 2] = ["docker_exec", "docker_action"];
+/// (0.10.0) Tools Tern asks the user about itself (Claude Code is told they are allowed): its own prompt is skipped in
+/// "bypass permissions" and Auto modes, and a change the user set to Ask must still be asked.
+pub const TERN_ASKS: [&str; 3] = ["docker_exec", "docker_action", "db_execute"];
 /// What every session knows about Tern without asking (the manual has the rest: tern_help).
 pub const INSTRUCTIONS: &str = "You are running inside Tern, a macOS IDE built around Claude Code (the user sees your chat in Tern's Claude panel, next to their files, editor, terminals, databases, Docker and web pages). \
 Through Tern you can do these for the user yourself, instead of telling them how: build and run their apps (Android and iOS with Capacitor: sync, debug / release builds with Gradle and Xcode, run on a device; any package script or build), \
@@ -263,7 +265,7 @@ async fn docker_tool(tool: &str, a: &Value, sid: &str, cwd: &str) -> Result<Stri
         "docker_exec" | "docker_action" => {
             if allow.change == 0 { return Err("Not allowed: the user has not let you run commands or start / stop containers (Tern: Docker → Off / Ask / Auto).".into()) }
             // (0.10.0) Ask: Tern asks the user itself (a card in this session's chat) and waits for the answer
-            if allow.change == 1 { docker_ask(tool, a, sid, cwd).await?; }
+            if allow.change == 1 { user_ask(tool, a, sid, cwd, "this Docker command").await?; }
             if tool == "docker_exec" { DockerOp::Exec { container, command: a["command"].as_str().unwrap_or("").to_string() } }
             else { let act = a["action"].as_str().unwrap_or(""); if !["start", "stop", "restart"].contains(&act) { return Err("action: start, stop or restart".into()) } DockerOp::Action { action: act.into(), target: container } }
         }
@@ -287,14 +289,14 @@ async fn docker_tool(tool: &str, a: &Value, sid: &str, cwd: &str) -> Result<Stri
 
 /// (0.10.0) Docker set to Ask: the session's chat shows Tern's own card (Allow / Deny) and the call waits for it (up
 /// to 10 minutes). Nobody to ask (no window shows the session): not run.
-async fn docker_ask(tool: &str, a: &Value, sid: &str, cwd: &str) -> Result<(), String> {
+async fn user_ask(tool: &str, a: &Value, sid: &str, cwd: &str, what: &str) -> Result<(), String> {
     let mut args = json!({ "tool": format!("mcp__{SERVER}__{tool}"), "input": a, "_sid": sid, "_cwd": cwd });
     if let Some(o) = args["input"].as_object_mut() { o.retain(|k, _| !k.starts_with('_')); }
     let r = if crate::core::remote::host::hosted(sid) { crate::core::remote::host::ask_guest(sid, "tern_docker_ask", &args, DOCKER_ASK_SECS).await } else { ask_window("tern_docker_ask", &args, DOCKER_ASK_SECS).await };
     match r {
         Ok(t) if t == "allow" => Ok(()),
-        Ok(_) => Err("The user said no (Tern asked them before this Docker command).".into()),
-        Err(e) => Err(format!("Not run: the user's Docker switch is Ask and Tern could not ask them ({e}).")),
+        Ok(_) => Err(format!("The user said no (Tern asked them before {what}).")),
+        Err(e) => Err(format!("Not run: the user wants to be asked before {what}, and Tern could not ask them ({e}).")),
     }
 }
 pub const DOCKER_ASK_SECS: u64 = 600;
@@ -383,6 +385,8 @@ async fn handle(req: Value) -> Result<String, String> {
                 super::safety::Kind::Tx => return Err("Transactions are the user's: Tern shows them Commit / Roll back".into()),
                 _ => return Err(format!("{} is not a change: use db_query", one.verb)),
             }
+            // (0.10.0) not set to Auto: Tern asks the user itself (a card in this session's chat), in every permission mode
+            if !c.allow.auto_for(sql) { user_ask("db_execute", a, req["sid"].as_str().unwrap_or(""), req["cwd"].as_str().unwrap_or(""), "this database change").await?; }
             let v = run_op(&root, &c, DbOp::ClaudeRun { sql: sql.into() }).await?;
             let rows: super::driver::Rows = serde_json::from_value(v["rows"].clone()).unwrap_or_default();
             let waiting = v["tx"]["open"].as_bool().unwrap_or(false);

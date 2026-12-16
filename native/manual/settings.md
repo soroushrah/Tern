@@ -224,3 +224,10 @@ Code's own settings (the project's .claude/settings*.json, or your ~/.claude/set
 (0.10.0: was "Tools".) What Tern needs on each machine (Claude Code, git, ssh, Docker), found or missing, with Install.
 
 - (0.10.0) Settings → Claude → "Tool calls": "Preview" (default: a closed tool call shows a short preview of what it gave back) or "One line" (its name and what it did, nothing under it). The chat's expand-all button (⌃O) still opens them all.
+
+- (0.10.0) "Run this Mac's tasks in the background" Off reaches the engine even while it is starting (waits up to about
+  90 s), pauses its automations, stops the sessions it still runs first ("Stopped N background sessions: they go on
+  here"), then hands them back. If it cannot reach the engine: "Tern's engine on this Mac did not answer: its
+  automations may still run. Turn background tasks On, then Off again."
+- (0.10.0) Runtimes: terminals, Run tasks, Claude, package commands and language helpers of the project use the one
+  chosen here; a project's runtimes are also shown in its Project Settings (Change… opens this page).

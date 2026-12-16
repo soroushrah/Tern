@@ -172,7 +172,7 @@ impl Workspace {
         // automations
         list = list.child(div().flex().items_center().pr(px(6.)).child(div().flex_1().child(head("AUTOMATIONS")))
             .when(!self.saved.automations.is_empty(), |d| d.child(div().id("ag-pause").relative().child(probe("ag-pause")).mt(px(12.)).cursor_pointer().text_size(px(11.)).text_color(if paused { t.amber } else { t.fa }).hover(|s| s.text_color(t.tx)).child(if paused { "Resume all" } else { "Pause all" })
-                .on_click(cx.listener(|w, _, _, cx| { let p = !w.saved.automations_paused; w.auto_pause_all(p, cx); w.flash(if p { "Automations paused (also on the machines that run them)" } else { "Automations run again" }, cx); })))));
+                .on_click(cx.listener(|w, _, _, cx| { let p = !w.saved.automations_paused; w.auto_pause_all(p, cx); /* (0.10.0) it says itself what it paused, where */ })))));
         for (i, a) in self.saved.automations.iter().enumerate() {
             let aid = a.id.clone(); let on = page == Page::Automation(aid.clone());
             let last = a.runs.first();

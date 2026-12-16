@@ -124,3 +124,7 @@ All six belong to Tern's MCP server (in Claude Code `mcp__tern-db__db_…`). The
 
 - The selected cell has a "⋯": its menu (Copy value, Copy row, Copy all rows as CSV, Export CSV), as a right-click.
 - A cell being edited has ✕ (leave it without keeping, as Esc); the Save box has ✓ (save, as Enter) and ✕.
+
+- (0.10.0) A change Claude makes (db_execute) on a connection not set to Auto: Tern itself asks in the session's chat
+  (Allow / Deny), in every permission mode (Claude Code's own question is skipped in "bypass permissions" and Auto, so
+  it can no longer run unasked). With no Tern window to ask, it is not run and Claude is told why.
