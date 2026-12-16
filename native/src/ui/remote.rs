@@ -885,10 +885,10 @@ impl Workspace {
             // its body scrolls (codespaces, an install's output, a password): every button stays in reach
             .child(div().id("rc-body").flex_1().min_h_0().overflow_y_scroll().child(div().flex_none().p(px(16.)).flex().flex_col().gap(px(10.))
                 // (0.10.0) three ways in, picked first (a newcomer met the hardest one first and the easy one as a link at the bottom)
-                .child(div().flex().p(px(2.)).rounded(px(9.)).bg(t.island2).children([("rc-tab-mac", "Mac or Tern Server", tab == 0), ("rc-tab-ssh", "Linux server (SSH)", tab == 1), ("rc-tab-cs", "GitHub codespace", tab == 2)].into_iter().enumerate().map(|(k, (id, label, on))|
+                .child(div().flex().p(px(2.)).rounded(px(9.)).bg(t.island2).children([("rc-tab-mac", "Has Tern", tab == 0), ("rc-tab-ssh", "Install Tern on a server", tab == 1), ("rc-tab-cs", "GitHub codespace", tab == 2)].into_iter().enumerate().map(|(k, (id, label, on))|
                     div().id(id).relative().child(probe(id)).cursor_pointer().flex_1().h(px(28.)).flex().items_center().justify_center().rounded(px(7.)).text_size(px(13.)).when(on, |d| d.bg(t.island).text_color(t.tx).shadow_sm()).when(!on, |d| d.text_color(t.mu)).child(label)
                         .on_click(cx.listener(move |w, _, window, cx| { if let Some(d) = w.remote.dlg.as_mut() { d.ssh_open = k == 1; if k != 2 { d.cs = None; } } if k == 2 { w.cs_open(window, cx); } cx.notify(); })))))
-                .when(tab == 0, |d| d.child(div().text_size(px(12.5)).text_color(t.fa).child("Its ID is in Settings → Share this Mac on that Mac; a Tern Server's pairing string comes from tern-server pair.")))
+                .when(tab == 0, |d| d.child(div().text_size(px(12.5)).text_color(t.fa).child("A Mac: its ID from Settings → Share this Mac there. A Tern Server: the pairing string from tern-server pair.")))
                 // Paste (⌘V as well): the ID or pairing string is what a tablet user pastes first
                 .when(tab == 0, |d| d.child(div().flex().gap(px(6.)).child(div().flex_1().child(Input::new(&idi))).child({ let i2 = idi.clone(); btn("rc-paste", "").flex_none().h(px(32.)).px(px(10.)).flex().items_center().rounded(px(8.)).bg(t.chip).text_size(px(13.)).child("Paste")
                     .on_click(cx.listener(move |_, _, window, cx| { if let Some(v) = cx.read_from_clipboard().and_then(|c| c.text()) { i2.update(cx, |s, cx| s.set_value(v.trim().to_string(), window, cx)); } })) }))
@@ -909,7 +909,7 @@ impl Workspace {
                     .when(!ssh_open, |x| x.child(btn("rc-ssh", "").flex().items_center().gap(px(8.)).text_size(px(13.)).text_color(t.blue).child("No Tern Server there yet? Install it over SSH…")
                         .on_click(cx.listener(|w, _, window, cx| { if let Some(d) = w.remote.dlg.as_mut() { d.ssh_open = true; let s = d.ssh.clone(); s.update(cx, |s, cx| s.focus(window, cx)); } cx.notify(); }))))
                     .when(ssh_open, |x| x
-                        .child(div().text_size(px(12.5)).text_color(t.fa).child("Tern installs Tern Server there with your ssh (keys, ~/.ssh/config) and connects."))
+                        .child(div().text_size(px(12.5)).text_color(t.fa).child("Uses your SSH login once to install Tern. Then Tern connects on its own."))
                         .child(Input::new(&sshi))
                         .when(need_pw, |x| x.child(Input::new(&sshpw)))
                         .when_some(sect_err.clone().filter(|_| ssh_open), |x, e| x.child(div().relative().child(probe("rc-ssh-err")).text_size(px(13.)).text_color(t.red).child(e)))
