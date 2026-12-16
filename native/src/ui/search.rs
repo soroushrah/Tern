@@ -219,7 +219,7 @@ impl Workspace {
     }
     fn action_rows(&self, q: &str, n: usize) -> Vec<Row> {
         let names: Vec<&str> = self.keymap.iter().map(|a| a.title).collect();
-        findex::rank_names(q, &names, n).into_iter().filter_map(|i| self.keymap.get(i)).map(|a| Row { kind: "action", title: a.title.into(), sub: "Action".into(), action: Some(a.id), keys: a.keys.first().map(|k| crate::core::keymap::label(k)).unwrap_or_default(), ..Default::default() }).collect()
+        findex::rank_names(q, &names, n).into_iter().filter_map(|i| self.keymap.get(i)).map(|a| Row { kind: "action", title: a.title.into(), sub: String::new(), action: Some(a.id), keys: a.keys.first().map(|k| crate::core::keymap::label(k)).unwrap_or_default(), ..Default::default() }).collect()
     }
 
     /// How many rows the popup shows (for the arrow keys).

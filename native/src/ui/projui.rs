@@ -114,6 +114,11 @@ impl Workspace {
             .when(here, |d| d.child(ghost(t).id("proj-dbs").child("Open").on_click(cx.listener(|w, _, _, cx| { w.proj_close(); w.open_db(cx); }))))
             .into_any_element();
 
+        // (0.10.0) what it runs with (Node, JDK…), chosen per project: here too, not only in app Settings
+        let runtimes = here.then(|| self.pkg.rt_label.get(&p.root).cloned()).flatten().map(|(label, missing)| div().flex().items_center().gap(px(10.)).pt(px(2.))
+            .child(div().when(missing, |d| d.text_color(t.amber)).child(label))
+            .child(ghost(t).id("proj-rt").child("Change…").on_click(cx.listener(|w, _, window, cx| { w.proj_close(); w.open_overlay("settings", window, cx); if let Some(o) = w.overlay.as_mut() { o.tab = "runtimes".into(); } cx.notify(); })))
+            .into_any_element());
         Some(div().absolute().inset_0().flex().items_center().justify_center().bg(gpui_kit::black().opacity(0.35)).occlude()
             .on_mouse_down(gpui_kit::MouseButton::Left, cx.listener(|w, _, _, cx| { w.proj_close(); cx.notify(); }))
             .child(div().id("proj-dlg").relative().child(probe("proj-dlg")).w(px(500.)).max_w_full().max_h(gpui_kit::relative(0.9)).overflow_y_scroll().p(px(18.)).flex().flex_col().gap(px(4.)).rounded(px(14.)).bg(t.modal).border_1().border_color(t.bd2).shadow_lg().text_size(px(13.5))
@@ -123,6 +128,7 @@ impl Workspace {
                 .child(section("Account", account))
                 .child(section("Network", network))
                 .child(section("Databases", databases))
+                .when_some(runtimes, |d, r| d.child(section("Runtimes", r)))
                 .child(div().flex().justify_end().gap(px(8.)).pt(px(10.)).border_t_1().border_color(t.bd)
                     .child(ghost(t).id("proj-cancel").child("Cancel").on_click(cx.listener(|w, _, _, cx| { w.proj_close(); cx.notify(); })))
                     .child(primary(t).id("proj-save").relative().child(probe("proj-save")).when(blocked, |d| d.opacity(0.5)).child("Save")

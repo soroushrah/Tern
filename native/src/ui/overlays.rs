@@ -46,7 +46,7 @@ impl Workspace {
         if kind == "run" { self.load_run_info(cx); }
         // Settings → Shortcuts looks at the editors on this Mac again when it opens
         if kind == "settings" { self.keys.sc_found = None; }
-        let input = if ["search", "commit", "gotoline", "rename", "run", "structure", "pkgadd", "pkgremove"].contains(&kind) { Some(cx.new(|cx| InputState::new(window, cx).placeholder(match kind { "commit" => "Commit message", "pkgadd" => "Package name (several: with spaces; a version as the manager writes it)", "pkgremove" => "Package name to remove", "structure" => "Type to filter: a class, a function…", "gotoline" => "Line[:column]", "rename" => "New name", "run" => "Run a script, sync Capacitor, build an APK…", _ => "Type to search files, classes, symbols, actions…" }))) } else { None };
+        let input = if ["search", "commit", "gotoline", "rename", "run", "structure", "pkgadd", "pkgremove"].contains(&kind) { Some(cx.new(|cx| InputState::new(window, cx).placeholder(match kind { "commit" => "Commit message", "pkgadd" => "axios, or axios@1.7", "pkgremove" => "Package name to remove", "structure" => "Type to filter: a class, a function…", "gotoline" => "Line[:column]", "rename" => "New name", "run" => "Run a task or a command…", _ => "Type to search files, classes, symbols, actions…" }))) } else { None };
         // the name from the open editor (unsaved edits included; positions in UTF-16 like the server's)
         if kind == "rename" { if let (Some(i), Some((path, line, ch))) = (input.as_ref(), self.rename_at.clone()) { let word = self.rename_word(&path, line, ch, cx); i.update(cx, |st, cx| { st.set_value(word, window, cx); }); } }
         let mut subs = vec![];
