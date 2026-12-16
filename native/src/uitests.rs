@@ -3456,6 +3456,38 @@ fn tools_answer_a_worktree_session_of_a_project_not_in_view(cx: &mut TestAppCont
     let _ = std::fs::remove_dir_all(&root); let _ = std::fs::remove_dir_all(&wt); let _ = std::fs::remove_dir_all(&other);
 }
 
+/// (0.10.0) Docker set to Ask means asked first, whatever the session's mode: Claude Code lets docker_exec /
+/// docker_action through without its own question (no question in Auto or "skip permissions"), and Tern holds the call
+/// and shows its own Allow / Deny card in the session's chat; the answer goes back to the waiting tool.
+#[gpui_kit::test]
+fn docker_ask_holds_the_call_and_asks_in_the_chat(cx: &mut TestAppContext) {
+    let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let args = crate::core::db::mcp::session_args("/bin/tern", true, "s");
+    let allowed = args.iter().position(|x| x == "--allowedTools").map(|i| args[i + 1].clone()).unwrap_or_default();
+    assert!(allowed.contains("mcp__tern-db__docker_exec") && allowed.contains("mcp__tern-db__docker_action"), "Tern asks itself, Claude Code does not: {allowed}");
+    let (st, root) = files_state("docker-ask");
+    let (h, ws) = open(cx, st);
+    frame(cx, h);
+    let _ = crate::core::remote::take_ui();
+    for (answer, want) in [("allow", "allow"), ("deny", "deny")] {
+        let a = json!({"tool": "mcp__tern-db__docker_action", "input": {"container": "shop-db", "action": "restart"}, "_sid": "s", "_cwd": root.clone()});
+        let th = std::thread::spawn(move || crate::core::remote::rt().block_on(crate::core::db::mcp::ask_window("tern_docker_ask", &a, 40)));
+        let mut rid = None;
+        for _ in 0..500 {
+            cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.pump_remote(window, cx))).unwrap();
+            cx.run_until_parked();
+            rid = cx.read(|cx| ws.read(cx).sess("s").and_then(|s| s.convo.msgs.iter().find_map(|m| match m { crate::core::claude::Msg::Perm { id, state: crate::core::claude::PermState::Pending, tool, .. } if id.starts_with("tern-dk-") && tool.ends_with("docker_action") => Some(id.clone()), _ => None })));
+            if rid.is_some() { break }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let rid = rid.expect("Tern's own card in the session's chat");
+        assert_eq!(cx.read(|cx| ws.read(cx).sess("s").map(|s| s.convo.status)), Some(crate::core::session::Status::Waiting));
+        cx.update(|cx| ws.update(cx, |w, cx| w.answer_card("s", &rid, Some(answer), None, None, cx)));
+        assert_eq!(th.join().unwrap().as_deref(), Ok(want), "the waiting tool gets the answer");
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 // ---------------------------------------------------------------- Agents: team, Inbox, automations
 
 fn agents_state(name: &str) -> (serde_json::Value, String) {

@@ -26,6 +26,29 @@ impl Workspace {
     pub(crate) fn tool_project(&self, sid: &str, cwd: &str) -> Option<crate::core::store::Project> {
         (!sid.is_empty()).then(|| self.proj_of(sid)).flatten().or_else(|| crate::core::store::project_for_dir(&self.saved.projects, cwd)).cloned()
     }
+    /// (0.10.0) Docker set to Ask: Tern's own Allow / Deny card in the session's chat (the same card as Claude Code's
+    /// questions), whatever the session's mode. The answer goes back to the waiting tool (`answer_card`); the card
+    /// goes when the tool no longer waits.
+    pub(crate) fn docker_ask_card(&mut self, n: u64, sid: &str, a: &Value, cx: &mut Context<Self>) {
+        let rid = docker_ask_id(n);
+        let (tool, input) = (a["tool"].as_str().unwrap_or("mcp__tern-db__docker_exec").to_string(), a["input"].clone());
+        let name = self.proj_of(sid).map(|p| p.name.clone());
+        let Some(s) = self.sess_mut(sid) else { return crate::core::db::mcp::web_reply(n, Err("this session is not in this Tern window".into())) };
+        crate::core::session::reduce(&mut s.convo, crate::core::claude::Ev::Perm { request_id: rid.clone(), tool: tool.clone(), input, tool_use_id: None, suggestions: vec![] }, crate::core::claude::now_ms());
+        if !self.window_active { crate::core::files::notify(&format!("{} needs your answer", name.unwrap_or_default()), &format!("May it use {}?", tool.trim_start_matches("mcp__tern-db__"))); }
+        cx.notify();
+        let sid = sid.to_string();
+        cx.spawn(async move |w, cx| loop {
+            cx.background_executor().timer(std::time::Duration::from_secs(1)).await;
+            if crate::core::db::mcp::web_waiting(n) { continue }
+            // answered, or the tool stopped waiting: a card still open says it expired
+            let _ = w.update(cx, |w, cx| {
+                let open = w.sess(&sid).is_some_and(|s| s.convo.msgs.iter().any(|m| matches!(m, crate::core::claude::Msg::Perm { id, state: crate::core::claude::PermState::Pending, .. } if *id == rid)));
+                if open { if let Some(s) = w.sess_mut(&sid) { for m in s.convo.msgs.iter_mut() { if let crate::core::claude::Msg::Perm { id, state, note, .. } = m { if *id == rid { *state = crate::core::claude::PermState::Denied; *note = Some("expired".into()); } } } } cx.notify(); }
+            });
+            return
+        }).detach();
+    }
     /// A path Claude gave (absolute on its Mac, or relative to the project) as Tern names it.
     fn tool_path(root: &str, p: &str) -> String {
         let p = p.trim();
@@ -129,6 +152,7 @@ impl Workspace {
         // the manual and the machines list are about no project
         if tool == "tern_help" { return reply(Ok(crate::core::manual::help(a["topic"].as_str().unwrap_or(""), a["search"].as_str().unwrap_or(""), &self.keymap))) }
         if tool == "tern_remote" { return self.tool_remote(n, &a, cx) }
+        if tool == "tern_docker_ask" { return self.docker_ask_card(n, &sid, &a, cx) }
         let Some(p) = self.tool_project(&sid, &cwd) else { return reply(Err(format!("This session's folder ({}) is in none of the projects open in this Tern window", Self::claude_path(&cwd)))) };
         let root = p.root.clone();
         match tool.as_str() {
@@ -364,3 +388,7 @@ impl Workspace {
 fn term_state(t: &crate::ui::terminal::TermTab) -> &'static str {
     match t.run { Some(RunState::Queued) => "waiting its turn", Some(RunState::Running) => "running", Some(RunState::Ok) => "finished", Some(RunState::Fail) => "failed", Some(RunState::Stopped) => "stopped", Some(RunState::Skipped) => "skipped", None => if t.pty.is_some() { "shell open" } else { "ended" } }
 }
+
+/// (0.10.0) The id of Tern's own Docker question card (answered to the waiting tool, not to Claude Code).
+pub fn docker_ask_id(n: u64) -> String { format!("tern-dk-{n}") }
+pub fn docker_ask_n(id: &str) -> Option<u64> { id.strip_prefix("tern-dk-")?.parse().ok() }

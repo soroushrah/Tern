@@ -16,6 +16,10 @@ pub const READ_TOOLS: [&str; 25] = ["tern_agents", "tern_sessions", "tern_inbox"
     "docker_places", "docker_containers", "docker_logs", "docker_inspect",
     "web_pages", "web_open", "web_read", "web_console", "web_screenshot", "web_reload",
     "tern_help", "tern_view", "tern_open", "tern_tasks", "tern_terminal", "tern_action"];
+/// (0.10.0) Tools Tern asks about itself (its own card in the chat, by the user's switch), whatever the session's
+/// permission mode: Claude Code lets them through without its own question, so "Ask" means asked first also in Auto
+/// and "skip permissions" modes, and never twice.
+pub const TERN_ASKS: [&str; 2] = ["docker_exec", "docker_action"];
 /// What every session knows about Tern without asking (the manual has the rest: tern_help).
 pub const INSTRUCTIONS: &str = "You are running inside Tern, a macOS IDE built around Claude Code (the user sees your chat in Tern's Claude panel, next to their files, editor, terminals, databases, Docker and web pages). \
 Through Tern you can do these for the user yourself, instead of telling them how: build and run their apps (Android and iOS with Capacitor: sync, debug / release builds with Gradle and Xcode, run on a device; any package script or build), \
@@ -46,7 +50,7 @@ pub fn session_args(exe: &str, local: bool, sid: &str) -> Vec<String> {
     let mut server = json!({ "command": exe, "args": [FLAG], "env": { "TERN_SID": sid } });
     if local { server["env"]["TERN_DB_SOCKET"] = json!(socket_path().to_string_lossy()); }
     let cfg = json!({ "mcpServers": { SERVER: server } });
-    let allowed = READ_TOOLS.iter().map(|t| format!("mcp__{SERVER}__{t}")).collect::<Vec<_>>().join(",");
+    let allowed = READ_TOOLS.iter().chain(TERN_ASKS.iter()).map(|t| format!("mcp__{SERVER}__{t}")).collect::<Vec<_>>().join(",");
     vec!["--mcp-config".into(), cfg.to_string(), "--allowedTools".into(), allowed]
 }
 
@@ -214,7 +218,7 @@ static WEB_NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::ne
 pub fn web_waiting(n: u64) -> bool { WEB_REQS.lock().unwrap().as_ref().is_some_and(|m| m.contains_key(&n)) }
 pub fn web_reply(n: u64, r: Result<String, String>) { if let Some(tx) = WEB_REQS.lock().unwrap().as_mut().and_then(|m| m.remove(&n)) { let _ = tx.send(r); } }
 /// How long a window tool may take: a run waits for its task (up to 10 minutes), the rest answer at once.
-pub fn wait_secs(tool: &str, args: &Value) -> u64 { match tool { "tern_remote" => if matches!(args["op"].as_str(), Some("install" | "copy_setup" | "codespace" | "codespace_create" | "codespace_delete" | "codespace_stop" | "browser")) { 900 } else { 45 }, "tern_debug" => args["wait_seconds"].as_u64().unwrap_or(30).min(120) + 30, "tern_run" | "tern_packages" | "tern_runtimes" => args["wait_seconds"].as_u64().unwrap_or(120).min(600) + 30, "tern_send" => args["wait_seconds"].as_u64().unwrap_or(0).min(1800) + 30, "tern_vars" if args["op"] == "request" => 960, "tern_signin" => 960, "tern_http" => 330, _ => 30 } }
+pub fn wait_secs(tool: &str, args: &Value) -> u64 { match tool { "tern_remote" => if matches!(args["op"].as_str(), Some("install" | "copy_setup" | "codespace" | "codespace_create" | "codespace_delete" | "codespace_stop" | "browser")) { 900 } else { 45 }, "tern_debug" => args["wait_seconds"].as_u64().unwrap_or(30).min(120) + 30, "tern_run" | "tern_packages" | "tern_runtimes" => args["wait_seconds"].as_u64().unwrap_or(120).min(600) + 30, "tern_send" => args["wait_seconds"].as_u64().unwrap_or(0).min(1800) + 30, "tern_vars" if args["op"] == "request" => 960, "tern_docker_ask" => DOCKER_ASK_SECS, "tern_signin" => 960, "tern_http" => 330, _ => 30 } }
 /// A question Claude asks with no window to answer it (a Tern Server with the laptop closed): database and Docker
 /// actions the user set to Auto are answered here as the window would (the answer line for Claude), the rest wait.
 pub fn auto_answer(cwd: &str, req: &Value) -> Option<String> {
@@ -243,7 +247,7 @@ pub async fn ask_window(tool: &str, args: &Value, secs: u64) -> Result<String, S
 }
 
 /// Docker for Claude: here (the Mac Claude runs on) or a server the user added.
-async fn docker_tool(tool: &str, a: &Value) -> Result<String, String> {
+async fn docker_tool(tool: &str, a: &Value, sid: &str, cwd: &str) -> Result<String, String> {
     use crate::core::docker::{self, DockerOp};
     let store = super::store::load();
     let allow = store.docker_allow;
@@ -258,6 +262,8 @@ async fn docker_tool(tool: &str, a: &Value) -> Result<String, String> {
         "docker_inspect" => DockerOp::Inspect { container },
         "docker_exec" | "docker_action" => {
             if allow.change == 0 { return Err("Not allowed: the user has not let you run commands or start / stop containers (Tern: Docker → Off / Ask / Auto).".into()) }
+            // (0.10.0) Ask: Tern asks the user itself (a card in this session's chat) and waits for the answer
+            if allow.change == 1 { docker_ask(tool, a, sid, cwd).await?; }
             if tool == "docker_exec" { DockerOp::Exec { container, command: a["command"].as_str().unwrap_or("").to_string() } }
             else { let act = a["action"].as_str().unwrap_or(""); if !["start", "stop", "restart"].contains(&act) { return Err("action: start, stop or restart".into()) } DockerOp::Action { action: act.into(), target: container } }
         }
@@ -279,10 +285,24 @@ async fn docker_tool(tool: &str, a: &Value) -> Result<String, String> {
     })
 }
 
+/// (0.10.0) Docker set to Ask: the session's chat shows Tern's own card (Allow / Deny) and the call waits for it (up
+/// to 10 minutes). Nobody to ask (no window shows the session): not run.
+async fn docker_ask(tool: &str, a: &Value, sid: &str, cwd: &str) -> Result<(), String> {
+    let mut args = json!({ "tool": format!("mcp__{SERVER}__{tool}"), "input": a, "_sid": sid, "_cwd": cwd });
+    if let Some(o) = args["input"].as_object_mut() { o.retain(|k, _| !k.starts_with('_')); }
+    let r = if crate::core::remote::host::hosted(sid) { crate::core::remote::host::ask_guest(sid, "tern_docker_ask", &args, DOCKER_ASK_SECS).await } else { ask_window("tern_docker_ask", &args, DOCKER_ASK_SECS).await };
+    match r {
+        Ok(t) if t == "allow" => Ok(()),
+        Ok(_) => Err("The user said no (Tern asked them before this Docker command).".into()),
+        Err(e) => Err(format!("Not run: the user's Docker switch is Ask and Tern could not ask them ({e}).")),
+    }
+}
+pub const DOCKER_ASK_SECS: u64 = 600;
+
 async fn handle(req: Value) -> Result<String, String> {
     let tool = req["tool"].as_str().unwrap_or("");
     let a = &req["args"];
-    if tool.starts_with("docker_") { return docker_tool(tool, a).await }
+    if tool.starts_with("docker_") { return docker_tool(tool, a, req["sid"].as_str().unwrap_or(""), req["cwd"].as_str().unwrap_or("")).await }
     // (0.9.1) debugging runs where this session runs (the project's machine), with no window needed: the user's Debug
     // panel shows the same session (core/dap.rs)
     if tool == "tern_debug" { let (cwd, a) = (req["cwd"].as_str().unwrap_or("").to_string(), a.clone()); return tokio::task::spawn_blocking(move || crate::core::dap::tool(&cwd, &a)).await.map_err(|e| e.to_string())? }
