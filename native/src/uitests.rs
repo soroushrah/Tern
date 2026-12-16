@@ -909,7 +909,8 @@ fn settings_rows_hold_their_text(cx: &mut TestAppContext, width: f32) {
     cx.update(|cx| ws.update(cx, |w, cx| { if let Some(o) = w.overlay.as_mut() { o.tab = "runtimes".into(); } cx.notify(); }));
     clear_probes(); frame(cx, h);
     let long = get("set-hint:Build memory");
-    assert!(long.size.height >= one_line * 1.8, "the long Build memory hint wraps and its box holds both lines: {long:?} vs one line {one_line:?}");
+    // (0.10.0) the hints are short now (one line at most widths): the guard is that a hint never spills into the next row
+    assert!(long.size.height >= one_line * 0.9, "the hint has its own line: {long:?} vs one line {one_line:?}");
     // and the next row starts below it
     let next = get("set-ctl:Parallel builds");
     assert!(next.origin.y >= long.origin.y + long.size.height - px(1.), "the next row starts below the wrapped hint: {next:?} after {long:?}");
@@ -2277,7 +2278,7 @@ fn a_server_is_installed_over_ssh_and_connected(cx: &mut TestAppContext) {
     frame(cx, h);
     click(cx, h, "connect-mac");
     frame(cx, h);
-    click(cx, h, "rc-ssh");
+    click(cx, h, "rc-tab-ssh");
     let si = cx.read(|cx| ws.read(cx).remote.dlg.as_ref().unwrap().ssh.clone());
     cx.update_window(h, |_, window, cx| si.update(cx, |s, cx| s.set_value("dev@localhost", window, cx))).unwrap();
     frame(cx, h);
@@ -2316,7 +2317,7 @@ fn a_codespace_is_started_set_up_and_connected_in_one_tap(cx: &mut TestAppContex
     frame(cx, h);
     click(cx, h, "connect-mac");
     frame(cx, h);
-    click(cx, h, "rc-cs");
+    click(cx, h, "rc-tab-cs");
     wait_for(cx, h, "the codespaces", |cx| cx.read(|cx| ws.read(cx).remote.dlg.as_ref().and_then(|d| d.cs.as_ref()).is_some_and(|c| c.list.as_ref().is_some_and(|l| l.as_ref().is_ok_and(|v| v.len() == 1)))));
     frame(cx, h);
     rc_into_view(cx, h, "rc-cs-go-0");
@@ -2358,7 +2359,7 @@ fn signing_in_with_github_shows_the_code_and_keeps_the_token(cx: &mut TestAppCon
     frame(cx, h);
     click(cx, h, "connect-mac");
     frame(cx, h);
-    click(cx, h, "rc-cs");
+    click(cx, h, "rc-tab-cs");
     frame(cx, h);
     rc_into_view(cx, h, "rc-gh-in");
     click(cx, h, "rc-gh-in");
@@ -2395,7 +2396,7 @@ fn a_revoked_github_sign_in_offers_signing_in_again(cx: &mut TestAppContext) {
     frame(cx, h);
     click(cx, h, "connect-mac");
     frame(cx, h);
-    click(cx, h, "rc-cs");
+    click(cx, h, "rc-tab-cs");
     wait_for(cx, h, "the refusal", |cx| cx.read(|cx| ws.read(cx).remote.dlg.as_ref().and_then(|d| d.cs.as_ref()).is_some_and(|c| !c.signed_in)));
     frame(cx, h);
     let button = crate::ui::kit::PROBES.with(|p| p.borrow().get("rc-gh-in").is_some());
@@ -5085,7 +5086,7 @@ fn review_067_a_wrong_ssh_password_is_said_to_be_wrong(cx: &mut TestAppContext) 
     frame(cx, h);
     click(cx, h, "connect-mac");
     frame(cx, h);
-    click(cx, h, "rc-ssh");
+    click(cx, h, "rc-tab-ssh");
     let (si, pi) = cx.read(|cx| { let d = ws.read(cx).remote.dlg.as_ref().unwrap(); (d.ssh.clone(), d.ssh_pw.clone()) });
     cx.update_window(h, |_, window, cx| si.update(cx, |s, cx| s.set_value("dev@localhost", window, cx))).unwrap();
     frame(cx, h);
@@ -5135,7 +5136,7 @@ fn review_067_a_new_codespace_is_remembered_with_its_own_idle_time(cx: &mut Test
     frame(cx, h);
     click(cx, h, "connect-mac");
     frame(cx, h);
-    click(cx, h, "rc-cs");
+    click(cx, h, "rc-tab-cs");
     wait_for(cx, h, "the codespaces", |cx| cx.read(|cx| ws.read(cx).remote.dlg.as_ref().and_then(|d| d.cs.as_ref()).is_some_and(|c| c.list.is_some())));
     let repo = cx.read(|cx| ws.read(cx).remote.dlg.as_ref().unwrap().cs.as_ref().unwrap().repo.clone());
     cx.update_window(h, |_, window, cx| repo.update(cx, |s, cx| s.set_value("octo/shop", window, cx))).unwrap();
@@ -5190,7 +5191,7 @@ fn review_067_the_connect_dialog_keeps_its_buttons_in_reach(cx: &mut TestAppCont
     frame(cx, h);
     click(cx, h, "connect-mac");
     frame(cx, h);
-    click(cx, h, "rc-cs");
+    click(cx, h, "rc-tab-cs");
     wait_for(cx, h, "the codespaces", |cx| cx.read(|cx| ws.read(cx).remote.dlg.as_ref().and_then(|d| d.cs.as_ref()).is_some_and(|c| c.list.as_ref().is_some_and(|l| l.as_ref().is_ok_and(|v| v.len() == n)))));
     frame(cx, h);
     let get = |k: &str| crate::ui::kit::PROBES.with(|p| p.borrow().get(k).copied());
@@ -5204,13 +5205,16 @@ fn review_067_the_connect_dialog_keeps_its_buttons_in_reach(cx: &mut TestAppCont
     let (top, edge) = (f32::from(dlg.origin.y), f32::from(dlg.origin.y + dlg.size.height));
     assert!(edge <= win_h, "the dialog ends at {edge}, below the {win_h}-point window");
     // Cancel and Connect: in reach as it is drawn
-    for (name, b) in [("Cancel", cancel), ("Connect", go)] {
+    // (0.10.0) Connect belongs to the Mac or Tern Server tab; a codespace connects with its own button
+    let _ = go;
+    for (name, b) in [("Cancel", cancel)] {
         let y = bottom(b).unwrap_or_else(|| panic!("{name} is not drawn at all"));
         assert!(y <= px(edge + 1.), "{name} ends at y {y:?} with {n} codespaces in a {win_h}-point window: the dialog ends at {edge}");
     }
     // the rest: in reach once the dialog's body is scrolled to it
     let _ = (new, ssh);
-    rv067_reach(cx, h, top, edge, &[("the last codespace's Connect", format!("rc-cs-go-{}", n.saturating_sub(1))), ("Next… (new codespace)", "rc-cs-new".into()), ("Install it over SSH…", "rc-ssh".into())]);
+    // (0.10.0) the SSH install is a tab of its own now (rc-tab-ssh), not a link below the codespaces
+    rv067_reach(cx, h, top, edge, &[("the last codespace's Connect", format!("rc-cs-go-{}", n.saturating_sub(1))), ("Next… (new codespace)", "rc-cs-new".into())]);
     gh_on(None, false);
     // and a row keeps its height (rows squeezed into each other are no better)
     assert!(n == 0 || first.zip(last).is_some_and(|(a, b)| a.size.height >= px(27.) && b.size.height >= px(27.)), "the rows are squeezed: {first:?} {last:?}");
@@ -5224,7 +5228,7 @@ fn review_067_the_connect_dialog_keeps_its_buttons_in_reach_during_an_install(cx
     frame(cx, h);
     click(cx, h, "connect-mac");
     frame(cx, h);
-    click(cx, h, "rc-ssh");
+    click(cx, h, "rc-tab-ssh");
     // TERN_RV067_PLAIN=1: the SSH part as it opens (no password box, no output yet)
     if std::env::var("TERN_RV067_PLAIN").is_err() { cx.update_window(h, |_, _, cx| ws.update(cx, |w, cx| { if let Some(d) = w.remote.dlg.as_mut() { d.ssh_need_pw = true; d.ssh_lines = (0..std::env::var("TERN_RV067_LINES").ok().and_then(|x| x.parse().ok()).unwrap_or(8)).map(|i| format!("line {i} of the install")).collect(); d.err = Some("Wrong password, or this server does not take passwords: try again, or set up an SSH key".into()); } cx.notify(); })).unwrap(); }
     frame(cx, h);
@@ -5235,7 +5239,8 @@ fn review_067_the_connect_dialog_keeps_its_buttons_in_reach_during_an_install(cx
     let dlg = get("rc-dlg").expect("the dialog is drawn");
     let (top, edge) = (f32::from(dlg.origin.y), f32::from(dlg.origin.y + dlg.size.height));
     assert!(edge <= win_h, "the dialog ends at {edge}, below the {win_h}-point window");
-    for (name, b) in [("Cancel", cancel), ("Connect", go)] {
+    let _ = go; // (0.10.0) the SSH tab installs and connects with its own button
+    for (name, b) in [("Cancel", cancel)] {
         let y = b.map(|b| b.origin.y + b.size.height).unwrap_or_else(|| panic!("{name} is not drawn at all"));
         assert!(y <= px(edge + 1.), "{name} ends at y {y:?} in a {win_h}-point window: the dialog ends at {edge}");
     }
@@ -5925,7 +5930,7 @@ fn review_073_the_sign_in_card_is_not_under_the_page(cx: &mut TestAppContext) {
     frame(cx, h);
     click(cx, h, "connect-mac");
     frame(cx, h);
-    click(cx, h, "rc-cs");
+    click(cx, h, "rc-tab-cs");
     frame(cx, h);
     rc_into_view(cx, h, "rc-gh-in");
     click(cx, h, "rc-gh-in");
@@ -6054,7 +6059,7 @@ fn review_073_a_refused_sign_in_on_connect_offers_signing_in_again(cx: &mut Test
     frame(cx, h);
     click(cx, h, "connect-mac");
     frame(cx, h);
-    click(cx, h, "rc-cs");
+    click(cx, h, "rc-tab-cs");
     wait_for(cx, h, "the codespaces", |cx| cx.read(|cx| ws.read(cx).remote.dlg.as_ref().and_then(|d| d.cs.as_ref()).is_some_and(|c| c.list.as_ref().is_some_and(|l| l.is_ok()))));
     frame(cx, h);
     rc_into_view(cx, h, "rc-cs-go-0");
@@ -6264,7 +6269,7 @@ fn cs_dialog(cx: &mut TestAppContext, gh: &std::path::Path) -> (AnyWindowHandle,
     frame(cx, h);
     click(cx, h, "connect-mac");
     frame(cx, h);
-    click(cx, h, "rc-cs");
+    click(cx, h, "rc-tab-cs");
     wait_for(cx, h, "the codespaces", |cx| cx.read(|cx| ws.read(cx).remote.dlg.as_ref().and_then(|d| d.cs.as_ref()).is_some_and(|c| c.list.as_ref().is_some_and(|l| l.is_ok()))));
     frame(cx, h);
     (h, ws)
@@ -6493,7 +6498,7 @@ fn review_074_a_cut_off_list_does_not_delete_the_codespaces_ids(cx: &mut TestApp
     frame(cx, h);
     click(cx, h, "connect-mac");
     frame(cx, h);
-    click(cx, h, "rc-cs");
+    click(cx, h, "rc-tab-cs");
     wait_for(cx, h, "the dialog's answer", |cx| cx.read(|cx| ws.read(cx).remote.dlg.as_ref().and_then(|d| d.cs.as_ref()).is_some_and(|c| c.list.is_some())));
     frame(cx, h);
     let list = cx.read(|cx| ws.read(cx).remote.dlg.as_ref().and_then(|d| d.cs.as_ref()).and_then(|c| c.list.clone())).map(|l| l.map(|v| v.len()));
@@ -6806,7 +6811,7 @@ fn recheck_074_an_id_that_never_answered_does_not_become_the_known_one(cx: &mut 
     frame(cx, h);
     click(cx, h, "rmac-new");
     frame(cx, h);
-    click(cx, h, "rc-cs");
+    click(cx, h, "rc-tab-cs");
     wait_for(cx, h, "the codespaces again", |cx| cx.read(|cx| ws.read(cx).remote.dlg.as_ref().and_then(|d| d.cs.as_ref()).is_some_and(|c| c.list.as_ref().is_some_and(|l| l.is_ok()))));
     frame(cx, h);
     rc_into_view(cx, h, "rc-cs-go-0");
@@ -6899,7 +6904,7 @@ fn recheck_074_a_connected_codespace_stays_in_the_globes_menu_when_the_list_lack
     frame(cx, h);
     click(cx, h, "rmac-new");
     frame(cx, h);
-    click(cx, h, "rc-cs");
+    click(cx, h, "rc-tab-cs");
     wait_for(cx, h, "the list", |cx| cx.read(|cx| ws.read(cx).remote.dlg.as_ref().and_then(|d| d.cs.as_ref()).is_some_and(|c| c.list.is_some())));
     for _ in 0..10 { frame(cx, h); }
     let (left, list) = cx.read(|cx| { let w = ws.read(cx); (w.saved.settings.remote_macs.iter().any(|m| m.id == id), w.remote.dlg.as_ref().and_then(|d| d.cs.as_ref()).and_then(|c| c.list.clone()).map(|l| l.map(|v| v.len()))) });

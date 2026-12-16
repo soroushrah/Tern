@@ -424,7 +424,7 @@ impl Workspace {
             let auto_off = r["auto_off"] == true && !on_all.contains(&g) && !off.contains(&g);
             let is_off = off.contains(&g) || auto_off;
             let inst = &r["install"];
-            let state: (String, gpui_kit::Hsla) = if auto_off { ("off: this project does not configure Ruff ([tool.ruff] in pyproject.toml, ruff.toml); On starts it in every Python project".into(), t.fa) }
+            let state: (String, gpui_kit::Hsla) = if auto_off { ("off here: no Ruff config in this project".into(), t.fa) }
                 else if is_off { ("off".into(), t.fa) }
                 else if inst["state"] == "running" { (inst["step"].as_str().unwrap_or("setting up…").to_string(), t.amber) }
                 else if r["found"].is_string() { ("installed".into(), t.green) }
@@ -432,14 +432,14 @@ impl Workspace {
                 else if r["missing"].as_str().is_some_and(|m| m.starts_with("not-needed")) { ("only in Laravel projects (artisan)".into(), t.fa) }
                 else if r["missing"].as_str().is_some_and(|m| !m.starts_with("not-installed")) { (r["missing"].as_str().unwrap_or("").to_string(), t.red) }
                 // (0.8.5) a big download is asked first, on a card when a file of the language opens
-                else if let Some(what) = crate::core::lsp_recipes::big_download(&g) { (format!("Install sets it up (downloads {what}); opening a file of this language asks first"), t.mu) }
-                else { ("set up by Tern the first time you open a file of this language".into(), t.mu) };
+                else if let Some(what) = crate::core::lsp_recipes::big_download(&g) { (format!("asks before it downloads {what}"), t.mu) }
+                else { ("installs on first use".into(), t.mu) };
             let can_install = !is_off && !r["found"].is_string() && inst["state"] != "running" && lsp::installable(&g) && !r["missing"].as_str().is_some_and(|m| m.starts_with("not-needed")) && r["old"] != true;
             let (g1, g2) = (g.clone(), g.clone());
             div().flex().flex_col().gap(px(3.)).border_b_1().border_color(t.bd).py(px(8.))
                 .child(div().flex().items_center().gap(px(10.))
                     .child(div().flex_1().min_w_0().flex().flex_col().child(div().text_size(px(14.)).text_color(t.tx).child(format!("{} · {}", r["language"].as_str().unwrap_or(""), r["label"].as_str().unwrap_or(""))))
-                        .child(div().relative().child(probe(format!("lsp-state-{g}"))).flex().items_center().gap(px(6.)).text_size(px(12.5)).text_color(state.1).child(div().size(px(7.)).rounded(px(4.)).bg(state.1)).child(state.0)))
+                        .child(div().relative().child(probe(format!("lsp-state-{g}"))).flex().items_center().gap(px(6.)).text_size(px(12.5)).text_color(state.1).child(div().size(px(7.)).flex_none().rounded(px(4.)).bg(state.1)).child(div().flex_1().min_w_0().child(state.0))))
                     .when(can_install, |d| d.child(primary(t).id(SharedString::from(format!("inst-{g}"))).relative().child(probe(format!("inst-{g}"))).flex().items_center().child("Install").on_click(cx.listener(move |w, _, _, cx| w.install_helper(&g1, cx)))))
                     .when(inst["state"] == "running", |d| { let g3 = g.clone(); d.child(ghost(t).id(SharedString::from(format!("cancel-{g}"))).relative().child(probe(format!("cancel-{g}"))).flex().items_center().child("Cancel").on_click(cx.listener(move |w, _, _, cx| w.cancel_helper_setup(&g3, cx)))) })
                     .child(div().id(SharedString::from(format!("lsp-off-{g}"))).relative().child(probe(format!("lsp-off-{g}"))).cursor_pointer().h(px(26.)).px(px(12.)).flex().items_center().rounded(px(7.)).text_size(px(13.)).bg(t.island2).text_color(if is_off { t.mu } else { t.tx })

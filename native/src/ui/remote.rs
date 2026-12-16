@@ -638,7 +638,7 @@ impl Workspace {
         let at = self.remote.menu_at.unwrap_or(gpui_kit::point(px(200.), px(12.)));
         let mut col = div().absolute().occlude().left((at.x - px(16.)).max(px(8.))).top(px(46.)).w(px(320.)).max_w(gpui_kit::relative(0.9)).p(px(4.)).flex().flex_col().rounded(px(10.)).bg(t.modal).border_1().border_color(t.bd2).shadow_lg()
             .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| cx.stop_propagation());
-        if !macs.is_empty() { col = col.child(div().px(px(10.)).pt(px(6.)).pb(px(4.)).text_size(px(11.5)).font_weight(FontWeight::SEMIBOLD).text_color(t.fa).child("MACS AND SERVERS")); }
+        if !macs.is_empty() { col = col.child(div().px(px(10.)).pt(px(6.)).pb(px(4.)).text_size(px(11.5)).font_weight(FontWeight::SEMIBOLD).text_color(t.fa).child("MACHINES")); }
         for (i, m) in macs.iter().enumerate() {
             let st = self.remote.states.get(&m.id).cloned();
             let online = st.as_ref().is_some_and(|s| s.online());
@@ -653,6 +653,9 @@ impl Workspace {
                     .when_some(lw, |d, (w, low)| d.child(div().relative().child(probe(format!("rmac-load-{i}"))).text_size(px(11.5)).text_color(if low { t.amber } else { t.fa }).child(w))))
                 .when_some(br, |d, on| d.child(div().id(SharedString::from(format!("rmac-br-{i}"))).relative().child(probe(format!("rmac-br-{i}"))).cursor_pointer().px(px(8.)).h(px(24.)).flex().items_center().rounded(px(6.)).bg(if on { t.sel_soft } else { t.chip }).text_size(px(12.)).child(if on { "Browser on" } else { "Browser off" })
                     .on_click(cx.listener(move |w, _, _, cx| { cx.stop_propagation(); w.remote_browser(&id4, !on, cx); }))))
+                // (0.10.0) what a click on the row does, said: open one of its folders as a project
+                .when(online, |d| { let id5 = m.id.clone(); d.child(div().id(SharedString::from(format!("rmac-open-{i}"))).relative().child(probe(format!("rmac-open-{i}"))).cursor_pointer().px(px(8.)).h(px(24.)).flex().items_center().rounded(px(6.)).bg(t.clay).text_color(t.on_clay).text_size(px(12.)).child("Open folder…")
+                    .on_click(cx.listener(move |w, _, window, cx| { cx.stop_propagation(); w.remote_quick(&id5, window, cx); }))) })
                 .when(online, |d| d.child(div().id(SharedString::from(format!("rmac-off-{i}"))).relative().child(probe(format!("rmac-off-{i}"))).cursor_pointer().px(px(8.)).h(px(24.)).flex().items_center().rounded(px(6.)).bg(t.chip).text_size(px(12.)).text_color(t.tx).hover(|s| s.bg(t.hover)).child("Disconnect")
                     .on_click(cx.listener(move |w, _, _, cx| { cx.stop_propagation(); remote::disconnect(&id2); w.remote.menu = false; w.flash("Disconnected: Claude and terminals keep running there until you connect again", cx); cx.notify(); }))))
                 .when(!online, |d| d.child(div().id(SharedString::from(format!("rmac-x-{i}"))).relative().child(probe(format!("rmac-x-{i}"))).cursor_pointer().px(px(6.)).text_color(t.fa).hover(|s| s.text_color(t.tx)).child("✕")
@@ -877,15 +880,20 @@ impl Workspace {
             else if waiting { Some(("Waiting for the other Mac to let you in. Someone there must click Allow.".into(), t.amber)) }
             else if let Some(LinkState::Offline(w)) = &st { Some((format!("Still trying… {w}"), t.amber)) } else if busy { Some(("Connecting…".into(), t.mu)) } else if let Some(n) = d.note.clone().filter(|_| d.target.is_none()) { Some((n, t.mu)) } else { None };
         let sect_err = d.err.clone();
+        let tab = if d.ssh_open { 1 } else if d.cs.is_some() { 2 } else { 0 };
         modal.relative().child(probe("rc-dlg")).child(head("Connect to a Mac or server"))
             // its body scrolls (codespaces, an install's output, a password): every button stays in reach
             .child(div().id("rc-body").flex_1().min_h_0().overflow_y_scroll().child(div().flex_none().p(px(16.)).flex().flex_col().gap(px(10.))
-                .child(div().text_size(px(13.)).text_color(t.mu).child("Work on another Mac or a server from here: its files, terminals, git and Claude sessions. Another Mac: open Tern → Settings → Remote access there, turn it on and copy its ID. A Linux server or a Mac without Tern's window: install Tern Server there, run  tern-server pair  and paste the pairing string here."))
+                // (0.10.0) three ways in, picked first (a newcomer met the hardest one first and the easy one as a link at the bottom)
+                .child(div().flex().p(px(2.)).rounded(px(9.)).bg(t.island2).children([("rc-tab-mac", "Mac or Tern Server", tab == 0), ("rc-tab-ssh", "Linux server (SSH)", tab == 1), ("rc-tab-cs", "GitHub codespace", tab == 2)].into_iter().enumerate().map(|(k, (id, label, on))|
+                    div().id(id).relative().child(probe(id)).cursor_pointer().flex_1().h(px(28.)).flex().items_center().justify_center().rounded(px(7.)).text_size(px(13.)).when(on, |d| d.bg(t.island).text_color(t.tx).shadow_sm()).when(!on, |d| d.text_color(t.mu)).child(label)
+                        .on_click(cx.listener(move |w, _, window, cx| { if let Some(d) = w.remote.dlg.as_mut() { d.ssh_open = k == 1; if k != 2 { d.cs = None; } } if k == 2 { w.cs_open(window, cx); } cx.notify(); })))))
+                .when(tab == 0, |d| d.child(div().text_size(px(12.5)).text_color(t.fa).child("Its ID is in Settings → Share this Mac on that Mac; a Tern Server's pairing string comes from tern-server pair.")))
                 // Paste (⌘V as well): the ID or pairing string is what a tablet user pastes first
-                .child(div().flex().gap(px(6.)).child(div().flex_1().child(Input::new(&idi))).child({ let i2 = idi.clone(); btn("rc-paste", "").flex_none().h(px(32.)).px(px(10.)).flex().items_center().rounded(px(8.)).bg(t.chip).text_size(px(13.)).child("Paste")
+                .when(tab == 0, |d| d.child(div().flex().gap(px(6.)).child(div().flex_1().child(Input::new(&idi))).child({ let i2 = idi.clone(); btn("rc-paste", "").flex_none().h(px(32.)).px(px(10.)).flex().items_center().rounded(px(8.)).bg(t.chip).text_size(px(13.)).child("Paste")
                     .on_click(cx.listener(move |_, _, window, cx| { if let Some(v) = cx.read_from_clipboard().and_then(|c| c.text()) { i2.update(cx, |s, cx| s.set_value(v.trim().to_string(), window, cx)); } })) }))
                 .child(div().flex().gap(px(6.)).child(div().flex_1().child(Input::new(&pwi))).child({ let p2 = pwi.clone(); btn("rc-pastepw", "").flex_none().h(px(32.)).px(px(10.)).flex().items_center().rounded(px(8.)).bg(t.chip).text_size(px(13.)).child("Paste")
-                    .on_click(cx.listener(move |_, _, window, cx| { if let Some(v) = cx.read_from_clipboard().and_then(|c| c.text()) { p2.update(cx, |s, cx| s.set_value(v.trim().to_string(), window, cx)); } })) }))
+                    .on_click(cx.listener(move |_, _, window, cx| { if let Some(v) = cx.read_from_clipboard().and_then(|c| c.text()) { p2.update(cx, |s, cx| s.set_value(v.trim().to_string(), window, cx)); } })) })))
                 .when_some(status, |d, (s, c)| {
                     // a message that names a page on GitHub (an organization's approval, …): a button opens it, and Copy
                     let url = s.split_whitespace().find(|w| w.starts_with("github.com/")).map(|w| format!("https://{}", w.trim_end_matches(|c: char| !c.is_alphanumeric() && c != '/')));
@@ -895,25 +903,25 @@ impl Workspace {
                             .child(div().id("rc-status-open").relative().child(probe("rc-status-open")).cursor_pointer().h(px(28.)).px(px(10.)).flex().items_center().rounded(px(7.)).bg(t.chip).text_size(px(12.5)).child("Open on GitHub").on_click(move |_, _, cx| cx.open_url(&u)))
                             .child(div().id("rc-status-copy").relative().child(probe("rc-status-copy")).cursor_pointer().h(px(28.)).px(px(10.)).flex().items_center().rounded(px(7.)).bg(t.chip).text_size(px(12.5)).child("Copy").on_click(move |_, _, cx| cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(s2.clone()))))))
                 })
-                .child(self.cs_view(t, cx))
+                .when(tab == 2, |d| d.child(self.cs_view(t, cx)))
                 // no Tern Server yet: install it from here with your own ssh (keys, ~/.ssh/config), then it connects
-                .child(div().border_t_1().border_color(t.bd).pt(px(10.)).flex().flex_col().gap(px(8.))
+                .when(tab == 1, |d| d.child(div().flex().flex_col().gap(px(8.))
                     .when(!ssh_open, |x| x.child(btn("rc-ssh", "").flex().items_center().gap(px(8.)).text_size(px(13.)).text_color(t.blue).child("No Tern Server there yet? Install it over SSH…")
                         .on_click(cx.listener(|w, _, window, cx| { if let Some(d) = w.remote.dlg.as_mut() { d.ssh_open = true; let s = d.ssh.clone(); s.update(cx, |s, cx| s.focus(window, cx)); } cx.notify(); }))))
                     .when(ssh_open, |x| x
-                        .child(div().text_size(px(13.)).text_color(t.mu).child("Tern installs Tern Server on a Linux server (or a Mac) with your own ssh: your keys and ~/.ssh/config, no root needed. Then it connects by itself."))
+                        .child(div().text_size(px(12.5)).text_color(t.fa).child("Tern installs Tern Server there with your ssh (keys, ~/.ssh/config) and connects."))
                         .child(Input::new(&sshi))
                         .when(need_pw, |x| x.child(Input::new(&sshpw)))
                         .when_some(sect_err.clone().filter(|_| ssh_open), |x, e| x.child(div().relative().child(probe("rc-ssh-err")).text_size(px(13.)).text_color(t.red).child(e)))
                         .when(!ssh_lines.is_empty(), |x| x.child(div().relative().child(probe("rc-ssh-log")).p(px(8.)).rounded(px(8.)).bg(t.island2).font_family(MONO).text_size(px(11.5)).text_color(t.mu).flex().flex_col()
                             .children(ssh_lines.iter().map(|l| div().overflow_hidden().whitespace_nowrap().text_ellipsis().child(l.clone())))))
                         .child(div().flex().justify_end().child(btn("rc-ssh-go", "").child(primary(t).child(if ssh_busy { "Installing…" } else { "Install and connect" }))
-                            .on_click(cx.listener(|w, _, window, cx| w.remote_ssh_install(window, cx)))))))
+                            .on_click(cx.listener(|w, _, window, cx| w.remote_ssh_install(window, cx))))))))
             ))
             // Cancel and Connect stay at the bottom, outside what scrolls
             .child(div().flex_none().relative().child(probe("rc-foot")).flex().justify_end().gap(px(8.)).px(px(16.)).py(px(10.)).border_t_1().border_color(t.bd)
                     .child(btn("rc-cancel", "").child(ghost(t).child("Cancel")).on_click(cx.listener(|w, _, _, cx| { w.overlay = None; w.remote.dlg = None; cx.notify(); })))
-                    .child(btn("rc-go", "").child(primary(t).child(if busy || waiting { "Connecting…" } else { "Connect" })).on_click(cx.listener(|w, _, _, cx| w.remote_connect(cx)))))
+                    .when(tab == 0, |d| d.child(btn("rc-go", "").child(primary(t).child(if busy || waiting { "Connecting…" } else { "Connect" })).on_click(cx.listener(|w, _, _, cx| w.remote_connect(cx))))))
             .into_any_element()
     }
 
@@ -932,9 +940,9 @@ impl Workspace {
             .child(div().flex().items_center().gap(px(8.)).child(div().flex_1().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).child("GitHub codespaces"))
                 .when_some(c.login.clone(), |r, l| r.child(div().text_size(px(12.)).text_color(t.fa).child(format!("as {l}")))
                     .child(btn("rc-gh-out".into()).h(px(28.)).px(px(8.)).flex().items_center().text_size(px(12.5)).text_color(t.blue).child("Sign out").on_click(cx.listener(|w, _, _, cx| { crate::core::github::sign_out(); if let Some(c) = w.remote.dlg.as_mut().and_then(|d| d.cs.as_mut()) { c.login = None; c.list = None; c.signed_in = false; c.devices = None; } if let Some(d) = w.remote.dlg.as_mut() { d.note = Some("Signed out on this device. To end Tern's access to your GitHub account on every device, revoke Tern at github.com/settings/applications".into()); } cx.notify(); })))))
-            .child(div().text_size(px(12.5)).text_color(t.mu).child("Your repository's files stay on GitHub: Tern Server runs inside the codespace, and Claude, terminals and files work there. GitHub stops a codespace when it sees no use for its idle time; work through Tern is not seen, so with only Tern connected it stops 4 hours after it starts (GitHub's longest; everything in it is kept, Connect starts it again). Long work for Claude belongs on a Tern Server."));
+            .child(div().text_size(px(12.5)).text_color(t.mu).child("Claude, terminals and files run in the codespace. It stops 4 hours after it starts (files kept; Connect starts it again)."));
         if !c.signed_in {
-            return col.child(div().text_size(px(13.)).child("Sign in with GitHub once: Tern shows a code, you type it on GitHub's page, and Tern can list, start and make your codespaces. Nothing to install."))
+            return col.child(div().text_size(px(13.)).child("Sign in with GitHub once. Nothing to install."))
                 .child(div().flex().justify_end().child(btn("rc-gh-in".into()).h(px(30.)).px(px(12.)).flex().items_center().rounded(px(7.)).bg(t.clay).text_color(t.on_clay).text_size(px(13.)).child("Sign in with GitHub")
                     .on_click(cx.listener(|w, _, window, cx| w.gh_sign_in(window, cx))))).into_any_element()
         }
@@ -942,7 +950,7 @@ impl Workspace {
         if let Some((_, name)) = c.restart_ask.clone() {
             return col.child(div().relative().child(probe("rc-cs-restart")).p(px(10.)).rounded(px(8.)).bg(t.island2).flex().flex_col().gap(px(6.))
                 .child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).child(format!("Start {name} again for this device?")))
-                .child(div().text_size(px(12.5)).text_color(t.mu).child("It runs, and it learns which devices it lets in only when it starts. Starting it again lets this device in; Claude sessions and terminals running there now stop (its files are kept). Your other devices keep working with it."))
+                .child(div().text_size(px(12.5)).text_color(t.mu).child("To let this device in, it starts again: sessions and terminals there stop (files are kept)."))
                 .child(div().flex().justify_end().gap(px(8.))
                     .child(small("rc-cs-restart-no".into(), "Not now", false).on_click(cx.listener(|w, _, _, cx| { if let Some(c) = w.remote.dlg.as_mut().and_then(|d| d.cs.as_mut()) { c.restart_ask = None; } cx.notify(); })))
                     .child(small("rc-cs-restart-yes".into(), "Start it again", true).on_click(cx.listener(|w, _, _, cx| w.cs_restart(cx)))))).into_any_element()
@@ -962,7 +970,7 @@ impl Workspace {
             return col.child(div().relative().child(probe("rc-cs-ask")).p(px(10.)).rounded(px(8.)).bg(t.island2).flex().flex_col().gap(px(6.))
                 .child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).child(format!("Set {repo} up for Tern?")))
                 .child(div().text_size(px(12.5)).text_color(t.mu).child(format!("Tern adds one file to the repository, {} (a commit on {on}). It keeps the repository's own dev container settings and adds Tern Server and Claude Code, which then start in every codespace made from it. Codespaces made before stay as they are.", crate::core::github::DEVCONTAINER)))
-                .child(div().text_size(px(12.5)).text_color(t.amber).child("Then Tern makes a new codespace on your GitHub account: GitHub bills it for every hour it runs, plus its storage (your plan's free hours count first)."))
+                .child(div().text_size(px(12.5)).text_color(t.amber).child("GitHub bills each hour it runs, plus storage (free hours first)."))
                 .child(div().flex().justify_end().gap(px(8.))
                     .child(btn("rc-cs-ask-no".into()).h(px(28.)).px(px(10.)).flex().items_center().rounded(px(7.)).bg(t.chip).text_size(px(12.5)).child("Cancel").on_click(cx.listener(|w, _, _, cx| { if let Some(c) = w.remote.dlg.as_mut().and_then(|d| d.cs.as_mut()) { c.setup_ask = None; } cx.notify(); })))
                     .child(btn("rc-cs-ask-yes".into()).h(px(28.)).px(px(10.)).flex().items_center().rounded(px(7.)).bg(t.clay).text_color(t.on_clay).text_size(px(12.5)).child("Set up and make a codespace").on_click(cx.listener(|w, _, _, cx| w.cs_setup_then(cx)))))).into_any_element()
