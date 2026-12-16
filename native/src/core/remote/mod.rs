@@ -2262,6 +2262,101 @@ done
         let _ = std::fs::remove_dir_all(bin.parent().unwrap());
     }
 
+    /// (0.10.0) A machine a session's network goes through goes offline: the session gets a plain line saying so
+    /// (Claude Code only said "Connection error" after its retries); a session that ended is not told.
+    #[test]
+    fn a_session_is_told_when_the_machine_its_network_goes_through_goes_offline() {
+        super::rt().block_on(async {
+            let p = pair("netoff", "/usr/bin/false", Some(true)).await;
+            let a = link(&p, None, Default::default());
+            until(&a, |s| s.online()).await;
+            let got: Arc<Mutex<Vec<(String, String)>>> = Default::default();
+            let say = |sid: &str| { let (g, s) = (got.clone(), sid.to_string()); std::sync::Arc::new(move |t: &str| g.lock().unwrap().push((s.clone(), t.to_string()))) as std::sync::Arc<dyn Fn(&str) + Send + Sync> };
+            crate::core::netvia::add_watcher("m-netoff", "Mac B", "n1", say("n1"));
+            crate::core::netvia::add_watcher("m-netoff", "Mac B", "n2", say("n2"));
+            crate::core::netvia::forget("n2");
+            crate::core::netvia::watch_link("m-netoff", &a);
+            p.hep.close().await;
+            for _ in 0..200 { if !got.lock().unwrap().is_empty() { break } tokio::time::sleep(Duration::from_millis(50)).await; }
+            assert_eq!(got.lock().unwrap().clone(), vec![("n1".to_string(), "Mac B is offline: Claude's connection goes through it".to_string())]);
+            crate::core::netvia::forget("n1");
+            a.close();
+            let _ = (std::fs::remove_dir_all(&p.hdir), std::fs::remove_dir_all(&p.gdir));
+        });
+    }
+    /// (0.10.0) A device's own account for one of its projects lives on the machine: automations of that project and
+    /// a session the machine starts again by itself use it (they used the machine's choice for the device), a session on
+    /// it is not "on another account", and after a restart a key that was not kept is never replaced by another account.
+    #[test]
+    fn a_projects_own_account_is_kept_on_the_machine_for_what_it_starts_itself() {
+        let bin = tmp("claude-pacct").join("claude");
+        std::fs::write(&bin, "#!/bin/sh\nt=$(printf %s \"$CLAUDE_CODE_OAUTH_TOKEN\" | tail -c 4)\necho \"{\\\"type\\\":\\\"system\\\",\\\"subtype\\\":\\\"init\\\",\\\"session_id\\\":\\\"c\\\",\\\"tok\\\":\\\"[$t]\\\"}\"\nwhile read l; do :; done\n").unwrap();
+        use std::os::unix::fs::PermissionsExt; std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        super::rt().block_on(async {
+            let p = pair("pacct", &bin.to_string_lossy(), Some(true)).await;
+            let root = p.hdir.to_string_lossy().to_string();
+            let ev: Arc<Mutex<Vec<(String, SessEv)>>> = Default::default();
+            let a = link(&p, None, ev.clone());
+            until(&a, |s| s.online()).await;
+            let (dev, inner) = (p.gep.id().to_string(), p.host.inner_arc());
+            let tok = |r: Result<(Vec<(String, String)>, bool), String>| r.map(|(e, _)| e.iter().find(|(k, _)| k == "CLAUDE_CODE_OAUTH_TOKEN").map(|x| x.1.chars().rev().take(4).collect::<String>().chars().rev().collect::<String>()).unwrap_or_default());
+            a.call(Op::Call { f: "my_key".into(), args: serde_json::json!({ "key": "sk-ant-oat01-test-TOKB", "label": "Token B" }) }).await.unwrap();
+            let spec = super::proto::StartSpec { acct: "sk-ant-oat01-test-PROJ".into(), acct_label: "Project C".into(), project: root.clone(), ..Default::default() };
+            a.start_typed("pa1", vec![], root.clone(), String::new(), Some(spec)).await.unwrap();
+            for _ in 0..100 { if ev.lock().unwrap().iter().any(|(s, _)| s == "pa1") { break } tokio::time::sleep(Duration::from_millis(30)).await; }
+            // M3: a session on its project's own key is not one "on another account" (it was restarted after every key change)
+            assert!(super::host::stale_sessions(&inner, &dev).is_empty(), "{:?}", super::host::stale_sessions(&inner, &dev));
+            // H4: the project's automations (their Decide and Act steps, watches) use the project's account; elsewhere the machine's choice
+            assert_eq!(tok(super::host::cred_pairs(&inner, &dev, &format!("{root}/sub"))).unwrap(), "PROJ");
+            assert_eq!(tok(super::host::cred_pairs(&inner, &dev, "/elsewhere")).unwrap(), "TOKB");
+            // H4: the machine starts the session again by itself (a team task, an automation's message): the project's account
+            a.stop("pa1").await;
+            for _ in 0..100 { if !super::host::sess_state(&inner, "pa1").0 { break } tokio::time::sleep(Duration::from_millis(30)).await; }
+            super::host::start_session(&inner, "pa1").unwrap();
+            let acct = super::host::reg_load(super::host::dir_of(&inner)).into_iter().find(|e| e.sid == "pa1").map(|e| e.account).unwrap_or_default();
+            assert!(acct.contains("Project C"), "{acct}");
+            // M3: the machine restarts; the key was not kept there: never another account, and it says why
+            super::host::load_proj_accts(&inner);
+            let e = tok(super::host::cred_pairs(&inner, &dev, &root)).unwrap_err();
+            assert!(e.contains("Project C") && e.contains("restarted") && e.contains("does not start on another account"), "{e}");
+            // the device sends its projects' choices when it connects (or they change); kept there, they survive a restart
+            a.call(Op::Call { f: "my_projects".into(), args: serde_json::json!({ "projects": { root.clone(): { "key": "sk-ant-oat01-test-PROJ", "label": "Project C" } }, "keep": true }) }).await.unwrap();
+            super::host::load_proj_accts(&inner);
+            assert_eq!(tok(super::host::cred_pairs(&inner, &dev, &root)).unwrap(), "PROJ");
+            // a project back on the machine's choice
+            a.call(Op::Call { f: "my_projects".into(), args: serde_json::json!({ "projects": {}, "keep": true }) }).await.unwrap();
+            assert_eq!(tok(super::host::cred_pairs(&inner, &dev, &root)).unwrap(), "TOKB");
+            a.stop("pa1").await;
+            a.close();
+            let _ = (std::fs::remove_dir_all(&p.hdir), std::fs::remove_dir_all(&p.gdir));
+        });
+    }
+    /// (0.10.0) This Mac's engine (the window's automations and team tasks with the window closed): a session it starts
+    /// for a project gets the project's account and network as the window chose them, as its Decide and Act steps do;
+    /// a device's own key stays the device's.
+    #[test]
+    fn this_macs_engine_starts_a_projects_sessions_on_its_account_and_network() {
+        let _a = crate::core::accounts::tests::MAP_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let _n = crate::core::netvia::tests::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::core::db::keychain::set(&crate::core::claude_keys::item("H4 Key"), "sk-ant-api03-test-h4").unwrap();
+        crate::core::accounts::set_all([("/w/h4".to_string(), "H4 Key".to_string())]);
+        crate::core::netvia::set_all([]);
+        super::host::ENGINE_TEST.with(|c| c.set(true));
+        let (net, acct, gone) = super::host::local_choices(&super::host::Cred::Login, "/w/h4/sub").unwrap();
+        let theirs = super::host::local_choices(&super::host::Cred::Key("sk-ant-dev".into(), "Ann's key".into()), "/w/h4").unwrap();
+        crate::core::netvia::set_all([("/w/h4".to_string(), crate::core::netvia::NetVia { machine: "m-off".into(), name: "Office".into(), claude: true, ..Default::default() })]);
+        crate::core::netvia::ENGINE_TEST.with(|c| c.set(true));
+        let through = super::host::local_choices(&super::host::Cred::Login, "/w/h4").map(|_| ());
+        crate::core::netvia::ENGINE_TEST.with(|c| c.set(false));
+        super::host::ENGINE_TEST.with(|c| c.set(false));
+        let outside = super::host::local_choices(&super::host::Cred::Login, "/w/h4").map(|x| x.1.len());
+        crate::core::netvia::set_all([]); crate::core::accounts::set_all([]);
+        crate::core::db::keychain::set(&crate::core::claude_keys::item("H4 Key"), "").unwrap();
+        assert!(net.is_empty() && acct.contains(&("ANTHROPIC_API_KEY".to_string(), "sk-ant-api03-test-h4".to_string())) && gone.contains(&"CLAUDE_CODE_OAUTH_TOKEN"), "{acct:?}");
+        assert!(theirs.0.is_empty() && theirs.1.is_empty() && theirs.2.is_empty(), "a device's key stays the device's");
+        assert_eq!(through.unwrap_err(), "Needs Office's network: open Tern to run it", "its network: never this computer's instead");
+        assert_eq!(outside, Ok(0), "outside the engine (a device's session on this Mac): what its chats get");
+    }
     /// (0.9.10) The owner's case: a Mac running Tern (not a Tern Server) stays signed in as its own account, while this
     /// device's sessions there use the token the device chose, for the machine or for one project (a token as a token:
     /// CLAUDE_CODE_OAUTH_TOKEN, no API key), and the machine says which account they use.
@@ -6541,6 +6636,8 @@ esac
                 let deny: Vec<String> = serde_json::from_value(v["permissions"]["deny"].clone()).unwrap();
                 let parent = std::path::Path::new(&dir).parent().unwrap().to_string_lossy().to_string();
                 assert!(deny.iter().any(|d| d == &format!("Read(/{parent}/**)")) && deny.iter().any(|d| d.starts_with("Bash(*")), "{deny:?}");
+                // (0.10.0) and the shell wrapper that hides the key from Claude's commands is not theirs to change
+                assert!(deny.iter().any(|d| d.starts_with("Edit(/") && d.ends_with("/.tern/claude-shell.sh)")) && deny.iter().any(|d| d == "Bash(*claude-shell.sh*)"), "{deny:?}");
                 // a run's own settings (its sandbox) are kept, with the rules added
                 let b = host::guard_args(&inner, vec!["--settings".into(), r#"{"sandbox":{"enabled":true}}"#.into()]);
                 let v: serde_json::Value = serde_json::from_str(&b[1]).unwrap();

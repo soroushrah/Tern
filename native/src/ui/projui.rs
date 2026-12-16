@@ -100,7 +100,7 @@ impl Workspace {
                     if let Some(d) = w.remote.net_dlg.as_mut() { d.v = Some(NetVia { machine: id2.clone(), name: name2.clone(), ..keep.unwrap_or(NetVia { claude: true, web: true, ..Default::default() }) }); d.members = None; d.note = None; }
                     w.net_ask_members(&id2, cx); cx.notify(); })));
             }
-            if let Some(v) = n.v.clone().filter(|v| !v.machine.is_empty()) { l = l.child(self.net_what(t, &v, "net", |w, f| { if let Some(x) = w.remote.net_dlg.as_mut().and_then(|d| d.v.as_mut()) { f(x); } }, cx)); }
+            if let Some(v) = n.v.clone().filter(|v| !v.machine.is_empty()) { l = l.child(self.net_what(t, &v, "net", |w, f, _| { if let Some(x) = w.remote.net_dlg.as_mut().and_then(|d| d.v.as_mut()) { f(x); } }, cx)); }
             if blocked { l = l.child(div().px(px(8.)).text_size(px(12.)).text_color(t.red).child("Its owner has not allowed it")); }
             if let Some(note) = n.note.clone() { l = l.child(div().px(px(8.)).text_size(px(12.)).text_color(t.red).child(note)); }
             l.into_any_element()

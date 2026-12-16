@@ -29,7 +29,37 @@ fn root_for(dir: &str) -> Option<String> {
 /// sign-in, or a key's or token's name. Not listed: the machine's choice for this device.
 static REMOTE: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
 pub fn set_remote(v: impl IntoIterator<Item = (String, String)>) {
-    *REMOTE.lock().unwrap_or_else(|e| e.into_inner()) = Some(v.into_iter().map(|(r, n)| (r.trim_end_matches('/').to_string(), n)).collect());
+    let new: HashMap<String, String> = v.into_iter().map(|(r, n)| (r.trim_end_matches('/').to_string(), n)).collect();
+    let old = REMOTE.lock().unwrap_or_else(|e| e.into_inner()).replace(new.clone()).unwrap_or_default();
+    // (0.10.0) the machines whose projects' choices changed get them at once (they keep them: the destination does the work)
+    let mut machines: Vec<String> = old.keys().chain(new.keys()).filter(|r| old.get(*r) != new.get(*r)).filter_map(|r| crate::core::remote::split(r).map(|(id, _)| id.to_string())).collect();
+    machines.sort(); machines.dedup();
+    // (This Mac's engine reaches no machine: the window tells them)
+    if machines.is_empty() || cfg!(test) || crate::core::remote::localengine::is_engine_process() { return }
+    std::thread::spawn(move || { for id in machines {
+        let Some(args) = remote_payload(&id) else { continue };
+        if crate::core::remote::link(&id).is_ok_and(|l| l.state().online()) { let _ = crate::core::remote::call(&crate::core::remote::join(&id, "/"), "my_projects", args); }
+    } });
+}
+/// (0.10.0) Whether the person keeps their key on each machine (Settings → Remote access): a project's key is kept
+/// there only then.
+static KEEP: Mutex<Option<HashMap<String, bool>>> = Mutex::new(None);
+pub fn set_keep(v: impl IntoIterator<Item = (String, bool)>) { *KEEP.lock().unwrap_or_else(|e| e.into_inner()) = Some(v.into_iter().collect()); }
+/// (0.10.0) What a machine is told of this device's projects there (`my_projects`): each one with its own account,
+/// root → {key, label} or {own: true}. None: this Tern has no window's choices (nothing to say).
+pub fn remote_payload(machine: &str) -> Option<serde_json::Value> {
+    let g = REMOTE.lock().unwrap_or_else(|e| e.into_inner());
+    let m = g.as_ref()?;
+    let mut projects = serde_json::Map::new();
+    for (r, name) in m.iter() {
+        let Some((id, path)) = crate::core::remote::split(r) else { continue };
+        if id != machine { continue }
+        // a key that is gone is not sent (a start says so on this device, never another account)
+        let v = if name.is_empty() { serde_json::json!({ "own": true }) } else { match crate::core::claude_keys::get(name) { Some(k) => serde_json::json!({ "key": k, "label": name }), None => continue } };
+        projects.insert(path.trim_end_matches('/').to_string(), v);
+    }
+    let keep = KEEP.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|k| k.get(machine).copied()).unwrap_or(false);
+    Some(serde_json::json!({ "projects": projects, "keep": keep }))
 }
 /// For a session started on another machine in `dir`: (the key or token, its name, the machine's own sign-in), or None
 /// for the machine's choice. A chosen key that is gone: why, never another account.
@@ -45,24 +75,50 @@ pub fn remote_start(dir: &str) -> Result<Option<(String, String, bool)>, String>
 /// Mac's engine reads by itself (its automations run with the window closed). `skip`: projects on this computer's network
 /// for now (the window's "Use this computer's network for now").
 pub fn sync_from(saved: &crate::core::store::Saved, skip: &std::collections::HashSet<String>) {
-    let def = saved.settings.net_default.clone().filter(|d| !d.machine.is_empty());
-    crate::core::netvia::set_all(saved.projects.iter().filter(|p| !crate::core::remote::is_remote(&p.root) && !skip.contains(&p.id))
-        .filter_map(|p| match &p.net { Some(n) if n.machine.is_empty() => None, Some(n) => Some(n.clone()), None => def.clone() }.map(|n| (p.root.clone(), n))));
-    set_all(saved.projects.iter().filter(|p| !crate::core::remote::is_remote(&p.root)).map(|p| (p.root.clone(), p.claude_key.clone().unwrap_or_else(|| saved.settings.claude_local.clone()))));
-    set_remote(saved.projects.iter().filter(|p| crate::core::remote::is_remote(&p.root)).filter_map(|p| p.claude_key.clone().map(|k| (p.root.clone(), k))));
+    sync_lists(&saved.settings, saved.projects.iter().map(|p| (p.root.clone(), p.net.clone(), p.claude_key.clone(), skip.contains(&p.id))), &[]);
 }
-/// In This Mac's engine: read the window's saved choices again when they changed (at most every 20 s).
-pub fn engine_sync() {
-    static SEEN: Mutex<Option<(std::time::SystemTime, std::time::Instant)>> = Mutex::new(None);
-    let p = crate::core::store::state_path();
-    let Ok(m) = std::fs::metadata(&p).and_then(|m| m.modified()) else { return };
+/// The network and account lists from `settings` (the defaults) and projects (root, own network, own account, on this
+/// computer's network for now);
+/// `extra`: (0.10.0) more folders of this computer that follow the defaults (an automation's project whose tab is closed).
+type ProjectChoice = (String, Option<crate::core::netvia::NetVia>, Option<String>, bool);
+fn sync_lists(settings: &crate::core::store::Settings, projects: impl Iterator<Item = ProjectChoice>, extra: &[String]) {
+    let def = settings.net_default.clone().filter(|d| !d.machine.is_empty());
+    let projects: Vec<_> = projects.collect();
+    let local = || projects.iter().filter(|p| !crate::core::remote::is_remote(&p.0)).map(|p| (p.0.clone(), p.1.clone(), p.2.clone(), p.3))
+        .chain(extra.iter().filter(|r| !crate::core::remote::is_remote(r)).map(|r| (r.clone(), None, None, false)));
+    crate::core::netvia::set_all(local().filter(|p| !p.3).filter_map(|(r, n, _, _)| match n { Some(n) if n.machine.is_empty() => None, Some(n) => Some(n), None => def.clone() }.map(|n| (r, n))));
+    set_all(local().map(|(r, _, k, _)| (r, k.unwrap_or_else(|| settings.claude_local.clone()))));
+    set_keep(settings.remote_macs.iter().map(|m| (m.id.clone(), m.keep_key)));
+    set_remote(projects.iter().filter(|p| crate::core::remote::is_remote(&p.0)).filter_map(|p| p.2.clone().map(|k| (p.0.clone(), k))));
+}
+/// In This Mac's engine: read the windows' saved choices again when they changed (at most every 20 s). `roots`: the
+/// folders whose automations run here.
+pub fn engine_sync(roots: &[String]) {
+    static SEEN: Mutex<Option<(Vec<std::time::SystemTime>, Vec<String>, std::time::Instant)>> = Mutex::new(None);
+    // (0.10.0) every window's state (state.json, state-2.json…): a second window's projects have their account and network too
+    let stamp: Vec<std::time::SystemTime> = { let first = crate::core::store::state_path();
+        let mut v = vec![std::fs::metadata(&first).and_then(|m| m.modified()).ok()];
+        if let Some(rd) = first.parent().and_then(|d| std::fs::read_dir(d).ok()) { let mut o: Vec<_> = rd.flatten().filter(|e| e.file_name().to_string_lossy().starts_with("state-")).filter_map(|e| e.metadata().and_then(|m| m.modified()).ok()).collect(); o.sort(); v.extend(o.into_iter().map(Some)); }
+        v.into_iter().flatten().collect() };
+    if stamp.is_empty() { return }
     let mut g = SEEN.lock().unwrap_or_else(|e| e.into_inner());
-    if g.as_ref().is_some_and(|(t, at)| *t == m || at.elapsed().as_secs() < 20) { return }
-    *g = Some((m, std::time::Instant::now()));
+    if g.as_ref().is_some_and(|(t, r, at)| (*t == stamp && r == roots) || at.elapsed().as_secs() < 20) { return }
+    *g = Some((stamp, roots.to_vec(), std::time::Instant::now()));
     drop(g);
     // (0.10.0) read only: load() moves a state it cannot read aside (and starts an empty one), which the engine must
     // never do to the window's file (an older engine reading a newer state, a file being written right now)
-    if let Some(saved) = crate::core::store::load_quiet() { sync_from(&saved, &Default::default()); }
+    let wins = crate::core::store::windows_quiet();
+    if wins.is_empty() { return }
+    engine_lists(&wins.into_iter().map(|(_, s)| s).collect::<Vec<_>>(), roots);
+}
+/// (0.10.0) The lists from every window's state: window 1's defaults; each project's own choice (the first window that
+/// has it); a folder whose automations run here but whose tab is closed follows the defaults (it had no account and
+/// no network: this Mac's sign-in and network, while the default said otherwise).
+fn engine_lists(wins: &[crate::core::store::Saved], roots: &[String]) {
+    let mut seen = std::collections::HashSet::new();
+    let projects: Vec<_> = wins.iter().flat_map(|w| w.projects.iter()).filter(|p| seen.insert(p.root.trim_end_matches('/').to_string())).map(|p| (p.root.clone(), p.net.clone(), p.claude_key.clone(), false)).collect();
+    let extra: Vec<String> = roots.iter().filter(|r| !seen.contains(r.trim_end_matches('/'))).cloned().collect();
+    sync_lists(&wins[0].settings, projects.into_iter(), &extra);
 }
 /// What the project's own Claude Code settings choose for its account, in words (None: nothing).
 pub fn project_sets_own(root: &str) -> Option<String> {
@@ -91,9 +147,9 @@ pub fn session_env(dir: &str) -> Result<(Vec<(String, String)>, Vec<&'static str
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     /// the project → account map is one for the whole program: tests that set it take turns
-    static MAP_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    pub(crate) static MAP_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
     #[test]
     fn a_projects_account_is_found_and_its_own_settings_win() {
         let _g = MAP_TEST.lock().unwrap_or_else(|e| e.into_inner());
@@ -133,6 +189,27 @@ mod tests {
         assert_eq!(super::choice_for(&wt.to_string_lossy()).as_deref(), Some("Work"));
         super::set_all([]);
         let _ = std::fs::remove_dir_all(&d);
+    }
+    /// (0.10.0) This Mac's engine reads every window's state: a second window's project has its own account, a project
+    /// open in both keeps window 1's choice, and an automation's folder whose tab is closed follows the defaults (it got
+    /// this Mac's sign-in and network).
+    #[test]
+    fn the_engine_reads_every_windows_projects_and_closed_ones_follow_the_defaults() {
+        let _g = MAP_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let _n = crate::core::netvia::tests::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let proj = |id: &str, root: &str, key: Option<&str>| serde_json::from_value::<crate::core::store::Project>(serde_json::json!({"id": id, "name": id, "root": root, "color": "#7aa2ff", "tabs": [], "sessions": [], "split": "1", "panes": [], "claudeKey": key})).unwrap();
+        let mut w1 = crate::core::store::Saved::default();
+        w1.settings.claude_local = "Work".into();
+        w1.settings.net_default = Some(crate::core::netvia::NetVia { machine: "m-office".into(), claude: true, ..Default::default() });
+        w1.projects = vec![proj("a", "/w/eng-a", Some("Client"))];
+        let mut w2 = crate::core::store::Saved::default();
+        w2.projects = vec![proj("b", "/w/eng-b", Some("Other")), proj("a2", "/w/eng-a", Some("Not this"))];
+        super::engine_lists(&[w1, w2], &["/w/eng-closed".to_string(), "/w/eng-b".to_string()]);
+        assert_eq!(super::choice_for("/w/eng-b/src").as_deref(), Some("Other"), "window 2's project");
+        assert_eq!(super::choice_for("/w/eng-a").as_deref(), Some("Client"), "window 1's choice for a project open in both");
+        assert_eq!(super::choice_for("/w/eng-closed").as_deref(), Some("Work"), "a closed tab's automation: the default account");
+        assert_eq!(crate::core::netvia::for_dir("/w/eng-closed").map(|v| v.machine).as_deref(), Some("m-office"), "and the default network");
+        super::set_all([]); crate::core::netvia::set_all([]);
     }
     #[test]
     fn a_key_and_a_token_each_get_only_their_own_variable() {

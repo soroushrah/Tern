@@ -172,7 +172,8 @@ Settings → Claude starts with **Account**:
   login` in Tern's terminal).
 - Your keys and tokens, each "<name> (API key)" or "<name> (token: no claude.ai connectors)" with "Used by: …" and
   "Remove" (refused while a server, a project or a default uses it: "\"Work\" is used by …: choose another account
-  for them first", so nothing ever quietly runs on another account).
+  for them first", so nothing ever quietly runs on another account; 0.10.0: also while a project of another Tern window
+  uses it: "the project <name> (another window)").
 - "Add a key or token": a name, the value (an API key `sk-ant-api…` from console.anthropic.com, billed per use; or a
   token `sk-ant-oat…` from `claude setup-token`, which uses that claude.ai plan and gets no claude.ai connectors such
   as Microsoft 365 or Gmail, nor Remote Control), Paste, Add. Kept in the Keychain. Each person uses their own.
@@ -191,7 +192,13 @@ a Mac running Tern as well as a Tern Server or a codespace; "Default for other m
 sign-in" or one of your keys/tokens; that machine stays signed in as it is for its own work; before 0.9.10 only Tern
 Servers got your key, so on update other Macs keep their own sign-in until you choose). A token goes as a token.
 (0.9.10) A project on another machine chooses too (its Project Settings → Account): "Same as <machine> (…)",
-"<machine>'s own sign-in", or one of your keys/tokens: sent for that project's sessions only, never kept there.
+"<machine>'s own sign-in", or one of your keys/tokens: sent for that project only. (0.10.0) That machine keeps the
+choice for the project, so what it starts by itself uses it too (the project's automations, team tasks, a session it
+starts again after a restart); the key itself is kept there only with "keep my key on this machine", else only its
+name, and after that machine restarts such a session waits for your Tern to connect ("…It does not start on another
+account by itself."). Your automations on another Mac use your account and that Mac's own network, as your chats
+there do, never that Mac's own choices for the project. "N sessions run on another account: restart" no longer counts
+sessions that run on their project's own key.
 
 ## My machines
 

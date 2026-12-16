@@ -82,16 +82,16 @@ impl Workspace {
         cx.notify();
     }
     /// The checkboxes of what goes through a machine (Claude, web pages, terminals and Claude's commands), in one line.
-    pub fn net_what(&self, t: &Theme, v: &NetVia, prefix: &str, flip: impl Fn(&mut Workspace, fn(&mut NetVia)) + Clone + 'static, cx: &mut Context<Self>) -> AnyElement {
+    pub fn net_what(&self, t: &Theme, v: &NetVia, prefix: &str, flip: impl Fn(&mut Workspace, fn(&mut NetVia), &mut Context<Workspace>) + Clone + 'static, cx: &mut Context<Self>) -> AnyElement {
         let check = |id: String, label: &str, on: bool| div().id(SharedString::from(id.clone())).relative().child(probe(id)).cursor_pointer().flex().items_center().gap(px(6.)).px(px(8.)).py(px(4.)).rounded(px(8.)).hover(|s| s.bg(t.hover))
             .child(div().size(px(14.)).flex_none().rounded(px(3.)).border_1().border_color(if on { t.clay } else { t.bd2 }).when(on, |d| d.bg(t.clay)))
             .child(label.to_string());
         let (f1, f2, f3) = (flip.clone(), flip.clone(), flip);
         div().flex().flex_wrap().items_center().gap(px(2.)).pl(px(24.)).text_size(px(13.))
             .child(div().pr(px(4.)).text_color(t.fa).child("For:"))
-            .child(check(format!("{prefix}-claude"), "Claude", v.claude).on_click(cx.listener(move |w, _, _, cx| { f1(w, |x| x.claude = !x.claude); cx.notify(); })))
-            .child(check(format!("{prefix}-web"), "Web pages", v.web).on_click(cx.listener(move |w, _, _, cx| { f2(w, |x| x.web = !x.web); cx.notify(); })))
-            .child(check(format!("{prefix}-cmds"), "Terminals", v.commands).on_click(cx.listener(move |w, _, _, cx| { f3(w, |x| x.commands = !x.commands); cx.notify(); })))
+            .child(check(format!("{prefix}-claude"), "Claude", v.claude).on_click(cx.listener(move |w, _, _, cx| { f1(w, |x| x.claude = !x.claude, cx); cx.notify(); })))
+            .child(check(format!("{prefix}-web"), "Web pages", v.web).on_click(cx.listener(move |w, _, _, cx| { f2(w, |x| x.web = !x.web, cx); cx.notify(); })))
+            .child(check(format!("{prefix}-cmds"), "Terminals", v.commands).on_click(cx.listener(move |w, _, _, cx| { f3(w, |x| x.commands = !x.commands, cx); cx.notify(); })))
             .into_any_element()
     }
     /// Machines to pick: (id, name, can use it: None or why not, online).
@@ -117,7 +117,14 @@ impl Workspace {
             out.push(row(format!("netd-m-{id}"), format!("Through {name} · {}", match (&why, online) { (Some(_), _) => "not allowed", (None, true) => "online", (None, false) => "not connected" }), on, why.is_some() || !online)
                 .on_click(cx.listener(move |w, _, _, cx| { let keep = w.saved.settings.net_default.clone().filter(|k| !k.machine.is_empty()); w.saved.settings.net_default = Some(NetVia { machine: id2.clone(), name: name2.clone(), ..keep.unwrap_or(NetVia { claude: true, web: true, ..Default::default() }) }); w.net_ask_members(&id2, cx); w.net_default_changed(cx); })).into_any_element());
         }
-        if let Some(v) = def { out.push(self.net_what(t, &v, "netd", |w, f| { if let Some(x) = w.saved.settings.net_default.as_mut() { f(x); } w.net_sync(); w.persist(); }, cx)); }
+        // (0.10.0) turning Claude or the commands on or off restarts the sessions that follow the default, as a project's
+        // own Network… does (the web pages' box changes no session)
+        if let Some(v) = def { out.push(self.net_what(t, &v, "netd", |w, f, cx| {
+            let before = w.saved.settings.net_default.clone();
+            if let Some(x) = w.saved.settings.net_default.as_mut() { f(x); }
+            let after = w.saved.settings.net_default.clone();
+            if before.as_ref().map(|b| (b.claude, b.commands)) != after.as_ref().map(|a| (a.claude, a.commands)) { w.net_default_changed(cx); } else { w.net_sync(); w.persist(); }
+        }, cx)); }
         // projects with their own choice
         let own: Vec<(String, String, String)> = self.saved.projects.iter().filter(|p| p.net.is_some() && !crate::core::remote::is_remote(&p.root)).map(|p| (p.id.clone(), p.name.clone(), self.net_of(p).0)).collect();
         if !own.is_empty() {
