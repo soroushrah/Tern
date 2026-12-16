@@ -435,6 +435,22 @@ pub mod wt {
     use crate::core::store::Worktree;
     fn host(p: &str) -> String { split(p).map(|x| x.1.to_string()).unwrap_or_else(|| p.to_string()) }
     fn back(root: &str, w: Worktree) -> Worktree { match split(root) { Some((id, _)) => Worktree { path: join(id, &w.path), ..w }, None => w } }
+    /// (0.10.0) The project a git worktree (or a folder inside one) belongs to: the main checkout its `.git` file points
+    /// to ("gitdir: <project>/.git/worktrees/<name>"). Tern's worktrees live in ~/.tern/worktrees, outside every
+    /// project, so a project's settings (its network, its Claude account) are found through this. None: not a worktree.
+    pub fn main_root(dir: &str) -> Option<String> {
+        let mut d = std::path::Path::new(dir);
+        loop {
+            let g = d.join(".git");
+            if g.is_dir() { return None }
+            if let Ok(t) = std::fs::read_to_string(&g) {
+                let to = t.trim().strip_prefix("gitdir:")?.trim().to_string();
+                let i = to.rfind("/.git/worktrees/")?;
+                return Some(to[..i].to_string())
+            }
+            d = d.parent()?;
+        }
+    }
     pub fn create(root: &str, name: &str) -> Result<Worktree, String> { create_for(root, name, "") }
     /// Made for a session (`sid`): on another machine it keeps the session's worktree, so every device has it.
     pub fn create_for(root: &str, name: &str, sid: &str) -> Result<Worktree, String> {

@@ -163,6 +163,16 @@ pub fn settings_json(exe: &str, dir: &Path) -> String {
 }
 
 /// The command line that starts the interactive CLI (run through the login shell, like a terminal tab).
+/// (0.10.0) `cmdline` with each of `names` set again from its copy TERN_SET_<name> right before claude starts (the
+/// copies taken away from claude). Only names, never values, on the command line.
+pub fn set_again<'a>(cmdline: String, names: impl Iterator<Item = &'a str>) -> String {
+    let names: Vec<&str> = names.collect();
+    if names.is_empty() { return cmdline }
+    let exports: String = names.iter().map(|k| format!("export {k}=\"$TERN_SET_{k}\"; ")).collect();
+    let drop: String = names.iter().map(|k| format!("-u TERN_SET_{k} ")).collect();
+    let rest = cmdline.strip_prefix("/usr/bin/env ").map(str::to_string).unwrap_or(cmdline);
+    format!("{exports}/usr/bin/env {drop}{rest}")
+}
 pub fn cli_command(claude: &str, settings: &str, session: &Sess) -> String {
     let mut a: Vec<String> = vec![shq(claude)];
     match &session.resume {
@@ -545,6 +555,11 @@ impl Eng {
             }
         }
         drop(tx);
+        // (0.10.0) the login shell runs the person's own files (.zshrc…) before claude starts, and one that exports
+        // ANTHROPIC_API_KEY, HTTPS_PROXY or CLAUDE_CODE_SHELL_PREFIX would win over the project's account and network
+        // (and the Stream engine would use another account than the CLI one). So each is set again right before claude,
+        // from a copy under a name of Tern's own: only names on the command line, never a value.
+        let cmdline = set_again(cmdline, net_env.iter().chain(tap_env.iter()).map(|(k, _)| k.as_str()));
         let pair = native_pty_system().openpty(PtySize { rows: 45, cols: 140, pixel_width: 0, pixel_height: 0 }).map_err(|e| e.to_string())?;
         let shell = std::env::var("SHELL").unwrap_or_else(|_| if cfg!(target_os = "macos") { "/bin/zsh".into() } else { "/bin/bash".into() });
         let mut cmd = CommandBuilder::new(shell);
@@ -552,7 +567,7 @@ impl Eng {
         cmd.cwd(&s.cwd);
         cmd.env("TERM", "xterm-256color");
         cmd.env("PATH", crate::extras::full_path());
-        for (k, v) in net_env.iter().chain(tap_env.iter()) { cmd.env(k, v); }
+        for (k, v) in net_env.iter().chain(tap_env.iter()) { cmd.env(k, v); cmd.env(format!("TERN_SET_{k}"), v); }
         let mut child = pair.slave.spawn_command(cmd).map_err(|e| format!("Could not start claude: {e}"))?;
         if let Some(pid) = child.process_id() { let _ = fs::write(dir.join("pid"), pid.to_string()); }
         drop(pair.slave);
@@ -1092,6 +1107,17 @@ mod tests {
         assert_eq!(st["tui"], "default", "the classic renderer (the settings file calls it default; \"classic\" is refused and the whole file skipped), so the CLI view scrolls with its own scrollback");
     }
 
+    /// (0.10.0) The person's shell files run before claude in the CLI engine's login shell: one exporting an API key or
+    /// a proxy must not win over the project's account and network.
+    #[test]
+    fn the_projects_variables_win_over_the_persons_shell_files() {
+        let line = set_again("/usr/bin/env -u CLAUDE_CODE_OAUTH_TOKEN /bin/sh -c 'printf \"%s|%s|%s\" \"$ANTHROPIC_API_KEY\" \"$HTTPS_PROXY\" \"$TERN_SET_ANTHROPIC_API_KEY\"'".into(), ["ANTHROPIC_API_KEY", "HTTPS_PROXY"].into_iter());
+        // what a .zshrc would do, then Tern's line
+        let o = std::process::Command::new("/bin/sh").arg("-c").arg(format!("export ANTHROPIC_API_KEY=from-zshrc HTTPS_PROXY=http://theirs; {line}"))
+            .env("TERN_SET_ANTHROPIC_API_KEY", "sk-project").env("TERN_SET_HTTPS_PROXY", "http://127.0.0.1:7").env("CLAUDE_CODE_OAUTH_TOKEN", "x").output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&o.stdout), "sk-project|http://127.0.0.1:7|", "the project's values, and the copies gone");
+        assert!(!line.contains("sk-project"), "never a value on the command line");
+    }
     #[test]
     fn the_tailer_only_returns_complete_lines() {
         let p = std::env::temp_dir().join(format!("tern-tail-{}", nanos()));

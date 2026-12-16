@@ -72,7 +72,8 @@ impl Engines {
             let _ = &cwd;
             // what it wants, typed: a machine of 0.7.0 builds the arguments itself (the line above is for older ones)
             // (0.9.10) the project's own Claude account there, if it chose one (for this session only)
-            let (acct, acct_label, acct_own) = super::accounts::remote_start(&full)?.unwrap_or_default();
+            // (0.10.0) found by the project, not the folder: a worktree session runs outside its project
+            let (acct, acct_label, acct_own) = super::accounts::remote_start(if o2.project.is_empty() { &full } else { &o2.project })?.unwrap_or_default();
             let spec = super::remote::proto::StartSpec { acct, acct_label, acct_own, mode: o2.mode.clone(), model: o2.model.clone().unwrap_or_default(), effort: o2.effort.clone().unwrap_or_default(), resume: o2.resume.clone().unwrap_or_default(), fork: o2.fork, add_dirs: o2.add_dirs.clone(), db_tools: db, chrome: o2.chrome, suggest: o2.suggest, project: super::remote::split(&o2.project).map(|(_, p)| p.to_string()).unwrap_or_default(), title: o2.title.clone(), role: o2.role.clone() };
             return super::remote::session_start_typed(id, &full, args, o2.model.clone().unwrap_or_default(), Some(spec), tx)
         }
@@ -83,9 +84,11 @@ impl Engines {
         let deny = super::remote::host::deny_rules_for(&super::remote::localengine::dir());
         if !deny.is_empty() && !args.iter().any(|a| a == "--settings") { args.push("--settings".into()); args.push(serde_json::json!({ "permissions": { "deny": deny } }).to_string()); }
         // (0.9.6) the project's network goes through a machine: Claude's traffic there (an offline machine: said, not started)
-        let net = super::netvia::claude_env(&o.cwd)?.unwrap_or_default();
+        // (0.10.0) found by the project, not the folder: a worktree session runs outside its project
+        let at = if o.project.is_empty() { o.cwd.as_str() } else { o.project.as_str() };
+        let net = super::netvia::claude_env(at)?.unwrap_or_default();
         // (0.9.9) the project's Claude account (a key or token it chose): exactly that one (a removed one: said, not started)
-        let (acct, acct_gone) = super::accounts::session_env(&o.cwd)?;
+        let (acct, acct_gone) = super::accounts::session_env(at)?;
         let mut cmd = Command::new(crate::backend::claude_bin());
         for k in acct_gone { cmd.env_remove(k); }
         let mut child: Child = cmd.args(args).current_dir(&o.cwd).env("PATH", path).env("TERN_SESSION_MODEL", o.model.clone().unwrap_or_default()).envs(STREAM_ENV).envs(net).envs(acct)

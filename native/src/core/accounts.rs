@@ -14,14 +14,16 @@ pub fn set_all(v: impl IntoIterator<Item = (String, String)>) {
 }
 /// The account of the project that holds `dir` ("" or None: this Mac's own sign-in).
 pub fn choice_for(dir: &str) -> Option<String> {
+    let r = root_for(dir)?;
     let g = MAP.lock().unwrap_or_else(|e| e.into_inner());
-    let d = dir.trim_end_matches('/');
-    g.as_ref()?.iter().filter(|(r, _)| d == r.as_str() || d.starts_with(&format!("{r}/"))).max_by_key(|(r, _)| r.len()).map(|(_, n)| n.clone()).filter(|n| !n.is_empty())
+    g.as_ref()?.get(&r).cloned().filter(|n| !n.is_empty())
 }
+/// The project `dir` is in (the longest root that holds it); (0.10.0) a worktree session's folder (in
+/// ~/.tern/worktrees) is in its project.
 fn root_for(dir: &str) -> Option<String> {
-    let g = MAP.lock().unwrap_or_else(|e| e.into_inner());
-    let d = dir.trim_end_matches('/');
-    g.as_ref()?.keys().filter(|r| d == r.as_str() || d.starts_with(&format!("{r}/"))).max_by_key(|r| r.len()).cloned()
+    let find = |d: &str| { let g = MAP.lock().unwrap_or_else(|e| e.into_inner()); let d = d.trim_end_matches('/');
+        g.as_ref()?.keys().filter(|r| d == r.as_str() || d.starts_with(&format!("{r}/"))).max_by_key(|r| r.len()).cloned() };
+    find(dir).or_else(|| crate::core::remote::wt::main_root(dir).and_then(|r| find(&r)))
 }
 /// (0.9.10) Projects on other machines that chose their own account: root ("id:/path") → "" for that machine's own
 /// sign-in, or a key's or token's name. Not listed: the machine's choice for this device.
@@ -94,6 +96,22 @@ mod tests {
         assert_eq!(super::session_env(&r("own")).unwrap().0.len(), 0, "the project's own settings win");
         let e = super::session_env(&r("plain")).unwrap_err();
         assert!(e.contains("Gone") && e.contains("does not start on another account"), "{e}");
+        super::set_all([]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+    /// (0.10.0) A worktree session runs in ~/.tern/worktrees, outside its project: it still has its project's account
+    /// and network (they were lost: this Mac's sign-in and network, while the chip said the project's).
+    #[test]
+    fn a_worktree_session_has_its_projects_account_and_network() {
+        let d = std::env::temp_dir().join(format!("tern-acct-wt-{}", std::process::id())); let _ = std::fs::remove_dir_all(&d);
+        let proj = d.join("shop"); let wt = d.join("worktrees/shop-w1");
+        std::fs::create_dir_all(proj.join(".git/worktrees/w1")).unwrap(); std::fs::create_dir_all(wt.join("src")).unwrap();
+        std::fs::write(wt.join(".git"), format!("gitdir: {}/.git/worktrees/w1\n", proj.display())).unwrap();
+        let root = proj.to_string_lossy().to_string();
+        assert_eq!(crate::core::remote::wt::main_root(&wt.join("src").to_string_lossy()).as_deref(), Some(root.as_str()));
+        assert!(crate::core::remote::wt::main_root(&root).is_none(), "the project itself is no worktree");
+        super::set_all([(root.clone(), "Work".to_string())]);
+        assert_eq!(super::choice_for(&wt.to_string_lossy()).as_deref(), Some("Work"));
         super::set_all([]);
         let _ = std::fs::remove_dir_all(&d);
     }

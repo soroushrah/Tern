@@ -36,9 +36,10 @@ pub fn set_all(v: impl IntoIterator<Item = (String, NetVia)>) {
 }
 /// The choice of the project that holds `dir` (its folder or one inside it; the longest match).
 pub fn for_dir(dir: &str) -> Option<NetVia> {
-    let g = MAP.lock().unwrap_or_else(|e| e.into_inner());
-    let d = dir.trim_end_matches('/');
-    g.as_ref()?.iter().filter(|(r, _)| d == r.as_str() || d.starts_with(&format!("{r}/"))).max_by_key(|(r, _)| r.len()).map(|(_, n)| n.clone())
+    // (0.10.0) a worktree session (in ~/.tern/worktrees) has its project's network
+    let find = |d: &str| { let g = MAP.lock().unwrap_or_else(|e| e.into_inner()); let d = d.trim_end_matches('/');
+        g.as_ref()?.iter().filter(|(r, _)| d == r.as_str() || d.starts_with(&format!("{r}/"))).max_by_key(|(r, _)| r.len()).map(|(_, n)| n.clone()) };
+    find(dir).or_else(|| crate::core::remote::wt::main_root(dir).and_then(|r| find(&r)))
 }
 fn shown(v: &NetVia) -> String { if v.name.is_empty() { crate::core::remote::short(&v.machine) } else { v.name.clone() } }
 /// The machine's proxy on this computer (127.0.0.1:port), when the machine is online; else why not, in plain words.
