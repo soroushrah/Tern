@@ -229,6 +229,10 @@ async fn once(inner: &Arc<LInner>) -> Result<(), Fail> {
     let again: Vec<(String, u64)> = inner.sess.lock().unwrap().iter().map(|(k, v)| (k.clone(), *v)).collect();
     let (via, rtt) = super::lan::describe(&conn);
     let _ = inner.state.send_replace(LinkState::Online { host, home, version: host_version, via, rtt });
+    // (0.10.0) this device's own Claude account for each of its projects there: the machine keeps them, so what it
+    // starts by itself (automations, team tasks, a session after it restarted) uses them too
+    if let Some(args) = crate::core::accounts::remote_payload(&inner.target.id.to_string()) {
+        let i4 = inner.clone(); tokio::spawn(async move { let _ = call(&i4, Op::Call { f: "my_projects".into(), args }).await; }); }
     // how it reaches the other Mac (relay, or direct once the Macs found a way): shown in the globe menu
     let (c2, i3) = (conn.clone(), inner.clone());
     let paths = tokio::spawn(async move {

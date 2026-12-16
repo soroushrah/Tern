@@ -29,7 +29,37 @@ fn root_for(dir: &str) -> Option<String> {
 /// sign-in, or a key's or token's name. Not listed: the machine's choice for this device.
 static REMOTE: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
 pub fn set_remote(v: impl IntoIterator<Item = (String, String)>) {
-    *REMOTE.lock().unwrap_or_else(|e| e.into_inner()) = Some(v.into_iter().map(|(r, n)| (r.trim_end_matches('/').to_string(), n)).collect());
+    let new: HashMap<String, String> = v.into_iter().map(|(r, n)| (r.trim_end_matches('/').to_string(), n)).collect();
+    let old = REMOTE.lock().unwrap_or_else(|e| e.into_inner()).replace(new.clone()).unwrap_or_default();
+    // (0.10.0) the machines whose projects' choices changed get them at once (they keep them: the destination does the work)
+    let mut machines: Vec<String> = old.keys().chain(new.keys()).filter(|r| old.get(*r) != new.get(*r)).filter_map(|r| crate::core::remote::split(r).map(|(id, _)| id.to_string())).collect();
+    machines.sort(); machines.dedup();
+    // (This Mac's engine reaches no machine: the window tells them)
+    if machines.is_empty() || cfg!(test) || crate::core::remote::localengine::is_engine_process() { return }
+    std::thread::spawn(move || { for id in machines {
+        let Some(args) = remote_payload(&id) else { continue };
+        if crate::core::remote::link(&id).is_ok_and(|l| l.state().online()) { let _ = crate::core::remote::call(&crate::core::remote::join(&id, "/"), "my_projects", args); }
+    } });
+}
+/// (0.10.0) Whether the person keeps their key on each machine (Settings → Remote access): a project's key is kept
+/// there only then.
+static KEEP: Mutex<Option<HashMap<String, bool>>> = Mutex::new(None);
+pub fn set_keep(v: impl IntoIterator<Item = (String, bool)>) { *KEEP.lock().unwrap_or_else(|e| e.into_inner()) = Some(v.into_iter().collect()); }
+/// (0.10.0) What a machine is told of this device's projects there (`my_projects`): each one with its own account,
+/// root → {key, label} or {own: true}. None: this Tern has no window's choices (nothing to say).
+pub fn remote_payload(machine: &str) -> Option<serde_json::Value> {
+    let g = REMOTE.lock().unwrap_or_else(|e| e.into_inner());
+    let m = g.as_ref()?;
+    let mut projects = serde_json::Map::new();
+    for (r, name) in m.iter() {
+        let Some((id, path)) = crate::core::remote::split(r) else { continue };
+        if id != machine { continue }
+        // a key that is gone is not sent (a start says so on this device, never another account)
+        let v = if name.is_empty() { serde_json::json!({ "own": true }) } else { match crate::core::claude_keys::get(name) { Some(k) => serde_json::json!({ "key": k, "label": name }), None => continue } };
+        projects.insert(path.trim_end_matches('/').to_string(), v);
+    }
+    let keep = KEEP.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|k| k.get(machine).copied()).unwrap_or(false);
+    Some(serde_json::json!({ "projects": projects, "keep": keep }))
 }
 /// For a session started on another machine in `dir`: (the key or token, its name, the machine's own sign-in), or None
 /// for the machine's choice. A chosen key that is gone: why, never another account.
@@ -58,6 +88,7 @@ fn sync_lists(settings: &crate::core::store::Settings, projects: impl Iterator<I
         .chain(extra.iter().filter(|r| !crate::core::remote::is_remote(r)).map(|r| (r.clone(), None, None, false)));
     crate::core::netvia::set_all(local().filter(|p| !p.3).filter_map(|(r, n, _, _)| match n { Some(n) if n.machine.is_empty() => None, Some(n) => Some(n), None => def.clone() }.map(|n| (r, n))));
     set_all(local().map(|(r, _, k, _)| (r, k.unwrap_or_else(|| settings.claude_local.clone()))));
+    set_keep(settings.remote_macs.iter().map(|m| (m.id.clone(), m.keep_key)));
     set_remote(projects.iter().filter(|p| crate::core::remote::is_remote(&p.0)).filter_map(|p| p.2.clone().map(|k| (p.0.clone(), k))));
 }
 /// In This Mac's engine: read the windows' saved choices again when they changed (at most every 20 s). `roots`: the
@@ -116,9 +147,9 @@ pub fn session_env(dir: &str) -> Result<(Vec<(String, String)>, Vec<&'static str
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     /// the project → account map is one for the whole program: tests that set it take turns
-    static MAP_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    pub(crate) static MAP_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
     #[test]
     fn a_projects_account_is_found_and_its_own_settings_win() {
         let _g = MAP_TEST.lock().unwrap_or_else(|e| e.into_inner());

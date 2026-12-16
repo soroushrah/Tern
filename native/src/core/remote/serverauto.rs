@@ -80,7 +80,7 @@ pub fn acting(inner: &Inner, a: &Automation) -> String {
     if a.by_owner && !a.by_id.is_empty() && !host::is_trusted(inner, &a.by_id) { if let Some(o) = host::owner_device(inner) { return o } }
     a.by_id.clone()
 }
-fn account(inner: &Inner, a: &Automation) -> Result<(Vec<(String, String)>, bool), String> { host::cred_pairs(inner, &acting(inner, a)) }
+fn account(inner: &Inner, a: &Automation, root: &str) -> Result<(Vec<(String, String)>, bool), String> { host::cred_pairs(inner, &acting(inner, a), root) }
 /// The day an automation's cap counts in (its own zone).
 fn cap_day(a: &Automation, now: u64) -> u64 { local_in(&a.tz, now).1 }
 /// Over its cost cap today: it waits for tomorrow (in its own zone).
@@ -111,7 +111,7 @@ impl Calling { fn new() -> Self { CALLS.fetch_add(1, std::sync::atomic::Ordering
 impl Drop for Calling { fn drop(&mut self) { CALLS.fetch_sub(1, std::sync::atomic::Ordering::SeqCst); } }
 /// A Claude call of an automation: its account, its cost counted (and the day's cap).
 fn claude(inner: &Inner, root: &str, a: &Automation, rid: Option<&str>, prompt: &str, model: Option<&str>, limit: u64, tools: &au::Tools) -> Result<String, String> {
-    let (env, only) = account(inner, a)?;
+    let (env, only) = account(inner, a, root)?;
     let _c = Calling::new();
     let (text, cost) = au::claude_call_with(prompt, model, root, limit, &env, only, tools)?;
     add_cost(inner, root, &a.id, rid, cost);

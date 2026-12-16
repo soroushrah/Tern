@@ -664,7 +664,7 @@ pub fn tick(inner: &Arc<Inner>) {
                 write(&p, &mcp_config_with(&host::own_exe_pub(), std::slice::from_ref(&c), &|id| new_pass(&base(inner), id)));
                 let reads: Vec<String> = c.reads.iter().map(|x| format!("mcp__{}__{x}", slug(&c.name))).collect();
                 let tools = crate::core::automation::Tools::Mcp { config: p.to_string_lossy().to_string(), reads };
-                let (env, only) = match host::cred_pairs(inner, &a.by) { Ok(x) => x, Err(e) => { update(inner, &a.id, |x| x.last_error = e); continue } };
+                let (env, only) = match host::cred_pairs(inner, &a.by, &a.root) { Ok(x) => x, Err(e) => { update(inner, &a.id, |x| x.last_error = e); continue } };
                 let looked = crate::core::automation::claude_call_with(&crate::core::automation::watch_prompt(&a.look), None, &a.root, 300, &env, only, &tools);
                 if let Ok((_, cost)) = &looked { add_look_cost(inner, &a.id, *cost); }
                 match looked.and_then(|(text, _)| crate::core::automation::watch_items(&text)) {

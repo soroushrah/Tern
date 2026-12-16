@@ -183,7 +183,7 @@ pub async fn forward(v: &NetVia, host: &str, port: u16) -> Result<Forward, Strin
     });
     Ok(Forward { port: lp, stop: tx })
 }
-#[cfg(test)] thread_local! { static ENGINE_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+#[cfg(test)] thread_local! { pub(crate) static ENGINE_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
 fn in_engine() -> bool {
     #[cfg(test)] if ENGINE_TEST.with(|c| c.get()) { return true }
     crate::core::remote::localengine::is_engine_process()

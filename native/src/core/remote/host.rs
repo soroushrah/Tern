@@ -241,6 +241,8 @@ pub struct Inner {
     keys: Mutex<HashMap<String, String>>,
     /// (0.7.5) the name each device gave its key ("Work client"): said with the session's account
     key_names: Mutex<HashMap<String, String>>,
+    /// (0.10.0) each device's own Claude account for its projects here: device → project root → choice
+    proj_accts: Mutex<HashMap<String, HashMap<String, ProjAcct>>>,
     claude: String,
     name: String,
     me: String,
@@ -259,8 +261,8 @@ impl Host {
     /// Serve on this endpoint (its ALPN list must include ALPN while access is on).
     pub fn start(ep: iroh::Endpoint, dir: PathBuf, claude: String, name: String, ui: impl Fn(HostEv) + Send + Sync + 'static) -> Host {
         let cfg = HostCfg::load_in(&dir);
-        let inner = Arc::new(Inner { dir, cfg: Mutex::new(cfg), ui: Box::new(ui), asks: Default::default(), next: AtomicU64::new(1), sess: Default::default(), tabs: Default::default(), keys: Default::default(), key_names: Default::default(), claude, name, me: ep.id().to_string(), guests: Default::default(), peer_caps: Default::default() });
-        load_kept_keys(&inner);
+        let inner = Arc::new(Inner { dir, cfg: Mutex::new(cfg), ui: Box::new(ui), asks: Default::default(), next: AtomicU64::new(1), sess: Default::default(), tabs: Default::default(), keys: Default::default(), key_names: Default::default(), proj_accts: Default::default(), claude, name, me: ep.id().to_string(), guests: Default::default(), peer_caps: Default::default() });
+        load_kept_keys(&inner); load_proj_accts(&inner);
         // (0.8.1) before anything is served: the connectors' secrets of before become variables, and the connectors
         // of before stay approved as they are (one saved a moment later is not approved with them)
         super::vars::migrate(&super::serverauto2::agents_dir(&inner)); super::serverauto2::approve_old(&inner);
@@ -499,15 +501,16 @@ async fn handle(inner: &Arc<Inner>, guest: &str, no: u64, tx: &mpsc::UnboundedSe
             // its count of whole messages goes on from what the list has (devices compare it to know what they missed)
             let base = reg_load(&inner.dir).into_iter().find(|e| e.sid == sid).map(|e| e.rev).unwrap_or(0);
             // (0.9.10) the project's own account, when the device sends one (else the machine's choice for this device)
-            let cred = match opts.as_ref() {
-                Some(o) if !o.acct.trim().is_empty() => { let name = inner.cfg.lock().unwrap().trusted.iter().find(|t| t.id == guest).map(|t| t.name.clone()).unwrap_or_default(); Cred::Key(o.acct.trim().to_string(), format!("{name}'s key ({})", o.acct_label)) }
-                Some(o) if o.acct_own => { let c = inner.cfg.lock().unwrap(); if !c.server || c.is_owner(guest) { Cred::Login } else { return Err("This machine's own Claude sign-in is its owner's: choose one of your keys or tokens for this project".into()) } }
-                _ => cred_for(inner, guest)?,
-            };
-            if matches!(opts.as_ref(), Some(o) if !o.acct.trim().is_empty() || o.acct_own) { SESS_CRED.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(sid.clone(), cred.clone()); }
-            else if let Some(m) = SESS_CRED.lock().unwrap_or_else(|e| e.into_inner()).as_mut() { m.remove(&sid); }
+            // (0.10.0) kept here for the project (the device's choice lives on the machine: its automations, team tasks
+            // and a start after a restart use it too, with no device connected)
+            let proj = opts.as_ref().map(|o| o.project.trim_end_matches('/').to_string()).filter(|p| p.starts_with('/') && !p.split('/').any(|c| c == "..")).unwrap_or_else(|| cwd.trim_end_matches('/').to_string());
+            if let Some(o) = opts.as_ref() {
+                let choice = if !o.acct.trim().is_empty() { Some(ProjAcct { key: o.acct.trim().to_string(), label: o.acct_label.clone(), own: false, ..Default::default() }) } else if o.acct_own { Some(ProjAcct { own: true, ..Default::default() }) } else { None };
+                set_proj_acct(inner, guest, &proj, choice);
+            }
+            let cred = cred_for_project(inner, guest, &proj)?;
             let account = match &cred { Cred::Key(_, who) => who.clone(), Cred::Login => "the server's login".to_string() };
-            spawn_claude(inner, &sid, &sid, &args, &cwd, &model, no, tx, base, &cred)?;
+            spawn_claude(inner, &sid, &sid, &args, &cwd, &model, no, tx, base, &cred, &proj)?;
             let epoch = inner.sess.lock().unwrap().get_mut(&sid).map(|s| { s.last_writer = Some(no); s.epoch }).unwrap_or(0);
             let by = inner.guests.lock().unwrap().get(&no).map(|g| g.0.clone()).unwrap_or_default();
             let (now, effort, mode) = match &opts { Some(o) => (now_ms(), o.effort.clone(), o.mode.clone()), None => (now_ms(), arg_after(&args, "--effort"), if args.iter().any(|a| a == "--dangerously-skip-permissions") { "bypassPermissions".into() } else { arg_after(&args, "--permission-mode") }) };
@@ -724,6 +727,9 @@ async fn handle(inner: &Arc<Inner>, guest: &str, no: u64, tx: &mpsc::UnboundedSe
         }
         Op::Call { f, args } if f == "my_zone" => { set_zone(inner, guest, args["tz"].as_str().unwrap_or("")); json!(true) }
         // (0.9.10) which Claude account this device's sessions use here, as this machine decides it (the chip shows this)
+        // (0.10.0) the device's own Claude account for each of its projects here (sent when they change and when it
+        // connects): the machine uses them for what it starts by itself
+        Op::Call { f, args } if f == "my_projects" => { set_proj_accts(inner, guest, &args["projects"], args["keep"] == true); json!(true) }
         Op::Call { f, .. } if f == "my_account" => match cred_for(inner, guest) {
             Ok(Cred::Key(_, label)) => json!({ "kind": "key", "label": label }),
             Ok(Cred::Login) => json!({ "kind": "login" }),
@@ -1046,20 +1052,78 @@ pub(crate) fn end_session(inner: &Arc<Inner>, key: &str, sid: &str, skip: Option
     if key == sid { let (i, s2) = (inner.clone(), sid.to_string()); std::thread::spawn(move || super::serverteam::session_stopped(&i, &s2)); }
 }
 /// This device's sessions whose Claude runs now on another account than the one it would start with: (sid, title).
-fn stale_sessions(inner: &Inner, device: &str) -> Vec<(String, String)> {
-    let want = match cred_for(inner, device) { Ok(Cred::Key(_, who)) => who, Ok(Cred::Login) => "the server's login".to_string(), Err(_) => return vec![] };
+/// (0.10.0) Each against its own project's account: one on the project's own key is not stale (it was restarted after
+/// every key change, interrupting its turn).
+pub(crate) fn stale_sessions(inner: &Inner, device: &str) -> Vec<(String, String)> {
     let reg = reg_load(&inner.dir);
-    let m = inner.sess.lock().unwrap();
-    reg.into_iter().filter(|e| e.by_id == device && !e.account.is_empty() && e.account != want && m.get(&e.sid).is_some_and(|s| !s.done && s.pty.is_none())).map(|e| (e.sid, if e.title.is_empty() { "a session".into() } else { e.title })).collect()
+    let running: Vec<RegEntry> = { let m = inner.sess.lock().unwrap(); reg.into_iter().filter(|e| e.by_id == device && !e.account.is_empty() && m.get(&e.sid).is_some_and(|s| !s.done && s.pty.is_none())).collect() };
+    running.into_iter().filter(|e| match cred_for_project(inner, device, &proj_of(e)) { Ok(c) => c.said() != e.account, Err(_) => false }).map(|e| (e.sid, if e.title.is_empty() { "a session".into() } else { e.title })).collect()
 }
+/// A session's project here (a worktree session runs in another folder).
+fn proj_of(e: &RegEntry) -> String { if e.project.is_empty() { e.cwd.clone() } else { e.project.clone() } }
 /// The credential Claude starts with: a device's own API key, the company key, or the machine's own login (only for
 /// its owner's devices: one person's subscription is not shared).
 #[derive(Clone)]
 pub(crate) enum Cred { Key(String, String), Login }
+impl Cred { /** whose account, as said to people (the session list's "account") */ fn said(&self) -> String { match self { Cred::Key(_, who) => who.clone(), Cred::Login => "the server's login".to_string() } } }
 pub const COMPANY_KEY: &str = "tern-server-company-claude-key";
 pub fn company_key() -> Option<String> { crate::core::db::keychain::get(COMPANY_KEY).filter(|k| !k.trim().is_empty()) }
-/// (0.9.10) A session's own account (its project chose one): kept in memory only, for starting it again.
-static SESS_CRED: Mutex<Option<HashMap<String, Cred>>> = Mutex::new(None);
+/// (0.10.0) A device's own choice of Claude account for one of its projects on this machine (Tern's "Claude
+/// account…" of a remote project): a key or token with its name, or this machine's own sign-in. Kept here so what the
+/// machine starts by itself for that project (automations, team tasks, a session after a restart) uses it, with no
+/// device connected. Saved in agents/project-accounts.json (0600): the key itself only when the person keeps their key
+/// on this machine (else only its name, and a start says it waits for the device rather than using another account).
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize, PartialEq)]
+pub(crate) struct ProjAcct { #[serde(default, skip_serializing_if = "String::is_empty")] pub key: String, #[serde(default)] pub label: String, #[serde(default)] pub own: bool, #[serde(default)] pub keep: bool }
+fn proj_accts_path(inner: &Inner) -> PathBuf { inner.dir.join("agents").join("project-accounts.json") }
+pub(crate) fn load_proj_accts(inner: &Inner) {
+    let v: HashMap<String, HashMap<String, ProjAcct>> = std::fs::read(proj_accts_path(inner)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    *inner.proj_accts.lock().unwrap() = v;
+}
+fn save_proj_accts(inner: &Inner) {
+    let v: HashMap<String, HashMap<String, ProjAcct>> = inner.proj_accts.lock().unwrap().iter().map(|(d, m)| (d.clone(), m.iter().map(|(r, a)| (r.clone(), ProjAcct { key: if a.keep { a.key.clone() } else { String::new() }, ..a.clone() })).collect())).collect();
+    super::auth::write_private(&proj_accts_path(inner), &serde_json::to_string(&v).unwrap_or_default());
+}
+/// Set (or clear) a device's choice for one project; `keep` comes from what the device said before.
+fn set_proj_acct(inner: &Inner, device: &str, root: &str, choice: Option<ProjAcct>) {
+    if device.is_empty() || root.is_empty() { return }
+    let root = root.trim_end_matches('/').to_string();
+    let changed = { let mut g = inner.proj_accts.lock().unwrap(); let m = g.entry(device.to_string()).or_default();
+        // kept on this machine when the person keeps their key here (Settings → Remote access)
+        let keep = m.values().any(|a| a.keep) || std::fs::read(kept_keys_path(inner)).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok()).is_some_and(|v| v[device].is_object());
+        match choice { Some(c) => { let c = ProjAcct { keep: c.keep || keep, ..c }; let was = m.insert(root, c.clone()); was.as_ref() != Some(&c) } None => m.remove(&root).is_some() } };
+    if changed { save_proj_accts(inner); }
+}
+/// (0.10.0) `my_projects`: every project choice of a device at once (it sends them when they change and when it
+/// connects): root → {key, label} or {own: true}; a project left out follows the machine's choice for the device.
+fn set_proj_accts(inner: &Inner, device: &str, list: &serde_json::Value, keep: bool) {
+    if device.is_empty() { return }
+    let mut m: HashMap<String, ProjAcct> = HashMap::new();
+    if let Some(o) = list.as_object() { for (r, x) in o.iter().take(2000) {
+        let r = r.trim_end_matches('/'); if !r.starts_with('/') || r.split('/').any(|c| c == "..") { continue }
+        let key = x["key"].as_str().unwrap_or("").trim().to_string(); let own = x["own"] == true;
+        if key.is_empty() && !own { continue }
+        let label: String = x["label"].as_str().unwrap_or("").chars().filter(|c| !c.is_control()).take(40).collect();
+        m.insert(r.to_string(), ProjAcct { key, label, own, keep });
+    } }
+    let changed = { let mut g = inner.proj_accts.lock().unwrap(); let was = g.insert(device.to_string(), m.clone()); was.unwrap_or_default() != m };
+    if changed { save_proj_accts(inner); }
+}
+/// The account a device's Claude starts with in a folder here: its own choice for the project that holds it (the
+/// longest root; a worktree is in its project), else the machine's choice for the device. A key not kept here that
+/// the machine forgot (it restarted): why, never another account.
+pub(crate) fn cred_for_project(inner: &Inner, device: &str, dir: &str) -> Result<Cred, String> {
+    let find = |d: &str| { let g = inner.proj_accts.lock().unwrap(); let d = d.trim_end_matches('/');
+        g.get(device)?.iter().filter(|(r, _)| d == r.as_str() || d.starts_with(&format!("{r}/"))).max_by_key(|(r, _)| r.len()).map(|(_, a)| a.clone()) };
+    let Some(a) = find(dir).or_else(|| super::wt::main_root(dir).and_then(|r| find(&r))) else { return cred_for(inner, device) };
+    if a.own {
+        let c = inner.cfg.lock().unwrap();
+        return if !c.server || c.is_owner(device) { Ok(Cred::Login) } else { Err("This machine's own Claude sign-in is its owner's: choose one of your keys or tokens for this project".into()) }
+    }
+    let name = inner.cfg.lock().unwrap().trusted.iter().find(|t| t.id == device).map(|t| t.name.clone()).unwrap_or_default();
+    if a.key.is_empty() { return Err(format!("This project's Claude account \"{}\" is sent by {}'s Tern, and this machine restarted since: it starts when that Tern connects (or keep your key on this machine). It does not start on another account by itself.", a.label, if name.is_empty() { "the person" } else { &name })) }
+    Ok(Cred::Key(a.key, format!("{name}'s key ({})", a.label)))
+}
 fn cred_for(inner: &Inner, device: &str) -> Result<Cred, String> {
     let name = inner.cfg.lock().unwrap().trusted.iter().find(|t| t.id == device).map(|t| t.name.clone()).unwrap_or_default();
     if let Some(k) = inner.keys.lock().unwrap().get(device).cloned() {
@@ -1081,16 +1145,32 @@ fn cred_env(cmd: &mut std::process::Command, c: &Cred) {
         Cred::Login => {}
     }
 }
+/// (0.10.0) What a Claude started here for `proj` gets from the window's own choices: only in This Mac's engine (it
+/// works for that Mac's window), only on the Mac's own sign-in (a device's key stays that device's), and never on
+/// another machine for a device (a device's sessions there use that machine's own network, as its chats do).
+#[cfg(test)] thread_local! { pub(crate) static ENGINE_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+fn in_engine() -> bool {
+    #[cfg(test)] if ENGINE_TEST.with(|c| c.get()) { return true }
+    super::localengine::is_engine_process()
+}
+#[allow(clippy::type_complexity)]
+pub(crate) fn local_choices(cred: &Cred, proj: &str) -> Result<(Vec<(String, String)>, Vec<(String, String)>, Vec<&'static str>), String> {
+    if !in_engine() || !matches!(cred, Cred::Login) || proj.is_empty() { return Ok((vec![], vec![], vec![])) }
+    let net = crate::core::netvia::claude_env(proj)?.unwrap_or_default();
+    let (acct, gone) = crate::core::accounts::session_env(proj)?;
+    Ok((net, acct, gone))
+}
 /// Whether a session runs (or would start) on the machine's own Claude login: its owner's account.
 pub(crate) fn uses_owner_login(inner: &Inner, sid: &str) -> bool {
     if !inner.cfg.lock().unwrap().server { return false }
     let Some(e) = reg_load(&inner.dir).into_iter().find(|e| e.sid == sid) else { return false };
     if !e.account.is_empty() && inner.sess.lock().unwrap().get(sid).is_some_and(|s| !s.done) { return e.account == "the server's login" }
-    matches!(cred_for(inner, &e.by_id), Ok(Cred::Login))
+    matches!(cred_for_project(inner, &e.by_id, &proj_of(&e)), Ok(Cred::Login))
 }
 /// A one-off Claude call's account (an automation's): the environment to set, and whether to take out the rest.
-pub(crate) fn cred_pairs(inner: &Inner, device: &str) -> Result<(Vec<(String, String)>, bool), String> {
-    match cred_for(inner, device)? { Cred::Key(k, _) => Ok((crate::core::claude_keys::env_for(&k).0, true)), Cred::Login => Ok((vec![], false)) }
+/// (0.10.0) For its project (`root`): the device's own choice for it, as its sessions get.
+pub(crate) fn cred_pairs(inner: &Inner, device: &str, root: &str) -> Result<(Vec<(String, String)>, bool), String> {
+    match cred_for_project(inner, device, root)? { Cred::Key(k, _) => Ok((crate::core::claude_keys::env_for(&k).0, true)), Cred::Login => Ok((vec![], false)) }
 }
 /// A command in a terminal tab of this machine (an automation's Run task step): its title.
 pub(crate) fn run_tab(inner: &Arc<Inner>, root: &str, title: &str, cmd: &str) -> Result<String, String> { srv_run(inner, root, title, cmd).map(|t| t.title) }
@@ -1126,7 +1206,7 @@ pub(crate) fn reg_take_over(inner: &Inner, sid: &str, by: &str) {
     if e.by_id == by || (is_trusted(inner, &e.by_id) && !e.by_id.is_empty()) { return }
     reg_touch(inner, sid, |e| e.by_id = by.to_string());
 }
-pub(crate) fn can_start(inner: &Inner, sid: &str) -> Result<(), String> { let by = reg_load(&inner.dir).into_iter().find(|e| e.sid == sid).map(|e| e.by_id).unwrap_or_default(); cred_for(inner, &by).map(|_| ()) }
+pub(crate) fn can_start(inner: &Inner, sid: &str) -> Result<(), String> { match reg_load(&inner.dir).into_iter().find(|e| e.sid == sid) { Some(e) => cred_for_project(inner, &e.by_id, &proj_of(&e)).map(|_| ()), None => cred_for(inner, "").map(|_| ()) } }
 /// Interrupt a session's turn (as Esc does).
 pub(crate) fn interrupt(inner: &Inner, sid: &str) {
     let line = serde_json::json!({"type": "control_request", "request_id": format!("tern-int-{}", now_ms()), "request": {"subtype": "interrupt"}}).to_string();
@@ -1193,11 +1273,11 @@ pub(crate) fn start_session(inner: &Arc<Inner>, sid: &str) -> Result<(), String>
     // Claude's browser here also for sessions the machine starts itself (automations, team tasks): no laptop needed
     if crate::core::browser::enabled() && crate::core::browser::installed() { args = crate::core::browser::with_browser(args); }
     let (tx, _) = mpsc::unbounded_channel::<Msg>();
-    // (0.9.10) its project's own account when it had one (kept in memory), else the machine's choice for its device
-    let own = SESS_CRED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(sid).cloned());
-    let cred = match own { Some(c) => c, None => cred_for(inner, &e.by_id)? };
+    // (0.9.10) its project's own account when it had one, else the machine's choice for its device; (0.10.0) the choice
+    // of the device that started it, kept on this machine (it survives a restart; was in memory only)
+    let cred = cred_for_project(inner, &e.by_id, &proj_of(&e))?;
     let account = match &cred { Cred::Key(_, who) => who.clone(), Cred::Login => "the server's login".to_string() };
-    spawn_claude(inner, sid, sid, &args, &e.cwd, &e.model, 0, &tx, e.rev, &cred)?;
+    spawn_claude(inner, sid, sid, &args, &e.cwd, &e.model, 0, &tx, e.rev, &cred, &proj_of(&e))?;
     reg_touch(inner, sid, |x| x.account = account);
     if let Some(s) = inner.sess.lock().unwrap().get_mut(sid) { s.sinks.clear(); }
     Ok(())
@@ -1464,13 +1544,18 @@ pub fn guard_args(inner: &Inner, mut args: Vec<String>) -> Vec<String> {
     }
     args
 }
-fn spawn_claude(inner: &Arc<Inner>, key: &str, sid: &str, args: &[String], cwd: &str, model: &str, no: u64, tx: &mpsc::UnboundedSender<Msg>, base_rev: u64, cred: &Cred) -> Result<(), String> {
+fn spawn_claude(inner: &Arc<Inner>, key: &str, sid: &str, args: &[String], cwd: &str, model: &str, no: u64, tx: &mpsc::UnboundedSender<Msg>, base_rev: u64, cred: &Cred, proj: &str) -> Result<(), String> {
     use std::process::{Command, Stdio};
     let path = format!("{}:/opt/homebrew/bin:/usr/local/bin", std::env::var("PATH").unwrap_or_default());
     let args = guard_args(inner, with_own_exe(args));
+    // (0.10.0) This Mac's engine (the window's automations and team tasks): the project's network and Claude account
+    // as the window chose them, the same as its Decide and Act steps (they ran on this Mac's sign-in and network)
+    let (net, acct, gone) = local_choices(cred, proj)?;
     forget_ended(inner);
     let claude = if std::path::Path::new(&inner.claude).exists() { inner.claude.clone() } else { crate::backend::claude_bin() };
     let mut cmd = Command::new(&claude); cred_env(&mut cmd, cred);
+    for k in gone { cmd.env_remove(k); }
+    cmd.envs(net).envs(acct);
     let mut child = cmd.args(&args).current_dir(cwd).env("PATH", path).env("TERN_SESSION_MODEL", model).envs(crate::core::engine::STREAM_ENV)
         .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| if !std::path::Path::new(cwd).is_dir() { format!("The folder {cwd} is not there on {} (moved or deleted?)", inner.name) } else { format!("Could not start claude on {}: {e}", inner.name) })?;
     let pid = child.id();
