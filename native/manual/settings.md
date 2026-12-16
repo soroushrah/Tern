@@ -178,7 +178,8 @@ Settings → Claude starts with **Account**:
 A project chooses its own with right-click its tab → "Claude account…" (or Find Action "Project Claude Account… (this
 project's Claude account)", or a tap on the account chip in the Claude panel): "Same as all projects (…)", "This Mac's
 sign-in", or a key/token; Save restarts its Claude sessions. The key goes only to that project's Claude sessions and
-automations (CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: the commands Claude runs never see it), never to its terminals. A
+automations (Tern's shell wrapper takes it away from the commands Claude runs; 0.10.0: no longer Claude Code's scrub switch,
+which forced every session to the "default" permission mode), never to its terminals. A
 project whose own `.claude/settings*.json` sets an account (env ANTHROPIC_API_KEY / CLAUDE_CODE_OAUTH_TOKEN /
 ANTHROPIC_AUTH_TOKEN, or apiKeyHelper) keeps it: Tern says so and does not set one. A chosen key that is no longer on
 this Mac: the session does not start ("…It does not start on another account by itself."). Other machines' accounts are in Settings → Remote access → "Claude account on other machines" (0.9.10: every machine,

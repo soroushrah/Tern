@@ -103,6 +103,28 @@ mod tests {
         assert!(set.contains(&("CLAUDE_CODE_OAUTH_TOKEN".into(), "sk-ant-oat01-abc".into())) && gone.contains(&"ANTHROPIC_API_KEY"));
         let (set, gone) = crate::core::claude_keys::env_for(" sk-ant-api03-xyz ");
         assert!(set.contains(&("ANTHROPIC_API_KEY".into(), "sk-ant-api03-xyz".into())) && gone.contains(&"CLAUDE_CODE_OAUTH_TOKEN"));
-        assert!(set.contains(&("CLAUDE_CODE_SUBPROCESS_ENV_SCRUB".into(), "1".into())), "the commands Claude runs never see it");
+        assert!(set.contains(&("TERN_HIDE_KEY".into(), "1".into())) && set.iter().any(|(k, _)| k == "CLAUDE_CODE_SHELL_PREFIX"), "the commands Claude runs never see it");
+        // (0.10.0) never the scrub switch: with it Claude Code forces every session to the "default" permission mode
+        assert!(!set.iter().any(|(k, _)| k == "CLAUDE_CODE_SUBPROCESS_ENV_SCRUB"), "{set:?}");
+    }
+    /// (0.10.0) With a project's key or token, the real Claude Code keeps the session's permission mode (the scrub
+    /// switch Tern used before made it say "Permission mode forced to default"). A made-up key: Claude Code says its
+    /// mode before it reaches Anthropic, so this costs nothing. `TERN_LIVE=1 cargo test a_keyed_session_keeps -- --ignored`
+    #[test]
+    #[ignore]
+    fn a_keyed_session_keeps_its_permission_mode() {
+        if std::env::var("TERN_LIVE").is_err() { return }
+        use std::io::Write;
+        let d = std::env::temp_dir().join(format!("tern-acct-mode-{}", std::process::id())); std::fs::create_dir_all(&d).unwrap();
+        let (set, gone) = crate::core::claude_keys::env_for("sk-ant-api03-made-up-for-a-test");
+        let mut c = std::process::Command::new(crate::backend::claude_bin());
+        for g in gone { c.env_remove(g); }
+        let mut ch = c.envs(set).current_dir(&d).args(["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--permission-mode", "acceptEdits", "--max-turns", "1"])
+            .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().expect("claude starts");
+        writeln!(ch.stdin.take().unwrap(), "{}", serde_json::json!({"type": "user", "message": {"role": "user", "content": "hi"}})).unwrap();
+        let o = ch.wait_with_output().unwrap();
+        let all = format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+        let _ = std::fs::remove_dir_all(&d);
+        assert!(all.contains("\"permissionMode\":\"acceptEdits\"") && !all.contains("forced to default"), "{all}");
     }
 }

@@ -139,7 +139,7 @@ is the Tern app started as `Tern --server`.
   server's private secrets file), else the server's own Claude login. The server's own login is only for its owners:
   a member device with neither key is refused with what to do, because one person's subscription must not be shared
   (Anthropic's terms). A Claude on a key starts with that key only, and the commands it runs never see it
-  (`CLAUDE_CODE_SUBPROCESS_ENV_SCRUB`); on the server's own login it uses whatever the server is signed in with (its
+  (Tern's shell wrapper, `CLAUDE_CODE_SHELL_PREFIX`, takes it away from them); on the server's own login it uses whatever the server is signed in with (its
   sign-in, or a token or key in the service's environment).
 - Owners and members: the first device paired is the owner, later ones are members (`tern-server devices` shows it;
   `tern-server role <device> owner|member` changes it). Devices paired before 0.6.5 are owners.

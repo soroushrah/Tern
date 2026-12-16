@@ -331,6 +331,7 @@ codespace) while all its work stays here (editor, builds, Claude Code and its to
   ID, direct or through iroh's relay). Claude Code gets the standard `HTTPS_PROXY` pointing at Tern on this computer
   (live streaming goes onward through the machine); its traffic stays encrypted end to end with Anthropic. Local MCP
   servers and localhost stay here (NO_PROXY); with commands off, Claude's Bash runs through Claude Code's documented
-  CLAUDE_CODE_SHELL_PREFIX (~/.tern/net-direct.sh, which takes the proxy away).
+  CLAUDE_CODE_SHELL_PREFIX (~/.tern/claude-shell.sh, which takes the proxy away; the same wrapper hides a project's
+  Claude key from the commands).
 - **Limits:** TCP only, no whole-system VPN. Not a way to use Claude where Anthropic does not offer it (that breaks
   Anthropic's terms), and not a way to share one Claude login.

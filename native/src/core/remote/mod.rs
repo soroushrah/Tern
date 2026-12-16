@@ -2289,8 +2289,14 @@ done
     #[test]
     fn a_member_never_runs_on_the_owners_login() {
         let bin = tmp("claude-cred").join("claude");
-        // a stand-in Claude that says which key it got (the last 4 characters) and whether commands are scrubbed
-        std::fs::write(&bin, "#!/bin/sh\nk=$(printf %s \"$ANTHROPIC_API_KEY\" | tail -c 4)\necho \"{\\\"type\\\":\\\"system\\\",\\\"subtype\\\":\\\"init\\\",\\\"session_id\\\":\\\"c\\\",\\\"key\\\":\\\"[$k]\\\",\\\"scrub\\\":\\\"$CLAUDE_CODE_SUBPROCESS_ENV_SCRUB\\\"}\"\nwhile read l; do :; done\n").unwrap();
+        // a stand-in Claude that says which key it got (the last 4 characters), what a command it runs through its shell
+        // prefix sees of it (0.10.0: nothing), and that the scrub switch is not set (it forces the "default" permission mode)
+        std::fs::write(&bin, r#"#!/bin/sh
+k=$(printf %s "$ANTHROPIC_API_KEY" | tail -c 4)
+b=$("$CLAUDE_CODE_SHELL_PREFIX" 'printf %s "$ANTHROPIC_API_KEY"' | tail -c 4)
+echo "{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"c\",\"key\":\"[$k]\",\"bash\":\"[$b]\",\"pre\":\"[${CLAUDE_CODE_SHELL_PREFIX##*/}]\",\"scrub\":\"[$CLAUDE_CODE_SUBPROCESS_ENV_SCRUB]\"}"
+while read l; do :; done
+"#).unwrap();
         use std::os::unix::fs::PermissionsExt; std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
         super::rt().block_on(async {
             let p = pair("cred", &bin.to_string_lossy(), Some(true)).await;
@@ -2309,7 +2315,7 @@ done
             a.start("k2", vec![], root.clone(), String::new()).await.unwrap();
             for _ in 0..100 { if ev.lock().unwrap().iter().any(|(s, _)| s == "k2") { break } tokio::time::sleep(Duration::from_millis(30)).await; }
             let init = ev.lock().unwrap().iter().find_map(|(s, x)| if let (true, SessEv::Line(l)) = (s == "k2", x) { Some(l.clone()) } else { None }).unwrap_or_default();
-            assert!(init.contains("[ANN1]") && init.contains("\"scrub\":\"1\""), "{init}");
+            assert!(init.contains("\"key\":\"[ANN1]\"") && init.contains("\"bash\":\"[]\"") && init.contains("\"pre\":\"[claude-shell.sh]\"") && init.contains("\"scrub\":\"[]\""), "{init}");
             let list = a.call(Op::Call { f: "sessions".into(), args: serde_json::json!({ "root": root }) }).await.unwrap();
             assert!(list.as_array().unwrap().iter().any(|e| e["sid"] == "k2" && e["account"] == "Laptop's key"), "the session says whose account: {list}");
             // (0.7.5) a key with its name: said with the account; the server tells the device it is a member, with no

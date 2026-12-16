@@ -421,7 +421,7 @@ pub fn claude_call_with(prompt: &str, model: Option<&str>, cwd: &str, limit_s: u
     if let Some(net) = crate::core::netvia::claude_env(&dir)? { cmd.envs(net); }
     // (0.9.9) the project's Claude account (unless the call has an account of its own: a server's key)
     if env.is_empty() { let (acct, gone) = crate::core::accounts::session_env(&dir)?; for k in gone { cmd.env_remove(k); } cmd.envs(acct); }
-    if only { cmd.env_remove("ANTHROPIC_AUTH_TOKEN").env_remove("CLAUDE_CODE_OAUTH_TOKEN").env("CLAUDE_CODE_SUBPROCESS_ENV_SCRUB", "1");
+    if only { cmd.env_remove("ANTHROPIC_AUTH_TOKEN").env_remove("CLAUDE_CODE_OAUTH_TOKEN"); if let Ok(w) = crate::core::netvia::shell_wrap("TERN_HIDE_KEY") { cmd.envs(w); }
         // (0.9.9) a subscription token: no API key of this machine may win over it
         if env.iter().any(|(k, _)| k == "CLAUDE_CODE_OAUTH_TOKEN") { cmd.env_remove("ANTHROPIC_API_KEY"); } }
     for (k, v) in env { cmd.env(k, v); }

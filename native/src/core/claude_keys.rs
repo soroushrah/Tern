@@ -41,10 +41,13 @@ pub fn remove(s: &mut Settings, name: &str, projects: &[String]) -> Result<(), S
 /// connectors), not an API key.
 pub fn is_token(key: &str) -> bool { key.trim().starts_with("sk-ant-oat") }
 /// Claude's environment for a key or token: exactly that one credential (the other kinds taken away, so nothing in
-/// this Mac's own environment wins over it), and never visible to the commands Claude runs.
+/// this Mac's own environment wins over it), and never visible to the commands Claude runs: (0.10.0) Tern's shell
+/// wrapper takes it away from them. Not CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: with it Claude Code forces every session to
+/// the "default" permission mode ("Permission mode forced to default"), so Auto-edit and the rest stopped working.
 pub fn env_for(key: &str) -> (Vec<(String, String)>, Vec<&'static str>) {
     let k = key.trim().to_string();
-    let mut set = vec![("CLAUDE_CODE_SUBPROCESS_ENV_SCRUB".to_string(), "1".to_string())];
+    // the wrapper could not be written (a full disk): the key is still used; its commands see it, as with a plain CLI
+    let mut set = crate::core::netvia::shell_wrap("TERN_HIDE_KEY").unwrap_or_else(|e| { eprintln!("tern: Claude's shell wrapper: {e}"); vec![] });
     if is_token(&k) { set.push(("CLAUDE_CODE_OAUTH_TOKEN".into(), k)); (set, vec!["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"]) }
     else { set.push(("ANTHROPIC_API_KEY".into(), k)); (set, vec!["ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"]) }
 }

@@ -46,17 +46,32 @@ pub fn proxy_port(v: &NetVia) -> Result<u16, String> {
     proxy_online(v)?;
     crate::core::remote::socks::port_for(&v.machine)
 }
-/// The wrapper Claude Code runs each Bash command (and local MCP server) through when commands stay on this computer's
-/// network: Claude Code's own documented CLAUDE_CODE_SHELL_PREFIX; it gets the whole command as one text for a shell.
-const WRAPPER: &str = "#!/bin/sh\n# Tern (network through a machine): this command uses this computer's network, not the machine's\nunset HTTPS_PROXY https_proxy HTTP_PROXY http_proxy ALL_PROXY all_proxy NO_PROXY no_proxy\nif [ -n \"$TERN_NET_PREV_PREFIX\" ]; then p=\"$TERN_NET_PREV_PREFIX\"; unset TERN_NET_PREV_PREFIX; exec \"$p\" \"$@\"; fi\nif [ \"$#\" -eq 1 ]; then exec \"${SHELL:-/bin/sh}\" -c \"$1\"; fi\nexec \"$@\"\n";
+/// The wrapper Claude Code runs each Bash command (and local MCP server) through: Claude Code's own documented
+/// CLAUDE_CODE_SHELL_PREFIX; it gets the whole command as one text for a shell. One wrapper for both of Tern's needs,
+/// each turned on by its own variable (so both can be on and the order they are added in does not matter):
+/// TERN_NET_DIRECT=1 the command uses this computer's network, not the machine's; TERN_HIDE_KEY=1 (0.10.0) the
+/// command never sees the Claude key or token Tern gave Claude (instead of CLAUDE_CODE_SUBPROCESS_ENV_SCRUB, which
+/// makes Claude Code force every session to the "default" permission mode). A prefix of the person's own is kept.
+const WRAPPER: &str = "#!/bin/sh\n# Tern: what a command Claude runs gets (see the comments in Tern's netvia.rs)\nif [ \"$TERN_HIDE_KEY\" = 1 ]; then unset ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN CLAUDE_CODE_OAUTH_TOKEN; fi\nif [ \"$TERN_NET_DIRECT\" = 1 ]; then unset HTTPS_PROXY https_proxy HTTP_PROXY http_proxy ALL_PROXY all_proxy NO_PROXY no_proxy; fi\nunset TERN_HIDE_KEY TERN_NET_DIRECT\nif [ -n \"$TERN_PREV_PREFIX\" ]; then p=\"$TERN_PREV_PREFIX\"; unset TERN_PREV_PREFIX; exec \"$p\" \"$@\"; fi\nif [ \"$#\" -eq 1 ]; then exec \"${SHELL:-/bin/sh}\" -c \"$1\"; fi\nexec \"$@\"\n";
 fn wrapper() -> Result<String, String> {
-    let p = std::path::Path::new(&crate::backend::extras::home()).join(".tern").join("net-direct.sh");
+    let p = std::path::Path::new(&crate::backend::extras::home()).join(".tern").join("claude-shell.sh");
     if std::fs::read_to_string(&p).ok().as_deref() != Some(WRAPPER) {
         if let Some(d) = p.parent() { std::fs::create_dir_all(d).map_err(|e| e.to_string())?; }
-        std::fs::write(&p, WRAPPER).map_err(|e| e.to_string())?;
-        #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())?; }
+        // a file of its own, renamed into place: a Claude starting meanwhile never runs half a wrapper
+        let tmp = p.with_extension(format!("sh.{}", std::process::id()));
+        std::fs::write(&tmp, WRAPPER).map_err(|e| e.to_string())?;
+        #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())?; }
+        std::fs::rename(&tmp, &p).map_err(|e| e.to_string())?;
+        let _ = std::fs::remove_file(p.with_file_name("net-direct.sh")); // the network-only wrapper of 0.9.6–0.9.10
     }
     Ok(p.to_string_lossy().to_string())
+}
+/// The variables that run Claude's commands through Tern's wrapper with `flag` ("TERN_NET_DIRECT" or "TERN_HIDE_KEY")
+/// on. Both may be added for one Claude: they set the same prefix.
+pub fn shell_wrap(flag: &str) -> Result<Vec<(String, String)>, String> {
+    let mut e = vec![("CLAUDE_CODE_SHELL_PREFIX".to_string(), wrapper()?), (flag.to_string(), "1".to_string())];
+    if let Ok(prev) = std::env::var("CLAUDE_CODE_SHELL_PREFIX") { if !prev.is_empty() && !prev.ends_with("/.tern/claude-shell.sh") { e.push(("TERN_PREV_PREFIX".into(), prev)); } }
+    Ok(e)
 }
 /// The proxy variables every program understands (curl, npm, git, pip, Node, Python…).
 fn proxy_vars(port: u16) -> Vec<(String, String)> {
@@ -71,10 +86,7 @@ pub fn claude_env(dir: &str) -> Result<Option<Vec<(String, String)>>, String> {
     let Some(v) = for_dir(dir).filter(|v| v.claude) else { return Ok(None) };
     let port = proxy_port(&v)?; used(&v.machine, "Claude");
     let mut e = proxy_vars(port);
-    if !v.commands {
-        e.push(("CLAUDE_CODE_SHELL_PREFIX".into(), wrapper()?));
-        if let Ok(prev) = std::env::var("CLAUDE_CODE_SHELL_PREFIX") { if !prev.is_empty() { e.push(("TERN_NET_PREV_PREFIX".into(), prev)); } }
-    }
+    if !v.commands { e.extend(shell_wrap("TERN_NET_DIRECT")?); }
     Ok(Some(e))
 }
 /// For the CLI engine's live-streaming proxy: the machine's proxy port it connects onward through. None: straight.
@@ -149,9 +161,26 @@ mod tests {
         let w = d.join("w.sh"); std::fs::write(&w, WRAPPER).unwrap();
         #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; std::fs::set_permissions(&w, std::fs::Permissions::from_mode(0o755)).unwrap(); }
         // as Claude Code calls it: the whole command as one text, with the proxy set around it
-        let o = std::process::Command::new(&w).arg("echo \"p=[$HTTPS_PROXY]\" 'a b'").env("HTTPS_PROXY", "http://127.0.0.1:9").env("SHELL", "/bin/sh").output().unwrap();
+        let run = |net: bool, hide: bool| { let mut c = std::process::Command::new(&w);
+            c.arg("echo \"p=[$HTTPS_PROXY] k=[$ANTHROPIC_API_KEY][$CLAUDE_CODE_OAUTH_TOKEN] f=[$TERN_HIDE_KEY$TERN_NET_DIRECT]\" 'a b'")
+             .env("HTTPS_PROXY", "http://127.0.0.1:9").env("ANTHROPIC_API_KEY", "sk-ant-x").env("CLAUDE_CODE_OAUTH_TOKEN", "sk-ant-oat-y").env("SHELL", "/bin/sh").env_remove("TERN_PREV_PREFIX");
+            if net { c.env("TERN_NET_DIRECT", "1"); } else { c.env_remove("TERN_NET_DIRECT"); }
+            if hide { c.env("TERN_HIDE_KEY", "1"); } else { c.env_remove("TERN_HIDE_KEY"); }
+            String::from_utf8_lossy(&c.output().unwrap().stdout).trim().to_string() };
+        // each switch does its own part only, and both together (a project with an account and its network through a machine)
+        assert_eq!(run(true, false), "p=[] k=[sk-ant-x][sk-ant-oat-y] f=[] a b");
+        assert_eq!(run(false, true), "p=[http://127.0.0.1:9] k=[][] f=[] a b", "(0.10.0) the key is hidden, the person's own proxy kept");
+        assert_eq!(run(true, true), "p=[] k=[][] f=[] a b");
         let _ = std::fs::remove_dir_all(&d);
-        assert_eq!(String::from_utf8_lossy(&o.stdout).trim(), "p=[] a b");
+    }
+    /// (0.10.0) The account's and the network's variables set the same prefix: added in either order, both stay on.
+    #[test]
+    fn the_account_and_the_network_share_one_wrapper() {
+        let (a, b) = (shell_wrap("TERN_HIDE_KEY").unwrap(), shell_wrap("TERN_NET_DIRECT").unwrap());
+        let pre = |v: &Vec<(String, String)>| v.iter().find(|(k, _)| k == "CLAUDE_CODE_SHELL_PREFIX").map(|x| x.1.clone());
+        assert_eq!(pre(&a), pre(&b));
+        let mut both: std::collections::HashMap<String, String> = a.into_iter().collect(); both.extend(b);
+        assert_eq!((both.get("TERN_HIDE_KEY").map(String::as_str), both.get("TERN_NET_DIRECT").map(String::as_str)), (Some("1"), Some("1")));
     }
     static TEST_LOCK: Mutex<()> = Mutex::new(());
 }
