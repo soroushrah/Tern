@@ -5,8 +5,10 @@ use gpui_kit::test::TestWindowExt;
 use gpui_kit::{point, px, size, AnyWindowHandle, AppContext, ElementId, Entity, SharedString, TestAppContext};
 use serde_json::json;
 
+/// The test project's folder: one per test process (tests run in processes of their own at the same time).
+pub fn uitest_proj() -> std::path::PathBuf { std::env::temp_dir().join(format!("tern-uitest-proj-{}", std::process::id())) }
 pub fn state(msgs: serde_json::Value, extra: serde_json::Value) -> serde_json::Value {
-    let root = std::env::temp_dir().join("tern-uitest-proj"); let _ = std::fs::create_dir_all(&root);
+    let root = uitest_proj(); let _ = std::fs::create_dir_all(&root);
     let _ = std::fs::write(root.join("a.py"), "def a():\n    return 1\n");
     let mut sess = json!({"id": "s", "title": "Test", "mode": "acceptEdits", "msgs": msgs, "status": "done", "usage": {"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"thinking":0}, "cost": 0.0, "turns": 1});
     if let (Some(o), Some(e)) = (sess.as_object_mut(), extra.as_object()) { for (k, v) in e { o.insert(k.clone(), v.clone()); } }
@@ -153,7 +155,7 @@ fn pasting_an_image_attaches_it_and_sends_it(cx: &mut TestAppContext) {
 fn files_dropped_from_finder_become_mentions(cx: &mut TestAppContext) {
     let (h, ws) = open(cx, state(json!([]), json!({})));
     frame(cx, h);
-    let root = std::env::temp_dir().join("tern-uitest-proj");
+    let root = uitest_proj();
     cx.update(|cx| ws.update(cx, |w, cx| w.drop_paths(&[root.join("a.py"), "/etc/hosts".into()], cx)));
     frame(cx, h);
     assert_eq!(draft(cx, &ws), "@a.py @/etc/hosts ");
@@ -459,7 +461,7 @@ fn effort_and_model_pickers_work_by_keyboard(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn go_to_declaration_works_without_a_language_server(cx: &mut TestAppContext) {
-    let dir = std::env::temp_dir().join("tern-uitest-proj"); std::fs::write(dir.join("lib.ts"), "export function computeTotal(a: number) {\n  return a;\n}\n").unwrap();
+    let dir = uitest_proj(); std::fs::write(dir.join("lib.ts"), "export function computeTotal(a: number) {\n  return a;\n}\n").unwrap();
     let (h, ws, path) = open_editor_with(cx, "import { computeTotal } from './lib';\ncomputeTotal(1);\n");
     let _ = path;
     // the project root of the test state is tern-uitest-proj; the edited file lives in the temp dir, so open it there
@@ -516,7 +518,7 @@ fn right_click_a_session_tab_to_rename_it(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn a_project_tab_is_renamed_and_only_its_label_changes(cx: &mut TestAppContext) {
-    let mut st = db_state(json!([db_conn("c1", "dev")])); st["projects"][0]["name"] = json!("tern-uitest-proj");
+    let mut st = db_state(json!([db_conn("c1", "dev")])); st["projects"][0]["name"] = json!(uitest_proj().file_name().unwrap().to_string_lossy());
     let (h, ws) = open(cx, st);
     frame(cx, h);
     let before = cx.read(|cx| { let p = ws.read(cx).project().unwrap(); (p.id.clone(), p.root.clone()) });
@@ -545,13 +547,13 @@ fn a_project_tab_is_renamed_and_only_its_label_changes(cx: &mut TestAppContext) 
     // renamed: "Use the folder's name" gives the folder's name back
     mouse(cx, h, "ptab-p", gpui_kit::MouseButton::Right, 1);
     click(cx, h, "pm-folder-name");
-    assert_eq!(cx.read(|cx| ws.read(cx).project().unwrap().name.clone()), "tern-uitest-proj");
+    assert_eq!(cx.read(|cx| ws.read(cx).project().unwrap().name.clone()), uitest_proj().file_name().unwrap().to_string_lossy());
     // an emptied name is the folder's name too
     mouse(cx, h, "ptab-p", gpui_kit::MouseButton::Right, 1); click(cx, h, "pm-rename");
     assert!(cx.read(|cx| ws.read(cx).proj_rename.is_some()), "renaming");
     press(cx, h, "backspace"); press(cx, h, "enter");
     assert!(cx.read(|cx| ws.read(cx).proj_rename.is_none()), "done");
-    assert_eq!(cx.read(|cx| ws.read(cx).project().unwrap().name.clone()), "tern-uitest-proj");
+    assert_eq!(cx.read(|cx| ws.read(cx).project().unwrap().name.clone()), uitest_proj().file_name().unwrap().to_string_lossy());
 }
 
 #[test]
@@ -1342,7 +1344,7 @@ fn ask_claude_comes_once_after_a_terminal_selection(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn the_files_button_hides_and_shows_the_open_files(cx: &mut TestAppContext) {
     let mut st = state(json!([{"kind":"user","text":"hi"}]), json!({}));
-    let a = std::env::temp_dir().join("tern-uitest-proj").join("a.py").to_string_lossy().to_string();
+    let a = uitest_proj().join("a.py").to_string_lossy().to_string();
     st["projects"][0]["tabs"] = json!([{"path": a}]); st["projects"][0]["active"] = json!(a);
     let (h, ws) = open(cx, st);
     frame(cx, h);
@@ -1472,7 +1474,7 @@ fn a_terminal_can_be_renamed(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn the_terminal_can_fill_the_window(cx: &mut TestAppContext) {
     let mut st = state(json!([{"kind":"user","text":"hi"}]), json!({}));
-    let a = std::env::temp_dir().join("tern-uitest-proj").join("a.py").to_string_lossy().to_string();
+    let a = uitest_proj().join("a.py").to_string_lossy().to_string();
     st["projects"][0]["tabs"] = json!([{"path": a}]); st["projects"][0]["active"] = json!(a);
     let (h, ws) = open(cx, st);
     cx.update(|cx| ws.update(cx, |w, cx| { let a = task_tab(cx, "t1", "p", "Build", "ok\r\n"); w.terms.push(a); w.show_term = true; cx.notify(); }));

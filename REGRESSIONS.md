@@ -585,3 +585,6 @@ When a new bug is reported and fixed, add it here in the same change.
    <machine>" (red when offline) on the project's tab; both open their dialog when tapped (touch, no right-click needed).
 152. **CI never gets faster by testing less** (0.9.9): nextest (each test its own process, no retries), cache saved
    only on main, the Mac app built alongside the Linux servers; every test still runs on every system.
+153. **Each test process has its own folders** (0.9.9): with tests in processes of their own (nextest), every
+   process used the same test folder for its machine ID, sessions and tabs, so one test's clean-up ended another's
+   terminal. Test folders now carry the process id (remote::dir under test, the UI tests' project).
