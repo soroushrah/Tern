@@ -132,3 +132,24 @@ Import reads, never writes: VS Code / Cursor `User/keybindings.json` (comments a
 ## Where settings are kept
 
 `~/.tern/native/state.json` (a second Tern window uses `state-N.json`), together with projects, sessions and layout. Shortcuts changes are under `settings.shortcuts`, the preset under `settings.keymapPreset` (missing: Tern classic), ⌘-click under `settings.cmdClickCursor`. A project's runtimes are kept on the machine that has the project, in `~/.tern/native/runtimes.json` (by project folder), so its terminals and Claude's runs use them with no window open. Settings that are not in this popup: the chat font (chosen in the chat), the list of known remote Macs, and sound files.
+
+## Tools (0.9.8)
+
+Settings → Tools (also what `/doctor` lists first): what Tern needs, on **This Mac** and on each connected machine,
+checked on that machine (what matters is the machine that does the work, also from a tablet).
+
+- **GitHub** row: "Signed in: pull requests open in your name; codespaces" with "Sign out", or "Not signed in: needed
+  for pull requests and codespaces (no gh program needed)" with "Sign in with GitHub" (a short code, GitHub's page).
+- Per machine, each tool: a dot (green: there; red: required and missing; grey: optional and missing), its name,
+  "required" or "optional", what it is for, and its version, or "Missing. Install runs: <command>" with **Install**
+  (the command for that system: Homebrew on a Mac, apt / dnf / yum / pacman / apk / zypper on Linux; it runs in a
+  terminal tab on that machine, in its home folder, where you can type a password), or "Missing. <where to get it>".
+- The tools: **Claude Code** (required: Tern's chat, agents and automations; installed with its own installer, with
+  wget or after curl when curl is missing), **git** (required: changes, Review, worktrees, pull requests; on a Mac
+  `xcode-select --install`), **ssh** (optional: databases and Docker on servers that do not run Tern, and installing a
+  Tern Server on one), **Docker** (optional: the Docker view). "Check again" checks every machine again.
+- Tern itself needs no other program (0.9.8): its HTTPS requests (GitHub, `tern_http`, automations, downloads, the
+  Tern Server's update) are its own, checked against the system's trust store; no `gh`, no `curl` on a server; on
+  Linux it reads running programs from /proc (no `ps`).
+- Where a missing tool is needed, that place says so: a database through SSH "ssh is not installed on this computer:
+  Settings → Tools installs it", the Docker view "Docker is not installed on this computer: Settings → Tools installs it".

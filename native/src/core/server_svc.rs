@@ -155,7 +155,8 @@ pub fn build_name() -> String { format!("linux-{}", std::env::consts::ARCH) }
 pub fn update(interactive: bool) -> Result<(), String> {
     if cfg!(target_os = "macos") { return Err("On a Mac, Tern Server is the Mac app: it updates with it (Tern → Check for Updates…).".into()) }
     let url = std::env::var("TERN_UPDATE_URL").unwrap_or_else(|_| "https://github.com/soroushrah/Tern/releases/latest/download/latest.json".into());
-    let latest: serde_json::Value = serde_json::from_str(&out("curl", &["-fsSL", "--connect-timeout", "15", &url])).map_err(|_| "Could not read the newest version from GitHub (network?)".to_string())?;
+    // (0.9.8) Tern's own HTTPS (no curl program: a minimal server has none)
+    let latest: serde_json::Value = crate::core::http::get(&url, &[]).ok().filter(|r| (200..300).contains(&r.status)).and_then(|r| serde_json::from_slice(&r.body).ok()).ok_or("Could not read the newest version from GitHub (network?)".to_string())?;
     let v = latest["version"].as_str().unwrap_or("").to_string();
     if !v.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-') || v.is_empty() { return Err("The newest version's name is not a version: not used".into()) }
     if !crate::core::update::newer(&v, crate::core::update::current()) { if interactive { println!("Up to date (Tern Server {}).", crate::core::update::current()); } return Ok(()) }
@@ -167,7 +168,7 @@ pub fn update(interactive: bool) -> Result<(), String> {
     let _ = std::fs::remove_dir_all(&tmp);
     { use std::os::unix::fs::DirBuilderExt; std::fs::DirBuilder::new().recursive(false).mode(0o700).create(&tmp).map_err(|e| format!("Could not make {}: {e}", tmp.display()))?; }
     let tgz = tmp.join("tern-server.tar.gz");
-    if !ok("curl", &["-fsSL", "--connect-timeout", "20", "-o", &tgz.to_string_lossy(), file]) { return Err("The download failed".into()) }
+    crate::core::http::download(file, &tgz, None).map_err(|e| format!("The download failed: {e}"))?;
     let got = { use sha2::Digest; let b = std::fs::read(&tgz).map_err(|e| e.to_string())?; sha2::Sha256::digest(&b).iter().map(|x| format!("{x:02x}")).collect::<String>() };
     if got != sum.to_lowercase() { let _ = std::fs::remove_dir_all(&tmp); return Err("The download is not the one the release names (its SHA-256 differs): not used".into()) }
     if !ok("tar", &["-xzf", &tgz.to_string_lossy(), "-C", &tmp.to_string_lossy()]) { return Err("Could not unpack the download".into()) }

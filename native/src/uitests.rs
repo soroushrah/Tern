@@ -9552,3 +9552,18 @@ fn a_projects_network_goes_through_a_machine_from_its_tab(cx: &mut TestAppContex
     assert!(cx.read(|cx| ws.read(cx).project().unwrap().net.is_none()));
     assert!(crate::core::netvia::for_dir(&root).is_none());
 }
+
+/// (0.9.8) Settings → Tools lists what Tern needs on this Mac (Claude Code and git required), and GitHub's sign-in.
+#[gpui_kit::test]
+fn settings_tools_lists_what_tern_needs_here(cx: &mut TestAppContext) {
+    let (h, ws) = open(cx, state(json!([]), json!({})));
+    frame(cx, h);
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.open_overlay("settings", window, cx))).unwrap();
+    frame(cx, h); click(cx, h, "set-tab-tools");
+    for _ in 0..100 { frame(cx, h); if cx.read(|cx| ws.read(cx).remote.tools.contains_key("")) { break } std::thread::sleep(std::time::Duration::from_millis(30)); }
+    let list = cx.read(|cx| ws.read(cx).remote.tools.get("").cloned()).expect("this Mac was checked").expect("its tools");
+    assert_eq!(list.iter().filter(|t| t.required).map(|t| t.id.as_str()).collect::<Vec<_>>(), ["claude", "git"]);
+    clear_probes(); frame(cx, h);
+    assert!(probe_at("tools-gh").is_some(), "GitHub's sign-in is on the page");
+    assert!(probe_at("tools-here-git").is_some() && probe_at("tools-here-claude").is_some(), "each tool has its row");
+}

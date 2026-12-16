@@ -32,12 +32,10 @@ pub fn token() -> Option<String> {
 pub fn set_token(t: &str) -> Result<(), String> { crate::core::db::keychain::set(TOKEN_KEY, t) }
 pub fn sign_out() { let _ = crate::core::db::keychain::set(TOKEN_KEY, ""); }
 
-/// The curl program (tests: a stand-in).
+/// Tests: a stand-in curl program answers GitHub's requests (the app itself makes them with core::http).
 #[cfg(test)] pub static TEST_CURL: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
-fn curl_bin() -> String {
-    #[cfg(test)] { if let Some(b) = TEST_CURL.lock().unwrap().clone() { return b } }
-    if std::path::Path::new("/usr/bin/curl").exists() { "/usr/bin/curl".into() } else { "curl".into() }
-}
+#[cfg(test)]
+fn curl_bin() -> String { TEST_CURL.lock().unwrap().clone().unwrap_or_else(|| "curl".into()) }
 /// curl's config text (`-K -`): headers and the body go in on its input, never on its command line (the token, a
 /// sign-in's device code: anyone on the machine can read a command line).
 pub fn curl_config(headers: &[String], body: Option<&str>) -> String {
@@ -49,9 +47,18 @@ pub fn curl_config(headers: &[String], body: Option<&str>) -> String {
 }
 /// One HTTPS request: (status, body). A minute at most (a connection that opens and then says nothing never hangs).
 fn request(method: &str, url: &str, headers: &[String], body: Option<&str>) -> Result<(u16, String), String> {
+    // (0.9.8) Tern's own HTTPS (no curl program); tests may still answer through a stand-in curl
+    #[cfg(test)] { if TEST_CURL.lock().unwrap().is_some() { return request_curl(method, url, headers, body) } }
+    let r = crate::core::http::send(crate::core::http::Req { method: method.into(), url: url.into(), headers: headers.to_vec(), body: body.map(|b| b.as_bytes().to_vec()), limit_s: 60, follow: false })
+        .map_err(|e| if e.starts_with("The answer did not arrive whole") { format!("GitHub's answer did not arrive whole: {e}") } else { format!("Could not reach GitHub: {e}") })?;
+    Ok((r.status, r.text()))
+}
+/// Tests: the same through a stand-in curl program.
+#[cfg(test)]
+fn request_curl(method: &str, url: &str, headers: &[String], body: Option<&str>) -> Result<(u16, String), String> {
     use std::io::Write;
     let args = vec!["-sS".to_string(), "--connect-timeout".into(), "15".into(), "--max-time".into(), "60".into(), "-X".into(), method.into(), "-K".into(), "-".into(), "-w".into(), "\n%{http_code}".into(), url.into()];
-    let mut c = std::process::Command::new(curl_bin()).args(&args).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().map_err(|e| format!("Could not reach GitHub: {e}"))?;
+    let mut c = crate::core::fsx::spawn(std::process::Command::new(curl_bin()).args(&args).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped())).map_err(|e| format!("Could not reach GitHub: {e}"))?;
     if let Some(mut i) = c.stdin.take() { let _ = i.write_all(curl_config(headers, body).as_bytes()); }
     let o = c.wait_with_output().map_err(|e| e.to_string())?;
     let out = String::from_utf8_lossy(&o.stdout).to_string();
@@ -65,6 +72,10 @@ fn request(method: &str, url: &str, headers: &[String], body: Option<&str>) -> R
 /// GitHub's REST API with the signed-in token.
 pub fn api(method: &str, path: &str, body: Option<Value>) -> Result<Value, String> {
     let t = token().ok_or("Sign in with GitHub first")?;
+    api_with(&t, method, path, body)
+}
+/// The same with a given token (0.9.8: a person's own, sent along for one call on the machine that does the work).
+pub fn api_with(t: &str, method: &str, path: &str, body: Option<Value>) -> Result<Value, String> {
     let h = vec![format!("Authorization: Bearer {t}"), "Accept: application/vnd.github+json".into(), "X-GitHub-Api-Version: 2022-11-28".into(), "User-Agent: Tern".into(), "Content-Type: application/json".into()];
     let b = body.map(|b| b.to_string());
     let (code, text) = request(method, &format!("https://api.github.com{path}"), &h, b.as_deref())?;
@@ -528,6 +539,65 @@ fn wait_running(cs: Codespace, id: String, say: impl Fn(String)) -> Result<(Stri
         std::thread::sleep(std::time::Duration::from_secs(if cfg!(test) { 0 } else { 3 }));
     }
     Err(format!("{} did not start in 12 minutes", cs.name))
+}
+
+// ---------------------------------------------------------------- pull requests (0.9.8: GitHub's API, no `gh`)
+/// "owner/repo" of a GitHub remote address (https://github.com/o/r.git, git@github.com:o/r.git, ssh://git@github.com/o/r).
+pub fn repo_of(remote: &str) -> Option<(String, String)> {
+    let r = remote.trim();
+    let rest = r.strip_prefix("https://github.com/").or_else(|| r.strip_prefix("http://github.com/")).or_else(|| r.strip_prefix("git@github.com:")).or_else(|| r.strip_prefix("ssh://git@github.com/"))
+        .or_else(|| r.split_once("@github.com/").map(|x| x.1))?;
+    let mut p = rest.trim_end_matches('/').trim_end_matches(".git").splitn(3, '/');
+    let (o, n) = (p.next()?.to_string(), p.next()?.to_string());
+    (!o.is_empty() && !n.is_empty()).then_some((o, n))
+}
+/// (owner, repo, number) of a pull request's address.
+pub fn pr_parts(url: &str) -> Option<(String, String, u64)> {
+    let rest = url.trim().strip_prefix("https://github.com/")?;
+    let v: Vec<&str> = rest.split('/').collect();
+    (v.len() >= 4 && v[2] == "pull").then(|| v[3].split(|c: char| !c.is_ascii_digit()).next().and_then(|n| n.parse().ok()).map(|n| (v[0].to_string(), v[1].to_string(), n)))?
+}
+/// The open pull request of `branch`, else a new one: (its address, whether it was there already).
+pub fn pr_open(t: &str, owner: &str, repo: &str, base: &str, branch: &str, title: &str, body: &str) -> Result<(String, bool), String> {
+    let open = api_with(t, "GET", &format!("/repos/{owner}/{repo}/pulls?state=open&head={owner}:{branch}"), None)?;
+    if let Some(u) = open.as_array().and_then(|a| a.first()).and_then(|p| p["html_url"].as_str()) { return Ok((u.to_string(), true)) }
+    let v = api_with(t, "POST", &format!("/repos/{owner}/{repo}/pulls"), Some(serde_json::json!({ "title": title, "head": branch, "base": base, "body": body })))?;
+    v["html_url"].as_str().map(|u| (u.to_string(), false)).ok_or_else(|| format!("GitHub did not open the pull request: {}", v["message"].as_str().unwrap_or("no reason given")))
+}
+/// A pull request's state and checks, shaped as `gh pr view --json state,statusCheckRollup` gave them (team::pr_ci_of
+/// reads it): state MERGED / CLOSED / OPEN; check runs (name, status, conclusion) and commit statuses (context, state).
+pub fn pr_rollup(t: &str, url: &str) -> Result<Value, String> {
+    let (o, r, n) = pr_parts(url).ok_or("Not a GitHub pull request's address")?;
+    let pr = api_with(t, "GET", &format!("/repos/{o}/{r}/pulls/{n}"), None)?;
+    let state = if pr["merged"].as_bool() == Some(true) { "MERGED" } else if pr["state"] == "closed" { "CLOSED" } else { "OPEN" };
+    let sha = pr["head"]["sha"].as_str().unwrap_or("").to_string();
+    let mut checks: Vec<Value> = vec![];
+    if !sha.is_empty() {
+        let runs = api_with(t, "GET", &format!("/repos/{o}/{r}/commits/{sha}/check-runs?per_page=100"), None)?;
+        for c in runs["check_runs"].as_array().cloned().unwrap_or_default() {
+            checks.push(serde_json::json!({ "name": c["name"], "status": c["status"].as_str().unwrap_or("").to_uppercase(), "conclusion": c["conclusion"].as_str().unwrap_or("").to_uppercase(), "link": c["html_url"], "id": c["id"] }));
+        }
+        let st = api_with(t, "GET", &format!("/repos/{o}/{r}/commits/{sha}/status"), None)?;
+        for c in st["statuses"].as_array().cloned().unwrap_or_default() { checks.push(serde_json::json!({ "context": c["context"], "state": c["state"].as_str().unwrap_or("").to_uppercase(), "link": c["target_url"] })); }
+    }
+    Ok(serde_json::json!({ "state": state, "statusCheckRollup": checks }))
+}
+/// The failing checks of a pull request, with the end of each GitHub Actions job's log (at most 3, 8000 characters).
+pub fn pr_failing_logs(t: &str, url: &str) -> String {
+    let Ok(v) = pr_rollup(t, url) else { return "(Tern could not read its checks: look at the pull request on GitHub)".into() };
+    let bad: Vec<Value> = v["statusCheckRollup"].as_array().cloned().unwrap_or_default().into_iter().filter(|c| { let st = c["conclusion"].as_str().filter(|x| !x.is_empty()).or(c["state"].as_str()).unwrap_or(""); matches!(st, "FAILURE" | "ERROR" | "TIMED_OUT" | "CANCELLED" | "ACTION_REQUIRED" | "STARTUP_FAILURE") }).collect();
+    if bad.is_empty() { return "(no check is failing now)".into() }
+    let (o, r, _) = pr_parts(url).unwrap_or_default();
+    let mut out = String::new();
+    for c in bad.iter().take(3) {
+        let (name, link) = (c["name"].as_str().or(c["context"].as_str()).unwrap_or("check"), c["link"].as_str().unwrap_or(""));
+        // a GitHub Actions job: its check run's id is the job's id; its log comes through a redirect to storage
+        let log = c["id"].as_u64().filter(|_| link.contains("/actions/")).and_then(|id| crate::core::http::send(crate::core::http::Req { method: "GET".into(), url: format!("https://api.github.com/repos/{o}/{r}/actions/jobs/{id}/logs"),
+            headers: vec![format!("Authorization: Bearer {t}"), "Accept: application/vnd.github+json".into(), "X-GitHub-Api-Version: 2022-11-28".into()], limit_s: 60, follow: true, ..Default::default() }).ok())
+            .filter(|x| (200..300).contains(&x.status)).map(|x| { let t = x.text(); let lines: Vec<&str> = t.lines().collect(); lines[lines.len().saturating_sub(80)..].join("\n") });
+        out.push_str(&format!("Failing: {name} {link}\n{}\n\n", log.map(|l| format!("```\n{l}\n```")).unwrap_or_else(|| "(no log Tern can read: open the link)".into())));
+    }
+    out.chars().rev().take(8000).collect::<Vec<_>>().into_iter().rev().collect()
 }
 
 #[cfg(test)]
@@ -1566,5 +1636,59 @@ esac
         println!("OBS shop-b's ID {}… is on GitHub: {} · the Mac's Connect while the list of secrets failed once: {} · said: {:?}", &right[..12.min(right.len())], on_github == Ok(Some(right.clone())), short(&r), said.lock().unwrap().iter().find(|l| l.contains("did not list")));
         assert!(b.is_ok() && on_github == Ok(Some(right.clone())), "the set-up of the test");
         assert!(r.as_ref().map_or(true, |x| x.0 == right), "one failed request, and the Mac was sent to an ID worked out from its own seed, which shop-b never had");
+    }
+}
+
+/// (0.9.8) Pull requests through GitHub's API (no `gh`), answered here by a stand-in GitHub (no network, no program).
+#[cfg(test)]
+mod pr_api {
+    use serde_json::json;
+    fn with_github<T>(answer: impl Fn(&str, &str) -> (u16, serde_json::Value) + Send + 'static, f: impl FnOnce(std::sync::Arc<std::sync::Mutex<Vec<String>>>) -> T) -> T {
+        // the same lock as the codespaces tests: they put a stand-in curl in place for every GitHub call meanwhile
+        let _g = crate::core::codespaces::GH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new())); let c2 = calls.clone();
+        *crate::core::http::TEST.lock().unwrap() = Some(Box::new(move |r: &crate::core::http::Req| {
+            let path = r.url.trim_start_matches("https://api.github.com").to_string();
+            c2.lock().unwrap().push(format!("{} {path} {}", r.method, r.headers.iter().any(|h| h == "Authorization: Bearer tok-1")));
+            let (st, body) = answer(&r.method, &path);
+            Ok(crate::core::http::Reply { status: st, body: body.to_string().into_bytes(), ..Default::default() })
+        }));
+        let out = f(calls);
+        *crate::core::http::TEST.lock().unwrap() = None;
+        out
+    }
+    #[test]
+    fn a_remote_and_a_pull_request_are_read_from_their_addresses() {
+        for r in ["https://github.com/octo/shop.git", "git@github.com:octo/shop.git", "ssh://git@github.com/octo/shop", "https://x-access-token:abc@github.com/octo/shop"] { assert_eq!(super::repo_of(r), Some(("octo".into(), "shop".into())), "{r}"); }
+        assert_eq!(super::repo_of("https://gitlab.com/octo/shop.git"), None);
+        assert_eq!(super::pr_parts("https://github.com/octo/shop/pull/42"), Some(("octo".into(), "shop".into(), 42)));
+        assert_eq!(super::pr_parts("https://github.com/octo/shop/pull/42/files"), Some(("octo".into(), "shop".into(), 42)));
+        assert_eq!(super::pr_parts("https://github.com/octo/shop/issues/42"), None);
+    }
+    #[test]
+    fn a_branch_gets_its_open_pull_request_or_a_new_one_in_your_name() {
+        let (url, again, calls) = with_github(|m, p| match (m, p) {
+            ("GET", p) if p.starts_with("/repos/octo/shop/pulls?state=open&head=octo:tern/fix") => (200, json!([])),
+            ("POST", "/repos/octo/shop/pulls") => (201, json!({ "html_url": "https://github.com/octo/shop/pull/7" })),
+            _ => (404, json!({ "message": "Not Found" })),
+        }, |calls| { let (u, a) = super::pr_open("tok-1", "octo", "shop", "main", "tern/fix", "Fix it", "Body").unwrap(); (u, a, calls.lock().unwrap().clone()) });
+        assert_eq!((url.as_str(), again), ("https://github.com/octo/shop/pull/7", false));
+        assert!(calls.iter().all(|c| c.ends_with("true")), "every call carries your token: {calls:?}");
+        let (url, again) = with_github(|_, _| (200, json!([{ "html_url": "https://github.com/octo/shop/pull/3" }])), |_| super::pr_open("tok-1", "octo", "shop", "main", "tern/fix", "t", "b").unwrap());
+        assert_eq!((url.as_str(), again), ("https://github.com/octo/shop/pull/3", true), "the open one, not a second");
+    }
+    #[test]
+    fn a_pull_requests_ci_reads_as_gh_gave_it() {
+        let rollup = with_github(|_, p| match p {
+            "/repos/octo/shop/pulls/7" => (200, json!({ "state": "open", "merged": false, "head": { "sha": "abc" } })),
+            p if p.starts_with("/repos/octo/shop/commits/abc/check-runs") => (200, json!({ "check_runs": [
+                { "id": 11, "name": "test", "status": "completed", "conclusion": "failure", "html_url": "https://github.com/octo/shop/actions/runs/1/job/11" },
+                { "id": 12, "name": "lint", "status": "completed", "conclusion": "success", "html_url": "" } ] })),
+            "/repos/octo/shop/commits/abc/status" => (200, json!({ "statuses": [{ "context": "ci/legacy", "state": "pending", "target_url": "" }] })),
+            _ => (404, json!({})),
+        }, |_| super::pr_rollup("tok-1", "https://github.com/octo/shop/pull/7").unwrap());
+        assert_eq!(crate::core::team::pr_ci_of(&rollup), ("failing".to_string(), "test".to_string()));
+        let merged = with_github(|_, p| if p == "/repos/octo/shop/pulls/8" { (200, json!({ "state": "closed", "merged": true, "head": { "sha": "" } })) } else { (404, json!({})) }, |_| super::pr_rollup("tok-1", "https://github.com/octo/shop/pull/8").unwrap());
+        assert_eq!(crate::core::team::pr_ci_of(&merged).0, "merged");
     }
 }

@@ -569,3 +569,9 @@ When a new bug is reported and fixed, add it here in the same change.
    rule outside Tern" and a "Do it with me" tap: two guards. Claude Code's ask now comes to Tern on stdio and the one
    Allow answers it, every run; a tool the step does not list is still refused. Test:
    `the_persons_one_allow_answers_claudes_ask_each_time`.
+147. **Tern needs only Claude Code and git** (0.9.8): pull requests used `gh` (missing on most servers, its own
+   login), HTTPS used `curl` (missing on minimal Linux servers: tern_http, automations, the server's update and
+   language-helper downloads failed there), memory used `ps`. Now GitHub's API with your GitHub sign-in, Tern's own
+   HTTPS (system trust store), /proc on Linux. Settings → Tools shows what each machine has, with Install.
+148. **Tests never fail at random on "Text file busy"** (0.9.8): a fake program written and run at once on Linux;
+   `fsx::spawn` tries again for a moment (as Go does), and GitHub's tests no longer start a fake curl in the app path.

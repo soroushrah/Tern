@@ -315,14 +315,10 @@ pub fn call(inner: &Inner, c: &Connector, verb: &str, input: &Value) -> Result<V
             let mut body = input.clone(); body["verb"] = json!(verb);
             let mut headers = vec!["Content-Type: application/json".to_string()];
             for (k, v) in &sec { if k == "TOKEN" { headers.push(format!("Authorization: Bearer {v}")); } else if k == "SECRET" { headers.push(format!("X-Tern-Secret: {v}")); } }
-            let args = vec!["-sS".to_string(), "--max-time".into(), "30".into(), "-X".into(), "POST".into(), "-K".into(), "-".into(), "-w".into(), "\n%{http_code}".into()];
-            use std::io::Write;
-            let mut ch = std::process::Command::new("curl").args(&args).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().map_err(|e| e.to_string())?;
-            // the address too on stdin: a variable in it never shows in the process list
-            if let Some(mut i) = ch.stdin.take() { let mut cfg = crate::core::github::curl_config(&headers, Some(&body.to_string())); cfg.push_str(&format!("url = \"{}\"\n", url.replace('\\', "\\\\").replace('"', "\\\""))); let _ = i.write_all(cfg.as_bytes()); }
-            let o = ch.wait_with_output().map_err(|e| e.to_string())?;
-            let s = mask(inner, &String::from_utf8_lossy(&o.stdout));
-            let (b, code) = s.rsplit_once('\n').unwrap_or((&s, "0"));
+            // (0.9.8) Tern's own HTTPS (no curl program)
+            let r = crate::core::http::send(crate::core::http::Req { method: "POST".into(), url: url.clone(), headers, body: Some(body.to_string().into_bytes()), limit_s: 30, follow: false }).map_err(|e| mask(inner, &e))?;
+            let (b, code) = (mask(inner, &r.text()), r.status.to_string());
+            let b = b.as_str();
             if !code.trim().starts_with('2') { return Err(format!("{} answered {}", c.name, code.trim())) }
             Ok(vec![serde_json::from_str(b).unwrap_or(json!({"ok": true}))])
         }

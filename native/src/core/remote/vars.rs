@@ -357,20 +357,16 @@ pub fn http(agents: &Path, a: &Value) -> Result<Value, String> {
     let mut headers = vec![];
     for (k, v) in &headers_t { if k.is_empty() || k.contains(['\n', '\r', ':', ' ']) { return Err("A header's name".into()) } let v = expand(&vars, root, v).map_err(|m| missing_words("This call", &m))?; if v.contains(['\n', '\r']) { return Err("A header's value is one line".into()) } headers.push(format!("{k}: {v}")); }
     used(agents, &names, &format!("tern_http {host}"));
-    // everything on stdin (-K): nothing of it in the process list
-    let mut cfg = crate::core::github::curl_config(&headers, if body.is_empty() { None } else { Some(&body) });
-    cfg.push_str(&format!("url = \"{}\"\n", url.replace('\\', "\\\\").replace('"', "\\\"")));
-    let mut args = vec!["-sS".to_string(), "--max-time".into(), "30".into(), "-X".into(), method.clone(), "-K".into(), "-".into(), "-w".into(), "\n%{http_code}".into(), "--max-filesize".into(), "5000000".into(), "--proto".into(), "=https,http".into()];
-    if method == "HEAD" { args.insert(0, "-I".into()); }
-    use std::io::Write;
-    let mut ch = std::process::Command::new("curl").args(&args).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().map_err(|e| e.to_string())?;
-    if let Some(mut i) = ch.stdin.take() { let _ = i.write_all(cfg.as_bytes()); }
-    let o = ch.wait_with_output().map_err(|e| e.to_string())?;
-    let s = String::from_utf8_lossy(&o.stdout).to_string();
-    let (b, code) = s.rsplit_once('\n').unwrap_or((&s, "0"));
-    if code.trim() == "000" { return Err(mask_with(&vars, &format!("The call did not get through: {}", String::from_utf8_lossy(&o.stderr).trim()))) }
+    // (0.9.8) Tern's own HTTPS (no curl program): http and https only, 30 s, 5 MB at most, redirects not followed
+    if !(url.starts_with("https://") || url.starts_with("http://")) { return Err("Only http:// and https:// addresses".into()) }
+    let r = crate::core::http::send(crate::core::http::Req { method: method.clone(), url: url.clone(), headers: headers.clone(), body: if body.is_empty() { None } else { Some(body.as_bytes().to_vec()) }, limit_s: 30, follow: false })
+        .map_err(|e| mask_with(&vars, &format!("The call did not get through: {e}")))?;
+    if r.body.len() > 5_000_000 { return Err("The answer is bigger than 5 MB: ask for less (a page, a filter)".into()) }
+    // HEAD: its headers are the answer
+    let b = if method == "HEAD" { r.headers.iter().map(|(k, v)| format!("{k}: {v}")).collect::<Vec<_>>().join("\n") } else { r.text() };
+    let code = r.status.to_string();
     // masked whole, then cut (a cut through a token would leave part of it)
-    let b: String = mask_with(&vars, b).chars().take(20_000).collect();
+    let b: String = mask_with(&vars, &b).chars().take(20_000).collect();
     Ok(json!({ "status": code.trim().parse::<u32>().unwrap_or(0), "body": b }))
 }
 /// This machine, a private network's address, or a name that is only local: no secret goes there.

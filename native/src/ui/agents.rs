@@ -894,12 +894,12 @@ impl Workspace {
         for p in &self.saved.projects { if crate::core::remote::is_remote(&p.root) { continue } for i in &p.inbox { if let Some(u) = &i.pr { if i.state != "dismissed" && !matches!(i.pr_ci.as_str(), "merged" | "closed") && !urls.iter().any(|x| &x.0 == u) { urls.push((u.clone(), p.root.clone())); } } } }
         if urls.is_empty() || !self.agents.busy.insert("pr-watch".into()) { return }
         self.auto.pr_seen = now;
+        // (0.9.8) GitHub's API with your GitHub sign-in (no `gh`); not signed in: Settings → Tools says so
+        let Some(tok) = crate::core::github::token() else { self.agents.busy.remove("pr-watch"); return };
         cx.spawn(async move |w, cx| {
             let got = cx.background_executor().spawn(async move {
-                urls.into_iter().filter_map(|(u, root)| {
-                    let o = std::process::Command::new("gh").args(["pr", "view", &u, "--json", "state,statusCheckRollup"]).current_dir(&root).env("PATH", crate::backend::extras::full_path()).output().ok()?;
-                    if !o.status.success() { return None }
-                    let v: serde_json::Value = serde_json::from_slice(&o.stdout).ok()?;
+                urls.into_iter().filter_map(|(u, _root)| {
+                    let v = crate::core::github::pr_rollup(&tok, &u).ok()?;
                     let (ci, note) = crate::core::team::pr_ci_of(&v); Some((u, ci, note))
                 }).collect::<Vec<_>>()
             }).await;
@@ -1029,17 +1029,8 @@ fn ci_look(ci: &str, t: &Theme) -> (gpui_kit::Hsla, &'static str) {
     match ci { "passing" => (t.green, "CI passes"), "failing" => (t.red, "CI fails"), "running" => (t.amber, "CI running"), "merged" => (t.green, "merged"), "closed" => (t.fa, "closed"), _ => (t.fa, "no CI") }
 }
 /// The failing checks of a pull request, with the end of each GitHub Actions job's log (at most 3 jobs, 8000 characters).
-fn ci_logs(url: &str, root: &str) -> String {
+fn ci_logs(url: &str, _root: &str) -> String {
     if std::env::var("TERN_NO_ENGINE").is_ok() { return "(no logs in tests)".into() }
-    let run = |args: &[&str]| std::process::Command::new("gh").args(args).current_dir(root).env("PATH", crate::backend::extras::full_path()).output().ok().filter(|o| !o.stdout.is_empty()).map(|o| String::from_utf8_lossy(&o.stdout).to_string());
-    let Some(v) = run(&["pr", "checks", url, "--json", "name,bucket,link"]).and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok()) else { return "(Tern could not read its checks: look at the pull request)".into() };
-    let bad: Vec<(String, String)> = v.as_array().cloned().unwrap_or_default().iter().filter(|c| c["bucket"] == "fail").map(|c| (c["name"].as_str().unwrap_or("check").to_string(), c["link"].as_str().unwrap_or("").to_string())).collect();
-    if bad.is_empty() { return "(no check is failing now)".into() }
-    let mut out = String::new();
-    for (name, link) in bad.iter().take(3) {
-        let job = link.split("/job/").nth(1).map(|j| j.split(|c: char| !c.is_ascii_digit()).next().unwrap_or("").to_string()).filter(|j| !j.is_empty());
-        let log = job.and_then(|j| run(&["run", "view", "--job", &j, "--log-failed"])).map(|l| { let lines: Vec<&str> = l.lines().collect(); lines[lines.len().saturating_sub(80)..].join("\n") });
-        out.push_str(&format!("Failing: {name} {link}\n{}\n\n", log.map(|l| format!("```\n{l}\n```")).unwrap_or_else(|| "(no log Tern can read: open the link)".into())));
-    }
-    out.chars().rev().take(8000).collect::<Vec<_>>().into_iter().rev().collect()
+    // (0.9.8) GitHub's API with your GitHub sign-in (no `gh`)
+    match crate::core::github::token() { Some(t) => crate::core::github::pr_failing_logs(&t, url), None => "(Tern could not read its checks: sign in with GitHub in Settings → Tools, or look at the pull request on GitHub)".into() }
 }

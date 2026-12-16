@@ -593,6 +593,8 @@ async fn handle(inner: &Arc<Inner>, guest: &str, no: u64, tx: &mpsc::UnboundedSe
             c.author = super::serverauto2::BY_HAND.into();
             json!(super::serverauto2::take_by_hand(inner, &a, &c))
         }
+        // (0.9.8) what Tern needs on this machine, checked here (Settings → Tools on any device)
+        Op::Call { f, .. } if f == "tools" => json!(blocking(|| Ok::<_, String>(crate::core::tools::check())).await?),
         // (0.9.6) whether members may use this machine's network (any address): read by anyone, set by an owner
         Op::Call { f, args } if f == "net_members" => {
             if let Some(on) = args["on"].as_bool() { if !is_owner(inner, guest) { return Err("Only the machine's owner decides who may use its network".into()) } let fresh = HostCfg::edit_in(&inner.dir, |c| c.net_members = on); apply_cfg(inner, fresh); }
@@ -770,7 +772,8 @@ async fn handle(inner: &Arc<Inner>, guest: &str, no: u64, tx: &mpsc::UnboundedSe
                     reg_edit(&i3, |v| for e in v.iter_mut() { if let Some(w) = e.wt.as_mut().filter(|w| w.path == path) { w.merged = true; } });
                     json!(r) }
                 "remove" => { crate::core::files::agents::wt_remove(root, path, s("branch"))?; json!(true) }
-                "pr" => { let (u, again) = super::wt::local_pr(&path, &s("base"), &s("branch"), &s("title"), &s("body"))?; json!({ "url": u, "again": again }) }
+                // (0.9.8) the person's own GitHub sign-in, for this call only (never kept or logged here)
+                "pr" => { let t = s("gh_token"); if t.is_empty() { return Err("Sign in with GitHub on your device first: pull requests open in your name (update Tern there)".into()) } let (u, again) = super::wt::local_pr(&path, &s("base"), &s("branch"), &s("title"), &s("body"), &t)?; json!({ "url": u, "again": again }) }
                 o => return Err(format!("No worktree action {o}")),
             })).await?
         }

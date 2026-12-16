@@ -310,9 +310,13 @@ impl Workspace {
             let out = cx.background_executor().spawn(async move {
                 let sh = |c: &str| crate::core::files::shell_exec(&cwd, c).unwrap_or_else(|e| format!("ERR {e}")).trim().to_string();
                 let mut out: Vec<(String, bool, String, String)> = vec![];
-                let v = sh("claude --version 2>&1 | head -1"); out.push(("Claude Code".into(), v.chars().any(|c| c.is_ascii_digit()) && v.contains('.'), if v.is_empty() { "not found".into() } else { v }, "Install: npm i -g @anthropic-ai/claude-code".into()));
+                // (0.9.8) the tools Tern needs, checked on the machine of the project (the same list as Settings → Tools)
+                let tools: Result<Vec<crate::core::tools::Tool>, String> = if crate::core::remote::is_remote(&cwd) { crate::core::remote::call(&cwd, "tools", serde_json::json!({})).and_then(|v| serde_json::from_value(v).map_err(|e| e.to_string())) } else { Ok(crate::core::tools::check()) };
+                match tools {
+                    Ok(list) => for t in list { let ok = t.found.is_some(); out.push((t.name.clone(), ok || !t.required, t.found.clone().unwrap_or_else(|| format!("not installed{}: {}", if t.required { "" } else { " (optional)" }, t.why)), if ok { String::new() } else { "Settings → Tools installs it".into() })); },
+                    Err(e) => out.push(("Tools".into(), false, e, "Settings → Tools".into())),
+                }
                 let au = sh("claude auth status 2>&1 | head -4"); let bad = regex::Regex::new(r"(?i)not logged|not signed|error|ERR").unwrap().is_match(&au); out.push(("Signed in".into(), !bad && !au.is_empty(), au.replace('\n', " · ").chars().take(160).collect(), "Run /login".into()));
-                for (n, c) in [("git", "git --version"), ("node", "node --version"), ("ripgrep", "rg --version | head -1")] { let r = sh(&format!("{c} 2>&1")); out.push((n.into(), r.chars().any(|c| c.is_ascii_digit()) && !r.contains("not found"), r.lines().next().unwrap_or("").chars().take(80).collect(), if n == "ripgrep" { "brew install ripgrep (faster search)".into() } else { String::new() })); }
                 for (sc, l) in SCOPES { let f = settings_path(sc, &root); if crate::core::remote::is_remote(&f) { let _ = crate::core::remote::text_cached(&f); for _ in 0..50 { if crate::core::remote::text_cached(&f).is_some() { break } std::thread::sleep(std::time::Duration::from_millis(100)); } } let exists = settings_exists(&f); let (_, err, _) = read_settings(&f); out.push((format!("Settings · {l}"), err.is_none(), if !exists { "not present (fine)".into() } else if let Some(e) = err { e } else { "valid".into() }, "Fix the JSON in /config → Raw".into())); }
                 for m in mcp { let ok = m.status == "connected"; out.push((format!("MCP · {}", m.name), ok, m.status, if ok { String::new() } else { "Check the server command in your MCP config, then /reload-plugins".into() })); }
                 let total: f64 = sh("sysctl -n hw.memsize").parse().unwrap_or(0.0); let vm = sh("vm_stat");
