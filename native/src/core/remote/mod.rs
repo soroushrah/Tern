@@ -2246,6 +2246,46 @@ done
         let _ = std::fs::remove_dir_all(bin.parent().unwrap());
     }
 
+    /// (0.9.10) The owner's case: a Mac running Tern (not a Tern Server) stays signed in as its own account, while this
+    /// device's sessions there use the token the device chose, for the machine or for one project (a token as a token:
+    /// CLAUDE_CODE_OAUTH_TOKEN, no API key), and the machine says which account they use.
+    #[test]
+    fn a_macs_sessions_use_the_devices_token_while_the_mac_keeps_its_own_sign_in() {
+        let bin = tmp("claude-tok").join("claude");
+        std::fs::write(&bin, "#!/bin/sh\nk=$(printf %s \"$ANTHROPIC_API_KEY\" | tail -c 4); t=$(printf %s \"$CLAUDE_CODE_OAUTH_TOKEN\" | tail -c 4)\necho \"{\\\"type\\\":\\\"system\\\",\\\"subtype\\\":\\\"init\\\",\\\"session_id\\\":\\\"c\\\",\\\"key\\\":\\\"[$k]\\\",\\\"tok\\\":\\\"[$t]\\\"}\"\nwhile read l; do :; done\n").unwrap();
+        use std::os::unix::fs::PermissionsExt; std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        super::rt().block_on(async {
+            let p = pair("tok", &bin.to_string_lossy(), Some(true)).await;
+            let root = p.hdir.to_string_lossy().to_string();
+            let ev: Arc<Mutex<Vec<(String, SessEv)>>> = Default::default();
+            let a = link(&p, None, ev.clone());
+            until(&a, |s| s.online()).await;
+            let init_of = |sid: &str| ev.lock().unwrap().iter().find_map(|(s, x)| if let (true, SessEv::Line(l)) = (s == sid, x) { Some(l.clone()) } else { None }).unwrap_or_default();
+            let wait = |sid: &'static str| { let ev = ev.clone(); async move { for _ in 0..100 { if ev.lock().unwrap().iter().any(|(s, _)| s == sid) { break } tokio::time::sleep(Duration::from_millis(30)).await; } } };
+            // nothing sent: the Mac's own sign-in
+            assert_eq!(a.call(Op::Call { f: "my_account".into(), args: serde_json::json!({}) }).await.unwrap()["kind"], "login");
+            // the machine's choice: a token
+            a.call(Op::Call { f: "my_key".into(), args: serde_json::json!({ "key": "sk-ant-oat01-test-TOKB", "label": "Token B" }) }).await.unwrap();
+            let acct = a.call(Op::Call { f: "my_account".into(), args: serde_json::json!({}) }).await.unwrap();
+            assert!(acct["kind"] == "key" && acct["label"].as_str().unwrap_or("").contains("Token B"), "{acct}");
+            a.start("t1", vec![], root.clone(), String::new()).await.unwrap(); wait("t1").await;
+            let i1 = init_of("t1");
+            assert!(i1.contains("\"tok\":\"[TOKB]\"") && i1.contains("\"key\":\"[]\""), "a token as a token, no API key: {i1}");
+            // one project's own: another token, for that session only
+            let spec = super::proto::StartSpec { acct: "sk-ant-oat01-test-PROJ".into(), acct_label: "Project C".into(), ..Default::default() };
+            a.start_typed("t2", vec![], root.clone(), String::new(), Some(spec)).await.unwrap(); wait("t2").await;
+            assert!(init_of("t2").contains("[PROJ]"), "{}", init_of("t2"));
+            // one project on the Mac's own sign-in, though the machine's choice is a token
+            let spec = super::proto::StartSpec { acct_own: true, ..Default::default() };
+            a.start_typed("t3", vec![], root.clone(), String::new(), Some(spec)).await.unwrap(); wait("t3").await;
+            let i3 = init_of("t3");
+            assert!(i3.contains("\"tok\":\"[]\"") && i3.contains("\"key\":\"[]\""), "its own sign-in: {i3}");
+            a.close();
+            let _ = (std::fs::remove_dir_all(&p.hdir), std::fs::remove_dir_all(&p.gdir));
+        });
+        let _ = std::fs::remove_dir_all(bin.parent().unwrap());
+    }
+
     #[test]
     fn a_member_never_runs_on_the_owners_login() {
         let bin = tmp("claude-cred").join("claude");
@@ -2263,7 +2303,7 @@ done
             until(&a, |s| s.online()).await;
             // no key of her own, no company key: refused, with what to do
             let e = a.start("k1", vec![], root.clone(), String::new()).await.unwrap_err();
-            assert!(e.contains("owner") && e.contains("API key"), "{e}");
+            assert!(e.contains("owner") && e.contains("keys or tokens"), "{e}");
             // her own key: used, alone, and Claude's commands do not see it
             a.call(Op::Call { f: "my_key".into(), args: serde_json::json!({ "key": "sk-ant-test-ANN1" }) }).await.unwrap();
             a.start("k2", vec![], root.clone(), String::new()).await.unwrap();
@@ -3852,7 +3892,11 @@ done
             let (p, _proj, root) = rv64("rv64-type").await;
             let r = rv64_ask("tern_run", serde_json::json!({"command": "printf 'Proceed? '; read x; echo got-$x", "title": "Asks", "wait_seconds": 1})).await.unwrap();
             let tid = rv64_tid(&r);
-            assert!(r.contains("running") && r.contains("Proceed?"), "{r}");
+            // (0.9.10) the command's first words come when its shell has started: on a busy machine later than the
+            // second tern_run waited (CI saw "running · (no output yet)"); wait for them, a while at most
+            let mut first = r.clone();
+            for _ in 0..150 { if first.contains("Proceed?") { break } tokio::time::sleep(Duration::from_millis(100)).await; first = rv64_ask("tern_terminal", serde_json::json!({"tab": tid})).await.unwrap_or_default(); }
+            assert!(r.contains("running") && first.contains("Proceed?"), "{first}");
             let eb: Arc<Mutex<Vec<(String, SessEv)>>> = Default::default();
             let b = link(&p, None, eb.clone());
             until(&b, |s| s.online()).await;

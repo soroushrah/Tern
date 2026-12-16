@@ -164,7 +164,7 @@ network". Details in the remote topic ("Network through a machine").
 ## Claude → Account (0.9.9)
 
 Settings → Claude starts with **Account**:
-- "This Mac's sign-in": who is signed in (as `claude auth status` says) with "Sign in / Switch" (runs `claude auth
+- "This computer's sign-in": who is signed in (as `claude auth status` says) with "Sign in / Switch" (runs `claude auth
   login` in Tern's terminal).
 - Your keys and tokens, each "<name> (API key)" or "<name> (token: no claude.ai connectors)" with "Used by: …" and
   "Remove" (refused while a server, a project or a default uses it: "\"Work\" is used by …: choose another account
@@ -172,7 +172,8 @@ Settings → Claude starts with **Account**:
 - "Add a key or token": a name, the value (an API key `sk-ant-api…` from console.anthropic.com, billed per use; or a
   token `sk-ant-oat…` from `claude setup-token`, which uses that claude.ai plan and gets no claude.ai connectors such
   as Microsoft 365 or Gmail, nor Remote Control), Paste, Add. Kept in the Keychain. Each person uses their own.
-- "Projects on this computer use": "This Mac's sign-in" or one of the keys/tokens (unless a project chooses its own).
+- (0.9.10) "Make a token from this computer's sign-in" → "Make token": runs `claude setup-token` in a terminal tab (your browser opens; approve it); Tern saves the token it prints as "This computer's account (token)" (read twice to be sure it is whole; never shown or logged), to choose for other machines or projects (a token gets no claude.ai connectors).
+- "Projects on this computer use": "This computer's sign-in" or one of the keys/tokens (unless a project chooses its own).
 - Projects with their own account, each with "Use the default".
 A project chooses its own with right-click its tab → "Claude account…" (or Find Action "Project Claude Account… (this
 project's Claude account)", or a tap on the account chip in the Claude panel): "Same as all projects (…)", "This Mac's
@@ -180,6 +181,9 @@ sign-in", or a key/token; Save restarts its Claude sessions. The key goes only t
 automations (CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: the commands Claude runs never see it), never to its terminals. A
 project whose own `.claude/settings*.json` sets an account (env ANTHROPIC_API_KEY / CLAUDE_CODE_OAUTH_TOKEN /
 ANTHROPIC_AUTH_TOKEN, or apiKeyHelper) keeps it: Tern says so and does not set one. A chosen key that is no longer on
-this Mac: the session does not start ("…It does not start on another account by itself."). Servers' accounts stay in
-Settings → Remote access → "Claude account on servers" (where "The server's own account" replaces "Off"); a server is
-sent a token as a token too.
+this Mac: the session does not start ("…It does not start on another account by itself."). Other machines' accounts are in Settings → Remote access → "Claude account on other machines" (0.9.10: every machine,
+a Mac running Tern as well as a Tern Server or a codespace; "Default for other machines" and each machine: "Its own
+sign-in" or one of your keys/tokens; that machine stays signed in as it is for its own work; before 0.9.10 only Tern
+Servers got your key, so on update other Macs keep their own sign-in until you choose). A token goes as a token.
+(0.9.10) A project on another machine chooses too (right-click its tab → Claude account…): "Same as <machine> (…)",
+"<machine>'s own sign-in", or one of your keys/tokens: sent for that project's sessions only, never kept there.

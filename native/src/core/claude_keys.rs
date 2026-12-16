@@ -61,6 +61,14 @@ pub fn move_old(s: &mut Settings) -> bool {
     }
     true
 }
+/// (0.9.10) Keys now go to every machine, Macs too (before: Tern Servers only). Once: a Mac that followed "the
+/// default" keeps its own sign-in, as before, so nothing changes by itself; the person chooses a key for it.
+pub fn macs_keep_own(s: &mut Settings) -> bool {
+    if s.macs_keep_own { return false }
+    s.macs_keep_own = true;
+    for m in s.remote_macs.iter_mut().filter(|m| !m.server && m.claude.is_empty()) { m.claude = "off".into(); }
+    true
+}
 /// What a server's choice is, in words ("As the default (Personal)", "Off", "Work client").
 pub fn choice(m: &RemoteMac) -> &'static str { match m.claude.as_str() { "" => "default", "off" => "off", _ => "key" } }
 /// The key sessions on this server use: (its name, the key), or None for the server's own account. A key that is gone
@@ -108,6 +116,15 @@ mod tests {
         remove(&mut s, "Personal T", &[]).unwrap();
         assert!(s.claude_keys.is_empty() && k(&a, &s).is_none());
         assert!(add(&mut s, "", "sk-x").is_err() && add(&mut s, "x", "nope").is_err() && add(&mut s, "off", "sk-x").is_err());
+    }
+    /// (0.9.10) Keys now go to every machine: once, a Mac that followed "the default" keeps its own sign-in (nothing
+    /// changes by itself); a server and a Mac with its own choice keep theirs.
+    #[test]
+    fn other_macs_keep_their_own_sign_in_once_keys_go_everywhere() {
+        let mut s = Settings::default();
+        s.remote_macs = vec![RemoteMac { id: "mac".into(), ..Default::default() }, RemoteMac { id: "srv".into(), server: true, ..Default::default() }, RemoteMac { id: "mac2".into(), claude: "Work".into(), ..Default::default() }];
+        assert!(macs_keep_own(&mut s) && !macs_keep_own(&mut s), "once");
+        assert_eq!(s.remote_macs.iter().map(|m| m.claude.as_str()).collect::<Vec<_>>(), ["off", "", "Work"]);
     }
     /// The one key of before 0.7.5 becomes "My key", the default: every server goes on using it, as before.
     #[test]

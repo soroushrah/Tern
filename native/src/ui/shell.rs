@@ -350,6 +350,8 @@ impl Workspace {
     pub fn reload_clean(&mut self, cx: &mut Context<Self>) { self.reload_pending = true; cx.notify(); }
     /// Load the open folders of the active project and its git status.
     pub fn refresh_project(&mut self) {
+        // (0.9.10) a project on another machine has that machine's network: a choice saved by 0.9.8 there goes
+        for p in self.saved.projects.iter_mut().filter(|p| crate::core::remote::is_remote(&p.root) && p.net.is_some()) { p.net = None; }
         self.net_sync(); // (0.9.6) the projects' networks, for the engines, databases, pages and terminals
         let Some(p) = self.project().cloned() else { return };
         self.fs_watch(&p.root);

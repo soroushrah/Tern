@@ -128,6 +128,8 @@ pub struct Settings {
     /// (0.9.9) the Claude account projects on this computer use unless they choose one: "" this Mac's own sign-in, or
     /// one of `claude_keys` (an API key or a `claude setup-token` token)
     #[serde(rename = "claudeLocal", default, skip_serializing_if = "String::is_empty")] pub claude_local: String,
+    /// (0.9.10) other Macs kept their own sign-in when keys started going to every machine (not only Tern Servers)
+    #[serde(rename = "macsKeepOwn", default, skip_serializing_if = "std::ops::Not::not")] pub macs_keep_own: bool,
     /// (0.9.9) the network projects on this computer use unless they choose one (None: this computer's)
     #[serde(rename = "netDefault", default, skip_serializing_if = "Option::is_none")] pub net_default: Option<crate::core::netvia::NetVia>,
     #[serde(rename = "claudeKeysMoved", default, skip_serializing_if = "std::ops::Not::not")] pub claude_keys_moved: bool,

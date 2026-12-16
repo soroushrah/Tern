@@ -98,6 +98,11 @@ pub struct StartSpec {
     #[serde(default)] pub db_tools: bool,
     /// Claude in Chrome
     #[serde(default)] pub chrome: bool,
+    /// (0.9.10) this project's own Claude account here: a key or token of the person (for this session only, never kept
+    /// on the machine) with its name, or `acct_own`: the machine's own sign-in; neither: the machine's choice for the device
+    #[serde(default, skip_serializing_if = "String::is_empty")] pub acct: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")] pub acct_label: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub acct_own: bool,
     /// Claude Code's own suggestions for the next message
     #[serde(default)] pub suggest: bool,
     /// the project it belongs to (this machine's path), its title and its role in the team: kept with it from the start

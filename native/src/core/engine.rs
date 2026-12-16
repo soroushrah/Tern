@@ -71,7 +71,9 @@ impl Engines {
             if db { args.extend(super::db::mcp::session_args(&tern_exe(&full), false, &o2.sid)); }
             let _ = &cwd;
             // what it wants, typed: a machine of 0.7.0 builds the arguments itself (the line above is for older ones)
-            let spec = super::remote::proto::StartSpec { mode: o2.mode.clone(), model: o2.model.clone().unwrap_or_default(), effort: o2.effort.clone().unwrap_or_default(), resume: o2.resume.clone().unwrap_or_default(), fork: o2.fork, add_dirs: o2.add_dirs.clone(), db_tools: db, chrome: o2.chrome, suggest: o2.suggest, project: super::remote::split(&o2.project).map(|(_, p)| p.to_string()).unwrap_or_default(), title: o2.title.clone(), role: o2.role.clone() };
+            // (0.9.10) the project's own Claude account there, if it chose one (for this session only)
+            let (acct, acct_label, acct_own) = super::accounts::remote_start(&full)?.unwrap_or_default();
+            let spec = super::remote::proto::StartSpec { acct, acct_label, acct_own, mode: o2.mode.clone(), model: o2.model.clone().unwrap_or_default(), effort: o2.effort.clone().unwrap_or_default(), resume: o2.resume.clone().unwrap_or_default(), fork: o2.fork, add_dirs: o2.add_dirs.clone(), db_tools: db, chrome: o2.chrome, suggest: o2.suggest, project: super::remote::split(&o2.project).map(|(_, p)| p.to_string()).unwrap_or_default(), title: o2.title.clone(), role: o2.role.clone() };
             return super::remote::session_start_typed(id, &full, args, o2.model.clone().unwrap_or_default(), Some(spec), tx)
         }
         if o.engine_cli { return self.start_cli(id, o, tx) }

@@ -90,6 +90,8 @@ impl Workspace {
         let none = |what: &str| small(if s.convo.info.is_some() { format!("No {what} reported by Claude Code.") } else { "Send a message first. Claude Code reports these when the session starts.".into() });
         let mut body: Vec<AnyElement> = vec![];
         if let Some(b) = self.admin_body(t, p, s, sc, window, cx) { body = b; } else {
+        // (0.9.10) /usage and /status say whose account they are about (this project's Claude account)
+        if matches!(sc, "usage" | "status") { let pr = self.proj_of(&s.id).cloned(); if let Some(pr) = pr { body.push(div().id("scr-acct").relative().child(probe("scr-acct")).pb(px(6.)).text_size(px(12.5)).text_color(t.mu).child(format!("Account: {}", self.acct_of(&pr))).into_any_element()); } }
         match sc {
             "usage" => match &data { Some(Ok(d)) => {
                 if let Some(p) = d["subscription_type"].as_str() { body.push(row("Plan".into(), p.into()).into_any_element()); }

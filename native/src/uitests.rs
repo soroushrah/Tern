@@ -7132,7 +7132,9 @@ fn each_server_gets_the_claude_key_chosen_for_it(cx: &mut TestAppContext) {
     let eff = |cx: &mut TestAppContext| cx.read(|cx| { let s = &ws.read(cx).saved.settings; s.remote_macs.iter().filter(|m| m.server).map(|m| (m.name.clone(), crate::core::claude_keys::effective(s, m).map(|x| x.0))).collect::<Vec<_>>() });
     // the first key is the default: every server uses it; "A Mac" (not a Tern Server) is never offered a choice
     assert_eq!(eff(cx), vec![("Home server".into(), Some("Personal UI".into())), ("Work server".into(), Some("Personal UI".into())), ("Client server".into(), Some("Personal UI".into()))]);
-    assert!(!drawn("rm-srv-3-def"), "only Tern Servers are listed");
+    // (0.9.10) every machine is listed, a Mac running Tern too; it kept its own sign-in on the update (nothing changes by itself)
+    assert!(drawn("rm-srv-3-def"), "a Mac running Tern is listed too");
+    assert_eq!(cx.read(|cx| ws.read(cx).saved.settings.remote_macs.iter().find(|m| !m.server).map(|m| m.claude.clone())).as_deref(), Some("off"), "its own sign-in, as before 0.9.10");
     // Work server off; Client server on the other key
     tap(cx, "rm-srv-1-off"); frame(cx, h);
     tap(cx, "rm-srv-2-k-1"); frame(cx, h);
