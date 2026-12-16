@@ -174,9 +174,11 @@ pub(crate) fn add_watcher(machine: &str, name: &str, sid: &str, say: Say) {
 pub fn forget(sid: &str) { if let Some(m) = WATCHERS.lock().unwrap_or_else(|e| e.into_inner()).as_mut() { for (_, l) in m.values_mut() { l.retain(|(s, _)| s != sid); } } }
 /// Watch the link to a machine: each time it goes from online to not online, its sessions are told.
 pub(crate) fn watch_link(machine: &str, l: &crate::core::remote::client::Link) {
+    // the state now, read before the task starts: a machine that drops while the task is still being started is told
+    // too (read inside the task, it was already offline there and nothing was said; seen on a busy CI runner)
     let mut rx = l.watch(); let m = machine.to_string();
+    let mut was = rx.borrow_and_update().online();
     crate::core::remote::rt().spawn(async move {
-        let mut was = rx.borrow_and_update().online();
         while rx.changed().await.is_ok() {
             let now = rx.borrow_and_update().online();
             if was && !now { went_offline(&m); }
