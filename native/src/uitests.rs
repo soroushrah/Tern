@@ -9697,3 +9697,24 @@ fn a_databases_ssh_goes_through_a_machine(cx: &mut TestAppContext) {
     let c = cx.read(|cx| ws.read(cx).db_conns().into_iter().find(|c| c.name == "Prod")).expect("saved");
     assert_eq!((c.via.as_str(), c.via_name.as_str(), c.ssh.as_ref().map(|s| s.host.as_str())), ("m-office", "Office server", Some("bastion")));
 }
+
+/// (0.10.0, B2) A project on another machine: the account chip says what that machine answers it uses (never only the
+/// device's guess), the project's own choice says so, and its Project Settings has no network choices to make.
+#[gpui_kit::test]
+fn a_remote_projects_chip_says_the_machines_answer(cx: &mut TestAppContext) {
+    let mut st = state(json!([]), json!({}));
+    st["projects"][0]["root"] = json!("tern://m-office/home/me/api");
+    st["settings"]["remoteMacs"] = json!([{"id": "m-office", "name": "Office server", "claude": "Work"}]);
+    // (B7) a network choice saved on it (an old version, or before it moved there) is dropped
+    st["projects"][0]["net"] = json!({"machine": "m-studio", "name": "Studio Mac", "claude": true});
+    let (h, ws) = open(cx, st);
+    frame(cx, h);
+    assert!(cx.read(|cx| ws.read(cx).project().unwrap().net.is_none()), "(B7) a project on another machine uses that machine's network");
+    let chip = |cx: &mut TestAppContext| cx.read(|cx| { let w = ws.read(cx); w.acct_of(w.project().unwrap()) });
+    cx.update(|cx| ws.update(cx, |w, _| { w.remote.machine_acct.insert("m-office".into(), "its own sign-in".into()); }));
+    assert_eq!(chip(cx), "its own sign-in · on Office server", "the machine's answer wins over what was sent there");
+    cx.update(|cx| ws.update(cx, |w, _| { if let Some(p) = w.saved.projects.first_mut() { p.claude_key = Some(String::new()); } }));
+    assert_eq!(chip(cx), "Office server's own sign-in (this project)");
+    cx.update(|cx| ws.update(cx, |w, cx| w.open_proj_dlg("p", cx))); frame(cx, h);
+    assert!(probe_at("proj-dlg").is_some() && probe_at("net-same").is_none() && probe_at("acct-p-mac").is_some(), "Project Settings: account choices, its machine's network as words");
+}

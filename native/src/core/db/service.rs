@@ -42,7 +42,7 @@ pub async fn connect(cfg: DbConn, pass: String) -> Result<Arc<Open>, String> {
             let (h, p, s2) = (cfg.host.clone(), cfg.port(), s.clone());
             // (0.10.0) SSH itself through one of your machines (a jump host), never through the machine opening it
             let ssh_via = (!cfg.via.is_empty() && crate::core::remote::my_id() != cfg.via).then(|| crate::core::netvia::NetVia { machine: cfg.via.clone(), name: cfg.via_name.clone(), ..Default::default() });
-            let t = tokio::task::spawn_blocking(move || { let via = match &ssh_via { Some(v) => Some(crate::core::netvia::proxy_port(v)?), None => None }; super::tunnel::open_via(&s2, &h, p, askpass.as_deref(), via) }).await.map_err(|e| e.to_string())??;
+            let t = tokio::task::spawn_blocking(move || { let via = match &ssh_via { Some(v) => Some(crate::core::netvia::proxy_port(v).map_err(|e| e.replace("this project's network goes through it. It waits until it is back, or choose This computer in Project Settings", "this connection's SSH goes through it: wait, or edit the connection"))?), None => None }; super::tunnel::open_via(&s2, &h, p, askpass.as_deref(), via) }).await.map_err(|e| e.to_string())??;
             ("127.0.0.1".to_string(), t.port, Some(t)) }
         None => (cfg.host.clone(), cfg.port(), None),
     };
@@ -50,7 +50,9 @@ pub async fn connect(cfg: DbConn, pass: String) -> Result<Arc<Open>, String> {
     // a database on this computer's localhost stays here)
     // (0.9.10) never through the machine that is opening it (a connection of that machine's project)
     let via = (cfg.ssh.is_none() && !cfg.via.is_empty() && crate::core::remote::my_id() != cfg.via).then(|| crate::core::netvia::NetVia { machine: cfg.via.clone(), name: cfg.via_name.clone(), ..Default::default() });
-    let (host, port, fwd) = match via { Some(v) => { let f = crate::core::netvia::forward(&v, &host, port).await?; ("127.0.0.1".to_string(), f.port, Some(f)) } None => (host, port, None) };
+    // (0.10.0) said for a connection: its way is chosen in the connection, not in the project's network
+    let conn_words = |e: String| e.replace("this project's network goes through it. It waits until it is back, or choose This computer in Project Settings", "this connection goes through it: wait, or edit the connection");
+    let (host, port, fwd) = match via { Some(v) => { let f = crate::core::netvia::forward(&v, &host, port).await.map_err(conn_words)?; ("127.0.0.1".to_string(), f.port, Some(f)) } None => (host, port, None) };
     let db = Db::connect(&cfg, &host, port, &pass).await?;
     let (canceller, ddl_commits) = (db.canceller(), db.ddl_commits());
     let o = Arc::new(Open { db: AMutex::new(db), canceller, ddl_commits, tunnel: Mutex::new(tunnel), via: Mutex::new(fwd), cfg: cfg.clone(), host, port, pass, tx: Mutex::new((false, 0)) });
