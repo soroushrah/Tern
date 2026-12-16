@@ -373,6 +373,16 @@ pub fn save(inner: &Inner, mut a: Auto2, by: &str, person: bool) -> Result<Auto2
     put(inner, &a);
     Ok(a)
 }
+/// (0.10.0) On or Off and nothing else: read again under the lock, so what another device changed meanwhile (what to
+/// do, its rules, today's spend) is kept. A person's tap (`by`: its maker or the machine's owner).
+pub fn set_on(inner: &Inner, id: &str, on: bool, by: &str) -> Result<Auto2, String> {
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut a = get(inner, id).ok_or("No such automation")?;
+    if a.by != by && !host::is_owner(inner, by) { return Err("Only who made it (or the machine's owner) changes it".into()) }
+    a.on = on;
+    put(inner, &a);
+    Ok(a)
+}
 impl Auto2 { fn then_rules(&self) -> Vec<String> { vec![self.then.reply.clone(), self.then.set_rule.clone(), self.then.send_rule.clone()] } }
 pub fn delete(inner: &Inner, id: &str, by: &str) -> Result<(), String> {
     let a = get(inner, id).ok_or("No such automation")?;

@@ -106,6 +106,21 @@ impl Workspace {
         }
         out
     }
+    /// (0.10.0) On / Off on a machine without auto2_set_on: its automations read again, then the fresh copy saved.
+    fn agents2_toggle_fresh(&mut self, machine: &str, id: &str, on: bool, done: &'static str, cx: &mut Context<Self>) {
+        let (m, id) = (machine.to_string(), id.to_string());
+        cx.spawn(async move |w, cx| {
+            let m2 = m.clone();
+            let r = cx.background_executor().spawn(async move {
+                let root = crate::core::remote::join(&m2, "/");
+                let v = crate::core::remote::call(&root, "auto2_list", json!({}))?;
+                let mut a = v["automations"].as_array().into_iter().flatten().find(|a| a["id"] == id.as_str()).cloned().ok_or("This automation is gone")?;
+                a["on"] = json!(on);
+                crate::core::remote::call(&root, "auto2_save", json!({ "automation": a, "person": true }))
+            }).await;
+            let _ = w.update(cx, |w, cx| { match r { Ok(_) => w.flash(done, cx), Err(e) => w.flash(&e, cx) } w.agents2_tick(cx); });
+        }).detach();
+    }
     /// Change a machine's limits (its owner).
     pub fn agents2_limits(&mut self, machine: &str, l: crate::core::remote::serverruns::Limits, cx: &mut Context<Self>) {
         // only what changed goes to the machine (a copy not loaded yet never resets the owner's budgets)
@@ -236,7 +251,11 @@ impl Workspace {
         div().flex().flex_col().gap(px(14.))
             .child(div().flex().flex_wrap().items_center().gap(px(10.)).child(div().flex_1().text_size(px(18.)).font_weight(FontWeight::SEMIBOLD).child(a.name.clone()))
                 .child(div().id("ag2-onoff").relative().child(probe("ag2-onoff")).cursor_pointer().h(px(28.)).px(px(10.)).flex().items_center().rounded(px(8.)).bg(if a.on { t.green.opacity(0.18) } else { t.chip }).text_size(px(12.5)).child(if a.on { "On" } else { "Off" })
-                    .on_click(cx.listener(move |w, _, _, cx| { let mut b = a1.clone(); b.on = !b.on; let word = if b.on { "On" } else { "Off" }; w.agents2_call(&m1, "auto2_save", json!({ "automation": b, "person": true }), word, cx); })))
+                    .on_click(cx.listener(move |w, _, _, cx| { let on = !a1.on; let word = if on { "On" } else { "Off" };
+                        // (0.10.0) only On / Off goes (a copy seconds old would undo another device's edit); an older
+                        // machine: its automation read again first, then saved
+                        if crate::core::remote::link(&m1).ok().is_some_and(|l| l.has("auto2_set_on")) { w.agents2_call(&m1, "auto2_set_on", json!({ "id": a1.id, "on": on }), word, cx); }
+                        else { w.agents2_toggle_fresh(&m1, &a1.id, on, word, cx); } })))
                 .child(ghost(t).id("ag2-run").relative().child(probe("ag2-run")).child("Run now").on_click(cx.listener(move |w, _, _, cx| w.agents2_call(&m2, "auto2_run", json!({ "id": a2 }), "", cx))))
                 .child({ let asking = self.agents.confirm_delete.as_deref() == Some(&format!("a2:{}", a.id));
                     ghost(t).id("ag2-del").relative().child(probe("ag2-del")).text_color(if asking { t.red } else { t.mu }).child(if asking { "Delete it? Tap again" } else { "Delete" }).on_click(cx.listener(move |w, _, _, cx| {

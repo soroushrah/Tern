@@ -18,7 +18,8 @@ pub const MAX_PRE: u32 = 16 * 1024;
 /// "typed_start": the machine builds Claude's start arguments itself from a Start's `opts` (any client sends what it
 /// wants, not Claude Code's command line). "conversations": the machine serves a session's conversation (Call
 /// conversation). "machine_load": the machine says its load, memory and disk (Call machine).
-pub const CAPS: &[&str] = &["tolerant", "caps", "fs_changes", "write_base", "host_exe", "auto_answers", "text_files", "server_team", "server_auto", "typed_start", "conversations", "machine_load", "agents2"];
+/// "auto2_set_on" (0.10.0): an automation is turned On or Off by itself (only that field: another device's edit stays).
+pub const CAPS: &[&str] = &["tolerant", "caps", "fs_changes", "write_base", "host_exe", "auto_answers", "text_files", "server_team", "server_auto", "typed_start", "conversations", "machine_load", "agents2", "auto2_set_on"];
 pub fn caps() -> Vec<String> { CAPS.iter().map(|c| c.to_string()).collect() }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
