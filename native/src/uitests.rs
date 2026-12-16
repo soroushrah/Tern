@@ -7106,7 +7106,7 @@ fn each_server_gets_the_claude_key_chosen_for_it(cx: &mut TestAppContext) {
     let (h, ws) = open(cx, st);
     frame(cx, h);
     cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.open_overlay("settings", window, cx))).unwrap();
-    frame(cx, h); click(cx, h, "set-tab-remote"); frame(cx, h);
+    frame(cx, h); click(cx, h, "set-tab-machines"); frame(cx, h);
     // the server rows are far down Settings → Remote: scrolled to before each tap
     let tap = |cx: &mut TestAppContext, name: &str| {
         let win = cx.update_window(h, |_, window, _| window.viewport_size()).unwrap();
@@ -7125,7 +7125,7 @@ fn each_server_gets_the_claude_key_chosen_for_it(cx: &mut TestAppContext) {
         let (kn, ki) = cx.read(|cx| { let r = &ws.read(cx).remote; (r.key_name_input.clone().unwrap(), r.key_input.clone().unwrap()) });
         cx.update_window(h, |_, window, cx| { kn.update(cx, |s, cx| s.set_value(name.to_string(), window, cx)); ki.update(cx, |s, cx| s.set_value(key.to_string(), window, cx)); }).unwrap();
         frame(cx, h); tap(cx, "acct-add"); frame(cx, h);
-        click(cx, h, "set-tab-remote"); frame(cx, h);
+        click(cx, h, "set-tab-machines"); frame(cx, h);
     };
     add(cx, "Personal UI", "sk-ant-ui-personal");
     add(cx, "Work client UI", "sk-ant-ui-work");
@@ -7150,7 +7150,7 @@ fn each_server_gets_the_claude_key_chosen_for_it(cx: &mut TestAppContext) {
     assert_eq!(eff(cx)[2], ("Client server".into(), Some("Work client UI".into())), "still on its key");
     assert!(cx.read(|cx| ws.read(cx).saved.settings.claude_keys.iter().any(|k| k == "Work client UI")), "not removed while Client server uses it");
     // once nothing uses it, it goes
-    click(cx, h, "set-tab-remote"); frame(cx, h);
+    click(cx, h, "set-tab-machines"); frame(cx, h);
     tap(cx, "rm-srv-2-off"); frame(cx, h);
     click(cx, h, "set-tab-claude"); frame(cx, h);
     tap(cx, "acct-key-del-1"); frame(cx, h);
@@ -7167,7 +7167,7 @@ fn settings_offer_to_restart_sessions_on_the_new_account(cx: &mut TestAppContext
     let (h, ws) = open(cx, state(json!([{"kind":"user","text":"hi"}]), json!({})));
     frame(cx, h);
     cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { w.remote.restart_asks = vec![("e".repeat(64), "Work server".into(), "your key \"Work client\"".into(), 2)]; w.open_overlay("settings", window, cx); })).unwrap();
-    frame(cx, h); click(cx, h, "set-tab-remote"); frame(cx, h);
+    frame(cx, h); click(cx, h, "set-tab-machines"); frame(cx, h);
     assert!(drawn("rm-restart-0") && drawn("rm-restart-yes-0") && drawn("rm-restart-no-0"), "the question and its two answers");
     click(cx, h, "rm-restart-no-0");
     crate::ui::kit::PROBES.with(|p| p.borrow_mut().clear()); frame(cx, h);

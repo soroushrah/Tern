@@ -83,24 +83,24 @@ impl Workspace {
         // this Mac's own sign-in
         out.push(row("This computer's sign-in", self.remote.mac_signin.clone().unwrap_or_default(), b("acct-signin".into(), "Sign in / Switch").on_click(cx.listener(|w, _, _, cx| { w.overlay = None; w.remote.mac_signin = None; w.fix_claude("signin", cx); })).into_any_element()).into_any_element());
         // (0.9.10) the same account as a token, for other machines: Claude Code's own `claude setup-token`
-        out.push(row("Make a token from this computer's sign-in", "Runs claude setup-token in a terminal (your browser opens: approve it). Tern saves the token it prints as \"This computer's account (token)\", to choose for other machines or projects. A token gets no claude.ai connectors.".into(),
+        out.push(row("Make a token from it", "For other machines or projects. A token gets no claude.ai connectors.".into(),
             b("acct-mktoken".into(), "Make token").on_click(cx.listener(|w, _, _, cx| w.acct_make_token(cx))).into_any_element()).into_any_element());
         // your keys and tokens, each with what uses it
         let keys = self.saved.settings.claude_keys.clone();
         for (i, name) in keys.iter().enumerate() {
             let mut used: Vec<String> = vec![];
             if self.saved.settings.claude_local == *name { used.push("projects on this computer (default)".into()); }
-            if self.saved.settings.claude_default == *name { used.push("servers (default)".into()); }
+            if self.saved.settings.claude_default == *name { used.push("other machines (default)".into()); }
             used.extend(self.saved.settings.remote_macs.iter().filter(|m| m.claude == *name).map(|m| m.name.clone()));
             let projects: Vec<String> = self.saved.projects.iter().filter(|p| p.claude_key.as_deref() == Some(name.as_str())).map(|p| p.name.clone()).collect();
             used.extend(projects.iter().cloned());
             let (n2, p2) = (name.clone(), projects.clone());
-            out.push(row(&self.acct_words(name), if used.is_empty() { "Not used now".into() } else { format!("Used by: {}", used.join(", ")) },
+            out.push(row(&{ let (n, k) = self.acct_short(name); if k.is_empty() { n } else { format!("{n} · {k}") } }, if used.is_empty() { "Not used now".into() } else { format!("Used by: {}", used.join(", ")) },
                 b(format!("acct-key-del-{i}"), "Remove").on_click(cx.listener(move |w, _, _, cx| { match crate::core::claude_keys::remove(&mut w.saved.settings, &n2, &p2) { Ok(()) => { w.persist(); w.keys_changed(cx); w.flash(&format!("\"{n2}\" removed"), cx); } Err(e) => w.flash(&e, cx) } cx.notify(); })).into_any_element()).into_any_element());
         }
         let kn = self.remote.key_name_input.get_or_insert_with(|| cx.new(|cx| InputState::new(window, cx).placeholder("Name (Work, Personal…)"))).clone();
         let ki = self.remote.key_input.get_or_insert_with(|| cx.new(|cx| InputState::new(window, cx).placeholder("sk-ant-api… or sk-ant-oat…").masked(true))).clone();
-        out.push(row(if keys.is_empty() { "Add a key or token" } else { "Add another" }, "An API key from console.anthropic.com (billed per use), or a token from `claude setup-token` (uses that claude.ai plan; it gets no claude.ai connectors). Each person uses their own: never share a subscription.".into(),
+        out.push(row(if keys.is_empty() { "Add a key or token" } else { "Add another" }, "An API key from console.anthropic.com, or a token from claude setup-token.".into(),
             div().flex().flex_wrap().items_center().gap(px(6.))
                 .child(div().w(px(140.)).child(Input::new(&kn).small()))
                 .child(div().w(px(170.)).child(Input::new(&ki).small()))
@@ -116,11 +116,11 @@ impl Workspace {
         let mut ctl = div().flex().flex_wrap().items_center().gap(px(6.))
             .child(chip("acct-def-mac".into(), "This computer's sign-in".into(), local.is_empty()).on_click(cx.listener(|w, _, _, cx| { w.saved.settings.claude_local.clear(); let p = w.acct_default_users(); w.acct_changed(p, cx); })));
         for (i, name) in keys.iter().enumerate() { let n2 = name.clone(); ctl = ctl.child(chip(format!("acct-def-{i}"), name.clone(), &local == name).on_click(cx.listener(move |w, _, _, cx| { w.saved.settings.claude_local = n2.clone(); let p = w.acct_default_users(); w.acct_changed(p, cx); }))); }
-        out.push(row("Projects on this computer use", "Unless a project chooses its own (right-click its tab → Claude account…). Projects on another machine: their own choice, else Settings → Remote access → Claude account on other machines.".into(), ctl.into_any_element()).into_any_element());
+        out.push(row("Default for projects here", String::new(), ctl.into_any_element()).into_any_element());
         // projects with their own account
         let own: Vec<(String, String, String)> = self.saved.projects.iter().filter(|p| p.claude_key.is_some() && !crate::core::remote::is_remote(&p.root)).map(|p| (p.id.clone(), p.name.clone(), self.acct_of(p))).collect();
         for (pid, name, words) in own { let p2 = pid.clone();
-            out.push(row(&name, format!("Its own: {words}"), b(format!("acct-reset-{pid}"), "Use the default").on_click(cx.listener(move |w, _, _, cx| { if let Some(p) = w.saved.projects.iter_mut().find(|p| p.id == p2) { p.claude_key = None; } w.acct_changed(vec![p2.clone()], cx); })).into_any_element()).into_any_element()); }
+            out.push(row(&name, words, b(format!("acct-reset-{pid}"), "Use the default").on_click(cx.listener(move |w, _, _, cx| { if let Some(p) = w.saved.projects.iter_mut().find(|p| p.id == p2) { p.claude_key = None; } w.acct_changed(vec![p2.clone()], cx); })).into_any_element()).into_any_element()); }
         out
     }
     /// (0.9.10) `claude setup-token` in a terminal tab here; the token it prints is saved (never shown, never logged) as

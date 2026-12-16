@@ -1,6 +1,6 @@
 # Settings
 
-Settings is a popup with ten sections on the left: General, Editor, Files, Runtimes, Claude, Remote access, Sounds, Language servers, Shortcuts, Updates. Every option applies at once (text fields save on Enter or when leaving the field) and is kept in Tern's state file. This topic lists every option with its exact label, choices, default and effect.
+Settings is a popup with its sections on the left, in groups (0.10.0): General, Claude, Editor, Snippets, Shortcuts, Languages, Files, Sounds; MACHINES: Machines, Network, Share this Mac; TOOLS: Tools, Runtimes; then Updates. A project's own choices (where it runs, its Claude account, network, databases) are in its Project Settings (right-click its tab → Project Settings…, the account chip, Project → Project Settings…, ⌘;); Settings holds the defaults. Every option applies at once (text fields save on Enter or when leaving the field) and is kept in Tern's state file. This topic lists every option with its exact label, choices, default and effect.
 
 ## Opening Settings
 
@@ -71,7 +71,9 @@ Defaults for Claude sessions (topic claude has the details):
 - "Suggest next prompts": On / Off (default On). "grey text in the box after each reply; → or Tab uses it (one small extra model call per reply)".
 - "Vim keys in the message box": On / Off (default Off). Vim-style normal / insert modes in the chat's message box.
 
-## Remote access
+## Share this Mac
+
+(0.10.0: was "Remote access"; the Claude account on each machine moved to Machines.)
 
 Lets other Macs open this Mac's folders (topic remote). Only the first Tern window serves remote access; in another window this section says: "This is Tern window N. Remote access is served by your first Tern window: turn it on and copy this Mac's ID there. This window can still connect to other Macs (the globe), with an ID of its own: the other Mac asks to allow it once."
 - "This Mac's ID": the ID to give to the Mac the user wants to work from ("It stays the same until you make a new one."). "Copy" copies it ("ID copied"). "New ID…" asks again with "Keep it" / "Make a new ID" (red); a new ID means the old one stops working and Macs must be let in again ("New ID made: the old one no longer works").
@@ -87,7 +89,9 @@ Git sounds (topic git). Each row shows the chosen sound's name or "None", "▶" 
 - "New tag": "when a tag is made here (tags that come with a fetch or pull stay silent)".
 - "Merge request": "when Claude opens a pull or merge request (gh pr create, glab mr create)".
 
-## Language servers
+## Languages
+
+(0.10.0: was "Language servers".)
 
 Intro: "Language helpers (language servers) give the editor completion, go to definition, hover info, quick fixes and error underlines. Each starts only when you open a file of its language, and Tern sets it up the first time (into ~/.tern/servers, never system-wide). Without one a file still opens and edits normally. Off: never started for that language." A row per helper Tern knows (the languages of the open files first): "PHP · Intelephense", "Laravel (with PHP's) · Laravel LSP", "TypeScript / JavaScript · vtsls", "Vue · Vue language server", "Svelte · Svelte language server", "Python · basedpyright", "Python (lint, fixes, format) · Ruff" (0.9.1: only in projects that configure Ruff — `[tool.ruff]` in pyproject.toml, ruff.toml, .ruff.toml —; elsewhere its row says "off: this project does not configure Ruff ([tool.ruff] in pyproject.toml, ruff.toml); On starts it in every Python project", and On turns it on for every Python project (saved as `lspOn`), Off turns it off everywhere (`lspOff`)), "Go · gopls", "Rust · rust-analyzer", "Java · Eclipse JDT LS", "Kotlin · Kotlin LSP" (0.9.1: set up by Tern, a big download asked first: "Install sets it up (downloads Kotlin LSP (about 360 MB, 1.1 GB once unpacked)); opening a file of this language asks first"), "C / C++ / Objective-C · clangd", "CSS / SCSS / Less · CSS language server", "HTML · HTML language server", "JSON · JSON language server", "YAML · YAML language server", "Bash / Shell · Bash language server". Each shows its state ("installed", "set up by Tern the first time you open a file of this language" — for a big one "Install sets it up (downloads clangd (about 100 MB)); opening a file of this language asks first" —, the set-up's step while it installs, its error, "only in Laravel projects (artisan)", "off"), "Memory: …" (what it usually takes), an "Install" button when it is missing or not set up completely (sets it up now, where the project is, also right after a failure; the status bar and the helpers' menu show the steps), (0.9.1) a "Cancel" button while it is set up (stops it, see the editor topic), a line saying why a copy found on PATH was passed over ("Tern uses its own Intelephense: the Intelephense at … is 1.8, older than 1.10"), and an "On" / "Off" switch (Off stops it now and it is never started for that language; the status bar says "· off"; saved in your settings as `lspOff`). Looking for the helpers runs in the background (never while drawing). For a project on another machine the rows are that machine's helpers ("Asking the other machine…" while loading) and Install installs there; Off is yours (this window starts none for that language).
 
@@ -182,9 +186,16 @@ automations (Tern's shell wrapper takes it away from the commands Claude runs; 0
 which forced every session to the "default" permission mode), never to its terminals. A
 project whose own `.claude/settings*.json` sets an account (env ANTHROPIC_API_KEY / CLAUDE_CODE_OAUTH_TOKEN /
 ANTHROPIC_AUTH_TOKEN, or apiKeyHelper) keeps it: Tern says so and does not set one. A chosen key that is no longer on
-this Mac: the session does not start ("…It does not start on another account by itself."). Other machines' accounts are in Settings → Remote access → "Claude account on other machines" (0.9.10: every machine,
+this Mac: the session does not start ("…It does not start on another account by itself."). Other machines' accounts are in Settings → Machines → "Claude account on each" (0.9.10: every machine,
 a Mac running Tern as well as a Tern Server or a codespace; "Default for other machines" and each machine: "Its own
 sign-in" or one of your keys/tokens; that machine stays signed in as it is for its own work; before 0.9.10 only Tern
 Servers got your key, so on update other Macs keep their own sign-in until you choose). A token goes as a token.
 (0.9.10) A project on another machine chooses too (right-click its tab → Claude account…): "Same as <machine> (…)",
 "<machine>'s own sign-in", or one of your keys/tokens: sent for that project's sessions only, never kept there.
+
+## Machines
+
+(0.10.0) The machines you work on (Macs with Tern, Tern Servers, codespaces): "Connect to a Mac or server…", and
+"Claude account on each": a Default (its own sign-in, or one of your keys or tokens) and, per machine, Default / Its
+own sign-in / a key or token, and "Keep after restart" (the key stays on that machine so its runs and automations go on
+after it restarts). "Your keys and tokens…" opens Settings → Claude.

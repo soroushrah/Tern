@@ -1150,7 +1150,9 @@ impl Workspace {
     }
 
     /// Settings → Remote access.
-    pub fn remote_settings(&mut self, t: &Theme, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    /// (0.10.0) Two pages: Settings → Share this Mac (`machines` false: this Mac's ID, who may come in) and Settings →
+    /// Machines (`machines` true: the machines you work on and the Claude account your sessions use on each).
+    pub fn remote_settings(&mut self, t: &Theme, machines: bool, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         if !crate::core::instance::is_main() {
             return vec![div().py(px(10.)).text_size(px(13.5)).text_color(t.mu).child(format!("This is Tern window {}. Remote access is served by your first Tern window: turn it on and copy this Mac's ID there. This window can still connect to other Macs (the globe), with an ID of its own: the other Mac asks to allow it once.", crate::core::instance::n())).into_any_element()]
         }
@@ -1165,21 +1167,22 @@ impl Workspace {
         let seg = |id: &str, label: &str, sel: bool| div().id(SharedString::from(id.to_string())).cursor_pointer().relative().child(probe(id.to_string())).h(px(26.)).px(px(12.)).flex().items_center().rounded(px(7.)).text_size(px(13.)).font_weight(FontWeight::MEDIUM).when(sel, |d| d.bg(t.island).text_color(t.tx).shadow_sm()).when(!sel, |d| d.text_color(t.mu)).child(label.to_string());
         let me2 = me.clone();
         let mut out = vec![
-            row("This Mac's ID", "Give it to the Mac you want to work from. It stays the same until you make a new one.", div().flex().items_center().gap(px(6.))
+            row("This Mac's ID", "Give it to the Mac you work from.", div().flex().items_center().gap(px(6.))
                 .child(div().relative().child(probe("rm-id")).w(px(250.)).overflow_hidden().whitespace_nowrap().text_ellipsis().font_family(MONO).text_size(px(12.)).text_color(t.mu).child(me.clone()))
                 .child(b("rm-copy", "Copy").on_click(cx.listener(move |w, _, _, cx| { cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(me2.clone())); w.flash("ID copied", cx); })))
                 .when(!self.remote.confirm_new, |d| d.child(b("rm-new", "New ID…").on_click(cx.listener(|w, _, _, cx| { w.remote.confirm_new = true; cx.notify(); }))))
                 // asked once more: the old ID stops working and everyone must be let in again
                 .when(self.remote.confirm_new, |d| d.child(b("rm-new-no", "Keep it").on_click(cx.listener(|w, _, _, cx| { w.remote.confirm_new = false; cx.notify(); })))
                     .child(div().id("rm-new-yes").cursor_pointer().relative().child(probe("rm-new-yes")).h(px(28.)).px(px(10.)).flex().items_center().rounded(px(8.)).bg(t.red).text_size(px(13.)).text_color(gpui_kit::white()).child("Make a new ID").on_click(cx.listener(|w, _, _, cx| { w.remote.confirm_new = false; remote::new_id(); w.flash("New ID made: the old one no longer works", cx); cx.notify(); })))).into_any_element()).into_any_element(),
-            row("Allow remote access", "Other Macs can connect with this Mac's ID: a Mac you let in, or one that knows the password. Claude, files and git run here.", div().flex().items_center().p(px(2.)).rounded(px(9.)).bg(t.island2)
+            row("Let other Macs in", "", div().flex().items_center().p(px(2.)).rounded(px(9.)).bg(t.island2)
                 .child(seg("rm-on", "On", on).on_click(cx.listener(|w, _, _, cx| { if let Err(e) = remote::set_access(true) { w.flash(&e, cx); } cx.notify(); })))
                 .child(seg("rm-off", "Off", !on).on_click(cx.listener(|_, _, _, cx| { let _ = remote::set_access(false); cx.notify(); }))).into_any_element()).into_any_element(),
-            row("Password", if cfg.pw.is_some() { "Set: a Mac with the ID and this password comes in without asking. 5 wrong tries turn it off for 15 minutes (longer each time)." } else { "None: every new Mac is asked about here (Allow / Deny)." }, div().flex().items_center().gap(px(6.))
+            row("Password", if cfg.pw.is_some() { "A Mac with the ID and the password comes in." } else { "None: you are asked for each new Mac." }, div().flex().items_center().gap(px(6.))
                 .child(div().w(px(180.)).child(Input::new(&pw).small()))
                 .child(b("rm-setpw", if cfg.pw.is_some() { "Change" } else { "Set" }).on_click(cx.listener(move |w, _, window, cx| { let v = pw.read(cx).value().to_string(); if v.chars().count() < 6 { w.flash("Use at least 6 characters", cx); return } remote::update_host(|c| c.set_password(Some(&v))); pw.update(cx, |s, cx| s.set_value("", window, cx)); w.flash("Password set", cx); cx.notify(); })))
                 .when(cfg.pw.is_some(), |d| d.child(b("rm-nopw", "Remove").on_click(cx.listener(|w, _, _, cx| { remote::update_host(|c| c.set_password(None)); w.flash("No password: new Macs are asked about", cx); cx.notify(); })))).into_any_element()).into_any_element(),
         ];
+        if machines { out.clear(); }
         // (0.7.5) which Claude account sessions on each Tern Server use: this person's named keys, a default (off: a
         // server's own account), and a choice per server (as the default, off, or one of the keys)
         if crate::core::claude_keys::move_old(&mut self.saved.settings) { self.persist(); }
@@ -1190,8 +1193,10 @@ impl Workspace {
         let servers_list: Vec<crate::core::store::RemoteMac> = self.saved.settings.remote_macs.clone();
         let roles = SERVER_ROLE.lock().unwrap().clone();
         let chipb = |id: String, label: String, sel: bool| div().id(SharedString::from(id.clone())).cursor_pointer().relative().child(probe(id)).h(px(28.)).px(px(10.)).flex().items_center().rounded(px(8.)).text_size(px(13.)).max_w(px(200.)).overflow_hidden().whitespace_nowrap().text_ellipsis().when(sel, |d| d.bg(t.sel_soft).text_color(t.tx)).when(!sel, |d| d.bg(t.chip).text_color(t.mu)).child(label);
-        out.push(div().pt(px(14.)).pb(px(2.)).text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).child("Claude account on other machines").into_any_element());
-        out.push(div().pb(px(6.)).text_size(px(12.5)).text_color(t.fa).child("Which Claude account your sessions on another machine use (a Mac running Tern, a Tern Server, a codespace): its own sign-in, or one of your keys or tokens (that machine stays signed in as it is for its own work).").into_any_element());
+        if machines {
+        if servers_list.is_empty() { out.push(div().py(px(8.)).text_color(t.mu).child("No machines yet").into_any_element()); }
+        out.push(div().pb(px(4.)).flex().child(b("rm-add-machine", "Connect to a Mac or server…").on_click(cx.listener(|w, _, window, cx| { w.overlay = None; w.open_remote(window, cx); cx.notify(); }))).into_any_element());
+        out.push(div().pt(px(14.)).pb(px(2.)).text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).child("Claude account on each").into_any_element());
         // sessions running on the account before the change: restart them on the new one? (what they do now stops)
         for (i, (id, name, acct, n)) in self.remote.restart_asks.clone().into_iter().enumerate() {
             let (id2, id3) = (id.clone(), id.clone());
@@ -1210,36 +1215,38 @@ impl Workspace {
                         cx.notify();
                     })))).into_any_element());
         }
-        // (0.9.9) your keys and tokens themselves are in Settings → Claude → Account (projects on this computer use them too)
-        out.push(row("Your Claude keys and tokens", if keys.is_empty() { "None yet: add one in Settings → Claude → Account (an API key, or a token from claude setup-token)." } else { "Added and removed in Settings → Claude → Account." },
-            b("rm-keys-open", "Open").on_click(cx.listener(|w, _, window, cx| { w.open_overlay("settings", window, cx); if let Some(o) = w.overlay.as_mut() { o.tab = "claude".into(); } cx.notify(); })).into_any_element()).into_any_element());
+        // (0.9.9) your keys and tokens themselves are in Settings → Claude
+        out.push(div().pb(px(4.)).child(div().id("rm-keys-open").relative().child(probe("rm-keys-open")).cursor_pointer().text_size(px(12.5)).text_color(t.blue).child(if keys.is_empty() { "Add a key or token…" } else { "Your keys and tokens…" })
+            .on_click(cx.listener(|w, _, window, cx| { w.open_overlay("settings", window, cx); if let Some(o) = w.overlay.as_mut() { o.tab = "claude".into(); } cx.notify(); }))).into_any_element());
         // the default
         let mut dctl = div().flex().flex_wrap().items_center().gap(px(6.))
             .child(chipb("rm-kdef-off".into(), "Its own sign-in".into(), def.is_empty()).on_click(cx.listener(|w, _, _, cx| { w.saved.settings.claude_default.clear(); w.persist(); w.keys_changed(cx); cx.notify(); })));
         for (i, name) in keys.iter().enumerate() { let n2 = name.clone(); dctl = dctl.child(chipb(format!("rm-kdef-k-{i}"), name.clone(), &def == name).on_click(cx.listener(move |w, _, _, cx| { w.saved.settings.claude_default = n2.clone(); w.persist(); w.keys_changed(cx); cx.notify(); }))); }
-        out.push(row("Default for other machines", if def.is_empty() { "Its own sign-in: each machine uses the Claude it is signed in to, unless you choose a key or token for it below." } else { "On: servers use this key, unless you choose otherwise for one below." }, dctl.into_any_element()).into_any_element());
+        out.push(row("Default", "", dctl.into_any_element()).into_any_element());
         // each server
         for (j, m) in servers_list.iter().enumerate() {
             // "off" is the server's own account: on a server this device does not own, only when its owner set a company key
             let off_ok = roles.get(&m.id).is_none_or(|(owner, company)| *owner || *company);
-            let now = match crate::core::claude_keys::effective(&self.saved.settings, m) { Some((n, _)) => format!("Sessions here use your key \"{n}\""), None if off_ok => "Sessions here use its own sign-in".to_string(), None => "This machine is shared and has no company key: choose one of your keys or tokens".to_string() };
+            let now = match crate::core::claude_keys::effective(&self.saved.settings, m) { Some(_) => String::new(), None if off_ok => String::new(), None => "Shared machine without a company key: choose one of yours".to_string() };
             let id1 = m.id.clone();
             let mut ctl = div().flex().flex_wrap().items_center().gap(px(6.))
-                .child(chipb(format!("rm-srv-{j}-def"), if def.is_empty() { "As the default (its own sign-in)".into() } else { format!("As the default ({def})") }, m.claude.is_empty()).on_click(cx.listener(move |w, _, _, cx| { if let Some(x) = w.saved.settings.remote_macs.iter_mut().find(|x| x.id == id1) { x.claude.clear(); } w.persist(); w.keys_changed(cx); cx.notify(); })));
+                .child(chipb(format!("rm-srv-{j}-def"), "Default".to_string(), m.claude.is_empty()).on_click(cx.listener(move |w, _, _, cx| { if let Some(x) = w.saved.settings.remote_macs.iter_mut().find(|x| x.id == id1) { x.claude.clear(); } w.persist(); w.keys_changed(cx); cx.notify(); })));
             if off_ok { let id2 = m.id.clone(); ctl = ctl.child(chipb(format!("rm-srv-{j}-off"), "Its own sign-in".into(), m.claude == "off").on_click(cx.listener(move |w, _, _, cx| { if let Some(x) = w.saved.settings.remote_macs.iter_mut().find(|x| x.id == id2) { x.claude = "off".into(); } w.persist(); w.keys_changed(cx); cx.notify(); }))); }
             for (i, name) in keys.iter().enumerate() { let (id3, n2) = (m.id.clone(), name.clone()); ctl = ctl.child(chipb(format!("rm-srv-{j}-k-{i}"), name.clone(), &m.claude == name).on_click(cx.listener(move |w, _, _, cx| { if let Some(x) = w.saved.settings.remote_macs.iter_mut().find(|x| x.id == id3) { x.claude = n2.clone(); } w.persist(); w.keys_changed(cx); cx.notify(); }))); }
             // (0.8.4) kept there: its runs and automations go on after the server restarts
-            if crate::core::claude_keys::effective(&self.saved.settings, m).is_some() { let id4 = m.id.clone(); ctl = ctl.child(chipb(format!("rm-srv-{j}-keep"), "Keep it there".into(), m.keep_key).on_click(cx.listener(move |w, _, _, cx| { if let Some(x) = w.saved.settings.remote_macs.iter_mut().find(|x| x.id == id4) { x.keep_key = !x.keep_key; } w.persist(); w.keys_changed(cx); cx.notify(); }))); }
+            if crate::core::claude_keys::effective(&self.saved.settings, m).is_some() { let id4 = m.id.clone(); ctl = ctl.child(chipb(format!("rm-srv-{j}-keep"), "Keep after restart".into(), m.keep_key).on_click(cx.listener(move |w, _, _, cx| { if let Some(x) = w.saved.settings.remote_macs.iter_mut().find(|x| x.id == id4) { x.keep_key = !x.keep_key; } w.persist(); w.keys_changed(cx); cx.notify(); }))); }
             out.push(row(&m.name, &now, ctl.into_any_element()).into_any_element());
         }
+        }
+        if machines { return out }
         let servers = self.saved.settings.remote_servers;
         let started = self.remote.servers_at_start.get_or_insert(servers).to_owned();
-        out.push(row("Use n0's servers", &format!("For Macs outside this network: n0's free service finds the other Mac by its ID, and passes the encrypted connection along until the two Macs connect directly. n0 sees which Macs are online, never the content. Off: only Macs on this network can be reached, and Tern never contacts n0.{}", if started != servers { " Applies when Tern restarts." } else { "" }),
+        out.push(row("Reach Macs on other networks", &format!("Through n0's free relay; it never sees content.{}", if started != servers { " Applies when Tern restarts." } else { "" }),
             div().flex().items_center().p(px(2.)).rounded(px(9.)).bg(t.island2)
                 .child(seg("rm-n0-on", "On", servers).on_click(cx.listener(|w, _, _, cx| { w.saved.settings.remote_servers = true; w.persist(); cx.notify(); })))
                 .child(seg("rm-n0-off", "Off", !servers).on_click(cx.listener(|w, _, _, cx| { w.saved.settings.remote_servers = false; w.persist(); cx.notify(); }))).into_any_element()).into_any_element());
         let guests = remote::guests();
-        if cfg.trusted.is_empty() { out.push(row("Macs let in", "None yet.", div().into_any_element()).into_any_element()); }
+        if cfg.trusted.is_empty() { out.push(row("Macs let in", "None yet", div().into_any_element()).into_any_element()); }
         for (i, tr) in cfg.trusted.iter().enumerate() {
             let now_in = guests.iter().any(|g| g.1 == tr.id);
             let id = tr.id.clone();

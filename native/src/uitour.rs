@@ -101,7 +101,7 @@ fn steps(t: &mut Tour) {
     t.ws(|w, _, cx| { w.open_proj_dlg("r", cx); cx.notify(); }); t.shot("remote-project-settings");
     reset(t); t.ws(|w, _, cx| { w.switch_project("p"); cx.notify(); });
     // Settings, every page
-    for tab in ["general", "tools", "editor", "snippets", "files", "runtimes", "claude", "remote", "network", "sounds", "lsp", "keymap", "updates"] { settings(t, tab); t.shot(&format!("settings-{tab}")); }
+    for (tab, _) in crate::ui::overlays::SETTINGS_TABS { settings(t, tab); t.shot(&format!("settings-{tab}")); }
     // databases, docker, web, agents
     reset(t); t.ws(|w, _, cx| w.open_db(cx)); t.shot("databases");
     t.ws(|w, window, cx| { w.db_open_dialog(None, window, cx); cx.notify(); }); t.shot("database-new-connection");

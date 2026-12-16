@@ -16,7 +16,11 @@ thread_local! {
 }
 /// A popup's height limit: its own size, but never taller than the window allows.
 /// Settings' categories (left), in order.
-pub const SETTINGS_TABS: [(&str, &str); 13] = [("general", "General"), ("tools", "Tools"), ("editor", "Editor"), ("snippets", "Snippets"), ("files", "Files"), ("runtimes", "Runtimes"), ("claude", "Claude"), ("remote", "Remote access"), ("network", "Network"), ("sounds", "Sounds"), ("lsp", "Language servers"), ("keymap", "Shortcuts"), ("updates", "Updates")];
+pub const SETTINGS_TABS: [(&str, &str); 14] = [("general", "General"), ("claude", "Claude"), ("editor", "Editor"), ("snippets", "Snippets"), ("keymap", "Shortcuts"), ("lsp", "Languages"), ("files", "Files"), ("sounds", "Sounds"),
+    ("machines", "Machines"), ("network", "Network"), ("remote", "Share this Mac"), ("tools", "Tools"), ("runtimes", "Runtimes"), ("updates", "Updates")];
+/// (0.10.0) The sidebar's groups (a newcomer found one flat list of 13): a heading, then its categories.
+pub const SETTINGS_GROUPS: [(&str, &[&str]); 4] = [("", &["general", "claude", "editor", "snippets", "keymap", "lsp", "files", "sounds"]),
+    ("Machines", &["machines", "network", "remote"]), ("Tools", &["tools", "runtimes"]), ("", &["updates"])];
 pub(crate) fn ov_max(h: f32) -> gpui_kit::Pixels { px(h).min(OV_MAX.with(|m| m.get())) }
 
 gpui_kit::actions!(tern, [ToggleClaude, ToggleTerm, SearchEverywhere, Switcher, Settings, Commit, NewSession, ChatFind, CloseOverlay, OvUp, OvDown, OvEnter, OvTab, OvShiftTab, FindInFiles, ToggleTree, GotoClass, GotoFile, GotoSymbol]);
@@ -216,10 +220,12 @@ impl Workspace {
             .child(div().h(px(52.)).flex().items_center().px(px(20.)).border_b_1().border_color(t.bd).child(div().flex_1().font_weight(FontWeight::SEMIBOLD).text_size(px(15.)).child("Settings")).child(kbd(t, "esc")))
             .child(div().flex_1().min_h_0().flex()
                 // the categories: one is shown at a time
-                .child(div().w(px(176.)).flex_none().border_r_1().border_color(t.bd).p(px(8.)).flex().flex_col().gap(px(2.)).children(SETTINGS_TABS.iter().map(|(id, title)| { let on = sec == *id; let id2 = id.to_string();
-                    div().id(SharedString::from(format!("set-tab-{id}"))).relative().child(probe(format!("set-tab-{id}"))).cursor_pointer().h(px(32.)).px(px(10.)).flex().items_center().rounded(px(8.)).text_size(px(13.5))
+                .child(div().w(px(176.)).flex_none().border_r_1().border_color(t.bd).p(px(8.)).flex().flex_col().gap(px(2.)).children(SETTINGS_GROUPS.iter().flat_map(|(group, ids)| {
+                    let head = (!group.is_empty()).then(|| div().mt(px(10.)).px(px(10.)).pb(px(2.)).text_size(px(11.5)).font_weight(FontWeight::SEMIBOLD).text_color(t.fa).child(group.to_uppercase()).into_any_element());
+                    head.into_iter().chain(ids.iter().filter_map(|id| SETTINGS_TABS.iter().find(|x| x.0 == *id)).map(|(id, title)| { let on = sec == *id; let id2 = id.to_string();
+                    div().id(SharedString::from(format!("set-tab-{id}"))).relative().child(probe(format!("set-tab-{id}"))).cursor_pointer().h(px(30.)).px(px(10.)).flex().items_center().rounded(px(8.)).text_size(px(13.5))
                         .when(on, |d| d.bg(t.sel).text_color(t.tx).font_weight(FontWeight::MEDIUM)).when(!on, |d| d.text_color(t.mu).hover(|s| s.bg(t.hover)))
-                        .child(title.to_string()).on_click(cx.listener(move |w, _, _, cx| { if id2 == "keymap" { w.keys.sc_found = None; } if let Some(o) = w.overlay.as_mut() { o.tab = id2.clone(); } cx.notify(); })) })))
+                        .child(title.to_string()).on_click(cx.listener(move |w, _, _, cx| { if id2 == "keymap" { w.keys.sc_found = None; } if let Some(o) = w.overlay.as_mut() { o.tab = id2.clone(); } cx.notify(); })).into_any_element() })).collect::<Vec<_>>() })))
             .child(div().id("set-body").relative().child(probe("set-body")).flex_1().min_w_0().min_h_0().overflow_y_scroll().overflow_x_hidden().px(px(24.)).pb(px(22.)).pt(px(14.)).flex().flex_col()
                 .child(div().mb(px(4.)).text_size(px(16.)).font_weight(FontWeight::SEMIBOLD).child(SETTINGS_TABS.iter().find(|x| x.0 == sec).map(|x| x.1).unwrap_or("")))
                 .when_some(snips, |d, x| d.child(x))
@@ -271,7 +277,8 @@ impl Workspace {
                 .when(sec == "claude", |d| d.child(row("Vim keys in the message box", "", seg!("vim", onoff, st.vim_input, |w: &mut Workspace, v: bool| w.saved.settings.vim_input = v).into_any_element())))
                 .when(sec == "general", |d| d.child(row("Keep this Mac awake", "While Tern is open, so long Claude work and builds are not cut off by sleep (macOS caffeinate). Also ☕ in the status bar. While another Mac is connected to this one, it stays awake by itself.", seg!("awake", [("off".to_string(), "Off"), ("on".to_string(), "On"), ("system".to_string(), "On, screen may sleep")], st.keep_awake.clone(), |w: &mut Workspace, v: String| { w.saved.settings.keep_awake = v; w.apply_awake(); }).into_any_element())))
                 .when(sec == "general", |d| d.child(row("Run this Mac's tasks in the background", "New task and automations of the projects on this Mac go through Tern's engine here, as on a server: planned, worked on in their own copy, checked and reviewed, and they go on when Tern is closed. Off: a task is a plain chat.", seg!("engine", [(false, "On"), (true, "Off")], st.engine_off, |w: &mut Workspace, v: bool| { w.saved.settings.engine_off = v; w.engine_switched(); }).into_any_element())))
-                .when(sec == "remote", |d| d.children(self.remote_settings(t, window, cx)))
+                .when(sec == "remote", |d| d.children(self.remote_settings(t, false, window, cx)))
+                .when(sec == "machines", |d| d.children(self.remote_settings(t, true, window, cx)))
                 .when(sec == "sounds", |d| d.children([(GitEv::Push, "Push", "when a push leaves this Mac: by Claude, Tern's terminal or any other app"), (GitEv::Tag, "New tag", "when a tag is made here (tags that come with a fetch or pull stay silent)"), (GitEv::Mr, "Merge request", "when Claude opens a pull or merge request (gh pr create, glab mr create)")].into_iter().map(|(ev, label, hint)| {
                     let file = st.sounds.get(ev).to_string(); let k = ev.key(); let f2 = file.clone();
                     let btn = |id: String, txt: &str| div().id(SharedString::from(id.clone())).cursor_pointer().relative().child(probe(id)).h(px(28.)).px(px(10.)).flex().items_center().rounded(px(8.)).bg(t.chip).text_size(px(13.)).text_color(t.tx).hover(|s| s.bg(t.hover)).child(txt.to_string());

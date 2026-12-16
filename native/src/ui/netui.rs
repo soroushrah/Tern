@@ -108,12 +108,12 @@ impl Workspace {
         let def = self.saved.settings.net_default.clone().filter(|n| !n.machine.is_empty());
         let row = |id: String, label: String, on: bool, dim: bool| div().id(SharedString::from(id.clone())).relative().child(probe(id)).cursor_pointer().flex().items_center().gap(px(10.)).px(px(10.)).h(px(34.)).rounded(px(8.)).hover(|s| s.bg(t.hover)).when(dim, |d| d.text_color(t.fa))
             .child(div().size(px(14.)).rounded(px(7.)).border_1().border_color(if on { t.clay } else { t.bd2 }).when(on, |d| d.bg(t.clay))).child(label);
-        out.push(div().text_size(px(12.5)).text_color(t.mu).child("The network projects on this computer use: this computer's, or a Tern machine's (the work stays here; only the connections you pick go through it, like a VPN). A project can choose its own: right-click its tab → Network….").into_any_element());
-        out.push(row("netd-here".into(), "This computer's network".into(), def.is_none(), false).on_click(cx.listener(|w, _, _, cx| { w.saved.settings.net_default = None; w.net_default_changed(cx); })).into_any_element());
+        out.push(div().text_size(px(12.5)).text_color(t.fa).child("Default for projects here. Like a VPN: the work stays here.").into_any_element());
+        out.push(row("netd-here".into(), "This computer".into(), def.is_none(), false).on_click(cx.listener(|w, _, _, cx| { w.saved.settings.net_default = None; w.net_default_changed(cx); })).into_any_element());
         for (id, name, why, online) in self.net_machines() {
             let on = def.as_ref().is_some_and(|v| v.machine == id);
             let (id2, name2) = (id.clone(), name.clone());
-            out.push(row(format!("netd-m-{id}"), format!("Through {name}{}", match (&why, online) { (Some(w), _) => format!(" ({w})"), (None, true) => " (online)".into(), (None, false) => " (not connected)".into() }), on, why.is_some() || !online)
+            out.push(row(format!("netd-m-{id}"), format!("Through {name} · {}", match (&why, online) { (Some(_), _) => "not allowed", (None, true) => "online", (None, false) => "not connected" }), on, why.is_some() || !online)
                 .on_click(cx.listener(move |w, _, _, cx| { let keep = w.saved.settings.net_default.clone().filter(|k| !k.machine.is_empty()); w.saved.settings.net_default = Some(NetVia { machine: id2.clone(), name: name2.clone(), ..keep.unwrap_or(NetVia { claude: true, web: true, ..Default::default() }) }); w.net_ask_members(&id2, cx); w.net_default_changed(cx); })).into_any_element());
         }
         if let Some(v) = def { out.push(self.net_what(t, &v, "netd", |w, f| { if let Some(x) = w.saved.settings.net_default.as_mut() { f(x); } w.net_sync(); w.persist(); }, cx)); }
@@ -131,7 +131,7 @@ impl Workspace {
         if !owned.is_empty() {
             out.push(div().mt(px(14.)).text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(t.fa).child("MACHINES YOU OWN").into_any_element());
             for (id, name, on) in owned { let id2 = id.clone();
-                out.push(div().py(px(6.)).border_b_1().border_color(t.bd).flex().items_center().gap(px(10.)).child(div().flex_1().flex().flex_col().child(format!("Let members use {name}'s network")).child(div().text_size(px(12.)).text_color(t.fa).child("Members may reach any address through it; off: only its own localhost (their projects' dev servers)")))
+                out.push(div().py(px(6.)).border_b_1().border_color(t.bd).flex().items_center().gap(px(10.)).child(div().flex_1().flex().flex_col().child(format!("Let members use {name}'s network")).child(div().text_size(px(12.)).text_color(t.fa).child("Off: only its own localhost")))
                     .child(div().id(SharedString::from(format!("netd-members-{id}"))).relative().child(probe(format!("netd-members-{id}"))).cursor_pointer().w(px(32.)).h(px(18.)).rounded(px(9.)).bg(if on { t.green } else { t.bd2 }).flex().items_center().when(on, |d| d.justify_end()).px(px(2.)).child(div().size(px(14.)).rounded(px(7.)).bg(gpui_kit::white()))
                         .on_click(cx.listener(move |w, _, _, cx| w.net_set_members(&id2, !on, cx)))).into_any_element()); }
         }
