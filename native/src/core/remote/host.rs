@@ -1059,7 +1059,8 @@ fn cred_for(inner: &Inner, device: &str) -> Result<Cred, String> {
 fn cred_env(cmd: &mut std::process::Command, c: &Cred) {
     match c {
         // a person's key or the company key: the only credential, and the commands Claude runs never see it
-        Cred::Key(k, _) => { cmd.env("CLAUDE_CODE_SUBPROCESS_ENV_SCRUB", "1").env_remove("ANTHROPIC_AUTH_TOKEN").env_remove("CLAUDE_CODE_OAUTH_TOKEN").env("ANTHROPIC_API_KEY", k); }
+        // (0.9.9) an API key, or a subscription token from `claude setup-token`: each as what it is
+        Cred::Key(k, _) => { let (set, gone) = crate::core::claude_keys::env_for(k); for g in gone { cmd.env_remove(g); } cmd.envs(set); }
         // the machine's own login, however it is signed in (its sign-in, or a token or key in its environment)
         Cred::Login => {}
     }
@@ -1073,7 +1074,7 @@ pub(crate) fn uses_owner_login(inner: &Inner, sid: &str) -> bool {
 }
 /// A one-off Claude call's account (an automation's): the environment to set, and whether to take out the rest.
 pub(crate) fn cred_pairs(inner: &Inner, device: &str) -> Result<(Vec<(String, String)>, bool), String> {
-    match cred_for(inner, device)? { Cred::Key(k, _) => Ok((vec![("ANTHROPIC_API_KEY".into(), k)], true)), Cred::Login => Ok((vec![], false)) }
+    match cred_for(inner, device)? { Cred::Key(k, _) => Ok((crate::core::claude_keys::env_for(&k).0, true)), Cred::Login => Ok((vec![], false)) }
 }
 /// A command in a terminal tab of this machine (an automation's Run task step): its title.
 pub(crate) fn run_tab(inner: &Arc<Inner>, root: &str, title: &str, cmd: &str) -> Result<String, String> { srv_run(inner, root, title, cmd).map(|t| t.title) }

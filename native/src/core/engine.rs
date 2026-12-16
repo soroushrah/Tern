@@ -82,7 +82,11 @@ impl Engines {
         if !deny.is_empty() && !args.iter().any(|a| a == "--settings") { args.push("--settings".into()); args.push(serde_json::json!({ "permissions": { "deny": deny } }).to_string()); }
         // (0.9.6) the project's network goes through a machine: Claude's traffic there (an offline machine: said, not started)
         let net = super::netvia::claude_env(&o.cwd)?.unwrap_or_default();
-        let mut child: Child = Command::new(crate::backend::claude_bin()).args(args).current_dir(&o.cwd).env("PATH", path).env("TERN_SESSION_MODEL", o.model.clone().unwrap_or_default()).envs(STREAM_ENV).envs(net)
+        // (0.9.9) the project's Claude account (a key or token it chose): exactly that one (a removed one: said, not started)
+        let (acct, acct_gone) = super::accounts::session_env(&o.cwd)?;
+        let mut cmd = Command::new(crate::backend::claude_bin());
+        for k in acct_gone { cmd.env_remove(k); }
+        let mut child: Child = cmd.args(args).current_dir(&o.cwd).env("PATH", path).env("TERN_SESSION_MODEL", o.model.clone().unwrap_or_default()).envs(STREAM_ENV).envs(net).envs(acct)
             .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| format!("Could not start claude: {e}"))?;
         let pid = child.id();
         let stdin = child.stdin.take().ok_or("no stdin")?;

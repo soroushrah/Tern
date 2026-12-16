@@ -5,8 +5,10 @@ use gpui_kit::test::TestWindowExt;
 use gpui_kit::{point, px, size, AnyWindowHandle, AppContext, ElementId, Entity, SharedString, TestAppContext};
 use serde_json::json;
 
+/// The test project's folder: one per test process (tests run in processes of their own at the same time).
+pub fn uitest_proj() -> std::path::PathBuf { let d = std::env::temp_dir().join(format!("tern-uitest-proj-{}", std::process::id())); let _ = std::fs::create_dir_all(&d); d }
 pub fn state(msgs: serde_json::Value, extra: serde_json::Value) -> serde_json::Value {
-    let root = std::env::temp_dir().join("tern-uitest-proj"); let _ = std::fs::create_dir_all(&root);
+    let root = uitest_proj(); let _ = std::fs::create_dir_all(&root);
     let _ = std::fs::write(root.join("a.py"), "def a():\n    return 1\n");
     let mut sess = json!({"id": "s", "title": "Test", "mode": "acceptEdits", "msgs": msgs, "status": "done", "usage": {"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"thinking":0}, "cost": 0.0, "turns": 1});
     if let (Some(o), Some(e)) = (sess.as_object_mut(), extra.as_object()) { for (k, v) in e { o.insert(k.clone(), v.clone()); } }
@@ -153,7 +155,7 @@ fn pasting_an_image_attaches_it_and_sends_it(cx: &mut TestAppContext) {
 fn files_dropped_from_finder_become_mentions(cx: &mut TestAppContext) {
     let (h, ws) = open(cx, state(json!([]), json!({})));
     frame(cx, h);
-    let root = std::env::temp_dir().join("tern-uitest-proj");
+    let root = uitest_proj();
     cx.update(|cx| ws.update(cx, |w, cx| w.drop_paths(&[root.join("a.py"), "/etc/hosts".into()], cx)));
     frame(cx, h);
     assert_eq!(draft(cx, &ws), "@a.py @/etc/hosts ");
@@ -335,7 +337,7 @@ fn panel_edges_resize_and_panes_swap_by_dragging(cx: &mut TestAppContext) {
     let mut st = state(json!([{"kind":"user","text":"one"}]), json!({}));
     st["projects"][0]["sessions"].as_array_mut().unwrap().push(json!({"id": "s2", "title": "Second", "mode": "acceptEdits", "msgs": [], "status": "idle", "usage": {"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"thinking":0}, "cost": 0.0, "turns": 0}));
     st["projects"][0]["split"] = json!("2c"); st["projects"][0]["panes"] = json!(["s", "s2"]);
-    let a = std::env::temp_dir().join("tern-uitest-proj/a.py").to_string_lossy().to_string();
+    let a = uitest_proj().join("a.py").to_string_lossy().to_string();
     st["projects"][0]["tabs"] = json!([{"path": a}]); st["projects"][0]["active"] = json!(a);
     let (h, ws) = open(cx, st);
     frame(cx, h); frame(cx, h);
@@ -391,7 +393,7 @@ fn a_tap_on_a_changes_revert_mark_reverts_it(cx: &mut TestAppContext) {
 }
 
 fn open_editor_with(cx: &mut TestAppContext, text: &str) -> (AnyWindowHandle, Entity<Workspace>, String) {
-    let f = std::env::temp_dir().join(format!("tern-uitest-ed-{:?}.ts", std::thread::current().id())); std::fs::write(&f, text).unwrap();
+    let f = std::env::temp_dir().join(format!("tern-uitest-ed-{}-{:?}.ts", std::process::id(), std::thread::current().id())); std::fs::write(&f, text).unwrap();
     let path = f.to_string_lossy().to_string();
     let mut st = state(json!([]), json!({})); st["projects"][0]["tabs"] = json!([{"path": path}]); st["projects"][0]["active"] = json!(path);
     let (h, ws) = open(cx, st); frame(cx, h); frame(cx, h);
@@ -428,7 +430,7 @@ fn jetbrains_editor_shortcuts_edit_the_code(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn back_and_forward_return_to_the_previous_file(cx: &mut TestAppContext) {
     let (h, ws, path) = open_editor_with(cx, "one\n");
-    let other = std::env::temp_dir().join("tern-uitest-proj/a.py").to_string_lossy().to_string();
+    let other = uitest_proj().join("a.py").to_string_lossy().to_string();
     cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.open_file(&other, window, cx))).unwrap(); frame(cx, h);
     cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.run_keymap_action("Back", window, cx))).unwrap(); frame(cx, h);
     assert_eq!(cx.read(|cx| ws.read(cx).project().unwrap().active.clone()), Some(path.clone()));
@@ -459,7 +461,7 @@ fn effort_and_model_pickers_work_by_keyboard(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn go_to_declaration_works_without_a_language_server(cx: &mut TestAppContext) {
-    let dir = std::env::temp_dir().join("tern-uitest-proj"); std::fs::write(dir.join("lib.ts"), "export function computeTotal(a: number) {\n  return a;\n}\n").unwrap();
+    let dir = uitest_proj(); std::fs::write(dir.join("lib.ts"), "export function computeTotal(a: number) {\n  return a;\n}\n").unwrap();
     let (h, ws, path) = open_editor_with(cx, "import { computeTotal } from './lib';\ncomputeTotal(1);\n");
     let _ = path;
     // the project root of the test state is tern-uitest-proj; the edited file lives in the temp dir, so open it there
@@ -516,7 +518,7 @@ fn right_click_a_session_tab_to_rename_it(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn a_project_tab_is_renamed_and_only_its_label_changes(cx: &mut TestAppContext) {
-    let mut st = db_state(json!([db_conn("c1", "dev")])); st["projects"][0]["name"] = json!("tern-uitest-proj");
+    let mut st = db_state(json!([db_conn("c1", "dev")])); st["projects"][0]["name"] = json!(uitest_proj().file_name().unwrap().to_string_lossy());
     let (h, ws) = open(cx, st);
     frame(cx, h);
     let before = cx.read(|cx| { let p = ws.read(cx).project().unwrap(); (p.id.clone(), p.root.clone()) });
@@ -545,13 +547,13 @@ fn a_project_tab_is_renamed_and_only_its_label_changes(cx: &mut TestAppContext) 
     // renamed: "Use the folder's name" gives the folder's name back
     mouse(cx, h, "ptab-p", gpui_kit::MouseButton::Right, 1);
     click(cx, h, "pm-folder-name");
-    assert_eq!(cx.read(|cx| ws.read(cx).project().unwrap().name.clone()), "tern-uitest-proj");
+    assert_eq!(cx.read(|cx| ws.read(cx).project().unwrap().name.clone()), uitest_proj().file_name().unwrap().to_string_lossy());
     // an emptied name is the folder's name too
     mouse(cx, h, "ptab-p", gpui_kit::MouseButton::Right, 1); click(cx, h, "pm-rename");
     assert!(cx.read(|cx| ws.read(cx).proj_rename.is_some()), "renaming");
     press(cx, h, "backspace"); press(cx, h, "enter");
     assert!(cx.read(|cx| ws.read(cx).proj_rename.is_none()), "done");
-    assert_eq!(cx.read(|cx| ws.read(cx).project().unwrap().name.clone()), "tern-uitest-proj");
+    assert_eq!(cx.read(|cx| ws.read(cx).project().unwrap().name.clone()), uitest_proj().file_name().unwrap().to_string_lossy());
 }
 
 #[test]
@@ -1342,7 +1344,7 @@ fn ask_claude_comes_once_after_a_terminal_selection(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn the_files_button_hides_and_shows_the_open_files(cx: &mut TestAppContext) {
     let mut st = state(json!([{"kind":"user","text":"hi"}]), json!({}));
-    let a = std::env::temp_dir().join("tern-uitest-proj").join("a.py").to_string_lossy().to_string();
+    let a = uitest_proj().join("a.py").to_string_lossy().to_string();
     st["projects"][0]["tabs"] = json!([{"path": a}]); st["projects"][0]["active"] = json!(a);
     let (h, ws) = open(cx, st);
     frame(cx, h);
@@ -1472,7 +1474,7 @@ fn a_terminal_can_be_renamed(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn the_terminal_can_fill_the_window(cx: &mut TestAppContext) {
     let mut st = state(json!([{"kind":"user","text":"hi"}]), json!({}));
-    let a = std::env::temp_dir().join("tern-uitest-proj").join("a.py").to_string_lossy().to_string();
+    let a = uitest_proj().join("a.py").to_string_lossy().to_string();
     st["projects"][0]["tabs"] = json!([{"path": a}]); st["projects"][0]["active"] = json!(a);
     let (h, ws) = open(cx, st);
     cx.update(|cx| ws.update(cx, |w, cx| { let a = task_tab(cx, "t1", "p", "Build", "ok\r\n"); w.terms.push(a); w.show_term = true; cx.notify(); }));
@@ -5573,7 +5575,7 @@ fn review_072_an_edit_command_that_cannot_act_says_so(cx: &mut TestAppContext) {
 /// only inside the 8-point gap. A press 3 points beside it does not start a resize.
 #[gpui_kit::test]
 fn review_072_a_press_just_beside_the_resize_grip_grabs_it(cx: &mut TestAppContext) {
-    let a = std::env::temp_dir().join("tern-uitest-proj/a.py").to_string_lossy().to_string();
+    let a = uitest_proj().join("a.py").to_string_lossy().to_string();
     let mut st = state(json!([]), json!({})); st["projects"][0]["tabs"] = json!([{"path": a}]); st["projects"][0]["active"] = json!(a);
     let (h, ws) = open(cx, st);
     frame(cx, h); frame(cx, h);
@@ -7117,10 +7119,13 @@ fn each_server_gets_the_claude_key_chosen_for_it(cx: &mut TestAppContext) {
         }
         click(cx, h, name);
     };
+    // (0.9.9) keys and tokens are added in Settings → Claude → Account
     let add = |cx: &mut TestAppContext, name: &str, key: &str| {
+        click(cx, h, "set-tab-claude"); frame(cx, h);
         let (kn, ki) = cx.read(|cx| { let r = &ws.read(cx).remote; (r.key_name_input.clone().unwrap(), r.key_input.clone().unwrap()) });
         cx.update_window(h, |_, window, cx| { kn.update(cx, |s, cx| s.set_value(name.to_string(), window, cx)); ki.update(cx, |s, cx| s.set_value(key.to_string(), window, cx)); }).unwrap();
-        frame(cx, h); tap(cx, "rm-setkey"); frame(cx, h);
+        frame(cx, h); tap(cx, "acct-add"); frame(cx, h);
+        click(cx, h, "set-tab-remote"); frame(cx, h);
     };
     add(cx, "Personal UI", "sk-ant-ui-personal");
     add(cx, "Work client UI", "sk-ant-ui-work");
@@ -7137,13 +7142,20 @@ fn each_server_gets_the_claude_key_chosen_for_it(cx: &mut TestAppContext) {
     assert_eq!(eff(cx), vec![("Home server".into(), None), ("Work server".into(), None), ("Client server".into(), Some("Work client UI".into()))]);
     tap(cx, "rm-srv-0-k-0"); frame(cx, h);
     assert_eq!(eff(cx)[0], ("Home server".into(), Some("Personal UI".into())));
-    // a key removed: its server goes back to the default (off)
-    tap(cx, "rm-key-del-1"); frame(cx, h);
-    assert_eq!(eff(cx)[2], ("Client server".into(), None));
+    // (0.9.9) a key in use is never removed: its server would quietly run on another account
+    click(cx, h, "set-tab-claude"); frame(cx, h);
+    tap(cx, "acct-key-del-1"); frame(cx, h);
+    assert_eq!(eff(cx)[2], ("Client server".into(), Some("Work client UI".into())), "still on its key");
+    assert!(cx.read(|cx| ws.read(cx).saved.settings.claude_keys.iter().any(|k| k == "Work client UI")), "not removed while Client server uses it");
+    // once nothing uses it, it goes
+    click(cx, h, "set-tab-remote"); frame(cx, h);
+    tap(cx, "rm-srv-2-off"); frame(cx, h);
+    click(cx, h, "set-tab-claude"); frame(cx, h);
+    tap(cx, "acct-key-del-1"); frame(cx, h);
     // kept across a restart
     let saved = cx.read(|cx| serde_json::to_value(&ws.read(cx).saved.settings).unwrap());
     assert_eq!(saved["claudeKeys"], json!(["Personal UI"]));
-    cx.update(|cx| ws.update(cx, |w, _| { crate::core::claude_keys::remove(&mut w.saved.settings, "Personal UI"); }));
+    cx.update(|cx| ws.update(cx, |w, _| { w.saved.settings.remote_macs.iter_mut().for_each(|m| m.claude = "off".into()); let _ = crate::core::claude_keys::remove(&mut w.saved.settings, "Personal UI", &[]); }));
 }
 
 /// After a change of account, a server with sessions still running on the one before: Settings asks whether to
@@ -7902,7 +7914,7 @@ fn sx_replace_in_files_previews_and_keeps_unsaved_edits(cx: &mut TestAppContext)
 // ---------------------------------------------------------------- 0.8.2: your editor's keys (ui/keys.rs, core/keymap.rs)
 /// A file open in the editor, with a keymap preset (None: no preset saved, as for a user from before presets).
 fn open_editor_preset(cx: &mut TestAppContext, text: &str, preset: Option<&str>, extra: serde_json::Value) -> (AnyWindowHandle, Entity<Workspace>, String) {
-    let f = std::env::temp_dir().join(format!("tern-uitest-keys-{:?}.ts", std::thread::current().id())); std::fs::write(&f, text).unwrap();
+    let f = std::env::temp_dir().join(format!("tern-uitest-keys-{}-{:?}.ts", std::process::id(), std::thread::current().id())); std::fs::write(&f, text).unwrap();
     let path = f.to_string_lossy().to_string();
     let mut st = state(json!([]), json!({})); st["projects"][0]["tabs"] = json!([{"path": path}]); st["projects"][0]["active"] = json!(path);
     if let Some(p) = preset { st["settings"]["keymapPreset"] = json!(p); }
@@ -9537,7 +9549,7 @@ fn a_projects_network_goes_through_a_machine_from_its_tab(cx: &mut TestAppContex
     assert!(probe_at("net-dlg").is_some(), "the dialog opens");
     click(cx, h, "net-m-m-office");
     let v = cx.read(|cx| ws.read(cx).remote.net_dlg.as_ref().and_then(|d| d.v.clone())).expect("the machine is picked");
-    assert!(v.claude && v.dbs && v.web && !v.commands, "Claude, databases and pages go through it; commands stay here: {v:?}");
+    assert!(v.claude && v.web && !v.commands, "Claude and pages go through it; commands stay here (databases choose in each connection): {v:?}");
     click(cx, h, "net-cmds");
     click(cx, h, "net-save");
     let saved = cx.read(|cx| ws.read(cx).project().unwrap().net.clone()).expect("saved with the project");
@@ -9548,7 +9560,7 @@ fn a_projects_network_goes_through_a_machine_from_its_tab(cx: &mut TestAppContex
     assert!(probe_at("pnet-p").is_some(), "the tab says where its network goes");
     // back to this computer
     mouse(cx, h, "ptab-p", gpui_kit::MouseButton::Right, 1);
-    click(cx, h, "pm-net"); click(cx, h, "net-here"); click(cx, h, "net-save");
+    click(cx, h, "pm-net"); click(cx, h, "net-same"); click(cx, h, "net-save");
     assert!(cx.read(|cx| ws.read(cx).project().unwrap().net.is_none()));
     assert!(crate::core::netvia::for_dir(&root).is_none());
 }
@@ -9566,4 +9578,81 @@ fn settings_tools_lists_what_tern_needs_here(cx: &mut TestAppContext) {
     clear_probes(); frame(cx, h);
     assert!(probe_at("tools-gh").is_some(), "GitHub's sign-in is on the page");
     assert!(probe_at("tools-here-git").is_some() && probe_at("tools-here-claude").is_some(), "each tool has its row");
+}
+
+/// (0.9.9) Settings → Network sets the network of every project that has none of its own; a project's own choice
+/// wins; the tab says "via <machine>: offline" and opens Network… when tapped; "Use this computer's network for now"
+/// on the offline error takes it back to this computer's network until Tern quits.
+#[gpui_kit::test]
+fn the_network_default_a_projects_own_choice_and_for_now(cx: &mut TestAppContext) {
+    let mut st = state(json!([]), json!({}));
+    st["settings"]["remoteMacs"] = json!([{"id": "m-office", "name": "Office server"}]);
+    let (h, ws) = open(cx, st);
+    frame(cx, h);
+    let root = cx.read(|cx| ws.read(cx).project().unwrap().root.clone());
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.open_overlay("settings", window, cx))).unwrap();
+    frame(cx, h); click(cx, h, "set-tab-network"); frame(cx, h);
+    click(cx, h, "netd-m-m-office");
+    assert_eq!(crate::core::netvia::for_dir(&root).map(|v| v.machine), Some("m-office".into()), "a project with no choice of its own follows the default");
+    // the tab says so (offline: the machine is not connected in a test), and a tap opens Network…
+    cx.update(|cx| ws.update(cx, |w, cx| { w.overlay = None; cx.notify(); }));
+    clear_probes(); frame(cx, h);
+    assert!(probe_at("pnet-p").is_some(), "the tab shows where its network goes");
+    click(cx, h, "pnet-p");
+    assert!(cx.read(|cx| ws.read(cx).remote.net_dlg.is_some()), "tapping it opens Network…");
+    click(cx, h, "net-here"); click(cx, h, "net-save");
+    assert!(crate::core::netvia::for_dir(&root).is_none(), "its own choice (This computer) wins over the default");
+    // back to the default, then "for now" from the offline error
+    mouse(cx, h, "ptab-p", gpui_kit::MouseButton::Right, 1); click(cx, h, "pm-net"); click(cx, h, "net-same"); click(cx, h, "net-save");
+    assert!(crate::core::netvia::for_dir(&root).is_some());
+    cx.update(|cx| ws.update(cx, |w, cx| { if let Some(s) = w.sess_mut("s") { s.convo.msgs.push(crate::core::claude::Msg::Error { text: "Office server is offline: this project's network goes through it, so it waits until it is back".into() }); } cx.notify(); }));
+    frame(cx, h);
+    let idx = cx.read(|cx| ws.read(cx).sess("s").unwrap().convo.msgs.len() - 1);
+    click(cx, h, &format!("net-now-{idx}"));
+    assert!(crate::core::netvia::for_dir(&root).is_none(), "this computer's network for now");
+    assert!(cx.read(|cx| ws.read(cx).project().unwrap().net.is_none()), "for now only: the project's choice stays");
+    crate::core::netvia::set_all([]);
+}
+
+/// (0.9.9) A project's Claude account: a key added in Settings → Claude → Account, chosen in the project's Claude
+/// account…, shown in the Claude panel; a key a project uses is never removed.
+#[gpui_kit::test]
+fn a_project_uses_its_own_claude_key_and_it_cannot_be_removed_while_used(cx: &mut TestAppContext) {
+    let (h, ws) = open(cx, state(json!([]), json!({})));
+    frame(cx, h);
+    let root = cx.read(|cx| ws.read(cx).project().unwrap().root.clone());
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.open_overlay("settings", window, cx))).unwrap();
+    frame(cx, h); click(cx, h, "set-tab-claude"); frame(cx, h);
+    let (kn, ki) = cx.read(|cx| { let r = &ws.read(cx).remote; (r.key_name_input.clone().unwrap(), r.key_input.clone().unwrap()) });
+    cx.update_window(h, |_, window, cx| { kn.update(cx, |s, cx| s.set_value("Work UI 99", window, cx)); ki.update(cx, |s, cx| s.set_value("sk-ant-oat01-ui-test", window, cx)); }).unwrap();
+    frame(cx, h); click(cx, h, "acct-add"); frame(cx, h);
+    let i = cx.read(|cx| ws.read(cx).saved.settings.claude_keys.iter().position(|k| k == "Work UI 99")).expect("added");
+    cx.update(|cx| ws.update(cx, |w, cx| { w.overlay = None; cx.notify(); }));
+    mouse(cx, h, "ptab-p", gpui_kit::MouseButton::Right, 1); click(cx, h, "pm-acct");
+    click(cx, h, &format!("acct-p-k-{i}")); click(cx, h, "acct-save");
+    assert_eq!(crate::core::accounts::choice_for(&root).as_deref(), Some("Work UI 99"), "the project's sessions use it");
+    assert!(cx.read(|cx| { let w = ws.read(cx); w.acct_of(w.project().unwrap()) }).contains("token: no claude.ai connectors"), "a token says it has no connectors");
+    clear_probes(); frame(cx, h);
+    assert!(probe_at("chat-acct").is_some(), "the Claude panel shows the account");
+    let r = cx.update(|cx| ws.update(cx, |w, _| { let used: Vec<String> = w.saved.projects.iter().filter(|p| p.claude_key.as_deref() == Some("Work UI 99")).map(|p| p.name.clone()).collect(); crate::core::claude_keys::remove(&mut w.saved.settings, "Work UI 99", &used) }));
+    assert!(r.is_err_and(|e| e.contains("the project")), "never removed while a project uses it");
+    cx.update(|cx| ws.update(cx, |w, _| { if let Some(p) = w.project_mut() { p.claude_key = None; } let _ = crate::core::claude_keys::remove(&mut w.saved.settings, "Work UI 99", &[]); }));
+    crate::core::accounts::set_all([]);
+}
+
+/// (0.9.9) A database connection chooses its own way: Directly, Through SSH, or Through a Tern machine.
+#[gpui_kit::test]
+fn a_database_connection_goes_through_a_machine_by_its_own_choice(cx: &mut TestAppContext) {
+    let mut st = db_state(json!([]));
+    st["settings"]["remoteMacs"] = json!([{"id": "m-office", "name": "Office server"}]);
+    let (h, ws) = open(cx, st);
+    frame(cx, h);
+    cx.update(|cx| ws.update(cx, |w, cx| w.open_db(cx))); frame(cx, h);
+    click(cx, h, "db-add");
+    assert!(cx.read(|cx| ws.read(cx).db.dlg.as_ref().unwrap().via.is_empty()), "directly by default (a database on this computer stays here)");
+    click(cx, h, "dbvia-m-office");
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { let n = w.db.dlg.as_ref().unwrap().name.clone(); n.update(cx, |s, cx| s.set_value("Office DB", window, cx)); })).unwrap();
+    click(cx, h, "dbdlg-save");
+    let c = cx.read(|cx| ws.read(cx).db_conns().into_iter().find(|c| c.name == "Office DB")).expect("saved");
+    assert_eq!((c.via.as_str(), c.ssh.is_none()), ("m-office", true));
 }

@@ -1,0 +1,11 @@
+# cargo-nextest (CI): every test in its own process, many at once. Faster than `cargo test`, and tests can no longer
+# disturb each other through one process's environment or globals.
+# No retries on purpose: a test that only passes on a second try is a bug to fix, never something to hide.
+[profile.ci]
+fail-fast = false
+retries = 0
+# a test running a minute is reported; one still running after 10 minutes is a hang: stopped and counted as failed
+slow-timeout = { period = "60s", terminate-after = 10 }
+failure-output = "immediate-final"
+status-level = "fail"
+final-status-level = "slow"

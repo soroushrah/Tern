@@ -520,7 +520,9 @@ impl Eng {
         let (tx, rx) = std::sync::mpsc::channel::<Value>();
         let mut tap_env: Vec<(String, String)> = vec![]; let mut tap_stop = None; let mut tap_note = None;
         // the project's network through a machine (native Tern): its variables, and live streaming's way onward
-        let (mut net_env, net_up) = crate::net_for_cli(&s.cwd)?;
+        let (mut net_env, net_unset, net_up) = crate::net_for_cli(&s.cwd)?;
+        // variables to take away right before claude starts (names only: no value ever on a command line)
+        let cmdline = if net_unset.is_empty() { cmdline } else { format!("/usr/bin/env {} {cmdline}", net_unset.iter().map(|k| format!("-u {k}")).collect::<Vec<_>>().join(" ")) };
         if s.session.tap {
             let has_proxy = ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"].iter().any(|k| std::env::var(k).is_ok_and(|v| !v.is_empty()));
             if has_proxy { tap_note = Some("Live streaming is off: you already use a network proxy (HTTPS_PROXY)".to_string()); }

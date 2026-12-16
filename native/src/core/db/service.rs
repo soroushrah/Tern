@@ -44,9 +44,9 @@ pub async fn connect(cfg: DbConn, pass: String) -> Result<Arc<Open>, String> {
             ("127.0.0.1".to_string(), t.port, Some(t)) }
         None => (cfg.host.clone(), cfg.port(), None),
     };
-    // (0.9.6) its project's network goes through a machine: the database as that machine reaches it (an SSH tunnel
-    // and a global connection keep their own way)
-    let via = if crate::core::netvia::any() && cfg.ssh.is_none() { super::store::load().folder_of(&cfg.id).and_then(|r| crate::core::netvia::db_machine(&r)) } else { None };
+    // (0.9.9) chosen in the connection itself: Directly / Through SSH / Through <machine> (never a project-wide guess:
+    // a database on this computer's localhost stays here)
+    let via = (cfg.ssh.is_none() && !cfg.via.is_empty()).then(|| crate::core::netvia::NetVia { machine: cfg.via.clone(), ..Default::default() });
     let (host, port, fwd) = match via { Some(v) => { let f = crate::core::netvia::forward(&v, &host, port).await?; ("127.0.0.1".to_string(), f.port, Some(f)) } None => (host, port, None) };
     let db = Db::connect(&cfg, &host, port, &pass).await?;
     let (canceller, ddl_commits) = (db.canceller(), db.ddl_commits());

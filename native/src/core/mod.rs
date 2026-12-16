@@ -37,6 +37,7 @@ pub mod automation;
 pub mod netvia;
 pub mod http;
 pub mod tools;
+pub mod accounts;
 #[cfg(feature = "ui")] pub mod pasteboard;
 pub mod fswatch;
 pub mod findex;

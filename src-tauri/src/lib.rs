@@ -175,7 +175,7 @@ async fn search_files(root: String, limit: Option<usize>, include_ignored: Optio
 pub struct Sessions(Mutex<HashMap<String, u32>>);
 
 /// The CLI engine asks for the project's network through a machine (native Tern 0.9.6); this app has none.
-pub(crate) fn net_for_cli(_cwd: &str) -> Result<(Vec<(String, String)>, Option<u16>), String> { Ok((vec![], None)) }
+pub(crate) fn net_for_cli(_cwd: &str) -> Result<(Vec<(String, String)>, Vec<String>, Option<u16>), String> { Ok((vec![], vec![], None)) }
 pub(crate) fn claude_bin() -> String {
     if let Ok(b) = std::env::var("TERN_CLAUDE_BIN") {
         return b;

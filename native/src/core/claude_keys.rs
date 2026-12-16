@@ -18,18 +18,35 @@ pub fn add(s: &mut Settings, name: &str, key: &str) -> Result<(), String> {
     if name.chars().count() > 40 { return Err("A shorter name, please (40 letters at most)".into()) }
     if name == "off" { return Err("Choose another name".into()) }
     let key = key.trim();
-    if !key.starts_with("sk-") { return Err("That does not look like a Claude API key (they start with sk-)".into()) }
+    if !key.starts_with("sk-") { return Err("That does not look like a Claude API key (sk-ant-api…) or a token from `claude setup-token` (sk-ant-oat…)".into()) }
     super::db::keychain::set(&item(name), key)?;
     if !s.claude_keys.iter().any(|n| n == name) { s.claude_keys.push(name.to_string()); }
     if s.claude_keys.len() == 1 && s.claude_default.is_empty() { s.claude_default = name.to_string(); }
     Ok(())
 }
-/// Remove a key: servers that used it go back to the default; a default that used it goes off.
-pub fn remove(s: &mut Settings, name: &str) {
+/// Remove a key. (0.9.9) Never while something uses it (a server, a project, a default): what used it would quietly
+/// run on another account (a company project on a personal one). `projects`: the projects that chose it.
+pub fn remove(s: &mut Settings, name: &str, projects: &[String]) -> Result<(), String> {
+    let mut users: Vec<String> = vec![];
+    if s.claude_default == name { users.push("the default for servers".into()); }
+    if s.claude_local == name { users.push("the default for projects on this computer".into()); }
+    for m in s.remote_macs.iter().filter(|m| m.claude == name) { users.push(m.name.clone()); }
+    users.extend(projects.iter().map(|p| format!("the project {p}")));
+    if !users.is_empty() { return Err(format!("\"{name}\" is used by {}: choose another account for them first (Settings → Claude → Account)", users.join(", "))) }
     let _ = super::db::keychain::set(&item(name), "");
     s.claude_keys.retain(|n| n != name);
-    if s.claude_default == name { s.claude_default.clear(); }
-    for m in s.remote_macs.iter_mut() { if m.claude == name { m.claude.clear(); } }
+    Ok(())
+}
+/// (0.9.9) A subscription token from `claude setup-token` (billed to that claude.ai plan; it gets no claude.ai
+/// connectors), not an API key.
+pub fn is_token(key: &str) -> bool { key.trim().starts_with("sk-ant-oat") }
+/// Claude's environment for a key or token: exactly that one credential (the other kinds taken away, so nothing in
+/// this Mac's own environment wins over it), and never visible to the commands Claude runs.
+pub fn env_for(key: &str) -> (Vec<(String, String)>, Vec<&'static str>) {
+    let k = key.trim().to_string();
+    let mut set = vec![("CLAUDE_CODE_SUBPROCESS_ENV_SCRUB".to_string(), "1".to_string())];
+    if is_token(&k) { set.push(("CLAUDE_CODE_OAUTH_TOKEN".into(), k)); (set, vec!["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"]) }
+    else { set.push(("ANTHROPIC_API_KEY".into(), k)); (set, vec!["ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"]) }
 }
 /// The key of before 0.7.5 (one, used on every server) becomes "My key", the default: nothing changes for anyone.
 pub fn move_old(s: &mut Settings) -> bool {
@@ -62,7 +79,7 @@ pub fn effective(s: &Settings, m: &RemoteMac) -> Option<(String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn mac(id: &str, claude: &str) -> RemoteMac { RemoteMac { id: id.into(), server: true, claude: claude.into(), ..Default::default() } }
+    fn mac(id: &str, claude: &str) -> RemoteMac { RemoteMac { id: id.into(), name: format!("{id}-name"), server: true, claude: claude.into(), ..Default::default() } }
     /// Every combination the person asked for: the default on or off; each server as the default, off, or its own key.
     #[test]
     fn each_server_follows_the_default_or_its_own_choice() {
@@ -77,14 +94,19 @@ mod tests {
         s.claude_default.clear();
         let d = mac("d", "Personal T");
         assert_eq!((k(&a, &s), k(&b, &s), k(&c, &s), k(&d, &s)), (None, None, Some("Work client T".into()), Some("Personal T".into())));
-        // a key removed: its servers go back to the default
+        // (0.9.9) a key in use is never removed: its server (or project, or a default) would quietly use another account
         s.claude_default = "Personal T".into();
         s.remote_macs = vec![c.clone()];
-        remove(&mut s, "Work client T");
-        assert_eq!(s.remote_macs[0].claude, "");
-        assert_eq!(k(&s.remote_macs[0].clone(), &s), Some("Personal T".into()));
-        remove(&mut s, "Personal T");
-        assert!(s.claude_default.is_empty() && k(&a, &s).is_none());
+        let e = remove(&mut s, "Work client T", &[]).unwrap_err();
+        assert!(e.contains("c-name"), "{e}");
+        assert_eq!(k(&s.remote_macs[0].clone(), &s), Some("Work client T".into()), "still on its key");
+        assert!(remove(&mut s, "Work client T", &["Shop".into()]).unwrap_err().contains("the project Shop"));
+        s.remote_macs[0].claude = "off".into();
+        remove(&mut s, "Work client T", &[]).unwrap();
+        assert!(remove(&mut s, "Personal T", &[]).unwrap_err().contains("the default for servers"));
+        s.claude_default.clear();
+        remove(&mut s, "Personal T", &[]).unwrap();
+        assert!(s.claude_keys.is_empty() && k(&a, &s).is_none());
         assert!(add(&mut s, "", "sk-x").is_err() && add(&mut s, "x", "nope").is_err() && add(&mut s, "off", "sk-x").is_err());
     }
     /// The one key of before 0.7.5 becomes "My key", the default: every server goes on using it, as before.
@@ -97,6 +119,6 @@ mod tests {
         assert_eq!((s.claude_keys.clone(), s.claude_default.clone()), (vec![OLD_NAME.to_string()], OLD_NAME.to_string()));
         assert_eq!(effective(&s, &mac("a", "")).map(|x| x.1), Some("sk-ant-old".into()));
         assert!(super::super::db::keychain::get(OLD).is_none_or(|k| k.is_empty()));
-        remove(&mut s, OLD_NAME);
+        s.claude_default.clear(); let _ = remove(&mut s, OLD_NAME, &[]);
     }
 }

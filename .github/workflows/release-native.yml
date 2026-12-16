@@ -53,8 +53,8 @@ jobs:
           name: server-linux-${{ matrix.arch }}
           path: server-dist/tern-server-linux-${{ matrix.arch }}.tar.gz
 
+  # the Mac app: built at the same time as the Linux servers (it does not wait for them); `publish` puts them together
   release:
-    needs: server-linux
     runs-on: macos-26
     timeout-minutes: 90
     env:
@@ -118,6 +118,33 @@ jobs:
         working-directory: native
         run: ./scripts/package-release.sh ../notes.md
 
+      - name: Hand the app to the publish step
+        run: cp notes.md native/dist/notes.md
+      - uses: actions/upload-artifact@v4
+        with:
+          name: app
+          path: native/dist/
+
+  # once the app and both servers are built: the servers go into latest.json, and everything is published
+  publish:
+    needs: [server-linux, release]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      TAG: ${{ github.event.inputs.tag || github.ref_name }}
+      RELEASES_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
+      - name: Version from the tag
+        run: echo "V=${TAG#v}" >> "$GITHUB_ENV"
+      - uses: actions/download-artifact@v4
+        with:
+          name: app
+          path: native/dist
+      - name: The notes
+        run: mv native/dist/notes.md notes.md
       - uses: actions/download-artifact@v4
         with:
           pattern: server-linux-*

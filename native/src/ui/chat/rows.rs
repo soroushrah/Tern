@@ -330,7 +330,12 @@ pub fn msg_row(t: &Theme, m: &Msg, c: &RowCtx, cx: &mut App) -> Option<AnyElemen
         Msg::Notice { text } => { let one: String = text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(400).collect();
             div().relative().child(crate::ui::kit::probe(format!("{}:{}:note", c.sid, c.idx))).w_full().min_w_0().flex().justify_center().text_size(px(12.5)).text_color(t.fa).py(px(2.))
                 .child(div().min_w_0().max_w_full().overflow_hidden().whitespace_nowrap().text_ellipsis().child(one)).into_any_element() }
-        Msg::Error { text } => div().w_full().px(px(10.)).py(px(8.)).rounded(px(10.)).bg(t.del_bg).border_1().border_color(t.red).text_color(t.red).text_size(px(13.)).child(gpui_base::SelectableText::new(eid(&c.sid, c.idx, "err"), text.clone())).into_any_element(),
+        Msg::Error { text } => { let offline = text.contains("this project's network goes through it"); let sid = c.sid.clone();
+            div().w_full().px(px(10.)).py(px(8.)).rounded(px(10.)).bg(t.del_bg).border_1().border_color(t.red).text_color(t.red).text_size(px(13.)).flex().flex_col().gap(px(6.)).child(gpui_base::SelectableText::new(eid(&c.sid, c.idx, "err"), text.clone()))
+                // (0.9.9) the machine this project's network goes through is offline: this computer's network, for now (until Tern quits)
+                .when(offline, |d| d.child(div().id(SharedString::from(format!("net-now-{}", c.idx))).relative().child(probe(format!("net-now-{}", c.idx))).cursor_pointer().self_start().h(px(28.)).px(px(12.)).flex().items_center().rounded(px(8.)).bg(t.chip).text_color(t.tx).text_size(px(12.5)).hover(|s| s.bg(t.hover)).child("Use this computer's network for now")
+                    .on_click(act(&c.ws, move |w, _, cx| { if let Some(pid) = w.proj_of(&sid).map(|p| p.id.clone()) { w.net_use_here_for_now(&pid, cx); } }))))
+                .into_any_element() }
         Msg::Checkpoint { files, restored, .. } => {
             let (sid, idx) = (c.sid.clone(), c.idx); let s2 = sid.clone();
             div().w_full().flex().items_center().gap(px(10.)).px(px(10.)).py(px(6.)).rounded(px(10.)).border_1().border_color(t.bd).text_size(px(12.5)).text_color(t.mu)
