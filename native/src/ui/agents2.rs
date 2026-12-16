@@ -121,6 +121,35 @@ impl Workspace {
             let _ = w.update(cx, |w, cx| { match r { Ok(_) => w.flash(done, cx), Err(e) => w.flash(&e, cx) } w.agents2_tick(cx); });
         }).detach();
     }
+    /// (0.10.0) What waits on the machines and This Mac's engine (from the lists read last): (need you, to review),
+    /// counted as Needs you and To review show them. The Agents button's number adds them.
+    pub fn agents2_counts(&self) -> (usize, usize) {
+        let here: Vec<&str> = self.saved.projects.iter().flat_map(|p| p.sessions.iter().map(|s| s.id.as_str())).collect();
+        let mut needs = 0; let mut review = 0;
+        for (mid, runs) in &self.remote.runs {
+            needs += runs.iter().filter(|r| r.status == "needs" && (r.note.starts_with("Reached $") || !here.contains(&r.sid.as_str()))).count();
+            review += runs.iter().filter(|r| r.status == "review" && (!here.contains(&r.sid.as_str()) || crate::core::remote::localengine::is_engine(mid))).count();
+        }
+        for m in self.agents.machines.values() {
+            if !m.member { needs += m.connectors.iter().filter(|c| c.waits()).count(); }
+            needs += m.outbox.iter().filter(|o| o.state == "held" || o.state == "waiting").count();
+        }
+        (needs, review)
+    }
+    /// (0.10.0) While Agents is not shown (every half minute): the machines' automations, outboxes and runs read again,
+    /// so the Agents button's number shows what waits there (Agents itself reads them every 4 s while shown).
+    pub fn agents2_bg_tick(&mut self, cx: &mut Context<Self>) {
+        if self.center == crate::ui::shell::Center::Agents { return }
+        self.agents2_tick(cx);
+        let ids: Vec<String> = self.remote.states.iter().filter(|(_, s)| s.online()).map(|(i, _)| i.clone()).filter(|i| crate::core::remote::link(i).ok().is_some_and(|l| l.has("agents2"))).collect();
+        for id in ids {
+            cx.spawn(async move |w, cx| {
+                let i2 = id.clone();
+                let r = cx.background_executor().spawn(async move { crate::core::remote::call(&crate::core::remote::join(&i2, "/"), "agents_list", json!({})) }).await;
+                if let Ok(v) = r { let runs: Vec<crate::core::remote::serverruns::RunRec> = serde_json::from_value(v["runs"].clone()).unwrap_or_default(); let _ = w.update(cx, |w, cx| { w.remote.runs.insert(id, runs); cx.notify(); }); }
+            }).detach();
+        }
+    }
     /// Change a machine's limits (its owner).
     pub fn agents2_limits(&mut self, machine: &str, l: crate::core::remote::serverruns::Limits, cx: &mut Context<Self>) {
         // only what changed goes to the machine (a copy not loaded yet never resets the owner's budgets)

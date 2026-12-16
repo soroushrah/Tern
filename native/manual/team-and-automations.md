@@ -392,7 +392,9 @@ step ended do not). Every automation's Claude calls (checks, Decide, Act) are co
   Tern's checks and a To review row ("<session> · changed N files"), as a task's work does; one row per session until
   it is reviewed (a later turn updates it).
 - The rail's Agents button shows one number: what needs you and what is to review, over every project (amber when
-  something needs you). ⌥⌘I and `tern_open` "agents:inbox" open the list; "agents:session:<title>" opens that
+  something needs you). (0.10.0) It also counts what waits on This Mac's engine and your machines (a run to review or
+  waiting for an answer, a run at its budget, a connector to approve, an outbox card to send or start), from their
+  lists read every half minute while Agents is not open. ⌥⌘I and `tern_open` "agents:inbox" open the list; "agents:session:<title>" opens that
   session's chat beside it.
 - An automation's page: its name, an On/Off switch, Run now, Check now (a watcher: checks its app once and lists what
   it found, no runs start), Test (a test run), "Save as idea" (keeps its words under My ideas, to make another like it), "Edit with Claude", "Delete…" (asks

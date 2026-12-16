@@ -7427,6 +7427,23 @@ fn pause_all_also_pauses_the_machines_automations(cx: &mut TestAppContext) {
     assert!(!cx.read(|cx| ws.read(cx).saved.automations_paused));
     crate::core::remote::drop_link(&home.id); crate::core::remote::drop_link(&gone); let _ = crate::core::remote::take_ui();
 }
+/// (0.10.0) The Agents button's number counts what waits on the machines and This Mac's engine too (a run to review, an
+/// outbox card to start): it showed none while an engine automation waited for "Start" for hours.
+#[gpui_kit::test]
+fn the_agents_badge_counts_what_waits_on_the_machines(cx: &mut TestAppContext) {
+    let (st, _root) = agents_state("badge2");
+    let (h, ws) = open(cx, st);
+    frame(cx, h);
+    let o: crate::core::remote::serverauto2::Out = serde_json::from_value(json!({"id": "o1", "automation": "a1", "verb": "reply", "input": {"title": "Card 7"}, "state": "waiting", "note": "From someone: start this?", "created": 1})).unwrap();
+    cx.update(|cx| ws.update(cx, |w, cx| {
+        w.remote.runs.insert("e".repeat(64), vec![rv2_run("r-rev", "review", "Ready (reviewed)")]);
+        w.agents.machines.insert("e".repeat(64), crate::ui::agents2::Machine2 { automations: vec![], connectors: vec![], outbox: vec![o], paused: false, hook_port: 47491, member: false });
+        w.center = crate::ui::shell::Center::Editor; cx.notify();
+    }));
+    frame(cx, h);
+    assert_eq!(cx.read(|cx| ws.read(cx).agents2_counts()), (1, 1), "one needs you, one to review");
+    assert!(drawn("rail-agents"));
+}
 /// Defect: a connector's program is drawn in full on its row (no "…"), so a long path pushes "Try it" out of the
 /// card (REGRESSIONS 1 and 2: long names fit; narrow windows).
 /// Scenario: a 1000 px window, a connector with a long program and arguments. Assertion: Try it is inside its card.
