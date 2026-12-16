@@ -1040,13 +1040,13 @@ impl Workspace {
         let ghostb = |id: &str, tip: &'static str| chip(t).id(SharedString::from(format!("{id}-{sid}"))).relative().child(probe(format!("{id}-{sid}"))).px(px(8.)).bg(gpui_kit::transparent_black()).hover(|s| s.bg(t.hover).text_color(t.tx)).tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(tip).build(window, cx));
         // the mode in its color, also on the box's border: what Claude may do is visible at a glance
         let mode_col = mode_color(t, &s.mode);
-        // (0.10.0) the chip says the model, never the word "model" (a newcomer could not tell what it was set to)
-        let model = s.model_pref.clone().or(s.convo.model.clone()).or(Some(self.saved.settings.model.clone()).filter(|m| !m.is_empty())).unwrap_or("Default model".into()); static MODEL_TAIL: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"-\d.*$").unwrap()); let model = MODEL_TAIL.replace(model.trim_start_matches("claude-"), "").to_string();
+        // (0.10.0) the chip says the model; with none chosen yet "Model" (it said "model", which a newcomer took for a label)
+        let comp_w = self.panes_ui.get(&sid).map(|u| u.comp_w.clone()).unwrap_or_default();
+        let fit = toolbar_fit(comp_w.get());
+        let model = s.model_pref.clone().or(s.convo.model.clone()).or(Some(self.saved.settings.model.clone()).filter(|m| !m.is_empty())).unwrap_or("Model".into()); static MODEL_TAIL: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"-\d.*$").unwrap()); let model = MODEL_TAIL.replace(model.trim_start_matches("claude-"), "").to_string();
         let mode_full = mode.clone();
         let mode = s.pending_mode.as_ref().map(|m| format!("{} → {}", mode_chip(&s.mode), mode_chip(m))).unwrap_or(mode_chip(&s.mode).to_string());
         // one wrapping row: an item that does not fit moves to the next line by itself; send stays at the right end of the last line
-        let comp_w = self.panes_ui.get(&sid).map(|u| u.comp_w.clone()).unwrap_or_default();
-        let fit = toolbar_fit(comp_w.get());
         let more_open = fit == Fit::Tiny && self.panes_ui.get(&sid).is_some_and(|u| u.more_menu);
         let left = div().flex().flex_wrap().items_center().gap(px(6.))
             .child(chipb("folder").flex_shrink(1.).min_w(px(44.)).max_w(px(match fit { Fit::Full => 150., Fit::Compact => 110., Fit::Narrow | Fit::Tiny => 44. })).child(icon("folder", 13., t.mu)).when(!matches!(fit, Fit::Narrow | Fit::Tiny), |d| d.child(div().overflow_hidden().whitespace_nowrap().text_ellipsis().child(folder.clone())))
@@ -1075,8 +1075,8 @@ impl Workspace {
             .when(cli, |d| d.child(ghostb("cliscreen", "The real Claude CLI behind this chat").when(s.cli_term.is_some(), |d| d.bg(t.sel_soft)).child(icon("term", 13., t.mu)).on_click(on!(|w, s, _, cx| { let on = w.sess(s).is_some_and(|x| x.cli_term.is_none()); w.show_cli_term(s, on, cx); }))))
             ;
         let row = left
-            .child(chipb("model").child(model).on_click(on!(|w, s, window, cx| w.open_choice("model", s, window, cx))))
-            .child(chipb("effort").child(s.effort.clone().or(Some(self.saved.settings.effort.clone()).filter(|e| !e.is_empty())).map(|e| format!("Effort: {e}")).unwrap_or("Default effort".into())).on_click(on!(|w, s, window, cx| w.open_choice("effort", s, window, cx))))
+            .child(chipb("model").child(model).tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Model").build(window, cx)).on_click(on!(|w, s, window, cx| w.open_choice("model", s, window, cx))))
+            .child(chipb("effort").child(s.effort.clone().or(Some(self.saved.settings.effort.clone()).filter(|e| !e.is_empty())).unwrap_or("Effort".into())).tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Effort (how hard Claude thinks)").build(window, cx)).on_click(on!(|w, s, window, cx| w.open_choice("effort", s, window, cx))))
             .when_some(s.convo.ctx.zip(s.convo.window).filter(|(u, w)| *u > 0 && *w > 0), |d, (u, w)| d.child(context_ring(t, u, w).flex_none().relative().child(probe(format!("ring-{sid}"))).id(SharedString::from(format!("ring-{sid}"))).on_click(on!(|w, s, _, cx| w.open_screen(s, "context", cx)))))
             .when_some(rate, |d, r| d.child(chipb("meter").child(format!("{}%", if r.used > 1.0 { r.used.round() } else { (r.used * 100.).round() })).on_click(on!(|w, s, _, cx| w.open_screen(s, "usage", cx)))))
             .when(s.convo.cost > 0.0, |d| d.child(div().id(SharedString::from(format!("cost-{sid}"))).relative().child(probe(format!("cost-{sid}"))).flex_none().whitespace_nowrap().mr(px(8.)).text_size(px(12.5)).text_color(t.fa).child(fmt_cost(s.convo.cost)).on_click(on!(|w, s, _, cx| w.open_screen(s, "cost", cx)))))

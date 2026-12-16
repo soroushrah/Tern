@@ -88,6 +88,7 @@ impl Workspace {
             .child(label.to_string());
         let (f1, f2, f3) = (flip.clone(), flip.clone(), flip);
         div().flex().flex_wrap().items_center().gap(px(2.)).pl(px(24.)).text_size(px(13.))
+            .child(div().pr(px(4.)).text_color(t.fa).child("For:"))
             .child(check(format!("{prefix}-claude"), "Claude", v.claude).on_click(cx.listener(move |w, _, _, cx| { f1(w, |x| x.claude = !x.claude); cx.notify(); })))
             .child(check(format!("{prefix}-web"), "Web pages", v.web).on_click(cx.listener(move |w, _, _, cx| { f2(w, |x| x.web = !x.web); cx.notify(); })))
             .child(check(format!("{prefix}-cmds"), "Terminals", v.commands).on_click(cx.listener(move |w, _, _, cx| { f3(w, |x| x.commands = !x.commands); cx.notify(); })))

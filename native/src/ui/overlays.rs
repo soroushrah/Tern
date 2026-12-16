@@ -17,7 +17,7 @@ thread_local! {
 /// A popup's height limit: its own size, but never taller than the window allows.
 /// Settings' categories (left), in order.
 pub const SETTINGS_TABS: [(&str, &str); 14] = [("general", "General"), ("claude", "Claude"), ("editor", "Editor"), ("snippets", "Snippets"), ("keymap", "Shortcuts"), ("lsp", "Languages"), ("files", "Files"), ("sounds", "Sounds"),
-    ("machines", "Machines"), ("network", "Network"), ("remote", "Share this Mac"), ("tools", "Tools"), ("runtimes", "Runtimes"), ("updates", "Updates")];
+    ("machines", "My machines"), ("network", "Network"), ("remote", "Share this Mac"), ("tools", "Installed tools"), ("runtimes", "Runtimes"), ("updates", "Updates")];
 /// (0.10.0) The sidebar's groups (a newcomer found one flat list of 13): a heading, then its categories.
 pub const SETTINGS_GROUPS: [(&str, &[&str]); 4] = [("", &["general", "claude", "editor", "snippets", "keymap", "lsp", "files", "sounds"]),
     ("Machines", &["machines", "network", "remote"]), ("Tools", &["tools", "runtimes"]), ("", &["updates"])];

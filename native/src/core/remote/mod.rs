@@ -128,7 +128,7 @@ fn emit(ev: RemoteUi) {
 
 pub struct Service { pub ep: iroh::Endpoint, host: Mutex<Option<Host>>, links: Mutex<HashMap<String, Link>>, lan: Mutex<Option<tokio::task::JoinHandle<()>>> }
 
-/// Settings → Remote access: n0's servers (lookup and relay) are used for Macs outside this network. Off: Tern never
+/// Settings → Share this Mac: n0's servers (lookup and relay) are used for Macs outside this network. Off: Tern never
 /// contacts them, and only Macs on the same network can be reached (read when the network side starts).
 pub fn servers_on() -> bool { if cfg!(test) { return std::env::var("TERN_LIVE_RELAYS").is_ok_and(|v| v == "1") } super::store::load_quiet().map(|s| s.settings.remote_servers).unwrap_or(true) } // tests: this Mac only, never n0's servers
 static SVC: Mutex<Option<Arc<Service>>> = Mutex::new(None);
@@ -182,7 +182,7 @@ pub fn my_id() -> String { auth::secret_key().public().to_string() }
 pub fn host_cfg() -> auth::HostCfg { auth::HostCfg::load_in(&dir()) }
 /// Turn remote access on or off (off: everyone connected is disconnected, nobody new gets in).
 pub fn set_access(on: bool) -> Result<(), String> {
-    if on && !super::instance::is_main() { return Err("Remote access is served by your first Tern window (Settings → Remote access there)".into()) }
+    if on && !super::instance::is_main() { return Err("Remote access is served by your first Tern window (Settings → Share this Mac there)".into()) }
     let s = svc()?;
     let mut h = s.host.lock().unwrap();
     if on {
@@ -251,7 +251,7 @@ pub fn link_with(id: &str, password: Option<String>) -> Result<Link, String> {
     let target: iroh::EndpointAddr = match TEST_ADDRS.lock().unwrap().as_ref().and_then(|m| m.get(id).cloned()) {
         Some(a) => a,
         None => {
-            let eid = id.parse::<iroh::EndpointId>().map_err(|_| "That is not a Tern ID (64 letters and digits, from Settings → Remote access on the other Mac)".to_string())?;
+            let eid = id.parse::<iroh::EndpointId>().map_err(|_| "That is not a Tern ID (64 letters and digits, from Settings → Share this Mac on the other Mac)".to_string())?;
             // a server with a known address: straight there (the lookup still finds other paths when it is on)
             match ADDRS.lock().unwrap().as_ref().and_then(|m| m.get(id).cloned()) { Some(a) => iroh::EndpointAddr::from_parts(eid, [iroh::TransportAddr::Ip(a)]), None => eid.into() }
         }

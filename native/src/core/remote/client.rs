@@ -194,7 +194,7 @@ async fn once(inner: &Arc<LInner>) -> Result<(), Fail> {
     }
     let servers = super::servers_on() || std::env::var("TERN_REMOTE_LOCAL").is_ok();
     let conn = match conn { Some(c) => c, None => {
-        if !servers && inner.target.addrs.is_empty() { return Err(Fail::Other("Not found on this network. n0's servers are off (Settings → Remote access), so only Macs on the same network can be reached.".into())) }
+        if !servers && inner.target.addrs.is_empty() { return Err(Fail::Other("Not found on this network. n0's servers are off (Settings → Share this Mac), so only Macs on the same network can be reached.".into())) }
         tokio::time::timeout(std::time::Duration::from_secs(30), inner.ep.connect(inner.target.clone(), super::ALPN)).await
             .map_err(|_| Fail::Other("The other Mac did not answer. Is it on, with Tern open and remote access allowed?".into()))?
             .map_err(|e| Fail::Other(format!("Could not reach the other Mac ({e})")))? } };

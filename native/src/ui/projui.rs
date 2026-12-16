@@ -72,8 +72,11 @@ impl Workspace {
                 _ => (self.acct_short(&self.saved.settings.claude_local).0, "This computer's sign-in".into()),
             };
             l = l.child(radio("acct-p-same".into(), "Default".into(), def_label, key.is_none(), false).on_click(cx.listener(|w, _, _, cx| { if let Some(d) = w.remote.acct_dlg.as_mut() { d.1 = None; } cx.notify(); })));
-            l = l.child(radio("acct-p-mac".into(), own_label, String::new(), key.as_deref() == Some(""), false).on_click(cx.listener(|w, _, _, cx| { if let Some(d) = w.remote.acct_dlg.as_mut() { d.1 = Some(String::new()); } cx.notify(); })));
-            for (i, name) in self.saved.settings.claude_keys.iter().enumerate() { let n2 = name.clone(); let (label, kind) = self.acct_short(name);
+            // (0.10.0) the default's own value is not listed again (a newcomer read it twice), unless it was chosen for itself
+            let def_key: Option<String> = match &mid { Some(id) => Some(self.saved.settings.remote_macs.iter().find(|x| &x.id == id).and_then(|x| crate::core::claude_keys::effective(&self.saved.settings, x)).map(|(k, _)| k).unwrap_or_default()), None => Some(self.saved.settings.claude_local.clone()) };
+            let shown = |k: &str| def_key.as_deref() != Some(k) || key.as_deref() == Some(k);
+            if shown("") { l = l.child(radio("acct-p-mac".into(), own_label, String::new(), key.as_deref() == Some(""), false).on_click(cx.listener(|w, _, _, cx| { if let Some(d) = w.remote.acct_dlg.as_mut() { d.1 = Some(String::new()); } cx.notify(); }))); }
+            for (i, name) in self.saved.settings.claude_keys.iter().enumerate().filter(|(_, n)| shown(n)) { let n2 = name.clone(); let (label, kind) = self.acct_short(name);
                 l = l.child(radio(format!("acct-p-k-{i}"), label, kind, key.as_deref() == Some(name.as_str()), false).on_click(cx.listener(move |w, _, _, cx| { if let Some(d) = w.remote.acct_dlg.as_mut() { d.1 = Some(n2.clone()); } cx.notify(); }))); }
             l = l.child(div().id("acct-p-add").relative().child(probe("acct-p-add")).cursor_pointer().px(px(8.)).py(px(4.)).text_size(px(12.5)).text_color(t.blue).child("Add a key or token…")
                 .on_click(cx.listener(|w, _, window, cx| { w.proj_close(); w.open_overlay("settings", window, cx); if let Some(o) = w.overlay.as_mut() { o.tab = "claude".into(); } cx.notify(); })));
@@ -86,7 +89,8 @@ impl Workspace {
             let def = self.saved.settings.net_default.clone().filter(|d| !d.machine.is_empty()).map(|d| if d.name.is_empty() { crate::core::remote::short(&d.machine) } else { d.name }).unwrap_or_else(|| "This computer".into());
             let mut l = div().flex().flex_col();
             l = l.child(radio("net-same".into(), "Default".into(), def, n.v.is_none(), false).on_click(cx.listener(|w, _, _, cx| { if let Some(d) = w.remote.net_dlg.as_mut() { d.v = None; d.members = None; d.note = None; } cx.notify(); })));
-            l = l.child(radio("net-here".into(), "This computer".into(), String::new(), n.v.as_ref().is_some_and(|v| v.machine.is_empty()), false).on_click(cx.listener(|w, _, _, cx| { if let Some(d) = w.remote.net_dlg.as_mut() { d.v = Some(NetVia::default()); d.members = None; d.note = None; } cx.notify(); })));
+            let here_on = n.v.as_ref().is_some_and(|v| v.machine.is_empty());
+            if here_on || self.saved.settings.net_default.as_ref().is_some_and(|d| !d.machine.is_empty()) { l = l.child(radio("net-here".into(), "This computer".into(), String::new(), here_on, false).on_click(cx.listener(|w, _, _, cx| { if let Some(d) = w.remote.net_dlg.as_mut() { d.v = Some(NetVia::default()); d.members = None; d.note = None; } cx.notify(); }))); }
             for (id, name, why, online) in self.net_machines() {
                 let on = n.v.as_ref().is_some_and(|v| v.machine == id);
                 let state = match (&why, online) { (Some(_), _) => "not allowed", (None, true) => "online", (None, false) => "not connected" };

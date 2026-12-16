@@ -1069,7 +1069,7 @@ fn cred_for(inner: &Inner, device: &str) -> Result<Cred, String> {
     if let Some(k) = company_key() { return Ok(Cred::Key(k, "the company key".into())) }
     let cfg = inner.cfg.lock().unwrap();
     if device.is_empty() || !cfg.server || cfg.is_owner(device) { return Ok(Cred::Login) }
-    Err("This server's Claude login is its owner's (one person's account is not shared). Choose one of your Claude keys or tokens for this machine in Tern (Settings → Remote access → Claude account on other machines), or ask the owner for a company key (tern-server key set).".into())
+    Err("This server's Claude login is its owner's (one person's account is not shared). Choose one of your Claude keys or tokens for this machine in Tern (Settings → My machines), or ask the owner for a company key (tern-server key set).".into())
 }
 /// Claude's environment for that credential: exactly one, and none of them for the commands Claude runs.
 fn cred_env(cmd: &mut std::process::Command, c: &Cred) {

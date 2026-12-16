@@ -44,7 +44,7 @@ impl Workspace {
         match a["op"].as_str().unwrap_or("list") {
             "list" => {
                 let macs = &self.saved.settings.remote_macs;
-                if macs.is_empty() { return reply(Ok("No other machine yet. A Tern Server: install it on the server, run  tern-server pair  there and give me the pairing string. Another Mac: Settings → Remote access there, then its ID.".into())) }
+                if macs.is_empty() { return reply(Ok("No other machine yet. A Tern Server: install it on the server, run  tern-server pair  there and give me the pairing string. Another Mac: Settings → Share this Mac there, then its ID.".into())) }
                 reply(Ok(macs.iter().map(|m| { let st = self.remote.states.get(&m.id).map(|s| if s.online() { "connected".to_string() } else { format!("{s:?}") }).unwrap_or("not connected".into()); format!("- {} ({}){} · ID {} · {st}", m.name, if m.server { "Tern Server" } else { "Mac" }, if m.addr.is_empty() { String::new() } else { format!(" at {}", m.addr) }, m.id) }).collect::<Vec<_>>().join("\n")))
             }
             "connect" => {

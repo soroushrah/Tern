@@ -636,7 +636,7 @@ impl Workspace {
         let item = |id: String| div().id(SharedString::from(id.clone())).relative().child(probe(id)).cursor_pointer().flex().items_center().gap(px(8.)).px(px(10.)).min_h(px(34.)).rounded(px(7.)).text_size(px(13.)).hover(|s| s.bg(t.hover));
         let macs = self.saved.settings.remote_macs.clone();
         let at = self.remote.menu_at.unwrap_or(gpui_kit::point(px(200.), px(12.)));
-        let mut col = div().absolute().occlude().left((at.x - px(16.)).max(px(8.))).top(px(46.)).w(px(320.)).max_w(gpui_kit::relative(0.9)).p(px(4.)).flex().flex_col().rounded(px(10.)).bg(t.modal).border_1().border_color(t.bd2).shadow_lg()
+        let mut col = div().absolute().occlude().left((at.x - px(16.)).max(px(8.))).top(px(46.)).w(px(400.)).max_w(gpui_kit::relative(0.9)).p(px(4.)).flex().flex_col().rounded(px(10.)).bg(t.modal).border_1().border_color(t.bd2).shadow_lg()
             .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| cx.stop_propagation());
         if !macs.is_empty() { col = col.child(div().px(px(10.)).pt(px(6.)).pb(px(4.)).text_size(px(11.5)).font_weight(FontWeight::SEMIBOLD).text_color(t.fa).child("MACHINES")); }
         for (i, m) in macs.iter().enumerate() {
@@ -876,7 +876,7 @@ impl Workspace {
         let busy = matches!(st, Some(LinkState::Connecting) | Some(LinkState::Offline(_))) && d.target.is_some();
         let waiting = matches!(st, Some(LinkState::Waiting { .. }));
         let no_pw = matches!(st, Some(LinkState::Waiting { no_pw: true }));
-        let status: Option<(String, gpui_kit::Hsla)> = if let Some(e) = d.err.as_ref().filter(|_| !d.ssh_open) { Some((e.clone(), t.red)) } else if no_pw { Some(("The other Mac has no password set, so the password is not used: waiting for someone there to click Allow. (Set a password there in Settings → Remote access.)".into(), t.amber)) }
+        let status: Option<(String, gpui_kit::Hsla)> = if let Some(e) = d.err.as_ref().filter(|_| !d.ssh_open) { Some((e.clone(), t.red)) } else if no_pw { Some(("The other Mac has no password set, so the password is not used: waiting for someone there to click Allow. (Set a password there in Settings → Share this Mac.)".into(), t.amber)) }
             else if waiting { Some(("Waiting for the other Mac to let you in. Someone there must click Allow.".into(), t.amber)) }
             else if let Some(LinkState::Offline(w)) = &st { Some((format!("Still trying… {w}"), t.amber)) } else if busy { Some(("Connecting…".into(), t.mu)) } else if let Some(n) = d.note.clone().filter(|_| d.target.is_none()) { Some((n, t.mu)) } else { None };
         let sect_err = d.err.clone();
@@ -1150,14 +1150,14 @@ impl Workspace {
         Some(div().absolute().occlude().top(px(56.)).left_0().right_0().flex().justify_center()
             .child(div().w(px(460.)).p(px(16.)).rounded(px(14.)).bg(t.modal).border_1().border_color(t.amber).shadow_lg().flex().flex_col().gap(px(8.))
                 .child(div().flex().items_center().gap(px(8.)).child(icon("globe", 16., t.amber)).child(div().font_weight(FontWeight::SEMIBOLD).child(format!("{name} wants to connect"))))
-                .child(div().text_size(px(13.)).text_color(t.mu).child(format!("ID {} · If you allow it, it can open and change your files and run Claude on this Mac, now and later (until you remove it in Settings → Remote access).", remote::short(&id))))
+                .child(div().text_size(px(13.)).text_color(t.mu).child(format!("ID {} · If you allow it, it can open and change your files and run Claude on this Mac, now and later (until you remove it in Settings → Share this Mac).", remote::short(&id))))
                 .child(div().flex().justify_end().gap(px(8.))
                     .child(div().id("ra-deny").relative().child(probe("ra-deny")).child(ghost(t).child("Deny")).on_click(cx.listener(move |w, _, _, cx| { remote::answer(ask, false); w.remote.ask = None; cx.notify(); })))
                     .child(div().id("ra-allow").relative().child(probe("ra-allow")).child(primary(t).child("Allow")).on_click(cx.listener(move |w, _, _, cx| { remote::answer(ask, true); w.remote.ask = None; cx.notify(); })))))
             .into_any_element())
     }
 
-    /// Settings → Remote access.
+    /// Settings → Share this Mac.
     /// (0.10.0) Two pages: Settings → Share this Mac (`machines` false: this Mac's ID, who may come in) and Settings →
     /// Machines (`machines` true: the machines you work on and the Claude account your sessions use on each).
     pub fn remote_settings(&mut self, t: &Theme, machines: bool, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
@@ -1230,7 +1230,7 @@ impl Workspace {
         let mut dctl = div().flex().flex_wrap().items_center().gap(px(6.))
             .child(chipb("rm-kdef-off".into(), "Its own sign-in".into(), def.is_empty()).on_click(cx.listener(|w, _, _, cx| { w.saved.settings.claude_default.clear(); w.persist(); w.keys_changed(cx); cx.notify(); })));
         for (i, name) in keys.iter().enumerate() { let n2 = name.clone(); dctl = dctl.child(chipb(format!("rm-kdef-k-{i}"), name.clone(), &def == name).on_click(cx.listener(move |w, _, _, cx| { w.saved.settings.claude_default = n2.clone(); w.persist(); w.keys_changed(cx); cx.notify(); }))); }
-        out.push(row("Default", "", dctl.into_any_element()).into_any_element());
+        out.push(row("Machines use", "Unless chosen for one below", dctl.into_any_element()).into_any_element());
         // each server
         for (j, m) in servers_list.iter().enumerate() {
             // "off" is the server's own account: on a server this device does not own, only when its owner set a company key
@@ -1286,7 +1286,7 @@ impl Workspace {
                         })))
                     .into_any_element())
             }
-            LinkState::Waiting { no_pw } => (if *no_pw { "The other Mac has no password set, so yours is not used: waiting for someone there to click Allow (Settings → Remote access there sets one).".to_string() } else { "Waiting for someone on the other Mac to click Allow (Tern there shows the question).".to_string() }, t.amber, false),
+            LinkState::Waiting { no_pw } => (if *no_pw { "The other Mac has no password set, so yours is not used: waiting for someone there to click Allow (Settings → Share this Mac there sets one).".to_string() } else { "Waiting for someone on the other Mac to click Allow (Tern there shows the question).".to_string() }, t.amber, false),
             LinkState::Connecting => ("Connecting to the other Mac…".to_string(), t.mu, false),
             LinkState::Offline(w) if w == "Disconnected" => ("Disconnected from the other Mac. Claude and terminals keep running there until you connect again.".to_string(), t.mu, true),
             LinkState::Offline(w) => (format!("Not connected, trying again by itself: {w}. Keep working: saves and messages wait and are sent when it is back."), t.amber, true),

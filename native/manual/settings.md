@@ -1,6 +1,6 @@
 # Settings
 
-Settings is a popup with its sections on the left, in groups (0.10.0): General, Claude, Editor, Snippets, Shortcuts, Languages, Files, Sounds; MACHINES: Machines, Network, Share this Mac; TOOLS: Tools, Runtimes; then Updates. A project's own choices (where it runs, its Claude account, network, databases) are in its Project Settings (right-click its tab → Project Settings…, the account chip, Project → Project Settings…, ⌘;); Settings holds the defaults. Every option applies at once (text fields save on Enter or when leaving the field) and is kept in Tern's state file. This topic lists every option with its exact label, choices, default and effect.
+Settings is a popup with its sections on the left, in groups (0.10.0): General, Claude, Editor, Snippets, Shortcuts, Languages, Files, Sounds; MACHINES: My machines, Network, Share this Mac; TOOLS: Installed tools, Runtimes; then Updates. A project's own choices (where it runs, its Claude account, network, databases) are in its Project Settings (right-click its tab → Project Settings…, the account chip, Project → Project Settings…, ⌘;); Settings holds the defaults. Every option applies at once (text fields save on Enter or when leaving the field) and is kept in Tern's state file. This topic lists every option with its exact label, choices, default and effect.
 
 ## Opening Settings
 
@@ -186,17 +186,17 @@ automations (Tern's shell wrapper takes it away from the commands Claude runs; 0
 which forced every session to the "default" permission mode), never to its terminals. A
 project whose own `.claude/settings*.json` sets an account (env ANTHROPIC_API_KEY / CLAUDE_CODE_OAUTH_TOKEN /
 ANTHROPIC_AUTH_TOKEN, or apiKeyHelper) keeps it: Tern says so and does not set one. A chosen key that is no longer on
-this Mac: the session does not start ("…It does not start on another account by itself."). Other machines' accounts are in Settings → Machines → "Claude account on each" (0.9.10: every machine,
+this Mac: the session does not start ("…It does not start on another account by itself."). Other machines' accounts are in Settings → My machines → "Claude account on each" (0.9.10: every machine,
 a Mac running Tern as well as a Tern Server or a codespace; "Default for other machines" and each machine: "Its own
 sign-in" or one of your keys/tokens; that machine stays signed in as it is for its own work; before 0.9.10 only Tern
 Servers got your key, so on update other Macs keep their own sign-in until you choose). A token goes as a token.
 (0.9.10) A project on another machine chooses too (its Project Settings → Account): "Same as <machine> (…)",
 "<machine>'s own sign-in", or one of your keys/tokens: sent for that project's sessions only, never kept there.
 
-## Machines
+## My machines
 
 (0.10.0) The machines you work on (Macs with Tern, Tern Servers, codespaces): "Connect to a Mac or server…", and
-"Claude account on each": a Default (its own sign-in, or one of your keys or tokens) and, per machine, Default / Its
+"Claude account on each": "Machines use" (its own sign-in, or one of your keys or tokens) and, per machine, Default / Its
 own sign-in / a key or token, and "Keep after restart" (the key stays on that machine so its runs and automations go on
 after it restarts). "Your keys and tokens…" opens Settings → Claude.
 
@@ -211,3 +211,7 @@ what goes through it: Claude, Web pages, Terminals; a project on another machine
 (how many, Open). Save changes only what changed and starts the project's Claude sessions again with it. When Claude
 Code's own settings (the project's .claude/settings*.json, or your ~/.claude/settings.json) set an account, Account says
 "Claude Code settings" and why: they win over Tern's choice.
+
+## Installed tools
+
+(0.10.0: was "Tools".) What Tern needs on each machine (Claude Code, git, ssh, Docker), found or missing, with Install.

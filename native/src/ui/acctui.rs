@@ -116,7 +116,7 @@ impl Workspace {
         let mut ctl = div().flex().flex_wrap().items_center().gap(px(6.))
             .child(chip("acct-def-mac".into(), "This computer's sign-in".into(), local.is_empty()).on_click(cx.listener(|w, _, _, cx| { w.saved.settings.claude_local.clear(); let p = w.acct_default_users(); w.acct_changed(p, cx); })));
         for (i, name) in keys.iter().enumerate() { let n2 = name.clone(); ctl = ctl.child(chip(format!("acct-def-{i}"), name.clone(), &local == name).on_click(cx.listener(move |w, _, _, cx| { w.saved.settings.claude_local = n2.clone(); let p = w.acct_default_users(); w.acct_changed(p, cx); }))); }
-        out.push(row("Default for projects here", String::new(), ctl.into_any_element()).into_any_element());
+        out.push(row("Projects here use", String::new(), ctl.into_any_element()).into_any_element());
         // projects with their own account
         let own: Vec<(String, String, String)> = self.saved.projects.iter().filter(|p| p.claude_key.is_some() && !crate::core::remote::is_remote(&p.root)).map(|p| (p.id.clone(), p.name.clone(), self.acct_of(p))).collect();
         for (pid, name, words) in own { let p2 = pid.clone();
