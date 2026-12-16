@@ -32,7 +32,7 @@ again and again:
 7. Later questions ("why did it do nothing?", "what did it send?"): op get shows the last check (found / new / error),
    every run's steps, log and report. A failed check is not a run: it is "last check: failed …" in op get (and in red
    on the page), the history stays empty. Other ops: run, enable, disable, delete, stop (its running runs), pause_all /
-   resume_all (every automation; "Pause all" on the page). An "Ask me" step can be answered from the chat: op answer {id, go}.
+   resume_all (every automation: the window's, This Mac's engine's and the user's machines'; "Pause all" on the page). An "Ask me" step can be answered from the chat: op answer {id, go}.
 
 Write rules, tone and limits the user gives (e.g. "only reply in the Support group", "always end with — sent by my
 assistant", "alert me on Telegram when a bug is reported") into the automation's prompts (the Decide, Act and Hand over
@@ -516,8 +516,10 @@ goes out), a **card** (one piece of work, always the same shape: id, version, ti
 
 - Where: Agents (left) → "AUTOMATIONS ON <machine>": each automation (green dot when on; "Every 5 min", "When its
   address is called", "At 09:00", "By hand", "Off", "Paused", or its error in red), **New automation**, **Connectors
-  (N)**, **Pause everything** (the machine's owner: no automation looks and no queued run starts until **Resume
-  everything**). Claude: `tern_automate` (ops list, connector_save, connector_try, save, run, delete, runs, task) on the
+  (N)**. To stop everything: **Pause all** (0.10.0: one switch, at the top of AUTOMATIONS, or above the machines'
+  lists when the window has no automations of its own): it pauses this window's automations, This Mac's engine and
+  every machine the user owns (no automation looks and no queued run starts until **Resume all**); its message says
+  where ("Paused: here, this Mac, Home Server") and names machines it could not reach ("not reached: …"). Claude: `tern_automate` (ops list, connector_save, connector_try, save, run, delete, runs, task) on the
   project's machine; what Claude saves is **Off** until the user turns it On (also when it changes one that was On).
 - Who may use what (a shared machine): a connector and an automation are their maker's; the machine's owner may use
   and change all. Another member can neither try a connector, nor use it in an automation, nor start an automation by
@@ -600,7 +602,7 @@ goes out), a **card** (one piece of work, always the same shape: id, version, ti
 - **Keep my key on this server** (0.8.4, Settings → Remote → each server: **Keep it there**): the key is stored on
   that server (`agents/keys.json`, readable only by it), so its runs and automations go on after it restarts; without
   it the key is in its memory only and they wait until a device of yours connects.
-- Everything stops at once: **Pause everything** (`auto2_pause`, the machine's owner): no look, no webhook, no queued
+- Everything stops at once: **Pause all** (`auto2_pause` on each machine the user owns, 0.10.0): no look, no webhook, no queued
   run and no new task or Run now starts until Resume. Files on the machine, all under `agents/` (readable only by
   the machine's user): `connectors.json`, `secrets.json`, `automations/<id>.json`, `seen/<automation>.log`,
   `held/<automation>.jsonl` (cards over a limit), `outbox/`, `trail/`.

@@ -311,7 +311,7 @@ impl Workspace {
                 self.auto_answer(&id, &rid, go, cx);
                 Ok(if go { "It goes on".into() } else { "Stopped".into() })
             }
-            "pause_all" | "resume_all" => { self.auto_pause_all(op == "pause_all", cx); Ok(if op == "pause_all" { "Every automation is paused".into() } else { "Automations run again".into() }) }
+            "pause_all" | "resume_all" => { self.auto_pause_all(op == "pause_all", cx); Ok(if op == "pause_all" { "Every automation is paused: this window's, This Mac's engine's and those of the machines the user owns that are connected (Tern's message names any it could not reach)".into() } else { "Automations run again (here, This Mac's engine and the user's connected machines)".into() }) }
             "check" => {
                 let id = find(self, a["id"].as_str().unwrap_or("")).ok_or("No such automation")?;
                 self.auto_check_now(&id, cx);

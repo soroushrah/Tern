@@ -7367,6 +7367,34 @@ fn review_v2_pause_everything_is_in_reach(cx: &mut TestAppContext) {
     assert!(drawn("ag2-a-0"), "the machine's automation is listed");
     assert!(rv2_any("pause"), "no way to stop every automation of the machine by a tap");
 }
+/// (0.10.0) "Pause all" is one switch: it also pauses the automations of the machines this person owns (This Mac's
+/// engine, servers), which went on starting runs while the window said everything was paused; the message says where
+/// it paused and which machines it could not reach. Resume all resumes them.
+#[gpui_kit::test]
+fn pause_all_also_pauses_the_machines_automations(cx: &mut TestAppContext) {
+    let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let home = crate::core::remote::testkit::home("pause-all", "/usr/bin/false");
+    let (st, _root) = agents_state("pause-all");
+    let (h, ws) = open(cx, st);
+    frame(cx, h);
+    let _ = crate::core::remote::link(&home.id);
+    wait_for(cx, h, "connected", |cx| cx.read(|cx| ws.read(cx).remote.states.get(&home.id).is_some_and(|s| s.online())));
+    for _ in 0..50 { if crate::core::remote::link(&home.id).ok().is_some_and(|l| l.has("agents2")) { break } std::thread::sleep(std::time::Duration::from_millis(50)); }
+    let gone = "f".repeat(64);
+    cx.update(|cx| ws.update(cx, |w, cx| {
+        for id in [home.id.clone(), gone.clone()] { w.agents.machines.insert(id, crate::ui::agents2::Machine2 { automations: vec![], connectors: vec![], outbox: vec![], paused: false, hook_port: 47491, member: false }); }
+        w.auto_pause_all(true, cx);
+    }));
+    let inner = home.host.inner_arc();
+    wait_for(cx, h, "the machine paused", |_| crate::core::remote::serverauto2::paused(&inner));
+    wait_for(cx, h, "the message", |cx| cx.read(|cx| ws.read(cx).toast.as_ref().is_some_and(|t| t.contains("not reached"))));
+    let msg = cx.read(|cx| ws.read(cx).toast.clone().unwrap().to_string());
+    assert!(msg.starts_with("Paused: here") && msg.contains("not reached"), "says where it paused and what it could not reach: {msg}");
+    cx.update(|cx| ws.update(cx, |w, cx| w.auto_pause_all(false, cx)));
+    wait_for(cx, h, "the machine resumed", |_| !crate::core::remote::serverauto2::paused(&inner));
+    assert!(!cx.read(|cx| ws.read(cx).saved.automations_paused));
+    crate::core::remote::drop_link(&home.id); crate::core::remote::drop_link(&gone); let _ = crate::core::remote::take_ui();
+}
 /// Defect: a connector's program is drawn in full on its row (no "…"), so a long path pushes "Try it" out of the
 /// card (REGRESSIONS 1 and 2: long names fit; narrow windows).
 /// Scenario: a 1000 px window, a connector with a long program and arguments. Assertion: Try it is inside its card.

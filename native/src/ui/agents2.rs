@@ -80,6 +80,14 @@ impl Workspace {
         let mut out: Vec<AnyElement> = vec![];
         let row = |id: String| div().id(SharedString::from(id.clone())).relative().child(probe(id)).cursor_pointer().min_h(px(30.)).px(px(8.)).py(px(3.)).flex().items_center().gap(px(8.)).rounded(px(7.)).text_size(px(13.)).hover(|s| s.bg(t.hover));
         let machines: Vec<(String, Machine2)> = self.agents.machines.clone().into_iter().collect();
+        // (0.10.0) one stop switch: "Pause all" pauses this window's automations, This Mac's engine and every machine
+        // this person owns (auto_pause_all). Drawn here only when the AUTOMATIONS header has none (no window
+        // automations), so it is always in reach and never twice.
+        if self.saved.automations.is_empty() && machines.iter().any(|(_, m)| !m.member) {
+            let paused = self.saved.automations_paused || machines.iter().any(|(_, m)| !m.member && m.paused);
+            out.push(row("ag2-pause-all".into()).mt(px(10.)).text_color(if paused { t.amber } else { t.mu }).child(icon(if paused { "play" } else { "stop" }, 13., if paused { t.amber } else { t.mu })).child(if paused { "Resume all" } else { "Pause all" })
+                .on_click(cx.listener(move |w, _, _, cx| w.auto_pause_all(!paused, cx))).into_any_element());
+        }
         for (mid, m) in machines {
             let name = self.machine_name(&crate::core::remote::join(&mid, "/"));
             out.push(div().px(px(8.)).pt(px(14.)).pb(px(2.)).text_size(px(11.)).font_weight(FontWeight::SEMIBOLD).text_color(t.fa).child(format!("AUTOMATIONS ON {}", name.to_uppercase())).into_any_element());
@@ -93,10 +101,8 @@ impl Workspace {
             out.push(row(format!("ag2-new-{mid}")).text_color(t.mu).child(icon("plus", 13., t.mu)).child("New automation").on_click(cx.listener(move |w, _, window, cx| w.agents2_form(&m3, "auto", window, cx))).into_any_element());
             out.push(row(format!("ag2-conns-{mid}")).text_color(t.mu).child(icon("globe", 13., t.mu)).child(format!("Connectors ({})", m.connectors.len())).on_click(cx.listener(move |w, _, _, cx| { w.agents.page = crate::ui::agents::Page::Conns(m4.clone()); cx.notify(); })).into_any_element());
             { let m5 = mid.clone(); let n = self.vars.lists.get(&mid).map(|l| l.len()).unwrap_or(0); out.push(row(format!("ag2-vars-{mid}")).text_color(t.mu).child(icon("lock", 13., t.mu)).child(if n > 0 { format!("Variables ({n})") } else { "Variables".to_string() }).on_click(cx.listener(move |w, _, _, cx| { w.agents.page = crate::ui::agents::Page::Vars(m5.clone()); w.vars_refresh(&m5, cx); cx.notify(); })).into_any_element()); }
-            // (0.8.x) the machine's stop switch: no automation looks, no queued run starts
-            let (m5, on) = (mid.clone(), !m.paused);
-            if !m.member { out.push(row(format!("ag2-pause-{mid}")).text_color(if m.paused { t.amber } else { t.mu }).child(icon(if m.paused { "play" } else { "stop" }, 13., if m.paused { t.amber } else { t.mu })).child(if m.paused { "Resume everything" } else { "Pause everything" })
-                .on_click(cx.listener(move |w, _, _, cx| { if let Some(x) = w.agents.machines.get_mut(&m5) { x.paused = on; } w.agents2_call(&m5, "auto2_pause", json!({ "on": on }), if on { "Paused: nothing starts by itself on this machine" } else { "Resumed" }, cx); })).into_any_element()); }
+            // (0.10.0) no stop switch per machine: "Pause all" at the top of AUTOMATIONS pauses this one too (one
+            // switch, one meaning); its automations say "Paused" while it is
         }
         out
     }

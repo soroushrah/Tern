@@ -293,11 +293,33 @@ impl Workspace {
         let mut args = json!({ "root": root, "id": aid, "op": op }); if let (Some(o), Some(e)) = (args.as_object_mut(), extra.as_object()) { for (k, v) in e { o.insert(k.clone(), v.clone()); } }
         crate::core::remote::call(root, "auto_act", args).map(|v| v.as_str().unwrap_or("").to_string())
     }
-    /// Pause all / run again: this window's automations, and those of every project on a machine that runs them.
+    /// Pause all / run again: this window's automations, those of every project on a machine that runs them, and
+    /// (0.10.0) every automation of This Mac's engine and of the machines this person owns (Agents v2): one switch,
+    /// one meaning. Once done, a message says where it paused and which machines it could not reach.
     pub fn auto_pause_all(&mut self, paused: bool, cx: &mut Context<Self>) {
         self.saved.automations_paused = paused; self.persist();
         let roots: Vec<String> = self.saved.automations.iter().filter_map(|a| self.auto_server(a)).collect::<std::collections::BTreeSet<_>>().into_iter().collect();
-        std::thread::spawn(move || for r in roots { let host = crate::core::remote::split(&r).map(|x| x.1.to_string()).unwrap_or_default(); let _ = crate::core::remote::call(&r, "auto_act", json!({ "root": host, "id": "", "op": "pause", "paused": paused })); });
+        // the machines with automations of their own: the ones read last, and This Mac's engine when it is on
+        let mut ids: Vec<String> = self.agents.machines.iter().filter(|(_, m)| !m.member).map(|(i, _)| i.clone()).collect();
+        if !self.saved.settings.engine_off { if let Some(e) = crate::core::remote::localengine::id() { if !ids.contains(&e) { ids.push(e); } } }
+        ids.sort();
+        let named: Vec<(String, String)> = ids.into_iter().map(|i| { let n = self.machine_name(&crate::core::remote::join(&i, "/")); (i, n) }).collect();
+        for (i, _) in &named { if let Some(m) = self.agents.machines.get_mut(i) { m.paused = paused; } }
+        cx.spawn(async move |w, cx| {
+            let (done, missed) = cx.background_executor().spawn(async move {
+                for r in roots { let host = crate::core::remote::split(&r).map(|x| x.1.to_string()).unwrap_or_default(); let _ = crate::core::remote::call(&r, "auto_act", json!({ "root": host, "id": "", "op": "pause", "paused": paused })); }
+                let (mut done, mut missed) = (vec![], vec![]);
+                for (i, n) in named {
+                    let up = crate::core::remote::link(&i).ok().is_some_and(|l| l.state().online() && l.has("agents2"));
+                    if up && crate::core::remote::call(&crate::core::remote::join(&i, "/"), "auto2_pause", json!({ "on": paused })).is_ok() { done.push(n) } else { missed.push(n) }
+                }
+                (done, missed)
+            }).await;
+            let _ = w.update(cx, |w, cx| {
+                let msg = pause_all_words(paused, &done, &missed);
+                w.flash(&msg, cx); w.agents2_tick(cx);
+            });
+        }).detach();
         cx.notify();
     }
     /// On or off (an automation of a server project: there).
@@ -647,4 +669,12 @@ mod clock_tests {
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
         assert!(now >= day0 && now - day0 < 86_400_000 && (now - day0) / 3_600_000 == h as u64 || (now - day0) / 3_600_000 == h as u64 + 1);
     }
+}
+
+/// (0.10.0) What Pause all / Resume all did, in a few words: where, and which machines it could not reach.
+pub fn pause_all_words(paused: bool, done: &[String], missed: &[String]) -> String {
+    let mut places = vec!["here".to_string()]; places.extend(done.iter().cloned());
+    let mut s = format!("{} {}", if paused { "Paused:" } else { "Resumed:" }, places.join(", "));
+    if !missed.is_empty() { s.push_str(&format!(" · not reached: {}", missed.join(", "))); }
+    s
 }
