@@ -165,16 +165,22 @@ pub fn listen() {
 
 /// The project folder Claude runs in and its connections: this Mac's store (a remote project's are kept on the Mac that
 /// owns the folder, where its Claude runs).
-pub fn conns_for(cwd: &str) -> (String, Vec<DbConn>) {
+pub fn conns_for(cwd: &str) -> (String, Vec<DbConn>) { conns_in(&super::store::load(), cwd) }
+/// conns_for with the store given (tests).
+pub fn conns_in(store: &super::store::DbStore, cwd: &str) -> (String, Vec<DbConn>) {
     let real = |p: &str| { let mut base = std::path::PathBuf::from(p); let mut rest = vec![];
         loop { if let Ok(r) = std::fs::canonicalize(&base) { let mut r = r; for x in rest.iter().rev() { r.push(x); } return r.to_string_lossy().to_string() }
             match (base.file_name().map(|x| x.to_os_string()), base.parent().map(|x| x.to_path_buf())) { (Some(n), Some(par)) => { rest.push(n); base = par; } _ => return p.to_string() } } };
-    let store = super::store::load();
     // the same folder can be /var/… and /private/var/…: kept folders compared by their real paths too
     let (root, conns) = store.conns_under(cwd);
     if store.folders.contains_key(&root) { return (root, conns) }
     let rc = real(cwd);
     for k in store.folders.keys() { let rk = real(k); if rc == rk || rc.starts_with(&format!("{rk}/")) { return (k.clone(), store.conns(k)) } }
+    // (0.10.0) a worktree session (in ~/.tern/worktrees) has its project's connections
+    if let Some(main) = crate::core::remote::wt::main_root(cwd).filter(|m| m != cwd) {
+        let (r, c) = conns_in(store, &main);
+        if store.folders.contains_key(&r) { return (r, c) }
+    }
     (root, conns)
 }
 
@@ -288,7 +294,8 @@ async fn handle(req: Value) -> Result<String, String> {
         // the manual needs no window: this Mac's Tern answers it, with this Mac's shortcuts
         if tool == "tern_help" { return Ok(crate::core::manual::help(a["topic"].as_str().unwrap_or(""), a["search"].as_str().unwrap_or(""), &crate::core::keymap::load().0)) }
         let cwd = req["cwd"].as_str().unwrap_or("");
-        let mine = crate::core::store::load_quiet().is_some_and(|s| s.projects.iter().any(|p| cwd == p.root || cwd.starts_with(&format!("{}/", p.root))));
+        // (0.10.0) a worktree session (in ~/.tern/worktrees) is its project's: by the session, or by its folder's git link
+        let mine = crate::core::store::load_quiet().is_some_and(|s| s.projects.iter().any(|p| !sid.is_empty() && p.sessions.iter().any(|x| x.id == sid)) || crate::core::store::project_for_dir(&s.projects, cwd).is_some());
         if !mine {
             return Err("This session is not one of this Tern window's projects (Tern's window tools answer for the projects open in it).".into())
         }
@@ -363,5 +370,35 @@ async fn handle(req: Value) -> Result<String, String> {
             Ok(format!("Done: {} row{} changed.{}", rows.affected, if rows.affected == 1 { "" } else { "s" }, if waiting { " It waits for the user's Commit in Tern (Databases → Commit / Roll back); it is not saved until then." } else if ddl_now { " Schema changes apply at once on this database (they cannot wait for a Commit)." } else { "" }))
         }
         _ => Err(format!("Unknown tool {tool}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// (0.10.0) A worktree session (in ~/.tern/worktrees, outside its project) is its project's: Tern's window tools
+    /// answer it and it sees the project's database connections (it was refused, and saw only the global ones).
+    #[test]
+    fn a_worktree_session_is_its_projects() {
+        let d = std::env::temp_dir().join(format!("tern-mcp-wt-{}", std::process::id())); let _ = std::fs::remove_dir_all(&d);
+        let proj = d.join("shop"); let wt = d.join("worktrees/shop-w1");
+        std::fs::create_dir_all(proj.join(".git/worktrees/w1")).unwrap(); std::fs::create_dir_all(wt.join("src")).unwrap();
+        std::fs::write(wt.join(".git"), format!("gitdir: {}/.git/worktrees/w1\n", proj.display())).unwrap();
+        let (root, wts) = (proj.to_string_lossy().to_string(), wt.join("src").to_string_lossy().to_string());
+        let mut store = super::super::store::DbStore::default();
+        let c: super::DbConn = serde_json::from_value(serde_json::json!({"id": "shop-db", "name": "shop", "engine": "mariadb", "host": "127.0.0.1", "port": 3306, "user": "root", "database": "shop", "env": "dev"})).unwrap();
+        store.put(Some(&root), c);
+        let (r, conns) = super::conns_in(&store, &wts);
+        assert_eq!((r.as_str(), conns.len()), (root.as_str(), 1), "the worktree's session sees its project's connection");
+        assert!(super::conns_in(&store, &d.join("elsewhere").to_string_lossy()).1.is_empty(), "a folder of no project sees none");
+        // the window's tools: the session's project by its folder's git link, never the project in view
+        let p = |id: &str, root: &str| serde_json::from_value::<crate::core::store::Project>(serde_json::json!({"id": id, "name": id, "root": root, "color": "#7aa2ff", "tabs": [], "sessions": [], "split": "1", "panes": []})).unwrap();
+        let ps = vec![p("other", &d.join("other").to_string_lossy()), p("shop", &root)];
+        assert_eq!(crate::core::store::project_for_dir(&ps, &wts).map(|x| x.id.as_str()), Some("shop"));
+        assert!(crate::core::store::project_for_dir(&ps, &d.join("elsewhere").to_string_lossy()).is_none(), "no project: refused, not the one in view");
+        // a remote project's worktree (not readable here): found through the session that works in it
+        let mut ps2 = vec![p("far", "tern://abc/home/me/far")];
+        ps2[0].sessions.push(crate::core::store::Session { id: "s1".into(), wt: Some(crate::core::store::Worktree { path: "tern://abc/home/me/.tern/worktrees/far-w1".into(), branch: "w1".into(), base: "main".into(), base_sha: String::new(), merged: false }), ..Default::default() });
+        assert_eq!(crate::core::store::project_for_dir(&ps2, "tern://abc/home/me/.tern/worktrees/far-w1/app").map(|x| x.id.as_str()), Some("far"));
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

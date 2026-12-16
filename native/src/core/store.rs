@@ -296,6 +296,17 @@ pub fn save_to(p: &std::path::Path, s: &Saved) {
     let p = p.to_path_buf(); let _ = std::fs::create_dir_all(p.parent().unwrap());
     if let Ok(t) = serde_json::to_string(s) { let tmp = p.with_extension("tmp"); if std::fs::write(&tmp, t).is_ok() { let _ = std::fs::rename(tmp, p); } }
 }
+/// (0.10.0) The project a session's folder belongs to: the longest project root that holds it, else a project whose
+/// session works in that worktree (a remote one too), else the main checkout of a git worktree on this computer (Tern's
+/// worktrees live in ~/.tern/worktrees, outside every project). None: no project of these (never "the one in view").
+pub fn project_for_dir<'a>(projects: &'a [Project], dir: &str) -> Option<&'a Project> {
+    let dir = dir.trim_end_matches('/');
+    let under = |d: &str, r: &str| { let r = r.trim_end_matches('/'); !r.is_empty() && (d == r || d.starts_with(&format!("{r}/"))) };
+    let by_root = |d: &str| projects.iter().filter(|p| under(d, &p.root)).max_by_key(|p| p.root.len());
+    by_root(dir)
+        .or_else(|| projects.iter().find(|p| p.sessions.iter().any(|s| s.wt.as_ref().is_some_and(|w| under(dir, &w.path)) || s.cwd.as_deref().is_some_and(|c| !c.is_empty() && under(dir, c)))))
+        .or_else(|| (!super::remote::is_remote(dir)).then(|| super::remote::wt::main_root(dir)).flatten().and_then(|m| by_root(&m)))
+}
 pub fn uid() -> String { let n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0); format!("{:08x}", (n as u64).wrapping_mul(0x9E3779B97F4A7C15) >> 32) }
 
 impl Default for Saved { fn default() -> Self { Saved { projects: vec![], active_id: None, settings: Settings::default(), layout: Layout::default(), show_tree: true, automations: vec![], automations_paused: false, ideas: vec![] } } }

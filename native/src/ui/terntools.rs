@@ -20,11 +20,11 @@ pub const ACTIONS: &[&str] = &["SearchEverywhere", "GotoFile", "GotoClass", "Got
 pub fn term_tail(p: &mut vt100::Parser, n: usize) -> String { crate::core::termtext::tail(p, n) }
 
 impl Workspace {
-    /// The project a tool call is about: the one whose folder the session runs in.
-    fn tool_project(&self, cwd: &str) -> Option<crate::core::store::Project> {
-        let mut ps: Vec<&crate::core::store::Project> = self.saved.projects.iter().filter(|p| cwd == p.root || cwd.starts_with(&format!("{}/", p.root))).collect();
-        ps.sort_by_key(|p| std::cmp::Reverse(p.root.len()));
-        ps.first().map(|p| (*p).clone()).or_else(|| self.project().cloned())
+    /// The project a tool call is about: the session's own project (by its id), else the one whose folder (or
+    /// worktree, 0.10.0) the session runs in. Never the project the user happens to be looking at: a session of another
+    /// project would act on the wrong files.
+    pub(crate) fn tool_project(&self, sid: &str, cwd: &str) -> Option<crate::core::store::Project> {
+        (!sid.is_empty()).then(|| self.proj_of(sid)).flatten().or_else(|| crate::core::store::project_for_dir(&self.saved.projects, cwd)).cloned()
     }
     /// A path Claude gave (absolute on its Mac, or relative to the project) as Tern names it.
     fn tool_path(root: &str, p: &str) -> String {
@@ -125,7 +125,11 @@ impl Workspace {
         let tool = req["tool"].as_str().unwrap_or("").to_string();
         let a = req["args"].clone();
         let cwd = a["_cwd"].as_str().unwrap_or("").to_string();
-        let Some(p) = self.tool_project(&cwd) else { return reply(Err("No project is open in Tern".into())) };
+        let sid = a["_sid"].as_str().unwrap_or("").to_string();
+        // the manual and the machines list are about no project
+        if tool == "tern_help" { return reply(Ok(crate::core::manual::help(a["topic"].as_str().unwrap_or(""), a["search"].as_str().unwrap_or(""), &self.keymap))) }
+        if tool == "tern_remote" { return self.tool_remote(n, &a, cx) }
+        let Some(p) = self.tool_project(&sid, &cwd) else { return reply(Err(format!("This session's folder ({}) is in none of the projects open in this Tern window", Self::claude_path(&cwd)))) };
         let root = p.root.clone();
         match tool.as_str() {
             t if crate::ui::agenttools::TOOLS.contains(&t) => self.agent_tool(n, t, &a, &p, window, cx),
