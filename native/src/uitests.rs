@@ -3415,6 +3415,47 @@ fn claudes_tern_tools_answer_from_the_window(cx: &mut TestAppContext) {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// (0.10.0) A worktree session of a project the user is not looking at: Tern's tools answer for its own project (they
+/// refused it as "not one of this window's projects", or acted on the project in view), its Run tasks are listed
+/// without asking the user to switch, and a folder of no open project is refused plainly.
+#[gpui_kit::test]
+fn tools_answer_a_worktree_session_of_a_project_not_in_view(cx: &mut TestAppContext) {
+    let _g = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut st, root) = files_state("tools-wt");
+    std::fs::write(format!("{root}/package.json"), r#"{"name":"t","scripts":{"hello":"echo hi"}}"#).unwrap();
+    std::fs::create_dir_all(format!("{root}/.git/worktrees/w1")).unwrap();
+    let wt = std::env::temp_dir().join(format!("tern-files-tools-wt-w1-{}", std::process::id())); let _ = std::fs::remove_dir_all(&wt);
+    std::fs::create_dir_all(wt.join("src")).unwrap(); std::fs::write(wt.join(".git"), format!("gitdir: {root}/.git/worktrees/w1\n")).unwrap();
+    let other = std::env::temp_dir().join(format!("tern-files-tools-wt-other-{}", std::process::id())); std::fs::create_dir_all(&other).unwrap();
+    let mut o = st["projects"][0].clone(); o["id"] = json!("o"); o["name"] = json!("other"); o["root"] = json!(other.to_string_lossy()); o["sessions"] = json!([]); o["panes"] = json!([]); o["activeSession"] = json!(null);
+    st["projects"].as_array_mut().unwrap().push(o); st["activeId"] = json!("o");
+    let (h, ws) = open(cx, st);
+    frame(cx, h);
+    let _ = crate::core::remote::take_ui();
+    let ask = |cx: &mut TestAppContext, tool: &str, cwd: String, args: serde_json::Value| -> Result<String, String> {
+        let mut a = args; a["_cwd"] = json!(cwd);
+        let t = tool.to_string();
+        let th = std::thread::spawn(move || crate::core::remote::rt().block_on(crate::core::db::mcp::ask_window(&t, &a, 40)));
+        for _ in 0..1500 {
+            cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.pump_remote(window, cx))).unwrap();
+            cx.executor().advance_clock(std::time::Duration::from_millis(250));
+            cx.run_until_parked();
+            if th.is_finished() { break }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        th.join().unwrap()
+    };
+    let wts = wt.join("src").to_string_lossy().to_string();
+    let v = ask(cx, "tern_view", wts.clone(), json!({})).unwrap();
+    assert!(v.contains("project proj") && v.contains("looking at another project"), "the worktree's own project: {v}");
+    let tasks = ask(cx, "tern_tasks", wts.clone(), json!({})).unwrap();
+    assert!(tasks.contains("hello"), "listed without switching the user: {tasks}");
+    assert_eq!(cx.read(|cx| ws.read(cx).saved.active_id.clone()), Some("o".into()), "the user stays where they are");
+    let e = ask(cx, "tern_view", std::env::temp_dir().join("tern-nowhere").to_string_lossy().to_string(), json!({})).unwrap_err();
+    assert!(e.contains("none of the projects"), "{e}");
+    let _ = std::fs::remove_dir_all(&root); let _ = std::fs::remove_dir_all(&wt); let _ = std::fs::remove_dir_all(&other);
+}
+
 // ---------------------------------------------------------------- Agents: team, Inbox, automations
 
 fn agents_state(name: &str) -> (serde_json::Value, String) {

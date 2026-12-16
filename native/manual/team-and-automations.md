@@ -59,7 +59,9 @@ steps) in their own words. Text read from apps is passed to Claude as data, mark
 - `tern_new_session` {title, model, effort, mode, worktree, role, task}: add a worker as a new tab (the session shown
   does not change). Without `mode` the worker gets the permission mode of the session that adds it (a manager in Auto
   makes workers in Auto); `bypassPermissions` only comes from a manager that has it itself (otherwise: the manager's). `worktree: true` gives it its own git worktree and branch (on the machine of the project, 0.6.7): its
-  edits never mix with the others'; the Inbox then offers "Approve and merge".
+  edits never mix with the others'; the Inbox then offers "Approve and merge". A worker in a worktree is its project's
+  session (0.10.0): Tern's window tools, the project's databases, network, Claude account and runtimes all work for it,
+  and its `tern_run` runs in its worktree, also while the user looks at another project.
 - `tern_session_update` {session, title, model, effort, mode, role}: change one (a model, mode or effort change restarts it
   at once when it is free, and when its turn ends when it is working; role "manager" moves the badge).
 - `tern_session_peek` {session, messages}: what a session is doing now (its todo step or last tool call, its todo

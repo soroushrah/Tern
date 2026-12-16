@@ -231,24 +231,36 @@ impl Workspace {
         s
     }
 
+    /// (0.10.0) The Run tasks of a project (the one in view or not: a background worker of another project lists its own).
+    fn tool_run_tasks(&self, p: &crate::core::store::Project) -> Vec<crate::core::tasks::RunTask> {
+        let Some((info, tc)) = self.run_info.get(&p.root) else { return vec![] };
+        let low = crate::core::tasks::low_ram_for(&self.saved.settings.build_mode, tc.mem_gb);
+        let found = if crate::core::remote::is_remote(&p.root) { self.remote.tasks.get(&p.root).cloned().unwrap_or_default() } else { crate::core::tasks::detect_tasks(&p.root) };
+        crate::core::tasks::all_tasks(info, low, p.web_build.clone(), found)
+    }
+    /// (0.10.0) Look at a project's build files (as the Run picker does for the project in view), for any project.
+    fn tool_load_run_info(&mut self, p: &crate::core::store::Project, cx: &mut Context<Self>) {
+        if self.project().is_some_and(|x| x.id == p.id) { return self.load_run_info(cx) }
+        let jh = p.java_home.clone().filter(|x| !x.is_empty()).unwrap_or(self.saved.settings.java_home.clone()); let ah = p.android_home.clone().filter(|x| !x.is_empty()).unwrap_or(self.saved.settings.android_home.clone());
+        let root = p.root.clone();
+        if crate::core::remote::is_remote(&root) { crate::core::remote::run_info_async(&root, p.java_home.as_deref().unwrap_or(""), p.android_home.as_deref().unwrap_or("")); return }
+        cx.spawn(async move |w, cx| {
+            let r2 = root.clone();
+            let data = cx.background_executor().spawn(async move { let _ = crate::core::runnables::lang_tasks(&r2); (crate::core::files::run::project_info_impl(&r2), crate::core::runtimes::toolchain(&r2, &jh, &ah)) }).await;
+            let _ = w.update(cx, |w, cx| { w.run_info.insert(root, data); cx.notify(); });
+        }).detach();
+    }
     fn tool_tasks(&mut self, n: u64, p: crate::core::store::Project, cx: &mut Context<Self>) {
-        if self.project().map(|x| x.id.clone()) != Some(p.id.clone()) { return crate::core::db::mcp::web_reply(n, Err(format!("The user is looking at another project; ask them to switch to {} (⌥⌘P)", p.name))) }
-        if !self.run_info.contains_key(&p.root) { self.load_run_info(cx); }
+        if !self.run_info.contains_key(&p.root) { self.tool_load_run_info(&p, cx); }
         cx.spawn(async move |w, cx| {
             for _ in 0..100 {
-                let r = w.update(cx, |w, cx| w.run_info.contains_key(&p.root).then(|| w.tasks_text(cx)));
+                let r = w.update(cx, |w, _| w.run_info.get(&p.root).map(|(_, tc)| crate::core::tasks::tasks_text(&w.tool_run_tasks(&p), tc)));
                 match r { Ok(Some(t)) => { crate::core::db::mcp::web_reply(n, Ok(t)); return } Ok(None) => {} Err(_) => return }
                 cx.background_executor().timer(std::time::Duration::from_millis(200)).await;
             }
             crate::core::db::mcp::web_reply(n, Err("Tern is still looking at the project's build files; try again in a moment".into()));
         }).detach();
     }
-    fn tasks_text(&self, _cx: &mut Context<Self>) -> String {
-        let Some(p) = self.project() else { return String::new() };
-        let Some((_, tc)) = self.run_info.get(&p.root) else { return String::new() };
-        crate::core::tasks::tasks_text(&self.run_tasks(), tc)
-    }
-
     fn tool_run(&mut self, n: u64, p: crate::core::store::Project, a: Value, cx: &mut Context<Self>) {
         let reply = move |r: Result<String, String>| crate::core::db::mcp::web_reply(n, r);
         if let Some(id) = a["stop"].as_str().filter(|s| !s.is_empty()) {
@@ -256,17 +268,20 @@ impl Workspace {
             if let Some(pty) = t.pty.as_mut() { pty.kill(); } if t.run == Some(RunState::Queued) { t.run = Some(RunState::Stopped); }
             cx.notify(); return reply(Ok(format!("Stopped {}", t.title)))
         }
-        if self.project().map(|x| x.id.clone()) != Some(p.id.clone()) { return reply(Err(format!("The user is looking at another project; ask them to switch to {} (⌥⌘P) to run it there", p.name))) }
+        // (0.10.0) in the session's own folder (a worker's worktree: its own changes are built and tested), in its
+        // project whether or not the user looks at it (the tab opens there without switching)
+        let dir = crate::core::store::run_dir(&p, a["_cwd"].as_str().unwrap_or(""));
         let tab = if let Some(task) = a["task"].as_str().filter(|s| !s.is_empty()) {
-            let Some(t) = self.run_tasks().into_iter().find(|t| t.id == task) else { return reply(Err(format!("No task {task}: tern_tasks lists them"))) };
+            if !self.run_info.contains_key(&p.root) { self.tool_load_run_info(&p, cx); return reply(Err("Tern is still looking at the project's build files; try again in a moment (tern_tasks lists the tasks)".into())) }
+            let Some(t) = self.tool_run_tasks(&p).into_iter().find(|t| t.id == task) else { return reply(Err(format!("No task {task}: tern_tasks lists them"))) };
             let tc = self.run_info.get(&p.root).map(|x| x.1.clone());
             let miss = crate::core::tasks::missing_tools(&t, tc.as_ref());
             if !miss.is_empty() { return reply(Err(format!("{} needs {} first", t.title, miss.iter().map(|m| format!("{} ({})", m.0, m.1)).collect::<Vec<_>>().join(", ")))) }
-            self.run_task(t, None, cx)
+            self.run_task_for(&p, t, None, Some(dir), cx)
         } else if let Some(c) = a["command"].as_str().filter(|s| !s.trim().is_empty()) {
             let title = a["title"].as_str().filter(|s| !s.is_empty()).map(str::to_string).unwrap_or_else(|| c.chars().take(40).collect());
             // with the project's JDK and Android SDK set up, like a build task
-            self.run_task(crate::core::tasks::RunTask { id: "cmd".into(), group: "Scripts", title, cmd: c.to_string(), heavy: false, needs: vec!["JDK".into()], steps: vec![] }, None, cx)
+            self.run_task_for(&p, crate::core::tasks::RunTask { id: "cmd".into(), group: "Scripts", title, cmd: c.to_string(), heavy: false, needs: vec!["JDK".into()], steps: vec![] }, None, Some(dir), cx)
         } else { return reply(Err("Give a task id (tern_tasks) or a command".into())) };
         if tab.is_empty() { return reply(Err("Could not start it".into())) }
         let wait = a["wait_seconds"].as_u64().unwrap_or(120).min(600);
@@ -291,7 +306,6 @@ impl Workspace {
     fn tool_pkg(&mut self, n: u64, tool: &str, p: crate::core::store::Project, a: Value, cx: &mut Context<Self>) {
         let reply = move |r: Result<String, String>| crate::core::db::mcp::web_reply(n, r);
         let op = a["op"].as_str().unwrap_or("list").to_string();
-        if op != "list" && self.project().map(|x| x.id.clone()) != Some(p.id.clone()) { return reply(Err(format!("The user is looking at another project; ask them to switch to {} (⌥⌘P) to run it there", p.name))) }
         let remote = crate::core::remote::is_remote(&p.root);
         let global = if remote { (String::new(), String::new()) } else { (self.saved.settings.java_home.clone(), self.saved.settings.android_home.clone()) };
         let (root, tool, a2) = (p.root.clone(), tool.to_string(), a.clone());
@@ -300,10 +314,10 @@ impl Workspace {
             let r = cx.background_executor().spawn(async move { if t2 == "tern_packages" { crate::core::packages::tool(&root, &a2) } else { crate::core::runtimes::tool(&root, &a2, (&global.0, &global.1)) } }).await;
             let _ = w.update(cx, |w, cx| match r {
                 Err(e) => reply(Err(e)),
-                Ok(crate::core::packages::ToolAns::Text(t)) => { if tool == "tern_runtimes" && op == "set" { if let Some(r) = w.project().map(|p| p.root.clone()) { w.pkg.rt.remove(&r); w.run_info.remove(&r); } } reply(Ok(t)) }
+                Ok(crate::core::packages::ToolAns::Text(t)) => { if tool == "tern_runtimes" && op == "set" { w.pkg.rt.remove(&p.root); w.run_info.remove(&p.root); } reply(Ok(t)) }
                 Ok(crate::core::packages::ToolAns::Run { title, cmd }) => {
-                    if let Some(r) = w.project().map(|p| p.root.clone()) { w.pkg.managers.remove(&r); w.pkg.rt.remove(&r); }
-                    let mut run = serde_json::json!({"command": cmd, "title": title, "show_command": true}); if let Some(s) = a["wait_seconds"].as_u64() { run["wait_seconds"] = s.into(); }
+                    w.pkg.managers.remove(&p.root); w.pkg.rt.remove(&p.root);
+                    let mut run = serde_json::json!({"command": cmd, "title": title, "show_command": true, "_cwd": a["_cwd"]}); if let Some(s) = a["wait_seconds"].as_u64() { run["wait_seconds"] = s.into(); }
                     w.tool_run(n, p, run, cx);
                 }
             });

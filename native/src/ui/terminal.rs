@@ -105,12 +105,18 @@ impl Workspace {
     /// Queue a task (and its steps: the first runs, the rest after it succeeds) and start what may start now.
     pub fn run_task(&mut self, t: crate::core::tasks::RunTask, after: Option<String>, cx: &mut Context<Self>) -> String { self.run_task_in(t, after, None, cx) }
     fn run_task_in(&mut self, t: crate::core::tasks::RunTask, after: Option<String>, cwd: Option<String>, cx: &mut Context<Self>) -> String {
+        let Some(p) = self.project().cloned() else { return String::new() };
+        self.run_task_for(&p, t, after, cwd, cx)
+    }
+    /// (0.10.0) A task of that project (not necessarily the one in view: its tab opens in that project), in `cwd` (a
+    /// worktree session's own folder) or the project's folder.
+    pub fn run_task_for(&mut self, p: &crate::core::store::Project, t: crate::core::tasks::RunTask, after: Option<String>, cwd: Option<String>, cx: &mut Context<Self>) -> String {
         if !t.steps.is_empty() {
-            let mut it = t.steps.into_iter(); let first = it.next().unwrap(); let prep = self.run_task(first, after, cx);
-            let mut last = prep.clone(); for s in it { last = self.run_task(s, Some(prep.clone()), cx); }
+            let mut it = t.steps.into_iter(); let first = it.next().unwrap(); let prep = self.run_task_for(p, first, after, cwd.clone(), cx);
+            let mut last = prep.clone(); for s in it { last = self.run_task_for(p, s, Some(prep.clone()), cwd.clone(), cx); }
             return last
         }
-        let Some(p) = self.project().cloned() else { return String::new() };
+        let p = p.clone();
         let id = format!("r{}", crate::core::store::uid());
         let jh = p.java_home.clone().filter(|x| !x.is_empty()).unwrap_or(self.saved.settings.java_home.clone()); let ah = p.android_home.clone().filter(|x| !x.is_empty()).unwrap_or(self.saved.settings.android_home.clone());
         // on another Mac its own toolchain is used (a marker asks for it there)
@@ -118,7 +124,8 @@ impl Workspace {
         let build = t.heavy || !t.needs.is_empty();
         let env = if crate::core::remote::is_remote(&p.root) { if build { vec![("TERN_JAVA_HOME".to_string(), p.java_home.clone().unwrap_or_default()), ("TERN_ANDROID_HOME".to_string(), p.android_home.clone().unwrap_or_default())] } else { vec![] } } else { crate::core::runtimes::term_env(&p.root, build.then_some((jh.as_str(), ah.as_str()))) };
         self.terms.push(TermTab { id: id.clone(), proj: p.id.clone(), title: t.title.clone(), cmd: Some(t.cmd.clone()), cwd: cwd.unwrap_or(p.root.clone()), surf: TermSurface::new(cx), pty: None, run: Some(RunState::Queued), heavy: t.heavy, after, env, url: None });
-        self.active_term = Some(id.clone()); self.show_term = true;
+        // a tab of a project not in view waits there (the user is not switched away from what they look at)
+        if self.saved.active_id.as_deref() == Some(p.id.as_str()) { self.active_term = Some(id.clone()); self.show_term = true; } else { self.term_last.insert(p.id.clone(), id.clone()); }
         self.schedule(cx); cx.notify();
         id
     }

@@ -56,10 +56,10 @@ When the active tab prints a local address (`http://localhost:<port>`, `http://1
 
 ## tern_run (Claude runs commands in tabs)
 
-- `{"command": "npm run dev", "title": "Dev server"}` runs a command in a new tab the user can watch, in the project folder (on the Mac that has it), with the project's JDK and Android SDK set up like a task (not queued as heavy). `{"task": "<id>"}` runs a Run task (ids from tern_tasks; topic run).
+- `{"command": "npm run dev", "title": "Dev server"}` runs a command in a new tab the user can watch, in the session's own folder: the project folder, or the session's worktree for a worker in its own worktree (on the Mac that has it), with the project's JDK and Android SDK set up like a task (not queued as heavy). `{"task": "<id>"}` runs a Run task (ids from tern_tasks; topic run).
 - Waits until it ends or `wait_seconds` (default 120, at most 600) pass, then returns the tab id, state and last 150 lines. Something still running (a dev server) keeps running; read it later with tern_terminal.
 - `{"stop": "<tab id>"}` stops what runs in that tab.
-- Asks the user first (Allow card) unless allowed. Works only for the project the user is looking at.
+- Asks the user first (Allow card) unless allowed. Works for the session's own project whether or not the user is looking at it: the tab opens in that project's terminal without switching the user away.
 - Claude cannot type into an existing shell tab; it starts a new tab per command.
 
 ## Projects on another Mac
