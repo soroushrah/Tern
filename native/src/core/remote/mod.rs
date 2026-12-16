@@ -7004,6 +7004,31 @@ mod engine_tests {
         assert!(!e.alive("rs1"));
         let _ = std::fs::remove_dir_all(&home.dir); let _ = std::fs::remove_dir_all(bin.parent().unwrap());
     }
+    /// (0.10.0) "Run this Mac's tasks in the background" Off: the engine's automations are paused and the sessions it
+    /// still runs for this Mac's projects are stopped there before the window takes them back (they went on in the
+    /// engine while a next message resumed them here: two Claudes in one conversation).
+    #[test]
+    fn off_pauses_the_engine_and_stops_its_sessions_first() {
+        let _g = super::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let bin = super::testkit::fake_claude("off");
+        let home = super::testkit::home("off", &bin.to_string_lossy());
+        let (tx, _rx) = futures::channel::mpsc::unbounded();
+        let e = std::sync::Arc::new(Engines::default());
+        let proj = home.dir.join("shop"); std::fs::create_dir_all(&proj).unwrap();
+        let ps = proj.to_string_lossy().to_string();
+        e.start("off1", StartOpts { cwd: super::join(&home.id, &ps), mode: "acceptEdits".into(), ..Default::default() }, tx).unwrap();
+        let root = super::join(&home.id, "/");
+        let running = || super::call(&root, "sessions", serde_json::json!({ "root": ps })).ok().and_then(|v| v.as_array().map(|a| a.iter().filter(|x| x["running"] == true).count())).unwrap_or(0);
+        for _ in 0..200 { if running() == 1 { break } std::thread::sleep(std::time::Duration::from_millis(50)); }
+        assert_eq!(running(), 1, "the session runs in the engine");
+        let r = super::localengine::off_now(&home.id, std::slice::from_ref(&ps));
+        assert_eq!(r, Ok(1), "one session stopped there");
+        assert!(super::serverauto2::paused(&home.host.inner_arc()), "its automations are paused");
+        super::reconnect(&home.id);
+        assert_eq!(running(), 0, "nothing of it runs in the engine any more");
+        super::drop_link(&home.id);
+        let _ = std::fs::remove_dir_all(&home.dir); let _ = std::fs::remove_dir_all(bin.parent().unwrap());
+    }
 }
 
 #[cfg(test)]

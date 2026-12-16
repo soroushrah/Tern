@@ -492,7 +492,10 @@ Claude runs there with this Mac's own Claude login, as in a chat.
 - **Off:** Settings → General → "Run this Mac's tasks in the background" (On / Off). Off: New task of a project on
   this Mac is a plain chat, and New automation makes the older kind that runs in the window. Off also pauses the
   engine's automations (On resumes them) and makes the sessions it ran this Mac's own again (a next message resumes
-  them in the chat). A task the engine cannot start (it does not answer) also becomes a plain chat, and says why.
+  them in the chat). (0.10.0) Off reaches the engine even when it is still starting or its link just dropped (it waits
+  for it, up to a minute and a half), stops the sessions it still runs for this Mac's projects first ("Stopped N
+  background sessions: they go on here"), and only then hands them back, so one conversation never runs twice. If the
+  engine does not answer, the window says so ("Tern's engine on this Mac did not answer…"). A task the engine cannot start (it does not answer) also becomes a plain chat, and says why.
 - A task of a project on this Mac takes the project's checks along (To review → the checks line), so the engine
   runs them as a server runs its own.
 - The automations made in the window before (flows of steps) keep running in the window, listed under AUTOMATIONS.
