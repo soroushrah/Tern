@@ -132,7 +132,7 @@ impl Workspace {
                 .on_click(cx.listener(move |w, _, _, cx| { w.docker.place = Some(k1.clone()); w.docker.sel = None; w.dk_refresh(true); cx.notify(); })));
             if !on { continue }
             match snap {
-                Some(Err(e)) => { list = list.child(div().pl(px(26.)).pr(px(8.)).py(px(4.)).text_size(px(12.)).text_color(t.red).child(e.clone())); }
+                Some(Err(_)) => { list = list.child(div().pl(px(26.)).pr(px(8.)).py(px(4.)).text_size(px(12.)).text_color(t.red).child("Not reachable")); } // (0.10.0) why: once, in the view beside it
                 Some(Ok(s)) => {
                     let mut groups: Vec<(String, Vec<&Container>)> = vec![];
                     for c in s.containers.iter().filter(|c| q.is_empty() || c.name.to_lowercase().contains(&q) || c.image.to_lowercase().contains(&q)) {

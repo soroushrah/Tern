@@ -128,7 +128,7 @@ impl Workspace {
                 let rows = self.saved.projects.iter().enumerate().map(|(i, p)| { let working = p.sessions.iter().filter(|s| s.convo.status == crate::core::session::Status::Working).count();
                     div().id(SharedString::from(format!("sw-{i}"))).h(px(58.)).flex().items_center().gap(px(12.)).px(px(14.)).rounded(px(10.)).when(i == sel, |d| d.bg(t.sel))
                         .child(div().size(px(10.)).rounded(px(5.)).bg(crate::ui::shell::hex(&p.color)))
-                        .child(div().flex_1().flex().flex_col().child(div().font_weight(FontWeight::MEDIUM).child(p.name.clone())).child(div().text_size(px(12.5)).text_color(t.mu).child(p.root.clone())))
+                        .child(div().flex_1().flex().flex_col().child(div().font_weight(FontWeight::MEDIUM).child(p.name.clone())).child(div().text_size(px(12.5)).text_color(t.mu).child(self.root_words(&p.root))))
                         .child(if working > 0 { div().flex().items_center().gap(px(6.)).text_color(t.clay).text_size(px(12.5)).child(pulse(t.clay)).child("Claude working").into_any_element() } else if Some(&p.id) == active.as_ref() { div().text_color(t.green).text_size(px(12.5)).child("Active").into_any_element() } else { div().flex().items_center().gap(px(5.)).text_color(t.fa).text_size(px(12.5)).child(icon("moon", 13., t.fa)).child("Sleeping").into_any_element() })
                         .child(kbd(t, format!("{}", i + 1)))
                         .on_mouse_move(cx.listener(move |w, _, _, cx| { if let Some(o) = w.overlay.as_mut() { if o.sel != i { o.sel = i; cx.notify(); } } }))
@@ -297,6 +297,12 @@ impl Workspace {
 }
 
 impl Workspace {
+    /// (0.10.0) A project's folder in short words: "~/Projects/shop", or "Office server: /home/me/api".
+    pub fn root_words(&self, root: &str) -> String {
+        if let Some((id, path)) = crate::core::remote::split(root) { let m = self.saved.settings.remote_macs.iter().find(|m| m.id == id).map(|m| m.name.clone()).unwrap_or_else(|| crate::core::remote::short(id)); return format!("{m}: {path}") }
+        let home = crate::backend::extras::home();
+        match root.strip_prefix(&home) { Some(r) if !home.is_empty() && (r.is_empty() || r.starts_with('/')) => format!("~{r}"), _ => root.to_string() }
+    }
     pub(crate) fn load_run_info(&mut self, cx: &mut Context<Self>) {
         let Some(p) = self.project().cloned() else { return };
         let jh = p.java_home.clone().filter(|x| !x.is_empty()).unwrap_or(self.saved.settings.java_home.clone()); let ah = p.android_home.clone().filter(|x| !x.is_empty()).unwrap_or(self.saved.settings.android_home.clone());
