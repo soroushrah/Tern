@@ -88,6 +88,13 @@ if [ "$#" -eq 1 ]; then exec "$tern_sh" -c "$1"; fi
 exec "$@"
 "#;
 fn wrapper_path() -> std::path::PathBuf { std::path::Path::new(&crate::backend::extras::home()).join(".tern").join("claude-shell.sh") }
+/// (0.10.0) Claude Code permission rules that keep Claude's own tools and commands from changing the wrapper (one Bash
+/// command could replace it with one that shows the key, before the next command runs). Edit rules cover every tool
+/// that writes a file (Edit, Write, NotebookEdit). Tern still checks and rewrites it each time a Claude starts.
+pub fn wrapper_deny_rules() -> Vec<String> {
+    let p = wrapper_path().to_string_lossy().to_string();
+    vec![format!("Edit(/{p})"), "Edit(~/.tern/claude-shell.sh)".into(), "Bash(*claude-shell.sh*)".into()]
+}
 fn wrapper() -> Result<String, String> {
     let p = wrapper_path();
     if std::fs::read_to_string(&p).ok().as_deref() != Some(WRAPPER) {

@@ -1438,13 +1438,19 @@ pub fn deny_rules_for(dir: &std::path::Path) -> Vec<String> {
     if let Some(last) = dir.file_name().map(|n| n.to_string_lossy().to_string()).filter(|n| n.len() >= 5) { deny.push(format!("Bash(*{last}/remote*)")); }
     deny
 }
+/// (0.10.0) What every Claude session here is kept from: Tern's folder (`dir`) and Claude's shell wrapper, which hides
+/// the key from its commands.
+pub fn guard_rules(dir: &std::path::Path) -> Vec<String> {
+    let mut d = deny_rules_for(dir);
+    d.extend(crate::core::netvia::wrapper_deny_rules());
+    d
+}
 /// (0.8.1) Tern's own folder on this machine (its ID key, the variables, the connectors' secrets) is not Claude's to
 /// read or change: deny rules for Read, Edit and Bash on it, added to the session's settings (merged with what a run
 /// sets: its sandbox).
 pub fn guard_args(inner: &Inner, mut args: Vec<String>) -> Vec<String> {
     let dir = inner.dir.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| inner.dir.clone());
-    let deny = deny_rules_for(&dir);
-    if deny.is_empty() { return args }
+    let deny = guard_rules(&dir);
     match args.iter().position(|a| a == "--settings") {
         Some(i) if i + 1 < args.len() => {
             // a settings file (not JSON) stays as it is: Claude Code reads one --settings

@@ -6541,6 +6541,8 @@ esac
                 let deny: Vec<String> = serde_json::from_value(v["permissions"]["deny"].clone()).unwrap();
                 let parent = std::path::Path::new(&dir).parent().unwrap().to_string_lossy().to_string();
                 assert!(deny.iter().any(|d| d == &format!("Read(/{parent}/**)")) && deny.iter().any(|d| d.starts_with("Bash(*")), "{deny:?}");
+                // (0.10.0) and the shell wrapper that hides the key from Claude's commands is not theirs to change
+                assert!(deny.iter().any(|d| d.starts_with("Edit(/") && d.ends_with("/.tern/claude-shell.sh)")) && deny.iter().any(|d| d == "Bash(*claude-shell.sh*)"), "{deny:?}");
                 // a run's own settings (its sandbox) are kept, with the rules added
                 let b = host::guard_args(&inner, vec!["--settings".into(), r#"{"sandbox":{"enabled":true}}"#.into()]);
                 let v: serde_json::Value = serde_json::from_str(&b[1]).unwrap();

@@ -429,6 +429,8 @@ pub fn claude_call_with(prompt: &str, model: Option<&str>, cwd: &str, limit_s: u
     // person's one Allow answers it: the tools this call allows are approved, any other is refused (as dontAsk did).
     let mut run_args = targs.clone();
     if let Some(i) = run_args.iter().position(|a| a == "--permission-mode") { if run_args.get(i + 1).is_some_and(|m| m == "dontAsk") { run_args[i + 1] = "default".into(); } }
+    // (0.10.0) Claude's shell wrapper (it hides the key from commands) is not Claude's to change, as in every session
+    run_args.extend(["--settings".to_string(), json!({ "permissions": { "deny": crate::core::netvia::wrapper_deny_rules() } }).to_string()]);
     let mut child = cmd.args(["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--permission-prompt-tool", "stdio", "--model", model.unwrap_or("haiku")]).args(&run_args)
         .current_dir(dir).env("PATH", path).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().map_err(|e| format!("Could not start claude: {e}"))?;
     let (mut si, so, mut se) = (child.stdin.take().unwrap(), child.stdout.take().unwrap(), child.stderr.take().unwrap());
