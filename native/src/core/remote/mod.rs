@@ -2262,6 +2262,28 @@ done
         let _ = std::fs::remove_dir_all(bin.parent().unwrap());
     }
 
+    /// (0.10.0) A machine a session's network goes through goes offline: the session gets a plain line saying so
+    /// (Claude Code only said "Connection error" after its retries); a session that ended is not told.
+    #[test]
+    fn a_session_is_told_when_the_machine_its_network_goes_through_goes_offline() {
+        super::rt().block_on(async {
+            let p = pair("netoff", "/usr/bin/false", Some(true)).await;
+            let a = link(&p, None, Default::default());
+            until(&a, |s| s.online()).await;
+            let got: Arc<Mutex<Vec<(String, String)>>> = Default::default();
+            let say = |sid: &str| { let (g, s) = (got.clone(), sid.to_string()); std::sync::Arc::new(move |t: &str| g.lock().unwrap().push((s.clone(), t.to_string()))) as std::sync::Arc<dyn Fn(&str) + Send + Sync> };
+            crate::core::netvia::add_watcher("m-netoff", "Mac B", "n1", say("n1"));
+            crate::core::netvia::add_watcher("m-netoff", "Mac B", "n2", say("n2"));
+            crate::core::netvia::forget("n2");
+            crate::core::netvia::watch_link("m-netoff", &a);
+            p.hep.close().await;
+            for _ in 0..200 { if !got.lock().unwrap().is_empty() { break } tokio::time::sleep(Duration::from_millis(50)).await; }
+            assert_eq!(got.lock().unwrap().clone(), vec![("n1".to_string(), "Mac B is offline: Claude's connection goes through it".to_string())]);
+            crate::core::netvia::forget("n1");
+            a.close();
+            let _ = (std::fs::remove_dir_all(&p.hdir), std::fs::remove_dir_all(&p.gdir));
+        });
+    }
     /// (0.10.0) A device's own account for one of its projects lives on the machine: automations of that project and
     /// a session the machine starts again by itself use it (they used the machine's choice for the device), a session on
     /// it is not "on another account", and after a restart a key that was not kept is never replaced by another account.

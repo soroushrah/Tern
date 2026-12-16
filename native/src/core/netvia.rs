@@ -152,6 +152,44 @@ pub fn web_machine(dir: &str) -> Option<String> { for_dir(dir).filter(|v| v.web)
 /// Whether any project has a choice (nothing to look up otherwise).
 pub fn any() -> bool { MAP.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|m| !m.is_empty()) }
 
+/// (0.10.0) Sessions whose Claude goes through a machine: told in a plain line when that machine goes offline (Claude
+/// Code itself only says "Connection error" after its retries). machine → (its name, [(session, how to tell it)]).
+type Say = std::sync::Arc<dyn Fn(&str) + Send + Sync>;
+static WATCHERS: Mutex<Option<HashMap<String, (String, Vec<(String, Say)>)>>> = Mutex::new(None);
+static WATCHED: Mutex<Option<std::collections::HashSet<String>>> = Mutex::new(None);
+/// The line a session gets.
+pub fn offline_line(name: &str) -> String { format!("{name} is offline: Claude's connection goes through it") }
+/// Tell session `sid` (with `say`) when the machine of `v` goes offline; it replaces what the session had before.
+pub fn on_offline(v: &NetVia, sid: &str, say: impl Fn(&str) + Send + Sync + 'static) {
+    add_watcher(&v.machine, &shown(v), sid, std::sync::Arc::new(say));
+    let first = WATCHED.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(v.machine.clone());
+    if first { match crate::core::remote::link(&v.machine) { Ok(l) => watch_link(&v.machine, &l), Err(_) => { if let Some(w) = WATCHED.lock().unwrap_or_else(|e| e.into_inner()).as_mut() { w.remove(&v.machine); } } } }
+}
+pub(crate) fn add_watcher(machine: &str, name: &str, sid: &str, say: Say) {
+    let mut g = WATCHERS.lock().unwrap_or_else(|e| e.into_inner()); let m = g.get_or_insert_with(Default::default);
+    for (_, l) in m.values_mut() { l.retain(|(s, _)| s != sid); }
+    let e = m.entry(machine.to_string()).or_insert_with(|| (name.to_string(), vec![]));
+    e.0 = name.to_string(); e.1.push((sid.to_string(), say));
+}
+/// The session ended: nothing to tell it any more.
+pub fn forget(sid: &str) { if let Some(m) = WATCHERS.lock().unwrap_or_else(|e| e.into_inner()).as_mut() { for (_, l) in m.values_mut() { l.retain(|(s, _)| s != sid); } } }
+/// Watch the link to a machine: each time it goes from online to not online, its sessions are told.
+pub(crate) fn watch_link(machine: &str, l: &crate::core::remote::client::Link) {
+    let mut rx = l.watch(); let m = machine.to_string();
+    crate::core::remote::rt().spawn(async move {
+        let mut was = rx.borrow_and_update().online();
+        while rx.changed().await.is_ok() {
+            let now = rx.borrow_and_update().online();
+            if was && !now { went_offline(&m); }
+            was = now;
+        }
+    });
+}
+fn went_offline(machine: &str) {
+    let list: Vec<(String, Say)> = { let g = WATCHERS.lock().unwrap_or_else(|e| e.into_inner()); match g.as_ref().and_then(|m| m.get(machine)) { Some((name, l)) => l.iter().map(|(_, f)| (name.clone(), f.clone())).collect(), None => vec![] } };
+    for (name, f) in list { f(&offline_line(&name)); }
+}
+
 /// A local port whose every connection is a stream to `host:port` as the machine reaches it (a database, for any
 /// engine: its driver just connects to 127.0.0.1). It stops when dropped.
 pub struct Forward { pub port: u16, stop: tokio::sync::watch::Sender<bool> }

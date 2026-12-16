@@ -77,6 +77,14 @@ impl Engines {
             let spec = super::remote::proto::StartSpec { acct, acct_label, acct_own, mode: o2.mode.clone(), model: o2.model.clone().unwrap_or_default(), effort: o2.effort.clone().unwrap_or_default(), resume: o2.resume.clone().unwrap_or_default(), fork: o2.fork, add_dirs: o2.add_dirs.clone(), db_tools: db, chrome: o2.chrome, suggest: o2.suggest, project: super::remote::split(&o2.project).map(|(_, p)| p.to_string()).unwrap_or_default(), title: o2.title.clone(), role: o2.role.clone() };
             return super::remote::session_start_typed(id, &full, args, o2.model.clone().unwrap_or_default(), Some(spec), tx)
         }
+        // (0.10.0) its network goes through a machine: a plain line in the chat when that machine goes offline (Claude
+        // Code only says "Connection error" after its retries)
+        let at = if o.project.is_empty() { o.cwd.clone() } else { o.project.clone() };
+        super::netvia::forget(id);
+        if let Some(v) = super::netvia::for_dir(&at).filter(|v| v.claude) {
+            let (me, t2, i2) = (Arc::downgrade(self), tx.clone(), id.to_string());
+            super::netvia::on_offline(&v, id, move |text| { if me.upgrade().is_some_and(|e| e.alive(&i2)) { let _ = t2.unbounded_send((i2.clone(), EngineEv::Line(serde_json::json!({ "type": "tern", "what": "notice", "text": text }).to_string()))); } });
+        }
         if o.engine_cli { return self.start_cli(id, o, tx) }
         let path = format!("{}:/opt/homebrew/bin:/usr/local/bin", std::env::var("PATH").unwrap_or_default());
         // (0.8.1) this Mac's engine's folder (its variables) is not Claude's to read: a chat here is kept out of it too
