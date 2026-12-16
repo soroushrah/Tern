@@ -135,7 +135,15 @@ pub async fn forward(v: &NetVia, host: &str, port: u16) -> Result<Forward, Strin
     });
     Ok(Forward { port: lp, stop: tx })
 }
+#[cfg(test)] thread_local! { static ENGINE_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+fn in_engine() -> bool {
+    #[cfg(test)] if ENGINE_TEST.with(|c| c.get()) { return true }
+    crate::core::remote::localengine::is_engine_process()
+}
 fn proxy_online(v: &NetVia) -> Result<(), String> {
+    // (0.10.0) This Mac's engine (automations with the window closed) has no link to machines yet: it says so and does
+    // not run, never on this computer's network instead, and never "offline" while the window shows the machine online
+    if in_engine() { return Err(format!("Needs {}'s network: open Tern to run it", shown(v))) }
     let link = crate::core::remote::link(&v.machine).map_err(|e| format!("{} cannot be reached: {e}", shown(v)))?;
     if link.state().online() { Ok(()) } else { Err(format!("{} is offline: this project's network goes through it, so it waits until it is back (or choose This computer in the project's Network…)", shown(v))) }
 }
@@ -182,6 +190,19 @@ mod tests {
         assert_eq!(pre(&a), pre(&b));
         let mut both: std::collections::HashMap<String, String> = a.into_iter().collect(); both.extend(b);
         assert_eq!((both.get("TERN_HIDE_KEY").map(String::as_str), both.get("TERN_NET_DIRECT").map(String::as_str)), (Some("1"), Some("1")));
+    }
+    /// (0.10.0) This Mac's engine cannot reach machines: a project whose network goes through one is not run there,
+    /// with the reason in plain words (it said "offline" while the window showed the machine online).
+    #[test]
+    fn the_engine_says_it_needs_the_machines_network() {
+        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let v = NetVia { machine: "m1".into(), name: "Office".into(), claude: true, ..Default::default() };
+        set_all([("/w/eng".to_string(), v)]);
+        ENGINE_TEST.with(|c| c.set(true));
+        let e = claude_env("/w/eng").unwrap_err();
+        ENGINE_TEST.with(|c| c.set(false));
+        set_all([]);
+        assert_eq!(e, "Needs Office's network: open Tern to run it");
     }
     static TEST_LOCK: Mutex<()> = Mutex::new(());
 }
