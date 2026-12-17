@@ -30,6 +30,7 @@ pub mod docker;
 pub mod xfer;
 pub mod downloads;
 pub mod manual;
+pub mod memo;
 #[cfg(feature = "ui")] pub mod webtrust;
 pub mod team;
 pub mod automation;

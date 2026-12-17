@@ -129,6 +129,12 @@ pub fn project_sets_own(root: &str) -> Option<String> {
     // the project's files, then (0.10.0) your own Claude Code settings: their `env` is applied over the one Tern sets
     let files = [(std::path::Path::new(root).join(".claude/settings.json"), ".claude/settings.json".to_string()), (std::path::Path::new(root).join(".claude/settings.local.json"), ".claude/settings.local.json".to_string()),
         (user.join("settings.json"), "your ~/.claude/settings.json".to_string())];
+    // (0.11.3) kept while the three files stay the same: the Claude panel asks on every frame
+    static KEPT: crate::core::memo::Memo<Option<String>> = crate::core::memo::Memo::new();
+    let st = crate::core::memo::stamp(&files.iter().map(|f| f.0.clone()).collect::<Vec<_>>());
+    KEPT.get(root, crate::core::memo::FILES_TTL, &st, || sets_own_in(files))
+}
+fn sets_own_in(files: [(std::path::PathBuf, String); 3]) -> Option<String> {
     for (f, said) in files {
         let Ok(t) = std::fs::read_to_string(&f) else { continue };
         let Ok(v) = serde_json::from_str::<serde_json::Value>(&t) else { continue };

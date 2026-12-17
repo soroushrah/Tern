@@ -1,0 +1,67 @@
+//! (0.11.3) The dropdown (macOS's pop-up button) for a choice whose list grows with the person's setup: machines,
+//! keys and tokens, people, connectors, projects. Rule (CLAUDE.md): buttons side by side only for 2–4 fixed choices;
+//! any list that grows is a dropdown. It shows what is chosen and a ▾; a tap opens the list right under it (inside the
+//! window, as every Tern popup); a tap on an item chooses it; a tap elsewhere or Esc closes it.
+use crate::theme::Theme;
+use crate::ui::kit::*;
+use crate::ui::kit::px;
+use crate::ui::shell::Workspace;
+use gpui_kit::prelude::*;
+use gpui_kit::{div, AnyElement, Context, FontWeight, SharedString};
+use std::rc::Rc;
+
+/// One item: its value, its label, and a grey note after it ("not connected").
+#[derive(Clone, Debug, Default)]
+pub struct Item { pub value: String, pub label: String, pub note: String }
+pub fn item(value: impl Into<String>, label: impl Into<String>) -> Item { Item { value: value.into(), label: label.into(), note: String::new() } }
+
+thread_local! { static OPENER_DRAWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+type OnPick = Rc<dyn Fn(&mut Workspace, String, &mut Context<Workspace>)>;
+/// The open dropdown (one at a time): where its list opens, its items, what is chosen, and what a pick does.
+pub struct Open { pub id: String, pub at: gpui_kit::Point<gpui_kit::Pixels>, pub w: gpui_kit::Pixels, pub items: Vec<Item>, pub sel: String, pub on: OnPick }
+
+impl Workspace {
+    /// A dropdown showing the chosen item's label (or `empty`); `id` names its probe ("<id>" the button, "<id>:<value>"
+    /// each item).
+    pub fn dropdown(&self, t: &Theme, id: &str, sel: &str, items: Vec<Item>, empty: &str, cx: &mut Context<Self>, on: impl Fn(&mut Workspace, String, &mut Context<Workspace>) + 'static) -> AnyElement {
+        let label = items.iter().find(|i| i.value == sel).map(|i| i.label.clone()).unwrap_or_else(|| empty.to_string());
+        let open = self.dd.as_ref().is_some_and(|d| d.id == id);
+        if open { OPENER_DRAWN.with(|c| c.set(true)); }
+        let (id2, sel2, on): (String, String, OnPick) = (id.to_string(), sel.to_string(), Rc::new(on));
+        div().id(SharedString::from(id.to_string())).relative().child(probe(id.to_string())).cursor_pointer().h(px(28.)).min_w(px(140.)).max_w(px(320.)).px(px(10.)).flex().items_center().gap(px(8.))
+            .rounded(px(8.)).border_1().border_color(if open { t.clay } else { t.bd2 }).bg(t.chip).text_size(px(13.)).hover(|s| s.bg(t.hover))
+            .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().text_color(if items.iter().any(|i| i.value == sel) { t.tx } else { t.fa }).child(label))
+            .child(icon("chevd", 11., t.mu))
+            .on_mouse_down(gpui_kit::MouseButton::Left, cx.listener(move |w, e: &gpui_kit::MouseDownEvent, _, cx| {
+                cx.stop_propagation();
+                if w.dd.as_ref().is_some_and(|d| d.id == id2) { w.dd = None; cx.notify(); return }
+                w.dd = Some(Open { id: id2.clone(), at: gpui_kit::point(e.position.x - px(20.), e.position.y + px(14.)), w: px(260.), items: items.clone(), sel: sel2.clone(), on: on.clone() });
+                cx.notify();
+            }))
+            .into_any_element()
+    }
+    /// The open dropdown's list, over everything (dialogs and Settings too): drawn last by the window.
+    pub fn dropdown_view(&self, t: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let d = self.dd.as_ref()?;
+        // the screen that opened it is gone (Settings or a dialog closed some other way): the list goes too, never a
+        // pick for a screen no longer there
+        if !OPENER_DRAWN.with(|c| c.replace(false)) { cx.spawn(async move |w, cx| { let _ = w.update(cx, |w, cx| { w.dd = None; cx.notify(); }); }).detach(); return None }
+        let id = d.id.clone();
+        let mut list = div().occlude().w(d.w).p(px(4.)).flex().flex_col().rounded(px(10.)).bg(t.modal).border_1().border_color(t.bd2).shadow_lg()
+            .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| cx.stop_propagation());
+        for (i, it) in d.items.iter().enumerate() {
+            let (v, on, chosen) = (it.value.clone(), d.on.clone(), it.value == d.sel);
+            let _ = i;
+            list = list.child(div().id(SharedString::from(format!("{id}:{}", it.value))).relative().child(probe(format!("{id}:{}", it.value))).cursor_pointer().min_h(px(30.)).px(px(10.)).flex().items_center().gap(px(8.)).rounded(px(7.)).text_size(px(13.))
+                .when(chosen, |d| d.bg(t.sel)).hover(|s| s.bg(t.hover))
+                .child(div().w(px(12.)).flex_none().child(if chosen { icon("check", 11., t.clay).into_any_element() } else { div().into_any_element() }))
+                .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().text_color(t.tx).when(chosen, |d| d.font_weight(FontWeight::MEDIUM)).child(it.label.clone()))
+                .when(!it.note.is_empty(), |d| d.child(div().flex_none().text_size(px(11.5)).text_color(t.fa).child(it.note.clone())))
+                .on_click(cx.listener(move |w, _, _, cx| { w.dd = None; on(w, v.clone(), cx); cx.notify(); })));
+        }
+        // a tap anywhere else closes it (as a Mac pop-up menu)
+        Some(div().absolute().inset_0().occlude().on_mouse_down(gpui_kit::MouseButton::Left, cx.listener(|w, _, _, cx| { w.dd = None; cx.notify(); }))
+            .child(popup_at(d.at, div().id("dd-list").max_h(popup_max_h()).overflow_y_scroll().rounded(px(10.)).child(list).into_any_element()))
+            .into_any_element())
+    }
+}

@@ -51,10 +51,6 @@ impl Workspace {
         let p = self.saved.projects.iter().find(|p| p.id == n.pid)?.clone();
         let mid = crate::core::remote::split(&p.root).map(|x| x.0.to_string());
         let mname = mid.as_ref().map(|id| self.saved.settings.remote_macs.iter().find(|m| &m.id == id).map(|m| m.name.clone()).unwrap_or_else(|| crate::core::remote::short(id)));
-        // a choice: the circle keeps its size, a long label wraps; `sub`: what it is, in grey
-        let radio = |id: String, label: String, sub: String, on: bool, dim: bool| div().id(SharedString::from(id.clone())).relative().child(probe(id)).cursor_pointer().flex().items_center().gap(px(10.)).px(px(8.)).py(px(6.)).rounded(px(8.)).hover(|s| s.bg(t.hover)).when(dim, |d| d.text_color(t.fa))
-            .child(div().size(px(14.)).flex_none().rounded(px(7.)).border_1().border_color(if on { t.clay } else { t.bd2 }).when(on, |d| d.bg(t.clay)))
-            .child(div().flex_1().min_w_0().flex().flex_wrap().gap_x(px(6.)).child(label).when(!sub.is_empty(), |d| d.child(div().text_color(t.fa).child(sub))));
         // a row of the sheet: a label on the left, its choices on the right
         let section = |label: &str, body: AnyElement| div().flex().items_start().gap(px(12.)).py(px(8.)).border_t_1().border_color(t.bd)
             .child(div().w(px(84.)).flex_none().pt(px(6.)).text_color(t.mu).child(label.to_string())).child(div().flex_1().min_w_0().child(body));
@@ -72,13 +68,14 @@ impl Workspace {
                 (Some(id), Some(m)) => (self.saved.settings.remote_macs.iter().find(|x| &x.id == id).and_then(|x| crate::core::claude_keys::effective(&self.saved.settings, x)).map(|(k, _)| k).unwrap_or_else(|| format!("{m}'s sign-in")), format!("{m}'s sign-in")),
                 _ => (self.acct_short(&self.saved.settings.claude_local).0, "This device's sign-in".into()),
             };
-            l = l.child(radio("acct-p-same".into(), "Default".into(), def_label, key.is_none(), false).on_click(cx.listener(|w, _, _, cx| { if let Some(d) = w.remote.acct_dlg.as_mut() { d.1 = None; } cx.notify(); })));
-            // (0.10.0) the default's own value is not listed again (a newcomer read it twice), unless it was chosen for itself
+            // (0.11.3) a dropdown: the keys are a list that grows. "=" is Default (the project follows it)
             let def_key: Option<String> = match &mid { Some(id) => Some(self.saved.settings.remote_macs.iter().find(|x| &x.id == id).and_then(|x| crate::core::claude_keys::effective(&self.saved.settings, x)).map(|(k, _)| k).unwrap_or_default()), None => Some(self.saved.settings.claude_local.clone()) };
             let shown = |k: &str| def_key.as_deref() != Some(k) || key.as_deref() == Some(k);
-            if shown("") { l = l.child(radio("acct-p-mac".into(), own_label, String::new(), key.as_deref() == Some(""), false).on_click(cx.listener(|w, _, _, cx| { if let Some(d) = w.remote.acct_dlg.as_mut() { d.1 = Some(String::new()); } cx.notify(); }))); }
-            for (i, name) in self.saved.settings.claude_keys.iter().enumerate().filter(|(_, n)| shown(n)) { let n2 = name.clone(); let (label, kind) = self.acct_short(name);
-                l = l.child(radio(format!("acct-p-k-{i}"), label, kind, key.as_deref() == Some(name.as_str()), false).on_click(cx.listener(move |w, _, _, cx| { if let Some(d) = w.remote.acct_dlg.as_mut() { d.1 = Some(n2.clone()); } cx.notify(); }))); }
+            let mut items = vec![crate::ui::dropdown::Item { value: "=".into(), label: "Default".into(), note: def_label }];
+            if shown("") { items.push(crate::ui::dropdown::item("", own_label)); }
+            for name in self.saved.settings.claude_keys.iter().filter(|n| shown(n)) { let (label, kind) = self.acct_short(name); items.push(crate::ui::dropdown::Item { value: name.clone(), label, note: kind }); }
+            let sel = key.clone().unwrap_or_else(|| "=".into());
+            l = l.child(self.dropdown(t, "acct-p", &sel, items, "Default", cx, |w, v, cx| { if let Some(d) = w.remote.acct_dlg.as_mut() { d.1 = if v == "=" { None } else { Some(v) }; } cx.notify(); }));
             l = l.child(div().id("acct-p-add").relative().child(probe("acct-p-add")).cursor_pointer().px(px(8.)).py(px(4.)).text_size(px(12.5)).text_color(t.blue).child("Add a key or token…")
                 .on_click(cx.listener(|w, _, window, cx| { w.proj_close(); w.open_overlay("settings", window, cx); if let Some(o) = w.overlay.as_mut() { o.tab = "claude".into(); } cx.notify(); })));
             l.into_any_element()
@@ -89,18 +86,27 @@ impl Workspace {
         let network: AnyElement = if let Some(m) = &mname { plain(format!("{m}'s network")) } else {
             let def = self.saved.settings.net_default.clone().filter(|d| !d.machine.is_empty()).map(|d| if d.name.is_empty() { crate::core::remote::short(&d.machine) } else { d.name }).unwrap_or_else(|| "This device".into());
             let mut l = div().flex().flex_col();
-            l = l.child(radio("net-same".into(), "Default".into(), def, n.v.is_none(), false).on_click(cx.listener(|w, _, _, cx| { if let Some(d) = w.remote.net_dlg.as_mut() { d.v = None; d.members = None; d.note = None; } cx.notify(); })));
+            // (0.11.3) a dropdown: the machines are a list that grows. "=" Default, "here" this device, "m:<id>" a machine
             let here_on = n.v.as_ref().is_some_and(|v| v.machine.is_empty());
-            if here_on || self.saved.settings.net_default.as_ref().is_some_and(|d| !d.machine.is_empty()) { l = l.child(radio("net-here".into(), "This device".into(), String::new(), here_on, false).on_click(cx.listener(|w, _, _, cx| { if let Some(d) = w.remote.net_dlg.as_mut() { d.v = Some(NetVia::default()); d.members = None; d.note = None; } cx.notify(); }))); }
-            for (id, name, why, online) in self.net_machines() {
-                let on = n.v.as_ref().is_some_and(|v| v.machine == id);
-                let state = match (&why, online) { (Some(_), _) => "not allowed", (None, true) => "online", (None, false) => "not connected" };
-                let (id2, name2) = (id.clone(), name.clone());
-                l = l.child(radio(format!("net-m-{id}"), format!("Through {name}"), state.into(), on, why.is_some() || !online).on_click(cx.listener(move |w, _, _, cx| {
-                    let keep = w.remote.net_dlg.as_ref().and_then(|d| d.v.clone()).filter(|k| !k.machine.is_empty());
-                    if let Some(d) = w.remote.net_dlg.as_mut() { d.v = Some(NetVia { machine: id2.clone(), name: name2.clone(), ..keep.unwrap_or(NetVia { claude: true, web: true, ..Default::default() }) }); d.members = None; d.note = None; }
-                    w.net_ask_members(&id2, cx); cx.notify(); })));
+            let mut items = vec![crate::ui::dropdown::Item { value: "=".into(), label: "Default".into(), note: def }];
+            if here_on || self.saved.settings.net_default.as_ref().is_some_and(|d| !d.machine.is_empty()) { items.push(crate::ui::dropdown::item("here", "This device")); }
+            let machines = self.net_machines();
+            for (id, name, why, online) in &machines {
+                let state = match (why, online) { (Some(_), _) => "not allowed", (None, true) => "online", (None, false) => "not connected" };
+                items.push(crate::ui::dropdown::Item { value: format!("m:{id}"), label: format!("Through {name}"), note: state.into() });
             }
+            let sel = match &n.v { None => "=".to_string(), Some(v) if v.machine.is_empty() => "here".into(), Some(v) => format!("m:{}", v.machine) };
+            l = l.child(self.dropdown(t, "net", &sel, items, "Default", cx, move |w, v, cx| {
+                match v.as_str() {
+                    "=" => { if let Some(d) = w.remote.net_dlg.as_mut() { d.v = None; d.members = None; d.note = None; } }
+                    "here" => { if let Some(d) = w.remote.net_dlg.as_mut() { d.v = Some(NetVia::default()); d.members = None; d.note = None; } }
+                    m => { let id2 = m.trim_start_matches("m:").to_string();
+                        let name2 = machines.iter().find(|x| x.0 == id2).map(|x| x.1.clone()).unwrap_or_default();
+                        let keep = w.remote.net_dlg.as_ref().and_then(|d| d.v.clone()).filter(|k| !k.machine.is_empty());
+                        if let Some(d) = w.remote.net_dlg.as_mut() { d.v = Some(NetVia { machine: id2.clone(), name: name2, ..keep.unwrap_or(NetVia { claude: true, web: true, ..Default::default() }) }); d.members = None; d.note = None; }
+                        w.net_ask_members(&id2, cx); }
+                }
+                cx.notify(); }));
             if let Some(v) = n.v.clone().filter(|v| !v.machine.is_empty()) { l = l.child(self.net_what(t, &v, "net", |w, f, _| { if let Some(x) = w.remote.net_dlg.as_mut().and_then(|d| d.v.as_mut()) { f(x); } }, cx)); }
             if blocked { l = l.child(div().px(px(8.)).text_size(px(12.)).text_color(t.red).child("Its owner has not allowed it")); }
             if let Some(note) = n.note.clone() { l = l.child(div().px(px(8.)).text_size(px(12.)).text_color(t.red).child(note)); }

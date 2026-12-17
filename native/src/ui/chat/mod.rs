@@ -344,7 +344,7 @@ impl Workspace {
     /// last thing typed shows until the next one comes; nothing waits here.
     fn file_items(&mut self, sid: &str, cx: &mut Context<Self>) -> Vec<(String, Vec<u32>)> {
         let text = self.draft(sid);
-        let re = regex::Regex::new(r"(?:^|\s)@([^\s@]*)$").unwrap();
+        static AT: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new(); let re = AT.get_or_init(|| regex::Regex::new(r"(?:^|\s)@([^\s@]*)$").unwrap());
         let Some(at) = re.captures(&text).map(|c| c[1].to_string()) else { return vec![] };
         let Some(u) = self.panes_ui.get(sid) else { return vec![] };
         if u.dismissed { return vec![] }

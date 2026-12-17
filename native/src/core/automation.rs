@@ -666,11 +666,16 @@ pub struct Idea { pub id: String, pub title: String, pub words: String, #[serde(
 
 pub fn ideas_file(root: &str) -> std::path::PathBuf { std::path::Path::new(root).join(".tern").join("automation-ideas.json") }
 /// The project's shared ideas (none when the file is missing or not readable).
+static IDEAS_KEPT: crate::core::memo::Memo<Vec<Idea>> = crate::core::memo::Memo::new();
 pub fn project_ideas(root: &str) -> Vec<Idea> {
     if root.is_empty() || crate::core::remote::is_remote(root) { return vec![] }
-    std::fs::read_to_string(ideas_file(root)).ok().and_then(|t| serde_json::from_str::<Vec<Idea>>(&t).ok()).unwrap_or_default().into_iter().map(|mut i| { i.shared = true; i }).collect()
+    // (0.11.3) Agents → New draws from it on every frame: kept while the file stays the same (core::memo)
+    let f = ideas_file(root);
+    IDEAS_KEPT.get(root, crate::core::memo::FILES_TTL, &crate::core::memo::stamp(&[&f]), || std::fs::read_to_string(&f).ok().and_then(|t| serde_json::from_str::<Vec<Idea>>(&t).ok()).unwrap_or_default().into_iter().map(|mut i| { i.shared = true; i }).collect())
 }
 pub fn write_project_ideas(root: &str, ideas: &[Idea]) -> Result<(), String> {
+    struct Again<'a>(&'a str); impl Drop for Again<'_> { fn drop(&mut self) { IDEAS_KEPT.forget(self.0); } }
+    IDEAS_KEPT.forget(root); let _again = Again(root);
     let f = ideas_file(root);
     if let Some(d) = f.parent() { std::fs::create_dir_all(d).map_err(|e| e.to_string())?; }
     std::fs::write(&f, serde_json::to_string_pretty(ideas).unwrap_or_default() + "\n").map_err(|e| e.to_string())

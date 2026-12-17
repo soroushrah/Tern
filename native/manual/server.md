@@ -114,7 +114,7 @@ Codespaces and Coder do). Tern keeps a team safe from accidents and gives the ow
     ends tomorrow", "$12.40 this month (company key)"), **Suspend** / **Resume**, **Remove…**, per device "<device>:
     access ends…" (30 days from now; tap again for never), **Activity**;
   - **Remove…** says first what it stops ("Stops: 3 sessions, 2 automations, 1 saved key. Undo within 20 days.") and
-    asks "Their work:" **Turn off** or **Give to <person>** (their sessions and automations go on as that person's);
+    asks "Their work:" (a dropdown) **Turn off** or **Give to <person>** (their sessions and automations go on as that person's);
     removed people are listed with "N days to undo" and **Undo**;
   - **Add a person**: their name, then a pairing string (valid 10 minutes, one device) with Copy;
   - **Settings**: "Spending cap per person (company key, a month)" None / $20 / $50 / $100 / $250 (at the cap a new

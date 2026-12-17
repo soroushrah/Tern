@@ -2917,7 +2917,7 @@ fn postgres_oracle_and_an_ssh_password_in_the_popup(cx: &mut TestAppContext) {
     click(cx, h, "dbe-Oracle");
     assert_eq!(port(cx), "1521");
     click(cx, h, "dbe-PostgreSQL");
-    click(cx, h, "dbssh");
+    click(cx, h, "dbconnect"); click(cx, h, "dbconnect:ssh");
     cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { let d = w.db.dlg.as_ref().unwrap(); let (n, sh, sp) = (d.name.clone(), d.ssh_host.clone(), d.ssh_pass.clone()); n.update(cx, |s, cx| s.set_value("pg prod", window, cx)); sh.update(cx, |s, cx| s.set_value("bastion", window, cx)); sp.update(cx, |s, cx| s.set_value("ssh-secret", window, cx)); })).unwrap();
     click(cx, h, "dbdlg-save");
     let c = cx.read(|cx| ws.read(cx).db_conns()[0].clone());
@@ -6493,6 +6493,12 @@ fn the_team_page_changes_roles_removes_and_adds_people(cx: &mut TestAppContext) 
     wait_for(cx, h, "what it stops", |cx| cx.read(|cx| ws.read(cx).team_dlg.as_ref().and_then(|d| d.removing.as_ref()).is_some_and(|r| !r.1.is_empty())));
     frame(cx, h);
     let asked = drawn("tm-removing") && cfg().is_known(&ann);
+    // (0.11.3) who gets their work: a dropdown (the people are a list that grows)
+    let give = |cx: &mut TestAppContext| cx.read(|cx| ws.read(cx).team_dlg.as_ref().and_then(|d| d.removing.as_ref()).map(|r| r.2.clone()).unwrap_or_default());
+    click(cx, h, "tm-give"); let listed = drawn("tm-give:") && drawn("tm-give:Boss");
+    click(cx, h, "tm-give:Boss"); let to_boss = give(cx) == "Boss";
+    click(cx, h, "tm-give"); click(cx, h, "tm-give:");
+    assert!(listed && to_boss && give(cx).is_empty(), "Turn off, or give to another person");
     click(cx, h, "tm-rm-yes");
     wait_for(cx, h, "removed", |_| !cfg().is_known(&ann));
     wait_for(cx, h, "Undo shown", |cx| cx.read(|cx| ws.read(cx).team_dlg.as_ref().and_then(|d| d.data.clone()).is_some_and(|v| v["removed"].as_array().is_some_and(|r| !r.is_empty()))));
@@ -7524,20 +7530,20 @@ fn each_server_gets_the_claude_key_chosen_for_it(cx: &mut TestAppContext) {
     // the first key is the default: every server uses it; "A Mac" (not a Tern Server) is never offered a choice
     assert_eq!(eff(cx), vec![("Home server".into(), Some("Personal UI".into())), ("Work server".into(), Some("Personal UI".into())), ("Client server".into(), Some("Personal UI".into()))]);
     // (0.9.10) every machine is listed, a Mac running Tern too; it kept its own sign-in on the update (nothing changes by itself)
-    assert!(drawn("rm-srv-3-def"), "a Mac running Tern is listed too");
+    assert!(drawn("rm-srv-3"), "a Mac running Tern is listed too");
     // (0.11.0) one Account table on the Claude page; My machines keeps only the machines (nothing about accounts)
     click(cx, h, "set-tab-machines"); crate::ui::kit::PROBES.with(|p| p.borrow_mut().clear()); frame(cx, h);
-    assert!(!drawn("rm-srv-3-def") && !drawn("rm-kdef-off") && drawn("rm-add-machine"), "no account rows left in My machines");
+    assert!(!drawn("rm-srv-3") && !drawn("rm-kdef") && drawn("rm-add-machine"), "no account rows left in My machines");
     click(cx, h, "set-tab-claude"); frame(cx, h);
     assert_eq!(cx.read(|cx| ws.read(cx).saved.settings.remote_macs.iter().find(|m| !m.server).map(|m| m.claude.clone())).as_deref(), Some("off"), "its own sign-in, as before 0.9.10");
     // Work server off; Client server on the other key
-    tap(cx, "rm-srv-1-off"); frame(cx, h);
-    tap(cx, "rm-srv-2-k-1"); frame(cx, h);
+    tap(cx, "rm-srv-1"); click(cx, h, "rm-srv-1:off"); frame(cx, h);
+    tap(cx, "rm-srv-2"); click(cx, h, "rm-srv-2:Work client UI"); frame(cx, h);
     assert_eq!(eff(cx), vec![("Home server".into(), Some("Personal UI".into())), ("Work server".into(), None), ("Client server".into(), Some("Work client UI".into()))]);
     // the default off: Home follows it, the others keep their choice; Home turned on alone
-    tap(cx, "rm-kdef-off"); frame(cx, h);
+    tap(cx, "rm-kdef"); click(cx, h, "rm-kdef:"); frame(cx, h);
     assert_eq!(eff(cx), vec![("Home server".into(), None), ("Work server".into(), None), ("Client server".into(), Some("Work client UI".into()))]);
-    tap(cx, "rm-srv-0-k-0"); frame(cx, h);
+    tap(cx, "rm-srv-0"); click(cx, h, "rm-srv-0:Personal UI"); frame(cx, h);
     assert_eq!(eff(cx)[0], ("Home server".into(), Some("Personal UI".into())));
     // (0.9.9) a key in use is never removed: its server would quietly run on another account
     click(cx, h, "set-tab-claude"); frame(cx, h);
@@ -7546,7 +7552,7 @@ fn each_server_gets_the_claude_key_chosen_for_it(cx: &mut TestAppContext) {
     assert!(cx.read(|cx| ws.read(cx).saved.settings.claude_keys.iter().any(|k| k == "Work client UI")), "not removed while Client server uses it");
     // once nothing uses it, it goes
     click(cx, h, "set-tab-claude"); frame(cx, h);
-    tap(cx, "rm-srv-2-off"); frame(cx, h);
+    tap(cx, "rm-srv-2"); click(cx, h, "rm-srv-2:off"); frame(cx, h);
     click(cx, h, "set-tab-claude"); frame(cx, h);
     tap(cx, "acct-key-del-1"); frame(cx, h);
     // kept across a restart
@@ -7661,7 +7667,10 @@ fn a_machines_automations_and_what_waits_are_shown(cx: &mut TestAppContext) {
     // (0.11.0) command connectors are retired: an MCP server or a web address
     assert!(drawn("ag2-kind-mcp") && drawn("ag2-kind-web") && !drawn("ag2-kind-command"), "a connector is an MCP server or a web address");
     click(cx, h, &format!("ag2-new-{mid}")); frame(cx, h);
-    assert!(drawn("ag2-when-connector") && drawn("ag2-when-look") && drawn("ag2-conn-c1") && drawn("ag2-reply-send") && drawn("ag2-save"), "the form");
+    assert!(drawn("ag2-when-connector") && drawn("ag2-when-look") && drawn("ag2-conn") && drawn("ag2-reply-send") && drawn("ag2-save"), "the form");
+    // (0.11.3) the connector is a dropdown (a list that grows)
+    click(cx, h, "ag2-conn"); assert!(drawn("ag2-conn:c1"), "its connectors in the list");
+    click(cx, h, "ag2-conn:c1"); assert_eq!(cx.read(|cx| ws.read(cx).agents.form.as_ref().map(|f| f.conn.clone())).as_deref(), Some("c1"));
     // (0.11.0) programs (a check, a monitor), Claude Code's own modes, the path's parts as choices
     assert!(drawn("ag2-when-check") && drawn("ag2-when-monitor") && drawn("ag2-mode-manual") && drawn("ag2-mode-auto") && drawn("ag2-mode-bypassPermissions") && drawn("ag2-path-plan") && drawn("ag2-path-review") && drawn("ag2-path-worktree") && drawn("ag2-path-tools"), "the 0.11.0 choices");
     assert!(drawn("ag2-tpl-change") && drawn("ag2-tpl-answer"), "Change code or Answer a message");
@@ -10015,7 +10024,7 @@ fn a_projects_network_goes_through_a_machine_from_its_tab(cx: &mut TestAppContex
     mouse(cx, h, "ptab-p", gpui_kit::MouseButton::Right, 1);
     click(cx, h, "pm-settings");
     assert!(probe_at("proj-dlg").is_some(), "(0.10.0) Project Settings opens");
-    click(cx, h, "net-m-m-office");
+    click(cx, h, "net"); click(cx, h, "net:m:m-office");
     let v = cx.read(|cx| ws.read(cx).remote.net_dlg.as_ref().and_then(|d| d.v.clone())).expect("the machine is picked");
     assert!(v.claude && v.web && !v.commands, "Claude and pages go through it; commands stay here (databases choose in each connection): {v:?}");
     click(cx, h, "net-cmds");
@@ -10028,7 +10037,7 @@ fn a_projects_network_goes_through_a_machine_from_its_tab(cx: &mut TestAppContex
     assert!(probe_at("pnet-p").is_some(), "the tab says where its network goes");
     // back to this computer
     mouse(cx, h, "ptab-p", gpui_kit::MouseButton::Right, 1);
-    click(cx, h, "pm-settings"); click(cx, h, "net-same"); click(cx, h, "proj-save");
+    click(cx, h, "pm-settings"); click(cx, h, "net"); click(cx, h, "net:="); click(cx, h, "proj-save");
     assert!(cx.read(|cx| ws.read(cx).project().unwrap().net.is_none()));
     assert!(crate::core::netvia::for_dir(&root).is_none());
 }
@@ -10060,7 +10069,7 @@ fn the_network_default_a_projects_own_choice_and_for_now(cx: &mut TestAppContext
     let root = cx.read(|cx| ws.read(cx).project().unwrap().root.clone());
     cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.open_overlay("settings", window, cx))).unwrap();
     frame(cx, h); click(cx, h, "set-tab-network"); frame(cx, h);
-    click(cx, h, "netd-m-m-office");
+    click(cx, h, "netd"); click(cx, h, "netd:m-office");
     assert_eq!(crate::core::netvia::for_dir(&root).map(|v| v.machine), Some("m-office".into()), "a project with no choice of its own follows the default");
     // the tab says so (offline: the machine is not connected in a test), and a tap opens Network…
     cx.update(|cx| ws.update(cx, |w, cx| { w.overlay = None; cx.notify(); }));
@@ -10068,10 +10077,10 @@ fn the_network_default_a_projects_own_choice_and_for_now(cx: &mut TestAppContext
     assert!(probe_at("pnet-p").is_some(), "the tab shows where its network goes");
     click(cx, h, "pnet-p");
     assert!(cx.read(|cx| ws.read(cx).remote.net_dlg.is_some()), "tapping it opens Network…");
-    click(cx, h, "net-here"); click(cx, h, "proj-save");
+    click(cx, h, "net"); click(cx, h, "net:here"); click(cx, h, "proj-save");
     assert!(crate::core::netvia::for_dir(&root).is_none(), "its own choice (This computer) wins over the default");
     // back to the default, then "for now" from the offline error
-    mouse(cx, h, "ptab-p", gpui_kit::MouseButton::Right, 1); click(cx, h, "pm-settings"); click(cx, h, "net-same"); click(cx, h, "proj-save");
+    mouse(cx, h, "ptab-p", gpui_kit::MouseButton::Right, 1); click(cx, h, "pm-settings"); click(cx, h, "net"); click(cx, h, "net:="); click(cx, h, "proj-save");
     assert!(crate::core::netvia::for_dir(&root).is_some());
     cx.update(|cx| ws.update(cx, |w, cx| { if let Some(s) = w.sess_mut("s") { s.convo.msgs.push(crate::core::claude::Msg::Error { text: "Office server is offline: this project's network goes through it, so it waits until it is back".into() }); } cx.notify(); }));
     frame(cx, h);
@@ -10092,7 +10101,7 @@ fn the_network_defaults_checkboxes_restart_the_sessions_that_follow_it(cx: &mut 
     frame(cx, h);
     cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.open_overlay("settings", window, cx))).unwrap();
     frame(cx, h); click(cx, h, "set-tab-network"); frame(cx, h);
-    click(cx, h, "netd-m-m-office"); frame(cx, h);
+    click(cx, h, "netd"); click(cx, h, "netd:m-office"); frame(cx, h);
     let busy = |cx: &mut TestAppContext| cx.update(|cx| ws.update(cx, |w, _| { if let Some(s) = w.sess_mut("s") { s.convo.status = crate::core::session::Status::Working; s.restart = false; } }));
     let restart = |cx: &mut TestAppContext| cx.read(|cx| ws.read(cx).sess("s").is_some_and(|s| s.restart));
     busy(cx); click(cx, h, "netd-web");
@@ -10119,7 +10128,7 @@ fn a_project_uses_its_own_claude_key_and_it_cannot_be_removed_while_used(cx: &mu
     let i = cx.read(|cx| ws.read(cx).saved.settings.claude_keys.iter().position(|k| k == "Work UI 99")).expect("added");
     cx.update(|cx| ws.update(cx, |w, cx| { w.overlay = None; cx.notify(); }));
     mouse(cx, h, "ptab-p", gpui_kit::MouseButton::Right, 1); click(cx, h, "pm-settings");
-    click(cx, h, &format!("acct-p-k-{i}")); click(cx, h, "proj-save");
+    let _ = i; click(cx, h, "acct-p"); click(cx, h, "acct-p:Work UI 99"); click(cx, h, "proj-save");
     assert_eq!(crate::core::accounts::choice_for(&root).as_deref(), Some("Work UI 99"), "the project's sessions use it");
     assert!(cx.read(|cx| { let w = ws.read(cx); w.acct_of(w.project().unwrap()) }).contains("token: no claude.ai connectors"), "a token says it has no connectors");
     clear_probes(); frame(cx, h);
@@ -10289,14 +10298,18 @@ fn a_remote_projects_connection_says_where_it_opens_and_is_kept(cx: &mut TestApp
     cx.update(|cx| ws.update(cx, |w, cx| { let p = w.project_mut().unwrap(); p.root = crate::core::remote::join(&mid, "/home/me/shop"); p.name = "shop".into(); w.open_db(cx); }));
     frame(cx, h);
     click(cx, h, "db-add");
-    let first = drawn("dbopen-there") && drawn("dbopen-here") && !drawn("dbvia-m-c");
+    click(cx, h, "dbconnect");
+    let first = drawn("dbopen-there") && drawn("dbopen-here") && drawn("dbconnect:ssh") && !drawn("dbconnect:m:m-c");
+    click(cx, h, "dbconnect");
     // (0.11.2) each choice shows its name (they were empty boxes): wide enough for "This device"
     let wide = |n: &str| probe_at(n).is_some_and(|b| b.size.width > px(40.));
     assert!(wide("dbopen-there") && wide("dbopen-here"), "the choices show their names");
     let kept = cx.read(|cx| { let w = ws.read(cx); let d = w.db.dlg.as_ref().unwrap(); w.db_kept_words_pub(d.global, d.from_here) });
     click(cx, h, "dbopen-here");
     crate::ui::kit::PROBES.with(|p| p.borrow_mut().clear()); frame(cx, h);
-    let route = drawn("dbvia-m-c");
+    click(cx, h, "dbconnect");
+    let route = drawn("dbconnect:m:m-c");
+    click(cx, h, "dbconnect");
     // a connection being edited: Copy to this device
     cx.update(|cx| ws.update(cx, |w, cx| { if let Some(d) = w.db.dlg.as_mut() { d.editing = Some("dbx".into()); d.from_here = false; } cx.notify(); }));
     cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { let n = w.db.dlg.as_ref().unwrap().name.clone(); n.update(cx, |s, cx| s.set_value("Shop DB", window, cx)); let hst = w.db.dlg.as_ref().unwrap().host.clone(); hst.update(cx, |s, cx| s.set_value("127.0.0.1", window, cx)); })).unwrap();
@@ -10320,11 +10333,28 @@ fn a_database_connection_goes_through_a_machine_by_its_own_choice(cx: &mut TestA
     cx.update(|cx| ws.update(cx, |w, cx| w.open_db(cx))); frame(cx, h);
     click(cx, h, "db-add");
     assert!(cx.read(|cx| ws.read(cx).db.dlg.as_ref().unwrap().via.is_empty()), "directly by default (a database on this computer stays here)");
-    click(cx, h, "dbvia-m-office");
+    // (0.11.3) one dropdown: Directly, Through SSH, Through <machine>
+    click(cx, h, "dbconnect");
+    assert!(probe_at("dbconnect:direct").is_some() && probe_at("dbconnect:ssh").is_some(), "the list opens");
+    press(cx, h, "escape");
+    assert!(cx.read(|cx| { let w = ws.read(cx); w.dd.is_none() && w.db.dlg.is_some() }), "Esc closes the list, not the dialog");
+    click(cx, h, "dbconnect");
+    click(cx, h, "dbconnect:m:m-office");
+    assert!(cx.read(|cx| ws.read(cx).dd.is_none()), "a pick closes the list");
+    // with SSH on the machine is chosen once, in SSH goes (review of 0.11.3)
+    click(cx, h, "dbconnect"); click(cx, h, "dbconnect:ssh"); click(cx, h, "dbconnect"); clear_probes(); frame(cx, h);
+    assert!(drawn("dbconnect:direct") && !drawn("dbconnect:m:m-office"), "no machine in Connect while SSH is on");
+    click(cx, h, "dbconnect:direct"); click(cx, h, "dbconnect"); click(cx, h, "dbconnect:m:m-office");
     cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { let n = w.db.dlg.as_ref().unwrap().name.clone(); n.update(cx, |s, cx| s.set_value("Office DB", window, cx)); })).unwrap();
     click(cx, h, "dbdlg-save");
     let c = cx.read(|cx| ws.read(cx).db_conns().into_iter().find(|c| c.name == "Office DB")).expect("saved");
     assert_eq!((c.via.as_str(), c.ssh.is_none()), ("m-office", true));
+    // the dialog closed some other way: its list goes with it, never a pick for a screen no longer there
+    click(cx, h, "db-add"); click(cx, h, "dbconnect");
+    assert!(cx.read(|cx| ws.read(cx).dd.is_some()), "the list is open");
+    cx.update(|cx| ws.update(cx, |w, cx| { w.db.dlg = None; cx.notify(); }));
+    frame(cx, h); frame(cx, h);
+    assert!(cx.read(|cx| ws.read(cx).dd.is_none()), "the list went with its dialog");
 }
 
 /// (0.10.0) A database behind an SSH server only one of your machines reaches: "SSH goes: Through <machine>" (the
@@ -10337,9 +10367,10 @@ fn a_databases_ssh_goes_through_a_machine(cx: &mut TestAppContext) {
     frame(cx, h);
     cx.update(|cx| ws.update(cx, |w, cx| w.open_db(cx))); frame(cx, h);
     click(cx, h, "db-add");
-    click(cx, h, "dbssh");
-    assert!(probe_at("dbsshvia-direct").is_some() && probe_at("dbsshvia-m-office").is_some(), "SSH goes: Directly or through the machine");
-    click(cx, h, "dbsshvia-m-office");
+    click(cx, h, "dbconnect"); click(cx, h, "dbconnect:ssh");
+    click(cx, h, "dbsshvia");
+    assert!(probe_at("dbsshvia:").is_some() && probe_at("dbsshvia:m-office").is_some(), "SSH goes: Directly or through the machine");
+    click(cx, h, "dbsshvia:m-office");
     cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { let d = w.db.dlg.as_ref().unwrap(); let (n, sh) = (d.name.clone(), d.ssh_host.clone()); n.update(cx, |s, cx| s.set_value("Prod", window, cx)); sh.update(cx, |s, cx| s.set_value("bastion", window, cx)); })).unwrap();
     click(cx, h, "dbdlg-save");
     let c = cx.read(|cx| ws.read(cx).db_conns().into_iter().find(|c| c.name == "Prod")).expect("saved");
@@ -10364,7 +10395,7 @@ fn a_remote_projects_chip_says_the_machines_answer(cx: &mut TestAppContext) {
     cx.update(|cx| ws.update(cx, |w, _| { if let Some(p) = w.saved.projects.first_mut() { p.claude_key = Some(String::new()); } }));
     assert_eq!(chip(cx), "Office server's own sign-in (this project)");
     cx.update(|cx| ws.update(cx, |w, cx| w.open_proj_dlg("p", cx))); frame(cx, h);
-    assert!(probe_at("proj-dlg").is_some() && probe_at("net-same").is_none() && probe_at("acct-p-mac").is_some(), "Project Settings: account choices, its machine's network as words");
+    assert!(probe_at("proj-dlg").is_some() && probe_at("net").is_none() && probe_at("acct-p").is_some(), "Project Settings: account choices, its machine's network as words");
 }
 
 /// (0.10.0) Settings → Claude → Tool calls: "One line" shows a closed tool call as its head alone (name and what it did);

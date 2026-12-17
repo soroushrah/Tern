@@ -89,6 +89,12 @@ pub fn help(topic: &str, search: &str, keymap: &[Action]) -> String {
 /// (0.11.1) Settings' search: every option the Settings topic names, as (its label, the section's id, its words), read
 /// from the manual itself (so it says what the app has). `tabs`: the sections' ids and titles.
 pub fn settings_index(tabs: &[(&str, &str)]) -> Vec<(String, String, String)> {
+    // (0.11.3) the manual is built into the app: parsed once per list of tabs (the Settings search asks every frame)
+    static KEPT: crate::core::memo::Memo<Vec<(String, String, String)>> = crate::core::memo::Memo::new();
+    let key = tabs.iter().map(|t| t.0).collect::<Vec<_>>().join(",");
+    KEPT.get(&key, std::time::Duration::from_secs(u64::MAX / 4), "", || settings_index_now(tabs))
+}
+fn settings_index_now(tabs: &[(&str, &str)]) -> Vec<(String, String, String)> {
     let text = TOPICS.iter().find(|t| t.0 == "settings").map(|t| t.3).unwrap_or("");
     let mut out = vec![]; let mut sec: Option<String> = None;
     let id_of = |h: &str| -> Option<String> {

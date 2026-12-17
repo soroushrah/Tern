@@ -245,8 +245,10 @@ impl Workspace {
             let whens = [("check", "A program, every so often"), ("monitor", "A program that keeps running"), ("time", "A time"), ("web", "A web address is called"), ("connector", "A connector's cards"), ("look", "Let Claude look (MCP)"), ("hand", "Only when I start it")];
             let mut wrow = div().flex().flex_wrap().gap(px(6.));
             for (k, l) in whens { let k2 = k.to_string(); wrow = wrow.child(chip(format!("ag2-when-{k}"), l.into(), f.when == k).on_click(cx.listener(move |w, _, _, cx| { if let Some(f) = w.agents.form.as_mut() { f.when = k2.clone(); } cx.notify(); }))); }
+            // (0.11.3) dropdowns: connectors and projects are lists that grow
+            let citems: Vec<crate::ui::dropdown::Item> = m.connectors.iter().filter(|c| (f.when == "look") == (c.kind == "mcp")).map(|c| crate::ui::dropdown::item(c.id.clone(), c.name.clone())).collect();
             let mut crow = div().flex().flex_wrap().gap(px(6.));
-            for c in m.connectors.iter().filter(|c| (f.when == "look") == (c.kind == "mcp")) { let id = c.id.clone(); crow = crow.child(chip(format!("ag2-conn-{}", c.id), c.name.clone(), f.conn == c.id).on_click(cx.listener(move |w, _, _, cx| { if let Some(f) = w.agents.form.as_mut() { f.conn = id.clone(); } cx.notify(); }))); }
+            if !citems.is_empty() { crow = crow.child(self.dropdown(t, "ag2-conn", &f.conn, citems, "Choose…", cx, |w, v, cx| { if let Some(f) = w.agents.form.as_mut() { f.conn = v; } cx.notify(); })); }
             let mut mrow = div().flex().flex_wrap().gap(px(6.));
             for c in m.connectors.iter().filter(|c| c.kind == "mcp") { let (id, on) = (c.id.clone(), f.mcp.contains(&c.id)); mrow = mrow.child(chip(format!("ag2-mcp-{}", c.id), c.name.clone(), on).on_click(cx.listener(move |w, _, _, cx| { if let Some(f) = w.agents.form.as_mut() { if f.mcp.contains(&id) { f.mcp.retain(|x| x != &id); } else { f.mcp.push(id.clone()); } } cx.notify(); }))); }
             let mut arow = div().flex().flex_wrap().gap(px(6.));
@@ -255,7 +257,8 @@ impl Workspace {
             let mut prow = div().flex().flex_wrap().gap(px(6.));
             // this Mac's engine: the projects on this Mac (named as the engine has them)
             let engine = crate::core::remote::localengine::is_engine(&f.machine);
-            for (p, full) in self.saved.projects.iter().filter_map(|p| if crate::core::remote::split(&p.root).is_some_and(|(i, _)| i == f.machine) { Some((p, p.root.clone())) } else if engine && !crate::core::remote::is_remote(&p.root) { Some((p, crate::core::remote::join(&f.machine, &p.root))) } else { None }) { let r = full.clone(); prow = prow.child(chip(format!("ag2-proj-{}", p.id), p.name.clone(), f.project == full).on_click(cx.listener(move |w, _, _, cx| { if let Some(f) = w.agents.form.as_mut() { f.project = r.clone(); } cx.notify(); }))); }
+            let pitems: Vec<crate::ui::dropdown::Item> = self.saved.projects.iter().filter_map(|p| if crate::core::remote::split(&p.root).is_some_and(|(i, _)| i == f.machine) { Some((p, p.root.clone())) } else if engine && !crate::core::remote::is_remote(&p.root) { Some((p, crate::core::remote::join(&f.machine, &p.root))) } else { None }).map(|(p, full)| crate::ui::dropdown::item(full, p.name.clone())).collect();
+            if !pitems.is_empty() { prow = prow.child(self.dropdown(t, "ag2-proj", &f.project, pitems, "Choose…", cx, |w, v, cx| { if let Some(f) = w.agents.form.as_mut() { f.project = v; } cx.notify(); })); }
             let mut rrow = div().flex().flex_wrap().gap(px(6.));
             for (k, l) in [("send", "Reply on the card by itself"), ("ask", "Ask me before replying"), ("never", "No reply")] { let k2 = k.to_string(); rrow = rrow.child(chip(format!("ag2-reply-{k}"), l.into(), f.reply == k).on_click(cx.listener(move |w, _, _, cx| { if let Some(f) = w.agents.form.as_mut() { f.reply = k2.clone(); } cx.notify(); }))); }
             let pubon = f.publish;

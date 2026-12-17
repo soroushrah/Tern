@@ -1270,20 +1270,22 @@ impl Workspace {
                     })))).into_any_element());
         }
         // the default
-        let mut dctl = div().flex().flex_wrap().items_center().gap(px(6.))
-            .child(chipb("rm-kdef-off".into(), "Its own sign-in".into(), def.is_empty()).on_click(cx.listener(|w, _, _, cx| { w.saved.settings.claude_default.clear(); w.persist(); w.keys_changed(cx); cx.notify(); })));
-        for (i, name) in keys.iter().enumerate() { let n2 = name.clone(); dctl = dctl.child(chipb(format!("rm-kdef-k-{i}"), name.clone(), &def == name).on_click(cx.listener(move |w, _, _, cx| { w.saved.settings.claude_default = n2.clone(); w.persist(); w.keys_changed(cx); cx.notify(); }))); }
-        out.push(row("New machines", "", dctl.into_any_element()).into_any_element());
+        // (0.11.3) dropdowns: the keys are a list that grows
+        let mut ditems = vec![crate::ui::dropdown::item("", "Its own sign-in")];
+        for name in &keys { ditems.push(crate::ui::dropdown::item(name.clone(), name.clone())); }
+        let dctl = self.dropdown(t, "rm-kdef", &def, ditems, "Its own sign-in", cx, |w, v, cx| { w.saved.settings.claude_default = v; w.persist(); w.keys_changed(cx); cx.notify(); });
+        out.push(row("New machines", "", dctl).into_any_element());
         // each server
         for (j, m) in servers_list.iter().enumerate() {
             // "off" is the server's own account: on a server this device does not own, only when its owner set a company key
             let off_ok = roles.get(&m.id).is_none_or(|(owner, company)| *owner || *company);
             let now = match crate::core::claude_keys::effective(&self.saved.settings, m) { Some(_) => String::new(), None if off_ok => String::new(), None => "Shared machine without a company key: choose one of yours".to_string() };
+            let mut items = vec![crate::ui::dropdown::item("", format!("Default ({})", if def.is_empty() { "its own sign-in".to_string() } else { def.clone() }))];
+            if off_ok { items.push(crate::ui::dropdown::item("off", "Its own sign-in")); }
+            for name in &keys { items.push(crate::ui::dropdown::item(name.clone(), name.clone())); }
             let id1 = m.id.clone();
             let mut ctl = div().flex().flex_wrap().items_center().gap(px(6.))
-                .child(chipb(format!("rm-srv-{j}-def"), format!("Default ({})", if def.is_empty() { "its own sign-in".to_string() } else { def.clone() }), m.claude.is_empty()).on_click(cx.listener(move |w, _, _, cx| { if let Some(x) = w.saved.settings.remote_macs.iter_mut().find(|x| x.id == id1) { x.claude.clear(); } w.persist(); w.keys_changed(cx); cx.notify(); })));
-            if off_ok { let id2 = m.id.clone(); ctl = ctl.child(chipb(format!("rm-srv-{j}-off"), "Its own sign-in".into(), m.claude == "off").on_click(cx.listener(move |w, _, _, cx| { if let Some(x) = w.saved.settings.remote_macs.iter_mut().find(|x| x.id == id2) { x.claude = "off".into(); } w.persist(); w.keys_changed(cx); cx.notify(); }))); }
-            for (i, name) in keys.iter().enumerate() { let (id3, n2) = (m.id.clone(), name.clone()); ctl = ctl.child(chipb(format!("rm-srv-{j}-k-{i}"), name.clone(), &m.claude == name).on_click(cx.listener(move |w, _, _, cx| { if let Some(x) = w.saved.settings.remote_macs.iter_mut().find(|x| x.id == id3) { x.claude = n2.clone(); } w.persist(); w.keys_changed(cx); cx.notify(); }))); }
+                .child(self.dropdown(t, &format!("rm-srv-{j}"), &m.claude, items, "Default", cx, move |w, v, cx| { if let Some(x) = w.saved.settings.remote_macs.iter_mut().find(|x| x.id == id1) { x.claude = v; } w.persist(); w.keys_changed(cx); cx.notify(); }));
             // (0.8.4) kept there: its runs and automations go on after the server restarts
             if crate::core::claude_keys::effective(&self.saved.settings, m).is_some() { let id4 = m.id.clone(); ctl = ctl.child(chipb(format!("rm-srv-{j}-keep"), "Keep after restart".into(), m.keep_key).on_click(cx.listener(move |w, _, _, cx| { if let Some(x) = w.saved.settings.remote_macs.iter_mut().find(|x| x.id == id4) { x.keep_key = !x.keep_key; } w.persist(); w.keys_changed(cx); cx.notify(); }))); }
             out.push(row(&m.name, &now, ctl.into_any_element()).into_any_element());

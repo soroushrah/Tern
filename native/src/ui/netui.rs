@@ -107,16 +107,19 @@ impl Workspace {
     pub fn net_settings(&mut self, t: &Theme, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let mut out: Vec<AnyElement> = vec![];
         let def = self.saved.settings.net_default.clone().filter(|n| !n.machine.is_empty());
-        let row = |id: String, label: String, on: bool, dim: bool| div().id(SharedString::from(id.clone())).relative().child(probe(id)).cursor_pointer().flex().items_center().gap(px(10.)).px(px(10.)).h(px(34.)).rounded(px(8.)).hover(|s| s.bg(t.hover)).when(dim, |d| d.text_color(t.fa))
-            .child(div().size(px(14.)).rounded(px(7.)).border_1().border_color(if on { t.clay } else { t.bd2 }).when(on, |d| d.bg(t.clay))).child(label);
         out.push(div().text_size(px(12.5)).text_color(t.fa).child("Default for projects here. Like a VPN: the work stays here.").into_any_element());
-        out.push(row("netd-here".into(), "This device".into(), def.is_none(), false).on_click(cx.listener(|w, _, _, cx| { w.saved.settings.net_default = None; w.net_default_changed(cx); })).into_any_element());
-        for (id, name, why, online) in self.net_machines() {
-            let on = def.as_ref().is_some_and(|v| v.machine == id);
-            let (id2, name2) = (id.clone(), name.clone());
-            out.push(row(format!("netd-m-{id}"), format!("Through {name} · {}", match (&why, online) { (Some(_), _) => "not allowed", (None, true) => "online", (None, false) => "not connected" }), on, why.is_some() || !online)
-                .on_click(cx.listener(move |w, _, _, cx| { let keep = w.saved.settings.net_default.clone().filter(|k| !k.machine.is_empty()); w.saved.settings.net_default = Some(NetVia { machine: id2.clone(), name: name2.clone(), ..keep.unwrap_or(NetVia { claude: true, web: true, ..Default::default() }) }); w.net_ask_members(&id2, cx); w.net_default_changed(cx); })).into_any_element());
-        }
+        // (0.11.3) a dropdown: the machines are a list that grows
+        let machines = self.net_machines();
+        let mut items = vec![crate::ui::dropdown::item("", "This device")];
+        for (id, name, why, online) in &machines { items.push(crate::ui::dropdown::Item { value: id.clone(), label: format!("Through {name}"), note: match (why, online) { (Some(_), _) => "not allowed", (None, true) => "online", (None, false) => "not connected" }.into() }); }
+        let sel = def.as_ref().map(|v| v.machine.clone()).unwrap_or_default();
+        out.push(div().flex().items_center().gap(px(10.)).py(px(4.)).child(div().w(px(130.)).text_size(px(13.)).text_color(t.mu).child("Default"))
+            .child(self.dropdown(t, "netd", &sel, items, "This device", cx, move |w, v, cx| {
+                if v.is_empty() { w.saved.settings.net_default = None; w.net_default_changed(cx); return }
+                let name2 = machines.iter().find(|x| x.0 == v).map(|x| x.1.clone()).unwrap_or_default();
+                let keep = w.saved.settings.net_default.clone().filter(|k| !k.machine.is_empty());
+                w.saved.settings.net_default = Some(NetVia { machine: v.clone(), name: name2, ..keep.unwrap_or(NetVia { claude: true, web: true, ..Default::default() }) });
+                w.net_ask_members(&v, cx); w.net_default_changed(cx); })).into_any_element());
         // (0.10.0) turning Claude or the commands on or off restarts the sessions that follow the default, as a project's
         // own Network… does (the web pages' box changes no session)
         if let Some(v) = def { out.push(self.net_what(t, &v, "netd", |w, f, cx| {

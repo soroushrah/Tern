@@ -604,7 +604,7 @@ goes out), a **card** (one piece of work, always the same shape: id, version, ti
   reviews · Its own worktree · Tern's tools · Keep ready); **Only when** (optional:
   "status is To do", "labels has bug": rules on the card's fields, no model); **People** (optional: authors whose cards
   start work by themselves; a card from anyone else waits under Needs you: "From ben@…: start this?" with **Start** /
-  **Skip**); **Where** (a project on that machine); **What to do** (the user's own instructions: the only text taken as
+  **Skip**); **From** (a connector, for a connector's cards or a Claude look) and **Where** (a project on that machine): dropdowns since 0.11.3; **What to do** (the user's own instructions: the only text taken as
   instructions; the card is attached after them in a fenced block marked as outside text); **Then** (Reply on the card
   by itself · Ask me before replying · No reply; Open a draft pull request; set its status to …). Save: it is On.
 - An automation's page: what it does in words, **On/Off**, **Run now** (a card by hand), **Delete**, its last error;

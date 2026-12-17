@@ -123,6 +123,16 @@ bug is reported and fixed, add it to the list in the same change.
   confusion by adding sentences: fix the structure instead (grouping, categories, a popup for a setup, a good default).
   A help line only where a newcomer would truly be stuck, and short. Judge a screen by a newcomer's eyes (screenshot +
   a task), not by knowing the code.
+- **A list that grows is a dropdown (UX rule, owner 2026-12-18).** Buttons side by side (segments, chips, radios) only
+  for 2–4 fixed choices (On / Off, Light / Dark / System). A choice among things the person adds (machines, keys and
+  tokens, people, connectors, projects) is a dropdown: `Workspace::dropdown` (`src/ui/dropdown.rs`), never a row of
+  buttons that grows with their setup. Choosing several (on/off chips) stays as chips.
+- **Nothing slow while drawing (rule, owner 2026-12-18).** A render function runs many times a second: it never runs a
+  program, reads the Keychain, reads or parses a file, or calls the network. Such a value is loaded in the background
+  or comes through `core::memo::Memo` (kept until a time runs out or its files change; forgotten where Tern changes
+  it). `core::db::keychain::get` is already kept that way.
+- **A fix covers the whole app (rule, owner 2026-12-18).** When a bug is fixed, search the whole app for the same
+  pattern and fix every place in the same change, with one shared solution, not piece by piece as each is reported.
 - Match the web-view app's behaviour unless the change is an improvement; no feature may get worse.
 - Stability over features: test with real data before calling something done.
 - **Never rely on the maintainer's Mac (rule for code and tests).** People's Macs differ (shell files, PATH, Homebrew or
