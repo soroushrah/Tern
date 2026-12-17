@@ -185,13 +185,13 @@ impl Workspace {
         let (p1, p2, p3) = (path.clone(), path.clone(), path.clone());
         let cover = runnables::lang_of(&path) == Some("go") && matches!(r.kind.as_str(), "test" | "example" | "fuzz");
         let res = self.runx.results.get(&path).and_then(|m| m.get(&r.key)).copied();
-        let m = div().absolute().occlude().left(at.x).top(at.y).w(px(260.)).p(px(4.)).flex().flex_col().rounded(px(10.)).bg(t.modal).border_1().border_color(t.bd2).shadow_lg()
+        let m = div().occlude().w(px(260.)).p(px(4.)).flex().flex_col().rounded(px(10.)).bg(t.modal).border_1().border_color(t.bd2).shadow_lg()
             .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(div().px(px(10.)).py(px(4.)).text_size(px(12.)).text_color(t.fa).child(format!("{}:{line}{}", path.rsplit('/').next().unwrap_or(&path), match res { Some(Some(true)) => " · passed last time", Some(Some(false)) => " · failed last time", Some(None) => " · No test ran last time", None => "" })))
             .child(item("runm-run", "play", t.green, format!("Run '{name}'")).on_click(cx.listener(move |w, _, _, cx| { w.runx.menu = None; w.run_runnable(&p1, line, "run", cx); })))
             .child(item("runm-debug", "dbg-bug", t.clay, format!("Debug '{name}'")).on_click(cx.listener(move |w, _, _, cx| { w.runx.menu = None; w.run_runnable(&p2, line, "debug", cx); })))
             .when(cover, |d| d.child(item("runm-cover", "check", t.mu, format!("Run '{name}' with Coverage")).on_click(cx.listener(move |w, _, _, cx| { w.runx.menu = None; w.run_runnable(&p3, line, "cover", cx); }))));
-        vec![m.into_any_element()]
+        vec![popup_at(at, m)]
     }
     /// Run (or debug, or run with coverage) the ▶ of a line: the file is saved first (as JetBrains and VS Code do),
     /// the machine that has the project says what runs, a terminal tab runs it there (the debugger debugs it there).

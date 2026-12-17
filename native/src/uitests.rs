@@ -9911,3 +9911,65 @@ fn an_answer_written_in_thinking_is_shown_open() {
     assert!(!crate::ui::chat::answer_in_thinking(&l, 1), "empty thinking");
     assert!(!crate::ui::chat::answer_in_thinking(&l, 4), "there is a reply after it");
 }
+
+/// (0.10.1, owner's report) Click a folder in the tree, ⌘⇧F, type: Find in Files searches that folder (nothing was
+/// shown). The folder here is one .gitignore lists, as an installed component is.
+#[gpui_kit::test]
+fn find_in_files_from_a_clicked_folder_searches_that_folder(cx: &mut TestAppContext) {
+    let _q = crate::core::remote::testkit::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (root, mut st) = sx_project("finddir", &[(".gitignore", "component/\n"), ("a.txt", "needle outside\n"), ("component/VOT/src/s.php", "<?php // needle inside\n"), ("component/VOT/readme.md", "needle too\n")], &[]);
+    // Settings → Editor → "Skip files listed in .gitignore" is on: a folder asked for by name is searched all the same
+    st["settings"]["searchSkipGitignored"] = json!(true);
+    let (h, ws) = open(cx, st); frame(cx, h);
+    let dir = format!("{root}/component/VOT");
+    // as a person does: open component, click VOT (the tree has the keyboard), then the shortcut
+    let comp = format!("{root}/component");
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { w.files_click(&comp, true, false, false, window, cx); })).unwrap(); frame(cx, h);
+    { let d2 = dir.clone(); cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { w.files_click(&d2, true, false, false, window, cx); })).unwrap(); } frame(cx, h);
+    assert_eq!(cx.read(|cx| ws.read(cx).project().and_then(|p| p.sel_dir.clone())), Some(dir.clone()), "the clicked folder is the selected one");
+    press(cx, h, "cmd-shift-f"); frame(cx, h);
+    let (tab, scope) = cx.read(|cx| ws.read(cx).overlay.as_ref().map(|o| (o.tab.clone(), o.scope.clone())).unwrap_or_default());
+    assert_eq!((tab.as_str(), scope.as_deref()), ("text", Some(dir.as_str())), "Find in Files opens for that folder");
+    input(cx, h, "needle");
+    let q = cx.read(|cx| ws.read(cx).overlay.as_ref().and_then(|o| o.input.clone()).map(|i| i.read(cx).value().to_string()));
+    assert_eq!(q.as_deref(), Some("needle"), "what is typed goes into the search box");
+    sx_wait(cx, h, &ws, "the search", |w, _| w.overlay.as_ref().is_some_and(|o| o.sr.done));
+    let files: Vec<String> = cx.read(|cx| { let mut v: Vec<String> = ws.read(cx).overlay.as_ref().unwrap().sr.hits.iter().map(|h| h.path.trim_start_matches(&format!("{root}/")).to_string()).collect(); v.sort(); v.dedup(); v });
+    let _ = std::fs::remove_dir_all(&root);
+    assert_eq!(files, vec!["component/VOT/readme.md".to_string(), "component/VOT/src/s.php".to_string()], "the matches of that folder, and only those");
+}
+
+/// Developer check on a real project: TERN_DBG_ROOT=/project TERN_DBG_SUB=component/VOT TERN_DBG_Q=word
+/// cargo test --features ui dbg_find_in_a_real_folder -- --ignored --nocapture --test-threads=1
+#[gpui_kit::test]
+#[ignore]
+fn dbg_find_in_a_real_folder(cx: &mut TestAppContext) {
+    let (Ok(root), Ok(sub), Ok(q)) = (std::env::var("TERN_DBG_ROOT"), std::env::var("TERN_DBG_SUB"), std::env::var("TERN_DBG_Q")) else { return };
+    let mut st = state(json!([]), json!({})); st["projects"][0]["root"] = json!(root);
+    let (h, ws) = open(cx, st); frame(cx, h);
+    let mut at = root.clone();
+    for part in sub.split('/') { at = format!("{at}/{part}"); let a2 = at.clone(); cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| { w.files_click(&a2, true, false, false, window, cx); })).unwrap(); frame(cx, h); }
+    println!("DBG sel_dir {:?}", cx.read(|cx| ws.read(cx).project().and_then(|p| p.sel_dir.clone())));
+    press(cx, h, "cmd-shift-f"); frame(cx, h);
+    println!("DBG overlay {:?}", cx.read(|cx| ws.read(cx).overlay.as_ref().map(|o| (o.kind.clone(), o.tab.clone(), o.scope.clone(), o.fixed))));
+    input(cx, h, &q);
+    println!("DBG query {:?}", cx.read(|cx| ws.read(cx).overlay.as_ref().and_then(|o| o.input.clone()).map(|i| i.read(cx).value().to_string())));
+    let t0 = std::time::Instant::now();
+    while t0.elapsed() < std::time::Duration::from_secs(20) { frame(cx, h); cx.executor().advance_clock(std::time::Duration::from_millis(200)); cx.run_until_parked(); if cx.read(|cx| ws.read(cx).overlay.as_ref().is_some_and(|o| o.sr.done)) { break } std::thread::sleep(std::time::Duration::from_millis(30)); }
+    println!("DBG result {:?}", cx.read(|cx| ws.read(cx).overlay.as_ref().map(|o| (o.sr.done, o.sr.searching, o.sr.hits.len(), o.sr.rows.len(), o.sr.ferr.clone(), o.sr.note.clone(), o.sr.searched))));
+}
+
+/// (0.10.1, owner's report) A menu opened where the window has no room below it (the tree's ⋯ or right-click near the
+/// bottom) is moved up: every item is inside the window (the last ones were cut off).
+#[gpui_kit::test]
+fn a_menu_opened_at_the_bottom_stays_inside_the_window(cx: &mut TestAppContext) {
+    let (root, st) = sx_project("menufit", &[("a.txt", "x\n"), ("b/c.txt", "y\n")], &[]);
+    let (h, ws) = open_sized(cx, st, 1200., 1000.); frame(cx, h);
+    let f = format!("{root}/a.txt");
+    cx.update(|cx| ws.update(cx, |w, cx| { w.files.sel = vec![f.clone()]; w.files.menu = Some((vec![f.clone()], point(px(300.), px(980.)))); cx.notify(); }));
+    clear_probes(); frame(cx, h); frame(cx, h);
+    let items: Vec<(String, gpui_kit::Bounds<gpui_kit::Pixels>)> = crate::ui::kit::PROBES.with(|p| p.borrow().iter().filter(|(k, _)| k.starts_with("fm-")).map(|(k, b)| (k.clone(), *b)).collect());
+    let _ = std::fs::remove_dir_all(&root);
+    assert!(items.len() >= 8, "the menu is drawn: {:?}", items.iter().map(|x| &x.0).collect::<Vec<_>>());
+    for (k, b) in &items { assert!(b.origin.y >= px(0.) && b.origin.y + b.size.height <= px(1000.), "{k} is inside the window: {b:?}"); }
+}

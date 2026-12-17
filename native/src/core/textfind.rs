@@ -945,3 +945,23 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 }
+
+#[cfg(test)]
+mod dbg_real {
+    /// Developer check: TERN_DBG_DIR=/a/folder TERN_DBG_Q=word cargo test dbg_search_a_real_folder -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn dbg_search_a_real_folder() {
+        let (Ok(dir), Ok(q)) = (std::env::var("TERN_DBG_DIR"), std::env::var("TERN_DBG_Q")) else { return };
+        let sc = crate::core::findex::Scope { libs: true, gitignore: false };
+        let o = super::Opts { q, include: sc.old_flag(), scope: Some(sc), ..Default::default() };
+        let id = super::start_any(&dir, "dbg", super::next_seq(), &o).expect("started");
+        let mut from = 0usize;
+        for _ in 0..400 {
+            let v = super::poll_any(&dir, id, from).expect("poll");
+            from = v["next"].as_u64().unwrap_or(0) as usize;
+            if v["done"] == true { println!("DBG done: total {} searched {} note {:?} error {:?} truncated {}", v["total"], v["searched"], v["note"], v["error"], v["truncated"]); break }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+}

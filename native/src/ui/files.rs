@@ -390,7 +390,7 @@ impl Workspace {
             let d4 = dir.clone(); let d5 = dir.clone(); let d6 = dir.clone();
             let key_of = |id: &str| self.keymap.iter().find(|a| a.id == id).and_then(|a| a.keys.first()).map(|k| crate::core::keymap::label(k)).unwrap_or_default();
             let (k_dup, k_del) = (key_of("EditorDuplicate"), key_of("EditorDeleteLine"));
-            let mut col = div().absolute().occlude().left(at.x).top(at.y).w(px(260.)).p(px(4.)).flex().flex_col().rounded(px(10.)).bg(t.modal).border_1().border_color(t.bd2).shadow_lg()
+            let mut col = div().id("fm-menu").occlude().w(px(260.)).max_h(popup_max_h()).overflow_y_scroll().p(px(4.)).flex().flex_col().rounded(px(10.)).bg(t.modal).border_1().border_color(t.bd2).shadow_lg()
                 .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .child(act!("fm-newfile", "New File…", "", move |w, _, window, cx| w.files_start_new(&d1, false, window, cx)))
                 .child(act!("fm-newdir", "New Folder…", "", move |w, _, window, cx| w.files_start_new(&d2, true, window, cx)))
@@ -434,7 +434,7 @@ impl Workspace {
                 .child(sep())
                 .child(it("fm-ask", if on_root { "Ask Claude about the project" } else if one { "Ask Claude about this" } else { "Ask Claude about these" }, "").child(icon("spark", 12., t.clay)).on_click(cx.listener(move |w, _, window, cx| { w.files.menu = None; let p = if p6.is_empty() { vec![w.root()] } else { p6.clone() }; w.files_ask_claude(p, window, cx); })));
             let _ = p7;
-            v.push(col.into_any_element());
+            v.push(popup_at(at, col));
         }
         let card = |w: f32, danger: bool| div().w(px(w)).max_w(gpui_kit::relative(0.9)).p(px(18.)).rounded(px(14.)).bg(t.modal).border_1().border_color(if danger { t.red } else { t.bd2 }).shadow_lg().flex().flex_col().gap(px(10.));
         let scrim = || div().absolute().occlude().inset_0().bg(t.scrim).flex().items_center().justify_center();

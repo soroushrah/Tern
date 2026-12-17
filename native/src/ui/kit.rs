@@ -104,3 +104,13 @@ mod anim_tests {
         assert!(super::ANIM_TICK_MS <= 17, "spinners move at 60 frames a second (the heavy chats stay cached)");
     }
 }
+
+/// (0.10.1) A menu or card opened at a point (a right-click, a ⋯): drawn above everything and kept inside the window.
+/// Near the bottom or the right edge it moves up or left instead of running off the screen (the file tree's menu lost
+/// its last items there). The body should scroll when it is taller than the window: `popup_max_h()`.
+pub fn popup_at(at: gpui_kit::Point<gpui_kit::Pixels>, body: impl gpui_kit::IntoElement) -> gpui_kit::AnyElement {
+    use gpui_kit::{IntoElement, ParentElement};
+    gpui_kit::deferred(gpui_kit::anchored().position(at).snap_to_window_with_margin(gpui_kit::Edges::all(px(8.))).child(body)).with_priority(2).into_any_element()
+}
+/// The most height a popup opened at a point may take: the window's, less a margin.
+pub fn popup_max_h() -> gpui_kit::Pixels { crate::ui::overlays::ov_max(4000.) }

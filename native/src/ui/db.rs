@@ -496,7 +496,7 @@ impl Workspace {
     pub fn db_overlays(&self, t: &Theme, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let mut v: Vec<AnyElement> = self.db_confirm_card(t, cx).into_iter().collect();
         let item = |id: String, label: String, on: bool| div().id(SharedString::from(id.clone())).relative().child(probe(id)).cursor_pointer().flex().items_center().gap(px(8.)).px(px(10.)).min_h(px(30.)).rounded(px(7.)).text_size(px(13.)).hover(|s| s.bg(t.hover)).when(on, |d| d.text_color(t.clay)).child(div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(label));
-        let pop = |at: gpui_kit::Point<gpui_kit::Pixels>| div().absolute().occlude().left((at.x - px(12.)).max(px(8.))).top(at.y + px(14.)).w(px(300.)).max_h(px(360.)).p(px(4.)).flex().flex_col().rounded(px(10.)).bg(t.modal).border_1().border_color(t.bd2).shadow_lg()
+        let pop = |_at: gpui_kit::Point<gpui_kit::Pixels>| div().occlude().w(px(300.)).max_h(px(360.)).p(px(4.)).flex().flex_col().rounded(px(10.)).bg(t.modal).border_1().border_color(t.bd2).shadow_lg()
             .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| cx.stop_propagation());
         if let Some((tab, kind, at)) = self.db.picker.clone() {
             let cur = self.db.tabs.iter().find(|t| t.id == tab);
@@ -512,18 +512,18 @@ impl Workspace {
                     None => { list = list.child(div().p(px(8.)).flex().gap(px(6.)).text_size(px(12.5)).text_color(t.mu).child(spin(12., t.mu)).child("Loading databases…")); }
                 }
             }
-            v.push(pop(at).child(list).into_any_element());
+            v.push(popup_at(gpui_kit::point((at.x - px(12.)).max(px(8.)), at.y + px(14.)), pop(at).child(list)));
         }
         if let Some((tab, r, c, at)) = self.db.menu.clone() {
             let it = |id: &str, label: &str| div().id(SharedString::from(id.to_string())).relative().child(probe(id.to_string())).cursor_pointer().px(px(10.)).min_h(px(30.)).flex().items_center().rounded(px(7.)).text_size(px(13.)).hover(|s| s.bg(t.hover)).child(label.to_string());
             let (t1, t2, t3, t4) = (tab.clone(), tab.clone(), tab.clone(), tab.clone());
-            v.push(pop(at).w(px(220.))
+            v.push(popup_at(gpui_kit::point((at.x - px(12.)).max(px(8.)), at.y + px(14.)), pop(at).w(px(220.))
                 .child(it("dbm-cell", "Copy value").on_click(cx.listener(move |w, _, _, cx| w.db_copy(&t1, "cell", r, c, cx))))
                 .child(it("dbm-row", "Copy row").on_click(cx.listener(move |w, _, _, cx| w.db_copy(&t2, "row", r, c, cx))))
                 .child(it("dbm-csv", "Copy all rows as CSV").on_click(cx.listener(move |w, _, _, cx| w.db_copy(&t3, "csv", r, c, cx))))
                 // (0.9.1) the downloads folder of Settings → Files (or asked where, when it says so)
                 .child(it("dbm-export", &if self.saved.settings.download_ask { "Export CSV…".to_string() } else { format!("Export CSV to {}", crate::core::downloads::shown(&self.download_dir())) }).on_click(cx.listener(move |w, _, _, cx| w.db_copy(&t4, "export", r, c, cx))))
-                .into_any_element());
+                ));
         }
         v
     }
