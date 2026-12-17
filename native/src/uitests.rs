@@ -10290,6 +10290,9 @@ fn a_remote_projects_connection_says_where_it_opens_and_is_kept(cx: &mut TestApp
     frame(cx, h);
     click(cx, h, "db-add");
     let first = drawn("dbopen-there") && drawn("dbopen-here") && !drawn("dbvia-m-c");
+    // (0.11.2) each choice shows its name (they were empty boxes): wide enough for "This device"
+    let wide = |n: &str| probe_at(n).is_some_and(|b| b.size.width > px(40.));
+    assert!(wide("dbopen-there") && wide("dbopen-here"), "the choices show their names");
     let kept = cx.read(|cx| { let w = ws.read(cx); let d = w.db.dlg.as_ref().unwrap(); w.db_kept_words_pub(d.global, d.from_here) });
     click(cx, h, "dbopen-here");
     crate::ui::kit::PROBES.with(|p| p.borrow_mut().clear()); frame(cx, h);
