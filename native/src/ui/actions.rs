@@ -119,6 +119,8 @@ impl Workspace {
             "Tern.SendToClaude" => { if let Some(r) = self.selection_ref(cx) { self.ask_claude(r, window, cx); } }
             "Tern.AgentMode" => { let enter = self.saved.show_tree || !self.show_claude; self.saved.show_tree = !enter; self.show_claude = true; self.saved.layout.claude_max = enter; self.persist(); }
             "Tern.NewWorktreeSession" => { self.new_worktree_session(cx); self.show_claude = true; }
+            // (0.11.1) File → New File…: in the folder chosen in the file tree, else the project's own folder
+            "Tern.NewFile" => { if let Some(p) = self.project() { let d = p.sel_dir.clone().unwrap_or(p.root.clone()); self.saved.show_tree = true; self.files_start_new(&d, false, window, cx); } }
             "Tern.Run" => self.open_overlay("run", window, cx), "Tern.NewSession" => { self.new_session_ui(cx); } "Tern.SwitchProject" => self.open_overlay("switcher", window, cx),
             "Tern.ReviewChanges" => { self.center = if self.center == Center::Review { Center::Editor } else { Center::Review }; self.review = None; }
             "ReformatCode" => self.reformat(window, cx),
@@ -194,6 +196,14 @@ impl Workspace {
         Some(format!("@{rel}#L{l1}{}{}", if l2 > l1 { format!("-{l2}") } else { String::new() }, if l2 - l1 < 60 { format!("\n```\n{code}\n```\n") } else { " ".into() }))
     }
     /// Put text into the focused Claude pane's box (askClaude).
+    /// (0.11.1) Help → Ask Claude about Tern…: the Claude panel, its box ready with the question's start (Claude reads
+    /// Tern's manual with tern_help).
+    pub fn help_ask(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_claude = true;
+        if self.project().and_then(|p| p.active_session.clone()).is_none() { self.new_session(cx); }
+        if let Some(sid) = self.project().and_then(|p| p.active_session.clone()) { self.set_draft(&sid, "In Tern, how do I ".into(), cx); } let _ = window;
+        cx.notify();
+    }
     pub fn ask_claude(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
         let sid = match self.project().and_then(|p| p.active_session.clone().or(p.sessions.first().map(|s| s.id.clone()))) { Some(s) => s, None => self.new_session(cx) };
         let cur = self.chat.drafts.get(&sid).cloned().unwrap_or_default();

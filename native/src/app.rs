@@ -16,6 +16,12 @@ pub fn app_menu(cx: &mut App) {
     cx.on_action(|_: &ui::update::CheckUpdates, cx| ui::shell::with_ws(cx, |w, _, cx| { w.overlay = None; w.check_updates(true, cx); }));
     cx.on_action(|_: &ui::update::AboutTern, cx| ui::shell::with_ws(cx, |w, _, cx| w.flash(&format!("Tern {} · a light IDE with Claude Code built in", core::update::current()), cx)));
     cx.on_action(|_: &ui::update::NewWindow, cx| ui::shell::with_ws(cx, |w, _, cx| match core::instance::open_new_window() { Ok(n) => w.flash(&format!("Tern {n} is opening: open a project there"), cx), Err(e) => w.flash(&format!("Could not open a new window: {e}"), cx) }));
+    // (0.11.1) the Window and Help menus
+    cx.on_action(|_: &ui::update::MinimizeWindow, cx| ui::shell::with_ws(cx, |_, window, _| window.minimize_window()));
+    cx.on_action(|_: &ui::update::ZoomWindow, cx| ui::shell::with_ws(cx, |_, window, _| window.zoom_window()));
+    cx.on_action(|_: &ui::update::HelpAsk, cx| ui::shell::with_ws(cx, |w, window, cx| w.help_ask(window, cx)));
+    cx.on_action(|_: &ui::update::HelpNews, cx| { cx.open_url("https://github.com/soroushrah/Tern/releases"); });
+    cx.bind_keys([gpui_kit::KeyBinding::new("cmd-m", ui::update::MinimizeWindow, None)]);
     cx.on_action(|_: &ui::update::ToggleAwake, cx| ui::shell::with_ws(cx, |w, _, cx| w.toggle_awake(cx)));
     cx.on_action(|_: &ui::update::InstallCli, cx| ui::shell::with_ws(cx, |w, _, cx| {
         cx.spawn(async move |w, cx| {
@@ -52,7 +58,6 @@ pub fn menus() -> Vec<gpui_kit::Menu> {
         MenuItem::action("Settings…", ui::actions::RunAction { id: "ShowSettings".into() }),
         run("Keyboard Shortcuts…", "Tern.Keymap"),
         MenuItem::action("Install 'tern' Command…", ui::update::InstallCli),
-        MenuItem::action("New Window", ui::update::NewWindow),
         MenuItem::action("Keep Awake (on / off)", ui::update::ToggleAwake),
         MenuItem::separator(),
         MenuItem::os_submenu("Services", SystemMenuType::Services),
@@ -63,12 +68,12 @@ pub fn menus() -> Vec<gpui_kit::Menu> {
         MenuItem::separator(),
         MenuItem::action("Quit Tern", Quit),
     ] },
-    // as in Safari: tabs, the page, its history and bookmarks (the web view)
+    // (0.11.1) an IDE's File menu (VS Code, Xcode, JetBrains): files and windows; the web page's own items are in Web
     Menu { name: "File".into(), disabled: false, items: vec![
-        MenuItem::action("New Tab", ui::webpanel::NewTab),
-        MenuItem::action("Open Location…", ui::webpanel::OpenLocation),
-        MenuItem::separator(),
+        run("New File…", "Tern.NewFile"),
+        MenuItem::action("New Window", ui::update::NewWindow),
         run("Open Folder…", "Tern.OpenFolder"),
+        MenuItem::separator(),
         run("Save", "SaveAll"),
         MenuItem::action("Close Tab", ui::actions::RunAction { id: "CloseContent".into() }),
         run("Reopen Closed Tab", "ReopenClosedTab"),
@@ -225,11 +230,29 @@ pub fn menus() -> Vec<gpui_kit::Menu> {
         MenuItem::separator(),
         run("Hide All Panels (zen)", "HideAllWindows"),
         run("Toggle Project Panel", "ActivateProjectToolWindow"),
-        MenuItem::separator(),
-        MenuItem::action("Reload Page", ui::webpanel::ReloadPage),
     ] },
-    Menu { name: "History".into(), disabled: false, items: vec![MenuItem::action("Back", ui::webpanel::Back), MenuItem::action("Forward", ui::webpanel::Forward)] },
-    Menu { name: "Bookmarks".into(), disabled: false, items: vec![MenuItem::action("Add Bookmark…", ui::webpanel::AddBookmark)] }]
+    // (0.11.1) the web panel's page, as Safari has them: one menu
+    Menu { name: "Web".into(), disabled: false, items: vec![
+        MenuItem::action("New Tab", ui::webpanel::NewTab),
+        MenuItem::action("Open Location…", ui::webpanel::OpenLocation),
+        MenuItem::action("Reload Page", ui::webpanel::ReloadPage),
+        MenuItem::separator(),
+        MenuItem::action("Back", ui::webpanel::Back),
+        MenuItem::action("Forward", ui::webpanel::Forward),
+        MenuItem::separator(),
+        MenuItem::action("Add Bookmark…", ui::webpanel::AddBookmark),
+    ] },
+    // (0.11.1) macOS's own: the windows (macOS lists them here) and Help (macOS adds its search of the menus)
+    Menu { name: "Window".into(), disabled: false, items: vec![
+        MenuItem::action("Minimize", ui::update::MinimizeWindow),
+        MenuItem::action("Zoom", ui::update::ZoomWindow),
+        MenuItem::separator(),
+    ] },
+    Menu { name: "Help".into(), disabled: false, items: vec![
+        MenuItem::action("Ask Claude about Tern…", ui::update::HelpAsk),
+        run("Keyboard Shortcuts…", "Tern.Keymap"),
+        MenuItem::action("What's New in Tern", ui::update::HelpNews),
+    ] }]
 }
 
 pub fn run() {

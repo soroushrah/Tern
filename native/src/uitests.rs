@@ -10126,6 +10126,26 @@ fn a_project_uses_its_own_claude_key_and_it_cannot_be_removed_while_used(cx: &mu
     crate::core::accounts::set_all([]);
 }
 
+/// (0.11.1) The menu bar of a Mac IDE: File for files and windows (New File…, New Window, Open Folder…), the web page's
+/// items in one Web menu, Window (Minimize, Zoom; macOS lists the windows) and Help (macOS adds its menu search).
+/// File → New File… starts a new file in the folder chosen in the tree.
+#[gpui_kit::test]
+fn the_menu_bar_is_a_mac_ides(cx: &mut TestAppContext) {
+    let menus = crate::app::menus();
+    let names: Vec<String> = menus.iter().map(|m| m.name.to_string()).collect();
+    let items = |n: &str| menus.iter().find(|m| m.name == n).map(|m| m.items.iter().filter_map(|i| if let gpui_kit::MenuItem::Action { name, .. } = i { Some(name.to_string()) } else { None }).collect::<Vec<_>>()).unwrap_or_default();
+    assert!(names.contains(&"Window".to_string()) && names.contains(&"Help".to_string()) && names.contains(&"Web".to_string()), "{names:?}");
+    assert!(!names.contains(&"History".to_string()) && !names.contains(&"Bookmarks".to_string()), "{names:?}");
+    assert_eq!(&items("File")[..3], &["New File…".to_string(), "New Window".to_string(), "Open Folder…".to_string()]);
+    assert!(!items("File").contains(&"New Tab".to_string()), "web tabs are in Web");
+    assert!(items("Window").contains(&"Minimize".to_string()) && items("Help").contains(&"Ask Claude about Tern…".to_string()));
+    let (h, ws) = open(cx, state(json!([{"kind":"user","text":"hi"}]), json!({})));
+    frame(cx, h);
+    cx.update_window(h, |_, window, cx| ws.update(cx, |w, cx| w.run_keymap_action("Tern.NewFile", window, cx))).unwrap();
+    frame(cx, h);
+    assert!(cx.read(|cx| ws.read(cx).files.edit.is_some()), "a new file's name box in the tree");
+}
+
 /// (0.11.1) In a project on another machine, the connection dialog says first where the connection opens (that machine,
 /// or This device) and where it is kept; "Through <machine>" shows only for one that opens here; Copy to this device
 /// keeps a copy here for every project (its password typed again).
