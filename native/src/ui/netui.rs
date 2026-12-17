@@ -28,9 +28,9 @@ impl Workspace {
     /// (0.9.9) The network a project uses, in words, and whether it goes through a machine: (words, machine id).
     pub fn net_of(&self, p: &crate::core::store::Project) -> (String, Option<String>) {
         if crate::core::remote::is_remote(&p.root) { return ("its machine's own network".into(), None) }
-        if self.remote.net_for_now.contains(&p.id) { return ("this computer's network for now".into(), None) }
+        if self.remote.net_for_now.contains(&p.id) { return ("this device's network for now".into(), None) }
         let v = match &p.net { Some(n) if n.machine.is_empty() => None, Some(n) => Some(n.clone()), None => self.saved.settings.net_default.clone().filter(|d| !d.machine.is_empty()) };
-        match v { Some(n) => (format!("through {}", if n.name.is_empty() { crate::core::remote::short(&n.machine) } else { n.name.clone() }), Some(n.machine)), None => ("this computer's network".into(), None) }
+        match v { Some(n) => (format!("through {}", if n.name.is_empty() { crate::core::remote::short(&n.machine) } else { n.name.clone() }), Some(n.machine)), None => ("this device's network".into(), None) }
     }
     /// (0.10.0) the project's Network… is a part of Project Settings
     pub fn open_net_dlg(&mut self, pid: &str, cx: &mut Context<Self>) { self.open_proj_dlg(pid, cx) }
@@ -78,7 +78,7 @@ impl Workspace {
     pub fn net_use_here_for_now(&mut self, pid: &str, cx: &mut Context<Self>) {
         self.remote.net_for_now.insert(pid.to_string());
         self.net_sync(); self.restart_project_sessions(pid, cx);
-        self.flash("This project uses this computer's network for now (until Tern quits)", cx);
+        self.flash("This project uses this device's network for now (until Tern quits)", cx);
         cx.notify();
     }
     /// The checkboxes of what goes through a machine (Claude, web pages, terminals and Claude's commands), in one line.
@@ -110,7 +110,7 @@ impl Workspace {
         let row = |id: String, label: String, on: bool, dim: bool| div().id(SharedString::from(id.clone())).relative().child(probe(id)).cursor_pointer().flex().items_center().gap(px(10.)).px(px(10.)).h(px(34.)).rounded(px(8.)).hover(|s| s.bg(t.hover)).when(dim, |d| d.text_color(t.fa))
             .child(div().size(px(14.)).rounded(px(7.)).border_1().border_color(if on { t.clay } else { t.bd2 }).when(on, |d| d.bg(t.clay))).child(label);
         out.push(div().text_size(px(12.5)).text_color(t.fa).child("Default for projects here. Like a VPN: the work stays here.").into_any_element());
-        out.push(row("netd-here".into(), "This computer".into(), def.is_none(), false).on_click(cx.listener(|w, _, _, cx| { w.saved.settings.net_default = None; w.net_default_changed(cx); })).into_any_element());
+        out.push(row("netd-here".into(), "This device".into(), def.is_none(), false).on_click(cx.listener(|w, _, _, cx| { w.saved.settings.net_default = None; w.net_default_changed(cx); })).into_any_element());
         for (id, name, why, online) in self.net_machines() {
             let on = def.as_ref().is_some_and(|v| v.machine == id);
             let (id2, name2) = (id.clone(), name.clone());

@@ -236,7 +236,7 @@ impl Workspace {
         if !self.chat.verified.insert(iid.to_string()) { return }
         let Some(p) = self.project_by_id(pid).cloned() else { return };
         let Some(item) = p.inbox.iter().find(|i| i.id == iid).cloned() else { return };
-        let why = if item.files.is_empty() { Some("not run (no files changed)") } else if p.checks.is_empty() { Some("none set for this project") } else if crate::core::remote::is_remote(&p.root) { Some("not run (the project is on another Mac)") } else { None };
+        let why = if item.files.is_empty() { Some("not run (no files changed)") } else if p.checks.is_empty() { Some("none set for this project") } else if crate::core::remote::is_remote(&p.root) { Some("not run (the project is on another machine)") } else { None };
         if let Some(w) = why { self.release_report_why(pid, iid, w, cx); return }
         self.inbox_run_checks(pid, iid, cx);
     }

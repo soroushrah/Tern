@@ -81,13 +81,13 @@ impl Workspace {
     /// it answers; `failed` if it cannot (with why).
     pub fn engine_start_then(&mut self, then: impl FnOnce(&mut Self, String, &mut Window, &mut Context<Self>) + 'static, failed: impl FnOnce(&mut Self, String, &mut Window, &mut Context<Self>) + 'static, window: &mut Window, cx: &mut Context<Self>) {
         if self.saved.settings.engine_off || std::env::var("TERN_NO_ENGINE").is_ok() { failed(self, "Off in Settings → General".into(), window, cx); return }
-        self.flash("Starting Tern's engine on this Mac (once)…", cx);
+        self.flash("Starting the background engine (once)…", cx);
         cx.spawn_in(window, async move |w, cx| {
             let r = cx.background_executor().spawn(async move {
                 localengine::mark_used_in(&localengine::dir());
                 let id = localengine::ensure()?;
                 let _ = remote::link(&id);
-                if localengine::wait_ready(&id, 20) { Ok(id) } else { Err("Tern's engine on this Mac did not answer".to_string()) }
+                if localengine::wait_ready(&id, 20) { Ok(id) } else { Err("The background engine did not answer".to_string()) }
             }).await;
             let _ = w.update_in(cx, |w, window, cx| match r { Ok(id) => then(w, id, window, cx), Err(e) => { w.engine_err = Some(e.clone()); failed(w, e, window, cx) } });
         }).detach();

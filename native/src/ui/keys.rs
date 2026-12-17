@@ -218,7 +218,7 @@ impl Workspace {
                     let pid: &'static str = id;
                     body = body.child(div().id(SharedString::from(format!("kw-pick-{id}"))).relative().child(probe(format!("kw-pick-{id}"))).cursor_pointer().p(px(10.)).rounded(px(10.)).border_1().border_color(if cur == *id { t.clay } else { t.bd2 }).hover(|s| s.bg(t.hover)).flex().flex_col().gap(px(2.))
                         .child(div().flex().items_center().gap(px(8.)).child(div().font_weight(FontWeight::SEMIBOLD).child(name.to_string()))
-                            .when(f.is_some_and(|f| f.installed), |d| d.child(div().relative().child(probe(format!("kw-installed-{id}"))).px(px(6.)).rounded(px(6.)).bg(t.chip).text_size(px(11.5)).text_color(t.green).child("on this Mac"))))
+                            .when(f.is_some_and(|f| f.installed), |d| d.child(div().relative().child(probe(format!("kw-installed-{id}"))).px(px(6.)).rounded(px(6.)).bg(t.chip).text_size(px(11.5)).text_color(t.green).child("installed"))))
                         .child(div().text_size(px(12.5)).text_color(t.mu).child(sample))
                         .on_click(cx.listener(move |w, _, _, cx| { w.set_preset(pid, cx); w.keys.chosen = Some(pid); w.keys.result = None; w.saved.settings.keymap_welcome = false; w.persist(); cx.notify(); })));
                 }
@@ -230,7 +230,7 @@ impl Workspace {
                 if let Some(from) = own.clone().filter(|_| self.keys.result.is_none()) {
                     body = body.child(div().text_size(px(13.)).text_color(t.mu).child(format!("Your own shortcuts from {from} can come along (Tern only reads them).")));
                 }
-                if own.is_none() && p != "classic" { body = body.child(div().text_size(px(12.5)).text_color(t.fa).child(format!("No shortcuts of your own were found for {} on this Mac.", keymap::preset_name(p)))); }
+                if own.is_none() && p != "classic" { body = body.child(div().text_size(px(12.5)).text_color(t.fa).child(format!("No shortcuts of your own were found for {}.", keymap::preset_name(p)))); }
                 body = body.children(self.import_result(t));
                 body = body.child(div().flex().justify_end().gap(px(8.)).pt(px(4.))
                     .when(own.is_some() && self.keys.result.is_none(), |d| d.child(div().id("kw-import").relative().child(probe("kw-import")).child(primary(t).child("Import my own shortcuts")).on_click(cx.listener(|w, _, _, cx| w.import_shortcuts(cx)))))
@@ -301,7 +301,7 @@ impl Workspace {
                     .child(b("sc-bykey".into(), if rec.as_deref() == Some(BY_KEY) { "Press the keys…" } else { "Find by pressing keys" }).on_click(cx.listener(|w, _, _, cx| { w.keys.rec_first = None; w.key_rec = if w.key_rec.as_deref() == Some(BY_KEY) { None } else { Some(BY_KEY.into()) }; cx.notify(); })))
                     .when_some(by_key.clone(), |d, k| d.child(b("sc-bykey-clear".into(), &format!("{} ✕", keymap::label(&k))).on_click(cx.listener(|w, _, _, cx| { w.keys.by_key = None; cx.notify(); })))))
                 .child(div().flex().flex_wrap().items_center().gap(px(10.))
-                    .child(div().flex_1().min_w(px(200.)).text_size(px(12.5)).text_color(t.fa).child("Click Change, then press the new keys (⌘, ⌃ or ⌥ with a key, or an F-key; ⌘K then a key makes a chord). Esc cancels. ⇧⇧ opens Search Everywhere. Every F-key shortcut also has a second key, for Macs whose F-keys set brightness and sound."))
+                    .child(div().flex_1().min_w(px(200.)).text_size(px(12.5)).text_color(t.fa).child("Click Change, then press the new keys (⌘, ⌃ or ⌥ with a key, or an F-key; ⌘K then a key makes a chord). Esc cancels. ⇧⇧ opens Search Everywhere. Every F-key shortcut also has a second key, for keyboards whose F-keys set brightness and sound."))
                     .when(!changed.is_empty(), |d| d.child(b("sc-reset-all".into(), &format!("Reset all ({})", changed.len())).on_click(cx.listener(|w, _, _, cx| w.reset_shortcut(None, cx)))))));
         if rec.is_some() && self.keys.rec_first.is_some() { col = col.child(div().py(px(6.)).text_size(px(12.5)).text_color(t.clay).child("⌘K… now the chord's second key")); }
         let mut shown = 0;
@@ -319,12 +319,12 @@ impl Workspace {
             }
             for k in &a.keys {
                 if WEB_KEYS.iter().any(|(w, _)| w == k) && !crate::ui::actions::EDITOR_IDS.contains(&a.id) { notes.push(format!("{} in the web view stays the browser's", keymap::label(k))); }
-                if k == "ctrl+space" { notes.push("⌃Space also switches keyboard layouts on a Mac with two of them (System Settings → Keyboard → Shortcuts → Input Sources)".into()); }
+                if k == "ctrl+space" { notes.push("⌃Space also switches keyboard layouts when there are two of them (System Settings → Keyboard → Shortcuts → Input Sources)".into()); }
                 if keymap::reserved(k).is_some() { notes.push(format!("{} is also macOS's", keymap::label(k))); }
             }
             // F-keys set brightness and sound on a Mac unless fn is held: the second key is the one without
             let alias: Vec<String> = a.keys.iter().filter(|k| !keymap::is_fkey(k)).map(|k| keymap::label(k)).collect();
-            let fkey_hint = a.keys.iter().any(|k| keymap::is_fkey(k)).then(|| if alias.is_empty() { "F-keys need fn on most Macs: give it a second key".to_string() } else { format!("without F-keys: {}", alias.join(" or ")) });
+            let fkey_hint = a.keys.iter().any(|k| keymap::is_fkey(k)).then(|| if alias.is_empty() { "F-keys often need fn: give it a second key".to_string() } else { format!("without F-keys: {}", alias.join(" or ")) });
             col = col.child(div().min_h(px(38.)).flex().flex_col().py(px(4.)).border_b_1().border_color(t.bd).text_size(px(13.))
                 .child(div().flex().flex_wrap().items_center().gap_x(px(10.)).gap_y(px(4.))
                     .child(div().flex_1().min_w(px(180.)).flex().items_center().gap(px(6.)).child(a.title).when(is_changed, |d| d.child(div().size(px(6.)).rounded(px(3.)).bg(t.clay))))

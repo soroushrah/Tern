@@ -29,7 +29,7 @@ pub fn add(s: &mut Settings, name: &str, key: &str) -> Result<(), String> {
 pub fn remove(s: &mut Settings, name: &str, projects: &[String]) -> Result<(), String> {
     let mut users: Vec<String> = vec![];
     if s.claude_default == name { users.push("the default for servers".into()); }
-    if s.claude_local == name { users.push("the default for projects on this computer".into()); }
+    if s.claude_local == name { users.push("the default for projects on this device".into()); }
     for m in s.remote_macs.iter().filter(|m| m.claude == name) { users.push(m.name.clone()); }
     users.extend(projects.iter().map(|p| format!("the project {p}")));
     // (0.10.0) and what Tern's other windows use it for (their own state files): their projects, here or on another

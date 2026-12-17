@@ -75,7 +75,7 @@ pub fn run(server: Option<&DockerServer>, args: &[&str], limit: Duration) -> Res
     c.env("PATH", path_env());
     if let Some(s) = server { let (addr, env) = ssh_target(s); c.args(["-H", &addr]); for (k, v) in env { c.env(k, v); } }
     c.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    let child = c.spawn().map_err(|e| if e.kind() == std::io::ErrorKind::NotFound { "Docker is not installed on this computer: Settings → Tools installs it".to_string() } else { format!("Could not start docker: {e}") })?;
+    let child = c.spawn().map_err(|e| if e.kind() == std::io::ErrorKind::NotFound { "Docker is not installed: Settings → Tools installs it".to_string() } else { format!("Could not start docker: {e}") })?;
     let (tx, rx) = std::sync::mpsc::channel();
     let pid = child.id();
     std::thread::spawn(move || { let _ = tx.send(child.wait_with_output()); });

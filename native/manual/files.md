@@ -54,7 +54,7 @@ Right-click a row (it becomes the selection unless it was already selected; with
 - On items only: "Rename…" (↩; only with one item), "Duplicate" (shows its key), "Copy" (⌘C), "Cut" (⌘X).
 - "Paste" (⌘V).
 - On items only: "Move to…", "Move to Trash" (red, shows its key), "Copy Path", "Copy Relative Path".
-- On items of a project on another machine (0.9.1): "Download to This Mac", "Download to…" (see "Download to This Mac and Download to…").
+- On items of a project on another machine (0.9.1): "Download Here", "Download to…" (see "Download Here and Download to…").
 - "Reveal in Finder" (not shown for projects on another Mac), "Open Terminal Here", "Find in This Folder…", "Reload from Disk" (0.9.1, JetBrains' name; VS Code's "Refresh Explorer"; on empty space it shows the Reload All from Disk key).
 - "Ask Claude about this" / "Ask Claude about these" / "Ask Claude about the project" (on empty space).
 
@@ -82,7 +82,7 @@ Copies the first selected item (or the open file) next to itself with a free Fin
 - Paste uses Tern's own copy or cut if the Mac clipboard has not changed since; otherwise it pastes whatever files Finder (or another app) copied. Nothing there: "Nothing to paste: copy files here or in Finder first".
 - Cut then Paste moves the files and clears Tern's clipboard. Copy then Paste copies. A move to or from another Mac copies everything first and removes the originals only after everything arrived (so a failed transfer leaves them where they were).
 - Pasting into the folder the files came from keeps both (a "copy" name) without asking.
-- Files of a project on another Mac: Copy / Cut work inside Tern at once; for Finder they are first brought to this Mac (into `~/.tern/clipboard/<id>/`), with "Bringing files to this Mac…" progress under the tree, then "Copied (paste here, or in Finder)".
+- Files of a project on another Mac: Copy / Cut work inside Tern at once; for Finder they are first brought to this Mac (into `~/.tern/clipboard/<id>/`), with "Bringing files here…" progress under the tree, then "Copied (paste here, or in Finder)".
 
 ## Drag and drop
 
@@ -94,12 +94,14 @@ Copies the first selected item (or the open file) next to itself with a free Fin
   - A project on another machine (another Mac, a Tern Server, a codespace): Finder gets a file promise (as from Safari or Mail): it names the place, then the files come from the other machine into it, folders whole, with "Downloading <name>… X%" under the tree and the message "Downloaded to <folder>: <name>" with "Show in Finder" and "Open". A name taken where it is dropped is never replaced ("name (2)"); a folder of the other machine comes only with plain names inside it (a path with `..`, or one that would lead out through a link, is refused and the download stops with an error). Always a copy (⌘ does not move another machine's files).
   - Limits: Tern's window must stay open until such a download is done; dropping another machine's rows back on Tern's own window outside the tree does nothing.
 
-## Download to This Mac and Download to…
+## Download Here and Download to…
+
+(0.10.1: "Download Here" was "Download Here".)
 
 For files and folders of a project on another machine (0.9.1), the way browsers download:
-- "Download to This Mac": into the folder of Settings → Files "Downloads go to" (the Mac's Downloads folder unless changed). A name taken there is never replaced: the new one is "name (2).ext", then "(3)" (Safari's way; "a.tar.gz" becomes "a (2).tar.gz"). The name is taken for good the moment the download starts (a file that appears there meanwhile, from another download or another app, is kept; the new one takes the next number), and nothing already there is ever deleted; a download that fails removes only its own part-written file. With "Ask where to save each download" on it asks, as Download to… does.
+- "Download Here": into the folder of Settings → Files "Downloads go to" (the Mac's Downloads folder unless changed). A name taken there is never replaced: the new one is "name (2).ext", then "(3)" (Safari's way; "a.tar.gz" becomes "a (2).tar.gz"). The name is taken for good the moment the download starts (a file that appears there meanwhile, from another download or another app, is kept; the new one takes the next number), and nothing already there is ever deleted; a download that fails removes only its own part-written file. With "Ask where to save each download" on it asks, as Download to… does.
 - "Download to…": always asks: a save panel (name and folder; macOS asks before replacing a file there, and only then is it replaced) for one file, a folder picker ("Download Here") for several items or a folder.
-- Where: the right-click menu of rows of a remote project (with several rows selected: all of them), the card of a file that is not text ("Download to This Mac" and "Download to…" buttons, topic editor), and Find Action "Download to This Mac" / "Download to…" (the selected rows, else the open file; tern_action Tern.DownloadToMac / Tern.DownloadTo). For this Mac's own files they say "Nothing to download: these files are on this Mac already".
+- Where: the right-click menu of rows of a remote project (with several rows selected: all of them), the card of a file that is not text ("Download Here" and "Download to…" buttons, topic editor), and Find Action "Download Here" / "Download to…" (the selected rows, else the open file; tern_action Tern.DownloadToMac / Tern.DownloadTo). For this Mac's own files they say "Nothing to download: these files are here already".
 - Folders come whole (every file inside, in 1 MiB pieces). Progress under the tree: "Downloading <name>… X%" or "Downloading N items… X%". When they are there the status bar says "Downloaded to Downloads: <name>" (or "Downloaded N items to ~/Desktop") with "Show in Finder" (selects it in Finder) and "Open" (its default app); errors are said there too.
 - Dragging rows out of the window to Finder downloads them the same way (see Drag and drop).
 

@@ -68,7 +68,7 @@ pub fn open_via(s: &Ssh, db_host: &str, db_port: u16, askpass: Option<&str>, via
         // Tern itself answers (tests: the built app, not the test program)
         cmd.env("SSH_ASKPASS", &me).env("SSH_ASKPASS_REQUIRE", "force").env("DISPLAY", ":0").env(ASKPASS_ENV, id);
     }
-    let mut child = crate::core::fsx::spawn(&mut cmd).map_err(|e| if e.kind() == std::io::ErrorKind::NotFound { "ssh is not installed on this computer: Settings → Tools installs it (or, when that server runs Tern, open the project there: no SSH needed)".to_string() } else { format!("Could not start ssh: {e}") })?;
+    let mut child = crate::core::fsx::spawn(&mut cmd).map_err(|e| if e.kind() == std::io::ErrorKind::NotFound { "ssh is not installed: Settings → Tools installs it (or, when that server runs Tern, open the project there: no SSH needed)".to_string() } else { format!("Could not start ssh: {e}") })?;
     let t0 = Instant::now();
     loop {
         if let Ok(Some(_)) = child.try_wait() { let mut err = String::new(); if let Some(mut e) = child.stderr.take() { let _ = e.read_to_string(&mut err); } return Err(explain(&err)) }

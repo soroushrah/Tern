@@ -603,7 +603,7 @@ impl Workspace {
         let row = |id: String| div().id(SharedString::from(id.clone())).relative().child(probe(id)).cursor_pointer().min_h(px(28.)).px(px(8.)).flex().items_center().gap(px(6.)).rounded(px(7.)).text_size(px(13.)).hover(|s| s.bg(t.hover));
         let mut list = div().flex().flex_col().gap(px(1.));
         if conns.is_empty() {
-            list = list.child(div().p(px(10.)).text_size(px(13.)).text_color(t.mu).child("No databases yet. Add a connection: MariaDB, MySQL, PostgreSQL or Oracle, directly or through SSH. Passwords are kept in your Mac's Keychain."));
+            list = list.child(div().p(px(10.)).text_size(px(13.)).text_color(t.mu).child("No databases yet. Add a connection: MariaDB, MySQL, PostgreSQL or Oracle, directly or through SSH. Passwords are kept in the system keychain."));
         }
         for (ci, c) in conns.iter().enumerate() {
             let open = self.db.expanded.contains(&c.id);
@@ -1066,15 +1066,14 @@ impl Workspace {
         let test = d.test.clone(); let testing = d.testing; let editing = d.editing.is_some();
         let (name, host, port, user, pass, database) = (d.name.clone(), d.host.clone(), d.port.clone(), d.user.clone(), d.pass.clone(), d.database.clone());
         let (sh, su, sp, sk, spw) = (d.ssh_host.clone(), d.ssh_user.clone(), d.ssh_port.clone(), d.ssh_key.clone(), d.ssh_pass.clone());
-        // which Mac's ssh setup the tunnel uses
-        let whose = if remote_project && !d.from_here { "the other Mac's" } else { "this Mac's" };
+        let there = self.project().map(|p| self.machine_name(&p.root)).unwrap_or_default();
         let (engine, env, commit, ssh, global, from_here) = (d.engine, d.env, d.commit, d.ssh, d.global, d.from_here);
         let here_conn = self.project().is_none_or(|p| !crate::core::remote::is_remote(&p.root)) || from_here;
         div().w(fit_w(640.)).max_h(crate::ui::overlays::ov_max(680.)).bg(t.modal).border_1().border_color(t.bd2).rounded(px(16.)).shadow_lg().flex().flex_col().overflow_hidden()
             .child(div().h(px(50.)).flex_none().flex().items_center().gap(px(10.)).px(px(16.)).border_b_1().border_color(t.bd).child(icon("database", 16., t.blue)).child(div().flex_1().font_weight(FontWeight::SEMIBOLD).child(if editing { "Edit connection" } else { "Add a database connection" })).child(kbd(t, "esc")))
             .child(div().id("dbdlg-body").flex_1().min_h_0().overflow_y_scroll().px(px(18.)).py(px(10.)).flex().flex_col()
                 .child(line("Database", seg!("dbe", [(Engine::Mariadb, "MariaDB", true), (Engine::Mysql, "MySQL", true), (Engine::Postgres, "PostgreSQL", true), (Engine::Oracle, "Oracle", true)], engine, |d: &mut ConnDlg, v| d.engine = v)))
-                .when(engine == Engine::Oracle, |d| d.child(div().pl(px(140.)).pb(px(4.)).text_size(px(12.)).text_color(t.fa).child(if remote_project && !from_here { "Oracle uses Oracle's free Instant Client: the first connection downloads it on the other Mac (49 MB from oracle.com, checked to be signed by Oracle).".to_string() } else if crate::core::db::ora::client_installed() { "Oracle's Instant Client is ready on this Mac.".to_string() } else { format!("Oracle uses Oracle's free Instant Client: the first connection downloads it (49 MB from oracle.com, checked to be signed by Oracle) into {}.", crate::core::db::ora::client_dir().display()) })))
+                .when(engine == Engine::Oracle, |d| d.child(div().pl(px(140.)).pb(px(4.)).text_size(px(12.)).text_color(t.fa).child(if remote_project && !from_here { format!("Oracle uses Oracle's free Instant Client: the first connection downloads it on {there} (49 MB from oracle.com, checked to be signed by Oracle).") } else if crate::core::db::ora::client_installed() { "Oracle's Instant Client is ready here.".to_string() } else { format!("Oracle uses Oracle's free Instant Client: the first connection downloads it (49 MB from oracle.com, checked to be signed by Oracle) into {}.", crate::core::db::ora::client_dir().display()) })))
                 .child(line("Name", Input::new(&name).small().into_any_element()))
                 .child(line("Host · port", div().flex().gap(px(6.)).child(div().flex_1().child(Input::new(&host).small())).child(div().w(px(80.)).child(Input::new(&port).small())).into_any_element()))
                 .child(line("User", Input::new(&user).small().into_any_element()))
@@ -1124,7 +1123,7 @@ impl Workspace {
                         .child(div().pt(px(2.)).text_size(px(12.)).text_color(t.fa).child(if matches!(env, Env::Staging | Env::Prod) || commit == Some(false) { "Ask: Claude Code asks you each time. Auto: no question. Here Claude's changes still wait for your Commit." } else { "Ask: Claude Code asks you each time. Auto: no question, the change is saved at once." })) })
                 .child(div().mt(px(8.)).flex().flex_wrap().gap(px(16.)).py(px(4.))
                     .child(div().flex().items_center().gap(px(8.)).child(sw("dbglobal", global).on_click(cx.listener(|w, _, _, cx| { if let Some(d) = w.db.dlg.as_mut() { d.global = !d.global; } cx.notify(); }))).child(div().text_size(px(13.)).child("Show in every project")))
-                    .when(remote_project, |d| d.child(div().flex().items_center().gap(px(8.)).child(sw("dbhere", from_here).on_click(cx.listener(|w, _, _, cx| { if let Some(d) = w.db.dlg.as_mut() { d.from_here = !d.from_here; } cx.notify(); }))).child(div().text_size(px(13.)).child(if from_here { "Connect from: this Mac" } else { "Connect from: the other Mac" }))))))
+                    .when(remote_project, |d| d.child(div().flex().items_center().gap(px(8.)).child(sw("dbhere", from_here).on_click(cx.listener(|w, _, _, cx| { if let Some(d) = w.db.dlg.as_mut() { d.from_here = !d.from_here; } cx.notify(); }))).child(div().text_size(px(13.)).child(if from_here { "Connect from: this device".to_string() } else { format!("Connect from: {there}") }))))))
             .child(div().flex_none().flex().flex_wrap().items_center().gap(px(8.)).px(px(16.)).py(px(10.)).border_t_1().border_color(t.bd)
                 .child(div().relative().child(probe("dbdlg-test-result")).flex_1().min_w(px(160.)).text_size(px(12.5)).text_color(match &test { Some(Ok(_)) => t.green, Some(Err(_)) => t.red, None => t.fa }).child(if testing { "Testing…".to_string() } else { match &test { Some(Ok(s)) => s.clone(), Some(Err(e)) => e.clone(), None => String::new() } }))
                 .when(editing, |d| d.child(div().id("dbdlg-delete").relative().child(probe("dbdlg-delete")).child(ghost(t).text_color(t.red).child("Remove")).on_click(cx.listener(|w, _, _, cx| w.db_dlg_delete(cx)))))

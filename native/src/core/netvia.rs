@@ -240,7 +240,7 @@ fn proxy_online(v: &NetVia) -> Result<(), String> {
     // not run, never on this computer's network instead, and never "offline" while the window shows the machine online
     if in_engine() { return Err(format!("Needs {}'s network: open Tern to run it", shown(v))) }
     let link = crate::core::remote::link(&v.machine).map_err(|e| format!("{} cannot be reached: {e}", shown(v)))?;
-    if link.state().online() { Ok(()) } else { Err(format!("{} is offline: this project's network goes through it. It waits until it is back, or choose This computer in Project Settings", shown(v))) }
+    if link.state().online() { Ok(()) } else { Err(format!("{} is offline: this project's network goes through it. It waits until it is back, or choose This device in Project Settings", shown(v))) }
 }
 
 #[cfg(test)]

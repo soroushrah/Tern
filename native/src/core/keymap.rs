@@ -37,7 +37,7 @@ pub const DEFAULTS: &[(&str, &str, &[&str])] = &[
     ("Tern.InstallDependencies", "Install Dependencies", &[]), ("Tern.AddPackage", "Add Package…", &[]), ("Tern.RemovePackage", "Remove Package…", &[]),
     ("Tern.OutdatedPackages", "Check for Outdated Packages", &[]), ("Tern.Runtimes", "Runtimes…", &[]),
     // (0.9.1) files of another machine to this Mac (the selected rows, else the open file): as a browser, or asked where
-    ("Tern.DownloadToMac", "Download to This Mac", &[]), ("Tern.DownloadTo", "Download to…", &[]),
+    ("Tern.DownloadToMac", "Download Here", &[]), ("Tern.DownloadTo", "Download to…", &[]),
     // (0.9.1) the everyday editor actions of VS Code and JetBrains (ui/editx.rs); Tern classic gets IntelliJ's key where
     // IntelliJ has one and Tern had none (new actions only: no old key changes)
     ("ReopenClosedTab", "Reopen Closed Tab", &[]), ("Switcher", "Switcher (recently used tabs)", &["ctrl+tab", "ctrl+shift+tab"]), ("RecentLocations", "Recent Locations", &["meta+shift+e"]),

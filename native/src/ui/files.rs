@@ -219,12 +219,12 @@ impl Workspace {
         }
         // the other Mac's files: in Tern at once; for Finder they come to this Mac first
         self.files.clip = Some((paths.clone(), cut, -1));
-        self.flash(&format!("{} {n} item{}: bringing them to this Mac for Finder…", if cut { "Cut" } else { "Copied" }, if n == 1 { "" } else { "s" }), cx);
+        self.flash(&format!("{} {n} item{}: bringing them here for Finder…", if cut { "Cut" } else { "Copied" }, if n == 1 { "" } else { "s" }), cx);
         std::thread::spawn(move || {
             let dir = std::path::Path::new(&std::env::var("HOME").unwrap_or_default()).join(format!(".tern/clipboard/{}", crate::core::store::uid()));
             let _ = std::fs::create_dir_all(&dir);
             let srcs: Vec<(String, Option<String>)> = paths.iter().map(|p| (p.clone(), Some(xfer::base(p)))).collect();
-            let r = xfer::download(&srcs, &dir.to_string_lossy(), &|d, t| crate::core::remote::emit_db("files\u{1}progress".into(), Ok(json!({"what": "Bringing files to this Mac", "f": d as f64 / t as f64}))))
+            let r = xfer::download(&srcs, &dir.to_string_lossy(), &|d, t| crate::core::remote::emit_db("files\u{1}progress".into(), Ok(json!({"what": "Bringing files here", "f": d as f64 / t as f64}))))
                 .map(|_| { let local: Vec<String> = srcs.iter().map(|(_, n)| dir.join(n.as_ref().unwrap()).to_string_lossy().to_string()).collect(); crate::core::pasteboard::write_files(&local, None) });
             crate::core::remote::emit_db("files\u{1}copied".into(), r.map(|c| json!(c)));
         });
@@ -423,7 +423,7 @@ impl Workspace {
             if remote && !on_root {
                 let (q1, q2) = (paths.clone(), paths.clone());
                 col = col.child(sep())
-                    .child(act!("fm-download", "Download to This Mac", "", move |w, _, _, cx| w.download_here(q1.clone(), cx)))
+                    .child(act!("fm-download", "Download Here", "", move |w, _, _, cx| w.download_here(q1.clone(), cx)))
                     .child(act!("fm-downloadto", "Download to…", "", move |w, _, _, cx| w.download_to(q2.clone(), cx)));
             }
             col = col.when(!remote, |c| c.child(act!("fm-reveal", "Reveal in Finder", "", move |w, _, _, cx| { let _ = std::process::Command::new("/usr/bin/open").arg("-R").arg(&f4).status(); w.files.menu = None; cx.notify(); })))

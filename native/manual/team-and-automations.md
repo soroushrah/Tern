@@ -115,7 +115,7 @@ steps) in their own words. Text read from apps is passed to Claude as data, mark
 - Tern checks work that changed files; work that changed none (a review, a summary, an answer) is not checked and
   never sent back. The report goes to whoever handed the task out once the checks are done, with their result ("Tern's
   checks: all pass" / "1 of 2 fail … Look before approving") or why none ran ("not run (no files changed)", "none set
-  for this project", "not run (the project is on another Mac)"); during fix rounds only the last report goes. While
+  for this project", "not run (the project is on another machine)"); during fix rounds only the last report goes. While
   Tern checks, the worker reads "Tern checking its work", its manager "waiting for 1 report · Tern checking", and Now
   has a "Tern is checking" card; `tern_sessions` says it too. `tern_send` with wait_seconds answers once the checks are
   done, with their result (after Tern's fix rounds, the last one); when the wait ends first, the report comes as a
@@ -357,7 +357,7 @@ step ended do not). Every automation's Claude calls (checks, Decide, Act) are co
     the plan, the question card's question; a question with choices has them as buttons — answered right there:
     Allow / Deny / Approve, or Open; each automation's Ask me step with Go on / Stop.
   - **Working**: each running automation run with its step line; each working session of every project with where
-    it runs ("shop · this Mac"), its task, current action, time and cost; finished work Tern is checking.
+    it runs ("shop · this device"), its task, current action, time and cost; finished work Tern is checking.
   - **To review**: finished work of every project (what the Inbox was), one row each with where it ran, the files and
     Tern's checks (and the project's checks line with "Change"); tapping a row shows its project and opens it: what was
     asked, the report, the files, "VERIFIED BY TERN", Show changes, Approve and merge / Approve and commit / Approve,
@@ -408,7 +408,7 @@ step ended do not). Every automation's Claude calls (checks, Decide, Act) are co
   09:00" or "Mon 09:00".
 - New automation (0.10.0: the one way in; the left Ask box is gone): "Say what should happen and when.", a box for the
   words and "Set it up" (⌘↩: the project's "Agents setup" session asks, plans, builds, tests and shows it), and
-  "Step by step…" (the form, on This Mac's engine). Below it: "Ideas" with "Suggest more" (Claude looks at the project — how it builds, tests and ships — and at the app connectors it really has,
+  "Step by step…" (the form, on the background engine). Below it: "Ideas" with "Suggest more" (Claude looks at the project — how it builds, tests and ships — and at the app connectors it really has,
   keeps 3–5 ideas that fit with save_idea, and asks which to build; it builds nothing yet); the kept ideas (by the user
   or Claude: the title, the words, "shared in the project" for the project's ones, × removes it); "Examples" (built in, none
   needs a particular app: nightly review, failing CI on my pull requests → fixed, weekly dependency updates, flaky test
@@ -491,13 +491,13 @@ Claude runs there with this Mac's own Claude login, as in a chat.
   minutes it stops by itself. After Tern updates it restarts on the new version as soon as nothing runs in it.
 - A run's session shows in the project on this Mac with the other sessions (its folder is the engine's, so it runs
   there): open it, answer it, stop it as any chat. Open on a run's row shows that project and that session.
-- **Off:** Settings → General → "Run this Mac's tasks in the background" (On / Off). Off: New task of a project on
+- **Off:** Settings → General → "Run tasks in the background" (On / Off). Off: New task of a project on
   this Mac is a plain chat, and New automation makes the older kind that runs in the window. Off also pauses the
   engine's automations (On resumes them) and makes the sessions it ran this Mac's own again (a next message resumes
   them in the chat). (0.10.0) Off reaches the engine even when it is still starting or its link just dropped (it waits
   for it, up to a minute and a half), stops the sessions it still runs for this Mac's projects first ("Stopped N
   background sessions: they go on here"), and only then hands them back, so one conversation never runs twice. If the
-  engine does not answer, the window says so ("Tern's engine on this Mac did not answer…"). A task the engine cannot start (it does not answer) also becomes a plain chat, and says why.
+  engine does not answer, the window says so ("The background engine did not answer…"). A task the engine cannot start (it does not answer) also becomes a plain chat, and says why.
 - A task of a project on this Mac takes the project's checks along (To review → the checks line), so the engine
   runs them as a server runs its own.
 - The automations made in the window before (flows of steps) keep running in the window, listed under AUTOMATIONS.
@@ -523,7 +523,7 @@ goes out), a **card** (one piece of work, always the same shape: id, version, ti
   (N)**. To stop everything: **Pause all** (0.10.0: one switch, at the top of AUTOMATIONS, or above the machines'
   lists when the window has no automations of its own): it pauses this window's automations, This Mac's engine and
   every machine the user owns (no automation looks and no queued run starts until **Resume all**); its message says
-  where ("Paused: here, this Mac, Home Server") and names machines it could not reach ("not reached: …"). Claude: `tern_automate` (ops list, connector_save, connector_try, save, run, delete, runs, task) on the
+  where ("Paused: here, this device, Home Server") and names machines it could not reach ("not reached: …"). Claude: `tern_automate` (ops list, connector_save, connector_try, save, run, delete, runs, task) on the
   project's machine; what Claude saves is **Off** until the user turns it On (also when it changes one that was On).
 - Who may use what (a shared machine): a connector and an automation are their maker's; the machine's owner may use
   and change all. Another member can neither try a connector, nor use it in an automation, nor start an automation by

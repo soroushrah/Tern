@@ -39,11 +39,11 @@ impl Workspace {
         self.flash("Saved: its Claude sessions start again with it", cx);
         cx.notify();
     }
-    /// An account in a few words: (name, kind) — ("Work", "API key"), ("This computer's sign-in", "").
+    /// An account in a few words: (name, kind) — ("Work", "API key"), ("This device's sign-in", "").
     pub fn acct_short(&self, name: &str) -> (String, String) {
         // (0.10.0) the signed-in account itself when Tern has read it ("you@co.com (max)"): which account, not only where
-        if name.is_empty() { return ("This computer's sign-in".into(), self.remote.mac_signin.clone().filter(|w| w.contains('@')).unwrap_or_default()) }
-        match crate::core::claude_keys::get(name) { Some(k) if crate::core::claude_keys::is_token(&k) => (name.to_string(), "token".into()), Some(_) => (name.to_string(), "API key".into()), None => (name.to_string(), "not on this computer".into()) }
+        if name.is_empty() { return ("This device's sign-in".into(), self.remote.mac_signin.clone().filter(|w| w.contains('@')).unwrap_or_default()) }
+        match crate::core::claude_keys::get(name) { Some(k) if crate::core::claude_keys::is_token(&k) => (name.to_string(), "token".into()), Some(_) => (name.to_string(), "API key".into()), None => (name.to_string(), "not on this device".into()) }
     }
     pub fn proj_dlg_view(&self, t: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
         let n = self.remote.net_dlg.clone()?;
@@ -61,7 +61,7 @@ impl Workspace {
         let plain = |s: String| div().pt(px(6.)).child(s).into_any_element();
 
         // Runs on
-        let runs = plain(mname.clone().unwrap_or_else(|| "This computer".into()));
+        let runs = plain(mname.clone().unwrap_or_else(|| "This device".into()));
 
         // Account
         let account: AnyElement = if let Some(why) = (mid.is_none()).then(|| crate::core::accounts::project_sets_own(&p.root)).flatten() {
@@ -70,7 +70,7 @@ impl Workspace {
             let mut l = div().flex().flex_col();
             let (def_label, own_label) = match (&mid, &mname) {
                 (Some(id), Some(m)) => (self.saved.settings.remote_macs.iter().find(|x| &x.id == id).and_then(|x| crate::core::claude_keys::effective(&self.saved.settings, x)).map(|(k, _)| k).unwrap_or_else(|| format!("{m}'s sign-in")), format!("{m}'s sign-in")),
-                _ => (self.acct_short(&self.saved.settings.claude_local).0, "This computer's sign-in".into()),
+                _ => (self.acct_short(&self.saved.settings.claude_local).0, "This device's sign-in".into()),
             };
             l = l.child(radio("acct-p-same".into(), "Default".into(), def_label, key.is_none(), false).on_click(cx.listener(|w, _, _, cx| { if let Some(d) = w.remote.acct_dlg.as_mut() { d.1 = None; } cx.notify(); })));
             // (0.10.0) the default's own value is not listed again (a newcomer read it twice), unless it was chosen for itself
@@ -87,11 +87,11 @@ impl Workspace {
         // Network
         let blocked = n.v.as_ref().and_then(|v| self.remote.net_members.get(&v.machine)).is_some_and(|(on, owner)| !*owner && !*on);
         let network: AnyElement = if let Some(m) = &mname { plain(format!("{m}'s network")) } else {
-            let def = self.saved.settings.net_default.clone().filter(|d| !d.machine.is_empty()).map(|d| if d.name.is_empty() { crate::core::remote::short(&d.machine) } else { d.name }).unwrap_or_else(|| "This computer".into());
+            let def = self.saved.settings.net_default.clone().filter(|d| !d.machine.is_empty()).map(|d| if d.name.is_empty() { crate::core::remote::short(&d.machine) } else { d.name }).unwrap_or_else(|| "This device".into());
             let mut l = div().flex().flex_col();
             l = l.child(radio("net-same".into(), "Default".into(), def, n.v.is_none(), false).on_click(cx.listener(|w, _, _, cx| { if let Some(d) = w.remote.net_dlg.as_mut() { d.v = None; d.members = None; d.note = None; } cx.notify(); })));
             let here_on = n.v.as_ref().is_some_and(|v| v.machine.is_empty());
-            if here_on || self.saved.settings.net_default.as_ref().is_some_and(|d| !d.machine.is_empty()) { l = l.child(radio("net-here".into(), "This computer".into(), String::new(), here_on, false).on_click(cx.listener(|w, _, _, cx| { if let Some(d) = w.remote.net_dlg.as_mut() { d.v = Some(NetVia::default()); d.members = None; d.note = None; } cx.notify(); }))); }
+            if here_on || self.saved.settings.net_default.as_ref().is_some_and(|d| !d.machine.is_empty()) { l = l.child(radio("net-here".into(), "This device".into(), String::new(), here_on, false).on_click(cx.listener(|w, _, _, cx| { if let Some(d) = w.remote.net_dlg.as_mut() { d.v = Some(NetVia::default()); d.members = None; d.note = None; } cx.notify(); }))); }
             for (id, name, why, online) in self.net_machines() {
                 let on = n.v.as_ref().is_some_and(|v| v.machine == id);
                 let state = match (&why, online) { (Some(_), _) => "not allowed", (None, true) => "online", (None, false) => "not connected" };

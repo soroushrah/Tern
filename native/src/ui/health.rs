@@ -77,7 +77,7 @@ impl Workspace {
         let at = |t: &str| match &on { Some(m) => format!("{t} on {m}"), None => t.to_string() };
         let (title, body, main): (String, String, AnyElement) = match h {
             Health::Missing => (at("Claude Code isn't installed"),
-                "Tern's chat runs Claude Code, Anthropic's coding agent, on this Mac. Install it once (about a minute); Tern notices when it's ready.".into(),
+                "Tern's chat runs Claude Code, Anthropic's coding agent. Install it once (about a minute); Tern notices when it's ready.".into(),
                 btn("hc-install", "Install Claude Code", true).on_click(cx.listener(|w, _, _, cx| w.fix_claude("install", cx))).into_any_element()),
             Health::Old { version } => (at(&format!("Claude Code {version} is too old for Tern")),
                 format!("Tern needs Claude Code {} or newer. Updating keeps your sessions and settings.", claude_health::MIN_VERSION),

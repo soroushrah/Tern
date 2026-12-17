@@ -47,8 +47,8 @@ impl Workspace {
     fn dk_remote_mac(&self) -> Option<String> { self.project().and_then(|p| crate::core::remote::split(&p.root).map(|x| x.0.to_string())) }
     /// The places, in order: this Mac, the other Mac (a remote project's), servers.
     pub fn dk_places(&self) -> Vec<(String, String, String)> {
-        let mut v = vec![("here".to_string(), "This Mac".to_string(), "Colima, OrbStack or Docker Desktop".to_string())];
-        if let Some(mac) = self.dk_remote_mac() { let name = match self.remote.states.get(&mac) { Some(crate::core::remote::client::LinkState::Online { host, .. }) => host.clone(), _ => crate::core::remote::short(&mac) }; v.push(("mac".into(), name, "the other Mac (this remote project's)".into())); }
+        let mut v = vec![("here".to_string(), "This device".to_string(), "Colima, OrbStack or Docker Desktop".to_string())];
+        if let Some(mac) = self.dk_remote_mac() { let name = match self.remote.states.get(&mac) { Some(crate::core::remote::client::LinkState::Online { host, .. }) => host.clone(), _ => crate::core::remote::short(&mac) }; v.push(("mac".into(), name, "this project's machine".into())); }
         for s in self.dk_servers() { let sub = format!("ssh {}{}", if s.user.is_empty() { String::new() } else { format!("{}@", s.user) }, s.host); v.push((s.id.clone(), s.name.clone(), sub)); }
         v
     }
@@ -413,7 +413,7 @@ impl Workspace {
                 .child(line("User", Input::new(&user).small().into_any_element()))
                 .child(line("Password", Input::new(&pass).small().into_any_element()))
                 .child(line("Key", Input::new(&key).small().into_any_element()))
-                .child(div().pl(px(130.)).pt(px(4.)).text_size(px(12.)).text_color(t.fa).child("Tern runs docker on that server through this Mac's ssh: your ~/.ssh/config and keys work, or a password (kept in the Keychain). The server needs Docker, and your user must be allowed to use it.")))
+                .child(div().pl(px(130.)).pt(px(4.)).text_size(px(12.)).text_color(t.fa).child("Tern runs docker on that server through ssh from here: your ~/.ssh/config and keys work, or a password (kept in the Keychain). The server needs Docker, and your user must be allowed to use it.")))
             .child(div().flex_none().flex().flex_wrap().items_center().gap(px(8.)).px(px(16.)).py(px(10.)).border_t_1().border_color(t.bd)
                 .child(div().relative().child(probe("dkdlg-test-result")).flex_1().min_w(px(160.)).text_size(px(12.5)).text_color(match &test { Some(Ok(_)) => t.green, Some(Err(_)) => t.red, None => t.fa }).child(if testing { "Testing…".to_string() } else { match &test { Some(Ok(s)) => s.clone(), Some(Err(e)) => e.clone(), None => String::new() } }))
                 .when(editing, |d| d.child(div().id("dkdlg-delete").relative().child(probe("dkdlg-delete")).child(ghost(t).text_color(t.red).child("Remove")).on_click(cx.listener(|w, _, _, cx| w.dk_dlg_delete(cx)))))

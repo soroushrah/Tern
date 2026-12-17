@@ -24,7 +24,7 @@ impl Workspace {
     /// Download to This Mac: into the downloads folder (or asked, when Settings says so); never over a file there.
     pub fn download_here(&mut self, paths: Vec<String>, cx: &mut Context<Self>) {
         self.files.menu = None;
-        if paths.is_empty() { self.flash("Nothing to download: these files are on this Mac already", cx); return }
+        if paths.is_empty() { self.flash("Nothing to download: these files are here already", cx); return }
         if self.saved.settings.download_ask { self.download_to(paths, cx); return }
         let dir = self.download_dir();
         let plan = downloads::plan(&paths, &dir);
@@ -33,7 +33,7 @@ impl Workspace {
     /// Download to…: where, asked each time (a name for one file; a folder for several or a folder).
     pub fn download_to(&mut self, paths: Vec<String>, cx: &mut Context<Self>) {
         self.files.menu = None;
-        if paths.is_empty() { self.flash("Nothing to download: these files are on this Mac already", cx); return }
+        if paths.is_empty() { self.flash("Nothing to download: these files are here already", cx); return }
         let start = std::path::PathBuf::from(self.download_dir());
         if paths.len() == 1 && !self.dl_is_dir(&paths[0]) {
             let src = paths[0].clone();
