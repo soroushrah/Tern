@@ -10151,6 +10151,34 @@ fn terminal_tabs_come_back_after_a_restart(cx: &mut TestAppContext) {
     assert_eq!(kept, 2, "a new shell tab is kept too");
 }
 
+/// (0.11.1) Connections the project names elsewhere (a DATABASE_URL in .env) are offered as Import (N) in the Databases
+/// panel and come in without their password; a project folder that moved takes its connections along.
+#[gpui_kit::test]
+fn databases_are_imported_and_follow_a_moved_folder(cx: &mut TestAppContext) {
+    let st = db_state(json!([]));
+    let root = st["projects"][0]["root"].as_str().unwrap().to_string();
+    std::fs::write(std::path::Path::new(&root).join(".env"), "DATABASE_URL=mysql://shop:pw@127.0.0.1:3310/shop\n").unwrap();
+    let (h, ws) = open(cx, st);
+    frame(cx, h);
+    cx.update(|cx| ws.update(cx, |w, cx| w.open_db(cx)));
+    frame(cx, h);
+    let offered = drawn("db-import");
+    click(cx, h, "db-import"); frame(cx, h);
+    let got = cx.read(|cx| ws.read(cx).db_conns().into_iter().find(|c| c.port == 3310));
+    let _ = std::fs::remove_file(std::path::Path::new(&root).join(".env"));
+    assert!(offered, "Import (1) is offered");
+    let c = got.expect("imported");
+    assert_eq!((c.user.as_str(), c.database.as_str()), ("shop", "shop"));
+    // a folder that moved: the store's entry under its old path follows it
+    let mut store = crate::core::db::store::DbStore::default();
+    store.put(Some("/gone/away/shop"), c.clone());
+    assert_eq!(store.moved_from(&root).as_deref(), if root.rsplit('/').next() == Some("shop") { Some("/gone/away/shop") } else { None });
+    let mut s2 = crate::core::db::store::DbStore::default(); s2.put(Some("/gone/old/proj-x"), c.clone());
+    assert_eq!(s2.moved_from("/new/place/proj-x").as_deref(), Some("/gone/old/proj-x"));
+    s2.rekey("/gone/old/proj-x", "/new/place/proj-x");
+    assert_eq!(s2.conns("/new/place/proj-x").len(), 1, "its connections follow it");
+}
+
 /// (0.11.1) A table's cell can be set to NULL from its right-click menu (as DBeaver, DataGrip and TablePlus): an edit
 /// that waits for Submit, written as NULL.
 #[gpui_kit::test]

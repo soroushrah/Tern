@@ -190,6 +190,24 @@ impl Workspace {
     /// Nothing to show in the middle: no tab of this project, or the tabs hidden.
     pub fn db_mid_empty(&self) -> bool { self.db.hide_tabs || self.db_visible().is_empty() }
     pub fn open_db(&mut self, cx: &mut Context<Self>) { self.center = crate::ui::shell::Center::Database; cx.notify(); }
+    /// (0.11.1) Connections the project names elsewhere that are not here yet (local projects; read when asked, cheap).
+    fn db_found_list(&self) -> Vec<(String, DbConn)> {
+        let Some(p) = self.project().filter(|p| !crate::core::remote::is_remote(&p.root)) else { return vec![] };
+        let have = self.db_conns();
+        crate::core::db::found::found_cached(&p.root).into_iter().filter(|(_, c)| !have.iter().any(|h| h.host == c.host && h.port == c.port && h.database == c.database && h.user == c.user)).collect()
+    }
+    fn db_found_new(&self) -> Option<usize> { let n = self.db_found_list().len(); (n > 0).then_some(n) }
+    /// Bring them in, in this project (each with its source in the name's place it came from); their passwords are typed
+    /// once, in each one's ⋯ (Keychain).
+    pub fn db_import(&mut self, cx: &mut Context<Self>) {
+        let Some(root) = self.project().map(|p| p.root.clone()) else { return };
+        let list = self.db_found_list();
+        let n = list.len();
+        for (_, c) in list { self.db_store_edit(false, serde_json::json!({"op": "put", "conn": c, "folder": root.clone()})); }
+        self.persist();
+        self.flash(&format!("Imported {n} connection{}: type each one's password once (⋯)", if n == 1 { "" } else { "s" }), cx);
+        cx.notify();
+    }
 
     pub fn db_toggle_conn_pub(&mut self, id: &str, cx: &mut Context<Self>) { self.db_toggle_conn(id, cx) }
     fn db_toggle_conn(&mut self, id: &str, cx: &mut Context<Self>) {
@@ -658,6 +676,10 @@ impl Workspace {
                 .when(!conns.is_empty(), |d| d.child(div().id("db-new-sql").relative().child(probe("db-new-sql")).flex_none().cursor_pointer().h(px(26.)).px(px(9.)).flex().items_center().gap(px(4.)).rounded(px(7.)).bg(t.clay).text_color(t.on_clay).text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD).child(icon("term", 12., t.on_clay)).child("SQL")
                     .tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("New SQL console").build(window, cx))
                     .on_click(cx.listener(|w, _, window, cx| w.db_new_console(window, cx)))))
+                // (0.11.1) connections the project names elsewhere (.env, DataGrip, DBeaver), brought in at once
+                .when_some(self.db_found_new(), |d, n| d.child(div().id("db-import").relative().child(probe("db-import")).flex_none().cursor_pointer().h(px(26.)).px(px(9.)).flex().items_center().rounded(px(7.)).bg(t.chip).text_size(px(12.5)).hover(|s| s.bg(t.hover)).child(format!("Import ({n})"))
+                    .tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("From .env, DataGrip or DBeaver (passwords are typed once here)").build(window, cx))
+                    .on_click(cx.listener(|w, _, _, cx| w.db_import(cx)))))
                 .child(div().id("db-add").relative().child(probe("db-add")).flex_none().cursor_pointer().h(px(26.)).px(px(9.)).flex().items_center().gap(px(4.)).rounded(px(7.)).bg(t.chip).text_size(px(12.5)).hover(|s| s.bg(t.hover)).child(icon("plus", 12., t.mu)).child("Add")
                     .on_click(cx.listener(|w, _, window, cx| w.db_open_dialog(None, window, cx)))))
             .when_some(self.db.search.clone(), |d, s| d.child(div().px(px(10.)).py(px(8.)).border_b_1().border_color(t.bd).child(Input::new(&s).small())))

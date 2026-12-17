@@ -362,6 +362,8 @@ impl Workspace {
         for p in self.saved.projects.iter_mut().filter(|p| crate::core::remote::is_remote(&p.root) && p.net.is_some()) { p.net = None; }
         self.net_sync(); // (0.9.6) the projects' networks, for the engines, databases, pages and terminals
         let Some(p) = self.project().cloned() else { return };
+        // (0.11.1) a project folder that moved: its database connections, consoles and bookmarks follow it
+        if !crate::core::remote::is_remote(&p.root) { if let Some(old) = self.db.store.moved_from(&p.root) { let (o2, r2) = (old.clone(), p.root.clone()); let _ = crate::core::db::store::update_at(&self.db.store_path, |st| st.rekey(&o2, &r2)); self.db_refresh_store(); self.toast = Some(format!("Its databases followed the project from {old}").into()); } }
         self.fs_watch(&p.root);
         self.tree.load(&p.root);
         for (d, open) in &p.expanded { if *open { self.tree.load(d); } }

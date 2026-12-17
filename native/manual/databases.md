@@ -38,6 +38,14 @@ Tern has a built-in database client for MariaDB, MySQL, PostgreSQL and Oracle, d
   A connection that opens on another machine (a project there) never keeps a machine choice it does not show.
 - "Environment": local / dev / staging / prod. "Commit": "By environment" / "Auto" / "Manual". The line under it shows "Now: auto|manual commit", plus "· Claude's changes always wait for your Commit here" on staging and prod.
 - "WHAT CLAUDE MAY DO HERE": switches "See the schema" (default on) and "Read data" (default off); three-way "Change data" and "Change the schema": "Off" / "Ask" / "Auto" (default Off).
+- (0.11.1) **Import (N)** in the panel's header (a project on this device): connections the project already names
+  elsewhere and Tern does not have yet: a `DATABASE_URL` (or `…_DATABASE_URL`) in `.env`, `.env.local` or
+  `.env.development` (mysql://, mariadb://, postgres://), DataGrip's `.idea/dataSources.xml`, DBeaver's
+  `.dbeaver/data-sources.json`. A tap brings them all into this project ("Imported N connections: type each one's
+  password once (⋯)"); their passwords are never read from those files.
+- (0.11.1) A project folder that moved (renamed, or the repository cloned again elsewhere) takes its connections,
+  consoles and bookmarks along: the one folder Tern kept them for that is gone and has the same name ("Its databases
+  followed the project from <old path>"); two such folders: nothing is guessed.
 - "Show in every project": the connection becomes global (listed in every project). Remote projects only (0.11.1, first row, a choice): **Opens on** [<the project's machine>] [This device] (was the switch "Connect from: …" at the bottom). Under it, in grey, where the connection is kept: "Kept on Studio · project shop" (or "every project"; a copy made here: "Kept on this device"). "Through <machine>" in Connect shows only for a connection that opens on this device (one that opens on the other machine uses that machine's network or SSH). Editing one kept on another machine: **Copy to this device** keeps a copy here for every project, named "<name> (copy)" (its password is not copied: type it once in the copy).
 - Footer: "Test" (a temporary connection with what is typed, closed after; green "Connected · N database(s)" or the error), "Save" ("A host is needed" if empty; flash "Saved <name>"; the connection is disconnected so it reconnects with the new settings), "Remove" (edit only: deletes the connection, its Keychain passwords and its tabs at once, no question).
 - A per-connection list of tables / "table.column" hidden from Claude exists and is honoured by Claude's tools, but there is no UI to edit it.
