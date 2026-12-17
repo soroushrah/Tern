@@ -30,7 +30,7 @@ Every Claude session Tern starts has Tern's tools (named `mcp__tern-db__…`). T
 - "Window N" chip in a second or later Tern window (see topic app, New Window).
 - Project tabs: color dot, a globe for projects on another Mac (colored by connection state), name. Click switches project (reloads tree and git). The active tab has an × that closes the project. Drag a project tab onto another to reorder. Right-click a project tab → Rename… to rename it (0.9.3: double-click no longer renames; it only switches, like a click): only the label changes (Enter keeps it, Escape cancels, an empty name gives back the folder's name); databases, web pages, sessions, runtimes and settings stay with the project's folder. A renamed tab shows its folder on hover; right-click → "Use the folder's name" undoes it. Right-click → Close project closes it.
 - "+": folder picker; adds the folder as a project (or switches to it if open).
-- Globe ("Connect to a Mac…"): opens the Connect dialog if no Macs are saved, else a menu of known Macs (topic remote).
+- Globe ("Connect to a machine…"): opens the Connect dialog if no Macs are saved, else a menu of known Macs (topic remote).
 - Green ▶ (Run): opens the Run tasks list (topic run).
 - Search pill "Search everywhere ⇧⇧": opens Search Everywhere (topic search).
 
@@ -52,7 +52,7 @@ Top to bottom:
 
 ## Status bar
 
-Left to right: a chip with Macs connected to this one (remote access); ☕ keep-awake ("Awake", or "Awake · Mac connected"; click toggles, topic app); branch icon and branch name; "clean" or "N changed"; pulsing "N Claude working" for the active project; "RAM N%" while local Run tasks run or wait (amber above 80 %, red above 92 %); a spinner "N running · M queued" (click shows the terminal); the language server of the open file (green dot running, amber "· starting", red when missing or failed; "· install" when missing, and clicking it installs; otherwise clicking opens Settings; 0.9.1: "· setting up…" with a "Cancel" button beside it while it is set up, which stops the set-up); the update chip (topic app); then on the right "Ln X, Col Y", "UTF-8" and the language name (PHP, Blade, TypeScript, JavaScript, Python, Rust, JSON, Markdown, YAML, SQL, CSS, HTML, TOML, Shell, Env, XML, Vue, Lock; Java, Kotlin, Properties; everything else shows "Text"). Short messages ("toasts") appear in green at the right for about 2.4 seconds.
+Left to right: a chip with Macs connected to this one (remote access); ☕ keep-awake ("Awake", or "Awake · connected"; click toggles, topic app); branch icon and branch name; "clean" or "N changed"; pulsing "N Claude working" for the active project; "RAM N%" while local Run tasks run or wait (amber above 80 %, red above 92 %); a spinner "N running · M queued" (click shows the terminal); the language server of the open file (green dot running, amber "· starting", red when missing or failed; "· install" when missing, and clicking it installs; otherwise clicking opens Settings; 0.9.1: "· setting up…" with a "Cancel" button beside it while it is set up, which stops the set-up); the update chip (topic app); then on the right "Ln X, Col Y", "UTF-8" and the language name (PHP, Blade, TypeScript, JavaScript, Python, Rust, JSON, Markdown, YAML, SQL, CSS, HTML, TOML, Shell, Env, XML, Vue, Lock; Java, Kotlin, Properties; everything else shows "Text"). Short messages ("toasts") appear in green at the right for about 2.4 seconds.
 
 ## Projects
 
@@ -93,7 +93,7 @@ Default keys of Tern classic; the VS Code, JetBrains, Sublime Text and Zed prese
 
 ## The menu bar
 
-Besides the Tern menu (About, updates, Settings…, New Window, Keep Mac Awake, Quit; topic app) the menu bar has File ("New Tab" ⌘T, "Open Location…" ⌘L, "Close Tab" ⌘W), Edit ("Undo", "Redo", "Cut", "Copy", "Paste", "Select All", "Find…" ⌘F), View (0.9.1: "Split Right", "Split Down", "Move Tab to Other Group", "Close Group", "Hide All Panels (zen)", "Toggle Project Panel"; "Reload Page" ⌘R), History ("Back" ⌘[, "Forward" ⌘]) and Bookmarks ("Add Bookmark…" ⌘D), as in Safari. New Tab, Open Location, Reload Page, Back, Forward and Add Bookmark are for the Web panel (topic web); Close Tab closes the file tab, or the page tab in the Web panel; Find… finds in the file, the web page or the Claude conversation. A Project menu (0.8.5) has "Run Tasks…", "Install Dependencies", "Add Package…", "Remove Package…", "Check for Outdated Packages" and "Runtimes…" (topic run).
+Besides the Tern menu (About, updates, Settings…, New Window, Keep Awake, Quit; topic app) the menu bar has File ("New Tab" ⌘T, "Open Location…" ⌘L, "Close Tab" ⌘W), Edit ("Undo", "Redo", "Cut", "Copy", "Paste", "Select All", "Find…" ⌘F), View (0.9.1: "Split Right", "Split Down", "Move Tab to Other Group", "Close Group", "Hide All Panels (zen)", "Toggle Project Panel"; "Reload Page" ⌘R), History ("Back" ⌘[, "Forward" ⌘]) and Bookmarks ("Add Bookmark…" ⌘D), as in Safari. New Tab, Open Location, Reload Page, Back, Forward and Add Bookmark are for the Web panel (topic web); Close Tab closes the file tab, or the page tab in the Web panel; Find… finds in the file, the web page or the Claude conversation. A Project menu (0.8.5) has "Run Tasks…", "Install Dependencies", "Add Package…", "Remove Package…", "Check for Outdated Packages" and "Runtimes…" (topic run).
 
 ## Escape and popups
 

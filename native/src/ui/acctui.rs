@@ -14,13 +14,13 @@ use gpui_kit::{div, AnyElement, Context, FontWeight, SharedString, Window};
 impl Workspace {
     /// A key or token in words: "Work (API key)", "Personal (token: no claude.ai connectors)".
     pub fn acct_words(&self, name: &str) -> String {
-        // (0.10.0) which account, when Tern has read it: "you@co.com (max)" (it said only "This computer's sign-in")
-        if name.is_empty() { return self.remote.mac_signin.clone().filter(|w| w.contains('@')).unwrap_or_else(|| "This computer's sign-in".into()) }
-        match crate::core::claude_keys::get(name) { Some(k) if crate::core::claude_keys::is_token(&k) => format!("{name} (token: no claude.ai connectors)"), Some(_) => format!("{name} (API key)"), None => format!("{name} (not saved on this Mac)") }
+        // (0.10.0) which account, when Tern has read it: "you@co.com (max)" (it said only "This device's sign-in")
+        if name.is_empty() { return self.remote.mac_signin.clone().filter(|w| w.contains('@')).unwrap_or_else(|| "This device's sign-in".into()) }
+        match crate::core::claude_keys::get(name) { Some(k) if crate::core::claude_keys::is_token(&k) => format!("{name} (token: no claude.ai connectors)"), Some(_) => format!("{name} (API key)"), None => format!("{name} (not saved here)") }
     }
     /// (0.9.10) The three answers of a project in one line: where it runs, its network, its Claude account.
     pub fn project_summary(&self, p: &crate::core::store::Project) -> String {
-        let runs = match crate::core::remote::split(&p.root) { Some((id, _)) => self.saved.settings.remote_macs.iter().find(|m| m.id == id).map(|m| m.name.clone()).unwrap_or_else(|| "another machine".into()), None => "this computer".into() };
+        let runs = match crate::core::remote::split(&p.root) { Some((id, _)) => self.saved.settings.remote_macs.iter().find(|m| m.id == id).map(|m| m.name.clone()).unwrap_or_else(|| "another machine".into()), None => "this device".into() };
         let net = match crate::core::remote::split(&p.root) { Some(_) => format!("{runs}'s"), None => self.net_of(p).0 };
         format!("Runs on {runs} · network: {net} · account: {}", self.acct_of(p))
     }
@@ -83,7 +83,7 @@ impl Workspace {
         let chip = |id: String, label: String, sel: bool| div().id(SharedString::from(id.clone())).cursor_pointer().relative().child(probe(id)).h(px(28.)).px(px(10.)).flex().items_center().rounded(px(8.)).text_size(px(12.5)).when(sel, |d| d.bg(t.clay).text_color(t.on_clay)).when(!sel, |d| d.bg(t.chip).hover(|s| s.bg(t.hover))).child(label);
         out.push(div().pt(px(6.)).text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).child("Account").into_any_element());
         // this Mac's own sign-in
-        out.push(row("This computer's sign-in", self.remote.mac_signin.clone().unwrap_or_default(), b("acct-signin".into(), "Sign in / Switch").on_click(cx.listener(|w, _, _, cx| { w.overlay = None; w.remote.mac_signin = None; w.fix_claude("signin", cx); })).into_any_element()).into_any_element());
+        out.push(row("This device's sign-in", self.remote.mac_signin.clone().unwrap_or_default(), b("acct-signin".into(), "Sign in / Switch").on_click(cx.listener(|w, _, _, cx| { w.overlay = None; w.remote.mac_signin = None; w.fix_claude("signin", cx); })).into_any_element()).into_any_element());
         // (0.9.10) the same account as a token, for other machines: Claude Code's own `claude setup-token`
         out.push(row("Make a token from it", "For other machines or projects. A token gets no claude.ai connectors.".into(),
             b("acct-mktoken".into(), "Make token").on_click(cx.listener(|w, _, _, cx| w.acct_make_token(cx))).into_any_element()).into_any_element());
@@ -91,7 +91,7 @@ impl Workspace {
         let keys = self.saved.settings.claude_keys.clone();
         for (i, name) in keys.iter().enumerate() {
             let mut used: Vec<String> = vec![];
-            if self.saved.settings.claude_local == *name { used.push("projects on this computer (default)".into()); }
+            if self.saved.settings.claude_local == *name { used.push("projects on this device (default)".into()); }
             if self.saved.settings.claude_default == *name { used.push("other machines (default)".into()); }
             used.extend(self.saved.settings.remote_macs.iter().filter(|m| m.claude == *name).map(|m| m.name.clone()));
             let projects: Vec<String> = self.saved.projects.iter().filter(|p| p.claude_key.as_deref() == Some(name.as_str())).map(|p| p.name.clone()).collect();
@@ -116,7 +116,7 @@ impl Workspace {
         // the default for projects on this computer
         let local = self.saved.settings.claude_local.clone();
         let mut ctl = div().flex().flex_wrap().items_center().gap(px(6.))
-            .child(chip("acct-def-mac".into(), "This computer's sign-in".into(), local.is_empty()).on_click(cx.listener(|w, _, _, cx| { w.saved.settings.claude_local.clear(); let p = w.acct_default_users(); w.acct_changed(p, cx); })));
+            .child(chip("acct-def-mac".into(), "This device's sign-in".into(), local.is_empty()).on_click(cx.listener(|w, _, _, cx| { w.saved.settings.claude_local.clear(); let p = w.acct_default_users(); w.acct_changed(p, cx); })));
         for (i, name) in keys.iter().enumerate() { let n2 = name.clone(); ctl = ctl.child(chip(format!("acct-def-{i}"), name.clone(), &local == name).on_click(cx.listener(move |w, _, _, cx| { w.saved.settings.claude_local = n2.clone(); let p = w.acct_default_users(); w.acct_changed(p, cx); }))); }
         out.push(row("Projects here use", String::new(), ctl.into_any_element()).into_any_element());
         // projects with their own account
@@ -126,7 +126,7 @@ impl Workspace {
         out
     }
     /// (0.9.10) `claude setup-token` in a terminal tab here; the token it prints is saved (never shown, never logged) as
-    /// "This computer's account (token)". The tab stays for the person to see what happened.
+    /// "This device's account (token)". The tab stays for the person to see what happened.
     pub fn acct_make_token(&mut self, cx: &mut Context<Self>) {
         self.overlay = None;
         let claude = crate::backend::claude_bin();
@@ -144,7 +144,7 @@ impl Workspace {
                     None => return, // the tab was closed
                     Some(None) => continue,
                     Some(Some(tok)) if tok != last => { last = tok; continue }
-                    Some(Some(tok)) => { let _ = w.update(cx, |w, cx| { let name = "This computer's account (token)"; match crate::core::claude_keys::add(&mut w.saved.settings, name, &tok) { Ok(()) => { w.persist(); w.keys_changed(cx); w.flash(&format!("Saved as \"{name}\": choose it in Settings → Claude → Account, a project's Claude account…, or for another machine"), cx); } Err(e) => w.flash(&e, cx) } }); return }
+                    Some(Some(tok)) => { let _ = w.update(cx, |w, cx| { let name = "This device's account (token)"; match crate::core::claude_keys::add(&mut w.saved.settings, name, &tok) { Ok(()) => { w.persist(); w.keys_changed(cx); w.flash(&format!("Saved as \"{name}\": choose it in Settings → Claude → Account, a project's Claude account…, or for another machine"), cx); } Err(e) => w.flash(&e, cx) } }); return }
                 }
             }
         }).detach();

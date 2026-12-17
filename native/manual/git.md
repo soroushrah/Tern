@@ -47,7 +47,7 @@ As in JetBrains, Tern keeps versions of every file of a project, git or not, on 
 - Left: the changed files with +N / −N; click one to focus it (the others fold).
 - "Side by side" / "Unified" switches the diff layout (unified by default).
 - Empty: "No changes" / "The working tree matches HEAD."
-- In a project on another Mac the diff is made on that Mac ("Reading the changes on the other Mac…"), and revert / reject / stage / commit run there.
+- In a project on another Mac the diff is made on that Mac ("Reading the changes…"), and revert / reject / stage / commit run there.
 
 ## Review actions (working tree vs HEAD)
 
@@ -73,7 +73,7 @@ As in JetBrains, Tern keeps versions of every file of a project, git or not, on 
 ## Git sounds
 
 Settings → Sounds has three rows, each with the chosen sound's name or "None", "▶" (play), "✕" (remove) and "Choose…":
-- "Push": "when a push leaves this Mac: by Claude, Tern's terminal or any other app".
+- "Push": "When a push is sent" (by Claude, Tern's terminal or any other app).
 - "New tag": "when a tag is made here (tags that come with a fetch or pull stay silent)".
 - "Merge request": "when Claude opens a pull or merge request (gh pr create, glab mr create)".
 

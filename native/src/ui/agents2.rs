@@ -368,7 +368,7 @@ impl Workspace {
         // this Mac's engine: the project on this Mac, with the run's session in it
         if crate::core::remote::localengine::is_engine(machine) {
             let pid = self.saved.projects.iter().filter(|p| !crate::core::remote::is_remote(&p.root) && (root == p.root || root.starts_with(&format!("{}/", p.root.trim_end_matches('/'))))).max_by_key(|p| p.root.len()).map(|p| p.id.clone());
-            let Some(pid) = pid else { self.flash("Open that project on this Mac first (File → Open)", cx); return };
+            let Some(pid) = pid else { self.flash("Open that project here first (File → Open)", cx); return };
             self.switch_project(&pid);
             let er = crate::core::remote::join(machine, &self.project().map(|p| p.root.clone()).unwrap_or_default());
             self.remote.synced.remove(&er);

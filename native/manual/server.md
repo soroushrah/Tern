@@ -18,7 +18,7 @@ is the Tern app started as `Tern --server`.
 
 ## Installing from Tern over SSH (0.6.7)
 
-- Tern → globe → "Connect to a Mac or server…" → "No Tern Server there yet? Install it over SSH…": type the server as
+- Tern → globe → "Connect to a machine…" → "No Tern Server there yet? Install it over SSH…": type the server as
   `user@host`, `user@host:port`, `user@host -p port` or a name from `~/.ssh/config`, then "Install and connect". Tern
   runs the one-line install above there with this Mac's own `ssh` (your keys, ssh-agent and `~/.ssh/config`, as VS
   Code's Remote-SSH does), shows its progress, reads the pairing string it prints and connects by itself; a private
@@ -69,7 +69,7 @@ is the Tern app started as `Tern --server`.
   a QR code. The code is valid for 10 minutes, works for one device (two knocking at the same moment: one gets it), and
   ends after 5 wrong tries. Behind NAT (most cloud machines) set the address devices reach it at once:
   `tern-server address <public-host-or-IP>[:port]` (`auto` goes back to the machine's own address).
-- In Tern on the laptop: the globe in the project tab bar → "Connect to a Mac or server…" → paste the pairing string into
+- In Tern on the laptop: the globe in the project tab bar → "Connect to a machine…" → paste the pairing string into
   the first box (or the server's ID there and the code in the second box) → Connect. Then pick a folder on the server
   ("Open this folder"): it opens as a project.
 - A device not paired is refused at once: "This is a Tern Server: pair this device first. On the server run

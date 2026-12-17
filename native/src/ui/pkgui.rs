@@ -333,7 +333,7 @@ impl Workspace {
             let hint = match &x.current {
                 Some(c) => format!("{}{} · {}{}", if c.version.is_empty() { String::new() } else { format!("{} · ", c.version) }, c.path, if x.chosen.is_empty() { format!("Auto ({})", c.from) } else { "chosen for this project".into() }, if x.wants.is_empty() { String::new() } else { format!(" · the project asks for {} ({})", x.wants, x.wants_from) }),
                 None if !x.chosen.is_empty() => format!("The chosen {} is not there any more: {}", x.name, x.chosen),
-                None => format!("Not found {}{}", if remote { "on that machine" } else { "on this Mac" }, if x.wants.is_empty() { String::new() } else { format!(" · the project asks for {} ({})", x.wants, x.wants_from) }),
+                None => format!("Not found {}{}", if remote { "on that machine" } else { "here" }, if x.wants.is_empty() { String::new() } else { format!(" · the project asks for {} ({})", x.wants, x.wants_from) }),
             };
             let auto_on = x.chosen.is_empty();
             let mut chips = div().flex().flex_wrap().items_center().gap(px(4.)).p(px(2.)).rounded(px(9.)).bg(t.island2);
@@ -361,7 +361,7 @@ impl Workspace {
                             .on_click(cx.listener(move |w, _, _, cx| { if cmd.is_empty() { cx.open_url(&url); } else { w.overlay = None; w.pkg_run(&label, &cmd, cx); if let Some(r) = w.project().map(|p| p.root.clone()) { w.pkg.rt.remove(&r); } } })))) })
                 .into_any_element());
         }
-        if !absent.is_empty() { out.push(div().py(px(8.)).text_size(px(12.5)).text_color(t.fa).child(format!("Not used by this project and not found {}: {}", if remote { "on that machine" } else { "on this Mac" }, absent.join(", "))).into_any_element()); }
+        if !absent.is_empty() { out.push(div().py(px(8.)).text_size(px(12.5)).text_color(t.fa).child(format!("Not used by this project and not found {}: {}", if remote { "on that machine" } else { "here" }, absent.join(", "))).into_any_element()); }
         out
     }
     /// The path box of a runtime (Enter or leaving it saves; empty: Auto). One function per kind: Settings' boxes

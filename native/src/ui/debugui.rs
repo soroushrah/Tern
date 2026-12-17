@@ -550,7 +550,7 @@ impl Workspace {
             let b = self.dbg_state().and_then(|s| s.bps.iter().find(|b| b.path == path && b.line == line).cloned());
             let item = |id: &str, label: String| div().id(SharedString::from(id.to_string())).relative().child(probe(id.to_string())).flex().items_center().px(px(10.)).h(px(30.)).rounded(px(6.)).text_size(px(13.)).text_color(t.tx).cursor_pointer().hover(|s| s.bg(t.clay).text_color(t.on_clay)).child(label);
             let (p1, p2, p3, p4, p5) = (path.clone(), path.clone(), path.clone(), path.clone(), path.clone());
-            let mut m = div().absolute().occlude().left(at.x).top(at.y).w(px(230.)).p(px(4.)).flex().flex_col().rounded(px(10.)).bg(t.modal).border_1().border_color(t.bd2).shadow_lg()
+            let mut m = div().occlude().w(px(230.)).p(px(4.)).flex().flex_col().rounded(px(10.)).bg(t.modal).border_1().border_color(t.bd2).shadow_lg()
                 .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .child(div().px(px(10.)).py(px(4.)).text_size(px(12.)).text_color(t.fa).child(format!("{}:{line}", short(&path))))
                 .child(item("dbgm-toggle", if b.is_some() { "Remove Breakpoint".into() } else { "Add Breakpoint".into() }).on_click(cx.listener(move |w, _, _, cx| { w.dbg.menu = None; w.debug_cmd("bp_toggle", json!({"path": p1, "line": line}), cx); })))
@@ -561,18 +561,18 @@ impl Workspace {
                 m = m.child(item("dbgm-enable", if on { "Disable Breakpoint".into() } else { "Enable Breakpoint".into() }).on_click(cx.listener(move |w, _, _, cx| { w.dbg.menu = None; w.debug_cmd("bp_set", json!({"path": p4, "line": line, "enabled": !on}), cx); })));
             }
             let _ = p5;
-            out.push(m.into_any_element());
+            out.push(popup_at(at, m));
         }
         if let Some(e) = &self.dbg.edit {
             let field = |label: &str, i: &Entity<InputState>| div().flex().flex_col().gap(px(4.)).child(div().text_size(px(12.)).text_color(t.mu).child(label.to_string())).child(Input::new(i).small());
-            out.push(div().id("dbg-bpedit").absolute().occlude().left(e.at.x).top(e.at.y).w(px(380.)).p(px(12.)).flex().flex_col().gap(px(10.)).rounded(px(12.)).bg(t.modal).border_1().border_color(t.bd2).shadow_lg()
+            out.push(popup_at(e.at, div().id("dbg-bpedit").occlude().w(px(380.)).p(px(12.)).flex().flex_col().gap(px(10.)).rounded(px(12.)).bg(t.modal).border_1().border_color(t.bd2).shadow_lg()
                 .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .child(div().relative().child(probe("dbg-bpedit")).font_weight(FontWeight::SEMIBOLD).child(format!("Breakpoint · {}:{}", short(&e.path), e.line)))
                 .child(field("Condition", &e.cond)).child(field("Hit count", &e.hit)).child(field("Log message (a logpoint: logs, never stops)", &e.log))
                 .child(div().flex().justify_end().gap(px(8.))
                     .child(ghost(t).id("dbg-bpedit-cancel").child("Cancel").on_click(cx.listener(|w, _, _, cx| { w.dbg.edit = None; cx.notify(); })))
                     .child(primary(t).id("dbg-bpedit-save").relative().child(probe("dbg-bpedit-save")).child("Save").on_click(cx.listener(|w, _, _, cx| w.debug_edit_save(cx)))))
-                .into_any_element());
+                ));
         }
         out
     }

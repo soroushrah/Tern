@@ -39,7 +39,7 @@ The Web panel shows web pages inside Tern (native macOS WebKit, Safari's engine)
 ## The page bar
 
 - Back, forward, reload (also ⌘[ / ⌘] / ⌘R, History → "Back" / "Forward", View → "Reload Page"), then the address bar.
-- Remote projects only: chip "Through <Mac name>" / "This Mac" (tooltip "Load this page through the other Mac (its localhost and network), or from this Mac"); per tab; switching rebuilds the page.
+- Remote projects only: chip "Through <machine name>" / "This device" (tooltip "Load this page through the other machine (its localhost and network), or from this device"); per tab; switching rebuilds the page.
 - "on save" chip (green when on; tooltip "Reload this page whenever you save a file"): per tab, off by default, not kept. It reloads this project's tabs that have it on after any file save in Tern (⌘S, Save All, saves before a run). Edits Claude writes to disk are not saves in Tern, so they do not trigger it: call web_reload after changing code.
 - "Desktop" / "Tablet" / "Phone": full width, 820 px or 390 px, centered. One setting for all tabs, not kept.
 - Red badge "N error(s)" when the page's console has errors (tooltip "Errors in the page's console (Claude can read them)"). Warnings are not counted.
@@ -67,13 +67,13 @@ The Web panel shows web pages inside Tern (native macOS WebKit, Safari's engine)
 ## Certificates
 
 - Your own machines load even with a self-signed or otherwise untrusted certificate: localhost, 127.0.0.1 (any loopback), ::1, 0.0.0.0, names ending in .local, .test, .localhost, .internal, .lan or .home.arpa, private network addresses (10.*, 172.16–31.*, 192.168.*, link-local 169.254.*, IPv6 fc00::/7 and fe80::/10), and the other Mac's localhost (localhost.tern).
-- Any other site whose certificate this Mac does not trust is not loaded; a card asks "This connection is not private": "<host>'s certificate is not trusted by this Mac (self-signed, expired, or for another name). Someone could be pretending to be this site. Visit it only if you know it, for example a server of your own." and "Your own machines (localhost, .local, .test, private network addresses) always load. What you allow here is remembered until Tern quits."
+- Any other site whose certificate this Mac does not trust is not loaded; a card asks "This connection is not private": "<host>'s certificate is not trusted (self-signed, expired, or for another name). Someone could be pretending to be this site. Visit it only if you know it, for example a server of your own." and "Your own machines (localhost, .local, .test, private network addresses) always load. What you allow here is remembered until Tern quits."
 - "Go back" closes the card (the page stays unloaded). "Visit this website" allows that host and reloads its tabs; it is remembered until Tern quits.
 - Certificates the Mac trusts load as usual, without a question.
 
 ## Pages through the other Mac (remote projects)
 
-- New tabs in a remote project load through the other Mac by default; the left panel says "Pages load through the other Mac: its localhost and its network. Change it per page in the bar above the page."
+- New tabs in a remote project load through the other Mac by default; the left panel says "Pages load through the other machine: its localhost and its network. Change it per page in the bar above the page."
 - How: one local proxy per remote Mac on 127.0.0.1, started on first use; each connection travels over Tern's encrypted link and is opened on the other Mac (names resolved there; its VPN and office network reachable). TCP only: pages and WebSockets.
 - WebKit never sends localhost to a proxy, so Tern loads `localhost`, 127.0.0.1, 0.0.0.0 and [::1] as `localhost.tern`, which the proxy maps to the other Mac's localhost. The address bar and Copy link still show `localhost`.
 - "Chrome" for such a tab starts a separate Chrome with its own profile `~/.tern/chrome-through-<short ID>` using the proxy (SOCKS5): "Opened in Chrome through <machine> (its own Chrome profile)".
@@ -82,7 +82,7 @@ The Web panel shows web pages inside Tern (native macOS WebKit, Safari's engine)
 
 - A project on this Mac whose network has "Web pages" through a machine (topic remote, "network"): pages of other hosts load through that machine, but `localhost` / 127.0.0.1 is still this Mac's, so a dev server started here (a Tern terminal, tern_run) opens here. The machine's own localhost is `localhost.tern` (for example `localhost.tern:3000`), and the address bar keeps that name. The left panel says "Pages load through the other machine; localhost stays this Mac's (localhost.tern: the machine's)."
 - "Chrome" for such a tab opens Chrome with that machine's proxy (the same separate profile), localhost again this Mac's.
-- Errors: the proxy answers 502 "The other Mac could not reach host:port (…)"; "not connected to the other Mac" when the link is down; an older Tern there: "The other Mac's Tern cannot load pages for this one yet (update it)".
+- Errors: the proxy answers 502 "The other machine could not reach host:port (…)"; "not connected to the other machine" when the link is down; an older Tern there: "Tern on the other machine cannot load pages for this one yet (update it)".
 - Saved pages of a remote project are kept on the other Mac (its databases.json); the list shows that Mac's folder pages, its every-project pages and this Mac's every-project pages. A new every-project page made there goes to the other Mac's list.
 
 ## Claude's web tools

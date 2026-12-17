@@ -112,7 +112,7 @@ async fn serve_http(mut s: tokio::net::TcpStream, link: super::client::Link) -> 
     let (host, port) = match hostport.rsplit_once(':') { Some((h, p)) if p.parse::<u16>().is_ok() => (h.trim_matches(|c| c == '[' || c == ']').to_string(), p.parse().unwrap()), _ => (hostport.clone(), if connect { 443 } else { 80 }) };
     let (mut send, mut recv) = match link.tunnel(&real_host(&host), port).await {
         Ok(x) => x,
-        Err(e) => { s.write_all(format!("HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nThe other Mac could not reach {host}:{port} ({e})\n").as_bytes()).await?; return Ok(()) }
+        Err(e) => { s.write_all(format!("HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nThe other machine could not reach {host}:{port} ({e})\n").as_bytes()).await?; return Ok(()) }
     };
     if connect && host.eq_ignore_ascii_case(LOCAL_ALIAS) {
         // the Web panel tunnels every page (plain http too): the request inside, read here, reaches the dev server as

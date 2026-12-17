@@ -81,8 +81,8 @@ fn install() -> Result<(), String> {
         std::fs::write(&p, plist).map_err(|e| e.to_string())?;
         let dom = format!("gui/{}", out("id", &["-u"]));
         let _ = ok("launchctl", &["bootout", &format!("{dom}/{LABEL}")]);
-        if !ok("launchctl", &["bootstrap", &dom, &p.to_string_lossy()]) { return Err("launchctl could not load the service (are you logged in to this Mac's desktop?)".into()) }
-        println!("Installed: Tern Server starts when you log in to this Mac, and runs without Tern's window.\nThe Mac must stay logged in (System Settings → Users & Groups → Automatic login, for a Mac used as a server).");
+        if !ok("launchctl", &["bootstrap", &dom, &p.to_string_lossy()]) { return Err("launchctl could not load the service (are you logged in to the desktop?)".into()) }
+        println!("Installed: Tern Server starts when you log in, and runs without Tern's window.\nStay logged in (System Settings → Users & Groups → Automatic login).");
         return Ok(())
     }
     if systemd_user() {
@@ -153,7 +153,7 @@ pub fn build_name() -> String { format!("linux-{}", std::env::consts::ARCH) }
 /// The newest Tern Server: checked against its SHA-256 and put in place of this program; then restarted (the service
 /// starts the new one; `interactive` says what happens). Err when there is nothing to do or it failed.
 pub fn update(interactive: bool) -> Result<(), String> {
-    if cfg!(target_os = "macos") { return Err("On a Mac, Tern Server is the Mac app: it updates with it (Tern → Check for Updates…).".into()) }
+    if cfg!(target_os = "macos") { return Err("On macOS, Tern Server is part of the Tern app: it updates with it (Tern → Check for Updates…).".into()) }
     let url = std::env::var("TERN_UPDATE_URL").unwrap_or_else(|_| "https://github.com/soroushrah/Tern/releases/latest/download/latest.json".into());
     // (0.9.8) Tern's own HTTPS (no curl program: a minimal server has none)
     let latest: serde_json::Value = crate::core::http::get(&url, &[]).ok().filter(|r| (200..300).contains(&r.status)).and_then(|r| serde_json::from_slice(&r.body).ok()).ok_or("Could not read the newest version from GitHub (network?)".to_string())?;

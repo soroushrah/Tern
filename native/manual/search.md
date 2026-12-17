@@ -79,3 +79,9 @@ Moving inside code (Back / Forward, Go to Line, Go to Declaration, Go to Impleme
 
 - Open Search Everywhere or any tab for the user with tern_action (SearchEverywhere, GotoFile, GotoClass, GotoSymbol, RecentFiles, GotoAction, FindInPath, ReplaceInPath) or tern_open `{"view": "search"}`; open a project switcher with tern_action Tern.SwitchProject. These only show the popup; Claude cannot type into it.
 - For its own searching Claude uses its normal tools (Grep, Glob); to show a result to the user it opens the file at the line with tern_open.
+
+- (0.10.1) Find in Files that finds nothing while a filter is on says so next to "No results": "with Aa · W · .* · <file mask>" and "Clear" (it takes them all off and searches again). The filters stay from one search to the next until Tern restarts.
+- (0.10.1) Menus opened at a point (the file tree's right-click and ⋯, a breakpoint's, a run arrow's, the database pickers) move to stay inside the window; a very long one scrolls.
+
+- (0.10.1) Characters nobody sees (a zero-width non-joiner from Shift+Space on a Persian keyboard, a byte order mark, direction marks, control characters) are dropped from the File mask, and from the two ends of what is searched for: a mask of only those looked empty in its box and hid every result. Inside the search text they stay (Persian words need them).
+- (0.10.1) With Settings → Editor → "Skip files listed in .gitignore" on, a Find in Files with no results says ".gitignore files skipped (Settings → Editor)".

@@ -37,7 +37,7 @@ fn fixture(home: &std::path::Path) -> serde_json::Value {
                       {"id": "i2", "kind": "task", "title": "Upgrade Vue to 3.5", "summary": "Done: 3 files changed, tests pass.", "state": "seen", "created": 1797300000000u64}]},
         {"id": "r", "name": "api", "root": "tern://m-office/home/me/api", "color": "#e0a050", "tabs": [], "sessions": [sess("s2")], "activeSession": "s2", "split": "1", "panes": ["s2"]}],
         "activeId": "p", "settings": {"theme": "dark", "fontSize": 14, "claudeMode": "acceptEdits", "claudeEngine": "stream",
-            "remoteMacs": [{"id": "m-office", "name": "Office server", "server": true}, {"id": "m-studio", "name": "Studio Mac"}]},
+            "remoteMacs": [{"id": "m-office", "name": "Office server", "server": true}, {"id": "m-studio", "name": "Studio"}]},
         "automations": [{"id": "a1", "name": "Review new pull requests", "enabled": true, "describe": "Every hour, review new pull requests and put the review in the Inbox.", "trigger": {"kind": "schedule", "every_min": 60}, "steps": [{"kind": "session", "title": "PR reviewer"}], "project": proj.to_string_lossy()},
                         {"id": "a2", "name": "Morning summary", "enabled": false, "describe": "Every weekday at 9:00, summarize yesterday's commits.", "trigger": {"kind": "schedule", "every_min": 0, "at": "09:00"}, "steps": [], "project": proj.to_string_lossy()}],
         "layout": {"tree": 264, "claude": 600, "term": 240, "claudeDock": "side", "claudeH": 320, "claudeOpen": true}, "showTree": true})
@@ -130,6 +130,14 @@ fn steps(t: &mut Tour) {
     reset(t); t.ws(|w, cx_w, cx| { w.dbg.shown = true; let _ = cx_w; cx.notify(); }); t.shot("debug-panel");
     reset(t); t.ws(|w, window, cx| { w.pkg_dialog_open(false, window, cx); cx.notify(); }); t.shot("packages-add");
     reset(t); t.ws(|w, _, cx| { w.show_term = true; cx.notify(); }); t.shot("terminal");
+    // (0.10.1) Find in Files from a clicked folder
+    reset(t); t.ws(|w, window, cx| { let d = w.project().map(|p| format!("{}/src", p.root)).unwrap_or_default(); w.files_click(&d, true, false, false, window, cx); w.run_keymap_action("FindInPath", window, cx); cx.notify(); });
+    t.ws(|w, window, cx| { if let Some(i) = w.overlay.as_ref().and_then(|o| o.input.clone()) { i.update(cx, |s, cx| s.set_value("main", window, cx)); } w.search_query(cx); cx.notify(); });
+    for _ in 0..60 { t.cx.advance_clock(std::time::Duration::from_millis(100)); t.cx.run_until_parked(); std::thread::sleep(std::time::Duration::from_millis(30)); let done = { let ws = t.ws.clone(); t.cx.read(|cx| ws.read(cx).overlay.as_ref().is_some_and(|o| o.sr.done && !o.sr.hits.is_empty())) }; if done { break } }
+    t.shot("find-in-clicked-folder");
+    // (0.10.1) a menu opened at the bottom edge stays inside the window
+    reset(t); t.ws(|w, _, cx| { let f = w.project().map(|p| format!("{}/README.md", p.root)).unwrap_or_default(); w.files.sel = vec![f.clone()]; w.files.menu = Some((vec![f], point(px(300.), px(860.)))); cx.notify(); }); t.shot("tree-menu-at-the-bottom");
+    t.ws(|w, _, cx| { w.files.menu = None; cx.notify(); });
     reset(t); t.ws(|w, _, cx| { w.saved.settings.tool_one_line = false; cx.notify(); });
 
 }

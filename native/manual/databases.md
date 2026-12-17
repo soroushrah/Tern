@@ -14,7 +14,7 @@ Tern has a built-in database client for MariaDB, MySQL, PostgreSQL and Oracle, d
 
 - Header "Databases", a "SQL" button (tooltip "New SQL console", only when connections exist) and "Add" (opens the connection dialog).
 - Search box "Search tables": filters table and view names (case-insensitive) inside expanded databases.
-- Empty: "No databases yet. Add a connection: MariaDB, MySQL, PostgreSQL or Oracle, directly or through SSH. Passwords are kept in your Mac's Keychain."
+- Empty: "No databases yet. Add a connection: MariaDB, MySQL, PostgreSQL or Oracle, directly or through SSH. Passwords are kept in the system keychain."
 - Connection row: environment dot (prod red, staging amber, dev blue, local green), name, subtitle "Engine · host:port · env" or "Engine · host via <ssh host> · env", spinner while connecting, an amber count of changes waiting on the connection's own session. When connected: "↻" ("Refresh databases and tables") and "⏏" ("Disconnect"). "⋯" opens "Edit connection".
 - Under a connection with waiting changes (Claude's changes or table cell edits): an amber strip "N changes waiting" with "Roll back" and "Commit".
 - Click a connection: connects (through SSH if set) and lists databases (MariaDB/MySQL) or schemas (PostgreSQL, "public" first; Oracle: users not maintained by Oracle, yours first). The default one (the connection's Database; "public"; the user's own schema in uppercase for Oracle), or the only one, opens by itself. Errors show in red under the row.
@@ -29,8 +29,8 @@ Tern has a built-in database client for MariaDB, MySQL, PostgreSQL and Oracle, d
 - Title "Add a database connection" / "Edit connection". Escape closes.
 - "Database": "MariaDB", "MySQL", "PostgreSQL", "Oracle". Switching sets the default port (3306, 3306, 5432, 1521) unless a port was typed.
 - "Name" (empty → "<host> · <env>"), "Host · port" (default 127.0.0.1; empty or 0 = engine default), "User" (default root), "Password" (when editing: empty keeps the saved one), "Database" (MariaDB/MySQL: empty = choose in the panel; PostgreSQL: empty = postgres; Oracle: the service name, required, e.g. ORCLPDB1, FREEPDB1 for Oracle Free).
-- (0.9.9) "Connect": "Directly" (default: a database on this computer stays here), "Through SSH", or "Through <machine>" (offered when the connection opens on this computer: a project here, or "from here"; each Tern machine you are linked to: the database as that machine reaches it, over Tern's encrypted link, with no SSH and no open port; host and port are as that machine sees them, 127.0.0.1 being that machine itself; a new connection in a project whose network goes through a machine starts with that machine picked). Then for Through SSH:
-  "Through SSH" ("uses this Mac's ~/.ssh/config, keys and ssh-agent"; "the other Mac's" in a remote project): "SSH host" (or a Host alias from ~/.ssh/config), "SSH user · port" (empty user: from your config; port 22), "SSH password" (password or key passphrase; empty = keys only), "SSH key" (private key file, not .pub). Host and port above are then the database as the SSH server sees it (often 127.0.0.1).
+- (0.9.9) "Connect": "Directly" (default: a database here stays here), "Through SSH", or "Through <machine>" (offered when the connection opens on this device: a project here, or "from here"; each Tern machine you are linked to: the database as that machine reaches it, over Tern's encrypted link, with no SSH and no open port; host and port are as that machine sees them, 127.0.0.1 being that machine itself; a new connection in a project whose network goes through a machine starts with that machine picked). Then for Through SSH:
+  "Through SSH" (uses the ~/.ssh/config, keys and ssh-agent of the machine the connection opens on): "SSH host" (or a Host alias from ~/.ssh/config), "SSH user · port" (empty user: from your config; port 22), "SSH password" (password or key passphrase; empty = keys only), "SSH key" (private key file, not .pub). Host and port above are then the database as the SSH server sees it (often 127.0.0.1).
 - (0.10.0) "SSH goes": with "Through SSH", "Directly" (default) or "Through <machine>" (one of your machines, when the
   connection opens on this computer): SSH itself goes through that machine, the standard jump-host way (Tern is ssh's
   ProxyCommand, `--tern-connect`, over the machine's encrypted link). The SSH key or password stay on this computer; the
@@ -38,7 +38,7 @@ Tern has a built-in database client for MariaDB, MySQL, PostgreSQL and Oracle, d
   A connection that opens on another machine (a project there) never keeps a machine choice it does not show.
 - "Environment": local / dev / staging / prod. "Commit": "By environment" / "Auto" / "Manual". The line under it shows "Now: auto|manual commit", plus "· Claude's changes always wait for your Commit here" on staging and prod.
 - "WHAT CLAUDE MAY DO HERE": switches "See the schema" (default on) and "Read data" (default off); three-way "Change data" and "Change the schema": "Off" / "Ask" / "Auto" (default Off).
-- "Show in every project": the connection becomes global (listed in every project). Remote projects only: switch "Connect from: the other Mac" / "Connect from: this Mac".
+- "Show in every project": the connection becomes global (listed in every project). Remote projects only: switch "Connect from: <machine name>" / "Connect from: this device".
 - Footer: "Test" (a temporary connection with what is typed, closed after; green "Connected · N database(s)" or the error), "Save" ("A host is needed" if empty; flash "Saved <name>"; the connection is disconnected so it reconnects with the new settings), "Remove" (edit only: deletes the connection, its Keychain passwords and its tabs at once, no question).
 - A per-connection list of tables / "table.column" hidden from Claude exists and is honoured by Claude's tools, but there is no UI to edit it.
 
@@ -100,9 +100,9 @@ Tern has a built-in database client for MariaDB, MySQL, PostgreSQL and Oracle, d
 ## Databases in a remote project
 
 - The project's connections and consoles are kept in the other Mac's databases.json (re-read every 15 s while Databases or Web is shown).
-- By default each request runs on the other Mac: its Keychain password, its ssh and ~/.ssh/config, its network, its Oracle client. "Connect from: this Mac" runs that connection here instead. Saving a password stores it in the Keychain of the Mac that connects.
+- By default each request runs on the other Mac: its Keychain password, its ssh and ~/.ssh/config, its network, its Oracle client. "Connect from: this device" runs that connection here instead. Saving a password stores it in the Keychain of the Mac that connects.
 - This Mac's global connections also appear in remote projects and connect from this Mac.
-- Claude runs on the other Mac and sees that Mac's connections for the folder. A "Connect from: this Mac" connection is refused to it: "<name> opens on the user's Mac, and you run on the other Mac: you cannot reach it from here." This Mac's global connections are not visible to it.
+- Claude runs on the other Mac and sees that Mac's connections for the folder. A "Connect from: this device" connection is refused to it: "<name> opens on the user's device, and you run on another machine: you cannot reach it from here." This Mac's global connections are not visible to it.
 - Saved queries are not listed in remote projects; "Save" still writes the file on the other Mac.
 
 ## Claude's database tools

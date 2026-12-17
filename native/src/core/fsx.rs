@@ -22,7 +22,7 @@ pub fn list_dir(path: &Path) -> Result<Vec<Entry>, String> {
 }
 
 pub fn read_file(path: &Path) -> Result<String, String> {
-    if super::remote::is_remote(&path.to_string_lossy()) { return Err("on the other Mac".into()) }
+    if super::remote::is_remote(&path.to_string_lossy()) { return Err("on the other machine".into()) }
     let meta = fs::metadata(path).map_err(|e| e.to_string())?;
     if meta.len() > MAX_FILE_BYTES { return Err("File is larger than 5 MB".into()) }
     String::from_utf8(fs::read(path).map_err(|e| e.to_string())?).map_err(|_| "Binary or non-UTF-8 file".into())

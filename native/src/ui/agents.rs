@@ -238,7 +238,7 @@ impl Workspace {
     }
 
     /// "this Mac", or the machine's name: where a project's sessions run.
-    pub fn where_of(&self, p: &crate::core::store::Project) -> String { if crate::core::remote::is_remote(&p.root) { format!("{} · {}", p.name, self.machine_name(&p.root)) } else { format!("{} · this Mac", p.name) } }
+    pub fn where_of(&self, p: &crate::core::store::Project) -> String { if crate::core::remote::is_remote(&p.root) { format!("{} · {}", p.name, self.machine_name(&p.root)) } else { format!("{} · this device", p.name) } }
     /// Agents → Runs (0.8.0): every session and run of every project in one list, by what it needs: Needs you (an
     /// answer, right on the row), Working, To review (finished work with Tern's proof and its actions), Done. A New
     /// task box on top starts work in any project, in the background.
@@ -458,7 +458,7 @@ impl Workspace {
             let _ = w.update(cx, |w, cx| {
                 match r {
                     Ok(_) => {
-                        let there = if engine { "on this Mac (it goes on when Tern is closed)" } else { "on the server" };
+                        let there = if engine { "here (it goes on when Tern is closed)" } else { "on the server" };
                         w.flash(&format!("Started \"{title}\" {there}: it is planned, worked on, checked and reviewed; it shows under Working"), cx);
                         // its session shows in the project at once
                         if engine { w.remote.synced.remove(&root); w.remote_sessions_sync(&root, cx); }
@@ -708,7 +708,7 @@ impl Workspace {
             // proof Tern got itself, apart from what the agent says
             let running = self.agents.checks_running.contains(&i.id);
             let checks_el = (if running { let ic = i.id.clone(); div().flex().items_center().gap(px(6.)).text_size(px(12.)).text_color(t.mu).child(spin(11., t.mu)).child("Tern is running the checks…").child(div().id("ag-stopchecks").cursor_pointer().text_color(t.fa).hover(|s| s.text_color(t.tx)).child("Stop").on_click(move |_, _, _| crate::ui::team::stop_checks(&ic))).into_any_element() }
-                else if i.checks.is_empty() { div().text_size(px(12.)).text_color(t.fa).child(if p.checks.is_empty() { "Not verified by Tern: this project has no checks (Ask Claude to add checks, above). Only the agent's own word above." } else if i.sid.is_none() { "Nothing for Tern to check: no session changed code for this item." } else { if i.files.is_empty() { "Not checked by Tern: this work changed no files." } else { "Tern's checks did not run for this item (the work failed, or it ran on another Mac). More… → Run the checks again." } }).into_any_element() }
+                else if i.checks.is_empty() { div().text_size(px(12.)).text_color(t.fa).child(if p.checks.is_empty() { "Not verified by Tern: this project has no checks (Ask Claude to add checks, above). Only the agent's own word above." } else if i.sid.is_none() { "Nothing for Tern to check: no session changed code for this item." } else { if i.files.is_empty() { "Not checked by Tern: this work changed no files." } else { "Tern's checks did not run for this item (the work failed, or it ran on another machine). More… → Run the checks again." } }).into_any_element() }
                 else { div().flex().flex_col().gap(px(4.)).child(div().text_size(px(11.)).font_weight(FontWeight::SEMIBOLD).text_color(t.fa).child("VERIFIED BY TERN"))
                     .children(i.checks.iter().map(|(cmd, ok, out)| div().flex().flex_col().gap(px(2.)).child(div().flex().items_center().gap(px(6.)).text_size(px(12.5)).child(if *ok { icon("check", 11., t.green) } else { icon("x", 11., t.red) }).child(div().font_family(crate::theme::MONO).child(cmd.clone()))).when(!*ok, |d| d.child(div().text_size(px(11.5)).font_family(crate::theme::MONO).text_color(t.mu).child(out.lines().rev().take(8).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n")))))).into_any_element() });
             let sid_back = i.sid.clone(); let sid_open = i.sid.clone(); let sid_merge = i.sid.clone();
@@ -856,7 +856,7 @@ impl Workspace {
         // from the task's message on (or the last turn)
         let start = item.task.as_ref().and_then(|t| s.convo.msgs.iter().rposition(|m| matches!(m, Msg::User { text, .. } if text.contains(&format!("(task {t})"))))).unwrap_or_else(|| s.convo.msgs.iter().rposition(|m| matches!(m, Msg::User { .. })).unwrap_or(0));
         let cps: Vec<(String, String, Vec<(String, String)>)> = s.convo.msgs[start..].iter().filter_map(|m| if let Msg::Checkpoint { before, after, files, .. } = m { Some((before.clone(), after.clone(), files.iter().map(|f| (f.path.clone(), f.code.clone())).collect())) } else { None }).collect();
-        let (Some(first), Some(last)) = (cps.first().cloned(), cps.last().cloned()) else { self.flash("No changes recorded for this work (it changed no files, or ran on another Mac)", cx); return };
+        let (Some(first), Some(last)) = (cps.first().cloned(), cps.last().cloned()) else { self.flash("No changes recorded for this work (it changed no files, or ran on another machine)", cx); return };
         let mut files: Vec<(String, String)> = vec![]; for c in &cps { for f in &c.2 { if !files.iter().any(|x| x.0 == f.0) { files.push(f.clone()); } } }
         self.review = Some(crate::ui::review::ReviewReq { title: item.title.chars().take(60).collect(), cwd: self.cwd_for(&sid), a: first.0, b: Some(last.1), files, wt_sid: None });
         self.center = Center::Review; cx.notify();
@@ -1004,7 +1004,7 @@ impl Workspace {
         let id = format!("idea{}", crate::core::store::uid());
         let idea = crate::core::automation::Idea { id: id.clone(), title: title.clone(), words, created: crate::core::team::now(), shared: share };
         if share {
-            let root = self.project().map(|p| p.root.clone()).filter(|r| !crate::core::remote::is_remote(r)).ok_or("Shared ideas need a project on this Mac")?;
+            let root = self.project().map(|p| p.root.clone()).filter(|r| !crate::core::remote::is_remote(r)).ok_or("Shared ideas need a project on this device")?;
             let mut v = crate::core::automation::project_ideas(&root); v.retain(|x| !x.title.eq_ignore_ascii_case(&title)); v.push(idea);
             crate::core::automation::write_project_ideas(&root, &v)?;
         } else { self.saved.ideas.retain(|x| !x.title.eq_ignore_ascii_case(&title)); self.saved.ideas.push(idea); self.persist(); }

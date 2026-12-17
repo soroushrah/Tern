@@ -53,7 +53,7 @@ pub fn menus() -> Vec<gpui_kit::Menu> {
         run("Keyboard Shortcuts…", "Tern.Keymap"),
         MenuItem::action("Install 'tern' Command…", ui::update::InstallCli),
         MenuItem::action("New Window", ui::update::NewWindow),
-        MenuItem::action("Keep Mac Awake (on / off)", ui::update::ToggleAwake),
+        MenuItem::action("Keep Awake (on / off)", ui::update::ToggleAwake),
         MenuItem::separator(),
         MenuItem::os_submenu("Services", SystemMenuType::Services),
         MenuItem::separator(),

@@ -17,7 +17,7 @@ thread_local! {
 /// A popup's height limit: its own size, but never taller than the window allows.
 /// Settings' categories (left), in order.
 pub const SETTINGS_TABS: [(&str, &str); 14] = [("general", "General"), ("claude", "Claude"), ("editor", "Editor"), ("snippets", "Snippets"), ("keymap", "Shortcuts"), ("lsp", "Languages"), ("files", "Files"), ("sounds", "Sounds"),
-    ("machines", "My machines"), ("network", "Network"), ("remote", "Share this Mac"), ("tools", "Installed tools"), ("runtimes", "Runtimes"), ("updates", "Updates")];
+    ("machines", "My machines"), ("network", "Network"), ("remote", "Sharing"), ("tools", "Installed tools"), ("runtimes", "Runtimes"), ("updates", "Updates")];
 /// (0.10.0) The sidebar's groups (a newcomer found one flat list of 13): a heading, then its categories.
 pub const SETTINGS_GROUPS: [(&str, &[&str]); 4] = [("", &["general", "claude", "editor", "snippets", "keymap", "lsp", "files", "sounds"]),
     ("Machines", &["machines", "network", "remote"]), ("Tools", &["tools", "runtimes"]), ("", &["updates"])];
@@ -244,7 +244,7 @@ impl Workspace {
                 .children(rt_rows)
                 .children(tool_rows)
                 .children(net_rows)
-                .when(sec == "runtimes", |d| d.child(h3("All projects on this Mac")))
+                .when(sec == "runtimes", |d| d.child(h3("All projects")))
                 .when(sec == "runtimes", |d| d.child(row("Build memory", "Gradle and Xcode. Auto: low-memory under 12 GB", seg!("bmode", [("auto".to_string(), "Auto"), ("low".to_string(), "Low RAM"), ("fast".to_string(), "Fast")], st.build_mode.clone(), |w: &mut Workspace, v: String| w.saved.settings.build_mode = v).into_any_element())))
                 .when(sec == "runtimes", |d| d.child(row("Parallel builds", "Android and iOS together. Auto: 16 GB or more", seg!("pbuild", [("auto".to_string(), "Auto"), ("on".to_string(), "On"), ("off".to_string(), "Off")], st.parallel_builds.clone(), |w: &mut Workspace, v: String| w.saved.settings.parallel_builds = v).into_any_element())))
                 .when(sec == "runtimes", |d| d.child(row("JDK path", "Empty: found by itself", div().w(px(300.)).max_w_full().child(Input::new(&jdk).small()).into_any_element())))
@@ -277,11 +277,11 @@ impl Workspace {
                 .when(sec == "claude", |d| d.child(row("Tool calls", "", seg!("toolview", [(false, "Preview"), (true, "One line")], st.tool_one_line, |w: &mut Workspace, v: bool| { w.saved.settings.tool_one_line = v; w.chat.dirty = true; }).into_any_element())))
                 .when(sec == "claude", |d| d.child(row("Suggest next prompts", "Grey text after each reply; Tab uses it", seg!("sug", onoff, st.suggest_prompts, |w: &mut Workspace, v: bool| w.saved.settings.suggest_prompts = v).into_any_element())))
                 .when(sec == "claude", |d| d.child(row("Vim keys in the message box", "", seg!("vim", onoff, st.vim_input, |w: &mut Workspace, v: bool| w.saved.settings.vim_input = v).into_any_element())))
-                .when(sec == "general", |d| d.child(row("Keep this Mac awake", "While Tern is open (☕ in the status bar)", seg!("awake", [("off".to_string(), "Off"), ("on".to_string(), "On"), ("system".to_string(), "On, screen may sleep")], st.keep_awake.clone(), |w: &mut Workspace, v: String| { w.saved.settings.keep_awake = v; w.apply_awake(); }).into_any_element())))
-                .when(sec == "general", |d| d.child(row("Run this Mac's tasks in the background", "Tasks and automations go on when Tern is closed", seg!("engine", [(false, "On"), (true, "Off")], st.engine_off, |w: &mut Workspace, v: bool| { w.saved.settings.engine_off = v; w.engine_switched(); }).into_any_element())))
+                .when(sec == "general", |d| d.child(row("Keep awake", "While Tern is open (☕ in the status bar)", seg!("awake", [("off".to_string(), "Off"), ("on".to_string(), "On"), ("system".to_string(), "On, screen may sleep")], st.keep_awake.clone(), |w: &mut Workspace, v: String| { w.saved.settings.keep_awake = v; w.apply_awake(); }).into_any_element())))
+                .when(sec == "general", |d| d.child(row("Run tasks in the background", "Tasks and automations go on when Tern is closed", seg!("engine", [(false, "On"), (true, "Off")], st.engine_off, |w: &mut Workspace, v: bool| { w.saved.settings.engine_off = v; w.engine_switched(); }).into_any_element())))
                 .when(sec == "remote", |d| d.children(self.remote_settings(t, false, window, cx)))
                 .when(sec == "machines", |d| d.children(self.remote_settings(t, true, window, cx)))
-                .when(sec == "sounds", |d| d.children([(GitEv::Push, "Push", "When a push leaves this Mac"), (GitEv::Tag, "New tag", "When a tag is made here"), (GitEv::Mr, "Pull request", "When Claude opens a pull or merge request")].into_iter().map(|(ev, label, hint)| {
+                .when(sec == "sounds", |d| d.children([(GitEv::Push, "Push", "When a push is sent"), (GitEv::Tag, "New tag", "When a tag is made here"), (GitEv::Mr, "Pull request", "When Claude opens a pull or merge request")].into_iter().map(|(ev, label, hint)| {
                     let file = st.sounds.get(ev).to_string(); let k = ev.key(); let f2 = file.clone();
                     let btn = |id: String, txt: &str| div().id(SharedString::from(id.clone())).cursor_pointer().relative().child(probe(id)).h(px(28.)).px(px(10.)).flex().items_center().rounded(px(8.)).bg(t.chip).text_size(px(13.)).text_color(t.tx).hover(|s| s.bg(t.hover)).child(txt.to_string());
                     row(label, hint, div().flex().items_center().gap(px(6.))

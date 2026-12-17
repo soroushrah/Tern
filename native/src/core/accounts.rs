@@ -68,7 +68,7 @@ pub fn remote_start(dir: &str) -> Result<Option<(String, String, bool)>, String>
     let d = dir.trim_end_matches('/');
     let Some(name) = g.as_ref().and_then(|m| m.iter().filter(|(r, _)| d == r.as_str() || d.starts_with(&format!("{r}/"))).max_by_key(|(r, _)| r.len()).map(|(_, n)| n.clone())) else { return Ok(None) };
     if name.is_empty() { return Ok(Some((String::new(), String::new(), true))) }
-    let key = crate::core::claude_keys::get(&name).ok_or_else(|| format!("This project's Claude account \"{name}\" is not saved on this computer any more: choose another in Project Settings. It does not start on another account by itself."))?;
+    let key = crate::core::claude_keys::get(&name).ok_or_else(|| format!("This project's Claude account \"{name}\" is not saved here any more: choose another in Project Settings. It does not start on another account by itself."))?;
     Ok(Some((key, name, false)))
 }
 /// (0.9.10) Every project's network and Claude account from the saved state: what the window sets, and what This
@@ -142,7 +142,7 @@ pub fn project_sets_own(root: &str) -> Option<String> {
 pub fn session_env(dir: &str) -> Result<(Vec<(String, String)>, Vec<&'static str>), String> {
     let Some(name) = choice_for(dir) else { return Ok((vec![], vec![])) };
     if root_for(dir).and_then(|r| project_sets_own(&r)).is_some() { return Ok((vec![], vec![])) }
-    let key = crate::core::claude_keys::get(&name).ok_or_else(|| format!("This project's Claude account \"{name}\" is not saved on this computer any more: choose another in Project Settings. It does not start on another account by itself."))?;
+    let key = crate::core::claude_keys::get(&name).ok_or_else(|| format!("This project's Claude account \"{name}\" is not saved here any more: choose another in Project Settings. It does not start on another account by itself."))?;
     Ok(crate::core::claude_keys::env_for(&key))
 }
 

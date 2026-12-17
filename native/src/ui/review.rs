@@ -66,9 +66,9 @@ impl Workspace {
         let remote_patch = if crate::core::remote::is_remote(&root) {
             match self.remote.patches.get(&key).cloned() {
                 Some(Some(p)) => Some(p),
-                Some(None) => return div().size_full().flex().items_center().justify_center().text_color(t.mu).child("Reading the changes on the other Mac…").into_any_element(),
+                Some(None) => return div().size_full().flex().items_center().justify_center().text_color(t.mu).child("Reading the changes…").into_any_element(),
                 None => { self.remote.patches.insert(key.clone(), None); crate::core::remote::patch_async(&root, req.as_ref().map(|r| r.a.clone()), req.as_ref().and_then(|r| r.b.clone()), key.clone());
-                    return div().size_full().flex().items_center().justify_center().text_color(t.mu).child("Reading the changes on the other Mac…").into_any_element() }
+                    return div().size_full().flex().items_center().justify_center().text_color(t.mu).child("Reading the changes…").into_any_element() }
             }
         } else { None };
         if self.review_ui.as_ref().is_none_or(|u| u.key != key) {

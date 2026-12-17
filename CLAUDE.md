@@ -112,6 +112,9 @@ bug is reported and fixed, add it to the list in the same change.
   ⌘ keys, Edit menu, Trash, Finder), browsers (tabs with a +, address bar that searches, star, ⌘T / ⌘L / ⌘F),
   PhpStorm / VS Code (file tree, editor), Safari, DBeaver. Never invent a new way for something that already has a
   standard one; add features on top of it, so it stays easy.
+- **No fixed "Mac" in on-screen text (UX rule).** Tern runs on Linux servers and will run on other devices: labels,
+  menus and messages never say "Mac" as a fixed word ("Share this Mac", "This Mac's ID"). Use the generic word for the
+  device in front of the user, or the machine's real name.
 - **Show, don't explain (UX rule).** Good UI is understood at a glance from short, plain labels (1–4 words). Never fix
   confusion by adding sentences: fix the structure instead (grouping, categories, a popup for a setup, a good default).
   A help line only where a newcomer would truly be stuck, and short. Judge a screen by a newcomer's eyes (screenshot +

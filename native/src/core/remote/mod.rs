@@ -57,7 +57,7 @@ pub fn join(id: &str, host_path: &str) -> String { format!("{SCHEME}{id}{host_pa
 
 /// This Mac's name, as others see it when it asks to come in ("Soroush's MacBook Pro").
 pub fn computer_name() -> String {
-    #[cfg(target_os = "macos")] { std::process::Command::new("scutil").args(["--get", "ComputerName"]).output().ok().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).filter(|s| !s.is_empty()).unwrap_or_else(|| "Mac".into()) }
+    #[cfg(target_os = "macos")] { std::process::Command::new("scutil").args(["--get", "ComputerName"]).output().ok().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).filter(|s| !s.is_empty()).unwrap_or_else(|| "Tern".into()) }
     // Linux: the machine's host name ("web-1")
     #[cfg(not(target_os = "macos"))] { std::fs::read_to_string("/etc/hostname").ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
         .or_else(|| std::process::Command::new("hostname").output().ok().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).filter(|s| !s.is_empty())).unwrap_or_else(|| "Linux server".into()) }
@@ -182,7 +182,7 @@ pub fn my_id() -> String { auth::secret_key().public().to_string() }
 pub fn host_cfg() -> auth::HostCfg { auth::HostCfg::load_in(&dir()) }
 /// Turn remote access on or off (off: everyone connected is disconnected, nobody new gets in).
 pub fn set_access(on: bool) -> Result<(), String> {
-    if on && !super::instance::is_main() { return Err("Remote access is served by your first Tern window (Settings → Share this Mac there)".into()) }
+    if on && !super::instance::is_main() { return Err("Remote access is served by your first Tern window (Settings → Sharing there)".into()) }
     let s = svc()?;
     let mut h = s.host.lock().unwrap();
     if on {
@@ -244,14 +244,14 @@ pub fn new_id() {
 pub fn link(id: &str) -> Result<Link, String> { link_with(id, None) }
 pub fn link_with(id: &str, password: Option<String>) -> Result<Link, String> {
     if password.is_some() { if let Some(s) = DISCONNECTED.lock().unwrap().as_mut() { s.remove(id); } }
-    if is_disconnected(id) { return Err("Disconnected from the other Mac (Connect to work there again)".into()) }
+    if is_disconnected(id) { return Err("Disconnected (Connect to work there again)".into()) }
     let s = svc()?;
     // an open link reconnects by itself; only a new password (Connect, Use password…) knocks again at once
     if let Some(l) = s.links.lock().unwrap().get(id).cloned() { if password.is_some() { l.retry(password); } return Ok(l) }
     let target: iroh::EndpointAddr = match TEST_ADDRS.lock().unwrap().as_ref().and_then(|m| m.get(id).cloned()) {
         Some(a) => a,
         None => {
-            let eid = id.parse::<iroh::EndpointId>().map_err(|_| "That is not a Tern ID (64 letters and digits, from Settings → Share this Mac on the other Mac)".to_string())?;
+            let eid = id.parse::<iroh::EndpointId>().map_err(|_| "That is not a Tern ID (64 letters and digits, from Settings → Sharing on the other machine)".to_string())?;
             // a server with a known address: straight there (the lookup still finds other paths when it is on)
             match ADDRS.lock().unwrap().as_ref().and_then(|m| m.get(id).cloned()) { Some(a) => iroh::EndpointAddr::from_parts(eid, [iroh::TransportAddr::Ip(a)]), None => eid.into() }
         }
@@ -354,7 +354,7 @@ fn next_write(p: &str) -> Option<(String, bool)> {
 /// An error that means the link went away (not the other machine saying no).
 /// Only this Tern's own words for a link that went away (client.rs): an error of the other machine's disk with similar
 /// words ("Operation timed out", "Socket is not connected") is said, never silently kept waiting.
-fn link_lost(e: &str) -> bool { e == "The connection to the other Mac was lost" || e.starts_with("The other Mac is not connected") || e == "not connected to the other Mac" || e == "closed" || e.starts_with("Waiting for the other Mac") || e.starts_with("Connecting to the other Mac") }
+fn link_lost(e: &str) -> bool { e == "The connection to the other machine was lost" || e.starts_with("The other machine is not connected") || e == "not connected to the other machine" || e == "closed" || e.starts_with("Waiting for the other machine") || e.starts_with("Connecting to the other machine") }
 fn send_write(p: String, t: String, force: bool, base: Option<String>) {
     let path = p.clone(); let t2 = t.clone(); let b2 = base.clone();
     ask(&path, move |hp| Op::Write { path: hp.into(), text: t, base }, move |id, r| {
@@ -503,7 +503,7 @@ pub mod wt {
 pub fn copy_setup(id: &str) -> Result<String, String> {
     let home = crate::core::serversetup::home().ok_or("No home folder")?;
     let (files, skipped) = crate::core::serversetup::setup_files_ex(&home);
-    if files.is_empty() { return Ok("This Mac has no Claude setup to copy (~/.claude has no settings, CLAUDE.md, agents, skills or commands)".into()) }
+    if files.is_empty() { return Ok("No Claude setup to copy (~/.claude has no settings, CLAUDE.md, agents, skills or commands)".into()) }
     let r = call(&join(id, "/"), "claude_setup_put", serde_json::json!({ "files": files }))?;
     let n = |k: &str| r[k].as_array().map(|a| a.len()).unwrap_or(0);
     let said = match (n("added"), n("kept")) {
@@ -514,7 +514,7 @@ pub fn copy_setup(id: &str) -> Result<String, String> {
     Ok(if skipped.is_empty() { said } else { format!("{said}. Not copied: {}", skipped.join("; ")) })
 }
 pub fn call(path: &str, f: &str, mut args: serde_json::Value) -> Result<serde_json::Value, String> {
-    let (id, _) = split(path).ok_or("not a folder of another Mac")?;
+    let (id, _) = split(path).ok_or("not a folder of another machine")?;
     if let Some(o) = args.as_object_mut() { for v in o.values_mut() { if let Some(s) = v.as_str() { if is_remote(s) { *v = serde_json::Value::String(host_path(s)); } } } }
     let l = link(id)?;
     if tokio::runtime::Handle::try_current().is_ok() { return Err("internal: a remote call from the network side".into()) }

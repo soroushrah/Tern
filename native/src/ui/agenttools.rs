@@ -122,7 +122,7 @@ impl Workspace {
             "tern_automate" => {
                 // (0.8.0) a project on this Mac: its machine is this Mac's engine
                 let full = self.engine_root(&p.root).unwrap_or(p.root.clone());
-                let Some((mid, host_root)) = crate::core::remote::split(&full).map(|(a, b)| (a.to_string(), b.to_string())).filter(|(m, _)| crate::core::remote::link(m).ok().is_some_and(|l| l.has("agents2"))) else { return reply(Err("Connectors and automations of this kind run on a machine that stays on (a Tern Server, or another Mac with Tern 0.8.2): open a project there. For this Mac, use tern_automation.".into())) };
+                let Some((mid, host_root)) = crate::core::remote::split(&full).map(|(a, b)| (a.to_string(), b.to_string())).filter(|(m, _)| crate::core::remote::link(m).ok().is_some_and(|l| l.has("agents2"))) else { return reply(Err("Connectors and automations of this kind run on a machine that stays on (a Tern Server, or another machine with Tern 0.8.2): open a project there. For this device, use tern_automation.".into())) };
                 let op = a["op"].as_str().unwrap_or("list").to_string();
                 let (f, args) = match op.as_str() {
                     "list" => ("auto2_list", serde_json::json!({})),
@@ -311,7 +311,7 @@ impl Workspace {
                 self.auto_answer(&id, &rid, go, cx);
                 Ok(if go { "It goes on".into() } else { "Stopped".into() })
             }
-            "pause_all" | "resume_all" => { self.auto_pause_all(op == "pause_all", cx); Ok(if op == "pause_all" { "Every automation is paused: this window's, This Mac's engine's and those of the machines the user owns that are connected (Tern's message names any it could not reach)".into() } else { "Automations run again (here, This Mac's engine and the user's connected machines)".into() }) }
+            "pause_all" | "resume_all" => { self.auto_pause_all(op == "pause_all", cx); Ok(if op == "pause_all" { "Every automation is paused: this window's, the background engine's and those of the machines the user owns that are connected (Tern's message names any it could not reach)".into() } else { "Automations run again (here, the background engine and the user's connected machines)".into() }) }
             "check" => {
                 let id = find(self, a["id"].as_str().unwrap_or("")).ok_or("No such automation")?;
                 self.auto_check_now(&id, cx);

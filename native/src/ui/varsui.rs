@@ -34,11 +34,11 @@ pub struct VarsUi {
 /// engine for a project here (started now if it is not running; not when it is off in Settings).
 pub fn dest_bg(root: &str, engine_off: bool) -> Result<(String, String), String> {
     if let Some((m, h)) = remote::split(root) { return Ok((m.to_string(), h.to_string())) }
-    if engine_off { return Err("Variables live in Tern's engine on this Mac, which is off (Settings → General → Run this Mac's tasks in the background)".into()) }
+    if engine_off { return Err("Variables live in the background engine, which is off (Settings → General → Run tasks in the background)".into()) }
     if std::env::var("TERN_NO_ENGINE").is_ok() { if let Some(id) = localengine::id() { return Ok((id, root.to_string())) } return Err("No engine in UI tests".into()) }
     let id = match localengine::id().filter(|i| remote::link(i).ok().is_some_and(|l| l.state().online() && l.has("agents2"))) {
         Some(i) => i,
-        None => { localengine::mark_used_in(&localengine::dir()); let i = localengine::ensure()?; let _ = remote::link(&i); if !localengine::wait_ready(&i, 20) { return Err("Tern's engine on this Mac did not answer".into()) } i }
+        None => { localengine::mark_used_in(&localengine::dir()); let i = localengine::ensure()?; let _ = remote::link(&i); if !localengine::wait_ready(&i, 20) { return Err("The background engine did not answer".into()) } i }
     };
     Ok((id, root.to_string()))
 }

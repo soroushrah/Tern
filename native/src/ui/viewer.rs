@@ -40,7 +40,7 @@ impl Workspace {
     }
     /// Quick Look, as Space does in Finder: a second Space (or Quick Look of the same file) closes it.
     pub fn quick_look(&mut self, path: &str, cx: &mut Context<Self>) {
-        if crate::core::remote::is_remote(path) { self.flash("Quick Look needs the file on this Mac: Download to This Mac first", cx); return }
+        if crate::core::remote::is_remote(path) { self.flash("Quick Look needs the file here: download it first", cx); return }
         let mut g = QUICK_LOOK.lock().unwrap();
         if let Some((p, mut child)) = g.take() {
             let open = matches!(child.try_wait(), Ok(None));
@@ -55,7 +55,7 @@ impl Workspace {
         let p = path.to_string();
         cx.spawn(async move |w, cx| {
             let ok = cx.background_executor().spawn(async move { run(&["open", &p]).map(|mut c| c.wait().is_ok_and(|s| s.success())).unwrap_or(false) }).await;
-            if !ok { let _ = w.update(cx, |w, cx| w.flash("No app on this Mac opens this kind of file", cx)); }
+            if !ok { let _ = w.update(cx, |w, cx| w.flash("No app opens this kind of file", cx)); }
         }).detach();
     }
     pub fn reveal_in_finder(&mut self, path: &str) { if let Some(mut c) = run(&["open", "-R", path]) { std::thread::spawn(move || { let _ = c.wait(); }); } }
@@ -96,7 +96,7 @@ impl Workspace {
                 .child(ghost(t).id("fv-open").relative().child(probe("fv-open")).child("Open with Default App").on_click(cx.listener(move |w, _, _, cx| w.open_default_app(&p2, cx))))
                 .child(ghost(t).id("fv-reveal").relative().child(probe("fv-reveal")).child("Reveal in Finder").on_click(cx.listener(move |w, _, _, _| w.reveal_in_finder(&p3)))))
             // (0.9.1) as a browser: to the downloads folder of Settings → Files (never over a file there), or asked where
-            .when(remote, |d| { let p7 = path.to_string(); d.child(primary(t).id("fv-download").relative().child(probe("fv-download")).child("Download to This Mac").on_click(cx.listener(move |w, _, _, cx| w.download_here(vec![p4.clone()], cx))))
+            .when(remote, |d| { let p7 = path.to_string(); d.child(primary(t).id("fv-download").relative().child(probe("fv-download")).child("Download Here").on_click(cx.listener(move |w, _, _, cx| w.download_here(vec![p4.clone()], cx))))
                 .child(ghost(t).id("fv-downloadto").relative().child(probe("fv-downloadto")).child("Download to…").on_click(cx.listener(move |w, _, _, cx| w.download_to(vec![p7.clone()], cx)))) })
             .when(remote, |d| { let p6 = path.to_string(); d.child(ghost(t).id("fv-rtext").relative().child(probe("fv-rtext")).child("Open as Text Anyway").on_click(cx.listener(move |w, _, _, cx| w.remote_open_text(&p6, cx)))) })
             .when(v.text_ok, |d| d.child(ghost(t).id("fv-text").relative().child(probe("fv-text")).child("Open as Text Anyway").on_click(cx.listener(move |w, _, window, cx| w.open_as_text(&p5, window, cx)))));
